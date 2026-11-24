@@ -234,11 +234,15 @@ fn chunkedTopKCandidateIds(ctx: EagerContext, scaled: Array, k: i32) !Array {
     return ops.add(ctx, chunk_bases, offsets);
 }
 
-fn deterministicTopKIds(allocator: std.mem.Allocator, ctx: EagerContext, scaled: Array, k: i32) !Array {
+fn deterministicTopKIdsFromCandidates(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    scaled: Array,
+    k: i32,
+    partitioned_ids: Array,
+) !Array {
     const row_count = scaled.shape()[0];
     const v = scaled.shape()[1];
-    const partitioned_ids = try chunkedTopKCandidateIds(ctx, scaled, k);
-    defer partitioned_ids.deinit();
     const partitioned_scores = try shape_mod.takeAlongAxis(ctx, scaled, partitioned_ids, -1);
     defer partitioned_scores.deinit();
     const boundary = try reduce.minAxis(ctx, partitioned_scores, -1, true);
@@ -303,6 +307,60 @@ fn deterministicTopKIds(allocator: std.mem.Allocator, ctx: EagerContext, scaled:
     const flat_ids = try shape_mod.scatterAdd(ctx, zeros, slots, updates, 0);
     defer flat_ids.deinit();
     return ops.reshape(ctx, flat_ids, &[_]i32{ row_count, k });
+}
+
+fn fullDeterministicTopKIds(allocator: std.mem.Allocator, ctx: EagerContext, scaled: Array, k: i32) !Array {
+    const candidates = try fullTopKCandidateIds(ctx, scaled, k);
+    defer candidates.deinit();
+    return deterministicTopKIdsFromCandidates(allocator, ctx, scaled, k, candidates);
+}
+
+fn chunkedDeterministicTopKIds(allocator: std.mem.Allocator, ctx: EagerContext, scaled: Array, k: i32) !Array {
+    const candidates = try chunkedTopKCandidateIds(ctx, scaled, k);
+    defer candidates.deinit();
+    return deterministicTopKIdsFromCandidates(allocator, ctx, scaled, k, candidates);
+}
+
+fn hierarchicalDeterministicTopKIds(allocator: std.mem.Allocator, ctx: EagerContext, scaled: Array, k: i32) !Array {
+    const row_count = scaled.shape()[0];
+    const v = scaled.shape()[1];
+    const chunk_width = 128;
+    if (k > 64 or @mod(v, chunk_width) != 0 or v < 64 * chunk_width) {
+        return fullDeterministicTopKIds(allocator, ctx, scaled, k);
+    }
+
+    const chunk_count = @divExact(v, chunk_width);
+    const blocks = try ops.reshape(ctx, scaled, &[_]i32{ row_count, chunk_count, chunk_width });
+    defer blocks.deinit();
+    const block_max = try reduce.maxAxis(ctx, blocks, -1, false);
+    defer block_max.deinit();
+    const selected_blocks = try fullDeterministicTopKIds(allocator, ctx, block_max, k);
+    defer selected_blocks.deinit();
+    const selected_blocks_3d = try ops.reshape(ctx, selected_blocks, &[_]i32{ row_count, k, 1 });
+    defer selected_blocks_3d.deinit();
+    const candidate_blocks = try shape_mod.takeAlongAxis(ctx, blocks, selected_blocks_3d, 1);
+    defer candidate_blocks.deinit();
+    const candidate_count = k * chunk_width;
+    const candidates = try ops.reshape(ctx, candidate_blocks, &[_]i32{ row_count, candidate_count });
+    defer candidates.deinit();
+    const picks = try fullDeterministicTopKIds(allocator, ctx, candidates, k);
+    defer picks.deinit();
+
+    const width_scalar = try ops.scalarI32(ctx, chunk_width);
+    defer width_scalar.deinit();
+    const candidate_block_ids = try math.floorDivide(ctx, picks, width_scalar);
+    defer candidate_block_ids.deinit();
+    const offsets = try math.remainder(ctx, picks, width_scalar);
+    defer offsets.deinit();
+    const chunk_ids = try shape_mod.takeAlongAxis(ctx, selected_blocks, candidate_block_ids, -1);
+    defer chunk_ids.deinit();
+    const chunk_bases = try ops.multiply(ctx, chunk_ids, width_scalar);
+    defer chunk_bases.deinit();
+    return ops.add(ctx, chunk_bases, offsets);
+}
+
+fn deterministicTopKIds(allocator: std.mem.Allocator, ctx: EagerContext, scaled: Array, k: i32) !Array {
+    return hierarchicalDeterministicTopKIds(allocator, ctx, scaled, k);
 }
 
 fn filteredLogprobs(
@@ -1840,6 +1898,89 @@ test "chunked deterministic top-k preserves lower ids at boundary and block ties
     const ids = try deterministicTopKIds(allocator, ctx, rows, 4);
     defer ids.deinit();
     try std.testing.expectEqualSlices(i32, &[_]i32{ 100, 4000, 5000, 7000, 0, 1, 2, 3 }, try ids.dataSlice(i32));
+}
+
+fn expectHierarchicalTopKEquivalence(scores: []const f32, row_count: i32, k: i32) !void {
+    const allocator = std.testing.allocator;
+    const ctx = EagerContext.init(allocator);
+    const v: i32 = @intCast(@divExact(scores.len, @as(usize, @intCast(row_count))));
+    const rows = try Array.fromData(allocator, f32, scores, &[_]i32{ row_count, v });
+    defer rows.deinit();
+    const old_view = try chunkedDeterministicTopKIds(allocator, ctx, rows, k);
+    defer old_view.deinit();
+    const old = try shape_mod.contiguous(ctx, old_view);
+    defer old.deinit();
+    const hierarchical_view = try hierarchicalDeterministicTopKIds(allocator, ctx, rows, k);
+    defer hierarchical_view.deinit();
+    const hierarchical = try shape_mod.contiguous(ctx, hierarchical_view);
+    defer hierarchical.deinit();
+    try std.testing.expectEqual(.int32, hierarchical.dtype());
+    try std.testing.expectEqualSlices(i32, &[_]i32{ row_count, k }, hierarchical.shape());
+
+    const old_data = try old.dataSlice(i32);
+    const hierarchical_data = try hierarchical.dataSlice(i32);
+    const expected = try allocator.alloc(i32, @intCast(row_count * k));
+    defer allocator.free(expected);
+    const selected = try allocator.alloc(bool, @intCast(v));
+    defer allocator.free(selected);
+    const width: usize = @intCast(k);
+    for (0..@intCast(row_count)) |row| {
+        @memset(selected, false);
+        for (0..width) |rank| {
+            var best: ?usize = null;
+            for (0..@intCast(v)) |token| {
+                if (selected[token]) continue;
+                const score = scores[row * @as(usize, @intCast(v)) + token];
+                if (best == null or score > scores[row * @as(usize, @intCast(v)) + best.?] or
+                    (score == scores[row * @as(usize, @intCast(v)) + best.?] and token < best.?))
+                {
+                    best = token;
+                }
+            }
+            expected[row * width + rank] = @intCast(best.?);
+            selected[best.?] = true;
+        }
+        std.sort.heap(i32, expected[row * width .. (row + 1) * width], {}, std.sort.asc(i32));
+    }
+    try std.testing.expectEqualSlices(i32, expected, old_data);
+    try std.testing.expectEqualSlices(i32, expected, hierarchical_data);
+}
+
+test "hierarchical deterministic top-k matches final ids for k 1 50 and 64" {
+    const allocator = std.testing.allocator;
+    const row_count = 4;
+    const v = 64 * 128;
+    const scores = try allocator.alloc(f32, row_count * v);
+    defer allocator.free(scores);
+    var prng = std.Random.DefaultPrng.init(0x71e5);
+    for (scores) |*score| score.* = @as(f32, @floatFromInt(prng.random().intRangeAtMost(u8, 0, 8))) - 4;
+
+    @memset(scores[v .. 2 * v], 3);
+    @memset(scores[2 * v .. 3 * v], -20);
+    for (0..64) |block| scores[2 * v + block * 128 + (block * 17) % 128] = 9;
+    for (0..49) |block| scores[2 * v + block * 128 + 127] = 10;
+    scores[2 * v + 5 * 128] = 11;
+    scores[2 * v + 40 * 128] = 11;
+    @memset(scores[3 * v ..], -5);
+    for ([_]usize{ 1, 127, 128, 129, 4096, 8191 }) |token| scores[3 * v + token] = 8;
+
+    for ([_]i32{ 1, 50, 64 }) |k| try expectHierarchicalTopKEquivalence(scores, row_count, k);
+}
+
+test "hierarchical deterministic top-k matches full fallback final ids" {
+    const allocator = std.testing.allocator;
+    for ([_]struct { v: usize, k: i32 }{
+        .{ .v = 130, .k = 1 },
+        .{ .v = 8256, .k = 50 },
+        .{ .v = 8192, .k = 65 },
+        .{ .v = 4096, .k = 64 },
+    }) |case| {
+        const scores = try allocator.alloc(f32, 2 * case.v);
+        defer allocator.free(scores);
+        var prng = std.Random.DefaultPrng.init(@intCast(case.v));
+        for (scores) |*score| score.* = @as(f32, @floatFromInt(prng.random().intRangeAtMost(u8, 0, 8))) - 4;
+        try expectHierarchicalTopKEquivalence(scores, 2, case.k);
+    }
 }
 
 test "selectTargetSupport selects unique sorted ids and normalized values" {
