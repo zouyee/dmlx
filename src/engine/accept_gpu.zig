@@ -741,15 +741,17 @@ fn monotonicNs() i128 {
 }
 
 fn timeArrayStage(ctx: EagerContext, samples: []f64, call: anytype) !void {
-    var warmup = try call.run(ctx);
-    try warmup.eval();
-    warmup.deinit();
+    {
+        var warmup = try call.run(ctx);
+        defer warmup.deinit();
+        try warmup.eval();
+    }
     for (samples) |*sample| {
         const start = monotonicNs();
         var value = try call.run(ctx);
+        defer value.deinit();
         try value.eval();
         sample.* = @as(f64, @floatFromInt(monotonicNs() - start)) / 1e6;
-        value.deinit();
     }
 }
 
@@ -759,19 +761,25 @@ fn timeSupportStage(
     samples: []f64,
     call: anytype,
 ) !void {
-    var warmup = try call.run(ctx);
-    try eval_mod.asyncEval(allocator, &[_]Array{ warmup.ids, warmup.logp });
-    try warmup.logp.eval();
-    warmup.ids.deinit();
-    warmup.logp.deinit();
+    {
+        var warmup = try call.run(ctx);
+        defer {
+            warmup.ids.deinit();
+            warmup.logp.deinit();
+        }
+        try eval_mod.asyncEval(allocator, &[_]Array{ warmup.ids, warmup.logp });
+        try warmup.logp.eval();
+    }
     for (samples) |*sample| {
         const start = monotonicNs();
         var value = try call.run(ctx);
+        defer {
+            value.ids.deinit();
+            value.logp.deinit();
+        }
         try eval_mod.asyncEval(allocator, &[_]Array{ value.ids, value.logp });
         try value.logp.eval();
         sample.* = @as(f64, @floatFromInt(monotonicNs() - start)) / 1e6;
-        value.ids.deinit();
-        value.logp.deinit();
     }
 }
 
