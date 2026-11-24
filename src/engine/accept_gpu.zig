@@ -476,12 +476,21 @@ fn selectTargetSupport(
     const k: i32 = @intCast(@min(shape.top_k, @as(usize, @intCast(v))));
     const scale = try ops.scalarF32(ctx, 1.0 / shape.temperature);
     defer scale.deinit();
-    const scaled = try ops.multiply(ctx, target, scale);
-    defer scaled.deinit();
+    var scaled: ?Array = null;
+    defer if (scaled) |value| value.deinit();
+    if (target.dtype() == .float32) scaled = try ops.multiply(ctx, target, scale);
 
-    const selected_ids = try deterministicTopKIds(allocator, ctx, scaled, k);
+    const selected_ids = try deterministicTopKIds(allocator, ctx, if (scaled) |value| value else target, k);
     defer selected_ids.deinit();
-    const selected_scores = try shape_mod.takeAlongAxis(ctx, scaled, selected_ids, -1);
+    const selected_scores = if (scaled) |value|
+        try shape_mod.takeAlongAxis(ctx, value, selected_ids, -1)
+    else blk: {
+        const selected_target = try shape_mod.takeAlongAxis(ctx, target, selected_ids, -1);
+        defer selected_target.deinit();
+        const selected_f32 = try ops.astype(ctx, selected_target, .float32);
+        defer selected_f32.deinit();
+        break :blk try ops.multiply(ctx, selected_f32, scale);
+    };
     defer selected_scores.deinit();
     const negative_scores = try ops.negative(ctx, selected_scores);
     defer negative_scores.deinit();
@@ -546,32 +555,24 @@ fn selectJointSupport(
     const target_count: i32 = @intCast(target_rows.len);
     const draft_count: i32 = @intCast(draft_rows.len);
     const v = target_rows[0].shape()[0];
-    const k: i32 = @intCast(@min(shape.top_k, @as(usize, @intCast(v))));
-    const all_rows = try allocator.alloc(Array, target_rows.len + draft_rows.len);
-    defer allocator.free(all_rows);
-    @memcpy(all_rows[0..target_rows.len], target_rows);
-    @memcpy(all_rows[target_rows.len..], draft_rows);
-    const joined = try shape_mod.concatenateAxis(ctx, all_rows, 0);
-    defer joined.deinit();
-    const flat = try ops.reshape(ctx, joined, &[_]i32{ target_count + draft_count, v });
-    defer flat.deinit();
-    const support = try selectTargetSupport(allocator, ctx, flat, shape);
-    defer support.ids.deinit();
-    defer support.logp.deinit();
+    const target_joined = try shape_mod.concatenateAxis(ctx, target_rows, 0);
+    defer target_joined.deinit();
+    const target_flat = try ops.reshape(ctx, target_joined, &[_]i32{ target_count, v });
+    defer target_flat.deinit();
+    const target_support = try selectTargetSupport(allocator, ctx, target_flat, shape);
+    errdefer target_support.ids.deinit();
+    errdefer target_support.logp.deinit();
 
-    const target_ids = try ops.slice(ctx, support.ids, &[_]i32{ 0, 0 }, &[_]i32{ target_count, k }, &[_]i32{ 1, 1 });
-    errdefer target_ids.deinit();
-    const target_logp = try ops.slice(ctx, support.logp, &[_]i32{ 0, 0 }, &[_]i32{ target_count, k }, &[_]i32{ 1, 1 });
-    errdefer target_logp.deinit();
-    const draft_ids = try ops.slice(ctx, support.ids, &[_]i32{ target_count, 0 }, &[_]i32{ target_count + draft_count, k }, &[_]i32{ 1, 1 });
-    errdefer draft_ids.deinit();
-    const draft_logp = try ops.slice(ctx, support.logp, &[_]i32{ target_count, 0 }, &[_]i32{ target_count + draft_count, k }, &[_]i32{ 1, 1 });
-    errdefer draft_logp.deinit();
+    const draft_joined = try shape_mod.concatenateAxis(ctx, draft_rows, 0);
+    defer draft_joined.deinit();
+    const draft_flat = try ops.reshape(ctx, draft_joined, &[_]i32{ draft_count, v });
+    defer draft_flat.deinit();
+    const draft_support = try selectTargetSupport(allocator, ctx, draft_flat, shape);
     return .{
-        .target_ids = target_ids,
-        .target_logp = target_logp,
-        .draft_ids = draft_ids,
-        .draft_logp = draft_logp,
+        .target_ids = target_support.ids,
+        .target_logp = target_support.logp,
+        .draft_ids = draft_support.ids,
+        .draft_logp = draft_support.logp,
     };
 }
 
@@ -639,13 +640,14 @@ pub fn computeRound(
             return .{ .k = 0, .next_token = 0, .used = false };
         }
     }
-    if (target_rows[0].ndim() != 1 or target_rows[0].dtype() != .float32) {
+    const target_dtype = target_rows[0].dtype();
+    if (target_rows[0].ndim() != 1 or (target_dtype != .float32 and target_dtype != .bfloat16)) {
         return .{ .k = 0, .next_token = 0, .used = false };
     }
     const v: i32 = target_rows[0].shape()[0];
     if (v <= 0) return .{ .k = 0, .next_token = 0, .used = false };
     for (target_rows) |row| {
-        if (row.ndim() != 1 or row.shape()[0] != v or row.dtype() != .float32) {
+        if (row.ndim() != 1 or row.shape()[0] != v or row.dtype() != target_dtype) {
             return .{ .k = 0, .next_token = 0, .used = false };
         }
     }
@@ -2086,6 +2088,112 @@ test "selectJointSupport matches independent target and draft support selection"
     try std.testing.expectEqualSlices(f32, try target_support.logp.dataSlice(f32), try joint.target_logp.dataSlice(f32));
     try std.testing.expectEqualSlices(i32, try draft_support.ids.dataSlice(i32), try joint.draft_ids.dataSlice(i32));
     try std.testing.expectEqualSlices(f32, try draft_support.logp.dataSlice(f32), try joint.draft_logp.dataSlice(f32));
+}
+
+test "computeRound sparse bf16 target matches f32 support and result at a top-k tie" {
+    const allocator = std.testing.allocator;
+    const ctx = EagerContext.init(allocator);
+    const target_logits = [_][6]f32{
+        .{ 4, 2, 2, 1, 0, -1 },
+        .{ 1, 4, 3, 2, 0, -1 },
+    };
+    var target_f32: [target_logits.len]Array = undefined;
+    var target_f32_count: usize = 0;
+    defer for (target_f32[0..target_f32_count]) |*row| row.deinit();
+    var target_bf16: [target_logits.len]Array = undefined;
+    var target_bf16_count: usize = 0;
+    defer for (target_bf16[0..target_bf16_count]) |*row| row.deinit();
+    for (target_logits, 0..) |logits, i| {
+        target_f32[i] = try Array.fromData(allocator, f32, &logits, &[_]i32{6});
+        target_f32_count += 1;
+        target_bf16[i] = try ops.astype(ctx, target_f32[i], .bfloat16);
+        target_bf16_count += 1;
+    }
+    var draft_rows = [_]Array{try Array.fromData(allocator, f32, &[_]f32{ 1, 2, 2, 0, -1, -2 }, &[_]i32{6})};
+    defer for (&draft_rows) |*row| row.deinit();
+    const drafts = [_]u32{1};
+    const uniforms = [_]f32{0.25};
+    const shape = SamplingShape{ .temperature = 0.8, .top_k = 3, .top_p = 0.9 };
+    const next_key = try random.key(0xbfc16);
+    defer next_key.deinit();
+
+    const expected = try computeRound(allocator, ctx, &target_f32, &draft_rows, &drafts, &uniforms, shape, next_key);
+    const actual = try computeRound(allocator, ctx, &target_bf16, &draft_rows, &drafts, &uniforms, shape, next_key);
+    try std.testing.expect(expected.used);
+    try std.testing.expect(actual.used);
+    try std.testing.expectEqual(expected.k, actual.k);
+    try std.testing.expectEqual(expected.next_token, actual.next_token);
+
+    var expected_support = try selectJointSupport(allocator, ctx, &target_f32, &draft_rows, shape);
+    defer expected_support.deinit();
+    var actual_support = try selectJointSupport(allocator, ctx, &target_bf16, &draft_rows, shape);
+    defer actual_support.deinit();
+    try std.testing.expectEqual(.float32, actual_support.target_logp.dtype());
+    try std.testing.expectEqualSlices(i32, try expected_support.target_ids.dataSlice(i32), try actual_support.target_ids.dataSlice(i32));
+    try std.testing.expectEqualSlices(f32, try expected_support.target_logp.dataSlice(f32), try actual_support.target_logp.dataSlice(f32));
+    try std.testing.expectEqualSlices(i32, try expected_support.draft_ids.dataSlice(i32), try actual_support.draft_ids.dataSlice(i32));
+    try std.testing.expectEqualSlices(f32, try expected_support.draft_logp.dataSlice(f32), try actual_support.draft_logp.dataSlice(f32));
+}
+
+test "computeRound dense bf16 target preserves f32 results" {
+    const allocator = std.testing.allocator;
+    const ctx = EagerContext.init(allocator);
+    const v = 80;
+    var logits = [_]f32{0} ** (2 * v);
+    for (&logits, 0..) |*value, i| value.* = @floatFromInt((i * 17 + i / v) % 23);
+    var target_f32 = [_]Array{
+        try Array.fromData(allocator, f32, logits[0..v], &[_]i32{v}),
+        try Array.fromData(allocator, f32, logits[v..], &[_]i32{v}),
+    };
+    defer for (&target_f32) |*row| row.deinit();
+    var target_bf16: [2]Array = undefined;
+    var target_bf16_count: usize = 0;
+    defer for (target_bf16[0..target_bf16_count]) |*row| row.deinit();
+    for (target_f32, 0..) |row, i| {
+        target_bf16[i] = try ops.astype(ctx, row, .bfloat16);
+        target_bf16_count += 1;
+    }
+    var draft_rows = [_]Array{try Array.fromData(allocator, f32, logits[0..v], &[_]i32{v})};
+    defer for (&draft_rows) |*row| row.deinit();
+    const shape = SamplingShape{ .temperature = 0.8, .top_k = 65, .top_p = 0.9 };
+    const next_key = try random.key(0xde115e);
+    defer next_key.deinit();
+
+    const expected = try computeRound(allocator, ctx, &target_f32, &draft_rows, &[_]u32{0}, &[_]f32{0.25}, shape, next_key);
+    const actual = try computeRound(allocator, ctx, &target_bf16, &draft_rows, &[_]u32{0}, &[_]f32{0.25}, shape, next_key);
+    try std.testing.expect(expected.used);
+    try std.testing.expect(actual.used);
+    try std.testing.expectEqual(expected.k, actual.k);
+    try std.testing.expectEqual(expected.next_token, actual.next_token);
+}
+
+test "computeRound rejects mixed target dtypes and non-f32 drafts" {
+    const allocator = std.testing.allocator;
+    const ctx = EagerContext.init(allocator);
+    const logits = [_]f32{ 3, 2, 1 };
+    var target_f32 = [_]Array{
+        try Array.fromData(allocator, f32, &logits, &[_]i32{3}),
+        try Array.fromData(allocator, f32, &logits, &[_]i32{3}),
+    };
+    defer for (&target_f32) |*row| row.deinit();
+    var target_bf16 = [_]Array{
+        try ops.astype(ctx, target_f32[0], .bfloat16),
+        try ops.astype(ctx, target_f32[1], .bfloat16),
+    };
+    defer for (&target_bf16) |*row| row.deinit();
+    var draft_f32 = [_]Array{try Array.fromData(allocator, f32, &logits, &[_]i32{3})};
+    defer for (&draft_f32) |*row| row.deinit();
+    var draft_bf16 = [_]Array{try ops.astype(ctx, draft_f32[0], .bfloat16)};
+    defer for (&draft_bf16) |*row| row.deinit();
+    const shape = SamplingShape{ .temperature = 1.0, .top_k = 3, .top_p = 1.0 };
+    const next_key = try random.key(301);
+    defer next_key.deinit();
+
+    const mixed_target = [_]Array{ target_bf16[0], target_f32[1] };
+    const mixed = try computeRound(allocator, ctx, &mixed_target, &draft_f32, &[_]u32{0}, &[_]f32{0.5}, shape, next_key);
+    try std.testing.expect(!mixed.used);
+    const bf16_draft = try computeRound(allocator, ctx, &target_f32, &draft_bf16, &[_]u32{0}, &[_]f32{0.5}, shape, next_key);
+    try std.testing.expect(!bf16_draft.used);
 }
 
 test "computeRound sparse handles draft tokens missing from either support" {

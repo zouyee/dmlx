@@ -698,6 +698,7 @@ pub const Qwen38VTableAdapter = struct {
         .draftGreedy = &mtpDraftGreedy,
         .verify = &mtpVerify,
         .verifyLogits = &mtpVerifyLogits,
+        .verifyLogitsNative = &mtpVerifyLogitsNative,
         .verifyArgmax = &mtpVerifyArgmax,
         .predraft = &mtpPredraft,
         .verifyHidden = &mtpVerifyHidden,
@@ -1756,6 +1757,18 @@ pub const Qwen38VTableAdapter = struct {
         self.dflash2ClearBlock();
         v.deinit(self.allocator);
         self.allocator.destroy(v);
+    }
+
+    fn mtpVerifyLogitsNative(ctx_ptr: *anyopaque, handle: generation.MtpVerifyHandle, i: usize) anyerror!Array {
+        const self: *Qwen38VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const v: *qwen38.Qwen38VerifyOut = @ptrCast(@alignCast(handle));
+        const ctx = self.model.ctx;
+        const vocab: i32 = v.logits.shape()[2];
+        const col = try ops.slice(ctx, v.logits, &[_]i32{ 0, @intCast(i), 0 }, &[_]i32{ 1, @as(i32, @intCast(i)) + 1, vocab }, &[_]i32{ 1, 1, 1 });
+        defer col.deinit();
+        return ops.reshape(ctx, col, &[_]i32{vocab});
     }
 
     fn mtpVerifyLogits(ctx_ptr: *anyopaque, handle: generation.MtpVerifyHandle, i: usize) anyerror!Array {

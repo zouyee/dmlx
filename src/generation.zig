@@ -269,6 +269,9 @@ pub const MtpOps = struct {
     verify: *const fn (ctx: *anyopaque, ids: []const u32) anyerror!MtpVerifyHandle,
     /// Logits column i of the verify handle → [vocab] f32 (owned).
     verifyLogits: *const fn (ctx: *anyopaque, handle: MtpVerifyHandle, i: usize) anyerror!Array,
+    /// Logits column i in the target head's native dtype (owned). Null → use
+    /// verifyLogits; the sampled sparse GPU round is the only eligible caller.
+    verifyLogitsNative: ?*const fn (ctx: *anyopaque, handle: MtpVerifyHandle, i: usize) anyerror!Array = null,
     /// Greedy-only fast path: argmax over ALL verify positions in one GPU op
     /// → i32 [L] (owned, unevaled). One sync reads every row, replacing L
     /// per-row sampler round-trips (each pulls the full vocab to CPU).

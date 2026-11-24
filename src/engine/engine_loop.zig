@@ -3656,13 +3656,22 @@ pub const EngineLoop = struct {
             var gpu_k: ?usize = null;
             if (!greedy and accept_gpu.enabled() and draft_logits.items.len == drafts.items.len and drafts.items.len > 0) blk: {
                 const l = drafts.items.len;
+                const round_selected = accept_gpu.roundPathSelected(
+                    std.c.getenv("DMLX_ACCEPT_ROUND_GPU") != null,
+                    std.c.getenv("DMLX_NO_ACCEPT_ROUND_GPU") != null,
+                    copy_round,
+                );
+                const native_rows = round_selected and req.sampler.top_k <= 64 and mtp.verifyLogitsNative != null;
                 var target_rows = std.ArrayList(Array).empty;
                 defer {
                     for (target_rows.items) |*tr| tr.deinit();
                     target_rows.deinit(allocator);
                 }
                 for (0..l + 1) |i| {
-                    const row = mtp.verifyLogits(self.model.ptr, vh, i) catch break :blk;
+                    const row = if (native_rows)
+                        mtp.verifyLogitsNative.?(self.model.ptr, vh, i) catch break :blk
+                    else
+                        mtp.verifyLogits(self.model.ptr, vh, i) catch break :blk;
                     target_rows.append(allocator, row) catch {
                         row.deinit();
                         break :blk;
@@ -3672,11 +3681,7 @@ pub const EngineLoop = struct {
                 const uniforms = allocator.alloc(f32, l) catch break :blk;
                 defer allocator.free(uniforms);
                 for (uniforms) |*u| u.* = req.sampler.prng.random().float(f32);
-                if (accept_gpu.roundPathSelected(
-                    std.c.getenv("DMLX_ACCEPT_ROUND_GPU") != null,
-                    std.c.getenv("DMLX_NO_ACCEPT_ROUND_GPU") != null,
-                    copy_round,
-                )) {
+                if (round_selected) {
                     const next_key = random.key(req.sampler.prng.random().int(u64)) catch break :blk;
                     defer next_key.deinit();
                     const result = accept_gpu.computeRound(
