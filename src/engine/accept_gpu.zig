@@ -9,7 +9,7 @@
 //
 // Sampled computeRound applies temperature and the configured top-k/top-p
 // filters independently to target and draft rows, resolves the residual or
-// bonus sample on GPU, and reads back one [L+2] i32 result. Eligible top-k
+// bonus sample on GPU, and reads back one [2] i32 result. Eligible top-k
 // rounds resolve target probabilities on the selected sparse support.
 //
 // Numerics: legacy compute matches mtpAcceptProb to ~1e-6 despite f32
@@ -68,12 +68,10 @@ pub const RoundResult = struct {
 };
 
 fn decodeRoundData(data: []const i32, l: usize) RoundResult {
-    if (data.len != l + 2 or data[0] < 0) return .{ .k = 0, .next_token = 0, .used = false };
+    if (data.len != 2 or data[0] < 0 or data[1] < 0) return .{ .k = 0, .next_token = 0, .used = false };
     const k: usize = @intCast(data[0]);
     if (k > l) return .{ .k = 0, .next_token = 0, .used = false };
-    const next = if (k < l) data[k + 1] else data[l + 1];
-    if (next < 0) return .{ .k = 0, .next_token = 0, .used = false };
-    return .{ .k = k, .next_token = @intCast(next), .used = true };
+    return .{ .k = k, .next_token = @intCast(data[1]), .used = true };
 }
 
 pub fn compute(
@@ -485,6 +483,14 @@ fn residualDistribution(ctx: EagerContext, p_lp: Array, q_lp: Array) !Array {
     return ops.where(ctx, z_positive, residual, p_all);
 }
 
+fn gatherRow(ctx: EagerContext, rows: Array, index: Array, width: i32) !Array {
+    const index_2d = try ops.reshape(ctx, index, &[_]i32{ 1, 1 });
+    defer index_2d.deinit();
+    const indices = try ops.broadcastTo(ctx, index_2d, &[_]i32{ 1, width });
+    defer indices.deinit();
+    return shape_mod.takeAlongAxis(ctx, rows, indices, 0);
+}
+
 pub fn computeRound(
     allocator: std.mem.Allocator,
     ctx: EagerContext,
@@ -493,8 +499,7 @@ pub fn computeRound(
     drafts: []const u32,
     uniforms: []const f32,
     shape: SamplingShape,
-    residual_key: Array,
-    bonus_key: Array,
+    next_key: Array,
 ) !RoundResult {
     const l = drafts.len;
     if (l == 0 or target_rows.len != l + 1 or draft_rows.len != l or uniforms.len != l or
@@ -528,9 +533,9 @@ pub fn computeRound(
     }
 
     if (shape.top_k <= 64) {
-        return computeRoundSparse(allocator, ctx, target_rows, draft_rows, drafts, uniforms, shape, residual_key, bonus_key);
+        return computeRoundSparse(allocator, ctx, target_rows, draft_rows, drafts, uniforms, shape, next_key);
     }
-    return computeRoundDense(allocator, ctx, target_rows, draft_rows, drafts, uniforms, shape, residual_key, bonus_key);
+    return computeRoundDense(allocator, ctx, target_rows, draft_rows, drafts, uniforms, shape, next_key);
 }
 
 fn computeRoundDense(
@@ -541,8 +546,7 @@ fn computeRoundDense(
     drafts: []const u32,
     uniforms: []const f32,
     shape: SamplingShape,
-    residual_key: Array,
-    bonus_key: Array,
+    next_key: Array,
 ) !RoundResult {
     const l = drafts.len;
     const v: i32 = target_rows[0].shape()[0];
@@ -605,21 +609,27 @@ fn computeRoundDense(
     defer residual_dist.deinit();
     const residual_log = try ops.log(ctx, residual_dist);
     defer residual_log.deinit();
-    const residual_tokens = try random.categorical(ctx, residual_log, -1, residual_key);
+    const residual_tokens = try random.categorical(ctx, residual_log, -1, next_key);
     defer residual_tokens.deinit();
     const residual_tokens_i32 = try ops.astype(ctx, residual_tokens, .int32);
     defer residual_tokens_i32.deinit();
 
     const bonus_row = try ops.slice(ctx, p_lp, &[_]i32{ li, 0 }, &[_]i32{ li + 1, v }, &[_]i32{ 1, 1 });
     defer bonus_row.deinit();
-    const bonus_token = try random.categorical(ctx, bonus_row, -1, bonus_key);
+    const bonus_token = try random.categorical(ctx, bonus_row, -1, next_key);
     defer bonus_token.deinit();
     const bonus_token_i32 = try ops.astype(ctx, bonus_token, .int32);
     defer bonus_token_i32.deinit();
     const bonus_token_vec = try ops.reshape(ctx, bonus_token_i32, &[_]i32{1});
     defer bonus_token_vec.deinit();
 
-    const result = try shape_mod.concatenateAxis(ctx, &[_]Array{ k_vec, residual_tokens_i32, bonus_token_vec }, 0);
+    const candidate_tokens = try shape_mod.concatenateAxis(ctx, &[_]Array{ residual_tokens_i32, bonus_token_vec }, 0);
+    defer candidate_tokens.deinit();
+    const k_index = try ops.reshape(ctx, k, &[_]i32{1});
+    defer k_index.deinit();
+    const next_token = try shape_mod.takeAlongAxis(ctx, candidate_tokens, k_index, 0);
+    defer next_token.deinit();
+    const result = try shape_mod.concatenateAxis(ctx, &[_]Array{ k_vec, next_token }, 0);
     defer result.deinit();
     const data = result.dataSlice(i32) catch return .{ .k = 0, .next_token = 0, .used = false };
     return decodeRoundData(data, l);
@@ -633,8 +643,7 @@ fn computeRoundSparse(
     drafts: []const u32,
     uniforms: []const f32,
     shape: SamplingShape,
-    residual_key: Array,
-    bonus_key: Array,
+    next_key: Array,
 ) !RoundResult {
     const l = drafts.len;
     const li: i32 = @intCast(l);
@@ -702,15 +711,28 @@ fn computeRoundSparse(
     const k_vec = try ops.reshape(ctx, k, &[_]i32{1});
     defer k_vec.deinit();
 
-    const target_ids_3d = try ops.reshape(ctx, ids_head, &[_]i32{ li, support_k, 1 });
+    const last_residual_index = try ops.scalarI32(ctx, li - 1);
+    defer last_residual_index.deinit();
+    const residual_k = try math.minimum(ctx, k, last_residual_index);
+    defer residual_k.deinit();
+    const selected_target_logp = try gatherRow(ctx, p_head, residual_k, support_k);
+    defer selected_target_logp.deinit();
+    const selected_target_ids = try gatherRow(ctx, ids_head, residual_k, support_k);
+    defer selected_target_ids.deinit();
+    const selected_draft_logp = try gatherRow(ctx, support.draft_logp, residual_k, support_k);
+    defer selected_draft_logp.deinit();
+    const selected_draft_ids = try gatherRow(ctx, support.draft_ids, residual_k, support_k);
+    defer selected_draft_ids.deinit();
+
+    const target_ids_3d = try ops.reshape(ctx, selected_target_ids, &[_]i32{ 1, support_k, 1 });
     defer target_ids_3d.deinit();
-    const draft_support_ids_3d = try ops.reshape(ctx, support.draft_ids, &[_]i32{ li, 1, support_k });
+    const draft_support_ids_3d = try ops.reshape(ctx, selected_draft_ids, &[_]i32{ 1, 1, support_k });
     defer draft_support_ids_3d.deinit();
     const support_hit = try comparison.equal(ctx, target_ids_3d, draft_support_ids_3d);
     defer support_hit.deinit();
     const support_any_hit = try comparison.anyAxis(ctx, support_hit, -1, false);
     defer support_any_hit.deinit();
-    const draft_logp_3d = try ops.reshape(ctx, support.draft_logp, &[_]i32{ li, 1, support_k });
+    const draft_logp_3d = try ops.reshape(ctx, selected_draft_logp, &[_]i32{ 1, 1, support_k });
     defer draft_logp_3d.deinit();
     const support_matching_lp = try ops.where(ctx, support_hit, draft_logp_3d, zero);
     defer support_matching_lp.deinit();
@@ -718,37 +740,35 @@ fn computeRoundSparse(
     defer support_matched_sum.deinit();
     const q_at_support = try ops.where(ctx, support_any_hit, support_matched_sum, neg_inf);
     defer q_at_support.deinit();
-    const residual_dist = try residualDistribution(ctx, p_head, q_at_support);
+    const residual_dist = try residualDistribution(ctx, selected_target_logp, q_at_support);
     defer residual_dist.deinit();
     const residual_log = try ops.log(ctx, residual_dist);
     defer residual_log.deinit();
-    const residual_positions = try random.categorical(ctx, residual_log, -1, residual_key);
-    defer residual_positions.deinit();
-    const residual_positions_i32 = try ops.astype(ctx, residual_positions, .int32);
-    defer residual_positions_i32.deinit();
-    const residual_positions_2d = try ops.reshape(ctx, residual_positions_i32, &[_]i32{ li, 1 });
-    defer residual_positions_2d.deinit();
-    const residual_ids_2d = try shape_mod.takeAlongAxis(ctx, ids_head, residual_positions_2d, -1);
-    defer residual_ids_2d.deinit();
-    const residual_tokens = try ops.reshape(ctx, residual_ids_2d, &[_]i32{li});
-    defer residual_tokens.deinit();
 
     const bonus_row = try ops.slice(ctx, support.target_logp, &[_]i32{ li, 0 }, &[_]i32{ li + 1, support_k }, &[_]i32{ 1, 1 });
     defer bonus_row.deinit();
     const bonus_ids = try ops.slice(ctx, support.target_ids, &[_]i32{ li, 0 }, &[_]i32{ li + 1, support_k }, &[_]i32{ 1, 1 });
     defer bonus_ids.deinit();
-    const bonus_position = try random.categorical(ctx, bonus_row, -1, bonus_key);
-    defer bonus_position.deinit();
-    const bonus_position_i32 = try ops.astype(ctx, bonus_position, .int32);
-    defer bonus_position_i32.deinit();
-    const bonus_position_2d = try ops.reshape(ctx, bonus_position_i32, &[_]i32{ 1, 1 });
-    defer bonus_position_2d.deinit();
-    const bonus_token_2d = try shape_mod.takeAlongAxis(ctx, bonus_ids, bonus_position_2d, -1);
-    defer bonus_token_2d.deinit();
-    const bonus_token_vec = try ops.reshape(ctx, bonus_token_2d, &[_]i32{1});
-    defer bonus_token_vec.deinit();
+    const li_scalar = try ops.scalarI32(ctx, li);
+    defer li_scalar.deinit();
+    const has_residual = try comparison.less(ctx, k, li_scalar);
+    defer has_residual.deinit();
+    const selected_logp = try ops.where(ctx, has_residual, residual_log, bonus_row);
+    defer selected_logp.deinit();
+    const selected_ids = try ops.where(ctx, has_residual, selected_target_ids, bonus_ids);
+    defer selected_ids.deinit();
+    const next_position = try random.categorical(ctx, selected_logp, -1, next_key);
+    defer next_position.deinit();
+    const next_position_i32 = try ops.astype(ctx, next_position, .int32);
+    defer next_position_i32.deinit();
+    const next_position_2d = try ops.reshape(ctx, next_position_i32, &[_]i32{ 1, 1 });
+    defer next_position_2d.deinit();
+    const next_token_2d = try shape_mod.takeAlongAxis(ctx, selected_ids, next_position_2d, -1);
+    defer next_token_2d.deinit();
+    const next_token = try ops.reshape(ctx, next_token_2d, &[_]i32{1});
+    defer next_token.deinit();
 
-    const result = try shape_mod.concatenateAxis(ctx, &[_]Array{ k_vec, residual_tokens, bonus_token_vec }, 0);
+    const result = try shape_mod.concatenateAxis(ctx, &[_]Array{ k_vec, next_token }, 0);
     defer result.deinit();
     const data = result.dataSlice(i32) catch return .{ .k = 0, .next_token = 0, .used = false };
     return decodeRoundData(data, l);
@@ -906,8 +926,7 @@ const BenchmarkFixture = struct {
     q_at_support: Array,
     residual_log: Array,
     bonus_row: Array,
-    residual_key: Array,
-    bonus_key: Array,
+    next_key: Array,
     sampler: *sampling_mod.SamplerConfig,
 };
 
@@ -948,13 +967,13 @@ const ArrayStageCall = struct {
                 ctx,
                 fixture.residual_log,
                 -1,
-                fixture.residual_key,
+                fixture.next_key,
             ),
             .bonus_categorical => return random.categorical(
                 ctx,
                 fixture.bonus_row,
                 -1,
-                fixture.bonus_key,
+                fixture.next_key,
             ),
         }
     }
@@ -1042,8 +1061,7 @@ const NewRoundCall = struct {
             fixture.drafts,
             fixture.uniforms,
             fixture.shape,
-            fixture.residual_key,
-            fixture.bonus_key,
+            fixture.next_key,
         );
         if (result.used and result.k != benchmark_l) return error.UnexpectedBenchmarkVerdict;
         return result;
@@ -1156,10 +1174,8 @@ pub fn runBenchmark(
     defer residual_log.deinit();
     const bonus_row = try ops.slice(ctx, support.target_logp, &[_]i32{ benchmark_l, 0 }, &[_]i32{ benchmark_l + 1, benchmark_k }, &[_]i32{ 1, 1 });
     defer bonus_row.deinit();
-    const residual_key = try random.key(0x5eed1234);
-    defer residual_key.deinit();
-    const bonus_key = try random.key(0x5eed5678);
-    defer bonus_key.deinit();
+    const next_key = try random.key(0x5eed1234);
+    defer next_key.deinit();
 
     for ([_]Array{
         target_matrix,      draft_matrix,        target_scaled,     draft_scaled,
@@ -1189,8 +1205,7 @@ pub fn runBenchmark(
         .q_at_support = q_at_support,
         .residual_log = residual_log,
         .bonus_row = bonus_row,
-        .residual_key = residual_key,
-        .bonus_key = bonus_key,
+        .next_key = next_key,
         .sampler = &sampler,
     };
 
@@ -1218,11 +1233,11 @@ pub fn runBenchmark(
     try runArrayBenchmark(allocator, writer, ctx, &fixture, .bonus_categorical, "component bonus categorical [1] (diagnostic barrier)");
 
     try timeCompleteRound(&complete_samples, NewRoundCall{ .fixture = &fixture, .ctx = ctx });
-    try printBenchmarkSamples(allocator, writer, "joint sparse computeRound (complete internal readback)", &complete_samples);
+    try printBenchmarkSamples(allocator, writer, "joint sparse selected-row computeRound (complete internal readback)", &complete_samples);
     try timeCompleteRound(&complete_samples, LegacyRoundCall{ .fixture = &fixture, .ctx = ctx });
     try printBenchmarkSamples(allocator, writer, "complete old round: legacy verdict + selected-row top-k sampling", &complete_samples);
     try timeCompleteRound(&complete_samples, NewRoundCall{ .fixture = &fixture, .ctx = ctx });
-    try printBenchmarkSamples(allocator, writer, "complete new round: joint sparse all-candidate computeRound", &complete_samples);
+    try printBenchmarkSamples(allocator, writer, "complete new round: joint sparse selected-row computeRound", &complete_samples);
     try writer.flush();
 }
 
@@ -1234,31 +1249,33 @@ test "round path is opt-in and legacy controls take precedence" {
     try std.testing.expect(!roundPathSelected(true, false, true));
 }
 
-test "decodeRoundData selects residual or bonus token" {
-    const residual = decodeRoundData(&[_]i32{ 1, 11, 12, 13 }, 2);
-    try std.testing.expect(residual.used);
-    try std.testing.expectEqual(@as(usize, 1), residual.k);
-    try std.testing.expectEqual(@as(u32, 12), residual.next_token);
+test "decodeRoundData accepts two-int results for every k" {
+    const first_rejection = decodeRoundData(&[_]i32{ 0, 11 }, 2);
+    try std.testing.expect(first_rejection.used);
+    try std.testing.expectEqual(@as(usize, 0), first_rejection.k);
+    try std.testing.expectEqual(@as(u32, 11), first_rejection.next_token);
 
-    const bonus = decodeRoundData(&[_]i32{ 2, 11, 12, 13 }, 2);
-    try std.testing.expect(bonus.used);
-    try std.testing.expectEqual(@as(usize, 2), bonus.k);
-    try std.testing.expectEqual(@as(u32, 13), bonus.next_token);
+    const middle_rejection = decodeRoundData(&[_]i32{ 1, 12 }, 2);
+    try std.testing.expect(middle_rejection.used);
+    try std.testing.expectEqual(@as(usize, 1), middle_rejection.k);
+    try std.testing.expectEqual(@as(u32, 12), middle_rejection.next_token);
 
-    const unselected_negative = decodeRoundData(&[_]i32{ 0, 11, -1, 13 }, 2);
-    try std.testing.expect(unselected_negative.used);
-    try std.testing.expectEqual(@as(u32, 11), unselected_negative.next_token);
+    const all_accepted = decodeRoundData(&[_]i32{ 2, 13 }, 2);
+    try std.testing.expect(all_accepted.used);
+    try std.testing.expectEqual(@as(usize, 2), all_accepted.k);
+    try std.testing.expectEqual(@as(u32, 13), all_accepted.next_token);
 }
 
 test "decodeRoundData rejects malformed results" {
     for ([_][]const i32{
         &.{},
-        &.{ 0, 11 },
-        &.{ 0, 11, 12, 13, 14 },
-        &.{ -1, 11, 12, 13 },
-        &.{ 3, 11, 12, 13 },
-        &.{ 0, -1, 12, 13 },
-        &.{ 2, 11, 12, -1 },
+        &.{0},
+        &.{ 0, 11, 12 },
+        &.{ 0, 11, 12, 13 },
+        &.{ -1, 11 },
+        &.{ 3, 11 },
+        &.{ 0, -1 },
+        &.{ 2, -1 },
     }) |data| {
         try std.testing.expect(!decodeRoundData(data, 2).used);
     }
@@ -1280,10 +1297,8 @@ fn expectRound(
 ) !void {
     const allocator = std.testing.allocator;
     const ctx = EagerContext.init(allocator);
-    const residual_key = try random.key(100);
-    defer residual_key.deinit();
-    const bonus_key = try random.key(101);
-    defer bonus_key.deinit();
+    const next_key = try random.key(100);
+    defer next_key.deinit();
     const result = try computeRound(
         allocator,
         ctx,
@@ -1292,8 +1307,7 @@ fn expectRound(
         drafts,
         uniforms,
         .{ .temperature = 1.0, .top_k = target[0].size(), .top_p = 1.0 },
-        residual_key,
-        bonus_key,
+        next_key,
     );
     try std.testing.expect(result.used);
     try std.testing.expectEqual(expected_k, result.k);
@@ -1397,11 +1411,9 @@ fn expectMarginals(
         const drafted = sampleIndex(draft_sample_probs, rand.float(f32));
         const uniforms = [_]f32{rand.float(f32)};
         const drafts = [_]u32{drafted};
-        const residual_key = try random.key(rand.int(u64));
-        defer residual_key.deinit();
-        const bonus_key = try random.key(rand.int(u64));
-        defer bonus_key.deinit();
-        const result = try computeRound(allocator, ctx, &target, &draft, &drafts, &uniforms, shape, residual_key, bonus_key);
+        const next_key = try random.key(rand.int(u64));
+        defer next_key.deinit();
+        const result = try computeRound(allocator, ctx, &target, &draft, &drafts, &uniforms, shape, next_key);
         try std.testing.expect(result.used);
         const emitted: usize = if (result.k > 0) drafted else result.next_token;
         try std.testing.expect(emitted < counts.len);
@@ -1546,11 +1558,9 @@ test "computeRound fractional densities follow log acceptance ratio" {
 
     for ([_]f32{ 0.49, 0.51 }) |uniform| {
         const expected_k: usize = if (@log(uniform) < @log(p[1] / q[1])) 1 else 0;
-        const residual_key = try random.key(200);
-        defer residual_key.deinit();
-        const bonus_key = try random.key(201);
-        defer bonus_key.deinit();
-        const result = try computeRound(allocator, ctx, &target, &draft, &drafts, &[_]f32{uniform}, shape, residual_key, bonus_key);
+        const next_key = try random.key(200);
+        defer next_key.deinit();
+        const result = try computeRound(allocator, ctx, &target, &draft, &drafts, &[_]f32{uniform}, shape, next_key);
         try std.testing.expect(result.used);
         try std.testing.expectEqual(expected_k, result.k);
     }
@@ -1565,11 +1575,9 @@ fn expectUnused(
 ) !void {
     const allocator = std.testing.allocator;
     const ctx = EagerContext.init(allocator);
-    const residual_key = try random.key(300);
-    defer residual_key.deinit();
-    const bonus_key = try random.key(301);
-    defer bonus_key.deinit();
-    const result = computeRound(allocator, ctx, target, draft, drafts, uniforms, shape, residual_key, bonus_key) catch {
+    const next_key = try random.key(300);
+    defer next_key.deinit();
+    const result = computeRound(allocator, ctx, target, draft, drafts, uniforms, shape, next_key) catch {
         try std.testing.expect(false);
         return;
     };
@@ -1725,20 +1733,18 @@ test "computeRound sparse handles draft tokens missing from either support" {
     var q_absent = [_]Array{try probabilityRow(&q_absent_probs)};
     defer for (&q_absent) |*row| row.deinit();
     const shape = SamplingShape{ .temperature = 1.0, .top_k = 2, .top_p = 1.0 };
-    const residual_key = try random.key(250);
-    defer residual_key.deinit();
-    const bonus_key = try random.key(251);
-    defer bonus_key.deinit();
+    const next_key = try random.key(250);
+    defer next_key.deinit();
 
-    const p_absent = try computeRoundSparse(allocator, ctx, &target, &q_present, &[_]u32{2}, &[_]f32{0.0}, shape, residual_key, bonus_key);
+    const p_absent = try computeRoundSparse(allocator, ctx, &target, &q_present, &[_]u32{2}, &[_]f32{0.0}, shape, next_key);
     try std.testing.expect(p_absent.used);
     try std.testing.expectEqual(@as(usize, 0), p_absent.k);
 
-    const q_missing = try computeRoundSparse(allocator, ctx, &target, &q_present, &[_]u32{0}, &[_]f32{1.0}, shape, residual_key, bonus_key);
+    const q_missing = try computeRoundSparse(allocator, ctx, &target, &q_present, &[_]u32{0}, &[_]f32{1.0}, shape, next_key);
     try std.testing.expect(q_missing.used);
     try std.testing.expectEqual(@as(usize, 1), q_missing.k);
 
-    const both_absent = try computeRoundSparse(allocator, ctx, &target, &q_absent, &[_]u32{2}, &[_]f32{0.0}, shape, residual_key, bonus_key);
+    const both_absent = try computeRoundSparse(allocator, ctx, &target, &q_absent, &[_]u32{2}, &[_]f32{0.0}, shape, next_key);
     try std.testing.expect(both_absent.used);
     try std.testing.expectEqual(@as(usize, 0), both_absent.k);
 }
@@ -1829,10 +1835,8 @@ fn expectPairedSparseDenseMarginals(depth: usize, shape: SamplingShape, seed: u6
     for (0..trials) |_| {
         for (drafts) |*draft| draft.* = sampleIndex(&draft_sample, rand.float(f32));
         for (uniforms) |*uniform| uniform.* = rand.float(f32);
-        const residual_key = try random.key(rand.int(u64));
-        defer residual_key.deinit();
-        const bonus_key = try random.key(rand.int(u64));
-        defer bonus_key.deinit();
+        const next_key = try random.key(rand.int(u64));
+        defer next_key.deinit();
         const dense = try computeRoundDense(
             allocator,
             ctx,
@@ -1841,8 +1845,7 @@ fn expectPairedSparseDenseMarginals(depth: usize, shape: SamplingShape, seed: u6
             drafts,
             uniforms,
             shape,
-            residual_key,
-            bonus_key,
+            next_key,
         );
         const sparse = try computeRoundSparse(
             allocator,
@@ -1852,8 +1855,7 @@ fn expectPairedSparseDenseMarginals(depth: usize, shape: SamplingShape, seed: u6
             drafts,
             uniforms,
             shape,
-            residual_key,
-            bonus_key,
+            next_key,
         );
         try std.testing.expect(dense.used);
         try std.testing.expect(sparse.used);

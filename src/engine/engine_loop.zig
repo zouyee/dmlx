@@ -3677,10 +3677,8 @@ pub const EngineLoop = struct {
                     std.c.getenv("DMLX_NO_ACCEPT_ROUND_GPU") != null,
                     copy_round,
                 )) {
-                    const residual_key = random.key(req.sampler.prng.random().int(u64)) catch break :blk;
-                    defer residual_key.deinit();
-                    const bonus_key = random.key(req.sampler.prng.random().int(u64)) catch break :blk;
-                    defer bonus_key.deinit();
+                    const next_key = random.key(req.sampler.prng.random().int(u64)) catch break :blk;
+                    defer next_key.deinit();
                     const result = accept_gpu.computeRound(
                         allocator,
                         self.ctx,
@@ -3693,8 +3691,7 @@ pub const EngineLoop = struct {
                             .top_k = req.sampler.top_k,
                             .top_p = req.sampler.top_p,
                         },
-                        residual_key,
-                        bonus_key,
+                        next_key,
                     ) catch break :blk;
                     if (result.used) gpu_round = result;
                 } else {
