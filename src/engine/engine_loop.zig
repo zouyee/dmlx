@@ -3706,19 +3706,23 @@ pub const EngineLoop = struct {
                     if (res.used) gpu_k = res.k;
                 }
                 if (std.c.getenv("DMLX_ACCEPT_DEBUG") != null) {
-                    for (0..@min(l, 2)) |i| {
-                        const cpu_a = mtpAcceptProb(target_rows.items[i], draft_logits.items[i], drafts.items[i], req.sampler.temperature, allocator) catch continue;
-                        const ti = drafts.items[i];
-                        const tr = target_rows.items[i].dataSlice(f32) catch continue;
-                        const qr = draft_logits.items[i].dataSlice(f32) catch continue;
-                        var tmax: f32 = -1e30;
-                        for (tr) |x| tmax = @max(tmax, x);
-                        const qmax = qmax: {
-                            var qm: f32 = -1e30;
-                            for (qr) |x| qm = @max(qm, x);
-                            break :qmax qm;
-                        };
-                        std.log.warn("accept dbg pos={d} tok={d} cpu_a={d:.4} gpu_k={?d} t_tok={d:.3} q_tok={d:.3} t_max={d:.3} q_max={d:.3}", .{ i, ti, cpu_a, gpu_k, tr[ti], qr[ti], tmax, qmax });
+                    if (gpu_round) |round| {
+                        std.log.warn("accept dbg round gpu_round_k={d} distribution=filtered", .{round.k});
+                    } else {
+                        for (0..@min(l, 2)) |i| {
+                            const cpu_a = mtpAcceptProb(target_rows.items[i], draft_logits.items[i], drafts.items[i], req.sampler.temperature, allocator) catch continue;
+                            const ti = drafts.items[i];
+                            const tr = target_rows.items[i].dataSlice(f32) catch continue;
+                            const qr = draft_logits.items[i].dataSlice(f32) catch continue;
+                            var tmax: f32 = -1e30;
+                            for (tr) |x| tmax = @max(tmax, x);
+                            const qmax = qmax: {
+                                var qm: f32 = -1e30;
+                                for (qr) |x| qm = @max(qm, x);
+                                break :qmax qm;
+                            };
+                            std.log.warn("accept dbg legacy pos={d} tok={d} cpu_a={d:.4} gpu_k={?d} t_tok={d:.3} q_tok={d:.3} t_max={d:.3} q_max={d:.3}", .{ i, ti, cpu_a, gpu_k, tr[ti], qr[ti], tmax, qmax });
+                        }
                     }
                 }
             }
