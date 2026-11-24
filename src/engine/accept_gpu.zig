@@ -414,6 +414,52 @@ fn selectTargetSupport(
     return .{ .ids = sorted_ids, .logp = logp };
 }
 
+const JointSupport = struct {
+    target_ids: Array,
+    target_logp: Array,
+    draft_ids: Array,
+    draft_logp: Array,
+
+    fn deinit(self: *JointSupport) void {
+        self.target_ids.deinit();
+        self.target_logp.deinit();
+        self.draft_ids.deinit();
+        self.draft_logp.deinit();
+    }
+};
+
+fn selectJointSupport(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    target: Array,
+    draft: Array,
+    shape: SamplingShape,
+) !JointSupport {
+    const target_rows = target.shape()[0];
+    const draft_rows = draft.shape()[0];
+    const k: i32 = @intCast(@min(shape.top_k, @as(usize, @intCast(target.shape()[1]))));
+    const joined = try shape_mod.concatenateAxis(ctx, &[_]Array{ target, draft }, 0);
+    defer joined.deinit();
+    const support = try selectTargetSupport(allocator, ctx, joined, shape);
+    defer support.ids.deinit();
+    defer support.logp.deinit();
+
+    const target_ids = try ops.slice(ctx, support.ids, &[_]i32{ 0, 0 }, &[_]i32{ target_rows, k }, &[_]i32{ 1, 1 });
+    errdefer target_ids.deinit();
+    const target_logp = try ops.slice(ctx, support.logp, &[_]i32{ 0, 0 }, &[_]i32{ target_rows, k }, &[_]i32{ 1, 1 });
+    errdefer target_logp.deinit();
+    const draft_ids = try ops.slice(ctx, support.ids, &[_]i32{ target_rows, 0 }, &[_]i32{ target_rows + draft_rows, k }, &[_]i32{ 1, 1 });
+    errdefer draft_ids.deinit();
+    const draft_logp = try ops.slice(ctx, support.logp, &[_]i32{ target_rows, 0 }, &[_]i32{ target_rows + draft_rows, k }, &[_]i32{ 1, 1 });
+    errdefer draft_logp.deinit();
+    return .{
+        .target_ids = target_ids,
+        .target_logp = target_logp,
+        .draft_ids = draft_ids,
+        .draft_logp = draft_logp,
+    };
+}
+
 fn residualDistribution(ctx: EagerContext, p_lp: Array, q_lp: Array) !Array {
     const zero = try ops.scalarF32(ctx, 0.0);
     defer zero.deinit();
@@ -590,21 +636,17 @@ fn computeRoundSparse(
     defer t_cat.deinit();
     const t_flat = try ops.reshape(ctx, t_cat, &[_]i32{ @intCast(l + 1), v });
     defer t_flat.deinit();
-    const support = try selectTargetSupport(allocator, ctx, t_flat, shape);
-    defer support.ids.deinit();
-    defer support.logp.deinit();
-    const support_k = support.ids.shape()[1];
-
     const q_cat = try shape_mod.concatenateAxis(ctx, draft_rows, 0);
     defer q_cat.deinit();
     const q_flat = try ops.reshape(ctx, q_cat, &[_]i32{ li, v });
     defer q_flat.deinit();
-    const q_lp = try filteredLogprobs(allocator, ctx, q_flat, shape);
-    defer q_lp.deinit();
+    var support = try selectJointSupport(allocator, ctx, t_flat, q_flat, shape);
+    defer support.deinit();
+    const support_k = support.target_ids.shape()[1];
 
-    const p_head = try ops.slice(ctx, support.logp, &[_]i32{ 0, 0 }, &[_]i32{ li, support_k }, &[_]i32{ 1, 1 });
+    const p_head = try ops.slice(ctx, support.target_logp, &[_]i32{ 0, 0 }, &[_]i32{ li, support_k }, &[_]i32{ 1, 1 });
     defer p_head.deinit();
-    const ids_head = try ops.slice(ctx, support.ids, &[_]i32{ 0, 0 }, &[_]i32{ li, support_k }, &[_]i32{ 1, 1 });
+    const ids_head = try ops.slice(ctx, support.target_ids, &[_]i32{ 0, 0 }, &[_]i32{ li, support_k }, &[_]i32{ 1, 1 });
     defer ids_head.deinit();
     const draft_ids = try Array.fromData(allocator, u32, drafts, &[_]i32{li});
     defer draft_ids.deinit();
@@ -612,23 +654,29 @@ fn computeRoundSparse(
     defer draft_ids_i32.deinit();
     const draft_ids_2d = try ops.reshape(ctx, draft_ids_i32, &[_]i32{ li, 1 });
     defer draft_ids_2d.deinit();
-    const hit = try comparison.equal(ctx, ids_head, draft_ids_2d);
-    defer hit.deinit();
-    const any_hit = try comparison.anyAxis(ctx, hit, -1, false);
-    defer any_hit.deinit();
+    const p_hit = try comparison.equal(ctx, ids_head, draft_ids_2d);
+    defer p_hit.deinit();
+    const p_any_hit = try comparison.anyAxis(ctx, p_hit, -1, false);
+    defer p_any_hit.deinit();
+    const q_hit = try comparison.equal(ctx, support.draft_ids, draft_ids_2d);
+    defer q_hit.deinit();
+    const q_any_hit = try comparison.anyAxis(ctx, q_hit, -1, false);
+    defer q_any_hit.deinit();
     const zero = try ops.scalarF32(ctx, 0.0);
     defer zero.deinit();
     const neg_inf = try ops.scalarF32(ctx, -std.math.inf(f32));
     defer neg_inf.deinit();
-    const matching_lp = try ops.where(ctx, hit, p_head, zero);
-    defer matching_lp.deinit();
-    const matched_sum = try reduce.sumAxis(ctx, matching_lp, -1, false);
-    defer matched_sum.deinit();
-    const p_at = try ops.where(ctx, any_hit, matched_sum, neg_inf);
+    const p_matching_lp = try ops.where(ctx, p_hit, p_head, zero);
+    defer p_matching_lp.deinit();
+    const p_matched_sum = try reduce.sumAxis(ctx, p_matching_lp, -1, false);
+    defer p_matched_sum.deinit();
+    const p_at = try ops.where(ctx, p_any_hit, p_matched_sum, neg_inf);
     defer p_at.deinit();
-    const q_at_raw = try shape_mod.takeAlongAxis(ctx, q_lp, draft_ids_2d, -1);
-    defer q_at_raw.deinit();
-    const q_at = try ops.reshape(ctx, q_at_raw, &[_]i32{li});
+    const q_matching_lp = try ops.where(ctx, q_hit, support.draft_logp, zero);
+    defer q_matching_lp.deinit();
+    const q_matched_sum = try reduce.sumAxis(ctx, q_matching_lp, -1, false);
+    defer q_matched_sum.deinit();
+    const q_at = try ops.where(ctx, q_any_hit, q_matched_sum, neg_inf);
     defer q_at.deinit();
     const ratio = try ops.subtract(ctx, p_at, q_at);
     defer ratio.deinit();
@@ -641,7 +689,11 @@ fn computeRoundSparse(
     defer ratio_nonnegative.deinit();
     const stochastic_accept = try comparison.less(ctx, log_uniforms, ratio);
     defer stochastic_accept.deinit();
-    const accepted = try comparison.logicalOr(ctx, ratio_nonnegative, stochastic_accept);
+    const ratio_accept = try comparison.logicalOr(ctx, ratio_nonnegative, stochastic_accept);
+    defer ratio_accept.deinit();
+    const either_support_hit = try comparison.logicalOr(ctx, p_any_hit, q_any_hit);
+    defer either_support_hit.deinit();
+    const accepted = try comparison.logicalAnd(ctx, ratio_accept, either_support_hit);
     defer accepted.deinit();
     const accepted_i32 = try ops.astype(ctx, accepted, .int32);
     defer accepted_i32.deinit();
@@ -652,7 +704,21 @@ fn computeRoundSparse(
     const k_vec = try ops.reshape(ctx, k, &[_]i32{1});
     defer k_vec.deinit();
 
-    const q_at_support = try shape_mod.takeAlongAxis(ctx, q_lp, ids_head, -1);
+    const target_ids_3d = try ops.reshape(ctx, ids_head, &[_]i32{ li, support_k, 1 });
+    defer target_ids_3d.deinit();
+    const draft_support_ids_3d = try ops.reshape(ctx, support.draft_ids, &[_]i32{ li, 1, support_k });
+    defer draft_support_ids_3d.deinit();
+    const support_hit = try comparison.equal(ctx, target_ids_3d, draft_support_ids_3d);
+    defer support_hit.deinit();
+    const support_any_hit = try comparison.anyAxis(ctx, support_hit, -1, false);
+    defer support_any_hit.deinit();
+    const draft_logp_3d = try ops.reshape(ctx, support.draft_logp, &[_]i32{ li, 1, support_k });
+    defer draft_logp_3d.deinit();
+    const support_matching_lp = try ops.where(ctx, support_hit, draft_logp_3d, zero);
+    defer support_matching_lp.deinit();
+    const support_matched_sum = try reduce.sumAxis(ctx, support_matching_lp, -1, false);
+    defer support_matched_sum.deinit();
+    const q_at_support = try ops.where(ctx, support_any_hit, support_matched_sum, neg_inf);
     defer q_at_support.deinit();
     const residual_dist = try residualDistribution(ctx, p_head, q_at_support);
     defer residual_dist.deinit();
@@ -669,9 +735,9 @@ fn computeRoundSparse(
     const residual_tokens = try ops.reshape(ctx, residual_ids_2d, &[_]i32{li});
     defer residual_tokens.deinit();
 
-    const bonus_row = try ops.slice(ctx, support.logp, &[_]i32{ li, 0 }, &[_]i32{ li + 1, support_k }, &[_]i32{ 1, 1 });
+    const bonus_row = try ops.slice(ctx, support.target_logp, &[_]i32{ li, 0 }, &[_]i32{ li + 1, support_k }, &[_]i32{ 1, 1 });
     defer bonus_row.deinit();
-    const bonus_ids = try ops.slice(ctx, support.ids, &[_]i32{ li, 0 }, &[_]i32{ li + 1, support_k }, &[_]i32{ 1, 1 });
+    const bonus_ids = try ops.slice(ctx, support.target_ids, &[_]i32{ li, 0 }, &[_]i32{ li + 1, support_k }, &[_]i32{ 1, 1 });
     defer bonus_ids.deinit();
     const bonus_position = try random.categorical(ctx, bonus_row, -1, bonus_key);
     defer bonus_position.deinit();
@@ -783,6 +849,28 @@ fn timeSupportStage(
     }
 }
 
+fn timeJointSupportStage(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    samples: []f64,
+    call: anytype,
+) !void {
+    {
+        var warmup = try call.run(ctx);
+        defer warmup.deinit();
+        try eval_mod.asyncEval(allocator, &[_]Array{ warmup.target_ids, warmup.target_logp, warmup.draft_ids, warmup.draft_logp });
+        try warmup.draft_logp.eval();
+    }
+    for (samples) |*sample| {
+        const start = monotonicNs();
+        var value = try call.run(ctx);
+        defer value.deinit();
+        try eval_mod.asyncEval(allocator, &[_]Array{ value.target_ids, value.target_logp, value.draft_ids, value.draft_logp });
+        try value.draft_logp.eval();
+        sample.* = @as(f64, @floatFromInt(monotonicNs() - start)) / 1e6;
+    }
+}
+
 fn timeCompleteRound(samples: []f64, call: anytype) !void {
     const warmup = try call.run();
     if (!warmup.used) return error.BenchmarkRoundUnused;
@@ -882,6 +970,20 @@ const TargetSupportCall = struct {
             self.fixture.allocator,
             ctx,
             self.fixture.target_matrix,
+            self.fixture.shape,
+        );
+    }
+};
+
+const JointSupportCall = struct {
+    fixture: *const BenchmarkFixture,
+
+    fn run(self: @This(), ctx: EagerContext) !JointSupport {
+        return selectJointSupport(
+            self.fixture.allocator,
+            ctx,
+            self.fixture.target_matrix,
+            self.fixture.draft_matrix,
             self.fixture.shape,
         );
     }
@@ -1024,22 +1126,37 @@ pub fn runBenchmark(
     const draft_scaled = try benchmarkScaleRows(ctx, draft_matrix, shape.temperature);
     defer draft_scaled.deinit();
 
-    const support = try selectTargetSupport(allocator, ctx, target_matrix, shape);
-    defer support.ids.deinit();
-    defer support.logp.deinit();
-    const q_lp = try filteredLogprobs(allocator, ctx, draft_matrix, shape);
-    defer q_lp.deinit();
-    const p_head = try ops.slice(ctx, support.logp, &[_]i32{ 0, 0 }, &[_]i32{ benchmark_l, benchmark_k }, &[_]i32{ 1, 1 });
+    var support = try selectJointSupport(allocator, ctx, target_matrix, draft_matrix, shape);
+    defer support.deinit();
+    const p_head = try ops.slice(ctx, support.target_logp, &[_]i32{ 0, 0 }, &[_]i32{ benchmark_l, benchmark_k }, &[_]i32{ 1, 1 });
     defer p_head.deinit();
-    const ids_head = try ops.slice(ctx, support.ids, &[_]i32{ 0, 0 }, &[_]i32{ benchmark_l, benchmark_k }, &[_]i32{ 1, 1 });
+    const ids_head = try ops.slice(ctx, support.target_ids, &[_]i32{ 0, 0 }, &[_]i32{ benchmark_l, benchmark_k }, &[_]i32{ 1, 1 });
     defer ids_head.deinit();
-    const q_at_support = try shape_mod.takeAlongAxis(ctx, q_lp, ids_head, -1);
+    const target_ids_3d = try ops.reshape(ctx, ids_head, &[_]i32{ benchmark_l, benchmark_k, 1 });
+    defer target_ids_3d.deinit();
+    const draft_ids_3d = try ops.reshape(ctx, support.draft_ids, &[_]i32{ benchmark_l, 1, benchmark_k });
+    defer draft_ids_3d.deinit();
+    const support_hit = try comparison.equal(ctx, target_ids_3d, draft_ids_3d);
+    defer support_hit.deinit();
+    const support_any_hit = try comparison.anyAxis(ctx, support_hit, -1, false);
+    defer support_any_hit.deinit();
+    const zero = try ops.scalarF32(ctx, 0.0);
+    defer zero.deinit();
+    const neg_inf = try ops.scalarF32(ctx, -std.math.inf(f32));
+    defer neg_inf.deinit();
+    const draft_logp_3d = try ops.reshape(ctx, support.draft_logp, &[_]i32{ benchmark_l, 1, benchmark_k });
+    defer draft_logp_3d.deinit();
+    const support_matching_lp = try ops.where(ctx, support_hit, draft_logp_3d, zero);
+    defer support_matching_lp.deinit();
+    const support_matched_sum = try reduce.sumAxis(ctx, support_matching_lp, -1, false);
+    defer support_matched_sum.deinit();
+    const q_at_support = try ops.where(ctx, support_any_hit, support_matched_sum, neg_inf);
     defer q_at_support.deinit();
     const residual_dist = try residualDistribution(ctx, p_head, q_at_support);
     defer residual_dist.deinit();
     const residual_log = try ops.log(ctx, residual_dist);
     defer residual_log.deinit();
-    const bonus_row = try ops.slice(ctx, support.logp, &[_]i32{ benchmark_l, 0 }, &[_]i32{ benchmark_l + 1, benchmark_k }, &[_]i32{ 1, 1 });
+    const bonus_row = try ops.slice(ctx, support.target_logp, &[_]i32{ benchmark_l, 0 }, &[_]i32{ benchmark_l + 1, benchmark_k }, &[_]i32{ 1, 1 });
     defer bonus_row.deinit();
     const residual_key = try random.key(0x5eed1234);
     defer residual_key.deinit();
@@ -1047,10 +1164,12 @@ pub fn runBenchmark(
     defer bonus_key.deinit();
 
     for ([_]Array{
-        target_matrix, draft_matrix, target_scaled, draft_scaled, support.ids,  support.logp,
-        q_lp,          p_head,       ids_head,      q_at_support, residual_log, bonus_row,
+        target_matrix,      draft_matrix,        target_scaled,     draft_scaled,
+        support.target_ids, support.target_logp, support.draft_ids, support.draft_logp,
+        p_head,             ids_head,            q_at_support,      residual_log,
+        bonus_row,
     }) |value| try value.eval();
-    const support_ids = try support.ids.dataSlice(i32);
+    const support_ids = try support.target_ids.dataSlice(i32);
     for (&drafts, 0..) |*draft, i| draft.* = @intCast(support_ids[i * benchmark_k]);
 
     var sampler = sampling_mod.SamplerConfig.init(0x5eed9abc);
@@ -1091,16 +1210,21 @@ pub fn runBenchmark(
     try printBenchmarkSamples(allocator, writer, "independent target selectTargetSupport ids+logp (diagnostic barrier)", &support_samples);
 
     try runArrayBenchmark(allocator, writer, ctx, &fixture, .draft_filtered, "independent draft filteredLogprobs dense [L,V] (diagnostic barrier)");
+
+    var joint_support_samples = [_]f64{0.0} ** benchmark_samples;
+    try timeJointSupportStage(allocator, ctx, &joint_support_samples, JointSupportCall{ .fixture = &fixture });
+    try printBenchmarkSamples(allocator, writer, "joint selectJointSupport target+draft ids+logp (diagnostic barrier)", &joint_support_samples);
+
     try runArrayBenchmark(allocator, writer, ctx, &fixture, .residual, "component all-candidate residualDistribution [L,K] (diagnostic barrier)");
     try runArrayBenchmark(allocator, writer, ctx, &fixture, .residual_categorical, "component all-candidate residual categorical [L] (diagnostic barrier)");
     try runArrayBenchmark(allocator, writer, ctx, &fixture, .bonus_categorical, "component bonus categorical [1] (diagnostic barrier)");
 
     try timeCompleteRound(&complete_samples, NewRoundCall{ .fixture = &fixture, .ctx = ctx });
-    try printBenchmarkSamples(allocator, writer, "all-candidate computeRound (complete internal readback)", &complete_samples);
+    try printBenchmarkSamples(allocator, writer, "joint sparse computeRound (complete internal readback)", &complete_samples);
     try timeCompleteRound(&complete_samples, LegacyRoundCall{ .fixture = &fixture, .ctx = ctx });
     try printBenchmarkSamples(allocator, writer, "complete old round: legacy verdict + selected-row top-k sampling", &complete_samples);
     try timeCompleteRound(&complete_samples, NewRoundCall{ .fixture = &fixture, .ctx = ctx });
-    try printBenchmarkSamples(allocator, writer, "complete new round: all-candidate computeRound", &complete_samples);
+    try printBenchmarkSamples(allocator, writer, "complete new round: joint sparse all-candidate computeRound", &complete_samples);
     try writer.flush();
 }
 
@@ -1537,6 +1661,88 @@ test "selectTargetSupport preserves lower ids at top-k boundary ties" {
     try std.testing.expectEqualSlices(i32, &[_]i32{ 0, 1 }, ids);
     try std.testing.expectApproxEqAbs(@log(@as(f32, 2.0 / 3.0)), logp[0], 1e-6);
     try std.testing.expectApproxEqAbs(@log(@as(f32, 1.0 / 3.0)), logp[1], 1e-6);
+}
+
+test "selectJointSupport matches independent target and draft support selection" {
+    const allocator = std.testing.allocator;
+    const ctx = EagerContext.init(allocator);
+    const target_probs = [_][6]f32{
+        .{ 0.02, 0.08, 0.1, 0.3, 0.2, 0.3 },
+        .{ 0.25, 0.25, 0.25, 0.25, 0.0, 0.0 },
+        .{ 0.4, 0.05, 0.2, 0.05, 0.2, 0.1 },
+    };
+    const draft_probs = [_][6]f32{
+        .{ 0.05, 0.35, 0.05, 0.15, 0.35, 0.05 },
+        .{ 0.1, 0.2, 0.3, 0.4, 0.0, 0.0 },
+    };
+    var target_rows: [target_probs.len]Array = undefined;
+    var target_count: usize = 0;
+    defer for (target_rows[0..target_count]) |*row| row.deinit();
+    for (target_probs, 0..) |probs, i| {
+        target_rows[i] = try probabilityRow(&probs);
+        target_count += 1;
+    }
+    var draft_rows: [draft_probs.len]Array = undefined;
+    var draft_count: usize = 0;
+    defer for (draft_rows[0..draft_count]) |*row| row.deinit();
+    for (draft_probs, 0..) |probs, i| {
+        draft_rows[i] = try probabilityRow(&probs);
+        draft_count += 1;
+    }
+    const target_joined = try shape_mod.concatenateAxis(ctx, &target_rows, 0);
+    defer target_joined.deinit();
+    const target = try ops.reshape(ctx, target_joined, &[_]i32{ target_probs.len, 6 });
+    defer target.deinit();
+    const draft_joined = try shape_mod.concatenateAxis(ctx, &draft_rows, 0);
+    defer draft_joined.deinit();
+    const draft = try ops.reshape(ctx, draft_joined, &[_]i32{ draft_probs.len, 6 });
+    defer draft.deinit();
+    const shape = SamplingShape{ .temperature = 0.8, .top_k = 4, .top_p = 0.75 };
+
+    var joint = try selectJointSupport(allocator, ctx, target, draft, shape);
+    defer joint.deinit();
+    const target_support = try selectTargetSupport(allocator, ctx, target, shape);
+    defer target_support.ids.deinit();
+    defer target_support.logp.deinit();
+    const draft_support = try selectTargetSupport(allocator, ctx, draft, shape);
+    defer draft_support.ids.deinit();
+    defer draft_support.logp.deinit();
+
+    try std.testing.expectEqualSlices(i32, try target_support.ids.dataSlice(i32), try joint.target_ids.dataSlice(i32));
+    try std.testing.expectEqualSlices(f32, try target_support.logp.dataSlice(f32), try joint.target_logp.dataSlice(f32));
+    try std.testing.expectEqualSlices(i32, try draft_support.ids.dataSlice(i32), try joint.draft_ids.dataSlice(i32));
+    try std.testing.expectEqualSlices(f32, try draft_support.logp.dataSlice(f32), try joint.draft_logp.dataSlice(f32));
+}
+
+test "computeRound sparse handles draft tokens missing from either support" {
+    const allocator = std.testing.allocator;
+    const ctx = EagerContext.init(allocator);
+    const target_probs = [_]f32{ 0.6, 0.3, 0.1 };
+    const q_present_probs = [_]f32{ 0.1, 0.3, 0.6 };
+    const q_absent_probs = [_]f32{ 0.6, 0.3, 0.1 };
+    var target = [_]Array{ try probabilityRow(&target_probs), try probabilityRow(&target_probs) };
+    defer for (&target) |*row| row.deinit();
+    var q_present = [_]Array{try probabilityRow(&q_present_probs)};
+    defer for (&q_present) |*row| row.deinit();
+    var q_absent = [_]Array{try probabilityRow(&q_absent_probs)};
+    defer for (&q_absent) |*row| row.deinit();
+    const shape = SamplingShape{ .temperature = 1.0, .top_k = 2, .top_p = 1.0 };
+    const residual_key = try random.key(250);
+    defer residual_key.deinit();
+    const bonus_key = try random.key(251);
+    defer bonus_key.deinit();
+
+    const p_absent = try computeRoundSparse(allocator, ctx, &target, &q_present, &[_]u32{2}, &[_]f32{0.0}, shape, residual_key, bonus_key);
+    try std.testing.expect(p_absent.used);
+    try std.testing.expectEqual(@as(usize, 0), p_absent.k);
+
+    const q_missing = try computeRoundSparse(allocator, ctx, &target, &q_present, &[_]u32{0}, &[_]f32{1.0}, shape, residual_key, bonus_key);
+    try std.testing.expect(q_missing.used);
+    try std.testing.expectEqual(@as(usize, 1), q_missing.k);
+
+    const both_absent = try computeRoundSparse(allocator, ctx, &target, &q_absent, &[_]u32{2}, &[_]f32{0.0}, shape, residual_key, bonus_key);
+    try std.testing.expect(both_absent.used);
+    try std.testing.expectEqual(@as(usize, 0), both_absent.k);
 }
 
 fn expectedFiltered32(probs: *const [32]f32, shape: SamplingShape) [32]f32 {
