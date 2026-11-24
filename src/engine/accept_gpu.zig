@@ -2,21 +2,18 @@
 //
 // GPU-side acceptance for sampled (temp>0) speculative decoding.
 //
-// The CPU path computes min(1, p(d)/q(d)) per draft position with full-vocab
-// softmaxes on the host, pulling every verify row across the bus (measured
-// 23-31 ms/round at 2k context, 33-135 ms at 8k). This module instead runs
-// the same math as a short stock-op pipeline — per-row max/exp/sum reductions
-// plus a token-index slice, all on the GPU — and reads back ONE [6L] f32
-// array. The host then applies the uniforms and finds the first rejection.
-// The engine pulls at most ONE verify row per round afterwards (bonus sample
-// or adjusted resample), so a round costs ~2-5 ms of acceptance instead of
-// L row round-trips.
+// Legacy acceptance-only compute replaces the CPU path's per-position
+// min(1, p(d)/q(d)) full-vocab host softmaxes with GPU reductions and one
+// [6L] f32 readback. The host applies uniforms and finds the first rejection;
+// the engine then pulls at most one verify row for the next token.
 //
-// Numerics: identical formula to mtpAcceptProb (softmax at temperature T via
-// pre-scaling), f32 reductions in a different order — accept probabilities
-// match the CPU path to ~1e-6, far below the uniform noise that decides
-// acceptance. Any setup failure returns .used=false and the engine runs the
-// original CPU loop unchanged.
+// Dense computeRound additionally applies temperature and the configured
+// top-k/top-p filters independently to target and draft rows, resolves the
+// residual or bonus sample on GPU, and reads back one [L+2] i32 result.
+//
+// Numerics: legacy compute matches mtpAcceptProb to ~1e-6 despite f32
+// reduction order. Any setup failure returns .used=false and the engine runs
+// the original CPU loop unchanged.
 
 const std = @import("std");
 const c = @import("mlx").c;
@@ -167,6 +164,81 @@ pub fn compute(
     return .{ .k = k, .used = true };
 }
 
+fn deterministicTopKIds(allocator: std.mem.Allocator, ctx: EagerContext, scaled: Array, k: i32) !Array {
+    const row_count = scaled.shape()[0];
+    const v = scaled.shape()[1];
+    const partition = try sort.argpartitionAxis(ctx, scaled, v - k, -1);
+    defer partition.deinit();
+    const partition_i32 = try ops.astype(ctx, partition, .int32);
+    defer partition_i32.deinit();
+    const partitioned_ids = try ops.slice(ctx, partition_i32, &[_]i32{ 0, v - k }, &[_]i32{ row_count, v }, &[_]i32{ 1, 1 });
+    defer partitioned_ids.deinit();
+    const partitioned_scores = try shape_mod.takeAlongAxis(ctx, scaled, partitioned_ids, -1);
+    defer partitioned_scores.deinit();
+    const boundary = try reduce.minAxis(ctx, partitioned_scores, -1, true);
+    defer boundary.deinit();
+
+    const above = try comparison.greater(ctx, scaled, boundary);
+    defer above.deinit();
+    const equal = try comparison.equal(ctx, scaled, boundary);
+    defer equal.deinit();
+    const above_i32 = try ops.astype(ctx, above, .int32);
+    defer above_i32.deinit();
+    const above_count = try reduce.sumAxis(ctx, above_i32, -1, true);
+    defer above_count.deinit();
+    const k_scalar = try ops.scalarI32(ctx, k);
+    defer k_scalar.deinit();
+    const allowed_ties = try ops.subtract(ctx, k_scalar, above_count);
+    defer allowed_ties.deinit();
+    const equal_i32 = try ops.astype(ctx, equal, .int32);
+    defer equal_i32.deinit();
+    const tie_rank = try reduce.cumsum(ctx, equal_i32, -1, false, true);
+    defer tie_rank.deinit();
+    const tie_allowed = try comparison.lessEqual(ctx, tie_rank, allowed_ties);
+    defer tie_allowed.deinit();
+    const selected_tie = try comparison.logicalAnd(ctx, equal, tie_allowed);
+    defer selected_tie.deinit();
+    const keep = try comparison.logicalOr(ctx, above, selected_tie);
+    defer keep.deinit();
+
+    const zero = try ops.scalarI32(ctx, 0);
+    defer zero.deinit();
+    const one = try ops.scalarI32(ctx, 1);
+    defer one.deinit();
+    const keep_i32 = try ops.astype(ctx, keep, .int32);
+    defer keep_i32.deinit();
+    const inclusive_rank = try reduce.cumsum(ctx, keep_i32, -1, false, true);
+    defer inclusive_rank.deinit();
+    const rank = try ops.subtract(ctx, inclusive_rank, one);
+    defer rank.deinit();
+    const safe_rank = try ops.where(ctx, keep, rank, zero);
+    defer safe_rank.deinit();
+
+    const row_ids = try ops.arange(ctx, 0, row_count, 1, .int32);
+    defer row_ids.deinit();
+    const row_ids_2d = try ops.reshape(ctx, row_ids, &[_]i32{ row_count, 1 });
+    defer row_ids_2d.deinit();
+    const row_offsets = try ops.multiply(ctx, row_ids_2d, k_scalar);
+    defer row_offsets.deinit();
+    const slots_2d = try ops.add(ctx, safe_rank, row_offsets);
+    defer slots_2d.deinit();
+    const slots = try ops.reshape(ctx, slots_2d, &[_]i32{row_count * v});
+    defer slots.deinit();
+    const vocab_ids = try ops.arange(ctx, 0, v, 1, .int32);
+    defer vocab_ids.deinit();
+    const vocab_ids_2d = try ops.broadcastTo(ctx, vocab_ids, &[_]i32{ row_count, v });
+    defer vocab_ids_2d.deinit();
+    const selected_values = try ops.where(ctx, keep, vocab_ids_2d, zero);
+    defer selected_values.deinit();
+    const updates = try ops.reshape(ctx, selected_values, &[_]i32{ row_count * v, 1 });
+    defer updates.deinit();
+    const zeros = try array_mod.zeros(allocator, &[_]i32{row_count * k}, .int32);
+    defer zeros.deinit();
+    const flat_ids = try shape_mod.scatterAdd(ctx, zeros, slots, updates, 0);
+    defer flat_ids.deinit();
+    return ops.reshape(ctx, flat_ids, &[_]i32{ row_count, k });
+}
+
 fn filteredLogprobs(
     allocator: std.mem.Allocator,
     ctx: EagerContext,
@@ -187,11 +259,7 @@ fn filteredLogprobs(
     }
 
     const k: i32 = @intCast(@min(shape.top_k, @as(usize, @intCast(v))));
-    const partition = try sort.argpartitionAxis(ctx, scaled, v - k, -1);
-    defer partition.deinit();
-    const partition_i32 = try ops.astype(ctx, partition, .int32);
-    defer partition_i32.deinit();
-    const selected_ids = try ops.slice(ctx, partition_i32, &[_]i32{ 0, v - k }, &[_]i32{ row_count, v }, &[_]i32{ 1, 1 });
+    const selected_ids = try deterministicTopKIds(allocator, ctx, scaled, k);
     defer selected_ids.deinit();
     const selected_scores = try shape_mod.takeAlongAxis(ctx, scaled, selected_ids, -1);
     defer selected_scores.deinit();
@@ -304,6 +372,11 @@ pub fn computeRound(
         !std.math.isFinite(shape.top_p) or shape.top_p <= 0 or shape.top_p > 1)
     {
         return .{ .k = 0, .next_token = 0, .used = false };
+    }
+    for (uniforms) |uniform| {
+        if (!std.math.isFinite(uniform) or uniform < 0 or uniform > 1) {
+            return .{ .k = 0, .next_token = 0, .used = false };
+        }
     }
     if (target_rows[0].ndim() != 1 or target_rows[0].dtype() != .float32) {
         return .{ .k = 0, .next_token = 0, .used = false };
@@ -615,6 +688,38 @@ fn expectedTopP4(probs: *const [4]f32, top_p: f32) [4]f32 {
     return expected;
 }
 
+fn expectFilteredLogprobs(probs: *const [4]f32, shape: SamplingShape, expected: *const [4]f32) !void {
+    const allocator = std.testing.allocator;
+    const ctx = EagerContext.init(allocator);
+    const rows_1d = try probabilityRow(probs);
+    defer rows_1d.deinit();
+    const rows = try ops.reshape(ctx, rows_1d, &[_]i32{ 1, 4 });
+    defer rows.deinit();
+    const filtered = try filteredLogprobs(allocator, ctx, rows, shape);
+    defer filtered.deinit();
+    const actual = try filtered.dataSlice(f32);
+    try std.testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |p, logp| {
+        if (p == 0) {
+            try std.testing.expect(std.math.isNegativeInf(logp));
+        } else {
+            try std.testing.expectApproxEqAbs(@log(p), logp, 1e-5);
+        }
+    }
+}
+
+test "filteredLogprobs top-k boundary ties select lower token ids" {
+    const probs = [_]f32{ 0.4, 0.2, 0.2, 0.2 };
+    const expected = [_]f32{ 2.0 / 3.0, 1.0 / 3.0, 0.0, 0.0 };
+    try expectFilteredLogprobs(&probs, .{ .temperature = 1.0, .top_k = 2, .top_p = 1.0 }, &expected);
+}
+
+test "filteredLogprobs top-p cutoff ties order lower token ids first" {
+    const probs = [_]f32{ 0.25, 0.25, 0.25, 0.25 };
+    const expected = [_]f32{ 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0 };
+    try expectFilteredLogprobs(&probs, .{ .temperature = 1.0, .top_k = 4, .top_p = 0.5 }, &expected);
+}
+
 test "filteredLogprobs includes the top-p crossing token" {
     const allocator = std.testing.allocator;
     const ctx = EagerContext.init(allocator);
@@ -703,6 +808,9 @@ test "computeRound invalid inputs and unsupported shapes use fallback" {
     try expectUnused(&target, &draft, &[_]u32{0}, &[_]f32{0.5}, .{ .temperature = 1.0, .top_k = 3, .top_p = 1.1 });
     try expectUnused(target[0..1], &draft, &[_]u32{0}, &[_]f32{0.5}, valid_shape);
     try expectUnused(&target, &draft, &[_]u32{3}, &[_]f32{0.5}, valid_shape);
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -0.1, 1.1 }) |uniform| {
+        try expectUnused(&target, &draft, &[_]u32{0}, &[_]f32{uniform}, valid_shape);
+    }
 
     var short_draft = [_]Array{try probabilityRow(&[_]f32{ 0.4, 0.6 })};
     defer for (&short_draft) |*row| row.deinit();
