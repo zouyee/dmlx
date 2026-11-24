@@ -41,6 +41,10 @@ pub fn enabled() bool {
     return !disabled.?;
 }
 
+pub fn roundPathSelected(enable: bool, disable: bool, copy_round: bool) bool {
+    return enable and !disable and !copy_round;
+}
+
 pub const AcceptResult = struct {
     /// Number of accepted drafts before the first rejection (== drafts.len
     /// when every draft was accepted).
@@ -682,6 +686,14 @@ fn computeRoundSparse(
     defer result.deinit();
     const data = result.dataSlice(i32) catch return .{ .k = 0, .next_token = 0, .used = false };
     return decodeRoundData(data, l);
+}
+
+test "round path is opt-in and legacy controls take precedence" {
+    try std.testing.expect(!roundPathSelected(false, false, false));
+    try std.testing.expect(roundPathSelected(true, false, false));
+    try std.testing.expect(!roundPathSelected(false, true, false));
+    try std.testing.expect(!roundPathSelected(true, true, false));
+    try std.testing.expect(!roundPathSelected(true, false, true));
 }
 
 test "decodeRoundData selects residual or bonus token" {

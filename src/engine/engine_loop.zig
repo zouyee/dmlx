@@ -3672,7 +3672,11 @@ pub const EngineLoop = struct {
                 const uniforms = allocator.alloc(f32, l) catch break :blk;
                 defer allocator.free(uniforms);
                 for (uniforms) |*u| u.* = req.sampler.prng.random().float(f32);
-                if (std.c.getenv("DMLX_NO_ACCEPT_ROUND_GPU") == null and !copy_round) {
+                if (accept_gpu.roundPathSelected(
+                    std.c.getenv("DMLX_ACCEPT_ROUND_GPU") != null,
+                    std.c.getenv("DMLX_NO_ACCEPT_ROUND_GPU") != null,
+                    copy_round,
+                )) {
                     const residual_key = random.key(req.sampler.prng.random().int(u64)) catch break :blk;
                     defer residual_key.deinit();
                     const bonus_key = random.key(req.sampler.prng.random().int(u64)) catch break :blk;

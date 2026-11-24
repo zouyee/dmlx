@@ -2583,3 +2583,51 @@ under linear verify-byte costs. Conclusion: drafter top-1 quality is the
 binding constraint (p1 0.83 → 0.46 by d5); the top1→top8 gap is the
 ceiling a DNeo-class drafter (better top-1, no trees — see the DNeo note
 above) could approach. Raw: `artifacts/copy_bands_20261125/server_topk.log`.
+
+## Sampled MTP single-sync round resolution — opt-in after A/B (2026-11-24)
+
+Implementation landed in commits `358e057` through `7004526`:
+`src/engine/accept_gpu.zig` now has a `RoundResult` containing accepted length
+and the selected residual/bonus token. `computeRound` applies temperature and
+independent target/draft top-k/top-p filtering, resolves all candidates in one
+lazy graph, and reads back one `[L+2]` i32 result. Top-k <= 64 uses sparse
+target support; other eligible sampled shapes use dense rows. Explicit MLX
+random keys come from the request PRNG. Engine integration skips the dependent
+verify-row fetch and CPU residual sampler only for a valid GPU round result;
+greedy, stop handling, commit/rollback, and depth control are unchanged.
+
+Correctness evidence: focused tests cover first/middle/all acceptance,
+malformed result rejection, dense and sparse filtered marginals over 4096
+trials, top-k/top-p tie order, zero-residual fallback, fractional acceptance,
+and invalid-input fallback. `env -u MLX_METAL_FAST_SYNCH
+MLX_C_PREFIX=/opt/homebrew zig build test` passed after the final opt-in
+change. Real new/old/CPU requests in `artifacts/accept_h2h_20261124/task5_e2e.json`
+show valid sampled streaming/non-streaming length stops and natural stops with
+no post-stop content; greedy responses are byte-identical across all three
+paths (SHA-256 `eff941b2...b740`). Raw server logs are beside that JSON.
+
+Performance gate: the same ReleaseFast binary ran new/old/old/new at
+short/2k/8k, thinking off/on, temp 0.8, top-k 50, top-p 1.0, max 256. Every
+request produced 256 tokens with finish reason `length`. The new path did not
+remove the measured accept bottleneck: median accept increased 3.2–18.1% in
+all six cells instead of decreasing at least 30%. Thinking-on short/2k decode
+did not regress, but 8k fell from 27.40 to 26.30 tok/s (-4.0%, -1.10 tok/s),
+beyond the baseline 0.6 tok/s run spread. Full AB/BA values, phase metrics,
+acceptance, tokens/round, binary/model provenance, and raw log links are in
+`artifacts/accept_h2h_20261124/OPTIMIZATION.md`.
+
+Adoption decision: **default remains legacy GPU verdict + subsequent row
+sampling**. Set `DMLX_ACCEPT_ROUND_GPU=1` to opt into single-sync resolution.
+`DMLX_NO_ACCEPT_ROUND_GPU=1` still forces legacy and takes precedence if both
+round toggles are set; `DMLX_NO_ACCEPT_GPU=1` still forces CPU acceptance.
+A truth-table unit test covers default-off, opt-in, legacy precedence, and
+copy-round exclusion. Post-gate ReleaseFast smoke requests both completed 32
+tokens with `length`; debug logs confirm default `legacy` and opted-in `round`
+selection (`postgate_default_*` / `postgate_enabled_*` in the artifact directory).
+
+Remaining limitations: the opt-in path's filtered acceptance/residual
+semantics differ intentionally from legacy unfiltered acceptance, so sampled
+streams are statistically validated rather than byte-comparable. Its extra
+all-candidate graph/launch cost outweighed the saved synchronization on this
+M4 Pro workload. No custom Metal kernel was added; any future retry needs
+profiling of graph launches and residual candidate work, then a fresh A/B gate.
