@@ -431,26 +431,33 @@ const JointSupport = struct {
 fn selectJointSupport(
     allocator: std.mem.Allocator,
     ctx: EagerContext,
-    target: Array,
-    draft: Array,
+    target_rows: []const Array,
+    draft_rows: []const Array,
     shape: SamplingShape,
 ) !JointSupport {
-    const target_rows = target.shape()[0];
-    const draft_rows = draft.shape()[0];
-    const k: i32 = @intCast(@min(shape.top_k, @as(usize, @intCast(target.shape()[1]))));
-    const joined = try shape_mod.concatenateAxis(ctx, &[_]Array{ target, draft }, 0);
+    const target_count: i32 = @intCast(target_rows.len);
+    const draft_count: i32 = @intCast(draft_rows.len);
+    const v = target_rows[0].shape()[0];
+    const k: i32 = @intCast(@min(shape.top_k, @as(usize, @intCast(v))));
+    const all_rows = try allocator.alloc(Array, target_rows.len + draft_rows.len);
+    defer allocator.free(all_rows);
+    @memcpy(all_rows[0..target_rows.len], target_rows);
+    @memcpy(all_rows[target_rows.len..], draft_rows);
+    const joined = try shape_mod.concatenateAxis(ctx, all_rows, 0);
     defer joined.deinit();
-    const support = try selectTargetSupport(allocator, ctx, joined, shape);
+    const flat = try ops.reshape(ctx, joined, &[_]i32{ target_count + draft_count, v });
+    defer flat.deinit();
+    const support = try selectTargetSupport(allocator, ctx, flat, shape);
     defer support.ids.deinit();
     defer support.logp.deinit();
 
-    const target_ids = try ops.slice(ctx, support.ids, &[_]i32{ 0, 0 }, &[_]i32{ target_rows, k }, &[_]i32{ 1, 1 });
+    const target_ids = try ops.slice(ctx, support.ids, &[_]i32{ 0, 0 }, &[_]i32{ target_count, k }, &[_]i32{ 1, 1 });
     errdefer target_ids.deinit();
-    const target_logp = try ops.slice(ctx, support.logp, &[_]i32{ 0, 0 }, &[_]i32{ target_rows, k }, &[_]i32{ 1, 1 });
+    const target_logp = try ops.slice(ctx, support.logp, &[_]i32{ 0, 0 }, &[_]i32{ target_count, k }, &[_]i32{ 1, 1 });
     errdefer target_logp.deinit();
-    const draft_ids = try ops.slice(ctx, support.ids, &[_]i32{ target_rows, 0 }, &[_]i32{ target_rows + draft_rows, k }, &[_]i32{ 1, 1 });
+    const draft_ids = try ops.slice(ctx, support.ids, &[_]i32{ target_count, 0 }, &[_]i32{ target_count + draft_count, k }, &[_]i32{ 1, 1 });
     errdefer draft_ids.deinit();
-    const draft_logp = try ops.slice(ctx, support.logp, &[_]i32{ target_rows, 0 }, &[_]i32{ target_rows + draft_rows, k }, &[_]i32{ 1, 1 });
+    const draft_logp = try ops.slice(ctx, support.logp, &[_]i32{ target_count, 0 }, &[_]i32{ target_count + draft_count, k }, &[_]i32{ 1, 1 });
     errdefer draft_logp.deinit();
     return .{
         .target_ids = target_ids,
@@ -631,16 +638,7 @@ fn computeRoundSparse(
 ) !RoundResult {
     const l = drafts.len;
     const li: i32 = @intCast(l);
-    const v: i32 = target_rows[0].shape()[0];
-    const t_cat = try shape_mod.concatenateAxis(ctx, target_rows, 0);
-    defer t_cat.deinit();
-    const t_flat = try ops.reshape(ctx, t_cat, &[_]i32{ @intCast(l + 1), v });
-    defer t_flat.deinit();
-    const q_cat = try shape_mod.concatenateAxis(ctx, draft_rows, 0);
-    defer q_cat.deinit();
-    const q_flat = try ops.reshape(ctx, q_cat, &[_]i32{ li, v });
-    defer q_flat.deinit();
-    var support = try selectJointSupport(allocator, ctx, t_flat, q_flat, shape);
+    var support = try selectJointSupport(allocator, ctx, target_rows, draft_rows, shape);
     defer support.deinit();
     const support_k = support.target_ids.shape()[1];
 
@@ -982,8 +980,8 @@ const JointSupportCall = struct {
         return selectJointSupport(
             self.fixture.allocator,
             ctx,
-            self.fixture.target_matrix,
-            self.fixture.draft_matrix,
+            self.fixture.target_rows,
+            self.fixture.draft_rows,
             self.fixture.shape,
         );
     }
@@ -1126,7 +1124,7 @@ pub fn runBenchmark(
     const draft_scaled = try benchmarkScaleRows(ctx, draft_matrix, shape.temperature);
     defer draft_scaled.deinit();
 
-    var support = try selectJointSupport(allocator, ctx, target_matrix, draft_matrix, shape);
+    var support = try selectJointSupport(allocator, ctx, &target_storage, &draft_storage, shape);
     defer support.deinit();
     const p_head = try ops.slice(ctx, support.target_logp, &[_]i32{ 0, 0 }, &[_]i32{ benchmark_l, benchmark_k }, &[_]i32{ 1, 1 });
     defer p_head.deinit();
@@ -1699,7 +1697,7 @@ test "selectJointSupport matches independent target and draft support selection"
     defer draft.deinit();
     const shape = SamplingShape{ .temperature = 0.8, .top_k = 4, .top_p = 0.75 };
 
-    var joint = try selectJointSupport(allocator, ctx, target, draft, shape);
+    var joint = try selectJointSupport(allocator, ctx, &target_rows, &draft_rows, shape);
     defer joint.deinit();
     const target_support = try selectTargetSupport(allocator, ctx, target, shape);
     defer target_support.ids.deinit();
