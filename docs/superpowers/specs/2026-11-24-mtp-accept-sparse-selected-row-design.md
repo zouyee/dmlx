@@ -77,9 +77,12 @@ Qwen vocabulary, `K=50`). Report medians and spread for:
 6. complete old and new round paths.
 
 Each measurement evaluates a real output and uses warmup plus repeated samples.
-The benchmark must not time lazy graph construction without evaluation. Keep it
-out of normal serving and use it to choose subsequent work, not as a substitute
-for end-to-end AB/BA.
+Use monotonic wall-clock timing and report median/min/max. The benchmark must not
+time lazy graph construction without evaluation. Production-like complete-round
+measurements synchronize once per round; cumulative per-stage barriers are
+explicitly diagnostic because they alter fusion/scheduling and may overestimate
+total latency. Keep the benchmark out of normal serving and use it to choose
+subsequent work, not as a substitute for end-to-end AB/BA.
 
 ### Joint sparse support
 
@@ -99,18 +102,21 @@ Preserve deterministic tie ordering and zero-residual fallback to filtered p.
 
 ### Selected-row resolution
 
-Keep k on the GPU. Use it as a dynamic axis-0 gather index to select the target
-and draft support rows needed for rejection correction. Broadcast the index over
-K columns as required by `takeAlongAxis`.
+Keep k on the GPU. For rejection correction use `residual_k=min(k,L-1)` as a
+dynamic axis-0 gather index for both target and draft rows, so the all-accepted
+`k=L` case cannot index past the L draft rows. Broadcast the index over K columns
+as required by `takeAlongAxis`; never alter the k value returned to the engine.
 
-For the selected target support row, gather q densities by sparse id matching,
-compute one `(p-q)+` residual, and sample one residual token. Sample the bonus
-from target row L. Select residual versus bonus with the device-side predicate
-`k < L`, concatenate only `[k,next_token]`, and read back those two int32 values.
+For the selected target support row, gather q densities by sparse id matching and
+compute one `(p-q)+` residual. Select the residual versus bonus logp row and its
+corresponding token-id row with the original device-side predicate `k < L` before
+sampling. Execute one categorical with one request-derived next-token key, map it
+to a vocabulary id, concatenate only `[k,next_token]`, and read back those two
+int32 values. Bonus logprobs/ids always come from target row L.
 
-Apply the same selected-row rule to the dense fallback. The dense path may keep
-its existing dense filtered distributions; it is not the default top-k=50
-performance path.
+Apply the same selected-row and single-categorical rule to the dense fallback.
+The dense path may keep its existing dense filtered distributions; it is not the
+default top-k=50 performance path.
 
 If stock MLX cannot express the dynamic row gather with acceptable cost, retain
 the two-lightweight-sync legacy structure and fuse only selected-row resolution;
