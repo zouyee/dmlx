@@ -4,7 +4,7 @@
 
 **Goal:** Resolve sampled MTP acceptance, residual correction, and bonus sampling with one GPU graph and one small host readback, reducing accept from the measured 21.4-31.7 ms/round without changing the filtered target distribution.
 
-**Architecture:** Extend `accept_gpu.zig` from acceptance-only verdicts to a complete round result `[k, residual_0..residual_(L-1), bonus]`. Use filtered dense distributions as the reference implementation, then add the omlx-style top-k support path; keep the current engine path behind `DMLX_NO_ACCEPT_ROUND_GPU=1` for fallback and A/B.
+**Architecture:** Extend `accept_gpu.zig` from acceptance-only verdicts to a complete round result `[k, residual_0..residual_(L-1), bonus]`. Use filtered dense distributions as the reference implementation, then add the omlx-style top-k support path. Final behavior is opt-in: `DMLX_ACCEPT_ROUND_GPU=1` enables the round path, while `DMLX_NO_ACCEPT_ROUND_GPU=1` forces the legacy path and takes precedence when both are set.
 
 **Tech Stack:** Zig 0.16, mlx-zig/MLX stock GPU ops, Metal through MLX, Zig unit tests, OpenAI-compatible serving benchmark scripts.
 
@@ -424,8 +424,9 @@ before the guard is added, then add the guard and rerun.
 - [x] **Step 2: Generate explicit sampling keys and call `computeRound`**
 
 At the current GPU acceptance site, derive residual and bonus keys from
-`req.sampler.prng.random().int(u64)`. When
-`DMLX_NO_ACCEPT_ROUND_GPU` is absent, call:
+`req.sampler.prng.random().int(u64)`. The final round path is opt-in: when
+`DMLX_ACCEPT_ROUND_GPU=1` is present and `DMLX_NO_ACCEPT_ROUND_GPU` is absent,
+call:
 
 ```zig
 const result = accept_gpu.computeRound(
@@ -445,8 +446,10 @@ const result = accept_gpu.computeRound(
 ) catch break :blk;
 ```
 
-Store a valid result as `gpu_round`. When the toggle is present, execute the
-existing `accept_gpu.compute` unchanged.
+Store a valid result as `gpu_round`. By default, or when
+`DMLX_NO_ACCEPT_ROUND_GPU=1` is present, execute the existing
+`accept_gpu.compute` unchanged. The legacy toggle takes precedence if both
+round toggles are set.
 
 - [x] **Step 3: Bypass the second fetch and CPU sampler on a valid result**
 
@@ -471,11 +474,13 @@ Run with each setting:
 ```bash
 DMLX_NO_ACCEPT_ROUND_GPU=1 zig build test
 DMLX_NO_ACCEPT_GPU=1 zig build test
+DMLX_ACCEPT_ROUND_GPU=1 zig build test
 zig build test
 ```
 
-Expected: all three pass. The first exercises the previous GPU-verdict path,
-the second the CPU path, and the third the new round path.
+Expected: all four pass. The first exercises the previous GPU-verdict path,
+the second the CPU path, and the third opts into the new round path. The fourth
+verifies the default legacy behavior.
 
 - [x] **Step 5: Build and run real sampled and greedy requests**
 
@@ -488,6 +493,7 @@ zig build -Doptimize=ReleaseFast
 Serve the local model with DFlash2:
 
 ```bash
+DMLX_ACCEPT_ROUND_GPU=1 \
 DMLX_QWEN38_DFLASH2_DIR=/Users/zouyee/.cache/huggingface/hub/models--z-lab--Qwen3.8-27B-DFlash2/snapshots/50307d4c4cde6860d4eee73e2547cd786fe8e8a4 \
   zig-out/bin/dmlx serve \
   --model /Users/zouyee/.cache/dmlx/models/Qwen3.8-27B-4bit \

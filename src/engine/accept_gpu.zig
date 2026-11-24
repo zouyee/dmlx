@@ -1237,20 +1237,32 @@ fn expectPairedSparseDenseMarginals(depth: usize, shape: SamplingShape, seed: u6
         );
         try std.testing.expect(dense.used);
         try std.testing.expect(sparse.used);
-        const dense_token = if (dense.k > 0) drafts[dense.k - 1] else dense.next_token;
-        const sparse_token = if (sparse.k > 0) drafts[sparse.k - 1] else sparse.next_token;
-        try std.testing.expect(dense_token < 32);
-        try std.testing.expect(sparse_token < 32);
-        dense_counts[dense_token] += 1;
-        sparse_counts[sparse_token] += 1;
+        for (drafts[0..dense.k]) |token| {
+            try std.testing.expect(token < 32);
+            dense_counts[token] += 1;
+        }
+        for (drafts[0..sparse.k]) |token| {
+            try std.testing.expect(token < 32);
+            sparse_counts[token] += 1;
+        }
+        try std.testing.expect(dense.next_token < 32);
+        try std.testing.expect(sparse.next_token < 32);
+        dense_counts[dense.next_token] += 1;
+        sparse_counts[sparse.next_token] += 1;
+    }
+    var dense_total: usize = 0;
+    var sparse_total: usize = 0;
+    for (dense_counts, sparse_counts) |dense_count, sparse_count| {
+        dense_total += dense_count;
+        sparse_total += sparse_count;
     }
     for (expected, dense_counts, sparse_counts, 0..) |want, dense_count, sparse_count, token| {
         if (want == 0) {
             try std.testing.expectEqual(0, dense_count);
             try std.testing.expectEqual(0, sparse_count);
         }
-        const dense_observed = @as(f32, @floatFromInt(dense_count)) / @as(f32, trials);
-        const sparse_observed = @as(f32, @floatFromInt(sparse_count)) / @as(f32, trials);
+        const dense_observed = @as(f32, @floatFromInt(dense_count)) / @as(f32, @floatFromInt(dense_total));
+        const sparse_observed = @as(f32, @floatFromInt(sparse_count)) / @as(f32, @floatFromInt(sparse_total));
         if (@abs(want - dense_observed) > 0.03 or @abs(want - sparse_observed) > 0.03) {
             std.debug.print("marginal depth={d} temp={d} top_p={d} token={d}: expected={d} dense={d} sparse={d}\n", .{
                 depth, shape.temperature, shape.top_p, token, want, dense_observed, sparse_observed,
