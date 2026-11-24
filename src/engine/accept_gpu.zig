@@ -26,6 +26,8 @@ const random = @import("mlx").random;
 const reduce = @import("mlx").reduce;
 const shape_mod = @import("mlx").shape;
 const sort = @import("mlx").sort;
+const eval_mod = @import("mlx").eval;
+const sampling_mod = @import("../sampling.zig");
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -688,6 +690,412 @@ fn computeRoundSparse(
     return decodeRoundData(data, l);
 }
 
+const benchmark_l = 7;
+const benchmark_v = 248320;
+const benchmark_k = 50;
+const benchmark_samples = 20;
+
+const BenchmarkSummary = struct {
+    median: f64,
+    min: f64,
+    max: f64,
+};
+
+fn benchmarkSummary(allocator: std.mem.Allocator, samples: []const f64) !BenchmarkSummary {
+    if (samples.len == 0) return error.EmptyBenchmarkSamples;
+    const sorted = try allocator.dupe(f64, samples);
+    defer allocator.free(sorted);
+    std.sort.heap(f64, sorted, {}, struct {
+        fn lessThan(_: void, a: f64, b: f64) bool {
+            return a < b;
+        }
+    }.lessThan);
+    const middle = sorted.len / 2;
+    const median = if (sorted.len % 2 == 0)
+        (sorted[middle - 1] + sorted[middle]) / 2.0
+    else
+        sorted[middle];
+    return .{ .median = median, .min = sorted[0], .max = sorted[sorted.len - 1] };
+}
+
+fn printBenchmarkSamples(
+    allocator: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    label: []const u8,
+    samples: []const f64,
+) !void {
+    const summary = try benchmarkSummary(allocator, samples);
+    try writer.print("\n{s}\n  raw_ms:", .{label});
+    for (samples) |sample| try writer.print(" {d:.4}", .{sample});
+    try writer.print("\n  median_ms={d:.4} min_ms={d:.4} max_ms={d:.4}\n", .{
+        summary.median,
+        summary.min,
+        summary.max,
+    });
+}
+
+fn monotonicNs() i128 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+}
+
+fn timeArrayStage(ctx: EagerContext, samples: []f64, call: anytype) !void {
+    var warmup = try call.run(ctx);
+    try warmup.eval();
+    warmup.deinit();
+    for (samples) |*sample| {
+        const start = monotonicNs();
+        var value = try call.run(ctx);
+        try value.eval();
+        sample.* = @as(f64, @floatFromInt(monotonicNs() - start)) / 1e6;
+        value.deinit();
+    }
+}
+
+fn timeSupportStage(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    samples: []f64,
+    call: anytype,
+) !void {
+    var warmup = try call.run(ctx);
+    try eval_mod.asyncEval(allocator, &[_]Array{ warmup.ids, warmup.logp });
+    try warmup.logp.eval();
+    warmup.ids.deinit();
+    warmup.logp.deinit();
+    for (samples) |*sample| {
+        const start = monotonicNs();
+        var value = try call.run(ctx);
+        try eval_mod.asyncEval(allocator, &[_]Array{ value.ids, value.logp });
+        try value.logp.eval();
+        sample.* = @as(f64, @floatFromInt(monotonicNs() - start)) / 1e6;
+        value.ids.deinit();
+        value.logp.deinit();
+    }
+}
+
+fn timeCompleteRound(samples: []f64, call: anytype) !void {
+    const warmup = try call.run();
+    if (!warmup.used) return error.BenchmarkRoundUnused;
+    for (samples) |*sample| {
+        const start = monotonicNs();
+        const result = try call.run();
+        if (!result.used) return error.BenchmarkRoundUnused;
+        sample.* = @as(f64, @floatFromInt(monotonicNs() - start)) / 1e6;
+    }
+}
+
+const BenchmarkStage = enum {
+    target_concat,
+    draft_concat,
+    target_topk_ids,
+    draft_topk_ids,
+    draft_filtered,
+    residual,
+    residual_categorical,
+    bonus_categorical,
+};
+
+const BenchmarkFixture = struct {
+    allocator: std.mem.Allocator,
+    target_rows: []const Array,
+    draft_rows: []const Array,
+    drafts: []const u32,
+    uniforms: []const f32,
+    shape: SamplingShape,
+    target_matrix: Array,
+    draft_matrix: Array,
+    target_scaled: Array,
+    draft_scaled: Array,
+    p_head: Array,
+    q_at_support: Array,
+    residual_log: Array,
+    bonus_row: Array,
+    residual_key: Array,
+    bonus_key: Array,
+    sampler: *sampling_mod.SamplerConfig,
+};
+
+const ArrayStageCall = struct {
+    fixture: *const BenchmarkFixture,
+    stage: BenchmarkStage,
+
+    fn run(self: @This(), ctx: EagerContext) !Array {
+        const fixture = self.fixture;
+        switch (self.stage) {
+            .target_concat, .draft_concat => {
+                const rows = if (self.stage == .target_concat) fixture.target_rows else fixture.draft_rows;
+                const row_count: i32 = @intCast(rows.len);
+                const joined = try shape_mod.concatenateAxis(ctx, rows, 0);
+                defer joined.deinit();
+                return ops.reshape(ctx, joined, &[_]i32{ row_count, benchmark_v });
+            },
+            .target_topk_ids => return deterministicTopKIds(
+                fixture.allocator,
+                ctx,
+                fixture.target_scaled,
+                benchmark_k,
+            ),
+            .draft_topk_ids => return deterministicTopKIds(
+                fixture.allocator,
+                ctx,
+                fixture.draft_scaled,
+                benchmark_k,
+            ),
+            .draft_filtered => return filteredLogprobs(
+                fixture.allocator,
+                ctx,
+                fixture.draft_matrix,
+                fixture.shape,
+            ),
+            .residual => return residualDistribution(ctx, fixture.p_head, fixture.q_at_support),
+            .residual_categorical => return random.categorical(
+                ctx,
+                fixture.residual_log,
+                -1,
+                fixture.residual_key,
+            ),
+            .bonus_categorical => return random.categorical(
+                ctx,
+                fixture.bonus_row,
+                -1,
+                fixture.bonus_key,
+            ),
+        }
+    }
+};
+
+const TargetSupportCall = struct {
+    fixture: *const BenchmarkFixture,
+
+    fn run(self: @This(), ctx: EagerContext) !TargetSupport {
+        return selectTargetSupport(
+            self.fixture.allocator,
+            ctx,
+            self.fixture.target_matrix,
+            self.fixture.shape,
+        );
+    }
+};
+
+const LegacyVerdictCall = struct {
+    fixture: *const BenchmarkFixture,
+    ctx: EagerContext,
+
+    fn run(self: @This()) !AcceptResult {
+        const fixture = self.fixture;
+        return compute(
+            fixture.allocator,
+            self.ctx,
+            fixture.target_rows,
+            fixture.draft_rows,
+            fixture.drafts,
+            fixture.uniforms,
+            fixture.shape.temperature,
+        );
+    }
+};
+
+const LegacyRoundCall = struct {
+    fixture: *const BenchmarkFixture,
+    ctx: EagerContext,
+
+    fn run(self: @This()) !AcceptResult {
+        const fixture = self.fixture;
+        const result = try compute(
+            fixture.allocator,
+            self.ctx,
+            fixture.target_rows,
+            fixture.draft_rows,
+            fixture.drafts,
+            fixture.uniforms,
+            fixture.shape.temperature,
+        );
+        if (result.used) {
+            if (result.k != benchmark_l) return error.UnexpectedBenchmarkVerdict;
+            _ = try fixture.sampler.sample(fixture.target_rows[result.k], fixture.allocator);
+        }
+        return result;
+    }
+};
+
+const NewRoundCall = struct {
+    fixture: *const BenchmarkFixture,
+    ctx: EagerContext,
+
+    fn run(self: @This()) !RoundResult {
+        const fixture = self.fixture;
+        const result = try computeRound(
+            fixture.allocator,
+            self.ctx,
+            fixture.target_rows,
+            fixture.draft_rows,
+            fixture.drafts,
+            fixture.uniforms,
+            fixture.shape,
+            fixture.residual_key,
+            fixture.bonus_key,
+        );
+        if (result.used and result.k != benchmark_l) return error.UnexpectedBenchmarkVerdict;
+        return result;
+    }
+};
+
+fn benchmarkStackRows(ctx: EagerContext, rows: []const Array) !Array {
+    const joined = try shape_mod.concatenateAxis(ctx, rows, 0);
+    defer joined.deinit();
+    return ops.reshape(ctx, joined, &[_]i32{ @intCast(rows.len), benchmark_v });
+}
+
+fn benchmarkScaleRows(ctx: EagerContext, rows: Array, temperature: f32) !Array {
+    const scale = try ops.scalarF32(ctx, 1.0 / temperature);
+    defer scale.deinit();
+    return ops.multiply(ctx, rows, scale);
+}
+
+fn runArrayBenchmark(
+    allocator: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    ctx: EagerContext,
+    fixture: *const BenchmarkFixture,
+    stage: BenchmarkStage,
+    label: []const u8,
+) !void {
+    var samples = [_]f64{0.0} ** benchmark_samples;
+    try timeArrayStage(ctx, &samples, ArrayStageCall{ .fixture = fixture, .stage = stage });
+    try printBenchmarkSamples(allocator, writer, label, &samples);
+}
+
+pub fn runBenchmark(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    writer: *std.Io.Writer,
+) !void {
+    const shape = SamplingShape{ .temperature = 0.8, .top_k = benchmark_k, .top_p = 1.0 };
+    try writer.print(
+        "Sampled MTP accept fixed-shape benchmark: L={d} V={d} K={d} temp={d:.1} top_p={d:.1}\n" ++
+            "warmup=1 timed_samples={d}; all timings are evaluated ms/call\n" ++
+            "Component stages use synchronous eval barriers for diagnosis; these barriers change fusion/scheduling.\n" ++
+            "Complete rounds retain production synchronization; legacy includes verdict plus selected-row CPU sampling.\n" ++
+            "Scenario: all drafts accepted; selected-row sampling uses target bonus row L.\n",
+        .{ benchmark_l, benchmark_v, benchmark_k, shape.temperature, shape.top_p, benchmark_samples },
+    );
+
+    const logits = try allocator.alloc(f32, benchmark_v);
+    defer allocator.free(logits);
+    var random_state: u32 = 0x6d2b79f5;
+    for (logits) |*value| {
+        random_state = random_state *% 1664525 +% 1013904223;
+        value.* = (@as(f32, @floatFromInt(random_state >> 8)) / 8388608.0 - 1.0) * 2.0;
+    }
+
+    var target_storage: [benchmark_l + 1]Array = undefined;
+    var target_count: usize = 0;
+    defer for (target_storage[0..target_count]) |*row| row.deinit();
+    for (0..benchmark_l + 1) |i| {
+        target_storage[i] = try Array.fromData(allocator, f32, logits, &[_]i32{benchmark_v});
+        target_count += 1;
+    }
+    var draft_storage: [benchmark_l]Array = undefined;
+    var draft_count: usize = 0;
+    defer for (draft_storage[0..draft_count]) |*row| row.deinit();
+    for (0..benchmark_l) |i| {
+        draft_storage[i] = try Array.fromData(allocator, f32, logits, &[_]i32{benchmark_v});
+        draft_count += 1;
+    }
+    var drafts: [benchmark_l]u32 = undefined;
+    const uniforms = [_]f32{0.0} ** benchmark_l;
+
+    const target_matrix = try benchmarkStackRows(ctx, &target_storage);
+    defer target_matrix.deinit();
+    const draft_matrix = try benchmarkStackRows(ctx, &draft_storage);
+    defer draft_matrix.deinit();
+    const target_scaled = try benchmarkScaleRows(ctx, target_matrix, shape.temperature);
+    defer target_scaled.deinit();
+    const draft_scaled = try benchmarkScaleRows(ctx, draft_matrix, shape.temperature);
+    defer draft_scaled.deinit();
+
+    const support = try selectTargetSupport(allocator, ctx, target_matrix, shape);
+    defer support.ids.deinit();
+    defer support.logp.deinit();
+    const q_lp = try filteredLogprobs(allocator, ctx, draft_matrix, shape);
+    defer q_lp.deinit();
+    const p_head = try ops.slice(ctx, support.logp, &[_]i32{ 0, 0 }, &[_]i32{ benchmark_l, benchmark_k }, &[_]i32{ 1, 1 });
+    defer p_head.deinit();
+    const ids_head = try ops.slice(ctx, support.ids, &[_]i32{ 0, 0 }, &[_]i32{ benchmark_l, benchmark_k }, &[_]i32{ 1, 1 });
+    defer ids_head.deinit();
+    const q_at_support = try shape_mod.takeAlongAxis(ctx, q_lp, ids_head, -1);
+    defer q_at_support.deinit();
+    const residual_dist = try residualDistribution(ctx, p_head, q_at_support);
+    defer residual_dist.deinit();
+    const residual_log = try ops.log(ctx, residual_dist);
+    defer residual_log.deinit();
+    const bonus_row = try ops.slice(ctx, support.logp, &[_]i32{ benchmark_l, 0 }, &[_]i32{ benchmark_l + 1, benchmark_k }, &[_]i32{ 1, 1 });
+    defer bonus_row.deinit();
+    const residual_key = try random.key(0x5eed1234);
+    defer residual_key.deinit();
+    const bonus_key = try random.key(0x5eed5678);
+    defer bonus_key.deinit();
+
+    for ([_]Array{
+        target_matrix, draft_matrix, target_scaled, draft_scaled, support.ids,  support.logp,
+        q_lp,          p_head,       ids_head,      q_at_support, residual_log, bonus_row,
+    }) |value| try value.eval();
+    const support_ids = try support.ids.dataSlice(i32);
+    for (&drafts, 0..) |*draft, i| draft.* = @intCast(support_ids[i * benchmark_k]);
+
+    var sampler = sampling_mod.SamplerConfig.init(0x5eed9abc);
+    sampler.temperature = shape.temperature;
+    sampler.top_k = shape.top_k;
+    sampler.top_p = shape.top_p;
+    const fixture = BenchmarkFixture{
+        .allocator = allocator,
+        .target_rows = &target_storage,
+        .draft_rows = &draft_storage,
+        .drafts = &drafts,
+        .uniforms = &uniforms,
+        .shape = shape,
+        .target_matrix = target_matrix,
+        .draft_matrix = draft_matrix,
+        .target_scaled = target_scaled,
+        .draft_scaled = draft_scaled,
+        .p_head = p_head,
+        .q_at_support = q_at_support,
+        .residual_log = residual_log,
+        .bonus_row = bonus_row,
+        .residual_key = residual_key,
+        .bonus_key = bonus_key,
+        .sampler = &sampler,
+    };
+
+    var complete_samples = [_]f64{0.0} ** benchmark_samples;
+    try timeCompleteRound(&complete_samples, LegacyVerdictCall{ .fixture = &fixture, .ctx = ctx });
+    try printBenchmarkSamples(allocator, writer, "legacy compute verdict (internal dataSlice evaluates)", &complete_samples);
+
+    try runArrayBenchmark(allocator, writer, ctx, &fixture, .target_concat, "component target concatenate+reshape [L+1,V] (diagnostic barrier)");
+    try runArrayBenchmark(allocator, writer, ctx, &fixture, .draft_concat, "component draft concatenate+reshape [L,V] (diagnostic barrier)");
+    try runArrayBenchmark(allocator, writer, ctx, &fixture, .target_topk_ids, "component target deterministicTopKIds [L+1,K] (diagnostic barrier)");
+    try runArrayBenchmark(allocator, writer, ctx, &fixture, .draft_topk_ids, "component draft deterministicTopKIds [L,K] (diagnostic barrier)");
+
+    var support_samples = [_]f64{0.0} ** benchmark_samples;
+    try timeSupportStage(allocator, ctx, &support_samples, TargetSupportCall{ .fixture = &fixture });
+    try printBenchmarkSamples(allocator, writer, "independent target selectTargetSupport ids+logp (diagnostic barrier)", &support_samples);
+
+    try runArrayBenchmark(allocator, writer, ctx, &fixture, .draft_filtered, "independent draft filteredLogprobs dense [L,V] (diagnostic barrier)");
+    try runArrayBenchmark(allocator, writer, ctx, &fixture, .residual, "component all-candidate residualDistribution [L,K] (diagnostic barrier)");
+    try runArrayBenchmark(allocator, writer, ctx, &fixture, .residual_categorical, "component all-candidate residual categorical [L] (diagnostic barrier)");
+    try runArrayBenchmark(allocator, writer, ctx, &fixture, .bonus_categorical, "component bonus categorical [1] (diagnostic barrier)");
+
+    try timeCompleteRound(&complete_samples, NewRoundCall{ .fixture = &fixture, .ctx = ctx });
+    try printBenchmarkSamples(allocator, writer, "all-candidate computeRound (complete internal readback)", &complete_samples);
+    try timeCompleteRound(&complete_samples, LegacyRoundCall{ .fixture = &fixture, .ctx = ctx });
+    try printBenchmarkSamples(allocator, writer, "complete old round: legacy verdict + selected-row top-k sampling", &complete_samples);
+    try timeCompleteRound(&complete_samples, NewRoundCall{ .fixture = &fixture, .ctx = ctx });
+    try printBenchmarkSamples(allocator, writer, "complete new round: all-candidate computeRound", &complete_samples);
+    try writer.flush();
+}
+
 test "round path is opt-in and legacy controls take precedence" {
     try std.testing.expect(!roundPathSelected(false, false, false));
     try std.testing.expect(roundPathSelected(true, false, false));
@@ -1282,4 +1690,13 @@ test "computeRound sparse and dense paths have filtered target marginals" {
             try expectPairedSparseDenseMarginals(4, shape, seed + 1);
         }
     }
+}
+
+test "benchmark summary sorts a copy and preserves raw samples" {
+    const samples = [_]f64{ 4.0, 1.0, 3.0, 2.0 };
+    const summary = try benchmarkSummary(std.testing.allocator, &samples);
+    try std.testing.expectEqual(@as(f64, 2.5), summary.median);
+    try std.testing.expectEqual(@as(f64, 1.0), summary.min);
+    try std.testing.expectEqual(@as(f64, 4.0), summary.max);
+    try std.testing.expectEqualSlices(f64, &[_]f64{ 4.0, 1.0, 3.0, 2.0 }, &samples);
 }

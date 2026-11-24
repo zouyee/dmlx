@@ -902,6 +902,24 @@ pub fn build(b: *std.Build) void {
     const run_bench_coarse_head_step = b.step("run-bench-coarse-head", "MTP coarse draft head per-stage ms");
     run_bench_coarse_head_step.dependOn(&run_bench_coarse_head.step);
 
+    const bench_accept_round = b.addExecutable(.{
+        .name = "bench-accept-round",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_accept_round.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    bench_accept_round.root_module.addImport("mlx", mlx_z_module);
+    const run_bench_accept_round = b.addRunArtifact(bench_accept_round);
+    if (b.args) |args| run_bench_accept_round.addArgs(args);
+    const run_bench_accept_round_step = b.step(
+        "run-bench-accept-round",
+        "Sampled MTP accept graph stage timings",
+    );
+    run_bench_accept_round_step.dependOn(&run_bench_accept_round.step);
+
     // The weight-buffer-layout question is answered in
     // scripts/weight_residency_bench.py: the per-tensor copy is NOT the
     // plain-decode gap (copied 156.1 GB/s vs mmap 135.3 on real checkpoint
