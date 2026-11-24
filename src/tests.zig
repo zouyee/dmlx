@@ -95,6 +95,7 @@ pub const lora_merge_tests = @import("models/lora_merge.zig");
 pub const qwen38_tests = @import("models/qwen38.zig");
 pub const engine_loop_tests = @import("engine/engine_loop.zig");
 pub const stop_matcher_tests = @import("engine/stop_matcher.zig");
+pub const accept_gpu_tests = @import("engine/accept_gpu.zig");
 
 test "init mlx error handler" {
     c.initErrorHandler();
@@ -196,4 +197,5 @@ test {
     _ = qwen38_tests;
     _ = engine_loop_tests;
     _ = stop_matcher_tests;
+    _ = accept_gpu_tests;
 }

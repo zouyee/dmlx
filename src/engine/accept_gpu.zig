@@ -22,6 +22,7 @@ const std = @import("std");
 const c = @import("mlx").c;
 const array_mod = @import("mlx").array;
 const ops = @import("mlx").ops;
+const random = @import("mlx").random;
 const shape_mod = @import("mlx").shape;
 
 const Array = array_mod.Array;
@@ -148,4 +149,92 @@ pub fn compute(
         }
     }
     return .{ .k = k, .used = true };
+}
+
+fn oneHot(token: usize) !Array {
+    var row = [_]f32{-std.math.inf(f32)} ** 3;
+    row[token] = 0.0;
+    return Array.fromData(std.testing.allocator, f32, &row, &[_]i32{3});
+}
+
+fn expectRound(
+    expected_k: usize,
+    expected_next: u32,
+    target: []const Array,
+    draft: []const Array,
+    drafts: []const u32,
+    uniforms: []const f32,
+) !void {
+    const allocator = std.testing.allocator;
+    const ctx = EagerContext.init(allocator);
+    const residual_key = try random.key(100);
+    defer residual_key.deinit();
+    const bonus_key = try random.key(101);
+    defer bonus_key.deinit();
+    const result = try computeRound(
+        allocator,
+        ctx,
+        target,
+        draft,
+        drafts,
+        uniforms,
+        .{ .temperature = 1.0, .top_k = target[0].size(), .top_p = 1.0 },
+        residual_key,
+        bonus_key,
+    );
+    try std.testing.expect(result.used);
+    try std.testing.expectEqual(expected_k, result.k);
+    try std.testing.expectEqual(expected_next, result.next_token);
+}
+
+test "computeRound rejects at first position and selects residual" {
+    var target = [_]Array{
+        try oneHot(2),
+        try oneHot(1),
+        try oneHot(0),
+    };
+    defer for (&target) |*row| row.deinit();
+    var draft = [_]Array{
+        try oneHot(0),
+        try oneHot(1),
+    };
+    defer for (&draft) |*row| row.deinit();
+
+    try expectRound(0, 2, &target, &draft, &[_]u32{ 0, 1 }, &[_]f32{ 0.99, 0.0 });
+}
+
+test "computeRound rejects at middle position and selects residual" {
+    var target = [_]Array{
+        try oneHot(0),
+        try oneHot(2),
+        try oneHot(2),
+        try oneHot(1),
+    };
+    defer for (&target) |*row| row.deinit();
+    var draft = [_]Array{
+        try oneHot(0),
+        try oneHot(1),
+        try oneHot(2),
+    };
+    defer for (&draft) |*row| row.deinit();
+
+    try expectRound(1, 2, &target, &draft, &[_]u32{ 0, 1, 2 }, &[_]f32{ 0.0, 0.99, 0.0 });
+}
+
+test "computeRound accepts all drafts and selects bonus" {
+    var target = [_]Array{
+        try oneHot(0),
+        try oneHot(1),
+        try oneHot(2),
+        try oneHot(1),
+    };
+    defer for (&target) |*row| row.deinit();
+    var draft = [_]Array{
+        try oneHot(0),
+        try oneHot(1),
+        try oneHot(2),
+    };
+    defer for (&draft) |*row| row.deinit();
+
+    try expectRound(3, 1, &target, &draft, &[_]u32{ 0, 1, 2 }, &[_]f32{ 0.0, 0.0, 0.0 });
 }
