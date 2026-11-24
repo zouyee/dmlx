@@ -1,0 +1,174 @@
+# MTP sampled accept: joint sparse support and selected-row resolution
+
+Date: 2026-11-24
+Status: approved for implementation by the user's request to refine, plan, and implement the optimization
+
+## Context
+
+The first single-sync implementation (`docs/superpowers/specs/2026-11-24-mtp-accept-single-sync-design.md`)
+removed the dependent second host readback but regressed median accept time by
+3.2–18.1%. Its result graph computes every residual candidate and independently
+filters target and draft rows. The sparse target path still materializes a dense
+filtered draft distribution and runs target/draft top-k selection separately.
+
+The next optimization must reduce GPU work and graph launches, not merely reduce
+readback size or synchronization count. Legacy GPU verdict + selected-row sampling
+remains the default until the complete performance gate passes.
+
+## Evidence and remaining uncertainty
+
+Confirmed by code inspection:
+
+- `filteredLogprobs` constructs dense `[L,V]` draft logprobs with scatters even
+  when `top_k=50`.
+- target support selection and draft filtering repeat the same row-independent
+  top-k pipeline instead of batching all rows.
+- sparse residuals and categorical samples are computed for all L positions,
+  although only position k is consumed.
+- one MLX graph still entails multiple Metal launches; one `dataSlice` only
+  bounds host synchronization.
+
+Confirmed by the previous AB/BA: the all-candidate implementation is slower.
+Not yet measured: the individual cost of support selection, draft filtering,
+residual/categorical work, and launch/synchronization overhead. A fixed-shape
+microbenchmark is therefore a required first implementation task.
+
+## Approaches
+
+### A. Joint sparse support + device-k selected-row resolution — selected
+
+Batch target and draft support selection into one `[2L+1,V]` pipeline, retain
+both distributions in sparse `[rows,K]` form, and gather only row k for residual
+correction. Return `[k,next_token]` with one final integer readback. This removes
+dense draft materialization, duplicate support-pipeline launches, and unused
+residual candidates while preserving the filtered-distribution semantics.
+
+### B. Reuse draft-sampler support
+
+Carry the draft sampler's top-k ids and normalized logprobs into accept so the
+proposal distribution is not recomputed. This can remove the remaining draft
+support pass but crosses the sampler/engine boundary and requires explicit
+ownership and processor-equivalence rules. Use it only if profiling shows draft
+support selection remains a material bottleneck after A.
+
+### C. Custom Metal round resolver
+
+Use device-side k and a selected-row residual kernel, potentially with a separate
+acceptance kernel. This offers the largest launch-reduction potential but has the
+highest numerical, sampling, and validation risk. It is a fallback if A/B and
+targeted follow-ups cannot meet the gate, not the first implementation.
+
+Predraft overlap is orthogonal: it may hide accept latency but does not reduce
+accept time and is outside this optimization's critical path.
+
+## Design
+
+### Fixed-shape profiling
+
+Add a standalone ReleaseFast benchmark for accept graph construction and
+resolution using synthetic float32 rows with production-like shapes (`L=7`,
+Qwen vocabulary, `K=50`). Report medians and spread for:
+
+1. legacy acceptance verdict;
+2. joint target/draft sparse support;
+3. sparse acceptance and k;
+4. all-candidate residual resolution;
+5. selected-row residual resolution;
+6. complete old and new round paths.
+
+Each measurement evaluates a real output and uses warmup plus repeated samples.
+The benchmark must not time lazy graph construction without evaluation. Keep it
+out of normal serving and use it to choose subsequent work, not as a substitute
+for end-to-end AB/BA.
+
+### Joint sparse support
+
+For `0 < top_k <= 64` and positive temperature:
+
+1. Stack target `[L+1,V]` and draft `[L,V]` rows into `[2L+1,V]`.
+2. Run deterministic top-k selection, sorting, top-p filtering, and normalization
+   once over the combined rows.
+3. Slice the resulting ids/logprobs into target and draft sparse supports.
+4. Match drafted token ids against each row's target and draft supports to get
+   `p_d` and `q_d`; absence from a support represents zero probability.
+5. Compute acceptance and the accepted prefix k from these filtered densities.
+
+Do not construct dense filtered draft `[L,V]` logprobs. Residual correction only
+needs the target support: tokens present only in q have zero positive residual.
+Preserve deterministic tie ordering and zero-residual fallback to filtered p.
+
+### Selected-row resolution
+
+Keep k on the GPU. Use it as a dynamic axis-0 gather index to select the target
+and draft support rows needed for rejection correction. Broadcast the index over
+K columns as required by `takeAlongAxis`.
+
+For the selected target support row, gather q densities by sparse id matching,
+compute one `(p-q)+` residual, and sample one residual token. Sample the bonus
+from target row L. Select residual versus bonus with the device-side predicate
+`k < L`, concatenate only `[k,next_token]`, and read back those two int32 values.
+
+Apply the same selected-row rule to the dense fallback. The dense path may keep
+its existing dense filtered distributions; it is not the default top-k=50
+performance path.
+
+If stock MLX cannot express the dynamic row gather with acceptable cost, retain
+the two-lightweight-sync legacy structure and fuse only selected-row resolution;
+do not restore all-candidate computation.
+
+### Engine integration and controls
+
+Keep `DMLX_ACCEPT_ROUND_GPU=1` as the opt-in for the experimental complete-round
+path. `DMLX_NO_ACCEPT_ROUND_GPU=1` forces legacy and takes precedence;
+`DMLX_NO_ACCEPT_GPU=1` continues to select CPU. Greedy and copy rounds remain
+unchanged. Setup/evaluation failure falls back without consuming an invalid round
+result or changing commit semantics.
+
+No production behavior switch occurs until the performance gate passes. If the
+gate passes, make the optimized filtered round path the sampled default while
+retaining the explicit legacy fallback; update documentation in the same commit.
+
+## Correctness verification
+
+Retain and extend the existing accept tests:
+
+- first, middle, and all-draft acceptance at every possible k;
+- residual/bonus selection from the two-int result;
+- target/draft support absence, including both probabilities being zero;
+- deterministic top-k ties, top-p masks, and zero-residual fallback;
+- sparse joint-support results equivalent to the previous independent sparse
+  implementation and dense reference;
+- selected-row marginals equal filtered target marginals over at least 4096
+  trials, counting all accepted drafts and next_token;
+- dynamic gather handles k=0, interior k, and k=L without invalid indices;
+- fallback, greedy, copy, stop-token, and ownership behavior remain unchanged.
+
+Run `zig fmt`, `git diff --check`, clean `zig build test` without
+`MLX_METAL_FAST_SYNCH`, and ReleaseFast build. Run real sampled streaming and
+non-streaming requests, natural stop, old/new/CPU fallbacks, and greedy
+byte-equivalence smoke tests.
+
+## Performance verification and iteration
+
+Use one ReleaseFast binary and environment toggles for sequential AB/BA over
+thinking off/on × short/2k/8k, temp 0.8, top-k 50, top-p 1.0, 256 output tokens.
+Retain raw client/server logs, output counts, finish reasons, acceptance,
+tokens/round, accept ms/round, and decode throughput.
+
+Adoption requires:
+
+- at least 30% median accept reduction versus matching legacy in every cell;
+- no decode regression beyond established run-to-run spread;
+- equal comparable output/finish windows and no correctness regression.
+
+If the first implementation misses the gate, use the microbenchmark and engine
+phase data to choose the next single-variable change: further sparse support
+launch reduction, draft-sampler support reuse, then custom Metal selected-row
+resolution. Do not claim success from microbenchmarks alone and do not enable a
+regressing path by default.
+
+## Out of scope
+
+- Predraft scheduling, tree verify, drafter training, and verify QMM changes.
+- Changes to omlx or TensorFold.
+- Unrelated MLX fast-synch numerical failures in the existing test suite.
