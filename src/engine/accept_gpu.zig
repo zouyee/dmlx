@@ -61,6 +61,15 @@ pub const RoundResult = struct {
     used: bool,
 };
 
+fn decodeRoundData(data: []const i32, l: usize) RoundResult {
+    if (data.len != l + 2 or data[0] < 0) return .{ .k = 0, .next_token = 0, .used = false };
+    const k: usize = @intCast(data[0]);
+    if (k > l) return .{ .k = 0, .next_token = 0, .used = false };
+    const next = if (k < l) data[k + 1] else data[l + 1];
+    if (next < 0) return .{ .k = 0, .next_token = 0, .used = false };
+    return .{ .k = k, .next_token = @intCast(next), .used = true };
+}
+
 pub fn compute(
     allocator: std.mem.Allocator,
     ctx: EagerContext,
@@ -554,12 +563,7 @@ fn computeRoundDense(
     const result = try shape_mod.concatenateAxis(ctx, &[_]Array{ k_vec, residual_tokens_i32, bonus_token_vec }, 0);
     defer result.deinit();
     const data = result.dataSlice(i32) catch return .{ .k = 0, .next_token = 0, .used = false };
-    if (data.len != l + 2 or data[0] < 0) return .{ .k = 0, .next_token = 0, .used = false };
-    const accepted_count: usize = @intCast(data[0]);
-    if (accepted_count > l) return .{ .k = 0, .next_token = 0, .used = false };
-    const next = if (accepted_count < l) data[accepted_count + 1] else data[l + 1];
-    if (next < 0) return .{ .k = 0, .next_token = 0, .used = false };
-    return .{ .k = accepted_count, .next_token = @intCast(next), .used = true };
+    return decodeRoundData(data, l);
 }
 
 fn computeRoundSparse(
@@ -677,12 +681,37 @@ fn computeRoundSparse(
     const result = try shape_mod.concatenateAxis(ctx, &[_]Array{ k_vec, residual_tokens, bonus_token_vec }, 0);
     defer result.deinit();
     const data = result.dataSlice(i32) catch return .{ .k = 0, .next_token = 0, .used = false };
-    if (data.len != l + 2 or data[0] < 0) return .{ .k = 0, .next_token = 0, .used = false };
-    const accepted_count: usize = @intCast(data[0]);
-    if (accepted_count > l) return .{ .k = 0, .next_token = 0, .used = false };
-    const next = if (accepted_count < l) data[accepted_count + 1] else data[l + 1];
-    if (next < 0) return .{ .k = 0, .next_token = 0, .used = false };
-    return .{ .k = accepted_count, .next_token = @intCast(next), .used = true };
+    return decodeRoundData(data, l);
+}
+
+test "decodeRoundData selects residual or bonus token" {
+    const residual = decodeRoundData(&[_]i32{ 1, 11, 12, 13 }, 2);
+    try std.testing.expect(residual.used);
+    try std.testing.expectEqual(@as(usize, 1), residual.k);
+    try std.testing.expectEqual(@as(u32, 12), residual.next_token);
+
+    const bonus = decodeRoundData(&[_]i32{ 2, 11, 12, 13 }, 2);
+    try std.testing.expect(bonus.used);
+    try std.testing.expectEqual(@as(usize, 2), bonus.k);
+    try std.testing.expectEqual(@as(u32, 13), bonus.next_token);
+
+    const unselected_negative = decodeRoundData(&[_]i32{ 0, 11, -1, 13 }, 2);
+    try std.testing.expect(unselected_negative.used);
+    try std.testing.expectEqual(@as(u32, 11), unselected_negative.next_token);
+}
+
+test "decodeRoundData rejects malformed results" {
+    for ([_][]const i32{
+        &.{},
+        &.{ 0, 11 },
+        &.{ 0, 11, 12, 13, 14 },
+        &.{ -1, 11, 12, 13 },
+        &.{ 3, 11, 12, 13 },
+        &.{ 0, -1, 12, 13 },
+        &.{ 2, 11, 12, -1 },
+    }) |data| {
+        try std.testing.expect(!decodeRoundData(data, 2).used);
+    }
 }
 
 fn oneHot(token: usize) !Array {

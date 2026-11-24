@@ -15,6 +15,7 @@
 const std = @import("std");
 const c = @import("mlx").c;
 const ops = @import("mlx").ops;
+const random = @import("mlx").random;
 const array_mod = @import("mlx").array;
 const array_arena_mod = @import("mlx").array_arena;
 const shape_mod = @import("mlx").shape;
@@ -3648,11 +3649,10 @@ pub const EngineLoop = struct {
             var k: usize = 0; // accepted drafts
             var rejected = false;
             var stop_in_drafts = false;
-            // GPU acceptance verdict (temp>0 fast path): one kernel launch
-            // computes every position's min(1, p/q) and the first rejection,
-            // replacing the L per-row CPU softmaxes + round-trips. On any
-            // setup failure `gpu_k` stays null and the CPU loop below runs
-            // unchanged.
+            // Sampled GPU acceptance resolves either a verdict or the complete
+            // round. On setup failure both results stay null and the CPU loop
+            // below runs unchanged.
+            var gpu_round: ?accept_gpu.RoundResult = null;
             var gpu_k: ?usize = null;
             if (!greedy and accept_gpu.enabled() and draft_logits.items.len == drafts.items.len and drafts.items.len > 0) blk: {
                 const l = drafts.items.len;
@@ -3672,16 +3672,39 @@ pub const EngineLoop = struct {
                 const uniforms = allocator.alloc(f32, l) catch break :blk;
                 defer allocator.free(uniforms);
                 for (uniforms) |*u| u.* = req.sampler.prng.random().float(f32);
-                const res = accept_gpu.compute(
-                    allocator,
-                    self.ctx,
-                    target_rows.items,
-                    draft_logits.items,
-                    drafts.items,
-                    uniforms,
-                    req.sampler.temperature,
-                ) catch break :blk;
-                if (res.used) gpu_k = res.k;
+                if (std.c.getenv("DMLX_NO_ACCEPT_ROUND_GPU") == null and !copy_round) {
+                    const residual_key = random.key(req.sampler.prng.random().int(u64)) catch break :blk;
+                    defer residual_key.deinit();
+                    const bonus_key = random.key(req.sampler.prng.random().int(u64)) catch break :blk;
+                    defer bonus_key.deinit();
+                    const result = accept_gpu.computeRound(
+                        allocator,
+                        self.ctx,
+                        target_rows.items,
+                        draft_logits.items,
+                        drafts.items,
+                        uniforms,
+                        .{
+                            .temperature = req.sampler.temperature,
+                            .top_k = req.sampler.top_k,
+                            .top_p = req.sampler.top_p,
+                        },
+                        residual_key,
+                        bonus_key,
+                    ) catch break :blk;
+                    if (result.used) gpu_round = result;
+                } else {
+                    const res = accept_gpu.compute(
+                        allocator,
+                        self.ctx,
+                        target_rows.items,
+                        draft_logits.items,
+                        drafts.items,
+                        uniforms,
+                        req.sampler.temperature,
+                    ) catch break :blk;
+                    if (res.used) gpu_k = res.k;
+                }
                 if (std.c.getenv("DMLX_ACCEPT_DEBUG") != null) {
                     for (0..@min(l, 2)) |i| {
                         const cpu_a = mtpAcceptProb(target_rows.items[i], draft_logits.items[i], drafts.items[i], req.sampler.temperature, allocator) catch continue;
@@ -3704,13 +3727,13 @@ pub const EngineLoop = struct {
             // draft logits with ONE asyncEval. The per-row reads below are
             // then sync-free; before this, every row stalled the pipeline,
             // which is why low-acceptance rounds cost ~2x steady rounds at
-            // long context. Skipped entirely when the GPU verdict landed.
+            // long context. Skipped entirely when GPU acceptance landed.
             var verify_rows = std.ArrayList(Array).empty;
             defer {
                 for (verify_rows.items) |*vr| vr.deinit();
                 verify_rows.deinit(allocator);
             }
-            if (!greedy and gpu_k == null) blk: {
+            if (!greedy and gpu_k == null and gpu_round == null) blk: {
                 for (0..drafts.items.len + 1) |i| {
                     const row = mtp.verifyLogits(self.model.ptr, vh, i) catch break :blk;
                     verify_rows.append(allocator, row) catch {
@@ -3729,7 +3752,16 @@ pub const EngineLoop = struct {
                 }
             }
             const rows_ready = verify_rows.items.len == drafts.items.len + 1;
-            if (gpu_k) |gk| {
+            if (gpu_round) |round| {
+                k = round.k;
+                rejected = k < drafts.items.len;
+                for (drafts.items[0..k]) |d| {
+                    if (generation_mod.isStopToken(d, gen_config.stop_tokens)) {
+                        stop_in_drafts = true;
+                        break;
+                    }
+                }
+            } else if (gpu_k) |gk| {
                 // GPU verdict: acceptance decided in one kernel launch; only
                 // the stop-token scan runs on the host.
                 k = gk;
@@ -3742,7 +3774,7 @@ pub const EngineLoop = struct {
                 }
             }
             for (0..drafts.items.len) |i| {
-                if (gpu_k != null) break;
+                if (gpu_round != null or gpu_k != null) break;
                 if (greedy and greedy_tokens.len > i) {
                     // Batched-argmax path: no per-row logits pull.
                     if (@as(u32, @intCast(greedy_tokens[i])) != drafts.items[i]) {
@@ -3851,9 +3883,11 @@ pub const EngineLoop = struct {
                 break;
             }
 
-            // 4. Next token: from V_k (rejection point) or bonus V_N.
+            // 4. Next token: GPU round result, batched greedy token, or V_k.
             const next_pos = k; // logits position predicting the next token
-            const next_sample = if (greedy and greedy_tokens.len > next_pos)
+            const next_sample = if (gpu_round) |round|
+                sampling_mod.SampleResult{ .token = round.next_token, .logprob = 0.0 }
+            else if (greedy and greedy_tokens.len > next_pos)
                 // Batched argmax already holds this row's greedy token.
                 sampling_mod.SampleResult{ .token = @intCast(greedy_tokens[next_pos]), .logprob = 0.0 }
             else if (rows_ready) blk: {
