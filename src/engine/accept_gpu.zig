@@ -269,6 +269,24 @@ fn filteredLogprobs(
     return ops.where(ctx, mask, dense_values, neg_inf);
 }
 
+fn residualDistribution(ctx: EagerContext, p_lp: Array, q_lp: Array) !Array {
+    const zero = try ops.scalarF32(ctx, 0.0);
+    defer zero.deinit();
+    const p_all = try ops.exp(ctx, p_lp);
+    defer p_all.deinit();
+    const q_all = try ops.exp(ctx, q_lp);
+    defer q_all.deinit();
+    const delta = try ops.subtract(ctx, p_all, q_all);
+    defer delta.deinit();
+    const residual = try math.maximum(ctx, delta, zero);
+    defer residual.deinit();
+    const z = try reduce.sumAxis(ctx, residual, -1, true);
+    defer z.deinit();
+    const z_positive = try comparison.greater(ctx, z, zero);
+    defer z_positive.deinit();
+    return ops.where(ctx, z_positive, residual, p_all);
+}
+
 pub fn computeRound(
     allocator: std.mem.Allocator,
     ctx: EagerContext,
@@ -361,19 +379,7 @@ pub fn computeRound(
     const k_vec = try ops.reshape(ctx, k, &[_]i32{1});
     defer k_vec.deinit();
 
-    const p_all = try ops.exp(ctx, p_head);
-    defer p_all.deinit();
-    const q_all = try ops.exp(ctx, q_lp);
-    defer q_all.deinit();
-    const delta = try ops.subtract(ctx, p_all, q_all);
-    defer delta.deinit();
-    const residual = try math.maximum(ctx, delta, zero);
-    defer residual.deinit();
-    const z = try reduce.sumAxis(ctx, residual, -1, true);
-    defer z.deinit();
-    const z_positive = try comparison.greater(ctx, z, zero);
-    defer z_positive.deinit();
-    const residual_dist = try ops.where(ctx, z_positive, residual, p_all);
+    const residual_dist = try residualDistribution(ctx, p_head, q_lp);
     defer residual_dist.deinit();
     const residual_log = try ops.log(ctx, residual_dist);
     defer residual_log.deinit();
@@ -558,9 +564,23 @@ test "computeRound dense candidate selection has target marginals" {
     try expectMarginals(&target, &draft, &draft, .{ .temperature = 1.0, .top_k = 3, .top_p = 1.0 }, &target, 0x51a7e);
 }
 
-test "computeRound equal densities emit target instead of argmax" {
-    const target = [_]f32{ 0.1, 0.3, 0.6 };
-    try expectMarginals(&target, &target, &target, .{ .temperature = 1.0, .top_k = 3, .top_p = 1.0 }, &target, 0x5eed);
+test "zero residual distribution falls back to filtered target probabilities" {
+    const allocator = std.testing.allocator;
+    const ctx = EagerContext.init(allocator);
+    const target = [_]f32{ 0.05, 0.1, 0.3, 0.55 };
+    const rows_1d = try probabilityRow(&target);
+    defer rows_1d.deinit();
+    const rows = try ops.reshape(ctx, rows_1d, &[_]i32{ 1, 4 });
+    defer rows.deinit();
+    const p_lp = try filteredLogprobs(allocator, ctx, rows, .{ .temperature = 1.0, .top_k = 3, .top_p = 1.0 });
+    defer p_lp.deinit();
+    const residual = try residualDistribution(ctx, p_lp, p_lp);
+    defer residual.deinit();
+
+    const expected = [_]f32{ 0.0, 0.1 / 0.95, 0.3 / 0.95, 0.55 / 0.95 };
+    const actual = try residual.dataSlice(f32);
+    try std.testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-6);
 }
 
 test "computeRound top-k candidate selection has filtered target marginals" {
