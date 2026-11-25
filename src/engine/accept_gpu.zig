@@ -537,6 +537,21 @@ const JointSupport = struct {
     }
 };
 
+fn selectTargetRowsSupport(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    target_rows: []const Array,
+    shape: SamplingShape,
+) !TargetSupport {
+    const target_count: i32 = @intCast(target_rows.len);
+    const v = target_rows[0].shape()[0];
+    const target_joined = try shape_mod.concatenateAxis(ctx, target_rows, 0);
+    defer target_joined.deinit();
+    const target_flat = try ops.reshape(ctx, target_joined, &[_]i32{ target_count, v });
+    defer target_flat.deinit();
+    return selectTargetSupport(allocator, ctx, target_flat, shape);
+}
+
 fn selectJointSupport(
     allocator: std.mem.Allocator,
     ctx: EagerContext,
@@ -544,14 +559,9 @@ fn selectJointSupport(
     draft_rows: []const Array,
     shape: SamplingShape,
 ) !JointSupport {
-    const target_count: i32 = @intCast(target_rows.len);
     const draft_count: i32 = @intCast(draft_rows.len);
     const v = target_rows[0].shape()[0];
-    const target_joined = try shape_mod.concatenateAxis(ctx, target_rows, 0);
-    defer target_joined.deinit();
-    const target_flat = try ops.reshape(ctx, target_joined, &[_]i32{ target_count, v });
-    defer target_flat.deinit();
-    const target_support = try selectTargetSupport(allocator, ctx, target_flat, shape);
+    const target_support = try selectTargetRowsSupport(allocator, ctx, target_rows, shape);
     errdefer target_support.ids.deinit();
     errdefer target_support.logp.deinit();
 
@@ -620,6 +630,46 @@ pub fn computeRound(
     shape: SamplingShape,
     next_key: Array,
 ) !RoundResult {
+    return computeRoundInternal(allocator, ctx, target_rows, draft_rows, drafts, uniforms, shape, null, null, next_key);
+}
+
+pub fn computeRoundWithDraftSupport(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    target_rows: []const Array,
+    draft_rows: []const Array,
+    drafts: []const u32,
+    uniforms: []const f32,
+    shape: SamplingShape,
+    draft_support_ids: []const u32,
+    draft_support_logq: []const f32,
+    next_key: Array,
+) !RoundResult {
+    return computeRoundInternal(allocator, ctx, target_rows, draft_rows, drafts, uniforms, shape, draft_support_ids, draft_support_logq, next_key);
+}
+
+fn validDraftSupport(ids: []const u32, logq: []const f32, l: usize, v: i32, top_k: usize) bool {
+    const k = @min(top_k, @as(usize, @intCast(v)));
+    const expected_len = std.math.mul(usize, l, k) catch return false;
+    if (ids.len != expected_len or logq.len != expected_len) return false;
+    for (ids) |token| {
+        if (token >= @as(u32, @intCast(v))) return false;
+    }
+    return true;
+}
+
+fn computeRoundInternal(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    target_rows: []const Array,
+    draft_rows: []const Array,
+    drafts: []const u32,
+    uniforms: []const f32,
+    shape: SamplingShape,
+    draft_support_ids: ?[]const u32,
+    draft_support_logq: ?[]const f32,
+    next_key: Array,
+) !RoundResult {
     const l = drafts.len;
     if (l == 0 or target_rows.len != l + 1 or draft_rows.len != l or uniforms.len != l or
         !std.math.isFinite(shape.temperature) or shape.temperature <= 0 or shape.top_k == 0 or
@@ -653,6 +703,13 @@ pub fn computeRound(
     }
 
     if (shape.top_k <= 64) {
+        if (draft_support_ids != null and draft_support_logq != null) {
+            const ids = draft_support_ids.?;
+            const logq = draft_support_logq.?;
+            if (validDraftSupport(ids, logq, l, v, shape.top_k)) {
+                return computeRoundSparseWithDraftSupport(allocator, ctx, target_rows, draft_rows, drafts, uniforms, shape, ids, logq, next_key);
+            }
+        }
         return computeRoundSparse(allocator, ctx, target_rows, draft_rows, drafts, uniforms, shape, next_key);
     }
     return computeRoundDense(allocator, ctx, target_rows, draft_rows, drafts, uniforms, shape, next_key);
@@ -756,10 +813,69 @@ fn computeRoundSparse(
     shape: SamplingShape,
     next_key: Array,
 ) !RoundResult {
-    const l = drafts.len;
-    const li: i32 = @intCast(l);
     var support = try selectJointSupport(allocator, ctx, target_rows, draft_rows, shape);
     defer support.deinit();
+    return computeRoundSparseSupport(allocator, ctx, drafts, uniforms, next_key, &support);
+}
+
+fn uploadDraftSupport(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    ids_data: []const u32,
+    logq_data: []const f32,
+    l: usize,
+    k: usize,
+) !TargetSupport {
+    const matrix_shape = [_]i32{ @intCast(l), @intCast(k) };
+    const host_ids = try Array.fromData(allocator, u32, ids_data, &matrix_shape);
+    defer host_ids.deinit();
+    const ids = try ops.astype(ctx, host_ids, .int32);
+    errdefer ids.deinit();
+    const logq = try Array.fromData(allocator, f32, logq_data, &matrix_shape);
+    return .{ .ids = ids, .logp = logq };
+}
+
+fn computeRoundSparseWithDraftSupport(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    target_rows: []const Array,
+    draft_rows: []const Array,
+    drafts: []const u32,
+    uniforms: []const f32,
+    shape: SamplingShape,
+    ids_data: []const u32,
+    logq_data: []const f32,
+    next_key: Array,
+) !RoundResult {
+    const target_support = try selectTargetRowsSupport(allocator, ctx, target_rows, shape);
+    errdefer target_support.ids.deinit();
+    errdefer target_support.logp.deinit();
+    const k = @min(shape.top_k, @as(usize, @intCast(target_rows[0].shape()[0])));
+    const draft_support = uploadDraftSupport(allocator, ctx, ids_data, logq_data, drafts.len, k) catch {
+        target_support.ids.deinit();
+        target_support.logp.deinit();
+        return computeRoundSparse(allocator, ctx, target_rows, draft_rows, drafts, uniforms, shape, next_key);
+    };
+    var support = JointSupport{
+        .target_ids = target_support.ids,
+        .target_logp = target_support.logp,
+        .draft_ids = draft_support.ids,
+        .draft_logp = draft_support.logp,
+    };
+    defer support.deinit();
+    return computeRoundSparseSupport(allocator, ctx, drafts, uniforms, next_key, &support);
+}
+
+fn computeRoundSparseSupport(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    drafts: []const u32,
+    uniforms: []const f32,
+    next_key: Array,
+    support: *const JointSupport,
+) !RoundResult {
+    const l = drafts.len;
+    const li: i32 = @intCast(l);
     const support_k = support.target_ids.shape()[1];
 
     const p_head = try ops.slice(ctx, support.target_logp, &[_]i32{ 0, 0 }, &[_]i32{ li, support_k }, &[_]i32{ 1, 1 });
@@ -1700,6 +1816,140 @@ test "computeRound top-p candidate selection has filtered target marginals" {
     const expected = expectedTopP4(&target, 0.9);
     const filtered_draft = expectedTopP4(&draft, 0.9);
     try expectMarginals(&target, &draft, &filtered_draft, .{ .temperature = 1.0, .top_k = 4, .top_p = 0.9 }, &expected, 0x7099);
+}
+
+fn cpuOneHotRoundOracle(
+    target_probs: []const [4]f32,
+    support_ids: []const u32,
+    support_logq: []const f32,
+    drafts: []const u32,
+    uniforms: []const f32,
+    top_p: f32,
+) !RoundResult {
+    var k: usize = 0;
+    while (k < drafts.len) : (k += 1) {
+        const p = expectedTopP4(&target_probs[k], top_p);
+        var q = [_]f32{0} ** 4;
+        for (0..4) |column| {
+            const token = support_ids[k * 4 + column];
+            q[token] = @exp(support_logq[k * 4 + column]);
+        }
+        const drafted = drafts[k];
+        const p_at = p[drafted];
+        const q_at = q[drafted];
+        const either_hit = p_at > 0 or q_at > 0;
+        const ratio_accept = if (q_at == 0)
+            p_at > 0
+        else if (p_at == 0)
+            false
+        else
+            p_at >= q_at or @log(uniforms[k]) < @log(p_at / q_at);
+        if (!either_hit or !ratio_accept) break;
+    }
+
+    const selected = if (k == drafts.len)
+        expectedTopP4(&target_probs[k], top_p)
+    else blk: {
+        const p = expectedTopP4(&target_probs[k], top_p);
+        var q = [_]f32{0} ** 4;
+        for (0..4) |column| {
+            const token = support_ids[k * 4 + column];
+            q[token] = @exp(support_logq[k * 4 + column]);
+        }
+        var residual: [4]f32 = undefined;
+        var sum: f32 = 0;
+        for (0..4) |token| {
+            residual[token] = @max(p[token] - q[token], 0);
+            sum += residual[token];
+        }
+        break :blk if (sum > 0) residual else p;
+    };
+    var next_token: ?u32 = null;
+    for (selected, 0..) |probability, token| {
+        if (probability == 0) continue;
+        try std.testing.expect(next_token == null);
+        next_token = @intCast(token);
+    }
+    return .{ .k = k, .next_token = next_token.?, .used = true };
+}
+
+fn expectDraftSupportRound(
+    target_probs: []const [4]f32,
+    draft_probs: []const [4]f32,
+    support_ids: []const u32,
+    support_logq: []const f32,
+    drafts: []const u32,
+    uniforms: []const f32,
+    top_p: f32,
+) !void {
+    const allocator = std.testing.allocator;
+    const ctx = EagerContext.init(allocator);
+    const target = try allocator.alloc(Array, target_probs.len);
+    var target_count: usize = 0;
+    defer {
+        for (target[0..target_count]) |*row| row.deinit();
+        allocator.free(target);
+    }
+    for (target_probs, 0..) |probs, i| {
+        target[i] = try probabilityRow(&probs);
+        target_count += 1;
+    }
+    const draft = try allocator.alloc(Array, draft_probs.len);
+    var draft_count: usize = 0;
+    defer {
+        for (draft[0..draft_count]) |*row| row.deinit();
+        allocator.free(draft);
+    }
+    for (draft_probs, 0..) |probs, i| {
+        draft[i] = try probabilityRow(&probs);
+        draft_count += 1;
+    }
+    const shape = SamplingShape{ .temperature = 1.0, .top_k = 4, .top_p = top_p };
+    const next_key = try random.key(0xd4af7);
+    defer next_key.deinit();
+    const expected = try cpuOneHotRoundOracle(target_probs, support_ids, support_logq, drafts, uniforms, top_p);
+    const actual = try computeRoundWithDraftSupport(allocator, ctx, target, draft, drafts, uniforms, shape, support_ids, support_logq, next_key);
+    try std.testing.expect(actual.used);
+    try std.testing.expectEqual(expected.k, actual.k);
+    try std.testing.expectEqual(expected.next_token, actual.next_token);
+
+    const legacy = try computeRound(allocator, ctx, target, draft, drafts, uniforms, shape, next_key);
+    try std.testing.expect(legacy.used);
+    try std.testing.expect(legacy.k != expected.k or legacy.next_token != expected.next_token);
+}
+
+test "computeRoundWithDraftSupport matches CPU oracle for top-p dropped draft token" {
+    const target = [_][4]f32{
+        .{ 0.45, 0, 0.55, 0 },
+        .{ 0, 1, 0, 0 },
+    };
+    const draft = [_][4]f32{.{ 0.05, 0, 0.9, 0.05 }};
+    const support_ids = [_]u32{ 0, 1, 2, 3 };
+    const support_logq = [_]f32{
+        @log(@as(f32, 0.5)), @log(@as(f32, 0.5)), -std.math.inf(f32), -std.math.inf(f32),
+    };
+    try expectDraftSupportRound(&target, &draft, &support_ids, &support_logq, &[_]u32{2}, &[_]f32{0.7}, 0.7);
+}
+
+test "computeRoundWithDraftSupport matches CPU oracle for missing target token and residual" {
+    const target = [_][4]f32{
+        .{ 0.4, 0.6, 0, 0 },
+        .{ 0.4, 0.6, 0, 0 },
+        .{ 1, 0, 0, 0 },
+    };
+    const draft = [_][4]f32{
+        .{ 0.1, 0.9, 0, 0 },
+        .{ 0.4, 0, 0, 0.6 },
+    };
+    const support_ids = [_]u32{
+        0, 1, 2, 3,
+        0, 3, 1, 2,
+    };
+    const support_logq = [_]f32{
+        @log(@as(f32, 0.2)), @log(@as(f32, 0.8)), -std.math.inf(f32), -std.math.inf(f32),
+        @log(@as(f32, 0.4)), @log(@as(f32, 0.6)), -std.math.inf(f32), -std.math.inf(f32),
+    };
+    try expectDraftSupportRound(&target, &draft, &support_ids, &support_logq, &[_]u32{ 1, 3 }, &[_]f32{ 0.7, 0.0 }, 0.7);
 }
 
 test "computeRound fractional densities follow log acceptance ratio" {

@@ -3416,6 +3416,20 @@ pub const EngineLoop = struct {
                     }
                 }
             }
+            const round_selected = accept_gpu.roundPathSelected(
+                std.c.getenv("DMLX_ACCEPT_ROUND_GPU") != null,
+                std.c.getenv("DMLX_NO_ACCEPT_ROUND_GPU") != null,
+                copy_round,
+            );
+            const reuse_draft_support = !greedy and accept_gpu.enabled() and req.sampler.top_k <= 64 and round_selected;
+            draft_sampler.want_support = reuse_draft_support;
+            var draft_support = std.ArrayList(?sampling_mod.SparseDraftSupport).empty;
+            defer {
+                for (draft_support.items) |*entry| {
+                    if (entry.*) |*support| support.deinit(allocator);
+                }
+                draft_support.deinit(allocator);
+            }
             // DMLX_MTP_AVTRACE: per-step (l_max, margin) features, aligned
             // with `drafts` when the coarse head produced them.
             var draft_feats = std.ArrayList([2]f32).empty;
@@ -3521,11 +3535,12 @@ pub const EngineLoop = struct {
                 if (drafts.items.len > 0) h_cur.deinit(); // previous chained hidden
                 h_cur = d_out.hidden;
                 h_cur_own = true;
-                const d = draft_sampler.sample(d_out.logits, allocator) catch {
+                var d = draft_sampler.sample(d_out.logits, allocator) catch {
                     d_out.logits.deinit();
                     draft_failed = true;
                     break;
                 };
+                defer d.deinit(allocator);
                 draft_logits.append(allocator, d_out.logits) catch {
                     d_out.logits.deinit();
                     draft_failed = true;
@@ -3535,6 +3550,13 @@ pub const EngineLoop = struct {
                     draft_failed = true;
                     break;
                 };
+                if (reuse_draft_support) {
+                    draft_support.append(allocator, d.support) catch {
+                        draft_failed = true;
+                        break;
+                    };
+                    d.support = null;
+                }
                 tok = d.token;
             }
             // h_cur (the last chained drafter hidden) is kept until after the
@@ -3656,11 +3678,6 @@ pub const EngineLoop = struct {
             var gpu_k: ?usize = null;
             if (!greedy and accept_gpu.enabled() and draft_logits.items.len == drafts.items.len and drafts.items.len > 0) blk: {
                 const l = drafts.items.len;
-                const round_selected = accept_gpu.roundPathSelected(
-                    std.c.getenv("DMLX_ACCEPT_ROUND_GPU") != null,
-                    std.c.getenv("DMLX_NO_ACCEPT_ROUND_GPU") != null,
-                    copy_round,
-                );
                 const native_rows = round_selected and req.sampler.top_k <= 64 and mtp.verifyLogitsNative != null;
                 var target_rows = std.ArrayList(Array).empty;
                 defer {
@@ -3684,20 +3701,57 @@ pub const EngineLoop = struct {
                 if (round_selected) {
                     const next_key = random.key(req.sampler.prng.random().int(u64)) catch break :blk;
                     defer next_key.deinit();
-                    const result = accept_gpu.computeRound(
-                        allocator,
-                        self.ctx,
-                        target_rows.items,
-                        draft_logits.items,
-                        drafts.items,
-                        uniforms,
-                        .{
-                            .temperature = req.sampler.temperature,
-                            .top_k = req.sampler.top_k,
-                            .top_p = req.sampler.top_p,
-                        },
-                        next_key,
-                    ) catch break :blk;
+                    var support_ids: []u32 = &.{};
+                    var support_logq: []f32 = &.{};
+                    defer if (support_ids.len > 0) allocator.free(support_ids);
+                    defer if (support_logq.len > 0) allocator.free(support_logq);
+                    if (reuse_draft_support and draft_support.items.len == l) support_blk: {
+                        const support_k = @min(req.sampler.top_k, draft_logits.items[0].size());
+                        if (support_k == 0) break :support_blk;
+                        for (draft_support.items) |entry| {
+                            const support = entry orelse break :support_blk;
+                            if (support.ids.len != support_k or support.logq.len != support_k) break :support_blk;
+                        }
+                        support_ids = allocator.alloc(u32, l * support_k) catch break :support_blk;
+                        support_logq = allocator.alloc(f32, l * support_k) catch break :support_blk;
+                        for (draft_support.items, 0..) |entry, i| {
+                            const support = entry.?;
+                            @memcpy(support_ids[i * support_k ..][0..support_k], support.ids);
+                            @memcpy(support_logq[i * support_k ..][0..support_k], support.logq);
+                        }
+                    }
+                    const result = (if (support_ids.len > 0 and support_logq.len > 0)
+                        accept_gpu.computeRoundWithDraftSupport(
+                            allocator,
+                            self.ctx,
+                            target_rows.items,
+                            draft_logits.items,
+                            drafts.items,
+                            uniforms,
+                            .{
+                                .temperature = req.sampler.temperature,
+                                .top_k = req.sampler.top_k,
+                                .top_p = req.sampler.top_p,
+                            },
+                            support_ids,
+                            support_logq,
+                            next_key,
+                        )
+                    else
+                        accept_gpu.computeRound(
+                            allocator,
+                            self.ctx,
+                            target_rows.items,
+                            draft_logits.items,
+                            drafts.items,
+                            uniforms,
+                            .{
+                                .temperature = req.sampler.temperature,
+                                .top_k = req.sampler.top_k,
+                                .top_p = req.sampler.top_p,
+                            },
+                            next_key,
+                        )) catch break :blk;
                     if (result.used) gpu_round = result;
                 } else {
                     const res = accept_gpu.compute(
