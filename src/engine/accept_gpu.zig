@@ -476,21 +476,13 @@ fn selectTargetSupport(
     const k: i32 = @intCast(@min(shape.top_k, @as(usize, @intCast(v))));
     const scale = try ops.scalarF32(ctx, 1.0 / shape.temperature);
     defer scale.deinit();
-    var scaled: ?Array = null;
-    defer if (scaled) |value| value.deinit();
-    if (target.dtype() == .float32) scaled = try ops.multiply(ctx, target, scale);
-
-    const selected_ids = try deterministicTopKIds(allocator, ctx, if (scaled) |value| value else target, k);
+    const selected_ids = try deterministicTopKIds(allocator, ctx, target, k);
     defer selected_ids.deinit();
-    const selected_scores = if (scaled) |value|
-        try shape_mod.takeAlongAxis(ctx, value, selected_ids, -1)
-    else blk: {
-        const selected_target = try shape_mod.takeAlongAxis(ctx, target, selected_ids, -1);
-        defer selected_target.deinit();
-        const selected_f32 = try ops.astype(ctx, selected_target, .float32);
-        defer selected_f32.deinit();
-        break :blk try ops.multiply(ctx, selected_f32, scale);
-    };
+    const selected_target = try shape_mod.takeAlongAxis(ctx, target, selected_ids, -1);
+    defer selected_target.deinit();
+    const selected_f32 = try ops.astype(ctx, selected_target, .float32);
+    defer selected_f32.deinit();
+    const selected_scores = try ops.multiply(ctx, selected_f32, scale);
     defer selected_scores.deinit();
     const negative_scores = try ops.negative(ctx, selected_scores);
     defer negative_scores.deinit();
@@ -2133,6 +2125,50 @@ test "computeRound sparse bf16 target matches f32 support and result at a top-k 
     try std.testing.expectEqualSlices(f32, try expected_support.target_logp.dataSlice(f32), try actual_support.target_logp.dataSlice(f32));
     try std.testing.expectEqualSlices(i32, try expected_support.draft_ids.dataSlice(i32), try actual_support.draft_ids.dataSlice(i32));
     try std.testing.expectEqualSlices(f32, try expected_support.draft_logp.dataSlice(f32), try actual_support.draft_logp.dataSlice(f32));
+}
+
+test "computeRound sparse selects target support before extreme temperature scaling" {
+    const allocator = std.testing.allocator;
+    const ctx = EagerContext.init(allocator);
+    const logits = [_]f32{ 1, 2 };
+    var target_f32 = [_]Array{
+        try Array.fromData(allocator, f32, &logits, &[_]i32{2}),
+        try Array.fromData(allocator, f32, &logits, &[_]i32{2}),
+    };
+    defer for (&target_f32) |*row| row.deinit();
+    var target_bf16 = [_]Array{
+        try ops.astype(ctx, target_f32[0], .bfloat16),
+        try ops.astype(ctx, target_f32[1], .bfloat16),
+    };
+    defer for (&target_bf16) |*row| row.deinit();
+    var draft_rows = [_]Array{try Array.fromData(allocator, f32, &[_]f32{ 0, 0 }, &[_]i32{2})};
+    defer for (&draft_rows) |*row| row.deinit();
+    const shape = SamplingShape{ .temperature = 0x1p-149, .top_k = 1, .top_p = 1.0 };
+    const next_key = try random.key(0x5ca1e);
+    defer next_key.deinit();
+
+    const expected = try computeRound(allocator, ctx, &target_f32, &draft_rows, &[_]u32{0}, &[_]f32{0.25}, shape, next_key);
+    const actual = try computeRound(allocator, ctx, &target_bf16, &draft_rows, &[_]u32{0}, &[_]f32{0.25}, shape, next_key);
+    try std.testing.expect(expected.used);
+    try std.testing.expect(actual.used);
+    try std.testing.expectEqual(expected.k, actual.k);
+    try std.testing.expectEqual(expected.next_token, actual.next_token);
+
+    var expected_support = try selectJointSupport(allocator, ctx, &target_f32, &draft_rows, shape);
+    defer expected_support.deinit();
+    var actual_support = try selectJointSupport(allocator, ctx, &target_bf16, &draft_rows, shape);
+    defer actual_support.deinit();
+    try std.testing.expectEqualSlices(i32, try expected_support.target_ids.dataSlice(i32), try actual_support.target_ids.dataSlice(i32));
+    const expected_logp = try expected_support.target_logp.dataSlice(f32);
+    const actual_logp = try actual_support.target_logp.dataSlice(f32);
+    try std.testing.expectEqual(expected_logp.len, actual_logp.len);
+    for (expected_logp, actual_logp) |want, got| {
+        if (std.math.isNan(want)) {
+            try std.testing.expect(std.math.isNan(got));
+        } else {
+            try std.testing.expectEqual(want, got);
+        }
+    }
 }
 
 test "computeRound dense bf16 target preserves f32 results" {
