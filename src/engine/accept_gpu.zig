@@ -2151,6 +2151,8 @@ test "computeRound sparse selects target support before extreme temperature scal
     const actual = try computeRound(allocator, ctx, &target_bf16, &draft_rows, &[_]u32{0}, &[_]f32{0.25}, shape, next_key);
     try std.testing.expect(expected.used);
     try std.testing.expect(actual.used);
+    try std.testing.expectEqual(@as(usize, 0), expected.k);
+    try std.testing.expectEqual(@as(u32, 1), expected.next_token);
     try std.testing.expectEqual(expected.k, actual.k);
     try std.testing.expectEqual(expected.next_token, actual.next_token);
 
@@ -2158,6 +2160,7 @@ test "computeRound sparse selects target support before extreme temperature scal
     defer expected_support.deinit();
     var actual_support = try selectJointSupport(allocator, ctx, &target_bf16, &draft_rows, shape);
     defer actual_support.deinit();
+    try std.testing.expectEqualSlices(i32, &[_]i32{ 1, 1 }, try expected_support.target_ids.dataSlice(i32));
     try std.testing.expectEqualSlices(i32, try expected_support.target_ids.dataSlice(i32), try actual_support.target_ids.dataSlice(i32));
     const expected_logp = try expected_support.target_logp.dataSlice(f32);
     const actual_logp = try actual_support.target_logp.dataSlice(f32);
