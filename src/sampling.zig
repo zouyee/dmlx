@@ -184,8 +184,21 @@ pub fn topKTopPSampler(
     p: f32,
     rand: std.Random,
 ) !u32 {
+    const result = try topKTopPSample(logits, allocator, temperature, k, p, rand, false);
+    return result.token;
+}
+
+fn topKTopPSample(
+    logits: Array,
+    allocator: std.mem.Allocator,
+    temperature: f32,
+    k: usize,
+    p: f32,
+    rand: std.Random,
+    want_support: bool,
+) !SampleResult {
     if (temperature <= 0.0) {
-        return greedy(logits, allocator, temperature);
+        return .{ .token = try greedy(logits, allocator, temperature), .logprob = 0.0 };
     }
 
     try logits.eval();
@@ -193,7 +206,7 @@ pub fn topKTopPSampler(
     const vocab_size = logits.size();
 
     const k_actual = @min(k, vocab_size);
-    if (k_actual == 0) return greedy(logits, allocator, temperature);
+    if (k_actual == 0) return .{ .token = try greedy(logits, allocator, temperature), .logprob = 0.0 };
 
     // Single streaming pass over the raw logits keeping the k highest scores
     // in a small sorted array. The previous form materialized a ScoredToken
@@ -255,7 +268,20 @@ fn sampleSorted(top: []const ScoredToken, p: f32, allocator: std.mem.Allocator, 
     }
 
     const idx = sampleFromProbs(probs[0..cutoff], cutoff, rand);
-    return top[idx].token;
+    var support: ?SparseDraftSupport = null;
+    errdefer if (support) |*value| value.deinit(allocator);
+    if (want_support) {
+        const ids = try allocator.alloc(u32, k_actual);
+        errdefer allocator.free(ids);
+        const logq = try allocator.alloc(f32, k_actual);
+        errdefer allocator.free(logq);
+        for (0..k_actual) |i| {
+            ids[i] = top[i].token;
+            logq[i] = if (i < cutoff) @log(probs[i]) else -std.math.inf(f32);
+        }
+        support = .{ .ids = ids, .logq = logq };
+    }
+    return .{ .token = top[idx].token, .logprob = 0.0, .support = support };
 }
 
 /// Ties rank the lower token id first, as the streaming top-k pass does.
@@ -308,10 +334,28 @@ fn sampleFromProbs(probs: []const f32, n: usize, rand: std.Random) u32 {
     return @intCast(n - 1);
 }
 
-/// Result of sampling a token from logits.
+/// Filtered draft support in sampler top-k order. The owner must call deinit
+/// with the same allocator used by sample().
+pub const SparseDraftSupport = struct {
+    ids: []u32,
+    logq: []f32,
+
+    pub fn deinit(self: *SparseDraftSupport, allocator: std.mem.Allocator) void {
+        allocator.free(self.ids);
+        allocator.free(self.logq);
+    }
+};
+
+/// Result of sampling a token from logits. The result owns optional support.
 pub const SampleResult = struct {
     token: u32,
     logprob: f32,
+    support: ?SparseDraftSupport = null,
+
+    pub fn deinit(self: *SampleResult, allocator: std.mem.Allocator) void {
+        if (self.support) |*support| support.deinit(allocator);
+        self.support = null;
+    }
 };
 
 /// Configurable sampler that bundles temperature, top_k, top_p, repetition_penalty.
@@ -329,6 +373,8 @@ pub const SamplerConfig = struct {
     /// Allowed token ids as a bitset (null = all). Ids past the end of the
     /// mask are disallowed.
     token_mask: ?[]const u64 = null,
+    /// Return the filtered top-k/top-p distribution when that sampler is used.
+    want_support: bool = false,
     prng: std.Random.DefaultPrng,
 
     pub fn init(seed: u64) SamplerConfig {
@@ -402,12 +448,17 @@ pub const SamplerConfig = struct {
             }
         }
 
+        var support: ?SparseDraftSupport = null;
+        errdefer if (support) |*value| value.deinit(allocator);
         const token: u32 = if (self.temperature <= 0.0)
             try greedy(penalized_logits, allocator, self.temperature)
         else if (self.top_p >= 1.0 and self.top_k >= penalized_logits.size())
             try temperatureSample(penalized_logits, allocator, self.temperature, self.prng.random())
-        else
-            try topKTopPSampler(penalized_logits, allocator, self.temperature, self.top_k, self.top_p, self.prng.random());
+        else blk: {
+            const result = try topKTopPSample(penalized_logits, allocator, self.temperature, self.top_k, self.top_p, self.prng.random(), self.want_support);
+            support = result.support;
+            break :blk result.token;
+        };
 
         // The softmax-normalizing full-vocab pass costs ~248k exp() per call;
         // nobody consumes SampleResult.logprob unless the request opted into
@@ -416,7 +467,7 @@ pub const SamplerConfig = struct {
             try computeLogprob(penalized_logits, token, allocator)
         else
             0.0;
-        return SampleResult{ .token = token, .logprob = logprob };
+        return SampleResult{ .token = token, .logprob = logprob, .support = support };
     }
 };
 
@@ -564,4 +615,58 @@ test "token_mask restricts greedy and sampled picks to allowed ids" {
     const none = [_]u64{0};
     cfg.token_mask = &none;
     try std.testing.expectError(error.NoAllowedToken, cfg.sample(logits, allocator));
+}
+
+test "sampler sparse draft support preserves sampling and filtered probabilities" {
+    const allocator = std.testing.allocator;
+    const logits = try Array.fromData(allocator, f32, &[_]f32{ 4, 3, 2, 1, 0, -1 }, &[_]i32{6});
+    defer logits.deinit();
+
+    var plain = SamplerConfig.init(0x5eed);
+    plain.top_k = 4;
+    plain.top_p = 0.7;
+    var with_support = plain;
+    with_support.want_support = true;
+
+    var expected = try plain.sample(logits, allocator);
+    defer expected.deinit(allocator);
+    var actual = try with_support.sample(logits, allocator);
+    defer actual.deinit(allocator);
+
+    try std.testing.expect(expected.support == null);
+    try std.testing.expectEqual(expected.token, actual.token);
+    try std.testing.expectEqual(plain.prng.random().int(u64), with_support.prng.random().int(u64));
+
+    const support = actual.support orelse return error.TestExpectedSupport;
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 0, 1, 2, 3 }, support.ids);
+    try std.testing.expectEqual(@as(usize, 4), support.logq.len);
+    try std.testing.expect(std.math.isFinite(support.logq[0]));
+    try std.testing.expect(std.math.isFinite(support.logq[1]));
+    try std.testing.expect(std.math.isNegativeInf(support.logq[2]));
+    try std.testing.expect(std.math.isNegativeInf(support.logq[3]));
+
+    const top_sum = @exp(@as(f32, 4.0)) + @exp(@as(f32, 3.0)) + @exp(@as(f32, 2.0)) + @exp(@as(f32, 1.0));
+    const nucleus_sum = (@exp(@as(f32, 4.0)) + @exp(@as(f32, 3.0))) / top_sum;
+    try std.testing.expectApproxEqAbs(@log(@exp(@as(f32, 4.0)) / top_sum / nucleus_sum), support.logq[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@log(@exp(@as(f32, 3.0)) / top_sum / nucleus_sum), support.logq[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), @exp(support.logq[0]) + @exp(support.logq[1]), 1e-6);
+    try std.testing.expect(actual.token == support.ids[0] or actual.token == support.ids[1]);
+}
+
+test "sampler sparse draft support is null for non-top-k sampling" {
+    const allocator = std.testing.allocator;
+    const logits = try Array.fromData(allocator, f32, &[_]f32{ 1, 2, 3 }, &[_]i32{3});
+    defer logits.deinit();
+
+    var sampler = SamplerConfig.init(7);
+    sampler.top_k = 3;
+    sampler.top_p = 1.0;
+    sampler.want_support = true;
+    var result = try sampler.sample(logits, allocator);
+    defer result.deinit(allocator);
+    try std.testing.expect(result.support == null);
+
+    sampler.temperature = 0.0;
+    result = try sampler.sample(logits, allocator);
+    try std.testing.expect(result.support == null);
 }

@@ -23,6 +23,7 @@ pub const nemotron_h_loader = @import("models/nemotron_h_loader.zig");
 pub const golden_tests = @import("tests/golden_test.zig");
 pub const arena_tests = @import("tests/arena_tests.zig");
 pub const generation_tests = @import("tests/generation_tests.zig");
+pub const sampling_tests = @import("sampling.zig");
 pub const model_registry_tests = @import("model_registry.zig");
 pub const llava_tests = @import("vision/llava.zig");
 pub const prompt_cache_tests = @import("prompt_cache.zig");
@@ -123,6 +124,7 @@ test {
     _ = golden_tests;
     _ = arena_tests;
     _ = generation_tests;
+    _ = sampling_tests;
     _ = model_registry_tests;
     _ = llava_tests;
     _ = prompt_cache_tests;
