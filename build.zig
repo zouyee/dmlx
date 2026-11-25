@@ -887,6 +887,22 @@ pub fn build(b: *std.Build) void {
     const run_bench_verify_sg8_step = b.step("run-bench-verify-sg8", "Production verify_qmm per-shape GB/s at M=4..8");
     run_bench_verify_sg8_step.dependOn(&run_bench_verify_sg8.step);
 
+    // Dense-matmul bandwidth ceiling at the verify shapes (headroom sizing).
+    const bench_verify_dense = b.addExecutable(.{
+        .name = "bench-verify-dense",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_verify_dense_ceiling.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    bench_verify_dense.root_module.addImport("mlx", mlx_z_module);
+    const run_bench_verify_dense = b.addRunArtifact(bench_verify_dense);
+    if (b.args) |args| run_bench_verify_dense.addArgs(args);
+    const run_bench_verify_dense_step = b.step("run-bench-verify-dense", "Dense bf16 matmul GB/s ceiling at MTP verify shapes");
+    run_bench_verify_dense_step.dependOn(&run_bench_verify_dense.step);
+
     // Coarse draft head per-stage bench (same mlx-c as the server).
     const bench_coarse_head = b.addExecutable(.{
         .name = "bench-coarse-head",
