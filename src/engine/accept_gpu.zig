@@ -1976,6 +1976,51 @@ test "computeRoundWithDraftSupport supports top-p one rounds" {
     try expectDraftSupportRound(&target, &draft, &support_ids, &support_logq, &[_]u32{1}, &[_]f32{0.7}, 1.0);
 }
 
+test "computeRoundWithDraftSupport bf16 native target matches CPU residual oracle" {
+    const allocator = std.testing.allocator;
+    const ctx = EagerContext.init(allocator);
+    const target_probs = [_][4]f32{
+        .{ 0.5, 0.25, 0.25, 0 },
+        .{ 0, 1, 0, 0 },
+    };
+    var target_f32: [target_probs.len]Array = undefined;
+    var target_f32_count: usize = 0;
+    defer for (target_f32[0..target_f32_count]) |*row| row.deinit();
+    var target_bf16: [target_probs.len]Array = undefined;
+    var target_bf16_count: usize = 0;
+    defer for (target_bf16[0..target_bf16_count]) |*row| row.deinit();
+    for (target_probs, 0..) |probs, i| {
+        target_f32[i] = try probabilityRow(&probs);
+        target_f32_count += 1;
+        target_bf16[i] = try ops.astype(ctx, target_f32[i], .bfloat16);
+        target_bf16_count += 1;
+    }
+    var draft = [_]Array{try probabilityRow(&target_probs[0])};
+    defer for (&draft) |*row| row.deinit();
+    const support_ids = [_]u32{ 0, 1, 2, 3 };
+    const support_logq = [_]f32{
+        @log(@as(f32, 0.25)), @log(@as(f32, 0.5)), @log(@as(f32, 0.25)), -std.math.inf(f32),
+    };
+    const drafts = [_]u32{1};
+    const uniforms = [_]f32{0.75};
+    const shape = SamplingShape{ .temperature = 1.0, .top_k = 4, .top_p = 1.0 };
+    const next_key = try random.key(0xbf16a1);
+    defer next_key.deinit();
+
+    const expected = try cpuOneHotRoundOracle(&target_probs, &support_ids, &support_logq, &drafts, &uniforms, shape.top_p);
+    try std.testing.expectEqual(@as(usize, 0), expected.k);
+    try std.testing.expectEqual(@as(u32, 0), expected.next_token);
+    const actual = try computeRoundWithDraftSupport(allocator, ctx, &target_bf16, &draft, &drafts, &uniforms, shape, &support_ids, &support_logq, next_key);
+    try std.testing.expect(actual.used);
+    try std.testing.expectEqual(.bfloat16, target_bf16[0].dtype());
+    try std.testing.expectEqual(expected.k, actual.k);
+    try std.testing.expectEqual(expected.next_token, actual.next_token);
+
+    const legacy = try computeRound(allocator, ctx, &target_bf16, &draft, &drafts, &uniforms, shape, next_key);
+    try std.testing.expect(legacy.used);
+    try std.testing.expect(legacy.k != expected.k or legacy.next_token != expected.next_token);
+}
+
 test "computeRoundWithDraftSupport matches CPU oracle for top-p dropped draft token" {
     const target = [_][4]f32{
         .{ 0.45, 0, 0.55, 0 },
