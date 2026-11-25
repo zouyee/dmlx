@@ -848,12 +848,16 @@ fn computeRoundSparseWithDraftSupport(
     next_key: Array,
 ) !RoundResult {
     const target_support = try selectTargetRowsSupport(allocator, ctx, target_rows, shape);
-    errdefer target_support.ids.deinit();
-    errdefer target_support.logp.deinit();
+    var target_live = true;
+    errdefer if (target_live) {
+        target_support.ids.deinit();
+        target_support.logp.deinit();
+    };
     const k = @min(shape.top_k, @as(usize, @intCast(target_rows[0].shape()[0])));
     const draft_support = uploadDraftSupport(allocator, ctx, ids_data, logq_data, drafts.len, k) catch {
         target_support.ids.deinit();
         target_support.logp.deinit();
+        target_live = false;
         return computeRoundSparse(allocator, ctx, target_rows, draft_rows, drafts, uniforms, shape, next_key);
     };
     var support = JointSupport{
@@ -862,6 +866,7 @@ fn computeRoundSparseWithDraftSupport(
         .draft_ids = draft_support.ids,
         .draft_logp = draft_support.logp,
     };
+    target_live = false;
     defer support.deinit();
     return computeRoundSparseSupport(allocator, ctx, drafts, uniforms, next_key, &support);
 }
@@ -1918,6 +1923,19 @@ fn expectDraftSupportRound(
     try std.testing.expect(legacy.k != expected.k or legacy.next_token != expected.next_token);
 }
 
+test "computeRoundWithDraftSupport supports top-p one rounds" {
+    const target = [_][4]f32{
+        .{ 0.4, 0.6, 0, 0 },
+        .{ 0, 1, 0, 0 },
+    };
+    const draft = [_][4]f32{.{ 0.1, 0.9, 0, 0 }};
+    const support_ids = [_]u32{ 0, 1, 2, 3 };
+    const support_logq = [_]f32{
+        @log(@as(f32, 0.2)), @log(@as(f32, 0.8)), -std.math.inf(f32), -std.math.inf(f32),
+    };
+    try expectDraftSupportRound(&target, &draft, &support_ids, &support_logq, &[_]u32{1}, &[_]f32{0.7}, 1.0);
+}
+
 test "computeRoundWithDraftSupport matches CPU oracle for top-p dropped draft token" {
     const target = [_][4]f32{
         .{ 0.45, 0, 0.55, 0 },
@@ -1950,6 +1968,102 @@ test "computeRoundWithDraftSupport matches CPU oracle for missing target token a
         @log(@as(f32, 0.4)), @log(@as(f32, 0.6)), -std.math.inf(f32), -std.math.inf(f32),
     };
     try expectDraftSupportRound(&target, &draft, &support_ids, &support_logq, &[_]u32{ 1, 3 }, &[_]f32{ 0.7, 0.0 }, 0.7);
+}
+
+test "computeRoundWithDraftSupport invalid length or token id uses draft GPU fallback" {
+    const allocator = std.testing.allocator;
+    const ctx = EagerContext.init(allocator);
+    var target = [_]Array{
+        try probabilityRow(&[_]f32{ 0.4, 0.6, 0, 0 }),
+        try probabilityRow(&[_]f32{ 0, 1, 0, 0 }),
+    };
+    defer for (&target) |*row| row.deinit();
+    var draft = [_]Array{try probabilityRow(&[_]f32{ 0.1, 0.9, 0, 0 })};
+    defer for (&draft) |*row| row.deinit();
+    const shape = SamplingShape{ .temperature = 1.0, .top_k = 4, .top_p = 1.0 };
+    const next_key = try random.key(0x1a11d);
+    defer next_key.deinit();
+    const expected = try computeRound(allocator, ctx, &target, &draft, &[_]u32{1}, &[_]f32{0.7}, shape, next_key);
+    try std.testing.expect(expected.used);
+    try std.testing.expectEqual(@as(usize, 0), expected.k);
+    try std.testing.expectEqual(@as(u32, 0), expected.next_token);
+
+    const valid_logq = [_]f32{ @log(@as(f32, 0.2)), @log(@as(f32, 0.8)), -std.math.inf(f32), -std.math.inf(f32) };
+    const short_ids = [_]u32{ 0, 1, 2 };
+    const short = try computeRoundWithDraftSupport(allocator, ctx, &target, &draft, &[_]u32{1}, &[_]f32{0.7}, shape, &short_ids, &valid_logq, next_key);
+    try std.testing.expect(short.used);
+    try std.testing.expectEqual(expected.k, short.k);
+    try std.testing.expectEqual(expected.next_token, short.next_token);
+
+    const out_of_range_ids = [_]u32{ 0, 1, 2, 4 };
+    const out_of_range = try computeRoundWithDraftSupport(allocator, ctx, &target, &draft, &[_]u32{1}, &[_]f32{0.7}, shape, &out_of_range_ids, &valid_logq, next_key);
+    try std.testing.expect(out_of_range.used);
+    try std.testing.expectEqual(expected.k, out_of_range.k);
+    try std.testing.expectEqual(expected.next_token, out_of_range.next_token);
+}
+
+fn expectDraftSupportAllocationFailure(
+    target_rows: []const Array,
+    draft_rows: []const Array,
+    next_key: Array,
+    fail_index: usize,
+) !void {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+    const allocator = failing.allocator();
+    const ctx = EagerContext.init(allocator);
+    const result = computeRoundWithDraftSupport(
+        allocator,
+        ctx,
+        target_rows,
+        draft_rows,
+        &[_]u32{0},
+        &[_]f32{0.0},
+        .{ .temperature = 1.0, .top_k = 4, .top_p = 1.0 },
+        &[_]u32{ 0, 1, 2, 3 },
+        &[_]f32{ 0, -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32) },
+        next_key,
+    ) catch |err| {
+        try std.testing.expectEqual(error.OutOfMemory, err);
+        try std.testing.expect(failing.has_induced_failure);
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        return;
+    };
+    try std.testing.expect(result.used);
+    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+}
+
+test "computeRoundWithDraftSupport releases support once across allocation failures" {
+    const allocator = std.testing.allocator;
+    const logits = [_]f32{ 3, 2, 1, 0 };
+    var target = [_]Array{
+        try Array.fromData(allocator, f32, &logits, &[_]i32{4}),
+        try Array.fromData(allocator, f32, &logits, &[_]i32{4}),
+    };
+    defer for (&target) |*row| row.deinit();
+    var draft = [_]Array{try Array.fromData(allocator, f32, &logits, &[_]i32{4})};
+    defer for (&draft) |*row| row.deinit();
+    const next_key = try random.key(0xa110c);
+    defer next_key.deinit();
+
+    var unlimited = std.testing.FailingAllocator.init(allocator, .{});
+    const unlimited_ctx = EagerContext.init(unlimited.allocator());
+    const warmup = try computeRoundWithDraftSupport(
+        unlimited.allocator(),
+        unlimited_ctx,
+        &target,
+        &draft,
+        &[_]u32{0},
+        &[_]f32{0.0},
+        .{ .temperature = 1.0, .top_k = 4, .top_p = 1.0 },
+        &[_]u32{ 0, 1, 2, 3 },
+        &[_]f32{ 0, -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32) },
+        next_key,
+    );
+    try std.testing.expect(warmup.used);
+    try std.testing.expectEqual(unlimited.allocated_bytes, unlimited.freed_bytes);
+    for (0..unlimited.alloc_index) |fail_index| {
+        try expectDraftSupportAllocationFailure(&target, &draft, next_key, fail_index);
+    }
 }
 
 test "computeRound fractional densities follow log acceptance ratio" {

@@ -379,7 +379,6 @@ pub fn cancelRequested(config: GenerateConfig) bool {
 /// the model forward pass, extracts the last-position logits, and samples
 /// a token using the provided sampler configuration.
 ///
-/// Returns the sampled token and its log-probability.
 /// Batched generation step. Performs a single forward pass for multiple requests.
 ///
 /// Args:
@@ -390,7 +389,8 @@ pub fn cancelRequested(config: GenerateConfig) bool {
 ///   ctx: Eager context for array operations.
 ///
 /// Returns:
-///   A slice of SampleResult, one per request. Caller owns the slice and must free it.
+///   A slice of SampleResult, one per request. Caller owns the slice and each
+///   result; deinit every result with ctx.allocator before freeing the slice.
 pub fn generateBatchStep(
     model: ModelVTable,
     tokens: Array,
@@ -505,6 +505,8 @@ fn rowContiguous(ctx: EagerContext, a: Array) !Array {
     return Array.fromHandle(res);
 }
 
+/// Execute one forward pass and sample a token. The caller must deinit the
+/// returned SampleResult with ctx.allocator to release any optional support.
 pub fn generateStep(
     model: ModelVTable,
     tokens: Array,
