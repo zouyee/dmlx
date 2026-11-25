@@ -617,11 +617,14 @@ Benchmark: `SKIP_PURGE=1 SKIP_BENCHMARK_BUILD=1 bash scripts/run_benchmark_qwen3
   (`454 passed; 1 skipped; 0 failed`).
 - Sampled-MTP accept is at its structural floor: the 2026-11-25 verify
   fast-path spike (`artifacts/verify_fastpath_20261125/DECISION.md`) measured
-  new-path accept within ~0.1 ms of floor (shared bandwidth-bound verify GPU
-  exec ~16.6 ms + ~2 ms accept graph). The 30% accept gate is unreachable by
-  any measured mechanism; the remaining verify cost is the ~70 ms/round GDN
-  host graph build (98% of build time), which bounds round wall/decode and is
-  the next real lever, outside the accept gate.
+  new-path accept within ~0.1 ms of floor. The "70 ms GDN host build" cited
+  there was a measurement artifact (submission backpressure); verify is
+  GPU-bound at ~85 ms/round, ~76 ms of it 4-bit qmm. The qmm bandwidth spike
+  (same day, `docs/superpowers/specs/2026-11-25-mtp-verify-qmm-streaming-design.md`)
+  confirmed ~175 GB/s as the structural ceiling: five kernel/access
+  structures converge below ~185 against a 262 GB/s pure-sequential read.
+  Decode gains now require fewer bytes per round (smaller verify batch /
+  fewer rounds), not faster streaming.
 
 ## Regression status
 
