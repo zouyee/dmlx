@@ -615,6 +615,13 @@ Benchmark: `SKIP_PURGE=1 SKIP_BENCHMARK_BUILD=1 bash scripts/run_benchmark_qwen3
 - `zig build test` reports a failed step due to the Zig 0.16 `--listen=-`
   runner quirk; real signal is the test binary tail line
   (`454 passed; 1 skipped; 0 failed`).
+- Sampled-MTP accept is at its structural floor: the 2026-11-25 verify
+  fast-path spike (`artifacts/verify_fastpath_20261125/DECISION.md`) measured
+  new-path accept within ~0.1 ms of floor (shared bandwidth-bound verify GPU
+  exec ~16.6 ms + ~2 ms accept graph). The 30% accept gate is unreachable by
+  any measured mechanism; the remaining verify cost is the ~70 ms/round GDN
+  host graph build (98% of build time), which bounds round wall/decode and is
+  the next real lever, outside the accept gate.
 
 ## Regression status
 
