@@ -2631,3 +2631,39 @@ streams are statistically validated rather than byte-comparable. Its extra
 all-candidate graph/launch cost outweighed the saved synchronization on this
 M4 Pro workload. No custom Metal kernel was added; any future retry needs
 profiling of graph launches and residual candidate work, then a fresh A/B gate.
+
+
+## Sampled accept selected-row iterations — still opt-in (2026-11-25)
+
+The selected-row sampled round path was extended with two reviewed
+optimizations: raw bf16 target support selection with temperature-invariant
+sparse top-k in the opt-in path, and reuse of the exact filtered draft sampler
+support to avoid a second full-vocabulary draft top-k in accept. Commits
+`d845b10`, `126b09b`, `7f88521`, `072e756`, `b497761`, `de0f516`, `a74010c`,
+and `c844e1a`; iteration evidence is in
+`artifacts/accept_selected_row_20261124/ITERATIONS.md`.
+
+Attribution is decisive: with lazy verify, new accept is about 18–24 ms per
+round, but forcing verify evaluation moves roughly 16.6 ms of that charge to
+verify and leaves about 2.0 ms of accept graph work. Early synchronization
+would only move the timer boundary and was not used. Cauchy-based lm_head
+candidate pruning retains 100% of the real 248k-vocabulary candidates, and a
+verify-qmm CT/NSG sweep found the existing configuration at or near the best
+swept setting.
+
+The current stack then failed a second valid six-cell AB/BA against legacy GPU
+verdict + row sampling. All 48 formal requests were valid (`256/256`,
+`finish=length`, zero errors), but accept reductions were only 12.79–22.22%
+across thinking off/on × short/2k/8k; every accept gate failed, and
+`think-off/mid-2k` also failed the decode gate. Raw values, provenance, and
+independent review are in `artifacts/accept_selected_row_20261124/abba3/`.
+
+Adoption decision is unchanged: **default sampled acceptance remains the
+legacy GPU verdict + selected-row sampling**. `DMLX_ACCEPT_ROUND_GPU=1`
+enables the experimental selected-row stack; `DMLX_NO_ACCEPT_ROUND_GPU=1`
+forces legacy with precedence; `DMLX_NO_ACCEPT_GPU=1` forces CPU acceptance.
+The remaining measured accept bottleneck is shared verify/lm_head execution
+caught by the first accept readback, not the residual/top-k graph. Meeting the
+30% accept-timer gate without a forbidden timer relocation requires a new
+verify-execution optimization that is specific to the opted-in path; shared
+verify gains help both arms and do not close the relative gate.

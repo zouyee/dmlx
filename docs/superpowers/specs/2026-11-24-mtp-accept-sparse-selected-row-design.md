@@ -213,6 +213,14 @@ legacy override, and `DMLX_NO_ACCEPT_GPU=1` CPU override remain unchanged.
 Default sampled behavior remains the legacy GPU verdict + selected-row path
 unless the complete six-cell 30% gate passes.
 
+The current stack subsequently failed a second valid six-cell gate: accept
+reductions were 13.02%, 22.22%, 12.79%, 16.96%, 17.62%, and 12.84%, and
+`think-off/mid-2k` also failed the decode gate. Independent evidence review
+accepted the experiment while confirming overall failure. This is recorded in
+`artifacts/accept_selected_row_20261124/abba3/` and reinforces that the
+remaining timer charge is shared verify execution rather than the selected-row
+accept graph.
+
 ## Out of scope
 
 - Predraft scheduling, tree verify, drafter training, and verify QMM changes.

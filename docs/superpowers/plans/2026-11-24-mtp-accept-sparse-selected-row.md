@@ -428,8 +428,11 @@ support with ownership and failure-path coverage. The profiling iterations and
 rejected directions are recorded in
 `artifacts/accept_selected_row_20261124/ITERATIONS.md`.
 
-Task 6 is running when these notes were added. The performance gate remains
-the complete six-cell AB/BA documented above; no default-path switch has been
-made because the earlier valid gate did not pass and subsequent short-request
-prescreens also remained below 30%.
+Task 6 has now been executed for the current stack and failed the complete
+six-cell gate. All 48 formal requests were valid, but accept reductions were
+only 12.79–22.22%, every accept gate failed, and `think-off/mid-2k` also
+failed the decode gate. Independent review accepted the evidence while
+confirming overall failure. No default-path switch was made; the optimized
+round remains opt-in and the control remains legacy. See
+`artifacts/accept_selected_row_20261124/abba3/`.
 
