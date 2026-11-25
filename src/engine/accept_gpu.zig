@@ -1160,6 +1160,8 @@ const BenchmarkFixture = struct {
     bonus_row: Array,
     next_key: Array,
     sampler: *sampling_mod.SamplerConfig,
+    draft_support_ids: []const u32,
+    draft_support_logq: []const f32,
 };
 
 const ArrayStageCall = struct {
@@ -1300,6 +1302,29 @@ const NewRoundCall = struct {
     }
 };
 
+const ReusedRoundCall = struct {
+    fixture: *const BenchmarkFixture,
+    ctx: EagerContext,
+
+    fn run(self: @This()) !RoundResult {
+        const fixture = self.fixture;
+        const result = try computeRoundWithDraftSupport(
+            fixture.allocator,
+            self.ctx,
+            fixture.target_rows,
+            fixture.draft_rows,
+            fixture.drafts,
+            fixture.uniforms,
+            fixture.shape,
+            fixture.draft_support_ids,
+            fixture.draft_support_logq,
+            fixture.next_key,
+        );
+        if (result.used and result.k != benchmark_l) return error.UnexpectedBenchmarkVerdict;
+        return result;
+    }
+};
+
 fn benchmarkStackRows(ctx: EagerContext, rows: []const Array) !Array {
     const joined = try shape_mod.concatenateAxis(ctx, rows, 0);
     defer joined.deinit();
@@ -1336,6 +1361,7 @@ pub fn runBenchmark(
             "warmup=1 timed_samples={d}; all timings are evaluated ms/call\n" ++
             "Component stages use synchronous eval barriers for diagnosis; these barriers change fusion/scheduling.\n" ++
             "Complete rounds retain production synchronization; legacy includes verdict plus selected-row CPU sampling.\n" ++
+            "Reused rounds include each call's host-slice upload; sampler support construction is excluded.\n" ++
             "Scenario: all drafts accepted; selected-row sampling uses target bonus row L.\n",
         .{ benchmark_l, benchmark_v, benchmark_k, shape.temperature, shape.top_p, benchmark_samples },
     );
@@ -1417,6 +1443,16 @@ pub fn runBenchmark(
     }) |value| try value.eval();
     const support_ids = try support.target_ids.dataSlice(i32);
     for (&drafts, 0..) |*draft, i| draft.* = @intCast(support_ids[i * benchmark_k]);
+    const draft_support_ids = try allocator.alloc(u32, benchmark_l * benchmark_k);
+    defer allocator.free(draft_support_ids);
+    const draft_support_logq = try allocator.alloc(f32, benchmark_l * benchmark_k);
+    defer allocator.free(draft_support_logq);
+    const draft_support_ids_i32 = try support.draft_ids.dataSlice(i32);
+    const draft_support_logq_data = try support.draft_logp.dataSlice(f32);
+    for (0..benchmark_l * benchmark_k) |i| {
+        draft_support_ids[i] = @intCast(draft_support_ids_i32[i]);
+        draft_support_logq[i] = draft_support_logq_data[i];
+    }
 
     var sampler = sampling_mod.SamplerConfig.init(0x5eed9abc);
     sampler.temperature = shape.temperature;
@@ -1439,6 +1475,8 @@ pub fn runBenchmark(
         .bonus_row = bonus_row,
         .next_key = next_key,
         .sampler = &sampler,
+        .draft_support_ids = draft_support_ids,
+        .draft_support_logq = draft_support_logq,
     };
 
     var complete_samples = [_]f64{0.0} ** benchmark_samples;
@@ -1470,6 +1508,8 @@ pub fn runBenchmark(
     try printBenchmarkSamples(allocator, writer, "complete old round: legacy verdict + selected-row top-k sampling", &complete_samples);
     try timeCompleteRound(&complete_samples, NewRoundCall{ .fixture = &fixture, .ctx = ctx });
     try printBenchmarkSamples(allocator, writer, "complete new round: joint sparse selected-row computeRound", &complete_samples);
+    try timeCompleteRound(&complete_samples, ReusedRoundCall{ .fixture = &fixture, .ctx = ctx });
+    try printBenchmarkSamples(allocator, writer, "complete reused round: computeRoundWithDraftSupport (host-slice upload included; sampler excluded)", &complete_samples);
     try writer.flush();
 }
 
