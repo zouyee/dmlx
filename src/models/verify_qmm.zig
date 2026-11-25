@@ -533,6 +533,196 @@ fn buildSg8Source(allocator: std.mem.Allocator, ct: i32) ![]u8 {
     return s.toOwnedSlice(allocator);
 }
 
+/// Tiled sg8: same math and accumulation order as `buildSg8Source` (bit-
+/// identical output), but the packed weights reach the threadgroup through
+/// threadgroup memory staged with 128B-contiguous row reads.
+///
+/// Motivation (2026-11-25 verify-qmm spike): the plain sg8 kernel visits each
+/// weight row in 16B pieces interleaved across 8*CT rows, and the mma
+/// morphology's 64B visits converged on the same ~175 GB/s plateau. A pure
+/// sequential read on this machine sustains 262 GB/s, so the ~90 GB/s gap is
+/// DRAM page locality. Here each staging instruction reads GPC consecutive
+/// groups (GPC*WB = 128B at GS=64) of one row with 8 lanes, and each row is
+/// visited once per chunk — the access pattern becomes 4 row streams of 128B
+/// per instruction instead of 16 streams of 16B.
+///
+/// Stage layout: `stage[(sg * ROWS + r) * CHUNK + gc * WB + b]`, one GPC-group
+/// chunk per simdgroup. Consume order per group (qd ascending, j ascending,
+/// g ascending) is exactly the plain kernel's, so results are bit-identical.
+/// smem: NSG*ROWS*GPC*WB bytes + the reduction buffer; at NSG=8, CT<=2 this
+/// is 16 KB + 2 KB, inside the 32 KB threadgroup limit. Dispatch gates CT*NSG
+/// accordingly.
+fn buildSg8TiledSource(allocator: std.mem.Allocator, ct: i32) ![]u8 {
+    var s = std.ArrayList(u8).empty;
+    errdefer s.deinit(allocator);
+    const w = Emit{ .a = allocator, .buf = &s };
+
+    try w.raw(
+        \\    const uint tid = thread_position_in_threadgroup.x;
+        \\    const uint sg = tid / 32;
+        \\    const uint lane = tid % 32;
+        \\    // Apple 8x8 simdgroup_matrix thread-element mapping.
+        \\    const uint qid = lane >> 2;
+        \\    const uint fm = (qid & 4) | ((lane >> 1) & 3);
+        \\    const uint fn_ = ((qid & 2) << 1) | ((lane & 1) << 1);
+        \\    constexpr int GROUPS = K / GS;
+        \\    constexpr int PER = GROUPS / NSG;
+        \\    constexpr int WB = GS * 4 / 8;
+        \\    constexpr long ROW_BYTES = long(K) * 4 / 8;
+        \\    constexpr int ROWS = 8 * CT;
+        \\    constexpr int GPC = 4;
+        \\    constexpr int CHUNK = GPC * WB;
+        \\    constexpr int LPR = CHUNK / 16;
+        \\    constexpr int RPI = 32 / LPR;
+        \\    const int g_begin = int(sg) * PER;
+        \\    const int nbase = int(threadgroup_position_in_grid.y) * 8 * CT;
+        \\    const bool r0 = int(fn_) < M;
+        \\    const bool r1 = int(fn_) + 1 < M;
+        \\    const uint kx = (fm >> 1) * 8 + (fm & 1u) * 4;
+        \\    const device T* x0 = x + min(int(fn_), M - 1) * K + kx;
+        \\    const device T* x1 = x + min(int(fn_) + 1, M - 1) * K + kx;
+        \\    threadgroup uchar stage[NSG * ROWS * CHUNK];
+        \\
+    );
+    var ci: i32 = 0;
+    while (ci < ct) : (ci += 1) try w.fmt("    float2 out{d} = float2(0.0f);\n", .{ci});
+    try w.raw(
+        \\    for (int t = 0; t < PER; t += GPC) {
+        \\        const int g0 = g_begin + t;
+        \\        const int cn = min(GPC, PER - t);
+        \\        // Stage: row r's GPC-group slice is read CHUNK bytes at once by
+        \\        // LPR consecutive lanes; garbage tail slots (gc >= cn) are
+        \\        // zero-filled and never consumed.
+        \\        for (int rr = 0; rr < ROWS; rr += RPI) {
+        \\            const int r = rr + int(lane) / LPR;
+        \\            const int off = (int(lane) % LPR) * 16;
+        \\            uint4 v = uint4(0u, 0u, 0u, 0u);
+        \\            if (off < cn * WB) {
+        \\                v = *((const device uint4*)((const device uchar*)w_q
+        \\                    + long(nbase + r) * ROW_BYTES + long(g0) * WB + off));
+        \\            }
+        \\            *((threadgroup uint4*)(stage + (int(sg) * ROWS + r) * CHUNK + off)) = v;
+        \\        }
+        \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\        for (int gc = 0; gc < cn; ++gc) {
+        \\            const int g = g0 + gc;
+        \\
+    );
+    ci = 0;
+    while (ci < ct) : (ci += 1) {
+        try w.fmt("            simdgroup_matrix<float, 8, 8> acc{d} = simdgroup_matrix<float, 8, 8>(0.0f);\n", .{ci});
+    }
+    try w.raw(
+        \\            float2 xsum = float2(0.0f);
+        \\            for (int qd = 0; qd < GS / 32; ++qd) {
+        \\                const int kq = g * GS + qd * 32;
+        \\                const vec<T, 4> va = *((const device vec<T, 4>*)(x0 + kq));
+        \\                const vec<T, 4> vb = *((const device vec<T, 4>*)(x1 + kq));
+        \\                xsum += float2(float(va[0]) + float(va[1]) + float(va[2]) + float(va[3]),
+        \\                               float(vb[0]) + float(vb[1]) + float(vb[2]) + float(vb[3]));
+        \\
+    );
+    ci = 0;
+    while (ci < ct) : (ci += 1) {
+        try w.fmt(
+            \\                {{
+            \\                    const long n = long(nbase) + {d} * 8 + long(fm);
+            \\                    const threadgroup uchar* wg = stage + (int(sg) * ROWS + {d} * 8 + int(fm)) * CHUNK + gc * WB;
+            \\                    const uint wd = ((const threadgroup uint*)(wg + qd * 16))[fn_ >> 1];
+            \\
+        , .{ ci, ci });
+        var j: i32 = 0;
+        while (j < 4) : (j += 1) {
+            try w.fmt(
+                \\                    {{
+                \\                        const uint pr = ((wd >> {d}) & 0x000F000Fu) | 0x43004300u;
+                \\                        simdgroup_matrix<T, 8, 8> ma, mb;
+                \\                        ma.thread_elements()[0] = as_type<T>(ushort(pr));
+                \\                        ma.thread_elements()[1] = as_type<T>(ushort(pr >> 16));
+                \\                        mb.thread_elements()[0] = va[{d}];
+                \\                        mb.thread_elements()[1] = vb[{d}];
+                \\                        simdgroup_multiply_accumulate(acc{d}, ma, mb, acc{d});
+                \\                    }}
+                \\
+            , .{ j * 4, j, j, ci, ci });
+        }
+        try w.raw("                }\n");
+    }
+    try w.raw(
+        \\            }
+        \\            xsum += float2(simd_shuffle_xor(xsum.x, 2), simd_shuffle_xor(xsum.y, 2));
+        \\            xsum += float2(simd_shuffle_xor(xsum.x, 4), simd_shuffle_xor(xsum.y, 4));
+        \\            xsum += float2(simd_shuffle_xor(xsum.x, 16), simd_shuffle_xor(xsum.y, 16));
+        \\
+    );
+    ci = 0;
+    while (ci < ct) : (ci += 1) {
+        try w.fmt(
+            \\            {{
+            \\                const long n = long(nbase) + {d} * 8 + long(fm);
+            \\                const float sc = float(scales[n * GROUPS + g]);
+            \\                const float bi = float(biases[n * GROUPS + g]);
+            \\                const float2 a2 = float2(acc{d}.thread_elements()[0],
+            \\                                         acc{d}.thread_elements()[1]);
+            \\                out{d} += sc * a2 + (bi - 128.0f * sc) * xsum;
+            \\            }}
+            \\
+        , .{ ci, ci, ci, ci });
+    }
+    try w.raw(
+        \\        }
+        \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    }
+        \\
+    );
+    try w.fmt("    threadgroup float2 part[NSG * {d} * 32];\n", .{ct});
+    ci = 0;
+    while (ci < ct) : (ci += 1) {
+        try w.fmt("    part[({d} * NSG + sg) * 32 + lane] = out{d};\n", .{ ci, ci });
+    }
+    try w.raw(
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    if (sg == 0) {
+        \\
+    );
+    ci = 0;
+    while (ci < ct) : (ci += 1) {
+        try w.fmt(
+            \\        {{
+            \\            const long n = long(nbase) + {d} * 8 + long(fm);
+            \\            float2 t = float2(0.0f);
+            \\            for (int i = 0; i < NSG; ++i) {{ t += part[({d} * NSG + i) * 32 + lane]; }}
+            \\            if (r0) {{ y[long(fn_) * N + n] = T(t.x); }}
+            \\            if (r1) {{ y[(long(fn_) + 1) * N + n] = T(t.y); }}
+            \\        }}
+            \\
+        , .{ ci, ci });
+    }
+    try w.raw("    }\n");
+    return s.toOwnedSlice(allocator);
+}
+
+var sg8_tiled_kernels = [_]?c.c.mlx_fast_metal_kernel{null} ** 5;
+
+/// `DMLX_VERIFY_QMM_SG8_TILED=1` routes eligible sg8 shapes through the
+/// smem-tiled variant. Opt-in experiment (2026-11-25 verify-qmm spike);
+/// adoption requires the cold-cycle micro gate (>=200 GB/s on the big
+/// shapes) plus the six-scene ABBA decode gate.
+fn sg8Tiled() bool {
+    return std.c.getenv("DMLX_VERIFY_QMM_SG8_TILED") != null;
+}
+
+fn getSg8Tiled(allocator: std.mem.Allocator, ct: i32) !c.c.mlx_fast_metal_kernel {
+    if (sg8_tiled_kernels[@intCast(ct)]) |k| return k;
+    const body = try buildSg8TiledSource(allocator, ct);
+    defer allocator.free(body);
+    var nbuf: [64]u8 = undefined;
+    const name = try std.fmt.bufPrint(&nbuf, "dmlx_vk_sg8t_q4_ct{d}", .{ct});
+    const k = try newKernel(allocator, name, body);
+    sg8_tiled_kernels[@intCast(ct)] = k;
+    return k;
+}
+
 var sg8_kernels = [_]?c.c.mlx_fast_metal_kernel{null} ** 5;
 
 fn getSg8(allocator: std.mem.Allocator, ct: i32) !c.c.mlx_fast_metal_kernel {
@@ -1489,6 +1679,15 @@ pub fn maybeQmm(ctx: EagerContext, x: Array, qw: quantize_mod.QuantizedWeight) !
             const g = sg8Geometry(k, n);
             try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 32 * g.nsg, @divExact(n, 8 * g.ct), 1));
             try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32 * g.nsg, 1, 1));
+            // Tiled experiment: same geometry/math, smem-staged 128B row
+            // reads. smem limit: NSG*8*CT*128 B stage + reduction buffer
+            // must fit 32 KB, i.e. NSG*CT <= 16.
+            if (sg8Tiled() and g.nsg * g.ct <= 16) {
+                break :blk getSg8Tiled(allocator, g.ct) catch {
+                    compile_broken[@intFromEnum(Kind.sg8)] = true;
+                    return null;
+                };
+            }
             break :blk getSg8(allocator, g.ct) catch {
                 compile_broken[@intFromEnum(Kind.sg8)] = true;
                 return null;

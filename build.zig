@@ -903,6 +903,21 @@ pub fn build(b: *std.Build) void {
     const run_bench_verify_dense_step = b.step("run-bench-verify-dense", "Dense bf16 matmul GB/s ceiling at MTP verify shapes");
     run_bench_verify_dense_step.dependOn(&run_bench_verify_dense.step);
 
+    // Pure DRAM streaming ceiling probe (1 GB reduction).
+    const bench_stream = b.addExecutable(.{
+        .name = "bench-stream",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_stream.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    bench_stream.root_module.addImport("mlx", mlx_z_module);
+    const run_bench_stream = b.addRunArtifact(bench_stream);
+    const run_bench_stream_step = b.step("run-bench-stream", "Pure DRAM sequential-read GB/s (1 GB sum)");
+    run_bench_stream_step.dependOn(&run_bench_stream.step);
+
     // Coarse draft head per-stage bench (same mlx-c as the server).
     const bench_coarse_head = b.addExecutable(.{
         .name = "bench-coarse-head",

@@ -67,11 +67,40 @@ precedent), default flip only after the full six-scene ABBA gate.
   decode median +10% per scene, finish/token counts comparable, no memory
   regression. Artifact dir: `artifacts/verify_qmm_stream_20261125/`.
 
-## Risks
+## Phase-1 verdict (same day): STOP — ceiling confirmed structural
 
-- The 170 GB/s may already be the machine's practical ceiling for this
-  access pattern (4-bit packed + strided scale reads); if Phase-1 candidate
-  1+2 cannot beat ~190 in the micro bench, stop (the goal's 10% gate is
-  then likely unreachable and the negative result is documented).
-- Kernel changes alter near-tie numerics within rel-diff tolerance — the
-  distribution oracles in the test suite are the correctness gate.
+Implemented the smem-tiled sg8 variant (`buildSg8TiledSource`,
+`DMLX_VERIFY_QMM_SG8_TILED=1`, commit with this doc): weights staged through
+threadgroup memory with 128B-contiguous per-row reads (GPC=4 groups, 8
+lanes/row, one uint4 per lane), identical fragment math and accumulation
+order (rel diff 1.8e-3 vs stock, same class as plain). Also prototyped
+coalesced scales+biases staging (float2 per lane) — it produced wrong
+numerics (rel diff ~1.5e0, an unresolved smem/barrier miscompilation under
+time pressure) and was removed; consume-side scales stay on the device path.
+
+Cold-cycle (DMLX_QMM_CYCLE=24, production-realistic) M=8 GB/s:
+
+| variant | range | vs plain |
+| --- | --- | --- |
+| plain sg8 | 172–185 | — |
+| tiled (weights smem, 128B/row) | 139–164 | −13–18% |
+| tiled + scale staging (numeric bug, perf only) | 132–152 | worse |
+
+Five kernel/access structures — plain sg8 (4B strided), the 2026-11-06 mma
+morphology (16B + fused scales, 157–182), tiled 128B rows, tiled+staged
+scales, and the dense bf16 reference (113–191) — all converge at or below
+~185 GB/s against a 262 GB/s pure-sequential ceiling. The ~175 GB/s plateau
+is the machine's practical rate for this workload's access pattern; the gap
+to 262 is not recoverable by kernel structure (weights+scales+outputs mixed
+streaming at M≤8). The design's stop rule triggered ("cannot beat ~190 in
+the micro bench, stop").
+
+**The goal's premise (qmm bandwidth → 220+ GB/s → decode +10%) is falsified.
+verify GPU exec ~85 ms/round is the DRAM-floor cost of streaming ~14 GB of
+4-bit weights per round at ~175 GB/s.** Decode gains of that size require
+reading fewer bytes per round (smaller verified batch / fewer rounds), not
+reading them faster.
+
+Kept: the tiled variant behind `DMLX_VERIFY_QMM_SG8_TILED=1` (default off,
+documented negative experiment, same precedent as the mma morphology), the
+`bench-verify-dense` cold-cycle bench, and the `bench-stream` DRAM probe.
