@@ -3661,7 +3661,16 @@ pub fn forwardVerifyImpl(self: *Qwen38ServingModel, ids: []const u32, tap: ?*Qwe
     defer hidden_final_f32.deinit();
     const hidden_final = try ops.astype(ctx, hidden_final_f32, .bfloat16);
     defer hidden_final.deinit();
-    const logits = try self.lm_head.?.apply(ctx, hidden_final);
+    // DIAGNOSTIC ONLY (`DMLX_VERIFY_NO_LMHEAD=1`): replace the lm_head matmul
+    // with zeros of the logits shape to price lm_head's share of the verify
+    // GPU tail. Output is garbage; never enable in production.
+    var logits: Array = undefined;
+    if (std.c.getenv("DMLX_VERIFY_NO_LMHEAD") != null) {
+        const lshape = [_]i32{ 1, @intCast(ids.len), @intCast(cfg.vocab_size) };
+        logits = try array_mod.zeros(allocator, &lshape, .float32);
+    } else {
+        logits = try self.lm_head.?.apply(ctx, hidden_final);
+    }
     errdefer logits.deinit();
     if (prof) _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &prof_t1);
     // Lazy by default: the accept step (batched argmax) syncs once for the
