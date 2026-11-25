@@ -416,3 +416,20 @@ git add src/engine/accept_gpu.zig src/engine/engine_loop.zig HANDOFF.md \
   docs/superpowers/plans/2026-11-24-mtp-accept-sparse-selected-row.md
 git commit -m "perf(mtp): reduce sampled accept graph work"
 ```
+
+---
+
+## Execution status
+
+Tasks 1–5 have been executed with the required reviews and committed. The
+current implementation adds raw bf16 target support selection, temperature-
+invariant sparse top-k in the opt-in round path, and reused draft sampler
+support with ownership and failure-path coverage. The profiling iterations and
+rejected directions are recorded in
+`artifacts/accept_selected_row_20261124/ITERATIONS.md`.
+
+Task 6 is running when these notes were added. The performance gate remains
+the complete six-cell AB/BA documented above; no default-path switch has been
+made because the earlier valid gate did not pass and subsequent short-request
+prescreens also remained below 30%.
+

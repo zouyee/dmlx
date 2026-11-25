@@ -173,6 +173,46 @@ launch reduction, draft-sampler support reuse, then custom Metal selected-row
 resolution. Do not claim success from microbenchmarks alone and do not enable a
 regressing path by default.
 
+## Post-approval iteration record
+
+The selected-row path missed the first valid six-cell gate (16.3–24.6% median
+accept reductions). Profiling then established that the lazy accept timer
+includes the pending verify/lm_head graph: forcing verify evaluation moved about
+16.6 ms from new accept to verify and left only about 2.0 ms of accept graph
+work. Moving that barrier earlier is therefore a timer relocation and remains
+disallowed; subsequent work must reduce real graph execution or launches.
+
+Two reviewed, opt-in-path follow-ups were implemented:
+
+1. **Raw target selection.** Qwen target rows may enter the sparse round in
+   native bf16. Top-k runs on raw values before temperature scaling; only the
+   selected support is promoted to f32. This also fixes extreme-temperature
+   overflow/underflow ties by making top-k temperature-invariant in the new
+   path. Draft rows remain f32 and are selected separately so no mixed-dtype
+   promotion occurs. Dense, old verdict, greedy, copy, and default behavior are
+   unchanged. Short-request AB/BA measured only 15.56% accept reduction, so
+   this was not sufficient for adoption.
+2. **Reused draft sampler support.** `SamplerConfig.sample` already computes the
+   filtered draft top-k/top-p distribution. With explicit opt-in sampled rounds,
+   it retains owned `(token_id, filtered logq)` support, which accept uploads
+   and uses to skip the second full-vocabulary draft top-k. Missing or invalid
+   support falls back to the existing GPU path. A double-free ownership defect
+   found in review was fixed with FailingAllocator coverage. Short-request AB/BA
+   showed draft unchanged, accept down 18.87%, and total round time down 4.31%;
+   this was a net improvement but still below the adoption gate.
+
+Two candidate directions were measured and rejected before implementation:
+
+- Cauchy per-column pruning of lm_head has 100% candidate retention on the real
+  quantized model, so it cannot reduce exact top-k work.
+- A CT/NSG sweep of the production verify-qmm kernels found the current geometry
+  at or near the best swept setting; no adoption-worthy gain was available.
+
+The opt-in `DMLX_ACCEPT_ROUND_GPU=1` path, `DMLX_NO_ACCEPT_ROUND_GPU=1`
+legacy override, and `DMLX_NO_ACCEPT_GPU=1` CPU override remain unchanged.
+Default sampled behavior remains the legacy GPU verdict + selected-row path
+unless the complete six-cell 30% gate passes.
+
 ## Out of scope
 
 - Predraft scheduling, tree verify, drafter training, and verify QMM changes.
