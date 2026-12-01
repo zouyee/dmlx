@@ -230,11 +230,11 @@ fn topKTopPSample(
         top[pos] = .{ .token = @intCast(i), .score = s };
     }
 
-    return sampleSorted(top[0..top_len], p, allocator, rand);
+    return sampleSorted(top[0..top_len], p, allocator, rand, want_support);
 }
 
 /// Softmax over `top` (descending scores), keep the top-p nucleus, sample.
-fn sampleSorted(top: []const ScoredToken, p: f32, allocator: std.mem.Allocator, rand: std.Random) !u32 {
+fn sampleSorted(top: []const ScoredToken, p: f32, allocator: std.mem.Allocator, rand: std.Random, want_support: bool) !SampleResult {
     const k_actual = top.len;
     var probs = try allocator.alloc(f32, k_actual);
     defer allocator.free(probs);
@@ -426,8 +426,7 @@ pub const SamplerConfig = struct {
         }
         if (n == 0) return error.NoAllowedToken;
         std.sort.pdq(ScoredToken, scored[0..n], {}, scoredBefore);
-        const token = try sampleSorted(scored[0..@min(n, self.top_k)], self.top_p, allocator, self.prng.random());
-        return .{ .token = token, .logprob = 0.0 };
+        return sampleSorted(scored[0..@min(n, self.top_k)], self.top_p, allocator, self.prng.random(), false);
     }
 
     pub fn sample(self: *SamplerConfig, logits_in: Array, allocator: std.mem.Allocator) !SampleResult {
