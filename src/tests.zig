@@ -37,7 +37,7 @@ pub const server_metrics_tests = @import("server/metrics.zig");
 pub const embed_queue_tests = @import("engine/embed_queue.zig");
 pub const batch_builder_tests = @import("tests/batch_builder_tests.zig");
 pub const speculative_tests = @import("speculative.zig");
-pub const guided_tests = @import("guided.zig");
+pub const grammar_tests = @import("grammar/mod.zig");
 pub const quantize_tests = @import("mlx").quantize;
 pub const qlora_tests = @import("qlora.zig");
 pub const moe_router_tests = @import("moe_router.zig");
@@ -59,6 +59,8 @@ pub const vision_preprocess_tests = @import("vision/preprocess.zig");
 pub const vision_vit_tests = @import("vision/vit.zig");
 pub const vision_qwen38_vit_tests = @import("vision/qwen38_vit.zig");
 pub const vision_qwen38_preprocess_tests = @import("vision/qwen38_preprocess.zig");
+pub const vision_inkling2_preprocess_tests = @import("vision/inkling2_preprocess.zig");
+pub const vision_inkling2_vit_tests = @import("vision/inkling2_vit.zig");
 pub const vision_prompt_tests = @import("vision_prompt.zig");
 pub const vision_llava_tests = @import("vision/llava.zig");
 
@@ -83,9 +85,16 @@ pub const qwen38_gdn_tests = @import("models/qwen38_gdn.zig");
 pub const qwen38_attn_tests = @import("models/qwen38_attn.zig");
 pub const qwen38_mtp_tests = @import("models/qwen38_mtp.zig");
 pub const qwen38_dflash2_tests = @import("models/qwen38_dflash2.zig");
+pub const inkling2_loader_tests = @import("models/inkling2_loader.zig");
+pub const inkling2_tests = @import("models/inkling2.zig");
+pub const inkling2_state_tests = @import("models/inkling2_state.zig");
+pub const inkling2_adapter_tests = @import("models/inkling2_adapter.zig");
+pub const inkling2_prefix_tests = @import("models/inkling2_prefix.zig");
+pub const inkling2_dspark_tests = @import("models/inkling2_dspark.zig");
 pub const lora_merge_tests = @import("models/lora_merge.zig");
 pub const qwen38_tests = @import("models/qwen38.zig");
 pub const engine_loop_tests = @import("engine/engine_loop.zig");
+pub const stop_matcher_tests = @import("engine/stop_matcher.zig");
 
 test "init mlx error handler" {
     c.initErrorHandler();
@@ -127,7 +136,7 @@ test {
     _ = embed_queue_tests;
     _ = batch_builder_tests;
     _ = speculative_tests;
-    _ = guided_tests;
+    _ = grammar_tests;
     _ = quantize_tests;
     _ = qlora_tests;
     _ = moe_router_tests;
@@ -141,6 +150,8 @@ test {
     _ = model_smoke_tests;
 
     _ = tool_calling_tests;
+    _ = @import("tokenizer/chat_template.zig");
+    _ = @import("tokenizer/pre_tokenizer.zig");
     _ = tool_executor_tests;
     _ = jang_loader_tests;
     _ = jang_quantizer_tests;
@@ -149,6 +160,8 @@ test {
     _ = vision_vit_tests;
     _ = vision_qwen38_vit_tests;
     _ = vision_qwen38_preprocess_tests;
+    _ = vision_inkling2_preprocess_tests;
+    _ = vision_inkling2_vit_tests;
     _ = vision_prompt_tests;
     _ = vision_llava_tests;
 
@@ -173,7 +186,14 @@ test {
     _ = qwen38_attn_tests;
     _ = qwen38_mtp_tests;
     _ = qwen38_dflash2_tests;
+    _ = inkling2_loader_tests;
+    _ = inkling2_dspark_tests;
+    _ = inkling2_tests;
+    _ = inkling2_state_tests;
+    _ = inkling2_adapter_tests;
+    _ = inkling2_prefix_tests;
     _ = lora_merge_tests;
     _ = qwen38_tests;
     _ = engine_loop_tests;
+    _ = stop_matcher_tests;
 }

@@ -137,6 +137,8 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
             .speculative_ngram = server_state.speculative_ngram,
             .speculative_mtp = server_state.speculative_mtp,
             .prefix_cache_max_entries = server_config.prefix_cache_entries,
+            .prefix_cache_max_bytes = server_config.prefix_cache_mb << 20,
+            .system_pressure = &server_state.system_pressure,
             .embed_queue = &server_state.embed_queue,
         };
 
@@ -210,13 +212,13 @@ fn acceptLoop(allocator: std.mem.Allocator, io: std.Io, server_state: *ServerSta
         const fc = @cImport(@cInclude("fcntl.h"));
         const flags = fc.fcntl(connection.socket.handle, fc.F_GETFL, @as(c_int, 0));
         _ = fc.fcntl(connection.socket.handle, fc.F_SETFL, @as(c_int, flags | fc.O_NONBLOCK));
-        const t_async_start = std.c.mach_absolute_time();
-        _ = io.async(http.handleConnection, .{ allocator, io, server_state, connection, server_config });
-        const t_async_done = std.c.mach_absolute_time();
-        const async_ms = @as(f64, @floatFromInt(t_async_done - t_async_start)) * 125.0 / 3_000_000.0;
-        if (async_ms > 10.0) {
-            std.log.warn("[ACCEPT] io.async blocked for {d:.1}ms (thread pool full?)", .{async_ms});
-        }
+        // A connection holds its thread for the whole request. `io.async`
+        // runs the handler inline once the pool is busy, which stalls accept.
+        _ = io.concurrent(http.handleConnection, .{ allocator, io, server_state, connection, server_config }) catch |err| {
+            std.log.err("Failed to start connection handler: {}", .{err});
+            connection.close(io);
+            continue;
+        };
     }
 
     std.log.info("Accept loop stopped, no longer accepting new connections.", .{});
@@ -556,4 +558,6 @@ test {
     _ = completions;
     _ = detokenize;
     _ = response_store;
+    _ = state;
+    _ = @import("server/inkling_output.zig");
 }

@@ -1,10 +1,10 @@
 /// Shared vision prompt assembly (CLI `dmlx chat --image` and the server's
-/// OpenAI content-parts path): run each image through the model's VisionOps
-/// (preprocess + ViT tower), produce the concatenated tower features/blocks
-/// plus the literal <|vision_start|><|image_pad|>*n<|vision_end|> prompt
-/// blocks, and (for the CLI) assemble + tokenize the chat-template prompt.
+/// OpenAI content-parts path): run each image through the model's VisionOps,
+/// produce concatenated tower features/blocks plus model-native prompt blocks,
+/// and (for the CLI) assemble + tokenize the chat-template prompt.
 const std = @import("std");
 const generation = @import("generation.zig");
+const c = @import("mlx").c;
 const tokenizer_mod = @import("tokenizer.zig");
 const shape_mod = @import("mlx").shape;
 const ops = @import("mlx").ops;
@@ -14,7 +14,7 @@ const Array = @import("mlx").array.Array;
 /// Tower output for a whole request plus the literal prompt block text.
 pub const ProcessedImages = struct {
     data: generation.VisionData, // owned
-    /// "<|vision_start|><|image_pad|>*n<|vision_end|>" per image, in order.
+    /// Model-native image blocks, in prompt order.
     blocks_text: []u8, // owned
     n_pads: usize,
 
@@ -23,6 +23,33 @@ pub const ProcessedImages = struct {
         allocator.free(self.blocks_text);
     }
 };
+
+pub fn appendImageBlock(
+    buf: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    format: generation.VisionBlockFormat,
+    n_pads: usize,
+) !void {
+    switch (format) {
+        .qwen38 => {
+            try buf.appendSlice(allocator, "<|vision_start|>");
+            for (0..n_pads) |_| try buf.appendSlice(allocator, "<|image_pad|>");
+            try buf.appendSlice(allocator, "<|vision_end|>");
+        },
+        .inkling2 => {
+            try buf.appendSlice(allocator, "<|content_image|>");
+            for (0..n_pads) |_| try buf.appendSlice(allocator, "<|unused_200054|>");
+        },
+    }
+}
+
+pub const max_images: usize = 4;
+pub const max_total_image_tokens: usize = 4096;
+
+pub fn validateImageBudget(image_count: usize, total_tokens: usize) !void {
+    if (image_count > max_images) return error.TooManyImages;
+    if (total_tokens > max_total_image_tokens) return error.ImageBudgetExceeded;
+}
 
 /// Preprocess + tower-forward every image (in prompt order) and build the
 /// concatenated features/blocks plus the literal vision block text.
@@ -34,6 +61,15 @@ pub fn processImages(
     images: []const generation.VisionImage,
 ) !ProcessedImages {
     if (images.len == 0) return error.NoImages;
+    try validateImageBudget(images.len, 0);
+    const infos = try allocator.alloc(generation.VisionImageInfo, images.len);
+    defer allocator.free(infos);
+    var total_pads: usize = 0;
+    for (images, 0..) |image, i| {
+        infos[i] = try vops.inspectImage(vops_ctx, image);
+        total_pads = std.math.add(usize, total_pads, infos[i].n_pads) catch return error.ImageBudgetExceeded;
+        try validateImageBudget(images.len, total_pads);
+    }
 
     const outs = try allocator.alloc(generation.VisionImageOut, images.len);
     var n_done: usize = 0;
@@ -44,6 +80,7 @@ pub fn processImages(
     for (images, 0..) |img, i| {
         outs[i] = try vops.processImage(vops_ctx, img);
         n_done += 1;
+        if (outs[i].n_pads != infos[i].n_pads) return error.ImageBlockMismatch;
     }
 
     // Concatenate features in prompt order; collect blocks.
@@ -67,15 +104,17 @@ pub fn processImages(
     var blocks_text = std.ArrayList(u8).empty;
     errdefer blocks_text.deinit(allocator);
     var n_pads: usize = 0;
+    var identity = std.hash.Wyhash.init(0);
+    var identified = true;
     for (outs) |*o| {
-        try blocks_text.appendSlice(allocator, "<|vision_start|>");
-        for (0..o.n_pads) |_| try blocks_text.appendSlice(allocator, "<|image_pad|>");
-        try blocks_text.appendSlice(allocator, "<|vision_end|>");
+        try appendImageBlock(&blocks_text, allocator, vops.block_format, o.n_pads);
         n_pads += o.n_pads;
+        identity.update(std.mem.asBytes(&o.identity));
+        identified = identified and o.identity != 0;
     }
 
     return .{
-        .data = .{ .features = features, .blocks = blocks },
+        .data = .{ .features = features, .blocks = blocks, .identity = if (identified) identity.final() | 1 else 0 },
         .blocks_text = try blocks_text.toOwnedSlice(allocator),
         .n_pads = n_pads,
     };
@@ -135,7 +174,7 @@ pub fn build(
     if (system_prompt) |sp| {
         if (sp.len > 0) try messages.append(allocator, .{ .role = "system", .content = sp });
     }
-    try messages.append(allocator, .{ .role = "user", .content = content.items });
+    try messages.append(allocator, .{ .role = "user", .content = content.items, .has_vision = true });
 
     const prompt_text = try chat_template.apply(messages.items, true);
     defer allocator.free(prompt_text);
@@ -146,6 +185,111 @@ pub fn build(
     try validatePadCount(tokens, image_token_id, proc.n_pads);
 
     return .{ .tokens = tokens, .data = proc.data };
+}
+
+test "vision prompt: model-specific image block formats" {
+    const allocator = std.testing.allocator;
+    var qwen = std.ArrayList(u8).empty;
+    defer qwen.deinit(allocator);
+    try appendImageBlock(&qwen, allocator, .qwen38, 2);
+    try std.testing.expectEqualStrings("<|vision_start|><|image_pad|><|image_pad|><|vision_end|>", qwen.items);
+
+    var inkling = std.ArrayList(u8).empty;
+    defer inkling.deinit(allocator);
+    try appendImageBlock(&inkling, allocator, .inkling2, 2);
+    try std.testing.expectEqualStrings("<|content_image|><|unused_200054|><|unused_200054|>", inkling.items);
+}
+
+test "vision prompt: over-budget request is inspected before any tower forward" {
+    const Mock = struct {
+        inspect_calls: usize = 0,
+        process_calls: usize = 0,
+
+        fn inspect(opaque_ctx: *anyopaque, image: generation.VisionImage) anyerror!generation.VisionImageInfo {
+            _ = image;
+            const self: *@This() = @ptrCast(@alignCast(opaque_ctx));
+            self.inspect_calls += 1;
+            return .{ .block = .{ 1, 1, 1 }, .n_pads = 2048 };
+        }
+
+        fn process(opaque_ctx: *anyopaque, image: generation.VisionImage) anyerror!generation.VisionImageOut {
+            _ = image;
+            const self: *@This() = @ptrCast(@alignCast(opaque_ctx));
+            self.process_calls += 1;
+            return error.TestUnexpectedResult;
+        }
+
+        fn prefill(opaque_ctx: *anyopaque, ids: []const u32, data: generation.VisionData) anyerror!Array {
+            _ = opaque_ctx;
+            _ = ids;
+            _ = data;
+            return error.TestUnexpectedResult;
+        }
+    };
+    c.initErrorHandler();
+    const allocator = std.testing.allocator;
+    const ctx = ops.EagerContext.init(allocator);
+    defer ctx.deinit();
+    var mock = Mock{};
+    const vops = generation.VisionOps{
+        .image_token_id = 200054,
+        .block_format = .inkling2,
+        .inspectImage = Mock.inspect,
+        .processImage = Mock.process,
+        .prefill = Mock.prefill,
+    };
+    const images = [_]generation.VisionImage{ .{ .bytes = "a" }, .{ .bytes = "b" }, .{ .bytes = "c" } };
+    try std.testing.expectError(error.ImageBudgetExceeded, processImages(allocator, ctx, &vops, &mock, &images));
+    try std.testing.expectEqual(@as(usize, 3), mock.inspect_calls);
+    try std.testing.expectEqual(@as(usize, 0), mock.process_calls);
+}
+
+test "vision prompt: request identity follows the images and their order" {
+    const Mock = struct {
+        fn inspect(_: *anyopaque, _: generation.VisionImage) anyerror!generation.VisionImageInfo {
+            return .{ .block = .{ 1, 1, 1 }, .n_pads = 1 };
+        }
+        fn process(_: *anyopaque, image: generation.VisionImage) anyerror!generation.VisionImageOut {
+            const features = try Array.zeros(std.testing.allocator, &.{ 1, 4 }, .float32);
+            return .{ .features = features, .block = .{ 1, 1, 1 }, .n_pads = 1, .identity = image.bytes[0] - '0' };
+        }
+        fn prefill(_: *anyopaque, _: []const u32, _: generation.VisionData) anyerror!Array {
+            return error.TestUnexpectedResult;
+        }
+    };
+    c.initErrorHandler();
+    const allocator = std.testing.allocator;
+    const ctx = ops.EagerContext.init(allocator);
+    defer ctx.deinit();
+    var mock: u8 = 0;
+    const vops = generation.VisionOps{
+        .image_token_id = 200054,
+        .block_format = .inkling2,
+        .inspectImage = Mock.inspect,
+        .processImage = Mock.process,
+        .prefill = Mock.prefill,
+    };
+    const orders = [_][2]generation.VisionImage{
+        .{ .{ .bytes = "1" }, .{ .bytes = "2" } },
+        .{ .{ .bytes = "1" }, .{ .bytes = "2" } },
+        .{ .{ .bytes = "2" }, .{ .bytes = "1" } },
+        .{ .{ .bytes = "1" }, .{ .bytes = "0" } },
+    };
+    var ids: [orders.len]u64 = undefined;
+    for (&orders, &ids) |*images, *id| {
+        var proc = try processImages(allocator, ctx, &vops, &mock, images);
+        defer proc.deinit(allocator);
+        id.* = proc.data.identity;
+    }
+    try std.testing.expect(ids[0] != 0);
+    try std.testing.expectEqual(ids[0], ids[1]);
+    try std.testing.expect(ids[0] != ids[2]);
+    try std.testing.expectEqual(@as(u64, 0), ids[3]);
+}
+test "vision prompt: aggregate image budget" {
+    try validateImageBudget(4, 4096);
+    try std.testing.expectError(error.TooManyImages, validateImageBudget(5, 0));
+    try std.testing.expectError(error.ImageBudgetExceeded, validateImageBudget(1, 4097));
 }
 
 test "validatePadCount: matches and mismatch" {

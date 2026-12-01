@@ -217,7 +217,12 @@ pub fn topKTopPSampler(
         top[pos] = .{ .token = @intCast(i), .score = s };
     }
 
-    // Compute probs over top-k
+    return sampleSorted(top[0..top_len], p, allocator, rand);
+}
+
+/// Softmax over `top` (descending scores), keep the top-p nucleus, sample.
+fn sampleSorted(top: []const ScoredToken, p: f32, allocator: std.mem.Allocator, rand: std.Random) !u32 {
+    const k_actual = top.len;
     var probs = try allocator.alloc(f32, k_actual);
     defer allocator.free(probs);
 
@@ -231,7 +236,6 @@ pub fn topKTopPSampler(
         probs[i] /= sum_exp;
     }
 
-    // Then apply top-p on the sorted top-k
     var cumsum: f32 = 0;
     var cutoff: usize = k_actual;
     for (0..k_actual) |i| {
@@ -242,7 +246,6 @@ pub fn topKTopPSampler(
         }
     }
 
-    // Renormalize
     var nucleus_sum: f32 = 0;
     for (0..cutoff) |i| {
         nucleus_sum += probs[i];
@@ -253,6 +256,11 @@ pub fn topKTopPSampler(
 
     const idx = sampleFromProbs(probs[0..cutoff], cutoff, rand);
     return top[idx].token;
+}
+
+/// Ties rank the lower token id first, as the streaming top-k pass does.
+fn scoredBefore(_: void, a: ScoredToken, b: ScoredToken) bool {
+    return a.score > b.score or (a.score == b.score and a.token < b.token);
 }
 
 // ------------------------------------------------------------------
@@ -318,6 +326,9 @@ pub const SamplerConfig = struct {
     /// Compute per-token logprob in sample() (full-vocab softmax pass).
     /// Off by default: no in-tree consumer reads SampleResult.logprob.
     want_logprob: bool = false,
+    /// Allowed token ids as a bitset (null = all). Ids past the end of the
+    /// mask are disallowed.
+    token_mask: ?[]const u64 = null,
     prng: std.Random.DefaultPrng,
 
     pub fn init(seed: u64) SamplerConfig {
@@ -331,7 +342,52 @@ pub const SamplerConfig = struct {
         };
     }
 
-    pub fn sample(self: *SamplerConfig, logits: Array, allocator: std.mem.Allocator) !SampleResult {
+    /// Largest top_k that `truncationK` lets the caller cut on the GPU.
+    pub const max_truncation_k: usize = 1024;
+
+    fn penaltyActive(self: *const SamplerConfig) bool {
+        const ctx_tokens = self.context_tokens orelse return false;
+        return self.repetition_penalty > 1.0 and ctx_tokens.len > 0;
+    }
+
+    /// True when `sample` returns the plain argmax of the raw logits.
+    pub fn isPlainGreedy(self: *const SamplerConfig) bool {
+        return self.temperature <= 0.0 and self.token_mask == null and !self.penaltyActive() and !self.want_logprob;
+    }
+
+    /// Candidate count `sample` reads from a `vocab`-sized row, when the
+    /// k highest raw logits fully decide its result. Null when it needs the
+    /// full row (greedy, masks, penalties, logprobs, or a large top_k).
+    pub fn truncationK(self: *const SamplerConfig, vocab: usize) ?usize {
+        if (self.temperature <= 0.0 or self.token_mask != null or self.penaltyActive() or self.want_logprob) return null;
+        if (self.top_p >= 1.0 and self.top_k >= vocab) return null;
+        if (self.top_k == 0 or self.top_k > max_truncation_k or self.top_k >= vocab) return null;
+        return self.top_k;
+    }
+
+    /// Same draw as `sample` from the `truncationK` highest raw logits of a
+    /// row (`tokens[i]` has logit `logits[i]`, any order, at least k items).
+    pub fn sampleCandidates(self: *SamplerConfig, tokens: []const u32, logits: []const f32, allocator: std.mem.Allocator) !SampleResult {
+        std.debug.assert(tokens.len == logits.len);
+        const scored = try allocator.alloc(ScoredToken, tokens.len);
+        defer allocator.free(scored);
+        var n: usize = 0;
+        for (tokens, logits) |token, logit| {
+            const s = logit / self.temperature;
+            if (std.math.isNan(s)) continue;
+            scored[n] = .{ .token = token, .score = s };
+            n += 1;
+        }
+        if (n == 0) return error.NoAllowedToken;
+        std.sort.pdq(ScoredToken, scored[0..n], {}, scoredBefore);
+        const token = try sampleSorted(scored[0..@min(n, self.top_k)], self.top_p, allocator, self.prng.random());
+        return .{ .token = token, .logprob = 0.0 };
+    }
+
+    pub fn sample(self: *SamplerConfig, logits_in: Array, allocator: std.mem.Allocator) !SampleResult {
+        const masked: ?Array = if (self.token_mask) |mask| try applyTokenMask(logits_in, mask, allocator) else null;
+        defer if (masked) |m| m.deinit();
+        const logits = masked orelse logits_in;
         // Apply repetition penalty if enabled
         var penalized_logits = logits;
         var owned_penalty_array = false;
@@ -364,6 +420,22 @@ pub const SamplerConfig = struct {
     }
 };
 
+/// Copy of `logits` with every token outside `mask` set to -inf.
+fn applyTokenMask(logits: Array, mask: []const u64, allocator: std.mem.Allocator) !Array {
+    try logits.eval();
+    const data = try logits.dataPtr(f32);
+    const vocab_size = logits.size();
+    const out = try allocator.alloc(f32, vocab_size);
+    defer allocator.free(out);
+    var any = false;
+    for (out, 0..) |*o, i| {
+        const allowed = i >> 6 < mask.len and (mask[i >> 6] >> @intCast(i & 63)) & 1 != 0;
+        o.* = if (allowed) data[i] else -std.math.inf(f32);
+        any = any or allowed;
+    }
+    if (!any) return error.NoAllowedToken;
+    return Array.fromData(allocator, f32, out, &[_]i32{@intCast(vocab_size)});
+}
 /// Apply repetition penalty to logits for tokens that appear in context.
 /// For each token in context_tokens, if its logit is positive, divide by penalty;
 /// if negative, multiply by penalty. This reduces the probability of repeated tokens.
@@ -473,4 +545,23 @@ test "selectTopK: top-k order, stability, NaN skip" {
     try std.testing.expectEqual(@as(u32, 2), top[0].token); // 3.0
     try std.testing.expectEqual(@as(u32, 3), top[1].token); // 3.0 tie → lower id first
     try std.testing.expectEqual(@as(u32, 4), top[2].token); // 2.0
+}
+test "token_mask restricts greedy and sampled picks to allowed ids" {
+    const allocator = std.testing.allocator;
+    const logits = try Array.fromData(allocator, f32, &[_]f32{ 9.0, 1.0, 8.0, 0.5, 7.0 }, &[_]i32{5});
+    defer logits.deinit();
+    const mask = [_]u64{0b10010};
+    var cfg = SamplerConfig.init(7);
+    cfg.temperature = 0;
+    cfg.token_mask = &mask;
+    try std.testing.expectEqual(@as(u32, 4), (try cfg.sample(logits, allocator)).token);
+    cfg.temperature = 1.0;
+    cfg.top_k = 5;
+    for (0..20) |_| {
+        const t = (try cfg.sample(logits, allocator)).token;
+        try std.testing.expect(t == 1 or t == 4);
+    }
+    const none = [_]u64{0};
+    cfg.token_mask = &none;
+    try std.testing.expectError(error.NoAllowedToken, cfg.sample(logits, allocator));
 }

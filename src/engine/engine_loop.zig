@@ -28,8 +28,9 @@ const root = @import("../root.zig");
 const dsv4_mod = @import("../models/deepseek_v4.zig");
 const dsv4_loader = @import("../models/deepseek_v4_loader.zig");
 const speculative_mod = @import("../speculative.zig");
-const guided_mod = @import("../guided.zig");
+const grammar = @import("../grammar/mod.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
+const memory_mod = @import("../memory.zig");
 const content_class = @import("content_class.zig");
 const metrics_mod = @import("../server/metrics.zig");
 
@@ -48,6 +49,8 @@ const TokenEvent = completion_signal.TokenEvent;
 const TokenFinishReason = completion_signal.TokenEvent.FinishReason;
 const sampling_mod = @import("../sampling.zig");
 const streaming_mod = @import("../tokenizer/streaming.zig");
+const stop_matcher_mod = @import("stop_matcher.zig");
+const StopMatcher = stop_matcher_mod.StopMatcher;
 const qwen38_gdn_prof = @import("../models/qwen38_gdn.zig");
 const verify_qmm_mod = @import("../models/verify_qmm.zig");
 const eval_mod = @import("mlx").eval;
@@ -84,9 +87,8 @@ const StreamCallbackCtx = struct {
     io: std.Io,
     tokenizer: root.tokenizer.TokenizerStrategy,
     allocator: std.mem.Allocator,
-    stop_strings: ?[]const []const u8,
     stop_tokens: []const u32,
-    text_buffer: std.ArrayList(u8),
+    stop_matcher: ?StopMatcher,
     detok: streaming_mod.StreamingDetokenizer,
     token_count: usize,
     max_tokens: usize,
@@ -98,9 +100,8 @@ const StreamCallbackCtx = struct {
             .io = io,
             .tokenizer = tokenizer,
             .allocator = allocator,
-            .stop_strings = stop_strings,
             .stop_tokens = stop_tokens,
-            .text_buffer = std.ArrayList(u8).empty,
+            .stop_matcher = if (stop_strings) |strings| (if (strings.len > 0) StopMatcher.init(strings) else null) else null,
             .detok = streaming_mod.StreamingDetokenizer.init(allocator, tokenizer),
             .token_count = 0,
             .max_tokens = max_tokens,
@@ -109,7 +110,7 @@ const StreamCallbackCtx = struct {
     }
 
     fn deinit(self: *StreamCallbackCtx) void {
-        self.text_buffer.deinit(self.allocator);
+        if (self.stop_matcher) |*m| m.deinit(self.allocator);
         self.detok.deinit();
     }
 
@@ -129,40 +130,36 @@ const StreamCallbackCtx = struct {
         defer if (delta) |d| self.allocator.free(d);
         self.token_count += 1;
 
-        // Accumulate text for stop-string detection
-        if (delta) |d| self.text_buffer.appendSlice(self.allocator, d) catch return;
-
         // Resolve the real finish verdict: stop token → .stop, otherwise
         // is_done means max_tokens truncation → .length.
         var finish_reason: ?TokenFinishReason = null;
         if (is_done) {
             finish_reason = if (is_stop) .stop else .length;
         }
-        if (self.stop_strings) |stop_strings| {
-            for (stop_strings) |stop_str| {
-                if (std.mem.indexOf(u8, self.text_buffer.items, stop_str)) |_| {
-                    self.stopped = true;
-                    finish_reason = .stop;
-                    break;
-                }
-            }
-        }
-
-        const is_final = is_done or self.stopped or self.token_count >= self.max_tokens;
-        if (is_final and finish_reason == null) {
-            finish_reason = .length;
-        }
+        const ends = is_done or self.token_count >= self.max_tokens;
 
         // Flush any held-back partial UTF-8 on the final token.
         var tail: ?[]u8 = null;
         defer if (tail) |t| self.allocator.free(t);
-        if (is_final) {
+        if (ends) {
             tail = self.detok.flush() catch null;
         }
 
-        const token_text = joinDeltas(self.allocator, delta, tail) catch return;
-        defer if (token_text.len > 0) self.allocator.free(token_text);
+        const raw = joinDeltas(self.allocator, delta, tail) catch return;
+        defer if (raw.len > 0) self.allocator.free(raw);
+        var token_text: []const u8 = raw;
+        if (self.stop_matcher) |*m| {
+            token_text = m.push(self.allocator, raw, ends) catch return;
+            if (m.stopped) {
+                self.stopped = true;
+                finish_reason = .stop;
+            }
+        }
 
+        const is_final = ends or self.stopped;
+        if (is_final and finish_reason == null) {
+            finish_reason = .length;
+        }
         self.signal.deliverToken(self.io, token, token_text, is_final, finish_reason);
     }
 };
@@ -254,6 +251,25 @@ fn softmaxProbs(logits: []const f32, temperature: f32, allocator: std.mem.Alloca
 
 /// Speculative-sampling acceptance probability for a draft token:
 /// min(1, p_target / q_draft) with both distributions temperature-shaped.
+/// mach_absolute_time ticks to ns (timebase 125/3 on Apple Silicon).
+fn ticksToNs(ticks: u64) u64 {
+    return ticks * 125 / 3;
+}
+/// Phase durations in `metrics.phase_names` order; null when a phase did not run.
+fn requestPhases(req: *const RequestState, end_ticks: u64) [metrics_mod.phase_names.len]?u64 {
+    const queued: u64 = @intCast(req.queued_time_ns);
+    const start: u64 = @intCast(req.start_time_ns);
+    const first = req.first_token_ticks;
+    const speculative = req.mtp_phase_ns[0] + req.mtp_phase_ns[1] + req.mtp_phase_ns[2] > 0;
+    return .{
+        if (queued > 0 and start >= queued) ticksToNs(start - queued) else null,
+        if (first >= start and start > 0) ticksToNs(first - start) else null,
+        if (first > 0 and end_ticks >= first) ticksToNs(end_ticks - first) else null,
+        if (speculative) req.mtp_phase_ns[0] else null,
+        if (speculative) req.mtp_phase_ns[1] else null,
+        if (speculative) req.mtp_phase_ns[2] else null,
+    };
+}
 fn monotonicNs() i128 {
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
@@ -336,6 +352,11 @@ pub const EngineConfig = struct {
     speculative_mtp: ?usize = null,
     /// Prefix cache: max number of prompts to cache KV state for (0 = disabled).
     prefix_cache_max_entries: usize = 16,
+    /// Budget for model-owned prefix state snapshots (`SequenceOps.configurePrefix`).
+    prefix_cache_max_bytes: usize = 4 << 30,
+    /// System memory pressure (memory.PressureLevel ordinal); critical
+    /// pressure releases model-owned prefix snapshots on the engine thread.
+    system_pressure: ?*const std.atomic.Value(u8) = null,
     /// Embedding tasks from /v1/embeddings, drained each loop iteration and
     /// executed on this (engine) thread — GPU forwards only work here (see
     /// embed_queue.zig). Null: embed tasks are failed immediately.
@@ -365,6 +386,8 @@ pub const EngineLoop = struct {
     seq_index_counter: usize,
     /// Active requests currently in the batch (prefilling or decoding).
     active_requests: std.ArrayList(*RequestState),
+    /// Requests with a chunked sequence prefill in progress, in arrival order.
+    prefilling: std.ArrayList(*RequestState),
     /// Speculative decoding: n-gram size for draft proposal (null = disabled).
     speculative_ngram: ?usize,
     /// MTP speculative decoding: UPPER BOUND on draft tokens per round
@@ -380,12 +403,23 @@ pub const EngineLoop = struct {
     mtp_copy_proposed_total: usize,
     mtp_copy_accepted_total: usize,
     mtp_copy_trusted: bool,
+    /// EMA of one plain greedy decode step (ms), measured on the speculation fallback path. 0: not yet measured.
+    plain_step_ms: f64 = 0,
     /// Prefix cache for skipping prefill on repeated prompts.
     prefix_cache: ?prefix_cache_mod.PrefixCacheManager,
     /// Embedding tasks to execute on the engine thread (null = unsupported).
     embed_queue: ?*EmbedQueue,
+    system_pressure: ?*const std.atomic.Value(u8),
+    /// Tokenizer byte strings and trie for guided decoding, built on the
+    /// first guided request.
+    guided_vocab: ?*grammar.Vocab = null,
+    /// Compiled response schemas keyed by schema text.
+    guided_schemas: std.StringHashMapUnmanaged(*grammar.Compiled) = .empty,
+    const guided_schema_cap = 8;
 
     pub fn init(config: EngineConfig) !EngineLoop {
+        if (config.model.sequences) |seq_ops| if (seq_ops.configurePrefix) |configure|
+            configure(config.model.ptr, config.prefix_cache_max_entries, config.prefix_cache_max_bytes);
         // Note: batch_caches is lazily initialized via BatchKVCache.merge()
         // on first prefill. This avoids upfront allocation and matches the
         // mlx-lm architecture where each request gets independent caches
@@ -408,6 +442,7 @@ pub const EngineLoop = struct {
             .max_batch_size = config.max_batch_size,
             .seq_index_counter = 0,
             .active_requests = std.ArrayList(*RequestState).empty,
+            .prefilling = .empty,
             .speculative_ngram = config.speculative_ngram,
             .speculative_mtp = config.speculative_mtp,
             .mtp_depth = null,
@@ -419,6 +454,7 @@ pub const EngineLoop = struct {
             else
                 null,
             .embed_queue = config.embed_queue,
+            .system_pressure = config.system_pressure,
         };
     }
 
@@ -429,6 +465,84 @@ pub const EngineLoop = struct {
             self.allocator.free(caches);
         }
         self.active_requests.deinit(self.allocator);
+        self.prefilling.deinit(self.allocator);
+        var it = self.guided_schemas.iterator();
+        while (it.next()) |e| {
+            self.allocator.free(e.key_ptr.*);
+            e.value_ptr.*.destroy();
+        }
+        self.guided_schemas.deinit(self.allocator);
+        if (self.guided_vocab) |v| {
+            v.deinit();
+            self.allocator.destroy(v);
+        }
+    }
+
+    fn guidedVocab(self: *EngineLoop) !*grammar.Vocab {
+        if (self.guided_vocab) |v| return v;
+        const pieces = try self.tokenizer.tokenPieces(self.allocator);
+        defer root.tokenizer.freeTokenPieces(self.allocator, pieces);
+        const v = try self.allocator.create(grammar.Vocab);
+        errdefer self.allocator.destroy(v);
+        v.* = try grammar.Vocab.init(self.allocator, pieces);
+        self.guided_vocab = v;
+        return v;
+    }
+
+    fn usesSchema(self: *const EngineLoop, compiled: *const grammar.Compiled) bool {
+        for ([_][]const *RequestState{ self.active_requests.items, self.prefilling.items }) |list| {
+            for (list) |r| if (r.guided) |g| if (g.compiled == compiled) return true;
+        }
+        return false;
+    }
+
+    fn compiledSchema(self: *EngineLoop, text: []const u8) !*grammar.Compiled {
+        if (self.guided_schemas.get(text)) |hit| return hit;
+        if (self.guided_schemas.count() >= guided_schema_cap) {
+            var it = self.guided_schemas.iterator();
+            while (it.next()) |e| {
+                if (self.usesSchema(e.value_ptr.*)) continue;
+                const key = e.key_ptr.*;
+                e.value_ptr.*.destroy();
+                self.guided_schemas.removeByPtr(e.key_ptr);
+                self.allocator.free(key);
+                break;
+            }
+        }
+        var diag: grammar.Diagnostic = .{};
+        const compiled = try grammar.Compiled.create(self.allocator, text, &diag);
+        errdefer compiled.destroy();
+        const key = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(key);
+        try self.guided_schemas.put(self.allocator, key, compiled);
+        return compiled;
+    }
+
+    /// Set the request's allowed-token mask for its next sample (no-op for
+    /// unconstrained requests). Creates the constraint on first use.
+    fn prepareGuided(self: *EngineLoop, req: *RequestState) !void {
+        const text = req.guided_json_schema orelse return;
+        if (req.guided == null) {
+            const vocab = try self.guidedVocab();
+            req.guided = try grammar.Constraint.init(self.allocator, try self.compiledSchema(text), vocab, req.guided_frame, req.stop_tokens);
+        }
+        req.sampler.token_mask = try req.guided.?.mask();
+    }
+
+    /// Advance the constraint over the sampled token. True when the JSON
+    /// value is complete and generation must end.
+    fn advanceGuided(req: *RequestState, token: u32) !bool {
+        const g = if (req.guided) |*g| g else return false;
+        try g.advance(token);
+        return g.complete();
+    }
+
+    fn releasePrefixOnPressure(self: *EngineLoop) void {
+        const pressure = self.system_pressure orelse return;
+        if (pressure.load(.acquire) < @intFromEnum(memory_mod.PressureLevel.critical)) return;
+        const seq_ops = self.model.sequences orelse return;
+        const release = seq_ops.releasePrefix orelse return;
+        release(self.model.ptr);
     }
 
     pub fn stop(self: *EngineLoop) void {
@@ -442,60 +556,170 @@ pub const EngineLoop = struct {
 
         while (self.running.load(.acquire) and !g_shutdown_requested.load(.acquire)) {
             self.drainEmbedTasks();
+            self.releasePrefixOnPressure();
             // Drain new requests from the queue.
+            self.awaitBurst();
             const new_requests = self.request_queue.drainAll(self.allocator) catch {
                 threadSleepMs(1);
                 continue;
             };
             defer self.allocator.free(new_requests);
 
-            // Separate DSV4 and non-DSV4 requests.
-            var dsv4_requests: usize = 0;
-            var non_dsv4: usize = 0;
-            for (new_requests) |req| {
-                if (req.isCancelled()) {
-                    req.completion.deliverError(self.io, "Request cancelled");
-                    req.markEngineDone();
-                    continue;
-                }
-                if (self.dsv4_model != null or self.vtable_serial) {
-                    new_requests[dsv4_requests] = req;
-                    dsv4_requests += 1;
-                } else {
-                    new_requests[non_dsv4] = req;
-                    non_dsv4 += 1;
+            // MTP admission: a batch-eligible MTP request runs serially only
+            // when it would be the sole plain/batched work; otherwise it
+            // joins the batch. Requests queued behind a running MTP request
+            // are admitted together on the next drain, so they batch.
+            var mtp_candidates: usize = 0;
+            var other_batched: usize = 0;
+            if (self.dsv4_model == null and self.vtable_serial) {
+                for (new_requests) |req| {
+                    if (req.isCancelled() or !self.batchEligible(req)) continue;
+                    if (self.mtpEligible(req)) mtp_candidates += 1 else other_batched += 1;
                 }
             }
+            const allow_mtp = admitMtpSerial(mtp_candidates, other_batched, self.active_requests.items.len + self.prefilling.items.len);
 
-            // Process DSV4 requests serially (batching not yet supported for DSV4).
-            for (new_requests[0..dsv4_requests]) |req| {
+            const split = self.partitionNewRequests(new_requests, allow_mtp);
+            const non_dsv4 = split.batched;
+            // Serial requests (DSV4, vision, guided, lone MTP) run one at a time.
+            for (new_requests[split.batched..split.live]) |req| {
                 self.processRequest(req);
             }
+            if (self.chunkedPrefill()) |seq_ops| {
+                // One prefill budget, then one decode step, so decoding rows
+                // keep streaming while long prompts prefill.
+                for (new_requests[0..non_dsv4]) |req| self.enqueuePrefill(req, seq_ops);
+                self.scheduleOnce(seq_ops);
+            } else {
+                // Decode active non-DSV4 requests first (generation batch).
+                if (self.active_requests.items.len > 0) {
+                    self.step();
+                }
 
-            // Decode active non-DSV4 requests first (generation batch).
-            if (self.active_requests.items.len > 0) {
-                self.step();
-            }
-
-            // Prefill new non-DSV4 requests and extend their private caches
-            // into the shared caches for batched decode.
-            if (non_dsv4 > 0) {
-                std.log.info("[Engine] Prefilling {d} new requests", .{non_dsv4});
-                self.prefillBatch(new_requests[0..non_dsv4]);
+                // Prefill new non-DSV4 requests and extend their private caches
+                // into the shared caches for batched decode.
+                if (non_dsv4 > 0) {
+                    std.log.info("[Engine] Prefilling {d} new requests", .{non_dsv4});
+                    self.prefillBatch(new_requests[0..non_dsv4]);
+                }
             }
 
             // If no work was done, sleep briefly.
-            if (self.active_requests.items.len == 0 and non_dsv4 == 0 and dsv4_requests == 0) {
+            if (self.active_requests.items.len == 0 and self.prefilling.items.len == 0 and new_requests.len == 0) {
                 threadSleepMs(1);
             }
         }
 
         // Drain remaining active requests before shutdown.
-        while (self.active_requests.items.len > 0 and !g_shutdown_requested.load(.acquire)) {
-            self.step();
+        while ((self.active_requests.items.len > 0 or self.prefilling.items.len > 0) and !g_shutdown_requested.load(.acquire)) {
+            if (self.chunkedPrefill()) |seq_ops| self.scheduleOnce(seq_ops) else self.step();
         }
+        self.failPrefilling("Server shutting down");
+        self.failActive("Server shutting down");
         // Fail any embed tasks still pending so their HTTP fibers unblock.
         self.failEmbedTasks(error.ServerShuttingDown);
+    }
+
+    /// An idle engine drains a client burst once no request arrived for
+    /// `burst_quiet_ms`, waiting at most `burst_max_ms` in total.
+    const burst_quiet_ms: usize = 2;
+    const burst_max_ms: usize = 8;
+
+    /// Requests of one client burst reach the queue several ms apart; when
+    /// they are drained together they prefill in shared forwards.
+    fn awaitBurst(self: *EngineLoop) void {
+        if (self.active_requests.items.len > 0 or self.prefilling.items.len > 0) return;
+        var head = self.request_queue.head.load(.acquire) orelse return;
+        var quiet: usize = 0;
+        for (0..burst_max_ms) |_| {
+            threadSleepMs(1);
+            const now = self.request_queue.head.load(.acquire) orelse return;
+            quiet = if (now == head) quiet + 1 else 0;
+            if (quiet == burst_quiet_ms) return;
+            head = now;
+        }
+    }
+
+    /// Fails cancelled requests and moves the batched ones to the front and
+    /// the serial ones behind them. Returns the live count and batched count.
+    fn partitionNewRequests(self: *EngineLoop, new_requests: []*RequestState, allow_mtp: bool) struct { live: usize, batched: usize } {
+        var live: usize = 0;
+        for (new_requests) |req| {
+            if (req.isCancelled()) {
+                req.completion.deliverError(self.io, "Request cancelled");
+                req.markEngineDone();
+                continue;
+            }
+            new_requests[live] = req;
+            live += 1;
+        }
+        var batched: usize = 0;
+        for (0..live) |i| {
+            const req = new_requests[i];
+            if (self.dsv4_model != null or (self.vtable_serial and !self.useSequenceBatch(req, allow_mtp))) continue;
+            new_requests[i] = new_requests[batched];
+            new_requests[batched] = req;
+            batched += 1;
+        }
+        return .{ .live = live, .batched = batched };
+    }
+
+    /// Requests that batched decode on model-owned sequences can serve.
+    /// Vision and non-streaming n-gram requests stay serial.
+    fn batchEligible(self: *const EngineLoop, req: *const RequestState) bool {
+        if (self.model.sequences == null) return false;
+        if (req.vision != null) return false;
+        if (!req.streaming and self.speculative_ngram != null) return false;
+        return true;
+    }
+
+    /// Whether the MTP drafter could serve `req` (greedy-only drafters
+    /// cannot serve sampled requests).
+    fn mtpEligible(self: *const EngineLoop, req: *const RequestState) bool {
+        if (self.speculative_mtp == null) return false;
+        if (req.guided_json_schema != null) return false;
+        if (req.prompt_tokens.len > mtp_serial_max_prompt) return false;
+        const mtp_ops = self.model.mtp orelse return false;
+        return !mtp_ops.greedy_only or req.temperature == 0;
+    }
+
+    /// Longest prompt served by serial MTP. MTP prefill runs in one piece, so
+    /// a longer prompt (~12 s at 4K tokens) prefills in chunks on the batched
+    /// path instead and lets later arrivals in.
+    const mtp_serial_max_prompt: usize = 4096;
+
+    /// Serial MTP only for a lone request with no batched work active or
+    /// queued; with any other work, MTP requests batch.
+    fn admitMtpSerial(mtp_candidates: usize, other_batched: usize, active: usize) bool {
+        return mtp_candidates == 1 and other_batched == 0 and active == 0;
+    }
+
+    fn useSequenceBatch(self: *const EngineLoop, req: *const RequestState, allow_mtp: bool) bool {
+        if (!self.batchEligible(req)) return false;
+        return !(allow_mtp and self.mtpEligible(req));
+    }
+
+    /// Free the request's model-owned sequence. Call before markEngineDone.
+    fn releaseSequence(self: *EngineLoop, req: *RequestState) void {
+        const seq = req.model_sequence orelse return;
+        self.model.sequences.?.freeSequence(self.model.ptr, seq);
+        req.model_sequence = null;
+    }
+
+    /// Fail and remove every request whose prefill has not finished.
+    fn failPrefilling(self: *EngineLoop, error_message: []const u8) void {
+        for (self.prefilling.items) |req| {
+            req.completion.deliverError(self.io, error_message);
+            self.finishPrefill(req);
+        }
+        self.prefilling.clearRetainingCapacity();
+    }
+
+    /// Fail and remove every active request.
+    fn failActive(self: *EngineLoop, error_message: []const u8) void {
+        while (self.active_requests.items.len > 0) {
+            self.handleBatchError(self.active_requests.items.len - 1, error_message);
+        }
     }
 
     /// Run one pending batch of embedding tasks on the engine thread. The
@@ -531,14 +755,19 @@ pub const EngineLoop = struct {
 
     fn processRequest(self: *EngineLoop, req: *RequestState) void {
         // The HTTP handler waits on this before deinit: it must fire on every
-        // exit, including the early error returns below.
-        defer req.markEngineDone();
+        // exit, including the early error returns below. A request that MTP
+        // handed to the batch (phase .decoding) is finished by `step`.
+        defer if (req.phase != .decoding) req.markEngineDone();
         // Record start time for request latency tracking.
         const engine_start = std.c.mach_absolute_time();
         req.start_time_ns = @intCast(engine_start);
         // Queue wait: time from HTTP push to engine pick-up
-        const queue_wait_ms = @as(f64, @floatFromInt(engine_start - req.queued_time_ns)) / 1_000_000.0;
+        const queue_wait_ms = @as(f64, @floatFromInt(ticksToNs(engine_start - @as(u64, @intCast(req.queued_time_ns))))) / 1e6;
         std.log.info("[Engine] Request {d} dequeued, queue_wait={d:.1}ms", .{ req.id, queue_wait_ms });
+        if (req.guided_json_schema != null and (self.dsv4_model != null or req.vision != null)) {
+            req.completion.deliverError(self.io, "response_format is not supported for this model or with image input");
+            return;
+        }
 
         var caches: []KVCacheStrategy = undefined;
         var owns_caches = true;
@@ -585,6 +814,8 @@ pub const EngineLoop = struct {
             };
         }
 
+        self.setCancelProbe(req);
+        defer self.setCancelProbe(null);
         const gen_config = GenerateConfig{
             .max_tokens = req.max_tokens,
             .temperature = req.temperature,
@@ -602,11 +833,8 @@ pub const EngineLoop = struct {
                 self.processDSV4NonStreamingRequest(req, caches, gen_config, model, prefix_hit);
             }
         } else {
-            // Check for guided decoding constraints (non-streaming only).
-            // Guided decoding applies logit masks at each step, which is
-            // incompatible with the streaming callback architecture.
-            if (!req.streaming and (req.guided_json_schema != null or req.guided_regex != null)) {
-                self.processGuidedRequest(req, caches, gen_config);
+            if (req.guided_json_schema != null) {
+                self.processGuidedRequest(req, caches);
             } else if (req.streaming) {
                 // Streaming requests can also use MTP speculative decoding:
                 // processMtpRequest delivers each emitted token through the
@@ -650,13 +878,14 @@ pub const EngineLoop = struct {
             self.allocator.free(caches);
         }
 
-        logRequestCompletion(self.io, req);
+        if (req.phase != .decoding) logRequestCompletion(self.io, req);
     }
 
     /// Batch prefill: each request gets its own private caches for prefill,
     /// then the caches are extended into shared_caches for batched decode.
     fn prefillBatch(self: *EngineLoop, requests: []*RequestState) void {
         if (requests.len == 0) return;
+        if (self.model.sequences) |seq_ops| return self.prefillSequences(requests, seq_ops);
 
         // Allocate per-request caches.
         var req_caches = self.allocator.alloc([]KVCacheStrategy, requests.len) catch {
@@ -700,11 +929,7 @@ pub const EngineLoop = struct {
             };
             success_mask[i] = true;
 
-            // Init sampler.
-            req.sampler = SamplerConfig.init(req.seed);
-            req.sampler.temperature = req.temperature;
-            req.sampler.top_k = req.top_k;
-            req.sampler.top_p = req.top_p;
+            initSampler(req);
 
             // Prefill using private caches.
             const prompt_arr = Array.fromData(
@@ -722,7 +947,7 @@ pub const EngineLoop = struct {
             defer prompt_arr.deinit();
 
             const pf_t0: i128 = if (std.c.getenv("DMLX_PREFILL_TRACE") != null) monotonicNs() else 0;
-            const result = generation_mod.generateStep(self.model, prompt_arr, req_caches[i], &req.sampler, self.ctx) catch {
+            const result = self.guidedPrefillStep(req, prompt_arr, req_caches[i]) catch {
                 req.completion.deliverError(self.io, "Generation failed during prefill");
                 req.phase = .done;
                 req.markEngineDone();
@@ -733,34 +958,7 @@ pub const EngineLoop = struct {
                 std.log.info("[PREFILL_TRACE] plain req={d} prompt={d} prefill_ms={d:.1}", .{ req.id, req.prompt_tokens.len, @as(f64, @floatFromInt(monotonicNs() - pf_t0)) / 1e6 });
             }
 
-            // Check stop tokens.
-            if (generation_mod.isStopToken(result.token, req.stop_tokens) or req.max_tokens <= 1) {
-                req.token_count = 1;
-                const finish_reason: TokenFinishReason = if (generation_mod.isStopToken(result.token, req.stop_tokens)) .stop else .length;
-                req.completion.deliverToken(self.io, result.token, "", true, finish_reason);
-                req.phase = .done;
-                req.markEngineDone();
-                success_mask[i] = false;
-                continue;
-            }
-
-            // Store first token.
-            req.generated_tokens.append(self.allocator, result.token) catch {
-                req.completion.deliverError(self.io, "Failed to store generated token");
-                req.phase = .done;
-                req.markEngineDone();
-                success_mask[i] = false;
-                continue;
-            };
-            req.token_count = 1;
-            req.sampler.context_tokens = req.generated_tokens.items;
-
-            // For streaming, deliver the first token immediately.
-            if (req.streaming) {
-                const token_text = self.streamTokenText(req, result.token, false);
-                defer if (token_text.len > 0) self.allocator.free(token_text);
-                req.completion.deliverToken(self.io, result.token, token_text, false, null);
-            }
+            if (!self.acceptFirstToken(req, result.token, result.guided_done)) success_mask[i] = false;
         }
 
         // Count successful prefills.
@@ -860,17 +1058,342 @@ pub const EngineLoop = struct {
             }
         }
 
-        // Add successfully-prefilled requests to active batch.
+        var live: usize = 0;
+        for (requests, success_mask) |req, ok| {
+            if (!ok) continue;
+            requests[live] = req;
+            live += 1;
+        }
+        self.activatePrefilled(requests[0..live]);
+    }
+
+    fn prefillSequences(self: *EngineLoop, requests: []*RequestState, seq_ops: *const generation_mod.SequenceOps) void {
+        var live: usize = 0;
         for (requests) |req| {
-            if (req.phase == .done) continue;
+            if (!self.prefillSequence(req, seq_ops)) continue;
+            requests[live] = req;
+            live += 1;
+        }
+        self.activatePrefilled(requests[0..live]);
+    }
+
+    /// Add prefilled requests to the active batch. A finished request may
+    /// already be freed by its handler, so callers pass only live ones.
+    fn activatePrefilled(self: *EngineLoop, requests: []*RequestState) void {
+        for (requests) |req| {
             req.phase = .decoding;
             req.seq_index = self.active_requests.items.len;
             self.active_requests.append(self.allocator, req) catch {
                 req.completion.deliverError(self.io, "Failed to add request to active batch");
                 req.phase = .done;
+                self.releaseSequence(req);
                 req.markEngineDone();
             };
         }
+    }
+
+    /// Prefill through private caches and sample the first token under the
+    /// request's constraint.
+    fn guidedPrefillStep(self: *EngineLoop, req: *RequestState, prompt: Array, caches: []KVCacheStrategy) !struct { token: u32, guided_done: bool } {
+        try self.prepareGuided(req);
+        const result = try generation_mod.generateStep(self.model, prompt, caches, &req.sampler, self.ctx);
+        return .{ .token = result.token, .guided_done = try advanceGuided(req, result.token) };
+    }
+    /// Records the prefill token. Returns false when the request finished
+    /// (stop token, max_tokens 1 or an error); the request is then released.
+    fn acceptFirstToken(self: *EngineLoop, req: *RequestState, token: u32, guided_done: bool) bool {
+        req.first_token_ticks = std.c.mach_absolute_time();
+        if (generation_mod.isStopToken(token, req.stop_tokens) or req.max_tokens <= 1) {
+            req.token_count = 1;
+            const finish_reason: TokenFinishReason = if (generation_mod.isStopToken(token, req.stop_tokens)) .stop else .length;
+            req.completion.deliverToken(self.io, token, "", true, finish_reason);
+            self.finishPrefill(req);
+            return false;
+        }
+        req.generated_tokens.append(self.allocator, token) catch {
+            req.completion.deliverError(self.io, "Failed to store generated token");
+            self.finishPrefill(req);
+            return false;
+        };
+        req.token_count = 1;
+        req.sampler.context_tokens = req.generated_tokens.items;
+        var stopped = guided_done;
+        if (req.streaming or req.stop_matcher != null) {
+            const row = self.rowTokenText(req, token, guided_done);
+            defer if (row.text.len > 0) self.allocator.free(row.text);
+            stopped = stopped or row.stopped;
+            if (req.streaming) req.completion.deliverToken(self.io, token, row.text, stopped, if (stopped) .stop else null);
+        }
+        if (stopped) {
+            if (!req.streaming) self.deliverBatchedText(req, .stop);
+            self.finishPrefill(req);
+            return false;
+        }
+        return true;
+    }
+
+    /// Streamed text for one batched-decode token after stop-string matching.
+    /// The text is owned by the caller; `stopped` means a stop string matched.
+    fn rowTokenText(self: *EngineLoop, req: *RequestState, token: u32, is_final: bool) struct { text: []const u8, stopped: bool } {
+        const raw = self.streamTokenText(req, token, is_final);
+        const m = if (req.stop_matcher) |*matcher| matcher else return .{ .text = raw, .stopped = false };
+        defer if (raw.len > 0) self.allocator.free(raw);
+        const safe = m.push(self.allocator, raw, is_final) catch "";
+        return .{ .text = self.allocator.dupe(u8, safe) catch "", .stopped = m.stopped };
+    }
+
+    /// Final text event for a non-streaming batched request, cut at the
+    /// first stop string like the serial path.
+    fn deliverBatchedText(self: *EngineLoop, req: *RequestState, reason: TokenFinishReason) void {
+        const full_text = self.tokenizer.decode(req.generated_tokens.items, self.allocator) catch "";
+        defer self.allocator.free(full_text);
+        const cut = if (req.stop_strings) |strings| stop_matcher_mod.firstStopIndex(full_text, strings) else null;
+        req.completion.deliverToken(self.io, 0, full_text[0 .. cut orelse full_text.len], true, reason);
+    }
+
+    fn finishPrefill(self: *EngineLoop, req: *RequestState) void {
+        req.phase = .done;
+        self.releaseSequence(req);
+        req.markEngineDone();
+    }
+
+    fn requestCancelled(ptr: *anyopaque) bool {
+        const req: *RequestState = @ptrCast(@alignCast(ptr));
+        return req.isCancelled();
+    }
+    /// Let chunked model prefills stop when `req` is cancelled; null clears.
+    fn setCancelProbe(self: *EngineLoop, req: ?*RequestState) void {
+        const probe: ?generation_mod.CancelProbe = if (req) |r| .{ .ctx = r, .cancelled = &requestCancelled } else null;
+        if (self.model.sequences) |seq_ops| if (seq_ops.setCancelProbe) |set| set(self.model.ptr, probe);
+        if (self.model.mtp) |mtp_ops| if (mtp_ops.setCancelProbe) |set| set(self.model.ptr, probe);
+    }
+    fn initSampler(req: *RequestState) void {
+        req.sampler = SamplerConfig.init(req.seed);
+        req.sampler.temperature = req.temperature;
+        req.sampler.top_k = req.top_k;
+        req.sampler.top_p = req.top_p;
+    }
+
+    /// Prefill into a new model-owned sequence and sample the first token.
+    /// Returns false when the request finished and was released.
+    fn prefillSequence(self: *EngineLoop, req: *RequestState, seq_ops: *const generation_mod.SequenceOps) bool {
+        if (req.isCancelled()) {
+            req.completion.deliverError(self.io, "Request cancelled");
+            self.finishPrefill(req);
+            return false;
+        }
+        initSampler(req);
+        req.start_time_ns = @intCast(std.c.mach_absolute_time());
+        req.model_sequence = seq_ops.newSequence(self.model.ptr) catch {
+            req.completion.deliverError(self.io, "Failed to create sequence state");
+            self.finishPrefill(req);
+            return false;
+        };
+        const pf_t0: i128 = if (std.c.getenv("DMLX_PREFILL_TRACE") != null) monotonicNs() else 0;
+        self.setCancelProbe(req);
+        const prefilled = seq_ops.prefill(self.model.ptr, req.model_sequence.?, req.prompt_tokens);
+        self.setCancelProbe(null);
+        const logits = prefilled catch |err| {
+            req.completion.deliverError(self.io, if (err == error.Cancelled) "Request cancelled" else "Generation failed during prefill");
+            self.finishPrefill(req);
+            return false;
+        };
+        if (pf_t0 != 0) {
+            std.log.info("[PREFILL_TRACE] sequence req={d} prompt={d} prefill_ms={d:.1}", .{ req.id, req.prompt_tokens.len, @as(f64, @floatFromInt(monotonicNs() - pf_t0)) / 1e6 });
+        }
+        return self.sampleFirstToken(req, logits);
+    }
+
+    /// Prompt tokens one engine iteration may prefill before it runs a decode
+    /// step. Matches the model's internal prefill chunk.
+    const prefill_budget: usize = 2048;
+
+    /// Sequence ops when the model supports resumable prefill.
+    fn chunkedPrefill(self: *const EngineLoop) ?*const generation_mod.SequenceOps {
+        const seq_ops = self.model.sequences orelse return null;
+        if (seq_ops.prefillChunk == null) return null;
+        return seq_ops;
+    }
+
+    /// Create the request's sequence and queue it for chunked prefill.
+    fn enqueuePrefill(self: *EngineLoop, req: *RequestState, seq_ops: *const generation_mod.SequenceOps) void {
+        if (req.isCancelled()) {
+            req.completion.deliverError(self.io, "Request cancelled");
+            self.finishPrefill(req);
+            return;
+        }
+        initSampler(req);
+        req.start_time_ns = @intCast(std.c.mach_absolute_time());
+        req.prefill_offset = 0;
+        req.model_sequence = seq_ops.newSequence(self.model.ptr) catch {
+            req.completion.deliverError(self.io, "Failed to create sequence state");
+            self.finishPrefill(req);
+            return;
+        };
+        req.phase = .prefilling;
+        self.prefilling.append(self.allocator, req) catch {
+            req.completion.deliverError(self.io, "Failed to queue prefill");
+            self.finishPrefill(req);
+        };
+    }
+
+    /// One engine iteration: at most `prefill_budget` prompt tokens of
+    /// prefill, then one batched decode step over the active rows.
+    fn scheduleOnce(self: *EngineLoop, seq_ops: *const generation_mod.SequenceOps) void {
+        self.prefillStep(seq_ops);
+        if (self.active_requests.items.len > 0) self.step();
+    }
+
+    /// Prefill order: shortest remaining prompt first, earliest arrival on
+    /// ties. Short requests never wait behind long prefills, and long prompts
+    /// finish one after another instead of all late together (round-robin
+    /// would put every 16K prompt's first token past the sum of their
+    /// prefills). A long prompt waits only while shorter ones are queued.
+    fn pickPrefill(remaining: []const usize) usize {
+        return std.mem.indexOfMin(usize, remaining);
+    }
+
+    fn prefillStep(self: *EngineLoop, seq_ops: *const generation_mod.SequenceOps) void {
+        const chunk = seq_ops.prefillChunk.?;
+        var budget: usize = prefill_budget;
+        var remaining_buf: [64]usize = undefined;
+        while (budget > 0 and self.prefilling.items.len > 0) {
+            const queue = self.prefilling.items;
+            const n = @min(queue.len, remaining_buf.len);
+            for (queue[0..n], remaining_buf[0..n]) |req, *r| r.* = req.prompt_tokens.len - req.prefill_offset;
+            if (self.prefillRows(seq_ops, &budget, remaining_buf[0..n])) continue;
+            const i = pickPrefill(remaining_buf[0..n]);
+            const req = queue[i];
+            if (req.isCancelled()) {
+                _ = self.prefilling.orderedRemove(i);
+                req.completion.deliverError(self.io, "Request cancelled");
+                self.finishPrefill(req);
+                continue;
+            }
+            self.setCancelProbe(req);
+            const result = chunk(self.model.ptr, req.model_sequence.?, req.prompt_tokens, budget);
+            self.setCancelProbe(null);
+            const progress = result catch |err| {
+                _ = self.prefilling.orderedRemove(i);
+                req.completion.deliverError(self.io, if (err == error.Cancelled) "Request cancelled" else "Generation failed during prefill");
+                self.finishPrefill(req);
+                continue;
+            };
+            req.prefill_offset = progress.fed;
+            budget -|= @max(progress.computed, 1);
+            const logits = progress.logits orelse continue;
+            _ = self.prefilling.orderedRemove(i);
+            if (self.sampleFirstToken(req, logits)) {
+                var one = [_]*RequestState{req};
+                self.activatePrefilled(&one);
+            }
+        }
+    }
+
+    /// Most prompts one lockstep prefill forward feeds.
+    const max_prefill_rows: usize = 8;
+    /// Prompts with more tokens left prefill one at a time (see pickPrefill).
+    const rows_prefill_max_remaining: usize = prefill_budget / 2;
+
+    /// Feed the shortest short prompts of the queue in one lockstep forward
+    /// (`SequenceOps.prefillChunkRows`). `remaining[i]` is queue entry i's
+    /// prompt tokens left. False when no such forward ran.
+    fn prefillRows(self: *EngineLoop, seq_ops: *const generation_mod.SequenceOps, budget: *usize, remaining: []const usize) bool {
+        const rows_fn = seq_ops.prefillChunkRows orelse return false;
+        const queue = self.prefilling.items;
+        var order_buf: [64]usize = undefined;
+        var n: usize = 0;
+        for (remaining, 0..) |r, i| {
+            if (r > rows_prefill_max_remaining or queue[i].isCancelled()) continue;
+            order_buf[n] = i;
+            n += 1;
+        }
+        if (n < 2) return false;
+        const order = order_buf[0..n];
+        std.sort.pdq(usize, order, remaining, struct {
+            fn lessThan(r: []const usize, a: usize, b: usize) bool {
+                return r[a] < r[b] or (r[a] == r[b] and a < b);
+            }
+        }.lessThan);
+        // Fresh and partly fed sequences cannot share a forward.
+        const fresh = queue[order[0]].prefill_offset == 0;
+        var reqs: [max_prefill_rows]*RequestState = undefined;
+        var handles: [max_prefill_rows]generation_mod.SequenceHandle = undefined;
+        var prompts: [max_prefill_rows][]const u32 = undefined;
+        var count: usize = 0;
+        for (order) |i| {
+            if (count == max_prefill_rows) break;
+            const req = queue[i];
+            if ((req.prefill_offset == 0) != fresh) continue;
+            reqs[count] = req;
+            handles[count] = req.model_sequence.?;
+            prompts[count] = req.prompt_tokens;
+            count += 1;
+        }
+        if (count < 2) return false;
+        var progress: [max_prefill_rows]generation_mod.PrefillProgress = undefined;
+        const fed = rows_fn(self.model.ptr, handles[0..count], prompts[0..count], budget.*, progress[0..count]) catch {
+            for (reqs[0..count]) |req| {
+                self.removePrefilling(req);
+                req.completion.deliverError(self.io, "Generation failed during prefill");
+                self.finishPrefill(req);
+            }
+            return true;
+        };
+        for (reqs[0..count], progress[0..count]) |req, p| req.prefill_offset = p.fed;
+        if (!fed) return false;
+        var computed: usize = 0;
+        for (progress[0..count]) |p| computed += p.computed;
+        budget.* -|= @max(computed, 1);
+        for (reqs[0..count], progress[0..count]) |req, p| {
+            const logits = p.logits orelse continue;
+            self.removePrefilling(req);
+            if (self.sampleFirstToken(req, logits)) {
+                var one = [_]*RequestState{req};
+                self.activatePrefilled(&one);
+            }
+        }
+        return true;
+    }
+
+    fn removePrefilling(self: *EngineLoop, req: *RequestState) void {
+        const i = std.mem.indexOfScalar(*RequestState, self.prefilling.items, req) orelse return;
+        _ = self.prefilling.orderedRemove(i);
+    }
+
+    /// Sample the first token from prefill logits (consumed). Returns false
+    /// when the request finished and was released.
+    fn sampleFirstToken(self: *EngineLoop, req: *RequestState, logits: Array) bool {
+        defer logits.deinit();
+        self.prepareGuided(req) catch {
+            req.completion.deliverError(self.io, "Guided decoding failed");
+            self.finishPrefill(req);
+            return false;
+        };
+        var samplers = [_]*SamplerConfig{&req.sampler};
+        const results = generation_mod.sampleBatchLogits(logits, &samplers, self.ctx) catch {
+            req.completion.deliverError(self.io, "Generation failed during prefill");
+            self.finishPrefill(req);
+            return false;
+        };
+        defer self.allocator.free(results);
+        const token = results[0].token;
+        const guided_done = advanceGuided(req, token) catch {
+            req.completion.deliverError(self.io, "Guided decoding failed");
+            self.finishPrefill(req);
+            return false;
+        };
+        return self.acceptFirstToken(req, token, guided_done);
+    }
+
+    /// One batched decode step over the active requests' model sequences.
+    fn decodeSequences(self: *EngineLoop, seq_ops: *const generation_mod.SequenceOps, tokens: []const u32, samplers: []*SamplerConfig) ![]sampling_mod.SampleResult {
+        const handles = try self.allocator.alloc(generation_mod.SequenceHandle, self.active_requests.items.len);
+        defer self.allocator.free(handles);
+        for (self.active_requests.items, handles) |req, *handle| handle.* = req.model_sequence orelse return error.MissingSequence;
+        const logits = try seq_ops.decodeBatch(self.model.ptr, handles, tokens);
+        defer logits.deinit();
+        return generation_mod.sampleBatchLogits(logits, samplers, self.ctx);
     }
 
     fn step(self: *EngineLoop) void {
@@ -896,35 +1419,19 @@ pub const EngineLoop = struct {
             else
                 req.prompt_tokens[req.prompt_tokens.len - 1];
             samplers[i] = &req.sampler;
+            self.prepareGuided(req) catch {
+                self.failActive("Guided decoding failed");
+                return;
+            };
         }
-
-        const input_arr = Array.fromData(self.allocator, u32, tokens, &[_]i32{ @intCast(batch), 1 }) catch {
-            std.log.err("[Engine] failed to create batch input array", .{});
-            // Cannot proceed without input array - fail all requests
-            for (self.active_requests.items, 0..) |_, i| {
-                self.handleBatchError(i, "Failed to create batch input array");
+        const results = if (self.model.sequences) |seq_ops|
+            self.decodeSequences(seq_ops, tokens, samplers) catch |err| {
+                std.log.err("[Engine] batched sequence decode failed: {}", .{err});
+                self.failActive("Batch generation failed");
+                return;
             }
-            return;
-        };
-        defer input_arr.deinit();
-
-        // Use batch_caches for batched decode. Must be initialized by prefillBatch().
-        const caches_to_use = self.batch_caches orelse {
-            std.log.err("[Engine] batch_caches not initialized", .{});
-            // Cannot proceed without caches - fail all requests
-            for (self.active_requests.items, 0..) |_, i| {
-                self.handleBatchError(i, "Batch caches not initialized");
-            }
-            return;
-        };
-        const results = generation_mod.generateBatchStep(self.model, input_arr, caches_to_use, samplers, self.ctx) catch {
-            std.log.err("[Engine] batch generation failed", .{});
-            // Batch generation failed - fail all requests in the batch
-            for (self.active_requests.items, 0..) |_, i| {
-                self.handleBatchError(i, "Batch generation failed");
-            }
-            return;
-        };
+        else
+            self.decodeCaches(tokens, samplers) orelse return;
         defer self.allocator.free(results);
 
         // Process results and track completed requests.
@@ -944,8 +1451,14 @@ pub const EngineLoop = struct {
             // request mid-decode: finish it on this step instead of burning
             // GPU all the way to max_tokens.
             const cancelled = req.isCancelled();
-            const is_stop = generation_mod.isStopToken(result.token, req.stop_tokens);
-            const is_done = is_stop or cancelled or req.token_count >= req.max_tokens;
+            const guided_done = advanceGuided(req, result.token) catch {
+                req.completion.deliverError(self.io, "Guided decoding failed");
+                keep[i] = false;
+                completed += 1;
+                continue;
+            };
+            const is_stop = guided_done or generation_mod.isStopToken(result.token, req.stop_tokens);
+            var is_done = is_stop or cancelled or req.token_count >= req.max_tokens;
 
             // Store token.
             req.generated_tokens.append(self.allocator, result.token) catch {
@@ -958,21 +1471,20 @@ pub const EngineLoop = struct {
             // Update sampler context.
             req.sampler.context_tokens = req.generated_tokens.items;
 
-            // Deliver token.
-            if (req.streaming) {
-                const token_text = self.streamTokenText(req, result.token, is_done);
-                defer if (token_text.len > 0) self.allocator.free(token_text);
-                const finish_reason: ?TokenFinishReason = if (is_done) (if (is_stop or cancelled) .stop else .length) else null;
-                req.completion.deliverToken(self.io, result.token, token_text, is_done, finish_reason);
+            // Deliver token. Stop strings are matched per row on the
+            // streamed text, for non-streaming rows too.
+            var stop_hit = false;
+            if (req.streaming or req.stop_matcher != null) {
+                const row = self.rowTokenText(req, result.token, is_done);
+                defer if (row.text.len > 0) self.allocator.free(row.text);
+                stop_hit = row.stopped;
+                if (stop_hit) is_done = true;
+                const finish_reason: ?TokenFinishReason = if (is_done) (if (is_stop or cancelled or stop_hit) .stop else .length) else null;
+                if (req.streaming) req.completion.deliverToken(self.io, result.token, row.text, is_done, finish_reason);
             }
 
             if (is_done) {
-                if (!req.streaming) {
-                    // Deliver full text for non-streaming.
-                    const full_text = self.tokenizer.decode(req.generated_tokens.items, self.allocator) catch "";
-                    defer self.allocator.free(full_text);
-                    req.completion.deliverToken(self.io, 0, full_text, true, if (is_stop or cancelled) .stop else .length);
-                }
+                if (!req.streaming) self.deliverBatchedText(req, if (is_stop or cancelled or stop_hit) .stop else .length);
                 keep[i] = false;
                 completed += 1;
             }
@@ -1013,6 +1525,7 @@ pub const EngineLoop = struct {
                     new_active.append(self.allocator, req) catch {};
                 } else {
                     req.phase = .done;
+                    self.releaseSequence(req);
                     logRequestCompletion(self.io, req);
                     req.markEngineDone();
                 }
@@ -1025,6 +1538,33 @@ pub const EngineLoop = struct {
                 req.seq_index = new_idx;
             }
         }
+    }
+
+    /// Batched decode through the engine's merged KV caches.
+    fn decodeCaches(self: *EngineLoop, tokens: []const u32, samplers: []*SamplerConfig) ?[]sampling_mod.SampleResult {
+        const batch = tokens.len;
+        const input_arr = Array.fromData(self.allocator, u32, tokens, &[_]i32{ @intCast(batch), 1 }) catch {
+            std.log.err("[Engine] failed to create batch input array", .{});
+            // Cannot proceed without input array - fail all requests
+            self.failActive("Failed to create batch input array");
+            return null;
+        };
+        defer input_arr.deinit();
+
+        // Use batch_caches for batched decode. Must be initialized by prefillBatch().
+        const caches_to_use = self.batch_caches orelse {
+            std.log.err("[Engine] batch_caches not initialized", .{});
+            // Cannot proceed without caches - fail all requests
+            self.failActive("Batch caches not initialized");
+            return null;
+        };
+        const results = generation_mod.generateBatchStep(self.model, input_arr, caches_to_use, samplers, self.ctx) catch {
+            std.log.err("[Engine] batch generation failed", .{});
+            // Batch generation failed - fail all requests in the batch
+            self.failActive("Batch generation failed");
+            return null;
+        };
+        return results;
     }
 
     /// Handle a failed request during batch processing.
@@ -1046,6 +1586,7 @@ pub const EngineLoop = struct {
         req.completion.deliverError(self.io, error_message);
 
         // Log the failed request completion.
+        self.releaseSequence(req);
         logRequestCompletion(self.io, req);
         req.markEngineDone();
 
@@ -1436,7 +1977,13 @@ pub const EngineLoop = struct {
             std.log.info("EngineLoop: drafter is greedy-only; sampled request uses normal decoding", .{});
             return false;
         }
-        self.processMtpRequest(req, caches, gen_config, ops_mtp, n_drafts);
+        // The adapter may cap the depth (Inkling pins 1 for greedy parity;
+        // Qwen mirrors the request in enable, so the clamp is a no-op there).
+        const depth = generation_mod.effectiveMtpDepth(n_drafts, ops_mtp.num_drafts);
+        if (depth != n_drafts) {
+            std.log.info("EngineLoop: MTP depth {d} clamped to model cap {d}", .{ n_drafts, depth });
+        }
+        self.processMtpRequest(req, caches, gen_config, ops_mtp, depth);
         return true;
     }
 
@@ -2388,7 +2935,8 @@ pub const EngineLoop = struct {
 
     /// MTP speculative decoding (Qwen3.8 drafter head). Per round:
     ///   1. Draft chain: N drafter steps from (hidden, t_next), N chosen
-    ///      online by MtpDepthController (flag value = upper bound).
+    ///      online by MtpDepthController under the depth clamped to the
+    ///      model-declared cap (`mtp.num_drafts`).
     ///   2. One backbone verify over [t_next, d1..dN] (continuation).
     ///   3. Acceptance: greedy longest-prefix at temperature==0, speculative
     ///      sampling (p_target/q_draft with resample from (p-q)+) otherwise.
@@ -2443,6 +2991,10 @@ pub const EngineLoop = struct {
                 return;
             };
         } else mtp.prefill(self.model.ptr, req.prompt_tokens) catch |err| {
+            if (err == error.Cancelled) {
+                req.completion.deliverError(self.io, "Request cancelled");
+                return;
+            }
             std.log.err("EngineLoop: MTP prefill failed: {}", .{err});
             req.completion.deliverError(self.io, "MTP: prefill failed");
             return;
@@ -2454,6 +3006,7 @@ pub const EngineLoop = struct {
         // rounds are ~132ms, which also distorts the depth controller's
         // early cost estimates).
         c.synchronize(self.stream) catch {};
+        req.first_token_ticks = std.c.mach_absolute_time();
         if (pf_t0 != 0) {
             std.log.info("[PREFILL_TRACE] mtp req={d} prompt={d} prefill_ms={d:.1}", .{ req.id, req.prompt_tokens.len, @as(f64, @floatFromInt(monotonicNs() - pf_t0)) / 1e6 });
         }
@@ -2580,6 +3133,15 @@ pub const EngineLoop = struct {
         // the next request starts speculative again.
         var low_k_streak: usize = 0;
         const give_up_streak: usize = 12;
+        // Speculation also falls back once its measured ms/token loses to a plain
+        // step by `loss_ratio` (or, before a plain step is measured, to `slow_spec_ms`).
+        var request_rounds: usize = 0;
+        var spec_loses = false;
+        var spec_t0: i128 = 0;
+        var spec_tokens0: usize = 0;
+        const loss_min_rounds: usize = 16;
+        const loss_ratio: f64 = 1.15;
+        const slow_spec_ms: f64 = 20.0;
 
         // `DMLX_MTP_TOPK=1`: measure how often the target's own token sits in
         // the drafter's top-k at each depth. top1 reproduces p_i; the top1 ->
@@ -2594,11 +3156,18 @@ pub const EngineLoop = struct {
         var topk_hit2 = [_]u32{0} ** topk_depths;
         var topk_hit4 = [_]u32{0} ** topk_depths;
         var topk_hit8 = [_]u32{0} ** topk_depths;
+        var handoff = false;
 
         while (!stopped and total_generated < gen_config.max_tokens) {
             // Client disconnect: truncate at the next round boundary instead
             // of generating to max_tokens.
             if (req.isCancelled()) break;
+            // New arrivals: continue as a batched sequence so they are not
+            // blocked for the rest of this request.
+            if (self.mtpShouldYield()) {
+                handoff = true;
+                break;
+            }
             // A stop string matched in the streamed text: stop generating.
             if (streamer) |*s2| {
                 if (s2.stopped()) {
@@ -2617,14 +3186,26 @@ pub const EngineLoop = struct {
             // R2 speculation give-up: the draft+verify overhead has bought
             // nothing for a long streak; finish the request with plain
             // decode steps (same fallback as the draft-failure path).
-            if (!tree_mode and low_k_streak >= give_up_streak) {
-                std.log.warn("EngineLoop: MTP gave up after {d} consecutive zero-acceptance rounds; finishing with plain decode", .{low_k_streak});
+            if (request_rounds == 0) {
+                spec_t0 = prof_now();
+                spec_tokens0 = total_generated;
+            } else if (!tree_mode and !spec_loses and request_rounds >= loss_min_rounds) {
+                const ms_per_token = @as(f64, @floatFromInt(prof_now() - spec_t0)) / 1e6 / @as(f64, @floatFromInt(@max(1, total_generated - spec_tokens0)));
+                const limit = if (self.plain_step_ms > 0) self.plain_step_ms * loss_ratio else slow_spec_ms;
+                spec_loses = ms_per_token > limit;
+            }
+            request_rounds += 1;
+            if (!tree_mode and (low_k_streak >= give_up_streak or spec_loses)) {
+                std.log.info("EngineLoop: MTP finishing with plain decode (zero-acceptance streak {d}, slower than plain {})", .{ low_k_streak, spec_loses });
                 hidden.deinit();
                 hidden_freed = true;
                 while (total_generated < gen_config.max_tokens and !stopped) {
                     if (req.isCancelled()) break;
                     const arr = array_mod.Array.fromData(allocator, u32, &[_]u32{t_next.token}, &[_]i32{ 1, 1 }) catch break;
+                    const step_t0 = prof_now();
                     const st = generation_mod.generateStep(self.model, arr, caches, &req.sampler, self.ctx) catch break;
+                    const step_ms = @as(f64, @floatFromInt(prof_now() - step_t0)) / 1e6;
+                    self.plain_step_ms = if (self.plain_step_ms == 0) step_ms else 0.9 * self.plain_step_ms + 0.1 * step_ms;
                     t_next = st;
                     context.append(allocator, t_next.token) catch break;
                     if (streamer) |*s2| s2.emit(t_next.token);
@@ -3388,6 +3969,7 @@ pub const EngineLoop = struct {
         // of the loop below); every other exit path still owns it.
         if (!hidden_freed) hidden.deinit();
 
+        req.mtp_phase_ns = .{ prof_draft_ns, prof_verify_ns, prof_commit_ns };
         if (drafts_proposed > 0) {
             metrics_mod.global.addMtpDrafts(@intCast(drafts_proposed), @intCast(drafts_accepted));
             const ms = struct {
@@ -3507,6 +4089,10 @@ pub const EngineLoop = struct {
         }
 
         req.token_count = total_generated;
+        if (handoff and self.adoptMtpRequest(req, context.items, &stream_cb, &streamer)) {
+            std.log.info("[Engine] MTP request {d} continues batched after {d} tokens", .{ req.id, total_generated });
+            return;
+        }
         if (streamer) |*s2| {
             // Streaming: the held-back pending token carries is_done so the
             // wire sees exactly one final event; guarantee a done even when
@@ -3536,72 +4122,95 @@ pub const EngineLoop = struct {
         req.completion.deliverToken(self.io, 0, final_text, true, if (finish == .stop) .stop else finishReasonForTokens(generated_slice, gen_config));
     }
 
-    /// Guided decoding path: uses FSM-based logit masking to constrain output.
-    /// Supports JSON schema and regex pattern constraints.
-    ///
-    /// Interface design: creates a GuidedDecoder from the request's constraint,
-    /// then uses generateGuided() for the actual generation loop.
-    fn processGuidedRequest(
-        self: *EngineLoop,
-        req: *RequestState,
-        caches: []KVCacheStrategy,
-        gen_config: GenerateConfig,
-    ) void {
-        // Build the FSM from the constraint
-        var fsm: guided_mod.FiniteStateMachine = undefined;
-        if (req.guided_json_schema) |schema| {
-            fsm = guided_mod.FiniteStateMachine.fromJsonSchema(self.allocator, schema) catch {
-                req.completion.deliverError(self.io, "Failed to build guided decoding FSM from JSON schema");
-                return;
-            };
-        } else if (req.guided_regex) |pattern| {
-            fsm = guided_mod.FiniteStateMachine.fromRegex(self.allocator, pattern) catch {
-                req.completion.deliverError(self.io, "Failed to build guided decoding FSM from regex");
-                return;
-            };
-        } else {
-            // No constraint — shouldn't reach here, but fall back to normal generation
-            self.processNonStreamingRequest(req, caches, gen_config);
-            return;
-        }
+    /// True when requests wait and the model can move serial MTP state into
+    /// a batched sequence.
+    fn mtpShouldYield(self: *const EngineLoop) bool {
+        const seq_ops = self.model.sequences orelse return false;
+        if (seq_ops.adoptSerial == null) return false;
+        return !self.request_queue.isEmpty();
+    }
 
-        var decoder = guided_mod.GuidedDecoder.init(fsm);
-        defer decoder.deinit();
-
-        var sampler = SamplerConfig{
-            .temperature = gen_config.temperature,
-            .top_k = gen_config.top_k,
-            .top_p = gen_config.top_p,
-            .prng = std.Random.DefaultPrng.init(gen_config.seed),
-            .repetition_penalty = gen_config.repetition_penalty,
+    /// Move a serial MTP request into the decode batch at a round boundary.
+    /// `context` is prompt plus emitted tokens; the target holds all but the
+    /// last. Streaming text state moves to the request so deltas continue.
+    /// Returns false when the request stays serial or already finished.
+    fn adoptMtpRequest(self: *EngineLoop, req: *RequestState, context: []const u32, stream_cb: *?StreamCallbackCtx, streamer: *?MtpStreamer) bool {
+        const seq_ops = self.model.sequences.?;
+        const generated = context[req.prompt_tokens.len..];
+        req.generated_tokens.appendSlice(self.allocator, generated) catch return false;
+        req.model_sequence = seq_ops.adoptSerial.?(self.model.ptr, context[0 .. context.len - 1]) catch |err| {
+            std.log.warn("[Engine] MTP request {d} stays serial: adopt failed: {}", .{ req.id, err });
+            req.generated_tokens.clearRetainingCapacity();
+            return false;
         };
+        req.sampler.context_tokens = req.generated_tokens.items;
+        if (streamer.*) |*st| if (st.pending) |p| {
+            st.pending = null;
+            StreamCallbackCtx.callback(st.ctx, p, false);
+        };
+        if (stream_cb.*) |*sc| {
+            if (sc.stopped) {
+                self.releaseSequence(req);
+                return false;
+            }
+            if (req.stream_detok) |*d| d.deinit();
+            req.stream_detok = sc.detok;
+            if (req.stop_matcher) |*m| m.deinit(self.allocator);
+            req.stop_matcher = sc.stop_matcher;
+            stream_cb.* = null;
+            streamer.* = null;
+        }
+        var one = [_]*RequestState{req};
+        self.activatePrefilled(&one);
+        return true;
+    }
 
-        const tokens = generateGuided(
-            self.model,
-            req.prompt_tokens,
-            gen_config.max_tokens,
-            &decoder,
-            &sampler,
-            caches,
-            self.ctx,
-            self.allocator,
-            &req.cancel_requested,
-        ) catch |err| {
+    /// Serial guided decoding through the VTable forward: masks every
+    /// sample with the request's constraint; streams or returns the text.
+    fn processGuidedRequest(self: *EngineLoop, req: *RequestState, caches: []KVCacheStrategy) void {
+        initSampler(req);
+        self.runGuided(req, caches) catch |err| {
             std.log.err("EngineLoop: guided generation failed: {}", .{err});
             req.completion.deliverError(self.io, "Guided generation failed");
-            return;
         };
-        defer self.allocator.free(tokens);
+    }
 
-        // Decode tokens to text
-        const text = self.tokenizer.decode(stripTrailingStopToken(tokens, gen_config), self.allocator) catch {
-            req.completion.deliverError(self.io, "Failed to decode guided tokens");
-            return;
-        };
-        defer self.allocator.free(text);
-
-        req.token_count = @intCast(tokens.len);
-        req.completion.deliverToken(self.io, 0, text, true, finishReasonForTokens(tokens, gen_config));
+    fn runGuided(self: *EngineLoop, req: *RequestState, caches: []KVCacheStrategy) !void {
+        const prompt = try Array.fromData(self.allocator, u32, req.prompt_tokens, &[_]i32{ 1, @intCast(req.prompt_tokens.len) });
+        defer prompt.deinit();
+        var logits = try self.model.forward(self.model.ptr, prompt, null, caches);
+        while (true) {
+            var samplers = [_]*SamplerConfig{&req.sampler};
+            const results = blk: {
+                defer logits.deinit();
+                try self.prepareGuided(req);
+                break :blk try generation_mod.sampleBatchLogits(logits, &samplers, self.ctx);
+            };
+            const token = results[0].token;
+            self.allocator.free(results);
+            if (req.token_count == 0) req.first_token_ticks = std.c.mach_absolute_time();
+            req.token_count += 1;
+            const guided_done = try advanceGuided(req, token);
+            const is_stop = guided_done or generation_mod.isStopToken(token, req.stop_tokens);
+            var is_done = is_stop or req.isCancelled() or req.token_count >= req.max_tokens;
+            try req.generated_tokens.append(self.allocator, token);
+            var stop_hit = false;
+            if (req.streaming or req.stop_matcher != null) {
+                const row = self.rowTokenText(req, token, is_done);
+                defer if (row.text.len > 0) self.allocator.free(row.text);
+                stop_hit = row.stopped;
+                if (stop_hit) is_done = true;
+                const reason: ?TokenFinishReason = if (is_done) (if (is_stop or stop_hit or req.isCancelled()) .stop else .length) else null;
+                if (req.streaming) req.completion.deliverToken(self.io, token, row.text, is_done, reason);
+            }
+            if (is_done) {
+                if (!req.streaming) self.deliverBatchedText(req, if (is_stop or stop_hit or req.isCancelled()) .stop else .length);
+                return;
+            }
+            const input = try Array.fromData(self.allocator, u32, &[_]u32{token}, &[_]i32{ 1, 1 });
+            defer input.deinit();
+            logits = try self.model.forward(self.model.ptr, input, null, caches);
+        }
     }
 
     fn processDSV4StreamingRequest(
@@ -3739,9 +4348,8 @@ pub const EngineLoop = struct {
     fn logRequestCompletion(io: std.Io, req: *RequestState) void {
         _ = io;
         const end_ticks = std.c.mach_absolute_time();
-        const duration_ticks = end_ticks - req.start_time_ns; // start_time_ns is actually ticks
-        // Convert ticks to ns: timebase = 125/3 on Apple Silicon
-        const duration_ns = @as(u64, @intCast(duration_ticks)) * 125 / 3;
+        const phases = requestPhases(req, end_ticks);
+        const duration_ns = ticksToNs(end_ticks - @as(u64, @intCast(req.start_time_ns)));
         const duration_ms = @as(f64, @floatFromInt(duration_ns)) / 1_000_000.0;
         const prompt_len = req.prompt_tokens.len;
         const gen_len = req.token_count;
@@ -3749,9 +4357,17 @@ pub const EngineLoop = struct {
             @as(f64, @floatFromInt(gen_len)) * 1_000_000_000.0 / @as(f64, @floatFromInt(duration_ns))
         else
             0.0;
+        metrics_mod.global.addPhases(phases);
+        var phase_buf: [256]u8 = undefined;
+        var phase_len: usize = 0;
+        for (phases, metrics_mod.phase_names) |phase, name| {
+            const ns = phase orelse continue;
+            const chunk = std.fmt.bufPrint(phase_buf[phase_len..], " {s}_ms={d:.1}", .{ name, @as(f64, @floatFromInt(ns)) / 1e6 }) catch break;
+            phase_len += chunk.len;
+        }
         std.log.info(
-            "[RequestLog] id={d} model={s} streaming={} prompt_tokens={d} generated_tokens={d} duration_ms={d:.2} tokens_per_sec={d:.2}",
-            .{ req.id, req.model_name, req.streaming, prompt_len, gen_len, duration_ms, tokens_per_sec },
+            "[RequestLog] id={d} model={s} streaming={} prompt_tokens={d} generated_tokens={d} duration_ms={d:.2} tokens_per_sec={d:.2}{s}",
+            .{ req.id, req.model_name, req.streaming, prompt_len, gen_len, duration_ms, tokens_per_sec, phase_buf[0..phase_len] },
         );
         // Leak probe: active MLX bytes should return to baseline after each
         // request; monotonic growth == leaked arrays (see metal::malloc
@@ -3924,96 +4540,12 @@ fn createCachesShared(
     return caches;
 }
 
-// ============================================================
-// Guided Decoding Integration
-// ============================================================
-
-/// Generate tokens with guided decoding (JSON schema or regex constraint).
-/// Uses the GuidedDecoder FSM to mask logits at each step, ensuring output
-/// conforms to the specified grammar.
-///
-/// Interface design: accepts a GuidedDecoder that can be created from either
-/// a JSON schema or regex pattern. The caller is responsible for creating
-/// and destroying the decoder.
-///
-/// Extensibility: new constraint types can be added by implementing new
-/// FSM builders in guided.zig without modifying this function.
-pub fn generateGuided(
-    model: ModelVTable,
-    prompt_tokens: []const u32,
-    max_tokens: usize,
-    decoder: *guided_mod.GuidedDecoder,
-    sampler: *SamplerConfig,
-    caches: []KVCacheStrategy,
-    ctx: EagerContext,
-    allocator: std.mem.Allocator,
-    cancel_flag: ?*const std.atomic.Value(bool),
-) ![]u32 {
-    var result = std.ArrayList(u32).empty;
-    errdefer result.deinit(allocator);
-
-    // Prefill: run prompt through model
-    const prompt_arr = try array_mod.Array.fromData(
-        allocator,
-        u32,
-        prompt_tokens,
-        &[_]i32{ 1, @intCast(prompt_tokens.len) },
-    );
-    defer prompt_arr.deinit();
-
-    const prefill_logits = try model.forward(model.ptr, prompt_arr, null, caches);
-    defer prefill_logits.deinit();
-
-    // Extract last position logits: shape [1, seq_len, vocab] → [1, 1, vocab]
-    const logits_shape = prefill_logits.shape();
-    const seq_len: usize = @intCast(logits_shape[1]);
-    const last_logits = try ops.slice(
-        ctx,
-        prefill_logits,
-        &[_]i32{ 0, @intCast(seq_len - 1), 0 },
-        &[_]i32{ 1, @intCast(seq_len), @intCast(logits_shape[2]) },
-        &[_]i32{ 1, 1, 1 },
-    );
-    defer last_logits.deinit();
-
-    // Apply guided decoding mask
-    const masked_logits = try decoder.maskLogits(last_logits, ctx);
-    defer masked_logits.deinit();
-
-    // Sample first token using SamplerConfig
-    const first_sample = try sampler.sample(masked_logits, allocator);
-    try result.append(allocator, first_sample.token);
-    decoder.advance(first_sample.token);
-
-    // Autoregressive generation with guided masking
-    var step: usize = 1;
-    while (step < max_tokens and !decoder.isComplete()) : (step += 1) {
-        if (cancel_flag) |f| {
-            if (f.load(.acquire)) break;
-        }
-        const input_token = result.items[result.items.len - 1];
-        const input_arr = try array_mod.Array.fromData(
-            allocator,
-            u32,
-            &[_]u32{input_token},
-            &[_]i32{ 1, 1 },
-        );
-        defer input_arr.deinit();
-
-        const step_logits = try model.forward(model.ptr, input_arr, null, caches);
-        defer step_logits.deinit();
-
-        // Apply guided decoding mask
-        const step_masked = try decoder.maskLogits(step_logits, ctx);
-        defer step_masked.deinit();
-
-        // Sample
-        const step_sample = try sampler.sample(step_masked, allocator);
-        try result.append(allocator, step_sample.token);
-        decoder.advance(step_sample.token);
-    }
-
-    return try result.toOwnedSlice(allocator);
+test "admitMtpSerial: serial MTP only for a lone request with no batched work" {
+    try std.testing.expect(EngineLoop.admitMtpSerial(1, 0, 0));
+    try std.testing.expect(!EngineLoop.admitMtpSerial(0, 1, 0));
+    try std.testing.expect(!EngineLoop.admitMtpSerial(2, 0, 0));
+    try std.testing.expect(!EngineLoop.admitMtpSerial(1, 1, 0));
+    try std.testing.expect(!EngineLoop.admitMtpSerial(1, 0, 3));
 }
 
 test "streamFinalReason: stop token vs max_tokens vs internal EOS" {
@@ -4029,4 +4561,213 @@ test "streamFinalReason: stop token vs max_tokens vs internal EOS" {
     // Empty stop list: cap → .length, otherwise → .stop.
     try std.testing.expectEqual(TokenFinishReason.length, streamFinalReason(1, &.{}, 8, 8));
     try std.testing.expectEqual(TokenFinishReason.stop, streamFinalReason(1, &.{}, 7, 8));
+}
+test "requestPhases splits queue, prefill and decode and reports MTP phases only when speculating" {
+    const req = try RequestState.init(std.testing.allocator, 1, .{ .prompt_tokens = &.{1}, .max_tokens = 4 });
+    defer req.deinit();
+    req.queued_time_ns = 300;
+    req.start_time_ns = 600;
+    req.first_token_ticks = 3000;
+    var phases = requestPhases(req, 6000);
+    try std.testing.expectEqual(@as(?u64, 12_500), phases[0]);
+    try std.testing.expectEqual(@as(?u64, 100_000), phases[1]);
+    try std.testing.expectEqual(@as(?u64, 125_000), phases[2]);
+    try std.testing.expectEqual(@as(?u64, null), phases[3]);
+    req.mtp_phase_ns = .{ 7, 8, 9 };
+    req.first_token_ticks = 0;
+    phases = requestPhases(req, 6000);
+    try std.testing.expectEqual(@as(?u64, null), phases[1]);
+    try std.testing.expectEqual(@as(?u64, null), phases[2]);
+    try std.testing.expectEqual(@as(?u64, 8), phases[4]);
+}
+test "final usage token count waits for engine bookkeeping after a stop-string final event" {
+    const io = std.testing.io;
+    const req = try RequestState.init(std.testing.allocator, 1, .{ .prompt_tokens = &.{1}, .max_tokens = 64 });
+    defer req.deinit();
+    const Engine = struct {
+        fn run(r: *RequestState, eio: std.Io) void {
+            r.completion.deliverToken(eio, 7, "abc", true, .stop);
+            threadSleepMs(30);
+            r.token_count = 5;
+            r.markEngineDone();
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Engine.run, .{ req, io });
+    defer thread.join();
+    const event = (try req.completion.waitForToken(io)).?;
+    defer std.testing.allocator.free(event.token_text);
+    try std.testing.expect(event.is_final);
+    try std.testing.expectEqual(@as(usize, 5), req.finalTokenCount(io));
+}
+test "prefillSequences does not activate a request released during prefill" {
+    const allocator = std.testing.allocator;
+    const Fake = struct {
+        var released: ?*RequestState = null;
+        fn newSequence(_: *anyopaque) anyerror!generation_mod.SequenceHandle {
+            // A released request's memory can be reused by a new request before
+            // activation runs; model that by resetting its phase.
+            if (released) |r| r.phase = .waiting;
+            return error.Unavailable;
+        }
+        fn freeSequence(_: *anyopaque, _: generation_mod.SequenceHandle) void {}
+        fn prefill(_: *anyopaque, _: generation_mod.SequenceHandle, _: []const u32) anyerror!Array {
+            return error.Unavailable;
+        }
+        fn decodeBatch(_: *anyopaque, _: []const generation_mod.SequenceHandle, _: []const u32) anyerror!Array {
+            return error.Unavailable;
+        }
+    };
+    const fake_ops = generation_mod.SequenceOps{ .newSequence = Fake.newSequence, .freeSequence = Fake.freeSequence, .prefill = Fake.prefill, .decodeBatch = Fake.decodeBatch };
+    var dummy: u8 = 0;
+    var loop: EngineLoop = undefined;
+    loop.allocator = allocator;
+    loop.io = std.testing.io;
+    loop.model = undefined;
+    loop.model.ptr = &dummy;
+    loop.model.sequences = &fake_ops;
+    loop.model.mtp = null;
+    loop.active_requests = .empty;
+    defer loop.active_requests.deinit(allocator);
+    const a = try RequestState.init(allocator, 1, .{ .prompt_tokens = &.{1}, .max_tokens = 4 });
+    defer a.deinit();
+    const b = try RequestState.init(allocator, 2, .{ .prompt_tokens = &.{1}, .max_tokens = 4 });
+    defer b.deinit();
+    a.requestCancel();
+    Fake.released = a;
+    var requests = [_]*RequestState{ a, b };
+    loop.prefillSequences(&requests, &fake_ops);
+    try std.testing.expectEqual(@as(usize, 0), loop.active_requests.items.len);
+    try std.testing.expect(a.engine_done.load(.acquire) and b.engine_done.load(.acquire));
+}
+test "partitionNewRequests keeps every serial and batched request exactly once" {
+    const allocator = std.testing.allocator;
+    const no_ops = generation_mod.SequenceOps{
+        .newSequence = undefined,
+        .freeSequence = undefined,
+        .prefill = undefined,
+        .decodeBatch = undefined,
+    };
+    var loop: EngineLoop = undefined;
+    loop.io = std.testing.io;
+    loop.dsv4_model = null;
+    loop.vtable_serial = true;
+    loop.speculative_mtp = null;
+    loop.speculative_ngram = 3;
+    loop.model = undefined;
+    loop.model.sequences = &no_ops;
+    loop.model.mtp = null;
+    var reqs: [5]*RequestState = undefined;
+    for (&reqs, 0..) |*r, i| {
+        r.* = try RequestState.init(allocator, i, .{
+            .prompt_tokens = &.{1},
+            .max_tokens = 4,
+            .streaming = i % 2 == 0,
+            .guided_json_schema = if (i == 0) "{}" else null,
+        });
+    }
+    defer for (reqs) |r| r.deinit();
+    reqs[4].requestCancel();
+    var queue = reqs;
+    const split = loop.partitionNewRequests(&queue, false);
+    try std.testing.expectEqual(@as(usize, 4), split.live);
+    try std.testing.expectEqual(@as(usize, 2), split.batched);
+    for (queue[0..split.batched]) |r| try std.testing.expect(r.streaming);
+    for (queue[split.batched..split.live]) |r| try std.testing.expect(!r.streaming);
+    var seen = [_]bool{false} ** 4;
+    for (queue[0..split.live]) |r| seen[r.id] = true;
+    try std.testing.expect(std.mem.allEqual(bool, &seen, true));
+    try std.testing.expect(reqs[4].engine_done.load(.acquire));
+}
+test "pickPrefill serves the shortest remaining prompt, earliest on ties" {
+    try std.testing.expectEqual(@as(usize, 3), EngineLoop.pickPrefill(&.{ 4000, 4000, 30, 20 }));
+    try std.testing.expectEqual(@as(usize, 0), EngineLoop.pickPrefill(&.{ 4000, 4000 }));
+    try std.testing.expectEqual(@as(usize, 1), EngineLoop.pickPrefill(&.{ 4000, 600 }));
+}
+test "chunked prefill interleaves one prefill budget with one decode step" {
+    const allocator = std.testing.allocator;
+    const vocab = 4;
+    const Fake = struct {
+        var fed: [4]usize = .{ 0, 0, 0, 0 };
+        var next: usize = 0;
+        var log: [64][2]usize = undefined;
+        var log_len: usize = 0;
+        fn record(kind: usize, value: usize) void {
+            log[log_len] = .{ kind, value };
+            log_len += 1;
+        }
+        fn newSequence(_: *anyopaque) anyerror!generation_mod.SequenceHandle {
+            const slot = &fed[next];
+            next += 1;
+            return @ptrCast(slot);
+        }
+        fn freeSequence(_: *anyopaque, _: generation_mod.SequenceHandle) void {}
+        fn prefill(_: *anyopaque, _: generation_mod.SequenceHandle, _: []const u32) anyerror!Array {
+            return error.Unavailable;
+        }
+        fn prefillChunk(_: *anyopaque, seq: generation_mod.SequenceHandle, ids: []const u32, budget: usize) anyerror!generation_mod.PrefillProgress {
+            const done: *usize = @ptrCast(@alignCast(seq));
+            const n = @min(budget, ids.len - done.*);
+            done.* += n;
+            record(0, (@intFromPtr(done) - @intFromPtr(&fed)) / @sizeOf(usize));
+            const logits = if (done.* == ids.len) try zeroLogits(1) else null;
+            return .{ .fed = done.*, .computed = n, .logits = logits };
+        }
+        fn decodeBatch(_: *anyopaque, seqs: []const generation_mod.SequenceHandle, _: []const u32) anyerror!Array {
+            record(1, seqs.len);
+            return zeroLogits(seqs.len);
+        }
+        fn zeroLogits(rows: usize) !Array {
+            const data = [_]f32{0} ** (vocab * 4);
+            return Array.fromData(std.testing.allocator, f32, data[0 .. rows * vocab], &[_]i32{ @intCast(rows), 1, vocab });
+        }
+    };
+    const fake_ops = generation_mod.SequenceOps{
+        .newSequence = Fake.newSequence,
+        .freeSequence = Fake.freeSequence,
+        .prefill = Fake.prefill,
+        .decodeBatch = Fake.decodeBatch,
+        .prefillChunk = Fake.prefillChunk,
+    };
+    var dummy: u8 = 0;
+    var loop: EngineLoop = undefined;
+    loop.allocator = allocator;
+    loop.io = std.testing.io;
+    loop.ctx = EagerContext.init(allocator);
+    loop.model = undefined;
+    loop.model.ptr = &dummy;
+    loop.model.sequences = &fake_ops;
+    loop.model.mtp = null;
+    loop.batch_caches = null;
+    loop.active_requests = .empty;
+    defer loop.active_requests.deinit(allocator);
+    loop.prefilling = .empty;
+    defer loop.prefilling.deinit(allocator);
+
+    const long_prompt = try allocator.alloc(u32, 4800);
+    defer allocator.free(long_prompt);
+    @memset(long_prompt, 1);
+    const prompts = [_][]const u32{ long_prompt, long_prompt, &.{ 1, 2, 3 } };
+    var reqs: [3]*RequestState = undefined;
+    for (&reqs, prompts, 0..) |*r, prompt, i| r.* = try RequestState.init(allocator, i, .{ .prompt_tokens = prompt, .max_tokens = 100, .streaming = false });
+    defer for (reqs) |r| r.deinit();
+    // Two long prompts arrive, then a short one before the first iteration.
+    for (reqs) |r| loop.enqueuePrefill(r, &fake_ops);
+    for (0..4) |_| loop.scheduleOnce(&fake_ops);
+
+    // Iteration 1: the short prompt (seq 2) completes, the rest of the budget
+    // goes to the first long prompt, then the short row decodes. Seq 0 then
+    // has the least remaining, so it finishes in iteration 3 before seq 1
+    // starts. Every iteration ends with one decode step.
+    const expected = [_][2]usize{
+        .{ 0, 2 }, .{ 0, 0 }, .{ 1, 1 },
+        .{ 0, 0 }, .{ 1, 1 }, .{ 0, 0 },
+        .{ 0, 1 }, .{ 1, 2 }, .{ 0, 1 },
+        .{ 1, 2 },
+    };
+    try std.testing.expectEqualSlices([2]usize, &expected, Fake.log[0..Fake.log_len]);
+    try std.testing.expectEqual(@as(usize, 4800), reqs[0].prefill_offset);
+    try std.testing.expectEqual(@as(usize, 1341 + 2048), reqs[1].prefill_offset);
+    try std.testing.expectEqual(@as(usize, 5), reqs[2].token_count);
+    try std.testing.expectEqual(@as(usize, 3), reqs[0].token_count);
+    loop.failPrefilling("test end");
 }

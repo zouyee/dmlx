@@ -46,6 +46,9 @@ pub const ModelFamily = enum {
     llama,
     qwen,
     deepseek,
+    /// Inkling 2 structural markup:
+    ///   <|message_model|>NAME<|content_invoke_tool_json|>{"name":..,"args":{..}}<|end_message|>
+    inkling,
     unknown,
 };
 
@@ -72,6 +75,7 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, family: ModelFamily
             if (try parseDeepSeekFormat(allocator, text)) |result| return result;
             if (try parseGenericJsonFormat(allocator, text)) |result| return result;
         },
+        .inkling => return try parseInklingFormat(allocator, text),
         .unknown => {
             if (try parseLlamaFormat(allocator, text)) |result| return result;
             if (try parseQwenFormat(allocator, text)) |result| return result;
@@ -108,6 +112,8 @@ pub fn detectFamily(model_name: []const u8) ModelFamily {
         return .qwen;
     if (Check.containsIgnoreCase(model_name, "deepseek"))
         return .deepseek;
+    if (Check.containsIgnoreCase(model_name, "inkling"))
+        return .inkling;
     return .unknown;
 }
 
@@ -144,7 +150,6 @@ fn parseQwenFormat(allocator: std.mem.Allocator, text: []const u8) !?ParseResult
     }
 
     var search_start: usize = 0;
-    var call_idx: usize = 1;
     while (search_start < text.len) {
         const open_idx = std.mem.indexOfPos(u8, text, search_start, open_tag) orelse break;
         const content_start = open_idx + open_tag.len;
@@ -153,13 +158,10 @@ fn parseQwenFormat(allocator: std.mem.Allocator, text: []const u8) !?ParseResult
         const content = std.mem.trim(u8, text[content_start..close_idx], " \t\n\r");
         if (content.len > 0) {
             const call = if (std.mem.startsWith(u8, content, "<function="))
-                try parseQwenFunctionBlock(allocator, content, call_idx)
+                try parseQwenFunctionBlock(allocator, content)
             else
-                try parseToolCallObject(allocator, content, call_idx);
-            if (call) |c| {
-                try calls.append(allocator, c);
-                call_idx += 1;
-            }
+                try parseToolCallObject(allocator, content);
+            if (call) |c| try calls.append(allocator, c);
         }
         search_start = close_idx + close_tag.len;
     }
@@ -184,7 +186,7 @@ fn parseQwenFormat(allocator: std.mem.Allocator, text: []const u8) !?ParseResult
 /// Reconstructs arguments as a JSON object: parameter values that parse as
 /// JSON are embedded raw, everything else becomes a JSON string (mirroring
 /// the template, which renders strings verbatim and non-strings as JSON).
-fn parseQwenFunctionBlock(allocator: std.mem.Allocator, content: []const u8, idx: usize) !?ToolCall {
+fn parseQwenFunctionBlock(allocator: std.mem.Allocator, content: []const u8) !?ToolCall {
     const name_start = "<function=".len;
     const name_end = std.mem.indexOf(u8, content[name_start..], ">") orelse return null;
     const name = std.mem.trim(u8, content[name_start .. name_start + name_end], " \t\n\r");
@@ -226,7 +228,7 @@ fn parseQwenFunctionBlock(allocator: std.mem.Allocator, content: []const u8, idx
     }
     try args.append(allocator, '}');
 
-    const id = try std.fmt.allocPrint(allocator, "call_{d}", .{idx});
+    const id = try newCallId(allocator);
     errdefer allocator.free(id);
     const type_str = try allocator.dupe(u8, "function");
     errdefer allocator.free(type_str);
@@ -309,7 +311,7 @@ fn parseSingleToolCallJson(allocator: std.mem.Allocator, json_text: []const u8) 
         calls.deinit(allocator);
     }
 
-    if (try parseToolCallObject(allocator, json_text, 1)) |call| {
+    if (try parseToolCallObject(allocator, json_text)) |call| {
         try calls.append(allocator, call);
     }
 
@@ -324,7 +326,7 @@ fn parseSingleToolCallJson(allocator: std.mem.Allocator, json_text: []const u8) 
     };
 }
 
-fn parseToolCallObject(allocator: std.mem.Allocator, json_text: []const u8, idx: usize) !?ToolCall {
+fn parseToolCallObject(allocator: std.mem.Allocator, json_text: []const u8) !?ToolCall {
     // Extract "name" value
     const fn_name = try extractJsonStringValue(allocator, json_text, "name") orelse return null;
     errdefer allocator.free(fn_name);
@@ -335,7 +337,7 @@ fn parseToolCallObject(allocator: std.mem.Allocator, json_text: []const u8, idx:
         try allocator.dupe(u8, "{}");
     errdefer allocator.free(args);
 
-    const id = try std.fmt.allocPrint(allocator, "call_{d}", .{idx});
+    const id = try newCallId(allocator);
     errdefer allocator.free(id);
 
     const type_str = try allocator.dupe(u8, "function");
@@ -422,6 +424,7 @@ pub fn buildToolSystemPrompt(
         .llama => return try buildLlamaToolPrompt(allocator, tools),
         .qwen => return try buildQwenToolPrompt(allocator, tools),
         .deepseek => return try buildDeepSeekToolPrompt(allocator, tools),
+        .inkling => return try buildInklingToolDeclare(allocator, tools),
         .unknown => return try buildGenericToolPrompt(allocator, tools),
     }
 }
@@ -574,6 +577,294 @@ pub fn appendQwenNativeCall(out: *std.ArrayList(u8), allocator: std.mem.Allocato
         }
     }
     try out.appendSlice(allocator, "</function>\n</tool_call>");
+}
+
+/// Unique OpenAI-style call id: "call_" + 24 random hex digits.
+pub fn newCallId(allocator: std.mem.Allocator) ![]u8 {
+    var bytes: [12]u8 = undefined;
+    std.c.arc4random_buf(&bytes, bytes.len);
+    const hex = std.fmt.bytesToHex(bytes, .lower);
+    return std.fmt.allocPrint(allocator, "call_{s}", .{&hex});
+}
+
+// ============================================================
+// Inkling 2 format
+// ============================================================
+
+const inkling_header = "<|message_model|>";
+const inkling_invoke = "<|content_invoke_tool_json|>";
+const inkling_end = "<|end_message|>";
+
+/// Parse every `<|content_invoke_tool_json|>` block. The payload is
+/// {"name":..,"args":{..}}; truncated or loosely shaped payloads are
+/// recovered when the arguments object can still be read.
+fn parseInklingFormat(allocator: std.mem.Allocator, text: []const u8) !?ParseResult {
+    var calls = std.ArrayList(ToolCall).empty;
+    errdefer {
+        for (calls.items) |*call| {
+            allocator.free(call.id);
+            allocator.free(call.type);
+            allocator.free(call.function.name);
+            allocator.free(call.function.arguments);
+        }
+        calls.deinit(allocator);
+    }
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, text, pos, inkling_invoke)) |at| {
+        const header_name = if (std.mem.lastIndexOf(u8, text[0..at], inkling_header)) |h|
+            std.mem.trim(u8, text[h + inkling_header.len .. at], " \t\r\n")
+        else
+            "";
+        const body_start = at + inkling_invoke.len;
+        const body_end = std.mem.indexOfPos(u8, text, body_start, inkling_end) orelse text.len;
+        pos = body_end;
+        if (try parseInklingPayload(allocator, text[body_start..body_end], header_name)) |call| {
+            try calls.append(allocator, call);
+        }
+    }
+    if (calls.items.len == 0) {
+        calls.deinit(allocator);
+        return null;
+    }
+    return ParseResult{ .calls = try calls.toOwnedSlice(allocator), .allocator = allocator };
+}
+
+/// Parse a payload as a JSON object. Text after the first balanced object
+/// is dropped, and a truncated object gets its open string and braces closed.
+fn parseLooseJsonObject(allocator: std.mem.Allocator, raw: []const u8) ?std.json.Parsed(std.json.Value) {
+    var text = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.mem.startsWith(u8, text, "```")) {
+        text = std.mem.trimStart(u8, text[3..], "json");
+        if (std.mem.lastIndexOf(u8, text, "```")) |e| text = text[0..e];
+        text = std.mem.trim(u8, text, " \t\r\n");
+    }
+    if (text.len == 0 or text[0] != '{') return null;
+    var depth: usize = 0;
+    var in_string = false;
+    var escaped = false;
+    var end: usize = text.len;
+    for (text, 0..) |ch, i| {
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        switch (ch) {
+            '"' => in_string = true,
+            '{', '[' => depth += 1,
+            '}', ']' => {
+                depth -|= 1;
+                if (depth == 0) {
+                    end = i + 1;
+                    break;
+                }
+            },
+            else => {},
+        }
+    }
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator);
+    buf.appendSlice(allocator, text[0..end]) catch return null;
+    if (depth > 0) {
+        if (in_string) buf.append(allocator, '"') catch return null;
+        buf.appendNTimes(allocator, '}', depth) catch return null;
+    }
+    const p = std.json.parseFromSlice(std.json.Value, allocator, buf.items, .{ .parse_numbers = false, .allocate = .alloc_always }) catch return null;
+    if (p.value == .object) return p;
+    p.deinit();
+    return null;
+}
+
+fn parseInklingPayload(allocator: std.mem.Allocator, payload: []const u8, header_name: []const u8) !?ToolCall {
+    const parsed = parseLooseJsonObject(allocator, payload) orelse return null;
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    const name: []const u8 = if (obj.get("name")) |n| switch (n) {
+        .string => |str| str,
+        else => header_name,
+    } else header_name;
+    if (name.len == 0) return null;
+
+    var args_value: std.json.Value = parsed.value;
+    var nested: ?std.json.Parsed(std.json.Value) = null;
+    defer if (nested) |*n| n.deinit();
+    if (obj.get("args") orelse obj.get("arguments") orelse obj.get("parameters")) |a| {
+        args_value = a;
+        if (a == .string) {
+            nested = parseLooseJsonObject(allocator, a.string) orelse return null;
+            args_value = nested.?.value;
+        }
+    } else if (obj.get("name") != null) {
+        args_value = .{ .object = .empty };
+    }
+    if (args_value != .object) return null;
+
+    const fn_name = try allocator.dupe(u8, name);
+    errdefer allocator.free(fn_name);
+    const args = try std.json.Stringify.valueAlloc(allocator, args_value, .{});
+    errdefer allocator.free(args);
+    const id = try newCallId(allocator);
+    errdefer allocator.free(id);
+    const type_str = try allocator.dupe(u8, "function");
+    return ToolCall{ .id = id, .type = type_str, .function = .{ .name = fn_name, .arguments = args } };
+}
+
+/// Write `value` as compact JSON with object keys sorted (recursively),
+/// matching jinja `tojson(sort_keys=true, separators=(",", ":"))`.
+pub fn appendSortedJson(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: std.json.Value) !void {
+    switch (value) {
+        .object => |obj| {
+            const keys = try allocator.dupe([]const u8, obj.keys());
+            defer allocator.free(keys);
+            std.mem.sort([]const u8, keys, {}, struct {
+                fn lt(_: void, a: []const u8, b: []const u8) bool {
+                    return std.mem.lessThan(u8, a, b);
+                }
+            }.lt);
+            try out.append(allocator, '{');
+            for (keys, 0..) |k, i| {
+                if (i > 0) try out.append(allocator, ',');
+                try appendJsonString(out, allocator, k);
+                try out.append(allocator, ':');
+                try appendSortedJson(out, allocator, obj.get(k).?);
+            }
+            try out.append(allocator, '}');
+        },
+        .array => |arr| {
+            try out.append(allocator, '[');
+            for (arr.items, 0..) |item, i| {
+                if (i > 0) try out.append(allocator, ',');
+                try appendSortedJson(out, allocator, item);
+            }
+            try out.append(allocator, ']');
+        },
+        .string => |str| try appendJsonString(out, allocator, str),
+        else => {
+            const j = try std.json.Stringify.valueAlloc(allocator, value, .{});
+            defer allocator.free(j);
+            try out.appendSlice(allocator, j);
+        },
+    }
+}
+
+/// Inkling `tool_declare` payload: the sorted, compact JSON spec array the
+/// chat template renders inside `<|content_xml|>`.
+fn buildInklingToolDeclare(allocator: std.mem.Allocator, tools: []const ToolDefinition) ![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var specs = std.json.Array.init(arena);
+    for (tools) |tool| {
+        var spec: std.json.ObjectMap = .empty;
+        try spec.put(arena, "description", .{ .string = tool.description orelse "" });
+        try spec.put(arena, "name", .{ .string = tool.name });
+        const params: std.json.Value = if (tool.parameters) |p|
+            try std.json.parseFromSliceLeaky(std.json.Value, arena, p, .{ .parse_numbers = false })
+        else
+            .{ .object = .empty };
+        try spec.put(arena, "parameters", params);
+        try spec.put(arena, "type", .{ .string = "function" });
+        try specs.append(.{ .object = spec });
+    }
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try appendSortedJson(&out, allocator, .{ .array = specs });
+    return out.toOwnedSlice(allocator);
+}
+
+/// Render a historical call as an Inkling invoke block; top-level argument
+/// keys are sorted and values compact, as the jinja template does.
+pub fn appendInklingNativeCall(out: *std.ArrayList(u8), allocator: std.mem.Allocator, name: []const u8, arguments: ?std.json.Value) !void {
+    try out.appendSlice(allocator, inkling_header);
+    try out.appendSlice(allocator, name);
+    try out.appendSlice(allocator, inkling_invoke);
+    try out.appendSlice(allocator, "{\"name\":");
+    try appendJsonString(out, allocator, name);
+    try out.appendSlice(allocator, ",\"args\":{");
+    if (arguments) |args| {
+        if (args == .object) {
+            const keys = try allocator.dupe([]const u8, args.object.keys());
+            defer allocator.free(keys);
+            std.mem.sort([]const u8, keys, {}, struct {
+                fn lt(_: void, a: []const u8, b: []const u8) bool {
+                    return std.mem.lessThan(u8, a, b);
+                }
+            }.lt);
+            for (keys, 0..) |k, i| {
+                if (i > 0) try out.append(allocator, ',');
+                try appendJsonString(out, allocator, k);
+                try out.append(allocator, ':');
+                const j = try std.json.Stringify.valueAlloc(allocator, args.object.get(k).?, .{});
+                defer allocator.free(j);
+                try out.appendSlice(allocator, j);
+            }
+        }
+    }
+    try out.appendSlice(allocator, "}}" ++ inkling_end);
+}
+
+test "inkling: native tool call parses into JSON arguments with unique ids" {
+    const allocator = std.testing.allocator;
+    const text = "<|message_model|><|content_thinking|>call it<|end_message|>" ++
+        "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"0012345678901234567890\",\"n\":12345678901234567890123}}<|end_message|>" ++
+        "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Rome\"}}<|end_message|>";
+    const result = (try parse(allocator, text, .inkling)).?;
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 2), result.calls.len);
+    try std.testing.expectEqualStrings("get_weather", result.calls[0].function.name);
+    try std.testing.expectEqualStrings("{\"city\":\"0012345678901234567890\",\"n\":12345678901234567890123}", result.calls[0].function.arguments);
+    try std.testing.expectEqual(@as(usize, 29), result.calls[0].id.len);
+    try std.testing.expect(!std.mem.eql(u8, result.calls[0].id, result.calls[1].id));
+}
+
+test "inkling: recoverable payloads keep their arguments" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { text: []const u8, args: []const u8 }{
+        // Truncated: missing closing braces and end marker.
+        .{ .text = "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"", .args = "{\"city\":\"Paris\"}" },
+        // Trailing junk after the object.
+        .{ .text = "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}}<|end_message|>", .args = "{\"city\":\"Paris\"}" },
+        // Arguments as a JSON string under "arguments".
+        .{ .text = "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}<|end_message|>", .args = "{\"city\":\"Paris\"}" },
+        // Bare arguments object, name taken from the header.
+        .{ .text = "<|message_model|>get_weather<|content_invoke_tool_json|>{\"city\":\"Paris\"}<|end_message|>", .args = "{\"city\":\"Paris\"}" },
+    };
+    for (cases) |case| {
+        const result = (try parse(allocator, case.text, .inkling)).?;
+        defer result.deinit();
+        try std.testing.expectEqualStrings("get_weather", result.calls[0].function.name);
+        try std.testing.expectEqualStrings(case.args, result.calls[0].function.arguments);
+    }
+    try std.testing.expect((try parse(allocator, "<|message_model|><|content_invoke_tool_json|>not json<|end_message|>", .inkling)) == null);
+}
+
+test "inkling: tool declare and history call match the jinja rendering" {
+    const allocator = std.testing.allocator;
+    const tools = [_]ToolDefinition{.{
+        .name = "get_weather",
+        .description = "Get weather",
+        .parameters = "{\"type\":\"object\",\"required\":[\"city\"],\"properties\":{\"city\":{\"type\":\"string\"}}}",
+    }};
+    const declare = try buildToolSystemPrompt(allocator, &tools, .inkling);
+    defer allocator.free(declare);
+    try std.testing.expectEqualStrings(
+        "[{\"description\":\"Get weather\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"}]",
+        declare,
+    );
+    const args = try std.json.parseFromSlice(std.json.Value, allocator, "{\"unit\":\"c\",\"city\":\"Paris\"}", .{});
+    defer args.deinit();
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(allocator);
+    try appendInklingNativeCall(&out, allocator, "get_weather", args.value);
+    try std.testing.expectEqualStrings(
+        "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\",\"unit\":\"c\"}}<|end_message|>",
+        out.items,
+    );
 }
 
 // ============================================================

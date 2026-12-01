@@ -14,6 +14,7 @@ const writeJsonResponse = http_mod.writeJsonResponse;
 const metrics_mod = @import("metrics.zig");
 const sse_mod = @import("sse.zig");
 const tool_calling_mod = @import("../tool_calling.zig");
+const openai_mod = @import("openai.zig");
 
 const ServerConfig = config_mod.ServerConfig;
 const ServerState = state_mod.ServerState;
@@ -428,7 +429,7 @@ pub fn handleAnthropicMessages(
         break :blk false;
     };
 
-    const family = tool_calling_mod.detectFamily(model);
+    const family = openai_mod.toolFamily(state, model);
 
     // Map Anthropic messages to internal format. Content may be a string or
     // an array of text/tool_use/tool_result blocks.
@@ -486,7 +487,7 @@ pub fn handleAnthropicMessages(
                 }
                 if (tool_defs.items.len > 0) {
                     const sys_prompt = try tool_calling_mod.buildToolSystemPrompt(arena, tool_defs.items, family);
-                    try messages.insert(allocator, 0, .{ .role = "system", .content = sys_prompt });
+                    try messages.insert(allocator, 0, .{ .role = if (family == .inkling) "tool_declare" else "system", .content = sys_prompt });
                 }
             }
         }
@@ -502,6 +503,10 @@ pub fn handleAnthropicMessages(
 
     // Generate
     const capped_max = @min(max_tokens, @as(u32, @intCast(server_config.max_tokens)));
+    if (try state.contextLimitMessage(allocator, prompt_tokens.len, capped_max)) |msg| {
+        defer allocator.free(msg);
+        return reject(connection, io, status_out, allocator, msg);
+    }
     const seed = @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toMilliseconds()));
 
     // Submit to engine queue.
@@ -569,7 +574,18 @@ pub fn handleAnthropicMessages(
     // Tool-call detection on the completed output.
     var blocks = std.ArrayList(ResponseBlock).empty;
     defer blocks.deinit(allocator);
-    if (try tool_calling_mod.parse(allocator, all_text.items, family)) |pr| {
+    // Inkling: thinking blocks are dropped from the text block; invoke
+    // blocks feed the tool parser.
+    var inkling = openai_mod.InklingSplit.init(allocator);
+    defer inkling.deinit();
+    var text_out: []const u8 = all_text.items;
+    var tool_text: []const u8 = all_text.items;
+    if (family == .inkling) {
+        try inkling.run(all_text.items, true);
+        text_out = inkling.content.items;
+        tool_text = inkling.splitter.tool.items;
+    }
+    if (try tool_calling_mod.parse(allocator, tool_text, family)) |pr| {
         defer pr.deinit();
         if (pr.calls.len > 0) {
             for (pr.calls) |call| {
@@ -585,7 +601,9 @@ pub fn handleAnthropicMessages(
         }
     }
     if (blocks.items.len == 0) {
-        try blocks.append(allocator, .{ .text = all_text.items });
+        try blocks.append(allocator, .{ .text = text_out });
+    } else if (family == .inkling and text_out.len > 0) {
+        try blocks.insert(allocator, 0, .{ .text = text_out });
     }
 
     metrics_mod.global.addTokenCounts(@intCast(prompt_tokens.len), @intCast(req_state.token_count));

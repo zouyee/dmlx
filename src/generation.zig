@@ -15,6 +15,9 @@ const sampling_mod = @import("sampling.zig");
 const kvcache = @import("kvcache.zig");
 const shape_mod = @import("mlx").shape;
 const array_arena_mod = @import("mlx").array_arena;
+const eval_mod = @import("mlx").eval;
+const reduce_mod = @import("mlx").reduce;
+const sort_mod = @import("mlx").sort;
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -62,8 +65,11 @@ pub const ModelVTable = struct {
     /// Optional MTP (multi-token prediction) speculative-decoding capability.
     /// Null for models without a drafter head. See MtpOps.
     mtp: ?*const MtpOps = null,
-    /// Optional vision capability (Qwen3.8). Null for text-only models.
+    /// Optional vision capability. Null for text-only models.
     vision: ?*const VisionOps = null,
+    /// Optional model-owned per-sequence state for batched plain decode.
+    /// Null for models that use engine KV caches. See SequenceOps.
+    sequences: ?*const SequenceOps = null,
     /// Optional: text embedding from the last-layer hidden state
     /// (/v1/embeddings). Contract: `ids` are raw-text tokens (no chat
     /// template); the op runs a FRESH prefill (resets any recurrent/cache
@@ -75,6 +81,58 @@ pub const ModelVTable = struct {
     deinit: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator) void,
     config: ModelConfig,
     ptr: *anyopaque,
+};
+
+/// Opaque model-owned sequence state.
+pub const SequenceHandle = *anyopaque;
+/// Polled by long prefills between chunks; true stops the prefill with
+/// error.Cancelled.
+pub const CancelProbe = struct {
+    ctx: *anyopaque,
+    cancelled: *const fn (ctx: *anyopaque) bool,
+    pub fn check(self: CancelProbe) bool {
+        return self.cancelled(self.ctx);
+    }
+};
+
+/// Batched plain decode over model-owned sequence states. These operations
+/// never touch the state that `forward`, `mtp` and `vision` use.
+pub const SequenceOps = struct {
+    newSequence: *const fn (ctx: *anyopaque) anyerror!SequenceHandle,
+    freeSequence: *const fn (ctx: *anyopaque, seq: SequenceHandle) void,
+    /// Fresh prefill of `ids` into `seq`. Returns last logits [1,1,V].
+    prefill: *const fn (ctx: *anyopaque, seq: SequenceHandle, ids: []const u32) anyerror!Array,
+    /// One token per sequence. Returns logits [B,1,V] in `seqs` order.
+    decodeBatch: *const fn (ctx: *anyopaque, seqs: []const SequenceHandle, tokens: []const u32) anyerror!Array,
+    /// Limits for reusing prompt-prefix state across sequences; zero disables.
+    configurePrefix: ?*const fn (ctx: *anyopaque, max_entries: usize, max_bytes: usize) void = null,
+    /// Drop all retained prompt-prefix state.
+    releasePrefix: ?*const fn (ctx: *anyopaque) void = null,
+    /// Set or clear the probe that `prefill` polls between chunks.
+    setCancelProbe: ?*const fn (ctx: *anyopaque, probe: ?CancelProbe) void = null,
+    /// Resumable prefill of `ids` into `seq`: feeds at most `budget` more
+    /// tokens. The first call on a fresh sequence may restore a stored
+    /// prefix, which does not count against the budget. Call again with the
+    /// same `ids` until `logits` is set.
+    prefillChunk: ?*const fn (ctx: *anyopaque, seq: SequenceHandle, ids: []const u32, budget: usize) anyerror!PrefillProgress = null,
+    /// Prefill several sequences in one forward: every row feeds the same
+    /// number of its next prompt tokens, at most `budget` in total. `out[i]`
+    /// reports row i like `prefillChunk`. Returns false, feeding nothing,
+    /// when the rows cannot share a forward; use `prefillChunk` then.
+    prefillChunkRows: ?*const fn (ctx: *anyopaque, seqs: []const SequenceHandle, ids: []const []const u32, budget: usize, out: []PrefillProgress) anyerror!bool = null,
+    /// Move the serial MTP target state into a new sequence. `fed` lists the
+    /// tokens that state holds (prompt plus every emitted token but the last).
+    adoptSerial: ?*const fn (ctx: *anyopaque, fed: []const u32) anyerror!SequenceHandle = null,
+};
+
+/// Result of one `SequenceOps.prefillChunk` call.
+pub const PrefillProgress = struct {
+    /// Prompt tokens now held by the sequence, restored ones included.
+    fed: usize,
+    /// Tokens computed by this call (restored ones excluded).
+    computed: usize,
+    /// Last-position logits [1,1,V] once the whole prompt is in.
+    logits: ?Array,
 };
 
 // ============================================================
@@ -101,7 +159,7 @@ pub const MtpGreedyDraftOut = struct {
 };
 
 // ============================================================
-// Vision input plumbing (Qwen3.8; tower+preprocess live behind the vtable)
+// Vision input plumbing (tower+preprocess live behind the vtable)
 // ============================================================
 
 /// One image supplied by a caller: a filesystem path (CLI) or encoded image
@@ -111,12 +169,21 @@ pub const VisionImage = union(enum) {
     bytes: []const u8,
 };
 
+pub const VisionBlockFormat = enum { qwen38, inkling2 };
+
+pub const VisionImageInfo = struct {
+    block: [3]i32,
+    n_pads: usize,
+};
+
 /// Tower output for ONE image: merge-divided features plus the prompt
 /// bookkeeping the caller needs to place the image-pad tokens.
 pub const VisionImageOut = struct {
     features: Array, // [n_pads, hidden] bf16 (owned by the caller)
     block: [3]i32, // (grid_t, grid_h/merge, grid_w/merge)
     n_pads: usize,
+    /// Hash of the encoded image; 0 when the adapter does not set it.
+    identity: u64 = 0,
 };
 
 /// Full per-request vision payload: per-image features concatenated in
@@ -125,6 +192,8 @@ pub const VisionImageOut = struct {
 pub const VisionData = struct {
     features: Array, // [total_pads, hidden] bf16
     blocks: [][3]i32,
+    /// Hash of the per-image identities in prompt order; 0 if any is unset.
+    identity: u64 = 0,
 
     pub fn deinit(self: *VisionData, allocator: std.mem.Allocator) void {
         self.features.deinit();
@@ -133,18 +202,21 @@ pub const VisionData = struct {
 };
 
 /// Vision capability: image preprocessing + tower forward are one op (the
-/// adapter lazily loads the tower weights), the prefill splices features in
-/// at the image-pad positions and runs MRoPE. Null for text-only models.
+/// adapter lazily loads the tower weights), and prefill splices features at
+/// the model's image-pad positions using its native position handling.
 pub const VisionOps = struct {
     /// Token id of the image-pad placeholder (Qwen3.8: 248056 <|image_pad|>).
     /// Required: set from the model config by the implementing adapter.
     image_token_id: u32,
+    block_format: VisionBlockFormat = .qwen38,
+    /// Preprocess one image without running the tower, for prompt token counting.
+    inspectImage: *const fn (ctx: *anyopaque, image: VisionImage) anyerror!VisionImageInfo,
     /// Preprocess one image and run the ViT tower → features + block + pad
     /// count (owned by the caller).
     processImage: *const fn (ctx: *anyopaque, image: VisionImage) anyerror!VisionImageOut,
     /// Vision prefill: ids carry the image-pad tokens; features/blocks are
-    /// the concatenated tower outputs in pad order. Resets backbone state
-    /// and installs the MRoPE rope_delta for subsequent decode steps.
+    /// the concatenated tower outputs in pad order. Resets backbone state and
+    /// installs any model-specific position state needed for subsequent decode.
     /// Returns last-position logits [1, 1, vocab] (owned).
     prefill: *const fn (ctx: *anyopaque, ids: []const u32, vision: VisionData) anyerror!Array,
 };
@@ -181,9 +253,11 @@ pub const MtpOps = struct {
     /// Prefill the prompt (resets backbone + drafter state) → last-position
     /// logits + hidden.
     prefill: *const fn (ctx: *anyopaque, ids: []const u32) anyerror!MtpStepOut,
-    /// Optional vision variant of prefill: backbone MRoPE prefill + drafter
-    /// priming, with the drafter's rope offset shifted by the backbone's
-    /// rope_delta. Null → MTP cannot serve vision prompts.
+    /// Set or clear the probe that `prefill` polls between chunks.
+    setCancelProbe: ?*const fn (ctx: *anyopaque, probe: ?CancelProbe) void = null,
+    /// Optional vision variant of prefill: backbone vision prefill + drafter
+    /// priming, including any model-specific position-state adjustment.
+    /// Null → MTP cannot serve vision prompts.
     prefillVision: ?*const fn (ctx: *anyopaque, ids: []const u32, vision: VisionData) anyerror!MtpStepOut = null,
     /// One drafter step: (hidden, token) → draft logits + chained hidden.
     draft: *const fn (ctx: *anyopaque, hidden: Array, token: u32) anyerror!MtpStepOut,
@@ -243,8 +317,29 @@ pub const MtpOps = struct {
     rollback: *const fn (ctx: *anyopaque, handle: MtpVerifyHandle) void,
     /// Free the verify handle (call after commit/rollback).
     freeVerify: *const fn (ctx: *anyopaque, handle: MtpVerifyHandle) void,
+    /// Maximum number of drafts the model/adapter supports and exposes to the
+    /// engine; the engine clamps the requested depth to this cap (0 = unset,
+    /// no cap). `enable`'s num_drafts argument is the requested value.
     num_drafts: usize,
 };
+
+/// Draft depth the engine may actually use: the CLI request clamped to the
+/// model-declared cap (`model_cap == 0` means the adapter sets no cap, e.g.
+/// Qwen mirrors the request value in `enable`), always at least 1.
+pub fn effectiveMtpDepth(requested: usize, model_cap: usize) usize {
+    const cap = if (model_cap == 0) requested else model_cap;
+    return @max(@min(requested, cap), 1);
+}
+
+test "effectiveMtpDepth clamps the request to the model cap" {
+    try std.testing.expectEqual(@as(usize, 1), effectiveMtpDepth(1, 7));
+    try std.testing.expectEqual(@as(usize, 4), effectiveMtpDepth(4, 7));
+    try std.testing.expectEqual(@as(usize, 7), effectiveMtpDepth(7, 7));
+    try std.testing.expectEqual(@as(usize, 1), effectiveMtpDepth(2, 1));
+    try std.testing.expectEqual(@as(usize, 5), effectiveMtpDepth(5, 0));
+    try std.testing.expectEqual(@as(usize, 1), effectiveMtpDepth(0, 0));
+    try std.testing.expectEqual(@as(usize, 1), effectiveMtpDepth(0, 3));
+}
 
 // ============================================================
 // GenerateConfig
@@ -305,35 +400,106 @@ pub fn generateBatchStep(
 
     // Forward pass: [batch, seq_len] → [batch, seq_len, vocab_size]
     const logits = try arena.track(try model.forward(model.ptr, tokens, null, caches));
+    return sampleBatchLogits(logits, samplers, ctx);
+}
+
+/// Sample one token per row from the last position of logits [B, L, vocab].
+pub fn sampleBatchLogits(
+    logits: Array,
+    samplers: []*SamplerConfig,
+    ctx: EagerContext,
+) ![]sampling_mod.SampleResult {
+    var arena = ScopedArrayArena.init(ctx.allocator);
+    defer arena.deinit();
 
     const logits_shape = logits.shape();
     const batch = @as(usize, @intCast(logits_shape[0]));
     const seq_len = @as(usize, @intCast(logits_shape[1]));
     const vocab_size = @as(usize, @intCast(logits_shape[2]));
+    std.debug.assert(samplers.len == batch);
 
-    var results = try ctx.allocator.alloc(sampling_mod.SampleResult, batch);
+    const results = try ctx.allocator.alloc(sampling_mod.SampleResult, batch);
+    errdefer ctx.allocator.free(results);
+    const rows = try ctx.allocator.alloc(?Array, batch);
+    defer ctx.allocator.free(rows);
+    @memset(rows, null);
 
-    for (0..batch) |b| {
-        // Extract last token logits for this batch: [1, 1, vocab]
-        const last_logits = try arena.track(try ops.slice(
-            ctx,
-            logits,
-            &[_]i32{ @intCast(b), @intCast(seq_len - 1), 0 },
-            &[_]i32{ @intCast(b + 1), @intCast(seq_len), @intCast(vocab_size) },
-            &[_]i32{ 1, 1, 1 },
-        ));
+    // Last position of every row: [B, V].
+    const last_pos = if (seq_len == 1) logits else try arena.track(try ops.slice(
+        ctx,
+        logits,
+        &[_]i32{ 0, @intCast(seq_len - 1), 0 },
+        &[_]i32{ @intCast(batch), @intCast(seq_len), @intCast(vocab_size) },
+        &[_]i32{ 1, 1, 1 },
+    ));
+    const last = try arena.track(try ops.reshape(ctx, last_pos, &[_]i32{ @intCast(batch), @intCast(vocab_size) }));
 
-        // Squeeze batch and seq dims: [1, 1, vocab] → [vocab]
-        const squeezed = try arena.track(try shape_mod.squeezeAxes(ctx, last_logits, &[_]i32{ 0, 1 }));
+    var pending = std.ArrayList(Array).empty;
+    defer pending.deinit(ctx.allocator);
 
-        // Cast to float32 for CPU sampling
-        const logits_f32 = try arena.track(try ops.astype(ctx, squeezed, .float32));
+    // Plain greedy rows take a GPU argmax; only the ids come back.
+    var any_greedy = false;
+    var max_k: usize = 0;
+    for (samplers, rows, 0..) |sampler, *row, b| {
+        if (sampler.isPlainGreedy()) {
+            any_greedy = true;
+        } else if (sampler.truncationK(vocab_size)) |k| {
+            max_k = @max(max_k, k);
+        } else {
+            const one = try arena.track(try ops.slice(
+                ctx,
+                last,
+                &[_]i32{ @intCast(b), 0 },
+                &[_]i32{ @intCast(b + 1), @intCast(vocab_size) },
+                &[_]i32{ 1, 1 },
+            ));
+            const flat = try arena.track(try ops.reshape(ctx, one, &[_]i32{@intCast(vocab_size)}));
+            row.* = try arena.track(try ops.astype(ctx, flat, .float32));
+            try pending.append(ctx.allocator, row.*.?);
+        }
+    }
+    const greedy_ids: ?Array = if (any_greedy) try arena.track(try ops.astype(ctx, try arena.track(try reduce_mod.argmaxAxis(ctx, last, 1, false)), .uint32)) else null;
+    if (greedy_ids) |a| try pending.append(ctx.allocator, a);
 
-        // Sample
-        results[b] = try samplers[b].sample(logits_f32, ctx.allocator);
+    // Truncated sampled rows read only their top-k candidates.
+    var cand_ids: ?Array = null;
+    var cand_vals: ?Array = null;
+    if (max_k > 0) {
+        const negative = try arena.track(try ops.negative(ctx, last));
+        const partition = try arena.track(try sort_mod.argpartitionAxis(ctx, negative, @intCast(max_k - 1), -1));
+        const top = try arena.track(try ops.slice(ctx, partition, &[_]i32{ 0, 0 }, &[_]i32{ @intCast(batch), @intCast(max_k) }, &[_]i32{ 1, 1 }));
+        // Host reads below index the buffers densely.
+        cand_ids = try arena.track(try rowContiguous(ctx, try arena.track(try ops.astype(ctx, top, .uint32))));
+        cand_vals = try arena.track(try rowContiguous(ctx, try arena.track(try ops.astype(ctx, try arena.track(try shape_mod.takeAlongAxis(ctx, last, top, -1)), .float32))));
+        try pending.append(ctx.allocator, cand_ids.?);
+        try pending.append(ctx.allocator, cand_vals.?);
+    }
+
+    // One GPU submission for all rows.
+    try eval_mod.asyncEval(ctx.allocator, pending.items);
+    for (pending.items) |a| try a.eval();
+    const greedy_data: []const u32 = if (greedy_ids) |a| try a.dataSlice(u32) else &.{};
+    const ids_data: []const u32 = if (cand_ids) |a| try a.dataSlice(u32) else &.{};
+    const vals_data: []const f32 = if (cand_vals) |a| try a.dataSlice(f32) else &.{};
+    for (samplers, rows, results, 0..) |sampler, row, *result, b| {
+        if (row) |r| {
+            result.* = try sampler.sample(r, ctx.allocator);
+        } else if (sampler.isPlainGreedy()) {
+            result.* = .{ .token = greedy_data[b], .logprob = 0.0 };
+        } else {
+            const span = ids_data[b * max_k .. (b + 1) * max_k];
+            result.* = try sampler.sampleCandidates(span, vals_data[b * max_k .. (b + 1) * max_k], ctx.allocator);
+        }
     }
 
     return results;
+}
+
+fn rowContiguous(ctx: EagerContext, a: Array) !Array {
+    var res = c.c.mlx_array_new();
+    errdefer _ = c.c.mlx_array_free(res);
+    try c.check(c.c.mlx_contiguous(&res, a.inner, false, ctx.stream.inner));
+    return Array.fromHandle(res);
 }
 
 pub fn generateStep(
@@ -470,8 +636,8 @@ pub fn streamGenerateCtx(
     return streamGenerateCtxImpl(model, prompt_tokens, config, caches, ctx, null, ctx_ptr, callback);
 }
 
-/// Vision variant of streamGenerateCtx: the prefill runs through the
-/// model's VisionOps (MRoPE + feature splice); decode steps are unchanged.
+/// Vision variant of streamGenerateCtx: prefill uses the model's native
+/// VisionOps and feature splice; decode steps are unchanged.
 pub fn streamGenerateCtxVision(
     model: ModelVTable,
     prompt_tokens: []const u32,
@@ -1103,4 +1269,35 @@ test "generate: cancel flag set mid-run truncates the token sequence" {
     const truncated = try generate(model, &[_]u32{1}, config, &caches, ctx);
     defer allocator.free(truncated);
     try std.testing.expectEqual(@as(usize, 1), truncated.len);
+}
+
+test "sampleBatchLogits: GPU argmax and top-k candidates draw as the CPU sampler" {
+    const allocator = std.testing.allocator;
+    const ctx = EagerContext.init(allocator);
+    const V = 300;
+    // Distinct logits within a row, so no top-k boundary ties.
+    var data: [3 * V]f32 = undefined;
+    for (&data, 0..) |*d, i| d.* = @as(f32, @floatFromInt((i * 7919 + (i / V) * 31) % 2003)) / 100.0;
+    const logits = try Array.fromData(allocator, f32, &data, &[_]i32{ 3, 1, V });
+    defer logits.deinit();
+    var greedy = SamplerConfig.init(1);
+    greedy.temperature = 0;
+    var topk = SamplerConfig.init(5);
+    topk.temperature = 0.8;
+    topk.top_k = 20;
+    topk.top_p = 0.9;
+    var full = SamplerConfig.init(9);
+    full.temperature = 0.7;
+    full.top_k = V;
+    var samplers = [_]*SamplerConfig{ &greedy, &topk, &full };
+    var ref = [_]SamplerConfig{ greedy, topk, full };
+    for (0..20) |_| {
+        const results = try sampleBatchLogits(logits, &samplers, ctx);
+        defer allocator.free(results);
+        for (&ref, results, 0..) |*r, got, b| {
+            const row = try Array.fromData(allocator, f32, data[b * V .. (b + 1) * V], &[_]i32{V});
+            defer row.deinit();
+            try std.testing.expectEqual((try r.sample(row, allocator)).token, got.token);
+        }
+    }
 }

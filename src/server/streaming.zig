@@ -12,6 +12,7 @@ const openai_mod = @import("openai.zig");
 const tool_calling_mod = @import("../tool_calling.zig");
 const metrics_mod = @import("metrics.zig");
 const sse_mod = @import("sse.zig");
+const inkling_output = @import("inkling_output.zig");
 const ChatCompletionRequest = openai_mod.ChatCompletionRequest;
 const SSEWriter = sse_mod.SSEWriter;
 const writeSSEHeaders = sse_mod.writeSSEHeaders;
@@ -57,15 +58,9 @@ pub fn handleStreamingCompletion(
     openai_mod.resolveToolChoice(&req) catch unreachable;
     var tool_system: ?[]u8 = null;
     defer if (tool_system) |ts| allocator.free(ts);
-    tool_system = try openai_mod.buildToolSystem(allocator, req);
+    tool_system = try openai_mod.buildToolSystem(allocator, state, req);
     var prepared = openai_mod.preparePrompt(allocator, state, req, tool_system) catch |err| {
-        const msg: []const u8 = switch (err) {
-            error.VisionNotSupported => "vision input is not supported by the loaded model",
-            error.ImageTooLarge => "decoded image exceeds the 20MB limit",
-            error.BadImageUrl => "unsupported image_url",
-            error.InvalidContent => "invalid message content",
-            else => "prompt preparation failed",
-        };
+        const msg = openai_mod.promptPreparationErrorMessage(err) orelse "prompt preparation failed";
         const chunk = try std.fmt.allocPrint(allocator,
             \\{{"error":{{"message":"{s}","type":"invalid_request_error"}}}}
         , .{msg});
@@ -85,7 +80,9 @@ pub fn handleStreamingCompletion(
     const include_usage = req.stream_options != null and (req.stream_options.?.include_usage orelse false);
     const temperature = req.temperature orelse server_config.temperature;
     const seed = req.seed orelse @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toMilliseconds()));
-
+    // Freed after the engine releases the request (declared before its defer).
+    const guided_schema = try openai_mod.guidedSchemaText(allocator, req);
+    defer if (guided_schema) |text| allocator.free(text);
     const request_config = engine.RequestConfig{
         .prompt_tokens = prompt_tokens,
         .max_tokens = max_tokens,
@@ -97,6 +94,8 @@ pub fn handleStreamingCompletion(
         .stop_tokens = state.stop_tokens,
         .streaming = true,
         .model_name = req.model,
+        .guided_json_schema = guided_schema,
+        .guided_frame = openai_mod.guidedFrame(state),
         .vision = prepared.vision,
     };
 
@@ -125,8 +124,10 @@ pub fn handleStreamingCompletion(
     // the defer guarantees that on every exit path (including a write error
     // from an aborted client connection). Without it the fiber can wake up
     // after the frame is gone and write through dangling pointers.
+    var watch_future = try io.concurrent(watchDisconnect, .{ io, connection, req_state });
+    defer watch_future.cancel(io);
     var stop_keepalive = std.atomic.Value(bool).init(false);
-    var ka_future = io.async(keepAliveLoop, .{ io, &sse, &stop_keepalive });
+    var ka_future = try io.concurrent(keepAliveLoop, .{ io, &sse, &stop_keepalive });
     var ka_running = true;
     defer {
         if (ka_running) {
@@ -142,12 +143,12 @@ pub fn handleStreamingCompletion(
     // harnesses (always tool-enabled) looked frozen until the reply
     // finished. Families without a reliable open marker keep the old
     // full-buffer behavior.
-    const tool_family = tool_calling_mod.detectFamily(req.model);
+    const tool_family = openai_mod.toolFamily(state, req.model);
     const tool_marker: ?[]const u8 = if (tool_system != null) switch (tool_family) {
         .qwen => "<tool_call>",
         .llama => "<|python_tag|>",
         .deepseek => "<|tool|>",
-        .unknown => null,
+        .inkling, .unknown => null,
     } else null;
     const buffer_for_tools = tool_system != null;
     const ToolMode = enum { deciding, streaming, buffering };
@@ -169,6 +170,12 @@ pub fn handleStreamingCompletion(
     var think_tail = std.ArrayList(u8).empty;
     defer think_tail.deinit(allocator);
 
+    // Inkling: structural markers delimit thinking, text and tool blocks,
+    // so reasoning and content stream live in every mode and only the
+    // invoke blocks are held for tool_calls.
+    var inkling: ?inkling_output.Splitter = if (tool_family == .inkling) inkling_output.Splitter.init(allocator) else null;
+    defer if (inkling) |*sp| sp.deinit();
+
     while (true) {
         const event = req_state.completion.waitForToken(io) catch {
             // Fiber cancelled mid-stream: the engine may still be
@@ -181,6 +188,19 @@ pub fn handleStreamingCompletion(
         if (event) |e| {
             defer if (e.token_text.len > 0) allocator.free(e.token_text);
             var text: []const u8 = e.token_text;
+            if (inkling) |*sp| {
+                if (ka_running) {
+                    stop_keepalive.store(true, .release);
+                    ka_future.cancel(io);
+                    ka_running = false;
+                }
+                streamInklingEvent(allocator, &sse, sp, e, completion_id, created, req.model, tool_system != null, include_usage, prompt_tokens.len, if (e.is_final) req_state.finalTokenCount(io) else 0) catch {
+                    abortStream(io, req_state, allocator);
+                    return;
+                };
+                if (e.is_final) break;
+                continue;
+            }
             if (in_reasoning) {
                 try think_tail.appendSlice(allocator, text);
                 if (std.mem.indexOf(u8, think_tail.items, think_close)) |p| {
@@ -336,7 +356,7 @@ pub fn handleStreamingCompletion(
                             abortStream(io, req_state, allocator);
                             return;
                         };
-                        if (include_usage) sendUsageChunk(&sse, allocator, completion_id, created, req.model, prompt_tokens.len, req_state.token_count) catch {
+                        if (include_usage) sendUsageChunk(&sse, allocator, completion_id, created, req.model, prompt_tokens.len, req_state.finalTokenCount(io)) catch {
                             abortStream(io, req_state, allocator);
                             return;
                         };
@@ -378,7 +398,7 @@ pub fn handleStreamingCompletion(
                         return;
                     };
                 }
-                if (include_usage) sendUsageChunk(&sse, allocator, completion_id, created, req.model, prompt_tokens.len, req_state.token_count) catch {
+                if (include_usage) sendUsageChunk(&sse, allocator, completion_id, created, req.model, prompt_tokens.len, req_state.finalTokenCount(io)) catch {
                     abortStream(io, req_state, allocator);
                     return;
                 };
@@ -426,7 +446,7 @@ pub fn handleStreamingCompletion(
             };
 
             if (e.is_final) {
-                if (include_usage) sendUsageChunk(&sse, allocator, completion_id, created, req.model, prompt_tokens.len, req_state.token_count) catch {
+                if (include_usage) sendUsageChunk(&sse, allocator, completion_id, created, req.model, prompt_tokens.len, req_state.finalTokenCount(io)) catch {
                     abortStream(io, req_state, allocator);
                     return;
                 };
@@ -466,6 +486,55 @@ fn sendContentChunk(
     const chunk = try formatSSEChunk(allocator, completion_id, created, model, text, finish);
     defer allocator.free(chunk);
     try sse.sendEvent(chunk);
+}
+
+/// Feed one engine event through the Inkling splitter and send the new
+/// reasoning/content deltas; on the final event also send tool_calls (or the
+/// unparsed invoke text), the finish chunk, usage and [DONE].
+fn streamInklingEvent(
+    allocator: std.mem.Allocator,
+    sse: *sse_mod.SSEWriter,
+    sp: *inkling_output.Splitter,
+    e: engine.TokenEvent,
+    completion_id: u64,
+    created: u64,
+    model: []const u8,
+    tool_mode: bool,
+    include_usage: bool,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+) !void {
+    const r0 = sp.reasoning.items.len;
+    const c0 = sp.content.items.len;
+    try sp.feed(e.token_text);
+    if (e.is_final) try sp.finish();
+    if (sp.reasoning.items.len > r0) try sendReasoningChunk(sse, allocator, completion_id, created, model, sp.reasoning.items[r0..]);
+    if (sp.content.items.len > c0) try sendContentChunk(sse, allocator, completion_id, created, model, sp.content.items[c0..], null);
+    if (!e.is_final) return;
+    const finish: []const u8 = if (e.finish_reason) |fr| switch (fr) {
+        .stop, .error_ => "stop",
+        .length => "length",
+    } else "stop";
+    var sent_calls = false;
+    if (tool_mode and sp.tool.items.len > 0) {
+        if (try tool_calling_mod.parse(allocator, sp.tool.items, .inkling)) |pr| {
+            defer pr.deinit();
+            const calls_json = try openai_mod.formatToolCallsDeltaJson(allocator, pr.calls);
+            defer allocator.free(calls_json);
+            const chunk = try std.fmt.allocPrint(allocator,
+                \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","choices":[{{"index":0,"delta":{{"tool_calls":{s}}},"finish_reason":"tool_calls"}}]}}
+            , .{ completion_id, created, model, calls_json });
+            defer allocator.free(chunk);
+            try sse.sendEvent(chunk);
+            sent_calls = true;
+        }
+    }
+    if (!sent_calls) {
+        if (sp.tool.items.len > 0) try sendContentChunk(sse, allocator, completion_id, created, model, sp.tool.items, null);
+        try sendContentChunk(sse, allocator, completion_id, created, model, "", finish);
+    }
+    if (include_usage) try sendUsageChunk(sse, allocator, completion_id, created, model, prompt_tokens, completion_tokens);
+    try sse.sendEvent("[DONE]");
 }
 
 /// Format + send one SSE reasoning chunk (frees its own buffer).
@@ -514,6 +583,26 @@ pub fn abortStream(io: std.Io, req_state: *engine.RequestState, allocator: std.m
     }
 }
 
+/// Whether the peer of `fd` has closed the connection. Never blocks.
+pub fn peerClosed(fd: std.posix.fd_t) bool {
+    var pfd = [_]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
+    if (std.c.poll(&pfd, 1, 0) <= 0) return false;
+    if (pfd[0].revents & (std.c.POLL.HUP | std.c.POLL.ERR | std.c.POLL.NVAL) != 0) return true;
+    var byte: [1]u8 = undefined;
+    return std.c.recv(fd, &byte, 1, std.c.MSG.PEEK | std.c.MSG.DONTWAIT) == 0;
+}
+/// Fiber: cancel `req_state` once the client closes `connection`, so the
+/// engine can stop a long prefill. The owner cancels the fiber before
+/// `req_state` is freed; `sleep` is the cancellation point.
+pub fn watchDisconnect(io: std.Io, connection: std.Io.net.Stream, req_state: *engine.RequestState) void {
+    while (true) {
+        io.sleep(.fromMilliseconds(200), .awake) catch return;
+        if (peerClosed(connection.socket.handle)) {
+            req_state.requestCancel();
+            return;
+        }
+    }
+}
 /// SSE keep-alive fiber: sends a comment every 5s until `stop` is set
 /// (first token generated, or the handler is tearing down). The owner
 /// cancels the fiber before its stack frame exits; `sleep` is the
@@ -530,3 +619,16 @@ fn keepAliveLoop(io_arg: std.Io, sse_arg: *SSEWriter, stop: *std.atomic.Value(bo
 // ------------------------------------------------------------------
 // Anthropic Messages API handler
 // ------------------------------------------------------------------
+
+test "peerClosed reports a closed peer and not an open one" {
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[0]);
+    try std.testing.expect(!peerClosed(fds[0]));
+    try std.testing.expectEqual(@as(isize, 1), std.c.write(fds[1], "x", 1));
+    try std.testing.expect(!peerClosed(fds[0]));
+    var byte: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(isize, 1), std.c.read(fds[0], &byte, 1));
+    _ = std.c.close(fds[1]);
+    try std.testing.expect(peerClosed(fds[0]));
+}

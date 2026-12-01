@@ -258,6 +258,7 @@ pub const Pattern = enum {
     cjk_kana,
     deepseek_word,
     qwen_word,
+    o200k_word,
 };
 
 const MatchResult = struct { start: usize, end: usize };
@@ -311,6 +312,9 @@ fn matchPattern(pat: Pattern, text: []const u8) MatchResult {
         },
         .qwen_word => {
             return matchQwenWord(text);
+        },
+        .o200k_word => {
+            return matchO200kWord(text);
         },
     }
 
@@ -435,6 +439,124 @@ fn qwenMatchAt(text: []const u8, i: usize) ?usize {
         if (last_start > i) return last_start;
         return end; // alt 7: \s+ plain (single ws char, or lookahead ok path)
     }
+    return null;
+}
+
+/// Case class for the o200k letter alternatives. Lu/Ll use simple tables
+/// for Latin, Greek and Cyrillic; other letters count as Lo (in both sets).
+const CaseClass = enum { upper, lower, other };
+
+fn letterCase(cp: u21) CaseClass {
+    if (cp >= 'A' and cp <= 'Z') return .upper;
+    if (cp >= 'a' and cp <= 'z') return .lower;
+    if (cp >= 0xC0 and cp <= 0xDE) return .upper;
+    if (cp >= 0xDF and cp <= 0xFF) return .lower;
+    if ((cp >= 0x100 and cp <= 0x137) or (cp >= 0x14A and cp <= 0x177) or (cp >= 0x1E00 and cp <= 0x1EFF))
+        return if (cp % 2 == 0) .upper else .lower;
+    if ((cp >= 0x139 and cp <= 0x148) or (cp >= 0x179 and cp <= 0x17E))
+        return if (cp % 2 == 1) .upper else .lower;
+    if (cp == 0x178 or cp == 0x386 or (cp >= 0x388 and cp <= 0x38F) or (cp >= 0x391 and cp <= 0x3AB)) return .upper;
+    if (cp >= 0x3AC and cp <= 0x3CE) return .lower;
+    if (cp >= 0x400 and cp <= 0x42F) return .upper;
+    if (cp >= 0x430 and cp <= 0x45F) return .lower;
+    if (cp >= 0x460 and cp <= 0x4FF) return if (cp % 2 == 0) .upper else .lower;
+    return .other;
+}
+
+/// o200k-style Split pattern (Inkling 2 tokenizer.json):
+///   [^\r\n\p{L}\p{N}]?[Lu Lt Lm Lo M]*[Ll Lm Lo M]+(?i:'s|...)?
+///   |[^\r\n\p{L}\p{N}]?[Lu Lt Lm Lo M]+[Ll Lm Lo M]*(?i:'s|...)?
+///   |\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+/// Both letter alternatives end at the same offset (upper-class run, then
+/// lower-class run), so they are matched as one.
+fn matchO200kWord(text: []const u8) MatchResult {
+    var pos: usize = 0;
+    while (pos < text.len) {
+        if (o200kMatchAt(text, pos)) |end| return .{ .start = pos, .end = end };
+        const res = decodeCp(text[pos..]) catch {
+            pos += 1;
+            continue;
+        };
+        pos += res.len;
+    }
+    return .{ .start = 0, .end = 0 };
+}
+
+fn isO200kLetter(cp: u21) bool {
+    return isLetterCp(cp) or isMarkCp(cp);
+}
+
+/// End of the letter body at `s`: run of non-lower letters, then run of
+/// non-upper letters, then an optional contraction. Null when empty.
+fn o200kLetters(text: []const u8, s: usize) ?usize {
+    var end = s;
+    while (end < text.len) {
+        const r = decodeCp(text[end..]) catch break;
+        if (!isO200kLetter(r.cp) or letterCase(r.cp) == .lower) break;
+        end += r.len;
+    }
+    while (end < text.len) {
+        const r = decodeCp(text[end..]) catch break;
+        if (!isO200kLetter(r.cp) or letterCase(r.cp) == .upper) break;
+        end += r.len;
+    }
+    if (end == s) return null;
+    if (end < text.len and text[end] == '\'') {
+        inline for (.{ "'re", "'ve", "'ll", "'s", "'t", "'m", "'d" }) |tail| {
+            if (end + tail.len <= text.len and std.ascii.eqlIgnoreCase(text[end .. end + tail.len], tail)) return end + tail.len;
+        }
+    }
+    return end;
+}
+
+fn o200kMatchAt(text: []const u8, i: usize) ?usize {
+    const cp0 = decodeCp(text[i..]) catch return null;
+    const is_l = isO200kLetter(cp0.cp);
+    const is_n = isNumberCp(cp0.cp);
+    const is_nl = cp0.cp == '\r' or cp0.cp == '\n';
+
+    // 1-2. optional prefix + letter body
+    if (!is_l and !is_n and !is_nl) {
+        if (o200kLetters(text, i + cp0.len)) |end| return end;
+    }
+    if (is_l) return o200kLetters(text, i);
+
+    // 3. \p{N}{1,3}
+    if (is_n) {
+        var end = i + cp0.len;
+        var count: usize = 1;
+        while (count < 3 and end < text.len) {
+            const r = decodeCp(text[end..]) catch break;
+            if (!isNumberCp(r.cp)) break;
+            end += r.len;
+            count += 1;
+        }
+        return end;
+    }
+
+    // 4. " "?[^\s\p{L}\p{N}]+[\r\n/]*
+    {
+        var j = i;
+        if (text[i] == ' ' and i + 1 < text.len) {
+            const nxt = decodeCp(text[i + 1 ..]) catch return null;
+            if (!isWhitespaceCp(nxt.cp) and !isO200kLetter(nxt.cp) and !isNumberCp(nxt.cp)) j = i + 1;
+        }
+        var end = j;
+        var count: usize = 0;
+        while (end < text.len) {
+            const r = decodeCp(text[end..]) catch break;
+            if (isWhitespaceCp(r.cp) or isO200kLetter(r.cp) or isNumberCp(r.cp)) break;
+            end += r.len;
+            count += 1;
+        }
+        if (count > 0) {
+            while (end < text.len and (text[end] == '\r' or text[end] == '\n' or text[end] == '/')) end += 1;
+            return end;
+        }
+    }
+
+    // 5-7. whitespace alternatives (same as the Qwen pattern)
+    if (isWhitespaceCp(cp0.cp)) return qwenMatchAt(text, i);
     return null;
 }
 
@@ -1041,3 +1163,19 @@ pub const AddedToken = struct {
         allocator.free(self.content);
     }
 };
+
+test "o200k_word: digit groups of three, case splits and trailing slash" {
+    const cases = [_]struct { text: []const u8, first: []const u8 }{
+        .{ .text = "0012345678", .first = "001" },
+        .{ .text = "camelCase", .first = "camel" },
+        .{ .text = "HTTPServer x", .first = "HTTPServer" },
+        .{ .text = "ABC def", .first = "ABC" },
+        .{ .text = " don't", .first = " don't" },
+        .{ .text = "\":18", .first = "\":" },
+        .{ .text = " //\nx", .first = " //\n" },
+    };
+    for (cases) |c| {
+        const m = matchPattern(.o200k_word, c.text);
+        try std.testing.expectEqualStrings(c.first, c.text[m.start..m.end]);
+    }
+}

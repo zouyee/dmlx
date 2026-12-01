@@ -45,6 +45,7 @@ const ChatCommand = struct {
     smelt_cache_mb: usize = 0, // Expert cache in MB (0=Trust OS, no custom cache — recommended)
     mlock_backbone: bool = false, // Lock backbone weights in RAM (prevents OS eviction, reduces cold-start latency)
     prefix_cache_entries: usize = 16, // Number of prefix cache entries (0 = disabled)
+    prefix_cache_mb: usize = 4096, // Prefix state snapshot budget in MiB (0 = disabled)
     expert_packed_dir: ?[]const u8 = null, // Path to packed_experts/ for Flash-MoE parallel pread
     expert_parallel: usize = 6, // Number of parallel pread threads (Flash-MoE mode)
     metal_moe: bool = false, // Use Metal MoE kernels instead of MLX switch_mlp
@@ -53,7 +54,7 @@ const ChatCommand = struct {
     dspark_dir: ?[]const u8 = null, // DSpark Markov Head weights dir (speculative decoding)
     distributed: bool = false,
     raw: bool = false, // Skip chat template, use raw prompt completion
-    images: [][]const u8 = &.{}, // --image <path> (repeatable): vision prompts (Qwen3.8)
+    images: [][]const u8 = &.{}, // --image <path> (repeatable): vision prompts
 };
 
 const ServerCommand = struct {
@@ -72,6 +73,7 @@ const ServerCommand = struct {
     kv_bits: u8 = 4,
     kv_strategy: root.server.KvStrategy = .paged_quantized,
     kv_quant: root.server.KvQuant = .simple,
+    inkling_kv_bits: u8 = 0, // Inkling global-visit KV: 8 = 8-bit affine, 0 = BF16
     kv_tier: root.server.KvTier = .ram,
     kv_cold_dir: ?[]const u8 = null,
     prompt_cache_file: ?[]const u8 = null,
@@ -83,6 +85,8 @@ const ServerCommand = struct {
     smelt_cache_mb: usize = 0, // Expert cache in MB (0=Trust OS, no custom cache — recommended)
     mlock_backbone: bool = false, // Lock backbone weights in RAM (prevents OS eviction, reduces cold-start latency)
     prefix_cache_entries: usize = 16, // Number of prefix cache entries (0 = disabled)
+    prefix_cache_mb: usize = 4096, // Prefix state snapshot budget in MiB (0 = disabled)
+    mlx_cache_limit_mb: ?usize = null, // MLX buffer cache limit in MiB
     expert_packed_dir: ?[]const u8 = null, // Path to packed_experts/ for Flash-MoE parallel pread
     expert_parallel: usize = 6, // Number of parallel pread threads (Flash-MoE mode)
     metal_moe: bool = false, // Use Metal MoE kernels instead of MLX switch_mlp
@@ -221,6 +225,7 @@ pub fn main(init: std.process.Init) !void {
             .kv_bits = cmd.kv_bits,
             .kv_strategy = cmd.kv_strategy,
             .kv_quant = cmd.kv_quant,
+            .inkling_kv_bits = cmd.inkling_kv_bits,
             .kv_tier = cmd.kv_tier,
             .kv_cold_dir = cmd.kv_cold_dir,
             .prompt_cache_file = cmd.prompt_cache_file,
@@ -232,6 +237,8 @@ pub fn main(init: std.process.Init) !void {
             .smelt_cache_mb = cmd.smelt_cache_mb,
             .mlock_backbone = cmd.mlock_backbone,
             .prefix_cache_entries = cmd.prefix_cache_entries,
+            .prefix_cache_mb = cmd.prefix_cache_mb,
+            .mlx_cache_limit_mb = cmd.mlx_cache_limit_mb,
             .expert_packed_dir = cmd.expert_packed_dir,
             .expert_parallel = cmd.expert_parallel,
             .metal_moe = cmd.metal_moe,
@@ -305,7 +312,7 @@ fn printUsage() void {
         \\  dmlx chat [options]
         \\    --model <path>      Path to model directory, or a registered alias (see dmlx pull)
         \\    --prompt <text>     Prompt text
-        \\    --image <path>      Image for a vision prompt (repeatable; Qwen3.8)
+        \\    --image <path>      Image for a vision prompt (repeatable)
         \\    --max-tokens <n>    Maximum tokens (default: 256)
         \\    --temperature <t>   Sampling temperature (default: 0.8)
         \\    --top-k <k>         Top-k sampling (default: 50)
@@ -317,7 +324,7 @@ fn printUsage() void {
         \\    --model <path>      Path to model directory, or a registered alias (see dmlx pull)
         \\    --mlx               Use the MLX-backed engine path
         \\    --native            Use the native engine (DeepSeek V4; default)
-        \\    --speculative-mtp <n>  MTP speculative decoding, max draft depth (Qwen3.8)
+        \\    --speculative-mtp <n>  MTP speculative decoding, max draft depth (Qwen3.8/Inkling)
         \\    --port <n>          HTTP port (default: 8080)
         \\    --max-tokens <n>    Maximum tokens per request (default: 16384)
         \\    --temperature <t>   Sampling temperature (default: 0.8)
@@ -327,7 +334,8 @@ fn printUsage() void {
         \\    --system-mem-guard <f>  Shed load when system RAM used ≥ this fraction (default: 0.92, 0 disables)
         \\    --kv-bits <n>       KV cache quantization: 4, 8, or 16 (default: 4)
         \\    --kv-strategy <s>   KV cache strategy: standard|paged|quantized|paged_quantized (default: paged_quantized)
-        \\    --kv-quant <q>      KV quantization algorithm: simple|turbo (default: simple)
+        \\    --kv-quant <q>      KV quantization algorithm: simple|turbo (default: simple);
+        \\                        Inkling: 8|off for 8-bit global-visit KV (default: off)
         \\    --kv-tier <t>       KV storage tier: ram|ssd (default: ram)
         \\    --kv-cold-dir <p>   SSD cold-tier directory (required when --kv-tier ssd)
         \\    --prompt-cache-file <path>  Prompt cache file for KV state persistence
@@ -338,6 +346,8 @@ fn printUsage() void {
         \\    --smelt-cache <n>           Expert cache size in MB for stream mode (default: 0 = Trust OS)
         \\    --mlock-backbone            Lock backbone weights in RAM (prevents OS eviction, reduces cold-start latency)
         \\    --prefix-cache-entries <n>  Number of prefix cache entries, 0 to disable (default: 16)
+        \\    --prefix-cache-mb <n>       Prefix state snapshot budget in MiB, 0 to disable (default: 4096)
+        \\    --mlx-cache-limit-mb <n>    MLX buffer cache limit in MiB (default: MLX default; Inkling: min(4096, RAM/8))
         \\    --distributed               Enable distributed tensor parallelism
         \\
         \\  dmlx benchmark [options]
@@ -451,6 +461,10 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
                 cmd.kv_quant = .simple;
             } else if (std.mem.eql(u8, value, "turbo")) {
                 cmd.kv_quant = .turbo;
+            } else if (std.mem.eql(u8, value, "8")) {
+                cmd.inkling_kv_bits = 8;
+            } else if (std.mem.eql(u8, value, "off")) {
+                cmd.inkling_kv_bits = 0;
             } else {
                 return error.InvalidArgument;
             }
@@ -482,6 +496,10 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
             cmd.mlock_backbone = true;
         } else if (std.mem.eql(u8, flag, "--prefix-cache-entries")) {
             cmd.prefix_cache_entries = try std.fmt.parseInt(usize, value, 10);
+        } else if (std.mem.eql(u8, flag, "--prefix-cache-mb")) {
+            cmd.prefix_cache_mb = try std.fmt.parseInt(usize, value, 10);
+        } else if (std.mem.eql(u8, flag, "--mlx-cache-limit-mb")) {
+            cmd.mlx_cache_limit_mb = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, flag, "--expert-packed-dir")) {
             cmd.expert_packed_dir = try allocator.dupe(u8, value);
         } else if (std.mem.eql(u8, flag, "--expert-parallel")) {
@@ -631,6 +649,8 @@ fn runChat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand) !void {
         try runGlm53Chat(allocator, io, cmd, ctx, stream, config_content);
     } else if (std.mem.eql(u8, model_type, "qwen3_5")) {
         try runQwen38Chat(allocator, io, cmd, ctx, stream, config_content);
+    } else if (std.mem.eql(u8, model_type, "inkling2_loop")) {
+        try runInklingChat(allocator, io, cmd, ctx, stream, config_content);
     } else {
         try runLlamaChat(allocator, io, cmd, ctx, stream, config_content);
     }
@@ -1051,6 +1071,92 @@ fn runQwen38Chat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand, ctx
     );
     defer allocator.free(new_tokens);
 
+    const output_text = try tokenizer.decode(new_tokens, allocator);
+    defer allocator.free(output_text);
+    std.debug.print("\n{s}\n", .{output_text});
+}
+
+fn runInklingChat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand, ctx: EagerContext, stream: c.c.mlx_stream, config_content: []const u8) !void {
+    const tokenizer_path = try std.fs.path.join(allocator, &[_][]const u8{ cmd.model_path, "tokenizer.json" });
+    defer allocator.free(tokenizer_path);
+    var tokenizer_backend = root.tokenizer.BpeTokenizer.init(allocator);
+    defer tokenizer_backend.deinit();
+    try tokenizer_backend.loadFromFile(io, tokenizer_path);
+    const tokenizer = tokenizer_backend.asStrategy();
+
+    const smelt_strategy: root.deepseek_v4_loader.SmeltConfig.LoadMode = if (std.mem.eql(u8, cmd.smelt_strategy, "stream")) .stream else .preload;
+    const loader = root.model_registry.getLoader("Inkling2LoopForConditionalGeneration") catch unreachable;
+    var vtable = try loader(allocator, config_content, cmd.model_path, ctx, stream, io, .{
+        .enabled = cmd.smelt,
+        .load_fraction = cmd.smelt_experts,
+        .load_mode = smelt_strategy,
+        .cache_budget_mb = cmd.smelt_cache_mb,
+        .mlock_backbone = cmd.mlock_backbone,
+        .packed_dir = cmd.expert_packed_dir,
+        .max_parallel = cmd.expert_parallel,
+    });
+    defer vtable.deinit(vtable.ptr, allocator);
+
+    var chat_template = root.tokenizer.ChatTemplate.initInkling(allocator);
+    var prompt_tokens: []u32 = undefined;
+    if (cmd.raw) {
+        prompt_tokens = try tokenizer.encode(cmd.prompt, true, allocator);
+    } else {
+        var messages = std.ArrayList(root.tokenizer.ChatMessage).empty;
+        defer messages.deinit(allocator);
+        if (cmd.system_prompt.len > 0) {
+            try messages.append(allocator, .{ .role = "system", .content = cmd.system_prompt });
+        }
+        try messages.append(allocator, .{ .role = "user", .content = cmd.prompt });
+        const prompt_text = try chat_template.apply(messages.items, true);
+        defer allocator.free(prompt_text);
+        prompt_tokens = try tokenizer.encode(prompt_text, false, allocator);
+    }
+    defer allocator.free(prompt_tokens);
+    if (std.c.getenv("DMLX_INKLING_DEBUG_LOGITS") != null) {
+        std.log.info("Inkling prompt tokens: {any}", .{prompt_tokens});
+    }
+
+    const seed = cmd.seed orelse @as(u64, @intCast(std.Io.Timestamp.now(io, .real).toMilliseconds()));
+    const stop_tokens = [_]u32{200006};
+    const gen_config = root.generation.GenerateConfig{
+        .max_tokens = cmd.max_tokens,
+        .temperature = cmd.temperature orelse 1.0,
+        .top_k = cmd.top_k,
+        .top_p = cmd.top_p,
+        .stop_tokens = &stop_tokens,
+        .seed = seed,
+    };
+    if (cmd.images.len > 0) {
+        const vops = vtable.vision orelse return error.VisionNotSupported;
+        const images = try allocator.alloc(root.generation.VisionImage, cmd.images.len);
+        defer allocator.free(images);
+        for (cmd.images, 0..) |path, i| images[i] = .{ .path = path };
+        var vp = try root.vision_prompt.build(
+            allocator,
+            ctx,
+            &chat_template,
+            tokenizer,
+            vops,
+            vtable.ptr,
+            if (cmd.system_prompt.len > 0) cmd.system_prompt else null,
+            cmd.prompt,
+            images,
+            vops.image_token_id,
+        );
+        defer vp.deinit(allocator);
+        std.log.info("Vision prompt: {d} tokens, {d} image(s)", .{ vp.tokens.len, cmd.images.len });
+        std.debug.print("Starting generation...\n", .{});
+        const new_tokens = try root.generation.generateWithVision(vtable, vp.tokens, gen_config, &[_]root.kvcache.KVCacheStrategy{}, ctx, vp.data);
+        defer allocator.free(new_tokens);
+        const output_text = try tokenizer.decode(new_tokens, allocator);
+        defer allocator.free(output_text);
+        std.debug.print("\n{s}\n", .{output_text});
+        return;
+    }
+    std.debug.print("Starting generation...\n", .{});
+    const new_tokens = try root.generation.generate(vtable, prompt_tokens, gen_config, &[_]root.kvcache.KVCacheStrategy{}, ctx);
+    defer allocator.free(new_tokens);
     const output_text = try tokenizer.decode(new_tokens, allocator);
     defer allocator.free(output_text);
     std.debug.print("\n{s}\n", .{output_text});

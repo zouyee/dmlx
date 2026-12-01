@@ -52,8 +52,12 @@ const RouteCounters = struct {
     }
 };
 
+/// Engine phases timed per request, in `Metrics.addPhases` order.
+pub const phase_names = [_][]const u8{ "queue", "prefill", "decode", "mtp_draft", "mtp_verify", "mtp_commit" };
 pub const Metrics = struct {
     routes: [route_names.len]RouteCounters,
+    phase_sum_ns: [phase_names.len]std.atomic.Value(u64),
+    phase_count: [phase_names.len]std.atomic.Value(u64),
     generation_tokens_total: std.atomic.Value(u64),
     prompt_tokens_total: std.atomic.Value(u64),
     mtp_drafts_total: std.atomic.Value(u64),
@@ -62,8 +66,14 @@ pub const Metrics = struct {
     pub fn init() Metrics {
         var routes: [route_names.len]RouteCounters = undefined;
         for (&routes) |*route| route.* = RouteCounters.init();
+        var phase_sum_ns: [phase_names.len]std.atomic.Value(u64) = undefined;
+        for (&phase_sum_ns) |*v| v.* = std.atomic.Value(u64).init(0);
+        var phase_count: [phase_names.len]std.atomic.Value(u64) = undefined;
+        for (&phase_count) |*v| v.* = std.atomic.Value(u64).init(0);
         return .{
             .routes = routes,
+            .phase_sum_ns = phase_sum_ns,
+            .phase_count = phase_count,
             .generation_tokens_total = std.atomic.Value(u64).init(0),
             .prompt_tokens_total = std.atomic.Value(u64).init(0),
             .mtp_drafts_total = std.atomic.Value(u64).init(0),
@@ -117,6 +127,14 @@ pub const Metrics = struct {
         _ = self.mtp_accepted_drafts_total.fetchAdd(accepted, .monotonic);
     }
 
+    /// Add one request's phase durations; null phases did not run.
+    pub fn addPhases(self: *Metrics, phases: [phase_names.len]?u64) void {
+        for (phases, 0..) |phase, i| {
+            const ns = phase orelse continue;
+            _ = self.phase_sum_ns[i].fetchAdd(ns, .monotonic);
+            _ = self.phase_count[i].fetchAdd(1, .monotonic);
+        }
+    }
     /// Render the Prometheus text exposition body. Caller owns the result.
     /// `now_unix` is passed in so tests can control uptime deterministically.
     pub fn render(
@@ -156,6 +174,15 @@ pub const Metrics = struct {
             }
         }
 
+        try out.appendSlice(allocator, "# HELP dmlx_request_phase_seconds Engine time per request phase.\n");
+        try out.appendSlice(allocator, "# TYPE dmlx_request_phase_seconds summary\n");
+        for (phase_names, 0..) |name, i| {
+            const count = self.phase_count[i].load(.monotonic);
+            if (count == 0) continue;
+            const sum_s = @as(f64, @floatFromInt(self.phase_sum_ns[i].load(.monotonic))) / 1e9;
+            try out.print(allocator, "dmlx_request_phase_seconds_sum{{phase=\"{s}\"}} {d:.6}\n", .{ name, sum_s });
+            try out.print(allocator, "dmlx_request_phase_seconds_count{{phase=\"{s}\"}} {d}\n", .{ name, count });
+        }
         try out.appendSlice(allocator, "# HELP dmlx_generation_tokens_total Completion tokens emitted.\n");
         try out.appendSlice(allocator, "# TYPE dmlx_generation_tokens_total counter\n");
         try out.print(allocator, "dmlx_generation_tokens_total {d}\n", .{self.generation_tokens_total.load(.monotonic)});
@@ -220,6 +247,7 @@ test "render produces valid Prometheus text exposition" {
     m.recordRequest(Metrics.routeIndex("POST /v1/chat/completions HTTP/1.1"), 400, 1_000_000);
     m.addTokenCounts(17, 42);
     m.addMtpDrafts(10, 7);
+    m.addPhases(.{ 2_000_000, 1_500_000_000, 500_000_000, null, null, null });
 
     const body = try m.render(allocator, 3, 1000, 1061);
     defer allocator.free(body);
@@ -247,6 +275,9 @@ test "render produces valid Prometheus text exposition" {
     try std.testing.expect(std.mem.indexOf(u8, body, "dmlx_mtp_accepted_drafts_total 7\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "dmlx_active_requests 3\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "dmlx_uptime_seconds 61\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "dmlx_request_phase_seconds_sum{phase=\"prefill\"} 1.500000\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "dmlx_request_phase_seconds_count{phase=\"queue\"} 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "phase=\"mtp_draft\"") == null);
 }
 
 test "render reports zero uptime when start time is unset" {

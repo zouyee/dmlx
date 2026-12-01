@@ -27,6 +27,14 @@ pub const VTable = struct {
 
     /// Release all resources held by this strategy.
     deinit: *const fn (ptr: *anyopaque, allocator: std.mem.Allocator) void,
+    /// Raw bytes of every token id (index = id), for structured output.
+    tokenPieces: ?*const fn (ptr: *anyopaque, allocator: std.mem.Allocator) anyerror![]TokenPiece = null,
+};
+/// Bytes one token id contributes to the output. Added (special) tokens are
+/// flagged so grammars never match them as text.
+pub const TokenPiece = struct {
+    bytes: []const u8,
+    special: bool,
 };
 
 /// Runtime-polymorphic handle to a tokenizer strategy.
@@ -51,6 +59,12 @@ pub const TokenizerStrategy = struct {
         return self.vtable.decode(self.ptr, ids, allocator);
     }
 
+    /// Per-id byte strings (caller frees with `freeTokenPieces`), or
+    /// error.TokenPiecesUnsupported.
+    pub fn tokenPieces(self: TokenizerStrategy, allocator: std.mem.Allocator) ![]TokenPiece {
+        const f = self.vtable.tokenPieces orelse return error.TokenPiecesUnsupported;
+        return f(self.ptr, allocator);
+    }
     pub fn vocabSize(self: TokenizerStrategy) usize {
         return self.vtable.vocabSize(self.ptr);
     }
@@ -59,3 +73,7 @@ pub const TokenizerStrategy = struct {
         return self.vtable.deinit(self.ptr, allocator);
     }
 };
+pub fn freeTokenPieces(allocator: std.mem.Allocator, pieces: []TokenPiece) void {
+    for (pieces) |p| allocator.free(p.bytes);
+    allocator.free(pieces);
+}

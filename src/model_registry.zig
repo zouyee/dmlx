@@ -36,6 +36,7 @@ const qwen38 = @import("models/qwen38.zig");
 const qwen38_mtp = @import("models/qwen38_mtp.zig");
 const verify_qmm = @import("models/verify_qmm.zig");
 const qwen38_dflash2 = @import("models/qwen38_dflash2.zig");
+const inkling2_adapter = @import("models/inkling2_adapter.zig");
 const mkdir_c = @cImport(@cInclude("sys/stat.h"));
 const lora_merge = @import("models/lora_merge.zig");
 const qwen38_vit = @import("vision/qwen38_vit.zig");
@@ -70,6 +71,21 @@ pub const ModelLoader = *const fn (
     smelt: deepseek_v4_loader.SmeltConfig,
 ) anyerror!ModelVTable;
 
+fn inkling2Loader(
+    allocator: std.mem.Allocator,
+    config_json: []const u8,
+    model_path: []const u8,
+    ctx: EagerContext,
+    stream: c.c.mlx_stream,
+    io: std.Io,
+    smelt: deepseek_v4_loader.SmeltConfig,
+) anyerror!ModelVTable {
+    _ = config_json;
+    _ = stream;
+    _ = smelt;
+    return inkling2_adapter.load(allocator, model_path, ctx, io);
+}
+
 // ============================================================
 // Compile-time architecture → loader registry
 // ============================================================
@@ -87,6 +103,7 @@ pub const model_registry = std.StaticStringMap(ModelLoader).initComptime(.{
     .{ "LlavaForConditionalGeneration", llavaLoader },
     .{ "Glm5NextForConditionalGeneration", glm53Loader },
     .{ "Qwen3_5ForConditionalGeneration", qwen38Loader },
+    .{ "Inkling2LoopForConditionalGeneration", inkling2Loader },
 });
 
 /// All architecture names known to the registry.
@@ -103,6 +120,7 @@ pub const supported_architectures = [_][]const u8{
     "LlavaForConditionalGeneration",
     "Glm5NextForConditionalGeneration",
     "Qwen3_5ForConditionalGeneration",
+    "Inkling2LoopForConditionalGeneration",
 };
 
 // ============================================================
@@ -751,6 +769,22 @@ pub const Qwen38VTableAdapter = struct {
         self.vit_weights = map;
         std.log.info("Qwen3.8 vision tower loaded: {d} tensors", .{n_tensors});
         return v;
+    }
+
+    fn visionInspectImage(ctx_ptr: *anyopaque, image: generation.VisionImage) anyerror!generation.VisionImageInfo {
+        const self: *Qwen38VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        var pp = switch (image) {
+            .path => |p| try qwen38_preprocess.preprocessImageFile(self.allocator, self.model.ctx, p),
+            .bytes => |b| try qwen38_preprocess.preprocessImageBytes(self.allocator, self.model.ctx, b),
+        };
+        defer pp.deinit();
+        const merge: i32 = @intCast(self.cfg.vision.merge);
+        return .{
+            .block = .{ pp.grid_thw[0], @divExact(pp.grid_thw[1], merge), @divExact(pp.grid_thw[2], merge) },
+            .n_pads = pp.n_image_pad,
+        };
     }
 
     fn visionProcessImage(ctx_ptr: *anyopaque, image: generation.VisionImage) anyerror!generation.VisionImageOut {
@@ -2022,6 +2056,7 @@ fn qwen38Loader(
         .model_path = try allocator.dupe(u8, model_path),
         .vision_ops = .{
             .image_token_id = cfg_ptr.image_token_id,
+            .inspectImage = &Qwen38VTableAdapter.visionInspectImage,
             .processImage = &Qwen38VTableAdapter.visionProcessImage,
             .prefill = &Qwen38VTableAdapter.visionPrefill,
         },
@@ -2183,6 +2218,7 @@ test "registry contains all registered architectures" {
         "LlavaForConditionalGeneration",
         "Glm5NextForConditionalGeneration",
         "Qwen3_5ForConditionalGeneration",
+        "Inkling2LoopForConditionalGeneration",
     };
     for (expected) |arch| {
         try std.testing.expect(model_registry.get(arch) != null);

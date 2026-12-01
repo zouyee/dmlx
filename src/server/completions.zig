@@ -407,6 +407,20 @@ pub fn handleCompletions(
         .ok => |o| o,
     };
 
+    if (state.context_limit > 0) {
+        const max_tokens = if (req.max_tokens) |mt| @min(mt, @as(u32, @intCast(server_config.max_tokens))) else server_config.max_tokens;
+        for (req.prompts) |prompt_text| {
+            const tokens = try state.tokenizer_strategy.encode(prompt_text, false, allocator);
+            defer allocator.free(tokens);
+            const msg = (try state.contextLimitMessage(allocator, tokens.len, max_tokens)) orelse continue;
+            defer allocator.free(msg);
+            const err_body = try openai_mod.invalidRequestJson(allocator, "context_length_exceeded", msg);
+            defer allocator.free(err_body);
+            status_out.* = 400;
+            try http_mod.writeJsonResponse(connection, io, 400, err_body);
+            return;
+        }
+    }
     const completion_id = try responses_mod.randomHexId(allocator, io, "cmpl-");
     defer allocator.free(completion_id);
     const created = @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toSeconds()));

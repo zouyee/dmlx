@@ -9,6 +9,13 @@ const std = @import("std");
 pub const ChatMessage = struct {
     role: []const u8, // "system", "user", "assistant"
     content: []const u8,
+    has_vision: bool = false,
+    /// Inkling: tool name for role=tool headers.
+    name: []const u8 = "",
+    /// Inkling: prior assistant thinking, rendered as a content_thinking block.
+    reasoning_content: []const u8 = "",
+    /// Inkling: pre-rendered native invoke blocks for prior assistant calls.
+    tool_calls: []const u8 = "",
 };
 
 pub const ChatTemplateType = enum {
@@ -16,6 +23,7 @@ pub const ChatTemplateType = enum {
     chatml,
     llama3,
     glm,
+    inkling,
     raw, // No formatting, just concatenate messages
 
     pub fn fromString(name: []const u8) ChatTemplateType {
@@ -23,6 +31,7 @@ pub const ChatTemplateType = enum {
         if (std.mem.eql(u8, name, "chatml")) return .chatml;
         if (std.mem.eql(u8, name, "llama3")) return .llama3;
         if (std.mem.eql(u8, name, "glm")) return .glm;
+        if (std.mem.eql(u8, name, "inkling")) return .inkling;
         return .raw;
     }
 };
@@ -95,9 +104,24 @@ pub const ChatTemplate = struct {
         };
     }
 
+    pub fn initInkling(allocator: std.mem.Allocator) ChatTemplate {
+        return .{
+            .allocator = allocator,
+            .template_type = .inkling,
+            .bos_token = "",
+            .eos_token = "<|end_message|>",
+        };
+    }
+
     /// Apply chat template to a list of messages.
     /// Returns allocated string that caller must free.
     pub fn apply(self: *ChatTemplate, messages: []const ChatMessage, add_generation_prompt: bool) ![]const u8 {
+        return self.applyWithEffort(messages, add_generation_prompt, null);
+    }
+
+    /// Same as apply, with a per-request reasoning effort (Inkling only;
+    /// other templates use their configured setting).
+    pub fn applyWithEffort(self: *ChatTemplate, messages: []const ChatMessage, add_generation_prompt: bool, reasoning_effort: ?[]const u8) ![]const u8 {
         var result = std.ArrayList(u8).empty;
         errdefer result.deinit(self.allocator);
 
@@ -106,6 +130,7 @@ pub const ChatTemplate = struct {
             .chatml => try self.applyChatML(messages, add_generation_prompt, &result),
             .llama3 => try self.applyLlama3(messages, add_generation_prompt, &result),
             .glm => try self.applyGlm(messages, add_generation_prompt, &result),
+            .inkling => try self.applyInkling(messages, add_generation_prompt, reasoning_effort, &result),
             .raw => try self.applyRaw(messages, add_generation_prompt, &result),
         }
 
@@ -271,6 +296,103 @@ pub const ChatTemplate = struct {
         }
     }
 
+    /// Inkling `effort_map` (chat_template.jinja); the level prints the way
+    /// jinja prints the float, with 0.0 shown as "0".
+    pub fn inklingEffortLevel(effort: []const u8) ?[]const u8 {
+        const map = [_][2][]const u8{
+            .{ "none", "0" },   .{ "minimal", "0.1" }, .{ "low", "0.2" },  .{ "medium", "0.7" },
+            .{ "high", "0.9" }, .{ "xhigh", "0.99" },  .{ "max", "0.99" },
+        };
+        const key = std.mem.trim(u8, effort, " \t\r\n");
+        for (map) |e| if (std.mem.eql(u8, key, e[0])) return e[1];
+        return null;
+    }
+
+    fn applyInkling(self: *ChatTemplate, messages: []const ChatMessage, add_generation_prompt: bool, reasoning_effort: ?[]const u8, result: *std.ArrayList(u8)) !void {
+        _ = add_generation_prompt;
+        const level = if (reasoning_effort) |e| inklingEffortLevel(e) orelse return error.InvalidReasoningEffort else "0.9";
+        var effort_emitted = false;
+        for (messages) |msg| {
+            if (std.mem.eql(u8, msg.role, "tool_declare")) {
+                try result.appendSlice(self.allocator, "<|message_system|>tool_declare<|content_xml|>");
+                try result.appendSlice(self.allocator, msg.content);
+                try result.appendSlice(self.allocator, "<|end_message|>");
+                continue;
+            }
+            if (!effort_emitted and !std.mem.eql(u8, msg.role, "system")) {
+                try appendInklingEffort(self.allocator, result, level);
+                effort_emitted = true;
+            }
+            const is_assistant = std.mem.eql(u8, msg.role, "assistant");
+            const role_token = if (std.mem.eql(u8, msg.role, "system"))
+                "<|message_system|>"
+            else if (is_assistant)
+                "<|message_model|>"
+            else if (std.mem.eql(u8, msg.role, "tool"))
+                "<|message_tool|>"
+            else
+                "<|message_user|>";
+            const role = if (msg.name.len > 0 and !std.mem.eql(u8, msg.role, "system") and !std.mem.eql(u8, msg.role, "user"))
+                try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ role_token, msg.name })
+            else
+                try self.allocator.dupe(u8, role_token);
+            defer self.allocator.free(role);
+            if (is_assistant and msg.reasoning_content.len > 0) {
+                try result.appendSlice(self.allocator, role);
+                try result.appendSlice(self.allocator, "<|content_thinking|>");
+                try result.appendSlice(self.allocator, msg.reasoning_content);
+                try result.appendSlice(self.allocator, "<|end_message|>");
+            }
+            if (msg.has_vision) {
+                if (!std.mem.eql(u8, msg.role, "user")) return error.InklingImageRoleNotSupported;
+                var rest = msg.content;
+                var found_image = false;
+                while (std.mem.indexOf(u8, rest, "<|content_image|>")) |image_at| {
+                    found_image = true;
+                    if (image_at > 0) {
+                        try result.appendSlice(self.allocator, role);
+                        try result.appendSlice(self.allocator, "<|content_text|>");
+                        try result.appendSlice(self.allocator, rest[0..image_at]);
+                        try result.appendSlice(self.allocator, "<|end_message|>");
+                    }
+                    rest = rest[image_at..];
+                    var end = "<|content_image|>".len;
+                    while (std.mem.startsWith(u8, rest[end..], "<|unused_200054|>")) {
+                        end += "<|unused_200054|>".len;
+                    }
+                    if (end == "<|content_image|>".len) return error.InvalidInklingImageBlock;
+                    try result.appendSlice(self.allocator, role);
+                    try result.appendSlice(self.allocator, rest[0..end]);
+                    try result.appendSlice(self.allocator, "<|end_message|>");
+                    rest = rest[end..];
+                }
+                if (!found_image) return error.InvalidInklingImageBlock;
+                if (rest.len > 0) {
+                    try result.appendSlice(self.allocator, role);
+                    try result.appendSlice(self.allocator, "<|content_text|>");
+                    try result.appendSlice(self.allocator, rest);
+                    try result.appendSlice(self.allocator, "<|end_message|>");
+                }
+            } else if (msg.content.len > 0 or !(is_assistant and (msg.tool_calls.len > 0 or msg.reasoning_content.len > 0))) {
+                try result.appendSlice(self.allocator, role);
+                try result.appendSlice(self.allocator, "<|content_text|>");
+                try result.appendSlice(self.allocator, msg.content);
+                try result.appendSlice(self.allocator, "<|end_message|>");
+            }
+            if (is_assistant) {
+                try result.appendSlice(self.allocator, msg.tool_calls);
+                try result.appendSlice(self.allocator, "<|content_model_end_sampling|>");
+            }
+        }
+        if (!effort_emitted) try appendInklingEffort(self.allocator, result, level);
+    }
+
+    fn appendInklingEffort(allocator: std.mem.Allocator, result: *std.ArrayList(u8), level: []const u8) !void {
+        try result.appendSlice(allocator, "<|message_system|><|content_text|>Thinking effort level: ");
+        try result.appendSlice(allocator, level);
+        try result.appendSlice(allocator, "<|end_message|>");
+    }
+
     fn applyRaw(self: *ChatTemplate, messages: []const ChatMessage, add_generation_prompt: bool, result: *std.ArrayList(u8)) !void {
         for (messages) |msg| {
             try result.appendSlice(self.allocator, msg.content);
@@ -322,4 +444,76 @@ test "applyGlm: no generation prompt" {
     const out = try tpl.apply(&msgs, false);
     defer allocator.free(out);
     try std.testing.expectEqualStrings("[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Hi", out);
+}
+
+test "applyInkling: generated image block is not wrapped in content_text" {
+    const allocator = std.testing.allocator;
+    var tpl = ChatTemplate.initInkling(allocator);
+    const messages = [_]ChatMessage{.{
+        .role = "user",
+        .content = "<|content_image|><|unused_200054|><|unused_200054|>\nDescribe it",
+        .has_vision = true,
+    }};
+    const rendered = try tpl.apply(&messages, true);
+    defer allocator.free(rendered);
+    try std.testing.expectEqualStrings(
+        "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>" ++
+            "<|message_user|><|content_image|><|unused_200054|><|unused_200054|><|end_message|>" ++
+            "<|message_user|><|content_text|>\nDescribe it<|end_message|>",
+        rendered,
+    );
+}
+
+test "applyInkling: image role is validated and literal markers stay text" {
+    const allocator = std.testing.allocator;
+    var tpl = ChatTemplate.initInkling(allocator);
+    const assistant = [_]ChatMessage{.{
+        .role = "assistant",
+        .content = "<|content_image|><|unused_200054|>",
+        .has_vision = true,
+    }};
+    try std.testing.expectError(error.InklingImageRoleNotSupported, tpl.apply(&assistant, true));
+
+    const literal = [_]ChatMessage{.{ .role = "user", .content = "<|content_image|><|unused_200054|>" }};
+    const rendered = try tpl.apply(&literal, true);
+    defer allocator.free(rendered);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "<|content_text|><|content_image|><|unused_200054|><|end_message|>") != null);
+}
+
+test "applyInkling: default effort and user message" {
+    const allocator = std.testing.allocator;
+    var tpl = ChatTemplate.initInkling(allocator);
+    const messages = [_]ChatMessage{.{ .role = "user", .content = "Hi" }};
+    const rendered = try tpl.apply(&messages, true);
+    defer allocator.free(rendered);
+    try std.testing.expectEqualStrings(
+        "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>" ++
+            "<|message_user|><|content_text|>Hi<|end_message|>",
+        rendered,
+    );
+}
+
+test "applyInkling: reasoning effort, tool declare and tool turn follow the jinja template" {
+    const allocator = std.testing.allocator;
+    var tpl = ChatTemplate.initInkling(allocator);
+    const call = "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|>";
+    const messages = [_]ChatMessage{
+        .{ .role = "tool_declare", .content = "[{\"name\":\"get_weather\"}]" },
+        .{ .role = "user", .content = "Weather?" },
+        .{ .role = "assistant", .content = "", .reasoning_content = "use tool", .tool_calls = call },
+        .{ .role = "tool", .content = "sunny", .name = "get_weather" },
+    };
+    const rendered = try tpl.applyWithEffort(&messages, true, "low");
+    defer allocator.free(rendered);
+    try std.testing.expectEqualStrings(
+        "<|message_system|>tool_declare<|content_xml|>[{\"name\":\"get_weather\"}]<|end_message|>" ++
+            "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>" ++
+            "<|message_user|><|content_text|>Weather?<|end_message|>" ++
+            "<|message_model|><|content_thinking|>use tool<|end_message|>" ++ call ++ "<|content_model_end_sampling|>" ++
+            "<|message_tool|>get_weather<|content_text|>sunny<|end_message|>",
+        rendered,
+    );
+    const levels = [_][2][]const u8{ .{ "none", "0" }, .{ "medium", "0.7" }, .{ "high", "0.9" }, .{ "max", "0.99" } };
+    for (levels) |l| try std.testing.expectEqualStrings(l[1], ChatTemplate.inklingEffortLevel(l[0]).?);
+    try std.testing.expectError(error.InvalidReasoningEffort, tpl.applyWithEffort(messages[1..2], true, "bogus"));
 }

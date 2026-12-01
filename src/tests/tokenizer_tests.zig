@@ -682,3 +682,22 @@ test "StreamingDetokenizer parity with the real Qwen tokenizer (golden)" {
         try std.testing.expectEqualSlices(u8, full, streamed);
     }
 }
+test "BpeTokenizer tokenPieces maps ByteLevel symbols to raw bytes and flags added tokens" {
+    const allocator = std.testing.allocator;
+    var tokenizer = BpeTokenizer.init(allocator);
+    defer tokenizer.deinit();
+    try tokenizer.loadFromJson(
+        \\{"model":{"type":"BPE","vocab":{"{":0,"\u0120\"":1,"\u010a":2,"\u00c3\u00a9":3},"merges":[]},
+        \\ "added_tokens":[{"id":4,"content":"<|end|>","special":true}],
+        \\ "decoder":{"type":"ByteLevel","add_prefix_space":true}}
+    );
+    const pieces = try tokenizer.asStrategy().tokenPieces(allocator);
+    defer mlx.tokenizer.freeTokenPieces(allocator, pieces);
+    try std.testing.expectEqual(@as(usize, 5), pieces.len);
+    try std.testing.expectEqualStrings("{", pieces[0].bytes);
+    try std.testing.expectEqualStrings(" \"", pieces[1].bytes);
+    try std.testing.expectEqualStrings("\n", pieces[2].bytes);
+    try std.testing.expectEqualStrings("\xc3\xa9", pieces[3].bytes);
+    try std.testing.expectEqualStrings("<|end|>", pieces[4].bytes);
+    try std.testing.expect(pieces[4].special and !pieces[0].special);
+}

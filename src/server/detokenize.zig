@@ -138,13 +138,7 @@ pub fn handleCountTokensRequest(
         .messages = req.messages,
     };
     const n = openai_mod.countPromptTokens(allocator, state, chat_req, req.system) catch |err| {
-        const msg: []const u8 = switch (err) {
-            error.VisionNotSupported => "vision input is not supported by the loaded model",
-            error.ImageTooLarge => "decoded image exceeds the 20MB limit",
-            error.BadImageUrl => "unsupported image_url (data:...;base64 URLs and absolute file paths only)",
-            error.InvalidContent => "invalid message content (string or text/image_url parts only)",
-            else => return err,
-        };
+        const msg = openai_mod.promptPreparationErrorMessage(err) orelse return err;
         return .{
             .status = 400,
             .body = try invalidRequestJson(allocator, @errorName(err), msg),

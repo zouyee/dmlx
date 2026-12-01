@@ -538,6 +538,38 @@ pub fn build(b: *std.Build) void {
     );
     run_qwen38_vision_oracle_step.dependOn(&run_qwen38_vision_oracle.step);
 
+    const inkling2_vision_oracle = b.addExecutable(.{
+        .name = "inkling2-vision-oracle",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/test_inkling2_vision_oracle.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    inkling2_vision_oracle.root_module.addImport("mlx", mlx_z_module);
+    inkling2_vision_oracle.root_module.addCSourceFile(.{
+        .file = b.path("src/vision/stb_image_impl.c"),
+        .flags = &.{"-std=c11"},
+        .language = .c,
+    });
+    inkling2_vision_oracle.root_module.addCSourceFile(.{
+        .file = b.path("src/vision/imageio_decode.m"),
+        .flags = &.{"-fobjc-arc"},
+        .language = .objective_c,
+    });
+    inkling2_vision_oracle.root_module.linkFramework("Metal", .{});
+    inkling2_vision_oracle.root_module.linkFramework("Foundation", .{});
+    inkling2_vision_oracle.root_module.linkFramework("ImageIO", .{});
+    inkling2_vision_oracle.root_module.linkFramework("CoreGraphics", .{});
+    const run_inkling2_vision_oracle = b.addRunArtifact(inkling2_vision_oracle);
+    if (b.args) |args| run_inkling2_vision_oracle.addArgs(args);
+    const run_inkling2_vision_oracle_step = b.step(
+        "test-inkling2-vision-oracle",
+        "Compare Inkling vision features with the official MLX oracle",
+    );
+    run_inkling2_vision_oracle_step.dependOn(&run_inkling2_vision_oracle.step);
+
     // --- Scratch: vision TTFT stage breakdown (preprocess/tower/prefill) ---
     const bench_vision_ttft = b.addExecutable(.{
         .name = "bench-vision-ttft",

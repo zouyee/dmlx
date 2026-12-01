@@ -430,6 +430,71 @@ pub const BpeTokenizer = struct {
         return fused;
     }
 
+    /// Output bytes of every token id, decoded token by token: ByteLevel
+    /// symbols map back to raw bytes, otherwise "▁" is a space and
+    /// "<0xNN>" a byte. Added tokens are special and keep their text.
+    pub fn tokenPieces(self: *BpeTokenizer, allocator: std.mem.Allocator) ![]interface.TokenPiece {
+        var max_id: u32 = 0;
+        var it = self.ids_to_tokens.keyIterator();
+        while (it.next()) |id| max_id = @max(max_id, id.*);
+        const pieces = try allocator.alloc(interface.TokenPiece, @as(usize, max_id) + 1);
+        var filled: usize = 0;
+        errdefer interface.freeTokenPieces(allocator, pieces[0..filled]);
+        var special_ids = std.AutoHashMap(u32, void).init(allocator);
+        defer special_ids.deinit();
+        var at = self.added_tokens.valueIterator();
+        while (at.next()) |id| try special_ids.put(id.*, {});
+        var reverse: [0x180]i16 = @splat(-1);
+        const b2u = pt.getBytesToUnicode();
+        for (0..256) |b| {
+            if (b2u[b] < 0x180) reverse[b2u[b]] = @intCast(b);
+        }
+        const byte_level = if (self.decoder) |d| decoderIsByteLevel(d) else false;
+        for (pieces, 0..) |*p, i| {
+            const id: u32 = @intCast(i);
+            const raw = self.ids_to_tokens.get(id) orelse "";
+            const special = special_ids.contains(id);
+            var out = std.ArrayList(u8).empty;
+            errdefer out.deinit(allocator);
+            if (special) {
+                try out.appendSlice(allocator, raw);
+            } else if (byte_level) {
+                const view = std.unicode.Utf8View.init(raw) catch null;
+                if (view) |v| {
+                    var cps = v.iterator();
+                    while (cps.nextCodepoint()) |cp| {
+                        if (cp < 0x180 and reverse[cp] >= 0) try out.append(allocator, @intCast(reverse[cp])) else {
+                            var enc: [4]u8 = undefined;
+                            const n = std.unicode.utf8Encode(cp, &enc) catch 0;
+                            try out.appendSlice(allocator, enc[0..n]);
+                        }
+                    }
+                } else try out.appendSlice(allocator, raw);
+            } else {
+                var j: usize = 0;
+                while (j < raw.len) {
+                    if (std.mem.startsWith(u8, raw[j..], "\u{2581}")) {
+                        try out.append(allocator, ' ');
+                        j += "\u{2581}".len;
+                    } else if (raw.len - j == 6 and std.mem.startsWith(u8, raw[j..], "<0x") and raw[j + 5] == '>') {
+                        const byte = std.fmt.parseInt(u8, raw[j + 3 .. j + 5], 16) catch {
+                            try out.append(allocator, raw[j]);
+                            j += 1;
+                            continue;
+                        };
+                        try out.append(allocator, byte);
+                        j += 6;
+                    } else {
+                        try out.append(allocator, raw[j]);
+                        j += 1;
+                    }
+                }
+            }
+            p.* = .{ .bytes = try out.toOwnedSlice(allocator), .special = special };
+            filled += 1;
+        }
+        return pieces;
+    }
     pub fn vocabSize(self: BpeTokenizer) usize {
         return self.vocab.count();
     }
@@ -450,7 +515,12 @@ pub const BpeTokenizer = struct {
         .decode = decodeImpl,
         .vocabSize = vocabSizeImpl,
         .deinit = deinitImpl,
+        .tokenPieces = tokenPiecesImpl,
     };
+    fn tokenPiecesImpl(ptr: *anyopaque, allocator: std.mem.Allocator) ![]interface.TokenPiece {
+        const self: *BpeTokenizer = @ptrCast(@alignCast(ptr));
+        return self.tokenPieces(allocator);
+    }
 
     fn encodeImpl(ptr: *anyopaque, text: []const u8, add_special_tokens: bool, allocator: std.mem.Allocator) ![]u32 {
         _ = allocator;
@@ -691,6 +761,12 @@ fn parseSplitPattern(val: std.json.Value) !pt.Pattern {
         } else if (std.mem.indexOf(u8, pattern_str, "[A-Za-z]+|") != null) {
             // DeepSeek / cl100k_base complex word pattern
             return .deepseek_word;
+        } else if (std.mem.indexOf(u8, pattern_str, "\\p{N}{1,3}") != null and
+            std.mem.indexOf(u8, pattern_str, "\\p{Lu}") != null)
+        {
+            // o200k-style pattern (Inkling 2): case-aware letter runs and
+            // 1-3 digit groups.
+            return .o200k_word;
         } else if (std.mem.indexOf(u8, pattern_str, "(?i:'s") != null and
             std.mem.indexOf(u8, pattern_str, "\\p{L}") != null)
         {
@@ -747,4 +823,13 @@ fn parseDecoder(allocator: std.mem.Allocator, val: std.json.Value) !pt.Decoder {
     }
 
     return error.UnsupportedDecoder;
+}
+fn decoderIsByteLevel(d: pt.Decoder) bool {
+    return switch (d) {
+        .byte_level => true,
+        .sequence => |seq| for (seq.decoders) |inner| {
+            if (decoderIsByteLevel(inner)) break true;
+        } else false,
+        else => false,
+    };
 }

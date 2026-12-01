@@ -13,6 +13,10 @@ const prompt_cache_mod = @import("../prompt_cache.zig");
 const prefix_disk_mod = @import("../kvcache/prefix_disk.zig");
 const dsv4_mod = @import("../models/deepseek_v4.zig");
 const dsv4_loader = @import("../models/deepseek_v4_loader.zig");
+const inkling2_mod = @import("../models/inkling2.zig");
+const inkling2_loader = @import("../models/inkling2_loader.zig");
+const inkling2_adapter = @import("../models/inkling2_adapter.zig");
+const mlx_memory = @import("mlx").memory;
 const engine = @import("../engine/root.zig");
 const native_engine_mod = @import("../native_engine.zig");
 const config_mod = @import("config.zig");
@@ -42,6 +46,57 @@ fn parseMaxPositionEmbeddings(config_content: []const u8) usize {
     while (end < rest.len and rest[end] >= '0' and rest[end] <= '9') end += 1;
     if (end == 0) return 0;
     return std.fmt.parseInt(usize, rest[0..end], 10) catch 0;
+}
+
+/// Top-level `eos_token_id` (integer or array) from a model config.json.
+/// MLX keeps freed buffers up to its cache limit (by default the memory
+/// limit), so a long Inkling prefill leaves gigabytes resident.
+fn inklingDefaultCacheLimit(total_memory: u64) u64 {
+    return @min(@as(u64, 4) << 30, total_memory / 8);
+}
+test "Inkling default MLX cache limit" {
+    try std.testing.expectEqual(@as(u64, 4) << 30, inklingDefaultCacheLimit(48 << 30));
+    try std.testing.expectEqual(@as(u64, 2) << 30, inklingDefaultCacheLimit(16 << 30));
+}
+fn parseEosTokenIds(allocator: std.mem.Allocator, config_content: []const u8) ![]const u32 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, config_content, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return &.{};
+    const v = parsed.value.object.get("eos_token_id") orelse return &.{};
+    var ids = std.ArrayList(u32).empty;
+    errdefer ids.deinit(allocator);
+    switch (v) {
+        .integer => |n| try ids.append(allocator, @intCast(n)),
+        .array => |a| for (a.items) |item| {
+            if (item == .integer) try ids.append(allocator, @intCast(item.integer));
+        },
+        else => {},
+    }
+    return ids.toOwnedSlice(allocator);
+}
+
+test "parseEosTokenIds reads integer and array forms" {
+    const allocator = std.testing.allocator;
+    const one = try parseEosTokenIds(allocator, "{\"text_config\":{\"eos_token_id\":1},\"eos_token_id\":200006}");
+    defer allocator.free(one);
+    try std.testing.expectEqualSlices(u32, &.{200006}, one);
+    const many = try parseEosTokenIds(allocator, "{\"eos_token_id\":[3,7]}");
+    defer allocator.free(many);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 7 }, many);
+}
+
+fn contextLimitMessageFor(allocator: std.mem.Allocator, limit: usize, prompt_tokens: usize, max_new_tokens: usize) !?[]u8 {
+    if (limit == 0 or prompt_tokens + max_new_tokens <= limit) return null;
+    return try std.fmt.allocPrint(allocator, "prompt ({d} tokens) plus max_tokens ({d}) exceeds this server's context limit of {d} tokens; shorten the prompt or lower max_tokens", .{ prompt_tokens, max_new_tokens, limit });
+}
+
+test "contextLimitMessageFor rejects only requests over the limit" {
+    const allocator = std.testing.allocator;
+    try std.testing.expect((try contextLimitMessageFor(allocator, 0, 1 << 30, 10)) == null);
+    try std.testing.expect((try contextLimitMessageFor(allocator, 4096, 4000, 96)) == null);
+    const msg = (try contextLimitMessageFor(allocator, 4096, 4000, 97)).?;
+    defer allocator.free(msg);
+    try std.testing.expectEqualStrings("prompt (4000 tokens) plus max_tokens (97) exceeds this server's context limit of 4096 tokens; shorten the prompt or lower max_tokens", msg);
 }
 
 pub const ServerState = struct {
@@ -77,6 +132,11 @@ pub const ServerState = struct {
     /// unknown. /v1/models reports it as max_model_len so clients can show
     /// context-usage percentages.
     max_model_len: usize = 0,
+    /// Enforced limit on prompt plus generation tokens; 0 = not enforced.
+    /// When set, max_model_len reports it.
+    context_limit: usize = 0,
+    /// Inkling adapter behind `vtable`, for status reporting.
+    inkling: ?*inkling2_adapter.Inkling2VTableAdapter = null,
     /// In-memory Responses API object store (GET/DELETE /v1/responses/{id}).
     response_store: response_store_mod.ResponseStore,
 
@@ -96,6 +156,11 @@ pub const ServerState = struct {
     /// Current system-wide memory pressure level (set by the guard fiber).
     pub fn systemPressureLevel(self: *const ServerState) memory_mod.PressureLevel {
         return @enumFromInt(self.system_pressure.load(.acquire));
+    }
+    /// Message for the 400 sent when a prompt plus its generation budget
+    /// exceeds the context limit; null when it fits. Caller frees.
+    pub fn contextLimitMessage(self: *const ServerState, allocator: std.mem.Allocator, prompt_tokens: usize, max_new_tokens: usize) !?[]u8 {
+        return contextLimitMessageFor(allocator, self.context_limit, prompt_tokens, max_new_tokens);
     }
 
     pub fn deinit(self: *ServerState) void {
@@ -189,7 +254,10 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
     const tokenizer_backend = try allocator.create(root.tokenizer.BpeTokenizer);
     errdefer allocator.destroy(tokenizer_backend);
     tokenizer_backend.* = root.tokenizer.BpeTokenizer.init(allocator);
-    try tokenizer_backend.loadFromFile(io, tokenizer_path);
+    tokenizer_backend.loadFromFile(io, tokenizer_path) catch |err| {
+        std.log.err("Cannot load tokenizer {s}: {}", .{ tokenizer_path, err });
+        return err;
+    };
 
     // 4. Chat template
     var chat_template = if (std.mem.eql(u8, arch_name, "DeepseekV4ForCausalLM"))
@@ -198,6 +266,8 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         root.tokenizer.ChatTemplate.initGlm(allocator)
     else if (std.mem.indexOf(u8, config_content, "\"qwen3_5\"") != null)
         root.tokenizer.ChatTemplate.initChatML(allocator)
+    else if (std.mem.eql(u8, arch_name, "Inkling2LoopForConditionalGeneration"))
+        root.tokenizer.ChatTemplate.initInkling(allocator)
     else
         root.tokenizer.ChatTemplate.initDeepSeek(allocator);
     // Opt-in empty-think generation prompt (HF enable_thinking=false parity).
@@ -306,7 +376,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         else
             .preload;
 
-    const vtable = try loader(allocator, config_content, config.model_path, ctx, stream, io, .{
+    const vtable = loader(allocator, config_content, config.model_path, ctx, stream, io, .{
         .enabled = config.smelt,
         .load_fraction = config.smelt_experts,
         .load_mode = smelt_load_mode,
@@ -314,7 +384,10 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         .mlock_backbone = config.mlock_backbone,
         .packed_dir = config.expert_packed_dir,
         .max_parallel = config.expert_parallel,
-    });
+    }) catch |err| {
+        std.log.err("Cannot load {s} weights from {s}: {}", .{ arch_name, config.model_path, err });
+        return err;
+    };
 
     // Extract DSV4 model for direct generate() — matches CLI path.
     var dsv4_model: ?*dsv4_mod.DSV4Model = null;
@@ -354,7 +427,8 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
     // GLM-5.3 / Qwen3.8 keep their caches internal (KDA/MLA / GDN+attn state
     // in the serving model); skip the engine KV-cache array entirely.
     const is_glm53 = std.mem.eql(u8, arch_name, "Glm5NextForConditionalGeneration");
-    const is_internal_cache = is_glm53 or std.mem.eql(u8, arch_name, "Qwen3_5ForConditionalGeneration");
+    const is_internal_cache = is_glm53 or std.mem.eql(u8, arch_name, "Qwen3_5ForConditionalGeneration") or
+        std.mem.eql(u8, arch_name, "Inkling2LoopForConditionalGeneration");
 
     // 5. Create KV caches using model config + auto max_kv_size
     const mc = vtable.config;
@@ -450,6 +524,38 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         }
     }
 
+    const is_inkling = std.mem.eql(u8, arch_name, "Inkling2LoopForConditionalGeneration");
+    const total_memory = memory_mod.getSystemMemoryBytes();
+    const cache_limit: ?u64 = if (config.mlx_cache_limit_mb) |mb|
+        @as(u64, mb) << 20
+    else if (is_inkling)
+        inklingDefaultCacheLimit(total_memory)
+    else
+        null;
+    if (cache_limit) |limit| {
+        _ = try mlx_memory.setCacheLimit(@intCast(limit));
+        std.log.info("MLX cache limit: {d} MiB", .{limit >> 20});
+    }
+    var context_limit: usize = 0;
+    if (is_inkling) {
+        var inkling_cfg = try inkling2_loader.parseInkling2Config(allocator, config_content);
+        defer inkling_cfg.deinit();
+        const weight_bytes = try mlx_memory.getActiveMemory();
+        const prefix_bytes: u64 = if (config.prefix_cache_entries > 0) @as(u64, config.prefix_cache_mb) << 20 else 0;
+        const inkling: *inkling2_adapter.Inkling2VTableAdapter = @ptrCast(@alignCast(vtable.ptr));
+        inkling.model.kv_bits = config.inkling_kv_bits;
+        context_limit = inkling2_mod.contextTokenLimit(&inkling_cfg, total_memory, weight_bytes, cache_limit.?, prefix_bytes, config.inkling_kv_bits);
+        std.log.info("Inkling context limit: {d} tokens ({s} KV, model_max_length {d}, {d:.1} GiB memory, {d:.1} GiB weights, {d:.1} GiB MLX cache, {d:.1} GiB prefix snapshots, 4 GiB reserved)", .{
+            context_limit,
+            inkling2_loader.kvDtypeName(config.inkling_kv_bits),
+            inkling_cfg.model_max_length,
+            @as(f64, @floatFromInt(total_memory)) / (1 << 30),
+            @as(f64, @floatFromInt(weight_bytes)) / (1 << 30),
+            @as(f64, @floatFromInt(cache_limit.?)) / (1 << 30),
+            @as(f64, @floatFromInt(prefix_bytes)) / (1 << 30),
+        });
+        if (context_limit == 0) return error.InsufficientMemoryForContext;
+    }
     // 7. Initialize ModelPool
     const system_mem = memory_mod.getSystemMemoryBytes();
     const pool_budget = if (system_mem > 0) system_mem / 2 else 16 * 1024 * 1024 * 1024;
@@ -461,7 +567,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
     const block_manager = scheduler_mod.BlockManager.init(total_kv_blocks);
 
     std.log.info("Model loaded: {s} ({d} layers, {d} kv_heads, {d} head_dim, max_seq={d})", .{
-        arch_name, mc.num_layers, mc.num_kv_heads, mc.head_dim, effective_max_seq,
+        arch_name, mc.num_layers, mc.num_kv_heads, mc.head_dim, if (context_limit > 0) context_limit else effective_max_seq,
     });
 
     // Qwen3.5: multi-EOS stop tokens from the model config (engine stops on
@@ -473,6 +579,8 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         if (qwen_cfg.eos_token_ids.len > 0) {
             stop_tokens = try allocator.dupe(u32, qwen_cfg.eos_token_ids);
         }
+    } else if (std.mem.eql(u8, arch_name, "Inkling2LoopForConditionalGeneration")) {
+        stop_tokens = try parseEosTokenIds(allocator, config_content);
     }
 
     var server_state = ServerState{
@@ -485,7 +593,9 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         .tokenizer_backend = tokenizer_backend,
         .model_name = model_name,
         .start_time_unix = start_time_unix,
-        .max_model_len = parseMaxPositionEmbeddings(config_content),
+        .max_model_len = if (context_limit > 0) context_limit else parseMaxPositionEmbeddings(config_content),
+        .context_limit = context_limit,
+        .inkling = if (is_inkling) @ptrCast(@alignCast(vtable.ptr)) else null,
         .chat_template = chat_template,
         .caches = caches,
         .model_pool = model_pool,

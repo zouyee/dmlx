@@ -21,6 +21,7 @@ pub const streaming = @import("tokenizer/streaming.zig");
 
 // Re-exports for convenience
 pub const TokenizerStrategy = interface.TokenizerStrategy;
+pub const freeTokenPieces = interface.freeTokenPieces;
 pub const GreedyTokenizer = greedy.GreedyTokenizer;
 pub const BpeTokenizer = bpe.BpeTokenizer;
 pub const ChatTemplate = chat_template.ChatTemplate;

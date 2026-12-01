@@ -11,8 +11,10 @@ const config_mod = @import("config.zig");
 const utils_mod = @import("utils.zig");
 const state_mod = @import("state.zig");
 const vision_prompt = @import("../vision_prompt.zig");
-const qwen38_preprocess = @import("../vision/qwen38_preprocess.zig");
 const metrics_mod = @import("metrics.zig");
+const inkling_output = @import("inkling_output.zig");
+const streaming_mod = @import("streaming.zig");
+const grammar = @import("../grammar/mod.zig");
 const jsonEscapeInto = utils_mod.jsonEscapeInto;
 
 const ServerConfig = config_mod.ServerConfig;
@@ -36,10 +38,8 @@ pub const ChatCompletionRequest = struct {
     seed: ?u64 = null,
     /// Optional stop strings — generation stops when any of these are produced.
     stop: ?[]const []const u8 = null,
-    /// Optional response format constraint for guided decoding.
-    /// When `type` is "json_schema", the `schema` field contains a JSON schema string.
-    /// When `type` is "regex", the `schema` field contains a regex pattern.
-    /// Currently parsed but not enforced — see TODO comments in generation functions.
+    /// OpenAI response_format: "text", "json_object" or "json_schema"
+    /// (`json_schema.schema`). Enforced by guided decoding.
     response_format: ?ResponseFormat = null,
     /// Optional tool definitions for function calling.
     /// When provided, the model output is scanned for tool call patterns.
@@ -52,6 +52,8 @@ pub const ChatCompletionRequest = struct {
     /// usage chunk (empty choices) before [DONE], per the OpenAI streaming
     /// contract. Agent harnesses (pi-ai/dsh) read it for token accounting.
     stream_options: ?StreamOptions = null,
+    /// OpenAI reasoning_effort; Inkling maps it through its template effort_map.
+    reasoning_effort: ?[]const u8 = null,
 
     pub const StreamOptions = struct {
         include_usage: ?bool = null,
@@ -67,13 +69,15 @@ pub const ChatCompletionRequest = struct {
         tool_calls: ?std.json.Value = null,
         /// Present on role=tool messages; accepted for schema compatibility.
         tool_call_id: ?[]const u8 = null,
-        /// Present on some clients' tool messages; accepted and unused.
+        /// Tool name on role=tool messages (Inkling renders it in the header).
         name: ?[]const u8 = null,
+        /// Prior assistant thinking (Inkling re-renders it as a thinking block).
+        reasoning_content: ?[]const u8 = null,
     };
 
     pub const ResponseFormat = struct {
-        type: []const u8, // "json_schema" or "regex"
-        schema: ?[]const u8 = null, // JSON schema string or regex pattern
+        type: []const u8,
+        json_schema: ?std.json.Value = null,
     };
 
     pub const ToolDefinition = struct {
@@ -154,7 +158,44 @@ pub fn validateChatRequest(allocator: std.mem.Allocator, req: ChatCompletionRequ
         };
         return try invalidRequestJson(allocator, @errorName(err), msg);
     };
+    const schema = guidedSchemaText(allocator, req) catch |err| {
+        const msg: []const u8 = switch (err) {
+            error.UnsupportedResponseFormat => "response_format type must be 'text', 'json_object' or 'json_schema'",
+            error.MissingSchema => "response_format 'json_schema' needs a 'json_schema.schema' object",
+            else => return err,
+        };
+        return try invalidRequestJson(allocator, @errorName(err), msg);
+    };
+    defer if (schema) |text| allocator.free(text);
+    if (schema) |text| {
+        var diag: grammar.Diagnostic = .{};
+        grammar.validate(allocator, text, &diag) catch |err| {
+            if (err != error.UnsupportedSchema) return err;
+            const escaped = try std.json.Stringify.valueAlloc(allocator, diag.message(), .{});
+            defer allocator.free(escaped);
+            return try std.fmt.allocPrint(allocator,
+                \\{{"error":{{"message":{s},"type":"invalid_request_error","code":"unsupported_schema"}}}}
+            , .{escaped});
+        };
+    }
     return null;
+}
+/// Schema text the request's response_format asks the output to match;
+/// null for no constraint. Caller frees.
+pub fn guidedSchemaText(allocator: std.mem.Allocator, req: ChatCompletionRequest) !?[]u8 {
+    const rf = req.response_format orelse return null;
+    if (std.mem.eql(u8, rf.type, "text")) return null;
+    if (std.mem.eql(u8, rf.type, "json_object")) return try allocator.dupe(u8, grammar.json_object_schema);
+    if (!std.mem.eql(u8, rf.type, "json_schema")) return error.UnsupportedResponseFormat;
+    const js = rf.json_schema orelse return error.MissingSchema;
+    if (js != .object) return error.MissingSchema;
+    const schema = js.object.get("schema") orelse return error.MissingSchema;
+    if (schema != .object and schema != .bool) return error.MissingSchema;
+    return try std.json.Stringify.valueAlloc(allocator, schema, .{});
+}
+/// Where the JSON value sits in this model's output.
+pub fn guidedFrame(state: *const ServerState) grammar.Frame {
+    return if (state.chat_template.template_type == .inkling) .inkling else .plain;
 }
 
 /// Extract the text of one message and collect any image inputs. Content
@@ -233,8 +274,8 @@ fn loadImageRef(
         const buf = try allocator.alloc(u8, size);
         errdefer allocator.free(buf);
         std.base64.standard.Decoder.decode(buf, b64) catch return error.BadImageUrl;
-        try decoded.append(allocator, buf);
         try images.append(allocator, .{ .bytes = buf });
+        try decoded.append(allocator, buf);
         return;
     }
     if (std.mem.startsWith(u8, url, "/")) {
@@ -255,6 +296,26 @@ pub const PreparedPrompt = struct {
         if (self.vision) |*v| v.deinit(allocator);
     }
 };
+
+pub fn promptPreparationErrorMessage(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.VisionNotSupported => "vision input is not supported by the loaded model",
+        error.ImageTooLarge => "image exceeds the encoded-size or model token limit",
+        error.ImageDecodeFailed => "image decoding failed or the format is unsupported",
+        error.InvalidImageDimensions => "image has invalid dimensions",
+        error.FileTooLarge => "image file exceeds the 64MB limit",
+        error.AspectRatioTooExtreme => "image aspect ratio exceeds the model limit",
+        error.BadImageUrl => "unsupported image_url (data:...;base64 URLs and absolute file paths only)",
+        error.InvalidContent => "invalid message content (string or text/image_url parts only)",
+        error.TooManyImages => "too many images in one request (maximum 4)",
+        error.ImageBudgetExceeded => "request exceeds the total image token budget (4096)",
+        error.InvalidInklingImageBlock => "invalid generated image block",
+        error.InklingImageRoleNotSupported => "image content is only supported for user messages",
+        error.ImageBlockMismatch => "image placeholders do not match the encoded image features",
+        error.InvalidReasoningEffort => "reasoning_effort must be one of none, minimal, low, medium, high, xhigh, max",
+        else => null,
+    };
+}
 
 /// Build the chat-template prompt from OpenAI messages, handling both
 /// string content and array content parts. Image parts run through the
@@ -289,7 +350,7 @@ pub fn preparePrompt(
     }
 
     if (images.items.len == 0) {
-        const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, null);
+        const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, null, req.reasoning_effort);
         return .{ .tokens = tokens, .vision = null };
     }
 
@@ -302,20 +363,13 @@ pub fn preparePrompt(
     // last user message (the old behavior) relocates the image on every turn,
     // so an earlier turn's prompt is never a token prefix of the next one and
     // the model-side prefix snapshot can never hit.
-    const inserts = try buildVisionInserts(allocator, req.messages.len, img_counts, proc.data.blocks);
+    const inserts = try buildVisionInserts(allocator, req.messages.len, img_counts, proc.data.blocks, vops.block_format);
     defer freeVisionInserts(allocator, inserts);
 
-    const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, inserts);
+    const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, inserts, req.reasoning_effort);
     errdefer allocator.free(tokens);
     try vision_prompt.validatePadCount(tokens, vops.image_token_id, proc.n_pads);
     return .{ .tokens = tokens, .vision = proc.data };
-}
-
-/// One "<|vision_start|><|image_pad|>*n<|vision_end|>" literal block.
-fn appendImageBlock(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, n_pads: usize) !void {
-    try buf.appendSlice(allocator, "<|vision_start|>");
-    for (0..n_pads) |_| try buf.appendSlice(allocator, "<|image_pad|>");
-    try buf.appendSlice(allocator, "<|vision_end|>");
 }
 
 /// Per-image pad count from its merge-divided grid (t * h_merge * w_merge).
@@ -332,6 +386,7 @@ fn buildVisionInserts(
     n_messages: usize,
     img_counts: []const usize,
     grids: []const [3]i32,
+    format: generation_mod.VisionBlockFormat,
 ) ![]const []const u8 {
     const inserts = try allocator.alloc([]const u8, n_messages);
     var built: usize = 0;
@@ -349,7 +404,7 @@ fn buildVisionInserts(
         var buf = std.ArrayList(u8).empty;
         errdefer buf.deinit(allocator);
         for (0..img_counts[i]) |_| {
-            try appendImageBlock(&buf, allocator, gridPads(grids[img_idx]));
+            try vision_prompt.appendImageBlock(&buf, allocator, format, gridPads(grids[img_idx]));
             img_idx += 1;
         }
         inserts[i] = try buf.toOwnedSlice(allocator);
@@ -371,12 +426,9 @@ fn freeVisionInserts(allocator: std.mem.Allocator, inserts: []const []const u8) 
 /// template + tokenizer as preparePrompt, so the result equals the chat
 /// path's usage.prompt_tokens for the same messages.
 ///
-/// Image semantics: image parts are preprocessed (smart_resize + patch
-/// count) but do NOT run the ViT tower — each image contributes exactly its
-/// n_image_pad <|image_pad|> tokens inside the standard
-/// <|vision_start|>...<|vision_end|> block (identical to what the real
-/// generation prompt carries). Pad counting currently uses the Qwen3.8
-/// preprocessor; a request with images on a model without vision ops
+/// Image semantics: image parts use the model's preprocessor but do NOT run
+/// its ViT tower. The generated block and placeholder count are identical to
+/// the generation prompt. A request with images on a model without vision ops
 /// returns error.VisionNotSupported.
 pub fn countPromptTokens(
     allocator: std.mem.Allocator,
@@ -408,14 +460,16 @@ pub fn countPromptTokens(
     }
 
     if (images.items.len == 0) {
-        const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, null);
+        const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, null, req.reasoning_effort);
         defer allocator.free(tokens);
         return tokens.len;
     }
 
     // Preprocess-only pad counting (no tower forward — token count needs
     // just the grid, and the tower would waste a GPU forward per image).
-    _ = state.vtable.vision orelse return error.VisionNotSupported;
+    const vops = state.vtable.vision orelse return error.VisionNotSupported;
+    try vision_prompt.validateImageBudget(images.items.len, 0);
+    var total_image_tokens: usize = 0;
     const inserts = try allocator.alloc([]const u8, req.messages.len);
     var n_inserts: usize = 0;
     defer {
@@ -434,19 +488,17 @@ pub fn countPromptTokens(
         var buf = std.ArrayList(u8).empty;
         errdefer buf.deinit(allocator);
         for (0..img_counts[i]) |_| {
-            var pp = switch (images.items[img_idx]) {
-                .path => |p| try qwen38_preprocess.preprocessImageFile(allocator, state.ctx, p),
-                .bytes => |b| try qwen38_preprocess.preprocessImageBytes(allocator, state.ctx, b),
-            };
-            defer pp.deinit();
-            try appendImageBlock(&buf, allocator, pp.n_image_pad);
+            const info = try vops.inspectImage(state.vtable.ptr, images.items[img_idx]);
+            total_image_tokens = std.math.add(usize, total_image_tokens, info.n_pads) catch return error.ImageBudgetExceeded;
+            try vision_prompt.validateImageBudget(images.items.len, total_image_tokens);
+            try vision_prompt.appendImageBlock(&buf, allocator, vops.block_format, info.n_pads);
             img_idx += 1;
         }
         inserts[i] = try buf.toOwnedSlice(allocator);
         n_inserts += 1;
     }
 
-    const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, inserts);
+    const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, inserts, req.reasoning_effort);
     defer allocator.free(tokens);
     return tokens.len;
 }
@@ -466,8 +518,9 @@ fn tokenizeMessages(
     texts: []const []const u8,
     extra_system: ?[]const u8,
     vision: ?[]const []const u8,
+    reasoning_effort: ?[]const u8,
 ) ![]u32 {
-    const family = tool_calling_mod.detectFamily(state.model_name);
+    const family = toolFamily(state, state.model_name);
     var messages = std.ArrayList(root.tokenizer.ChatMessage).empty;
     defer messages.deinit(allocator);
     var merged: ?[]u8 = null;
@@ -483,7 +536,7 @@ fn tokenizeMessages(
         parsed_args.deinit(allocator);
     }
     if (extra_system) |sys| {
-        try messages.append(allocator, .{ .role = "system", .content = sys });
+        try messages.append(allocator, .{ .role = if (family == .inkling) "tool_declare" else "system", .content = sys });
     }
     for (texts, 0..) |t, i| {
         var content = t;
@@ -492,6 +545,38 @@ fn tokenizeMessages(
             if (v[i].len > 0) {
                 merged = try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ v[i], t });
                 content = merged.?;
+            }
+        }
+        var name: []const u8 = "";
+        var call_blocks: []const u8 = "";
+        if (family == .inkling) {
+            if (std.mem.eql(u8, role, "tool")) {
+                name = req_messages[i].name orelse inklingToolName(req_messages, req_messages[i].tool_call_id) orelse "";
+            } else if (std.mem.eql(u8, role, "assistant")) {
+                if (req_messages[i].tool_calls) |tc| {
+                    var buf = std.ArrayList(u8).empty;
+                    errdefer buf.deinit(allocator);
+                    if (tc == .array) for (tc.array.items) |call| {
+                        const fn_v = if (call == .object) call.object.get("function") orelse continue else continue;
+                        if (fn_v != .object) continue;
+                        const name_v = fn_v.object.get("name") orelse continue;
+                        if (name_v != .string) continue;
+                        var args_val: ?std.json.Value = null;
+                        if (fn_v.object.get("arguments")) |a| switch (a) {
+                            .string => |str| {
+                                const p = std.json.parseFromSlice(std.json.Value, allocator, str, .{ .parse_numbers = false }) catch return error.InvalidContent;
+                                try parsed_args.append(allocator, p);
+                                args_val = p.value;
+                            },
+                            .object => args_val = a,
+                            else => {},
+                        };
+                        try tool_calling_mod.appendInklingNativeCall(&buf, allocator, name_v.string, args_val);
+                    };
+                    const owned_calls = try buf.toOwnedSlice(allocator);
+                    try owned.append(allocator, owned_calls);
+                    call_blocks = owned_calls;
+                }
             }
         }
         if (family == .qwen) {
@@ -533,11 +618,44 @@ fn tokenizeMessages(
                 }
             }
         }
-        try messages.append(allocator, .{ .role = role, .content = content });
+        try messages.append(allocator, .{
+            .role = role,
+            .content = content,
+            .has_vision = if (vision) |v| v[i].len > 0 else false,
+            .name = name,
+            .reasoning_content = if (family == .inkling) req_messages[i].reasoning_content orelse "" else "",
+            .tool_calls = call_blocks,
+        });
     }
-    const prompt_text = try state.chat_template.apply(messages.items, true);
+    const prompt_text = try state.chat_template.applyWithEffort(messages.items, true, reasoning_effort);
     defer allocator.free(prompt_text);
     return tokenizeWithPrefixReuse(allocator, state, prompt_text);
+}
+
+/// Tool name for a role=tool message, from the assistant call it answers.
+fn inklingToolName(req_messages: []const ChatCompletionRequest.Message, tool_call_id: ?[]const u8) ?[]const u8 {
+    const id = tool_call_id orelse return null;
+    for (req_messages) |m| {
+        const tc = m.tool_calls orelse continue;
+        if (tc != .array) continue;
+        for (tc.array.items) |call| {
+            if (call != .object) continue;
+            const cid = call.object.get("id") orelse continue;
+            if (cid != .string or !std.mem.eql(u8, cid.string, id)) continue;
+            const f = call.object.get("function") orelse continue;
+            if (f != .object) continue;
+            const n = f.object.get("name") orelse continue;
+            if (n == .string) return n.string;
+        }
+    }
+    return null;
+}
+
+/// Tool-call family for a request: the loaded template decides for
+/// Inkling (its markup is model-specific), else the model name.
+pub fn toolFamily(state: *const ServerState, model: []const u8) tool_calling_mod.ModelFamily {
+    if (state.chat_template.template_type == .inkling) return .inkling;
+    return tool_calling_mod.detectFamily(model);
 }
 
 // ------------------------------------------------------------------
@@ -655,11 +773,29 @@ fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState, pr
 // Tool-calling prompt injection (shared by streaming + non-streaming)
 // ------------------------------------------------------------------
 
+/// Error body for a chat request whose prompt plus max_tokens exceeds the
+/// server's context limit, or whose prompt cannot be prepared; null when it
+/// fits. Runs before any engine work so the caller can answer 400.
+pub fn contextLimitRejection(allocator: std.mem.Allocator, state: *ServerState, request: ChatCompletionRequest, server_config: ServerConfig) !?[]u8 {
+    if (state.context_limit == 0) return null;
+    var req = request;
+    resolveToolChoice(&req) catch unreachable;
+    const tool_system = try buildToolSystem(allocator, state, req);
+    defer if (tool_system) |ts| allocator.free(ts);
+    const prompt_tokens = countPromptTokens(allocator, state, req, tool_system) catch |err| {
+        const msg = promptPreparationErrorMessage(err) orelse return err;
+        return try invalidRequestJson(allocator, @errorName(err), msg);
+    };
+    const max_tokens = if (req.max_tokens orelse req.max_completion_tokens) |mt| @min(mt, @as(u32, @intCast(server_config.max_tokens))) else server_config.max_tokens;
+    const msg = (try state.contextLimitMessage(allocator, prompt_tokens, max_tokens)) orelse return null;
+    defer allocator.free(msg);
+    return try invalidRequestJson(allocator, "context_length_exceeded", msg);
+}
 /// Build the tool-calling system prompt for a request, or null when the
 /// request carries no usable tool definitions. Caller owns the string.
-pub fn buildToolSystem(allocator: std.mem.Allocator, req: ChatCompletionRequest) !?[]u8 {
+pub fn buildToolSystem(allocator: std.mem.Allocator, state: *const ServerState, req: ChatCompletionRequest) !?[]u8 {
     const tools = req.tools orelse return null;
-    const family = tool_calling_mod.detectFamily(req.model);
+    const family = toolFamily(state, req.model);
     var tool_defs = std.ArrayList(tool_calling_mod.ToolDefinition).empty;
     defer {
         for (tool_defs.items) |*td| {
@@ -685,7 +821,8 @@ pub fn buildToolSystem(allocator: std.mem.Allocator, req: ChatCompletionRequest)
     return try tool_calling_mod.buildToolSystemPrompt(allocator, tool_defs.items, family);
 }
 
-pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *ServerState, request_json: []const u8, server_config: ServerConfig) ![]u8 {
+/// `connection`, when given, is watched for a client disconnect.
+pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *ServerState, connection: ?std.Io.net.Stream, request_json: []const u8, server_config: ServerConfig) ![]u8 {
     const t_entry = std.c.mach_absolute_time();
     // 1. Parse request
     const parsed = try std.json.parseFromSlice(ChatCompletionRequest, allocator, request_json, .{ .ignore_unknown_fields = true });
@@ -711,16 +848,10 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
     // tokenize. Tool definitions inject a leading system prompt.
     var tool_system: ?[]u8 = null;
     defer if (tool_system) |ts| allocator.free(ts);
-    tool_system = try buildToolSystem(allocator, req);
+    tool_system = try buildToolSystem(allocator, state, req);
 
     var prepared = preparePrompt(allocator, state, req, tool_system) catch |err| {
-        const msg: []const u8 = switch (err) {
-            error.VisionNotSupported => "vision input is not supported by the loaded model",
-            error.ImageTooLarge => "decoded image exceeds the 20MB limit",
-            error.BadImageUrl => "unsupported image_url (data:...;base64 URLs and absolute file paths only)",
-            error.InvalidContent => "invalid message content (string or text/image_url parts only)",
-            else => return err,
-        };
+        const msg = promptPreparationErrorMessage(err) orelse return err;
         return try std.fmt.allocPrint(allocator,
             \\{{"error":{{"message":"{s}","type":"invalid_request_error","code":"{s}"}}}}
         , .{ msg, @errorName(err) });
@@ -733,7 +864,9 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
     const max_tokens = if (req.max_tokens orelse req.max_completion_tokens) |mt| @min(mt, @as(u32, @intCast(server_config.max_tokens))) else server_config.max_tokens;
     const temperature = req.temperature orelse server_config.temperature;
     const seed = req.seed orelse @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toMilliseconds()));
-
+    // Freed after the engine releases the request (declared before its defer).
+    const guided_schema = try guidedSchemaText(allocator, req);
+    defer if (guided_schema) |text| allocator.free(text);
     const request_config = engine.RequestConfig{
         .prompt_tokens = prompt_tokens,
         .max_tokens = max_tokens,
@@ -745,14 +878,8 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
         .stop_tokens = state.stop_tokens,
         .streaming = false,
         .model_name = req.model,
-        .guided_json_schema = if (req.response_format) |rf| blk: {
-            if (std.mem.eql(u8, rf.type, "json_schema")) break :blk rf.schema;
-            break :blk null;
-        } else null,
-        .guided_regex = if (req.response_format) |rf| blk: {
-            if (std.mem.eql(u8, rf.type, "regex")) break :blk rf.schema;
-            break :blk null;
-        } else null,
+        .guided_json_schema = guided_schema,
+        .guided_frame = guidedFrame(state),
         .vision = prepared.vision,
     };
 
@@ -771,6 +898,8 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
 
     _ = state.active_requests.fetchAdd(1, .monotonic);
     defer _ = state.active_requests.fetchSub(1, .monotonic);
+    var watch_future = if (connection) |conn| try io.concurrent(streaming_mod.watchDisconnect, .{ io, conn, req_state }) else null;
+    defer if (watch_future) |*f| f.cancel(io);
 
     const t_queued = std.c.mach_absolute_time();
     req_state.queued_time_ns = @intCast(t_queued);
@@ -840,29 +969,39 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
     // (DeepSeek/OpenRouter convention) so clients render collapsible
     // thinking instead of mixing it into the answer. Tool detection runs on
     // the post-think content only.
+    const family = toolFamily(state, req.model);
     var content_text = final_text;
-    var reasoning_json: ?[]u8 = null;
-    defer if (reasoning_json) |r| allocator.free(r);
-    if (!state.chat_template.empty_think and tool_calling_mod.detectFamily(req.model) == .qwen) {
+    var reasoning: []const u8 = "";
+    var tool_text = final_text;
+    var inkling = InklingSplit.init(allocator);
+    defer inkling.deinit();
+    if (family == .inkling) {
+        try inkling.run(final_text, tool_system != null);
+        content_text = inkling.content.items;
+        reasoning = inkling.splitter.reasoning.items;
+        tool_text = inkling.splitter.tool.items;
+    } else if (!state.chat_template.empty_think and family == .qwen) {
         if (std.mem.indexOf(u8, final_text, "</think>")) |p| {
-            const reasoning = final_text[0..p];
+            reasoning = final_text[0..p];
             var rest = final_text[p + "</think>".len ..];
             if (std.mem.startsWith(u8, rest, "\n\n")) rest = rest[2..];
             content_text = rest;
-            if (reasoning.len > 0) {
-                var esc_r = std.ArrayList(u8).empty;
-                defer esc_r.deinit(allocator);
-                try jsonEscapeInto(&esc_r, allocator, reasoning);
-                reasoning_json = try std.fmt.allocPrint(allocator, ",\"reasoning_content\":\"{s}\"", .{esc_r.items});
-            }
+            tool_text = rest;
         }
     }
+    var reasoning_json: ?[]u8 = null;
+    defer if (reasoning_json) |r| allocator.free(r);
+    if (reasoning.len > 0) {
+        var esc_r = std.ArrayList(u8).empty;
+        defer esc_r.deinit(allocator);
+        try jsonEscapeInto(&esc_r, allocator, reasoning);
+        reasoning_json = try std.fmt.allocPrint(allocator, ",\"reasoning_content\":\"{s}\"", .{esc_r.items});
+    }
 
-    // 8. Tool calling loop (single round)
-    if (req.tools) |tools| {
-        _ = tools;
-        const family = tool_calling_mod.detectFamily(req.model);
-        if (try tool_calling_mod.parse(allocator, content_text, family)) |parse_result| {
+    // 8. Tool calling loop (single round). `tools: []` builds no tool
+    // prompt and must not enable tool parsing.
+    if (tool_system != null) {
+        if (try tool_calling_mod.parse(allocator, tool_text, family)) |parse_result| {
             defer parse_result.deinit();
 
             if (parse_result.calls.len > 0) {
@@ -893,12 +1032,22 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
                 const tool_calls_json = try formatToolCallsJson(allocator, parse_result.calls);
                 defer allocator.free(tool_calls_json);
 
+                var content_json = std.ArrayList(u8).empty;
+                defer content_json.deinit(allocator);
+                const call_content = if (family == .inkling) content_text else "";
+                if (call_content.len > 0) {
+                    try content_json.append(allocator, '"');
+                    try jsonEscapeInto(&content_json, allocator, call_content);
+                    try content_json.append(allocator, '"');
+                } else try content_json.appendSlice(allocator, "null");
                 return try std.fmt.allocPrint(allocator,
-                    \\{{"id":"chatcmpl-{d}","object":"chat.completion","created":{d},"model":"{s}","choices":[{{"index":0,"message":{{"role":"assistant","content":null,"tool_calls":{s}}},"finish_reason":"tool_calls"}}],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d}}}}}
+                    \\{{"id":"chatcmpl-{d}","object":"chat.completion","created":{d},"model":"{s}","choices":[{{"index":0,"message":{{"role":"assistant","content":{s}{s},"tool_calls":{s}}},"finish_reason":"tool_calls"}}],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d}}}}}
                 , .{
                     created,
                     created,
                     req.model,
+                    content_json.items,
+                    reasoning_json orelse "",
                     tool_calls_json,
                     prompt_tokens.len,
                     new_tokens_len,
@@ -930,6 +1079,39 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
         prompt_tokens.len + new_tokens_len,
     });
 }
+
+/// Inkling output split for whole-response endpoints. Invoke blocks that
+/// are not consumed as tool calls (tool mode off, or unparseable) are kept
+/// in `content` verbatim so no generated text is dropped.
+pub const InklingSplit = struct {
+    splitter: inkling_output.Splitter,
+    content: std.ArrayList(u8) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) InklingSplit {
+        return .{ .splitter = inkling_output.Splitter.init(allocator) };
+    }
+
+    pub fn deinit(self: *InklingSplit) void {
+        self.content.deinit(self.splitter.allocator);
+        self.splitter.deinit();
+    }
+
+    pub fn run(self: *InklingSplit, text: []const u8, tool_mode: bool) !void {
+        const allocator = self.splitter.allocator;
+        try self.splitter.feed(text);
+        try self.splitter.finish();
+        try self.content.appendSlice(allocator, self.splitter.content.items);
+        const tools = self.splitter.tool.items;
+        if (tools.len == 0) return;
+        if (tool_mode) {
+            if (try tool_calling_mod.parse(allocator, tools, .inkling)) |pr| {
+                pr.deinit();
+                return;
+            }
+        }
+        try self.content.appendSlice(allocator, tools);
+    }
+};
 
 // ------------------------------------------------------------------
 // SSE streaming completion handler (using Generation API streamGenerate)

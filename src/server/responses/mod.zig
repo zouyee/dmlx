@@ -23,6 +23,7 @@ const sse_mod = @import("../sse.zig");
 const streaming_mod = @import("../streaming.zig");
 const metrics_mod = @import("../metrics.zig");
 const openai_mod = @import("../openai.zig");
+const inkling_output = @import("../inkling_output.zig");
 
 pub const translate = @import("translate.zig");
 pub const format = @import("format.zig");
@@ -89,7 +90,7 @@ pub fn handleResponses(
         return;
     }
 
-    const chat_response = try openai_mod.generateChatCompletion(allocator, io, state, translated.body, server_config);
+    const chat_response = try openai_mod.generateChatCompletion(allocator, io, state, connection, translated.body, server_config);
     defer allocator.free(chat_response);
 
     // generateChatCompletion reports validation/generation failures as an
@@ -190,18 +191,12 @@ fn handleResponsesStream(
     // non-streaming path) so the model knows the native call format.
     var tool_system: ?[]u8 = null;
     defer if (tool_system) |ts| allocator.free(ts);
-    tool_system = try openai_mod.buildToolSystem(allocator, req);
+    tool_system = try openai_mod.buildToolSystem(allocator, state, req);
 
     // Build the prompt BEFORE committing SSE headers so preparation
     // failures still surface as a clean HTTP 400.
     var prepared = openai_mod.preparePrompt(allocator, state, req, tool_system) catch |err| {
-        const msg: []const u8 = switch (err) {
-            error.VisionNotSupported => "vision input is not supported by the loaded model",
-            error.ImageTooLarge => "decoded image exceeds the 20MB limit",
-            error.BadImageUrl => "unsupported image_url (data:...;base64 URLs and absolute file paths only)",
-            error.InvalidContent => "invalid message content",
-            else => "prompt preparation failed",
-        };
+        const msg = openai_mod.promptPreparationErrorMessage(err) orelse "prompt preparation failed";
         const err_body = try openai_mod.invalidRequestJson(allocator, @errorName(err), msg);
         defer allocator.free(err_body);
         status_out.* = 400;
@@ -212,6 +207,14 @@ fn handleResponsesStream(
     const prompt_tokens = prepared.tokens;
 
     const max_tokens = if (req.max_tokens) |mt| @min(mt, @as(u32, @intCast(server_config.max_tokens))) else server_config.max_tokens;
+    if (try state.contextLimitMessage(allocator, prompt_tokens.len, max_tokens)) |msg| {
+        defer allocator.free(msg);
+        const err_body = try openai_mod.invalidRequestJson(allocator, "context_length_exceeded", msg);
+        defer allocator.free(err_body);
+        status_out.* = 400;
+        try http_mod.writeJsonResponse(connection, io, 400, err_body);
+        return;
+    }
     const temperature = req.temperature orelse server_config.temperature;
     const seed = req.seed orelse @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toMilliseconds()));
 
@@ -263,6 +266,11 @@ fn handleResponsesStream(
     var all_text = std.ArrayList(u8).empty;
     defer all_text.deinit(allocator);
     var finish_reason: []const u8 = "stop";
+    const family = openai_mod.toolFamily(state, req.model);
+    // Inkling: only text blocks reach output_text; thinking is dropped and
+    // invoke blocks are parsed at end of stream.
+    var inkling: ?inkling_output.Splitter = if (family == .inkling) inkling_output.Splitter.init(allocator) else null;
+    defer if (inkling) |*sp| sp.deinit();
 
     while (true) {
         // Any failure inside this loop (write error, cancellation, OOM)
@@ -276,14 +284,21 @@ fn handleResponsesStream(
         };
         if (event) |e| {
             defer if (e.token_text.len > 0) allocator.free(e.token_text);
-            if (e.token_text.len > 0) {
+            var delta: []const u8 = e.token_text;
+            if (inkling) |*sp| {
+                const c0 = sp.content.items.len;
+                try sp.feed(e.token_text);
+                if (e.is_final) try sp.finish();
+                delta = sp.content.items[c0..];
+            }
+            if (delta.len > 0) {
                 if (has_tools) {
                     // Buffer: tool-call markup must never leak into text
                     // deltas. The parse-vs-stream decision is made once the
                     // full output is available, after the loop.
-                    try all_text.appendSlice(allocator, e.token_text);
+                    try all_text.appendSlice(allocator, delta);
                 } else {
-                    deliverResponsesDelta(&sse, allocator, &all_text, e.token_text, resp_id, msg_id) catch |err| {
+                    deliverResponsesDelta(&sse, allocator, &all_text, delta, resp_id, msg_id) catch |err| {
                         streaming_mod.abortStream(io, req_state, allocator);
                         return err;
                     };
@@ -331,8 +346,8 @@ fn handleResponsesStream(
     // function_call items, otherwise fall through to the plain-text path
     // (the deltas were withheld, so emit the full text in one delta first).
     if (has_tools) {
-        const family = tool_calling_mod.detectFamily(req.model);
-        if (try tool_calling_mod.parse(allocator, all_text.items, family)) |parse_result| {
+        const tool_text = if (inkling) |sp| sp.tool.items else all_text.items;
+        if (try tool_calling_mod.parse(allocator, tool_text, family)) |parse_result| {
             defer parse_result.deinit();
             if (parse_result.calls.len > 0) {
                 var output = std.ArrayList(u8).empty;
@@ -376,6 +391,7 @@ fn handleResponsesStream(
                 return;
             }
         }
+        if (inkling) |sp| try all_text.appendSlice(allocator, sp.tool.items);
         // No tool call detected: deliver the withheld text, wrapped in a
         // message item so clients that track items by id (Codex errors on
         // "OutputTextDelta without active item") stay consistent.

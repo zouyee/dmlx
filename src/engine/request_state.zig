@@ -8,6 +8,8 @@ const completion_signal = @import("completion_signal.zig");
 const sampling_mod = @import("../sampling.zig");
 const generation_mod = @import("../generation.zig");
 const streaming_mod = @import("../tokenizer/streaming.zig");
+const StopMatcher = @import("stop_matcher.zig").StopMatcher;
+const grammar = @import("../grammar/mod.zig");
 
 pub const CompletionSignal = completion_signal.CompletionSignal;
 pub const TokenEvent = completion_signal.TokenEvent;
@@ -48,10 +50,11 @@ pub const RequestConfig = struct {
     model_name: []const u8 = "default",
     api_format: ApiFormat = .openai,
     speculative_ngram: ?usize = null,
-    /// Guided decoding: JSON schema constraint (null = unconstrained).
+    /// Guided decoding: JSON schema text the output must match (null =
+    /// unconstrained). Borrowed; must outlive the request.
     guided_json_schema: ?[]const u8 = null,
-    /// Guided decoding: regex pattern constraint (null = unconstrained).
-    guided_regex: ?[]const u8 = null,
+    /// Where the JSON value sits in the model's output.
+    guided_frame: grammar.Frame = .plain,
     /// Vision payload (Qwen3.8 image prompts): tower features + blocks for
     /// the vision prefill. Null for text-only requests. Ownership transfers
     /// to the RequestState.
@@ -62,7 +65,7 @@ pub const RequestConfig = struct {
 
 /// Per-request mutable state, heap-allocated and owned by the HTTP handler fiber.
 ///
-/// The Engine fiber writes to `generated_tokens`, `text_buffer`, `token_count`,
+/// The Engine fiber writes to `generated_tokens`, `stop_matcher`, `token_count`,
 /// `done`, `finish_reason`, and `error_msg` — but only through the
 /// CompletionSignal mechanism, which provides synchronization.
 pub const RequestState = struct {
@@ -90,16 +93,18 @@ pub const RequestState = struct {
     model_name: []const u8,
     /// Guided decoding: JSON schema constraint (null = unconstrained).
     guided_json_schema: ?[]const u8,
-    /// Guided decoding: regex pattern constraint (null = unconstrained).
-    guided_regex: ?[]const u8,
+    guided_frame: grammar.Frame,
+    /// Token-level constraint state, set by the engine before the first
+    /// sample of a guided request.
+    guided: ?grammar.Constraint,
     /// Vision payload for the prefill (owned; null for text-only requests).
     vision: ?generation_mod.VisionData,
 
     // --- Mutable state (written by Engine via signal, read by HTTP after signal) ---
     /// Accumulated generated tokens.
     generated_tokens: std.ArrayList(u32),
-    /// Decoded text buffer for stop-string detection.
-    text_buffer: std.ArrayList(u8),
+    /// Stop-string matcher for batched decode (null without stop strings).
+    stop_matcher: ?StopMatcher,
     /// Incremental detokenizer for streaming requests (lazily created by the
     /// engine on the first streamed token; null for non-streaming requests).
     /// Concatenating its deltas equals the full-sequence decode byte-exactly.
@@ -122,6 +127,10 @@ pub const RequestState = struct {
     sampler: SamplerConfig,
     /// Offset into prompt_tokens for incremental prefill.
     prefill_offset: usize,
+    /// Model-owned sequence state for batched decode (`ModelVTable.sequences`).
+    /// The engine creates it at prefill and frees it when the request leaves
+    /// the batch.
+    model_sequence: ?*anyopaque,
 
     // --- Synchronization ---
     /// Signal for engine→HTTP token delivery.
@@ -134,10 +143,15 @@ pub const RequestState = struct {
     /// does NOT mean the engine is done (prefix-cache store, completion
     /// logging, and token_count writes happen after the final delivery).
     engine_done: std.atomic.Value(bool),
-    /// Timestamp when request was pushed to engine queue (HTTP side).
+    /// mach_absolute_time when the request was created or pushed to the
+    /// engine queue (HTTP side).
     queued_time_ns: i128,
     /// Start timestamp (nanoseconds) for request latency tracking.
     start_time_ns: i128,
+    /// mach_absolute_time when the first token was sampled; 0 when unknown.
+    first_token_ticks: u64,
+    /// MTP draft, verify and commit time in ns; zero without speculation.
+    mtp_phase_ns: [3]u64,
 
     /// Allocate and initialize a new RequestState on the heap.
     pub fn init(allocator: std.mem.Allocator, id: u64, config: RequestConfig) !*RequestState {
@@ -160,14 +174,16 @@ pub const RequestState = struct {
             .api_format = config.api_format,
             .model_name = config.model_name,
             .guided_json_schema = config.guided_json_schema,
-            .guided_regex = config.guided_regex,
+            .guided_frame = config.guided_frame,
+            .guided = null,
             .vision = config.vision,
             .phase = .waiting,
             .seq_index = config.seq_index,
             .sampler = SamplerConfig.init(config.seed),
             .prefill_offset = 0,
+            .model_sequence = null,
             .generated_tokens = std.ArrayList(u32).empty,
-            .text_buffer = std.ArrayList(u8).empty,
+            .stop_matcher = if (config.stop_strings) |strings| (if (strings.len > 0) StopMatcher.init(strings) else null) else null,
             .stream_detok = null,
             .token_count = 0,
             .done = false,
@@ -176,8 +192,10 @@ pub const RequestState = struct {
             .completion = CompletionSignal.init(allocator),
             .cancel_requested = std.atomic.Value(bool).init(false),
             .engine_done = std.atomic.Value(bool).init(false),
-            .queued_time_ns = 0,
+            .queued_time_ns = @intCast(std.c.mach_absolute_time()),
             .start_time_ns = 0,
+            .first_token_ticks = 0,
+            .mtp_phase_ns = .{ 0, 0, 0 },
         };
         return self;
     }
@@ -188,8 +206,9 @@ pub const RequestState = struct {
         allocator.free(self.prompt_tokens);
         if (self.vision) |*vis| vis.deinit(allocator);
         self.generated_tokens.deinit(allocator);
-        self.text_buffer.deinit(allocator);
+        if (self.stop_matcher) |*m| m.deinit(allocator);
         if (self.stream_detok) |*detok| detok.deinit();
+        if (self.guided) |*g| g.deinit();
         self.completion.deinit();
         allocator.destroy(self);
     }
@@ -227,5 +246,12 @@ pub const RequestState = struct {
         while (!self.engine_done.load(.acquire)) {
             io.sleep(.fromMilliseconds(1), .awake) catch {};
         }
+    }
+
+    /// Generated token count for usage reporting. A stop string can emit the
+    /// final event before the engine writes `token_count`, so wait first.
+    pub fn finalTokenCount(self: *RequestState, io: std.Io) usize {
+        self.waitEngineDone(io);
+        return self.token_count;
     }
 };

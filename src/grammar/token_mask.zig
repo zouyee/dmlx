@@ -1,0 +1,218 @@
+//! Token vocabulary as byte strings plus a prefix trie, and allowed-token
+//! masks computed by walking the trie against a grammar automaton.
+const std = @import("std");
+const automaton = @import("automaton.zig");
+const Automaton = automaton.Automaton;
+
+/// Special pieces never match grammar bytes; only the caller's framing
+/// rules allow them.
+pub const TokenPiece = @import("../tokenizer/interface.zig").TokenPiece;
+
+pub fn maskWords(vocab_size: usize) usize {
+    return (vocab_size + 63) / 64;
+}
+
+pub fn maskSet(mask: []u64, id: usize) void {
+    mask[id >> 6] |= @as(u64, 1) << @intCast(id & 63);
+}
+
+pub fn maskHas(mask: []const u64, id: usize) bool {
+    if (id >> 6 >= mask.len) return false;
+    return (mask[id >> 6] >> @intCast(id & 63)) & 1 != 0;
+}
+
+pub const Vocab = struct {
+    allocator: std.mem.Allocator,
+    size: usize,
+    /// Owned copies of every token's bytes, indexed by id.
+    bytes: [][]u8,
+    special: []bool,
+    /// Every non-special token with at least one byte.
+    plain_mask: []u64,
+    // Trie in preorder: node i's subtree is [i, end[i]); children of i
+    // start at i + 1 and follow each other through `end`.
+    node_byte: []u8,
+    node_end: []u32,
+    node_tok_start: []u32,
+    node_tok_len: []u32,
+    tok_pool: []u32,
+
+    pub fn init(allocator: std.mem.Allocator, pieces: []const TokenPiece) !Vocab {
+        const n = pieces.len;
+        const bytes = try allocator.alloc([]u8, n);
+        var filled: usize = 0;
+        errdefer {
+            for (bytes[0..filled]) |b| allocator.free(b);
+            allocator.free(bytes);
+        }
+        for (pieces, bytes) |p, *b| {
+            b.* = try allocator.dupe(u8, p.bytes);
+            filled += 1;
+        }
+        const special = try allocator.alloc(bool, n);
+        errdefer allocator.free(special);
+        const plain_mask = try allocator.alloc(u64, maskWords(n));
+        errdefer allocator.free(plain_mask);
+        @memset(plain_mask, 0);
+        var order: std.ArrayList(u32) = .empty;
+        defer order.deinit(allocator);
+        for (pieces, 0..) |p, i| {
+            special[i] = p.special;
+            if (p.special or p.bytes.len == 0) continue;
+            maskSet(plain_mask, i);
+            try order.append(allocator, @intCast(i));
+        }
+        const Ctx = struct {
+            b: [][]u8,
+            fn less(ctx: @This(), x: u32, y: u32) bool {
+                return switch (std.mem.order(u8, ctx.b[x], ctx.b[y])) {
+                    .lt => true,
+                    .gt => false,
+                    .eq => x < y,
+                };
+            }
+        };
+        std.mem.sort(u32, order.items, Ctx{ .b = bytes }, Ctx.less);
+
+        var node_byte: std.ArrayList(u8) = .empty;
+        defer node_byte.deinit(allocator);
+        var node_end: std.ArrayList(u32) = .empty;
+        defer node_end.deinit(allocator);
+        var tok_start: std.ArrayList(u32) = .empty;
+        defer tok_start.deinit(allocator);
+        var tok_len: std.ArrayList(u32) = .empty;
+        defer tok_len.deinit(allocator);
+        var path: std.ArrayList(u32) = .empty;
+        defer path.deinit(allocator);
+        try node_byte.append(allocator, 0);
+        try node_end.append(allocator, 0);
+        try tok_start.append(allocator, 0);
+        try tok_len.append(allocator, 0);
+        try path.append(allocator, 0);
+        var prev: []const u8 = "";
+        for (order.items, 0..) |id, pool_idx| {
+            const b = bytes[id];
+            var lcp: usize = 0;
+            while (lcp < b.len and lcp < prev.len and b[lcp] == prev[lcp]) lcp += 1;
+            while (path.items.len > lcp + 1) {
+                const done = path.pop().?;
+                node_end.items[done] = @intCast(node_byte.items.len);
+            }
+            for (b[lcp..]) |ch| {
+                const node: u32 = @intCast(node_byte.items.len);
+                try node_byte.append(allocator, ch);
+                try node_end.append(allocator, 0);
+                try tok_start.append(allocator, 0);
+                try tok_len.append(allocator, 0);
+                try path.append(allocator, node);
+            }
+            const leaf = path.items[path.items.len - 1];
+            if (tok_len.items[leaf] == 0) tok_start.items[leaf] = @intCast(pool_idx);
+            tok_len.items[leaf] += 1;
+            prev = b;
+        }
+        while (path.pop()) |done| node_end.items[done] = @intCast(node_byte.items.len);
+        const pool = try allocator.dupe(u32, order.items);
+        errdefer allocator.free(pool);
+        return .{
+            .allocator = allocator,
+            .size = n,
+            .bytes = bytes,
+            .special = special,
+            .plain_mask = plain_mask,
+            .node_byte = try node_byte.toOwnedSlice(allocator),
+            .node_end = try node_end.toOwnedSlice(allocator),
+            .node_tok_start = try tok_start.toOwnedSlice(allocator),
+            .node_tok_len = try tok_len.toOwnedSlice(allocator),
+            .tok_pool = pool,
+        };
+    }
+
+    pub fn deinit(self: *Vocab) void {
+        const a = self.allocator;
+        for (self.bytes) |b| a.free(b);
+        a.free(self.bytes);
+        a.free(self.special);
+        a.free(self.plain_mask);
+        a.free(self.node_byte);
+        a.free(self.node_end);
+        a.free(self.node_tok_start);
+        a.free(self.node_tok_len);
+        a.free(self.tok_pool);
+    }
+
+    pub fn words(self: *const Vocab) usize {
+        return maskWords(self.size);
+    }
+
+    /// Id of the special token whose text is `text`.
+    pub fn specialId(self: *const Vocab, text: []const u8) ?u32 {
+        for (self.bytes, self.special, 0..) |b, s, i| {
+            if (s and std.mem.eql(u8, b, text)) return @intCast(i);
+        }
+        return null;
+    }
+
+    /// Set in `out` every non-special token whose bytes the automaton
+    /// accepts as a continuation from `state`.
+    pub fn fillMask(self: *const Vocab, auto: *Automaton, state: u32, out: []u64) !void {
+        @memset(out, 0);
+        const Item = struct { node: u32, state: u32 };
+        var stack: std.ArrayList(Item) = .empty;
+        defer stack.deinit(self.allocator);
+        try stack.append(self.allocator, .{ .node = 0, .state = state });
+        while (stack.pop()) |it| {
+            const len = self.node_tok_len[it.node];
+            if (len > 0) {
+                const start = self.node_tok_start[it.node];
+                for (self.tok_pool[start .. start + len]) |id| maskSet(out, id);
+            }
+            var c = it.node + 1;
+            const end = self.node_end[it.node];
+            while (c < end) : (c = self.node_end[c]) {
+                const next = try auto.step(it.state, self.node_byte[c]);
+                if (next != automaton.dead) try stack.append(self.allocator, .{ .node = c, .state = next });
+            }
+        }
+    }
+};
+
+test "trie mask matches a per-token walk on a toy vocab" {
+    const alloc = std.testing.allocator;
+    var g = automaton.Grammar.init(alloc);
+    defer g.deinit();
+    // S := "ab" "c"* "d"
+    const tail = try g.rule();
+    try g.alt(tail, &.{try g.byte('d')});
+    try g.alt(tail, &.{ try g.byte('c'), tail });
+    const s = try g.rule();
+    try g.alt(s, &.{ try g.literal("ab"), tail });
+    g.start = s;
+    var auto = try Automaton.init(alloc, &g);
+    defer auto.deinit();
+    const pieces = [_]TokenPiece{
+        .{ .bytes = "a", .special = false },
+        .{ .bytes = "ab", .special = false },
+        .{ .bytes = "abc", .special = false },
+        .{ .bytes = "b", .special = false },
+        .{ .bytes = "abd", .special = false },
+        .{ .bytes = "<s>", .special = true },
+        .{ .bytes = "abx", .special = false },
+        .{ .bytes = "", .special = false },
+        .{ .bytes = "ab", .special = false },
+        .{ .bytes = "cccd", .special = false },
+    };
+    var v = try Vocab.init(alloc, &pieces);
+    defer v.deinit();
+    var mask: [1]u64 = undefined;
+    try v.fillMask(&auto, auto.initial, &mask);
+    for (pieces, 0..) |p, i| {
+        const want = !p.special and p.bytes.len > 0 and (try auto.walk(auto.initial, p.bytes)) != automaton.dead;
+        try std.testing.expectEqual(want, maskHas(&mask, i));
+    }
+    try std.testing.expect(maskHas(&mask, 8) and maskHas(&mask, 4) and !maskHas(&mask, 9));
+    const after_ab = try auto.walk(auto.initial, "ab");
+    try v.fillMask(&auto, after_ab, &mask);
+    try std.testing.expect(maskHas(&mask, 9) and !maskHas(&mask, 0) and !maskHas(&mask, 2));
+    try std.testing.expectEqual(@as(?u32, 5), v.specialId("<s>"));
+}

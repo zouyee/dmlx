@@ -47,7 +47,13 @@ pub const DFlash2Config = struct {
     block_size: usize,
     mask_token_id: u32,
     target_layer_ids: [5]usize,
+    /// Taps in use; Inkling drafts read 4, Qwen3.8 drafts read 5.
+    target_layer_count: usize = 5,
     num_target_layers: usize,
+    /// Selector softcap (0: none).
+    final_logit_softcapping: f32 = 0,
+    /// True: softcap the scores after the edge correction. False: softcap the unary logits.
+    softcap_after_correction: bool = false,
     sliding_window: usize,
     conv_kernel_size: usize,
     conv_group_size: usize,
@@ -89,9 +95,47 @@ pub const DFlash2Config = struct {
             }
         }
         const ids = dc.object.get("target_layer_ids") orelse return error.BadConfig;
-        if (ids != .array or ids.array.items.len != 5) return error.BadConfig;
+        if (ids != .array or ids.array.items.len == 0 or ids.array.items.len > cfg.target_layer_ids.len) return error.BadConfig;
+        cfg.target_layer_ids = .{0} ** 5;
         for (ids.array.items, 0..) |v, i| cfg.target_layer_ids[i] = @intCast(v.integer);
+        cfg.target_layer_count = ids.array.items.len;
+        if (dc.object.get("final_logit_softcapping")) |v| cfg.final_logit_softcapping = jsonFloat(v);
+        if (dc.object.get("selector_softcap_mode")) |v| {
+            if (v != .string) return error.BadConfig;
+            if (std.mem.eql(u8, v.string, "after_correction")) {
+                cfg.softcap_after_correction = true;
+            } else if (!std.mem.eql(u8, v.string, "before_correction")) return error.BadConfig;
+        }
         return cfg;
+    }
+    fn softcap(ctx: EagerContext, x: Array, cap: f32) !Array {
+        const xf = try ops.astype(ctx, x, .float32);
+        defer xf.deinit();
+        const inv = try Array.scalar(ctx.allocator, f32, 1.0 / cap);
+        defer inv.deinit();
+        const scaled = try ops.multiply(ctx, xf, inv);
+        defer scaled.deinit();
+        const t = try ops.tanh(ctx, scaled);
+        defer t.deinit();
+        const c = try Array.scalar(ctx.allocator, f32, cap);
+        defer c.deinit();
+        return ops.multiply(ctx, t, c);
+    }
+    /// Unary candidate logits as the selector reads them.
+    pub fn transformUnary(self: *const DFlash2Config, ctx: EagerContext, unary: Array) !Array {
+        if (self.final_logit_softcapping == 0 or self.softcap_after_correction) return ops.copy(ctx, unary);
+        return softcap(ctx, unary, self.final_logit_softcapping);
+    }
+    /// Unary plus edge scores as the selector ranks them.
+    pub fn transformScores(self: *const DFlash2Config, ctx: EagerContext, scores: Array) !Array {
+        if (self.final_logit_softcapping == 0 or !self.softcap_after_correction) return ops.copy(ctx, scores);
+        return softcap(ctx, scores, self.final_logit_softcapping);
+    }
+    /// Host form of `transformScores`.
+    pub fn transformScoreHost(self: *const DFlash2Config, score: f32) f32 {
+        const cap = self.final_logit_softcapping;
+        if (cap == 0 or !self.softcap_after_correction) return score;
+        return cap * std.math.tanh(score / cap);
     }
 
     fn getUsize(obj: std.json.ObjectMap, key: []const u8) !usize {
@@ -642,7 +686,9 @@ pub fn selectGreedy(
     defer candidates.deinit();
     const cand_i32 = try ops.astype(ctx, candidates, .int32);
     defer cand_i32.deinit();
-    const unary = try shape_mod.takeAlongAxis(ctx, logits, cand_i32, -1); // [1,P,K]
+    const unary_raw = try shape_mod.takeAlongAxis(ctx, logits, cand_i32, -1); // [1,P,K]
+    defer unary_raw.deinit();
+    const unary = try m.cfg.transformUnary(ctx, unary_raw);
     defer unary.deinit();
     const hp = try m.selector_hidden_projection.apply(ctx, hidden); // [1,P,R]
     defer hp.deinit();
@@ -676,7 +722,9 @@ pub fn selectGreedy(
         defer unary_pos.deinit();
         const unary_flat = try ops.reshape(ctx, unary_pos, &[_]i32{ 1, K });
         defer unary_flat.deinit();
-        const scores = try ops.add(ctx, unary_flat, edges);
+        const scores_raw = try ops.add(ctx, unary_flat, edges);
+        defer scores_raw.deinit();
+        const scores = try m.cfg.transformScores(ctx, scores_raw);
         defer scores.deinit();
         const am1 = try reduce_mod.argmaxAxis(ctx, scores, 1, false); // [1]
         defer am1.deinit();
@@ -719,7 +767,9 @@ pub fn selectGreedyGpu(
     defer candidates.deinit();
     const cand_i32 = try ops.astype(ctx, candidates, .int32);
     defer cand_i32.deinit();
-    const unary = try shape_mod.takeAlongAxis(ctx, logits, cand_i32, -1);
+    const unary_raw = try shape_mod.takeAlongAxis(ctx, logits, cand_i32, -1);
+    defer unary_raw.deinit();
+    const unary = try m.cfg.transformUnary(ctx, unary_raw);
     defer unary.deinit();
     const hp = try m.selector_hidden_projection.apply(ctx, hidden);
     defer hp.deinit();
@@ -756,7 +806,9 @@ pub fn selectGreedyGpu(
         defer unary_pos.deinit();
         const unary_flat = try ops.reshape(ctx, unary_pos, &[_]i32{ 1, K });
         defer unary_flat.deinit();
-        const scores = try ops.add(ctx, unary_flat, edges);
+        const scores_raw = try ops.add(ctx, unary_flat, edges);
+        defer scores_raw.deinit();
+        const scores = try m.cfg.transformScores(ctx, scores_raw);
         defer scores.deinit();
         const am = try reduce_mod.argmaxAxis(ctx, scores, 1, false); // [1] i32
         defer am.deinit();
@@ -838,7 +890,9 @@ pub fn selectTree(
     defer cand_i32.deinit();
     const cand_flat = try ops.reshape(ctx, cand_i32, &[_]i32{@intCast(P * K)});
     defer cand_flat.deinit();
-    const unary = try shape_mod.takeAlongAxis(ctx, logits, cand_i32, -1); // [1,P,K]
+    const unary_raw = try shape_mod.takeAlongAxis(ctx, logits, cand_i32, -1); // [1,P,K]
+    defer unary_raw.deinit();
+    const unary = try m.cfg.transformUnary(ctx, unary_raw);
     defer unary.deinit();
     const unary_f = try ops.astype(ctx, unary, .float32);
     defer unary_f.deinit();
@@ -916,7 +970,7 @@ pub fn selectTree(
         var bedge: f32 = 0;
         for (0..K) |k| {
             const e = edgeScore(pcb_u, hp_row, scb_h[(d * K + k) * R ..][0..R]);
-            const s = unary_h[d * K + k] + e;
+            const s = m.cfg.transformScoreHost(unary_h[d * K + k] + e);
             if (k == 0 or s > bscore) {
                 bk = k;
                 bscore = s;
@@ -926,7 +980,7 @@ pub fn selectTree(
         try itokens.append(allocator, @intCast(cand_h[d * K + bk]));
         try iparents.append(allocator, @intCast(cur));
         try idepth.append(allocator, @intCast(d + 1));
-        try iscore.append(allocator, iscore.items[cur] + unary_h[d * K + bk] + tree_edge_weight * bedge);
+        try iscore.append(allocator, iscore.items[cur] + m.cfg.transformScoreHost(unary_h[d * K + bk] + tree_edge_weight * bedge));
         try ipcb.append(allocator, (d * K + bk) * R);
         try expanded.append(allocator, false);
         cur = itokens.items.len - 1;
@@ -948,7 +1002,7 @@ pub fn selectTree(
 
         var cscore: [64]f32 = undefined;
         for (0..K) |k| {
-            cscore[k] = unary_h[d * K + k] + tree_edge_weight * edgeScore(pcb_u, hp_row, scb_h[(d * K + k) * R ..][0..R]);
+            cscore[k] = m.cfg.transformScoreHost(unary_h[d * K + k] + tree_edge_weight * edgeScore(pcb_u, hp_row, scb_h[(d * K + k) * R ..][0..R]));
         }
         const budget = max_nodes - (itokens.items.len - 1);
         const take = @min(@min(children, K), budget);
@@ -1296,6 +1350,34 @@ pub fn blockHiddenRing(
     return rmsNormLastDim(ctx, h, m.norm_f32, m.cfg.rms_norm_eps);
 }
 
+/// `blockHiddenRing` for targets that normalize their embeddings (Inkling).
+pub fn blockHiddenRingWithNorm(
+    ctx: EagerContext,
+    m: *const DFlash2,
+    ring: *DFlash2Context,
+    embed_table: Array,
+    embed_norm: Array,
+    eps: f32,
+    block_ids: Array,
+    mask: Array,
+) !Array {
+    const blk: i32 = block_ids.shape()[0];
+    const q_off: i32 = @intCast(ring.fed);
+    const emb = try shape_mod.takeAxis(ctx, embed_table, block_ids, 0);
+    defer emb.deinit();
+    const w = try ops.astype(ctx, embed_norm, emb.dtype());
+    defer w.deinit();
+    const normed = try fast_mod.rmsNorm(ctx, emb, w, eps);
+    defer normed.deinit();
+    var h = try ops.reshape(ctx, normed, &[_]i32{ 1, blk, @intCast(m.cfg.hidden_size) });
+    defer h.deinit();
+    for (m.layers, 0..) |*l, li| {
+        const next = try layerForwardRing(ctx, l, &m.cfg, h, ring, li, q_off, mask);
+        h.deinit();
+        h = next;
+    }
+    return rmsNormLastDim(ctx, h, m.norm_f32, m.cfg.rms_norm_eps);
+}
 fn layerForwardRing(
     ctx: EagerContext,
     w: *const LayerWeights,

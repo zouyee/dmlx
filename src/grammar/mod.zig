@@ -1,0 +1,31 @@
+//! Structured output: JSON Schema subset -> byte automaton -> token masks.
+const std = @import("std");
+pub const automaton = @import("automaton.zig");
+pub const schema = @import("schema.zig");
+pub const token_mask = @import("token_mask.zig");
+pub const constraint = @import("constraint.zig");
+
+pub const Compiled = constraint.Compiled;
+pub const Constraint = constraint.Constraint;
+pub const Frame = constraint.Frame;
+pub const Vocab = token_mask.Vocab;
+pub const TokenPiece = token_mask.TokenPiece;
+pub const Diagnostic = schema.Diagnostic;
+
+/// Schema for `response_format: {"type": "json_object"}`: any JSON object.
+pub const json_object_schema = "{\"type\":\"object\"}";
+
+/// Check that `schema_text` compiles; `diag` explains a failure.
+pub fn validate(allocator: std.mem.Allocator, schema_text: []const u8, diag: *Diagnostic) !void {
+    var g = automaton.Grammar.init(allocator);
+    defer g.deinit();
+    try schema.compile(&g, schema_text, diag);
+}
+
+test {
+    _ = automaton;
+    _ = schema;
+    _ = token_mask;
+    _ = constraint;
+    _ = @import("tests.zig");
+}
