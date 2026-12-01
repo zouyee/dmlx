@@ -43,11 +43,17 @@ const Harness = enum {
     }
 };
 
+const agentModelAlias = "qwen3.8-27b-super-adapter-4bit";
+
 const ModelNote =
     \\
     \\Recommended server side (agent workloads want clean output, not
     \\reasoning traces):
     \\  DMLX_CHAT_EMPTY_THINK=1 dmlx serve --model <model> --port {d}
+    \\
+    \\Agent default model: {s} (super-adapter, merged pi/OpenCode/Hermes
+    \\tool formats). Measured ~1.5x faster wall clock than the base chat
+    \\model on a 5-task x2 codex suite; plain chat can keep qwen3.8-27b-4bit.
     \\
 ;
 
@@ -160,8 +166,10 @@ fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, a
                 \\Then run: codex --profile dmlx  (or set model_provider/model)
                 \\Note: /v1/responses supports function tools; reasoning /
                 \\encrypted-content fields are accepted but ignored.
+                \\For agent work use model "{s}" (super-adapter); plain chat
+                \\can use "qwen3.8-27b-4bit".
                 \\
-            , .{port});
+            , .{ port, agentModelAlias });
             if (apply) {
                 const path = try std.fmt.allocPrint(allocator, "{s}/.codex/config.toml", .{home});
                 defer allocator.free(path);
@@ -214,7 +222,7 @@ fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, a
             }
         },
     }
-    std.debug.print(ModelNote, .{port});
+    std.debug.print(ModelNote, .{ port, agentModelAlias });
     return 0;
 }
 
@@ -251,27 +259,27 @@ fn applyDsh(allocator: std.mem.Allocator, io: std.Io, home: []const u8, port: u1
         ;
         const patch = try std.fmt.allocPrint(allocator,
             \\# dmlx local inference route (written by `dmlx connect dsh --apply`).
-            \\# Serve the model with: dmlx serve --model qwen3.8-27b-4bit --speculative-mtp 7 --port {d}
+            \\# Serve the model with: dmlx serve --model qwen3.8-27b-super-adapter-4bit --speculative-mtp 7 --port {d}
             \\# pi-ai requires a credential reference; dmlx ignores the value,
             \\# so launch dsh with DMLX_LOCAL_KEY=local.
             \\- id: llm-pi-ai
             \\  config:
             \\    providers:
             \\      dmlx:
-            \\        displayName: dmlx (local Qwen3.8-27B)
+            \\        displayName: dmlx (local Qwen3.8-27B super-adapter)
             \\        api: openai-completions
             \\        baseURL: http://127.0.0.1:{d}/v1
             \\        apiKeyEnv: DMLX_LOCAL_KEY
             \\        models:
-            \\          - id: qwen3.8-27b-4bit
-            \\            name: Qwen3.8 27B 4bit (local)
+            \\          - id: qwen3.8-27b-super-adapter-4bit
+            \\            name: Qwen3.8 27B 4bit super-adapter (local, agent-tuned)
             \\            contextWindow: 40960
             \\            maxTokens: 16384
             \\            input: [text, image]
             \\- id: agent-default-model
             \\  config:
             \\    provider: dmlx
-            \\    model: qwen3.8-27b-4bit
+            \\    model: qwen3.8-27b-super-adapter-4bit
             \\{s}
         , .{ port, port, if (std.mem.eql(u8, profile, "web")) web_tools else "" });
         defer allocator.free(patch);
@@ -355,5 +363,6 @@ fn applyCodex(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: 
     defer allocator.free(merged);
     try writeFileAll(io, path, merged);
     std.debug.print("  wrote: {s}\n", .{path});
-    std.debug.print("  note: set 'model_provider = \"dmlx\"' and 'model = \"qwen3.8-27b\"' (or a [profiles.dmlx] section) to use it by default\n", .{});
+    std.debug.print("  note: set 'model_provider = \"dmlx\"' and 'model = \"" ++ agentModelAlias ++
+        "\"' (super-adapter, recommended for agent work; plain chat can use \"qwen3.8-27b-4bit\") to use it by default\n", .{});
 }

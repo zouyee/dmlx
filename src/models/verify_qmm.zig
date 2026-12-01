@@ -66,6 +66,8 @@ const std = @import("std");
 const c = @import("mlx").c;
 const array_mod = @import("mlx").array;
 const ops = @import("mlx").ops;
+const shape_mod = @import("mlx").shape;
+const random = @import("mlx").random;
 const quantize_mod = @import("mlx").quantize;
 
 const Array = array_mod.Array;
@@ -130,6 +132,16 @@ fn minRouteN() i32 {
     min_route_n_cached = v;
     return v;
 }
+
+var sg8_m16_enabled: ?bool = null;
+
+fn sg8M16Enabled() bool {
+    if (sg8_m16_enabled) |v| return v;
+    const v = envTrue("DMLX_VERIFY_QMM_SG8_M16");
+    sg8_m16_enabled = v;
+    return v;
+}
+
 /// `lm_head` is the only projection whose output feeds an argmax directly.
 const lm_head_n_floor: i32 = 100_000;
 
@@ -1146,6 +1158,7 @@ pub fn maybeGroupQmm(ctx: EagerContext, x: Array, qws: []const quantize_mod.Quan
     const force_on = envTrue("DMLX_VERIFY_GROUP_SG8");
     const xe = groupEligibleX(ctx, x) orelse return null;
     if (xe.m < 6 and !force_on) return null;
+    if (xe.m > 8) return null; // group sg8 writes rows 0..7 only
     if (group_broken) return null;
     const gs = groupEligibleWs(qws, xe.k) orelse return null;
 
@@ -1221,6 +1234,7 @@ pub fn maybeSwiglu(ctx: EagerContext, x: Array, gate: quantize_mod.QuantizedWeig
     const force_on = envTrue("DMLX_VERIFY_SWIGLU_SG8");
     const xe = groupEligibleX(ctx, x) orelse return null;
     if (xe.m < 6 and !force_on) return null;
+    if (xe.m > 8) return null; // swiglu sg8 writes rows 0..7 only
     if (swiglu_broken) return null;
     const pair = [_]quantize_mod.QuantizedWeight{ gate, up };
     const gs = groupEligibleWs(&pair, xe.k) orelse return null;
@@ -1435,6 +1449,93 @@ fn pick(m: i32, k: i32, n: i32, gs: i32, bits: u8) ?Kind {
     return null;
 }
 
+fn sg8ShapeEligible(k: i32, n: i32, gs: i32) bool {
+    if (n < minRouteN() or @mod(n, 4) != 0) return false;
+    if (n >= lm_head_n_floor and !(route_lm_head orelse false)) return false;
+    if (@mod(k, 8) != 0) return false;
+    const g = sg8Geometry(k, n);
+    return @mod(k, gs * g.nsg) == 0 and @mod(n, 8 * g.ct) == 0;
+}
+
+fn applySg8(
+    ctx: EagerContext,
+    x: Array, // [M, K], M <= 8
+    qw: quantize_mod.QuantizedWeight,
+    m: i32,
+    k: i32,
+    n: i32,
+) !?Array {
+    const g = sg8Geometry(k, n);
+    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 32 * g.nsg, @divExact(n, 8 * g.ct), 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32 * g.nsg, 1, 1));
+    const kernel = getSg8(ctx.allocator, g.ct) catch {
+        compile_broken[@intFromEnum(Kind.sg8)] = true;
+        return null;
+    };
+
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ m, n }, 2, c.c.MLX_BFLOAT16));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", c.c.MLX_BFLOAT16));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", k));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N", n));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "M", m));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GS", qw.config.group_size));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", g.nsg));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "CT", g.ct));
+
+    const in_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(in_vec);
+    for ([_]Array{ x, qw.data, qw.scales, qw.biases }) |inp| {
+        try c.check(c.c.mlx_vector_array_append_value(in_vec, inp.inner));
+    }
+    var out_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(out_vec);
+    c.check(c.c.mlx_fast_metal_kernel_apply(&out_vec, kernel, in_vec, cfg, ctx.stream.inner)) catch {
+        markShapeFailed(Kind.sg8, k, n);
+        std.log.warn("verify_qmm: sg8 apply failed (M={d} K={d} N={d}); this shape falls back to stock", .{ m, k, n });
+        return null;
+    };
+    var h = c.c.mlx_array_new();
+    try c.check(c.c.mlx_vector_array_get(&h, out_vec, 0));
+    return Array.fromHandle(h);
+}
+
+fn maybeQmmSg8Chunks(
+    ctx: EagerContext,
+    x: Array, // [M, K], 9 <= M <= 16
+    qw: quantize_mod.QuantizedWeight,
+    m: i32,
+    k: i32,
+    n: i32,
+) !?Array {
+    const allocator = ctx.allocator;
+    const idx0 = [_]i32{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    var idx1: [8]i32 = undefined;
+    for (0..8) |j| idx1[j] = @min(8 + @as(i32, @intCast(j)), m - 1);
+    const idx0_arr = Array.fromData(allocator, i32, &idx0, &[_]i32{8}) catch return null;
+    defer idx0_arr.deinit();
+    const idx1_arr = Array.fromData(allocator, i32, &idx1, &[_]i32{8}) catch return null;
+    defer idx1_arr.deinit();
+
+    const x0 = shape_mod.takeAxis(ctx, x, idx0_arr, 0) catch return null;
+    defer x0.deinit();
+    const x1 = shape_mod.takeAxis(ctx, x, idx1_arr, 0) catch return null;
+    defer x1.deinit();
+
+    const y0_opt = try applySg8(ctx, x0, qw, 8, k, n);
+    const y0 = y0_opt orelse return null;
+    defer y0.deinit();
+    const y1_opt = try applySg8(ctx, x1, qw, 8, k, n);
+    const y1 = y1_opt orelse return null;
+    defer y1.deinit();
+
+    const keep: i32 = m - 8;
+    const y1_keep = try ops.slice(ctx, y1, &[_]i32{ 0, 0 }, &[_]i32{ keep, n }, &[_]i32{ 1, 1 });
+    defer y1_keep.deinit();
+    return try shape_mod.concatenateAxis(ctx, &[_]Array{ y0, y1_keep }, 0);
+}
+
 /// Route `x @ dequantize(w)^T` through a verify kernel when armed and
 /// eligible. Returns null when the caller should use stock MLX qmm.
 ///
@@ -1468,10 +1569,6 @@ pub fn maybeQmm(ctx: EagerContext, x: Array, qw: quantize_mod.QuantizedWeight) !
     const ws = qw.data.shape();
     const n: i32 = @intCast(ws[ws.len - 2]);
     const gs = qw.config.group_size;
-    const kind_opt = pick(m, k, n, gs, qw.config.bits);
-    if (tallyOn()) tallyRecord(m, k, n, kind_opt);
-    const kind = kind_opt orelse return null;
-    if (compile_broken[@intFromEnum(kind)] or shapeFailed(kind, k, n)) return null;
 
     const allocator = ctx.allocator;
     // The kernels index x as [M, K]; reshape the 3-D case (cheap view).
@@ -1480,6 +1577,21 @@ pub fn maybeQmm(ctx: EagerContext, x: Array, qw: quantize_mod.QuantizedWeight) !
     else
         x;
     defer if (three_d) x2.deinit();
+
+    if (sg8M16Enabled() and qw.config.bits == 4 and m > 8 and m <= 16 and
+        sg8ShapeEligible(k, n, gs))
+    {
+        const y_opt = try maybeQmmSg8Chunks(ctx, x2, qw, m, k, n);
+        const y2 = y_opt orelse return null;
+        if (!three_d) return y2;
+        defer y2.deinit();
+        return try ops.reshape(ctx, y2, &[_]i32{ 1, m, n });
+    }
+
+    const kind_opt = pick(m, k, n, gs, qw.config.bits);
+    if (tallyOn()) tallyRecord(m, k, n, kind_opt);
+    const kind = kind_opt orelse return null;
+    if (compile_broken[@intFromEnum(kind)] or shapeFailed(kind, k, n)) return null;
 
     const cfg = c.c.mlx_fast_metal_kernel_config_new();
     defer c.c.mlx_fast_metal_kernel_config_free(cfg);
@@ -1685,4 +1797,57 @@ test "verify_qmm: dispatch picks the right morphology and respects gates" {
     try std.testing.expectEqual(Kind.splitk, pick(3, 5120, 10240, 64, 4).?); // M < 4
     try std.testing.expect(pick(6, 5128, 10240, 64, 4) == null); // K % 128 != 0
     mma_enabled = false;
+}
+
+fn relDiff(ctx: EagerContext, a: Array, b: Array) !f64 {
+    const a32 = try ops.astype(ctx, a, .float32);
+    defer a32.deinit();
+    const b32 = try ops.astype(ctx, b, .float32);
+    defer b32.deinit();
+    const d = try ops.subtract(ctx, a32, b32);
+    defer d.deinit();
+    const ad = try ops.abs(ctx, d);
+    defer ad.deinit();
+    const mx = try ops.max(ctx, ad);
+    defer mx.deinit();
+    try mx.eval();
+    const aa = try ops.abs(ctx, a32);
+    defer aa.deinit();
+    const scale = try ops.max(ctx, aa);
+    defer scale.deinit();
+    try scale.eval();
+    const num = (try mx.dataSlice(f32))[0];
+    const den = (try scale.dataSlice(f32))[0];
+    return if (den > 0) @as(f64, num) / @as(f64, den) else @as(f64, num);
+}
+
+test "verify_qmm: chunked sg8 M16 matches stock" {
+    const allocator = std.heap.c_allocator;
+    c.initErrorHandler();
+    const stream = c.c.mlx_default_gpu_stream_new();
+    defer _ = c.c.mlx_stream_free(stream);
+    const ctx = EagerContext.initWithStream(allocator, .{ .inner = stream });
+
+    const w = try random.normal(ctx, &[_]i32{ 1024, 5120 }, .bfloat16, 0.0, 0.02, null);
+    defer w.deinit();
+    const qw = try quantize_mod.quantize(ctx, w, .{ .bits = 4, .group_size = 64, .mode = .affine });
+    defer qw.data.deinit();
+    defer qw.scales.deinit();
+    defer qw.biases.deinit();
+
+    const x = try random.normal(ctx, &[_]i32{ 16, 5120 }, .bfloat16, 0.0, 0.02, null);
+    defer x.deinit();
+    try x.eval();
+
+    sg8_m16_enabled = true;
+    arm();
+    const got = (try maybeQmm(ctx, x, qw)) orelse return error.ExpectedChunkedRoute;
+    disarm();
+    sg8_m16_enabled = false;
+    defer got.deinit();
+
+    const ref = try quantize_mod.quantizedMatmul(ctx, x, qw, true);
+    defer ref.deinit();
+    const d = try relDiff(ctx, ref, got);
+    try std.testing.expect(d < 5e-3);
 }

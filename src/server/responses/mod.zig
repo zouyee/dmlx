@@ -190,7 +190,7 @@ fn handleResponsesStream(
     // non-streaming path) so the model knows the native call format.
     var tool_system: ?[]u8 = null;
     defer if (tool_system) |ts| allocator.free(ts);
-    tool_system = try openai_mod.buildToolSystem(allocator, req);
+    tool_system = try openai_mod.buildToolSystem(allocator, req, state.model_name);
 
     // Build the prompt BEFORE committing SSE headers so preparation
     // failures still surface as a clean HTTP 400.

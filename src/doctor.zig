@@ -151,6 +151,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io) !u8 {
         report(.info, "this machine can run every flagship path (Qwen3.8 + MTP, DeepSeek V4 native)", .{});
     } else if (total_ram_gb >= 32) {
         report(.info, "recommended: dmlx pull qwen3.8-27b-4bit && dmlx pull qwen3.8-27b-mtp-4bit", .{});
+        report(.info, "agent workloads (codex/pi): dmlx pull qwen3.8-27b-super-adapter-4bit (same MTP drafter)", .{});
     }
 
     std.debug.print("\n", .{});

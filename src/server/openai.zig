@@ -36,6 +36,8 @@ pub const ChatCompletionRequest = struct {
     seed: ?u64 = null,
     /// Optional stop strings — generation stops when any of these are produced.
     stop: ?[]const []const u8 = null,
+    /// Disable model EOS stopping for fixed-length benchmark requests.
+    ignore_eos: ?bool = null,
     /// Optional response format constraint for guided decoding.
     /// When `type` is "json_schema", the `schema` field contains a JSON schema string.
     /// When `type` is "regex", the `schema` field contains a regex pattern.
@@ -657,9 +659,17 @@ fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState, pr
 
 /// Build the tool-calling system prompt for a request, or null when the
 /// request carries no usable tool definitions. Caller owns the string.
-pub fn buildToolSystem(allocator: std.mem.Allocator, req: ChatCompletionRequest) !?[]u8 {
+pub fn buildToolSystem(
+    allocator: std.mem.Allocator,
+    req: ChatCompletionRequest,
+    served_model_name: []const u8,
+) !?[]u8 {
     const tools = req.tools orelse return null;
-    const family = tool_calling_mod.detectFamily(req.model);
+    const served_family = tool_calling_mod.detectFamily(served_model_name);
+    const family = if (served_family != .unknown)
+        served_family
+    else
+        tool_calling_mod.detectFamily(req.model);
     var tool_defs = std.ArrayList(tool_calling_mod.ToolDefinition).empty;
     defer {
         for (tool_defs.items) |*td| {
@@ -711,7 +721,7 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
     // tokenize. Tool definitions inject a leading system prompt.
     var tool_system: ?[]u8 = null;
     defer if (tool_system) |ts| allocator.free(ts);
-    tool_system = try buildToolSystem(allocator, req);
+    tool_system = try buildToolSystem(allocator, req, state.model_name);
 
     var prepared = preparePrompt(allocator, state, req, tool_system) catch |err| {
         const msg: []const u8 = switch (err) {
@@ -742,7 +752,7 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
         .top_p = req.top_p orelse server_config.top_p,
         .seed = seed,
         .stop_strings = req.stop,
-        .stop_tokens = state.stop_tokens,
+        .stop_tokens = if (req.ignore_eos orelse false) &.{} else state.stop_tokens,
         .streaming = false,
         .model_name = req.model,
         .guided_json_schema = if (req.response_format) |rf| blk: {
@@ -1041,6 +1051,23 @@ fn parseToolChoiceReq(allocator: std.mem.Allocator, tc_json: []const u8) !std.js
     return std.json.parseFromSlice(ChatCompletionRequest, allocator, body, .{});
 }
 
+test "buildToolSystem prefers served Qwen family over request alias" {
+    const allocator = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(ChatCompletionRequest, allocator,
+        \\{"model":"m","messages":[],"tools":[{"type":"function","function":{"name":"bash","description":"run a command","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}}]}
+    , .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+
+    const prompt_opt = try buildToolSystem(allocator, parsed.value, "Qwen3_5ForConditionalGeneration");
+    try std.testing.expect(prompt_opt != null);
+    const prompt = prompt_opt.?;
+    defer allocator.free(prompt);
+
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "# Tools") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "<tool_call>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "\"name\": \"bash\"") != null);
+}
+
 test "resolveToolChoice: auto keeps tools, none strips them" {
     const allocator = std.testing.allocator;
     const tools = [_]ChatCompletionRequest.ToolDefinition{.{ .function = .{ .name = "f" } }};
@@ -1186,4 +1213,16 @@ test "validateChatRequest reports unsupported tool_choice forms" {
         "invalid_request_error",
         err_parsed.value.object.get("error").?.object.get("type").?.string,
     );
+}
+
+test "ignore_eos request field parses and defaults to absent" {
+    const allocator = std.testing.allocator;
+    const body = "{\"model\":\"m\",\"messages\":[],\"ignore_eos\":true}";
+    var parsed = try std.json.parseFromSlice(ChatCompletionRequest, allocator, body, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.ignore_eos.?);
+
+    var default_parsed = try parseToolChoiceReq(allocator, "\"auto\"");
+    defer default_parsed.deinit();
+    try std.testing.expect(default_parsed.value.ignore_eos == null);
 }

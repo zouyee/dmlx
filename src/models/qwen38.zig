@@ -1967,6 +1967,9 @@ pub const Qwen38ServingModel = struct {
         /// caches so decode/verify rope offsets stay consistent.
         rope_delta: i32,
         last_access: u64,
+        /// Measured active-MLX-memory delta when this snapshot was stored or
+        /// restored; drives the RAM budget below (0 = unknown, counted as 0).
+        nbytes: usize = 0,
 
         fn deinit(self: *PrefixSnapshot, allocator: std.mem.Allocator) void {
             allocator.free(self.prompt_tokens);
@@ -1978,6 +1981,57 @@ pub const Qwen38ServingModel = struct {
     };
 
     var cached_snap_max: ?usize = null;
+
+    fn activeMem() usize {
+        var v: usize = 0;
+        if (c.c.mlx_get_active_memory(&v) != 0) return 0;
+        return v;
+    }
+
+    /// RAM budget for retained snapshots in bytes. Default 6 GiB: one large
+    /// agent system-prompt snapshot (~3 GiB at 44k tokens) plus a few small
+    /// ones. DMLX_QWEN38_PREFIX_SNAP_RAM_GB overrides; 0 disables the budget
+    /// (count cap still applies). Count-only capping let a long-lived server
+    /// hold 4 large snapshots + live caches and swap-spiral (2026-11-23).
+    fn prefixSnapRamBudget() usize {
+        if (cached_snap_ram_budget) |v| return v;
+        var gb: usize = 6;
+        if (std.c.getenv("DMLX_QWEN38_PREFIX_SNAP_RAM_GB")) |s| {
+            gb = std.fmt.parseInt(usize, std.mem.span(s), 10) catch 6;
+        }
+        const v = gb * 1024 * 1024 * 1024;
+        cached_snap_ram_budget = v;
+        return v;
+    }
+
+    var cached_snap_ram_budget: ?usize = null;
+
+    /// Evict least-recently-used snapshots until total measured bytes fit the
+    /// RAM budget. Unlike the count cap, no largest-entry protection: an
+    /// oversized snapshot can always be reloaded from disk, and protecting it
+    /// here is exactly what let resident bytes grow without bound. The newest
+    /// entry always survives: it is the largest last_access by construction,
+    /// and keeping len >= 1 also guarantees the store/restore callers' index
+    /// of the just-added snapshot stays valid. A single over-budget snapshot
+    /// is therefore retained (warn-level tradeoff, still far below the old
+    /// unbounded 4-large-snapshot residency).
+    fn enforceSnapshotRamBudget(self: *Qwen38ServingModel) void {
+        const budget = prefixSnapRamBudget();
+        if (budget == 0) return;
+        var total: usize = 0;
+        for (self.prefix_snaps.items) |*s| total +|= s.nbytes;
+        while (total > budget and self.prefix_snaps.items.len > 1) {
+            var oldest: usize = 0;
+            for (self.prefix_snaps.items, 0..) |*s, i| {
+                if (s.last_access < self.prefix_snaps.items[oldest].last_access) oldest = i;
+            }
+            const freed = self.prefix_snaps.items[oldest].nbytes;
+            std.log.info("[qwen38] snapshot RAM budget: evict {d} tokens ({d} MiB), total {d} -> {d} MiB", .{ self.prefix_snaps.items[oldest].prompt_tokens.len, freed / (1024 * 1024), total / (1024 * 1024), (total -| freed) / (1024 * 1024) });
+            self.prefix_snaps.items[oldest].deinit(self.allocator);
+            _ = self.prefix_snaps.orderedRemove(oldest);
+            total -|= freed;
+        }
+    }
 
     /// Directory for disk-persisted snapshots (DMLX_QWEN38_SNAP_DIR). When
     /// set, every stored snapshot is also written to
@@ -2330,6 +2384,7 @@ pub const Qwen38ServingModel = struct {
     /// Load one snapshot file into prefix_snaps (legacy single-slot file or
     /// a multi-slot snap_<hash>.safetensors).
     fn loadSnapshotFile(self: *Qwen38ServingModel, path: []const u8) !void {
+        const active0 = activeMem();
         const mlx_io = @import("mlx").io;
         var res = mlx_io.loadSafetensors(self.allocator, path) catch return;
         // Weight arrays are adopted into the snapshot below via takeAdopted;
@@ -2390,8 +2445,10 @@ pub const Qwen38ServingModel = struct {
             .hidden_all = hidden,
             .rope_delta = rope_delta,
             .last_access = self.snap_access,
+            .nbytes = activeMem() -| active0,
         });
         self.last_persisted_tokens = toks.len;
+        self.enforceSnapshotRamBudget();
         std.log.info("[qwen38] persisted snapshot loaded ({d} tokens)", .{toks.len});
     }
 
@@ -2587,6 +2644,7 @@ pub const Qwen38ServingModel = struct {
             self.prefix_snaps.items[victim].deinit(self.allocator);
             _ = self.prefix_snaps.orderedRemove(victim);
         }
+        const active0 = activeMem();
         const toks = try self.allocator.dupe(u32, ids);
         errdefer self.allocator.free(toks);
         const caches_snap = try self.snapshotState();
@@ -2611,7 +2669,9 @@ pub const Qwen38ServingModel = struct {
             .hidden_all = ha,
             .rope_delta = self.rope_delta,
             .last_access = self.snap_access,
+            .nbytes = activeMem() -| active0,
         });
+        self.enforceSnapshotRamBudget();
         self.persistLatestSnapshot();
     }
 

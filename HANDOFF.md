@@ -2540,3 +2540,286 @@ round share is 4-14% on the pi bench (limited by exact 3-gram repeats).
 Verify remains the DRAM-floor item: full weight streaming per round ~= the
 ~85 ms GPU floor, matching the 2026-11-06 verdict that further decode gains
 come from acceptance/drafter quality, not verify kernels.
+
+
+## super-adapter = default agent model candidate (2026-11-22)
+
+`netprojects/Qwen3.8-27B-super-adapter-MLX-4bit` (merged pi/OpenCode/Hermes
+tool-format adapters, single MLX 4-bit drop-in, MTP-drafter-compatible) is now
+the default model candidate for agent harnesses:
+
+- Registered as alias `qwen3.8-27b-super-adapter-4bit` (src/catalog.zig);
+  `dmlx connect codex` / `dmlx connect dsh` point their default model at it,
+  and `dmlx doctor` recommends it for agent workloads. Plain chat keeps
+  `qwen3.8-27b-4bit`.
+- Evidence (artifacts/codex_suite_20261122/REPORT.md): 5-fixture x2 codex
+  suite on this machine — super 9/10 pass vs base 8/10; on the 8 matched
+  clean runs mean wall 54.9s vs 84.2s (1.53x). Fixed-token throughput is
+  identical (adapter changes tool-call efficiency, not tok/s). Earlier
+  single-shot "5.52x" did NOT reproduce — treat ~1.5x as the honest number.
+- Pi path: XML tool-family root cause (buildToolSystem keyed on the request
+  alias instead of the served model) fixed in src/server/openai.zig;
+  post-fix pi base/super both complete the fixture task with 5 tool calls.
+
+Two product issues surfaced by the suite, worth their own items:
+
+1. **Long-lived server memory accumulation across agent runs**: same server
+   serving sequential agent requests grows memory until swap spirals
+   (observed 9.8GB -> 44.9GB before manual kill). Fresh-server-per-run stays
+   flat at ~7GB. Suspect unbounded prefix-cache/KV or DF2/MTP runtime buffer
+   growth; reproduce by serving N>3 sequential codex runs on one instance.
+2. **48GB is marginal for 27B+MTP+DF2 under agent load**: with ~6GB ambient
+   swap, a single long agent run can trip the memory guard (rejects new
+   requests). Consider exposing the pressure level on a read-only HTTP
+   endpoint so clients can back off.
+
+## Long-lived server memory growth — root cause + fixes (2026-11-23)
+
+Reproduction (artifacts/memory_growth_20261123/probe.py): ONE super-adapter
+server (--speculative-mtp 7, DF2) serving 6 sequential codex runs on the
+same fixture. Swap grew 3.9 -> 13.0 GB across the 6 runs; server log shows a
+single 44,300-token snapshot = 3.07 GB on disk plus new 0.45/0.69 GB
+snapshots and a memory-guard CRITICAL. Graceful shutdown was clean (1.2 s)
+in this run — the earlier stuck-shutdown event is still unreproduced.
+Note: `ps -o rss` is NOT a valid dmlx memory metric on Apple Silicon (read
+0.1-1.3 GB while swap grew); use footprint/vm_stat/swap for this class of
+measurement.
+
+Root cause (code walk + historical footprint measurements HANDOFF
+2139-2167), two compounding mechanisms:
+1. prefix_snaps was capped by COUNT only (4 entries, largest-entry eviction
+   protection), never by bytes. Each entry holds full attention KV + GDN
+   state (+ hidden_all on MTP/DF2), ~1 GB per 20k tokens; 4 large entries +
+   live caches + restore/store deep-copy transients is unbounded in practice.
+2. The Qwen request path never called mlx_clear_cache(): the MLX buffer
+   pool retains every distinct request shape's high-water mark, so footprint
+   keeps growing across runs even after Zig-side deinit. Only the DeepSeek
+   loader called it previously.
+Also found: both plain-decode fallbacks (MTP give-up and draft-failure)
+leaked one input Array per token (generateStep borrows, never frees).
+
+Fixes (this worktree, verification below):
+- qwen38.zig: PrefixSnapshot.nbytes measured via mlx_get_active_memory
+  delta at store/load; enforceSnapshotRamBudget() evicts LRU by BYTES
+  (default 6 GiB, DMLX_QWEN38_PREFIX_SNAP_RAM_GB, 0 disables). The newest
+  entry always survives so store/restore index handling stays valid; a
+  single over-budget snapshot is retained rather than breaking the callers.
+  Count cap (DMLX_QWEN38_PREFIX_SNAP, default 4) unchanged.
+- engine_loop.zig: after each request, if mlx_get_cache_memory exceeds
+  DMLX_ENGINE_CACHE_CLEAR_GB (default 8, 0 disables) call mlx_clear_cache()
+  and log. Below the threshold nothing changes, so steady-state decode
+  performance is unaffected.
+- engine_loop.zig: `defer arr.deinit()` in both fallback loops.
+
+Pending verification: ReleaseFast build + make test + the same 6-run probe
+(swap curve must flatten; TTFT/prefix-restore benefit must survive).
+Draft-failure fallback SEGFAULT (the original latent bug) is a separate
+item — the leak fix above does not claim to address the crash.
+R2 (acceptance-feedback depth) and R3 (KV residency LRU/partial-hit) are
+next after the memory fixes land; R3's RAM-budget half landed here.
+
+super-adapter as the single agent model (2026-11-23): confirmed already
+wired — alias qwen3.8-27b-super-adapter-4bit (netprojects merged
+pi/OpenCode/Hermes adapters) is the default for every `dmlx connect`
+harness and doctor's agent recommendation; the same installed weights
+serve pi (XML tool family fix in openai.zig) and OpenCode/Codex
+(structured tool_calls). Serve with DMLX_CHAT_EMPTY_THINK=1 +
+--speculative-mtp 7; plain chat can stay on the base model (base 4bit not
+currently installed on this machine).
+
+### Shutdown anomaly investigation (2026-11-23, no fix yet)
+Evidence from the 2026-11-23 05:39 incident: log ends at "Engine stopped,
+initiating graceful shutdown..." with all HTTP request lifetimes completed,
+and NO "Graceful shutdown timeout" warn. Code walk eliminated two
+candidates: waitForActiveRequests' 30 s timeout math is CORRECT
+(std.Io.Timestamp.durationTo(from,to)=to-from verified against Zig 0.16
+stdlib), and CompletionSignal.deliverError never blocks on a consumer
+(acquire/release + wakeWaiter only). Remaining suspects: request_queue
+drainAll/CompletionSignal.acquire deadlock, or active_requests counter
+leak combined with a stuck timestamp source. Next step is a reproduction
+with a mid-stream client disconnect + SIGTERM, then `sample <pid>` to get
+the blocked stack — do not speculate further without that stack.
+
+### Verification round 1 (2026-11-23): fixes NOT sufficient — active leak, not pool
+Same 6-run codex probe with the fixes: footprint 23 -> 36 -> 37 -> 39 -> 41
+-> 41 -> 42 GB (still growing), swap 8.2 -> 12.2 GB. Crucially, NEITHER new
+log fired: zero "snapshot RAM budget: evict" (snapshot set here is ~13.8k
+token entries, under both caps) and zero "clearing MLX buffer pool" — pool
+never exceeded 8 GiB. Conclusion: the dominant growth is ACTIVE MLX memory
+(arrays never freed), NOT buffer-pool retention; the earlier pool hypothesis
+is disproved for this workload. The two fallback leak fixes are real but not
+on this path (no give-up/draft-failure in these runs). Next: per-request
+active/cache logging (DMLX_MEM_REQUEST_LOG=1, added to logRequestCompletion)
+plus a lightweight same-prompt HTTP repro (repro_http.py) to find which
+allocation survives each request. Do NOT claim the memory issue fixed.
+
+### Leak bisection (2026-11-23): MTP/DF2 path, ~0.2-0.36 GiB per request
+Lightweight same-prompt HTTP repro (16k-token system prompt, 256 max tokens):
+- MTP+DF2: footprint flat at 36 GB after run 0 BUT active climbs every
+  request (31258 -> 33352 MiB over 8 requests, +200-360 MiB each) while
+  cache shrinks — real per-request active leak.
+- no-MTP: active PERFECTLY FLAT at 29023 MiB across all 8 requests.
+=> the leak is in the MTP/DF2 serving path, not backbone snapshots/pool.
+Ruled out by code read: draft_logits/verify_rows/gpu_toks/gpu_feats all
+have full defers; dflash2Prefill frees res.hidden/tap rows and replaces
+df2_cache_rows with deinit-first; engine's pf.hidden here is a single
+[1,H] row (small), not the 300 MB hidden_all. Next: MEMROUND per-phase
+probe (after-draft/verify/accept/commit) to see whether the growth is a
+one-shot prefill residue or a steady per-round drip.
+
+### MEMROUND analysis (2026-11-23): per-ROUND drip, not prefill residue
+Steady rounds r2..r6: after-commit active climbs ~10-20 MiB EVERY round
+(e.g. 31083.8 -> 31170.6 over 4 rounds), accumulating to the observed
+200-360 MiB per request. after-verify peaks ~2.1 GiB above after-draft and
+mostly falls back by after-commit (verify transients are freed); the leak
+is the small net residue per full round cycle. VerifyOut/PrefillVerifyResult
+deinit paths read clean (logits/hidden/tap/s_all/replay/conv_window all
+freed). Added MEMFREEVERIFY instrumentation (active before/after v.deinit
+in mtpFreeVerify) to measure exactly how much the verify teardown reclaims
+vs what survives the whole round. Awaiting that run before naming the
+allocation.
+
+### MEMFREEVERIFY result (2026-11-23): verify teardown reclaims only ~7 MiB
+v.deinit frees just ~7 MiB per round, while the round's net residue is
+~20-145 MiB. Most verify-side arrays are LAZY (never materialized), so the
+verify graph itself is not the leak. Request-end active stays at the last
+round's level, and the NEXT request's first after-draft drops ~2.2 GiB
+(snapshot/caches replacement) yet request-end active still climbs run over
+run. Remaining suspect classes: per-round materialized accept-side rows
+(verify_rows ~8 MiB + draft_logits ~7 MiB + target_rows ~8 MiB at L=8) or
+snapshot replacement semantics. Running the decisive control:
+DMLX_QWEN38_PREFIX_SNAP=0 with MTP on (nosnap) — flat active there would
+pin the leak to snapshot store/replace, still-growing would pin it to the
+engine's per-round accept path.
+
+### nosnap control (2026-11-23): leak persists without snapshots
+DMLX_QWEN38_PREFIX_SNAP=0 + MTP/DF2, 4 requests: active 26086 -> 26266 ->
+26346 -> 26573 MiB (+80-227 MiB per request). Snapshot store/replace is
+therefore NOT the leak either. Combined with the flat no-MTP control, the
+leak sits in the MTP/DF2 per-round engine path or the DF2 adapter state.
+Final bisect running: native MTP drafter WITHOUT the DF2 adapter (native
+mode) — flat would convict the DFlash2 adapter (draft/predraft/ring),
+still-growing would convict the engine's generic MTP accept path.
+Also noted: with nosnap, cache pool hit 7.5 GiB — near the 8 GiB clear
+threshold, explaining why the pool-clear never fired in earlier runs.
+
+### Round-cycle accounting (2026-11-23): residue survives ALL round defers
+Next round's after-draft == this round's MEMFREEVERIFY-after (to the MiB),
+so draft phase is net-zero and the +20-150 MiB/round is materialized inside
+the draft->commit segment yet escapes every round-scope defer AND
+freeVerify. Note after-commit is sampled BEFORE the round-scope defers run,
+so the true escaped amount = next_after_draft - this_after_draft.
+Native-MTP control attempt FAILED for an unrelated reason: native drafter
+on the super-adapter + 20k prompt errors "reshape: cannot reshape array of
+size 18903040 into shape (20075,5120)" in MTP prefill — a SEPARATE latent
+bug in the native MTP prefill path (super-adapter/long-prompt), logged
+here for its own fix; do not use native MTP for this comparison.
+Next control: temperature 0 (greedy accept: batched argmax path) vs 0.8
+(sampled accept: verify_rows + draft_logits + mtpResampleAdjusted) — this
+splits the two accept implementations without new code.
+
+### greedy vs sampled (2026-11-23): leak is in the SAMPLED path only
+temperature 0 (greedy accept, batched-argmax + draftGreedy): active FLAT at
+31535 MiB from run 1 through run 7. Same everything else. Combined with
+previous controls: no-MTP flat, greedy+MTP+DF2 flat, sampled+MTP+DF2 leaks
+(+200-360 MiB/request), sampled+MTP+DF2+nosnap still leaks. Candidates
+exhaustively code-read and cleared: accept_gpu.compute defers, target_rows/
+verify_rows/draft_logits defers, mtpVerifyLogits/mtpVerifyHidden internals,
+mtpAcceptProb/mtpResampleAdjusted (pure CPU, deferred), sampler.sample
+(CPU; penalty array deinited), dflash2ComputeBlockLogits (all defers).
+Next bisect: DMLX_NO_ACCEPT_GPU=1 sampled run — flat would convict the GPU
+verdict path (accept_gpu.compute + its target_rows pull), still-growing
+would convict the CPU sampled accept loop or the joint asyncEval pre-pull.
+
+### ROOT CAUSE FOUND + fix (2026-11-23): leaked exp() temporaries in accept_gpu
+DMLX_NO_ACCEPT_GPU=1 sampled control: active FLAT (31503-31537 MiB over 8
+requests) — the leak was isolated to accept_gpu.compute. In
+src/engine/accept_gpu.zig the per-row reductions were written as
+    const t_se = try ops.sum(ctx, try ops.exp(ctx, t_norm));
+    const q_se = try ops.sum(ctx, try ops.exp(ctx, q_norm));
+The inner exp() Arrays were never bound to a variable, so they were never
+deinited: 2*L leaked [1,V] f32 arrays per round (~0.95 MiB each, ~14 MiB
+per round at L=7), materialized by the scalars concat/dataSlice. This
+explains EVERY earlier observation: sampled-only (greedy never calls
+accept_gpu), MTP-only, snapshot-independent, verify-graph-independent,
+~10-20 MiB/round net residue, and freeVerify reclaiming almost nothing.
+Fix: bind t_exp/q_exp and defer their deinit. Semantics unchanged (same
+math, same eval order). Verification: default accept_gpu sampled repro
+must go flat; then the 6-run codex probe for the original swap-spiral
+scenario. Similar nested-temporary patterns elsewhere are only in test
+code (qwen38_gdn.zig:6247) and the unused diffusion/flux.zig path — not
+touched in this change.
+
+### Fix confirmed at repro level (2026-11-23)
+Post-fix default accept_gpu sampled repro: active FLAT (31503-31537 MiB,
+8 requests), footprint flat at 37 GB, swap flat at 8.17 GB. This is the
+first sampled run with zero per-request growth. Running the final gate:
+make test + the original 6-run codex long-lived-server probe (pre-fix:
+footprint 23 -> 42 GB, swap 8.2 -> 12.2 GB).
+
+### FINAL VERIFICATION (2026-11-23): long-lived memory growth FIXED
+make test: 583/592, identical 3 pre-existing failures as the untouched
+baseline (no regression). Original 6-run codex probe with the accept_gpu
+exp fix (+ snapshot RAM budget + pool threshold + fallback deinit):
+- footprint: 23 -> 37 -> 37 -> 37 -> 37 -> 38 -> 38 GB (pre-fix: 23 -> 42
+  GB and still climbing every run)
+- swap: 8.15 -> 8.1 -> 8.07 -> 8.05 -> 8.05 -> 8.34 -> 8.73 GB (pre-fix:
+  8.2 -> 12.2 GB monotonically increasing)
+- all 6 runs unittest_pass=true (pre-fix had failures), graceful shutdown
+  clean in 0.6 s.
+Root cause shipped: accept_gpu.zig leaked 2*L exp() temporaries per round
+(~14 MiB/round) on the sampled GPU-verdict path. Defensive additions kept:
+snapshot RAM budget (DMLX_QWEN38_PREFIX_SNAP_RAM_GB, default 6 GiB),
+request-end MLX pool clear above threshold (DMLX_ENGINE_CACHE_CLEAR_GB,
+default 8 GiB), fallback input-array deinit, DMLX_MEM_REQUEST_LOG=1
+diagnostics. MEMFREEVERIFY instrumentation remains behind
+DMLX_MEM_PROBE_ROUNDS.
+
+### Draft-failure fallback segfault (2026-11-23): NOT reproducible via fault injection
+Added DMLX_MTP_FAIL_DRAFT_AT_STEP=N fault injection on BOTH draft paths
+(sampled mtp.draft and draftGreedy). Injected mid-round failures at step=1
+(first draft call of round 1), step=2 (mid-chain of round 1) and step=9
+(later round): every run logged "MTP draft failed (error.MlxError);
+finishing with plain decode", completed its tokens correctly, follow-up
+requests stayed healthy, no crash reports. The historical latent segfault
+(reproduced twice on 2026-11-18 builds) does NOT reproduce on the current
+tree — plausibly fixed incidentally by later ownership/predraft changes.
+The two real per-token input-Array leaks in those same fallback loops ARE
+fixed (defer arr.deinit). Injection infra kept (env-gated, off by default)
+for future regression reproduction. No speculative code change made.
+
+### Shutdown anomaly repro attempt (2026-11-23): clean
+repro_shutdown.py: 3 mid-stream client aborts (raw socket closed after a
+few SSE chunks) then SIGTERM — server shut down CLEANLY. The 80-minute
+incident does not reproduce with simple disconnects on the current build.
+Investigation status stays: two candidates eliminated (timeout math,
+deliverError blocking), reproduction script kept in
+artifacts/memory_growth_20261123/ for the next occurrence; if it recurs,
+capture `sample <pid>` BEFORE SIGKILL (script does this automatically).
+
+### R2 depth controller A/B (2026-11-23): running
+The acceptance-feedback depth controller is already live (per-request
+reset, per-round pick/record, E[t]/cost scoring, class/trend gating).
+Fixed-depth control needs NO new code: DMLX_MTP_FIXED_N=1 pins depth to
+--speculative-mtp N. A/B running with scripts/client_ab_bench.py (TTFT +
+client decode tok/s, short/2k/8k, temp 0.8, serial arms).
+
+### R2 A/B result (2026-11-23): first round ENV-CONTAMINATED, no verdict
+adaptive r1: short 33.83 / 2k 34.48 / 8k 23.50 tok/s; adaptive r2 COLLAPSED
+to 12.80 / 13.40 / 10.04 (2.6x swing between reps of the SAME arm), while
+fixed was consistent at ~16 / ~13 / ~9 across both reps. A 2.6x intra-arm
+swing means machine-state drift (swap pressure/background load) dominated
+this run — it is NOT evidence for or against the controller. What the data
+does show: the adaptive arm can reach 33.8/34.5/23.5 on this bench when the
+machine is quiet, and fixed-7 sits at ~16/13/9 under pressure. Raw JSONL +
+server logs in artifacts/r2_depth_ab_20261123/. Verdict deferred to a
+clean-machine rerun (interleave arms A-B-A-B to cancel drift).
+
+### Shutdown segfault + R2/R3 closure summary (2026-11-24)
+1/4 memory: FIXED and verified. 2: fallback segfault not reproducible
+(fault injection green at 3 sites); shutdown not reproducible (clean after
+mid-stream aborts); native-MTP long-prompt reshape bug logged as a NEW
+separate issue. 3/R2: controller live, first A/B contaminated, needs
+interleaved rerun. 4/R3: confirmed already implemented (multi-slot hash
+index, 2048-token buckets, disk LRU DMLX_QWEN38_SNAP_MAX_MB, partial-hit
+incremental prefill) + this round's RAM byte budget.

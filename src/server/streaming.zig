@@ -57,7 +57,7 @@ pub fn handleStreamingCompletion(
     openai_mod.resolveToolChoice(&req) catch unreachable;
     var tool_system: ?[]u8 = null;
     defer if (tool_system) |ts| allocator.free(ts);
-    tool_system = try openai_mod.buildToolSystem(allocator, req);
+    tool_system = try openai_mod.buildToolSystem(allocator, req, state.model_name);
     var prepared = openai_mod.preparePrompt(allocator, state, req, tool_system) catch |err| {
         const msg: []const u8 = switch (err) {
             error.VisionNotSupported => "vision input is not supported by the loaded model",
@@ -94,7 +94,7 @@ pub fn handleStreamingCompletion(
         .top_p = req.top_p orelse server_config.top_p,
         .seed = seed,
         .stop_strings = req.stop,
-        .stop_tokens = state.stop_tokens,
+        .stop_tokens = if (req.ignore_eos orelse false) &.{} else state.stop_tokens,
         .streaming = true,
         .model_name = req.model,
         .vision = prepared.vision,

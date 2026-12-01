@@ -22,11 +22,13 @@ curl -fsSL https://raw.githubusercontent.com/zouyee/dmlx/main/scripts/install.sh
 dmlx doctor
 
 # 3. Download models (resumable, sha256-verified; lands in ~/.cache/dmlx/models)
-dmlx pull qwen3.8-27b-4bit        # target model
-dmlx pull qwen3.8-27b-mtp-4bit    # MTP drafter for speculative decode
+dmlx pull qwen3.8-27b-4bit                 # target model (plain chat)
+dmlx pull qwen3.8-27b-super-adapter-4bit   # agent-tuned variant (codex/pi recommended)
+dmlx pull qwen3.8-27b-mtp-4bit             # MTP drafter for speculative decode
 
 # 4. Serve (OpenAI-compatible API on 127.0.0.1:8080)
 dmlx serve --model qwen3.8-27b-4bit --speculative-mtp 7 --port 8080
+#    agent workloads: swap in qwen3.8-27b-super-adapter-4bit
 ```
 
 ## Connect an agent harness (Claude Code, Codex, aider, Cline, DeepSeek Harness)
@@ -42,6 +44,8 @@ dmlx connect claude-code --apply   # merges ANTHROPIC_* env into ~/.claude/setti
 dmlx connect codex --apply         # appends [model_providers.dmlx] to ~/.codex/config.toml
 dmlx connect aider             # prints OPENAI_API_BASE exports
 dmlx connect cline             # prints Cline provider fields
+# codex/dsh (pi) default to the super-adapter model for agent work; see
+# `dmlx connect codex` / `dmlx connect dsh` output.
 ```
 
 DeepSeek Harness (`dsh`) has no `dmlx connect` recipe yet; add this to the
@@ -56,12 +60,12 @@ profile's `cordis.patch.yml` and export any value for `DMLX_LOCAL_KEY`:
         baseURL: http://127.0.0.1:8080/v1
         apiKeyEnv: DMLX_LOCAL_KEY
         models:
-          - id: qwen3.8-27b-4bit
+          - id: qwen3.8-27b-super-adapter-4bit
             contextWindow: 262144
 - id: agent-default-model
   config:
     provider: dmlx
-    model: qwen3.8-27b-4bit
+    model: qwen3.8-27b-super-adapter-4bit
 ```
 
 Notes: Codex uses `wire_api = "responses"` (newer Codex releases removed
@@ -100,8 +104,11 @@ most one DeepSeek server instance.
   `/tokenize`, `/health`, `/metrics`.
 - MTP applies to streaming and non-streaming alike; benchmark measurements
   should still use non-streaming requests (SSE delivery adds overhead).
-- Registered model aliases: `qwen3.8-27b-4bit`, `qwen3.8-27b-mtp-4bit`,
-  `deepseek-v4-flash-4bit`. Aliases work anywhere `--model` takes a path.
+- Registered model aliases: `qwen3.8-27b-4bit`,
+  `qwen3.8-27b-super-adapter-4bit` (agent workloads: merged pi/OpenCode/Hermes
+  tool formats, ~1.5x faster agent wall clock in the 5-task codex suite),
+  `qwen3.8-27b-mtp-4bit`, `deepseek-v4-flash-4bit`. Aliases work anywhere
+  `--model` takes a path.
 - `DMLX_MODEL_HOME` overrides the model cache directory.
 - Context length: the Qwen3.8 config declares 262,144 positions and dmlx
   imposes no lower cap; validated end-to-end at 42k tokens (cold prefill

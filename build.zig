@@ -855,6 +855,20 @@ pub fn build(b: *std.Build) void {
     const run_bench_verify_sg8_step = b.step("run-bench-verify-sg8", "Production verify_qmm per-shape GB/s at M=4..8");
     run_bench_verify_sg8_step.dependOn(&run_bench_verify_sg8.step);
 
+    const bench_draft_qmm = b.addExecutable(.{
+        .name = "bench-draft-qmm",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_draft_qmm.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    bench_draft_qmm.root_module.addImport("mlx", mlx_z_module);
+    const run_bench_draft_qmm = b.addRunArtifact(bench_draft_qmm);
+    const run_bench_draft_qmm_step = b.step("run-bench-draft-qmm", "Targeted DF2 draft qmm geometry benchmark");
+    run_bench_draft_qmm_step.dependOn(&run_bench_draft_qmm.step);
+
     // Coarse draft head per-stage bench (same mlx-c as the server).
     const bench_coarse_head = b.addExecutable(.{
         .name = "bench-coarse-head",
