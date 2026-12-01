@@ -91,7 +91,7 @@ pub fn handleStreamingCompletion(
         .top_p = req.top_p orelse server_config.top_p,
         .seed = seed,
         .stop_strings = req.stop,
-        .stop_tokens = state.stop_tokens,
+        .stop_tokens = if (req.ignore_eos orelse false) &.{} else state.stop_tokens,
         .streaming = true,
         .model_name = req.model,
         .guided_json_schema = guided_schema,

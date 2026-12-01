@@ -277,6 +277,18 @@ fn monotonicNs() i128 {
     return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
 }
 
+/// Fault injection for the draft-failure fallback (DMLX_MTP_FAIL_DRAFT_AT_STEP=N):
+/// the Nth draft call across the process fails with error.MlxError, simulating
+/// the OOM-class mid-round draft error behind the latent fallback segfault.
+var draft_fail_inject_count: usize = 0;
+
+fn draftFailInject() bool {
+    const s = std.c.getenv("DMLX_MTP_FAIL_DRAFT_AT_STEP") orelse return false;
+    const at = std.fmt.parseInt(usize, std.mem.span(s), 10) catch return false;
+    draft_fail_inject_count += 1;
+    return draft_fail_inject_count == at;
+}
+
 fn mtpAcceptProb(target_logits: Array, draft_logits: Array, token: u32, temperature: f32, allocator: std.mem.Allocator) !f32 {
     const p_data = try target_logits.dataSlice(f32);
     const q_data = try draft_logits.dataSlice(f32);
@@ -877,6 +889,17 @@ pub const EngineLoop = struct {
         if (owns_caches) {
             for (caches) |cache| cache.deinit(self.allocator);
             self.allocator.free(caches);
+        }
+
+        // Long-lived server hygiene: MLX's buffer pool retains every distinct
+        // request shape's high-water mark, so resident memory grows across
+        // sequential agent runs even after caches/snapshots are deinited.
+        // Clear only above a threshold so steady-state request performance
+        // is unaffected; DMLX_ENGINE_CACHE_CLEAR_GB=0 disables.
+        var pool_bytes: usize = 0;
+        if (c.c.mlx_get_cache_memory(&pool_bytes) == 0 and pool_bytes > engineCacheClearThreshold()) {
+            std.log.info("[Engine] clearing MLX buffer pool ({d} MiB) after request", .{pool_bytes / (1024 * 1024)});
+            _ = c.c.mlx_clear_cache();
         }
 
         if (req.phase != .decoding) logRequestCompletion(self.io, req);
@@ -3040,6 +3063,8 @@ pub const EngineLoop = struct {
         var prof_draft_ns: u64 = 0;
         var prof_verify_ns: u64 = 0;
         var prof_accept_ns: u64 = 0;
+        var prof_accept_verdict_ns: u64 = 0;
+        var prof_accept_next_ns: u64 = 0;
         var prof_commit_ns: u64 = 0;
         var prof_rounds: u64 = 0;
         // DMLX_MEM_PROBE_ROUNDS=1: per-phase MLX active memory (leak hunt).
@@ -3092,10 +3117,12 @@ pub const EngineLoop = struct {
             mtp.rollbackTree != null and mtp.verifyTreeArgmax != null and mtp.verifyTreeHidden != null and
             std.c.getenv("DMLX_DF2_TREE") != null;
         const tree_copies = std.c.getenv("DMLX_DF2_TREE_COPIES") != null;
-        const df2_tree_max_nodes: usize = blk: {
-            const s = std.c.getenv("DMLX_DF2_TREE_NODES") orelse break :blk 15;
-            break :blk std.fmt.parseInt(usize, std.mem.span(s), 10) catch 15;
+        const tree_nodes_override: ?usize = blk: {
+            const s = std.c.getenv("DMLX_DF2_TREE_NODES") orelse break :blk null;
+            break :blk std.fmt.parseInt(usize, std.mem.span(s), 10) catch null;
         };
+        var tree_cap_selector = TreeCapSelector{};
+        var df2_tree_max_nodes: usize = tree_nodes_override orelse tree_cap_selector.pick();
         const df2_tree_children: usize = blk: {
             const s = std.c.getenv("DMLX_DF2_TREE_CHILDREN") orelse break :blk 4;
             break :blk std.fmt.parseInt(usize, std.mem.span(s), 10) catch 4;
@@ -3125,6 +3152,11 @@ pub const EngineLoop = struct {
         var copy_rounds: usize = 0;
         var copy_proposed: usize = 0;
         var copy_accepted: usize = 0;
+        var copy_df2_ref_rate: ?f64 = null;
+        const copy_trust_ratio = blk: {
+            const s = std.c.getenv("DMLX_MTP_COPIES_TRUST_RATIO") orelse break :blk 0.85;
+            break :blk std.fmt.parseFloat(f64, std.mem.span(s)) catch 0.85;
+        };
 
         // Speculation give-up (R2): a streak of zero-acceptance rounds means
         // the draft+verify overhead buys nothing on this content — a k=0
@@ -3204,6 +3236,7 @@ pub const EngineLoop = struct {
                     if (req.isCancelled()) break;
                     const arr = array_mod.Array.fromData(allocator, u32, &[_]u32{t_next.token}, &[_]i32{ 1, 1 }) catch break;
                     const step_t0 = prof_now();
+                    defer arr.deinit(); // generateStep borrows the input; fallback leaked one array per token
                     const st = generation_mod.generateStep(self.model, arr, caches, &req.sampler, self.ctx) catch break;
                     const step_ms = @as(f64, @floatFromInt(prof_now() - step_t0)) / 1e6;
                     self.plain_step_ms = if (self.plain_step_ms == 0) step_ms else 0.9 * self.plain_step_ms + 0.1 * step_ms;
@@ -3222,6 +3255,19 @@ pub const EngineLoop = struct {
             // ---- DFlash2 tree verify round (DMLX_DF2_TREE=1) ----
             if (tree_mode) tree_blk: {
                 const anchor = t_next.token;
+                const tree_round_start_generated = total_generated;
+                var tree_round_completed = false;
+                defer if (tree_round_completed and tree_nodes_override == null) {
+                    const emitted = total_generated - tree_round_start_generated;
+                    const round_ms = @as(f64, @floatFromInt(prof_now() - round_t0)) / 1e6;
+                    for (tree_cap_selector.caps, 0..) |cap, idx| {
+                        if (cap == df2_tree_max_nodes) {
+                            tree_cap_selector.observe(idx, round_ms, emitted);
+                            break;
+                        }
+                    }
+                    df2_tree_max_nodes = tree_cap_selector.pick();
+                };
                 var dt = mtp.draftTree.?(self.model.ptr, anchor, df2_tree_max_nodes, df2_tree_children) catch |err| {
                     std.log.warn("EngineLoop: DF2 tree draft failed ({}); falling back to chain rounds", .{err});
                     tree_mode = false;
@@ -3320,6 +3366,7 @@ pub const EngineLoop = struct {
                 defer if (hidden_next) |hn| hn.deinit();
                 prof_lap(prof_now, &prof_last, &prof_accept_ns);
                 mtp.commitTree.?(self.model.ptr, vh, path.items);
+                tree_round_completed = true;
                 prof_lap(prof_now, &prof_last, &prof_commit_ns);
 
                 tree_rounds += 1;
@@ -3448,6 +3495,9 @@ pub const EngineLoop = struct {
             var draft_failed = false;
             const gpu_chain = !copy_round and greedy and mtp.draftGreedy != null and !topk_probe;
             if (copy_round) {
+                if (copy_df2_ref_rate == null and drafts_proposed > 0) {
+                    copy_df2_ref_rate = @as(f64, @floatFromInt(drafts_accepted)) / @as(f64, @floatFromInt(drafts_proposed));
+                }
                 // Copy chain verified directly; no drafter steps this round.
             } else if (gpu_chain) blk: {
                 // Greedy GPU-chained chain: token ids stay on GPU (argmax of
@@ -3472,6 +3522,11 @@ pub const EngineLoop = struct {
                 var cur = tok0; // borrowed (tok0, then the last gpu_toks item)
                 var steps: usize = 0;
                 for (0..n_round) |_| {
+                    if (draftFailInject()) {
+                        draft_err = error.MlxError;
+                        draft_failed = true;
+                        break :blk;
+                    }
                     const g = mtp.draftGreedy.?(self.model.ptr, h_cur, cur) catch |e| {
                         draft_err = e;
                         draft_failed = true;
@@ -3527,6 +3582,11 @@ pub const EngineLoop = struct {
                     }
                 }
             } else for (0..n_round) |_| {
+                if (draftFailInject()) {
+                    draft_err = error.MlxError;
+                    draft_failed = true;
+                    break;
+                }
                 const d_out = mtp.draft(self.model.ptr, h_cur, tok) catch |e| {
                     draft_err = e;
                     draft_failed = true;
@@ -3575,6 +3635,7 @@ pub const EngineLoop = struct {
                 while (total_generated < gen_config.max_tokens and !stopped) {
                     if (req.isCancelled()) break;
                     const arr = array_mod.Array.fromData(allocator, u32, &[_]u32{t_next.token}, &[_]i32{ 1, 1 }) catch break;
+                    defer arr.deinit(); // generateStep borrows the input; fallback leaked one array per token
                     const st = generation_mod.generateStep(self.model, arr, caches, &req.sampler, self.ctx) catch break;
                     t_next = st;
                     context.append(allocator, t_next.token) catch break;
@@ -3948,6 +4009,7 @@ pub const EngineLoop = struct {
             }
 
             // 4. Next token: GPU round result, batched greedy token, or V_k.
+            prof_lap(prof_now, &prof_last, &prof_accept_verdict_ns);
             const next_pos = k; // logits position predicting the next token
             const next_sample = if (gpu_round) |round|
                 sampling_mod.SampleResult{ .token = round.next_token, .logprob = 0.0 }
@@ -3957,8 +4019,8 @@ pub const EngineLoop = struct {
             else if (rows_ready) blk: {
                 // Row was pre-pulled and joint-evaled above — sync-free.
                 break :blk if (!rejected or copy_round)
-                    // Copy rounds: a rejection emits the plain target sample
-                    // (point-mass proposal rule), no (p-q)+ adjustment.
+                    // Point-mass rounds: rejection emits the plain target
+                    // sample, with no (p-q)+ adjustment.
                     req.sampler.sample(verify_rows.items[next_pos], allocator) catch break
                 else
                     mtpResampleAdjusted(verify_rows.items[next_pos], draft_logits.items[k], req.sampler.temperature, &req.sampler.prng, allocator) catch break;
@@ -3966,8 +4028,8 @@ pub const EngineLoop = struct {
                 const v_next = mtp.verifyLogits(self.model.ptr, vh, next_pos) catch break;
                 defer v_next.deinit();
                 break :blk if (greedy or !rejected or copy_round)
-                    // Greedy: exact target argmax (rejection) / sampler (bonus).
-                    // temp>0 with all drafts accepted: plain bonus sample.
+                    // Greedy and point-mass proposals use the plain target
+                    // token on rejection; all-accepted uses the bonus sample.
                     req.sampler.sample(v_next, allocator) catch break
                 else
                     // temp>0 rejection: resample from the adjusted distribution
@@ -3977,17 +4039,20 @@ pub const EngineLoop = struct {
 
             var hidden_next_opt: ?Array = mtp.verifyHidden(self.model.ptr, vh, next_pos) catch break;
             defer if (hidden_next_opt) |hn| hn.deinit();
-            prof_lap(prof_now, &prof_last, &prof_accept_ns);
+            prof_lap(prof_now, &prof_last, &prof_accept_next_ns);
+            prof_accept_ns = prof_accept_verdict_ns + prof_accept_next_ns;
             if (mem_probe_on and prof_rounds <= 6) _ = c.c.mlx_get_active_memory(&phase_mem[2]);
 
             // Commit k+1 backbone positions (t_next + accepted drafts); the
             // adapter replays the accepted drafts through the drafter with
             // the target's verify hidden (see MtpOps.commit).
             if (std.c.getenv("DMLX_MTP_DEBUG") != null) {
-                std.debug.print("MTP round: n={d} ms={d:.1} t={d} drafts={any} k={d} t'={d}\n", .{
+                std.debug.print("MTP round: pos={d} n={d} ms={d:.1} t={d} copy={} drafts={any} k={d} t'={d}\n", .{
+                    total_generated,
                     n_round,
                     @as(f64, @floatFromInt(prof_now() - round_t0)) / 1e6,
                     t_next.token,
+                    copy_round,
                     drafts.items,
                     k,
                     next_sample.token,
@@ -4045,14 +4110,16 @@ pub const EngineLoop = struct {
                     drafts_proposed -= drafts.items.len;
                     drafts_accepted -= k;
                     if (k == 0) copy_cooldown = copy_cooldown_rounds;
-                    // Relative trust: copies only pay when their per-token
-                    // acceptance is close to the drafter's (a copy round
-                    // skips the draft pass, so a small deficit still wins).
+                    // Relative trust uses the drafter rate captured before the
+                    // first copy round. Comparing with the remaining non-copy
+                    // rounds instead would compare copies on easy repeated
+                    // regions with the drafter on harder leftover regions.
                     // Losing regimes are parked for the rest of the request.
                     if (copy_rounds >= 4 and copy_proposed >= 20 and drafts_proposed >= 20) {
                         const copy_rate = @as(f64, @floatFromInt(copy_accepted)) / @as(f64, @floatFromInt(copy_proposed));
                         const df2_rate = @as(f64, @floatFromInt(drafts_accepted)) / @as(f64, @floatFromInt(drafts_proposed));
-                        if (copy_rate < 0.85 * df2_rate) copy_cooldown = std.math.maxInt(usize);
+                        const ref_rate = copy_df2_ref_rate orelse df2_rate;
+                        if (copy_rate < copy_trust_ratio * ref_rate) copy_cooldown = std.math.maxInt(usize);
                     }
                 } else {
                     depth_ctl.record(n_round, if (round_ns > 0) @intCast(round_ns) else 0, k);
@@ -4157,23 +4224,32 @@ pub const EngineLoop = struct {
                 ms(prof_accept_ns / rounds),
                 ms(prof_commit_ns / rounds),
             });
+            if (std.c.getenv("DMLX_ACCEPT_PROF") != null) {
+                std.log.info("[Engine] MTP accept detail: ms/round verdict={d:.1} next={d:.1} total={d:.1} commit={d:.1}", .{
+                    ms(prof_accept_verdict_ns / rounds),
+                    ms(prof_accept_next_ns / rounds),
+                    ms(prof_accept_ns / rounds),
+                    ms(prof_commit_ns / rounds),
+                });
+            }
             if (copy_rounds > 0) {
-                std.log.info("[Engine] MTP copies: rounds={d} share={d:.0}% acceptance={d:.1}% ({d}/{d})", .{
+                std.log.info("[Engine] MTP copies: rounds={d} share={d:.0}% acceptance={d:.1}% ({d}/{d}) df2_ref={d:.3}", .{
                     copy_rounds,
                     100.0 * @as(f64, @floatFromInt(copy_rounds)) / @as(f64, @floatFromInt(rounds)),
                     100.0 * @as(f64, @floatFromInt(copy_accepted)) / @as(f64, @floatFromInt(@max(copy_proposed, 1))),
                     copy_accepted,
                     copy_proposed,
+                    copy_df2_ref_rate orelse 0.0,
                 });
                 self.mtp_copy_proposed_total += copy_proposed;
                 self.mtp_copy_accepted_total += copy_accepted;
-                // Cross-request trust uses the same relative rule as the
-                // in-request parking: copies must stay within 15% of the
-                // drafter's per-token acceptance to be proposed at all.
+                // Cross-request trust uses the same pre-copy reference and
+                // configurable ratio as in-request parking (default 0.85).
                 if (self.mtp_copy_proposed_total >= 60 and drafts_proposed > 0) {
                     const cr = @as(f64, @floatFromInt(self.mtp_copy_accepted_total)) / @as(f64, @floatFromInt(self.mtp_copy_proposed_total));
                     const dr = @as(f64, @floatFromInt(drafts_accepted)) / @as(f64, @floatFromInt(drafts_proposed));
-                    self.mtp_copy_trusted = cr >= 0.85 * dr;
+                    const ref_rate = copy_df2_ref_rate orelse dr;
+                    self.mtp_copy_trusted = cr >= copy_trust_ratio * ref_rate;
                 }
             }
         }
@@ -4443,7 +4519,31 @@ pub const EngineLoop = struct {
         req.completion.deliverToken(self.io, 0, final_text, true, finishReasonForTokens(tokens, gen_config));
     }
 
+    var cached_cache_clear_threshold: ?usize = null;
+    var cached_mem_req_log: ?bool = null;
+
+    fn engineCacheClearThreshold() usize {
+        if (cached_cache_clear_threshold) |v| return v;
+        var gb: usize = 8;
+        if (std.c.getenv("DMLX_ENGINE_CACHE_CLEAR_GB")) |s| {
+            gb = std.fmt.parseInt(usize, std.mem.span(s), 10) catch 8;
+        }
+        const v = if (gb == 0) std.math.maxInt(usize) else gb * 1024 * 1024 * 1024;
+        cached_cache_clear_threshold = v;
+        return v;
+    }
+
     fn logRequestCompletion(io: std.Io, req: *RequestState) void {
+        if (cached_mem_req_log == null) {
+            cached_mem_req_log = std.c.getenv("DMLX_MEM_REQUEST_LOG") != null;
+        }
+        if (cached_mem_req_log.?) {
+            var a: usize = 0;
+            var p: usize = 0;
+            _ = c.c.mlx_get_active_memory(&a);
+            _ = c.c.mlx_get_cache_memory(&p);
+            std.log.info("[Engine] mem after request: active={d} MiB cache={d} MiB", .{ a / (1024 * 1024), p / (1024 * 1024) });
+        }
         _ = io;
         const end_ticks = std.c.mach_absolute_time();
         const phases = requestPhases(req, end_ticks);
@@ -4868,4 +4968,47 @@ test "chunked prefill interleaves one prefill budget with one decode step" {
     try std.testing.expectEqual(@as(usize, 5), reqs[2].token_count);
     try std.testing.expectEqual(@as(usize, 3), reqs[0].token_count);
     loop.failPrefilling("test end");
+}
+
+const TreeCapSelector = struct {
+    caps: [3]usize = .{ 7, 11, 15 },
+    samples: [3]usize = .{ 0, 0, 0 },
+    mean_ms_per_token: [3]f64 = .{ 1e30, 1e30, 1e30 },
+
+    fn observe(self: *TreeCapSelector, idx: usize, round_ms: f64, tokens: usize) void {
+        if (tokens == 0 or round_ms <= 0) return;
+        const score = round_ms / @as(f64, @floatFromInt(tokens));
+        const n = self.samples[idx];
+        self.mean_ms_per_token[idx] =
+            if (n == 0) score else (self.mean_ms_per_token[idx] * @as(f64, @floatFromInt(n)) + score) / @as(f64, @floatFromInt(n + 1));
+        self.samples[idx] = n + 1;
+    }
+
+    fn pick(self: *const TreeCapSelector) usize {
+        for (self.caps, 0..) |cap, i| {
+            if (self.samples[i] == 0) return cap;
+        }
+        var best = self.caps[0];
+        var best_score = self.mean_ms_per_token[0];
+        for (self.caps[1..], 1..) |cap, i| {
+            if (self.mean_ms_per_token[i] < best_score) {
+                best = cap;
+                best_score = self.mean_ms_per_token[i];
+            }
+        }
+        return best;
+    }
+};
+
+test "TreeCapSelector explores every cap then picks the lowest ms/token" {
+    var s = TreeCapSelector{};
+    try std.testing.expectEqual(@as(usize, 7), s.pick());
+    s.observe(0, 120.0, 4);
+    try std.testing.expectEqual(@as(usize, 11), s.pick());
+    s.observe(1, 220.0, 4);
+    try std.testing.expectEqual(@as(usize, 15), s.pick());
+    s.observe(2, 300.0, 5);
+    try std.testing.expectEqual(@as(usize, 7), s.pick());
+    s.observe(0, 120.0, 4);
+    try std.testing.expectEqual(@as(usize, 7), s.pick());
 }

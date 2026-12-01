@@ -81,6 +81,17 @@ pub const entries = [_]Entry{
         .required_files = &.{ "config.json", "model.safetensors" },
     },
     .{
+        .alias = "qwen3.8-27b-super-adapter-4bit",
+        .hf_repo = "netprojects/Qwen3.8-27B-super-adapter-MLX-4bit",
+        .blurb = "Qwen3.8 27B + super-adapter (pi/OpenCode/Hermes tool formats merged); recommended for agent workloads",
+        .approx_size_gb = 15.5,
+        .min_ram_gb = 32,
+        .role = .chat_model,
+        .companion = "qwen3.8-27b-mtp-4bit",
+        .dir_name = "Qwen3.8-27B-super-adapter-MLX-4bit",
+        .required_files = &.{ "config.json", "tokenizer.json", "model.safetensors.index.json" },
+    },
+    .{
         .alias = "deepseek-v4-flash-4bit",
         .hf_repo = "mlx-community/DeepSeek-V4-Flash-4bit",
         .blurb = "DeepSeek V4 Flash 284B MoE (native SSD expert streaming)",

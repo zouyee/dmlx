@@ -134,9 +134,13 @@ pub fn compute(
         defer t_norm.deinit();
         const q_norm = try ops.subtract(ctx, q_row, q_max);
         defer q_norm.deinit();
-        const t_se = try ops.sum(ctx, try ops.exp(ctx, t_norm));
+        const t_exp = try ops.exp(ctx, t_norm);
+        defer t_exp.deinit();
+        const t_se = try ops.sum(ctx, t_exp);
         defer t_se.deinit();
-        const q_se = try ops.sum(ctx, try ops.exp(ctx, q_norm));
+        const q_exp = try ops.exp(ctx, q_norm);
+        defer q_exp.deinit();
+        const q_se = try ops.sum(ctx, q_exp);
         defer q_se.deinit();
 
         const tok: i32 = @intCast(drafts[i]);

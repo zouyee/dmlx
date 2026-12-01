@@ -106,13 +106,16 @@ installed models. Model aliases work anywhere `--model` takes a path.
 
 ```bash
 ./dmlx/bin/dmlx doctor
-./dmlx/bin/dmlx pull qwen3.8-27b-4bit        # target model
+./dmlx/bin/dmlx pull qwen3.8-27b-4bit        # target model (plain chat)
+./dmlx/bin/dmlx pull qwen3.8-27b-super-adapter-4bit   # agent-tuned (codex/pi recommended)
 ./dmlx/bin/dmlx pull qwen3.8-27b-mtp-4bit    # MTP drafter for speculative decode
 ./dmlx/bin/dmlx serve --model qwen3.8-27b-4bit --speculative-mtp 7 --port 8080
 ```
 
 Pulled models land in `~/.cache/dmlx/models/` (override with
 `DMLX_MODEL_HOME`). Registered aliases: `qwen3.8-27b-4bit`,
+`qwen3.8-27b-super-adapter-4bit` (agent workloads: merged pi/OpenCode/Hermes
+tool formats; `dmlx connect codex`/`dmlx connect dsh` default to it),
 `qwen3.8-27b-mtp-4bit`, `deepseek-v4-flash-4bit`.
 
 ### Install from a release (no Zig required)

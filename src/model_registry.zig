@@ -1947,7 +1947,15 @@ pub const Qwen38VTableAdapter = struct {
             self.df2_ctx.?.discardTentative();
         }
         self.dflash2ClearPending();
+        const mem_probe = std.c.getenv("DMLX_MEM_PROBE_ROUNDS") != null;
+        var a0: usize = 0;
+        if (mem_probe) _ = c.c.mlx_get_active_memory(&a0);
         v.deinit(self.allocator);
+        if (mem_probe) {
+            var a1: usize = 0;
+            _ = c.c.mlx_get_active_memory(&a1);
+            std.debug.print("MEMFREEVERIFY before={d} after={d} MB\n", .{ a0 / 1048576, a1 / 1048576 });
+        }
         self.allocator.destroy(v);
         self.mtp_round_old_len = null; // never leave stale round state
     }

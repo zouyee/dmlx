@@ -202,7 +202,7 @@ fn sg8Geometry(k: i32, n: i32) struct { nsg: i32, ct: i32 } {
 
 fn sg8Eligible(m: i32, k: i32, n: i32, gs: i32) bool {
     const g = sg8Geometry(k, n);
-    return m >= 4 and m <= 8 and
+    return m >= 4 and m <= 64 and
         @mod(k, gs * g.nsg) == 0 and
         @mod(n, 8 * g.ct) == 0 and
         n >= 1024;
@@ -511,6 +511,8 @@ const Shape = struct {
 
 const shapes = [_]Shape{
     .{ .name = "gdn_qkv  [10240,5120]", .out = 10240, .in = 5120, .per_token = 48 },
+    .{ .name = "gdn_a    [48,5120]", .out = 48, .in = 5120, .per_token = 48 },
+    .{ .name = "gdn_b    [48,5120]", .out = 48, .in = 5120, .per_token = 48 },
     .{ .name = "gdn_z    [6144,5120]", .out = 6144, .in = 5120, .per_token = 48 },
     .{ .name = "gdn_out  [5120,6144]", .out = 5120, .in = 6144, .per_token = 48 },
     .{ .name = "attn_q   [12288,5120]", .out = 12288, .in = 5120, .per_token = 16 },
@@ -655,7 +657,7 @@ pub fn main() !void {
         std.debug.print("\n", .{});
     }
 
-    const ms_list = [_]i32{ 2, 3, 4, 5, 6, 7, 8 };
+    const ms_list = [_]i32{ 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
     const kp_list = [_]i32{ 2, 4 };
     const reps: usize = 40;
 
