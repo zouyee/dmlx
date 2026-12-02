@@ -16,7 +16,9 @@
 //! Task 2 scope: config parsing + weight loading. Forward (conv, attention,
 //! selector) and the context ring land in Tasks 3-7.
 const std = @import("std");
+const mlx_c = @import("mlx").c;
 const array_mod = @import("mlx").array;
+const dtype_mod = @import("mlx").dtype;
 const ops = @import("mlx").ops;
 const eval_mod = @import("mlx").eval;
 const shape_mod = @import("mlx").shape;
@@ -28,6 +30,8 @@ const reduce_mod = @import("mlx").reduce;
 const safetensors_reader = @import("mlx").safetensors_reader;
 const glm53 = @import("glm53.zig");
 const qwen38_mtp = @import("qwen38_mtp.zig");
+const verify_qmm = @import("verify_qmm.zig");
+const accept_gpu = @import("../engine/accept_gpu.zig");
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -175,7 +179,9 @@ fn deinitLinear(l: *const MtpLinear) void {
 
 pub const LayerWeights = struct {
     input_layernorm_f32: Array,
+    input_layernorm_bf16: Array,
     post_attention_layernorm_f32: Array,
+    post_attention_layernorm_bf16: Array,
     q_proj: MtpLinear,
     k_proj: MtpLinear,
     v_proj: MtpLinear,
@@ -192,7 +198,9 @@ pub const LayerWeights = struct {
 
     pub fn deinit(self: *LayerWeights) void {
         self.input_layernorm_f32.deinit();
+        self.input_layernorm_bf16.deinit();
         self.post_attention_layernorm_f32.deinit();
+        self.post_attention_layernorm_bf16.deinit();
         deinitLinear(&self.q_proj);
         deinitLinear(&self.k_proj);
         deinitLinear(&self.v_proj);
@@ -213,7 +221,9 @@ pub const DFlash2 = struct {
     cfg: DFlash2Config,
     fc: MtpLinear,
     hidden_norm_f32: Array,
+    hidden_norm_bf16: Array,
     norm_f32: Array,
+    norm_bf16: Array,
     layers: []LayerWeights,
     selector_hidden_projection: MtpLinear,
     /// [vocab, selector_rank] codebooks, checkpoint dtype.
@@ -227,6 +237,13 @@ pub const DFlash2 = struct {
         errdefer w_f32.deinit();
         try w_f32.eval();
         return w_f32;
+    }
+
+    fn loadNormBf16(ctx: EagerContext, w_f32: Array) !Array {
+        const w_b = try ops.astype(ctx, w_f32, .bfloat16);
+        errdefer w_b.deinit();
+        try w_b.eval();
+        return w_b;
     }
 
     fn loadLinear(ctx: EagerContext, ws: WeightSource, prefix: []const u8, quant_bits: u8) !MtpLinear {
@@ -261,8 +278,12 @@ pub const DFlash2 = struct {
         errdefer deinitLinear(&fc);
         const hn = try loadNormF32(ctx, ws, "hidden_norm.weight");
         errdefer hn.deinit();
+        const hn_bf16 = try loadNormBf16(ctx, hn);
+        errdefer hn_bf16.deinit();
         const nf = try loadNormF32(ctx, ws, "norm.weight");
         errdefer nf.deinit();
+        const nf_bf16 = try loadNormBf16(ctx, nf);
+        errdefer nf_bf16.deinit();
 
         const layers = try allocator.alloc(LayerWeights, cfg.num_hidden_layers);
         var n_loaded: usize = 0;
@@ -277,9 +298,19 @@ pub const DFlash2 = struct {
             const sa = try std.fmt.bufPrint(&sbuf, "{s}.self_attn", .{p});
             var n1: [256]u8 = undefined;
             var n2: [256]u8 = undefined;
+            const in_f32 = try loadNormF32(ctx, ws, try std.fmt.bufPrint(&n1, "{s}.input_layernorm.weight", .{p}));
+            errdefer in_f32.deinit();
+            const in_bf16 = try loadNormBf16(ctx, in_f32);
+            errdefer in_bf16.deinit();
+            const pa_f32 = try loadNormF32(ctx, ws, try std.fmt.bufPrint(&n2, "{s}.post_attention_layernorm.weight", .{p}));
+            errdefer pa_f32.deinit();
+            const pa_bf16 = try loadNormBf16(ctx, pa_f32);
+            errdefer pa_bf16.deinit();
             l.* = .{
-                .input_layernorm_f32 = try loadNormF32(ctx, ws, try std.fmt.bufPrint(&n1, "{s}.input_layernorm.weight", .{p})),
-                .post_attention_layernorm_f32 = try loadNormF32(ctx, ws, try std.fmt.bufPrint(&n2, "{s}.post_attention_layernorm.weight", .{p})),
+                .input_layernorm_f32 = in_f32,
+                .input_layernorm_bf16 = in_bf16,
+                .post_attention_layernorm_f32 = pa_f32,
+                .post_attention_layernorm_bf16 = pa_bf16,
                 .q_proj = try loadLinear(ctx, ws, try std.fmt.bufPrint(&n1, "{s}.q_proj", .{sa}), quant_bits),
                 .k_proj = try loadLinear(ctx, ws, try std.fmt.bufPrint(&n2, "{s}.k_proj", .{sa}), quant_bits),
                 .v_proj = try loadLinear(ctx, ws, try std.fmt.bufPrint(&n1, "{s}.v_proj", .{sa}), quant_bits),
@@ -308,7 +339,9 @@ pub const DFlash2 = struct {
             .cfg = cfg,
             .fc = fc,
             .hidden_norm_f32 = hn,
+            .hidden_norm_bf16 = hn_bf16,
             .norm_f32 = nf,
+            .norm_bf16 = nf_bf16,
             .layers = layers,
             .selector_hidden_projection = hp,
             .predecessor_codebook = pcb,
@@ -343,7 +376,9 @@ pub const DFlash2 = struct {
     pub fn deinit(self: *DFlash2) void {
         deinitLinear(&self.fc);
         self.hidden_norm_f32.deinit();
+        self.hidden_norm_bf16.deinit();
         self.norm_f32.deinit();
+        self.norm_bf16.deinit();
         for (self.layers) |*l| l.deinit();
         self.allocator.free(self.layers);
         deinitLinear(&self.selector_hidden_projection);
@@ -351,6 +386,446 @@ pub const DFlash2 = struct {
         self.successor_codebook.deinit();
     }
 };
+
+// ---------------------------------------------------------------------------
+// Fused Metal kernels (conv, conv+residual, topk, greedy selector)
+// ---------------------------------------------------------------------------
+
+var df2_gpu_stream: ?mlx_c.c.mlx_stream = null;
+var df2_conv_kernel: ?mlx_c.c.mlx_fast_metal_kernel = null;
+var df2_conv_add_kernel: ?mlx_c.c.mlx_fast_metal_kernel = null;
+var df2_topk_kernel: ?mlx_c.c.mlx_fast_metal_kernel = null;
+var df2_select_greedy_kernel: ?mlx_c.c.mlx_fast_metal_kernel = null;
+
+fn df2GpuStream() mlx_c.c.mlx_stream {
+    if (df2_gpu_stream == null) {
+        df2_gpu_stream = mlx_c.c.mlx_default_gpu_stream_new();
+    }
+    return df2_gpu_stream.?;
+}
+
+fn df2MakeStringVec(allocator: std.mem.Allocator, names: []const []const u8) !mlx_c.c.mlx_vector_string {
+    const vec = mlx_c.c.mlx_vector_string_new();
+    errdefer _ = mlx_c.c.mlx_vector_string_free(vec);
+    for (names) |n| {
+        const n_z = try allocator.dupeZ(u8, n);
+        defer allocator.free(n_z);
+        try mlx_c.check(mlx_c.c.mlx_vector_string_append_value(vec, n_z.ptr));
+    }
+    return vec;
+}
+
+const df2_conv_source =
+    \\uint h = thread_position_in_grid.x;
+    \\uint t = thread_position_in_grid.y;
+    \\uint b = thread_position_in_grid.z;
+    \\if (h >= uint(H) || t >= uint(L)) return;
+    \\uint g = h / uint(GS);
+    \\uint dyn_stride = uint(2 * KS * G);
+    \\uint dyn_base = (b * uint(L) + t) * dyn_stride + uint(SET_IDX * KS * G);
+    \\uint base_off = uint(SET_IDX * KS * H) + h;
+    \\float acc = 0.0f;
+    \\for (int o = 0; o < KS; ++o) {
+    \\    if (int(t) >= o) {
+    \\        T bv = base[base_off + uint(o * H)];
+    \\        T dv = dyn[dyn_base + uint(o * G) + g];
+    \\        T xv = x[(b * uint(L) + (t - uint(o))) * uint(H) + h];
+    \\        T kv = T(float(bv) + float(dv));
+    \\        acc += float(T(float(kv) * float(xv)));
+    \\    }
+    \\}
+    \\out[(b * uint(L) + t) * uint(H) + h] = T(acc);
+;
+
+const df2_conv_add_source =
+    \\uint h = thread_position_in_grid.x;
+    \\uint t = thread_position_in_grid.y;
+    \\uint b = thread_position_in_grid.z;
+    \\if (h >= uint(H) || t >= uint(L)) return;
+    \\uint g = h / uint(GS);
+    \\uint dyn_stride = uint(2 * KS * G);
+    \\uint dyn_base = (b * uint(L) + t) * dyn_stride + uint(SET_IDX * KS * G);
+    \\uint base_off = uint(SET_IDX * KS * H) + h;
+    \\float acc = 0.0f;
+    \\for (int o = 0; o < KS; ++o) {
+    \\    if (int(t) >= o) {
+    \\        T bv = base[base_off + uint(o * H)];
+    \\        T dv = dyn[dyn_base + uint(o * G) + g];
+    \\        T xv = x[(b * uint(L) + (t - uint(o))) * uint(H) + h];
+    \\        T kv = T(float(bv) + float(dv));
+    \\        acc += float(T(float(kv) * float(xv)));
+    \\    }
+    \\}
+    \\uint out_idx = (b * uint(L) + t) * uint(H) + h;
+    \\out[out_idx] = T(float(res[out_idx]) + float(T(acc)));
+;
+
+const df2_topk_source =
+    \\const uint tid = thread_position_in_threadgroup.x;
+    \\const uint p = threadgroup_position_in_grid.y;
+    \\const uint lane = tid & 31u;
+    \\const uint sg = tid >> 5u;
+    \\float tv[K];
+    \\int ti[K];
+    \\for (int j = 0; j < K; ++j) { tv[j] = -INFINITY; ti[j] = -1; }
+    \\float min_v = -INFINITY;
+    \\int min_i = -1;
+    \\int min_j = 0;
+    \\const uint row_off = p * uint(V);
+    \\for (int idx = int(tid); idx < V; idx += 256) {
+    \\    float v = float(logits[row_off + uint(idx)]);
+    \\    if (v > min_v || (v == min_v && idx > min_i)) {
+    \\        tv[min_j] = v;
+    \\        ti[min_j] = idx;
+    \\        float mv = tv[0];
+    \\        int mi = ti[0];
+    \\        int mj = 0;
+    \\        for (int j = 1; j < K; ++j) {
+    \\            if (tv[j] < mv || (tv[j] == mv && ti[j] < mi)) {
+    \\                mv = tv[j]; mi = ti[j]; mj = j;
+    \\            }
+    \\        }
+    \\        min_v = mv; min_i = mi; min_j = mj;
+    \\    }
+    \\}
+    \\for (int i = 1; i < K; ++i) {
+    \\    float kv = tv[i];
+    \\    int ki = ti[i];
+    \\    int j = i - 1;
+    \\    while (j >= 0 && (tv[j] < kv || (tv[j] == kv && ti[j] < ki))) {
+    \\        tv[j + 1] = tv[j];
+    \\        ti[j + 1] = ti[j];
+    \\        --j;
+    \\    }
+    \\    tv[j + 1] = kv;
+    \\    ti[j + 1] = ki;
+    \\}
+    \\threadgroup float sm_v[8];
+    \\threadgroup int sm_i[8];
+    \\threadgroup int sm_owner[8];
+    \\int ptr = 0;
+    \\for (int r = 0; r < K; ++r) {
+    \\    float cv = (ptr < K) ? tv[ptr] : -INFINITY;
+    \\    int ci = (ptr < K) ? ti[ptr] : -1;
+    \\    int co = int(tid);
+    \\    for (uint off = 16; off > 0; off >>= 1) {
+    \\        float ov = simd_shuffle_down(cv, off);
+    \\        int oi = simd_shuffle_down(ci, off);
+    \\        int oo = simd_shuffle_down(co, off);
+    \\        if (ov > cv || (ov == cv && oi > ci)) { cv = ov; ci = oi; co = oo; }
+    \\    }
+    \\    if (lane == 0) {
+    \\        sm_v[sg] = cv;
+    \\        sm_i[sg] = ci;
+    \\        sm_owner[sg] = co;
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    float bv = sm_v[0];
+    \\    int bi = sm_i[0];
+    \\    int bo = sm_owner[0];
+    \\    for (int s = 1; s < 8; ++s) {
+    \\        if (sm_v[s] > bv || (sm_v[s] == bv && sm_i[s] > bi)) {
+    \\            bv = sm_v[s]; bi = sm_i[s]; bo = sm_owner[s];
+    \\        }
+    \\    }
+    \\    if (int(tid) == bo) { ptr += 1; }
+    \\    if (tid == 0) {
+    \\        int out_id = (VSPLIT > 0 && bi >= VSPLIT) ? (bi + VGAP) : bi;
+    \\        out_ids[p * uint(K) + uint(K - 1 - r)] = out_id;
+    \\        out_vals[p * uint(K) + uint(K - 1 - r)] = bv;
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\}
+;
+
+const df2_select_greedy_source =
+    \\const uint tid = thread_position_in_threadgroup.x;
+    \\int prev = anchor[0];
+    \\const float cap = softcap[0];
+    \\for (int pos = 0; pos < P; ++pos) {
+    \\    float score = -INFINITY;
+    \\    int tok = 0;
+    \\    if (int(tid) < K) {
+    \\        tok = cand_ids[pos * K + int(tid)];
+    \\        float edge = 0.0f;
+    \\        for (int r = 0; r < R; ++r) {
+    \\            float a = float(pcb[prev * R + r]);
+    \\            float b = float(hp[pos * R + r]);
+    \\            float c2 = float(scb[tok * R + r]);
+    \\            edge += a * b * c2;
+    \\        }
+    \\        score = unary[pos * K + int(tid)] + edge;
+    \\        if (SOFTCAP_AFTER != 0 && cap > 0.0f) {
+    \\            score = cap * tanh(score / cap);
+    \\        }
+    \\    }
+    \\    int best_k = int(tid);
+    \\    float best_s = score;
+    \\    int best_t = tok;
+    \\    for (uint off = 16; off > 0; off >>= 1) {
+    \\        float os = simd_shuffle_down(best_s, off);
+    \\        int ok = simd_shuffle_down(best_k, off);
+    \\        int ot = simd_shuffle_down(best_t, off);
+    \\        if (os > best_s || (os == best_s && ok < best_k)) {
+    \\            best_s = os; best_k = ok; best_t = ot;
+    \\        }
+    \\    }
+    \\    prev = simd_broadcast_first(best_t);
+    \\    if (tid == 0) {
+    \\        out_tokens[pos] = prev;
+    \\    }
+    \\}
+;
+
+fn getConvKernel(allocator: std.mem.Allocator) !mlx_c.c.mlx_fast_metal_kernel {
+    if (df2_conv_kernel) |k| return k;
+    const in_vec = try df2MakeStringVec(allocator, &.{ "x", "dyn", "base" });
+    defer _ = mlx_c.c.mlx_vector_string_free(in_vec);
+    const out_vec = try df2MakeStringVec(allocator, &.{"out"});
+    defer _ = mlx_c.c.mlx_vector_string_free(out_vec);
+    const k = mlx_c.c.mlx_fast_metal_kernel_new("dmlx_dflash2_conv", in_vec, out_vec, df2_conv_source, "", true, false);
+    df2_conv_kernel = k;
+    return k;
+}
+
+fn getConvAddKernel(allocator: std.mem.Allocator) !mlx_c.c.mlx_fast_metal_kernel {
+    if (df2_conv_add_kernel) |k| return k;
+    const in_vec = try df2MakeStringVec(allocator, &.{ "x", "dyn", "base", "res" });
+    defer _ = mlx_c.c.mlx_vector_string_free(in_vec);
+    const out_vec = try df2MakeStringVec(allocator, &.{"out"});
+    defer _ = mlx_c.c.mlx_vector_string_free(out_vec);
+    const k = mlx_c.c.mlx_fast_metal_kernel_new("dmlx_dflash2_conv_add", in_vec, out_vec, df2_conv_add_source, "", true, false);
+    df2_conv_add_kernel = k;
+    return k;
+}
+
+fn getTopkKernel(allocator: std.mem.Allocator) !mlx_c.c.mlx_fast_metal_kernel {
+    if (df2_topk_kernel) |k| return k;
+    const in_vec = try df2MakeStringVec(allocator, &.{"logits"});
+    defer _ = mlx_c.c.mlx_vector_string_free(in_vec);
+    const out_vec = try df2MakeStringVec(allocator, &.{ "out_ids", "out_vals" });
+    defer _ = mlx_c.c.mlx_vector_string_free(out_vec);
+    const k = mlx_c.c.mlx_fast_metal_kernel_new("dmlx_dflash2_topk", in_vec, out_vec, df2_topk_source, "", true, false);
+    df2_topk_kernel = k;
+    return k;
+}
+
+fn getSelectGreedyKernel(allocator: std.mem.Allocator) !mlx_c.c.mlx_fast_metal_kernel {
+    if (df2_select_greedy_kernel) |k| return k;
+    const in_vec = try df2MakeStringVec(allocator, &.{ "cand_ids", "unary", "hp", "pcb", "scb", "anchor", "softcap" });
+    defer _ = mlx_c.c.mlx_vector_string_free(in_vec);
+    const out_vec = try df2MakeStringVec(allocator, &.{"out_tokens"});
+    defer _ = mlx_c.c.mlx_vector_string_free(out_vec);
+    const k = mlx_c.c.mlx_fast_metal_kernel_new("dmlx_dflash2_select_greedy", in_vec, out_vec, df2_select_greedy_source, "", true, false);
+    df2_select_greedy_kernel = k;
+    return k;
+}
+
+fn mlxDtypeTag(dt: dtype_mod.Dtype) ?mlx_c.c.mlx_dtype {
+    return switch (dt) {
+        .bfloat16 => mlx_c.c.MLX_BFLOAT16,
+        .float32 => mlx_c.c.MLX_FLOAT32,
+        else => null,
+    };
+}
+
+fn convMetal(
+    allocator: std.mem.Allocator,
+    x: Array,
+    dyn_full: Array,
+    base: Array,
+    res_opt: ?Array,
+    kernel_size: i32,
+    group_size: i32,
+    set_idx: i32,
+) !?Array {
+    const dt = x.dtype();
+    const c_dt = mlxDtypeTag(dt) orelse return null;
+    if (dyn_full.dtype() != dt or base.dtype() != dt) return null;
+    if (res_opt) |r| if (r.dtype() != dt) return null;
+    const xs = x.shape();
+    const B = xs[0];
+    const L = xs[1];
+    const H = xs[2];
+    const G = @divExact(H, group_size);
+    const tg_x: i32 = @min(H, 256);
+    const grid_x: i32 = @divTrunc(H + tg_x - 1, tg_x) * tg_x;
+
+    const kernel = if (res_opt != null) try getConvAddKernel(allocator) else try getConvKernel(allocator);
+    const cfg = mlx_c.c.mlx_fast_metal_kernel_config_new();
+    defer mlx_c.c.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, L, B));
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg_x, 1, 1));
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", c_dt));
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "L", L));
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", H));
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KS", kernel_size));
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GS", group_size));
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "G", G));
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SET_IDX", set_idx));
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ B, L, H }, 3, c_dt));
+
+    const in_vec = mlx_c.c.mlx_vector_array_new();
+    defer _ = mlx_c.c.mlx_vector_array_free(in_vec);
+    try mlx_c.check(mlx_c.c.mlx_vector_array_append_value(in_vec, x.inner));
+    try mlx_c.check(mlx_c.c.mlx_vector_array_append_value(in_vec, dyn_full.inner));
+    try mlx_c.check(mlx_c.c.mlx_vector_array_append_value(in_vec, base.inner));
+    if (res_opt) |r| try mlx_c.check(mlx_c.c.mlx_vector_array_append_value(in_vec, r.inner));
+
+    var out_vec = mlx_c.c.mlx_vector_array_new();
+    defer _ = mlx_c.c.mlx_vector_array_free(out_vec);
+    mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_apply(&out_vec, kernel, in_vec, cfg, df2GpuStream())) catch return null;
+    var out_handle = mlx_c.c.mlx_array_new();
+    try mlx_c.check(mlx_c.c.mlx_vector_array_get(&out_handle, out_vec, 0));
+    return Array.fromHandle(out_handle);
+}
+
+const TopkOut = struct {
+    ids: Array, // [1, P, K] i32
+    vals: Array, // [1, P, K] f32
+};
+
+fn mtpLinearToQw(l: *const MtpLinear) ?quantize_mod.QuantizedWeight {
+    const s = l.scales orelse return null;
+    const b = l.biases orelse return null;
+    return .{
+        .data = l.w,
+        .scales = s,
+        .biases = b,
+        .config = .{ .bits = 4, .group_size = 64, .mode = .affine },
+        .original_shape = &[_]i32{},
+    };
+}
+
+fn topkMetal(ctx: EagerContext, logits: Array, k: i32, vocab_split: i32, vocab_gap: i32) !?TopkOut {
+    if (k <= 0 or k > 32) return null;
+    const c_dt = mlxDtypeTag(logits.dtype()) orelse return null;
+    const sh = logits.shape();
+    if (sh.len != 3 or sh[0] != 1) return null;
+    const P = sh[1];
+    const V = sh[2];
+    if (V < k) return null;
+
+    const kernel = try getTopkKernel(ctx.allocator);
+    const cfg = mlx_c.c.mlx_fast_metal_kernel_config_new();
+    defer mlx_c.c.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 256, P, 1));
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", c_dt));
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "V", V));
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", k));
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "VSPLIT", vocab_split));
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "VGAP", vocab_gap));
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, P, k }, 3, mlx_c.c.MLX_INT32));
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, P, k }, 3, mlx_c.c.MLX_FLOAT32));
+
+    const in_vec = mlx_c.c.mlx_vector_array_new();
+    defer _ = mlx_c.c.mlx_vector_array_free(in_vec);
+    try mlx_c.check(mlx_c.c.mlx_vector_array_append_value(in_vec, logits.inner));
+
+    var out_vec = mlx_c.c.mlx_vector_array_new();
+    defer _ = mlx_c.c.mlx_vector_array_free(out_vec);
+    mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_apply(&out_vec, kernel, in_vec, cfg, df2GpuStream())) catch return null;
+    var ids_h = mlx_c.c.mlx_array_new();
+    try mlx_c.check(mlx_c.c.mlx_vector_array_get(&ids_h, out_vec, 0));
+    errdefer _ = mlx_c.c.mlx_array_free(ids_h);
+    var vals_h = mlx_c.c.mlx_array_new();
+    try mlx_c.check(mlx_c.c.mlx_vector_array_get(&vals_h, out_vec, 1));
+    return .{ .ids = Array.fromHandle(ids_h), .vals = Array.fromHandle(vals_h) };
+}
+
+fn selectGreedyMetal(
+    ctx: EagerContext,
+    m: *const DFlash2,
+    cand_ids: Array, // [1, P, K] i32
+    unary_f32: Array, // [1, P, K] f32
+    hp: Array, // [1, P, R] T
+    anchor_gpu: Array, // [1] i32
+    P: i32,
+    K: i32,
+    R: i32,
+) !?Array {
+    if (K <= 0 or K > 32) return null;
+    const dt = hp.dtype();
+    const c_dt = mlxDtypeTag(dt) orelse return null;
+    if (m.predecessor_codebook.dtype() != dt or m.successor_codebook.dtype() != dt) return null;
+    const cap_arr = try Array.fromData(ctx.allocator, f32, &[_]f32{m.cfg.final_logit_softcapping}, &[_]i32{1});
+    defer cap_arr.deinit();
+
+    const kernel = try getSelectGreedyKernel(ctx.allocator);
+    const cfg = mlx_c.c.mlx_fast_metal_kernel_config_new();
+    defer mlx_c.c.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 32, 1, 1));
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", c_dt));
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "P", P));
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", K));
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "R", R));
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SOFTCAP_AFTER", if (m.cfg.softcap_after_correction) 1 else 0));
+    try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{P}, 1, mlx_c.c.MLX_INT32));
+
+    const in_vec = mlx_c.c.mlx_vector_array_new();
+    defer _ = mlx_c.c.mlx_vector_array_free(in_vec);
+    for ([_]Array{ cand_ids, unary_f32, hp, m.predecessor_codebook, m.successor_codebook, anchor_gpu, cap_arr }) |inp| {
+        try mlx_c.check(mlx_c.c.mlx_vector_array_append_value(in_vec, inp.inner));
+    }
+    var out_vec = mlx_c.c.mlx_vector_array_new();
+    defer _ = mlx_c.c.mlx_vector_array_free(out_vec);
+    mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_apply(&out_vec, kernel, in_vec, cfg, df2GpuStream())) catch return null;
+    var out_h = mlx_c.c.mlx_array_new();
+    try mlx_c.check(mlx_c.c.mlx_vector_array_get(&out_h, out_vec, 0));
+    return Array.fromHandle(out_h);
+}
+
+const FastConvOut = struct {
+    prepared: Array,
+    dyn_full: Array,
+};
+
+fn convPrepareFast(ctx: EagerContext, w: *const ConvWeights, x: Array, kernel_size: i32, group_size: i32) !FastConvOut {
+    const dyn_full = try w.kernel_projection.apply(ctx, x); // [B, L, 2*KS*G]
+    errdefer dyn_full.deinit();
+    if (try convMetal(ctx.allocator, x, dyn_full, w.base_kernel, null, kernel_size, group_size, 0)) |prepared| {
+        return .{ .prepared = prepared, .dyn_full = dyn_full };
+    }
+    const xs = x.shape();
+    const B = xs[0];
+    const L = xs[1];
+    const H = xs[2];
+    const G: i32 = @divExact(H, group_size);
+    const dyn5 = try ops.reshape(ctx, dyn_full, &[_]i32{ B, L, 2, kernel_size, G });
+    defer dyn5.deinit();
+    const d0 = try ops.slice(ctx, dyn5, &[_]i32{ 0, 0, 0, 0, 0 }, &[_]i32{ B, L, 1, kernel_size, G }, &[_]i32{ 1, 1, 1, 1, 1 });
+    defer d0.deinit();
+    const d0r = try ops.reshape(ctx, d0, &[_]i32{ B, L, kernel_size, G });
+    defer d0r.deinit();
+    const base0 = try ops.slice(ctx, w.base_kernel, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, kernel_size, H }, &[_]i32{ 1, 1, 1 });
+    defer base0.deinit();
+    const base0r = try ops.reshape(ctx, base0, &[_]i32{ kernel_size, H });
+    defer base0r.deinit();
+    const prepared = try groupedDynamicConvolve(ctx, x, d0r, base0r, group_size);
+    return .{ .prepared = prepared, .dyn_full = dyn_full };
+}
+
+fn convFinishAddFast(ctx: EagerContext, w: *const ConvWeights, x: Array, dyn_full: Array, res: Array, kernel_size: i32, group_size: i32) !Array {
+    if (try convMetal(ctx.allocator, x, dyn_full, w.base_kernel, res, kernel_size, group_size, 1)) |out| {
+        return out;
+    }
+    const xs = x.shape();
+    const B = xs[0];
+    const L = xs[1];
+    const H = xs[2];
+    const G: i32 = @divExact(H, group_size);
+    const dyn5 = try ops.reshape(ctx, dyn_full, &[_]i32{ B, L, 2, kernel_size, G });
+    defer dyn5.deinit();
+    const d1 = try ops.slice(ctx, dyn5, &[_]i32{ 0, 0, 1, 0, 0 }, &[_]i32{ B, L, 2, kernel_size, G }, &[_]i32{ 1, 1, 1, 1, 1 });
+    defer d1.deinit();
+    const d1r = try ops.reshape(ctx, d1, &[_]i32{ B, L, kernel_size, G });
+    defer d1r.deinit();
+    const fin = try convFinish(ctx, w, x, d1r, kernel_size, group_size);
+    defer fin.deinit();
+    return ops.add(ctx, res, fin);
+}
 
 // ---------------------------------------------------------------------------
 // Two-tap grouped dynamic causal conv (Task 3)
@@ -461,6 +936,9 @@ pub fn convFinish(ctx: EagerContext, w: *const ConvWeights, x: Array, dynamic: A
 /// upcasting everything to f32 (the f32 path is more accurate but rounds
 /// differently, which breaks golden parity).
 pub fn rmsNormLastDim(ctx: EagerContext, x: Array, w: Array, eps: f32) !Array {
+    if (w.dtype() == x.dtype()) {
+        return fast_mod.rmsNorm(ctx, x, w, eps);
+    }
     if (x.dtype() == .bfloat16) {
         const w_b = try ops.astype(ctx, w, .bfloat16);
         defer w_b.deinit();
@@ -469,6 +947,10 @@ pub fn rmsNormLastDim(ctx: EagerContext, x: Array, w: Array, eps: f32) !Array {
     const w_f32 = try ops.astype(ctx, w, .float32);
     defer w_f32.deinit();
     return fast_mod.rmsNorm(ctx, x, w_f32, eps);
+}
+
+fn normWeightFor(x: Array, w_f32: Array, w_bf16: Array) Array {
+    return if (x.dtype() == .bfloat16) w_bf16 else w_f32;
 }
 
 /// DFlashAttention: block queries attend over [context KV ‖ block KV],
@@ -559,6 +1041,14 @@ pub fn attentionForward(
 }
 
 fn swigluMlp(ctx: EagerContext, w: *const LayerWeights, x: Array) !Array {
+    if (mtpLinearToQw(&w.gate_proj)) |gqw| {
+        if (mtpLinearToQw(&w.up_proj)) |uqw| {
+            if (try verify_qmm.maybeSwiglu(ctx, x, gqw, uqw)) |h| {
+                defer h.deinit();
+                return w.down_proj.apply(ctx, h);
+            }
+        }
+    }
     const gate = try w.gate_proj.apply(ctx, x);
     defer gate.deinit();
     const up = try w.up_proj.apply(ctx, x);
@@ -584,28 +1074,24 @@ pub fn layerForward(
     const KS: i32 = @intCast(cfg.conv_kernel_size);
     const GS: i32 = @intCast(cfg.conv_group_size);
 
-    const xn = try rmsNormLastDim(ctx, x, w.input_layernorm_f32, cfg.rms_norm_eps);
+    const xn = try rmsNormLastDim(ctx, x, normWeightFor(x, w.input_layernorm_f32, w.input_layernorm_bf16), cfg.rms_norm_eps);
     defer xn.deinit();
-    const prep = try convPrepare(ctx, &w.attention_conv, xn, KS, GS);
+    const prep = try convPrepareFast(ctx, &w.attention_conv, xn, KS, GS);
     defer prep.prepared.deinit();
-    defer prep.dynamic.deinit();
+    defer prep.dyn_full.deinit();
     const attn = try attentionForward(ctx, w, cfg, prep.prepared, x_ctx, q_off, k_off);
     defer attn.deinit();
-    const fin = try convFinish(ctx, &w.attention_conv, attn, prep.dynamic, KS, GS);
-    defer fin.deinit();
-    const h1 = try ops.add(ctx, x, fin);
+    const h1 = try convFinishAddFast(ctx, &w.attention_conv, attn, prep.dyn_full, x, KS, GS);
     defer h1.deinit();
 
-    const xn2 = try rmsNormLastDim(ctx, h1, w.post_attention_layernorm_f32, cfg.rms_norm_eps);
+    const xn2 = try rmsNormLastDim(ctx, h1, normWeightFor(h1, w.post_attention_layernorm_f32, w.post_attention_layernorm_bf16), cfg.rms_norm_eps);
     defer xn2.deinit();
-    const prep2 = try convPrepare(ctx, &w.mlp_conv, xn2, KS, GS);
+    const prep2 = try convPrepareFast(ctx, &w.mlp_conv, xn2, KS, GS);
     defer prep2.prepared.deinit();
-    defer prep2.dynamic.deinit();
+    defer prep2.dyn_full.deinit();
     const mlp = try swigluMlp(ctx, w, prep2.prepared);
     defer mlp.deinit();
-    const fin2 = try convFinish(ctx, &w.mlp_conv, mlp, prep2.dynamic, KS, GS);
-    defer fin2.deinit();
-    return ops.add(ctx, h1, fin2);
+    return convFinishAddFast(ctx, &w.mlp_conv, mlp, prep2.dyn_full, h1, KS, GS);
 }
 
 // ---------------------------------------------------------------------------
@@ -623,7 +1109,7 @@ pub fn layerForward(
 pub fn projectContext(ctx: EagerContext, m: *const DFlash2, ctx_hidden: Array) !Array {
     const proj = try m.fc.apply(ctx, ctx_hidden);
     defer proj.deinit();
-    return rmsNormLastDim(ctx, proj, m.hidden_norm_f32, m.cfg.rms_norm_eps);
+    return rmsNormLastDim(ctx, proj, normWeightFor(proj, m.hidden_norm_f32, m.hidden_norm_bf16), m.cfg.rms_norm_eps);
 }
 
 /// Block forward with an already-projected context (see projectContext).
@@ -647,7 +1133,7 @@ pub fn blockHiddenProjected(
         h.deinit();
         h = next;
     }
-    return rmsNormLastDim(ctx, h, m.norm_f32, m.cfg.rms_norm_eps);
+    return rmsNormLastDim(ctx, h, normWeightFor(h, m.norm_f32, m.norm_bf16), m.cfg.rms_norm_eps);
 }
 
 /// Convenience wrapper: raw tap rows in, block hidden out.
@@ -761,18 +1247,38 @@ pub fn selectGreedyGpu(
     const K: i32 = @intCast(m.cfg.selector_top_k);
     const R: i32 = @intCast(m.cfg.selector_rank);
 
-    const order = try sort_mod.argsortAxis(ctx, logits, -1);
-    defer order.deinit();
-    const candidates = try ops.slice(ctx, order, &[_]i32{ 0, 0, V - K }, &[_]i32{ 1, P, V }, &[_]i32{ 1, 1, 1 });
-    defer candidates.deinit();
-    const cand_i32 = try ops.astype(ctx, candidates, .int32);
+    var cand_i32: Array = undefined;
+    var unary_raw: Array = undefined;
+    if (try topkMetal(ctx, logits, K, 0, 0)) |tk| {
+        cand_i32 = tk.ids;
+        unary_raw = tk.vals;
+    } else {
+        const order = try sort_mod.argsortAxis(ctx, logits, -1);
+        defer order.deinit();
+        const candidates = try ops.slice(ctx, order, &[_]i32{ 0, 0, V - K }, &[_]i32{ 1, P, V }, &[_]i32{ 1, 1, 1 });
+        defer candidates.deinit();
+        cand_i32 = try ops.astype(ctx, candidates, .int32);
+        errdefer cand_i32.deinit();
+        unary_raw = try shape_mod.takeAlongAxis(ctx, logits, cand_i32, -1);
+    }
     defer cand_i32.deinit();
-    const unary_raw = try shape_mod.takeAlongAxis(ctx, logits, cand_i32, -1);
     defer unary_raw.deinit();
     const unary = try m.cfg.transformUnary(ctx, unary_raw);
     defer unary.deinit();
     const hp = try m.selector_hidden_projection.apply(ctx, hidden);
     defer hp.deinit();
+
+    if (unary.dtype() == .float32) {
+        if (try selectGreedyMetal(ctx, m, cand_i32, unary, hp, anchor_gpu, P, K, R)) |toks| {
+            return toks;
+        }
+    } else {
+        const unary_f32 = try ops.astype(ctx, unary, .float32);
+        defer unary_f32.deinit();
+        if (try selectGreedyMetal(ctx, m, cand_i32, unary_f32, hp, anchor_gpu, P, K, R)) |toks| {
+            return toks;
+        }
+    }
 
     var prev = try ops.copy(ctx, anchor_gpu); // [1] i32
     defer prev.deinit();
@@ -882,19 +1388,27 @@ pub fn selectTree(
     const Ki: i32 = @intCast(K);
     const allocator = ctx.allocator;
 
-    const order = try sort_mod.argsortAxis(ctx, logits, -1); // ascending
-    defer order.deinit();
-    const candidates = try ops.slice(ctx, order, &[_]i32{ 0, 0, V - Ki }, &[_]i32{ 1, Pi, V }, &[_]i32{ 1, 1, 1 });
-    defer candidates.deinit();
-    const cand_i32 = try ops.astype(ctx, candidates, .int32);
+    var cand_i32: Array = undefined;
+    var unary_raw: Array = undefined;
+    if (try topkMetal(ctx, logits, Ki, 0, 0)) |tk| {
+        cand_i32 = tk.ids;
+        unary_raw = tk.vals;
+    } else {
+        const order = try sort_mod.argsortAxis(ctx, logits, -1); // ascending
+        defer order.deinit();
+        const candidates = try ops.slice(ctx, order, &[_]i32{ 0, 0, V - Ki }, &[_]i32{ 1, Pi, V }, &[_]i32{ 1, 1, 1 });
+        defer candidates.deinit();
+        cand_i32 = try ops.astype(ctx, candidates, .int32);
+        errdefer cand_i32.deinit();
+        unary_raw = try shape_mod.takeAlongAxis(ctx, logits, cand_i32, -1); // [1,P,K]
+    }
     defer cand_i32.deinit();
+    defer unary_raw.deinit();
     const cand_flat = try ops.reshape(ctx, cand_i32, &[_]i32{@intCast(P * K)});
     defer cand_flat.deinit();
-    const unary_raw = try shape_mod.takeAlongAxis(ctx, logits, cand_i32, -1); // [1,P,K]
-    defer unary_raw.deinit();
     const unary = try m.cfg.transformUnary(ctx, unary_raw);
     defer unary.deinit();
-    const unary_f = try ops.astype(ctx, unary, .float32);
+    const unary_f = if (unary.dtype() == .float32) try ops.copy(ctx, unary) else try ops.astype(ctx, unary, .float32);
     defer unary_f.deinit();
     const hp = try m.selector_hidden_projection.apply(ctx, hidden); // [1,P,R]
     defer hp.deinit();
@@ -1056,6 +1570,355 @@ pub fn selectTree(
     return .{ .tokens = tokens, .parents = parents, .positions = positions, .depth = depths, .allocator = allocator };
 }
 
+/// Cumulative log-softmax best-first tree selector with optional coupled
+/// keyed Gumbel-Max noise (for exact lossless sampled tree speculation) and
+/// DFS preorder (placing the likeliest path on consecutive rows for O(1)
+/// zero-copy KV compaction).
+///
+/// Unlike `selectTree` (which unconditionally spends the first P nodes on a
+/// 1-wide chain), this selector dynamically allocates the `max_nodes` budget
+/// by cumulative log-probability `sum log softmax((score/T + w*G)/tau)` —
+/// branching at uncertain shallow depths even at `max_nodes=7` while still
+/// running deep when confidence is high.
+pub fn selectTreeBestFirst(
+    ctx: EagerContext,
+    m: *const DFlash2,
+    hidden: Array, // [1, P, H]
+    logits: Array, // [1, P, V_or_subset]
+    vocab_split: i32,
+    vocab_gap: i32,
+    anchor: u32,
+    anchor_pos: i64,
+    max_nodes: usize,
+    children: usize,
+    temperature: f32, // <= 0 for greedy, > 0 for coupled Gumbel-Max sampled
+    seed: u64,
+) !DraftTree {
+    const P: usize = @intCast(logits.shape()[1]);
+    const V: i32 = logits.shape()[2];
+    const K: usize = m.cfg.selector_top_k;
+    const R: usize = m.cfg.selector_rank;
+    std.debug.assert(K <= 64);
+    const Pi: i32 = @intCast(P);
+    const Ki: i32 = @intCast(K);
+    const allocator = ctx.allocator;
+
+    var cand_i32: Array = undefined;
+    var unary_raw: Array = undefined;
+    if (try topkMetal(ctx, logits, Ki, vocab_split, vocab_gap)) |tk| {
+        cand_i32 = tk.ids;
+        unary_raw = tk.vals;
+    } else {
+        const order = try sort_mod.argsortAxis(ctx, logits, -1);
+        defer order.deinit();
+        const candidates = try ops.slice(ctx, order, &[_]i32{ 0, 0, V - Ki }, &[_]i32{ 1, Pi, V }, &[_]i32{ 1, 1, 1 });
+        defer candidates.deinit();
+        const raw_ids = try ops.astype(ctx, candidates, .int32);
+        defer raw_ids.deinit();
+        unary_raw = try shape_mod.takeAlongAxis(ctx, logits, raw_ids, -1);
+        errdefer unary_raw.deinit();
+        if (vocab_split > 0) {
+            try raw_ids.eval();
+            const sl = try raw_ids.dataSlice(i32);
+            const remapped = try allocator.alloc(i32, sl.len);
+            defer allocator.free(remapped);
+            for (sl, remapped) |id, *dst| dst.* = if (id >= vocab_split) id + vocab_gap else id;
+            cand_i32 = try Array.fromData(allocator, i32, remapped, &[_]i32{ 1, Pi, Ki });
+        } else {
+            cand_i32 = try ops.copy(ctx, raw_ids);
+        }
+    }
+    defer cand_i32.deinit();
+    defer unary_raw.deinit();
+    const cand_flat = try ops.reshape(ctx, cand_i32, &[_]i32{@intCast(P * K)});
+    defer cand_flat.deinit();
+    const unary = try m.cfg.transformUnary(ctx, unary_raw);
+    defer unary.deinit();
+    const unary_f = if (unary.dtype() == .float32) try ops.copy(ctx, unary) else try ops.astype(ctx, unary, .float32);
+    defer unary_f.deinit();
+    const hp = try m.selector_hidden_projection.apply(ctx, hidden);
+    defer hp.deinit();
+    const hp_f = try ops.astype(ctx, hp, .float32);
+    defer hp_f.deinit();
+    const scb_rows = try shape_mod.takeAxis(ctx, m.successor_codebook, cand_flat, 0);
+    defer scb_rows.deinit();
+    const scb_f = try ops.astype(ctx, scb_rows, .float32);
+    defer scb_f.deinit();
+    const pcb_rows = try shape_mod.takeAxis(ctx, m.predecessor_codebook, cand_flat, 0);
+    defer pcb_rows.deinit();
+    const pcb_f = try ops.astype(ctx, pcb_rows, .float32);
+    defer pcb_f.deinit();
+    const anchor_arr = try Array.fromData(allocator, i32, &[_]i32{@intCast(anchor)}, &[_]i32{1});
+    defer anchor_arr.deinit();
+    const pcb_anchor = try shape_mod.takeAxis(ctx, m.predecessor_codebook, anchor_arr, 0);
+    defer pcb_anchor.deinit();
+    const pcb_anchor_f = try ops.astype(ctx, pcb_anchor, .float32);
+    defer pcb_anchor_f.deinit();
+
+    try eval_mod.asyncEval(allocator, &[_]Array{ cand_flat, unary_f, hp_f, scb_f, pcb_f, pcb_anchor_f });
+    const cand_h = try cand_flat.dataSlice(i32);
+    const unary_h = try unary_f.dataSlice(f32);
+    const hp_h = try hp_f.dataSlice(f32);
+    const scb_h = try scb_f.dataSlice(f32);
+    const pcb_h = try pcb_f.dataSlice(f32);
+    const pcb_anchor_h = try pcb_anchor_f.dataSlice(f32);
+
+    return selectTreeBestFirstHost(
+        allocator,
+        &m.cfg,
+        P,
+        K,
+        R,
+        cand_h,
+        unary_h,
+        hp_h,
+        scb_h,
+        pcb_h,
+        pcb_anchor_h,
+        anchor_pos,
+        max_nodes,
+        children,
+        temperature,
+        seed,
+    );
+}
+
+pub fn selectTreeBestFirstHost(
+    allocator: std.mem.Allocator,
+    df2_cfg: *const DFlash2Config,
+    P: usize,
+    K: usize,
+    R: usize,
+    cand_h: []const i32,
+    unary_h: []const f32,
+    hp_h: []const f32,
+    scb_h: []const f32,
+    pcb_h: []const f32,
+    pcb_anchor_h: []const f32,
+    anchor_pos: i64,
+    max_nodes: usize,
+    children: usize,
+    temperature: f32,
+    seed: u64,
+) !DraftTree {
+    const sampled = temperature > 0.0;
+    const inv_temp: f32 = if (sampled) 1.0 / @max(temperature, 1e-6) else 1.0;
+    const tau: f32 = 1.5;
+    const edge_w: f32 = tree_edge_weight;
+    const noise_w: f32 = 0.7;
+
+    // Precompute keyed Gumbel noise for every candidate [P * K] when sampled.
+    var noise_buf: ?[]f32 = null;
+    defer if (noise_buf) |nb| allocator.free(nb);
+    if (sampled) {
+        const nb = try allocator.alloc(f32, P * K);
+        for (0..P) |d| {
+            const key_pos: u64 = @intCast(anchor_pos + @as(i64, @intCast(d)));
+            for (0..K) |k| {
+                const tok: u32 = @intCast(cand_h[d * K + k]);
+                nb[d * K + k] = accept_gpu.keyedGumbel(seed, key_pos, tok);
+            }
+        }
+        noise_buf = nb;
+    }
+
+    const Item = struct {
+        value: f32,
+        parent: i32,
+        depth: u8, // 1..P
+        cand_idx: usize,
+        tok: u32,
+    };
+    var queue = std.ArrayList(Item).empty;
+    defer queue.deinit(allocator);
+
+    const PushHelper = struct {
+        fn push(
+            alloc: std.mem.Allocator,
+            q: *std.ArrayList(Item),
+            cfg: *const DFlash2Config,
+            cand_s: []const i32,
+            unary_s: []const f32,
+            hp_s: []const f32,
+            scb_s: []const f32,
+            noise_s: ?[]const f32,
+            parent: i32,
+            parent_pcb: []const f32,
+            d: usize,
+            k_n: usize,
+            r_n: usize,
+            max_ch: usize,
+            base_val: f32,
+            inv_t: f32,
+            ew: f32,
+            nw: f32,
+            t_soft: f32,
+        ) !void {
+            var scores: [64]f32 = undefined;
+            const hp_row = hp_s[d * r_n ..][0..r_n];
+            var mx: f32 = -std.math.inf(f32);
+            for (0..k_n) |k| {
+                const scb_row = scb_s[(d * k_n + k) * r_n ..][0..r_n];
+                var edge: f32 = 0;
+                for (parent_pcb, hp_row, scb_row) |a, b, c2| edge += a * b * c2;
+                var raw = cfg.transformScoreHost(unary_s[d * k_n + k] + ew * edge) * inv_t;
+                if (noise_s) |ns| raw += nw * ns[d * k_n + k];
+                const v = raw / t_soft;
+                scores[k] = v;
+                if (v > mx) mx = v;
+            }
+            var sum_exp: f32 = 0;
+            for (0..k_n) |k| sum_exp += @exp(scores[k] - mx);
+            const lse = mx + @log(sum_exp);
+            var taken = [_]bool{false} ** 64;
+            const take = @min(max_ch, k_n);
+            for (0..take) |_| {
+                var bk: ?usize = null;
+                for (0..k_n) |k| {
+                    if (taken[k]) continue;
+                    if (bk == null or scores[k] > scores[bk.?]) bk = k;
+                }
+                const best = bk orelse break;
+                taken[best] = true;
+                try q.append(alloc, .{
+                    .value = base_val + scores[best] - lse,
+                    .parent = parent,
+                    .depth = @intCast(d + 1),
+                    .cand_idx = d * k_n + best,
+                    .tok = @intCast(cand_s[d * k_n + best]),
+                });
+            }
+        }
+    };
+
+    try PushHelper.push(
+        allocator,
+        &queue,
+        df2_cfg,
+        cand_h,
+        unary_h,
+        hp_h,
+        scb_h,
+        noise_buf,
+        -1,
+        pcb_anchor_h,
+        0,
+        K,
+        R,
+        children,
+        0.0,
+        inv_temp,
+        edge_w,
+        noise_w,
+        tau,
+    );
+
+    const raw_tokens = try allocator.alloc(u32, max_nodes);
+    defer allocator.free(raw_tokens);
+    const raw_parents = try allocator.alloc(i32, max_nodes);
+    defer allocator.free(raw_parents);
+    const raw_depth = try allocator.alloc(u8, max_nodes);
+    defer allocator.free(raw_depth);
+    const raw_val = try allocator.alloc(f32, max_nodes);
+    defer allocator.free(raw_val);
+
+    var n: usize = 0;
+    while (n < max_nodes and queue.items.len > 0) {
+        var bi: usize = 0;
+        for (queue.items, 0..) |it, i| {
+            if (it.value > queue.items[bi].value) bi = i;
+        }
+        const it = queue.swapRemove(bi);
+        raw_tokens[n] = it.tok;
+        raw_parents[n] = it.parent;
+        raw_depth[n] = it.depth;
+        raw_val[n] = it.value;
+        if (it.depth < P) {
+            try PushHelper.push(
+                allocator,
+                &queue,
+                df2_cfg,
+                cand_h,
+                unary_h,
+                hp_h,
+                scb_h,
+                noise_buf,
+                @intCast(n),
+                pcb_h[it.cand_idx * R ..][0..R],
+                it.depth,
+                K,
+                R,
+                children,
+                it.value,
+                inv_temp,
+                edge_w,
+                noise_w,
+                tau,
+            );
+        }
+        n += 1;
+    }
+
+    // DFS preorder (best-scoring child first) so the likeliest path lies on
+    // consecutive rows 0, 1, 2, ... (O(1) zero-copy KV compaction) while
+    // preserving topological parent < child order.
+    const tokens = try allocator.alloc(u32, n);
+    errdefer allocator.free(tokens);
+    const parents = try allocator.alloc(i32, n);
+    errdefer allocator.free(parents);
+    const positions = try allocator.alloc(i32, n);
+    errdefer allocator.free(positions);
+    const depths = try allocator.alloc(u8, n);
+    errdefer allocator.free(depths);
+
+    const old_to_new = try allocator.alloc(i32, n);
+    defer allocator.free(old_to_new);
+    @memset(old_to_new, -1);
+
+    var stack = std.ArrayList(usize).empty;
+    defer stack.deinit(allocator);
+    // Push children of `par` onto stack in ASCENDING raw_val order so the
+    // highest-value child is popped first.
+    const pushChildrenDfs = struct {
+        fn f(alloc: std.mem.Allocator, st: *std.ArrayList(usize), r_par: []const i32, r_val: []const f32, par: i32) !void {
+            var ch: [64]usize = undefined;
+            var cnt: usize = 0;
+            for (r_par, 0..) |p, idx| {
+                if (p == par and cnt < ch.len) {
+                    ch[cnt] = idx;
+                    cnt += 1;
+                }
+            }
+            // Insertion sort ascending by r_val so highest is on top of stack.
+            var i: usize = 1;
+            while (i < cnt) : (i += 1) {
+                const key = ch[i];
+                var j: usize = i;
+                while (j > 0 and r_val[ch[j - 1]] > r_val[key]) : (j -= 1) {
+                    ch[j] = ch[j - 1];
+                }
+                ch[j] = key;
+            }
+            for (ch[0..cnt]) |idx| try st.append(alloc, idx);
+        }
+    }.f;
+
+    try pushChildrenDfs(allocator, &stack, raw_parents[0..n], raw_val[0..n], -1);
+    var out_i: usize = 0;
+    while (stack.items.len > 0) {
+        const old = stack.pop().?;
+        old_to_new[old] = @intCast(out_i);
+        tokens[out_i] = raw_tokens[old];
+        const op = raw_parents[old];
+        parents[out_i] = if (op < 0) -1 else old_to_new[@intCast(op)];
+        depths[out_i] = raw_depth[old];
+        positions[out_i] = @intCast(anchor_pos + @as(i64, raw_depth[old]));
+        out_i += 1;
+        try pushChildrenDfs(allocator, &stack, raw_parents[0..n], raw_val[0..n], @intCast(old));
+    }
+    return .{ .tokens = tokens, .parents = parents, .positions = positions, .depth = depths, .allocator = allocator };
+}
+
 // ---------------------------------------------------------------------------
 // Draft context store (Task 7)
 // ---------------------------------------------------------------------------
@@ -1144,6 +2007,28 @@ pub const DFlash2Context = struct {
         const proj = try projectContext(self.ctx, self.model, tap_hidden); // [1,k,H]
         defer proj.deinit();
         return self.seedFromProjected(proj);
+    }
+
+    /// Decode-path observe: feeds the ring K/V slots without maintaining
+    /// `rows_shadow` (only prefill snapshots read `rows_shadow`).
+    pub fn observeDecode(self: *DFlash2Context, tap_hidden: Array) !void {
+        if (tap_hidden.shape()[1] == 0) return;
+        const proj = try projectContext(self.ctx, self.model, tap_hidden); // [1,k,H]
+        defer proj.deinit();
+        try self.feedRings(proj, self.fed, false);
+    }
+
+    /// True when slots `0..fed-1` hold all valid context rows contiguously
+    /// without wrapping (so SDPA can slice `[0..fed]` with no mask).
+    pub fn isCompact(self: *const DFlash2Context) bool {
+        return self.fed > 0 and self.fed < self.ring_slots and self.tentative_start < 0;
+    }
+
+    /// True when all `ring_slots` circular slots `[0..ring_slots)` hold valid
+    /// in-window context rows (so SDPA can attend `[0..ring_slots) || block`
+    /// with mask=null, skipping draftMask and masked SDPA at 2k/8k).
+    pub fn isFullWindow(self: *const DFlash2Context) bool {
+        return self.fed >= self.ring_slots and self.tentative_start < 0;
     }
 
     /// Feed already-projected context rows ([1, k, H]) into the rings
@@ -1275,14 +2160,17 @@ pub const DFlash2Context = struct {
         }
     }
 
-    /// Write k rows of one layer's K/V into ring slots (fed + j) % capacity.
+    /// Write k rows of one layer's K/V into ring slots. Committed rows wrap
+    /// modulo `ring_slots` so all `[0..ring_slots)` slots hold valid in-window
+    /// rows once `fed >= ring_slots` (enabling unmasked Flash SDPA at 2k/8k).
     fn writeSlots(self: *DFlash2Context, layer: usize, k3: Array, v3: Array, k: i32) !void {
         const nkv: i32 = @intCast(self.cfg.num_key_value_heads);
         const hd: i32 = @intCast(self.cfg.head_dim);
+        const wrap_len: i32 = if (self.tentative_start < 0) @intCast(self.ring_slots) else self.capacity;
         var j: i32 = 0;
         while (j < k) {
-            const slot: i32 = @intCast(@mod(self.fed + j, self.capacity));
-            const run: i32 = @min(k - j, self.capacity - slot);
+            const slot: i32 = @intCast(@mod(self.fed + j, wrap_len));
+            const run: i32 = @min(k - j, wrap_len - slot);
             const ks = try ops.slice(self.ctx, k3, &[_]i32{ 0, j, 0 }, &[_]i32{ nkv, j + run, hd }, &[_]i32{ 1, 1, 1 });
             defer ks.deinit();
             const vs = try ops.slice(self.ctx, v3, &[_]i32{ 0, j, 0 }, &[_]i32{ nkv, j + run, hd }, &[_]i32{ 1, 1, 1 });
@@ -1336,6 +2224,20 @@ pub fn blockHiddenRing(
     block_ids: Array,
     mask: Array,
 ) !Array {
+    return blockHiddenRingOpt(ctx, m, ring, embed_table, block_ids, mask);
+}
+
+/// Ring variant of the block forward accepting an optional SDPA mask.
+/// When `mask == null` and `ring.isCompact()`, attends directly over the
+/// compact `[0..ring.fed]` slice without masking empty slots.
+pub fn blockHiddenRingOpt(
+    ctx: EagerContext,
+    m: *const DFlash2,
+    ring: *DFlash2Context,
+    embed_table: Array,
+    block_ids: Array,
+    mask: ?Array,
+) !Array {
     const blk: i32 = block_ids.shape()[0];
     const q_off: i32 = @intCast(ring.fed);
     const emb = try shape_mod.takeAxis(ctx, embed_table, block_ids, 0);
@@ -1347,7 +2249,7 @@ pub fn blockHiddenRing(
         h.deinit();
         h = next;
     }
-    return rmsNormLastDim(ctx, h, m.norm_f32, m.cfg.rms_norm_eps);
+    return rmsNormLastDim(ctx, h, normWeightFor(h, m.norm_f32, m.norm_bf16), m.cfg.rms_norm_eps);
 }
 
 /// `blockHiddenRing` for targets that normalize their embeddings (Inkling).
@@ -1376,7 +2278,7 @@ pub fn blockHiddenRingWithNorm(
         h.deinit();
         h = next;
     }
-    return rmsNormLastDim(ctx, h, m.norm_f32, m.cfg.rms_norm_eps);
+    return rmsNormLastDim(ctx, h, normWeightFor(h, m.norm_f32, m.norm_bf16), m.cfg.rms_norm_eps);
 }
 fn layerForwardRing(
     ctx: EagerContext,
@@ -1386,31 +2288,27 @@ fn layerForwardRing(
     ring: *DFlash2Context,
     layer_idx: usize,
     q_off: i32,
-    mask: Array,
+    mask: ?Array,
 ) !Array {
     const KS: i32 = @intCast(cfg.conv_kernel_size);
     const GS: i32 = @intCast(cfg.conv_group_size);
-    const xn = try rmsNormLastDim(ctx, x, w.input_layernorm_f32, cfg.rms_norm_eps);
+    const xn = try rmsNormLastDim(ctx, x, normWeightFor(x, w.input_layernorm_f32, w.input_layernorm_bf16), cfg.rms_norm_eps);
     defer xn.deinit();
-    const prep = try convPrepare(ctx, &w.attention_conv, xn, KS, GS);
+    const prep = try convPrepareFast(ctx, &w.attention_conv, xn, KS, GS);
     defer prep.prepared.deinit();
-    defer prep.dynamic.deinit();
+    defer prep.dyn_full.deinit();
     const attn = try attentionForwardRing(ctx, w, cfg, prep.prepared, ring, layer_idx, q_off, mask);
     defer attn.deinit();
-    const fin = try convFinish(ctx, &w.attention_conv, attn, prep.dynamic, KS, GS);
-    defer fin.deinit();
-    const h1 = try ops.add(ctx, x, fin);
+    const h1 = try convFinishAddFast(ctx, &w.attention_conv, attn, prep.dyn_full, x, KS, GS);
     defer h1.deinit();
-    const xn2 = try rmsNormLastDim(ctx, h1, w.post_attention_layernorm_f32, cfg.rms_norm_eps);
+    const xn2 = try rmsNormLastDim(ctx, h1, normWeightFor(h1, w.post_attention_layernorm_f32, w.post_attention_layernorm_bf16), cfg.rms_norm_eps);
     defer xn2.deinit();
-    const prep2 = try convPrepare(ctx, &w.mlp_conv, xn2, KS, GS);
+    const prep2 = try convPrepareFast(ctx, &w.mlp_conv, xn2, KS, GS);
     defer prep2.prepared.deinit();
-    defer prep2.dynamic.deinit();
+    defer prep2.dyn_full.deinit();
     const mlp = try swigluMlp(ctx, w, prep2.prepared);
     defer mlp.deinit();
-    const fin2 = try convFinish(ctx, &w.mlp_conv, mlp, prep2.dynamic, KS, GS);
-    defer fin2.deinit();
-    return ops.add(ctx, h1, fin2);
+    return convFinishAddFast(ctx, &w.mlp_conv, mlp, prep2.dyn_full, h1, KS, GS);
 }
 
 fn attentionForwardRing(
@@ -1421,15 +2319,42 @@ fn attentionForwardRing(
     ring: *DFlash2Context,
     layer_idx: usize,
     q_off: i32,
-    mask: Array,
+    mask: ?Array,
 ) !Array {
     const L = x.shape()[1];
     const nh: i32 = @intCast(cfg.num_attention_heads);
     const nkv: i32 = @intCast(cfg.num_key_value_heads);
     const hd: i32 = @intCast(cfg.head_dim);
 
-    const q = try w.q_proj.apply(ctx, x);
+    var q: Array = undefined;
+    var pk: Array = undefined;
+    var pv: Array = undefined;
+    const grouped_qkv = blk: {
+        const qq = mtpLinearToQw(&w.q_proj) orelse break :blk false;
+        const kq = mtpLinearToQw(&w.k_proj) orelse break :blk false;
+        const vq = mtpLinearToQw(&w.v_proj) orelse break :blk false;
+        const gws = [_]quantize_mod.QuantizedWeight{ qq, kq, vq };
+        if (try verify_qmm.maybeGroupQmm(ctx, x, &gws)) |*gout| {
+            var go = gout.*;
+            q = go.outs[0];
+            pk = go.outs[1];
+            pv = go.outs[2];
+            go.count = 0;
+            break :blk true;
+        }
+        break :blk false;
+    };
+    if (!grouped_qkv) {
+        q = try w.q_proj.apply(ctx, x);
+        errdefer q.deinit();
+        pk = try w.k_proj.apply(ctx, x);
+        errdefer pk.deinit();
+        pv = try w.v_proj.apply(ctx, x);
+    }
     defer q.deinit();
+    defer pk.deinit();
+    defer pv.deinit();
+
     const q4 = try ops.reshape(ctx, q, &[_]i32{ 1, L, nh, hd });
     defer q4.deinit();
     const qn = try rmsNormLastDim(ctx, q4, w.q_norm, cfg.rms_norm_eps);
@@ -1439,8 +2364,6 @@ fn attentionForwardRing(
     const qr = try fast_mod.rope(ctx, qt, hd, false, cfg.rope_theta, 1.0, q_off, null);
     defer qr.deinit();
 
-    const pk = try w.k_proj.apply(ctx, x);
-    defer pk.deinit();
     const pk4 = try ops.reshape(ctx, pk, &[_]i32{ 1, L, nkv, hd });
     defer pk4.deinit();
     const pkn = try rmsNormLastDim(ctx, pk4, w.k_norm, cfg.rms_norm_eps);
@@ -1449,16 +2372,29 @@ fn attentionForwardRing(
     defer pkt.deinit();
     const pkr = try fast_mod.rope(ctx, pkt, hd, false, cfg.rope_theta, 1.0, q_off, null);
     defer pkr.deinit();
-    const pv = try w.v_proj.apply(ctx, x);
-    defer pv.deinit();
     const pv4 = try ops.reshape(ctx, pv, &[_]i32{ 1, L, nkv, hd });
     defer pv4.deinit();
     const pvt = try ops.transposeAxes(ctx, pv4, &[_]i32{ 0, 2, 1, 3 });
     defer pvt.deinit();
 
-    const rk = try ops.reshape(ctx, ring.keys[layer_idx], &[_]i32{ 1, nkv, ring.capacity, hd });
+    const use_compact = mask == null and ring.isCompact();
+    const use_full_win = mask == null and ring.isFullWindow();
+    const ctx_len: i32 = if (use_compact) @intCast(ring.fed) else if (use_full_win) @intCast(ring.ring_slots) else ring.capacity;
+    var rk_src = ring.keys[layer_idx];
+    var rv_src = ring.values[layer_idx];
+    var rk_slice: ?Array = null;
+    var rv_slice: ?Array = null;
+    defer if (rk_slice) |a| a.deinit();
+    defer if (rv_slice) |a| a.deinit();
+    if (ctx_len < ring.capacity) {
+        rk_slice = try ops.slice(ctx, ring.keys[layer_idx], &[_]i32{ 0, 0, 0 }, &[_]i32{ nkv, ctx_len, hd }, &[_]i32{ 1, 1, 1 });
+        rv_slice = try ops.slice(ctx, ring.values[layer_idx], &[_]i32{ 0, 0, 0 }, &[_]i32{ nkv, ctx_len, hd }, &[_]i32{ 1, 1, 1 });
+        rk_src = rk_slice.?;
+        rv_src = rv_slice.?;
+    }
+    const rk = try ops.reshape(ctx, rk_src, &[_]i32{ 1, nkv, ctx_len, hd });
     defer rk.deinit();
-    const rv = try ops.reshape(ctx, ring.values[layer_idx], &[_]i32{ 1, nkv, ring.capacity, hd });
+    const rv = try ops.reshape(ctx, rv_src, &[_]i32{ 1, nkv, ctx_len, hd });
     defer rv.deinit();
     const keys = try shape_mod.concatenateAxis(ctx, &[_]Array{ rk, pkr }, 2);
     defer keys.deinit();

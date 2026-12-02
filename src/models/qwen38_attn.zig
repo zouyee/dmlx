@@ -17,6 +17,7 @@ const eval_mod = @import("mlx").eval;
 const qwen38_gdn = @import("qwen38_gdn.zig");
 const verify_qmm = @import("verify_qmm.zig");
 const qmm_v8 = @import("qwen38_qmm_v8.zig");
+const ane_ffn_mod = @import("../metal_infer/ane_ffn.zig");
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -453,7 +454,7 @@ var kv_inplace_on: ?bool = null;
 /// const_cast + sentinel asyncEval; do not extend without new evidence.
 fn kvInplaceDisabled() bool {
     if (kv_inplace_on == null) {
-        kv_inplace_on = if (std.c.getenv("DMLX_KV_INPLACE")) |v| v[0] == '1' else false;
+        kv_inplace_on = std.c.getenv("DMLX_NO_KV_INPLACE") == null;
     }
     return !kv_inplace_on.?;
 }
@@ -538,8 +539,14 @@ fn kvInplaceWrite(ctx: EagerContext, slab: Array, rows: Array, off: i32, L: i32,
 fn cacheAppend(ctx: EagerContext, cache: *Qwen38AttnCache, k_t: Array, v_t: Array, L: i32, HKV: i32, D: i32) !void {
     const needed: i32 = cache.len_ + L;
     if (needed > cache.capacity()) {
-        var newcap: i32 = @max(cache.capacity() * 2, Qwen38AttnCache.slab);
-        while (newcap < needed) newcap += Qwen38AttnCache.slab;
+        const cur_cap = cache.capacity();
+        var newcap: i32 = if (cur_cap == 0)
+            Qwen38AttnCache.slab
+        else if (cur_cap >= 4096)
+            cur_cap + 1024
+        else
+            @max(cur_cap * 2, Qwen38AttnCache.slab);
+        while (newcap < needed) newcap += if (newcap >= 4096) @as(i32, 1024) else Qwen38AttnCache.slab;
         const grow: i32 = newcap - cache.capacity();
         if (cache.keys == null) {
             const zk = try creation.zeros(ctx, &[_]i32{ 1, HKV, newcap, D }, k_t.dtype());
@@ -1260,6 +1267,7 @@ const sdpa_verify_partial_body =
     \\    int t_begin = split * chunk;
     \\    int t_end = min(t_begin + chunk, T);
     \\    bool use_mask = params[5] != 0;
+    \\    int mask_prefix_len = int(params[6]);
     \\    const int khs = k_head_stride_in[0];
     \\    const int kss = k_seq_stride_in[0];
     \\    const int vhs = v_head_stride_in[0];
@@ -1314,8 +1322,9 @@ const sdpa_verify_partial_body =
     \\                // Causal: row r sees keys <= T-L+r. Tree: explicit bool
     \\                // mask [L, T] (same selection for a degenerate chain, so
     \\                // both modes are bit-identical on chain inputs).
-    \\                if (use_mask) ok = ok && mask_in[r * T + key];
-    \\                else ok = ok && key <= T - L + r;
+    \\                if (use_mask) {
+    \\                    if (ok && key >= mask_prefix_len) ok = mask_in[r * T + key];
+    \\                } else ok = ok && key <= T - L + r;
     \\                float val = Sp[r * SS + col] + Sp[8 * SS + r * SS + col]
     \\                    + Sp[16 * SS + r * SS + col] + Sp[24 * SS + r * SS + col];
     \\                sv[e] = ok ? val * scale : -INFINITY;
@@ -1424,7 +1433,7 @@ fn getSdpaVerifyKernels(allocator: std.mem.Allocator) ?*SdpaVerifyEntry {
     const header_z = allocator.dupeZ(u8, "") catch return null;
     defer allocator.free(header_z);
 
-    const name1_z = allocator.dupeZ(u8, "dmlx_verify_sdpa_split_partial_v2") catch return null;
+    const name1_z = allocator.dupeZ(u8, "dmlx_verify_sdpa_split_partial_v3") catch return null;
     defer allocator.free(name1_z);
     const src1_z = allocator.dupeZ(u8, sdpa_verify_partial_body) catch return null;
     defer allocator.free(src1_z);
@@ -1468,6 +1477,23 @@ fn sdpaVerifySplit(
     l: i32,
     kv_len: i32,
     mask: ?Array, // [L, kv_len] bool contiguous, or null for causal
+) !?Array {
+    return sdpaVerifySplitEx(ctx, q_t, k, v, scale, h, hkv, d, l, kv_len, mask, kv_len - l);
+}
+
+fn sdpaVerifySplitEx(
+    ctx: EagerContext,
+    q_t: Array, // [1, H, L, D] bf16 contiguous
+    k: Array,
+    v: Array,
+    scale: f32,
+    h: i32,
+    hkv: i32,
+    d: i32,
+    l: i32,
+    kv_len: i32,
+    mask: ?Array, // [L, kv_len] bool contiguous, or null for causal
+    mask_prefix_len: i32,
 ) !?Array {
     if (sdpaVerifySplitDisabled()) return null;
     // Hardcoded kernel layout: D=256, GQA=6, H=24, padded to 8 rows. The
@@ -1530,7 +1556,8 @@ fn sdpaVerifySplit(
         @intCast(n_splits),
         @bitCast(scale),
         if (mask != null) 1 else 0,
-    }, &[_]i32{6});
+        @intCast(@max(0, mask_prefix_len)),
+    }, &[_]i32{7});
     defer params.deinit();
     const khs = try makeI32Scalar(ctx.allocator, cap * d);
     defer khs.deinit();
@@ -1647,9 +1674,10 @@ fn sdpaVerifySplitTree(
     const m1 = try ops.slice(ctx, mask, &[_]i32{ 8, 0 }, &[_]i32{ l, kv_len }, &[_]i32{ 1, 1 });
     defer m1.deinit();
 
-    const a0 = (try sdpaVerifySplit(ctx, q0, k, v, scale, h, hkv, d, 8, kv_len, m0)) orelse return null;
+    const mask_prefix = kv_len - l;
+    const a0 = (try sdpaVerifySplitEx(ctx, q0, k, v, scale, h, hkv, d, 8, kv_len, m0, mask_prefix)) orelse return null;
     errdefer a0.deinit();
-    const a1 = (try sdpaVerifySplit(ctx, q1, k, v, scale, h, hkv, d, l2, kv_len, m1)) orelse {
+    const a1 = (try sdpaVerifySplitEx(ctx, q1, k, v, scale, h, hkv, d, l2, kv_len, m1, mask_prefix)) orelse {
         a0.deinit();
         return null;
     };
@@ -1719,6 +1747,8 @@ pub const TreeMask = struct {
     mask: Array,
     /// [L] i32: absolute rope position of each row.
     positions: Array,
+    /// Optional prebuilt cos/sin rotary tables shared across all attention layers.
+    rope_tabs: ?*const MropeApply = null,
 };
 
 /// Host-side tree mask: [1, 1, N, kv_len + N] bool. Columns [0, kv_len)
@@ -1794,28 +1824,309 @@ pub fn buildRowCosSin(
 /// DFlash2 tree-verify commit: compact the verify region [old_len, len_) of
 /// the KV slabs down to the accepted path's rows. `path_rows` are row
 /// indices within the verify region (0-based from old_len), gathered in path
+const partial_rope_transpose_body =
+    \\    const uint d = thread_position_in_grid.x;
+    \\    const uint l = thread_position_in_grid.y;
+    \\    const uint h = thread_position_in_grid.z;
+    \\    if (d >= uint(D)) return;
+    \\    const uint in_row = (l * uint(H) + h) * uint(D);
+    \\    const uint out_row = (h * uint(L) + l) * uint(D);
+    \\    if (d < uint(RD)) {
+    \\        const float xv = float(x_in[in_row + d]);
+    \\        const float cv = cos_in[l * uint(RD) + d];
+    \\        const float sv = sin_in[l * uint(RD) + d];
+    \\        const uint half_rd = uint(RD) >> 1;
+    \\        const float rv = (d < half_rd) ? -float(x_in[in_row + d + half_rd]) : float(x_in[in_row + d - half_rd]);
+    \\        out[out_row + d] = T(xv * cv + rv * sv);
+    \\    } else {
+    \\        out[out_row + d] = x_in[in_row + d];
+    \\    }
+;
+
+var partial_rope_kernel: ?c.c.mlx_fast_metal_kernel = null;
+var partial_rope_broken: bool = false;
+
+fn getPartialRopeKernel(allocator: std.mem.Allocator) ?c.c.mlx_fast_metal_kernel {
+    if (partial_rope_broken) return null;
+    if (partial_rope_kernel) |k| return k;
+    const name_z = allocator.dupeZ(u8, "dmlx_partial_rope_transpose") catch return null;
+    defer allocator.free(name_z);
+    const src_z = allocator.dupeZ(u8, partial_rope_transpose_body) catch return null;
+    defer allocator.free(src_z);
+    const hdr_z = allocator.dupeZ(u8, "") catch return null;
+    defer allocator.free(hdr_z);
+    const in_vec = qwen38_gdn.makeStringVec(allocator, &.{ "x_in", "cos_in", "sin_in" }) catch return null;
+    defer _ = c.c.mlx_vector_string_free(in_vec);
+    const out_vec = qwen38_gdn.makeStringVec(allocator, &.{"out"}) catch return null;
+    defer _ = c.c.mlx_vector_string_free(out_vec);
+    const k = c.c.mlx_fast_metal_kernel_new(name_z.ptr, in_vec, out_vec, src_z.ptr, hdr_z.ptr, true, false);
+    partial_rope_kernel = k;
+    return k;
+}
+
+/// Fused transpose [1, L, H, D] -> [1, H, L, D] + rotate-half partial RoPE on [0..RD).
+/// Replaces 13 MLX ops per Q/K tensor (416 dispatches -> 32 launches per verify round).
+fn partialRopeTransposeFused(ctx: EagerContext, x: Array, mr: MropeApply) !?Array {
+    if (partial_rope_broken) return null;
+    const dt = x.dtype();
+    const c_dt: c.c.mlx_dtype = switch (dt) {
+        .bfloat16 => c.c.MLX_BFLOAT16,
+        .float32 => c.c.MLX_FLOAT32,
+        else => return null,
+    };
+    const sh = x.shape();
+    if (sh.len != 4 or sh[0] != 1) return null;
+    const L = sh[1];
+    const H = sh[2];
+    const D = sh[3];
+    const RD = mr.cos.shape()[3];
+    if (@mod(RD, 2) != 0 or RD > D) return null;
+    const kernel = getPartialRopeKernel(ctx.allocator) orelse return null;
+
+    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", c_dt));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", H));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "L", L));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", D));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RD", RD));
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, D, L, H));
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(D, 256), 1, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, H, L, D }, 4, c_dt));
+
+    const in_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(in_vec);
+    for ([_]Array{ x, mr.cos, mr.sin }) |inp| {
+        try c.check(c.c.mlx_vector_array_append_value(in_vec, inp.inner));
+    }
+    var out_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(out_vec);
+    c.check(c.c.mlx_fast_metal_kernel_apply(&out_vec, kernel, in_vec, cfg, qwen38_gdn.fusedStream())) catch |err| {
+        partial_rope_broken = true;
+        sdpaDecodeWarn(err);
+        return null;
+    };
+    var h = c.c.mlx_array_new();
+    try c.check(c.c.mlx_vector_array_get(&h, out_vec, 0));
+    return Array.fromHandle(h);
+}
+
+const attn_out_gate_body =
+    \\    const uint d = thread_position_in_grid.x;
+    \\    const uint l = thread_position_in_grid.y;
+    \\    const uint h = thread_position_in_grid.z;
+    \\    if (d >= uint(D)) return;
+    \\    const uint a_idx = (h * uint(L) + l) * uint(D) + d;
+    \\    const uint g_idx = (l * uint(H) + h) * uint(2 * D) + uint(D) + d;
+    \\    const uint o_idx = (l * uint(H) + h) * uint(D) + d;
+    \\    const float gv = float(q_packed[g_idx]);
+    \\    const float sig = 1.0f / (1.0f + metal::exp(-gv));
+    \\    out[o_idx] = T(float(attn_in[a_idx]) * sig);
+;
+
+var attn_out_gate_kernel: ?c.c.mlx_fast_metal_kernel = null;
+var attn_out_gate_broken: bool = false;
+
+fn getAttnOutGateKernel(allocator: std.mem.Allocator) ?c.c.mlx_fast_metal_kernel {
+    if (attn_out_gate_broken) return null;
+    if (attn_out_gate_kernel) |k| return k;
+    const name_z = allocator.dupeZ(u8, "dmlx_attn_out_gate_fused") catch return null;
+    defer allocator.free(name_z);
+    const src_z = allocator.dupeZ(u8, attn_out_gate_body) catch return null;
+    defer allocator.free(src_z);
+    const hdr_z = allocator.dupeZ(u8, "") catch return null;
+    defer allocator.free(hdr_z);
+    const in_vec = qwen38_gdn.makeStringVec(allocator, &.{ "attn_in", "q_packed" }) catch return null;
+    defer _ = c.c.mlx_vector_string_free(in_vec);
+    const out_vec = qwen38_gdn.makeStringVec(allocator, &.{"out"}) catch return null;
+    defer _ = c.c.mlx_vector_string_free(out_vec);
+    const k = c.c.mlx_fast_metal_kernel_new(name_z.ptr, in_vec, out_vec, src_z.ptr, hdr_z.ptr, true, false);
+    attn_out_gate_kernel = k;
+    return k;
+}
+
+/// Fused transpose [1, H, L, D] -> [1, L, H*D] + sigmoid output gate directly
+/// from packed q_lin [1, L, H*2*D] (replaces 6 MLX ops x 16 layers = 96 ops).
+fn attnOutGateFused(ctx: EagerContext, attn: Array, q_packed: Array, H: i32, L: i32, D: i32) !?Array {
+    if (attn_out_gate_broken) return null;
+    const dt = attn.dtype();
+    if (q_packed.dtype() != dt) return null;
+    const c_dt: c.c.mlx_dtype = switch (dt) {
+        .bfloat16 => c.c.MLX_BFLOAT16,
+        .float32 => c.c.MLX_FLOAT32,
+        else => return null,
+    };
+    const kernel = getAttnOutGateKernel(ctx.allocator) orelse return null;
+
+    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", c_dt));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", H));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "L", L));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", D));
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, D, L, H));
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(D, 256), 1, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, L, H * D }, 3, c_dt));
+
+    const in_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(in_vec);
+    for ([_]Array{ attn, q_packed }) |inp| {
+        try c.check(c.c.mlx_vector_array_append_value(in_vec, inp.inner));
+    }
+    var out_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(out_vec);
+    c.check(c.c.mlx_fast_metal_kernel_apply(&out_vec, kernel, in_vec, cfg, qwen38_gdn.fusedStream())) catch |err| {
+        attn_out_gate_broken = true;
+        sdpaDecodeWarn(err);
+        return null;
+    };
+    var h = c.c.mlx_array_new();
+    try c.check(c.c.mlx_vector_array_get(&h, out_vec, 0));
+    return Array.fromHandle(h);
+}
+
+const kv_compact_body =
+    \\    uint d = thread_position_in_grid.x;
+    \\    uint h = thread_position_in_grid.y;
+    \\    uint old_len = params[0];
+    \\    uint cap = params[1];
+    \\    uint k = params[2];
+    \\    uint D = params[3];
+    \\    if (d >= D) return;
+    \\    device bfloat16_t* kw = const_cast<device bfloat16_t*>(k_slab);
+    \\    device bfloat16_t* vw = const_cast<device bfloat16_t*>(v_slab);
+    \\    uint base = h * cap * D + d;
+    \\    for (uint i = 0; i < k; ++i) {
+    \\        uint src = old_len + path_rows[i];
+    \\        uint dst = old_len + i;
+    \\        if (src != dst) {
+    \\            kw[base + dst * D] = kw[base + src * D];
+    \\            vw[base + dst * D] = vw[base + src * D];
+    \\        }
+    \\    }
+    \\    if (d == 0 && h == 0) sentinel[0] = 1.0f;
+;
+
+var kv_compact_kernel: ?c.c.mlx_fast_metal_kernel = null;
+var kv_compact_broken: bool = false;
+
+fn getKvCompactKernel(allocator: std.mem.Allocator) ?c.c.mlx_fast_metal_kernel {
+    if (kv_compact_broken) return null;
+    if (kv_compact_kernel) |k| return k;
+    const name_z = allocator.dupeZ(u8, "dmlx_kv_compact_inplace") catch return null;
+    defer allocator.free(name_z);
+    const src_z = allocator.dupeZ(u8, kv_compact_body) catch return null;
+    defer allocator.free(src_z);
+    const header_z = allocator.dupeZ(u8, "") catch return null;
+    defer allocator.free(header_z);
+    const in_vec = qwen38_gdn.makeStringVec(allocator, &.{ "k_slab", "v_slab", "path_rows", "params" }) catch return null;
+    defer _ = c.c.mlx_vector_string_free(in_vec);
+    const out_vec = qwen38_gdn.makeStringVec(allocator, &.{"sentinel"}) catch return null;
+    defer _ = c.c.mlx_vector_string_free(out_vec);
+    const k = c.c.mlx_fast_metal_kernel_new(name_z.ptr, in_vec, out_vec, src_z.ptr, header_z.ptr, true, false);
+    kv_compact_kernel = k;
+    return k;
+}
+
+fn kvCompactInplace(
+    ctx: EagerContext,
+    k_slab: Array,
+    v_slab: Array,
+    old_len: i32,
+    path_rows: []const usize,
+    HKV: i32,
+    D: i32,
+) !?Array {
+    if (kvInplaceDisabled() or kv_compact_broken) return null;
+    const dt = dtype_mod.Dtype.bfloat16;
+    if (k_slab.dtype() != dt or v_slab.dtype() != dt) return null;
+    const cap: i32 = @intCast(k_slab.shape()[2]);
+    if (!isContiguous4D(k_slab, 1, HKV, cap, D)) return null;
+    if (!isContiguous4D(v_slab, 1, HKV, cap, D)) return null;
+    for (path_rows, 0..) |r, i| {
+        if (r < i) return null;
+        if (i > 0 and r <= path_rows[i - 1]) return null;
+    }
+    const kernel = getKvCompactKernel(ctx.allocator) orelse return null;
+
+    const rows_u32 = try ctx.allocator.alloc(u32, path_rows.len);
+    defer ctx.allocator.free(rows_u32);
+    for (path_rows, 0..) |r, i| rows_u32[i] = @intCast(r);
+    const rows_arr = try Array.fromData(ctx.allocator, u32, rows_u32, &[_]i32{@intCast(path_rows.len)});
+    defer rows_arr.deinit();
+    const params = try Array.fromData(ctx.allocator, u32, &[_]u32{
+        @intCast(old_len),
+        @intCast(cap),
+        @intCast(path_rows.len),
+        @intCast(D),
+    }, &[_]i32{4});
+    defer params.deinit();
+
+    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(D), @intCast(HKV), 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(D, 256), 1, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{1}, 1, c.c.MLX_FLOAT32));
+
+    const in_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(in_vec);
+    for ([_]Array{ k_slab, v_slab, rows_arr, params }) |inp| {
+        try c.check(c.c.mlx_vector_array_append_value(in_vec, inp.inner));
+    }
+    var out_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(out_vec);
+    c.check(c.c.mlx_fast_metal_kernel_apply(&out_vec, kernel, in_vec, cfg, qwen38_gdn.fusedStream())) catch |err| {
+        kv_compact_broken = true;
+        sdpaDecodeWarn(err);
+        return null;
+    };
+    var h = c.c.mlx_array_new();
+    try c.check(c.c.mlx_vector_array_get(&h, out_vec, 0));
+    return Array.fromHandle(h);
+}
+
 /// order into [old_len, old_len + k); len_ becomes old_len + k. An empty
 /// path is a plain rollback (len_ = old_len).
 pub fn compactAttnCache(ctx: EagerContext, cache: *Qwen38AttnCache, old_len: i32, path_rows: []const usize) !void {
+    if (try compactAttnCacheBatched(ctx, cache, old_len, path_rows)) |sentinel| {
+        defer sentinel.deinit();
+        try eval_mod.asyncEval(ctx.allocator, &[_]Array{sentinel});
+    }
+}
+
+pub fn compactAttnCacheBatched(ctx: EagerContext, cache: *Qwen38AttnCache, old_len: i32, path_rows: []const usize) !?Array {
     const k = path_rows.len;
     if (k == 0) {
         cache.len_ = old_len;
-        return;
+        return null;
+    }
+    var is_prefix = true;
+    for (path_rows, 0..) |r, i| {
+        if (r != i) {
+            is_prefix = false;
+            break;
+        }
+    }
+    const new_len = old_len + @as(i32, @intCast(k));
+    if (is_prefix) {
+        cache.len_ = new_len;
+        return null;
+    }
+    const HKV = cache.keys.?.shape()[1];
+    const D = cache.keys.?.shape()[3];
+    if (try kvCompactInplace(ctx, cache.keys.?, cache.values.?, old_len, path_rows, HKV, D)) |sentinel| {
+        cache.len_ = new_len;
+        return sentinel;
     }
     const idx_buf = try ctx.allocator.alloc(i32, k);
     defer ctx.allocator.free(idx_buf);
     for (path_rows, 0..) |r, i| idx_buf[i] = old_len + @as(i32, @intCast(r));
     const idx = try Array.fromData(ctx.allocator, i32, idx_buf, &[_]i32{@intCast(k)});
     defer idx.deinit();
-    const HKV = cache.keys.?.shape()[1];
-    const D = cache.keys.?.shape()[3];
-    // Gather first, then overwrite: the taken rows are independent lazy
-    // nodes, so the slice_update back into the slab is not self-aliasing.
     const k_taken = try shape_mod.takeAxis(ctx, cache.keys.?, idx, 2);
     defer k_taken.deinit();
     const v_taken = try shape_mod.takeAxis(ctx, cache.values.?, idx, 2);
     defer v_taken.deinit();
-    const new_len = old_len + @as(i32, @intCast(k));
     const start = &[_]i32{ 0, 0, old_len, 0 };
     const stop = &[_]i32{ 1, HKV, new_len, D };
     const ones = &[_]i32{ 1, 1, 1, 1 };
@@ -1826,6 +2137,7 @@ pub fn compactAttnCache(ctx: EagerContext, cache: *Qwen38AttnCache, old_len: i32
     cache.values.?.deinit();
     cache.values = v_new;
     cache.len_ = new_len;
+    return null;
 }
 
 pub const Qwen38Attn = struct {
@@ -1863,6 +2175,12 @@ pub const Qwen38Attn = struct {
     o_scales: ?Array = null,
     o_biases: ?Array = null,
     o_quant: QuantConfig = .{},
+
+    // Optional CoreML ANE W8A8 prefill accelerators (non-owning; lifetime managed by Qwen38ServingModel).
+    ane_q: ?*ane_ffn_mod.AneProjEngine = null,
+    ane_q_layer: i32 = -1,
+    ane_o: ?*ane_ffn_mod.AneProjEngine = null,
+    ane_o_layer: i32 = -1,
 
     pub fn deinit(self: *Qwen38Attn) void {
         self.q_proj.deinit();
@@ -1949,29 +2267,98 @@ pub const Qwen38Attn = struct {
         var q_lin: Array = undefined;
         var k_lin: Array = undefined;
         var v_lin: Array = undefined;
-        if (self.q_scales != null and self.k_scales != null and self.v_scales != null and
-            self.q_biases != null and self.k_biases != null and self.v_biases != null)
+        var ane_qkv_done = false;
+        if (self.ane_q != null and self.ane_q_layer >= 0 and
+            L >= ane_ffn_mod.ANE_FFN_CHUNK and self.hidden_size == ane_ffn_mod.ANE_FFN_H and
+            H * 2 * D == 12288 and self.q_scales != null and self.q_biases != null and x.dtype() == .bfloat16)
         {
-            const group_qws = [_]quantize_mod.QuantizedWeight{
-                .{ .data = self.q_proj, .scales = self.q_scales.?, .biases = self.q_biases.?, .config = self.q_quant, .original_shape = &[_]i32{} },
-                .{ .data = self.k_proj, .scales = self.k_scales.?, .biases = self.k_biases.?, .config = self.k_quant, .original_shape = &[_]i32{} },
-                .{ .data = self.v_proj, .scales = self.v_scales.?, .biases = self.v_biases.?, .config = self.v_quant, .original_shape = &[_]i32{} },
-            };
-            if (try verify_qmm.maybeGroupQmm(ctx, x, &group_qws)) |*gout| {
-                var go = gout.*;
-                q_lin = go.outs[0];
-                k_lin = go.outs[1];
-                v_lin = go.outs[2];
-                go.count = 0; // ownership moved to the three locals
+            const n_chunks: i32 = @divTrunc(L, ane_ffn_mod.ANE_FFN_CHUNK);
+            const n_ane: i32 = n_chunks * ane_ffn_mod.ANE_FFN_CHUNK;
+            const rem: i32 = L - n_ane;
+            const na = ane_ffn_mod.ANE_PROJ_N; // 10240
+
+            const x_slice = if (rem > 0)
+                try ops.slice(ctx, x, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, n_ane, ane_ffn_mod.ANE_FFN_H }, &[_]i32{ 1, 1, 1 })
+            else
+                try ops.copy(ctx, x);
+            defer x_slice.deinit();
+            const x_ane = try shape_mod.contiguous(ctx, x_slice);
+            defer x_ane.deinit();
+            try x_ane.eval();
+
+            // GPU computes q_proj[10240..12288] + k_proj + v_proj (+ rem tail if any) ASYNC!
+            const qw_g = try ops.slice(ctx, self.q_proj, &[_]i32{ na, 0 }, &[_]i32{ 12288, @divExact(ane_ffn_mod.ANE_FFN_H, 8) }, &[_]i32{ 1, 1 });
+            defer qw_g.deinit();
+            const qs_g = try ops.slice(ctx, self.q_scales.?, &[_]i32{ na, 0 }, &[_]i32{ 12288, @divExact(ane_ffn_mod.ANE_FFN_H, 64) }, &[_]i32{ 1, 1 });
+            defer qs_g.deinit();
+            const qb_g = try ops.slice(ctx, self.q_biases.?, &[_]i32{ na, 0 }, &[_]i32{ 12288, @divExact(ane_ffn_mod.ANE_FFN_H, 64) }, &[_]i32{ 1, 1 });
+            defer qb_g.deinit();
+
+            const q_gpu = try self.linear(x_ane, qw_g, qs_g, qb_g, self.q_quant);
+            defer q_gpu.deinit();
+            k_lin = try self.linear(x, self.k_proj, self.k_scales, self.k_biases, self.k_quant);
+            errdefer k_lin.deinit();
+            v_lin = try self.linear(x, self.v_proj, self.v_scales, self.v_biases, self.v_quant);
+            errdefer v_lin.deinit();
+
+            var q_rem: ?Array = null;
+            defer if (q_rem) |r| r.deinit();
+            if (rem > 0) {
+                const x_rem = try ops.slice(ctx, x, &[_]i32{ 0, n_ane, 0 }, &[_]i32{ 1, L, ane_ffn_mod.ANE_FFN_H }, &[_]i32{ 1, 1, 1 });
+                defer x_rem.deinit();
+                q_rem = try self.linear(x_rem, self.q_proj, self.q_scales, self.q_biases, self.q_quant);
+                try eval_mod.asyncEval(ctx.allocator, &[_]Array{ q_gpu, k_lin, v_lin, q_rem.? });
+            } else {
+                try eval_mod.asyncEval(ctx.allocator, &[_]Array{ q_gpu, k_lin, v_lin });
+            }
+
+            const x_ptr = @as([*]const u16, @ptrCast(@alignCast(c.c.mlx_array_data_uint8(x_ane.inner).?)));
+            const out_ane_buf = try ctx.allocator.alloc(u16, @as(usize, @intCast(n_ane)) * @as(usize, @intCast(na)));
+            defer ctx.allocator.free(out_ane_buf);
+            const rc = ane_ffn_mod.ane_proj_run_layer_chunks(self.ane_q.?, self.ane_q_layer, n_chunks, x_ptr, out_ane_buf.ptr);
+            if (rc == 0) {
+                const ane_h = c.c.mlx_array_new_data(@ptrCast(out_ane_buf.ptr), &[_]i32{ 1, n_ane, na }, 3, c.c.MLX_BFLOAT16);
+                const q_ane = Array.fromHandle(ane_h);
+                defer q_ane.deinit();
+                try q_gpu.eval();
+                const q_comb = try shape_mod.concatenateAxis(ctx, &[_]Array{ q_ane, q_gpu }, 2);
+                if (rem > 0) {
+                    defer q_comb.deinit();
+                    q_lin = try shape_mod.concatenateAxis(ctx, &[_]Array{ q_comb, q_rem.? }, 1);
+                } else {
+                    q_lin = q_comb;
+                }
+                ane_qkv_done = true;
+            } else {
+                q_lin = try self.linear(x, self.q_proj, self.q_scales, self.q_biases, self.q_quant);
+                ane_qkv_done = true;
+            }
+        }
+        if (!ane_qkv_done) {
+            if (self.q_scales != null and self.k_scales != null and self.v_scales != null and
+                self.q_biases != null and self.k_biases != null and self.v_biases != null)
+            {
+                const group_qws = [_]quantize_mod.QuantizedWeight{
+                    .{ .data = self.q_proj, .scales = self.q_scales.?, .biases = self.q_biases.?, .config = self.q_quant, .original_shape = &[_]i32{} },
+                    .{ .data = self.k_proj, .scales = self.k_scales.?, .biases = self.k_biases.?, .config = self.k_quant, .original_shape = &[_]i32{} },
+                    .{ .data = self.v_proj, .scales = self.v_scales.?, .biases = self.v_biases.?, .config = self.v_quant, .original_shape = &[_]i32{} },
+                };
+                if (try verify_qmm.maybeGroupQmm(ctx, x, &group_qws)) |*gout| {
+                    var go = gout.*;
+                    q_lin = go.outs[0];
+                    k_lin = go.outs[1];
+                    v_lin = go.outs[2];
+                    go.count = 0; // ownership moved to the three locals
+                } else {
+                    q_lin = try self.linear(x, self.q_proj, self.q_scales, self.q_biases, self.q_quant);
+                    k_lin = try self.linear(x, self.k_proj, self.k_scales, self.k_biases, self.k_quant);
+                    v_lin = try self.linear(x, self.v_proj, self.v_scales, self.v_biases, self.v_quant);
+                }
             } else {
                 q_lin = try self.linear(x, self.q_proj, self.q_scales, self.q_biases, self.q_quant);
                 k_lin = try self.linear(x, self.k_proj, self.k_scales, self.k_biases, self.k_quant);
                 v_lin = try self.linear(x, self.v_proj, self.v_scales, self.v_biases, self.v_quant);
             }
-        } else {
-            q_lin = try self.linear(x, self.q_proj, self.q_scales, self.q_biases, self.q_quant);
-            k_lin = try self.linear(x, self.k_proj, self.k_scales, self.k_biases, self.k_quant);
-            v_lin = try self.linear(x, self.v_proj, self.v_scales, self.v_biases, self.v_quant);
         }
         defer q_lin.deinit();
         defer k_lin.deinit();
@@ -2103,6 +2490,64 @@ pub const Qwen38Attn = struct {
         } else try ops.copy(ctx, attn_flat);
         defer gated.deinit();
 
+        if (self.ane_o != null and self.ane_o_layer >= 0 and
+            L >= ane_ffn_mod.ANE_FFN_CHUNK and H * D == ane_ffn_mod.ANE_OUT_K and
+            self.hidden_size == ane_ffn_mod.ANE_FFN_H and
+            self.o_scales != null and self.o_biases != null and gated.dtype() == .bfloat16)
+        {
+            const n_chunks: i32 = @divTrunc(L, ane_ffn_mod.ANE_FFN_CHUNK);
+            const n_ane: i32 = n_chunks * ane_ffn_mod.ANE_FFN_CHUNK;
+            const rem: i32 = L - n_ane;
+            const na = ane_ffn_mod.ANE_OUT_NA;
+            const k_dim = ane_ffn_mod.ANE_OUT_K;
+            const h_dim = ane_ffn_mod.ANE_FFN_H;
+
+            const x_slice = if (rem > 0)
+                try ops.slice(ctx, gated, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, n_ane, k_dim }, &[_]i32{ 1, 1, 1 })
+            else
+                try ops.copy(ctx, gated);
+            defer x_slice.deinit();
+            const x_ane = try shape_mod.contiguous(ctx, x_slice);
+            defer x_ane.deinit();
+            try x_ane.eval();
+
+            const ow_g = try ops.slice(ctx, self.o_proj, &[_]i32{ na, 0 }, &[_]i32{ h_dim, @divExact(k_dim, 8) }, &[_]i32{ 1, 1 });
+            defer ow_g.deinit();
+            const os_g = try ops.slice(ctx, self.o_scales.?, &[_]i32{ na, 0 }, &[_]i32{ h_dim, @divExact(k_dim, 64) }, &[_]i32{ 1, 1 });
+            defer os_g.deinit();
+            const ob_g = try ops.slice(ctx, self.o_biases.?, &[_]i32{ na, 0 }, &[_]i32{ h_dim, @divExact(k_dim, 64) }, &[_]i32{ 1, 1 });
+            defer ob_g.deinit();
+            const out_gpu = try self.linear(x_ane, ow_g, os_g, ob_g, self.o_quant);
+            defer out_gpu.deinit();
+
+            var out_rem: ?Array = null;
+            defer if (out_rem) |r| r.deinit();
+            if (rem > 0) {
+                const x_rem = try ops.slice(ctx, gated, &[_]i32{ 0, n_ane, 0 }, &[_]i32{ 1, L, k_dim }, &[_]i32{ 1, 1, 1 });
+                defer x_rem.deinit();
+                out_rem = try self.linear(x_rem, self.o_proj, self.o_scales, self.o_biases, self.o_quant);
+                try eval_mod.asyncEval(ctx.allocator, &[_]Array{ out_gpu, out_rem.? });
+            } else {
+                try eval_mod.asyncEval(ctx.allocator, &[_]Array{out_gpu});
+            }
+
+            const x_ptr = @as([*]const u16, @ptrCast(@alignCast(c.c.mlx_array_data_uint8(x_ane.inner).?)));
+            const out_ane_buf = try ctx.allocator.alloc(u16, @as(usize, @intCast(n_ane)) * @as(usize, @intCast(na)));
+            defer ctx.allocator.free(out_ane_buf);
+            const rc = ane_ffn_mod.ane_proj_run_layer_chunks(self.ane_o.?, self.ane_o_layer, n_chunks, x_ptr, out_ane_buf.ptr);
+            if (rc == 0) {
+                const ane_h = c.c.mlx_array_new_data(@ptrCast(out_ane_buf.ptr), &[_]i32{ 1, n_ane, na }, 3, c.c.MLX_BFLOAT16);
+                const out_ane = Array.fromHandle(ane_h);
+                defer out_ane.deinit();
+                try out_gpu.eval();
+                const combined = try shape_mod.concatenateAxis(ctx, &[_]Array{ out_ane, out_gpu }, 2);
+                if (rem > 0) {
+                    defer combined.deinit();
+                    return shape_mod.concatenateAxis(ctx, &[_]Array{ combined, out_rem.? }, 1);
+                }
+                return combined;
+            }
+        }
         return self.linear(gated, self.o_proj, self.o_scales, self.o_biases, self.o_quant);
     }
 
@@ -2125,29 +2570,98 @@ pub const Qwen38Attn = struct {
         var q_lin: Array = undefined;
         var k_lin: Array = undefined;
         var v_lin: Array = undefined;
-        if (self.q_scales != null and self.k_scales != null and self.v_scales != null and
-            self.q_biases != null and self.k_biases != null and self.v_biases != null)
+        var ane_qkv_done = false;
+        if (self.ane_q != null and self.ane_q_layer >= 0 and
+            L >= ane_ffn_mod.ANE_FFN_CHUNK and self.hidden_size == ane_ffn_mod.ANE_FFN_H and
+            H * 2 * D == 12288 and self.q_scales != null and self.q_biases != null and x.dtype() == .bfloat16)
         {
-            const group_qws = [_]quantize_mod.QuantizedWeight{
-                .{ .data = self.q_proj, .scales = self.q_scales.?, .biases = self.q_biases.?, .config = self.q_quant, .original_shape = &[_]i32{} },
-                .{ .data = self.k_proj, .scales = self.k_scales.?, .biases = self.k_biases.?, .config = self.k_quant, .original_shape = &[_]i32{} },
-                .{ .data = self.v_proj, .scales = self.v_scales.?, .biases = self.v_biases.?, .config = self.v_quant, .original_shape = &[_]i32{} },
-            };
-            if (try verify_qmm.maybeGroupQmm(ctx, x, &group_qws)) |*gout| {
-                var go = gout.*;
-                q_lin = go.outs[0];
-                k_lin = go.outs[1];
-                v_lin = go.outs[2];
-                go.count = 0; // ownership moved to the three locals
+            const n_chunks: i32 = @divTrunc(L, ane_ffn_mod.ANE_FFN_CHUNK);
+            const n_ane: i32 = n_chunks * ane_ffn_mod.ANE_FFN_CHUNK;
+            const rem: i32 = L - n_ane;
+            const na = ane_ffn_mod.ANE_PROJ_N; // 10240
+
+            const x_slice = if (rem > 0)
+                try ops.slice(ctx, x, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, n_ane, ane_ffn_mod.ANE_FFN_H }, &[_]i32{ 1, 1, 1 })
+            else
+                try ops.copy(ctx, x);
+            defer x_slice.deinit();
+            const x_ane = try shape_mod.contiguous(ctx, x_slice);
+            defer x_ane.deinit();
+            try x_ane.eval();
+
+            // GPU computes q_proj[10240..12288] + k_proj + v_proj (+ rem tail if any) ASYNC!
+            const qw_g = try ops.slice(ctx, self.q_proj, &[_]i32{ na, 0 }, &[_]i32{ 12288, @divExact(ane_ffn_mod.ANE_FFN_H, 8) }, &[_]i32{ 1, 1 });
+            defer qw_g.deinit();
+            const qs_g = try ops.slice(ctx, self.q_scales.?, &[_]i32{ na, 0 }, &[_]i32{ 12288, @divExact(ane_ffn_mod.ANE_FFN_H, 64) }, &[_]i32{ 1, 1 });
+            defer qs_g.deinit();
+            const qb_g = try ops.slice(ctx, self.q_biases.?, &[_]i32{ na, 0 }, &[_]i32{ 12288, @divExact(ane_ffn_mod.ANE_FFN_H, 64) }, &[_]i32{ 1, 1 });
+            defer qb_g.deinit();
+
+            const q_gpu = try self.linear(x_ane, qw_g, qs_g, qb_g, self.q_quant);
+            defer q_gpu.deinit();
+            k_lin = try self.linear(x, self.k_proj, self.k_scales, self.k_biases, self.k_quant);
+            errdefer k_lin.deinit();
+            v_lin = try self.linear(x, self.v_proj, self.v_scales, self.v_biases, self.v_quant);
+            errdefer v_lin.deinit();
+
+            var q_rem: ?Array = null;
+            defer if (q_rem) |r| r.deinit();
+            if (rem > 0) {
+                const x_rem = try ops.slice(ctx, x, &[_]i32{ 0, n_ane, 0 }, &[_]i32{ 1, L, ane_ffn_mod.ANE_FFN_H }, &[_]i32{ 1, 1, 1 });
+                defer x_rem.deinit();
+                q_rem = try self.linear(x_rem, self.q_proj, self.q_scales, self.q_biases, self.q_quant);
+                try eval_mod.asyncEval(ctx.allocator, &[_]Array{ q_gpu, k_lin, v_lin, q_rem.? });
+            } else {
+                try eval_mod.asyncEval(ctx.allocator, &[_]Array{ q_gpu, k_lin, v_lin });
+            }
+
+            const x_ptr = @as([*]const u16, @ptrCast(@alignCast(c.c.mlx_array_data_uint8(x_ane.inner).?)));
+            const out_ane_buf = try ctx.allocator.alloc(u16, @as(usize, @intCast(n_ane)) * @as(usize, @intCast(na)));
+            defer ctx.allocator.free(out_ane_buf);
+            const rc = ane_ffn_mod.ane_proj_run_layer_chunks(self.ane_q.?, self.ane_q_layer, n_chunks, x_ptr, out_ane_buf.ptr);
+            if (rc == 0) {
+                const ane_h = c.c.mlx_array_new_data(@ptrCast(out_ane_buf.ptr), &[_]i32{ 1, n_ane, na }, 3, c.c.MLX_BFLOAT16);
+                const q_ane = Array.fromHandle(ane_h);
+                defer q_ane.deinit();
+                try q_gpu.eval();
+                const q_comb = try shape_mod.concatenateAxis(ctx, &[_]Array{ q_ane, q_gpu }, 2);
+                if (rem > 0) {
+                    defer q_comb.deinit();
+                    q_lin = try shape_mod.concatenateAxis(ctx, &[_]Array{ q_comb, q_rem.? }, 1);
+                } else {
+                    q_lin = q_comb;
+                }
+                ane_qkv_done = true;
+            } else {
+                q_lin = try self.linear(x, self.q_proj, self.q_scales, self.q_biases, self.q_quant);
+                ane_qkv_done = true;
+            }
+        }
+        if (!ane_qkv_done) {
+            if (self.q_scales != null and self.k_scales != null and self.v_scales != null and
+                self.q_biases != null and self.k_biases != null and self.v_biases != null)
+            {
+                const group_qws = [_]quantize_mod.QuantizedWeight{
+                    .{ .data = self.q_proj, .scales = self.q_scales.?, .biases = self.q_biases.?, .config = self.q_quant, .original_shape = &[_]i32{} },
+                    .{ .data = self.k_proj, .scales = self.k_scales.?, .biases = self.k_biases.?, .config = self.k_quant, .original_shape = &[_]i32{} },
+                    .{ .data = self.v_proj, .scales = self.v_scales.?, .biases = self.v_biases.?, .config = self.v_quant, .original_shape = &[_]i32{} },
+                };
+                if (try verify_qmm.maybeGroupQmm(ctx, x, &group_qws)) |*gout| {
+                    var go = gout.*;
+                    q_lin = go.outs[0];
+                    k_lin = go.outs[1];
+                    v_lin = go.outs[2];
+                    go.count = 0; // ownership moved to the three locals
+                } else {
+                    q_lin = try self.linear(x, self.q_proj, self.q_scales, self.q_biases, self.q_quant);
+                    k_lin = try self.linear(x, self.k_proj, self.k_scales, self.k_biases, self.k_quant);
+                    v_lin = try self.linear(x, self.v_proj, self.v_scales, self.v_biases, self.v_quant);
+                }
             } else {
                 q_lin = try self.linear(x, self.q_proj, self.q_scales, self.q_biases, self.q_quant);
                 k_lin = try self.linear(x, self.k_proj, self.k_scales, self.k_biases, self.k_quant);
                 v_lin = try self.linear(x, self.v_proj, self.v_scales, self.v_biases, self.v_quant);
             }
-        } else {
-            q_lin = try self.linear(x, self.q_proj, self.q_scales, self.q_biases, self.q_quant);
-            k_lin = try self.linear(x, self.k_proj, self.k_scales, self.k_biases, self.k_quant);
-            v_lin = try self.linear(x, self.v_proj, self.v_scales, self.v_biases, self.v_quant);
         }
         defer q_lin.deinit();
         defer k_lin.deinit();
@@ -2156,12 +2670,6 @@ pub const Qwen38Attn = struct {
         defer q_resh.deinit();
         const q_raw = try ops.slice(ctx, q_resh, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, L, H, D }, &[_]i32{ 1, 1, 1, 1 });
         defer q_raw.deinit();
-        const gate = if (self.output_gate) blk: {
-            const g = try ops.slice(ctx, q_resh, &[_]i32{ 0, 0, 0, D }, &[_]i32{ 1, L, H, 2 * D }, &[_]i32{ 1, 1, 1, 1 });
-            break :blk g;
-        } else null;
-        defer if (gate) |g| g.deinit();
-
         const k_resh = try ops.reshape(ctx, k_lin, &[_]i32{ 1, L, HKV, D });
         defer k_resh.deinit();
         const v_resh = try ops.reshape(ctx, v_lin, &[_]i32{ 1, L, HKV, D });
@@ -2171,24 +2679,31 @@ pub const Qwen38Attn = struct {
         defer q_n.deinit();
         const k_n = try fast_mod.rmsNorm(ctx, k_resh, self.k_norm, self.rms_norm_eps);
         defer k_n.deinit();
-
-        // Transpose to [1, heads, L, D] (rope treats axis -2 as position).
-        const q_t0 = try ops.transposeAxes(ctx, q_n, &[_]i32{ 0, 2, 1, 3 });
-        defer q_t0.deinit();
-        const k_t0 = try ops.transposeAxes(ctx, k_n, &[_]i32{ 0, 2, 1, 3 });
-        defer k_t0.deinit();
         const v_t = try ops.transposeAxes(ctx, v_resh, &[_]i32{ 0, 2, 1, 3 });
         defer v_t.deinit();
 
-        // Per-row rope from the tree's absolute positions.
-        try tree.positions.eval();
-        const pos = try tree.positions.dataSlice(i32);
-        if (pos.len != @as(usize, @intCast(L))) return error.TreePositionsLengthMismatch;
-        var tabs = try buildRowCosSin(ctx.allocator, self.rotary_dims, self.rope_theta, pos);
-        defer tabs.deinit();
-        const q_t = try applyMropeCosSin(ctx, q_t0, tabs);
+        // Per-row rope from the tree's absolute positions (reusing shared
+        // prebuilt tables when provided by forwardVerifyTree).
+        var local_tabs: ?MropeApply = null;
+        defer if (local_tabs) |*lt| lt.deinit();
+        const tabs_ptr: *const MropeApply = if (tree.rope_tabs) |rt| rt else blk: {
+            try tree.positions.eval();
+            const pos = try tree.positions.dataSlice(i32);
+            if (pos.len != @as(usize, @intCast(L))) return error.TreePositionsLengthMismatch;
+            local_tabs = try buildRowCosSin(ctx.allocator, self.rotary_dims, self.rope_theta, pos);
+            break :blk &local_tabs.?;
+        };
+        const q_t = (try partialRopeTransposeFused(ctx, q_n, tabs_ptr.*)) orelse blk: {
+            const q_t0 = try ops.transposeAxes(ctx, q_n, &[_]i32{ 0, 2, 1, 3 });
+            defer q_t0.deinit();
+            break :blk try applyMropeCosSin(ctx, q_t0, tabs_ptr.*);
+        };
         defer q_t.deinit();
-        const k_t = try applyMropeCosSin(ctx, k_t0, tabs);
+        const k_t = (try partialRopeTransposeFused(ctx, k_n, tabs_ptr.*)) orelse blk: {
+            const k_t0 = try ops.transposeAxes(ctx, k_n, &[_]i32{ 0, 2, 1, 3 });
+            defer k_t0.deinit();
+            break :blk try applyMropeCosSin(ctx, k_t0, tabs_ptr.*);
+        };
         defer k_t.deinit();
 
         // Slab cache write (same as forward).
@@ -2210,22 +2725,85 @@ pub const Qwen38Attn = struct {
         };
         defer attn.deinit(); // [1, H, L, D]
 
-        // Back to [1, L, H*D].
-        const attn_t = try ops.transposeAxes(ctx, attn, &[_]i32{ 0, 2, 1, 3 });
-        defer attn_t.deinit();
-        const attn_flat = try ops.reshape(ctx, attn_t, &[_]i32{ 1, L, H * D });
-        defer attn_flat.deinit();
-
-        // Sigmoid output gate.
-        const gated = if (gate) |g| blk: {
-            const g_flat = try ops.reshape(ctx, g, &[_]i32{ 1, L, H * D });
+        // Fused transpose + sigmoid output gate directly from packed q_lin.
+        const gated = if (self.output_gate) blk: {
+            if (try attnOutGateFused(ctx, attn, q_lin, H, L, D)) |fg| break :blk fg;
+            const attn_t = try ops.transposeAxes(ctx, attn, &[_]i32{ 0, 2, 1, 3 });
+            defer attn_t.deinit();
+            const attn_flat = try ops.reshape(ctx, attn_t, &[_]i32{ 1, L, H * D });
+            defer attn_flat.deinit();
+            const g_slice = try ops.slice(ctx, q_resh, &[_]i32{ 0, 0, 0, D }, &[_]i32{ 1, L, H, 2 * D }, &[_]i32{ 1, 1, 1, 1 });
+            defer g_slice.deinit();
+            const g_flat = try ops.reshape(ctx, g_slice, &[_]i32{ 1, L, H * D });
             defer g_flat.deinit();
             const sig = try ops.sigmoid(ctx, g_flat);
             defer sig.deinit();
             break :blk try ops.multiply(ctx, attn_flat, sig);
-        } else try ops.copy(ctx, attn_flat);
+        } else blk: {
+            const attn_t = try ops.transposeAxes(ctx, attn, &[_]i32{ 0, 2, 1, 3 });
+            defer attn_t.deinit();
+            break :blk try ops.reshape(ctx, attn_t, &[_]i32{ 1, L, H * D });
+        };
         defer gated.deinit();
 
+        if (self.ane_o != null and self.ane_o_layer >= 0 and
+            L >= ane_ffn_mod.ANE_FFN_CHUNK and H * D == ane_ffn_mod.ANE_OUT_K and
+            self.hidden_size == ane_ffn_mod.ANE_FFN_H and
+            self.o_scales != null and self.o_biases != null and gated.dtype() == .bfloat16)
+        {
+            const n_chunks: i32 = @divTrunc(L, ane_ffn_mod.ANE_FFN_CHUNK);
+            const n_ane: i32 = n_chunks * ane_ffn_mod.ANE_FFN_CHUNK;
+            const rem: i32 = L - n_ane;
+            const na = ane_ffn_mod.ANE_OUT_NA;
+            const k_dim = ane_ffn_mod.ANE_OUT_K;
+            const h_dim = ane_ffn_mod.ANE_FFN_H;
+
+            const x_slice = if (rem > 0)
+                try ops.slice(ctx, gated, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, n_ane, k_dim }, &[_]i32{ 1, 1, 1 })
+            else
+                try ops.copy(ctx, gated);
+            defer x_slice.deinit();
+            const x_ane = try shape_mod.contiguous(ctx, x_slice);
+            defer x_ane.deinit();
+            try x_ane.eval();
+
+            const ow_g = try ops.slice(ctx, self.o_proj, &[_]i32{ na, 0 }, &[_]i32{ h_dim, @divExact(k_dim, 8) }, &[_]i32{ 1, 1 });
+            defer ow_g.deinit();
+            const os_g = try ops.slice(ctx, self.o_scales.?, &[_]i32{ na, 0 }, &[_]i32{ h_dim, @divExact(k_dim, 64) }, &[_]i32{ 1, 1 });
+            defer os_g.deinit();
+            const ob_g = try ops.slice(ctx, self.o_biases.?, &[_]i32{ na, 0 }, &[_]i32{ h_dim, @divExact(k_dim, 64) }, &[_]i32{ 1, 1 });
+            defer ob_g.deinit();
+            const out_gpu = try self.linear(x_ane, ow_g, os_g, ob_g, self.o_quant);
+            defer out_gpu.deinit();
+
+            var out_rem: ?Array = null;
+            defer if (out_rem) |r| r.deinit();
+            if (rem > 0) {
+                const x_rem = try ops.slice(ctx, gated, &[_]i32{ 0, n_ane, 0 }, &[_]i32{ 1, L, k_dim }, &[_]i32{ 1, 1, 1 });
+                defer x_rem.deinit();
+                out_rem = try self.linear(x_rem, self.o_proj, self.o_scales, self.o_biases, self.o_quant);
+                try eval_mod.asyncEval(ctx.allocator, &[_]Array{ out_gpu, out_rem.? });
+            } else {
+                try eval_mod.asyncEval(ctx.allocator, &[_]Array{out_gpu});
+            }
+
+            const x_ptr = @as([*]const u16, @ptrCast(@alignCast(c.c.mlx_array_data_uint8(x_ane.inner).?)));
+            const out_ane_buf = try ctx.allocator.alloc(u16, @as(usize, @intCast(n_ane)) * @as(usize, @intCast(na)));
+            defer ctx.allocator.free(out_ane_buf);
+            const rc = ane_ffn_mod.ane_proj_run_layer_chunks(self.ane_o.?, self.ane_o_layer, n_chunks, x_ptr, out_ane_buf.ptr);
+            if (rc == 0) {
+                const ane_h = c.c.mlx_array_new_data(@ptrCast(out_ane_buf.ptr), &[_]i32{ 1, n_ane, na }, 3, c.c.MLX_BFLOAT16);
+                const out_ane = Array.fromHandle(ane_h);
+                defer out_ane.deinit();
+                try out_gpu.eval();
+                const combined = try shape_mod.concatenateAxis(ctx, &[_]Array{ out_ane, out_gpu }, 2);
+                if (rem > 0) {
+                    defer combined.deinit();
+                    return shape_mod.concatenateAxis(ctx, &[_]Array{ combined, out_rem.? }, 1);
+                }
+                return combined;
+            }
+        }
         return self.linear(gated, self.o_proj, self.o_scales, self.o_biases, self.o_quant);
     }
 

@@ -137,7 +137,7 @@ var sg8_m16_enabled: ?bool = null;
 
 fn sg8M16Enabled() bool {
     if (sg8_m16_enabled) |v| return v;
-    const v = envTrue("DMLX_VERIFY_QMM_SG8_M16");
+    const v = !envTrue("DMLX_NO_VERIFY_QMM_SG16");
     sg8_m16_enabled = v;
     return v;
 }
@@ -543,6 +543,180 @@ fn buildSg8Source(allocator: std.mem.Allocator, ct: i32) ![]u8 {
     }
     try w.raw("    }\n");
     return s.toOwnedSlice(allocator);
+}
+
+/// True single-weight-load sg16 (M = 9..16): loads each 4-bit weight word,
+/// scale, and bias ONCE and multiplies against BOTH 8-row tiles (rows 0..7
+/// and rows 8..15). Cuts M=9..16 verify memory traffic 2x vs chunked sg8
+/// and ~3.5x vs stock MLX split-K GEMM.
+fn sg16Geometry(k: i32, n: i32) Sg8Geom {
+    if (n >= 65536) return .{ .nsg = 4, .ct = 2 };
+    const ct: i32 = if (@mod(n, 16) == 0) 2 else 1;
+    return .{ .nsg = sg8Nsg(), .ct = if (k >= 16384 and @mod(n, 16) == 0) 2 else ct };
+}
+
+fn buildSg16Source(allocator: std.mem.Allocator, ct: i32) ![]u8 {
+    var s = std.ArrayList(u8).empty;
+    errdefer s.deinit(allocator);
+    const w = Emit{ .a = allocator, .buf = &s };
+
+    try w.raw(
+        \\    const uint tid = thread_position_in_threadgroup.x;
+        \\    const uint sg = tid / 32;
+        \\    const uint lane = tid % 32;
+        \\    const uint qid = lane >> 2;
+        \\    const uint fm = (qid & 4) | ((lane >> 1) & 3);
+        \\    const uint fn_ = ((qid & 2) << 1) | ((lane & 1) << 1);
+        \\    constexpr int GROUPS = K / GS;
+        \\    constexpr int PER = GROUPS / NSG;
+        \\    constexpr int WB = GS * 4 / 8;
+        \\    constexpr long ROW_BYTES = long(K) * 4 / 8;
+        \\    const int g_begin = int(sg) * PER;
+        \\    const int nbase = int(threadgroup_position_in_grid.y) * 8 * CT;
+        \\    const bool r0 = int(fn_) < M;
+        \\    const bool r1 = int(fn_) + 1 < M;
+        \\    const bool r2 = int(fn_) + 8 < M;
+        \\    const bool r3 = int(fn_) + 9 < M;
+        \\    const uint kx = (fm >> 1) * 8 + (fm & 1u) * 4;
+        \\    const device T* x0 = x + min(int(fn_), M - 1) * K + kx;
+        \\    const device T* x1 = x + min(int(fn_) + 1, M - 1) * K + kx;
+        \\    const device T* x2 = x + min(int(fn_) + 8, M - 1) * K + kx;
+        \\    const device T* x3 = x + min(int(fn_) + 9, M - 1) * K + kx;
+        \\
+    );
+    var ci: i32 = 0;
+    while (ci < ct) : (ci += 1) {
+        try w.fmt("    float2 out{d}_0 = float2(0.0f);\n", .{ci});
+        try w.fmt("    float2 out{d}_1 = float2(0.0f);\n", .{ci});
+    }
+    try w.raw("    for (int g = g_begin; g < g_begin + PER; ++g) {\n");
+    ci = 0;
+    while (ci < ct) : (ci += 1) {
+        try w.fmt("        simdgroup_matrix<float, 8, 8> acc{d}_0 = simdgroup_matrix<float, 8, 8>(0.0f);\n", .{ci});
+        try w.fmt("        simdgroup_matrix<float, 8, 8> acc{d}_1 = simdgroup_matrix<float, 8, 8>(0.0f);\n", .{ci});
+    }
+    try w.raw(
+        \\        float2 xsum0 = float2(0.0f);
+        \\        float2 xsum1 = float2(0.0f);
+        \\        for (int qd = 0; qd < GS / 32; ++qd) {
+        \\            const int kq = g * GS + qd * 32;
+        \\            const vec<T, 4> va0 = *((const device vec<T, 4>*)(x0 + kq));
+        \\            const vec<T, 4> vb0 = *((const device vec<T, 4>*)(x1 + kq));
+        \\            const vec<T, 4> va1 = *((const device vec<T, 4>*)(x2 + kq));
+        \\            const vec<T, 4> vb1 = *((const device vec<T, 4>*)(x3 + kq));
+        \\            xsum0 += float2(float(va0[0]) + float(va0[1]) + float(va0[2]) + float(va0[3]),
+        \\                            float(vb0[0]) + float(vb0[1]) + float(vb0[2]) + float(vb0[3]));
+        \\            xsum1 += float2(float(va1[0]) + float(va1[1]) + float(va1[2]) + float(va1[3]),
+        \\                            float(vb1[0]) + float(vb1[1]) + float(vb1[2]) + float(vb1[3]));
+        \\
+    );
+    ci = 0;
+    while (ci < ct) : (ci += 1) {
+        try w.fmt(
+            \\            {{
+            \\                const long n = long(nbase) + {d} * 8 + long(fm);
+            \\                const device uchar* wg = (const device uchar*)w_q
+            \\                    + n * ROW_BYTES + long(g) * WB;
+            \\                const uint wd = ((const device uint*)(wg + qd * 16))[fn_ >> 1];
+            \\
+        , .{ci});
+        var j: i32 = 0;
+        while (j < 4) : (j += 1) {
+            try w.fmt(
+                \\                {{
+                \\                    const uint pr = ((wd >> {d}) & 0x000F000Fu) | 0x43004300u;
+                \\                    simdgroup_matrix<T, 8, 8> ma, mb0, mb1;
+                \\                    ma.thread_elements()[0] = as_type<T>(ushort(pr));
+                \\                    ma.thread_elements()[1] = as_type<T>(ushort(pr >> 16));
+                \\                    mb0.thread_elements()[0] = va0[{d}];
+                \\                    mb0.thread_elements()[1] = vb0[{d}];
+                \\                    mb1.thread_elements()[0] = va1[{d}];
+                \\                    mb1.thread_elements()[1] = vb1[{d}];
+                \\                    simdgroup_multiply_accumulate(acc{d}_0, ma, mb0, acc{d}_0);
+                \\                    simdgroup_multiply_accumulate(acc{d}_1, ma, mb1, acc{d}_1);
+                \\                }}
+                \\
+            , .{ j * 4, j, j, j, j, ci, ci, ci, ci });
+        }
+        try w.raw("            }\n");
+    }
+    try w.raw(
+        \\        }
+        \\        xsum0 += float2(simd_shuffle_xor(xsum0.x, 2), simd_shuffle_xor(xsum0.y, 2));
+        \\        xsum0 += float2(simd_shuffle_xor(xsum0.x, 4), simd_shuffle_xor(xsum0.y, 4));
+        \\        xsum0 += float2(simd_shuffle_xor(xsum0.x, 16), simd_shuffle_xor(xsum0.y, 16));
+        \\        xsum1 += float2(simd_shuffle_xor(xsum1.x, 2), simd_shuffle_xor(xsum1.y, 2));
+        \\        xsum1 += float2(simd_shuffle_xor(xsum1.x, 4), simd_shuffle_xor(xsum1.y, 4));
+        \\        xsum1 += float2(simd_shuffle_xor(xsum1.x, 16), simd_shuffle_xor(xsum1.y, 16));
+        \\
+    );
+    ci = 0;
+    while (ci < ct) : (ci += 1) {
+        try w.fmt(
+            \\        {{
+            \\            const long n = long(nbase) + {d} * 8 + long(fm);
+            \\            const float sc = float(scales[n * GROUPS + g]);
+            \\            const float bi = float(biases[n * GROUPS + g]);
+            \\            const float corr = bi - 128.0f * sc;
+            \\            const float2 a0 = float2(acc{d}_0.thread_elements()[0], acc{d}_0.thread_elements()[1]);
+            \\            const float2 a1 = float2(acc{d}_1.thread_elements()[0], acc{d}_1.thread_elements()[1]);
+            \\            out{d}_0 += sc * a0 + corr * xsum0;
+            \\            out{d}_1 += sc * a1 + corr * xsum1;
+            \\        }}
+            \\
+        , .{ ci, ci, ci, ci, ci, ci, ci });
+    }
+    try w.fmt(
+        \\    }}
+        \\    threadgroup float2 part0[NSG * {d} * 32];
+        \\    threadgroup float2 part1[NSG * {d} * 32];
+        \\
+    , .{ ct, ct });
+    ci = 0;
+    while (ci < ct) : (ci += 1) {
+        try w.fmt("    part0[({d} * NSG + sg) * 32 + lane] = out{d}_0;\n", .{ ci, ci });
+        try w.fmt("    part1[({d} * NSG + sg) * 32 + lane] = out{d}_1;\n", .{ ci, ci });
+    }
+    try w.raw(
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    if (sg == 0) {
+        \\
+    );
+    ci = 0;
+    while (ci < ct) : (ci += 1) {
+        try w.fmt(
+            \\        {{
+            \\            const long n = long(nbase) + {d} * 8 + long(fm);
+            \\            float2 t0 = float2(0.0f);
+            \\            float2 t1 = float2(0.0f);
+            \\            for (int i = 0; i < NSG; ++i) {{
+            \\                t0 += part0[({d} * NSG + i) * 32 + lane];
+            \\                t1 += part1[({d} * NSG + i) * 32 + lane];
+            \\            }}
+            \\            if (r0) {{ y[long(fn_) * N + n] = T(t0.x); }}
+            \\            if (r1) {{ y[(long(fn_) + 1) * N + n] = T(t0.y); }}
+            \\            if (r2) {{ y[(long(fn_) + 8) * N + n] = T(t1.x); }}
+            \\            if (r3) {{ y[(long(fn_) + 9) * N + n] = T(t1.y); }}
+            \\        }}
+            \\
+        , .{ ci, ci, ci });
+    }
+    try w.raw("    }\n");
+    return s.toOwnedSlice(allocator);
+}
+
+var sg16_kernels = [_]?c.c.mlx_fast_metal_kernel{null} ** 5;
+var sg16_broken: bool = false;
+
+fn getSg16(allocator: std.mem.Allocator, ct: i32) !c.c.mlx_fast_metal_kernel {
+    if (sg16_kernels[@intCast(ct)]) |k| return k;
+    const body = try buildSg16Source(allocator, ct);
+    defer allocator.free(body);
+    var nbuf: [64]u8 = undefined;
+    const name = try std.fmt.bufPrint(&nbuf, "dmlx_vk_sg16_q4_ct{d}", .{ct});
+    const k = try newKernel(allocator, name, body);
+    sg16_kernels[@intCast(ct)] = k;
+    return k;
 }
 
 /// Tiled sg8: same math and accumulation order as `buildSg8Source` (bit-
@@ -1011,18 +1185,26 @@ fn buildSg8GroupSource(allocator: std.mem.Allocator, ns: []const i32) ![]u8 {
         \\            const uint w0 = ((const device uint*)(wg + qd * 16))[fn_ >> 1];
         \\            const vec<T, 4> va = *((const device vec<T, 4>*)(x0 + kq));
         \\            const vec<T, 4> vb = *((const device vec<T, 4>*)(x1 + kq));
-        \\            for (int j = 0; j < 4; ++j) {
-        \\                const T xa = va[j];
-        \\                const T xb = vb[j];
-        \\                xsum += float2(float(xa), float(xb));
-        \\                const uint pr = ((w0 >> (4 * j)) & 0x000F000Fu) | 0x43004300u;
-        \\                simdgroup_matrix<T, 8, 8> ma, mb;
-        \\                ma.thread_elements()[0] = as_type<T>(ushort(pr));
-        \\                ma.thread_elements()[1] = as_type<T>(ushort(pr >> 16));
-        \\                mb.thread_elements()[0] = xa;
-        \\                mb.thread_elements()[1] = xb;
-        \\                simdgroup_multiply_accumulate(acc, ma, mb, acc);
-        \\            }
+        \\            xsum += float2(float(va[0]) + float(va[1]) + float(va[2]) + float(va[3]),
+        \\                           float(vb[0]) + float(vb[1]) + float(vb[2]) + float(vb[3]));
+        \\
+    );
+    var jg8: i32 = 0;
+    while (jg8 < 4) : (jg8 += 1) {
+        try w.fmt(
+            \\            {{
+            \\                const uint pr = ((w0 >> {d}) & 0x000F000Fu) | 0x43004300u;
+            \\                simdgroup_matrix<T, 8, 8> ma, mb;
+            \\                ma.thread_elements()[0] = as_type<T>(ushort(pr));
+            \\                ma.thread_elements()[1] = as_type<T>(ushort(pr >> 16));
+            \\                mb.thread_elements()[0] = va[{d}];
+            \\                mb.thread_elements()[1] = vb[{d}];
+            \\                simdgroup_multiply_accumulate(acc, ma, mb, acc);
+            \\            }}
+            \\
+        , .{ jg8 * 4, jg8, jg8 });
+    }
+    try w.raw(
         \\        }
         \\        // Lanes sharing fn_ differ only in the fm bits of the lane id.
         \\        xsum += float2(simd_shuffle_xor(xsum.x, 2), simd_shuffle_xor(xsum.y, 2));
@@ -1045,6 +1227,316 @@ fn buildSg8GroupSource(allocator: std.mem.Allocator, ns: []const i32) ![]u8 {
         \\
     );
     return s.toOwnedSlice(allocator);
+}
+
+/// Single-weight-load group kernel for M = 9..16 (two 8-row tiles).
+fn buildSg16GroupSource(allocator: std.mem.Allocator, ns: []const i32) ![]u8 {
+    var s = std.ArrayList(u8).empty;
+    errdefer s.deinit(allocator);
+    const w = Emit{ .a = allocator, .buf = &s };
+
+    try w.raw(
+        \\    const uint tid = thread_position_in_threadgroup.x;
+        \\    const uint sg = tid / 32;
+        \\    const uint lane = tid % 32;
+        \\    const uint qid = lane >> 2;
+        \\    const uint fm = (qid & 4) | ((lane >> 1) & 3);
+        \\    const uint fn_ = ((qid & 2) << 1) | ((lane & 1) << 1);
+        \\    constexpr int GROUPS = K / GS;
+        \\    constexpr int PER = GROUPS / NSG;
+        \\    constexpr int WB = GS * 4 / 8;
+        \\    constexpr long ROW_BYTES = long(K) * 4 / 8;
+        \\    const int tile = int(threadgroup_position_in_grid.y);
+        \\    const device uchar* wbase;
+        \\    const device T* sp;
+        \\    const device T* bp;
+        \\    device T* yp;
+        \\    int n_out = 0;
+        \\    int n = 0;
+        \\
+    );
+    var start: i32 = 0;
+    for (ns, 0..) |n_i, i| {
+        const end = start + @divExact(n_i, 8);
+        const head: []const u8 = if (i == 0) "if" else "} else if";
+        try w.fmt(
+            \\    {s} (tile < {d}) {{
+            \\        wbase = (const device uchar*)w{d};
+            \\        sp = s{d};
+            \\        bp = b{d};
+            \\        yp = y{d};
+            \\        n_out = {d};
+            \\        n = (tile - {d}) * 8 + int(fm);
+            \\
+        , .{ head, end, i, i, i, i, n_i, start });
+        start = end;
+    }
+    try w.raw(
+        \\    }
+        \\    const int g_begin = int(sg) * PER;
+        \\    const bool r0 = int(fn_) < M;
+        \\    const bool r1 = int(fn_) + 1 < M;
+        \\    const bool r2 = int(fn_) + 8 < M;
+        \\    const bool r3 = int(fn_) + 9 < M;
+        \\    const uint kx = (fm >> 1) * 8 + (fm & 1u) * 4;
+        \\    const device T* x0 = x + min(int(fn_), M - 1) * K + kx;
+        \\    const device T* x1 = x + min(int(fn_) + 1, M - 1) * K + kx;
+        \\    const device T* x2 = x + min(int(fn_) + 8, M - 1) * K + kx;
+        \\    const device T* x3 = x + min(int(fn_) + 9, M - 1) * K + kx;
+        \\    float2 out0 = float2(0.0f);
+        \\    float2 out1 = float2(0.0f);
+        \\    for (int g = g_begin; g < g_begin + PER; ++g) {
+        \\        simdgroup_matrix<float, 8, 8> acc0 = simdgroup_matrix<float, 8, 8>(0.0f);
+        \\        simdgroup_matrix<float, 8, 8> acc1 = simdgroup_matrix<float, 8, 8>(0.0f);
+        \\        float2 xsum0 = float2(0.0f);
+        \\        float2 xsum1 = float2(0.0f);
+        \\        const device uchar* wg = wbase + long(n) * ROW_BYTES + long(g) * WB;
+        \\        for (int qd = 0; qd < GS / 32; ++qd) {
+        \\            const int kq = g * GS + qd * 32;
+        \\            const uint w0 = ((const device uint*)(wg + qd * 16))[fn_ >> 1];
+        \\            const vec<T, 4> va0 = *((const device vec<T, 4>*)(x0 + kq));
+        \\            const vec<T, 4> vb0 = *((const device vec<T, 4>*)(x1 + kq));
+        \\            const vec<T, 4> va1 = *((const device vec<T, 4>*)(x2 + kq));
+        \\            const vec<T, 4> vb1 = *((const device vec<T, 4>*)(x3 + kq));
+        \\            xsum0 += float2(float(va0[0]) + float(va0[1]) + float(va0[2]) + float(va0[3]),
+        \\                            float(vb0[0]) + float(vb0[1]) + float(vb0[2]) + float(vb0[3]));
+        \\            xsum1 += float2(float(va1[0]) + float(va1[1]) + float(va1[2]) + float(va1[3]),
+        \\                            float(vb1[0]) + float(vb1[1]) + float(vb1[2]) + float(vb1[3]));
+        \\
+    );
+    var jg16: i32 = 0;
+    while (jg16 < 4) : (jg16 += 1) {
+        try w.fmt(
+            \\            {{
+            \\                const uint pr = ((w0 >> {d}) & 0x000F000Fu) | 0x43004300u;
+            \\                simdgroup_matrix<T, 8, 8> ma, mb0, mb1;
+            \\                ma.thread_elements()[0] = as_type<T>(ushort(pr));
+            \\                ma.thread_elements()[1] = as_type<T>(ushort(pr >> 16));
+            \\                mb0.thread_elements()[0] = va0[{d}];
+            \\                mb0.thread_elements()[1] = vb0[{d}];
+            \\                mb1.thread_elements()[0] = va1[{d}];
+            \\                mb1.thread_elements()[1] = vb1[{d}];
+            \\                simdgroup_multiply_accumulate(acc0, ma, mb0, acc0);
+            \\                simdgroup_multiply_accumulate(acc1, ma, mb1, acc1);
+            \\            }}
+            \\
+        , .{ jg16 * 4, jg16, jg16, jg16, jg16 });
+    }
+    try w.raw(
+        \\        }
+        \\        xsum0 += float2(simd_shuffle_xor(xsum0.x, 2), simd_shuffle_xor(xsum0.y, 2));
+        \\        xsum0 += float2(simd_shuffle_xor(xsum0.x, 4), simd_shuffle_xor(xsum0.y, 4));
+        \\        xsum0 += float2(simd_shuffle_xor(xsum0.x, 16), simd_shuffle_xor(xsum0.y, 16));
+        \\        xsum1 += float2(simd_shuffle_xor(xsum1.x, 2), simd_shuffle_xor(xsum1.y, 2));
+        \\        xsum1 += float2(simd_shuffle_xor(xsum1.x, 4), simd_shuffle_xor(xsum1.y, 4));
+        \\        xsum1 += float2(simd_shuffle_xor(xsum1.x, 16), simd_shuffle_xor(xsum1.y, 16));
+        \\        const float sc = float(sp[long(n) * GROUPS + g]);
+        \\        const float bi = float(bp[long(n) * GROUPS + g]);
+        \\        const float corr = bi - 128.0f * sc;
+        \\        const float2 a0 = float2(acc0.thread_elements()[0], acc0.thread_elements()[1]);
+        \\        const float2 a1 = float2(acc1.thread_elements()[0], acc1.thread_elements()[1]);
+        \\        out0 += sc * a0 + corr * xsum0;
+        \\        out1 += sc * a1 + corr * xsum1;
+        \\    }
+        \\    threadgroup float2 part0[NSG * 32];
+        \\    threadgroup float2 part1[NSG * 32];
+        \\    part0[sg * 32 + lane] = out0;
+        \\    part1[sg * 32 + lane] = out1;
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    if (sg == 0) {
+        \\        float2 t0 = float2(0.0f);
+        \\        float2 t1 = float2(0.0f);
+        \\        for (int i = 0; i < NSG; ++i) {
+        \\            t0 += part0[i * 32 + lane];
+        \\            t1 += part1[i * 32 + lane];
+        \\        }
+        \\        if (r0) { yp[int(fn_) * n_out + n] = T(t0.x); }
+        \\        if (r1) { yp[(int(fn_) + 1) * n_out + n] = T(t0.y); }
+        \\        if (r2) { yp[(int(fn_) + 8) * n_out + n] = T(t1.x); }
+        \\        if (r3) { yp[(int(fn_) + 9) * n_out + n] = T(t1.y); }
+        \\    }
+        \\
+    );
+    return s.toOwnedSlice(allocator);
+}
+
+/// Single-weight-load SwiGLU (gate|up) for M = 9..16 (ct=1 -> 4 acc matrices,
+/// 8 KB smem, zero register spill).
+fn buildSg16SwigluSource(allocator: std.mem.Allocator) ![]u8 {
+    var s = std.ArrayList(u8).empty;
+    errdefer s.deinit(allocator);
+    const w = Emit{ .a = allocator, .buf = &s };
+
+    try w.raw(
+        \\    const uint tid = thread_position_in_threadgroup.x;
+        \\    const uint sg = tid / 32;
+        \\    const uint lane = tid % 32;
+        \\    const uint qid = lane >> 2;
+        \\    const uint fm = (qid & 4) | ((lane >> 1) & 3);
+        \\    const uint fn_ = ((qid & 2) << 1) | ((lane & 1) << 1);
+        \\    constexpr int GROUPS = K / GS;
+        \\    constexpr int PER = GROUPS / NSG;
+        \\    constexpr int WB = GS * 4 / 8;
+        \\    constexpr long ROW_BYTES = long(K) * 4 / 8;
+        \\    const int g_begin = int(sg) * PER;
+        \\    const long n = long(threadgroup_position_in_grid.y) * 8 + long(fm);
+        \\    const bool r0 = int(fn_) < M;
+        \\    const bool r1 = int(fn_) + 1 < M;
+        \\    const bool r2 = int(fn_) + 8 < M;
+        \\    const bool r3 = int(fn_) + 9 < M;
+        \\    const uint kx = (fm >> 1) * 8 + (fm & 1u) * 4;
+        \\    const device T* x0 = x + min(int(fn_), M - 1) * K + kx;
+        \\    const device T* x1 = x + min(int(fn_) + 1, M - 1) * K + kx;
+        \\    const device T* x2 = x + min(int(fn_) + 8, M - 1) * K + kx;
+        \\    const device T* x3 = x + min(int(fn_) + 9, M - 1) * K + kx;
+        \\    float2 outg0 = float2(0.0f);
+        \\    float2 outg1 = float2(0.0f);
+        \\    float2 outu0 = float2(0.0f);
+        \\    float2 outu1 = float2(0.0f);
+        \\    for (int g = g_begin; g < g_begin + PER; ++g) {
+        \\        simdgroup_matrix<float, 8, 8> accg0 = simdgroup_matrix<float, 8, 8>(0.0f);
+        \\        simdgroup_matrix<float, 8, 8> accg1 = simdgroup_matrix<float, 8, 8>(0.0f);
+        \\        simdgroup_matrix<float, 8, 8> accu0 = simdgroup_matrix<float, 8, 8>(0.0f);
+        \\        simdgroup_matrix<float, 8, 8> accu1 = simdgroup_matrix<float, 8, 8>(0.0f);
+        \\        float2 xsum0 = float2(0.0f);
+        \\        float2 xsum1 = float2(0.0f);
+        \\        const device uchar* wg = (const device uchar*)w_q + n * ROW_BYTES + long(g) * WB;
+        \\        const device uchar* wu = (const device uchar*)w_q2 + n * ROW_BYTES + long(g) * WB;
+        \\        for (int qd = 0; qd < GS / 32; ++qd) {
+        \\            const int kq = g * GS + qd * 32;
+        \\            const vec<T, 4> va0 = *((const device vec<T, 4>*)(x0 + kq));
+        \\            const vec<T, 4> vb0 = *((const device vec<T, 4>*)(x1 + kq));
+        \\            const vec<T, 4> va1 = *((const device vec<T, 4>*)(x2 + kq));
+        \\            const vec<T, 4> vb1 = *((const device vec<T, 4>*)(x3 + kq));
+        \\            xsum0 += float2(float(va0[0]) + float(va0[1]) + float(va0[2]) + float(va0[3]),
+        \\                            float(vb0[0]) + float(vb0[1]) + float(vb0[2]) + float(vb0[3]));
+        \\            xsum1 += float2(float(va1[0]) + float(va1[1]) + float(va1[2]) + float(va1[3]),
+        \\                            float(vb1[0]) + float(vb1[1]) + float(vb1[2]) + float(vb1[3]));
+        \\            const uint wd = ((const device uint*)(wg + qd * 16))[fn_ >> 1];
+        \\            const uint wd2 = ((const device uint*)(wu + qd * 16))[fn_ >> 1];
+        \\
+    );
+    var js16: i32 = 0;
+    while (js16 < 4) : (js16 += 1) {
+        try w.fmt(
+            \\            {{
+            \\                const uint pr = ((wd >> {d}) & 0x000F000Fu) | 0x43004300u;
+            \\                const uint pr2 = ((wd2 >> {d}) & 0x000F000Fu) | 0x43004300u;
+            \\                simdgroup_matrix<T, 8, 8> ma, ma2, mb0, mb1;
+            \\                ma.thread_elements()[0] = as_type<T>(ushort(pr));
+            \\                ma.thread_elements()[1] = as_type<T>(ushort(pr >> 16));
+            \\                ma2.thread_elements()[0] = as_type<T>(ushort(pr2));
+            \\                ma2.thread_elements()[1] = as_type<T>(ushort(pr2 >> 16));
+            \\                mb0.thread_elements()[0] = va0[{d}];
+            \\                mb0.thread_elements()[1] = vb0[{d}];
+            \\                mb1.thread_elements()[0] = va1[{d}];
+            \\                mb1.thread_elements()[1] = vb1[{d}];
+            \\                simdgroup_multiply_accumulate(accg0, ma, mb0, accg0);
+            \\                simdgroup_multiply_accumulate(accg1, ma, mb1, accg1);
+            \\                simdgroup_multiply_accumulate(accu0, ma2, mb0, accu0);
+            \\                simdgroup_multiply_accumulate(accu1, ma2, mb1, accu1);
+            \\            }}
+            \\
+        , .{ js16 * 4, js16 * 4, js16, js16, js16, js16 });
+    }
+    try w.raw(
+        \\        }
+        \\        xsum0 += float2(simd_shuffle_xor(xsum0.x, 2), simd_shuffle_xor(xsum0.y, 2));
+        \\        xsum0 += float2(simd_shuffle_xor(xsum0.x, 4), simd_shuffle_xor(xsum0.y, 4));
+        \\        xsum0 += float2(simd_shuffle_xor(xsum0.x, 16), simd_shuffle_xor(xsum0.y, 16));
+        \\        xsum1 += float2(simd_shuffle_xor(xsum1.x, 2), simd_shuffle_xor(xsum1.y, 2));
+        \\        xsum1 += float2(simd_shuffle_xor(xsum1.x, 4), simd_shuffle_xor(xsum1.y, 4));
+        \\        xsum1 += float2(simd_shuffle_xor(xsum1.x, 16), simd_shuffle_xor(xsum1.y, 16));
+        \\        const float scg = float(scales[n * GROUPS + g]);
+        \\        const float bg = float(biases[n * GROUPS + g]);
+        \\        const float corrg = bg - 128.0f * scg;
+        \\        outg0 += scg * float2(accg0.thread_elements()[0], accg0.thread_elements()[1]) + corrg * xsum0;
+        \\        outg1 += scg * float2(accg1.thread_elements()[0], accg1.thread_elements()[1]) + corrg * xsum1;
+        \\        const float scu = float(scales2[n * GROUPS + g]);
+        \\        const float bu = float(biases2[n * GROUPS + g]);
+        \\        const float corru = bu - 128.0f * scu;
+        \\        outu0 += scu * float2(accu0.thread_elements()[0], accu0.thread_elements()[1]) + corru * xsum0;
+        \\        outu1 += scu * float2(accu1.thread_elements()[0], accu1.thread_elements()[1]) + corru * xsum1;
+        \\    }
+        \\    threadgroup float2 part[4 * NSG * 32];
+        \\    part[(0 * NSG + sg) * 32 + lane] = outg0;
+        \\    part[(1 * NSG + sg) * 32 + lane] = outu0;
+        \\    part[(2 * NSG + sg) * 32 + lane] = outg1;
+        \\    part[(3 * NSG + sg) * 32 + lane] = outu1;
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    if (sg == 0) {
+        \\        float2 tg0 = float2(0.0f), tu0 = float2(0.0f), tg1 = float2(0.0f), tu1 = float2(0.0f);
+        \\        for (int i = 0; i < NSG; ++i) {
+        \\            tg0 += part[(0 * NSG + i) * 32 + lane];
+        \\            tu0 += part[(1 * NSG + i) * 32 + lane];
+        \\            tg1 += part[(2 * NSG + i) * 32 + lane];
+        \\            tu1 += part[(3 * NSG + i) * 32 + lane];
+        \\        }
+        \\        const float2 g0 = float2(T(tg0.x), T(tg0.y));
+        \\        const float2 u0 = float2(T(tu0.x), T(tu0.y));
+        \\        const float2 v0 = g0 / (1.0f + exp(-g0)) * u0;
+        \\        const float2 g1 = float2(T(tg1.x), T(tg1.y));
+        \\        const float2 u1 = float2(T(tu1.x), T(tu1.y));
+        \\        const float2 v1 = g1 / (1.0f + exp(-g1)) * u1;
+        \\        if (r0) { y[long(fn_) * N + n] = T(v0.x); }
+        \\        if (r1) { y[(long(fn_) + 1) * N + n] = T(v0.y); }
+        \\        if (r2) { y[(long(fn_) + 8) * N + n] = T(v1.x); }
+        \\        if (r3) { y[(long(fn_) + 9) * N + n] = T(v1.y); }
+        \\    }
+        \\
+    );
+    return s.toOwnedSlice(allocator);
+}
+
+var sg16_swiglu_kernel: ?c.c.mlx_fast_metal_kernel = null;
+var sg16_group_kernels: [8]?GroupCacheEntry = [_]?GroupCacheEntry{null} ** 8;
+
+fn getSg16Swiglu(allocator: std.mem.Allocator) !c.c.mlx_fast_metal_kernel {
+    if (sg16_swiglu_kernel) |k| return k;
+    const body = try buildSg16SwigluSource(allocator);
+    defer allocator.free(body);
+    const inputs: []const []const u8 = &.{ "x", "w_q", "scales", "biases", "w_q2", "scales2", "biases2" };
+    const k = try newKernelEx(allocator, "dmlx_vk_sg16_swiglu_q4", body, inputs, &.{"y"});
+    sg16_swiglu_kernel = k;
+    return k;
+}
+
+fn getSg16Group(allocator: std.mem.Allocator, ns: []const i32) !c.c.mlx_fast_metal_kernel {
+    for (&sg16_group_kernels) |*e| {
+        if (e.*) |ent| {
+            if (ent.count == ns.len and std.mem.eql(i32, ent.ns[0..ent.count], ns)) return ent.kernel;
+        }
+    }
+    const body = try buildSg16GroupSource(allocator, ns);
+    defer allocator.free(body);
+    var nbuf: [96]u8 = undefined;
+    var name_list = std.ArrayList(u8).empty;
+    defer name_list.deinit(allocator);
+    try name_list.appendSlice(allocator, "dmlx_vk_sg16_group_q4");
+    for (ns) |n_i| try name_list.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "_{d}", .{n_i}));
+    var in_names = std.ArrayList([]const u8).empty;
+    defer in_names.deinit(allocator);
+    var out_names = std.ArrayList([]const u8).empty;
+    defer out_names.deinit(allocator);
+    try in_names.append(allocator, "x");
+    var name_bufs: [group_max_mats][3][16]u8 = undefined;
+    var name_bufs4: [group_max_mats][16]u8 = undefined;
+    for (ns, 0..) |_, i| {
+        try in_names.append(allocator, try std.fmt.bufPrint(&name_bufs[i][0], "w{d}", .{i}));
+        try in_names.append(allocator, try std.fmt.bufPrint(&name_bufs[i][1], "s{d}", .{i}));
+        try in_names.append(allocator, try std.fmt.bufPrint(&name_bufs[i][2], "b{d}", .{i}));
+        try out_names.append(allocator, try std.fmt.bufPrint(&name_bufs4[i], "y{d}", .{i}));
+    }
+    const k = try newKernelEx(allocator, name_list.items, body, in_names.items, out_names.items);
+    for (&sg16_group_kernels) |*e| {
+        if (e.* == null) {
+            var ent: GroupCacheEntry = .{ .ns = @splat(0), .count = ns.len, .kernel = k };
+            @memcpy(ent.ns[0..ns.len], ns);
+            e.* = ent;
+            break;
+        }
+    }
+    return k;
 }
 
 /// Two-matrix sg8 (gate|up) whose epilogue rounds both to T — bit-parity
@@ -1301,7 +1793,7 @@ fn groupEligibleX(ctx: EagerContext, x: Array) ?struct { m: i32, k: i32, three_d
         k = @intCast(xs[2]);
         three_d = true;
     } else return null;
-    if (m < 4 or m > 8) return null;
+    if (m < 4 or m > 16) return null;
     return .{ .m = m, .k = k, .three_d = three_d };
 }
 
@@ -1348,7 +1840,7 @@ pub fn maybeGroupQmm(ctx: EagerContext, x: Array, qws: []const quantize_mod.Quan
     const force_on = envTrue("DMLX_VERIFY_GROUP_SG8");
     const xe = groupEligibleX(ctx, x) orelse return null;
     if (xe.m < 6 and !force_on) return null;
-    if (xe.m > 8) return null; // group sg8 writes rows 0..7 only
+    if (xe.m > 8 and !sg8M16Enabled()) return null;
     if (group_broken) return null;
     const gs = groupEligibleWs(qws, xe.k) orelse return null;
 
@@ -1361,7 +1853,7 @@ pub fn maybeGroupQmm(ctx: EagerContext, x: Array, qws: []const quantize_mod.Quan
 
     var ns: [group_max_mats]i32 = undefined;
     for (qws, 0..) |qw, i| ns[i] = @intCast(qw.data.shape()[0]);
-    const kernel = getSg8Group(allocator, ns[0..qws.len]) catch {
+    const kernel = (if (xe.m > 8) getSg16Group(allocator, ns[0..qws.len]) else getSg8Group(allocator, ns[0..qws.len])) catch {
         group_broken = true;
         return null;
     };
@@ -1424,14 +1916,14 @@ pub fn maybeSwiglu(ctx: EagerContext, x: Array, gate: quantize_mod.QuantizedWeig
     const force_on = envTrue("DMLX_VERIFY_SWIGLU_SG8");
     const xe = groupEligibleX(ctx, x) orelse return null;
     if (xe.m < 6 and !force_on) return null;
-    if (xe.m > 8) return null; // swiglu sg8 writes rows 0..7 only
+    if (xe.m > 8 and !sg8M16Enabled()) return null;
     if (swiglu_broken) return null;
     const pair = [_]quantize_mod.QuantizedWeight{ gate, up };
     const gs = groupEligibleWs(&pair, xe.k) orelse return null;
     // Gate and up must share geometry.
     if (!std.mem.eql(i32, gate.data.shape(), up.data.shape())) return null;
     const n: i32 = @intCast(gate.data.shape()[0]);
-    const geo = sg8Geometry(xe.k, n);
+    const geo = if (xe.m > 8) Sg8Geom{ .nsg = sg8Nsg(), .ct = 1 } else sg8Geometry(xe.k, n);
     if (@mod(n, 8 * geo.ct) != 0) return null;
 
     const allocator = ctx.allocator;
@@ -1441,7 +1933,7 @@ pub fn maybeSwiglu(ctx: EagerContext, x: Array, gate: quantize_mod.QuantizedWeig
         x;
     defer if (xe.three_d) x2.deinit();
 
-    const kernel = getSg8Swiglu(allocator, geo.ct) catch {
+    const kernel = (if (xe.m > 8) getSg16Swiglu(allocator) else getSg8Swiglu(allocator, geo.ct)) catch {
         swiglu_broken = true;
         return null;
     };
@@ -1453,7 +1945,7 @@ pub fn maybeSwiglu(ctx: EagerContext, x: Array, gate: quantize_mod.QuantizedWeig
     try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "M", xe.m));
     try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GS", gs));
     try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", geo.nsg));
-    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "CT", geo.ct));
+    if (xe.m <= 8) try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "CT", geo.ct));
     try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ xe.m, n }, 2, c.c.MLX_BFLOAT16));
     try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 32 * @as(c_int, @intCast(geo.nsg)), @divExact(n, 8 * geo.ct), 1));
     try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32 * @as(c_int, @intCast(geo.nsg)), 1, 1));
@@ -1639,6 +2131,58 @@ fn pick(m: i32, k: i32, n: i32, gs: i32, bits: u8) ?Kind {
     return null;
 }
 
+fn sg16ShapeEligible(k: i32, n: i32, gs: i32) bool {
+    if (n < minRouteN() or @mod(n, 8) != 0) return false;
+    if (n >= lm_head_n_floor and !(route_lm_head orelse false)) return false;
+    if (@mod(k, 8) != 0) return false;
+    const g = sg16Geometry(k, n);
+    return @mod(k, gs * g.nsg) == 0 and @mod(n, 8 * g.ct) == 0;
+}
+
+fn applySg16(
+    ctx: EagerContext,
+    x: Array, // [M, K], 9 <= M <= 16
+    qw: quantize_mod.QuantizedWeight,
+    m: i32,
+    k: i32,
+    n: i32,
+) !?Array {
+    if (sg16_broken) return null;
+    const g = sg16Geometry(k, n);
+    const kernel = getSg16(ctx.allocator, g.ct) catch {
+        sg16_broken = true;
+        return null;
+    };
+    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 32 * g.nsg, @divExact(n, 8 * g.ct), 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32 * g.nsg, 1, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ m, n }, 2, c.c.MLX_BFLOAT16));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", c.c.MLX_BFLOAT16));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", k));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N", n));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "M", m));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GS", qw.config.group_size));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", g.nsg));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "CT", g.ct));
+
+    const in_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(in_vec);
+    for ([_]Array{ x, qw.data, qw.scales, qw.biases }) |inp| {
+        try c.check(c.c.mlx_vector_array_append_value(in_vec, inp.inner));
+    }
+    var out_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(out_vec);
+    c.check(c.c.mlx_fast_metal_kernel_apply(&out_vec, kernel, in_vec, cfg, ctx.stream.inner)) catch {
+        sg16_broken = true;
+        std.log.warn("verify_qmm: sg16 apply failed (M={d} K={d} N={d}); falling back", .{ m, k, n });
+        return null;
+    };
+    var h = c.c.mlx_array_new();
+    try c.check(c.c.mlx_vector_array_get(&h, out_vec, 0));
+    return Array.fromHandle(h);
+}
+
 fn sg8ShapeEligible(k: i32, n: i32, gs: i32) bool {
     if (n < minRouteN() or @mod(n, 4) != 0) return false;
     if (n >= lm_head_n_floor and !(route_lm_head orelse false)) return false;
@@ -1768,14 +2312,21 @@ pub fn maybeQmm(ctx: EagerContext, x: Array, qw: quantize_mod.QuantizedWeight) !
         x;
     defer if (three_d) x2.deinit();
 
-    if (sg8M16Enabled() and qw.config.bits == 4 and m > 8 and m <= 16 and
-        sg8ShapeEligible(k, n, gs))
-    {
-        const y_opt = try maybeQmmSg8Chunks(ctx, x2, qw, m, k, n);
-        const y2 = y_opt orelse return null;
-        if (!three_d) return y2;
-        defer y2.deinit();
-        return try ops.reshape(ctx, y2, &[_]i32{ 1, m, n });
+    if (sg8M16Enabled() and qw.config.bits == 4 and m > 8 and m <= 16) {
+        if (sg16ShapeEligible(k, n, gs)) {
+            if (try applySg16(ctx, x2, qw, m, k, n)) |y2| {
+                if (!three_d) return y2;
+                defer y2.deinit();
+                return try ops.reshape(ctx, y2, &[_]i32{ 1, m, n });
+            }
+        }
+        if (sg8ShapeEligible(k, n, gs)) {
+            const y_opt = try maybeQmmSg8Chunks(ctx, x2, qw, m, k, n);
+            const y2 = y_opt orelse return null;
+            if (!three_d) return y2;
+            defer y2.deinit();
+            return try ops.reshape(ctx, y2, &[_]i32{ 1, m, n });
+        }
     }
 
     const kind_opt = pick(m, k, n, gs, qw.config.bits);
@@ -2042,11 +2593,71 @@ test "verify_qmm: chunked sg8 M16 matches stock" {
     arm();
     const got = (try maybeQmm(ctx, x, qw)) orelse return error.ExpectedChunkedRoute;
     disarm();
-    sg8_m16_enabled = false;
+    sg8_m16_enabled = null;
     defer got.deinit();
 
     const ref = try quantize_mod.quantizedMatmul(ctx, x, qw, true);
     defer ref.deinit();
     const d = try relDiff(ctx, ref, got);
     try std.testing.expect(d < 5e-3);
+}
+
+test "verify_qmm: single-load sg16 group and swiglu match stock at M=12 and M=16" {
+    const allocator = std.heap.c_allocator;
+    c.initErrorHandler();
+    const stream = c.c.mlx_default_gpu_stream_new();
+    defer _ = c.c.mlx_stream_free(stream);
+    const ctx = EagerContext.initWithStream(allocator, .{ .inner = stream });
+
+    const w1 = try random.normal(ctx, &[_]i32{ 1024, 5120 }, .bfloat16, 0.0, 0.02, null);
+    defer w1.deinit();
+    const qw1 = try quantize_mod.quantize(ctx, w1, .{ .bits = 4, .group_size = 64, .mode = .affine });
+    defer qw1.data.deinit();
+    defer qw1.scales.deinit();
+    defer qw1.biases.deinit();
+
+    const w2 = try random.normal(ctx, &[_]i32{ 1024, 5120 }, .bfloat16, 0.0, 0.02, null);
+    defer w2.deinit();
+    const qw2 = try quantize_mod.quantize(ctx, w2, .{ .bits = 4, .group_size = 64, .mode = .affine });
+    defer qw2.data.deinit();
+    defer qw2.scales.deinit();
+    defer qw2.biases.deinit();
+
+    for ([_]i32{ 12, 16 }) |m| {
+        const x = try random.normal(ctx, &[_]i32{ 1, m, 5120 }, .bfloat16, 0.0, 0.02, null);
+        defer x.deinit();
+        try x.eval();
+
+        arm();
+        defer disarm();
+        var gout = (try maybeGroupQmm(ctx, x, &[_]quantize_mod.QuantizedWeight{ qw1, qw2 })) orelse return error.ExpectedGroupSg16;
+        defer gout.deinitAll();
+        const sw = (try maybeSwiglu(ctx, x, qw1, qw2)) orelse return error.ExpectedSwigluSg16;
+        defer sw.deinit();
+
+        const ref1 = try quantize_mod.quantizedMatmul(ctx, x, qw1, true);
+        defer ref1.deinit();
+        const ref2 = try quantize_mod.quantizedMatmul(ctx, x, qw2, true);
+        defer ref2.deinit();
+        try std.testing.expect((try relDiff(ctx, ref1, gout.outs[0])) < 5e-3);
+        try std.testing.expect((try relDiff(ctx, ref2, gout.outs[1])) < 5e-3);
+
+        const r1_f32 = try ops.astype(ctx, ref1, .float32);
+        defer r1_f32.deinit();
+        const r2_f32 = try ops.astype(ctx, ref2, .float32);
+        defer r2_f32.deinit();
+        const neg_r1 = try ops.negative(ctx, r1_f32);
+        defer neg_r1.deinit();
+        const exp_neg = try ops.exp(ctx, neg_r1);
+        defer exp_neg.deinit();
+        const one = try ops.scalarF32(ctx, 1.0);
+        defer one.deinit();
+        const denom = try ops.add(ctx, one, exp_neg);
+        defer denom.deinit();
+        const sig = try ops.divide(ctx, r1_f32, denom);
+        defer sig.deinit();
+        const sw_ref = try ops.multiply(ctx, sig, r2_f32);
+        defer sw_ref.deinit();
+        try std.testing.expect((try relDiff(ctx, sw_ref, sw)) < 5e-3);
+    }
 }

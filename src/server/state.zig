@@ -358,6 +358,19 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         std.log.warn("'{s}' is not supported by the native engine — falling back to legacy MLX path", .{arch_name});
     }
 
+    // Configure MLX GPU wired memory limit (75% of system RAM) before loading
+    // weights so model weights + long-context KV slabs stay wired and resident
+    // in GPU memory instead of being paged out by macOS at 8K+ context.
+    if (std.c.getenv("DMLX_NO_WIRED_LIMIT") == null) {
+        const sys_mem = memory_mod.getSystemMemoryBytes();
+        if (sys_mem > 0) {
+            const wired_cap: usize = @intCast(sys_mem * 3 / 4);
+            var old_wired: usize = 0;
+            _ = c.c.mlx_set_wired_limit(&old_wired, wired_cap);
+            std.log.info("MLX wired limit: {d} MiB (was {d} MiB, system={d} MiB)", .{ wired_cap >> 20, old_wired >> 20, sys_mem >> 20 });
+        }
+    }
+
     // ------------------------------------------------------------------
     // MLX path (legacy)
     // ------------------------------------------------------------------

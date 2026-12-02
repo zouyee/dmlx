@@ -1148,12 +1148,14 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(lib);
 
     // --- Tests ---
+    const test_filter = b.option([]const u8, "test-filter", "Filter library unit tests by name substring");
     const lib_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/tests.zig"),
             .target = target,
             .optimize = optimize,
         }),
+        .filters = if (test_filter) |f| &.{f} else &.{},
     });
     lib_tests.root_module.addImport("mlx", mlx_z_module);
     lib_tests.root_module.addImport("build_options", build_options.createModule());
@@ -1163,6 +1165,9 @@ pub fn build(b: *std.Build) void {
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/engine.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/routing_trace.c"), .flags = &.{"-std=c11"}, .language = .c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mla_attention.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
+    lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/qwen38_verify.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
+    lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dflash2_native.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
+    lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/ane_ffn.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mhc.c"), .flags = &.{}, .language = .c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mach_compat.c"), .flags = &.{}, .language = .c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_engine.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .c });
@@ -1178,10 +1183,13 @@ pub fn build(b: *std.Build) void {
     lib_tests.root_module.linkFramework("ImageIO", .{});
     lib_tests.root_module.linkFramework("CoreGraphics", .{});
     lib_tests.root_module.linkFramework("Accelerate", .{});
+    lib_tests.root_module.linkFramework("CoreML", .{});
     const run_lib_tests = b.addRunArtifact(lib_tests);
     if (b.args) |args| {
         run_lib_tests.addArgs(args);
     }
+    const test_lib_step = b.step("test-lib", "Run library unit tests only (supports -- --test-filter ...)");
+    test_lib_step.dependOn(&run_lib_tests.step);
     const test_step = b.step("test", "Run library tests");
     test_step.dependOn(&run_lib_tests.step);
     test_step.dependOn(&run_native_chunk_planner_tests.step);
@@ -1270,6 +1278,21 @@ pub fn build(b: *std.Build) void {
             .language = .objective_c,
         });
         target_step.root_module.addCSourceFile(.{
+            .file = b.path("src/metal_infer/qwen38_verify.m"),
+            .flags = &.{"-fobjc-arc"},
+            .language = .objective_c,
+        });
+        target_step.root_module.addCSourceFile(.{
+            .file = b.path("src/metal_infer/dflash2_native.m"),
+            .flags = &.{"-fobjc-arc"},
+            .language = .objective_c,
+        });
+        target_step.root_module.addCSourceFile(.{
+            .file = b.path("src/metal_infer/ane_ffn.m"),
+            .flags = &.{"-fobjc-arc"},
+            .language = .objective_c,
+        });
+        target_step.root_module.addCSourceFile(.{
             .file = b.path("src/metal_infer/mhc.c"),
             .flags = &.{},
             .language = .c,
@@ -1304,5 +1327,6 @@ pub fn build(b: *std.Build) void {
         target_step.root_module.linkFramework("ImageIO", .{});
         target_step.root_module.linkFramework("CoreGraphics", .{});
         target_step.root_module.linkFramework("Accelerate", .{});
+        target_step.root_module.linkFramework("CoreML", .{});
     }
 }

@@ -1,0 +1,116 @@
+#ifndef DMLX_DFLASH2_NATIVE_H
+#define DMLX_DFLASH2_NATIVE_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "qwen38_verify.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    Qwen38TensorView base_kernel_bf16; // [2, KS, H] bf16
+    Qwen38Q4View kernel_proj;          // [2*KS*G, H] 4-bit (1280 x 5120)
+} DFlash2ConvDesc;
+
+typedef struct {
+    Qwen38TensorView input_ln_f32;     // [H] f32
+    Qwen38TensorView post_attn_ln_f32; // [H] f32
+    Qwen38Q4View q_proj;               // [nh*hd, H] (4096 x 5120)
+    Qwen38Q4View k_proj;               // [nkv*hd, H] (1024 x 5120)
+    Qwen38Q4View v_proj;               // [nkv*hd, H] (1024 x 5120)
+    Qwen38Q4View o_proj;               // [H, nh*hd] (5120 x 4096)
+    Qwen38TensorView q_norm_f32;       // [hd] f32
+    Qwen38TensorView k_norm_f32;       // [hd] f32
+    DFlash2ConvDesc attn_conv;
+    DFlash2ConvDesc mlp_conv;
+    Qwen38Q4View gate_proj;            // [I, H] (17408 x 5120)
+    Qwen38Q4View up_proj;              // [I, H] (17408 x 5120)
+    Qwen38Q4View down_proj;            // [H, I] (5120 x 17408)
+} DFlash2LayerDesc;
+
+typedef struct {
+    int32_t num_layers;         // 5
+    int32_t hidden_size;        // 5120
+    int32_t intermediate_size;  // 17408
+    int32_t num_heads;          // 32
+    int32_t num_kv_heads;       // 8
+    int32_t head_dim;           // 128
+    int32_t vocab_size;         // 248320
+    int32_t block_size;         // 8
+    int32_t conv_kernel_size;   // 2
+    int32_t conv_group_size;    // 16
+    int32_t selector_rank;      // 256
+    int32_t selector_top_k;     // 16
+    int32_t vocab_split;        // 148288
+    int32_t vocab_trail;        // 248000
+    float rope_theta;           // 1e7
+    float rms_norm_eps;         // 1e-6
+    float final_logit_softcap;  // 0 or >0
+    int32_t softcap_after;      // 0 or 1
+
+    Qwen38TensorView embed_bf16;       // [vocab, H] bf16 (CPU-gathered, not GPU-wrapped)
+    Qwen38Q4View fc;                   // [H, 5*H] (5120 x 25600)
+    Qwen38TensorView hidden_norm_f32;  // [H] f32
+    Qwen38TensorView norm_f32;         // [H] f32
+    Qwen38Q4View lm_head;              // [vocab, H] (248320 x 5120)
+    Qwen38Q4View selector_hp;          // [R, H] (256 x 5120)
+    const DFlash2LayerDesc *layers;    // [num_layers]
+    Qwen38NativeEngine *shared_verify_eng; // optional: reuse device/queue/lm_head MTLBuffers
+} DFlash2ModelDesc;
+
+typedef struct {
+    void *k_ptr;      // [nkv, capacity, hd] bf16 (mutable unified memory)
+    void *v_ptr;      // [nkv, capacity, hd] bf16 (mutable unified memory)
+    size_t nbytes;
+} DFlash2RingLayerView;
+
+typedef struct {
+    int32_t cand_ids[7 * 64]; // [P * K] remapped token ids
+    float unary[7 * 64];      // [P * K] f32 (after transformUnary)
+    float hp[7 * 256];        // [P * R] f32
+    double gpu_ms;
+} DFlash2DraftFrontOut;
+
+typedef struct DFlash2NativeEngine DFlash2NativeEngine;
+
+DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc);
+void dflash2_native_destroy(DFlash2NativeEngine *eng);
+
+// Observe k accepted tap rows from `tap_bf16` ([L_tap, 5*H] bf16) indexed by
+// `accepted_path[0..k-1]`, project through fc + hidden_norm, compute per-layer
+// K (with k_norm + full NeoX RoPE at fed_start+i) and V, and scatter in-place
+// into circular ring slots `(fed_start + i) % ring_slots` in ONE MTLCommandBuffer.
+int dflash2_native_observe_decode(
+    DFlash2NativeEngine *eng,
+    const void *tap_bf16,
+    int32_t tap_rows_total,
+    const int32_t *accepted_path,
+    int32_t k,
+    int64_t fed_start,
+    int32_t ring_slots,
+    int32_t capacity,
+    const DFlash2RingLayerView *rings
+);
+
+// Run full 5-layer DFlash2 block forward (zero-copy ring SDPA) + final norm +
+// lm_head (subset or full) + top-K + selector_hidden_projection in ONE
+// MTLCommandBuffer. Returns host-readable cand_ids, unary, and hp for
+// selectTreeBestFirstHost.
+int dflash2_native_draft_front(
+    DFlash2NativeEngine *eng,
+    const uint32_t *block_ids, // [block_size] = [anchor, mask x (block_size-1)]
+    int32_t q_off,             // ring.fed
+    int32_t ctx_len,           // ring.fed (compact) or ring_slots (full window)
+    int32_t capacity,
+    int32_t use_subset_vocab,
+    const DFlash2RingLayerView *rings,
+    DFlash2DraftFrontOut *out
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // DMLX_DFLASH2_NATIVE_H

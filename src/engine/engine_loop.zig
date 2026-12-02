@@ -3105,29 +3105,42 @@ pub const EngineLoop = struct {
         self.mtp_depth.?.resetForRequest(prompt_class);
         const depth_ctl = &self.mtp_depth.?;
 
-        // DMLX_DF2_TREE=1 (greedy only): replace the per-round draft chain
-        // with a best-first tree (max 15 nodes, <=4 children per expansion,
-        // depth <= block_size-1) verified in ONE tree pass, then greedy-walk
-        // the tree. The greedy chain is a sub-path of the tree, so emission
-        // is bitwise-identical to chain rounds. DMLX_DF2_TREE_COPIES=1 hangs
-        // an extra ngram copy chain under the anchor (tree nodes win the
-        // 15-node budget). Predraft is not used in tree mode.
-        var tree_mode = greedy and
+        // Unified DFlash2 tree speculation (default ON for both greedy and
+        // exact top-k/top-p sampling; opt-out via DMLX_NO_DF2_TREE=1):
+        // replace the per-round draft chain with a best-first tree verified in
+        // ONE tree pass, then walk the tree using per-node target argmax
+        // (greedy) or exact per-node independent target samples (sampled).
+        // Greedy emission is bitwise-identical to plain decode; sampled
+        // emission follows the exact target distribution p with zero bias.
+        const tree_sampled_ok = !greedy and
+            mtp.verifyTreeSample != null and
+            req.sampler.temperature > 0.0 and
+            req.sampler.top_k > 0 and req.sampler.top_k <= 64 and
+            req.sampler.repetition_penalty == 1.0;
+        var tree_mode = (greedy or tree_sampled_ok) and
             mtp.draftTree != null and mtp.verifyTree != null and mtp.commitTree != null and
             mtp.rollbackTree != null and mtp.verifyTreeArgmax != null and mtp.verifyTreeHidden != null and
-            std.c.getenv("DMLX_DF2_TREE") != null;
+            std.c.getenv("DMLX_NO_DF2_TREE") == null;
         const tree_copies = std.c.getenv("DMLX_DF2_TREE_COPIES") != null;
+        // On M1-M4 GPUs (without M5 NAX), M=8 (anchor + 7 tree nodes) sits on
+        // the memory-bandwidth knee (~90ms verify+accept); M=12..16 crosses
+        // into ALU-bound territory (~155-260ms) for only ~10% more E[t].
+        // Default to 7 nodes (M=8) unless overridden via DMLX_DF2_TREE_NODES.
         const tree_nodes_override: ?usize = blk: {
             const s = std.c.getenv("DMLX_DF2_TREE_NODES") orelse break :blk null;
             break :blk std.fmt.parseInt(usize, std.mem.span(s), 10) catch null;
         };
-        var tree_cap_selector = TreeCapSelector{};
-        var df2_tree_max_nodes: usize = tree_nodes_override orelse tree_cap_selector.pick();
+        const df2_tree_max_nodes: usize = tree_nodes_override orelse 7;
         const df2_tree_children: usize = blk: {
             const s = std.c.getenv("DMLX_DF2_TREE_CHILDREN") orelse break :blk 4;
             break :blk std.fmt.parseInt(usize, std.mem.span(s), 10) catch 4;
         };
         const df2_tree_max_depth: usize = 7; // block_size - 1
+        // Fixed per-request seed for keyed Gumbel-Max tree sampling: every
+        // emitted position has a strictly unique anchor_pos+d key, so each
+        // draw is independent and mathematically exact while sharing Gumbel
+        // noise between draftTreeSampled and verifyTreeSample.
+        const tree_sample_seed: u64 = req.sampler.prng.random().int(u64);
         var tree_rounds: usize = 0;
         var tree_nodes: usize = 0;
         var tree_path_tokens: usize = 0;
@@ -3139,7 +3152,7 @@ pub const EngineLoop = struct {
         // equality is the speculative rule for a point-mass proposal; the
         // rejection token is a plain target sample, no (p-q)+ adjustment).
         // Trust is adaptive: a position-0 miss parks copies for a cooldown.
-        const copies_on = !tree_mode and std.c.getenv("DMLX_MTP_COPIES") != null;
+        const copies_on = !tree_mode and std.c.getenv("DMLX_NO_MTP_COPIES") == null;
         const copy_min_len: usize = blk: {
             const s = std.c.getenv("DMLX_MTP_COPIES_MINLEN") orelse break :blk 3;
             break :blk std.fmt.parseInt(usize, std.mem.span(s), 10) catch 3;
@@ -3174,7 +3187,7 @@ pub const EngineLoop = struct {
         var spec_tokens0: usize = 0;
         const loss_min_rounds: usize = 16;
         const loss_ratio: f64 = 1.15;
-        const slow_spec_ms: f64 = 20.0;
+        const slow_spec_ms: f64 = 80.0;
 
         // `DMLX_MTP_TOPK=1`: measure how often the target's own token sits in
         // the drafter's top-k at each depth. top1 reproduces p_i; the top1 ->
@@ -3252,27 +3265,21 @@ pub const EngineLoop = struct {
                 break;
             }
 
-            // ---- DFlash2 tree verify round (DMLX_DF2_TREE=1) ----
+            // ---- DFlash2 tree verify round ----
             if (tree_mode) tree_blk: {
                 const anchor = t_next.token;
-                const tree_round_start_generated = total_generated;
-                var tree_round_completed = false;
-                defer if (tree_round_completed and tree_nodes_override == null) {
-                    const emitted = total_generated - tree_round_start_generated;
-                    const round_ms = @as(f64, @floatFromInt(prof_now() - round_t0)) / 1e6;
-                    for (tree_cap_selector.caps, 0..) |cap, idx| {
-                        if (cap == df2_tree_max_nodes) {
-                            tree_cap_selector.observe(idx, round_ms, emitted);
-                            break;
-                        }
+                var dt = if (!greedy and mtp.draftTreeSampled != null)
+                    mtp.draftTreeSampled.?(self.model.ptr, anchor, df2_tree_max_nodes, df2_tree_children, req.sampler.temperature, tree_sample_seed) catch |err| {
+                        std.log.warn("EngineLoop: DF2 sampled tree draft failed ({}); falling back to chain rounds", .{err});
+                        tree_mode = false;
+                        break :tree_blk;
                     }
-                    df2_tree_max_nodes = tree_cap_selector.pick();
-                };
-                var dt = mtp.draftTree.?(self.model.ptr, anchor, df2_tree_max_nodes, df2_tree_children) catch |err| {
-                    std.log.warn("EngineLoop: DF2 tree draft failed ({}); falling back to chain rounds", .{err});
-                    tree_mode = false;
-                    break :tree_blk;
-                };
+                else
+                    mtp.draftTree.?(self.model.ptr, anchor, df2_tree_max_nodes, df2_tree_children) catch |err| {
+                        std.log.warn("EngineLoop: DF2 tree draft failed ({}); falling back to chain rounds", .{err});
+                        tree_mode = false;
+                        break :tree_blk;
+                    };
                 defer dt.deinit();
                 var ttoks = std.ArrayList(u32).empty;
                 defer ttoks.deinit(allocator);
@@ -3312,11 +3319,25 @@ pub const EngineLoop = struct {
                 prof_lap(prof_now, &prof_last, &prof_verify_ns);
                 // The tree handle is freed by commitTree/rollbackTree below —
                 // there is NO freeVerify on this path.
-                const am = mtp.verifyTreeArgmax.?(self.model.ptr, vh) catch {
-                    mtp.rollbackTree.?(self.model.ptr, vh);
-                    tree_mode = false;
-                    break :tree_blk;
-                };
+                const am = if (greedy)
+                    mtp.verifyTreeArgmax.?(self.model.ptr, vh) catch {
+                        mtp.rollbackTree.?(self.model.ptr, vh);
+                        tree_mode = false;
+                        break :tree_blk;
+                    }
+                else
+                    mtp.verifyTreeSample.?(
+                        self.model.ptr,
+                        vh,
+                        req.sampler.temperature,
+                        req.sampler.top_p,
+                        req.sampler.top_k,
+                        tree_sample_seed,
+                    ) catch {
+                        mtp.rollbackTree.?(self.model.ptr, vh);
+                        tree_mode = false;
+                        break :tree_blk;
+                    };
                 defer am.deinit();
                 const ams_opt: ?[]const i32 = blk: {
                     am.eval() catch break :blk null;
@@ -3366,7 +3387,6 @@ pub const EngineLoop = struct {
                 defer if (hidden_next) |hn| hn.deinit();
                 prof_lap(prof_now, &prof_last, &prof_accept_ns);
                 mtp.commitTree.?(self.model.ptr, vh, path.items);
-                tree_round_completed = true;
                 prof_lap(prof_now, &prof_last, &prof_commit_ns);
 
                 tree_rounds += 1;
@@ -3416,7 +3436,7 @@ pub const EngineLoop = struct {
             if (copies_on and self.mtp_copy_trusted and !topk_probe and n_round >= copy_min_len) {
                 if (copy_cooldown > 0) {
                     copy_cooldown -= 1;
-                } else if (std.c.getenv("DMLX_MTP_COPIES_BANDS") != null) {
+                } else if (std.c.getenv("DMLX_NO_MTP_COPIES_BANDS") == null) {
                     // TensorFold lookup.zig band model: rank candidates by
                     // continuation evidence (band tier, then suffix size) and
                     // let a long exact match verify deeper than the depth
@@ -3464,7 +3484,7 @@ pub const EngineLoop = struct {
                 }
             }
             const round_selected = accept_gpu.roundPathSelected(
-                std.c.getenv("DMLX_ACCEPT_ROUND_GPU") != null,
+                true,
                 std.c.getenv("DMLX_NO_ACCEPT_ROUND_GPU") != null,
                 copy_round,
             );

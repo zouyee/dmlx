@@ -56,6 +56,14 @@ pub const ChatCompletionRequest = struct {
     stream_options: ?StreamOptions = null,
     /// OpenAI reasoning_effort; Inkling maps it through its template effort_map.
     reasoning_effort: ?[]const u8 = null,
+    /// HF/vLLM-style template kwargs. Only `enable_thinking` is honored
+    /// (Qwen ChatML): false renders the empty think block, true the
+    /// thinking generation prompt; absent keeps the server default.
+    chat_template_kwargs: ?ChatTemplateKwargs = null,
+
+    pub const ChatTemplateKwargs = struct {
+        enable_thinking: ?bool = null,
+    };
 
     pub const StreamOptions = struct {
         include_usage: ?bool = null,
@@ -352,7 +360,7 @@ pub fn preparePrompt(
     }
 
     if (images.items.len == 0) {
-        const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, null, req.reasoning_effort);
+        const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, null, req.reasoning_effort, emptyThinkOverride(req));
         return .{ .tokens = tokens, .vision = null };
     }
 
@@ -368,7 +376,7 @@ pub fn preparePrompt(
     const inserts = try buildVisionInserts(allocator, req.messages.len, img_counts, proc.data.blocks, vops.block_format);
     defer freeVisionInserts(allocator, inserts);
 
-    const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, inserts, req.reasoning_effort);
+    const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, inserts, req.reasoning_effort, emptyThinkOverride(req));
     errdefer allocator.free(tokens);
     try vision_prompt.validatePadCount(tokens, vops.image_token_id, proc.n_pads);
     return .{ .tokens = tokens, .vision = proc.data };
@@ -462,7 +470,7 @@ pub fn countPromptTokens(
     }
 
     if (images.items.len == 0) {
-        const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, null, req.reasoning_effort);
+        const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, null, req.reasoning_effort, emptyThinkOverride(req));
         defer allocator.free(tokens);
         return tokens.len;
     }
@@ -500,7 +508,7 @@ pub fn countPromptTokens(
         n_inserts += 1;
     }
 
-    const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, inserts, req.reasoning_effort);
+    const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, inserts, req.reasoning_effort, emptyThinkOverride(req));
     defer allocator.free(tokens);
     return tokens.len;
 }
@@ -521,6 +529,7 @@ fn tokenizeMessages(
     extra_system: ?[]const u8,
     vision: ?[]const []const u8,
     reasoning_effort: ?[]const u8,
+    empty_think_override: ?bool,
 ) ![]u32 {
     const family = toolFamily(state, state.model_name);
     var messages = std.ArrayList(root.tokenizer.ChatMessage).empty;
@@ -629,7 +638,7 @@ fn tokenizeMessages(
             .tool_calls = call_blocks,
         });
     }
-    const prompt_text = try state.chat_template.applyWithEffort(messages.items, true, reasoning_effort);
+    const prompt_text = try state.chat_template.applyWithOptions(messages.items, true, reasoning_effort, empty_think_override);
     defer allocator.free(prompt_text);
     return tokenizeWithPrefixReuse(allocator, state, prompt_text);
 }
@@ -655,6 +664,18 @@ fn inklingToolName(req_messages: []const ChatCompletionRequest.Message, tool_cal
 
 /// Tool-call family for a request: the loaded template decides for
 /// Inkling (its markup is model-specific), else the model name.
+/// Per-request empty-think override from `chat_template_kwargs.enable_thinking`.
+pub fn emptyThinkOverride(req: ChatCompletionRequest) ?bool {
+    const k = req.chat_template_kwargs orelse return null;
+    const e = k.enable_thinking orelse return null;
+    return !e;
+}
+
+/// Effective empty-think for this request (override, else server default).
+pub fn emptyThinkFor(state: *const ServerState, req: ChatCompletionRequest) bool {
+    return emptyThinkOverride(req) orelse state.chat_template.empty_think;
+}
+
 pub fn toolFamily(state: *const ServerState, model: []const u8) tool_calling_mod.ModelFamily {
     if (state.chat_template.template_type == .inkling) return .inkling;
     return tool_calling_mod.detectFamily(model);
@@ -986,7 +1007,7 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
         content_text = inkling.content.items;
         reasoning = inkling.splitter.reasoning.items;
         tool_text = inkling.splitter.tool.items;
-    } else if (!state.chat_template.empty_think and family == .qwen) {
+    } else if (!emptyThinkFor(state, req) and family == .qwen) {
         if (std.mem.indexOf(u8, final_text, "</think>")) |p| {
             reasoning = final_text[0..p];
             var rest = final_text[p + "</think>".len ..];

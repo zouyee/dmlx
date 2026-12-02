@@ -32,6 +32,8 @@ const qwen38_attn = @import("qwen38_attn.zig");
 const qwen38_dflash2 = @import("qwen38_dflash2.zig");
 const qwen38_mrope = @import("qwen38_mrope.zig");
 const verify_qmm = @import("verify_qmm.zig");
+const qwen38_native = @import("../metal_infer/qwen38_verify.zig");
+const ane_ffn_mod = @import("../metal_infer/ane_ffn.zig");
 const closure_mod = @import("mlx").closure;
 const compile_mod = @import("mlx").compile;
 
@@ -708,6 +710,10 @@ fn fuseGateUp(ctx: EagerContext, gate: glm53_attn.QuantLinear, up: glm53_attn.Qu
     // with identical bytes, which calibrates whether fusing the GDN input
     // projections (which would remove 144 calls) is worth doing.
     if (std.c.getenv("DMLX_QWEN38_NO_FUSE_GATEUP") != null) return null;
+    // When native single-CB tree-verify is enabled, skip the 5.7 GB duplicate
+    // gate|up concat buffer so MLX + native NoCopy buffers stay well under
+    // Apple Silicon's GPU wired working-set limit!
+    if (std.c.getenv("DMLX_NO_QWEN38_NATIVE") == null) return null;
     if (gate.w.dtype() != up.w.dtype()) return null;
     if (gate.scales.dtype() != up.scales.dtype() or gate.biases.dtype() != up.biases.dtype()) return null;
     if (!std.mem.eql(i32, gate.w.shape(), up.w.shape())) return null;
@@ -1216,7 +1222,9 @@ pub fn applyMlpSwigluFused(allocator: std.mem.Allocator, mc: Closure, lp: *const
 // non-bf16 inputs fall back to the eager chain.
 
 const add_rms_kernel_body =
-    \\    const uint t = thread_position_in_grid.x;
+    \\    const uint t = thread_position_in_threadgroup.x;
+    \\    const uint rbase = threadgroup_position_in_grid.y * {[n]};
+    \\    h += rbase; branch += rbase; h_out += rbase; normed += rbase;
     \\    float vals[{[npt]}];
     \\    float local = 0.0f;
     \\    for (int i = 0; i < {[npt]}; ++i) {{
@@ -1380,9 +1388,15 @@ pub fn addRmsNormFused(ctx: EagerContext, h: Array, branch: Array, w_f32: Array,
     const hs = h.shape();
     const ws = w_f32.shape();
     if (ws.len != 1) return null;
-    var n: i64 = 1;
-    for (hs) |s| n *= s;
-    if (n != ws[0]) return null; // decode only: exactly one hidden row
+    var total: i64 = 1;
+    for (hs) |s| total *= s;
+    const n: i64 = ws[0];
+    if (n <= 0 or hs.len == 0 or hs[hs.len - 1] != n) return null;
+    const rows: i64 = @divTrunc(total, n);
+    // Decode (1 row) and verify/tree shapes (<= 32 rows). Each row runs the
+    // identical single-threadgroup reduction, so per-row numerics match the
+    // decode path bit-for-bit. Prefill keeps the eager chain.
+    if (rows < 1 or rows > 32) return null;
 
     const key = AddRmsKey{ .n = @intCast(n), .eps_bits = @bitCast(eps) };
     const kernel = getAddRmsKernel(ctx.allocator, key) orelse return null;
@@ -1391,7 +1405,7 @@ pub fn addRmsNormFused(ctx: EagerContext, h: Array, branch: Array, w_f32: Array,
 
     const cfg = c.c.mlx_fast_metal_kernel_config_new();
     defer c.c.mlx_fast_metal_kernel_config_free(cfg);
-    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, nt, 1, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, nt, @intCast(rows), 1));
     try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, nt, 1, 1));
     // Output shape mirrors h (row dims preserved).
     var dims_buf: [4]i32 = undefined;
@@ -1508,6 +1522,17 @@ pub const Qwen38ServingModel = struct {
     /// Set by the DFlash2 adapter to force a full tapped prefill when its
     /// drafter-context cache cannot cover a snapshot-restored prefix.
     suppress_snapshot_restore: bool = false,
+    /// Native single-MTLCommandBuffer tree-verify engine (zero-copy over
+    /// resident MLX weights). Null when unsupported or DMLX_NO_QWEN38_NATIVE=1.
+    native_verify: ?qwen38_native.NativeVerifyHandle = null,
+    /// True once all 48 GDN + 16 Attn MLX caches have been eval'd after the
+    /// last MLX prefill/reset/snapshot-restore and are quiescent for native Metal.
+    native_caches_synced: bool = false,
+    /// CoreML ANE W8A8 FFN engine for heterogeneous GPU+ANE prefill (64 layers,
+    /// N_a=10240 ANE / N_g=7168 GPU channel split, streaming 2-slot loader).
+    ane_ffn: ?*ane_ffn_mod.AneFfnEngine = null,
+    ane_gdn_qkv: ?*ane_ffn_mod.AneProjEngine = null,
+    ane_out: ?*ane_ffn_mod.AneProjEngine = null,
 
     /// Propagate the MRoPE delta to every full-attention layer (their rope
     /// offset is cache.len() + rope_extra). GDN layers carry no rope.
@@ -1641,7 +1666,336 @@ pub const Qwen38ServingModel = struct {
         {
             self.initCompiledSteps();
         }
+        if (self.layers.len == 64 and std.c.getenv("DMLX_NO_QWEN38_NATIVE") == null) {
+            self.initNativeVerifyEngine();
+        }
         return self;
+    }
+
+    fn initNativeVerifyEngine(self: *Qwen38ServingModel) void {
+        const cfg = self.cfg;
+        if (cfg.num_hidden_layers != 64 or cfg.hidden_size != 5120 or cfg.intermediate_size != 17408 or
+            cfg.num_attention_heads != 24 or cfg.num_key_value_heads != 4 or cfg.head_dim != 256 or
+            cfg.linear_num_value_heads != 48 or cfg.linear_num_key_heads != 16 or
+            cfg.linear_key_head_dim != 128 or cfg.linear_value_head_dim != 128 or
+            cfg.linear_conv_kernel_dim != 4) return;
+        const embed = self.embed_table_bf16 orelse return;
+        const fnorm = self.final_norm_f32 orelse return;
+        const lmh = self.lm_head orelse return;
+        if (lmh.cfg.bits != 4 or lmh.cfg.group_size != 64 or lmh.cfg.mode != .affine) return;
+
+        var owned_f32 = std.ArrayList(Array).empty;
+        errdefer {
+            for (owned_f32.items) |a| a.deinit();
+            owned_f32.deinit(self.allocator);
+        }
+        var layer_descs: [64]qwen38_native.Qwen38LayerDesc = undefined;
+        @memset(std.mem.asBytes(&layer_descs), 0);
+
+        for (self.layers, 0..) |*lp, i| {
+            var ld = &layer_descs[i];
+            ld.ln1_f32 = qwen38_native.ensureF32View(self.ctx, self.allocator, &owned_f32, lp.ln1_f32) catch return;
+            ld.ln2_f32 = qwen38_native.ensureF32View(self.ctx, self.allocator, &owned_f32, lp.ln2_f32) catch return;
+            if (lp.mlp_gate.cfg.bits != 4 or lp.mlp_gate.cfg.group_size != 64) return;
+            ld.mlp_gate = qwen38_native.q4View(lp.mlp_gate.w, lp.mlp_gate.scales, lp.mlp_gate.biases, @intCast(cfg.hidden_size), @intCast(cfg.intermediate_size)) catch return;
+            ld.mlp_up = qwen38_native.q4View(lp.mlp_up.w, lp.mlp_up.scales, lp.mlp_up.biases, @intCast(cfg.hidden_size), @intCast(cfg.intermediate_size)) catch return;
+            ld.mlp_down = qwen38_native.q4View(lp.mlp_down.w, lp.mlp_down.scales, lp.mlp_down.biases, @intCast(cfg.intermediate_size), @intCast(cfg.hidden_size)) catch return;
+
+            switch (lp.module) {
+                .gdn => |*g| {
+                    ld.is_attn = 0;
+                    const qkv_s = g.qkv_scales orelse return;
+                    const qkv_b = g.qkv_biases orelse return;
+                    const z_s = g.z_scales orelse return;
+                    const z_b = g.z_biases orelse return;
+                    const a_s = g.a_scales orelse return;
+                    const a_b = g.a_biases orelse return;
+                    const b_s = g.b_scales orelse return;
+                    const b_b = g.b_biases orelse return;
+                    const o_s = g.o_scales orelse return;
+                    const o_b = g.o_biases orelse return;
+                    if (g.qkv_quant.bits != 4 or g.qkv_quant.group_size != 64) return;
+                    ld.gdn_qkv = qwen38_native.q4View(g.in_proj_qkv, qkv_s, qkv_b, 5120, 10240) catch return;
+                    ld.gdn_z = qwen38_native.q4View(g.in_proj_z, z_s, z_b, 5120, 6144) catch return;
+                    ld.gdn_a = qwen38_native.q4View(g.in_proj_a, a_s, a_b, 5120, 48) catch return;
+                    ld.gdn_b = qwen38_native.q4View(g.in_proj_b, b_s, b_b, 5120, 48) catch return;
+                    ld.gdn_out = qwen38_native.q4View(g.out_proj, o_s, o_b, 6144, 5120) catch return;
+                    const cw = g.conv1d_t_f32 orelse g.conv1d_t;
+                    ld.gdn_conv_w_f32 = qwen38_native.ensureF32View(self.ctx, self.allocator, &owned_f32, cw) catch return;
+                    ld.gdn_q_norm_w = qwen38_native.ensureF32View(self.ctx, self.allocator, &owned_f32, g.q_norm_w) catch return;
+                    ld.gdn_k_norm_w = qwen38_native.ensureF32View(self.ctx, self.allocator, &owned_f32, g.k_norm_w) catch return;
+                    ld.gdn_dt_bias = qwen38_native.ensureF32View(self.ctx, self.allocator, &owned_f32, g.dt_bias) catch return;
+                    ld.gdn_e_a_log = if (g.e_a_log) |eal|
+                        (qwen38_native.ensureF32View(self.ctx, self.allocator, &owned_f32, eal) catch return)
+                    else
+                        (qwen38_native.ensureExpF32View(self.ctx, self.allocator, &owned_f32, g.A_log) catch return);
+                    ld.gdn_norm_w = qwen38_native.ensureF32View(self.ctx, self.allocator, &owned_f32, g.norm_w) catch return;
+                },
+                .attn => |*a| {
+                    ld.is_attn = 1;
+                    const q_s = a.q_scales orelse return;
+                    const q_b = a.q_biases orelse return;
+                    const k_s = a.k_scales orelse return;
+                    const k_b = a.k_biases orelse return;
+                    const v_s = a.v_scales orelse return;
+                    const v_b = a.v_biases orelse return;
+                    const o_s = a.o_scales orelse return;
+                    const o_b = a.o_biases orelse return;
+                    if (a.q_quant.bits != 4 or a.q_quant.group_size != 64) return;
+                    ld.attn_q = qwen38_native.q4View(a.q_proj, q_s, q_b, 5120, 12288) catch return;
+                    ld.attn_k = qwen38_native.q4View(a.k_proj, k_s, k_b, 5120, 1024) catch return;
+                    ld.attn_v = qwen38_native.q4View(a.v_proj, v_s, v_b, 5120, 1024) catch return;
+                    ld.attn_o = qwen38_native.q4View(a.o_proj, o_s, o_b, 6144, 5120) catch return;
+                    ld.attn_q_norm = qwen38_native.ensureF32View(self.ctx, self.allocator, &owned_f32, a.q_norm) catch return;
+                    ld.attn_k_norm = qwen38_native.ensureF32View(self.ctx, self.allocator, &owned_f32, a.k_norm) catch return;
+                },
+            }
+        }
+
+        const desc = qwen38_native.Qwen38ModelDesc{
+            .num_layers = 64,
+            .hidden_size = @intCast(cfg.hidden_size),
+            .intermediate_size = @intCast(cfg.intermediate_size),
+            .vocab_size = @intCast(cfg.vocab_size),
+            .attn_heads = @intCast(cfg.num_attention_heads),
+            .attn_kv_heads = @intCast(cfg.num_key_value_heads),
+            .attn_head_dim = @intCast(cfg.head_dim),
+            .attn_rotary_dims = @intCast(cfg.rotaryDims()),
+            .rope_theta = cfg.rope_theta,
+            .rms_norm_eps = cfg.rms_norm_eps,
+            .gdn_hv = @intCast(cfg.linear_num_value_heads),
+            .gdn_hk = @intCast(cfg.linear_num_key_heads),
+            .gdn_d = @intCast(cfg.linear_key_head_dim),
+            .gdn_conv_k = @intCast(cfg.linear_conv_kernel_dim),
+            .tap_layers = .{ 5, 19, 33, 47, 61 },
+            .embed_bf16 = qwen38_native.tensorView(embed) catch return,
+            .final_norm_f32 = qwen38_native.tensorView(fnorm) catch return,
+            .lm_head = qwen38_native.q4View(lmh.w, lmh.scales, lmh.biases, @intCast(cfg.hidden_size), @intCast(cfg.vocab_size)) catch return,
+            .layers = &layer_descs,
+        };
+        if (qwen38_native.qwen38_native_create(&desc)) |eng| {
+            self.native_verify = .{
+                .eng = eng,
+                .owned_f32 = owned_f32,
+                .allocator = self.allocator,
+            };
+            if (!@import("builtin").is_test) {
+                std.log.info("qwen38: native single-CB Metal tree-verify engine ready (0 GB extra RAM)", .{});
+            }
+        } else {
+            for (owned_f32.items) |a| a.deinit();
+            owned_f32.deinit(self.allocator);
+        }
+        self.initAneFfn();
+    }
+
+    fn initAneFfn(self: *Qwen38ServingModel) void {
+        if (@import("builtin").is_test) return;
+        // Opt-in only: streaming 192 CoreML .mlmodelc models through `aned` on top of
+        // MLX's 75% GPU wired_limit can exhaust 48 GB unified RAM and trigger a macOS
+        // watchdog reset. Enable explicitly via DMLX_ANE_FFN=1 only with reduced wired_limit.
+        if (std.c.getenv("DMLX_ANE_FFN") == null) return;
+        const cfg = self.cfg;
+        if (self.layers.len != 64 or cfg.hidden_size != 5120 or cfg.intermediate_size != 17408) return;
+        var descs: [64]ane_ffn_mod.AneFfnLayerDesc = undefined;
+        for (self.layers, 0..) |*lp, i| {
+            descs[i] = .{
+                .gate = qwen38_native.q4View(lp.mlp_gate.w, lp.mlp_gate.scales, lp.mlp_gate.biases, 5120, 17408) catch return,
+                .up = qwen38_native.q4View(lp.mlp_up.w, lp.mlp_up.scales, lp.mlp_up.biases, 5120, 17408) catch return,
+                .down = qwen38_native.q4View(lp.mlp_down.w, lp.mlp_down.scales, lp.mlp_down.biases, 17408, 5120) catch return,
+            };
+        }
+        if (ane_ffn_mod.ane_ffn_create(64, &descs)) |eng| {
+            self.ane_ffn = eng;
+            std.log.info("qwen38: ANE W8A8 FFN heterogeneous prefill ready (N_a=11776 ANE / N_g=5632 GPU)", .{});
+        }
+        // Track 2B: CoreML ANE W8A8 QKV/Q projection ([10240, 5120]) for ALL 64 layers
+        // (48 GDN in_proj_qkv + 16 Attn q_proj[0..10240]).
+        if (std.c.getenv("DMLX_NO_ANE_QKV") == null) {
+            var qkv_views: [64]qwen38_native.Qwen38Q4View = undefined;
+            var ok = true;
+            for (self.layers, 0..) |*lp, li| {
+                switch (lp.module) {
+                    .gdn => |*g| {
+                        if (g.qkv_scales == null or g.qkv_biases == null) {
+                            ok = false;
+                            break;
+                        }
+                        qkv_views[li] = qwen38_native.q4View(g.in_proj_qkv, g.qkv_scales.?, g.qkv_biases.?, 5120, 10240) catch {
+                            ok = false;
+                            break;
+                        };
+                    },
+                    .attn => |*a| {
+                        if (a.q_scales == null or a.q_biases == null) {
+                            ok = false;
+                            break;
+                        }
+                        qkv_views[li] = qwen38_native.q4View(a.q_proj, a.q_scales.?, a.q_biases.?, 5120, 12288) catch {
+                            ok = false;
+                            break;
+                        };
+                    },
+                }
+            }
+            if (ok) {
+                if (ane_ffn_mod.ane_proj_create(64, &qkv_views)) |peng| {
+                    self.ane_gdn_qkv = peng;
+                    for (self.layers, 0..) |*lp, li| {
+                        switch (lp.module) {
+                            .gdn => |*g| {
+                                g.ane_qkv = peng;
+                                g.ane_qkv_layer = @intCast(li);
+                            },
+                            .attn => |*a| {
+                                a.ane_q = peng;
+                                a.ane_q_layer = @intCast(li);
+                            },
+                        }
+                    }
+                    std.log.info("qwen38: ANE W8A8 QKV/Q heterogeneous prefill ready (64 layers)", .{});
+                }
+            }
+        }
+        // Track 2C: CoreML ANE W8A8 out_proj/o_proj ([3584, 6144] ANE / [1536, 6144] GPU) for ALL 64 layers.
+        if (std.c.getenv("DMLX_NO_ANE_OUT") == null) {
+            var out_views: [64]qwen38_native.Qwen38Q4View = undefined;
+            var ok = true;
+            for (self.layers, 0..) |*lp, li| {
+                switch (lp.module) {
+                    .gdn => |*g| {
+                        if (g.o_scales == null or g.o_biases == null) {
+                            ok = false;
+                            break;
+                        }
+                        out_views[li] = qwen38_native.q4View(g.out_proj, g.o_scales.?, g.o_biases.?, 6144, 5120) catch {
+                            ok = false;
+                            break;
+                        };
+                    },
+                    .attn => |*a| {
+                        if (a.o_scales == null or a.o_biases == null) {
+                            ok = false;
+                            break;
+                        }
+                        out_views[li] = qwen38_native.q4View(a.o_proj, a.o_scales.?, a.o_biases.?, 6144, 5120) catch {
+                            ok = false;
+                            break;
+                        };
+                    },
+                }
+            }
+            if (ok) {
+                if (ane_ffn_mod.ane_out_create(64, &out_views)) |oeng| {
+                    self.ane_out = oeng;
+                    for (self.layers, 0..) |*lp, li| {
+                        switch (lp.module) {
+                            .gdn => |*g| {
+                                g.ane_out = oeng;
+                                g.ane_out_layer = @intCast(li);
+                            },
+                            .attn => |*a| {
+                                a.ane_o = oeng;
+                                a.ane_o_layer = @intCast(li);
+                            },
+                        }
+                    }
+                    std.log.info("qwen38: ANE W8A8 out_proj/o_proj heterogeneous prefill ready (64 layers, N_a=3584/N_g=1536)", .{});
+                }
+            }
+        }
+    }
+
+    fn mlpForwardAneSplit(
+        self: *Qwen38ServingModel,
+        layer_idx: usize,
+        lp: *const LayerPersistent,
+        normed2: Array,
+    ) !Array {
+        const ctx = self.ctx;
+        const allocator = self.allocator;
+        const L: i32 = normed2.shape()[1];
+        const n_chunks: i32 = @divTrunc(L, ane_ffn_mod.ANE_FFN_CHUNK);
+        const n_ane: i32 = n_chunks * ane_ffn_mod.ANE_FFN_CHUNK;
+        const rem: i32 = L - n_ane;
+
+        // Materialize contiguous [1, n_ane, 5120] bf16 input for both ANE & GPU
+        const x_slice = if (rem > 0)
+            try ops.slice(ctx, normed2, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, n_ane, 5120 }, &[_]i32{ 1, 1, 1 })
+        else
+            try ops.copy(ctx, normed2);
+        defer x_slice.deinit();
+        const x_ane = try shape_mod.contiguous(ctx, x_slice);
+        defer x_ane.deinit();
+        try x_ane.eval();
+
+        // 1. Build GPU tail branch (N_g = 7168 channels: [10240..17408)) & launch ASYNC!
+        const na = ane_ffn_mod.ANE_FFN_NA;
+        const gw_g = try ops.slice(ctx, lp.mlp_gate.w, &[_]i32{ na, 0 }, &[_]i32{ 17408, 640 }, &[_]i32{ 1, 1 });
+        defer gw_g.deinit();
+        const gs_g = try ops.slice(ctx, lp.mlp_gate.scales, &[_]i32{ na, 0 }, &[_]i32{ 17408, 80 }, &[_]i32{ 1, 1 });
+        defer gs_g.deinit();
+        const gb_g = try ops.slice(ctx, lp.mlp_gate.biases, &[_]i32{ na, 0 }, &[_]i32{ 17408, 80 }, &[_]i32{ 1, 1 });
+        defer gb_g.deinit();
+
+        const uw_g = try ops.slice(ctx, lp.mlp_up.w, &[_]i32{ na, 0 }, &[_]i32{ 17408, 640 }, &[_]i32{ 1, 1 });
+        defer uw_g.deinit();
+        const us_g = try ops.slice(ctx, lp.mlp_up.scales, &[_]i32{ na, 0 }, &[_]i32{ 17408, 80 }, &[_]i32{ 1, 1 });
+        defer us_g.deinit();
+        const ub_g = try ops.slice(ctx, lp.mlp_up.biases, &[_]i32{ na, 0 }, &[_]i32{ 17408, 80 }, &[_]i32{ 1, 1 });
+        defer ub_g.deinit();
+
+        const dw_g = try ops.slice(ctx, lp.mlp_down.w, &[_]i32{ 0, @divExact(na, 8) }, &[_]i32{ 5120, 2176 }, &[_]i32{ 1, 1 });
+        defer dw_g.deinit();
+        const ds_g = try ops.slice(ctx, lp.mlp_down.scales, &[_]i32{ 0, @divExact(na, 64) }, &[_]i32{ 5120, 272 }, &[_]i32{ 1, 1 });
+        defer ds_g.deinit();
+        const db_g = try ops.slice(ctx, lp.mlp_down.biases, &[_]i32{ 0, @divExact(na, 64) }, &[_]i32{ 5120, 272 }, &[_]i32{ 1, 1 });
+        defer db_g.deinit();
+
+        const g_ql: glm53_attn.QuantLinear = .{ .w = gw_g, .scales = gs_g, .biases = gb_g, .cfg = lp.mlp_gate.cfg };
+        const u_ql: glm53_attn.QuantLinear = .{ .w = uw_g, .scales = us_g, .biases = ub_g, .cfg = lp.mlp_up.cfg };
+        const d_ql: glm53_attn.QuantLinear = .{ .w = dw_g, .scales = ds_g, .biases = db_g, .cfg = lp.mlp_down.cfg };
+
+        const gate_g = try g_ql.apply(ctx, x_ane);
+        defer gate_g.deinit();
+        const up_g = try u_ql.apply(ctx, x_ane);
+        defer up_g.deinit();
+        const silu_g = try activations.silu(ctx, gate_g);
+        defer silu_g.deinit();
+        const mid_g = try ops.multiply(ctx, silu_g, up_g);
+        defer mid_g.deinit();
+        const out_gpu = try d_ql.apply(ctx, mid_g);
+        defer out_gpu.deinit();
+
+        var out_rem: ?Array = null;
+        defer if (out_rem) |r| r.deinit();
+        if (rem > 0) {
+            const x_rem = try ops.slice(ctx, normed2, &[_]i32{ 0, n_ane, 0 }, &[_]i32{ 1, L, 5120 }, &[_]i32{ 1, 1, 1 });
+            defer x_rem.deinit();
+            out_rem = try mlpForwardPersistent(ctx, lp, x_rem);
+            try eval_mod.asyncEval(allocator, &[_]Array{ out_gpu, out_rem.? });
+        } else {
+            try eval_mod.asyncEval(allocator, &[_]Array{out_gpu});
+        }
+
+        // 2. Simultaneously execute N_a = 10240 channels on ANE W8A8!
+        const x_ptr = @as([*]const u16, @ptrCast(@alignCast(c.c.mlx_array_data_uint8(x_ane.inner).?)));
+        const out_ane_buf = try allocator.alloc(u16, @as(usize, @intCast(n_ane)) * 5120);
+        defer allocator.free(out_ane_buf);
+        const rc = ane_ffn_mod.ane_ffn_run_layer_chunks(self.ane_ffn.?, @intCast(layer_idx), n_chunks, x_ptr, out_ane_buf.ptr);
+        if (rc != 0) return error.AneFfnFailed;
+
+        // 3. Combine GPU + ANE results
+        const ane_h = c.c.mlx_array_new_data(@ptrCast(out_ane_buf.ptr), &[_]i32{ 1, n_ane, 5120 }, 3, c.c.MLX_BFLOAT16);
+        const out_ane = Array.fromHandle(ane_h);
+        defer out_ane.deinit();
+        try out_gpu.eval();
+        const sum_ane = try ops.add(ctx, out_gpu, out_ane);
+        if (rem > 0) {
+            defer sum_ane.deinit();
+            return shape_mod.concatenateAxis(ctx, &[_]Array{ sum_ane, out_rem.? }, 1);
+        }
+        return sum_ane;
     }
 
     /// Build and warm the compiled GDN/MLP decode closures. Best-effort: a
@@ -1872,6 +2226,20 @@ pub const Qwen38ServingModel = struct {
     }
 
     pub fn deinit(self: *Qwen38ServingModel) void {
+        if (self.ane_out) |ao| {
+            ane_ffn_mod.ane_proj_destroy(ao);
+            self.ane_out = null;
+        }
+        if (self.ane_gdn_qkv) |ap| {
+            ane_ffn_mod.ane_proj_destroy(ap);
+            self.ane_gdn_qkv = null;
+        }
+        if (self.ane_ffn) |ae| {
+            ane_ffn_mod.ane_ffn_destroy(ae);
+            self.ane_ffn = null;
+        }
+        if (self.native_verify) |*nv| nv.deinit();
+        self.native_verify = null;
         self.deinitPrefixSnapshots();
         for (self.caches) |*lc| lc.deinit();
         self.allocator.free(self.caches);
@@ -1897,6 +2265,7 @@ pub const Qwen38ServingModel = struct {
         for (self.caches) |*lc| lc.deinit();
         self.allocator.free(self.caches);
         self.caches = new_caches;
+        self.native_caches_synced = false;
         // Fresh request: the rope delta from any previous vision prefill
         // dies with the caches.
         self.setRopeDelta(0);
@@ -2574,6 +2943,7 @@ pub const Qwen38ServingModel = struct {
         for (self.caches) |*lc| lc.deinit();
         self.allocator.free(self.caches);
         self.caches = fresh;
+        self.native_caches_synced = false;
         self.setRopeDelta(snap.rope_delta);
     }
 
@@ -3250,6 +3620,7 @@ pub const Qwen38ServingModel = struct {
         const cfg = self.cfg;
         const ctx = self.ctx;
         const hidden: i32 = @intCast(cfg.hidden_size);
+        self.native_caches_synced = false;
 
         // The vision entry point runs its own allow-list; the plain entry
         // points keep rejecting every vision-range token.
@@ -3363,6 +3734,18 @@ pub const Qwen38ServingModel = struct {
         const lp_on = layer_prof_on.? and ids.len > 1;
         var lp_t = layerProfNow();
 
+        const use_ane_ffn = self.ane_ffn != null and ids.len >= @as(usize, @intCast(ane_ffn_mod.ANE_FFN_CHUNK));
+        if (use_ane_ffn) ane_ffn_mod.ane_ffn_begin_prefill(self.ane_ffn.?);
+        defer if (use_ane_ffn) ane_ffn_mod.ane_ffn_end_prefill(self.ane_ffn.?);
+
+        const use_ane_qkv = self.ane_gdn_qkv != null and ids.len >= @as(usize, @intCast(ane_ffn_mod.ANE_FFN_CHUNK));
+        if (use_ane_qkv) ane_ffn_mod.ane_proj_begin_prefill(self.ane_gdn_qkv.?);
+        defer if (use_ane_qkv) ane_ffn_mod.ane_proj_end_prefill(self.ane_gdn_qkv.?);
+
+        const use_ane_out = self.ane_out != null and ids.len >= @as(usize, @intCast(ane_ffn_mod.ANE_FFN_CHUNK));
+        if (use_ane_out) ane_ffn_mod.ane_proj_begin_prefill(self.ane_out.?);
+        defer if (use_ane_out) ane_ffn_mod.ane_proj_end_prefill(self.ane_out.?);
+
         for (self.layers, 0..) |*lp, layer| {
             // Attention sub-block (mirrors Qwen38Model.forward).
             // Prefill sync cadence: sync every 8th GDN layer (and on the
@@ -3421,6 +3804,13 @@ pub const Qwen38ServingModel = struct {
             const normed2 = r1.normed;
             defer normed2.deinit();
             const mlp_out = blk: {
+                if (use_ane_ffn and normed2.shape()[1] >= ane_ffn_mod.ANE_FFN_CHUNK) {
+                    if (self.mlpForwardAneSplit(layer, lp, normed2)) |mo| {
+                        break :blk mo;
+                    } else |err| {
+                        std.log.warn("qwen38: ANE FFN layer {d} failed ({}); falling back to GPU", .{ layer, err });
+                    }
+                }
                 if (self.mlp_swiglu_fused_compiled) |mc| {
                     if (lp.mlp_gate_up != null) {
                         if (applyMlpSwigluFused(allocator, mc, lp, normed2)) |mo| {
@@ -3788,6 +4178,31 @@ pub const Qwen38TreeVerifyOut = struct {
     tree: qwen38_dflash2.DraftTree,
     /// DFlash2 tap rows [1, 1+N, 5*hidden] bf16 when a HiddenTap was passed.
     tap_hidden: ?Array = null,
+    /// True when produced by `Qwen38NativeEngine` (commitVerifyTree uses
+    /// `qwen38_native_commit_tree` instead of MLX commit).
+    native_used: bool = false,
+    /// Precomputed greedy argmax[0..1+N] from the same native MTLCommandBuffer.
+    native_argmax: ?[8]i32 = null,
+    /// Raw host pointer to native [1, L, V] bf16 logits (valid until next verify).
+    /// Avoids copying 3.97 MB into an MLX Array on greedy rounds where logits are never read!
+    native_logits_ptr: ?*anyopaque = null,
+    native_vocab: i32 = 0,
+
+    pub fn ensureLogits(self: *Qwen38TreeVerifyOut) Array {
+        if (self.native_logits_ptr) |ptr| {
+            const l_i32: i32 = @intCast(self.tree.tokens.len + 1);
+            const arr = Array.fromHandle(c.c.mlx_array_new_data(
+                ptr,
+                &[_]i32{ 1, l_i32, self.native_vocab },
+                3,
+                c.c.MLX_BFLOAT16,
+            ));
+            self.logits.deinit();
+            self.logits = arr;
+            self.native_logits_ptr = null;
+        }
+        return self.logits;
+    }
 
     pub fn deinit(self: *Qwen38TreeVerifyOut, allocator: std.mem.Allocator) void {
         self.logits.deinit();
@@ -3842,6 +4257,138 @@ pub fn forwardVerifyTree(self: *Qwen38ServingModel, tree: qwen38_dflash2.DraftTr
     @memcpy(ids[1..], tree.tokens);
     try rejectVisionTokens(ids);
 
+    // Native single-MTLCommandBuffer tree-verify path (Track 1 M1).
+    const oracle_mode = std.c.getenv("DMLX_QWEN38_NATIVE_ORACLE") != null;
+    var oracle_native_argmax: [8]i32 = .{0} ** 8;
+    var oracle_native_gpu_ms: f64 = 0.0;
+    var oracle_native_ran = false;
+    var oracle_logits_sample: [64]f32 = .{0} ** 64;
+    var oracle_hidden_sample: [64]f32 = .{0} ** 64;
+    if (self.native_verify) |*nv| {
+        if (L <= 8 and self.rope_delta == 0 and std.c.getenv("DMLX_NO_QWEN38_NATIVE") == null) {
+            try ensureNativeCachesReady(self, @intCast(L));
+            var gdn_states: [48]qwen38_native.Qwen38GdnStateView = undefined;
+            var attn_states: [16]qwen38_native.Qwen38AttnStateView = undefined;
+            var g_i: usize = 0;
+            var a_i: usize = 0;
+            var attn_old_buf: [16]i32 = undefined;
+            var attn_layer_buf: [16]usize = undefined;
+            for (self.layers, 0..) |*lp, layer| {
+                switch (lp.module) {
+                    .gdn => {
+                        const gc = &self.caches[layer].gdn;
+                        const cv = try qwen38_native.tensorViewMut(gc.conv_state);
+                        const sv = try qwen38_native.tensorViewMut(gc.ssm_state);
+                        gdn_states[g_i] = .{
+                            .conv_state_ptr = cv.ptr,
+                            .conv_nbytes = cv.nbytes,
+                            .ssm_state_ptr = sv.ptr,
+                            .ssm_nbytes = sv.nbytes,
+                        };
+                        g_i += 1;
+                    },
+                    .attn => {
+                        const ac = &self.caches[layer].attn;
+                        const kv = try qwen38_native.tensorViewMut(ac.keys.?);
+                        const vv = try qwen38_native.tensorViewMut(ac.values.?);
+                        attn_states[a_i] = .{
+                            .k_slab_ptr = kv.ptr,
+                            .v_slab_ptr = vv.ptr,
+                            .slab_nbytes = kv.nbytes,
+                            .old_kv_len = ac.len_,
+                            .kv_cap = ac.keys.?.shape()[2],
+                        };
+                        attn_old_buf[a_i] = ac.len_;
+                        attn_layer_buf[a_i] = layer;
+                        a_i += 1;
+                    },
+                }
+            }
+            const nin = qwen38_native.Qwen38VerifyInputs{
+                .token_ids = ids.ptr,
+                .parents = parents_full.ptr,
+                .positions = positions_full.ptr,
+                .L = @intCast(L),
+                .compute_argmax = 1,
+                .gdn_states = &gdn_states,
+                .attn_states = &attn_states,
+            };
+            var nout: qwen38_native.Qwen38VerifyOutputs = undefined;
+            @memset(std.mem.asBytes(&nout), 0);
+            const rc = qwen38_native.qwen38_native_verify_tree(nv.eng, &nin, &nout);
+            if (rc == 0) {
+                if (oracle_mode) {
+                    oracle_native_ran = true;
+                    oracle_native_argmax = nout.argmax_ids;
+                    oracle_native_gpu_ms = nout.gpu_ms;
+                    const lp_u16: [*]const u16 = @ptrCast(@alignCast(nout.logits_bf16.?));
+                    const hp_u16: [*]const u16 = @ptrCast(@alignCast(nout.hidden_bf16.?));
+                    for (0..64) |k| {
+                        oracle_logits_sample[k] = @bitCast(@as(u32, lp_u16[k]) << 16);
+                        oracle_hidden_sample[k] = @bitCast(@as(u32, hp_u16[k]) << 16);
+                    }
+                    // Fall through to MLX path to compare!
+                } else {
+                    const l_i32: i32 = @intCast(L);
+                    const v_i32: i32 = @intCast(cfg.vocab_size);
+                    const h_i32: i32 = @intCast(cfg.hidden_size);
+                    // Defer copying 3.97 MB logits_bf16 into MLX unless sampled accept calls ensureLogits()!
+                    const dummy_zero: u16 = 0;
+                    const logits_arr = Array.fromHandle(c.c.mlx_array_new_data(
+                        &dummy_zero,
+                        &[_]i32{ 1, 1, 1 },
+                        3,
+                        c.c.MLX_BFLOAT16,
+                    ));
+                    errdefer logits_arr.deinit();
+                    const hidden_arr = Array.fromHandle(c.c.mlx_array_new_data(
+                        nout.hidden_bf16.?,
+                        &[_]i32{ 1, l_i32, h_i32 },
+                        3,
+                        c.c.MLX_BFLOAT16,
+                    ));
+                    errdefer hidden_arr.deinit();
+                    var tap_arr: ?Array = null;
+                    errdefer if (tap_arr) |ta| ta.deinit();
+                    if (tap != null) {
+                        tap_arr = Array.fromHandle(c.c.mlx_array_new_data(
+                            nout.tap_bf16.?,
+                            &[_]i32{ 1, l_i32, 5 * h_i32 },
+                            3,
+                            c.c.MLX_BFLOAT16,
+                        ));
+                    }
+                    // Advance Attn cache lengths to match MLX forwardTree contract
+                    for (attn_layer_buf[0..a_i], attn_old_buf[0..a_i]) |layer, old| {
+                        self.caches[layer].attn.len_ = old + l_i32;
+                    }
+                    const attn_old_slice = try allocator.alloc(i32, a_i);
+                    errdefer allocator.free(attn_old_slice);
+                    @memcpy(attn_old_slice, attn_old_buf[0..a_i]);
+                    const attn_layer_slice = try allocator.alloc(usize, a_i);
+                    errdefer allocator.free(attn_layer_slice);
+                    @memcpy(attn_layer_slice, attn_layer_buf[0..a_i]);
+                    return .{
+                        .logits = logits_arr,
+                        .hidden_pre_norm_all = hidden_arr,
+                        .tap_hidden = tap_arr,
+                        .gdn = &.{},
+                        .gdn_layers = &.{},
+                        .attn_old_lens = attn_old_slice,
+                        .attn_layers = attn_layer_slice,
+                        .tree = tree_owned,
+                        .native_used = true,
+                        .native_argmax = nout.argmax_ids,
+                        .native_logits_ptr = nout.logits_bf16,
+                        .native_vocab = v_i32,
+                    };
+                }
+            } else {
+                std.log.err("qwen38: native verify_tree returned {d}; falling back to MLX", .{rc});
+            }
+        }
+    }
+
     // Same verify-qmm arming contract as forwardVerifyImpl (eager MLP while
     // armed; see there).
     verify_qmm.arm();
@@ -3879,6 +4426,18 @@ pub fn forwardVerifyTree(self: *Qwen38ServingModel, tree: qwen38_dflash2.DraftTr
     var normed1_carry: ?Array = null;
     defer if (normed1_carry) |*nc| nc.deinit();
 
+    // All attention layers share the exact same kv_len, tree topology, and
+    // per-row RoPE cos/sin tables: build both ONCE instead of 16 times.
+    var shared_tree_mask: ?Array = null;
+    var shared_tree_mask_kv_len: i32 = -1;
+    defer if (shared_tree_mask) |m| m.deinit();
+    var shared_rope_tabs: ?qwen38_attn.MropeApply = null;
+    defer if (shared_rope_tabs) |*rt| rt.deinit();
+    // All 48 GDN layers share the exact same conv_idx and Sethi-Ullman DFS
+    // recurrence schedule: build ONCE instead of 48 times per round.
+    var shared_gdn_sched: ?qwen38_gdn.TreeVerifySchedule = null;
+    defer if (shared_gdn_sched) |*gs| gs.deinit();
+
     for (self.layers, 0..) |*lp, layer| {
         const normed1 = if (normed1_carry) |nc| blk: {
             normed1_carry = null;
@@ -3888,7 +4447,12 @@ pub fn forwardVerifyTree(self: *Qwen38ServingModel, tree: qwen38_dflash2.DraftTr
         const attn_out = switch (lp.module) {
             .gdn => |*g| blk: {
                 const cache = &self.caches[layer].gdn;
-                var res = try g.prefillVerifyTree(allocator, normed1, parents_full, cache);
+                const k_i: i32 = @intCast(g.conv_kernel);
+                if (shared_gdn_sched == null or shared_gdn_sched.?.k != k_i) {
+                    if (shared_gdn_sched) |*old_s| old_s.deinit();
+                    shared_gdn_sched = try qwen38_gdn.TreeVerifySchedule.init(allocator, parents_full, k_i);
+                }
+                var res = try g.prefillVerifyTreeWithSchedule(allocator, normed1, parents_full, cache, &shared_gdn_sched.?);
                 errdefer res.deinit();
                 try gdn_results.append(allocator, res);
                 try gdn_layers.append(allocator, layer);
@@ -3896,11 +4460,22 @@ pub fn forwardVerifyTree(self: *Qwen38ServingModel, tree: qwen38_dflash2.DraftTr
             },
             .attn => |*a| blk: {
                 const cache = &self.caches[layer].attn;
-                try attn_old_lens.append(allocator, cache.len());
+                const cur_kv = cache.len();
+                try attn_old_lens.append(allocator, cur_kv);
                 try attn_layers.append(allocator, layer);
-                const mask = try qwen38_attn.buildTreeMask(allocator, parents_full, cache.len());
-                defer mask.deinit();
-                break :blk try a.forwardTree(normed1, cache, .{ .mask = mask, .positions = pos_arr });
+                if (shared_tree_mask == null or shared_tree_mask_kv_len != cur_kv) {
+                    if (shared_tree_mask) |old_m| old_m.deinit();
+                    shared_tree_mask = try qwen38_attn.buildTreeMask(allocator, parents_full, cur_kv);
+                    shared_tree_mask_kv_len = cur_kv;
+                }
+                if (shared_rope_tabs == null) {
+                    shared_rope_tabs = try qwen38_attn.buildRowCosSin(allocator, a.rotary_dims, a.rope_theta, positions_full);
+                }
+                break :blk try a.forwardTree(normed1, cache, .{
+                    .mask = shared_tree_mask.?,
+                    .positions = pos_arr,
+                    .rope_tabs = &shared_rope_tabs.?,
+                });
             },
         };
         defer if (lp.module != .gdn) attn_out.deinit();
@@ -3961,6 +4536,34 @@ pub fn forwardVerifyTree(self: *Qwen38ServingModel, tree: qwen38_dflash2.DraftTr
         errdefer t.deinit();
         tap_hidden = try t.finish(ctx);
     }
+    if (oracle_native_ran) {
+        try logits.eval();
+        try hidden_pre_norm_all.eval();
+        const flat = try ops.reshape(ctx, logits, &[_]i32{ @intCast(L), @intCast(cfg.vocab_size) });
+        defer flat.deinit();
+        const am = try reduce_mod.argmaxAxis(ctx, flat, -1, false);
+        defer am.deinit();
+        try am.eval();
+        const mlx_am_ptr = c.c.mlx_array_data_int32(am.inner).?;
+        var am_match: usize = 0;
+        for (0..L) |r| {
+            if (mlx_am_ptr[r] == oracle_native_argmax[r]) am_match += 1;
+        }
+        const mlx_l_u16: [*]const u16 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(logits.inner).?));
+        const mlx_h_u16: [*]const u16 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(hidden_pre_norm_all.inner).?));
+        var max_dl: f32 = 0;
+        var max_dh: f32 = 0;
+        for (0..64) |k| {
+            const ml: f32 = @bitCast(@as(u32, mlx_l_u16[k]) << 16);
+            const mh: f32 = @bitCast(@as(u32, mlx_h_u16[k]) << 16);
+            max_dl = @max(max_dl, @abs(ml - oracle_logits_sample[k]));
+            max_dh = @max(max_dh, @abs(mh - oracle_hidden_sample[k]));
+        }
+        std.debug.print(
+            "[NATIVE_ORACLE] L={d} gpu_ms={d:.2} argmax={d}/{d} max_dlogits={d:.5} max_dhidden={d:.5} nat_h={d:.4},{d:.4},{d:.4},{d:.4}\n",
+            .{ L, oracle_native_gpu_ms, am_match, L, max_dl, max_dh, oracle_hidden_sample[0], oracle_hidden_sample[1], oracle_hidden_sample[2], oracle_hidden_sample[3] },
+        );
+    }
     return .{
         .logits = logits,
         .hidden_pre_norm_all = hidden_pre_norm_all,
@@ -3984,6 +4587,81 @@ pub fn forwardVerifyTree(self: *Qwen38ServingModel, tree: qwen38_dflash2.DraftTr
 /// path's terminal node — the accepted path is a chain, so the chain
 /// recurrence over its rows IS the per-node replay. Falls back to the
 /// per-row eager replay when the batched pass errors.
+fn ensureNativeCachesReady(self: *Qwen38ServingModel, L: i32) !void {
+    const ctx = self.ctx;
+    if (!self.native_caches_synced) {
+        var to_eval: [128]Array = undefined;
+        var n_eval: usize = 0;
+        for (self.caches) |*lc| {
+            switch (lc.*) {
+                .gdn => |*gc| {
+                    to_eval[n_eval] = gc.conv_state;
+                    n_eval += 1;
+                    to_eval[n_eval] = gc.ssm_state;
+                    n_eval += 1;
+                },
+                .attn => |*ac| {
+                    if (ac.keys) |k| {
+                        to_eval[n_eval] = k;
+                        n_eval += 1;
+                    }
+                    if (ac.values) |v| {
+                        to_eval[n_eval] = v;
+                        n_eval += 1;
+                    }
+                },
+            }
+        }
+        if (n_eval > 0) {
+            try eval_mod.asyncEval(self.allocator, to_eval[0..n_eval]);
+            for (to_eval[0..n_eval]) |a| try a.eval();
+        }
+        // Release temporary MLX prefill activation buffers back to IOGPU so
+        // MLX + native Metal NoCopy buffers stay under recommendedMaxWorkingSetSize!
+        _ = c.c.mlx_clear_cache();
+    }
+    // Ensure all 16 Attn KV slabs have capacity >= old_len + L
+    for (self.caches) |*lc| {
+        switch (lc.*) {
+            .attn => |*ac| {
+                const need = ac.len_ + L;
+                const cur_cap: i32 = if (ac.keys) |k| k.shape()[2] else 0;
+                if (ac.keys == null or ac.values == null or need > cur_cap) {
+                    const aligned_need = @divTrunc(need + 255, 256) * 256;
+                    const new_cap = @max(cur_cap * 2, aligned_need);
+                    const hkv: i32 = @intCast(self.cfg.num_key_value_heads);
+                    const hd: i32 = @intCast(self.cfg.head_dim);
+                    var nk = try creation_mod.zeros(ctx, &[_]i32{ 1, hkv, new_cap, hd }, .bfloat16);
+                    errdefer nk.deinit();
+                    var nv = try creation_mod.zeros(ctx, &[_]i32{ 1, hkv, new_cap, hd }, .bfloat16);
+                    errdefer nv.deinit();
+                    if (ac.len_ > 0 and ac.keys != null and ac.values != null) {
+                        const old_k = try ops.slice(ctx, ac.keys.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, hkv, ac.len_, hd }, &[_]i32{ 1, 1, 1, 1 });
+                        defer old_k.deinit();
+                        const old_v = try ops.slice(ctx, ac.values.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, hkv, ac.len_, hd }, &[_]i32{ 1, 1, 1, 1 });
+                        defer old_v.deinit();
+                        const nk2 = try shape_mod.sliceUpdate(ctx, nk, old_k, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, hkv, ac.len_, hd }, &[_]i32{ 1, 1, 1, 1 });
+                        nk.deinit();
+                        nk = nk2;
+                        const nv2 = try shape_mod.sliceUpdate(ctx, nv, old_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, hkv, ac.len_, hd }, &[_]i32{ 1, 1, 1, 1 });
+                        nv.deinit();
+                        nv = nv2;
+                    }
+                    try eval_mod.asyncEval(self.allocator, &[_]Array{ nk, nv });
+                    try nk.eval();
+                    try nv.eval();
+                    if (ac.keys) |*ok| ok.deinit();
+                    if (ac.values) |*ov| ov.deinit();
+                    ac.keys = nk;
+                    ac.values = nv;
+                }
+            },
+            .gdn => {},
+        }
+    }
+    self.native_caches_synced = true;
+}
+
 pub fn commitVerifyTree(self: *Qwen38ServingModel, v: *Qwen38TreeVerifyOut, accepted_path: []const usize) void {
     const ctx = self.ctx;
     const n_rows = v.tree.tokens.len + 1;
@@ -3993,21 +4671,83 @@ pub fn commitVerifyTree(self: *Qwen38ServingModel, v: *Qwen38TreeVerifyOut, acce
             return;
         }
     }
+    if (v.native_used) {
+        if (self.native_verify) |*nv| {
+            var path_i32: [8]i32 = undefined;
+            for (accepted_path, 0..) |row, i| path_i32[i] = @intCast(row);
+            var gdn_states: [48]qwen38_native.Qwen38GdnStateView = undefined;
+            var attn_states: [16]qwen38_native.Qwen38AttnStateView = undefined;
+            var g_i: usize = 0;
+            for (self.layers, 0..) |*lp, layer| {
+                if (lp.module == .gdn) {
+                    const gc = &self.caches[layer].gdn;
+                    const cv = qwen38_native.tensorViewMut(gc.conv_state) catch return;
+                    const sv = qwen38_native.tensorViewMut(gc.ssm_state) catch return;
+                    gdn_states[g_i] = .{
+                        .conv_state_ptr = cv.ptr,
+                        .conv_nbytes = cv.nbytes,
+                        .ssm_state_ptr = sv.ptr,
+                        .ssm_nbytes = sv.nbytes,
+                    };
+                    g_i += 1;
+                }
+            }
+            for (v.attn_layers, v.attn_old_lens, 0..) |layer, old, a_i| {
+                const ac = &self.caches[layer].attn;
+                const kv = qwen38_native.tensorViewMut(ac.keys.?) catch return;
+                const vv = qwen38_native.tensorViewMut(ac.values.?) catch return;
+                attn_states[a_i] = .{
+                    .k_slab_ptr = kv.ptr,
+                    .v_slab_ptr = vv.ptr,
+                    .slab_nbytes = kv.nbytes,
+                    .old_kv_len = old,
+                    .kv_cap = ac.keys.?.shape()[2],
+                };
+            }
+            const rc = qwen38_native.qwen38_native_commit_tree(
+                nv.eng,
+                &path_i32,
+                @intCast(accepted_path.len),
+                &gdn_states,
+                &attn_states,
+            );
+            if (rc != 0) {
+                std.log.err("commitVerifyTree: native commit returned {d}", .{rc});
+            }
+            const plen: i32 = @intCast(accepted_path.len);
+            for (v.attn_layers, v.attn_old_lens) |layer, old| {
+                self.caches[layer].attn.len_ = old + plen;
+            }
+            return;
+        }
+    }
+    var attn_sentinels = std.ArrayList(Array).empty;
+    defer {
+        for (attn_sentinels.items) |s| s.deinit();
+        attn_sentinels.deinit(self.allocator);
+    }
     for (v.attn_layers, v.attn_old_lens) |layer, old| {
-        qwen38_attn.compactAttnCache(ctx, &self.caches[layer].attn, old, accepted_path) catch |err| {
+        if (qwen38_attn.compactAttnCacheBatched(ctx, &self.caches[layer].attn, old, accepted_path) catch |err| blk: {
             std.log.err("commitVerifyTree: attn compact failed ({})", .{err});
-        };
+            break :blk null;
+        }) |sentinel| {
+            attn_sentinels.append(self.allocator, sentinel) catch sentinel.deinit();
+        }
     }
     for (v.gdn, v.gdn_layers) |*r, layer| {
         const g = &self.layers[layer].module.gdn;
         const cache = &self.caches[layer].gdn;
         const hidden: i32 = r.x_copy.shape()[2];
-        // Batched chain commit (stage B2): gather the accepted path's rows
-        // into one [1, k, hidden] tensor and replay the whole chain in a
-        // single fused pass per layer (Qwen38GDN.commitChain), replacing the
-        // per-node eager decode-step replay. On any failure the old per-row
-        // eager replay below runs instead; DMLX_DF2_NO_BATCH_COMMIT=1 forces
-        // it (A/B measurement).
+        // Fast zero-matmul commit from cached verify tensors (k, v, beta, g, all_rows):
+        // skips re-running all 48 layers' projections + conv1d on commit!
+        if (std.c.getenv("DMLX_DF2_NO_BATCH_COMMIT") == null) {
+            if (g.commitChainFromCached(self.allocator, r, accepted_path, cache)) |used_cached| {
+                if (used_cached) continue;
+            } else |err| {
+                std.log.err("commitVerifyTree: cached GDN commit failed ({s}); falling back", .{@errorName(err)});
+            }
+        }
+        // Fallback batched chain commit (stage B2)
         batched: {
             if (std.c.getenv("DMLX_DF2_NO_BATCH_COMMIT") != null) break :batched;
             const idx_buf = self.allocator.alloc(i32, accepted_path.len) catch break :batched;
@@ -4042,13 +4782,20 @@ pub fn commitVerifyTree(self: *Qwen38ServingModel, v: *Qwen38TreeVerifyOut, acce
             defer out.deinit();
         }
     }
-    // Bound the lazy graph: materialize the terminal states once for all
-    // layers (the batched path submitted them via asyncEval; the eager
-    // fallback's per-row states materialize here too).
+    // Single batched asyncEval across all 16 attention compaction sentinels +
+    // 48 GDN layers' updated states instead of serial host-blocking barriers.
+    var pending = std.ArrayList(Array).empty;
+    defer pending.deinit(self.allocator);
+    for (attn_sentinels.items) |s| {
+        pending.append(self.allocator, s) catch break;
+    }
     for (v.gdn_layers) |layer| {
         const cache = &self.caches[layer].gdn;
-        cache.conv_state.eval() catch {};
-        cache.ssm_state.eval() catch {};
+        pending.append(self.allocator, cache.conv_state) catch break;
+        pending.append(self.allocator, cache.ssm_state) catch break;
+    }
+    if (pending.items.len > 0) {
+        eval_mod.asyncEval(self.allocator, pending.items) catch {};
     }
 }
 
@@ -4153,6 +4900,66 @@ test "fused add+rmsNorm matches eager chain (decode shapes)" {
         const exp_n = try eno.dataSlice(f32);
         try std.testing.expectEqual(exp_n.len, got_n.len);
         for (exp_n, got_n) |e, o| try std.testing.expectApproxEqAbs(e, o, 2e-2); // ≤1 bf16 ulp
+    }
+}
+
+test "addRmsNormFused multi-row: each row equals the single-row fused result" {
+    c.initErrorHandler();
+    const allocator = std.testing.allocator;
+    const ctx = EagerContext.init(allocator);
+    const n: i32 = 5120;
+    const rows: i32 = 7;
+    const total: usize = @intCast(n * rows);
+    const hbuf = try allocator.alloc(f32, total);
+    defer allocator.free(hbuf);
+    const bbuf = try allocator.alloc(f32, total);
+    defer allocator.free(bbuf);
+    const wbuf = try allocator.alloc(f32, @intCast(n));
+    defer allocator.free(wbuf);
+    for (hbuf, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@mod(@as(i64, @intCast(i)) * 37 + 11, 23) - 11)) * 0.05;
+    for (bbuf, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@mod(@as(i64, @intCast(i)) * 19 + 7, 29) - 14)) * 0.03;
+    for (wbuf, 0..) |*v, i| v.* = 0.5 + @as(f32, @floatFromInt(@mod(@as(i64, @intCast(i)) * 13 + 3, 11))) * 0.1;
+    const h_f32 = try Array.fromData(allocator, f32, hbuf, &[_]i32{ 1, rows, n });
+    defer h_f32.deinit();
+    const b_f32 = try Array.fromData(allocator, f32, bbuf, &[_]i32{ 1, rows, n });
+    defer b_f32.deinit();
+    const h = try ops.astype(ctx, h_f32, .bfloat16);
+    defer h.deinit();
+    const branch = try ops.astype(ctx, b_f32, .bfloat16);
+    defer branch.deinit();
+    const w = try Array.fromData(allocator, f32, wbuf, &[_]i32{n});
+    defer w.deinit();
+    const fused = (try addRmsNormFused(ctx, h, branch, w, 1e-6)) orelse return error.FusedKernelUnavailable;
+    defer fused.h.deinit();
+    defer fused.normed.deinit();
+    const fn32 = try ops.astype(ctx, fused.normed, .float32);
+    defer fn32.deinit();
+    const fh32 = try ops.astype(ctx, fused.h, .float32);
+    defer fh32.deinit();
+    try fn32.eval();
+    try fh32.eval();
+    const got_n = try fn32.dataSlice(f32);
+    const got_h = try fh32.dataSlice(f32);
+    var r: i32 = 0;
+    while (r < rows) : (r += 1) {
+        const hr = try ops.slice(ctx, h, &[_]i32{ 0, r, 0 }, &[_]i32{ 1, r + 1, n }, &[_]i32{ 1, 1, 1 });
+        defer hr.deinit();
+        const br = try ops.slice(ctx, branch, &[_]i32{ 0, r, 0 }, &[_]i32{ 1, r + 1, n }, &[_]i32{ 1, 1, 1 });
+        defer br.deinit();
+        const one = (try addRmsNormFused(ctx, hr, br, w, 1e-6)) orelse return error.FusedKernelUnavailable;
+        defer one.h.deinit();
+        defer one.normed.deinit();
+        const on32 = try ops.astype(ctx, one.normed, .float32);
+        defer on32.deinit();
+        const oh32 = try ops.astype(ctx, one.h, .float32);
+        defer oh32.deinit();
+        try on32.eval();
+        try oh32.eval();
+        const en = try on32.dataSlice(f32);
+        const eh = try oh32.dataSlice(f32);
+        const off: usize = @intCast(r * n);
+        for (en, 0..) |e, i| try std.testing.expectEqual(e, got_n[off + i]);
+        for (eh, 0..) |e, i| try std.testing.expectEqual(e, got_h[off + i]);
     }
 }
 

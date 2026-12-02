@@ -288,6 +288,8 @@ pub const MtpOps = struct {
     /// selection), anchored at the last committed token. Null → tree
     /// drafting unavailable.
     draftTree: ?*const fn (ctx: *anyopaque, anchor: u32, max_nodes: usize, children: usize) anyerror!MtpDraftTree = null,
+    /// Sampled DFlash2 tree draft with coupled keyed Gumbel-Max noise.
+    draftTreeSampled: ?*const fn (ctx: *anyopaque, anchor: u32, max_nodes: usize, children: usize, temperature: f32, seed: u64) anyerror!MtpDraftTree = null,
     /// Commit an accepted root-to-leaf path of a tree verify (verify-row
     /// indices, 0 = anchor) and free the handle.
     commitTree: ?*const fn (ctx: *anyopaque, handle: MtpVerifyHandle, accepted_path: []const usize) void = null,
@@ -297,6 +299,10 @@ pub const MtpOps = struct {
     /// Greedy tree acceptance: argmax over ALL tree verify rows
     /// ([anchor, nodes...] flat order) → i32 [1+N] (owned, unevaled).
     verifyTreeArgmax: ?*const fn (ctx: *anyopaque, handle: MtpVerifyHandle) anyerror!Array = null,
+    /// Sampled tree acceptance: samples one independent target token per tree
+    /// verify row ([anchor, nodes...] flat order) on GPU using exact
+    /// (temperature, top_p, top_k) filtering → i32 [1+N] (owned, unevaled).
+    verifyTreeSample: ?*const fn (ctx: *anyopaque, handle: MtpVerifyHandle, temperature: f32, top_p: f32, top_k: usize, seed: u64) anyerror!Array = null,
     /// Pre-final-norm hidden of tree verify row i → [1, hidden] (owned).
     verifyTreeHidden: ?*const fn (ctx: *anyopaque, handle: MtpVerifyHandle, i: usize) anyerror!Array = null,
     /// Pre-final-norm hidden row i of the verify handle → [1, hidden] (owned).

@@ -165,7 +165,7 @@ pub fn handleStreamingCompletion(
     // path, so agent harnesses render collapsible thinking instead of the
     // reasoning mixing into the answer.
     const think_close = "</think>";
-    const split_think = !state.chat_template.empty_think and tool_family == .qwen;
+    const split_think = !openai_mod.emptyThinkFor(state, req) and tool_family == .qwen;
     var in_reasoning = split_think;
     var think_tail = std.ArrayList(u8).empty;
     defer think_tail.deinit(allocator);

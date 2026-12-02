@@ -9,6 +9,7 @@
 const std = @import("std");
 const verify_qmm = @import("verify_qmm.zig");
 const qmm_v8 = @import("qwen38_qmm_v8.zig");
+const ane_ffn_mod = @import("../metal_infer/ane_ffn.zig");
 const c = @import("mlx").c;
 const array_mod = @import("mlx").array;
 const ops = @import("mlx").ops;
@@ -1749,6 +1750,742 @@ const prefill_rec_kernel_body =
     \\    }}
     \\
 ;
+
+// Path-parallel tree delta-rule recurrence: one Metal dispatch covers ALL
+// root-to-leaf paths in registers starting from s_in (zero intermediate
+// ssm_state DRAM copies or takeAxis gathers). Each node is owned by exactly
+// one path (path_write == 1) so writes to y[node, hv, dv] are race-free.
+const tree_rec_kernel_body =
+    \\    const uint z = thread_position_in_grid.z;
+    \\    const uint n_paths = uint(path_lengths_shape[0]);
+    \\    const uint hv = z / n_paths;
+    \\    const uint path_id = z % n_paths;
+    \\    const uint dv = thread_position_in_grid.y;
+    \\    const uint dk = thread_position_in_threadgroup.x;
+    \\    const int p_off = path_offsets[path_id];
+    \\    const int p_len = path_lengths[path_id];
+    \\
+    \\    const device float* i_state = s_in + (hv * {[d]} + dv) * {[d]};
+    \\    float state[{[npt]}];
+    \\    for (int i = 0; i < {[npt]}; ++i) {{
+    \\        state[i] = i_state[{[npt]} * dk + i];
+    \\    }}
+    \\
+    \\    for (int step = 0; step < p_len; ++step) {{
+    \\        const int node = path_nodes[p_off + step];
+    \\        const int do_write = path_write[p_off + step];
+    \\        const uint tok_base = uint(node) * {[hvd]} + hv * {[d]};
+    \\        const uint h_idx = uint(node) * {[hv]} + hv;
+    \\        const float gh = g[h_idx];
+    \\        const float bh = beta[h_idx];
+    \\        float kv = 0.0f;
+    \\        for (int i = 0; i < {[npt]}; ++i) {{
+    \\            const uint s_idx = {[npt]} * dk + i;
+    \\            state[i] = state[i] * gh;
+    \\            kv += state[i] * k[tok_base + s_idx];
+    \\        }}
+    \\        kv = metal::simd_sum(kv);
+    \\        const float delta = (v[tok_base + dv] - kv) * bh;
+    \\        float out = 0.0f;
+    \\        for (int i = 0; i < {[npt]}; ++i) {{
+    \\            const uint s_idx = {[npt]} * dk + i;
+    \\            state[i] = state[i] + k[tok_base + s_idx] * delta;
+    \\            out += state[i] * q[tok_base + s_idx];
+    \\        }}
+    \\        out = metal::simd_sum(out);
+    \\        if (dk == 0 && do_write != 0) {{
+    \\            y[tok_base + dv] = out;
+    \\        }}
+    \\    }}
+    \\
+;
+
+const TreeRecKernelKey = struct {
+    d: i32,
+    hv: i32,
+};
+const TreeRecKernelEntry = struct {
+    key: TreeRecKernelKey,
+    kernel: c.c.mlx_fast_metal_kernel,
+    broken: bool = false,
+};
+var tree_rec_entries: [8]?TreeRecKernelEntry = .{ null, null, null, null, null, null, null, null };
+
+fn createTreeRecKernel(allocator: std.mem.Allocator, key: TreeRecKernelKey) !c.c.mlx_fast_metal_kernel {
+    const npt = @divExact(key.d, 32);
+    const hvd = key.hv * key.d;
+    const name_z = try std.fmt.allocPrintSentinel(allocator, "gdn_tree_rec_hv{d}_d{d}", .{ key.hv, key.d }, 0);
+    defer allocator.free(name_z);
+    const source_z = try std.fmt.allocPrintSentinel(allocator, tree_rec_kernel_body, .{
+        .d = key.d,
+        .hv = key.hv,
+        .hvd = hvd,
+        .npt = npt,
+    }, 0);
+    defer allocator.free(source_z);
+    const header_z = try allocator.dupeZ(u8, "");
+    defer allocator.free(header_z);
+
+    const in_vec = try makeStringVec(allocator, &.{ "q", "k", "v", "g", "beta", "s_in", "path_nodes", "path_write", "path_offsets", "path_lengths" });
+    defer _ = c.c.mlx_vector_string_free(in_vec);
+    const out_vec = try makeStringVec(allocator, &.{"y"});
+    defer _ = c.c.mlx_vector_string_free(out_vec);
+    return c.c.mlx_fast_metal_kernel_new(name_z.ptr, in_vec, out_vec, source_z.ptr, header_z.ptr, true, false);
+}
+
+fn getTreeRecKernel(allocator: std.mem.Allocator, key: TreeRecKernelKey) ?c.c.mlx_fast_metal_kernel {
+    for (&tree_rec_entries) |*slot| {
+        if (slot.*) |*e| {
+            if (e.key.d == key.d and e.key.hv == key.hv) return if (e.broken) null else e.kernel;
+        }
+    }
+    const kernel = createTreeRecKernel(allocator, key) catch return null;
+    for (&tree_rec_entries) |*slot| {
+        if (slot.* == null) {
+            slot.* = .{ .key = key, .kernel = kernel };
+            return kernel;
+        }
+    }
+    return null;
+}
+
+fn markTreeRecBroken(key: TreeRecKernelKey) void {
+    for (&tree_rec_entries) |*slot| {
+        if (slot.*) |*e| {
+            if (e.key.d == key.d and e.key.hv == key.hv) e.broken = true;
+        }
+    }
+}
+
+/// Single-dispatch path-parallel delta-rule recurrence over a tree of N nodes.
+/// Each root-to-leaf path runs in registers from s_in with ZERO intermediate
+/// ssm_state DRAM copies or takeAxis gathers.
+fn deltaRuleTreeFused(
+    ctx: EagerContext,
+    allocator: std.mem.Allocator,
+    ssm_state: Array, // [HV, D, D] f32
+    k_full: Array, // [N, HV, D] f32
+    v: Array, // [N, HV, D] f32
+    beta: Array, // [N, HV] f32
+    g: Array, // [N, HV] f32
+    q_full: Array, // [N, HV, D] f32
+    parents: []const i32,
+    hv: i32,
+    d: i32,
+) !?Array {
+    _ = ctx;
+    if (@mod(d, 32) != 0 or d < 32) return null;
+    const N: usize = parents.len;
+    if (N < 1) return null;
+    const dt_f32 = dtype_mod.Dtype.float32;
+    if (ssm_state.dtype() != dt_f32 or q_full.dtype() != dt_f32 or k_full.dtype() != dt_f32 or
+        v.dtype() != dt_f32 or g.dtype() != dt_f32 or beta.dtype() != dt_f32) return null;
+
+    const key = TreeRecKernelKey{ .d = d, .hv = hv };
+    const kernel = getTreeRecKernel(allocator, key) orelse return null;
+
+    const has_child = try allocator.alloc(bool, N);
+    defer allocator.free(has_child);
+    @memset(has_child, false);
+    for (parents) |p| {
+        if (p >= 0) has_child[@intCast(p)] = true;
+    }
+    var n_paths: usize = 0;
+    for (has_child) |hc| {
+        if (!hc) n_paths += 1;
+    }
+    if (n_paths == 0) return null;
+
+    var path_nodes = std.ArrayList(i32).empty;
+    defer path_nodes.deinit(allocator);
+    var path_write = std.ArrayList(i32).empty;
+    defer path_write.deinit(allocator);
+    const path_offsets = try allocator.alloc(i32, n_paths);
+    defer allocator.free(path_offsets);
+    const path_lengths = try allocator.alloc(i32, n_paths);
+    defer allocator.free(path_lengths);
+
+    const written = try allocator.alloc(bool, N);
+    defer allocator.free(written);
+    @memset(written, false);
+
+    var rev_buf = try allocator.alloc(i32, N);
+    defer allocator.free(rev_buf);
+    var p_idx: usize = 0;
+    for (0..N) |leaf| {
+        if (has_child[leaf]) continue;
+        var len: usize = 0;
+        var cur: i32 = @intCast(leaf);
+        while (cur >= 0 and len < N) {
+            rev_buf[len] = cur;
+            len += 1;
+            cur = parents[@intCast(cur)];
+        }
+        path_offsets[p_idx] = @intCast(path_nodes.items.len);
+        path_lengths[p_idx] = @intCast(len);
+        var k_i: usize = len;
+        while (k_i > 0) {
+            k_i -= 1;
+            const nd: usize = @intCast(rev_buf[k_i]);
+            try path_nodes.append(allocator, rev_buf[k_i]);
+            if (!written[nd]) {
+                written[nd] = true;
+                try path_write.append(allocator, 1);
+            } else {
+                try path_write.append(allocator, 0);
+            }
+        }
+        p_idx += 1;
+    }
+
+    const pn_arr = try Array.fromData(allocator, i32, path_nodes.items, &[_]i32{@intCast(path_nodes.items.len)});
+    defer pn_arr.deinit();
+    const pw_arr = try Array.fromData(allocator, i32, path_write.items, &[_]i32{@intCast(path_write.items.len)});
+    defer pw_arr.deinit();
+    const po_arr = try Array.fromData(allocator, i32, path_offsets, &[_]i32{@intCast(n_paths)});
+    defer po_arr.deinit();
+    const pl_arr = try Array.fromData(allocator, i32, path_lengths, &[_]i32{@intCast(n_paths)});
+    defer pl_arr.deinit();
+
+    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 32, d, @as(c_int, @intCast(n_paths)) * hv));
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ @intCast(N), hv, d }, 3, c.c.MLX_FLOAT32));
+
+    const in_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(in_vec);
+    for ([_]Array{ q_full, k_full, v, g, beta, ssm_state, pn_arr, pw_arr, po_arr, pl_arr }) |inp| {
+        try c.check(c.c.mlx_vector_array_append_value(in_vec, inp.inner));
+    }
+    var out_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(out_vec);
+    c.check(c.c.mlx_fast_metal_kernel_apply(&out_vec, kernel, in_vec, cfg, fusedStream())) catch |err| {
+        markTreeRecBroken(key);
+        fusedWarn(err);
+        return null;
+    };
+    var y_handle = c.c.mlx_array_new();
+    try c.check(c.c.mlx_vector_array_get(&y_handle, out_vec, 0));
+    return Array.fromHandle(y_handle);
+}
+
+// ============================================================
+// Fused GDN tree verify kernels (Exp #19):
+//   1. gdnTreeConvPostFused: single-pass tree causal conv + SiLU + Q/K RMSNorm
+//      + repeat_interleave + beta/g gates (replaces ~35 MLX ops x 48 layers).
+//   2. deltaRuleTreeDfsFused: single-read Sethi-Ullman register-stack DFS
+//      recurrence (reads ssm_state ONCE instead of n_paths times, runs each
+//      tree node ONCE, guaranteed <= 4 live stack slots for N <= 31).
+// ============================================================
+
+pub const TreeVerifySchedule = struct {
+    conv_idx: Array, // [N * K] i32
+    dfs_node: ?Array = null, // [N] i32 (null when N > 31)
+    dfs_load: ?Array = null, // [N] i32 (-2=keep, -1=s_in, 0..3=stk[slot])
+    dfs_save: ?Array = null, // [N] i32 (-1=none, 0..3=stk[slot])
+    n: usize,
+    k: i32,
+
+    pub fn init(allocator: std.mem.Allocator, parents: []const i32, k: i32) !TreeVerifySchedule {
+        const N = parents.len;
+        const Ku: usize = @intCast(k);
+
+        var depth = try allocator.alloc(i32, N);
+        defer allocator.free(depth);
+        for (parents, 0..) |p, i| {
+            depth[i] = if (p >= 0) depth[@intCast(p)] + 1 else 0;
+        }
+        var conv_idx_buf = try allocator.alloc(i32, N * Ku);
+        defer allocator.free(conv_idx_buf);
+        for (0..N) |i| {
+            var j: i32 = 0;
+            while (j < k) : (j += 1) {
+                const r = depth[i] + j - (k - 1);
+                conv_idx_buf[i * Ku + @as(usize, @intCast(j))] = if (r < 0)
+                    depth[i] + j
+                else blk: {
+                    var cur: usize = i;
+                    while (depth[cur] > r) cur = @intCast(parents[cur]);
+                    break :blk (k - 1) + @as(i32, @intCast(cur));
+                };
+            }
+        }
+        const conv_idx = try Array.fromData(allocator, i32, conv_idx_buf, &[_]i32{@intCast(N * Ku)});
+        errdefer conv_idx.deinit();
+
+        var out: TreeVerifySchedule = .{
+            .conv_idx = conv_idx,
+            .n = N,
+            .k = k,
+        };
+        if (N >= 1 and N <= 31) {
+            // Compute subtree sizes (parents[i] < i topological order -> reverse pass).
+            var sub_sz = [_]u32{1} ** 32;
+            var ri: usize = N;
+            while (ri > 0) {
+                ri -= 1;
+                if (parents[ri] >= 0) sub_sz[@intCast(parents[ri])] += sub_sz[ri];
+            }
+            // Build children lists sorted ascending by subtree size (Sethi-Ullman:
+            // smallest subtrees first, largest last -> <= floor(log2(N)) <= 4 slots).
+            var ch_count = [_]u8{0} ** 32;
+            var ch_list = [_][32]u8{[_]u8{0} ** 32} ** 32;
+            var roots = [_]u8{0} ** 32;
+            var n_roots: usize = 0;
+            for (parents, 0..) |p, i| {
+                if (p < 0) {
+                    roots[n_roots] = @intCast(i);
+                    n_roots += 1;
+                } else {
+                    const pu: usize = @intCast(p);
+                    ch_list[pu][ch_count[pu]] = @intCast(i);
+                    ch_count[pu] += 1;
+                }
+            }
+            for (0..N) |u| {
+                const m: usize = ch_count[u];
+                // Insertion sort children ascending by sub_sz.
+                var a: usize = 1;
+                while (a < m) : (a += 1) {
+                    const key_c = ch_list[u][a];
+                    var b: usize = a;
+                    while (b > 0 and sub_sz[ch_list[u][b - 1]] > sub_sz[key_c]) : (b -= 1) {
+                        ch_list[u][b] = ch_list[u][b - 1];
+                    }
+                    ch_list[u][b] = key_c;
+                }
+            }
+
+            var op_node = [_]i32{0} ** 32;
+            var op_load = [_]i32{0} ** 32;
+            var op_save = [_]i32{-1} ** 32;
+            var slot_used = [_]bool{false} ** 4;
+            var emit_n: usize = 0;
+            var overflow = false;
+
+            const Dfs = struct {
+                fn walk(
+                    u: usize,
+                    ld: i32,
+                    cc: *const [32]u8,
+                    cl: *const [32][32]u8,
+                    on: *[32]i32,
+                    ol: *[32]i32,
+                    os: *[32]i32,
+                    su: *[4]bool,
+                    en: *usize,
+                    ovf: *bool,
+                ) void {
+                    if (ovf.*) return;
+                    const m: usize = cc[u];
+                    var sv: i32 = -1;
+                    if (m >= 2) {
+                        var found: i32 = -1;
+                        for (0..4) |s_i| {
+                            if (!su[s_i]) {
+                                su[s_i] = true;
+                                found = @intCast(s_i);
+                                break;
+                            }
+                        }
+                        if (found < 0) {
+                            ovf.* = true;
+                            return;
+                        }
+                        sv = found;
+                    }
+                    const idx = en.*;
+                    on[idx] = @intCast(u);
+                    ol[idx] = ld;
+                    os[idx] = sv;
+                    en.* += 1;
+                    if (m == 0) return;
+                    if (m == 1) {
+                        walk(cl[u][0], -2, cc, cl, on, ol, os, su, en, ovf);
+                        return;
+                    }
+                    // First child keeps current state in registers (-2).
+                    walk(cl[u][0], -2, cc, cl, on, ol, os, su, en, ovf);
+                    // Middle children reload from stk[sv].
+                    for (1..m - 1) |ci| {
+                        walk(cl[u][ci], sv, cc, cl, on, ol, os, su, en, ovf);
+                    }
+                    // Last child reloads from stk[sv] and frees sv immediately.
+                    su[@intCast(sv)] = false;
+                    walk(cl[u][m - 1], sv, cc, cl, on, ol, os, su, en, ovf);
+                }
+            };
+            for (0..n_roots) |r_i| {
+                Dfs.walk(roots[r_i], -1, &ch_count, &ch_list, &op_node, &op_load, &op_save, &slot_used, &emit_n, &overflow);
+            }
+            if (!overflow and emit_n == N) {
+                const dn = try Array.fromData(allocator, i32, op_node[0..N], &[_]i32{@intCast(N)});
+                errdefer dn.deinit();
+                const dl = try Array.fromData(allocator, i32, op_load[0..N], &[_]i32{@intCast(N)});
+                errdefer dl.deinit();
+                const ds = try Array.fromData(allocator, i32, op_save[0..N], &[_]i32{@intCast(N)});
+                out.dfs_node = dn;
+                out.dfs_load = dl;
+                out.dfs_save = ds;
+            }
+        }
+        return out;
+    }
+
+    pub fn deinit(self: *TreeVerifySchedule) void {
+        self.conv_idx.deinit();
+        if (self.dfs_node) |a| a.deinit();
+        if (self.dfs_load) |a| a.deinit();
+        if (self.dfs_save) |a| a.deinit();
+    }
+};
+
+const tree_conv_post_kernel_body =
+    \\    const uint lane = thread_position_in_threadgroup.x;
+    \\    const uint work = threadgroup_position_in_grid.y;
+    \\    const uint n = work / {[ntot]};
+    \\    const uint hs = work % {[ntot]};
+    \\    const uint base_ch = hs * {[d]};
+    \\
+    \\    float vals[{[npt]}];
+    \\    for (int i = 0; i < {[npt]}; ++i) {{
+    \\        const uint ch = base_ch + lane * {[npt]} + uint(i);
+    \\        float acc = 0.0f;
+    \\        for (int tap = 0; tap < {[k]}; ++tap) {{
+    \\            const int row = conv_idx[n * {[k]} + uint(tap)];
+    \\            const float xv = (row < {[km1]})
+    \\                ? conv_state[uint(row) * {[qkv]} + ch]
+    \\                : float(qkv_lin[uint(row - {[km1]}) * {[qkv]} + ch]);
+    \\            acc += xv * conv_w[uint(tap) * {[qkv]} + ch];
+    \\        }}
+    \\        vals[i] = acc / (1.0f + metal::exp(-acc));
+    \\    }}
+    \\
+    \\    if (hs < {[hk]}) {{
+    \\        float ss = 0.0f;
+    \\        for (int i = 0; i < {[npt]}; ++i) ss += vals[i] * vals[i];
+    \\        ss = metal::simd_sum(ss);
+    \\        const float inv_rms = metal::rsqrt(ss * ({[inv_d]}f) + 1e-6f);
+    \\        for (int i = 0; i < {[npt]}; ++i) {{
+    \\            const uint d_i = lane * {[npt]} + uint(i);
+    \\            const float ov = vals[i] * inv_rms * q_norm_w[d_i];
+    \\            for (uint r = 0; r < {[rep]}; ++r) {{
+    \\                q_full[(n * {[hv]} + hs * {[rep]} + r) * {[d]} + d_i] = ov;
+    \\            }}
+    \\        }}
+    \\    }} else if (hs < {[hk2]}) {{
+    \\        const uint kh = hs - {[hk]};
+    \\        float ss = 0.0f;
+    \\        for (int i = 0; i < {[npt]}; ++i) ss += vals[i] * vals[i];
+    \\        ss = metal::simd_sum(ss);
+    \\        const float inv_rms = metal::rsqrt(ss * ({[inv_d]}f) + 1e-6f);
+    \\        for (int i = 0; i < {[npt]}; ++i) {{
+    \\            const uint d_i = lane * {[npt]} + uint(i);
+    \\            const float ov = vals[i] * inv_rms * k_norm_w[d_i];
+    \\            for (uint r = 0; r < {[rep]}; ++r) {{
+    \\                k_full[(n * {[hv]} + kh * {[rep]} + r) * {[d]} + d_i] = ov;
+    \\            }}
+    \\        }}
+    \\    }} else {{
+    \\        const uint vh = hs - {[hk2]};
+    \\        for (int i = 0; i < {[npt]}; ++i) {{
+    \\            const uint d_i = lane * {[npt]} + uint(i);
+    \\            v_out[(n * {[hv]} + vh) * {[d]} + d_i] = vals[i];
+    \\        }}
+    \\        if (lane == 0) {{
+    \\            const uint h_idx = n * {[hv]} + vh;
+    \\            const float bv = 1.0f / (1.0f + metal::exp(-float(b_in[h_idx])));
+    \\            beta_out[h_idx] = {[b_round]} ? float(bfloat16_t(bv)) : bv;
+    \\            const float xa = float(a_in[h_idx]) + float(dt_bias[vh]);
+    \\            const float sp = max(xa, 0.0f) + metal::log(1.0f + metal::exp(-metal::abs(xa)));
+    \\            g_out[h_idx] = metal::exp(-e_a_log[vh] * sp);
+    \\        }}
+    \\    }}
+;
+
+const TreeConvPostKey = struct {
+    hv: i32,
+    hk: i32,
+    d: i32,
+    k: i32,
+    b_bf16: bool,
+};
+const TreeConvPostEntry = struct {
+    key: TreeConvPostKey,
+    kernel: c.c.mlx_fast_metal_kernel,
+    broken: bool = false,
+};
+var tree_conv_post_entries: [8]?TreeConvPostEntry = .{ null, null, null, null, null, null, null, null };
+
+fn getTreeConvPostKernel(allocator: std.mem.Allocator, key: TreeConvPostKey) ?c.c.mlx_fast_metal_kernel {
+    for (&tree_conv_post_entries) |*slot| {
+        if (slot.*) |*e| {
+            if (std.meta.eql(e.key, key)) return if (e.broken) null else e.kernel;
+        }
+    }
+    const npt = @divExact(key.d, 32);
+    const rep = @divExact(key.hv, key.hk);
+    const hk2 = key.hk * 2;
+    const ntot = hk2 + key.hv;
+    const qkv = ntot * key.d;
+    const inv_d: f32 = 1.0 / @as(f32, @floatFromInt(key.d));
+    const name_z = std.fmt.allocPrintSentinel(allocator, "gdn_tree_conv_post_hv{d}_hk{d}_d{d}_k{d}_b{d}", .{ key.hv, key.hk, key.d, key.k, @intFromBool(key.b_bf16) }, 0) catch return null;
+    defer allocator.free(name_z);
+    const src_z = std.fmt.allocPrintSentinel(allocator, tree_conv_post_kernel_body, .{
+        .ntot = ntot,
+        .d = key.d,
+        .npt = npt,
+        .k = key.k,
+        .km1 = key.k - 1,
+        .qkv = qkv,
+        .hk = key.hk,
+        .hk2 = hk2,
+        .hv = key.hv,
+        .rep = rep,
+        .inv_d = inv_d,
+        .b_round = @intFromBool(key.b_bf16),
+    }, 0) catch return null;
+    defer allocator.free(src_z);
+    const hdr_z = allocator.dupeZ(u8, "") catch return null;
+    defer allocator.free(hdr_z);
+    const in_vec = makeStringVec(allocator, &.{ "conv_state", "qkv_lin", "conv_w", "conv_idx", "q_norm_w", "k_norm_w", "a_in", "b_in", "dt_bias", "e_a_log" }) catch return null;
+    defer _ = c.c.mlx_vector_string_free(in_vec);
+    const out_vec = makeStringVec(allocator, &.{ "q_full", "k_full", "v_out", "beta_out", "g_out" }) catch return null;
+    defer _ = c.c.mlx_vector_string_free(out_vec);
+    const kernel = c.c.mlx_fast_metal_kernel_new(name_z.ptr, in_vec, out_vec, src_z.ptr, hdr_z.ptr, true, false);
+    for (&tree_conv_post_entries) |*slot| {
+        if (slot.* == null) {
+            slot.* = .{ .key = key, .kernel = kernel };
+            return kernel;
+        }
+    }
+    return null;
+}
+
+fn markTreeConvPostBroken(key: TreeConvPostKey) void {
+    for (&tree_conv_post_entries) |*slot| {
+        if (slot.*) |*e| {
+            if (std.meta.eql(e.key, key)) e.broken = true;
+        }
+    }
+}
+
+const TreeConvPostOut = struct {
+    q_full: Array,
+    k_full: Array,
+    v: Array,
+    beta: Array,
+    g: Array,
+
+    fn deinit(self: *TreeConvPostOut) void {
+        self.q_full.deinit();
+        self.k_full.deinit();
+        self.v.deinit();
+        self.beta.deinit();
+        self.g.deinit();
+    }
+};
+
+fn gdnTreeConvPostFused(
+    allocator: std.mem.Allocator,
+    conv_state: Array,
+    qkv_lin: Array,
+    conv_w: Array,
+    conv_idx: Array,
+    q_norm_w: Array,
+    k_norm_w: Array,
+    a_in: Array,
+    b_in: Array,
+    dt_bias: Array,
+    e_a_log: Array,
+    n_nodes: i32,
+    hv: i32,
+    hk: i32,
+    d: i32,
+    k: i32,
+) !?TreeConvPostOut {
+    if (std.c.getenv("DMLX_NO_GDN_TREE_CONV_FUSED") != null) return null;
+    if (@mod(d, 32) != 0 or d < 32 or @mod(hv, hk) != 0 or n_nodes < 1 or k < 2) return null;
+    if (conv_state.dtype() != .float32 or conv_w.dtype() != .float32 or q_norm_w.dtype() != .float32 or
+        k_norm_w.dtype() != .float32 or e_a_log.dtype() != .float32) return null;
+    if (!isFloatDtype(qkv_lin.dtype()) or !isFloatDtype(a_in.dtype()) or !isFloatDtype(b_in.dtype()) or !isFloatDtype(dt_bias.dtype())) return null;
+
+    const key = TreeConvPostKey{ .hv = hv, .hk = hk, .d = d, .k = k, .b_bf16 = b_in.dtype() == .bfloat16 };
+    const kernel = getTreeConvPostKernel(allocator, key) orelse return null;
+    const ntot = hk * 2 + hv;
+
+    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 32, n_nodes * ntot, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ n_nodes, hv, d }, 3, c.c.MLX_FLOAT32));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ n_nodes, hv, d }, 3, c.c.MLX_FLOAT32));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ n_nodes, hv, d }, 3, c.c.MLX_FLOAT32));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ n_nodes, hv }, 2, c.c.MLX_FLOAT32));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ n_nodes, hv }, 2, c.c.MLX_FLOAT32));
+
+    const in_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(in_vec);
+    for ([_]Array{ conv_state, qkv_lin, conv_w, conv_idx, q_norm_w, k_norm_w, a_in, b_in, dt_bias, e_a_log }) |inp| {
+        try c.check(c.c.mlx_vector_array_append_value(in_vec, inp.inner));
+    }
+    var out_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(out_vec);
+    c.check(c.c.mlx_fast_metal_kernel_apply(&out_vec, kernel, in_vec, cfg, fusedStream())) catch |err| {
+        markTreeConvPostBroken(key);
+        fusedWarn(err);
+        return null;
+    };
+    var hs: [5]c.c.mlx_array = undefined;
+    for (0..5) |idx| {
+        hs[idx] = c.c.mlx_array_new();
+        try c.check(c.c.mlx_vector_array_get(&hs[idx], out_vec, idx));
+    }
+    return .{
+        .q_full = Array.fromHandle(hs[0]),
+        .k_full = Array.fromHandle(hs[1]),
+        .v = Array.fromHandle(hs[2]),
+        .beta = Array.fromHandle(hs[3]),
+        .g = Array.fromHandle(hs[4]),
+    };
+}
+
+const tree_dfs_rec_kernel_body =
+    \\    const uint hv = thread_position_in_grid.z;
+    \\    const uint dv = thread_position_in_grid.y;
+    \\    const uint dk = thread_position_in_threadgroup.x;
+    \\    const device float* i_state = s_in + (hv * {[d]} + dv) * {[d]};
+    \\    float state[{[npt]}];
+    \\    float stk[4][{[npt]}];
+    \\
+    \\    for (int step = 0; step < N_STEPS; ++step) {{
+    \\        const int ld = dfs_load[step];
+    \\        if (ld == -1) {{
+    \\            for (int i = 0; i < {[npt]}; ++i) state[i] = i_state[{[npt]} * dk + i];
+    \\        }} else if (ld >= 0) {{
+    \\            for (int i = 0; i < {[npt]}; ++i) state[i] = stk[ld][i];
+    \\        }}
+    \\        const int node = dfs_node[step];
+    \\        const uint tok_base = uint(node) * {[hvd]} + hv * {[d]};
+    \\        const uint h_idx = uint(node) * {[hv]} + hv;
+    \\        const float gh = g[h_idx];
+    \\        const float bh = beta[h_idx];
+    \\        float kv = 0.0f;
+    \\        for (int i = 0; i < {[npt]}; ++i) {{
+    \\            const uint s_idx = {[npt]} * dk + i;
+    \\            state[i] = state[i] * gh;
+    \\            kv += state[i] * k[tok_base + s_idx];
+    \\        }}
+    \\        kv = metal::simd_sum(kv);
+    \\        const float delta = (v[tok_base + dv] - kv) * bh;
+    \\        float out = 0.0f;
+    \\        for (int i = 0; i < {[npt]}; ++i) {{
+    \\            const uint s_idx = {[npt]} * dk + i;
+    \\            state[i] = state[i] + k[tok_base + s_idx] * delta;
+    \\            out += state[i] * q[tok_base + s_idx];
+    \\        }}
+    \\        out = metal::simd_sum(out);
+    \\        if (dk == 0) {{
+    \\            y[tok_base + dv] = out;
+    \\        }}
+    \\        const int sv = dfs_save[step];
+    \\        if (sv >= 0) {{
+    \\            for (int i = 0; i < {[npt]}; ++i) stk[sv][i] = state[i];
+    \\        }}
+    \\    }}
+;
+
+var tree_dfs_rec_entries: [8]?TreeRecKernelEntry = .{ null, null, null, null, null, null, null, null };
+
+fn getTreeDfsRecKernel(allocator: std.mem.Allocator, key: TreeRecKernelKey) ?c.c.mlx_fast_metal_kernel {
+    for (&tree_dfs_rec_entries) |*slot| {
+        if (slot.*) |*e| {
+            if (e.key.d == key.d and e.key.hv == key.hv) return if (e.broken) null else e.kernel;
+        }
+    }
+    const npt = @divExact(key.d, 32);
+    const hvd = key.hv * key.d;
+    const name_z = std.fmt.allocPrintSentinel(allocator, "gdn_tree_dfs_rec_hv{d}_d{d}", .{ key.hv, key.d }, 0) catch return null;
+    defer allocator.free(name_z);
+    const src_z = std.fmt.allocPrintSentinel(allocator, tree_dfs_rec_kernel_body, .{
+        .d = key.d,
+        .hv = key.hv,
+        .hvd = hvd,
+        .npt = npt,
+    }, 0) catch return null;
+    defer allocator.free(src_z);
+    const hdr_z = allocator.dupeZ(u8, "") catch return null;
+    defer allocator.free(hdr_z);
+    const in_vec = makeStringVec(allocator, &.{ "q", "k", "v", "g", "beta", "s_in", "dfs_node", "dfs_load", "dfs_save" }) catch return null;
+    defer _ = c.c.mlx_vector_string_free(in_vec);
+    const out_vec = makeStringVec(allocator, &.{"y"}) catch return null;
+    defer _ = c.c.mlx_vector_string_free(out_vec);
+    const kernel = c.c.mlx_fast_metal_kernel_new(name_z.ptr, in_vec, out_vec, src_z.ptr, hdr_z.ptr, true, false);
+    for (&tree_dfs_rec_entries) |*slot| {
+        if (slot.* == null) {
+            slot.* = .{ .key = key, .kernel = kernel };
+            return kernel;
+        }
+    }
+    return null;
+}
+
+fn markTreeDfsRecBroken(key: TreeRecKernelKey) void {
+    for (&tree_dfs_rec_entries) |*slot| {
+        if (slot.*) |*e| {
+            if (e.key.d == key.d and e.key.hv == key.hv) e.broken = true;
+        }
+    }
+}
+
+fn deltaRuleTreeDfsFused(
+    allocator: std.mem.Allocator,
+    ssm_state: Array,
+    k_full: Array,
+    v: Array,
+    beta: Array,
+    g: Array,
+    q_full: Array,
+    sched: *const TreeVerifySchedule,
+    hv: i32,
+    d: i32,
+) !?Array {
+    if (std.c.getenv("DMLX_NO_GDN_TREE_DFS_FUSED") != null) return null;
+    const dn = sched.dfs_node orelse return null;
+    const dl = sched.dfs_load orelse return null;
+    const ds = sched.dfs_save orelse return null;
+    if (@mod(d, 32) != 0 or d < 32) return null;
+    const dt_f32 = dtype_mod.Dtype.float32;
+    if (ssm_state.dtype() != dt_f32 or q_full.dtype() != dt_f32 or k_full.dtype() != dt_f32 or
+        v.dtype() != dt_f32 or g.dtype() != dt_f32 or beta.dtype() != dt_f32) return null;
+
+    const key = TreeRecKernelKey{ .d = d, .hv = hv };
+    const kernel = getTreeDfsRecKernel(allocator, key) orelse return null;
+
+    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 32, d, hv));
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N_STEPS", @intCast(sched.n)));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ @intCast(sched.n), hv, d }, 3, c.c.MLX_FLOAT32));
+
+    const in_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(in_vec);
+    for ([_]Array{ q_full, k_full, v, g, beta, ssm_state, dn, dl, ds }) |inp| {
+        try c.check(c.c.mlx_vector_array_append_value(in_vec, inp.inner));
+    }
+    var out_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(out_vec);
+    c.check(c.c.mlx_fast_metal_kernel_apply(&out_vec, kernel, in_vec, cfg, fusedStream())) catch |err| {
+        markTreeDfsRecBroken(key);
+        fusedWarn(err);
+        return null;
+    };
+    var y_handle = c.c.mlx_array_new();
+    try c.check(c.c.mlx_vector_array_get(&y_handle, out_vec, 0));
+    return Array.fromHandle(y_handle);
+}
 
 // Verify variant: same recurrence, plus a per-position state output s_all
 // [L, HV, Dv, Dk] written inside the t-loop after each rank-1 update, so a
@@ -3560,6 +4297,12 @@ pub const Qwen38GDN = struct {
     o_biases: ?Array = null,
     o_quant: QuantConfig = .{},
 
+    // Optional CoreML ANE W8A8 prefill accelerators (non-owning; lifetime managed by Qwen38ServingModel).
+    ane_qkv: ?*ane_ffn_mod.AneProjEngine = null,
+    ane_qkv_layer: i32 = -1,
+    ane_out: ?*ane_ffn_mod.AneProjEngine = null,
+    ane_out_layer: i32 = -1,
+
     pub fn deinit(self: *Qwen38GDN) void {
         self.in_proj_qkv.deinit();
         self.conv1d.deinit();
@@ -3678,10 +4421,11 @@ pub const Qwen38GDN = struct {
         a: Array, // [1, L, HV]
         b: Array, // [1, L, HV]
         z: Array, // [1, L, HV*D]
+        qkv_moved: bool = false,
         z_moved: bool = false,
 
         fn deinit(self: *PrefillProj) void {
-            self.qkv_lin.deinit();
+            if (!self.qkv_moved) self.qkv_lin.deinit();
             self.a.deinit();
             self.b.deinit();
             if (!self.z_moved) self.z.deinit();
@@ -3708,7 +4452,64 @@ pub const Qwen38GDN = struct {
         var b: Array = undefined;
         var z: Array = undefined;
         var grouped = false;
-        if (!skip_tail_proj and self.qkv_scales != null and self.a_scales != null and
+        const QKV_DIM: usize = (2 * self.num_key_heads + self.num_value_heads) * self.head_dim;
+        if (!skip_tail_proj and self.ane_qkv != null and self.ane_qkv_layer >= 0 and
+            L >= ane_ffn_mod.ANE_FFN_CHUNK and self.hidden_size == ane_ffn_mod.ANE_FFN_H and
+            QKV_DIM == ane_ffn_mod.ANE_PROJ_N)
+        {
+            const n_chunks: i32 = @divTrunc(L, ane_ffn_mod.ANE_FFN_CHUNK);
+            const n_ane: i32 = n_chunks * ane_ffn_mod.ANE_FFN_CHUNK;
+            const rem: i32 = L - n_ane;
+
+            const x_slice = if (rem > 0)
+                try ops.slice(ctx, x, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, n_ane, ane_ffn_mod.ANE_FFN_H }, &[_]i32{ 1, 1, 1 })
+            else
+                try ops.copy(ctx, x);
+            defer x_slice.deinit();
+            const x_ane = try shape_mod.contiguous(ctx, x_slice);
+            defer x_ane.deinit();
+            try x_ane.eval();
+
+            // Launch GPU in_proj_a / in_proj_b / in_proj_z (+ tail qkv_rem if any) ASYNC
+            // while ANE W8A8 computes in_proj_qkv [1, n_ane, 10240] concurrently!
+            a = try linearQuantParts(ctx, x, self.in_proj_a, self.a_scales, self.a_biases);
+            errdefer a.deinit();
+            b = try linearQuantParts(ctx, x, self.in_proj_b, self.b_scales, self.b_biases);
+            errdefer b.deinit();
+            z = try linearQuantParts(ctx, x, self.in_proj_z, self.z_scales, self.z_biases);
+            errdefer z.deinit();
+
+            var qkv_rem: ?Array = null;
+            defer if (qkv_rem) |r| r.deinit();
+            if (rem > 0) {
+                const x_rem = try ops.slice(ctx, x, &[_]i32{ 0, n_ane, 0 }, &[_]i32{ 1, L, ane_ffn_mod.ANE_FFN_H }, &[_]i32{ 1, 1, 1 });
+                defer x_rem.deinit();
+                qkv_rem = try linearQuantParts(ctx, x_rem, self.in_proj_qkv, self.qkv_scales, self.qkv_biases);
+                try eval_mod.asyncEval(ctx.allocator, &[_]Array{ a, b, z, qkv_rem.? });
+            } else {
+                try eval_mod.asyncEval(ctx.allocator, &[_]Array{ a, b, z });
+            }
+
+            const x_ptr = @as([*]const u16, @ptrCast(@alignCast(c.c.mlx_array_data_uint8(x_ane.inner).?)));
+            const out_ane_buf = try ctx.allocator.alloc(u16, @as(usize, @intCast(n_ane)) * ane_ffn_mod.ANE_PROJ_N);
+            defer ctx.allocator.free(out_ane_buf);
+            const rc = ane_ffn_mod.ane_proj_run_layer_chunks(self.ane_qkv.?, self.ane_qkv_layer, n_chunks, x_ptr, out_ane_buf.ptr);
+            if (rc == 0) {
+                const ane_h = c.c.mlx_array_new_data(@ptrCast(out_ane_buf.ptr), &[_]i32{ 1, n_ane, ane_ffn_mod.ANE_PROJ_N }, 3, c.c.MLX_BFLOAT16);
+                const qkv_ane = Array.fromHandle(ane_h);
+                if (rem > 0) {
+                    defer qkv_ane.deinit();
+                    qkv_lin = try shape_mod.concatenateAxis(ctx, &[_]Array{ qkv_ane, qkv_rem.? }, 1);
+                } else {
+                    qkv_lin = qkv_ane;
+                }
+                grouped = true;
+            } else {
+                qkv_lin = try linearQuantParts(ctx, x, self.in_proj_qkv, self.qkv_scales, self.qkv_biases);
+                grouped = true;
+            }
+        }
+        if (!grouped and !skip_tail_proj and self.qkv_scales != null and self.a_scales != null and
             self.b_scales != null and self.z_scales != null and
             self.qkv_biases != null and self.a_biases != null and
             self.b_biases != null and self.z_biases != null)
@@ -4082,6 +4883,13 @@ pub const Qwen38GDN = struct {
                 defer if (gated_owned) gated.deinit();
                 const y_flat = try ops.reshape(ctx, gated, &[_]i32{ 1, L, HV * D });
                 defer y_flat.deinit();
+                if (self.ane_out != null and self.ane_out_layer >= 0 and
+                    L >= ane_ffn_mod.ANE_FFN_CHUNK and HV * D == ane_ffn_mod.ANE_OUT_K and
+                    self.hidden_size == ane_ffn_mod.ANE_FFN_H and
+                    self.o_scales != null and self.o_biases != null and y_flat.dtype() == .bfloat16)
+                {
+                    if (self.outProjAneSplit(y_flat)) |out_s| return out_s else |_| {}
+                }
                 return linearQuantParts(ctx, y_flat, self.out_proj, self.o_scales, self.o_biases);
             }
         }
@@ -4123,6 +4931,64 @@ pub const Qwen38GDN = struct {
         const y_flat = try ops.reshape(ctx, y_gated, &[_]i32{ 1, L, HV * D });
         defer y_flat.deinit();
         return linearQuantParts(ctx, y_flat, self.out_proj, self.o_scales, self.o_biases);
+    }
+
+    fn outProjAneSplit(self: *Qwen38GDN, y_flat: Array) !Array {
+        const ctx = self.ctx;
+        const L: i32 = y_flat.shape()[1];
+        const n_chunks: i32 = @divTrunc(L, ane_ffn_mod.ANE_FFN_CHUNK);
+        const n_ane: i32 = n_chunks * ane_ffn_mod.ANE_FFN_CHUNK;
+        const rem: i32 = L - n_ane;
+        const na = ane_ffn_mod.ANE_OUT_NA;
+        const k_dim = ane_ffn_mod.ANE_OUT_K;
+        const h_dim = ane_ffn_mod.ANE_FFN_H;
+
+        const x_slice = if (rem > 0)
+            try ops.slice(ctx, y_flat, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, n_ane, k_dim }, &[_]i32{ 1, 1, 1 })
+        else
+            try ops.copy(ctx, y_flat);
+        defer x_slice.deinit();
+        const x_ane = try shape_mod.contiguous(ctx, x_slice);
+        defer x_ane.deinit();
+        try x_ane.eval();
+
+        // GPU computes [na..5120) = 1536 output rows (+ rem tail if any) ASYNC!
+        const ow_g = try ops.slice(ctx, self.out_proj, &[_]i32{ na, 0 }, &[_]i32{ h_dim, @divExact(k_dim, 8) }, &[_]i32{ 1, 1 });
+        defer ow_g.deinit();
+        const os_g = try ops.slice(ctx, self.o_scales.?, &[_]i32{ na, 0 }, &[_]i32{ h_dim, @divExact(k_dim, 64) }, &[_]i32{ 1, 1 });
+        defer os_g.deinit();
+        const ob_g = try ops.slice(ctx, self.o_biases.?, &[_]i32{ na, 0 }, &[_]i32{ h_dim, @divExact(k_dim, 64) }, &[_]i32{ 1, 1 });
+        defer ob_g.deinit();
+        const out_gpu = try linearQuantParts(ctx, x_ane, ow_g, os_g, ob_g);
+        defer out_gpu.deinit();
+
+        var out_rem: ?Array = null;
+        defer if (out_rem) |r| r.deinit();
+        if (rem > 0) {
+            const x_rem = try ops.slice(ctx, y_flat, &[_]i32{ 0, n_ane, 0 }, &[_]i32{ 1, L, k_dim }, &[_]i32{ 1, 1, 1 });
+            defer x_rem.deinit();
+            out_rem = try linearQuantParts(ctx, x_rem, self.out_proj, self.o_scales, self.o_biases);
+            try eval_mod.asyncEval(ctx.allocator, &[_]Array{ out_gpu, out_rem.? });
+        } else {
+            try eval_mod.asyncEval(ctx.allocator, &[_]Array{out_gpu});
+        }
+
+        const x_ptr = @as([*]const u16, @ptrCast(@alignCast(c.c.mlx_array_data_uint8(x_ane.inner).?)));
+        const out_ane_buf = try ctx.allocator.alloc(u16, @as(usize, @intCast(n_ane)) * @as(usize, @intCast(na)));
+        defer ctx.allocator.free(out_ane_buf);
+        const rc = ane_ffn_mod.ane_proj_run_layer_chunks(self.ane_out.?, self.ane_out_layer, n_chunks, x_ptr, out_ane_buf.ptr);
+        if (rc != 0) return error.AneOutFailed;
+
+        const ane_h = c.c.mlx_array_new_data(@ptrCast(out_ane_buf.ptr), &[_]i32{ 1, n_ane, na }, 3, c.c.MLX_BFLOAT16);
+        const out_ane = Array.fromHandle(ane_h);
+        defer out_ane.deinit();
+        try out_gpu.eval();
+        const combined = try shape_mod.concatenateAxis(ctx, &[_]Array{ out_ane, out_gpu }, 2);
+        if (rem > 0) {
+            defer combined.deinit();
+            return shape_mod.concatenateAxis(ctx, &[_]Array{ combined, out_rem.? }, 1);
+        }
+        return combined;
     }
 
     /// Prefill over x [1, L, hidden]. Returns [1, L, hidden]. Advances cache.
@@ -4682,18 +5548,137 @@ pub const Qwen38GDN = struct {
     }
 
     /// Tree-verify result: per-node outputs in flat node order plus a copy of
-    /// the input rows. Per-node conv/ssm states are deliberately NOT retained
-    /// (N × ~3.1 MB per layer); the commit side replays the accepted path from
-    /// the root state + `x_copy` rows as one batched chain (commitChain).
+    /// the input rows and cached post-conv tensors so commitChainFromCached can
+    /// advance the GDN state along the accepted path with ZERO weight matmuls.
     pub const TreeVerifyResult = struct {
         out: Array, // [1, N, hidden] flat node order
-        x_copy: Array, // [1, N, hidden] input copy for commit replay
+        x_copy: Array, // [1, N, hidden] input ref for fallback commit replay
+        all_rows: ?Array = null, // [K-1 + N, QKV] f32 (fallback path)
+        qkv_lin_raw: ?Array = null, // [1, N, QKV] bf16/f32 (fused zero-copy path)
+        k_full: ?Array = null, // [N, HV, D] f32
+        v: ?Array = null, // [N, HV, D] f32
+        beta: ?Array = null, // [N, HV] f32
+        g: ?Array = null, // [N, HV] f32
+        q_full: ?Array = null, // [N, HV, D] f32
 
         pub fn deinit(self: *TreeVerifyResult) void {
             self.out.deinit();
             self.x_copy.deinit();
+            if (self.all_rows) |a| a.deinit();
+            if (self.qkv_lin_raw) |a| a.deinit();
+            if (self.k_full) |a| a.deinit();
+            if (self.v) |a| a.deinit();
+            if (self.beta) |a| a.deinit();
+            if (self.g) |a| a.deinit();
+            if (self.q_full) |a| a.deinit();
         }
     };
+
+    /// Zero-matmul tree commit: advance conv_state and ssm_state directly from
+    /// the cached verify tensors along `accepted_path` without re-projecting
+    /// any weights or running conv1d. Returns true if cached tensors were used.
+    pub fn commitChainFromCached(
+        self: *Qwen38GDN,
+        allocator: std.mem.Allocator,
+        res: *const TreeVerifyResult,
+        accepted_path: []const usize,
+        cache: *Qwen38GdnCache,
+    ) !bool {
+        if (res.all_rows == null and res.qkv_lin_raw == null) return false;
+        const k_full_all = res.k_full orelse return false;
+        const v_all = res.v orelse return false;
+        const beta_all = res.beta orelse return false;
+        const g_all = res.g orelse return false;
+        const q_full_all = res.q_full orelse return false;
+        const m = accepted_path.len;
+        if (m == 0) return true;
+
+        const ctx = self.ctx;
+        const HV: i32 = @intCast(self.num_value_heads);
+        const D: i32 = @intCast(self.head_dim);
+        const K: i32 = @intCast(self.conv_kernel);
+        const km1: usize = @intCast(K - 1);
+
+        // Gather accepted path rows from cached post-conv tensors.
+        const p_idx_buf = try allocator.alloc(i32, m);
+        defer allocator.free(p_idx_buf);
+        for (accepted_path, p_idx_buf) |row, *dst| dst.* = @intCast(row);
+        const p_idx = try Array.fromData(allocator, i32, p_idx_buf, &[_]i32{@intCast(m)});
+        defer p_idx.deinit();
+
+        const k_path = try shape_mod.takeAxis(ctx, k_full_all, p_idx, 0);
+        defer k_path.deinit();
+        const v_path = try shape_mod.takeAxis(ctx, v_all, p_idx, 0);
+        defer v_path.deinit();
+        const beta_raw = try shape_mod.takeAxis(ctx, beta_all, p_idx, 0);
+        defer beta_raw.deinit();
+        const g_path = try shape_mod.takeAxis(ctx, g_all, p_idx, 0);
+        defer g_path.deinit();
+        const q_path = try shape_mod.takeAxis(ctx, q_full_all, p_idx, 0);
+        defer q_path.deinit();
+
+        var beta_rt: ?Array = null;
+        defer if (beta_rt) |*br| br.deinit();
+        if (self.b_scales != null) {
+            const b16 = try ops.astype(ctx, beta_raw, .bfloat16);
+            defer b16.deinit();
+            beta_rt = try ops.astype(ctx, b16, .float32);
+        }
+        const beta_path = beta_rt orelse beta_raw;
+
+        const rec = try deltaRulePrefill(ctx, allocator, cache.ssm_state, k_path, v_path, beta_path, g_path, q_path, HV, D);
+        errdefer rec.s_new.deinit();
+        defer rec.y.deinit();
+
+        // Terminal conv_state = last K-1 rows of [old_conv_state, accepted qkv_lin rows].
+        const new_conv: Array = blk: {
+            if (res.qkv_lin_raw) |qkv_raw| {
+                const QKV = cache.conv_state.shape()[1];
+                const N_i = qkv_raw.shape()[1];
+                const qkv2 = try ops.reshape(ctx, qkv_raw, &[_]i32{ N_i, QKV });
+                defer qkv2.deinit();
+                if (m >= km1) {
+                    const tail_idx = try allocator.alloc(i32, km1);
+                    defer allocator.free(tail_idx);
+                    for (0..km1) |j| tail_idx[j] = @intCast(accepted_path[m - km1 + j]);
+                    const ti = try Array.fromData(allocator, i32, tail_idx, &[_]i32{@intCast(km1)});
+                    defer ti.deinit();
+                    const taken = try shape_mod.takeAxis(ctx, qkv2, ti, 0);
+                    defer taken.deinit();
+                    break :blk if (taken.dtype() == .float32) try ops.copy(ctx, taken) else try ops.astype(ctx, taken, .float32);
+                }
+                const old_keep: i32 = @intCast(km1 - m);
+                const old_slice = try ops.slice(ctx, cache.conv_state, &[_]i32{ @intCast(m), 0 }, &[_]i32{ @intCast(km1), QKV }, &[_]i32{ 1, 1 });
+                defer old_slice.deinit();
+                _ = old_keep;
+                const taken = try shape_mod.takeAxis(ctx, qkv2, p_idx, 0);
+                defer taken.deinit();
+                const taken_f32 = if (taken.dtype() == .float32) try ops.copy(ctx, taken) else try ops.astype(ctx, taken, .float32);
+                defer taken_f32.deinit();
+                break :blk try shape_mod.concatenateAxis(ctx, &[_]Array{ old_slice, taken_f32 }, 0);
+            }
+            const all_rows = res.all_rows.?;
+            const conv_idx_buf = try allocator.alloc(i32, km1);
+            defer allocator.free(conv_idx_buf);
+            for (0..km1) |j| {
+                const pos_in_chain = m + j;
+                conv_idx_buf[j] = if (pos_in_chain < km1)
+                    @intCast(pos_in_chain)
+                else
+                    @as(i32, @intCast(km1)) + @as(i32, @intCast(accepted_path[pos_in_chain - km1]));
+            }
+            const conv_idx = try Array.fromData(allocator, i32, conv_idx_buf, &[_]i32{@intCast(km1)});
+            defer conv_idx.deinit();
+            break :blk try shape_mod.takeAxis(ctx, all_rows, conv_idx, 0);
+        };
+        errdefer new_conv.deinit();
+
+        cache.conv_state.deinit();
+        cache.conv_state = new_conv;
+        cache.ssm_state.deinit();
+        cache.ssm_state = rec.s_new;
+        return true;
+    }
 
     /// Tree-shaped verify pass. Default is the stage-B3 batched form
     /// (prefillVerifyTreeBatched): three batched layers instead of N eager
@@ -4721,10 +5706,21 @@ pub const Qwen38GDN = struct {
         parents: []const i32,
         cache: *Qwen38GdnCache,
     ) !TreeVerifyResult {
+        return self.prefillVerifyTreeWithSchedule(allocator, x, parents, cache, null);
+    }
+
+    pub fn prefillVerifyTreeWithSchedule(
+        self: *Qwen38GDN,
+        allocator: std.mem.Allocator,
+        x: Array, // [1, N, hidden]
+        parents: []const i32,
+        cache: *Qwen38GdnCache,
+        sched_opt: ?*const TreeVerifySchedule,
+    ) !TreeVerifyResult {
         const N: usize = @intCast(x.shape()[1]);
         if (parents.len != N) return error.TreeVerifyParentsLen;
         if (!treeVerifyEager()) {
-            if (self.prefillVerifyTreeBatched(allocator, x, parents, cache)) |res| {
+            if (self.prefillVerifyTreeBatched(allocator, x, parents, cache, sched_opt)) |res| {
                 return res;
             } else |err| {
                 if (err != error.TreeBatchedUnavailable) return err;
@@ -4733,17 +5729,26 @@ pub const Qwen38GDN = struct {
         return self.prefillVerifyTreeEager(allocator, x, parents, cache);
     }
 
+    fn retainArrayRef(src: Array) !Array {
+        var h = c.c.mlx_array_new();
+        errdefer _ = c.c.mlx_array_free(h);
+        try c.check(c.c.mlx_array_set(&h, src.inner));
+        return Array.fromHandle(h);
+    }
+
     fn prefillVerifyTreeBatched(
         self: *Qwen38GDN,
         allocator: std.mem.Allocator,
         x: Array, // [1, N, hidden]
         parents: []const i32,
         cache: *Qwen38GdnCache,
+        sched_opt: ?*const TreeVerifySchedule,
     ) !TreeVerifyResult {
         const ctx = self.ctx;
         const N_i: i32 = @intCast(x.shape()[1]);
         const N: usize = @intCast(N_i);
         const HV: i32 = @intCast(self.num_value_heads);
+        const HK: i32 = @intCast(self.num_key_heads);
         const D: i32 = @intCast(self.head_dim);
         const K: i32 = @intCast(self.conv_kernel);
         const QKV: i32 = cache.conv_state.shape()[1];
@@ -4763,6 +5768,110 @@ pub const Qwen38GDN = struct {
         }.f;
         if (@mod(D, 4) != 0 or D < 4 or D > 128) return error.TreeBatchedUnavailable;
         if (cache.ssm_state.dtype() != .float32 or cache.conv_state.dtype() != .float32) return error.TreeBatchedUnavailable;
+
+        // ---- Fast fused Metal path (gdnTreeConvPostFused + deltaRuleTreeDfsFused) ----
+        // Collapses ~35 MLX ops of tree-conv + SiLU + Q/K RMSNorm + repeat + gates
+        // into 1 Metal launch, reads ssm_state ONCE in DFS register-stack order,
+        // and moves all cached tensors into TreeVerifyResult with ZERO ops.copy!
+        if (@mod(D, 32) == 0 and D >= 32 and @mod(HV, HK) == 0 and K >= 2) fused_path: {
+            var local_sched: ?TreeVerifySchedule = null;
+            defer if (local_sched) |*ls| ls.deinit();
+            const sched: *const TreeVerifySchedule = if (sched_opt) |s| s else blk: {
+                // Validate topological order before building local schedule.
+                for (parents, 0..) |p, i| {
+                    if (p >= 0 and @as(usize, @intCast(p)) >= i) return error.TreeVerifyParentOrder;
+                }
+                local_sched = try TreeVerifySchedule.init(allocator, parents, K);
+                break :blk &local_sched.?;
+            };
+            if (sched.k != K or sched.n != N) break :fused_path;
+
+            var proj = try self.prefillProj(x, false);
+            defer proj.deinit();
+            if (tprof) tlap(&tprev, "proj", proj.qkv_lin);
+
+            var w_f32_owned: ?Array = null;
+            defer if (w_f32_owned) |w| w.deinit();
+            const w_f32 = self.conv1d_t_f32 orelse blk: {
+                w_f32_owned = try ops.astype(ctx, self.conv1d_t, .float32);
+                break :blk w_f32_owned.?;
+            };
+            var e_a_owned: ?Array = null;
+            defer if (e_a_owned) |e| e.deinit();
+            const e_a_log = self.e_a_log orelse blk: {
+                const a_f32 = try ops.astype(ctx, self.A_log, .float32);
+                defer a_f32.deinit();
+                e_a_owned = try ops.exp(ctx, a_f32);
+                break :blk e_a_owned.?;
+            };
+
+            var fused = (try gdnTreeConvPostFused(
+                allocator,
+                cache.conv_state,
+                proj.qkv_lin,
+                w_f32,
+                sched.conv_idx,
+                self.q_norm_w,
+                self.k_norm_w,
+                proj.a,
+                proj.b,
+                self.dt_bias,
+                e_a_log,
+                N_i,
+                HV,
+                HK,
+                D,
+                K,
+            )) orelse break :fused_path;
+            errdefer fused.deinit();
+            if (tprof) tlap(&tprev, "conv", fused.q_full);
+
+            const y_all: Array = (try deltaRuleTreeDfsFused(
+                allocator,
+                cache.ssm_state,
+                fused.k_full,
+                fused.v,
+                fused.beta,
+                fused.g,
+                fused.q_full,
+                sched,
+                HV,
+                D,
+            )) orelse (try deltaRuleTreeFused(
+                ctx,
+                allocator,
+                cache.ssm_state,
+                fused.k_full,
+                fused.v,
+                fused.beta,
+                fused.g,
+                fused.q_full,
+                parents,
+                HV,
+                D,
+            )) orelse break :fused_path;
+            defer y_all.deinit();
+            if (tprof) tlap(&tprev, "recur", y_all);
+
+            const out = try self.prefillTail(y_all, proj.z, .float32);
+            errdefer out.deinit();
+            if (tprof) tlap(&tprev, "tail", out);
+            const x_ref = try retainArrayRef(x);
+            errdefer x_ref.deinit();
+
+            const qkv_moved = proj.qkv_lin;
+            proj.qkv_moved = true;
+            return .{
+                .out = out,
+                .x_copy = x_ref,
+                .qkv_lin_raw = qkv_moved,
+                .k_full = fused.k_full,
+                .v = fused.v,
+                .beta = fused.beta,
+                .g = fused.g,
+                .q_full = fused.q_full,
+            };
+        }
 
         // --- host-side tree structure: depths, depth buckets, gathers -------
         var depth = try allocator.alloc(i32, N);
@@ -4871,97 +5980,104 @@ pub const Qwen38GDN = struct {
         defer post.deinit();
         if (tprof) tlap(&tprev, "conv", post.q_full);
 
-        // --- 3. depth-synchronized delta-rule recurrence ---------------------
-        var y_parts = try allocator.alloc(Array, n_depths); // [B_d, HV, D] f32 per depth
-        defer allocator.free(y_parts);
-        var y_made: usize = 0;
-        defer for (y_parts[0..y_made]) |*yp| yp.deinit();
-
-        var s_prev: ?Array = null; // [B*HV, D, D] owned; consumed by the next depth
-        defer if (s_prev) |*sp| sp.deinit();
-
-        var dd: usize = 0;
-        while (dd < n_depths) : (dd += 1) {
-            const bs = bucket_start[dd];
-            const bc = bucket_count[dd];
-            const B: i32 = @intCast(bc);
-            const row_idx = try Array.fromData(allocator, i32, order[bs .. bs + bc], &[_]i32{B});
-            defer row_idx.deinit();
-
-            const k_r = try shape_mod.takeAxis(ctx, post.k_full, row_idx, 0);
-            defer k_r.deinit();
-            const k_b = try ops.reshape(ctx, k_r, &[_]i32{ B * HV, D });
-            defer k_b.deinit();
-            const q_r = try shape_mod.takeAxis(ctx, post.q_full, row_idx, 0);
-            defer q_r.deinit();
-            const q_b = try ops.reshape(ctx, q_r, &[_]i32{ B * HV, D });
-            defer q_b.deinit();
-            const v_r = try shape_mod.takeAxis(ctx, post.v, row_idx, 0);
-            defer v_r.deinit();
-            const v_b = try ops.reshape(ctx, v_r, &[_]i32{ B * HV, D });
-            defer v_b.deinit();
-            const be_r = try shape_mod.takeAxis(ctx, post.beta, row_idx, 0);
-            defer be_r.deinit();
-            const be_b = try ops.reshape(ctx, be_r, &[_]i32{B * HV});
-            defer be_b.deinit();
-            const g_r = try shape_mod.takeAxis(ctx, post.g, row_idx, 0);
-            defer g_r.deinit();
-            const g_b = try ops.reshape(ctx, g_r, &[_]i32{B * HV});
-            defer g_b.deinit();
-
-            var s_in: Array = undefined;
-            if (dd == 0) {
-                if (bc == 1) {
-                    s_in = try ops.copy(ctx, cache.ssm_state);
-                } else {
-                    const e4 = try ops.expandDims(ctx, cache.ssm_state, 0);
-                    defer e4.deinit();
-                    const t4 = try ops.tile(ctx, e4, &[_]i32{ B, 1, 1, 1 });
-                    defer t4.deinit();
-                    s_in = try ops.reshape(ctx, t4, &[_]i32{ B * HV, D, D });
+        // --- 3. single-dispatch path-parallel delta-rule recurrence ----------
+        // Falls back to depth-synchronized deltaRuleFused if the path-parallel
+        // kernel is unavailable (e.g. small test head_dim < 32).
+        const y_all: Array = blk: {
+            if (std.c.getenv("DMLX_DF2_GDN_TREE_DEPTH_SYNC") == null) {
+                if (try deltaRuleTreeFused(ctx, allocator, cache.ssm_state, post.k_full, post.v, post.beta, post.g, post.q_full, parents, HV, D)) |y_fused| {
+                    break :blk y_fused;
                 }
-            } else {
-                const sp4 = try ops.reshape(ctx, s_prev.?, &[_]i32{ @as(i32, @intCast(bucket_count[dd - 1])), HV, D, D });
-                defer sp4.deinit();
-                // Parent of each bucket node, as a local index into the
-                // previous depth's batch.
-                var par = try allocator.alloc(i32, bc);
-                defer allocator.free(par);
-                for (order[bs .. bs + bc], 0..) |nd, ii| {
-                    par[ii] = @intCast(pos[@intCast(parents[@intCast(nd)])] - bucket_start[dd - 1]);
-                }
-                const par_arr = try Array.fromData(allocator, i32, par, &[_]i32{B});
-                defer par_arr.deinit();
-                const gpar = try shape_mod.takeAxis(ctx, sp4, par_arr, 0); // [B, HV, D, D]
-                defer gpar.deinit();
-                s_in = try ops.reshape(ctx, gpar, &[_]i32{ B * HV, D, D });
-                s_prev.?.deinit();
-                s_prev = null;
             }
-            defer s_in.deinit();
+            var y_parts = try allocator.alloc(Array, n_depths); // [B_d, HV, D] f32 per depth
+            defer allocator.free(y_parts);
+            var y_made: usize = 0;
+            defer for (y_parts[0..y_made]) |*yp| yp.deinit();
 
-            const dr = (try deltaRuleFused(ctx, s_in, k_b, v_b, be_b, g_b, q_b, B * HV, D)) orelse
-                return error.TreeBatchedUnavailable;
-            y_parts[dd] = ops.reshape(ctx, dr.y_f32, &[_]i32{ B, HV, D }) catch |e| {
-                dr.s_new.deinit();
+            var s_prev: ?Array = null; // [B*HV, D, D] owned; consumed by the next depth
+            defer if (s_prev) |*sp| sp.deinit();
+
+            var dd: usize = 0;
+            while (dd < n_depths) : (dd += 1) {
+                const bs = bucket_start[dd];
+                const bc = bucket_count[dd];
+                const B: i32 = @intCast(bc);
+                const row_idx = try Array.fromData(allocator, i32, order[bs .. bs + bc], &[_]i32{B});
+                defer row_idx.deinit();
+
+                const k_r = try shape_mod.takeAxis(ctx, post.k_full, row_idx, 0);
+                defer k_r.deinit();
+                const k_b = try ops.reshape(ctx, k_r, &[_]i32{ B * HV, D });
+                defer k_b.deinit();
+                const q_r = try shape_mod.takeAxis(ctx, post.q_full, row_idx, 0);
+                defer q_r.deinit();
+                const q_b = try ops.reshape(ctx, q_r, &[_]i32{ B * HV, D });
+                defer q_b.deinit();
+                const v_r = try shape_mod.takeAxis(ctx, post.v, row_idx, 0);
+                defer v_r.deinit();
+                const v_b = try ops.reshape(ctx, v_r, &[_]i32{ B * HV, D });
+                defer v_b.deinit();
+                const be_r = try shape_mod.takeAxis(ctx, post.beta, row_idx, 0);
+                defer be_r.deinit();
+                const be_b = try ops.reshape(ctx, be_r, &[_]i32{B * HV});
+                defer be_b.deinit();
+                const g_r = try shape_mod.takeAxis(ctx, post.g, row_idx, 0);
+                defer g_r.deinit();
+                const g_b = try ops.reshape(ctx, g_r, &[_]i32{B * HV});
+                defer g_b.deinit();
+
+                var s_in: Array = undefined;
+                if (dd == 0) {
+                    if (bc == 1) {
+                        s_in = try ops.copy(ctx, cache.ssm_state);
+                    } else {
+                        const e4 = try ops.expandDims(ctx, cache.ssm_state, 0);
+                        defer e4.deinit();
+                        const t4 = try ops.tile(ctx, e4, &[_]i32{ B, 1, 1, 1 });
+                        defer t4.deinit();
+                        s_in = try ops.reshape(ctx, t4, &[_]i32{ B * HV, D, D });
+                    }
+                } else {
+                    const sp4 = try ops.reshape(ctx, s_prev.?, &[_]i32{ @as(i32, @intCast(bucket_count[dd - 1])), HV, D, D });
+                    defer sp4.deinit();
+                    var par = try allocator.alloc(i32, bc);
+                    defer allocator.free(par);
+                    for (order[bs .. bs + bc], 0..) |nd, ii| {
+                        par[ii] = @intCast(pos[@intCast(parents[@intCast(nd)])] - bucket_start[dd - 1]);
+                    }
+                    const par_arr = try Array.fromData(allocator, i32, par, &[_]i32{B});
+                    defer par_arr.deinit();
+                    const gpar = try shape_mod.takeAxis(ctx, sp4, par_arr, 0); // [B, HV, D, D]
+                    defer gpar.deinit();
+                    s_in = try ops.reshape(ctx, gpar, &[_]i32{ B * HV, D, D });
+                    s_prev.?.deinit();
+                    s_prev = null;
+                }
+                defer s_in.deinit();
+
+                const dr = (try deltaRuleFused(ctx, s_in, k_b, v_b, be_b, g_b, q_b, B * HV, D)) orelse
+                    return error.TreeBatchedUnavailable;
+                y_parts[dd] = ops.reshape(ctx, dr.y_f32, &[_]i32{ B, HV, D }) catch |e| {
+                    dr.s_new.deinit();
+                    dr.y_f32.deinit();
+                    return e;
+                };
                 dr.y_f32.deinit();
-                return e;
-            };
-            dr.y_f32.deinit();
-            y_made += 1;
-            s_prev = dr.s_new;
-        }
+                y_made += 1;
+                s_prev = dr.s_new;
+            }
 
-        const y_cat = try shape_mod.concatenateAxis(ctx, y_parts[0..y_made], 0); // [N, HV, D] bucket-major
-        for (y_parts[0..y_made]) |*yp| yp.deinit();
-        y_made = 0;
-        defer y_cat.deinit();
-        var perm = try allocator.alloc(i32, N);
-        defer allocator.free(perm);
-        for (0..N) |i| perm[i] = @intCast(pos[i]);
-        const perm_arr = try Array.fromData(allocator, i32, perm, &[_]i32{N_i});
-        defer perm_arr.deinit();
-        const y_all = try shape_mod.takeAxis(ctx, y_cat, perm_arr, 0); // [N, HV, D] flat node order
+            const y_cat = try shape_mod.concatenateAxis(ctx, y_parts[0..y_made], 0); // [N, HV, D] bucket-major
+            for (y_parts[0..y_made]) |*yp| yp.deinit();
+            y_made = 0;
+            defer y_cat.deinit();
+            var perm = try allocator.alloc(i32, N);
+            defer allocator.free(perm);
+            for (0..N) |i| perm[i] = @intCast(pos[i]);
+            const perm_arr = try Array.fromData(allocator, i32, perm, &[_]i32{N_i});
+            defer perm_arr.deinit();
+            break :blk try shape_mod.takeAxis(ctx, y_cat, perm_arr, 0); // [N, HV, D] flat node order
+        };
         defer y_all.deinit();
         if (tprof) tlap(&tprev, "recur", y_all);
 
@@ -4969,7 +6085,30 @@ pub const Qwen38GDN = struct {
         errdefer out.deinit();
         if (tprof) tlap(&tprev, "tail", out);
         const x_copy = try ops.copy(ctx, x);
-        return .{ .out = out, .x_copy = x_copy };
+        errdefer x_copy.deinit();
+        // Retain cached post-conv arrays for zero-matmul commitChainFromCached.
+        const c_all_rows = try ops.copy(ctx, all_rows);
+        errdefer c_all_rows.deinit();
+        const c_k_full = try ops.copy(ctx, post.k_full);
+        errdefer c_k_full.deinit();
+        const c_v = try ops.copy(ctx, post.v);
+        errdefer c_v.deinit();
+        const c_beta = try ops.copy(ctx, post.beta);
+        errdefer c_beta.deinit();
+        const c_g = try ops.copy(ctx, post.g);
+        errdefer c_g.deinit();
+        const c_q_full = try ops.copy(ctx, post.q_full);
+        errdefer c_q_full.deinit();
+        return .{
+            .out = out,
+            .x_copy = x_copy,
+            .all_rows = c_all_rows,
+            .k_full = c_k_full,
+            .v = c_v,
+            .beta = c_beta,
+            .g = c_g,
+            .q_full = c_q_full,
+        };
     }
 
     /// Per-node eager tree verify (pre-B3 path): runs the per-step eager

@@ -624,6 +624,177 @@ fn denseResidualLog(ctx: EagerContext, p_head: Array, q_lp: Array, k: Array) !Ar
     return ops.log(ctx, residual_dist);
 }
 
+pub fn mix64(v: u64) u64 {
+    var x = v;
+    x ^= x >> 30;
+    x *%= 0xBF58476D1CE4E5B9;
+    x ^= x >> 27;
+    x *%= 0x94D049BB133111EB;
+    return x ^ (x >> 31);
+}
+
+/// Deterministic Gumbel(0, 1) noise keyed purely by (seed, position, token_id).
+/// Shared between drafter best-first tree expansion and GPU target sampling so
+/// sampled tree verification has near-greedy acceptance while remaining 100%
+/// mathematically exact to serial target sampling.
+pub fn keyedGumbel(seed: u64, position: u64, id: u32) f32 {
+    var x = mix64(seed +% 0x9E3779B97F4A7C15);
+    x = mix64(x ^ (@as(u64, @as(u32, @truncate(position))) *% 0xD1B54A32D192ED03));
+    x = mix64(x ^ @as(u64, id));
+    const u = (@as(f32, @floatFromInt(@as(u32, @truncate(x >> 41)))) + 0.5) * (1.0 / 8388608.0);
+    return -@log(-@log(u));
+}
+
+const keyed_gumbel_header =
+    \\inline ulong dmlx_mix64(ulong x) {
+    \\    x ^= x >> 30;
+    \\    x *= 0xBF58476D1CE4E5B9ul;
+    \\    x ^= x >> 27;
+    \\    x *= 0x94D049BB133111EBul;
+    \\    return x ^ (x >> 31);
+    \\}
+    \\inline float dmlx_keyed_gumbel(ulong seed, uint pos, uint id) {
+    \\    ulong x = dmlx_mix64(seed + 0x9E3779B97F4A7C15ul);
+    \\    x = dmlx_mix64(x ^ (ulong(pos) * 0xD1B54A32D192ED03ul));
+    \\    x = dmlx_mix64(x ^ ulong(id));
+    \\    float u = (float(uint(x >> 41)) + 0.5f) * (1.0f / 8388608.0f);
+    \\    return -log(-log(u));
+    \\}
+;
+
+const keyed_gumbel_source =
+    \\const uint tid = thread_position_in_threadgroup.x;
+    \\const uint row = threadgroup_position_in_grid.y;
+    \\const ulong seed = ulong(seed_u32[0]) | (ulong(seed_u32[1]) << 32);
+    \\const uint pos = positions[row];
+    \\float best_s = -INFINITY;
+    \\int best_tok = ids[row * K];
+    \\for (int j = int(tid); j < K; j += 32) {
+    \\    const float lp = logp[row * K + j];
+    \\    if (lp > -1e30f) {
+    \\        const int tok = ids[row * K + j];
+    \\        const float s = lp + dmlx_keyed_gumbel(seed, pos, uint(tok));
+    \\        if (s > best_s) {
+    \\            best_s = s;
+    \\            best_tok = tok;
+    \\        }
+    \\    }
+    \\}
+    \\for (uint off = 16; off > 0; off >>= 1) {
+    \\    const float os = simd_shuffle_down(best_s, off);
+    \\    const int ot = simd_shuffle_down(best_tok, off);
+    \\    if (os > best_s) {
+    \\        best_s = os;
+    \\        best_tok = ot;
+    \\    }
+    \\}
+    \\if (tid == 0) {
+    \\    out_tok[row] = best_tok;
+    \\}
+;
+
+var keyed_gumbel_kernel: ?c.c.mlx_fast_metal_kernel = null;
+var keyed_gumbel_stream: ?c.c.mlx_stream = null;
+
+fn keyedGumbelStream() c.c.mlx_stream {
+    if (keyed_gumbel_stream == null) {
+        keyed_gumbel_stream = c.c.mlx_default_gpu_stream_new();
+    }
+    return keyed_gumbel_stream.?;
+}
+
+fn getKeyedGumbelKernel(allocator: std.mem.Allocator) !c.c.mlx_fast_metal_kernel {
+    if (keyed_gumbel_kernel) |k| return k;
+    const in_vec = c.c.mlx_vector_string_new();
+    defer _ = c.c.mlx_vector_string_free(in_vec);
+    for ([_][]const u8{ "ids", "logp", "positions", "seed_u32" }) |nm| {
+        const z = try allocator.dupeZ(u8, nm);
+        defer allocator.free(z);
+        try c.check(c.c.mlx_vector_string_append_value(in_vec, z.ptr));
+    }
+    const out_vec = c.c.mlx_vector_string_new();
+    defer _ = c.c.mlx_vector_string_free(out_vec);
+    const out_z = try allocator.dupeZ(u8, "out_tok");
+    defer allocator.free(out_z);
+    try c.check(c.c.mlx_vector_string_append_value(out_vec, out_z.ptr));
+    const k = c.c.mlx_fast_metal_kernel_new("dmlx_keyed_gumbel_pick", in_vec, out_vec, keyed_gumbel_source, keyed_gumbel_header, true, false);
+    keyed_gumbel_kernel = k;
+    return k;
+}
+
+pub fn sampleTargetRowsKeyedGpu(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    logits: Array,
+    shape: SamplingShape,
+    seed: u64,
+    positions: []const u32,
+) !Array {
+    const sh = logits.shape();
+    const l: i32 = if (sh.len == 3) sh[1] else sh[0];
+    const v: i32 = sh[sh.len - 1];
+    std.debug.assert(positions.len == @as(usize, @intCast(l)));
+    const flat = try ops.reshape(ctx, logits, &[_]i32{ l, v });
+    defer flat.deinit();
+    const support = try selectTargetSupport(allocator, ctx, flat, shape);
+    defer support.ids.deinit();
+    defer support.logp.deinit();
+    const k: i32 = support.ids.shape()[1];
+
+    const pos_arr = try Array.fromData(allocator, u32, positions, &[_]i32{l});
+    defer pos_arr.deinit();
+    const seed_arr = try Array.fromData(allocator, u32, &[_]u32{ @truncate(seed), @truncate(seed >> 32) }, &[_]i32{2});
+    defer seed_arr.deinit();
+
+    const kernel = try getKeyedGumbelKernel(allocator);
+    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 32, l, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", k));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{l}, 1, c.c.MLX_INT32));
+
+    const in_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(in_vec);
+    for ([_]Array{ support.ids, support.logp, pos_arr, seed_arr }) |inp| {
+        try c.check(c.c.mlx_vector_array_append_value(in_vec, inp.inner));
+    }
+    var out_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(out_vec);
+    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_vec, kernel, in_vec, cfg, keyedGumbelStream()));
+    var h = c.c.mlx_array_new();
+    try c.check(c.c.mlx_vector_array_get(&h, out_vec, 0));
+    return Array.fromHandle(h);
+}
+
+pub fn sampleTargetRowsGpu(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    logits: Array,
+    shape: SamplingShape,
+    seed: u64,
+) !Array {
+    const sh = logits.shape();
+    const l: i32 = if (sh.len == 3) sh[1] else sh[0];
+    const v: i32 = sh[sh.len - 1];
+    const flat = try ops.reshape(ctx, logits, &[_]i32{ l, v });
+    defer flat.deinit();
+    const support = try selectTargetSupport(allocator, ctx, flat, shape);
+    defer support.ids.deinit();
+    defer support.logp.deinit();
+    const key = try random.key(seed);
+    defer key.deinit();
+    const pos = try random.categorical(ctx, support.logp, -1, key);
+    defer pos.deinit();
+    const pos_i32 = try ops.astype(ctx, pos, .int32);
+    defer pos_i32.deinit();
+    const pos_2d = try ops.reshape(ctx, pos_i32, &[_]i32{ l, 1 });
+    defer pos_2d.deinit();
+    const tok_2d = try shape_mod.takeAlongAxis(ctx, support.ids, pos_2d, -1);
+    defer tok_2d.deinit();
+    return ops.reshape(ctx, tok_2d, &[_]i32{l});
+}
+
 pub fn computeRound(
     allocator: std.mem.Allocator,
     ctx: EagerContext,

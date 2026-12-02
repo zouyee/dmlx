@@ -122,12 +122,19 @@ pub const ChatTemplate = struct {
     /// Same as apply, with a per-request reasoning effort (Inkling only;
     /// other templates use their configured setting).
     pub fn applyWithEffort(self: *ChatTemplate, messages: []const ChatMessage, add_generation_prompt: bool, reasoning_effort: ?[]const u8) ![]const u8 {
+        return self.applyWithOptions(messages, add_generation_prompt, reasoning_effort, null);
+    }
+
+    /// Same as applyWithEffort, plus a per-request thinking override (HF
+    /// `chat_template_kwargs.enable_thinking`): `empty_think_override` wins
+    /// over the server-wide `empty_think` default when non-null. ChatML only.
+    pub fn applyWithOptions(self: *ChatTemplate, messages: []const ChatMessage, add_generation_prompt: bool, reasoning_effort: ?[]const u8, empty_think_override: ?bool) ![]const u8 {
         var result = std.ArrayList(u8).empty;
         errdefer result.deinit(self.allocator);
 
         switch (self.template_type) {
             .deepseek => try self.applyDeepSeek(messages, add_generation_prompt, &result),
-            .chatml => try self.applyChatML(messages, add_generation_prompt, &result),
+            .chatml => try self.applyChatML(messages, add_generation_prompt, empty_think_override orelse self.empty_think, &result),
             .llama3 => try self.applyLlama3(messages, add_generation_prompt, &result),
             .glm => try self.applyGlm(messages, add_generation_prompt, &result),
             .inkling => try self.applyInkling(messages, add_generation_prompt, reasoning_effort, &result),
@@ -180,7 +187,7 @@ pub const ChatTemplate = struct {
     pub const chatml_reasoning_xhigh = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
     pub const chatml_reasoning_low = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
 
-    fn applyChatML(self: *ChatTemplate, messages: []const ChatMessage, add_generation_prompt: bool, result: *std.ArrayList(u8)) !void {
+    fn applyChatML(self: *ChatTemplate, messages: []const ChatMessage, add_generation_prompt: bool, empty_think: bool, result: *std.ArrayList(u8)) !void {
         // Qwen3.5 chat_template.jinja parity (no-tools, text-only path).
         //
         // Thinking ON (the HF default, enable_thinking undefined/true): a
@@ -195,7 +202,7 @@ pub const ChatTemplate = struct {
         // (and silently benching different content — see the close-decode-gap
         // plan's 2026-11-02 content-mismatch entry).
         var start: usize = 0;
-        if (!self.empty_think) {
+        if (!empty_think) {
             const instructions: ?[]const u8 = if (std.mem.eql(u8, self.reasoning_effort, "xhigh"))
                 chatml_reasoning_xhigh
             else if (std.mem.eql(u8, self.reasoning_effort, "low"))
@@ -237,7 +244,7 @@ pub const ChatTemplate = struct {
 
         if (add_generation_prompt) {
             try result.appendSlice(self.allocator, "<|im_start|>assistant\n");
-            if (self.empty_think) {
+            if (empty_think) {
                 try result.appendSlice(self.allocator, "<think>\n\n</think>\n\n");
             } else {
                 try result.appendSlice(self.allocator, "<think>\n");
@@ -403,6 +410,22 @@ pub const ChatTemplate = struct {
         }
     }
 };
+
+test "applyChatML: per-request enable_thinking override" {
+    const allocator = std.testing.allocator;
+    var tpl = ChatTemplate.initChatML(allocator);
+    const msgs = [_]ChatMessage{.{ .role = "user", .content = "Hi" }};
+    const off = try tpl.applyWithOptions(&msgs, true, null, true);
+    defer allocator.free(off);
+    try std.testing.expectEqualStrings("<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", off);
+    const dflt = try tpl.apply(&msgs, true);
+    defer allocator.free(dflt);
+    const on = try tpl.applyWithOptions(&msgs, true, null, false);
+    defer allocator.free(on);
+    try std.testing.expectEqualStrings(dflt, on);
+    try std.testing.expect(std.mem.endsWith(u8, on, "<|im_start|>assistant\n<think>\n"));
+    try std.testing.expect(!tpl.empty_think); // override never mutates the template
+}
 
 test "applyGlm: system+user+generation prompt" {
     const allocator = std.testing.allocator;
