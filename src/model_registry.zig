@@ -999,6 +999,7 @@ pub const Qwen38VTableAdapter = struct {
         return true;
     }
 
+    const df2_vocab_split_fast: i32 = 98304;
     const df2_vocab_split: i32 = 148288;
     const df2_vocab_trail: i32 = 248000;
 
@@ -1006,6 +1007,25 @@ pub const Qwen38VTableAdapter = struct {
         self.df2_recent_tokens[self.df2_recent_pos] = tok;
         self.df2_recent_pos = (self.df2_recent_pos + 1) % self.df2_recent_tokens.len;
         if (self.df2_recent_len < self.df2_recent_tokens.len) self.df2_recent_len += 1;
+    }
+
+    fn df2NativeVocabSplitForTokens(anchor: u32, recent: []const u32) i32 {
+        const fast = @as(u32, @intCast(df2_vocab_split_fast));
+        const slow = @as(u32, @intCast(df2_vocab_split));
+        const trail = @as(u32, @intCast(df2_vocab_trail));
+        var split = df2_vocab_split_fast;
+        if (anchor >= slow and anchor < trail) return 0;
+        if (anchor >= fast and anchor < trail) split = df2_vocab_split;
+        for (recent) |t| {
+            if (t >= slow and t < trail) return 0;
+            if (t >= fast and t < trail) split = df2_vocab_split;
+        }
+        return split;
+    }
+
+    fn df2NativeVocabSplit(self: *const Qwen38VTableAdapter, anchor: u32) i32 {
+        if (std.c.getenv("DMLX_NO_DF2_VOCAB_SUBSET") != null or self.df2_native == null) return 0;
+        return df2NativeVocabSplitForTokens(anchor, self.df2_recent_tokens[0..self.df2_recent_len]);
     }
 
     fn df2UseSubsetVocab(self: *const Qwen38VTableAdapter, anchor: u32) bool {
@@ -1139,7 +1159,7 @@ pub const Qwen38VTableAdapter = struct {
         for (1..8) |i| block_ids[i] = m.cfg.mask_token_id;
 
         const ctx_len: i32 = if (ring.isCompact()) @intCast(ring.fed) else @intCast(ring.ring_slots);
-        const use_subset: i32 = if (self.df2UseSubsetVocab(anchor)) 1 else 0;
+        const vocab_split = self.df2NativeVocabSplit(anchor);
 
         var front: df2_nv.DFlash2DraftFrontOut = undefined;
         const rc = df2_nv.dflash2_native_draft_front(
@@ -1148,7 +1168,7 @@ pub const Qwen38VTableAdapter = struct {
             @intCast(ring.fed),
             ctx_len,
             ring.capacity,
-            use_subset,
+            vocab_split,
             &rings,
             &front,
         );
@@ -2624,6 +2644,16 @@ fn llavaLoader(
 // ============================================================
 // Tests
 // ============================================================
+
+test "DFlash2 vocab tiers fall back from 96K to 148K to full" {
+    const select = Qwen38VTableAdapter.df2NativeVocabSplitForTokens;
+    try std.testing.expectEqual(@as(i32, 98304), select(42, &.{ 100, 200 }));
+    try std.testing.expectEqual(@as(i32, 98304), select(248000, &.{42}));
+    try std.testing.expectEqual(@as(i32, 148288), select(100000, &.{42}));
+    try std.testing.expectEqual(@as(i32, 148288), select(42, &.{ 100, 100000 }));
+    try std.testing.expectEqual(@as(i32, 0), select(148288, &.{42}));
+    try std.testing.expectEqual(@as(i32, 0), select(42, &.{ 100, 148288 }));
+}
 
 test "registry contains all registered architectures" {
     const expected = [_][]const u8{

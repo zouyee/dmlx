@@ -1,0 +1,33 @@
+TIMING start build
+warning: mlx-c not found via -Dmlx_prefix, MLX_C_PREFIX, or pkg-config; falling back to /opt/homebrew
+TIMING end build
+TIMING start server_load
+TIMING end server_load
+TIMING start short_greedy
+TIMING end short_greedy
+[short_greedy] prompt=50 comp=256 ttft=609.7ms decode=47.07 tok/s e2e=42.47 tok/s finish=length
+TIMING start short_sampled
+TIMING end short_sampled
+[short_sampled] prompt=81 comp=256 ttft=866.9ms decode=40.42 tok/s e2e=35.67 tok/s finish=length
+TIMING start ctx2k_greedy
+TIMING end ctx2k_greedy
+[ctx2k_greedy] prompt=2178 comp=256 ttft=16501.2ms decode=53.10 tok/s e2e=12.02 tok/s finish=length
+TIMING start ctx8k_sampled
+TIMING end ctx8k_sampled
+[ctx8k_sampled] prompt=8576 comp=256 ttft=66344.7ms decode=39.72 tok/s e2e=3.52 tok/s finish=length
+METRIC decode_tok_s=44.76
+METRIC short_greedy_tok_s=47.07
+METRIC short_greedy_ttft_ms=609.7
+METRIC short_sampled_tok_s=40.42
+METRIC short_sampled_ttft_ms=866.9
+METRIC ctx2k_greedy_tok_s=53.10
+METRIC ctx2k_greedy_ttft_ms=16501.2
+METRIC ctx8k_sampled_tok_s=39.72
+METRIC ctx8k_sampled_ttft_ms=66344.7
+METRIC peak_rss_gb=18.90
+METRIC draft_ms=11.65
+METRIC verify_ms=81.42
+METRIC accept_ms=0.38
+METRIC commit_ms=0.1
+METRIC accept_pct=42.9
+METRIC emit_per_verify=4.0

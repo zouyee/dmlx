@@ -1,0 +1,67 @@
+moe_kernel.metal compiled OK
+  rms_norm_rows (weightless)   max_abs_diff=0.000e+00  OK
+  rms_norm_rows (weighted)     max_abs_diff=1.192e-07  OK
+  rope_tail_interleaved        max_abs_diff=1.490e-08  OK
+  mla_sdpa_decode (+sink)      max_abs_diff=0.000e+00  OK
+  mla_sdpa_decode_f16 (+sink)  max_abs_diff=0.000e+00  OK
+  mla_sdpa_decode_f16in_f16out (multi-kv) max_abs_diff=0.000e+00  OK
+  dequant_matvec_affine B=1    max_abs_diff=0.000e+00  OK
+  dequant_matvec_affine B=2    max_abs_diff=0.000e+00  OK
+  dequant_matvec_affine B=3    max_abs_diff=0.000e+00  OK
+  dequant_matvec_affine B=5    max_abs_diff=0.000e+00  OK
+test_shared_expert_batch_chain:
+  shared batch chain B=1       max_abs_diff=3.638e-12  OK
+  shared batch chain B=2       max_abs_diff=3.638e-12  OK
+  shared batch chain B=3       max_abs_diff=3.638e-12  OK
+  shared batch chain B=5       max_abs_diff=3.638e-12  OK
+test_dequant_int8_e8m0:
+  int8_e8m0 matvec             max_abs_diff=7.629e-06  OK
+test_fused_gate_up_swiglu_int8_e8m0:
+  int8_e8m0 fused_gate_up_swiglu max_abs_diff=3.576e-07  OK
+test_bucket_mxfp4_gate_up_swiglu:
+  bucket_mxfp4_gate_up M=1     max_abs_diff=0.000e+00  OK
+  finite/tail/dispatch         dispatches=1 vs 1  OK
+  bucket_mxfp4_gate_up M=2     max_abs_diff=0.000e+00  OK
+  finite/tail/dispatch         dispatches=1 vs 2  OK
+  bucket_mxfp4_gate_up M=3     max_abs_diff=0.000e+00  OK
+  finite/tail/dispatch         dispatches=1 vs 3  OK
+  bucket_mxfp4_gate_up M=4     max_abs_diff=0.000e+00  OK
+  finite/tail/dispatch         dispatches=1 vs 4  OK
+test_bucket_mxfp4_down:
+  bucket_mxfp4_down M=1        max_abs_diff=0.000e+00  OK
+  finite/tail/dispatch         dispatches=1 vs 1  OK
+  bucket_mxfp4_down M=2        max_abs_diff=0.000e+00  OK
+  finite/tail/dispatch         dispatches=1 vs 2  OK
+  bucket_mxfp4_down M=3        max_abs_diff=0.000e+00  OK
+  finite/tail/dispatch         dispatches=1 vs 3  OK
+  bucket_mxfp4_down M=4        max_abs_diff=0.000e+00  OK
+  finite/tail/dispatch         dispatches=1 vs 4  OK
+  down target dispatch eq      max_abs_diff=0.000e+00  OK
+  target dispatch finite       OK
+  down target-shape M=1       bucket=0.375ms scalar=0.372ms budget<=15%  OK
+  down target-shape M=4       bucket=0.906ms scalar4=1.000ms speedup>=5%  OK
+test_bucket_gather_f32:
+  bucket_gather_f32 B=1 M=1 H=17 max_abs_diff=0.000e+00  OK
+  row/column tail canary       OK
+  bucket_gather_f32 B=2 M=2 H=256 max_abs_diff=0.000e+00  OK
+  row/column tail canary       OK
+  bucket_gather_f32 B=3 M=3 H=257 max_abs_diff=0.000e+00  OK
+  row/column tail canary       OK
+  bucket_gather_f32 B=5 M=5 H=513 max_abs_diff=0.000e+00  OK
+  row/column tail canary       OK
+  invalid token masked         OK
+test_bucket_combine_f32:
+  bucket_combine B=1 CPU       max_abs_diff=0.000e+00  OK
+  bucket_combine B=1 permute   max_abs_diff=0.000e+00  OK
+  finite/tail canary           OK
+  bucket_combine B=2 CPU       max_abs_diff=0.000e+00  OK
+  bucket_combine B=2 permute   max_abs_diff=0.000e+00  OK
+  finite/tail canary           OK
+  bucket_combine B=3 CPU       max_abs_diff=0.000e+00  OK
+  bucket_combine B=3 permute   max_abs_diff=0.000e+00  OK
+  finite/tail canary           OK
+  bucket_combine B=5 CPU       max_abs_diff=0.000e+00  OK
+  bucket_combine B=5 permute   max_abs_diff=0.000e+00  OK
+  finite/tail canary           OK
+
+RESULT: ALL KERNEL TESTS PASSED

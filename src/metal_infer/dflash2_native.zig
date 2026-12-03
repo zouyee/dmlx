@@ -95,7 +95,7 @@ pub extern "c" fn dflash2_native_draft_front(
     q_off: i32,
     ctx_len: i32,
     capacity: i32,
-    use_subset_vocab: i32,
+    vocab_split: i32,
     rings: [*]const DFlash2RingLayerView,
     out: *DFlash2DraftFrontOut,
 ) c_int;

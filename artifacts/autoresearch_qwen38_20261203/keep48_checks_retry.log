@@ -1,0 +1,43 @@
+warning: mlx-c not found via -Dmlx_prefix, MLX_C_PREFIX, or pkg-config; falling back to /opt/homebrew
+warning: mlx-c not found via -Dmlx_prefix, MLX_C_PREFIX, or pkg-config; falling back to /opt/homebrew
+warning: mlx-c not found via -Dmlx_prefix, MLX_C_PREFIX, or pkg-config; falling back to /opt/homebrew
+  bucket_mxfp4_gate_up M=4     max_abs_diff=0.000e+00  OK
+  finite/tail/dispatch         dispatches=1 vs 4  OK
+test_bucket_mxfp4_down:
+  bucket_mxfp4_down M=1        max_abs_diff=0.000e+00  OK
+  finite/tail/dispatch         dispatches=1 vs 1  OK
+  bucket_mxfp4_down M=2        max_abs_diff=0.000e+00  OK
+  finite/tail/dispatch         dispatches=1 vs 2  OK
+  bucket_mxfp4_down M=3        max_abs_diff=0.000e+00  OK
+  finite/tail/dispatch         dispatches=1 vs 3  OK
+  bucket_mxfp4_down M=4        max_abs_diff=0.000e+00  OK
+  finite/tail/dispatch         dispatches=1 vs 4  OK
+  down target dispatch eq      max_abs_diff=0.000e+00  OK
+  target dispatch finite       OK
+  down target-shape M=1       bucket=0.334ms scalar=0.327ms budget<=15%  OK
+  down target-shape M=4       bucket=0.884ms scalar4=0.930ms speedup>=5%  FAIL
+test_bucket_gather_f32:
+  bucket_gather_f32 B=1 M=1 H=17 max_abs_diff=0.000e+00  OK
+  row/column tail canary       OK
+  bucket_gather_f32 B=2 M=2 H=256 max_abs_diff=0.000e+00  OK
+  row/column tail canary       OK
+  bucket_gather_f32 B=3 M=3 H=257 max_abs_diff=0.000e+00  OK
+  row/column tail canary       OK
+  bucket_gather_f32 B=5 M=5 H=513 max_abs_diff=0.000e+00  OK
+  row/column tail canary       OK
+  invalid token masked         OK
+test_bucket_combine_f32:
+  bucket_combine B=1 CPU       max_abs_diff=0.000e+00  OK
+  bucket_combine B=1 permute   max_abs_diff=0.000e+00  OK
+  finite/tail canary           OK
+  bucket_combine B=2 CPU       max_abs_diff=0.000e+00  OK
+  bucket_combine B=2 permute   max_abs_diff=0.000e+00  OK
+  finite/tail canary           OK
+  bucket_combine B=3 CPU       max_abs_diff=0.000e+00  OK
+  bucket_combine B=3 permute   max_abs_diff=0.000e+00  OK
+  finite/tail canary           OK
+  bucket_combine B=5 CPU       max_abs_diff=0.000e+00  OK
+  bucket_combine B=5 permute   max_abs_diff=0.000e+00  OK
+  finite/tail canary           OK
+
+RESULT: KERNEL TESTS FAILED

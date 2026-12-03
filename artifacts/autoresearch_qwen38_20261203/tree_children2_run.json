@@ -1,0 +1,73 @@
+{
+  "mode": "core",
+  "model": "Qwen3.8-27B-4bit",
+  "decode_tok_s": 41.17,
+  "decode_all_gmean_tok_s": 41.17,
+  "peak_rss_gb": 18.9,
+  "dmlx_stats": {
+    "draft_ms": 11.9,
+    "verify_ms": 82.8,
+    "accept_ms": 0.4,
+    "commit_ms": 0.1,
+    "accept_pct": 39.6,
+    "emit_per_verify": 3.79
+  },
+  "cases": [
+    {
+      "id": "short_greedy",
+      "temperature": 0.0,
+      "thinking": false,
+      "prompt_tokens": 50,
+      "completion_tokens": 256,
+      "ttft_ms": 608.0,
+      "decode_s": 5.852,
+      "decode_tok_s": 43.57,
+      "e2e_tok_s": 39.63,
+      "finish_reason": "length",
+      "text": "```python\n\"\"\"\nLock-free-style ring buffer with overwrite-oldest semantics.\n\nThis implementation uses a single shared buffer with head/tail indices.\n\"Lock-free-style\" here means the core operations are atomic at the Python\nlevel (using a lock for thread safety, but the logic mimics lock-free\npatterns: no blocking on full, overwrite oldest on overflow).\n\nFeatures:\n- Fixed-capacity circular buffer\n- Overwrite-oldest: when full, new items evict the oldest\n- Batch push/pop for efficiency\n- Full type hints\n\"\"\"\n\nfrom __future__ import annotations\n\nimport threading\nfrom typing import Any, Generic, TypeVar\n\nT = TypeVar(\"T\")\n\n\nclass RingBuffer(Generic[T]):\n    \"\"\"\n    A fixed-capacity ring buffer that overwrites the oldest element\n    when the buffer is full.\n\n    Thread-safe via an internal lock. The 'lock-free-style' aspect\n    refers to the non-blocking semantics: push never blocks, it\n    always succeeds (overwriting if necessary).\n    \"\"\"\n\n    __slots__ = (\"_buf\", \"_head\", \"_tail\", \"_size\", \"_capacity\", \"_lock\")\n\n    def __init__(self, capacity",
+      "reasoning": ""
+    },
+    {
+      "id": "short_sampled",
+      "temperature": 0.8,
+      "thinking": true,
+      "prompt_tokens": 81,
+      "completion_tokens": 256,
+      "ttft_ms": 870.5,
+      "decode_s": 7.876,
+      "decode_tok_s": 32.38,
+      "e2e_tok_s": 29.27,
+      "finish_reason": "length",
+      "text": "",
+      "reasoning": "We need answer user: \"Compare tree-based speculative decoding with chain-based speculative decoding on Apple Silicon unified memory. Explain the bandwidth vs acceptance tradeoff and when tree verification wins.\"\n\nWe need produce final answer. Need think deeply.\n\nWe need compare tree vs chain speculative decoding on Apple Silicon unified memory. Need explain bandwidth vs acceptance tradeoff and when tree verification wins. Likely about LLM inference speculative decoding. Chain-based (linear) spec: propose a sequence of k tokens, verify in one pass over chain, compute logits for positions. Tree-based: propose a tree of candidate continuations (branching), verify all nodes in one pass via attention/mask, accepts longest prefix? Or maybe accepts best path? Tradeoff: tree increases number of tokens verified per step (width*depth) but increases compute/memory bandwidth due to more tokens in forward pass, especially Apple Silicon unified memory with limited memory bandwidth, model weights and KV cache reads dominate. Acceptance: tree can capture multiple candidate continuations, increase probability at least one branch is accepted? Actually tree speculative decoding (e.g. SpecInfer, SpecDec, Medusa?) uses tree attention to verify multiple candidate tokens at each position. It can improve acceptance length by exploring branching, especially when draft model uncertain, vocabulary"
+    },
+    {
+      "id": "ctx2k_greedy",
+      "temperature": 0.0,
+      "thinking": false,
+      "prompt_tokens": 2178,
+      "completion_tokens": 256,
+      "ttft_ms": 16971.2,
+      "decode_s": 4.893,
+      "decode_tok_s": 52.11,
+      "e2e_tok_s": 11.71,
+      "finish_reason": "length",
+      "text": "Based on the provided `README.md` excerpts, here are the 5 most concrete performance bottlenecks or architectural invariants observed, citing the specific file and symbols:\n\n1.  **SSD I/O Latency for Cold Experts (DeepSeek V4 Path)**\n    *   **File:** `README.md`\n    *   **Symbol/Context:** `DeepSeek V4 Flash + native expert streaming`, `NATIVE_SMELT_N=20`\n    *   **Observation:** The architecture explicitly relies on reading \"cold experts from SSD\" using `pread` because the full model (284B params) exceeds the 48GB unified memory budget. The bottleneck is the latency of asynchronous cold-expert loading from the SSD, which limits the effective completion speed to **1.24 tok/s** (compared to 43.2 tok/s for the Qwen path). The invariant is that only a bounded hot set (`NATIVE_SMELT_N=20`) resides in RAM, forcing frequent disk I/O for the remaining experts.\n\n2.  **GPU Synchronization Overhead in Speculative Decoding (Qwen3.8 Path)**\n    *   **File:** `README.md",
+      "reasoning": ""
+    },
+    {
+      "id": "ctx8k_sampled",
+      "temperature": 0.8,
+      "thinking": true,
+      "prompt_tokens": 8576,
+      "completion_tokens": 256,
+      "ttft_ms": 67723.1,
+      "decode_s": 6.528,
+      "decode_tok_s": 39.06,
+      "e2e_tok_s": 3.45,
+      "finish_reason": "length",
+      "text": "",
+      "reasoning": "We need answer user's request: \"Analyze the following codebase excerpt and identify the top 3 subtle edge cases around KV cache rollback, prefix snapshots, or streaming stop detection, explaining how to test each one:\n\n--- FILE: README.md ... --- FILE: src/speculative.zig ...\"\n\nWe need produce final answer. Need identify top 3 subtle edge cases around KV cache rollback, prefix snapshots, or streaming stop detection. Need explain how to test each one.\n\nWe only have README and partial src/speculative.zig. The excerpt cuts off in propose loop. Need infer from README: Qwen3.8 MTP path transactional commit and rollback of target and drafter state, adaptive depth, prefix snapshots, disk-persisted prefix snapshots, startup warmup replay, token-prefix-stable prompts, exact-prefix match, streaming speculative decoding, SSE, stop detection maybe max_tokens, stop strings? README mentions streaming, SSE, max_tokens=1 warmup replay. Code excerpt has speculative sampling acceptance, KVCacheStrategy, ScopedArrayArena, EAGLE propose. We need top 3 subtle edge cases. Need likely be specific and actionable. We can use known issues: KV cache rollback after speculative verification when target and drafter caches have different acceptance"
+    }
+  ]
+}

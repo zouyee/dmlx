@@ -112,6 +112,8 @@ static id<MTLComputePipelineState> df2_make_pso(id<MTLDevice> dev, id<MTLLibrary
     id<MTLComputePipelineState> pso_ring_sdpa_partial;
     id<MTLComputePipelineState> pso_ring_sdpa_reduce;
     id<MTLComputePipelineState> pso_topk;
+    id<MTLComputePipelineState> pso_topk_shard;
+    id<MTLComputePipelineState> pso_topk_merge;
 
     int32_t num_layers;
     int32_t H, I, nh, nkv, hd, vocab, block_size;
@@ -156,6 +158,8 @@ static id<MTLComputePipelineState> df2_make_pso(id<MTLDevice> dev, id<MTLLibrary
     id<MTLBuffer> buf_hp;         // [7, 256] f32
     id<MTLBuffer> buf_cand_ids;   // [7, 64] i32
     id<MTLBuffer> buf_unary;      // [7, 64] f32
+    id<MTLBuffer> buf_topk_part_ids;  // [7, 16, 64] i32
+    id<MTLBuffer> buf_topk_part_vals; // [7, 16, 64] f32
 
     // Observe scratch
     id<MTLBuffer> buf_tap_gather; // [8, 25600] bf16 (400 KB)
@@ -309,12 +313,15 @@ DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
         e->pso_ring_sdpa_partial = df2_make_pso(dev, lib, @"df2_ring_sdpa_partial");
         e->pso_ring_sdpa_reduce = df2_make_pso(dev, lib, @"df2_ring_sdpa_reduce");
         e->pso_topk = df2_make_pso(dev, lib, @"df2_topk");
+        e->pso_topk_shard = df2_make_pso(dev, lib, @"df2_topk_shard");
+        e->pso_topk_merge = df2_make_pso(dev, lib, @"df2_topk_merge");
 
         if (!e->pso_rmsnorm || !e->pso_qmm_k5120 || !e->pso_qmm_k5120_f32 ||
             !e->pso_qmm_k17408 || !e->pso_qmm_k25600 || !e->pso_qmm_k4096 ||
             !e->pso_swiglu_k5120 || !e->pso_conv_prepare || !e->pso_conv_finish_add ||
             !e->pso_observe_kv_write || !e->pso_qk_norm_rope ||
-            !e->pso_ring_sdpa_partial || !e->pso_ring_sdpa_reduce || !e->pso_topk) {
+            !e->pso_ring_sdpa_partial || !e->pso_ring_sdpa_reduce ||
+            !e->pso_topk || !e->pso_topk_shard || !e->pso_topk_merge) {
             return NULL;
         }
 
@@ -395,6 +402,8 @@ DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
         e->buf_hp = [dev newBufferWithLength:7 * 256 * 4 options:opt];
         e->buf_cand_ids = [dev newBufferWithLength:7 * 64 * 4 options:opt];
         e->buf_unary = [dev newBufferWithLength:7 * 64 * 4 options:opt];
+        e->buf_topk_part_ids = [dev newBufferWithLength:7 * 16 * 64 * 4 options:opt];
+        e->buf_topk_part_vals = [dev newBufferWithLength:7 * 16 * 64 * 4 options:opt];
 
         e->buf_tap_gather = [dev newBufferWithLength:8 * 25600 * 2 options:opt];
         e->buf_ctx_proj = [dev newBufferWithLength:8 * 5120 * 2 options:opt];
@@ -496,7 +505,7 @@ int dflash2_native_draft_front(
     int32_t q_off,
     int32_t ctx_len,
     int32_t capacity,
-    int32_t use_subset_vocab,
+    int32_t vocab_split,
     const DFlash2RingLayerView *rings,
     DFlash2DraftFrontOut *out
 ) {
@@ -678,12 +687,12 @@ int dflash2_native_draft_front(
         int32_t v_cur = e->vocab;
         int32_t v_split = 0;
         int32_t v_gap = 0;
-        if (use_subset_vocab && e->vocab_split > 0 && e->vocab_trail > e->vocab_split && e->vocab_trail < e->vocab) {
+        if (vocab_split > 0 && vocab_split <= e->vocab_split && e->vocab_trail > vocab_split && e->vocab_trail < e->vocab) {
             int32_t tail_n = e->vocab - e->vocab_trail;
-            v_cur = e->vocab_split + tail_n;
-            v_split = e->vocab_split;
-            v_gap = e->vocab_trail - e->vocab_split;
-            df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_xn, 0, &e->lm_head, e->buf_logits, 0, P, e->vocab_split, v_cur, 0, 0, 16);
+            v_cur = vocab_split + tail_n;
+            v_split = vocab_split;
+            v_gap = e->vocab_trail - vocab_split;
+            df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_xn, 0, &e->lm_head, e->buf_logits, 0, P, vocab_split, v_cur, 0, 0, 16);
             df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_xn, 0, &e->lm_head, e->buf_logits, 0, P, tail_n, v_cur, e->vocab_trail, e->vocab_split, 16);
         } else {
             df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_xn, 0, &e->lm_head, e->buf_logits, 0, P, e->vocab, e->vocab, 0, 0, 16);
@@ -692,20 +701,30 @@ int dflash2_native_draft_front(
         df2_enc_qmm_bn32(enc, e->pso_qmm_k5120_f32, e->buf_xn, 0, &e->selector_hp, e->buf_hp, 0, P, e->sel_rank, e->sel_rank, 0, 0, 8);
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        // Top-K + optional unary softcap on buf_logits [7, v_cur]
+        // Two-stage 16-shard Top-K + optional unary softcap on buf_logits [7, v_cur]
         {
             uint32_t tp[6] = {
                 (uint32_t)v_cur, (uint32_t)e->sel_topk,
                 (uint32_t)v_split, (uint32_t)v_gap,
                 df2_f32_bits(e->softcap), (uint32_t)e->softcap_after
             };
-            [enc setComputePipelineState:e->pso_topk];
+            [enc setComputePipelineState:e->pso_topk_shard];
             [enc setBuffer:e->buf_logits offset:0 atIndex:0];
-            [enc setBuffer:e->buf_cand_ids offset:0 atIndex:1];
-            [enc setBuffer:e->buf_unary offset:0 atIndex:2];
+            [enc setBuffer:e->buf_topk_part_ids offset:0 atIndex:1];
+            [enc setBuffer:e->buf_topk_part_vals offset:0 atIndex:2];
             [enc setBytes:tp length:sizeof(tp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)P, 1)
+            [enc dispatchThreadgroups:MTLSizeMake(16, (NSUInteger)P, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+            [enc setComputePipelineState:e->pso_topk_merge];
+            [enc setBuffer:e->buf_topk_part_ids offset:0 atIndex:0];
+            [enc setBuffer:e->buf_topk_part_vals offset:0 atIndex:1];
+            [enc setBuffer:e->buf_cand_ids offset:0 atIndex:2];
+            [enc setBuffer:e->buf_unary offset:0 atIndex:3];
+            [enc setBytes:tp length:sizeof(tp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)P, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         }
 
         [enc endEncoding];

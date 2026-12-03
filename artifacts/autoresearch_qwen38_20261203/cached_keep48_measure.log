@@ -1,0 +1,28 @@
+TIMING start short_greedy
+TIMING end short_greedy
+[short_greedy] prompt=50 comp=256 ttft=611.3ms decode=46.45 tok/s e2e=41.96 tok/s finish=length
+TIMING start short_sampled
+TIMING end short_sampled
+[short_sampled] prompt=81 comp=256 ttft=997.2ms decode=39.99 tok/s e2e=34.72 tok/s finish=length
+TIMING start ctx2k_greedy
+TIMING end ctx2k_greedy
+[ctx2k_greedy] prompt=2178 comp=256 ttft=16766.2ms decode=52.33 tok/s e2e=11.83 tok/s finish=length
+TIMING start ctx8k_sampled
+TIMING end ctx8k_sampled
+[ctx8k_sampled] prompt=8576 comp=256 ttft=66714.9ms decode=39.38 tok/s e2e=3.50 tok/s finish=length
+METRIC decode_tok_s=44.23
+METRIC short_greedy_tok_s=46.45
+METRIC short_greedy_ttft_ms=611.3
+METRIC short_sampled_tok_s=39.99
+METRIC short_sampled_ttft_ms=997.2
+METRIC ctx2k_greedy_tok_s=52.33
+METRIC ctx2k_greedy_ttft_ms=16766.2
+METRIC ctx8k_sampled_tok_s=39.38
+METRIC ctx8k_sampled_ttft_ms=66714.9
+METRIC peak_rss_gb=16.76
+METRIC draft_ms=12.97
+METRIC verify_ms=81.7
+METRIC accept_ms=0.82
+METRIC commit_ms=0.1
+METRIC accept_pct=42.9
+METRIC emit_per_verify=4.0

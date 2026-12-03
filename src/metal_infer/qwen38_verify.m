@@ -94,7 +94,8 @@ typedef struct {
     id<MTLComputePipelineState> p_sdpa_combine;
     id<MTLComputePipelineState> p_attn_out_gate;
     id<MTLComputePipelineState> p_attn_kv_compact;
-    id<MTLComputePipelineState> p_argmax;
+    id<MTLComputePipelineState> p_argmax_part;
+    id<MTLComputePipelineState> p_argmax_reduce;
 
     // Model dims
     int32_t num_layers;
@@ -124,6 +125,8 @@ typedef struct {
     id<MTLBuffer> buf_tap;         // [8, 5*5120] bf16
     id<MTLBuffer> buf_logits;      // [8, 248320] bf16
     id<MTLBuffer> buf_argmax;      // [8] i32
+    id<MTLBuffer> buf_argmax_pv;   // [8, 16] f32
+    id<MTLBuffer> buf_argmax_pi;   // [8, 16] i32
 
     // GDN scratch + per-layer verify tape
     id<MTLBuffer> buf_gdn_z;       // [8, 6144] bf16
@@ -400,11 +403,12 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     eng->p_sdpa_combine     = make_pso(dev, lib, "q38_sdpa_verify_combine");
     eng->p_attn_out_gate    = make_pso(dev, lib, "q38_attn_out_gate");
     eng->p_attn_kv_compact  = make_pso(dev, lib, "q38_attn_kv_compact");
-    eng->p_argmax           = make_pso(dev, lib, "q38_argmax_rows");
+    eng->p_argmax_part      = make_pso(dev, lib, "q38_argmax_part");
+    eng->p_argmax_reduce    = make_pso(dev, lib, "q38_argmax_reduce");
 
     if (!eng->p_embed_rmsnorm || !eng->p_qmm_ct2_k5120 || !eng->p_qmm_ct2_k6144 ||
         !eng->p_qmm_ct2_k17408 || !eng->p_qmm_swiglu ||
-        !eng->p_gdn_conv_post || !eng->p_sdpa_single || !eng->p_argmax) {
+        !eng->p_gdn_conv_post || !eng->p_sdpa_single || !eng->p_argmax_part || !eng->p_argmax_reduce) {
         return NULL;
     }
 
@@ -467,6 +471,8 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     eng->buf_tap         = [dev newBufferWithLength:MAX_L * 5 * eng->H * 2 options:sh];
     eng->buf_logits      = [dev newBufferWithLength:(size_t)MAX_L * (size_t)eng->V * 2 options:sh];
     eng->buf_argmax      = [dev newBufferWithLength:MAX_L * sizeof(int32_t) options:sh];
+    eng->buf_argmax_pv   = [dev newBufferWithLength:MAX_L * 16 * sizeof(float) options:sh];
+    eng->buf_argmax_pi   = [dev newBufferWithLength:MAX_L * 16 * sizeof(int32_t) options:sh];
 
     eng->buf_gdn_z       = [dev newBufferWithLength:MAX_L * 6144 * 2 options:sh];
     eng->buf_gdn_a       = [dev newBufferWithLength:MAX_L * 48 * 2 options:sh];
@@ -743,7 +749,8 @@ int qwen38_native_verify_tree(
 
                 // SDPA: 1-pass direct when kv_len <= 512, else GQA-6 L1-shared 8-split
                 int32_t kv_len = as->old_kv_len + L;
-                int32_t chunk = ((kv_len + 7) / 8 + 31) / 32 * 32;
+                int32_t target_splits = (kv_len <= 512) ? 1 : (kv_len <= 4096 ? 5 : 10);
+                int32_t chunk = ((kv_len + target_splits - 1) / target_splits + 31) / 32 * 32;
                 if (chunk < 512) chunk = 512;
                 if (chunk > 2048) chunk = 2048;
                 int32_t n_splits = (kv_len + chunk - 1) / chunk;
@@ -778,8 +785,8 @@ int qwen38_native_verify_tree(
                     [enc setBuffer:eng->buf_attn_mask offset:0 atIndex:4];
                     [enc setBuffer:eng->buf_sdpa_opart offset:0 atIndex:5];
                     [enc setBuffer:eng->buf_sdpa_mlpart offset:0 atIndex:6];
-                    [enc dispatchThreadgroups:MTLSizeMake(4, (NSUInteger)n_splits, 1)
-                        threadsPerThreadgroup:MTLSizeMake(768, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(12, (NSUInteger)n_splits, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     BARRIER();
 
                     [enc setComputePipelineState:eng->p_sdpa_combine];
@@ -879,12 +886,20 @@ int qwen38_native_verify_tree(
         // Optional greedy argmax inside the exact same command buffer
         if (in->compute_argmax) {
             uint32_t V_u32 = (uint32_t)eng->V;
-            [enc setComputePipelineState:eng->p_argmax];
+            [enc setComputePipelineState:eng->p_argmax_part];
             [enc setBuffer:eng->buf_logits offset:0 atIndex:0];
-            [enc setBuffer:eng->buf_argmax offset:0 atIndex:1];
-            [enc setBytes:&V_u32 length:sizeof(V_u32) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)L, 1, 1)
+            [enc setBuffer:eng->buf_argmax_pv offset:0 atIndex:1];
+            [enc setBuffer:eng->buf_argmax_pi offset:0 atIndex:2];
+            [enc setBytes:&V_u32 length:sizeof(V_u32) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(16, (NSUInteger)L, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            BARRIER();
+            [enc setComputePipelineState:eng->p_argmax_reduce];
+            [enc setBuffer:eng->buf_argmax_pv offset:0 atIndex:0];
+            [enc setBuffer:eng->buf_argmax_pi offset:0 atIndex:1];
+            [enc setBuffer:eng->buf_argmax offset:0 atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)L, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         }
 
         [enc endEncoding];

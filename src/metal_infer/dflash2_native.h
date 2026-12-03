@@ -104,7 +104,7 @@ int dflash2_native_draft_front(
     int32_t q_off,             // ring.fed
     int32_t ctx_len,           // ring.fed (compact) or ring_slots (full window)
     int32_t capacity,
-    int32_t use_subset_vocab,
+    int32_t vocab_split,       // 0 = full; 98304 or 148288 = active subset rows
     const DFlash2RingLayerView *rings,
     DFlash2DraftFrontOut *out
 );
