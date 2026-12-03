@@ -1,7 +1,7 @@
 # DFlash2 native fused QKV 减重设计
 
 日期：2026-12-03
-状态：路线 A 已获批准，书面 spec 待审阅
+状态：已审阅并执行；实验 NO_GO，源码已完整撤销
 
 ## 目标
 
@@ -110,3 +110,11 @@ Q 使用 `row_stride=6144, col_offset=0`；K 使用 `row_stride=6144, col_offset
 ## 验收边界
 
 本轮保留只代表 fused QKV 是有价值的局部减重，不代表“全面超越 Splash”已经完成。最终优化仍需单独达到 short greedy ≥49.71 tok/s、Core GMean 不回退、E[t] 约 4.0、greedy 逐字一致和 sampled 无退化；剩余差距决定是否需要新的低寄存器 QMM 设计。
+
+## 实验结果（2026-12-03）
+
+候选提交 `dfb1b73` 完成 A1/B1/B2/A2 测量后判定 NO_GO，并由 `b1b2976` 完整撤销。基线 short greedy 为 46.96/46.72 tok/s，候选为 46.39/46.84 tok/s；中位数变化为 **−0.225 tok/s**，未达到 +0.10 tok/s 门槛。Core GMean 中位数从 44.115 提升到 44.385，但不能抵消 short-greedy 和 sampled 门槛失败。
+
+greedy 输出逐字一致，short/ctx2k greedy E[t] 分别保持 3.46/3.75，完整 `make test` 没有新增失败。独立 kernel 套件通过；`.auto/checks.sh` 内既有 bucket-down 相对性能门槛两次失败，单独正确性和 greedy 核验通过。正常路径没有 `native_front_ms` 日志，因为 `DMLX_DF2_PROF` 会同时启用 Metal 强制同步，因此未伪造该分项数据。
+
+完整原始产物和机器判定保存在 `artifacts/dflash2_native_fused_qkv_20261203/verdict.json`。路线 A 不保留 84.375 MiB 权重复制；下一轮按既定约束转向新的低寄存器 kernel 设计，不继续扫描 fused QKV 几何参数。
