@@ -1,0 +1,62 @@
+# 动态权重 ANE FFN 隔离微基准设计
+
+日期：2026-12-03
+状态：方案 A 已选择，书面 spec 待审阅
+
+## 目标
+
+在不启动 dmlx serving、不加载 27B 模型、不改变默认配置的前提下，验证一个固定 shape 的 ANE FFN program 能否通过动态 INT8 surfaces 连续服务 64 层不同权重，并明确 aned 的内存增长与 unload 回收行为。
+
+本实验只回答“动态权重架构是否可行”。它不是 TTFT 优化提交，不直接接入 GPU staging 或真实 prefill，也不恢复 `DMLX_ANE_FFN=1` 的静态模型路径。
+
+## 必须保留的架构约束
+
+- 禁止 192 个静态 `.mlmodelc`、逐层 `modelWithContentsOfURL` 和第二份完整模型权重。
+- 只编译、加载一个 program；64 次评估都复用该 program 和同一组输出/激活 surfaces。
+- 权重是每次评估可替换的输入，双缓冲交替使用；第 0、31、63 层必须能被输出证明是不同权重，而非编译期常量。
+- 使用 AppleNeuralEngine 私有接口前检查类、selector 和 type encoding；接口不可用或签名变化即 NO_GO，不回退到静态 CoreML。
+- 使用 Hadamard rotation 和逐行 scale 控制 W8A8 异常值，保留 ANE 中间值范围约束，不把未经处理的 Q4 直接交给 ANE。
+
+## 微基准组成
+
+新增独立测试 harness 和运行脚本：
+
+- `tests/test_ane_dynamic_ffn.m`：MIL program 生成、私有 API 检查、surface 生命周期、评估与 CPU reference。
+- `scripts/test_ane_dynamic_ffn.sh`：仅编译并运行该 harness，保存日志，不启动模型服务。
+
+固定形状为 `M=1024, hidden=5120, intermediate=17408`，与 Qwen3.8 FFN 一致。首轮只实现一个固定行数 function，不扫描 shape、channel share 或输出 block。
+
+### 数据与执行序列
+
+1. 创建一份 MIL program 和两套权重 surfaces，记录 program 编译、load、evaluate、unload 次数。
+2. 对 layer 0..63 生成确定性、低幅度的不同 Q4 风格权重和逐行 scale，交替写入两套动态 surfaces。CPU staging 仅用于架构验证，单独计时，不能冒充最终 GPU staging 性能。
+3. 每层调用同一个 ANE procedure，复用激活和输出 surfaces。不得重新编译或重新加载 program。
+4. 对第 0、31、63 层的前 8 行计算 CPU reference，避免全矩阵 CPU 成本掩盖 ANE 测量。比较 gate、up、SwiGLU 和 down 的输出。
+5. 在第 0、16、32、48、63 层后采样进程与 aned RSS，最后 unload 并再次采样。保存编译、加载、各层评估和 unload 的独立耗时。
+6. 再执行一次完整流程，以区分稳定回收与偶然波动。运行期间不得同时启动其他 ANE 工作负载。
+
+原始日志保存到 `artifacts/ane_dynamic_ffn_probe_20261203/`，包含 MIL 元数据、API 检查、执行计数、RSS 时间序列、数值误差和分层耗时。
+
+## 数值验收
+
+- 三个抽样层的 gate/up/SwiGLU/down 输出均有限，无 NaN/Inf、越界或 Metal/ANE 错误。
+- 相对 RMS 误差按 Splash 的 FFN 检查口径不得超过 10%，并分别报告每层误差，不能用三层平均掩盖失败。
+- 输出必须随权重变化；若三层输出一致或 program 实际读取静态权重，立即判失败。
+- 本微基准的近似误差只用于架构筛选，不代表允许 serving 输出近似。真实接入仍必须另行通过 greedy 逐字一致和 sampled 精确拒绝采样，任何文本或语义退化都阻止默认启用。
+
+## 内存与稳定性验收
+
+两次运行均需满足：
+
+- compile=1、load=1、evaluate=64、unload=1；无额外 `.mlmodelc` 写入。
+- 第 32 层到第 63 层不得呈单调 RSS 增长；最终 aned RSS 增量不得超过 **2 GiB**。
+- unload 后残余增量不得超过峰值增量的 **25%**；若 RSS 受系统其他活动影响，必须保留原始时间序列并解释为不可判定，不能挑选最低值放行。
+- 无 watchdog、整机重启、Metal/ANE timeout、崩溃或不可恢复错误。
+
+内存门槛只用于微基准，不代表 27B 模型的最终 wired-memory 预算。后续真实接入仍须满足 peak RSS ≤34 GB，并为 MLX GPU wired_limit 与 ANE/IOSurface 设置统一余量。
+
+## go/no-go 与后续边界
+
+只有数值、执行计数、内存和稳定性全部通过，才允许编写下一阶段设计：GPU 上的 Q4→INT8 动态转换、双缓冲事件同步、GPU/ANE FFN 分工和真实 prefill 性能 ABBA。下一阶段必须重新评审性能与端到端正确性，不由本 spec 自动授权。
+
+任一门槛失败即停止，不接入 serving，不生成静态替代实现，不继续扫描 program shape。保存 harness 和原始日志作为 NO_GO 证据；若失败涉及私有接口或 ANE 运行时，后续优先回到 GPU-only prefill，而不是反复重启 aned。
