@@ -1,7 +1,7 @@
 # Qwen3.8 native verify staged-weight QMM 重验证与单算子实验设计
 
 日期：2026-12-03  
-状态：方案已获批准，书面 spec 待审阅
+状态：已审阅并执行；第一阶段 NO_GO，未进入 native 移植
 
 ## 背景与目标
 
@@ -97,3 +97,12 @@ native 实验通过独立开关 `DMLX_Q38_VERIFY_MLP_DOWN_TILED=1` 启用。未�
 - 不触碰 main 工作区，不在本实验中合并到 main。
 
 若第一阶段失败，方案 B（GDN qkv/z/a/b group fusion）只能作为后续独立设计重新评估，不在本实验中顺带实施。
+
+## 实验结果（2026-12-03）
+
+第一阶段已完成并判定 **NO_GO**，未进入 native `mlp_down` 移植。benchmark-only 逐位比较由提交 `99948da` 保留，生产 QMM 路由和 native verify 源码均未修改。
+
+- `run-bench-verify-sg8` 覆盖全部 shape 和 M=4/6/8，plain 与 tiled 输出的 bf16 位模式不匹配数均为 **0**。
+- 24 份轮换权重的冷循环 B1/B2 中，`gdn_qkv` 为 **151/152 GB/s**，`mlp_gate` 为 **149/150 GB/s**，`mlp_up` 为 **147/146 GB/s**。六项均低于 200 GB/s 门槛，因此即使逐位一致也不允许进入第二阶段。
+- 原始 ABBA 日志、`sg8_bitwise.log` 和 `gate_verdict.txt` 保存在 `artifacts/qwen38_native_staged_qmm_20261203/`；机器判定为 `verdict=NO_GO`。
+- 条件任务 4–7 均未执行，不声称 native oracle、端到端性能或 Metal 回归已经验证。staged-weight QMM 路线关闭，不重复重测同一数据流。
