@@ -515,6 +515,19 @@ int dflash2_native_draft_front(
         df2_refresh_ring_cache(e, rings);
 
         const double t0 = df2_now_ms();
+        static int prof_flag = -1;
+        if (prof_flag < 0) prof_flag = (getenv("DMLX_DF2_PROF") != NULL) ? 1 : 0;
+        const int do_prof = prof_flag;
+        double p_layers = 0, p_lm_selector = 0, p_topk = 0, p_readback = 0;
+        double prof_tp = t0;
+        #define PROF_FLUSH(ACC) do { if (do_prof) { \
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted]; \
+            if (cb.status != MTLCommandBufferStatusCompleted) return -3; \
+            const double _df2_now = df2_now_ms(); \
+            (ACC) += _df2_now - prof_tp; prof_tp = _df2_now; \
+            cb = [e->queue commandBuffer]; \
+            enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; \
+        } } while (0)
         const int32_t L = e->block_size; // 8
         const int32_t P = L - 1;         // 7
 
@@ -678,6 +691,7 @@ int dflash2_native_draft_front(
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
+        PROF_FLUSH(p_layers);
 
         // Final RMSNorm on rows 1..7 -> buf_xn [7, 5120]
         df2_enc_rmsnorm(enc, e->pso_rmsnorm, e->buf_h, e->final_norm, e->buf_xn, (uint32_t)e->H, e->rms_eps, 1, (uint32_t)P);
@@ -700,6 +714,7 @@ int dflash2_native_draft_front(
         // selector_hidden_projection: [7, 5120] -> [7, 256] f32
         df2_enc_qmm_bn32(enc, e->pso_qmm_k5120_f32, e->buf_xn, 0, &e->selector_hp, e->buf_hp, 0, P, e->sel_rank, e->sel_rank, 0, 0, 8);
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        PROF_FLUSH(p_lm_selector);
 
         // Two-stage 16-shard Top-K + optional unary softcap on buf_logits [7, v_cur]
         {
@@ -726,6 +741,7 @@ int dflash2_native_draft_front(
             [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)P, 1)
                 threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         }
+        PROF_FLUSH(p_topk);
 
         [enc endEncoding];
         [cb commit];
@@ -737,7 +753,14 @@ int dflash2_native_draft_front(
         memcpy(out->cand_ids, [e->buf_cand_ids contents], pk_count * sizeof(int32_t));
         memcpy(out->unary, [e->buf_unary contents], pk_count * sizeof(float));
         memcpy(out->hp, [e->buf_hp contents], pr_count * sizeof(float));
+        if (do_prof) p_readback = df2_now_ms() - prof_tp;
         out->gpu_ms = df2_now_ms() - t0;
+        if (do_prof) {
+            fprintf(stderr,
+                "[DF2_NATIVE_STAGE_PROF] layers_ms=%.3f lm_selector_ms=%.3f topk_ms=%.3f readback_ms=%.3f total_ms=%.3f vocab_split=%d\n",
+                p_layers, p_lm_selector, p_topk, p_readback, out->gpu_ms, vocab_split);
+        }
+        #undef PROF_FLUSH
         return 0;
     }
 }
