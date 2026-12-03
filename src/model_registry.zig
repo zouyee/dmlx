@@ -1144,7 +1144,7 @@ pub const Qwen38VTableAdapter = struct {
         temperature: f32,
         seed: u64,
     ) !qwen38_dflash2.DraftTree {
-        const prof = std.c.getenv("DMLX_DF2_PROF") != null;
+        const prof = std.c.getenv("DMLX_DF2_PROF") != null or std.c.getenv("DMLX_DF2_HOST_PROF") != null;
         const t0 = if (prof) df2Now() else 0;
         const eng = self.df2_native.?;
         const m = self.dflash2.?;
