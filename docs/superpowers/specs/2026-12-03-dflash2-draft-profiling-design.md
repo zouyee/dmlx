@@ -75,7 +75,7 @@ GDN group fusion、QMM 几何、tree children 和自适应深度均不在本轮�
 4. 按顺序 `RequestLog` 和 prompt/generated token 数校验 warmup、short greedy、short sampled、ctx2k greedy、ctx8k sampled 的映射。无法唯一映射时停止解析。
 5. 汇总 short greedy 的 `setup_ms`、`native_front_ms`、`codebook_ms`、`tree_select_ms` 和 `host_total_ms`：两轮各自块数、中位数、范围，以及两轮合并中位数。记录 `front_gpu_ms` 和 vocab split 分布作为诊断证据。
 6. 写入 `profile_summary.json`。若块缺失、请求映射不一致、任一分段为负，或 `host_total_ms` 与四项之和的中位数差超过 0.5 ms，判为测量错误。
-7. 若两轮最大分项不同，或同一分项中位数满足 `abs(a-b)/max(a,b) > 0.20`，判定不稳定，不选择路线。
+7. 若两轮最大分项不同，判定不稳定，不选择路线。对同一分项，只有当中位数同时满足 `abs(a-b)/max(a,b) > 0.20` 和 `abs(a-b) > 0.1 ms` 时才判定不稳定；不超过 0.1 ms 的绝对差异视为计时分辨率噪声。
 
 ## 后续决策规则
 

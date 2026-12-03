@@ -269,9 +269,13 @@ try:
         key: relative_difference(parsed['run1']['metrics'][key]['median'], parsed['run2']['metrics'][key]['median'])
         for key in components
     }
+    absolute = {
+        key: abs(parsed['run1']['metrics'][key]['median'] - parsed['run2']['metrics'][key]['median'])
+        for key in components
+    }
     stable = (
         parsed['run1']['largest_component'] == parsed['run2']['largest_component']
-        and all(value <= 0.20 for value in relative.values())
+        and all(relative[key] <= 0.20 or absolute[key] <= 0.10 for key in components)
     )
     combined_records = records['run1'] + records['run2']
     combined = {key: stats(combined_records, key) for key in (*components, 'front_gpu_ms', 'host_total_ms')}
@@ -295,6 +299,7 @@ try:
         'stability': {
             'stable': stable,
             'relative_median_differences': {key: round(value, 4) for key, value in relative.items()},
+            'absolute_median_differences_ms': {key: round(value, 4) for key, value in absolute.items()},
             'same_largest_component': parsed['run1']['largest_component'] == parsed['run2']['largest_component'],
         },
         'largest_component': largest,
