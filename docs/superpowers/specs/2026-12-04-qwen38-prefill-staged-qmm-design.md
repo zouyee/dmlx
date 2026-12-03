@@ -111,6 +111,16 @@ GO 后才考虑默认启用；NO_GO 完整撤销 serving 改动。扩展 gate/up
 - 本机为 **Apple M4 Pro / 20 GPU cores / Apple9**。`runtime/ops/KernelCalibration.hpp:427-440` 明确 Apple9 的 `decodeInt8FromRows=kNever`、`.prefillInt8=false`；因此本机 Splash 的大 M GPU prefill 不走 INT8 activation tile。INT8 GPU 路径不是剩余 TTFT 差距的解释。
 - `docs/performance.md` 和 `dev/benchmarks/upstream-loading.md` 说明 MLX 来源在加载时改为 GGUF 目标使用的 weight image/layout，再运行相同 kernels。已否决的 direct-MLX-codes MPP tile 不能代表 Splash 的 repacked-weight tile；两条数据流不能混为同一实验。
 - Splash 默认对 dense 模型的长 prompt 启用 ANE FFN split，`--disable-ane` 才强制 GPU-only。`docs/internals.md:1691-1717` 描述 1024 行以上把 FFN 与下一半 mixer 重叠；`:1775-1779` 记录 M4 MacBook Air 上 split prefill 快 77–93%。这说明 ANE 是主要候选收益来源，但这些数字不是本机 M4 Pro 的测量。
-- 当前 `.auto/prompt.md` 只保存 Splash 1.7.5 的结果表，没有记录当时命令是否包含 `--disable-ane`。本机 `build/splash` 仅含 native 引擎，HTTP wrapper 和 `build/engine-tests` 不存在，因此本轮没有执行 Splash 默认/禁用 ANE 的同提示 A/B，也不声称 7.1s/26.0s 基线一定包含 ANE。
+- 原 `.auto/prompt.md` 只保存 Splash 1.7.5 的结果表，没有记录当时命令是否包含 `--disable-ane`，因此需要用同机 A/B 验证，而不能从结果表推断。
 
-后续优先获取同机 Splash 默认与 `--disable-ane` 的原始 TTFT，再决定 repacked-weight GPU tile 或 ANE 架构工作的价值；在此之前不开启新的 GPU 几何扫描。
+## Splash ANE 同机 A/B 实测（2026-12-04）
+
+使用仓库内 HTTP wrapper、同一 MLX checkpoint、同一 DFlash2 和同一 `.auto/bench_qwen38_df2.py --mode core`，关闭 SSD cache，分别运行默认与 `--disable-ane`。源码为 `1.7.5-5-g150a5c52`；1.7.5 之后的五个提交只有 server recovery 和 CI/test 变化，没有模型或 Metal kernel 改动。
+
+- 默认路径日志确认：GPU family 9 上 activation **bf16 throughout**；ANE share 为 512 行以上 **0.74**，1024 行以上 two-step **0.97**。
+- 默认 TTFT：2k **7338.9 ms**，8k **27120.5 ms**，接近原基线 7.1/26.0 秒。
+- `--disable-ane` TTFT：2k **16451.6 ms**，8k **63621.9 ms**；日志明确 `The GPU runs the prefill FFN alone`，GPU activation 仍为 BF16。
+- ANE 带来的加速：2k **2.242× / TTFT 减少 55.39%**，8k **2.346× / 减少 57.37%**。
+- dmlx 同协议 GPU-only 参考为 2k **16577.3 ms**、8k **66578.9 ms**，相对 Splash GPU-only 仅慢 **0.76% / 4.65%**。相对 Splash 默认则慢 **2.259× / 2.455×**。
+
+结论：主要 TTFT 差距由 ANE split 解释，不是 GPU INT8，也不是 Splash repacked-weight GPU tile 本身。继续扫描 GPU prefill QMM 几何或移植同类 tile 无法解决这约 2.2–2.5 倍差距。原始 server/console/JSON、协议和机器判定保存在 `artifacts/splash_ane_ttft_20261204/`。动态 ANE 微基准既有 NO_GO 不被此次归因推翻，本轮未修改 dmlx serving。
