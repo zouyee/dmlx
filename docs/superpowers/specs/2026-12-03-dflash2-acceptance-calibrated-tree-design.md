@@ -1,7 +1,7 @@
 # DFlash2 接受率校准 greedy tree 设计
 
 日期：2026-12-03
-状态：静态 prior 路线已选择，书面 spec 待审阅
+状态：已执行；实验 NO_GO，候选已完整撤销
 
 ## 目标
 
@@ -77,3 +77,9 @@
 ## 范围
 
 允许修改 `src/models/qwen38_dflash2.zig` 的 tree 评分和对应测试、`src/engine/engine_loop.zig` 的实验开关传递（如现有签名无法直接传递），以及测量产物和文档。不得修改 QMM、DFlash2 forward、verify kernel、accept/commit 数值语义、ANE、Splash 或 main。
+
+## 实验结果（2026-12-03）
+
+候选提交 `10b0290` 完成 A1/B1/B2 后，由 `53ef123` 完整撤销。B2 的 short_greedy 在字符 903 与 golden 不一致，直接触发正确性 NO_GO，因此未继续 A2、完整 `make test` 或 MLA 回归。候选 short greedy 为 45.90/46.04 tok/s，中位数相比 A1 的 46.74 下降 0.77 tok/s；short E[t] 从 4.06 降为 4.02，未体现接受率收益。sampled 路径和节点预算未改变。
+
+独立 kernel 套件最终通过；`.auto/checks.sh` 正确性检查失败，原始日志与机器判定保存在 `artifacts/dflash2_accept_calibrated_tree_20261203/verdict.json`。不进入在线 VerifyBudget 拟合或参数扫描，后续转向 prefill/TTFT 的结构性收益。
