@@ -1,7 +1,7 @@
 # Qwen3.8 大 M prefill BF16 staged QMM 微门槛设计
 
 日期：2026-12-04
-状态：auto-research 既定方向内设计已确认，待实施
+状态：已执行；微门槛 NO_GO，未接入 serving
 
 ## 目标
 
@@ -93,3 +93,15 @@ GO 后才考虑默认启用；NO_GO 完整撤销 serving 改动。扩展 gate/up
 允许新增 benchmark harness、对应脚本、原始测量产物和文档。第一阶段不得修改 `src/models/qwen38.zig`、`src/models/verify_qmm.zig`、native verify、ANE、模型权重、Splash 或 main 工作区。
 
 本轮即使通过也只证明一个固定大 M QMM 数据流有潜力，不宣称全面超越 Splash。最终仍须完成所有 Core/case、2k/8k TTFT、正确性、内存和回归验收。
+
+## 实验结果（2026-12-04）
+
+结论：**NO_GO**。benchmark、harness 脚本和固定 build target 已保留，生产模型/QMM/native verify 未修改，第二阶段未执行。
+
+- 固定 random key 为 12345，两次独立正确性运行逐项一致：非有限输出为 0，完整输出 RMS diff **0.000125351**。
+- CPU 参考：stock max/RMS error **0.000302813 / 0.000111882**，候选 **0.000221636 / 0.000081224**；候选数值门槛通过。
+- A1/A2 stock：**14.324625 / 14.241922 ms**；B1/B2 候选：**14.522127 / 14.316153 ms**。
+- ABBA 中位数：A **14.283273 ms**，B **14.419140 ms**，候选回退 **0.951%**，与 20% 改善门槛相反；改善量也未超过 baseline spread。
+- 初次 grid 配置把 y 维误写为 `80*128`，导致越界 scale 读取和非有限输出。零 stage、packed-only、scale-only、单 buffer 等诊断已保留原始日志；修正为 y=80 后，双缓冲候选数值稳定通过，该诊断不用于性能结论。
+
+原始产物与机器判定保存在 `artifacts/qwen38_prefill_staged_qmm_20261204/verdict.json`。按预案关闭当前直接 MLX 权重 + 固定 MPP tile 路线，不扫描其他行列/K-step，不保留 serving 性能开关。
