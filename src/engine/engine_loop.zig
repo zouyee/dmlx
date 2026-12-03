@@ -3268,6 +3268,8 @@ pub const EngineLoop = struct {
             // ---- DFlash2 tree verify round ----
             if (tree_mode) tree_blk: {
                 const anchor = t_next.token;
+                const round_draft_ns0 = prof_draft_ns;
+                const round_verify_ns0 = prof_verify_ns;
                 var dt = if (!greedy and mtp.draftTreeSampled != null)
                     mtp.draftTreeSampled.?(self.model.ptr, anchor, df2_tree_max_nodes, df2_tree_children, req.sampler.temperature, tree_sample_seed) catch |err| {
                         std.log.warn("EngineLoop: DF2 sampled tree draft failed ({}); falling back to chain rounds", .{err});
@@ -3395,6 +3397,17 @@ pub const EngineLoop = struct {
                 drafts_proposed += ttoks.items.len;
                 if (std.c.getenv("DMLX_MTP_DEBUG") != null) {
                     std.debug.print("MTP tree round: N={d} path={d} t={d} t'={d}\n", .{ ttoks.items.len, path.items.len - 1, anchor, ams[cur] });
+                }
+                if (greedy and std.c.getenv("DMLX_DF2_ROUND_TRACE") != null) {
+                    const trace_draft_ms = @as(f64, @floatFromInt(prof_draft_ns - round_draft_ns0)) / 1e6;
+                    const trace_verify_ms = @as(f64, @floatFromInt(prof_verify_ns - round_verify_ns0)) / 1e6;
+                    std.debug.print("DF2_ROUND_TRACE {{\"generated\":{d},\"tokens\":[", .{total_generated});
+                    for (ttoks.items, 0..) |token, i| std.debug.print("{s}{d}", .{ if (i == 0) "" else ",", token });
+                    std.debug.print("],\"parents\":[", .{});
+                    for (tpars.items, 0..) |parent, i| std.debug.print("{s}{d}", .{ if (i == 0) "" else ",", parent });
+                    std.debug.print("],\"path\":[", .{});
+                    for (path.items, 0..) |row, i| std.debug.print("{s}{d}", .{ if (i == 0) "" else ",", row });
+                    std.debug.print("],\"draft_ms\":{d:.6},\"verify_ms\":{d:.6}}}\n", .{ trace_draft_ms, trace_verify_ms });
                 }
 
                 // Emit accepted path tokens (capped at max_tokens), then the
