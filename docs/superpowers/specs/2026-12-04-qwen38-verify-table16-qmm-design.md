@@ -1,11 +1,11 @@
 # Qwen3.8 native verify Table16 QMM 设计
 
 日期：2026-12-04
-状态：auto-research 既定方向内设计已确认，待实施
+状态：已执行；微门槛 NO_GO，未接入 native
 
 ## 目标
 
-为 Qwen3.8-27B-4bit + DFlash2 的 native verify 验证一种真正不同的 QMM 数据流：把最多 8 行 BF16 activation 预排成 Table16/Xᵀ fragment 布局，Q4 权重操作数直接进入 simdgroup matrix 运算，scale/bias 在固定顺序的 FP32 epilogue 中应用。
+为 Qwen3.8-27B-4bit + DFlash2 的 native verify 验证一种不同的 QMM 数据流：把最多 8 行 BF16 activation 预排成适配现有 `fm/g/i` 调度的 Table16/Xᵀ fragment 布局，以短生命周期 matrix fragment 和普通 FP32 accumulator 执行 Q4 QMM，同时保持原有逐操作 dequant 和 scale/bias 顺序。
 
 本轮先以固定的 `mlp_down: M=8, K=17408, N=5120, Q4/GS64` 做微门槛。只有微基准的收益和数值同时通过，才接入 native verify；不预设成功，不同时改其他 projection，不扫描 tile 几何。
 
@@ -13,7 +13,7 @@
 
 - 正常 short-greedy 每轮 verify 约 82–86 ms，Q4 QMM 仍是主体；最终 short greedy 门槛为 >49.71 tok/s。
 - staged-weight 微门槛已经完成并判 NO_GO：逐位一致，但六个冷循环大 shape 结果仅 146–152 GB/s，未进入 native 移植。结果见 `artifacts/qwen38_native_staged_qmm_20261203/gate_verdict.txt`。
-- 当前 `q38_qmm_sg8_ct2_k17408` 直接从普通行主序 activation 多次装载 X，并在每个 64 输入 group 内把 scale/bias 编入权重 MMA；Table16 使用不同的 activation fragment 布局、权重操作数共享和 epilogue，不是重跑 staged threadgroup weight。
+- 当前 `q38_qmm_sg8_ct2_k17408` 直接从普通行主序 activation 多次装载 X，并在每个 64 输入 group 内把 scale/bias 编入权重 MMA；最终候选只改变 activation fragment 布局和 accumulator 生命周期，保留这一 dequant 顺序，不是重跑 staged threadgroup weight。
 - Splash 的 Apple9 register tile 在 `runtime/metal/kernels/common/gguf_sgmatrix.h` 和 `runtime/metal/kernels/decode/linear_gguf_sgmatrix.metal` 实现了 Table16。这里只作算法参照；若复制代码，保留 Apache-2.0 归属，不引入 Splash runtime 依赖。
 
 三条候选路线的取舍：
@@ -40,8 +40,8 @@
 
 B 臂包含两个 kernel：
 
-1. `prepare`：每次读入 `[8,K]` BF16，按 64 输入 span 写成 8 行 Xᵀ fragment 表，同时预计算每个 32 输入分段的 sums；同一 GS64 group 的两个 32 输入和共同构成 bias 项。索引公式以 Splash 的 `xt_offset`/`klogical` 为参照，但只保留 MLX affine Q4/GS64 所需部分。
-2. `qmm`：直接读取现有 Q4 codes、scales、biases，不复制或重打包权重。每个 simdgroup 以固定顺序完成 32 输入 MMA chain，再在 FP32 中应用 scale/bias；输出列和行必须完整覆盖，不允许越界或尾行复用错误。
+1. `prepare`：每次读入 `[8,K]` BF16，按 128 输入 block 和现有 `fm/g/i` 调度写成 8 行 Xᵀ fragment 表。Splash 的 64-input `klogical` 顺序不能直接用于 dmlx 的原始 MLX codes，因此最终布局由 `p=16*fm+4*g+i` 明确映射，不使用 GGUF 权重重排。
+2. `qmm`：直接读取现有 Q4 codes、scales、biases，不复制或重打包权重。每个输出使用普通 `float2` accumulator，MMA matrix fragment 只在单次运算内存在；每个操作仍按原顺序计算 `scale*code+bias`，不采用独立 scale/bias epilogue。输出列和行必须完整覆盖，不允许越界或尾行复用错误。
 
 分别测量：
 
@@ -78,7 +78,7 @@ Table16 改变归约结构，因此不声称与当前 MMA 逐位一致。harness
 - 在 `qwen38_verify_kernels.h` 加入固定 shape 的 Table16 prepare 和 QMM PSO。
 - 在 `qwen38_verify.m` 的每层 `mlp_down` 前编码 prepare，再以 Table16 QMM 替代当前 `encode_qmm`；两者留在现有单个 command buffer 内，只增加必要 buffer barrier，不增加 commit/wait。
 - 实验期间由 `DMLX_Q38_VERIFY_MLP_DOWN_TABLE16=1` 选择 B 臂；未设置时完全走当前路径，以支持同源码 ABBA。
-- Table16 activation 和 sums 只增加小型 scratch buffer，不增加第二份模型权重。所有分配、shape 和 PSO 失败必须回退当前路径并记录原因，不能半初始化。
+- Table16 activation 只增加小型 scratch buffer，不增加第二份模型权重。所有分配、shape 和 PSO 失败必须回退当前路径并记录原因，不能半初始化。
 - 第一阶段已经包含独立 prepare 成本，因此第二阶段不得假设未来会把 prepare 融入 SwiGLU；producer fusion 是另一个实验。
 
 ## 第二阶段验收与默认行为
@@ -107,3 +107,15 @@ Table16 改变归约结构，因此不声称与当前 MMA 逐位一致。harness
 - 不扫描几何参数，不修改 Splash 或 main 工作区，不合并 main。
 
 本轮保留只代表一个局部 verify 数据流有效，不代表全面超越 Splash。最终仍须独立完成全部 Core/case、2k/8k TTFT、正确性、内存和回归验收。
+
+## 实验结果（2026-12-04）
+
+结论：**NO_GO**。独立 harness 与脚本由提交 `ad789a0` 保留；native verify 和生产路由未修改，第二阶段未执行。
+
+- 最终正确性：`prepare_bad=0`、非有限元素为 0；候选与 baseline 对 CPU 参考的 `max/RMS` 误差均为 **0.000288806892 / 0.000107987984**，完整输出 RMS diff 为 **7.19884397e-06**。
+- qmm-only 独立 ABBA：A 中位数 **0.603244792 ms**，B **0.545197917 ms**，下降 **9.622%**，低于 10% 门槛；改善量 **0.058047 ms** 也未超过 A 自身 **0.103031 ms** spread。
+- prepare+qmm 独立 ABBA：A 中位数 **0.537000 ms**，B **0.515302084 ms**，下降 **4.041%**，低于 5% 门槛；该改善量超过 A 自身 spread，但仍不足以放行。
+- 初次同进程顺序测量出现 total 比 qmm-only 更快的矛盾，判定为计时区间混杂；原始日志和 `verdict_confounded.json` 保留，但不用于结论。最终 qmm 与 total 分别使用独立进程完整 ABBA，消除该顺序差异。
+- 初始 `128+code`/独立 scale-bias epilogue 被数值测试否决；直接读取 X 后仍复现，而恢复原逐操作 dequant 后通过。最终候选不包含该 epilogue，也不计算额外 sums。直接复用 Splash `klogical` 同样被 prepare 全量检查否决，最终使用适配 dmlx 原始权重的显式 `fm/g/i` 布局。
+
+完整原始日志、confounded 证据和最终机器判定保存在 `artifacts/qwen38_verify_table16_qmm_20261204/`。路线按门槛关闭，不扫描其他 tile 或几何，不保留 serving 性能开关。
