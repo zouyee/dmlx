@@ -277,6 +277,7 @@ cand_core = [runs[n]['json']['decode_tok_s'] for n in candidate]
 gain = statistics.median(cand_short) - statistics.median(base_short)
 spread = abs(base_short[1] - base_short[0])
 short_et = statistics.median([runs[n]['ets']['short_greedy'] for n in candidate])
+short_et_regression = short_et < statistics.median([runs[n]['ets']['short_greedy'] for n in baseline])
 ctx2k_et_regression = statistics.median([runs[n]['ets']['ctx2k_greedy'] for n in candidate]) < statistics.median([runs[n]['ets']['ctx2k_greedy'] for n in baseline])
 core_regression = statistics.median(cand_core) < statistics.median(base_core)
 sampled_regression = any(statistics.median(values(candidate, c)) < statistics.median(values(baseline, c))
@@ -290,14 +291,15 @@ base_fail = set(failure_re.findall(Path('artifacts/dflash2_native_front_profilin
 cand_fail = set(failure_re.findall((root / 'make_test.log').read_text()))
 new_failures = sorted(cand_fail - base_fail)
 peak_rss_ok = all(runs[n]['json']['peak_rss_gb'] <= 34.0 for n in candidate)
-go = (gain >= 0.50 and gain > spread and short_et >= 3.60 and not ctx2k_et_regression and
+go = (gain >= 0.50 and gain > spread and short_et >= 3.60 and not short_et_regression and not ctx2k_et_regression and
       not core_regression and not sampled_regression and not sampled_et_regression and
       checks_ok and kernel_ok and not new_failures and peak_rss_ok)
 verdict = {
     'baseline_runs': list(baseline), 'candidate_runs': list(candidate),
     'baseline_short_greedy_tok_s': base_short, 'candidate_short_greedy_tok_s': cand_short,
     'short_greedy_gain_tok_s': gain, 'baseline_short_greedy_absolute_spread_tok_s': spread,
-    'candidate_short_greedy_e_t': short_et, 'ctx2k_e_t_regression': ctx2k_et_regression,
+    'candidate_short_greedy_e_t': short_et, 'short_greedy_e_t_regression': short_et_regression,
+    'ctx2k_e_t_regression': ctx2k_et_regression,
     'emit_per_verify': {n: runs[n]['ets'] for n in runs},
     'baseline_core_gmean': base_core, 'candidate_core_gmean': cand_core,
     'core_gmean_regression': core_regression, 'sampled_regression': sampled_regression,

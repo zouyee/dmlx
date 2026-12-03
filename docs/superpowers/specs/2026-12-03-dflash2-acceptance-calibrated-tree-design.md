@@ -66,7 +66,7 @@
 保留必须同时满足：
 
 1. short greedy 中位数至少提高 **0.50 tok/s**，且大于基线两轮差值绝对值。
-2. short greedy E[t] 从基线约 3.46 提升到至少 **3.60**；ctx2k E[t] 不得出现可重复回退。
+2. short greedy E[t] 不得低于基线中位数且必须至少为 **3.60**；ctx2k E[t] 不得出现可重复回退。基线必须按请求 ID 区分 short_greedy 与 short_sampled，不能把 sampled 的 3.46 误作 greedy 基线。
 3. Core GMean、short sampled、ctx2k greedy、ctx8k sampled 不得出现可重复回退；sampled E[t] 不得退化。
 4. greedy 逐字一致，所有输出非退化，peak RSS ≤34 GB。
 5. `.auto/checks.sh` 与 `bash scripts/run_kernel_tests.sh` 成功；`make test` 相比既有红色基线无新增失败。
