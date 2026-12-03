@@ -1,7 +1,7 @@
 # DFlash2 动态 verify rows 离线 oracle 设计
 
 日期：2026-12-04
-状态：auto-research 既定方向内设计已确认，待实施
+状态：已执行；离线 oracle NO_GO，未实现在线调度
 
 ## 目标
 
@@ -79,3 +79,15 @@ ratio(rows) = 72.265417 / 82.352916          rows = 2
 ## 范围
 
 允许修改 `src/engine/engine_loop.zig` 的默认关闭 trace，新增离线分析脚本、原始产物和文档。不修改生产调度，不保留任何默认开启的实验行为。本轮不是全面 Splash 验收。
+
+## 实验结果（2026-12-04）
+
+结论：**NO_GO**。默认关闭的 round trace 和离线分析器已保留，未修改生产调度。
+
+- 合成样例自测通过；真实 short-greedy trace 共 **63 rounds**，full-tree 重放精确得到 **256 tokens / 193 个接受 path draft**，成本重放为 **5882.181 ms**，与逐轮 full draft+verify 总和一致。
+- full-tree 模拟为 **43.5213 tok/s**；固定 cap 1–7 分别为 **22.154 / 28.632 / 32.836 / 36.517 / 39.529 / 41.735 / 43.521 tok/s**，没有任何固定 cap 改善。
+- per-round 事后 oracle 平均仅 **4.825 rows**，仍保留全部 193 个接受 path draft，模拟 **5535.326 ms / 46.2484 tok/s**。即使使用真实在线策略不可能拥有的未来 path 信息，仍低于 **49.71 tok/s** 门槛。
+- 该 trace 请求的端到端 decode 为 44.03 tok/s，仅用于对应本次重放，不作为默认性能基线；结论使用同一 trace 内的 full/oracle 对比和预设绝对上限。
+- 未设置 trace 的 `.auto/checks.sh` 通过：`CHECKS OK: peak_rss=15.27GB, 4 cases verified`，greedy/sampled 语义未变。
+
+原始 trace、分析日志和 `oracle_verdict.json` 保存在 `artifacts/dflash2_verify_rows_oracle_20261204/`。不进入在线 VerifyBudget 拟合，不测量其他 tree cap 或几何。
