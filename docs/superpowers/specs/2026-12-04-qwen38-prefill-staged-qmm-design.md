@@ -105,3 +105,12 @@ GO 后才考虑默认启用；NO_GO 完整撤销 serving 改动。扩展 gate/up
 - 初次 grid 配置把 y 维误写为 `80*128`，导致越界 scale 读取和非有限输出。零 stage、packed-only、scale-only、单 buffer 等诊断已保留原始日志；修正为 y=80 后，双缓冲候选数值稳定通过，该诊断不用于性能结论。
 
 原始产物与机器判定保存在 `artifacts/qwen38_prefill_staged_qmm_20261204/verdict.json`。按预案关闭当前直接 MLX 权重 + 固定 MPP tile 路线，不扫描其他行列/K-step，不保留 serving 性能开关。
+
+## Splash 实际路径补充归因（2026-12-04，只读代码证据）
+
+- 本机为 **Apple M4 Pro / 20 GPU cores / Apple9**。`runtime/ops/KernelCalibration.hpp:427-440` 明确 Apple9 的 `decodeInt8FromRows=kNever`、`.prefillInt8=false`；因此本机 Splash 的大 M GPU prefill 不走 INT8 activation tile。INT8 GPU 路径不是剩余 TTFT 差距的解释。
+- `docs/performance.md` 和 `dev/benchmarks/upstream-loading.md` 说明 MLX 来源在加载时改为 GGUF 目标使用的 weight image/layout，再运行相同 kernels。已否决的 direct-MLX-codes MPP tile 不能代表 Splash 的 repacked-weight tile；两条数据流不能混为同一实验。
+- Splash 默认对 dense 模型的长 prompt 启用 ANE FFN split，`--disable-ane` 才强制 GPU-only。`docs/internals.md:1691-1717` 描述 1024 行以上把 FFN 与下一半 mixer 重叠；`:1775-1779` 记录 M4 MacBook Air 上 split prefill 快 77–93%。这说明 ANE 是主要候选收益来源，但这些数字不是本机 M4 Pro 的测量。
+- 当前 `.auto/prompt.md` 只保存 Splash 1.7.5 的结果表，没有记录当时命令是否包含 `--disable-ane`。本机 `build/splash` 仅含 native 引擎，HTTP wrapper 和 `build/engine-tests` 不存在，因此本轮没有执行 Splash 默认/禁用 ANE 的同提示 A/B，也不声称 7.1s/26.0s 基线一定包含 ANE。
+
+后续优先获取同机 Splash 默认与 `--disable-ane` 的原始 TTFT，再决定 repacked-weight GPU tile 或 ANE 架构工作的价值；在此之前不开启新的 GPU 几何扫描。
