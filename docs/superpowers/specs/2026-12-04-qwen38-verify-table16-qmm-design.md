@@ -40,13 +40,13 @@
 
 B 臂包含两个 kernel：
 
-1. `prepare`：每次读入 `[8,K]` BF16，按 64 输入 span 写成 8 行 Xᵀ fragment 表，同时预计算 epilogue 需要的 16/32 输入 sums。索引公式以 Splash 的 `xt_offset`/`klogical` 为参照，但只保留 MLX affine Q4/GS64 所需部分。
+1. `prepare`：每次读入 `[8,K]` BF16，按 64 输入 span 写成 8 行 Xᵀ fragment 表，同时预计算每个 32 输入分段的 sums；同一 GS64 group 的两个 32 输入和共同构成 bias 项。索引公式以 Splash 的 `xt_offset`/`klogical` 为参照，但只保留 MLX affine Q4/GS64 所需部分。
 2. `qmm`：直接读取现有 Q4 codes、scales、biases，不复制或重打包权重。每个 simdgroup 以固定顺序完成 32 输入 MMA chain，再在 FP32 中应用 scale/bias；输出列和行必须完整覆盖，不允许越界或尾行复用错误。
 
 分别测量：
 
 - **qmm-only**：表已准备，只比较两种 QMM 数据流。
-- **prepare+qmm**：每次候选计时都包含 prepare 和必要 barrier，代表先以独立 prepare 接入 serving 的真实上限成本。
+- **prepare+qmm**：每次候选计时都包含 prepare 和必要 barrier，代表先以独立 prepare 接入 serving 的实际总成本。
 
 qmm-only 不能替代 prepare+qmm 作为通过证据。不得通过把 prepare 移到计时外、减少权重轮换或省略 command-buffer 等待来放行候选。
 
