@@ -507,9 +507,9 @@ kernel void df2_observe_kv_write(
 // 4b. In-place per-head RMSNorm + NeoX RoPE for block Q ([L, 32, 128]) or K ([L, 8, 128])
 //     Grid: (n_heads, L, 1), TG: (128, 1, 1)
 kernel void df2_qk_norm_rope(
-    device bfloat16_t* buf        [[buffer(0)]], // [L, n_heads * 128]
+    device bfloat16_t* buf        [[buffer(0)]], // fused [L, row_stride] QKV
     const device float* norm_w    [[buffer(1)]], // [128]
-    constant uint* params         [[buffer(2)]], // [n_heads, q_off, eps_bits, theta_bits]
+    constant uint* params         [[buffer(2)]], // [n_heads, q_off, eps_bits, theta_bits, row_stride, col_offset]
     uint d                        [[thread_index_in_threadgroup]],
     uint2 tgid                    [[threadgroup_position_in_grid]]
 ) {
@@ -519,8 +519,10 @@ kernel void df2_qk_norm_rope(
     const uint q_off = params[1];
     const float eps = as_type<float>(params[2]);
     const float theta = as_type<float>(params[3]);
+    const uint row_stride = params[4];
+    const uint col_offset = params[5];
 
-    const uint idx = (t * n_heads + h) * 128u + d;
+    const uint idx = t * row_stride + col_offset + h * 128u + d;
     const float v = float(buf[idx]);
     float ss = simd_sum(v * v);
     threadgroup float red[4];
@@ -553,16 +555,16 @@ kernel void df2_qk_norm_rope(
 //    Loads each ring_K/V tile ONCE for all 8 query rows x 4 Q heads (32x reuse!).
 // ============================================================
 kernel void df2_ring_sdpa_partial(
-    const device bfloat16_t* Q       [[buffer(0)]], // [8, 32, 128] (row stride = 4096)
+    const device bfloat16_t* Q       [[buffer(0)]], // fused QKV, Q at column 0 (row stride = 6144)
     const device bfloat16_t* ring_K  [[buffer(1)]], // [8, capacity, 128]
     const device bfloat16_t* ring_V  [[buffer(2)]], // [8, capacity, 128]
-    const device bfloat16_t* blk_K   [[buffer(3)]], // [8, 8, 128] (row stride = 1024)
-    const device bfloat16_t* blk_V   [[buffer(4)]], // [8, 8, 128] (row stride = 1024)
+    const device bfloat16_t* blk_K   [[buffer(3)]], // fused QKV at column 4096 (row stride = 6144)
+    const device bfloat16_t* blk_V   [[buffer(4)]], // fused QKV at column 5120 (row stride = 6144)
     device float* partial_O          [[buffer(5)]], // [N_SPLITS, 32, 8, 128]
     device float* partial_M          [[buffer(6)]], // [N_SPLITS, 32, 8]
     device float* partial_L          [[buffer(7)]], // [N_SPLITS, 32, 8]
     device bfloat16_t* direct_O      [[buffer(8)]], // [8, 32, 128]
-    constant uint* params            [[buffer(9)]], // [L=8, ctx_len, capacity, n_splits, scale_bits]
+    constant uint* params            [[buffer(9)]], // [L=8, ctx_len, capacity, n_splits, scale_bits, qkv_stride]
     uint tid                         [[thread_index_in_threadgroup]], // 0..255
     uint2 tgid                       [[threadgroup_position_in_grid]] // (split, kv_h)
 ) {
@@ -579,6 +581,7 @@ kernel void df2_ring_sdpa_partial(
     const int capacity = int(params[2]);
     const int n_splits = int(params[3]);
     const float scale = as_type<float>(params[4]);
+    const int qkv_stride = int(params[5]);
 
     const int per_split = (ctx_len + n_splits - 1) / n_splits;
     const int t_begin = split_id * per_split;
@@ -589,11 +592,11 @@ kernel void df2_ring_sdpa_partial(
     threadgroup bfloat16_t P[4 * 8 * PS];
     threadgroup float st_m[4 * 8], st_l[4 * 8], st_a[4 * 8];
 
-    // Load Q[0..7, q_h, sg*64 .. sg*64+63] into 8 simdgroup_matrices (stride = 32*128 = 4096)
+    // Load Q[0..7, q_h, sg*64 .. sg*64+63] from the fused QKV rows.
     const device bfloat16_t* qp = Q + q_h * D + sg * 64;
     simdgroup_matrix<bfloat16_t, 8, 8> qa[8];
     #pragma unroll
-    for (int dk = 0; dk < 8; ++dk) simdgroup_load(qa[dk], qp + dk * 8, 32 * D);
+    for (int dk = 0; dk < 8; ++dk) simdgroup_load(qa[dk], qp + dk * 8, qkv_stride);
 
     const device bfloat16_t* kh = ring_K + ulong(kv_h) * ulong(capacity) * ulong(D) + sg * 64;
     const device bfloat16_t* vh = ring_V + ulong(kv_h) * ulong(capacity) * ulong(D) + sg * 64;
@@ -686,7 +689,7 @@ kernel void df2_ring_sdpa_partial(
         #pragma unroll
         for (int dk = 0; dk < 8; ++dk) {
             simdgroup_matrix<bfloat16_t, 8, 8> kb;
-            simdgroup_load(kb, bkh + dk * 8, 8 * D, ulong2(0, 0), true);
+            simdgroup_load(kb, bkh + dk * 8, qkv_stride, ulong2(0, 0), true);
             simdgroup_multiply_accumulate(s, qa[dk], kb, s);
         }
         simdgroup_store(s, Sp + (q_local * 2 + sg) * (8 * SS), SS);
@@ -735,7 +738,7 @@ kernel void df2_ring_sdpa_partial(
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             simdgroup_matrix<bfloat16_t, 8, 8> vb;
-            simdgroup_load(vb, bvh + j * 8, 8 * D);
+            simdgroup_load(vb, bvh + j * 8, qkv_stride);
             simdgroup_multiply_accumulate(o[j], pa, vb, o[j]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
