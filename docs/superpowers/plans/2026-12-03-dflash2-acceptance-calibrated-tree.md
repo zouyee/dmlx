@@ -68,7 +68,7 @@ test "DFlash2 acceptance prior changes greedy path ranking, not sampled ranking"
     };
     const cand = [_]i32{ 10, 11, 12, 13 };
     const unary = [_]f32{
-        @log(0.6), @log(0.4),
+        @log(0.58), @log(0.42),
         @log(0.9), @log(0.1),
     };
     const hp = [_]f32{ 0, 0 };
@@ -77,7 +77,7 @@ test "DFlash2 acceptance prior changes greedy path ranking, not sampled ranking"
     const pcb_anchor = [_]f32{1};
     var original = try selectTreeBestFirstHost(
         allocator, &cfg, 2, 2, 1, &cand, &unary, &hp, &scb, &pcb, &pcb_anchor,
-        0, 2, 1, 0.0, 0,
+        0, 2, 2, 0.0, 0,
     );
     defer original.deinit();
     try std.testing.expectEqualSlices(u32, &.{ 10, 12 }, original.tokens);
@@ -85,7 +85,7 @@ test "DFlash2 acceptance prior changes greedy path ranking, not sampled ranking"
     _ = stdlib_c.setenv("DMLX_DF2_TREE_ACCEPT_PRIOR", "1", 1);
     var calibrated = try selectTreeBestFirstHost(
         allocator, &cfg, 2, 2, 1, &cand, &unary, &hp, &scb, &pcb, &pcb_anchor,
-        0, 2, 1, 0.0, 0,
+        0, 2, 2, 0.0, 0,
     );
     defer calibrated.deinit();
     try std.testing.expectEqualSlices(u32, &.{ 10, 11 }, calibrated.tokens);
