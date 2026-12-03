@@ -1356,7 +1356,6 @@ pub const DraftTree = struct {
 /// Edge-score weight for tree node ranking: the greedy chain scores
 /// unary + edge (selectGreedy); the tree discounts the codebook edge term.
 const tree_edge_weight: f32 = 0.6;
-const tree_accept_intercepts = [_]f32{ 0.0, -0.35, -0.8, -0.75, -0.75, -0.85, -0.45 };
 
 /// Best-first tree selector. The GPU front half is identical to
 /// selectGreedy (top-k candidates, unary logits, hidden projection) plus a
@@ -1707,7 +1706,6 @@ pub fn selectTreeBestFirstHost(
     const tau: f32 = 1.5;
     const edge_w: f32 = tree_edge_weight;
     const noise_w: f32 = 0.7;
-    const accept_prior = !sampled and std.c.getenv("DMLX_DF2_TREE_ACCEPT_PRIOR") != null;
 
     // Precompute keyed Gumbel noise for every candidate [P * K] when sampled.
     var noise_buf: ?[]f32 = null;
@@ -1755,7 +1753,6 @@ pub fn selectTreeBestFirstHost(
             ew: f32,
             nw: f32,
             t_soft: f32,
-            use_accept_prior: bool,
         ) !void {
             var scores: [64]f32 = undefined;
             const hp_row = hp_s[d * r_n ..][0..r_n];
@@ -1766,7 +1763,7 @@ pub fn selectTreeBestFirstHost(
                 for (parent_pcb, hp_row, scb_row) |a, b, c2| edge += a * b * c2;
                 var raw = cfg.transformScoreHost(unary_s[d * k_n + k] + ew * edge) * inv_t;
                 if (noise_s) |ns| raw += nw * ns[d * k_n + k];
-                const v = if (use_accept_prior) raw else raw / t_soft;
+                const v = raw / t_soft;
                 scores[k] = v;
                 if (v > mx) mx = v;
             }
@@ -1784,13 +1781,7 @@ pub fn selectTreeBestFirstHost(
                 const best = bk orelse break;
                 taken[best] = true;
                 try q.append(alloc, .{
-                    .value = if (use_accept_prior) blk: {
-                        const probability = @min(1.0 - 1e-6, @max(1e-6, @exp(scores[best] - lse)));
-                        const feature = @log(probability / (1.0 - probability));
-                        const z = 0.7 * feature + tree_accept_intercepts[d];
-                        const accept = 1.0 / (1.0 + @exp(-z));
-                        break :blk base_val + @log(@max(accept, 1e-6));
-                    } else base_val + scores[best] - lse,
+                    .value = base_val + scores[best] - lse,
                     .parent = parent,
                     .depth = @intCast(d + 1),
                     .cand_idx = d * k_n + best,
@@ -1820,7 +1811,6 @@ pub fn selectTreeBestFirstHost(
         edge_w,
         noise_w,
         tau,
-        accept_prior,
     );
 
     const raw_tokens = try allocator.alloc(u32, max_nodes);
@@ -1864,7 +1854,6 @@ pub fn selectTreeBestFirstHost(
                 edge_w,
                 noise_w,
                 tau,
-                accept_prior,
             );
         }
         n += 1;
@@ -3089,124 +3078,4 @@ fn expectShape(expected: []const i32, arr: Array) !void {
     const s = arr.shape();
     try std.testing.expectEqual(expected.len, s.len);
     for (expected, s) |e, g| try std.testing.expectEqual(e, g);
-}
-
-test "DFlash2 acceptance prior changes greedy path ranking, not sampled ranking" {
-    const stdlib_c = @cImport(@cInclude("stdlib.h"));
-    const allocator = std.testing.allocator;
-    _ = stdlib_c.unsetenv("DMLX_DF2_TREE_ACCEPT_PRIOR");
-    defer _ = stdlib_c.unsetenv("DMLX_DF2_TREE_ACCEPT_PRIOR");
-    var cfg: DFlash2Config = .{
-        .hidden_size = 5120,
-        .intermediate_size = 17408,
-        .num_hidden_layers = 5,
-        .num_attention_heads = 32,
-        .num_key_value_heads = 8,
-        .head_dim = 128,
-        .vocab_size = 248320,
-        .block_size = 8,
-        .mask_token_id = 248001,
-        .target_layer_ids = .{ 4, 18, 32, 46, 60 },
-        .num_target_layers = 64,
-        .sliding_window = 2047,
-        .conv_kernel_size = 2,
-        .conv_group_size = 16,
-        .selector_rank = 2,
-        .selector_top_k = 2,
-    };
-    const cand = [_]i32{ 10, 11, 12, 13 };
-    const unary = [_]f32{
-        @log(0.58), @log(0.42),
-        @log(0.9),  @log(0.1),
-    };
-    const hp = [_]f32{ 0, 0 };
-    const scb = [_]f32{ 1, 1, 1, 1 };
-    const pcb = [_]f32{ 1, 1, 1, 1 };
-    const pcb_anchor = [_]f32{1};
-    var original = try selectTreeBestFirstHost(
-        allocator,
-        &cfg,
-        2,
-        2,
-        1,
-        &cand,
-        &unary,
-        &hp,
-        &scb,
-        &pcb,
-        &pcb_anchor,
-        0,
-        2,
-        2,
-        0.0,
-        0,
-    );
-    defer original.deinit();
-    try std.testing.expectEqualSlices(u32, &.{ 10, 12 }, original.tokens);
-
-    _ = stdlib_c.setenv("DMLX_DF2_TREE_ACCEPT_PRIOR", "1", 1);
-    try std.testing.expect(std.c.getenv("DMLX_DF2_TREE_ACCEPT_PRIOR") != null);
-    var calibrated = try selectTreeBestFirstHost(
-        allocator,
-        &cfg,
-        2,
-        2,
-        1,
-        &cand,
-        &unary,
-        &hp,
-        &scb,
-        &pcb,
-        &pcb_anchor,
-        0,
-        2,
-        2,
-        0.0,
-        0,
-    );
-    defer calibrated.deinit();
-    try std.testing.expectEqualSlices(u32, &.{ 10, 11 }, calibrated.tokens);
-
-    _ = stdlib_c.unsetenv("DMLX_DF2_TREE_ACCEPT_PRIOR");
-    var sampled_original = try selectTreeBestFirstHost(
-        allocator,
-        &cfg,
-        2,
-        2,
-        1,
-        &cand,
-        &unary,
-        &hp,
-        &scb,
-        &pcb,
-        &pcb_anchor,
-        0,
-        2,
-        1,
-        0.8,
-        123,
-    );
-    defer sampled_original.deinit();
-    _ = stdlib_c.setenv("DMLX_DF2_TREE_ACCEPT_PRIOR", "1", 1);
-    var sampled_calibrated = try selectTreeBestFirstHost(
-        allocator,
-        &cfg,
-        2,
-        2,
-        1,
-        &cand,
-        &unary,
-        &hp,
-        &scb,
-        &pcb,
-        &pcb_anchor,
-        0,
-        2,
-        1,
-        0.8,
-        123,
-    );
-    defer sampled_calibrated.deinit();
-    try std.testing.expectEqualSlices(u32, sampled_original.tokens, sampled_calibrated.tokens);
-    try std.testing.expectEqualSlices(i32, sampled_original.parents, sampled_calibrated.parents);
 }
