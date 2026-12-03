@@ -1,7 +1,7 @@
 # 动态权重 ANE FFN 隔离微基准设计
 
 日期：2026-12-03
-状态：方案 A 已选择，书面 spec 待审阅
+状态：已执行；实验 NO_GO，不接入 serving
 
 ## 目标
 
@@ -60,3 +60,9 @@
 只有数值、执行计数、内存和稳定性全部通过，才允许编写下一阶段设计：GPU 上的 Q4→INT8 动态转换、双缓冲事件同步、GPU/ANE FFN 分工和真实 prefill 性能 ABBA。下一阶段必须重新评审性能与端到端正确性，不由本 spec 自动授权。
 
 任一门槛失败即停止，不接入 serving，不生成静态替代实现，不继续扫描 program shape。保存 harness 和原始日志作为 NO_GO 证据；若失败涉及私有接口或 ANE 运行时，后续优先回到 GPU-only prefill，而不是反复重启 aned。
+
+## 实验结果（2026-12-04）
+
+测试 harness 与参考 MIL 提交为 `43647d0`。使用已知可编译的 12800×2048 FFN program 后，私有 API 检查、编译、load、128 次评估和 unload 均完成，但输出全为零，三个抽样层 RMS 均为 1.0，未通过数值门槛。两轮 aned RSS 增量很小，但 unload 后残余比例分别为 96.08% 和 95.65%，也未能满足不超过 25% 的回收门槛。
+
+原始产物与机器判定位于 `artifacts/ane_dynamic_ffn_probe_20261203/verdict.json`。没有修改 serving、静态 ANE 源或默认配置。动态权重接入与 GPU staging 不再进入下一阶段，后续回到 GPU-only prefill 调度与流水优化。
