@@ -1,7 +1,7 @@
 # DFlash2 native 低寄存器 QMM 设计
 
 日期：2026-12-03
-状态：方案 A 已获批准，书面 spec 待审阅
+状态：已审阅并执行；实验 NO_GO，QMM 候选已完整撤销
 
 ## 目标
 
@@ -87,3 +87,9 @@
 ## 验收边界
 
 本轮只证明或否定“减少 accumulator 和 scratch 能提高五层 forward 性能”。即使达到局部门槛，也不宣称全面超越 Splash；最终仍需 short greedy ≥49.71 tok/s、Core GMean 不回退、E[t] 约 4.0、greedy 逐字一致和 sampled 无退化。
+
+## 实验结果（2026-12-03）
+
+候选提交 `61c0de9` 完成 A1/B1/B2/A2 后判定 NO_GO，并由 `8548b75` 完整撤销。基线/候选正常 `native_front` 中位数为 8.5715/8.5425 ms，仅下降 **0.029 ms**，远低于 0.30 ms 门槛。short greedy 中位数从 46.575 提高到 46.745 tok/s，但 Core GMean 和 sampled 中位数出现回退，因此不能保留。
+
+`.auto/checks.sh` 和独立 kernel 套件通过，greedy 逐字一致，short/ctx2k greedy E[t] 保持 3.46/3.75，完整 `make test` 没有新增失败。独立 host profiler 提交 `09c5c4f` 保留，默认关闭。原始产物与判定见 `artifacts/dflash2_native_low_register_qmm_20261203/verdict.json`。
