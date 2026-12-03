@@ -1,5 +1,7 @@
 # DFlash2 Draft Profiling Implementation Plan
 
+> **Status:** Superseded after execution found that the active path is `df2DraftTreeNative`, not the MLX block path. The logs remain valid negative evidence; use the revised native spec for subsequent work.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Produce two validated DFlash2 greedy draft profiles and a stability-checked component summary without modifying production code.
