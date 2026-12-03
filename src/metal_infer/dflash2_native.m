@@ -100,10 +100,8 @@ static id<MTLComputePipelineState> df2_make_pso(id<MTLDevice> dev, id<MTLLibrary
 
     id<MTLComputePipelineState> pso_rmsnorm;
     id<MTLComputePipelineState> pso_qmm_k5120;
-    id<MTLComputePipelineState> pso_qmm_k5120_bn16;
     id<MTLComputePipelineState> pso_qmm_k5120_f32;
     id<MTLComputePipelineState> pso_qmm_k17408;
-    id<MTLComputePipelineState> pso_qmm_k17408_bn16;
     id<MTLComputePipelineState> pso_qmm_k25600;
     id<MTLComputePipelineState> pso_qmm_k4096;
     id<MTLComputePipelineState> pso_swiglu_k5120;
@@ -216,28 +214,6 @@ static inline void df2_enc_qmm_bn32(
         threadsPerThreadgroup:MTLSizeMake((NSUInteger)(wk * 32), 1, 1)];
 }
 
-static inline void df2_enc_qmm_bn16(
-    id<MTLComputeCommandEncoder> enc,
-    id<MTLComputePipelineState> pso,
-    id<MTLBuffer> x, NSUInteger x_off,
-    const Df2Q4 *q,
-    id<MTLBuffer> y, NSUInteger y_off,
-    int32_t M, int32_t N_cur, int32_t out_stride,
-    int32_t n_off, int32_t out_off,
-    int32_t wk
-) {
-    [enc setComputePipelineState:pso];
-    [enc setBuffer:x offset:x_off atIndex:0];
-    [enc setBuffer:q->w.buf offset:q->w.offset atIndex:1];
-    [enc setBuffer:q->scales.buf offset:q->scales.offset atIndex:2];
-    [enc setBuffer:q->biases.buf offset:q->biases.offset atIndex:3];
-    [enc setBuffer:y offset:y_off atIndex:4];
-    int32_t dims[4] = {M, out_stride, n_off, out_off};
-    [enc setBytes:dims length:sizeof(dims) atIndex:5];
-    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(N_cur / 16), 1, 1)
-        threadsPerThreadgroup:MTLSizeMake((NSUInteger)(wk * 32), 1, 1)];
-}
-
 static inline void df2_enc_qmm_k4096(
     id<MTLComputeCommandEncoder> enc,
     id<MTLComputePipelineState> pso,
@@ -325,10 +301,8 @@ DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
 
         e->pso_rmsnorm = df2_make_pso(dev, lib, @"df2_rmsnorm");
         e->pso_qmm_k5120 = df2_make_pso(dev, lib, @"df2_qmm_k5120");
-        e->pso_qmm_k5120_bn16 = df2_make_pso(dev, lib, @"df2_qmm_k5120_bn16");
         e->pso_qmm_k5120_f32 = df2_make_pso(dev, lib, @"df2_qmm_k5120_f32");
         e->pso_qmm_k17408 = df2_make_pso(dev, lib, @"df2_qmm_k17408");
-        e->pso_qmm_k17408_bn16 = df2_make_pso(dev, lib, @"df2_qmm_k17408_bn16");
         e->pso_qmm_k25600 = df2_make_pso(dev, lib, @"df2_qmm_k25600");
         e->pso_qmm_k4096 = df2_make_pso(dev, lib, @"df2_qmm_k4096");
         e->pso_swiglu_k5120 = df2_make_pso(dev, lib, @"df2_swiglu_k5120");
@@ -342,8 +316,8 @@ DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
         e->pso_topk_shard = df2_make_pso(dev, lib, @"df2_topk_shard");
         e->pso_topk_merge = df2_make_pso(dev, lib, @"df2_topk_merge");
 
-        if (!e->pso_rmsnorm || !e->pso_qmm_k5120 || !e->pso_qmm_k5120_bn16 || !e->pso_qmm_k5120_f32 ||
-            !e->pso_qmm_k17408 || !e->pso_qmm_k17408_bn16 || !e->pso_qmm_k25600 || !e->pso_qmm_k4096 ||
+        if (!e->pso_rmsnorm || !e->pso_qmm_k5120 || !e->pso_qmm_k5120_f32 ||
+            !e->pso_qmm_k17408 || !e->pso_qmm_k25600 || !e->pso_qmm_k4096 ||
             !e->pso_swiglu_k5120 || !e->pso_conv_prepare || !e->pso_conv_finish_add ||
             !e->pso_observe_kv_write || !e->pso_qk_norm_rope ||
             !e->pso_ring_sdpa_partial || !e->pso_ring_sdpa_reduce ||
@@ -584,7 +558,7 @@ int dflash2_native_draft_front(
             df2_enc_rmsnorm(enc, e->pso_rmsnorm, e->buf_h, wl->input_ln, e->buf_xn, (uint32_t)e->H, e->rms_eps, 0, (uint32_t)L);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            df2_enc_qmm_bn16(enc, e->pso_qmm_k5120_bn16, e->buf_xn, 0, &wl->attn_conv.kernel_proj, e->buf_dyn, 0, L, 1280, 1280, 0, 0, 16);
+            df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_xn, 0, &wl->attn_conv.kernel_proj, e->buf_dyn, 0, L, 1280, 1280, 0, 0, 16);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             [enc setComputePipelineState:e->pso_conv_prepare];
@@ -598,9 +572,9 @@ int dflash2_native_draft_front(
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             // Q, K, V concurrent!
-            df2_enc_qmm_bn16(enc, e->pso_qmm_k5120_bn16, e->buf_prep, 0, &wl->q_proj, e->buf_q, 0, L, 4096, 4096, 0, 0, 16);
-            df2_enc_qmm_bn16(enc, e->pso_qmm_k5120_bn16, e->buf_prep, 0, &wl->k_proj, e->buf_pk, 0, L, 1024, 1024, 0, 0, 16);
-            df2_enc_qmm_bn16(enc, e->pso_qmm_k5120_bn16, e->buf_prep, 0, &wl->v_proj, e->buf_pv, 0, L, 1024, 1024, 0, 0, 16);
+            df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_prep, 0, &wl->q_proj, e->buf_q, 0, L, 4096, 4096, 0, 0, 16);
+            df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_prep, 0, &wl->k_proj, e->buf_pk, 0, L, 1024, 1024, 0, 0, 16);
+            df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_prep, 0, &wl->v_proj, e->buf_pv, 0, L, 1024, 1024, 0, 0, 16);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             // Q norm+RoPE & K norm+RoPE concurrent!
@@ -673,7 +647,7 @@ int dflash2_native_draft_front(
             df2_enc_rmsnorm(enc, e->pso_rmsnorm, e->buf_h, wl->post_attn_ln, e->buf_xn, (uint32_t)e->H, e->rms_eps, 0, (uint32_t)L);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            df2_enc_qmm_bn16(enc, e->pso_qmm_k5120_bn16, e->buf_xn, 0, &wl->mlp_conv.kernel_proj, e->buf_dyn, 0, L, 1280, 1280, 0, 0, 16);
+            df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_xn, 0, &wl->mlp_conv.kernel_proj, e->buf_dyn, 0, L, 1280, 1280, 0, 0, 16);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             [enc setComputePipelineState:e->pso_conv_prepare];
@@ -703,7 +677,7 @@ int dflash2_native_draft_front(
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             // down_proj: [8, 17408] -> [8, 5120]
-            df2_enc_qmm_bn16(enc, e->pso_qmm_k17408_bn16, e->buf_mlp_mid, 0, &wl->down_proj, e->buf_branch, 0, L, e->H, e->H, 0, 0, 16);
+            df2_enc_qmm_bn32(enc, e->pso_qmm_k17408, e->buf_mlp_mid, 0, &wl->down_proj, e->buf_branch, 0, L, e->H, e->H, 0, 0, 16);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             // conv_finish_add into buf_h
