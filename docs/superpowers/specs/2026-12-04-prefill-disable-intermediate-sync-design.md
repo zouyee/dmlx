@@ -1,7 +1,7 @@
 # GPU-only Prefill 禁用中间 drain 设计
 
 日期：2026-12-04
-状态：待书面审阅
+状态：已审阅；实验完成，NO_GO
 
 ## 目标
 
@@ -37,3 +37,18 @@
 ## 默认行为
 
 GO 后把默认 cadence 改为 0，并保留最后一层同步；更新相关注释，说明内存峰值由端到端检查约束。NO_GO 则保持现状。
+
+## 实验结果（2026-12-04）
+
+结论：**NO_GO**。A1/B1/B2/A2 全部完成，源码保持不变，默认 cadence 仍为 8，不扫描其他 cadence。
+
+- 2k TTFT 中位数：A **16845.6 ms**，B **17103.7 ms**，候选回退 **1.53%**。
+- 8k TTFT 中位数：A **67677.7 ms**，B **68762.85 ms**，候选回退 **1.60%**。
+- Core GMean 中位数：A **43.225 tok/s**，B **41.935 tok/s**，候选回退 **2.98%**。
+- 四个 case 的 decode 中位数均回退 **2.74%–3.27%**；2k 改善量也未超过 A 基线自身 **536.6 ms** 的 spread。
+- greedy 四轮输出逐字一致；`.auto/checks.sh` 通过，sampled 拒绝采样路径未修改。
+- peak RSS：A 最高 **16.35 GB**，B 最高 **18.89 GB**，均低于 34 GB。
+- Kernel 首次仅 `bucket_mxfp4_down M=4` 相对性能检查失败，数值检查全过；无并发 GPU 任务时原样重跑全部通过，首次日志另行保留。
+- `make test` 为既有 **723 pass / 36 skip / 8 fail**，无新增失败。MLA 独立测试仍因缺少 `model.layers.0.attn.wq_a.weight` 阻塞，未使用 Qwen 权重替代。
+
+完整数值、门槛和测试状态见 `artifacts/prefill_disable_intermediate_sync_20261204/verdict.json`，原始 ABBA console/server/JSON 均保留。
