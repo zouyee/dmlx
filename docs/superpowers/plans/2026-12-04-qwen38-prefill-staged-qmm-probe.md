@@ -175,7 +175,7 @@ Create the fast Metal kernel once, then set:
 ```zig
 const cfg = c.c.mlx_fast_metal_kernel_config_new();
 defer c.c.mlx_fast_metal_kernel_config_free(cfg);
-try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 4 * 128, 80 * 128, 1));
+try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 4 * 128, 80, 1));
 try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
 const out_dims = [_]i32{ M, N };
 try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_dims, 2, c.c.MLX_BFLOAT16));

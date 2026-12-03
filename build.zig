@@ -887,6 +887,21 @@ pub fn build(b: *std.Build) void {
     const run_bench_verify_sg8_step = b.step("run-bench-verify-sg8", "Production verify_qmm per-shape GB/s at M=4..8");
     run_bench_verify_sg8_step.dependOn(&run_bench_verify_sg8.step);
 
+    const bench_prefill_staged = b.addExecutable(.{
+        .name = "bench-prefill-staged",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_prefill_staged.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    bench_prefill_staged.root_module.addImport("mlx", mlx_z_module);
+    const run_bench_prefill_staged = b.addRunArtifact(bench_prefill_staged);
+    if (b.args) |args| run_bench_prefill_staged.addArgs(args);
+    const run_bench_prefill_staged_step = b.step("run-bench-prefill-staged", "Large-M prefill staged QMM probe");
+    run_bench_prefill_staged_step.dependOn(&run_bench_prefill_staged.step);
+
     // Dense-matmul bandwidth ceiling at the verify shapes (headroom sizing).
     const bench_verify_dense = b.addExecutable(.{
         .name = "bench-verify-dense",
