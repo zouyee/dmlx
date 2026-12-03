@@ -1144,6 +1144,8 @@ pub const Qwen38VTableAdapter = struct {
         temperature: f32,
         seed: u64,
     ) !qwen38_dflash2.DraftTree {
+        const prof = std.c.getenv("DMLX_DF2_PROF") != null;
+        const t0 = if (prof) df2Now() else 0;
         const eng = self.df2_native.?;
         const m = self.dflash2.?;
         const ring = &self.df2_ctx.?;
@@ -1161,6 +1163,7 @@ pub const Qwen38VTableAdapter = struct {
         const ctx_len: i32 = if (ring.isCompact()) @intCast(ring.fed) else @intCast(ring.ring_slots);
         const vocab_split = self.df2NativeVocabSplit(anchor);
 
+        const t1 = if (prof) df2Now() else 0;
         var front: df2_nv.DFlash2DraftFrontOut = undefined;
         const rc = df2_nv.dflash2_native_draft_front(
             eng,
@@ -1173,6 +1176,7 @@ pub const Qwen38VTableAdapter = struct {
             &front,
         );
         if (rc != 0) return error.NativeDraftFailed;
+        const t2 = if (prof) df2Now() else 0;
 
         // Gather codebook rows on CPU directly from unified memory (56 KB each, < 15 us)
         const scb_ptr = @as([*]const u16, @ptrCast(@alignCast(c.c.mlx_array_data_uint8(m.successor_codebook.inner).?)));
@@ -1196,7 +1200,8 @@ pub const Qwen38VTableAdapter = struct {
             }
         }
 
-        return qwen38_dflash2.selectTreeBestFirstHost(
+        const t3 = if (prof) df2Now() else 0;
+        const tree = try qwen38_dflash2.selectTreeBestFirstHost(
             self.allocator,
             &m.cfg,
             P,
@@ -1214,6 +1219,22 @@ pub const Qwen38VTableAdapter = struct {
             temperature,
             seed,
         );
+        if (prof) {
+            const t4 = df2Now();
+            std.debug.print(
+                "[DF2_NATIVE_PROF] setup_ms={d:.3} native_front_ms={d:.3} front_gpu_ms={d:.3} codebook_ms={d:.3} tree_select_ms={d:.3} host_total_ms={d:.3} vocab_split={d}\n",
+                .{
+                    df2Ms(t0, t1),
+                    df2Ms(t1, t2),
+                    front.gpu_ms,
+                    df2Ms(t2, t3),
+                    df2Ms(t3, t4),
+                    df2Ms(t0, t4),
+                    vocab_split,
+                },
+            );
+        }
+        return tree;
     }
 
     fn sliceConcatRows(ctx: EagerContext, a: Array, split: i32, trail: i32, total: i32) !Array {
@@ -1412,6 +1433,10 @@ pub const Qwen38VTableAdapter = struct {
         var ts: std.c.timespec = undefined;
         _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
         return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+    }
+
+    fn df2Ms(start: i128, end: i128) f64 {
+        return @as(f64, @floatFromInt(end - start)) / 1e6;
     }
 
     fn dflash2ComputeBlock(self: *Qwen38VTableAdapter, tok_gpu: Array) anyerror!void {
