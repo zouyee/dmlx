@@ -55,7 +55,7 @@ profile 的强制同步会改变正常流水，故只比较分项结构，不把
 5. 按请求顺序和 `RequestLog` 的 prompt/generated token 数校验请求映射：warmup 后为 short greedy、short sampled、ctx2k greedy、ctx8k sampled。无法唯一映射时停止解析并报告，不能猜测归属。
 6. 汇总 short greedy 每个 draft block 的四项时间，给出两轮各自的中位数、范围、块数，以及两轮合并中位数；同时计算 `sync_residual`，检查它非负且分项口径与总时长一致。
 
-汇总写入 `profile_summary.json`，原始日志全部保留。若出现负 residual、缺失块、请求映射不一致或两轮结构明显矛盾，先报告测量问题，不做路线选择。
+汇总写入 `profile_summary.json`，原始日志全部保留。若出现负 residual、缺失块或请求映射不一致，先报告测量问题，不做路线选择。若两轮的最大分项不同，或同一分项的两轮中位数满足 `abs(a-b)/max(a,b) > 0.20`，判定测量不稳定，同样不做路线选择。
 
 ## 后续决策规则
 
