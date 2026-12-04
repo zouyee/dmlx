@@ -173,3 +173,18 @@ mixer 在两步循环中每层约 79 ms（Splash 日志 71.3 ms）。512 channel
 改为 ANE 计算全部 17408 channel，去掉 GPU 部分：17408×1024 ANE 评估中位数 36.6 ms（16896 时 36.0 ms），gate rel RMS 0.689%，启动自检 0.0063。chunk 5961 → **5817 ms**，2k TTFT 8.25 s（单次）。收益只有约 140 ms：ANE 每层两半约 73 ms，已与 GPU 一侧（mixer 79 ms + 暂存约 4.5 ms）相当，两边交替成为瓶颈。
 
 ABBA（提交 `9e4189c`，`ab_2k_v3`）：ctx2k greedy，A（GPU）TTFT 中位数 16744 ms，B（ANE）**7275 ms**（0.43×），Splash 7339 ms。decode A 49.82，B 51.95。
+
+### 多 function 与均分 chunk（2026-12-06，提交 `858cf22`）
+
+- ANE 程序含 7 个 function（512–1280 行，每 128 行一个），共用按 1280 行布置的 surface；每个半块用能装下它的最小 function。ANE 的 procedure ID 按函数名字典序编号，不按程序中的顺序，改为用 `kANEFModelProcedureNameToIDMapKey` 按名字取 ID。
+- chunk 均分：k = ⌈N/2560⌉，每个 chunk N/k 行，不再有只用 GPU 的尾块。2178 → 1 个 chunk，8576 → 4 × 2144。
+- gate 工具 512/700/900/1024/1100/1280 行的 rel RMS 均为 0.685–0.690%。
+
+ABBA（`ab_2k_v4`、`ab_8k_v4`）：
+
+| 场景 | A（GPU）TTFT | B（ANE）TTFT | Splash | B 对 Splash |
+|---|---:|---:|---:|---:|
+| ctx2k greedy（4+4，B 6600–6767 ms） | 16790 ms | **6686 ms** | 7339 ms | −8.9% |
+| ctx8k sampled（2+2） | 68243 ms | **27070 ms** | 27121 ms | −0.2% |
+
+单次剖析：2k 的 2178 行 chunk 6685 ms，prefill 6853 ms；8k 的 4 个 2144 行 chunk 6367 / 6417 / 6734 / 7023 ms，prefill 27177 ms。
