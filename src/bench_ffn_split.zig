@@ -48,6 +48,51 @@ pub fn main(init: std.process.Init) !void {
     const ctx = EagerContext.initWithStream(allocator, .{ .inner = c.c.mlx_default_gpu_stream_new() });
     // `loop CHANNELS ITERS`: print every iteration, to measure overlap with ANE.
     const args = try init.minimal.args.toSlice(allocator);
+    // `requant CHANNELS`: per-layer cost of 4-bit -> per-row int8 for gate/up/down,
+    // with down rotated by a 512-block Hadamard (matmul form, an upper bound).
+    if (args.len == 3 and std.mem.eql(u8, args[1], "requant")) {
+        const n = try std.fmt.parseInt(i32, args[2], 10);
+        const g = try quantized(ctx, n, hidden);
+        const u = try quantized(ctx, n, hidden);
+        const d = try quantized(ctx, hidden, n);
+        const rot = try random.normal(ctx, &[_]i32{ 512, 512 }, .bfloat16, 0.0, 0.04, null);
+        try rot.eval();
+        var samples: [20]f64 = undefined;
+        for (0..25) |i| {
+            const t = std.c.mach_absolute_time();
+            var outs: [3]Array = undefined;
+            for ([_]quantize_mod.QuantizedWeight{ g, u, d }, 0..) |q, k| {
+                var w = try quantize_mod.dequantize(ctx, q);
+                if (k == 2) {
+                    const r3 = try ops.reshape(ctx, w, &[_]i32{ hidden, @divExact(n, 512), 512 });
+                    w.deinit();
+                    w = try ops.matmul(ctx, r3, rot);
+                    r3.deinit();
+                }
+                defer w.deinit();
+                const a = try ops.abs(ctx, w);
+                defer a.deinit();
+                const peak = try @import("mlx").reduce.maxAxis(ctx, a, -1, true);
+                defer peak.deinit();
+                const s127 = try ops.scalar(ctx, 127.0, .bfloat16);
+                defer s127.deinit();
+                const inv = try ops.divide(ctx, s127, peak);
+                defer inv.deinit();
+                const scaled = try ops.multiply(ctx, w, inv);
+                defer scaled.deinit();
+                const r = try @import("mlx").math.round(ctx, scaled, 0);
+                defer r.deinit();
+                outs[k] = try ops.astype(ctx, r, .int8);
+            }
+            for (&outs) |o| try o.eval();
+            const ms = elapsedMs(t);
+            for (&outs) |o| o.deinit();
+            if (i >= 5) samples[i - 5] = ms;
+        }
+        std.mem.sort(f64, &samples, {}, std.sort.asc(f64));
+        std.debug.print("REQUANT channels={d} median_ms={d:.3} p10={d:.3} p90={d:.3}\n", .{ n, samples[10], samples[2], samples[18] });
+        return;
+    }
     // `mixer ITERS`: GDN projection qmms (qkv, z, out) over a 1024-row half chunk.
     if (args.len == 3 and std.mem.eql(u8, args[1], "mixer")) {
         const iters = try std.fmt.parseInt(usize, args[2], 10);

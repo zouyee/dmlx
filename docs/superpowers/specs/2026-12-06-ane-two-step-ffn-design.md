@@ -71,3 +71,13 @@ GO 条件：估算 ≤ GPU-only 每层（约 245 ms）的 0.6×，且 RMS ≤10%
 每层（2048 行）两步估算：ANE 2×34.4 = 68.7 ms；GPU mixer 约 74 ms + 512 channel FFN 约 5 ms（按 4352 channel 的 43.0 ms 线性外推）+ join 约 1–2 ms ≈ 81 ms。取较长的 GPU 一侧约 81 ms，为 GPU-only 约 245 ms 的 0.33×，GO。
 
 瓶颈现在在 GPU 一侧。未计入的权重重量化（4-bit 到 int8，每层一次）会直接加在 GPU 上，接入前必须实测。
+
+### 权重重量化
+
+`bench-ffn-split requant 16896`：用 MLX 通用算子（反量化到 bf16、512 块稠密矩阵旋转、逐行 int8 量化）每层 gate/up/down 中位数 55.1 ms（p10 53.1，p90 56.8）。这是上限，不是可用实现：
+
+- 若直接计入 GPU 一侧，每层约 136 ms，为 GPU-only 的 0.55×，勉强过门槛，并失去大部分收益。
+- 预先量化并常驻需要 64 × 3 × 16896 × 5120 字节约 16.6 GB，加上现有约 17 GB 峰值会逼近 34 GB 上限，不采用。
+- Splash 用专门的 Metal kernel（`ane_ffn_weights_gguf`）在 GPU 上提前一层生成。按带宽估算（读约 130 MB、写约 260 MB）应在 2–4 ms。
+
+结论：两步方案成立的前提是一个融合的重量化 kernel（4-bit 反量化 + 快速 Hadamard + 逐行 int8 一次完成）。下一步先实现并计时这个 kernel，门槛为每层 ≤8 ms，数值与 MLX 参考逐元素一致（int8 差值 ≤1）。
