@@ -16,6 +16,7 @@ const fast_mod = @import("mlx").fast;
 const activations = @import("mlx").activations;
 const quantize_mod = @import("mlx").quantize;
 const reduce_mod = @import("mlx").reduce;
+const verify_qmm = @import("verify_qmm.zig");
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -50,6 +51,9 @@ pub const QuantLinear = struct {
             },
             .original_shape = &.{},
         };
+        if (verify_qmm.isArmed()) {
+            if (try verify_qmm.maybeQmm(ctx, x, qw)) |y| return y;
+        }
         return quantize_mod.quantizedMatmul(ctx, x, qw, true);
     }
 

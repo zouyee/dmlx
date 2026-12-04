@@ -27,6 +27,7 @@ const hc_mod = @import("qwen4_hc.zig");
 const ple_mod = @import("qwen4_ple.zig");
 const qsa_mod = @import("qwen4_qsa.zig");
 const qwen38_mrope = @import("qwen38_mrope.zig");
+const verify_qmm = @import("verify_qmm.zig");
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -1803,6 +1804,9 @@ pub const Qwen4ServingModel = struct {
 
         var tap_opt: ?HiddenTap = if (tap_ids) |tids| HiddenTap.init(tids) else null;
         defer if (tap_opt) |*t| t.deinit();
+
+        verify_qmm.arm();
+        defer verify_qmm.disarm();
 
         var h0 = try self.embedLookup(ids);
         defer h0.deinit();

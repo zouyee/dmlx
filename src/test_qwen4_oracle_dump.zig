@@ -259,10 +259,24 @@ pub fn main(init: std.process.Init) !void {
         const dec_tok_s = @as(f64, @floatFromInt(n_dec)) / dec_s;
         const dec_ms = (dec_s * 1000.0) / @as(f64, @floatFromInt(n_dec));
 
-        // Timed 6 rounds of 8-token verify + GPU argmax
+        // Timed 6 rounds of 8-token verify + GPU argmax (1 warmup round first for shader JIT)
         const tap_ids = [_]usize{ 19, 23, 27, 31, 35 };
         const n_ver: usize = 6;
         var v_ids = [_]u32{ cur_id, 11, 22, 33, 44, 55, 66, 77 };
+        {
+            var vo = try model.forwardVerify(&v_ids, &tap_ids);
+            defer vo.deinit();
+            const L = vo.logits.shape()[1];
+            const V = vo.logits.shape()[2];
+            var flat = try ops.reshape(ctx, vo.logits, &[_]i32{ L, V });
+            defer flat.deinit();
+            var am = try reduce_mod.argmaxAxis(ctx, flat, -1, false);
+            defer am.deinit();
+            try am.eval();
+            const sl = try am.dataSlice(i32);
+            v_ids[0] = @intCast(sl[3]);
+            try model.commitVerify(&vo, 4);
+        }
         const tv0 = nowNs(io);
         for (0..n_ver) |_| {
             var vo = try model.forwardVerify(&v_ids, &tap_ids);
