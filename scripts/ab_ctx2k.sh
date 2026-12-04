@@ -2,6 +2,7 @@
 # ABBA A/B of one bench case with a fresh server per sample.
 # Usage: scripts/ab_ctx2k.sh BIN_A BIN_B ROUNDS OUT_DIR [CASE_ID]
 set -euo pipefail
+trap 'pkill -f "[s]erve --model" 2>/dev/null || true' EXIT
 BIN_A="$1"; BIN_B="$2"; ROUNDS="$3"; OUT="$4"; CASE="${5:-ctx2k_greedy}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MODEL_DIR="/Users/zouyee/models/Qwen3.8-27B-4bit"
@@ -12,8 +13,9 @@ mkdir -p "$OUT"
 
 sample() {
   local arm="$1" bin="$2" idx="$3"
-  pkill -f "dmlx [s]erve" 2>/dev/null || true
+  pkill -f "[s]erve --model" 2>/dev/null || true
   sleep "$COOLDOWN"
+  if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null; then echo "port $PORT busy" >&2; exit 1; fi
   DMLX_QWEN38_DFLASH2_DIR="$DFLASH2_DIR" DMLX_WARMUP_MAX_TOKENS=0 \
     "$bin" serve --model "$MODEL_DIR" --speculative-mtp 7 \
     --prefix-cache-entries 0 --prefix-cache-mb 0 --system-mem-guard 0 \
