@@ -1,0 +1,72 @@
+# Qwen3.8 ANE 两步 prefill 接入设计
+
+状态：草案（用户已批准方向；正确性按方案一，与 Splash 同等容差）
+
+## 背景
+
+微基准已全部 GO（`2026-12-05-ane-resident-ffn-split-design.md`，`2026-12-06-ane-two-step-ffn-design.md`）：常驻程序内存稳定；ANE 16896 channel、1024 行 34–36 ms；与 GPU mixer 并发竞争可忽略；融合重量化 4.69 ms/层。估算每层（2048 行）约 86 ms，GPU-only 约 245 ms，2k TTFT 约 5.7 s（未计交接与其他开销）。
+
+## 范围
+
+- 只用于 Qwen3.8 稠密 FFN、MLX affine 4-bit（gs=64）、`hidden=5120`、`intermediate=17408`、64 层。其他形状直接不启用。
+- 只用于 prefill 中 ≥1024 行的 2048 行 chunk；更短的 chunk 与 decode/verify 不变。
+- 默认关闭，`DMLX_ANE_SPLIT=1` 打开（与现有 `DMLX_ANE_FFN` 等开关一致）。旧 CoreML 路径 `DMLX_ANE_FFN` 不动、不复用。
+
+## 组件
+
+### 1. `src/metal_infer/ane_split.{h,m}` 与 Zig 绑定
+
+一个进程一个引擎，持有：
+
+- ANE 程序：由 `gen_dynamic_ffn_mil.py` 的同一套 MIL 生成逻辑（移植到 ObjC），function 覆盖 512–1024 行、每 128 行一个（5 个）；编译结果存 `$DARWIN_USER_CACHE_DIR/dmlx-ane/<hash>`。
+- IOSurface：激活 `x` 两段 int8 `[2560, rows]` 与 `tx`；权重两套（gate/up 各 2 段 `[16896, 2560]`、down 7 段 `[5120, ≤2560]`、三组 fp16 scale）；输出 `y` `[5121, rows]` fp16。每个半块各一份 `x/tx/y`。
+- Metal：自己的命令队列；`requant` 与 `pack` 两个 compute pipeline，输出直接写进用 `newBufferWithBytesNoCopy` 包装的 surface 内存。`requant` 复用 `ane_requant.zig` 的 kernel 源码，改为按段输出。MLX 权重用页对齐下取整加偏移的方式包装（与 `dflash2_native.m` 相同）。
+- 同步：GPU `pack` 完成后用 MTLSharedEvent 信号，ANE 请求等待该值后执行并再信号；CPU 只在 join 前等待 ANE 的信号。
+
+API（全部返回错误码，不抛异常）：
+
+- `ane_split_create(layers[64] q4 views) -> engine | null`：检查私有 API 签名、编译/加载、分配 surface、启动验证（见安全）。
+- `ane_split_prepare(layer, set)`：异步重量化该层权重到 `set`。
+- `ane_split_submit(half, set, x_bf16_ptr, rows)`：打包激活并提交 ANE 评估，立即返回。
+- `ane_split_wait(half) -> y_ptr, hscale_ptr, tx_ptr`：等待完成，2 s 超时。
+
+### 2. `qwen38.zig` 的两步 prefill
+
+打开时，prompt 按 2048 行切成 chunk，按顺序走完全部 64 层（与 `forwardChunkedPrefill` 一样逐 chunk 推进 cache，DFlash2 的 hidden tap 按 chunk 拼接）。≥1024 行的 chunk 拆成 A、B 两半（各 512–1024 行），按层交替；不足 1024 行的 chunk 走现有 GPU 路径。半块行数不是 128 的倍数时补零到下一个 function 的大小，补的行不参与 join。分块 prefill 的 attention 与整段 prefill 不逐位一致，打开 ANE 时按方案一接受；关闭时路径完全不变。
+
+每层交替顺序：
+
+1. 等 `prepare(l, set[l])` 完成；`mixer(A, l)` → `normed2_A`，eval；`submit(A, set[l])`。
+2. 同时在 MLX 上：`mixer(B, l)` 与 `FFN_GPU(A, l)`（剩余 512 channel）；eval `normed2_B`；`submit(B, set[l])`；`prepare(l+1, set[l+1])`。
+3. `wait(A)`；`join(A)`：`y × hscale × tx` 转置后加 GPU 部分与残差，得到 A 的下一层输入。
+4. `mixer(A, l+1)` 与 `FFN_GPU(B, l)` 同时进行；`wait(B)`；`join(B)`。
+
+GDN 状态与 attention KV 按 A 再 B 的顺序在同一个 cache 上推进，与分块 prefill 相同。ANE 输出零拷贝包装为 MLX 数组（`mlx_array_new_data_managed`），join 在 MLX 中完成。
+
+第一版按上述顺序在 CPU 上同步（每半块每层一次 eval），先求正确，再看是否需要减少同步。
+
+## 安全
+
+照搬 Splash 的做法：
+
+- 启动时检查私有类与 selector 的类型编码，不符即不启用。
+- 启动验证：第 0 层真实权重、随机输入，对比 GPU FFN，相对 RMS ≤10% 且全部有限值，否则不启用。
+- 每次 ANE 评估 2 s 超时；任一失败或输出非有限值：本次 prefill 整个用 GPU 重算，进程内停用 ANE。
+- ANE 与 IOSurface 内存计入 RSS 预算。
+
+## 验收
+
+1. 引擎测试：真实 layer 0 权重、1024 行、真实分布的激活，拆分 FFN 与 GPU FFN 相对 RMS ≤10%。这一项同时验证 join 公式 `y × hscale × tx`，必须最先通过。
+2. `.auto/checks.sh` 在 `DMLX_ANE_SPLIT` 未设置时照常通过（默认路径不变，greedy 逐字一致）。
+3. 打开时：2k/8k TTFT 用 `scripts/ab_ctx2k.sh` 做 ABBA；输出不退化（短答案与 smoke 问题正确）；peak RSS ≤34 GB。
+4. 门槛：2k TTFT ≤ 0.6 × GPU-only。目标是追平或超过 Splash 的 7.3 s / 27.1 s。
+
+## 不做
+
+一步拆分（512–1023 行）、激活旋转（若第 1 项 RMS 不过再加）、decode/verify 路径、消除每层 CPU 同步。
+
+## 风险
+
+- 真实激活有离群值，无旋转的逐 token int8 量化可能超出 10% 容差。对策：按 Splash 增加激活与 gate/up 权重的 Hadamard 旋转（重量化 kernel 已支持按列旋转）。
+- 每层 4 次 CPU 同步打断 MLX 流水线，可能吃掉部分收益。
+- 私有 API 在系统更新后变化；签名检查失败即停用。
