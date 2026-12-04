@@ -226,11 +226,11 @@ pub const Qwen38AttnCache = struct {
     /// `len` rows along axis 2 (whole copy when len >= cap).
     fn cloneValidRows(ctx: EagerContext, a: Array, valid: i32) !Array {
         const cap: i32 = @intCast(a.shape()[2]);
-        if (valid <= 0 or valid >= cap) return ops.copy(ctx, a);
+        if (valid <= 0 or valid >= cap) return qwen38_gdn.ownedCopy(ctx, a);
         const shape = a.shape();
         const trimmed = try ops.slice(ctx, a, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ shape[0], shape[1], valid, shape[3] }, &[_]i32{ 1, 1, 1, 1 });
         defer trimmed.deinit();
-        return ops.copy(ctx, trimmed);
+        return qwen38_gdn.ownedCopy(ctx, trimmed);
     }
 
     fn capacity(self: *const Qwen38AttnCache) i32 {

@@ -3103,6 +3103,13 @@ fn deltaRulePrefillEagerRetain(
     return .{ .y = y, .ssm_states = states };
 }
 
+/// Copy into a new buffer. `ops.copy` shares the source buffer, which native kernels write in place.
+pub fn ownedCopy(ctx: EagerContext, a: Array) !Array {
+    const z = try @import("mlx").creation.zerosLike(ctx, a);
+    defer z.deinit();
+    return ops.add(ctx, a, z);
+}
+
 pub const Qwen38GdnCache = struct {
     conv_state: Array, // [conv_kernel-1, qkv_dim]
     ssm_state: Array, // [value_heads, head_dim, head_dim] f32, layout [Hv, Dv, Dk]
@@ -3122,8 +3129,8 @@ pub const Qwen38GdnCache = struct {
     /// Independent copy of the recurrent state for prefix-snapshot restore.
     pub fn deepClone(self: *const Qwen38GdnCache, ctx: EagerContext) !Qwen38GdnCache {
         var out = Qwen38GdnCache{
-            .conv_state = try ops.copy(ctx, self.conv_state),
-            .ssm_state = try ops.copy(ctx, self.ssm_state),
+            .conv_state = try ownedCopy(ctx, self.conv_state),
+            .ssm_state = try ownedCopy(ctx, self.ssm_state),
         };
         errdefer out.deinit();
         try out.conv_state.eval();
@@ -6253,6 +6260,23 @@ fn makeTestInput(allocator: std.mem.Allocator) !Array {
         v.* = @as(f32, @floatFromInt(@mod(@as(i64, @intCast(i)) * 13 + 5, 11) - 5)) * 0.1;
     }
     return Array.fromData(allocator, f32, &buf, &[_]i32{ 1, 8 });
+}
+
+test "Qwen38GdnCache.deepClone does not share buffers with the source" {
+    c.initErrorHandler();
+    const allocator = std.testing.allocator;
+    const ctx = EagerContext.init(allocator);
+    var src = try Qwen38GdnCache.init(allocator, 4, 8, 2, 4);
+    defer src.deinit();
+    try src.conv_state.eval();
+    try src.ssm_state.eval();
+    var clone = try src.deepClone(ctx);
+    defer clone.deinit();
+    // Native Metal kernels write cache state in place.
+    (try src.conv_state.dataSliceMut(f32))[0] = 1.0;
+    (try src.ssm_state.dataSliceMut(f32))[0] = 1.0;
+    try std.testing.expectEqual(@as(f32, 0.0), (try clone.conv_state.dataSlice(f32))[0]);
+    try std.testing.expectEqual(@as(f32, 0.0), (try clone.ssm_state.dataSlice(f32))[0]);
 }
 
 test "Qwen38GDN.step: shape, determinism, state advance" {
