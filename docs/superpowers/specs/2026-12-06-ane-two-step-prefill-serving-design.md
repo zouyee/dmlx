@@ -136,3 +136,11 @@ join 改为一个 MLX 自定义 kernel，零拷贝读 ANE 输出 surface，一�
 - 验证：gate 工具 rel RMS 0.675%；启动自检 0.0063；ANE 关闭时 `.auto/checks.sh` 通过；单元测试与之前相同（740 通过，3 个既有失败）。
 
 2k prompt，2048 行 chunk：6557 ms → **6447 ms**（单次）。CPU 侧 mixer 建图 3045 ms，是 MLX `wait_for_capacity` 在 GPU 跟不上时的反压，说明 chunk 是 GPU 受限：每层约 100 ms 的 GPU 时间本身就在 GPU 上，之前估计的约 17 ms 同步空泡并不存在。下一步需要逐 kernel 的 GPU 时间来定位这 100 ms。
+
+### 按 Splash 改写权重暂存（2026-12-06）
+
+- 诊断（事件版本上）：跳过 join 只快 62 ms/chunk（约 1 ms/层），不是瓶颈，没有改写；跳过下一层权重重量化快 824 ms/chunk（约 12.9 ms/层）。
+- 改为 Splash 的做法（`AneFfn.cpp:598-695`，`ane_ffn.metal:146-207`）：每行 int8 scale 启动时算一次（64 层共约 5 MB）；每层的 `stage` kernel 按 8 行 × 512 列分块，一个 simdgroup 一行一块，每 lane 16 个值，旋转在 lane 内 4 级加 shuffle 5 级完成，没有 barrier，也不再做整行归约。
+- 单独计时 7.4 → **4.40 ms**；gate rel RMS 0.678%（scale 先存成 fp16 再取倒数，与之前差 0.003 个百分点）；启动多约 80 ms。
+- 2k prompt 的 2048 行 chunk：6447 → **6156 ms**，TTFT 8.63 s。
+- 修复：引擎销毁时 ANE 在途计数信号量低于初始值，libdispatch 在释放时 trap，导致 server 退出崩溃；现在等全部在途评估后恢复计数。
