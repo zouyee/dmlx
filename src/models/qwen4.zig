@@ -1183,61 +1183,143 @@ pub const Qwen4FullAttn = struct {
 };
 
 // ---------------------------------------------------------------------------
+// Fused MoE Metal kernels (swiglu_split + moe_combine, 40x/tok)
+// ---------------------------------------------------------------------------
+const qwen4_swiglu_split_src =
+    \\    const uint d = thread_position_in_grid.x;
+    \\    const uint n = thread_position_in_grid.y;
+    \\    float g = float(gu[n * 1024 + d]);
+    \\    bfloat16_t ga = bfloat16_t(g / (1.0f + metal::exp(-g)));
+    \\    out[n * 512 + d] = bfloat16_t(float(ga) * float(gu[n * 1024 + 512 + d]));
+    \\
+;
+
+const qwen4_moe_combine_src =
+    \\    const uint d = thread_position_in_grid.x;
+    \\    const uint s = thread_position_in_grid.y;
+    \\    float acc = 0.0f;
+    \\    for (uint k = 0; k < 8; ++k) {
+    \\        acc += float(d_out[(s * 8 + k) * 2048 + d]) * weights_f32[s * 8 + k];
+    \\    }
+    \\    float seg = float(bfloat16_t(1.0f / (1.0f + metal::exp(-float(seg_raw[s])))));
+    \\    bfloat16_t sh_g = bfloat16_t(float(sh_out[s * 2048 + d]) * seg);
+    \\    out[s * 2048 + d] = bfloat16_t(float(bfloat16_t(acc)) + float(sh_g));
+    \\
+;
+
+const MoeKernels = struct {
+    swiglu_split: c.c.mlx_fast_metal_kernel,
+    moe_combine: c.c.mlx_fast_metal_kernel,
+};
+
+var qwen4_moe_kernels: ?MoeKernels = null;
+var qwen4_moe_kernels_broken: bool = false;
+
+fn getQwen4MoeKernels() ?MoeKernels {
+    if (qwen4_moe_kernels_broken) return null;
+    if (qwen4_moe_kernels) |k| return k;
+    const k1 = buildMlxKernel("qwen4_swiglu_split", &.{"gu"}, &.{"out"}, qwen4_swiglu_split_src) catch {
+        qwen4_moe_kernels_broken = true;
+        return null;
+    };
+    const k2 = buildMlxKernel("qwen4_moe_combine", &.{ "d_out", "weights_f32", "sh_out", "seg_raw" }, &.{"out"}, qwen4_moe_combine_src) catch {
+        qwen4_moe_kernels_broken = true;
+        return null;
+    };
+    qwen4_moe_kernels = .{ .swiglu_split = k1, .moe_combine = k2 };
+    return qwen4_moe_kernels.?;
+}
+
+fn concatQuantLinear(ctx: EagerContext, a: QuantLinear, b: QuantLinear, axis: i32) !QuantLinear {
+    var w = try shape_mod.concatenateAxis(ctx, &[_]Array{ a.weight, b.weight }, axis);
+    errdefer w.deinit();
+    var sc: ?Array = null;
+    if (a.scales != null and b.scales != null) {
+        sc = try shape_mod.concatenateAxis(ctx, &[_]Array{ a.scales.?, b.scales.? }, axis);
+    }
+    errdefer if (sc) |*s| s.deinit();
+    var bi: ?Array = null;
+    if (a.biases != null and b.biases != null) {
+        bi = try shape_mod.concatenateAxis(ctx, &[_]Array{ a.biases.?, b.biases.? }, axis);
+    }
+    return .{
+        .weight = w,
+        .scales = sc,
+        .biases = bi,
+        .group_size = a.group_size,
+        .bits = a.bits,
+    };
+}
+
+// ---------------------------------------------------------------------------
 // Sparse MoE (256 experts top-8 softmax + sigmoid-gated shared expert)
 // ---------------------------------------------------------------------------
 
 pub const Qwen4MoE = struct {
-    router_w: Array, // [256, 2048] bf16 (unquantized)
-    switch_gate: QuantLinear,
-    switch_up: QuantLinear,
+    router_w_t_f32: Array, // [2048, 256] f32 pre-transposed & cast at load time!
+    switch_gate_up: QuantLinear, // fused [256, 1024, ...]
     switch_down: QuantLinear,
-    shared_gate: QuantLinear,
-    shared_up: QuantLinear,
+    shared_gate_up: QuantLinear, // fused [1024, ...]
     shared_down: QuantLinear,
     shared_expert_gate: QuantLinear, // [1, 2048] 4-bit
     top_k: i32,
     hidden_size: i32,
 
     pub fn deinit(self: *Qwen4MoE) void {
-        self.router_w.deinit();
-        self.switch_gate.deinit();
-        self.switch_up.deinit();
+        self.router_w_t_f32.deinit();
+        self.switch_gate_up.deinit();
         self.switch_down.deinit();
-        self.shared_gate.deinit();
-        self.shared_up.deinit();
+        self.shared_gate_up.deinit();
         self.shared_down.deinit();
         self.shared_expert_gate.deinit();
     }
 
-    pub fn load(index: *safetensors_reader.TensorIndex, layer_idx: u32, cfg: *const Qwen4Config) !Qwen4MoE {
+    pub fn load(ctx: EagerContext, index: *safetensors_reader.TensorIndex, layer_idx: u32, cfg: *const Qwen4Config) !Qwen4MoE {
         const gs: i32 = @intCast(cfg.quant_group_size);
         const bits: i32 = @intCast(cfg.quant_bits_default);
         var buf: [256]u8 = undefined;
 
         var router_w = try loadRequired(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.gate.weight", .{layer_idx}));
-        errdefer router_w.deinit();
+        defer router_w.deinit();
+        var rw_f32 = try ops.astype(ctx, router_w, .float32);
+        defer rw_f32.deinit();
+        var router_w_t_f32 = try ops.transpose(ctx, rw_f32);
+        errdefer router_w_t_f32.deinit();
+        try router_w_t_f32.eval();
+
         var sw_g = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.switch_mlp.gate_proj", .{layer_idx}), gs, bits);
-        errdefer sw_g.deinit();
+        defer sw_g.deinit();
         var sw_u = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.switch_mlp.up_proj", .{layer_idx}), gs, bits);
-        errdefer sw_u.deinit();
+        defer sw_u.deinit();
+        var sw_gu = try concatQuantLinear(ctx, sw_g, sw_u, 1);
+        errdefer sw_gu.deinit();
+        try sw_gu.weight.eval();
+        if (sw_gu.scales) |*sc| try sc.eval();
+        if (sw_gu.biases) |*bi| try bi.eval();
+
         var sw_d = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.switch_mlp.down_proj", .{layer_idx}), gs, bits);
         errdefer sw_d.deinit();
+
         var sh_g = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.shared_expert.gate_proj", .{layer_idx}), gs, bits);
-        errdefer sh_g.deinit();
+        defer sh_g.deinit();
         var sh_u = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.shared_expert.up_proj", .{layer_idx}), gs, bits);
-        errdefer sh_u.deinit();
+        defer sh_u.deinit();
+        var sh_gu = try concatQuantLinear(ctx, sh_g, sh_u, 0);
+        errdefer sh_gu.deinit();
+        try sh_gu.weight.eval();
+        if (sh_gu.scales) |*sc| try sc.eval();
+        if (sh_gu.biases) |*bi| try bi.eval();
+
         var sh_d = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.shared_expert.down_proj", .{layer_idx}), gs, bits);
         errdefer sh_d.deinit();
         var sh_eg = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.shared_expert_gate", .{layer_idx}), gs, bits);
         errdefer sh_eg.deinit();
 
         return .{
-            .router_w = router_w,
-            .switch_gate = sw_g,
-            .switch_up = sw_u,
+            .router_w_t_f32 = router_w_t_f32,
+            .switch_gate_up = sw_gu,
             .switch_down = sw_d,
-            .shared_gate = sh_g,
-            .shared_up = sh_u,
+            .shared_gate_up = sh_gu,
             .shared_down = sh_d,
             .shared_expert_gate = sh_eg,
             .top_k = @intCast(cfg.num_experts_per_tok),
@@ -1249,14 +1331,10 @@ pub const Qwen4MoE = struct {
         const s: i32 = x.shape()[1];
         const dt = x.dtype();
 
-        // Router logits in fp32
+        // Router logits in fp32 (pre-transposed & pre-cast weight!)
         var x_f32 = try ops.astype(ctx, x, .float32);
         defer x_f32.deinit();
-        var rw_f32 = try ops.astype(ctx, self.router_w, .float32);
-        defer rw_f32.deinit();
-        var rw_t = try ops.transpose(ctx, rw_f32);
-        defer rw_t.deinit();
-        var logits = try ops.matmul(ctx, x_f32, rw_t); // [1, S, 256] f32
+        var logits = try ops.matmul(ctx, x_f32, self.router_w_t_f32); // [1, S, 256] f32
         defer logits.deinit();
 
         var neg_logits = try ops.negative(ctx, logits);
@@ -1271,41 +1349,115 @@ pub const Qwen4MoE = struct {
         var weights_f32 = try ops.softmaxPrecise(ctx, top_logits, &[_]i32{-1}); // [1, S, 8] f32
         defer weights_f32.deinit();
 
-        // Gather-QMM routed experts
+        // Gather-QMM routed experts (fused gate+up!)
         var x_exp = try ops.reshape(ctx, x, &[_]i32{ s, 1, 1, self.hidden_size });
         defer x_exp.deinit();
         var idx_flat = try ops.reshape(ctx, top_idx, &[_]i32{ s, self.top_k });
         defer idx_flat.deinit();
 
-        var g_out = try self.switch_gate.gather(ctx, x_exp, idx_flat, false);
+        var gu_out = try self.switch_gate_up.gather(ctx, x_exp, idx_flat, false); // [S, 8, 1, 1024]
+        defer gu_out.deinit();
+
+        var sh_gu_out = try self.shared_gate_up.apply(ctx, x); // [1, S, 1024]
+        defer sh_gu_out.deinit();
+
+        var seg_raw = try self.shared_expert_gate.apply(ctx, x); // [1, S, 1]
+        defer seg_raw.deinit();
+
+        if (self.top_k == 8 and self.hidden_size == 2048 and dt == .bfloat16) {
+            if (getQwen4MoeKernels()) |mk| {
+                // Fused SwiGLU on routed [S, 8, 1, 1024] -> [S, 8, 1, 512]
+                var mid: Array = undefined;
+                {
+                    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 512, s * 8, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ s, 8, 1, 512 }, 4, c.c.MLX_BFLOAT16));
+                    const in_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(in_v);
+                    try c.check(c.c.mlx_vector_array_append_value(in_v, gu_out.inner));
+                    var out_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(out_v);
+                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.swiglu_split, in_v, cfg, ctx.stream.inner));
+                    var h0 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                    mid = Array.fromHandle(h0);
+                }
+                defer mid.deinit();
+                var d_out = try self.switch_down.gather(ctx, mid, idx_flat, false); // [S, 8, 1, 2048]
+                defer d_out.deinit();
+
+                // Fused SwiGLU on shared [1, S, 1024] -> [1, S, 512]
+                var sh_mid: Array = undefined;
+                {
+                    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 512, s, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 512 }, 3, c.c.MLX_BFLOAT16));
+                    const in_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(in_v);
+                    try c.check(c.c.mlx_vector_array_append_value(in_v, sh_gu_out.inner));
+                    var out_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(out_v);
+                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.swiglu_split, in_v, cfg, ctx.stream.inner));
+                    var h0 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                    sh_mid = Array.fromHandle(h0);
+                }
+                defer sh_mid.deinit();
+                var sh_out = try self.shared_down.apply(ctx, sh_mid); // [1, S, 2048]
+                defer sh_out.deinit();
+
+                // Fused weighted MoE sum + sigmoid-gated shared expert add
+                const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 2048, s, 1));
+                try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+                try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 2048 }, 3, c.c.MLX_BFLOAT16));
+                const in_v = c.c.mlx_vector_array_new();
+                defer _ = c.c.mlx_vector_array_free(in_v);
+                for ([_]Array{ d_out, weights_f32, sh_out, seg_raw }) |inp|
+                    try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
+                var out_v = c.c.mlx_vector_array_new();
+                defer _ = c.c.mlx_vector_array_free(out_v);
+                try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.moe_combine, in_v, cfg, ctx.stream.inner));
+                var h0 = c.c.mlx_array_new();
+                try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                return Array.fromHandle(h0);
+            }
+        }
+
+        // Fallback eager path
+        const inter: i32 = @divExact(gu_out.shape()[3], 2);
+        var g_out = try ops.slice(ctx, gu_out, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ s, self.top_k, 1, inter }, &[_]i32{ 1, 1, 1, 1 });
         defer g_out.deinit();
-        var u_out = try self.switch_up.gather(ctx, x_exp, idx_flat, false);
+        var u_out = try ops.slice(ctx, gu_out, &[_]i32{ 0, 0, 0, inter }, &[_]i32{ s, self.top_k, 1, inter * 2 }, &[_]i32{ 1, 1, 1, 1 });
         defer u_out.deinit();
         var g_act = try activations.silu(ctx, g_out);
         defer g_act.deinit();
         var mid = try ops.multiply(ctx, g_act, u_out);
         defer mid.deinit();
-        var d_out = try self.switch_down.gather(ctx, mid, idx_flat, false); // [S, 8, 1, 2048]
+        var d_out = try self.switch_down.gather(ctx, mid, idx_flat, false);
         defer d_out.deinit();
 
-        // Weighted sum in fp32
         var d_f32 = try ops.astype(ctx, d_out, .float32);
         defer d_f32.deinit();
         var w_exp = try ops.reshape(ctx, weights_f32, &[_]i32{ s, self.top_k, 1, 1 });
         defer w_exp.deinit();
         var weighted = try ops.multiply(ctx, d_f32, w_exp);
         defer weighted.deinit();
-        var moe_sum = try reduce_mod.sumAxis(ctx, weighted, 1, false); // [S, 1, 2048] f32
+        var moe_sum = try reduce_mod.sumAxis(ctx, weighted, 1, false);
         defer moe_sum.deinit();
         var moe_3d = try ops.reshape(ctx, moe_sum, &[_]i32{ 1, s, self.hidden_size });
         defer moe_3d.deinit();
         var moe_dt = try ops.astype(ctx, moe_3d, dt);
         defer moe_dt.deinit();
 
-        // Shared expert + sigmoid gate
-        var sg = try self.shared_gate.apply(ctx, x);
+        var sg = try ops.slice(ctx, sh_gu_out, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, s, inter }, &[_]i32{ 1, 1, 1 });
         defer sg.deinit();
-        var su = try self.shared_up.apply(ctx, x);
+        var su = try ops.slice(ctx, sh_gu_out, &[_]i32{ 0, 0, inter }, &[_]i32{ 1, s, inter * 2 }, &[_]i32{ 1, 1, 1 });
         defer su.deinit();
         var sg_act = try activations.silu(ctx, sg);
         defer sg_act.deinit();
@@ -1314,8 +1466,6 @@ pub const Qwen4MoE = struct {
         var sh_out = try self.shared_down.apply(ctx, sh_mid);
         defer sh_out.deinit();
 
-        var seg_raw = try self.shared_expert_gate.apply(ctx, x); // [1, S, 1]
-        defer seg_raw.deinit();
         var seg_f32 = try ops.astype(ctx, seg_raw, .float32);
         defer seg_f32.deinit();
         var seg_sig_f32 = try ops.sigmoid(ctx, seg_f32);
@@ -1568,7 +1718,7 @@ pub const Qwen4ServingModel = struct {
             var mlp_hc = try loadHyperConnection(&index, try std.fmt.bufPrint(&buf, "model.layers.{d}.mlp_hyper_connection", .{l_u32}), &cfg, true);
             errdefer mlp_hc.deinit();
 
-            const moe = try Qwen4MoE.load(&index, l_u32, &cfg);
+            const moe = try Qwen4MoE.load(ctx, &index, l_u32, &cfg);
 
             layers[li] = .{
                 .ple = ple_opt,
