@@ -48,6 +48,34 @@ pub fn main(init: std.process.Init) !void {
     const ctx = EagerContext.initWithStream(allocator, .{ .inner = c.c.mlx_default_gpu_stream_new() });
     // `loop CHANNELS ITERS`: print every iteration, to measure overlap with ANE.
     const args = try init.minimal.args.toSlice(allocator);
+    // `mixer ITERS`: GDN projection qmms (qkv, z, out) over a 1024-row half chunk.
+    if (args.len == 3 and std.mem.eql(u8, args[1], "mixer")) {
+        const iters = try std.fmt.parseInt(usize, args[2], 10);
+        const qkv = try quantized(ctx, 10240, hidden);
+        const z = try quantized(ctx, 6144, hidden);
+        const out = try quantized(ctx, hidden, 6144);
+        const x = try random.normal(ctx, &[_]i32{ 1024, hidden }, .bfloat16, 0.0, 0.5, null);
+        try x.eval();
+        const v = try random.normal(ctx, &[_]i32{ 1024, 6144 }, .bfloat16, 0.0, 0.5, null);
+        try v.eval();
+        for (0..iters) |i| {
+            const t = std.c.mach_absolute_time();
+            const a = try quantize_mod.quantizedMatmul(ctx, x, qkv, true);
+            defer a.deinit();
+            const b = try quantize_mod.quantizedMatmul(ctx, x, z, true);
+            defer b.deinit();
+            const o = try quantize_mod.quantizedMatmul(ctx, v, out, true);
+            defer o.deinit();
+            try a.eval();
+            try b.eval();
+            try o.eval();
+            const ms = elapsedMs(t);
+            var ts: std.c.timespec = undefined;
+            _ = std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts);
+            std.debug.print("GPU_LOOP i={d} t={d}.{d:0>3} ms={d:.3}\n", .{ i, ts.sec, @as(u64, @intCast(@divTrunc(ts.nsec, 1_000_000))), ms });
+        }
+        return;
+    }
     if (args.len == 4 and std.mem.eql(u8, args[1], "loop")) {
         const n = try std.fmt.parseInt(i32, args[2], 10);
         const iters = try std.fmt.parseInt(usize, args[3], 10);

@@ -57,3 +57,17 @@ GO 条件：估算 ≤ GPU-only 每层（约 245 ms）的 0.6×，且 RMS ≤10%
 ## 产物
 
 `artifacts/ane_two_step_ffn_20261206/`：日志、verdict，结论追加到本 spec。
+
+## 结果（2026-12-06）
+
+产物：`artifacts/ane_two_step_ffn_20261206/`。
+
+- MIL 改由 `scripts/gen_dynamic_ffn_mil.py` 生成，12800×2048 输出与原 fixture 逐字节一致；probe 的 down 分段改为按 `INTERMEDIATE` 计算。
+- rows=1024 推理错误的原因是 fixture 只有 rows=2048 的形状；用生成的 MIL 后，12800×1024 正常（RMS 0.0328）。
+- 数值：16896×1024 抽样 RMS 0.0329，≤10%。
+- ANE 评估中位数（各 100 次）：16896×1024 为 36.04 ms，12800×1024 为 26.46 ms，16896×2048 为 66.51 ms。
+- 并发：GDN 投影代理负载（rows=1024）单独 36.56 ms，与 ANE 重叠时 36.75 ms；ANE 16896×1024 在 GPU 忙时 34.36 ms。竞争可以忽略。
+
+每层（2048 行）两步估算：ANE 2×34.4 = 68.7 ms；GPU mixer 约 74 ms + 512 channel FFN 约 5 ms（按 4352 channel 的 43.0 ms 线性外推）+ join 约 1–2 ms ≈ 81 ms。取较长的 GPU 一侧约 81 ms，为 GPU-only 约 245 ms 的 0.33×，GO。
+
+瓶颈现在在 GPU 一侧。未计入的权重重量化（4-bit 到 int8，每层一次）会直接加在 GPU 上，接入前必须实测。

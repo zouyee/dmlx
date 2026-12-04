@@ -56,17 +56,21 @@
 #endif
 #define ROTATE_BLOCK 512
 #define INPUT_SEGMENTS 2
-#define DOWN_SEGMENTS 5
-#define INPUT_NAMES 15
+#define DOWN_SEGMENTS ((INTERMEDIATE + 2559) / 2560)
+#define INPUT_NAMES (10 + DOWN_SEGMENTS)
 #define UNIT 128.0
 #define PEAK 127.0
 
 static const uint32_t input_widths[INPUT_SEGMENTS] = {2560, 2560};
-static const uint32_t down_widths[DOWN_SEGMENTS] = {2560, 2560, 2560, 2560, 2560};
-static const char *input_names[INPUT_NAMES] = {
+static uint32_t down_width(uint32_t i) {
+    return i + 1 < DOWN_SEGMENTS ? 2560 : INTERMEDIATE - 2560 * (DOWN_SEGMENTS - 1);
+}
+static const char *const name_table[] = {
     "x0", "x1", "tx", "wg0", "wg1", "wu0", "wu1", "sg", "su",
-    "wd0", "wd1", "wd2", "wd3", "wd4", "sd"
+    "wd0", "wd1", "wd2", "wd3", "wd4", "wd5", "wd6", "wd7"
 };
+_Static_assert(DOWN_SEGMENTS <= 8, "at most 8 down segments");
+static const char *input_name(uint32_t i) { return i == 9 + DOWN_SEGMENTS ? "sd" : name_table[i]; }
 
 typedef struct {
     IOSurfaceRef ref;
@@ -257,17 +261,17 @@ __attribute__((unused)) static NSString *make_mil(void) {
             int8 = NO;
         } else if (i < 16) {
             rows = HIDDEN;
-            width = down_widths[i - 9];
+            width = down_width(i - 9);
         } else {
             rows = HIDDEN;
             int8 = NO;
         }
         const uint32_t stride = row_bytes(width, int8);
-        [parameters addObject:[NSString stringWithFormat:@"%@ %s", buffer_type(rows, width, stride, int8), input_names[i]]];
+        [parameters addObject:[NSString stringWithFormat:@"%@ %s", buffer_type(rows, width, stride, int8), input_name(i)]];
         char tensor_name[32];
-        snprintf(tensor_name, sizeof tensor_name, "%s_t", input_names[i]);
+        snprintf(tensor_name, sizeof tensor_name, "%s_t", input_name(i));
         append_tensor(body, int8 ? "int8" : "fp16", rows, width, tensor_name,
-                      [NSString stringWithFormat:@"tensor_buffer_to_tensor<ios17>(input = %s)", input_names[i]]);
+                      [NSString stringWithFormat:@"tensor_buffer_to_tensor<ios17>(input = %s)", input_name(i)]);
     }
     printf("stage=mil_projections\n");
     for (uint32_t k = 0; k < INPUT_SEGMENTS; ++k) {
@@ -306,15 +310,15 @@ __attribute__((unused)) static NSString *make_mil(void) {
     printf("stage=mil_down\n");
     uint32_t begin = 0;
     for (uint32_t i = 0; i < DOWN_SEGMENTS; ++i) {
-        append_line(body, @"    tensor<fp16, [1, 1, %u, %u]> hd%u = slice_by_size(x = hd, begin = tensor<int32, [4]>([0, 0, %u, 0]), size = tensor<int32, [4]>([1, 1, %u, %u]))", down_widths[i], M_ROWS, i, begin, down_widths[i], M_ROWS);
-        append_line(body, @"    tensor<fp16, [1, 1, %u, %u]> wd%u_d = dequantize(input = wd%u_t, scale = fp16(%a))", HIDDEN, down_widths[i], i, i, 1.0 / UNIT);
+        append_line(body, @"    tensor<fp16, [1, 1, %u, %u]> hd%u = slice_by_size(x = hd, begin = tensor<int32, [4]>([0, 0, %u, 0]), size = tensor<int32, [4]>([1, 1, %u, %u]))", down_width(i), M_ROWS, i, begin, down_width(i), M_ROWS);
+        append_line(body, @"    tensor<fp16, [1, 1, %u, %u]> wd%u_d = dequantize(input = wd%u_t, scale = fp16(%a))", HIDDEN, down_width(i), i, i, 1.0 / UNIT);
         append_line(body, @"    tensor<fp16, [1, 1, %u, %u]> dm%u = matmul(transpose_x = bool(false), transpose_y = bool(false), x = wd%u_d, y = hd%u)", HIDDEN, M_ROWS, i, i, i);
         if (i == 1) {
             append_line(body, @"    tensor<fp16, [1, 1, %u, %u]> dsum1 = add(x = dm0, y = dm1)", HIDDEN, M_ROWS);
         } else if (i > 1) {
             append_line(body, @"    tensor<fp16, [1, 1, %u, %u]> dsum%u = add(x = dsum%u, y = dm%u)", HIDDEN, M_ROWS, i, i - 1, i);
         }
-        begin += down_widths[i];
+        begin += down_width(i);
     }
     append_line(body, @"    tensor<fp16, [1, 1, %u, %u]> ds = mul(x = dsum%u, y = sd_t)", HIDDEN, M_ROWS, DOWN_SEGMENTS - 1);
     append_line(body, @"    tensor<fp16, [1, 1, %u, %u]> yt = concat(axis = int32(2), interleave = bool(false), values = (ds, hscale))", HIDDEN + 1, M_ROWS);
@@ -329,7 +333,7 @@ __attribute__((unused)) static NSString *make_mil(void) {
 
 static NSString *make_mil_fixture(void) {
     NSError *error = nil;
-    NSString *source = [NSString stringWithContentsOfFile:@"tests/fixtures/dynamic_ffn.mil" encoding:NSUTF8StringEncoding error:&error];
+    NSString *source = [NSString stringWithContentsOfFile:(getenv("ANE_FFN_MIL") ? @(getenv("ANE_FFN_MIL")) : @"tests/fixtures/dynamic_ffn.mil") encoding:NSUTF8StringEncoding error:&error];
     if (!source) fail_api(@"read FFN fixture", error);
     return source;
 }
@@ -390,7 +394,7 @@ static ProbeMemory make_memory(void) {
     }
     m.tx = make_surface(1, M_ROWS, NO);
     for (uint32_t i = 0; i < DOWN_SEGMENTS; ++i) {
-        for (uint32_t set = 0; set < 2; ++set) m.wd[set][i] = make_surface(HIDDEN, down_widths[i], YES);
+        for (uint32_t set = 0; set < 2; ++set) m.wd[set][i] = make_surface(HIDDEN, down_width(i), YES);
     }
     for (uint32_t set = 0; set < 2; ++set) {
         m.sg[set] = make_surface(INTERMEDIATE, 1, NO);
@@ -423,7 +427,7 @@ static void check_memory_layout(ProbeMemory *m) {
     check_surface_layout(m->tx, 1, M_ROWS, "tx");
     for (uint32_t i = 0; i < DOWN_SEGMENTS; ++i) {
         for (uint32_t set = 0; set < 2; ++set) {
-            check_surface_layout(m->wd[set][i], HIDDEN, down_widths[i], "wd");
+            check_surface_layout(m->wd[set][i], HIDDEN, down_width(i), "wd");
         }
     }
     for (uint32_t set = 0; set < 2; ++set) {
@@ -461,8 +465,8 @@ static void fill_weight_set(ProbeMemory *m, uint32_t set, uint32_t layer) {
     for (uint32_t i = 0; i < DOWN_SEGMENTS; ++i) {
         int8_t *wd = surface_ptr(m->wd[set][i]);
         for (uint32_t c = 0; c < HIDDEN; ++c) {
-            for (uint32_t j = 0; j < down_widths[i]; ++j) {
-                wd[(size_t)c * m->wd[set][i].stride + j] = code_at(3000 + layer * 16 + i, c * down_widths[i] + j, 3);
+            for (uint32_t j = 0; j < down_width(i); ++j) {
+                wd[(size_t)c * m->wd[set][i].stride + j] = code_at(3000 + layer * 16 + i, c * down_width(i) + j, 3);
             }
         }
     }
@@ -674,14 +678,14 @@ static double reference_layer(ProbeMemory *m, uint32_t set, double *rms_out, BOO
             double sum = 0;
             uint32_t begin = 0;
             for (uint32_t i = 0; i < DOWN_SEGMENTS; ++i) {
-                for (uint32_t j = 0; j < down_widths[i]; ++j) {
+                for (uint32_t j = 0; j < down_width(i); ++j) {
                     const double hr = rotated[begin + j];
                     const double inv = PEAK / floor;
                     const int q = (int)lrint(hr * inv);
                     const int clamped = q > 127 ? 127 : q < -127 ? -127 : q;
                     sum += weight_code(m, set, 2, i, c, j) * ((double)clamped / UNIT);
                 }
-                begin += down_widths[i];
+                begin += down_width(i);
             }
             joined[t * HIDDEN + c] = sum * scale_value(m, set, 2, c) * floor * (UNIT / PEAK);
         }
@@ -812,7 +816,7 @@ static void evaluate_layer(ProbeMemory *m, uint32_t set, id client, id model, NS
         NSString *name = symbols[index.unsignedIntValue];
         uint32_t found = INPUT_NAMES;
         for (uint32_t i = 0; i < INPUT_NAMES; ++i) {
-            if ([name isEqualToString:@(input_names[i])]) {
+            if ([name isEqualToString:@(input_name(i))]) {
                 found = i;
                 break;
             }
@@ -828,7 +832,7 @@ static NSString *make_mil_down(ProbeMemory *m, ProbeSurface hd) {
     NSMutableArray *parameters = [NSMutableArray array];
     [parameters addObject:[NSString stringWithFormat:@"%@ hd", buffer_type(INTERMEDIATE, M_ROWS, hd.stride, NO)]];
     for (uint32_t i = 0; i < DOWN_SEGMENTS; ++i) {
-        [parameters addObject:[NSString stringWithFormat:@"%@ wd%u", buffer_type(HIDDEN, down_widths[i], m->wd[0][i].stride, YES), i]];
+        [parameters addObject:[NSString stringWithFormat:@"%@ wd%u", buffer_type(HIDDEN, down_width(i), m->wd[0][i].stride, YES), i]];
     }
     [parameters addObject:[NSString stringWithFormat:@"%@ sd", buffer_type(HIDDEN, 1, m->sd[0].stride, NO)]];
     [parameters addObject:[NSString stringWithFormat:@"%@ tx", buffer_type(1, M_ROWS, m->tx.stride, NO)]];
@@ -838,13 +842,13 @@ static NSString *make_mil_down(ProbeMemory *m, ProbeSurface hd) {
     append_tensor(body, "fp16", 1, M_ROWS, "tx_t", @"tensor_buffer_to_tensor<ios17>(input = tx)");
     uint32_t begin = 0;
     for (uint32_t i = 0; i < DOWN_SEGMENTS; ++i) {
-        append_line(body, @"    tensor<int8, [1, 1, %u, %u]> wd%u_t = tensor_buffer_to_tensor<ios17>(input = wd%u)", HIDDEN, down_widths[i], i, i);
-        append_line(body, @"    tensor<fp16, [1, 1, %u, %u]> hd%u = slice_by_size(x = hd_t, begin = tensor<int32, [4]>([0, 0, %u, 0]), size = tensor<int32, [4]>([1, 1, %u, %u]))", down_widths[i], M_ROWS, i, begin, down_widths[i], M_ROWS);
-        append_line(body, @"    tensor<fp16, [1, 1, %u, %u]> wd%u_d = dequantize(input = wd%u_t, scale = fp16(0x1p-7))", HIDDEN, down_widths[i], i, i);
+        append_line(body, @"    tensor<int8, [1, 1, %u, %u]> wd%u_t = tensor_buffer_to_tensor<ios17>(input = wd%u)", HIDDEN, down_width(i), i, i);
+        append_line(body, @"    tensor<fp16, [1, 1, %u, %u]> hd%u = slice_by_size(x = hd_t, begin = tensor<int32, [4]>([0, 0, %u, 0]), size = tensor<int32, [4]>([1, 1, %u, %u]))", down_width(i), M_ROWS, i, begin, down_width(i), M_ROWS);
+        append_line(body, @"    tensor<fp16, [1, 1, %u, %u]> wd%u_d = dequantize(input = wd%u_t, scale = fp16(0x1p-7))", HIDDEN, down_width(i), i, i);
         append_line(body, @"    tensor<fp16, [1, 1, %u, %u]> dm%u = matmul(transpose_x = bool(false), transpose_y = bool(false), x = wd%u_d, y = hd%u)", HIDDEN, M_ROWS, i, i, i);
         if (i == 1) append_line(body, @"    tensor<fp16, [1, 1, %u, %u]> dsum1 = add(x = dm0, y = dm1)", HIDDEN, M_ROWS);
         else if (i > 1) append_line(body, @"    tensor<fp16, [1, 1, %u, %u]> dsum%u = add(x = dsum%u, y = dm%u)", HIDDEN, M_ROWS, i, i - 1, i);
-        begin += down_widths[i];    }
+        begin += down_width(i);    }
     append_line(body, @"    tensor<fp16, [1, 1, %u, %u]> ds = mul(x = dsum%u, y = sd_t)", HIDDEN, M_ROWS, DOWN_SEGMENTS - 1);
     append_line(body, @"    tensor<fp16, [1, 1, %u, %u]> yt = concat(axis = int32(2), interleave = bool(false), values = (ds, tx_t))", HIDDEN + 1, M_ROWS);
     const uint32_t out_stride = m->y.stride;
@@ -904,11 +908,11 @@ static void run_down_probe(NSString *root) {
             double expected = 0;
             uint32_t begin = 0;
             for (uint32_t i = 0; i < DOWN_SEGMENTS; ++i) {
-                for (uint32_t j = 0; j < down_widths[i]; ++j) {
+                for (uint32_t j = 0; j < down_width(i); ++j) {
                     const float input = fp16_to_f32(values[(size_t)(begin + j) * (hd.stride / 2) + t]);
                     expected += weight_code(&memory, 0, 2, i, c, j) * input;
                 }
-                begin += down_widths[i];
+                begin += down_width(i);
             }
             expected *= scale_value(&memory, 0, 2, c);
             const double got = fp16_to_f32(actual[c * stride + t]);
@@ -1232,7 +1236,7 @@ int main(int argc, const char **argv) {
                 NSString *name = symbols[index.unsignedIntValue];
                 BOOL known = NO;
                 for (uint32_t i = 0; i < INPUT_NAMES; ++i) {
-                    if ([name isEqualToString:@(input_names[i])]) known = YES;
+                    if ([name isEqualToString:@(input_name(i))]) known = YES;
                 }
                 if (!known) fail([NSString stringWithFormat:@"unknown input symbol %@", name]);
             }
