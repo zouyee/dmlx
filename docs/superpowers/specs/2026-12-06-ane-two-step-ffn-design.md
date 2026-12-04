@@ -1,0 +1,59 @@
+# ANE 两步流水线 FFN 微基准设计
+
+状态：草案（用户已批准方向：按 Splash 两步流水线设计）
+
+## 背景
+
+`2026-12-05-ane-resident-ffn-split-design.md` 已证明常驻 ANE 程序的内存与计时可行：12800 channel、rows=2048 评估 49.0 ms，与 GPU 并发时约慢 3%。只拆 FFN（一步）时预计 2k TTFT 约 8.2 s，仍高于 Splash 的 7.3 s。
+
+Splash（`runtime/ops/AneFfn.hpp:28-65`，`QwenTarget.cpp:157-166`）在 ≥1024 行时把 chunk 分成两半，ANE 算 97% 的 FFN channel；ANE 算一半的 FFN 时，GPU 算另一半的 mixer。同机日志：`share 0.97 in two steps from 1024 rows`，`mixer 71.3 ms a full chunk's layer`。
+
+## 本轮要回答的问题
+
+1. 半块（rows=1024）、ANE 占 97% channel 时，ANE 评估时间是多少？线性外推值约 32 ms（每半块）。
+2. ANE 评估与 GPU 上 mixer 量级的负载同时运行时，两边各慢多少？
+3. 按 1、2 的实测，两步流水线每层（2048 行）的估算是否 ≤ GPU-only 的 0.6×？
+
+## 非目标
+
+不接入 serving，不加载 27B 模型，不用真实权重；不做权重重量化 kernel（只计入估算项）。
+
+## 方法
+
+### ANE 程序
+
+- 修正 probe 的 MIL 生成，使 rows 与 channel 可配置：
+  - 查清 rows=1024 时 `Program Inference error 0x1d` 的原因并修正。
+  - `down_widths` 改为按 `INTERMEDIATE` 分段（每段 ≤2560，512 对齐），不再写死 5×2560。
+- 配置：rows=1024，`INTERMEDIATE=16896`（33×512，17408 的 97.1%）。
+- 数值：抽样 1 层 CPU reference，相对 RMS ≤10%。
+
+### GPU mixer 代理负载
+
+mixer 的主体是投影 qmm。64 层中 48 层是 GDN，代理负载取 GDN 层的投影：qkv [10240,5120]、z [6144,5120]、out [5120,6144]，rows=1024。先单独计时，与 dmlx 每层 mixer 约 37 ms（半块，2048 行约 74 ms 的一半）比较，报告代理负载覆盖的比例。它不含 recurrence 与 attention 计算，带宽压力可能低于真实 mixer，结论中如实写明。
+
+### 并发测量
+
+沿用两进程按时间戳对齐的方法（`bench-ffn-split loop` 加 `mixer` 模式），ANE 用 `--resident`。
+
+## 估算与门槛
+
+每层（2048 行）两步估算：
+
+`max(2 × ANE_半块_并发, GPU_mixer_2048 + GPU_3%_FFN + 重量化) + join`
+
+- `GPU_mixer_2048`：dmlx 实测约 74 ms（从 2k prefill 推出）。
+- `GPU_3%_FFN`：由 `bench-ffn-split` 测 512 channel。
+- 重量化：未实现，按 Splash 未公开数值无法取，先记 0 并单列为风险，接入 spec 时实测。
+
+GO 条件：估算 ≤ GPU-only 每层（约 245 ms）的 0.6×，且 RMS ≤10%。另报告"ANE 是否比 GPU mixer 短"，因为两步模式的上限由两者中较长的一方决定。
+
+## 风险
+
+- 代理 mixer 低估带宽竞争。
+- rows=1024 的推理错误可能不只是 MIL 写死问题；若无法修复，两步路线 NO_GO，退回一步方案。
+- 重量化开销未计入，可能让 GPU 一侧变长。
+
+## 产物
+
+`artifacts/ane_two_step_ffn_20261206/`：日志、verdict，结论追加到本 spec。
