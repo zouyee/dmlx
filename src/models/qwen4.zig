@@ -950,6 +950,42 @@ pub const Qwen4FullAttn = struct {
 // ---------------------------------------------------------------------------
 // Fused MoE Metal kernels (swiglu_split + moe_combine, 40x/tok)
 // ---------------------------------------------------------------------------
+const qwen4_router_topk8_src =
+    \\    const uint lane = thread_position_in_threadgroup.x;
+    \\    const uint s = threadgroup_position_in_grid.y;
+    \\    float vals[8];
+    \\    uint idxs[8];
+    \\    for (uint i = 0; i < 8; ++i) {
+    \\        uint idx = lane + i * 32;
+    \\        vals[i] = logits[s * 256 + idx];
+    \\        idxs[i] = idx;
+    \\    }
+    \\    float top_v[8];
+    \\    uint top_i[8];
+    \\    for (uint k = 0; k < 8; ++k) {
+    \\        float lmax = -1e38f;
+    \\        uint lpos = 0;
+    \\        for (uint i = 0; i < 8; ++i) {
+    \\            if (vals[i] > lmax) { lmax = vals[i]; lpos = i; }
+    \\        }
+    \\        float gmax = metal::simd_max(lmax);
+    \\        uint cand = (lmax == gmax) ? idxs[lpos] : 0xFFFFFFFFu;
+    \\        uint winner = metal::simd_min(cand);
+    \\        top_v[k] = gmax;
+    \\        top_i[k] = winner;
+    \\        if (idxs[lpos] == winner) {
+    \\            vals[lpos] = -1e38f;
+    \\        }
+    \\    }
+    \\    float e = (lane < 8) ? metal::exp(top_v[lane] - top_v[0]) : 0.0f;
+    \\    float denom = metal::simd_sum(e);
+    \\    if (lane < 8) {
+    \\        top_idx[s * 8 + lane] = top_i[lane];
+    \\        top_w[s * 8 + lane] = e / denom;
+    \\    }
+    \\
+;
+
 const qwen4_swiglu_split_src =
     \\    const uint d = thread_position_in_grid.x;
     \\    const uint n = thread_position_in_grid.y;
@@ -982,6 +1018,7 @@ const qwen4_moe_combine_src =
 ;
 
 const MoeKernels = struct {
+    router_topk8: c.c.mlx_fast_metal_kernel,
     swiglu_split: c.c.mlx_fast_metal_kernel,
     swiglu_split_sh: c.c.mlx_fast_metal_kernel,
     moe_combine: c.c.mlx_fast_metal_kernel,
@@ -993,6 +1030,10 @@ var qwen4_moe_kernels_broken: bool = false;
 fn getQwen4MoeKernels() ?MoeKernels {
     if (qwen4_moe_kernels_broken) return null;
     if (qwen4_moe_kernels) |k| return k;
+    const k0 = buildMlxKernel("qwen4_router_topk8", &.{"logits"}, &.{ "top_idx", "top_w" }, qwen4_router_topk8_src) catch {
+        qwen4_moe_kernels_broken = true;
+        return null;
+    };
     const k1 = buildMlxKernel("qwen4_swiglu_split", &.{"gu"}, &.{"out"}, qwen4_swiglu_split_src) catch {
         qwen4_moe_kernels_broken = true;
         return null;
@@ -1005,7 +1046,7 @@ fn getQwen4MoeKernels() ?MoeKernels {
         qwen4_moe_kernels_broken = true;
         return null;
     };
-    qwen4_moe_kernels = .{ .swiglu_split = k1, .swiglu_split_sh = k1b, .moe_combine = k2 };
+    qwen4_moe_kernels = .{ .router_topk8 = k0, .swiglu_split = k1, .swiglu_split_sh = k1b, .moe_combine = k2 };
     return qwen4_moe_kernels.?;
 }
 
@@ -1143,93 +1184,104 @@ pub const Qwen4MoE = struct {
         var logits = try ops.matmul(ctx, x_f32, self.router_w_t_f32); // [1, S, 256] f32
         defer logits.deinit();
 
-        var neg_logits = try ops.negative(ctx, logits);
-        defer neg_logits.deinit();
-        var part = try sort_mod.argpartitionAxis(ctx, neg_logits, self.top_k - 1, -1);
-        defer part.deinit();
-        var top_idx = try ops.slice(ctx, part, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, s, self.top_k }, &[_]i32{ 1, 1, 1 });
-        defer top_idx.deinit();
-
-        var top_logits = try shape_mod.takeAlongAxis(ctx, logits, top_idx, -1); // [1, S, 8] f32
-        defer top_logits.deinit();
-        var weights_f32 = try ops.softmaxPrecise(ctx, top_logits, &[_]i32{-1}); // [1, S, 8] f32
-        defer weights_f32.deinit();
-
-        // Gather-QMM routed experts (fused gate+up!)
-        var x_exp = try ops.reshape(ctx, x, &[_]i32{ s, 1, 1, self.hidden_size });
-        defer x_exp.deinit();
-        var idx_flat = try ops.reshape(ctx, top_idx, &[_]i32{ s, self.top_k });
-        defer idx_flat.deinit();
-
-        var gu_out = try self.switch_gate_up.gather(ctx, x_exp, idx_flat, false); // [S, 8, 1, 1024]
-        defer gu_out.deinit();
-
-        var sh_gu_out = try self.shared_gate_up.apply(ctx, x); // [1, S, 1025]
-        defer sh_gu_out.deinit();
-
-        if (self.top_k == 8 and self.hidden_size == 2048 and dt == .bfloat16) {
-            if (getQwen4MoeKernels()) |mk| {
-                // Fused SwiGLU on routed [S, 8, 1, 1024] -> [S, 8, 1, 512]
-                var mid: Array = undefined;
-                {
-                    const cfg = c.c.mlx_fast_metal_kernel_config_new();
-                    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
-                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 512, s * 8, 1));
-                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ s, 8, 1, 512 }, 4, c.c.MLX_BFLOAT16));
-                    const in_v = c.c.mlx_vector_array_new();
-                    defer _ = c.c.mlx_vector_array_free(in_v);
-                    try c.check(c.c.mlx_vector_array_append_value(in_v, gu_out.inner));
-                    var out_v = c.c.mlx_vector_array_new();
-                    defer _ = c.c.mlx_vector_array_free(out_v);
-                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.swiglu_split, in_v, cfg, ctx.stream.inner));
-                    var h0 = c.c.mlx_array_new();
-                    try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
-                    mid = Array.fromHandle(h0);
-                }
-                defer mid.deinit();
-                var d_out = try self.switch_down.gather(ctx, mid, idx_flat, false); // [S, 8, 1, 2048]
-                defer d_out.deinit();
-
-                // Fused SwiGLU on shared [1, S, 1025] -> [1, S, 512]
-                var sh_mid: Array = undefined;
-                {
-                    const cfg = c.c.mlx_fast_metal_kernel_config_new();
-                    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
-                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 512, s, 1));
-                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 512 }, 3, c.c.MLX_BFLOAT16));
-                    const in_v = c.c.mlx_vector_array_new();
-                    defer _ = c.c.mlx_vector_array_free(in_v);
-                    try c.check(c.c.mlx_vector_array_append_value(in_v, sh_gu_out.inner));
-                    var out_v = c.c.mlx_vector_array_new();
-                    defer _ = c.c.mlx_vector_array_free(out_v);
-                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.swiglu_split_sh, in_v, cfg, ctx.stream.inner));
-                    var h0 = c.c.mlx_array_new();
-                    try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
-                    sh_mid = Array.fromHandle(h0);
-                }
-                defer sh_mid.deinit();
-                var sh_out = try self.shared_down.apply(ctx, sh_mid); // [1, S, 2048]
-                defer sh_out.deinit();
-
-                // Fused weighted MoE sum + sigmoid-gated shared expert add (reads seg from sh_gu_out[..., 1024])
+        const mk_opt = if (self.top_k == 8 and self.hidden_size == 2048 and dt == .bfloat16) getQwen4MoeKernels() else null;
+        if (mk_opt) |mk| {
+            // Fused 1-warp top-8 + softmax over 256 experts!
+            var idx_flat: Array = undefined;
+            var weights_f32: Array = undefined;
+            {
                 const cfg = c.c.mlx_fast_metal_kernel_config_new();
                 defer c.c.mlx_fast_metal_kernel_config_free(cfg);
-                try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 2048, s, 1));
-                try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-                try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 2048 }, 3, c.c.MLX_BFLOAT16));
+                try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 32, s, 1));
+                try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+                try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ s, 8 }, 2, c.c.MLX_UINT32));
+                try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 8 }, 3, c.c.MLX_FLOAT32));
                 const in_v = c.c.mlx_vector_array_new();
                 defer _ = c.c.mlx_vector_array_free(in_v);
-                for ([_]Array{ d_out, weights_f32, sh_out, sh_gu_out }) |inp|
-                    try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
+                try c.check(c.c.mlx_vector_array_append_value(in_v, logits.inner));
                 var out_v = c.c.mlx_vector_array_new();
                 defer _ = c.c.mlx_vector_array_free(out_v);
-                try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.moe_combine, in_v, cfg, ctx.stream.inner));
+                try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.router_topk8, in_v, cfg, ctx.stream.inner));
                 var h0 = c.c.mlx_array_new();
                 try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
-                return Array.fromHandle(h0);
+                errdefer _ = c.c.mlx_array_free(h0);
+                var h1 = c.c.mlx_array_new();
+                try c.check(c.c.mlx_vector_array_get(&h1, out_v, 1));
+                idx_flat = Array.fromHandle(h0);
+                weights_f32 = Array.fromHandle(h1);
             }
+            defer idx_flat.deinit();
+            defer weights_f32.deinit();
+
+            var x_exp = try ops.reshape(ctx, x, &[_]i32{ s, 1, 1, self.hidden_size });
+            defer x_exp.deinit();
+
+            var gu_out = try self.switch_gate_up.gather(ctx, x_exp, idx_flat, false); // [S, 8, 1, 1024]
+            defer gu_out.deinit();
+
+            var sh_gu_out = try self.shared_gate_up.apply(ctx, x); // [1, S, 1025]
+            defer sh_gu_out.deinit();
+
+            // Fused SwiGLU on routed [S, 8, 1, 1024] -> [S, 8, 1, 512]
+            var mid: Array = undefined;
+            {
+                const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 512, s * 8, 1));
+                try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+                try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ s, 8, 1, 512 }, 4, c.c.MLX_BFLOAT16));
+                const in_v = c.c.mlx_vector_array_new();
+                defer _ = c.c.mlx_vector_array_free(in_v);
+                try c.check(c.c.mlx_vector_array_append_value(in_v, gu_out.inner));
+                var out_v = c.c.mlx_vector_array_new();
+                defer _ = c.c.mlx_vector_array_free(out_v);
+                try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.swiglu_split, in_v, cfg, ctx.stream.inner));
+                var h0 = c.c.mlx_array_new();
+                try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                mid = Array.fromHandle(h0);
+            }
+            defer mid.deinit();
+            var d_out = try self.switch_down.gather(ctx, mid, idx_flat, false); // [S, 8, 1, 2048]
+            defer d_out.deinit();
+
+            // Fused SwiGLU on shared [1, S, 1025] -> [1, S, 512]
+            var sh_mid: Array = undefined;
+            {
+                const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 512, s, 1));
+                try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+                try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 512 }, 3, c.c.MLX_BFLOAT16));
+                const in_v = c.c.mlx_vector_array_new();
+                defer _ = c.c.mlx_vector_array_free(in_v);
+                try c.check(c.c.mlx_vector_array_append_value(in_v, sh_gu_out.inner));
+                var out_v = c.c.mlx_vector_array_new();
+                defer _ = c.c.mlx_vector_array_free(out_v);
+                try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.swiglu_split_sh, in_v, cfg, ctx.stream.inner));
+                var h0 = c.c.mlx_array_new();
+                try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                sh_mid = Array.fromHandle(h0);
+            }
+            defer sh_mid.deinit();
+            var sh_out = try self.shared_down.apply(ctx, sh_mid); // [1, S, 2048]
+            defer sh_out.deinit();
+
+            // Fused weighted MoE sum + sigmoid-gated shared expert add
+            const cfg = c.c.mlx_fast_metal_kernel_config_new();
+            defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+            try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 2048, s, 1));
+            try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+            try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 2048 }, 3, c.c.MLX_BFLOAT16));
+            const in_v = c.c.mlx_vector_array_new();
+            defer _ = c.c.mlx_vector_array_free(in_v);
+            for ([_]Array{ d_out, weights_f32, sh_out, sh_gu_out }) |inp|
+                try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
+            var out_v = c.c.mlx_vector_array_new();
+            defer _ = c.c.mlx_vector_array_free(out_v);
+            try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.moe_combine, in_v, cfg, ctx.stream.inner));
+            var h0 = c.c.mlx_array_new();
+            try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+            return Array.fromHandle(h0);
         }
         return error.UnsupportedMoeShape;
     }
@@ -1688,20 +1740,23 @@ pub const Qwen4ServingModel = struct {
         return ops.reshape(self.ctx, deq, &[_]i32{ 1, s, @intCast(self.cfg.hidden_size) });
     }
 
-    /// Evaluates recurrent/KV states between prefill chunks to bound graph depth
-    /// and peak memory on long prompts (8K/32K+ on 48 GB Macs).
+    /// Evaluates recurrent/KV states between prefill chunks in ONE batched GPU sync
+    /// (instead of 100+ individual synchronous barriers).
     fn evalStates(self: *Qwen4ServingModel) !void {
+        const vec = c.c.mlx_vector_array_new();
+        defer _ = c.c.mlx_vector_array_free(vec);
         for (self.states) |*st| {
-            if (st.gdn.conv_state) |a| try eval_mod.eval(a);
-            if (st.gdn.ssm_state) |a| try eval_mod.eval(a);
-            if (st.full.k_cache) |a| try eval_mod.eval(a);
-            if (st.full.v_cache) |a| try eval_mod.eval(a);
-            if (st.full.qsa.raw_k) |a| try eval_mod.eval(a);
-            if (st.full.qsa.block_k) |a| try eval_mod.eval(a);
+            if (st.gdn.conv_state) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
+            if (st.gdn.ssm_state) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
+            if (st.full.k_cache) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
+            if (st.full.v_cache) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
+            if (st.full.qsa.raw_k) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
+            if (st.full.qsa.block_k) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
             if (st.ple) |*p| {
-                if (p.conv_state) |a| try eval_mod.eval(a);
+                if (p.conv_state) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
             }
         }
+        try c.check(c.c.mlx_eval(vec));
     }
 
     /// Runs `ids` through all 40 layers + final mixer + `lm_head`, returning
