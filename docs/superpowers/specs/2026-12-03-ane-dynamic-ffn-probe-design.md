@@ -1,7 +1,7 @@
 # 动态权重 ANE FFN 隔离微基准设计
 
 日期：2026-12-03
-状态：数值与动态权重检查通过；内存回收仍不可判定，整体 NO_GO，不接入 serving
+状态：数值与动态权重检查通过；回收修复实验失败，动态 ANE 路线 NO_GO
 
 ## 目标
 
@@ -107,3 +107,15 @@
 `memory_single_compile.log` 只在第一轮 compile，后续五轮仅 load/evaluate/unload：首个 baseline 为 33,424 KiB，最后 unload 1 秒后为 37,680 KiB，净增长 **4,256 KiB**，约每轮保留 704 KiB。单层到第 63 层的 RSS 基本稳定或略降，但跨 load/unload 的 baseline 每轮上升；100 ms、500 ms、1 秒及释放客户端 surfaces 后均未归还。最终 verdict 为 compile=1、load=6、evaluate=384、unload=6、`dynamic_changed=true`、`max_unload_residual_1s_fraction=1.0`、NO_GO。
 
 这证明问题不是单纯的亚 MiB 采样噪声，也不是重复 compile 缓存：当前私有 API 生命周期存在稳定的逐次 load 保留。数值通过不再足以推进架构；在找到可验证的回收方式前，禁止 GPU staging 和 serving 接入，也不得以“保持 program 常驻”绕过回收要求。下一步只测试 unload 后 purge 或重建 `_ANEModel` 是否能归还内存，并分别记录对重新加载成本的影响；若无可行修复，动态 ANE 路线保持 NO_GO。
+
+## purge、模型重建与对照结果（2026-12-04）
+
+为隔离 load/unload 生命周期，以下诊断每轮只评估 1 层，不做 CPU reference，verdict 均标记 `numeric_checked=false`。新增每 trial autoreleasepool，并分别记录 unload 后与 purge/模型销毁后的 recovery RSS。
+
+- `memory_purge.log`：6 轮 unload 后调用 `purgeCompiledModel`，下一轮重新编译。每轮 RSS 仍增加约 656–752 KiB，purge 后没有任何回收；`max_recovery_residual_fraction=1.0`。重编译每次约 **3.8–3.95 秒**，既没有解决内存，也不适合作为 idle reload。
+- `memory_recreate_12.log`：只编译一次，每轮销毁并重建 `_ANEModel`，复用编译缓存。后续 load 约 **6.7–8.6 ms**，第 4、9、11 轮各保留 704 KiB，其余轮次不增长；首轮 baseline 36,272 KiB，最后一轮 38,432 KiB，净增 **2,160 KiB**，`max_recovery_residual_fraction=1.0`，NO_GO。
+- `memory_control_12.log`：同样的每 trial autoreleasepool、12 轮单层和单次编译，但保持同一个 `_ANEModel`。第 5、7、11 轮各保留 704 KiB，首轮 baseline 38,384 KiB，最后一轮 40,544 KiB，也净增 **2,160 KiB**，`max_recovery_residual_fraction=1.0`，NO_GO。
+
+模型重建组与持久模型对照组的增长总量和失败门槛相同，不能把部分轮次不增长归因于模型重建。purge 无效，模型重建无可靠收益；100 ms/500 ms/1 秒延迟与客户端 surface 释放也都不能保证回收。至此，数值修复并未改变动态 ANE 的最终 NO_GO：没有满足既定回收门槛的可行生命周期，不进入 GPU staging、serving 或真实模型 ABBA，不恢复 192 个静态 `.mlmodelc`。
+
+连续三轮内存实验分别完成噪声/时间序列检查、compile 与 load 分离、purge/recreate/control 对照，均未找到回收机制。在出现有证据的新 ANE 生命周期方案前，继续重复这些实验没有收益；其他 verify、decode 与 GPU-only prefill 路线已分别记录 NO_GO，因此当前总目标等待新路线或完成条件调整。

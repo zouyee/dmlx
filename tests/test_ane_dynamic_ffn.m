@@ -1092,8 +1092,13 @@ int main(int argc, const char **argv) {
         const BOOL hidden = argc == 2 && strcmp(argv[1], "--hidden") == 0;
         const BOOL rotated = argc == 2 && strcmp(argv[1], "--rotated") == 0;
         const BOOL quantized = argc == 2 && strcmp(argv[1], "--quantized") == 0;
-        const BOOL memory_mode = argc == 2 && strcmp(argv[1], "--memory") == 0;
-        const uint32_t trials = memory_mode ? 6 : 2;
+        const BOOL purge_mode = argc == 2 && strcmp(argv[1], "--memory-purge") == 0;
+        const BOOL recreate_mode = argc == 2 && strcmp(argv[1], "--memory-recreate") == 0;
+        const BOOL control_mode = argc == 2 && strcmp(argv[1], "--memory-control") == 0;
+        const BOOL memory_mode = (argc == 2 && strcmp(argv[1], "--memory") == 0) || purge_mode || recreate_mode || control_mode;
+        const uint32_t trials = (recreate_mode || control_mode) ? 12 : memory_mode ? 6 : 2;
+        const uint32_t layers_per_trial = (purge_mode || recreate_mode || control_mode) ? 1 : 64;
+        const BOOL reuse_compilation = memory_mode && !purge_mode;
         const BOOL front = hidden || rotated || quantized;
         if (known) model_dir = @"/var/folders/w2/t790g90s0bn2rk3symm2ykj40000gn/C/splash-ane/468de59d95a62ab6";
         printf("stage=mil\n");
@@ -1131,14 +1136,21 @@ int main(int argc, const char **argv) {
 
         uint32_t compile_count = 0, load_count = 0, unload_count = 0;
         uint64_t evaluate_count = 0;
-        double max_rms = 0, max_growth = 0, max_residual = 0, max_residual_1s = 0;
+        double max_rms = 0, max_growth = 0, max_residual = 0, max_residual_1s = 0, max_recovery_residual = 0;
         BOOL monotonic_growth = NO;
         BOOL dynamic_changed = NO;
         for (uint32_t trial = 0; trial < trials; ++trial) {
             const uint64_t baseline = aned_rss_kib();
             printf("trial=%u baseline_aned_rss_kib=%llu\n", trial, (unsigned long long)baseline);
+            uint64_t peak = baseline;
+            @autoreleasepool {
+            if (recreate_mode && !model) {
+                model = [model_class modelAtURL:[NSURL fileURLWithPath:model_dir isDirectory:YES] key:@"0123456789abcdef"];
+                if (!model) fail(@"model recreation failed");
+                if (![client compiledModelExistsFor:model]) fail(@"compiled model missing after recreation");
+            }
             double start = now_ms();
-            if (!memory_mode || trial == 0) {
+            if (!reuse_compilation || trial == 0) {
                 if (![client compileModel:model options:@{@"kANEFModelType": @"kANEFModelMIL", @"kANEFNetPlistFilenameKey": @"model.mil"}
                                       qos:QOS_CLASS_USER_INITIATED error:&error]) {
                     fail_api(@"compile model", error);
@@ -1188,11 +1200,10 @@ int main(int argc, const char **argv) {
 
             ProbeMemory memory = make_memory();
             fill_memory(&memory);
-            uint64_t peak = baseline;
             uint64_t last = baseline;
             uint64_t previous_output = 0;
             BOOL trial_monotonic = YES;
-            for (uint32_t layer = 0; layer < 64; ++layer) {
+            for (uint32_t layer = 0; layer < layers_per_trial; ++layer) {
                 fill_weight_set(&memory, layer & 1, layer);
                 const double eval_start = now_ms();
                 evaluate_layer(&memory, layer & 1, client, model, procedure, symbols, input_indices, output_index, &evaluate_count);
@@ -1225,7 +1236,7 @@ int main(int argc, const char **argv) {
             }
             const uint64_t before_unload = aned_rss_kib();
             if (before_unload > peak) peak = before_unload;
-            if (trial_monotonic) monotonic_growth = YES;
+            if (layers_per_trial == 64 && trial_monotonic) monotonic_growth = YES;
             start = now_ms();
             if (![client unloadModel:model options:@{} qos:QOS_CLASS_USER_INITIATED error:&error]) {
                 fail_api(@"unload model", error);
@@ -1254,16 +1265,35 @@ int main(int argc, const char **argv) {
                    trial, (unsigned long long)after_1s, residual_1s);
             release_memory(&memory);
             printf("trial=%u released_aned_rss_kib=%llu\n", trial, (unsigned long long)aned_rss_kib());
+            if (purge_mode) {
+                [client purgeCompiledModel:model];
+                printf("trial=%u purged_aned_rss_kib=%llu\n", trial, (unsigned long long)aned_rss_kib());
+            }
+            if (recreate_mode) {
+                model = nil;
+                printf("trial=%u model_released_aned_rss_kib=%llu\n", trial, (unsigned long long)aned_rss_kib());
+            }
+            }
+            if (purge_mode || recreate_mode || control_mode) {
+                if (recreate_mode || control_mode) usleep(100000);
+                const uint64_t recovered = aned_rss_kib();
+                const double recovery_residual = peak > baseline ?
+                    ((double)(int64_t)recovered - (int64_t)baseline) / (double)(peak - baseline) : 0;
+                if (recovery_residual > max_recovery_residual) max_recovery_residual = recovery_residual;
+                printf("trial=%u recovered_aned_rss_kib=%llu recovery_residual_fraction=%.6f\n",
+                       trial, (unsigned long long)recovered, recovery_residual);
+            }
         }
-        const uint32_t expected_compiles = memory_mode ? 1 : trials;
-        const BOOL go = compile_count == expected_compiles && load_count == trials && evaluate_count == 64 * trials && unload_count == trials &&
-            dynamic_changed && !monotonic_growth && max_growth <= 2.0 && max_residual <= 0.25 && (memory_mode || max_rms < 0.10);
+        const uint32_t expected_compiles = reuse_compilation ? 1 : trials;
+        const double applicable_residual = (purge_mode || recreate_mode || control_mode) ? max_recovery_residual : max_residual;
+        const BOOL go = compile_count == expected_compiles && load_count == trials && evaluate_count == layers_per_trial * trials && unload_count == trials &&
+            (layers_per_trial == 1 || dynamic_changed) && !monotonic_growth && max_growth <= 2.0 && applicable_residual <= 0.25 && (memory_mode || max_rms < 0.10);
         NSString *verdict = [NSString stringWithFormat:
-            @"{\n  \"mode\": \"%s\",\n  \"compile_count\": %u,\n  \"load_count\": %u,\n  \"evaluate_count\": %llu,\n  \"unload_count\": %u,\n  \"dynamic_changed\": %s,\n  \"numeric_checked\": %s,\n  \"monotonic_rss_growth\": %s,\n  \"max_aned_rss_growth_gib\": %.8f,\n  \"max_unload_residual_fraction\": %.8f,\n  \"max_unload_residual_1s_fraction\": %.8f,\n  \"max_rms_error\": %.8f,\n  \"decision\": \"%s\"\n}\n",
-            memory_mode ? "memory" : "full", compile_count, load_count, (unsigned long long)evaluate_count, unload_count,
+            @"{\n  \"mode\": \"%s\",\n  \"compile_count\": %u,\n  \"load_count\": %u,\n  \"evaluate_count\": %llu,\n  \"unload_count\": %u,\n  \"dynamic_changed\": %s,\n  \"numeric_checked\": %s,\n  \"monotonic_rss_growth\": %s,\n  \"max_aned_rss_growth_gib\": %.8f,\n  \"max_unload_residual_fraction\": %.8f,\n  \"max_unload_residual_1s_fraction\": %.8f,\n  \"max_recovery_residual_fraction\": %.8f,\n  \"max_rms_error\": %.8f,\n  \"decision\": \"%s\"\n}\n",
+            purge_mode ? "purge" : recreate_mode ? "recreate" : control_mode ? "control" : memory_mode ? "memory" : "full", compile_count, load_count, (unsigned long long)evaluate_count, unload_count,
             dynamic_changed ? "true" : "false", memory_mode ? "false" : "true", monotonic_growth ? "true" : "false",
-            max_growth, max_residual, max_residual_1s, max_rms, go ? "GO" : "NO_GO"];
-        NSString *verdict_name = memory_mode ? @"memory_verdict.json" : @"verdict.json";
+            max_growth, max_residual, max_residual_1s, max_recovery_residual, max_rms, go ? "GO" : "NO_GO"];
+        NSString *verdict_name = purge_mode ? @"purge_verdict.json" : recreate_mode ? @"recreate_verdict.json" : control_mode ? @"control_verdict.json" : memory_mode ? @"memory_verdict.json" : @"verdict.json";
         if (![verdict writeToFile:[root stringByAppendingPathComponent:verdict_name] atomically:YES encoding:NSUTF8StringEncoding error:&error]) {
             fail_api(@"write verdict", error);
         }
