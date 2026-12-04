@@ -728,6 +728,8 @@ static id surface_object(ProbeSurface surface) {
     return object;
 }
 
+static uint64_t late_signal_count = 0;
+
 static uint64_t aned_rss_kib(void) {
     FILE *pipe = popen("ps -A -o rss=,comm=", "r");
     if (!pipe) return 0;
@@ -775,7 +777,12 @@ static void evaluate_bound(id client, id model, NSNumber *procedure, NSArray *ob
     if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10ull * NSEC_PER_SEC)) != 0 || !completed) {
         fail(@"ANE evaluation timeout or failure");
     }
-    if (event.signaledValue != 2) fail([NSString stringWithFormat:@"ANE event did not complete: %llu", (unsigned long long)event.signaledValue]);
+    // The signal event can land after the completion handler; wait for it as Splash does.
+    if (event.signaledValue != 2) {
+        ++late_signal_count;
+        if (![event waitUntilSignaledValue:2 timeoutMS:2000])
+            fail([NSString stringWithFormat:@"ANE event did not complete: %llu", (unsigned long long)event.signaledValue]);
+    }
     ++*evaluate_count;
     }
 }
@@ -1133,6 +1140,41 @@ int main(int argc, const char **argv) {
         id client = [NSClassFromString(@"_ANEClient") sharedConnection];
         if (!client) fail(@"ANE client unavailable");
         [client purgeCompiledModel:model];
+
+        if (argc == 3 && strcmp(argv[1], "--resident") == 0) {
+            const uint32_t evals = (uint32_t)strtoul(argv[2], NULL, 10);
+            printf("resident start_aned_rss_kib=%llu\n", (unsigned long long)aned_rss_kib());
+            if (![client compileModel:model options:@{@"kANEFModelType": @"kANEFModelMIL", @"kANEFNetPlistFilenameKey": @"model.mil"}
+                                  qos:QOS_CLASS_USER_INITIATED error:&error]) fail_api(@"compile model", error);
+            if (![client loadModel:model options:@{} qos:QOS_CLASS_USER_INITIATED error:&error]) fail_api(@"load model", error);
+            printf("resident loaded_aned_rss_kib=%llu\n", (unsigned long long)aned_rss_kib());
+            NSDictionary *description = [model modelAttributes][@"ANEFModelDescription"];
+            NSArray *symbols = description[@"kANEFModelInputSymbolsArrayKey"];
+            NSDictionary *entry = description[@"ANEFModelProcedures"][0];
+            ProbeMemory memory = make_memory();
+            fill_memory(&memory);
+            uint64_t evaluate_count = 0, previous_output = 0;
+            BOOL dynamic_changed = NO;
+            for (uint32_t i = 0; i < evals; ++i) {
+                @autoreleasepool {
+                    fill_weight_set(&memory, i & 1, i % 64);
+                    const double t0 = now_ms();
+                    evaluate_layer(&memory, i & 1, client, model, entry[@"ANEFModelProcedureID"], symbols,
+                                   entry[@"ANEFModelInputSymbolIndexArray"], entry[@"ANEFModelOutputSymbolIndexArray"][0], &evaluate_count);
+                    if (i >= 5) printf("resident eval_ms=%.3f\n", now_ms() - t0);
+                }
+                const uint64_t out = output_hash(&memory);
+                if (previous_output && out != previous_output) dynamic_changed = YES;
+                previous_output = out;
+                if (i % 100 == 99) printf("resident evals=%u aned_rss_kib=%llu\n", i + 1, (unsigned long long)aned_rss_kib());
+            }
+            if (![client unloadModel:model options:@{} qos:QOS_CLASS_USER_INITIATED error:&error]) fail_api(@"unload model", error);
+            release_memory(&memory);
+            printf("resident unloaded_aned_rss_kib=%llu evaluate_count=%llu dynamic_changed=%s late_signals=%llu\n",
+                   (unsigned long long)aned_rss_kib(), (unsigned long long)evaluate_count, dynamic_changed ? "true" : "false",
+                   (unsigned long long)late_signal_count);
+            return evaluate_count == evals && dynamic_changed ? 0 : 2;
+        }
 
         uint32_t compile_count = 0, load_count = 0, unload_count = 0;
         uint64_t evaluate_count = 0;
