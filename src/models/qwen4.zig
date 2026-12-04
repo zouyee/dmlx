@@ -372,13 +372,6 @@ pub const Qwen4LinearAttn = struct {
         var v_f32 = try ops.astype(ctx, v_4, .float32);
         defer v_f32.deinit();
 
-        // Repeat q/k across value heads: head j uses key head j // (Hv / Hk)
-        const reps = @divExact(self.hv, self.hk);
-        var q_rep = if (reps > 1) try shape_mod.repeatAxis(ctx, q_norm, reps, 2) else try ops.copy(ctx, q_norm);
-        defer q_rep.deinit();
-        var k_rep = if (reps > 1) try shape_mod.repeatAxis(ctx, k_norm, reps, 2) else try ops.copy(ctx, k_norm);
-        defer k_rep.deinit();
-
         // Gates: beta = sigmoid(b) in dt -> f32; g = exp(-exp(A_log.f32) * softplus(a + dt_bias))
         var b_raw = try self.in_proj_b.apply(ctx, x);
         defer b_raw.deinit();
@@ -407,73 +400,90 @@ pub const Qwen4LinearAttn = struct {
             try Array.zeros(allocator, &[_]i32{ 1, self.hv, self.dv, self.dk }, .float32);
         errdefer ssm.deinit();
 
-        const ys = try allocator.alloc(Array, s_usize);
-        var built_y: usize = 0;
-        defer {
-            for (ys[0..built_y]) |*y_i| y_i.deinit();
-            allocator.free(ys);
+        var y_f32: Array = undefined;
+        if (self.hk == 16 and self.hv == 32 and self.dk == 128 and self.dv == 128) {
+            if (try runQwen4GdnWide(allocator, ctx, q_norm, k_norm, v_f32, g, beta, ssm, s)) |wide| {
+                ssm.deinit();
+                if (state.ssm_state) |*old| old.deinit();
+                state.ssm_state = wide.s_out;
+                y_f32 = wide.y;
+            } else {
+                // Fallback to eager path if kernel unavailable
+                const reps = @divExact(self.hv, self.hk);
+                var q_rep = if (reps > 1) try shape_mod.repeatAxis(ctx, q_norm, reps, 2) else try ops.copy(ctx, q_norm);
+                defer q_rep.deinit();
+                var k_rep = if (reps > 1) try shape_mod.repeatAxis(ctx, k_norm, reps, 2) else try ops.copy(ctx, k_norm);
+                defer k_rep.deinit();
+
+                const ys = try allocator.alloc(Array, s_usize);
+                var built_y: usize = 0;
+                defer {
+                    for (ys[0..built_y]) |*y_i| y_i.deinit();
+                    allocator.free(ys);
+                }
+
+                for (0..s_usize) |t_u| {
+                    const ti: i32 = @intCast(t_u);
+                    var qt = try ops.slice(ctx, q_rep, &[_]i32{ 0, ti, 0, 0 }, &[_]i32{ 1, ti + 1, self.hv, self.dk }, &[_]i32{ 1, 1, 1, 1 });
+                    defer qt.deinit();
+                    var kt = try ops.slice(ctx, k_rep, &[_]i32{ 0, ti, 0, 0 }, &[_]i32{ 1, ti + 1, self.hv, self.dk }, &[_]i32{ 1, 1, 1, 1 });
+                    defer kt.deinit();
+                    var vt = try ops.slice(ctx, v_f32, &[_]i32{ 0, ti, 0, 0 }, &[_]i32{ 1, ti + 1, self.hv, self.dv }, &[_]i32{ 1, 1, 1, 1 });
+                    defer vt.deinit();
+                    var gt = try ops.slice(ctx, g, &[_]i32{ 0, ti, 0 }, &[_]i32{ 1, ti + 1, self.hv }, &[_]i32{ 1, 1, 1 });
+                    defer gt.deinit();
+                    var bt = try ops.slice(ctx, beta, &[_]i32{ 0, ti, 0 }, &[_]i32{ 1, ti + 1, self.hv }, &[_]i32{ 1, 1, 1 });
+                    defer bt.deinit();
+
+                    var gt4 = try ops.reshape(ctx, gt, &[_]i32{ 1, self.hv, 1, 1 });
+                    defer gt4.deinit();
+                    const decayed = try ops.multiply(ctx, ssm, gt4);
+                    ssm.deinit();
+                    ssm = decayed;
+
+                    var kt4 = try ops.reshape(ctx, kt, &[_]i32{ 1, self.hv, 1, self.dk });
+                    defer kt4.deinit();
+                    var sk = try ops.multiply(ctx, ssm, kt4);
+                    defer sk.deinit();
+                    var kv_mem = try reduce_mod.sumAxis(ctx, sk, -1, false);
+                    defer kv_mem.deinit();
+
+                    var vt3 = try ops.reshape(ctx, vt, &[_]i32{ 1, self.hv, self.dv });
+                    defer vt3.deinit();
+                    var diff = try ops.subtract(ctx, vt3, kv_mem);
+                    defer diff.deinit();
+                    var bt3 = try ops.reshape(ctx, bt, &[_]i32{ 1, self.hv, 1 });
+                    defer bt3.deinit();
+                    var delta = try ops.multiply(ctx, diff, bt3);
+                    defer delta.deinit();
+
+                    var delta4 = try ops.reshape(ctx, delta, &[_]i32{ 1, self.hv, self.dv, 1 });
+                    defer delta4.deinit();
+                    var upd = try ops.multiply(ctx, delta4, kt4);
+                    defer upd.deinit();
+                    const ssm_next = try ops.add(ctx, ssm, upd);
+                    ssm.deinit();
+                    ssm = ssm_next;
+
+                    var qt4 = try ops.reshape(ctx, qt, &[_]i32{ 1, self.hv, 1, self.dk });
+                    defer qt4.deinit();
+                    var sq = try ops.multiply(ctx, ssm, qt4);
+                    defer sq.deinit();
+                    var yt3 = try reduce_mod.sumAxis(ctx, sq, -1, false);
+                    defer yt3.deinit();
+                    ys[t_u] = try ops.reshape(ctx, yt3, &[_]i32{ 1, 1, self.hv, self.dv });
+                    built_y += 1;
+                }
+                if (state.ssm_state) |*old| old.deinit();
+                state.ssm_state = ssm;
+                y_f32 = if (s_usize == 1)
+                    try ops.copy(ctx, ys[0])
+                else
+                    try shape_mod.concatenateAxis(ctx, ys, 1);
+            }
+        } else {
+            return error.UnsupportedGdnShape;
         }
-
-        for (0..s_usize) |t_u| {
-            const ti: i32 = @intCast(t_u);
-            var qt = try ops.slice(ctx, q_rep, &[_]i32{ 0, ti, 0, 0 }, &[_]i32{ 1, ti + 1, self.hv, self.dk }, &[_]i32{ 1, 1, 1, 1 });
-            defer qt.deinit();
-            var kt = try ops.slice(ctx, k_rep, &[_]i32{ 0, ti, 0, 0 }, &[_]i32{ 1, ti + 1, self.hv, self.dk }, &[_]i32{ 1, 1, 1, 1 });
-            defer kt.deinit();
-            var vt = try ops.slice(ctx, v_f32, &[_]i32{ 0, ti, 0, 0 }, &[_]i32{ 1, ti + 1, self.hv, self.dv }, &[_]i32{ 1, 1, 1, 1 });
-            defer vt.deinit();
-            var gt = try ops.slice(ctx, g, &[_]i32{ 0, ti, 0 }, &[_]i32{ 1, ti + 1, self.hv }, &[_]i32{ 1, 1, 1 });
-            defer gt.deinit();
-            var bt = try ops.slice(ctx, beta, &[_]i32{ 0, ti, 0 }, &[_]i32{ 1, ti + 1, self.hv }, &[_]i32{ 1, 1, 1 });
-            defer bt.deinit();
-
-            var gt4 = try ops.reshape(ctx, gt, &[_]i32{ 1, self.hv, 1, 1 });
-            defer gt4.deinit();
-            const decayed = try ops.multiply(ctx, ssm, gt4);
-            ssm.deinit();
-            ssm = decayed;
-
-            var kt4 = try ops.reshape(ctx, kt, &[_]i32{ 1, self.hv, 1, self.dk });
-            defer kt4.deinit();
-            var sk = try ops.multiply(ctx, ssm, kt4);
-            defer sk.deinit();
-            var kv_mem = try reduce_mod.sumAxis(ctx, sk, -1, false); // [1, Hv, Dv]
-            defer kv_mem.deinit();
-
-            var vt3 = try ops.reshape(ctx, vt, &[_]i32{ 1, self.hv, self.dv });
-            defer vt3.deinit();
-            var diff = try ops.subtract(ctx, vt3, kv_mem);
-            defer diff.deinit();
-            var bt3 = try ops.reshape(ctx, bt, &[_]i32{ 1, self.hv, 1 });
-            defer bt3.deinit();
-            var delta = try ops.multiply(ctx, diff, bt3); // [1, Hv, Dv]
-            defer delta.deinit();
-
-            var delta4 = try ops.reshape(ctx, delta, &[_]i32{ 1, self.hv, self.dv, 1 });
-            defer delta4.deinit();
-            var upd = try ops.multiply(ctx, delta4, kt4);
-            defer upd.deinit();
-            const ssm_next = try ops.add(ctx, ssm, upd);
-            ssm.deinit();
-            ssm = ssm_next;
-
-            var qt4 = try ops.reshape(ctx, qt, &[_]i32{ 1, self.hv, 1, self.dk });
-            defer qt4.deinit();
-            var sq = try ops.multiply(ctx, ssm, qt4);
-            defer sq.deinit();
-            var yt3 = try reduce_mod.sumAxis(ctx, sq, -1, false); // [1, Hv, Dv]
-            defer yt3.deinit();
-            ys[t_u] = try ops.reshape(ctx, yt3, &[_]i32{ 1, 1, self.hv, self.dv });
-            built_y += 1;
-        }
-
-        if (state.ssm_state) |*old| old.deinit();
-        state.ssm_state = ssm;
-
-        var y_f32 = if (s_usize == 1)
-            try ops.copy(ctx, ys[0])
-        else
-            try shape_mod.concatenateAxis(ctx, ys, 1); // [1, S, Hv, Dv] f32
         defer y_f32.deinit();
 
         // Output gated RMSNorm: rms_norm(y, norm_w, eps) * sigmoid(z) (or silu)
@@ -506,6 +516,123 @@ pub const Qwen4LinearAttn = struct {
         return self.out_proj.apply(ctx, flat);
     }
 };
+
+// ---------------------------------------------------------------------------
+// Fused wide simdgroup-per-row Metal GDN delta-rule scan kernel
+// ---------------------------------------------------------------------------
+// Grid: (32, 128, 32) = (lane, dv, h); threadgroup: (32, 4, 1).
+// Each lane owns 1 float4 (= 4 of D=128) in a single register across all S
+// timesteps (S=1 decode, S=8 verify, S=256 prefill), reading/writing the 2 MB
+// SSM state ONCE per call and eliminating repeatAxis on q/k (hk = h >> 1).
+const qwen4_gdn_wide_src =
+    \\    const uint lane = thread_position_in_grid.x;
+    \\    const uint dv = thread_position_in_grid.y;
+    \\    const uint h = thread_position_in_grid.z;
+    \\    const uint hk = h >> 1;
+    \\    const uint S = (uint)s_len[0];
+    \\    const device metal::float4* srow_in = (const device metal::float4*)(s_in + (h * 128 + dv) * 128);
+    \\    device metal::float4* srow_out = (device metal::float4*)(s_out + (h * 128 + dv) * 128);
+    \\    metal::float4 s = srow_in[lane];
+    \\    for (uint t = 0; t < S; ++t) {
+    \\        const device metal::float4* k4 = (const device metal::float4*)(k + (t * 16 + hk) * 128);
+    \\        const device metal::float4* q4 = (const device metal::float4*)(q + (t * 16 + hk) * 128);
+    \\        const float gh = g[t * 32 + h];
+    \\        const float bh = beta[t * 32 + h];
+    \\        s *= gh;
+    \\        const metal::float4 kv4 = k4[lane];
+    \\        const float kv = metal::simd_sum(metal::dot(s, kv4));
+    \\        const float d = (v[(t * 32 + h) * 128 + dv] - kv) * bh;
+    \\        s += kv4 * d;
+    \\        const float yv = metal::simd_sum(metal::dot(s, q4[lane]));
+    \\        if (lane == 0) {
+    \\            y[(t * 32 + h) * 128 + dv] = yv;
+    \\        }
+    \\    }
+    \\    srow_out[lane] = s;
+    \\
+;
+
+var qwen4_gdn_wide_kernel: ?c.c.mlx_fast_metal_kernel = null;
+var qwen4_gdn_wide_broken: bool = false;
+
+fn getQwen4GdnWideKernel(allocator: std.mem.Allocator) ?c.c.mlx_fast_metal_kernel {
+    if (qwen4_gdn_wide_broken) return null;
+    if (qwen4_gdn_wide_kernel) |k| return k;
+    const in_vec = c.c.mlx_vector_string_new();
+    defer _ = c.c.mlx_vector_string_free(in_vec);
+    const in_names = [_][*:0]const u8{ "q", "k", "v", "g", "beta", "s_in", "s_len" };
+    for (in_names) |nm| {
+        c.check(c.c.mlx_vector_string_append_value(in_vec, nm)) catch {
+            qwen4_gdn_wide_broken = true;
+            return null;
+        };
+    }
+    const out_vec = c.c.mlx_vector_string_new();
+    defer _ = c.c.mlx_vector_string_free(out_vec);
+    const out_names = [_][*:0]const u8{ "y", "s_out" };
+    for (out_names) |nm| {
+        c.check(c.c.mlx_vector_string_append_value(out_vec, nm)) catch {
+            qwen4_gdn_wide_broken = true;
+            return null;
+        };
+    }
+    _ = allocator;
+    const k = c.c.mlx_fast_metal_kernel_new(
+        "qwen4_gdn_wide_scan",
+        in_vec,
+        out_vec,
+        qwen4_gdn_wide_src,
+        "",
+        true,
+        false,
+    );
+    qwen4_gdn_wide_kernel = k;
+    return k;
+}
+
+const GdnWideOut = struct { y: Array, s_out: Array };
+
+fn runQwen4GdnWide(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    q: Array,
+    k: Array,
+    v: Array,
+    g: Array,
+    beta: Array,
+    s_in: Array,
+    s_len: i32,
+) !?GdnWideOut {
+    const kernel = getQwen4GdnWideKernel(allocator) orelse return null;
+    var s_arr = try Array.fromData(allocator, i32, &[_]i32{s_len}, &[_]i32{1});
+    defer s_arr.deinit();
+
+    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 32, 128, 32));
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 4, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s_len, 32, 128 }, 4, c.c.MLX_FLOAT32));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, 32, 128, 128 }, 4, c.c.MLX_FLOAT32));
+
+    const input_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(input_vec);
+    for ([_]Array{ q, k, v, g, beta, s_in, s_arr }) |inp| {
+        try c.check(c.c.mlx_vector_array_append_value(input_vec, inp.inner));
+    }
+    var output_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(output_vec);
+    c.check(c.c.mlx_fast_metal_kernel_apply(&output_vec, kernel, input_vec, cfg, ctx.stream.inner)) catch {
+        qwen4_gdn_wide_broken = true;
+        return null;
+    };
+
+    var y_h = c.c.mlx_array_new();
+    try c.check(c.c.mlx_vector_array_get(&y_h, output_vec, 0));
+    errdefer _ = c.c.mlx_array_free(y_h);
+    var s_h = c.c.mlx_array_new();
+    try c.check(c.c.mlx_vector_array_get(&s_h, output_vec, 1));
+    return .{ .y = Array.fromHandle(y_h), .s_out = Array.fromHandle(s_h) };
+}
 
 // ---------------------------------------------------------------------------
 // Full Attention + QSA Indexer Cache (10 layers: 3, 7, ..., 39)

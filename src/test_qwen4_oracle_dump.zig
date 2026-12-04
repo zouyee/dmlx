@@ -296,14 +296,13 @@ pub fn main(init: std.process.Init) !void {
         const pf_tok_s = @as(f64, @floatFromInt(p_len)) / pf_s;
 
         const rss = peakRssGb();
-        const stdout_file = std.Io.File.stdout();
         var out_buf: [512]u8 = undefined;
         const msg = try std.fmt.bufPrint(
             &out_buf,
             "METRIC decode_tok_s={d:.2}\nMETRIC decode_ms={d:.2}\nMETRIC verify8_ms={d:.2}\nMETRIC prefill_512_tok_s={d:.2}\nMETRIC rss_gb={d:.2}\n",
             .{ dec_tok_s, dec_ms, ver_ms, pf_tok_s, rss },
         );
-        try stdout_file.writeAll(io, msg);
+        _ = std.c.write(1, msg.ptr, msg.len);
         if (rss > 34.0) return error.OomGuardExceeded;
         return;
     }
