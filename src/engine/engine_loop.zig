@@ -182,6 +182,13 @@ const MtpStreamer = struct {
         self.pending = token;
     }
 
+    /// Deliver a token that is known not to be the last one, with no hold.
+    fn emitNotFinal(self: *MtpStreamer, token: u32) void {
+        if (self.pending) |p| StreamCallbackCtx.callback(self.ctx, p, false);
+        self.pending = null;
+        StreamCallbackCtx.callback(self.ctx, token, false);
+    }
+
     /// True once the sink detected a stop string mid-stream; the generation
     /// loop should stop emitting (further deliveries are suppressed anyway).
     fn stopped(self: *const MtpStreamer) bool {
@@ -3046,7 +3053,13 @@ pub const EngineLoop = struct {
             return;
         };
         context.append(allocator, t_next.token) catch return;
-        if (streamer) |*st| st.emit(t_next.token);
+        if (streamer) |*st| {
+            // Send the first token now. Holding it until round 1 ends adds a full round to TTFT.
+            if (req.max_tokens > 1 and !generation_mod.isStopToken(t_next.token, gen_config.stop_tokens))
+                st.emitNotFinal(t_next.token)
+            else
+                st.emit(t_next.token);
+        }
         var total_generated: usize = 1;
         var drafts_proposed: usize = 0;
         var drafts_accepted: usize = 0;
@@ -4829,6 +4842,47 @@ test "final usage token count waits for engine bookkeeping after a stop-string f
     defer std.testing.allocator.free(event.token_text);
     try std.testing.expect(event.is_final);
     try std.testing.expectEqual(@as(usize, 5), req.finalTokenCount(io));
+}
+test "MtpStreamer sends a non-final first token without waiting for the next token" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const Fake = struct {
+        var dummy: u8 = 0;
+        fn encode(_: *anyopaque, _: []const u8, _: bool, _: std.mem.Allocator) anyerror![]u32 {
+            return error.Unsupported;
+        }
+        fn decode(_: *anyopaque, ids: []const u32, a: std.mem.Allocator) anyerror![]const u8 {
+            const out = try a.alloc(u8, ids.len);
+            for (ids, out) |id, *ch| ch.* = 'a' + @as(u8, @intCast(id));
+            return out;
+        }
+        fn vocabSize(_: *anyopaque) usize {
+            return 26;
+        }
+        fn deinit(_: *anyopaque, _: std.mem.Allocator) void {}
+        const vtable: root.tokenizer.interface.VTable = .{ .encode = encode, .decode = decode, .vocabSize = vocabSize, .deinit = deinit };
+    };
+    const tok = root.tokenizer.TokenizerStrategy{ .ptr = &Fake.dummy, .vtable = &Fake.vtable };
+    const req = try RequestState.init(allocator, 1, .{ .prompt_tokens = &.{1}, .max_tokens = 8 });
+    defer req.deinit();
+    var sc = StreamCallbackCtx.init(allocator, io, &req.completion, tok, null, &.{}, 8);
+    defer sc.deinit();
+    var st = MtpStreamer{ .ctx = &sc };
+
+    st.emitNotFinal(1);
+    try std.testing.expectEqual(@as(?u32, null), st.pending);
+    const first = (try req.completion.waitForToken(io)).?;
+    defer allocator.free(first.token_text);
+    try std.testing.expectEqual(@as(u32, 1), first.token_id);
+    try std.testing.expectEqualStrings("b", first.token_text);
+    try std.testing.expect(!first.is_final);
+
+    st.emit(2);
+    st.finish();
+    const last = (try req.completion.waitForToken(io)).?;
+    defer allocator.free(last.token_text);
+    try std.testing.expectEqual(@as(u32, 2), last.token_id);
+    try std.testing.expect(last.is_final);
 }
 test "prefillSequences does not activate a request released during prefill" {
     const allocator = std.testing.allocator;
