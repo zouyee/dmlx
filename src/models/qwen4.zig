@@ -2076,6 +2076,16 @@ pub const Qwen4ServingModel = struct {
                 const tag = try std.fmt.bufPrint(&tag_buf, "layer_{d}", .{li});
                 try hk.onTensor(hk.ctx_ptr, tag, h);
             }
+
+            // Stream work to GPU asynchronously every 10 layers so GPU starts
+            // executing early while CPU builds remaining layers!
+            if (hook == null and (li == 9 or li == 19 or li == 29)) {
+                const vec = c.c.mlx_vector_array_new();
+                defer _ = c.c.mlx_vector_array_free(vec);
+                try c.check(c.c.mlx_vector_array_append_value(vec, h.inner));
+                if (pre_normed) |pn| try c.check(c.c.mlx_vector_array_append_value(vec, pn.inner));
+                _ = c.c.mlx_async_eval(vec);
+            }
         }
 
         if (!compute_logits) {
