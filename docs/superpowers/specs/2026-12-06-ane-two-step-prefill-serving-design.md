@@ -188,3 +188,9 @@ ABBA（`ab_2k_v4`、`ab_8k_v4`）：
 | ctx8k sampled（2+2） | 68243 ms | **27070 ms** | 27121 ms | −0.2% |
 
 单次剖析：2k 的 2178 行 chunk 6685 ms，prefill 6853 ms；8k 的 4 个 2144 行 chunk 6367 / 6417 / 6734 / 7023 ms，prefill 27177 ms。
+
+### 8k 剩余差距：attention（2026-12-06，暂停）
+
+- 诊断（跳过 16 个 attention 层的 mixer，`artifacts/ane_split_serving_20261206/diag_8k/`）：8k 四个 chunk 从 6116/6347/6746/6999 ms 变为 5676/5778/5713/5716 ms，随上下文的增长全部来自 attention。
+- `tests/bench_sdpa_d256.cpp`（MLX 0.32.4，H=24、HKV=4、D=256、bf16、causal）：查询 1072 行时，上下文 1072/4288/8576 分别为 5.5/19.8/40.0 ms，约 4.7 ms 每 1000 个 key；`force_fused` 不更快。0.32.4 在 D=256、查询长度大于 8 时默认走不融合路径。按此估算 8k prefill 中 attention 共约 2.9 s，1072×8576 一次约为理论 bf16 算力的 55%。
+- 未做的下一步：只在 ANE 路径上启用的 D=256 flash 式 prefill attention kernel，目标 1.5–1.8×，预计 8k 再省 1.0–1.3 s。
