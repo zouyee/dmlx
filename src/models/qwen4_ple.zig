@@ -411,6 +411,18 @@ pub const PleLayer = struct {
         ids: []const u32,
         state: *PleState,
     ) !Array {
+        return self.forwardCapture(allocator, ctx, h, ids, state, null);
+    }
+
+    pub fn forwardCapture(
+        self: *const PleLayer,
+        allocator: std.mem.Allocator,
+        ctx: EagerContext,
+        h: Array,
+        ids: []const u32,
+        state: *PleState,
+        out_c_in: ?*?Array,
+    ) !Array {
         const seq_len = ids.len;
         const s: i32 = @intCast(seq_len);
         const hyper_w = self.hc_count * self.hidden_size;
@@ -487,6 +499,11 @@ pub const PleLayer = struct {
         // 4. Causal depthwise conv (K=4, dilation=3, 9-row state) via 4 strided slices
         var c_in = try hc_mod.groupedRmsNorm(ctx, gated, self.norm_conv, self.hc_count, self.hidden_size, self.rms_norm_eps);
         defer c_in.deinit();
+        if (out_c_in) |dst| {
+            var ref = c.c.mlx_array_new();
+            try c.check(c.c.mlx_array_set(&ref, c_in.inner));
+            dst.* = Array.fromHandle(ref);
+        }
 
         const state_rows: i32 = 9;
         var prev_state = if (state.conv_state) |cs|

@@ -287,7 +287,7 @@ pub const Qwen4LinearAttn = struct {
         };
     }
 
-    pub fn forward(self: *const Qwen4LinearAttn, allocator: std.mem.Allocator, ctx: EagerContext, x: Array, state: *GdnState) !Array {
+    pub fn forward(self: *const Qwen4LinearAttn, allocator: std.mem.Allocator, ctx: EagerContext, x: Array, state: *GdnState, vcache: ?*LayerVerifyCache) !Array {
         const sh = x.shape();
         const s: i32 = sh[1];
         const dt = x.dtype();
@@ -384,6 +384,12 @@ pub const Qwen4LinearAttn = struct {
                 };
 
                 const wide = (try runQwen4GdnWide(allocator, ctx, q_norm, k_norm, v_f32, in_all, self.neg_exp_a_log, self.dt_bias, ssm, s)) orelse return error.MlxError;
+                if (vcache) |vc| {
+                    vc.q_norm = try retainArray(q_norm);
+                    vc.k_norm = try retainArray(k_norm);
+                    vc.v_f32 = try retainArray(v_f32);
+                    vc.in_all = try retainArray(in_all);
+                }
                 if (state.ssm_state) |*old| old.deinit();
                 state.ssm_state = wide.s_out;
                 var y_f32 = wide.y;
@@ -1253,36 +1259,87 @@ pub const Qwen4MoE = struct {
             defer idx_flat.deinit();
             defer weights_f32.deinit();
 
-            var x_exp = try ops.reshape(ctx, x, &[_]i32{ s, 1, 1, self.hidden_size });
-            defer x_exp.deinit();
+            var d_out: Array = undefined;
+            if (s >= 8) {
+                // Sorted gather_qmm path for verify (S=8) and prefill (S=256):
+                // groups tokens by expert ID so MLX runs tiled sorted MoE GEMM!
+                const pairs = s * 8;
+                var flat_idx = try ops.reshape(ctx, idx_flat, &[_]i32{pairs});
+                defer flat_idx.deinit();
+                var order = try sort_mod.argsortAxis(ctx, flat_idx, 0);
+                defer order.deinit();
+                var inv_order = try sort_mod.argsortAxis(ctx, order, 0);
+                defer inv_order.deinit();
+                var eids = try shape_mod.take(ctx, flat_idx, order);
+                defer eids.deinit();
+                var k_sc = try ops.scalarI32(ctx, 8);
+                defer k_sc.deinit();
+                var order_i = try ops.astype(ctx, order, .int32);
+                defer order_i.deinit();
+                var src_rows = try math_mod.floorDivide(ctx, order_i, k_sc);
+                defer src_rows.deinit();
+                var x_rows = try ops.reshape(ctx, x, &[_]i32{ s, 1, self.hidden_size });
+                defer x_rows.deinit();
+                var x_sorted = try shape_mod.takeAxis(ctx, x_rows, src_rows, 0); // [pairs, 1, 2048]
+                defer x_sorted.deinit();
 
-            var gu_out = try self.switch_gate_up.gather(ctx, x_exp, idx_flat, false); // [S, 8, 1, 1024]
-            defer gu_out.deinit();
+                var gu_sorted = try self.switch_gate_up.gather(ctx, x_sorted, eids, true); // [pairs, 1, 1024]
+                defer gu_sorted.deinit();
+
+                var mid_sorted: Array = undefined;
+                {
+                    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 512, pairs, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ pairs, 1, 512 }, 3, c.c.MLX_BFLOAT16));
+                    const in_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(in_v);
+                    try c.check(c.c.mlx_vector_array_append_value(in_v, gu_sorted.inner));
+                    var out_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(out_v);
+                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.swiglu_split, in_v, cfg, ctx.stream.inner));
+                    var h0 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                    mid_sorted = Array.fromHandle(h0);
+                }
+                defer mid_sorted.deinit();
+
+                var d_sorted = try self.switch_down.gather(ctx, mid_sorted, eids, true); // [pairs, 1, 2048]
+                defer d_sorted.deinit();
+                d_out = try shape_mod.takeAxis(ctx, d_sorted, inv_order, 0); // [pairs, 1, 2048]
+            } else {
+                var x_exp = try ops.reshape(ctx, x, &[_]i32{ s, 1, 1, self.hidden_size });
+                defer x_exp.deinit();
+
+                var gu_out = try self.switch_gate_up.gather(ctx, x_exp, idx_flat, false); // [S, 8, 1, 1024]
+                defer gu_out.deinit();
+
+                // Fused SwiGLU on routed [S, 8, 1, 1024] -> [S, 8, 1, 512]
+                var mid: Array = undefined;
+                {
+                    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 512, s * 8, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ s, 8, 1, 512 }, 4, c.c.MLX_BFLOAT16));
+                    const in_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(in_v);
+                    try c.check(c.c.mlx_vector_array_append_value(in_v, gu_out.inner));
+                    var out_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(out_v);
+                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.swiglu_split, in_v, cfg, ctx.stream.inner));
+                    var h0 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                    mid = Array.fromHandle(h0);
+                }
+                defer mid.deinit();
+                d_out = try self.switch_down.gather(ctx, mid, idx_flat, false); // [S, 8, 1, 2048]
+            }
+            defer d_out.deinit();
 
             var sh_gu_out = try self.shared_gate_up.apply(ctx, x); // [1, S, 1025]
             defer sh_gu_out.deinit();
-
-            // Fused SwiGLU on routed [S, 8, 1, 1024] -> [S, 8, 1, 512]
-            var mid: Array = undefined;
-            {
-                const cfg = c.c.mlx_fast_metal_kernel_config_new();
-                defer c.c.mlx_fast_metal_kernel_config_free(cfg);
-                try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 512, s * 8, 1));
-                try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-                try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ s, 8, 1, 512 }, 4, c.c.MLX_BFLOAT16));
-                const in_v = c.c.mlx_vector_array_new();
-                defer _ = c.c.mlx_vector_array_free(in_v);
-                try c.check(c.c.mlx_vector_array_append_value(in_v, gu_out.inner));
-                var out_v = c.c.mlx_vector_array_new();
-                defer _ = c.c.mlx_vector_array_free(out_v);
-                try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.swiglu_split, in_v, cfg, ctx.stream.inner));
-                var h0 = c.c.mlx_array_new();
-                try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
-                mid = Array.fromHandle(h0);
-            }
-            defer mid.deinit();
-            var d_out = try self.switch_down.gather(ctx, mid, idx_flat, false); // [S, 8, 1, 2048]
-            defer d_out.deinit();
 
             // Fused SwiGLU on shared [1, S, 1025] -> [1, S, 512]
             var sh_mid: Array = undefined;
@@ -1440,10 +1497,33 @@ pub const Qwen4StateSnapshot = struct {
     }
 };
 
+fn retainArray(src: Array) !Array {
+    var dst = c.c.mlx_array_new();
+    try c.check(c.c.mlx_array_set(&dst, src.inner));
+    return Array.fromHandle(dst);
+}
+
+pub const LayerVerifyCache = struct {
+    q_norm: ?Array = null,
+    k_norm: ?Array = null,
+    v_f32: ?Array = null,
+    in_all: ?Array = null,
+    ple_c_in: ?Array = null,
+
+    pub fn deinit(self: *LayerVerifyCache) void {
+        if (self.q_norm) |*a| a.deinit();
+        if (self.k_norm) |*a| a.deinit();
+        if (self.v_f32) |*a| a.deinit();
+        if (self.in_all) |*a| a.deinit();
+        if (self.ple_c_in) |*a| a.deinit();
+    }
+};
+
 pub const Qwen4VerifyOut = struct {
     logits: Array, // [1, L, V]
     tap_hidden: ?Array = null, // [1, L, 5*H]
     pre_snap: Qwen4StateSnapshot,
+    replay_cache: []LayerVerifyCache,
     ids: []u32,
     allocator: std.mem.Allocator,
 
@@ -1451,6 +1531,8 @@ pub const Qwen4VerifyOut = struct {
         self.logits.deinit();
         if (self.tap_hidden) |*th| th.deinit();
         self.pre_snap.deinit();
+        for (self.replay_cache) |*rc| rc.deinit();
+        self.allocator.free(self.replay_cache);
         self.allocator.free(self.ids);
     }
 };
@@ -1626,8 +1708,8 @@ pub const Qwen4ServingModel = struct {
         self.rope_delta = 0;
     }
 
-    fn cloneOptArray(ctx: EagerContext, opt: ?Array) !?Array {
-        return if (opt) |a| try ops.copy(ctx, a) else null;
+    fn cloneOptArray(_: EagerContext, opt: ?Array) !?Array {
+        return if (opt) |a| try retainArray(a) else null;
     }
 
     fn cloneLayerState(ctx: EagerContext, src: *const LayerState) !LayerState {
@@ -1652,6 +1734,10 @@ pub const Qwen4ServingModel = struct {
 
     pub fn snapshotState(self: *Qwen4ServingModel, tokens: []const u32) !Qwen4StateSnapshot {
         try self.evalStates();
+        return self.snapshotStateNoEval(tokens);
+    }
+
+    fn snapshotStateNoEval(self: *Qwen4ServingModel, tokens: []const u32) !Qwen4StateSnapshot {
         const cloned = try self.allocator.alloc(LayerState, self.states.len);
         var built: usize = 0;
         errdefer {
@@ -1692,18 +1778,25 @@ pub const Qwen4ServingModel = struct {
         defer tap.deinit();
         var h0 = try self.embedLookup(ids);
         defer h0.deinit();
-        var logits = try self.forwardFromEmbed(h0, ids, last_only, null, true, null, null, &tap);
+        var logits = try self.forwardFromEmbed(h0, ids, last_only, null, true, null, null, &tap, null);
         errdefer logits.deinit();
         const th = try tap.finish(self.ctx);
         return .{ .logits = logits, .tap_hidden = th };
     }
 
-    /// P5 DFlash2 verify step: snapshots all 4 state families, runs `ids` (`L <= 8`),
-    /// returning `[1, L, V]` logits, tapped hidden rows, and the pre-verify snapshot
-    /// for atomic `commitVerify(out, accepted)`.
+    /// P5 DFlash2 verify step: zero-copy refcount snapshot of all 4 state families,
+    /// runs `ids` (`L <= 8`), returning `[1, L, V]` logits, tapped hidden rows, and
+    /// lightweight per-layer verify caches for zero-replay `commitVerify(out, accepted)`.
     pub fn forwardVerify(self: *Qwen4ServingModel, ids: []const u32, tap_ids: ?[]const usize) !Qwen4VerifyOut {
-        var pre_snap = try self.snapshotState(&.{});
+        var pre_snap = try self.snapshotStateNoEval(&.{});
         errdefer pre_snap.deinit();
+
+        const replay_cache = try self.allocator.alloc(LayerVerifyCache, self.layers.len);
+        @memset(replay_cache, .{});
+        errdefer {
+            for (replay_cache) |*rc| rc.deinit();
+            self.allocator.free(replay_cache);
+        }
 
         const ids_copy = try self.allocator.dupe(u32, ids);
         errdefer self.allocator.free(ids_copy);
@@ -1722,6 +1815,7 @@ pub const Qwen4ServingModel = struct {
             null,
             null,
             if (tap_opt != null) &tap_opt.? else null,
+            replay_cache,
         );
         errdefer logits.deinit();
 
@@ -1730,19 +1824,138 @@ pub const Qwen4ServingModel = struct {
             .logits = logits,
             .tap_hidden = th,
             .pre_snap = pre_snap,
+            .replay_cache = replay_cache,
             .ids = ids_copy,
             .allocator = self.allocator,
         };
     }
 
-    /// Atomically commits `accepted` (`0 .. v.ids.len`) tokens from `v`:
-    /// restores all 4 state families (GDN, KV, QSA, PLE) to the exact accepted prefix.
+    /// Zero-replay atomic commit of `accepted` (`0 .. v.ids.len`) tokens from `v`:
+    /// slices KV/QSA/PLE/conv caches and runs ONLY the 0.5 ms GDN delta-rule scan
+    /// on saved `(q, k, v, in_all)` — ZERO 40-layer replay!
     pub fn commitVerify(self: *Qwen4ServingModel, v: *Qwen4VerifyOut, accepted: usize) !void {
         if (accepted >= v.ids.len) return; // all accepted — current state is exact
-        try self.restoreState(&v.pre_snap);
-        if (accepted > 0) {
-            var dummy = try self.forwardChunk(v.ids[0..accepted], true, null, false);
-            dummy.deinit();
+        if (accepted == 0) {
+            try self.restoreState(&v.pre_snap);
+            return;
+        }
+        const acc_i: i32 = @intCast(accepted);
+        const ctx = self.ctx;
+        self.rope_delta = v.pre_snap.rope_delta;
+
+        for (self.layers, 0..) |*layer, li| {
+            const pre = &v.pre_snap.layers[li];
+            const st = &self.states[li];
+            const rc = &v.replay_cache[li];
+
+            // 1. PLE rollback (layer 1): restore history + advance by accepted, slice conv_state
+            if (layer.ple) |*ple| {
+                if (pre.ple) |pre_p| {
+                    var hist = pre_p.history;
+                    const num_heads = ple.table_store.heads.len;
+                    const tmp_rows = try self.allocator.alloc(i64, accepted * num_heads);
+                    defer self.allocator.free(tmp_rows);
+                    hist.hashTokens(v.ids[0..accepted], &ple.table_store.mults, ple.table_store.primes, ple.table_store.heads_per_ngram, tmp_rows);
+
+                    const hyper_w = ple.hc_count * ple.hidden_size;
+                    var prev_c_owned: ?Array = null;
+                    defer if (prev_c_owned) |*a| a.deinit();
+                    const prev_c = if (pre_p.conv_state) |cs|
+                        cs
+                    else blk: {
+                        prev_c_owned = try Array.zeros(self.allocator, &[_]i32{ 1, 9, hyper_w }, .bfloat16);
+                        break :blk prev_c_owned.?;
+                    };
+                    var c_acc = try ops.slice(ctx, rc.ple_c_in.?, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, acc_i, hyper_w }, &[_]i32{ 1, 1, 1 });
+                    defer c_acc.deinit();
+                    var full_c = try shape_mod.concatenateAxis(ctx, &[_]Array{ prev_c, c_acc }, 1);
+                    defer full_c.deinit();
+                    const new_ple_conv = try ops.slice(ctx, full_c, &[_]i32{ 0, acc_i, 0 }, &[_]i32{ 1, acc_i + 9, hyper_w }, &[_]i32{ 1, 1, 1 });
+                    if (st.ple) |*sp| sp.deinit();
+                    st.ple = .{ .conv_state = new_ple_conv, .history = hist };
+                }
+            }
+
+            // 2. Mixer rollback
+            switch (layer.mixer) {
+                .linear => |*lin| {
+                    // Conv state: slice last 3 rows of [pre_conv, in_all[0..accepted, 0..8192]]
+                    var prev_conv_owned: ?Array = null;
+                    defer if (prev_conv_owned) |*a| a.deinit();
+                    const prev_conv = if (pre.gdn.conv_state) |cs|
+                        cs
+                    else blk: {
+                        prev_conv_owned = try Array.zeros(self.allocator, &[_]i32{ 1, 3, lin.qkv_dim }, .bfloat16);
+                        break :blk prev_conv_owned.?;
+                    };
+                    var qkv_acc = try ops.slice(ctx, rc.in_all.?, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, acc_i, lin.qkv_dim }, &[_]i32{ 1, 1, 1 });
+                    defer qkv_acc.deinit();
+                    var full_conv = try shape_mod.concatenateAxis(ctx, &[_]Array{ prev_conv, qkv_acc }, 1);
+                    defer full_conv.deinit();
+                    const new_conv = try ops.slice(ctx, full_conv, &[_]i32{ 0, acc_i, 0 }, &[_]i32{ 1, acc_i + 3, lin.qkv_dim }, &[_]i32{ 1, 1, 1 });
+                    if (st.gdn.conv_state) |*old| old.deinit();
+                    st.gdn.conv_state = new_conv;
+
+                    // SSM state: fast wide Metal scan for `accepted` steps on saved (q, k, v, in_all)!
+                    var pre_ssm_owned: ?Array = null;
+                    defer if (pre_ssm_owned) |*a| a.deinit();
+                    const pre_ssm = if (pre.gdn.ssm_state) |ss|
+                        ss
+                    else blk: {
+                        pre_ssm_owned = try Array.zeros(self.allocator, &[_]i32{ 1, lin.hv, lin.dv, lin.dk }, .float32);
+                        break :blk pre_ssm_owned.?;
+                    };
+                    const wide = (try runQwen4GdnWide(
+                        self.allocator,
+                        ctx,
+                        rc.q_norm.?,
+                        rc.k_norm.?,
+                        rc.v_f32.?,
+                        rc.in_all.?,
+                        lin.neg_exp_a_log,
+                        lin.dt_bias,
+                        pre_ssm,
+                        acc_i,
+                    )) orelse return error.MlxError;
+                    wide.y.deinit();
+                    if (st.gdn.ssm_state) |*old| old.deinit();
+                    st.gdn.ssm_state = wide.s_out;
+                },
+                .full => |*fa| {
+                    // Instant slice rollback for KV cache & QSA indexer!
+                    const new_len = pre.full.offset + acc_i;
+                    if (st.full.k_cache) |*kc| {
+                        const sh = kc.shape();
+                        const next_k = try ops.slice(ctx, kc.*, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ sh[0], sh[1], new_len, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+                        kc.deinit();
+                        kc.* = next_k;
+                    }
+                    if (st.full.v_cache) |*vc| {
+                        const sh = vc.shape();
+                        const next_v = try ops.slice(ctx, vc.*, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ sh[0], sh[1], new_len, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+                        vc.deinit();
+                        vc.* = next_v;
+                    }
+                    if (st.full.qsa.raw_k) |*rk| {
+                        const sh = rk.shape();
+                        const next_rk = try ops.slice(ctx, rk.*, &[_]i32{ 0, 0, 0 }, &[_]i32{ sh[0], new_len, sh[2] }, &[_]i32{ 1, 1, 1 });
+                        rk.deinit();
+                        rk.* = next_rk;
+                    }
+                    const new_blocks = @divTrunc(new_len, fa.idx_compress_ratio);
+                    if (new_blocks == 0) {
+                        if (st.full.qsa.block_k) |*bk| bk.deinit();
+                        st.full.qsa.block_k = null;
+                    } else if (st.full.qsa.block_k) |*bk| {
+                        const sh = bk.shape();
+                        const next_bk = try ops.slice(ctx, bk.*, &[_]i32{ 0, 0, 0 }, &[_]i32{ sh[0], new_blocks, sh[2] }, &[_]i32{ 1, 1, 1 });
+                        bk.deinit();
+                        bk.* = next_bk;
+                    }
+                    st.full.qsa.pooled_blocks = new_blocks;
+                    st.full.offset = new_len;
+                },
+            }
         }
     }
 
@@ -1960,7 +2173,7 @@ pub const Qwen4ServingModel = struct {
         defer h0.deinit();
 
         self.rope_delta = mrope_res.rope_delta;
-        return self.forwardFromEmbed(h0, ids, true, null, true, mrope_tabs, block_mrope_opt, null);
+        return self.forwardFromEmbed(h0, ids, true, null, true, mrope_tabs, block_mrope_opt, null, null);
     }
 
     fn forwardChunk(
@@ -1972,7 +2185,7 @@ pub const Qwen4ServingModel = struct {
     ) !Array {
         var h0 = try self.embedLookup(ids); // [1, S, 2048]
         defer h0.deinit();
-        return self.forwardFromEmbed(h0, ids, last_only, hook, compute_logits, null, null, null);
+        return self.forwardFromEmbed(h0, ids, last_only, hook, compute_logits, null, null, null, null);
     }
 
     fn forwardFromEmbed(
@@ -1985,6 +2198,7 @@ pub const Qwen4ServingModel = struct {
         mrope: ?qsa_mod.MropeCosSin,
         block_mrope: ?qsa_mod.MropeCosSin,
         tap: ?*HiddenTap,
+        replay_cache: ?[]LayerVerifyCache,
     ) !Array {
         const s: i32 = @intCast(ids.len);
         if (hook) |hk| try hk.onTensor(hk.ctx_ptr, "embed", h0);
@@ -2002,7 +2216,14 @@ pub const Qwen4ServingModel = struct {
                     pn.deinit();
                     pre_normed = null;
                 }
-                const h_ple = try ple.forward(self.allocator, self.ctx, h, ids, &self.states[li].ple.?);
+                const h_ple = try ple.forwardCapture(
+                    self.allocator,
+                    self.ctx,
+                    h,
+                    ids,
+                    &self.states[li].ple.?,
+                    if (replay_cache) |rc| &rc[li].ple_c_in else null,
+                );
                 h.deinit();
                 h = h_ple;
             }
@@ -2019,7 +2240,7 @@ pub const Qwen4ServingModel = struct {
             if (tap) |t| try t.maybeCapture(self.ctx, li, attn_mix.mixed);
 
             var attn_out = switch (layer.mixer) {
-                .linear => |*lin| try lin.forward(self.allocator, self.ctx, attn_mix.mixed, &self.states[li].gdn),
+                .linear => |*lin| try lin.forward(self.allocator, self.ctx, attn_mix.mixed, &self.states[li].gdn, if (replay_cache) |rc| &rc[li] else null),
                 .full => |*fa| try fa.forward(self.allocator, self.ctx, attn_mix.mixed, &self.states[li].full, self.rope_delta, mrope, block_mrope),
             };
             defer attn_out.deinit();
