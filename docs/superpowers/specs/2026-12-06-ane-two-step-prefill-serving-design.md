@@ -127,3 +127,12 @@ join 改为一个 MLX 自定义 kernel，零拷贝读 ANE 输出 surface，一�
 - 融合 join 对总时间没有可测的影响（差异在噪声内），保留是因为它去掉了每半块 10 MB 的 CPU 拷贝。
 - 权重重量化在与 MLX 并发时每层约 11 ms，是单独计时（4.7 ms）的两倍多，是剩余开销中最大的一项。
 - 去掉重量化后每层仍有 92 ms，比 mixer + 512 channel FFN（约 75 ms）多约 17 ms，这部分是每半块一次 eval 的同步空泡与打包。
+
+### 方案 A：流内事件交接（2026-12-06）
+
+- `src/metal_infer/mlx_gpu_stream.cpp` 只用 MLX 导出的 C++ 接口（`metal::get_command_encoder`、`CommandEncoder::get_command_buffer/end_encoding/commit`），取得 MLX GPU 流当前的 command buffer。`mlx::core::Event` 与 `EventImpl` 没有导出，不能用。
+- 打包与权重重量化直接编进 MLX 的 command buffer；MLX 的 buffer 是 untracked，所以引擎在自己的 pass 前后各加一对 signal/wait 作为顺序屏障。打包后 signal，ANE 请求等这个值；join 前在流里 wait ANE 完成。CPU 每个 chunk 只在结束时等一次。ANE 请求同时在队列中最多 96 个；超过 2 s 未完成即强制 signal 并标记失败，本次 prefill 改走 GPU。
+- 重量化 kernel 改为按函数常量特化 gate/up 的块数，并在每个 512 列块外选输出段指针：单独计时 11.0 → 7.4 ms。down（带旋转）用编译期块数时输出错误（与通用版逐字节比较 98% 不同，原因未查明），保留运行期块数。
+- 验证：gate 工具 rel RMS 0.675%；启动自检 0.0063；ANE 关闭时 `.auto/checks.sh` 通过；单元测试与之前相同（740 通过，3 个既有失败）。
+
+2k prompt，2048 行 chunk：6557 ms → **6447 ms**（单次）。CPU 侧 mixer 建图 3045 ms，是 MLX `wait_for_capacity` 在 GPU 跟不上时的反压，说明 chunk 是 GPU 受限：每层约 100 ms 的 GPU 时间本身就在 GPU 上，之前估计的约 17 ms 同步空泡并不存在。下一步需要逐 kernel 的 GPU 时间来定位这 100 ms。

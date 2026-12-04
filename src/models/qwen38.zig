@@ -2087,27 +2087,39 @@ pub const Qwen38ServingModel = struct {
         return Array.fromHandle(h);
     }
 
-    /// Pack `x` ([1, rows, hidden] bf16) for `half` and start the ANE on `layer`'s weight set.
-    fn aneSplitSubmit(self: *Qwen38ServingModel, half: c_int, layer: usize, x: Array) !void {
+    /// Encode the pack of `x` ([1, rows, hidden] bf16) for `half` behind the queued
+    /// MLX work, commit, and queue the ANE on `layer`'s weight set. `keep` holds
+    /// `x` alive until the GPU has read it.
+    fn aneSplitSubmit(self: *Qwen38ServingModel, half: c_int, layer: usize, x: Array, keep: *std.ArrayList(Array)) !void {
         const t0 = AneProf.now();
         defer AneProf.add(&AneProf.submit_ns, t0);
+        const s = self.ane_split.?;
         const xc = try shape_mod.contiguous(self.ctx, x);
-        defer xc.deinit();
-        try xc.eval();
+        try keep.append(self.allocator, xc);
+        try eval_mod.asyncEval(self.allocator, &[_]Array{xc});
         const ptr = c.c.mlx_array_data_uint8(xc.inner) orelse return error.AneSplitInput;
         const rows: c_int = @intCast(x.shape()[1]);
-        if (ane_split_mod.ane_split_submit(self.ane_split.?, half, @intCast(layer & 1), ptr, c.c.mlx_array_nbytes(xc.inner), rows) != 0)
-            return error.AneSplitSubmit;
+        if (ane_split_mod.ane_split_pack(s, half, ptr, c.c.mlx_array_nbytes(xc.inner), rows, ane_split_mod.commandBuffer(self.ctx.stream.inner)) != 0)
+            return error.AneSplitPack;
+        ane_split_mod.commit(self.ctx.stream.inner);
+        if (ane_split_mod.ane_split_queue(s, half, @intCast(layer & 1)) != 0) return error.AneSplitQueue;
     }
 
+    fn aneSplitPrepare(self: *Qwen38ServingModel, layer: usize) !void {
+        if (ane_split_mod.ane_split_prepare(self.ane_split.?, @intCast(layer), @intCast(layer & 1), ane_split_mod.commandBuffer(self.ctx.stream.inner)) != 0)
+            return error.AneSplitPrepare;
+    }
+
+    /// Make later MLX work on the stream wait for `half`'s ANE output.
     fn aneSplitWait(self: *Qwen38ServingModel, half: c_int) !void {
         const t0 = AneProf.now();
         defer AneProf.add(&AneProf.wait_ns, t0);
-        const rc = ane_split_mod.ane_split_wait(self.ane_split.?, half);
-        if (rc != 0) {
-            std.log.warn("qwen38: ANE split wait failed rc={d}", .{rc});
+        if (ane_split_mod.ane_split_encode_wait(self.ane_split.?, half, ane_split_mod.commandBuffer(self.ctx.stream.inner)) != 0)
             return error.AneSplitWait;
-        }
+    }
+
+    fn aneSplitCheckFailed(self: *Qwen38ServingModel) !void {
+        if (ane_split_mod.ane_split_failed(self.ane_split.?) != 0) return error.AneSplitEvaluation;
     }
 
     /// Relative RMS of the split FFN vs the full GPU FFN on layer 0.
@@ -2119,8 +2131,13 @@ pub const Qwen38ServingModel = struct {
         const xn = try rmsNormOnly(ctx, raw, self.layers[0].ln2_f32, self.cfg.rms_norm_eps);
         defer xn.deinit();
         try xn.eval();
-        if (ane_split_mod.ane_split_prepare(self.ane_split.?, 0, 0) != 0) return error.AneSplitPrepare;
-        try self.aneSplitSubmit(0, 0, xn);
+        var keep = std.ArrayList(Array).empty;
+        defer {
+            for (keep.items) |k| k.deinit();
+            keep.deinit(self.allocator);
+        }
+        try self.aneSplitPrepare(0);
+        try self.aneSplitSubmit(0, 0, xn, &keep);
         const gpu = try self.aneSplitGpuFfn(0, xn);
         defer gpu.deinit();
         const want = try mlpForwardPersistent(ctx, &self.layers[0], xn);
@@ -2145,6 +2162,7 @@ pub const Qwen38ServingModel = struct {
         defer den.deinit();
         try num.eval();
         try den.eval();
+        try self.aneSplitCheckFailed();
         const n = try num.item(f32);
         const dn = try den.item(f32);
         if (!std.math.isFinite(n) or !(dn > 0)) return error.AneSplitNonFinite;
@@ -2255,24 +2273,31 @@ pub const Qwen38ServingModel = struct {
         defer a.deinit();
         var b = AneHalf{ .h = try ops.slice(ctx, emb, &[_]i32{ 0, na, 0 }, &[_]i32{ 1, n, hidden }, &[_]i32{ 1, 1, 1 }) };
         defer b.deinit();
-        const eng = self.ane_split.?;
         const layers = self.layers.len;
-        if (ane_split_mod.ane_split_prepare(eng, 0, 0) != 0) return error.AneSplitPrepare;
+        var keep = std.ArrayList(Array).empty;
+        defer {
+            for (keep.items) |k| k.deinit();
+            keep.deinit(self.allocator);
+        }
+        try self.aneSplitPrepare(0);
         try self.aneSplitMixer(0, &a);
-        try self.aneSplitSubmit(0, 0, a.normed2.?);
+        try self.aneSplitSubmit(0, 0, a.normed2.?, &keep);
         for (0..layers) |l| {
             try self.aneSplitMixer(l, &b);
-            try self.aneSplitSubmit(1, l, b.normed2.?);
-            if (l + 1 < layers and ane_split_mod.ane_split_prepare(eng, @intCast(l + 1), @intCast((l + 1) & 1)) != 0)
-                return error.AneSplitPrepare;
+            try self.aneSplitSubmit(1, l, b.normed2.?, &keep);
+            if (l + 1 < layers) try self.aneSplitPrepare(l + 1);
             try self.aneSplitJoin(l, 0, &a, tap);
             if (l + 1 < layers) {
                 try self.aneSplitMixer(l + 1, &a);
-                try self.aneSplitSubmit(0, l + 1, a.normed2.?);
+                try self.aneSplitSubmit(0, l + 1, a.normed2.?, &keep);
             }
             try self.aneSplitJoin(l, 1, &b, tap);
         }
-        return shape_mod.concatenateAxis(ctx, &[_]Array{ a.h, b.h }, 1);
+        const out = try shape_mod.concatenateAxis(ctx, &[_]Array{ a.h, b.h }, 1);
+        errdefer out.deinit();
+        try out.eval();
+        try self.aneSplitCheckFailed();
+        return out;
     }
 
     /// Whole-prompt prefill with the ANE split: 2048-row chunks; chunks of

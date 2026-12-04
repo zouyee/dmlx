@@ -1,5 +1,20 @@
 const std = @import("std");
 
+/// MLX C++ access used by the ANE split (src/metal_infer/mlx_gpu_stream.cpp).
+fn addMlxGpuStream(b: *std.Build, module: *std.Build.Module) void {
+    const prefix = b.graph.environ_map.get("MLX_C_PREFIX") orelse "/opt/homebrew";
+    const inc = b.pathJoin(&.{ prefix, "include" });
+    const metal_cpp = b.pathJoin(&.{ prefix, "include", "metal_cpp" });
+    module.addCSourceFile(.{
+        .file = b.path("src/metal_infer/mlx_gpu_stream.cpp"),
+        .flags = &.{ "-std=c++20", b.fmt("-I{s}", .{inc}), b.fmt("-I{s}", .{metal_cpp}) },
+        .language = .cpp,
+    });
+    module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ prefix, "lib" }) });
+    module.linkSystemLibrary("mlx", .{});
+    module.link_libcpp = true;
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -727,6 +742,7 @@ pub fn build(b: *std.Build) void {
     test_ane_split.root_module.addImport("mlx", mlx_z_module);
     test_ane_split.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/ane_split.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     test_ane_split.root_module.addIncludePath(b.path("src/metal_infer"));
+    addMlxGpuStream(b, test_ane_split.root_module);
     for ([_][]const u8{ "Metal", "Foundation", "IOSurface" }) |fw| test_ane_split.root_module.linkFramework(fw, .{});
     const run_test_ane_split = b.addRunArtifact(test_ane_split);
     if (b.args) |args| run_test_ane_split.addArgs(args);
@@ -1216,6 +1232,7 @@ pub fn build(b: *std.Build) void {
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/ane_ffn.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/ane_split.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.linkFramework("IOSurface", .{});
+    addMlxGpuStream(b, lib_tests.root_module);
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mhc.c"), .flags = &.{}, .language = .c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mach_compat.c"), .flags = &.{}, .language = .c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_engine.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .c });
@@ -1346,6 +1363,7 @@ pub fn build(b: *std.Build) void {
             .language = .objective_c,
         });
         target_step.root_module.linkFramework("IOSurface", .{});
+        addMlxGpuStream(b, target_step.root_module);
         target_step.root_module.addCSourceFile(.{
             .file = b.path("src/metal_infer/mhc.c"),
             .flags = &.{},

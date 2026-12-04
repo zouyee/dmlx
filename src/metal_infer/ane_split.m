@@ -8,6 +8,7 @@
 #import <objc/runtime.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
+#include <stdatomic.h>
 #include <unistd.h>
 #include "ane_split.h"
 
@@ -70,8 +71,7 @@ typedef struct {
 
 struct AneSplit {
     id<MTLDevice> dev;
-    id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> requant, pack;
+    id<MTLComputePipelineState> requant_rows, requant_down, pack;
     id client, model;
     NSNumber *procedure;
     NSArray *symbols, *input_indices;
@@ -79,14 +79,14 @@ struct AneSplit {
     int layers;
     NSMutableArray<id<MTLBuffer>> *weights; // [layer * 9 + k]: gate w/s/b, up w/s/b, down w/s/b
     NSUInteger *offsets;
-    id<MTLSharedEvent> wevent;
-    uint64_t wvalue;
     Surf wg[2][2], wu[2][2], sg[2], su[2], wd[2][DOWN_SEGS], sd[2];
     Surf x[2][2], tx[2], y[2];
     id<MTLSharedEvent> event[2];
     uint64_t value[2];
-    BOOL done[2], ok[2];
-    dispatch_semaphore_t sem[2];
+    dispatch_semaphore_t inflight;
+    id<MTLSharedEvent> order;
+    uint64_t order_value;
+    _Atomic int failed;
 };
 
 static const char *kernels =
@@ -95,6 +95,8 @@ static const char *kernels =
     "struct RqParams { uint wq_stride, sb_stride, row_off, col_off, cols, rotate, seg, scale_stride; uint out_stride[8]; };\n"
     "struct PackParams { uint rows, valid, x_stride, tx_unused; };\n"
     "static inline float bf(ushort v) { return as_type<float>(uint(v) << 16); }\n"
+    "constant uint RQ_NB [[function_constant(0)]];\n"
+    "constant bool RQ_ROT [[function_constant(1)]];\n"
     "kernel void requant(device const uint *wq [[buffer(0)]], device const ushort *sc [[buffer(1)]],\n"
     "    device const ushort *bi [[buffer(2)]], constant RqParams &p [[buffer(3)]], device half *sout [[buffer(4)]],\n"
     "    device char *o0 [[buffer(5)]], device char *o1 [[buffer(6)]], device char *o2 [[buffer(7)]],\n"
@@ -105,7 +107,7 @@ static const char *kernels =
     "    const uint src = row + p.row_off;\n"
     "    device const uint *wr = wq + (size_t)src * p.wq_stride;\n"
     "    const size_t sb = (size_t)src * p.sb_stride;\n"
-    "    const uint nb = p.cols / 512u;\n"
+    "    const uint nb = RQ_NB ? RQ_NB : p.cols / 512u;\n"
     "    float vals[66];\n"
     "    float peak = 0.0f;\n"
     "    for (uint b = 0; b < nb; ++b) {\n"
@@ -114,9 +116,9 @@ static const char *kernels =
     "            uint col = p.col_off + b * 512u + k;\n"
     "            uint nib = (wr[col >> 3] >> ((col & 7u) * 4u)) & 0xFu;\n"
     "            float w = bf(sc[sb + (col >> 6)]) * float(nib) + bf(bi[sb + (col >> 6)]);\n"
-    "            if (p.rotate) blk[k] = w; else vals[2 * b + j] = w;\n"
+    "            if (RQ_ROT) blk[k] = w; else vals[2 * b + j] = w;\n"
     "        }\n"
-    "        if (p.rotate) {\n"
+    "        if (RQ_ROT) {\n"
     "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "            for (uint h = 1; h < 512; h <<= 1) {\n"
     "                uint lo = (tid / h) * 2u * h + (tid % h);\n"
@@ -138,11 +140,12 @@ static const char *kernels =
     "    peak = max(red[0], 1e-30f);\n"
     "    const float inv = 127.0f / peak;\n"
     "    for (uint b = 0; b < nb; ++b) {\n"
+    "        const uint seg = b / 5u;\n"
+    "        device char *o = seg == 0 ? o0 : seg == 1 ? o1 : seg == 2 ? o2 : seg == 3 ? o3 : seg == 4 ? o4 : seg == 5 ? o5 : o6;\n"
+    "        const uint stride = p.out_stride[seg];\n"
     "        for (uint j = 0; j < 2; ++j) {\n"
-    "            uint c = b * 512u + tid + 256u * j;\n"
-    "            uint seg = c / p.seg, off = c % p.seg;\n"
-    "            device char *o = seg == 0 ? o0 : seg == 1 ? o1 : seg == 2 ? o2 : seg == 3 ? o3 : seg == 4 ? o4 : seg == 5 ? o5 : o6;\n"
-    "            o[(size_t)row * p.out_stride[seg] + off] = (char)clamp(rint(vals[2 * b + j] * inv), -127.0f, 127.0f);\n"
+    "            uint off = (b % 5u) * 512u + tid + 256u * j;\n"
+    "            o[(size_t)row * stride + off] = (char)clamp(rint(vals[2 * b + j] * inv), -127.0f, 127.0f);\n"
     "        }\n"
     "    }\n"
     "    if (tid == 0) sout[(size_t)row * p.scale_stride] = half(peak * (128.0f / 127.0f));\n"
@@ -326,7 +329,6 @@ AneSplit *ane_split_create(const Qwen38Q4View *gate, const Qwen38Q4View *up, con
         }
         AneSplit *s = (AneSplit *)calloc(1, sizeof(AneSplit));
         s->dev = MTLCreateSystemDefaultDevice();
-        s->queue = [s->dev newCommandQueue];
         NSError *err = nil;
         id<MTLLibrary> lib = [s->dev newLibraryWithSource:@(kernels) options:nil error:&err];
         if (!lib) {
@@ -334,16 +336,25 @@ AneSplit *ane_split_create(const Qwen38Q4View *gate, const Qwen38Q4View *up, con
             ane_split_destroy(s);
             return NULL;
         }
-        s->requant = [s->dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"requant"] error:&err];
+        for (int v = 0; v < 2; ++v) {
+            MTLFunctionConstantValues *fc = [MTLFunctionConstantValues new];
+            // A compile-time block count gives wrong rotated output (cause not found); down keeps it at run time.
+            uint32_t nb = v ? 0 : HIDDEN / ROT;
+            bool rot = v != 0;
+            [fc setConstantValue:&nb type:MTLDataTypeUInt atIndex:0];
+            [fc setConstantValue:&rot type:MTLDataTypeBool atIndex:1];
+            id<MTLFunction> fn = [lib newFunctionWithName:@"requant" constantValues:fc error:&err];
+            id<MTLComputePipelineState> pso = fn ? [s->dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+            if (v) s->requant_down = pso; else s->requant_rows = pso;
+        }
         s->pack = [s->dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"pack"] error:&err];
-        if (!s->requant || !s->pack) {
+        if (!s->requant_rows || !s->requant_down || !s->pack) {
             ane_split_destroy(s);
             return NULL;
         }
         s->layers = layers;
         s->weights = [NSMutableArray arrayWithCapacity:(NSUInteger)layers * 9];
         s->offsets = calloc((size_t)layers * 9, sizeof(NSUInteger));
-        s->wevent = [s->dev newSharedEvent];
         for (int l = 0; l < layers; ++l) {
             const Qwen38TensorView views[9] = {gate[l].w, gate[l].scales, gate[l].biases, up[l].w, up[l].scales,
                                                up[l].biases, down[l].w, down[l].scales, down[l].biases};
@@ -379,10 +390,10 @@ AneSplit *ane_split_create(const Qwen38Q4View *gate, const Qwen38Q4View *up, con
             s->tx[h] = make_surf(s->dev, 1, R, NO);
             s->y[h] = make_surf(s->dev, HIDDEN + 1, R, NO);
             s->event[h] = [s->dev newSharedEvent];
-            s->sem[h] = dispatch_semaphore_create(0);
-            s->done[h] = YES;
             ok = ok && s->x[h][0].buf && s->x[h][1].buf && s->tx[h].buf && s->y[h].buf;
         }
+        s->inflight = dispatch_semaphore_create(ANE_SPLIT_INFLIGHT);
+        s->order = [s->dev newSharedEvent];
         if (!ok || !load_program(s, mil, mil_len)) {
             ane_split_destroy(s);
             return NULL;
@@ -394,7 +405,6 @@ AneSplit *ane_split_create(const Qwen38Q4View *gate, const Qwen38Q4View *up, con
 void ane_split_destroy(AneSplit *s) {
     if (!s) return;
     @autoreleasepool {
-        for (int h = 0; h < 2; ++h) if (!s->done[h]) ane_split_wait(s, h);
         if (s->client && s->model) {
             NSError *err = nil;
             [s->client unloadModel:s->model options:@{} qos:QOS_CLASS_USER_INITIATED error:&err];
@@ -421,14 +431,17 @@ void ane_split_destroy(AneSplit *s) {
             free_surf(&s->tx[h]);
             free_surf(&s->y[h]);
             s->event[h] = nil;
-            s->sem[h] = nil;
+        }
+        for (int i = 0; i < ANE_SPLIT_INFLIGHT; ++i) dispatch_semaphore_wait(s->inflight, DISPATCH_TIME_FOREVER);
+        s->inflight = nil;
+        s->order = nil;
+        for (int h = 0; h < 2; ++h) {
         }
         s->weights = nil;
         free(s->offsets);
-        s->wevent = nil;
-        s->requant = nil;
+        s->requant_rows = nil;
+        s->requant_down = nil;
         s->pack = nil;
-        s->queue = nil;
         s->dev = nil;
         free(s);
     }
@@ -436,7 +449,7 @@ void ane_split_destroy(AneSplit *s) {
 
 static void encode_requant(AneSplit *s, id<MTLComputeCommandEncoder> enc, int first, RqParams p, Surf scale, Surf *outs,
                            int nout, uint32_t rows) {
-    [enc setComputePipelineState:s->requant];
+    [enc setComputePipelineState:p.rotate ? s->requant_down : s->requant_rows];
     for (int i = 0; i < 3; ++i) [enc setBuffer:s->weights[first + i] offset:s->offsets[first + i] atIndex:i];
     [enc setBytes:&p length:sizeof(p) atIndex:3];
     [enc setBuffer:scale.buf offset:0 atIndex:4];
@@ -444,10 +457,18 @@ static void encode_requant(AneSplit *s, id<MTLComputeCommandEncoder> enc, int fi
     [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
-int ane_split_prepare(AneSplit *s, int layer, int set) {
-    if (!s || layer < 0 || layer >= s->layers || set < 0 || set > 1) return -1;
+// MLX buffers are untracked: order this pass after earlier passes and before later ones.
+static void barrier(AneSplit *s, id<MTLCommandBuffer> cb) {
+    ++s->order_value;
+    [cb encodeSignalEvent:s->order value:s->order_value];
+    [cb encodeWaitForEvent:s->order value:s->order_value];
+}
+
+int ane_split_prepare(AneSplit *s, int layer, int set, void *command_buffer) {
+    if (!s || layer < 0 || layer >= s->layers || set < 0 || set > 1 || !command_buffer) return -1;
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = [s->queue commandBuffer];
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)command_buffer;
+        barrier(s, cb);
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         RqParams p = {0};
         p.wq_stride = HIDDEN / 8;
@@ -471,23 +492,21 @@ int ane_split_prepare(AneSplit *s, int layer, int set) {
         for (int i = 0; i < DOWN_SEGS; ++i) d.out_stride[i] = s->wd[set][i].stride;
         encode_requant(s, enc, layer * 9 + 6, d, s->sd[set], s->wd[set], DOWN_SEGS, HIDDEN);
         [enc endEncoding];
-        [cb encodeSignalEvent:s->wevent value:++s->wvalue];
-        [cb commit];
+        barrier(s, cb);
         return 0;
     }
 }
 
-int ane_split_submit(AneSplit *s, int half, int set, const void *x, size_t x_bytes, int rows) {
-    if (!s || half < 0 || half > 1 || set < 0 || set > 1 || rows <= 0 || rows > R || !s->done[half]) return -1;
+int ane_split_pack(AneSplit *s, int half, const void *x, size_t x_bytes, int rows, void *command_buffer) {
+    if (!s || half < 0 || half > 1 || rows <= 0 || rows > R || !command_buffer) return -1;
     if (x_bytes < (size_t)rows * HIDDEN * 2) return -1;
     @autoreleasepool {
         Qwen38TensorView xv = {x, x_bytes};
         NSUInteger xo = 0;
         id<MTLBuffer> xb = wrap(s->dev, xv, &xo);
         if (!xb) return -1;
-        const uint64_t base = s->value[half];
-        id<MTLCommandBuffer> cb = [s->queue commandBuffer];
-        [cb encodeWaitForEvent:s->wevent value:s->wvalue];
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)command_buffer;
+        barrier(s, cb);
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         PackParams p = {R, (uint32_t)rows, s->x[half][0].stride, 0};
         [enc setComputePipelineState:s->pack];
@@ -498,11 +517,24 @@ int ane_split_submit(AneSplit *s, int half, int set, const void *x, size_t x_byt
         [enc setBuffer:s->tx[half].buf offset:0 atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(R, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [enc endEncoding];
-        [cb encodeSignalEvent:s->event[half] value:base + 1];
+        // The MLX command buffer does not retain resources.
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            (void)done;
+            (void)xb;
+        }];
+        [cb encodeSignalEvent:s->event[half] value:s->value[half] + 1];
+        return 0;
+    }
+}
 
+int ane_split_queue(AneSplit *s, int half, int set) {
+    if (!s || half < 0 || half > 1 || set < 0 || set > 1 || atomic_load(&s->failed)) return -1;
+    @autoreleasepool {
+        const uint64_t base = s->value[half];
+        id<MTLSharedEvent> event = s->event[half];
         Class sig = NSClassFromString(@"_ANESharedSignalEvent"), wt = NSClassFromString(@"_ANESharedWaitEvent");
-        id signal = [sig signalEventWithValue:base + 2 symbolIndex:0 eventType:0 sharedEvent:s->event[half]];
-        id wait = [wt waitEventWithValue:base + 1 sharedEvent:s->event[half] eventType:0];
+        id signal = [sig signalEventWithValue:base + 2 symbolIndex:0 eventType:0 sharedEvent:event];
+        id wait = [wt waitEventWithValue:base + 1 sharedEvent:event eventType:0];
         id events = [NSClassFromString(@"_ANESharedEvents") sharedEventsWithSignalEvents:@[signal] waitEvents:@[wait]];
         NSMutableArray *objects = [NSMutableArray arrayWithCapacity:NAMES];
         for (NSNumber *index in s->input_indices) {
@@ -517,39 +549,47 @@ int ane_split_submit(AneSplit *s, int half, int set, const void *x, size_t x_byt
             outputs:@[out] outputIndices:@[s->output_index] weightsBuffer:nil perfStats:nil
             procedureIndex:s->procedure sharedEvents:events transactionHandle:nil];
         if (!request) return -1;
-        s->done[half] = NO;
-        s->ok[half] = NO;
         s->value[half] = base + 2;
-        dispatch_semaphore_t sem = s->sem[half];
-        BOOL *okp = &s->ok[half];
+        dispatch_semaphore_wait(s->inflight, DISPATCH_TIME_FOREVER);
+        dispatch_semaphore_t inflight = s->inflight;
+        _Atomic int *failed = &s->failed;
+        __block _Atomic int finished = 0;
+        void (^finish)(BOOL) = ^(BOOL success) {
+            if (atomic_exchange(&finished, 1)) return;
+            // A failed evaluation still releases the GPU, which waits on this value.
+            if (!success) {
+                atomic_store(failed, 1);
+                if (event.signaledValue < base + 2) event.signaledValue = base + 2;
+            }
+            dispatch_semaphore_signal(inflight);
+        };
         [request setCompletionHandler:^(BOOL success, NSError *error) {
             (void)error;
-            *okp = success;
-            dispatch_semaphore_signal(sem);
+            finish(success);
         }];
+        // Stay below the GPU timeout if the ANE never reports.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2ull * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (event.signaledValue < base + 2) finish(NO);
+        });
         NSError *err = nil;
         if (![s->client evaluateWithModel:s->model options:@{} request:request qos:QOS_CLASS_USER_INITIATED error:&err]) {
-            s->done[half] = YES;
-            s->value[half] = base;
             fprintf(stderr, "[ane_split] evaluate failed: %s\n", err.description.UTF8String);
+            finish(NO);
             return -1;
         }
-        [cb commit];
         return 0;
     }
 }
 
-int ane_split_wait(AneSplit *s, int half) {
-    if (!s || half < 0 || half > 1) return -1;
-    if (s->done[half]) return 0;
-    s->done[half] = YES;
-    if (dispatch_semaphore_wait(s->sem[half], dispatch_time(DISPATCH_TIME_NOW, 2ull * NSEC_PER_SEC)) != 0) return -2;
-    if (!s->ok[half]) return -3;
-    if (s->event[half].signaledValue < s->value[half] &&
-        ![s->event[half] waitUntilSignaledValue:s->value[half] timeoutMS:2000])
-        return -4;
+int ane_split_encode_wait(AneSplit *s, int half, void *command_buffer) {
+    if (!s || half < 0 || half > 1 || !command_buffer) return -1;
+    id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)command_buffer;
+    [cb encodeWaitForEvent:s->event[half] value:s->value[half]];
+    barrier(s, cb);
     return 0;
 }
+
+int ane_split_failed(AneSplit *s) { return s ? atomic_load(&s->failed) : 1; }
 
 void *ane_split_output(AneSplit *s, int half, size_t *bytes) {
     *bytes = s->y[half].buf.length;
@@ -560,3 +600,4 @@ void *ane_split_tx(AneSplit *s, int half, size_t *bytes) {
     *bytes = s->tx[half].buf.length;
     return IOSurfaceGetBaseAddress(s->tx[half].ref);
 }
+

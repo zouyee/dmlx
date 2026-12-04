@@ -131,16 +131,26 @@ pub fn main(init: std.process.Init) !void {
     var ane_ms: [6]f64 = undefined;
     for (&ane_ms) |*ms| {
         t = std.c.mach_absolute_time();
-        if (ane.ane_split_prepare(eng, 0, 0) != 0) return error.Prepare;
-        if (ane.ane_split_submit(eng, 0, 0, x_ptr, x_bytes, n_rows) != 0) return error.Submit;
-        const rc = ane.ane_split_wait(eng, 0);
-        if (rc != 0) {
-            std.debug.print("wait rc={d}\n", .{rc});
-            return error.Wait;
-        }
+        if (ane.ane_split_prepare(eng, 0, 0, ane.commandBuffer(ctx.stream.inner)) != 0) return error.Prepare;
+        if (ane.ane_split_pack(eng, 0, x_ptr, x_bytes, n_rows, ane.commandBuffer(ctx.stream.inner)) != 0) return error.Pack;
+        ane.commit(ctx.stream.inner);
+        if (ane.ane_split_queue(eng, 0, 0) != 0) return error.Queue;
+        if (ane.ane_split_encode_wait(eng, 0, ane.commandBuffer(ctx.stream.inner)) != 0) return error.Wait;
+        try c.check(c.c.mlx_synchronize(ctx.stream.inner));
+        if (ane.ane_split_failed(eng) != 0) return error.AneFailed;
         ms.* = elapsedMs(t);
     }
     std.debug.print("prepare+submit+wait ms: {d:.2} {d:.2} {d:.2} {d:.2} {d:.2}\n", .{ ane_ms[1], ane_ms[2], ane_ms[3], ane_ms[4], ane_ms[5] });
+
+    var rq: [12]f64 = undefined;
+    for (&rq) |*ms| {
+        t = std.c.mach_absolute_time();
+        if (ane.ane_split_prepare(eng, 0, 1, ane.commandBuffer(ctx.stream.inner)) != 0) return error.Prepare;
+        try c.check(c.c.mlx_synchronize(ctx.stream.inner));
+        ms.* = elapsedMs(t);
+    }
+    std.mem.sort(f64, &rq, {}, std.sort.asc(f64));
+    std.debug.print("requant_only median_ms={d:.2} min={d:.2}\n", .{ rq[6], rq[0] });
 
     var y_bytes: usize = 0;
     const y_ptr: [*]const f16 = @ptrCast(@alignCast(ane.ane_split_output(eng, 0, &y_bytes)));
@@ -168,3 +178,4 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("split_vs_gpu rel_rms={d:.5} nonfinite={d} ref_rms={d:.5}\n", .{ rms, nonfinite, @sqrt(energy / @as(f64, @floatFromInt(r * 5120))) });
     std.debug.print("{s}\n", .{if (rms <= 0.10 and nonfinite == 0) "ANE_SPLIT_GO" else "ANE_SPLIT_NO_GO"});
 }
+
