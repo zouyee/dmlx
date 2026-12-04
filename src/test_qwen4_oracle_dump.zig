@@ -12,8 +12,34 @@ const c = @import("mlx").c;
 const array_mod = @import("mlx").array;
 const ops = @import("mlx").ops;
 const eval_mod = @import("mlx").eval;
+const reduce_mod = @import("mlx").reduce;
 const qwen4 = @import("models/qwen4.zig");
 const bpe_mod = @import("tokenizer/bpe.zig");
+
+fn nowNs(io: std.Io) i128 {
+    return std.Io.Clock.awake.now(io).nanoseconds;
+}
+
+fn peakRssGb() f64 {
+    const rusage = std.posix.getrusage(std.posix.rusage.SELF);
+    // macOS ru_maxrss is in bytes
+    return @as(f64, @floatFromInt(rusage.maxrss)) / (1024.0 * 1024.0 * 1024.0);
+}
+
+fn argmaxLastGpu(ctx: EagerContext, logits: Array) !u32 {
+    const sh = logits.shape();
+    const s = sh[1];
+    const v = sh[2];
+    var row = try ops.slice(ctx, logits, &[_]i32{ 0, s - 1, 0 }, &[_]i32{ 1, s, v }, &[_]i32{ 1, 1, 1 });
+    defer row.deinit();
+    var flat = try ops.reshape(ctx, row, &[_]i32{v});
+    defer flat.deinit();
+    var idx = try reduce_mod.argmaxAxis(ctx, flat, -1, false);
+    defer idx.deinit();
+    try idx.eval();
+    const sl = try idx.dataSlice(i32);
+    return @intCast(sl[0]);
+}
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -98,7 +124,11 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
 
     const model_dir = "/Users/zouyee/models/Qwen4-35B-A3B-4bit";
-    const oracle_path = "artifacts/qwen4_oracle_20261205/oracle.json";
+    const oracle_path: []const u8 = if (std.c.getenv("DMLX_QWEN4_ORACLE")) |p|
+        std.mem.span(p)
+    else
+        "artifacts/qwen4_oracle_20261205/oracle.json";
+    const bench_mode = std.c.getenv("DMLX_QWEN4_BENCH") != null;
 
     const oracle_text = try std.Io.Dir.cwd().readFileAlloc(io, oracle_path, allocator, .limited(4 * 1024 * 1024));
     defer allocator.free(oracle_text);
@@ -204,6 +234,78 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("[qwen4] greedy parity: {d}/{d} exact token matches\n", .{ exact_matches, greedy_arr.len });
     if (exact_matches != greedy_arr.len) {
         return error.OracleMismatch;
+    }
+
+    if (bench_mode) {
+        // Warmup 8 decode steps
+        for (0..8) |_| {
+            const one = [_]u32{cur_id};
+            var sl = try model.forwardTokens(&one, true, null);
+            defer sl.deinit();
+            cur_id = try argmaxLastGpu(ctx, sl);
+        }
+
+        // Timed 64-token greedy decode
+        const n_dec: usize = 64;
+        const t0 = nowNs(io);
+        for (0..n_dec) |_| {
+            const one = [_]u32{cur_id};
+            var sl = try model.forwardTokens(&one, true, null);
+            defer sl.deinit();
+            cur_id = try argmaxLastGpu(ctx, sl);
+        }
+        const t1 = nowNs(io);
+        const dec_s = @as(f64, @floatFromInt(t1 - t0)) / 1e9;
+        const dec_tok_s = @as(f64, @floatFromInt(n_dec)) / dec_s;
+        const dec_ms = (dec_s * 1000.0) / @as(f64, @floatFromInt(n_dec));
+
+        // Timed 6 rounds of 8-token verify + GPU argmax
+        const tap_ids = [_]usize{ 19, 23, 27, 31, 35 };
+        const n_ver: usize = 6;
+        var v_ids = [_]u32{ cur_id, 11, 22, 33, 44, 55, 66, 77 };
+        const tv0 = nowNs(io);
+        for (0..n_ver) |_| {
+            var vo = try model.forwardVerify(&v_ids, &tap_ids);
+            defer vo.deinit();
+            const L = vo.logits.shape()[1];
+            const V = vo.logits.shape()[2];
+            var flat = try ops.reshape(ctx, vo.logits, &[_]i32{ L, V });
+            defer flat.deinit();
+            var am = try reduce_mod.argmaxAxis(ctx, flat, -1, false);
+            defer am.deinit();
+            try am.eval();
+            const sl = try am.dataSlice(i32);
+            v_ids[0] = @intCast(sl[3]);
+            try model.commitVerify(&vo, 4);
+        }
+        const tv1 = nowNs(io);
+        const ver_ms = (@as(f64, @floatFromInt(tv1 - tv0)) / 1e6) / @as(f64, @floatFromInt(n_ver));
+
+        // Timed 512-token prefill
+        const p_len: usize = 512;
+        const p_ids = try allocator.alloc(u32, p_len);
+        defer allocator.free(p_ids);
+        for (0..p_len) |i| p_ids[i] = prompt_ids[i % prompt_ids.len];
+        model.reset();
+        const tp0 = nowNs(io);
+        var pl = try model.forwardTokens(p_ids, true, null);
+        defer pl.deinit();
+        _ = try argmaxLastGpu(ctx, pl);
+        const tp1 = nowNs(io);
+        const pf_s = @as(f64, @floatFromInt(tp1 - tp0)) / 1e9;
+        const pf_tok_s = @as(f64, @floatFromInt(p_len)) / pf_s;
+
+        const rss = peakRssGb();
+        const stdout_file = std.Io.File.stdout();
+        var out_buf: [512]u8 = undefined;
+        const msg = try std.fmt.bufPrint(
+            &out_buf,
+            "METRIC decode_tok_s={d:.2}\nMETRIC decode_ms={d:.2}\nMETRIC verify8_ms={d:.2}\nMETRIC prefill_512_tok_s={d:.2}\nMETRIC rss_gb={d:.2}\n",
+            .{ dec_tok_s, dec_ms, ver_ms, pf_tok_s, rss },
+        );
+        try stdout_file.writeAll(io, msg);
+        if (rss > 34.0) return error.OomGuardExceeded;
+        return;
     }
 
     // 5. P2 QSA >2048 needle-in-a-haystack test (crosses budget=2048 into active sparse attention)
