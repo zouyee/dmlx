@@ -742,6 +742,7 @@ static uint64_t aned_rss_kib(void) {
 
 static void evaluate_bound(id client, id model, NSNumber *procedure, NSArray *objects, NSArray *input_indices,
                            ProbeSurface output, NSNumber *output_index, uint64_t *evaluate_count) {
+    @autoreleasepool {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     id<MTLSharedEvent> event = [device newSharedEvent];
     event.signaledValue = 0;
@@ -776,11 +777,13 @@ static void evaluate_bound(id client, id model, NSNumber *procedure, NSArray *ob
     }
     if (event.signaledValue != 2) fail([NSString stringWithFormat:@"ANE event did not complete: %llu", (unsigned long long)event.signaledValue]);
     ++*evaluate_count;
+    }
 }
 
 static void evaluate_layer(ProbeMemory *m, uint32_t set, id client, id model, NSNumber *procedure,
                            NSArray *symbols, NSArray *input_indices, NSNumber *output_index,
                            uint64_t *evaluate_count) {
+    @autoreleasepool {
     ProbeSurface surfaces[INPUT_NAMES];
     for (uint32_t k = 0; k < INPUT_SEGMENTS; ++k) {
         surfaces[k] = m->x[k];
@@ -806,6 +809,7 @@ static void evaluate_layer(ProbeMemory *m, uint32_t set, id client, id model, NS
         [objects addObject:surface_object(surfaces[found])];
     }
     evaluate_bound(client, model, procedure, objects, input_indices, m->y, output_index, evaluate_count);
+    }
 }
 
 static NSString *make_mil_down(ProbeMemory *m, ProbeSurface hd) {
@@ -1088,6 +1092,8 @@ int main(int argc, const char **argv) {
         const BOOL hidden = argc == 2 && strcmp(argv[1], "--hidden") == 0;
         const BOOL rotated = argc == 2 && strcmp(argv[1], "--rotated") == 0;
         const BOOL quantized = argc == 2 && strcmp(argv[1], "--quantized") == 0;
+        const BOOL memory_mode = argc == 2 && strcmp(argv[1], "--memory") == 0;
+        const uint32_t trials = memory_mode ? 6 : 2;
         const BOOL front = hidden || rotated || quantized;
         if (known) model_dir = @"/var/folders/w2/t790g90s0bn2rk3symm2ykj40000gn/C/splash-ane/468de59d95a62ab6";
         printf("stage=mil\n");
@@ -1125,24 +1131,28 @@ int main(int argc, const char **argv) {
 
         uint32_t compile_count = 0, load_count = 0, unload_count = 0;
         uint64_t evaluate_count = 0;
-        double max_rms = 0, max_growth = 0, max_residual = 0;
+        double max_rms = 0, max_growth = 0, max_residual = 0, max_residual_1s = 0;
         BOOL monotonic_growth = NO;
         BOOL dynamic_changed = NO;
-        for (uint32_t trial = 0; trial < 2; ++trial) {
+        for (uint32_t trial = 0; trial < trials; ++trial) {
             const uint64_t baseline = aned_rss_kib();
+            printf("trial=%u baseline_aned_rss_kib=%llu\n", trial, (unsigned long long)baseline);
             double start = now_ms();
-            if (![client compileModel:model options:@{@"kANEFModelType": @"kANEFModelMIL", @"kANEFNetPlistFilenameKey": @"model.mil"}
-                                  qos:QOS_CLASS_USER_INITIATED error:&error]) {
-                fail_api(@"compile model", error);
+            if (!memory_mode || trial == 0) {
+                if (![client compileModel:model options:@{@"kANEFModelType": @"kANEFModelMIL", @"kANEFNetPlistFilenameKey": @"model.mil"}
+                                      qos:QOS_CLASS_USER_INITIATED error:&error]) {
+                    fail_api(@"compile model", error);
+                }
+                ++compile_count;
+                printf("trial=%u compile_ms=%.3f\n", trial, now_ms() - start);
             }
-            ++compile_count;
-            printf("trial=%u compile_ms=%.3f\n", trial, now_ms() - start);
             start = now_ms();
             if (![client loadModel:model options:@{} qos:QOS_CLASS_USER_INITIATED error:&error]) {
                 fail_api(@"load model", error);
             }
             ++load_count;
             printf("trial=%u load_ms=%.3f\n", trial, now_ms() - start);
+            printf("trial=%u loaded_aned_rss_kib=%llu\n", trial, (unsigned long long)aned_rss_kib());
             if (simple || known) {
                 printf("SIMPLE_COMPILE_OK\n");
                 return 0;
@@ -1181,6 +1191,7 @@ int main(int argc, const char **argv) {
             uint64_t peak = baseline;
             uint64_t last = baseline;
             uint64_t previous_output = 0;
+            BOOL trial_monotonic = YES;
             for (uint32_t layer = 0; layer < 64; ++layer) {
                 fill_weight_set(&memory, layer & 1, layer);
                 const double eval_start = now_ms();
@@ -1198,7 +1209,7 @@ int main(int argc, const char **argv) {
                     printf("trial=%u layer=%u rms=%.8f energy=%.8f\n", trial, layer, rms, energy);
                     return rms < 0.10 ? 0 : 2;
                 }
-                if (layer == 0 || layer == 31 || layer == 63) {
+                if (!memory_mode && (layer == 0 || layer == 31 || layer == 63)) {
                     double rms = 1.0;
                     const double energy = reference_layer(&memory, layer & 1, &rms, NO);
                     if (rms > max_rms) max_rms = rms;
@@ -1207,14 +1218,14 @@ int main(int argc, const char **argv) {
                 if (layer == 0 || layer == 16 || layer == 32 || layer == 48 || layer == 63) {
                     const uint64_t rss = aned_rss_kib();
                     if (rss > peak) peak = rss;
-                    if (layer > 32 && rss < last) monotonic_growth = NO;
-                    if (layer > 32 && rss > last) monotonic_growth = YES;
+                    if (layer > 32 && rss < last) trial_monotonic = NO;
                     last = rss;
                     printf("trial=%u layer=%u aned_rss_kib=%llu\n", trial, layer, (unsigned long long)rss);
                 }
             }
             const uint64_t before_unload = aned_rss_kib();
             if (before_unload > peak) peak = before_unload;
+            if (trial_monotonic) monotonic_growth = YES;
             start = now_ms();
             if (![client unloadModel:model options:@{} qos:QOS_CLASS_USER_INITIATED error:&error]) {
                 fail_api(@"unload model", error);
@@ -1222,21 +1233,38 @@ int main(int argc, const char **argv) {
             ++unload_count;
             const uint64_t after_unload = aned_rss_kib();
             const double growth = (double)(peak - baseline) / (1024.0 * 1024.0);
-            const double residual = peak > baseline ? (double)(after_unload - baseline) / (double)(peak - baseline) : 0;
+            const double residual = peak > baseline ?
+                ((double)(int64_t)after_unload - (int64_t)baseline) / (double)(peak - baseline) : 0;
             if (growth > max_growth) max_growth = growth;
             if (residual > max_residual) max_residual = residual;
+            printf("trial=%u before_unload_aned_rss_kib=%llu after_unload_aned_rss_kib=%llu\n",
+                   trial, (unsigned long long)before_unload, (unsigned long long)after_unload);
             printf("trial=%u unload_ms=%.3f growth_gib=%.6f residual_fraction=%.6f\n",
                    trial, now_ms() - start, growth, residual);
+            usleep(100000);
+            printf("trial=%u unload_100ms_aned_rss_kib=%llu\n", trial, (unsigned long long)aned_rss_kib());
+            usleep(400000);
+            printf("trial=%u unload_500ms_aned_rss_kib=%llu\n", trial, (unsigned long long)aned_rss_kib());
+            usleep(500000);
+            const uint64_t after_1s = aned_rss_kib();
+            const double residual_1s = peak > baseline ?
+                ((double)(int64_t)after_1s - (int64_t)baseline) / (double)(peak - baseline) : 0;
+            if (residual_1s > max_residual_1s) max_residual_1s = residual_1s;
+            printf("trial=%u unload_1000ms_aned_rss_kib=%llu residual_1s_fraction=%.6f\n",
+                   trial, (unsigned long long)after_1s, residual_1s);
             release_memory(&memory);
+            printf("trial=%u released_aned_rss_kib=%llu\n", trial, (unsigned long long)aned_rss_kib());
         }
-        const BOOL go = compile_count == 2 && load_count == 2 && evaluate_count == 128 && unload_count == 2 &&
-            dynamic_changed && !monotonic_growth && max_growth <= 2.0 && max_residual <= 0.25 && max_rms < 0.10;
+        const uint32_t expected_compiles = memory_mode ? 1 : trials;
+        const BOOL go = compile_count == expected_compiles && load_count == trials && evaluate_count == 64 * trials && unload_count == trials &&
+            dynamic_changed && !monotonic_growth && max_growth <= 2.0 && max_residual <= 0.25 && (memory_mode || max_rms < 0.10);
         NSString *verdict = [NSString stringWithFormat:
-            @"{\n  \"compile_count\": %u,\n  \"load_count\": %u,\n  \"evaluate_count\": %llu,\n  \"unload_count\": %u,\n  \"dynamic_changed\": %s,\n  \"monotonic_rss_growth\": %s,\n  \"max_aned_rss_growth_gib\": %.8f,\n  \"max_unload_residual_fraction\": %.8f,\n  \"max_rms_error\": %.8f,\n  \"decision\": \"%s\"\n}\n",
-            compile_count, load_count, (unsigned long long)evaluate_count, unload_count,
-            dynamic_changed ? "true" : "false", monotonic_growth ? "true" : "false",
-            max_growth, max_residual, max_rms, go ? "GO" : "NO_GO"];
-        if (![verdict writeToFile:[root stringByAppendingPathComponent:@"verdict.json"] atomically:YES encoding:NSUTF8StringEncoding error:&error]) {
+            @"{\n  \"mode\": \"%s\",\n  \"compile_count\": %u,\n  \"load_count\": %u,\n  \"evaluate_count\": %llu,\n  \"unload_count\": %u,\n  \"dynamic_changed\": %s,\n  \"numeric_checked\": %s,\n  \"monotonic_rss_growth\": %s,\n  \"max_aned_rss_growth_gib\": %.8f,\n  \"max_unload_residual_fraction\": %.8f,\n  \"max_unload_residual_1s_fraction\": %.8f,\n  \"max_rms_error\": %.8f,\n  \"decision\": \"%s\"\n}\n",
+            memory_mode ? "memory" : "full", compile_count, load_count, (unsigned long long)evaluate_count, unload_count,
+            dynamic_changed ? "true" : "false", memory_mode ? "false" : "true", monotonic_growth ? "true" : "false",
+            max_growth, max_residual, max_residual_1s, max_rms, go ? "GO" : "NO_GO"];
+        NSString *verdict_name = memory_mode ? @"memory_verdict.json" : @"verdict.json";
+        if (![verdict writeToFile:[root stringByAppendingPathComponent:verdict_name] atomically:YES encoding:NSUTF8StringEncoding error:&error]) {
             fail_api(@"write verdict", error);
         }
         printf("%s", verdict.UTF8String);

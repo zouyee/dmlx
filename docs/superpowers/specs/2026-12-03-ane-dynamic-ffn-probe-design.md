@@ -97,3 +97,13 @@
 - unload 残余比例 **0.95744681**，仍触发 NO_GO；但它对应的是亚 MiB 绝对变化，当前证据不足以区分异步回收与 RSS 采样噪声，也不足以据此放宽门槛。
 
 下一步只补内存证据：记录 baseline/peak/before/after 的绝对值和 unload 后时间序列，增加不带 CPU reference 的重复 load/evaluate/unload 循环，并在 verdict 中显式记录动态输出与单调增长标志。内存门槛尚未通过，GPU staging、serving 接入和真实模型性能实验仍未获授权。
+
+## 重复 load/unload 内存检查（2026-12-04）
+
+新增 `--memory` 模式：六轮、每轮 64 层不同动态权重，共 384 次评估；该模式明确写入 `numeric_checked=false`，不重复使用或伪造上一轮 RMS。每次绑定与评估增加局部 autoreleasepool，与 Splash 的 request/event 生命周期一致；同时记录 baseline、loaded、before/after unload、100/500/1000 ms 和 surface release 后的绝对 aned RSS。
+
+`memory_six_trials.log` 每轮重新 compile：首个 baseline 为 24,112 KiB，最后 unload 1 秒后仍为 33,440 KiB，净增长 **9,328 KiB**；六轮均没有 unload 回收，机器判定 `dynamic_changed=true`、`monotonic_rss_growth=true`、`decision=NO_GO`。
+
+`memory_single_compile.log` 只在第一轮 compile，后续五轮仅 load/evaluate/unload：首个 baseline 为 33,424 KiB，最后 unload 1 秒后为 37,680 KiB，净增长 **4,256 KiB**，约每轮保留 704 KiB。单层到第 63 层的 RSS 基本稳定或略降，但跨 load/unload 的 baseline 每轮上升；100 ms、500 ms、1 秒及释放客户端 surfaces 后均未归还。最终 verdict 为 compile=1、load=6、evaluate=384、unload=6、`dynamic_changed=true`、`max_unload_residual_1s_fraction=1.0`、NO_GO。
+
+这证明问题不是单纯的亚 MiB 采样噪声，也不是重复 compile 缓存：当前私有 API 生命周期存在稳定的逐次 load 保留。数值通过不再足以推进架构；在找到可验证的回收方式前，禁止 GPU staging 和 serving 接入，也不得以“保持 program 常驻”绕过回收要求。下一步只测试 unload 后 purge 或重建 `_ANEModel` 是否能归还内存，并分别记录对重新加载成本的影响；若无可行修复，动态 ANE 路线保持 NO_GO。
