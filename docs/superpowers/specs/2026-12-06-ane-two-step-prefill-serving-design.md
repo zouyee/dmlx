@@ -144,3 +144,12 @@ join 改为一个 MLX 自定义 kernel，零拷贝读 ANE 输出 surface，一�
 - 单独计时 7.4 → **4.40 ms**；gate rel RMS 0.678%（scale 先存成 fp16 再取倒数，与之前差 0.003 个百分点）；启动多约 80 ms。
 - 2k prompt 的 2048 行 chunk：6447 → **6156 ms**，TTFT 8.63 s。
 - 修复：引擎销毁时 ANE 在途计数信号量低于初始值，libdispatch 在释放时 trap，导致 server 退出崩溃；现在等全部在途评估后恢复计数。
+
+ABBA（提交 `a56f462`，`artifacts/ane_split_serving_20261206/ab_2k_v2`、`ab_8k_v2`）：
+
+| 场景 | A（GPU）TTFT | B（ANE）TTFT | 比值 | Splash | A decode | B decode |
+|---|---:|---:|---:|---:|---:|---:|
+| ctx2k greedy（4+4） | 16669 ms | **7593 ms** | 0.46× | 7339 ms | 50.73 | 50.72 |
+| ctx8k sampled（2+2） | 66190 ms | **28946 ms** | 0.44× | 27121 ms | 38.14 | 35.27 |
+
+2k 距 Splash 3.5%，8k 距 6.7%。8k sampled 的 decode 差异与前次一样来自单个采样文本的接受率（多 prompt 对比见上文）。
