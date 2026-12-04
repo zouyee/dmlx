@@ -354,11 +354,9 @@ const Qwen4VTableAdapter = struct {
         const ctx = self.model.ctx;
         const L: i32 = v.logits.shape()[1];
         const vocab: i32 = v.logits.shape()[2];
-        const f32l = try ops.astype(ctx, v.logits, .float32);
-        defer f32l.deinit();
-        const flat = try ops.reshape(ctx, f32l, &[_]i32{ L, vocab });
+        const flat = try ops.reshape(ctx, v.logits, &[_]i32{ L, vocab });
         defer flat.deinit();
-        return reduce_mod.argmaxAxis(ctx, flat, -1, false); // [L] i32
+        return reduce_mod.argmaxAxis(ctx, flat, -1, false); // [L] i32 (bf16 argmax is strictly monotonic!)
     }
 
     fn mtpVerifyHidden(ctx_ptr: *anyopaque, handle: generation.MtpVerifyHandle, i: usize) anyerror!Array {
