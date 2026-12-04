@@ -715,6 +715,23 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| run_bench_ffn_split.addArgs(args);
     const run_bench_ffn_split_step = b.step("run-bench-ffn-split", "GPU FFN time for the ANE split estimate");
     run_bench_ffn_split_step.dependOn(&run_bench_ffn_split.step);
+    const test_ane_split = b.addExecutable(.{
+        .name = "test-ane-split",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/test_ane_split.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    test_ane_split.root_module.addImport("mlx", mlx_z_module);
+    test_ane_split.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/ane_split.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
+    test_ane_split.root_module.addIncludePath(b.path("src/metal_infer"));
+    for ([_][]const u8{ "Metal", "Foundation", "IOSurface" }) |fw| test_ane_split.root_module.linkFramework(fw, .{});
+    const run_test_ane_split = b.addRunArtifact(test_ane_split);
+    if (b.args) |args| run_test_ane_split.addArgs(args);
+    const run_test_ane_split_step = b.step("run-test-ane-split", "ANE FFN split engine gate on real layer-0 weights");
+    run_test_ane_split_step.dependOn(&run_test_ane_split.step);
 
     // --- Scratch: qmm row-count (M) sweep for MTP verify (uncommitted) ---
     const bench_verify_m = b.addExecutable(.{

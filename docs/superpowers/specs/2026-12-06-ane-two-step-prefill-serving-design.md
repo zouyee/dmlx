@@ -70,3 +70,14 @@ GDN 状态与 attention KV 按 A 再 B 的顺序在同一个 cache 上推进，�
 - 真实激活有离群值，无旋转的逐 token int8 量化可能超出 10% 容差。对策：按 Splash 增加激活与 gate/up 权重的 Hadamard 旋转（重量化 kernel 已支持按列旋转）。
 - 每层 4 次 CPU 同步打断 MLX 流水线，可能吃掉部分收益。
 - 私有 API 在系统更新后变化；签名检查失败即停用。
+
+## 进展
+
+### 第 1 步：引擎（2026-12-06）
+
+`src/metal_infer/ane_split.{h,m,zig}`：私有 API 签名检查、MIL 与旋转常量写入临时目录并按 SHA-256 命名、编译/加载一次；重量化与激活打包在自己的 Metal 队列上直接写进 IOSurface；权重重量化完成后用 MTLSharedEvent 通知打包，打包完成后用另一个 shared event 让 ANE 开始，CPU 只在 `wait` 时等待。
+
+验收（`zig build run-test-ane-split -- MODEL_DIR ffn_16896_1024.mil`，`artifacts/ane_split_engine_20261206/gate.log`）：真实 layer 0 权重、1024 个真实 token 的 embedding 经 ln2 归一化作为输入，GPU 算 channel [0,512)、ANE 算其余，与完整 GPU FFN 比较：
+
+- 相对 RMS **0.68%**，无非有限值，GO。join 公式 `y × hscale × tx` 得到确认；不需要激活旋转。
+- 创建 2.9 s（含编译）；串行的 prepare + submit + wait 约 46 ms（重量化约 4.7 ms + 打包 + ANE 约 36 ms）。
