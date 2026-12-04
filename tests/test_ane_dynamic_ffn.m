@@ -441,48 +441,48 @@ static int8_t code_at(uint32_t seed, uint32_t index, int range) {
     return (int8_t)((int)(mix(seed + index * 97u) % (uint32_t)(2 * range + 1)) - range);
 }
 
+static void fill_weight_set(ProbeMemory *m, uint32_t set, uint32_t layer) {
+    for (uint32_t k = 0; k < INPUT_SEGMENTS; ++k) {
+        int8_t *wg = surface_ptr(m->wg[set][k]);
+        int8_t *wu = surface_ptr(m->wu[set][k]);
+        for (uint32_t c = 0; c < INTERMEDIATE; ++c) {
+            for (uint32_t j = 0; j < input_widths[k]; ++j) {
+                const uint32_t index = c * input_widths[k] + j;
+                wg[(size_t)c * m->wg[set][k].stride + j] = code_at(1000 + layer * 16 + k, index, 3);
+                wu[(size_t)c * m->wu[set][k].stride + j] = code_at(2000 + layer * 16 + k, index, 3);
+            }
+        }
+    }
+    for (uint32_t i = 0; i < DOWN_SEGMENTS; ++i) {
+        int8_t *wd = surface_ptr(m->wd[set][i]);
+        for (uint32_t c = 0; c < HIDDEN; ++c) {
+            for (uint32_t j = 0; j < down_widths[i]; ++j) {
+                wd[(size_t)c * m->wd[set][i].stride + j] = code_at(3000 + layer * 16 + i, c * down_widths[i] + j, 3);
+            }
+        }
+    }
+    uint16_t *sg = surface_ptr(m->sg[set]);
+    uint16_t *su = surface_ptr(m->su[set]);
+    uint16_t *sd = surface_ptr(m->sd[set]);
+    for (uint32_t c = 0; c < INTERMEDIATE; ++c) {
+        sg[(size_t)c * (m->sg[set].stride / 2)] = f32_to_fp16(8.0f);
+        su[(size_t)c * (m->su[set].stride / 2)] = f32_to_fp16(8.0f);
+    }
+    for (uint32_t c = 0; c < HIDDEN; ++c) sd[(size_t)c * (m->sd[set].stride / 2)] = f32_to_fp16(0.25f);
+}
+
 static void fill_memory(ProbeMemory *m) {
     for (uint32_t k = 0; k < INPUT_SEGMENTS; ++k) {
         int8_t *x = surface_ptr(m->x[k]);
         for (uint32_t c = 0; c < input_widths[k]; ++c) {
             for (uint32_t t = 0; t < M_ROWS; ++t) x[(size_t)c * m->x[k].stride + t] = code_at(100 + k, c * M_ROWS + t, 2);
         }
-        for (uint32_t set = 0; set < 2; ++set) {
-            int8_t *wg = surface_ptr(m->wg[set][k]);
-            int8_t *wu = surface_ptr(m->wu[set][k]);
-            for (uint32_t c = 0; c < INTERMEDIATE; ++c) {
-                for (uint32_t j = 0; j < input_widths[k]; ++j) {
-                    const uint32_t index = c * input_widths[k] + j;
-                    wg[(size_t)c * m->wg[set][k].stride + j] = code_at(1000 + set * 100 + k, index, 3);
-                    wu[(size_t)c * m->wu[set][k].stride + j] = code_at(2000 + set * 100 + k, index, 3);
-                }
-            }
-        }
     }
     uint16_t *tx = surface_ptr(m->tx);
     for (uint32_t t = 0; t < M_ROWS; ++t) tx[t] = f32_to_fp16(1.0);
-    for (uint32_t i = 0; i < DOWN_SEGMENTS; ++i) {
-        for (uint32_t set = 0; set < 2; ++set) {
-            int8_t *wd = surface_ptr(m->wd[set][i]);
-            for (uint32_t c = 0; c < HIDDEN; ++c) {
-                for (uint32_t j = 0; j < down_widths[i]; ++j) {
-                    wd[(size_t)c * m->wd[set][i].stride + j] = code_at(3000 + set * 100 + i, c * down_widths[i] + j, 3);
-                }
-            }
-        }
-    }
     uint16_t *y = surface_ptr(m->y);
     for (uint32_t i = 0; i < m->y.rows * m->y.stride / 2; ++i) y[i] = f32_to_fp16(1.0);
-    for (uint32_t set = 0; set < 2; ++set) {
-        uint16_t *sg = surface_ptr(m->sg[set]);
-        uint16_t *su = surface_ptr(m->su[set]);
-        uint16_t *sd = surface_ptr(m->sd[set]);
-        for (uint32_t c = 0; c < INTERMEDIATE; ++c) {
-            sg[(size_t)c * (m->sg[set].stride / 2)] = f32_to_fp16(4.0f);
-            su[(size_t)c * (m->su[set].stride / 2)] = f32_to_fp16(4.0f);
-        }
-        for (uint32_t c = 0; c < HIDDEN; ++c) sd[(size_t)c * (m->sd[set].stride / 2)] = f32_to_fp16(0.25f);
-    }
+    for (uint32_t set = 0; set < 2; ++set) fill_weight_set(m, set, set);
 }
 
 static float input_code(ProbeMemory *m, uint32_t segment, uint32_t channel, uint32_t token) {
@@ -589,7 +589,25 @@ static double reference_rotated(ProbeMemory *m, uint32_t set) {
     return sqrt(error / energy);
 }
 
-static double reference_layer(ProbeMemory *m, uint32_t set, double *rms_out) {
+static uint64_t output_hash(ProbeMemory *m) {
+    if (IOSurfaceLock(m->y.ref, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) fail(@"IOSurface read lock failed");
+    const uint16_t *actual = surface_ptr(m->y);
+    const uint32_t stride = m->y.stride / 2;
+    uint64_t hash = 14695981039346656037ULL;
+    for (uint32_t t = 0; t < 8; ++t) {
+        for (uint32_t c = 0; c <= HIDDEN; ++c) {
+            const uint16_t value = actual[c * stride + t];
+            for (uint32_t byte = 0; byte < 2; ++byte) {
+                hash ^= (value >> (byte * 8)) & 0xff;
+                hash *= 1099511628211ULL;
+            }
+        }
+    }
+    if (IOSurfaceUnlock(m->y.ref, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) fail(@"IOSurface read unlock failed");
+    return hash;
+}
+
+static double reference_layer(ProbeMemory *m, uint32_t set, double *rms_out, BOOL quantized) {
     static NSData *rotation_blob = nil;
     if (!rotation_blob) rotation_blob = [NSData dataWithContentsOfFile:@"artifacts/ane_dynamic_ffn_probe_20261203/model/weights.bin"];
     if (!rotation_blob || rotation_blob.length != 128 + (size_t)INTERMEDIATE * ROTATE_BLOCK * sizeof(uint16_t)) {
@@ -601,6 +619,12 @@ static double reference_layer(ProbeMemory *m, uint32_t set, double *rms_out) {
     double *rotated = malloc(INTERMEDIATE * sizeof(double));
     double *hidden = malloc(INTERMEDIATE * sizeof(double));
     if (!joined || !rotated || !hidden) fail(@"CPU reference allocation failed");
+    if (IOSurfaceLock(m->y.ref, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
+        fail(@"IOSurface read lock failed");
+    }
+    const uint16_t *actual = surface_ptr(m->y);
+    const uint32_t stride = m->y.stride / 2;
+    double error = 0, energy = 0;
     for (uint32_t t = 0; t < tokens; ++t) {
         for (uint32_t c = 0; c < INTERMEDIATE; ++c) {
             double gate = 0, up = 0;
@@ -628,6 +652,19 @@ static double reference_layer(ProbeMemory *m, uint32_t set, double *rms_out) {
             peak = fmax(peak, fabs(value));
         }
         const double floor = fmax(peak, 0x1p-9);
+        if (quantized) {
+            const double inv = PEAK / floor;
+            for (uint32_t c = 0; c < HIDDEN; ++c) {
+                const int q = (int)lrint(rotated[c] * inv);
+                const int clamped = q > 127 ? 127 : q < -127 ? -127 : q;
+                const double expected = (double)clamped / UNIT;
+                const double got = fp16_to_f32(actual[c * stride + t]);
+                error += (got - expected) * (got - expected);
+                energy += expected * expected;
+                if (t == 0 && c == 0) printf("quantized_debug got=%.9g expected=%.9g floor=%.9g\n", got, expected, floor);
+            }
+            continue;
+        }
         for (uint32_t c = 0; c < HIDDEN; ++c) {
             double sum = 0;
             uint32_t begin = 0;
@@ -644,11 +681,16 @@ static double reference_layer(ProbeMemory *m, uint32_t set, double *rms_out) {
             joined[t * HIDDEN + c] = sum * scale_value(m, set, 2, c) * floor * (UNIT / PEAK);
         }
     }
-    if (IOSurfaceLock(m->y.ref, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
-        fail(@"IOSurface read lock failed");
+    if (quantized) {
+        if (energy > 0) *rms_out = sqrt(error / energy);
+        free(joined);
+        free(rotated);
+        free(hidden);
+        if (IOSurfaceUnlock(m->y.ref, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
+            fail(@"IOSurface read unlock failed");
+        }
+        return energy;
     }
-    const uint16_t *actual = surface_ptr(m->y);
-    const uint32_t stride = m->y.stride / 2;
     uint64_t nonzero = 0;
     float minimum = INFINITY, maximum = -INFINITY;
     for (uint32_t i = 0; i < m->y.rows * stride; ++i) {
@@ -660,7 +702,6 @@ static double reference_layer(ProbeMemory *m, uint32_t set, double *rms_out) {
     printf("reference_debug actual00=%.9g channel_major_hscale0=%.9g old_hscale0=%.9g expected00=%.9g nonzero=%llu min=%.9g max=%.9g\n",
            fp16_to_f32(actual[0]), fp16_to_f32(actual[HIDDEN * stride]),
            fp16_to_f32(actual[HIDDEN]), joined[0], (unsigned long long)nonzero, minimum, maximum);
-    double error = 0, energy = 0;
     for (uint32_t t = 0; t < tokens; ++t) {
         const double hscale = fp16_to_f32(actual[HIDDEN * stride + t]);
         for (uint32_t c = 0; c < HIDDEN; ++c) {
@@ -765,6 +806,108 @@ static void evaluate_layer(ProbeMemory *m, uint32_t set, id client, id model, NS
         [objects addObject:surface_object(surfaces[found])];
     }
     evaluate_bound(client, model, procedure, objects, input_indices, m->y, output_index, evaluate_count);
+}
+
+static NSString *make_mil_down(ProbeMemory *m, ProbeSurface hd) {
+    NSMutableArray *parameters = [NSMutableArray array];
+    [parameters addObject:[NSString stringWithFormat:@"%@ hd", buffer_type(INTERMEDIATE, M_ROWS, hd.stride, NO)]];
+    for (uint32_t i = 0; i < DOWN_SEGMENTS; ++i) {
+        [parameters addObject:[NSString stringWithFormat:@"%@ wd%u", buffer_type(HIDDEN, down_widths[i], m->wd[0][i].stride, YES), i]];
+    }
+    [parameters addObject:[NSString stringWithFormat:@"%@ sd", buffer_type(HIDDEN, 1, m->sd[0].stride, NO)]];
+    [parameters addObject:[NSString stringWithFormat:@"%@ tx", buffer_type(1, M_ROWS, m->tx.stride, NO)]];
+    NSMutableString *body = [NSMutableString string];
+    append_tensor(body, "fp16", INTERMEDIATE, M_ROWS, "hd_t", @"tensor_buffer_to_tensor<ios17>(input = hd)");
+    append_tensor(body, "fp16", HIDDEN, 1, "sd_t", @"tensor_buffer_to_tensor<ios17>(input = sd)");
+    append_tensor(body, "fp16", 1, M_ROWS, "tx_t", @"tensor_buffer_to_tensor<ios17>(input = tx)");
+    uint32_t begin = 0;
+    for (uint32_t i = 0; i < DOWN_SEGMENTS; ++i) {
+        append_line(body, @"    tensor<int8, [1, 1, %u, %u]> wd%u_t = tensor_buffer_to_tensor<ios17>(input = wd%u)", HIDDEN, down_widths[i], i, i);
+        append_line(body, @"    tensor<fp16, [1, 1, %u, %u]> hd%u = slice_by_size(x = hd_t, begin = tensor<int32, [4]>([0, 0, %u, 0]), size = tensor<int32, [4]>([1, 1, %u, %u]))", down_widths[i], M_ROWS, i, begin, down_widths[i], M_ROWS);
+        append_line(body, @"    tensor<fp16, [1, 1, %u, %u]> wd%u_d = dequantize(input = wd%u_t, scale = fp16(0x1p-7))", HIDDEN, down_widths[i], i, i);
+        append_line(body, @"    tensor<fp16, [1, 1, %u, %u]> dm%u = matmul(transpose_x = bool(false), transpose_y = bool(false), x = wd%u_d, y = hd%u)", HIDDEN, M_ROWS, i, i, i);
+        if (i == 1) append_line(body, @"    tensor<fp16, [1, 1, %u, %u]> dsum1 = add(x = dm0, y = dm1)", HIDDEN, M_ROWS);
+        else if (i > 1) append_line(body, @"    tensor<fp16, [1, 1, %u, %u]> dsum%u = add(x = dsum%u, y = dm%u)", HIDDEN, M_ROWS, i, i - 1, i);
+        begin += down_widths[i];    }
+    append_line(body, @"    tensor<fp16, [1, 1, %u, %u]> ds = mul(x = dsum%u, y = sd_t)", HIDDEN, M_ROWS, DOWN_SEGMENTS - 1);
+    append_line(body, @"    tensor<fp16, [1, 1, %u, %u]> yt = concat(axis = int32(2), interleave = bool(false), values = (ds, tx_t))", HIDDEN + 1, M_ROWS);
+    const uint32_t out_stride = m->y.stride;
+    const uint64_t plane = (uint64_t)(HIDDEN + 1) * out_stride / 2;
+    append_line(body, @"    %@ y = tensor_to_tensor_buffer<ios17>(input = yt, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>([%llu, %llu, %u, 1]))",
+                buffer_type(HIDDEN + 1, M_ROWS, out_stride, NO), plane, plane, out_stride / 2);
+    return [NSString stringWithFormat:@"program(1.3)\n{\n  func down<ios18>(%@) {\n%@    } -> (y);\n}\n",
+            [parameters componentsJoinedByString:@", "], body];
+}
+
+static void run_down_probe(NSString *root) {
+    ProbeMemory memory = make_memory();
+    fill_memory(&memory);
+    ProbeSurface hd = make_surface(INTERMEDIATE, M_ROWS, NO);
+    uint16_t *values = surface_ptr(hd);
+    for (uint32_t c = 0; c < INTERMEDIATE; ++c)
+        for (uint32_t t = 0; t < M_ROWS; ++t)
+            values[(size_t)c * (hd.stride / 2) + t] = f32_to_fp16(code_at(4000, c * M_ROWS + t, 127) / UNIT);
+    NSString *mil = make_mil_down(&memory, hd);
+    NSString *model_dir = [root stringByAppendingPathComponent:@"down_model"];
+    NSError *error = nil;
+    if (![[NSFileManager defaultManager] createDirectoryAtPath:model_dir withIntermediateDirectories:YES attributes:nil error:&error] ||
+        ![mil writeToFile:[model_dir stringByAppendingPathComponent:@"model.mil"] atomically:YES encoding:NSUTF8StringEncoding error:&error] ||
+        ![[NSData data] writeToFile:[model_dir stringByAppendingPathComponent:@"weights.bin"] atomically:YES]) {
+        fail_api(@"write down model", error);
+    }
+    id model = [NSClassFromString(@"_ANEModel") modelAtURL:[NSURL fileURLWithPath:model_dir isDirectory:YES] key:@"dmlx-ane-down-v1"];
+    id client = [NSClassFromString(@"_ANEClient") sharedConnection];
+    [client purgeCompiledModel:model];
+    if (![client compileModel:model options:@{@"kANEFModelType": @"kANEFModelMIL", @"kANEFNetPlistFilenameKey": @"model.mil"}
+                          qos:QOS_CLASS_USER_INITIATED error:&error] ||
+        ![client loadModel:model options:@{} qos:QOS_CLASS_USER_INITIATED error:&error]) {
+        fail_api(@"compile or load down model", error);
+    }
+    NSDictionary *description = [model modelAttributes][@"ANEFModelDescription"];
+    NSArray *symbols = description[@"kANEFModelInputSymbolsArrayKey"];
+    NSDictionary *entry = description[@"ANEFModelProcedures"][0];
+    NSArray *indices = entry[@"ANEFModelInputSymbolIndexArray"];
+    NSMutableArray *objects = [NSMutableArray array];
+    for (NSNumber *index in indices) {
+        NSString *name = symbols[index.unsignedIntValue];
+        ProbeSurface surface;
+        if ([name isEqualToString:@"hd"]) surface = hd;
+        else if ([name isEqualToString:@"sd"]) surface = memory.sd[0];
+        else if ([name isEqualToString:@"tx"]) surface = memory.tx;
+        else surface = memory.wd[0][(uint32_t)(name.UTF8String[2] - '0')];
+        [objects addObject:surface_object(surface)];
+    }
+    uint64_t evaluations = 0;
+    evaluate_bound(client, model, entry[@"ANEFModelProcedureID"], objects, indices, memory.y,
+                   entry[@"ANEFModelOutputSymbolIndexArray"][0], &evaluations);
+    const uint16_t *actual = surface_ptr(memory.y);
+    const uint32_t stride = memory.y.stride / 2;
+    double error2 = 0, energy = 0;
+    for (uint32_t t = 0; t < 8; ++t) {
+        for (uint32_t c = 0; c < 512; ++c) {
+            double expected = 0;
+            uint32_t begin = 0;
+            for (uint32_t i = 0; i < DOWN_SEGMENTS; ++i) {
+                for (uint32_t j = 0; j < down_widths[i]; ++j) {
+                    const float input = fp16_to_f32(values[(size_t)(begin + j) * (hd.stride / 2) + t]);
+                    expected += weight_code(&memory, 0, 2, i, c, j) * input;
+                }
+                begin += down_widths[i];
+            }
+            expected *= scale_value(&memory, 0, 2, c);
+            const double got = fp16_to_f32(actual[c * stride + t]);
+            error2 += (got - expected) * (got - expected);
+            energy += expected * expected;
+            if (t == 0 && c == 0) printf("down_debug got=%.9g expected=%.9g\n", got, expected);
+        }
+    }
+    const double rms = sqrt(error2 / energy);
+    printf("down_debug rms=%.8f\n", rms);
+    if (!(rms < 0.10)) fail(@"down matmul mismatch");
+    if (![client unloadModel:model options:@{} qos:QOS_CLASS_USER_INITIATED error:&error]) fail_api(@"unload down model", error);
+    release_surface(hd);
+    release_memory(&memory);
+    printf("DOWN_OK evaluations=%llu\n", (unsigned long long)evaluations);
 }
 
 static void run_simple_probe(NSString *root) {
@@ -931,6 +1074,10 @@ int main(int argc, const char **argv) {
             run_simple_probe(root);
             return 0;
         }
+        if (argc == 2 && strcmp(argv[1], "--down") == 0) {
+            run_down_probe(root);
+            return 0;
+        }
         NSString *model_dir = [root stringByAppendingPathComponent:@"model"];
         NSError *error = nil;
         if (![files createDirectoryAtPath:model_dir withIntermediateDirectories:YES attributes:nil error:&error]) {
@@ -940,13 +1087,14 @@ int main(int argc, const char **argv) {
         const BOOL known = argc == 2 && strcmp(argv[1], "--known") == 0;
         const BOOL hidden = argc == 2 && strcmp(argv[1], "--hidden") == 0;
         const BOOL rotated = argc == 2 && strcmp(argv[1], "--rotated") == 0;
-        const BOOL front = hidden || rotated;
+        const BOOL quantized = argc == 2 && strcmp(argv[1], "--quantized") == 0;
+        const BOOL front = hidden || rotated || quantized;
         if (known) model_dir = @"/var/folders/w2/t790g90s0bn2rk3symm2ykj40000gn/C/splash-ane/468de59d95a62ab6";
         printf("stage=mil\n");
         NSString *mil = simple ? make_mil_simple() : make_mil_fixture();
         if (front) {
-            NSString *marker = rotated ? @"        tensor<fp16, [1, 1, 12800, 2048]> habs" : @"        tensor<fp16, [1, 12800, 1, 2048]> h4";
-            NSString *source = rotated ? @"hr" : @"h";
+            NSString *marker = quantized ? @"        tensor<fp16, [1, 1, 1, 2048]> hscale" : rotated ? @"        tensor<fp16, [1, 1, 12800, 2048]> habs" : @"        tensor<fp16, [1, 12800, 1, 2048]> h4";
+            NSString *source = quantized ? @"hd" : rotated ? @"hr" : @"h";
             NSRange end = [mil rangeOfString:marker];
             if (end.location == NSNotFound) fail(@"front probe cannot find output");
             const uint32_t out_stride = row_bytes(M_ROWS, NO);
@@ -979,7 +1127,6 @@ int main(int argc, const char **argv) {
         uint64_t evaluate_count = 0;
         double max_rms = 0, max_growth = 0, max_residual = 0;
         BOOL monotonic_growth = NO;
-        double previous_energy = 0;
         BOOL dynamic_changed = NO;
         for (uint32_t trial = 0; trial < 2; ++trial) {
             const uint64_t baseline = aned_rss_kib();
@@ -1033,24 +1180,28 @@ int main(int argc, const char **argv) {
             fill_memory(&memory);
             uint64_t peak = baseline;
             uint64_t last = baseline;
+            uint64_t previous_output = 0;
             for (uint32_t layer = 0; layer < 64; ++layer) {
+                fill_weight_set(&memory, layer & 1, layer);
                 const double eval_start = now_ms();
                 evaluate_layer(&memory, layer & 1, client, model, procedure, symbols, input_indices, output_index, &evaluate_count);
+                const uint64_t current_output = output_hash(&memory);
+                if (previous_output && current_output != previous_output) dynamic_changed = YES;
+                previous_output = current_output;
                 printf("trial=%u layer=%u eval_ms=%.3f\n", trial, layer, now_ms() - eval_start);
                 if ((argc == 2 && strcmp(argv[1], "--one") == 0 && layer == 0) || (front && layer == 0)) {
                     double rms = 1.0, energy = 0;
-                    if (rotated) rms = reference_rotated(&memory, layer & 1);
+                    if (quantized) energy = reference_layer(&memory, layer & 1, &rms, YES);
+                    else if (rotated) rms = reference_rotated(&memory, layer & 1);
                     else if (hidden) rms = reference_hidden(&memory, layer & 1);
-                    else energy = reference_layer(&memory, layer & 1, &rms);
+                    else energy = reference_layer(&memory, layer & 1, &rms, NO);
                     printf("trial=%u layer=%u rms=%.8f energy=%.8f\n", trial, layer, rms, energy);
                     return rms < 0.10 ? 0 : 2;
                 }
                 if (layer == 0 || layer == 31 || layer == 63) {
                     double rms = 1.0;
-                    const double energy = reference_layer(&memory, layer & 1, &rms);
+                    const double energy = reference_layer(&memory, layer & 1, &rms, NO);
                     if (rms > max_rms) max_rms = rms;
-                    if (previous_energy > 0 && fabs(energy - previous_energy) >= 1e-6) dynamic_changed = YES;
-                    previous_energy = energy;
                     printf("trial=%u layer=%u rms=%.8f energy=%.8f\n", trial, layer, rms, energy);
                 }
                 if (layer == 0 || layer == 16 || layer == 32 || layer == 48 || layer == 63) {
@@ -1081,8 +1232,9 @@ int main(int argc, const char **argv) {
         const BOOL go = compile_count == 2 && load_count == 2 && evaluate_count == 128 && unload_count == 2 &&
             dynamic_changed && !monotonic_growth && max_growth <= 2.0 && max_residual <= 0.25 && max_rms < 0.10;
         NSString *verdict = [NSString stringWithFormat:
-            @"{\n  \"compile_count\": %u,\n  \"load_count\": %u,\n  \"evaluate_count\": %llu,\n  \"unload_count\": %u,\n  \"max_aned_rss_growth_gib\": %.8f,\n  \"max_unload_residual_fraction\": %.8f,\n  \"max_rms_error\": %.8f,\n  \"decision\": \"%s\"\n}\n",
+            @"{\n  \"compile_count\": %u,\n  \"load_count\": %u,\n  \"evaluate_count\": %llu,\n  \"unload_count\": %u,\n  \"dynamic_changed\": %s,\n  \"monotonic_rss_growth\": %s,\n  \"max_aned_rss_growth_gib\": %.8f,\n  \"max_unload_residual_fraction\": %.8f,\n  \"max_rms_error\": %.8f,\n  \"decision\": \"%s\"\n}\n",
             compile_count, load_count, (unsigned long long)evaluate_count, unload_count,
+            dynamic_changed ? "true" : "false", monotonic_growth ? "true" : "false",
             max_growth, max_residual, max_rms, go ? "GO" : "NO_GO"];
         if (![verdict writeToFile:[root stringByAppendingPathComponent:@"verdict.json"] atomically:YES encoding:NSUTF8StringEncoding error:&error]) {
             fail_api(@"write verdict", error);

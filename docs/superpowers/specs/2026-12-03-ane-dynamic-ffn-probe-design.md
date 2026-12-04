@@ -1,7 +1,7 @@
 # 动态权重 ANE FFN 隔离微基准设计
 
 日期：2026-12-03
-状态：恢复调试；当前仍未通过数值与内存门槛，不接入 serving
+状态：数值与动态权重检查通过；内存回收仍不可判定，整体 NO_GO，不接入 serving
 
 ## 目标
 
@@ -69,7 +69,7 @@
 
 ## 恢复调试检查点（2026-12-04）
 
-上述“输出全零”不是有效的架构否决证据：后续最小探针证明私有 API、shared event、FP16 surface 和动态 INT8 matmul 均能正确执行，完整 FFN 的全零主要由 harness 自身的布局、reference 和合成数据幅度问题造成。当前结论仍是 NO_GO，但原因更新为修复后完整 FFN 尚有 15.14% RMS，且尚未重新执行最终两轮内存验收。
+上述“输出全零”不是有效的架构否决证据：后续最小探针证明私有 API、shared event、FP16 surface 和动态 INT8 matmul 均能正确执行，完整 FFN 的全零主要由 harness 自身的布局、reference 和合成数据幅度问题造成。该检查点在 scale=4 下完整 FFN 尚有 15.14% RMS；后续修复见下一节。
 
 已定位并修正的 harness 问题：
 
@@ -82,3 +82,18 @@
 原始日志保存在同一 artifacts 目录的 `layout_red.log`、`sum_probe.log`、`simple_probe_strides_fixed.log`、`hidden_512_scale_stride_fixed.log`、`rotated_scale_stride_fixed.log` 和 `full_scale_stride_fixed.log`。64×64 FP16 加法通过，单个动态 INT8 matmul 通过；rotation 抽样 RMS 为 **0.11739209**，完整 layer 0 为 **0.15143314**，所以数值门槛仍未通过。
 
 下一阶段只隔离 `hd` 与 down：使用旁路 program 检查中间量化，并用已验证的中间值核对 down matmul。最终重跑前还必须让 64 层使用可区分的动态权重、按实际 ANE 输出判定权重变化，并重新执行两轮 unload/RSS 验收。不得用当前 scale=4 或旁路数值结果宣称真实模型正确，不得接入 serving，不得恢复静态 `.mlmodelc` 串流。
+
+## 数值修复与正式两轮检查（2026-12-04）
+
+`--quantized` 旁路在 scale=4 下的 RMS 为 **0.15619024**，与完整 FFN 的 0.15143314 接近；独立 `--down` program 使用动态 FP16 `hd`、五段 INT8 down weights 和逐行 scale，512-channel 抽样 RMS 只有 **0.00051289**。因此 down matmul 与最终 scale 路径正确，误差主要来自 rotation/中间量化前的低幅度数值范围。
+
+基于 scale=4 时 Hadamard 乘积大量落在 FP16 次正常数附近的假设，只追加了一次 scale=8 实验，没有进行幅度或几何扫描。结果为 rotation **0.02685429**、`hd` **0.03329040**、完整 layer 0 **0.03302386**，确认低幅度是误差放大的主要因素。scale=8 仅是合成微基准输入，不代表真实模型 activation 或最终 serving 参数。
+
+正式 harness 已改为每层写入不同的 gate/up/down 权重，并逐层比较实际 ANE 输出 hash，不再用 CPU reference energy 判定动态变化。`full_scale8_dynamic64.log` 的两轮结果为：
+
+- compile=2、load=2、evaluate=128、unload=2；第 0、31、63 层均逐层使用新权重。
+- 两轮最大 RMS **0.03312644**，通过 10% 数值门槛；抽样层实际输出明显不同。
+- 最大 aned RSS 增长 **0.00071716 GiB**（约 0.73 MiB），没有观察到随层数持续膨胀。
+- unload 残余比例 **0.95744681**，仍触发 NO_GO；但它对应的是亚 MiB 绝对变化，当前证据不足以区分异步回收与 RSS 采样噪声，也不足以据此放宽门槛。
+
+下一步只补内存证据：记录 baseline/peak/before/after 的绝对值和 unload 后时间序列，增加不带 CPU reference 的重复 load/evaluate/unload 循环，并在 verdict 中显式记录动态输出与单调增长标志。内存门槛尚未通过，GPU staging、serving 接入和真实模型性能实验仍未获授权。
