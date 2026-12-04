@@ -96,6 +96,164 @@ pub const QuantLinear = struct {
     }
 };
 
+// ---------------------------------------------------------------------------
+// Fused Metal kernels for HyperConnection (called 81x per token!)
+// ---------------------------------------------------------------------------
+const hc_rmsnorm_src =
+    \\    const uint tid = thread_position_in_threadgroup.x;
+    \\    const uint grp = threadgroup_position_in_grid.y;
+    \\    const uint s = threadgroup_position_in_grid.z;
+    \\    const uint base = (s * 4 + grp) * 2048;
+    \\    const uint wbase = grp * 2048;
+    \\    float sum_sq = 0.0f;
+    \\    float vals[8];
+    \\    for (uint i = 0; i < 8; ++i) {
+    \\        uint idx = tid + i * 256;
+    \\        float v = float(h[base + idx]);
+    \\        vals[i] = v;
+    \\        sum_sq += v * v;
+    \\    }
+    \\    sum_sq = metal::simd_sum(sum_sq);
+    \\    threadgroup float shared[8];
+    \\    if ((tid & 31) == 0) shared[tid >> 5] = sum_sq;
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    if (tid < 32) {
+    \\        float v = (tid < 8) ? shared[tid] : 0.0f;
+    \\        v = metal::simd_sum(v);
+    \\        if (tid == 0) shared[0] = metal::rsqrt(v / 2048.0f + 1e-6f);
+    \\    }
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    float inv_rms = shared[0];
+    \\    for (uint i = 0; i < 8; ++i) {
+    \\        uint idx = tid + i * 256;
+    \\        bfloat16_t n = bfloat16_t(vals[i] * inv_rms);
+    \\        out[base + idx] = bfloat16_t(float(n) * float(w[wbase + idx]));
+    \\    }
+    \\
+;
+
+const hc_down_act_src =
+    \\    const uint col = thread_position_in_grid.x;
+    \\    const uint s = thread_position_in_grid.y;
+    \\    if (col < 260) {
+    \\        float x = float(down_all[s * 260 + col]);
+    \\        float xs = float(bfloat16_t(x * 0.25f));
+    \\        if (col < 256) {
+    \\            act_low[s * 256 + col] = bfloat16_t(xs / (1.0f + metal::exp(-xs)));
+    \\        } else {
+    \\            float sig = float(bfloat16_t(1.0f / (1.0f + metal::exp(-xs))));
+    \\            inj[s * 4 + (col - 256)] = bfloat16_t(sig * 2.0f);
+    \\        }
+    \\    }
+    \\
+;
+
+const hc_gate_mix_src =
+    \\    const uint d = thread_position_in_grid.x;
+    \\    const uint s = thread_position_in_grid.y;
+    \\    float acc = 0.0f;
+    \\    for (uint c = 0; c < 4; ++c) {
+    \\        uint idx = (s * 4 + c) * 2048 + d;
+    \\        bfloat16_t g = bfloat16_t(1.0f / (1.0f + metal::exp(-float(up_out[idx]))));
+    \\        acc += float(bfloat16_t(float(g) * float(normed[idx])));
+    \\    }
+    \\    mixed[s * 2048 + d] = bfloat16_t(acc * 0.25f);
+    \\
+;
+
+const hc_combine_src =
+    \\    const uint d = thread_position_in_grid.x;
+    \\    const uint s = thread_position_in_grid.y;
+    \\    float br = float(branch[s * 2048 + d]);
+    \\    for (uint c = 0; c < 4; ++c) {
+    \\        uint idx = (s * 4 + c) * 2048 + d;
+    \\        bfloat16_t sc = bfloat16_t(br * float(inj[s * 4 + c]));
+    \\        h_out[idx] = bfloat16_t(float(h[idx]) + float(sc));
+    \\    }
+    \\
+;
+
+const HcKernels = struct {
+    rmsnorm: c.c.mlx_fast_metal_kernel,
+    down_act: c.c.mlx_fast_metal_kernel,
+    gate_mix: c.c.mlx_fast_metal_kernel,
+    combine: c.c.mlx_fast_metal_kernel,
+};
+
+var hc_kernels: ?HcKernels = null;
+var hc_kernels_broken: bool = false;
+
+fn buildKernel(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, src: [*:0]const u8) !c.c.mlx_fast_metal_kernel {
+    const in_vec = c.c.mlx_vector_string_new();
+    defer _ = c.c.mlx_vector_string_free(in_vec);
+    for (ins) |nm| try c.check(c.c.mlx_vector_string_append_value(in_vec, nm));
+    const out_vec = c.c.mlx_vector_string_new();
+    defer _ = c.c.mlx_vector_string_free(out_vec);
+    for (outs) |nm| try c.check(c.c.mlx_vector_string_append_value(out_vec, nm));
+    return c.c.mlx_fast_metal_kernel_new(name, in_vec, out_vec, src, "", true, false);
+}
+
+fn getHcKernels() ?HcKernels {
+    if (hc_kernels_broken) return null;
+    if (hc_kernels) |k| return k;
+    const k1 = buildKernel("qwen4_hc_rmsnorm", &.{ "h", "w" }, &.{"out"}, hc_rmsnorm_src) catch {
+        hc_kernels_broken = true;
+        return null;
+    };
+    const k2 = buildKernel("qwen4_hc_down_act", &.{"down_all"}, &.{ "act_low", "inj" }, hc_down_act_src) catch {
+        hc_kernels_broken = true;
+        return null;
+    };
+    const k3 = buildKernel("qwen4_hc_gate_mix", &.{ "up_out", "normed" }, &.{"mixed"}, hc_gate_mix_src) catch {
+        hc_kernels_broken = true;
+        return null;
+    };
+    const k4 = buildKernel("qwen4_hc_combine", &.{ "h", "branch", "inj" }, &.{"h_out"}, hc_combine_src) catch {
+        hc_kernels_broken = true;
+        return null;
+    };
+    hc_kernels = .{ .rmsnorm = k1, .down_act = k2, .gate_mix = k3, .combine = k4 };
+    return hc_kernels.?;
+}
+
+fn applyMetal1(ctx: EagerContext, kernel: c.c.mlx_fast_metal_kernel, ins: []const Array, out_shape: []const i32, gx: i32, gy: i32, gz: i32, tx: i32, ty: i32, tz: i32) !Array {
+    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, gx, gy, gz));
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, tx, ty, tz));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, out_shape.ptr, out_shape.len, c.c.MLX_BFLOAT16));
+    const in_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(in_vec);
+    for (ins) |inp| try c.check(c.c.mlx_vector_array_append_value(in_vec, inp.inner));
+    var out_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(out_vec);
+    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_vec, kernel, in_vec, cfg, ctx.stream.inner));
+    var h0 = c.c.mlx_array_new();
+    try c.check(c.c.mlx_vector_array_get(&h0, out_vec, 0));
+    return Array.fromHandle(h0);
+}
+
+fn applyMetal2(ctx: EagerContext, kernel: c.c.mlx_fast_metal_kernel, ins: []const Array, sh0: []const i32, sh1: []const i32, gx: i32, gy: i32, gz: i32, tx: i32, ty: i32, tz: i32) ![2]Array {
+    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, gx, gy, gz));
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, tx, ty, tz));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, sh0.ptr, sh0.len, c.c.MLX_BFLOAT16));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, sh1.ptr, sh1.len, c.c.MLX_BFLOAT16));
+    const in_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(in_vec);
+    for (ins) |inp| try c.check(c.c.mlx_vector_array_append_value(in_vec, inp.inner));
+    var out_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(out_vec);
+    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_vec, kernel, in_vec, cfg, ctx.stream.inner));
+    var h0 = c.c.mlx_array_new();
+    try c.check(c.c.mlx_vector_array_get(&h0, out_vec, 0));
+    errdefer _ = c.c.mlx_array_free(h0);
+    var h1 = c.c.mlx_array_new();
+    try c.check(c.c.mlx_vector_array_get(&h1, out_vec, 1));
+    return .{ Array.fromHandle(h0), Array.fromHandle(h1) };
+}
+
 /// Grouped RMSNorm without weight, followed by elementwise multiply with `weight`
 /// (already 1+w folded in the Qwen4-35B-A3B-4bit checkpoint).
 /// `x`: `[B, S, num_groups * group_size]`, `weight`: `[num_groups * group_size]`.
@@ -155,6 +313,45 @@ pub const HyperConnection = struct {
         const sh = h.shape();
         const b = sh[0];
         const s = sh[1];
+
+        // Fast fused Metal path for Qwen4-35B-A3B bf16 (B=1, hc_count=4, H=2048, lowrank=256)
+        if (b == 1 and self.hc_count == 4 and self.hidden_size == 2048 and self.hc_lowrank == 256 and h.dtype() == .bfloat16) {
+            if (getHcKernels()) |ks| {
+                var normed = try applyMetal1(ctx, ks.rmsnorm, &.{ h, self.hc_norm }, &.{ 1, s, 8192 }, 256, 4, s, 256, 1, 1);
+                defer normed.deinit();
+
+                var down_all = try self.down.apply(ctx, normed);
+                defer down_all.deinit();
+
+                if (self.has_inject) {
+                    const pair = try applyMetal2(ctx, ks.down_act, &.{down_all}, &.{ 1, s, 256 }, &.{ 1, s, 4 }, 288, s, 1, 288, 1, 1);
+                    var act_low = pair[0];
+                    defer act_low.deinit();
+                    var inj = pair[1];
+                    errdefer inj.deinit();
+
+                    var up_out = try self.up.apply(ctx, act_low);
+                    defer up_out.deinit();
+
+                    const mixed = try applyMetal1(ctx, ks.gate_mix, &.{ up_out, normed }, &.{ 1, s, 2048 }, 2048, s, 1, 256, 1, 1);
+                    return .{ .mixed = mixed, .inject = inj };
+                } else {
+                    const inv_hc_val: f32 = 0.25;
+                    var inv_hc = try ops.scalarF32(ctx, inv_hc_val);
+                    defer inv_hc.deinit();
+                    var inv_hc_t = try ops.astype(ctx, inv_hc, down_all.dtype());
+                    defer inv_hc_t.deinit();
+                    var scaled_low = try ops.multiply(ctx, down_all, inv_hc_t);
+                    defer scaled_low.deinit();
+                    var act_low = try activations.silu(ctx, scaled_low);
+                    defer act_low.deinit();
+                    var up_out = try self.up.apply(ctx, act_low);
+                    defer up_out.deinit();
+                    const mixed = try applyMetal1(ctx, ks.gate_mix, &.{ up_out, normed }, &.{ 1, s, 2048 }, 2048, s, 1, 256, 1, 1);
+                    return .{ .mixed = mixed, .inject = null };
+                }
+            }
+        }
 
         var normed = try groupedRmsNorm(ctx, h, self.hc_norm, self.hc_count, self.hidden_size, self.rms_norm_eps);
         defer normed.deinit();
@@ -233,6 +430,12 @@ pub const HyperConnection = struct {
         const sh = h.shape();
         const b = sh[0];
         const s = sh[1];
+
+        if (b == 1 and self.hc_count == 4 and self.hidden_size == 2048 and h.dtype() == .bfloat16) {
+            if (getHcKernels()) |ks| {
+                return applyMetal1(ctx, ks.combine, &.{ h, branch, inject }, &.{ 1, s, 8192 }, 2048, s, 1, 256, 1, 1);
+            }
+        }
 
         var br_exp = try ops.reshape(ctx, branch, &[_]i32{ b, s, 1, self.hidden_size });
         defer br_exp.deinit();
