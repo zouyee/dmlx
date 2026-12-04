@@ -34,6 +34,7 @@ const qwen38_mrope = @import("qwen38_mrope.zig");
 const verify_qmm = @import("verify_qmm.zig");
 const qwen38_native = @import("../metal_infer/qwen38_verify.zig");
 const ane_ffn_mod = @import("../metal_infer/ane_ffn.zig");
+const ane_split_mod = @import("../metal_infer/ane_split.zig");
 const closure_mod = @import("mlx").closure;
 const compile_mod = @import("mlx").compile;
 
@@ -1533,6 +1534,9 @@ pub const Qwen38ServingModel = struct {
     ane_ffn: ?*ane_ffn_mod.AneFfnEngine = null,
     ane_gdn_qkv: ?*ane_ffn_mod.AneProjEngine = null,
     ane_out: ?*ane_ffn_mod.AneProjEngine = null,
+    ane_split: ?*ane_split_mod.AneSplit = null,
+    /// Owned contiguous down-projection columns [0, 512) per layer (the GPU part of the split).
+    ane_split_down: ?[]glm53_attn.QuantLinear = null,
 
     /// Propagate the MRoPE delta to every full-attention layer (their rope
     /// offset is cache.len() + rope_extra). GDN layers carry no rope.
@@ -1787,6 +1791,7 @@ pub const Qwen38ServingModel = struct {
             owned_f32.deinit(self.allocator);
         }
         self.initAneFfn();
+        self.initAneSplit();
     }
 
     fn initAneFfn(self: *Qwen38ServingModel) void {
@@ -1904,6 +1909,397 @@ pub const Qwen38ServingModel = struct {
                 }
             }
         }
+    }
+
+    fn initAneSplit(self: *Qwen38ServingModel) void {
+        if (@import("builtin").is_test) return;
+        if (std.c.getenv("DMLX_ANE_SPLIT") == null) return;
+        const cfg = self.cfg;
+        if (self.layers.len != 64 or cfg.hidden_size != ane_split_mod.hidden or cfg.intermediate_size != ane_split_mod.intermediate) {
+            std.log.warn("qwen38: ANE split needs hidden 5120 / intermediate 17408 / 64 layers; disabled", .{});
+            return;
+        }
+        var gate: [64]qwen38_native.Qwen38Q4View = undefined;
+        var up: [64]qwen38_native.Qwen38Q4View = undefined;
+        var down: [64]qwen38_native.Qwen38Q4View = undefined;
+        const downs = self.allocator.alloc(glm53_attn.QuantLinear, 64) catch return;
+        var made: usize = 0;
+        for (self.layers, 0..) |*lp, i| {
+            for ([_]*const glm53_attn.QuantLinear{ &lp.mlp_gate, &lp.mlp_up, &lp.mlp_down }) |ql| {
+                if (ql.cfg.bits != 4 or ql.cfg.group_size != 64 or ql.cfg.mode != .affine) {
+                    std.log.warn("qwen38: ANE split needs MLX affine 4-bit gs=64 weights; disabled", .{});
+                    self.freeAneSplitDowns(downs, made);
+                    return;
+                }
+            }
+            gate[i] = qwen38_native.q4View(lp.mlp_gate.w, lp.mlp_gate.scales, lp.mlp_gate.biases, 5120, 17408) catch {
+                self.freeAneSplitDowns(downs, made);
+                return;
+            };
+            up[i] = qwen38_native.q4View(lp.mlp_up.w, lp.mlp_up.scales, lp.mlp_up.biases, 5120, 17408) catch {
+                self.freeAneSplitDowns(downs, made);
+                return;
+            };
+            down[i] = qwen38_native.q4View(lp.mlp_down.w, lp.mlp_down.scales, lp.mlp_down.biases, 17408, 5120) catch {
+                self.freeAneSplitDowns(downs, made);
+                return;
+            };
+            downs[i] = self.aneSplitDownColumns(lp) catch {
+                self.freeAneSplitDowns(downs, made);
+                return;
+            };
+            made += 1;
+        }
+        const mil = @embedFile("../metal_infer/ane_split_ffn.mil");
+        const eng = ane_split_mod.ane_split_create(&gate, &up, &down, 64, mil.ptr, mil.len) orelse {
+            std.log.warn("qwen38: ANE split engine unavailable; prefill stays on the GPU", .{});
+            self.freeAneSplitDowns(downs, 64);
+            return;
+        };
+        self.ane_split = eng;
+        self.ane_split_down = downs;
+        const rms = self.aneSplitSelfCheck() catch |err| blk: {
+            std.log.warn("qwen38: ANE split self-check failed: {}", .{err});
+            break :blk std.math.inf(f64);
+        };
+        if (!(rms <= 0.10)) {
+            std.log.warn("qwen38: ANE split self-check rel RMS {d:.4} > 0.10; disabled", .{rms});
+            self.deinitAneSplit();
+            return;
+        }
+        std.log.info("qwen38: ANE two-step FFN prefill ready (ANE {d} / GPU {d} channels, self-check rel RMS {d:.4})", .{ ane_split_mod.intermediate - ane_split_mod.gpu_channels, ane_split_mod.gpu_channels, rms });
+    }
+
+    /// Frees the first `made` entries and the 64-entry slice.
+    fn freeAneSplitDowns(self: *Qwen38ServingModel, downs: []glm53_attn.QuantLinear, made: usize) void {
+        for (downs[0..made]) |d| {
+            d.w.deinit();
+            d.scales.deinit();
+            d.biases.deinit();
+        }
+        self.allocator.free(downs);
+    }
+
+    fn deinitAneSplit(self: *Qwen38ServingModel) void {
+        if (self.ane_split) |s| ane_split_mod.ane_split_destroy(s);
+        self.ane_split = null;
+        if (self.ane_split_down) |d| self.freeAneSplitDowns(d, 64);
+        self.ane_split_down = null;
+    }
+
+    /// Contiguous down-projection columns [0, gpu_channels) of a layer.
+    fn aneSplitDownColumns(self: *Qwen38ServingModel, lp: *const LayerPersistent) !glm53_attn.QuantLinear {
+        const ctx = self.ctx;
+        const n = ane_split_mod.gpu_channels;
+        var parts: [3]Array = undefined;
+        for ([_]Array{ lp.mlp_down.w, lp.mlp_down.scales, lp.mlp_down.biases }, [_]i32{ 8, 64, 64 }, 0..) |a, div, i| {
+            const v = try ops.slice(ctx, a, &[_]i32{ 0, 0 }, &[_]i32{ a.shape()[0], @divExact(n, div) }, &[_]i32{ 1, 1 });
+            defer v.deinit();
+            parts[i] = try shape_mod.contiguous(ctx, v);
+            try parts[i].eval();
+        }
+        return .{ .w = parts[0], .scales = parts[1], .biases = parts[2], .cfg = lp.mlp_down.cfg };
+    }
+
+    /// GPU part of the split FFN: intermediate channels [0, gpu_channels).
+    fn aneSplitGpuFfn(self: *Qwen38ServingModel, layer: usize, x: Array) !Array {
+        const ctx = self.ctx;
+        const lp = &self.layers[layer];
+        const n = ane_split_mod.gpu_channels;
+        var qls: [2]glm53_attn.QuantLinear = undefined;
+        var owned: [6]Array = undefined;
+        for ([_]*const glm53_attn.QuantLinear{ &lp.mlp_gate, &lp.mlp_up }, 0..) |ql, i| {
+            const w = try ops.slice(ctx, ql.w, &[_]i32{ 0, 0 }, &[_]i32{ n, ql.w.shape()[1] }, &[_]i32{ 1, 1 });
+            const sc = try ops.slice(ctx, ql.scales, &[_]i32{ 0, 0 }, &[_]i32{ n, ql.scales.shape()[1] }, &[_]i32{ 1, 1 });
+            const bi = try ops.slice(ctx, ql.biases, &[_]i32{ 0, 0 }, &[_]i32{ n, ql.biases.shape()[1] }, &[_]i32{ 1, 1 });
+            owned[i * 3] = w;
+            owned[i * 3 + 1] = sc;
+            owned[i * 3 + 2] = bi;
+            qls[i] = .{ .w = w, .scales = sc, .biases = bi, .cfg = ql.cfg };
+        }
+        defer for (owned) |a| a.deinit();
+        const gate = try qls[0].apply(ctx, x);
+        defer gate.deinit();
+        const upv = try qls[1].apply(ctx, x);
+        defer upv.deinit();
+        const act = try activations.silu(ctx, gate);
+        defer act.deinit();
+        const mid = try ops.multiply(ctx, act, upv);
+        defer mid.deinit();
+        return self.ane_split_down.?[layer].apply(ctx, mid);
+    }
+
+    /// ANE part of `half` after `ane_split_wait`: y * hscale * tx as bf16 [1, rows, hidden].
+    fn aneSplitAneOut(self: *Qwen38ServingModel, half: c_int, rows: i32) !Array {
+        const ctx = self.ctx;
+        const s = self.ane_split.?;
+        const full = ane_split_mod.rows;
+        var bytes: usize = 0;
+        const y_ptr = ane_split_mod.ane_split_output(s, half, &bytes);
+        const y = Array.fromHandle(c.c.mlx_array_new_data(y_ptr, &[_]i32{ ane_split_mod.hidden + 1, full }, 2, c.c.MLX_FLOAT16));
+        defer y.deinit();
+        const tx_ptr = ane_split_mod.ane_split_tx(s, half, &bytes);
+        const tx = Array.fromHandle(c.c.mlx_array_new_data(tx_ptr, &[_]i32{full}, 1, c.c.MLX_FLOAT16));
+        defer tx.deinit();
+        const yv = try ops.slice(ctx, y, &[_]i32{ 0, 0 }, &[_]i32{ ane_split_mod.hidden, rows }, &[_]i32{ 1, 1 });
+        defer yv.deinit();
+        const hs = try ops.slice(ctx, y, &[_]i32{ ane_split_mod.hidden, 0 }, &[_]i32{ ane_split_mod.hidden + 1, rows }, &[_]i32{ 1, 1 });
+        defer hs.deinit();
+        const txv = try ops.slice(ctx, tx, &[_]i32{0}, &[_]i32{rows}, &[_]i32{1});
+        defer txv.deinit();
+        const txr = try ops.reshape(ctx, txv, &[_]i32{ 1, rows });
+        defer txr.deinit();
+        const scale = try ops.multiply(ctx, hs, txr);
+        defer scale.deinit();
+        const scale32 = try ops.astype(ctx, scale, .float32);
+        defer scale32.deinit();
+        const y32 = try ops.astype(ctx, yv, .float32);
+        defer y32.deinit();
+        const scaled = try ops.multiply(ctx, y32, scale32);
+        defer scaled.deinit();
+        const t = try ops.transpose(ctx, scaled);
+        defer t.deinit();
+        const b = try ops.astype(ctx, t, .bfloat16);
+        defer b.deinit();
+        return ops.reshape(ctx, b, &[_]i32{ 1, rows, ane_split_mod.hidden });
+    }
+
+    /// Pack `x` ([1, rows, hidden] bf16) for `half` and start the ANE on `layer`'s weight set.
+    fn aneSplitSubmit(self: *Qwen38ServingModel, half: c_int, layer: usize, x: Array) !void {
+        const xc = try shape_mod.contiguous(self.ctx, x);
+        defer xc.deinit();
+        try xc.eval();
+        const ptr = c.c.mlx_array_data_uint8(xc.inner) orelse return error.AneSplitInput;
+        const rows: c_int = @intCast(x.shape()[1]);
+        if (ane_split_mod.ane_split_submit(self.ane_split.?, half, @intCast(layer & 1), ptr, c.c.mlx_array_nbytes(xc.inner), rows) != 0)
+            return error.AneSplitSubmit;
+    }
+
+    fn aneSplitWait(self: *Qwen38ServingModel, half: c_int) !void {
+        const rc = ane_split_mod.ane_split_wait(self.ane_split.?, half);
+        if (rc != 0) {
+            std.log.warn("qwen38: ANE split wait failed rc={d}", .{rc});
+            return error.AneSplitWait;
+        }
+    }
+
+    /// Relative RMS of the split FFN vs the full GPU FFN on layer 0.
+    fn aneSplitSelfCheck(self: *Qwen38ServingModel) !f64 {
+        const ctx = self.ctx;
+        const rows = ane_split_mod.rows;
+        const raw = try @import("mlx").random.normal(ctx, &[_]i32{ 1, rows, ane_split_mod.hidden }, .float32, 0.0, 1.0, null);
+        defer raw.deinit();
+        const xn = try rmsNormOnly(ctx, raw, self.layers[0].ln2_f32, self.cfg.rms_norm_eps);
+        defer xn.deinit();
+        try xn.eval();
+        if (ane_split_mod.ane_split_prepare(self.ane_split.?, 0, 0) != 0) return error.AneSplitPrepare;
+        try self.aneSplitSubmit(0, 0, xn);
+        const gpu = try self.aneSplitGpuFfn(0, xn);
+        defer gpu.deinit();
+        const want = try mlpForwardPersistent(ctx, &self.layers[0], xn);
+        defer want.deinit();
+        try self.aneSplitWait(0);
+        const a = try self.aneSplitAneOut(0, rows);
+        defer a.deinit();
+        const got = try ops.add(ctx, gpu, a);
+        defer got.deinit();
+        const g32 = try ops.astype(ctx, got, .float32);
+        defer g32.deinit();
+        const w32 = try ops.astype(ctx, want, .float32);
+        defer w32.deinit();
+        const d = try ops.subtract(ctx, g32, w32);
+        defer d.deinit();
+        const d2 = try ops.multiply(ctx, d, d);
+        defer d2.deinit();
+        const w2 = try ops.multiply(ctx, w32, w32);
+        defer w2.deinit();
+        const num = try reduce_mod.sum(ctx, d2, false);
+        defer num.deinit();
+        const den = try reduce_mod.sum(ctx, w2, false);
+        defer den.deinit();
+        try num.eval();
+        try den.eval();
+        const n = try num.item(f32);
+        const dn = try den.item(f32);
+        if (!std.math.isFinite(n) or !(dn > 0)) return error.AneSplitNonFinite;
+        return @sqrt(@as(f64, n) / @as(f64, dn));
+    }
+
+    const AneHalf = struct {
+        h: Array,
+        normed1: ?Array = null,
+        normed2: ?Array = null,
+
+        fn deinit(self: *AneHalf) void {
+            self.h.deinit();
+            if (self.normed1) |a| a.deinit();
+            if (self.normed2) |a| a.deinit();
+        }
+    };
+
+    /// Attention/GDN block of `layer` on one half: leaves `normed2` and the post-mixer residual.
+    fn aneSplitMixer(self: *Qwen38ServingModel, layer: usize, half: *AneHalf) !void {
+        const ctx = self.ctx;
+        const lp = &self.layers[layer];
+        const normed1 = half.normed1 orelse try rmsNormOnly(ctx, half.h, lp.ln1_f32, self.cfg.rms_norm_eps);
+        half.normed1 = null;
+        defer normed1.deinit();
+        const mixed = switch (lp.module) {
+            .gdn => |*g| try g.prefill(self.allocator, normed1, &self.caches[layer].gdn, false),
+            .attn => |*a| try a.forward(normed1, &self.caches[layer].attn, null),
+        };
+        defer mixed.deinit();
+        const r1 = try addRmsNorm(ctx, half.h, mixed, lp.ln2_f32, self.cfg.rms_norm_eps);
+        half.h.deinit();
+        half.h = r1.h;
+        half.normed2 = r1.normed;
+    }
+
+    /// FFN join of `layer` on one half after its ANE work finished.
+    fn aneSplitJoin(self: *Qwen38ServingModel, layer: usize, half_id: c_int, half: *AneHalf, tap: ?*HiddenTap) !void {
+        const ctx = self.ctx;
+        const x = half.normed2.?;
+        half.normed2 = null;
+        defer x.deinit();
+        const gpu = try self.aneSplitGpuFfn(layer, x);
+        defer gpu.deinit();
+        try self.aneSplitWait(half_id);
+        const a = try self.aneSplitAneOut(half_id, x.shape()[1]);
+        defer a.deinit();
+        const ffn_out = try ops.add(ctx, gpu, a);
+        defer ffn_out.deinit();
+        if (layer + 1 < self.layers.len) {
+            const r2 = try addRmsNorm(ctx, half.h, ffn_out, self.layers[layer + 1].ln1_f32, self.cfg.rms_norm_eps);
+            half.h.deinit();
+            half.h = r2.h;
+            half.normed1 = r2.normed;
+        } else {
+            const next = try ops.add(ctx, half.h, ffn_out);
+            half.h.deinit();
+            half.h = next;
+        }
+        if (tap) |t| try t.maybeCapture(ctx, layer, half.h);
+    }
+
+    /// One prefill chunk of 1024-2048 rows, continuing the caches: two halves
+    /// interleaved per layer so the ANE runs one half's FFN while the GPU runs
+    /// the other half's mixer. Returns the pre-final-norm hidden [1, n, hidden].
+    fn aneSplitChunk(self: *Qwen38ServingModel, emb: Array, tap: ?*HiddenTap) !Array {
+        const ctx = self.ctx;
+        const n: i32 = emb.shape()[1];
+        const na: i32 = @divTrunc(n + 1, 2);
+        const hidden: i32 = ane_split_mod.hidden;
+        var a = AneHalf{ .h = try ops.slice(ctx, emb, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, na, hidden }, &[_]i32{ 1, 1, 1 }) };
+        defer a.deinit();
+        var b = AneHalf{ .h = try ops.slice(ctx, emb, &[_]i32{ 0, na, 0 }, &[_]i32{ 1, n, hidden }, &[_]i32{ 1, 1, 1 }) };
+        defer b.deinit();
+        const eng = self.ane_split.?;
+        const layers = self.layers.len;
+        if (ane_split_mod.ane_split_prepare(eng, 0, 0) != 0) return error.AneSplitPrepare;
+        try self.aneSplitMixer(0, &a);
+        try self.aneSplitSubmit(0, 0, a.normed2.?);
+        for (0..layers) |l| {
+            try self.aneSplitMixer(l, &b);
+            try self.aneSplitSubmit(1, l, b.normed2.?);
+            if (l + 1 < layers and ane_split_mod.ane_split_prepare(eng, @intCast(l + 1), @intCast((l + 1) & 1)) != 0)
+                return error.AneSplitPrepare;
+            try self.aneSplitJoin(l, 0, &a, tap);
+            if (l + 1 < layers) {
+                try self.aneSplitMixer(l + 1, &a);
+                try self.aneSplitSubmit(0, l + 1, a.normed2.?);
+            }
+            try self.aneSplitJoin(l, 1, &b, tap);
+        }
+        return shape_mod.concatenateAxis(ctx, &[_]Array{ a.h, b.h }, 1);
+    }
+
+    /// Whole-prompt prefill with the ANE split: 2048-row chunks; chunks of
+    /// at least 1024 rows use the two-step split, shorter ones the GPU path.
+    fn forwardAneSplitPrefill(
+        self: *Qwen38ServingModel,
+        ids: []const u32,
+        capture: HiddenCapture,
+        last_logits_only: bool,
+        tap: ?*HiddenTap,
+    ) anyerror!ForwardCoreOut {
+        const ctx = self.ctx;
+        const cfg = self.cfg;
+        const hidden: i32 = @intCast(cfg.hidden_size);
+        try self.reset();
+        self.native_caches_synced = false;
+        if (self.embed_table_bf16 == null) {
+            self.embed_table_bf16 = try buildResidentEmbedTable(ctx, self.ws, hidden);
+        }
+        var hidden_all: ?Array = null;
+        errdefer if (hidden_all) |ha| ha.deinit();
+        var last_h: ?Array = null;
+        defer if (last_h) |lh| lh.deinit();
+        var tail_logits: ?Array = null;
+        errdefer if (tail_logits) |tl| tl.deinit();
+        var pos: usize = 0;
+        while (pos < ids.len) {
+            const end = @min(pos + 2048, ids.len);
+            const part = ids[pos..end];
+            if (part.len < ane_split_mod.rows) {
+                // Short tail: the GPU path continues the same caches.
+                const res = try self.forwardTokensCoreCont(part, capture, last_logits_only, true, null, tap);
+                if (tail_logits) |tl| tl.deinit();
+                tail_logits = res.logits;
+                if (res.hidden) |rh| {
+                    if (hidden_all) |ha| {
+                        defer ha.deinit();
+                        defer rh.deinit();
+                        hidden_all = try shape_mod.concatenateAxis(ctx, &[_]Array{ ha, rh }, 1);
+                    } else hidden_all = rh;
+                }
+                if (last_h) |lh| lh.deinit();
+                last_h = null;
+                pos = end;
+                continue;
+            }
+            const ids_i32 = try self.allocator.alloc(i32, part.len);
+            defer self.allocator.free(ids_i32);
+            for (part, 0..) |t, i| ids_i32[i] = @intCast(t);
+            const id_arr = try Array.fromData(self.allocator, i32, ids_i32, &[_]i32{@intCast(part.len)});
+            defer id_arr.deinit();
+            const rows = try shape_mod.takeAxis(ctx, self.embed_table_bf16.?, id_arr, 0);
+            defer rows.deinit();
+            const emb = try ops.reshape(ctx, rows, &[_]i32{ 1, @intCast(part.len), hidden });
+            defer emb.deinit();
+            const h = try self.aneSplitChunk(emb, tap);
+            try h.eval();
+            if (capture == .all) {
+                if (hidden_all) |ha| {
+                    defer ha.deinit();
+                    hidden_all = try shape_mod.concatenateAxis(ctx, &[_]Array{ ha, h }, 1);
+                } else hidden_all = try ops.copy(ctx, h);
+            }
+            if (last_h) |lh| lh.deinit();
+            last_h = h;
+            if (tail_logits) |tl| tl.deinit();
+            tail_logits = null;
+            pos = end;
+        }
+        const logits = if (last_h) |h| blk: {
+            const L: i32 = h.shape()[1];
+            const last = try ops.slice(ctx, h, &[_]i32{ 0, L - 1, 0 }, &[_]i32{ 1, L, hidden }, &[_]i32{ 1, 1, 1 });
+            defer last.deinit();
+            const h32 = try ops.astype(ctx, last, .float32);
+            defer h32.deinit();
+            const nf = try fast_mod.rmsNorm(ctx, h32, self.final_norm_f32.?, cfg.rms_norm_eps);
+            defer nf.deinit();
+            const nb = try ops.astype(ctx, nf, .bfloat16);
+            defer nb.deinit();
+            break :blk try self.lm_head.?.apply(ctx, nb);
+        } else tail_logits.?;
+        tail_logits = null;
+        try self.asyncEvalCacheStates();
+        try logits.eval();
+        if (prefixSnapMax() > 0) {
+            self.storeSnapshot(ids, logits, if (capture == .all) hidden_all else null) catch |err|
+                std.log.warn("[qwen38] prefix snapshot store failed: {}", .{err});
+        }
+        return .{ .logits = logits, .hidden = if (capture == .all) hidden_all else null };
     }
 
     fn mlpForwardAneSplit(
@@ -2226,6 +2622,7 @@ pub const Qwen38ServingModel = struct {
     }
 
     pub fn deinit(self: *Qwen38ServingModel) void {
+        self.deinitAneSplit();
         if (self.ane_out) |ao| {
             ane_ffn_mod.ane_proj_destroy(ao);
             self.ane_out = null;
@@ -3625,6 +4022,16 @@ pub const Qwen38ServingModel = struct {
         // The vision entry point runs its own allow-list; the plain entry
         // points keep rejecting every vision-range token.
         if (vision == null) try rejectVisionTokens(ids);
+        if (ids.len >= ane_split_mod.rows and !continuation and vision == null and capture == .all and
+            last_logits_only and self.ane_split != null and
+            (self.suppress_snapshot_restore or self.peekPrefixSnapshotLen(ids) == 0))
+        {
+            if (self.forwardAneSplitPrefill(ids, capture, last_logits_only, tap)) |out| return out else |err| {
+                std.log.warn("qwen38: ANE split prefill failed ({}); GPU from now on", .{err});
+                self.deinitAneSplit();
+                if (tap) |t| t.deinit();
+            }
+        }
         if (ids.len > 1 and !continuation) {
             const chunk = prefillChunkSize();
             // Opt-in chunked long prefill (see prefillChunkSize — perf-neutral,
