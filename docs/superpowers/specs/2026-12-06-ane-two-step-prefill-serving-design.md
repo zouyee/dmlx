@@ -96,3 +96,18 @@ ABBA（`scripts/ab_ctx2k.sh`，每个样本重启 server，A = GPU-only，B = `D
 - 2k/8k TTFT 都满足 ≤0.6× 门槛；Splash 为 7339 / 27121 ms，仍慢 11% / 21%。
 - ANE 关闭时 `.auto/checks.sh` 通过（peak RSS 16.84 GB），默认路径不变。
 - 8k sampled decode −8.5%：每轮耗时相同（verify 90.4 vs 91.5 ms），差在接受率 39.3% → 34.9%。prefill 数值变化使采样文本不同；只有一个 prompt、一个 seed，尚不能区分是文本差异还是 drafter 条件变差。ctx2k greedy 的 decode 不变。
+
+### 接受率与分段计时（2026-12-06）
+
+`scripts/ane_split_acceptance.py`：4 个约 8k token 的不同源码 prompt，每个 greedy 1 次 + sampled 2 个 seed，A（GPU）与 B（ANE）各一个 server（`artifacts/ane_split_serving_20261206/acceptance/`）。
+
+- 12 个请求的总接受率 A 0.4218，B 0.4243，没有系统性下降。逐请求有升有降（greedy：0.438/0.499/0.429/0.395 对 0.401/0.532/0.488/0.395）。上一轮 8k sampled −8.5% 是单个文本的差异。
+- 同一 prompt 的 sampled 请求命中 prefix snapshot。A 臂这些请求的 accept 阶段每轮 50–70 ms、draft 约 20 ms，decode 只有 17–26 tok/s；B 臂没有这个现象。这是 GPU 路径在 snapshot 命中后 sampled 的一个独立问题，与 ANE 无关，另行排查。
+
+`DMLX_ANE_SPLIT_PROF=1`，2k prompt（2178 token）：
+
+- 2048 行 chunk 共 6557 ms，即每层约 102 ms（估算 86 ms）。其中等待 ANE 只有 85 ms，ANE 输出拷贝 28 ms，建图约 70 ms；几乎全部时间是 GPU 一侧执行。
+- GPU-only 每层（2170 行）约 250 ms（`DMLX_LAYER_PROF`：GDN 12049 ms/48，attention 3972 ms/16）。
+- 总 TTFT 8966 ms = chunk 6557 + 130 行 GPU 尾块 + 约 1.3 s 层外开销（lm_head、DFlash2 ring 等，两条路径相同）。
+
+结论：ANE 已被 GPU 一侧完全掩盖，CPU 同步与拷贝不是主要开销。剩余差距在 GPU 一侧每层比估算多约 16 ms（权重重量化与 MLX 争 GPU、激活 contiguous 与 join 的额外算子、每半块一次 eval 造成的流水线空泡），以及尾块与层外开销。

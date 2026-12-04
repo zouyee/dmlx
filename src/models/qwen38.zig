@@ -2031,6 +2031,8 @@ pub const Qwen38ServingModel = struct {
 
     /// ANE part of `half` after `ane_split_wait`: y * hscale * tx as bf16 [1, rows, hidden].
     fn aneSplitAneOut(self: *Qwen38ServingModel, half: c_int, rows: i32) !Array {
+        const t0 = AneProf.now();
+        defer AneProf.add(&AneProf.out_ns, t0);
         const ctx = self.ctx;
         const s = self.ane_split.?;
         const full = ane_split_mod.rows;
@@ -2066,6 +2068,8 @@ pub const Qwen38ServingModel = struct {
 
     /// Pack `x` ([1, rows, hidden] bf16) for `half` and start the ANE on `layer`'s weight set.
     fn aneSplitSubmit(self: *Qwen38ServingModel, half: c_int, layer: usize, x: Array) !void {
+        const t0 = AneProf.now();
+        defer AneProf.add(&AneProf.submit_ns, t0);
         const xc = try shape_mod.contiguous(self.ctx, x);
         defer xc.deinit();
         try xc.eval();
@@ -2076,6 +2080,8 @@ pub const Qwen38ServingModel = struct {
     }
 
     fn aneSplitWait(self: *Qwen38ServingModel, half: c_int) !void {
+        const t0 = AneProf.now();
+        defer AneProf.add(&AneProf.wait_ns, t0);
         const rc = ane_split_mod.ane_split_wait(self.ane_split.?, half);
         if (rc != 0) {
             std.log.warn("qwen38: ANE split wait failed rc={d}", .{rc});
@@ -2125,6 +2131,40 @@ pub const Qwen38ServingModel = struct {
         return @sqrt(@as(f64, n) / @as(f64, dn));
     }
 
+    /// DMLX_ANE_SPLIT_PROF=1: wall time of the two-step phases, printed per chunk.
+    const AneProf = struct {
+        var on: ?bool = null;
+        var submit_ns: u64 = 0; // contiguous + eval of normed2 (includes the queued mixer) + pack/submit
+        var wait_ns: u64 = 0;
+        var out_ns: u64 = 0; // ANE output copy into MLX
+        var mixer_ns: u64 = 0; // graph building only
+        var join_ns: u64 = 0; // GPU FFN part + join graph building
+        fn enabled() bool {
+            if (on == null) on = std.c.getenv("DMLX_ANE_SPLIT_PROF") != null;
+            return on.?;
+        }
+        fn now() u64 {
+            return std.c.mach_absolute_time() * 125 / 3;
+        }
+        fn add(acc: *u64, t0: u64) void {
+            if (enabled()) acc.* += now() - t0;
+        }
+        fn report(rows: i32, total_ns: u64) void {
+            if (!enabled()) return;
+            const ms = struct {
+                fn f(v: u64) f64 {
+                    return @as(f64, @floatFromInt(v)) / 1e6;
+                }
+            }.f;
+            std.log.info("[ANE_SPLIT_PROF] rows={d} total={d:.1} submit/eval={d:.1} wait={d:.1} out_copy={d:.1} mixer_build={d:.1} join_build={d:.1} ms", .{ rows, ms(total_ns), ms(submit_ns), ms(wait_ns), ms(out_ns), ms(mixer_ns), ms(join_ns) });
+            submit_ns = 0;
+            wait_ns = 0;
+            out_ns = 0;
+            mixer_ns = 0;
+            join_ns = 0;
+        }
+    };
+
     const AneHalf = struct {
         h: Array,
         normed1: ?Array = null,
@@ -2139,6 +2179,8 @@ pub const Qwen38ServingModel = struct {
 
     /// Attention/GDN block of `layer` on one half: leaves `normed2` and the post-mixer residual.
     fn aneSplitMixer(self: *Qwen38ServingModel, layer: usize, half: *AneHalf) !void {
+        const t0 = AneProf.now();
+        defer AneProf.add(&AneProf.mixer_ns, t0);
         const ctx = self.ctx;
         const lp = &self.layers[layer];
         const normed1 = half.normed1 orelse try rmsNormOnly(ctx, half.h, lp.ln1_f32, self.cfg.rms_norm_eps);
@@ -2161,8 +2203,10 @@ pub const Qwen38ServingModel = struct {
         const x = half.normed2.?;
         half.normed2 = null;
         defer x.deinit();
+        const tj = AneProf.now();
         const gpu = try self.aneSplitGpuFfn(layer, x);
         defer gpu.deinit();
+        AneProf.add(&AneProf.join_ns, tj);
         try self.aneSplitWait(half_id);
         const a = try self.aneSplitAneOut(half_id, x.shape()[1]);
         defer a.deinit();
@@ -2266,8 +2310,10 @@ pub const Qwen38ServingModel = struct {
             defer rows.deinit();
             const emb = try ops.reshape(ctx, rows, &[_]i32{ 1, @intCast(part.len), hidden });
             defer emb.deinit();
+            const tc = AneProf.now();
             const h = try self.aneSplitChunk(emb, tap);
             try h.eval();
+            AneProf.report(@intCast(part.len), AneProf.now() - tc);
             if (capture == .all) {
                 if (hidden_all) |ha| {
                     defer ha.deinit();
