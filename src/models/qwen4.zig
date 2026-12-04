@@ -301,11 +301,14 @@ pub const Qwen4LinearAttn = struct {
                 var s_arr = try Array.fromData(allocator, i32, &[_]i32{s}, &[_]i32{1});
                 defer s_arr.deinit();
 
-                var prev_conv = if (state.conv_state) |cs|
-                    try ops.copy(ctx, cs)
-                else
-                    try Array.zeros(allocator, &[_]i32{ 1, 3, self.qkv_dim }, dt);
-                defer prev_conv.deinit();
+                var prev_conv_owned: ?Array = null;
+                defer if (prev_conv_owned) |*pc| pc.deinit();
+                const prev_conv = if (state.conv_state) |cs|
+                    cs
+                else blk: {
+                    prev_conv_owned = try Array.zeros(allocator, &[_]i32{ 1, 3, self.qkv_dim }, dt);
+                    break :blk prev_conv_owned.?;
+                };
 
                 // 1. Fused conv1d + silu + new_conv_state (reads in_all[0..8192])
                 var qkv_silu: Array = undefined;
@@ -398,15 +401,17 @@ pub const Qwen4LinearAttn = struct {
                 defer g.deinit();
                 defer beta.deinit();
 
-                // 4. Fused wide simdgroup-per-row delta-rule scan
-                var ssm = if (state.ssm_state) |ss|
-                    try ops.copy(ctx, ss)
-                else
-                    try Array.zeros(allocator, &[_]i32{ 1, self.hv, self.dv, self.dk }, .float32);
-                errdefer ssm.deinit();
+                // 4. Fused wide simdgroup-per-row delta-rule scan (zero-copy state input!)
+                var ssm_owned: ?Array = null;
+                defer if (ssm_owned) |*so| so.deinit();
+                const ssm = if (state.ssm_state) |ss|
+                    ss
+                else blk: {
+                    ssm_owned = try Array.zeros(allocator, &[_]i32{ 1, self.hv, self.dv, self.dk }, .float32);
+                    break :blk ssm_owned.?;
+                };
 
                 const wide = (try runQwen4GdnWide(allocator, ctx, q_norm, k_norm, v_f32, g, beta, ssm, s)) orelse return error.MlxError;
-                ssm.deinit();
                 if (state.ssm_state) |*old| old.deinit();
                 state.ssm_state = wide.s_out;
                 var y_f32 = wide.y;
@@ -2077,9 +2082,9 @@ pub const Qwen4ServingModel = struct {
                 try hk.onTensor(hk.ctx_ptr, tag, h);
             }
 
-            // Stream work to GPU asynchronously every 10 layers so GPU starts
-            // executing early while CPU builds remaining layers!
-            if (hook == null and (li == 9 or li == 19 or li == 29)) {
+            // Stream work to GPU asynchronously every 8 layers (starting at layer 3)
+            // so GPU starts executing early while CPU builds remaining layers!
+            if (hook == null and (li == 3 or li == 11 or li == 19 or li == 27 or li == 35)) {
                 const vec = c.c.mlx_vector_array_new();
                 defer _ = c.c.mlx_vector_array_free(vec);
                 try c.check(c.c.mlx_vector_array_append_value(vec, h.inner));
