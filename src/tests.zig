@@ -83,6 +83,7 @@ pub const glm53_tests = @import("models/glm53.zig");
 pub const qwen38_loader_tests = @import("models/qwen38_loader.zig");
 pub const qwen38_mrope_tests = @import("models/qwen38_mrope.zig");
 pub const qwen38_gdn_tests = @import("models/qwen38_gdn.zig");
+pub const ane_requant_tests = @import("metal_infer/ane_requant.zig");
 pub const qwen38_attn_tests = @import("models/qwen38_attn.zig");
 pub const qwen38_mtp_tests = @import("models/qwen38_mtp.zig");
 pub const qwen38_dflash2_tests = @import("models/qwen38_dflash2.zig");
@@ -200,4 +201,5 @@ test {
     _ = engine_loop_tests;
     _ = stop_matcher_tests;
     _ = accept_gpu_tests;
+    _ = ane_requant_tests;
 }

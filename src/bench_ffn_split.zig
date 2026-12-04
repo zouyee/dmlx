@@ -8,6 +8,7 @@ const quantize_mod = @import("mlx").quantize;
 const activations = @import("mlx").activations;
 const Array = @import("mlx").array.Array;
 const EagerContext = ops.EagerContext;
+const ane_requant = @import("metal_infer/ane_requant.zig");
 
 const hidden: i32 = 5120;
 
@@ -48,6 +49,36 @@ pub fn main(init: std.process.Init) !void {
     const ctx = EagerContext.initWithStream(allocator, .{ .inner = c.c.mlx_default_gpu_stream_new() });
     // `loop CHANNELS ITERS`: print every iteration, to measure overlap with ANE.
     const args = try init.minimal.args.toSlice(allocator);
+    // `fused CHANNELS`: the fused requant kernel on gate/up rows and rotated down columns.
+    if (args.len == 3 and std.mem.eql(u8, args[1], "fused")) {
+        const n = try std.fmt.parseInt(i32, args[2], 10);
+        const g = try quantized(ctx, 17408, hidden);
+        const u = try quantized(ctx, 17408, hidden);
+        const d = try quantized(ctx, hidden, 17408);
+        const off = 17408 - n;
+        var samples: [40]f64 = undefined;
+        for (0..45) |i| {
+            const g_rows = try ops.slice(ctx, g.data, &[_]i32{ off, 0 }, &[_]i32{ 17408, g.data.shape()[1] }, &[_]i32{ 1, 1 });
+            const g_s = try ops.slice(ctx, g.scales, &[_]i32{ off, 0 }, &[_]i32{ 17408, g.scales.shape()[1] }, &[_]i32{ 1, 1 });
+            const g_b = try ops.slice(ctx, g.biases, &[_]i32{ off, 0 }, &[_]i32{ 17408, g.biases.shape()[1] }, &[_]i32{ 1, 1 });
+            const u_rows = try ops.slice(ctx, u.data, &[_]i32{ off, 0 }, &[_]i32{ 17408, u.data.shape()[1] }, &[_]i32{ 1, 1 });
+            const u_s = try ops.slice(ctx, u.scales, &[_]i32{ off, 0 }, &[_]i32{ 17408, u.scales.shape()[1] }, &[_]i32{ 1, 1 });
+            const u_b = try ops.slice(ctx, u.biases, &[_]i32{ off, 0 }, &[_]i32{ 17408, u.biases.shape()[1] }, &[_]i32{ 1, 1 });
+            for ([_]Array{ g_rows, g_s, g_b, u_rows, u_s, u_b }) |a| try a.eval();
+            const t = std.c.mach_absolute_time();
+            const rg = try ane_requant.requant(ctx, g_rows, g_s, g_b, 0, hidden, false);
+            const ru = try ane_requant.requant(ctx, u_rows, u_s, u_b, 0, hidden, false);
+            const rd = try ane_requant.requant(ctx, d.data, d.scales, d.biases, off, n, true);
+            for ([_]Array{ rg.q, rg.s, ru.q, ru.s, rd.q, rd.s }) |a| try a.eval();
+            const ms = elapsedMs(t);
+            for ([_]ane_requant.Requant{ rg, ru, rd }) |r| r.deinit();
+            for ([_]Array{ g_rows, g_s, g_b, u_rows, u_s, u_b }) |a| a.deinit();
+            if (i >= 5) samples[i - 5] = ms;
+        }
+        std.mem.sort(f64, &samples, {}, std.sort.asc(f64));
+        std.debug.print("FUSED_REQUANT channels={d} median_ms={d:.3} p10={d:.3} p90={d:.3}\n", .{ n, samples[20], samples[4], samples[36] });
+        return;
+    }
     // `requant CHANNELS`: per-layer cost of 4-bit -> per-row int8 for gate/up/down,
     // with down rotated by a 512-block Hadamard (matmul form, an upper bound).
     if (args.len == 3 and std.mem.eql(u8, args[1], "requant")) {

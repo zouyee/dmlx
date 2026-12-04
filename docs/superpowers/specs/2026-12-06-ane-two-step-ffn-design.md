@@ -81,3 +81,12 @@ GO 条件：估算 ≤ GPU-only 每层（约 245 ms）的 0.6×，且 RMS ≤10%
 - Splash 用专门的 Metal kernel（`ane_ffn_weights_gguf`）在 GPU 上提前一层生成。按带宽估算（读约 130 MB、写约 260 MB）应在 2–4 ms。
 
 结论：两步方案成立的前提是一个融合的重量化 kernel（4-bit 反量化 + 快速 Hadamard + 逐行 int8 一次完成）。下一步先实现并计时这个 kernel，门槛为每层 ≤8 ms，数值与 MLX 参考逐元素一致（int8 差值 ≤1）。
+
+### 融合重量化 kernel（`src/metal_infer/ane_requant.zig`）
+
+一个 threadgroup（256 线程）处理一行：4-bit 反量化、可选的 512 块 FWHT 加符号与 1/√512、整行最大值归约、逐行 int8 量化一次完成，值保存在寄存器中，权重只读一遍。输出 `q` int8 与 `s` fp16，满足 `w ≈ q × s / 128`。只支持 MLX affine 4-bit，group size 64，列数与列偏移为 512 的倍数。
+
+- 数值：两个单元测试与 CPU 参考比较（gate 8×5120；down 带旋转、列偏移 512、宽 1024），int8 差值 ≤1，scale 相对误差 ≤0.2%，通过。
+- 计时（`bench-ffn-split fused 16896`，gate/up 各 16896 行 + down 16896 列旋转）：中位数 4.69 ms（p10 4.66，p90 4.75）。第一版两遍读权重为 11.10 ms。
+
+门槛 ≤8 ms，GO。每层两步估算更新为 GPU 一侧约 81 + 4.7 ≈ 86 ms，为 GPU-only 约 245 ms 的 0.35×。
