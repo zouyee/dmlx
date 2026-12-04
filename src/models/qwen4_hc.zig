@@ -310,6 +310,11 @@ pub fn groupedRmsNorm(
     const sh = x.shape();
     const b = sh[0];
     const s = sh[1];
+    if (b == 1 and num_groups == 4 and group_size == 2048 and x.dtype() == .bfloat16) {
+        if (getHcKernels()) |ks| {
+            return applyMetal1(ctx, ks.rmsnorm, &.{ x, weight }, &.{ 1, s, 8192 }, 256, 4, s, 256, 1, 1);
+        }
+    }
     const width = num_groups * group_size;
 
     var x_g = try ops.reshape(ctx, x, &[_]i32{ b, s, num_groups, group_size });

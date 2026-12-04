@@ -373,35 +373,7 @@ pub const Qwen4LinearAttn = struct {
                 defer k_norm.deinit();
                 defer v_f32.deinit();
 
-                // 3. Fused gates (g + beta directly from in_all[12288..12352])
-                var g: Array = undefined;
-                var beta: Array = undefined;
-                {
-                    const cfg = c.c.mlx_fast_metal_kernel_config_new();
-                    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
-                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 32, s, 1));
-                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
-                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 32 }, 3, c.c.MLX_FLOAT32));
-                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 32 }, 3, c.c.MLX_FLOAT32));
-                    const in_v = c.c.mlx_vector_array_new();
-                    defer _ = c.c.mlx_vector_array_free(in_v);
-                    for ([_]Array{ in_all, self.neg_exp_a_log, self.dt_bias }) |inp|
-                        try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
-                    var out_v = c.c.mlx_vector_array_new();
-                    defer _ = c.c.mlx_vector_array_free(out_v);
-                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, ft.gates, in_v, cfg, ctx.stream.inner));
-                    var h0 = c.c.mlx_array_new();
-                    try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
-                    errdefer _ = c.c.mlx_array_free(h0);
-                    var h1 = c.c.mlx_array_new();
-                    try c.check(c.c.mlx_vector_array_get(&h1, out_v, 1));
-                    g = Array.fromHandle(h0);
-                    beta = Array.fromHandle(h1);
-                }
-                defer g.deinit();
-                defer beta.deinit();
-
-                // 4. Fused wide simdgroup-per-row delta-rule scan (zero-copy state input!)
+                // 3. Fused wide simdgroup-per-row delta-rule scan with inline gates (zero-copy state!)
                 var ssm_owned: ?Array = null;
                 defer if (ssm_owned) |*so| so.deinit();
                 const ssm = if (state.ssm_state) |ss|
@@ -411,7 +383,7 @@ pub const Qwen4LinearAttn = struct {
                     break :blk ssm_owned.?;
                 };
 
-                const wide = (try runQwen4GdnWide(allocator, ctx, q_norm, k_norm, v_f32, g, beta, ssm, s)) orelse return error.MlxError;
+                const wide = (try runQwen4GdnWide(allocator, ctx, q_norm, k_norm, v_f32, in_all, self.neg_exp_a_log, self.dt_bias, ssm, s)) orelse return error.MlxError;
                 if (state.ssm_state) |*old| old.deinit();
                 state.ssm_state = wide.s_out;
                 var y_f32 = wide.y;
@@ -609,14 +581,19 @@ const qwen4_gdn_wide_src =
     \\    const uint h = thread_position_in_grid.z;
     \\    const uint hk = h >> 1;
     \\    const uint S = (uint)s_len[0];
+    \\    const float nea = neg_exp_a[h];
+    \\    const float dtb = dt_bias[h];
     \\    const device metal::float4* srow_in = (const device metal::float4*)(s_in + (h * 128 + dv) * 128);
     \\    device metal::float4* srow_out = (device metal::float4*)(s_out + (h * 128 + dv) * 128);
     \\    metal::float4 s = srow_in[lane];
     \\    for (uint t = 0; t < S; ++t) {
     \\        const device metal::float4* k4 = (const device metal::float4*)(k + (t * 16 + hk) * 128);
     \\        const device metal::float4* q4 = (const device metal::float4*)(q + (t * 16 + hk) * 128);
-    \\        const float gh = g[t * 32 + h];
-    \\        const float bh = beta[t * 32 + h];
+    \\        bfloat16_t b_sig = bfloat16_t(1.0f / (1.0f + metal::exp(-float(in_all[t * 12352 + 12320 + h]))));
+    \\        const float bh = float(b_sig);
+    \\        float ap = float(in_all[t * 12352 + 12288 + h]) + dtb;
+    \\        float sp = (ap > 20.0f) ? ap : metal::log(1.0f + metal::exp(ap));
+    \\        const float gh = metal::exp(nea * sp);
     \\        s *= gh;
     \\        const metal::float4 kv4 = k4[lane];
     \\        const float kv = metal::simd_sum(metal::dot(s, kv4));
@@ -639,7 +616,7 @@ fn getQwen4GdnWideKernel(allocator: std.mem.Allocator) ?c.c.mlx_fast_metal_kerne
     if (qwen4_gdn_wide_kernel) |k| return k;
     const in_vec = c.c.mlx_vector_string_new();
     defer _ = c.c.mlx_vector_string_free(in_vec);
-    const in_names = [_][*:0]const u8{ "q", "k", "v", "g", "beta", "s_in", "s_len" };
+    const in_names = [_][*:0]const u8{ "q", "k", "v", "in_all", "neg_exp_a", "dt_bias", "s_in", "s_len" };
     for (in_names) |nm| {
         c.check(c.c.mlx_vector_string_append_value(in_vec, nm)) catch {
             qwen4_gdn_wide_broken = true;
@@ -677,8 +654,9 @@ fn runQwen4GdnWide(
     q: Array,
     k: Array,
     v: Array,
-    g: Array,
-    beta: Array,
+    in_all: Array,
+    neg_exp_a: Array,
+    dt_bias: Array,
     s_in: Array,
     s_len: i32,
 ) !?GdnWideOut {
@@ -701,7 +679,7 @@ fn runQwen4GdnWide(
 
     const input_vec = c.c.mlx_vector_array_new();
     defer _ = c.c.mlx_vector_array_free(input_vec);
-    for ([_]Array{ q, k, v, g, beta, s_in, s_arr }) |inp| {
+    for ([_]Array{ q, k, v, in_all, neg_exp_a, dt_bias, s_in, s_arr }) |inp| {
         try c.check(c.c.mlx_vector_array_append_value(input_vec, inp.inner));
     }
     var output_vec = c.c.mlx_vector_array_new();
@@ -2082,9 +2060,9 @@ pub const Qwen4ServingModel = struct {
                 try hk.onTensor(hk.ctx_ptr, tag, h);
             }
 
-            // Stream work to GPU asynchronously every 8 layers (starting at layer 3)
-            // so GPU starts executing early while CPU builds remaining layers!
-            if (hook == null and (li == 3 or li == 11 or li == 19 or li == 27 or li == 35)) {
+            // Stream work to GPU asynchronously every 4 layers (starting at layer 1)
+            // so GPU starts executing immediately while CPU builds remaining layers!
+            if (hook == null and (li & 3) == 1) {
                 const vec = c.c.mlx_vector_array_new();
                 defer _ = c.c.mlx_vector_array_free(vec);
                 try c.check(c.c.mlx_vector_array_append_value(vec, h.inner));
