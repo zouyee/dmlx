@@ -184,22 +184,63 @@ const Qwen4VTableAdapter = struct {
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
         const m = self.dflash2 orelse return error.DFlash2NotEnabled;
-        self.model.reset();
         self.df2_ctx.?.reset();
         self.df2_block_len = 0;
         self.df2_block_idx = 0;
 
+        var suffix = ids;
+        if (self.prefix_snap) |*snap| {
+            if (snap.tokens.len > 0 and ids.len > snap.tokens.len and
+                std.mem.eql(u32, ids[0..snap.tokens.len], snap.tokens))
+            {
+                try self.model.restoreState(snap);
+                self.start_pos = snap.tokens.len;
+                suffix = ids[snap.tokens.len..];
+                std.log.info("[qwen4] mtp prefix cache HIT ({d}/{d} tokens), prefilling {d} suffix tokens", .{
+                    snap.tokens.len,
+                    ids.len,
+                    suffix.len,
+                });
+            } else {
+                self.model.reset();
+                self.start_pos = 0;
+            }
+        } else {
+            self.model.reset();
+            self.start_pos = 0;
+        }
+
         const tap_ids = m.cfg.target_layer_ids[0..m.cfg.target_layer_count];
-        var out = try self.model.forwardTokensTapped(ids, true, tap_ids);
-        defer out.tap_hidden.deinit();
-        errdefer out.logits.deinit();
+        var out_logits: Array = undefined;
+        if (ids.len >= 128 and suffix.len > 4) {
+            const split = suffix.len - 4;
+            var pre = try self.model.forwardTokensTapped(suffix[0..split], true, tap_ids);
+            pre.logits.deinit();
+            defer pre.tap_hidden.deinit();
+            try self.df2_ctx.?.observe(pre.tap_hidden);
+            self.start_pos += split;
+            if (self.model.snapshotState(ids[0 .. ids.len - 4])) |new_snap| {
+                if (self.prefix_snap) |*old| old.deinit();
+                self.prefix_snap = new_snap;
+            } else |_| {}
+            var tail_out = try self.model.forwardTokensTapped(suffix[split..], true, tap_ids);
+            defer tail_out.tap_hidden.deinit();
+            errdefer tail_out.logits.deinit();
+            try self.df2_ctx.?.observe(tail_out.tap_hidden);
+            self.start_pos += suffix.len - split;
+            out_logits = tail_out.logits;
+        } else {
+            var out = try self.model.forwardTokensTapped(suffix, true, tap_ids);
+            defer out.tap_hidden.deinit();
+            errdefer out.logits.deinit();
+            try self.df2_ctx.?.observe(out.tap_hidden);
+            self.start_pos += suffix.len;
+            out_logits = out.logits;
+        }
 
-        try self.df2_ctx.?.observe(out.tap_hidden);
-        self.start_pos = ids.len;
-
-        const vocab: i32 = out.logits.shape()[2];
-        var flat_bf16 = try ops.reshape(self.model.ctx, out.logits, &[_]i32{vocab});
-        out.logits.deinit();
+        const vocab: i32 = out_logits.shape()[2];
+        var flat_bf16 = try ops.reshape(self.model.ctx, out_logits, &[_]i32{vocab});
+        out_logits.deinit();
         defer flat_bf16.deinit();
         const flat_logits = try ops.astype(self.model.ctx, flat_bf16, .float32);
         const dummy_h = try Array.zeros(self.allocator, &[_]i32{ 1, 1 }, .bfloat16);
@@ -228,6 +269,8 @@ const Qwen4VTableAdapter = struct {
         defer hidden_full.deinit();
         var draft_hidden = try ops.slice(ctx, hidden_full, &[_]i32{ 0, 1, 0 }, &[_]i32{ 1, 1 + P, H }, &[_]i32{ 1, 1, 1 });
         defer draft_hidden.deinit();
+        verify_qmm.arm();
+        defer verify_qmm.disarm();
         var logits = try self.model.lm_head.apply(ctx, draft_hidden);
         defer logits.deinit();
         var tokens_gpu = try qwen38_dflash2.selectGreedyGpu(ctx, m, draft_hidden, logits, anchor_gpu);

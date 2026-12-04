@@ -1768,18 +1768,30 @@ pub const Qwen4ServingModel = struct {
         self.rope_delta = snap.rope_delta;
     }
 
-    /// Runs `ids` with DFlash2 hidden taps (returns logits + `[1, S, K*H]` tap tensor).
+    /// Runs `ids` with DFlash2 hidden taps (returns logits + `[1, <=512, K*H]` tap tensor).
+    /// Chunks long prompts (`> 512` tokens) to bound peak memory on 48 GB Macs,
+    /// capturing taps only on the final chunk (since DFlash2 ring buffer is 256 tokens).
     pub fn forwardTokensTapped(
         self: *Qwen4ServingModel,
         ids: []const u32,
         last_only: bool,
         tap_ids: []const usize,
     ) !struct { logits: Array, tap_hidden: Array } {
+        const chunk_size: usize = 512;
+        var pos: usize = 0;
+        if (last_only and ids.len > chunk_size) {
+            while (pos + chunk_size < ids.len) : (pos += chunk_size) {
+                var dummy = try self.forwardChunk(ids[pos .. pos + chunk_size], true, null, false);
+                dummy.deinit();
+                try self.evalStates();
+            }
+        }
+        const tail = ids[pos..];
         var tap = HiddenTap.init(tap_ids);
         defer tap.deinit();
-        var h0 = try self.embedLookup(ids);
+        var h0 = try self.embedLookup(tail);
         defer h0.deinit();
-        var logits = try self.forwardFromEmbed(h0, ids, last_only, null, true, null, null, &tap, null);
+        var logits = try self.forwardFromEmbed(h0, tail, last_only, null, true, null, null, &tap, null);
         errdefer logits.deinit();
         const th = try tap.finish(self.ctx);
         return .{ .logits = logits, .tap_hidden = th };
@@ -2026,7 +2038,7 @@ pub const Qwen4ServingModel = struct {
         last_only: bool,
         hook: ?OracleHook,
     ) !Array {
-        const chunk_size: usize = 256;
+        const chunk_size: usize = 512;
         if (last_only and hook == null and ids.len > chunk_size) {
             var pos: usize = 0;
             while (pos + chunk_size < ids.len) : (pos += chunk_size) {
