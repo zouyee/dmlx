@@ -81,3 +81,18 @@ GDN 状态与 attention KV 按 A 再 B 的顺序在同一个 cache 上推进，�
 
 - 相对 RMS **0.68%**，无非有限值，GO。join 公式 `y × hscale × tx` 得到确认；不需要激活旋转。
 - 创建 2.9 s（含编译）；串行的 prepare + submit + wait 约 46 ms（重量化约 4.7 ms + 打包 + ANE 约 36 ms）。
+
+### 第 2 步：接入 prefill（2026-12-06，提交 `1e7bc60`）
+
+`DMLX_ANE_SPLIT=1` 时，`forwardTokensCoreCont` 在 capture `.all`（DFlash2 路径）、无 vision、无可恢复 snapshot 时走 `forwardAneSplitPrefill`：2048 行 chunk，≥1024 行的 chunk 两半按层交替（B 的 mixer 与 A 的 ANE 并行，A 下一层的 mixer 与 B 的 ANE 并行），短尾 chunk 走 GPU。启动自检 rel RMS 0.0066。失败时本次 prefill 改走 GPU，并在进程内停用。
+
+ABBA（`scripts/ab_ctx2k.sh`，每个样本重启 server，A = GPU-only，B = `DMLX_ANE_SPLIT=1`；`artifacts/ane_split_serving_20261206/`）：
+
+| 场景 | A TTFT | B TTFT | 比值 | A decode | B decode |
+|---|---:|---:|---:|---:|---:|
+| ctx2k greedy（4+4） | 16780 ms | **8175 ms** | 0.49× | 49.97 | 49.67 |
+| ctx8k sampled（2+2） | 68384 ms | **32912 ms** | 0.48× | 36.79 | 33.66 |
+
+- 2k/8k TTFT 都满足 ≤0.6× 门槛；Splash 为 7339 / 27121 ms，仍慢 11% / 21%。
+- ANE 关闭时 `.auto/checks.sh` 通过（peak RSS 16.84 GB），默认路径不变。
+- 8k sampled decode −8.5%：每轮耗时相同（verify 90.4 vs 91.5 ms），差在接受率 39.3% → 34.9%。prefill 数值变化使采样文本不同；只有一个 prompt、一个 seed，尚不能区分是文本差异还是 drafter 条件变差。ctx2k greedy 的 decode 不变。
