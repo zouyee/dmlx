@@ -712,6 +712,7 @@ pub fn build(b: *std.Build) void {
     });
     bench_ffn_split.root_module.addImport("mlx", mlx_z_module);
     const run_bench_ffn_split = b.addRunArtifact(bench_ffn_split);
+    if (b.args) |args| run_bench_ffn_split.addArgs(args);
     const run_bench_ffn_split_step = b.step("run-bench-ffn-split", "GPU FFN time for the ANE split estimate");
     run_bench_ffn_split_step.dependOn(&run_bench_ffn_split.step);
 

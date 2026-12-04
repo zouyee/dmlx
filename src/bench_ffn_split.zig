@@ -42,10 +42,28 @@ fn ffnOnce(ctx: EagerContext, x: Array, g: quantize_mod.QuantizedWeight, u: quan
     return elapsedMs(t);
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     const allocator = std.heap.c_allocator;
     c.initErrorHandler();
     const ctx = EagerContext.initWithStream(allocator, .{ .inner = c.c.mlx_default_gpu_stream_new() });
+    // `loop CHANNELS ITERS`: print every iteration, to measure overlap with ANE.
+    const args = try init.minimal.args.toSlice(allocator);
+    if (args.len == 4 and std.mem.eql(u8, args[1], "loop")) {
+        const n = try std.fmt.parseInt(i32, args[2], 10);
+        const iters = try std.fmt.parseInt(usize, args[3], 10);
+        const g = try quantized(ctx, n, hidden);
+        const u = try quantized(ctx, n, hidden);
+        const d = try quantized(ctx, hidden, n);
+        const x = try random.normal(ctx, &[_]i32{ 2048, hidden }, .bfloat16, 0.0, 0.5, null);
+        try x.eval();
+        for (0..iters) |i| {
+            const ms = try ffnOnce(ctx, x, g, u, d);
+            var ts: std.c.timespec = undefined;
+            _ = std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts);
+            std.debug.print("GPU_LOOP i={d} t={d}.{d:0>3} ms={d:.3}\n", .{ i, ts.sec, @as(u64, @intCast(@divTrunc(ts.nsec, 1_000_000))), ms });
+        }
+        return;
+    }
     const widths = [_]i32{ 17408, 8704, 6656, 4608, 4352 };
     const rows_list = [_]i32{ 1024, 2048 };
     for (widths) |n| {

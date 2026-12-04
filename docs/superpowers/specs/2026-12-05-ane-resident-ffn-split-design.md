@@ -76,3 +76,12 @@
 拆分估算（rows=2048）：max(49.0, 45.3) + join ≈ 50 ms，即 GPU-only 的 0.29×，低于 0.6× 门槛，GO。估算未计入 ANE 与 GPU 同时运行时的带宽竞争，由任务 5 实测。
 
 按 2k prompt 换算：FFN 约 181 ms/层 × 64 层 ≈ 11.6 s，占 16.3 s prefill 的约 71%。拆分后预计 2k TTFT 约 8.1 s，仍高于 Splash 的 7.3 s。
+
+## 结果（2026-12-06，任务 5 第 1 步：两进程并发）
+
+ANE 常驻循环（12800 channel，rows=2048）与 GPU 循环（4608 channel FFN，rows=2048）同时运行，按时间戳对齐：
+
+- GPU：与 ANE 评估重叠的轮次中位数 50.38 ms（n=104），不重叠轮次 48.94 ms（n=784）。
+- ANE：GPU 忙时中位数 50.44 ms（n=100），单独运行 49.0 ms。
+
+带宽竞争约 +3%。每层拆分约 max(50.4, 50.4) + join ≈ 52 ms，为 GPU-only 170.6 ms 的 0.30×，仍低于 0.6× 门槛。尚未测：同进程 MTLSharedEvent 交接开销、join 后整体 RMS、真实 Qwen 权重下的误差。

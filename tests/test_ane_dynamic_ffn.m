@@ -1,3 +1,4 @@
+#include <sys/time.h>
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
@@ -1165,7 +1166,7 @@ int main(int argc, const char **argv) {
                     const double t0 = now_ms();
                     evaluate_layer(&memory, i & 1, client, model, entry[@"ANEFModelProcedureID"], symbols,
                                    entry[@"ANEFModelInputSymbolIndexArray"], entry[@"ANEFModelOutputSymbolIndexArray"][0], &evaluate_count);
-                    if (i >= 5) printf("resident eval_ms=%.3f\n", now_ms() - t0);
+                    if (i >= 5) { struct timeval tv; gettimeofday(&tv, NULL); printf("resident t=%ld.%03d eval_ms=%.3f\n", (long)tv.tv_sec, (int)(tv.tv_usec / 1000), now_ms() - t0); }
                 }
                 const uint64_t out = output_hash(&memory);
                 if (previous_output && out != previous_output) dynamic_changed = YES;
