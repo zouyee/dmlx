@@ -105,7 +105,7 @@ dmlx 和参考实现的累加顺序不同，长文本的 greedy 不一定能做�
 1. 在 `src/tests.zig` 里 `pub const X_tests = @import(...)`。
 2. 在同一文件的 `test {}` 块里写 `_ = X_tests;`。
 
-server 子模块也一样：`src/server.zig` 的 `test {}` 块之前漏了 `streaming`，导致里面的测试一直没有跑。加完测试后确认总数确实增加了。
+server 子模块也一样：`src/server.zig` 的 `test {}` 块目前没有引用 `streaming`，所以 `src/server/streaming.zig` 里的测试（包括 `peerClosed`）一直没有运行；补上 `_ = streaming;` 后总数会多 2 个（已在分支上验证过，尚未提交）。加完测试后确认总数确实增加了。
 
 ## 3. 阶段 3：服务功能
 
