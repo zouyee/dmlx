@@ -2029,41 +2029,62 @@ pub const Qwen38ServingModel = struct {
         return self.ane_split_down.?[layer].apply(ctx, mid);
     }
 
-    /// ANE part of `half` after `ane_split_wait`: y * hscale * tx as bf16 [1, rows, hidden].
-    fn aneSplitAneOut(self: *Qwen38ServingModel, half: c_int, rows: i32) !Array {
+    var ane_join_kernel: ?c.c.mlx_fast_metal_kernel = null;
+    const ane_join_source =
+        \\    uint r = thread_position_in_grid.x;
+        \\    uint col = thread_position_in_grid.y;
+        \\    if (r >= (uint)ROWS) return;
+        \\    float scale = float(y[5120u * 1024u + r]) * float(tx[r]);
+        \\    size_t o = (size_t)r * 5120u + col;
+        \\    out[o] = bfloat16_t(float(gpu[o]) + float(y[(size_t)col * 1024u + r]) * scale);
+    ;
+
+    fn noopDeleter(_: ?*anyopaque) callconv(.c) void {}
+
+    /// Zero-copy view of an ANE surface as a flat fp16 array.
+    fn aneSplitSurface(ptr: *anyopaque, bytes: usize) Array {
+        const n: i32 = @intCast(bytes / 2);
+        return Array.fromHandle(c.c.mlx_array_new_data_managed(ptr, &[_]i32{n}, 1, c.c.MLX_FLOAT16, noopDeleter));
+    }
+
+    /// `gpu` + the ANE part of `half` (y * hscale * tx, transposed), one kernel.
+    /// The surface stays untouched until this half's next submit, which evaluates first.
+    fn aneSplitJoinOut(self: *Qwen38ServingModel, half: c_int, gpu: Array) !Array {
         const t0 = AneProf.now();
         defer AneProf.add(&AneProf.out_ns, t0);
-        const ctx = self.ctx;
+        const rows: i32 = gpu.shape()[1];
         const s = self.ane_split.?;
-        const full = ane_split_mod.rows;
-        var bytes: usize = 0;
-        const y_ptr = ane_split_mod.ane_split_output(s, half, &bytes);
-        const y = Array.fromHandle(c.c.mlx_array_new_data(y_ptr, &[_]i32{ ane_split_mod.hidden + 1, full }, 2, c.c.MLX_FLOAT16));
+        var y_bytes: usize = 0;
+        const y = aneSplitSurface(ane_split_mod.ane_split_output(s, half, &y_bytes), y_bytes);
         defer y.deinit();
-        const tx_ptr = ane_split_mod.ane_split_tx(s, half, &bytes);
-        const tx = Array.fromHandle(c.c.mlx_array_new_data(tx_ptr, &[_]i32{full}, 1, c.c.MLX_FLOAT16));
+        var tx_bytes: usize = 0;
+        const tx = aneSplitSurface(ane_split_mod.ane_split_tx(s, half, &tx_bytes), tx_bytes);
         defer tx.deinit();
-        const yv = try ops.slice(ctx, y, &[_]i32{ 0, 0 }, &[_]i32{ ane_split_mod.hidden, rows }, &[_]i32{ 1, 1 });
-        defer yv.deinit();
-        const hs = try ops.slice(ctx, y, &[_]i32{ ane_split_mod.hidden, 0 }, &[_]i32{ ane_split_mod.hidden + 1, rows }, &[_]i32{ 1, 1 });
-        defer hs.deinit();
-        const txv = try ops.slice(ctx, tx, &[_]i32{0}, &[_]i32{rows}, &[_]i32{1});
-        defer txv.deinit();
-        const txr = try ops.reshape(ctx, txv, &[_]i32{ 1, rows });
-        defer txr.deinit();
-        const scale = try ops.multiply(ctx, hs, txr);
-        defer scale.deinit();
-        const scale32 = try ops.astype(ctx, scale, .float32);
-        defer scale32.deinit();
-        const y32 = try ops.astype(ctx, yv, .float32);
-        defer y32.deinit();
-        const scaled = try ops.multiply(ctx, y32, scale32);
-        defer scaled.deinit();
-        const t = try ops.transpose(ctx, scaled);
-        defer t.deinit();
-        const b = try ops.astype(ctx, t, .bfloat16);
-        defer b.deinit();
-        return ops.reshape(ctx, b, &[_]i32{ 1, rows, ane_split_mod.hidden });
+        if (ane_join_kernel == null) {
+            const in_vec = c.c.mlx_vector_string_new();
+            defer _ = c.c.mlx_vector_string_free(in_vec);
+            for ([_][*:0]const u8{ "gpu", "y", "tx" }) |nm| try c.check(c.c.mlx_vector_string_append_value(in_vec, nm));
+            const out_vec = c.c.mlx_vector_string_new();
+            defer _ = c.c.mlx_vector_string_free(out_vec);
+            try c.check(c.c.mlx_vector_string_append_value(out_vec, "out"));
+            ane_join_kernel = c.c.mlx_fast_metal_kernel_new("dmlx_ane_split_join", in_vec, out_vec, ane_join_source, "", true, false);
+        }
+        const cfg = c.c.mlx_fast_metal_kernel_config_new();
+        defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+        const rows_pad: i32 = @divTrunc(rows + 31, 32) * 32;
+        try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, rows_pad, ane_split_mod.hidden, 1));
+        try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 8, 1));
+        try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ROWS", rows));
+        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, rows, ane_split_mod.hidden }, 3, c.c.MLX_BFLOAT16));
+        const in_arr = c.c.mlx_vector_array_new();
+        defer _ = c.c.mlx_vector_array_free(in_arr);
+        for ([_]Array{ gpu, y, tx }) |a| try c.check(c.c.mlx_vector_array_append_value(in_arr, a.inner));
+        var out_arr = c.c.mlx_vector_array_new();
+        defer _ = c.c.mlx_vector_array_free(out_arr);
+        try c.check(c.c.mlx_fast_metal_kernel_apply(&out_arr, ane_join_kernel.?, in_arr, cfg, self.ctx.stream.inner));
+        var h = c.c.mlx_array_new();
+        try c.check(c.c.mlx_vector_array_get(&h, out_arr, 0));
+        return Array.fromHandle(h);
     }
 
     /// Pack `x` ([1, rows, hidden] bf16) for `half` and start the ANE on `layer`'s weight set.
@@ -2105,10 +2126,9 @@ pub const Qwen38ServingModel = struct {
         const want = try mlpForwardPersistent(ctx, &self.layers[0], xn);
         defer want.deinit();
         try self.aneSplitWait(0);
-        const a = try self.aneSplitAneOut(0, rows);
-        defer a.deinit();
-        const got = try ops.add(ctx, gpu, a);
+        const got = try self.aneSplitJoinOut(0, gpu);
         defer got.deinit();
+        try got.eval();
         const g32 = try ops.astype(ctx, got, .float32);
         defer g32.deinit();
         const w32 = try ops.astype(ctx, want, .float32);
@@ -2208,9 +2228,7 @@ pub const Qwen38ServingModel = struct {
         defer gpu.deinit();
         AneProf.add(&AneProf.join_ns, tj);
         try self.aneSplitWait(half_id);
-        const a = try self.aneSplitAneOut(half_id, x.shape()[1]);
-        defer a.deinit();
-        const ffn_out = try ops.add(ctx, gpu, a);
+        const ffn_out = try self.aneSplitJoinOut(half_id, gpu);
         defer ffn_out.deinit();
         if (layer + 1 < self.layers.len) {
             const r2 = try addRmsNorm(ctx, half.h, ffn_out, self.layers[layer + 1].ln1_f32, self.cfg.rms_norm_eps);

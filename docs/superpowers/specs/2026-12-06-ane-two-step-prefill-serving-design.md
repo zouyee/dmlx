@@ -111,3 +111,19 @@ ABBA（`scripts/ab_ctx2k.sh`，每个样本重启 server，A = GPU-only，B = `D
 - 总 TTFT 8966 ms = chunk 6557 + 130 行 GPU 尾块 + 约 1.3 s 层外开销（lm_head、DFlash2 ring 等，两条路径相同）。
 
 结论：ANE 已被 GPU 一侧完全掩盖，CPU 同步与拷贝不是主要开销。剩余差距在 GPU 一侧每层比估算多约 16 ms（权重重量化与 MLX 争 GPU、激活 contiguous 与 join 的额外算子、每半块一次 eval 造成的流水线空泡），以及尾块与层外开销。
+
+### 融合 join 与开销拆分（2026-12-06）
+
+join 改为一个 MLX 自定义 kernel，零拷贝读 ANE 输出 surface，一次完成 `gpu + y × hscale × tx` 与转置（`aneSplitJoinOut`）。安全性：A(l) 的 join 在 `submitA(l+1)` 的 eval 中执行完，之后 ANE 才写 y[A]；B 同理。自检 rel RMS 0.0063，输出与之前一致。
+
+2k prompt，2048 行 chunk 的计时：
+
+| 版本 | chunk 合计 | 每层 |
+|---|---:|---:|
+| 拷贝 + 5 个 MLX 算子 | 6557 ms | 102 ms |
+| 融合 join | 6581 ms | 103 ms |
+| 融合 join，诊断：跳过下一层权重重量化（数值错误，只用于拆分开销） | 5879 ms | 92 ms |
+
+- 融合 join 对总时间没有可测的影响（差异在噪声内），保留是因为它去掉了每半块 10 MB 的 CPU 拷贝。
+- 权重重量化在与 MLX 并发时每层约 11 ms，是单独计时（4.7 ms）的两倍多，是剩余开销中最大的一项。
+- 去掉重量化后每层仍有 92 ms，比 mixer + 512 channel FFN（约 75 ms）多约 17 ms，这部分是每半块一次 eval 的同步空泡与打包。
