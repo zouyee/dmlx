@@ -51,7 +51,8 @@
 #define SEG 2560
 #define DOWN_SEGS ((ANE_CH + SEG - 1) / SEG)
 #define ROT 512
-#define R ANE_SPLIT_ROWS
+#define R ANE_SPLIT_MAX_ROWS
+#define FUNCS ANE_SPLIT_FUNCTIONS
 #define NAMES (10 + DOWN_SEGS)
 _Static_assert(DOWN_SEGS == 7, "stage kernel assumes 7 down segments");
 #define SCALES_PER_LAYER (2 * ANE_CH + HIDDEN)
@@ -76,9 +77,11 @@ struct AneSplit {
     id<MTLComputePipelineState> requant_rows, requant_down, stage, pack;
     id<MTLBuffer> row_scales; // [layer][gate ANE_CH | up ANE_CH | down HIDDEN] fp16
     id client, model;
-    NSNumber *procedure;
-    NSArray *symbols, *input_indices;
-    NSNumber *output_index;
+    NSArray *symbols;
+    NSNumber *procedure[FUNCS];
+    NSArray *input_indices[FUNCS];
+    NSNumber *output_index[FUNCS];
+    uint32_t function_rows[FUNCS];
     int layers;
     NSMutableArray<id<MTLBuffer>> *weights; // [layer * 9 + k]: gate w/s/b, up w/s/b, down w/s/b
     NSUInteger *offsets;
@@ -357,12 +360,27 @@ static BOOL load_program(AneSplit *s, const char *mil, size_t mil_len) {
         return NO;
     }
     NSDictionary *desc = [s->model modelAttributes][@"ANEFModelDescription"];
-    NSDictionary *entry = [desc[@"ANEFModelProcedures"] firstObject];
+    NSArray *procedures = desc[@"ANEFModelProcedures"];
     s->symbols = desc[@"kANEFModelInputSymbolsArrayKey"];
-    s->input_indices = entry[@"ANEFModelInputSymbolIndexArray"];
-    s->procedure = entry[@"ANEFModelProcedureID"];
-    s->output_index = [entry[@"ANEFModelOutputSymbolIndexArray"] firstObject];
-    return s->symbols && s->input_indices.count == NAMES && s->procedure && s->output_index;
+    if (!s->symbols || procedures.count != FUNCS) {
+        fprintf(stderr, "[ane_split] program has %lu functions, want %d\n", (unsigned long)procedures.count, FUNCS);
+        return NO;
+    }
+    // Procedure IDs follow the sorted function names, not the program order.
+    NSDictionary *ids = desc[@"kANEFModelProcedureNameToIDMapKey"];
+    for (int f = 0; f < FUNCS; ++f) {
+        const uint32_t rows = ANE_SPLIT_MIN_ROWS + (uint32_t)f * ANE_SPLIT_ROW_STEP;
+        NSNumber *id_value = ids[[NSString stringWithFormat:@"ffn%d_%u", INTER, rows]];
+        if (!id_value || id_value.unsignedIntegerValue >= procedures.count) return NO;
+        NSDictionary *entry = procedures[id_value.unsignedIntegerValue];
+        if (![entry[@"ANEFModelProcedureID"] isEqual:id_value]) return NO;
+        s->procedure[f] = entry[@"ANEFModelProcedureID"];
+        s->input_indices[f] = entry[@"ANEFModelInputSymbolIndexArray"];
+        s->output_index[f] = [entry[@"ANEFModelOutputSymbolIndexArray"] firstObject];
+        s->function_rows[f] = rows;
+        if (!s->procedure[f] || s->input_indices[f].count != NAMES || !s->output_index[f]) return NO;
+    }
+    return YES;
 }
 
 static BOOL compute_row_scales(AneSplit *s);
@@ -460,9 +478,11 @@ void ane_split_destroy(AneSplit *s) {
         s->client = nil;
         s->model = nil;
         s->symbols = nil;
-        s->input_indices = nil;
-        s->procedure = nil;
-        s->output_index = nil;
+        for (int f = 0; f < FUNCS; ++f) {
+            s->procedure[f] = nil;
+            s->input_indices[f] = nil;
+            s->output_index[f] = nil;
+        }
         for (int set = 0; set < 2; ++set) {
             for (int k = 0; k < 2; ++k) {
                 free_surf(&s->wg[set][k]);
@@ -644,8 +664,10 @@ int ane_split_pack(AneSplit *s, int half, const void *x, size_t x_bytes, int row
     }
 }
 
-int ane_split_queue(AneSplit *s, int half, int set) {
-    if (!s || half < 0 || half > 1 || set < 0 || set > 1 || atomic_load(&s->failed)) return -1;
+int ane_split_queue(AneSplit *s, int half, int set, int rows) {
+    if (!s || half < 0 || half > 1 || set < 0 || set > 1 || rows <= 0 || rows > R || atomic_load(&s->failed)) return -1;
+    int f = 0;
+    while (s->function_rows[f] < (uint32_t)rows) ++f;
     @autoreleasepool {
         const uint64_t base = s->value[half];
         id<MTLSharedEvent> event = s->event[half];
@@ -654,7 +676,7 @@ int ane_split_queue(AneSplit *s, int half, int set) {
         id wait = [wt waitEventWithValue:base + 1 sharedEvent:event eventType:0];
         id events = [NSClassFromString(@"_ANESharedEvents") sharedEventsWithSignalEvents:@[signal] waitEvents:@[wait]];
         NSMutableArray *objects = [NSMutableArray arrayWithCapacity:NAMES];
-        for (NSNumber *index in s->input_indices) {
+        for (NSNumber *index in s->input_indices[f]) {
             NSString *name = s->symbols[index.unsignedIntValue];
             uint32_t found = NAMES;
             for (uint32_t i = 0; i < NAMES; ++i) if ([name isEqualToString:name_at(i)]) found = i;
@@ -662,9 +684,9 @@ int ane_split_queue(AneSplit *s, int half, int set) {
             [objects addObject:[NSClassFromString(@"_ANEIOSurfaceObject") objectWithIOSurface:surf_for(s, half, set, found).ref]];
         }
         id out = [NSClassFromString(@"_ANEIOSurfaceObject") objectWithIOSurface:s->y[half].ref];
-        id request = [NSClassFromString(@"_ANERequest") requestWithInputs:objects inputIndices:s->input_indices
-            outputs:@[out] outputIndices:@[s->output_index] weightsBuffer:nil perfStats:nil
-            procedureIndex:s->procedure sharedEvents:events transactionHandle:nil];
+        id request = [NSClassFromString(@"_ANERequest") requestWithInputs:objects inputIndices:s->input_indices[f]
+            outputs:@[out] outputIndices:@[s->output_index[f]] weightsBuffer:nil perfStats:nil
+            procedureIndex:s->procedure[f] sharedEvents:events transactionHandle:nil];
         if (!request) return -1;
         s->value[half] = base + 2;
         dispatch_semaphore_wait(s->inflight, DISPATCH_TIME_FOREVER);

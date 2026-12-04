@@ -1958,9 +1958,9 @@ pub const Qwen38ServingModel = struct {
         \\    uint r = thread_position_in_grid.x;
         \\    uint col = thread_position_in_grid.y;
         \\    if (r >= (uint)ROWS) return;
-        \\    float scale = float(y[5120u * 1024u + r]) * float(tx[r]);
+        \\    float scale = float(y[5120u * 1280u + r]) * float(tx[r]);
         \\    size_t o = (size_t)r * 5120u + col;
-        \\    out[o] = bfloat16_t(float(y[(size_t)col * 1024u + r]) * scale);
+        \\    out[o] = bfloat16_t(float(y[(size_t)col * 1280u + r]) * scale);
     ;
 
     fn noopDeleter(_: ?*anyopaque) callconv(.c) void {}
@@ -2025,7 +2025,7 @@ pub const Qwen38ServingModel = struct {
         if (ane_split_mod.ane_split_pack(s, half, ptr, c.c.mlx_array_nbytes(xc.inner), rows, ane_split_mod.commandBuffer(self.ctx.stream.inner)) != 0)
             return error.AneSplitPack;
         ane_split_mod.commit(self.ctx.stream.inner);
-        if (ane_split_mod.ane_split_queue(s, half, @intCast(layer & 1)) != 0) return error.AneSplitQueue;
+        if (ane_split_mod.ane_split_queue(s, half, @intCast(layer & 1), rows) != 0) return error.AneSplitQueue;
     }
 
     fn aneSplitPrepare(self: *Qwen38ServingModel, layer: usize) !void {
@@ -2048,7 +2048,7 @@ pub const Qwen38ServingModel = struct {
     /// Relative RMS of the split FFN vs the full GPU FFN on layer 0.
     fn aneSplitSelfCheck(self: *Qwen38ServingModel) !f64 {
         const ctx = self.ctx;
-        const rows = ane_split_mod.rows;
+        const rows: i32 = 1024;
         const raw = try @import("mlx").random.normal(ctx, &[_]i32{ 1, rows, ane_split_mod.hidden }, .float32, 0.0, 1.0, null);
         defer raw.deinit();
         const xn = try rmsNormOnly(ctx, raw, self.layers[0].ln2_f32, self.cfg.rms_norm_eps);
@@ -2215,8 +2215,16 @@ pub const Qwen38ServingModel = struct {
         return out;
     }
 
-    /// Whole-prompt prefill with the ANE split: 2048-row chunks; chunks of
-    /// at least 1024 rows use the two-step split, shorter ones the GPU path.
+    /// Rows of the next chunk: the remaining rows split evenly over the fewest
+    /// chunks of at most two full halves, so no short tail runs on the GPU alone.
+    fn aneSplitChunkRows(remaining: usize) usize {
+        const most: usize = 2 * @as(usize, @intCast(ane_split_mod.max_rows));
+        const chunks = (remaining + most - 1) / most;
+        return (remaining + chunks - 1) / chunks;
+    }
+
+    /// Whole-prompt prefill with the ANE split: balanced chunks of at most
+    /// two full halves (aneSplitChunkRows), each run as two interleaved halves.
     fn forwardAneSplitPrefill(
         self: *Qwen38ServingModel,
         ids: []const u32,
@@ -2240,9 +2248,9 @@ pub const Qwen38ServingModel = struct {
         errdefer if (tail_logits) |tl| tl.deinit();
         var pos: usize = 0;
         while (pos < ids.len) {
-            const end = @min(pos + 2048, ids.len);
+            const end = pos + aneSplitChunkRows(ids.len - pos);
             const part = ids[pos..end];
-            if (part.len < ane_split_mod.rows) {
+            if (part.len < 2 * ane_split_mod.min_rows) {
                 // Short tail: the GPU path continues the same caches.
                 const res = try self.forwardTokensCoreCont(part, capture, last_logits_only, true, null, tap);
                 if (tail_logits) |tl| tl.deinit();
@@ -4026,7 +4034,7 @@ pub const Qwen38ServingModel = struct {
         // The vision entry point runs its own allow-list; the plain entry
         // points keep rejecting every vision-range token.
         if (vision == null) try rejectVisionTokens(ids);
-        if (ids.len >= ane_split_mod.rows and !continuation and vision == null and capture == .all and
+        if (ids.len >= 2 * ane_split_mod.min_rows and !continuation and vision == null and capture == .all and
             last_logits_only and self.ane_split != null and
             (self.suppress_snapshot_restore or self.peekPrefixSnapshotLen(ids) == 0))
         {

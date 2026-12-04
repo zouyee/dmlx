@@ -68,10 +68,11 @@ pub fn main(init: std.process.Init) !void {
     const emb = try qw(map, "language_model.model.embed_tokens", allocator, 0, 0);
 
     // Real-token activations: embeddings of ids spread over the vocabulary, RMS-normed with ln2.
-    const n_rows: i32 = ane.rows;
-    var ids: [1024]u32 = undefined;
-    for (&ids, 0..) |*id, i| id.* = @intCast((i * 2654435761) % 240000);
-    const ids_arr = try Array.fromData(allocator, u32, &ids, &[_]i32{n_rows});
+    const n_rows: i32 = if (std.c.getenv("ANE_ROWS")) |v| try std.fmt.parseInt(i32, std.mem.span(v), 10) else 1024;
+    var ids_buf: [1280]u32 = undefined;
+    const ids = ids_buf[0..@intCast(n_rows)];
+    for (ids, 0..) |*id, i| id.* = @intCast((i * 2654435761) % 240000);
+    const ids_arr = try Array.fromData(allocator, u32, ids, &[_]i32{n_rows});
     const rows_w = try @import("mlx").shape.takeAxis(ctx, emb.data, ids_arr, 0);
     const rows_s = try @import("mlx").shape.takeAxis(ctx, emb.scales, ids_arr, 0);
     const rows_b = try @import("mlx").shape.takeAxis(ctx, emb.biases, ids_arr, 0);
@@ -103,7 +104,7 @@ pub fn main(init: std.process.Init) !void {
         if (ane.ane_split_prepare(eng, 0, 0, ane.commandBuffer(ctx.stream.inner)) != 0) return error.Prepare;
         if (ane.ane_split_pack(eng, 0, x_ptr, x_bytes, n_rows, ane.commandBuffer(ctx.stream.inner)) != 0) return error.Pack;
         ane.commit(ctx.stream.inner);
-        if (ane.ane_split_queue(eng, 0, 0) != 0) return error.Queue;
+        if (ane.ane_split_queue(eng, 0, 0, n_rows) != 0) return error.Queue;
         if (ane.ane_split_encode_wait(eng, 0, ane.commandBuffer(ctx.stream.inner)) != 0) return error.Wait;
         try c.check(c.c.mlx_synchronize(ctx.stream.inner));
         if (ane.ane_split_failed(eng) != 0) return error.AneFailed;
@@ -131,10 +132,10 @@ pub fn main(init: std.process.Init) !void {
     var nonfinite: usize = 0;
     const r: usize = @intCast(n_rows);
     for (0..r) |row| {
-        const hscale: f64 = @floatCast(y_ptr[5120 * r + row]);
+        const hscale: f64 = @floatCast(y_ptr[5120 * 1280 + row]);
         const tx: f64 = @floatCast(tx_ptr[row]);
         for (0..5120) |col| {
-            const a: f64 = @as(f64, @floatCast(y_ptr[col * r + row])) * hscale * tx;
+            const a: f64 = @as(f64, @floatCast(y_ptr[col * 1280 + row])) * hscale * tx;
             const got = a;
             if (!std.math.isFinite(got)) nonfinite += 1;
             const w = want[row * 5120 + col];

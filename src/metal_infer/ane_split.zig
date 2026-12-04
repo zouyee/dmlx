@@ -2,7 +2,8 @@
 const q38_nv = @import("qwen38_verify.zig");
 const c = @import("mlx").c;
 
-pub const rows: i32 = 1024;
+pub const min_rows: i32 = 512;
+pub const max_rows: i32 = 1280;
 pub const hidden: i32 = 5120;
 pub const intermediate: i32 = 17408;
 
@@ -19,7 +20,7 @@ pub extern "c" fn ane_split_create(
 pub extern "c" fn ane_split_destroy(s: ?*AneSplit) void;
 pub extern "c" fn ane_split_prepare(s: *AneSplit, layer: c_int, set: c_int, command_buffer: *anyopaque) c_int;
 pub extern "c" fn ane_split_pack(s: *AneSplit, half: c_int, x: *const anyopaque, x_bytes: usize, rows: c_int, command_buffer: *anyopaque) c_int;
-pub extern "c" fn ane_split_queue(s: *AneSplit, half: c_int, set: c_int) c_int;
+pub extern "c" fn ane_split_queue(s: *AneSplit, half: c_int, set: c_int, rows: c_int) c_int;
 pub extern "c" fn ane_split_encode_wait(s: *AneSplit, half: c_int, command_buffer: *anyopaque) c_int;
 pub extern "c" fn ane_split_failed(s: *AneSplit) c_int;
 pub extern "c" fn ane_split_output(s: *AneSplit, half: c_int, bytes: *usize) *anyopaque;

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Generate the dynamic ANE FFN MIL fixture for given rows and ANE channels.
+"""Generate the dynamic ANE FFN MIL program for given ANE channels and row counts.
 
-Usage: gen_dynamic_ffn_mil.py INTERMEDIATE ROWS > fixture.mil
+Usage: gen_dynamic_ffn_mil.py INTERMEDIATE ROWS[,ROWS...] [STRIDE_ROWS] > program.mil
+One function per row count. Row-major surfaces (x, tx, y) are laid out for
+STRIDE_ROWS rows (default: the largest row count), so all functions share them.
 """
 import sys
 
@@ -16,18 +18,16 @@ def row_elems(width, int8):
     return (width * elem + 63) // 64 * 64 // elem
 
 
-def buf(dtype, rows, width):
-    s = row_elems(width, dtype == "int8")
+def buf(dtype, rows, width, stride_width=None):
+    s = row_elems(stride_width or width, dtype == "int8")
     plane = rows * s
     return (f"tensor_buffer<{dtype}, shape=[1, 1, {rows}, {width}], strides=[{plane}, {plane}, {s}, 1], "
             "interleave_factors=[1, 1, 1, 1]>")
 
 
-def main():
-    inter, m = int(sys.argv[1]), int(sys.argv[2])
-    assert inter % ROTATE == 0
+def function(inter, m, stride_m):
     down = [min(SEG, inter - SEG * i) for i in range((inter + SEG - 1) // SEG)]
-    params = [(buf("int8", SEG, m), "x0"), (buf("int8", SEG, m), "x1"), (buf("fp16", 1, m), "tx")]
+    params = [(buf("int8", SEG, m, stride_m), "x0"), (buf("int8", SEG, m, stride_m), "x1"), (buf("fp16", 1, m, stride_m), "tx")]
     params += [(buf("int8", inter, SEG), n) for n in ("wg0", "wu0", "wg1", "wu1")]
     params += [(buf("fp16", inter, 1), "sg"), (buf("fp16", inter, 1), "su")]
     params += [(buf("int8", HIDDEN, w), f"wd{i}") for i, w in enumerate(down)]
@@ -86,15 +86,23 @@ def main():
         prev = f"dm_sum{i}"
     b.append(f"{t('fp16', HIDDEN, m)} ds = mul(x = {prev}, y = sd_t);")
     b.append(f"{t('fp16', HIDDEN + 1, m)} yt = concat(axis = int32(2), interleave = bool(false), values = (ds, hscale));")
-    ys = row_elems(m, False)
+    ys = row_elems(stride_m, False)
     plane = (HIDDEN + 1) * ys
-    b.append(f"{buf('fp16', HIDDEN + 1, m)} y = tensor_to_tensor_buffer<ios17>(input = yt, interleave_factors = "
+    b.append(f"{buf('fp16', HIDDEN + 1, m, stride_m)} y = tensor_to_tensor_buffer<ios17>(input = yt, interleave_factors = "
              f"tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>([{plane}, {plane}, {ys}, 1]));")
     head = ", ".join(f"{d} {n}" for d, n in params)
-    print(f"program(1.3)\n{{\n    func ffn{inter}_{m}<ios18>({head}) {{")
-    for line in b:
-        print("        " + line)
-    print("    } -> (y);\n}")
+    lines = [f"    func ffn{inter}_{m}<ios18>({head}) {{"]
+    lines += ["        " + line for line in b]
+    lines.append("    } -> (y);")
+    return "\n".join(lines)
+
+
+def main():
+    inter = int(sys.argv[1])
+    rows = [int(r) for r in sys.argv[2].split(",")]
+    stride_m = int(sys.argv[3]) if len(sys.argv) > 3 else max(rows)
+    assert inter % ROTATE == 0 and all(r <= stride_m for r in rows)
+    print("program(1.3)\n{\n" + "\n".join(function(inter, m, stride_m) for m in rows) + "\n}")
 
 
 main()
