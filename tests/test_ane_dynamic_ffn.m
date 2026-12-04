@@ -46,9 +46,13 @@
 + (id)waitEventWithValue:(uint64_t)value sharedEvent:(id)event eventType:(uint64_t)type;
 @end
 
+#ifndef M_ROWS
 #define M_ROWS 2048
+#endif
 #define HIDDEN 5120
+#ifndef INTERMEDIATE
 #define INTERMEDIATE 12800
+#endif
 #define ROTATE_BLOCK 512
 #define INPUT_SEGMENTS 2
 #define DOWN_SEGMENTS 5

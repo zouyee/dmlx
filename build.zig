@@ -701,6 +701,19 @@ pub fn build(b: *std.Build) void {
         "Micro-benchmark quantized matmul at real Qwen3.8 decode shapes",
     );
     run_bench_qmm_shapes_step.dependOn(&run_bench_qmm_shapes.step);
+    const bench_ffn_split = b.addExecutable(.{
+        .name = "bench-ffn-split",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench_ffn_split.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    bench_ffn_split.root_module.addImport("mlx", mlx_z_module);
+    const run_bench_ffn_split = b.addRunArtifact(bench_ffn_split);
+    const run_bench_ffn_split_step = b.step("run-bench-ffn-split", "GPU FFN time for the ANE split estimate");
+    run_bench_ffn_split_step.dependOn(&run_bench_ffn_split.step);
 
     // --- Scratch: qmm row-count (M) sweep for MTP verify (uncommitted) ---
     const bench_verify_m = b.addExecutable(.{

@@ -63,3 +63,16 @@
 ## 产物
 
 `artifacts/ane_resident_ffn_split_<date>/`：原始日志、每层 RMS、时间、aned RSS 时间序列、verdict.json。
+
+## 结果（2026-12-06，任务 1–4）
+
+产物：`artifacts/ane_resident_ffn_split_20261206/`。
+
+- 任务 1 常驻：2000 次评估 aned 增长 −0.05 MiB，无单调增长，退出 10 s 后 +0.83 MiB，GO。首轮在约 1800 次时因 completion handler 早于 signal event 而失败，改为再等 signal 最多 2 s 后通过（2000 次中出现 1 次）。
+- 任务 2 进程循环：20 次后 aned 基线 +5.75 MiB，GO。
+- 任务 3 ANE 评估（rows=2048，ANE 12800 channel）：中位数 49.0 ms（p10 47.2，p90 53.2）。rows=1024 构建在推理时返回 `Program Inference error 0x1d`，未解决；channel 档位受 `down_widths` 固定为 5×2560 限制，未扫描。
+- 任务 4 GPU（`zig build run-bench-ffn-split`）：完整 FFN rows=2048 为 170.6 ms，rows=1024 为 85.4 ms；剩余 4608 channel 在 rows=2048 为 45.3 ms。
+
+拆分估算（rows=2048）：max(49.0, 45.3) + join ≈ 50 ms，即 GPU-only 的 0.29×，低于 0.6× 门槛，GO。估算未计入 ANE 与 GPU 同时运行时的带宽竞争，由任务 5 实测。
+
+按 2k prompt 换算：FFN 约 181 ms/层 × 64 层 ≈ 11.6 s，占 16.3 s prefill 的约 71%。拆分后预计 2k TTFT 约 8.1 s，仍高于 Splash 的 7.3 s。
