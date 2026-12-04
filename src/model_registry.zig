@@ -1326,6 +1326,11 @@ pub const Qwen38VTableAdapter = struct {
             defer rows.deinit();
             try self.df2_ctx.?.observe(rows);
         }
+        // Build the drafter rings in prefill, so round 1 does not pay for them.
+        for (0..m.cfg.num_hidden_layers) |l| {
+            try self.df2_ctx.?.keys[l].eval();
+            try self.df2_ctx.?.values[l].eval();
+        }
         // Refresh the adapter cache to cover THIS prompt (rows come from
         // the context's projected-row shadow).
         self.updateDflash2Cache(ids) catch |err|
