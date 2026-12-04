@@ -264,6 +264,8 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         root.tokenizer.ChatTemplate.initDeepSeek(allocator)
     else if (std.mem.indexOf(u8, config_content, "\"glm5_next\"") != null)
         root.tokenizer.ChatTemplate.initGlm(allocator)
+    else if (std.mem.eql(u8, arch_name, "Qwen4MoeForConditionalGeneration"))
+        root.tokenizer.ChatTemplate.initQwen4(allocator)
     else if (std.mem.indexOf(u8, config_content, "\"qwen3_5\"") != null)
         root.tokenizer.ChatTemplate.initChatML(allocator)
     else if (std.mem.eql(u8, arch_name, "Inkling2LoopForConditionalGeneration"))
@@ -441,6 +443,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
     // in the serving model); skip the engine KV-cache array entirely.
     const is_glm53 = std.mem.eql(u8, arch_name, "Glm5NextForConditionalGeneration");
     const is_internal_cache = is_glm53 or std.mem.eql(u8, arch_name, "Qwen3_5ForConditionalGeneration") or
+        std.mem.eql(u8, arch_name, "Qwen4MoeForConditionalGeneration") or
         std.mem.eql(u8, arch_name, "Inkling2LoopForConditionalGeneration");
 
     // 5. Create KV caches using model config + auto max_kv_size
@@ -592,7 +595,9 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         if (qwen_cfg.eos_token_ids.len > 0) {
             stop_tokens = try allocator.dupe(u32, qwen_cfg.eos_token_ids);
         }
-    } else if (std.mem.eql(u8, arch_name, "Inkling2LoopForConditionalGeneration")) {
+    } else if (std.mem.eql(u8, arch_name, "Inkling2LoopForConditionalGeneration") or
+        std.mem.eql(u8, arch_name, "Qwen4MoeForConditionalGeneration"))
+    {
         stop_tokens = try parseEosTokenIds(allocator, config_content);
     }
 

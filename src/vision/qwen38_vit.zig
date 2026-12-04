@@ -383,6 +383,9 @@ pub const Qwen38Vit = struct {
         }
         defer if (casted) pix.deinit();
 
+        if (self.patch_w.ndim() == 2) {
+            return linear(ctx, pix, self.patch_w, self.patch_b);
+        }
         const r = try ops.reshape(ctx, pix, &[_]i32{ n, cfg.in_ch, cfg.temporal_patch, cfg.patch, cfg.patch });
         defer r.deinit();
         const moved = try shape_mod.moveaxis(ctx, r, 1, 4); // [N, t, p, p, in]

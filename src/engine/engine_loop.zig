@@ -1038,6 +1038,7 @@ pub const EngineLoop = struct {
 
                 // For each layer, collect successful caches and merge.
                 var any_layer_failed = false;
+                var built_layers: usize = 0;
                 for (0..self.num_layers) |layer_idx| {
                     // Collect caches for this layer.
                     var layer_caches = self.allocator.alloc(KVCacheStrategy, success_count) catch {
@@ -1075,11 +1076,12 @@ pub const EngineLoop = struct {
                     };
 
                     batch_caches[layer_idx] = batch_kv.asStrategy();
+                    built_layers += 1;
                 }
 
                 if (any_layer_failed) {
-                    // Clean up any successfully created batch caches.
-                    for (batch_caches[0..self.num_layers]) |cache| {
+                    // Clean up only the batch caches that were actually initialized.
+                    for (batch_caches[0..built_layers]) |cache| {
                         cache.deinit(self.allocator);
                     }
                     self.allocator.free(batch_caches);

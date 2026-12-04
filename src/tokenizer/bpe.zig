@@ -22,6 +22,7 @@ pub const BpeTokenizer = struct {
     unk_id: ?u32,
     bos_id: ?u32,
     eos_id: ?u32,
+    ignore_merges: bool = false,
 
     // Configurable pipeline (loaded from tokenizer.json)
     normalizer: pt.Normalizer,
@@ -87,6 +88,9 @@ pub const BpeTokenizer = struct {
 
         // === Load vocab ===
         const model = root.get("model") orelse return error.MissingModel;
+        if (model.object.get("ignore_merges")) |im| {
+            if (im == .bool) self.ignore_merges = im.bool;
+        }
         const vocab = model.object.get("vocab") orelse return error.MissingVocab;
 
         var vocab_it = vocab.object.iterator();
@@ -355,6 +359,16 @@ pub const BpeTokenizer = struct {
 
         // Encode each segment independently
         for (segments.items) |segment| {
+            // HF tokenizers `ignore_merges: true` (used by Qwen4): if the
+            // whole pre-tokenized segment is already in vocab, emit its ID
+            // directly without running BPE merges.
+            if (self.ignore_merges) {
+                if (self.vocab.get(segment)) |id| {
+                    try result.append(self.allocator, id);
+                    continue;
+                }
+            }
+
             // Split into code points (initial tokens)
             var tokens = try splitCodepoints(self.allocator, segment);
             defer {
@@ -832,4 +846,52 @@ fn decoderIsByteLevel(d: pt.Decoder) bool {
         } else false,
         else => false,
     };
+}
+
+test "BpeTokenizer: ignore_merges matches whole segment in vocab" {
+    const allocator = std.testing.allocator;
+    const json_true =
+        \\{
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "ignore_merges": true,
+        \\    "vocab": {"a": 0, "b": 1, "c": 2, "ab": 3, "abc": 4},
+        \\    "merges": ["a b"]
+        \\  },
+        \\  "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false},
+        \\  "decoder": {"type": "ByteLevel", "add_prefix_space": false}
+        \\}
+    ;
+    var tok = BpeTokenizer.init(allocator);
+    defer tok.deinit();
+    try tok.loadFromJson(json_true);
+    try std.testing.expect(tok.ignore_merges);
+
+    const ids = try tok.encode("abc", false);
+    defer allocator.free(ids);
+    try std.testing.expectEqualSlices(u32, &.{4}, ids);
+}
+
+test "BpeTokenizer: ignore_merges false runs BPE merges" {
+    const allocator = std.testing.allocator;
+    const json_false =
+        \\{
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "ignore_merges": false,
+        \\    "vocab": {"a": 0, "b": 1, "c": 2, "ab": 3, "abc": 4},
+        \\    "merges": ["a b"]
+        \\  },
+        \\  "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false},
+        \\  "decoder": {"type": "ByteLevel", "add_prefix_space": false}
+        \\}
+    ;
+    var tok = BpeTokenizer.init(allocator);
+    defer tok.deinit();
+    try tok.loadFromJson(json_false);
+    try std.testing.expect(!tok.ignore_merges);
+
+    const ids = try tok.encode("abc", false);
+    defer allocator.free(ids);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 2 }, ids);
 }

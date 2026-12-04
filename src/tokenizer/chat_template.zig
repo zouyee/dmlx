@@ -21,6 +21,7 @@ pub const ChatMessage = struct {
 pub const ChatTemplateType = enum {
     deepseek,
     chatml,
+    qwen4,
     llama3,
     glm,
     inkling,
@@ -29,6 +30,7 @@ pub const ChatTemplateType = enum {
     pub fn fromString(name: []const u8) ChatTemplateType {
         if (std.mem.eql(u8, name, "deepseek")) return .deepseek;
         if (std.mem.eql(u8, name, "chatml")) return .chatml;
+        if (std.mem.eql(u8, name, "qwen4")) return .qwen4;
         if (std.mem.eql(u8, name, "llama3")) return .llama3;
         if (std.mem.eql(u8, name, "glm")) return .glm;
         if (std.mem.eql(u8, name, "inkling")) return .inkling;
@@ -86,6 +88,16 @@ pub const ChatTemplate = struct {
         };
     }
 
+    pub fn initQwen4(allocator: std.mem.Allocator) ChatTemplate {
+        return .{
+            .allocator = allocator,
+            .template_type = .qwen4,
+            .bos_token = "",
+            .eos_token = "<|im_end|>",
+            .reasoning_effort = "high",
+        };
+    }
+
     pub fn initLlama3(allocator: std.mem.Allocator) ChatTemplate {
         return .{
             .allocator = allocator,
@@ -135,6 +147,7 @@ pub const ChatTemplate = struct {
         switch (self.template_type) {
             .deepseek => try self.applyDeepSeek(messages, add_generation_prompt, &result),
             .chatml => try self.applyChatML(messages, add_generation_prompt, empty_think_override orelse self.empty_think, &result),
+            .qwen4 => try self.applyQwen4(messages, add_generation_prompt, reasoning_effort, empty_think_override orelse self.empty_think, &result),
             .llama3 => try self.applyLlama3(messages, add_generation_prompt, &result),
             .glm => try self.applyGlm(messages, add_generation_prompt, &result),
             .inkling => try self.applyInkling(messages, add_generation_prompt, reasoning_effort, &result),
@@ -186,6 +199,52 @@ pub const ChatTemplate = struct {
 
     pub const chatml_reasoning_xhigh = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
     pub const chatml_reasoning_low = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
+
+    /// Normalizes Qwen4 reasoning effort (`xhigh|high|low|off`) with standard
+    /// aliases (`medium->high`, `max->xhigh`, `minimal->low`, `none->off`).
+    pub fn qwen4EffortLevel(raw: ?[]const u8, empty_think: bool) []const u8 {
+        if (empty_think) return "off";
+        const s = raw orelse return "high";
+        if (std.mem.eql(u8, s, "xhigh") or std.mem.eql(u8, s, "max")) return "xhigh";
+        if (std.mem.eql(u8, s, "high") or std.mem.eql(u8, s, "medium")) return "high";
+        if (std.mem.eql(u8, s, "low") or std.mem.eql(u8, s, "minimal")) return "low";
+        if (std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "none")) return "off";
+        return "high";
+    }
+
+    /// Qwen4 chat_template.jinja format:
+    /// - Leading `<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n`
+    /// - `developer` mapped to `system`; `tool` rendered as its own `<|im_start|>tool` turn
+    /// - Generation prompt: `<|im_start|>assistant\n<think>` (+ `</think>` when `off`)
+    fn applyQwen4(
+        self: *ChatTemplate,
+        messages: []const ChatMessage,
+        add_generation_prompt: bool,
+        reasoning_effort: ?[]const u8,
+        empty_think: bool,
+        result: *std.ArrayList(u8),
+    ) !void {
+        const effort = qwen4EffortLevel(reasoning_effort orelse self.reasoning_effort, empty_think);
+        try result.appendSlice(self.allocator, "<|im_start|>system\nReasoning effort is set to ");
+        try result.appendSlice(self.allocator, effort);
+        try result.appendSlice(self.allocator, ".<|im_end|>\n");
+
+        for (messages) |msg| {
+            const role = if (std.mem.eql(u8, msg.role, "developer")) "system" else msg.role;
+            try result.appendSlice(self.allocator, "<|im_start|>");
+            try result.appendSlice(self.allocator, role);
+            try result.appendSlice(self.allocator, "\n");
+            try result.appendSlice(self.allocator, msg.content);
+            try result.appendSlice(self.allocator, "<|im_end|>\n");
+        }
+
+        if (add_generation_prompt) {
+            try result.appendSlice(self.allocator, "<|im_start|>assistant\n<think>");
+            if (std.mem.eql(u8, effort, "off")) {
+                try result.appendSlice(self.allocator, "</think>");
+            }
+        }
+    }
 
     fn applyChatML(self: *ChatTemplate, messages: []const ChatMessage, add_generation_prompt: bool, empty_think: bool, result: *std.ArrayList(u8)) !void {
         // Qwen3.5 chat_template.jinja parity (no-tools, text-only path).

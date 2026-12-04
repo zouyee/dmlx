@@ -507,6 +507,31 @@ pub fn build(b: *std.Build) void {
     );
     run_qwen38_oracle_dump_step.dependOn(&run_qwen38_oracle_dump.step);
 
+    // --- Qwen4-35B-A3B oracle alignment + tokenizer parity harness ---
+    const qwen4_oracle_dump = b.addExecutable(.{
+        .name = "qwen4-oracle-dump",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/test_qwen4_oracle_dump.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    qwen4_oracle_dump.root_module.addImport("mlx", mlx_z_module);
+    qwen4_oracle_dump.root_module.addImport("regex", zig_regex.module("regex"));
+    const install_qwen4_oracle = b.addInstallArtifact(qwen4_oracle_dump, .{});
+    const build_qwen4_oracle_step = b.step("qwen4-oracle", "Build qwen4-oracle-dump binary");
+    build_qwen4_oracle_step.dependOn(&install_qwen4_oracle.step);
+    const run_qwen4_oracle_dump = b.addRunArtifact(qwen4_oracle_dump);
+    if (b.args) |args| {
+        run_qwen4_oracle_dump.addArgs(args);
+    }
+    const run_qwen4_oracle_dump_step = b.step(
+        "run-qwen4-oracle",
+        "Verify Qwen4-35B-A3B tokenizer parity, per-layer hidden stats, and 16-step greedy rollout against PR #2141 oracle",
+    );
+    run_qwen4_oracle_dump_step.dependOn(&run_qwen4_oracle_dump.step);
+
     // --- Qwen3.8 VISION oracle parity harness (pure Zig + mlx-c) ---
     // Reads artifacts/qwen38_vision_oracle/*.npy from
     // scripts/qwen38_vision_oracle_dump.py and gates tower features,

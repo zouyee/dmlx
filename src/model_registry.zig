@@ -36,6 +36,8 @@ const qwen38 = @import("models/qwen38.zig");
 const qwen38_mtp = @import("models/qwen38_mtp.zig");
 const verify_qmm = @import("models/verify_qmm.zig");
 const qwen38_dflash2 = @import("models/qwen38_dflash2.zig");
+const quantize_mod = @import("mlx").quantize;
+const qwen4 = @import("models/qwen4.zig");
 const q38_nv = @import("metal_infer/qwen38_verify.zig");
 const df2_nv = @import("metal_infer/dflash2_native.zig");
 const inkling2_adapter = @import("models/inkling2_adapter.zig");
@@ -89,6 +91,506 @@ fn inkling2Loader(
     return inkling2_adapter.load(allocator, model_path, ctx, io);
 }
 
+const Qwen4VTableAdapter = struct {
+    model: *qwen4.Qwen4ServingModel,
+    allocator: std.mem.Allocator,
+    model_path: []const u8,
+    mu: pthread.pthread_mutex_t,
+    start_pos: usize = 0,
+    /// P4 single-slot bounded prefix cache snapshot (all 40 layers + PLE + QSA).
+    prefix_snap: ?qwen4.Qwen4StateSnapshot = null,
+    /// P3 lazy-loaded ViT tower (`model.vision_tower.*`).
+    vit: ?*qwen38_vit.Qwen38Vit = null,
+    vit_weights: ?std.StringHashMap(Array) = null,
+    vision_ops: generation.VisionOps = .{
+        .image_token_id = 248056,
+        .inspectImage = &visionInspectImage,
+        .processImage = &visionProcessImage,
+        .prefill = &visionPrefill,
+    },
+    /// P5 DFlash2 speculative drafter (reuses `qwen38_dflash2.DFlash2`).
+    dflash2: ?*qwen38_dflash2.DFlash2 = null,
+    df2_ctx: ?qwen38_dflash2.DFlash2Context = null,
+    df2_embed_bf16: ?Array = null, // lazily dequantized [vocab, 2048] bf16
+    df2_block: [7]u32 = undefined,
+    df2_block_len: usize = 0,
+    df2_block_idx: usize = 0,
+    mtp_ops: generation.MtpOps = .{
+        .enable = &mtpEnable,
+        .prefill = &mtpPrefill,
+        .draft = &mtpDraft,
+        .draftGreedy = &mtpDraftGreedy,
+        .verify = &mtpVerify,
+        .verifyLogits = &mtpVerifyLogits,
+        .verifyArgmax = &mtpVerifyArgmax,
+        .verifyHidden = &mtpVerifyHidden,
+        .commit = &mtpCommit,
+        .rollback = &mtpRollback,
+        .freeVerify = &mtpFreeVerify,
+        .num_drafts = 0,
+    },
+
+    const default_qwen4_dflash2_dir = "/Users/zouyee/models/Qwen4-35B-A3B-Dflash2";
+
+    fn mtpEnable(ctx_ptr: *anyopaque, num_drafts: usize) anyerror!bool {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        _ = num_drafts;
+        if (self.dflash2 != null) return true;
+
+        const dir: []const u8 = if (std.c.getenv("DMLX_QWEN4_DFLASH2_DIR")) |d|
+            std.mem.span(d)
+        else
+            default_qwen4_dflash2_dir;
+
+        const m = try self.allocator.create(qwen38_dflash2.DFlash2);
+        errdefer self.allocator.destroy(m);
+        m.* = qwen38_dflash2.DFlash2.load(self.allocator, self.model.ctx, dir, 0) catch |err| {
+            std.log.warn("[qwen4] DFlash2 load failed at {s} ({}; set DMLX_QWEN4_DFLASH2_DIR)", .{ dir, err });
+            self.allocator.destroy(m);
+            return false;
+        };
+        errdefer m.deinit();
+
+        self.df2_ctx = try qwen38_dflash2.DFlash2Context.init(self.allocator, self.model.ctx, m);
+        errdefer if (self.df2_ctx) |*dc| dc.deinit();
+
+        // Lazily dequantize embed_tokens for fast DFlash2 block embedding lookup
+        const et = self.model.embed_tokens;
+        self.df2_embed_bf16 = if (et.scales) |sc|
+            try quantize_mod.dequantize(self.model.ctx, .{
+                .data = et.weight,
+                .scales = sc,
+                .biases = et.biases.?,
+                .config = .{ .bits = @intCast(et.bits), .group_size = et.group_size, .mode = .affine },
+                .original_shape = &.{},
+            })
+        else
+            try ops.copy(self.model.ctx, et.weight);
+
+        self.dflash2 = m;
+        self.mtp_ops.num_drafts = m.cfg.block_size - 1;
+        std.log.info("[qwen4] DFlash2 loaded from {s} (block_size={d}, taps={any})", .{
+            dir,
+            m.cfg.block_size,
+            m.cfg.target_layer_ids[0..m.cfg.target_layer_count],
+        });
+        return true;
+    }
+
+    fn mtpPrefill(ctx_ptr: *anyopaque, ids: []const u32) anyerror!generation.MtpStepOut {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const m = self.dflash2 orelse return error.DFlash2NotEnabled;
+        self.model.reset();
+        self.df2_ctx.?.reset();
+        self.df2_block_len = 0;
+        self.df2_block_idx = 0;
+
+        const tap_ids = m.cfg.target_layer_ids[0..m.cfg.target_layer_count];
+        var out = try self.model.forwardTokensTapped(ids, true, tap_ids);
+        defer out.tap_hidden.deinit();
+        errdefer out.logits.deinit();
+
+        try self.df2_ctx.?.observe(out.tap_hidden);
+        self.start_pos = ids.len;
+
+        const vocab: i32 = out.logits.shape()[2];
+        var flat_bf16 = try ops.reshape(self.model.ctx, out.logits, &[_]i32{vocab});
+        out.logits.deinit();
+        defer flat_bf16.deinit();
+        const flat_logits = try ops.astype(self.model.ctx, flat_bf16, .float32);
+        const dummy_h = try Array.zeros(self.allocator, &[_]i32{ 1, 1 }, .bfloat16);
+        return .{ .logits = flat_logits, .hidden = dummy_h };
+    }
+
+    fn df2ComputeBlock(self: *Qwen4VTableAdapter, anchor_gpu: Array) !void {
+        const m = self.dflash2.?;
+        const ctx = self.model.ctx;
+        const P: i32 = @intCast(m.cfg.block_size - 1);
+        const H: i32 = @intCast(m.cfg.hidden_size);
+
+        const mask_ids = try self.allocator.alloc(i32, @intCast(P));
+        defer self.allocator.free(mask_ids);
+        for (mask_ids) |*t| t.* = @intCast(m.cfg.mask_token_id);
+        var mask_arr = try Array.fromData(self.allocator, i32, mask_ids, &[_]i32{P});
+        defer mask_arr.deinit();
+        var block_ids = try shape_mod.concatenateAxis(ctx, &[_]Array{ anchor_gpu, mask_arr }, 0);
+        defer block_ids.deinit();
+
+        var ring = &self.df2_ctx.?;
+        const mask: ?Array = if (ring.isCompact()) null else try ring.draftMask();
+        defer if (mask) |mk| mk.deinit();
+
+        var hidden_full = try qwen38_dflash2.blockHiddenRingOpt(ctx, m, ring, self.df2_embed_bf16.?, block_ids, mask);
+        defer hidden_full.deinit();
+        var draft_hidden = try ops.slice(ctx, hidden_full, &[_]i32{ 0, 1, 0 }, &[_]i32{ 1, 1 + P, H }, &[_]i32{ 1, 1, 1 });
+        defer draft_hidden.deinit();
+        var logits = try self.model.lm_head.apply(ctx, draft_hidden);
+        defer logits.deinit();
+        var tokens_gpu = try qwen38_dflash2.selectGreedyGpu(ctx, m, draft_hidden, logits, anchor_gpu);
+        defer tokens_gpu.deinit();
+        try tokens_gpu.eval();
+        const ts = try tokens_gpu.dataSlice(i32);
+        const take: usize = @min(ts.len, self.df2_block.len);
+        for (0..take) |i| self.df2_block[i] = @intCast(ts[i]);
+        self.df2_block_len = take;
+        self.df2_block_idx = 0;
+    }
+
+    fn mtpDraft(ctx_ptr: *anyopaque, hidden: Array, token: u32) anyerror!generation.MtpStepOut {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        if (self.df2_block_idx >= self.df2_block_len) {
+            var tok_gpu = try Array.fromData(self.allocator, i32, &[_]i32{@intCast(token)}, &[_]i32{1});
+            defer tok_gpu.deinit();
+            try self.df2ComputeBlock(tok_gpu);
+        }
+        const tok = self.df2_block[self.df2_block_idx];
+        self.df2_block_idx += 1;
+        // One-hot peak logits for the selected draft token (greedy selector)
+        const v: usize = @intCast(self.model.cfg.vocab_size);
+        const buf = try self.allocator.alloc(f32, v);
+        defer self.allocator.free(buf);
+        @memset(buf, -1e9);
+        if (tok < v) buf[tok] = 0.0;
+        const logits = try Array.fromData(self.allocator, f32, buf, &[_]i32{@intCast(v)});
+        const h = try ops.copy(self.model.ctx, hidden);
+        return .{ .logits = logits, .hidden = h };
+    }
+
+    fn mtpDraftGreedy(ctx_ptr: *anyopaque, hidden: Array, tok_gpu: Array) anyerror!generation.MtpGreedyDraftOut {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        if (self.df2_block_idx >= self.df2_block_len) {
+            try self.df2ComputeBlock(tok_gpu);
+        }
+        const tok = self.df2_block[self.df2_block_idx];
+        self.df2_block_idx += 1;
+        const t = try Array.fromData(self.allocator, i32, &[_]i32{@intCast(tok)}, &[_]i32{1});
+        errdefer t.deinit();
+        const h = try ops.copy(self.model.ctx, hidden);
+        return .{ .tok_gpu = t, .hidden = h };
+    }
+
+    fn mtpVerify(ctx_ptr: *anyopaque, ids: []const u32) anyerror!generation.MtpVerifyHandle {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const m = self.dflash2 orelse return error.DFlash2NotEnabled;
+        const tap_ids = m.cfg.target_layer_ids[0..m.cfg.target_layer_count];
+        const v = try self.allocator.create(qwen4.Qwen4VerifyOut);
+        errdefer self.allocator.destroy(v);
+        v.* = try self.model.forwardVerify(ids, tap_ids);
+        return @ptrCast(v);
+    }
+
+    fn mtpVerifyLogits(ctx_ptr: *anyopaque, handle: generation.MtpVerifyHandle, i: usize) anyerror!Array {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const v: *qwen4.Qwen4VerifyOut = @ptrCast(@alignCast(handle));
+        const vocab: i32 = v.logits.shape()[2];
+        const ii: i32 = @intCast(i);
+        var sl = try ops.slice(self.model.ctx, v.logits, &[_]i32{ 0, ii, 0 }, &[_]i32{ 1, ii + 1, vocab }, &[_]i32{ 1, 1, 1 });
+        defer sl.deinit();
+        var flat = try ops.reshape(self.model.ctx, sl, &[_]i32{vocab});
+        defer flat.deinit();
+        return ops.astype(self.model.ctx, flat, .float32);
+    }
+
+    fn mtpVerifyArgmax(ctx_ptr: *anyopaque, handle: generation.MtpVerifyHandle) anyerror!Array {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const v: *qwen4.Qwen4VerifyOut = @ptrCast(@alignCast(handle));
+        const ctx = self.model.ctx;
+        const L: i32 = v.logits.shape()[1];
+        const vocab: i32 = v.logits.shape()[2];
+        const f32l = try ops.astype(ctx, v.logits, .float32);
+        defer f32l.deinit();
+        const flat = try ops.reshape(ctx, f32l, &[_]i32{ L, vocab });
+        defer flat.deinit();
+        return reduce_mod.argmaxAxis(ctx, flat, -1, false); // [L] i32
+    }
+
+    fn mtpVerifyHidden(ctx_ptr: *anyopaque, handle: generation.MtpVerifyHandle, i: usize) anyerror!Array {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = handle;
+        _ = i;
+        return Array.zeros(self.allocator, &[_]i32{ 1, 1 }, .bfloat16);
+    }
+
+    fn mtpCommit(ctx_ptr: *anyopaque, handle: generation.MtpVerifyHandle, accepted: usize, _: []const u32) void {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const v: *qwen4.Qwen4VerifyOut = @ptrCast(@alignCast(handle));
+        self.model.commitVerify(v, accepted) catch |err| {
+            std.log.err("[qwen4] DFlash2 commitVerify failed: {}", .{err});
+        };
+        if (accepted > 0) {
+            if (v.tap_hidden) |th| {
+                const cols = th.shape()[2];
+                var sl = ops.slice(self.model.ctx, th, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, @intCast(accepted), cols }, &[_]i32{ 1, 1, 1 }) catch null;
+                if (sl) |*s_arr| {
+                    defer s_arr.deinit();
+                    self.df2_ctx.?.observeDecode(s_arr.*) catch {};
+                }
+            }
+        }
+        self.start_pos += accepted;
+        self.df2_block_len = 0;
+        self.df2_block_idx = 0;
+    }
+
+    fn mtpRollback(ctx_ptr: *anyopaque, handle: generation.MtpVerifyHandle) void {
+        mtpCommit(ctx_ptr, handle, 0, &.{});
+    }
+
+    fn mtpFreeVerify(ctx_ptr: *anyopaque, handle: generation.MtpVerifyHandle) void {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        const v: *qwen4.Qwen4VerifyOut = @ptrCast(@alignCast(handle));
+        v.deinit();
+        self.allocator.destroy(v);
+    }
+
+    fn ensureVit(self: *Qwen4VTableAdapter) !*qwen38_vit.Qwen38Vit {
+        if (self.vit) |v| return v;
+        if (self.model.cfg.vision.depth == 0) return error.VisionNotSupported;
+        var index = try safetensors_reader.loadOrBuildIndex(self.allocator, self.model_path);
+        defer index.deinit();
+        var map = std.StringHashMap(Array).init(self.allocator);
+        errdefer {
+            var it0 = map.iterator();
+            while (it0.next()) |e| {
+                self.allocator.free(e.key_ptr.*);
+                e.value_ptr.deinit();
+            }
+            map.deinit();
+        }
+        var it = index.entries.iterator();
+        var n_tensors: usize = 0;
+        while (it.next()) |entry| {
+            const name = entry.key_ptr.*;
+            const stripped: []const u8 = if (std.mem.startsWith(u8, name, "model.vision_tower."))
+                name["model.".len..]
+            else if (std.mem.startsWith(u8, name, "vision_tower."))
+                name
+            else
+                continue;
+            try map.put(try self.allocator.dupe(u8, stripped), try index.loadTensor(name));
+            n_tensors += 1;
+        }
+        if (n_tensors == 0) return error.VisionNotSupported;
+        const cv = self.model.cfg.vision;
+        const vcfg = qwen38_vit.Qwen38VitConfig{
+            .depth = cv.depth,
+            .hidden = @intCast(cv.hidden),
+            .heads = @intCast(cv.heads),
+            .intermediate = @intCast(cv.intermediate),
+            .patch = @intCast(cv.patch),
+            .temporal_patch = @intCast(cv.temporal_patch),
+            .merge = @intCast(cv.merge),
+            .out_hidden = @intCast(cv.out_hidden),
+            .num_pos = @intCast(cv.num_pos),
+            .in_ch = @intCast(cv.in_ch),
+        };
+        const v = try self.allocator.create(qwen38_vit.Qwen38Vit);
+        errdefer self.allocator.destroy(v);
+        v.* = try qwen38_vit.Qwen38Vit.init(self.allocator, self.model.ctx, vcfg, &map);
+        self.vit = v;
+        self.vit_weights = map;
+        std.log.info("[qwen4] vision tower loaded: {d} tensors", .{n_tensors});
+        return v;
+    }
+
+    fn visionInspectImage(ctx_ptr: *anyopaque, image: generation.VisionImage) anyerror!generation.VisionImageInfo {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        var pp = switch (image) {
+            .path => |p| try qwen38_preprocess.preprocessImageFile(self.allocator, self.model.ctx, p),
+            .bytes => |b| try qwen38_preprocess.preprocessImageBytes(self.allocator, self.model.ctx, b),
+        };
+        defer pp.deinit();
+        const merge: i32 = @intCast(self.model.cfg.vision.merge);
+        return .{
+            .block = .{ pp.grid_thw[0], @divExact(pp.grid_thw[1], merge), @divExact(pp.grid_thw[2], merge) },
+            .n_pads = pp.n_image_pad,
+        };
+    }
+
+    fn visionProcessImage(ctx_ptr: *anyopaque, image: generation.VisionImage) anyerror!generation.VisionImageOut {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const vit = try self.ensureVit();
+        _ = c.c.mlx_set_default_stream(self.model.ctx.stream.inner);
+        var pp = switch (image) {
+            .path => |p| try qwen38_preprocess.preprocessImageFile(self.allocator, self.model.ctx, p),
+            .bytes => |b| try qwen38_preprocess.preprocessImageBytes(self.allocator, self.model.ctx, b),
+        };
+        defer pp.deinit();
+        const feats = try vit.forward(pp.pixels, pp.grid_thw[0], pp.grid_thw[1], pp.grid_thw[2]);
+        errdefer feats.deinit();
+        const merge: i32 = @intCast(self.model.cfg.vision.merge);
+        return .{
+            .features = feats,
+            .block = .{ pp.grid_thw[0], @divExact(pp.grid_thw[1], merge), @divExact(pp.grid_thw[2], merge) },
+            .n_pads = pp.n_image_pad,
+        };
+    }
+
+    fn visionPrefill(ctx_ptr: *anyopaque, ids: []const u32, vision: generation.VisionData) anyerror!Array {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const feats = [_]Array{vision.features};
+        const logits = try self.model.forwardVisionPrefill(ids, &feats, vision.blocks);
+        self.start_pos = ids.len;
+        return logits;
+    }
+
+    fn forward(ctx_ptr: *anyopaque, input: Array, mask: ?Array, caches: ?[]KVCacheStrategy) anyerror!Array {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        _ = mask;
+        try input.eval();
+        const shape = input.shape();
+        const len: usize = @intCast(shape[1]);
+        const ids_u32 = try input.dataSlice(u32);
+        const ids = try self.allocator.dupe(u32, ids_u32);
+        defer self.allocator.free(ids);
+
+        _ = caches;
+        if (len > 1) {
+            // P4 prefix cache check: if the incoming prompt extends our saved
+            // snapshot, restore all 40 layers' states and only prefill the suffix!
+            var suffix = ids;
+            if (self.prefix_snap) |*snap| {
+                if (snap.tokens.len > 0 and ids.len > snap.tokens.len and
+                    std.mem.eql(u32, ids[0..snap.tokens.len], snap.tokens))
+                {
+                    try self.model.restoreState(snap);
+                    self.start_pos = snap.tokens.len;
+                    suffix = ids[snap.tokens.len..];
+                    std.log.info("[qwen4] prefix cache HIT ({d}/{d} tokens), prefilling {d} suffix tokens", .{
+                        snap.tokens.len,
+                        ids.len,
+                        suffix.len,
+                    });
+                } else {
+                    self.model.reset();
+                    self.start_pos = 0;
+                }
+            } else if (self.start_pos > 0) {
+                self.model.reset();
+                self.start_pos = 0;
+            }
+            // Save/update single-slot bounded snapshot for prompts >= 128 tokens.
+            // Snapshot at `ids.len - 4` (before `<|im_start|>assistant\n<think>`)
+            // so multi-turn follow-ups (`warm_8k`) share the exact token prefix!
+            if (ids.len >= 128 and suffix.len > 4) {
+                const split = suffix.len - 4;
+                const pre_logits = try self.model.forwardTokens(suffix[0..split], true, null);
+                pre_logits.deinit();
+                self.start_pos += split;
+                if (self.model.snapshotState(ids[0 .. ids.len - 4])) |new_snap| {
+                    if (self.prefix_snap) |*old| old.deinit();
+                    self.prefix_snap = new_snap;
+                } else |_| {}
+                const logits = try self.model.forwardTokens(suffix[split..], true, null);
+                self.start_pos += suffix.len - split;
+                return logits;
+            }
+            const logits = try self.model.forwardTokens(suffix, true, null);
+            self.start_pos += suffix.len;
+            return logits;
+        }
+        const logits = try self.model.forwardTokens(ids, true, null);
+        self.start_pos += len;
+        return logits;
+    }
+
+    fn deinitFn(ctx_ptr: *anyopaque, allocator: std.mem.Allocator) void {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_destroy(&self.mu);
+        if (self.prefix_snap) |*ps| ps.deinit();
+        if (self.df2_embed_bf16) |*eb| eb.deinit();
+        if (self.df2_ctx) |*dc| dc.deinit();
+        if (self.dflash2) |m| {
+            m.deinit();
+            allocator.destroy(m);
+        }
+        if (self.vit) |v| {
+            v.deinit();
+            allocator.destroy(v);
+        }
+        if (self.vit_weights) |*vw| {
+            var it = vw.iterator();
+            while (it.next()) |e| {
+                allocator.free(e.key_ptr.*);
+                e.value_ptr.deinit();
+            }
+            vw.deinit();
+        }
+        allocator.free(self.model_path);
+        self.model.deinit();
+        allocator.destroy(self.model);
+        allocator.destroy(self);
+    }
+};
+
+fn qwen4Loader(
+    allocator: std.mem.Allocator,
+    config_json: []const u8,
+    model_path: []const u8,
+    ctx: EagerContext,
+    stream: c.c.mlx_stream,
+    io: std.Io,
+    smelt: deepseek_v4_loader.SmeltConfig,
+) anyerror!ModelVTable {
+    _ = config_json;
+    _ = stream;
+    _ = smelt;
+    const model_ptr = try allocator.create(qwen4.Qwen4ServingModel);
+    errdefer allocator.destroy(model_ptr);
+    model_ptr.* = try qwen4.Qwen4ServingModel.init(allocator, ctx, model_path, io);
+    errdefer model_ptr.deinit();
+
+    const adapter = try allocator.create(Qwen4VTableAdapter);
+    errdefer allocator.destroy(adapter);
+    adapter.* = .{
+        .model = model_ptr,
+        .allocator = allocator,
+        .model_path = try allocator.dupe(u8, model_path),
+        .mu = undefined,
+    };
+    adapter.vision_ops.image_token_id = model_ptr.cfg.image_token_id;
+    _ = pthread.pthread_mutex_init(&adapter.mu, null);
+
+    return .{
+        .forward = &Qwen4VTableAdapter.forward,
+        .mtp = &adapter.mtp_ops,
+        .vision = &adapter.vision_ops,
+        .deinit = &Qwen4VTableAdapter.deinitFn,
+        .config = .{
+            .num_layers = model_ptr.cfg.num_hidden_layers,
+            .num_kv_heads = model_ptr.cfg.num_key_value_heads,
+            .head_dim = model_ptr.cfg.head_dim,
+            .vocab_size = model_ptr.cfg.vocab_size,
+            .hidden_size = model_ptr.cfg.hidden_size,
+        },
+        .ptr = adapter,
+    };
+}
+
 // ============================================================
 // Compile-time architecture → loader registry
 // ============================================================
@@ -106,6 +608,7 @@ pub const model_registry = std.StaticStringMap(ModelLoader).initComptime(.{
     .{ "LlavaForConditionalGeneration", llavaLoader },
     .{ "Glm5NextForConditionalGeneration", glm53Loader },
     .{ "Qwen3_5ForConditionalGeneration", qwen38Loader },
+    .{ "Qwen4MoeForConditionalGeneration", qwen4Loader },
     .{ "Inkling2LoopForConditionalGeneration", inkling2Loader },
 });
 
@@ -123,6 +626,7 @@ pub const supported_architectures = [_][]const u8{
     "LlavaForConditionalGeneration",
     "Glm5NextForConditionalGeneration",
     "Qwen3_5ForConditionalGeneration",
+    "Qwen4MoeForConditionalGeneration",
     "Inkling2LoopForConditionalGeneration",
 };
 

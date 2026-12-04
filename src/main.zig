@@ -677,6 +677,9 @@ fn detectChatTemplate(allocator: std.mem.Allocator, config_json: []const u8) roo
         return root.tokenizer.ChatTemplate.initGlm(allocator);
     }
     // Check architectures field
+    if (std.mem.indexOf(u8, config_json, "\"qwen4") != null or std.mem.indexOf(u8, config_json, "Qwen4Moe") != null) {
+        return root.tokenizer.ChatTemplate.initQwen4(allocator);
+    }
     const arch_key = "\"architectures\"";
     if (std.mem.indexOf(u8, config_json, arch_key)) |idx| {
         const rest = config_json[idx..];
