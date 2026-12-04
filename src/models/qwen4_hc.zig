@@ -173,11 +173,49 @@ const hc_combine_src =
     \\
 ;
 
+const hc_combine_rmsnorm_src =
+    \\    const uint tid = thread_position_in_threadgroup.x;
+    \\    const uint grp = threadgroup_position_in_grid.y;
+    \\    const uint s = threadgroup_position_in_grid.z;
+    \\    const uint base = (s * 4 + grp) * 2048;
+    \\    const uint wbase = grp * 2048;
+    \\    const float inj_c = float(inj[s * 4 + grp]);
+    \\    float sum_sq = 0.0f;
+    \\    float vals[8];
+    \\    for (uint i = 0; i < 8; ++i) {
+    \\        uint idx = tid + i * 256;
+    \\        bfloat16_t sc = bfloat16_t(float(branch[s * 2048 + idx]) * inj_c);
+    \\        bfloat16_t ho = bfloat16_t(float(h[base + idx]) + float(sc));
+    \\        h_out[base + idx] = ho;
+    \\        float v = float(ho);
+    \\        vals[i] = v;
+    \\        sum_sq += v * v;
+    \\    }
+    \\    sum_sq = metal::simd_sum(sum_sq);
+    \\    threadgroup float shared[8];
+    \\    if ((tid & 31) == 0) shared[tid >> 5] = sum_sq;
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    if (tid < 32) {
+    \\        float v = (tid < 8) ? shared[tid] : 0.0f;
+    \\        v = metal::simd_sum(v);
+    \\        if (tid == 0) shared[0] = metal::rsqrt(v / 2048.0f + 1e-6f);
+    \\    }
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    float inv_rms = shared[0];
+    \\    for (uint i = 0; i < 8; ++i) {
+    \\        uint idx = tid + i * 256;
+    \\        bfloat16_t n = bfloat16_t(vals[i] * inv_rms);
+    \\        normed_out[base + idx] = bfloat16_t(float(n) * float(w[wbase + idx]));
+    \\    }
+    \\
+;
+
 const HcKernels = struct {
     rmsnorm: c.c.mlx_fast_metal_kernel,
     down_act: c.c.mlx_fast_metal_kernel,
     gate_mix: c.c.mlx_fast_metal_kernel,
     combine: c.c.mlx_fast_metal_kernel,
+    combine_rmsnorm: c.c.mlx_fast_metal_kernel,
 };
 
 var hc_kernels: ?HcKernels = null;
@@ -212,7 +250,11 @@ fn getHcKernels() ?HcKernels {
         hc_kernels_broken = true;
         return null;
     };
-    hc_kernels = .{ .rmsnorm = k1, .down_act = k2, .gate_mix = k3, .combine = k4 };
+    const k5 = buildKernel("qwen4_hc_combine_rmsnorm", &.{ "h", "branch", "inj", "w" }, &.{ "h_out", "normed_out" }, hc_combine_rmsnorm_src) catch {
+        hc_kernels_broken = true;
+        return null;
+    };
+    hc_kernels = .{ .rmsnorm = k1, .down_act = k2, .gate_mix = k3, .combine = k4, .combine_rmsnorm = k5 };
     return hc_kernels.?;
 }
 
@@ -424,6 +466,55 @@ pub const HyperConnection = struct {
 
         const inj = try ops.multiply(ctx, sig_inj, two_t);
         return .{ .mixed = mixed, .inject = inj };
+    }
+
+    /// Runs `forward` given pre-computed `normed` (`[1, S, 8192]` bf16) from `combineAndNorm`.
+    pub fn forwardFromNormed(self: *const HyperConnection, ctx: EagerContext, normed: Array) !MixOutput {
+        const s = normed.shape()[1];
+        const ks = getHcKernels().?;
+        var down_all = try self.down.apply(ctx, normed);
+        defer down_all.deinit();
+
+        if (self.has_inject) {
+            const pair = try applyMetal2(ctx, ks.down_act, &.{down_all}, &.{ 1, s, 256 }, &.{ 1, s, 4 }, 288, s, 1, 288, 1, 1);
+            var act_low = pair[0];
+            defer act_low.deinit();
+            var inj = pair[1];
+            errdefer inj.deinit();
+
+            var up_out = try self.up.apply(ctx, act_low);
+            defer up_out.deinit();
+
+            const mixed = try applyMetal1(ctx, ks.gate_mix, &.{ up_out, normed }, &.{ 1, s, 2048 }, 2048, s, 1, 256, 1, 1);
+            return .{ .mixed = mixed, .inject = inj };
+        } else {
+            var inv_hc = try ops.scalarF32(ctx, 0.25);
+            defer inv_hc.deinit();
+            var inv_hc_t = try ops.astype(ctx, inv_hc, down_all.dtype());
+            defer inv_hc_t.deinit();
+            var scaled_low = try ops.multiply(ctx, down_all, inv_hc_t);
+            defer scaled_low.deinit();
+            var act_low = try activations.silu(ctx, scaled_low);
+            defer act_low.deinit();
+            var up_out = try self.up.apply(ctx, act_low);
+            defer up_out.deinit();
+            const mixed = try applyMetal1(ctx, ks.gate_mix, &.{ up_out, normed }, &.{ 1, s, 2048 }, 2048, s, 1, 256, 1, 1);
+            return .{ .mixed = mixed, .inject = null };
+        }
+    }
+
+    /// Fused `combine(h, branch, inject)` + next HyperConnection's `groupedRmsNorm(h_out, next_w)`.
+    pub fn combineAndNorm(self: *const HyperConnection, ctx: EagerContext, h: Array, branch: Array, inject: Array, next_w: Array) ![2]Array {
+        const s = h.shape()[1];
+        if (h.shape()[0] == 1 and self.hc_count == 4 and self.hidden_size == 2048 and h.dtype() == .bfloat16) {
+            if (getHcKernels()) |ks| {
+                return applyMetal2(ctx, ks.combine_rmsnorm, &.{ h, branch, inject, next_w }, &.{ 1, s, 8192 }, &.{ 1, s, 8192 }, 256, 4, s, 256, 1, 1);
+            }
+        }
+        var h_out = try self.combine(ctx, h, branch, inject);
+        errdefer h_out.deinit();
+        const normed = try groupedRmsNorm(ctx, h_out, next_w, self.hc_count, self.hidden_size, self.rms_norm_eps);
+        return .{ h_out, normed };
     }
 
     pub fn combine(self: *const HyperConnection, ctx: EagerContext, h: Array, branch: Array, inject: Array) !Array {

@@ -439,6 +439,18 @@ pub const Qwen4LinearAttn = struct {
     }
 };
 
+const qwen4_full_out_gate_src =
+    \\    const uint d = thread_position_in_grid.x;
+    \\    const uint h = thread_position_in_grid.y;
+    \\    const uint s = thread_position_in_grid.z;
+    \\    const uint S = (uint)s_len[0];
+    \\    bfloat16_t a = attn[(h * S + s) * 256 + d];
+    \\    float g = float(all_proj[s * 9792 + h * 512 + 256 + d]);
+    \\    bfloat16_t gs = bfloat16_t(1.0f / (1.0f + metal::exp(-g)));
+    \\    out[(s * 16 + h) * 256 + d] = bfloat16_t(float(a) * float(gs));
+    \\
+;
+
 const qwen4_gdn_conv_silu_src =
     \\    const uint ch = thread_position_in_grid.x;
     \\    const uint t = thread_position_in_grid.y;
@@ -528,10 +540,19 @@ const GdnFrontTailKernels = struct {
     norm_qk_split: c.c.mlx_fast_metal_kernel,
     gates: c.c.mlx_fast_metal_kernel,
     out_gate: c.c.mlx_fast_metal_kernel,
+    full_out_gate: c.c.mlx_fast_metal_kernel,
 };
 
 var qwen4_gdn_ft_kernels: ?GdnFrontTailKernels = null;
 var qwen4_gdn_ft_broken: bool = false;
+var qwen4_s1_arr: ?Array = null;
+
+fn getS1Arr(allocator: std.mem.Allocator) !Array {
+    if (qwen4_s1_arr) |a| return a;
+    const a = try Array.fromData(allocator, i32, &[_]i32{1}, &[_]i32{1});
+    qwen4_s1_arr = a;
+    return a;
+}
 
 fn buildMlxKernel(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, src: [*:0]const u8) !c.c.mlx_fast_metal_kernel {
     const in_vec = c.c.mlx_vector_string_new();
@@ -562,7 +583,11 @@ fn getQwen4GdnFtKernels() ?GdnFrontTailKernels {
         qwen4_gdn_ft_broken = true;
         return null;
     };
-    qwen4_gdn_ft_kernels = .{ .conv_silu = k1, .norm_qk_split = k2, .gates = k3, .out_gate = k4 };
+    const k5 = buildMlxKernel("qwen4_full_out_gate", &.{ "attn", "all_proj", "s_len" }, &.{"out"}, qwen4_full_out_gate_src) catch {
+        qwen4_gdn_ft_broken = true;
+        return null;
+    };
+    qwen4_gdn_ft_kernels = .{ .conv_silu = k1, .norm_qk_split = k2, .gates = k3, .out_gate = k4, .full_out_gate = k5 };
     return qwen4_gdn_ft_kernels.?;
 }
 
@@ -653,8 +678,14 @@ fn runQwen4GdnWide(
     s_len: i32,
 ) !?GdnWideOut {
     const kernel = getQwen4GdnWideKernel(allocator) orelse return null;
-    var s_arr = try Array.fromData(allocator, i32, &[_]i32{s_len}, &[_]i32{1});
-    defer s_arr.deinit();
+    var s_arr_owned: ?Array = null;
+    defer if (s_arr_owned) |*a| a.deinit();
+    const s_arr = if (s_len == 1)
+        try getS1Arr(allocator)
+    else blk: {
+        s_arr_owned = try Array.fromData(allocator, i32, &[_]i32{s_len}, &[_]i32{1});
+        break :blk s_arr_owned.?;
+    };
 
     const cfg = c.c.mlx_fast_metal_kernel_config_new();
     defer c.c.mlx_fast_metal_kernel_config_free(cfg);
@@ -926,6 +957,36 @@ pub const Qwen4FullAttn = struct {
         };
         defer attn.deinit();
 
+        if (self.n_heads == 16 and self.head_dim == 256 and dt == .bfloat16) {
+            if (getQwen4GdnFtKernels()) |ft| {
+                var s_arr_owned: ?Array = null;
+                defer if (s_arr_owned) |*a| a.deinit();
+                const s_arr = if (s == 1)
+                    try getS1Arr(allocator)
+                else blk: {
+                    s_arr_owned = try Array.fromData(allocator, i32, &[_]i32{s}, &[_]i32{1});
+                    break :blk s_arr_owned.?;
+                };
+                const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 256, 16, s));
+                try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+                try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 4096 }, 3, c.c.MLX_BFLOAT16));
+                const in_v = c.c.mlx_vector_array_new();
+                defer _ = c.c.mlx_vector_array_free(in_v);
+                for ([_]Array{ attn, all_proj, s_arr }) |inp|
+                    try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
+                var out_v = c.c.mlx_vector_array_new();
+                defer _ = c.c.mlx_vector_array_free(out_v);
+                try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, ft.full_out_gate, in_v, cfg, ctx.stream.inner));
+                var h0 = c.c.mlx_array_new();
+                try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                var gated = Array.fromHandle(h0);
+                defer gated.deinit();
+                return self.o_proj.apply(ctx, gated);
+            }
+        }
+
         var attn_t = try ops.transposeAxes(ctx, attn, &perm); // [1, S, H, D]
         defer attn_t.deinit();
         var attn_flat = try ops.reshape(ctx, attn_t, &[_]i32{ 1, s, self.n_heads * self.head_dim });
@@ -957,7 +1018,7 @@ const qwen4_router_topk8_src =
     \\    uint idxs[8];
     \\    for (uint i = 0; i < 8; ++i) {
     \\        uint idx = lane + i * 32;
-    \\        vals[i] = logits[s * 256 + idx];
+    \\        vals[i] = float(logits[s * 256 + idx]);
     \\        idxs[i] = idx;
     \\    }
     \\    float top_v[8];
@@ -1129,9 +1190,7 @@ pub const Qwen4MoE = struct {
 
         var router_w = try loadRequired(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.gate.weight", .{layer_idx}));
         defer router_w.deinit();
-        var rw_f32 = try ops.astype(ctx, router_w, .float32);
-        defer rw_f32.deinit();
-        var router_w_t_f32 = try ops.transpose(ctx, rw_f32);
+        var router_w_t_f32 = try ops.transpose(ctx, router_w);
         errdefer router_w_t_f32.deinit();
         try router_w_t_f32.eval();
 
@@ -1178,10 +1237,8 @@ pub const Qwen4MoE = struct {
         const s: i32 = x.shape()[1];
         const dt = x.dtype();
 
-        // Router logits in fp32 (pre-transposed & pre-cast weight!)
-        var x_f32 = try ops.astype(ctx, x, .float32);
-        defer x_f32.deinit();
-        var logits = try ops.matmul(ctx, x_f32, self.router_w_t_f32); // [1, S, 256] f32
+        // Router logits in bf16 (pre-transposed weight, -40 MB/tok & -40 astype ops!)
+        var logits = try ops.matmul(ctx, x, self.router_w_t_f32); // [1, S, 256] bf16
         defer logits.deinit();
 
         const mk_opt = if (self.top_k == 8 and self.hidden_size == 2048 and dt == .bfloat16) getQwen4MoeKernels() else null;
@@ -1951,18 +2008,29 @@ pub const Qwen4ServingModel = struct {
 
         var h = try ops.tile(self.ctx, h0, &[_]i32{ 1, 1, @intCast(self.cfg.hc_count) }); // [1, S, 8192]
         errdefer h.deinit();
+        var pre_normed: ?Array = null;
+        defer if (pre_normed) |*pn| pn.deinit();
 
         var tag_buf: [32]u8 = undefined;
         for (self.layers, 0..) |*layer, li| {
             // 1. Optional PLE (layer 1)
             if (layer.ple) |*ple| {
+                if (pre_normed) |*pn| {
+                    pn.deinit();
+                    pre_normed = null;
+                }
                 const h_ple = try ple.forward(self.allocator, self.ctx, h, ids, &self.states[li].ple.?);
                 h.deinit();
                 h = h_ple;
             }
 
-            // 2. Attention / GDN hyper-connection -> mixer -> combine
-            var attn_mix = try layer.attn_hc.forward(self.ctx, h);
+            // 2. Attention / GDN hyper-connection -> mixer -> fused combine + mlp rmsnorm
+            var attn_mix = if (pre_normed) |*pn| blk: {
+                const m = try layer.attn_hc.forwardFromNormed(self.ctx, pn.*);
+                pn.deinit();
+                pre_normed = null;
+                break :blk m;
+            } else try layer.attn_hc.forward(self.ctx, h);
             defer attn_mix.deinit();
             // DFlash2 tap: layer `li`'s attn_hc mixed output is the tap for target `li - 1`
             if (tap) |t| try t.maybeCapture(self.ctx, li, attn_mix.mixed);
@@ -1973,20 +2041,36 @@ pub const Qwen4ServingModel = struct {
             };
             defer attn_out.deinit();
 
-            const h_after_attn = try layer.attn_hc.combine(self.ctx, h, attn_out, attn_mix.inject.?);
+            const attn_pair = try layer.attn_hc.combineAndNorm(self.ctx, h, attn_out, attn_mix.inject.?, layer.mlp_hc.hc_norm);
             h.deinit();
-            h = h_after_attn;
+            h = attn_pair[0];
+            var mlp_normed = attn_pair[1];
 
-            // 3. MoE hyper-connection -> MoE -> combine
-            var mlp_mix = try layer.mlp_hc.forward(self.ctx, h);
+            // 3. MoE hyper-connection -> MoE -> fused combine + next rmsnorm
+            var mlp_mix = try layer.mlp_hc.forwardFromNormed(self.ctx, mlp_normed);
+            mlp_normed.deinit();
             defer mlp_mix.deinit();
 
             var moe_out = try layer.moe.forward(self.ctx, mlp_mix.mixed);
             defer moe_out.deinit();
 
-            const h_after_mlp = try layer.mlp_hc.combine(self.ctx, h, moe_out, mlp_mix.inject.?);
-            h.deinit();
-            h = h_after_mlp;
+            const next_w: ?Array = if (li + 1 < self.layers.len)
+                (if (self.layers[li + 1].ple == null) self.layers[li + 1].attn_hc.hc_norm else null)
+            else if (compute_logits)
+                self.final_mixer.hc_norm
+            else
+                null;
+
+            if (next_w) |nw| {
+                const mlp_pair = try layer.mlp_hc.combineAndNorm(self.ctx, h, moe_out, mlp_mix.inject.?, nw);
+                h.deinit();
+                h = mlp_pair[0];
+                pre_normed = mlp_pair[1];
+            } else {
+                const h_after_mlp = try layer.mlp_hc.combine(self.ctx, h, moe_out, mlp_mix.inject.?);
+                h.deinit();
+                h = h_after_mlp;
+            }
 
             if (hook) |hk| {
                 const tag = try std.fmt.bufPrint(&tag_buf, "layer_{d}", .{li});
@@ -1999,7 +2083,12 @@ pub const Qwen4ServingModel = struct {
         }
 
         // 4. Final hyper_connection_mixer (no final norm)
-        var final_mix = try self.final_mixer.forward(self.ctx, h);
+        var final_mix = if (pre_normed) |*pn| blk: {
+            const m = try self.final_mixer.forwardFromNormed(self.ctx, pn.*);
+            pn.deinit();
+            pre_normed = null;
+            break :blk m;
+        } else try self.final_mixer.forward(self.ctx, h);
         h.deinit();
         defer final_mix.deinit();
         if (tap) |t| try t.maybeCapture(self.ctx, self.layers.len, final_mix.mixed);
