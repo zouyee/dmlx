@@ -184,6 +184,7 @@ pub const Qwen4LinearAttn = struct {
     in_proj_a: QuantLinear,
     in_proj_b: QuantLinear,
     conv_taps: [4]Array, // [1, 1, qkv_dim] bf16
+    conv_w_f32: Array, // [4, qkv_dim] f32 for fused Metal conv1d
     neg_exp_a_log: Array, // [1, 1, Hv] f32 = -exp(A_log.f32)
     dt_bias: Array, // [1, 1, Hv] f32
     norm_w: Array, // [Dv] bf16 (stored as-is, NOT 1+w)
@@ -202,6 +203,7 @@ pub const Qwen4LinearAttn = struct {
         self.in_proj_a.deinit();
         self.in_proj_b.deinit();
         for (&self.conv_taps) |*t| t.deinit();
+        self.conv_w_f32.deinit();
         self.neg_exp_a_log.deinit();
         self.dt_bias.deinit();
         self.norm_w.deinit();
@@ -234,6 +236,19 @@ pub const Qwen4LinearAttn = struct {
         var conv_taps = try PleLayer.sliceConvTaps(ctx, conv_w, qkv_dim);
         errdefer for (&conv_taps) |*t| t.deinit();
 
+        // Pre-stack conv_taps [4, qkv_dim] f32 for fused Metal conv1d
+        var tap_rows: [4]Array = undefined;
+        var built_tr: usize = 0;
+        defer for (tap_rows[0..built_tr]) |*r| r.deinit();
+        for (0..4) |j| {
+            var r_f32 = try ops.astype(ctx, conv_taps[j], .float32);
+            defer r_f32.deinit();
+            tap_rows[j] = try ops.reshape(ctx, r_f32, &[_]i32{ 1, qkv_dim });
+            built_tr += 1;
+        }
+        var conv_w_f32 = try shape_mod.concatenateAxis(ctx, &tap_rows, 0);
+        errdefer conv_w_f32.deinit();
+
         var a_log = try loadRequired(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.linear_attn.A_log", .{layer_idx}));
         defer a_log.deinit();
         var a_log_f32 = try ops.astype(ctx, a_log, .float32);
@@ -260,6 +275,7 @@ pub const Qwen4LinearAttn = struct {
             .in_proj_a = in_a,
             .in_proj_b = in_b,
             .conv_taps = conv_taps,
+            .conv_w_f32 = conv_w_f32,
             .neg_exp_a_log = neg_exp_a_3d,
             .dt_bias = dt_b_3d,
             .norm_w = norm_w,
@@ -282,6 +298,153 @@ pub const Qwen4LinearAttn = struct {
 
         var qkv_raw = try self.in_proj_qkv.apply(ctx, x);
         defer qkv_raw.deinit();
+
+        // Fast fused Metal GDN path (replaces ~55 eager ops with 5 fused kernels!)
+        if (self.hk == 16 and self.hv == 32 and self.dk == 128 and self.dv == 128 and self.sigmoid_gate and dt == .bfloat16) {
+            if (getQwen4GdnFtKernels()) |ft| {
+                var s_arr = try Array.fromData(allocator, i32, &[_]i32{s}, &[_]i32{1});
+                defer s_arr.deinit();
+
+                var prev_conv = if (state.conv_state) |cs|
+                    try ops.copy(ctx, cs)
+                else
+                    try Array.zeros(allocator, &[_]i32{ 1, 3, self.qkv_dim }, dt);
+                defer prev_conv.deinit();
+
+                // 1. Fused conv1d + silu + new_conv_state
+                var qkv_silu: Array = undefined;
+                var new_conv: Array = undefined;
+                {
+                    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 8192, s, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 8192 }, 3, c.c.MLX_BFLOAT16));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, 3, 8192 }, 3, c.c.MLX_BFLOAT16));
+                    const in_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(in_v);
+                    for ([_]Array{ prev_conv, qkv_raw, self.conv_w_f32, s_arr }) |inp|
+                        try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
+                    var out_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(out_v);
+                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, ft.conv_silu, in_v, cfg, ctx.stream.inner));
+                    var h0 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                    errdefer _ = c.c.mlx_array_free(h0);
+                    var h1 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h1, out_v, 1));
+                    qkv_silu = Array.fromHandle(h0);
+                    new_conv = Array.fromHandle(h1);
+                }
+                defer qkv_silu.deinit();
+                if (state.conv_state) |*old| old.deinit();
+                state.conv_state = new_conv;
+
+                // 2. Fused normalize_qk + v_f32 split
+                var q_norm: Array = undefined;
+                var k_norm: Array = undefined;
+                var v_f32: Array = undefined;
+                {
+                    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 128, 32, s));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 16, 128 }, 4, c.c.MLX_FLOAT32));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 16, 128 }, 4, c.c.MLX_FLOAT32));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 32, 128 }, 4, c.c.MLX_FLOAT32));
+                    const in_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(in_v);
+                    try c.check(c.c.mlx_vector_array_append_value(in_v, qkv_silu.inner));
+                    var out_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(out_v);
+                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, ft.norm_qk_split, in_v, cfg, ctx.stream.inner));
+                    var h0 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                    errdefer _ = c.c.mlx_array_free(h0);
+                    var h1 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h1, out_v, 1));
+                    errdefer _ = c.c.mlx_array_free(h1);
+                    var h2 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h2, out_v, 2));
+                    q_norm = Array.fromHandle(h0);
+                    k_norm = Array.fromHandle(h1);
+                    v_f32 = Array.fromHandle(h2);
+                }
+                defer q_norm.deinit();
+                defer k_norm.deinit();
+                defer v_f32.deinit();
+
+                // 3. Fused gates (g + beta)
+                var a_raw = try self.in_proj_a.apply(ctx, x);
+                defer a_raw.deinit();
+                var b_raw = try self.in_proj_b.apply(ctx, x);
+                defer b_raw.deinit();
+                var g: Array = undefined;
+                var beta: Array = undefined;
+                {
+                    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 32, s, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 32 }, 3, c.c.MLX_FLOAT32));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 32 }, 3, c.c.MLX_FLOAT32));
+                    const in_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(in_v);
+                    for ([_]Array{ a_raw, b_raw, self.neg_exp_a_log, self.dt_bias }) |inp|
+                        try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
+                    var out_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(out_v);
+                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, ft.gates, in_v, cfg, ctx.stream.inner));
+                    var h0 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                    errdefer _ = c.c.mlx_array_free(h0);
+                    var h1 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h1, out_v, 1));
+                    g = Array.fromHandle(h0);
+                    beta = Array.fromHandle(h1);
+                }
+                defer g.deinit();
+                defer beta.deinit();
+
+                // 4. Fused wide simdgroup-per-row delta-rule scan
+                var ssm = if (state.ssm_state) |ss|
+                    try ops.copy(ctx, ss)
+                else
+                    try Array.zeros(allocator, &[_]i32{ 1, self.hv, self.dv, self.dk }, .float32);
+                errdefer ssm.deinit();
+
+                const wide = (try runQwen4GdnWide(allocator, ctx, q_norm, k_norm, v_f32, g, beta, ssm, s)) orelse return error.MlxError;
+                ssm.deinit();
+                if (state.ssm_state) |*old| old.deinit();
+                state.ssm_state = wide.s_out;
+                var y_f32 = wide.y;
+                defer y_f32.deinit();
+
+                // 5. Fused output gated RMSNorm (rms_norm(y) * sigmoid(z))
+                var z_raw = try self.in_proj_z.apply(ctx, x);
+                defer z_raw.deinit();
+                var flat: Array = undefined;
+                {
+                    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 128, 32, s));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 4096 }, 3, c.c.MLX_BFLOAT16));
+                    const in_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(in_v);
+                    for ([_]Array{ y_f32, z_raw, self.norm_w }) |inp|
+                        try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
+                    var out_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(out_v);
+                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, ft.out_gate, in_v, cfg, ctx.stream.inner));
+                    var h0 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                    flat = Array.fromHandle(h0);
+                }
+                defer flat.deinit();
+                return self.out_proj.apply(ctx, flat);
+            }
+        }
 
         // Depthwise causal conv K=4, dilation=1 via 4 slices
         var prev_conv = if (state.conv_state) |cs|
@@ -516,6 +679,133 @@ pub const Qwen4LinearAttn = struct {
         return self.out_proj.apply(ctx, flat);
     }
 };
+
+const qwen4_gdn_conv_silu_src =
+    \\    const uint ch = thread_position_in_grid.x;
+    \\    const uint t = thread_position_in_grid.y;
+    \\    const uint S = (uint)s_len[0];
+    \\    float acc = 0.0f;
+    \\    for (uint j = 0; j < 4; ++j) {
+    \\        uint idx = t + j;
+    \\        float x = (idx < 3) ? float(prev_conv[idx * 8192 + ch]) : float(qkv_raw[(idx - 3) * 8192 + ch]);
+    \\        acc += x * conv_w[j * 8192 + ch];
+    \\    }
+    \\    float xf = float(bfloat16_t(acc));
+    \\    qkv_silu[t * 8192 + ch] = bfloat16_t(xf / (1.0f + metal::exp(-xf)));
+    \\    if (t == S - 1) {
+    \\        for (uint r = 0; r < 3; ++r) {
+    \\            uint idx = S + r;
+    \\            new_conv[r * 8192 + ch] = (idx < 3) ? prev_conv[idx * 8192 + ch] : qkv_raw[(idx - 3) * 8192 + ch];
+    \\        }
+    \\    }
+    \\
+;
+
+const qwen4_gdn_norm_qk_split_src =
+    \\    const uint d = thread_position_in_threadgroup.x;
+    \\    const uint h = threadgroup_position_in_grid.y;
+    \\    const uint t = threadgroup_position_in_grid.z;
+    \\    v_out[(t * 32 + h) * 128 + d] = float(qkv_silu[t * 8192 + 4096 + h * 128 + d]);
+    \\    uint src_off = (h < 16) ? (t * 8192 + h * 128 + d) : (t * 8192 + 2048 + (h - 16) * 128 + d);
+    \\    float val = float(qkv_silu[src_off]);
+    \\    float ssq = metal::simd_sum(val * val);
+    \\    threadgroup float shared[4];
+    \\    if ((d & 31) == 0) shared[d >> 5] = ssq;
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    if (d < 32) {
+    \\        float v = (d < 4) ? shared[d] : 0.0f;
+    \\        v = metal::simd_sum(v);
+    \\        if (d == 0) shared[0] = metal::rsqrt(v / 128.0f + (1e-6f / 128.0f));
+    \\    }
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    bfloat16_t rn = bfloat16_t(val * shared[0]);
+    \\    if (h < 16) {
+    \\        bfloat16_t sc = bfloat16_t(1.0f / 128.0f);
+    \\        q_out[(t * 16 + h) * 128 + d] = float(bfloat16_t(float(rn) * float(sc)));
+    \\    } else {
+    \\        bfloat16_t sc = bfloat16_t(0.0883883476f);
+    \\        k_out[(t * 16 + (h - 16)) * 128 + d] = float(bfloat16_t(float(rn) * float(sc)));
+    \\    }
+    \\
+;
+
+const qwen4_gdn_gates_src =
+    \\    const uint h = thread_position_in_grid.x;
+    \\    const uint t = thread_position_in_grid.y;
+    \\    const uint idx = t * 32 + h;
+    \\    bfloat16_t b_sig = bfloat16_t(1.0f / (1.0f + metal::exp(-float(b_raw[idx]))));
+    \\    beta_out[idx] = float(b_sig);
+    \\    float ap = float(a_raw[idx]) + dt_bias[h];
+    \\    float sp = (ap > 20.0f) ? ap : metal::log(1.0f + metal::exp(ap));
+    \\    g_out[idx] = metal::exp(neg_exp_a[h] * sp);
+    \\
+;
+
+const qwen4_gdn_out_gate_src =
+    \\    const uint d = thread_position_in_threadgroup.x;
+    \\    const uint h = threadgroup_position_in_grid.y;
+    \\    const uint t = threadgroup_position_in_grid.z;
+    \\    const uint idx = (t * 32 + h) * 128 + d;
+    \\    float yf = float(bfloat16_t(y_f32[idx]));
+    \\    float ssq = metal::simd_sum(yf * yf);
+    \\    threadgroup float shared[4];
+    \\    if ((d & 31) == 0) shared[d >> 5] = ssq;
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    if (d < 32) {
+    \\        float v = (d < 4) ? shared[d] : 0.0f;
+    \\        v = metal::simd_sum(v);
+    \\        if (d == 0) shared[0] = metal::rsqrt(v / 128.0f + 1e-6f);
+    \\    }
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    float yn = float(bfloat16_t(float(bfloat16_t(yf * shared[0])) * float(norm_w[d])));
+    \\    float zf = float(z_raw[idx]);
+    \\    float zg = 1.0f / (1.0f + metal::exp(-zf));
+    \\    out[idx] = bfloat16_t(yn * zg);
+    \\
+;
+
+const GdnFrontTailKernels = struct {
+    conv_silu: c.c.mlx_fast_metal_kernel,
+    norm_qk_split: c.c.mlx_fast_metal_kernel,
+    gates: c.c.mlx_fast_metal_kernel,
+    out_gate: c.c.mlx_fast_metal_kernel,
+};
+
+var qwen4_gdn_ft_kernels: ?GdnFrontTailKernels = null;
+var qwen4_gdn_ft_broken: bool = false;
+
+fn buildMlxKernel(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, src: [*:0]const u8) !c.c.mlx_fast_metal_kernel {
+    const in_vec = c.c.mlx_vector_string_new();
+    defer _ = c.c.mlx_vector_string_free(in_vec);
+    for (ins) |nm| try c.check(c.c.mlx_vector_string_append_value(in_vec, nm));
+    const out_vec = c.c.mlx_vector_string_new();
+    defer _ = c.c.mlx_vector_string_free(out_vec);
+    for (outs) |nm| try c.check(c.c.mlx_vector_string_append_value(out_vec, nm));
+    return c.c.mlx_fast_metal_kernel_new(name, in_vec, out_vec, src, "", true, false);
+}
+
+fn getQwen4GdnFtKernels() ?GdnFrontTailKernels {
+    if (qwen4_gdn_ft_broken) return null;
+    if (qwen4_gdn_ft_kernels) |k| return k;
+    const k1 = buildMlxKernel("qwen4_gdn_conv_silu", &.{ "prev_conv", "qkv_raw", "conv_w", "s_len" }, &.{ "qkv_silu", "new_conv" }, qwen4_gdn_conv_silu_src) catch {
+        qwen4_gdn_ft_broken = true;
+        return null;
+    };
+    const k2 = buildMlxKernel("qwen4_gdn_norm_qk_split", &.{"qkv_silu"}, &.{ "q_out", "k_out", "v_out" }, qwen4_gdn_norm_qk_split_src) catch {
+        qwen4_gdn_ft_broken = true;
+        return null;
+    };
+    const k3 = buildMlxKernel("qwen4_gdn_gates", &.{ "a_raw", "b_raw", "neg_exp_a", "dt_bias" }, &.{ "g_out", "beta_out" }, qwen4_gdn_gates_src) catch {
+        qwen4_gdn_ft_broken = true;
+        return null;
+    };
+    const k4 = buildMlxKernel("qwen4_gdn_out_gate", &.{ "y_f32", "z_raw", "norm_w" }, &.{"out"}, qwen4_gdn_out_gate_src) catch {
+        qwen4_gdn_ft_broken = true;
+        return null;
+    };
+    qwen4_gdn_ft_kernels = .{ .conv_silu = k1, .norm_qk_split = k2, .gates = k3, .out_gate = k4 };
+    return qwen4_gdn_ft_kernels.?;
+}
 
 // ---------------------------------------------------------------------------
 // Fused wide simdgroup-per-row Metal GDN delta-rule scan kernel
