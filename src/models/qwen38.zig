@@ -1535,8 +1535,6 @@ pub const Qwen38ServingModel = struct {
     ane_gdn_qkv: ?*ane_ffn_mod.AneProjEngine = null,
     ane_out: ?*ane_ffn_mod.AneProjEngine = null,
     ane_split: ?*ane_split_mod.AneSplit = null,
-    /// Owned contiguous down-projection columns [0, 512) per layer (the GPU part of the split).
-    ane_split_down: ?[]glm53_attn.QuantLinear = null,
 
     /// Propagate the MRoPE delta to every full-attention layer (their rope
     /// offset is cache.len() + rope_extra). GDN layers carry no rope.
@@ -1922,42 +1920,22 @@ pub const Qwen38ServingModel = struct {
         var gate: [64]qwen38_native.Qwen38Q4View = undefined;
         var up: [64]qwen38_native.Qwen38Q4View = undefined;
         var down: [64]qwen38_native.Qwen38Q4View = undefined;
-        const downs = self.allocator.alloc(glm53_attn.QuantLinear, 64) catch return;
-        var made: usize = 0;
         for (self.layers, 0..) |*lp, i| {
             for ([_]*const glm53_attn.QuantLinear{ &lp.mlp_gate, &lp.mlp_up, &lp.mlp_down }) |ql| {
                 if (ql.cfg.bits != 4 or ql.cfg.group_size != 64 or ql.cfg.mode != .affine) {
                     std.log.warn("qwen38: ANE split needs MLX affine 4-bit gs=64 weights; disabled", .{});
-                    self.freeAneSplitDowns(downs, made);
                     return;
                 }
             }
-            gate[i] = qwen38_native.q4View(lp.mlp_gate.w, lp.mlp_gate.scales, lp.mlp_gate.biases, 5120, 17408) catch {
-                self.freeAneSplitDowns(downs, made);
-                return;
-            };
-            up[i] = qwen38_native.q4View(lp.mlp_up.w, lp.mlp_up.scales, lp.mlp_up.biases, 5120, 17408) catch {
-                self.freeAneSplitDowns(downs, made);
-                return;
-            };
-            down[i] = qwen38_native.q4View(lp.mlp_down.w, lp.mlp_down.scales, lp.mlp_down.biases, 17408, 5120) catch {
-                self.freeAneSplitDowns(downs, made);
-                return;
-            };
-            downs[i] = self.aneSplitDownColumns(lp) catch {
-                self.freeAneSplitDowns(downs, made);
-                return;
-            };
-            made += 1;
+            gate[i] = qwen38_native.q4View(lp.mlp_gate.w, lp.mlp_gate.scales, lp.mlp_gate.biases, 5120, 17408) catch return;
+            up[i] = qwen38_native.q4View(lp.mlp_up.w, lp.mlp_up.scales, lp.mlp_up.biases, 5120, 17408) catch return;
+            down[i] = qwen38_native.q4View(lp.mlp_down.w, lp.mlp_down.scales, lp.mlp_down.biases, 17408, 5120) catch return;
         }
         const mil = @embedFile("../metal_infer/ane_split_ffn.mil");
-        const eng = ane_split_mod.ane_split_create(&gate, &up, &down, 64, mil.ptr, mil.len) orelse {
+        self.ane_split = ane_split_mod.ane_split_create(&gate, &up, &down, 64, mil.ptr, mil.len) orelse {
             std.log.warn("qwen38: ANE split engine unavailable; prefill stays on the GPU", .{});
-            self.freeAneSplitDowns(downs, 64);
             return;
         };
-        self.ane_split = eng;
-        self.ane_split_down = downs;
         const rms = self.aneSplitSelfCheck() catch |err| blk: {
             std.log.warn("qwen38: ANE split self-check failed: {}", .{err});
             break :blk std.math.inf(f64);
@@ -1967,66 +1945,12 @@ pub const Qwen38ServingModel = struct {
             self.deinitAneSplit();
             return;
         }
-        std.log.info("qwen38: ANE two-step FFN prefill ready (ANE {d} / GPU {d} channels, self-check rel RMS {d:.4})", .{ ane_split_mod.intermediate - ane_split_mod.gpu_channels, ane_split_mod.gpu_channels, rms });
-    }
-
-    /// Frees the first `made` entries and the 64-entry slice.
-    fn freeAneSplitDowns(self: *Qwen38ServingModel, downs: []glm53_attn.QuantLinear, made: usize) void {
-        for (downs[0..made]) |d| {
-            d.w.deinit();
-            d.scales.deinit();
-            d.biases.deinit();
-        }
-        self.allocator.free(downs);
+        std.log.info("qwen38: ANE two-step FFN prefill ready (self-check rel RMS {d:.4})", .{rms});
     }
 
     fn deinitAneSplit(self: *Qwen38ServingModel) void {
-        if (self.ane_split) |s| ane_split_mod.ane_split_destroy(s);
+        if (self.ane_split) |sp| ane_split_mod.ane_split_destroy(sp);
         self.ane_split = null;
-        if (self.ane_split_down) |d| self.freeAneSplitDowns(d, 64);
-        self.ane_split_down = null;
-    }
-
-    /// Contiguous down-projection columns [0, gpu_channels) of a layer.
-    fn aneSplitDownColumns(self: *Qwen38ServingModel, lp: *const LayerPersistent) !glm53_attn.QuantLinear {
-        const ctx = self.ctx;
-        const n = ane_split_mod.gpu_channels;
-        var parts: [3]Array = undefined;
-        for ([_]Array{ lp.mlp_down.w, lp.mlp_down.scales, lp.mlp_down.biases }, [_]i32{ 8, 64, 64 }, 0..) |a, div, i| {
-            const v = try ops.slice(ctx, a, &[_]i32{ 0, 0 }, &[_]i32{ a.shape()[0], @divExact(n, div) }, &[_]i32{ 1, 1 });
-            defer v.deinit();
-            parts[i] = try shape_mod.contiguous(ctx, v);
-            try parts[i].eval();
-        }
-        return .{ .w = parts[0], .scales = parts[1], .biases = parts[2], .cfg = lp.mlp_down.cfg };
-    }
-
-    /// GPU part of the split FFN: intermediate channels [0, gpu_channels).
-    fn aneSplitGpuFfn(self: *Qwen38ServingModel, layer: usize, x: Array) !Array {
-        const ctx = self.ctx;
-        const lp = &self.layers[layer];
-        const n = ane_split_mod.gpu_channels;
-        var qls: [2]glm53_attn.QuantLinear = undefined;
-        var owned: [6]Array = undefined;
-        for ([_]*const glm53_attn.QuantLinear{ &lp.mlp_gate, &lp.mlp_up }, 0..) |ql, i| {
-            const w = try ops.slice(ctx, ql.w, &[_]i32{ 0, 0 }, &[_]i32{ n, ql.w.shape()[1] }, &[_]i32{ 1, 1 });
-            const sc = try ops.slice(ctx, ql.scales, &[_]i32{ 0, 0 }, &[_]i32{ n, ql.scales.shape()[1] }, &[_]i32{ 1, 1 });
-            const bi = try ops.slice(ctx, ql.biases, &[_]i32{ 0, 0 }, &[_]i32{ n, ql.biases.shape()[1] }, &[_]i32{ 1, 1 });
-            owned[i * 3] = w;
-            owned[i * 3 + 1] = sc;
-            owned[i * 3 + 2] = bi;
-            qls[i] = .{ .w = w, .scales = sc, .biases = bi, .cfg = ql.cfg };
-        }
-        defer for (owned) |a| a.deinit();
-        const gate = try qls[0].apply(ctx, x);
-        defer gate.deinit();
-        const upv = try qls[1].apply(ctx, x);
-        defer upv.deinit();
-        const act = try activations.silu(ctx, gate);
-        defer act.deinit();
-        const mid = try ops.multiply(ctx, act, upv);
-        defer mid.deinit();
-        return self.ane_split_down.?[layer].apply(ctx, mid);
     }
 
     var ane_join_kernel: ?c.c.mlx_fast_metal_kernel = null;
@@ -2036,7 +1960,7 @@ pub const Qwen38ServingModel = struct {
         \\    if (r >= (uint)ROWS) return;
         \\    float scale = float(y[5120u * 1024u + r]) * float(tx[r]);
         \\    size_t o = (size_t)r * 5120u + col;
-        \\    out[o] = bfloat16_t(float(gpu[o]) + float(y[(size_t)col * 1024u + r]) * scale);
+        \\    out[o] = bfloat16_t(float(y[(size_t)col * 1024u + r]) * scale);
     ;
 
     fn noopDeleter(_: ?*anyopaque) callconv(.c) void {}
@@ -2047,12 +1971,11 @@ pub const Qwen38ServingModel = struct {
         return Array.fromHandle(c.c.mlx_array_new_data_managed(ptr, &[_]i32{n}, 1, c.c.MLX_FLOAT16, noopDeleter));
     }
 
-    /// `gpu` + the ANE part of `half` (y * hscale * tx, transposed), one kernel.
+    /// The ANE FFN output of `half` (y * hscale * tx, transposed) as bf16 [1, rows, hidden].
     /// The surface stays untouched until this half's next submit, which evaluates first.
-    fn aneSplitJoinOut(self: *Qwen38ServingModel, half: c_int, gpu: Array) !Array {
+    fn aneSplitJoinOut(self: *Qwen38ServingModel, half: c_int, rows: i32) !Array {
         const t0 = AneProf.now();
         defer AneProf.add(&AneProf.out_ns, t0);
-        const rows: i32 = gpu.shape()[1];
         const s = self.ane_split.?;
         var y_bytes: usize = 0;
         const y = aneSplitSurface(ane_split_mod.ane_split_output(s, half, &y_bytes), y_bytes);
@@ -2063,7 +1986,7 @@ pub const Qwen38ServingModel = struct {
         if (ane_join_kernel == null) {
             const in_vec = c.c.mlx_vector_string_new();
             defer _ = c.c.mlx_vector_string_free(in_vec);
-            for ([_][*:0]const u8{ "gpu", "y", "tx" }) |nm| try c.check(c.c.mlx_vector_string_append_value(in_vec, nm));
+            for ([_][*:0]const u8{ "y", "tx" }) |nm| try c.check(c.c.mlx_vector_string_append_value(in_vec, nm));
             const out_vec = c.c.mlx_vector_string_new();
             defer _ = c.c.mlx_vector_string_free(out_vec);
             try c.check(c.c.mlx_vector_string_append_value(out_vec, "out"));
@@ -2078,7 +2001,7 @@ pub const Qwen38ServingModel = struct {
         try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, rows, ane_split_mod.hidden }, 3, c.c.MLX_BFLOAT16));
         const in_arr = c.c.mlx_vector_array_new();
         defer _ = c.c.mlx_vector_array_free(in_arr);
-        for ([_]Array{ gpu, y, tx }) |a| try c.check(c.c.mlx_vector_array_append_value(in_arr, a.inner));
+        for ([_]Array{ y, tx }) |a| try c.check(c.c.mlx_vector_array_append_value(in_arr, a.inner));
         var out_arr = c.c.mlx_vector_array_new();
         defer _ = c.c.mlx_vector_array_free(out_arr);
         try c.check(c.c.mlx_fast_metal_kernel_apply(&out_arr, ane_join_kernel.?, in_arr, cfg, self.ctx.stream.inner));
@@ -2138,12 +2061,10 @@ pub const Qwen38ServingModel = struct {
         }
         try self.aneSplitPrepare(0);
         try self.aneSplitSubmit(0, 0, xn, &keep);
-        const gpu = try self.aneSplitGpuFfn(0, xn);
-        defer gpu.deinit();
         const want = try mlpForwardPersistent(ctx, &self.layers[0], xn);
         defer want.deinit();
         try self.aneSplitWait(0);
-        const got = try self.aneSplitJoinOut(0, gpu);
+        const got = try self.aneSplitJoinOut(0, rows);
         defer got.deinit();
         try got.eval();
         const g32 = try ops.astype(ctx, got, .float32);
@@ -2176,7 +2097,6 @@ pub const Qwen38ServingModel = struct {
         var wait_ns: u64 = 0;
         var out_ns: u64 = 0; // ANE output copy into MLX
         var mixer_ns: u64 = 0; // graph building only
-        var join_ns: u64 = 0; // GPU FFN part + join graph building
         fn enabled() bool {
             if (on == null) on = std.c.getenv("DMLX_ANE_SPLIT_PROF") != null;
             return on.?;
@@ -2194,12 +2114,11 @@ pub const Qwen38ServingModel = struct {
                     return @as(f64, @floatFromInt(v)) / 1e6;
                 }
             }.f;
-            std.log.info("[ANE_SPLIT_PROF] rows={d} total={d:.1} submit/eval={d:.1} wait={d:.1} out_copy={d:.1} mixer_build={d:.1} join_build={d:.1} ms", .{ rows, ms(total_ns), ms(submit_ns), ms(wait_ns), ms(out_ns), ms(mixer_ns), ms(join_ns) });
+            std.log.info("[ANE_SPLIT_PROF] rows={d} total={d:.1} submit/eval={d:.1} wait={d:.1} out_copy={d:.1} mixer_build={d:.1} ms", .{ rows, ms(total_ns), ms(submit_ns), ms(wait_ns), ms(out_ns), ms(mixer_ns) });
             submit_ns = 0;
             wait_ns = 0;
             out_ns = 0;
             mixer_ns = 0;
-            join_ns = 0;
         }
     };
 
@@ -2235,18 +2154,14 @@ pub const Qwen38ServingModel = struct {
         half.normed2 = r1.normed;
     }
 
-    /// FFN join of `layer` on one half after its ANE work finished.
+    /// Residual add of `layer`'s ANE FFN output on one half.
     fn aneSplitJoin(self: *Qwen38ServingModel, layer: usize, half_id: c_int, half: *AneHalf, tap: ?*HiddenTap) !void {
         const ctx = self.ctx;
         const x = half.normed2.?;
         half.normed2 = null;
         defer x.deinit();
-        const tj = AneProf.now();
-        const gpu = try self.aneSplitGpuFfn(layer, x);
-        defer gpu.deinit();
-        AneProf.add(&AneProf.join_ns, tj);
         try self.aneSplitWait(half_id);
-        const ffn_out = try self.aneSplitJoinOut(half_id, gpu);
+        const ffn_out = try self.aneSplitJoinOut(half_id, x.shape()[1]);
         defer ffn_out.deinit();
         if (layer + 1 < self.layers.len) {
             const r2 = try addRmsNorm(ctx, half.h, ffn_out, self.layers[layer + 1].ln1_f32, self.cfg.rms_norm_eps);

@@ -47,7 +47,7 @@
 
 #define HIDDEN 5120
 #define INTER 17408
-#define ANE_CH (INTER - ANE_SPLIT_GPU_CHANNELS)
+#define ANE_CH INTER
 #define SEG 2560
 #define DOWN_SEGS ((ANE_CH + SEG - 1) / SEG)
 #define ROT 512
@@ -112,7 +112,7 @@ static const char *kernels =
     "    device const uint *wr = wq + (size_t)src * p.wq_stride;\n"
     "    const size_t sb = (size_t)src * p.sb_stride;\n"
     "    const uint nb = RQ_NB ? RQ_NB : p.cols / 512u;\n"
-    "    float vals[66];\n"
+    "    float vals[68];\n"
     "    float peak = 0.0f;\n"
     "    for (uint b = 0; b < nb; ++b) {\n"
     "        for (uint j = 0; j < 2; ++j) {\n"
@@ -528,7 +528,7 @@ static int requant_layer(AneSplit *s, int layer, int set, void *command_buffer) 
         RqParams p = {0};
         p.wq_stride = HIDDEN / 8;
         p.sb_stride = HIDDEN / 64;
-        p.row_off = ANE_SPLIT_GPU_CHANNELS;
+        p.row_off = 0;
         p.cols = HIDDEN;
         p.seg = SEG;
         p.scale_stride = s->sg[set].stride / 2;
@@ -539,7 +539,7 @@ static int requant_layer(AneSplit *s, int layer, int set, void *command_buffer) 
         RqParams d = {0};
         d.wq_stride = INTER / 8;
         d.sb_stride = INTER / 64;
-        d.col_off = ANE_SPLIT_GPU_CHANNELS;
+        d.col_off = 0;
         d.cols = ANE_CH;
         d.rotate = 1;
         d.seg = SEG;
@@ -574,12 +574,12 @@ int ane_split_prepare(AneSplit *s, int layer, int set, void *command_buffer) {
         barrier(s, cb);
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         const NSUInteger base = (NSUInteger)layer * SCALES_PER_LAYER * 2;
-        StageParams p = {HIDDEN / 8, HIDDEN / 64, ANE_SPLIT_GPU_CHANNELS, 0, s->wg[set][0].stride, s->wg[set][0].stride,
+        StageParams p = {HIDDEN / 8, HIDDEN / 64, 0, 0, s->wg[set][0].stride, s->wg[set][0].stride,
                          s->sg[set].stride / 2, 0};
         encode_stage(s, enc, layer * 9, p, base, s->sg[set], s->wg[set], 2, ANE_CH, HIDDEN / ROT);
         p.scale_stride = s->su[set].stride / 2;
         encode_stage(s, enc, layer * 9 + 3, p, base + ANE_CH * 2, s->su[set], s->wu[set], 2, ANE_CH, HIDDEN / ROT);
-        StageParams d = {INTER / 8, INTER / 64, 0, ANE_SPLIT_GPU_CHANNELS, s->wd[set][0].stride,
+        StageParams d = {INTER / 8, INTER / 64, 0, 0, s->wd[set][0].stride,
                          s->wd[set][DOWN_SEGS - 1].stride, s->sd[set].stride / 2, 1};
         encode_stage(s, enc, layer * 9 + 6, d, base + ANE_CH * 4, s->sd[set], s->wd[set], DOWN_SEGS, HIDDEN, ANE_CH / ROT);
         [enc endEncoding];

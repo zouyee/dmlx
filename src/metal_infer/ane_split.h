@@ -1,16 +1,15 @@
-// Qwen3.8 dense FFN split between the GPU and a resident ANE program
-// (two-step prefill). The ANE runs intermediate channels [512, 17408).
+// Qwen3.8 dense FFN on a resident ANE program during the two-step prefill.
+// The ANE runs all 17408 intermediate channels.
 #pragma once
 #include <stddef.h>
 #include "qwen38_verify.h"
 
 #define ANE_SPLIT_ROWS 1024
-#define ANE_SPLIT_GPU_CHANNELS 512
 #define ANE_SPLIT_INFLIGHT 96
 
 typedef struct AneSplit AneSplit;
 
-// `mil` is the program text for 16896 channels and ANE_SPLIT_ROWS rows.
+// `mil` is the program text for 17408 channels and ANE_SPLIT_ROWS rows.
 AneSplit *ane_split_create(const Qwen38Q4View *gate, const Qwen38Q4View *up, const Qwen38Q4View *down,
                            int layers, const char *mil, size_t mil_len);
 void ane_split_destroy(AneSplit *s);

@@ -1,5 +1,5 @@
 // Engine gate for the ANE FFN split on real Qwen3.8 layer-0 weights:
-// GPU (channels [0, 512)) + ANE (the rest) vs the full GPU FFN.
+// ANE FFN (all channels) vs the full GPU FFN.
 // Usage: test-ane-split MODEL_DIR MIL_PATH
 const std = @import("std");
 const c = @import("mlx").c;
@@ -48,30 +48,6 @@ fn ffn(ctx: EagerContext, x: Array, g: quantize_mod.QuantizedWeight, u: quantize
     return quantize_mod.quantizedMatmul(ctx, h, d, true);
 }
 
-fn sliceQ(ctx: EagerContext, q: quantize_mod.QuantizedWeight, rows: ?[2]i32, cols: ?[2]i32) !quantize_mod.QuantizedWeight {
-    const s = struct {
-        fn one(cx: EagerContext, a: Array, r: ?[2]i32, cl: ?[2]i32, div: i32) !Array {
-            const sh = a.shape();
-            const r0: i32 = if (r) |v| v[0] else 0;
-            const r1: i32 = if (r) |v| v[1] else sh[0];
-            const c0: i32 = if (cl) |v| @divExact(v[0], div) else 0;
-            const c1: i32 = if (cl) |v| @divExact(v[1], div) else sh[1];
-            const v = try ops.slice(cx, a, &[_]i32{ r0, c0 }, &[_]i32{ r1, c1 }, &[_]i32{ 1, 1 });
-            defer v.deinit();
-            const out = try @import("mlx").shape.contiguous(cx, v);
-            try out.eval();
-            return out;
-        }
-    };
-    return .{
-        .data = try s.one(ctx, q.data, rows, cols, 8),
-        .scales = try s.one(ctx, q.scales, rows, cols, 64),
-        .biases = try s.one(ctx, q.biases, rows, cols, 64),
-        .config = q.config,
-        .original_shape = &.{},
-    };
-}
-
 pub fn main(init: std.process.Init) !void {
     const allocator = std.heap.c_allocator;
     c.initErrorHandler();
@@ -109,13 +85,6 @@ pub fn main(init: std.process.Init) !void {
     const ref = try ffn(ctx, xc, g, u, d);
     const ref32 = try ops.astype(ctx, ref, .float32);
     try ref32.eval();
-
-    const g_gpu = try sliceQ(ctx, g, .{ 0, ane.gpu_channels }, null);
-    const u_gpu = try sliceQ(ctx, u, .{ 0, ane.gpu_channels }, null);
-    const d_gpu = try sliceQ(ctx, d, null, .{ 0, ane.gpu_channels });
-    const gpu_part = try ffn(ctx, xc, g_gpu, u_gpu, d_gpu);
-    const gpu32 = try ops.astype(ctx, gpu_part, .float32);
-    try gpu32.eval();
 
     const views_g = [_]q38_nv.Qwen38Q4View{try q38_nv.q4View(g.data, g.scales, g.biases, 5120, 17408)};
     const views_u = [_]q38_nv.Qwen38Q4View{try q38_nv.q4View(u.data, u.scales, u.biases, 5120, 17408)};
@@ -156,7 +125,6 @@ pub fn main(init: std.process.Init) !void {
     const y_ptr: [*]const f16 = @ptrCast(@alignCast(ane.ane_split_output(eng, 0, &y_bytes)));
     var tx_bytes: usize = 0;
     const tx_ptr: [*]const f16 = @ptrCast(@alignCast(ane.ane_split_tx(eng, 0, &tx_bytes)));
-    const gpu = try gpu32.dataSlice(f32);
     const want = try ref32.dataSlice(f32);
     var err: f64 = 0;
     var energy: f64 = 0;
@@ -167,7 +135,7 @@ pub fn main(init: std.process.Init) !void {
         const tx: f64 = @floatCast(tx_ptr[row]);
         for (0..5120) |col| {
             const a: f64 = @as(f64, @floatCast(y_ptr[col * r + row])) * hscale * tx;
-            const got = a + gpu[row * 5120 + col];
+            const got = a;
             if (!std.math.isFinite(got)) nonfinite += 1;
             const w = want[row * 5120 + col];
             err += (got - w) * (got - w);

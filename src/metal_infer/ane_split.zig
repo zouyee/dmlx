@@ -3,7 +3,6 @@ const q38_nv = @import("qwen38_verify.zig");
 const c = @import("mlx").c;
 
 pub const rows: i32 = 1024;
-pub const gpu_channels: i32 = 512;
 pub const hidden: i32 = 5120;
 pub const intermediate: i32 = 17408;
 

@@ -153,3 +153,21 @@ ABBA（提交 `a56f462`，`artifacts/ane_split_serving_20261206/ab_2k_v2`、`ab_
 | ctx8k sampled（2+2） | 66190 ms | **28946 ms** | 0.44× | 27121 ms | 38.14 | 35.27 |
 
 2k 距 Splash 3.5%，8k 距 6.7%。8k sampled 的 decode 差异与前次一样来自单个采样文本的接受率（多 prompt 对比见上文）。
+
+### 逐项拆分与 ANE 全量接管（2026-12-06）
+
+诊断开关逐项去掉一个部分（数值错误，只用于拆分；`artifacts/ane_split_serving_20261206/diag_v3/`），2048 行 chunk：
+
+| 去掉的部分 | chunk | 相对完整版本 | 每层 |
+|---|---:|---:|---:|
+| 无（完整） | 5961–6056 ms | — | — |
+| 3% GPU FFN（512 channel） | 5596 ms | −380 ms | 5.9 ms |
+| 下一层权重暂存 | 5599 ms | −376 ms | 5.9 ms |
+| 激活 contiguous | 6051 ms | 噪声内 | — |
+| 打包 kernel | 6150 ms | 噪声内 | — |
+| ANE 全部（暂存、打包、交接、join） | 5567 ms | −400 ms | 6.2 ms |
+| ANE 全部 + GPU FFN（只剩 mixer） | 5055 ms | −910 ms | — |
+
+mixer 在两步循环中每层约 79 ms（Splash 日志 71.3 ms）。512 channel 的 GPU FFN 每层 5.9 ms：小形状的 3 个 qmm 加 silu/mul 的固定开销高，远超按 channel 比例估算的 1.5 ms。
+
+改为 ANE 计算全部 17408 channel，去掉 GPU 部分：17408×1024 ANE 评估中位数 36.6 ms（16896 时 36.0 ms），gate rel RMS 0.689%，启动自检 0.0063。chunk 5961 → **5817 ms**，2k TTFT 8.25 s（单次）。收益只有约 140 ms：ANE 每层两半约 73 ms，已与 GPU 一侧（mixer 79 ms + 暂存约 4.5 ms）相当，两边交替成为瓶颈。
