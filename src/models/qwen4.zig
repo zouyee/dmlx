@@ -179,10 +179,7 @@ fn softplusF32(ctx: EagerContext, x: Array) !Array {
 }
 
 pub const Qwen4LinearAttn = struct {
-    in_proj_qkv: QuantLinear,
-    in_proj_z: QuantLinear,
-    in_proj_a: QuantLinear,
-    in_proj_b: QuantLinear,
+    in_proj_all: QuantLinear, // fused [qkv(8192), z(4096), a(32), b(32)] = [12352, 2048]
     conv_taps: [4]Array, // [1, 1, qkv_dim] bf16
     conv_w_f32: Array, // [4, qkv_dim] f32 for fused Metal conv1d
     neg_exp_a_log: Array, // [1, 1, Hv] f32 = -exp(A_log.f32)
@@ -198,10 +195,7 @@ pub const Qwen4LinearAttn = struct {
     sigmoid_gate: bool,
 
     pub fn deinit(self: *Qwen4LinearAttn) void {
-        self.in_proj_qkv.deinit();
-        self.in_proj_z.deinit();
-        self.in_proj_a.deinit();
-        self.in_proj_b.deinit();
+        self.in_proj_all.deinit();
         for (&self.conv_taps) |*t| t.deinit();
         self.conv_w_f32.deinit();
         self.neg_exp_a_log.deinit();
@@ -221,13 +215,19 @@ pub const Qwen4LinearAttn = struct {
 
         var buf: [256]u8 = undefined;
         var in_qkv = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.linear_attn.in_proj_qkv", .{layer_idx}), gs, bits);
-        errdefer in_qkv.deinit();
+        defer in_qkv.deinit();
         var in_z = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.linear_attn.in_proj_z", .{layer_idx}), gs, bits);
-        errdefer in_z.deinit();
+        defer in_z.deinit();
         var in_a = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.linear_attn.in_proj_a", .{layer_idx}), gs, bits);
-        errdefer in_a.deinit();
+        defer in_a.deinit();
         var in_b = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.linear_attn.in_proj_b", .{layer_idx}), gs, bits);
-        errdefer in_b.deinit();
+        defer in_b.deinit();
+        var in_all = try concatQuantLinearMany(ctx, &[_]QuantLinear{ in_qkv, in_z, in_a, in_b }, 0);
+        errdefer in_all.deinit();
+        try in_all.weight.eval();
+        if (in_all.scales) |*sc| try sc.eval();
+        if (in_all.biases) |*bi| try bi.eval();
+
         var out_proj = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.linear_attn.out_proj", .{layer_idx}), gs, bits);
         errdefer out_proj.deinit();
 
@@ -270,10 +270,7 @@ pub const Qwen4LinearAttn = struct {
         const norm_w = try loadRequired(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.linear_attn.norm.weight", .{layer_idx}));
 
         return .{
-            .in_proj_qkv = in_qkv,
-            .in_proj_z = in_z,
-            .in_proj_a = in_a,
-            .in_proj_b = in_b,
+            .in_proj_all = in_all,
             .conv_taps = conv_taps,
             .conv_w_f32 = conv_w_f32,
             .neg_exp_a_log = neg_exp_a_3d,
@@ -293,13 +290,12 @@ pub const Qwen4LinearAttn = struct {
     pub fn forward(self: *const Qwen4LinearAttn, allocator: std.mem.Allocator, ctx: EagerContext, x: Array, state: *GdnState) !Array {
         const sh = x.shape();
         const s: i32 = sh[1];
-        const s_usize: usize = @intCast(s);
         const dt = x.dtype();
 
-        var qkv_raw = try self.in_proj_qkv.apply(ctx, x);
-        defer qkv_raw.deinit();
+        var in_all = try self.in_proj_all.apply(ctx, x);
+        defer in_all.deinit();
 
-        // Fast fused Metal GDN path (replaces ~55 eager ops with 5 fused kernels!)
+        // Fast fused Metal GDN path (1 QMM + 5 fused kernels!)
         if (self.hk == 16 and self.hv == 32 and self.dk == 128 and self.dv == 128 and self.sigmoid_gate and dt == .bfloat16) {
             if (getQwen4GdnFtKernels()) |ft| {
                 var s_arr = try Array.fromData(allocator, i32, &[_]i32{s}, &[_]i32{1});
@@ -311,7 +307,7 @@ pub const Qwen4LinearAttn = struct {
                     try Array.zeros(allocator, &[_]i32{ 1, 3, self.qkv_dim }, dt);
                 defer prev_conv.deinit();
 
-                // 1. Fused conv1d + silu + new_conv_state
+                // 1. Fused conv1d + silu + new_conv_state (reads in_all[0..8192])
                 var qkv_silu: Array = undefined;
                 var new_conv: Array = undefined;
                 {
@@ -323,7 +319,7 @@ pub const Qwen4LinearAttn = struct {
                     try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, 3, 8192 }, 3, c.c.MLX_BFLOAT16));
                     const in_v = c.c.mlx_vector_array_new();
                     defer _ = c.c.mlx_vector_array_free(in_v);
-                    for ([_]Array{ prev_conv, qkv_raw, self.conv_w_f32, s_arr }) |inp|
+                    for ([_]Array{ prev_conv, in_all, self.conv_w_f32, s_arr }) |inp|
                         try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
                     var out_v = c.c.mlx_vector_array_new();
                     defer _ = c.c.mlx_vector_array_free(out_v);
@@ -374,11 +370,7 @@ pub const Qwen4LinearAttn = struct {
                 defer k_norm.deinit();
                 defer v_f32.deinit();
 
-                // 3. Fused gates (g + beta)
-                var a_raw = try self.in_proj_a.apply(ctx, x);
-                defer a_raw.deinit();
-                var b_raw = try self.in_proj_b.apply(ctx, x);
-                defer b_raw.deinit();
+                // 3. Fused gates (g + beta directly from in_all[12288..12352])
                 var g: Array = undefined;
                 var beta: Array = undefined;
                 {
@@ -390,7 +382,7 @@ pub const Qwen4LinearAttn = struct {
                     try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 32 }, 3, c.c.MLX_FLOAT32));
                     const in_v = c.c.mlx_vector_array_new();
                     defer _ = c.c.mlx_vector_array_free(in_v);
-                    for ([_]Array{ a_raw, b_raw, self.neg_exp_a_log, self.dt_bias }) |inp|
+                    for ([_]Array{ in_all, self.neg_exp_a_log, self.dt_bias }) |inp|
                         try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
                     var out_v = c.c.mlx_vector_array_new();
                     defer _ = c.c.mlx_vector_array_free(out_v);
@@ -420,9 +412,7 @@ pub const Qwen4LinearAttn = struct {
                 var y_f32 = wide.y;
                 defer y_f32.deinit();
 
-                // 5. Fused output gated RMSNorm (rms_norm(y) * sigmoid(z))
-                var z_raw = try self.in_proj_z.apply(ctx, x);
-                defer z_raw.deinit();
+                // 5. Fused output gated RMSNorm (reads z directly from in_all[8192..12288])
                 var flat: Array = undefined;
                 {
                     const cfg = c.c.mlx_fast_metal_kernel_config_new();
@@ -432,7 +422,7 @@ pub const Qwen4LinearAttn = struct {
                     try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 4096 }, 3, c.c.MLX_BFLOAT16));
                     const in_v = c.c.mlx_vector_array_new();
                     defer _ = c.c.mlx_vector_array_free(in_v);
-                    for ([_]Array{ y_f32, z_raw, self.norm_w }) |inp|
+                    for ([_]Array{ y_f32, in_all, self.norm_w }) |inp|
                         try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
                     var out_v = c.c.mlx_vector_array_new();
                     defer _ = c.c.mlx_vector_array_free(out_v);
@@ -445,238 +435,7 @@ pub const Qwen4LinearAttn = struct {
                 return self.out_proj.apply(ctx, flat);
             }
         }
-
-        // Depthwise causal conv K=4, dilation=1 via 4 slices
-        var prev_conv = if (state.conv_state) |cs|
-            try ops.copy(ctx, cs)
-        else
-            try Array.zeros(allocator, &[_]i32{ 1, 3, self.qkv_dim }, dt);
-        defer prev_conv.deinit();
-
-        var full = try shape_mod.concatenateAxis(ctx, &[_]Array{ prev_conv, qkv_raw }, 1);
-        defer full.deinit();
-
-        const new_conv_state = try ops.slice(ctx, full, &[_]i32{ 0, s, 0 }, &[_]i32{ 1, s + 3, self.qkv_dim }, &[_]i32{ 1, 1, 1 });
-        if (state.conv_state) |*old| old.deinit();
-        state.conv_state = new_conv_state;
-
-        // Accumulate 4 conv taps in fp32 (matching Metal conv1d), then cast to dt.
-        var conv_acc: ?Array = null;
-        errdefer if (conv_acc) |*a| a.deinit();
-        for (0..4) |j| {
-            const off: i32 = @intCast(j);
-            var sl = try ops.slice(ctx, full, &[_]i32{ 0, off, 0 }, &[_]i32{ 1, off + s, self.qkv_dim }, &[_]i32{ 1, 1, 1 });
-            defer sl.deinit();
-            var sl_f32 = try ops.astype(ctx, sl, .float32);
-            defer sl_f32.deinit();
-            var tap_f32 = try ops.astype(ctx, self.conv_taps[j], .float32);
-            defer tap_f32.deinit();
-            var term = try ops.multiply(ctx, sl_f32, tap_f32);
-            if (conv_acc) |*prev| {
-                const next = try ops.add(ctx, prev.*, term);
-                prev.deinit();
-                term.deinit();
-                conv_acc = next;
-            } else {
-                conv_acc = term;
-            }
-        }
-        var conv_pre_f32 = conv_acc.?;
-        defer conv_pre_f32.deinit();
-        var conv_pre = try ops.astype(ctx, conv_pre_f32, dt);
-        defer conv_pre.deinit();
-        var qkv = try activations.silu(ctx, conv_pre);
-        defer qkv.deinit();
-
-        const key_dim = self.hk * self.dk;
-        var q_sl = try ops.slice(ctx, qkv, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, s, key_dim }, &[_]i32{ 1, 1, 1 });
-        defer q_sl.deinit();
-        var k_sl = try ops.slice(ctx, qkv, &[_]i32{ 0, 0, key_dim }, &[_]i32{ 1, s, key_dim * 2 }, &[_]i32{ 1, 1, 1 });
-        defer k_sl.deinit();
-        var v_sl = try ops.slice(ctx, qkv, &[_]i32{ 0, 0, key_dim * 2 }, &[_]i32{ 1, s, self.qkv_dim }, &[_]i32{ 1, 1, 1 });
-        defer v_sl.deinit();
-
-        var q_4 = try ops.reshape(ctx, q_sl, &[_]i32{ 1, s, self.hk, self.dk });
-        defer q_4.deinit();
-        var k_4 = try ops.reshape(ctx, k_sl, &[_]i32{ 1, s, self.hk, self.dk });
-        defer k_4.deinit();
-        var v_4 = try ops.reshape(ctx, v_sl, &[_]i32{ 1, s, self.hv, self.dv });
-        defer v_4.deinit();
-
-        // Exact mlx-lm `normalize_qk`: rms_norm(q, None, eps / D) * (1/D) in bf16,
-        // rms_norm(k, None, eps / D) * (1/sqrt(D)) in bf16.
-        const no_weight = Array{ .inner = .{ .ctx = null } };
-        const inv_d: f32 = 1.0 / @as(f32, @floatFromInt(self.dk));
-        const inv_sqrt_d: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.dk)));
-        const rms_eps: f32 = self.rms_norm_eps * inv_d;
-
-        var q_rn = try fast_mod.rmsNorm(ctx, q_4, no_weight, rms_eps);
-        defer q_rn.deinit();
-        var q_sc_f = try ops.scalarF32(ctx, inv_d);
-        defer q_sc_f.deinit();
-        var q_sc = try ops.astype(ctx, q_sc_f, dt);
-        defer q_sc.deinit();
-        var q_norm_bf16 = try ops.multiply(ctx, q_rn, q_sc);
-        defer q_norm_bf16.deinit();
-
-        var k_rn = try fast_mod.rmsNorm(ctx, k_4, no_weight, rms_eps);
-        defer k_rn.deinit();
-        var k_sc_f = try ops.scalarF32(ctx, inv_sqrt_d);
-        defer k_sc_f.deinit();
-        var k_sc = try ops.astype(ctx, k_sc_f, dt);
-        defer k_sc.deinit();
-        var k_norm_bf16 = try ops.multiply(ctx, k_rn, k_sc);
-        defer k_norm_bf16.deinit();
-
-        var q_norm = try ops.astype(ctx, q_norm_bf16, .float32);
-        defer q_norm.deinit();
-        var k_norm = try ops.astype(ctx, k_norm_bf16, .float32);
-        defer k_norm.deinit();
-        var v_f32 = try ops.astype(ctx, v_4, .float32);
-        defer v_f32.deinit();
-
-        // Gates: beta = sigmoid(b) in dt -> f32; g = exp(-exp(A_log.f32) * softplus(a + dt_bias))
-        var b_raw = try self.in_proj_b.apply(ctx, x);
-        defer b_raw.deinit();
-        var beta_dt = try ops.sigmoid(ctx, b_raw);
-        defer beta_dt.deinit();
-        var beta = try ops.astype(ctx, beta_dt, .float32);
-        defer beta.deinit();
-
-        var a_raw = try self.in_proj_a.apply(ctx, x);
-        defer a_raw.deinit();
-        var a_f32 = try ops.astype(ctx, a_raw, .float32);
-        defer a_f32.deinit();
-        var a_plus = try ops.add(ctx, a_f32, self.dt_bias);
-        defer a_plus.deinit();
-        var sp = try softplusF32(ctx, a_plus);
-        defer sp.deinit();
-        var g_log = try ops.multiply(ctx, self.neg_exp_a_log, sp);
-        defer g_log.deinit();
-        var g = try ops.exp(ctx, g_log); // [1, S, Hv] f32
-        defer g.deinit();
-
-        // Delta-rule recurrence in fp32: state [1, Hv, Dv, Dk]
-        var ssm = if (state.ssm_state) |ss|
-            try ops.copy(ctx, ss)
-        else
-            try Array.zeros(allocator, &[_]i32{ 1, self.hv, self.dv, self.dk }, .float32);
-        errdefer ssm.deinit();
-
-        var y_f32: Array = undefined;
-        if (self.hk == 16 and self.hv == 32 and self.dk == 128 and self.dv == 128) {
-            if (try runQwen4GdnWide(allocator, ctx, q_norm, k_norm, v_f32, g, beta, ssm, s)) |wide| {
-                ssm.deinit();
-                if (state.ssm_state) |*old| old.deinit();
-                state.ssm_state = wide.s_out;
-                y_f32 = wide.y;
-            } else {
-                // Fallback to eager path if kernel unavailable
-                const reps = @divExact(self.hv, self.hk);
-                var q_rep = if (reps > 1) try shape_mod.repeatAxis(ctx, q_norm, reps, 2) else try ops.copy(ctx, q_norm);
-                defer q_rep.deinit();
-                var k_rep = if (reps > 1) try shape_mod.repeatAxis(ctx, k_norm, reps, 2) else try ops.copy(ctx, k_norm);
-                defer k_rep.deinit();
-
-                const ys = try allocator.alloc(Array, s_usize);
-                var built_y: usize = 0;
-                defer {
-                    for (ys[0..built_y]) |*y_i| y_i.deinit();
-                    allocator.free(ys);
-                }
-
-                for (0..s_usize) |t_u| {
-                    const ti: i32 = @intCast(t_u);
-                    var qt = try ops.slice(ctx, q_rep, &[_]i32{ 0, ti, 0, 0 }, &[_]i32{ 1, ti + 1, self.hv, self.dk }, &[_]i32{ 1, 1, 1, 1 });
-                    defer qt.deinit();
-                    var kt = try ops.slice(ctx, k_rep, &[_]i32{ 0, ti, 0, 0 }, &[_]i32{ 1, ti + 1, self.hv, self.dk }, &[_]i32{ 1, 1, 1, 1 });
-                    defer kt.deinit();
-                    var vt = try ops.slice(ctx, v_f32, &[_]i32{ 0, ti, 0, 0 }, &[_]i32{ 1, ti + 1, self.hv, self.dv }, &[_]i32{ 1, 1, 1, 1 });
-                    defer vt.deinit();
-                    var gt = try ops.slice(ctx, g, &[_]i32{ 0, ti, 0 }, &[_]i32{ 1, ti + 1, self.hv }, &[_]i32{ 1, 1, 1 });
-                    defer gt.deinit();
-                    var bt = try ops.slice(ctx, beta, &[_]i32{ 0, ti, 0 }, &[_]i32{ 1, ti + 1, self.hv }, &[_]i32{ 1, 1, 1 });
-                    defer bt.deinit();
-
-                    var gt4 = try ops.reshape(ctx, gt, &[_]i32{ 1, self.hv, 1, 1 });
-                    defer gt4.deinit();
-                    const decayed = try ops.multiply(ctx, ssm, gt4);
-                    ssm.deinit();
-                    ssm = decayed;
-
-                    var kt4 = try ops.reshape(ctx, kt, &[_]i32{ 1, self.hv, 1, self.dk });
-                    defer kt4.deinit();
-                    var sk = try ops.multiply(ctx, ssm, kt4);
-                    defer sk.deinit();
-                    var kv_mem = try reduce_mod.sumAxis(ctx, sk, -1, false);
-                    defer kv_mem.deinit();
-
-                    var vt3 = try ops.reshape(ctx, vt, &[_]i32{ 1, self.hv, self.dv });
-                    defer vt3.deinit();
-                    var diff = try ops.subtract(ctx, vt3, kv_mem);
-                    defer diff.deinit();
-                    var bt3 = try ops.reshape(ctx, bt, &[_]i32{ 1, self.hv, 1 });
-                    defer bt3.deinit();
-                    var delta = try ops.multiply(ctx, diff, bt3);
-                    defer delta.deinit();
-
-                    var delta4 = try ops.reshape(ctx, delta, &[_]i32{ 1, self.hv, self.dv, 1 });
-                    defer delta4.deinit();
-                    var upd = try ops.multiply(ctx, delta4, kt4);
-                    defer upd.deinit();
-                    const ssm_next = try ops.add(ctx, ssm, upd);
-                    ssm.deinit();
-                    ssm = ssm_next;
-
-                    var qt4 = try ops.reshape(ctx, qt, &[_]i32{ 1, self.hv, 1, self.dk });
-                    defer qt4.deinit();
-                    var sq = try ops.multiply(ctx, ssm, qt4);
-                    defer sq.deinit();
-                    var yt3 = try reduce_mod.sumAxis(ctx, sq, -1, false);
-                    defer yt3.deinit();
-                    ys[t_u] = try ops.reshape(ctx, yt3, &[_]i32{ 1, 1, self.hv, self.dv });
-                    built_y += 1;
-                }
-                if (state.ssm_state) |*old| old.deinit();
-                state.ssm_state = ssm;
-                y_f32 = if (s_usize == 1)
-                    try ops.copy(ctx, ys[0])
-                else
-                    try shape_mod.concatenateAxis(ctx, ys, 1);
-            }
-        } else {
-            return error.UnsupportedGdnShape;
-        }
-        defer y_f32.deinit();
-
-        // Output gated RMSNorm: rms_norm(y, norm_w, eps) * sigmoid(z) (or silu)
-        var y_dt = try ops.astype(ctx, y_f32, dt);
-        defer y_dt.deinit();
-        var y_norm = try fast_mod.rmsNorm(ctx, y_dt, self.norm_w, self.rms_norm_eps);
-        defer y_norm.deinit();
-        var y_norm_f32 = try ops.astype(ctx, y_norm, .float32);
-        defer y_norm_f32.deinit();
-
-        var z_raw = try self.in_proj_z.apply(ctx, x);
-        defer z_raw.deinit();
-        var z_4 = try ops.reshape(ctx, z_raw, &[_]i32{ 1, s, self.hv, self.dv });
-        defer z_4.deinit();
-        var z_f32 = try ops.astype(ctx, z_4, .float32);
-        defer z_f32.deinit();
-        var z_gate = if (self.sigmoid_gate)
-            try ops.sigmoid(ctx, z_f32)
-        else
-            try activations.silu(ctx, z_f32);
-        defer z_gate.deinit();
-
-        var gated_f32 = try ops.multiply(ctx, y_norm_f32, z_gate);
-        defer gated_f32.deinit();
-        var gated_dt = try ops.astype(ctx, gated_f32, dt);
-        defer gated_dt.deinit();
-        var flat = try ops.reshape(ctx, gated_dt, &[_]i32{ 1, s, self.hv * self.dv });
-        defer flat.deinit();
-
-        return self.out_proj.apply(ctx, flat);
+        return error.UnsupportedGdnShape;
     }
 };
 
@@ -687,7 +446,7 @@ const qwen4_gdn_conv_silu_src =
     \\    float acc = 0.0f;
     \\    for (uint j = 0; j < 4; ++j) {
     \\        uint idx = t + j;
-    \\        float x = (idx < 3) ? float(prev_conv[idx * 8192 + ch]) : float(qkv_raw[(idx - 3) * 8192 + ch]);
+    \\        float x = (idx < 3) ? float(prev_conv[idx * 8192 + ch]) : float(in_all[(idx - 3) * 12352 + ch]);
     \\        acc += x * conv_w[j * 8192 + ch];
     \\    }
     \\    float xf = float(bfloat16_t(acc));
@@ -695,7 +454,7 @@ const qwen4_gdn_conv_silu_src =
     \\    if (t == S - 1) {
     \\        for (uint r = 0; r < 3; ++r) {
     \\            uint idx = S + r;
-    \\            new_conv[r * 8192 + ch] = (idx < 3) ? prev_conv[idx * 8192 + ch] : qkv_raw[(idx - 3) * 8192 + ch];
+    \\            new_conv[r * 8192 + ch] = (idx < 3) ? prev_conv[idx * 8192 + ch] : in_all[(idx - 3) * 12352 + ch];
     \\        }
     \\    }
     \\
@@ -733,9 +492,9 @@ const qwen4_gdn_gates_src =
     \\    const uint h = thread_position_in_grid.x;
     \\    const uint t = thread_position_in_grid.y;
     \\    const uint idx = t * 32 + h;
-    \\    bfloat16_t b_sig = bfloat16_t(1.0f / (1.0f + metal::exp(-float(b_raw[idx]))));
+    \\    bfloat16_t b_sig = bfloat16_t(1.0f / (1.0f + metal::exp(-float(in_all[t * 12352 + 12320 + h]))));
     \\    beta_out[idx] = float(b_sig);
-    \\    float ap = float(a_raw[idx]) + dt_bias[h];
+    \\    float ap = float(in_all[t * 12352 + 12288 + h]) + dt_bias[h];
     \\    float sp = (ap > 20.0f) ? ap : metal::log(1.0f + metal::exp(ap));
     \\    g_out[idx] = metal::exp(neg_exp_a[h] * sp);
     \\
@@ -758,7 +517,7 @@ const qwen4_gdn_out_gate_src =
     \\    }
     \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\    float yn = float(bfloat16_t(float(bfloat16_t(yf * shared[0])) * float(norm_w[d])));
-    \\    float zf = float(z_raw[idx]);
+    \\    float zf = float(in_all[t * 12352 + 8192 + h * 128 + d]);
     \\    float zg = 1.0f / (1.0f + metal::exp(-zf));
     \\    out[idx] = bfloat16_t(yn * zg);
     \\
@@ -787,7 +546,7 @@ fn buildMlxKernel(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const
 fn getQwen4GdnFtKernels() ?GdnFrontTailKernels {
     if (qwen4_gdn_ft_broken) return null;
     if (qwen4_gdn_ft_kernels) |k| return k;
-    const k1 = buildMlxKernel("qwen4_gdn_conv_silu", &.{ "prev_conv", "qkv_raw", "conv_w", "s_len" }, &.{ "qkv_silu", "new_conv" }, qwen4_gdn_conv_silu_src) catch {
+    const k1 = buildMlxKernel("qwen4_gdn_conv_silu", &.{ "prev_conv", "in_all", "conv_w", "s_len" }, &.{ "qkv_silu", "new_conv" }, qwen4_gdn_conv_silu_src) catch {
         qwen4_gdn_ft_broken = true;
         return null;
     };
@@ -795,11 +554,11 @@ fn getQwen4GdnFtKernels() ?GdnFrontTailKernels {
         qwen4_gdn_ft_broken = true;
         return null;
     };
-    const k3 = buildMlxKernel("qwen4_gdn_gates", &.{ "a_raw", "b_raw", "neg_exp_a", "dt_bias" }, &.{ "g_out", "beta_out" }, qwen4_gdn_gates_src) catch {
+    const k3 = buildMlxKernel("qwen4_gdn_gates", &.{ "in_all", "neg_exp_a", "dt_bias" }, &.{ "g_out", "beta_out" }, qwen4_gdn_gates_src) catch {
         qwen4_gdn_ft_broken = true;
         return null;
     };
-    const k4 = buildMlxKernel("qwen4_gdn_out_gate", &.{ "y_f32", "z_raw", "norm_w" }, &.{"out"}, qwen4_gdn_out_gate_src) catch {
+    const k4 = buildMlxKernel("qwen4_gdn_out_gate", &.{ "y_f32", "in_all", "norm_w" }, &.{"out"}, qwen4_gdn_out_gate_src) catch {
         qwen4_gdn_ft_broken = true;
         return null;
     };
@@ -945,13 +704,10 @@ pub const FullAttnState = struct {
 };
 
 pub const Qwen4FullAttn = struct {
-    q_proj: QuantLinear,
-    k_proj: QuantLinear,
-    v_proj: QuantLinear,
+    qkv_idx_proj: QuantLinear, // fused [q(8192), k(512), v(512), idx_qk(576)] = [9792, 2048]
     o_proj: QuantLinear,
     q_norm: Array, // [D] bf16
     k_norm: Array, // [D] bf16
-    indexer_qk_proj: QuantLinear,
     indexer_q_norm: Array, // [idx_D] bf16
     indexer_k_norm: Array, // [idx_D] bf16
     n_heads: i32,
@@ -967,49 +723,50 @@ pub const Qwen4FullAttn = struct {
     idx_block_topk: i32,
 
     pub fn deinit(self: *Qwen4FullAttn) void {
-        self.q_proj.deinit();
-        self.k_proj.deinit();
-        self.v_proj.deinit();
+        self.qkv_idx_proj.deinit();
         self.o_proj.deinit();
         self.q_norm.deinit();
         self.k_norm.deinit();
-        self.indexer_qk_proj.deinit();
         self.indexer_q_norm.deinit();
         self.indexer_k_norm.deinit();
     }
 
-    pub fn load(index: *safetensors_reader.TensorIndex, layer_idx: u32, cfg: *const Qwen4Config) !Qwen4FullAttn {
+    pub fn load(ctx: EagerContext, index: *safetensors_reader.TensorIndex, layer_idx: u32, cfg: *const Qwen4Config) !Qwen4FullAttn {
         const gs: i32 = @intCast(cfg.quant_group_size);
         const bits: i32 = @intCast(cfg.quant_bits_default);
         var buf: [256]u8 = undefined;
 
         var q_proj = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.self_attn.q_proj", .{layer_idx}), gs, bits);
-        errdefer q_proj.deinit();
+        defer q_proj.deinit();
         var k_proj = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.self_attn.k_proj", .{layer_idx}), gs, bits);
-        errdefer k_proj.deinit();
+        defer k_proj.deinit();
         var v_proj = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.self_attn.v_proj", .{layer_idx}), gs, bits);
-        errdefer v_proj.deinit();
+        defer v_proj.deinit();
+        var idx_qk = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.self_attn.indexer.index_qk_proj", .{layer_idx}), gs, bits);
+        defer idx_qk.deinit();
+
+        var qkv_idx = try concatQuantLinearMany(ctx, &[_]QuantLinear{ q_proj, k_proj, v_proj, idx_qk }, 0);
+        errdefer qkv_idx.deinit();
+        try qkv_idx.weight.eval();
+        if (qkv_idx.scales) |*sc| try sc.eval();
+        if (qkv_idx.biases) |*bi| try bi.eval();
+
         var o_proj = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.self_attn.o_proj", .{layer_idx}), gs, bits);
         errdefer o_proj.deinit();
         var q_norm = try loadRequired(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.self_attn.q_norm.weight", .{layer_idx}));
         errdefer q_norm.deinit();
         var k_norm = try loadRequired(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.self_attn.k_norm.weight", .{layer_idx}));
         errdefer k_norm.deinit();
-        var idx_qk = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.self_attn.indexer.index_qk_proj", .{layer_idx}), gs, bits);
-        errdefer idx_qk.deinit();
         var idx_qn = try loadRequired(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.self_attn.indexer.q_layernorm.weight", .{layer_idx}));
         errdefer idx_qn.deinit();
         var idx_kn = try loadRequired(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.self_attn.indexer.k_layernorm.weight", .{layer_idx}));
         errdefer idx_kn.deinit();
 
         return .{
-            .q_proj = q_proj,
-            .k_proj = k_proj,
-            .v_proj = v_proj,
+            .qkv_idx_proj = qkv_idx,
             .o_proj = o_proj,
             .q_norm = q_norm,
             .k_norm = k_norm,
-            .indexer_qk_proj = idx_qk,
             .indexer_q_norm = idx_qn,
             .indexer_k_norm = idx_kn,
             .n_heads = @intCast(cfg.num_attention_heads),
@@ -1040,8 +797,15 @@ pub const Qwen4FullAttn = struct {
         const dt = x.dtype();
         const q_start_offset = state.offset;
 
-        // q_proj outputs [1, S, H * 2 * D] -> per-head split into q and gate
-        var qg_raw = try self.q_proj.apply(ctx, x);
+        // Single fused QMM for q, k, v, indexer_qk
+        var all_proj = try self.qkv_idx_proj.apply(ctx, x);
+        defer all_proj.deinit();
+
+        const q_w = self.n_heads * self.head_dim * 2;
+        const kv_w = self.n_kv_heads * self.head_dim;
+        const idx_w = (self.idx_n_heads + 1) * self.idx_head_dim;
+
+        var qg_raw = try ops.slice(ctx, all_proj, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, s, q_w }, &[_]i32{ 1, 1, 1 });
         defer qg_raw.deinit();
         var qg = try ops.reshape(ctx, qg_raw, &[_]i32{ 1, s, self.n_heads, self.head_dim * 2 });
         defer qg.deinit();
@@ -1051,15 +815,18 @@ pub const Qwen4FullAttn = struct {
         var gate_4 = try ops.slice(ctx, qg, &[_]i32{ 0, 0, 0, self.head_dim }, &[_]i32{ 1, s, self.n_heads, self.head_dim * 2 }, &[_]i32{ 1, 1, 1, 1 });
         defer gate_4.deinit();
 
-        var k_raw = try self.k_proj.apply(ctx, x);
+        var k_raw = try ops.slice(ctx, all_proj, &[_]i32{ 0, 0, q_w }, &[_]i32{ 1, s, q_w + kv_w }, &[_]i32{ 1, 1, 1 });
         defer k_raw.deinit();
         var k_pre = try ops.reshape(ctx, k_raw, &[_]i32{ 1, s, self.n_kv_heads, self.head_dim });
         defer k_pre.deinit();
 
-        var v_raw = try self.v_proj.apply(ctx, x);
+        var v_raw = try ops.slice(ctx, all_proj, &[_]i32{ 0, 0, q_w + kv_w }, &[_]i32{ 1, s, q_w + kv_w * 2 }, &[_]i32{ 1, 1, 1 });
         defer v_raw.deinit();
         var v_4 = try ops.reshape(ctx, v_raw, &[_]i32{ 1, s, self.n_kv_heads, self.head_dim });
         defer v_4.deinit();
+
+        var idx_qk = try ops.slice(ctx, all_proj, &[_]i32{ 0, 0, q_w + kv_w * 2 }, &[_]i32{ 1, s, q_w + kv_w * 2 + idx_w }, &[_]i32{ 1, 1, 1 });
+        defer idx_qk.deinit();
 
         var q_n = try fast_mod.rmsNorm(ctx, q_pre, self.q_norm, self.rms_norm_eps);
         defer q_n.deinit();
@@ -1103,8 +870,6 @@ pub const Qwen4FullAttn = struct {
         state.offset += s;
 
         // Always update QSA indexer raw keys + incremental compressed block keys
-        var idx_qk = try self.indexer_qk_proj.apply(ctx, x);
-        defer idx_qk.deinit();
         const q_idx_w = self.idx_n_heads * self.idx_head_dim;
         var raw_k = try ops.slice(ctx, idx_qk, &[_]i32{ 0, 0, q_idx_w }, &[_]i32{ 1, s, q_idx_w + self.idx_head_dim }, &[_]i32{ 1, 1, 1 });
         defer raw_k.deinit();
@@ -1194,6 +959,15 @@ const qwen4_swiglu_split_src =
     \\
 ;
 
+const qwen4_swiglu_split_sh_src =
+    \\    const uint d = thread_position_in_grid.x;
+    \\    const uint n = thread_position_in_grid.y;
+    \\    float g = float(gu[n * 1025 + d]);
+    \\    bfloat16_t ga = bfloat16_t(g / (1.0f + metal::exp(-g)));
+    \\    out[n * 512 + d] = bfloat16_t(float(ga) * float(gu[n * 1025 + 512 + d]));
+    \\
+;
+
 const qwen4_moe_combine_src =
     \\    const uint d = thread_position_in_grid.x;
     \\    const uint s = thread_position_in_grid.y;
@@ -1201,7 +975,7 @@ const qwen4_moe_combine_src =
     \\    for (uint k = 0; k < 8; ++k) {
     \\        acc += float(d_out[(s * 8 + k) * 2048 + d]) * weights_f32[s * 8 + k];
     \\    }
-    \\    float seg = float(bfloat16_t(1.0f / (1.0f + metal::exp(-float(seg_raw[s])))));
+    \\    float seg = float(bfloat16_t(1.0f / (1.0f + metal::exp(-float(sh_gus[s * 1025 + 1024])))));
     \\    bfloat16_t sh_g = bfloat16_t(float(sh_out[s * 2048 + d]) * seg);
     \\    out[s * 2048 + d] = bfloat16_t(float(bfloat16_t(acc)) + float(sh_g));
     \\
@@ -1209,6 +983,7 @@ const qwen4_moe_combine_src =
 
 const MoeKernels = struct {
     swiglu_split: c.c.mlx_fast_metal_kernel,
+    swiglu_split_sh: c.c.mlx_fast_metal_kernel,
     moe_combine: c.c.mlx_fast_metal_kernel,
 };
 
@@ -1222,12 +997,46 @@ fn getQwen4MoeKernels() ?MoeKernels {
         qwen4_moe_kernels_broken = true;
         return null;
     };
-    const k2 = buildMlxKernel("qwen4_moe_combine", &.{ "d_out", "weights_f32", "sh_out", "seg_raw" }, &.{"out"}, qwen4_moe_combine_src) catch {
+    const k1b = buildMlxKernel("qwen4_swiglu_split_sh", &.{"gu"}, &.{"out"}, qwen4_swiglu_split_sh_src) catch {
         qwen4_moe_kernels_broken = true;
         return null;
     };
-    qwen4_moe_kernels = .{ .swiglu_split = k1, .moe_combine = k2 };
+    const k2 = buildMlxKernel("qwen4_moe_combine", &.{ "d_out", "weights_f32", "sh_out", "sh_gus" }, &.{"out"}, qwen4_moe_combine_src) catch {
+        qwen4_moe_kernels_broken = true;
+        return null;
+    };
+    qwen4_moe_kernels = .{ .swiglu_split = k1, .swiglu_split_sh = k1b, .moe_combine = k2 };
     return qwen4_moe_kernels.?;
+}
+
+fn concatQuantLinearMany(ctx: EagerContext, items: []const QuantLinear, axis: i32) !QuantLinear {
+    var ws: [8]Array = undefined;
+    var scs: [8]Array = undefined;
+    var bis: [8]Array = undefined;
+    const n = items.len;
+    for (items, 0..) |it, i| {
+        ws[i] = it.weight;
+        if (it.scales) |s| scs[i] = s;
+        if (it.biases) |b| bis[i] = b;
+    }
+    var w = try shape_mod.concatenateAxis(ctx, ws[0..n], axis);
+    errdefer w.deinit();
+    var sc: ?Array = null;
+    if (items[0].scales != null) {
+        sc = try shape_mod.concatenateAxis(ctx, scs[0..n], axis);
+    }
+    errdefer if (sc) |*s| s.deinit();
+    var bi: ?Array = null;
+    if (items[0].biases != null) {
+        bi = try shape_mod.concatenateAxis(ctx, bis[0..n], axis);
+    }
+    return .{
+        .weight = w,
+        .scales = sc,
+        .biases = bi,
+        .group_size = items[0].group_size,
+        .bits = items[0].bits,
+    };
 }
 
 fn concatQuantLinear(ctx: EagerContext, a: QuantLinear, b: QuantLinear, axis: i32) !QuantLinear {
@@ -1259,9 +1068,8 @@ pub const Qwen4MoE = struct {
     router_w_t_f32: Array, // [2048, 256] f32 pre-transposed & cast at load time!
     switch_gate_up: QuantLinear, // fused [256, 1024, ...]
     switch_down: QuantLinear,
-    shared_gate_up: QuantLinear, // fused [1024, ...]
+    shared_gate_up: QuantLinear, // fused [1025, ...] (gate 512 + up 512 + expert_gate 1)
     shared_down: QuantLinear,
-    shared_expert_gate: QuantLinear, // [1, 2048] 4-bit
     top_k: i32,
     hidden_size: i32,
 
@@ -1271,7 +1079,6 @@ pub const Qwen4MoE = struct {
         self.switch_down.deinit();
         self.shared_gate_up.deinit();
         self.shared_down.deinit();
-        self.shared_expert_gate.deinit();
     }
 
     pub fn load(ctx: EagerContext, index: *safetensors_reader.TensorIndex, layer_idx: u32, cfg: *const Qwen4Config) !Qwen4MoE {
@@ -1304,7 +1111,9 @@ pub const Qwen4MoE = struct {
         defer sh_g.deinit();
         var sh_u = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.shared_expert.up_proj", .{layer_idx}), gs, bits);
         defer sh_u.deinit();
-        var sh_gu = try concatQuantLinear(ctx, sh_g, sh_u, 0);
+        var sh_eg = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.shared_expert_gate", .{layer_idx}), gs, bits);
+        defer sh_eg.deinit();
+        var sh_gu = try concatQuantLinearMany(ctx, &[_]QuantLinear{ sh_g, sh_u, sh_eg }, 0);
         errdefer sh_gu.deinit();
         try sh_gu.weight.eval();
         if (sh_gu.scales) |*sc| try sc.eval();
@@ -1312,8 +1121,6 @@ pub const Qwen4MoE = struct {
 
         var sh_d = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.shared_expert.down_proj", .{layer_idx}), gs, bits);
         errdefer sh_d.deinit();
-        var sh_eg = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.shared_expert_gate", .{layer_idx}), gs, bits);
-        errdefer sh_eg.deinit();
 
         return .{
             .router_w_t_f32 = router_w_t_f32,
@@ -1321,7 +1128,6 @@ pub const Qwen4MoE = struct {
             .switch_down = sw_d,
             .shared_gate_up = sh_gu,
             .shared_down = sh_d,
-            .shared_expert_gate = sh_eg,
             .top_k = @intCast(cfg.num_experts_per_tok),
             .hidden_size = @intCast(cfg.hidden_size),
         };
@@ -1358,11 +1164,8 @@ pub const Qwen4MoE = struct {
         var gu_out = try self.switch_gate_up.gather(ctx, x_exp, idx_flat, false); // [S, 8, 1, 1024]
         defer gu_out.deinit();
 
-        var sh_gu_out = try self.shared_gate_up.apply(ctx, x); // [1, S, 1024]
+        var sh_gu_out = try self.shared_gate_up.apply(ctx, x); // [1, S, 1025]
         defer sh_gu_out.deinit();
-
-        var seg_raw = try self.shared_expert_gate.apply(ctx, x); // [1, S, 1]
-        defer seg_raw.deinit();
 
         if (self.top_k == 8 and self.hidden_size == 2048 and dt == .bfloat16) {
             if (getQwen4MoeKernels()) |mk| {
@@ -1388,7 +1191,7 @@ pub const Qwen4MoE = struct {
                 var d_out = try self.switch_down.gather(ctx, mid, idx_flat, false); // [S, 8, 1, 2048]
                 defer d_out.deinit();
 
-                // Fused SwiGLU on shared [1, S, 1024] -> [1, S, 512]
+                // Fused SwiGLU on shared [1, S, 1025] -> [1, S, 512]
                 var sh_mid: Array = undefined;
                 {
                     const cfg = c.c.mlx_fast_metal_kernel_config_new();
@@ -1401,7 +1204,7 @@ pub const Qwen4MoE = struct {
                     try c.check(c.c.mlx_vector_array_append_value(in_v, sh_gu_out.inner));
                     var out_v = c.c.mlx_vector_array_new();
                     defer _ = c.c.mlx_vector_array_free(out_v);
-                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.swiglu_split, in_v, cfg, ctx.stream.inner));
+                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.swiglu_split_sh, in_v, cfg, ctx.stream.inner));
                     var h0 = c.c.mlx_array_new();
                     try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
                     sh_mid = Array.fromHandle(h0);
@@ -1410,7 +1213,7 @@ pub const Qwen4MoE = struct {
                 var sh_out = try self.shared_down.apply(ctx, sh_mid); // [1, S, 2048]
                 defer sh_out.deinit();
 
-                // Fused weighted MoE sum + sigmoid-gated shared expert add
+                // Fused weighted MoE sum + sigmoid-gated shared expert add (reads seg from sh_gu_out[..., 1024])
                 const cfg = c.c.mlx_fast_metal_kernel_config_new();
                 defer c.c.mlx_fast_metal_kernel_config_free(cfg);
                 try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 2048, s, 1));
@@ -1418,7 +1221,7 @@ pub const Qwen4MoE = struct {
                 try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 2048 }, 3, c.c.MLX_BFLOAT16));
                 const in_v = c.c.mlx_vector_array_new();
                 defer _ = c.c.mlx_vector_array_free(in_v);
-                for ([_]Array{ d_out, weights_f32, sh_out, seg_raw }) |inp|
+                for ([_]Array{ d_out, weights_f32, sh_out, sh_gu_out }) |inp|
                     try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
                 var out_v = c.c.mlx_vector_array_new();
                 defer _ = c.c.mlx_vector_array_free(out_v);
@@ -1428,54 +1231,7 @@ pub const Qwen4MoE = struct {
                 return Array.fromHandle(h0);
             }
         }
-
-        // Fallback eager path
-        const inter: i32 = @divExact(gu_out.shape()[3], 2);
-        var g_out = try ops.slice(ctx, gu_out, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ s, self.top_k, 1, inter }, &[_]i32{ 1, 1, 1, 1 });
-        defer g_out.deinit();
-        var u_out = try ops.slice(ctx, gu_out, &[_]i32{ 0, 0, 0, inter }, &[_]i32{ s, self.top_k, 1, inter * 2 }, &[_]i32{ 1, 1, 1, 1 });
-        defer u_out.deinit();
-        var g_act = try activations.silu(ctx, g_out);
-        defer g_act.deinit();
-        var mid = try ops.multiply(ctx, g_act, u_out);
-        defer mid.deinit();
-        var d_out = try self.switch_down.gather(ctx, mid, idx_flat, false);
-        defer d_out.deinit();
-
-        var d_f32 = try ops.astype(ctx, d_out, .float32);
-        defer d_f32.deinit();
-        var w_exp = try ops.reshape(ctx, weights_f32, &[_]i32{ s, self.top_k, 1, 1 });
-        defer w_exp.deinit();
-        var weighted = try ops.multiply(ctx, d_f32, w_exp);
-        defer weighted.deinit();
-        var moe_sum = try reduce_mod.sumAxis(ctx, weighted, 1, false);
-        defer moe_sum.deinit();
-        var moe_3d = try ops.reshape(ctx, moe_sum, &[_]i32{ 1, s, self.hidden_size });
-        defer moe_3d.deinit();
-        var moe_dt = try ops.astype(ctx, moe_3d, dt);
-        defer moe_dt.deinit();
-
-        var sg = try ops.slice(ctx, sh_gu_out, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, s, inter }, &[_]i32{ 1, 1, 1 });
-        defer sg.deinit();
-        var su = try ops.slice(ctx, sh_gu_out, &[_]i32{ 0, 0, inter }, &[_]i32{ 1, s, inter * 2 }, &[_]i32{ 1, 1, 1 });
-        defer su.deinit();
-        var sg_act = try activations.silu(ctx, sg);
-        defer sg_act.deinit();
-        var sh_mid = try ops.multiply(ctx, sg_act, su);
-        defer sh_mid.deinit();
-        var sh_out = try self.shared_down.apply(ctx, sh_mid);
-        defer sh_out.deinit();
-
-        var seg_f32 = try ops.astype(ctx, seg_raw, .float32);
-        defer seg_f32.deinit();
-        var seg_sig_f32 = try ops.sigmoid(ctx, seg_f32);
-        defer seg_sig_f32.deinit();
-        var seg_sig = try ops.astype(ctx, seg_sig_f32, dt);
-        defer seg_sig.deinit();
-        var sh_gated = try ops.multiply(ctx, sh_out, seg_sig);
-        defer sh_gated.deinit();
-
-        return ops.add(ctx, moe_dt, sh_gated);
+        return error.UnsupportedMoeShape;
     }
 };
 
@@ -1710,7 +1466,7 @@ pub const Qwen4ServingModel = struct {
             errdefer attn_hc.deinit();
 
             var mixer: MixerKind = if (cfg.isFullAttention(l_u32))
-                .{ .full = try Qwen4FullAttn.load(&index, l_u32, &cfg) }
+                .{ .full = try Qwen4FullAttn.load(ctx, &index, l_u32, &cfg) }
             else
                 .{ .linear = try Qwen4LinearAttn.load(ctx, &index, l_u32, &cfg) };
             errdefer mixer.deinit();
