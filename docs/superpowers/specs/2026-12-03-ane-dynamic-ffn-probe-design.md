@@ -1,7 +1,7 @@
 # 动态权重 ANE FFN 隔离微基准设计
 
 日期：2026-12-03
-状态：已执行；实验 NO_GO，不接入 serving
+状态：恢复调试；当前仍未通过数值与内存门槛，不接入 serving
 
 ## 目标
 
@@ -66,3 +66,19 @@
 测试 harness 与参考 MIL 提交为 `43647d0`。使用已知可编译的 12800×2048 FFN program 后，私有 API 检查、编译、load、128 次评估和 unload 均完成，但输出全为零，三个抽样层 RMS 均为 1.0，未通过数值门槛。两轮 aned RSS 增量很小，但 unload 后残余比例分别为 96.08% 和 95.65%，也未能满足不超过 25% 的回收门槛。
 
 原始产物与机器判定位于 `artifacts/ane_dynamic_ffn_probe_20261203/verdict.json`。没有修改 serving、静态 ANE 源或默认配置。动态权重接入与 GPU staging 不再进入下一阶段，后续回到 GPU-only prefill 调度与流水优化。
+
+## 恢复调试检查点（2026-12-04）
+
+上述“输出全零”不是有效的架构否决证据：后续最小探针证明私有 API、shared event、FP16 surface 和动态 INT8 matmul 均能正确执行，完整 FFN 的全零主要由 harness 自身的布局、reference 和合成数据幅度问题造成。当前结论仍是 NO_GO，但原因更新为修复后完整 FFN 尚有 15.14% RMS，且尚未重新执行最终两轮内存验收。
+
+已定位并修正的 harness 问题：
+
+- `x`、`tx`、`y` 的 IOSurface 行列尺寸与 MIL 不一致；新增 `--layout` 回归门槛，旧代码按预期失败，修正后通过。
+- 单个 INT8 matmul 探针的输入/输出 stride 声明错误；修正后 `--simple` 的 64 个抽样输出 RMS 为 0。
+- 输出实际为 channel-major，旧 reference 按 token-major 读取；第二个输入 segment 还被错误加上 2560 的越界偏移。
+- `sg/su/sd` 的物理行 stride 为 32 个 FP16，旧写入与 CPU reference 都按连续数组索引，使 ANE 只在部分 channel 读到非零 scale。修正后 512-channel SwiGLU 的 RMS 从 0.45122 降至 **0.00040436**。
+- 原 gate/up scale=0.25 的合成数据使中间量化输出全部归零；当前诊断使用 scale=4，不代表真实模型权重或最终 serving 参数。
+
+原始日志保存在同一 artifacts 目录的 `layout_red.log`、`sum_probe.log`、`simple_probe_strides_fixed.log`、`hidden_512_scale_stride_fixed.log`、`rotated_scale_stride_fixed.log` 和 `full_scale_stride_fixed.log`。64×64 FP16 加法通过，单个动态 INT8 matmul 通过；rotation 抽样 RMS 为 **0.11739209**，完整 layer 0 为 **0.15143314**，所以数值门槛仍未通过。
+
+下一阶段只隔离 `hd` 与 down：使用旁路 program 检查中间量化，并用已验证的中间值核对 down matmul。最终重跑前还必须让 64 层使用可区分的动态权重、按实际 ANE 输出判定权重变化，并重新执行两轮 unload/RSS 验收。不得用当前 scale=4 或旁路数值结果宣称真实模型正确，不得接入 serving，不得恢复静态 `.mlmodelc` 串流。
