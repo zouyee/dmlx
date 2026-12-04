@@ -171,3 +171,5 @@ ABBA（提交 `a56f462`，`artifacts/ane_split_serving_20261206/ab_2k_v2`、`ab_
 mixer 在两步循环中每层约 79 ms（Splash 日志 71.3 ms）。512 channel 的 GPU FFN 每层 5.9 ms：小形状的 3 个 qmm 加 silu/mul 的固定开销高，远超按 channel 比例估算的 1.5 ms。
 
 改为 ANE 计算全部 17408 channel，去掉 GPU 部分：17408×1024 ANE 评估中位数 36.6 ms（16896 时 36.0 ms），gate rel RMS 0.689%，启动自检 0.0063。chunk 5961 → **5817 ms**，2k TTFT 8.25 s（单次）。收益只有约 140 ms：ANE 每层两半约 73 ms，已与 GPU 一侧（mixer 79 ms + 暂存约 4.5 ms）相当，两边交替成为瓶颈。
+
+ABBA（提交 `9e4189c`，`ab_2k_v3`）：ctx2k greedy，A（GPU）TTFT 中位数 16744 ms，B（ANE）**7275 ms**（0.43×），Splash 7339 ms。decode A 49.82，B 51.95。
