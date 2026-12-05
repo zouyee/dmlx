@@ -135,6 +135,7 @@ pub const DSpineConfig = struct {
         if (dc.get("target_layer_ids")) |ids| {
             if (ids != .array or ids.array.items.len == 0 or ids.array.items.len > 5) return error.BadConfig;
             cfg.target_layer_ids = .{0} ** 5;
+            // 0-based layer indices matching `dspine_mlx/target.py:157` (`self.layers[lid]`).
             for (ids.array.items, 0..) |v, i| cfg.target_layer_ids[i] = @intCast(v.integer);
             cfg.target_layer_count = ids.array.items.len;
         }
@@ -769,22 +770,7 @@ pub fn forwardBlock(
     var anchor_code_f32 = try ops.multiply(ctx, anc_cb_f32, sqrt_c);
     defer anchor_code_f32.deinit();
 
-    // Build draft_block_causal bool mask [1, 1, T, ctx_len + T]
-    const ctx_len: i32 = if (ring.k_ctx[0]) |k| k.shape()[2] else 0;
-    const total_kv: i32 = ctx_len + T;
-    const mask_buf = try allocator.alloc(bool, @intCast(T * total_kv));
-    defer allocator.free(mask_buf);
-    for (0..T_usize) |row| {
-        const off = row * @as(usize, @intCast(total_kv));
-        const allow: usize = @as(usize, @intCast(ctx_len)) + (if (cfg.draft_block_causal) row + 1 else T_usize);
-        @memset(mask_buf[off .. off + allow], true);
-        if (allow < @as(usize, @intCast(total_kv))) {
-            @memset(mask_buf[off + allow .. off + @as(usize, @intCast(total_kv))], false);
-        }
-    }
-    const mask_shape = [_]i32{ 1, 1, T, total_kv };
-    var causal_mask = Array{ .inner = mlx_c.c.mlx_array_new_data(mask_buf.ptr, &mask_shape, 4, mlx_c.c.MLX_BOOL) };
-    defer causal_mask.deinit();
+    const mask_mode: []const u8 = if (cfg.draft_block_causal) "causal" else "";
 
     var residual: ?Array = null;
     defer if (residual) |*r| r.deinit();
@@ -851,7 +837,7 @@ pub fn forwardBlock(
             try ops.copy(ctx, vt);
         defer v_full.deinit();
 
-        var attn_4 = try fast_mod.scaledDotProductAttention(ctx, qr, k_full, v_full, attn_scale, "", causal_mask, null);
+        var attn_4 = try fast_mod.scaledDotProductAttention(ctx, qr, k_full, v_full, attn_scale, mask_mode, null, null);
         defer attn_4.deinit();
         var attn_t = try ops.transposeAxes(ctx, attn_4, &perm);
         defer attn_t.deinit();
