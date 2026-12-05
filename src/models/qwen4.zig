@@ -1261,7 +1261,7 @@ pub const Qwen4MoE = struct {
             defer weights_f32.deinit();
 
             var d_out: Array = undefined;
-            if (s >= 8) {
+            if (s > 8) {
                 // Sorted gather_qmm path for verify (S=8) and prefill (S=256):
                 // groups tokens by expert ID so MLX runs tiled sorted MoE GEMM!
                 const pairs = s * 8;

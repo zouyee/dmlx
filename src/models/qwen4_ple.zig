@@ -289,10 +289,10 @@ pub const PleTableStore = struct {
         const b_buf = try self.allocator.alloc(u8, total_rows * s_row_b);
         defer self.allocator.free(b_buf);
 
-        // Read rows from safetensors via pread. For short sequences (< 16 tokens),
-        // run inline with zero thread overhead; for prefill (>= 16 tokens), fan out
-        // across 8 threads to saturate Apple NVMe SSD queue depth (6-8x faster cold prefill!).
-        if (seq_len < 16) {
+        // Read rows from safetensors via pread. For S < 4 (single-token decode),
+        // run inline with zero thread overhead; for verify (S=4..16) and prefill
+        // (S >= 16), fan out across 8-12 threads to saturate Apple NVMe queue depth!
+        if (seq_len < 4) {
             for (0..seq_len) |t| {
                 const base = t * num_heads;
                 for (0..num_heads) |h| {
@@ -308,48 +308,46 @@ pub const PleTableStore = struct {
             }
         } else {
             const WorkerCtx = struct {
-                heads: []const PleHeadMeta,
+                heads: []const HeadTableMeta,
                 rows: []const i64,
                 w_buf: []u8,
                 s_buf: []u8,
                 b_buf: []u8,
                 w_row_b: usize,
                 s_row_b: usize,
-                t_start: usize,
-                t_end: usize,
+                i_start: usize,
+                i_end: usize,
                 err: ?anyerror = null,
 
                 fn run(w: *@This()) void {
                     const nh = w.heads.len;
-                    for (w.t_start..w.t_end) |t| {
-                        const base = t * nh;
-                        for (0..nh) |h| {
-                            const idx = base + h;
-                            const row: u64 = @intCast(w.rows[idx]);
-                            const hm = w.heads[h];
-                            preadExact(hm.fd, w.w_buf[idx * w.w_row_b .. (idx + 1) * w.w_row_b], hm.weight_off + row * w.w_row_b) catch |e| {
-                                w.err = e;
-                                return;
-                            };
-                            preadExact(hm.fd, w.s_buf[idx * w.s_row_b .. (idx + 1) * w.s_row_b], hm.scales_off + row * w.s_row_b) catch |e| {
-                                w.err = e;
-                                return;
-                            };
-                            preadExact(hm.fd, w.b_buf[idx * w.s_row_b .. (idx + 1) * w.s_row_b], hm.biases_off + row * w.s_row_b) catch |e| {
-                                w.err = e;
-                                return;
-                            };
-                        }
+                    for (w.i_start..w.i_end) |idx| {
+                        const h = idx % nh;
+                        const row: u64 = @intCast(w.rows[idx]);
+                        const hm = w.heads[h];
+                        preadExact(hm.fd, w.w_buf[idx * w.w_row_b .. (idx + 1) * w.w_row_b], hm.weight_off + row * w.w_row_b) catch |e| {
+                            w.err = e;
+                            return;
+                        };
+                        preadExact(hm.fd, w.s_buf[idx * w.s_row_b .. (idx + 1) * w.s_row_b], hm.scales_off + row * w.s_row_b) catch |e| {
+                            w.err = e;
+                            return;
+                        };
+                        preadExact(hm.fd, w.b_buf[idx * w.s_row_b .. (idx + 1) * w.s_row_b], hm.biases_off + row * w.s_row_b) catch |e| {
+                            w.err = e;
+                            return;
+                        };
                     }
                 }
             };
-            const n_threads: usize = @min(@as(usize, 8), seq_len);
-            var ctxs: [8]WorkerCtx = undefined;
-            var threads: [8]?std.Thread = .{null} ** 8;
-            const per = (seq_len + n_threads - 1) / n_threads;
+            const max_t: usize = if (seq_len >= 128) 12 else 8;
+            const n_threads: usize = @min(max_t, total_rows);
+            var ctxs: [12]WorkerCtx = undefined;
+            var threads: [12]?std.Thread = .{null} ** 12;
+            const per = (total_rows + n_threads - 1) / n_threads;
             for (0..n_threads) |ti| {
-                const ts = ti * per;
-                const te = @min(seq_len, ts + per);
+                const is = ti * per;
+                const ie = @min(total_rows, is + per);
                 ctxs[ti] = .{
                     .heads = self.heads,
                     .rows = rows,
@@ -358,13 +356,13 @@ pub const PleTableStore = struct {
                     .b_buf = b_buf,
                     .w_row_b = w_row_b,
                     .s_row_b = s_row_b,
-                    .t_start = ts,
-                    .t_end = te,
+                    .i_start = is,
+                    .i_end = ie,
                 };
-                if (ti + 1 < n_threads and ts < te) {
+                if (ti + 1 < n_threads and is < ie) {
                     threads[ti] = std.Thread.spawn(.{}, WorkerCtx.run, .{&ctxs[ti]}) catch null;
                     if (threads[ti] == null) ctxs[ti].run();
-                } else if (ts < te) {
+                } else if (is < ie) {
                     ctxs[ti].run();
                 }
             }
