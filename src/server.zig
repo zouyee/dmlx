@@ -556,6 +556,7 @@ test {
     _ = anthropic;
     _ = responses;
     _ = completions;
+    _ = streaming;
     _ = detokenize;
     _ = response_store;
     _ = state;

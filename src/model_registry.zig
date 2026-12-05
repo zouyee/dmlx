@@ -1049,6 +1049,13 @@ pub const RegistryError = error{
     UnsupportedArchitecture,
 };
 
+/// `supported_architectures` joined with ", " for the unsupported-architecture warning.
+const supported_architectures_text = blk: {
+    var text: []const u8 = "";
+    for (supported_architectures, 0..) |name, i| text = text ++ (if (i == 0) "" else ", ") ++ name;
+    break :blk text;
+};
+
 /// Look up a loader for the given architecture name.
 /// Returns `RegistryError.UnsupportedArchitecture` with a log message
 /// containing the queried name when the architecture is not registered.
@@ -1057,11 +1064,7 @@ pub fn getLoader(arch_name: []const u8) RegistryError!ModelLoader {
         // Silent under `zig build test` (stderr noise trips the build runner).
         if (!@import("builtin").is_test)
             std.log.warn("Unsupported model architecture: \"{s}\". Supported architectures: " ++
-                "LlamaForCausalLM, DeepseekV4ForCausalLM, MistralForCausalLM, " ++
-                "Qwen2ForCausalLM, Qwen3ForCausalLM, GemmaForCausalLM, " ++
-                "Glm4ForCausalLM, PhiForCausalLM, Phi3ForCausalLM, " ++
-                "LlavaForConditionalGeneration, Glm5NextForConditionalGeneration, " ++
-                "Qwen3_5ForConditionalGeneration", .{arch_name});
+                supported_architectures_text, .{arch_name});
         return RegistryError.UnsupportedArchitecture;
     };
 }
@@ -3590,27 +3593,18 @@ test "DFlash2 vocab tiers fall back from 96K to 148K to full" {
     try std.testing.expectEqual(@as(i32, 0), select(42, &.{ 100, 148288 }));
 }
 
-test "registry contains all registered architectures" {
-    const expected = [_][]const u8{
-        "LlamaForCausalLM",
-        "DeepseekV4ForCausalLM",
-        "MistralForCausalLM",
-        "Qwen2ForCausalLM",
-        "Qwen3ForCausalLM",
-        "GemmaForCausalLM",
-        "Glm4ForCausalLM",
-        "PhiForCausalLM",
-        "Phi3ForCausalLM",
-        "LlavaForConditionalGeneration",
-        "Glm5NextForConditionalGeneration",
-        "Qwen3_5ForConditionalGeneration",
-        "Inkling2LoopForConditionalGeneration",
-    };
-    for (expected) |arch| {
+test "supported_architectures and the registry list the same architectures" {
+    for (supported_architectures) |arch| {
         try std.testing.expect(model_registry.get(arch) != null);
     }
+    for (model_registry.keys()) |key| {
+        var listed = false;
+        for (supported_architectures) |arch| listed = listed or std.mem.eql(u8, arch, key);
+        try std.testing.expect(listed);
+    }
+    try std.testing.expectEqual(supported_architectures.len, model_registry.keys().len);
+    try std.testing.expect(std.mem.indexOf(u8, supported_architectures_text, "Inkling2LoopForConditionalGeneration") != null);
 }
-
 test "registry lookup fails for unknown architecture" {
     const result = getLoader("UnknownModelArch");
     try std.testing.expectError(RegistryError.UnsupportedArchitecture, result);

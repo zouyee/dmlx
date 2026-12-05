@@ -2,7 +2,7 @@
 
 更新：2026-12-06，基于 `main` 的 `b43c9e3`。机器：M4 Pro 48 GB（Apple9 GPU），模型 `Qwen3.8-27B-4bit`（MLX affine 4-bit，gs=64）+ DFlash2 drafter。对照：Splash `150a5c52`（1.7.5 之后 5 个提交，模型与 kernel 无改动）。
 
-本文是跟进入口。各项实验的设计、原始数字与结论写在下面列出的 spec 里，原始日志在 `artifacts/` 对应目录。
+本文是跟进入口。新模型适配的通用流程见 `docs/en/analysis/model-adaptation-playbook.md`。各项实验的设计、原始数字与结论写在下面列出的 spec 里，原始日志在 `artifacts/` 对应目录。
 
 ## 1. 现状
 
@@ -99,6 +99,8 @@ short greedy 仍落后，见第 4.2 节。
 - 依赖私有 AppleNeuralEngine API 与 MLX C++ 内部接口，升级 macOS 或 MLX 后要重新跑 gate 工具与 ABBA。
 
 ## 5. 测量与复现
+
+`.auto/` 目录放的是当前在做的模型的测量脚本，`main` 上现在是 Qwen4 的版本。Qwen3.8 用的那套在提交 `b43c9e3` 里，用 `git checkout b43c9e3 -- .auto` 取回再使用，下面的命令都指这一套。
 
 - 正确性：`./.auto/checks.sh`（greedy 逐字一致、RSS ≤34 GB）；`zig build test`（基线 740 通过，3 个既有失败：fuseGateUp、compiled fused SwiGLU、verify_qmm sg16）。
 - ANE 引擎 gate：`ANE_ROWS=<512..1280> zig build run-test-ane-split -Doptimize=ReleaseFast -- ~/models/Qwen3.8-27B-4bit src/metal_infer/ane_split_ffn.mil`，期望 `ANE_SPLIT_GO`、rel RMS 约 0.69%。

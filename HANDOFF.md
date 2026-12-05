@@ -1,4 +1,15 @@
-# Handoff — Qwen3.8-27B text-only support (2026-10-20)
+# Handoff
+
+## Start here (2026-12-06)
+
+- **Qwen3.8-27B against Splash** — status, results, what was tried and the open work
+  (8k prefill attention, short greedy decode, ANE on by default):
+  [`docs/zh/analysis/qwen38-splash-gap-followup.md`](docs/zh/analysis/qwen38-splash-gap-followup.md).
+  The ANE two-step prefill is behind `DMLX_ANE_SPLIT=1`.
+- **Adapting a new model** — stages, acceptance gates, templates and known pitfalls:
+  [`docs/en/analysis/model-adaptation-playbook.md`](docs/en/analysis/model-adaptation-playbook.md).
+
+## Qwen3.8-27B text-only support (2026-10-20)
 
 Branch `glm53-mlx-support`, HEAD after Task 7 + GDN prefill optimization: see
 `git log` (commits `fb826f1`..`ae35a88` + acceptance commit + `9a42856`,
