@@ -957,7 +957,9 @@ pub const DSpineContext = struct {
 
                 var v_4 = try ops.reshape(ctx, v_lin, &[_]i32{ 1, L_use, nkv, hd });
                 defer v_4.deinit();
-                var v_t = try ops.transposeAxes(ctx, v_4, &perm);
+                var v_t_raw = try ops.transposeAxes(ctx, v_4, &perm);
+                defer v_t_raw.deinit();
+                var v_t = try ops.copy(ctx, v_t_raw);
                 defer v_t.deinit();
 
                 const up_k = try shape_mod.sliceUpdate(ctx, self.k_ctx[li].?, k_r, &[_]i32{ 0, 0, self.len, 0 }, &[_]i32{ 1, nkv, self.len + L_use, hd }, &[_]i32{ 1, 1, 1, 1 });
@@ -987,7 +989,9 @@ pub const DSpineContext = struct {
 
                 var v_4 = try ops.reshape(ctx, v_lin, &[_]i32{ 1, L_use, nkv, hd });
                 defer v_4.deinit();
-                var v_t = try ops.transposeAxes(ctx, v_4, &perm);
+                var v_t_raw = try ops.transposeAxes(ctx, v_4, &perm);
+                defer v_t_raw.deinit();
+                var v_t = try ops.copy(ctx, v_t_raw);
                 defer v_t.deinit();
 
                 const keep = max_win - L_use;
