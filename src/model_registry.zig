@@ -1749,13 +1749,9 @@ pub const Qwen38VTableAdapter = struct {
         }
     }
 
-    fn dspineVocabSplit(self: *const Qwen38VTableAdapter) i32 {
+    fn dspineVocabSplit(self: *const Qwen38VTableAdapter, anchor: u32) i32 {
         if (std.c.getenv("DMLX_NO_DF2_VOCAB_SUBSET") != null) return 0;
-        return switch (self.dspine_vocab_tier) {
-            0 => df2_vocab_split_fast,
-            1 => df2_vocab_split,
-            else => 0,
-        };
+        return df2NativeVocabSplitForTokens(anchor, self.df2_recent_tokens[0..self.df2_recent_len]);
     }
 
     fn dspinePrefill(self: *Qwen38VTableAdapter, ids: []const u32) anyerror!generation.MtpStepOut {
@@ -1764,8 +1760,12 @@ pub const Qwen38VTableAdapter = struct {
         self.dspine_ctx.?.reset();
         self.dspine_block_len = 0;
         self.dspine_block_idx = 0;
+        self.df2_recent_len = 0;
+        self.df2_recent_pos = 0;
+        const tail_start = ids.len -| self.df2_recent_tokens.len;
+        for (ids[tail_start..]) |t| self.df2RecordToken(t);
         self.dspine_vocab_tier = 0;
-        for (ids) |id| self.dspineUpdateVocabTier(id);
+        for (ids[tail_start..]) |id| self.dspineUpdateVocabTier(id);
         self.dspine_use_subset = (self.df2_subset_lm_head != null and self.dspine_vocab_tier == 0);
 
         // Suppress prefix snapshot restore so all tapped rows are captured cleanly for DSpine
@@ -2897,6 +2897,7 @@ pub const Qwen38VTableAdapter = struct {
             const ctx = self.model.ctx;
             const dctx = &self.dspine_ctx.?;
             const anchor_pos: i64 = dctx.fed;
+            self.df2RecordToken(anchor);
             self.dspineUpdateVocabTier(anchor);
             if (self.dspine_vocab_tier > 0) self.dspine_use_subset = false;
 
@@ -2913,7 +2914,7 @@ pub const Qwen38VTableAdapter = struct {
                             @intCast(anchor_pos),
                             dctx.len,
                             dctx.cap,
-                            self.dspineVocabSplit(),
+                            self.dspineVocabSplit(anchor),
                             &rings,
                             &nout,
                         );
@@ -2932,6 +2933,37 @@ pub const Qwen38VTableAdapter = struct {
                                 temperature,
                                 seed,
                             );
+                            if (std.c.getenv("DMLX_DSPINE_ORACLE") != null) {
+                                var blk_o = try qwen38_dspine.forwardBlock(
+                                    self.allocator,
+                                    ctx,
+                                    m,
+                                    dctx,
+                                    self.model.embed_table_bf16.?,
+                                    anchor,
+                                    self.dspine_served_block,
+                                );
+                                defer blk_o.deinit();
+                                var ref_t = try qwen38_dspine.selectTreeBestFirst(
+                                    self.allocator,
+                                    ctx,
+                                    m,
+                                    &blk_o,
+                                    self.mtpLmHead(),
+                                    self.mtpLmHead(),
+                                    0,
+                                    0,
+                                    anchor_pos,
+                                    max_nodes,
+                                    children,
+                                    temperature,
+                                    seed,
+                                );
+                                defer ref_t.deinit();
+                                std.debug.print("DSPINE-ORACLE fed={d} len={d} cap={d} wp={d} vsplit={d} nv={any} ref={any}\n", .{
+                                    anchor_pos, dctx.len, dctx.cap, dctx.write_pos, self.dspineVocabSplit(anchor), tree.tokens, ref_t.tokens,
+                                });
+                            }
                             tree.allocator.free(tree.depth);
                             return .{
                                 .tokens = tree.tokens,
@@ -3194,22 +3226,30 @@ pub const Qwen38VTableAdapter = struct {
                                     var path_i32: [8]i32 = undefined;
                                     for (accepted_path, 0..) |r, j| path_i32[j] = @intCast(r);
                                     var ring = &self.dspine_ctx.?;
-                                    const ring_slots: i32 = ring.cap;
+                                    const k_i32: i32 = @intCast(accepted_path.len);
+                                    const max_win: i32 = @intCast(ring.model.cfg.sliding_window - 1);
+                                    if (ring.len + k_i32 > ring.cap and ring.cap < max_win) {
+                                        ring.ensureCap(@min(max_win, ring.len + k_i32 + 512)) catch {};
+                                        ring.evalSlabs() catch {};
+                                        _ = self.ensureDSpineRings(&rings);
+                                    }
+                                    const ring_slots: i32 = @min(ring.cap, max_win);
                                     const rc = df2_nv.dflash2_native_observe_decode(
                                         eng,
                                         @ptrCast(tap_ptr),
                                         th.shape()[1],
                                         &path_i32,
-                                        @intCast(accepted_path.len),
+                                        k_i32,
                                         ring.fed,
+                                        ring.write_pos,
                                         ring_slots,
                                         ring.cap,
                                         &rings,
                                     );
                                     if (rc == 0) {
-                                        const k_i32: i32 = @intCast(accepted_path.len);
                                         ring.len = @min(ring_slots, ring.len + k_i32);
                                         ring.fed += k_i32;
+                                        ring.write_pos = @mod(ring.write_pos + k_i32, ring_slots);
                                         observed_native = true;
                                     }
                                 }
@@ -3247,6 +3287,7 @@ pub const Qwen38VTableAdapter = struct {
                                     var path_i32: [8]i32 = undefined;
                                     for (accepted_path, 0..) |r, j| path_i32[j] = @intCast(r);
                                     var ring = &self.df2_ctx.?;
+                                    const df2_write_start: i32 = @intCast(@mod(ring.fed, ring.ring_slots));
                                     const rc = df2_nv.dflash2_native_observe_decode(
                                         eng,
                                         @ptrCast(tap_ptr),
@@ -3254,6 +3295,7 @@ pub const Qwen38VTableAdapter = struct {
                                         &path_i32,
                                         @intCast(accepted_path.len),
                                         ring.fed,
+                                        df2_write_start,
                                         @intCast(ring.ring_slots),
                                         ring.capacity,
                                         &rings,

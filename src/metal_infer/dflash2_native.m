@@ -11,7 +11,7 @@
 #include "dflash2_native_kernels.h"
 
 #define DF2_MAX_LAYERS 8
-#define DF2_MAX_SPLITS 8
+#define DF2_MAX_SPLITS 16
 
 typedef struct {
     __strong id<MTLBuffer> buf;
@@ -528,6 +528,7 @@ int dflash2_native_observe_decode(
     const int32_t *accepted_path,
     int32_t k,
     int64_t fed_start,
+    int32_t write_start,
     int32_t ring_slots,
     int32_t capacity,
     const DFlash2RingLayerView *rings
@@ -575,13 +576,14 @@ int dflash2_native_observe_decode(
             [enc setBuffer:wl->k_norm.buf offset:wl->k_norm.offset atIndex:2];
             [enc setBuffer:e->cached_ring_k[l].buf offset:e->cached_ring_k[l].offset atIndex:3];
             [enc setBuffer:e->cached_ring_v[l].buf offset:e->cached_ring_v[l].offset atIndex:4];
-            uint32_t params[6] = {
+            uint32_t params[7] = {
                 (uint32_t)e->nkv,
                 (uint32_t)fed_start,
                 (uint32_t)ring_slots,
                 (uint32_t)capacity,
                 df2_f32_bits(e->rms_eps),
                 df2_f32_bits(e->rope_theta),
+                (uint32_t)write_start,
             };
             [enc setBytes:params length:sizeof(params) atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)e->nkv, (NSUInteger)k, 1)
@@ -645,7 +647,7 @@ int dflash2_native_draft_front(
             (uint32_t)L, (uint32_t)e->H, (uint32_t)e->conv_ks, (uint32_t)e->conv_gs, (uint32_t)e->conv_g
         };
         const uint32_t total_kv = (uint32_t)(ctx_len + L);
-        const uint32_t n_splits = (total_kv <= 256u) ? 1u : 8u;
+        const uint32_t n_splits = (total_kv <= 256u) ? 1u : ((total_kv <= 1024u) ? 8u : 16u);
         const float sdpa_scale = 1.0f / sqrtf((float)e->hd);
 
         for (int l = 0; l < e->num_layers; ++l) {
@@ -921,7 +923,7 @@ int dflash2_native_dspine_draft_front(
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
         const uint32_t total_kv = (uint32_t)(ctx_len + L);
-        const uint32_t n_splits = (total_kv <= 256u) ? 1u : 8u;
+        const uint32_t n_splits = (total_kv <= 256u) ? 1u : ((total_kv <= 1024u) ? 8u : 16u);
         const float sdpa_scale = 1.0f / sqrtf((float)e->hd);
 
         // Layer 0 input_layernorm (layers 1..4 arrive pre-normed from previous layer's bridge finish!)

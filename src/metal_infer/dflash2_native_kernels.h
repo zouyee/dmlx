@@ -474,6 +474,7 @@ kernel void df2_observe_kv_write(
     const uint capacity = params[3];
     const float eps = as_type<float>(params[4]);
     const float theta = as_type<float>(params[5]);
+    const uint write_start = params[6];
 
     const uint in_idx = (t * nkv + h) * 128u + d;
     const float kv = float(kc[in_idx]);
@@ -492,7 +493,7 @@ kernel void df2_observe_kv_write(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint abs_pos = fed_start + t;
-    const uint slot = abs_pos % ring_slots;
+    const uint slot = (write_start + t) % ring_slots;
     const uint half_d = d & 63u;
     const float inv_freq = precise::pow(theta, -float(2u * half_d) / 128.0f);
     const float ang = float(abs_pos) * inv_freq;

@@ -98,6 +98,7 @@ pub extern "c" fn dflash2_native_observe_decode(
     accepted_path: [*]const i32,
     k: i32,
     fed_start: i64,
+    write_start: i32,
     ring_slots: i32,
     capacity: i32,
     rings: [*]const DFlash2RingLayerView,

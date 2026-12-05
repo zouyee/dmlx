@@ -844,6 +844,7 @@ pub const DSpineContext = struct {
     len: i32 = 0, // valid prefix length in [0..cap]
     cap: i32 = 0, // allocated slab capacity
     fed: i32 = 0, // absolute position of next context token
+    write_pos: i32 = 0, // next circular write slot in [0..cap-1]
 
     pub fn init(allocator: std.mem.Allocator, ctx: EagerContext, model: *const DSpine) DSpineContext {
         return .{ .allocator = allocator, .ctx = ctx, .model = model };
@@ -863,14 +864,15 @@ pub const DSpineContext = struct {
         self.len = 0;
         self.cap = 0;
         self.fed = 0;
+        self.write_pos = 0;
     }
 
     pub fn ensureCap(self: *DSpineContext, need: i32) !void {
         const cfg = &self.model.cfg;
-        const max_win: i32 = @intCast(cfg.sliding_window - 1);
-        const target = @min(max_win, @max(need, 512));
+        const max_cap: i32 = @intCast(cfg.sliding_window);
+        const target = @min(max_cap, @max(need, 512));
         if (self.cap >= target) return;
-        const new_cap = @min(max_win, @max(target, if (self.cap == 0) @as(i32, 512) else self.cap * 2));
+        const new_cap = @min(max_cap, @max(target, if (self.cap == 0) @as(i32, 512) else self.cap * 2));
         const nkv: i32 = @intCast(cfg.num_key_value_heads);
         const hd: i32 = @intCast(cfg.head_dim);
         for (0..5) |l| {
@@ -939,7 +941,7 @@ pub const DSpineContext = struct {
         const perm = [_]i32{ 0, 2, 1, 3 };
 
         if (self.len + L_use <= max_win) {
-            try self.ensureCap(self.len + L_use + 64);
+            try self.ensureCap(@min(@as(i32, @intCast(cfg.sliding_window)), self.len + L_use + 1024));
             for (m.layers, 0..) |*layer, li| {
                 var k_lin = try layer.k_proj.apply(ctx, proj);
                 defer k_lin.deinit();
@@ -952,7 +954,9 @@ pub const DSpineContext = struct {
                 defer k_n.deinit();
                 var k_t = try ops.transposeAxes(ctx, k_n, &perm);
                 defer k_t.deinit();
-                var k_r = try fast_mod.rope(ctx, k_t, hd, false, cfg.rope_theta, 1.0, start_pos, null);
+                var k_r_raw = try fast_mod.rope(ctx, k_t, hd, false, cfg.rope_theta, 1.0, start_pos, null);
+                defer k_r_raw.deinit();
+                var k_r = try ops.copy(ctx, k_r_raw);
                 defer k_r.deinit();
 
                 var v_4 = try ops.reshape(ctx, v_lin, &[_]i32{ 1, L_use, nkv, hd });
@@ -971,6 +975,7 @@ pub const DSpineContext = struct {
                 self.v_ctx[li] = up_v;
             }
             self.len += L_use;
+            self.write_pos = if (self.len >= max_win) 0 else self.len;
         } else {
             for (m.layers, 0..) |*layer, li| {
                 var k_lin = try layer.k_proj.apply(ctx, proj);
@@ -984,7 +989,9 @@ pub const DSpineContext = struct {
                 defer k_n.deinit();
                 var k_t = try ops.transposeAxes(ctx, k_n, &perm);
                 defer k_t.deinit();
-                var k_r = try fast_mod.rope(ctx, k_t, hd, false, cfg.rope_theta, 1.0, start_pos, null);
+                var k_r_raw = try fast_mod.rope(ctx, k_t, hd, false, cfg.rope_theta, 1.0, start_pos, null);
+                defer k_r_raw.deinit();
+                var k_r = try ops.copy(ctx, k_r_raw);
                 defer k_r.deinit();
 
                 var v_4 = try ops.reshape(ctx, v_lin, &[_]i32{ 1, L_use, nkv, hd });
@@ -1010,6 +1017,7 @@ pub const DSpineContext = struct {
             }
             self.len = max_win;
             self.cap = max_win;
+            self.write_pos = 0;
         }
         self.fed += L;
     }

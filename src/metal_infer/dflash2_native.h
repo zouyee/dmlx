@@ -102,6 +102,7 @@ int dflash2_native_observe_decode(
     const int32_t *accepted_path,
     int32_t k,
     int64_t fed_start,
+    int32_t write_start,
     int32_t ring_slots,
     int32_t capacity,
     const DFlash2RingLayerView *rings
