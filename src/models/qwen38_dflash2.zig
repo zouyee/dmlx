@@ -1242,6 +1242,18 @@ pub fn selectGreedyGpu(
     logits: Array, // [1, P, V]
     anchor_gpu: Array, // [1] i32
 ) !Array {
+    return selectGreedyGpuRemap(ctx, m, hidden, logits, anchor_gpu, 0, 0);
+}
+
+pub fn selectGreedyGpuRemap(
+    ctx: EagerContext,
+    m: *const DFlash2,
+    hidden: Array, // [1, P, H]
+    logits: Array, // [1, P, V]
+    anchor_gpu: Array, // [1] i32
+    vocab_split: i32,
+    vocab_gap: i32,
+) !Array {
     const P: i32 = logits.shape()[1];
     const V: i32 = logits.shape()[2];
     const K: i32 = @intCast(m.cfg.selector_top_k);
@@ -1249,7 +1261,7 @@ pub fn selectGreedyGpu(
 
     var cand_i32: Array = undefined;
     var unary_raw: Array = undefined;
-    if (try topkMetal(ctx, logits, K, 0, 0)) |tk| {
+    if (try topkMetal(ctx, logits, K, vocab_split, vocab_gap)) |tk| {
         cand_i32 = tk.ids;
         unary_raw = tk.vals;
     } else {

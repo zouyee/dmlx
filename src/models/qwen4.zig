@@ -88,7 +88,39 @@ fn loadQuantLinear(
     };
 }
 
+fn padQuantLinearRows(ctx: EagerContext, ql: *QuantLinear, target_n: i32) !void {
+    const cur_n = ql.weight.shape()[0];
+    if (cur_n >= target_n) return;
+    const pad_n = target_n - cur_n;
+    const w_cols = ql.weight.shape()[1];
+    var w_pad = try Array.zeros(ctx.allocator, &[_]i32{ pad_n, w_cols }, ql.weight.dtype());
+    defer w_pad.deinit();
+    const w_new = try shape_mod.concatenateAxis(ctx, &[_]Array{ ql.weight, w_pad }, 0);
+    ql.weight.deinit();
+    ql.weight = w_new;
+    try ql.weight.eval();
+    if (ql.scales) |*sc| {
+        const s_cols = sc.shape()[1];
+        var s_pad = try Array.zeros(ctx.allocator, &[_]i32{ pad_n, s_cols }, sc.dtype());
+        defer s_pad.deinit();
+        const s_new = try shape_mod.concatenateAxis(ctx, &[_]Array{ sc.*, s_pad }, 0);
+        sc.deinit();
+        sc.* = s_new;
+        try sc.eval();
+    }
+    if (ql.biases) |*bi| {
+        const b_cols = bi.shape()[1];
+        var b_pad = try Array.zeros(ctx.allocator, &[_]i32{ pad_n, b_cols }, bi.dtype());
+        defer b_pad.deinit();
+        const b_new = try shape_mod.concatenateAxis(ctx, &[_]Array{ bi.*, b_pad }, 0);
+        bi.deinit();
+        bi.* = b_new;
+        try bi.eval();
+    }
+}
+
 fn loadHyperConnection(
+    ctx: EagerContext,
     index: *safetensors_reader.TensorIndex,
     prefix: []const u8,
     cfg: *const Qwen4Config,
@@ -113,6 +145,10 @@ fn loadHyperConnection(
     if (down.weight.shape()[0] != expected_down_rows) {
         std.log.err("[qwen4] {s} down rows={} expected={}", .{ prefix, down.weight.shape()[0], expected_down_rows });
         return error.InvalidWeightShape;
+    }
+    // Pad 260 -> 288 (multiple of 32) so verify_qmm sg8 engages on all 80 HC.down projections!
+    if (has_inject and expected_down_rows == 260 and down.scales != null) {
+        try padQuantLinearRows(ctx, &down, 288);
     }
 
     return .{
@@ -1049,9 +1085,9 @@ const qwen4_swiglu_split_src =
 const qwen4_swiglu_split_sh_src =
     \\    const uint d = thread_position_in_grid.x;
     \\    const uint n = thread_position_in_grid.y;
-    \\    float g = float(gu[n * 1025 + d]);
+    \\    float g = float(gu[n * 1056 + d]);
     \\    bfloat16_t ga = bfloat16_t(g / (1.0f + metal::exp(-g)));
-    \\    out[n * 512 + d] = bfloat16_t(float(ga) * float(gu[n * 1025 + 512 + d]));
+    \\    out[n * 512 + d] = bfloat16_t(float(ga) * float(gu[n * 1056 + 512 + d]));
     \\
 ;
 
@@ -1062,7 +1098,7 @@ const qwen4_moe_combine_src =
     \\    for (uint k = 0; k < 8; ++k) {
     \\        acc += float(d_out[(s * 8 + k) * 2048 + d]) * weights_f32[s * 8 + k];
     \\    }
-    \\    float seg = float(bfloat16_t(1.0f / (1.0f + metal::exp(-float(sh_gus[s * 1025 + 1024])))));
+    \\    float seg = float(bfloat16_t(1.0f / (1.0f + metal::exp(-float(sh_gus[s * 1056 + 1024])))));
     \\    bfloat16_t sh_g = bfloat16_t(float(sh_out[s * 2048 + d]) * seg);
     \\    out[s * 2048 + d] = bfloat16_t(float(bfloat16_t(acc)) + float(sh_g));
     \\
@@ -1205,6 +1241,8 @@ pub const Qwen4MoE = struct {
         defer sh_eg.deinit();
         var sh_gu = try concatQuantLinearMany(ctx, &[_]QuantLinear{ sh_g, sh_u, sh_eg }, 0);
         errdefer sh_gu.deinit();
+        // Pad 1025 -> 1056 (multiple of 32) so verify_qmm sg8 engages on all 40 shared_gate_up!
+        if (sh_gu.scales != null) try padQuantLinearRows(ctx, &sh_gu, 1056);
         try sh_gu.weight.eval();
         if (sh_gu.scales) |*sc| try sc.eval();
         if (sh_gu.biases) |*bi| try bi.eval();
@@ -1463,12 +1501,13 @@ pub const HiddenTap = struct {
     /// Call right after `attn_hc.forward` on `layer_idx` (captures for target
     /// `layer_idx - 1`) or after `final_mixer` with `layer_idx == num_layers`.
     pub fn maybeCapture(self: *HiddenTap, ctx: EagerContext, next_layer_idx: usize, mixed: Array) !void {
+        _ = ctx;
         if (next_layer_idx == 0) return;
         const target = next_layer_idx - 1;
         for (self.ids, 0..) |want, slot| {
             if (want == target) {
                 if (self.captured[slot]) |*old| old.deinit();
-                self.captured[slot] = try ops.copy(ctx, mixed);
+                self.captured[slot] = try retainArray(mixed);
             }
         }
     }
@@ -1568,7 +1607,7 @@ pub const Qwen4ServingModel = struct {
         errdefer embed_tokens.deinit();
         var lm_head = try loadQuantLinear(&index, "lm_head", gs, bits);
         errdefer lm_head.deinit();
-        var final_mixer = try loadHyperConnection(&index, "model.hyper_connection_mixer", &cfg, false);
+        var final_mixer = try loadHyperConnection(ctx, &index, "model.hyper_connection_mixer", &cfg, false);
         errdefer final_mixer.deinit();
 
         const n_layers: usize = @intCast(cfg.num_hidden_layers);
@@ -1637,7 +1676,7 @@ pub const Qwen4ServingModel = struct {
             }
             errdefer if (ple_opt) |*p| p.deinit();
 
-            var attn_hc = try loadHyperConnection(&index, try std.fmt.bufPrint(&buf, "model.layers.{d}.attn_hyper_connection", .{l_u32}), &cfg, true);
+            var attn_hc = try loadHyperConnection(ctx, &index, try std.fmt.bufPrint(&buf, "model.layers.{d}.attn_hyper_connection", .{l_u32}), &cfg, true);
             errdefer attn_hc.deinit();
 
             var mixer: MixerKind = if (cfg.isFullAttention(l_u32))
@@ -1646,7 +1685,7 @@ pub const Qwen4ServingModel = struct {
                 .{ .linear = try Qwen4LinearAttn.load(ctx, &index, l_u32, &cfg) };
             errdefer mixer.deinit();
 
-            var mlp_hc = try loadHyperConnection(&index, try std.fmt.bufPrint(&buf, "model.layers.{d}.mlp_hyper_connection", .{l_u32}), &cfg, true);
+            var mlp_hc = try loadHyperConnection(ctx, &index, try std.fmt.bufPrint(&buf, "model.layers.{d}.mlp_hyper_connection", .{l_u32}), &cfg, true);
             errdefer mlp_hc.deinit();
 
             const moe = try Qwen4MoE.load(ctx, &index, l_u32, &cfg);
@@ -2224,6 +2263,48 @@ pub const Qwen4ServingModel = struct {
         var pre_normed: ?Array = null;
         defer if (pre_normed) |*pn| pn.deinit();
 
+        // Overlap Layer 1 PLE NVMe pread on a background thread with Layer 0 GPU execution!
+        const PlePrefetch = struct {
+            store: *const PleTableStore,
+            rows: []i64,
+            seq_len: usize,
+            raw: ?PleTableStore.RawBuffers = null,
+            err: ?anyerror = null,
+            thread: ?std.Thread = null,
+
+            fn run(p: *@This()) void {
+                p.raw = p.store.preadBuffers(p.rows, p.seq_len) catch |e| {
+                    p.err = e;
+                    return;
+                };
+            }
+        };
+        var ple_pf: ?PlePrefetch = null;
+        defer if (ple_pf) |*pf| {
+            if (pf.thread) |th| th.join();
+            if (pf.raw) |*r| r.deinit();
+            self.allocator.free(pf.rows);
+        };
+        if (ids.len >= 4 and self.layers.len > 1 and self.layers[1].ple != null) {
+            const ple1 = &self.layers[1].ple.?;
+            const rows = try self.allocator.alloc(i64, ids.len * ple1.table_store.heads.len);
+            errdefer self.allocator.free(rows);
+            self.states[1].ple.?.history.hashTokens(
+                ids,
+                &ple1.table_store.mults,
+                ple1.table_store.primes,
+                ple1.table_store.heads_per_ngram,
+                rows,
+            );
+            ple_pf = .{
+                .store = &ple1.table_store,
+                .rows = rows,
+                .seq_len = ids.len,
+            };
+            ple_pf.?.thread = std.Thread.spawn(.{}, PlePrefetch.run, .{&ple_pf.?}) catch null;
+            if (ple_pf.?.thread == null) ple_pf.?.run();
+        }
+
         var tag_buf: [32]u8 = undefined;
         for (self.layers, 0..) |*layer, li| {
             // 1. Optional PLE (layer 1)
@@ -2232,13 +2313,25 @@ pub const Qwen4ServingModel = struct {
                     pn.deinit();
                     pre_normed = null;
                 }
-                const h_ple = try ple.forwardCapture(
+                var prefetched_ptr: ?*const PleTableStore.RawBuffers = null;
+                if (li == 1) {
+                    if (ple_pf) |*pf| {
+                        if (pf.thread) |th| {
+                            th.join();
+                            pf.thread = null;
+                        }
+                        if (pf.err) |e| return e;
+                        if (pf.raw) |*r| prefetched_ptr = r;
+                    }
+                }
+                const h_ple = try ple.forwardCapturePrefetched(
                     self.allocator,
                     self.ctx,
                     h,
                     ids,
                     &self.states[li].ple.?,
                     if (replay_cache) |rc| &rc[li].ple_c_in else null,
+                    prefetched_ptr,
                 );
                 h.deinit();
                 h = h_ple;
@@ -2297,9 +2390,9 @@ pub const Qwen4ServingModel = struct {
                 try hk.onTensor(hk.ctx_ptr, tag, h);
             }
 
-            // Stream work to GPU asynchronously every 4 layers (starting at layer 1)
-            // so GPU starts executing immediately while CPU builds remaining layers!
-            if (hook == null and (li & 3) == 1) {
+            // Stream work to GPU asynchronously at layer 0 (when overlapping PLE pread)
+            // and every 4 layers (1, 5, 9, ...) so GPU starts executing immediately!
+            if (hook == null and ((li == 0 and ple_pf != null) or (li & 3) == 1)) {
                 const vec = c.c.mlx_vector_array_new();
                 defer _ = c.c.mlx_vector_array_free(vec);
                 try c.check(c.c.mlx_vector_array_append_value(vec, h.inner));

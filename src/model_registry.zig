@@ -38,6 +38,7 @@ const verify_qmm = @import("models/verify_qmm.zig");
 const qwen38_dflash2 = @import("models/qwen38_dflash2.zig");
 const quantize_mod = @import("mlx").quantize;
 const qwen4 = @import("models/qwen4.zig");
+const qwen4_hc = @import("models/qwen4_hc.zig");
 const q38_nv = @import("metal_infer/qwen38_verify.zig");
 const df2_nv = @import("metal_infer/dflash2_native.zig");
 const inkling2_adapter = @import("models/inkling2_adapter.zig");
@@ -112,6 +113,8 @@ const Qwen4VTableAdapter = struct {
     dflash2: ?*qwen38_dflash2.DFlash2 = null,
     df2_ctx: ?qwen38_dflash2.DFlash2Context = null,
     df2_embed_bf16: ?Array = null, // lazily dequantized [vocab, 2048] bf16
+    df2_subset_lm_head: ?qwen4_hc.QuantLinear = null, // [0..98304) || [248000..248320) (2.52x smaller!)
+    df2_use_subset: bool = true,
     df2_block: [7]u32 = undefined,
     df2_block_len: usize = 0,
     df2_block_idx: usize = 0,
@@ -169,6 +172,45 @@ const Qwen4VTableAdapter = struct {
         else
             try ops.copy(self.model.ctx, et.weight);
 
+        // Build 98,624-row subset lm_head ([0..98304) || [248000..248320)) for 2.52x faster English/code draft!
+        const lm = self.model.lm_head;
+        if (lm.scales != null and lm.biases != null and lm.weight.shape()[0] == 248320) {
+            const ctx = self.model.ctx;
+            const w_cols = lm.weight.shape()[1];
+            const s_cols = lm.scales.?.shape()[1];
+            var w0 = try ops.slice(ctx, lm.weight, &[_]i32{ 0, 0 }, &[_]i32{ 98304, w_cols }, &[_]i32{ 1, 1 });
+            defer w0.deinit();
+            var w1 = try ops.slice(ctx, lm.weight, &[_]i32{ 248000, 0 }, &[_]i32{ 248320, w_cols }, &[_]i32{ 1, 1 });
+            defer w1.deinit();
+            var ws = try shape_mod.concatenateAxis(ctx, &[_]Array{ w0, w1 }, 0);
+            errdefer ws.deinit();
+            try ws.eval();
+
+            var s0 = try ops.slice(ctx, lm.scales.?, &[_]i32{ 0, 0 }, &[_]i32{ 98304, s_cols }, &[_]i32{ 1, 1 });
+            defer s0.deinit();
+            var s1 = try ops.slice(ctx, lm.scales.?, &[_]i32{ 248000, 0 }, &[_]i32{ 248320, s_cols }, &[_]i32{ 1, 1 });
+            defer s1.deinit();
+            var ss = try shape_mod.concatenateAxis(ctx, &[_]Array{ s0, s1 }, 0);
+            errdefer ss.deinit();
+            try ss.eval();
+
+            var b0 = try ops.slice(ctx, lm.biases.?, &[_]i32{ 0, 0 }, &[_]i32{ 98304, s_cols }, &[_]i32{ 1, 1 });
+            defer b0.deinit();
+            var b1 = try ops.slice(ctx, lm.biases.?, &[_]i32{ 248000, 0 }, &[_]i32{ 248320, s_cols }, &[_]i32{ 1, 1 });
+            defer b1.deinit();
+            var bs = try shape_mod.concatenateAxis(ctx, &[_]Array{ b0, b1 }, 0);
+            errdefer bs.deinit();
+            try bs.eval();
+
+            self.df2_subset_lm_head = .{
+                .weight = ws,
+                .scales = ss,
+                .biases = bs,
+                .group_size = lm.group_size,
+                .bits = lm.bits,
+            };
+        }
+
         self.dflash2 = m;
         self.mtp_ops.num_drafts = m.cfg.block_size - 1;
         std.log.info("[qwen4] DFlash2 loaded from {s} (block_size={d}, taps={any})", .{
@@ -210,9 +252,22 @@ const Qwen4VTableAdapter = struct {
             self.start_pos = 0;
         }
 
+        // Check if prompt stays inside 98K active vocab subset ([0..98304) || [248000..248320))
+        self.df2_use_subset = (self.df2_subset_lm_head != null);
+        if (self.df2_use_subset) {
+            for (ids) |id| {
+                if (id >= 98304 and id < 248000) {
+                    self.df2_use_subset = false;
+                    break;
+                }
+            }
+        }
+
         const tap_ids = m.cfg.target_layer_ids[0..m.cfg.target_layer_count];
         var out_logits: Array = undefined;
-        if (ids.len >= 128 and suffix.len > 4) {
+        // Only split & re-snapshot when prefilling a substantial new suffix (>= 256 tok);
+        // on warm PrefixCache hits (e.g. 54 suffix tok), avoid the extra 40-layer forward!
+        if (ids.len >= 128 and suffix.len >= 256) {
             const split = suffix.len - 4;
             var pre = try self.model.forwardTokensTapped(suffix[0..split], true, tap_ids);
             pre.logits.deinit();
@@ -271,9 +326,16 @@ const Qwen4VTableAdapter = struct {
         defer draft_hidden.deinit();
         verify_qmm.arm();
         defer verify_qmm.disarm();
-        var logits = try self.model.lm_head.apply(ctx, draft_hidden);
-        defer logits.deinit();
-        var tokens_gpu = try qwen38_dflash2.selectGreedyGpu(ctx, m, draft_hidden, logits, anchor_gpu);
+        var tokens_gpu: Array = undefined;
+        if (self.df2_use_subset and self.df2_subset_lm_head != null) {
+            var logits = try self.df2_subset_lm_head.?.apply(ctx, draft_hidden);
+            defer logits.deinit();
+            tokens_gpu = try qwen38_dflash2.selectGreedyGpuRemap(ctx, m, draft_hidden, logits, anchor_gpu, 98304, 248000 - 98304);
+        } else {
+            var logits = try self.model.lm_head.apply(ctx, draft_hidden);
+            defer logits.deinit();
+            tokens_gpu = try qwen38_dflash2.selectGreedyGpu(ctx, m, draft_hidden, logits, anchor_gpu);
+        }
         defer tokens_gpu.deinit();
         try tokens_gpu.eval();
         const ts = try tokens_gpu.dataSlice(i32);
@@ -563,6 +625,7 @@ const Qwen4VTableAdapter = struct {
         const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_destroy(&self.mu);
         if (self.prefix_snap) |*ps| ps.deinit();
+        if (self.df2_subset_lm_head) |*sl| sl.deinit();
         if (self.df2_embed_bf16) |*eb| eb.deinit();
         if (self.df2_ctx) |*dc| dc.deinit();
         if (self.dflash2) |m| {

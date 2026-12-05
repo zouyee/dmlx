@@ -140,7 +140,7 @@ const hc_down_act_src =
     \\    const uint col = thread_position_in_grid.x;
     \\    const uint s = thread_position_in_grid.y;
     \\    if (col < 260) {
-    \\        float x = float(down_all[s * 260 + col]);
+    \\        float x = float(down_all[s * 288 + col]);
     \\        float xs = float(bfloat16_t(x * 0.25f));
     \\        if (col < 256) {
     \\            act_low[s * 256 + col] = bfloat16_t(xs / (1.0f + metal::exp(-xs)));

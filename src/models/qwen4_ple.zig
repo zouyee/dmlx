@@ -267,14 +267,27 @@ pub const PleTableStore = struct {
         self.fd_pool.deinit();
     }
 
-    /// Gathers `[1, seq_len, num_heads * head_dim]` bf16 embeddings via CPU
-    /// `pread` followed by a single GPU `dequantize` call.
-    pub fn gatherEmbeddings(
+    pub const RawBuffers = struct {
+        allocator: std.mem.Allocator,
+        w_buf: []u8,
+        s_buf: []u8,
+        b_buf: []u8,
+        seq_len: usize,
+
+        pub fn deinit(self: *RawBuffers) void {
+            self.allocator.free(self.w_buf);
+            self.allocator.free(self.s_buf);
+            self.allocator.free(self.b_buf);
+        }
+    };
+
+    /// Pure CPU/NVMe pread into host buffers (safe to run on a background thread
+    /// while GPU executes Layer 0).
+    pub fn preadBuffers(
         self: *const PleTableStore,
-        ctx: EagerContext,
         rows: []const i64,
         seq_len: usize,
-    ) !Array {
+    ) !RawBuffers {
         const num_heads = self.heads.len;
         const total_rows = seq_len * num_heads;
         std.debug.assert(rows.len == total_rows);
@@ -283,11 +296,11 @@ pub const PleTableStore = struct {
         const s_row_b = self.heads[0].scales_row_bytes;
 
         const w_buf = try self.allocator.alloc(u8, total_rows * w_row_b);
-        defer self.allocator.free(w_buf);
+        errdefer self.allocator.free(w_buf);
         const s_buf = try self.allocator.alloc(u8, total_rows * s_row_b);
-        defer self.allocator.free(s_buf);
+        errdefer self.allocator.free(s_buf);
         const b_buf = try self.allocator.alloc(u8, total_rows * s_row_b);
-        defer self.allocator.free(b_buf);
+        errdefer self.allocator.free(b_buf);
 
         // Read rows from safetensors via pread. For S < 4 (single-token decode),
         // run inline with zero thread overhead; for verify (S=4..16) and prefill
@@ -373,15 +386,31 @@ pub const PleTableStore = struct {
                 if (ctxs[ti].err) |e| return e;
             }
         }
+        return .{
+            .allocator = self.allocator,
+            .w_buf = w_buf,
+            .s_buf = s_buf,
+            .b_buf = b_buf,
+            .seq_len = seq_len,
+        };
+    }
 
+    /// Uploads pre-read host buffers and dequantizes on GPU -> `[1, seq_len, num_heads * head_dim]`.
+    pub fn dequantizeBuffers(
+        self: *const PleTableStore,
+        ctx: EagerContext,
+        raw: *const RawBuffers,
+    ) !Array {
+        const num_heads = self.heads.len;
+        const total_rows = raw.seq_len * num_heads;
         const w_shape = [_]i32{ @intCast(total_rows), self.packed_cols };
         const s_shape = [_]i32{ @intCast(total_rows), self.scale_cols };
 
-        var w_arr = Array{ .inner = c.c.mlx_array_new_data(w_buf.ptr, &w_shape, 2, c.c.MLX_UINT32) };
+        var w_arr = Array{ .inner = c.c.mlx_array_new_data(raw.w_buf.ptr, &w_shape, 2, c.c.MLX_UINT32) };
         defer w_arr.deinit();
-        var s_arr = Array{ .inner = c.c.mlx_array_new_data(s_buf.ptr, &s_shape, 2, c.c.MLX_BFLOAT16) };
+        var s_arr = Array{ .inner = c.c.mlx_array_new_data(raw.s_buf.ptr, &s_shape, 2, c.c.MLX_BFLOAT16) };
         defer s_arr.deinit();
-        var b_arr = Array{ .inner = c.c.mlx_array_new_data(b_buf.ptr, &s_shape, 2, c.c.MLX_BFLOAT16) };
+        var b_arr = Array{ .inner = c.c.mlx_array_new_data(raw.b_buf.ptr, &s_shape, 2, c.c.MLX_BFLOAT16) };
         defer b_arr.deinit();
 
         const qw = quantize_mod.QuantizedWeight{
@@ -399,7 +428,20 @@ pub const PleTableStore = struct {
         defer deq.deinit();
 
         const embed_dim: i32 = @intCast(num_heads * @as(usize, @intCast(self.head_dim)));
-        return ops.reshape(ctx, deq, &[_]i32{ 1, @intCast(seq_len), embed_dim });
+        return ops.reshape(ctx, deq, &[_]i32{ 1, @intCast(raw.seq_len), embed_dim });
+    }
+
+    /// Gathers `[1, seq_len, num_heads * head_dim]` bf16 embeddings via CPU
+    /// `pread` followed by a single GPU `dequantize` call.
+    pub fn gatherEmbeddings(
+        self: *const PleTableStore,
+        ctx: EagerContext,
+        rows: []const i64,
+        seq_len: usize,
+    ) !Array {
+        var raw = try self.preadBuffers(rows, seq_len);
+        defer raw.deinit();
+        return self.dequantizeBuffers(ctx, &raw);
     }
 };
 
@@ -492,17 +534,33 @@ pub const PleLayer = struct {
         state: *PleState,
         out_c_in: ?*?Array,
     ) !Array {
+        return self.forwardCapturePrefetched(allocator, ctx, h, ids, state, out_c_in, null);
+    }
+
+    pub fn forwardCapturePrefetched(
+        self: *const PleLayer,
+        allocator: std.mem.Allocator,
+        ctx: EagerContext,
+        h: Array,
+        ids: []const u32,
+        state: *PleState,
+        out_c_in: ?*?Array,
+        prefetched: ?*const PleTableStore.RawBuffers,
+    ) !Array {
         const seq_len = ids.len;
         const s: i32 = @intCast(seq_len);
         const hyper_w = self.hc_count * self.hidden_size;
         const num_heads = self.table_store.heads.len;
 
-        // 1. CPU hash + pread gather -> [1, S, 2048] bf16
-        const rows = try allocator.alloc(i64, seq_len * num_heads);
-        defer allocator.free(rows);
-        state.history.hashTokens(ids, &self.table_store.mults, self.table_store.primes, self.table_store.heads_per_ngram, rows);
-
-        var emb = try self.table_store.gatherEmbeddings(ctx, rows, seq_len);
+        // 1. CPU hash + pread gather -> [1, S, 2048] bf16 (or use pre-read host buffers!)
+        var emb = if (prefetched) |raw|
+            try self.table_store.dequantizeBuffers(ctx, raw)
+        else blk: {
+            const rows = try allocator.alloc(i64, seq_len * num_heads);
+            defer allocator.free(rows);
+            state.history.hashTokens(ids, &self.table_store.mults, self.table_store.primes, self.table_store.heads_per_ngram, rows);
+            break :blk try self.table_store.gatherEmbeddings(ctx, rows, seq_len);
+        };
         defer emb.deinit();
 
         // 2. Key / value / query projections + grouped RMSNorm
