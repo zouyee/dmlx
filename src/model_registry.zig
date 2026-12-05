@@ -3187,8 +3187,9 @@ pub const Qwen38VTableAdapter = struct {
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
         const v: *qwen38.Qwen38TreeVerifyOut = @ptrCast(@alignCast(handle));
         const ctx = self.model.ctx;
-        const hidden: i32 = v.hidden_pre_norm_all.shape()[2];
-        const row = try ops.slice(ctx, v.hidden_pre_norm_all, &[_]i32{ 0, @intCast(i), 0 }, &[_]i32{ 1, @as(i32, @intCast(i)) + 1, hidden }, &[_]i32{ 1, 1, 1 });
+        const h_all = v.ensureHidden();
+        const hidden: i32 = h_all.shape()[2];
+        const row = try ops.slice(ctx, h_all, &[_]i32{ 0, @intCast(i), 0 }, &[_]i32{ 1, @as(i32, @intCast(i)) + 1, hidden }, &[_]i32{ 1, 1, 1 });
         defer row.deinit();
         const flat = try ops.reshape(ctx, row, &[_]i32{ 1, hidden });
         defer flat.deinit();
@@ -3215,120 +3216,146 @@ pub const Qwen38VTableAdapter = struct {
             self.dflash2ClearPending();
         }
         if (self.dspine != null and accepted_path.len > 0) {
-            if (v.tap_hidden) |th| {
+            if (v.native_tap_ptr != null or v.tap_hidden != null) {
                 var observed_native = false;
                 if (self.dspine_native) |eng| {
                     if (accepted_path.len <= 8) {
                         var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
                         if (self.ensureDSpineRings(&rings)) {
-                            if (th.eval()) {
-                                if (c.c.mlx_array_data_uint8(th.inner)) |tap_ptr| {
-                                    var path_i32: [8]i32 = undefined;
-                                    for (accepted_path, 0..) |r, j| path_i32[j] = @intCast(r);
-                                    var ring = &self.dspine_ctx.?;
-                                    const k_i32: i32 = @intCast(accepted_path.len);
-                                    const max_win: i32 = @intCast(ring.model.cfg.sliding_window - 1);
-                                    if (ring.len + k_i32 > ring.cap and ring.cap < max_win) {
-                                        ring.ensureCap(@min(max_win, ring.len + k_i32 + 512)) catch {};
-                                        ring.evalSlabs() catch {};
-                                        _ = self.ensureDSpineRings(&rings);
-                                    }
-                                    const ring_slots: i32 = @min(ring.cap, max_win);
-                                    const rc = df2_nv.dflash2_native_observe_decode(
-                                        eng,
-                                        @ptrCast(tap_ptr),
-                                        th.shape()[1],
-                                        &path_i32,
-                                        k_i32,
-                                        ring.fed,
-                                        ring.write_pos,
-                                        ring_slots,
-                                        ring.cap,
-                                        &rings,
-                                    );
-                                    if (rc == 0) {
-                                        ring.len = @min(ring_slots, ring.len + k_i32);
-                                        ring.fed += k_i32;
-                                        ring.write_pos = @mod(ring.write_pos + k_i32, ring_slots);
-                                        observed_native = true;
-                                    }
+                            const tap_ptr_opt: ?*const anyopaque = if (v.native_tap_ptr) |p| p else blk_tp: {
+                                const th = v.tap_hidden orelse break :blk_tp null;
+                                if (th.eval()) {
+                                    if (c.c.mlx_array_data_uint8(th.inner)) |p| break :blk_tp @ptrCast(p);
+                                } else |_| {}
+                                break :blk_tp null;
+                            };
+                            const tap_rows: i32 = if (v.native_tap_ptr != null)
+                                @intCast(v.tree.tokens.len + 1)
+                            else if (v.tap_hidden) |th|
+                                th.shape()[1]
+                            else
+                                0;
+                            if (tap_ptr_opt) |tap_ptr| {
+                                var path_i32: [8]i32 = undefined;
+                                for (accepted_path, 0..) |r, j| path_i32[j] = @intCast(r);
+                                var ring = &self.dspine_ctx.?;
+                                const k_i32: i32 = @intCast(accepted_path.len);
+                                const max_win: i32 = @intCast(ring.model.cfg.sliding_window - 1);
+                                if (ring.len + k_i32 > ring.cap and ring.cap < max_win) {
+                                    ring.ensureCap(@min(max_win, ring.len + k_i32 + 512)) catch {};
+                                    ring.evalSlabs() catch {};
+                                    _ = self.ensureDSpineRings(&rings);
                                 }
-                            } else |_| {}
+                                const ring_slots: i32 = @min(ring.cap, max_win);
+                                const rc = df2_nv.dflash2_native_observe_decode(
+                                    eng,
+                                    tap_ptr,
+                                    tap_rows,
+                                    &path_i32,
+                                    k_i32,
+                                    ring.fed,
+                                    ring.write_pos,
+                                    ring_slots,
+                                    ring.cap,
+                                    &rings,
+                                );
+                                if (rc == 0) {
+                                    ring.len = @min(ring_slots, ring.len + k_i32);
+                                    ring.fed += k_i32;
+                                    ring.write_pos = @mod(ring.write_pos + k_i32, ring_slots);
+                                    observed_native = true;
+                                }
+                            }
                         }
                     }
                 }
                 if (!observed_native) {
-                    var path_buf: [16]i32 = undefined;
-                    const plen = @min(accepted_path.len, path_buf.len);
-                    for (accepted_path[0..plen], 0..) |r, j| path_buf[j] = @intCast(r);
-                    if (Array.fromData(self.allocator, i32, path_buf[0..plen], &[_]i32{@intCast(plen)})) |idx_arr| {
-                        defer idx_arr.deinit();
-                        if (shape_mod.takeAxis(self.model.ctx, th, idx_arr, 1)) |gathered| {
-                            defer gathered.deinit();
-                            self.dspine_ctx.?.observe(gathered) catch |err| {
-                                std.log.warn("Qwen3.8 DSpine: tree commit observe failed ({})", .{err});
-                            };
+                    if (v.ensureTap()) |th| {
+                        var path_buf: [16]i32 = undefined;
+                        const plen = @min(accepted_path.len, path_buf.len);
+                        for (accepted_path[0..plen], 0..) |r, j| path_buf[j] = @intCast(r);
+                        if (Array.fromData(self.allocator, i32, path_buf[0..plen], &[_]i32{@intCast(plen)})) |idx_arr| {
+                            defer idx_arr.deinit();
+                            if (shape_mod.takeAxis(self.model.ctx, th, idx_arr, 1)) |gathered| {
+                                defer gathered.deinit();
+                                self.dspine_ctx.?.observe(gathered) catch |err| {
+                                    std.log.warn("Qwen3.8 DSpine: tree commit observe failed ({})", .{err});
+                                };
+                            } else |_| {}
                         } else |_| {}
-                    } else |_| {}
+                    }
                 }
             }
             self.dspine_block_len = 0;
             self.dspine_block_idx = 0;
         }
         if (self.dflash2 != null and accepted_path.len > 0) {
-            if (v.tap_hidden) |th| {
+            if (v.native_tap_ptr != null or v.tap_hidden != null) {
                 var observed_native = false;
                 if (self.df2_native) |eng| {
                     if (accepted_path.len <= 8) {
                         var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
                         if (self.ensureDf2RingReady(&rings)) {
-                            if (th.eval()) {
-                                if (c.c.mlx_array_data_uint8(th.inner)) |tap_ptr| {
-                                    var path_i32: [8]i32 = undefined;
-                                    for (accepted_path, 0..) |r, j| path_i32[j] = @intCast(r);
-                                    var ring = &self.df2_ctx.?;
-                                    const df2_write_start: i32 = @intCast(@mod(ring.fed, ring.ring_slots));
-                                    const rc = df2_nv.dflash2_native_observe_decode(
-                                        eng,
-                                        @ptrCast(tap_ptr),
-                                        th.shape()[1],
-                                        &path_i32,
-                                        @intCast(accepted_path.len),
-                                        ring.fed,
-                                        df2_write_start,
-                                        @intCast(ring.ring_slots),
-                                        ring.capacity,
-                                        &rings,
-                                    );
-                                    if (rc == 0) {
-                                        for (0..accepted_path.len) |j| {
-                                            const slot: usize = @intCast(@mod(ring.fed + @as(i64, @intCast(j)), ring.ring_slots));
-                                            ring.pos[slot] = ring.fed + @as(i64, @intCast(j));
-                                        }
-                                        ring.fed += @intCast(accepted_path.len);
-                                        observed_native = true;
+                            const tap_ptr_opt: ?*const anyopaque = if (v.native_tap_ptr) |p| p else blk_tp2: {
+                                const th = v.tap_hidden orelse break :blk_tp2 null;
+                                if (th.eval()) {
+                                    if (c.c.mlx_array_data_uint8(th.inner)) |p| break :blk_tp2 @ptrCast(p);
+                                } else |_| {}
+                                break :blk_tp2 null;
+                            };
+                            const tap_rows: i32 = if (v.native_tap_ptr != null)
+                                @intCast(v.tree.tokens.len + 1)
+                            else if (v.tap_hidden) |th|
+                                th.shape()[1]
+                            else
+                                0;
+                            if (tap_ptr_opt) |tap_ptr| {
+                                var path_i32: [8]i32 = undefined;
+                                for (accepted_path, 0..) |r, j| path_i32[j] = @intCast(r);
+                                var ring = &self.df2_ctx.?;
+                                const df2_write_start: i32 = @intCast(@mod(ring.fed, ring.ring_slots));
+                                const rc = df2_nv.dflash2_native_observe_decode(
+                                    eng,
+                                    tap_ptr,
+                                    tap_rows,
+                                    &path_i32,
+                                    @intCast(accepted_path.len),
+                                    ring.fed,
+                                    df2_write_start,
+                                    @intCast(ring.ring_slots),
+                                    ring.capacity,
+                                    &rings,
+                                );
+                                if (rc == 0) {
+                                    for (0..accepted_path.len) |j| {
+                                        const slot: usize = @intCast(@mod(ring.fed + @as(i64, @intCast(j)), ring.ring_slots));
+                                        ring.pos[slot] = ring.fed + @as(i64, @intCast(j));
                                     }
+                                    ring.fed += @intCast(accepted_path.len);
+                                    observed_native = true;
                                 }
-                            } else |_| {}
+                            }
                         } else |_| {}
                     }
                 }
                 if (!observed_native) {
-                    const ctx = self.model.ctx;
-                    const idx = self.allocator.alloc(i32, accepted_path.len) catch null;
-                    if (idx) |ix| {
-                        defer self.allocator.free(ix);
-                        for (accepted_path, 0..) |row, j| ix[j] = @intCast(row);
-                        if (Array.fromData(self.allocator, i32, ix, &[_]i32{@intCast(ix.len)})) |ia| {
-                            defer ia.deinit();
-                            if (shape_mod.takeAxis(ctx, th, ia, 1)) |rows| {
-                                defer rows.deinit();
-                                self.df2_ctx.?.observeDecode(rows) catch |err| {
-                                    std.log.err("EngineLoop: DF2 tree commit ring observe failed: {}", .{err});
-                                };
-                                self.df2_ring_ready = false;
+                    if (v.ensureTap()) |th| {
+                        const ctx = self.model.ctx;
+                        const idx = self.allocator.alloc(i32, accepted_path.len) catch null;
+                        if (idx) |ix| {
+                            defer self.allocator.free(ix);
+                            for (accepted_path, 0..) |row, j| ix[j] = @intCast(row);
+                            if (Array.fromData(self.allocator, i32, ix, &[_]i32{@intCast(ix.len)})) |ia| {
+                                defer ia.deinit();
+                                if (shape_mod.takeAxis(ctx, th, ia, 1)) |rows| {
+                                    defer rows.deinit();
+                                    self.df2_ctx.?.observeDecode(rows) catch |err| {
+                                        std.log.err("EngineLoop: DF2 tree commit ring observe failed: {}", .{err});
+                                    };
+                                    self.df2_ring_ready = false;
+                                } else |_| {}
                             } else |_| {}
-                        } else |_| {}
+                        }
                     }
                 }
             }
