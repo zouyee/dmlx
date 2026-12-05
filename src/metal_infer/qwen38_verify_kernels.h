@@ -1119,17 +1119,18 @@ kernel void q38_attn_out_gate(
     const device bfloat16_t* q_packed [[buffer(1)]], // [L, 24, 512]
     device bfloat16_t* out            [[buffer(2)]], // [L, 6144]
     constant uint* L_in               [[buffer(3)]],
-    uint3 gid                         [[thread_position_in_grid]] // (d=0..255, l=0..L-1, h=0..23)
+    uint3 gid                         [[thread_position_in_grid]] // (d4=0..63, l=0..L-1, h=0..23)
 ) {
-    constexpr uint H = 24, D = 256;
+    constexpr uint H = 24, D4 = 64;
     const uint L = L_in[0];
-    if (gid.x >= D || gid.y >= L || gid.z >= H) return;
-    const uint a_idx = (gid.z * L + gid.y) * D + gid.x;
-    const uint g_idx = (gid.y * H + gid.z) * (2 * D) + D + gid.x;
-    const uint o_idx = (gid.y * H + gid.z) * D + gid.x;
-    const float gv = float(q_packed[g_idx]);
-    const float sig = 1.0f / (1.0f + exp(-gv));
-    out[o_idx] = bfloat16_t(float(attn_in[a_idx]) * sig);
+    if (gid.x >= D4 || gid.y >= L || gid.z >= H) return;
+    const uint a_idx = (gid.z * L + gid.y) * D4 + gid.x;
+    const uint g_idx = (gid.y * H + gid.z) * (2u * D4) + D4 + gid.x;
+    const uint o_idx = (gid.y * H + gid.z) * D4 + gid.x;
+    const float4 av = float4(((const device vec<bfloat16_t, 4>*)attn_in)[a_idx]);
+    const float4 gv = float4(((const device vec<bfloat16_t, 4>*)q_packed)[g_idx]);
+    const float4 sig = 1.0f / (1.0f + exp(-gv));
+    ((device vec<bfloat16_t, 4>*)out)[o_idx] = vec<bfloat16_t, 4>(av * sig);
 }
 
 kernel void q38_attn_kv_compact(
@@ -1176,12 +1177,18 @@ kernel void q38_argmax_part(
     const uint chunk = (V + SHARDS - 1u) / SHARDS;
     const uint start = shard * chunk;
     const uint end = min(start + chunk, V);
-    const device bfloat16_t* rp = logits + ulong(row) * ulong(V);
+    const device vec<bfloat16_t, 4>* rp4 = (const device vec<bfloat16_t, 4>*)(logits + ulong(row) * ulong(V));
+    const uint s4 = start >> 2;
+    const uint e4 = end >> 2;
     float bv = -INFINITY;
     int bi = 0x7fffffff;
-    for (uint i = start + tid; i < end; i += 256u) {
-        float v = float(rp[i]);
-        if (v > bv || (v == bv && int(i) < bi)) { bv = v; bi = int(i); }
+    for (uint i4 = s4 + tid; i4 < e4; i4 += 256u) {
+        const float4 v4 = float4(rp4[i4]);
+        const int base_i = int(i4 << 2);
+        if (v4.x > bv || (v4.x == bv && base_i < bi)) { bv = v4.x; bi = base_i; }
+        if (v4.y > bv || (v4.y == bv && base_i + 1 < bi)) { bv = v4.y; bi = base_i + 1; }
+        if (v4.z > bv || (v4.z == bv && base_i + 2 < bi)) { bv = v4.z; bi = base_i + 2; }
+        if (v4.w > bv || (v4.w == bv && base_i + 3 < bi)) { bv = v4.w; bi = base_i + 3; }
     }
     for (uint off = 16; off > 0; off >>= 1) {
         float ov = simd_shuffle_down(bv, off);

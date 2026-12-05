@@ -876,7 +876,7 @@ static inline void dspine_enc_bf16_gemm(
     [enc setBuffer:w.buf offset:w.offset atIndex:1];
     [enc setBuffer:y offset:y_off atIndex:2];
     [enc setBytes:p length:sizeof(p) atIndex:3];
-    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((N + 3u) / 4u), (NSUInteger)((M + 7u) / 8u), 1)
+    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((N + 3u) / 4u), (NSUInteger)((M + 11u) / 12u), 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
@@ -1037,7 +1037,7 @@ int dflash2_native_dspine_draft_front(
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            dspine_enc_bf16_gemm(enc, e->pso_dspine_bf16_gemm, e->ds_buf_norm, 0, e->ds_read_w[l], e->ds_buf_proj, 0, (uint32_t)L, H, C);
+            dspine_enc_bf16_gemm(enc, e->pso_dspine_bf16_gemm, e->ds_buf_norm, (NSUInteger)H * 2u, e->ds_read_w[l], e->ds_buf_proj, (NSUInteger)C * 2u, (uint32_t)P, H, C);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             {

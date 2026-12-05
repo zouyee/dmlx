@@ -812,7 +812,7 @@ int qwen38_native_verify_tree(
                 [enc setBuffer:eng->buf_attn_q_lin offset:0 atIndex:1];
                 [enc setBuffer:eng->buf_attn_gated offset:0 atIndex:2];
                 [enc setBytes:&L_u32 length:sizeof(L_u32) atIndex:3];
-                [enc dispatchThreads:MTLSizeMake(256, (NSUInteger)L, 24)
+                [enc dispatchThreads:MTLSizeMake(64, (NSUInteger)L, 24)
                     threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 BARRIER();
                 PROF_FLUSH(p_attn_core);
