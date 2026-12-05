@@ -797,13 +797,15 @@ pub const DSpine = struct {
     }
 };
 
-/// Sliding-window KV context cache for DSpine (stores pre-projected & RoPE'd context K/V).
+/// Pre-allocated sliding-window KV slab cache for DSpine (zero `concatenateAxis` copies in `observe`!).
 pub const DSpineContext = struct {
     allocator: std.mem.Allocator,
     ctx: EagerContext,
     model: *const DSpine,
-    k_ctx: [5]?Array = .{null} ** 5, // [1, nkv, ctx_len, hd] bf16
-    v_ctx: [5]?Array = .{null} ** 5, // [1, nkv, ctx_len, hd] bf16
+    k_ctx: [5]?Array = .{null} ** 5, // [1, nkv, cap, hd] bf16 slab
+    v_ctx: [5]?Array = .{null} ** 5, // [1, nkv, cap, hd] bf16 slab
+    len: i32 = 0, // valid prefix length in [0..cap]
+    cap: i32 = 0, // allocated slab capacity
     fed: i32 = 0, // absolute position of next context token
 
     pub fn init(allocator: std.mem.Allocator, ctx: EagerContext, model: *const DSpine) DSpineContext {
@@ -821,11 +823,48 @@ pub const DSpineContext = struct {
             self.k_ctx[l] = null;
             self.v_ctx[l] = null;
         }
+        self.len = 0;
+        self.cap = 0;
         self.fed = 0;
     }
 
+    fn ensureCap(self: *DSpineContext, need: i32) !void {
+        const cfg = &self.model.cfg;
+        const max_win: i32 = @intCast(cfg.sliding_window - 1);
+        const target = @min(max_win, @max(need, 512));
+        if (self.cap >= target) return;
+        const new_cap = @min(max_win, @max(target, if (self.cap == 0) @as(i32, 512) else self.cap * 2));
+        const nkv: i32 = @intCast(cfg.num_key_value_heads);
+        const hd: i32 = @intCast(cfg.head_dim);
+        for (0..5) |l| {
+            var new_k = try Array.zeros(self.allocator, &[_]i32{ 1, nkv, new_cap, hd }, .bfloat16);
+            errdefer new_k.deinit();
+            var new_v = try Array.zeros(self.allocator, &[_]i32{ 1, nkv, new_cap, hd }, .bfloat16);
+            errdefer new_v.deinit();
+            if (self.k_ctx[l]) |*old_k| {
+                if (self.len > 0) {
+                    var old_k_v = try ops.slice(self.ctx, old_k.*, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, nkv, self.len, hd }, &[_]i32{ 1, 1, 1, 1 });
+                    defer old_k_v.deinit();
+                    const up_k = try shape_mod.sliceUpdate(self.ctx, new_k, old_k_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, nkv, self.len, hd }, &[_]i32{ 1, 1, 1, 1 });
+                    new_k.deinit();
+                    new_k = up_k;
+                    var old_v_v = try ops.slice(self.ctx, self.v_ctx[l].?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, nkv, self.len, hd }, &[_]i32{ 1, 1, 1, 1 });
+                    defer old_v_v.deinit();
+                    const up_v = try shape_mod.sliceUpdate(self.ctx, new_v, old_v_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, nkv, self.len, hd }, &[_]i32{ 1, 1, 1, 1 });
+                    new_v.deinit();
+                    new_v = up_v;
+                }
+                old_k.deinit();
+                self.v_ctx[l].?.deinit();
+            }
+            self.k_ctx[l] = new_k;
+            self.v_ctx[l] = new_v;
+        }
+        self.cap = new_cap;
+    }
+
     /// Projects tapped target hidden `[1, L, 5*H]` -> `hidden_norm(fc(...))` and appends
-    /// RoPE'd K/V to each layer's sliding-window context cache.
+    /// RoPE'd K/V in-place into each layer's pre-allocated sliding-window slab.
     pub fn observe(self: *DSpineContext, tap_hidden: Array) !void {
         const ctx = self.ctx;
         const m = self.model;
@@ -833,7 +872,6 @@ pub const DSpineContext = struct {
         const L: i32 = tap_hidden.shape()[1];
         if (L == 0) return;
 
-        // Keep at most sliding_window - 1 most recent rows if prompt exceeds window
         const max_win: i32 = @intCast(cfg.sliding_window - 1);
         var src = tap_hidden;
         var src_owned: ?Array = null;
@@ -856,49 +894,74 @@ pub const DSpineContext = struct {
         const hd: i32 = @intCast(cfg.head_dim);
         const perm = [_]i32{ 0, 2, 1, 3 };
 
-        for (m.layers, 0..) |*layer, li| {
-            var k_lin = try layer.k_proj.apply(ctx, proj);
-            defer k_lin.deinit();
-            var v_lin = try layer.v_proj.apply(ctx, proj);
-            defer v_lin.deinit();
+        if (self.len + L_use <= max_win) {
+            try self.ensureCap(self.len + L_use + 64);
+            for (m.layers, 0..) |*layer, li| {
+                var k_lin = try layer.k_proj.apply(ctx, proj);
+                defer k_lin.deinit();
+                var v_lin = try layer.v_proj.apply(ctx, proj);
+                defer v_lin.deinit();
 
-            var k_4 = try ops.reshape(ctx, k_lin, &[_]i32{ 1, L_use, nkv, hd });
-            defer k_4.deinit();
-            var k_n = try fast_mod.rmsNorm(ctx, k_4, layer.k_norm, cfg.rms_norm_eps);
-            defer k_n.deinit();
-            var k_t = try ops.transposeAxes(ctx, k_n, &perm); // [1, nkv, L_use, hd]
-            defer k_t.deinit();
-            var k_r = try fast_mod.rope(ctx, k_t, hd, false, cfg.rope_theta, 1.0, start_pos, null);
-            errdefer k_r.deinit();
+                var k_4 = try ops.reshape(ctx, k_lin, &[_]i32{ 1, L_use, nkv, hd });
+                defer k_4.deinit();
+                var k_n = try fast_mod.rmsNorm(ctx, k_4, layer.k_norm, cfg.rms_norm_eps);
+                defer k_n.deinit();
+                var k_t = try ops.transposeAxes(ctx, k_n, &perm);
+                defer k_t.deinit();
+                var k_r = try fast_mod.rope(ctx, k_t, hd, false, cfg.rope_theta, 1.0, start_pos, null);
+                defer k_r.deinit();
 
-            var v_4 = try ops.reshape(ctx, v_lin, &[_]i32{ 1, L_use, nkv, hd });
-            defer v_4.deinit();
-            var v_t = try ops.transposeAxes(ctx, v_4, &perm); // [1, nkv, L_use, hd]
-            errdefer v_t.deinit();
+                var v_4 = try ops.reshape(ctx, v_lin, &[_]i32{ 1, L_use, nkv, hd });
+                defer v_4.deinit();
+                var v_t = try ops.transposeAxes(ctx, v_4, &perm);
+                defer v_t.deinit();
 
-            if (self.k_ctx[li]) |*old_k| {
-                var cat_k = try shape_mod.concatenateAxis(ctx, &[_]Array{ old_k.*, k_r }, 2);
-                old_k.deinit();
-                k_r.deinit();
-                var cat_v = try shape_mod.concatenateAxis(ctx, &[_]Array{ self.v_ctx[li].?, v_t }, 2);
+                const up_k = try shape_mod.sliceUpdate(ctx, self.k_ctx[li].?, k_r, &[_]i32{ 0, 0, self.len, 0 }, &[_]i32{ 1, nkv, self.len + L_use, hd }, &[_]i32{ 1, 1, 1, 1 });
+                self.k_ctx[li].?.deinit();
+                self.k_ctx[li] = up_k;
+
+                const up_v = try shape_mod.sliceUpdate(ctx, self.v_ctx[li].?, v_t, &[_]i32{ 0, 0, self.len, 0 }, &[_]i32{ 1, nkv, self.len + L_use, hd }, &[_]i32{ 1, 1, 1, 1 });
                 self.v_ctx[li].?.deinit();
-                v_t.deinit();
-                const cur_len = cat_k.shape()[2];
-                if (cur_len > max_win) {
-                    const drop = cur_len - max_win;
-                    const trimmed_k = try ops.slice(ctx, cat_k, &[_]i32{ 0, 0, drop, 0 }, &[_]i32{ 1, nkv, cur_len, hd }, &[_]i32{ 1, 1, 1, 1 });
-                    cat_k.deinit();
-                    cat_k = trimmed_k;
-                    const trimmed_v = try ops.slice(ctx, cat_v, &[_]i32{ 0, 0, drop, 0 }, &[_]i32{ 1, nkv, cur_len, hd }, &[_]i32{ 1, 1, 1, 1 });
-                    cat_v.deinit();
-                    cat_v = trimmed_v;
-                }
-                self.k_ctx[li] = cat_k;
-                self.v_ctx[li] = cat_v;
-            } else {
-                self.k_ctx[li] = k_r;
-                self.v_ctx[li] = v_t;
+                self.v_ctx[li] = up_v;
             }
+            self.len += L_use;
+        } else {
+            for (m.layers, 0..) |*layer, li| {
+                var k_lin = try layer.k_proj.apply(ctx, proj);
+                defer k_lin.deinit();
+                var v_lin = try layer.v_proj.apply(ctx, proj);
+                defer v_lin.deinit();
+
+                var k_4 = try ops.reshape(ctx, k_lin, &[_]i32{ 1, L_use, nkv, hd });
+                defer k_4.deinit();
+                var k_n = try fast_mod.rmsNorm(ctx, k_4, layer.k_norm, cfg.rms_norm_eps);
+                defer k_n.deinit();
+                var k_t = try ops.transposeAxes(ctx, k_n, &perm);
+                defer k_t.deinit();
+                var k_r = try fast_mod.rope(ctx, k_t, hd, false, cfg.rope_theta, 1.0, start_pos, null);
+                defer k_r.deinit();
+
+                var v_4 = try ops.reshape(ctx, v_lin, &[_]i32{ 1, L_use, nkv, hd });
+                defer v_4.deinit();
+                var v_t = try ops.transposeAxes(ctx, v_4, &perm);
+                defer v_t.deinit();
+
+                const keep = max_win - L_use;
+                const drop = self.len - keep;
+                var old_k_tail = try ops.slice(ctx, self.k_ctx[li].?, &[_]i32{ 0, 0, drop, 0 }, &[_]i32{ 1, nkv, self.len, hd }, &[_]i32{ 1, 1, 1, 1 });
+                defer old_k_tail.deinit();
+                const cat_k = try shape_mod.concatenateAxis(ctx, &[_]Array{ old_k_tail, k_r }, 2);
+                self.k_ctx[li].?.deinit();
+                self.k_ctx[li] = cat_k;
+
+                var old_v_tail = try ops.slice(ctx, self.v_ctx[li].?, &[_]i32{ 0, 0, drop, 0 }, &[_]i32{ 1, nkv, self.len, hd }, &[_]i32{ 1, 1, 1, 1 });
+                defer old_v_tail.deinit();
+                const cat_v = try shape_mod.concatenateAxis(ctx, &[_]Array{ old_v_tail, v_t }, 2);
+                self.v_ctx[li].?.deinit();
+                self.v_ctx[li] = cat_v;
+            }
+            self.len = max_win;
+            self.cap = max_win;
         }
         self.fed += L;
     }
@@ -1016,15 +1079,37 @@ pub fn forwardBlock(
         var vt = try ops.transposeAxes(ctx, v4, &perm);
         defer vt.deinit();
 
-        var k_full = if (ring.k_ctx[li]) |kc|
-            try shape_mod.concatenateAxis(ctx, &[_]Array{ kc, kr }, 2)
-        else
-            try ops.copy(ctx, kr);
+        var k_full = blk_kf: {
+            if (ring.k_ctx[li]) |kc| {
+                if (ring.len > 0) {
+                    if (ring.len + T <= ring.cap) {
+                        var k_upd = try shape_mod.sliceUpdate(ctx, kc, kr, &[_]i32{ 0, 0, ring.len, 0 }, &[_]i32{ 1, nkv, ring.len + T, hd }, &[_]i32{ 1, 1, 1, 1 });
+                        defer k_upd.deinit();
+                        break :blk_kf try ops.slice(ctx, k_upd, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, nkv, ring.len + T, hd }, &[_]i32{ 1, 1, 1, 1 });
+                    }
+                    var kc_v = try ops.slice(ctx, kc, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, nkv, ring.len, hd }, &[_]i32{ 1, 1, 1, 1 });
+                    defer kc_v.deinit();
+                    break :blk_kf try shape_mod.concatenateAxis(ctx, &[_]Array{ kc_v, kr }, 2);
+                }
+            }
+            break :blk_kf try ops.copy(ctx, kr);
+        };
         defer k_full.deinit();
-        var v_full = if (ring.v_ctx[li]) |vc|
-            try shape_mod.concatenateAxis(ctx, &[_]Array{ vc, vt }, 2)
-        else
-            try ops.copy(ctx, vt);
+        var v_full = blk_vf: {
+            if (ring.v_ctx[li]) |vc| {
+                if (ring.len > 0) {
+                    if (ring.len + T <= ring.cap) {
+                        var v_upd = try shape_mod.sliceUpdate(ctx, vc, vt, &[_]i32{ 0, 0, ring.len, 0 }, &[_]i32{ 1, nkv, ring.len + T, hd }, &[_]i32{ 1, 1, 1, 1 });
+                        defer v_upd.deinit();
+                        break :blk_vf try ops.slice(ctx, v_upd, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, nkv, ring.len + T, hd }, &[_]i32{ 1, 1, 1, 1 });
+                    }
+                    var vc_v = try ops.slice(ctx, vc, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, nkv, ring.len, hd }, &[_]i32{ 1, 1, 1, 1 });
+                    defer vc_v.deinit();
+                    break :blk_vf try shape_mod.concatenateAxis(ctx, &[_]Array{ vc_v, vt }, 2);
+                }
+            }
+            break :blk_vf try ops.copy(ctx, vt);
+        };
         defer v_full.deinit();
 
         var attn_4 = try fast_mod.scaledDotProductAttention(ctx, qr, k_full, v_full, attn_scale, mask_mode, null, null);
