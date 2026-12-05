@@ -17,7 +17,6 @@ const activations = @import("mlx").activations;
 const quantize_mod = @import("mlx").quantize;
 const reduce_mod = @import("mlx").reduce;
 const verify_qmm = @import("verify_qmm.zig");
-const qmm_v8 = @import("qwen38_qmm_v8.zig");
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -54,9 +53,6 @@ pub const QuantLinear = struct {
         };
         if (verify_qmm.isArmed()) {
             if (try verify_qmm.maybeQmm(ctx, x, qw)) |y| return y;
-        }
-        if (self.bits == 4 and self.group_size == 64 and x.ndim() == 3 and x.shape()[1] >= 64) {
-            if (try qmm_v8.apply(ctx, x, self.weight, self.scales.?, self.biases.?)) |y| return y;
         }
         return quantize_mod.quantizedMatmul(ctx, x, qw, true);
     }
