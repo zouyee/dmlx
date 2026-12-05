@@ -1872,7 +1872,7 @@ pub const Qwen4ServingModel = struct {
         last_only: bool,
         tap_ids: []const usize,
     ) !struct { logits: Array, tap_hidden: Array } {
-        const chunk_size: usize = 1024;
+        const chunk_size: usize = 2048;
         var pos: usize = 0;
         if (last_only and ids.len > chunk_size) {
             while (pos + chunk_size < ids.len) : (pos += chunk_size) {
@@ -2133,7 +2133,7 @@ pub const Qwen4ServingModel = struct {
         last_only: bool,
         hook: ?OracleHook,
     ) !Array {
-        const chunk_size: usize = 1024;
+        const chunk_size: usize = 2048;
         if (last_only and hook == null and ids.len > chunk_size) {
             var pos: usize = 0;
             while (pos + chunk_size < ids.len) : (pos += chunk_size) {

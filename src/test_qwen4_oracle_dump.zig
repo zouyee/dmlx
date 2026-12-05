@@ -295,11 +295,17 @@ pub fn main(init: std.process.Init) !void {
         const tv1 = nowNs(io);
         const ver_ms = (@as(f64, @floatFromInt(tv1 - tv0)) / 1e6) / @as(f64, @floatFromInt(n_ver));
 
-        // Timed 512-token prefill
+        // Timed 512-token prefill (1 warmup 64-tok prefill first for Steel v8 shader JIT)
         const p_len: usize = 512;
         const p_ids = try allocator.alloc(u32, p_len);
         defer allocator.free(p_ids);
         for (0..p_len) |i| p_ids[i] = prompt_ids[i % prompt_ids.len];
+        model.reset();
+        {
+            var wl = try model.forwardTokens(p_ids[0..64], true, null);
+            defer wl.deinit();
+            _ = try argmaxLastGpu(ctx, wl);
+        }
         model.reset();
         const tp0 = nowNs(io);
         var pl = try model.forwardTokens(p_ids, true, null);
