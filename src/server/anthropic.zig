@@ -395,6 +395,21 @@ pub fn handleAnthropicMessages(
         else => false,
     } else false;
 
+    var empty_think_override: ?bool = null;
+    if (root_obj.get("thinking")) |th| {
+        if (th == .object) {
+            if (th.object.get("type")) |ty| {
+                if (ty == .string) {
+                    if (std.mem.eql(u8, ty.string, "disabled") or std.mem.eql(u8, ty.string, "off")) {
+                        empty_think_override = true;
+                    } else if (std.mem.eql(u8, ty.string, "enabled") or std.mem.eql(u8, ty.string, "on")) {
+                        empty_think_override = false;
+                    }
+                }
+            }
+        }
+    }
+
     // Validate sampling overrides and tool_choice support before doing work.
     {
         var msg: ?[]const u8 = null;
@@ -494,7 +509,7 @@ pub fn handleAnthropicMessages(
     }
 
     // Apply chat template
-    const prompt_text = try state.chat_template.apply(messages.items, true);
+    const prompt_text = try state.chat_template.applyWithOptions(messages.items, true, null, empty_think_override);
     defer allocator.free(prompt_text);
 
     // Tokenize
@@ -584,6 +599,26 @@ pub fn handleAnthropicMessages(
         try inkling.run(all_text.items, true);
         text_out = inkling.content.items;
         tool_text = inkling.splitter.tool.items;
+    } else if (family == .qwen) {
+        const eff_empty = empty_think_override orelse state.chat_template.empty_think;
+        const thinking_off = eff_empty or (state.chat_template.template_type == .qwen4 and
+            std.mem.eql(u8, root.tokenizer.ChatTemplate.qwen4EffortLevel(state.chat_template.reasoning_effort, eff_empty), "off"));
+        if (!thinking_off) {
+            if (std.mem.indexOf(u8, all_text.items, "</think>")) |p| {
+                var rest = all_text.items[p + "</think>".len ..];
+                if (std.mem.startsWith(u8, rest, "\n\n")) {
+                    rest = rest[2..];
+                } else if (std.mem.startsWith(u8, rest, "\n")) {
+                    rest = rest[1..];
+                }
+                text_out = rest;
+                tool_text = rest;
+            } else {
+                // Truncated inside `<think>`: do not leak raw reasoning into text or tool parser.
+                text_out = "";
+                tool_text = "";
+            }
+        }
     }
     if (try tool_calling_mod.parse(allocator, tool_text, family)) |pr| {
         defer pr.deinit();

@@ -37,6 +37,28 @@ pub const Entry = struct {
 
 pub const entries = [_]Entry{
     .{
+        .alias = "qwen4-35b-a3b-4bit",
+        .hf_repo = "mlx-community/Qwen4-35B-A3B-4bit",
+        .blurb = "Qwen4 35B-A3B hybrid MoE, MLX 4-bit, PLE pread + ANE prefill + vision (flagship)",
+        .approx_size_gb = 30.0,
+        .min_ram_gb = 32,
+        .role = .chat_model,
+        .companion = "qwen4-35b-a3b-dflash2",
+        .dir_name = "Qwen4-35B-A3B-4bit",
+        .required_files = &.{ "config.json", "tokenizer.json", "model.safetensors.index.json" },
+    },
+    .{
+        .alias = "qwen4-35b-a3b-dflash2",
+        .hf_repo = "RadixArk/Qwen4-35B-A3B-Dflash2",
+        .blurb = "DFlash2 block-parallel drafter for Qwen4-35B-A3B",
+        .approx_size_gb = 1.2,
+        .min_ram_gb = 32,
+        .role = .mtp_drafter,
+        .companion = "qwen4-35b-a3b-4bit",
+        .dir_name = "Qwen4-35B-A3B-Dflash2",
+        .required_files = &.{ "config.json", "model.safetensors" },
+    },
+    .{
         .alias = "qwen3.8-27b-4bit",
         .hf_repo = "mlx-community/Qwen3.8-27B-4bit",
         .blurb = "Qwen3.8 27B chat, MLX 4-bit, vision-capable (flagship)",

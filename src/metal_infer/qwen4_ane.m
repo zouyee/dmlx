@@ -226,7 +226,10 @@ static Q4Surf q4_make_surf(id<MTLDevice> dev, uint32_t rows, uint32_t width, BOO
         (id)kIOSurfaceAllocSize: @(size), (id)kIOSurfacePixelFormat: @(is_int8 ? 0x4c303038 : 0x4c303068),
     };
     s.ref = IOSurfaceCreate((__bridge CFDictionaryRef)props);
-    if (!s.ref || IOSurfaceGetBytesPerRow(s.ref) != stride) return (Q4Surf){0};
+    if (!s.ref || IOSurfaceGetBytesPerRow(s.ref) != stride) {
+        if (s.ref) CFRelease(s.ref);
+        return (Q4Surf){0};
+    }
     const size_t page = (size_t)getpagesize();
     const size_t len = (IOSurfaceGetAllocSize(s.ref) + page - 1) / page * page;
     s.buf = [dev newBufferWithBytesNoCopy:IOSurfaceGetBaseAddress(s.ref) length:len
@@ -526,7 +529,9 @@ int qwen4_ane_queue(Qwen4Ane *s, int half, int set, int rows) {
         id events = [NSClassFromString(@"_ANESharedEvents") sharedEventsWithSignalEvents:@[signal] waitEvents:@[wait]];
         NSMutableArray *objects = [NSMutableArray arrayWithCapacity:NAMES];
         for (NSNumber *index in s->input_indices[f]) {
-            NSString *name = s->symbols[index.unsignedIntValue];
+            NSUInteger sym_idx = index.unsignedIntegerValue;
+            if (sym_idx >= s->symbols.count) return -1;
+            NSString *name = s->symbols[sym_idx];
             uint32_t found = NAMES;
             for (uint32_t i = 0; i < NAMES; ++i) if ([name isEqualToString:@(kQ4Names[i])]) found = i;
             if (found == NAMES) return -1;
@@ -578,6 +583,7 @@ int qwen4_ane_encode_wait(Qwen4Ane *s, int half, void *command_buffer) {
 int qwen4_ane_failed(Qwen4Ane *s) { return s ? atomic_load(&s->failed) : 1; }
 
 void *qwen4_ane_output(Qwen4Ane *s, int half, size_t *bytes) {
+    if (!s || half < 0 || half > 1 || !bytes || !s->y[half].ref) return NULL;
     *bytes = s->y[half].buf.length;
     return IOSurfaceGetBaseAddress(s->y[half].ref);
 }
@@ -883,7 +889,9 @@ int qwen4_ane_sh_queue(Qwen4AneSh *s, int half, int set, int rows) {
         id events = [NSClassFromString(@"_ANESharedEvents") sharedEventsWithSignalEvents:@[signal] waitEvents:@[wait]];
         NSMutableArray *objects = [NSMutableArray arrayWithCapacity:SH_NAMES];
         for (NSNumber *index in s->input_indices[f]) {
-            NSString *name = s->symbols[index.unsignedIntValue];
+            NSUInteger sym_idx = index.unsignedIntegerValue;
+            if (sym_idx >= s->symbols.count) return -1;
+            NSString *name = s->symbols[sym_idx];
             uint32_t found = SH_NAMES;
             for (uint32_t i = 0; i < SH_NAMES; ++i) if ([name isEqualToString:@(kQ4ShNames[i])]) found = i;
             if (found == SH_NAMES) return -1;
@@ -932,6 +940,7 @@ int qwen4_ane_sh_encode_wait(Qwen4AneSh *s, int half, void *command_buffer) {
 int qwen4_ane_sh_failed(Qwen4AneSh *s) { return s ? atomic_load(&s->failed) : 1; }
 
 void *qwen4_ane_sh_output(Qwen4AneSh *s, int half, size_t *bytes) {
+    if (!s || half < 0 || half > 1 || !bytes || !s->y[half].ref) return NULL;
     *bytes = s->y[half].buf.length;
     return IOSurfaceGetBaseAddress(s->y[half].ref);
 }

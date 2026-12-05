@@ -447,8 +447,23 @@ DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
     }
 }
 
+void dflash2_native_sync(DFlash2NativeEngine *eng) {
+    if (!eng) return;
+    @autoreleasepool {
+        DFlash2NativeEngineImpl *e = (__bridge DFlash2NativeEngineImpl *)eng;
+        if (e->queue) {
+            id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+            if (cb) {
+                [cb commit];
+                [cb waitUntilCompleted];
+            }
+        }
+    }
+}
+
 void dflash2_native_destroy(DFlash2NativeEngine *eng) {
     if (!eng) return;
+    dflash2_native_sync(eng);
     @autoreleasepool {
         CFBridgingRelease(eng);
     }

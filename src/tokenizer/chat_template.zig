@@ -213,8 +213,9 @@ pub const ChatTemplate = struct {
     }
 
     /// Qwen4 chat_template.jinja format:
-    /// - Leading `<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n`
-    /// - `developer` mapped to `system`; `tool` rendered as its own `<|im_start|>tool` turn
+    /// - Leading `<|im_start|>system\nReasoning effort is set to {effort}.` (+ optional `# Tools`) + `<|im_end|>\n`
+    /// - `developer` mapped to `system`; `tool` rendered as `<|im_start|>tool\n{content}\n<|im_end|>\n`
+    /// - Historical `assistant` turns include `<think>{reasoning}</think>{content}`
     /// - Generation prompt: `<|im_start|>assistant\n<think>` (+ `</think>` when `off`)
     fn applyQwen4(
         self: *ChatTemplate,
@@ -227,15 +228,52 @@ pub const ChatTemplate = struct {
         const effort = qwen4EffortLevel(reasoning_effort orelse self.reasoning_effort, empty_think);
         try result.appendSlice(self.allocator, "<|im_start|>system\nReasoning effort is set to ");
         try result.appendSlice(self.allocator, effort);
-        try result.appendSlice(self.allocator, ".<|im_end|>\n");
+        try result.appendSlice(self.allocator, ".");
 
-        for (messages) |msg| {
+        // If the first system message is an injected tools block (`# Tools\n...`),
+        // fold it into the leading system block to match chat_template.jinja:121-125.
+        var start_idx: usize = 0;
+        if (messages.len > 0 and std.mem.eql(u8, messages[0].role, "system") and
+            std.mem.startsWith(u8, messages[0].content, "# Tools\n"))
+        {
+            try result.appendSlice(self.allocator, "\n\n");
+            try result.appendSlice(self.allocator, messages[0].content);
+            start_idx = 1;
+        }
+        try result.appendSlice(self.allocator, "<|im_end|>\n");
+
+        for (messages[start_idx..]) |msg| {
             const role = if (std.mem.eql(u8, msg.role, "developer")) "system" else msg.role;
-            try result.appendSlice(self.allocator, "<|im_start|>");
-            try result.appendSlice(self.allocator, role);
-            try result.appendSlice(self.allocator, "\n");
-            try result.appendSlice(self.allocator, msg.content);
-            try result.appendSlice(self.allocator, "<|im_end|>\n");
+            if (std.mem.eql(u8, role, "assistant")) {
+                const reasoning = std.mem.trim(u8, msg.reasoning_content, " \t\n\r");
+                const content = std.mem.trim(u8, msg.content, " \t\n\r");
+                try result.appendSlice(self.allocator, "<|im_start|>assistant\n");
+                if (std.mem.startsWith(u8, content, "<think>")) {
+                    // Caller already embedded `<think>...</think>` inside content.
+                    try result.appendSlice(self.allocator, content);
+                } else {
+                    try result.appendSlice(self.allocator, "<think>");
+                    if (reasoning.len > 0) {
+                        try result.appendSlice(self.allocator, reasoning);
+                    }
+                    try result.appendSlice(self.allocator, "</think>");
+                    try result.appendSlice(self.allocator, content);
+                }
+                if (msg.tool_calls.len > 0) {
+                    try result.appendSlice(self.allocator, msg.tool_calls);
+                }
+                try result.appendSlice(self.allocator, "<|im_end|>\n");
+            } else if (std.mem.eql(u8, role, "tool")) {
+                try result.appendSlice(self.allocator, "<|im_start|>tool\n");
+                try result.appendSlice(self.allocator, msg.content);
+                try result.appendSlice(self.allocator, "\n<|im_end|>\n");
+            } else {
+                try result.appendSlice(self.allocator, "<|im_start|>");
+                try result.appendSlice(self.allocator, role);
+                try result.appendSlice(self.allocator, "\n");
+                try result.appendSlice(self.allocator, msg.content);
+                try result.appendSlice(self.allocator, "<|im_end|>\n");
+            }
         }
 
         if (add_generation_prompt) {
@@ -598,4 +636,41 @@ test "applyInkling: reasoning effort, tool declare and tool turn follow the jinj
     const levels = [_][2][]const u8{ .{ "none", "0" }, .{ "medium", "0.7" }, .{ "high", "0.9" }, .{ "max", "0.99" } };
     for (levels) |l| try std.testing.expectEqualStrings(l[1], ChatTemplate.inklingEffortLevel(l[0]).?);
     try std.testing.expectError(error.InvalidReasoningEffort, tpl.applyWithEffort(messages[1..2], true, "bogus"));
+}
+
+test "applyQwen4: thinking on/off, multi-turn reasoning, and native tool role" {
+    const allocator = std.testing.allocator;
+    var tpl = ChatTemplate.initQwen4(allocator);
+
+    // 1. Thinking ON (default high) + multi-turn assistant with reasoning + tool turn
+    const msgs = [_]ChatMessage{
+        .{ .role = "user", .content = "Weather?" },
+        .{ .role = "assistant", .content = "Calling tool.", .reasoning_content = "check weather" },
+        .{ .role = "tool", .content = "22C sunny" },
+    };
+    const on_str = try tpl.applyWithOptions(&msgs, true, null, null);
+    defer allocator.free(on_str);
+    try std.testing.expectEqualStrings(
+        "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n" ++
+            "<|im_start|>user\nWeather?<|im_end|>\n" ++
+            "<|im_start|>assistant\n<think>check weather</think>Calling tool.<|im_end|>\n" ++
+            "<|im_start|>tool\n22C sunny\n<|im_end|>\n" ++
+            "<|im_start|>assistant\n<think>",
+        on_str,
+    );
+
+    // 2. Thinking OFF via reasoning_effort="off"
+    const off_str = try tpl.applyWithOptions(msgs[0..1], true, "off", null);
+    defer allocator.free(off_str);
+    try std.testing.expectEqualStrings(
+        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n" ++
+            "<|im_start|>user\nWeather?<|im_end|>\n" ++
+            "<|im_start|>assistant\n<think></think>",
+        off_str,
+    );
+
+    // 3. Thinking OFF via empty_think=true (enable_thinking=false)
+    const et_str = try tpl.applyWithOptions(msgs[0..1], true, null, true);
+    defer allocator.free(et_str);
+    try std.testing.expectEqualStrings(off_str, et_str);
 }

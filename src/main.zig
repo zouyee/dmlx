@@ -649,6 +649,8 @@ fn runChat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand) !void {
         try runGlm53Chat(allocator, io, cmd, ctx, stream, config_content);
     } else if (std.mem.eql(u8, model_type, "qwen3_5")) {
         try runQwen38Chat(allocator, io, cmd, ctx, stream, config_content);
+    } else if (std.mem.eql(u8, model_type, "qwen4_moe")) {
+        try runQwen4Chat(allocator, io, cmd, ctx, stream, config_content);
     } else if (std.mem.eql(u8, model_type, "inkling2_loop")) {
         try runInklingChat(allocator, io, cmd, ctx, stream, config_content);
     } else {
@@ -1074,6 +1076,91 @@ fn runQwen38Chat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand, ctx
     );
     defer allocator.free(new_tokens);
 
+    const output_text = try tokenizer.decode(new_tokens, allocator);
+    defer allocator.free(output_text);
+    std.debug.print("\n{s}\n", .{output_text});
+}
+
+fn runQwen4Chat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand, ctx: EagerContext, stream: c.c.mlx_stream, config_content: []const u8) !void {
+    const tokenizer_path = try std.fs.path.join(allocator, &[_][]const u8{ cmd.model_path, "tokenizer.json" });
+    defer allocator.free(tokenizer_path);
+    var tokenizer_backend = root.tokenizer.BpeTokenizer.init(allocator);
+    defer tokenizer_backend.deinit();
+    try tokenizer_backend.loadFromFile(io, tokenizer_path);
+    const tokenizer = tokenizer_backend.asStrategy();
+
+    const smelt_strategy: root.deepseek_v4_loader.SmeltConfig.LoadMode = if (std.mem.eql(u8, cmd.smelt_strategy, "stream")) .stream else .preload;
+    const loader = root.model_registry.getLoader("Qwen4MoeForConditionalGeneration") catch unreachable;
+    var vtable = try loader(allocator, config_content, cmd.model_path, ctx, stream, io, .{
+        .enabled = cmd.smelt,
+        .load_fraction = cmd.smelt_experts,
+        .load_mode = smelt_strategy,
+        .cache_budget_mb = cmd.smelt_cache_mb,
+        .mlock_backbone = cmd.mlock_backbone,
+        .packed_dir = cmd.expert_packed_dir,
+        .max_parallel = cmd.expert_parallel,
+    });
+    defer vtable.deinit(vtable.ptr, allocator);
+
+    var chat_template = root.tokenizer.ChatTemplate.initQwen4(allocator);
+    if (std.c.getenv("DMLX_CHAT_EMPTY_THINK") != null) chat_template.empty_think = true;
+    if (std.c.getenv("DMLX_CHAT_REASONING_EFFORT")) |s| chat_template.reasoning_effort = std.mem.span(s);
+
+    var prompt_tokens: []u32 = undefined;
+    if (cmd.raw) {
+        prompt_tokens = try tokenizer.encode(cmd.prompt, true, allocator);
+    } else {
+        var messages = std.ArrayList(root.tokenizer.ChatMessage).empty;
+        defer messages.deinit(allocator);
+        if (cmd.system_prompt.len > 0) {
+            try messages.append(allocator, .{ .role = "system", .content = cmd.system_prompt });
+        }
+        try messages.append(allocator, .{ .role = "user", .content = cmd.prompt });
+        const prompt_text = try chat_template.apply(messages.items, true);
+        defer allocator.free(prompt_text);
+        prompt_tokens = try tokenizer.encode(prompt_text, false, allocator);
+    }
+    defer allocator.free(prompt_tokens);
+
+    const seed = cmd.seed orelse @as(u64, @intCast(std.Io.Timestamp.now(io, .real).toMilliseconds()));
+    const stop_tokens = [_]u32{ 248046, 248044 };
+    const gen_config = root.generation.GenerateConfig{
+        .max_tokens = cmd.max_tokens,
+        .temperature = cmd.temperature orelse 1.0,
+        .top_k = cmd.top_k,
+        .top_p = cmd.top_p,
+        .stop_tokens = &stop_tokens,
+        .seed = seed,
+    };
+    if (cmd.images.len > 0) {
+        const vops = vtable.vision orelse return error.VisionNotSupported;
+        const images = try allocator.alloc(root.generation.VisionImage, cmd.images.len);
+        defer allocator.free(images);
+        for (cmd.images, 0..) |path, i| images[i] = .{ .path = path };
+        var vp = try root.vision_prompt.build(
+            allocator,
+            ctx,
+            &chat_template,
+            tokenizer,
+            vops,
+            vtable.ptr,
+            if (cmd.system_prompt.len > 0) cmd.system_prompt else null,
+            cmd.prompt,
+            images,
+            vops.image_token_id,
+        );
+        defer vp.deinit(allocator);
+        std.debug.print("Starting generation...\n", .{});
+        const new_tokens = try root.generation.generateWithVision(vtable, vp.tokens, gen_config, &[_]root.kvcache.KVCacheStrategy{}, ctx, vp.data);
+        defer allocator.free(new_tokens);
+        const output_text = try tokenizer.decode(new_tokens, allocator);
+        defer allocator.free(output_text);
+        std.debug.print("\n{s}\n", .{output_text});
+        return;
+    }
+    std.debug.print("Starting generation...\n", .{});
+    const new_tokens = try root.generation.generate(vtable, prompt_tokens, gen_config, &[_]root.kvcache.KVCacheStrategy{}, ctx);
+    defer allocator.free(new_tokens);
     const output_text = try tokenizer.decode(new_tokens, allocator);
     defer allocator.free(output_text);
     std.debug.print("\n{s}\n", .{output_text});

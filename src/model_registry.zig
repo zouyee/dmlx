@@ -115,6 +115,8 @@ const Qwen4VTableAdapter = struct {
     df2_native: ?*df2_nv.DFlash2NativeEngine = null,
     df2_native_keep: std.ArrayList(Array) = .empty,
     df2_ring_ready: bool = false,
+    df2_prefix_shadow: ?Array = null,
+    df2_prefix_fed: i64 = 0,
     df2_embed_bf16: ?Array = null, // lazily dequantized [vocab, 2048] bf16
     df2_subset_lm_head: ?qwen4_hc.QuantLinear = null, // [0..98304) || [248000..248320) (2.52x smaller!)
     df2_use_subset: bool = true,
@@ -135,9 +137,36 @@ const Qwen4VTableAdapter = struct {
         .rollback = &mtpRollback,
         .freeVerify = &mtpFreeVerify,
         .num_drafts = 0,
+        .greedy_only = true,
     },
 
-    const default_qwen4_dflash2_dir = "/Users/zouyee/models/Qwen4-35B-A3B-Dflash2";
+    fn resolveDflash2Dir(allocator: std.mem.Allocator) !?[]u8 {
+        if (std.c.getenv("DMLX_QWEN4_DFLASH2_DIR")) |d| {
+            const s = std.mem.span(d);
+            if (s.len > 0) return try allocator.dupe(u8, s);
+        }
+        var candidates: [3]?[]u8 = .{ null, null, null };
+        defer for (candidates) |c_opt| if (c_opt) |p| allocator.free(p);
+        if (std.c.getenv("DMLX_MODEL_HOME")) |mh| {
+            candidates[0] = try std.fs.path.join(allocator, &.{ std.mem.span(mh), "qwen4-35b-a3b-dflash2" });
+        }
+        if (std.c.getenv("HOME")) |home| {
+            const h = std.mem.span(home);
+            candidates[1] = try std.fs.path.join(allocator, &.{ h, ".cache", "dmlx", "models", "qwen4-35b-a3b-dflash2" });
+            candidates[2] = try std.fs.path.join(allocator, &.{ h, "models", "Qwen4-35B-A3B-Dflash2" });
+        }
+        for (candidates) |c_opt| {
+            const path = c_opt orelse continue;
+            const cfg_path = try std.fs.path.join(allocator, &.{ path, "config.json" });
+            defer allocator.free(cfg_path);
+            const z = try allocator.dupeZ(u8, cfg_path);
+            defer allocator.free(z);
+            if (std.c.access(z.ptr, std.c.F_OK) == 0) {
+                return try allocator.dupe(u8, path);
+            }
+        }
+        return null;
+    }
 
     fn mtpEnable(ctx_ptr: *anyopaque, num_drafts: usize) anyerror!bool {
         const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
@@ -146,10 +175,12 @@ const Qwen4VTableAdapter = struct {
         _ = num_drafts;
         if (self.dflash2 != null) return true;
 
-        const dir: []const u8 = if (std.c.getenv("DMLX_QWEN4_DFLASH2_DIR")) |d|
-            std.mem.span(d)
-        else
-            default_qwen4_dflash2_dir;
+        const dir_owned = try resolveDflash2Dir(self.allocator) orelse {
+            std.log.warn("[qwen4] DFlash2 drafter not found; set DMLX_QWEN4_DFLASH2_DIR to enable speculative decoding", .{});
+            return false;
+        };
+        defer self.allocator.free(dir_owned);
+        const dir: []const u8 = dir_owned;
 
         const m = try self.allocator.create(qwen38_dflash2.DFlash2);
         errdefer self.allocator.destroy(m);
@@ -341,7 +372,10 @@ const Qwen4VTableAdapter = struct {
         const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        if (ids.len == 0) return error.EmptyInput;
         const m = self.dflash2 orelse return error.DFlash2NotEnabled;
+        // Drain any in-flight async observe_decode on private Metal queue before resetting rings.
+        df2_nv.dflash2_native_sync(self.df2_native);
         self.df2_ctx.?.reset();
         self.df2_block_len = 0;
         self.df2_block_idx = 0;
@@ -354,6 +388,11 @@ const Qwen4VTableAdapter = struct {
                 try self.model.restoreState(snap);
                 self.start_pos = snap.tokens.len;
                 suffix = ids[snap.tokens.len..];
+                if (self.df2_prefix_shadow) |sh| {
+                    const sh_len: i64 = sh.shape()[1];
+                    const fed_start: i64 = @max(0, self.df2_prefix_fed - sh_len);
+                    try self.df2_ctx.?.seedFromProjectedAt(sh, fed_start);
+                }
                 std.log.info("[qwen4] mtp prefix cache HIT ({d}/{d} tokens), prefilling {d} suffix tokens", .{
                     snap.tokens.len,
                     ids.len,
@@ -382,18 +421,30 @@ const Qwen4VTableAdapter = struct {
 
         const tap_ids = m.cfg.target_layer_ids[0..m.cfg.target_layer_count];
         var out_logits: Array = undefined;
+        // Preserve 4 tokens for `<|im_start|>assistant\n<think>` or 5 tokens for
+        // `<|im_start|>assistant\n<think></think>` (248069 = `</think>`).
+        const tail_keep: usize = if (ids.len >= 5 and ids[ids.len - 1] == 248069) 5 else 4;
         // Only split & re-snapshot when prefilling a substantial new suffix (>= 256 tok);
         // on warm PrefixCache hits (e.g. 54 suffix tok), avoid the extra 40-layer forward!
-        if (ids.len >= 128 and suffix.len >= 256) {
-            const split = suffix.len - 4;
+        if (ids.len >= 128 and suffix.len >= 256 and suffix.len > tail_keep) {
+            const split = suffix.len - tail_keep;
             var pre = try self.model.forwardTokensTapped(suffix[0..split], true, tap_ids);
             pre.logits.deinit();
             defer pre.tap_hidden.deinit();
             try self.df2_ctx.?.observe(pre.tap_hidden);
             self.start_pos += split;
-            if (self.model.snapshotState(ids[0 .. ids.len - 4])) |new_snap| {
+            if (self.model.snapshotState(ids[0 .. ids.len - tail_keep])) |new_snap| {
                 if (self.prefix_snap) |*old| old.deinit();
                 self.prefix_snap = new_snap;
+                if (self.df2_prefix_shadow) |old_sh| old_sh.deinit();
+                self.df2_prefix_shadow = null;
+                self.df2_prefix_fed = self.df2_ctx.?.fed;
+                if (self.df2_ctx.?.rowsShadow()) |sh| {
+                    if (ops.copy(self.model.ctx, sh)) |sh_copy| {
+                        sh_copy.eval() catch {};
+                        self.df2_prefix_shadow = sh_copy;
+                    } else |_| {}
+                }
             } else |_| {}
             var tail_out = try self.model.forwardTokensTapped(suffix[split..], true, tap_ids);
             defer tail_out.tap_hidden.deinit();
@@ -517,6 +568,8 @@ const Qwen4VTableAdapter = struct {
                         const R_u: usize = m.cfg.selector_rank;
                         const pcb_ptr: [*]const u16 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(m.predecessor_codebook.inner) orelse return error.MissingCodebook));
                         const scb_ptr: [*]const u16 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(m.successor_codebook.inner) orelse return error.MissingCodebook));
+                        const vocab_u: usize = @intCast(m.cfg.vocab_size);
+                        if (anchor >= vocab_u or R_u > 256) return error.InvalidTokenId;
                         var pcb_anchor_h: [256]f32 = undefined;
                         const a_off = @as(usize, anchor) * R_u;
                         for (0..R_u) |r| pcb_anchor_h[r] = df2_nv.bf16ToF32(pcb_ptr[a_off + r]);
@@ -562,6 +615,8 @@ const Qwen4VTableAdapter = struct {
             }
         }
 
+        // Sync native queue before MLX fallback reads/writes the shared KV ring.
+        df2_nv.dflash2_native_sync(self.df2_native);
         const mask_ids = try self.allocator.alloc(i32, @intCast(P));
         defer self.allocator.free(mask_ids);
         for (mask_ids) |*t| t.* = @intCast(m.cfg.mask_token_id);
@@ -858,6 +913,7 @@ const Qwen4VTableAdapter = struct {
         try input.eval();
         const shape = input.shape();
         const len: usize = @intCast(shape[1]);
+        if (len == 0) return error.EmptyInput;
         const ids_u32 = try input.dataSlice(u32);
         const ids = try self.allocator.dupe(u32, ids_u32);
         defer self.allocator.free(ids);
@@ -888,16 +944,20 @@ const Qwen4VTableAdapter = struct {
                 self.start_pos = 0;
             }
             // Save/update single-slot bounded snapshot for prompts >= 128 tokens.
-            // Snapshot at `ids.len - 4` (before `<|im_start|>assistant\n<think>`)
-            // so multi-turn follow-ups (`warm_8k`) share the exact token prefix!
-            if (ids.len >= 128 and suffix.len > 4) {
-                const split = suffix.len - 4;
+            // Preserve 4 tokens for `<|im_start|>assistant\n<think>` or 5 tokens for
+            // `<|im_start|>assistant\n<think></think>` (`</think>` = 248069).
+            const tail_keep: usize = if (ids.len >= 5 and ids[ids.len - 1] == 248069) 5 else 4;
+            if (ids.len >= 128 and suffix.len > tail_keep) {
+                const split = suffix.len - tail_keep;
                 const pre_logits = try self.model.forwardTokens(suffix[0..split], true, null);
                 pre_logits.deinit();
                 self.start_pos += split;
-                if (self.model.snapshotState(ids[0 .. ids.len - 4])) |new_snap| {
+                if (self.model.snapshotState(ids[0 .. ids.len - tail_keep])) |new_snap| {
                     if (self.prefix_snap) |*old| old.deinit();
                     self.prefix_snap = new_snap;
+                    if (self.df2_prefix_shadow) |old_sh| old_sh.deinit();
+                    self.df2_prefix_shadow = null;
+                    self.df2_prefix_fed = 0;
                 } else |_| {}
                 const logits = try self.model.forwardTokens(suffix[split..], true, null);
                 self.start_pos += suffix.len - split;
@@ -916,6 +976,7 @@ const Qwen4VTableAdapter = struct {
         const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_destroy(&self.mu);
         if (self.prefix_snap) |*ps| ps.deinit();
+        if (self.df2_prefix_shadow) |sh| sh.deinit();
         if (self.df2_native) |eng| {
             df2_nv.dflash2_native_destroy(eng);
             self.df2_native = null;
@@ -1359,6 +1420,7 @@ pub const Glm53VTableAdapter = struct {
         try input.eval();
         const shape = input.shape();
         const len: usize = @intCast(shape[1]);
+        if (len == 0) return error.EmptyInput;
         const ids_u32 = try input.dataSlice(u32);
         const ids = try self.allocator.dupe(u32, ids_u32);
         defer self.allocator.free(ids);
@@ -1638,6 +1700,7 @@ pub const Qwen38VTableAdapter = struct {
         try input.eval();
         const shape = input.shape();
         const len: usize = @intCast(shape[1]);
+        if (len == 0) return error.EmptyInput;
         const ids_u32 = try input.dataSlice(u32);
         const ids = try self.allocator.dupe(u32, ids_u32);
         defer self.allocator.free(ids);
@@ -2370,6 +2433,8 @@ pub const Qwen38VTableAdapter = struct {
         const P: i32 = @intCast(m.cfg.block_size - 1);
         const H: i32 = @intCast(m.cfg.hidden_size);
 
+        // Sync native queue before MLX fallback reads/writes the shared KV ring.
+        df2_nv.dflash2_native_sync(self.df2_native);
         const mask_ids = try self.allocator.alloc(i32, @intCast(P));
         defer self.allocator.free(mask_ids);
         for (mask_ids) |*t| t.* = @intCast(m.cfg.mask_token_id);
@@ -2422,6 +2487,8 @@ pub const Qwen38VTableAdapter = struct {
         const ctx = self.model.ctx;
         const P: i32 = @intCast(m.cfg.block_size - 1);
         const H: i32 = @intCast(m.cfg.hidden_size);
+        // Sync native queue before MLX fallback reads/writes the shared KV ring.
+        df2_nv.dflash2_native_sync(self.df2_native);
         const mask_ids = try self.allocator.alloc(i32, @intCast(P));
         defer self.allocator.free(mask_ids);
         for (mask_ids) |*t| t.* = @intCast(m.cfg.mask_token_id);
@@ -2506,6 +2573,8 @@ pub const Qwen38VTableAdapter = struct {
         const ctx = self.model.ctx;
         const P: i32 = @intCast(m.cfg.block_size - 1);
         const H: i32 = @intCast(m.cfg.hidden_size);
+        // Sync native queue before MLX fallback reads/writes the shared KV ring.
+        df2_nv.dflash2_native_sync(self.df2_native);
         const mask_ids = try self.allocator.alloc(i32, @intCast(P));
         defer self.allocator.free(mask_ids);
         for (mask_ids) |*t| t.* = @intCast(m.cfg.mask_token_id);
@@ -2910,6 +2979,8 @@ pub const Qwen38VTableAdapter = struct {
 
         const tok_gpu = try Array.fromData(self.allocator, i32, &[_]i32{@intCast(anchor)}, &[_]i32{1});
         defer tok_gpu.deinit();
+        // Sync native queue before MLX fallback reads/writes the shared KV ring.
+        df2_nv.dflash2_native_sync(self.df2_native);
         const mask_ids = try self.allocator.alloc(i32, @intCast(P));
         defer self.allocator.free(mask_ids);
         for (mask_ids) |*t| t.* = @intCast(m.cfg.mask_token_id);

@@ -480,7 +480,7 @@ pub const HyperConnection = struct {
     /// Runs `forward` given pre-computed `normed` (`[1, S, 8192]` bf16) from `combineAndNorm`.
     pub fn forwardFromNormed(self: *const HyperConnection, ctx: EagerContext, normed: Array) !MixOutput {
         const s = normed.shape()[1];
-        const ks = getHcKernels().?;
+        const ks = getHcKernels() orelse return error.MetalKernelUnavailable;
         var down_all = try self.down.apply(ctx, normed);
         defer down_all.deinit();
 

@@ -129,10 +129,10 @@ pub const PleHistory = struct {
 
             const base = t * num_heads;
             for (0..heads_per_ngram) |h| {
-                out_rows[base + h] = @rem(m1, primes[h]);
+                out_rows[base + h] = @mod(m1, primes[h]);
             }
             for (0..heads_per_ngram) |h| {
-                out_rows[base + heads_per_ngram + h] = @rem(m2, primes[heads_per_ngram + h]);
+                out_rows[base + heads_per_ngram + h] = @mod(m2, primes[heads_per_ngram + h]);
             }
 
             p2 = p1;
@@ -140,6 +140,17 @@ pub const PleHistory = struct {
         }
 
         self.prev = .{ p2, p1 };
+    }
+
+    /// Advance the 2-token n-gram history without hashing rows (used when rows
+    /// were already hashed/prefetched off a temporary copy of NgramHistory).
+    pub fn advance(self: *@This(), ids: []const u32) void {
+        if (ids.len == 0) return;
+        if (ids.len == 1) {
+            self.prev = .{ self.prev[1], ids[0] };
+        } else {
+            self.prev = .{ ids[ids.len - 2], ids[ids.len - 1] };
+        }
     }
 };
 
@@ -158,7 +169,11 @@ fn preadExact(fd: c_int, buf: []u8, offset: u64) !void {
     var done: usize = 0;
     while (done < buf.len) {
         const n = unistd.pread(fd, buf.ptr + done, buf.len - done, @intCast(offset + done));
-        if (n <= 0) return error.UnexpectedEof;
+        if (n < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return error.UnexpectedEof;
+        }
+        if (n == 0) return error.UnexpectedEof;
         done += @intCast(n);
     }
 }
@@ -310,9 +325,10 @@ pub const PleTableStore = struct {
                 const base = t * num_heads;
                 for (0..num_heads) |h| {
                     const idx = base + h;
-                    const row: u64 = @intCast(rows[idx]);
+                    const r = rows[idx];
                     const hm = self.heads[h];
-                    std.debug.assert(row < hm.num_rows);
+                    if (r < 0 or @as(u64, @intCast(r)) >= hm.num_rows) return error.InvalidPleRow;
+                    const row: u64 = @intCast(r);
 
                     try preadExact(hm.fd, w_buf[idx * w_row_b .. (idx + 1) * w_row_b], hm.weight_off + row * w_row_b);
                     try preadExact(hm.fd, s_buf[idx * s_row_b .. (idx + 1) * s_row_b], hm.scales_off + row * s_row_b);
@@ -336,8 +352,13 @@ pub const PleTableStore = struct {
                     const nh = w.heads.len;
                     for (w.i_start..w.i_end) |idx| {
                         const h = idx % nh;
-                        const row: u64 = @intCast(w.rows[idx]);
+                        const r = w.rows[idx];
                         const hm = w.heads[h];
+                        if (r < 0 or @as(u64, @intCast(r)) >= hm.num_rows) {
+                            w.err = error.InvalidPleRow;
+                            return;
+                        }
+                        const row: u64 = @intCast(r);
                         preadExact(hm.fd, w.w_buf[idx * w.w_row_b .. (idx + 1) * w.w_row_b], hm.weight_off + row * w.w_row_b) catch |e| {
                             w.err = e;
                             return;
@@ -548,14 +569,16 @@ pub const PleLayer = struct {
         prefetched: ?*const PleTableStore.RawBuffers,
     ) !Array {
         const seq_len = ids.len;
+        if (seq_len == 0) return error.EmptyInput;
         const s: i32 = @intCast(seq_len);
         const hyper_w = self.hc_count * self.hidden_size;
         const num_heads = self.table_store.heads.len;
 
         // 1. CPU hash + pread gather -> [1, S, 2048] bf16 (or use pre-read host buffers!)
-        var emb = if (prefetched) |raw|
-            try self.table_store.dequantizeBuffers(ctx, raw)
-        else blk: {
+        var emb = if (prefetched) |raw| blk: {
+            state.history.advance(ids);
+            break :blk try self.table_store.dequantizeBuffers(ctx, raw);
+        } else blk: {
             const rows = try allocator.alloc(i64, seq_len * num_heads);
             defer allocator.free(rows);
             state.history.hashTokens(ids, &self.table_store.mults, self.table_store.primes, self.table_store.heads_per_ngram, rows);

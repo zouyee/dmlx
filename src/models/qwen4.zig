@@ -2178,6 +2178,9 @@ pub const Qwen4ServingModel = struct {
     }
 
     fn disableAne(self: *Qwen4ServingModel) void {
+        // Drain MLX GPU stream before releasing ANE IOSurfaces that may still be
+        // referenced by in-flight zero-copy MLX arrays (prevents GPU UAF).
+        _ = c.c.mlx_synchronize(self.ctx.stream.inner);
         if (self.ane) |a| qwen4_ane_mod.qwen4_ane_destroy(a);
         self.ane = null;
         if (self.ane_sh) |a| qwen4_ane_mod.qwen4_ane_sh_destroy(a);
@@ -2781,8 +2784,12 @@ pub const Qwen4ServingModel = struct {
     /// runs `ids` (`L <= 8`), returning `[1, L, V]` logits, tapped hidden rows, and
     /// lightweight per-layer verify caches for zero-replay `commitVerify(out, accepted)`.
     pub fn forwardVerify(self: *Qwen4ServingModel, ids: []const u32, tap_ids: ?[]const usize) !Qwen4VerifyOut {
+        if (ids.len == 0) return error.EmptyInput;
         var pre_snap = try self.snapshotStateNoEval(&.{});
-        errdefer pre_snap.deinit();
+        errdefer {
+            self.restoreState(&pre_snap) catch {};
+            pre_snap.deinit();
+        }
 
         const replay_cache = try self.allocator.alloc(LayerVerifyCache, self.layers.len);
         @memset(replay_cache, .{});

@@ -54,12 +54,22 @@ pub const ChatCompletionRequest = struct {
     /// usage chunk (empty choices) before [DONE], per the OpenAI streaming
     /// contract. Agent harnesses (pi-ai/dsh) read it for token accounting.
     stream_options: ?StreamOptions = null,
-    /// OpenAI reasoning_effort; Inkling maps it through its template effort_map.
+    /// OpenAI reasoning_effort; Inkling & Qwen4 map it through their templates.
     reasoning_effort: ?[]const u8 = null,
+    /// Optional top-level thinking toggle (OpenAI-compat clients).
+    enable_thinking: ?bool = null,
+    /// Optional Anthropic/OpenAI-compat thinking object (`{"type":"enabled"|"disabled"}`).
+    thinking: ?ThinkingConfig = null,
+    /// Optional repetition penalty (> 1.0 penalizes repeated tokens).
+    repetition_penalty: ?f32 = null,
     /// HF/vLLM-style template kwargs. Only `enable_thinking` is honored
-    /// (Qwen ChatML): false renders the empty think block, true the
+    /// (Qwen ChatML / Qwen4): false renders the empty think block, true the
     /// thinking generation prompt; absent keeps the server default.
     chat_template_kwargs: ?ChatTemplateKwargs = null,
+
+    pub const ThinkingConfig = struct {
+        type: ?[]const u8 = null,
+    };
 
     pub const ChatTemplateKwargs = struct {
         enable_thinking: ?bool = null,
@@ -591,7 +601,7 @@ fn tokenizeMessages(
             }
         }
         if (family == .qwen) {
-            if (std.mem.eql(u8, role, "tool")) {
+            if (std.mem.eql(u8, role, "tool") and state.chat_template.template_type != .qwen4) {
                 const wrapped = try std.fmt.allocPrint(allocator, "<tool_response>\n{s}\n</tool_response>", .{content});
                 try owned.append(allocator, wrapped);
                 content = wrapped;
@@ -634,7 +644,7 @@ fn tokenizeMessages(
             .content = content,
             .has_vision = if (vision) |v| v[i].len > 0 else false,
             .name = name,
-            .reasoning_content = if (family == .inkling) req_messages[i].reasoning_content orelse "" else "",
+            .reasoning_content = if (family == .inkling or state.chat_template.template_type == .qwen4) req_messages[i].reasoning_content orelse "" else "",
             .tool_calls = call_blocks,
         });
     }
@@ -664,11 +674,20 @@ fn inklingToolName(req_messages: []const ChatCompletionRequest.Message, tool_cal
 
 /// Tool-call family for a request: the loaded template decides for
 /// Inkling (its markup is model-specific), else the model name.
-/// Per-request empty-think override from `chat_template_kwargs.enable_thinking`.
+/// Per-request empty-think override from `chat_template_kwargs.enable_thinking`,
+/// top-level `enable_thinking`, or `thinking.type`.
 pub fn emptyThinkOverride(req: ChatCompletionRequest) ?bool {
-    const k = req.chat_template_kwargs orelse return null;
-    const e = k.enable_thinking orelse return null;
-    return !e;
+    if (req.chat_template_kwargs) |k| {
+        if (k.enable_thinking) |e| return !e;
+    }
+    if (req.enable_thinking) |e| return !e;
+    if (req.thinking) |t| {
+        if (t.type) |ty| {
+            if (std.mem.eql(u8, ty, "disabled") or std.mem.eql(u8, ty, "off")) return true;
+            if (std.mem.eql(u8, ty, "enabled") or std.mem.eql(u8, ty, "on")) return false;
+        }
+    }
+    return null;
 }
 
 /// Effective empty-think for this request (override, else server default).
@@ -676,8 +695,25 @@ pub fn emptyThinkFor(state: *const ServerState, req: ChatCompletionRequest) bool
     return emptyThinkOverride(req) orelse state.chat_template.empty_think;
 }
 
+/// True when the rendered prompt ends with an already-closed think block
+/// (`<think></think>`), so the model output starts directly in `content`
+/// rather than inside `reasoning_content`.
+pub fn isThinkingDisabled(state: *const ServerState, req: ChatCompletionRequest) bool {
+    const empty_think = emptyThinkFor(state, req);
+    if (empty_think) return true;
+    if (state.chat_template.template_type == .qwen4) {
+        const effort = root.tokenizer.ChatTemplate.qwen4EffortLevel(
+            req.reasoning_effort orelse state.chat_template.reasoning_effort,
+            empty_think,
+        );
+        return std.mem.eql(u8, effort, "off");
+    }
+    return false;
+}
+
 pub fn toolFamily(state: *const ServerState, model: []const u8) tool_calling_mod.ModelFamily {
     if (state.chat_template.template_type == .inkling) return .inkling;
+    if (state.chat_template.template_type == .qwen4 or state.chat_template.template_type == .chatml) return .qwen;
     return tool_calling_mod.detectFamily(model);
 }
 
@@ -1007,13 +1043,23 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
         content_text = inkling.content.items;
         reasoning = inkling.splitter.reasoning.items;
         tool_text = inkling.splitter.tool.items;
-    } else if (!emptyThinkFor(state, req) and family == .qwen) {
+    } else if (!isThinkingDisabled(state, req) and family == .qwen) {
         if (std.mem.indexOf(u8, final_text, "</think>")) |p| {
             reasoning = final_text[0..p];
             var rest = final_text[p + "</think>".len ..];
-            if (std.mem.startsWith(u8, rest, "\n\n")) rest = rest[2..];
+            if (std.mem.startsWith(u8, rest, "\n\n")) {
+                rest = rest[2..];
+            } else if (std.mem.startsWith(u8, rest, "\n")) {
+                rest = rest[1..];
+            }
             content_text = rest;
             tool_text = rest;
+        } else {
+            // Truncated inside `<think>` (e.g., max_tokens reached before `</think>`):
+            // keep unfinished reasoning in `reasoning_content` (matching streaming).
+            reasoning = final_text;
+            content_text = "";
+            tool_text = "";
         }
     }
     var reasoning_json: ?[]u8 = null;

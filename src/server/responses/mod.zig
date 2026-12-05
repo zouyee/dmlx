@@ -272,6 +272,15 @@ fn handleResponsesStream(
     var inkling: ?inkling_output.Splitter = if (family == .inkling) inkling_output.Splitter.init(allocator) else null;
     defer if (inkling) |*sp| sp.deinit();
 
+    // Qwen / Qwen4: strip `<think>...</think>` prefix when thinking is enabled
+    // so raw reasoning never leaks into Responses `output_text`.
+    const qwen_thinking_off = state.chat_template.empty_think or
+        (state.chat_template.template_type == .qwen4 and
+            std.mem.eql(u8, @import("../../tokenizer/chat_template.zig").ChatTemplate.qwen4EffortLevel(req.reasoning_effort orelse state.chat_template.reasoning_effort, state.chat_template.empty_think), "off"));
+    var qwen_in_think = (family == .qwen) and !qwen_thinking_off;
+    var qwen_think_buf = std.ArrayList(u8).empty;
+    defer qwen_think_buf.deinit(allocator);
+
     while (true) {
         // Any failure inside this loop (write error, cancellation, OOM)
         // while the engine may still be mid-generation must go through
@@ -290,6 +299,26 @@ fn handleResponsesStream(
                 try sp.feed(e.token_text);
                 if (e.is_final) try sp.finish();
                 delta = sp.content.items[c0..];
+            } else if (qwen_in_think) {
+                try qwen_think_buf.appendSlice(allocator, delta);
+                if (std.mem.indexOf(u8, qwen_think_buf.items, "</think>")) |p| {
+                    qwen_in_think = false;
+                    var rest = qwen_think_buf.items[p + "</think>".len ..];
+                    if (std.mem.startsWith(u8, rest, "\n\n")) {
+                        rest = rest[2..];
+                    } else if (std.mem.startsWith(u8, rest, "\n")) {
+                        rest = rest[1..];
+                    }
+                    delta = rest;
+                } else {
+                    const keep = "</think>".len - 1;
+                    if (qwen_think_buf.items.len > keep) {
+                        const drop = qwen_think_buf.items.len - keep;
+                        std.mem.copyForwards(u8, qwen_think_buf.items[0..keep], qwen_think_buf.items[drop..]);
+                        qwen_think_buf.shrinkRetainingCapacity(keep);
+                    }
+                    delta = "";
+                }
             }
             if (delta.len > 0) {
                 if (has_tools) {

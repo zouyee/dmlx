@@ -165,7 +165,7 @@ pub fn handleStreamingCompletion(
     // path, so agent harnesses render collapsible thinking instead of the
     // reasoning mixing into the answer.
     const think_close = "</think>";
-    const split_think = !openai_mod.emptyThinkFor(state, req) and tool_family == .qwen;
+    const split_think = !openai_mod.isThinkingDisabled(state, req) and tool_family == .qwen;
     var in_reasoning = split_think;
     var think_tail = std.ArrayList(u8).empty;
     defer think_tail.deinit(allocator);
@@ -217,7 +217,11 @@ pub fn handleStreamingCompletion(
                     }
                     in_reasoning = false;
                     var rest = think_tail.items[p + think_close.len ..];
-                    if (std.mem.startsWith(u8, rest, "\n\n")) rest = rest[2..];
+                    if (std.mem.startsWith(u8, rest, "\n\n")) {
+                        rest = rest[2..];
+                    } else if (std.mem.startsWith(u8, rest, "\n")) {
+                        rest = rest[1..];
+                    }
                     think_tail.clearRetainingCapacity();
                     text = rest;
                 } else {

@@ -77,6 +77,7 @@ typedef struct {
 typedef struct DFlash2NativeEngine DFlash2NativeEngine;
 
 DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc);
+void dflash2_native_sync(DFlash2NativeEngine *eng);
 void dflash2_native_destroy(DFlash2NativeEngine *eng);
 
 // Observe k accepted tap rows from `tap_bf16` ([L_tap, 5*H] bf16) indexed by
