@@ -29,6 +29,9 @@ const qsa_mod = @import("qwen4_qsa.zig");
 const qwen38_mrope = @import("qwen38_mrope.zig");
 const qwen38_gdn = @import("qwen38_gdn.zig");
 const verify_qmm = @import("verify_qmm.zig");
+const qwen4_ane_mod = @import("../metal_infer/qwen4_ane.zig");
+const ane_split_mod = @import("../metal_infer/ane_split.zig");
+const q38_nv = @import("../metal_infer/qwen38_verify.zig");
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -328,10 +331,14 @@ pub const Qwen4LinearAttn = struct {
     pub fn forward(self: *const Qwen4LinearAttn, allocator: std.mem.Allocator, ctx: EagerContext, x: Array, state: *GdnState, vcache: ?*LayerVerifyCache) !Array {
         const sh = x.shape();
         const s: i32 = sh[1];
-        const dt = x.dtype();
 
         var in_all = try self.in_proj_all.apply(ctx, x);
         defer in_all.deinit();
+        return self.forwardWithInAll(allocator, ctx, in_all, s, state, vcache);
+    }
+
+    pub fn forwardWithInAll(self: *const Qwen4LinearAttn, allocator: std.mem.Allocator, ctx: EagerContext, in_all: Array, s: i32, state: *GdnState, vcache: ?*LayerVerifyCache) !Array {
+        const dt = in_all.dtype();
 
         // Fast fused Metal GDN path (1 QMM + 5 fused kernels!)
         if (self.hk == 16 and self.hv == 32 and self.dk == 128 and self.dv == 128 and self.sigmoid_gate and dt == .bfloat16) {
@@ -1822,6 +1829,8 @@ pub const Qwen4ServingModel = struct {
     lm_head: QuantLinear,
     states: []LayerState,
     rope_delta: i32 = 0,
+    ane: ?*qwen4_ane_mod.Qwen4Ane = null,
+    ane_gdn_idx: [40]i32 = .{-1} ** 40,
 
     pub fn init(allocator: std.mem.Allocator, ctx: EagerContext, model_path: []const u8, io: std.Io) !Qwen4ServingModel {
         const cfg_path = try std.fs.path.join(allocator, &.{ model_path, "config.json" });
@@ -1955,7 +1964,7 @@ pub const Qwen4ServingModel = struct {
             std.log.info("[qwen4] loaded {d} layers (PLE via pread, layer0 hc_norm mean={d:.4})", .{ n_layers, mean_val });
         }
 
-        return .{
+        var model = Qwen4ServingModel{
             .allocator = allocator,
             .ctx = ctx,
             .cfg = cfg,
@@ -1965,9 +1974,19 @@ pub const Qwen4ServingModel = struct {
             .lm_head = lm_head,
             .states = states,
         };
+        if (std.c.getenv("DMLX_QWEN4_ANE")) |v| {
+            if (v[0] != '0') {
+                model.initAne() catch |err| {
+                    std.log.warn("[qwen4_ane] disabled: {}", .{err});
+                };
+            }
+        }
+        return model;
     }
 
     pub fn deinit(self: *Qwen4ServingModel) void {
+        if (self.ane) |a| qwen4_ane_mod.qwen4_ane_destroy(a);
+        self.ane = null;
         for (self.layers) |*l| l.deinit();
         self.allocator.free(self.layers);
         for (self.states) |*st| st.deinit();
@@ -1981,6 +2000,431 @@ pub const Qwen4ServingModel = struct {
     pub fn reset(self: *Qwen4ServingModel) void {
         for (self.states) |*st| st.reset();
         self.rope_delta = 0;
+    }
+
+    var ane_unpack_kernel: ?c.c.mlx_fast_metal_kernel = null;
+    const ane_unpack_source =
+        \\    uint r = thread_position_in_grid.x;
+        \\    uint col = thread_position_in_grid.y;
+        \\    if (r >= (uint)ROWS) return;
+        \\    out[(size_t)r * 12352u + col] = bfloat16_t(float(y[(size_t)col * 1024u + r]));
+    ;
+
+    fn aneNoopDeleter(_: ?*anyopaque) callconv(.c) void {}
+
+    fn aneSurface(ptr: *anyopaque, bytes: usize) Array {
+        const n: i32 = @intCast(bytes / 2);
+        return Array.fromHandle(c.c.mlx_array_new_data_managed(ptr, &[_]i32{n}, 1, c.c.MLX_FLOAT16, aneNoopDeleter));
+    }
+
+    fn aneUnpackOut(self: *Qwen4ServingModel, half: c_int, rows: i32) !Array {
+        const s = self.ane.?;
+        var y_bytes: usize = 0;
+        const y = aneSurface(qwen4_ane_mod.qwen4_ane_output(s, half, &y_bytes), y_bytes);
+        defer y.deinit();
+        if (ane_unpack_kernel == null) {
+            const in_vec = c.c.mlx_vector_string_new();
+            defer _ = c.c.mlx_vector_string_free(in_vec);
+            try c.check(c.c.mlx_vector_string_append_value(in_vec, "y"));
+            const out_vec = c.c.mlx_vector_string_new();
+            defer _ = c.c.mlx_vector_string_free(out_vec);
+            try c.check(c.c.mlx_vector_string_append_value(out_vec, "out"));
+            ane_unpack_kernel = c.c.mlx_fast_metal_kernel_new("dmlx_q4_ane_unpack", in_vec, out_vec, ane_unpack_source, "", true, false);
+        }
+        const cfg = c.c.mlx_fast_metal_kernel_config_new();
+        defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+        const rows_pad: i32 = @divTrunc(rows + 31, 32) * 32;
+        try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, rows_pad, @intCast(qwen4_ane_mod.out_dim), 1));
+        try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 8, 1));
+        try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ROWS", rows));
+        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, rows, @intCast(qwen4_ane_mod.out_dim) }, 3, c.c.MLX_BFLOAT16));
+        const in_arr = c.c.mlx_vector_array_new();
+        defer _ = c.c.mlx_vector_array_free(in_arr);
+        try c.check(c.c.mlx_vector_array_append_value(in_arr, y.inner));
+        var out_arr = c.c.mlx_vector_array_new();
+        defer _ = c.c.mlx_vector_array_free(out_arr);
+        try c.check(c.c.mlx_fast_metal_kernel_apply(&out_arr, ane_unpack_kernel.?, in_arr, cfg, self.ctx.stream.inner));
+        var h = c.c.mlx_array_new();
+        try c.check(c.c.mlx_vector_array_get(&h, out_arr, 0));
+        return Array.fromHandle(h);
+    }
+
+    fn anePrepare(self: *Qwen4ServingModel, gdn_idx: i32) !void {
+        if (qwen4_ane_mod.qwen4_ane_prepare(self.ane.?, gdn_idx, gdn_idx & 1, ane_split_mod.commandBuffer(self.ctx.stream.inner)) != 0)
+            return error.Qwen4AnePrepare;
+    }
+
+    fn aneSubmit(self: *Qwen4ServingModel, half: c_int, gdn_idx: i32, x: Array, keep: *std.ArrayList(Array)) !void {
+        const s = self.ane.?;
+        const xc = try shape_mod.contiguous(self.ctx, x);
+        try keep.append(self.allocator, xc);
+        try eval_mod.asyncEval(self.allocator, &[_]Array{xc});
+        const ptr = c.c.mlx_array_data_uint8(xc.inner) orelse return error.Qwen4AneInput;
+        const rows: c_int = @intCast(x.shape()[1]);
+        if (qwen4_ane_mod.qwen4_ane_pack(s, half, ptr, c.c.mlx_array_nbytes(xc.inner), rows, ane_split_mod.commandBuffer(self.ctx.stream.inner)) != 0)
+            return error.Qwen4AnePack;
+        ane_split_mod.commit(self.ctx.stream.inner);
+        if (qwen4_ane_mod.qwen4_ane_queue(s, half, gdn_idx & 1, rows) != 0)
+            return error.Qwen4AneQueue;
+    }
+
+    fn aneWait(self: *Qwen4ServingModel, half: c_int) !void {
+        if (qwen4_ane_mod.qwen4_ane_encode_wait(self.ane.?, half, ane_split_mod.commandBuffer(self.ctx.stream.inner)) != 0)
+            return error.Qwen4AneWait;
+    }
+
+    fn initAne(self: *Qwen4ServingModel) !void {
+        if (self.layers.len != 40 or self.cfg.hidden_size != qwen4_ane_mod.hidden) return error.UnsupportedShape;
+        var views: [30]q38_nv.Qwen38Q4View = undefined;
+        var n_gdn: usize = 0;
+        for (self.layers, 0..) |*l, li| {
+            switch (l.mixer) {
+                .linear => |*lin| {
+                    if (n_gdn >= 30) return error.UnsupportedShape;
+                    const q = lin.in_proj_all;
+                    if (q.bits != 4 or q.group_size != 64 or q.scales == null or q.biases == null) return error.UnsupportedQuant;
+                    try q.weight.eval();
+                    try q.scales.?.eval();
+                    try q.biases.?.eval();
+                    views[n_gdn] = .{
+                        .w = try q38_nv.tensorView(q.weight),
+                        .scales = try q38_nv.tensorView(q.scales.?),
+                        .biases = try q38_nv.tensorView(q.biases.?),
+                        .k = @intCast(qwen4_ane_mod.hidden),
+                        .n = @intCast(qwen4_ane_mod.out_dim),
+                    };
+                    self.ane_gdn_idx[li] = @intCast(n_gdn);
+                    n_gdn += 1;
+                },
+                .full => {
+                    self.ane_gdn_idx[li] = -1;
+                },
+            }
+        }
+        if (n_gdn != 30) return error.UnsupportedShape;
+        const mil = @embedFile("../metal_infer/qwen4_ane_qkvz.mil");
+        self.ane = qwen4_ane_mod.qwen4_ane_create(&views, @intCast(n_gdn), mil.ptr, mil.len) orelse return error.AneCreateFailed;
+        errdefer {
+            qwen4_ane_mod.qwen4_ane_destroy(self.ane);
+            self.ane = null;
+        }
+
+        // Startup self-test on layer 0 with 512 random bf16 rows: rel RMS <= 5% and all finite.
+        const rows: i32 = @intCast(qwen4_ane_mod.min_rows);
+        var raw = try @import("mlx").random.normal(self.ctx, &[_]i32{ 1, rows, @intCast(qwen4_ane_mod.hidden) }, .float32, 0.0, 1.0, null);
+        defer raw.deinit();
+        var x = try ops.astype(self.ctx, raw, .bfloat16);
+        defer x.deinit();
+        try x.eval();
+
+        var gpu_ref = try self.layers[0].mixer.linear.in_proj_all.apply(self.ctx, x);
+        defer gpu_ref.deinit();
+        try gpu_ref.eval();
+
+        var keep = std.ArrayList(Array).empty;
+        defer {
+            for (keep.items) |k| k.deinit();
+            keep.deinit(self.allocator);
+        }
+        try self.anePrepare(0);
+        try self.aneSubmit(0, 0, x, &keep);
+        try self.aneWait(0);
+        var ane_out = try self.aneUnpackOut(0, rows);
+        defer ane_out.deinit();
+        try ane_out.eval();
+        if (qwen4_ane_mod.qwen4_ane_failed(self.ane.?) != 0) return error.AneSelfTestFailed;
+
+        var gf = try ops.astype(self.ctx, gpu_ref, .float32);
+        defer gf.deinit();
+        var af = try ops.astype(self.ctx, ane_out, .float32);
+        defer af.deinit();
+        var diff = try ops.subtract(self.ctx, af, gf);
+        defer diff.deinit();
+        var d2 = try ops.multiply(self.ctx, diff, diff);
+        defer d2.deinit();
+        var g2 = try ops.multiply(self.ctx, gf, gf);
+        defer g2.deinit();
+        var md = try reduce_mod.mean(self.ctx, d2, false);
+        defer md.deinit();
+        var mg = try reduce_mod.mean(self.ctx, g2, false);
+        defer mg.deinit();
+        try md.eval();
+        try mg.eval();
+        const rms_diff = @sqrt(try md.item(f32));
+        const rms_ref = @sqrt(try mg.item(f32));
+        const rel_rms = if (rms_ref > 0) rms_diff / rms_ref else 1.0;
+        if (!std.math.isFinite(rel_rms) or rel_rms > 0.05) {
+            std.log.warn("[qwen4_ane] self-test rejected (rel_rms={d:.4}); disabling ANE", .{rel_rms});
+            return error.AneSelfTestAccuracy;
+        }
+        std.log.info("[qwen4_ane] resident GDN in_proj_all ANE engine ready (30 layers, rel_rms={d:.4})", .{rel_rms});
+    }
+
+    /// Two-step ANE prefill for a 1024..2048-token prefix chunk (no logits/taps):
+    /// splits into Half A and Half B (512..1024 rows each) and overlaps ANE `in_proj_all`
+    /// with GPU MoE + GDN scan via stream-inline MTLSharedEvents.
+    fn forwardAneTwoStepChunk(self: *Qwen4ServingModel, ids: []const u32) !void {
+        const n = ids.len;
+        const na = (n + 1) / 2;
+        const nb = n - na;
+        const na_i: i32 = @intCast(na);
+        const nb_i: i32 = @intCast(nb);
+        const ids_a = ids[0..na];
+        const ids_b = ids[na..n];
+
+        var h0_a = try self.embedLookup(ids_a);
+        defer h0_a.deinit();
+        var h0_b = try self.embedLookup(ids_b);
+        defer h0_b.deinit();
+
+        const HalfState = struct {
+            h: Array,
+            pre_normed: ?Array = null,
+            pending_mlp_mix: ?hc_mod.MixOutput = null,
+            pending_layer: usize = 0,
+
+            fn deinit(hs: *@This()) void {
+                hs.h.deinit();
+                if (hs.pre_normed) |*pn| pn.deinit();
+                if (hs.pending_mlp_mix) |*pm| pm.deinit();
+            }
+        };
+
+        var a = HalfState{ .h = try ops.tile(self.ctx, h0_a, &[_]i32{ 1, 1, @intCast(self.cfg.hc_count) }) };
+        defer a.deinit();
+        var b = HalfState{ .h = try ops.tile(self.ctx, h0_b, &[_]i32{ 1, 1, @intCast(self.cfg.hc_count) }) };
+        defer b.deinit();
+
+        var keep = std.ArrayList(Array).empty;
+        defer {
+            for (keep.items) |k| k.deinit();
+            keep.deinit(self.allocator);
+        }
+
+        // Prefetch Layer 1 PLE tables on a background thread for both halves during Layer 0.
+        const PlePrefetch2 = struct {
+            store: *const PleTableStore,
+            rows_a: []i64,
+            rows_b: []i64,
+            na: usize,
+            nb: usize,
+            raw_a: ?PleTableStore.RawBuffers = null,
+            raw_b: ?PleTableStore.RawBuffers = null,
+            err: ?anyerror = null,
+            thread: ?std.Thread = null,
+
+            fn run(p: *@This()) void {
+                p.raw_a = p.store.preadBuffers(p.rows_a, p.na) catch |e| { p.err = e; return; };
+                p.raw_b = p.store.preadBuffers(p.rows_b, p.nb) catch |e| { p.err = e; return; };
+            }
+        };
+        var ple_pf: ?PlePrefetch2 = null;
+        defer if (ple_pf) |*pf| {
+            if (pf.thread) |th| th.join();
+            if (pf.raw_a) |*r| r.deinit();
+            if (pf.raw_b) |*r| r.deinit();
+            self.allocator.free(pf.rows_a);
+            self.allocator.free(pf.rows_b);
+        };
+        if (self.layers.len > 1 and self.layers[1].ple != null) {
+            const ple1 = &self.layers[1].ple.?;
+            const nheads = ple1.table_store.heads.len;
+            const rows_a = try self.allocator.alloc(i64, na * nheads);
+            errdefer self.allocator.free(rows_a);
+            const rows_b = try self.allocator.alloc(i64, nb * nheads);
+            errdefer self.allocator.free(rows_b);
+            var tmp_hist = self.states[1].ple.?.history;
+            tmp_hist.hashTokens(ids_a, &ple1.table_store.mults, ple1.table_store.primes, ple1.table_store.heads_per_ngram, rows_a);
+            tmp_hist.hashTokens(ids_b, &ple1.table_store.mults, ple1.table_store.primes, ple1.table_store.heads_per_ngram, rows_b);
+            ple_pf = .{ .store = &ple1.table_store, .rows_a = rows_a, .rows_b = rows_b, .na = na, .nb = nb };
+            ple_pf.?.thread = std.Thread.spawn(.{}, PlePrefetch2.run, .{&ple_pf.?}) catch null;
+            if (ple_pf.?.thread == null) ple_pf.?.run();
+        }
+
+        const flushPendingB = struct {
+            fn run(self_m: *Qwen4ServingModel, bs: *HalfState) !void {
+                if (bs.pending_mlp_mix) |*pm| {
+                    const pl = bs.pending_layer;
+                    const layer_p = &self_m.layers[pl];
+                    var moe_out = try layer_p.moe.forward(self_m.ctx, pm.mixed);
+                    defer moe_out.deinit();
+                    const next_w: ?Array = if (pl + 1 < self_m.layers.len and self_m.layers[pl + 1].ple == null)
+                        self_m.layers[pl + 1].attn_hc.hc_norm
+                    else
+                        null;
+                    if (next_w) |nw| {
+                        const pair = try layer_p.mlp_hc.combineAndNorm(self_m.ctx, bs.h, moe_out, pm.inject.?, nw);
+                        bs.h.deinit();
+                        bs.h = pair[0];
+                        bs.pre_normed = pair[1];
+                    } else {
+                        const nh = try layer_p.mlp_hc.combine(self_m.ctx, bs.h, moe_out, pm.inject.?);
+                        bs.h.deinit();
+                        bs.h = nh;
+                    }
+                    pm.deinit();
+                    bs.pending_mlp_mix = null;
+                }
+            }
+        }.run;
+
+        try self.anePrepare(0);
+
+        for (self.layers, 0..) |*layer, li| {
+            // 1. Optional PLE (layer 1): flush B's layer 0 MoE first, then apply PLE to A then B.
+            if (layer.ple) |*ple| {
+                try flushPendingB(self, &b);
+                if (a.pre_normed) |*pn| { pn.deinit(); a.pre_normed = null; }
+                if (b.pre_normed) |*pn| { pn.deinit(); b.pre_normed = null; }
+                var ra_ptr: ?*const PleTableStore.RawBuffers = null;
+                var rb_ptr: ?*const PleTableStore.RawBuffers = null;
+                if (li == 1) {
+                    if (ple_pf) |*pf| {
+                        if (pf.thread) |th| { th.join(); pf.thread = null; }
+                        if (pf.err) |e| return e;
+                        if (pf.raw_a) |*r| ra_ptr = r;
+                        if (pf.raw_b) |*r| rb_ptr = r;
+                    }
+                }
+                const ha_ple = try ple.forwardCapturePrefetched(self.allocator, self.ctx, a.h, ids_a, &self.states[li].ple.?, null, ra_ptr);
+                a.h.deinit();
+                a.h = ha_ple;
+                const hb_ple = try ple.forwardCapturePrefetched(self.allocator, self.ctx, b.h, ids_b, &self.states[li].ple.?, null, rb_ptr);
+                b.h.deinit();
+                b.h = hb_ple;
+            }
+
+            const gi = self.ane_gdn_idx[li];
+            if (gi >= 0) {
+                // GDN layer: overlap ANE in_proj_all(A) with GPU MoE(B, l-1) + attn_hc(B),
+                // and overlap ANE in_proj_all(B) with GPU GDN_body(A) + MoE(A).
+                var attn_mix_a = if (a.pre_normed) |*pn| blk: {
+                    const m = try layer.attn_hc.forwardFromNormed(self.ctx, pn.*);
+                    pn.deinit();
+                    a.pre_normed = null;
+                    break :blk m;
+                } else try layer.attn_hc.forward(self.ctx, a.h);
+                defer attn_mix_a.deinit();
+
+                try self.aneSubmit(0, gi, attn_mix_a.mixed, &keep);
+
+                // Overlap window 1: GPU runs deferred MoE(B, l-1) + attn_hc(B, l) + stage next GDN weights
+                try flushPendingB(self, &b);
+                var attn_mix_b = if (b.pre_normed) |*pn| blk: {
+                    const m = try layer.attn_hc.forwardFromNormed(self.ctx, pn.*);
+                    pn.deinit();
+                    b.pre_normed = null;
+                    break :blk m;
+                } else try layer.attn_hc.forward(self.ctx, b.h);
+                defer attn_mix_b.deinit();
+
+                try self.aneSubmit(1, gi, attn_mix_b.mixed, &keep);
+                if (gi + 1 < 30) try self.anePrepare(gi + 1);
+
+                // Finish A: wait ANE(A) -> unpack -> GDN body -> MoE(A) (overlaps with ANE(B)!)
+                try self.aneWait(0);
+                var in_all_a = try self.aneUnpackOut(0, na_i);
+                defer in_all_a.deinit();
+                var attn_out_a = try layer.mixer.linear.forwardWithInAll(self.allocator, self.ctx, in_all_a, na_i, &self.states[li].gdn, null);
+                defer attn_out_a.deinit();
+
+                const pair_a = try layer.attn_hc.combineAndNorm(self.ctx, a.h, attn_out_a, attn_mix_a.inject.?, layer.mlp_hc.hc_norm);
+                a.h.deinit();
+                a.h = pair_a[0];
+                var mlp_norm_a = pair_a[1];
+                var mlp_mix_a = try layer.mlp_hc.forwardFromNormed(self.ctx, mlp_norm_a);
+                mlp_norm_a.deinit();
+                defer mlp_mix_a.deinit();
+                var moe_out_a = try layer.moe.forward(self.ctx, mlp_mix_a.mixed);
+                defer moe_out_a.deinit();
+                const next_wa: ?Array = if (li + 1 < self.layers.len and self.layers[li + 1].ple == null)
+                    self.layers[li + 1].attn_hc.hc_norm
+                else
+                    null;
+                if (next_wa) |nw| {
+                    const mp = try layer.mlp_hc.combineAndNorm(self.ctx, a.h, moe_out_a, mlp_mix_a.inject.?, nw);
+                    a.h.deinit();
+                    a.h = mp[0];
+                    a.pre_normed = mp[1];
+                } else {
+                    const nh = try layer.mlp_hc.combine(self.ctx, a.h, moe_out_a, mlp_mix_a.inject.?);
+                    a.h.deinit();
+                    a.h = nh;
+                }
+
+                // Finish B's GDN (ANE(B) already finished during A's GDN+MoE!) and defer MoE(B) to l+1
+                try self.aneWait(1);
+                var in_all_b = try self.aneUnpackOut(1, nb_i);
+                defer in_all_b.deinit();
+                var attn_out_b = try layer.mixer.linear.forwardWithInAll(self.allocator, self.ctx, in_all_b, nb_i, &self.states[li].gdn, null);
+                defer attn_out_b.deinit();
+                const pair_b = try layer.attn_hc.combineAndNorm(self.ctx, b.h, attn_out_b, attn_mix_b.inject.?, layer.mlp_hc.hc_norm);
+                b.h.deinit();
+                b.h = pair_b[0];
+                var mlp_norm_b = pair_b[1];
+                b.pending_mlp_mix = try layer.mlp_hc.forwardFromNormed(self.ctx, mlp_norm_b);
+                mlp_norm_b.deinit();
+                b.pending_layer = li;
+            } else {
+                // FullAttn/QSA layer: flush B(l-1), run A full, run B attn and defer MoE(B) to l+1
+                try flushPendingB(self, &b);
+
+                var attn_mix_a = if (a.pre_normed) |*pn| blk: {
+                    const m = try layer.attn_hc.forwardFromNormed(self.ctx, pn.*);
+                    pn.deinit();
+                    a.pre_normed = null;
+                    break :blk m;
+                } else try layer.attn_hc.forward(self.ctx, a.h);
+                defer attn_mix_a.deinit();
+                var attn_out_a = try layer.mixer.full.forward(self.allocator, self.ctx, attn_mix_a.mixed, &self.states[li].full, self.rope_delta, null, null);
+                defer attn_out_a.deinit();
+                const pair_a = try layer.attn_hc.combineAndNorm(self.ctx, a.h, attn_out_a, attn_mix_a.inject.?, layer.mlp_hc.hc_norm);
+                a.h.deinit();
+                a.h = pair_a[0];
+                var mlp_norm_a = pair_a[1];
+                var mlp_mix_a = try layer.mlp_hc.forwardFromNormed(self.ctx, mlp_norm_a);
+                mlp_norm_a.deinit();
+                defer mlp_mix_a.deinit();
+                var moe_out_a = try layer.moe.forward(self.ctx, mlp_mix_a.mixed);
+                defer moe_out_a.deinit();
+                const next_wa: ?Array = if (li + 1 < self.layers.len and self.layers[li + 1].ple == null)
+                    self.layers[li + 1].attn_hc.hc_norm
+                else
+                    null;
+                if (next_wa) |nw| {
+                    const mp = try layer.mlp_hc.combineAndNorm(self.ctx, a.h, moe_out_a, mlp_mix_a.inject.?, nw);
+                    a.h.deinit();
+                    a.h = mp[0];
+                    a.pre_normed = mp[1];
+                } else {
+                    const nh = try layer.mlp_hc.combine(self.ctx, a.h, moe_out_a, mlp_mix_a.inject.?);
+                    a.h.deinit();
+                    a.h = nh;
+                }
+
+                var attn_mix_b = if (b.pre_normed) |*pn| blk: {
+                    const m = try layer.attn_hc.forwardFromNormed(self.ctx, pn.*);
+                    pn.deinit();
+                    b.pre_normed = null;
+                    break :blk m;
+                } else try layer.attn_hc.forward(self.ctx, b.h);
+                defer attn_mix_b.deinit();
+                var attn_out_b = try layer.mixer.full.forward(self.allocator, self.ctx, attn_mix_b.mixed, &self.states[li].full, self.rope_delta, null, null);
+                defer attn_out_b.deinit();
+                const pair_b = try layer.attn_hc.combineAndNorm(self.ctx, b.h, attn_out_b, attn_mix_b.inject.?, layer.mlp_hc.hc_norm);
+                b.h.deinit();
+                b.h = pair_b[0];
+                var mlp_norm_b = pair_b[1];
+                b.pending_mlp_mix = try layer.mlp_hc.forwardFromNormed(self.ctx, mlp_norm_b);
+                mlp_norm_b.deinit();
+                b.pending_layer = li;
+            }
+        }
+        try flushPendingB(self, &b);
+        try a.h.eval();
+        try b.h.eval();
+        try self.evalStates();
+        if (qwen4_ane_mod.qwen4_ane_failed(self.ane.?) != 0) return error.Qwen4AneFailed;
     }
 
     fn cloneOptArray(_: EagerContext, opt: ?Array) !?Array {
@@ -2061,10 +2505,26 @@ pub const Qwen4ServingModel = struct {
         const chunk_size: usize = 1024;
         var pos: usize = 0;
         if (last_only and ids.len > chunk_size) {
-            while (pos + chunk_size < ids.len) : (pos += chunk_size) {
-                var dummy = try self.forwardChunk(ids[pos .. pos + chunk_size], true, null, false);
-                dummy.deinit();
-                try self.evalStates();
+            if (self.ane != null) {
+                while (ids.len - pos > chunk_size) {
+                    const rem = ids.len - pos;
+                    if (rem - 1 >= 2 * qwen4_ane_mod.min_rows) {
+                        const take = @min(rem - 1, 2 * qwen4_ane_mod.max_rows);
+                        try self.forwardAneTwoStepChunk(ids[pos .. pos + take]);
+                        pos += take;
+                    } else {
+                        var dummy = try self.forwardChunk(ids[pos .. pos + chunk_size], true, null, false);
+                        dummy.deinit();
+                        try self.evalStates();
+                        pos += chunk_size;
+                    }
+                }
+            } else {
+                while (pos + chunk_size < ids.len) : (pos += chunk_size) {
+                    var dummy = try self.forwardChunk(ids[pos .. pos + chunk_size], true, null, false);
+                    dummy.deinit();
+                    try self.evalStates();
+                }
             }
         }
         const tail = ids[pos..];
@@ -2316,10 +2776,26 @@ pub const Qwen4ServingModel = struct {
         const chunk_size: usize = 1024;
         if (last_only and hook == null and ids.len > chunk_size) {
             var pos: usize = 0;
-            while (pos + chunk_size < ids.len) : (pos += chunk_size) {
-                var dummy = try self.forwardChunk(ids[pos .. pos + chunk_size], true, null, false);
-                dummy.deinit();
-                try self.evalStates();
+            if (self.ane != null) {
+                while (ids.len - pos > chunk_size) {
+                    const rem = ids.len - pos;
+                    if (rem - 1 >= 2 * qwen4_ane_mod.min_rows) {
+                        const take = @min(rem - 1, 2 * qwen4_ane_mod.max_rows);
+                        try self.forwardAneTwoStepChunk(ids[pos .. pos + take]);
+                        pos += take;
+                    } else {
+                        var dummy = try self.forwardChunk(ids[pos .. pos + chunk_size], true, null, false);
+                        dummy.deinit();
+                        try self.evalStates();
+                        pos += chunk_size;
+                    }
+                }
+            } else {
+                while (pos + chunk_size < ids.len) : (pos += chunk_size) {
+                    var dummy = try self.forwardChunk(ids[pos .. pos + chunk_size], true, null, false);
+                    dummy.deinit();
+                    try self.evalStates();
+                }
             }
             return self.forwardChunk(ids[pos..], true, null, true);
         }
@@ -2567,10 +3043,25 @@ pub const Qwen4ServingModel = struct {
             if (ple_pf.?.thread == null) ple_pf.?.run();
         }
 
+        const prof = (std.c.getenv("DMLX_QWEN4_PROF") != null and s >= 256);
+        var prof_ple_ns: u64 = 0;
+        var prof_gdn_ns: u64 = 0;
+        var prof_full_ns: u64 = 0;
+        var prof_moe_ns: u64 = 0;
+        var prof_hc_ns: u64 = 0;
+        const profNow = struct {
+            fn f() u64 {
+                var ts: std.c.timespec = undefined;
+                _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+                return @intCast(@as(i128, ts.sec) * 1_000_000_000 + ts.nsec);
+            }
+        }.f;
+
         var tag_buf: [32]u8 = undefined;
         for (self.layers, 0..) |*layer, li| {
             // 1. Optional PLE (layer 1)
             if (layer.ple) |*ple| {
+                const tp0 = if (prof) blk: { try h.eval(); break :blk profNow(); } else 0;
                 if (pre_normed) |*pn| {
                     pn.deinit();
                     pre_normed = null;
@@ -2597,9 +3088,11 @@ pub const Qwen4ServingModel = struct {
                 );
                 h.deinit();
                 h = h_ple;
+                if (prof) { try h.eval(); prof_ple_ns += profNow() - tp0; }
             }
 
             // 2. Attention / GDN hyper-connection -> mixer -> fused combine + mlp rmsnorm
+            const th0 = if (prof) profNow() else 0;
             var attn_mix = if (pre_normed) |*pn| blk: {
                 const m = try layer.attn_hc.forwardFromNormed(self.ctx, pn.*);
                 pn.deinit();
@@ -2609,13 +3102,24 @@ pub const Qwen4ServingModel = struct {
             defer attn_mix.deinit();
             // DFlash2 tap: layer `li`'s attn_hc mixed output is the tap for target `li - 1`
             if (tap) |t| try t.maybeCapture(self.ctx, li, attn_mix.mixed);
+            if (prof) { try attn_mix.mixed.eval(); prof_hc_ns += profNow() - th0; }
 
+            const tm0 = if (prof) profNow() else 0;
             var attn_out = switch (layer.mixer) {
                 .linear => |*lin| try lin.forward(self.allocator, self.ctx, attn_mix.mixed, &self.states[li].gdn, if (replay_cache) |rc| &rc[li] else null),
                 .full => |*fa| try fa.forward(self.allocator, self.ctx, attn_mix.mixed, &self.states[li].full, self.rope_delta, mrope, block_mrope),
             };
             defer attn_out.deinit();
+            if (prof) {
+                try attn_out.eval();
+                const dt = profNow() - tm0;
+                switch (layer.mixer) {
+                    .linear => prof_gdn_ns += dt,
+                    .full => prof_full_ns += dt,
+                }
+            }
 
+            const th1 = if (prof) profNow() else 0;
             const attn_pair = try layer.attn_hc.combineAndNorm(self.ctx, h, attn_out, attn_mix.inject.?, layer.mlp_hc.hc_norm);
             h.deinit();
             h = attn_pair[0];
@@ -2625,10 +3129,14 @@ pub const Qwen4ServingModel = struct {
             var mlp_mix = try layer.mlp_hc.forwardFromNormed(self.ctx, mlp_normed);
             mlp_normed.deinit();
             defer mlp_mix.deinit();
+            if (prof) { try mlp_mix.mixed.eval(); prof_hc_ns += profNow() - th1; }
 
+            const tmoe0 = if (prof) profNow() else 0;
             var moe_out = try layer.moe.forward(self.ctx, mlp_mix.mixed);
             defer moe_out.deinit();
+            if (prof) { try moe_out.eval(); prof_moe_ns += profNow() - tmoe0; }
 
+            const th2 = if (prof) profNow() else 0;
             const next_w: ?Array = if (li + 1 < self.layers.len)
                 (if (self.layers[li + 1].ple == null) self.layers[li + 1].attn_hc.hc_norm else null)
             else if (compute_logits)
@@ -2646,6 +3154,7 @@ pub const Qwen4ServingModel = struct {
                 h.deinit();
                 h = h_after_mlp;
             }
+            if (prof) { try h.eval(); prof_hc_ns += profNow() - th2; }
 
             if (hook) |hk| {
                 const tag = try std.fmt.bufPrint(&tag_buf, "layer_{d}", .{li});
@@ -2661,6 +3170,22 @@ pub const Qwen4ServingModel = struct {
                 if (pre_normed) |pn| try c.check(c.c.mlx_vector_array_append_value(vec, pn.inner));
                 _ = c.c.mlx_async_eval(vec);
             }
+        }
+
+        if (prof) {
+            const toMs = struct { fn f(ns: u64) f64 { return @as(f64, @floatFromInt(ns)) / 1e6; } }.f;
+            const tot = toMs(prof_ple_ns + prof_gdn_ns + prof_full_ns + prof_moe_ns + prof_hc_ns);
+            std.debug.print(
+                "[qwen4-prof S={d}] total={d:.1}ms | GDN(30)={d:.1}ms ({d:.1}%) | Full(10)={d:.1}ms ({d:.1}%) | MoE(40)={d:.1}ms ({d:.1}%) | HC={d:.1}ms ({d:.1}%) | PLE={d:.1}ms ({d:.1}%)\n",
+                .{
+                    s, tot,
+                    toMs(prof_gdn_ns), 100.0 * toMs(prof_gdn_ns) / tot,
+                    toMs(prof_full_ns), 100.0 * toMs(prof_full_ns) / tot,
+                    toMs(prof_moe_ns), 100.0 * toMs(prof_moe_ns) / tot,
+                    toMs(prof_hc_ns), 100.0 * toMs(prof_hc_ns) / tot,
+                    toMs(prof_ple_ns), 100.0 * toMs(prof_ple_ns) / tot,
+                },
+            );
         }
 
         if (!compute_logits) {
