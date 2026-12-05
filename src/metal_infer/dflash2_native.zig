@@ -31,6 +31,17 @@ pub const DFlash2LayerDesc = extern struct {
     down_proj: q38_nv.Qwen38Q4View,
 };
 
+pub const DSpineBridgeDesc = extern struct {
+    code_size: i32 = 0,
+    rank: i32 = 0,
+    codebook: q38_nv.Qwen38TensorView = .{ .ptr = null, .nbytes = 0 },
+    read_w: [5]q38_nv.Qwen38TensorView = [_]q38_nv.Qwen38TensorView{.{ .ptr = null, .nbytes = 0 }} ** 5,
+    write_w: [5]q38_nv.Qwen38TensorView = [_]q38_nv.Qwen38TensorView{.{ .ptr = null, .nbytes = 0 }} ** 5,
+    packed_w: q38_nv.Qwen38TensorView = .{ .ptr = null, .nbytes = 0 },
+    pg_pv_w: q38_nv.Qwen38TensorView = .{ .ptr = null, .nbytes = 0 },
+    gate_bias_f32: q38_nv.Qwen38TensorView = .{ .ptr = null, .nbytes = 0 },
+};
+
 pub const DFlash2ModelDesc = extern struct {
     num_layers: i32,
     hidden_size: i32,
@@ -50,6 +61,7 @@ pub const DFlash2ModelDesc = extern struct {
     rms_norm_eps: f32,
     final_logit_softcap: f32,
     softcap_after: i32,
+    is_dspine: i32 = 0,
 
     embed_bf16: q38_nv.Qwen38TensorView,
     fc: q38_nv.Qwen38Q4View,
@@ -59,6 +71,7 @@ pub const DFlash2ModelDesc = extern struct {
     selector_hp: q38_nv.Qwen38Q4View,
     layers: [*]const DFlash2LayerDesc,
     shared_verify_eng: ?*q38_nv.Qwen38NativeEngine,
+    dspine_bridge: DSpineBridgeDesc = .{},
 };
 
 pub const DFlash2RingLayerView = extern struct {
@@ -98,6 +111,24 @@ pub extern "c" fn dflash2_native_draft_front(
     vocab_split: i32,
     rings: [*]const DFlash2RingLayerView,
     out: *DFlash2DraftFrontOut,
+) c_int;
+
+pub const DSpineDraftFrontOut = extern struct {
+    cand_ids: [7 * 16]i32,
+    unary: [7 * 16]f32,
+    table: [6 * 6 * 16]f32,
+    gpu_ms: f64,
+};
+
+pub extern "c" fn dflash2_native_dspine_draft_front(
+    eng: *DFlash2NativeEngine,
+    block_ids: [*]const u32,
+    q_off: i32,
+    ctx_len: i32,
+    capacity: i32,
+    vocab_split: i32,
+    rings: [*]const DFlash2RingLayerView,
+    out: *DSpineDraftFrontOut,
 ) c_int;
 
 pub fn q4ViewFromMtpLinear(w: Array, scales_opt: ?Array, biases_opt: ?Array) !q38_nv.Qwen38Q4View {

@@ -697,10 +697,11 @@ kernel void df2_ring_sdpa_partial(
             float sv[4];
             float rmax = -INFINITY;
             const int spb = q_local * (2 * 8 * SS) + r * SS;
+            const uint is_causal = params[5];
             #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 int col = cp + e;
-                bool ok = (col < 8);
+                bool ok = (col < 8) && (is_causal == 0u || col <= r);
                 float val = ok ? (Sp[spb + col] + Sp[spb + 8 * SS + col]) : 0.0f;
                 sv[e] = ok ? (val * scale) : -INFINITY;
                 rmax = max(rmax, sv[e]);
@@ -1033,6 +1034,353 @@ kernel void df2_topk_merge(
             out_ids[p * uint(K) + uint(K - 1 - r)] = out_id;
             out_vals[p * uint(K) + uint(K - 1 - r)] = out_v;
         }
+    }
+}
+
+// ============================================================
+// 8. DSpine Native Single-CB Bridge + Exact-Sender Table Kernels
+// ============================================================
+
+kernel void dspine_add_residual(
+    device bfloat16_t* dst          [[buffer(0)]],
+    const device bfloat16_t* addend [[buffer(1)]],
+    constant uint* params           [[buffer(2)]], // [H]
+    uint2 gid                       [[thread_position_in_grid]]
+) {
+    const uint H = params[0];
+    if (gid.x >= H) return;
+    const ulong idx = ulong(gid.y) * ulong(H) + ulong(gid.x);
+    dst[idx] = bfloat16_t(float(dst[idx]) + float(addend[idx]));
+}
+
+// Coalesced multi-row BF16 GEMM: Y[M, N] = X[M, K] @ W[N, K]^T
+// Grid: (ceil(N/4), ceil(M/8), 1), TG: (128, 1, 1) (4 simdgroups x 32 lanes)
+kernel void dspine_bf16_gemm(
+    const device bfloat16_t* X [[buffer(0)]],
+    const device bfloat16_t* W [[buffer(1)]],
+    device bfloat16_t* Y       [[buffer(2)]],
+    constant uint* params      [[buffer(3)]], // [M, K, N]
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint2 tgid                 [[threadgroup_position_in_grid]]
+) {
+    const uint M = params[0];
+    const uint K = params[1];
+    const uint N = params[2];
+    const uint sg = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint n = tgid.x * 4u + sg;
+    const uint m0 = tgid.y * 8u;
+    if (n >= N || m0 >= M) return;
+    const uint m_cnt = min(8u, M - m0);
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const device bfloat16_t* w_row = W + ulong(n) * ulong(K);
+    const device bfloat16_t* x_base = X + ulong(m0) * ulong(K);
+
+    for (uint k = lane * 4u; k < K; k += 128u) {
+        const float w0 = float(w_row[k]);
+        const float w1 = float(w_row[k + 1u]);
+        const float w2 = float(w_row[k + 2u]);
+        const float w3 = float(w_row[k + 3u]);
+        if (m_cnt == 8u) {
+            #pragma unroll
+            for (uint r = 0; r < 8u; ++r) {
+                const device bfloat16_t* xr = x_base + ulong(r) * ulong(K) + k;
+                acc[r] = fma(float(xr[0]), w0, acc[r]);
+                acc[r] = fma(float(xr[1]), w1, acc[r]);
+                acc[r] = fma(float(xr[2]), w2, acc[r]);
+                acc[r] = fma(float(xr[3]), w3, acc[r]);
+            }
+        } else {
+            for (uint r = 0; r < m_cnt; ++r) {
+                const device bfloat16_t* xr = x_base + ulong(r) * ulong(K) + k;
+                acc[r] = fma(float(xr[0]), w0, acc[r]);
+                acc[r] = fma(float(xr[1]), w1, acc[r]);
+                acc[r] = fma(float(xr[2]), w2, acc[r]);
+                acc[r] = fma(float(xr[3]), w3, acc[r]);
+            }
+        }
+    }
+    for (uint r = 0; r < m_cnt; ++r) {
+        float s = simd_sum(acc[r]);
+        if (lane == 0u) Y[ulong(m0 + r) * ulong(N) + ulong(n)] = bfloat16_t(s);
+    }
+}
+
+kernel void dspine_prep_read(
+    const device bfloat16_t* h_in   [[buffer(0)]],
+    const device bfloat16_t* res_in [[buffer(1)]],
+    device bfloat16_t* raw_out      [[buffer(2)]],
+    device bfloat16_t* norm_out     [[buffer(3)]],
+    device float* rms_out           [[buffer(4)]],
+    constant uint* params           [[buffer(5)]], // [H]
+    uint tid                        [[thread_index_in_threadgroup]],
+    uint tgid                       [[threadgroup_position_in_grid]]
+) {
+    const uint H = params[0];
+    const ulong base = ulong(tgid) * ulong(H);
+    float ss = 0.0f;
+    for (uint i = tid; i < H; i += 256u) {
+        bfloat16_t rv = bfloat16_t(float(h_in[base + i]) + float(res_in[base + i]));
+        raw_out[base + i] = rv;
+        float fv = float(rv);
+        ss += fv * fv;
+    }
+    ss = simd_sum(ss);
+    threadgroup float sh[8];
+    if ((tid & 31u) == 0u) sh[tid >> 5] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float s2 = (tid < 8u) ? sh[tid] : 0.0f;
+        s2 = simd_sum(s2);
+        if (tid == 0u) sh[0] = sqrt(max(s2 / float(H), 1.17549435e-38f));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float r = sh[0];
+    if (tid == 0u) rms_out[tgid] = r;
+    const float inv = 1.0f / (r + 1e-6f);
+    for (uint i = tid; i < H; i += 256u) {
+        norm_out[base + i] = bfloat16_t(float(raw_out[base + i]) * inv);
+    }
+}
+
+kernel void dspine_norm_codes(
+    const device bfloat16_t* proj_in  [[buffer(0)]],
+    const device bfloat16_t* codebook [[buffer(1)]],
+    device bfloat16_t* codes_out      [[buffer(2)]],
+    constant uint* params             [[buffer(3)]], // [C, anchor_id]
+    uint tid                          [[thread_index_in_threadgroup]],
+    uint tgid                         [[threadgroup_position_in_grid]]
+) {
+    const uint C = params[0];
+    const uint anchor_id = params[1];
+    const ulong base = ulong(tgid) * ulong(C);
+    if (tgid == 0u) {
+        const float sc = sqrt(float(C));
+        const ulong cb_base = ulong(anchor_id) * ulong(C);
+        for (uint i = tid; i < C; i += 256u) {
+            codes_out[i] = bfloat16_t(float(codebook[cb_base + i]) * sc);
+        }
+        return;
+    }
+    float ss = 0.0f;
+    for (uint i = tid; i < C; i += 256u) {
+        float fv = float(proj_in[base + i]);
+        ss += fv * fv;
+    }
+    ss = simd_sum(ss);
+    threadgroup float sh[8];
+    if ((tid & 31u) == 0u) sh[tid >> 5] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float s2 = (tid < 8u) ? sh[tid] : 0.0f;
+        s2 = simd_sum(s2);
+        if (tid == 0u) sh[0] = sqrt(float(C)) / (sqrt(s2) + 1e-6f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float sc = sh[0];
+    for (uint i = tid; i < C; i += 256u) {
+        codes_out[base + i] = bfloat16_t(float(proj_in[base + i]) * sc);
+    }
+}
+
+kernel void dspine_feat_msg(
+    const device bfloat16_t* packed_in [[buffer(0)]],
+    const device float* bias_in        [[buffer(1)]],
+    device bfloat16_t* msg_out         [[buffer(2)]],
+    constant uint* params              [[buffer(3)]], // [R]
+    uint2 gid                          [[thread_position_in_grid]]
+) {
+    const uint R = params[0];
+    if (gid.x >= R) return;
+    const uint R3 = 3u * R;
+    const uint j = gid.y;
+    const float q = float(packed_in[(j + 1u) * R3 + gid.x]);
+    const float pg = float(packed_in[j * R3 + R + gid.x]);
+    const float pv = float(packed_in[j * R3 + 2u * R + gid.x]);
+    const float g = 1.0f / (1.0f + exp(-(q + pg + bias_in[gid.x])));
+    msg_out[j * R + gid.x] = bfloat16_t(g * pv);
+}
+
+kernel void dspine_feat_finish(
+    const device bfloat16_t* raw_in   [[buffer(0)]],
+    const device bfloat16_t* delta_in [[buffer(1)]],
+    const device float* rms_in        [[buffer(2)]],
+    const device float* norm_w        [[buffer(3)]],
+    device bfloat16_t* out_h          [[buffer(4)]],
+    device bfloat16_t* out_normed     [[buffer(5)]],
+    constant uint* params             [[buffer(6)]], // [H, eps_bits]
+    uint tid                          [[thread_index_in_threadgroup]],
+    uint tgid                         [[threadgroup_position_in_grid]]
+) {
+    const uint H = params[0];
+    const float eps = as_type<float>(params[1]);
+    const ulong base = ulong(tgid) * ulong(H);
+    const float r = rms_in[tgid];
+    float ss = 0.0f;
+    for (uint i = tid; i < H; i += 256u) {
+        float v = float(raw_in[base + i]);
+        if (tgid > 0u) {
+            v = float(bfloat16_t(v + r * float(delta_in[ulong(tgid - 1u) * ulong(H) + i])));
+        }
+        out_h[base + i] = bfloat16_t(v);
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    threadgroup float sh[8];
+    if ((tid & 31u) == 0u) sh[tid >> 5] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float s2 = (tid < 8u) ? sh[tid] : 0.0f;
+        s2 = simd_sum(s2);
+        if (tid == 0u) sh[0] = rsqrt(s2 / float(H) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = sh[0];
+    for (uint i = tid; i < H; i += 256u) {
+        out_normed[base + i] = bfloat16_t(float(out_h[base + i]) * inv * norm_w[i]);
+    }
+}
+
+kernel void dspine_gather_codes(
+    const device int* cand_ids        [[buffer(0)]],
+    const device bfloat16_t* codebook [[buffer(1)]],
+    device bfloat16_t* e_out          [[buffer(2)]],
+    constant uint* params             [[buffer(3)]], // [C, K, S]
+    uint2 gid                         [[thread_position_in_grid]]
+) {
+    const uint C = params[0];
+    const uint K = params[1];
+    const uint S = params[2];
+    if (gid.x >= C) return;
+    const uint p = gid.y / S;
+    const uint s = gid.y % S;
+    const uint tok = uint(cand_ids[p * K + (K - S + s)]);
+    const float sc = sqrt(float(C));
+    e_out[ulong(gid.y) * ulong(C) + gid.x] = bfloat16_t(float(codebook[ulong(tok) * ulong(C) + gid.x]) * sc);
+}
+
+kernel void dspine_table_gate(
+    const device bfloat16_t* packed_last [[buffer(0)]],
+    const device bfloat16_t* tsv_in      [[buffer(1)]],
+    const device float* bias_in          [[buffer(2)]],
+    device bfloat16_t* msg_out           [[buffer(3)]],
+    constant uint* params                [[buffer(4)]], // [R, S]
+    uint2 gid                            [[thread_position_in_grid]]
+) {
+    const uint R = params[0];
+    const uint S = params[1];
+    if (gid.x >= R) return;
+    const uint p = gid.y / S;
+    const uint row = p + 2u;
+    const float q = float(packed_last[row * (3u * R) + gid.x]);
+    const float pg = float(tsv_in[gid.y * (2u * R) + gid.x]);
+    const float pv = float(tsv_in[gid.y * (2u * R) + R + gid.x]);
+    const float g = 1.0f / (1.0f + exp(-(q + pg + bias_in[gid.x])));
+    msg_out[gid.y * R + gid.x] = bfloat16_t(g * pv);
+}
+
+kernel void dspine_table_norm(
+    const device bfloat16_t* raw_in   [[buffer(0)]],
+    const device float* rms_in        [[buffer(1)]],
+    const device bfloat16_t* delta_in [[buffer(2)]],
+    const device float* final_norm_w  [[buffer(3)]],
+    device bfloat16_t* xn_out         [[buffer(4)]],
+    constant uint* params             [[buffer(5)]], // [H, S, eps_bits]
+    uint tid                          [[thread_index_in_threadgroup]],
+    uint tgid                         [[threadgroup_position_in_grid]]
+) {
+    const uint H = params[0];
+    const uint S = params[1];
+    const float eps = as_type<float>(params[2]);
+    const uint p = tgid / S;
+    const uint row = p + 2u;
+    const float r = rms_in[row];
+    const ulong raw_base = ulong(row) * ulong(H);
+    const ulong out_base = ulong(tgid) * ulong(H);
+    float ss = 0.0f;
+    for (uint i = tid; i < H; i += 256u) {
+        float v = float(bfloat16_t(float(raw_in[raw_base + i]) + r * float(delta_in[out_base + i])));
+        xn_out[out_base + i] = bfloat16_t(v);
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    threadgroup float sh[8];
+    if ((tid & 31u) == 0u) sh[tid >> 5] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float s2 = (tid < 8u) ? sh[tid] : 0.0f;
+        s2 = simd_sum(s2);
+        if (tid == 0u) sh[0] = rsqrt(s2 / float(H) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = sh[0];
+    for (uint i = tid; i < H; i += 256u) {
+        xn_out[out_base + i] = bfloat16_t(float(xn_out[out_base + i]) * inv * final_norm_w[i]);
+    }
+}
+
+// Coalesced S=6 exact-sender Q4 lm_head scorer:
+// Loads each lm_head[tok] row ONCE and scores all S=6 senders simultaneously!
+// Grid: (K=16, Pm1=6, 1), TG: (128, 1, 1)
+kernel void dspine_table_score_q4(
+    const device bfloat16_t* xn_in     [[buffer(0)]], // [Pm1*S, H]
+    const device int* cand_ids         [[buffer(1)]], // [P, K]
+    const device uint32_t* lm_w        [[buffer(2)]], // [V, H/8]
+    const device bfloat16_t* lm_scales [[buffer(3)]], // [V, H/64]
+    const device bfloat16_t* lm_biases [[buffer(4)]], // [V, H/64]
+    device float* table_out            [[buffer(5)]], // [Pm1*S, K]
+    constant uint* params              [[buffer(6)]], // [H, K, S]
+    uint tid                           [[thread_index_in_threadgroup]],
+    uint2 tgid                         [[threadgroup_position_in_grid]]
+) {
+    const uint H = params[0];
+    const uint K = params[1];
+    const uint S = params[2]; // <= 6
+    const uint k_idx = tgid.x;
+    const uint p = tgid.y;
+    const uint tok = uint(cand_ids[(p + 1u) * K + k_idx]);
+
+    const ulong w_base = ulong(tok) * ulong(H >> 3);
+    const ulong sb_base = ulong(tok) * ulong(H >> 6);
+    const device bfloat16_t* x_p = xn_in + ulong(p * S) * ulong(H);
+
+    float acc[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const uint words = H >> 3; // 640
+    for (uint wi = tid; wi < words; wi += 128u) {
+        const uint g = wi >> 3;
+        const float sc = float(lm_scales[sb_base + g]);
+        const float bi = float(lm_biases[sb_base + g]);
+        const uint32_t pack = lm_w[w_base + wi];
+        const uint h0 = wi << 3;
+        float wv[8];
+        #pragma unroll
+        for (uint b = 0; b < 8u; ++b) {
+            wv[b] = float((pack >> (b * 4u)) & 0xFu) * sc + bi;
+        }
+        #pragma unroll
+        for (uint s = 0; s < 6u; ++s) {
+            if (s < S) {
+                const device bfloat16_t* xs = x_p + ulong(s) * ulong(H) + h0;
+                #pragma unroll
+                for (uint b = 0; b < 8u; ++b) {
+                    acc[s] = fma(float(xs[b]), wv[b], acc[s]);
+                }
+            }
+        }
+    }
+    threadgroup float sh[4][6];
+    const uint sg = tid >> 5;
+    const uint lane = tid & 31u;
+    #pragma unroll
+    for (uint s = 0; s < 6u; ++s) {
+        float v = simd_sum(acc[s]);
+        if (lane == 0u) sh[sg][s] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < S) {
+        float tot = sh[0][tid] + sh[1][tid] + sh[2][tid] + sh[3][tid];
+        table_out[ulong(p * S + tid) * ulong(K) + ulong(k_idx)] = tot;
     }
 }
 

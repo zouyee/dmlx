@@ -1278,6 +1278,9 @@ pub const Qwen38VTableAdapter = struct {
     dspine_block_idx: usize = 0,
     dspine_served_block: usize = 16,
     dspine_use_subset: bool = true,
+    dspine_vocab_tier: u8 = 0, // 0=98304 fast, 1=148288 std, 2=full vocab
+    dspine_native: ?*df2_nv.DFlash2NativeEngine = null,
+    dspine_native_keep: std.ArrayList(Array) = .empty,
     df2_native: ?*df2_nv.DFlash2NativeEngine = null,
     df2_native_keep: std.ArrayList(Array) = .empty,
     df2_ring_ready: bool = false,
@@ -1607,16 +1610,152 @@ pub const Qwen38VTableAdapter = struct {
         self.mtp_ops.verifyTreeSample = &mtpVerifyTreeSample;
         self.mtp_ops.verifyTreeHidden = &mtpVerifyTreeHidden;
         self.model.setNativeTapLayers(m.cfg.target_layer_ids);
-        self.buildDf2SubsetLmHead() catch |err| {
-            std.log.warn("Qwen3.8 DSpine: subset lm_head build failed ({}); using full vocab", .{err});
-        };
-        std.log.info("Qwen3.8 DSpine: ready (block_size={d}, served_block={d}, quant_bits={d}, taps={any})", .{
+        if (std.c.getenv("DMLX_NO_DSPINE_NATIVE") == null) {
+            self.initDSpineNative() catch |err| {
+                std.log.warn("Qwen3.8 DSpine: native Metal drafter init failed ({}); using MLX path", .{err});
+            };
+        }
+        if (self.dspine_native == null) {
+            self.buildDf2SubsetLmHead() catch |err| {
+                std.log.warn("Qwen3.8 DSpine: subset lm_head build failed ({}); using full vocab", .{err});
+            };
+        }
+        std.log.info("Qwen3.8 DSpine: ready (block_size={d}, served_block={d}, quant_bits={d}, native={}, taps={any})", .{
             m.cfg.block_size,
             served_block,
             quant_bits,
+            self.dspine_native != null,
             m.cfg.target_layer_ids,
         });
         return true;
+    }
+
+    fn initDSpineNative(self: *Qwen38VTableAdapter) !void {
+        const m = self.dspine orelse return;
+        const lm = self.model.lm_head orelse return;
+        const emb = self.model.embed_table_bf16 orelse return;
+        const ctx = self.model.ctx;
+        const cfg = &m.cfg;
+        if (cfg.num_hidden_layers != 5 or cfg.hidden_size != 5120 or cfg.intermediate_size != 17408 or
+            cfg.num_attention_heads != 32 or cfg.num_key_value_heads != 8 or cfg.head_dim != 128 or
+            self.dspine_served_block != 8)
+        {
+            return error.UnsupportedShape;
+        }
+        try emb.eval();
+
+        var ldescs: [5]df2_nv.DFlash2LayerDesc = undefined;
+        const empty_t: q38_nv.Qwen38TensorView = .{ .ptr = null, .nbytes = 0 };
+        const empty_q4: q38_nv.Qwen38Q4View = .{
+            .w = empty_t,
+            .scales = empty_t,
+            .biases = empty_t,
+            .k = 0,
+            .n = 0,
+        };
+        const empty_conv: df2_nv.DFlash2ConvDesc = .{
+            .base_kernel_bf16 = empty_t,
+            .kernel_proj = empty_q4,
+        };
+        for (m.layers, 0..) |*l, i| {
+            ldescs[i] = .{
+                .input_ln_f32 = try q38_nv.ensureF32View(ctx, self.allocator, &self.dspine_native_keep, l.input_layernorm_f32),
+                .post_attn_ln_f32 = try q38_nv.ensureF32View(ctx, self.allocator, &self.dspine_native_keep, l.post_attention_layernorm_f32),
+                .q_proj = try df2_nv.q4ViewFromMtpLinear(l.q_proj.w, l.q_proj.scales, l.q_proj.biases),
+                .k_proj = try df2_nv.q4ViewFromMtpLinear(l.k_proj.w, l.k_proj.scales, l.k_proj.biases),
+                .v_proj = try df2_nv.q4ViewFromMtpLinear(l.v_proj.w, l.v_proj.scales, l.v_proj.biases),
+                .o_proj = try df2_nv.q4ViewFromMtpLinear(l.o_proj.w, l.o_proj.scales, l.o_proj.biases),
+                .q_norm_f32 = try q38_nv.ensureF32View(ctx, self.allocator, &self.dspine_native_keep, l.q_norm),
+                .k_norm_f32 = try q38_nv.ensureF32View(ctx, self.allocator, &self.dspine_native_keep, l.k_norm),
+                .attn_conv = empty_conv,
+                .mlp_conv = empty_conv,
+                .gate_proj = try df2_nv.q4ViewFromMtpLinear(l.gate_proj.w, l.gate_proj.scales, l.gate_proj.biases),
+                .up_proj = try df2_nv.q4ViewFromMtpLinear(l.up_proj.w, l.up_proj.scales, l.up_proj.biases),
+                .down_proj = try df2_nv.q4ViewFromMtpLinear(l.down_proj.w, l.down_proj.scales, l.down_proj.biases),
+            };
+        }
+
+        const br = &m.bridge;
+        var bdesc: df2_nv.DSpineBridgeDesc = .{
+            .code_size = br.code_size,
+            .rank = br.rank,
+            .codebook = try q38_nv.tensorView(br.codebook),
+            .packed_w = try q38_nv.tensorView(br.packed_w),
+            .pg_pv_w = try q38_nv.tensorView(br.pg_pv_w),
+            .gate_bias_f32 = try q38_nv.tensorView(br.gate_bias_f32),
+        };
+        for (0..5) |l| {
+            bdesc.read_w[l] = try q38_nv.tensorView(br.read_w[l]);
+            bdesc.write_w[l] = try q38_nv.tensorView(br.write_w[l]);
+        }
+
+        const desc: df2_nv.DFlash2ModelDesc = .{
+            .num_layers = @intCast(cfg.num_hidden_layers),
+            .hidden_size = @intCast(cfg.hidden_size),
+            .intermediate_size = @intCast(cfg.intermediate_size),
+            .num_heads = @intCast(cfg.num_attention_heads),
+            .num_kv_heads = @intCast(cfg.num_key_value_heads),
+            .head_dim = @intCast(cfg.head_dim),
+            .vocab_size = @intCast(cfg.vocab_size),
+            .block_size = 8,
+            .conv_kernel_size = 0,
+            .conv_group_size = 0,
+            .selector_rank = 0,
+            .selector_top_k = 16,
+            .vocab_split = df2_vocab_split,
+            .vocab_trail = df2_vocab_trail,
+            .rope_theta = cfg.rope_theta,
+            .rms_norm_eps = cfg.rms_norm_eps,
+            .final_logit_softcap = 0.0,
+            .softcap_after = 0,
+            .is_dspine = 1,
+            .embed_bf16 = try q38_nv.tensorView(emb),
+            .fc = try df2_nv.q4ViewFromMtpLinear(m.fc.w, m.fc.scales, m.fc.biases),
+            .hidden_norm_f32 = try q38_nv.ensureF32View(ctx, self.allocator, &self.dspine_native_keep, m.hidden_norm_f32),
+            .norm_f32 = try q38_nv.ensureF32View(ctx, self.allocator, &self.dspine_native_keep, m.norm_f32),
+            .lm_head = try df2_nv.q4ViewFromMtpLinear(lm.w, lm.scales, lm.biases),
+            .selector_hp = empty_q4,
+            .layers = &ldescs,
+            .shared_verify_eng = if (self.model.native_verify) |nv| nv.eng else null,
+            .dspine_bridge = bdesc,
+        };
+        const eng = df2_nv.dflash2_native_create(&desc) orelse return error.NativeInitFailed;
+        self.dspine_native = eng;
+        std.log.info("Qwen3.8 DSpine: native single-CB Metal drafter initialized (zero-copy causal ring SDPA + fused Table)", .{});
+    }
+
+    fn ensureDSpineRings(self: *Qwen38VTableAdapter, rings_out: *[5]df2_nv.DFlash2RingLayerView) bool {
+        const ring = &self.dspine_ctx.?;
+        for (0..5) |l| {
+            const ka = ring.k_ctx[l] orelse return false;
+            const va = ring.v_ctx[l] orelse return false;
+            const kv = q38_nv.tensorViewMut(ka) catch return false;
+            const vv = q38_nv.tensorViewMut(va) catch return false;
+            rings_out[l] = .{
+                .k_ptr = kv.ptr,
+                .v_ptr = vv.ptr,
+                .nbytes = kv.nbytes,
+            };
+        }
+        return true;
+    }
+
+    fn dspineUpdateVocabTier(self: *Qwen38VTableAdapter, id: u32) void {
+        if (id >= @as(u32, @intCast(df2_vocab_trail))) return;
+        if (id >= @as(u32, @intCast(df2_vocab_split))) {
+            self.dspine_vocab_tier = 2;
+        } else if (id >= @as(u32, @intCast(df2_vocab_split_fast)) and self.dspine_vocab_tier < 1) {
+            self.dspine_vocab_tier = 1;
+        }
+    }
+
+    fn dspineVocabSplit(self: *const Qwen38VTableAdapter) i32 {
+        if (std.c.getenv("DMLX_NO_DF2_VOCAB_SUBSET") != null) return 0;
+        return switch (self.dspine_vocab_tier) {
+            0 => df2_vocab_split_fast,
+            1 => df2_vocab_split,
+            else => 0,
+        };
     }
 
     fn dspinePrefill(self: *Qwen38VTableAdapter, ids: []const u32) anyerror!generation.MtpStepOut {
@@ -1625,15 +1764,9 @@ pub const Qwen38VTableAdapter = struct {
         self.dspine_ctx.?.reset();
         self.dspine_block_len = 0;
         self.dspine_block_idx = 0;
-        self.dspine_use_subset = (self.df2_subset_lm_head != null);
-        if (self.dspine_use_subset) {
-            for (ids) |id| {
-                if (id >= @as(u32, @intCast(df2_vocab_split_fast)) and id < @as(u32, @intCast(df2_vocab_trail))) {
-                    self.dspine_use_subset = false;
-                    break;
-                }
-            }
-        }
+        self.dspine_vocab_tier = 0;
+        for (ids) |id| self.dspineUpdateVocabTier(id);
+        self.dspine_use_subset = (self.df2_subset_lm_head != null and self.dspine_vocab_tier == 0);
 
         // Suppress prefix snapshot restore so all tapped rows are captured cleanly for DSpine
         self.model.suppress_snapshot_restore = true;
@@ -1648,6 +1781,11 @@ pub const Qwen38VTableAdapter = struct {
         if (try tap.finish(ctx)) |rows| {
             defer rows.deinit();
             try self.dspine_ctx.?.observe(rows);
+        }
+        if (self.dspine_native != null) {
+            try self.dspine_ctx.?.ensureCap(@intCast(m.cfg.sliding_window));
+            try self.dspine_ctx.?.evalSlabs();
+            _ = c.c.mlx_clear_cache();
         }
 
         const vocab: i32 = res.logits.shape()[2];
@@ -2757,15 +2895,61 @@ pub const Qwen38VTableAdapter = struct {
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
         if (self.dspine) |m| {
             const ctx = self.model.ctx;
-            const anchor_pos: i64 = self.dspine_ctx.?.fed;
-            if (anchor >= @as(u32, @intCast(df2_vocab_split_fast)) and anchor < @as(u32, @intCast(df2_vocab_trail))) {
-                self.dspine_use_subset = false;
+            const dctx = &self.dspine_ctx.?;
+            const anchor_pos: i64 = dctx.fed;
+            self.dspineUpdateVocabTier(anchor);
+            if (self.dspine_vocab_tier > 0) self.dspine_use_subset = false;
+
+            if (self.dspine_native) |eng| {
+                if (dctx.len <= dctx.cap and dctx.cap > 0) {
+                    var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
+                    if (self.ensureDSpineRings(&rings)) {
+                        var block_ids: [8]u32 = .{m.cfg.mask_token_id} ** 8;
+                        block_ids[0] = anchor;
+                        var nout: df2_nv.DSpineDraftFrontOut = undefined;
+                        const rc = df2_nv.dflash2_native_dspine_draft_front(
+                            eng,
+                            &block_ids,
+                            @intCast(anchor_pos),
+                            dctx.len,
+                            dctx.cap,
+                            self.dspineVocabSplit(),
+                            &rings,
+                            &nout,
+                        );
+                        if (rc == 0) {
+                            var tree = try qwen38_dspine.selectTreeFromTableHost(
+                                self.allocator,
+                                7,
+                                16,
+                                6,
+                                &nout.cand_ids,
+                                &nout.unary,
+                                &nout.table,
+                                anchor_pos,
+                                max_nodes,
+                                children,
+                                temperature,
+                                seed,
+                            );
+                            tree.allocator.free(tree.depth);
+                            return .{
+                                .tokens = tree.tokens,
+                                .parents = tree.parents,
+                                .positions = tree.positions,
+                                .anchor_pos = anchor_pos,
+                                .allocator = tree.allocator,
+                            };
+                        }
+                    }
+                }
             }
+
             var blk_out = try qwen38_dspine.forwardBlock(
                 self.allocator,
                 ctx,
                 m,
-                &self.dspine_ctx.?,
+                dctx,
                 self.model.embed_table_bf16.?,
                 anchor,
                 self.dspine_served_block,
@@ -3000,18 +3184,53 @@ pub const Qwen38VTableAdapter = struct {
         }
         if (self.dspine != null and accepted_path.len > 0) {
             if (v.tap_hidden) |th| {
-                var path_buf: [16]i32 = undefined;
-                const plen = @min(accepted_path.len, path_buf.len);
-                for (accepted_path[0..plen], 0..) |r, j| path_buf[j] = @intCast(r);
-                if (Array.fromData(self.allocator, i32, path_buf[0..plen], &[_]i32{@intCast(plen)})) |idx_arr| {
-                    defer idx_arr.deinit();
-                    if (shape_mod.takeAxis(self.model.ctx, th, idx_arr, 1)) |gathered| {
-                        defer gathered.deinit();
-                        self.dspine_ctx.?.observe(gathered) catch |err| {
-                            std.log.warn("Qwen3.8 DSpine: tree commit observe failed ({})", .{err});
-                        };
+                var observed_native = false;
+                if (self.dspine_native) |eng| {
+                    if (accepted_path.len <= 8) {
+                        var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
+                        if (self.ensureDSpineRings(&rings)) {
+                            if (th.eval()) {
+                                if (c.c.mlx_array_data_uint8(th.inner)) |tap_ptr| {
+                                    var path_i32: [8]i32 = undefined;
+                                    for (accepted_path, 0..) |r, j| path_i32[j] = @intCast(r);
+                                    var ring = &self.dspine_ctx.?;
+                                    const ring_slots: i32 = ring.cap - 1;
+                                    const rc = df2_nv.dflash2_native_observe_decode(
+                                        eng,
+                                        @ptrCast(tap_ptr),
+                                        th.shape()[1],
+                                        &path_i32,
+                                        @intCast(accepted_path.len),
+                                        ring.fed,
+                                        ring_slots,
+                                        ring.cap,
+                                        &rings,
+                                    );
+                                    if (rc == 0) {
+                                        const k_i32: i32 = @intCast(accepted_path.len);
+                                        ring.len = @min(ring_slots, ring.len + k_i32);
+                                        ring.fed += k_i32;
+                                        observed_native = true;
+                                    }
+                                }
+                            } else |_| {}
+                        }
+                    }
+                }
+                if (!observed_native) {
+                    var path_buf: [16]i32 = undefined;
+                    const plen = @min(accepted_path.len, path_buf.len);
+                    for (accepted_path[0..plen], 0..) |r, j| path_buf[j] = @intCast(r);
+                    if (Array.fromData(self.allocator, i32, path_buf[0..plen], &[_]i32{@intCast(plen)})) |idx_arr| {
+                        defer idx_arr.deinit();
+                        if (shape_mod.takeAxis(self.model.ctx, th, idx_arr, 1)) |gathered| {
+                            defer gathered.deinit();
+                            self.dspine_ctx.?.observe(gathered) catch |err| {
+                                std.log.warn("Qwen3.8 DSpine: tree commit observe failed ({})", .{err});
+                            };
+                        } else |_| {}
                     } else |_| {}
-                } else |_| {}
+                }
             }
             self.dspine_block_len = 0;
             self.dspine_block_idx = 0;
@@ -3305,6 +3524,12 @@ pub const Qwen38VTableAdapter = struct {
             if (sub.biases) |b| b.deinit();
             self.df2_subset_lm_head = null;
         }
+        if (self.dspine_native) |eng| {
+            df2_nv.dflash2_native_destroy(eng);
+            self.dspine_native = null;
+        }
+        for (self.dspine_native_keep.items) |a| a.deinit();
+        self.dspine_native_keep.deinit(allocator);
         if (self.dspine_ctx) |*cx| cx.deinit();
         if (self.dspine) |m| {
             m.deinit();

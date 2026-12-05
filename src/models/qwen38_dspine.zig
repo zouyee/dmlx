@@ -407,6 +407,10 @@ fn getFinishKernel(alloc: std.mem.Allocator) !mlx_c.c.mlx_fast_metal_kernel {
 
 pub const DSpineCodeBridge = struct {
     codebook: Array, // [V, C] bf16
+    read_w: [5]Array, // [C, H] contiguous bf16 (for native Metal)
+    write_w: [5]Array, // [H, R] contiguous bf16 (for native Metal)
+    packed_w: Array, // [3*R, C] contiguous bf16 (for native Metal)
+    pg_pv_w: Array, // [2*R, C] contiguous bf16 (for native Metal)
     read_weights_t: [5]Array, // [H, C] bf16 pre-transposed per layer (0..3 early, 4 final)
     write_weights_t: [5]Array, // [R, H] bf16 pre-transposed per layer
     packed_weight_t: Array, // [C, 3*R] bf16 pre-transposed [gate; pred_gate; prev]^T
@@ -432,6 +436,9 @@ pub const DSpineCodeBridge = struct {
         const h_i: i32 = @intCast(cfg.hidden_size);
         const r_i: i32 = @intCast(cfg.rank);
 
+        var read_w: [5]Array = undefined;
+        var n_rc: usize = 0;
+        errdefer for (read_w[0..n_rc]) |a| a.deinit();
         var read_weights_t: [5]Array = undefined;
         var n_rw: usize = 0;
         errdefer for (read_weights_t[0..n_rw]) |a| a.deinit();
@@ -441,16 +448,25 @@ pub const DSpineCodeBridge = struct {
             defer sl.deinit();
             var m2 = try ops.reshape(ctx, sl, &[_]i32{ c_i, h_i });
             defer m2.deinit();
+            read_w[l] = try shape_mod.contiguous(ctx, m2);
+            try read_w[l].eval();
+            n_rc += 1;
             read_weights_t[l] = try ops.transpose(ctx, m2);
             try read_weights_t[l].eval();
             n_rw += 1;
         }
+        read_w[4] = try shape_mod.contiguous(ctx, final_read);
+        try read_w[4].eval();
+        n_rc += 1;
         read_weights_t[4] = try ops.transpose(ctx, final_read);
         try read_weights_t[4].eval();
         n_rw += 1;
 
         var feat_write = try ws.tensor("selected_prefix_bridge.feature_write_weights"); // [5, H, R]
         defer feat_write.deinit();
+        var write_w: [5]Array = undefined;
+        var n_wc: usize = 0;
+        errdefer for (write_w[0..n_wc]) |a| a.deinit();
         var write_weights_t: [5]Array = undefined;
         var n_ww: usize = 0;
         errdefer for (write_weights_t[0..n_ww]) |a| a.deinit();
@@ -460,6 +476,9 @@ pub const DSpineCodeBridge = struct {
             defer sl.deinit();
             var m2 = try ops.reshape(ctx, sl, &[_]i32{ h_i, r_i });
             defer m2.deinit();
+            write_w[l] = try shape_mod.contiguous(ctx, m2);
+            try write_w[l].eval();
+            n_wc += 1;
             write_weights_t[l] = try ops.transpose(ctx, m2);
             try write_weights_t[l].eval();
             n_ww += 1;
@@ -472,8 +491,12 @@ pub const DSpineCodeBridge = struct {
         var prev_w = try ws.tensor("selected_prefix_bridge.prev.weight"); // [R, C]
         defer prev_w.deinit();
 
-        var packed_w = try shape_mod.concatenateAxis(ctx, &[_]Array{ gate_w, pg_w, prev_w }, 0); // [3*R, C]
-        defer packed_w.deinit();
+        const packed_w = try shape_mod.concatenateAxis(ctx, &[_]Array{ gate_w, pg_w, prev_w }, 0); // [3*R, C]
+        errdefer packed_w.deinit();
+        try packed_w.eval();
+        const pg_pv_w = try shape_mod.concatenateAxis(ctx, &[_]Array{ pg_w, prev_w }, 0); // [2*R, C]
+        errdefer pg_pv_w.deinit();
+        try pg_pv_w.eval();
         const packed_weight_t = try ops.transpose(ctx, packed_w); // [C, 3*R]
         errdefer packed_weight_t.deinit();
         try packed_weight_t.eval();
@@ -494,6 +517,10 @@ pub const DSpineCodeBridge = struct {
 
         return .{
             .codebook = codebook,
+            .read_w = read_w,
+            .write_w = write_w,
+            .packed_w = packed_w,
+            .pg_pv_w = pg_pv_w,
             .read_weights_t = read_weights_t,
             .write_weights_t = write_weights_t,
             .packed_weight_t = packed_weight_t,
@@ -509,6 +536,10 @@ pub const DSpineCodeBridge = struct {
 
     pub fn deinit(self: *const DSpineCodeBridge) void {
         self.codebook.deinit();
+        for (self.read_w) |a| a.deinit();
+        for (self.write_w) |a| a.deinit();
+        self.packed_w.deinit();
+        self.pg_pv_w.deinit();
         for (self.read_weights_t) |a| a.deinit();
         for (self.write_weights_t) |a| a.deinit();
         self.packed_weight_t.deinit();
@@ -691,7 +722,9 @@ pub const DSpine = struct {
     ctx: EagerContext,
     cfg: DSpineConfig,
     fc: MtpLinear,
+    hidden_norm_f32: Array,
     hidden_norm_bf16: Array,
+    norm_f32: Array,
     norm_bf16: Array,
     layers: []DSpineLayer,
     bridge: DSpineCodeBridge,
@@ -710,11 +743,11 @@ pub const DSpine = struct {
         const fc = try loadLinear(ctx, ws, "fc", quant_bits);
         errdefer deinitLinear(&fc);
         const hn_f32 = try loadNormF32(ctx, ws, "hidden_norm.weight");
-        defer hn_f32.deinit();
+        errdefer hn_f32.deinit();
         const hidden_norm_bf16 = try loadNormBf16(ctx, hn_f32);
         errdefer hidden_norm_bf16.deinit();
         const norm_f32 = try loadNormF32(ctx, ws, "norm.weight");
-        defer norm_f32.deinit();
+        errdefer norm_f32.deinit();
         const norm_bf16 = try loadNormBf16(ctx, norm_f32);
         errdefer norm_bf16.deinit();
 
@@ -780,7 +813,9 @@ pub const DSpine = struct {
             .ctx = ctx,
             .cfg = cfg,
             .fc = fc,
+            .hidden_norm_f32 = hn_f32,
             .hidden_norm_bf16 = hidden_norm_bf16,
+            .norm_f32 = norm_f32,
             .norm_bf16 = norm_bf16,
             .layers = layers,
             .bridge = bridge,
@@ -789,7 +824,9 @@ pub const DSpine = struct {
 
     pub fn deinit(self: *DSpine) void {
         deinitLinear(&self.fc);
+        self.hidden_norm_f32.deinit();
         self.hidden_norm_bf16.deinit();
+        self.norm_f32.deinit();
         self.norm_bf16.deinit();
         for (self.layers) |*l| l.deinit();
         self.allocator.free(self.layers);
@@ -828,7 +865,7 @@ pub const DSpineContext = struct {
         self.fed = 0;
     }
 
-    fn ensureCap(self: *DSpineContext, need: i32) !void {
+    pub fn ensureCap(self: *DSpineContext, need: i32) !void {
         const cfg = &self.model.cfg;
         const max_win: i32 = @intCast(cfg.sliding_window - 1);
         const target = @min(max_win, @max(need, 512));
@@ -861,6 +898,13 @@ pub const DSpineContext = struct {
             self.v_ctx[l] = new_v;
         }
         self.cap = new_cap;
+    }
+
+    pub fn evalSlabs(self: *DSpineContext) !void {
+        for (0..5) |l| {
+            if (self.k_ctx[l]) |k| try k.eval();
+            if (self.v_ctx[l]) |v| try v.eval();
+        }
     }
 
     /// Projects tapped target hidden `[1, L, 5*H]` -> `hidden_norm(fc(...))` and appends
@@ -1441,7 +1485,6 @@ pub fn selectTreeBestFirst(
     //    Note: topkMetalPub returns candidates in ascending score order, so top-S are indices [K-S .. K).
     const S: i32 = @min(K, 6);
     const S_usize: usize = @intCast(S);
-    const S_off: usize = K_usize - S_usize;
     var table_opt: ?Array = null;
     defer if (table_opt) |*tb| tb.deinit();
     if (Pm1 > 0) {
@@ -1570,6 +1613,40 @@ pub fn selectTreeBestFirst(
     const cand_h = try cand_2d.dataSlice(i32);
     const top1_h = try top1_2d.dataSlice(f32);
     const table_h: []const f32 = if (table_opt) |tb| try tb.dataSlice(f32) else &.{};
+
+    return selectTreeFromTableHost(
+        allocator,
+        P_usize,
+        K_usize,
+        S_usize,
+        cand_h,
+        top1_h,
+        table_h,
+        anchor_pos,
+        max_nodes,
+        children,
+        temperature,
+        seed,
+    );
+}
+
+/// Host-side Best-First Speculative Tree builder from precomputed `cand_h [P, K]`,
+/// `top1_h [P, K]`, and `table_h [P-1, S, K]` (shared by native single-CB Metal and MLX paths).
+pub fn selectTreeFromTableHost(
+    allocator: std.mem.Allocator,
+    P_usize: usize,
+    K_usize: usize,
+    S_usize: usize,
+    cand_h: []const i32,
+    top1_h: []const f32,
+    table_h: []const f32,
+    anchor_pos: i64,
+    max_nodes: usize,
+    children: usize,
+    temperature: f32,
+    seed: u64,
+) !qwen38_dflash2.DraftTree {
+    const S_off: usize = K_usize - S_usize;
 
     // 3. Best-First Speculative Tree (matches DFlash2 selectTreeBestFirstHost)
     const sampled = temperature > 0.0;
