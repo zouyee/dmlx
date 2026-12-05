@@ -25,10 +25,11 @@ const PullArgs = struct {
 };
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
-    var parsed: ?PullArgs = null;
+    var alias: ?[]const u8 = null;
+    var force = false;
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "--force")) {
-            if (parsed) |*p| p.force = true;
+            force = true;
         } else if (std.mem.startsWith(u8, arg, "--source")) {
             std.log.err("--source: only the default Hugging Face source is supported right now", .{});
             return error.UnsupportedSource;
@@ -36,14 +37,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
             std.log.err("unknown pull option: {s}", .{arg});
             return error.UnknownOption;
         } else {
-            if (parsed != null) return error.TooManyArguments;
-            parsed = .{ .alias = arg };
+            if (alias != null) return error.TooManyArguments;
+            alias = arg;
         }
     }
-    const pa = parsed orelse {
-        std.log.err("usage: dmlx pull <model-alias> [--force]", .{});
-        printAvailable();
-        return error.MissingAlias;
+    const pa = PullArgs{
+        .alias = alias orelse {
+            std.log.err("usage: dmlx pull <model-alias> [--force]", .{});
+            printAvailable();
+            return error.MissingAlias;
+        },
+        .force = force,
     };
 
     const entry = catalog.find(pa.alias) orelse {
@@ -154,6 +158,15 @@ fn curlGet(allocator: std.mem.Allocator, io: std.Io, url: []const u8, limit: usi
     return result.stdout;
 }
 
+fn isSafeRelativePath(path: []const u8) bool {
+    if (path.len == 0 or path[0] == '/' or std.mem.indexOfScalar(u8, path, '\\') != null) return false;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |comp| {
+        if (comp.len == 0 or std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) return false;
+    }
+    return true;
+}
+
 fn downloadFile(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -164,6 +177,10 @@ fn downloadFile(
     total: usize,
     force: bool,
 ) !void {
+    if (!isSafeRelativePath(fe.path)) {
+        std.log.err("refusing unsafe remote path: {s}", .{fe.path});
+        return error.UnsafeRemotePath;
+    }
     const dest_path = try std.fs.path.join(allocator, &.{ dest_dir, fe.path });
     defer allocator.free(dest_path);
     if (std.fs.path.dirname(fe.path)) |parent| {
@@ -220,7 +237,10 @@ fn downloadFile(
     if (fe.lfs != null) {
         std.debug.print("  verifying sha256…\n", .{});
         if (!sha256FileMatches(io, part_path, fe)) {
-            std.log.err("sha256 mismatch: {s} (kept as {s} for resume)", .{ fe.path, part_path });
+            std.Io.Dir.cwd().deleteFile(io, part_path) catch |err| {
+                std.log.warn("failed to delete corrupt partial file {s}: {}", .{ part_path, err });
+            };
+            std.log.err("sha256 mismatch: {s} (deleted corrupt partial file {s})", .{ fe.path, part_path });
             return error.ChecksumMismatch;
         }
     }

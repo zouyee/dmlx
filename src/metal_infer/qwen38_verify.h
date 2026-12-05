@@ -111,6 +111,7 @@ typedef struct Qwen38NativeEngine Qwen38NativeEngine;
 // Initialize native Metal verify engine (zero-copy wraps resident weights).
 // Returns NULL on failure (unsupported shape, Metal compile error, etc.).
 Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc);
+void qwen38_native_sync(Qwen38NativeEngine *eng);
 void qwen38_native_destroy(Qwen38NativeEngine *eng);
 
 // Borrow device, command queue, and wrapped lm_head MTLBuffers for DFlash2

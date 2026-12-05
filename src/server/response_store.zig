@@ -52,6 +52,7 @@ pub const ResponseStore = struct {
         const body_copy = try self.allocator.dupe(u8, body);
         errdefer self.allocator.free(body_copy);
 
+        try self.order.ensureUnusedCapacity(self.allocator, 1);
         const gop = try self.map.getOrPut(id_copy);
         if (gop.found_existing) {
             // Replace value; id already sits in `order`.
@@ -61,7 +62,7 @@ pub const ResponseStore = struct {
         } else {
             gop.key_ptr.* = id_copy;
             gop.value_ptr.* = body_copy;
-            try self.order.append(self.allocator, id_copy);
+            self.order.appendAssumeCapacity(id_copy);
         }
 
         while (self.order.items.len > max_entries) {

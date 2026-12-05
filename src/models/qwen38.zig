@@ -711,10 +711,6 @@ fn fuseGateUp(ctx: EagerContext, gate: glm53_attn.QuantLinear, up: glm53_attn.Qu
     // with identical bytes, which calibrates whether fusing the GDN input
     // projections (which would remove 144 calls) is worth doing.
     if (std.c.getenv("DMLX_QWEN38_NO_FUSE_GATEUP") != null) return null;
-    // When native single-CB tree-verify is enabled, skip the 5.7 GB duplicate
-    // gate|up concat buffer so MLX + native NoCopy buffers stay well under
-    // Apple Silicon's GPU wired working-set limit!
-    if (std.c.getenv("DMLX_NO_QWEN38_NATIVE") == null) return null;
     if (gate.w.dtype() != up.w.dtype()) return null;
     if (gate.scales.dtype() != up.scales.dtype() or gate.biases.dtype() != up.biases.dtype()) return null;
     if (!std.mem.eql(i32, gate.w.shape(), up.w.shape())) return null;
@@ -874,12 +870,15 @@ fn buildLayerPersistent(
     out.mlp_gate = try borrowQuantLinear(map, fmtName(&qbuf2, "{s}.gate_proj", .{mp}), hidden);
     out.mlp_up = try borrowQuantLinear(map, fmtName(&qbuf2, "{s}.up_proj", .{mp}), hidden);
     out.mlp_down = try borrowQuantLinear(map, fmtName(&qbuf2, "{s}.down_proj", .{mp}), @intCast(cfg.intermediate_size));
-    // Fused gate|up: one wide qmm per token instead of two (halves the launch
-    // count of the biggest qmms and streams one contiguous 2× weight read).
-    // Best-effort — the unfused gate/up above stays as the fallback.
-    if (fuseGateUp(ctx, out.mlp_gate, out.mlp_up) catch null) |fused| {
-        out.gate_up_bufs = .{ fused.w, fused.scales, fused.biases };
-        out.mlp_gate_up = fused;
+    // Fused gate|up: one wide qmm per token instead of two. When native
+    // single-CB tree-verify is enabled, skip the 5.7 GB duplicate concat buffer
+    // so MLX + native NoCopy buffers stay well under Apple Silicon's GPU wired
+    // working-set limit.
+    if (std.c.getenv("DMLX_NO_QWEN38_NATIVE") != null) {
+        if (fuseGateUp(ctx, out.mlp_gate, out.mlp_up) catch null) |fused| {
+            out.gate_up_bufs = .{ fused.w, fused.scales, fused.biases };
+            out.mlp_gate_up = fused;
+        }
     }
     return out;
 }
@@ -2671,6 +2670,7 @@ pub const Qwen38ServingModel = struct {
     /// failure leaves the old state intact.
     pub fn reset(self: *Qwen38ServingModel) !void {
         const new_caches = try initCaches(self.allocator, self.cfg);
+        if (self.native_verify) |nv| qwen38_native.qwen38_native_sync(nv.eng);
         for (self.caches) |*lc| lc.deinit();
         self.allocator.free(self.caches);
         self.caches = new_caches;

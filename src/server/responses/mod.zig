@@ -98,7 +98,7 @@ pub fn handleResponses(
     // status (server_error → 500, everything else → 400). Failed responses
     // are retained in the store like completed ones (store=false opts out),
     // matching the streaming path's response.failed retention.
-    if (std.mem.indexOf(u8, chat_response, "\"error\"") != null) {
+    if (std.mem.startsWith(u8, std.mem.trimStart(u8, chat_response, " \t\r\n"), "{\"error\":")) {
         const status = errorBodyStatus(allocator, chat_response);
         status_out.* = status;
         if (translated.store) {

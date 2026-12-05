@@ -25,6 +25,7 @@ pub const KvQuant = enum {
 
 pub const ServerConfig = struct {
     model_path: []const u8,
+    host: []const u8 = "127.0.0.1",
     port: u16 = 8080,
     /// Per-request ceiling on generated tokens; OpenAI max_tokens /
     /// max_completion_tokens are clamped to this. Agent harnesses ask for

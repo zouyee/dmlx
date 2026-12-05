@@ -166,17 +166,21 @@ pub const TensorIndex = struct {
         switch (info.dtype) {
             .F32 => {
                 const buf = try self.loadRaw(name, allocator);
-                // Reinterpret as f32 slice (same memory, just the type)
+                defer allocator.free(buf);
+                if (buf.len != info.n_elems * @sizeOf(f32)) return error.UnexpectedTensorSize;
                 const f32buf = try allocator.alloc(f32, info.n_elems);
                 @memcpy(std.mem.sliceAsBytes(f32buf), buf);
-                allocator.free(buf);
                 return f32buf;
             },
             .BF16 => {
                 const raw = try self.loadRaw(name, allocator);
                 defer allocator.free(raw);
+                if (raw.len != info.n_elems * 2) return error.UnexpectedTensorSize;
                 const out = try allocator.alloc(f32, info.n_elems);
-                bf16SliceToF32(@alignCast(std.mem.bytesAsSlice(u16, raw)), out);
+                for (out, 0..) |*d, i| {
+                    const h = std.mem.readInt(u16, raw[2 * i ..][0..2], .little);
+                    d.* = @bitCast(@as(u32, h) << 16);
+                }
                 return out;
             },
             else => return error.UnsupportedDTypeForF32,
@@ -188,9 +192,10 @@ pub const TensorIndex = struct {
         const info = self.entries.get(name) orelse return error.TensorNotFound;
         if (info.dtype != .U32) return error.WrongDType;
         const raw = try self.loadRaw(name, allocator);
+        defer allocator.free(raw);
+        if (raw.len != info.n_elems * @sizeOf(u32)) return error.UnexpectedTensorSize;
         const out = try allocator.alloc(u32, info.n_elems);
         @memcpy(std.mem.sliceAsBytes(out), raw);
-        allocator.free(raw);
         return out;
     }
 
@@ -207,6 +212,7 @@ pub const TensorIndex = struct {
         if (info.dtype != .I64) return error.WrongDType;
         const raw = try self.loadRaw(name, allocator);
         defer allocator.free(raw);
+        if (raw.len != info.n_elems * @sizeOf(i64)) return error.UnexpectedTensorSize;
         // Allocate with alignment guarantee for i64
         const out = try allocator.alloc(i64, info.n_elems);
         @memcpy(std.mem.sliceAsBytes(out), raw);
@@ -241,7 +247,10 @@ fn preadFull(shard_path: []const u8, buf: []u8, offset: u64) !void {
     var total_read: usize = 0;
     while (total_read < buf.len) {
         const n = std.c.pread(fd, buf.ptr + total_read, buf.len - total_read, @intCast(offset + total_read));
-        if (n < 0) return error.PreadFailed;
+        if (n < 0) {
+            if (std.c.errno(n) == .INTR) continue;
+            return error.PreadFailed;
+        }
         if (n == 0) return error.UnexpectedEof;
         total_read += @intCast(n);
     }

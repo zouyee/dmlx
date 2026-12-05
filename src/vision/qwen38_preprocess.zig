@@ -14,9 +14,20 @@ const ops = @import("mlx").ops;
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
 
+extern fn stbi_info_from_memory(buffer: [*c]const u8, len: c_int, x: *c_int, y: *c_int, comp: *c_int) c_int;
 extern fn stbi_load_from_memory(buffer: [*c]const u8, len: c_int, x: *c_int, y: *c_int, channels_in_file: *c_int, desired_channels: c_int) [*c]u8;
 extern fn dmlx_imageio_decode_rgb(bytes: [*c]const u8, len: usize, out_w: *c_int, out_h: *c_int) ?[*]u8;
 extern fn stbi_image_free(data: ?*anyopaque) void;
+
+const max_decode_dim: c_int = 8192;
+const max_decode_pixels: i64 = 33_554_432; // 32 MP (~96 MB RGB)
+
+fn validateImageDims(x: c_int, y: c_int) !struct { usize, usize } {
+    if (x <= 0 or y <= 0 or x > max_decode_dim or y > max_decode_dim or @as(i64, x) * @as(i64, y) > max_decode_pixels) {
+        return error.ImageTooLarge;
+    }
+    return .{ @intCast(x), @intCast(y) };
+}
 
 // preprocessor_config.json (Qwen3.8-27B-4bit): size.shortest_edge/longest_edge,
 // patch_size, temporal_patch_size, merge_size, image_mean/std = 0.5.
@@ -167,20 +178,21 @@ pub fn preprocessImageBytes(allocator: std.mem.Allocator, ctx: EagerContext, byt
     var y: c_int = 0;
     var ch: c_int = 0;
     const len: c_int = std.math.cast(c_int, bytes.len) orelse return error.ImageTooLarge;
-    const data = stbi_load_from_memory(bytes.ptr, len, &x, &y, &ch, 3);
-    if (data != null) {
-        defer stbi_image_free(data);
-        const w: usize = @intCast(x);
-        const h: usize = @intCast(y);
-        return preprocessRgb(allocator, ctx, data[0 .. w * h * 3], h, w);
+    if (stbi_info_from_memory(bytes.ptr, len, &x, &y, &ch) != 0) {
+        _ = try validateImageDims(x, y);
+        const data = stbi_load_from_memory(bytes.ptr, len, &x, &y, &ch, 3);
+        if (data != null) {
+            defer stbi_image_free(data);
+            const w, const h = try validateImageDims(x, y);
+            return preprocessRgb(allocator, ctx, data[0 .. w * h * 3], h, w);
+        }
     }
     // stb_image has no WebP/HEIC support; fall back to macOS ImageIO, which
     // covers every format a browser client can send (dsh re-encodes uploads
     // to WebP).
     const rgb = dmlx_imageio_decode_rgb(bytes.ptr, bytes.len, &x, &y) orelse return error.ImageDecodeFailed;
     defer std.c.free(rgb);
-    const w: usize = @intCast(x);
-    const h: usize = @intCast(y);
+    const w, const h = try validateImageDims(x, y);
     return preprocessRgb(allocator, ctx, rgb[0 .. w * h * 3], h, w);
 }
 

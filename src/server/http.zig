@@ -85,6 +85,9 @@ fn handleRequest(
     // a production-grade HTTP framework is not yet available, std.posix.read
     // + O_NONBLOCK + explicit timeout is the most robust approach.
     var expected_total: ?usize = null;
+    var header_end_cached: ?usize = null;
+    var timed_out = false;
+    const max_request_bytes: usize = 16 * 1024 * 1024;
     const t_http_enter = std.c.mach_absolute_time();
     const read_start = std.Io.Timestamp.now(io, .awake);
     const read_timeout_ns: i96 = 5_000_000_000; // 5 seconds total read timeout
@@ -102,6 +105,7 @@ fn handleRequest(
                         @divTrunc(elapsed, 1_000_000),
                         dyn_buf.len(),
                     });
+                    timed_out = true;
                     break;
                 }
                 // Yield fiber briefly. io.sleep is safe here because we are
@@ -112,22 +116,46 @@ fn handleRequest(
             return err;
         };
         if (bytes_read == 0) break;
-        try dyn_buf.append(allocator, read_buf[0..bytes_read]);
-
-        // Check if we have the full headers
-        if (std.mem.find(u8, dyn_buf.items(), "\r\n\r\n")) |header_end| {
-            // HTTP header names are case-insensitive; Node/undici sends
-            // lowercase "content-length" while curl/Python send the
-            // capitalized form. Match both.
-            if (findHeaderValue(dyn_buf.items()[0..header_end], "content-length")) |cl_str| {
-                const content_length = std.fmt.parseInt(usize, cl_str, 10) catch continue;
-                const body_start = header_end + 4;
-                expected_total = body_start + content_length;
-                if (dyn_buf.len() >= body_start + content_length) break;
-            } else {
-                break; // No body expected
+        dyn_buf.append(allocator, read_buf[0..bytes_read]) catch |err| {
+            if (err == error.PayloadTooLarge) {
+                try writeJsonResponse(connection, io, 413, "{\"error\":{\"message\":\"Request body exceeds 16MB limit\",\"type\":\"invalid_request_error\",\"code\":\"payload_too_large\"}}");
+                return;
             }
+            return err;
+        };
+
+        // Check if we have the full headers (scan only once).
+        if (header_end_cached == null) {
+            if (std.mem.find(u8, dyn_buf.items(), "\r\n\r\n")) |header_end| {
+                header_end_cached = header_end;
+                if (findHeaderValue(dyn_buf.items()[0..header_end], "content-length")) |cl_str| {
+                    const content_length = std.fmt.parseInt(usize, cl_str, 10) catch {
+                        try writeJsonResponse(connection, io, 400, "{\"error\":{\"message\":\"Invalid Content-Length header\",\"type\":\"invalid_request_error\",\"code\":\"bad_request\"}}");
+                        return;
+                    };
+                    const body_start = header_end + 4;
+                    const total = std.math.add(usize, body_start, content_length) catch {
+                        try writeJsonResponse(connection, io, 413, "{\"error\":{\"message\":\"Content-Length overflow\",\"type\":\"invalid_request_error\",\"code\":\"payload_too_large\"}}");
+                        return;
+                    };
+                    if (total > max_request_bytes) {
+                        try writeJsonResponse(connection, io, 413, "{\"error\":{\"message\":\"Request body exceeds 16MB limit\",\"type\":\"invalid_request_error\",\"code\":\"payload_too_large\"}}");
+                        return;
+                    }
+                    expected_total = total;
+                    if (dyn_buf.len() >= total) break;
+                } else {
+                    break; // No body expected
+                }
+            }
+        } else if (expected_total) |et| {
+            if (dyn_buf.len() >= et) break;
         }
+    }
+
+    if (timed_out) {
+        try writeJsonResponse(connection, io, 408, "{\"error\":{\"message\":\"Request read timeout\",\"type\":\"invalid_request_error\",\"code\":\"request_timeout\"}}");
+        return;
     }
 
     if (dyn_buf.len() == 0) return;
@@ -500,12 +528,26 @@ fn handleRequest(
         try writeJsonResponse(connection, io, 200, status_json);
     } else if (std.mem.startsWith(u8, request, "POST /v1/messages")) {
         // Anthropic Messages API compatibility endpoint
+        if (state.systemPressureLevel() != .ok) {
+            status_code = 503;
+            try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"System memory pressure high — server is shedding load. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_pressure\"}}");
+            return;
+        }
+        memory_mod.enforceMemoryLimit(
+            if (state.model_pool) |*pool| pool else null,
+            null,
+            server_config.memory_config,
+        ) catch {
+            status_code = 503;
+            try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"Memory limit exceeded — server is under memory pressure. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_limit_exceeded\"}}");
+            return;
+        };
         if (std.mem.find(u8, request, "\r\n\r\n")) |header_end| {
             const body = request[header_end + 4 ..];
             try handleAnthropicMessages(allocator, io, state, connection, server_config, body, &status_code);
         } else {
             status_code = 400;
-            try writeJsonResponse(connection, io, 400, "{\"error\":\"bad_request\"}");
+            try writeJsonResponse(connection, io, 400, "{\"error\":{\"message\":\"Bad request\",\"type\":\"invalid_request_error\",\"code\":\"bad_request\"}}");
         }
     } else {
         status_code = 404;
@@ -618,17 +660,18 @@ pub fn writeJsonResponse(connection: std.Io.net.Stream, io: std.Io, status: u16,
         200 => "OK",
         400 => "Bad Request",
         404 => "Not Found",
+        408 => "Request Timeout",
+        413 => "Payload Too Large",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         else => "Error",
     };
 
-    // Build entire HTTP response in a single buffer, then write once.
-    var resp_buf: [8192]u8 = undefined;
-    const resp = try std.fmt.bufPrint(&resp_buf, "HTTP/1.1 {d} {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status, status_text, body.len, body });
-    try writeAllFd(connection.socket.handle, resp);
-    // Flush by sync'ing the fd (no-op on socket but won't hurt)
-    _ = unistd_c.fsync(connection.socket.handle);
+    var hdr_buf: [256]u8 = undefined;
+    const hdr = try std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {d} {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, status_text, body.len });
+    try writeAllFd(connection.socket.handle, hdr);
+    if (body.len > 0) try writeAllFd(connection.socket.handle, body);
 }
 
 /// Heap-allocated variant of writeJsonResponse for bodies that can exceed
@@ -656,22 +699,15 @@ pub fn writeResponseAlloc(connection: std.Io.net.Stream, status: u16, content_ty
 
 const unistd_c = @cImport(@cInclude("unistd.h"));
 
-/// Where the highest-token chat request body is kept for warmup replay
-/// (DMLX_PROMPT_DUMP overrides; empty string disables). Thread-safe: the
-/// result is cached after first use.
-var cached_dump_path: ?(?[]const u8) = null;
-var default_dump_path_buf: [4096]u8 = undefined;
+/// Opt-in prompt dump path for startup warmup replay. Only active when
+/// `DMLX_PROMPT_DUMP` is explicitly set (non-empty) so user prompts/secrets
+/// are never silently written to disk by default.
 pub fn promptDumpPath() ?[]const u8 {
-    if (cached_dump_path) |v| return v;
-    var v: ?[]const u8 = null;
     if (std.c.getenv("DMLX_PROMPT_DUMP")) |s| {
         const d = std.mem.span(s);
-        if (d.len > 0) v = d;
-    } else if (std.c.getenv("HOME")) |h| {
-        v = std.fmt.bufPrint(&default_dump_path_buf, "{s}/.cache/dmlx/last_chat.json", .{std.mem.span(h)}) catch null;
+        if (d.len > 0) return d;
     }
-    cached_dump_path = v;
-    return v;
+    return null;
 }
 
 /// Keep the chat request body with the most prompt tokens on disk; the
@@ -685,6 +721,7 @@ pub fn maybeDumpPromptBody(io: std.Io, body: []const u8, n_tokens: usize) void {
     defer std.heap.page_allocator.free(sidecar);
     var prev: usize = 0;
     if (std.Io.Dir.cwd().readFileAlloc(io, sidecar, std.heap.page_allocator, .limited(64))) |t| {
+        defer std.heap.page_allocator.free(t);
         prev = std.fmt.parseInt(usize, std.mem.trim(u8, t, " \n"), 10) catch 0;
     } else |_| {}
     if (n_tokens <= prev) return;
@@ -715,10 +752,26 @@ fn setNoSigPipe(fd: std.posix.fd_t) void {
 }
 
 fn writeAllFd(fd: c_int, data: []const u8) !void {
+    const poll_c = @cImport(@cInclude("poll.h"));
     var remaining = data;
     while (remaining.len > 0) {
         const n = unistd_c.write(fd, remaining.ptr, remaining.len);
-        if (n < 0) return error.WriteFailed;
+        if (n < 0) {
+            const err_no = std.c._errno().*;
+            if (err_no == @intFromEnum(std.c.E.INTR)) continue;
+            if (err_no == @intFromEnum(std.c.E.AGAIN)) {
+                var pfd = poll_c.struct_pollfd{
+                    .fd = fd,
+                    .events = poll_c.POLLOUT,
+                    .revents = 0,
+                };
+                const pr = poll_c.poll(&pfd, 1, 5000);
+                if (pr <= 0) return error.WriteFailed;
+                continue;
+            }
+            return error.WriteFailed;
+        }
+        if (n == 0) return error.WriteFailed;
         remaining = remaining[@intCast(n)..];
     }
 }

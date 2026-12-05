@@ -107,12 +107,17 @@ pub fn getSystemMemoryBytes() usize {
     return @intCast(mem_size);
 }
 
-/// Return current process resident memory (RSS) in bytes via getrusage.
-/// Returns 0 on failure.
+extern fn dmlx_get_phys_footprint_bytes() u64;
+
+/// Return current process physical memory footprint in bytes via Mach
+/// `task_info(TASK_VM_INFO)` (`phys_footprint`), which decreases after
+/// eviction (unlike `ru_maxrss`, which is a monotonic lifetime peak).
+/// Falls back to `getrusage` on failure.
 pub fn getProcessMemoryBytes() usize {
+    const fp = dmlx_get_phys_footprint_bytes();
+    if (fp > 0) return @intCast(fp);
     var ru: darwin.rusage = undefined;
     if (darwin.getrusage(darwin.RUSAGE_SELF, &ru) != 0) return 0;
-    // On macOS, ru_maxrss is in bytes (unlike Linux where it's KB)
     return @intCast(ru.ru_maxrss);
 }
 

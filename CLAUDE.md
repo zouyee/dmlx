@@ -26,3 +26,9 @@
    - 不得猜测性能瓶颈原因（节流/竞态/污染等），必须有日志或指标证明
    - 不得连续多次 commit 后再跑 benchmark
    - 不得在未 purge 的情况下连续跑多次 benchmark 并对比数据
+
+## 设计哲学与 Zig 编码规范
+
+所有代码改动必须遵循：
+- `@.agents/rules/design-philosophy.md`（深模块、消除不必要的错误边界、向下吸收复杂度、信息隐藏、注释写 WHY 而非 WHAT）
+- `@.agents/rules/zig-style.md`（Zig stdlib 命名、禁止空 `catch {}`、禁止装饰性 `// ===` 分隔符、严格 `defer`/`errdefer`、commit 前必须 `zig fmt` + `zig build` + `zig build test` 全部通过）

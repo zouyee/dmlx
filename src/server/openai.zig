@@ -299,6 +299,8 @@ fn loadImageRef(
         return;
     }
     if (std.mem.startsWith(u8, url, "/")) {
+        // Reject arbitrary local file reads on HTTP endpoints unless explicitly opted in.
+        if (std.c.getenv("DMLX_ALLOW_LOCAL_IMAGES") == null) return error.BadImageUrl;
         try images.append(allocator, .{ .path = url });
         return;
     }
@@ -819,10 +821,14 @@ fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState, pr
     if (token_prefix_cache[slot]) |*ent| {
         allocator.free(ent.prompt);
         allocator.free(ent.tokens);
+        token_prefix_cache[slot] = null;
     }
+    const p_copy = try allocator.dupe(u8, prompt_text);
+    errdefer allocator.free(p_copy);
+    const t_copy = try allocator.dupe(u32, tokens);
     token_prefix_cache[slot] = .{
-        .prompt = try allocator.dupe(u8, prompt_text),
-        .tokens = try allocator.dupe(u32, tokens),
+        .prompt = p_copy,
+        .tokens = t_copy,
         .last_access = token_prefix_access,
     };
     return tokens;
@@ -949,11 +955,9 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
     const request_id = state.next_request_id.fetchAdd(1, .monotonic);
     // On init failure `prepared`'s defer frees the vision payload.
     const req_state = try engine.RequestState.init(allocator, request_id, request_config);
-    // Pushed to the engine queue unconditionally below (no fallible call in
-    // between): wait for the engine's post-generation bookkeeping before
-    // freeing, not just for the final token event.
+    var req_submitted = false;
     defer {
-        req_state.waitEngineDone(io);
+        if (req_submitted) req_state.waitEngineDone(io);
         req_state.deinit();
     }
     // Vision ownership has moved into the RequestState.
@@ -969,6 +973,7 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
     const prep_ms = @as(f64, @floatFromInt(t_queued - t_entry)) * 125.0 / 3_000_000.0;
     var node = engine.QueueNode.init(req_state);
     state.request_queue.push(&node);
+    req_submitted = true;
     std.log.info("[HTTP] Request {d} submitted to queue (prepare={d:.1}ms)", .{ request_id, prep_ms });
 
     // Wait for the engine to deliver the complete response.
@@ -1078,32 +1083,15 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
             defer parse_result.deinit();
 
             if (parse_result.calls.len > 0) {
-                // Execute tools and build tool results
-                var tool_results = std.ArrayList(u8).empty;
-                defer tool_results.deinit(allocator);
-
-                const exec_config = tool_executor_mod.ExecutorConfig{
-                    .allow_shell_exec = server_config.allow_unsafe_tools,
-                    .max_file_size = 1024 * 1024,
-                    .io = state.io,
-                };
-
-                for (parse_result.calls) |call| {
-                    const result = try tool_executor_mod.execute(allocator, exec_config, call.function.name, call.function.arguments);
-                    defer result.deinit();
-
-                    const result_text = if (result.success) result.output else result.error_message orelse "error";
-                    try tool_results.appendSlice(allocator, "Tool '");
-                    try tool_results.appendSlice(allocator, call.function.name);
-                    try tool_results.appendSlice(allocator, "' result: ");
-                    try tool_results.appendSlice(allocator, result_text);
-                    try tool_results.appendSlice(allocator, "\n");
-                }
-
-                // Build OpenAI-compatible response with tool_calls
+                // Return OpenAI-compatible tool_calls directly to the caller
+                // (never execute tools server-side on untrusted model output).
                 const created = @as(u64, @intCast(std.Io.Timestamp.now(state.io, .real).toSeconds()));
                 const tool_calls_json = try formatToolCallsJson(allocator, parse_result.calls);
                 defer allocator.free(tool_calls_json);
+
+                var esc_model = std.ArrayList(u8).empty;
+                defer esc_model.deinit(allocator);
+                try jsonEscapeInto(&esc_model, allocator, req.model);
 
                 var content_json = std.ArrayList(u8).empty;
                 defer content_json.deinit(allocator);
@@ -1118,7 +1106,7 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
                 , .{
                     created,
                     created,
-                    req.model,
+                    esc_model.items,
                     content_json.items,
                     reasoning_json orelse "",
                     tool_calls_json,
@@ -1138,12 +1126,16 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
     defer escaped.deinit(allocator);
     try jsonEscapeInto(&escaped, allocator, content_text);
 
+    var escaped_model = std.ArrayList(u8).empty;
+    defer escaped_model.deinit(allocator);
+    try jsonEscapeInto(&escaped_model, allocator, req.model);
+
     return try std.fmt.allocPrint(allocator,
         \\{{"id":"chatcmpl-{d}","object":"chat.completion","created":{d},"model":"{s}","choices":[{{"index":0,"message":{{"role":"assistant","content":"{s}"{s}}},"finish_reason":"{s}"}}],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d}}}}}
     , .{
         created,
         created,
-        req.model,
+        escaped_model.items,
         escaped.items,
         reasoning_json orelse "",
         finish_reason,

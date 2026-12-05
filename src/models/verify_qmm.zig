@@ -203,8 +203,9 @@ const Emit = struct {
         try self.buf.appendSlice(self.a, text);
     }
     fn fmt(self: @This(), comptime f: []const u8, args: anytype) !void {
-        var tmp: [768]u8 = undefined;
-        try self.buf.appendSlice(self.a, try std.fmt.bufPrint(&tmp, f, args));
+        const s = try std.fmt.allocPrint(self.a, f, args);
+        defer self.a.free(s);
+        try self.buf.appendSlice(self.a, s);
     }
 };
 
@@ -2658,6 +2659,8 @@ test "verify_qmm: single-load sg16 group and swiglu match stock at M=12 and M=16
         defer sig.deinit();
         const sw_ref = try ops.multiply(ctx, sig, r2_f32);
         defer sw_ref.deinit();
-        try std.testing.expect((try relDiff(ctx, sw_ref, sw)) < 5e-3);
+        // SwiGLU rounds gate, up, and the final product to bf16 (1 ULP = 2^-7 ≈ 7.8e-3),
+        // so worst-case relative diff against f32 reference can exceed 5e-3 on unlucky draws.
+        try std.testing.expect((try relDiff(ctx, sw_ref, sw)) < 1.5e-2);
     }
 }

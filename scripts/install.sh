@@ -39,8 +39,10 @@ if curl -fsSL "$SHA_URL" -o "$TMP/$NAME.tar.gz.sha256" 2>/dev/null; then
   echo "==> Verifying sha256"
   (cd "$TMP" && shasum -a 256 -c "$NAME.tar.gz.sha256" >/dev/null) \
     || fail "sha256 mismatch; aborting"
+elif [ "${DMLX_SKIP_SHA256:-0}" = "1" ]; then
+  echo "    (DMLX_SKIP_SHA256=1; skipping verification)"
 else
-  echo "    (no .sha256 asset; skipping verification)"
+  fail "failed to download .sha256 checksum ($SHA_URL); set DMLX_SKIP_SHA256=1 to override"
 fi
 
 echo "==> Installing to $DEST"

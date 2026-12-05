@@ -30,3 +30,6 @@ DeepSeek V4 native path and its memory constraints.
   measurement protocol.
 - Source layout and per-file responsibilities: [README.md](README.md#repository-map).
 - Qwen3.8 MTP engineering history and remaining limits: [HANDOFF.md](HANDOFF.md).
+- Design philosophy & Zig coding conventions (mandatory for all code changes):
+  - [.agents/rules/design-philosophy.md](.agents/rules/design-philosophy.md) — deep modules, define errors out of existence, pull complexity downward, information hiding, comments explain WHY not WHAT.
+  - [.agents/rules/zig-style.md](.agents/rules/zig-style.md) — Zig stdlib naming, no empty `catch {}`, no decorative `// ===` separators, `defer`/`errdefer` discipline, `zig fmt` + `zig build test` before every commit.

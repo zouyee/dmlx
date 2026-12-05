@@ -155,7 +155,7 @@ pub fn parseRequest(allocator: std.mem.Allocator, body: []const u8) !ParseOutcom
     if (obj.get("top_k")) |v| {
         switch (v) {
             .integer => |n| {
-                if (n < 1)
+                if (n < 1 or n > @as(i64, std.math.maxInt(u32)))
                     return invalidRequest(allocator, "InvalidTopK", "top_k must be >= 1");
                 top_k = @intCast(n);
             },

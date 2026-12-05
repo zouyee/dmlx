@@ -82,16 +82,21 @@ pub const PrefixCacheManager = struct {
 
         // Clone the cached caches.
         const cloned = try self.allocator.alloc(KVCacheStrategy, entry_ptr.caches.len);
-        errdefer self.allocator.free(cloned);
+        var init_count: usize = 0;
+        errdefer {
+            for (0..init_count) |j| cloned[j].deinit(self.allocator);
+            self.allocator.free(cloned);
+        }
 
         for (entry_ptr.caches, 0..) |cache, i| {
             if (cache.supportsClone()) {
                 const copy = try cache.clone(self.allocator, self.stream);
                 if (copy) |c| {
                     cloned[i] = c;
+                    init_count = i + 1;
                 } else {
                     // Clone failed for this layer — clean up and abort.
-                    for (0..i) |j| {
+                    for (0..init_count) |j| {
                         cloned[j].deinit(self.allocator);
                     }
                     self.allocator.free(cloned);
@@ -100,7 +105,7 @@ pub const PrefixCacheManager = struct {
                 }
             } else {
                 // Strategy doesn't support cloning — can't use prefix cache.
-                for (0..i) |j| {
+                for (0..init_count) |j| {
                     cloned[j].deinit(self.allocator);
                 }
                 self.allocator.free(cloned);
@@ -121,8 +126,12 @@ pub const PrefixCacheManager = struct {
     pub fn store(self: *PrefixCacheManager, prompt_tokens: []const u32, caches: []KVCacheStrategy) !void {
         const key = hashTokens(prompt_tokens);
 
-        // If already cached, skip.
-        if (self.entries.contains(key)) return;
+        // If already cached, take ownership and free the duplicate caches.
+        if (self.entries.contains(key)) {
+            for (caches) |*c| c.deinit(self.allocator);
+            self.allocator.free(caches);
+            return;
+        }
 
         // Evict LRU entry if at capacity.
         if (self.entries.count() >= self.max_entries) {

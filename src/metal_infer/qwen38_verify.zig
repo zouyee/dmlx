@@ -111,6 +111,7 @@ pub const Qwen38VerifyOutputs = extern struct {
 pub const Qwen38NativeEngine = opaque {};
 
 pub extern "c" fn qwen38_native_create(desc: *const Qwen38ModelDesc) ?*Qwen38NativeEngine;
+pub extern "c" fn qwen38_native_sync(eng: ?*Qwen38NativeEngine) void;
 pub extern "c" fn qwen38_native_destroy(eng: ?*Qwen38NativeEngine) void;
 pub extern "c" fn qwen38_native_verify_tree(
     eng: *Qwen38NativeEngine,

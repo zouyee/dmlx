@@ -583,7 +583,7 @@ int dflash2_native_draft_front(
         const uint8_t *emb_src = (const uint8_t *)e->embed_host_ptr;
         for (int i = 0; i < L; ++i) {
             uint32_t tid = block_ids[i];
-            if ((int32_t)tid >= e->vocab) return -2;
+            if (tid >= (uint32_t)e->vocab) return -2;
             memcpy(h_dst + (size_t)i * row_bytes, emb_src + (size_t)tid * row_bytes, row_bytes);
         }
 

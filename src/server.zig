@@ -174,6 +174,16 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
     defer allocator.free(pending);
     for (pending) |req| {
         req.completion.deliverError(io, "Server shutting down");
+        req.markEngineDone();
+    }
+    const pending_embeds = server_state.embed_queue.drainAll(allocator) catch blk: {
+        const empty: []*engine.EmbedTask = &[_]*engine.EmbedTask{};
+        break :blk empty;
+    };
+    defer allocator.free(pending_embeds);
+    for (pending_embeds) |er| {
+        er.err = error.ServerShuttingDown;
+        er.done.store(true, .release);
     }
 
     // Wait for in-flight requests to complete (up to 30 seconds).
@@ -186,8 +196,8 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
 }
 
 fn acceptLoop(allocator: std.mem.Allocator, io: std.Io, server_state: *ServerState, server_config: ServerConfig) void {
-    const address = std.Io.net.IpAddress.parseIp4("0.0.0.0", server_config.port) catch |err| {
-        std.log.err("Failed to parse address: {}", .{err});
+    const address = std.Io.net.IpAddress.parseIp4(server_config.host, server_config.port) catch |err| {
+        std.log.err("Failed to parse bind address '{s}': {}", .{ server_config.host, err });
         return;
     };
     var listener = address.listen(io, .{ .reuse_address = true }) catch |err| {
@@ -196,7 +206,7 @@ fn acceptLoop(allocator: std.mem.Allocator, io: std.Io, server_state: *ServerSta
     };
     defer listener.deinit(io);
 
-    std.log.info("DMLX server listening on http://0.0.0.0:{d}", .{server_config.port});
+    std.log.info("DMLX server listening on http://{s}:{d}", .{ server_config.host, server_config.port });
 
     while (!engine.isShutdownRequested()) {
         const t_accept_start = std.c.mach_absolute_time();
@@ -391,7 +401,7 @@ fn waitForActiveRequests(io: std.Io, server_state: *ServerState) void {
 
     while (server_state.active_requests.load(.acquire) > 0) {
         const now = std.Io.Timestamp.now(io, .awake);
-        const elapsed_ns = now.durationTo(start_time).toNanoseconds();
+        const elapsed_ns = start_time.durationTo(now).toNanoseconds();
         if (elapsed_ns >= max_wait_ns) {
             const remaining = server_state.active_requests.load(.acquire);
             std.log.warn("Graceful shutdown timeout: {d} request(s) still in-flight", .{remaining});

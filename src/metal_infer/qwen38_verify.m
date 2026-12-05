@@ -509,8 +509,20 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     return (Qwen38NativeEngine *)CFBridgingRetain(eng);
 }
 
+void qwen38_native_sync(Qwen38NativeEngine *eng_ptr) {
+    if (!eng_ptr) return;
+    Qwen38NativeEngineImpl *eng = (__bridge Qwen38NativeEngineImpl *)eng_ptr;
+    if (!eng->queue) return;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+        [cb commit];
+        [cb waitUntilCompleted];
+    }
+}
+
 void qwen38_native_destroy(Qwen38NativeEngine *eng_ptr) {
     if (!eng_ptr) return;
+    qwen38_native_sync(eng_ptr);
     CFBridgingRelease(eng_ptr);
 }
 
@@ -542,6 +554,7 @@ int qwen38_native_verify_tree(
     Qwen38VerifyOutputs *out
 ) {
     if (!eng_ptr || !in || !out || in->L < 1 || in->L > MAX_L) return -1;
+    if (!in->token_ids || !in->parents || !in->positions || !in->gdn_states || !in->attn_states) return -1;
     Qwen38NativeEngineImpl *eng = (__bridge Qwen38NativeEngineImpl *)eng_ptr;
     const int32_t L = in->L;
 
@@ -549,8 +562,10 @@ int qwen38_native_verify_tree(
         // 1. Populate small host-side metadata buffers + gather L<=8 embed rows on CPU (~3 us, saves 2.54 GB GPU VA!)
         uint16_t *h_dst = (uint16_t *)[eng->buf_h contents];
         for (int32_t l = 0; l < L; ++l) {
+            uint32_t tid = in->token_ids[l];
+            if (tid >= (uint32_t)eng->V) return -2;
             memcpy(h_dst + (size_t)l * (size_t)eng->H,
-                   eng->embed_bf16_ptr + (size_t)in->token_ids[l] * (size_t)eng->H,
+                   eng->embed_bf16_ptr + (size_t)tid * (size_t)eng->H,
                    (size_t)eng->H * sizeof(uint16_t));
         }
         build_dfs_schedule(
@@ -942,11 +957,12 @@ int qwen38_native_commit_tree(
     const Qwen38GdnStateView *gdn_states,
     const Qwen38AttnStateView *attn_states
 ) {
-    if (!eng_ptr || !path || path_len < 1 || path_len > MAX_L) return -1;
+    if (!eng_ptr || !path || path_len < 1 || path_len > MAX_L || !gdn_states || !attn_states) return -1;
     Qwen38NativeEngineImpl *eng = (__bridge Qwen38NativeEngineImpl *)eng_ptr;
     int need_kv_compact = 0;
     for (int32_t i = 0; i < path_len; ++i) {
-        if (path[i] != i) { need_kv_compact = 1; break; }
+        if (path[i] < 0 || path[i] >= MAX_L) return -1;
+        if (path[i] != i) need_kv_compact = 1;
     }
 
     @autoreleasepool {

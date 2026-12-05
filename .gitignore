@@ -41,7 +41,8 @@ out.txt
 .sisyphus.json
 .sisyphus/
 .kiro/
-.agents/
+.agents/*
+!.agents/rules/
 *.bak
 test_random
 

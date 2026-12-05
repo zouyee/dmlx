@@ -393,7 +393,12 @@ AneSplit *ane_split_create(const Qwen38Q4View *gate, const Qwen38Q4View *up, con
             return NULL;
         }
         AneSplit *s = (AneSplit *)calloc(1, sizeof(AneSplit));
+        if (!s) return NULL;
         s->dev = MTLCreateSystemDefaultDevice();
+        if (!s->dev) {
+            ane_split_destroy(s);
+            return NULL;
+        }
         NSError *err = nil;
         id<MTLLibrary> lib = [s->dev newLibraryWithSource:@(kernels) options:nil error:&err];
         if (!lib) {
@@ -421,6 +426,10 @@ AneSplit *ane_split_create(const Qwen38Q4View *gate, const Qwen38Q4View *up, con
         s->layers = layers;
         s->weights = [NSMutableArray arrayWithCapacity:(NSUInteger)layers * 9];
         s->offsets = calloc((size_t)layers * 9, sizeof(NSUInteger));
+        if (!s->offsets) {
+            ane_split_destroy(s);
+            return NULL;
+        }
         for (int l = 0; l < layers; ++l) {
             const Qwen38TensorView views[9] = {gate[l].w, gate[l].scales, gate[l].biases, up[l].w, up[l].scales,
                                                up[l].biases, down[l].w, down[l].scales, down[l].biases};
@@ -471,6 +480,15 @@ AneSplit *ane_split_create(const Qwen38Q4View *gate, const Qwen38Q4View *up, con
 void ane_split_destroy(AneSplit *s) {
     if (!s) return;
     @autoreleasepool {
+        if (s->inflight) {
+            // Wait for every queued evaluation BEFORE unloading the ANE model or
+            // freeing IOSurfaces that in-flight evaluations are still accessing.
+            // Restore the count before releasing: libdispatch traps on releasing
+            // a semaphore below its initial value.
+            for (int i = 0; i < ANE_SPLIT_INFLIGHT; ++i) dispatch_semaphore_wait(s->inflight, DISPATCH_TIME_FOREVER);
+            for (int i = 0; i < ANE_SPLIT_INFLIGHT; ++i) dispatch_semaphore_signal(s->inflight);
+        }
+        s->inflight = nil;
         if (s->client && s->model) {
             NSError *err = nil;
             [s->client unloadModel:s->model options:@{} qos:QOS_CLASS_USER_INITIATED error:&err];
@@ -500,13 +518,6 @@ void ane_split_destroy(AneSplit *s) {
             free_surf(&s->y[h]);
             s->event[h] = nil;
         }
-        if (s->inflight) {
-            // Wait for every queued evaluation, then restore the count: libdispatch traps on
-            // releasing a semaphore below its initial value.
-            for (int i = 0; i < ANE_SPLIT_INFLIGHT; ++i) dispatch_semaphore_wait(s->inflight, DISPATCH_TIME_FOREVER);
-            for (int i = 0; i < ANE_SPLIT_INFLIGHT; ++i) dispatch_semaphore_signal(s->inflight);
-        }
-        s->inflight = nil;
         s->order = nil;
         for (int h = 0; h < 2; ++h) {
         }

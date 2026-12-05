@@ -23,3 +23,13 @@ uint64_t dmlx_get_virtual_bytes(void) {
     if (kr != KERN_SUCCESS) return 0;
     return (uint64_t)info.virtual_size;
 }
+
+// Returns current process physical footprint in bytes (decreases on eviction), or 0 on failure.
+uint64_t dmlx_get_phys_footprint_bytes(void) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO,
+                                  (task_info_t)&info, &count);
+    if (kr != KERN_SUCCESS) return 0;
+    return (uint64_t)info.phys_footprint;
+}

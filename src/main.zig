@@ -59,6 +59,7 @@ const ChatCommand = struct {
 
 const ServerCommand = struct {
     model_path: []const u8,
+    host: []const u8 = "127.0.0.1",
     port: u16 = 8080,
     // Per-request generation ceiling (also the clamp for client max_tokens).
     // Agent harnesses request 16k; 256 silently truncated every long answer.
@@ -215,6 +216,7 @@ pub fn main(init: std.process.Init) !void {
         }
         const server_config = root.server.ServerConfig{
             .model_path = try catalog.resolveModelArg(allocator, init.io, cmd.model_path),
+            .host = cmd.host,
             .port = cmd.port,
             .max_tokens = cmd.max_tokens,
             .temperature = cmd.temperature,
@@ -426,6 +428,8 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
 
         if (std.mem.eql(u8, flag, "--model")) {
             cmd.model_path = try allocator.dupe(u8, value);
+        } else if (std.mem.eql(u8, flag, "--host")) {
+            cmd.host = try allocator.dupe(u8, value);
         } else if (std.mem.eql(u8, flag, "--port")) {
             cmd.port = try std.fmt.parseInt(u16, value, 10);
         } else if (std.mem.eql(u8, flag, "--max-tokens") or std.mem.eql(u8, flag, "--max_tokens")) {

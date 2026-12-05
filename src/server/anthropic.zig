@@ -372,7 +372,10 @@ pub fn handleAnthropicMessages(
     var max_tokens: u32 = 1024;
     if (root_obj.get("max_tokens")) |mt| {
         switch (mt) {
-            .integer => |v| max_tokens = @intCast(@max(1, v)),
+            .integer => |v| {
+                const clamped = std.math.clamp(v, 1, @as(i64, std.math.maxInt(u32)));
+                max_tokens = @intCast(clamped);
+            },
             else => {},
         }
     }
@@ -387,7 +390,7 @@ pub fn handleAnthropicMessages(
         else => null,
     } else null;
     const top_k: ?u32 = if (root_obj.get("top_k")) |t| switch (t) {
-        .integer => |v| @intCast(v),
+        .integer => |v| if (v < 0 or v > @as(i64, std.math.maxInt(u32))) 0 else @intCast(v),
         else => null,
     } else null;
     const want_stream = if (root_obj.get("stream")) |s| switch (s) {

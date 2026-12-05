@@ -28,8 +28,8 @@ pub fn greedy(logits: Array, allocator: std.mem.Allocator, temperature: f32) !u3
     const vocab_size = logits.size();
 
     var max_idx: usize = 0;
-    var max_val: f32 = data[0];
-    for (1..vocab_size) |i| {
+    var max_val: f32 = -std.math.inf(f32);
+    for (0..vocab_size) |i| {
         if (data[i] > max_val) {
             max_val = data[i];
             max_idx = i;
@@ -230,20 +230,28 @@ fn topKTopPSample(
         top[pos] = .{ .token = @intCast(i), .score = s };
     }
 
+    if (top_len == 0) return .{ .token = 0, .logprob = 0.0 };
     return sampleSorted(top[0..top_len], p, allocator, rand, want_support);
 }
 
 /// Softmax over `top` (descending scores), keep the top-p nucleus, sample.
 fn sampleSorted(top: []const ScoredToken, p: f32, allocator: std.mem.Allocator, rand: std.Random, want_support: bool) !SampleResult {
     const k_actual = top.len;
+    if (k_actual == 0) return .{ .token = 0, .logprob = 0.0 };
+    const max_score: f32 = top[0].score;
+    if (!std.math.isFinite(max_score)) {
+        return .{ .token = top[0].token, .logprob = 0.0 };
+    }
     var probs = try allocator.alloc(f32, k_actual);
     defer allocator.free(probs);
 
-    const max_score: f32 = top[0].score;
     var sum_exp: f32 = 0;
     for (0..k_actual) |i| {
         probs[i] = @exp(top[i].score - max_score);
         sum_exp += probs[i];
+    }
+    if (!(sum_exp > 0.0) or !std.math.isFinite(sum_exp)) {
+        return .{ .token = top[0].token, .logprob = 0.0 };
     }
     for (0..k_actual) |i| {
         probs[i] /= sum_exp;

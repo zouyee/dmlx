@@ -92,6 +92,41 @@ fn inkling2Loader(
     return inkling2_adapter.load(allocator, model_path, ctx, io);
 }
 
+/// Locate a speculative drafter directory by env override, `$DMLX_MODEL_HOME`,
+/// default dmlx cache, or legacy `~/models` directory. Returns an owned path or null.
+fn resolveDrafterDir(
+    allocator: std.mem.Allocator,
+    env_var: [:0]const u8,
+    slug: []const u8,
+    legacy_name: []const u8,
+) !?[]u8 {
+    if (std.c.getenv(env_var.ptr)) |d| {
+        const s = std.mem.span(d);
+        if (s.len > 0) return try allocator.dupe(u8, s);
+    }
+    var candidates: [3]?[]u8 = .{ null, null, null };
+    defer for (candidates) |c_opt| if (c_opt) |p| allocator.free(p);
+    if (std.c.getenv("DMLX_MODEL_HOME")) |mh| {
+        candidates[0] = try std.fs.path.join(allocator, &.{ std.mem.span(mh), slug });
+    }
+    if (std.c.getenv("HOME")) |home| {
+        const h = std.mem.span(home);
+        candidates[1] = try std.fs.path.join(allocator, &.{ h, ".cache", "dmlx", "models", slug });
+        candidates[2] = try std.fs.path.join(allocator, &.{ h, "models", legacy_name });
+    }
+    for (candidates) |c_opt| {
+        const path = c_opt orelse continue;
+        const cfg_path = try std.fs.path.join(allocator, &.{ path, "config.json" });
+        defer allocator.free(cfg_path);
+        const z = try allocator.dupeZ(u8, cfg_path);
+        defer allocator.free(z);
+        if (std.c.access(z.ptr, std.c.F_OK) == 0) {
+            return try allocator.dupe(u8, path);
+        }
+    }
+    return null;
+}
+
 const Qwen4VTableAdapter = struct {
     model: *qwen4.Qwen4ServingModel,
     allocator: std.mem.Allocator,
@@ -141,31 +176,7 @@ const Qwen4VTableAdapter = struct {
     },
 
     fn resolveDflash2Dir(allocator: std.mem.Allocator) !?[]u8 {
-        if (std.c.getenv("DMLX_QWEN4_DFLASH2_DIR")) |d| {
-            const s = std.mem.span(d);
-            if (s.len > 0) return try allocator.dupe(u8, s);
-        }
-        var candidates: [3]?[]u8 = .{ null, null, null };
-        defer for (candidates) |c_opt| if (c_opt) |p| allocator.free(p);
-        if (std.c.getenv("DMLX_MODEL_HOME")) |mh| {
-            candidates[0] = try std.fs.path.join(allocator, &.{ std.mem.span(mh), "qwen4-35b-a3b-dflash2" });
-        }
-        if (std.c.getenv("HOME")) |home| {
-            const h = std.mem.span(home);
-            candidates[1] = try std.fs.path.join(allocator, &.{ h, ".cache", "dmlx", "models", "qwen4-35b-a3b-dflash2" });
-            candidates[2] = try std.fs.path.join(allocator, &.{ h, "models", "Qwen4-35B-A3B-Dflash2" });
-        }
-        for (candidates) |c_opt| {
-            const path = c_opt orelse continue;
-            const cfg_path = try std.fs.path.join(allocator, &.{ path, "config.json" });
-            defer allocator.free(cfg_path);
-            const z = try allocator.dupeZ(u8, cfg_path);
-            defer allocator.free(z);
-            if (std.c.access(z.ptr, std.c.F_OK) == 0) {
-                return try allocator.dupe(u8, path);
-            }
-        }
-        return null;
+        return resolveDrafterDir(allocator, "DMLX_QWEN4_DFLASH2_DIR", "qwen4-35b-a3b-dflash2", "Qwen4-35B-A3B-Dflash2");
     }
 
     fn mtpEnable(ctx_ptr: *anyopaque, num_drafts: usize) anyerror!bool {
@@ -1867,10 +1878,12 @@ pub const Qwen38VTableAdapter = struct {
         }
         self.mtp_ops.num_drafts = num_drafts;
         if (self.mtp != null) return true;
-        const dir = blk: {
-            if (std.c.getenv("DMLX_QWEN38_MTP_DIR")) |d| break :blk std.mem.span(d);
-            break :blk default_mtp_drafter_dir;
+        const dir_owned = try resolveDrafterDir(self.allocator, "DMLX_QWEN38_MTP_DIR", "qwen3.8-27b-mtp-4bit", "Qwen3.8-27B-MTP-4bit") orelse {
+            std.log.warn("Qwen3.8 MTP drafter not found; pull qwen3.8-27b-mtp-4bit or set DMLX_QWEN38_MTP_DIR", .{});
+            return false;
         };
+        defer self.allocator.free(dir_owned);
+        const dir: []const u8 = dir_owned;
         std.log.info("Qwen3.8 MTP: loading drafter from {s} ({d} drafts/round)", .{ dir, num_drafts });
         const m = try self.allocator.create(qwen38_mtp.Qwen38Mtp);
         errdefer self.allocator.destroy(m);
@@ -3430,8 +3443,6 @@ pub const Qwen38VTableAdapter = struct {
         allocator.destroy(self);
     }
 };
-
-const default_mtp_drafter_dir = "/Users/zouyee/models/Qwen3.8-27B-MTP-4bit";
 
 fn qwen38Loader(
     allocator: std.mem.Allocator,

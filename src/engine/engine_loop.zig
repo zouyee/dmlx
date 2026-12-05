@@ -3928,8 +3928,9 @@ pub const EngineLoop = struct {
             if (gpu_round) |round| {
                 k = round.k;
                 rejected = k < drafts.items.len;
-                for (drafts.items[0..k]) |d| {
+                for (drafts.items[0..k], 0..) |d, j| {
                     if (generation_mod.isStopToken(d, gen_config.stop_tokens)) {
+                        k = j + 1;
                         stop_in_drafts = true;
                         break;
                     }
@@ -3939,8 +3940,9 @@ pub const EngineLoop = struct {
                 // the stop-token scan runs on the host.
                 k = gk;
                 rejected = k < drafts.items.len;
-                for (drafts.items[0..k]) |d| {
+                for (drafts.items[0..k], 0..) |d, j| {
                     if (generation_mod.isStopToken(d, gen_config.stop_tokens)) {
+                        k = j + 1;
                         stop_in_drafts = true;
                         break;
                     }
