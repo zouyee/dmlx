@@ -3280,44 +3280,80 @@ pub const EngineLoop = struct {
                 break;
             }
 
-            // ---- DFlash2 tree verify round ----
+            // ---- DFlash2/DSpine tree verify round ----
             if (tree_mode) tree_blk: {
                 const anchor = t_next.token;
                 const round_draft_ns0 = prof_draft_ns;
                 const round_verify_ns0 = prof_verify_ns;
-                var dt = if (!greedy and mtp.draftTreeSampled != null)
-                    mtp.draftTreeSampled.?(self.model.ptr, anchor, df2_tree_max_nodes, df2_tree_children, req.sampler.temperature, tree_sample_seed) catch |err| {
-                        std.log.warn("EngineLoop: DF2 sampled tree draft failed ({}); falling back to chain rounds", .{err});
-                        tree_mode = false;
-                        break :tree_blk;
-                    }
-                else
-                    mtp.draftTree.?(self.model.ptr, anchor, df2_tree_max_nodes, df2_tree_children) catch |err| {
-                        std.log.warn("EngineLoop: DF2 tree draft failed ({}); falling back to chain rounds", .{err});
-                        tree_mode = false;
-                        break :tree_blk;
-                    };
-                defer dt.deinit();
                 var ttoks = std.ArrayList(u32).empty;
                 defer ttoks.deinit(allocator);
                 var tpars = std.ArrayList(i32).empty;
                 defer tpars.deinit(allocator);
                 var tposs = std.ArrayList(i32).empty;
                 defer tposs.deinit(allocator);
-                ttoks.appendSlice(allocator, dt.tokens) catch break;
-                tpars.appendSlice(allocator, dt.parents) catch break;
-                tposs.appendSlice(allocator, dt.positions) catch break;
-                if (tree_copies) {
-                    const ng = speculative_mod.NgramDrafter{ .n = 3 };
-                    if (ng.propose(context.items, 8, allocator)) |copy| {
-                        defer allocator.free(copy);
-                        const budget = df2_tree_max_nodes -| ttoks.items.len;
-                        const take = @min(@min(copy.len, budget), df2_tree_max_depth);
-                        for (copy[0..take], 0..) |ct, j| {
-                            const parent: i32 = if (j == 0) -1 else @as(i32, @intCast(ttoks.items.len - 1));
-                            ttoks.append(allocator, ct) catch break;
-                            tpars.append(allocator, parent) catch break;
-                            tposs.append(allocator, @intCast(dt.anchor_pos + 1 + @as(i64, @intCast(j)))) catch break;
+
+                // Tencent DSpine CopyIndex (copy_min=12, min_avail=4, copy_max=df2_tree_max_nodes):
+                // When the last 12 tokens occurred earlier in context (prompt + generated),
+                // propose the exact continuation chain and skip the drafter GPU pass completely.
+                // 100% lossless in both greedy and sampled modes.
+                var used_copy_index = false;
+                if (std.c.getenv("DMLX_NO_TREE_COPY_INDEX") == null and context.items.len >= 16) {
+                    const copy_min: usize = 12;
+                    const clen = context.items.len;
+                    const suffix = context.items[clen - copy_min .. clen];
+                    const last_tok = suffix[copy_min - 1];
+                    var end_i: usize = clen - 1;
+                    while (end_i >= copy_min) {
+                        end_i -= 1;
+                        if (context.items[end_i] == last_tok) {
+                            const start_i = end_i + 1 - copy_min;
+                            if (std.mem.eql(u32, context.items[start_i .. end_i + 1], suffix)) {
+                                const avail = clen - (end_i + 1);
+                                if (avail >= 4) {
+                                    const take = @min(avail, df2_tree_max_nodes);
+                                    const anchor_pos_i64: i64 = @intCast(clen - 1);
+                                    for (0..take) |j| {
+                                        ttoks.append(allocator, context.items[end_i + 1 + j]) catch break;
+                                        tpars.append(allocator, if (j == 0) -1 else @as(i32, @intCast(j - 1))) catch break;
+                                        tposs.append(allocator, @intCast(anchor_pos_i64 + 1 + @as(i64, @intCast(j)))) catch break;
+                                    }
+                                    used_copy_index = (ttoks.items.len > 0);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (!used_copy_index) {
+                    var dt = if (!greedy and mtp.draftTreeSampled != null)
+                        mtp.draftTreeSampled.?(self.model.ptr, anchor, df2_tree_max_nodes, df2_tree_children, req.sampler.temperature, tree_sample_seed) catch |err| {
+                            std.log.warn("EngineLoop: DF2 sampled tree draft failed ({}); falling back to chain rounds", .{err});
+                            tree_mode = false;
+                            break :tree_blk;
+                        }
+                    else
+                        mtp.draftTree.?(self.model.ptr, anchor, df2_tree_max_nodes, df2_tree_children) catch |err| {
+                            std.log.warn("EngineLoop: DF2 tree draft failed ({}); falling back to chain rounds", .{err});
+                            tree_mode = false;
+                            break :tree_blk;
+                        };
+                    defer dt.deinit();
+                    ttoks.appendSlice(allocator, dt.tokens) catch break;
+                    tpars.appendSlice(allocator, dt.parents) catch break;
+                    tposs.appendSlice(allocator, dt.positions) catch break;
+                    if (tree_copies) {
+                        const ng = speculative_mod.NgramDrafter{ .n = 3 };
+                        if (ng.propose(context.items, 8, allocator)) |copy| {
+                            defer allocator.free(copy);
+                            const budget = df2_tree_max_nodes -| ttoks.items.len;
+                            const take = @min(@min(copy.len, budget), df2_tree_max_depth);
+                            for (copy[0..take], 0..) |ct, j| {
+                                const parent: i32 = if (j == 0) -1 else @as(i32, @intCast(ttoks.items.len - 1));
+                                ttoks.append(allocator, ct) catch break;
+                                tpars.append(allocator, parent) catch break;
+                                tposs.append(allocator, @intCast(dt.anchor_pos + 1 + @as(i64, @intCast(j)))) catch break;
+                            }
                         }
                     }
                 }
@@ -3396,12 +3432,8 @@ pub const EngineLoop = struct {
                         break;
                     }
                 }
-                var hidden_next: ?Array = mtp.verifyTreeHidden.?(self.model.ptr, vh, cur) catch {
-                    mtp.rollbackTree.?(self.model.ptr, vh);
-                    tree_mode = false;
-                    break :tree_blk;
-                };
-                defer if (hidden_next) |hn| hn.deinit();
+                // In tree_mode, draftTree never uses hidden_next (only the non-tree fallback does),
+                // so skip verifyTreeHidden to avoid copying 82 KB + 3 MLX lazy ops every round!
                 prof_lap(prof_now, &prof_last, &prof_accept_ns);
                 mtp.commitTree.?(self.model.ptr, vh, path.items);
                 prof_lap(prof_now, &prof_last, &prof_commit_ns);
@@ -3445,9 +3477,6 @@ pub const EngineLoop = struct {
                 context.append(allocator, t_next.token) catch break;
                 if (streamer) |*s2| s2.emit(t_next.token);
                 total_generated += 1;
-                hidden.deinit();
-                hidden = hidden_next.?;
-                hidden_next = null;
                 if (generation_mod.isStopToken(t_next.token, gen_config.stop_tokens)) {
                     stopped = true;
                     finish = .stop;
