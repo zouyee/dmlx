@@ -988,21 +988,24 @@ int dflash2_native_dspine_draft_front(
                 }
             }
 
-            // o_proj -> buf_branch, then buf_h += buf_branch
+            // o_proj -> buf_branch, then fused (buf_h += buf_branch) + post_attn_ln -> buf_xn
             df2_enc_qmm_k4096(enc, e->pso_qmm_k4096, e->buf_attn_out, &wl->o_proj, e->buf_branch, L, e->H);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            [enc setComputePipelineState:e->pso_dspine_add_res];
-            [enc setBuffer:e->buf_h offset:0 atIndex:0];
-            [enc setBuffer:e->buf_branch offset:0 atIndex:1];
-            [enc setBytes:&H length:sizeof(H) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 255u) / 256u), (NSUInteger)L, 1)
-                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            {
+                uint32_t arp[2] = {H, eps_bits};
+                [enc setComputePipelineState:e->pso_dspine_add_res];
+                [enc setBuffer:e->buf_h offset:0 atIndex:0];
+                [enc setBuffer:e->buf_branch offset:0 atIndex:1];
+                [enc setBuffer:wl->post_attn_ln.buf offset:wl->post_attn_ln.offset atIndex:2];
+                [enc setBuffer:e->buf_xn offset:0 atIndex:3];
+                [enc setBytes:arp length:sizeof(arp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)L, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            // MLP sublayer: post_attn_ln -> fused SwiGLU (BN=16, WK=8!) -> down_proj -> buf_branch
-            df2_enc_rmsnorm(enc, e->pso_rmsnorm, e->buf_h, wl->post_attn_ln, e->buf_xn, H, e->rms_eps, 0, (uint32_t)L);
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            // MLP sublayer: fused SwiGLU (BN=16, WK=8!) -> down_proj -> buf_branch
 
             [enc setComputePipelineState:e->pso_swiglu_k5120];
             [enc setBuffer:e->buf_xn offset:0 atIndex:0];

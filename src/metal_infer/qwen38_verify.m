@@ -693,8 +693,8 @@ int qwen38_native_verify_tree(
                 [enc setBuffer:eng->buf_dfs_save offset:0 atIndex:8];
                 [enc setBuffer:eng->buf_gdn_y offset:0 atIndex:9];
                 [enc setBytes:&n_steps length:sizeof(n_steps) atIndex:10];
-                [enc dispatchThreadgroups:MTLSizeMake(1, 128, 48)
-                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 32, 48)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 BARRIER();
 
                 // Fused GDN verify tail (RMSNorm + SiLU(z) gate) -> bf16

@@ -1651,7 +1651,8 @@ pub fn selectTreeFromTableHost(
     // 3. Best-First Speculative Tree (matches DFlash2 selectTreeBestFirstHost)
     const sampled = temperature > 0.0;
     const inv_temp: f32 = if (sampled) 1.0 / @max(temperature, 1e-6) else 1.0;
-    const tau: f32 = 1.5;
+    const tau_0: f32 = 1.35;
+    const tau_deep: f32 = 1.65;
     const noise_w: f32 = 0.7;
 
     var noise_buf: ?[]f32 = null;
@@ -1746,7 +1747,7 @@ pub fn selectTreeFromTableHost(
         0.0,
         inv_temp,
         noise_w,
-        tau,
+        tau_0,
     );
 
     var tokens = std.ArrayList(u32).empty;
@@ -1789,7 +1790,7 @@ pub fn selectTreeFromTableHost(
                 cur.value,
                 inv_temp,
                 noise_w,
-                tau,
+                tau_deep,
             );
         }
     }

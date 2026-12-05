@@ -1041,16 +1041,41 @@ kernel void df2_topk_merge(
 // 8. DSpine Native Single-CB Bridge + Exact-Sender Table Kernels
 // ============================================================
 
+// Fused residual add + RMSNorm: dst[row] += addend[row], out_normed[row] = rmsnorm(dst[row], norm_w)
+// Grid: (L, 1, 1), TG: (256, 1, 1)
 kernel void dspine_add_residual(
     device bfloat16_t* dst          [[buffer(0)]],
     const device bfloat16_t* addend [[buffer(1)]],
-    constant uint* params           [[buffer(2)]], // [H]
-    uint2 gid                       [[thread_position_in_grid]]
+    const device float* norm_w      [[buffer(2)]],
+    device bfloat16_t* out_normed   [[buffer(3)]],
+    constant uint* params           [[buffer(4)]], // [H, eps_bits]
+    uint tid                        [[thread_index_in_threadgroup]],
+    uint tgid                       [[threadgroup_position_in_grid]]
 ) {
     const uint H = params[0];
-    if (gid.x >= H) return;
-    const ulong idx = ulong(gid.y) * ulong(H) + ulong(gid.x);
-    dst[idx] = bfloat16_t(float(dst[idx]) + float(addend[idx]));
+    const float eps = as_type<float>(params[1]);
+    const ulong base = ulong(tgid) * ulong(H);
+    float ss = 0.0f;
+    for (uint i = tid; i < H; i += 256u) {
+        bfloat16_t rv = bfloat16_t(float(dst[base + i]) + float(addend[base + i]));
+        dst[base + i] = rv;
+        float fv = float(rv);
+        ss += fv * fv;
+    }
+    ss = simd_sum(ss);
+    threadgroup float sh[8];
+    if ((tid & 31u) == 0u) sh[tid >> 5] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float s2 = (tid < 8u) ? sh[tid] : 0.0f;
+        s2 = simd_sum(s2);
+        if (tid == 0u) sh[0] = rsqrt(s2 / float(H) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = sh[0];
+    for (uint i = tid; i < H; i += 256u) {
+        out_normed[base + i] = bfloat16_t(float(dst[base + i]) * inv * norm_w[i]);
+    }
 }
 
 // Coalesced multi-row BF16 GEMM: Y[M, N] = X[M, K] @ W[N, K]^T

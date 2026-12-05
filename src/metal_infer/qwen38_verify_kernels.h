@@ -592,48 +592,43 @@ kernel void q38_gdn_tree_dfs_rec(
     const device int* dfs_save   [[buffer(8)]],
     device float* y              [[buffer(9)]],
     constant int* n_steps_in     [[buffer(10)]],
-    uint dk                      [[thread_index_in_threadgroup]],
-    uint3 gid                    [[thread_position_in_grid]]
+    uint tid                     [[thread_index_in_threadgroup]], // 0..127 (4 simdgroups = 4 dv rows)
+    uint3 tgid                   [[threadgroup_position_in_grid]] // (1, dv_tile=0..31, hv=0..47)
 ) {
     constexpr uint HV = 48, D = 128, HVD = 6144;
-    const uint hv = gid.z;
-    const uint dv = gid.y;
+    const uint hv = tgid.z;
+    const uint dv = tgid.y * 4u + (tid >> 5);
+    const uint dk = tid & 31u;
     const int n_steps = n_steps_in[0];
-    const device float* i_state = s_in + (hv * D + dv) * D;
-    float state[4];
-    float stk[4][4];
+    const device float4* i_state = (const device float4*)(s_in + (hv * D + dv) * D);
+    float4 state = float4(0.0f);
+    float4 stk[4];
 
     for (int step = 0; step < n_steps; ++step) {
         const int ld = dfs_load[step];
         if (ld == -1) {
-            for (int i = 0; i < 4; ++i) state[i] = i_state[4 * dk + i];
+            state = i_state[dk];
         } else if (ld >= 0) {
-            for (int i = 0; i < 4; ++i) state[i] = stk[ld][i];
+            state = stk[ld];
         }
         const int node = dfs_node[step];
         const uint tok_base = uint(node) * HVD + hv * D;
         const uint h_idx = uint(node) * HV + hv;
         const float gh = g[h_idx];
         const float bh = beta[h_idx];
-        float kv = 0.0f;
-        for (int i = 0; i < 4; ++i) {
-            const uint s_idx = 4 * dk + i;
-            state[i] = state[i] * gh;
-            kv += state[i] * k[tok_base + s_idx];
-        }
-        kv = simd_sum(kv);
+        const float4 k4 = *((const device float4*)(k + tok_base + 4u * dk));
+        const float4 q4 = *((const device float4*)(q + tok_base + 4u * dk));
+        state *= gh;
+        const float4 prod_k = state * k4;
+        float kv = simd_sum((prod_k.x + prod_k.y) + (prod_k.z + prod_k.w));
         const float delta = (v[tok_base + dv] - kv) * bh;
-        float out = 0.0f;
-        for (int i = 0; i < 4; ++i) {
-            const uint s_idx = 4 * dk + i;
-            state[i] = state[i] + k[tok_base + s_idx] * delta;
-            out += state[i] * q[tok_base + s_idx];
-        }
-        out = simd_sum(out);
-        if (dk == 0) y[tok_base + dv] = out;
+        state = fma(k4, float4(delta), state);
+        const float4 prod_q = state * q4;
+        float out = simd_sum((prod_q.x + prod_q.y) + (prod_q.z + prod_q.w));
+        if (dk == 0u) y[tok_base + dv] = out;
         const int sv = dfs_save[step];
         if (sv >= 0) {
-            for (int i = 0; i < 4; ++i) stk[sv][i] = state[i];
+            stk[sv] = state;
         }
     }
 }
