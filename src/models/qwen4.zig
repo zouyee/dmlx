@@ -2407,6 +2407,32 @@ pub const Qwen4ServingModel = struct {
         image_features: []const Array,
         image_blocks: []const [3]i32,
     ) !Array {
+        return self.forwardVisionPrefillInner(ids, image_features, image_blocks, null);
+    }
+
+    /// Multimodal prefill with DFlash2 tapped hidden capture.
+    pub fn forwardVisionPrefillTapped(
+        self: *Qwen4ServingModel,
+        ids: []const u32,
+        image_features: []const Array,
+        image_blocks: []const [3]i32,
+        tap_ids: []const usize,
+    ) !struct { logits: Array, tap_hidden: Array } {
+        var tap = HiddenTap.init(tap_ids);
+        defer tap.deinit();
+        var logits = try self.forwardVisionPrefillInner(ids, image_features, image_blocks, &tap);
+        errdefer logits.deinit();
+        const th = try tap.finish(self.ctx);
+        return .{ .logits = logits, .tap_hidden = th };
+    }
+
+    fn forwardVisionPrefillInner(
+        self: *Qwen4ServingModel,
+        ids: []const u32,
+        image_features: []const Array,
+        image_blocks: []const [3]i32,
+        tap: ?*HiddenTap,
+    ) !Array {
         self.reset();
 
         var mrope_res = try qwen38_mrope.computePositionIds(
@@ -2464,7 +2490,7 @@ pub const Qwen4ServingModel = struct {
         defer h0.deinit();
 
         self.rope_delta = mrope_res.rope_delta;
-        return self.forwardFromEmbed(h0, ids, true, null, true, mrope_tabs, block_mrope_opt, null, null);
+        return self.forwardFromEmbed(h0, ids, true, null, true, mrope_tabs, block_mrope_opt, tap, null);
     }
 
     fn forwardChunk(

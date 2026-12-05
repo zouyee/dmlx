@@ -124,6 +124,7 @@ const Qwen4VTableAdapter = struct {
     mtp_ops: generation.MtpOps = .{
         .enable = &mtpEnable,
         .prefill = &mtpPrefill,
+        .prefillVision = &mtpPrefillVision,
         .draft = &mtpDraft,
         .draftGreedy = &mtpDraftGreedy,
         .verify = &mtpVerify,
@@ -416,6 +417,54 @@ const Qwen4VTableAdapter = struct {
         const flat_logits = try ops.astype(self.model.ctx, flat_bf16, .float32);
         // Materialize the DFlash2 KV ring right here at the end of prefill (batched with
         // flat_logits) so decode round 1 doesn't stall evaluating the prefill observe graph.
+        if (self.df2_native != null) {
+            const ring = &self.df2_ctx.?;
+            const vec = c.c.mlx_vector_array_new();
+            defer _ = c.c.mlx_vector_array_free(vec);
+            _ = c.c.mlx_vector_array_append_value(vec, flat_logits.inner);
+            for (0..5) |l| {
+                _ = c.c.mlx_vector_array_append_value(vec, ring.keys[l].inner);
+                _ = c.c.mlx_vector_array_append_value(vec, ring.values[l].inner);
+            }
+            try c.check(c.c.mlx_eval(vec));
+            self.df2_ring_ready = true;
+        }
+        const dummy_h = try Array.zeros(self.allocator, &[_]i32{ 1, 1 }, .bfloat16);
+        return .{ .logits = flat_logits, .hidden = dummy_h };
+    }
+
+    fn mtpPrefillVision(ctx_ptr: *anyopaque, ids: []const u32, vision: generation.VisionData) anyerror!generation.MtpStepOut {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const m = self.dflash2 orelse return error.DFlash2NotEnabled;
+        self.df2_ctx.?.reset();
+        self.df2_block_len = 0;
+        self.df2_block_idx = 0;
+        self.df2_ring_ready = false;
+        self.df2_use_subset = (self.df2_native != null or self.df2_subset_lm_head != null);
+        if (self.df2_use_subset) {
+            for (ids) |id| {
+                if (id >= 98304 and id < 248000) {
+                    self.df2_use_subset = false;
+                    break;
+                }
+            }
+        }
+
+        const tap_ids = m.cfg.target_layer_ids[0..m.cfg.target_layer_count];
+        const feats = [_]Array{vision.features};
+        var out = try self.model.forwardVisionPrefillTapped(ids, &feats, vision.blocks, tap_ids);
+        defer out.tap_hidden.deinit();
+        errdefer out.logits.deinit();
+        try self.df2_ctx.?.observe(out.tap_hidden);
+        self.start_pos = ids.len;
+
+        const vocab: i32 = out.logits.shape()[2];
+        var flat_bf16 = try ops.reshape(self.model.ctx, out.logits, &[_]i32{vocab});
+        out.logits.deinit();
+        defer flat_bf16.deinit();
+        const flat_logits = try ops.astype(self.model.ctx, flat_bf16, .float32);
         if (self.df2_native != null) {
             const ring = &self.df2_ctx.?;
             const vec = c.c.mlx_vector_array_new();
