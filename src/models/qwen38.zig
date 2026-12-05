@@ -1923,8 +1923,27 @@ pub const Qwen38ServingModel = struct {
     }
 
     fn initAneSplit(self: *Qwen38ServingModel) void {
-        if (@import("builtin").is_test) return;
-        if (std.c.getenv("DMLX_ANE_SPLIT") == null) return;
+        const builtin = @import("builtin");
+        if (builtin.is_test) return;
+        if (comptime builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return;
+        if (std.c.getenv("DMLX_ANE") orelse std.c.getenv("DMLX_ANE_SPLIT")) |v| {
+            const s = std.mem.span(v);
+            if (std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "off") or
+                std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "no"))
+            {
+                std.log.info("qwen38: ANE two-step FFN prefill disabled by config ({s})", .{s});
+                return;
+            }
+        }
+        // Hardware memory guard: Qwen3.8-27B 4-bit (~15 GB) + ANE surfaces needs >= 32 GB host RAM.
+        var mem_bytes: u64 = 0;
+        var mem_len: usize = @sizeOf(u64);
+        if (std.c.sysctlbyname("hw.memsize", &mem_bytes, &mem_len, null, 0) == 0 and
+            mem_bytes < 32 * 1024 * 1024 * 1024)
+        {
+            std.log.info("qwen38: ANE split skipped: host RAM {d} GB < 32 GB minimum", .{mem_bytes / (1024 * 1024 * 1024)});
+            return;
+        }
         const cfg = self.cfg;
         if (self.layers.len != 64 or cfg.hidden_size != ane_split_mod.hidden or cfg.intermediate_size != ane_split_mod.intermediate) {
             std.log.warn("qwen38: ANE split needs hidden 5120 / intermediate 17408 / 64 layers; disabled", .{});
