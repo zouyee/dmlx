@@ -1602,6 +1602,7 @@ pub const Qwen38VTableAdapter = struct {
         self.mtp_ops.commitTree = &mtpCommitTree;
         self.mtp_ops.rollbackTree = &mtpRollbackTree;
         self.mtp_ops.draftTree = &mtpDraftTree;
+        self.mtp_ops.draftTreeSampled = &mtpDraftTreeSampled;
         self.mtp_ops.verifyTreeArgmax = &mtpVerifyTreeArgmax;
         self.mtp_ops.verifyTreeSample = &mtpVerifyTreeSample;
         self.mtp_ops.verifyTreeHidden = &mtpVerifyTreeHidden;
@@ -2749,27 +2750,51 @@ pub const Qwen38VTableAdapter = struct {
         const self: *Qwen38VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        if (self.dspine != null) {
+        if (self.dspine) |m| {
+            const ctx = self.model.ctx;
             const anchor_pos: i64 = self.dspine_ctx.?.fed;
-            try self.dspineComputeBlock(anchor);
-            const n = @min(max_nodes, self.dspine_block_len);
-            const toks = try self.allocator.alloc(u32, n);
-            errdefer self.allocator.free(toks);
-            const pars = try self.allocator.alloc(i32, n);
-            errdefer self.allocator.free(pars);
-            const poss = try self.allocator.alloc(i32, n);
-            errdefer self.allocator.free(poss);
-            for (0..n) |i| {
-                toks[i] = self.dspine_block[i];
-                pars[i] = if (i == 0) -1 else @as(i32, @intCast(i - 1));
-                poss[i] = @intCast(anchor_pos + 1 + @as(i64, @intCast(i)));
+            if (anchor >= @as(u32, @intCast(df2_vocab_split)) and anchor < @as(u32, @intCast(df2_vocab_trail))) {
+                self.dspine_use_subset = false;
             }
+            var blk_out = try qwen38_dspine.forwardBlock(
+                self.allocator,
+                ctx,
+                m,
+                &self.dspine_ctx.?,
+                self.model.embed_table_bf16.?,
+                anchor,
+                self.dspine_served_block,
+            );
+            defer blk_out.deinit();
+
+            const full_lm = self.mtpLmHead();
+            const use_sub = self.dspine_use_subset and self.df2_subset_lm_head != null;
+            const pass1_lm = if (use_sub) self.df2_subset_lm_head.? else full_lm;
+            const v_split: i32 = if (use_sub) df2_vocab_split else 0;
+            const v_gap: i32 = if (use_sub) df2_vocab_trail - df2_vocab_split else 0;
+
+            var tree = try qwen38_dspine.selectTreeBestFirst(
+                self.allocator,
+                ctx,
+                m,
+                &blk_out,
+                full_lm,
+                pass1_lm,
+                v_split,
+                v_gap,
+                anchor_pos,
+                max_nodes,
+                children,
+                temperature,
+                seed,
+            );
+            tree.allocator.free(tree.depth);
             return .{
-                .tokens = toks,
-                .parents = pars,
-                .positions = poss,
+                .tokens = tree.tokens,
+                .parents = tree.parents,
+                .positions = tree.positions,
                 .anchor_pos = anchor_pos,
-                .allocator = self.allocator,
+                .allocator = tree.allocator,
             };
         }
         if (self.dflash2 == null and self.dspine == null) return error.TreeVerifyUnavailable;
@@ -2970,14 +2995,18 @@ pub const Qwen38VTableAdapter = struct {
         }
         if (self.dspine != null and accepted_path.len > 0) {
             if (v.tap_hidden) |th| {
-                const cols = th.shape()[2];
-                const sl = ops.slice(self.model.ctx, th, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, @intCast(accepted_path.len), cols }, &[_]i32{ 1, 1, 1 }) catch null;
-                if (sl) |s_arr| {
-                    defer s_arr.deinit();
-                    self.dspine_ctx.?.observe(s_arr) catch |err| {
-                        std.log.warn("Qwen3.8 DSpine: tree commit observe failed ({})", .{err});
-                    };
-                }
+                var path_buf: [16]i32 = undefined;
+                const plen = @min(accepted_path.len, path_buf.len);
+                for (accepted_path[0..plen], 0..) |r, j| path_buf[j] = @intCast(r);
+                if (Array.fromData(self.allocator, i32, path_buf[0..plen], &[_]i32{@intCast(plen)})) |idx_arr| {
+                    defer idx_arr.deinit();
+                    if (shape_mod.takeAxis(self.model.ctx, th, idx_arr, 1)) |gathered| {
+                        defer gathered.deinit();
+                        self.dspine_ctx.?.observe(gathered) catch |err| {
+                            std.log.warn("Qwen3.8 DSpine: tree commit observe failed ({})", .{err});
+                        };
+                    } else |_| {}
+                } else |_| {}
             }
             self.dspine_block_len = 0;
             self.dspine_block_idx = 0;

@@ -37,6 +37,7 @@ const safetensors_reader = @import("mlx").safetensors_reader;
 const glm53 = @import("glm53.zig");
 const qwen38_mtp = @import("qwen38_mtp.zig");
 const qwen38_dflash2 = @import("qwen38_dflash2.zig");
+const accept_gpu = @import("../engine/accept_gpu.zig");
 const verify_qmm = @import("verify_qmm.zig");
 
 const Array = array_mod.Array;
@@ -1074,4 +1075,348 @@ pub fn refineGreedy(
     for (0..P_usize) |i| out_tokens[i] = @intCast(host_toks[i]);
     _ = allocator;
     return P_usize;
+}
+
+/// Batched exact-sender refinement table + Best-First Speculative Tree (`DraftTree`).
+/// Computes the full `[P - 1, K, K]` exact-sender conditional logit table in ONE batched GPU pass
+/// (matching `dspine_mlx/propose.py:sampled_table`) and builds a `max_nodes` Best-First tree
+/// supporting both greedy (`temperature == 0`) and keyed Gumbel-Max sampled (`temperature > 0`).
+pub fn selectTreeBestFirst(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    m: *const DSpine,
+    block_out: *const BlockForwardOut,
+    full_lm: MtpLinear,
+    pass1_lm: MtpLinear,
+    vocab_split: i32,
+    vocab_gap: i32,
+    anchor_pos: i64,
+    max_nodes: usize,
+    children: usize,
+    temperature: f32,
+    seed: u64,
+) !qwen38_dflash2.DraftTree {
+    const T: i32 = block_out.hidden.shape()[1];
+    const P_usize: usize = @intCast(T - 1);
+    const P: i32 = T - 1;
+    const Pm1: i32 = P - 1;
+    const H: i32 = @intCast(m.cfg.hidden_size);
+    const C: i32 = @intCast(m.cfg.code_size);
+    const R: i32 = @intCast(m.cfg.rank);
+    const K: i32 = @intCast(m.cfg.head_topk);
+    const K_usize: usize = @intCast(K);
+
+    // 1. Pass-1 logits on hidden[1..T] -> top-K candidates [1, P, K]
+    var draft_h = try ops.slice(ctx, block_out.hidden, &[_]i32{ 0, 1, 0 }, &[_]i32{ 1, T, H }, &[_]i32{ 1, 1, 1 });
+    defer draft_h.deinit();
+
+    var logits1 = blk: {
+        verify_qmm.arm();
+        defer verify_qmm.disarm();
+        break :blk try pass1_lm.apply(ctx, draft_h);
+    };
+    defer logits1.deinit();
+
+    var cand_i32: Array = undefined; // [1, P, K] i32
+    var top1_vals: Array = undefined; // [1, P, K] f32
+    if (try qwen38_dflash2.topkMetalPub(ctx, logits1, K, vocab_split, vocab_gap)) |tk| {
+        cand_i32 = tk.ids;
+        top1_vals = tk.vals;
+    } else {
+        const V = logits1.shape()[2];
+        var order = try sort_mod.argsortAxis(ctx, logits1, -1);
+        defer order.deinit();
+        var top_k = try ops.slice(ctx, order, &[_]i32{ 0, 0, V - K }, &[_]i32{ 1, P, V }, &[_]i32{ 1, 1, 1 });
+        defer top_k.deinit();
+        cand_i32 = try ops.astype(ctx, top_k, .int32);
+        errdefer cand_i32.deinit();
+        top1_vals = try shape_mod.takeAlongAxis(ctx, logits1, cand_i32, -1);
+    }
+    defer cand_i32.deinit();
+    defer top1_vals.deinit();
+
+    var cand_2d = try ops.reshape(ctx, cand_i32, &[_]i32{ P, K }); // [P, K] i32
+    defer cand_2d.deinit();
+    var top1_2d = try ops.reshape(ctx, top1_vals, &[_]i32{ P, K }); // [P, K] f32
+    defer top1_2d.deinit();
+
+    // 2. Batched exact-sender refinement table for positions 1..P-1: table [P-1, K, K] f32
+    var table_opt: ?Array = null;
+    defer if (table_opt) |*tb| tb.deinit();
+    if (Pm1 > 0) {
+        const nk: i32 = Pm1 * K;
+        var sid_2d = try ops.slice(ctx, cand_2d, &[_]i32{ 0, 0 }, &[_]i32{ Pm1, K }, &[_]i32{ 1, 1 });
+        defer sid_2d.deinit();
+        var sid_flat = try ops.reshape(ctx, sid_2d, &[_]i32{nk});
+        defer sid_flat.deinit();
+
+        var cb_bf16 = try shape_mod.takeAxis(ctx, m.bridge.codebook, sid_flat, 0); // [nk, C] bf16
+        defer cb_bf16.deinit();
+        var cb_f32 = try ops.astype(ctx, cb_bf16, .float32);
+        defer cb_f32.deinit();
+        var sqrt_c = try ops.scalarF32(ctx, @sqrt(@as(f32, @floatFromInt(C))));
+        defer sqrt_c.deinit();
+        var e_f32 = try ops.multiply(ctx, cb_f32, sqrt_c);
+        defer e_f32.deinit();
+        var e_bf16 = try ops.astype(ctx, e_f32, .bfloat16);
+        defer e_bf16.deinit();
+
+        var pg_bf16 = try ops.matmul(ctx, e_bf16, m.bridge.pred_gate_w_t); // [nk, R]
+        defer pg_bf16.deinit();
+        var pg_f32 = try ops.astype(ctx, pg_bf16, .float32);
+        defer pg_f32.deinit();
+        var pg_3d = try ops.reshape(ctx, pg_f32, &[_]i32{ Pm1, K, R });
+        defer pg_3d.deinit();
+
+        var pv_bf16 = try ops.matmul(ctx, e_bf16, m.bridge.prev_w_t); // [nk, R]
+        defer pv_bf16.deinit();
+        var pv_f32 = try ops.astype(ctx, pv_bf16, .float32);
+        defer pv_f32.deinit();
+        var pv_3d = try ops.reshape(ctx, pv_f32, &[_]i32{ Pm1, K, R });
+        defer pv_3d.deinit();
+
+        var q_tail_2d = try ops.slice(ctx, block_out.stash.q, &[_]i32{ 2, 0 }, &[_]i32{ T, R }, &[_]i32{ 1, 1 });
+        defer q_tail_2d.deinit();
+        var q_tail_3d = try ops.reshape(ctx, q_tail_2d, &[_]i32{ Pm1, 1, R });
+        defer q_tail_3d.deinit();
+
+        var sum1 = try ops.add(ctx, q_tail_3d, pg_3d);
+        defer sum1.deinit();
+        var sum2 = try ops.add(ctx, sum1, m.bridge.gate_bias_f32);
+        defer sum2.deinit();
+        var gate = try ops.sigmoid(ctx, sum2);
+        defer gate.deinit();
+        var msg_3d = try ops.multiply(ctx, gate, pv_3d);
+        defer msg_3d.deinit();
+        var msg_bf16 = try ops.astype(ctx, msg_3d, .bfloat16);
+        defer msg_bf16.deinit();
+        var msg_2d = try ops.reshape(ctx, msg_bf16, &[_]i32{ nk, R });
+        defer msg_2d.deinit();
+
+        var delta_2d = try ops.matmul(ctx, msg_2d, m.bridge.write_weights_t[4]); // [nk, H]
+        defer delta_2d.deinit();
+        var delta_f32 = try ops.astype(ctx, delta_2d, .float32);
+        defer delta_f32.deinit();
+        var delta_3d = try ops.reshape(ctx, delta_f32, &[_]i32{ Pm1, K, H });
+        defer delta_3d.deinit();
+
+        var rms_2d = try ops.slice(ctx, block_out.stash.rms, &[_]i32{ 2, 0 }, &[_]i32{ T, 1 }, &[_]i32{ 1, 1 });
+        defer rms_2d.deinit();
+        var rms_3d = try ops.reshape(ctx, rms_2d, &[_]i32{ Pm1, 1, 1 });
+        defer rms_3d.deinit();
+        var sc_delta = try ops.multiply(ctx, rms_3d, delta_3d);
+        defer sc_delta.deinit();
+
+        var raw_2d = try ops.slice(ctx, block_out.stash.raw, &[_]i32{ 2, 0 }, &[_]i32{ T, H }, &[_]i32{ 1, 1 });
+        defer raw_2d.deinit();
+        var raw_f32 = try ops.astype(ctx, raw_2d, .float32);
+        defer raw_f32.deinit();
+        var raw_3d = try ops.reshape(ctx, raw_f32, &[_]i32{ Pm1, 1, H });
+        defer raw_3d.deinit();
+
+        var xr_f32 = try ops.add(ctx, raw_3d, sc_delta);
+        defer xr_f32.deinit();
+        var xr_bf16 = try ops.astype(ctx, xr_f32, .bfloat16);
+        defer xr_bf16.deinit();
+        var xn = try fast_mod.rmsNorm(ctx, xr_bf16, m.norm_bf16, m.cfg.rms_norm_eps); // [Pm1, K, H] bf16
+        defer xn.deinit();
+
+        // Gather & dequantize candidate lm_head rows for positions 1..P-1 in one batch: [Pm1, K, H] bf16
+        var cand_tail = try ops.slice(ctx, cand_2d, &[_]i32{ 1, 0 }, &[_]i32{ P, K }, &[_]i32{ 1, 1 });
+        defer cand_tail.deinit();
+        var cand_tail_flat = try ops.reshape(ctx, cand_tail, &[_]i32{nk});
+        defer cand_tail_flat.deinit();
+
+        var lm_dense = blk: {
+            var sub_w = try shape_mod.takeAxis(ctx, full_lm.w, cand_tail_flat, 0);
+            if (full_lm.scales) |sc| {
+                defer sub_w.deinit();
+                var sub_s = try shape_mod.takeAxis(ctx, sc, cand_tail_flat, 0);
+                defer sub_s.deinit();
+                var sub_b = try shape_mod.takeAxis(ctx, full_lm.biases.?, cand_tail_flat, 0);
+                defer sub_b.deinit();
+                const sub_qw = quantize_mod.QuantizedWeight{
+                    .data = sub_w,
+                    .scales = sub_s,
+                    .biases = sub_b,
+                    .config = .{ .bits = 4, .group_size = 64, .mode = .affine },
+                    .original_shape = &.{},
+                };
+                break :blk try quantize_mod.dequantize(ctx, sub_qw);
+            }
+            break :blk sub_w;
+        };
+        defer lm_dense.deinit();
+
+        var lm_bf16 = if (lm_dense.dtype() == .bfloat16) try ops.copy(ctx, lm_dense) else try ops.astype(ctx, lm_dense, .bfloat16);
+        defer lm_bf16.deinit();
+        var lm_3d = try ops.reshape(ctx, lm_bf16, &[_]i32{ Pm1, K, H });
+        defer lm_3d.deinit();
+        var lm_t = try ops.transposeAxes(ctx, lm_3d, &[_]i32{ 0, 2, 1 }); // [Pm1, H, K] bf16
+        defer lm_t.deinit();
+
+        var scores_bf16 = try ops.matmul(ctx, xn, lm_t); // [Pm1, K, K] bf16
+        defer scores_bf16.deinit();
+        table_opt = try ops.astype(ctx, scores_bf16, .float32);
+    }
+
+    // Single eval sync for all host-side Best-First tree inputs
+    try cand_2d.eval();
+    try top1_2d.eval();
+    if (table_opt) |*tb| try tb.eval();
+
+    const cand_h = try cand_2d.dataSlice(i32);
+    const top1_h = try top1_2d.dataSlice(f32);
+    const table_h: []const f32 = if (table_opt) |tb| try tb.dataSlice(f32) else &.{};
+
+    // 3. Best-First Speculative Tree (matches DFlash2 selectTreeBestFirstHost)
+    const sampled = temperature > 0.0;
+    const inv_temp: f32 = if (sampled) 1.0 / @max(temperature, 1e-6) else 1.0;
+    const tau: f32 = 1.5;
+    const noise_w: f32 = 0.7;
+
+    var noise_buf: ?[]f32 = null;
+    defer if (noise_buf) |nb| allocator.free(nb);
+    if (sampled) {
+        const nb = try allocator.alloc(f32, P_usize * K_usize);
+        for (0..P_usize) |d| {
+            const key_pos: u64 = @intCast(anchor_pos + @as(i64, @intCast(d)));
+            for (0..K_usize) |k| {
+                const tok: u32 = @intCast(cand_h[d * K_usize + k]);
+                nb[d * K_usize + k] = accept_gpu.keyedGumbel(seed, key_pos, tok);
+            }
+        }
+        noise_buf = nb;
+    }
+
+    const Item = struct {
+        value: f32,
+        parent: i32,
+        depth: u8, // 1..P
+        cand_idx: usize,
+        tok: u32,
+    };
+    var queue = std.ArrayList(Item).empty;
+    defer queue.deinit(allocator);
+
+    const PushHelper = struct {
+        fn push(
+            alloc: std.mem.Allocator,
+            q: *std.ArrayList(Item),
+            cand_s: []const i32,
+            row_logits: []const f32,
+            noise_s: ?[]const f32,
+            parent: i32,
+            d: usize,
+            k_n: usize,
+            max_ch: usize,
+            base_val: f32,
+            inv_t: f32,
+            nw: f32,
+            t_soft: f32,
+        ) !void {
+            var scores: [64]f32 = undefined;
+            var mx: f32 = -std.math.inf(f32);
+            for (0..k_n) |k| {
+                var raw = row_logits[k] * inv_t;
+                if (noise_s) |ns| raw += nw * ns[d * k_n + k];
+                const v = raw / t_soft;
+                scores[k] = v;
+                if (v > mx) mx = v;
+            }
+            var sum_exp: f32 = 0;
+            for (0..k_n) |k| sum_exp += @exp(scores[k] - mx);
+            const lse = mx + @log(sum_exp);
+            var taken = [_]bool{false} ** 64;
+            const take = @min(max_ch, k_n);
+            for (0..take) |_| {
+                var bk: ?usize = null;
+                for (0..k_n) |k| {
+                    if (taken[k]) continue;
+                    if (bk == null or scores[k] > scores[bk.?]) bk = k;
+                }
+                if (bk) |k| {
+                    taken[k] = true;
+                    const logp = scores[k] - lse;
+                    try q.append(alloc, .{
+                        .value = base_val + logp,
+                        .parent = parent,
+                        .depth = @intCast(d + 1),
+                        .cand_idx = k,
+                        .tok = @intCast(cand_s[d * k_n + k]),
+                    });
+                }
+            }
+        }
+    };
+
+    const budget = @max(@as(usize, 1), max_nodes);
+    const max_ch = @max(@as(usize, 1), children);
+
+    // Seed depth 1 from pass-1 logits (sender = exact anchor!)
+    try PushHelper.push(
+        allocator,
+        &queue,
+        cand_h,
+        top1_h[0..K_usize],
+        noise_buf,
+        -1,
+        0,
+        K_usize,
+        max_ch,
+        0.0,
+        inv_temp,
+        noise_w,
+        tau,
+    );
+
+    var tokens = std.ArrayList(u32).empty;
+    errdefer tokens.deinit(allocator);
+    var parents = std.ArrayList(i32).empty;
+    errdefer parents.deinit(allocator);
+    var positions = std.ArrayList(i32).empty;
+    errdefer positions.deinit(allocator);
+    var depth_list = std.ArrayList(u8).empty;
+    errdefer depth_list.deinit(allocator);
+
+    while (tokens.items.len < budget and queue.items.len > 0) {
+        var best_i: usize = 0;
+        for (queue.items, 0..) |it, idx| {
+            if (it.value > queue.items[best_i].value) best_i = idx;
+        }
+        const cur = queue.swapRemove(best_i);
+        const node_idx: i32 = @intCast(tokens.items.len);
+        try tokens.append(allocator, cur.tok);
+        try parents.append(allocator, cur.parent);
+        try positions.append(allocator, @intCast(anchor_pos + @as(i64, cur.depth)));
+        try depth_list.append(allocator, cur.depth);
+
+        const next_d: usize = cur.depth; // 0-based position in 0..P-1
+        if (next_d < P_usize and tokens.items.len < budget) {
+            const row_off = ((next_d - 1) * K_usize + cur.cand_idx) * K_usize;
+            try PushHelper.push(
+                allocator,
+                &queue,
+                cand_h,
+                table_h[row_off .. row_off + K_usize],
+                noise_buf,
+                node_idx,
+                next_d,
+                K_usize,
+                max_ch,
+                cur.value,
+                inv_temp,
+                noise_w,
+                tau,
+            );
+        }
+    }
+
+    return .{
+        .tokens = try tokens.toOwnedSlice(allocator),
+        .parents = try parents.toOwnedSlice(allocator),
+        .positions = try positions.toOwnedSlice(allocator),
+        .depth = try depth_list.toOwnedSlice(allocator),
+        .allocator = allocator,
+    };
 }
