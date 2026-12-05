@@ -59,41 +59,46 @@ kernel void q38_add_rmsnorm(
     const device float* w          [[buffer(2)]],
     device bfloat16_t* normed      [[buffer(3)]],
     constant uint* params          [[buffer(4)]], // [H, eps_bits]
-    uint t                         [[thread_index_in_threadgroup]],
+    uint t                         [[thread_index_in_threadgroup]], // 0..255
     uint row                       [[threadgroup_position_in_grid]]
 ) {
     const uint H = params[0];
+    const uint H4 = H >> 2;
     const float eps = as_type<float>(params[1]);
-    device bfloat16_t* hp = h + ulong(row) * ulong(H);
-    const device bfloat16_t* bp = branch + ulong(row) * ulong(H);
-    device bfloat16_t* np = normed + ulong(row) * ulong(H);
+    device vec<bfloat16_t, 4>* hp4 = (device vec<bfloat16_t, 4>*)(h + ulong(row) * ulong(H));
+    const device vec<bfloat16_t, 4>* bp4 = (const device vec<bfloat16_t, 4>*)(branch + ulong(row) * ulong(H));
+    const device float4* wp4 = (const device float4*)w;
+    device vec<bfloat16_t, 4>* np4 = (device vec<bfloat16_t, 4>*)(normed + ulong(row) * ulong(H));
 
-    float vals[8];
+    float4 vals[5];
     float local = 0.0f;
     uint k = 0;
-    for (uint idx = t; idx < H; idx += 1024) {
-        bfloat16_t r = bfloat16_t(float(hp[idx]) + float(bp[idx]));
-        hp[idx] = r;
-        float v = float(r);
-        vals[k++] = v;
-        local += v * v;
+    for (uint idx = t; idx < H4; idx += 256u) {
+        vec<bfloat16_t, 4> hv = hp4[idx];
+        vec<bfloat16_t, 4> bv = bp4[idx];
+        vec<bfloat16_t, 4> rv = vec<bfloat16_t, 4>(float4(hv) + float4(bv));
+        hp4[idx] = rv;
+        float4 fv = float4(rv);
+        vals[k++] = fv;
+        float4 sq = fv * fv;
+        local += (sq.x + sq.y) + (sq.z + sq.w);
     }
     local = simd_sum(local);
-    threadgroup float red[32];
-    const uint lane = t % 32;
-    const uint wid = t / 32;
-    if (lane == 0) red[wid] = local;
+    threadgroup float red[8];
+    const uint lane = t & 31u;
+    const uint wid = t >> 5;
+    if (lane == 0u) red[wid] = local;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (wid == 0) {
-        float s2 = red[lane];
+    if (wid == 0u) {
+        float s2 = (lane < 8u) ? red[lane] : 0.0f;
         s2 = simd_sum(s2);
-        if (lane == 0) red[0] = s2;
+        if (lane == 0u) red[0] = s2;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv = rsqrt(red[0] / float(H) + eps);
     k = 0;
-    for (uint idx = t; idx < H; idx += 1024) {
-        np[idx] = bfloat16_t((vals[k++] * inv) * w[idx]);
+    for (uint idx = t; idx < H4; idx += 256u) {
+        np4[idx] = vec<bfloat16_t, 4>((vals[k++] * inv) * wp4[idx]);
     }
 }
 
@@ -517,59 +522,56 @@ kernel void q38_gdn_tree_conv_post(
     device float* v_out             [[buffer(12)]],// [L, 48, 128]
     device float* beta_out          [[buffer(13)]],// [L, 48]
     device float* g_out             [[buffer(14)]],// [L, 48]
-    uint lane                       [[thread_index_in_threadgroup]],
+    uint tid                        [[thread_index_in_threadgroup]], // 0..127 (4 work items/TG)
     uint2 tgid                      [[threadgroup_position_in_grid]]
 ) {
     constexpr uint HV = 48, HK = 16, HK2 = 32, NTOT = 80, D = 128, QKV = 10240, K = 4, KM1 = 3, REP = 3;
-    const uint work = tgid.y;
+    const uint lane = tid & 31u;
+    const uint work = tgid.y * 4u + (tid >> 5);
     const uint n = work / NTOT;
     const uint hs = work % NTOT;
     const uint base_ch = hs * D;
+    const uint ch0 = base_ch + lane * 4u;
 
-    float vals[4];
-    for (int i = 0; i < 4; ++i) {
-        const uint ch = base_ch + lane * 4 + uint(i);
-        float acc = 0.0f;
-        for (int tap = 0; tap < int(K); ++tap) {
-            const int row = conv_idx[n * K + uint(tap)];
-            const float xv = (row < int(KM1))
-                ? conv_state[uint(row) * QKV + ch]
-                : float(qkv_lin[uint(row - int(KM1)) * QKV + ch]);
-            acc += xv * conv_w[uint(tap) * QKV + ch];
-        }
-        vals[i] = acc / (1.0f + exp(-acc));
+    const int r0 = conv_idx[n * K + 0u];
+    const int r1 = conv_idx[n * K + 1u];
+    const int r2 = conv_idx[n * K + 2u];
+    const int r3 = conv_idx[n * K + 3u];
+    const int rows[4] = { r0, r1, r2, r3 };
+
+    float4 acc = float4(0.0f);
+    #pragma unroll
+    for (int tap = 0; tap < 4; ++tap) {
+        const int row = rows[tap];
+        const float4 xv = (row < int(KM1))
+            ? *((const device float4*)(conv_state + uint(row) * QKV + ch0))
+            : float4(*((const device vec<bfloat16_t, 4>*)(qkv_lin + uint(row - int(KM1)) * QKV + ch0)));
+        const float4 wv = *((const device float4*)(conv_w + uint(tap) * QKV + ch0));
+        acc = fma(xv, wv, acc);
     }
+    const float4 vals = acc / (float4(1.0f) + exp(-acc));
 
     if (hs < HK) {
-        float ss = 0.0f;
-        for (int i = 0; i < 4; ++i) ss += vals[i] * vals[i];
-        ss = simd_sum(ss);
+        const float4 sq = vals * vals;
+        const float ss = simd_sum((sq.x + sq.y) + (sq.z + sq.w));
         const float inv_rms = rsqrt(ss * (1.0f / 128.0f) + 1e-6f);
-        for (int i = 0; i < 4; ++i) {
-            const uint d_i = lane * 4 + uint(i);
-            const float ov = vals[i] * inv_rms * q_norm_w[d_i];
-            for (uint r = 0; r < REP; ++r)
-                q_full[(n * HV + hs * REP + r) * D + d_i] = ov;
-        }
+        const float4 ov = vals * inv_rms * *((const device float4*)(q_norm_w + lane * 4u));
+        #pragma unroll
+        for (uint r = 0; r < REP; ++r)
+            *((device float4*)(q_full + (n * HV + hs * REP + r) * D + lane * 4u)) = ov;
     } else if (hs < HK2) {
         const uint kh = hs - HK;
-        float ss = 0.0f;
-        for (int i = 0; i < 4; ++i) ss += vals[i] * vals[i];
-        ss = simd_sum(ss);
+        const float4 sq = vals * vals;
+        const float ss = simd_sum((sq.x + sq.y) + (sq.z + sq.w));
         const float inv_rms = rsqrt(ss * (1.0f / 128.0f) + 1e-6f);
-        for (int i = 0; i < 4; ++i) {
-            const uint d_i = lane * 4 + uint(i);
-            const float ov = vals[i] * inv_rms * k_norm_w[d_i];
-            for (uint r = 0; r < REP; ++r)
-                k_full[(n * HV + kh * REP + r) * D + d_i] = ov;
-        }
+        const float4 ov = vals * inv_rms * *((const device float4*)(k_norm_w + lane * 4u));
+        #pragma unroll
+        for (uint r = 0; r < REP; ++r)
+            *((device float4*)(k_full + (n * HV + kh * REP + r) * D + lane * 4u)) = ov;
     } else {
         const uint vh = hs - HK2;
-        for (int i = 0; i < 4; ++i) {
-            const uint d_i = lane * 4 + uint(i);
-            v_out[(n * HV + vh) * D + d_i] = vals[i];
-        }
-        if (lane == 0) {
+        *((device float4*)(v_out + (n * HV + vh) * D + lane * 4u)) = vals;
+        if (lane == 0u) {
             const uint h_idx = n * HV + vh;
             const float bv = 1.0f / (1.0f + exp(-float(b_in[h_idx])));
             beta_out[h_idx] = float(bfloat16_t(bv));
@@ -639,28 +641,21 @@ kernel void q38_gdn_verify_tail(
     const device float* norm_w     [[buffer(2)]], // [128]
     device bfloat16_t* out         [[buffer(3)]], // [L*48, 128]
     constant float* eps_in         [[buffer(4)]],
-    uint lane                      [[thread_index_in_threadgroup]],
-    uint2 gid                      [[thread_position_in_grid]]
+    uint tid                       [[thread_index_in_threadgroup]], // 0..127 (4 rows/TG)
+    uint2 tgid                     [[threadgroup_position_in_grid]]
 ) {
-    const uint row = gid.y;
-    const device float* yp = y + row * 128 + lane * 4;
-    float x[4];
-    float ss = 0.0f;
-    for (int i = 0; i < 4; ++i) {
-        x[i] = yp[i];
-        ss += x[i] * x[i];
-    }
-    ss = simd_sum(ss);
+    const uint lane = tid & 31u;
+    const uint row = tgid.y * 4u + (tid >> 5);
+    const float4 x = *((const device float4*)(y + row * 128u + lane * 4u));
+    const float4 sq = x * x;
+    const float ss = simd_sum((sq.x + sq.y) + (sq.z + sq.w));
     const float inv = precise::rsqrt(ss / 128.0f + eps_in[0]);
-    const device bfloat16_t* zp = z + row * 128 + lane * 4;
-    device bfloat16_t* op = out + row * 128 + lane * 4;
-    for (int i = 0; i < 4; ++i) {
-        const float yw = (x[i] * inv) * norm_w[lane * 4 + i];
-        const float g = float(zp[i]);
-        const float sy = 1.0f / (1.0f + precise::exp(abs(g)));
-        const float sig = (g < 0.0f) ? sy : 1.0f - sy;
-        op[i] = bfloat16_t((g * sig) * yw);
-    }
+    const float4 nw = *((const device float4*)(norm_w + lane * 4u));
+    const float4 yw = (x * inv) * nw;
+    const float4 g = float4(*((const device vec<bfloat16_t, 4>*)(z + row * 128u + lane * 4u)));
+    const float4 sy = 1.0f / (1.0f + precise::exp(abs(g)));
+    const float4 sig = select(1.0f - sy, sy, g < 0.0f);
+    *((device vec<bfloat16_t, 4>*)(out + row * 128u + lane * 4u)) = vec<bfloat16_t, 4>((g * sig) * yw);
 }
 
 // Commit GDN conv_state [3, 10240] f32 in-place from old conv_state + qkv_lin[path]
