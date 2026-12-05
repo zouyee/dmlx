@@ -149,7 +149,11 @@ const Qwen4VTableAdapter = struct {
 
         const m = try self.allocator.create(qwen38_dflash2.DFlash2);
         errdefer self.allocator.destroy(m);
-        m.* = qwen38_dflash2.DFlash2.load(self.allocator, self.model.ctx, dir, 0) catch |err| {
+        const df2_bits: u8 = if (std.c.getenv("DMLX_QWEN4_DF2_BITS")) |b|
+            if (std.mem.eql(u8, std.mem.span(b), "0")) 0 else 4
+        else
+            4;
+        m.* = qwen38_dflash2.DFlash2.load(self.allocator, self.model.ctx, dir, df2_bits) catch |err| {
             std.log.warn("[qwen4] DFlash2 load failed at {s} ({}; set DMLX_QWEN4_DFLASH2_DIR)", .{ dir, err });
             self.allocator.destroy(m);
             return false;
@@ -320,12 +324,12 @@ const Qwen4VTableAdapter = struct {
         const mask: ?Array = if (ring.isCompact()) null else try ring.draftMask();
         defer if (mask) |mk| mk.deinit();
 
+        verify_qmm.arm();
+        defer verify_qmm.disarm();
         var hidden_full = try qwen38_dflash2.blockHiddenRingOpt(ctx, m, ring, self.df2_embed_bf16.?, block_ids, mask);
         defer hidden_full.deinit();
         var draft_hidden = try ops.slice(ctx, hidden_full, &[_]i32{ 0, 1, 0 }, &[_]i32{ 1, 1 + P, H }, &[_]i32{ 1, 1, 1 });
         defer draft_hidden.deinit();
-        verify_qmm.arm();
-        defer verify_qmm.disarm();
         var tokens_gpu: Array = undefined;
         if (self.df2_use_subset and self.df2_subset_lm_head != null) {
             var logits = try self.df2_subset_lm_head.?.apply(ctx, draft_hidden);
@@ -442,6 +446,8 @@ const Qwen4VTableAdapter = struct {
                 var sl = ops.slice(self.model.ctx, th, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, @intCast(accepted), cols }, &[_]i32{ 1, 1, 1 }) catch null;
                 if (sl) |*s_arr| {
                     defer s_arr.deinit();
+                    verify_qmm.arm();
+                    defer verify_qmm.disarm();
                     self.df2_ctx.?.observeDecode(s_arr.*) catch {};
                 }
             }
