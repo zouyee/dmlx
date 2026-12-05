@@ -1628,7 +1628,7 @@ pub const Qwen38VTableAdapter = struct {
         self.dspine_use_subset = (self.df2_subset_lm_head != null);
         if (self.dspine_use_subset) {
             for (ids) |id| {
-                if (id >= @as(u32, @intCast(df2_vocab_split)) and id < @as(u32, @intCast(df2_vocab_trail))) {
+                if (id >= @as(u32, @intCast(df2_vocab_split_fast)) and id < @as(u32, @intCast(df2_vocab_trail))) {
                     self.dspine_use_subset = false;
                     break;
                 }
@@ -2054,14 +2054,19 @@ pub const Qwen38VTableAdapter = struct {
         const vocab: i32 = lm.w.shape()[0];
         if (vocab != 248320) return;
         const ctx = self.model.ctx;
-        const w_sub = try sliceConcatRows(ctx, lm.w, df2_vocab_split, df2_vocab_trail, vocab);
+        const split: i32 = if (self.dspine != null) df2_vocab_split_fast else df2_vocab_split;
+        const w_sub = try sliceConcatRows(ctx, lm.w, split, df2_vocab_trail, vocab);
         errdefer w_sub.deinit();
-        const s_sub = try sliceConcatRows(ctx, lm.scales, df2_vocab_split, df2_vocab_trail, vocab);
+        const s_sub = try sliceConcatRows(ctx, lm.scales, split, df2_vocab_trail, vocab);
         errdefer s_sub.deinit();
-        const b_sub = try sliceConcatRows(ctx, lm.biases, df2_vocab_split, df2_vocab_trail, vocab);
+        const b_sub = try sliceConcatRows(ctx, lm.biases, split, df2_vocab_trail, vocab);
         errdefer b_sub.deinit();
         self.df2_subset_lm_head = .{ .w = w_sub, .scales = s_sub, .biases = b_sub };
-        std.log.info("Qwen3.8 DFlash2: cached active vocab subset lm_head ({d}/{d} rows, -40.2%)", .{ df2_vocab_split + (vocab - df2_vocab_trail), vocab });
+        std.log.info("Qwen3.8 DFlash2: cached active vocab subset lm_head ({d}/{d} rows, -{d:.1}%)", .{
+            split + (vocab - df2_vocab_trail),
+            vocab,
+            @as(f64, @floatFromInt(df2_vocab_trail - split)) * 100.0 / @as(f64, @floatFromInt(vocab)),
+        });
     }
 
     /// DFlash2 prefill: backbone prefill with hidden taps; the tap rows
@@ -2753,7 +2758,7 @@ pub const Qwen38VTableAdapter = struct {
         if (self.dspine) |m| {
             const ctx = self.model.ctx;
             const anchor_pos: i64 = self.dspine_ctx.?.fed;
-            if (anchor >= @as(u32, @intCast(df2_vocab_split)) and anchor < @as(u32, @intCast(df2_vocab_trail))) {
+            if (anchor >= @as(u32, @intCast(df2_vocab_split_fast)) and anchor < @as(u32, @intCast(df2_vocab_trail))) {
                 self.dspine_use_subset = false;
             }
             var blk_out = try qwen38_dspine.forwardBlock(
@@ -2770,8 +2775,8 @@ pub const Qwen38VTableAdapter = struct {
             const full_lm = self.mtpLmHead();
             const use_sub = self.dspine_use_subset and self.df2_subset_lm_head != null;
             const pass1_lm = if (use_sub) self.df2_subset_lm_head.? else full_lm;
-            const v_split: i32 = if (use_sub) df2_vocab_split else 0;
-            const v_gap: i32 = if (use_sub) df2_vocab_trail - df2_vocab_split else 0;
+            const v_split: i32 = if (use_sub) df2_vocab_split_fast else 0;
+            const v_gap: i32 = if (use_sub) df2_vocab_trail - df2_vocab_split_fast else 0;
 
             var tree = try qwen38_dspine.selectTreeBestFirst(
                 self.allocator,

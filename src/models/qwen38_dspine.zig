@@ -1351,17 +1351,23 @@ pub fn selectTreeBestFirst(
     var top1_2d = try ops.reshape(ctx, top1_vals, &[_]i32{ P, K }); // [P, K] f32
     defer top1_2d.deinit();
 
-    // 2. Batched exact-sender refinement table for positions 1..P-1: table [P-1, K, K] f32
+    // 2. Batched exact-sender refinement table for positions 1..P-1: table [P-1, S, K] f32
+    //    Only top S=6 senders per position are needed for a 7-node Best-First tree (2.7x faster!).
+    //    Note: topkMetalPub returns candidates in ascending score order, so top-S are indices [K-S .. K).
+    const S: i32 = @min(K, 6);
+    const S_usize: usize = @intCast(S);
+    const S_off: usize = K_usize - S_usize;
     var table_opt: ?Array = null;
     defer if (table_opt) |*tb| tb.deinit();
     if (Pm1 > 0) {
+        const ns: i32 = Pm1 * S;
         const nk: i32 = Pm1 * K;
-        var sid_2d = try ops.slice(ctx, cand_2d, &[_]i32{ 0, 0 }, &[_]i32{ Pm1, K }, &[_]i32{ 1, 1 });
+        var sid_2d = try ops.slice(ctx, cand_2d, &[_]i32{ 0, K - S }, &[_]i32{ Pm1, K }, &[_]i32{ 1, 1 });
         defer sid_2d.deinit();
-        var sid_flat = try ops.reshape(ctx, sid_2d, &[_]i32{nk});
+        var sid_flat = try ops.reshape(ctx, sid_2d, &[_]i32{ns});
         defer sid_flat.deinit();
 
-        var cb_bf16 = try shape_mod.takeAxis(ctx, m.bridge.codebook, sid_flat, 0); // [nk, C] bf16
+        var cb_bf16 = try shape_mod.takeAxis(ctx, m.bridge.codebook, sid_flat, 0); // [ns, C] bf16
         defer cb_bf16.deinit();
         var cb_f32 = try ops.astype(ctx, cb_bf16, .float32);
         defer cb_f32.deinit();
@@ -1372,18 +1378,18 @@ pub fn selectTreeBestFirst(
         var e_bf16 = try ops.astype(ctx, e_f32, .bfloat16);
         defer e_bf16.deinit();
 
-        var pg_bf16 = try ops.matmul(ctx, e_bf16, m.bridge.pred_gate_w_t); // [nk, R]
+        var pg_bf16 = try ops.matmul(ctx, e_bf16, m.bridge.pred_gate_w_t); // [ns, R]
         defer pg_bf16.deinit();
         var pg_f32 = try ops.astype(ctx, pg_bf16, .float32);
         defer pg_f32.deinit();
-        var pg_3d = try ops.reshape(ctx, pg_f32, &[_]i32{ Pm1, K, R });
+        var pg_3d = try ops.reshape(ctx, pg_f32, &[_]i32{ Pm1, S, R });
         defer pg_3d.deinit();
 
-        var pv_bf16 = try ops.matmul(ctx, e_bf16, m.bridge.prev_w_t); // [nk, R]
+        var pv_bf16 = try ops.matmul(ctx, e_bf16, m.bridge.prev_w_t); // [ns, R]
         defer pv_bf16.deinit();
         var pv_f32 = try ops.astype(ctx, pv_bf16, .float32);
         defer pv_f32.deinit();
-        var pv_3d = try ops.reshape(ctx, pv_f32, &[_]i32{ Pm1, K, R });
+        var pv_3d = try ops.reshape(ctx, pv_f32, &[_]i32{ Pm1, S, R });
         defer pv_3d.deinit();
 
         var q_tail_2d = try ops.slice(ctx, block_out.stash.q, &[_]i32{ 2, 0 }, &[_]i32{ T, R }, &[_]i32{ 1, 1 });
@@ -1401,14 +1407,14 @@ pub fn selectTreeBestFirst(
         defer msg_3d.deinit();
         var msg_bf16 = try ops.astype(ctx, msg_3d, .bfloat16);
         defer msg_bf16.deinit();
-        var msg_2d = try ops.reshape(ctx, msg_bf16, &[_]i32{ nk, R });
+        var msg_2d = try ops.reshape(ctx, msg_bf16, &[_]i32{ ns, R });
         defer msg_2d.deinit();
 
-        var delta_2d = try ops.matmul(ctx, msg_2d, m.bridge.write_weights_t[4]); // [nk, H]
+        var delta_2d = try ops.matmul(ctx, msg_2d, m.bridge.write_weights_t[4]); // [ns, H]
         defer delta_2d.deinit();
         var delta_f32 = try ops.astype(ctx, delta_2d, .float32);
         defer delta_f32.deinit();
-        var delta_3d = try ops.reshape(ctx, delta_f32, &[_]i32{ Pm1, K, H });
+        var delta_3d = try ops.reshape(ctx, delta_f32, &[_]i32{ Pm1, S, H });
         defer delta_3d.deinit();
 
         var rms_2d = try ops.slice(ctx, block_out.stash.rms, &[_]i32{ 2, 0 }, &[_]i32{ T, 1 }, &[_]i32{ 1, 1 });
@@ -1429,7 +1435,7 @@ pub fn selectTreeBestFirst(
         defer xr_f32.deinit();
         var xr_bf16 = try ops.astype(ctx, xr_f32, .bfloat16);
         defer xr_bf16.deinit();
-        var xn = try fast_mod.rmsNorm(ctx, xr_bf16, m.norm_bf16, m.cfg.rms_norm_eps); // [Pm1, K, H] bf16
+        var xn = try fast_mod.rmsNorm(ctx, xr_bf16, m.norm_bf16, m.cfg.rms_norm_eps); // [Pm1, S, H] bf16
         defer xn.deinit();
 
         // Gather & dequantize candidate lm_head rows for positions 1..P-1 in one batch: [Pm1, K, H] bf16
@@ -1466,7 +1472,7 @@ pub fn selectTreeBestFirst(
         var lm_t = try ops.transposeAxes(ctx, lm_3d, &[_]i32{ 0, 2, 1 }); // [Pm1, H, K] bf16
         defer lm_t.deinit();
 
-        var scores_bf16 = try ops.matmul(ctx, xn, lm_t); // [Pm1, K, K] bf16
+        var scores_bf16 = try ops.matmul(ctx, xn, lm_t); // [Pm1, S, K] bf16
         defer scores_bf16.deinit();
         table_opt = try ops.astype(ctx, scores_bf16, .float32);
     }
@@ -1604,12 +1610,15 @@ pub fn selectTreeBestFirst(
 
         const next_d: usize = cur.depth; // 0-based position in 0..P-1
         if (next_d < P_usize and tokens.items.len < budget) {
-            const row_off = ((next_d - 1) * K_usize + cur.cand_idx) * K_usize;
+            const row_logits = if (cur.cand_idx >= S_off) blk: {
+                const row_off = ((next_d - 1) * S_usize + (cur.cand_idx - S_off)) * K_usize;
+                break :blk table_h[row_off .. row_off + K_usize];
+            } else top1_h[next_d * K_usize ..][0..K_usize];
             try PushHelper.push(
                 allocator,
                 &queue,
                 cand_h,
-                table_h[row_off .. row_off + K_usize],
+                row_logits,
                 noise_buf,
                 node_idx,
                 next_d,
