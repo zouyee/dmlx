@@ -801,8 +801,9 @@ fn runQwen4GdnWide(
 // ---------------------------------------------------------------------------
 
 pub const FullAttnState = struct {
-    k_cache: ?Array = null, // [1, Hkv, T, D] bf16
-    v_cache: ?Array = null, // [1, Hkv, T, D] bf16
+    k_cache: ?Array = null, // [1, Hkv, kv_cap, D] bf16 pre-allocated slab
+    v_cache: ?Array = null, // [1, Hkv, kv_cap, D] bf16 pre-allocated slab
+    kv_cap: i32 = 0,
     qsa: qsa_mod.QsaIndexerState = .{},
     offset: i32 = 0,
 
@@ -812,6 +813,7 @@ pub const FullAttnState = struct {
         self.qsa.deinit();
         self.k_cache = null;
         self.v_cache = null;
+        self.kv_cap = 0;
         self.offset = 0;
     }
 };
@@ -965,22 +967,44 @@ pub const Qwen4FullAttn = struct {
             try fast_mod.rope(ctx, k_t, self.rotary_dims, false, self.rope_theta, 1.0, state.offset + rope_delta, null);
         defer k_rope.deinit();
 
-        // Update KV cache
-        if (state.k_cache) |*kc| {
-            const next_k = try shape_mod.concatenateAxis(ctx, &[_]Array{ kc.*, k_rope }, 2);
-            kc.deinit();
-            kc.* = next_k;
-        } else {
-            state.k_cache = try ops.copy(ctx, k_rope);
+        // Update pre-allocated KV slab in-place (zero concatenateAxis copies!)
+        const need = state.offset + s;
+        if (state.k_cache == null or need > state.kv_cap) {
+            var new_cap: i32 = if (state.kv_cap == 0) 512 else state.kv_cap * 2;
+            while (new_cap < need) new_cap *= 2;
+            var nk = try Array.zeros(allocator, &[_]i32{ 1, self.n_kv_heads, new_cap, self.head_dim }, dt);
+            errdefer nk.deinit();
+            var nv = try Array.zeros(allocator, &[_]i32{ 1, self.n_kv_heads, new_cap, self.head_dim }, dt);
+            errdefer nv.deinit();
+            if (state.k_cache) |*old_k| {
+                if (state.offset > 0) {
+                    var ok_v = try ops.slice(ctx, old_k.*, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.offset, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                    defer ok_v.deinit();
+                    const uk = try shape_mod.sliceUpdate(ctx, nk, ok_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.offset, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                    nk.deinit();
+                    nk = uk;
+                    var ov_v = try ops.slice(ctx, state.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.offset, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                    defer ov_v.deinit();
+                    const uv = try shape_mod.sliceUpdate(ctx, nv, ov_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.offset, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                    nv.deinit();
+                    nv = uv;
+                }
+                old_k.deinit();
+                state.v_cache.?.deinit();
+            }
+            state.k_cache = nk;
+            state.v_cache = nv;
+            state.kv_cap = new_cap;
         }
-        if (state.v_cache) |*vc| {
-            const next_v = try shape_mod.concatenateAxis(ctx, &[_]Array{ vc.*, v_t }, 2);
-            vc.deinit();
-            vc.* = next_v;
-        } else {
-            state.v_cache = try ops.copy(ctx, v_t);
+        {
+            const up_k = try shape_mod.sliceUpdate(ctx, state.k_cache.?, k_rope, &[_]i32{ 0, 0, state.offset, 0 }, &[_]i32{ 1, self.n_kv_heads, need, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+            state.k_cache.?.deinit();
+            state.k_cache = up_k;
+            const up_v = try shape_mod.sliceUpdate(ctx, state.v_cache.?, v_t, &[_]i32{ 0, 0, state.offset, 0 }, &[_]i32{ 1, self.n_kv_heads, need, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+            state.v_cache.?.deinit();
+            state.v_cache = up_v;
         }
-        state.offset += s;
+        state.offset = need;
 
         // Always update QSA indexer raw keys + incremental compressed block keys
         const q_idx_w = self.idx_n_heads * self.idx_head_dim;
@@ -1000,14 +1024,19 @@ pub const Qwen4FullAttn = struct {
         );
 
         const kv_len = state.offset;
+        var k_view = try ops.slice(ctx, state.k_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, kv_len, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+        defer k_view.deinit();
+        var v_view = try ops.slice(ctx, state.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, kv_len, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+        defer v_view.deinit();
+
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
         var attn = if (kv_len <= self.idx_budget) blk: {
             const mask_mode: []const u8 = if (s > 1) "causal" else "";
             break :blk try fast_mod.scaledDotProductAttention(
                 ctx,
                 q_rope,
-                state.k_cache.?,
-                state.v_cache.?,
+                k_view,
+                v_view,
                 scale,
                 mask_mode,
                 null,
@@ -1020,8 +1049,8 @@ pub const Qwen4FullAttn = struct {
                 allocator,
                 ctx,
                 q_rope,
-                state.k_cache.?,
-                state.v_cache.?,
+                k_view,
+                v_view,
                 q_idx_raw,
                 self.indexer_q_norm,
                 state.qsa.block_k.?,
@@ -1815,6 +1844,7 @@ pub const Qwen4ServingModel = struct {
         dst.gdn.ssm_state = try cloneOptArray(ctx, src.gdn.ssm_state);
         dst.full.k_cache = try cloneOptArray(ctx, src.full.k_cache);
         dst.full.v_cache = try cloneOptArray(ctx, src.full.v_cache);
+        dst.full.kv_cap = src.full.kv_cap;
         dst.full.qsa.raw_k = try cloneOptArray(ctx, src.full.qsa.raw_k);
         dst.full.qsa.block_k = try cloneOptArray(ctx, src.full.qsa.block_k);
         dst.full.qsa.pooled_blocks = src.full.qsa.pooled_blocks;
@@ -2033,20 +2063,8 @@ pub const Qwen4ServingModel = struct {
                     st.gdn.ssm_state = wide.s_out;
                 },
                 .full => |*fa| {
-                    // Instant slice rollback for KV cache & QSA indexer!
+                    // Instant O(1) rollback on pre-allocated KV slabs (just rewind offset!)
                     const new_len = pre.full.offset + acc_i;
-                    if (st.full.k_cache) |*kc| {
-                        const sh = kc.shape();
-                        const next_k = try ops.slice(ctx, kc.*, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ sh[0], sh[1], new_len, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
-                        kc.deinit();
-                        kc.* = next_k;
-                    }
-                    if (st.full.v_cache) |*vc| {
-                        const sh = vc.shape();
-                        const next_v = try ops.slice(ctx, vc.*, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ sh[0], sh[1], new_len, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
-                        vc.deinit();
-                        vc.* = next_v;
-                    }
                     if (st.full.qsa.raw_k) |*rk| {
                         const sh = rk.shape();
                         const next_rk = try ops.slice(ctx, rk.*, &[_]i32{ 0, 0, 0 }, &[_]i32{ sh[0], new_len, sh[2] }, &[_]i32{ 1, 1, 1 });
