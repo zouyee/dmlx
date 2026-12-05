@@ -2648,7 +2648,7 @@ fn markPipeBroken(key: PipeKernelKey) void {
 /// in/out contract as deltaRulePrefillFused. Eligible when the head dims fit
 /// the kernel's fixed layout: Dk == Dv == 128, Dv % 16 == 0, Hv % Hk == 0,
 /// all inputs f32. Null → caller falls back.
-fn deltaRulePrefillPipelined(
+pub fn deltaRulePrefillPipelined(
     ctx: EagerContext,
     ssm_state: Array, // [HV, D, D] f32
     k_full: Array, // [L, HK, D] f32/bf16

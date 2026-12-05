@@ -27,6 +27,7 @@ const hc_mod = @import("qwen4_hc.zig");
 const ple_mod = @import("qwen4_ple.zig");
 const qsa_mod = @import("qwen4_qsa.zig");
 const qwen38_mrope = @import("qwen38_mrope.zig");
+const qwen38_gdn = @import("qwen38_gdn.zig");
 const verify_qmm = @import("verify_qmm.zig");
 
 const Array = array_mod.Array;
@@ -420,7 +421,63 @@ pub const Qwen4LinearAttn = struct {
                     break :blk ssm_owned.?;
                 };
 
-                const wide = (try runQwen4GdnWide(allocator, ctx, q_norm, k_norm, v_f32, in_all, self.neg_exp_a_log, self.dt_bias, ssm, s)) orelse return error.MlxError;
+                var y_f32: Array = undefined;
+                var s_out: Array = undefined;
+                if (s >= 16 and vcache == null) {
+                    // Software-pipelined blocked-sequential GDN prefill kernel (qwen38_gdn_pipe.metal):
+                    // ~5-7x faster than serial wide_scan on prefill chunks!
+                    var g_arr: Array = undefined;
+                    var beta_arr: Array = undefined;
+                    {
+                        const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                        defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                        try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 32, s, 1));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ s, 32 }, 2, c.c.MLX_FLOAT32));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ s, 32 }, 2, c.c.MLX_FLOAT32));
+                        const in_v = c.c.mlx_vector_array_new();
+                        defer _ = c.c.mlx_vector_array_free(in_v);
+                        for ([_]Array{ in_all, self.neg_exp_a_log, self.dt_bias }) |inp|
+                            try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
+                        var out_v = c.c.mlx_vector_array_new();
+                        defer _ = c.c.mlx_vector_array_free(out_v);
+                        try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, ft.gates, in_v, cfg, ctx.stream.inner));
+                        var h0 = c.c.mlx_array_new();
+                        try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                        errdefer _ = c.c.mlx_array_free(h0);
+                        var h1 = c.c.mlx_array_new();
+                        try c.check(c.c.mlx_vector_array_get(&h1, out_v, 1));
+                        g_arr = Array.fromHandle(h0);
+                        beta_arr = Array.fromHandle(h1);
+                    }
+                    defer g_arr.deinit();
+                    defer beta_arr.deinit();
+
+                    var q3 = try ops.reshape(ctx, q_norm, &[_]i32{ s, 16, 128 });
+                    defer q3.deinit();
+                    var k3 = try ops.reshape(ctx, k_norm, &[_]i32{ s, 16, 128 });
+                    defer k3.deinit();
+                    var v3 = try ops.reshape(ctx, v_f32, &[_]i32{ s, 32, 128 });
+                    defer v3.deinit();
+                    var ssm3 = try ops.reshape(ctx, ssm, &[_]i32{ 32, 128, 128 });
+                    defer ssm3.deinit();
+
+                    if (try qwen38_gdn.deltaRulePrefillPipelined(ctx, ssm3, k3, v3, beta_arr, g_arr, q3, 16, 32, 128)) |pipe| {
+                        defer pipe.y.deinit();
+                        defer pipe.s_new.deinit();
+                        y_f32 = try ops.reshape(ctx, pipe.y, &[_]i32{ 1, s, 32, 128 });
+                        errdefer y_f32.deinit();
+                        s_out = try ops.reshape(ctx, pipe.s_new, &[_]i32{ 1, 32, 128, 128 });
+                    } else {
+                        const wide = (try runQwen4GdnWide(allocator, ctx, q_norm, k_norm, v_f32, in_all, self.neg_exp_a_log, self.dt_bias, ssm, s)) orelse return error.MlxError;
+                        y_f32 = wide.y;
+                        s_out = wide.s_out;
+                    }
+                } else {
+                    const wide = (try runQwen4GdnWide(allocator, ctx, q_norm, k_norm, v_f32, in_all, self.neg_exp_a_log, self.dt_bias, ssm, s)) orelse return error.MlxError;
+                    y_f32 = wide.y;
+                    s_out = wide.s_out;
+                }
                 if (vcache) |vc| {
                     vc.q_norm = try retainArray(q_norm);
                     vc.k_norm = try retainArray(k_norm);
@@ -428,8 +485,7 @@ pub const Qwen4LinearAttn = struct {
                     vc.in_all = try retainArray(in_all);
                 }
                 if (state.ssm_state) |*old| old.deinit();
-                state.ssm_state = wide.s_out;
-                var y_f32 = wide.y;
+                state.ssm_state = s_out;
                 defer y_f32.deinit();
 
                 // 5. Fused output gated RMSNorm (reads z directly from in_all[8192..12288])
@@ -1816,7 +1872,7 @@ pub const Qwen4ServingModel = struct {
         last_only: bool,
         tap_ids: []const usize,
     ) !struct { logits: Array, tap_hidden: Array } {
-        const chunk_size: usize = 512;
+        const chunk_size: usize = 1024;
         var pos: usize = 0;
         if (last_only and ids.len > chunk_size) {
             while (pos + chunk_size < ids.len) : (pos += chunk_size) {
@@ -2077,7 +2133,7 @@ pub const Qwen4ServingModel = struct {
         last_only: bool,
         hook: ?OracleHook,
     ) !Array {
-        const chunk_size: usize = 512;
+        const chunk_size: usize = 1024;
         if (last_only and hook == null and ids.len > chunk_size) {
             var pos: usize = 0;
             while (pos + chunk_size < ids.len) : (pos += chunk_size) {
