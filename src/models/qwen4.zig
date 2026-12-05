@@ -800,9 +800,27 @@ fn runQwen4GdnWide(
 // Full Attention + QSA Indexer Cache (10 layers: 3, 7, ..., 39)
 // ---------------------------------------------------------------------------
 
+var qwen4_kv_bits_cached: i8 = -1;
+fn useQ8Kv() bool {
+    if (qwen4_kv_bits_cached < 0) {
+        qwen4_kv_bits_cached = if (std.c.getenv("DMLX_QWEN4_KV_BITS")) |v|
+            if (std.mem.eql(u8, std.mem.span(v), "8")) @as(i8, 1) else @as(i8, 0)
+        else
+            @as(i8, 0);
+    }
+    return qwen4_kv_bits_cached == 1;
+}
+
 pub const FullAttnState = struct {
     k_cache: ?Array = null, // [1, Hkv, kv_cap, D] bf16 pre-allocated slab
     v_cache: ?Array = null, // [1, Hkv, kv_cap, D] bf16 pre-allocated slab
+    // Optional 8-bit affine QSA KV slabs (DMLX_QWEN4_KV_BITS=8, group_size=64, -46.88% KV RAM)
+    k_q: ?Array = null, // [1, Hkv, kv_cap, D/4] uint32
+    k_s: ?Array = null, // [1, Hkv, kv_cap, D/64] bf16
+    k_b: ?Array = null, // [1, Hkv, kv_cap, D/64] bf16
+    v_q: ?Array = null, // [1, Hkv, kv_cap, D/4] uint32
+    v_s: ?Array = null, // [1, Hkv, kv_cap, D/64] bf16
+    v_b: ?Array = null, // [1, Hkv, kv_cap, D/64] bf16
     kv_cap: i32 = 0,
     qsa: qsa_mod.QsaIndexerState = .{},
     offset: i32 = 0,
@@ -810,9 +828,21 @@ pub const FullAttnState = struct {
     pub fn deinit(self: *FullAttnState) void {
         if (self.k_cache) |*k| k.deinit();
         if (self.v_cache) |*v| v.deinit();
+        if (self.k_q) |*a| a.deinit();
+        if (self.k_s) |*a| a.deinit();
+        if (self.k_b) |*a| a.deinit();
+        if (self.v_q) |*a| a.deinit();
+        if (self.v_s) |*a| a.deinit();
+        if (self.v_b) |*a| a.deinit();
         self.qsa.deinit();
         self.k_cache = null;
         self.v_cache = null;
+        self.k_q = null;
+        self.k_s = null;
+        self.k_b = null;
+        self.v_q = null;
+        self.v_s = null;
+        self.v_b = null;
         self.kv_cap = 0;
         self.offset = 0;
     }
@@ -969,34 +999,118 @@ pub const Qwen4FullAttn = struct {
 
         // Update pre-allocated KV slab in-place (zero concatenateAxis copies!)
         const need = state.offset + s;
-        if (state.k_cache == null or need > state.kv_cap) {
-            var new_cap: i32 = if (state.kv_cap == 0) 512 else state.kv_cap * 2;
-            while (new_cap < need) new_cap *= 2;
-            var nk = try Array.zeros(allocator, &[_]i32{ 1, self.n_kv_heads, new_cap, self.head_dim }, dt);
-            errdefer nk.deinit();
-            var nv = try Array.zeros(allocator, &[_]i32{ 1, self.n_kv_heads, new_cap, self.head_dim }, dt);
-            errdefer nv.deinit();
-            if (state.k_cache) |*old_k| {
-                if (state.offset > 0) {
-                    var ok_v = try ops.slice(ctx, old_k.*, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.offset, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                    defer ok_v.deinit();
-                    const uk = try shape_mod.sliceUpdate(ctx, nk, ok_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.offset, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                    nk.deinit();
-                    nk = uk;
-                    var ov_v = try ops.slice(ctx, state.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.offset, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                    defer ov_v.deinit();
-                    const uv = try shape_mod.sliceUpdate(ctx, nv, ov_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.offset, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                    nv.deinit();
-                    nv = uv;
-                }
-                old_k.deinit();
-                state.v_cache.?.deinit();
+        const q8_kv = useQ8Kv();
+        if (q8_kv) {
+            const qcfg: quantize_mod.QuantConfig = .{ .bits = 8, .group_size = 64, .mode = .affine };
+            var kq = try quantize_mod.quantize(ctx, k_rope, qcfg);
+            defer {
+                kq.data.deinit();
+                kq.scales.deinit();
+                kq.biases.deinit();
             }
-            state.k_cache = nk;
-            state.v_cache = nv;
-            state.kv_cap = new_cap;
-        }
-        {
+            var vq = try quantize_mod.quantize(ctx, v_t, qcfg);
+            defer {
+                vq.data.deinit();
+                vq.scales.deinit();
+                vq.biases.deinit();
+            }
+            const q_d = @divExact(self.head_dim, 4);
+            const g_d = @divExact(self.head_dim, 64);
+            if (state.k_q == null or need > state.kv_cap) {
+                var new_cap: i32 = if (state.kv_cap == 0) 512 else state.kv_cap * 2;
+                while (new_cap < need) new_cap *= 2;
+                var nkq = try Array.zeros(allocator, &[_]i32{ 1, self.n_kv_heads, new_cap, q_d }, kq.data.dtype());
+                errdefer nkq.deinit();
+                var nks = try Array.zeros(allocator, &[_]i32{ 1, self.n_kv_heads, new_cap, g_d }, kq.scales.dtype());
+                errdefer nks.deinit();
+                var nkb = try Array.zeros(allocator, &[_]i32{ 1, self.n_kv_heads, new_cap, g_d }, kq.biases.dtype());
+                errdefer nkb.deinit();
+                var nvq = try Array.zeros(allocator, &[_]i32{ 1, self.n_kv_heads, new_cap, q_d }, vq.data.dtype());
+                errdefer nvq.deinit();
+                var nvs = try Array.zeros(allocator, &[_]i32{ 1, self.n_kv_heads, new_cap, g_d }, vq.scales.dtype());
+                errdefer nvs.deinit();
+                var nvb = try Array.zeros(allocator, &[_]i32{ 1, self.n_kv_heads, new_cap, g_d }, vq.biases.dtype());
+                errdefer nvb.deinit();
+                if (state.k_q) |*okq| {
+                    if (state.offset > 0) {
+                        const s0 = [_]i32{ 0, 0, 0, 0 };
+                        const st = [_]i32{ 1, 1, 1, 1 };
+                        const eq = [_]i32{ 1, self.n_kv_heads, state.offset, q_d };
+                        const eg = [_]i32{ 1, self.n_kv_heads, state.offset, g_d };
+                        inline for (.{
+                            .{ &nkq, okq.*, &eq },
+                            .{ &nks, state.k_s.?, &eg },
+                            .{ &nkb, state.k_b.?, &eg },
+                            .{ &nvq, state.v_q.?, &eq },
+                            .{ &nvs, state.v_s.?, &eg },
+                            .{ &nvb, state.v_b.?, &eg },
+                        }) |pair| {
+                            var ov = try ops.slice(ctx, pair[1], &s0, pair[2], &st);
+                            defer ov.deinit();
+                            const up = try shape_mod.sliceUpdate(ctx, pair[0].*, ov, &s0, pair[2], &st);
+                            pair[0].*.deinit();
+                            pair[0].* = up;
+                        }
+                    }
+                    okq.deinit();
+                    state.k_s.?.deinit();
+                    state.k_b.?.deinit();
+                    state.v_q.?.deinit();
+                    state.v_s.?.deinit();
+                    state.v_b.?.deinit();
+                }
+                state.k_q = nkq;
+                state.k_s = nks;
+                state.k_b = nkb;
+                state.v_q = nvq;
+                state.v_s = nvs;
+                state.v_b = nvb;
+                state.kv_cap = new_cap;
+            }
+            const ss = [_]i32{ 0, 0, state.offset, 0 };
+            const st = [_]i32{ 1, 1, 1, 1 };
+            const eq = [_]i32{ 1, self.n_kv_heads, need, q_d };
+            const eg = [_]i32{ 1, self.n_kv_heads, need, g_d };
+            inline for (.{
+                .{ &state.k_q, kq.data, &eq },
+                .{ &state.k_s, kq.scales, &eg },
+                .{ &state.k_b, kq.biases, &eg },
+                .{ &state.v_q, vq.data, &eq },
+                .{ &state.v_s, vq.scales, &eg },
+                .{ &state.v_b, vq.biases, &eg },
+            }) |pair| {
+                const up = try shape_mod.sliceUpdate(ctx, pair[0].*.?, pair[1], &ss, pair[2], &st);
+                pair[0].*.?.deinit();
+                pair[0].* = up;
+            }
+        } else {
+            if (state.k_cache == null or need > state.kv_cap) {
+                var new_cap: i32 = if (state.kv_cap == 0) 512 else state.kv_cap * 2;
+                while (new_cap < need) new_cap *= 2;
+                var nk = try Array.zeros(allocator, &[_]i32{ 1, self.n_kv_heads, new_cap, self.head_dim }, dt);
+                errdefer nk.deinit();
+                var nv = try Array.zeros(allocator, &[_]i32{ 1, self.n_kv_heads, new_cap, self.head_dim }, dt);
+                errdefer nv.deinit();
+                if (state.k_cache) |*old_k| {
+                    if (state.offset > 0) {
+                        var ok_v = try ops.slice(ctx, old_k.*, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.offset, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                        defer ok_v.deinit();
+                        const uk = try shape_mod.sliceUpdate(ctx, nk, ok_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.offset, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                        nk.deinit();
+                        nk = uk;
+                        var ov_v = try ops.slice(ctx, state.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.offset, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                        defer ov_v.deinit();
+                        const uv = try shape_mod.sliceUpdate(ctx, nv, ov_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.offset, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                        nv.deinit();
+                        nv = uv;
+                    }
+                    old_k.deinit();
+                    state.v_cache.?.deinit();
+                }
+                state.k_cache = nk;
+                state.v_cache = nv;
+                state.kv_cap = new_cap;
+            }
             const up_k = try shape_mod.sliceUpdate(ctx, state.k_cache.?, k_rope, &[_]i32{ 0, 0, state.offset, 0 }, &[_]i32{ 1, self.n_kv_heads, need, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
             state.k_cache.?.deinit();
             state.k_cache = up_k;
@@ -1024,9 +1138,45 @@ pub const Qwen4FullAttn = struct {
         );
 
         const kv_len = state.offset;
-        var k_view = try ops.slice(ctx, state.k_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, kv_len, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+        var k_view: Array = undefined;
+        var v_view: Array = undefined;
+        if (q8_kv) {
+            const q_d = @divExact(self.head_dim, 4);
+            const g_d = @divExact(self.head_dim, 64);
+            const s0 = [_]i32{ 0, 0, 0, 0 };
+            const st = [_]i32{ 1, 1, 1, 1 };
+            const eq = [_]i32{ 1, self.n_kv_heads, kv_len, q_d };
+            const eg = [_]i32{ 1, self.n_kv_heads, kv_len, g_d };
+            var kqv = try ops.slice(ctx, state.k_q.?, &s0, &eq, &st);
+            defer kqv.deinit();
+            var ksv = try ops.slice(ctx, state.k_s.?, &s0, &eg, &st);
+            defer ksv.deinit();
+            var kbv = try ops.slice(ctx, state.k_b.?, &s0, &eg, &st);
+            defer kbv.deinit();
+            var vqv = try ops.slice(ctx, state.v_q.?, &s0, &eq, &st);
+            defer vqv.deinit();
+            var vsv = try ops.slice(ctx, state.v_s.?, &s0, &eg, &st);
+            defer vsv.deinit();
+            var vbv = try ops.slice(ctx, state.v_b.?, &s0, &eg, &st);
+            defer vbv.deinit();
+            const qcfg: quantize_mod.QuantConfig = .{ .bits = 8, .group_size = 64, .mode = .affine };
+            var kd = try quantize_mod.dequantize(ctx, .{ .data = kqv, .scales = ksv, .biases = kbv, .config = qcfg, .original_shape = &.{} });
+            errdefer kd.deinit();
+            var vd = try quantize_mod.dequantize(ctx, .{ .data = vqv, .scales = vsv, .biases = vbv, .config = qcfg, .original_shape = &.{} });
+            errdefer vd.deinit();
+            k_view = if (kd.dtype() == dt) kd else blk_kd: {
+                defer kd.deinit();
+                break :blk_kd try ops.astype(ctx, kd, dt);
+            };
+            v_view = if (vd.dtype() == dt) vd else blk_vd: {
+                defer vd.deinit();
+                break :blk_vd try ops.astype(ctx, vd, dt);
+            };
+        } else {
+            k_view = try ops.slice(ctx, state.k_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, kv_len, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+            v_view = try ops.slice(ctx, state.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, kv_len, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+        }
         defer k_view.deinit();
-        var v_view = try ops.slice(ctx, state.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, kv_len, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
         defer v_view.deinit();
 
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
@@ -1844,6 +1994,12 @@ pub const Qwen4ServingModel = struct {
         dst.gdn.ssm_state = try cloneOptArray(ctx, src.gdn.ssm_state);
         dst.full.k_cache = try cloneOptArray(ctx, src.full.k_cache);
         dst.full.v_cache = try cloneOptArray(ctx, src.full.v_cache);
+        dst.full.k_q = try cloneOptArray(ctx, src.full.k_q);
+        dst.full.k_s = try cloneOptArray(ctx, src.full.k_s);
+        dst.full.k_b = try cloneOptArray(ctx, src.full.k_b);
+        dst.full.v_q = try cloneOptArray(ctx, src.full.v_q);
+        dst.full.v_s = try cloneOptArray(ctx, src.full.v_s);
+        dst.full.v_b = try cloneOptArray(ctx, src.full.v_b);
         dst.full.kv_cap = src.full.kv_cap;
         dst.full.qsa.raw_k = try cloneOptArray(ctx, src.full.qsa.raw_k);
         dst.full.qsa.block_k = try cloneOptArray(ctx, src.full.qsa.block_k);
@@ -2132,6 +2288,12 @@ pub const Qwen4ServingModel = struct {
             if (st.gdn.ssm_state) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
             if (st.full.k_cache) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
             if (st.full.v_cache) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
+            if (st.full.k_q) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
+            if (st.full.k_s) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
+            if (st.full.k_b) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
+            if (st.full.v_q) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
+            if (st.full.v_s) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
+            if (st.full.v_b) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
             if (st.full.qsa.raw_k) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
             if (st.full.qsa.block_k) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
             if (st.ple) |*p| {
