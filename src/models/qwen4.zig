@@ -9,6 +9,7 @@
 //!   - 256-expert top-8 softmax MoE (sorted `gather_qmm`) + sigmoid-gated shared expert
 //!   - Final `hyper_connection_mixer` (no final RMSNorm) -> untied 4-bit `lm_head`
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("mlx").c;
 const array_mod = @import("mlx").array;
 const ops = @import("mlx").ops;
@@ -1910,6 +1911,7 @@ pub const Qwen4ServingModel = struct {
     rope_delta: i32 = 0,
     ane: ?*qwen4_ane_mod.Qwen4Ane = null,
     ane_sh: ?*qwen4_ane_mod.Qwen4AneSh = null,
+    ane_min_tokens: usize = 2 * qwen4_ane_mod.min_rows,
     ane_gdn_idx: [40]i32 = .{-1} ** 40,
 
     pub fn init(allocator: std.mem.Allocator, ctx: EagerContext, model_path: []const u8, io: std.Io) !Qwen4ServingModel {
@@ -2054,11 +2056,31 @@ pub const Qwen4ServingModel = struct {
             .lm_head = lm_head,
             .states = states,
         };
-        if (std.c.getenv("DMLX_QWEN4_ANE")) |v| {
-            if (v[0] != '0') {
-                model.initAne() catch |err| {
-                    std.log.warn("[qwen4_ane] disabled: {}", .{err});
-                };
+        if (std.c.getenv("DMLX_ANE_MIN_TOKENS") orelse std.c.getenv("DMLX_QWEN4_ANE_MIN_TOKENS")) |mt| {
+            const parsed = std.fmt.parseInt(usize, std.mem.span(mt), 10) catch (2 * qwen4_ane_mod.min_rows);
+            model.ane_min_tokens = @max(parsed, 2 * qwen4_ane_mod.min_rows);
+        }
+        if (comptime builtin.os.tag == .macos and builtin.cpu.arch == .aarch64) {
+            var ane_want: enum { both, gdn_only, off } = .both;
+            if (std.c.getenv("DMLX_ANE") orelse std.c.getenv("DMLX_QWEN4_ANE")) |v| {
+                const s = std.mem.span(v);
+                if (std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "false")) {
+                    ane_want = .off;
+                } else if (std.ascii.eqlIgnoreCase(s, "gdn")) {
+                    ane_want = .gdn_only;
+                }
+            }
+            if (ane_want != .off) {
+                var mem_bytes: u64 = 0;
+                var mem_len: usize = @sizeOf(u64);
+                const rc = std.c.sysctlbyname("hw.memsize", &mem_bytes, &mem_len, null, 0);
+                if (rc == 0 and mem_bytes < 16 * 1024 * 1024 * 1024) {
+                    std.log.info("[qwen4_ane] skipped: host RAM {d} GB < 16 GB minimum", .{mem_bytes / (1024 * 1024 * 1024)});
+                } else {
+                    model.initAne(ane_want == .both) catch |err| {
+                        std.log.warn("[qwen4_ane] unavailable ({}); using pure GPU prefill", .{err});
+                    };
+                }
             }
         }
         return model;
@@ -2155,7 +2177,14 @@ pub const Qwen4ServingModel = struct {
             return error.Qwen4AneWait;
     }
 
-    fn initAne(self: *Qwen4ServingModel) !void {
+    fn disableAne(self: *Qwen4ServingModel) void {
+        if (self.ane) |a| qwen4_ane_mod.qwen4_ane_destroy(a);
+        self.ane = null;
+        if (self.ane_sh) |a| qwen4_ane_mod.qwen4_ane_sh_destroy(a);
+        self.ane_sh = null;
+    }
+
+    fn initAne(self: *Qwen4ServingModel, enable_shared: bool) !void {
         if (self.layers.len != 40 or self.cfg.hidden_size != qwen4_ane_mod.hidden) return error.UnsupportedShape;
         var views: [30]q38_nv.Qwen38Q4View = undefined;
         var n_gdn: usize = 0;
@@ -2240,6 +2269,7 @@ pub const Qwen4ServingModel = struct {
             return error.AneSelfTestAccuracy;
         }
         std.log.info("[qwen4_ane] resident GDN in_proj_all ANE engine ready (30 layers, rel_rms={d:.4})", .{rel_rms});
+        if (!enable_shared) return;
 
         // Also initialize Shared Expert ANE engine (all 40 layers, runs in parallel with GPU MoE_256!).
         var sh_gu_views: [40]q38_nv.Qwen38Q4View = undefined;
@@ -2694,16 +2724,24 @@ pub const Qwen4ServingModel = struct {
             if (self.ane != null) {
                 while (ids.len - pos > chunk_size) {
                     const rem = ids.len - pos;
-                    if (rem - 1 >= 2 * qwen4_ane_mod.min_rows) {
+                    if (self.ane != null and rem - 1 >= self.ane_min_tokens) {
                         const take = @min(rem - 1, 2 * qwen4_ane_mod.max_rows);
-                        try self.forwardAneTwoStepChunk(ids[pos .. pos + take]);
-                        pos += take;
-                    } else {
-                        var dummy = try self.forwardChunk(ids[pos .. pos + chunk_size], true, null, false);
-                        dummy.deinit();
-                        try self.evalStates();
-                        pos += chunk_size;
+                        var snap = try self.snapshotStateNoEval(&.{});
+                        defer snap.deinit();
+                        if (self.forwardAneTwoStepChunk(ids[pos .. pos + take])) {
+                            pos += take;
+                            continue;
+                        } else |err| {
+                            std.log.warn("[qwen4_ane] runtime error ({}); falling back to GPU and disabling ANE", .{err});
+                            try self.restoreState(&snap);
+                            self.disableAne();
+                        }
                     }
+                    const step = @min(rem - 1, chunk_size);
+                    var dummy = try self.forwardChunk(ids[pos .. pos + step], true, null, false);
+                    dummy.deinit();
+                    try self.evalStates();
+                    pos += step;
                 }
             } else {
                 while (pos + chunk_size < ids.len) : (pos += chunk_size) {
@@ -2965,16 +3003,24 @@ pub const Qwen4ServingModel = struct {
             if (self.ane != null) {
                 while (ids.len - pos > chunk_size) {
                     const rem = ids.len - pos;
-                    if (rem - 1 >= 2 * qwen4_ane_mod.min_rows) {
+                    if (self.ane != null and rem - 1 >= self.ane_min_tokens) {
                         const take = @min(rem - 1, 2 * qwen4_ane_mod.max_rows);
-                        try self.forwardAneTwoStepChunk(ids[pos .. pos + take]);
-                        pos += take;
-                    } else {
-                        var dummy = try self.forwardChunk(ids[pos .. pos + chunk_size], true, null, false);
-                        dummy.deinit();
-                        try self.evalStates();
-                        pos += chunk_size;
+                        var snap = try self.snapshotStateNoEval(&.{});
+                        defer snap.deinit();
+                        if (self.forwardAneTwoStepChunk(ids[pos .. pos + take])) {
+                            pos += take;
+                            continue;
+                        } else |err| {
+                            std.log.warn("[qwen4_ane] runtime error ({}); falling back to GPU and disabling ANE", .{err});
+                            try self.restoreState(&snap);
+                            self.disableAne();
+                        }
                     }
+                    const step = @min(rem - 1, chunk_size);
+                    var dummy = try self.forwardChunk(ids[pos .. pos + step], true, null, false);
+                    dummy.deinit();
+                    try self.evalStates();
+                    pos += step;
                 }
             } else {
                 while (pos + chunk_size < ids.len) : (pos += chunk_size) {
