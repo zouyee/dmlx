@@ -3194,7 +3194,7 @@ pub const Qwen38VTableAdapter = struct {
                                     var path_i32: [8]i32 = undefined;
                                     for (accepted_path, 0..) |r, j| path_i32[j] = @intCast(r);
                                     var ring = &self.dspine_ctx.?;
-                                    const ring_slots: i32 = ring.cap - 1;
+                                    const ring_slots: i32 = ring.cap;
                                     const rc = df2_nv.dflash2_native_observe_decode(
                                         eng,
                                         @ptrCast(tap_ptr),

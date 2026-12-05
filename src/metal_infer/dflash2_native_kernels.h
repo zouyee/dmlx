@@ -494,10 +494,10 @@ kernel void df2_observe_kv_write(
     const uint abs_pos = fed_start + t;
     const uint slot = abs_pos % ring_slots;
     const uint half_d = d & 63u;
-    const float inv_freq = pow(theta, -float(2u * half_d) / 128.0f);
+    const float inv_freq = precise::pow(theta, -float(2u * half_d) / 128.0f);
     const float ang = float(abs_pos) * inv_freq;
-    const float cs = cos(ang);
-    const float sn = sin(ang);
+    const float cs = precise::cos(ang);
+    const float sn = precise::sin(ang);
     float x0 = s_norm[half_d];
     float x1 = s_norm[half_d + 64u];
     float out_k = (d < 64u) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
@@ -539,10 +539,10 @@ kernel void df2_qk_norm_rope(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint half_d = d & 63u;
-    const float inv_freq = pow(theta, -float(2u * half_d) / 128.0f);
+    const float inv_freq = precise::pow(theta, -float(2u * half_d) / 128.0f);
     const float ang = float(q_off + t) * inv_freq;
-    const float cs = cos(ang);
-    const float sn = sin(ang);
+    const float cs = precise::cos(ang);
+    const float sn = precise::sin(ang);
     const float x0 = s_norm[half_d];
     const float x1 = s_norm[half_d + 64u];
     const float rot = (d < 64u) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
