@@ -212,8 +212,9 @@ fn checkCorrectness(stock: Array, candidate: Array, x: Array, qw: quantize_mod.Q
     const rms_gate = @max(1.25 * stock_rms, 1e-6);
     const pass = nonfinite == 0 and candidate_max <= max_gate and candidate_rms <= rms_gate;
     std.debug.print("CORRECTNESS {s} nonfinite={d} full_max={d:.9} full_rms={d:.9} stock_max={d:.9} stock_rms={d:.9} candidate_max={d:.9} candidate_rms={d:.9} max_gate={d:.9} rms_gate={d:.9}\n", .{
-        if (pass) "PASS" else "FAIL", nonfinite, max_diff, @sqrt(diff_sq / @as(usize, @intCast(M * N))),
-        stock_max, stock_rms, candidate_max, candidate_rms, max_gate, rms_gate,
+        if (pass) "PASS" else "FAIL", nonfinite, max_diff,      @sqrt(diff_sq / @as(usize, @intCast(M * N))),
+        stock_max,                    stock_rms, candidate_max, candidate_rms,
+        max_gate,                     rms_gate,
     });
     return .{ .stock_max = stock_max, .stock_rms = stock_rms, .candidate_max = candidate_max, .candidate_rms = candidate_rms, .pass = pass };
 }

@@ -61,10 +61,7 @@ fn getQsaMetalKernels() ?QsaMetalKernels {
     if (qsa_kernels_init) return qsa_kernels;
     qsa_kernels_init = true;
 
-    const expand_idx_s1 = compileQsaKernel(
-        "qsa_expand_idx_s1",
-        &.{ "top_b", "params" },
-        &.{"sel_idx"},
+    const expand_idx_s1 = compileQsaKernel("qsa_expand_idx_s1", &.{ "top_b", "params" }, &.{"sel_idx"},
         \\uint i = thread_position_in_grid.x;
         \\uint bk = (uint)params[0];
         \\uint r = (uint)params[1];
@@ -77,10 +74,7 @@ fn getQsaMetalKernels() ?QsaMetalKernels {
         \\}
     ) orelse return null;
 
-    const mask_scores = compileQsaKernel(
-        "qsa_mask_scores",
-        &.{ "scores", "params" },
-        &.{"neg_masked"},
+    const mask_scores = compileQsaKernel("qsa_mask_scores", &.{ "scores", "params" }, &.{"neg_masked"},
         \\uint b = thread_position_in_grid.x;
         \\uint row = thread_position_in_grid.y;
         \\uint nb = (uint)params[0];
@@ -92,10 +86,7 @@ fn getQsaMetalKernels() ?QsaMetalKernels {
     ) orelse return null;
 
     // 1 threadgroup (256 threads) per query row; supports n_blocks <= 8192 (kv_len <= 32768).
-    const build_bool_mask = compileQsaKernel(
-        "qsa_build_bool_mask",
-        &.{ "top_b", "params" },
-        &.{"mask"},
+    const build_bool_mask = compileQsaKernel("qsa_build_bool_mask", &.{ "top_b", "params" }, &.{"mask"},
         \\threadgroup uchar block_hit[8192];
         \\uint tid = thread_position_in_threadgroup.x;
         \\uint row = threadgroup_position_in_grid.y;
@@ -132,10 +123,7 @@ fn getQsaMetalKernels() ?QsaMetalKernels {
     // Gathers K & V for verify (S <= 16): [1, Hkv, kv_len, D] -> [S, Hkv, sel_len, D] bf16
     // plus [S, 1, 1, sel_len] bool mask (handles variable tail_len 0..r-1).
     // Grid: (D/4, sel_len, S * Hkv), TG: (64, 1, 1) (assumes D=256, D/4=64).
-    const gather_kv_verify = compileQsaKernel(
-        "qsa_gather_kv_verify",
-        &.{ "k_cache", "v_cache", "top_b", "params" },
-        &.{ "k_sel", "v_sel", "v_mask" },
+    const gather_kv_verify = compileQsaKernel("qsa_gather_kv_verify", &.{ "k_cache", "v_cache", "top_b", "params" }, &.{ "k_sel", "v_sel", "v_mask" },
         \\uint d4 = thread_position_in_grid.x;
         \\uint pos = thread_position_in_grid.y;
         \\uint sh = thread_position_in_grid.z;

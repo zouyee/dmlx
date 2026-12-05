@@ -2406,8 +2406,14 @@ pub const Qwen4ServingModel = struct {
             thread: ?std.Thread = null,
 
             fn run(p: *@This()) void {
-                p.raw_a = p.store.preadBuffers(p.rows_a, p.na) catch |e| { p.err = e; return; };
-                p.raw_b = p.store.preadBuffers(p.rows_b, p.nb) catch |e| { p.err = e; return; };
+                p.raw_a = p.store.preadBuffers(p.rows_a, p.na) catch |e| {
+                    p.err = e;
+                    return;
+                };
+                p.raw_b = p.store.preadBuffers(p.rows_b, p.nb) catch |e| {
+                    p.err = e;
+                    return;
+                };
             }
         };
         var ple_pf: ?PlePrefetch2 = null;
@@ -2473,13 +2479,22 @@ pub const Qwen4ServingModel = struct {
             // 1. Optional PLE (layer 1): flush B's layer 0 MoE first, then apply PLE to A then B.
             if (layer.ple) |*ple| {
                 try flushPendingB(self, &b, &keep);
-                if (a.pre_normed) |*pn| { pn.deinit(); a.pre_normed = null; }
-                if (b.pre_normed) |*pn| { pn.deinit(); b.pre_normed = null; }
+                if (a.pre_normed) |*pn| {
+                    pn.deinit();
+                    a.pre_normed = null;
+                }
+                if (b.pre_normed) |*pn| {
+                    pn.deinit();
+                    b.pre_normed = null;
+                }
                 var ra_ptr: ?*const PleTableStore.RawBuffers = null;
                 var rb_ptr: ?*const PleTableStore.RawBuffers = null;
                 if (li == 1) {
                     if (ple_pf) |*pf| {
-                        if (pf.thread) |th| { th.join(); pf.thread = null; }
+                        if (pf.thread) |th| {
+                            th.join();
+                            pf.thread = null;
+                        }
                         if (pf.err) |e| return e;
                         if (pf.raw_a) |*r| ra_ptr = r;
                         if (pf.raw_b) |*r| rb_ptr = r;
@@ -3293,7 +3308,10 @@ pub const Qwen4ServingModel = struct {
         for (self.layers, 0..) |*layer, li| {
             // 1. Optional PLE (layer 1)
             if (layer.ple) |*ple| {
-                const tp0 = if (prof) blk: { try h.eval(); break :blk profNow(); } else 0;
+                const tp0 = if (prof) blk: {
+                    try h.eval();
+                    break :blk profNow();
+                } else 0;
                 if (pre_normed) |*pn| {
                     pn.deinit();
                     pre_normed = null;
@@ -3320,7 +3338,10 @@ pub const Qwen4ServingModel = struct {
                 );
                 h.deinit();
                 h = h_ple;
-                if (prof) { try h.eval(); prof_ple_ns += profNow() - tp0; }
+                if (prof) {
+                    try h.eval();
+                    prof_ple_ns += profNow() - tp0;
+                }
             }
 
             // 2. Attention / GDN hyper-connection -> mixer -> fused combine + mlp rmsnorm
@@ -3334,7 +3355,10 @@ pub const Qwen4ServingModel = struct {
             defer attn_mix.deinit();
             // DFlash2 tap: layer `li`'s attn_hc mixed output is the tap for target `li - 1`
             if (tap) |t| try t.maybeCapture(self.ctx, li, attn_mix.mixed);
-            if (prof) { try attn_mix.mixed.eval(); prof_hc_ns += profNow() - th0; }
+            if (prof) {
+                try attn_mix.mixed.eval();
+                prof_hc_ns += profNow() - th0;
+            }
 
             const tm0 = if (prof) profNow() else 0;
             var attn_out = switch (layer.mixer) {
@@ -3361,12 +3385,18 @@ pub const Qwen4ServingModel = struct {
             var mlp_mix = try layer.mlp_hc.forwardFromNormed(self.ctx, mlp_normed);
             mlp_normed.deinit();
             defer mlp_mix.deinit();
-            if (prof) { try mlp_mix.mixed.eval(); prof_hc_ns += profNow() - th1; }
+            if (prof) {
+                try mlp_mix.mixed.eval();
+                prof_hc_ns += profNow() - th1;
+            }
 
             const tmoe0 = if (prof) profNow() else 0;
             var moe_out = try layer.moe.forward(self.ctx, mlp_mix.mixed);
             defer moe_out.deinit();
-            if (prof) { try moe_out.eval(); prof_moe_ns += profNow() - tmoe0; }
+            if (prof) {
+                try moe_out.eval();
+                prof_moe_ns += profNow() - tmoe0;
+            }
 
             const th2 = if (prof) profNow() else 0;
             const next_w: ?Array = if (li + 1 < self.layers.len)
@@ -3386,7 +3416,10 @@ pub const Qwen4ServingModel = struct {
                 h.deinit();
                 h = h_after_mlp;
             }
-            if (prof) { try h.eval(); prof_hc_ns += profNow() - th2; }
+            if (prof) {
+                try h.eval();
+                prof_hc_ns += profNow() - th2;
+            }
 
             if (hook) |hk| {
                 const tag = try std.fmt.bufPrint(&tag_buf, "layer_{d}", .{li});
@@ -3405,17 +3438,21 @@ pub const Qwen4ServingModel = struct {
         }
 
         if (prof) {
-            const toMs = struct { fn f(ns: u64) f64 { return @as(f64, @floatFromInt(ns)) / 1e6; } }.f;
+            const toMs = struct {
+                fn f(ns: u64) f64 {
+                    return @as(f64, @floatFromInt(ns)) / 1e6;
+                }
+            }.f;
             const tot = toMs(prof_ple_ns + prof_gdn_ns + prof_full_ns + prof_moe_ns + prof_hc_ns);
             std.debug.print(
                 "[qwen4-prof S={d}] total={d:.1}ms | GDN(30)={d:.1}ms ({d:.1}%) | Full(10)={d:.1}ms ({d:.1}%) | MoE(40)={d:.1}ms ({d:.1}%) | HC={d:.1}ms ({d:.1}%) | PLE={d:.1}ms ({d:.1}%)\n",
                 .{
-                    s, tot,
-                    toMs(prof_gdn_ns), 100.0 * toMs(prof_gdn_ns) / tot,
+                    s,                  tot,
+                    toMs(prof_gdn_ns),  100.0 * toMs(prof_gdn_ns) / tot,
                     toMs(prof_full_ns), 100.0 * toMs(prof_full_ns) / tot,
-                    toMs(prof_moe_ns), 100.0 * toMs(prof_moe_ns) / tot,
-                    toMs(prof_hc_ns), 100.0 * toMs(prof_hc_ns) / tot,
-                    toMs(prof_ple_ns), 100.0 * toMs(prof_ple_ns) / tot,
+                    toMs(prof_moe_ns),  100.0 * toMs(prof_moe_ns) / tot,
+                    toMs(prof_hc_ns),   100.0 * toMs(prof_hc_ns) / tot,
+                    toMs(prof_ple_ns),  100.0 * toMs(prof_ple_ns) / tot,
                 },
             );
         }

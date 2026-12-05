@@ -3,14 +3,24 @@ const std = @import("std");
 /// MLX C++ access used by the ANE split (src/metal_infer/mlx_gpu_stream.cpp).
 fn addMlxGpuStream(b: *std.Build, module: *std.Build.Module) void {
     const prefix = b.graph.environ_map.get("MLX_C_PREFIX") orelse "/opt/homebrew";
+    const mlx_prefix = b.graph.environ_map.get("MLX_PREFIX") orelse "/opt/homebrew";
     const inc = b.pathJoin(&.{ prefix, "include" });
     const metal_cpp = b.pathJoin(&.{ prefix, "include", "metal_cpp" });
+    const mlx_inc = b.pathJoin(&.{ mlx_prefix, "include" });
+    const mlx_metal_cpp = b.pathJoin(&.{ mlx_prefix, "include", "metal_cpp" });
     module.addCSourceFile(.{
         .file = b.path("src/metal_infer/mlx_gpu_stream.cpp"),
-        .flags = &.{ "-std=c++20", b.fmt("-I{s}", .{inc}), b.fmt("-I{s}", .{metal_cpp}) },
+        .flags = &.{
+            "-std=c++20",
+            b.fmt("-I{s}", .{inc}),
+            b.fmt("-I{s}", .{metal_cpp}),
+            b.fmt("-I{s}", .{mlx_inc}),
+            b.fmt("-I{s}", .{mlx_metal_cpp}),
+        },
         .language = .cpp,
     });
     module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ prefix, "lib" }) });
+    module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ mlx_prefix, "lib" }) });
     module.linkSystemLibrary("mlx", .{});
     module.link_libcpp = true;
 }

@@ -147,4 +147,3 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("split_vs_gpu rel_rms={d:.5} nonfinite={d} ref_rms={d:.5}\n", .{ rms, nonfinite, @sqrt(energy / @as(f64, @floatFromInt(r * 5120))) });
     std.debug.print("{s}\n", .{if (rms <= 0.10 and nonfinite == 0) "ANE_SPLIT_GO" else "ANE_SPLIT_NO_GO"});
 }
-
