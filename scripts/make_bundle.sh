@@ -68,6 +68,10 @@ chmod +w "$BUNDLE_ROOT/bin/dmlx" "$BUNDLE_ROOT/lib/"*.dylib
 install_name_tool -id "@rpath/libmlxc.dylib" "$BUNDLE_ROOT/lib/libmlxc.dylib"
 install_name_tool -id "@rpath/libmlx.dylib" "$BUNDLE_ROOT/lib/libmlx.dylib"
 install_name_tool -change "$linked_mlxc" "@rpath/libmlxc.dylib" "$BUNDLE_ROOT/bin/dmlx"
+linked_mlx_in_bin="$(otool -L "$DMLX_BIN" | awk '/libmlx\.dylib/ {print $1; exit}')"
+if [[ -n "$linked_mlx_in_bin" ]]; then
+    install_name_tool -change "$linked_mlx_in_bin" "@rpath/libmlx.dylib" "$BUNDLE_ROOT/bin/dmlx"
+fi
 install_name_tool -change \
     "$(otool -L "$MLXC_LIB" | awk '/libmlx\.dylib/ {print $1; exit}')" \
     "@rpath/libmlx.dylib" "$BUNDLE_ROOT/lib/libmlxc.dylib"

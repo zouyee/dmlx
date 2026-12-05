@@ -12,9 +12,10 @@ A Zig inference runtime for Apple Silicon, built for model-specific speculative 
 
 `dmlx` runs local language models through a Zig-controlled serving and inference stack backed by Apple MLX, custom Metal kernels, and a separate native path for SSD-streamed MoE models.
 
-Its two flagship paths are:
+Its three flagship paths are:
 
-- **Qwen3.8-27B-4bit + MTP** — model-specific speculative decoding with GPU-chained drafts, multi-token verification, rollback, and an adaptive draft-depth controller. Image input is supported end to end (CLI `--image`, server `image_url` content parts, bf16 vision tower with MRoPE, MTP-compatible).
+- **Qwen4-35B-A3B-4bit + DFlash2 + ANE** *(new in v0.0.9)* — 40-layer hybrid GDN / FullAttn+QSA / 256-expert top-8 MoE with 11.5 GB PLE tables streamed off-GPU via 12-thread CPU `pread` (8.42 GB peak RSS), single-CB 8-bit native Metal DFlash2 speculative decoding (119.99 tok/s math · 104.78 tok/s code), optional 8-bit affine QSA KV cache (-46.88% KV RAM), multimodal Vision + DFlash2, and default-on Apple ANE + GPU heterogeneous long-context prefill (883.28 tok/s 2K · 870.86 tok/s 8K, +13.4% vs GPU-only).
+- **Qwen3.8-27B-4bit + MTP / DFlash2** — model-specific speculative decoding (44.50 tok/s 4-case GMean at 17.30 GB RSS) with GPU-chained drafts, multi-token verification, rollback, adaptive draft-depth control, LoRA load-time merge, and end-to-end bf16 vision with MRoPE.
 - **DeepSeek V4 Flash + native expert streaming** — a 284B-parameter MoE checkpoint running within a 48GB unified-memory budget by keeping a bounded expert hot set in RAM and reading cold experts from SSD.
 
 > **Project status:** experimental. The flagship configurations below are benchmarked and exercised regularly. Other registered model architectures are compatibility paths, not equivalent claims of production readiness.
@@ -67,7 +68,8 @@ The MLX-backed path still depends on `mlx-c`; “Zig-controlled” does not mean
 
 | Path | Execution | Best for | Status |
 |---|---|---|---|
-| Qwen3.8-27B-4bit + MTP | Zig runtime + `mlx-c` + custom Metal kernels | Agent-harness serving, fast local decode, speculative-decoding research | **Flagship / benchmarked** |
+| Qwen4-35B-A3B-4bit + DFlash2 + ANE | Zig runtime + `mlx-c` + Metal + ANE + CPU `pread` PLE | High-speed local MoE decode (up to 119.99 tok/s), low-RSS (8.42 GB), ANE+GPU long prefill | **Flagship / benchmarked (v0.0.9)** |
+| Qwen3.8-27B-4bit + MTP / DFlash2 | Zig runtime + `mlx-c` + custom Metal kernels | Agent-harness serving, fast local decode, speculative-decoding research | **Flagship / benchmarked** |
 | DeepSeek V4 Flash | Native engine + packed SSD-streamed experts | Running a 284B MoE model under a 48GB memory budget | **Flagship / benchmarked** |
 | Llama-like, Mistral, Qwen2/3, Gemma, GLM-4, Phi/Phi-3, LLaVA, GLM-5 Next | MLX-backed registry adapters | Compatibility and development | **Implemented / model-dependent** |
 | n-gram speculation, PLD, EAGLE, DSpark and alternate Metal paths | Mixed | Kernel and decoding experiments | **Experimental** |
@@ -94,7 +96,8 @@ Measured on an Apple M4 Pro with 48GB unified memory; see
 
 | Model | Memory needed | Measured speed | Notes |
 |---|---:|---:|---|
-| Qwen3.8-27B-4bit + MTP drafter | fits in 48GB | **43.2 tok/s** decode (non-thinking), 0.28s TTFT | speculative decoding, flagship path |
+| Qwen4-35B-A3B-4bit + DFlash2 + ANE | ~8.42 GB server RSS (11.5 GB PLE via CPU `pread`) | **119.99 tok/s** math · **104.78 tok/s** code · **883.3 / 870.9 tok/s** 2K/8K prefill | new flagship in v0.0.9 (`artifacts/qwen4_p6_20261205/`); warm 8K TTFT 0.237s |
+| Qwen3.8-27B-4bit + DFlash2 / MTP | ~17.30 GB RSS (fits in 48GB) | **44.50 tok/s** 4-case GMean (2K greedy 52.48 · short greedy 46.98) | speculative decoding, flagship path (`artifacts/autoresearch_qwen38_20261203/`) |
 | DeepSeek V4 Flash 4bit (284B MoE) | ~20.3GiB RSS + SSD for cold experts | **1.24 tok/s** effective completion | 284B model under a 48GB budget via expert streaming |
 | Llama / Mistral / Qwen2/3 / Gemma / GLM / Phi registry models | model-dependent | compatibility paths | see [Choose a path](#choose-a-path) |
 
@@ -162,6 +165,22 @@ zig build -Doptimize=ReleaseFast
 ```
 
 The binary is written to `zig-out/bin/dmlx`.
+
+### Serve Qwen4-35B-A3B with DFlash2 + ANE *(new in v0.0.9)*
+
+```bash
+export DMLX_QWEN4_DFLASH2_DIR=~/models/Qwen4-35B-A3B-Dflash2
+
+./zig-out/bin/dmlx serve \
+  --model ~/models/Qwen4-35B-A3B-4bit \
+  --mlx \
+  --speculative-mtp 7 \
+  --port 8080
+```
+
+- **Low-RSS PLE streaming**: the 11.5 GB Per-Layer Embedding tables are read directly from disk via 12-thread CPU `pread` instead of occupying GPU RAM (~8.42 GB server peak RSS on 48GB M4 Pro).
+- **Single-CB Native Metal DFlash2**: 8-bit native Metal drafter with 98K subset `lm_head`, multimodal Vision support (`mtpPrefillVision`), and warm 8K prefix cache hit at 0.237s TTFT (vs 10.49s cold). Optional `DMLX_QWEN4_KV_BITS=8` cuts QSA KV cache RAM by 46.88%.
+- **ANE + GPU heterogeneous long-context prefill**: enabled by default on Apple Silicon with hardware/self-test guards and automatic GPU fallback (`DMLX_ANE=0` to disable). Offloads 30-layer GDN `in_proj_all` and 40-layer Shared Expert to ANE in parallel with GPU 256-expert routed MoE (2K 883.28 tok/s · 8K 870.86 tok/s, +13.4% vs GPU-only).
 
 ### Serve Qwen3.8-27B with MTP
 
