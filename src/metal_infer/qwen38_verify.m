@@ -509,6 +509,12 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     return (Qwen38NativeEngine *)CFBridgingRetain(eng);
 }
 
+void qwen38_native_set_tap_layers(Qwen38NativeEngine *eng_ptr, const int32_t tap_layers[5]) {
+    if (!eng_ptr || !tap_layers) return;
+    Qwen38NativeEngineImpl *eng = (__bridge Qwen38NativeEngineImpl *)eng_ptr;
+    memcpy(eng->tap_layers, tap_layers, sizeof(eng->tap_layers));
+}
+
 void qwen38_native_destroy(Qwen38NativeEngine *eng_ptr) {
     if (!eng_ptr) return;
     CFBridgingRelease(eng_ptr);

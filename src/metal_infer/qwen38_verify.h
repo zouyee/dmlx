@@ -112,6 +112,7 @@ typedef struct Qwen38NativeEngine Qwen38NativeEngine;
 // Returns NULL on failure (unsupported shape, Metal compile error, etc.).
 Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc);
 void qwen38_native_destroy(Qwen38NativeEngine *eng);
+void qwen38_native_set_tap_layers(Qwen38NativeEngine *eng, const int32_t tap_layers[5]);
 
 // Borrow device, command queue, and wrapped lm_head MTLBuffers for DFlash2
 // (avoids 675 MB duplicate GPU VA and cross-queue scheduling overhead).

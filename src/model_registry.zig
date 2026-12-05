@@ -36,6 +36,7 @@ const qwen38 = @import("models/qwen38.zig");
 const qwen38_mtp = @import("models/qwen38_mtp.zig");
 const verify_qmm = @import("models/verify_qmm.zig");
 const qwen38_dflash2 = @import("models/qwen38_dflash2.zig");
+const qwen38_dspine = @import("models/qwen38_dspine.zig");
 const quantize_mod = @import("mlx").quantize;
 const qwen4 = @import("models/qwen4.zig");
 const qwen4_hc = @import("models/qwen4_hc.zig");
@@ -1269,6 +1270,14 @@ pub const Qwen38VTableAdapter = struct {
     /// below branch on `dflash2 != null`.
     dflash2: ?*qwen38_dflash2.DFlash2 = null,
     df2_ctx: ?qwen38_dflash2.DFlash2Context = null,
+    /// DSpine block-parallel causal-injection drafter (`Tencent/Qwen3.8-27B-DSpine-b16`).
+    dspine: ?*qwen38_dspine.DSpine = null,
+    dspine_ctx: ?qwen38_dspine.DSpineContext = null,
+    dspine_block: [15]u32 = undefined,
+    dspine_block_len: usize = 0,
+    dspine_block_idx: usize = 0,
+    dspine_served_block: usize = 16,
+    dspine_use_subset: bool = true,
     df2_native: ?*df2_nv.DFlash2NativeEngine = null,
     df2_native_keep: std.ArrayList(Array) = .empty,
     df2_ring_ready: bool = false,
@@ -1499,8 +1508,22 @@ pub const Qwen38VTableAdapter = struct {
         const self: *Qwen38VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        if (std.c.getenv("DMLX_QWEN38_DSPINE_DIR")) |d| {
+            return self.dspineEnable(std.mem.span(d), num_drafts);
+        }
         if (std.c.getenv("DMLX_QWEN38_DFLASH2_DIR")) |d| {
-            return self.dflash2Enable(std.mem.span(d));
+            const dir = std.mem.span(d);
+            const cfg_p = std.fs.path.join(self.allocator, &.{ dir, "config.json" }) catch null;
+            if (cfg_p) |cp| {
+                defer self.allocator.free(cp);
+                if (qwen38_dspine.readSmallFile(self.allocator, cp)) |bytes| {
+                    defer self.allocator.free(bytes);
+                    if (qwen38_dspine.isDSpineConfig(self.allocator, bytes)) {
+                        return self.dspineEnable(dir, num_drafts);
+                    }
+                } else |_| {}
+            }
+            return self.dflash2Enable(dir);
         }
         self.mtp_ops.num_drafts = num_drafts;
         if (self.mtp != null) return true;
@@ -1550,6 +1573,167 @@ pub const Qwen38VTableAdapter = struct {
         const nf = try fast_mod.rmsNorm(ctx, xf, self.model.final_norm_f32.?, self.cfg.rms_norm_eps);
         defer nf.deinit();
         return ops.astype(ctx, nf, .bfloat16);
+    }
+
+    fn dspineEnable(self: *Qwen38VTableAdapter, dir: []const u8, num_drafts: usize) anyerror!bool {
+        if (self.dspine != null) return true;
+        std.log.info("Qwen3.8 DSpine: loading drafter from {s}", .{dir});
+        const m = try self.allocator.create(qwen38_dspine.DSpine);
+        errdefer self.allocator.destroy(m);
+        const quant_bits: u8 = if (std.c.getenv("DMLX_DSPINE_BITS")) |b|
+            if (std.mem.eql(u8, std.mem.span(b), "0")) 0 else 4
+        else
+            4;
+        m.* = qwen38_dspine.DSpine.load(self.allocator, self.model.ctx, dir, quant_bits) catch |err| {
+            std.log.warn("Qwen3.8 DSpine drafter load failed at {s} ({})", .{ dir, err });
+            self.allocator.destroy(m);
+            return false;
+        };
+        errdefer m.deinit();
+
+        const served_block = @min(@max(num_drafts + 1, 2), m.cfg.block_size);
+        self.dspine = m;
+        self.dspine_ctx = qwen38_dspine.DSpineContext.init(self.allocator, self.model.ctx, m);
+        self.dspine_served_block = served_block;
+        self.dspine_block_len = 0;
+        self.dspine_block_idx = 0;
+        self.mtp_ops.num_drafts = served_block - 1;
+        self.model.setNativeTapLayers(m.cfg.target_layer_ids);
+        self.buildDf2SubsetLmHead() catch |err| {
+            std.log.warn("Qwen3.8 DSpine: subset lm_head build failed ({}); using full vocab", .{err});
+        };
+        std.log.info("Qwen3.8 DSpine: ready (block_size={d}, served_block={d}, quant_bits={d}, taps={any})", .{
+            m.cfg.block_size,
+            served_block,
+            quant_bits,
+            m.cfg.target_layer_ids,
+        });
+        return true;
+    }
+
+    fn dspinePrefill(self: *Qwen38VTableAdapter, ids: []const u32) anyerror!generation.MtpStepOut {
+        const m = self.dspine.?;
+        const ctx = self.model.ctx;
+        self.dspine_ctx.?.reset();
+        self.dspine_block_len = 0;
+        self.dspine_block_idx = 0;
+        self.dspine_use_subset = (self.df2_subset_lm_head != null);
+        if (self.dspine_use_subset) {
+            for (ids) |id| {
+                if (id >= @as(u32, @intCast(df2_vocab_split)) and id < @as(u32, @intCast(df2_vocab_trail))) {
+                    self.dspine_use_subset = false;
+                    break;
+                }
+            }
+        }
+
+        // Suppress prefix snapshot restore so all tapped rows are captured cleanly for DSpine
+        self.model.suppress_snapshot_restore = true;
+        defer self.model.suppress_snapshot_restore = false;
+
+        var tap = qwen38.Qwen38ServingModel.HiddenTap.init(&m.cfg.target_layer_ids);
+        errdefer tap.deinit();
+        const res = try self.model.forwardTokensCoreTap(ids, .all, true, &tap);
+        defer res.logits.deinit();
+        defer res.hidden.?.deinit();
+
+        if (try tap.finish(ctx)) |rows| {
+            defer rows.deinit();
+            try self.dspine_ctx.?.observe(rows);
+        }
+
+        const vocab: i32 = res.logits.shape()[2];
+        const flat_bf16 = try ops.reshape(ctx, res.logits, &[_]i32{vocab});
+        defer flat_bf16.deinit();
+        const logits = try ops.astype(ctx, flat_bf16, .float32);
+        errdefer logits.deinit();
+        const dummy_h = try Array.zeros(self.allocator, &[_]i32{ 1, 1 }, .bfloat16);
+        return .{ .logits = logits, .hidden = dummy_h };
+    }
+
+    fn dspineComputeBlock(self: *Qwen38VTableAdapter, anchor_u32: u32) !void {
+        const m = self.dspine.?;
+        const ctx = self.model.ctx;
+        if (anchor_u32 >= @as(u32, @intCast(df2_vocab_split)) and anchor_u32 < @as(u32, @intCast(df2_vocab_trail))) {
+            self.dspine_use_subset = false;
+        }
+        var blk_out = try qwen38_dspine.forwardBlock(
+            self.allocator,
+            ctx,
+            m,
+            &self.dspine_ctx.?,
+            self.model.embed_table_bf16.?,
+            anchor_u32,
+            self.dspine_served_block,
+        );
+        defer blk_out.deinit();
+
+        const full_lm = self.mtpLmHead();
+        const use_sub = self.dspine_use_subset and self.df2_subset_lm_head != null;
+        const pass1_lm = if (use_sub) self.df2_subset_lm_head.? else full_lm;
+        const v_split: i32 = if (use_sub) df2_vocab_split else 0;
+        const v_gap: i32 = if (use_sub) df2_vocab_trail - df2_vocab_split else 0;
+
+        self.dspine_block_len = try qwen38_dspine.refineGreedy(
+            self.allocator,
+            ctx,
+            m,
+            &blk_out,
+            full_lm,
+            pass1_lm,
+            v_split,
+            v_gap,
+            &self.dspine_block,
+        );
+        self.dspine_block_idx = 0;
+    }
+
+    fn dspineDraft(self: *Qwen38VTableAdapter, hidden: Array, token: u32) anyerror!generation.MtpStepOut {
+        if (self.dspine_block_idx >= self.dspine_block_len) {
+            try self.dspineComputeBlock(token);
+        }
+        const tok = self.dspine_block[self.dspine_block_idx];
+        self.dspine_block_idx += 1;
+        const v: usize = @intCast(self.cfg.vocab_size);
+        const buf = try self.allocator.alloc(f32, v);
+        defer self.allocator.free(buf);
+        @memset(buf, -1e9);
+        if (tok < v) buf[tok] = 0.0;
+        const logits = try Array.fromData(self.allocator, f32, buf, &[_]i32{@intCast(v)});
+        const h = try ops.copy(self.model.ctx, hidden);
+        return .{ .logits = logits, .hidden = h };
+    }
+
+    fn dspineDraftGreedy(self: *Qwen38VTableAdapter, hidden: Array, tok_gpu: Array) anyerror!generation.MtpGreedyDraftOut {
+        if (self.dspine_block_idx >= self.dspine_block_len) {
+            try tok_gpu.eval();
+            const anc: u32 = @intCast((try tok_gpu.dataSlice(i32))[0]);
+            try self.dspineComputeBlock(anc);
+        }
+        const tok = self.dspine_block[self.dspine_block_idx];
+        self.dspine_block_idx += 1;
+        const t = try Array.fromData(self.allocator, i32, &[_]i32{@intCast(tok)}, &[_]i32{1});
+        errdefer t.deinit();
+        const h = try ops.copy(self.model.ctx, hidden);
+        return .{ .tok_gpu = t, .hidden = h };
+    }
+
+    fn dspineCommit(self: *Qwen38VTableAdapter, v: *qwen38.Qwen38VerifyOut, accepted: usize) void {
+        qwen38.commitVerify(self.model, v, accepted);
+        if (accepted > 0) {
+            if (v.tap_hidden) |th| {
+                const cols = th.shape()[2];
+                const sl = ops.slice(self.model.ctx, th, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, @intCast(accepted), cols }, &[_]i32{ 1, 1, 1 }) catch null;
+                if (sl) |s_arr| {
+                    defer s_arr.deinit();
+                    self.dspine_ctx.?.observe(s_arr) catch |err| {
+                        std.log.warn("Qwen3.8 DSpine: observe failed ({})", .{err});
+                    };
+                }
+            }
+        }
+        self.dspine_block_len = 0;
+        self.dspine_block_idx = 0;
     }
 
     /// DFlash2 enable: load the block drafter and force num_drafts to the
@@ -2333,6 +2517,7 @@ pub const Qwen38VTableAdapter = struct {
         const self: *Qwen38VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        if (self.dspine != null) return self.dspinePrefill(ids);
         if (self.dflash2 != null) return self.dflash2Prefill(ids);
         const m = self.mtp.?;
         // Backbone: normal prefill path (reset + fused recurrence — NO
@@ -2440,6 +2625,7 @@ pub const Qwen38VTableAdapter = struct {
         const self: *Qwen38VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        if (self.dspine != null) return self.dspineDraft(hidden, token);
         if (self.dflash2 != null) return self.dflash2Draft(hidden, token);
         const m = self.mtp.?;
         if (self.mtp_round_old_len == null) {
@@ -2462,6 +2648,7 @@ pub const Qwen38VTableAdapter = struct {
         const self: *Qwen38VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        if (self.dspine != null) return self.dspineDraftGreedy(hidden, tok_gpu);
         if (self.dflash2 != null) return self.dflash2DraftGreedy(hidden, tok_gpu);
         const m = self.mtp.?;
         if (self.mtp_round_old_len == null) {
@@ -2481,6 +2668,12 @@ pub const Qwen38VTableAdapter = struct {
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
         const box = try self.allocator.create(qwen38.Qwen38VerifyOut);
         errdefer self.allocator.destroy(box);
+        if (self.dspine) |dm| {
+            var tap = qwen38.Qwen38ServingModel.HiddenTap.init(&dm.cfg.target_layer_ids);
+            errdefer tap.deinit();
+            box.* = try qwen38.forwardVerifyImpl(self.model, ids, &tap);
+            return box;
+        }
         if (self.dflash2 != null) {
             var tap = qwen38.Qwen38ServingModel.HiddenTap.init(&qwen38.Qwen38ServingModel.dflash2_tap_layer_ids);
             errdefer tap.deinit();
@@ -2877,6 +3070,10 @@ pub const Qwen38VTableAdapter = struct {
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
         const v: *qwen38.Qwen38VerifyOut = @ptrCast(@alignCast(handle));
+        if (self.dspine != null) {
+            self.dspineCommit(v, accepted);
+            return;
+        }
         if (self.dflash2 != null) {
             self.dflash2Commit(v, accepted);
             return;
@@ -2970,6 +3167,11 @@ pub const Qwen38VTableAdapter = struct {
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
         const v: *qwen38.Qwen38VerifyOut = @ptrCast(@alignCast(handle));
         qwen38.rollbackVerify(self.model, v);
+        if (self.dspine != null) {
+            self.dspine_block_len = 0;
+            self.dspine_block_idx = 0;
+            return;
+        }
         if (self.dflash2 != null) {
             // Context rows are only appended on commit, so a rollback needs
             // no drafter-side undo — just drop the round's draft block and
@@ -3023,6 +3225,11 @@ pub const Qwen38VTableAdapter = struct {
             if (sub.scales) |s| s.deinit();
             if (sub.biases) |b| b.deinit();
             self.df2_subset_lm_head = null;
+        }
+        if (self.dspine_ctx) |*cx| cx.deinit();
+        if (self.dspine) |m| {
+            m.deinit();
+            allocator.destroy(m);
         }
         if (self.dflash2) |m| {
             m.deinit();

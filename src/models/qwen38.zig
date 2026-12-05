@@ -1792,6 +1792,19 @@ pub const Qwen38ServingModel = struct {
         self.initAneSplit();
     }
 
+    pub fn setNativeTapLayers(self: *Qwen38ServingModel, ids: [5]usize) void {
+        if (self.native_verify) |nv| {
+            const tap_i32 = [5]i32{
+                @intCast(ids[0]),
+                @intCast(ids[1]),
+                @intCast(ids[2]),
+                @intCast(ids[3]),
+                @intCast(ids[4]),
+            };
+            qwen38_native.qwen38_native_set_tap_layers(nv.eng, &tap_i32);
+        }
+    }
+
     fn initAneFfn(self: *Qwen38ServingModel) void {
         if (@import("builtin").is_test) return;
         // Opt-in only: streaming 192 CoreML .mlmodelc models through `aned` on top of
