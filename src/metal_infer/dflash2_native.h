@@ -31,6 +31,17 @@ typedef struct {
 } DFlash2LayerDesc;
 
 typedef struct {
+    int32_t code_size;
+    int32_t rank;
+    Qwen38TensorView codebook;
+    Qwen38TensorView read_w[5];
+    Qwen38TensorView write_w[5];
+    Qwen38TensorView packed_w;
+    Qwen38TensorView pg_pv_w;
+    Qwen38TensorView gate_bias_f32;
+} DSpineBridgeDesc;
+
+typedef struct {
     int32_t num_layers;         // 5
     int32_t hidden_size;        // 5120
     int32_t intermediate_size;  // 17408
@@ -50,6 +61,7 @@ typedef struct {
     float final_logit_softcap;  // 0 or >0
     int32_t softcap_after;      // 0 or 1
     int32_t draft_bits;         // 4 (default) or 8 (Qwen4 8-bit drafter)
+    int32_t is_dspine;          // 0 = DFlash2, 1 = DSpine
 
     Qwen38TensorView embed_bf16;       // [vocab, H] bf16 (CPU-gathered, not GPU-wrapped)
     Qwen38Q4View fc;                   // [H, 5*H] (5120 x 25600)
@@ -59,6 +71,7 @@ typedef struct {
     Qwen38Q4View selector_hp;          // [R, H] (256 x 5120)
     const DFlash2LayerDesc *layers;    // [num_layers]
     Qwen38NativeEngine *shared_verify_eng; // optional: reuse device/queue/lm_head MTLBuffers
+    DSpineBridgeDesc dspine_bridge;
 } DFlash2ModelDesc;
 
 typedef struct {
@@ -91,6 +104,7 @@ int dflash2_native_observe_decode(
     const int32_t *accepted_path,
     int32_t k,
     int64_t fed_start,
+    int32_t write_start,
     int32_t ring_slots,
     int32_t capacity,
     const DFlash2RingLayerView *rings
@@ -109,6 +123,24 @@ int dflash2_native_draft_front(
     int32_t vocab_split,       // 0 = full; 98304 or 148288 = active subset rows
     const DFlash2RingLayerView *rings,
     DFlash2DraftFrontOut *out
+);
+
+typedef struct {
+    int32_t cand_ids[7 * 16];
+    float unary[7 * 16];
+    float table[6 * 6 * 16];
+    double gpu_ms;
+} DSpineDraftFrontOut;
+
+int dflash2_native_dspine_draft_front(
+    DFlash2NativeEngine *eng,
+    const uint32_t *block_ids,
+    int32_t q_off,
+    int32_t ctx_len,
+    int32_t capacity,
+    int32_t vocab_split,
+    const DFlash2RingLayerView *rings,
+    DSpineDraftFrontOut *out
 );
 
 #ifdef __cplusplus
