@@ -57,6 +57,8 @@ kernel void df2_rmsnorm(
 // 2. Vectorized uint4 (128-bit) MMA QMM kernels (4-bit affine, GS=64, M <= 8)
 // ============================================================
 #define DF2_MMA_STEP(ACC, WQ, SC, BS, XA0, XA1, XB0, XB1) do { \
+    const half2 _sc = half2(half(SC)); \
+    const half2 _bs = half2(half(BS)); \
     _Pragma("unroll") \
     for (int g = 0; g < 4; ++g) { \
         const int lo = g >> 1; \
@@ -69,11 +71,12 @@ kernel void df2_rmsnorm(
             const int f = g * 4 + i; \
             const uint pr = ((qv >> (4 * i)) & 0x000F000Fu) | 0x64006400u; \
             const half2 hv = as_type<half2>(pr) - half2(1024.0h); \
-            simdgroup_matrix<float, 8, 8> ma, mb; \
-            ma.thread_elements()[0] = fma(float(hv.x), SC, BS); \
-            ma.thread_elements()[1] = fma(float(hv.y), SC, BS); \
-            mb.thread_elements()[0] = float((f < 8) ? XA0[f & 7] : XB0[f & 7]); \
-            mb.thread_elements()[1] = float((f < 8) ? XA1[f & 7] : XB1[f & 7]); \
+            const half2 dv = fma(hv, _sc, _bs); \
+            simdgroup_matrix<half, 8, 8> ma, mb; \
+            ma.thread_elements()[0] = dv.x; \
+            ma.thread_elements()[1] = dv.y; \
+            mb.thread_elements()[0] = half((f < 8) ? XA0[f & 7] : XB0[f & 7]); \
+            mb.thread_elements()[1] = half((f < 8) ? XA1[f & 7] : XB1[f & 7]); \
             simdgroup_multiply_accumulate(ACC, ma, mb, ACC); \
         } \
     } \
