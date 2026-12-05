@@ -170,6 +170,7 @@ pub fn applyTile(
     if (biases.size() == 0 or biases.dtype() != dt) return null;
     const n: i32 = @intCast(w.shape()[0]);
     if (@mod(k, 64) != 0 or @mod(n, 64) != 0) return null;
+    if (w.shape()[1] != @divTrunc(k, 8)) return null;
     if (scales.shape()[0] != n or scales.shape()[1] != @divTrunc(k, 64)) return null;
     if (biases.shape()[0] != n or biases.shape()[1] != @divTrunc(k, 64)) return null;
     // Tile (bm,bk,bn): K % 32 and N % 64 required (checked above); the impl

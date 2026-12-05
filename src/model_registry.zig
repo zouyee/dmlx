@@ -152,10 +152,12 @@ const Qwen4VTableAdapter = struct {
 
         const m = try self.allocator.create(qwen38_dflash2.DFlash2);
         errdefer self.allocator.destroy(m);
-        const df2_bits: u8 = if (std.c.getenv("DMLX_QWEN4_DF2_BITS")) |b|
-            if (std.mem.eql(u8, std.mem.span(b), "0")) 0 else 4
-        else
-            4;
+        const df2_bits: u8 = if (std.c.getenv("DMLX_QWEN4_DF2_BITS")) |b| blk: {
+            const s = std.mem.span(b);
+            if (std.mem.eql(u8, s, "0")) break :blk 0;
+            if (std.mem.eql(u8, s, "4")) break :blk 4;
+            break :blk 8;
+        } else 8;
         m.* = qwen38_dflash2.DFlash2.load(self.allocator, self.model.ctx, dir, df2_bits) catch |err| {
             std.log.warn("[qwen4] DFlash2 load failed at {s} ({}; set DMLX_QWEN4_DFLASH2_DIR)", .{ dir, err });
             self.allocator.destroy(m);
@@ -181,8 +183,8 @@ const Qwen4VTableAdapter = struct {
 
         self.dflash2 = m;
         self.mtp_ops.num_drafts = m.cfg.block_size - 1;
-        if (std.c.getenv("DMLX_NO_DF2_NATIVE") == null and df2_bits == 4) {
-            self.initDf2Native() catch |err| {
+        if (std.c.getenv("DMLX_NO_DF2_NATIVE") == null and (df2_bits == 4 or df2_bits == 8)) {
+            self.initDf2Native(df2_bits) catch |err| {
                 std.log.warn("[qwen4] DFlash2 native Metal drafter init failed ({}); using MLX path", .{err});
             };
         }
@@ -236,7 +238,7 @@ const Qwen4VTableAdapter = struct {
         return true;
     }
 
-    fn initDf2Native(self: *Qwen4VTableAdapter) !void {
+    fn initDf2Native(self: *Qwen4VTableAdapter, df2_bits: u8) !void {
         const m = self.dflash2 orelse return;
         const lm = self.model.lm_head;
         const emb = self.df2_embed_bf16 orelse return;
@@ -260,23 +262,23 @@ const Qwen4VTableAdapter = struct {
             ldescs[i] = .{
                 .input_ln_f32 = try q38_nv.ensureF32View(ctx, self.allocator, &self.df2_native_keep, l.input_layernorm_f32),
                 .post_attn_ln_f32 = try q38_nv.ensureF32View(ctx, self.allocator, &self.df2_native_keep, l.post_attention_layernorm_f32),
-                .q_proj = try df2_nv.q4ViewFromMtpLinear(l.q_proj.w, l.q_proj.scales, l.q_proj.biases),
-                .k_proj = try df2_nv.q4ViewFromMtpLinear(l.k_proj.w, l.k_proj.scales, l.k_proj.biases),
-                .v_proj = try df2_nv.q4ViewFromMtpLinear(l.v_proj.w, l.v_proj.scales, l.v_proj.biases),
-                .o_proj = try df2_nv.q4ViewFromMtpLinear(l.o_proj.w, l.o_proj.scales, l.o_proj.biases),
+                .q_proj = try df2_nv.qViewFromMtpLinear(l.q_proj.w, l.q_proj.scales, l.q_proj.biases, df2_bits),
+                .k_proj = try df2_nv.qViewFromMtpLinear(l.k_proj.w, l.k_proj.scales, l.k_proj.biases, df2_bits),
+                .v_proj = try df2_nv.qViewFromMtpLinear(l.v_proj.w, l.v_proj.scales, l.v_proj.biases, df2_bits),
+                .o_proj = try df2_nv.qViewFromMtpLinear(l.o_proj.w, l.o_proj.scales, l.o_proj.biases, df2_bits),
                 .q_norm_f32 = try q38_nv.ensureF32View(ctx, self.allocator, &self.df2_native_keep, l.q_norm),
                 .k_norm_f32 = try q38_nv.ensureF32View(ctx, self.allocator, &self.df2_native_keep, l.k_norm),
                 .attn_conv = .{
                     .base_kernel_bf16 = try df2_nv.ensureContigBf16View(ctx, l.attention_conv.base_kernel, &self.df2_native_keep),
-                    .kernel_proj = try df2_nv.q4ViewFromMtpLinear(l.attention_conv.kernel_projection.w, l.attention_conv.kernel_projection.scales, l.attention_conv.kernel_projection.biases),
+                    .kernel_proj = try df2_nv.qViewFromMtpLinear(l.attention_conv.kernel_projection.w, l.attention_conv.kernel_projection.scales, l.attention_conv.kernel_projection.biases, df2_bits),
                 },
                 .mlp_conv = .{
                     .base_kernel_bf16 = try df2_nv.ensureContigBf16View(ctx, l.mlp_conv.base_kernel, &self.df2_native_keep),
-                    .kernel_proj = try df2_nv.q4ViewFromMtpLinear(l.mlp_conv.kernel_projection.w, l.mlp_conv.kernel_projection.scales, l.mlp_conv.kernel_projection.biases),
+                    .kernel_proj = try df2_nv.qViewFromMtpLinear(l.mlp_conv.kernel_projection.w, l.mlp_conv.kernel_projection.scales, l.mlp_conv.kernel_projection.biases, df2_bits),
                 },
-                .gate_proj = try df2_nv.q4ViewFromMtpLinear(l.gate_proj.w, l.gate_proj.scales, l.gate_proj.biases),
-                .up_proj = try df2_nv.q4ViewFromMtpLinear(l.up_proj.w, l.up_proj.scales, l.up_proj.biases),
-                .down_proj = try df2_nv.q4ViewFromMtpLinear(l.down_proj.w, l.down_proj.scales, l.down_proj.biases),
+                .gate_proj = try df2_nv.qViewFromMtpLinear(l.gate_proj.w, l.gate_proj.scales, l.gate_proj.biases, df2_bits),
+                .up_proj = try df2_nv.qViewFromMtpLinear(l.up_proj.w, l.up_proj.scales, l.up_proj.biases, df2_bits),
+                .down_proj = try df2_nv.qViewFromMtpLinear(l.down_proj.w, l.down_proj.scales, l.down_proj.biases, df2_bits),
             };
         }
 
@@ -299,18 +301,19 @@ const Qwen4VTableAdapter = struct {
             .rms_norm_eps = cfg.rms_norm_eps,
             .final_logit_softcap = cfg.final_logit_softcapping,
             .softcap_after = if (cfg.softcap_after_correction) 1 else 0,
+            .draft_bits = @intCast(df2_bits),
             .embed_bf16 = try q38_nv.tensorView(emb),
-            .fc = try df2_nv.q4ViewFromMtpLinear(m.fc.w, m.fc.scales, m.fc.biases),
+            .fc = try df2_nv.qViewFromMtpLinear(m.fc.w, m.fc.scales, m.fc.biases, df2_bits),
             .hidden_norm_f32 = try q38_nv.ensureF32View(ctx, self.allocator, &self.df2_native_keep, m.hidden_norm_f32),
             .norm_f32 = try q38_nv.ensureF32View(ctx, self.allocator, &self.df2_native_keep, m.norm_f32),
             .lm_head = try df2_nv.q4ViewFromMtpLinear(lm.weight, lm.scales, lm.biases),
-            .selector_hp = try df2_nv.q4ViewFromMtpLinear(m.selector_hidden_projection.w, m.selector_hidden_projection.scales, m.selector_hidden_projection.biases),
+            .selector_hp = try df2_nv.qViewFromMtpLinear(m.selector_hidden_projection.w, m.selector_hidden_projection.scales, m.selector_hidden_projection.biases, df2_bits),
             .layers = &ldescs,
             .shared_verify_eng = null,
         };
         const eng = df2_nv.dflash2_native_create(&desc) orelse return error.NativeInitFailed;
         self.df2_native = eng;
-        std.log.info("[qwen4] DFlash2: native single-CB Metal drafter initialized (H=2048, zero-copy ring SDPA)", .{});
+        std.log.info("[qwen4] DFlash2: native single-CB Metal drafter initialized (H=2048, Q{d}, zero-copy ring SDPA)", .{df2_bits});
     }
 
     fn ensureDf2RingReady(self: *Qwen4VTableAdapter, rings_out: *[5]df2_nv.DFlash2RingLayerView) !void {
@@ -411,6 +414,20 @@ const Qwen4VTableAdapter = struct {
         out_logits.deinit();
         defer flat_bf16.deinit();
         const flat_logits = try ops.astype(self.model.ctx, flat_bf16, .float32);
+        // Materialize the DFlash2 KV ring right here at the end of prefill (batched with
+        // flat_logits) so decode round 1 doesn't stall evaluating the prefill observe graph.
+        if (self.df2_native != null) {
+            const ring = &self.df2_ctx.?;
+            const vec = c.c.mlx_vector_array_new();
+            defer _ = c.c.mlx_vector_array_free(vec);
+            _ = c.c.mlx_vector_array_append_value(vec, flat_logits.inner);
+            for (0..5) |l| {
+                _ = c.c.mlx_vector_array_append_value(vec, ring.keys[l].inner);
+                _ = c.c.mlx_vector_array_append_value(vec, ring.values[l].inner);
+            }
+            try c.check(c.c.mlx_eval(vec));
+            self.df2_ring_ready = true;
+        }
         const dummy_h = try Array.zeros(self.allocator, &[_]i32{ 1, 1 }, .bfloat16);
         return .{ .logits = flat_logits, .hidden = dummy_h };
     }

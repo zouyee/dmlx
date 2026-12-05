@@ -50,6 +50,7 @@ pub const DFlash2ModelDesc = extern struct {
     rms_norm_eps: f32,
     final_logit_softcap: f32,
     softcap_after: i32,
+    draft_bits: i32 = 4,
 
     embed_bf16: q38_nv.Qwen38TensorView,
     fc: q38_nv.Qwen38Q4View,
@@ -101,6 +102,10 @@ pub extern "c" fn dflash2_native_draft_front(
 ) c_int;
 
 pub fn q4ViewFromMtpLinear(w: Array, scales_opt: ?Array, biases_opt: ?Array) !q38_nv.Qwen38Q4View {
+    return qViewFromMtpLinear(w, scales_opt, biases_opt, 4);
+}
+
+pub fn qViewFromMtpLinear(w: Array, scales_opt: ?Array, biases_opt: ?Array, bits: u8) !q38_nv.Qwen38Q4View {
     const scales = scales_opt orelse return error.NotQuantized;
     const biases = biases_opt orelse return error.NotQuantized;
     try w.eval();
@@ -108,11 +113,12 @@ pub fn q4ViewFromMtpLinear(w: Array, scales_opt: ?Array, biases_opt: ?Array) !q3
     try biases.eval();
     const sh = w.shape();
     if (sh.len != 2) return error.InvalidShape;
+    const elems_per_u32: i32 = @divExact(@as(i32, 32), @as(i32, bits));
     return .{
         .w = try q38_nv.tensorView(w),
         .scales = try q38_nv.tensorView(scales),
         .biases = try q38_nv.tensorView(biases),
-        .k = sh[1] * 8,
+        .k = sh[1] * elems_per_u32,
         .n = sh[0],
     };
 }

@@ -49,6 +49,7 @@ typedef struct {
     float rms_norm_eps;         // 1e-6
     float final_logit_softcap;  // 0 or >0
     int32_t softcap_after;      // 0 or 1
+    int32_t draft_bits;         // 4 (default) or 8 (Qwen4 8-bit drafter)
 
     Qwen38TensorView embed_bf16;       // [vocab, H] bf16 (CPU-gathered, not GPU-wrapped)
     Qwen38Q4View fc;                   // [H, 5*H] (5120 x 25600)
