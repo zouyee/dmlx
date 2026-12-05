@@ -164,6 +164,54 @@ static const char *q4_ane_msl =
     "        xo[(size_t)c * p.x_stride + t] = (char)clamp(rint(v[j] * inv), -127.0f, 127.0f);\n"
     "    }\n"
     "    if (tid == 0) tx[t] = half(peak * (128.0f / 127.0f));\n"
+    "}\n"
+    "kernel void q4_ane_scales_gen(\n"
+    "    device const uint *wq [[buffer(0)]], device const ushort *sc [[buffer(1)]],\n"
+    "    device const ushort *bi [[buffer(2)]], device half *sout [[buffer(3)]],\n"
+    "    constant uint &K [[buffer(4)]],\n"
+    "    uint row [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {\n"
+    "    threadgroup float red[256];\n"
+    "    device const uint *wr = wq + (size_t)row * (K >> 3);\n"
+    "    const size_t sb = (size_t)row * (K >> 6);\n"
+    "    float peak = 0.0f;\n"
+    "    for (uint col = tid; col < K; col += 256u) {\n"
+    "        uint nib = (wr[col >> 3] >> ((col & 7u) * 4u)) & 0xFu;\n"
+    "        float w = bf(sc[sb + (col >> 6)]) * float(nib) + bf(bi[sb + (col >> 6)]);\n"
+    "        peak = max(peak, fabs(w));\n"
+    "    }\n"
+    "    red[tid] = peak;\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    for (uint s = 128; s > 0; s >>= 1) { if (tid < s) red[tid] = max(red[tid], red[tid + s]); threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
+    "    if (tid == 0) sout[row] = half(red[0] * (128.0f / 127.0f));\n"
+    "}\n"
+    "kernel void q4_ane_stage_gen(\n"
+    "    device const uint *wq [[buffer(0)]], device const ushort *sc [[buffer(1)]],\n"
+    "    device const ushort *bi [[buffer(2)]], device const half *rscale [[buffer(3)]],\n"
+    "    constant Q4StageParams &p [[buffer(4)]], device half *sout [[buffer(5)]],\n"
+    "    device char *out [[buffer(6)]], constant uint &N_rows [[buffer(7)]],\n"
+    "    uint2 gid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],\n"
+    "    uint lane [[thread_index_in_simdgroup]]) {\n"
+    "    const uint row = gid.x * 8u + sg;\n"
+    "    if (row >= N_rows) return;\n"
+    "    const uint block = gid.y;\n"
+    "    const half rs = rscale[row];\n"
+    "    const float inv = rs > half(0) ? 128.0f / float(rs) : 0.0f;\n"
+    "    const uint base_col = block * 512u + lane * 16u;\n"
+    "    device const uint *wr = wq + (size_t)row * p.wq_stride;\n"
+    "    const size_t sb = (size_t)row * p.sb_stride;\n"
+    "    const uint g = base_col >> 6;\n"
+    "    const float s0 = bf(sc[sb + g]), b0 = bf(bi[sb + g]);\n"
+    "    uint w0 = wr[base_col >> 3], w1 = wr[(base_col >> 3) + 1u];\n"
+    "    device char4 *dst = (device char4 *)(out + (size_t)row * p.out_stride + base_col);\n"
+    "    float4 f0 = float4(float(w0 & 0xFu), float((w0 >> 4) & 0xFu), float((w0 >> 8) & 0xFu), float((w0 >> 12) & 0xFu)) * s0 + b0;\n"
+    "    float4 f1 = float4(float((w0 >> 16) & 0xFu), float((w0 >> 20) & 0xFu), float((w0 >> 24) & 0xFu), float((w0 >> 28) & 0xFu)) * s0 + b0;\n"
+    "    float4 f2 = float4(float(w1 & 0xFu), float((w1 >> 4) & 0xFu), float((w1 >> 8) & 0xFu), float((w1 >> 12) & 0xFu)) * s0 + b0;\n"
+    "    float4 f3 = float4(float((w1 >> 16) & 0xFu), float((w1 >> 20) & 0xFu), float((w1 >> 24) & 0xFu), float((w1 >> 28) & 0xFu)) * s0 + b0;\n"
+    "    dst[0] = char4(clamp(rint(f0 * inv), -127.0f, 127.0f));\n"
+    "    dst[1] = char4(clamp(rint(f1 * inv), -127.0f, 127.0f));\n"
+    "    dst[2] = char4(clamp(rint(f2 * inv), -127.0f, 127.0f));\n"
+    "    dst[3] = char4(clamp(rint(f3 * inv), -127.0f, 127.0f));\n"
+    "    if (block == 0 && lane == 0) sout[(size_t)row * p.scale_stride] = rs;\n"
     "}\n";
 
 static uint32_t q4_row_bytes(uint32_t width, BOOL is_int8) { return ((is_int8 ? width : width * 2) + 63) / 64 * 64; }
@@ -530,6 +578,360 @@ int qwen4_ane_encode_wait(Qwen4Ane *s, int half, void *command_buffer) {
 int qwen4_ane_failed(Qwen4Ane *s) { return s ? atomic_load(&s->failed) : 1; }
 
 void *qwen4_ane_output(Qwen4Ane *s, int half, size_t *bytes) {
+    *bytes = s->y[half].buf.length;
+    return IOSurfaceGetBaseAddress(s->y[half].ref);
+}
+
+// ============================================================================
+// Qwen4 Shared Expert ANE Engine ([1056, 2048] SwiGLU+gate + [2048, 512] down)
+// ============================================================================
+
+#define SH_GU Q4_ANE_SH_GU
+#define SH_I Q4_ANE_SH_INTER
+#define SH_NAMES 6
+#define SH_SCALES_PER_LAYER (SH_GU + H)
+
+struct Qwen4AneSh {
+    id<MTLDevice> dev;
+    id<MTLComputePipelineState> pso_scales, pso_stage, pso_pack;
+    id<MTLBuffer> row_scales; // [n_layers][SH_GU + H] fp16
+    id client, model;
+    NSArray *symbols;
+    NSNumber *procedure[FUNCS];
+    NSArray *input_indices[FUNCS];
+    NSNumber *output_index[FUNCS];
+    uint32_t function_rows[FUNCS];
+    int n_layers;
+    NSMutableArray<id<MTLBuffer>> *weights; // [layer * 6 + {gu w/s/b, down w/s/b}]
+    NSUInteger *offsets;
+    Q4Surf wgu[2], sgu[2], wd[2], sd[2];
+    Q4Surf x[2], tx[2], y[2];
+    id<MTLSharedEvent> event[2];
+    uint64_t value[2];
+    dispatch_semaphore_t inflight;
+    id<MTLSharedEvent> order;
+    uint64_t order_value;
+    _Atomic int failed;
+};
+
+static const char *const kQ4ShNames[SH_NAMES] = {"x", "tx", "wgu", "sgu", "wd", "sd"};
+
+static Q4Surf q4_sh_surf_for(Qwen4AneSh *s, int half, int set, uint32_t i) {
+    if (i == 0) return s->x[half];
+    if (i == 1) return s->tx[half];
+    if (i == 2) return s->wgu[set];
+    if (i == 3) return s->sgu[set];
+    if (i == 4) return s->wd[set];
+    return s->sd[set];
+}
+
+static void q4_sh_barrier(Qwen4AneSh *s, id<MTLCommandBuffer> cb) {
+    const uint64_t next = ++s->order_value;
+    [cb encodeSignalEvent:s->order value:next];
+    [cb encodeWaitForEvent:s->order value:next];
+}
+
+static BOOL q4_sh_load_program(Qwen4AneSh *s, const char *mil, size_t mil_len) {
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(mil, (CC_LONG)mil_len, digest);
+    NSMutableString *hex = [NSMutableString string];
+    for (int i = 0; i < 8; ++i) [hex appendFormat:@"%02x", digest[i]];
+    NSString *dir = [[NSTemporaryDirectory() stringByAppendingPathComponent:@"dmlx-q4-ane-sh"] stringByAppendingPathComponent:hex];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSError *err = nil;
+    if (![fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"model.mil"]]) {
+        if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&err]) return NO;
+        NSData *text = [NSData dataWithBytes:mil length:mil_len];
+        if (![text writeToFile:[dir stringByAppendingPathComponent:@"model.mil"] atomically:YES]) return NO;
+    }
+    s->model = [NSClassFromString(@"_ANEModel") modelAtURL:[NSURL fileURLWithPath:dir isDirectory:YES] key:hex];
+    s->client = [NSClassFromString(@"_ANEClient") sharedConnection];
+    if (!s->model || !s->client) return NO;
+    if (![s->client compiledModelExistsFor:s->model] &&
+        ![s->client compileModel:s->model options:@{@"kANEFModelType": @"kANEFModelMIL", @"kANEFNetPlistFilenameKey": @"model.mil"}
+                             qos:QOS_CLASS_USER_INITIATED error:&err]) {
+        fprintf(stderr, "[qwen4_ane_sh] compile failed: %s\n", err.description.UTF8String);
+        return NO;
+    }
+    if (![s->client loadModel:s->model options:@{} qos:QOS_CLASS_USER_INITIATED error:&err]) {
+        fprintf(stderr, "[qwen4_ane_sh] load failed: %s\n", err.description.UTF8String);
+        return NO;
+    }
+    NSDictionary *desc = [s->model modelAttributes][@"ANEFModelDescription"];
+    NSArray *procedures = desc[@"ANEFModelProcedures"];
+    s->symbols = desc[@"kANEFModelInputSymbolsArrayKey"];
+    if (!s->symbols || procedures.count != FUNCS) return NO;
+    NSDictionary *ids = desc[@"kANEFModelProcedureNameToIDMapKey"];
+    for (int f = 0; f < FUNCS; ++f) {
+        const uint32_t rows = Q4_ANE_MIN_ROWS + (uint32_t)f * Q4_ANE_ROW_STEP;
+        NSNumber *id_value = ids[[NSString stringWithFormat:@"sh_%u", rows]];
+        if (!id_value || id_value.unsignedIntegerValue >= procedures.count) return NO;
+        NSDictionary *entry = procedures[id_value.unsignedIntegerValue];
+        if (![entry[@"ANEFModelProcedureID"] isEqual:id_value]) return NO;
+        s->procedure[f] = entry[@"ANEFModelProcedureID"];
+        s->input_indices[f] = entry[@"ANEFModelInputSymbolIndexArray"];
+        s->output_index[f] = [entry[@"ANEFModelOutputSymbolIndexArray"] firstObject];
+        s->function_rows[f] = rows;
+        if (!s->procedure[f] || s->input_indices[f].count != SH_NAMES || !s->output_index[f]) return NO;
+    }
+    return YES;
+}
+
+static BOOL q4_sh_compute_row_scales(Qwen4AneSh *s) {
+    s->row_scales = [s->dev newBufferWithLength:(NSUInteger)s->n_layers * SH_SCALES_PER_LAYER * 2 options:MTLResourceStorageModeShared];
+    if (!s->row_scales) return NO;
+    id<MTLCommandQueue> q = [s->dev newCommandQueue];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:s->pso_scales];
+    uint32_t k_gu = H, k_d = SH_I;
+    for (int l = 0; l < s->n_layers; ++l) {
+        const int base = l * 6;
+        const NSUInteger off = (NSUInteger)l * SH_SCALES_PER_LAYER * 2;
+        [enc setBuffer:s->weights[base] offset:s->offsets[base] atIndex:0];
+        [enc setBuffer:s->weights[base + 1] offset:s->offsets[base + 1] atIndex:1];
+        [enc setBuffer:s->weights[base + 2] offset:s->offsets[base + 2] atIndex:2];
+        [enc setBuffer:s->row_scales offset:off atIndex:3];
+        [enc setBytes:&k_gu length:sizeof(k_gu) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(SH_GU, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc setBuffer:s->weights[base + 3] offset:s->offsets[base + 3] atIndex:0];
+        [enc setBuffer:s->weights[base + 4] offset:s->offsets[base + 4] atIndex:1];
+        [enc setBuffer:s->weights[base + 5] offset:s->offsets[base + 5] atIndex:2];
+        [enc setBuffer:s->row_scales offset:off + SH_GU * 2 atIndex:3];
+        [enc setBytes:&k_d length:sizeof(k_d) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    return cb.status == MTLCommandBufferStatusCompleted;
+}
+
+Qwen4AneSh *qwen4_ane_sh_create(const Qwen38Q4View *gu, const Qwen38Q4View *down, int n_layers, const char *mil, size_t mil_len) {
+    @autoreleasepool {
+        if (!gu || !down || n_layers <= 0 || !mil || mil_len == 0) return NULL;
+        if (!q4_check_api()) return NULL;
+        Qwen4AneSh *s = calloc(1, sizeof(*s));
+        if (!s) return NULL;
+        s->dev = MTLCreateSystemDefaultDevice();
+        if (!s->dev) { qwen4_ane_sh_destroy(s); return NULL; }
+        NSError *err = nil;
+        id<MTLLibrary> lib = [s->dev newLibraryWithSource:@(q4_ane_msl) options:nil error:&err];
+        if (!lib) { qwen4_ane_sh_destroy(s); return NULL; }
+        s->pso_scales = [s->dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"q4_ane_scales_gen"] error:&err];
+        s->pso_stage = [s->dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"q4_ane_stage_gen"] error:&err];
+        s->pso_pack = [s->dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"q4_ane_pack"] error:&err];
+        if (!s->pso_scales || !s->pso_stage || !s->pso_pack) { qwen4_ane_sh_destroy(s); return NULL; }
+
+        s->n_layers = n_layers;
+        s->weights = [NSMutableArray arrayWithCapacity:(NSUInteger)n_layers * 6];
+        s->offsets = calloc((size_t)n_layers * 6, sizeof(NSUInteger));
+        if (!s->offsets) { qwen4_ane_sh_destroy(s); return NULL; }
+        for (int l = 0; l < n_layers; ++l) {
+            if (gu[l].k != H || gu[l].n != SH_GU || down[l].k != SH_I || down[l].n != H) {
+                qwen4_ane_sh_destroy(s);
+                return NULL;
+            }
+            Qwen38TensorView vs[6] = {gu[l].w, gu[l].scales, gu[l].biases, down[l].w, down[l].scales, down[l].biases};
+            for (int k = 0; k < 6; ++k) {
+                id<MTLBuffer> b = q4_wrap(s->dev, vs[k], &s->offsets[l * 6 + k]);
+                if (!b) { qwen4_ane_sh_destroy(s); return NULL; }
+                [s->weights addObject:b];
+            }
+        }
+        for (int i = 0; i < 2; ++i) {
+            s->wgu[i] = q4_make_surf(s->dev, SH_GU, H, YES);
+            s->sgu[i] = q4_make_surf(s->dev, SH_GU, 1, NO);
+            s->wd[i] = q4_make_surf(s->dev, H, SH_I, YES);
+            s->sd[i] = q4_make_surf(s->dev, H, 1, NO);
+            s->x[i] = q4_make_surf(s->dev, H, R, YES);
+            s->tx[i] = q4_make_surf(s->dev, 1, R, NO);
+            s->y[i] = q4_make_surf(s->dev, H, R, NO);
+            s->event[i] = [s->dev newSharedEvent];
+            if (!s->wgu[i].buf || !s->sgu[i].buf || !s->wd[i].buf || !s->sd[i].buf ||
+                !s->x[i].buf || !s->tx[i].buf || !s->y[i].buf || !s->event[i]) {
+                qwen4_ane_sh_destroy(s);
+                return NULL;
+            }
+        }
+        s->inflight = dispatch_semaphore_create(Q4_ANE_INFLIGHT);
+        s->order = [s->dev newSharedEvent];
+        if (!s->inflight || !s->order) { qwen4_ane_sh_destroy(s); return NULL; }
+        if (!q4_sh_compute_row_scales(s)) { qwen4_ane_sh_destroy(s); return NULL; }
+        if (!q4_sh_load_program(s, mil, mil_len)) { qwen4_ane_sh_destroy(s); return NULL; }
+        return s;
+    }
+}
+
+void qwen4_ane_sh_destroy(Qwen4AneSh *s) {
+    if (!s) return;
+    @autoreleasepool {
+        if (s->inflight) {
+            for (int i = 0; i < Q4_ANE_INFLIGHT; ++i) dispatch_semaphore_wait(s->inflight, DISPATCH_TIME_FOREVER);
+            for (int i = 0; i < Q4_ANE_INFLIGHT; ++i) dispatch_semaphore_signal(s->inflight);
+            s->inflight = nil;
+        }
+        if (s->model && s->client) {
+            NSError *err = nil;
+            [s->client unloadModel:s->model options:@{} qos:QOS_CLASS_USER_INITIATED error:&err];
+        }
+        for (int i = 0; i < 2; ++i) {
+            q4_free_surf(&s->wgu[i]);
+            q4_free_surf(&s->sgu[i]);
+            q4_free_surf(&s->wd[i]);
+            q4_free_surf(&s->sd[i]);
+            q4_free_surf(&s->x[i]);
+            q4_free_surf(&s->tx[i]);
+            q4_free_surf(&s->y[i]);
+            s->event[i] = nil;
+        }
+        free(s->offsets);
+        s->weights = nil;
+        s->row_scales = nil;
+        s->order = nil;
+        s->pso_scales = nil;
+        s->pso_stage = nil;
+        s->pso_pack = nil;
+        s->symbols = nil;
+        for (int f = 0; f < FUNCS; ++f) {
+            s->procedure[f] = nil;
+            s->input_indices[f] = nil;
+            s->output_index[f] = nil;
+        }
+        s->model = nil;
+        s->client = nil;
+        s->dev = nil;
+        free(s);
+    }
+}
+
+int qwen4_ane_sh_prepare(Qwen4AneSh *s, int layer, int set, void *command_buffer) {
+    if (!s || layer < 0 || layer >= s->n_layers || set < 0 || set > 1 || !command_buffer) return -1;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)command_buffer;
+        q4_sh_barrier(s, cb);
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        const int base = layer * 6;
+        const NSUInteger sc_off = (NSUInteger)layer * SH_SCALES_PER_LAYER * 2;
+        [enc setComputePipelineState:s->pso_stage];
+        // Stage gu [1056, 2048]
+        Q4StageParams pgu = {H / 8, H / 64, s->wgu[set].stride, s->sgu[set].stride / 2};
+        uint32_t n_gu = SH_GU;
+        [enc setBuffer:s->weights[base] offset:s->offsets[base] atIndex:0];
+        [enc setBuffer:s->weights[base + 1] offset:s->offsets[base + 1] atIndex:1];
+        [enc setBuffer:s->weights[base + 2] offset:s->offsets[base + 2] atIndex:2];
+        [enc setBuffer:s->row_scales offset:sc_off atIndex:3];
+        [enc setBytes:&pgu length:sizeof(pgu) atIndex:4];
+        [enc setBuffer:s->sgu[set].buf offset:0 atIndex:5];
+        [enc setBuffer:s->wgu[set].buf offset:0 atIndex:6];
+        [enc setBytes:&n_gu length:sizeof(n_gu) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake((SH_GU + 7) / 8, H / 512, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        // Stage down [2048, 512]
+        Q4StageParams pd = {SH_I / 8, SH_I / 64, s->wd[set].stride, s->sd[set].stride / 2};
+        uint32_t n_d = H;
+        [enc setBuffer:s->weights[base + 3] offset:s->offsets[base + 3] atIndex:0];
+        [enc setBuffer:s->weights[base + 4] offset:s->offsets[base + 4] atIndex:1];
+        [enc setBuffer:s->weights[base + 5] offset:s->offsets[base + 5] atIndex:2];
+        [enc setBuffer:s->row_scales offset:sc_off + SH_GU * 2 atIndex:3];
+        [enc setBytes:&pd length:sizeof(pd) atIndex:4];
+        [enc setBuffer:s->sd[set].buf offset:0 atIndex:5];
+        [enc setBuffer:s->wd[set].buf offset:0 atIndex:6];
+        [enc setBytes:&n_d length:sizeof(n_d) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake((H + 7) / 8, SH_I / 512, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        q4_sh_barrier(s, cb);
+        return 0;
+    }
+}
+
+int qwen4_ane_sh_pack(Qwen4AneSh *s, int half, const void *x, size_t x_bytes, int rows, void *command_buffer) {
+    if (!s || half < 0 || half > 1 || rows <= 0 || rows > R || !command_buffer) return -1;
+    if (x_bytes < (size_t)rows * H * 2) return -1;
+    @autoreleasepool {
+        Qwen38TensorView xv = {x, x_bytes};
+        NSUInteger xo = 0;
+        id<MTLBuffer> xb = q4_wrap(s->dev, xv, &xo);
+        if (!xb) return -1;
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)command_buffer;
+        q4_sh_barrier(s, cb);
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        Q4PackParams p = {R, (uint32_t)rows, s->x[half].stride, 0};
+        [enc setComputePipelineState:s->pso_pack];
+        [enc setBuffer:xb offset:xo atIndex:0];
+        [enc setBytes:&p length:sizeof(p) atIndex:1];
+        [enc setBuffer:s->x[half].buf offset:0 atIndex:2];
+        [enc setBuffer:s->tx[half].buf offset:0 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(R, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { (void)done; (void)xb; }];
+        [cb encodeSignalEvent:s->event[half] value:s->value[half] + 1];
+        return 0;
+    }
+}
+
+int qwen4_ane_sh_queue(Qwen4AneSh *s, int half, int set, int rows) {
+    if (!s || half < 0 || half > 1 || set < 0 || set > 1 || rows <= 0 || rows > R || atomic_load(&s->failed)) return -1;
+    int f = 0;
+    while (f + 1 < FUNCS && s->function_rows[f] < (uint32_t)rows) ++f;
+    @autoreleasepool {
+        const uint64_t base = s->value[half];
+        id<MTLSharedEvent> event = s->event[half];
+        Class sig = NSClassFromString(@"_ANESharedSignalEvent"), wt = NSClassFromString(@"_ANESharedWaitEvent");
+        id signal = [sig signalEventWithValue:base + 2 symbolIndex:0 eventType:0 sharedEvent:event];
+        id wait = [wt waitEventWithValue:base + 1 sharedEvent:event eventType:0];
+        id events = [NSClassFromString(@"_ANESharedEvents") sharedEventsWithSignalEvents:@[signal] waitEvents:@[wait]];
+        NSMutableArray *objects = [NSMutableArray arrayWithCapacity:SH_NAMES];
+        for (NSNumber *index in s->input_indices[f]) {
+            NSString *name = s->symbols[index.unsignedIntValue];
+            uint32_t found = SH_NAMES;
+            for (uint32_t i = 0; i < SH_NAMES; ++i) if ([name isEqualToString:@(kQ4ShNames[i])]) found = i;
+            if (found == SH_NAMES) return -1;
+            [objects addObject:[NSClassFromString(@"_ANEIOSurfaceObject") objectWithIOSurface:q4_sh_surf_for(s, half, set, found).ref]];
+        }
+        id out = [NSClassFromString(@"_ANEIOSurfaceObject") objectWithIOSurface:s->y[half].ref];
+        id request = [NSClassFromString(@"_ANERequest") requestWithInputs:objects inputIndices:s->input_indices[f]
+            outputs:@[out] outputIndices:@[s->output_index[f]] weightsBuffer:nil perfStats:nil
+            procedureIndex:s->procedure[f] sharedEvents:events transactionHandle:nil];
+        if (!request) return -1;
+        s->value[half] = base + 2;
+        dispatch_semaphore_wait(s->inflight, DISPATCH_TIME_FOREVER);
+        dispatch_semaphore_t inflight = s->inflight;
+        _Atomic int *failed = &s->failed;
+        __block _Atomic int finished = 0;
+        void (^finish)(BOOL) = ^(BOOL success) {
+            if (atomic_exchange(&finished, 1)) return;
+            if (!success) {
+                atomic_store(failed, 1);
+                if (event.signaledValue < base + 2) event.signaledValue = base + 2;
+            }
+            dispatch_semaphore_signal(inflight);
+        };
+        [request setCompletionHandler:^(BOOL success, NSError *error) { (void)error; finish(success); }];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2ull * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (event.signaledValue < base + 2) finish(NO);
+        });
+        NSError *err = nil;
+        if (![s->client evaluateWithModel:s->model options:@{} request:request qos:QOS_CLASS_USER_INITIATED error:&err]) {
+            fprintf(stderr, "[qwen4_ane_sh] evaluate failed: %s\n", err.description.UTF8String);
+            finish(NO);
+            return -1;
+        }
+        return 0;
+    }
+}
+
+int qwen4_ane_sh_encode_wait(Qwen4AneSh *s, int half, void *command_buffer) {
+    if (!s || half < 0 || half > 1 || !command_buffer) return -1;
+    id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)command_buffer;
+    [cb encodeWaitForEvent:s->event[half] value:s->value[half]];
+    q4_sh_barrier(s, cb);
+    return 0;
+}
+
+int qwen4_ane_sh_failed(Qwen4AneSh *s) { return s ? atomic_load(&s->failed) : 1; }
+
+void *qwen4_ane_sh_output(Qwen4AneSh *s, int half, size_t *bytes) {
     *bytes = s->y[half].buf.length;
     return IOSurfaceGetBaseAddress(s->y[half].ref);
 }

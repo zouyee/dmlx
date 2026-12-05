@@ -1,0 +1,84 @@
+{
+  "engine": "dmlx_p6_v5_ane_sh_dflash2",
+  "model": "qwen4",
+  "base_url": "http://127.0.0.1:18098",
+  "temperature": 0.0,
+  "timestamp": "2026-12-05T14:04:33+0800",
+  "results": {
+    "prefill_2k": {
+      "prompt_tokens": 2275,
+      "completion_tokens": 64,
+      "chunk_count": 64,
+      "finish_reason": "length",
+      "ttft_s": 2.5756,
+      "decode_s": 0.627,
+      "total_s": 3.204,
+      "prefill_tok_s": 883.28,
+      "client_decode_tok_s": 100.47,
+      "client_e2e_tok_s": 19.97,
+      "itl_med_ms": 0.0,
+      "itl_p95_ms": 46.54,
+      "usage": {
+        "prompt_tokens": 2275,
+        "completion_tokens": 64,
+        "total_tokens": 2339
+      },
+      "server_timings": {},
+      "preview": "The user wants a summary of the four core topics in short bullet points. The fou |",
+      "rss_before_gb": 7.849,
+      "rss_after_gb": 7.83,
+      "swap_before_mb": 4647.5,
+      "swap_after_mb": 4647.5
+    },
+    "prefill_8k": {
+      "prompt_tokens": 9139,
+      "completion_tokens": 64,
+      "chunk_count": 64,
+      "finish_reason": "length",
+      "ttft_s": 10.4942,
+      "decode_s": 0.8973,
+      "total_s": 11.3929,
+      "prefill_tok_s": 870.86,
+      "client_decode_tok_s": 70.21,
+      "client_e2e_tok_s": 5.62,
+      "itl_med_ms": 0.01,
+      "itl_p95_ms": 51.33,
+      "usage": {
+        "prompt_tokens": 9139,
+        "completion_tokens": 64,
+        "total_tokens": 9203
+      },
+      "server_timings": {},
+      "preview": "The user wants a summary of the \"four core topics\" in these notes. The notes con |",
+      "rss_before_gb": 7.83,
+      "rss_after_gb": 8.395,
+      "swap_before_mb": 4647.5,
+      "swap_after_mb": 4647.5
+    },
+    "warm_8k": {
+      "prompt_tokens": 9189,
+      "completion_tokens": 64,
+      "chunk_count": 63,
+      "finish_reason": "length",
+      "ttft_s": 0.2372,
+      "decode_s": 1.2995,
+      "total_s": 1.5381,
+      "prefill_tok_s": 38738.19,
+      "client_decode_tok_s": 48.48,
+      "client_e2e_tok_s": 41.61,
+      "itl_med_ms": 0.03,
+      "itl_p95_ms": 50.67,
+      "usage": {
+        "prompt_tokens": 9189,
+        "completion_tokens": 64,
+        "total_tokens": 9253
+      },
+      "server_timings": {},
+      "preview": "The user wants a one-sentence synthesis connecting all four topics: write-ahead  | All four topics describe how modern computing systems manage finite resources and bounded time",
+      "rss_before_gb": 8.395,
+      "rss_after_gb": 8.401,
+      "swap_before_mb": 4647.5,
+      "swap_after_mb": 4647.5
+    }
+  }
+}

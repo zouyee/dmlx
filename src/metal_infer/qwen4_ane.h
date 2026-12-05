@@ -6,6 +6,8 @@
 
 #define Q4_ANE_HIDDEN 2048
 #define Q4_ANE_OUT 12352
+#define Q4_ANE_SH_GU 1056
+#define Q4_ANE_SH_INTER 512
 #define Q4_ANE_MIN_ROWS 512
 #define Q4_ANE_ROW_STEP 128
 #define Q4_ANE_FUNCTIONS 5
@@ -22,3 +24,15 @@ int qwen4_ane_queue(Qwen4Ane *s, int half, int set, int rows);
 int qwen4_ane_encode_wait(Qwen4Ane *s, int half, void *command_buffer);
 int qwen4_ane_failed(Qwen4Ane *s);
 void *qwen4_ane_output(Qwen4Ane *s, int half, size_t *bytes);
+
+// Shared Expert ([1056, 2048] SwiGLU+gate + [2048, 512] down) resident ANE engine (40 layers).
+typedef struct Qwen4AneSh Qwen4AneSh;
+
+Qwen4AneSh *qwen4_ane_sh_create(const Qwen38Q4View *gu, const Qwen38Q4View *down, int n_layers, const char *mil, size_t mil_len);
+void qwen4_ane_sh_destroy(Qwen4AneSh *s);
+int qwen4_ane_sh_prepare(Qwen4AneSh *s, int layer, int set, void *command_buffer);
+int qwen4_ane_sh_pack(Qwen4AneSh *s, int half, const void *x, size_t x_bytes, int rows, void *command_buffer);
+int qwen4_ane_sh_queue(Qwen4AneSh *s, int half, int set, int rows);
+int qwen4_ane_sh_encode_wait(Qwen4AneSh *s, int half, void *command_buffer);
+int qwen4_ane_sh_failed(Qwen4AneSh *s);
+void *qwen4_ane_sh_output(Qwen4AneSh *s, int half, size_t *bytes);

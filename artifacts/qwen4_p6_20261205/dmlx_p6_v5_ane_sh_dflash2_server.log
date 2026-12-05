@@ -1,0 +1,471 @@
+info: Detected architecture: Qwen4MoeForConditionalGeneration
+warning: 'Qwen4MoeForConditionalGeneration' is not supported by the native engine — falling back to legacy MLX path
+info: MLX wired limit: 36864 MiB (was 0 MiB, system=49152 MiB)
+info: Loaded index from cache (2604 entries, 4ms)
+info: [qwen4] loaded 40 layers (PLE via pread, layer0 hc_norm mean=0.9396)
+info: [qwen4_ane] resident GDN in_proj_all ANE engine ready (30 layers, rel_rms=0.0187)
+info: [qwen4_ane_sh] resident Shared Expert ANE engine ready (40 layers, rel_rms=0.0143)
+info: Model loaded: Qwen4MoeForConditionalGeneration (40 layers, 2 kv_heads, 256 head_dim, max_seq=8192)
+info: Signal handlers installed (SIGTERM, SIGINT)
+info: System memory guard: warn at 92% used (critical at 95%), poll 2s
+info: MLX (legacy) mode: starting MLX engine loop
+info: [Engine] Engine loop started
+info: DMLX server listening on http://0.0.0.0:18098
+info: [ACCEPT] Connection accepted (accept took 426.9ms)
+info: [HTTP] Request received: 128 bytes (read=0.1ms)
+[HTTP] Request received
+info: [HTTP] Handler lifetime: 0.2ms
+info: [HTTP] Connection lifetime: 0.3ms
+info: [ACCEPT] Connection accepted (accept took 107.1ms)
+info: [HTTP] Request received: 394 bytes (read=0.0ms)
+[HTTP] Request received
+info: [Engine] Request 1 dequeued, queue_wait=3.9ms
+warning: Failed to cache index: error.StatFailed
+info: [qwen4] DFlash2: native single-CB Metal drafter initialized (H=2048, Q8, zero-copy ring SDPA)
+info: [qwen4] DFlash2 loaded from /Users/zouyee/models/Qwen4-35B-A3B-Dflash2 (block_size=8, bits=8, native=true, taps={ 19, 23, 27, 31, 35 })
+info: [Signal] deliverToken id=760 final=false took 0us
+info: [Signal] waitForToken got id=760 waited 8ms
+info: [Signal] deliverToken id=1156 final=false took 0us
+info: [Signal] waitForToken got id=1156 waited 1ms
+info: [Signal] deliverToken id=682 final=false took 0us
+info: [Signal] waitForToken got id=682 waited 0ms
+info: [Signal] deliverToken id=4439 final=false took 0us
+info: [Signal] deliverToken id=728 final=false took 0us
+info: [Signal] deliverToken id=310 final=false took 0us
+info: [Signal] waitForToken got id=4439 waited 0ms
+info: [Signal] deliverToken id=9559 final=false took 0us
+info: [Signal] waitForToken got id=728 waited 0ms
+info: [Signal] waitForToken got id=310 waited 0ms
+info: [Signal] waitForToken got id=9559 waited 0ms
+info: [Engine] MTP depth N=7:1r/0.0ms/tok(E[t]=2.10)
+info: [Engine] MTP cond-acceptance p1=1.000(~1.0/1.0) p2=0.000(~0.0/1.0)
+info: [Engine] MTP request 1: acceptance 50.0% (6/12 drafts); ms/round draft=6.0 verify=24.5 accept=8.9 commit=0.3
+info: [Signal] deliverToken id=440 final=true took 0us
+info: [Signal] waitForToken got id=440 waited 0ms
+info: [RequestLog] id=1 model=qwen4 streaming=true prompt_tokens=26 generated_tokens=8 duration_ms=440.16 tokens_per_sec=18.18 queue_ms=3.9 prefill_ms=360.3 decode_ms=79.9 mtp_draft_ms=12.0 mtp_verify_ms=48.9 mtp_commit_ms=0.5
+info: [HTTP] Handler lifetime: 446.3ms
+info: [HTTP] Connection lifetime: 446.3ms
+info: [ACCEPT] Connection accepted (accept took 455.3ms)
+info: [HTTP] Request received: 12210 bytes (read=0.0ms)
+[HTTP] Request received
+info: [Engine] Request 2 dequeued, queue_wait=3.0ms
+info: [Signal] deliverToken id=760 final=false took 0us
+info: [Signal] waitForToken got id=760 waited 60ms
+info: [Signal] deliverToken id=1156 final=false took 0us
+info: [Signal] waitForToken got id=1156 waited 1ms
+info: [Signal] deliverToken id=6587 final=false took 0us
+info: [Signal] waitForToken got id=6587 waited 0ms
+info: [Signal] waitForToken got id=264 waited 0ms
+info: [Signal] deliverToken id=264 final=false took 0us
+info: [Signal] deliverToken id=11782 final=false took 0us
+info: [Signal] waitForToken got id=11782 waited 1ms
+info: [Signal] deliverToken id=314 final=false took 0us
+info: [Signal] deliverToken id=279 final=false took 0us
+info: [Signal] deliverToken id=2943 final=false took 0us
+info: [Signal] waitForToken got id=314 waited 0ms
+info: [Signal] waitForToken got id=279 waited 0ms
+info: [Signal] waitForToken got id=2943 waited 0ms
+info: [Signal] deliverToken id=6007 final=false took 0us
+info: [Signal] waitForToken got id=6007 waited 0ms
+info: [Signal] deliverToken id=12960 final=false took 0us
+info: [Signal] deliverToken id=303 final=false took 0us
+info: [Signal] waitForToken got id=12960 waited 0ms
+info: [Signal] waitForToken got id=303 waited 0ms
+info: [Signal] deliverToken id=2716 final=false took 0us
+info: [Signal] waitForToken got id=2716 waited 1ms
+info: [Signal] deliverToken id=16916 final=false took 0us
+info: [Signal] waitForToken got id=16916 waited 0ms
+info: [Signal] deliverToken id=3387 final=false took 0us
+info: [Signal] deliverToken id=13 final=false took 0us
+info: [Signal] waitForToken got id=3387 waited 0ms
+info: [Signal] waitForToken got id=13 waited 0ms
+info: [Signal] deliverToken id=561 final=false took 0us
+info: [Signal] deliverToken id=2943 final=false took 0us
+info: [Signal] deliverToken id=12960 final=false took 0us
+info: [Signal] waitForToken got id=561 waited 1ms
+info: [Signal] deliverToken id=25 final=false took 0us
+info: [Signal] waitForToken got id=2943 waited 0ms
+info: [Signal] waitForToken got id=12960 waited 0ms
+info: [Signal] waitForToken got id=25 waited 0ms
+info: [Signal] deliverToken id=318 final=false took 0us
+info: [Signal] waitForToken got id=318 waited 1ms
+info: [Signal] deliverToken id=16 final=false took 0us
+info: [Signal] deliverToken id=8 final=false took 0us
+info: [Signal] waitForToken got id=16 waited 0ms
+info: [Signal] waitForToken got id=8 waited 0ms
+info: [Signal] deliverToken id=3165 final=false took 0us
+info: [Signal] waitForToken got id=3165 waited 1ms
+info: [Signal] deliverToken id=95085 final=false took 0us
+info: [Signal] deliverToken id=8132 final=false took 0us
+info: [Signal] waitForToken got id=95085 waited 0ms
+info: [Signal] waitForToken got id=8132 waited 0ms
+info: [Signal] deliverToken id=593 final=false took 0us
+info: [Signal] waitForToken got id=593 waited 1ms
+info: [Signal] deliverToken id=28336 final=false took 0us
+info: [Signal] deliverToken id=286 final=false took 0us
+info: [Signal] deliverToken id=303 final=false took 0us
+info: [Signal] waitForToken got id=28336 waited 0ms
+info: [Signal] waitForToken got id=286 waited 0ms
+info: [Signal] waitForToken got id=303 waited 0ms
+info: [Signal] deliverToken id=4098 final=false took 0us
+info: [Signal] waitForToken got id=4098 waited 1ms
+info: [Signal] deliverToken id=5638 final=false took 0us
+info: [Signal] deliverToken id=5757 final=false took 0us
+info: [Signal] deliverToken id=11 final=false took 0us
+info: [Signal] deliverToken id=318 final=false took 0us
+info: [Signal] waitForToken got id=5638 waited 0ms
+info: [Signal] waitForToken got id=5757 waited 0ms
+info: [Signal] deliverToken id=17 final=false took 0us
+info: [Signal] waitForToken got id=11 waited 0ms
+info: [Signal] deliverToken id=8 final=false took 0us
+info: [Signal] waitForToken got id=318 waited 0ms
+info: [Signal] waitForToken got id=17 waited 0ms
+info: [Signal] waitForToken got id=8 waited 0ms
+info: [Signal] deliverToken id=7905 final=false took 0us
+info: [Signal] waitForToken got id=7905 waited 1ms
+info: [Signal] deliverToken id=35919 final=false took 0us
+info: [Signal] deliverToken id=41275 final=false took 0us
+info: [Signal] deliverToken id=4779 final=false took 0us
+info: [Signal] waitForToken got id=35919 waited 0ms
+info: [Signal] waitForToken got id=41275 waited 0ms
+info: [Signal] waitForToken got id=4779 waited 0ms
+info: [Signal] deliverToken id=74593 final=false took 0us
+info: [Signal] waitForToken got id=74593 waited 0ms
+info: [Signal] deliverToken id=321 final=false took 0us
+info: [Signal] waitForToken got id=321 waited 1ms
+info: [Signal] deliverToken id=32288 final=false took 0us
+info: [Signal] deliverToken id=48070 final=false took 0us
+info: [Signal] waitForToken got id=32288 waited 0ms
+info: [Signal] deliverToken id=11 final=false took 0us
+info: [Signal] waitForToken got id=48070 waited 0ms
+info: [Signal] deliverToken id=318 final=false took 0us
+info: [Signal] waitForToken got id=11 waited 0ms
+info: [Signal] waitForToken got id=318 waited 0ms
+info: [Signal] deliverToken id=18 final=false took 0us
+info: [Signal] waitForToken got id=18 waited 0ms
+info: [Signal] waitForToken got id=8 waited 0ms
+info: [Signal] deliverToken id=8 final=false took 0us
+info: [Signal] deliverToken id=32335 final=false took 0us
+info: [Signal] waitForToken got id=32335 waited 0ms
+info: [Signal] deliverToken id=6326 final=false took 0us
+info: [Signal] waitForToken got id=6326 waited 1ms
+info: [Signal] deliverToken id=23038 final=false took 0us
+info: [Signal] deliverToken id=11 final=false took 0us
+info: [Signal] deliverToken id=318 final=false took 0us
+info: [Signal] deliverToken id=19 final=false took 0us
+info: [Signal] waitForToken got id=23038 waited 0ms
+info: [Signal] deliverToken id=8 final=false took 0us
+info: [Signal] waitForToken got id=11 waited 0ms
+info: [Signal] waitForToken got id=318 waited 0ms
+info: [Signal] waitForToken got id=19 waited 0ms
+info: [Signal] waitForToken got id=8 waited 0ms
+info: [Signal] deliverToken id=63520 final=false took 0us
+info: [Signal] waitForToken got id=63520 waited 1ms
+info: [Signal] deliverToken id=45543 final=false took 0us
+info: [Signal] deliverToken id=13 final=false took 0us
+info: [Signal] deliverToken id=271 final=false took 0us
+info: [Signal] deliverToken id=9764 final=false took 0us
+info: [Signal] deliverToken id=728 final=false took 0us
+info: [Signal] waitForToken got id=45543 waited 0ms
+info: [Signal] deliverToken id=3165 final=false took 0us
+info: [Signal] waitForToken got id=13 waited 0ms
+info: [Signal] waitForToken got id=271 waited 0ms
+info: [Signal] waitForToken got id=9764 waited 0ms
+info: [Signal] waitForToken got id=728 waited 0ms
+info: [Signal] waitForToken got id=3165 waited 0ms
+info: [Signal] deliverToken id=220 final=false took 0us
+info: [Signal] waitForToken got id=220 waited 0ms
+info: [Engine] MTP depth N=7:12r/11.5ms/tok(E[t]=4.05)
+info: [Engine] MTP cond-acceptance p1=0.946(~6.8/7.2) p2=1.000(~6.8/6.8) p3=0.851(~5.8/6.8) p4=0.583(~3.4/5.8) p5=1.000(~3.4/3.4) p6=0.733(~2.5/3.4) p7=0.734(~1.8/2.5)
+info: [Engine] MTP request 2: acceptance 52.4% (44/84 drafts); ms/round draft=3.7 verify=30.7 accept=10.5 commit=0.3
+info: [Engine] MTP copies: rounds=3 share=20% acceptance=19.0% (4/21) df2_ref=0.429
+info: [Signal] deliverToken id=19 final=true took 0us
+info: [Signal] waitForToken got id=19 waited 0ms
+info: [RequestLog] id=2 model=qwen4 streaming=true prompt_tokens=2275 generated_tokens=64 duration_ms=3197.51 tokens_per_sec=20.02 queue_ms=3.0 prefill_ms=2519.9 decode_ms=677.6 mtp_draft_ms=54.8 mtp_verify_ms=460.4 mtp_commit_ms=4.9
+info: [HTTP] Handler lifetime: 3203.4ms
+info: [HTTP] Connection lifetime: 3203.4ms
+info: [ACCEPT] Connection accepted (accept took 3217.3ms)
+info: [HTTP] Request received: 48213 bytes (read=0.0ms)
+[HTTP] Request received
+info: [Engine] Request 3 dequeued, queue_wait=3.0ms
+info: [Signal] deliverToken id=760 final=false took 0us
+info: [Signal] waitForToken got id=760 waited 250ms
+info: [Signal] deliverToken id=1156 final=false took 0us
+info: [Signal] waitForToken got id=1156 waited 1ms
+info: [Signal] deliverToken id=6587 final=false took 0us
+info: [Signal] deliverToken id=264 final=false took 0us
+info: [Signal] waitForToken got id=6587 waited 0ms
+info: [Signal] waitForToken got id=264 waited 0ms
+info: [Signal] deliverToken id=11782 final=false took 0us
+info: [Signal] waitForToken got id=11782 waited 1ms
+info: [Signal] deliverToken id=314 final=false took 0us
+info: [Signal] deliverToken id=279 final=false took 0us
+info: [Signal] waitForToken got id=314 waited 0ms
+info: [Signal] waitForToken got id=279 waited 0ms
+info: [Signal] deliverToken id=328 final=false took 0us
+info: [Signal] waitForToken got id=328 waited 1ms
+info: [Signal] deliverToken id=32897 final=false took 0us
+info: [Signal] waitForToken got id=32897 waited 0ms
+info: [Signal] deliverToken id=6007 final=false took 0us
+info: [Signal] waitForToken got id=6007 waited 1ms
+info: [Signal] deliverToken id=12960 final=false took 0us
+info: [Signal] deliverToken id=1 final=false took 0us
+info: [Signal] deliverToken id=303 final=false took 0us
+info: [Signal] waitForToken got id=12960 waited 0ms
+info: [Signal] waitForToken got id=1 waited 0ms
+info: [Signal] waitForToken got id=303 waited 0ms
+info: [Signal] deliverToken id=1439 final=false took 0us
+info: [Signal] waitForToken got id=1439 waited 1ms
+info: [Signal] deliverToken id=8129 final=false took 0us
+info: [Signal] deliverToken id=13 final=false took 0us
+info: [Signal] waitForToken got id=8129 waited 1ms
+info: [Signal] deliverToken id=561 final=false took 0us
+info: [Signal] waitForToken got id=13 waited 0ms
+info: [Signal] waitForToken got id=561 waited 0ms
+info: [Signal] deliverToken id=8129 final=false took 0us
+info: [Signal] waitForToken got id=8129 waited 1ms
+info: [Signal] deliverToken id=6435 final=false took 0us
+info: [Signal] waitForToken got id=6435 waited 1ms
+info: [Signal] deliverToken id=2943 final=false took 0us
+info: [Signal] waitForToken got id=2943 waited 0ms
+info: [Signal] deliverToken id=43741 final=false took 0us
+info: [Signal] waitForToken got id=43741 waited 1ms
+info: [Signal] deliverToken id=12960 final=false took 0us
+info: [Signal] waitForToken got id=12960 waited 1ms
+info: [Signal] deliverToken id=25 final=false took 0us
+info: [Signal] waitForToken got id=25 waited 0ms
+info: [Signal] deliverToken id=318 final=false took 0us
+info: [Signal] waitForToken got id=318 waited 1ms
+info: [Signal] deliverToken id=16 final=false took 0us
+info: [Signal] deliverToken id=8 final=false took 0us
+info: [Signal] deliverToken id=7905 final=false took 0us
+info: [Signal] waitForToken got id=16 waited 0ms
+info: [Signal] waitForToken got id=8 waited 0ms
+info: [Signal] waitForToken got id=7905 waited 0ms
+info: [Signal] deliverToken id=35919 final=false took 0us
+info: [Signal] waitForToken got id=35919 waited 1ms
+info: [Signal] deliverToken id=41275 final=false took 0us
+info: [Signal] deliverToken id=4779 final=false took 0us
+info: [Signal] deliverToken id=74593 final=false took 0us
+info: [Signal] waitForToken got id=41275 waited 0ms
+info: [Signal] waitForToken got id=4779 waited 0ms
+info: [Signal] waitForToken got id=74593 waited 0ms
+info: [Signal] deliverToken id=11 final=false took 0us
+info: [Signal] waitForToken got id=11 waited 1ms
+info: [Signal] deliverToken id=318 final=false took 0us
+info: [Signal] deliverToken id=17 final=false took 0us
+info: [Signal] deliverToken id=8 final=false took 0us
+info: [Signal] waitForToken got id=318 waited 0ms
+info: [Signal] waitForToken got id=17 waited 0ms
+info: [Signal] waitForToken got id=8 waited 0ms
+info: [Signal] deliverToken id=32335 final=false took 0us
+info: [Signal] waitForToken got id=32335 waited 1ms
+info: [Signal] deliverToken id=6326 final=false took 0us
+info: [Signal] deliverToken id=23038 final=false took 0us
+info: [Signal] deliverToken id=11 final=false took 0us
+info: [Signal] deliverToken id=318 final=false took 0us
+info: [Signal] waitForToken got id=6326 waited 0ms
+info: [Signal] deliverToken id=18 final=false took 0us
+info: [Signal] waitForToken got id=23038 waited 0ms
+info: [Signal] deliverToken id=8 final=false took 0us
+info: [Signal] waitForToken got id=11 waited 0ms
+info: [Signal] waitForToken got id=318 waited 0ms
+info: [Signal] waitForToken got id=18 waited 0ms
+info: [Signal] waitForToken got id=8 waited 0ms
+info: [Signal] deliverToken id=63520 final=false took 0us
+info: [Signal] waitForToken got id=63520 waited 1ms
+info: [Signal] deliverToken id=45543 final=false took 0us
+info: [Signal] deliverToken id=11 final=false took 0us
+info: [Signal] deliverToken id=318 final=false took 0us
+info: [Signal] deliverToken id=19 final=false took 0us
+info: [Signal] deliverToken id=8 final=false took 0us
+info: [Signal] waitForToken got id=45543 waited 0ms
+info: [Signal] waitForToken got id=11 waited 0ms
+info: [Signal] waitForToken got id=318 waited 0ms
+info: [Signal] waitForToken got id=19 waited 0ms
+info: [Signal] waitForToken got id=8 waited 0ms
+info: [Signal] deliverToken id=3165 final=false took 0us
+info: [Signal] waitForToken got id=3165 waited 1ms
+info: [Signal] deliverToken id=95085 final=false took 0us
+info: [Signal] deliverToken id=8132 final=false took 0us
+info: [Signal] waitForToken got id=95085 waited 0ms
+info: [Signal] waitForToken got id=8132 waited 0ms
+info: [Signal] deliverToken id=593 final=false took 0us
+info: [Signal] waitForToken got id=593 waited 1ms
+info: [Signal] deliverToken id=28336 final=false took 0us
+info: [Signal] deliverToken id=286 final=false took 0us
+info: [Signal] deliverToken id=303 final=false took 0us
+info: [Signal] deliverToken id=4098 final=false took 0us
+info: [Signal] deliverToken id=5638 final=false took 0us
+info: [Signal] waitForToken got id=28336 waited 0ms
+info: [Signal] waitForToken got id=286 waited 0ms
+info: [Signal] waitForToken got id=303 waited 0ms
+info: [Signal] waitForToken got id=4098 waited 0ms
+info: [Signal] waitForToken got id=5638 waited 0ms
+info: [Signal] deliverToken id=5757 final=false took 0us
+info: [Signal] waitForToken got id=5757 waited 1ms
+info: [Signal] deliverToken id=13 final=false took 0us
+info: [Signal] waitForToken got id=13 waited 1ms
+info: [Signal] deliverToken id=271 final=false took 0us
+info: [Signal] deliverToken id=9764 final=false took 0us
+info: [Signal] deliverToken id=728 final=false took 0us
+info: [Signal] deliverToken id=3165 final=false took 0us
+info: [Signal] waitForToken got id=271 waited 0ms
+info: [Signal] waitForToken got id=9764 waited 0ms
+info: [Signal] waitForToken got id=728 waited 0ms
+info: [Signal] waitForToken got id=3165 waited 0ms
+info: [Engine] MTP depth N=5:1r/13.1ms/tok(E[t]=3.31) N=7:16r/15.0ms/tok(E[t]=3.40)
+info: [Engine] MTP cond-acceptance p1=0.873(~7.3/8.3) p2=0.849(~6.2/7.3) p3=0.785(~4.8/6.2) p4=0.678(~3.3/4.8) p5=0.696(~2.3/3.3) p6=0.287(~0.7/2.3) p7=0.000(~0.0/0.7)
+info: [Engine] MTP request 3: acceptance 35.0% (41/117 drafts); ms/round draft=4.0 verify=35.5 accept=10.4 commit=0.3
+info: [Engine] MTP copies: rounds=2 share=11% acceptance=21.4% (3/14) df2_ref=0.208
+info: [Signal] deliverToken id=220 final=true took 0us
+info: [Signal] waitForToken got id=220 waited 0ms
+info: [RequestLog] id=3 model=qwen4 streaming=true prompt_tokens=9139 generated_tokens=64 duration_ms=11383.80 tokens_per_sec=5.62 queue_ms=3.0 prefill_ms=10430.1 decode_ms=953.7 mtp_draft_ms=75.3 mtp_verify_ms=674.5 mtp_commit_ms=5.6
+info: [HTTP] Handler lifetime: 11392.5ms
+info: [HTTP] Connection lifetime: 11392.5ms
+info: [ACCEPT] Connection accepted (accept took 11406.9ms)
+info: [HTTP] Request received: 48490 bytes (read=0.0ms)
+[HTTP] Request received
+info: [Engine] Request 4 dequeued, queue_wait=2.9ms
+info: [qwen4] mtp prefix cache HIT (9135/9189 tokens), prefilling 54 suffix tokens
+info: [Signal] deliverToken id=760 final=false took 0us
+info: [Signal] waitForToken got id=760 waited 4ms
+info: [Signal] deliverToken id=1156 final=false took 0us
+info: [Signal] waitForToken got id=1156 waited 1ms
+info: [Signal] deliverToken id=6587 final=false took 0us
+info: [Signal] deliverToken id=264 final=false took 0us
+info: [Signal] waitForToken got id=6587 waited 0ms
+info: [Signal] waitForToken got id=264 waited 0ms
+info: [Signal] deliverToken id=799 final=false took 0us
+info: [Signal] waitForToken got id=799 waited 1ms
+info: [Signal] deliverToken id=1284 final=false took 0us
+info: [Signal] deliverToken id=17834 final=false took 0us
+info: [Signal] waitForToken got id=1284 waited 0ms
+info: [Signal] waitForToken got id=17834 waited 0ms
+info: [Signal] deliverToken id=37589 final=false took 0us
+info: [Signal] waitForToken got id=37589 waited 0ms
+info: [Signal] deliverToken id=20275 final=false took 0us
+info: [Signal] waitForToken got id=20275 waited 0ms
+info: [Signal] deliverToken id=660 final=false took 0us
+info: [Signal] waitForToken got id=660 waited 0ms
+info: [Signal] deliverToken id=2943 final=false took 0us
+info: [Signal] deliverToken id=12960 final=false took 0us
+info: [Signal] waitForToken got id=2943 waited 0ms
+info: [Signal] waitForToken got id=12960 waited 0ms
+info: [Signal] deliverToken id=25 final=false took 0us
+info: [Signal] waitForToken got id=25 waited 1ms
+info: [Signal] deliverToken id=3165 final=false took 0us
+info: [Signal] waitForToken got id=3165 waited 1ms
+info: [Signal] deliverToken id=95085 final=false took 0us
+info: [Signal] deliverToken id=8132 final=false took 0us
+info: [Signal] waitForToken got id=95085 waited 0ms
+info: [Signal] waitForToken got id=8132 waited 0ms
+info: [Signal] deliverToken id=45061 final=false took 0us
+info: [Signal] waitForToken got id=45061 waited 1ms
+info: [Signal] deliverToken id=2680 final=false took 0us
+info: [Signal] deliverToken id=286 final=false took 0us
+info: [Signal] deliverToken id=11 final=false took 0us
+info: [Signal] deliverToken id=41275 final=false took 0us
+info: [Signal] deliverToken id=4779 final=false took 0us
+info: [Signal] waitForToken got id=2680 waited 0ms
+info: [Signal] waitForToken got id=286 waited 0ms
+info: [Signal] waitForToken got id=11 waited 0ms
+info: [Signal] waitForToken got id=41275 waited 0ms
+info: [Signal] waitForToken got id=4779 waited 0ms
+info: [Signal] deliverToken id=32288 final=false took 0us
+info: [Signal] waitForToken got id=32288 waited 1ms
+info: [Signal] deliverToken id=48070 final=false took 0us
+info: [Signal] waitForToken got id=48070 waited 1ms
+info: [Signal] deliverToken id=11 final=false took 0us
+info: [Signal] waitForToken got id=11 waited 0ms
+info: [Signal] deliverToken id=32335 final=false took 0us
+info: [Signal] waitForToken got id=32335 waited 1ms
+info: [Signal] deliverToken id=6326 final=false took 0us
+info: [Signal] waitForToken got id=6326 waited 0ms
+info: [Signal] deliverToken id=2424 final=false took 0us
+info: [Signal] waitForToken got id=2424 waited 1ms
+info: [Signal] deliverToken id=16168 final=false took 0us
+info: [Signal] waitForToken got id=16168 waited 1ms
+info: [Signal] deliverToken id=286 final=false took 0us
+info: [Signal] deliverToken id=11 final=false took 0us
+info: [Signal] waitForToken got id=286 waited 0ms
+info: [Signal] waitForToken got id=11 waited 0ms
+info: [Signal] deliverToken id=321 final=false took 0us
+info: [Signal] waitForToken got id=321 waited 0ms
+info: [Signal] deliverToken id=63520 final=false took 0us
+info: [Signal] waitForToken got id=63520 waited 0ms
+info: [Signal] waitForToken got id=45543 waited 0ms
+info: [Signal] deliverToken id=45543 final=false took 0us
+info: [Signal] deliverToken id=440 final=false took 0us
+info: [Signal] waitForToken got id=440 waited 1ms
+info: [Signal] deliverToken id=58377 final=false took 0us
+info: [Signal] deliverToken id=13 final=false took 0us
+info: [Signal] deliverToken id=271 final=false took 0us
+info: [Signal] waitForToken got id=58377 waited 0ms
+info: [Signal] waitForToken got id=13 waited 0ms
+info: [Signal] waitForToken got id=271 waited 0ms
+info: [Signal] deliverToken id=40 final=false took 0us
+info: [Signal] waitForToken got id=40 waited 1ms
+info: [Signal] deliverToken id=1220 final=false took 0us
+info: [Signal] waitForToken got id=1220 waited 0ms
+info: [Signal] deliverToken id=7936 final=false took 0us
+info: [Signal] waitForToken got id=7936 waited 1ms
+info: [Signal] deliverToken id=264 final=false took 0us
+info: [Signal] deliverToken id=3074 final=false took 0us
+info: [Signal] waitForToken got id=264 waited 0ms
+info: [Signal] waitForToken got id=3074 waited 0ms
+info: [Signal] deliverToken id=11316 final=false took 0us
+info: [Signal] waitForToken got id=11316 waited 1ms
+info: [Signal] deliverToken id=421 final=false took 0us
+info: [Signal] waitForToken got id=421 waited 1ms
+info: [Signal] deliverToken id=31966 final=false took 0us
+info: [Signal] waitForToken got id=31966 waited 1ms
+info: [Signal] deliverToken id=660 final=false took 0us
+info: [Signal] waitForToken got id=660 waited 1ms
+info: [Signal] deliverToken id=2943 final=false took 0us
+info: [Signal] waitForToken got id=2943 waited 0ms
+info: [Signal] deliverToken id=13 final=false took 0us
+info: [Signal] waitForToken got id=13 waited 1ms
+info: [Signal] deliverToken id=248069 final=false took 0us
+info: [Signal] waitForToken got id=248069 waited 0ms
+info: [Signal] deliverToken id=2324 final=false took 0us
+info: [Signal] waitForToken got id=2324 waited 1ms
+info: [Signal] deliverToken id=2943 final=false took 0us
+info: [Signal] waitForToken got id=2943 waited 0ms
+info: [Signal] deliverToken id=12960 final=false took 0us
+info: [Signal] waitForToken got id=12960 waited 1ms
+info: [Signal] deliverToken id=7276 final=false took 0us
+info: [Signal] waitForToken got id=7276 waited 1ms
+info: [Signal] deliverToken id=1204 final=false took 0us
+info: [Signal] waitForToken got id=1204 waited 1ms
+info: [Signal] deliverToken id=6278 final=false took 0us
+info: [Signal] waitForToken got id=6278 waited 1ms
+info: [Signal] deliverToken id=23470 final=false took 0us
+info: [Signal] waitForToken got id=23470 waited 1ms
+info: [Signal] deliverToken id=5757 final=false took 0us
+info: [Signal] waitForToken got id=5757 waited 0ms
+info: [Signal] deliverToken id=9791 final=false took 0us
+info: [Signal] waitForToken got id=9791 waited 1ms
+info: [Signal] deliverToken id=33093 final=false took 0us
+info: [Signal] waitForToken got id=33093 waited 0ms
+info: [Signal] deliverToken id=4802 final=false took 0us
+info: [Signal] waitForToken got id=4802 waited 0ms
+info: [Signal] deliverToken id=321 final=false took 0us
+info: [Signal] deliverToken id=59056 final=false took 0us
+info: [Signal] waitForToken got id=321 waited 0ms
+info: [Signal] waitForToken got id=59056 waited 0ms
+info: [Engine] MTP depth N=3:1r/19.7ms/tok(E[t]=1.82) N=4:1r/22.2ms/tok(E[t]=1.87) N=5:1r/22.8ms/tok(E[t]=1.90) N=7:22r/25.9ms/tok(E[t]=1.91)
+info: [Engine] MTP cond-acceptance p1=0.494(~4.6/9.3) p2=0.446(~2.0/4.6) p3=0.333(~0.7/2.0) p4=0.581(~0.4/0.7) p5=0.776(~0.3/0.4) p6=0.000(~0.0/0.3)
+info: [Engine] MTP request 4: acceptance 19.9% (33/166 drafts); ms/round draft=3.6 verify=34.0 accept=10.2 commit=0.3
+info: [Engine] MTP copies: rounds=3 share=11% acceptance=9.5% (2/21) df2_ref=0.500
+info: [Signal] deliverToken id=854 final=true took 0us
+info: [Signal] waitForToken got id=854 waited 0ms
+info: [RequestLog] id=4 model=qwen4 streaming=true prompt_tokens=9189 generated_tokens=64 duration_ms=1529.49 tokens_per_sec=41.84 queue_ms=2.9 prefill_ms=182.7 decode_ms=1346.8 mtp_draft_ms=101.7 mtp_verify_ms=951.4 mtp_commit_ms=8.5
+info: [HTTP] Handler lifetime: 1537.7ms
+info: [HTTP] Connection lifetime: 1537.7ms
+info: [Engine] Shutdown requested
+info: [Engine] Engine loop exiting
+info: Engine stopped, initiating graceful shutdown...
+info: All in-flight requests completed.
+info: Shutting down, cleaning up resources...
+info: Shutdown complete.

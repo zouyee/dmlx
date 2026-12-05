@@ -1346,11 +1346,24 @@ const qwen4_moe_combine_src =
     \\
 ;
 
+const qwen4_moe_combine_ane_src =
+    \\    uint d = thread_position_in_grid.x;
+    \\    uint s = thread_position_in_grid.y;
+    \\    float acc = 0.0f;
+    \\    for (uint k = 0; k < 8; ++k) {
+    \\        acc += float(d_out[(s * 8 + k) * 2048 + d]) * weights_f32[s * 8 + k];
+    \\    }
+    \\    float sh_val = float(y_sh[(size_t)d * 1024u + s]);
+    \\    out[s * 2048 + d] = bfloat16_t(float(bfloat16_t(acc)) + sh_val);
+    \\
+;
+
 const MoeKernels = struct {
     router_topk8: c.c.mlx_fast_metal_kernel,
     swiglu_split: c.c.mlx_fast_metal_kernel,
     swiglu_split_sh: c.c.mlx_fast_metal_kernel,
     moe_combine: c.c.mlx_fast_metal_kernel,
+    moe_combine_ane: c.c.mlx_fast_metal_kernel,
 };
 
 var qwen4_moe_kernels: ?MoeKernels = null;
@@ -1375,7 +1388,11 @@ fn getQwen4MoeKernels() ?MoeKernels {
         qwen4_moe_kernels_broken = true;
         return null;
     };
-    qwen4_moe_kernels = .{ .router_topk8 = k0, .swiglu_split = k1, .swiglu_split_sh = k1b, .moe_combine = k2 };
+    const k3 = buildMlxKernel("qwen4_moe_combine_ane", &.{ "d_out", "weights_f32", "y_sh" }, &.{"out"}, qwen4_moe_combine_ane_src) catch {
+        qwen4_moe_kernels_broken = true;
+        return null;
+    };
+    qwen4_moe_kernels = .{ .router_topk8 = k0, .swiglu_split = k1, .swiglu_split_sh = k1b, .moe_combine = k2, .moe_combine_ane = k3 };
     return qwen4_moe_kernels.?;
 }
 
@@ -1504,8 +1521,46 @@ pub const Qwen4MoE = struct {
     }
 
     pub fn forward(self: *const Qwen4MoE, ctx: EagerContext, x: Array) !Array {
+        return self.forwardInner(ctx, x, null, 0, 0, null);
+    }
+
+    pub fn forwardWithAneShared(
+        self: *const Qwen4MoE,
+        ctx: EagerContext,
+        x: Array,
+        ane_sh: *qwen4_ane_mod.Qwen4AneSh,
+        half: c_int,
+        layer_idx: i32,
+        keep: *std.ArrayList(Array),
+    ) !Array {
+        return self.forwardInner(ctx, x, ane_sh, half, layer_idx, keep);
+    }
+
+    fn forwardInner(
+        self: *const Qwen4MoE,
+        ctx: EagerContext,
+        x: Array,
+        ane_sh_opt: ?*qwen4_ane_mod.Qwen4AneSh,
+        half: c_int,
+        layer_idx: i32,
+        keep_opt: ?*std.ArrayList(Array),
+    ) !Array {
         const s: i32 = x.shape()[1];
         const dt = x.dtype();
+
+        // Submit Shared Expert to ANE BEFORE GPU router + 256-expert MoE so they run in parallel!
+        const use_ane_sh = (ane_sh_opt != null and keep_opt != null and s >= @as(i32, @intCast(qwen4_ane_mod.min_rows)) and s <= @as(i32, @intCast(qwen4_ane_mod.max_rows)));
+        if (use_ane_sh) {
+            const xc = try shape_mod.contiguous(ctx, x);
+            try keep_opt.?.append(ctx.allocator, xc);
+            try eval_mod.asyncEval(ctx.allocator, &[_]Array{xc});
+            const ptr = c.c.mlx_array_data_uint8(xc.inner) orelse return error.Qwen4AneInput;
+            if (qwen4_ane_mod.qwen4_ane_sh_pack(ane_sh_opt.?, half, ptr, c.c.mlx_array_nbytes(xc.inner), s, ane_split_mod.commandBuffer(ctx.stream.inner)) != 0)
+                return error.Qwen4AnePack;
+            ane_split_mod.commit(ctx.stream.inner);
+            if (qwen4_ane_mod.qwen4_ane_sh_queue(ane_sh_opt.?, half, layer_idx & 1, s) != 0)
+                return error.Qwen4AneQueue;
+        }
 
         // Router logits in bf16 (pre-transposed weight, -40 MB/tok & -40 astype ops!)
         var logits = try ops.matmul(ctx, x, self.router_w_t_f32); // [1, S, 256] bf16
@@ -1618,6 +1673,30 @@ pub const Qwen4MoE = struct {
                 d_out = try self.switch_down.gather(ctx, mid, idx_flat, false); // [S, 8, 1, 2048]
             }
             defer d_out.deinit();
+
+            if (use_ane_sh) {
+                if (qwen4_ane_mod.qwen4_ane_sh_encode_wait(ane_sh_opt.?, half, ane_split_mod.commandBuffer(ctx.stream.inner)) != 0)
+                    return error.Qwen4AneWait;
+                var y_bytes: usize = 0;
+                const y_ptr = qwen4_ane_mod.qwen4_ane_sh_output(ane_sh_opt.?, half, &y_bytes);
+                const y_sh = Array.fromHandle(c.c.mlx_array_new_data_managed(y_ptr, &[_]i32{@intCast(y_bytes / 2)}, 1, c.c.MLX_FLOAT16, Qwen4ServingModel.aneNoopDeleter));
+                defer y_sh.deinit();
+                const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 2048, s, 1));
+                try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+                try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 2048 }, 3, c.c.MLX_BFLOAT16));
+                const in_v = c.c.mlx_vector_array_new();
+                defer _ = c.c.mlx_vector_array_free(in_v);
+                for ([_]Array{ d_out, weights_f32, y_sh }) |inp|
+                    try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
+                var out_v = c.c.mlx_vector_array_new();
+                defer _ = c.c.mlx_vector_array_free(out_v);
+                try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.moe_combine_ane, in_v, cfg, ctx.stream.inner));
+                var h0 = c.c.mlx_array_new();
+                try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                return Array.fromHandle(h0);
+            }
 
             var sh_gu_out = try self.shared_gate_up.apply(ctx, x); // [1, S, 1025]
             defer sh_gu_out.deinit();
@@ -1830,6 +1909,7 @@ pub const Qwen4ServingModel = struct {
     states: []LayerState,
     rope_delta: i32 = 0,
     ane: ?*qwen4_ane_mod.Qwen4Ane = null,
+    ane_sh: ?*qwen4_ane_mod.Qwen4AneSh = null,
     ane_gdn_idx: [40]i32 = .{-1} ** 40,
 
     pub fn init(allocator: std.mem.Allocator, ctx: EagerContext, model_path: []const u8, io: std.Io) !Qwen4ServingModel {
@@ -1987,6 +2067,8 @@ pub const Qwen4ServingModel = struct {
     pub fn deinit(self: *Qwen4ServingModel) void {
         if (self.ane) |a| qwen4_ane_mod.qwen4_ane_destroy(a);
         self.ane = null;
+        if (self.ane_sh) |a| qwen4_ane_mod.qwen4_ane_sh_destroy(a);
+        self.ane_sh = null;
         for (self.layers) |*l| l.deinit();
         self.allocator.free(self.layers);
         for (self.states) |*st| st.deinit();
@@ -2158,6 +2240,86 @@ pub const Qwen4ServingModel = struct {
             return error.AneSelfTestAccuracy;
         }
         std.log.info("[qwen4_ane] resident GDN in_proj_all ANE engine ready (30 layers, rel_rms={d:.4})", .{rel_rms});
+
+        // Also initialize Shared Expert ANE engine (all 40 layers, runs in parallel with GPU MoE_256!).
+        var sh_gu_views: [40]q38_nv.Qwen38Q4View = undefined;
+        var sh_d_views: [40]q38_nv.Qwen38Q4View = undefined;
+        for (self.layers, 0..) |*l, li| {
+            const gu = l.moe.shared_gate_up;
+            const dn = l.moe.shared_down;
+            if (gu.bits != 4 or gu.group_size != 64 or gu.scales == null or gu.biases == null or
+                dn.bits != 4 or dn.group_size != 64 or dn.scales == null or dn.biases == null)
+            {
+                return;
+            }
+            try gu.weight.eval();
+            try gu.scales.?.eval();
+            try gu.biases.?.eval();
+            try dn.weight.eval();
+            try dn.scales.?.eval();
+            try dn.biases.?.eval();
+            sh_gu_views[li] = .{
+                .w = try q38_nv.tensorView(gu.weight),
+                .scales = try q38_nv.tensorView(gu.scales.?),
+                .biases = try q38_nv.tensorView(gu.biases.?),
+                .k = @intCast(qwen4_ane_mod.hidden),
+                .n = @intCast(qwen4_ane_mod.sh_gu),
+            };
+            sh_d_views[li] = .{
+                .w = try q38_nv.tensorView(dn.weight),
+                .scales = try q38_nv.tensorView(dn.scales.?),
+                .biases = try q38_nv.tensorView(dn.biases.?),
+                .k = @intCast(qwen4_ane_mod.sh_inter),
+                .n = @intCast(qwen4_ane_mod.hidden),
+            };
+        }
+        const sh_mil = @embedFile("../metal_infer/qwen4_ane_sh.mil");
+        if (qwen4_ane_mod.qwen4_ane_sh_create(&sh_gu_views, &sh_d_views, 40, sh_mil.ptr, sh_mil.len)) |sh_eng| {
+            // Self-test layer 0 Shared Expert vs GPU MoE on 512 random rows
+            var keep_sh = std.ArrayList(Array).empty;
+            defer {
+                for (keep_sh.items) |k| k.deinit();
+                keep_sh.deinit(self.allocator);
+            }
+            var moe_gpu = try self.layers[0].moe.forward(self.ctx, x);
+            defer moe_gpu.deinit();
+            try moe_gpu.eval();
+            if (qwen4_ane_mod.qwen4_ane_sh_prepare(sh_eng, 0, 0, ane_split_mod.commandBuffer(self.ctx.stream.inner)) == 0) {
+                var moe_ane = try self.layers[0].moe.forwardWithAneShared(self.ctx, x, sh_eng, 0, 0, &keep_sh);
+                defer moe_ane.deinit();
+                try moe_ane.eval();
+                if (qwen4_ane_mod.qwen4_ane_sh_failed(sh_eng) == 0) {
+                    var mgf = try ops.astype(self.ctx, moe_gpu, .float32);
+                    defer mgf.deinit();
+                    var maf = try ops.astype(self.ctx, moe_ane, .float32);
+                    defer maf.deinit();
+                    var mdiff = try ops.subtract(self.ctx, maf, mgf);
+                    defer mdiff.deinit();
+                    var md2 = try ops.multiply(self.ctx, mdiff, mdiff);
+                    defer md2.deinit();
+                    var mg2 = try ops.multiply(self.ctx, mgf, mgf);
+                    defer mg2.deinit();
+                    var mmd = try reduce_mod.mean(self.ctx, md2, false);
+                    defer mmd.deinit();
+                    var mmg = try reduce_mod.mean(self.ctx, mg2, false);
+                    defer mmg.deinit();
+                    try mmd.eval();
+                    try mmg.eval();
+                    const s_rel = @sqrt(try mmd.item(f32)) / @max(@sqrt(try mmg.item(f32)), 1e-6);
+                    if (std.math.isFinite(s_rel) and s_rel <= 0.05) {
+                        self.ane_sh = sh_eng;
+                        std.log.info("[qwen4_ane_sh] resident Shared Expert ANE engine ready (40 layers, rel_rms={d:.4})", .{s_rel});
+                    } else {
+                        std.log.warn("[qwen4_ane_sh] self-test rejected (rel_rms={d:.4}); disabling Shared Expert ANE", .{s_rel});
+                        qwen4_ane_mod.qwen4_ane_sh_destroy(sh_eng);
+                    }
+                } else {
+                    qwen4_ane_mod.qwen4_ane_sh_destroy(sh_eng);
+                }
+            } else {
+                qwen4_ane_mod.qwen4_ane_sh_destroy(sh_eng);
+            }
+        }
     }
 
     /// Two-step ANE prefill for a 1024..2048-token prefix chunk (no logits/taps):
@@ -2242,11 +2404,14 @@ pub const Qwen4ServingModel = struct {
         }
 
         const flushPendingB = struct {
-            fn run(self_m: *Qwen4ServingModel, bs: *HalfState) !void {
+            fn run(self_m: *Qwen4ServingModel, bs: *HalfState, keep_list: *std.ArrayList(Array)) !void {
                 if (bs.pending_mlp_mix) |*pm| {
                     const pl = bs.pending_layer;
                     const layer_p = &self_m.layers[pl];
-                    var moe_out = try layer_p.moe.forward(self_m.ctx, pm.mixed);
+                    var moe_out = if (self_m.ane_sh) |sh|
+                        try layer_p.moe.forwardWithAneShared(self_m.ctx, pm.mixed, sh, 1, @intCast(pl), keep_list)
+                    else
+                        try layer_p.moe.forward(self_m.ctx, pm.mixed);
                     defer moe_out.deinit();
                     const next_w: ?Array = if (pl + 1 < self_m.layers.len and self_m.layers[pl + 1].ple == null)
                         self_m.layers[pl + 1].attn_hc.hc_norm
@@ -2269,11 +2434,15 @@ pub const Qwen4ServingModel = struct {
         }.run;
 
         try self.anePrepare(0);
+        if (self.ane_sh) |sh| {
+            if (qwen4_ane_mod.qwen4_ane_sh_prepare(sh, 0, 0, ane_split_mod.commandBuffer(self.ctx.stream.inner)) != 0)
+                return error.Qwen4AnePrepare;
+        }
 
         for (self.layers, 0..) |*layer, li| {
             // 1. Optional PLE (layer 1): flush B's layer 0 MoE first, then apply PLE to A then B.
             if (layer.ple) |*ple| {
-                try flushPendingB(self, &b);
+                try flushPendingB(self, &b, &keep);
                 if (a.pre_normed) |*pn| { pn.deinit(); a.pre_normed = null; }
                 if (b.pre_normed) |*pn| { pn.deinit(); b.pre_normed = null; }
                 var ra_ptr: ?*const PleTableStore.RawBuffers = null;
@@ -2309,7 +2478,7 @@ pub const Qwen4ServingModel = struct {
                 try self.aneSubmit(0, gi, attn_mix_a.mixed, &keep);
 
                 // Overlap window 1: GPU runs deferred MoE(B, l-1) + attn_hc(B, l) + stage next GDN weights
-                try flushPendingB(self, &b);
+                try flushPendingB(self, &b, &keep);
                 var attn_mix_b = if (b.pre_normed) |*pn| blk: {
                     const m = try layer.attn_hc.forwardFromNormed(self.ctx, pn.*);
                     pn.deinit();
@@ -2335,7 +2504,14 @@ pub const Qwen4ServingModel = struct {
                 var mlp_mix_a = try layer.mlp_hc.forwardFromNormed(self.ctx, mlp_norm_a);
                 mlp_norm_a.deinit();
                 defer mlp_mix_a.deinit();
-                var moe_out_a = try layer.moe.forward(self.ctx, mlp_mix_a.mixed);
+                var moe_out_a = if (self.ane_sh) |sh| blk: {
+                    if (li + 1 < self.layers.len) {
+                        const nxt: c_int = @intCast(li + 1);
+                        if (qwen4_ane_mod.qwen4_ane_sh_prepare(sh, nxt, nxt & 1, ane_split_mod.commandBuffer(self.ctx.stream.inner)) != 0)
+                            return error.Qwen4AnePrepare;
+                    }
+                    break :blk try layer.moe.forwardWithAneShared(self.ctx, mlp_mix_a.mixed, sh, 0, @intCast(li), &keep);
+                } else try layer.moe.forward(self.ctx, mlp_mix_a.mixed);
                 defer moe_out_a.deinit();
                 const next_wa: ?Array = if (li + 1 < self.layers.len and self.layers[li + 1].ple == null)
                     self.layers[li + 1].attn_hc.hc_norm
@@ -2367,7 +2543,7 @@ pub const Qwen4ServingModel = struct {
                 b.pending_layer = li;
             } else {
                 // FullAttn/QSA layer: flush B(l-1), run A full, run B attn and defer MoE(B) to l+1
-                try flushPendingB(self, &b);
+                try flushPendingB(self, &b, &keep);
 
                 var attn_mix_a = if (a.pre_normed) |*pn| blk: {
                     const m = try layer.attn_hc.forwardFromNormed(self.ctx, pn.*);
@@ -2385,7 +2561,14 @@ pub const Qwen4ServingModel = struct {
                 var mlp_mix_a = try layer.mlp_hc.forwardFromNormed(self.ctx, mlp_norm_a);
                 mlp_norm_a.deinit();
                 defer mlp_mix_a.deinit();
-                var moe_out_a = try layer.moe.forward(self.ctx, mlp_mix_a.mixed);
+                var moe_out_a = if (self.ane_sh) |sh| blk: {
+                    if (li + 1 < self.layers.len) {
+                        const nxt: c_int = @intCast(li + 1);
+                        if (qwen4_ane_mod.qwen4_ane_sh_prepare(sh, nxt, nxt & 1, ane_split_mod.commandBuffer(self.ctx.stream.inner)) != 0)
+                            return error.Qwen4AnePrepare;
+                    }
+                    break :blk try layer.moe.forwardWithAneShared(self.ctx, mlp_mix_a.mixed, sh, 0, @intCast(li), &keep);
+                } else try layer.moe.forward(self.ctx, mlp_mix_a.mixed);
                 defer moe_out_a.deinit();
                 const next_wa: ?Array = if (li + 1 < self.layers.len and self.layers[li + 1].ple == null)
                     self.layers[li + 1].attn_hc.hc_norm
@@ -2420,11 +2603,14 @@ pub const Qwen4ServingModel = struct {
                 b.pending_layer = li;
             }
         }
-        try flushPendingB(self, &b);
+        try flushPendingB(self, &b, &keep);
         try a.h.eval();
         try b.h.eval();
         try self.evalStates();
         if (qwen4_ane_mod.qwen4_ane_failed(self.ane.?) != 0) return error.Qwen4AneFailed;
+        if (self.ane_sh) |sh| {
+            if (qwen4_ane_mod.qwen4_ane_sh_failed(sh) != 0) return error.Qwen4AneFailed;
+        }
     }
 
     fn cloneOptArray(_: EagerContext, opt: ?Array) !?Array {
