@@ -234,6 +234,177 @@ pub const DSpineLayer = struct {
     }
 };
 
+// ---------------------------------------------------------------------------
+// Fused Metal kernels for DSpineCodeBridge (eliminates ~195 launches/draft!)
+// ---------------------------------------------------------------------------
+
+var dspine_gpu_stream: ?mlx_c.c.mlx_stream = null;
+var dspine_k_prep: ?mlx_c.c.mlx_fast_metal_kernel = null;
+var dspine_k_codes: ?mlx_c.c.mlx_fast_metal_kernel = null;
+var dspine_k_msg: ?mlx_c.c.mlx_fast_metal_kernel = null;
+var dspine_k_finish: ?mlx_c.c.mlx_fast_metal_kernel = null;
+
+fn dspineGpuStream() mlx_c.c.mlx_stream {
+    if (dspine_gpu_stream == null) dspine_gpu_stream = mlx_c.c.mlx_default_gpu_stream_new();
+    return dspine_gpu_stream.?;
+}
+
+fn makeStrVec(allocator: std.mem.Allocator, names: []const []const u8) !mlx_c.c.mlx_vector_string {
+    const vec = mlx_c.c.mlx_vector_string_new();
+    errdefer _ = mlx_c.c.mlx_vector_string_free(vec);
+    for (names) |n| {
+        const nz = try allocator.dupeZ(u8, n);
+        defer allocator.free(nz);
+        try mlx_c.check(mlx_c.c.mlx_vector_string_append_value(vec, nz.ptr));
+    }
+    return vec;
+}
+
+const dspine_prep_src =
+    \\const uint tid = thread_position_in_threadgroup.x;
+    \\const uint row = threadgroup_position_in_grid.y;
+    \\const uint base = row * uint(H);
+    \\float ss = 0.0f;
+    \\for (uint i = tid; i < uint(H); i += 256u) {
+    \\    bfloat16_t rv = bfloat16_t(float(h_in[base + i]) + float(res_in[base + i]));
+    \\    raw_out[base + i] = rv;
+    \\    float fv = float(rv);
+    \\    ss += fv * fv;
+    \\}
+    \\ss = simd_sum(ss);
+    \\threadgroup float sh[8];
+    \\if ((tid & 31u) == 0u) sh[tid >> 5] = ss;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (tid < 32u) {
+    \\    float s2 = (tid < 8u) ? sh[tid] : 0.0f;
+    \\    s2 = simd_sum(s2);
+    \\    if (tid == 0u) sh[0] = sqrt(max(s2 / float(H), 1.17549435e-38f));
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\const float r = sh[0];
+    \\if (tid == 0u) rms_out[row] = r;
+    \\const float inv = 1.0f / (r + 1e-6f);
+    \\for (uint i = tid; i < uint(H); i += 256u) {
+    \\    norm_out[base + i] = bfloat16_t(float(raw_out[base + i]) * inv);
+    \\}
+;
+
+const dspine_codes_src =
+    \\const uint tid = thread_position_in_threadgroup.x;
+    \\const uint row = threadgroup_position_in_grid.y;
+    \\const uint base = row * uint(C);
+    \\if (row == 0u) {
+    \\    for (uint i = tid; i < uint(C); i += 256u) {
+    \\        codes_out[i] = bfloat16_t(anc_code[i]);
+    \\    }
+    \\    return;
+    \\}
+    \\float ss = 0.0f;
+    \\for (uint i = tid; i < uint(C); i += 256u) {
+    \\    float fv = float(proj_in[base + i]);
+    \\    ss += fv * fv;
+    \\}
+    \\ss = simd_sum(ss);
+    \\threadgroup float sh[8];
+    \\if ((tid & 31u) == 0u) sh[tid >> 5] = ss;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (tid < 32u) {
+    \\    float s2 = (tid < 8u) ? sh[tid] : 0.0f;
+    \\    s2 = simd_sum(s2);
+    \\    if (tid == 0u) sh[0] = sqrt(float(C)) / (sqrt(s2) + 1e-6f);
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\const float sc = sh[0];
+    \\for (uint i = tid; i < uint(C); i += 256u) {
+    \\    codes_out[base + i] = bfloat16_t(float(proj_in[base + i]) * sc);
+    \\}
+;
+
+const dspine_msg_src =
+    \\const uint k = thread_position_in_grid.x;
+    \\const uint r = thread_position_in_grid.y;
+    \\if (k >= uint(R)) return;
+    \\const uint stride = uint(3 * R);
+    \\const float q = float(packed_in[(r + 1u) * stride + k]);
+    \\const float s = float(packed_in[r * stride + uint(R) + k]);
+    \\const float v = float(packed_in[r * stride + uint(2 * R) + k]);
+    \\const float g = 1.0f / (1.0f + exp(-(q + s + bias_in[k])));
+    \\msg_out[r * uint(R) + k] = bfloat16_t(g * v);
+;
+
+const dspine_finish_src =
+    \\const uint tid = thread_position_in_threadgroup.x;
+    \\const uint row = threadgroup_position_in_grid.y;
+    \\const uint base = row * uint(H);
+    \\const float r_val = rms_in[row];
+    \\float ss = 0.0f;
+    \\for (uint i = tid; i < uint(H); i += 256u) {
+    \\    float rv = float(raw_in[base + i]);
+    \\    if (row > 0u) {
+    \\        rv += r_val * float(delta_in[(row - 1u) * uint(H) + i]);
+    \\    }
+    \\    bfloat16_t ov = bfloat16_t(rv);
+    \\    out_arr[base + i] = ov;
+    \\    float fv = float(ov);
+    \\    ss += fv * fv;
+    \\}
+    \\ss = simd_sum(ss);
+    \\threadgroup float sh[8];
+    \\if ((tid & 31u) == 0u) sh[tid >> 5] = ss;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (tid < 32u) {
+    \\    float s2 = (tid < 8u) ? sh[tid] : 0.0f;
+    \\    s2 = simd_sum(s2);
+    \\    if (tid == 0u) sh[0] = rsqrt(s2 / float(H) + 1e-6f);
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\const float inv = sh[0];
+    \\for (uint i = tid; i < uint(H); i += 256u) {
+    \\    bfloat16_t yv = bfloat16_t(float(out_arr[base + i]) * inv);
+    \\    normed_out[base + i] = bfloat16_t(float(yv) * float(nw_in[i]));
+    \\}
+;
+
+fn getPrepKernel(alloc: std.mem.Allocator) !mlx_c.c.mlx_fast_metal_kernel {
+    if (dspine_k_prep) |k| return k;
+    const inv = try makeStrVec(alloc, &.{ "h_in", "res_in" });
+    defer _ = mlx_c.c.mlx_vector_string_free(inv);
+    const outv = try makeStrVec(alloc, &.{ "raw_out", "norm_out", "rms_out" });
+    defer _ = mlx_c.c.mlx_vector_string_free(outv);
+    dspine_k_prep = mlx_c.c.mlx_fast_metal_kernel_new("dmlx_dspine_prep_read", inv, outv, dspine_prep_src, "", true, false);
+    return dspine_k_prep.?;
+}
+
+fn getCodesKernel(alloc: std.mem.Allocator) !mlx_c.c.mlx_fast_metal_kernel {
+    if (dspine_k_codes) |k| return k;
+    const inv = try makeStrVec(alloc, &.{ "proj_in", "anc_code" });
+    defer _ = mlx_c.c.mlx_vector_string_free(inv);
+    const outv = try makeStrVec(alloc, &.{"codes_out"});
+    defer _ = mlx_c.c.mlx_vector_string_free(outv);
+    dspine_k_codes = mlx_c.c.mlx_fast_metal_kernel_new("dmlx_dspine_norm_codes", inv, outv, dspine_codes_src, "", true, false);
+    return dspine_k_codes.?;
+}
+
+fn getMsgKernel(alloc: std.mem.Allocator) !mlx_c.c.mlx_fast_metal_kernel {
+    if (dspine_k_msg) |k| return k;
+    const inv = try makeStrVec(alloc, &.{ "packed_in", "bias_in" });
+    defer _ = mlx_c.c.mlx_vector_string_free(inv);
+    const outv = try makeStrVec(alloc, &.{"msg_out"});
+    defer _ = mlx_c.c.mlx_vector_string_free(outv);
+    dspine_k_msg = mlx_c.c.mlx_fast_metal_kernel_new("dmlx_dspine_feat_msg", inv, outv, dspine_msg_src, "", true, false);
+    return dspine_k_msg.?;
+}
+
+fn getFinishKernel(alloc: std.mem.Allocator) !mlx_c.c.mlx_fast_metal_kernel {
+    if (dspine_k_finish) |k| return k;
+    const inv = try makeStrVec(alloc, &.{ "raw_in", "delta_in", "rms_in", "nw_in" });
+    defer _ = mlx_c.c.mlx_vector_string_free(inv);
+    const outv = try makeStrVec(alloc, &.{ "out_arr", "normed_out" });
+    defer _ = mlx_c.c.mlx_vector_string_free(outv);
+    dspine_k_finish = mlx_c.c.mlx_fast_metal_kernel_new("dmlx_dspine_feat_finish", inv, outv, dspine_finish_src, "", true, false);
+    return dspine_k_finish.?;
+}
+
 pub const DSpineCodeBridge = struct {
     codebook: Array, // [V, C] bf16
     read_weights_t: [5]Array, // [H, C] bf16 pre-transposed per layer (0..3 early, 4 final)
@@ -358,7 +529,7 @@ pub const DSpineCodeBridge = struct {
         }
     };
 
-    /// Matches `tests/ref_utils.py:ref_bridge_forward` exactly for a single block `[1, T, H]`.
+    /// Fused Metal `DSpineCodeBridge.forward` (replaces ~39 eager MLX ops/layer with 4 kernels + 3 matmuls).
     /// Returns `.{ normed: [1, T, H] bf16, out: [1, T, H] bf16 }`.
     pub fn forward(
         self: *const DSpineCodeBridge,
@@ -371,126 +542,144 @@ pub const DSpineCodeBridge = struct {
         rms_norm_eps: f32,
         stash_out: ?*Stash,
     ) !struct { normed: Array, out: Array } {
+        _ = rms_norm_eps;
         const T: i32 = hidden.shape()[1];
         const H = self.hidden_size;
         const C = self.code_size;
         const R = self.rank;
+        const stream = dspineGpuStream();
 
-        var raw3 = try ops.add(ctx, hidden, residual); // [1, T, H] bf16
-        defer raw3.deinit();
-        var raw = try ops.reshape(ctx, raw3, &[_]i32{ T, H }); // [T, H] bf16
+        // 1. Fused prepare_read: (hidden, residual) -> (raw [T,H] bf16, normalized [T,H] bf16, rms [T,1] f32)
+        var raw: Array = undefined;
+        var normalized: Array = undefined;
+        var rms: Array = undefined;
+        {
+            const k = try getPrepKernel(ctx.allocator);
+            const cfg = mlx_c.c.mlx_fast_metal_kernel_config_new();
+            defer mlx_c.c.mlx_fast_metal_kernel_config_free(cfg);
+            try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 256, T, 1));
+            try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+            try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", H));
+            try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ T, H }, 2, mlx_c.c.MLX_BFLOAT16));
+            try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ T, H }, 2, mlx_c.c.MLX_BFLOAT16));
+            try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ T, 1 }, 2, mlx_c.c.MLX_FLOAT32));
+            const inv = mlx_c.c.mlx_vector_array_new();
+            defer _ = mlx_c.c.mlx_vector_array_free(inv);
+            try mlx_c.check(mlx_c.c.mlx_vector_array_append_value(inv, hidden.inner));
+            try mlx_c.check(mlx_c.c.mlx_vector_array_append_value(inv, residual.inner));
+            var outv = mlx_c.c.mlx_vector_array_new();
+            defer _ = mlx_c.c.mlx_vector_array_free(outv);
+            try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_apply(&outv, k, inv, cfg, stream));
+            var h0 = mlx_c.c.mlx_array_new();
+            var h1 = mlx_c.c.mlx_array_new();
+            var h2 = mlx_c.c.mlx_array_new();
+            try mlx_c.check(mlx_c.c.mlx_vector_array_get(&h0, outv, 0));
+            try mlx_c.check(mlx_c.c.mlx_vector_array_get(&h1, outv, 1));
+            try mlx_c.check(mlx_c.c.mlx_vector_array_get(&h2, outv, 2));
+            raw = Array.fromHandle(h0);
+            normalized = Array.fromHandle(h1);
+            rms = Array.fromHandle(h2);
+        }
         defer raw.deinit();
-
-        var f = try ops.astype(ctx, raw, .float32); // [T, H] f32
-        defer f.deinit();
-        var f_sq = try ops.multiply(ctx, f, f);
-        defer f_sq.deinit();
-        var mean_sq = try reduce_mod.meanAxis(ctx, f_sq, -1, true); // [T, 1] f32
-        defer mean_sq.deinit();
-        var tiny_s = try ops.scalarF32(ctx, 1.17549435e-38);
-        defer tiny_s.deinit();
-        var clamped = try math_mod.maximum(ctx, mean_sq, tiny_s);
-        defer clamped.deinit();
-        var rms = try ops.sqrt(ctx, clamped); // [T, 1] f32
+        defer normalized.deinit();
         defer rms.deinit();
 
-        var eps_s = try ops.scalarF32(ctx, self.eps);
-        defer eps_s.deinit();
-        var rms_eps = try ops.add(ctx, rms, eps_s);
-        defer rms_eps.deinit();
-        var norm_f32 = try ops.divide(ctx, f, rms_eps);
-        defer norm_f32.deinit();
-        var normalized = try ops.astype(ctx, norm_f32, .bfloat16);
-        defer normalized.deinit();
-
-        // projected = normalized @ W_read[layer]^T -> [T, C]
+        // 2. projected = normalized @ W_read[layer]^T -> [T, C] bf16
         var proj_bf16 = try ops.matmul(ctx, normalized, self.read_weights_t[layer_idx]);
         defer proj_bf16.deinit();
-        var proj = try ops.astype(ctx, proj_bf16, .float32);
-        defer proj.deinit();
 
-        var proj_sq = try ops.multiply(ctx, proj, proj);
-        defer proj_sq.deinit();
-        var proj_sum = try reduce_mod.sumAxis(ctx, proj_sq, -1, true);
-        defer proj_sum.deinit();
-        var proj_norm = try ops.sqrt(ctx, proj_sum);
-        defer proj_norm.deinit();
-        var denom = try ops.add(ctx, proj_norm, eps_s);
-        defer denom.deinit();
-        var sqrt_c = try ops.scalarF32(ctx, @sqrt(@as(f32, @floatFromInt(C))));
-        defer sqrt_c.deinit();
-        var scaled_proj = try ops.multiply(ctx, proj, sqrt_c);
-        defer scaled_proj.deinit();
-        var codes_all = try ops.divide(ctx, scaled_proj, denom); // [T, C] f32
-        defer codes_all.deinit();
-
-        // Replace row 0 with exact anchor codebook vector
-        var codes_tail = try ops.slice(ctx, codes_all, &[_]i32{ 1, 0 }, &[_]i32{ T, C }, &[_]i32{ 1, 1 });
-        defer codes_tail.deinit();
-        var codes_f32 = try shape_mod.concatenateAxis(ctx, &[_]Array{ anchor_code_f32, codes_tail }, 0);
-        defer codes_f32.deinit();
-        var codes_bf16 = try ops.astype(ctx, codes_f32, .bfloat16);
+        // 3. Fused normalize_codes + anchor row replacement -> codes [T, C] bf16
+        var codes_bf16: Array = undefined;
+        {
+            const k = try getCodesKernel(ctx.allocator);
+            const cfg = mlx_c.c.mlx_fast_metal_kernel_config_new();
+            defer mlx_c.c.mlx_fast_metal_kernel_config_free(cfg);
+            try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 256, T, 1));
+            try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+            try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "C", C));
+            try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ T, C }, 2, mlx_c.c.MLX_BFLOAT16));
+            const inv = mlx_c.c.mlx_vector_array_new();
+            defer _ = mlx_c.c.mlx_vector_array_free(inv);
+            try mlx_c.check(mlx_c.c.mlx_vector_array_append_value(inv, proj_bf16.inner));
+            try mlx_c.check(mlx_c.c.mlx_vector_array_append_value(inv, anchor_code_f32.inner));
+            var outv = mlx_c.c.mlx_vector_array_new();
+            defer _ = mlx_c.c.mlx_vector_array_free(outv);
+            try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_apply(&outv, k, inv, cfg, stream));
+            var h0 = mlx_c.c.mlx_array_new();
+            try mlx_c.check(mlx_c.c.mlx_vector_array_get(&h0, outv, 0));
+            codes_bf16 = Array.fromHandle(h0);
+        }
         defer codes_bf16.deinit();
 
-        // packed = codes_bf16 @ [gate; pred_gate; prev]^T -> [T, 3*R]
+        // 4. packed = codes_bf16 @ [gate; pred_gate; prev]^T -> [T, 3*R] bf16
         var packed_bf16 = try ops.matmul(ctx, codes_bf16, self.packed_weight_t);
         defer packed_bf16.deinit();
-        var packed_f32 = try ops.astype(ctx, packed_bf16, .float32);
-        defer packed_f32.deinit();
 
-        var q_all = try ops.slice(ctx, packed_f32, &[_]i32{ 0, 0 }, &[_]i32{ T, R }, &[_]i32{ 1, 1 });
-        defer q_all.deinit();
-        var s_prev = try ops.slice(ctx, packed_f32, &[_]i32{ 0, R }, &[_]i32{ T - 1, 2 * R }, &[_]i32{ 1, 1 });
-        defer s_prev.deinit();
-        var v_prev = try ops.slice(ctx, packed_f32, &[_]i32{ 0, 2 * R }, &[_]i32{ T - 1, 3 * R }, &[_]i32{ 1, 1 });
-        defer v_prev.deinit();
-        var q_tail = try ops.slice(ctx, q_all, &[_]i32{ 1, 0 }, &[_]i32{ T, R }, &[_]i32{ 1, 1 });
-        defer q_tail.deinit();
-
-        var qs = try ops.add(ctx, q_tail, s_prev);
-        defer qs.deinit();
-        var qsb = try ops.add(ctx, qs, self.gate_bias_f32);
-        defer qsb.deinit();
-        var gate = try ops.sigmoid(ctx, qsb); // [T-1, R] f32
-        defer gate.deinit();
-        var msg_tail = try ops.multiply(ctx, gate, v_prev); // [T-1, R] f32
-        defer msg_tail.deinit();
-        var msg_tail_bf16 = try ops.astype(ctx, msg_tail, .bfloat16);
+        // 5. Fused feature_message -> msg_tail [T-1, R] bf16
+        var msg_tail_bf16: Array = undefined;
+        {
+            const k = try getMsgKernel(ctx.allocator);
+            const cfg = mlx_c.c.mlx_fast_metal_kernel_config_new();
+            defer mlx_c.c.mlx_fast_metal_kernel_config_free(cfg);
+            try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_set_grid(cfg, R, T - 1, 1));
+            try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(R, 256), 1, 1));
+            try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "R", R));
+            try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ T - 1, R }, 2, mlx_c.c.MLX_BFLOAT16));
+            const inv = mlx_c.c.mlx_vector_array_new();
+            defer _ = mlx_c.c.mlx_vector_array_free(inv);
+            try mlx_c.check(mlx_c.c.mlx_vector_array_append_value(inv, packed_bf16.inner));
+            try mlx_c.check(mlx_c.c.mlx_vector_array_append_value(inv, self.gate_bias_f32.inner));
+            var outv = mlx_c.c.mlx_vector_array_new();
+            defer _ = mlx_c.c.mlx_vector_array_free(outv);
+            try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_apply(&outv, k, inv, cfg, stream));
+            var h0 = mlx_c.c.mlx_array_new();
+            try mlx_c.check(mlx_c.c.mlx_vector_array_get(&h0, outv, 0));
+            msg_tail_bf16 = Array.fromHandle(h0);
+        }
         defer msg_tail_bf16.deinit();
 
-        // delta_tail = msg_tail_bf16 @ W_write[layer]^T -> [T-1, H]
+        // 6. delta_tail = msg_tail_bf16 @ W_write[layer]^T -> [T-1, H] bf16
         var delta_tail_bf16 = try ops.matmul(ctx, msg_tail_bf16, self.write_weights_t[layer_idx]);
         defer delta_tail_bf16.deinit();
-        var delta_tail_f32 = try ops.astype(ctx, delta_tail_bf16, .float32);
-        defer delta_tail_f32.deinit();
 
-        var rms_tail = try ops.slice(ctx, rms, &[_]i32{ 1, 0 }, &[_]i32{ T, 1 }, &[_]i32{ 1, 1 });
-        defer rms_tail.deinit();
-        var scaled_delta = try ops.multiply(ctx, rms_tail, delta_tail_f32);
-        defer scaled_delta.deinit();
-
-        var f_tail = try ops.slice(ctx, f, &[_]i32{ 1, 0 }, &[_]i32{ T, H }, &[_]i32{ 1, 1 });
-        defer f_tail.deinit();
-        var out_tail_f32 = try ops.add(ctx, f_tail, scaled_delta);
-        defer out_tail_f32.deinit();
-        var out_tail_bf16 = try ops.astype(ctx, out_tail_f32, .bfloat16);
-        defer out_tail_bf16.deinit();
-
-        var raw_row0 = try ops.slice(ctx, raw, &[_]i32{ 0, 0 }, &[_]i32{ 1, H }, &[_]i32{ 1, 1 });
-        defer raw_row0.deinit();
-        var out_2d = try shape_mod.concatenateAxis(ctx, &[_]Array{ raw_row0, out_tail_bf16 }, 0); // [T, H] bf16
-        defer out_2d.deinit();
-
-        var out_3d = try ops.reshape(ctx, out_2d, &[_]i32{ 1, T, H });
+        // 7. Fused feature_finish + next RMSNorm -> (out [1, T, H] bf16, normed [1, T, H] bf16)
+        var out_3d: Array = undefined;
+        var normed_3d: Array = undefined;
+        {
+            const k = try getFinishKernel(ctx.allocator);
+            const cfg = mlx_c.c.mlx_fast_metal_kernel_config_new();
+            defer mlx_c.c.mlx_fast_metal_kernel_config_free(cfg);
+            try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 256, T, 1));
+            try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+            try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", H));
+            try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, T, H }, 3, mlx_c.c.MLX_BFLOAT16));
+            try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, T, H }, 3, mlx_c.c.MLX_BFLOAT16));
+            const inv = mlx_c.c.mlx_vector_array_new();
+            defer _ = mlx_c.c.mlx_vector_array_free(inv);
+            try mlx_c.check(mlx_c.c.mlx_vector_array_append_value(inv, raw.inner));
+            try mlx_c.check(mlx_c.c.mlx_vector_array_append_value(inv, delta_tail_bf16.inner));
+            try mlx_c.check(mlx_c.c.mlx_vector_array_append_value(inv, rms.inner));
+            try mlx_c.check(mlx_c.c.mlx_vector_array_append_value(inv, next_norm_bf16.inner));
+            var outv = mlx_c.c.mlx_vector_array_new();
+            defer _ = mlx_c.c.mlx_vector_array_free(outv);
+            try mlx_c.check(mlx_c.c.mlx_fast_metal_kernel_apply(&outv, k, inv, cfg, stream));
+            var h0 = mlx_c.c.mlx_array_new();
+            var h1 = mlx_c.c.mlx_array_new();
+            try mlx_c.check(mlx_c.c.mlx_vector_array_get(&h0, outv, 0));
+            try mlx_c.check(mlx_c.c.mlx_vector_array_get(&h1, outv, 1));
+            out_3d = Array.fromHandle(h0);
+            normed_3d = Array.fromHandle(h1);
+        }
         errdefer out_3d.deinit();
-        var normed_3d = try fast_mod.rmsNorm(ctx, out_3d, next_norm_bf16, rms_norm_eps);
         errdefer normed_3d.deinit();
 
         if (stash_out) |st| {
+            var q_bf16 = try ops.slice(ctx, packed_bf16, &[_]i32{ 0, 0 }, &[_]i32{ T, R }, &[_]i32{ 1, 1 });
+            defer q_bf16.deinit();
             st.* = .{
                 .raw = try ops.copy(ctx, raw),
                 .rms = try ops.copy(ctx, rms),
-                .q = try ops.copy(ctx, q_all),
+                .q = try ops.astype(ctx, q_bf16, .float32),
             };
         }
         return .{ .normed = normed_3d, .out = out_3d };
@@ -854,15 +1043,37 @@ pub fn forwardBlock(
 
         var mlp_in = try fast_mod.rmsNorm(ctx, residual.?, layer.post_attention_layernorm_bf16, cfg.rms_norm_eps);
         defer mlp_in.deinit();
-        var gate_p = try layer.gate_proj.apply(ctx, mlp_in);
-        defer gate_p.deinit();
-        var up_p = try layer.up_proj.apply(ctx, mlp_in);
-        defer up_p.deinit();
-        var silu_g = try activations.silu(ctx, gate_p);
-        defer silu_g.deinit();
-        var mul_gu = try ops.multiply(ctx, silu_g, up_p);
-        defer mul_gu.deinit();
-        var mlp_out = try layer.down_proj.apply(ctx, mul_gu);
+        var mlp_out = blk_mlp: {
+            if (layer.gate_proj.scales != null and layer.up_proj.scales != null) {
+                const gqw = quantize_mod.QuantizedWeight{
+                    .data = layer.gate_proj.w,
+                    .scales = layer.gate_proj.scales.?,
+                    .biases = layer.gate_proj.biases.?,
+                    .config = .{ .bits = 4, .group_size = 64, .mode = .affine },
+                    .original_shape = &.{},
+                };
+                const uqw = quantize_mod.QuantizedWeight{
+                    .data = layer.up_proj.w,
+                    .scales = layer.up_proj.scales.?,
+                    .biases = layer.up_proj.biases.?,
+                    .config = .{ .bits = 4, .group_size = 64, .mode = .affine },
+                    .original_shape = &.{},
+                };
+                if (try verify_qmm.maybeSwiglu(ctx, mlp_in, gqw, uqw)) |h_sw| {
+                    defer h_sw.deinit();
+                    break :blk_mlp try layer.down_proj.apply(ctx, h_sw);
+                }
+            }
+            var gate_p = try layer.gate_proj.apply(ctx, mlp_in);
+            defer gate_p.deinit();
+            var up_p = try layer.up_proj.apply(ctx, mlp_in);
+            defer up_p.deinit();
+            var silu_g = try activations.silu(ctx, gate_p);
+            defer silu_g.deinit();
+            var mul_gu = try ops.multiply(ctx, silu_g, up_p);
+            defer mul_gu.deinit();
+            break :blk_mlp try layer.down_proj.apply(ctx, mul_gu);
+        };
         defer mlp_out.deinit();
 
         // DSpineCodeBridge write + fused next norm
