@@ -1,0 +1,95 @@
+{
+  "timestamp_utc": "2026-12-06T01:12:17.562267+00:00",
+  "harness": "codex",
+  "label": "dmlx (Qwen4-35B-A3B + DFlash2 + ANE)",
+  "base_url": "http://127.0.0.1:18080/v1",
+  "model": "qwen4-35b-a3b-4bit",
+  "thinking": "off",
+  "hardware": {
+    "chip": "Apple M4 Pro",
+    "memory": "48 GB",
+    "os": "macOS-26.6.2-arm64-arm-64bit-Mach-O"
+  },
+  "summary": {
+    "passed": 2,
+    "total": 4,
+    "pass_rate_pct": 50.0,
+    "total_wall_time_s": 698.01,
+    "avg_wall_time_s": 174.5,
+    "total_turns": 1,
+    "total_tool_calls": 136,
+    "total_prompt_tokens": 421258,
+    "total_completion_tokens": 6678,
+    "peak_rss_gb": 2.15
+  },
+  "tasks": [
+    {
+      "task_id": "bugfix_lru_cache",
+      "title": "Fix 3 bugs in TTL LRU Cache",
+      "passed": false,
+      "wall_time_s": 180.02,
+      "turns": 0,
+      "tool_calls": 25,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "effective_tok_s": 0.0,
+      "pi_exit_code": 124,
+      "verify_exit_code": 1,
+      "error": "timeout after 180s",
+      "tool_breakdown": {
+        "command_execution": 25
+      }
+    },
+    {
+      "task_id": "refactor_csv_pipeline",
+      "title": "Fix CSV quoting & add monthly revenue rollup",
+      "passed": false,
+      "wall_time_s": 180.01,
+      "turns": 0,
+      "tool_calls": 40,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "effective_tok_s": 0.0,
+      "pi_exit_code": 124,
+      "verify_exit_code": 1,
+      "error": "timeout after 180s",
+      "tool_breakdown": {
+        "command_execution": 40
+      }
+    },
+    {
+      "task_id": "debug_circuit_breaker",
+      "title": "Fix retry policy & circuit breaker state machine",
+      "passed": true,
+      "wall_time_s": 180.01,
+      "turns": 0,
+      "tool_calls": 50,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "effective_tok_s": 0.0,
+      "pi_exit_code": 124,
+      "verify_exit_code": 0,
+      "error": "timeout after 180s",
+      "tool_breakdown": {
+        "command_execution": 50
+      }
+    },
+    {
+      "task_id": "implement_mini_router",
+      "title": "Implement HTTP router with params & 405 detection",
+      "passed": true,
+      "wall_time_s": 157.97,
+      "turns": 1,
+      "tool_calls": 21,
+      "prompt_tokens": 421258,
+      "completion_tokens": 6678,
+      "effective_tok_s": 42.27,
+      "pi_exit_code": 0,
+      "verify_exit_code": 0,
+      "error": "",
+      "tool_breakdown": {
+        "command_execution": 21
+      }
+    }
+  ]
+}

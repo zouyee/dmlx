@@ -3851,14 +3851,19 @@ pub const Qwen38VTableAdapter = struct {
         // (t_next at old_len+1, draft i at old_len+1+i), so the commit is a
         // bare truncation to old_len + accepted.
         // `DMLX_MTP_REPLAY=1` restores the old replay path for A/B.
+        const old_len = self.mtp_round_old_len orelse {
+            // CopyIndex / point-mass rounds bypass mtpDraft, so the MTP drafter
+            // cache has no tentative entries from this round to keep or truncate.
+            return;
+        };
         if (std.c.getenv("DMLX_MTP_REPLAY") == null) {
-            m.cache.len_ = self.mtp_round_old_len.? + @as(i32, @intCast(accepted));
+            m.cache.len_ = old_len + @as(i32, @intCast(accepted));
             if (self.chainDumpEnabled())
                 std.debug.print("MTP-CHAIN commit replay-free accepted={d} len={d}\n", .{ accepted, m.cache.len_ });
             self.mtp_round_old_len = null;
             return;
         }
-        m.cache.len_ = self.mtp_round_old_len.? + 1;
+        m.cache.len_ = old_len + 1;
         if (self.chainDumpEnabled())
             std.debug.print("MTP-CHAIN commit accepted={d} truncate_to={d}\n", .{ accepted, m.cache.len_ });
         // Batched fold (omlx `_chain_next_drafts` semantics): ONE head forward
@@ -3935,8 +3940,10 @@ pub const Qwen38VTableAdapter = struct {
             return;
         }
         const m = self.mtp.?;
-        m.cache.len_ = self.mtp_round_old_len.?;
-        self.mtp_round_old_len = null;
+        if (self.mtp_round_old_len) |old_len| {
+            m.cache.len_ = old_len;
+            self.mtp_round_old_len = null;
+        }
     }
 
     fn mtpFreeVerify(ctx_ptr: *anyopaque, handle: generation.MtpVerifyHandle) void {

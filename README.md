@@ -278,8 +278,9 @@ The server exposes OpenAI-style Chat Completions and an Anthropic-style Messages
 
 ```bash
 dmlx connect                     # list harnesses, detect installed CLIs
-dmlx connect claude-code --apply # merge ANTHROPIC_* env into ~/.claude/settings.json
+dmlx connect pi --apply          # merge providers.dmlx into ~/.pi/agent/models.json
 dmlx connect codex --apply       # append [model_providers.dmlx] to ~/.codex/config.toml
+dmlx connect claude-code --apply # merge ANTHROPIC_* env into ~/.claude/settings.json
 dmlx connect dsh --apply         # write dsh profile patches (web/headless/dsh-tui)
 dmlx connect aider               # print OPENAI_API_BASE exports
 dmlx connect cline               # print Cline provider fields

@@ -1,15 +1,16 @@
 /// `dmlx connect` — wire a local `dmlx serve` instance into agent harnesses
-/// (Claude Code, Codex, aider, Cline).
+/// (Claude Code, Codex, pi, aider, Cline, dsh).
 ///
 /// `dmlx connect` lists supported harnesses and detects their CLIs.
 /// `dmlx connect <name>` prints the exact configuration for one harness.
-/// `dmlx connect <name> --apply` writes it (claude-code and codex only),
-/// backing up any file it modifies.
+/// `dmlx connect <name> --apply` writes it where supported (claude-code, codex,
+/// pi, dsh), backing up any file it modifies.
 const std = @import("std");
 
 const Harness = enum {
     claude_code,
     codex,
+    pi,
     aider,
     cline,
     dsh,
@@ -18,6 +19,7 @@ const Harness = enum {
         return switch (self) {
             .claude_code => "claude-code",
             .codex => "codex",
+            .pi => "pi",
             .aider => "aider",
             .cline => "cline",
             .dsh => "dsh",
@@ -28,6 +30,7 @@ const Harness = enum {
         return switch (self) {
             .claude_code => "claude",
             .codex => "codex",
+            .pi => "pi",
             .aider => "aider",
             .cline => "code",
             .dsh => "dsh",
@@ -91,14 +94,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     std.debug.print(
         \\
         \\Run 'dmlx connect <harness>' for the config snippet, add --apply to
-        \\write it where supported (claude-code, codex, dsh).
+        \\write it where supported (claude-code, codex, pi, dsh).
         \\
     , .{});
     return 0;
 }
 
 fn usage() u8 {
-    std.debug.print("usage: dmlx connect [claude-code|codex|aider|cline|dsh] [--apply] [--port <n>]\n", .{});
+    std.debug.print("usage: dmlx connect [claude-code|codex|pi|aider|cline|dsh] [--apply] [--port <n>]\n", .{});
     return 1;
 }
 
@@ -194,6 +197,32 @@ fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, a
                 try applyCodex(allocator, io, path, port);
             } else {
                 std.debug.print("  (or run with --apply to append the provider to ~/.codex/config.toml)\n", .{});
+            }
+        },
+        .pi => {
+            std.debug.print(
+                \\
+                \\== pi ==
+                \\pi coding agent config (~/.pi/agent/models.json, OpenAI-compatible):
+                \\  providers.dmlx.baseUrl = "http://127.0.0.1:{d}/v1"
+                \\  providers.dmlx.api     = "openai-completions"
+                \\  providers.dmlx.apiKey  = "dummy"
+                \\
+                \\Then run:
+                \\  pi --provider dmlx --model qwen4-35b-a3b-4bit
+                \\  # or for Qwen3.8 agent-tuned:
+                \\  pi --provider dmlx --model {s}
+                \\
+            , .{ port, agentModelAlias });
+            if (apply) {
+                const path = if (std.c.getenv("PI_CODING_AGENT_DIR")) |dir_c|
+                    try std.fmt.allocPrint(allocator, "{s}/models.json", .{std.mem.span(dir_c)})
+                else
+                    try std.fmt.allocPrint(allocator, "{s}/.pi/agent/models.json", .{home});
+                defer allocator.free(path);
+                try applyPi(allocator, io, path, port);
+            } else {
+                std.debug.print("  (or run with --apply to merge providers.dmlx into ~/.pi/agent/models.json)\n", .{});
             }
         },
         .aider => {
@@ -385,4 +414,117 @@ fn applyCodex(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: 
     std.debug.print("  wrote: {s}\n", .{path});
     std.debug.print("  note: set 'model_provider = \"dmlx\"' and 'model = \"" ++ agentModelAlias ++
         "\"' (super-adapter, recommended for agent work; plain chat can use \"qwen3.8-27b-4bit\") to use it by default\n", .{});
+}
+
+/// Merge `providers.dmlx` into pi's `models.json` while preserving other user
+/// providers and backing up any pre-existing file before first modification.
+fn applyPi(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const json_alloc = arena.allocator();
+
+    var root: std.json.Value = undefined;
+    if (std.Io.Dir.cwd().readFileAlloc(io, path, json_alloc, .limited(1 << 20))) |text| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, json_alloc, text, .{});
+        root = parsed.value;
+        try backupIfMissing(allocator, io, path, text);
+    } else |err| switch (err) {
+        error.FileNotFound => {
+            if (std.fs.path.dirname(path)) |dir| try std.Io.Dir.cwd().createDirPath(io, dir);
+            root = .{ .object = std.json.ObjectMap.empty };
+        },
+        else => return err,
+    }
+    if (root != .object) return error.InvalidSettings;
+
+    var providers_gop = try root.object.getOrPut(json_alloc, "providers");
+    if (!providers_gop.found_existing or providers_gop.value_ptr.* != .object) {
+        providers_gop.value_ptr.* = .{ .object = std.json.ObjectMap.empty };
+    }
+
+    var models = std.json.Array.init(json_alloc);
+    try models.append(try makePiModel(
+        json_alloc,
+        "qwen4-35b-a3b-4bit",
+        "Qwen4-35B-A3B 4bit (local)",
+        131072,
+        16384,
+    ));
+    try models.append(try makePiModel(
+        json_alloc,
+        agentModelAlias,
+        "Qwen3.8-27B 4bit super-adapter (local)",
+        40960,
+        16384,
+    ));
+
+    var provider = std.json.ObjectMap.empty;
+    const base_url = try std.fmt.allocPrint(json_alloc, "http://127.0.0.1:{d}/v1", .{port});
+    try provider.put(json_alloc, "baseUrl", .{ .string = base_url });
+    try provider.put(json_alloc, "api", .{ .string = "openai-completions" });
+    try provider.put(json_alloc, "apiKey", .{ .string = "dummy" });
+    try provider.put(json_alloc, "models", .{ .array = models });
+
+    try providers_gop.value_ptr.object.put(json_alloc, "dmlx", .{ .object = provider });
+
+    const out = try std.json.Stringify.valueAlloc(allocator, root, .{ .whitespace = .indent_2 });
+    defer allocator.free(out);
+    try writeFileAll(allocator, io, path, out);
+    std.debug.print("  wrote: {s}\n", .{path});
+}
+
+fn makePiModel(
+    allocator: std.mem.Allocator,
+    id: []const u8,
+    display_name: []const u8,
+    context_window: i64,
+    max_tokens: i64,
+) !std.json.Value {
+    var obj = std.json.ObjectMap.empty;
+    try obj.put(allocator, "id", .{ .string = id });
+    try obj.put(allocator, "name", .{ .string = display_name });
+    try obj.put(allocator, "contextWindow", .{ .integer = context_window });
+    try obj.put(allocator, "maxTokens", .{ .integer = max_tokens });
+    return .{ .object = obj };
+}
+
+test "Harness.fromName parses pi" {
+    try std.testing.expectEqual(@as(?Harness, .pi), Harness.fromName("pi"));
+    try std.testing.expectEqualStrings("pi", Harness.pi.cli());
+}
+
+test "applyPi creates and merges models.json while preserving existing providers" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tmp_dir = "/tmp/dmlx-connect-pi-test";
+    try std.Io.Dir.cwd().deleteTree(io, tmp_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch |err| {
+        std.log.warn("test cleanup failed for {s}: {}", .{ tmp_dir, err });
+    };
+
+    const models_path = tmp_dir ++ "/models.json";
+    try applyPi(allocator, io, models_path, 8089);
+
+    const first = try std.Io.Dir.cwd().readFileAlloc(io, models_path, allocator, .limited(1 << 16));
+    defer allocator.free(first);
+    try std.testing.expect(std.mem.indexOf(u8, first, "http://127.0.0.1:8089/v1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "qwen4-35b-a3b-4bit") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, agentModelAlias) != null);
+
+    // Seed another provider and verify applyPi preserves it and writes a backup.
+    const existing =
+        \\{"providers":{"custom":{"baseUrl":"http://localhost:9999/v1","api":"openai-completions","apiKey":"k","models":[{"id":"m"}]}}}
+    ;
+    try writeFileAll(allocator, io, models_path, existing);
+    try applyPi(allocator, io, models_path, 8090);
+
+    const merged = try std.Io.Dir.cwd().readFileAlloc(io, models_path, allocator, .limited(1 << 16));
+    defer allocator.free(merged);
+    try std.testing.expect(std.mem.indexOf(u8, merged, "\"custom\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, merged, "http://127.0.0.1:8090/v1") != null);
+
+    const backup = try std.Io.Dir.cwd().readFileAlloc(io, models_path ++ ".bak-dmlx", allocator, .limited(1 << 16));
+    defer allocator.free(backup);
+    try std.testing.expect(std.mem.indexOf(u8, backup, "\"custom\"") != null);
 }
