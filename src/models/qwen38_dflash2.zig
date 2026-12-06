@@ -697,6 +697,12 @@ fn mtpLinearToQw(l: *const MtpLinear) ?quantize_mod.QuantizedWeight {
     };
 }
 
+pub const TopkOutPub = TopkOut;
+
+pub fn topkMetalPub(ctx: EagerContext, logits: Array, k: i32, vocab_split: i32, vocab_gap: i32) !?TopkOut {
+    return topkMetal(ctx, logits, k, vocab_split, vocab_gap);
+}
+
 fn topkMetal(ctx: EagerContext, logits: Array, k: i32, vocab_split: i32, vocab_gap: i32) !?TopkOut {
     if (k <= 0 or k > 32) return null;
     const c_dt = mlxDtypeTag(logits.dtype()) orelse return null;

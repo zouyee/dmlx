@@ -1791,6 +1791,19 @@ pub const Qwen38ServingModel = struct {
         self.initAneSplit();
     }
 
+    pub fn setNativeTapLayers(self: *Qwen38ServingModel, ids: [5]usize) void {
+        if (self.native_verify) |nv| {
+            const tap_i32 = [5]i32{
+                @intCast(ids[0]),
+                @intCast(ids[1]),
+                @intCast(ids[2]),
+                @intCast(ids[3]),
+                @intCast(ids[4]),
+            };
+            qwen38_native.qwen38_native_set_tap_layers(nv.eng, &tap_i32);
+        }
+    }
+
     fn initAneFfn(self: *Qwen38ServingModel) void {
         if (@import("builtin").is_test) return;
         // Opt-in only: streaming 192 CoreML .mlmodelc models through `aned` on top of
@@ -1909,8 +1922,27 @@ pub const Qwen38ServingModel = struct {
     }
 
     fn initAneSplit(self: *Qwen38ServingModel) void {
-        if (@import("builtin").is_test) return;
-        if (std.c.getenv("DMLX_ANE_SPLIT") == null) return;
+        const builtin = @import("builtin");
+        if (builtin.is_test) return;
+        if (comptime builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return;
+        if (std.c.getenv("DMLX_ANE") orelse std.c.getenv("DMLX_ANE_SPLIT")) |v| {
+            const s = std.mem.span(v);
+            if (std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "off") or
+                std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "no"))
+            {
+                std.log.info("qwen38: ANE two-step FFN prefill disabled by config ({s})", .{s});
+                return;
+            }
+        }
+        // Hardware memory guard: Qwen3.8-27B 4-bit (~15 GB) + ANE surfaces needs >= 32 GB host RAM.
+        var mem_bytes: u64 = 0;
+        var mem_len: usize = @sizeOf(u64);
+        if (std.c.sysctlbyname("hw.memsize", &mem_bytes, &mem_len, null, 0) == 0 and
+            mem_bytes < 32 * 1024 * 1024 * 1024)
+        {
+            std.log.info("qwen38: ANE split skipped: host RAM {d} GB < 32 GB minimum", .{mem_bytes / (1024 * 1024 * 1024)});
+            return;
+        }
         const cfg = self.cfg;
         if (self.layers.len != 64 or cfg.hidden_size != ane_split_mod.hidden or cfg.intermediate_size != ane_split_mod.intermediate) {
             std.log.warn("qwen38: ANE split needs hidden 5120 / intermediate 17408 / 64 layers; disabled", .{});
@@ -4606,6 +4638,11 @@ pub const Qwen38TreeVerifyOut = struct {
     /// Avoids copying 3.97 MB into an MLX Array on greedy rounds where logits are never read!
     native_logits_ptr: ?*anyopaque = null,
     native_vocab: i32 = 0,
+    /// Raw host pointers to native [1, L, H] hidden & [1, L, 5*H] tap (valid until next verify).
+    /// Avoids 492 KB CPU memcpy + 2 MLX allocations + eval() on every native verify round!
+    native_hidden_ptr: ?*anyopaque = null,
+    native_tap_ptr: ?*anyopaque = null,
+    native_hidden_dim: i32 = 0,
 
     pub fn ensureLogits(self: *Qwen38TreeVerifyOut) Array {
         if (self.native_logits_ptr) |ptr| {
@@ -4621,6 +4658,38 @@ pub const Qwen38TreeVerifyOut = struct {
             self.native_logits_ptr = null;
         }
         return self.logits;
+    }
+
+    pub fn ensureHidden(self: *Qwen38TreeVerifyOut) Array {
+        if (self.native_hidden_ptr) |ptr| {
+            const l_i32: i32 = @intCast(self.tree.tokens.len + 1);
+            const arr = Array.fromHandle(c.c.mlx_array_new_data(
+                ptr,
+                &[_]i32{ 1, l_i32, self.native_hidden_dim },
+                3,
+                c.c.MLX_BFLOAT16,
+            ));
+            self.hidden_pre_norm_all.deinit();
+            self.hidden_pre_norm_all = arr;
+            self.native_hidden_ptr = null;
+        }
+        return self.hidden_pre_norm_all;
+    }
+
+    pub fn ensureTap(self: *Qwen38TreeVerifyOut) ?Array {
+        if (self.tap_hidden == null) {
+            if (self.native_tap_ptr) |ptr| {
+                const l_i32: i32 = @intCast(self.tree.tokens.len + 1);
+                self.tap_hidden = Array.fromHandle(c.c.mlx_array_new_data(
+                    ptr,
+                    &[_]i32{ 1, l_i32, 5 * self.native_hidden_dim },
+                    3,
+                    c.c.MLX_BFLOAT16,
+                ));
+                self.native_tap_ptr = null;
+            }
+        }
+        return self.tap_hidden;
     }
 
     pub fn deinit(self: *Qwen38TreeVerifyOut, allocator: std.mem.Allocator) void {
@@ -4751,7 +4820,7 @@ pub fn forwardVerifyTree(self: *Qwen38ServingModel, tree: qwen38_dflash2.DraftTr
                     const l_i32: i32 = @intCast(L);
                     const v_i32: i32 = @intCast(cfg.vocab_size);
                     const h_i32: i32 = @intCast(cfg.hidden_size);
-                    // Defer copying 3.97 MB logits_bf16 into MLX unless sampled accept calls ensureLogits()!
+                    // Defer copying 3.97 MB logits + 82 KB hidden + 410 KB tap into MLX!
                     const dummy_zero: u16 = 0;
                     const logits_arr = Array.fromHandle(c.c.mlx_array_new_data(
                         &dummy_zero,
@@ -4761,22 +4830,12 @@ pub fn forwardVerifyTree(self: *Qwen38ServingModel, tree: qwen38_dflash2.DraftTr
                     ));
                     errdefer logits_arr.deinit();
                     const hidden_arr = Array.fromHandle(c.c.mlx_array_new_data(
-                        nout.hidden_bf16.?,
-                        &[_]i32{ 1, l_i32, h_i32 },
+                        &dummy_zero,
+                        &[_]i32{ 1, 1, 1 },
                         3,
                         c.c.MLX_BFLOAT16,
                     ));
                     errdefer hidden_arr.deinit();
-                    var tap_arr: ?Array = null;
-                    errdefer if (tap_arr) |ta| ta.deinit();
-                    if (tap != null) {
-                        tap_arr = Array.fromHandle(c.c.mlx_array_new_data(
-                            nout.tap_bf16.?,
-                            &[_]i32{ 1, l_i32, 5 * h_i32 },
-                            3,
-                            c.c.MLX_BFLOAT16,
-                        ));
-                    }
                     // Advance Attn cache lengths to match MLX forwardTree contract
                     for (attn_layer_buf[0..a_i], attn_old_buf[0..a_i]) |layer, old| {
                         self.caches[layer].attn.len_ = old + l_i32;
@@ -4790,7 +4849,7 @@ pub fn forwardVerifyTree(self: *Qwen38ServingModel, tree: qwen38_dflash2.DraftTr
                     return .{
                         .logits = logits_arr,
                         .hidden_pre_norm_all = hidden_arr,
-                        .tap_hidden = tap_arr,
+                        .tap_hidden = null,
                         .gdn = &.{},
                         .gdn_layers = &.{},
                         .attn_old_lens = attn_old_slice,
@@ -4800,6 +4859,9 @@ pub fn forwardVerifyTree(self: *Qwen38ServingModel, tree: qwen38_dflash2.DraftTr
                         .native_argmax = nout.argmax_ids,
                         .native_logits_ptr = nout.logits_bf16,
                         .native_vocab = v_i32,
+                        .native_hidden_ptr = nout.hidden_bf16,
+                        .native_tap_ptr = if (tap != null) nout.tap_bf16 else null,
+                        .native_hidden_dim = h_i32,
                     };
                 }
             } else {

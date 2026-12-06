@@ -528,6 +528,12 @@ void qwen38_native_sync(Qwen38NativeEngine *eng_ptr) {
     }
 }
 
+void qwen38_native_set_tap_layers(Qwen38NativeEngine *eng_ptr, const int32_t tap_layers[5]) {
+    if (!eng_ptr || !tap_layers) return;
+    Qwen38NativeEngineImpl *eng = (__bridge Qwen38NativeEngineImpl *)eng_ptr;
+    memcpy(eng->tap_layers, tap_layers, sizeof(eng->tap_layers));
+}
+
 void qwen38_native_destroy(Qwen38NativeEngine *eng_ptr) {
     if (!eng_ptr) return;
     qwen38_native_sync(eng_ptr);
@@ -696,8 +702,8 @@ int qwen38_native_verify_tree(
                 [enc setBuffer:tape->v_out offset:0 atIndex:12];
                 [enc setBuffer:tape->beta offset:0 atIndex:13];
                 [enc setBuffer:tape->g offset:0 atIndex:14];
-                [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)(L * 80), 1)
-                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)((L * 80) / 4), 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 BARRIER();
 
                 // Single-read Sethi-Ullman DFS delta-rule recurrence
@@ -714,8 +720,8 @@ int qwen38_native_verify_tree(
                 [enc setBuffer:eng->buf_dfs_save offset:0 atIndex:8];
                 [enc setBuffer:eng->buf_gdn_y offset:0 atIndex:9];
                 [enc setBytes:&n_steps length:sizeof(n_steps) atIndex:10];
-                [enc dispatchThreadgroups:MTLSizeMake(1, 128, 48)
-                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 32, 48)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 BARRIER();
 
                 // Fused GDN verify tail (RMSNorm + SiLU(z) gate) -> bf16
@@ -725,8 +731,8 @@ int qwen38_native_verify_tree(
                 [enc setBuffer:lb->gdn_norm_w.buf offset:lb->gdn_norm_w.offset atIndex:2];
                 [enc setBuffer:eng->buf_gdn_gated offset:0 atIndex:3];
                 [enc setBytes:&eng->rms_norm_eps length:sizeof(float) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)(L * 48), 1)
-                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)((L * 48) / 4), 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 BARRIER();
                 PROF_FLUSH(p_gdn_core);
 
@@ -833,7 +839,7 @@ int qwen38_native_verify_tree(
                 [enc setBuffer:eng->buf_attn_q_lin offset:0 atIndex:1];
                 [enc setBuffer:eng->buf_attn_gated offset:0 atIndex:2];
                 [enc setBytes:&L_u32 length:sizeof(L_u32) atIndex:3];
-                [enc dispatchThreads:MTLSizeMake(256, (NSUInteger)L, 24)
+                [enc dispatchThreads:MTLSizeMake(64, (NSUInteger)L, 24)
                     threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 BARRIER();
                 PROF_FLUSH(p_attn_core);
@@ -853,7 +859,7 @@ int qwen38_native_verify_tree(
             [enc setBuffer:eng->buf_normed offset:0 atIndex:3];
             [enc setBytes:norm_params length:sizeof(norm_params) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)L, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             BARRIER();
             PROF_FLUSH(p_norm);
 
@@ -888,7 +894,7 @@ int qwen38_native_verify_tree(
             [enc setBuffer:eng->buf_normed offset:0 atIndex:3];
             [enc setBytes:norm_params length:sizeof(norm_params) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)L, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             BARRIER();
             PROF_FLUSH(p_norm);
 
