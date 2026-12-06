@@ -512,8 +512,8 @@ DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
         e->buf_hp = [dev newBufferWithLength:7 * 256 * 4 options:opt];
         e->buf_cand_ids = [dev newBufferWithLength:7 * 64 * 4 options:opt];
         e->buf_unary = [dev newBufferWithLength:7 * 64 * 4 options:opt];
-        e->buf_topk_part_ids = [dev newBufferWithLength:7 * 16 * 64 * 4 options:opt];
-        e->buf_topk_part_vals = [dev newBufferWithLength:7 * 16 * 64 * 4 options:opt];
+        e->buf_topk_part_ids = [dev newBufferWithLength:7 * 32 * 64 * 4 options:opt];
+        e->buf_topk_part_vals = [dev newBufferWithLength:7 * 32 * 64 * 4 options:opt];
 
         e->buf_tap_gather = [dev newBufferWithLength:8 * 25600 * 2 options:opt];
         e->buf_ctx_proj = [dev newBufferWithLength:8 * 5120 * 2 options:opt];
@@ -544,6 +544,17 @@ DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
 
         return (DFlash2NativeEngine *)CFBridgingRetain(e);
     }
+}
+
+void dflash2_native_get_shared_ctx(DFlash2NativeEngine *eng, void **out_dev, void **out_queue) {
+    if (!eng) {
+        if (out_dev) *out_dev = NULL;
+        if (out_queue) *out_queue = NULL;
+        return;
+    }
+    DFlash2NativeEngineImpl *e = (__bridge DFlash2NativeEngineImpl *)eng;
+    if (out_dev) *out_dev = (__bridge void *)e->device;
+    if (out_queue) *out_queue = (__bridge void *)e->queue;
 }
 
 void dflash2_native_sync(DFlash2NativeEngine *eng) {
@@ -673,7 +684,7 @@ int dflash2_native_draft_front(
             const double _df2_now = df2_now_ms(); \
             (ACC) += _df2_now - prof_tp; prof_tp = _df2_now; \
             cb = [e->queue commandBuffer]; \
-            enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; \
+            enc = [cb computeCommandEncoder]; \
         } } while (0)
         const int32_t L = e->block_size; // 8
         const int32_t P = L - 1;         // 7
@@ -689,7 +700,7 @@ int dflash2_native_draft_front(
         }
 
         id<MTLCommandBuffer> cb = [e->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
         const uint32_t conv_params[5] = {
             (uint32_t)L, (uint32_t)e->H, (uint32_t)e->conv_ks, (uint32_t)e->conv_gs, (uint32_t)e->conv_g
@@ -707,10 +718,8 @@ int dflash2_native_draft_front(
 
             // --- Attention sublayer ---
             df2_enc_rmsnorm(enc, e->pso_rmsnorm, e->buf_h, wl->input_ln, e->buf_xn, (uint32_t)e->H, e->rms_eps, 0, (uint32_t)L);
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_xn, 0, &wl->attn_conv.kernel_proj, e->buf_dyn, 0, L, dyn_dim, dyn_dim, 0, 0, e->wk_H);
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             [enc setComputePipelineState:e->pso_conv_prepare];
             [enc setBuffer:e->buf_xn offset:0 atIndex:0];
@@ -720,15 +729,11 @@ int dflash2_native_draft_front(
             [enc setBytes:conv_params length:sizeof(conv_params) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(e->H / 256), (NSUInteger)L, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            // Q, K, V concurrent!
             df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_prep, 0, &wl->q_proj, e->buf_q, 0, L, q_dim, q_dim, 0, 0, e->wk_H);
             df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_prep, 0, &wl->k_proj, e->buf_pk, 0, L, kv_dim, kv_dim, 0, 0, e->wk_H);
             df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_prep, 0, &wl->v_proj, e->buf_pv, 0, L, kv_dim, kv_dim, 0, 0, e->wk_H);
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            // Q norm+RoPE & K norm+RoPE concurrent!
             {
                 uint32_t qp[4] = {(uint32_t)e->nh, (uint32_t)q_off, df2_f32_bits(e->rms_eps), df2_f32_bits(e->rope_theta)};
                 [enc setComputePipelineState:e->pso_qk_norm_rope];
@@ -745,9 +750,7 @@ int dflash2_native_draft_front(
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)e->nkv, (NSUInteger)L, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            // Zero-copy ring SDPA (all L=8 query rows per TG -> 8x less KV reads!)
             {
                 uint32_t sp[8] = {(uint32_t)L, (uint32_t)ctx_len, (uint32_t)capacity, n_splits, df2_f32_bits(sdpa_scale), (uint32_t)e->nh, (uint32_t)e->nkv, 0u};
                 [enc setComputePipelineState:e->pso_ring_sdpa_partial];
@@ -763,7 +766,6 @@ int dflash2_native_draft_front(
                 [enc setBytes:sp length:sizeof(sp) atIndex:9];
                 [enc dispatchThreadgroups:MTLSizeMake(n_splits, (NSUInteger)(e->nh / 4), 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
                 if (n_splits > 1u) {
                     uint32_t rp[2] = {n_splits, (uint32_t)e->nh};
@@ -775,19 +777,15 @@ int dflash2_native_draft_front(
                     [enc setBytes:rp length:sizeof(rp) atIndex:4];
                     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)e->nh, (NSUInteger)L, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 }
             }
 
-            // o_proj: [8, q_dim] -> [8, H]
             if (e->H == 5120) {
                 df2_enc_qmm_k4096(enc, e->pso_qmm_k4096, e->buf_attn_out, &wl->o_proj, e->buf_branch, L, e->H);
             } else {
                 df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_attn_out, 0, &wl->o_proj, e->buf_branch, 0, L, e->H, e->H, 0, 0, e->wk_H);
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            // conv_finish_add into buf_h
             [enc setComputePipelineState:e->pso_conv_finish_add];
             [enc setBuffer:e->buf_branch offset:0 atIndex:0];
             [enc setBuffer:e->buf_dyn offset:0 atIndex:1];
@@ -796,14 +794,11 @@ int dflash2_native_draft_front(
             [enc setBytes:conv_params length:sizeof(conv_params) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(e->H / 256), (NSUInteger)L, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             // --- MLP sublayer ---
             df2_enc_rmsnorm(enc, e->pso_rmsnorm, e->buf_h, wl->post_attn_ln, e->buf_xn, (uint32_t)e->H, e->rms_eps, 0, (uint32_t)L);
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_xn, 0, &wl->mlp_conv.kernel_proj, e->buf_dyn, 0, L, dyn_dim, dyn_dim, 0, 0, e->wk_H);
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             [enc setComputePipelineState:e->pso_conv_prepare];
             [enc setBuffer:e->buf_xn offset:0 atIndex:0];
@@ -813,9 +808,7 @@ int dflash2_native_draft_front(
             [enc setBytes:conv_params length:sizeof(conv_params) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(e->H / 256), (NSUInteger)L, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            // Fused SwiGLU: [8, H] -> [8, I]
             [enc setComputePipelineState:e->pso_swiglu_k5120];
             [enc setBuffer:e->buf_prep offset:0 atIndex:0];
             [enc setBuffer:wl->gate_proj.w.buf offset:wl->gate_proj.w.offset atIndex:1];
@@ -829,13 +822,9 @@ int dflash2_native_draft_front(
             [enc setBytes:sdims length:sizeof(sdims) atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(e->I / 16), 1, 1)
                 threadsPerThreadgroup:MTLSizeMake((NSUInteger)(e->swiglu_wk * 32), 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            // down_proj: [8, I] -> [8, H]
             df2_enc_qmm_bn32(enc, e->pso_qmm_k17408, e->buf_mlp_mid, 0, &wl->down_proj, e->buf_branch, 0, L, e->H, e->H, 0, 0, 16);
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            // conv_finish_add into buf_h
             [enc setComputePipelineState:e->pso_conv_finish_add];
             [enc setBuffer:e->buf_branch offset:0 atIndex:0];
             [enc setBuffer:e->buf_dyn offset:0 atIndex:1];
@@ -844,15 +833,11 @@ int dflash2_native_draft_front(
             [enc setBytes:conv_params length:sizeof(conv_params) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(e->H / 256), (NSUInteger)L, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
         PROF_FLUSH(p_layers);
 
-        // Final RMSNorm on rows 1..7 -> buf_xn [7, H]
         df2_enc_rmsnorm(enc, e->pso_rmsnorm, e->buf_h, e->final_norm, e->buf_xn, (uint32_t)e->H, e->rms_eps, 1, (uint32_t)P);
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        // Concurrent: lm_head (subset or full) + selector_hidden_projection!
         int32_t v_cur = e->vocab;
         int32_t v_split = 0;
         int32_t v_gap = 0;
@@ -866,12 +851,9 @@ int dflash2_native_draft_front(
         } else {
             df2_enc_qmm_bn32(enc, e->pso_qmm_lm_head, e->buf_xn, 0, &e->lm_head, e->buf_logits, 0, P, e->vocab, e->vocab, 0, 0, e->wk_H);
         }
-        // selector_hidden_projection: [7, H] -> [7, 256] f32
         df2_enc_qmm_bn32(enc, e->pso_qmm_k5120_f32, e->buf_xn, 0, &e->selector_hp, e->buf_hp, 0, P, e->sel_rank, e->sel_rank, 0, 0, 8);
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         PROF_FLUSH(p_lm_selector);
 
-        // Two-stage 16-shard Top-K + optional unary softcap on buf_logits [7, v_cur]
         {
             uint32_t tp[6] = {
                 (uint32_t)v_cur, (uint32_t)e->sel_topk,
@@ -883,9 +865,8 @@ int dflash2_native_draft_front(
             [enc setBuffer:e->buf_topk_part_ids offset:0 atIndex:1];
             [enc setBuffer:e->buf_topk_part_vals offset:0 atIndex:2];
             [enc setBytes:tp length:sizeof(tp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(16, (NSUInteger)P, 1)
+            [enc dispatchThreadgroups:MTLSizeMake(32, (NSUInteger)P, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             [enc setComputePipelineState:e->pso_topk_merge];
             [enc setBuffer:e->buf_topk_part_ids offset:0 atIndex:0];
@@ -1167,7 +1148,7 @@ int dflash2_native_dspine_draft_front(
             [enc setBuffer:e->buf_topk_part_ids offset:0 atIndex:1];
             [enc setBuffer:e->buf_topk_part_vals offset:0 atIndex:2];
             [enc setBytes:tp length:sizeof(tp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(16, (NSUInteger)P, 1)
+            [enc dispatchThreadgroups:MTLSizeMake(32, (NSUInteger)P, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 

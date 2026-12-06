@@ -107,72 +107,71 @@ const hc_rmsnorm_src =
     \\    const uint tid = thread_position_in_threadgroup.x;
     \\    const uint grp = threadgroup_position_in_grid.y;
     \\    const uint s = threadgroup_position_in_grid.z;
-    \\    const uint base = (s * 4 + grp) * 2048;
-    \\    const uint wbase = grp * 2048;
-    \\    float sum_sq = 0.0f;
-    \\    float vals[8];
-    \\    for (uint i = 0; i < 8; ++i) {
-    \\        uint idx = tid + i * 256;
-    \\        float v = float(h[base + idx]);
-    \\        vals[i] = v;
-    \\        sum_sq += v * v;
-    \\    }
+    \\    const uint base4 = (s * 4u + grp) * 512u;
+    \\    const uint wbase4 = grp * 512u;
+    \\    const device bfloat4* h4 = (const device bfloat4*)h;
+    \\    const device bfloat4* w4 = (const device bfloat4*)w;
+    \\    device bfloat4* out4 = (device bfloat4*)out;
+    \\    float4 v0 = float4(h4[base4 + tid]);
+    \\    float4 v1 = float4(h4[base4 + tid + 256u]);
+    \\    float sum_sq = dot(v0, v0) + dot(v1, v1);
     \\    sum_sq = metal::simd_sum(sum_sq);
     \\    threadgroup float shared[8];
-    \\    if ((tid & 31) == 0) shared[tid >> 5] = sum_sq;
+    \\    if ((tid & 31u) == 0u) shared[tid >> 5u] = sum_sq;
     \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\    if (tid < 32) {
-    \\        float v = (tid < 8) ? shared[tid] : 0.0f;
+    \\    if (tid < 32u) {
+    \\        float v = (tid < 8u) ? shared[tid] : 0.0f;
     \\        v = metal::simd_sum(v);
-    \\        if (tid == 0) shared[0] = metal::rsqrt(v / 2048.0f + 1e-6f);
+    \\        if (tid == 0u) shared[0] = metal::rsqrt(v / 2048.0f + 1e-6f);
     \\    }
     \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\    float inv_rms = shared[0];
-    \\    for (uint i = 0; i < 8; ++i) {
-    \\        uint idx = tid + i * 256;
-    \\        bfloat16_t n = bfloat16_t(vals[i] * inv_rms);
-    \\        out[base + idx] = bfloat16_t(float(n) * float(w[wbase + idx]));
-    \\    }
+    \\    out4[base4 + tid] = bfloat4(float4(bfloat4(v0 * inv_rms)) * float4(w4[wbase4 + tid]));
+    \\    out4[base4 + tid + 256u] = bfloat4(float4(bfloat4(v1 * inv_rms)) * float4(w4[wbase4 + tid + 256u]));
     \\
 ;
 
 const hc_down_act_src =
-    \\    const uint col = thread_position_in_grid.x;
+    \\    const uint col4 = thread_position_in_grid.x;
     \\    const uint s = thread_position_in_grid.y;
-    \\    if (col < 260) {
-    \\        float x = float(down_all[s * 288 + col]);
-    \\        float xs = float(bfloat16_t(x * 0.25f));
-    \\        if (col < 256) {
-    \\            act_low[s * 256 + col] = bfloat16_t(xs / (1.0f + metal::exp(-xs)));
-    \\        } else {
-    \\            float sig = float(bfloat16_t(1.0f / (1.0f + metal::exp(-xs))));
-    \\            inj[s * 4 + (col - 256)] = bfloat16_t(sig * 2.0f);
-    \\        }
+    \\    const device bfloat4* da4 = (const device bfloat4*)down_all + (size_t)s * 72u;
+    \\    float4 xs = float4(bfloat4(float4(da4[col4]) * 0.25f));
+    \\    ((device bfloat4*)act_low)[(size_t)s * 64u + col4] = bfloat4(xs / (1.0f + metal::exp(-xs)));
+    \\    if (col4 == 0u) {
+    \\        float4 xi = float4(bfloat4(float4(da4[64u]) * 0.25f));
+    \\        float4 sig = float4(bfloat4(1.0f / (1.0f + metal::exp(-xi))));
+    \\        ((device bfloat4*)inj)[s] = bfloat4(sig * 2.0f);
     \\    }
     \\
 ;
 
 const hc_gate_mix_src =
-    \\    const uint d = thread_position_in_grid.x;
+    \\    const uint d4 = thread_position_in_grid.x;
     \\    const uint s = thread_position_in_grid.y;
-    \\    float acc = 0.0f;
-    \\    for (uint c = 0; c < 4; ++c) {
-    \\        uint idx = (s * 4 + c) * 2048 + d;
-    \\        bfloat16_t g = bfloat16_t(1.0f / (1.0f + metal::exp(-float(up_out[idx]))));
-    \\        acc += float(bfloat16_t(float(g) * float(normed[idx])));
+    \\    const device bfloat4* up4 = (const device bfloat4*)up_out;
+    \\    const device bfloat4* nm4 = (const device bfloat4*)normed;
+    \\    float4 acc = float4(0.0f);
+    \\    #pragma unroll
+    \\    for (uint c = 0u; c < 4u; ++c) {
+    \\        uint idx4 = (s * 4u + c) * 512u + d4;
+    \\        bfloat4 g = bfloat4(1.0f / (1.0f + metal::exp(-float4(up4[idx4]))));
+    \\        acc += float4(bfloat4(float4(g) * float4(nm4[idx4])));
     \\    }
-    \\    mixed[s * 2048 + d] = bfloat16_t(acc * 0.25f);
+    \\    ((device bfloat4*)mixed)[s * 512u + d4] = bfloat4(acc * 0.25f);
     \\
 ;
 
 const hc_combine_src =
-    \\    const uint d = thread_position_in_grid.x;
+    \\    const uint d4 = thread_position_in_grid.x;
     \\    const uint s = thread_position_in_grid.y;
-    \\    float br = float(branch[s * 2048 + d]);
-    \\    for (uint c = 0; c < 4; ++c) {
-    \\        uint idx = (s * 4 + c) * 2048 + d;
-    \\        bfloat16_t sc = bfloat16_t(br * float(inj[s * 4 + c]));
-    \\        h_out[idx] = bfloat16_t(float(h[idx]) + float(sc));
+    \\    const device bfloat4* h4 = (const device bfloat4*)h;
+    \\    device bfloat4* ho4 = (device bfloat4*)h_out;
+    \\    float4 br = float4(((const device bfloat4*)branch)[s * 512u + d4]);
+    \\    #pragma unroll
+    \\    for (uint c = 0u; c < 4u; ++c) {
+    \\        uint idx4 = (s * 4u + c) * 512u + d4;
+    \\        bfloat4 sc = bfloat4(br * float(inj[s * 4u + c]));
+    \\        ho4[idx4] = bfloat4(float4(h4[idx4]) + float4(sc));
     \\    }
     \\
 ;
@@ -181,35 +180,114 @@ const hc_combine_rmsnorm_src =
     \\    const uint tid = thread_position_in_threadgroup.x;
     \\    const uint grp = threadgroup_position_in_grid.y;
     \\    const uint s = threadgroup_position_in_grid.z;
-    \\    const uint base = (s * 4 + grp) * 2048;
-    \\    const uint wbase = grp * 2048;
-    \\    const float inj_c = float(inj[s * 4 + grp]);
-    \\    float sum_sq = 0.0f;
-    \\    float vals[8];
-    \\    for (uint i = 0; i < 8; ++i) {
-    \\        uint idx = tid + i * 256;
-    \\        bfloat16_t sc = bfloat16_t(float(branch[s * 2048 + idx]) * inj_c);
-    \\        bfloat16_t ho = bfloat16_t(float(h[base + idx]) + float(sc));
-    \\        h_out[base + idx] = ho;
-    \\        float v = float(ho);
-    \\        vals[i] = v;
-    \\        sum_sq += v * v;
-    \\    }
+    \\    const uint base4 = (s * 4u + grp) * 512u;
+    \\    const uint wbase4 = grp * 512u;
+    \\    const float inj_c = float(inj[s * 4u + grp]);
+    \\    const device bfloat4* h4 = (const device bfloat4*)h;
+    \\    const device bfloat4* br4 = (const device bfloat4*)branch;
+    \\    const device bfloat4* w4 = (const device bfloat4*)w;
+    \\    device bfloat4* ho4 = (device bfloat4*)h_out;
+    \\    device bfloat4* no4 = (device bfloat4*)normed_out;
+    \\    bfloat4 sc0 = bfloat4(float4(br4[s * 512u + tid]) * inj_c);
+    \\    bfloat4 ho0 = bfloat4(float4(h4[base4 + tid]) + float4(sc0));
+    \\    ho4[base4 + tid] = ho0;
+    \\    float4 v0 = float4(ho0);
+    \\    bfloat4 sc1 = bfloat4(float4(br4[s * 512u + tid + 256u]) * inj_c);
+    \\    bfloat4 ho1 = bfloat4(float4(h4[base4 + tid + 256u]) + float4(sc1));
+    \\    ho4[base4 + tid + 256u] = ho1;
+    \\    float4 v1 = float4(ho1);
+    \\    float sum_sq = dot(v0, v0) + dot(v1, v1);
     \\    sum_sq = metal::simd_sum(sum_sq);
     \\    threadgroup float shared[8];
-    \\    if ((tid & 31) == 0) shared[tid >> 5] = sum_sq;
+    \\    if ((tid & 31u) == 0u) shared[tid >> 5u] = sum_sq;
     \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\    if (tid < 32) {
-    \\        float v = (tid < 8) ? shared[tid] : 0.0f;
+    \\    if (tid < 32u) {
+    \\        float v = (tid < 8u) ? shared[tid] : 0.0f;
     \\        v = metal::simd_sum(v);
-    \\        if (tid == 0) shared[0] = metal::rsqrt(v / 2048.0f + 1e-6f);
+    \\        if (tid == 0u) shared[0] = metal::rsqrt(v / 2048.0f + 1e-6f);
     \\    }
     \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\    float inv_rms = shared[0];
-    \\    for (uint i = 0; i < 8; ++i) {
-    \\        uint idx = tid + i * 256;
-    \\        bfloat16_t n = bfloat16_t(vals[i] * inv_rms);
-    \\        normed_out[base + idx] = bfloat16_t(float(n) * float(w[wbase + idx]));
+    \\    no4[base4 + tid] = bfloat4(float4(bfloat4(v0 * inv_rms)) * float4(w4[wbase4 + tid]));
+    \\    no4[base4 + tid + 256u] = bfloat4(float4(bfloat4(v1 * inv_rms)) * float4(w4[wbase4 + tid + 256u]));
+    \\
+;
+
+const hc_down_act_sg8_src =
+    \\    const uint tid = thread_position_in_threadgroup.x;
+    \\    const uint sg = tid >> 5u;
+    \\    const uint lane = tid & 31u;
+    \\    const uint S = (uint)x_shape[1];
+    \\    const uint qid = lane >> 2u;
+    \\    const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
+    \\    const uint fn_ = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
+    \\    const bool r0 = fn_ < S;
+    \\    const bool r1 = (fn_ + 1u) < S;
+    \\    const uint kx = (fm >> 1u) * 8u + (fm & 1u) * 4u;
+    \\    const device bfloat* xb = (const device bfloat*)x;
+    \\    const device bfloat* x0 = xb + (size_t)min(fn_, S - 1u) * 8192u + kx;
+    \\    const device bfloat* x1 = xb + (size_t)min(fn_ + 1u, S - 1u) * 8192u + kx;
+    \\
+    \\    const long col = (long)threadgroup_position_in_grid.x * 8 + (long)fm;
+    \\    const int g_begin = int(sg) * 16;
+    \\    float2 out_v = float2(0.0f);
+    \\
+    \\    for (int g = g_begin; g < g_begin + 16; ++g) {
+    \\        metal::simdgroup_matrix<float, 8, 8> acc = metal::simdgroup_matrix<float, 8, 8>(0.0f);
+    \\        float2 xsum = float2(0.0f);
+    \\        const device uchar* wb = (const device uchar*)w + col * 4096 + (long)g * 32;
+    \\        for (int qd = 0; qd < 2; ++qd) {
+    \\            const int kq = g * 64 + qd * 32;
+    \\            const bfloat4 va = *((const device bfloat4*)(x0 + kq));
+    \\            const bfloat4 vb = *((const device bfloat4*)(x1 + kq));
+    \\            xsum += float2(float(va[0]) + float(va[1]) + float(va[2]) + float(va[3]),
+    \\                           float(vb[0]) + float(vb[1]) + float(vb[2]) + float(vb[3]));
+    \\            const uint wd = ((const device uint*)(wb + qd * 16))[fn_ >> 1u];
+    \\            #pragma unroll
+    \\            for (int j = 0; j < 4; ++j) {
+    \\                const uint pr = ((wd >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
+    \\                metal::simdgroup_matrix<bfloat, 8, 8> ma, mb;
+    \\                ma.thread_elements()[0] = as_type<bfloat>(ushort(pr));
+    \\                ma.thread_elements()[1] = as_type<bfloat>(ushort(pr >> 16));
+    \\                mb.thread_elements()[0] = va[j];
+    \\                mb.thread_elements()[1] = vb[j];
+    \\                metal::simdgroup_multiply_accumulate(acc, ma, mb, acc);
+    \\            }
+    \\        }
+    \\        xsum += float2(metal::simd_shuffle_xor(xsum.x, 2), metal::simd_shuffle_xor(xsum.y, 2));
+    \\        xsum += float2(metal::simd_shuffle_xor(xsum.x, 4), metal::simd_shuffle_xor(xsum.y, 4));
+    \\        xsum += float2(metal::simd_shuffle_xor(xsum.x, 16), metal::simd_shuffle_xor(xsum.y, 16));
+    \\        const float s = float(sc[col * 128 + g]);
+    \\        const float b = float(bs[col * 128 + g]);
+    \\        out_v += s * float2(acc.thread_elements()[0], acc.thread_elements()[1]) + (b - 128.0f * s) * xsum;
+    \\    }
+    \\    threadgroup float2 part[8 * 32];
+    \\    part[sg * 32u + lane] = out_v;
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    if (sg == 0u && col < 260) {
+    \\        float2 t = float2(0.0f);
+    \\        #pragma unroll
+    \\        for (uint i = 0u; i < 8u; ++i) t += part[i * 32u + lane];
+    \\        if (r0) {
+    \\            float xv = float(bfloat16_t(t.x));
+    \\            float xs = float(bfloat16_t(xv * 0.25f));
+    \\            if (col < 256) {
+    \\                act_low[fn_ * 256u + (uint)col] = bfloat16_t(xs / (1.0f + metal::exp(-xs)));
+    \\            } else {
+    \\                float sig = float(bfloat16_t(1.0f / (1.0f + metal::exp(-xs))));
+    \\                inj[fn_ * 4u + (uint)(col - 256)] = bfloat16_t(sig * 2.0f);
+    \\            }
+    \\        }
+    \\        if (r1) {
+    \\            float xv = float(bfloat16_t(t.y));
+    \\            float xs = float(bfloat16_t(xv * 0.25f));
+    \\            if (col < 256) {
+    \\                act_low[(fn_ + 1u) * 256u + (uint)col] = bfloat16_t(xs / (1.0f + metal::exp(-xs)));
+    \\            } else {
+    \\                float sig = float(bfloat16_t(1.0f / (1.0f + metal::exp(-xs))));
+    \\                inj[(fn_ + 1u) * 4u + (uint)(col - 256)] = bfloat16_t(sig * 2.0f);
+    \\            }
+    \\        }
     \\    }
     \\
 ;
@@ -220,6 +298,7 @@ const HcKernels = struct {
     gate_mix: c.c.mlx_fast_metal_kernel,
     combine: c.c.mlx_fast_metal_kernel,
     combine_rmsnorm: c.c.mlx_fast_metal_kernel,
+    down_act_sg8: c.c.mlx_fast_metal_kernel,
 };
 
 var hc_kernels: ?HcKernels = null;
@@ -258,7 +337,11 @@ fn getHcKernels() ?HcKernels {
         hc_kernels_broken = true;
         return null;
     };
-    hc_kernels = .{ .rmsnorm = k1, .down_act = k2, .gate_mix = k3, .combine = k4, .combine_rmsnorm = k5 };
+    const k6 = buildKernel("qwen4_hc_down_act_sg8", &.{ "x", "w", "sc", "bs" }, &.{ "act_low", "inj" }, hc_down_act_sg8_src) catch {
+        hc_kernels_broken = true;
+        return null;
+    };
+    hc_kernels = .{ .rmsnorm = k1, .down_act = k2, .gate_mix = k3, .combine = k4, .combine_rmsnorm = k5, .down_act_sg8 = k6 };
     return hc_kernels.?;
 }
 
@@ -370,37 +453,7 @@ pub const HyperConnection = struct {
             if (getHcKernels()) |ks| {
                 var normed = try applyMetal1(ctx, ks.rmsnorm, &.{ h, self.hc_norm }, &.{ 1, s, 8192 }, 256, 4, s, 256, 1, 1);
                 defer normed.deinit();
-
-                var down_all = try self.down.apply(ctx, normed);
-                defer down_all.deinit();
-
-                if (self.has_inject) {
-                    const pair = try applyMetal2(ctx, ks.down_act, &.{down_all}, &.{ 1, s, 256 }, &.{ 1, s, 4 }, 288, s, 1, 288, 1, 1);
-                    var act_low = pair[0];
-                    defer act_low.deinit();
-                    var inj = pair[1];
-                    errdefer inj.deinit();
-
-                    var up_out = try self.up.apply(ctx, act_low);
-                    defer up_out.deinit();
-
-                    const mixed = try applyMetal1(ctx, ks.gate_mix, &.{ up_out, normed }, &.{ 1, s, 2048 }, 2048, s, 1, 256, 1, 1);
-                    return .{ .mixed = mixed, .inject = inj };
-                } else {
-                    const inv_hc_val: f32 = 0.25;
-                    var inv_hc = try ops.scalarF32(ctx, inv_hc_val);
-                    defer inv_hc.deinit();
-                    var inv_hc_t = try ops.astype(ctx, inv_hc, down_all.dtype());
-                    defer inv_hc_t.deinit();
-                    var scaled_low = try ops.multiply(ctx, down_all, inv_hc_t);
-                    defer scaled_low.deinit();
-                    var act_low = try activations.silu(ctx, scaled_low);
-                    defer act_low.deinit();
-                    var up_out = try self.up.apply(ctx, act_low);
-                    defer up_out.deinit();
-                    const mixed = try applyMetal1(ctx, ks.gate_mix, &.{ up_out, normed }, &.{ 1, s, 2048 }, 2048, s, 1, 256, 1, 1);
-                    return .{ .mixed = mixed, .inject = null };
-                }
+                return self.forwardFromNormed(ctx, normed);
             }
         }
 
@@ -481,11 +534,42 @@ pub const HyperConnection = struct {
     pub fn forwardFromNormed(self: *const HyperConnection, ctx: EagerContext, normed: Array) !MixOutput {
         const s = normed.shape()[1];
         const ks = getHcKernels() orelse return error.MetalKernelUnavailable;
-        var down_all = try self.down.apply(ctx, normed);
-        defer down_all.deinit();
 
         if (self.has_inject) {
-            const pair = try applyMetal2(ctx, ks.down_act, &.{down_all}, &.{ 1, s, 256 }, &.{ 1, s, 4 }, 288, s, 1, 288, 1, 1);
+            if (s >= 2 and s <= 8 and
+                self.down.bits == 4 and self.down.group_size == 64 and
+                self.down.scales != null and self.down.biases != null and
+                self.down.weight.shape()[0] >= 264)
+            {
+                const pair = try applyMetal2(
+                    ctx,
+                    ks.down_act_sg8,
+                    &.{ normed, self.down.weight, self.down.scales.?, self.down.biases.? },
+                    &.{ 1, s, 256 },
+                    &.{ 1, s, 4 },
+                    33 * 256,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                );
+                var act_low = pair[0];
+                defer act_low.deinit();
+                var inj = pair[1];
+                errdefer inj.deinit();
+
+                var up_out = try self.up.apply(ctx, act_low);
+                defer up_out.deinit();
+
+                const mixed = try applyMetal1(ctx, ks.gate_mix, &.{ up_out, normed }, &.{ 1, s, 2048 }, 512, s, 1, 256, 1, 1);
+                return .{ .mixed = mixed, .inject = inj };
+            }
+
+            var down_all = try self.down.apply(ctx, normed);
+            defer down_all.deinit();
+
+            const pair = try applyMetal2(ctx, ks.down_act, &.{down_all}, &.{ 1, s, 256 }, &.{ 1, s, 4 }, 64, s, 1, 64, 1, 1);
             var act_low = pair[0];
             defer act_low.deinit();
             var inj = pair[1];
@@ -494,9 +578,11 @@ pub const HyperConnection = struct {
             var up_out = try self.up.apply(ctx, act_low);
             defer up_out.deinit();
 
-            const mixed = try applyMetal1(ctx, ks.gate_mix, &.{ up_out, normed }, &.{ 1, s, 2048 }, 2048, s, 1, 256, 1, 1);
+            const mixed = try applyMetal1(ctx, ks.gate_mix, &.{ up_out, normed }, &.{ 1, s, 2048 }, 512, s, 1, 256, 1, 1);
             return .{ .mixed = mixed, .inject = inj };
         } else {
+            var down_all = try self.down.apply(ctx, normed);
+            defer down_all.deinit();
             var inv_hc = try ops.scalarF32(ctx, 0.25);
             defer inv_hc.deinit();
             var inv_hc_t = try ops.astype(ctx, inv_hc, down_all.dtype());
@@ -507,7 +593,7 @@ pub const HyperConnection = struct {
             defer act_low.deinit();
             var up_out = try self.up.apply(ctx, act_low);
             defer up_out.deinit();
-            const mixed = try applyMetal1(ctx, ks.gate_mix, &.{ up_out, normed }, &.{ 1, s, 2048 }, 2048, s, 1, 256, 1, 1);
+            const mixed = try applyMetal1(ctx, ks.gate_mix, &.{ up_out, normed }, &.{ 1, s, 2048 }, 512, s, 1, 256, 1, 1);
             return .{ .mixed = mixed, .inject = null };
         }
     }
@@ -533,7 +619,7 @@ pub const HyperConnection = struct {
 
         if (b == 1 and self.hc_count == 4 and self.hidden_size == 2048 and h.dtype() == .bfloat16) {
             if (getHcKernels()) |ks| {
-                return applyMetal1(ctx, ks.combine, &.{ h, branch, inject }, &.{ 1, s, 8192 }, 2048, s, 1, 256, 1, 1);
+                return applyMetal1(ctx, ks.combine, &.{ h, branch, inject }, &.{ 1, s, 8192 }, 512, s, 1, 256, 1, 1);
             }
         }
 

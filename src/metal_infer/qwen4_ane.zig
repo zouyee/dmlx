@@ -10,13 +10,22 @@ pub const out_dim: usize = 12352;
 pub const sh_gu: usize = 1056;
 pub const sh_inter: usize = 512;
 pub const min_rows: usize = 512;
-pub const row_step: usize = 128;
-pub const functions: usize = 5;
-pub const max_rows: usize = min_rows + (functions - 1) * row_step; // 1024
+pub const row_step: usize = 640;
+pub const functions: usize = 4;
+pub const max_rows: usize = min_rows + (functions - 1) * row_step; // 2432
 
 pub extern "c" fn qwen4_ane_create(
     projs: [*]const verify.Qwen38Q4View,
     n_layers: c_int,
+    mil: [*]const u8,
+    mil_len: usize,
+) ?*Qwen4Ane;
+pub extern "c" fn qwen4_ane_create_dims(
+    projs: [*]const verify.Qwen38Q4View,
+    n_layers: c_int,
+    in_dim: u32,
+    out_dim: u32,
+    proc_prefix: [*:0]const u8,
     mil: [*]const u8,
     mil_len: usize,
 ) ?*Qwen4Ane;

@@ -33,6 +33,7 @@ const verify_qmm = @import("verify_qmm.zig");
 const qwen4_ane_mod = @import("../metal_infer/qwen4_ane.zig");
 const ane_split_mod = @import("../metal_infer/ane_split.zig");
 const q38_nv = @import("../metal_infer/qwen38_verify.zig");
+const qwen4_nv = @import("../metal_infer/qwen4_verify.zig");
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -329,16 +330,22 @@ pub const Qwen4LinearAttn = struct {
         };
     }
 
-    pub fn forward(self: *const Qwen4LinearAttn, allocator: std.mem.Allocator, ctx: EagerContext, x: Array, state: *GdnState, vcache: ?*LayerVerifyCache) !Array {
+    pub fn forward(self: *const Qwen4LinearAttn, allocator: std.mem.Allocator, ctx: EagerContext, x: Array, state: *GdnState, vcache: ?*LayerVerifyCache, tree: ?*const TreeVerifySpec) !Array {
         const sh = x.shape();
         const s: i32 = sh[1];
 
         var in_all = try self.in_proj_all.apply(ctx, x);
         defer in_all.deinit();
-        return self.forwardWithInAll(allocator, ctx, in_all, s, state, vcache);
+        return self.forwardWithInAll(allocator, ctx, in_all, s, state, vcache, tree);
     }
 
-    pub fn forwardWithInAll(self: *const Qwen4LinearAttn, allocator: std.mem.Allocator, ctx: EagerContext, in_all: Array, s: i32, state: *GdnState, vcache: ?*LayerVerifyCache) !Array {
+    pub fn forwardWithInAll(self: *const Qwen4LinearAttn, allocator: std.mem.Allocator, ctx: EagerContext, in_all: Array, s: i32, state: *GdnState, vcache: ?*LayerVerifyCache, tree: ?*const TreeVerifySpec) !Array {
+        var flat = try self.forwardBodyWithInAll(allocator, ctx, in_all, s, state, vcache, tree);
+        defer flat.deinit();
+        return self.out_proj.apply(ctx, flat);
+    }
+
+    pub fn forwardBodyWithInAll(self: *const Qwen4LinearAttn, allocator: std.mem.Allocator, ctx: EagerContext, in_all: Array, s: i32, state: *GdnState, vcache: ?*LayerVerifyCache, tree: ?*const TreeVerifySpec) !Array {
         const dt = in_all.dtype();
 
         // Fast fused Metal GDN path (1 QMM + 5 fused kernels!)
@@ -356,15 +363,48 @@ pub const Qwen4LinearAttn = struct {
                     break :blk prev_conv_owned.?;
                 };
 
-                // 1. Fused conv1d + silu + new_conv_state (reads in_all[0..8192])
-                var qkv_silu: Array = undefined;
-                var new_conv: Array = undefined;
-                {
+                // 1. Fused conv1d + silu (+ new_conv_state in chain mode)
+                var q_norm: Array = undefined;
+                var k_norm: Array = undefined;
+                var v_f32: Array = undefined;
+                const use_prefill_bf16 = (tree == null and s >= 16 and vcache == null);
+                if (tree) |tr| {
+                    // Fused tree conv1d + SiLU + Q/K RMSNorm + V split (saves 30 launches + qkv_silu buffer)
                     const cfg = c.c.mlx_fast_metal_kernel_config_new();
                     defer c.c.mlx_fast_metal_kernel_config_free(cfg);
-                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 8192, s, 1));
-                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 8192 }, 3, c.c.MLX_BFLOAT16));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 128, 32, s));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 16, 128 }, 4, c.c.MLX_FLOAT32));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 16, 128 }, 4, c.c.MLX_FLOAT32));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 32, 128 }, 4, c.c.MLX_FLOAT32));
+                    const in_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(in_v);
+                    for ([_]Array{ prev_conv, in_all, self.conv_w_f32, tr.conv_anc }) |inp|
+                        try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
+                    var out_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(out_v);
+                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, ft.conv_silu_tree, in_v, cfg, ctx.stream.inner));
+                    var h0 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                    errdefer _ = c.c.mlx_array_free(h0);
+                    var h1 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h1, out_v, 1));
+                    errdefer _ = c.c.mlx_array_free(h1);
+                    var h2 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h2, out_v, 2));
+                    q_norm = Array.fromHandle(h0);
+                    k_norm = Array.fromHandle(h1);
+                    v_f32 = Array.fromHandle(h2);
+                } else if (use_prefill_bf16) {
+                    // Fused prefill conv1d + SiLU + Q/K RMSNorm + V split + new_conv in bfloat16:
+                    // 1-simdgroup (32 threads) bfloat4 vectorized, zero shared mem, zero barriers!
+                    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 32, 32, s));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 16, 128 }, 4, c.c.MLX_BFLOAT16));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 16, 128 }, 4, c.c.MLX_BFLOAT16));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 32, 128 }, 4, c.c.MLX_BFLOAT16));
                     try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, 3, 8192 }, 3, c.c.MLX_BFLOAT16));
                     const in_v = c.c.mlx_vector_array_new();
                     defer _ = c.c.mlx_vector_array_free(in_v);
@@ -372,24 +412,53 @@ pub const Qwen4LinearAttn = struct {
                         try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
                     var out_v = c.c.mlx_vector_array_new();
                     defer _ = c.c.mlx_vector_array_free(out_v);
-                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, ft.conv_silu, in_v, cfg, ctx.stream.inner));
+                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, ft.conv_norm_bf16, in_v, cfg, ctx.stream.inner));
                     var h0 = c.c.mlx_array_new();
                     try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
                     errdefer _ = c.c.mlx_array_free(h0);
                     var h1 = c.c.mlx_array_new();
                     try c.check(c.c.mlx_vector_array_get(&h1, out_v, 1));
-                    qkv_silu = Array.fromHandle(h0);
-                    new_conv = Array.fromHandle(h1);
-                }
-                defer qkv_silu.deinit();
-                if (state.conv_state) |*old| old.deinit();
-                state.conv_state = new_conv;
+                    errdefer _ = c.c.mlx_array_free(h1);
+                    var h2 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h2, out_v, 2));
+                    errdefer _ = c.c.mlx_array_free(h2);
+                    var h3 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h3, out_v, 3));
+                    q_norm = Array.fromHandle(h0);
+                    k_norm = Array.fromHandle(h1);
+                    v_f32 = Array.fromHandle(h2);
+                    if (state.conv_state) |*old| old.deinit();
+                    state.conv_state = Array.fromHandle(h3);
+                } else {
+                    var qkv_silu: Array = undefined;
+                    var new_conv: Array = undefined;
+                    {
+                        const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                        defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                        try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 8192, s, 1));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 8192 }, 3, c.c.MLX_BFLOAT16));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, 3, 8192 }, 3, c.c.MLX_BFLOAT16));
+                        const in_v = c.c.mlx_vector_array_new();
+                        defer _ = c.c.mlx_vector_array_free(in_v);
+                        for ([_]Array{ prev_conv, in_all, self.conv_w_f32, s_arr }) |inp|
+                            try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
+                        var out_v = c.c.mlx_vector_array_new();
+                        defer _ = c.c.mlx_vector_array_free(out_v);
+                        try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, ft.conv_silu, in_v, cfg, ctx.stream.inner));
+                        var h0 = c.c.mlx_array_new();
+                        try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                        errdefer _ = c.c.mlx_array_free(h0);
+                        var h1 = c.c.mlx_array_new();
+                        try c.check(c.c.mlx_vector_array_get(&h1, out_v, 1));
+                        qkv_silu = Array.fromHandle(h0);
+                        new_conv = Array.fromHandle(h1);
+                    }
+                    if (state.conv_state) |*old| old.deinit();
+                    state.conv_state = new_conv;
+                    defer qkv_silu.deinit();
 
-                // 2. Fused normalize_qk + v_f32 split
-                var q_norm: Array = undefined;
-                var k_norm: Array = undefined;
-                var v_f32: Array = undefined;
-                {
+                    // 2. Fused normalize_qk + v_f32 split
                     const cfg = c.c.mlx_fast_metal_kernel_config_new();
                     defer c.c.mlx_fast_metal_kernel_config_free(cfg);
                     try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 128, 32, s));
@@ -430,8 +499,10 @@ pub const Qwen4LinearAttn = struct {
                 };
 
                 var y_f32: Array = undefined;
-                var s_out: Array = undefined;
-                if (s >= 16 and vcache == null) {
+                var s_out_opt: ?Array = null;
+                if (tree) |tr| {
+                    y_f32 = (try runQwen4GdnWideTree(ctx, q_norm, k_norm, v_f32, in_all, self.neg_exp_a_log, self.dt_bias, ssm, tr.dfs_tape, tr.dfs_len, s)) orelse return error.MlxError;
+                } else if (s >= 16 and vcache == null) {
                     // Software-pipelined blocked-sequential GDN prefill kernel (qwen38_gdn_pipe.metal):
                     // ~5-7x faster than serial wide_scan on prefill chunks!
                     var g_arr: Array = undefined;
@@ -475,16 +546,22 @@ pub const Qwen4LinearAttn = struct {
                         defer pipe.s_new.deinit();
                         y_f32 = try ops.reshape(ctx, pipe.y, &[_]i32{ 1, s, 32, 128 });
                         errdefer y_f32.deinit();
-                        s_out = try ops.reshape(ctx, pipe.s_new, &[_]i32{ 1, 32, 128, 128 });
+                        s_out_opt = try ops.reshape(ctx, pipe.s_new, &[_]i32{ 1, 32, 128, 128 });
                     } else {
-                        const wide = (try runQwen4GdnWide(allocator, ctx, q_norm, k_norm, v_f32, in_all, self.neg_exp_a_log, self.dt_bias, ssm, s)) orelse return error.MlxError;
+                        var qf = if (use_prefill_bf16) try ops.astype(ctx, q_norm, .float32) else try retainArray(q_norm);
+                        defer qf.deinit();
+                        var kf = if (use_prefill_bf16) try ops.astype(ctx, k_norm, .float32) else try retainArray(k_norm);
+                        defer kf.deinit();
+                        var vf = if (use_prefill_bf16) try ops.astype(ctx, v_f32, .float32) else try retainArray(v_f32);
+                        defer vf.deinit();
+                        const wide = (try runQwen4GdnWide(allocator, ctx, qf, kf, vf, in_all, self.neg_exp_a_log, self.dt_bias, ssm, s)) orelse return error.MlxError;
                         y_f32 = wide.y;
-                        s_out = wide.s_out;
+                        s_out_opt = wide.s_out;
                     }
                 } else {
                     const wide = (try runQwen4GdnWide(allocator, ctx, q_norm, k_norm, v_f32, in_all, self.neg_exp_a_log, self.dt_bias, ssm, s)) orelse return error.MlxError;
                     y_f32 = wide.y;
-                    s_out = wide.s_out;
+                    s_out_opt = wide.s_out;
                 }
                 if (vcache) |vc| {
                     vc.q_norm = try retainArray(q_norm);
@@ -492,8 +569,10 @@ pub const Qwen4LinearAttn = struct {
                     vc.v_f32 = try retainArray(v_f32);
                     vc.in_all = try retainArray(in_all);
                 }
-                if (state.ssm_state) |*old| old.deinit();
-                state.ssm_state = s_out;
+                if (s_out_opt) |s_out| {
+                    if (state.ssm_state) |*old| old.deinit();
+                    state.ssm_state = s_out;
+                }
                 defer y_f32.deinit();
 
                 // 5. Fused output gated RMSNorm (reads z directly from in_all[8192..12288])
@@ -501,8 +580,9 @@ pub const Qwen4LinearAttn = struct {
                 {
                     const cfg = c.c.mlx_fast_metal_kernel_config_new();
                     defer c.c.mlx_fast_metal_kernel_config_free(cfg);
-                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 128, 32, s));
-                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+                    const og_w: i32 = if (y_f32.dtype() == .bfloat16) 32 else 128;
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, og_w, 32, s));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, og_w, 1, 1));
                     try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 4096 }, 3, c.c.MLX_BFLOAT16));
                     const in_v = c.c.mlx_vector_array_new();
                     defer _ = c.c.mlx_vector_array_free(in_v);
@@ -510,13 +590,13 @@ pub const Qwen4LinearAttn = struct {
                         try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
                     var out_v = c.c.mlx_vector_array_new();
                     defer _ = c.c.mlx_vector_array_free(out_v);
-                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, ft.out_gate, in_v, cfg, ctx.stream.inner));
+                    const og_k = if (y_f32.dtype() == .bfloat16) ft.out_gate_bf16 else ft.out_gate;
+                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, og_k, in_v, cfg, ctx.stream.inner));
                     var h0 = c.c.mlx_array_new();
                     try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
                     flat = Array.fromHandle(h0);
                 }
-                defer flat.deinit();
-                return self.out_proj.apply(ctx, flat);
+                return flat;
             }
         }
         return error.UnsupportedGdnShape;
@@ -524,14 +604,64 @@ pub const Qwen4LinearAttn = struct {
 };
 
 const qwen4_full_out_gate_src =
-    \\    const uint d = thread_position_in_grid.x;
+    \\    const uint d4 = thread_position_in_grid.x;
     \\    const uint h = thread_position_in_grid.y;
     \\    const uint s = thread_position_in_grid.z;
     \\    const uint S = (uint)s_len[0];
-    \\    bfloat16_t a = attn[(h * S + s) * 256 + d];
-    \\    float g = float(all_proj[s * 9792 + h * 512 + 256 + d]);
-    \\    bfloat16_t gs = bfloat16_t(1.0f / (1.0f + metal::exp(-g)));
-    \\    out[(s * 16 + h) * 256 + d] = bfloat16_t(float(a) * float(gs));
+    \\    float4 a = float4(((const device bfloat4*)attn)[((size_t)h * S + s) * 64u + d4]);
+    \\    float4 g = float4(((const device bfloat4*)all_proj)[(size_t)s * 2464u + h * 128u + 64u + d4]);
+    \\    float4 gs = float4(bfloat4(1.0f / (1.0f + metal::exp(-g))));
+    \\    ((device bfloat4*)out)[((size_t)s * 16u + h) * 64u + d4] = bfloat4(a * gs);
+    \\
+;
+
+const qwen4_full_qkv_norm_rope_src =
+    \\    const uint d = thread_position_in_threadgroup.x;
+    \\    const uint h = threadgroup_position_in_grid.y;
+    \\    const uint t = threadgroup_position_in_grid.z;
+    \\    const uint S = (uint)params[0];
+    \\    const int pos = params[1] + (int)t;
+    \\    const size_t row_off = (size_t)t * 9856u;
+    \\    float val;
+    \\    float w_val;
+    \\    if (h < 16u) {
+    \\        val = float(all_proj[row_off + h * 512u + d]);
+    \\        w_val = float(q_norm_w[d]);
+    \\    } else {
+    \\        const uint kh = h - 16u;
+    \\        v_t[((size_t)kh * S + t) * 256u + d] = all_proj[row_off + 8704u + kh * 256u + d];
+    \\        val = float(all_proj[row_off + 8192u + kh * 256u + d]);
+    \\        w_val = float(k_norm_w[d]);
+    \\    }
+    \\    float ssq = metal::simd_sum(val * val);
+    \\    threadgroup float shared[8];
+    \\    if ((d & 31u) == 0u) shared[d >> 5u] = ssq;
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    if (d < 32u) {
+    \\        float v = (d < 8u) ? shared[d] : 0.0f;
+    \\        v = metal::simd_sum(v);
+    \\        if (d == 0u) shared[0] = metal::rsqrt(v / 256.0f + 1e-6f);
+    \\    }
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    bfloat16_t normed = bfloat16_t(val * shared[0] * w_val);
+    \\    threadgroup float sy[64];
+    \\    if (d < 64u) sy[d] = float(normed);
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    bfloat16_t res = normed;
+    \\    if (d < 64u) {
+    \\        const uint pd = (d < 32u) ? d : (d - 32u);
+    \\        const float inv_freq = metal::exp2(-float(2u * pd) / 64.0f * 23.253496664211536f);
+    \\        const float ang = float(pos) * inv_freq;
+    \\        const float cs = metal::cos(ang);
+    \\        const float sn = metal::sin(ang);
+    \\        const float y_rot = (d < 32u) ? (sy[d] * cs - sy[d + 32u] * sn) : (sy[d] * cs + sy[d - 32u] * sn);
+    \\        res = bfloat16_t(y_rot);
+    \\    }
+    \\    if (h < 16u) {
+    \\        q_rope[((size_t)h * S + t) * 256u + d] = res;
+    \\    } else {
+    \\        k_rope[((size_t)(h - 16u) * S + t) * 256u + d] = res;
+    \\    }
     \\
 ;
 
@@ -619,12 +749,119 @@ const qwen4_gdn_out_gate_src =
     \\
 ;
 
+const qwen4_gdn_conv_norm_bf16_src =
+    \\    const uint d4 = thread_position_in_threadgroup.x;
+    \\    const uint h = threadgroup_position_in_grid.y;
+    \\    const uint t = threadgroup_position_in_grid.z;
+    \\    const uint S = (uint)s_len[0];
+    \\    const uint v_ch4 = 1024u + h * 32u + d4;
+    \\    const uint qk_ch4 = (h < 16u) ? (h * 32u + d4) : (512u + (h - 16u) * 32u + d4);
+    \\    const device bfloat4* pc4 = (const device bfloat4*)prev_conv;
+    \\    const device bfloat4* ia4 = (const device bfloat4*)in_all;
+    \\    const device float4* cw4 = (const device float4*)conv_w;
+    \\    float4 acc_v = float4(0.0f);
+    \\    float4 acc_qk = float4(0.0f);
+    \\    #pragma unroll
+    \\    for (uint j = 0u; j < 4u; ++j) {
+    \\        uint idx = t + j;
+    \\        float4 xv = (idx < 3u) ? float4(pc4[idx * 2048u + v_ch4]) : float4(ia4[(size_t)(idx - 3u) * 3088u + v_ch4]);
+    \\        float4 xqk = (idx < 3u) ? float4(pc4[idx * 2048u + qk_ch4]) : float4(ia4[(size_t)(idx - 3u) * 3088u + qk_ch4]);
+    \\        acc_v = fma(xv, cw4[j * 2048u + v_ch4], acc_v);
+    \\        acc_qk = fma(xqk, cw4[j * 2048u + qk_ch4], acc_qk);
+    \\    }
+    \\    if (t == S - 1u) {
+    \\        device bfloat4* nc4 = (device bfloat4*)new_conv;
+    \\        #pragma unroll
+    \\        for (uint r = 0u; r < 3u; ++r) {
+    \\            uint idx = S + r;
+    \\            nc4[r * 2048u + v_ch4] = (idx < 3u) ? pc4[idx * 2048u + v_ch4] : ia4[(size_t)(idx - 3u) * 3088u + v_ch4];
+    \\            nc4[r * 2048u + qk_ch4] = (idx < 3u) ? pc4[idx * 2048u + qk_ch4] : ia4[(size_t)(idx - 3u) * 3088u + qk_ch4];
+    \\        }
+    \\    }
+    \\    float4 xvf = float4(bfloat4(acc_v));
+    \\    ((device bfloat4*)v_out)[(t * 32u + h) * 32u + d4] = bfloat4(xvf / (1.0f + metal::exp(-xvf)));
+    \\    float4 xqkf = float4(bfloat4(acc_qk));
+    \\    float4 val = float4(bfloat4(xqkf / (1.0f + metal::exp(-xqkf))));
+    \\    float ssq = metal::simd_sum(dot(val, val));
+    \\    float inv = metal::rsqrt(ssq / 128.0f + (1e-6f / 128.0f));
+    \\    bfloat4 rn = bfloat4(val * inv);
+    \\    if (h < 16u) {
+    \\        const float sc = float(bfloat16_t(1.0f / 128.0f));
+    \\        ((device bfloat4*)q_out)[(t * 16u + h) * 32u + d4] = bfloat4(float4(rn) * sc);
+    \\    } else {
+    \\        const float sc = float(bfloat16_t(0.0883883476f));
+    \\        ((device bfloat4*)k_out)[(t * 16u + (h - 16u)) * 32u + d4] = bfloat4(float4(rn) * sc);
+    \\    }
+    \\
+;
+
+const qwen4_gdn_out_gate_bf16_src =
+    \\    const uint d4 = thread_position_in_threadgroup.x;
+    \\    const uint h = threadgroup_position_in_grid.y;
+    \\    const uint t = threadgroup_position_in_grid.z;
+    \\    const uint idx4 = (t * 32u + h) * 32u + d4;
+    \\    float4 yf = float4(((const device bfloat4*)y_bf16)[idx4]);
+    \\    float ssq = metal::simd_sum(dot(yf, yf));
+    \\    float inv = metal::rsqrt(ssq / 128.0f + 1e-6f);
+    \\    float4 nw = float4(((const device bfloat4*)norm_w)[d4]);
+    \\    float4 yn = float4(bfloat4(float4(bfloat4(yf * inv)) * nw));
+    \\    float4 zf = float4(((const device bfloat4*)in_all)[(size_t)t * 3088u + 2048u + h * 32u + d4]);
+    \\    float4 zg = 1.0f / (1.0f + metal::exp(-zf));
+    \\    ((device bfloat4*)out)[idx4] = bfloat4(yn * zg);
+    \\
+;
+
+const qwen4_gdn_conv_silu_tree_src =
+    \\    const uint d = thread_position_in_threadgroup.x;
+    \\    const uint h = threadgroup_position_in_grid.y;
+    \\    const uint t = threadgroup_position_in_grid.z;
+    \\    const uint v_ch = 4096u + h * 128u + d;
+    \\    const uint qk_ch = (h < 16u) ? (h * 128u + d) : (2048u + (h - 16u) * 128u + d);
+    \\    float acc_v = 0.0f;
+    \\    float acc_qk = 0.0f;
+    \\    #pragma unroll
+    \\    for (uint j = 0; j < 4; ++j) {
+    \\        int a = conv_anc[t * 4u + j];
+    \\        float xv = (a < 0) ? float(prev_conv[(3 + a) * 8192 + v_ch]) : float(in_all[a * 12352 + v_ch]);
+    \\        float xqk = (a < 0) ? float(prev_conv[(3 + a) * 8192 + qk_ch]) : float(in_all[a * 12352 + qk_ch]);
+    \\        acc_v += xv * conv_w[j * 8192u + v_ch];
+    \\        acc_qk += xqk * conv_w[j * 8192u + qk_ch];
+    \\    }
+    \\    float xvf = float(bfloat16_t(acc_v));
+    \\    v_out[(t * 32u + h) * 128u + d] = float(bfloat16_t(xvf / (1.0f + metal::exp(-xvf))));
+    \\    float xqkf = float(bfloat16_t(acc_qk));
+    \\    float val = float(bfloat16_t(xqkf / (1.0f + metal::exp(-xqkf))));
+    \\    float ssq = metal::simd_sum(val * val);
+    \\    threadgroup float shared[4];
+    \\    if ((d & 31u) == 0u) shared[d >> 5u] = ssq;
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    if (d < 32u) {
+    \\        float v = (d < 4u) ? shared[d] : 0.0f;
+    \\        v = metal::simd_sum(v);
+    \\        if (d == 0u) shared[0] = metal::rsqrt(v / 128.0f + (1e-6f / 128.0f));
+    \\    }
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    bfloat16_t rn = bfloat16_t(val * shared[0]);
+    \\    if (h < 16u) {
+    \\        bfloat16_t sc = bfloat16_t(1.0f / 128.0f);
+    \\        q_out[(t * 16u + h) * 128u + d] = float(bfloat16_t(float(rn) * float(sc)));
+    \\    } else {
+    \\        bfloat16_t sc = bfloat16_t(0.0883883476f);
+    \\        k_out[(t * 16u + (h - 16u)) * 128u + d] = float(bfloat16_t(float(rn) * float(sc)));
+    \\    }
+    \\
+;
+
 const GdnFrontTailKernels = struct {
     conv_silu: c.c.mlx_fast_metal_kernel,
+    conv_silu_tree: c.c.mlx_fast_metal_kernel,
+    conv_norm_bf16: c.c.mlx_fast_metal_kernel,
     norm_qk_split: c.c.mlx_fast_metal_kernel,
     gates: c.c.mlx_fast_metal_kernel,
     out_gate: c.c.mlx_fast_metal_kernel,
+    out_gate_bf16: c.c.mlx_fast_metal_kernel,
     full_out_gate: c.c.mlx_fast_metal_kernel,
+    full_qkv_norm_rope: c.c.mlx_fast_metal_kernel,
 };
 
 var qwen4_gdn_ft_kernels: ?GdnFrontTailKernels = null;
@@ -655,6 +892,14 @@ fn getQwen4GdnFtKernels() ?GdnFrontTailKernels {
         qwen4_gdn_ft_broken = true;
         return null;
     };
+    const k1t = buildMlxKernel("qwen4_gdn_conv_silu_tree", &.{ "prev_conv", "in_all", "conv_w", "conv_anc" }, &.{ "q_out", "k_out", "v_out" }, qwen4_gdn_conv_silu_tree_src) catch {
+        qwen4_gdn_ft_broken = true;
+        return null;
+    };
+    const k1b = buildMlxKernel("qwen4_gdn_conv_norm_bf16", &.{ "prev_conv", "in_all", "conv_w", "s_len" }, &.{ "q_out", "k_out", "v_out", "new_conv" }, qwen4_gdn_conv_norm_bf16_src) catch {
+        qwen4_gdn_ft_broken = true;
+        return null;
+    };
     const k2 = buildMlxKernel("qwen4_gdn_norm_qk_split", &.{"qkv_silu"}, &.{ "q_out", "k_out", "v_out" }, qwen4_gdn_norm_qk_split_src) catch {
         qwen4_gdn_ft_broken = true;
         return null;
@@ -667,11 +912,19 @@ fn getQwen4GdnFtKernels() ?GdnFrontTailKernels {
         qwen4_gdn_ft_broken = true;
         return null;
     };
+    const k4b = buildMlxKernel("qwen4_gdn_out_gate_bf16", &.{ "y_bf16", "in_all", "norm_w" }, &.{"out"}, qwen4_gdn_out_gate_bf16_src) catch {
+        qwen4_gdn_ft_broken = true;
+        return null;
+    };
     const k5 = buildMlxKernel("qwen4_full_out_gate", &.{ "attn", "all_proj", "s_len" }, &.{"out"}, qwen4_full_out_gate_src) catch {
         qwen4_gdn_ft_broken = true;
         return null;
     };
-    qwen4_gdn_ft_kernels = .{ .conv_silu = k1, .norm_qk_split = k2, .gates = k3, .out_gate = k4, .full_out_gate = k5 };
+    const k6 = buildMlxKernel("qwen4_full_qkv_norm_rope", &.{ "all_proj", "q_norm_w", "k_norm_w", "params" }, &.{ "q_rope", "k_rope", "v_t" }, qwen4_full_qkv_norm_rope_src) catch {
+        qwen4_gdn_ft_broken = true;
+        return null;
+    };
+    qwen4_gdn_ft_kernels = .{ .conv_silu = k1, .conv_silu_tree = k1t, .conv_norm_bf16 = k1b, .norm_qk_split = k2, .gates = k3, .out_gate = k4, .out_gate_bf16 = k4b, .full_out_gate = k5, .full_qkv_norm_rope = k6 };
     return qwen4_gdn_ft_kernels.?;
 }
 
@@ -802,6 +1055,189 @@ fn runQwen4GdnWide(
     var s_h = c.c.mlx_array_new();
     try c.check(c.c.mlx_vector_array_get(&s_h, output_vec, 1));
     return .{ .y = Array.fromHandle(y_h), .s_out = Array.fromHandle(s_h) };
+}
+
+pub const TreeVerifySpec = struct {
+    row_parent: []const i32,
+    row_depth: []const i32,
+    conv_anc: Array, // [T, 4] i32
+    dfs_tape: Array, // [tape_len] i32
+    dfs_len: Array, // [1] i32
+    attn_mask: Array, // [1, 1, T, pre_offset + T] bf16
+    tree_mrope: qsa_mod.MropeCosSin,
+
+    pub fn deinit(self: *TreeVerifySpec) void {
+        self.conv_anc.deinit();
+        self.dfs_tape.deinit();
+        self.dfs_len.deinit();
+        self.attn_mask.deinit();
+        self.tree_mrope.deinit();
+    }
+};
+
+const qwen4_gdn_wide_tree_src =
+    \\    const uint lane = thread_position_in_grid.x;
+    \\    const uint dv = thread_position_in_grid.y;
+    \\    const uint h = thread_position_in_grid.z;
+    \\    const uint hk = h >> 1;
+    \\    const uint TL = (uint)tape_len[0];
+    \\    const float nea = neg_exp_a[h];
+    \\    const float dtb = dt_bias[h];
+    \\    const device metal::float4* srow_in = (const device metal::float4*)(s_in + (h * 128 + dv) * 128);
+    \\    metal::float4 s = srow_in[lane];
+    \\    metal::float4 stk0 = metal::float4(0.0f);
+    \\    metal::float4 stk1 = metal::float4(0.0f);
+    \\    metal::float4 stk2 = metal::float4(0.0f);
+    \\    metal::float4 stk3 = metal::float4(0.0f);
+    \\    int sp = 0;
+    \\    for (uint step = 0; step < TL; ++step) {
+    \\        const int op = dfs_tape[step];
+    \\        if (op >= 0) {
+    \\            const uint t = (uint)op;
+    \\            const device metal::float4* k4 = (const device metal::float4*)(k + (t * 16 + hk) * 128);
+    \\            const device metal::float4* q4 = (const device metal::float4*)(q + (t * 16 + hk) * 128);
+    \\            bfloat16_t b_sig = bfloat16_t(1.0f / (1.0f + metal::exp(-float(in_all[t * 12352 + 12320 + h]))));
+    \\            const float bh = float(b_sig);
+    \\            float ap = float(in_all[t * 12352 + 12288 + h]) + dtb;
+    \\            float sp_v = (ap > 20.0f) ? ap : metal::log(1.0f + metal::exp(ap));
+    \\            const float gh = metal::exp(nea * sp_v);
+    \\            s *= gh;
+    \\            const metal::float4 kv4 = k4[lane];
+    \\            const float kv = metal::simd_sum(metal::dot(s, kv4));
+    \\            const float d = (v[(t * 32 + h) * 128 + dv] - kv) * bh;
+    \\            s += kv4 * d;
+    \\            const float yv = metal::simd_sum(metal::dot(s, q4[lane]));
+    \\            if (lane == 0) {
+    \\                y[(t * 32 + h) * 128 + dv] = yv;
+    \\            }
+    \\        } else if (op == -1) {
+    \\            if (sp == 0) stk0 = s;
+    \\            else if (sp == 1) stk1 = s;
+    \\            else if (sp == 2) stk2 = s;
+    \\            else stk3 = s;
+    \\            sp++;
+    \\        } else if (op == -2) {
+    \\            if (sp == 1) s = stk0;
+    \\            else if (sp == 2) s = stk1;
+    \\            else if (sp == 3) s = stk2;
+    \\            else s = stk3;
+    \\        } else {
+    \\            sp--;
+    \\            if (sp == 0) s = stk0;
+    \\            else if (sp == 1) s = stk1;
+    \\            else if (sp == 2) s = stk2;
+    \\            else s = stk3;
+    \\        }
+    \\    }
+    \\
+;
+
+var qwen4_gdn_wide_tree_kernel: ?c.c.mlx_fast_metal_kernel = null;
+var qwen4_gdn_wide_tree_broken: bool = false;
+
+fn getQwen4GdnWideTreeKernel() ?c.c.mlx_fast_metal_kernel {
+    if (qwen4_gdn_wide_tree_broken) return null;
+    if (qwen4_gdn_wide_tree_kernel) |k| return k;
+    const k = buildMlxKernel(
+        "qwen4_gdn_wide_tree",
+        &.{ "q", "k", "v", "in_all", "neg_exp_a", "dt_bias", "s_in", "dfs_tape", "tape_len" },
+        &.{"y"},
+        qwen4_gdn_wide_tree_src,
+    ) catch {
+        qwen4_gdn_wide_tree_broken = true;
+        return null;
+    };
+    qwen4_gdn_wide_tree_kernel = k;
+    return k;
+}
+
+fn runQwen4GdnWideTree(
+    ctx: EagerContext,
+    q: Array,
+    k: Array,
+    v: Array,
+    in_all: Array,
+    neg_exp_a: Array,
+    dt_bias: Array,
+    s_in: Array,
+    dfs_tape: Array,
+    tape_len: Array,
+    s_len: i32,
+) !?Array {
+    const kernel = getQwen4GdnWideTreeKernel() orelse return null;
+    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 32, 128, 32));
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 4, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s_len, 32, 128 }, 4, c.c.MLX_FLOAT32));
+
+    const input_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(input_vec);
+    for ([_]Array{ q, k, v, in_all, neg_exp_a, dt_bias, s_in, dfs_tape, tape_len }) |inp| {
+        try c.check(c.c.mlx_vector_array_append_value(input_vec, inp.inner));
+    }
+    var output_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(output_vec);
+    c.check(c.c.mlx_fast_metal_kernel_apply(&output_vec, kernel, input_vec, cfg, ctx.stream.inner)) catch {
+        qwen4_gdn_wide_tree_broken = true;
+        return null;
+    };
+    var y_h = c.c.mlx_array_new();
+    try c.check(c.c.mlx_vector_array_get(&y_h, output_vec, 0));
+    return Array.fromHandle(y_h);
+}
+
+fn buildHeavyLightDfsTape(row_parent: []const i32, out_tape: []i32) usize {
+    const n = row_parent.len;
+    var sub_sz: [16]u8 = .{1} ** 16;
+    var i: usize = n;
+    while (i > 0) {
+        i -= 1;
+        const p = row_parent[i];
+        if (p >= 0) sub_sz[@intCast(p)] += sub_sz[i];
+    }
+    const Rec = struct {
+        fn emit(u: usize, rp: []const i32, sz: *const [16]u8, tape: []i32, len: *usize) void {
+            tape[len.*] = @intCast(u);
+            len.* += 1;
+            var kids: [16]usize = undefined;
+            var nk: usize = 0;
+            for (0..rp.len) |v| {
+                if (rp[v] == @as(i32, @intCast(u))) {
+                    kids[nk] = v;
+                    nk += 1;
+                }
+            }
+            if (nk == 0) return;
+            if (nk == 1) {
+                emit(kids[0], rp, sz, tape, len);
+                return;
+            }
+            for (1..nk) |a| {
+                const key = kids[a];
+                var b = a;
+                while (b > 0 and sz[kids[b - 1]] > sz[key]) : (b -= 1) {
+                    kids[b] = kids[b - 1];
+                }
+                kids[b] = key;
+            }
+            tape[len.*] = -1; // PUSH
+            len.* += 1;
+            for (0..nk) |ci| {
+                emit(kids[ci], rp, sz, tape, len);
+                if (ci + 1 < nk - 1) {
+                    tape[len.*] = -2; // PEEK
+                    len.* += 1;
+                } else if (ci + 1 == nk - 1) {
+                    tape[len.*] = -3; // POP
+                    len.* += 1;
+                }
+            }
+        }
+    };
+    var len: usize = 0;
+    Rec.emit(0, row_parent, &sub_sz, out_tape, &len);
+    return len;
 }
 
 // ---------------------------------------------------------------------------
@@ -945,65 +1381,183 @@ pub const Qwen4FullAttn = struct {
         rope_delta: i32,
         mrope: ?qsa_mod.MropeCosSin,
         block_mrope: ?qsa_mod.MropeCosSin,
+        vcache: ?*LayerVerifyCache,
+        tree: ?*const TreeVerifySpec,
+    ) !Array {
+        return self.forwardInner(allocator, ctx, x, null, state, rope_delta, mrope, block_mrope, vcache, tree, false, false);
+    }
+
+    pub fn forwardWithAllProj(
+        self: *const Qwen4FullAttn,
+        allocator: std.mem.Allocator,
+        ctx: EagerContext,
+        all_proj: Array,
+        state: *FullAttnState,
+        rope_delta: i32,
+    ) !Array {
+        return self.forwardInner(allocator, ctx, all_proj, all_proj, state, rope_delta, null, null, null, null, false, false);
+    }
+
+    pub fn forwardBodyWithAllProj(
+        self: *const Qwen4FullAttn,
+        allocator: std.mem.Allocator,
+        ctx: EagerContext,
+        all_proj: Array,
+        state: *FullAttnState,
+        rope_delta: i32,
+    ) !Array {
+        return self.forwardInner(allocator, ctx, all_proj, all_proj, state, rope_delta, null, null, null, null, false, true);
+    }
+
+    /// Prefix-only fast path for the final layer (no downstream layers or logits):
+    /// updates KV cache + QSA block keys and skips Q norm/RoPE, SDPA/QSA, o_proj.
+    pub fn updateCacheOnly(
+        self: *const Qwen4FullAttn,
+        allocator: std.mem.Allocator,
+        ctx: EagerContext,
+        x: Array,
+        state: *FullAttnState,
+        rope_delta: i32,
+    ) !void {
+        var dummy = try self.forwardInner(allocator, ctx, x, null, state, rope_delta, null, null, null, null, true, false);
+        dummy.deinit();
+    }
+
+    pub fn updateCacheOnlyWithAllProj(
+        self: *const Qwen4FullAttn,
+        allocator: std.mem.Allocator,
+        ctx: EagerContext,
+        all_proj: Array,
+        state: *FullAttnState,
+        rope_delta: i32,
+    ) !void {
+        var dummy = try self.forwardInner(allocator, ctx, all_proj, all_proj, state, rope_delta, null, null, null, null, true, false);
+        dummy.deinit();
+    }
+
+    fn forwardInner(
+        self: *const Qwen4FullAttn,
+        allocator: std.mem.Allocator,
+        ctx: EagerContext,
+        x: Array,
+        pre_all_proj: ?Array,
+        state: *FullAttnState,
+        rope_delta: i32,
+        mrope: ?qsa_mod.MropeCosSin,
+        block_mrope: ?qsa_mod.MropeCosSin,
+        vcache: ?*LayerVerifyCache,
+        tree: ?*const TreeVerifySpec,
+        cache_only: bool,
+        skip_o_proj: bool,
     ) !Array {
         const s: i32 = x.shape()[1];
         const dt = x.dtype();
         const q_start_offset = state.offset;
 
-        // Single fused QMM for q, k, v, indexer_qk
-        var all_proj = try self.qkv_idx_proj.apply(ctx, x);
-        defer all_proj.deinit();
+        // Single fused QMM for q, k, v, indexer_qk (or precomputed on ANE)
+        var all_proj_owned: ?Array = null;
+        defer if (all_proj_owned) |*ap| ap.deinit();
+        const all_proj = if (pre_all_proj) |ap| ap else blk_ap: {
+            all_proj_owned = try self.qkv_idx_proj.apply(ctx, x);
+            break :blk_ap all_proj_owned.?;
+        };
 
         const q_w = self.n_heads * self.head_dim * 2;
         const kv_w = self.n_kv_heads * self.head_dim;
         const idx_w = (self.idx_n_heads + 1) * self.idx_head_dim;
 
-        var qg_raw = try ops.slice(ctx, all_proj, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, s, q_w }, &[_]i32{ 1, 1, 1 });
-        defer qg_raw.deinit();
-        var qg = try ops.reshape(ctx, qg_raw, &[_]i32{ 1, s, self.n_heads, self.head_dim * 2 });
-        defer qg.deinit();
+        const active_mrope: ?qsa_mod.MropeCosSin = if (tree) |tr| tr.tree_mrope else mrope;
+        const perm = [_]i32{ 0, 2, 1, 3 };
+        var k_rope: Array = undefined;
+        var v_t: Array = undefined;
+        var q_rope_opt: ?Array = null;
+        var gate_4_opt: ?Array = null;
+        defer if (gate_4_opt) |*g4| g4.deinit();
 
-        var q_pre = try ops.slice(ctx, qg, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, s, self.n_heads, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-        defer q_pre.deinit();
-        var gate_4 = try ops.slice(ctx, qg, &[_]i32{ 0, 0, 0, self.head_dim }, &[_]i32{ 1, s, self.n_heads, self.head_dim * 2 }, &[_]i32{ 1, 1, 1, 1 });
-        defer gate_4.deinit();
+        const use_fused_qkv_nr = (!cache_only and active_mrope == null and
+            self.n_heads == 16 and self.n_kv_heads == 2 and self.head_dim == 256 and
+            self.rotary_dims == 64 and self.rope_theta == 10_000_000.0 and
+            all_proj.shape()[2] == 9856 and dt == .bfloat16 and getQwen4GdnFtKernels() != null);
 
-        var k_raw = try ops.slice(ctx, all_proj, &[_]i32{ 0, 0, q_w }, &[_]i32{ 1, s, q_w + kv_w }, &[_]i32{ 1, 1, 1 });
-        defer k_raw.deinit();
-        var k_pre = try ops.reshape(ctx, k_raw, &[_]i32{ 1, s, self.n_kv_heads, self.head_dim });
-        defer k_pre.deinit();
+        if (use_fused_qkv_nr) {
+            const ft = getQwen4GdnFtKernels().?;
+            var params_arr = try Array.fromData(allocator, i32, &[_]i32{ s, state.offset + rope_delta }, &[_]i32{2});
+            defer params_arr.deinit();
+            const cfg = c.c.mlx_fast_metal_kernel_config_new();
+            defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+            try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 256, 18, s));
+            try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+            try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, 16, s, 256 }, 4, c.c.MLX_BFLOAT16));
+            try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, 2, s, 256 }, 4, c.c.MLX_BFLOAT16));
+            try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, 2, s, 256 }, 4, c.c.MLX_BFLOAT16));
+            const in_v = c.c.mlx_vector_array_new();
+            defer _ = c.c.mlx_vector_array_free(in_v);
+            for ([_]Array{ all_proj, self.q_norm, self.k_norm, params_arr }) |inp|
+                try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
+            var out_v = c.c.mlx_vector_array_new();
+            defer _ = c.c.mlx_vector_array_free(out_v);
+            try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, ft.full_qkv_norm_rope, in_v, cfg, ctx.stream.inner));
+            var h0 = c.c.mlx_array_new();
+            try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+            errdefer _ = c.c.mlx_array_free(h0);
+            var h1 = c.c.mlx_array_new();
+            try c.check(c.c.mlx_vector_array_get(&h1, out_v, 1));
+            errdefer _ = c.c.mlx_array_free(h1);
+            var h2 = c.c.mlx_array_new();
+            try c.check(c.c.mlx_vector_array_get(&h2, out_v, 2));
+            q_rope_opt = Array.fromHandle(h0);
+            k_rope = Array.fromHandle(h1);
+            v_t = Array.fromHandle(h2);
+        } else {
+            var qg_raw = try ops.slice(ctx, all_proj, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, s, q_w }, &[_]i32{ 1, 1, 1 });
+            defer qg_raw.deinit();
+            var qg = try ops.reshape(ctx, qg_raw, &[_]i32{ 1, s, self.n_heads, self.head_dim * 2 });
+            defer qg.deinit();
 
-        var v_raw = try ops.slice(ctx, all_proj, &[_]i32{ 0, 0, q_w + kv_w }, &[_]i32{ 1, s, q_w + kv_w * 2 }, &[_]i32{ 1, 1, 1 });
-        defer v_raw.deinit();
-        var v_4 = try ops.reshape(ctx, v_raw, &[_]i32{ 1, s, self.n_kv_heads, self.head_dim });
-        defer v_4.deinit();
+            var q_pre = try ops.slice(ctx, qg, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, s, self.n_heads, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+            defer q_pre.deinit();
+            gate_4_opt = try ops.slice(ctx, qg, &[_]i32{ 0, 0, 0, self.head_dim }, &[_]i32{ 1, s, self.n_heads, self.head_dim * 2 }, &[_]i32{ 1, 1, 1, 1 });
+
+            var k_raw = try ops.slice(ctx, all_proj, &[_]i32{ 0, 0, q_w }, &[_]i32{ 1, s, q_w + kv_w }, &[_]i32{ 1, 1, 1 });
+            defer k_raw.deinit();
+            var k_pre = try ops.reshape(ctx, k_raw, &[_]i32{ 1, s, self.n_kv_heads, self.head_dim });
+            defer k_pre.deinit();
+
+            var v_raw = try ops.slice(ctx, all_proj, &[_]i32{ 0, 0, q_w + kv_w }, &[_]i32{ 1, s, q_w + kv_w * 2 }, &[_]i32{ 1, 1, 1 });
+            defer v_raw.deinit();
+            var v_4 = try ops.reshape(ctx, v_raw, &[_]i32{ 1, s, self.n_kv_heads, self.head_dim });
+            defer v_4.deinit();
+
+            var k_n = try fast_mod.rmsNorm(ctx, k_pre, self.k_norm, self.rms_norm_eps);
+            defer k_n.deinit();
+            var k_t = try ops.transposeAxes(ctx, k_n, &perm); // [1, Hkv, S, D]
+            defer k_t.deinit();
+            v_t = try ops.transposeAxes(ctx, v_4, &perm); // [1, Hkv, S, D]
+            errdefer v_t.deinit();
+
+            k_rope = if (active_mrope) |mr|
+                try qsa_mod.applyMropeCosSin(ctx, k_t, mr)
+            else
+                try fast_mod.rope(ctx, k_t, self.rotary_dims, false, self.rope_theta, 1.0, state.offset + rope_delta, null);
+            errdefer k_rope.deinit();
+
+            if (!cache_only) {
+                var q_n = try fast_mod.rmsNorm(ctx, q_pre, self.q_norm, self.rms_norm_eps);
+                defer q_n.deinit();
+                var q_t = try ops.transposeAxes(ctx, q_n, &perm); // [1, H, S, D]
+                defer q_t.deinit();
+                q_rope_opt = if (active_mrope) |mr|
+                    try qsa_mod.applyMropeCosSin(ctx, q_t, mr)
+                else
+                    try fast_mod.rope(ctx, q_t, self.rotary_dims, false, self.rope_theta, 1.0, state.offset + rope_delta, null);
+            }
+        }
+        defer k_rope.deinit();
+        defer v_t.deinit();
+        defer if (q_rope_opt) |*qr| qr.deinit();
 
         var idx_qk = try ops.slice(ctx, all_proj, &[_]i32{ 0, 0, q_w + kv_w * 2 }, &[_]i32{ 1, s, q_w + kv_w * 2 + idx_w }, &[_]i32{ 1, 1, 1 });
         defer idx_qk.deinit();
-
-        var q_n = try fast_mod.rmsNorm(ctx, q_pre, self.q_norm, self.rms_norm_eps);
-        defer q_n.deinit();
-        var k_n = try fast_mod.rmsNorm(ctx, k_pre, self.k_norm, self.rms_norm_eps);
-        defer k_n.deinit();
-
-        const perm = [_]i32{ 0, 2, 1, 3 };
-        var q_t = try ops.transposeAxes(ctx, q_n, &perm); // [1, H, S, D]
-        defer q_t.deinit();
-        var k_t = try ops.transposeAxes(ctx, k_n, &perm); // [1, Hkv, S, D]
-        defer k_t.deinit();
-        var v_t = try ops.transposeAxes(ctx, v_4, &perm); // [1, Hkv, S, D]
-        defer v_t.deinit();
-
-        var q_rope = if (mrope) |mr|
-            try qsa_mod.applyMropeCosSin(ctx, q_t, mr)
-        else
-            try fast_mod.rope(ctx, q_t, self.rotary_dims, false, self.rope_theta, 1.0, state.offset + rope_delta, null);
-        defer q_rope.deinit();
-        var k_rope = if (mrope) |mr|
-            try qsa_mod.applyMropeCosSin(ctx, k_t, mr)
-        else
-            try fast_mod.rope(ctx, k_t, self.rotary_dims, false, self.rope_theta, 1.0, state.offset + rope_delta, null);
-        defer k_rope.deinit();
 
         // Update pre-allocated KV slab in-place (zero concatenateAxis copies!)
         const need = state.offset + s;
@@ -1132,18 +1686,25 @@ pub const Qwen4FullAttn = struct {
         const q_idx_w = self.idx_n_heads * self.idx_head_dim;
         var raw_k = try ops.slice(ctx, idx_qk, &[_]i32{ 0, 0, q_idx_w }, &[_]i32{ 1, s, q_idx_w + self.idx_head_dim }, &[_]i32{ 1, 1, 1 });
         defer raw_k.deinit();
-        try qsa_mod.updateBlockKeys(
-            ctx,
-            raw_k,
-            self.indexer_k_norm,
-            &state.qsa,
-            self.idx_compress_ratio,
-            self.rotary_dims,
-            self.rope_theta,
-            self.rms_norm_eps,
-            rope_delta,
-            block_mrope,
-        );
+        if (vcache) |vc| {
+            if (tree != null) vc.full_raw_k = try retainArray(raw_k);
+        }
+        if (tree == null) {
+            try qsa_mod.updateBlockKeys(
+                ctx,
+                raw_k,
+                self.indexer_k_norm,
+                &state.qsa,
+                self.idx_compress_ratio,
+                self.rotary_dims,
+                self.rope_theta,
+                self.rms_norm_eps,
+                rope_delta,
+                block_mrope,
+            );
+        }
+        if (cache_only) return ops.scalarF32(ctx, 0.0);
+        const q_rope = q_rope_opt.?;
 
         const kv_len = state.offset;
         var k_view: Array = undefined;
@@ -1188,7 +1749,18 @@ pub const Qwen4FullAttn = struct {
         defer v_view.deinit();
 
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
-        var attn = if (kv_len <= self.idx_budget) blk: {
+        var attn = if (tree) |tr| blk: {
+            break :blk try fast_mod.scaledDotProductAttention(
+                ctx,
+                q_rope,
+                k_view,
+                v_view,
+                scale,
+                "",
+                tr.attn_mask,
+                null,
+            );
+        } else if (kv_len <= self.idx_budget) blk: {
             const mask_mode: []const u8 = if (s > 1) "causal" else "";
             break :blk try fast_mod.scaledDotProductAttention(
                 ctx,
@@ -1226,7 +1798,7 @@ pub const Qwen4FullAttn = struct {
         };
         defer attn.deinit();
 
-        if (self.n_heads == 16 and self.head_dim == 256 and dt == .bfloat16) {
+        if (self.n_heads == 16 and self.head_dim == 256 and all_proj.shape()[2] == 9856 and dt == .bfloat16) {
             if (getQwen4GdnFtKernels()) |ft| {
                 var s_arr_owned: ?Array = null;
                 defer if (s_arr_owned) |*a| a.deinit();
@@ -1238,8 +1810,8 @@ pub const Qwen4FullAttn = struct {
                 };
                 const cfg = c.c.mlx_fast_metal_kernel_config_new();
                 defer c.c.mlx_fast_metal_kernel_config_free(cfg);
-                try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 256, 16, s));
-                try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+                try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 64, 16, s));
+                try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 64, 1, 1));
                 try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 4096 }, 3, c.c.MLX_BFLOAT16));
                 const in_v = c.c.mlx_vector_array_new();
                 defer _ = c.c.mlx_vector_array_free(in_v);
@@ -1251,6 +1823,7 @@ pub const Qwen4FullAttn = struct {
                 var h0 = c.c.mlx_array_new();
                 try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
                 var gated = Array.fromHandle(h0);
+                if (skip_o_proj) return gated;
                 defer gated.deinit();
                 return self.o_proj.apply(ctx, gated);
             }
@@ -1261,7 +1834,7 @@ pub const Qwen4FullAttn = struct {
         var attn_flat = try ops.reshape(ctx, attn_t, &[_]i32{ 1, s, self.n_heads * self.head_dim });
         defer attn_flat.deinit();
 
-        var gate_flat = try ops.reshape(ctx, gate_4, &[_]i32{ 1, s, self.n_heads * self.head_dim });
+        var gate_flat = try ops.reshape(ctx, gate_4_opt.?, &[_]i32{ 1, s, self.n_heads * self.head_dim });
         defer gate_flat.deinit();
         var gate_f32 = try ops.astype(ctx, gate_flat, .float32);
         defer gate_f32.deinit();
@@ -1317,11 +1890,12 @@ const qwen4_router_topk8_src =
 ;
 
 const qwen4_swiglu_split_src =
-    \\    const uint d = thread_position_in_grid.x;
+    \\    const uint d4 = thread_position_in_grid.x;
     \\    const uint n = thread_position_in_grid.y;
-    \\    float g = float(gu[n * 1024 + d]);
-    \\    bfloat16_t ga = bfloat16_t(g / (1.0f + metal::exp(-g)));
-    \\    out[n * 512 + d] = bfloat16_t(float(ga) * float(gu[n * 1024 + 512 + d]));
+    \\    const device bfloat4* gu4 = (const device bfloat4*)gu;
+    \\    float4 g = float4(gu4[(size_t)n * 256u + d4]);
+    \\    bfloat4 ga = bfloat4(g / (1.0f + metal::exp(-g)));
+    \\    ((device bfloat4*)out)[(size_t)n * 128u + d4] = bfloat4(float4(ga) * float4(gu4[(size_t)n * 256u + 128u + d4]));
     \\
 ;
 
@@ -1354,8 +1928,348 @@ const qwen4_moe_combine_ane_src =
     \\    for (uint k = 0; k < 8; ++k) {
     \\        acc += float(d_out[(s * 8 + k) * 2048 + d]) * weights_f32[s * 8 + k];
     \\    }
-    \\    float sh_val = float(y_sh[(size_t)d * 1024u + s]);
+    \\    float sh_val = float(y_sh[(size_t)d * 2432u + s]);
     \\    out[s * 2048 + d] = bfloat16_t(float(bfloat16_t(acc)) + sh_val);
+    \\
+;
+
+const qwen4_moe_prep_perm_src =
+    \\    const uint i = thread_position_in_grid.x;
+    \\    const uint ord = order[i];
+    \\    eids[i] = flat_idx[ord];
+    \\    src_rows[i] = ord >> 3u;
+    \\    inv_order[ord] = i;
+    \\
+;
+
+const qwen4_moe_gather_x_src =
+    \\    const uint d4 = thread_position_in_grid.x;
+    \\    const uint p = thread_position_in_grid.y;
+    \\    const uint row = src_rows[p];
+    \\    ((device bfloat4*)x_sorted)[(size_t)p * 512u + d4] = ((const device bfloat4*)x)[(size_t)row * 512u + d4];
+    \\
+;
+
+const qwen4_moe_combine_sorted_src =
+    \\    const uint d4 = thread_position_in_grid.x;
+    \\    const uint s = thread_position_in_grid.y;
+    \\    const device bfloat4* d_vec = (const device bfloat4*)d_sorted;
+    \\    float4 acc = float4(0.0f);
+    \\    #pragma unroll
+    \\    for (uint k = 0; k < 8; ++k) {
+    \\        uint row = inv_order[s * 8 + k];
+    \\        float4 dv = float4(d_vec[(size_t)row * 512u + d4]);
+    \\        acc += dv * weights_f32[s * 8 + k];
+    \\    }
+    \\    float seg = float(bfloat16_t(1.0f / (1.0f + metal::exp(-float(sh_gus[s * 1056 + 1024])))));
+    \\    const device bfloat4* sh_vec = (const device bfloat4*)sh_out;
+    \\    bfloat4 sh_g = bfloat4(float4(sh_vec[(size_t)s * 512u + d4]) * seg);
+    \\    bfloat4 r = bfloat4(float4(bfloat4(acc)) + float4(sh_g));
+    \\    ((device bfloat4*)out)[(size_t)s * 512u + d4] = r;
+    \\
+;
+
+const qwen4_moe_combine_ane_sorted_src =
+    \\    const uint d4 = thread_position_in_grid.x;
+    \\    const uint s = thread_position_in_grid.y;
+    \\    const device bfloat4* d_vec = (const device bfloat4*)d_sorted;
+    \\    float4 acc = float4(0.0f);
+    \\    #pragma unroll
+    \\    for (uint k = 0; k < 8; ++k) {
+    \\        uint row = inv_order[s * 8 + k];
+    \\        acc += float4(d_vec[(size_t)row * 512u + d4]) * weights_f32[s * 8 + k];
+    \\    }
+    \\    const size_t d0 = (size_t)d4 * 4u;
+    \\    float4 sh_val = float4(
+    \\        float(y_sh[(d0 + 0u) * 2432u + s]),
+    \\        float(y_sh[(d0 + 1u) * 2432u + s]),
+    \\        float(y_sh[(d0 + 2u) * 2432u + s]),
+    \\        float(y_sh[(d0 + 3u) * 2432u + s])
+    \\    );
+    \\    ((device bfloat4*)out)[(size_t)s * 512u + d4] = bfloat4(float4(bfloat4(acc)) + sh_val);
+    \\
+;
+
+const qwen4_moe_pack_experts_src =
+    \\    const uint tid = thread_position_in_threadgroup.x;
+    \\    const uint total_pairs = (uint)idx_flat_shape[0] * 8u;
+    \\    threadgroup uint tg_idx[64];
+    \\    if (tid < total_pairs) tg_idx[tid] = idx_flat[tid];
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\
+    \\    uint mask = 0u;
+    \\    uint slots = 0u;
+    \\    for (uint i = 0u; i < total_pairs; ++i) {
+    \\        if (tg_idx[i] == tid) {
+    \\            uint t = i >> 3u;
+    \\            uint k = i & 7u;
+    \\            mask |= (1u << t);
+    \\            slots |= (k << (4u * t));
+    \\        }
+    \\    }
+    \\    uint active = (mask != 0u) ? 1u : 0u;
+    \\    uint sg = tid >> 5u;
+    \\    uint lane = tid & 31u;
+    \\    uint sg_pos = metal::simd_prefix_exclusive_sum(active);
+    \\    uint sg_sum = metal::simd_sum(active);
+    \\    threadgroup uint tg_sg_sums[8];
+    \\    threadgroup uint tg_sg_off[8];
+    \\    threadgroup uint tg_total;
+    \\    if (lane == 0u) tg_sg_sums[sg] = sg_sum;
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    if (sg == 0u) {
+    \\        uint v = (lane < 8u) ? tg_sg_sums[lane] : 0u;
+    \\        uint off = metal::simd_prefix_exclusive_sum(v);
+    \\        uint tot = metal::simd_sum(v);
+    \\        if (lane < 8u) tg_sg_off[lane] = off;
+    \\        if (lane == 0u) tg_total = tot;
+    \\    }
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    if (active) {
+    \\        uint pos = tg_sg_off[sg] + sg_pos;
+    \\        u_experts[pos] = tid;
+    \\        u_masks[pos] = mask;
+    \\        u_slots[pos] = slots;
+    \\    }
+    \\    if (tid < 64u && tid >= tg_total) {
+    \\        u_experts[tid] = 0xFFFFFFFFu;
+    \\        u_masks[tid] = 0u;
+    \\        u_slots[tid] = 0u;
+    \\    }
+    \\
+;
+
+const qwen4_moe_gu_swiglu_sg8_src =
+    \\    const uint u = threadgroup_position_in_grid.y;
+    \\    const uint e = u_experts[u];
+    \\    if (e == 0xFFFFFFFFu) return;
+    \\
+    \\    const uint tid = thread_position_in_threadgroup.x;
+    \\    const uint sg = tid >> 5u;
+    \\    const uint lane = tid & 31u;
+    \\    threadgroup uint tg_toks[8];
+    \\    threadgroup uint tg_oslots[8];
+    \\    threadgroup uint tg_cnt;
+    \\    if (tid == 0u) {
+    \\        uint m = u_masks[u];
+    \\        uint sl = u_slots[u];
+    \\        uint cnt = 0u;
+    \\        while (m) {
+    \\            uint t = metal::ctz(m);
+    \\            m &= (m - 1u);
+    \\            tg_toks[cnt] = t;
+    \\            tg_oslots[cnt] = t * 8u + ((sl >> (4u * t)) & 7u);
+    \\            cnt++;
+    \\        }
+    \\        tg_cnt = cnt;
+    \\    }
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\
+    \\    const uint cnt = tg_cnt;
+    \\    const uint qid = lane >> 2u;
+    \\    const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
+    \\    const uint fn_ = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
+    \\    const bool r0 = fn_ < cnt;
+    \\    const bool r1 = (fn_ + 1u) < cnt;
+    \\    const uint kx = (fm >> 1u) * 8u + (fm & 1u) * 4u;
+    \\    const device bfloat* xb = (const device bfloat*)x;
+    \\    const device bfloat* x0 = xb + (size_t)tg_toks[min(fn_, cnt - 1u)] * 2048u + kx;
+    \\    const device bfloat* x1 = xb + (size_t)tg_toks[min(fn_ + 1u, cnt - 1u)] * 2048u + kx;
+    \\
+    \\    const long ng0 = (long)threadgroup_position_in_grid.x * 16 + (long)fm;
+    \\    const long row_g0 = (long)e * 1024 + ng0;
+    \\    const long row_g1 = row_g0 + 8;
+    \\    const long row_u0 = row_g0 + 512;
+    \\    const long row_u1 = row_u0 + 8;
+    \\    const int g_begin = int(sg) * 8;
+    \\    float2 out_g0 = float2(0.0f), out_g1 = float2(0.0f);
+    \\    float2 out_u0 = float2(0.0f), out_u1 = float2(0.0f);
+    \\
+    \\    for (int g = g_begin; g < g_begin + 8; ++g) {
+    \\        metal::simdgroup_matrix<float, 8, 8> acc_g0 = metal::simdgroup_matrix<float, 8, 8>(0.0f);
+    \\        metal::simdgroup_matrix<float, 8, 8> acc_g1 = metal::simdgroup_matrix<float, 8, 8>(0.0f);
+    \\        metal::simdgroup_matrix<float, 8, 8> acc_u0 = metal::simdgroup_matrix<float, 8, 8>(0.0f);
+    \\        metal::simdgroup_matrix<float, 8, 8> acc_u1 = metal::simdgroup_matrix<float, 8, 8>(0.0f);
+    \\        float2 xsum = float2(0.0f);
+    \\        const device uchar* wg0 = (const device uchar*)w_gu + row_g0 * 1024 + (long)g * 32;
+    \\        const device uchar* wg1 = wg0 + 8 * 1024;
+    \\        const device uchar* wu0 = (const device uchar*)w_gu + row_u0 * 1024 + (long)g * 32;
+    \\        const device uchar* wu1 = wu0 + 8 * 1024;
+    \\        for (int qd = 0; qd < 2; ++qd) {
+    \\            const int kq = g * 64 + qd * 32;
+    \\            const bfloat4 va = *((const device bfloat4*)(x0 + kq));
+    \\            const bfloat4 vb = *((const device bfloat4*)(x1 + kq));
+    \\            xsum += float2(float(va[0]) + float(va[1]) + float(va[2]) + float(va[3]),
+    \\                           float(vb[0]) + float(vb[1]) + float(vb[2]) + float(vb[3]));
+    \\            const uint wdg0 = ((const device uint*)(wg0 + qd * 16))[fn_ >> 1u];
+    \\            const uint wdg1 = ((const device uint*)(wg1 + qd * 16))[fn_ >> 1u];
+    \\            const uint wdu0 = ((const device uint*)(wu0 + qd * 16))[fn_ >> 1u];
+    \\            const uint wdu1 = ((const device uint*)(wu1 + qd * 16))[fn_ >> 1u];
+    \\            #pragma unroll
+    \\            for (int j = 0; j < 4; ++j) {
+    \\                metal::simdgroup_matrix<bfloat, 8, 8> ma, mb;
+    \\                mb.thread_elements()[0] = va[j];
+    \\                mb.thread_elements()[1] = vb[j];
+    \\                uint pr = ((wdg0 >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
+    \\                ma.thread_elements()[0] = as_type<bfloat>(ushort(pr));
+    \\                ma.thread_elements()[1] = as_type<bfloat>(ushort(pr >> 16));
+    \\                metal::simdgroup_multiply_accumulate(acc_g0, ma, mb, acc_g0);
+    \\                pr = ((wdg1 >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
+    \\                ma.thread_elements()[0] = as_type<bfloat>(ushort(pr));
+    \\                ma.thread_elements()[1] = as_type<bfloat>(ushort(pr >> 16));
+    \\                metal::simdgroup_multiply_accumulate(acc_g1, ma, mb, acc_g1);
+    \\                pr = ((wdu0 >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
+    \\                ma.thread_elements()[0] = as_type<bfloat>(ushort(pr));
+    \\                ma.thread_elements()[1] = as_type<bfloat>(ushort(pr >> 16));
+    \\                metal::simdgroup_multiply_accumulate(acc_u0, ma, mb, acc_u0);
+    \\                pr = ((wdu1 >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
+    \\                ma.thread_elements()[0] = as_type<bfloat>(ushort(pr));
+    \\                ma.thread_elements()[1] = as_type<bfloat>(ushort(pr >> 16));
+    \\                metal::simdgroup_multiply_accumulate(acc_u1, ma, mb, acc_u1);
+    \\            }
+    \\        }
+    \\        xsum += float2(metal::simd_shuffle_xor(xsum.x, 2), metal::simd_shuffle_xor(xsum.y, 2));
+    \\        xsum += float2(metal::simd_shuffle_xor(xsum.x, 4), metal::simd_shuffle_xor(xsum.y, 4));
+    \\        xsum += float2(metal::simd_shuffle_xor(xsum.x, 16), metal::simd_shuffle_xor(xsum.y, 16));
+    \\        { const float sc = float(sc_gu[row_g0 * 32 + g]); const float bi = float(bs_gu[row_g0 * 32 + g]); out_g0 += sc * float2(acc_g0.thread_elements()[0], acc_g0.thread_elements()[1]) + (bi - 128.0f * sc) * xsum; }
+    \\        { const float sc = float(sc_gu[row_g1 * 32 + g]); const float bi = float(bs_gu[row_g1 * 32 + g]); out_g1 += sc * float2(acc_g1.thread_elements()[0], acc_g1.thread_elements()[1]) + (bi - 128.0f * sc) * xsum; }
+    \\        { const float sc = float(sc_gu[row_u0 * 32 + g]); const float bi = float(bs_gu[row_u0 * 32 + g]); out_u0 += sc * float2(acc_u0.thread_elements()[0], acc_u0.thread_elements()[1]) + (bi - 128.0f * sc) * xsum; }
+    \\        { const float sc = float(sc_gu[row_u1 * 32 + g]); const float bi = float(bs_gu[row_u1 * 32 + g]); out_u1 += sc * float2(acc_u1.thread_elements()[0], acc_u1.thread_elements()[1]) + (bi - 128.0f * sc) * xsum; }
+    \\    }
+    \\    threadgroup float2 part[4 * 4 * 32];
+    \\    part[(0u * 4u + sg) * 32u + lane] = out_g0;
+    \\    part[(1u * 4u + sg) * 32u + lane] = out_u0;
+    \\    part[(2u * 4u + sg) * 32u + lane] = out_g1;
+    \\    part[(3u * 4u + sg) * 32u + lane] = out_u1;
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    if (sg == 0u) {
+    \\        #pragma unroll
+    \\        for (uint ci = 0u; ci < 2u; ++ci) {
+    \\            const uint bg = (ci * 2u) * 128u + lane;
+    \\            const uint bu = (ci * 2u + 1u) * 128u + lane;
+    \\            float2 tg = part[bg] + part[bg + 32u] + part[bg + 64u] + part[bg + 96u];
+    \\            float2 tu = part[bu] + part[bu + 32u] + part[bu + 64u] + part[bu + 96u];
+    \\            const size_t n_col = (size_t)(ng0 + (long)ci * 8);
+    \\            if (r0) {
+    \\                bfloat16_t ga = bfloat16_t(tg.x / (1.0f + metal::exp(-tg.x)));
+    \\                mid[(size_t)tg_oslots[fn_] * 512u + n_col] = bfloat16_t(float(ga) * float(bfloat16_t(tu.x)));
+    \\            }
+    \\            if (r1) {
+    \\                bfloat16_t ga = bfloat16_t(tg.y / (1.0f + metal::exp(-tg.y)));
+    \\                mid[(size_t)tg_oslots[fn_ + 1u] * 512u + n_col] = bfloat16_t(float(ga) * float(bfloat16_t(tu.y)));
+    \\            }
+    \\        }
+    \\    }
+    \\
+;
+
+const qwen4_moe_down_sg8_src =
+    \\    const uint u = threadgroup_position_in_grid.y;
+    \\    const uint e = u_experts[u];
+    \\    if (e == 0xFFFFFFFFu) return;
+    \\
+    \\    const uint tid = thread_position_in_threadgroup.x;
+    \\    const uint sg = tid >> 5u;
+    \\    const uint lane = tid & 31u;
+    \\    threadgroup uint tg_oslots[8];
+    \\    threadgroup uint tg_cnt;
+    \\    if (tid == 0u) {
+    \\        uint m = u_masks[u];
+    \\        uint sl = u_slots[u];
+    \\        uint cnt = 0u;
+    \\        while (m) {
+    \\            uint t = metal::ctz(m);
+    \\            m &= (m - 1u);
+    \\            tg_oslots[cnt] = t * 8u + ((sl >> (4u * t)) & 7u);
+    \\            cnt++;
+    \\        }
+    \\        tg_cnt = cnt;
+    \\    }
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\
+    \\    const uint cnt = tg_cnt;
+    \\    const uint qid = lane >> 2u;
+    \\    const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
+    \\    const uint fn_ = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
+    \\    const bool r0 = fn_ < cnt;
+    \\    const bool r1 = (fn_ + 1u) < cnt;
+    \\    const uint kx = (fm >> 1u) * 8u + (fm & 1u) * 4u;
+    \\    const device bfloat* mb_in = (const device bfloat*)mid;
+    \\    const device bfloat* x0 = mb_in + (size_t)tg_oslots[min(fn_, cnt - 1u)] * 512u + kx;
+    \\    const device bfloat* x1 = mb_in + (size_t)tg_oslots[min(fn_ + 1u, cnt - 1u)] * 512u + kx;
+    \\
+    \\    const long nbase = (long)threadgroup_position_in_grid.x * 32;
+    \\    const int g_begin = int(sg) * 2;
+    \\    float2 out0 = float2(0.0f), out1 = float2(0.0f), out2 = float2(0.0f), out3 = float2(0.0f);
+    \\
+    \\    for (int g = g_begin; g < g_begin + 2; ++g) {
+    \\        metal::simdgroup_matrix<float, 8, 8> acc0 = metal::simdgroup_matrix<float, 8, 8>(0.0f);
+    \\        metal::simdgroup_matrix<float, 8, 8> acc1 = metal::simdgroup_matrix<float, 8, 8>(0.0f);
+    \\        metal::simdgroup_matrix<float, 8, 8> acc2 = metal::simdgroup_matrix<float, 8, 8>(0.0f);
+    \\        metal::simdgroup_matrix<float, 8, 8> acc3 = metal::simdgroup_matrix<float, 8, 8>(0.0f);
+    \\        float2 xsum = float2(0.0f);
+    \\        const long r0_row = (long)e * 2048 + nbase + (long)fm;
+    \\        const device uchar* w0 = (const device uchar*)w_d + r0_row * 256 + (long)g * 32;
+    \\        const device uchar* w1 = w0 + 8 * 256;
+    \\        const device uchar* w2 = w0 + 16 * 256;
+    \\        const device uchar* w3 = w0 + 24 * 256;
+    \\        for (int qd = 0; qd < 2; ++qd) {
+    \\            const int kq = g * 64 + qd * 32;
+    \\            const bfloat4 va = *((const device bfloat4*)(x0 + kq));
+    \\            const bfloat4 vb = *((const device bfloat4*)(x1 + kq));
+    \\            xsum += float2(float(va[0]) + float(va[1]) + float(va[2]) + float(va[3]),
+    \\                           float(vb[0]) + float(vb[1]) + float(vb[2]) + float(vb[3]));
+    \\            const uint wd0 = ((const device uint*)(w0 + qd * 16))[fn_ >> 1u];
+    \\            const uint wd1 = ((const device uint*)(w1 + qd * 16))[fn_ >> 1u];
+    \\            const uint wd2 = ((const device uint*)(w2 + qd * 16))[fn_ >> 1u];
+    \\            const uint wd3 = ((const device uint*)(w3 + qd * 16))[fn_ >> 1u];
+    \\            #pragma unroll
+    \\            for (int j = 0; j < 4; ++j) {
+    \\                metal::simdgroup_matrix<bfloat, 8, 8> ma, mb;
+    \\                mb.thread_elements()[0] = va[j];
+    \\                mb.thread_elements()[1] = vb[j];
+    \\                uint pr = ((wd0 >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
+    \\                ma.thread_elements()[0] = as_type<bfloat>(ushort(pr));
+    \\                ma.thread_elements()[1] = as_type<bfloat>(ushort(pr >> 16));
+    \\                metal::simdgroup_multiply_accumulate(acc0, ma, mb, acc0);
+    \\                pr = ((wd1 >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
+    \\                ma.thread_elements()[0] = as_type<bfloat>(ushort(pr));
+    \\                ma.thread_elements()[1] = as_type<bfloat>(ushort(pr >> 16));
+    \\                metal::simdgroup_multiply_accumulate(acc1, ma, mb, acc1);
+    \\                pr = ((wd2 >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
+    \\                ma.thread_elements()[0] = as_type<bfloat>(ushort(pr));
+    \\                ma.thread_elements()[1] = as_type<bfloat>(ushort(pr >> 16));
+    \\                metal::simdgroup_multiply_accumulate(acc2, ma, mb, acc2);
+    \\                pr = ((wd3 >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
+    \\                ma.thread_elements()[0] = as_type<bfloat>(ushort(pr));
+    \\                ma.thread_elements()[1] = as_type<bfloat>(ushort(pr >> 16));
+    \\                metal::simdgroup_multiply_accumulate(acc3, ma, mb, acc3);
+    \\            }
+    \\        }
+    \\        xsum += float2(metal::simd_shuffle_xor(xsum.x, 2), metal::simd_shuffle_xor(xsum.y, 2));
+    \\        xsum += float2(metal::simd_shuffle_xor(xsum.x, 4), metal::simd_shuffle_xor(xsum.y, 4));
+    \\        xsum += float2(metal::simd_shuffle_xor(xsum.x, 16), metal::simd_shuffle_xor(xsum.y, 16));
+    \\        { const float sc = float(sc_d[(r0_row + 0) * 8 + g]); const float bi = float(bs_d[(r0_row + 0) * 8 + g]); out0 += sc * float2(acc0.thread_elements()[0], acc0.thread_elements()[1]) + (bi - 128.0f * sc) * xsum; }
+    \\        { const float sc = float(sc_d[(r0_row + 8) * 8 + g]); const float bi = float(bs_d[(r0_row + 8) * 8 + g]); out1 += sc * float2(acc1.thread_elements()[0], acc1.thread_elements()[1]) + (bi - 128.0f * sc) * xsum; }
+    \\        { const float sc = float(sc_d[(r0_row + 16) * 8 + g]); const float bi = float(bs_d[(r0_row + 16) * 8 + g]); out2 += sc * float2(acc2.thread_elements()[0], acc2.thread_elements()[1]) + (bi - 128.0f * sc) * xsum; }
+    \\        { const float sc = float(sc_d[(r0_row + 24) * 8 + g]); const float bi = float(bs_d[(r0_row + 24) * 8 + g]); out3 += sc * float2(acc3.thread_elements()[0], acc3.thread_elements()[1]) + (bi - 128.0f * sc) * xsum; }
+    \\    }
+    \\    threadgroup float2 part[4 * 4 * 32];
+    \\    part[(0u * 4u + sg) * 32u + lane] = out0;
+    \\    part[(1u * 4u + sg) * 32u + lane] = out1;
+    \\    part[(2u * 4u + sg) * 32u + lane] = out2;
+    \\    part[(3u * 4u + sg) * 32u + lane] = out3;
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    if (sg == 0u) {
+    \\        const long n0 = nbase + (long)fm;
+    \\        #pragma unroll
+    \\        for (uint ci = 0u; ci < 4u; ++ci) {
+    \\            const uint b = ci * 128u + lane;
+    \\            const float2 t = part[b] + part[b + 32u] + part[b + 64u] + part[b + 96u];
+    \\            if (r0) d_out[(size_t)tg_oslots[fn_] * 2048u + (size_t)(n0 + (long)ci * 8)] = bfloat16_t(t.x);
+    \\            if (r1) d_out[(size_t)tg_oslots[fn_ + 1u] * 2048u + (size_t)(n0 + (long)ci * 8)] = bfloat16_t(t.y);
+    \\        }
+    \\    }
     \\
 ;
 
@@ -1365,6 +2279,13 @@ const MoeKernels = struct {
     swiglu_split_sh: c.c.mlx_fast_metal_kernel,
     moe_combine: c.c.mlx_fast_metal_kernel,
     moe_combine_ane: c.c.mlx_fast_metal_kernel,
+    prep_perm: c.c.mlx_fast_metal_kernel,
+    gather_x: c.c.mlx_fast_metal_kernel,
+    moe_combine_sorted: c.c.mlx_fast_metal_kernel,
+    moe_combine_ane_sorted: c.c.mlx_fast_metal_kernel,
+    pack_experts: c.c.mlx_fast_metal_kernel,
+    gu_swiglu_sg8: c.c.mlx_fast_metal_kernel,
+    down_sg8: c.c.mlx_fast_metal_kernel,
 };
 
 var qwen4_moe_kernels: ?MoeKernels = null;
@@ -1393,7 +2314,48 @@ fn getQwen4MoeKernels() ?MoeKernels {
         qwen4_moe_kernels_broken = true;
         return null;
     };
-    qwen4_moe_kernels = .{ .router_topk8 = k0, .swiglu_split = k1, .swiglu_split_sh = k1b, .moe_combine = k2, .moe_combine_ane = k3 };
+    const k3a = buildMlxKernel("qwen4_moe_prep_perm", &.{ "flat_idx", "order" }, &.{ "eids", "src_rows", "inv_order" }, qwen4_moe_prep_perm_src) catch {
+        qwen4_moe_kernels_broken = true;
+        return null;
+    };
+    const k3g = buildMlxKernel("qwen4_moe_gather_x", &.{ "x", "src_rows" }, &.{"x_sorted"}, qwen4_moe_gather_x_src) catch {
+        qwen4_moe_kernels_broken = true;
+        return null;
+    };
+    const k3b = buildMlxKernel("qwen4_moe_combine_sorted", &.{ "d_sorted", "inv_order", "weights_f32", "sh_out", "sh_gus" }, &.{"out"}, qwen4_moe_combine_sorted_src) catch {
+        qwen4_moe_kernels_broken = true;
+        return null;
+    };
+    const k3c = buildMlxKernel("qwen4_moe_combine_ane_sorted", &.{ "d_sorted", "inv_order", "weights_f32", "y_sh" }, &.{"out"}, qwen4_moe_combine_ane_sorted_src) catch {
+        qwen4_moe_kernels_broken = true;
+        return null;
+    };
+    const k4 = buildMlxKernel("qwen4_moe_pack_experts", &.{"idx_flat"}, &.{ "u_experts", "u_masks", "u_slots" }, qwen4_moe_pack_experts_src) catch {
+        qwen4_moe_kernels_broken = true;
+        return null;
+    };
+    const k5 = buildMlxKernel("qwen4_moe_gu_swiglu_sg8", &.{ "x", "u_experts", "u_masks", "u_slots", "w_gu", "sc_gu", "bs_gu" }, &.{"mid"}, qwen4_moe_gu_swiglu_sg8_src) catch {
+        qwen4_moe_kernels_broken = true;
+        return null;
+    };
+    const k6 = buildMlxKernel("qwen4_moe_down_sg8", &.{ "mid", "u_experts", "u_masks", "u_slots", "w_d", "sc_d", "bs_d" }, &.{"d_out"}, qwen4_moe_down_sg8_src) catch {
+        qwen4_moe_kernels_broken = true;
+        return null;
+    };
+    qwen4_moe_kernels = .{
+        .router_topk8 = k0,
+        .swiglu_split = k1,
+        .swiglu_split_sh = k1b,
+        .moe_combine = k2,
+        .moe_combine_ane = k3,
+        .prep_perm = k3a,
+        .gather_x = k3g,
+        .moe_combine_sorted = k3b,
+        .moe_combine_ane_sorted = k3c,
+        .pack_experts = k4,
+        .gu_swiglu_sg8 = k5,
+        .down_sg8 = k6,
+    };
     return qwen4_moe_kernels.?;
 }
 
@@ -1597,27 +2559,69 @@ pub const Qwen4MoE = struct {
             defer weights_f32.deinit();
 
             var d_out: Array = undefined;
+            var sorted_inv_order: ?Array = null;
+            defer if (sorted_inv_order) |*inv| inv.deinit();
             if (s > 8) {
-                // Sorted gather_qmm path for verify (S=8) and prefill (S=256):
-                // groups tokens by expert ID so MLX runs tiled sorted MoE GEMM!
+                // Sorted gather_qmm path for prefill:
+                // keep x_sorted contiguous so MLX uses its fast tiled gather_qmm_rhs kernel,
+                // fuse eids/src_rows/inv_order into 1 Metal kernel (no 2nd argsort),
+                // and gather d_sorted directly inside bfloat4 moe_combine_sorted (no 33.5MB d_out copy).
                 const pairs = s * 8;
                 var flat_idx = try ops.reshape(ctx, idx_flat, &[_]i32{pairs});
                 defer flat_idx.deinit();
                 var order = try sort_mod.argsortAxis(ctx, flat_idx, 0);
                 defer order.deinit();
-                var inv_order = try sort_mod.argsortAxis(ctx, order, 0);
-                defer inv_order.deinit();
-                var eids = try shape_mod.take(ctx, flat_idx, order);
+
+                var eids: Array = undefined;
+                var src_rows: Array = undefined;
+                {
+                    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, pairs, 1, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(pairs, 256), 1, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{pairs}, 1, c.c.MLX_UINT32));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{pairs}, 1, c.c.MLX_UINT32));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{pairs}, 1, c.c.MLX_UINT32));
+                    const in_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(in_v);
+                    try c.check(c.c.mlx_vector_array_append_value(in_v, flat_idx.inner));
+                    try c.check(c.c.mlx_vector_array_append_value(in_v, order.inner));
+                    var out_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(out_v);
+                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.prep_perm, in_v, cfg, ctx.stream.inner));
+                    var h0 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                    errdefer _ = c.c.mlx_array_free(h0);
+                    var h1 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h1, out_v, 1));
+                    errdefer _ = c.c.mlx_array_free(h1);
+                    var h2 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h2, out_v, 2));
+                    eids = Array.fromHandle(h0);
+                    src_rows = Array.fromHandle(h1);
+                    sorted_inv_order = Array.fromHandle(h2);
+                }
                 defer eids.deinit();
-                var k_sc = try ops.scalarI32(ctx, 8);
-                defer k_sc.deinit();
-                var order_i = try ops.astype(ctx, order, .int32);
-                defer order_i.deinit();
-                var src_rows = try math_mod.floorDivide(ctx, order_i, k_sc);
                 defer src_rows.deinit();
-                var x_rows = try ops.reshape(ctx, x, &[_]i32{ s, 1, self.hidden_size });
-                defer x_rows.deinit();
-                var x_sorted = try shape_mod.takeAxis(ctx, x_rows, src_rows, 0); // [pairs, 1, 2048]
+
+                var x_sorted: Array = undefined;
+                {
+                    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 512, pairs, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ pairs, 1, 2048 }, 3, c.c.MLX_BFLOAT16));
+                    const in_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(in_v);
+                    try c.check(c.c.mlx_vector_array_append_value(in_v, x.inner));
+                    try c.check(c.c.mlx_vector_array_append_value(in_v, src_rows.inner));
+                    var out_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(out_v);
+                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.gather_x, in_v, cfg, ctx.stream.inner));
+                    var h0 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                    x_sorted = Array.fromHandle(h0);
+                }
                 defer x_sorted.deinit();
 
                 var gu_sorted = try self.switch_gate_up.gather(ctx, x_sorted, eids, true); // [pairs, 1, 1024]
@@ -1627,8 +2631,8 @@ pub const Qwen4MoE = struct {
                 {
                     const cfg = c.c.mlx_fast_metal_kernel_config_new();
                     defer c.c.mlx_fast_metal_kernel_config_free(cfg);
-                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 512, pairs, 1));
-                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 128, pairs, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
                     try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ pairs, 1, 512 }, 3, c.c.MLX_BFLOAT16));
                     const in_v = c.c.mlx_vector_array_new();
                     defer _ = c.c.mlx_vector_array_free(in_v);
@@ -1642,9 +2646,102 @@ pub const Qwen4MoE = struct {
                 }
                 defer mid_sorted.deinit();
 
-                var d_sorted = try self.switch_down.gather(ctx, mid_sorted, eids, true); // [pairs, 1, 2048]
-                defer d_sorted.deinit();
-                d_out = try shape_mod.takeAxis(ctx, d_sorted, inv_order, 0); // [pairs, 1, 2048]
+                d_out = try self.switch_down.gather(ctx, mid_sorted, eids, true); // [pairs, 1, 2048] (stays sorted!)
+            } else if (s >= 2 and s <= 8 and
+                self.switch_gate_up.bits == 4 and self.switch_gate_up.group_size == 64 and
+                self.switch_down.bits == 4 and self.switch_down.group_size == 64 and
+                self.switch_gate_up.scales != null and self.switch_gate_up.biases != null and
+                self.switch_down.scales != null and self.switch_down.biases != null)
+            {
+                // Hardware SG8 MMA unique-expert grouped Q4 MoE for verify (S=2..8):
+                // reads each active expert's 4-bit weights ONCE across all tokens that
+                // routed to it, computing all 1..8 tokens simultaneously via simdgroup_matrix,
+                // and fuses gate+up+SwiGLU in-register!
+                const max_u: i32 = s * 8;
+                var u_experts: Array = undefined;
+                var u_masks: Array = undefined;
+                var u_slots: Array = undefined;
+                {
+                    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 256, 1, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{64}, 1, c.c.MLX_UINT32));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{64}, 1, c.c.MLX_UINT32));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{64}, 1, c.c.MLX_UINT32));
+                    const in_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(in_v);
+                    try c.check(c.c.mlx_vector_array_append_value(in_v, idx_flat.inner));
+                    var out_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(out_v);
+                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.pack_experts, in_v, cfg, ctx.stream.inner));
+                    var h0 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                    errdefer _ = c.c.mlx_array_free(h0);
+                    var h1 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h1, out_v, 1));
+                    errdefer _ = c.c.mlx_array_free(h1);
+                    var h2 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h2, out_v, 2));
+                    u_experts = Array.fromHandle(h0);
+                    u_masks = Array.fromHandle(h1);
+                    u_slots = Array.fromHandle(h2);
+                }
+                defer u_experts.deinit();
+                defer u_masks.deinit();
+                defer u_slots.deinit();
+
+                var mid: Array = undefined;
+                {
+                    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 32 * 128, max_u, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ s, 8, 1, 512 }, 4, c.c.MLX_BFLOAT16));
+                    const in_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(in_v);
+                    for ([_]Array{
+                        x,
+                        u_experts,
+                        u_masks,
+                        u_slots,
+                        self.switch_gate_up.weight,
+                        self.switch_gate_up.scales.?,
+                        self.switch_gate_up.biases.?,
+                    }) |inp| try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
+                    var out_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(out_v);
+                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.gu_swiglu_sg8, in_v, cfg, ctx.stream.inner));
+                    var h0 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                    mid = Array.fromHandle(h0);
+                }
+                defer mid.deinit();
+
+                {
+                    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 64 * 128, max_u, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ s, 8, 1, 2048 }, 4, c.c.MLX_BFLOAT16));
+                    const in_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(in_v);
+                    for ([_]Array{
+                        mid,
+                        u_experts,
+                        u_masks,
+                        u_slots,
+                        self.switch_down.weight,
+                        self.switch_down.scales.?,
+                        self.switch_down.biases.?,
+                    }) |inp| try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
+                    var out_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(out_v);
+                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.down_sg8, in_v, cfg, ctx.stream.inner));
+                    var h0 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                    d_out = Array.fromHandle(h0);
+                }
             } else {
                 var x_exp = try ops.reshape(ctx, x, &[_]i32{ s, 1, 1, self.hidden_size });
                 defer x_exp.deinit();
@@ -1657,8 +2754,8 @@ pub const Qwen4MoE = struct {
                 {
                     const cfg = c.c.mlx_fast_metal_kernel_config_new();
                     defer c.c.mlx_fast_metal_kernel_config_free(cfg);
-                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 512, s * 8, 1));
-                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 128, s * 8, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
                     try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ s, 8, 1, 512 }, 4, c.c.MLX_BFLOAT16));
                     const in_v = c.c.mlx_vector_array_new();
                     defer _ = c.c.mlx_vector_array_free(in_v);
@@ -1684,16 +2781,23 @@ pub const Qwen4MoE = struct {
                 defer y_sh.deinit();
                 const cfg = c.c.mlx_fast_metal_kernel_config_new();
                 defer c.c.mlx_fast_metal_kernel_config_free(cfg);
-                try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 2048, s, 1));
+                const gx_ane: i32 = if (sorted_inv_order != null) 512 else 2048;
+                try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, gx_ane, s, 1));
                 try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
                 try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 2048 }, 3, c.c.MLX_BFLOAT16));
                 const in_v = c.c.mlx_vector_array_new();
                 defer _ = c.c.mlx_vector_array_free(in_v);
-                for ([_]Array{ d_out, weights_f32, y_sh }) |inp|
-                    try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
+                if (sorted_inv_order) |inv| {
+                    for ([_]Array{ d_out, inv, weights_f32, y_sh }) |inp|
+                        try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
+                } else {
+                    for ([_]Array{ d_out, weights_f32, y_sh }) |inp|
+                        try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
+                }
                 var out_v = c.c.mlx_vector_array_new();
                 defer _ = c.c.mlx_vector_array_free(out_v);
-                try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.moe_combine_ane, in_v, cfg, ctx.stream.inner));
+                const comb_k = if (sorted_inv_order != null) mk.moe_combine_ane_sorted else mk.moe_combine_ane;
+                try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, comb_k, in_v, cfg, ctx.stream.inner));
                 var h0 = c.c.mlx_array_new();
                 try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
                 return Array.fromHandle(h0);
@@ -1727,16 +2831,23 @@ pub const Qwen4MoE = struct {
             // Fused weighted MoE sum + sigmoid-gated shared expert add
             const cfg = c.c.mlx_fast_metal_kernel_config_new();
             defer c.c.mlx_fast_metal_kernel_config_free(cfg);
-            try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 2048, s, 1));
+            const gx: i32 = if (sorted_inv_order != null) 512 else 2048;
+            try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, gx, s, 1));
             try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
             try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, s, 2048 }, 3, c.c.MLX_BFLOAT16));
             const in_v = c.c.mlx_vector_array_new();
             defer _ = c.c.mlx_vector_array_free(in_v);
-            for ([_]Array{ d_out, weights_f32, sh_out, sh_gu_out }) |inp|
-                try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
+            if (sorted_inv_order) |inv| {
+                for ([_]Array{ d_out, inv, weights_f32, sh_out, sh_gu_out }) |inp|
+                    try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
+            } else {
+                for ([_]Array{ d_out, weights_f32, sh_out, sh_gu_out }) |inp|
+                    try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
+            }
             var out_v = c.c.mlx_vector_array_new();
             defer _ = c.c.mlx_vector_array_free(out_v);
-            try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.moe_combine, in_v, cfg, ctx.stream.inner));
+            const comb_k = if (sorted_inv_order != null) mk.moe_combine_sorted else mk.moe_combine;
+            try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, comb_k, in_v, cfg, ctx.stream.inner));
             var h0 = c.c.mlx_array_new();
             try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
             return Array.fromHandle(h0);
@@ -1871,6 +2982,7 @@ pub const LayerVerifyCache = struct {
     v_f32: ?Array = null,
     in_all: ?Array = null,
     ple_c_in: ?Array = null,
+    full_raw_k: ?Array = null,
 
     pub fn deinit(self: *LayerVerifyCache) void {
         if (self.q_norm) |*a| a.deinit();
@@ -1878,23 +2990,28 @@ pub const LayerVerifyCache = struct {
         if (self.v_f32) |*a| a.deinit();
         if (self.in_all) |*a| a.deinit();
         if (self.ple_c_in) |*a| a.deinit();
+        if (self.full_raw_k) |*a| a.deinit();
     }
 };
 
 pub const Qwen4VerifyOut = struct {
-    logits: Array, // [1, L, V]
+    logits: ?Array = null, // [1, L, V] (null when used_native == true)
     tap_hidden: ?Array = null, // [1, L, 5*H]
-    pre_snap: Qwen4StateSnapshot,
+    pre_snap: ?Qwen4StateSnapshot = null,
     replay_cache: []LayerVerifyCache,
     ids: []u32,
     allocator: std.mem.Allocator,
+    used_native: bool = false,
+    native_argmax: [8]i32 = .{0} ** 8,
+    native_tap_ptr: ?*const anyopaque = null,
+    native_full_raw_k: [16]?*const anyopaque = .{null} ** 16,
 
     pub fn deinit(self: *Qwen4VerifyOut) void {
-        self.logits.deinit();
+        if (self.logits) |*lg| lg.deinit();
         if (self.tap_hidden) |*th| th.deinit();
-        self.pre_snap.deinit();
+        if (self.pre_snap) |*ps| ps.deinit();
         for (self.replay_cache) |*rc| rc.deinit();
-        self.allocator.free(self.replay_cache);
+        if (self.replay_cache.len > 0) self.allocator.free(self.replay_cache);
         self.allocator.free(self.ids);
     }
 };
@@ -1910,9 +3027,15 @@ pub const Qwen4ServingModel = struct {
     states: []LayerState,
     rope_delta: i32 = 0,
     ane: ?*qwen4_ane_mod.Qwen4Ane = null,
+    ane_out: ?*qwen4_ane_mod.Qwen4Ane = null,
     ane_sh: ?*qwen4_ane_mod.Qwen4AneSh = null,
     ane_min_tokens: usize = 2 * qwen4_ane_mod.min_rows,
     ane_gdn_idx: [40]i32 = .{-1} ** 40,
+    native_verify: ?*qwen4_nv.Qwen4NativeEngine = null,
+    native_verify_broken: bool = false,
+    native_shared_dev: ?*anyopaque = null,
+    native_shared_queue: ?*anyopaque = null,
+    native_states_evaled: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, ctx: EagerContext, model_path: []const u8, io: std.Io) !Qwen4ServingModel {
         const cfg_path = try std.fs.path.join(allocator, &.{ model_path, "config.json" });
@@ -2083,12 +3206,23 @@ pub const Qwen4ServingModel = struct {
                 }
             }
         }
+        qsa_mod.warmKernels(allocator, ctx);
+        model.warmAnePrefillKernels();
         return model;
     }
 
+    pub fn setNativeSharedCtx(self: *Qwen4ServingModel, dev: ?*anyopaque, queue: ?*anyopaque) void {
+        self.native_shared_dev = dev;
+        self.native_shared_queue = queue;
+    }
+
     pub fn deinit(self: *Qwen4ServingModel) void {
+        if (self.native_verify) |nv| qwen4_nv.qwen4_native_destroy(nv);
+        self.native_verify = null;
         if (self.ane) |a| qwen4_ane_mod.qwen4_ane_destroy(a);
         self.ane = null;
+        if (self.ane_out) |a| qwen4_ane_mod.qwen4_ane_destroy(a);
+        self.ane_out = null;
         if (self.ane_sh) |a| qwen4_ane_mod.qwen4_ane_sh_destroy(a);
         self.ane_sh = null;
         for (self.layers) |*l| l.deinit();
@@ -2102,16 +3236,39 @@ pub const Qwen4ServingModel = struct {
     }
 
     pub fn reset(self: *Qwen4ServingModel) void {
+        if (self.native_verify) |eng| qwen4_nv.qwen4_native_sync(eng);
         for (self.states) |*st| st.reset();
         self.rope_delta = 0;
+        self.native_states_evaled = false;
     }
 
     var ane_unpack_kernel: ?c.c.mlx_fast_metal_kernel = null;
     const ane_unpack_source =
-        \\    uint r = thread_position_in_grid.x;
-        \\    uint col = thread_position_in_grid.y;
-        \\    if (r >= (uint)ROWS) return;
-        \\    out[(size_t)r * 12352u + col] = bfloat16_t(float(y[(size_t)col * 1024u + r]));
+        \\    const uint rows = (uint)params[0];
+        \\    const uint out_dim = (uint)params[1];
+        \\    const uint r_base = threadgroup_position_in_grid.x * 32u;
+        \\    const uint c_base = threadgroup_position_in_grid.y * 32u;
+        \\    const uint lane = thread_position_in_threadgroup.x;
+        \\    const uint sg = thread_position_in_threadgroup.y;
+        \\    threadgroup bfloat16_t tile[32][33];
+        \\    const uint r_in = r_base + lane;
+        \\    if (r_in < rows) {
+        \\        #pragma unroll
+        \\        for (uint k = 0u; k < 4u; ++k) {
+        \\            const uint lc = sg + k * 8u;
+        \\            tile[lane][lc] = bfloat16_t(float(y[(size_t)(c_base + lc) * 2432u + r_in]));
+        \\        }
+        \\    }
+        \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\    const uint col = c_base + lane;
+        \\    #pragma unroll
+        \\    for (uint k = 0u; k < 4u; ++k) {
+        \\        const uint lr = sg + k * 8u;
+        \\        const uint r_out = r_base + lr;
+        \\        if (r_out < rows) {
+        \\            out[(size_t)r_out * (size_t)out_dim + col] = tile[lr][lane];
+        \\        }
+        \\    }
     ;
 
     fn aneNoopDeleter(_: ?*anyopaque) callconv(.c) void {}
@@ -2121,30 +3278,37 @@ pub const Qwen4ServingModel = struct {
         return Array.fromHandle(c.c.mlx_array_new_data_managed(ptr, &[_]i32{n}, 1, c.c.MLX_FLOAT16, aneNoopDeleter));
     }
 
-    fn aneUnpackOut(self: *Qwen4ServingModel, half: c_int, rows: i32) !Array {
-        const s = self.ane.?;
+    fn aneUnpackOut(self: *Qwen4ServingModel, half: c_int, rows: i32, out_dim: i32) !Array {
+        return self.aneUnpackFrom(self.ane.?, half, rows, out_dim);
+    }
+
+    fn aneUnpackFrom(self: *Qwen4ServingModel, eng: *qwen4_ane_mod.Qwen4Ane, half: c_int, rows: i32, out_dim: i32) !Array {
         var y_bytes: usize = 0;
-        const y = aneSurface(qwen4_ane_mod.qwen4_ane_output(s, half, &y_bytes), y_bytes);
+        const y = aneSurface(qwen4_ane_mod.qwen4_ane_output(eng, half, &y_bytes), y_bytes);
         defer y.deinit();
         if (ane_unpack_kernel == null) {
             const in_vec = c.c.mlx_vector_string_new();
             defer _ = c.c.mlx_vector_string_free(in_vec);
             try c.check(c.c.mlx_vector_string_append_value(in_vec, "y"));
+            try c.check(c.c.mlx_vector_string_append_value(in_vec, "params"));
             const out_vec = c.c.mlx_vector_string_new();
             defer _ = c.c.mlx_vector_string_free(out_vec);
             try c.check(c.c.mlx_vector_string_append_value(out_vec, "out"));
             ane_unpack_kernel = c.c.mlx_fast_metal_kernel_new("dmlx_q4_ane_unpack", in_vec, out_vec, ane_unpack_source, "", true, false);
         }
+        var params = try Array.fromData(self.allocator, i32, &[_]i32{ rows, out_dim }, &[_]i32{2});
+        defer params.deinit();
         const cfg = c.c.mlx_fast_metal_kernel_config_new();
         defer c.c.mlx_fast_metal_kernel_config_free(cfg);
         const rows_pad: i32 = @divTrunc(rows + 31, 32) * 32;
-        try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, rows_pad, @intCast(qwen4_ane_mod.out_dim), 1));
+        const col_grid: i32 = @divExact(out_dim, 32) * 8;
+        try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, rows_pad, col_grid, 1));
         try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 8, 1));
-        try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ROWS", rows));
-        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, rows, @intCast(qwen4_ane_mod.out_dim) }, 3, c.c.MLX_BFLOAT16));
+        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, rows, out_dim }, 3, c.c.MLX_BFLOAT16));
         const in_arr = c.c.mlx_vector_array_new();
         defer _ = c.c.mlx_vector_array_free(in_arr);
         try c.check(c.c.mlx_vector_array_append_value(in_arr, y.inner));
+        try c.check(c.c.mlx_vector_array_append_value(in_arr, params.inner));
         var out_arr = c.c.mlx_vector_array_new();
         defer _ = c.c.mlx_vector_array_free(out_arr);
         try c.check(c.c.mlx_fast_metal_kernel_apply(&out_arr, ane_unpack_kernel.?, in_arr, cfg, self.ctx.stream.inner));
@@ -2153,27 +3317,86 @@ pub const Qwen4ServingModel = struct {
         return Array.fromHandle(h);
     }
 
+    /// Pre-compiles ANE prefill Metal PSOs (`dmlx_q4_ane_unpack` and `qwen4_moe_combine_ane_sorted`)
+    /// at model load so the first long-prompt request pays zero Metal shader JIT latency.
+    fn warmAnePrefillKernels(self: *Qwen4ServingModel) void {
+        if (self.ane != null) {
+            if (self.aneUnpackFrom(self.ane.?, 0, 1, 32)) |u| {
+                defer u.deinit();
+                eval_mod.eval(u) catch |err| {
+                    std.log.debug("[qwen4] warm aneUnpackFrom failed: {}", .{err});
+                };
+            } else |_| {}
+        }
+        if (self.ane_sh) |sh| {
+            if (getQwen4MoeKernels()) |mk| {
+                var yb: usize = 0;
+                const y_ptr = qwen4_ane_mod.qwen4_ane_sh_output(sh, 0, &yb);
+                var y_sh = aneSurface(y_ptr, yb);
+                defer y_sh.deinit();
+                var d_s = Array.zeros(self.allocator, &[_]i32{ 8, 1, 2048 }, .bfloat16) catch return;
+                defer d_s.deinit();
+                var inv = Array.zeros(self.allocator, &[_]i32{8}, .uint32) catch return;
+                defer inv.deinit();
+                var wf = Array.zeros(self.allocator, &[_]i32{ 1, 1, 8 }, .float32) catch return;
+                defer wf.deinit();
+                const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                _ = c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 512, 1, 1);
+                _ = c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1);
+                _ = c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, 1, 2048 }, 3, c.c.MLX_BFLOAT16);
+                const in_v = c.c.mlx_vector_array_new();
+                defer _ = c.c.mlx_vector_array_free(in_v);
+                for ([_]Array{ d_s, inv, wf, y_sh }) |inp|
+                    _ = c.c.mlx_vector_array_append_value(in_v, inp.inner);
+                var out_v = c.c.mlx_vector_array_new();
+                defer _ = c.c.mlx_vector_array_free(out_v);
+                if (c.c.mlx_fast_metal_kernel_apply(&out_v, mk.moe_combine_ane_sorted, in_v, cfg, self.ctx.stream.inner) == 0) {
+                    var h0 = c.c.mlx_array_new();
+                    if (c.c.mlx_vector_array_get(&h0, out_v, 0) == 0) {
+                        var o = Array.fromHandle(h0);
+                        defer o.deinit();
+                        eval_mod.eval(o) catch |err| {
+                            std.log.debug("[qwen4] warm moe_combine_ane_sorted failed: {}", .{err});
+                        };
+                    }
+                }
+            }
+        }
+    }
+
     fn anePrepare(self: *Qwen4ServingModel, gdn_idx: i32) !void {
-        if (qwen4_ane_mod.qwen4_ane_prepare(self.ane.?, gdn_idx, gdn_idx & 1, ane_split_mod.commandBuffer(self.ctx.stream.inner)) != 0)
+        return self.anePrepareOn(self.ane.?, gdn_idx);
+    }
+
+    fn anePrepareOn(self: *Qwen4ServingModel, eng: *qwen4_ane_mod.Qwen4Ane, layer_idx: i32) !void {
+        if (qwen4_ane_mod.qwen4_ane_prepare(eng, layer_idx, layer_idx & 1, ane_split_mod.commandBuffer(self.ctx.stream.inner)) != 0)
             return error.Qwen4AnePrepare;
     }
 
     fn aneSubmit(self: *Qwen4ServingModel, half: c_int, gdn_idx: i32, x: Array, keep: *std.ArrayList(Array)) !void {
-        const s = self.ane.?;
+        return self.aneSubmitOn(self.ane.?, half, gdn_idx, x, keep);
+    }
+
+    fn aneSubmitOn(self: *Qwen4ServingModel, eng: *qwen4_ane_mod.Qwen4Ane, half: c_int, layer_idx: i32, x: Array, keep: *std.ArrayList(Array)) !void {
         const xc = try shape_mod.contiguous(self.ctx, x);
         try keep.append(self.allocator, xc);
         try eval_mod.asyncEval(self.allocator, &[_]Array{xc});
         const ptr = c.c.mlx_array_data_uint8(xc.inner) orelse return error.Qwen4AneInput;
         const rows: c_int = @intCast(x.shape()[1]);
-        if (qwen4_ane_mod.qwen4_ane_pack(s, half, ptr, c.c.mlx_array_nbytes(xc.inner), rows, ane_split_mod.commandBuffer(self.ctx.stream.inner)) != 0)
+        if (qwen4_ane_mod.qwen4_ane_pack(eng, half, ptr, c.c.mlx_array_nbytes(xc.inner), rows, ane_split_mod.commandBuffer(self.ctx.stream.inner)) != 0)
             return error.Qwen4AnePack;
         ane_split_mod.commit(self.ctx.stream.inner);
-        if (qwen4_ane_mod.qwen4_ane_queue(s, half, gdn_idx & 1, rows) != 0)
+        if (qwen4_ane_mod.qwen4_ane_queue(eng, half, layer_idx & 1, rows) != 0)
             return error.Qwen4AneQueue;
     }
 
     fn aneWait(self: *Qwen4ServingModel, half: c_int) !void {
-        if (qwen4_ane_mod.qwen4_ane_encode_wait(self.ane.?, half, ane_split_mod.commandBuffer(self.ctx.stream.inner)) != 0)
+        return self.aneWaitOn(self.ane.?, half);
+    }
+
+    fn aneWaitOn(self: *Qwen4ServingModel, eng: *qwen4_ane_mod.Qwen4Ane, half: c_int) !void {
+        if (qwen4_ane_mod.qwen4_ane_encode_wait(eng, half, ane_split_mod.commandBuffer(self.ctx.stream.inner)) != 0)
             return error.Qwen4AneWait;
     }
 
@@ -2183,41 +3406,37 @@ pub const Qwen4ServingModel = struct {
         _ = c.c.mlx_synchronize(self.ctx.stream.inner);
         if (self.ane) |a| qwen4_ane_mod.qwen4_ane_destroy(a);
         self.ane = null;
+        if (self.ane_out) |a| qwen4_ane_mod.qwen4_ane_destroy(a);
+        self.ane_out = null;
         if (self.ane_sh) |a| qwen4_ane_mod.qwen4_ane_sh_destroy(a);
         self.ane_sh = null;
     }
 
     fn initAne(self: *Qwen4ServingModel, enable_shared: bool) !void {
         if (self.layers.len != 40 or self.cfg.hidden_size != qwen4_ane_mod.hidden) return error.UnsupportedShape;
-        var views: [30]q38_nv.Qwen38Q4View = undefined;
-        var n_gdn: usize = 0;
+        var views: [40]q38_nv.Qwen38Q4View = undefined;
         for (self.layers, 0..) |*l, li| {
-            switch (l.mixer) {
-                .linear => |*lin| {
-                    if (n_gdn >= 30) return error.UnsupportedShape;
-                    const q = lin.in_proj_all;
-                    if (q.bits != 4 or q.group_size != 64 or q.scales == null or q.biases == null) return error.UnsupportedQuant;
-                    try q.weight.eval();
-                    try q.scales.?.eval();
-                    try q.biases.?.eval();
-                    views[n_gdn] = .{
-                        .w = try q38_nv.tensorView(q.weight),
-                        .scales = try q38_nv.tensorView(q.scales.?),
-                        .biases = try q38_nv.tensorView(q.biases.?),
-                        .k = @intCast(qwen4_ane_mod.hidden),
-                        .n = @intCast(qwen4_ane_mod.out_dim),
-                    };
-                    self.ane_gdn_idx[li] = @intCast(n_gdn);
-                    n_gdn += 1;
-                },
-                .full => {
-                    self.ane_gdn_idx[li] = -1;
-                },
-            }
+            const q = switch (l.mixer) {
+                .linear => |*lin| lin.in_proj_all,
+                .full => |*fa| fa.qkv_idx_proj,
+            };
+            const n_out: usize = @intCast(q.weight.shape()[0]);
+            if (q.bits != 4 or q.group_size != 64 or q.scales == null or q.biases == null or n_out > qwen4_ane_mod.out_dim)
+                return error.UnsupportedQuant;
+            try q.weight.eval();
+            try q.scales.?.eval();
+            try q.biases.?.eval();
+            views[li] = .{
+                .w = try q38_nv.tensorView(q.weight),
+                .scales = try q38_nv.tensorView(q.scales.?),
+                .biases = try q38_nv.tensorView(q.biases.?),
+                .k = @intCast(qwen4_ane_mod.hidden),
+                .n = @intCast(n_out),
+            };
+            self.ane_gdn_idx[li] = @intCast(li);
         }
-        if (n_gdn != 30) return error.UnsupportedShape;
         const mil = @embedFile("../metal_infer/qwen4_ane_qkvz.mil");
-        self.ane = qwen4_ane_mod.qwen4_ane_create(&views, @intCast(n_gdn), mil.ptr, mil.len) orelse return error.AneCreateFailed;
+        self.ane = qwen4_ane_mod.qwen4_ane_create(&views, 40, mil.ptr, mil.len) orelse return error.AneCreateFailed;
         errdefer {
             qwen4_ane_mod.qwen4_ane_destroy(self.ane);
             self.ane = null;
@@ -2243,7 +3462,7 @@ pub const Qwen4ServingModel = struct {
         try self.anePrepare(0);
         try self.aneSubmit(0, 0, x, &keep);
         try self.aneWait(0);
-        var ane_out = try self.aneUnpackOut(0, rows);
+        var ane_out = try self.aneUnpackOut(0, rows, @intCast(qwen4_ane_mod.out_dim));
         defer ane_out.deinit();
         try ane_out.eval();
         if (qwen4_ane_mod.qwen4_ane_failed(self.ane.?) != 0) return error.AneSelfTestFailed;
@@ -2351,6 +3570,86 @@ pub const Qwen4ServingModel = struct {
                 }
             } else {
                 qwen4_ane_mod.qwen4_ane_sh_destroy(sh_eng);
+            }
+        }
+
+        // Resident Output Projection ANE engine ([2048, 4096], layers 0..38: 30 GDN out_proj + 9 FullAttn o_proj)
+        var out_views: [39]q38_nv.Qwen38Q4View = undefined;
+        var out_ok = true;
+        for (self.layers[0..39], 0..) |*l, li| {
+            const q = switch (l.mixer) {
+                .linear => |*lin| lin.out_proj,
+                .full => |*fa| fa.o_proj,
+            };
+            if (q.bits != 4 or q.group_size != 64 or q.scales == null or q.biases == null or
+                q.weight.shape()[0] != 2048 or q.weight.shape()[1] * 8 != 4096)
+            {
+                out_ok = false;
+                break;
+            }
+            try q.weight.eval();
+            try q.scales.?.eval();
+            try q.biases.?.eval();
+            out_views[li] = .{
+                .w = try q38_nv.tensorView(q.weight),
+                .scales = try q38_nv.tensorView(q.scales.?),
+                .biases = try q38_nv.tensorView(q.biases.?),
+                .k = 4096,
+                .n = 2048,
+            };
+        }
+        if (out_ok) {
+            const out_mil = @embedFile("../metal_infer/qwen4_ane_out.mil");
+            if (qwen4_ane_mod.qwen4_ane_create_dims(&out_views, 39, 4096, 2048, "out", out_mil.ptr, out_mil.len)) |o_eng| {
+                var raw4 = try @import("mlx").random.normal(self.ctx, &[_]i32{ 1, rows, 4096 }, .float32, 0.0, 1.0, null);
+                defer raw4.deinit();
+                var x4 = try ops.astype(self.ctx, raw4, .bfloat16);
+                defer x4.deinit();
+                try x4.eval();
+                var o_ref = try self.layers[0].mixer.linear.out_proj.apply(self.ctx, x4);
+                defer o_ref.deinit();
+                try o_ref.eval();
+                var keep_o = std.ArrayList(Array).empty;
+                defer {
+                    for (keep_o.items) |k| k.deinit();
+                    keep_o.deinit(self.allocator);
+                }
+                if (self.anePrepareOn(o_eng, 0)) |_| {
+                    if (self.aneSubmitOn(o_eng, 0, 0, x4, &keep_o)) |_| {
+                        if (self.aneWaitOn(o_eng, 0)) |_| {
+                            if (self.aneUnpackFrom(o_eng, 0, rows, 2048)) |o_ane| {
+                                defer o_ane.deinit();
+                                try o_ane.eval();
+                                if (qwen4_ane_mod.qwen4_ane_failed(o_eng) == 0) {
+                                    var ogf = try ops.astype(self.ctx, o_ref, .float32);
+                                    defer ogf.deinit();
+                                    var oaf = try ops.astype(self.ctx, o_ane, .float32);
+                                    defer oaf.deinit();
+                                    var odiff = try ops.subtract(self.ctx, oaf, ogf);
+                                    defer odiff.deinit();
+                                    var od2 = try ops.multiply(self.ctx, odiff, odiff);
+                                    defer od2.deinit();
+                                    var og2 = try ops.multiply(self.ctx, ogf, ogf);
+                                    defer og2.deinit();
+                                    var omd = try reduce_mod.mean(self.ctx, od2, false);
+                                    defer omd.deinit();
+                                    var omg = try reduce_mod.mean(self.ctx, og2, false);
+                                    defer omg.deinit();
+                                    try omd.eval();
+                                    try omg.eval();
+                                    const o_rel = @sqrt(try omd.item(f32)) / @max(@sqrt(try omg.item(f32)), 1e-6);
+                                    if (std.math.isFinite(o_rel) and o_rel <= 0.05) {
+                                        self.ane_out = o_eng;
+                                        std.log.info("[qwen4_ane_out] resident out_proj/o_proj ANE engine ready (39 layers, rel_rms={d:.4})", .{o_rel});
+                                    } else {
+                                        std.log.warn("[qwen4_ane_out] self-test rejected (rel_rms={d:.4}); disabling", .{o_rel});
+                                        qwen4_ane_mod.qwen4_ane_destroy(o_eng);
+                                    }
+                                } else qwen4_ane_mod.qwen4_ane_destroy(o_eng);
+                            } else |_| qwen4_ane_mod.qwen4_ane_destroy(o_eng);
+                        } else |_| qwen4_ane_mod.qwen4_ane_destroy(o_eng);
+                    } else |_| qwen4_ane_mod.qwen4_ane_destroy(o_eng);
+                } else |_| qwen4_ane_mod.qwen4_ane_destroy(o_eng);
             }
         }
     }
@@ -2473,6 +3772,7 @@ pub const Qwen4ServingModel = struct {
         }.run;
 
         try self.anePrepare(0);
+        if (self.ane_out) |o_eng| try self.anePrepareOn(o_eng, 0);
         if (self.ane_sh) |sh| {
             if (qwen4_ane_mod.qwen4_ane_sh_prepare(sh, 0, 0, ane_split_mod.commandBuffer(self.ctx.stream.inner)) != 0)
                 return error.Qwen4AnePrepare;
@@ -2512,95 +3812,79 @@ pub const Qwen4ServingModel = struct {
             }
 
             const gi = self.ane_gdn_idx[li];
-            if (gi >= 0) {
-                // GDN layer: overlap ANE in_proj_all(A) with GPU MoE(B, l-1) + attn_hc(B),
-                // and overlap ANE in_proj_all(B) with GPU GDN_body(A) + MoE(A).
-                var attn_mix_a = if (a.pre_normed) |*pn| blk: {
-                    const m = try layer.attn_hc.forwardFromNormed(self.ctx, pn.*);
-                    pn.deinit();
-                    a.pre_normed = null;
-                    break :blk m;
-                } else try layer.attn_hc.forward(self.ctx, a.h);
-                defer attn_mix_a.deinit();
+            // Unified 40-layer ANE two-step overlap (30 GDN in_proj_all + 10 FullAttn qkv_idx_proj):
+            // overlap ANE(A) with GPU MoE(B, l-1) + attn_hc(B), and ANE(B) with GPU body(A) + MoE(A).
+            var attn_mix_a = if (a.pre_normed) |*pn| blk: {
+                const m = try layer.attn_hc.forwardFromNormed(self.ctx, pn.*);
+                pn.deinit();
+                a.pre_normed = null;
+                break :blk m;
+            } else try layer.attn_hc.forward(self.ctx, a.h);
+            defer attn_mix_a.deinit();
 
-                try self.aneSubmit(0, gi, attn_mix_a.mixed, &keep);
+            try self.aneSubmit(0, gi, attn_mix_a.mixed, &keep);
 
-                // Overlap window 1: GPU runs deferred MoE(B, l-1) + attn_hc(B, l) + stage next GDN weights
-                try flushPendingB(self, &b, &keep);
-                var attn_mix_b = if (b.pre_normed) |*pn| blk: {
-                    const m = try layer.attn_hc.forwardFromNormed(self.ctx, pn.*);
-                    pn.deinit();
-                    b.pre_normed = null;
-                    break :blk m;
-                } else try layer.attn_hc.forward(self.ctx, b.h);
-                defer attn_mix_b.deinit();
+            // Overlap window 1: GPU runs deferred MoE(B, l-1) + attn_hc(B, l) + stage next layer weights
+            try flushPendingB(self, &b, &keep);
+            var attn_mix_b = if (b.pre_normed) |*pn| blk: {
+                const m = try layer.attn_hc.forwardFromNormed(self.ctx, pn.*);
+                pn.deinit();
+                b.pre_normed = null;
+                break :blk m;
+            } else try layer.attn_hc.forward(self.ctx, b.h);
+            defer attn_mix_b.deinit();
 
-                try self.aneSubmit(1, gi, attn_mix_b.mixed, &keep);
-                if (gi + 1 < 30) try self.anePrepare(gi + 1);
+            try self.aneSubmit(1, gi, attn_mix_b.mixed, &keep);
+            if (gi + 1 < @as(i32, @intCast(self.layers.len))) try self.anePrepare(gi + 1);
 
-                // Finish A: wait ANE(A) -> unpack -> GDN body -> MoE(A) (overlaps with ANE(B)!)
+            const out_dim: i32 = switch (layer.mixer) {
+                .linear => @intCast(qwen4_ane_mod.out_dim),
+                .full => |*fa| fa.qkv_idx_proj.weight.shape()[0],
+            };
+
+            if (li + 1 == self.layers.len) {
+                // Final layer in prefix-only ANE chunk: only KV cache + QSA block keys are needed!
                 try self.aneWait(0);
-                var in_all_a = try self.aneUnpackOut(0, na_i);
-                defer in_all_a.deinit();
-                var attn_out_a = try layer.mixer.linear.forwardWithInAll(self.allocator, self.ctx, in_all_a, na_i, &self.states[li].gdn, null);
-                defer attn_out_a.deinit();
-
-                const pair_a = try layer.attn_hc.combineAndNorm(self.ctx, a.h, attn_out_a, attn_mix_a.inject.?, layer.mlp_hc.hc_norm);
-                a.h.deinit();
-                a.h = pair_a[0];
-                var mlp_norm_a = pair_a[1];
-                var mlp_mix_a = try layer.mlp_hc.forwardFromNormed(self.ctx, mlp_norm_a);
-                mlp_norm_a.deinit();
-                defer mlp_mix_a.deinit();
-                var moe_out_a = if (self.ane_sh) |sh| blk: {
-                    if (li + 1 < self.layers.len) {
-                        const nxt: c_int = @intCast(li + 1);
-                        if (qwen4_ane_mod.qwen4_ane_sh_prepare(sh, nxt, nxt & 1, ane_split_mod.commandBuffer(self.ctx.stream.inner)) != 0)
-                            return error.Qwen4AnePrepare;
-                    }
-                    break :blk try layer.moe.forwardWithAneShared(self.ctx, mlp_mix_a.mixed, sh, 0, @intCast(li), &keep);
-                } else try layer.moe.forward(self.ctx, mlp_mix_a.mixed);
-                defer moe_out_a.deinit();
-                const next_wa: ?Array = if (li + 1 < self.layers.len and self.layers[li + 1].ple == null)
-                    self.layers[li + 1].attn_hc.hc_norm
-                else
-                    null;
-                if (next_wa) |nw| {
-                    const mp = try layer.mlp_hc.combineAndNorm(self.ctx, a.h, moe_out_a, mlp_mix_a.inject.?, nw);
-                    a.h.deinit();
-                    a.h = mp[0];
-                    a.pre_normed = mp[1];
-                } else {
-                    const nh = try layer.mlp_hc.combine(self.ctx, a.h, moe_out_a, mlp_mix_a.inject.?);
-                    a.h.deinit();
-                    a.h = nh;
-                }
-
-                // Finish B's GDN (ANE(B) already finished during A's GDN+MoE!) and defer MoE(B) to l+1
+                var proj_a = try self.aneUnpackOut(0, na_i, out_dim);
+                defer proj_a.deinit();
+                try layer.mixer.full.updateCacheOnlyWithAllProj(self.allocator, self.ctx, proj_a, &self.states[li].full, self.rope_delta);
                 try self.aneWait(1);
-                var in_all_b = try self.aneUnpackOut(1, nb_i);
-                defer in_all_b.deinit();
-                var attn_out_b = try layer.mixer.linear.forwardWithInAll(self.allocator, self.ctx, in_all_b, nb_i, &self.states[li].gdn, null);
-                defer attn_out_b.deinit();
-                const pair_b = try layer.attn_hc.combineAndNorm(self.ctx, b.h, attn_out_b, attn_mix_b.inject.?, layer.mlp_hc.hc_norm);
-                b.h.deinit();
-                b.h = pair_b[0];
-                var mlp_norm_b = pair_b[1];
-                b.pending_mlp_mix = try layer.mlp_hc.forwardFromNormed(self.ctx, mlp_norm_b);
-                mlp_norm_b.deinit();
-                b.pending_layer = li;
-            } else {
-                // FullAttn/QSA layer: flush B(l-1), run A full, run B attn and defer MoE(B) to l+1
-                try flushPendingB(self, &b, &keep);
+                var proj_b = try self.aneUnpackOut(1, nb_i, out_dim);
+                defer proj_b.deinit();
+                try layer.mixer.full.updateCacheOnlyWithAllProj(self.allocator, self.ctx, proj_b, &self.states[li].full, self.rope_delta);
+                continue;
+            }
 
-                var attn_mix_a = if (a.pre_normed) |*pn| blk: {
-                    const m = try layer.attn_hc.forwardFromNormed(self.ctx, pn.*);
-                    pn.deinit();
-                    a.pre_normed = null;
-                    break :blk m;
-                } else try layer.attn_hc.forward(self.ctx, a.h);
-                defer attn_mix_a.deinit();
-                var attn_out_a = try layer.mixer.full.forward(self.allocator, self.ctx, attn_mix_a.mixed, &self.states[li].full, self.rope_delta, null, null);
+            if (self.ane_out) |o_eng| {
+                // Overlapped ANE out_proj/o_proj schedule:
+                // 1) mixerBody(A) -> submit out_proj(A) to ANE
+                // 2) mixerBody(B) on GPU (overlaps with out_proj(A) on ANE!) -> submit out_proj(B) + prepare next
+                // 3) If n <= max_rows (e.g. 2K), batch MoE(A+B) into ONE gather_qmm_rhs call (halves 35 GB MoE
+                //    weight reads & doubles tok/expert from 35 to 71 to fill Steel MMA tiles).
+                //    Otherwise (8K, S=2285 already 71 tok/expert), keep two-step deferred MoE(B) overlap.
+                try self.aneWait(0);
+                var in_all_a = try self.aneUnpackOut(0, na_i, out_dim);
+                defer in_all_a.deinit();
+                var flat_a = switch (layer.mixer) {
+                    .linear => |*lin| try lin.forwardBodyWithInAll(self.allocator, self.ctx, in_all_a, na_i, &self.states[li].gdn, null, null),
+                    .full => |*fa| try fa.forwardBodyWithAllProj(self.allocator, self.ctx, in_all_a, &self.states[li].full, self.rope_delta),
+                };
+                defer flat_a.deinit();
+                try self.aneSubmitOn(o_eng, 0, @intCast(li), flat_a, &keep);
+
+                try self.aneWait(1);
+                var in_all_b = try self.aneUnpackOut(1, nb_i, out_dim);
+                defer in_all_b.deinit();
+                var flat_b = switch (layer.mixer) {
+                    .linear => |*lin| try lin.forwardBodyWithInAll(self.allocator, self.ctx, in_all_b, nb_i, &self.states[li].gdn, null, null),
+                    .full => |*fa| try fa.forwardBodyWithAllProj(self.allocator, self.ctx, in_all_b, &self.states[li].full, self.rope_delta),
+                };
+                defer flat_b.deinit();
+                try self.aneSubmitOn(o_eng, 1, @intCast(li), flat_b, &keep);
+                if (li + 1 < 39) try self.anePrepareOn(o_eng, @intCast(li + 1));
+
+                try self.aneWaitOn(o_eng, 0);
+                var attn_out_a = try self.aneUnpackFrom(o_eng, 0, na_i, 2048);
                 defer attn_out_a.deinit();
                 const pair_a = try layer.attn_hc.combineAndNorm(self.ctx, a.h, attn_out_a, attn_mix_a.inject.?, layer.mlp_hc.hc_norm);
                 a.h.deinit();
@@ -2609,6 +3893,60 @@ pub const Qwen4ServingModel = struct {
                 var mlp_mix_a = try layer.mlp_hc.forwardFromNormed(self.ctx, mlp_norm_a);
                 mlp_norm_a.deinit();
                 defer mlp_mix_a.deinit();
+
+                if (n <= qwen4_ane_mod.max_rows) {
+                    try self.aneWaitOn(o_eng, 1);
+                    var attn_out_b = try self.aneUnpackFrom(o_eng, 1, nb_i, 2048);
+                    defer attn_out_b.deinit();
+                    const pair_b = try layer.attn_hc.combineAndNorm(self.ctx, b.h, attn_out_b, attn_mix_b.inject.?, layer.mlp_hc.hc_norm);
+                    b.h.deinit();
+                    b.h = pair_b[0];
+                    var mlp_norm_b = pair_b[1];
+                    var mlp_mix_b = try layer.mlp_hc.forwardFromNormed(self.ctx, mlp_norm_b);
+                    mlp_norm_b.deinit();
+                    defer mlp_mix_b.deinit();
+
+                    var mlp_ab = try shape_mod.concatenateAxis(self.ctx, &[_]Array{ mlp_mix_a.mixed, mlp_mix_b.mixed }, 1);
+                    defer mlp_ab.deinit();
+                    var moe_ab = if (self.ane_sh) |sh| blk: {
+                        if (li + 1 < self.layers.len) {
+                            const nxt: c_int = @intCast(li + 1);
+                            if (qwen4_ane_mod.qwen4_ane_sh_prepare(sh, nxt, nxt & 1, ane_split_mod.commandBuffer(self.ctx.stream.inner)) != 0)
+                                return error.Qwen4AnePrepare;
+                        }
+                        break :blk try layer.moe.forwardWithAneShared(self.ctx, mlp_ab, sh, 0, @intCast(li), &keep);
+                    } else try layer.moe.forward(self.ctx, mlp_ab);
+                    defer moe_ab.deinit();
+
+                    var moe_out_a = try ops.slice(self.ctx, moe_ab, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, na_i, 2048 }, &[_]i32{ 1, 1, 1 });
+                    defer moe_out_a.deinit();
+                    var moe_out_b = try ops.slice(self.ctx, moe_ab, &[_]i32{ 0, na_i, 0 }, &[_]i32{ 1, na_i + nb_i, 2048 }, &[_]i32{ 1, 1, 1 });
+                    defer moe_out_b.deinit();
+
+                    const next_w: ?Array = if (li + 1 < self.layers.len and self.layers[li + 1].ple == null)
+                        self.layers[li + 1].attn_hc.hc_norm
+                    else
+                        null;
+                    if (next_w) |nw| {
+                        const mpa = try layer.mlp_hc.combineAndNorm(self.ctx, a.h, moe_out_a, mlp_mix_a.inject.?, nw);
+                        a.h.deinit();
+                        a.h = mpa[0];
+                        a.pre_normed = mpa[1];
+                        const mpb = try layer.mlp_hc.combineAndNorm(self.ctx, b.h, moe_out_b, mlp_mix_b.inject.?, nw);
+                        b.h.deinit();
+                        b.h = mpb[0];
+                        b.pre_normed = mpb[1];
+                    } else {
+                        const nha = try layer.mlp_hc.combine(self.ctx, a.h, moe_out_a, mlp_mix_a.inject.?);
+                        a.h.deinit();
+                        a.h = nha;
+                        const nhb = try layer.mlp_hc.combine(self.ctx, b.h, moe_out_b, mlp_mix_b.inject.?);
+                        b.h.deinit();
+                        b.h = nhb;
+                    }
+                    continue;
+                }
+
                 var moe_out_a = if (self.ane_sh) |sh| blk: {
                     if (li + 1 < self.layers.len) {
                         const nxt: c_int = @intCast(li + 1);
@@ -2633,14 +3971,8 @@ pub const Qwen4ServingModel = struct {
                     a.h = nh;
                 }
 
-                var attn_mix_b = if (b.pre_normed) |*pn| blk: {
-                    const m = try layer.attn_hc.forwardFromNormed(self.ctx, pn.*);
-                    pn.deinit();
-                    b.pre_normed = null;
-                    break :blk m;
-                } else try layer.attn_hc.forward(self.ctx, b.h);
-                defer attn_mix_b.deinit();
-                var attn_out_b = try layer.mixer.full.forward(self.allocator, self.ctx, attn_mix_b.mixed, &self.states[li].full, self.rope_delta, null, null);
+                try self.aneWaitOn(o_eng, 1);
+                var attn_out_b = try self.aneUnpackFrom(o_eng, 1, nb_i, 2048);
                 defer attn_out_b.deinit();
                 const pair_b = try layer.attn_hc.combineAndNorm(self.ctx, b.h, attn_out_b, attn_mix_b.inject.?, layer.mlp_hc.hc_norm);
                 b.h.deinit();
@@ -2649,13 +3981,73 @@ pub const Qwen4ServingModel = struct {
                 b.pending_mlp_mix = try layer.mlp_hc.forwardFromNormed(self.ctx, mlp_norm_b);
                 mlp_norm_b.deinit();
                 b.pending_layer = li;
+                continue;
             }
+
+            // Finish A: wait ANE(A) -> unpack -> mixer body(A) -> MoE(A) (overlaps with ANE(B)!)
+            try self.aneWait(0);
+            var in_all_a = try self.aneUnpackOut(0, na_i, out_dim);
+            defer in_all_a.deinit();
+            var attn_out_a = switch (layer.mixer) {
+                .linear => |*lin| try lin.forwardWithInAll(self.allocator, self.ctx, in_all_a, na_i, &self.states[li].gdn, null, null),
+                .full => |*fa| try fa.forwardWithAllProj(self.allocator, self.ctx, in_all_a, &self.states[li].full, self.rope_delta),
+            };
+            defer attn_out_a.deinit();
+
+            const pair_a = try layer.attn_hc.combineAndNorm(self.ctx, a.h, attn_out_a, attn_mix_a.inject.?, layer.mlp_hc.hc_norm);
+            a.h.deinit();
+            a.h = pair_a[0];
+            var mlp_norm_a = pair_a[1];
+            var mlp_mix_a = try layer.mlp_hc.forwardFromNormed(self.ctx, mlp_norm_a);
+            mlp_norm_a.deinit();
+            defer mlp_mix_a.deinit();
+            var moe_out_a = if (self.ane_sh) |sh| blk: {
+                if (li + 1 < self.layers.len) {
+                    const nxt: c_int = @intCast(li + 1);
+                    if (qwen4_ane_mod.qwen4_ane_sh_prepare(sh, nxt, nxt & 1, ane_split_mod.commandBuffer(self.ctx.stream.inner)) != 0)
+                        return error.Qwen4AnePrepare;
+                }
+                break :blk try layer.moe.forwardWithAneShared(self.ctx, mlp_mix_a.mixed, sh, 0, @intCast(li), &keep);
+            } else try layer.moe.forward(self.ctx, mlp_mix_a.mixed);
+            defer moe_out_a.deinit();
+            const next_wa: ?Array = if (li + 1 < self.layers.len and self.layers[li + 1].ple == null)
+                self.layers[li + 1].attn_hc.hc_norm
+            else
+                null;
+            if (next_wa) |nw| {
+                const mp = try layer.mlp_hc.combineAndNorm(self.ctx, a.h, moe_out_a, mlp_mix_a.inject.?, nw);
+                a.h.deinit();
+                a.h = mp[0];
+                a.pre_normed = mp[1];
+            } else {
+                const nh = try layer.mlp_hc.combine(self.ctx, a.h, moe_out_a, mlp_mix_a.inject.?);
+                a.h.deinit();
+                a.h = nh;
+            }
+
+            // Finish B's mixer (ANE(B) already finished during A's body+MoE!) and defer MoE(B) to l+1
+            try self.aneWait(1);
+            var in_all_b = try self.aneUnpackOut(1, nb_i, out_dim);
+            defer in_all_b.deinit();
+            var attn_out_b = switch (layer.mixer) {
+                .linear => |*lin| try lin.forwardWithInAll(self.allocator, self.ctx, in_all_b, nb_i, &self.states[li].gdn, null, null),
+                .full => |*fa| try fa.forwardWithAllProj(self.allocator, self.ctx, in_all_b, &self.states[li].full, self.rope_delta),
+            };
+            defer attn_out_b.deinit();
+            const pair_b = try layer.attn_hc.combineAndNorm(self.ctx, b.h, attn_out_b, attn_mix_b.inject.?, layer.mlp_hc.hc_norm);
+            b.h.deinit();
+            b.h = pair_b[0];
+            var mlp_norm_b = pair_b[1];
+            b.pending_mlp_mix = try layer.mlp_hc.forwardFromNormed(self.ctx, mlp_norm_b);
+            mlp_norm_b.deinit();
+            b.pending_layer = li;
         }
         try flushPendingB(self, &b, &keep);
-        try a.h.eval();
-        try b.h.eval();
         try self.evalStates();
         if (qwen4_ane_mod.qwen4_ane_failed(self.ane.?) != 0) return error.Qwen4AneFailed;
+        if (self.ane_out) |o_eng| {
+            if (qwen4_ane_mod.qwen4_ane_failed(o_eng) != 0) return error.Qwen4AneFailed;
+        }
         if (self.ane_sh) |sh| {
             if (qwen4_ane_mod.qwen4_ane_sh_failed(sh) != 0) return error.Qwen4AneFailed;
         }
@@ -2743,7 +4135,12 @@ pub const Qwen4ServingModel = struct {
                 while (ids.len - pos > chunk_size) {
                     const rem = ids.len - pos;
                     if (self.ane != null and rem - 1 >= self.ane_min_tokens) {
-                        const take = @min(rem - 1, 2 * qwen4_ane_mod.max_rows);
+                        const max_take = 2 * qwen4_ane_mod.max_rows;
+                        const avail = rem - 1;
+                        const take = if (avail <= max_take) avail else blk_tk: {
+                            const n_chunks = (avail + max_take - 1) / max_take;
+                            break :blk_tk (avail + n_chunks - 1) / n_chunks;
+                        };
                         var snap = try self.snapshotStateNoEval(&.{});
                         defer snap.deinit();
                         if (self.forwardAneTwoStepChunk(ids[pos .. pos + take])) {
@@ -2774,7 +4171,7 @@ pub const Qwen4ServingModel = struct {
         defer tap.deinit();
         var h0 = try self.embedLookup(tail);
         defer h0.deinit();
-        var logits = try self.forwardFromEmbed(h0, tail, last_only, null, true, null, null, &tap, null);
+        var logits = try self.forwardFromEmbed(h0, tail, last_only, null, true, null, null, &tap, null, null);
         errdefer logits.deinit();
         const th = try tap.finish(self.ctx);
         return .{ .logits = logits, .tap_hidden = th };
@@ -2819,6 +4216,7 @@ pub const Qwen4ServingModel = struct {
             null,
             if (tap_opt != null) &tap_opt.? else null,
             replay_cache,
+            null,
         );
         errdefer logits.deinit();
 
@@ -2839,15 +4237,16 @@ pub const Qwen4ServingModel = struct {
     pub fn commitVerify(self: *Qwen4ServingModel, v: *Qwen4VerifyOut, accepted: usize) !void {
         if (accepted >= v.ids.len) return; // all accepted — current state is exact
         if (accepted == 0) {
-            try self.restoreState(&v.pre_snap);
+            if (v.pre_snap) |*ps| try self.restoreState(ps);
             return;
         }
         const acc_i: i32 = @intCast(accepted);
         const ctx = self.ctx;
-        self.rope_delta = v.pre_snap.rope_delta;
+        const pre_snap = &v.pre_snap.?;
+        self.rope_delta = pre_snap.rope_delta;
 
         for (self.layers, 0..) |*layer, li| {
-            const pre = &v.pre_snap.layers[li];
+            const pre = &pre_snap.layers[li];
             const st = &self.states[li];
             const rc = &v.replay_cache[li];
 
@@ -2950,6 +4349,867 @@ pub const Qwen4ServingModel = struct {
         }
     }
 
+    fn tensorView(a: *const Array) !qwen4_nv.Qwen4TensorView {
+        try a.eval();
+        const ptr = c.c.mlx_array_data_uint8(a.inner) orelse return error.NullTensorData;
+        return .{ .ptr = ptr, .nbytes = c.c.mlx_array_nbytes(a.inner) };
+    }
+
+    fn q4View(ql: *const QuantLinear) !qwen4_nv.Qwen4Q4View {
+        if (ql.bits != 4 or ql.group_size != 64 or ql.scales == null or ql.biases == null) return error.UnsupportedQuant;
+        const wsh = ql.weight.shape();
+        const nd = wsh.len;
+        const n: i32 = wsh[nd - 2];
+        const k: i32 = wsh[nd - 1] * 8;
+        return .{
+            .w = try tensorView(&ql.weight),
+            .scales = try tensorView(&ql.scales.?),
+            .biases = try tensorView(&ql.biases.?),
+            .k = k,
+            .n = n,
+        };
+    }
+
+    fn hcView(hc: *const HyperConnection) !qwen4_nv.Qwen4HcView {
+        return .{
+            .hc_norm = try tensorView(&hc.hc_norm),
+            .down = try q4View(&hc.down),
+            .up = try q4View(&hc.up),
+            .has_inject = if (hc.has_inject) 1 else 0,
+        };
+    }
+
+    fn dequantizeEmbedRows(self: *const Qwen4ServingModel, ids: []const u32, out_bf16: []u16) bool {
+        if (self.embed_tokens.scales == null or self.embed_tokens.biases == null) return false;
+        if (self.embed_tokens.bits != 4 or self.embed_tokens.group_size != 64) return false;
+        const w_ptr = c.c.mlx_array_data_uint32(self.embed_tokens.weight.inner) orelse return false;
+        const s_ptr: [*]const u16 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(self.embed_tokens.scales.?.inner) orelse return false));
+        const b_ptr: [*]const u16 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(self.embed_tokens.biases.?.inner) orelse return false));
+        const h_dim: usize = @intCast(self.cfg.hidden_size);
+        const pcols: usize = h_dim / 8;
+        const scols: usize = h_dim / 64;
+        const vocab: usize = @intCast(self.embed_tokens.weight.shape()[0]);
+        for (ids, 0..) |tok, r| {
+            const tid: usize = @min(@as(usize, tok), vocab - 1);
+            const w_row = w_ptr + tid * pcols;
+            const s_row = s_ptr + tid * scols;
+            const b_row = b_ptr + tid * scols;
+            const dst = out_bf16[r * h_dim .. (r + 1) * h_dim];
+            for (0..pcols) |pc| {
+                const wd = w_row[pc];
+                const d0 = pc * 8;
+                const g = d0 / 64;
+                const sc: f32 = @bitCast(@as(u32, s_row[g]) << 16);
+                const bi: f32 = @bitCast(@as(u32, b_row[g]) << 16);
+                for (0..8) |j| {
+                    const q: f32 = @floatFromInt((wd >> @intCast(j * 4)) & 0xF);
+                    const v: f32 = q * sc + bi;
+                    const bits: u32 = @bitCast(v);
+                    const round = (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16;
+                    dst[d0 + j] = @truncate(round);
+                }
+            }
+        }
+        return true;
+    }
+
+    fn ensureNativeVerify(self: *Qwen4ServingModel, tap_ids: ?[]const usize) ?*qwen4_nv.Qwen4NativeEngine {
+        if (self.native_verify_broken) return null;
+        if (self.native_verify) |nv| return nv;
+        if (comptime builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) {
+            self.native_verify_broken = true;
+            return null;
+        }
+        if (self.layers.len != 40 or self.cfg.hidden_size != 2048 or self.cfg.hc_count != 4) {
+            self.native_verify_broken = true;
+            return null;
+        }
+        if (self.layers[0].ple != null or self.layers[1].ple == null) {
+            self.native_verify_broken = true;
+            return null;
+        }
+        self.embed_tokens.weight.eval() catch {
+            self.native_verify_broken = true;
+            return null;
+        };
+        if (self.embed_tokens.scales) |*s| s.eval() catch {
+            self.native_verify_broken = true;
+            return null;
+        };
+        if (self.embed_tokens.biases) |*b| b.eval() catch {
+            self.native_verify_broken = true;
+            return null;
+        };
+
+        const ple1 = &self.layers[1].ple.?;
+        var ple_desc: qwen4_nv.Qwen4PleDesc = undefined;
+        ple_desc.key_proj = q4View(&ple1.key_proj) catch {
+            self.native_verify_broken = true;
+            return null;
+        };
+        ple_desc.value_proj = q4View(&ple1.value_proj) catch {
+            self.native_verify_broken = true;
+            return null;
+        };
+        ple_desc.norm_key = tensorView(&ple1.norm_key) catch {
+            self.native_verify_broken = true;
+            return null;
+        };
+        ple_desc.norm_query = tensorView(&ple1.norm_query) catch {
+            self.native_verify_broken = true;
+            return null;
+        };
+        ple_desc.norm_conv = tensorView(&ple1.norm_conv) catch {
+            self.native_verify_broken = true;
+            return null;
+        };
+        for (0..4) |j| {
+            ple_desc.conv_taps[j] = tensorView(&ple1.conv_taps[j]) catch {
+                self.native_verify_broken = true;
+                return null;
+            };
+        }
+
+        var layer_descs: [40]qwen4_nv.Qwen4LayerDesc = std.mem.zeroes([40]qwen4_nv.Qwen4LayerDesc);
+        for (0..self.layers.len) |li| {
+            const layer = &self.layers[li];
+            var ld = &layer_descs[li];
+            ld.attn_hc = hcView(&layer.attn_hc) catch {
+                self.native_verify_broken = true;
+                return null;
+            };
+            ld.mlp_hc = hcView(&layer.mlp_hc) catch {
+                self.native_verify_broken = true;
+                return null;
+            };
+            switch (layer.mixer) {
+                .linear => |*lin| {
+                    ld.is_full = 0;
+                    ld.gdn_in_all = q4View(&lin.in_proj_all) catch {
+                        self.native_verify_broken = true;
+                        return null;
+                    };
+                    ld.gdn_out_proj = q4View(&lin.out_proj) catch {
+                        self.native_verify_broken = true;
+                        return null;
+                    };
+                    ld.gdn_conv_w = tensorView(&lin.conv_w_f32) catch {
+                        self.native_verify_broken = true;
+                        return null;
+                    };
+                    ld.gdn_neg_exp_a = tensorView(&lin.neg_exp_a_log) catch {
+                        self.native_verify_broken = true;
+                        return null;
+                    };
+                    ld.gdn_dt_bias = tensorView(&lin.dt_bias) catch {
+                        self.native_verify_broken = true;
+                        return null;
+                    };
+                    ld.gdn_norm_w = tensorView(&lin.norm_w) catch {
+                        self.native_verify_broken = true;
+                        return null;
+                    };
+                },
+                .full => |*fa| {
+                    ld.is_full = 1;
+                    ld.full_qkv_idx = q4View(&fa.qkv_idx_proj) catch {
+                        self.native_verify_broken = true;
+                        return null;
+                    };
+                    ld.full_o_proj = q4View(&fa.o_proj) catch {
+                        self.native_verify_broken = true;
+                        return null;
+                    };
+                    ld.full_q_norm = tensorView(&fa.q_norm) catch {
+                        self.native_verify_broken = true;
+                        return null;
+                    };
+                    ld.full_k_norm = tensorView(&fa.k_norm) catch {
+                        self.native_verify_broken = true;
+                        return null;
+                    };
+                    ld.full_all_proj_cols = fa.qkv_idx_proj.weight.shape()[0];
+                    ld.full_raw_k_off = fa.n_heads * fa.head_dim * 2 + fa.n_kv_heads * fa.head_dim * 2 + fa.idx_n_heads * fa.idx_head_dim;
+                },
+            }
+            ld.router_w_t = tensorView(&layer.moe.router_w_t_f32) catch {
+                self.native_verify_broken = true;
+                return null;
+            };
+            ld.sw_gate_up = q4View(&layer.moe.switch_gate_up) catch {
+                self.native_verify_broken = true;
+                return null;
+            };
+            ld.sw_down = q4View(&layer.moe.switch_down) catch {
+                self.native_verify_broken = true;
+                return null;
+            };
+            ld.sh_gate_up = q4View(&layer.moe.shared_gate_up) catch {
+                self.native_verify_broken = true;
+                return null;
+            };
+            ld.sh_down = q4View(&layer.moe.shared_down) catch {
+                self.native_verify_broken = true;
+                return null;
+            };
+        }
+        var taps: [5]i32 = .{-1} ** 5;
+        var tap_cnt: i32 = 0;
+        if (tap_ids) |tids| {
+            tap_cnt = @intCast(@min(tids.len, 5));
+            for (0..@intCast(tap_cnt)) |ti| {
+                taps[ti] = @intCast(tids[ti] + 1);
+            }
+        }
+        const desc: qwen4_nv.Qwen4ModelDesc = .{
+            .num_layers = @intCast(self.layers.len),
+            .start_layer = 0,
+            .ple_layer = 1,
+            .vocab_size = self.lm_head.weight.shape()[0],
+            .rotary_dims = @intCast(self.cfg.rotaryDims()),
+            .rope_theta = self.cfg.rope_theta,
+            .rms_norm_eps = self.cfg.rms_norm_eps,
+            .tap_layers = taps,
+            .tap_count = tap_cnt,
+            .shared_dev = self.native_shared_dev,
+            .shared_queue = null,
+            .ple = ple_desc,
+            .final_mixer = hcView(&self.final_mixer) catch {
+                self.native_verify_broken = true;
+                return null;
+            },
+            .lm_head = q4View(&self.lm_head) catch {
+                self.native_verify_broken = true;
+                return null;
+            },
+            .layers = &layer_descs,
+        };
+        const eng = qwen4_nv.qwen4_native_create(&desc) orelse {
+            self.native_verify_broken = true;
+            return null;
+        };
+        self.native_verify = eng;
+        std.log.info("[qwen4_verify] 40-layer Zero-MLX Single-CB Native Metal Qwen4 verify engine active (shared_queue={})", .{self.native_shared_queue != null});
+        return eng;
+    }
+
+    fn tryNativeVerifyTree(
+        self: *Qwen4ServingModel,
+        ids_copy: []u32,
+        row_parent: []const i32,
+        pos_sl: []const i32,
+        conv_anc_buf: []const i32,
+        tape_buf: []const i32,
+        tape_len: usize,
+        tap_ids: ?[]const usize,
+    ) !?Qwen4VerifyOut {
+        const t_len = ids_copy.len;
+        const t_i32: i32 = @intCast(t_len);
+        if (t_len < 2 or t_len > 8 or useQ8Kv() or self.layers.len != 40) return null;
+        if (std.c.getenv("DMLX_NO_QWEN4_NATIVE_VERIFY") != null) return null;
+
+        for (self.layers, 0..) |*layer, li| {
+            if (layer.mixer == .full) {
+                const fa = &layer.mixer.full;
+                if (self.states[li].full.offset + t_i32 > fa.idx_budget) return null;
+            }
+        }
+        const eng = self.ensureNativeVerify(tap_ids) orelse return null;
+
+        // CPU-side embed gather (PLE gather runs overlapped with Layer 0 GPU via ple_prep_cb!)
+        var embed_bf16: [8 * 2048]u16 = undefined;
+        if (!self.dequantizeEmbedRows(ids_copy, &embed_bf16)) return null;
+
+        const PlePrepCtx = struct {
+            self: *Qwen4ServingModel,
+            ids: []const u32,
+            row_parent: []const i32,
+            fn run(raw_ctx: ?*anyopaque, ple_emb_out: ?*anyopaque, ple_anc_out: ?[*]i32) callconv(.c) c_int {
+                const pctx: *@This() = @ptrCast(@alignCast(raw_ctx orelse return -1));
+                const s = pctx.self;
+                const t_l = pctx.ids.len;
+                const ple1 = &s.layers[1].ple.?;
+                var ple_rows_buf: [8 * 16]i64 = undefined;
+                const nh = ple1.table_store.heads.len;
+                const ple_rows = if (t_l * nh <= ple_rows_buf.len) ple_rows_buf[0 .. t_l * nh] else (s.allocator.alloc(i64, t_l * nh) catch return -1);
+                defer if (t_l * nh > ple_rows_buf.len) s.allocator.free(ple_rows);
+                s.states[1].ple.?.history.hashTokensTree(
+                    pctx.ids,
+                    pctx.row_parent,
+                    &ple1.table_store.mults,
+                    ple1.table_store.primes,
+                    ple1.table_store.heads_per_ngram,
+                    ple_rows,
+                );
+                const emb_dst: [*]u16 = @ptrCast(@alignCast(ple_emb_out orelse return -1));
+                if (!ple1.table_store.preadAndDequantizeHostBf16(ple_rows, t_l, emb_dst[0 .. t_l * 2048])) return -1;
+                const anc_dst = ple_anc_out orelse return -1;
+                for (0..t_l) |r| {
+                    for (0..4) |j| {
+                        const dist: usize = (3 - j) * 3;
+                        var cur: i32 = @intCast(r);
+                        var steps: usize = dist;
+                        while (cur >= 0 and steps > 0) : (steps -= 1) {
+                            cur = pctx.row_parent[@intCast(cur)];
+                        }
+                        anc_dst[r * 4 + j] = if (cur >= 0)
+                            9 + cur
+                        else
+                            @max(@as(i32, 0), 8 - @as(i32, @intCast(steps)));
+                    }
+                }
+                return 0;
+            }
+        };
+        var ple_prep_ctx: PlePrepCtx = .{
+            .self = self,
+            .ids = ids_copy,
+            .row_parent = row_parent,
+        };
+
+        // Ensure PLE conv_state & all 40 layers GDN/FullAttn states are allocated & evaluated ONCE after prefill
+        const ple_st = &self.states[1].ple.?;
+        if (ple_st.conv_state == null) {
+            ple_st.conv_state = try Array.zeros(self.allocator, &[_]i32{ 1, 9, @intCast(self.cfg.hyperWidth()) }, .bfloat16);
+            self.native_states_evaled = false;
+        }
+        var gdn_views: [36]qwen4_nv.Qwen4GdnStateView = undefined;
+        var full_views: [16]qwen4_nv.Qwen4FullStateView = undefined;
+        var gi: usize = 0;
+        var fi: usize = 0;
+        for (self.layers, 0..) |*layer, li| {
+            const st = &self.states[li];
+            switch (layer.mixer) {
+                .linear => |*lin| {
+                    if (st.gdn.conv_state == null) {
+                        st.gdn.conv_state = try Array.zeros(self.allocator, &[_]i32{ 1, 3, lin.qkv_dim }, .bfloat16);
+                        self.native_states_evaled = false;
+                    }
+                    if (st.gdn.ssm_state == null) {
+                        st.gdn.ssm_state = try Array.zeros(self.allocator, &[_]i32{ 1, lin.hv, lin.dv, lin.dk }, .float32);
+                        self.native_states_evaled = false;
+                    }
+                    if (!self.native_states_evaled) {
+                        if (st.gdn.conv_state) |*gcs| {
+                            const cp = try shape_mod.contiguous(self.ctx, gcs.*);
+                            gcs.deinit();
+                            gcs.* = cp;
+                        }
+                        if (st.gdn.ssm_state) |*gss| {
+                            const cp = try shape_mod.contiguous(self.ctx, gss.*);
+                            gss.deinit();
+                            gss.* = cp;
+                        }
+                        try st.gdn.conv_state.?.eval();
+                        try st.gdn.ssm_state.?.eval();
+                    }
+                    gdn_views[gi] = .{
+                        .conv_state_ptr = @constCast(c.c.mlx_array_data_uint8(st.gdn.conv_state.?.inner) orelse return null),
+                        .conv_nbytes = c.c.mlx_array_nbytes(st.gdn.conv_state.?.inner),
+                        .ssm_state_ptr = @constCast(c.c.mlx_array_data_uint8(st.gdn.ssm_state.?.inner) orelse return null),
+                        .ssm_nbytes = c.c.mlx_array_nbytes(st.gdn.ssm_state.?.inner),
+                    };
+                    gi += 1;
+                },
+                .full => |*fa| {
+                    const need = st.full.offset + t_i32;
+                    if (st.full.k_cache == null or need > st.full.kv_cap) {
+                        var new_cap: i32 = if (st.full.kv_cap == 0) 512 else st.full.kv_cap * 2;
+                        while (new_cap < need) new_cap *= 2;
+                        var nk = try Array.zeros(self.allocator, &[_]i32{ 1, fa.n_kv_heads, new_cap, fa.head_dim }, .bfloat16);
+                        errdefer nk.deinit();
+                        var nv = try Array.zeros(self.allocator, &[_]i32{ 1, fa.n_kv_heads, new_cap, fa.head_dim }, .bfloat16);
+                        errdefer nv.deinit();
+                        if (st.full.k_cache) |*old_k| {
+                            if (st.full.offset > 0) {
+                                var ok_v = try ops.slice(self.ctx, old_k.*, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                defer ok_v.deinit();
+                                const uk = try shape_mod.sliceUpdate(self.ctx, nk, ok_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                nk.deinit();
+                                nk = uk;
+                                var ov_v = try ops.slice(self.ctx, st.full.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                defer ov_v.deinit();
+                                const uv = try shape_mod.sliceUpdate(self.ctx, nv, ov_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                nv.deinit();
+                                nv = uv;
+                            }
+                            old_k.deinit();
+                            st.full.v_cache.?.deinit();
+                        }
+                        st.full.k_cache = nk;
+                        st.full.v_cache = nv;
+                        st.full.kv_cap = new_cap;
+                        self.native_states_evaled = false;
+                    }
+                    if (!self.native_states_evaled) {
+                        try st.full.k_cache.?.eval();
+                        try st.full.v_cache.?.eval();
+                    }
+                    full_views[fi] = .{
+                        .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.k_cache.?.inner) orelse return null),
+                        .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.v_cache.?.inner) orelse return null),
+                        .slab_nbytes = c.c.mlx_array_nbytes(st.full.k_cache.?.inner),
+                        .old_kv_len = st.full.offset,
+                        .kv_cap = st.full.kv_cap,
+                    };
+                    fi += 1;
+                },
+            }
+        }
+        if (!self.native_states_evaled) {
+            if (ple_st.conv_state) |*pcs| {
+                const cp = try shape_mod.contiguous(self.ctx, pcs.*);
+                pcs.deinit();
+                pcs.* = cp;
+            }
+            try ple_st.conv_state.?.eval();
+            self.native_states_evaled = true;
+        }
+
+        const vinp: qwen4_nv.Qwen4VerifyInputs = .{
+            .embed_bf16 = &embed_bf16,
+            .ple_emb_bf16 = null,
+            .ple_anc = null,
+            .ple_prep_cb = &PlePrepCtx.run,
+            .ple_prep_ctx = &ple_prep_ctx,
+            .ple_conv_state_ptr = @constCast(c.c.mlx_array_data_uint8(ple_st.conv_state.?.inner) orelse return null),
+            .ple_conv_nbytes = c.c.mlx_array_nbytes(ple_st.conv_state.?.inner),
+            .conv_anc = conv_anc_buf.ptr,
+            .dfs_tape = tape_buf.ptr,
+            .dfs_len = @intCast(tape_len),
+            .positions = pos_sl.ptr,
+            .row_parent = row_parent.ptr,
+            .L = t_i32,
+            .gdn_states = &gdn_views,
+            .full_states = &full_views,
+        };
+        var vout: qwen4_nv.Qwen4VerifyOutputs = std.mem.zeroes(qwen4_nv.Qwen4VerifyOutputs);
+        if (qwen4_nv.qwen4_native_verify_tree(eng, &vinp, &vout) != 0) return null;
+
+        return .{
+            .logits = null,
+            .tap_hidden = null,
+            .pre_snap = null,
+            .replay_cache = &.{},
+            .ids = ids_copy,
+            .allocator = self.allocator,
+            .used_native = true,
+            .native_argmax = vout.argmax_ids,
+            .native_tap_ptr = vout.tap_bf16,
+            .native_full_raw_k = vout.full_raw_k,
+        };
+    }
+
+    /// Speculative tree verification (DSpine/DFlash2): verifies `1 + tokens.len`
+    /// rows (`[anchor, tokens...]`) in a single 40-layer forward pass with tree
+    /// causal attention mask, per-depth RoPE, tree PLE conv/hashing, and heavy-light
+    /// DFS GDN recurrence. Commit the winning path via `commitVerifyTree`.
+    pub fn forwardVerifyTree(
+        self: *Qwen4ServingModel,
+        tokens: []const u32,
+        parents: []const i32,
+        anchor: u32,
+        tap_ids: ?[]const usize,
+    ) !Qwen4VerifyOut {
+        const n = tokens.len;
+        if (parents.len != n or n + 1 > 16) return error.InvalidTreeShape;
+        const t_len: usize = n + 1;
+        const t_i32: i32 = @intCast(t_len);
+
+        const ids_copy = try self.allocator.alloc(u32, t_len);
+        errdefer self.allocator.free(ids_copy);
+        ids_copy[0] = anchor;
+        @memcpy(ids_copy[1..], tokens);
+
+        var row_parent_buf: [16]i32 = undefined;
+        var row_depth_buf: [16]i32 = undefined;
+        row_parent_buf[0] = -1;
+        row_depth_buf[0] = 0;
+        for (0..n) |i| {
+            const p = parents[i];
+            const rp: i32 = if (p < 0) 0 else p + 1;
+            if (rp < 0 or @as(usize, @intCast(rp)) >= i + 1) return error.InvalidTreeShape;
+            row_parent_buf[i + 1] = rp;
+            row_depth_buf[i + 1] = row_depth_buf[@intCast(rp)] + 1;
+        }
+        const row_parent = row_parent_buf[0..t_len];
+        const row_depth = row_depth_buf[0..t_len];
+
+        // 1. GDN 4-tap conv ancestor table [T, 4]
+        var conv_anc_buf: [16 * 4]i32 = undefined;
+        for (0..t_len) |r| {
+            for (0..4) |j| {
+                var cur: i32 = @intCast(r);
+                var steps: usize = 3 - j;
+                while (cur >= 0 and steps > 0) : (steps -= 1) {
+                    cur = row_parent[@intCast(cur)];
+                }
+                conv_anc_buf[r * 4 + j] = if (cur >= 0) cur else -1 - @as(i32, @intCast(steps));
+            }
+        }
+
+        // 2. Heavy-light DFS tape for GDN wide tree scan (max stack depth <= 4 for T <= 16)
+        var tape_buf: [64]i32 = undefined;
+        const tape_len = buildHeavyLightDfsTape(row_parent, &tape_buf);
+
+        // 3. Per-depth RoPE positions
+        var pre_offset: i32 = 0;
+        var rotary_dims: usize = 64;
+        var rope_theta: f32 = 10_000_000.0;
+        for (self.layers, 0..) |*layer, li| {
+            if (layer.mixer == .full) {
+                pre_offset = self.states[li].full.offset;
+                rotary_dims = @intCast(layer.mixer.full.rotary_dims);
+                rope_theta = layer.mixer.full.rope_theta;
+                break;
+            }
+        }
+        var pos_buf: [16]i32 = undefined;
+        for (0..t_len) |r| pos_buf[r] = pre_offset + self.rope_delta + row_depth[r];
+        const pos_sl = pos_buf[0..t_len];
+
+        if (try self.tryNativeVerifyTree(ids_copy, row_parent, pos_sl, &conv_anc_buf, &tape_buf, tape_len, tap_ids)) |nv_out| {
+            return nv_out;
+        }
+
+        var pre_snap = try self.snapshotStateNoEval(&.{});
+        errdefer {
+            self.restoreState(&pre_snap) catch {};
+            pre_snap.deinit();
+        }
+
+        const replay_cache = try self.allocator.alloc(LayerVerifyCache, self.layers.len);
+        @memset(replay_cache, .{});
+        errdefer {
+            for (replay_cache) |*rc| rc.deinit();
+            self.allocator.free(replay_cache);
+        }
+
+        var conv_anc = try Array.fromData(self.allocator, i32, conv_anc_buf[0 .. t_len * 4], &[_]i32{ t_i32, 4 });
+        errdefer conv_anc.deinit();
+        var dfs_tape = try Array.fromData(self.allocator, i32, tape_buf[0..tape_len], &[_]i32{@intCast(tape_len)});
+        errdefer dfs_tape.deinit();
+        var dfs_len = try Array.fromData(self.allocator, i32, &[_]i32{@intCast(tape_len)}, &[_]i32{1});
+        errdefer dfs_len.deinit();
+
+        var tree_mrope = try qsa_mod.buildMropeCosSin(
+            self.allocator,
+            .{ pos_sl, pos_sl, pos_sl },
+            .{ 11, 11, 10 },
+            rotary_dims,
+            rope_theta,
+        );
+        errdefer tree_mrope.deinit();
+
+        const kv_len_u: usize = @intCast(pre_offset + t_i32);
+        const mask_f32 = try self.allocator.alloc(f32, t_len * kv_len_u);
+        defer self.allocator.free(mask_f32);
+        const neg_inf = -std.math.inf(f32);
+        const pre_u: usize = @intCast(pre_offset);
+        for (0..t_len) |r| {
+            const row_base = r * kv_len_u;
+            @memset(mask_f32[row_base .. row_base + pre_u], 0.0);
+            @memset(mask_f32[row_base + pre_u .. row_base + kv_len_u], neg_inf);
+            var cur: i32 = @intCast(r);
+            while (cur >= 0) {
+                mask_f32[row_base + pre_u + @as(usize, @intCast(cur))] = 0.0;
+                cur = row_parent[@intCast(cur)];
+            }
+        }
+        var mask_arr_f32 = try Array.fromData(self.allocator, f32, mask_f32, &[_]i32{ 1, 1, t_i32, pre_offset + t_i32 });
+        defer mask_arr_f32.deinit();
+        var attn_mask = try ops.astype(self.ctx, mask_arr_f32, .bfloat16);
+        errdefer attn_mask.deinit();
+
+        var tree_spec: TreeVerifySpec = .{
+            .row_parent = row_parent,
+            .row_depth = row_depth,
+            .conv_anc = conv_anc,
+            .dfs_tape = dfs_tape,
+            .dfs_len = dfs_len,
+            .attn_mask = attn_mask,
+            .tree_mrope = tree_mrope,
+        };
+        defer tree_spec.deinit();
+
+        var tap_opt: ?HiddenTap = if (tap_ids) |tids| HiddenTap.init(tids) else null;
+        defer if (tap_opt) |*t| t.deinit();
+
+        verify_qmm.arm();
+        defer verify_qmm.disarm();
+
+        var h0 = try self.embedLookup(ids_copy);
+        defer h0.deinit();
+        var logits = try self.forwardFromEmbed(
+            h0,
+            ids_copy,
+            false,
+            null,
+            true,
+            null,
+            null,
+            if (tap_opt != null) &tap_opt.? else null,
+            replay_cache,
+            &tree_spec,
+        );
+        errdefer logits.deinit();
+
+        const th = if (tap_opt) |*t| try t.finish(self.ctx) else null;
+        return .{
+            .logits = logits,
+            .tap_hidden = th,
+            .pre_snap = pre_snap,
+            .replay_cache = replay_cache,
+            .ids = ids_copy,
+            .allocator = self.allocator,
+        };
+    }
+
+    /// Commit an arbitrary accepted path (`accepted_path` verify-row indices) from
+    /// `forwardVerifyTree` without 40-layer replay.
+    pub fn commitVerifyTree(self: *Qwen4ServingModel, v: *Qwen4VerifyOut, accepted_path: []const usize) !void {
+        if (accepted_path.len == 0) {
+            if (!v.used_native) {
+                if (v.pre_snap) |*ps| try self.restoreState(ps);
+            }
+            return;
+        }
+        const acc_len = accepted_path.len;
+        const acc_i: i32 = @intCast(acc_len);
+        const t_i: i32 = @intCast(v.ids.len);
+
+        var acc_ids_buf: [16]u32 = undefined;
+        var path_i32_buf: [16]i32 = undefined;
+        var is_seq = true;
+        for (accepted_path, 0..) |row, j| {
+            acc_ids_buf[j] = v.ids[row];
+            path_i32_buf[j] = @intCast(row);
+            if (row != j) is_seq = false;
+        }
+        const acc_ids = acc_ids_buf[0..acc_len];
+
+        if (v.used_native) {
+            // 100% Zero-MLX async native commit on shared MTLCommandQueue!
+            self.states[1].ple.?.history.advance(acc_ids);
+            var gdn_views: [36]qwen4_nv.Qwen4GdnStateView = undefined;
+            var full_views: [16]qwen4_nv.Qwen4FullStateView = undefined;
+            var gi: usize = 0;
+            var fi: usize = 0;
+            for (self.layers, 0..) |*layer, li| {
+                const st = &self.states[li];
+                switch (layer.mixer) {
+                    .linear => {
+                        gdn_views[gi] = .{
+                            .conv_state_ptr = @constCast(c.c.mlx_array_data_uint8(st.gdn.conv_state.?.inner)),
+                            .conv_nbytes = c.c.mlx_array_nbytes(st.gdn.conv_state.?.inner),
+                            .ssm_state_ptr = @constCast(c.c.mlx_array_data_uint8(st.gdn.ssm_state.?.inner)),
+                            .ssm_nbytes = c.c.mlx_array_nbytes(st.gdn.ssm_state.?.inner),
+                        };
+                        gi += 1;
+                    },
+                    .full => {
+                        full_views[fi] = .{
+                            .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.k_cache.?.inner)),
+                            .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.v_cache.?.inner)),
+                            .slab_nbytes = c.c.mlx_array_nbytes(st.full.k_cache.?.inner),
+                            .old_kv_len = st.full.offset,
+                            .kv_cap = st.full.kv_cap,
+                        };
+                        st.full.offset += acc_i;
+                        fi += 1;
+                    },
+                }
+            }
+            const ple_st = &self.states[1].ple.?;
+            _ = qwen4_nv.qwen4_native_commit_tree(
+                self.native_verify.?,
+                &path_i32_buf,
+                acc_i,
+                t_i,
+                @constCast(c.c.mlx_array_data_uint8(ple_st.conv_state.?.inner)),
+                c.c.mlx_array_nbytes(ple_st.conv_state.?.inner),
+                &gdn_views,
+                &full_views,
+            );
+            return;
+        }
+
+        const ctx = self.ctx;
+        const pre_snap = &v.pre_snap.?;
+        self.rope_delta = pre_snap.rope_delta;
+        var path_arr = try Array.fromData(self.allocator, i32, path_i32_buf[0..acc_len], &[_]i32{acc_i});
+        defer path_arr.deinit();
+
+        for (self.layers, 0..) |*layer, li| {
+            const pre = &pre_snap.layers[li];
+            const st = &self.states[li];
+            const rc = &v.replay_cache[li];
+
+            // 1. PLE commit (layer 1)
+            if (layer.ple) |*ple| {
+                if (pre.ple) |pre_p| {
+                    var hist = pre_p.history;
+                    hist.advance(acc_ids);
+                    const hyper_w = ple.hc_count * ple.hidden_size;
+                    var prev_c_owned: ?Array = null;
+                    defer if (prev_c_owned) |*a| a.deinit();
+                    const prev_c = if (pre_p.conv_state) |cs|
+                        cs
+                    else blk: {
+                        prev_c_owned = try Array.zeros(self.allocator, &[_]i32{ 1, 9, hyper_w }, .bfloat16);
+                        break :blk prev_c_owned.?;
+                    };
+                    var c_acc = if (is_seq)
+                        try ops.slice(ctx, rc.ple_c_in.?, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, acc_i, hyper_w }, &[_]i32{ 1, 1, 1 })
+                    else
+                        try shape_mod.takeAxis(ctx, rc.ple_c_in.?, path_arr, 1);
+                    defer c_acc.deinit();
+                    var full_c = try shape_mod.concatenateAxis(ctx, &[_]Array{ prev_c, c_acc }, 1);
+                    defer full_c.deinit();
+                    const new_ple_conv = try ops.slice(ctx, full_c, &[_]i32{ 0, acc_i, 0 }, &[_]i32{ 1, acc_i + 9, hyper_w }, &[_]i32{ 1, 1, 1 });
+                    if (st.ple) |*sp| sp.deinit();
+                    st.ple = .{ .conv_state = new_ple_conv, .history = hist };
+                }
+            }
+
+            // 2. Mixer commit
+            switch (layer.mixer) {
+                .linear => |*lin| {
+                    var q_acc_owned: ?Array = null;
+                    var k_acc_owned: ?Array = null;
+                    var v_acc_owned: ?Array = null;
+                    var in_acc_owned: ?Array = null;
+                    defer if (q_acc_owned) |*a| a.deinit();
+                    defer if (k_acc_owned) |*a| a.deinit();
+                    defer if (v_acc_owned) |*a| a.deinit();
+                    defer if (in_acc_owned) |*a| a.deinit();
+
+                    const q_use = if (is_seq) rc.q_norm.? else blk: {
+                        q_acc_owned = try shape_mod.takeAxis(ctx, rc.q_norm.?, path_arr, 1);
+                        break :blk q_acc_owned.?;
+                    };
+                    const k_use = if (is_seq) rc.k_norm.? else blk: {
+                        k_acc_owned = try shape_mod.takeAxis(ctx, rc.k_norm.?, path_arr, 1);
+                        break :blk k_acc_owned.?;
+                    };
+                    const v_use = if (is_seq) rc.v_f32.? else blk: {
+                        v_acc_owned = try shape_mod.takeAxis(ctx, rc.v_f32.?, path_arr, 1);
+                        break :blk v_acc_owned.?;
+                    };
+                    const in_use = if (is_seq) rc.in_all.? else blk: {
+                        in_acc_owned = try shape_mod.takeAxis(ctx, rc.in_all.?, path_arr, 1);
+                        break :blk in_acc_owned.?;
+                    };
+
+                    var prev_conv_owned: ?Array = null;
+                    defer if (prev_conv_owned) |*a| a.deinit();
+                    const prev_conv = if (pre.gdn.conv_state) |cs|
+                        cs
+                    else blk: {
+                        prev_conv_owned = try Array.zeros(self.allocator, &[_]i32{ 1, 3, lin.qkv_dim }, .bfloat16);
+                        break :blk prev_conv_owned.?;
+                    };
+                    var qkv_acc = try ops.slice(ctx, in_use, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, acc_i, lin.qkv_dim }, &[_]i32{ 1, 1, 1 });
+                    defer qkv_acc.deinit();
+                    var full_conv = try shape_mod.concatenateAxis(ctx, &[_]Array{ prev_conv, qkv_acc }, 1);
+                    defer full_conv.deinit();
+                    const new_conv = try ops.slice(ctx, full_conv, &[_]i32{ 0, acc_i, 0 }, &[_]i32{ 1, acc_i + 3, lin.qkv_dim }, &[_]i32{ 1, 1, 1 });
+                    if (st.gdn.conv_state) |*old| old.deinit();
+                    st.gdn.conv_state = new_conv;
+
+                    var pre_ssm_owned: ?Array = null;
+                    defer if (pre_ssm_owned) |*a| a.deinit();
+                    const pre_ssm = if (pre.gdn.ssm_state) |ss|
+                        ss
+                    else blk: {
+                        pre_ssm_owned = try Array.zeros(self.allocator, &[_]i32{ 1, lin.hv, lin.dv, lin.dk }, .float32);
+                        break :blk pre_ssm_owned.?;
+                    };
+                    const wide = (try runQwen4GdnWide(
+                        self.allocator,
+                        ctx,
+                        q_use,
+                        k_use,
+                        v_use,
+                        in_use,
+                        lin.neg_exp_a_log,
+                        lin.dt_bias,
+                        pre_ssm,
+                        acc_i,
+                    )) orelse return error.MlxError;
+                    wide.y.deinit();
+                    if (st.gdn.ssm_state) |*old| old.deinit();
+                    st.gdn.ssm_state = wide.s_out;
+                },
+                .full => |*fa| {
+                    const pre_off = pre.full.offset;
+                    const new_len = pre_off + acc_i;
+                    if (!is_seq) {
+                        if (useQ8Kv()) {
+                            const q_d = @divExact(fa.head_dim, 4);
+                            const g_d = @divExact(fa.head_dim, 64);
+                            const ss = [_]i32{ 0, 0, pre_off, 0 };
+                            const stp = [_]i32{ 1, 1, 1, 1 };
+                            inline for (.{
+                                .{ &st.full.k_q, q_d },
+                                .{ &st.full.k_s, g_d },
+                                .{ &st.full.k_b, g_d },
+                                .{ &st.full.v_q, q_d },
+                                .{ &st.full.v_s, g_d },
+                                .{ &st.full.v_b, g_d },
+                            }) |pair| {
+                                var sl = try ops.slice(ctx, pair[0].*.?, &ss, &[_]i32{ 1, fa.n_kv_heads, pre_off + t_i, pair[1] }, &stp);
+                                defer sl.deinit();
+                                var gathered = try shape_mod.takeAxis(ctx, sl, path_arr, 2);
+                                defer gathered.deinit();
+                                const up = try shape_mod.sliceUpdate(ctx, pair[0].*.?, gathered, &ss, &[_]i32{ 1, fa.n_kv_heads, new_len, pair[1] }, &stp);
+                                pair[0].*.?.deinit();
+                                pair[0].* = up;
+                            }
+                        } else {
+                            var k_sl = try ops.slice(ctx, st.full.k_cache.?, &[_]i32{ 0, 0, pre_off, 0 }, &[_]i32{ 1, fa.n_kv_heads, pre_off + t_i, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                            defer k_sl.deinit();
+                            var k_acc = try shape_mod.takeAxis(ctx, k_sl, path_arr, 2);
+                            defer k_acc.deinit();
+                            const up_k = try shape_mod.sliceUpdate(ctx, st.full.k_cache.?, k_acc, &[_]i32{ 0, 0, pre_off, 0 }, &[_]i32{ 1, fa.n_kv_heads, new_len, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                            st.full.k_cache.?.deinit();
+                            st.full.k_cache = up_k;
+
+                            var v_sl = try ops.slice(ctx, st.full.v_cache.?, &[_]i32{ 0, 0, pre_off, 0 }, &[_]i32{ 1, fa.n_kv_heads, pre_off + t_i, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                            defer v_sl.deinit();
+                            var v_acc = try shape_mod.takeAxis(ctx, v_sl, path_arr, 2);
+                            defer v_acc.deinit();
+                            const up_v = try shape_mod.sliceUpdate(ctx, st.full.v_cache.?, v_acc, &[_]i32{ 0, 0, pre_off, 0 }, &[_]i32{ 1, fa.n_kv_heads, new_len, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                            st.full.v_cache.?.deinit();
+                            st.full.v_cache = up_v;
+                        }
+                    }
+                    // Update QSA from pre_snap using accepted path's raw_k
+                    if (rc.full_raw_k) |raw_k_tree| {
+                        var rk_acc = if (is_seq)
+                            try ops.slice(ctx, raw_k_tree, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, acc_i, fa.idx_head_dim }, &[_]i32{ 1, 1, 1 })
+                        else
+                            try shape_mod.takeAxis(ctx, raw_k_tree, path_arr, 1);
+                        defer rk_acc.deinit();
+                        try qsa_mod.updateBlockKeys(
+                            ctx,
+                            rk_acc,
+                            fa.indexer_k_norm,
+                            &st.full.qsa,
+                            fa.idx_compress_ratio,
+                            fa.rotary_dims,
+                            fa.rope_theta,
+                            fa.rms_norm_eps,
+                            self.rope_delta,
+                            null,
+                        );
+                    }
+                    st.full.offset = new_len;
+                },
+            }
+        }
+    }
+
     fn embedLookup(self: *const Qwen4ServingModel, ids: []const u32) !Array {
         const s: i32 = @intCast(ids.len);
         var idx_arr = try Array.fromData(self.allocator, u32, ids, &[_]i32{s});
@@ -3026,7 +5286,12 @@ pub const Qwen4ServingModel = struct {
                 while (ids.len - pos > chunk_size) {
                     const rem = ids.len - pos;
                     if (self.ane != null and rem - 1 >= self.ane_min_tokens) {
-                        const take = @min(rem - 1, 2 * qwen4_ane_mod.max_rows);
+                        const max_take = 2 * qwen4_ane_mod.max_rows;
+                        const avail = rem - 1;
+                        const take = if (avail <= max_take) avail else blk_tk: {
+                            const n_chunks = (avail + max_take - 1) / max_take;
+                            break :blk_tk (avail + n_chunks - 1) / n_chunks;
+                        };
                         var snap = try self.snapshotStateNoEval(&.{});
                         defer snap.deinit();
                         if (self.forwardAneTwoStepChunk(ids[pos .. pos + take])) {
@@ -3220,7 +5485,7 @@ pub const Qwen4ServingModel = struct {
         defer h0.deinit();
 
         self.rope_delta = mrope_res.rope_delta;
-        return self.forwardFromEmbed(h0, ids, true, null, true, mrope_tabs, block_mrope_opt, tap, null);
+        return self.forwardFromEmbed(h0, ids, true, null, true, mrope_tabs, block_mrope_opt, tap, null, null);
     }
 
     fn forwardChunk(
@@ -3232,7 +5497,7 @@ pub const Qwen4ServingModel = struct {
     ) !Array {
         var h0 = try self.embedLookup(ids); // [1, S, 2048]
         defer h0.deinit();
-        return self.forwardFromEmbed(h0, ids, last_only, hook, compute_logits, null, null, null, null);
+        return self.forwardFromEmbed(h0, ids, last_only, hook, compute_logits, null, null, null, null, null);
     }
 
     fn forwardFromEmbed(
@@ -3246,7 +5511,9 @@ pub const Qwen4ServingModel = struct {
         block_mrope: ?qsa_mod.MropeCosSin,
         tap: ?*HiddenTap,
         replay_cache: ?[]LayerVerifyCache,
+        tree: ?*const TreeVerifySpec,
     ) !Array {
+        self.native_states_evaled = false;
         const s: i32 = @intCast(ids.len);
         if (hook) |hk| try hk.onTensor(hk.ctx_ptr, "embed", h0);
 
@@ -3281,13 +5548,24 @@ pub const Qwen4ServingModel = struct {
             const ple1 = &self.layers[1].ple.?;
             const rows = try self.allocator.alloc(i64, ids.len * ple1.table_store.heads.len);
             errdefer self.allocator.free(rows);
-            self.states[1].ple.?.history.hashTokens(
-                ids,
-                &ple1.table_store.mults,
-                ple1.table_store.primes,
-                ple1.table_store.heads_per_ngram,
-                rows,
-            );
+            if (tree) |tr| {
+                self.states[1].ple.?.history.hashTokensTree(
+                    ids,
+                    tr.row_parent,
+                    &ple1.table_store.mults,
+                    ple1.table_store.primes,
+                    ple1.table_store.heads_per_ngram,
+                    rows,
+                );
+            } else {
+                self.states[1].ple.?.history.hashTokens(
+                    ids,
+                    &ple1.table_store.mults,
+                    ple1.table_store.primes,
+                    ple1.table_store.heads_per_ngram,
+                    rows,
+                );
+            }
             ple_pf = .{
                 .store = &ple1.table_store,
                 .rows = rows,
@@ -3334,7 +5612,7 @@ pub const Qwen4ServingModel = struct {
                         if (pf.raw) |*r| prefetched_ptr = r;
                     }
                 }
-                const h_ple = try ple.forwardCapturePrefetched(
+                const h_ple = try ple.forwardCapturePrefetchedTree(
                     self.allocator,
                     self.ctx,
                     h,
@@ -3342,6 +5620,7 @@ pub const Qwen4ServingModel = struct {
                     &self.states[li].ple.?,
                     if (replay_cache) |rc| &rc[li].ple_c_in else null,
                     prefetched_ptr,
+                    if (tree) |tr| tr.row_parent else null,
                 );
                 h.deinit();
                 h = h_ple;
@@ -3369,8 +5648,8 @@ pub const Qwen4ServingModel = struct {
 
             const tm0 = if (prof) profNow() else 0;
             var attn_out = switch (layer.mixer) {
-                .linear => |*lin| try lin.forward(self.allocator, self.ctx, attn_mix.mixed, &self.states[li].gdn, if (replay_cache) |rc| &rc[li] else null),
-                .full => |*fa| try fa.forward(self.allocator, self.ctx, attn_mix.mixed, &self.states[li].full, self.rope_delta, mrope, block_mrope),
+                .linear => |*lin| try lin.forward(self.allocator, self.ctx, attn_mix.mixed, &self.states[li].gdn, if (replay_cache) |rc| &rc[li] else null, tree),
+                .full => |*fa| try fa.forward(self.allocator, self.ctx, attn_mix.mixed, &self.states[li].full, self.rope_delta, mrope, block_mrope, if (replay_cache) |rc| &rc[li] else null, tree),
             };
             defer attn_out.deinit();
             if (prof) {

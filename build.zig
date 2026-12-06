@@ -530,6 +530,7 @@ pub fn build(b: *std.Build) void {
     qwen4_oracle_dump.root_module.addImport("mlx", mlx_z_module);
     qwen4_oracle_dump.root_module.addImport("regex", zig_regex.module("regex"));
     qwen4_oracle_dump.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/qwen4_ane.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
+    qwen4_oracle_dump.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/qwen4_verify.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     qwen4_oracle_dump.root_module.addIncludePath(b.path("src/metal_infer"));
     addMlxGpuStream(b, qwen4_oracle_dump.root_module);
     for ([_][]const u8{ "Metal", "Foundation", "IOSurface" }) |fw| qwen4_oracle_dump.root_module.linkFramework(fw, .{});
@@ -1271,6 +1272,7 @@ pub fn build(b: *std.Build) void {
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/ane_ffn.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/ane_split.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/qwen4_ane.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
+    lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/qwen4_verify.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.linkFramework("IOSurface", .{});
     addMlxGpuStream(b, lib_tests.root_module);
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mhc.c"), .flags = &.{}, .language = .c });
@@ -1404,6 +1406,11 @@ pub fn build(b: *std.Build) void {
         });
         target_step.root_module.addCSourceFile(.{
             .file = b.path("src/metal_infer/qwen4_ane.m"),
+            .flags = &.{"-fobjc-arc"},
+            .language = .objective_c,
+        });
+        target_step.root_module.addCSourceFile(.{
+            .file = b.path("src/metal_infer/qwen4_verify.m"),
             .flags = &.{"-fobjc-arc"},
             .language = .objective_c,
         });
