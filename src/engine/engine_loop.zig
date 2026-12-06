@@ -881,9 +881,11 @@ pub const EngineLoop = struct {
         // engine-owned (req.prompt_tokens, freed by the HTTP handler when
         // generation signals completion) — storing it was a use-after-free
         // that panicked as "@memcpy arguments alias" in store's dupe.
-        if (!prefix_hit and !self.vtable_serial and self.prefix_cache != null) {
+        if (!prefix_hit and !self.vtable_serial and self.prefix_cache != null and pc_prompt.len > 0 and !req.completion.hasError(self.io)) {
             const pc = &self.prefix_cache.?;
             if (!pc.isCached(pc_prompt)) {
+                // Roll back generated tokens so cached KV matches pc_prompt only.
+                for (caches) |cache| cache.rollback(pc_prompt.len);
                 if (pc.store(pc_prompt, caches)) {
                     owns_caches = false; // Caches now owned by prefix cache.
                 } else |err| {
@@ -3054,7 +3056,11 @@ pub const EngineLoop = struct {
             req.completion.deliverError(self.io, "MTP: sampling failed");
             return;
         };
-        context.append(allocator, t_next.token) catch return;
+        context.append(allocator, t_next.token) catch {
+            pf.hidden.deinit();
+            req.completion.deliverError(self.io, "MTP: out of memory");
+            return;
+        };
         if (streamer) |*st| {
             // Send the first token now. Holding it until round 1 ends adds a full round to TTFT.
             if (req.max_tokens > 1 and !generation_mod.isStopToken(t_next.token, gen_config.stop_tokens))
@@ -4574,11 +4580,7 @@ pub const EngineLoop = struct {
 
     fn engineCacheClearThreshold() usize {
         if (cached_cache_clear_threshold) |v| return v;
-        var gb: usize = 8;
-        if (std.c.getenv("DMLX_ENGINE_CACHE_CLEAR_GB")) |s| {
-            gb = std.fmt.parseInt(usize, std.mem.span(s), 10) catch 8;
-        }
-        const v = if (gb == 0) std.math.maxInt(usize) else gb * 1024 * 1024 * 1024;
+        const v = memory_mod.adaptiveCacheClearThresholdBytes();
         cached_cache_clear_threshold = v;
         return v;
     }

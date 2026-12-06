@@ -58,10 +58,11 @@ pub const StreamingDetokenizer = struct {
         const full = try self.tokenizer.decode(self.tokens.items, self.allocator);
         defer freeConst(self.allocator, full);
 
-        const safe_len = validUtf8PrefixLen(full);
-        if (safe_len <= self.emitted_len) return null;
-        const delta = try self.allocator.dupe(u8, full[self.emitted_len..safe_len]);
-        self.emitted_len = safe_len;
+        const pending = full[self.emitted_len..];
+        const safe_delta = safeEmitPrefixLen(pending);
+        if (safe_delta == 0) return null;
+        const delta = try self.allocator.dupe(u8, pending[0..safe_delta]);
+        self.emitted_len += safe_delta;
         return delta;
     }
 
@@ -82,16 +83,20 @@ pub const StreamingDetokenizer = struct {
     }
 };
 
-/// Length of the longest prefix of `bytes` that is well-formed UTF-8.
-fn validUtf8PrefixLen(bytes: []const u8) usize {
-    var i: usize = 0;
-    while (i < bytes.len) {
-        const n = std.unicode.utf8ByteSequenceLength(bytes[i]) catch return i;
-        if (i + n > bytes.len) return i;
-        _ = std.unicode.utf8Decode(bytes[i .. i + n]) catch return i;
-        i += n;
+/// Length of `bytes` safe to emit now: holds back only a trailing incomplete
+/// multi-byte UTF-8 sequence (1..3 bytes at the very end). Invalid interior
+/// bytes are emitted immediately so a single stray byte never stalls streaming.
+fn safeEmitPrefixLen(bytes: []const u8) usize {
+    if (bytes.len == 0) return 0;
+    const lookback = @min(bytes.len, 3);
+    var back: usize = 1;
+    while (back <= lookback) : (back += 1) {
+        const start = bytes.len - back;
+        const n = std.unicode.utf8ByteSequenceLength(bytes[start]) catch continue;
+        if (start + n > bytes.len) return start;
+        if (start + n == bytes.len) return bytes.len;
     }
-    return i;
+    return bytes.len;
 }
 
 fn freeConst(allocator: std.mem.Allocator, s: []const u8) void {

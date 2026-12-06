@@ -123,10 +123,28 @@ fn homeDir(buf: []u8) ![]const u8 {
     return buf[0..home.len];
 }
 
-fn writeFileAll(io: std.Io, path: []const u8, data: []const u8) !void {
-    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
-    defer file.close(io);
-    try file.writeStreamingAll(io, data);
+fn writeFileAll(allocator: std.mem.Allocator, io: std.Io, path: []const u8, data: []const u8) !void {
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp-dmlx", .{path});
+    defer allocator.free(tmp_path);
+    {
+        const file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, data);
+    }
+    try std.Io.Dir.renameAbsolute(tmp_path, path, io);
+}
+
+fn backupIfMissing(allocator: std.mem.Allocator, io: std.Io, path: []const u8, text: []const u8) !void {
+    const backup = try std.fmt.allocPrint(allocator, "{s}.bak-dmlx", .{path});
+    defer allocator.free(backup);
+    if (std.Io.Dir.cwd().statFile(io, backup, .{})) |_| {
+        return; // Preserve original pre-dmlx backup on repeated --apply runs.
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+    try writeFileAll(allocator, io, backup, text);
+    std.debug.print("  backup: {s}\n", .{backup});
 }
 
 fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, apply: bool) !u8 {
@@ -233,16 +251,18 @@ fn applyDsh(allocator: std.mem.Allocator, io: std.Io, home: []const u8, port: u1
     for (profiles) |profile| {
         const dir = try std.fmt.allocPrint(allocator, "{s}/.dsh/profiles/{s}", .{ home, profile });
         defer allocator.free(dir);
-        std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+        std.Io.Dir.cwd().createDirPath(io, dir) catch |err| {
+            std.log.warn("connect dsh: failed to create {s}: {}", .{ dir, err });
+        };
         const path = try std.fmt.allocPrint(allocator, "{s}/cordis.patch.yml", .{dir});
         defer allocator.free(path);
         if (std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 20))) |text| {
-            const backup = try std.fmt.allocPrint(allocator, "{s}.bak-dmlx", .{path});
-            defer allocator.free(backup);
-            try writeFileAll(io, backup, text);
-            allocator.free(text);
-            std.debug.print("  backup: {s}\n", .{backup});
-        } else |_| {}
+            defer allocator.free(text);
+            try backupIfMissing(allocator, io, path, text);
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
 
         const web_tools =
             \\- id: tool-bash
@@ -283,7 +303,7 @@ fn applyDsh(allocator: std.mem.Allocator, io: std.Io, home: []const u8, port: u1
             \\{s}
         , .{ port, port, if (std.mem.eql(u8, profile, "web")) web_tools else "" });
         defer allocator.free(patch);
-        try writeFileAll(io, path, patch);
+        try writeFileAll(allocator, io, path, patch);
         std.debug.print("  wrote: {s}\n", .{path});
     }
     std.debug.print("  done. Launch with: DMLX_LOCAL_KEY=local dsh web\n", .{});
@@ -303,13 +323,13 @@ fn applyClaudeCode(allocator: std.mem.Allocator, io: std.Io, path: []const u8, p
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, text, .{});
         root = parsed.value;
         json_alloc = parsed.arena.allocator();
-        const backup = try std.fmt.allocPrint(allocator, "{s}.bak-dmlx", .{path});
-        defer allocator.free(backup);
-        try writeFileAll(io, backup, text);
-        std.debug.print("  backup: {s}\n", .{backup});
-    } else |_| {
-        if (std.fs.path.dirname(path)) |dir| try std.Io.Dir.cwd().createDirPath(io, dir);
-        root = .{ .object = std.json.ObjectMap.empty };
+        try backupIfMissing(allocator, io, path, text);
+    } else |err| switch (err) {
+        error.FileNotFound => {
+            if (std.fs.path.dirname(path)) |dir| try std.Io.Dir.cwd().createDirPath(io, dir);
+            root = .{ .object = std.json.ObjectMap.empty };
+        },
+        else => return err,
     }
     if (root != .object) return error.InvalidSettings;
 
@@ -326,7 +346,7 @@ fn applyClaudeCode(allocator: std.mem.Allocator, io: std.Io, path: []const u8, p
 
     const out = try std.json.Stringify.valueAlloc(allocator, root, .{ .whitespace = .indent_2 });
     defer allocator.free(out);
-    try writeFileAll(io, path, out);
+    try writeFileAll(allocator, io, path, out);
     std.debug.print("  wrote: {s}\n", .{path});
 }
 
@@ -350,18 +370,18 @@ fn applyCodex(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: 
             std.debug.print("  already present: {s} (no changes)\n", .{path});
             return;
         }
-        const backup = try std.fmt.allocPrint(allocator, "{s}.bak-dmlx", .{path});
-        defer allocator.free(backup);
-        try writeFileAll(io, backup, text);
-        std.debug.print("  backup: {s}\n", .{backup});
-    } else |_| {
-        if (std.fs.path.dirname(path)) |dir| try std.Io.Dir.cwd().createDirPath(io, dir);
+        try backupIfMissing(allocator, io, path, text);
+    } else |err| switch (err) {
+        error.FileNotFound => {
+            if (std.fs.path.dirname(path)) |dir| try std.Io.Dir.cwd().createDirPath(io, dir);
+        },
+        else => return err,
     }
     defer if (existing.len > 0) allocator.free(existing);
 
     const merged = try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ existing, block });
     defer allocator.free(merged);
-    try writeFileAll(io, path, merged);
+    try writeFileAll(allocator, io, path, merged);
     std.debug.print("  wrote: {s}\n", .{path});
     std.debug.print("  note: set 'model_provider = \"dmlx\"' and 'model = \"" ++ agentModelAlias ++
         "\"' (super-adapter, recommended for agent work; plain chat can use \"qwen3.8-27b-4bit\") to use it by default\n", .{});

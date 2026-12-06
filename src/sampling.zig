@@ -508,13 +508,18 @@ fn applyRepetitionPenalty(logits: Array, context_tokens: []const u32, penalty: f
     // Copy original logits
     @memcpy(penalized, data[0..vocab_size]);
 
-    // Apply penalty to tokens that appeared in context
+    // Apply penalty once per unique token in context (avoid penalty^count blow-up).
+    var seen = std.AutoHashMap(u32, void).init(allocator);
+    defer seen.deinit();
     for (context_tokens) |tok| {
         if (tok < vocab_size) {
-            if (penalized[tok] > 0) {
-                penalized[tok] /= penalty;
-            } else {
-                penalized[tok] *= penalty;
+            const gop = try seen.getOrPut(tok);
+            if (!gop.found_existing) {
+                if (penalized[tok] > 0) {
+                    penalized[tok] /= penalty;
+                } else {
+                    penalized[tok] *= penalty;
+                }
             }
         }
     }
@@ -529,63 +534,79 @@ fn computeLogprob(logits: Array, target_token: u32, allocator: std.mem.Allocator
     try logits.eval();
     const data = try logits.dataPtr(f32);
     const vocab_size = logits.size();
-    if (target_token >= vocab_size) return -std.math.inf(f32);
+    if (vocab_size == 0 or target_token >= vocab_size) return -std.math.inf(f32);
+    if (std.math.isNan(data[target_token])) return -std.math.inf(f32);
 
-    var max_logit: f32 = data[0];
-    for (1..vocab_size) |i| {
-        if (data[i] > max_logit) max_logit = data[i];
+    var max_logit: f32 = -std.math.inf(f32);
+    for (0..vocab_size) |i| {
+        const v = data[i];
+        if (!std.math.isNan(v) and v > max_logit) max_logit = v;
     }
+    if (!std.math.isFinite(max_logit)) return -std.math.inf(f32);
 
     var sum_exp: f32 = 0;
     for (0..vocab_size) |i| {
-        sum_exp += @exp(data[i] - max_logit);
+        const v = data[i];
+        if (!std.math.isNan(v)) sum_exp += @exp(v - max_logit);
     }
+    if (!std.math.isFinite(sum_exp) or sum_exp <= 0) return -std.math.inf(f32);
 
     const log_sum_exp = max_logit + @log(sum_exp);
     return data[target_token] - log_sum_exp;
 }
 
-/// Extract the top-K tokens and their log-probabilities from logits.
+/// Extract the top-K tokens and their log-probabilities from logits in O(N * K).
 /// Caller owns the returned slice and must free with allocator.
 pub fn extractTopLogprobs(logits: Array, k: usize, allocator: std.mem.Allocator) ![]const struct { token: u32, logprob: f32 } {
+    const Entry = struct { token: u32, logprob: f32 };
     try logits.eval();
     const data = try logits.dataPtr(f32);
     const vocab_size = logits.size();
+    const actual_k = @min(k, vocab_size);
+    if (actual_k == 0) return try allocator.alloc(Entry, 0);
 
-    var max_logit: f32 = data[0];
-    for (1..vocab_size) |i| {
-        if (data[i] > max_logit) max_logit = data[i];
+    var max_logit: f32 = -std.math.inf(f32);
+    var top = try allocator.alloc(Entry, actual_k);
+    errdefer allocator.free(top);
+    var filled: usize = 0;
+
+    for (0..vocab_size) |i| {
+        const v = data[i];
+        if (std.math.isNan(v)) continue;
+        if (v > max_logit) max_logit = v;
+
+        if (filled < actual_k or v > top[filled - 1].logprob) {
+            var pos: usize = if (filled < actual_k) filled else actual_k - 1;
+            if (filled < actual_k) filled += 1;
+            while (pos > 0 and v > top[pos - 1].logprob) : (pos -= 1) {
+                top[pos] = top[pos - 1];
+            }
+            top[pos] = .{ .token = @intCast(i), .logprob = v };
+        }
+    }
+
+    if (filled == 0 or !std.math.isFinite(max_logit)) {
+        for (top) |*e| e.* = .{ .token = 0, .logprob = -std.math.inf(f32) };
+        return top;
     }
 
     var sum_exp: f32 = 0;
     for (0..vocab_size) |i| {
-        sum_exp += @exp(data[i] - max_logit);
+        const v = data[i];
+        if (!std.math.isNan(v)) sum_exp += @exp(v - max_logit);
     }
-    const log_sum_exp = max_logit + @log(sum_exp);
+    const log_sum_exp = if (std.math.isFinite(sum_exp) and sum_exp > 0)
+        max_logit + @log(sum_exp)
+    else
+        max_logit;
 
-    const actual_k = @min(k, vocab_size);
-    var scored = try allocator.alloc(struct { token: u32, logprob: f32 }, vocab_size);
-    defer allocator.free(scored);
-
-    for (0..vocab_size) |i| {
-        scored[i] = .{
-            .token = @intCast(i),
-            .logprob = data[i] - log_sum_exp,
-        };
+    for (top[0..filled]) |*e| {
+        e.logprob -= log_sum_exp;
     }
-
-    // Sort descending by logprob
-    std.sort.insertion(struct { token: u32, logprob: f32 }, scored[0..vocab_size], {}, struct {
-        fn lessThan(_: void, a: @TypeOf(scored[0]), b: @TypeOf(scored[0])) bool {
-            return a.logprob > b.logprob;
-        }
-    }.lessThan);
-
-    const result = try allocator.alloc(struct { token: u32, logprob: f32 }, actual_k);
-    for (0..actual_k) |i| {
-        result[i] = scored[i];
+    for (top[filled..]) |*e| {
+        e.* = .{ .token = 0, .logprob = -std.math.inf(f32) };
     }
-    return result;
+    return top;
 }
 
 test "selectTopK: top-k order, stability, NaN skip" {

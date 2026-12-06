@@ -520,6 +520,9 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
             cmd.dspark_dir = try allocator.dupe(u8, args[i + 1]);
         } else if (std.mem.eql(u8, flag, "--distributed")) {
             cmd.distributed = true;
+        } else {
+            std.log.err("unknown serve option: {s}", .{flag});
+            return error.UnknownFlag;
         }
 
         if (is_bool) {
@@ -552,7 +555,10 @@ fn parseChatArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Chat
         const flag = args[i];
         // Boolean flags don't consume a value.
         const is_bool = cli_flags.isBooleanFlag(flag, true);
-        if (!is_bool and i + 1 >= args.len) break;
+        if (!is_bool and i + 1 >= args.len) {
+            std.log.err("missing value for option: {s}", .{flag});
+            return error.MissingFlagValue;
+        }
         const value = if (!is_bool) args[i + 1] else "";
 
         if (std.mem.eql(u8, flag, "--model")) {
@@ -599,8 +605,13 @@ fn parseChatArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Chat
             cmd.dspark_dir = try allocator.dupe(u8, value);
         } else if (std.mem.eql(u8, flag, "--distributed")) {
             cmd.distributed = true;
+        } else if (std.mem.eql(u8, flag, "--seed")) {
+            cmd.seed = try std.fmt.parseInt(u64, value, 10);
         } else if (std.mem.eql(u8, flag, "--raw")) {
             cmd.raw = true;
+        } else {
+            std.log.err("unknown chat option: {s}", .{flag});
+            return error.UnknownFlag;
         }
 
         if (is_bool) {

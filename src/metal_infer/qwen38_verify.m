@@ -406,9 +406,17 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     eng->p_argmax_part      = make_pso(dev, lib, "q38_argmax_part");
     eng->p_argmax_reduce    = make_pso(dev, lib, "q38_argmax_reduce");
 
-    if (!eng->p_embed_rmsnorm || !eng->p_qmm_ct2_k5120 || !eng->p_qmm_ct2_k6144 ||
-        !eng->p_qmm_ct2_k17408 || !eng->p_qmm_swiglu ||
-        !eng->p_gdn_conv_post || !eng->p_sdpa_single || !eng->p_argmax_part || !eng->p_argmax_reduce) {
+    if (!eng->p_embed_rmsnorm || !eng->p_add_rmsnorm || !eng->p_copy_tap ||
+        !eng->p_qmm_ct2_k5120 || !eng->p_qmm_ct2_k6144 || !eng->p_qmm_ct2_k17408 ||
+        !eng->p_qmm_ct1 || !eng->p_qmm_lmhead || !eng->p_qmm_swiglu ||
+        !eng->p_gdn_conv_post || !eng->p_gdn_dfs_rec || !eng->p_gdn_tail ||
+        !eng->p_gdn_commit_conv || !eng->p_gdn_commit_ssm ||
+        !eng->p_attn_q_rope || !eng->p_attn_kv_rope_write || !eng->p_sdpa_single ||
+        !eng->p_sdpa_partial || !eng->p_sdpa_combine || !eng->p_attn_out_gate ||
+        !eng->p_attn_kv_compact || !eng->p_argmax_part || !eng->p_argmax_reduce) {
+        return NULL;
+    }
+    if (desc->vocab_size <= 0 || desc->attn_rotary_dims <= 0 || desc->attn_rotary_dims > 64 || !desc->embed_bf16.ptr) {
         return NULL;
     }
 
@@ -555,6 +563,10 @@ int qwen38_native_verify_tree(
 ) {
     if (!eng_ptr || !in || !out || in->L < 1 || in->L > MAX_L) return -1;
     if (!in->token_ids || !in->parents || !in->positions || !in->gdn_states || !in->attn_states) return -1;
+    if (in->parents[0] != -1) return -1;
+    for (int32_t l = 1; l < in->L; ++l) {
+        if (in->parents[l] < 0 || in->parents[l] >= l) return -1;
+    }
     Qwen38NativeEngineImpl *eng = (__bridge Qwen38NativeEngineImpl *)eng_ptr;
     const int32_t L = in->L;
 

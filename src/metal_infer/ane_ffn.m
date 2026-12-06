@@ -300,11 +300,17 @@ static int build_layer_mlmodelc(
 @end
 
 @implementation AneFfnEngineImpl
+- (void)dealloc {
+    free(self->x_fp16_buf);
+    self->x_fp16_buf = NULL;
+    free(self->s_fp16_buf);
+    self->s_fp16_buf = NULL;
+}
 @end
 
 static void ane_prefetch_layer(AneFfnEngineImpl *e, int32_t l) {
     if (l < 0 || l >= e->num_layers) return;
-    if (e->loaded[l] != nil) return;
+    if (e->loaded[l] != nil || e->slot_sem[l] != nil) return;
     e->slot_sem[l] = dispatch_semaphore_create(0);
     dispatch_async(e->load_queue, ^{
         @autoreleasepool {
@@ -389,7 +395,9 @@ void ane_ffn_destroy(AneFfnEngine *eng) {
         AneFfnEngineImpl *e = (__bridge AneFfnEngineImpl *)eng;
         ane_ffn_end_prefill(eng);
         free(e->x_fp16_buf);
+        e->x_fp16_buf = NULL;
         free(e->s_fp16_buf);
+        e->s_fp16_buf = NULL;
         CFBridgingRelease(eng);
     }
 }
@@ -633,11 +641,17 @@ static int build_linear_mlmodelc(
 @end
 
 @implementation AneProjEngineImpl
+- (void)dealloc {
+    free(self->x_fp16_buf);
+    self->x_fp16_buf = NULL;
+    free(self->s_fp16_buf);
+    self->s_fp16_buf = NULL;
+}
 @end
 
 static void ane_proj_prefetch_layer(AneProjEngineImpl *e, int32_t l) {
     if (l < 0 || l >= e->num_layers) return;
-    if (e->loaded[l] != nil) return;
+    if (e->loaded[l] != nil || e->slot_sem[l] != nil) return;
     e->slot_sem[l] = dispatch_semaphore_create(0);
     dispatch_async(e->load_queue, ^{
         @autoreleasepool {
@@ -741,7 +755,9 @@ void ane_proj_destroy(AneProjEngine *eng) {
         AneProjEngineImpl *e = (__bridge AneProjEngineImpl *)eng;
         ane_proj_end_prefill(eng);
         free(e->x_fp16_buf);
+        e->x_fp16_buf = NULL;
         free(e->s_fp16_buf);
+        e->s_fp16_buf = NULL;
         CFBridgingRelease(eng);
     }
 }

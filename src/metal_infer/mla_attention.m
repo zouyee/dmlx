@@ -2170,9 +2170,11 @@ int mla_attention_prefill_bfloat(MlaPipes *P, const AttnWeights *aw,
     }
 
     // --- SDPA: mla_sdpa_prefill_bfloat ---
-    // Output: attn_out_all[n_tokens, N_HEADS, HEAD_DIM] bfloat16
-    const size_t attn_all_bytes = (size_t)n_tokens * N_HEADS * HEAD_DIM * sizeof(uint16_t);
+    // Output: attn_out_all[start_pos + n_tokens, N_HEADS, HEAD_DIM] bfloat16
+    // (kernel writes up to sdpa_n_tok = start_pos + n_tokens rows; caller reads [start_pos..start_pos+n_tokens)).
+    const size_t attn_all_bytes = (size_t)(start_pos + n_tokens) * N_HEADS * HEAD_DIM * sizeof(uint16_t);
     id<MTLBuffer> battn_all = [d newBufferWithLength:attn_all_bytes options:MTLResourceStorageModeShared];
+    if (!battn_all) return -1;
     id<MTLBuffer> bsink = mkbuf(d, aw->attn_sink, N_HEADS * sizeof(float));
 
     {

@@ -156,14 +156,21 @@ pub const BpeTokenizer = struct {
         // === Load added_tokens ===
         const added = root.get("added_tokens");
         if (added) |at| {
+            if (at != .array) return error.InvalidTokenizerJson;
             for (at.array.items) |item| {
+                if (item != .object) continue;
                 const obj = item.object;
-                const content_str = obj.get("content") orelse continue;
-                const token_str = content_str.string;
+                const content_val = obj.get("content") orelse continue;
+                if (content_val != .string) continue;
+                const token_str = content_val.string;
+                if (token_str.len == 0) continue; // Empty added token would infinite-loop splitByAddedTokens.
                 const id_val = obj.get("id") orelse continue;
                 const id: u32 = switch (id_val) {
-                    .integer => |n| @intCast(n),
-                    .float => |f| @intFromFloat(f),
+                    .integer => |n| std.math.cast(u32, n) orelse continue,
+                    .float => |f| if (std.math.isFinite(f) and f >= 0 and f <= @as(f64, @floatFromInt(std.math.maxInt(u32))))
+                        @intFromFloat(f)
+                    else
+                        continue,
                     else => continue,
                 };
 
@@ -451,9 +458,13 @@ pub const BpeTokenizer = struct {
         var max_id: u32 = 0;
         var it = self.ids_to_tokens.keyIterator();
         while (it.next()) |id| max_id = @max(max_id, id.*);
+        if (max_id > 4_000_000) return error.VocabTooLarge;
         const pieces = try allocator.alloc(interface.TokenPiece, @as(usize, max_id) + 1);
         var filled: usize = 0;
-        errdefer interface.freeTokenPieces(allocator, pieces[0..filled]);
+        errdefer {
+            for (pieces[0..filled]) |p| allocator.free(p.bytes);
+            allocator.free(pieces);
+        }
         var special_ids = std.AutoHashMap(u32, void).init(allocator);
         defer special_ids.deinit();
         var at = self.added_tokens.valueIterator();

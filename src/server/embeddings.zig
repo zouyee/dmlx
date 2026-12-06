@@ -37,9 +37,18 @@ pub const EmbedResult = struct {
 };
 
 fn errorJson(allocator: std.mem.Allocator, err_type: []const u8, code: []const u8, message: []const u8) ![]u8 {
+    var esc_msg = std.ArrayList(u8).empty;
+    defer esc_msg.deinit(allocator);
+    try utils_mod.jsonEscapeInto(&esc_msg, allocator, message);
+    var esc_type = std.ArrayList(u8).empty;
+    defer esc_type.deinit(allocator);
+    try utils_mod.jsonEscapeInto(&esc_type, allocator, err_type);
+    var esc_code = std.ArrayList(u8).empty;
+    defer esc_code.deinit(allocator);
+    try utils_mod.jsonEscapeInto(&esc_code, allocator, code);
     return std.fmt.allocPrint(allocator,
         \\{{"error":{{"message":"{s}","type":"{s}","code":"{s}"}}}}
-    , .{ message, err_type, code });
+    , .{ esc_msg.items, esc_type.items, esc_code.items });
 }
 
 fn invalidRequest(allocator: std.mem.Allocator, code: []const u8, message: []const u8) !EmbedResult {

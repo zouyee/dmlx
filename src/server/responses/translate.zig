@@ -228,7 +228,7 @@ pub fn translateRequest(
             .null => {},
             .array => |tools| {
                 var buf = std.ArrayList(u8).empty;
-                errdefer buf.deinit(allocator);
+                defer buf.deinit(allocator);
                 try buf.append(allocator, '[');
                 var count: usize = 0;
                 for (tools.items) |tool| {

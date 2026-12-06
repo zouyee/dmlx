@@ -377,7 +377,10 @@ DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
 
         e->embed_host_ptr = desc->embed_bf16.ptr;
         e->embed_nbytes = desc->embed_bf16.nbytes;
-        if (!e->embed_host_ptr) return NULL;
+        if (!e->embed_host_ptr || e->vocab <= 0 ||
+            e->sel_rank <= 0 || e->sel_rank > 256 ||
+            e->sel_topk <= 0 || e->sel_topk > 64 ||
+            e->embed_nbytes < (size_t)e->vocab * (size_t)e->H * 2) return NULL;
 
         if (!df2_wrap_q4(dev, desc->fc, &e->fc)) return NULL;
         e->hidden_norm = df2_wrap_view(dev, desc->hidden_norm_f32);

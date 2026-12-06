@@ -279,7 +279,9 @@ pub const TurboQuantState = struct {
         defer r_flat.deinit();
 
         // Project: S · r^T → sign  (r_flat @ S^T gives [N, dim], then sign)
-        const projected = try ops_mod.matmul(ctx, r_flat, try ops_mod.transpose(ctx, s_mat));
+        const s_t = try ops_mod.transpose(ctx, s_mat);
+        defer s_t.deinit();
+        const projected = try ops_mod.matmul(ctx, r_flat, s_t);
         defer projected.deinit();
 
         // sign(projected) → {-1, +1}^dim

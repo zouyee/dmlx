@@ -330,8 +330,8 @@ pub const QuantizedKVCache = struct {
                 self.keys = try initQuantizedBuffer(shape, k_dim, self.el_per_int, self.group_size, stream);
                 self.values = try initQuantizedBuffer(shape, v_dim, self.el_per_int, self.group_size, stream);
             } else {
-                self.keys = try expandQuantizedBuffer(self.keys.?, shape, self.el_per_int, self.group_size, stream);
-                self.values = try expandQuantizedBuffer(self.values.?, shape, self.el_per_int, self.group_size, stream);
+                self.keys = try expandQuantizedBuffer(self.keys.?, shape, k_dim, self.el_per_int, self.group_size, stream);
+                self.values = try expandQuantizedBuffer(self.values.?, shape, v_dim, self.el_per_int, self.group_size, stream);
             }
         }
     }
@@ -361,19 +361,47 @@ pub const QuantizedKVCache = struct {
         };
     }
 
+    fn concatAxis2(a: Array, b: Array, stream: c.c.mlx_stream) !Array {
+        const vec = c.c.mlx_vector_array_new();
+        defer _ = c.c.mlx_vector_array_free(vec);
+        try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
+        try c.check(c.c.mlx_vector_array_append_value(vec, b.inner));
+        var out = c.c.mlx_array_new();
+        try c.check(c.c.mlx_concatenate_axis(&out, vec, 2, stream));
+        return Array.fromHandle(out);
+    }
+
     fn expandQuantizedBuffer(
         tuple: QuantizedTuple,
         new_shape: []const i32,
+        dim: i32,
         el_per_int: i32,
         group_size: i32,
         stream: c.c.mlx_stream,
     ) !QuantizedTuple {
-        // Free old tuple and create new larger buffers.
+        const old_steps = tuple.packed_data.shape()[2];
+        const ext_steps = new_shape[2] - old_steps;
+        const ext_shape = &[_]i32{ new_shape[0], new_shape[1], ext_steps };
+        const ext = try initQuantizedBuffer(ext_shape, dim, el_per_int, group_size, stream);
+        defer {
+            ext.packed_data.deinit();
+            ext.scales.deinit();
+            ext.biases.deinit();
+        }
+        const new_packed = try concatAxis2(tuple.packed_data, ext.packed_data, stream);
+        errdefer new_packed.deinit();
+        const new_scales = try concatAxis2(tuple.scales, ext.scales, stream);
+        errdefer new_scales.deinit();
+        const new_biases = try concatAxis2(tuple.biases, ext.biases, stream);
+
         tuple.packed_data.deinit();
         tuple.scales.deinit();
         tuple.biases.deinit();
-        const dim = new_shape[2] * el_per_int;
-        return initQuantizedBuffer(new_shape, dim, el_per_int, group_size, stream);
+        return .{
+            .packed_data = new_packed,
+            .scales = new_scales,
+            .biases = new_biases,
+        };
     }
 
     fn quantizeArray(

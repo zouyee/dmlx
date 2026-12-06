@@ -250,6 +250,10 @@ pub const DeepseekV4Cache = struct {
         const self: *DeepseekV4Cache = @ptrCast(@alignCast(ctx_ptr));
         self.local.total_tokens = 0;
         self.local.cursor = 0;
+        self.compressor_state.deinit();
+        self.compressor_state = BranchState.init(self.allocator);
+        self.indexer_state.deinit();
+        self.indexer_state = BranchState.init(self.allocator);
     }
 
     fn cloneImpl(ctx_ptr: *anyopaque, allocator: std.mem.Allocator, stream: c.c.mlx_stream) anyerror!?KVCacheStrategy {

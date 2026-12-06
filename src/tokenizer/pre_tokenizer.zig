@@ -57,14 +57,12 @@ fn initBytesToUnicode() [256]u21 {
     return result;
 }
 
-var bytes_to_unicode_table: [256]u21 = undefined;
-var bytes_to_unicode_initialized = false;
+const bytes_to_unicode_table: [256]u21 = blk: {
+    @setEvalBranchQuota(100_000);
+    break :blk initBytesToUnicode();
+};
 
 pub fn getBytesToUnicode() [256]u21 {
-    if (!bytes_to_unicode_initialized) {
-        bytes_to_unicode_table = initBytesToUnicode();
-        bytes_to_unicode_initialized = true;
-    }
     return bytes_to_unicode_table;
 }
 
@@ -938,8 +936,10 @@ pub const ByteLevelDecoder = struct {
 
     /// Reverse the bytes_to_unicode mapping.
     pub fn decode(self: ByteLevelDecoder, allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
-        // Build reverse mapping: codepoint -> byte
-        var reverse: [0x180]u8 = undefined; // 0x100 to 0x17F covers all mapped values
+        // Build reverse mapping: codepoint (0x100..0x17F) -> byte, -1 if unmapped.
+        // Only 68 entries (0x100..0x143) are populated; leaving 0x144..0x17F uninitialized
+        // would cause UB on valid Latin Extended-A characters (e.g. ń, ś, ż, ř).
+        var reverse: [0x80]i16 = @splat(-1);
         for (0..256) |b| {
             const cp = getBytesToUnicode()[b];
             if (cp >= 0x100 and cp < 0x180) {
@@ -966,8 +966,8 @@ pub const ByteLevelDecoder = struct {
             var byte: u8 = undefined;
             if (cp < 0x100) {
                 byte = @intCast(cp);
-            } else if (cp >= 0x100 and cp < 0x180) {
-                byte = reverse[cp - 0x100];
+            } else if (cp >= 0x100 and cp < 0x180 and reverse[cp - 0x100] >= 0) {
+                byte = @intCast(reverse[cp - 0x100]);
             } else {
                 // Fallback: write raw UTF-8 bytes
                 @memcpy(out[out_pos .. out_pos + len], text[i .. i + len]);

@@ -328,7 +328,16 @@ fn runPrompt(
             defer if (e.token_text.len > 0) allocator.free(e.token_text);
             if (e.token_text.len > 0) {
                 try all_text.appendSlice(allocator, e.token_text);
-                if (on_token) |cb| try cb(on_token_ctx, e.token_text);
+                if (on_token) |cb| cb(on_token_ctx, e.token_text) catch |err| {
+                    req_state.requestCancel();
+                    // Drain remaining events and wait for engine so req_state can be freed safely.
+                    while (req_state.completion.waitForToken(io) catch null) |rem| {
+                        if (rem.token_text.len > 0) allocator.free(rem.token_text);
+                        if (rem.is_final) break;
+                    }
+                    req_state.waitEngineDone(io);
+                    return err;
+                };
             }
             if (e.is_final) {
                 if (e.finish_reason) |fr| {

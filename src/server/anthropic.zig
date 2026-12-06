@@ -355,9 +355,12 @@ pub fn handleAnthropicMessages(
 
     const reject = struct {
         fn send(conn: std.Io.net.Stream, io2: std.Io, status: *u16, a: std.mem.Allocator, msg: []const u8) !void {
+            var esc = std.ArrayList(u8).empty;
+            defer esc.deinit(a);
+            try jsonEscapeInto(&esc, a, msg);
             const err_body = try std.fmt.allocPrint(a,
                 \\{{"type":"error","error":{{"type":"invalid_request_error","message":"{s}"}}}}
-            , .{msg});
+            , .{esc.items});
             defer a.free(err_body);
             status.* = 400;
             try writeJsonResponse(conn, io2, 400, err_body);

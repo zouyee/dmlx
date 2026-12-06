@@ -154,9 +154,15 @@ pub fn resolveToolChoice(req: *ChatCompletionRequest) !void {
 
 /// Build an OpenAI-style error body for a rejected chat request.
 pub fn invalidRequestJson(allocator: std.mem.Allocator, code: []const u8, message: []const u8) ![]u8 {
+    var esc_msg = std.ArrayList(u8).empty;
+    defer esc_msg.deinit(allocator);
+    try jsonEscapeInto(&esc_msg, allocator, message);
+    var esc_code = std.ArrayList(u8).empty;
+    defer esc_code.deinit(allocator);
+    try jsonEscapeInto(&esc_code, allocator, code);
     return std.fmt.allocPrint(allocator,
         \\{{"error":{{"message":"{s}","type":"invalid_request_error","code":"{s}"}}}}
-    , .{ message, code });
+    , .{ esc_msg.items, esc_code.items });
 }
 
 /// Validate sampling params and tool_choice support; on failure returns
@@ -546,8 +552,6 @@ fn tokenizeMessages(
     const family = toolFamily(state, state.model_name);
     var messages = std.ArrayList(root.tokenizer.ChatMessage).empty;
     defer messages.deinit(allocator);
-    var merged: ?[]u8 = null;
-    defer if (merged) |m| allocator.free(m);
     var owned = std.ArrayList([]const u8).empty;
     defer {
         for (owned.items) |s| allocator.free(s);
@@ -566,8 +570,10 @@ fn tokenizeMessages(
         var role = req_messages[i].role;
         if (vision) |v| {
             if (v[i].len > 0) {
-                merged = try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ v[i], t });
-                content = merged.?;
+                const merged = try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ v[i], t });
+                errdefer allocator.free(merged);
+                try owned.append(allocator, merged);
+                content = merged;
             }
         }
         var name: []const u8 = "";
@@ -1024,9 +1030,12 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
     // Check if the engine signaled an error.
     if (req_state.completion.hasError(io)) {
         const err_msg = req_state.completion.getError(io) orelse "Generation failed";
+        var esc_err = std.ArrayList(u8).empty;
+        defer esc_err.deinit(allocator);
+        try jsonEscapeInto(&esc_err, allocator, err_msg);
         return try std.fmt.allocPrint(allocator,
             \\{{"error":{{"message":"{s}","type":"server_error","code":"generation_failed"}}}}
-        , .{err_msg});
+        , .{esc_err.items});
     }
 
     const final_text = all_text.items;

@@ -7,18 +7,43 @@
 #include <stdlib.h>
 #include <stdbool.h>
 
+static const size_t kMaxImageDim = 8192;
+static const size_t kMaxImagePixels = 33554432; // 32 MP (~96 MB RGB)
+
 static uint8_t* decode_rgba(const uint8_t* bytes, size_t len, int* out_w, int* out_h, bool preserve_alpha) {
     @autoreleasepool {
         NSData* data = [NSData dataWithBytesNoCopy:(void*)bytes length:len freeWhenDone:NO];
         CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
         if (!src) return NULL;
-        CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+
+        // Inspect header dimensions BEFORE decoding pixels to block decompression bombs.
+        CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+        if (props) {
+            CFNumberRef pw = CFDictionaryGetValue(props, kCGImagePropertyPixelWidth);
+            CFNumberRef ph = CFDictionaryGetValue(props, kCGImagePropertyPixelHeight);
+            long long hdr_w = 0, hdr_h = 0;
+            bool has_dims = pw && ph &&
+                CFNumberGetValue(pw, kCFNumberLongLongType, &hdr_w) &&
+                CFNumberGetValue(ph, kCFNumberLongLongType, &hdr_h);
+            CFRelease(props);
+            if (has_dims) {
+                if (hdr_w <= 0 || hdr_h <= 0 ||
+                    (size_t)hdr_w > kMaxImageDim || (size_t)hdr_h > kMaxImageDim ||
+                    (size_t)hdr_w * (size_t)hdr_h > kMaxImagePixels) {
+                    CFRelease(src);
+                    return NULL;
+                }
+            }
+        }
+
+        NSDictionary* opts = @{ (__bridge NSString*)kCGImageSourceShouldCache : @NO };
+        CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
         CFRelease(src);
         if (!img) return NULL;
 
         const size_t w = CGImageGetWidth(img);
         const size_t h = CGImageGetHeight(img);
-        if (w == 0 || h == 0 || w > 16384 || h > 16384) {
+        if (w == 0 || h == 0 || w > kMaxImageDim || h > kMaxImageDim || w * h > kMaxImagePixels) {
             CGImageRelease(img);
             return NULL;
         }

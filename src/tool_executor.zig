@@ -165,11 +165,19 @@ fn executeFileWrite(allocator: std.mem.Allocator, config: ExecutorConfig, args_j
 // shell_exec
 // ============================================================
 
-const SHELL_WHITELIST = [_][]const u8{
-    "ls",     "cat", "head", "tail", "grep", "find", "wc",   "echo", "pwd",    "mkdir",
-    "touch",  "rm",  "cp",   "mv",   "diff", "sort", "uniq", "date", "whoami", "python3",
-    "python", "zig", "git",  "curl", "wget",
+const shell_whitelist = [_][]const u8{
+    "ls", "cat", "head", "tail", "grep", "wc", "echo", "pwd", "mkdir", "touch", "cp", "mv", "diff", "sort", "uniq", "date", "whoami",
 };
+
+fn containsShellMeta(s: []const u8) bool {
+    for (s) |ch| {
+        switch (ch) {
+            ';', '&', '|', '$', '`', '\n', '\r', '<', '>', '(', ')', '{', '}' => return true,
+            else => {},
+        }
+    }
+    return false;
+}
 
 fn executeShellExec(allocator: std.mem.Allocator, config: ExecutorConfig, args_json: []const u8) !ToolResult {
     if (!config.allow_shell_exec) {
@@ -181,11 +189,22 @@ fn executeShellExec(allocator: std.mem.Allocator, config: ExecutorConfig, args_j
     };
     defer allocator.free(command);
 
-    // Whitelist check: first token must be in whitelist
-    var tokens = std.mem.splitScalar(u8, command, ' ');
-    const first_token = std.mem.trim(u8, tokens.first(), " \t\n\r");
+    if (containsShellMeta(command)) {
+        return makeError(allocator, "Shell metacharacters are not allowed in shell_exec", .{});
+    }
+
+    var argv = std.ArrayList([]const u8).empty;
+    defer argv.deinit(allocator);
+    var tokens = std.mem.tokenizeAny(u8, command, " \t");
+    while (tokens.next()) |tok| {
+        try argv.append(allocator, tok);
+    }
+    if (argv.items.len == 0) {
+        return makeError(allocator, "Empty command", .{});
+    }
+    const first_token = argv.items[0];
     var whitelisted = false;
-    for (SHELL_WHITELIST) |allowed| {
+    for (shell_whitelist) |allowed| {
         if (std.mem.eql(u8, first_token, allowed)) {
             whitelisted = true;
             break;
@@ -198,7 +217,7 @@ fn executeShellExec(allocator: std.mem.Allocator, config: ExecutorConfig, args_j
     const io = config.io orelse return makeError(allocator, "I/O context required for shell_exec", .{});
 
     const run_result = std.process.run(allocator, io, .{
-        .argv = &[_][]const u8{ "sh", "-c", command },
+        .argv = argv.items,
         .stdout_limit = .limited(1024 * 1024),
         .stderr_limit = .limited(1024 * 1024),
     }) catch |err| {
@@ -213,6 +232,7 @@ fn executeShellExec(allocator: std.mem.Allocator, config: ExecutorConfig, args_j
         .exited => |code| {
             if (code != 0) {
                 const combined = try std.fmt.allocPrint(allocator, "STDOUT:\n{s}\nSTDERR:\n{s}", .{ run_result.stdout, run_result.stderr });
+                defer allocator.free(combined);
                 return makeError(allocator, "Command exited with code {d}\n{s}", .{ code, combined });
             }
             return ToolResult{
@@ -227,9 +247,56 @@ fn executeShellExec(allocator: std.mem.Allocator, config: ExecutorConfig, args_j
     }
 }
 
-// ============================================================
-// web_fetch
-// ============================================================
+fn isBlockedHost(url: []const u8) bool {
+    const after_scheme = if (std.mem.startsWith(u8, url, "https://"))
+        url["https://".len..]
+    else if (std.mem.startsWith(u8, url, "http://"))
+        url["http://".len..]
+    else
+        return true;
+    const host_port = if (std.mem.indexOfAny(u8, after_scheme, "/?#")) |idx| after_scheme[0..idx] else after_scheme;
+    // Strip optional userinfo@
+    const hp = if (std.mem.lastIndexOfScalar(u8, host_port, '@')) |at| host_port[at + 1 ..] else host_port;
+    if (hp.len == 0) return true;
+    // IPv6 literal in brackets
+    if (hp[0] == '[') {
+        const end = std.mem.indexOfScalar(u8, hp, ']') orelse return true;
+        const v6 = hp[1..end];
+        if (std.mem.eql(u8, v6, "::1") or std.mem.eql(u8, v6, "::") or
+            std.ascii.startsWithIgnoreCase(v6, "fe80:") or
+            std.ascii.startsWithIgnoreCase(v6, "fc") or
+            std.ascii.startsWithIgnoreCase(v6, "fd")) return true;
+        return false;
+    }
+    const host = if (std.mem.indexOfScalar(u8, hp, ':')) |colon| hp[0..colon] else hp;
+    if (host.len == 0) return true;
+    if (std.ascii.eqlIgnoreCase(host, "localhost") or std.ascii.endsWithIgnoreCase(host, ".localhost") or
+        std.ascii.endsWithIgnoreCase(host, ".local") or std.ascii.endsWithIgnoreCase(host, ".internal"))
+        return true;
+    // Reject IPv4 loopback / private / link-local / unspecified ranges.
+    var octets: [4]u8 = undefined;
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, host, '.');
+    while (it.next()) |part| {
+        if (count >= 4) {
+            count = 5;
+            break;
+        }
+        octets[count] = std.fmt.parseInt(u8, part, 10) catch {
+            count = 5;
+            break;
+        };
+        count += 1;
+    }
+    if (count == 4) {
+        if (octets[0] == 0 or octets[0] == 10 or octets[0] == 127) return true;
+        if (octets[0] == 169 and octets[1] == 254) return true;
+        if (octets[0] == 172 and octets[1] >= 16 and octets[1] <= 31) return true;
+        if (octets[0] == 192 and octets[1] == 168) return true;
+        if (octets[0] == 100 and octets[1] >= 64 and octets[1] <= 127) return true;
+    }
+    return false;
+}
 
 fn executeWebFetch(allocator: std.mem.Allocator, config: ExecutorConfig, args_json: []const u8) !ToolResult {
     const url = try extractStringField(allocator, args_json, "url") orelse {
@@ -237,19 +304,25 @@ fn executeWebFetch(allocator: std.mem.Allocator, config: ExecutorConfig, args_js
     };
     defer allocator.free(url);
 
-    // Validate URL scheme
+    // Validate URL scheme and block loopback/private/metadata SSRF targets.
     if (!std.mem.startsWith(u8, url, "http://") and !std.mem.startsWith(u8, url, "https://")) {
         return makeError(allocator, "Invalid URL scheme (must be http/https): {s}", .{url});
+    }
+    if (isBlockedHost(url)) {
+        return makeError(allocator, "Blocked host in web_fetch URL (loopback/private/link-local not allowed)", .{});
     }
 
     const io = config.io orelse return makeError(allocator, "I/O context required for web_fetch", .{});
 
-    // Use curl subprocess for simplicity and to avoid async HTTP dependencies
     const timeout_str = try std.fmt.allocPrint(allocator, "{d}", .{config.http_timeout_ms / 1000});
     defer allocator.free(timeout_str);
 
     const run_result = std.process.run(allocator, io, .{
-        .argv = &[_][]const u8{ "curl", "-sL", "--max-time", timeout_str, "-A", "dmlx-tool/1.0", url },
+        .argv = &[_][]const u8{
+            "curl",          "-s",            "--proto",    "=http,https",
+            "--proto-redir", "=http,https",   "--max-time", timeout_str,
+            "-A",            "dmlx-tool/1.0", "--",         url,
+        },
         .stdout_limit = .limited(10 * 1024 * 1024),
         .stderr_limit = .limited(1024 * 1024),
     }) catch |err| {
@@ -411,49 +484,24 @@ fn makeError(allocator: std.mem.Allocator, comptime fmt: []const u8, args: anyty
 }
 
 fn isPathAllowed(path: []const u8, work_dir: ?[]const u8) bool {
-    // Reject paths with parent directory traversal
+    _ = work_dir;
+    if (path.len == 0 or path[0] == '/' or std.mem.indexOfScalar(u8, path, '\\') != null) return false;
     var it = std.mem.splitScalar(u8, path, '/');
     while (it.next()) |part| {
         if (std.mem.eql(u8, part, "..")) return false;
     }
-
-    // If work_dir is set, resolve and ensure it's within
-    if (work_dir) |wd| {
-        // Simple check: path should not be absolute
-        if (path.len > 0 and path[0] == '/') return false;
-
-        _ = wd;
-        // More rigorous check would use realpath, but that's platform-dependent
-    }
-
     return true;
 }
 
-/// Extract a string field from a simple JSON object.
+/// Extract a string field from a JSON object using the standard parser so
+/// escapes (`\"`, `\\`, `\uXXXX`) are decoded accurately.
 fn extractStringField(allocator: std.mem.Allocator, json: []const u8, key: []const u8) !?[]u8 {
-    const pattern = try std.fmt.allocPrint(allocator, "\"{s}\"", .{key});
-    defer allocator.free(pattern);
-
-    const idx = std.mem.indexOf(u8, json, pattern) orelse return null;
-    const after = json[idx + pattern.len ..];
-
-    var pos: usize = 0;
-    while (pos < after.len and (after[pos] == ' ' or after[pos] == '\t' or after[pos] == '\n' or after[pos] == '\r' or after[pos] == ':')) {
-        pos += 1;
-    }
-    if (pos >= after.len) return null;
-
-    if (after[pos] == '"') {
-        // String value
-        var end = pos + 1;
-        while (end < after.len) : (end += 1) {
-            if (after[end] == '"' and after[end - 1] != '\\') break;
-        }
-        if (end >= after.len) return null;
-        return try allocator.dupe(u8, after[pos + 1 .. end]);
-    }
-
-    return null;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const val = parsed.value.object.get(key) orelse return null;
+    if (val != .string) return null;
+    return try allocator.dupe(u8, val.string);
 }
 
 // ============================================================

@@ -177,9 +177,14 @@ fn handleRequest(
         metrics_mod.global.recordRequest(route_idx, status_code, dur_ns);
     }
 
-    const libc = @cImport(@cInclude("unistd.h"));
-    const msg = "[HTTP] Request received\n";
-    _ = libc.write(2, msg, msg.len);
+    const max_inflight: usize = 64;
+    if (std.mem.startsWith(u8, request, "POST /v1/")) {
+        if (state.active_requests.load(.monotonic) > max_inflight) {
+            status_code = 429;
+            try writeJsonResponse(connection, io, 429, "{\"error\":{\"message\":\"Too many concurrent requests — please retry later.\",\"type\":\"rate_limit_error\",\"code\":\"too_many_requests\"}}");
+            return;
+        }
+    }
 
     if (std.mem.startsWith(u8, request, "POST /v1/chat/completions")) {
         // Shed load early when the whole machine is under memory pressure —
@@ -272,8 +277,12 @@ fn handleRequest(
                 const response = try generateChatCompletion(allocator, io, state, connection, body, server_config);
                 defer allocator.free(response);
                 const t1 = std.c.mach_absolute_time();
-                status_code = 200;
-                try writeJsonResponse(connection, io, 200, response);
+                const trimmed = std.mem.trimStart(u8, response, " \t\r\n");
+                status_code = if (std.mem.startsWith(u8, trimmed, "{\"error\":"))
+                    (if (std.mem.indexOf(u8, trimmed, "\"type\":\"server_error\"") != null) @as(u16, 500) else @as(u16, 400))
+                else
+                    200;
+                try writeJsonResponse(connection, io, status_code, response);
                 const t2 = std.c.mach_absolute_time();
                 const gen_ms = @as(f64, @floatFromInt(t1 - t0)) * 125.0 / 3_000_000.0;
                 const write_ms = @as(f64, @floatFromInt(t2 - t1)) * 125.0 / 3_000_000.0;
@@ -654,9 +663,8 @@ test "formatModelsJson escapes quotes and backslashes in the id" {
     try std.testing.expectEqualStrings("evil\"id\\name", data.items[0].object.get("id").?.string);
 }
 
-pub fn writeJsonResponse(connection: std.Io.net.Stream, io: std.Io, status: u16, body: []const u8) !void {
-    _ = io;
-    const status_text = switch (status) {
+fn httpStatusText(status: u16) []const u8 {
+    return switch (status) {
         200 => "OK",
         400 => "Bad Request",
         404 => "Not Found",
@@ -664,37 +672,28 @@ pub fn writeJsonResponse(connection: std.Io.net.Stream, io: std.Io, status: u16,
         413 => "Payload Too Large",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         else => "Error",
     };
-
-    var hdr_buf: [256]u8 = undefined;
-    const hdr = try std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {d} {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, status_text, body.len });
-    try writeAllFd(connection.socket.handle, hdr);
-    if (body.len > 0) try writeAllFd(connection.socket.handle, body);
 }
 
-/// Heap-allocated variant of writeJsonResponse for bodies that can exceed
-/// the 8KB stack buffer (e.g. /v1/tokenize output for large inputs).
+pub fn writeJsonResponse(connection: std.Io.net.Stream, io: std.Io, status: u16, body: []const u8) !void {
+    _ = io;
+    try writeResponseAlloc(connection, status, "application/json", body);
+}
+
+/// Heap-allocated variant of writeJsonResponse kept for API compatibility.
 pub fn writeJsonResponseAlloc(connection: std.Io.net.Stream, status: u16, body: []const u8) !void {
     try writeResponseAlloc(connection, status, "application/json", body);
 }
 
-/// Heap-allocated response writer with an explicit Content-Type.
+/// Write HTTP response header and body separately without copying the body.
 pub fn writeResponseAlloc(connection: std.Io.net.Stream, status: u16, content_type: []const u8, body: []const u8) !void {
-    const status_text = switch (status) {
-        200 => "OK",
-        400 => "Bad Request",
-        404 => "Not Found",
-        500 => "Internal Server Error",
-        503 => "Service Unavailable",
-        else => "Error",
-    };
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const resp = try std.fmt.allocPrint(arena.allocator(), "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status, status_text, content_type, body.len, body });
-    try writeAllFd(connection.socket.handle, resp);
-    _ = unistd_c.fsync(connection.socket.handle);
+    var hdr_buf: [256]u8 = undefined;
+    const hdr = try std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, httpStatusText(status), content_type, body.len });
+    try writeAllFd(connection.socket.handle, hdr);
+    if (body.len > 0) try writeAllFd(connection.socket.handle, body);
 }
 
 const unistd_c = @cImport(@cInclude("unistd.h"));

@@ -92,12 +92,16 @@ pub fn formatSSEChunk(
         try allocator.dupe(u8, ",\"finish_reason\":null");
     defer allocator.free(finish_part);
 
+    var escaped_model = std.ArrayList(u8).empty;
+    defer escaped_model.deinit(allocator);
+    try jsonEscapeInto(&escaped_model, allocator, model_name);
+
     return try std.fmt.allocPrint(allocator,
         \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","choices":[{{"index":0,{s}{s}}}]}}
     , .{
         completion_id,
         created,
-        model_name,
+        escaped_model.items,
         content_part,
         finish_part,
     });
@@ -118,12 +122,16 @@ pub fn formatSSEChunkReasoning(
     defer escaped_buf.deinit(allocator);
     try jsonEscapeInto(&escaped_buf, allocator, token_text);
 
+    var escaped_model = std.ArrayList(u8).empty;
+    defer escaped_model.deinit(allocator);
+    try jsonEscapeInto(&escaped_model, allocator, model_name);
+
     return try std.fmt.allocPrint(allocator,
         \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","choices":[{{"index":0,"delta":{{"reasoning_content":"{s}"}},"finish_reason":null}}]}}
     , .{
         completion_id,
         created,
-        model_name,
+        escaped_model.items,
         escaped_buf.items,
     });
 }

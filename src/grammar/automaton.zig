@@ -98,7 +98,9 @@ const Span = struct { start: u32, len: u32 };
 /// The empty state set: no parse survives.
 pub const dead: u32 = 0;
 const unknown: u32 = std.math.maxInt(u32);
-const max_closure_depth = 4096;
+const max_closure_depth: usize = 256; // Fits safely within macOS 512 KB pthread worker stack.
+const max_states: usize = 32768;
+const max_nodes: usize = 262144;
 
 pub const Automaton = struct {
     allocator: std.mem.Allocator,
@@ -191,9 +193,12 @@ pub const Automaton = struct {
 
     fn push(self: *Automaton, sym: u32, next: u32) !u32 {
         const key = Node{ .sym = sym, .next = next };
+        if (self.node_index.get(key)) |existing| return existing;
+        if (self.nodes.items.len >= max_nodes) return error.GrammarStateLimitExceeded;
+        try self.nodes.ensureUnusedCapacity(self.allocator, 1);
         const gop = try self.node_index.getOrPut(self.allocator, key);
         if (!gop.found_existing) {
-            try self.nodes.append(self.allocator, key);
+            self.nodes.appendAssumeCapacity(key);
             gop.value_ptr.* = @intCast(self.nodes.items.len - 1);
         }
         return gop.value_ptr.*;
@@ -239,20 +244,28 @@ pub const Automaton = struct {
             const span = self.sets.items[cur];
             if (std.mem.eql(u32, self.set_pool.items[span.start .. span.start + span.len], set)) return cur;
         }
+        if (self.sets.items.len >= max_states) return error.GrammarStateLimitExceeded;
         const id: u32 = @intCast(self.sets.items.len);
         const start: u32 = @intCast(self.set_pool.items.len);
-        try self.set_pool.appendSlice(self.allocator, set);
-        try self.sets.append(self.allocator, .{ .start = start, .len = @intCast(set.len) });
-        try self.set_chain.append(self.allocator, self.set_hash.get(h) orelse unknown);
+        try self.set_pool.ensureUnusedCapacity(self.allocator, set.len);
+        try self.sets.ensureUnusedCapacity(self.allocator, 1);
+        try self.set_chain.ensureUnusedCapacity(self.allocator, 1);
+        try self.accepting.ensureUnusedCapacity(self.allocator, 1);
+        try self.continues.ensureUnusedCapacity(self.allocator, 1);
+        try self.trans.ensureUnusedCapacity(self.allocator, 256);
+        const prev_head = self.set_hash.get(h) orelse unknown;
         try self.set_hash.put(self.allocator, h, id);
+        self.set_pool.appendSliceAssumeCapacity(set);
+        self.sets.appendAssumeCapacity(.{ .start = start, .len = @intCast(set.len) });
+        self.set_chain.appendAssumeCapacity(prev_head);
         var acc = false;
         var cont = false;
         for (set) |s| {
             if (s == 0) acc = true else cont = true;
         }
-        try self.accepting.append(self.allocator, acc);
-        try self.continues.append(self.allocator, cont);
-        try self.trans.appendNTimes(self.allocator, unknown, 256);
+        self.accepting.appendAssumeCapacity(acc);
+        self.continues.appendAssumeCapacity(cont);
+        self.trans.appendNTimesAssumeCapacity(unknown, 256);
         return id;
     }
 };

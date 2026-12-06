@@ -83,10 +83,12 @@ pub const MemoryConfig = struct {
     pub fn effectiveLimit(self: MemoryConfig) ?usize {
         if (self.max_bytes) |abs| return abs;
         if (self.max_percent) |pct| {
+            if (!std.math.isFinite(pct)) return null;
             const total = getSystemMemoryBytes();
             if (total == 0) return null;
-            const limit_f: f64 = @as(f64, @floatFromInt(total)) * @as(f64, pct);
-            return @intFromFloat(@max(limit_f, 0.0));
+            const clamped: f64 = std.math.clamp(@as(f64, pct), 0.0, 1.0);
+            const limit_f: f64 = @as(f64, @floatFromInt(total)) * clamped;
+            return @intFromFloat(limit_f);
         }
         return null;
     }
@@ -143,9 +145,27 @@ pub fn getSystemFreeMemoryBytes() usize {
     if (kr != KERN_SUCCESS) return 0;
     var page_size: usize = 0;
     if (host_page_size(mach_host_self(), &page_size) != KERN_SUCCESS) return 0;
-    const pages: u64 = @as(u64, info.free_count) + info.inactive_count +
-        info.purgeable_count + info.speculative_count;
+    // Exclude speculative_count and purgeable_count because XNU counts them
+    // inside free_count / inactive_count; summing all four double-counts free RAM.
+    const pages: u64 = @as(u64, info.free_count) + info.inactive_count;
     return @intCast(pages * @as(u64, page_size));
+}
+
+/// Adaptive MLX buffer-pool clear threshold scaled by physical RAM so smaller
+/// unified-memory Macs (16/24/32 GB) don't accumulate an 8 GiB pool on top of
+/// model weights and trigger swap thrashing.
+pub fn adaptiveCacheClearThresholdBytes() usize {
+    const gib: usize = 1024 * 1024 * 1024;
+    if (std.c.getenv("DMLX_ENGINE_CACHE_CLEAR_GB")) |s| {
+        if (std.fmt.parseInt(usize, std.mem.span(s), 10)) |gb| {
+            return if (gb == 0) std.math.maxInt(usize) else gb * gib;
+        } else |_| {}
+    }
+    const total = getSystemMemoryBytes();
+    if (total == 0 or total >= 60 * gib) return 8 * gib;
+    if (total >= 30 * gib) return 4 * gib;
+    if (total >= 22 * gib) return 3 * gib;
+    return 2 * gib;
 }
 
 /// Swap usage in bytes (used = total - free) via sysctl vm.swapusage.

@@ -149,11 +149,18 @@ pub const BlockManager = struct {
                     if (block.ref_count > 1) {
                         block.ref_count -= 1;
                     } else {
+                        if (block.hash) |h| _ = self.block_hashes.remove(h);
+                        if (block.keys) |k| k.deinit();
+                        if (block.values) |v| v.deinit();
+                        block.keys = null;
+                        block.values = null;
                         block.ref_count = 0;
                         block.used = false;
                         block.hash = null;
                         block.tokens_used = 0;
-                        self.free_blocks.append(self.allocator, block_id) catch {};
+                        self.free_blocks.append(self.allocator, block_id) catch |err| {
+                            std.log.warn("BlockManager.freeBlocks: failed to return block {d}: {}", .{ block_id, err });
+                        };
                     }
                 }
             }
@@ -864,14 +871,19 @@ pub const PagedKVCache = struct {
     fn rollbackImpl(ctx: *anyopaque, to_len: usize) void {
         const self: *PagedKVCache = @ptrCast(@alignCast(ctx));
         for (self.sequences.items, 0..) |*seq, i| {
-            const new_pages_needed = (to_len + self.page_size - 1) / self.page_size;
+            const clamped = @min(to_len, seq.cached_len);
+            const new_pages_needed = (clamped + self.page_size - 1) / self.page_size;
             while (seq.pages.items.len > new_pages_needed) {
                 const pt = seq.pages.pop().?;
                 const page = &self.pages.items[pt.physical];
-                page.used = false;
-                page.ref_count = 0;
+                if (page.ref_count > 1) {
+                    page.ref_count -= 1;
+                } else {
+                    page.used = false;
+                    page.ref_count = 0;
+                }
             }
-            seq.cached_len = to_len;
+            seq.cached_len = clamped;
             self.freeCached(i);
         }
     }

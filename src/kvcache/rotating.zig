@@ -122,7 +122,9 @@ pub const RotatingKVCache = struct {
         while (written < seq_len) : (written += 1) {
             // Extract single token from keys/values
             const token_k = try extractSingleToken(keys, written, stream);
+            defer token_k.deinit();
             const token_v = try extractSingleToken(values, written, stream);
+            defer token_v.deinit();
 
             try writeSingleToken(self, token_k, token_v, stream);
 
@@ -162,8 +164,8 @@ pub const RotatingKVCache = struct {
     fn rollbackImpl(ctx: *anyopaque, to_len: usize) void {
         const self: *RotatingKVCache = @ptrCast(@alignCast(ctx));
         self.total_tokens = to_len;
-        if (to_len <= self.window_size) {
-            self.cursor = to_len;
+        if (self.window_size == 0) {
+            self.cursor = 0;
         } else {
             self.cursor = to_len % self.window_size;
         }

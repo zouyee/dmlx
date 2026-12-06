@@ -36,14 +36,13 @@ pub const CacheManager = struct {
         const caches = try allocator.alloc(KVCacheStrategy, num_layers);
         errdefer allocator.free(caches);
 
+        var created: usize = 0;
+        errdefer for (0..created) |j| {
+            caches[j].deinit(allocator);
+        };
         for (0..num_layers) |i| {
             caches[i] = try factory(allocator, config, stream);
-            errdefer {
-                // Roll back already-created caches on failure
-                for (0..i) |j| {
-                    caches[j].deinit(allocator);
-                }
-            }
+            created = i + 1;
         }
 
         return .{
@@ -62,13 +61,13 @@ pub const CacheManager = struct {
         const caches = try allocator.alloc(KVCacheStrategy, configs.len);
         errdefer allocator.free(caches);
 
+        var created: usize = 0;
+        errdefer for (0..created) |j| {
+            caches[j].deinit(allocator);
+        };
         for (configs, 0..) |cfg, i| {
             caches[i] = try factory(allocator, cfg, stream);
-            errdefer {
-                for (0..i) |j| {
-                    caches[j].deinit(allocator);
-                }
-            }
+            created = i + 1;
         }
 
         return .{
