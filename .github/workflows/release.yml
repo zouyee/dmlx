@@ -67,8 +67,14 @@ jobs:
           set -euo pipefail
           assets=(dist/dmlx-*-macos-arm64.tar.gz dist/dmlx-*-macos-arm64.tar.gz.sha256)
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
-            gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
-              --title "$GITHUB_REF_NAME" --generate-notes
+            # Upload with --clobber when a release already exists (e.g. pre-created
+            # release notes or workflow re-run) instead of failing on duplicate tag.
+            if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+              gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+            else
+              gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
+                --title "$GITHUB_REF_NAME" --generate-notes
+            fi
           else
             echo "workflow_dispatch run; skipping release upload"
             echo "artifacts ready under dist/:"
