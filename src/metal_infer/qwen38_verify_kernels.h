@@ -247,8 +247,8 @@ kernel void q38_qmm_sg8_ct2_k5120(
     uint lane                       [[thread_index_in_simdgroup]],
     uint tgx                        [[threadgroup_position_in_grid]]
 ) {
-    threadgroup float2 part[15 * 4 * 32];
-    q38_mma_bn32_impl<5120, 16>(x, w_q, scales, biases, y, part, dims[0], dims[2], sgid, lane, tgx);
+    threadgroup float2 part[7 * 4 * 32];
+    q38_mma_bn32_impl<5120, 8>(x, w_q, scales, biases, y, part, dims[0], dims[2], sgid, lane, tgx);
 }
 
 kernel void q38_qmm_sg8_ct2_k6144(
@@ -262,57 +262,8 @@ kernel void q38_qmm_sg8_ct2_k6144(
     uint lane                       [[thread_index_in_simdgroup]],
     uint tgx                        [[threadgroup_position_in_grid]]
 ) {
-    constexpr int K = 6144, WK = 16, BK = 128, GS = 64, TN = 2, BN = 16;
-    constexpr long ROW_BYTES = long(K) / 2;
-    constexpr int GROUPS = K / GS;
-    const int M = dims[0], N = dims[2];
-    const uint qid = lane >> 2;
-    const uint fm = (qid & 4) | ((lane >> 1) & 3);
-    const uint fn_ = ((qid & 2) << 1) | ((lane & 1) << 1);
-    const long y_col = long(tgx) * BN;
-    const bool r0 = int(fn_) < M;
-    const bool r1 = int(fn_) + 1 < M;
-    const device uchar* wl = (const device uchar*)w_q + (y_col + long(fm)) * ROW_BYTES + 8 * fn_;
-    const device bfloat16_t* x0 = x + min(int(fn_), M - 1) * K + 16 * fm;
-    const device bfloat16_t* x1 = x + min(int(fn_) + 1, M - 1) * K + 16 * fm;
-
-    simdgroup_matrix<float, 8, 8> acc0 = simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_matrix<float, 8, 8> acc1 = simdgroup_matrix<float, 8, 8>(0.0f);
-    const int g_off = int(fn_) >> 2;
-    const long sb_base = (y_col + long(fm)) * GROUPS + g_off;
-
-    for (int k = int(sgid) * BK; k < K; k += WK * BK) {
-        const vec<bfloat16_t, 8> xa0 = *((const device vec<bfloat16_t, 8>*)(x0 + k));
-        const vec<bfloat16_t, 8> xb0 = *((const device vec<bfloat16_t, 8>*)(x0 + k + 8));
-        const vec<bfloat16_t, 8> xa1 = *((const device vec<bfloat16_t, 8>*)(x1 + k));
-        const vec<bfloat16_t, 8> xb1 = *((const device vec<bfloat16_t, 8>*)(x1 + k + 8));
-        const int kg = k / GS;
-        const uint4 wq0 = *((const device uint4*)(wl + 0 * ROW_BYTES + k / 2));
-        const uint4 wq1 = *((const device uint4*)(wl + 8 * ROW_BYTES + k / 2));
-        const float sc0 = float(scales[sb_base + 0 * GROUPS + kg]);
-        const float bs0 = float(biases[sb_base + 0 * GROUPS + kg]);
-        const float sc1 = float(scales[sb_base + 8 * GROUPS + kg]);
-        const float bs1 = float(biases[sb_base + 8 * GROUPS + kg]);
-        Q38_MMA_STEP(acc0, wq0, sc0, bs0, xa0, xa1, xb0, xb1);
-        Q38_MMA_STEP(acc1, wq1, sc1, bs1, xa0, xa1, xb0, xb1);
-    }
-    threadgroup float2 part[15 * 2 * 32];
-    if (sgid > 0) {
-        part[((int(sgid) - 1) * TN + 0) * 32 + int(lane)] = float2(acc0.thread_elements()[0], acc0.thread_elements()[1]);
-        part[((int(sgid) - 1) * TN + 1) * 32 + int(lane)] = float2(acc1.thread_elements()[0], acc1.thread_elements()[1]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sgid == 0) {
-        float2 t0 = float2(acc0.thread_elements()[0], acc0.thread_elements()[1]);
-        float2 t1 = float2(acc1.thread_elements()[0], acc1.thread_elements()[1]);
-        #pragma unroll
-        for (int wk = 0; wk < WK - 1; ++wk) {
-            t0 += part[(wk * TN + 0) * 32 + int(lane)];
-            t1 += part[(wk * TN + 1) * 32 + int(lane)];
-        }
-        if (r0) { y[long(fn_) * N + y_col + 0 + long(fm)] = bfloat16_t(t0.x); y[long(fn_) * N + y_col + 8 + long(fm)] = bfloat16_t(t1.x); }
-        if (r1) { y[(long(fn_) + 1) * N + y_col + 0 + long(fm)] = bfloat16_t(t0.y); y[(long(fn_) + 1) * N + y_col + 8 + long(fm)] = bfloat16_t(t1.y); }
-    }
+    threadgroup float2 part[7 * 4 * 32];
+    q38_mma_bn32_impl<6144, 8>(x, w_q, scales, biases, y, part, dims[0], dims[2], sgid, lane, tgx);
 }
 
 kernel void q38_qmm_sg8_ct2_k17408(
@@ -326,8 +277,8 @@ kernel void q38_qmm_sg8_ct2_k17408(
     uint lane                       [[thread_index_in_simdgroup]],
     uint tgx                        [[threadgroup_position_in_grid]]
 ) {
-    threadgroup float2 part[15 * 4 * 32];
-    q38_mma_bn32_impl<17408, 16>(x, w_q, scales, biases, y, part, dims[0], dims[2], sgid, lane, tgx);
+    threadgroup float2 part[7 * 4 * 32];
+    q38_mma_bn32_impl<17408, 8>(x, w_q, scales, biases, y, part, dims[0], dims[2], sgid, lane, tgx);
 }
 
 // BN=16, WK=4 for N=48 (gdn_a, gdn_b)
@@ -406,8 +357,8 @@ kernel void q38_qmm_sg8_lmhead(
     uint lane                       [[thread_index_in_simdgroup]],
     uint tgx                        [[threadgroup_position_in_grid]]
 ) {
-    threadgroup float2 part[15 * 4 * 32];
-    q38_mma_bn32_impl<5120, 16>(x, w_q, scales, biases, y, part, dims[0], dims[2], sgid, lane, tgx);
+    threadgroup float2 part[7 * 4 * 32];
+    q38_mma_bn32_impl<5120, 8>(x, w_q, scales, biases, y, part, dims[0], dims[2], sgid, lane, tgx);
 }
 
 // Fused SwiGLU: silu(gate(x)) * up(x) with uint4 128-bit MMA (BN=16, WK=4, 192+ GB/s!)
@@ -559,18 +510,14 @@ kernel void q38_gdn_tree_conv_post(
         const float ss = simd_sum((sq.x + sq.y) + (sq.z + sq.w));
         const float inv_rms = rsqrt(ss * (1.0f / 128.0f) + 1e-6f);
         const float4 ov = vals * inv_rms * *((const device float4*)(q_norm_w + lane * 4u));
-        #pragma unroll
-        for (uint r = 0; r < REP; ++r)
-            *((device float4*)(q_full + (n * HV + hs * REP + r) * D + lane * 4u)) = ov;
+        *((device float4*)(q_full + (n * HK + hs) * D + lane * 4u)) = ov;
     } else if (hs < HK2) {
         const uint kh = hs - HK;
         const float4 sq = vals * vals;
         const float ss = simd_sum((sq.x + sq.y) + (sq.z + sq.w));
         const float inv_rms = rsqrt(ss * (1.0f / 128.0f) + 1e-6f);
         const float4 ov = vals * inv_rms * *((const device float4*)(k_norm_w + lane * 4u));
-        #pragma unroll
-        for (uint r = 0; r < REP; ++r)
-            *((device float4*)(k_full + (n * HV + kh * REP + r) * D + lane * 4u)) = ov;
+        *((device float4*)(k_full + (n * HK + kh) * D + lane * 4u)) = ov;
     } else {
         const uint vh = hs - HK2;
         *((device float4*)(v_out + (n * HV + vh) * D + lane * 4u)) = vals;
@@ -600,8 +547,9 @@ kernel void q38_gdn_tree_dfs_rec(
     uint tid                     [[thread_index_in_threadgroup]], // 0..127 (4 simdgroups = 4 dv rows)
     uint3 tgid                   [[threadgroup_position_in_grid]] // (1, dv_tile=0..31, hv=0..47)
 ) {
-    constexpr uint HV = 48, D = 128, HVD = 6144;
+    constexpr uint HV = 48, HK = 16, D = 128, HVD = 6144, HKD = 2048;
     const uint hv = tgid.z;
+    const uint hk = hv / 3u;
     const uint dv = tgid.y * 4u + (tid >> 5);
     const uint dk = tid & 31u;
     const int n_steps = n_steps_in[0];
@@ -618,11 +566,12 @@ kernel void q38_gdn_tree_dfs_rec(
         }
         const int node = dfs_node[step];
         const uint tok_base = uint(node) * HVD + hv * D;
+        const uint qk_base = uint(node) * HKD + hk * D;
         const uint h_idx = uint(node) * HV + hv;
         const float gh = g[h_idx];
         const float bh = beta[h_idx];
-        const float4 k4 = *((const device float4*)(k + tok_base + 4u * dk));
-        const float4 q4 = *((const device float4*)(q + tok_base + 4u * dk));
+        const float4 k4 = *((const device float4*)(k + qk_base + 4u * dk));
+        const float4 q4 = *((const device float4*)(q + qk_base + 4u * dk));
         state *= gh;
         const float4 prod_k = state * k4;
         float kv = simd_sum((prod_k.x + prod_k.y) + (prod_k.z + prod_k.w));
@@ -699,34 +648,32 @@ kernel void q38_gdn_commit_ssm(
     const device float* beta       [[buffer(4)]],
     const device int* path         [[buffer(5)]],
     constant int* path_len_in      [[buffer(6)]],
-    uint dk                        [[thread_index_in_threadgroup]],
-    uint3 gid                      [[thread_position_in_grid]]
+    uint tid                       [[thread_index_in_threadgroup]], // 0..127 (4 dv rows/TG)
+    uint3 tgid                     [[threadgroup_position_in_grid]] // (1, dv_tile=0..31, hv=0..47)
 ) {
-    constexpr uint HV = 48, D = 128, HVD = 6144;
-    const uint hv = gid.z;
-    const uint dv = gid.y;
+    constexpr uint HV = 48, HK = 16, D = 128, HVD = 6144, HKD = 2048;
+    const uint hv = tgid.z;
+    const uint hk = hv / 3u;
+    const uint dv = tgid.y * 4u + (tid >> 5);
+    const uint dk = tid & 31u;
     const int plen = path_len_in[0];
-    device float* st = s_io + (hv * D + dv) * D;
-    float state[4];
-    for (int i = 0; i < 4; ++i) state[i] = st[4 * dk + i];
+    device float4* st = (device float4*)(s_io + (hv * D + dv) * D);
+    float4 state = st[dk];
     for (int step = 0; step < plen; ++step) {
         const uint node = uint(path[step]);
         const uint tok_base = node * HVD + hv * D;
+        const uint qk_base = node * HKD + hk * D;
         const uint h_idx = node * HV + hv;
         const float gh = g[h_idx];
         const float bh = beta[h_idx];
-        float kv = 0.0f;
-        for (int i = 0; i < 4; ++i) {
-            state[i] = state[i] * gh;
-            kv += state[i] * k[tok_base + 4 * dk + i];
-        }
-        kv = simd_sum(kv);
+        const float4 k4 = *((const device float4*)(k + qk_base + 4u * dk));
+        state *= gh;
+        const float4 prod_k = state * k4;
+        float kv = simd_sum((prod_k.x + prod_k.y) + (prod_k.z + prod_k.w));
         const float delta = (v[tok_base + dv] - kv) * bh;
-        for (int i = 0; i < 4; ++i) {
-            state[i] = state[i] + k[tok_base + 4 * dk + i] * delta;
-        }
+        state = fma(k4, float4(delta), state);
     }
-    for (int i = 0; i < 4; ++i) st[4 * dk + i] = state[i];
+    st[dk] = state;
 }
 
 // ============================================================
