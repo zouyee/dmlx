@@ -11,7 +11,7 @@
 #include "dflash2_native_kernels.h"
 
 #define DF2_MAX_LAYERS 8
-#define DF2_MAX_SPLITS 16
+#define DF2_MAX_SPLITS 32
 
 typedef struct {
     __strong id<MTLBuffer> buf;
@@ -429,7 +429,7 @@ DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
         e->embed_host_ptr = desc->embed_bf16.ptr;
         e->embed_nbytes = desc->embed_bf16.nbytes;
         if (!e->embed_host_ptr || e->vocab <= 0 ||
-            e->sel_rank <= 0 || e->sel_rank > 256 ||
+            (!desc->is_dspine && (e->sel_rank <= 0 || e->sel_rank > 256)) ||
             e->sel_topk <= 0 || e->sel_topk > 64 ||
             e->embed_nbytes < (size_t)e->vocab * (size_t)e->H * 2) return NULL;
 
@@ -917,6 +917,7 @@ int dflash2_native_dspine_draft_front(
     int32_t ctx_len,
     int32_t capacity,
     int32_t vocab_split,
+    int32_t max_nodes,
     const DFlash2RingLayerView *rings,
     DSpineDraftFrontOut *out
 ) {
@@ -927,9 +928,10 @@ int dflash2_native_dspine_draft_front(
         df2_refresh_ring_cache(e, rings);
 
         const double t0 = df2_now_ms();
-        const int32_t L = e->block_size; // 8
-        const int32_t P = L - 1;         // 7
-        const int32_t Pm1 = P - 1;       // 6
+        const int32_t max_L = e->block_size; // 8
+        const int32_t L = (max_nodes > 0 && max_nodes + 1 < max_L) ? (max_nodes + 1) : max_L;
+        const int32_t P = L - 1;         // 3 in pair mode, 7 in single-req mode
+        const int32_t Pm1 = P - 1;       // 2 in pair mode, 6 in single-req mode
         const uint32_t H = (uint32_t)e->H;
         const uint32_t C = (uint32_t)e->ds_C;
         const uint32_t R = (uint32_t)e->ds_R;
@@ -948,26 +950,24 @@ int dflash2_native_dspine_draft_front(
         }
 
         id<MTLCommandBuffer> cb = [e->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
         const uint32_t total_kv = (uint32_t)(ctx_len + L);
-        const uint32_t n_splits = (total_kv <= 256u) ? 1u : ((total_kv <= 1024u) ? 8u : 16u);
+        const uint32_t n_splits = (total_kv <= 256u) ? 1u : ((total_kv <= 1024u) ? 8u : ((total_kv <= 2048u) ? 16u : 32u));
         const float sdpa_scale = 1.0f / sqrtf((float)e->hd);
 
         // Layer 0 input_layernorm (layers 1..4 arrive pre-normed from previous layer's bridge finish!)
         df2_enc_rmsnorm(enc, e->pso_rmsnorm, e->buf_h, e->layers[0].input_ln, e->buf_xn, H, e->rms_eps, 0, (uint32_t)L);
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         for (int l = 0; l < e->num_layers; ++l) {
             Df2Layer *wl = &e->layers[l];
 
-            // Q, K, V concurrent (NO conv!)
+            // Q, K, V (NO conv!)
             df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_xn, 0, &wl->q_proj, e->buf_q, 0, L, 4096, 4096, 0, 0, 16);
             df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_xn, 0, &wl->k_proj, e->buf_pk, 0, L, 1024, 1024, 0, 0, 16);
             df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_xn, 0, &wl->v_proj, e->buf_pv, 0, L, 1024, 1024, 0, 0, 16);
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            // Q norm+RoPE & K norm+RoPE concurrent
+            // Q norm+RoPE & K norm+RoPE
             {
                 uint32_t qp[4] = {(uint32_t)e->nh, (uint32_t)q_off, eps_bits, df2_f32_bits(e->rope_theta)};
                 [enc setComputePipelineState:e->pso_qk_norm_rope];
@@ -984,7 +984,6 @@ int dflash2_native_dspine_draft_front(
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)e->nkv, (NSUInteger)L, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             // Zero-copy CAUSAL ring SDPA (params[7] = 1u!)
             {
@@ -1002,7 +1001,6 @@ int dflash2_native_dspine_draft_front(
                 [enc setBytes:sp length:sizeof(sp) atIndex:9];
                 [enc dispatchThreadgroups:MTLSizeMake(n_splits, (NSUInteger)(e->nh / 4), 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
                 if (n_splits > 1u) {
                     uint32_t rp[2] = {n_splits, (uint32_t)e->nh};
@@ -1014,13 +1012,11 @@ int dflash2_native_dspine_draft_front(
                     [enc setBytes:rp length:sizeof(rp) atIndex:4];
                     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)e->nh, (NSUInteger)L, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 }
             }
 
             // o_proj -> buf_branch, then fused (buf_h += buf_branch) + post_attn_ln -> buf_xn
             df2_enc_qmm_k4096(enc, e->pso_qmm_k4096, e->buf_attn_out, &wl->o_proj, e->buf_branch, L, e->H);
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             {
                 uint32_t arp[2] = {H, eps_bits};
@@ -1033,7 +1029,6 @@ int dflash2_native_dspine_draft_front(
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)L, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             // MLP sublayer: fused SwiGLU (BN=16, WK=8!) -> down_proj -> buf_branch
 
@@ -1050,10 +1045,8 @@ int dflash2_native_dspine_draft_front(
             [enc setBytes:sdims length:sizeof(sdims) atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(e->I / 16), 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(8 * 32, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             df2_enc_qmm_bn32(enc, e->pso_qmm_k17408, e->buf_mlp_mid, 0, &wl->down_proj, e->buf_branch, 0, L, e->H, e->H, 0, 0, 16);
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             // --- DSpineCodeBridge (single-CB coalesced BF16 GEMMs!) ---
             [enc setComputePipelineState:e->pso_dspine_prep_read];
@@ -1065,10 +1058,8 @@ int dflash2_native_dspine_draft_front(
             [enc setBytes:&H length:sizeof(H) atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)L, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             dspine_enc_bf16_gemm(enc, e->pso_dspine_bf16_gemm, e->ds_buf_norm, (NSUInteger)H * 2u, e->ds_read_w[l], e->ds_buf_proj, (NSUInteger)C * 2u, (uint32_t)P, H, C);
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             {
                 uint32_t np[2] = {C, block_ids[0]};
@@ -1080,10 +1071,8 @@ int dflash2_native_dspine_draft_front(
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)L, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             dspine_enc_bf16_gemm(enc, e->pso_dspine_bf16_gemm, e->ds_buf_codes, 0, e->ds_packed_w, e->ds_buf_packed, 0, (uint32_t)L, C, 3u * R);
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             [enc setComputePipelineState:e->pso_dspine_feat_msg];
             [enc setBuffer:e->ds_buf_packed offset:0 atIndex:0];
@@ -1092,10 +1081,8 @@ int dflash2_native_dspine_draft_front(
             [enc setBytes:&R length:sizeof(R) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((R + 255u) / 256u), (NSUInteger)P, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             dspine_enc_bf16_gemm(enc, e->pso_dspine_bf16_gemm, e->ds_buf_msg, 0, e->ds_write_w[l], e->ds_buf_delta, 0, (uint32_t)P, R, H);
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             {
                 Df2BufSlice next_nw = (l + 1 < e->num_layers) ? e->layers[l + 1].input_ln : e->final_norm;
@@ -1111,10 +1098,9 @@ int dflash2_native_dspine_draft_front(
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)L, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
 
-        // Pass-1 lm_head on buf_xn[1..7]
+        // Pass-1 lm_head on buf_xn[1..P]
         int32_t v_cur = e->vocab;
         int32_t v_split = 0;
         int32_t v_gap = 0;
@@ -1129,9 +1115,8 @@ int dflash2_native_dspine_draft_front(
         } else {
             df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_xn, xn_row1_off, &e->lm_head, e->buf_logits, 0, P, e->vocab, e->vocab, 0, 0, 16);
         }
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        // Two-stage 16-shard Top-16 on buf_logits [7, v_cur]
+        // Two-stage 16-shard Top-16 on buf_logits [P, v_cur]
         {
             uint32_t tp[6] = {(uint32_t)v_cur, K, (uint32_t)v_split, (uint32_t)v_gap, df2_f32_bits(0.0f), 0u};
             [enc setComputePipelineState:e->pso_topk_shard];
@@ -1141,7 +1126,6 @@ int dflash2_native_dspine_draft_front(
             [enc setBytes:tp length:sizeof(tp) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake(32, (NSUInteger)P, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             [enc setComputePipelineState:e->pso_topk_merge];
             [enc setBuffer:e->buf_topk_part_ids offset:0 atIndex:0];
@@ -1151,12 +1135,11 @@ int dflash2_native_dspine_draft_front(
             [enc setBytes:tp length:sizeof(tp) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)P, 1)
                 threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
 
-        // Exact-Sender Refinement Table[Pm1=6, S=6, K=16] inside the SAME CB!
-        const uint32_t ns = (uint32_t)Pm1 * S; // 36
-        {
+        // Exact-Sender Refinement Table[Pm1, S=6, K=16] inside the SAME CB!
+        const uint32_t ns = (uint32_t)Pm1 * S; // 12 in pair mode, 36 in single-req
+        if (ns > 0u) {
             uint32_t gp[3] = {C, K, S};
             [enc setComputePipelineState:e->pso_dspine_gather_codes];
             [enc setBuffer:e->buf_cand_ids offset:0 atIndex:0];
@@ -1165,10 +1148,8 @@ int dflash2_native_dspine_draft_front(
             [enc setBytes:gp length:sizeof(gp) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((C + 255u) / 256u), (NSUInteger)ns, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             dspine_enc_bf16_gemm(enc, e->pso_dspine_bf16_gemm, e->ds_buf_t_e, 0, e->ds_pg_pv_w, e->ds_buf_t_tsv, 0, ns, C, 2u * R);
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             uint32_t tgp[2] = {R, S};
             [enc setComputePipelineState:e->pso_dspine_table_gate];
@@ -1179,10 +1160,8 @@ int dflash2_native_dspine_draft_front(
             [enc setBytes:tgp length:sizeof(tgp) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((R + 255u) / 256u), (NSUInteger)ns, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             dspine_enc_bf16_gemm(enc, e->pso_dspine_bf16_gemm, e->ds_buf_t_msg, 0, e->ds_write_w[e->num_layers - 1], e->ds_buf_t_delta, 0, ns, R, H);
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             uint32_t tnp[3] = {H, S, eps_bits};
             [enc setComputePipelineState:e->pso_dspine_table_norm];
@@ -1194,7 +1173,6 @@ int dflash2_native_dspine_draft_front(
             [enc setBytes:tnp length:sizeof(tnp) atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)ns, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             uint32_t tsp[3] = {H, K, S};
             [enc setComputePipelineState:e->pso_dspine_table_score_q4];
@@ -1216,7 +1194,9 @@ int dflash2_native_dspine_draft_front(
 
         memcpy(out->cand_ids, [e->buf_cand_ids contents], (size_t)P * K * sizeof(int32_t));
         memcpy(out->unary, [e->buf_unary contents], (size_t)P * K * sizeof(float));
-        memcpy(out->table, [e->ds_buf_table contents], (size_t)ns * K * sizeof(float));
+        if (ns > 0u) {
+            memcpy(out->table, [e->ds_buf_table contents], (size_t)ns * K * sizeof(float));
+        }
         out->gpu_ms = df2_now_ms() - t0;
         return 0;
     }

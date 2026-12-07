@@ -140,6 +140,7 @@ int dflash2_native_dspine_draft_front(
     int32_t ctx_len,
     int32_t capacity,
     int32_t vocab_split,
+    int32_t max_nodes,
     const DFlash2RingLayerView *rings,
     DSpineDraftFrontOut *out
 );

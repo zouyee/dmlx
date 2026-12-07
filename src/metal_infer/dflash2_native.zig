@@ -131,6 +131,7 @@ pub extern "c" fn dflash2_native_dspine_draft_front(
     ctx_len: i32,
     capacity: i32,
     vocab_split: i32,
+    max_nodes: i32,
     rings: [*]const DFlash2RingLayerView,
     out: *DSpineDraftFrontOut,
 ) c_int;

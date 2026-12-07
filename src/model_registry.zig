@@ -3140,9 +3140,36 @@ pub const Qwen38VTableAdapter = struct {
         for (ids[tail_start..]) |id| self.dspineUpdateVocabTier(id);
         self.dspine_use_subset = (self.df2_subset_lm_head != null and self.dspine_vocab_tier == 0);
 
-        // Suppress prefix snapshot restore so all tapped rows are captured cleanly for DSpine
-        self.model.suppress_snapshot_restore = true;
+        const max_win: usize = m.cfg.sliding_window - 1;
+        const snap_plen = self.model.peekPrefixSnapshotLen(ids);
+        var chosen_rows: ?Array = null;
+        if (snap_plen > 0) {
+            if (self.df2_cache_rows) |cr| {
+                const n_rows: usize = @intCast(cr.shape()[1]);
+                if (self.df2_cache_ids.len >= snap_plen and n_rows >= snap_plen and
+                    std.mem.eql(u32, ids[0..snap_plen], self.df2_cache_ids[0..snap_plen]))
+                {
+                    chosen_rows = cr;
+                }
+            }
+            if (chosen_rows == null) {
+                if (self.df2_sys_cache_rows) |cr| {
+                    const n_rows: usize = @intCast(cr.shape()[1]);
+                    if (self.df2_sys_cache_ids.len >= snap_plen and n_rows >= snap_plen and
+                        std.mem.eql(u32, ids[0..snap_plen], self.df2_sys_cache_ids[0..snap_plen]))
+                    {
+                        chosen_rows = cr;
+                    }
+                }
+            }
+        }
+
+        // Suppress prefix snapshot restore only when we do not have cached tapped rows
+        // covering the restored prefix.
+        const suppress = snap_plen > 0 and chosen_rows == null;
+        if (suppress) self.model.suppress_snapshot_restore = true;
         defer self.model.suppress_snapshot_restore = false;
+        const usable_prefix = if (suppress) 0 else snap_plen;
 
         var tap = qwen38.Qwen38ServingModel.HiddenTap.init(&m.cfg.target_layer_ids);
         errdefer tap.deinit();
@@ -3150,12 +3177,42 @@ pub const Qwen38VTableAdapter = struct {
         defer res.logits.deinit();
         defer if (res.hidden) |rh| rh.deinit();
 
-        if (try tap.finish(ctx)) |rows| {
+        if (usable_prefix > 0) {
+            const cr = chosen_rows.?;
+            const n_rows: usize = @intCast(cr.shape()[1]);
+            const width: i32 = cr.shape()[2];
+            if (n_rows == usable_prefix) {
+                try self.dspine_ctx.?.observe(cr);
+            } else {
+                var sub = try ops.slice(ctx, cr, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, @intCast(usable_prefix), width }, &[_]i32{ 1, 1, 1 });
+                defer sub.deinit();
+                try self.dspine_ctx.?.observe(sub);
+            }
+            if (try tap.finish(ctx)) |rows| {
+                defer rows.deinit();
+                try self.dspine_ctx.?.observe(rows);
+            }
+        } else if (try tap.finish(ctx)) |rows| {
             defer rows.deinit();
             try self.dspine_ctx.?.observe(rows);
+            // 2-slot LRU tap-row cache so concurrent 2-req pair-batching hits the
+            // backbone prefix snapshot regardless of which request arrives first.
+            const n_rows: usize = @intCast(rows.shape()[1]);
+            if (n_rows == ids.len and ids.len <= @min(max_win, @as(usize, 2048))) {
+                if (self.df2_sys_cache_ids.len > 0) self.allocator.free(self.df2_sys_cache_ids);
+                if (self.df2_sys_cache_rows) |old_sys| old_sys.deinit();
+                self.df2_sys_cache_ids = self.df2_cache_ids;
+                self.df2_sys_cache_rows = self.df2_cache_rows;
+                self.df2_cache_ids = try self.allocator.dupe(u32, ids);
+                self.df2_cache_rows = null;
+                const copy = try ops.copy(ctx, rows);
+                copy.eval() catch {};
+                self.df2_cache_rows = copy;
+            }
         }
         if (self.dspine_native != null) {
-            try self.dspine_ctx.?.ensureCap(@intCast(m.cfg.sliding_window));
+            const init_cap: i32 = @intCast(@min(m.cfg.sliding_window, @max(@as(usize, 512), ids.len + 512)));
+            try self.dspine_ctx.?.ensureCap(init_cap);
             try self.dspine_ctx.?.evalSlabs();
             _ = c.c.mlx_clear_cache();
         }
@@ -3323,6 +3380,8 @@ pub const Qwen38VTableAdapter = struct {
     }
 
     const df2_vocab_split_fast: i32 = 49152;
+    const df2_vocab_split_64k: i32 = 65536;
+    const df2_vocab_split_mid: i32 = 98304;
     const df2_vocab_split: i32 = 148288;
     const df2_vocab_trail: i32 = 248000;
 
@@ -3332,16 +3391,32 @@ pub const Qwen38VTableAdapter = struct {
         if (self.df2_recent_len < self.df2_recent_tokens.len) self.df2_recent_len += 1;
     }
 
+    /// Pick the smallest native lm_head subset covering `anchor` and recent tokens:
+    /// 49,152 -> 65,536 -> 98,304 -> 148,288 -> 0 (full 248K).
     fn df2NativeVocabSplitForTokens(anchor: u32, recent: []const u32) i32 {
         const fast = @as(u32, @intCast(df2_vocab_split_fast));
+        const s64 = @as(u32, @intCast(df2_vocab_split_64k));
+        const mid = @as(u32, @intCast(df2_vocab_split_mid));
         const slow = @as(u32, @intCast(df2_vocab_split));
         const trail = @as(u32, @intCast(df2_vocab_trail));
         var split = df2_vocab_split_fast;
         if (anchor >= slow and anchor < trail) return 0;
-        if (anchor >= fast and anchor < trail) split = df2_vocab_split;
+        if (anchor >= mid and anchor < trail) {
+            split = df2_vocab_split;
+        } else if (anchor >= s64 and anchor < trail and split < df2_vocab_split_mid) {
+            split = df2_vocab_split_mid;
+        } else if (anchor >= fast and anchor < trail and split < df2_vocab_split_64k) {
+            split = df2_vocab_split_64k;
+        }
         for (recent) |t| {
             if (t >= slow and t < trail) return 0;
-            if (t >= fast and t < trail) split = df2_vocab_split;
+            if (t >= mid and t < trail) {
+                split = df2_vocab_split;
+            } else if (t >= s64 and t < trail and split < df2_vocab_split_mid) {
+                split = df2_vocab_split_mid;
+            } else if (t >= fast and t < trail and split < df2_vocab_split_64k) {
+                split = df2_vocab_split_64k;
+            }
         }
         return split;
     }
@@ -4483,6 +4558,7 @@ pub const Qwen38VTableAdapter = struct {
                     if (self.ensureDSpineRings(&rings)) {
                         var block_ids: [8]u32 = .{m.cfg.mask_token_id} ** 8;
                         block_ids[0] = anchor;
+                        const p_eff: usize = @min(@as(usize, 7), @max(@as(usize, 1), max_nodes));
                         var nout: df2_nv.DSpineDraftFrontOut = undefined;
                         const rc = df2_nv.dflash2_native_dspine_draft_front(
                             eng,
@@ -4491,13 +4567,14 @@ pub const Qwen38VTableAdapter = struct {
                             dctx.len,
                             dctx.cap,
                             self.dspineVocabSplit(anchor),
+                            @intCast(p_eff),
                             &rings,
                             &nout,
                         );
                         if (rc == 0) {
                             var tree = try qwen38_dspine.selectTreeFromTableHost(
                                 self.allocator,
-                                7,
+                                p_eff,
                                 16,
                                 6,
                                 &nout.cand_ids,
