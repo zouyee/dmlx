@@ -262,16 +262,7 @@ static inline void df2_enc_qmm_k4096(
     id<MTLBuffer> y,
     int32_t M, int32_t N
 ) {
-    [enc setComputePipelineState:pso];
-    [enc setBuffer:x offset:0 atIndex:0];
-    [enc setBuffer:q->w.buf offset:q->w.offset atIndex:1];
-    [enc setBuffer:q->scales.buf offset:q->scales.offset atIndex:2];
-    [enc setBuffer:q->biases.buf offset:q->biases.offset atIndex:3];
-    [enc setBuffer:y offset:0 atIndex:4];
-    int32_t dims[2] = {M, N};
-    [enc setBytes:dims length:sizeof(dims) atIndex:5];
-    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(N / 16), 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(16 * 32, 1, 1)];
+    df2_enc_qmm_bn32(enc, pso, x, 0, q, y, 0, M, N, N, 0, 0, 8);
 }
 
 static inline void df2_enc_rmsnorm(
