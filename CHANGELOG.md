@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.11] - 2026-12-07
+
+### Added & Improved
+- **Qwen4-35B-A3B-4bit + DFlash2 + 3-Engine ANE** (`7ef2ebb`):
+  - Native Metal verify engine (`qwen4_verify`), fused DFlash2 native drafter, and pipelined commit reaching **159.13 tok/s** Decode GMean (+18.6% vs Splash 1.7.6 134.2 tok/s) at 7.59–8.55 GB RSS.
+  - 3-engine resident ANE (`in_proj_all + qkv_idx_proj`, `out_proj/o_proj`, `shared_expert`), 32×32 tiled pack/unpack, barrier-free 1-simdgroup `bfloat4` GDN kernels, QSA causal prefix split + bf16 block indexer + fused `relu_sum_mask`, batched 2K MoE, and untemplated pre-warmed Metal PSOs reaching **1,186.30 tok/s** Prefill GMean (+38.6%; 2K `1,165.94 tok/s` / 1.95 s, 8K `1,207.02 tok/s` / 7.57 s).
+- **Qwen3.8-27B-4bit + DFlash2 + ANE** (`08dfcc0`, `d1e5b05`):
+  - Decode GMean **40.93 → 44.80 tok/s (+9.5%)** (`ctx2k_greedy 50.30 tok/s`, `short_greedy 46.99 tok/s`, `verify_ms 82.05 → 76.12 ms`, `draft_ms 9.53 → 9.25 ms`) via `WK=8` QMMs, `BN=32/TN=4` `k6144` `out_proj`, 16-head zero-repeat GDN + `float4` 128-thread `commit_ssm`, `BN=32/WK=8` `df2_qmm_k4096`, and 48K auto-widening drafter vocab tier.
+  - Prefill 2K/8K GMean **314.09 → 339.85 tok/s (+8.2%)** (2K `351.69 tok/s` / 6.70 s, 8K `328.41 tok/s` / 27.04 s, Peak RSS `18.91 → 17.10 GB`) via tail-only `DFlash2Context.observeAt()`, fused `aneSplitJoinOut + addRmsNorm`, 7→1 BF16 GDN conv-post kernel, and `ane_split.m` barrier removal / prebuilt surface arrays / `QOS_CLASS_USER_INTERACTIVE` / specialized `stage_plain`/`stage_rot`.
+- **Agent Harness (`dmlx connect pi`) & Bug Fixes** (`acc5f56`, `d1e5b05`):
+  - Added `dmlx connect pi`, fixed CopyIndex MTP panic, and fixed 2D hidden slice handling in `dflash2Prefill` for short prompts (<1024 tokens) when `capture=.last`.
+
 ## [0.0.4] - 2026-05-14
 
 ### Added

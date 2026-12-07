@@ -14,8 +14,8 @@ A Zig inference runtime for Apple Silicon, built for model-specific speculative 
 
 Its three flagship paths are:
 
-- **Qwen4-35B-A3B-4bit + DFlash2 + ANE** *(new in v0.0.9)* — 40-layer hybrid GDN / FullAttn+QSA / 256-expert top-8 MoE with 11.5 GB PLE tables streamed off-GPU via 12-thread CPU `pread` (8.42 GB peak RSS), single-CB 8-bit native Metal DFlash2 speculative decoding (119.99 tok/s math · 104.78 tok/s code), optional 8-bit affine QSA KV cache (-46.88% KV RAM), multimodal Vision + DFlash2, and default-on Apple ANE + GPU heterogeneous long-context prefill (883.28 tok/s 2K · 870.86 tok/s 8K, +13.4% vs GPU-only).
-- **Qwen3.8-27B-4bit + MTP / DFlash2** — model-specific speculative decoding (44.50 tok/s 4-case GMean at 17.30 GB RSS) with GPU-chained drafts, multi-token verification, rollback, adaptive draft-depth control, LoRA load-time merge, and end-to-end bf16 vision with MRoPE.
+- **Qwen4-35B-A3B-4bit + DFlash2 + ANE** *(v0.0.11)* — 40-layer hybrid GDN / FullAttn+QSA / 256-expert top-8 MoE with 11.5 GB PLE tables streamed off-GPU via 12-thread CPU `pread` (7.59–8.55 GB peak RSS), native Metal verify + fused single-CB DFlash2 speculative decoding (**159.13 tok/s** GMean), and 3-engine resident ANE + QSA long-context prefill (**1,165.94 tok/s** 2K / 1.95 s · **1,207.02 tok/s** 8K / 7.57 s, +38.6% over baseline).
+- **Qwen3.8-27B-4bit + DFlash2 / MTP + ANE** *(v0.0.11)* — model-specific speculative decoding (**44.80 tok/s** 4-case DFlash2 GMean: 2K greedy 50.30 · short greedy 46.99 · short sampled 41.80 · 8K sampled 40.76) with WK=8 / BN=32 native Metal verify (`76.12 ms/round`) and 48K auto-widening drafter vocab tier, plus two-step ANE split prefill (**339.85 tok/s** 2K/8K GMean: 2K 351.69 tok/s / 6.70 s · 8K 328.41 tok/s / 27.04 s at 17.10 GB RSS), LoRA load-time merge, and end-to-end bf16 vision with MRoPE.
 - **DeepSeek V4 Flash + native expert streaming** — a 284B-parameter MoE checkpoint running within a 48GB unified-memory budget by keeping a bounded expert hot set in RAM and reading cold experts from SSD.
 
 > **Project status:** experimental. The flagship configurations below are benchmarked and exercised regularly. Other registered model architectures are compatibility paths, not equivalent claims of production readiness.
@@ -68,8 +68,8 @@ The MLX-backed path still depends on `mlx-c`; “Zig-controlled” does not mean
 
 | Path | Execution | Best for | Status |
 |---|---|---|---|
-| Qwen4-35B-A3B-4bit + DFlash2 + ANE | Zig runtime + `mlx-c` + Metal + ANE + CPU `pread` PLE | High-speed local MoE decode (up to 119.99 tok/s), low-RSS (8.42 GB), ANE+GPU long prefill | **Flagship / benchmarked (v0.0.9)** |
-| Qwen3.8-27B-4bit + MTP / DFlash2 | Zig runtime + `mlx-c` + custom Metal kernels | Agent-harness serving, fast local decode, speculative-decoding research | **Flagship / benchmarked** |
+| Qwen4-35B-A3B-4bit + DFlash2 + ANE | Zig runtime + `mlx-c` + Metal + 3-engine ANE + CPU `pread` PLE | High-speed local MoE decode (159.13 tok/s GMean), low-RSS (7.6–8.6 GB), 3-engine ANE+QSA long prefill (1,186 tok/s) | **Flagship / benchmarked (v0.0.11)** |
+| Qwen3.8-27B-4bit + DFlash2 / MTP + ANE | Zig runtime + `mlx-c` + custom Metal kernels + ANE split | Agent-harness serving, fast local 27B dense decode (44.80 tok/s) & 2K/8K ANE prefill (339.85 tok/s) | **Flagship / benchmarked (v0.0.11)** |
 | DeepSeek V4 Flash | Native engine + packed SSD-streamed experts | Running a 284B MoE model under a 48GB memory budget | **Flagship / benchmarked** |
 | Llama-like, Mistral, Qwen2/3, Gemma, GLM-4, Phi/Phi-3, LLaVA, GLM-5 Next | MLX-backed registry adapters | Compatibility and development | **Implemented / model-dependent** |
 | n-gram speculation, PLD, EAGLE, DSpark and alternate Metal paths | Mixed | Kernel and decoding experiments | **Experimental** |
@@ -96,8 +96,8 @@ Measured on an Apple M4 Pro with 48GB unified memory; see
 
 | Model | Memory needed | Measured speed | Notes |
 |---|---:|---:|---|
-| Qwen4-35B-A3B-4bit + DFlash2 + ANE | ~8.42 GB server RSS (11.5 GB PLE via CPU `pread`) | **119.99 tok/s** math · **104.78 tok/s** code · **883.3 / 870.9 tok/s** 2K/8K prefill | new flagship in v0.0.9 (`artifacts/qwen4_p6_20261205/`); warm 8K TTFT 0.237s |
-| Qwen3.8-27B-4bit + DFlash2 / MTP | ~17.30 GB RSS (fits in 48GB) | **44.50 tok/s** 4-case GMean (2K greedy 52.48 · short greedy 46.98) | speculative decoding, flagship path (`artifacts/autoresearch_qwen38_20261203/`) |
+| Qwen4-35B-A3B-4bit + DFlash2 + ANE | ~7.59–8.55 GB server RSS (11.5 GB PLE via CPU `pread`) | **159.13 tok/s** decode GMean · **1,165.9 / 1,207.0 tok/s** 2K/8K prefill | v0.0.11 (`qwen4_verify` + 3-engine ANE + QSA prefill) |
+| Qwen3.8-27B-4bit + DFlash2 / MTP + ANE | ~17.10 GB RSS (fits in 48GB) | **44.80 tok/s** 4-case decode GMean (2K greedy 50.30) · **351.7 / 328.4 tok/s** 2K/8K prefill | v0.0.11 (`qwen38_verify` WK=8/BN=32 + 48K vocab tier + ANE split) |
 | DeepSeek V4 Flash 4bit (284B MoE) | ~20.3GiB RSS + SSD for cold experts | **1.24 tok/s** effective completion | 284B model under a 48GB budget via expert streaming |
 | Llama / Mistral / Qwen2/3 / Gemma / GLM / Phi registry models | model-dependent | compatibility paths | see [Choose a path](#choose-a-path) |
 
@@ -327,6 +327,19 @@ reasoning/encrypted-content fields.
 ## Benchmarks
 
 Benchmark claims in this README are deliberately narrow. Each result names its model, hardware, content mode, and raw artifact. Do not compare results across different prompt templates, thinking modes, sampling settings, cache states, or metric definitions.
+
+### Qwen4-35B-A3B & Qwen3.8-27B DFlash2 + ANE (v0.0.11, Apple M4 Pro 48GB)
+
+Single-machine measurements on Apple M4 Pro (48 GB unified memory, 273 GB/s), `--prefix-cache-entries 0 --prefix-cache-mb 0`, `--speculative-mtp 7` with native DFlash2 drafters, streaming SSE:
+
+| Model / Workload | Baseline | v0.0.11 | Delta | Peak RSS |
+|---|---:|---:|---:|---:|
+| **Qwen4-35B-A3B-4bit** Decode (GMean, native `qwen4_verify`) | 134.2 tok/s *(Splash 1.7.6)* | **159.13 tok/s** | **+18.6%** | 7.59–8.55 GB |
+| **Qwen4-35B-A3B-4bit** Prefill 2K / 8K (3-engine ANE + QSA) | 856.21 tok/s | **1,186.30 tok/s** *(2K 1,165.9 / 8K 1,207.0)* | **+38.6%** | 7.59–8.55 GB |
+| **Qwen3.8-27B-4bit** Decode (4-case GMean: short/2K/8K) | 40.93 tok/s | **44.80 tok/s** *(2K greedy 50.30 · short 46.99)* | **+9.5%** | 18.94 GB |
+| **Qwen3.8-27B-4bit** Prefill 2K / 8K (2-step ANE split + fused GDN) | 314.09 tok/s | **339.85 tok/s** *(2K 351.7 / 8K 328.4)* | **+8.2%** | 17.10 GB |
+
+*Note: Single M4 Pro host, subject to ~1–2% thermal variance; Qwen3.8 greedy prefix parity verified against golden baseline (≥292 chars exact match) and Qwen4 verified 16/16 exact greedy oracle + 8/8 tokenizer + >2048 QSA needle recall.*
 
 ### Qwen3.8-27B-4bit speculative decode
 
