@@ -27,11 +27,12 @@ const qwen38_mrope = @import("qwen38_mrope.zig");
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
 
-pub const Q_CHUNK: i32 = 256;
+pub const Q_CHUNK: i32 = 512;
 
 const QsaMetalKernels = struct {
     expand_idx_s1: c.c.mlx_fast_metal_kernel,
     mask_scores: c.c.mlx_fast_metal_kernel,
+    relu_sum_mask: c.c.mlx_fast_metal_kernel,
     build_bool_mask: c.c.mlx_fast_metal_kernel,
     gather_kv_verify: c.c.mlx_fast_metal_kernel,
 };
@@ -85,6 +86,30 @@ fn getQsaMetalKernels() ?QsaMetalKernels {
         \\neg_masked[idx] = ((int)b < n_complete) ? (-scores[idx]) : 1e30f;
     ) orelse return null;
 
+    // Fused ReLU + head-sum + causal negate-mask: dots [1, H_idx, qc, nb] bf16 -> neg_masked [qc, nb] f32.
+    const relu_sum_mask = compileQsaKernel("qsa_relu_sum_mask", &.{ "dots", "params" }, &.{"neg_masked"},
+        \\uint b = thread_position_in_grid.x;
+        \\uint row = thread_position_in_grid.y;
+        \\uint nb = (uint)params[0];
+        \\int q_pos = params[1] + (int)row;
+        \\int r = params[2];
+        \\uint n_heads = (uint)params[3];
+        \\uint qc = (uint)params[4];
+        \\int n_complete = (q_pos + 1) / r;
+        \\uint idx = row * nb + b;
+        \\if ((int)b >= n_complete) {
+        \\    neg_masked[idx] = 1e30f;
+        \\    return;
+        \\}
+        \\uint stride = qc * nb;
+        \\float acc = 0.0f;
+        \\for (uint h = 0; h < n_heads; ++h) {
+        \\    float v = float(dots[h * stride + idx]);
+        \\    acc += (v > 0.0f) ? v : 0.0f;
+        \\}
+        \\neg_masked[idx] = -acc;
+    ) orelse return null;
+
     // 1 threadgroup (256 threads) per query row; supports n_blocks <= 8192 (kv_len <= 32768).
     const build_bool_mask = compileQsaKernel("qsa_build_bool_mask", &.{ "top_b", "params" }, &.{"mask"},
         \\threadgroup uchar block_hit[8192];
@@ -114,9 +139,23 @@ fn getQsaMetalKernels() ?QsaMetalKernels {
         \\}
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
         \\uint tail_start = n_complete * r;
-        \\for (uint k = tid; k < kv_len; k += 256) {
-        \\    bool ok = (k < tail_start) ? (block_hit[k / r] != 0) : ((int)k <= q_pos);
-        \\    mask[row_off + k] = ok;
+        \\if (r == 4u) {
+        \\    for (uint b = tid; b < n_complete; b += 256) {
+        \\        bool ok = (block_hit[b] != 0);
+        \\        uint base = row_off + (b << 2u);
+        \\        mask[base + 0u] = ok;
+        \\        mask[base + 1u] = ok;
+        \\        mask[base + 2u] = ok;
+        \\        mask[base + 3u] = ok;
+        \\    }
+        \\    for (uint k = tail_start + tid; k < kv_len; k += 256) {
+        \\        mask[row_off + k] = ((int)k <= q_pos);
+        \\    }
+        \\} else {
+        \\    for (uint k = tid; k < kv_len; k += 256) {
+        \\        bool ok = (k < tail_start) ? (block_hit[k / r] != 0) : ((int)k <= q_pos);
+        \\        mask[row_off + k] = ok;
+        \\    }
         \\}
     ) orelse return null;
 
@@ -172,10 +211,74 @@ fn getQsaMetalKernels() ?QsaMetalKernels {
     qsa_kernels = .{
         .expand_idx_s1 = expand_idx_s1,
         .mask_scores = mask_scores,
+        .relu_sum_mask = relu_sum_mask,
         .build_bool_mask = build_bool_mask,
         .gather_kv_verify = gather_kv_verify,
     };
     return qsa_kernels;
+}
+
+/// Pre-compiles QSA prefill Metal PSOs at model load so the first >2K request
+/// does not pay Metal shader JIT latency.
+pub fn warmKernels(allocator: std.mem.Allocator, ctx: EagerContext) void {
+    if (isCpuStream(ctx.stream)) return;
+    const mk = getQsaMetalKernels() orelse return;
+    // Warm relu_sum_mask with a 1-element dispatch
+    var dots = Array.zeros(allocator, &[_]i32{ 1, 4, 1, 1 }, .bfloat16) catch return;
+    defer dots.deinit();
+    var m_params = Array.fromData(allocator, i32, &[_]i32{ 1, 0, 4, 4, 1 }, &[_]i32{5}) catch return;
+    defer m_params.deinit();
+    {
+        const cfg = c.c.mlx_fast_metal_kernel_config_new();
+        defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+        _ = c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 1, 1, 1);
+        _ = c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 1, 1, 1);
+        _ = c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, 1 }, 2, c.c.MLX_FLOAT32);
+        const in_v = c.c.mlx_vector_array_new();
+        defer _ = c.c.mlx_vector_array_free(in_v);
+        _ = c.c.mlx_vector_array_append_value(in_v, dots.inner);
+        _ = c.c.mlx_vector_array_append_value(in_v, m_params.inner);
+        var out_v = c.c.mlx_vector_array_new();
+        defer _ = c.c.mlx_vector_array_free(out_v);
+        if (c.c.mlx_fast_metal_kernel_apply(&out_v, mk.relu_sum_mask, in_v, cfg, ctx.stream.inner) == 0) {
+            var h0 = c.c.mlx_array_new();
+            if (c.c.mlx_vector_array_get(&h0, out_v, 0) == 0) {
+                var o = Array.fromHandle(h0);
+                defer o.deinit();
+                eval_mod.eval(o) catch |err| {
+                    std.log.debug("[qwen4_qsa] warm kernel eval failed: {}", .{err});
+                };
+            }
+        }
+    }
+    // Warm build_bool_mask with a 1-row dispatch
+    var top_b = Array.zeros(allocator, &[_]i32{ 1, 1 }, .uint32) catch return;
+    defer top_b.deinit();
+    var b_params = Array.fromData(allocator, i32, &[_]i32{ 1, 4, 0, 4, 1 }, &[_]i32{5}) catch return;
+    defer b_params.deinit();
+    {
+        const cfg = c.c.mlx_fast_metal_kernel_config_new();
+        defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+        _ = c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 256, 1, 1);
+        _ = c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1);
+        _ = c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, 1, 1, 4 }, 4, c.c.MLX_BOOL);
+        const in_v = c.c.mlx_vector_array_new();
+        defer _ = c.c.mlx_vector_array_free(in_v);
+        _ = c.c.mlx_vector_array_append_value(in_v, top_b.inner);
+        _ = c.c.mlx_vector_array_append_value(in_v, b_params.inner);
+        var out_v = c.c.mlx_vector_array_new();
+        defer _ = c.c.mlx_vector_array_free(out_v);
+        if (c.c.mlx_fast_metal_kernel_apply(&out_v, mk.build_bool_mask, in_v, cfg, ctx.stream.inner) == 0) {
+            var h0 = c.c.mlx_array_new();
+            if (c.c.mlx_vector_array_get(&h0, out_v, 0) == 0) {
+                var o = Array.fromHandle(h0);
+                defer o.deinit();
+                eval_mod.eval(o) catch |err| {
+                    std.log.debug("[qwen4_qsa] warm kernel eval failed: {}", .{err});
+                };
+            }
+        }
+    }
 }
 
 /// Precomputed `[1, 1, L, rotary_dims]` f32 cos/sin tables for interleaved MRoPE.
@@ -393,10 +496,44 @@ pub fn updateBlockKeys(
     state.pooled_blocks = total_blocks;
 }
 
-/// Computes fp32 block scores `[S, n_blocks]`:
-///   `sum_h relu(q_h . block_k_b) / sqrt(idx_head_dim)`
-/// where `q_raw` is `[1, S, idx_n_heads * idx_head_dim]` bf16.
-fn computeBlockScores(
+/// Computes raw bf16 per-head block dot products `[1, H_idx, S, n_blocks]` (2x faster MMA & 2x less bandwidth).
+fn computeBlockDotsBf16(
+    ctx: EagerContext,
+    q_raw: Array,
+    q_layernorm: Array,
+    block_k: Array, // [1, n_blocks, idx_D] bf16
+    q_start_offset: i32,
+    idx_n_heads: i32,
+    idx_head_dim: i32,
+    rotary_dims: i32,
+    rope_theta: f32,
+    rms_norm_eps: f32,
+) !Array {
+    const s = q_raw.shape()[1];
+    const n_blocks = block_k.shape()[1];
+
+    var q_4d = try ops.reshape(ctx, q_raw, &[_]i32{ 1, s, idx_n_heads, idx_head_dim });
+    defer q_4d.deinit();
+    var q_norm = try fast_mod.rmsNorm(ctx, q_4d, q_layernorm, rms_norm_eps);
+    defer q_norm.deinit();
+
+    const perm = [_]i32{ 0, 2, 1, 3 };
+    var q_t = try ops.transposeAxes(ctx, q_norm, &perm); // [1, H_idx, S, D_idx]
+    defer q_t.deinit();
+    var q_rope = try fast_mod.rope(ctx, q_t, rotary_dims, false, rope_theta, 1.0, q_start_offset, null);
+    defer q_rope.deinit();
+
+    var bk_4d = try ops.reshape(ctx, block_k, &[_]i32{ 1, 1, n_blocks, idx_head_dim });
+    defer bk_4d.deinit();
+    const bk_perm = [_]i32{ 0, 1, 3, 2 };
+    var bk_t = try ops.transposeAxes(ctx, bk_4d, &bk_perm); // [1, 1, D_idx, n_blocks]
+    defer bk_t.deinit();
+
+    return ops.matmul(ctx, q_rope, bk_t); // [1, H_idx, S, n_blocks] bf16
+}
+
+/// Computes raw fp32 per-head block dot products `[1, H_idx, S, n_blocks]`.
+fn computeBlockDots(
     ctx: EagerContext,
     q_raw: Array,
     q_layernorm: Array,
@@ -432,7 +569,28 @@ fn computeBlockScores(
     var bk_t = try ops.transposeAxes(ctx, bk_4d, &bk_perm); // [1, 1, D_idx, n_blocks]
     defer bk_t.deinit();
 
-    var dots = try ops.matmul(ctx, q_f32, bk_t); // [1, H_idx, S, n_blocks] f32
+    return ops.matmul(ctx, q_f32, bk_t); // [1, H_idx, S, n_blocks] f32
+}
+
+/// Computes fp32 block scores `[S, n_blocks]`:
+///   `sum_h relu(q_h . block_k_b) / sqrt(idx_head_dim)`
+/// where `q_raw` is `[1, S, idx_n_heads * idx_head_dim]` bf16.
+fn computeBlockScores(
+    ctx: EagerContext,
+    q_raw: Array,
+    q_layernorm: Array,
+    block_k: Array, // [1, n_blocks, idx_D] bf16
+    q_start_offset: i32,
+    idx_n_heads: i32,
+    idx_head_dim: i32,
+    rotary_dims: i32,
+    rope_theta: f32,
+    rms_norm_eps: f32,
+) !Array {
+    const s = q_raw.shape()[1];
+    const n_blocks = block_k.shape()[1];
+
+    var dots = try computeBlockDots(ctx, q_raw, q_layernorm, block_k, q_start_offset, idx_n_heads, idx_head_dim, rotary_dims, rope_theta, rms_norm_eps);
     defer dots.deinit();
     var zero = try ops.scalarF32(ctx, 0.0);
     defer zero.deinit();
@@ -676,9 +834,15 @@ pub fn sparseAttention(
         }
     }
 
-    // Chunked prefill path (S > 1): compute scores in chunks of Q_CHUNK to keep
-    // mask memory bounded at O(Q_CHUNK * kv_len) instead of O(S * kv_len).
-    const n_chunks: usize = @intCast(@divTrunc(s + Q_CHUNK - 1, Q_CHUNK));
+    // Chunked prefill path (S > 1):
+    // 1) Queries with q_pos < budget (n_complete <= block_topk) are identical to pure causal SDPA
+    //    on k_cache[:, :, :q_start_offset + causal_len, :] — skip indexer & use MLX causal SDPA!
+    // 2) Remaining queries chunked by Q_CHUNK with tight q_max_kv = q_start_offset + q1 slicing.
+    const budget = block_topk * compress_ratio;
+    const causal_len: i32 = if (q_start_offset < budget) @min(s, budget - q_start_offset) else 0;
+    const rem_s = s - causal_len;
+    const n_sparse_chunks: usize = if (rem_s > 0) @intCast(@divTrunc(rem_s + Q_CHUNK - 1, Q_CHUNK)) else 0;
+    const n_chunks: usize = (if (causal_len > 0) @as(usize, 1) else 0) + n_sparse_chunks;
     const chunk_outs = try allocator.alloc(Array, n_chunks);
     var built: usize = 0;
     defer {
@@ -686,12 +850,23 @@ pub fn sparseAttention(
         allocator.free(chunk_outs);
     }
 
-    const r_usize: usize = @intCast(compress_ratio);
-    const kv_usize: usize = @intCast(kv_len);
-    const nb_usize: usize = @intCast(n_blocks);
-
     var ci: usize = 0;
-    var q0: i32 = 0;
+    if (causal_len > 0) {
+        const c_kv = q_start_offset + causal_len;
+        var q_c = try ops.slice(ctx, q_rope, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, n_heads, causal_len, head_dim }, &[_]i32{ 1, 1, 1, 1 });
+        defer q_c.deinit();
+        var k_c = try ops.slice(ctx, k_cache, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, hkv, c_kv, head_dim }, &[_]i32{ 1, 1, 1, 1 });
+        defer k_c.deinit();
+        var v_c = try ops.slice(ctx, v_cache, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, hkv, c_kv, head_dim }, &[_]i32{ 1, 1, 1, 1 });
+        defer v_c.deinit();
+        chunk_outs[ci] = try fast_mod.scaledDotProductAttention(ctx, q_c, k_c, v_c, attn_scale, "causal", null, null);
+        built += 1;
+        ci += 1;
+    }
+
+    const r_usize: usize = @intCast(compress_ratio);
+
+    var q0: i32 = causal_len;
     while (q0 < s) : ({
         q0 += Q_CHUNK;
         ci += 1;
@@ -699,45 +874,53 @@ pub fn sparseAttention(
         const q1 = @min(s, q0 + Q_CHUNK);
         const qc = q1 - q0;
         const qc_usize: usize = @intCast(qc);
+        const q_max_kv = @min(kv_len, q_start_offset + q1);
+        const nb_chunk = @min(n_blocks, @divTrunc(q_max_kv, compress_ratio));
 
         var q_sub = try ops.slice(ctx, q_rope, &[_]i32{ 0, 0, q0, 0 }, &[_]i32{ 1, n_heads, q1, head_dim }, &[_]i32{ 1, 1, 1, 1 });
         defer q_sub.deinit();
         var qi_sub = try ops.slice(ctx, q_idx_raw, &[_]i32{ 0, q0, 0 }, &[_]i32{ 1, q1, idx_n_heads * idx_head_dim }, &[_]i32{ 1, 1, 1 });
         defer qi_sub.deinit();
+        var k_sub = try ops.slice(ctx, k_cache, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, hkv, q_max_kv, head_dim }, &[_]i32{ 1, 1, 1, 1 });
+        defer k_sub.deinit();
+        var v_sub = try ops.slice(ctx, v_cache, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, hkv, q_max_kv, head_dim }, &[_]i32{ 1, 1, 1, 1 });
+        defer v_sub.deinit();
+        var bk_sub = try ops.slice(ctx, block_k, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, nb_chunk, idx_head_dim }, &[_]i32{ 1, 1, 1 });
+        defer bk_sub.deinit();
 
-        var scores = try computeBlockScores(
-            ctx,
-            qi_sub,
-            q_layernorm,
-            block_k,
-            q_start_offset + q0,
-            idx_n_heads,
-            idx_head_dim,
-            rotary_dims,
-            rope_theta,
-            rms_norm_eps,
-        ); // [qc, n_blocks] f32
-        defer scores.deinit();
-
-        // Fast 100% GPU mask build (zero CPU sync, zero CPU sort!) when n_blocks <= 8192.
-        if (n_blocks <= 8192 and n_blocks > block_topk and !isCpuStream(ctx.stream)) {
+        // Fast 100% GPU mask build (zero CPU sync, zero CPU sort!) when nb_chunk <= 8192.
+        if (nb_chunk <= 8192 and nb_chunk > block_topk and !isCpuStream(ctx.stream)) {
             if (getQsaMetalKernels()) |mk| {
-                var m_params = try Array.fromData(allocator, i32, &[_]i32{ n_blocks, q_start_offset + q0, compress_ratio }, &[_]i32{3});
+                var dots = try computeBlockDotsBf16(
+                    ctx,
+                    qi_sub,
+                    q_layernorm,
+                    bk_sub,
+                    q_start_offset + q0,
+                    idx_n_heads,
+                    idx_head_dim,
+                    rotary_dims,
+                    rope_theta,
+                    rms_norm_eps,
+                ); // [1, H_idx, qc, nb_chunk] bf16
+                defer dots.deinit();
+
+                var m_params = try Array.fromData(allocator, i32, &[_]i32{ nb_chunk, q_start_offset + q0, compress_ratio, idx_n_heads, qc }, &[_]i32{5});
                 defer m_params.deinit();
                 var neg_masked: Array = undefined;
                 {
                     const cfg = c.c.mlx_fast_metal_kernel_config_new();
                     defer c.c.mlx_fast_metal_kernel_config_free(cfg);
-                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, n_blocks, qc, 1));
-                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(n_blocks, 256), 1, 1));
-                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ qc, n_blocks }, 2, c.c.MLX_FLOAT32));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, nb_chunk, qc, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(nb_chunk, 256), 1, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ qc, nb_chunk }, 2, c.c.MLX_FLOAT32));
                     const in_v = c.c.mlx_vector_array_new();
                     defer _ = c.c.mlx_vector_array_free(in_v);
-                    try c.check(c.c.mlx_vector_array_append_value(in_v, scores.inner));
+                    try c.check(c.c.mlx_vector_array_append_value(in_v, dots.inner));
                     try c.check(c.c.mlx_vector_array_append_value(in_v, m_params.inner));
                     var out_v = c.c.mlx_vector_array_new();
                     defer _ = c.c.mlx_vector_array_free(out_v);
-                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.mask_scores, in_v, cfg, ctx.stream.inner));
+                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.relu_sum_mask, in_v, cfg, ctx.stream.inner));
                     var h0 = c.c.mlx_array_new();
                     try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
                     neg_masked = Array.fromHandle(h0);
@@ -749,7 +932,7 @@ pub fn sparseAttention(
                 var top_b = try ops.slice(ctx, part, &[_]i32{ 0, 0 }, &[_]i32{ qc, block_topk }, &[_]i32{ 1, 1 });
                 defer top_b.deinit();
 
-                var b_params = try Array.fromData(allocator, i32, &[_]i32{ n_blocks, kv_len, q_start_offset + q0, compress_ratio, block_topk }, &[_]i32{5});
+                var b_params = try Array.fromData(allocator, i32, &[_]i32{ nb_chunk, q_max_kv, q_start_offset + q0, compress_ratio, block_topk }, &[_]i32{5});
                 defer b_params.deinit();
                 var mask_arr: Array = undefined;
                 {
@@ -757,7 +940,7 @@ pub fn sparseAttention(
                     defer c.c.mlx_fast_metal_kernel_config_free(cfg);
                     try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 256, qc, 1));
                     try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, 1, qc, kv_len }, 4, c.c.MLX_BOOL));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, 1, qc, q_max_kv }, 4, c.c.MLX_BOOL));
                     const in_v = c.c.mlx_vector_array_new();
                     defer _ = c.c.mlx_vector_array_free(in_v);
                     try c.check(c.c.mlx_vector_array_append_value(in_v, top_b.inner));
@@ -774,8 +957,8 @@ pub fn sparseAttention(
                 chunk_outs[ci] = try fast_mod.scaledDotProductAttention(
                     ctx,
                     q_sub,
-                    k_cache,
-                    v_cache,
+                    k_sub,
+                    v_sub,
                     attn_scale,
                     "",
                     mask_arr,
@@ -786,9 +969,24 @@ pub fn sparseAttention(
             }
         }
 
+        const kv_usize: usize = @intCast(q_max_kv);
+        const nb_usize: usize = @intCast(nb_chunk);
+        var scores = try computeBlockScores(
+            ctx,
+            qi_sub,
+            q_layernorm,
+            bk_sub,
+            q_start_offset + q0,
+            idx_n_heads,
+            idx_head_dim,
+            rotary_dims,
+            rope_theta,
+            rms_norm_eps,
+        ); // [qc, nb_chunk] f32
+        defer scores.deinit();
         try eval_mod.eval(scores);
 
-        // Build additive mask [1, 1, qc, kv_len] in bf16 (or bool mask) on CPU per chunk.
+        // Build additive mask [1, 1, qc, q_max_kv] in bf16 (or bool mask) on CPU per chunk.
         // Using bool mask directly (MLX SDPA supports boolean mask_arr: true = attend).
         const mask_buf = try allocator.alloc(bool, qc_usize * kv_usize);
         defer allocator.free(mask_buf);
@@ -835,15 +1033,15 @@ pub fn sparseAttention(
             }
         }
 
-        const mask_shape = [_]i32{ 1, 1, qc, kv_len };
+        const mask_shape = [_]i32{ 1, 1, qc, q_max_kv };
         var mask_arr = Array{ .inner = c.c.mlx_array_new_data(mask_buf.ptr, &mask_shape, 4, c.c.MLX_BOOL) };
         defer mask_arr.deinit();
 
         chunk_outs[ci] = try fast_mod.scaledDotProductAttention(
             ctx,
             q_sub,
-            k_cache,
-            v_cache,
+            k_sub,
+            v_sub,
             attn_scale,
             "",
             mask_arr,

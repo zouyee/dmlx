@@ -304,11 +304,11 @@ kernel void df2_qmm_k10240(
             const int f = g * 4 + i; \
             const float vx = float((ql >> (8 * i)) & 0xFFu); \
             const float vy = float((qh >> (8 * i)) & 0xFFu); \
-            simdgroup_matrix<float, 8, 8> ma, mb; \
-            ma.thread_elements()[0] = fma(vx, SC, BS); \
-            ma.thread_elements()[1] = fma(vy, SC, BS); \
-            mb.thread_elements()[0] = float((f < 8) ? XA0[f & 7] : XB0[f & 7]); \
-            mb.thread_elements()[1] = float((f < 8) ? XA1[f & 7] : XB1[f & 7]); \
+            simdgroup_matrix<bfloat16_t, 8, 8> ma, mb; \
+            ma.thread_elements()[0] = bfloat16_t(fma(vx, SC, BS)); \
+            ma.thread_elements()[1] = bfloat16_t(fma(vy, SC, BS)); \
+            mb.thread_elements()[0] = (f < 8) ? XA0[f & 7] : XB0[f & 7]; \
+            mb.thread_elements()[1] = (f < 8) ? XA1[f & 7] : XB1[f & 7]; \
             simdgroup_multiply_accumulate(ACC, ma, mb, ACC); \
         } \
     } \
@@ -545,62 +545,13 @@ kernel void df2_qmm_k4096(
     const device bfloat16_t* scales [[buffer(2)]],
     const device bfloat16_t* biases [[buffer(3)]],
     device bfloat16_t* y            [[buffer(4)]],
-    constant int* dims              [[buffer(5)]],
+    constant int* dims              [[buffer(5)]], // [M, out_stride, n_off, out_off]
     uint sgid                       [[simdgroup_index_in_threadgroup]],
     uint lane                       [[thread_index_in_simdgroup]],
     uint tgx                        [[threadgroup_position_in_grid]]
 ) {
-    constexpr int K = 4096, WK = 16, BK = 128, GS = 64, TN = 2, BN = 16;
-    constexpr long ROW_BYTES = long(K) / 2;
-    constexpr int GROUPS = K / GS;
-    const int M = dims[0], N = dims[1];
-    const uint qid = lane >> 2;
-    const uint fm = (qid & 4) | ((lane >> 1) & 3);
-    const uint fn_ = ((qid & 2) << 1) | ((lane & 1) << 1);
-    const long y_col = long(tgx) * BN;
-    const bool r0 = int(fn_) < M;
-    const bool r1 = int(fn_) + 1 < M;
-    const device uchar* wl = (const device uchar*)w_q + (y_col + long(fm)) * ROW_BYTES + 8 * fn_;
-    const device bfloat16_t* x0 = x + min(int(fn_), M - 1) * K + 16 * fm;
-    const device bfloat16_t* x1 = x + min(int(fn_) + 1, M - 1) * K + 16 * fm;
-
-    simdgroup_matrix<float, 8, 8> acc0 = simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_matrix<float, 8, 8> acc1 = simdgroup_matrix<float, 8, 8>(0.0f);
-    const int g_off = int(fn_) >> 2;
-    const long sb_base = (y_col + long(fm)) * GROUPS + g_off;
-
-    for (int k = int(sgid) * BK; k < K; k += WK * BK) {
-        const vec<bfloat16_t, 8> xa0 = *((const device vec<bfloat16_t, 8>*)(x0 + k));
-        const vec<bfloat16_t, 8> xb0 = *((const device vec<bfloat16_t, 8>*)(x0 + k + 8));
-        const vec<bfloat16_t, 8> xa1 = *((const device vec<bfloat16_t, 8>*)(x1 + k));
-        const vec<bfloat16_t, 8> xb1 = *((const device vec<bfloat16_t, 8>*)(x1 + k + 8));
-        const int kg = k / GS;
-        const uint4 wq0 = *((const device uint4*)(wl + 0 * ROW_BYTES + k / 2));
-        const uint4 wq1 = *((const device uint4*)(wl + 8 * ROW_BYTES + k / 2));
-        const float sc0 = float(scales[sb_base + 0 * GROUPS + kg]);
-        const float bs0 = float(biases[sb_base + 0 * GROUPS + kg]);
-        const float sc1 = float(scales[sb_base + 8 * GROUPS + kg]);
-        const float bs1 = float(biases[sb_base + 8 * GROUPS + kg]);
-        DF2_MMA_STEP(acc0, wq0, sc0, bs0, xa0, xa1, xb0, xb1);
-        DF2_MMA_STEP(acc1, wq1, sc1, bs1, xa0, xa1, xb0, xb1);
-    }
-    threadgroup float2 part[15 * 2 * 32];
-    if (sgid > 0) {
-        part[((int(sgid) - 1) * TN + 0) * 32 + int(lane)] = float2(acc0.thread_elements()[0], acc0.thread_elements()[1]);
-        part[((int(sgid) - 1) * TN + 1) * 32 + int(lane)] = float2(acc1.thread_elements()[0], acc1.thread_elements()[1]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sgid == 0) {
-        float2 t0 = float2(acc0.thread_elements()[0], acc0.thread_elements()[1]);
-        float2 t1 = float2(acc1.thread_elements()[0], acc1.thread_elements()[1]);
-        #pragma unroll
-        for (int wk = 0; wk < WK - 1; ++wk) {
-            t0 += part[(wk * TN + 0) * 32 + int(lane)];
-            t1 += part[(wk * TN + 1) * 32 + int(lane)];
-        }
-        if (r0) { y[long(fn_) * N + y_col + 0 + long(fm)] = bfloat16_t(t0.x); y[long(fn_) * N + y_col + 8 + long(fm)] = bfloat16_t(t1.x); }
-        if (r1) { y[(long(fn_) + 1) * N + y_col + 0 + long(fm)] = bfloat16_t(t0.y); y[(long(fn_) + 1) * N + y_col + 8 + long(fm)] = bfloat16_t(t1.y); }
-    }
+    threadgroup float2 part[7 * 4 * 32];
+    df2_mma_bn32_impl<4096, 8, bfloat16_t>(x, w_q, scales, biases, y, part, dims[0], dims[1], dims[2], dims[3], sgid, lane, tgx);
 }
 
 // Fused SwiGLU: silu(x @ gate^T) * (x @ up^T), BN=16, WK=8, K=5120
@@ -1314,7 +1265,7 @@ kernel void df2_topk_shard(
     uint tid                        [[thread_index_in_threadgroup]],
     uint2 tgid                      [[threadgroup_position_in_grid]]
 ) {
-    constexpr uint SHARDS = 16;
+    constexpr uint SHARDS = 32;
     const uint shard = tgid.x;
     const uint p = tgid.y;
     const int V = int(params[0]);
@@ -1326,49 +1277,30 @@ kernel void df2_topk_shard(
     const int start = int(shard) * chunk;
     const int end = min(start + chunk, V);
 
-    float tv[16];
-    int ti[16];
-    for (int j = 0; j < K; ++j) { tv[j] = -INFINITY; ti[j] = -1; }
-    float min_v = -INFINITY;
-    int min_i = -1;
-    int min_j = 0;
+    float v0 = -INFINITY, v1 = -INFINITY, v2 = -INFINITY, v3 = -INFINITY;
+    int i0 = -1, i1 = -1, i2 = -1, i3 = -1;
     const ulong row_off = ulong(p) * ulong(V);
     for (int idx = start + int(tid); idx < end; idx += 256) {
-        float v = float(logits[row_off + ulong(idx)]);
-        if (v > min_v || (v == min_v && idx > min_i)) {
-            tv[min_j] = v;
-            ti[min_j] = idx;
-            float mv = tv[0];
-            int mi = ti[0];
-            int mj = 0;
-            for (int j = 1; j < K; ++j) {
-                if (tv[j] < mv || (tv[j] == mv && ti[j] < mi)) {
-                    mv = tv[j]; mi = ti[j]; mj = j;
-                }
+        const float v = float(logits[row_off + ulong(idx)]);
+        if (v > v3 || (v == v3 && idx > i3)) {
+            if (v > v0 || (v == v0 && idx > i0)) {
+                v3 = v2; i3 = i2; v2 = v1; i2 = i1; v1 = v0; i1 = i0; v0 = v; i0 = idx;
+            } else if (v > v1 || (v == v1 && idx > i1)) {
+                v3 = v2; i3 = i2; v2 = v1; i2 = i1; v1 = v; i1 = idx;
+            } else if (v > v2 || (v == v2 && idx > i2)) {
+                v3 = v2; i3 = i2; v2 = v; i2 = idx;
+            } else {
+                v3 = v; i3 = idx;
             }
-            min_v = mv; min_i = mi; min_j = mj;
         }
-    }
-    for (int i = 1; i < K; ++i) {
-        float kv = tv[i];
-        int ki = ti[i];
-        int j = i - 1;
-        while (j >= 0 && (tv[j] < kv || (tv[j] == kv && ti[j] < ki))) {
-            tv[j + 1] = tv[j];
-            ti[j + 1] = ti[j];
-            --j;
-        }
-        tv[j + 1] = kv;
-        ti[j + 1] = ki;
     }
     threadgroup float sm_v[8];
     threadgroup int sm_i[8];
     threadgroup int sm_owner[8];
-    int ptr = 0;
     const uint out_base = (p * SHARDS + shard) * uint(K);
     for (int r = 0; r < K; ++r) {
-        float cv = (ptr < K) ? tv[ptr] : -INFINITY;
-        int ci = (ptr < K) ? ti[ptr] : -1;
+        float cv = v0;
+        int ci = i0;
         int co = int(tid);
         for (uint off = 16; off > 0; off >>= 1) {
             float ov = simd_shuffle_down(cv, off);
@@ -1385,12 +1317,15 @@ kernel void df2_topk_shard(
         float bv = sm_v[0];
         int bi = sm_i[0];
         int bo = sm_owner[0];
+        #pragma unroll
         for (int s = 1; s < 8; ++s) {
             if (sm_v[s] > bv || (sm_v[s] == bv && sm_i[s] > bi)) {
                 bv = sm_v[s]; bi = sm_i[s]; bo = sm_owner[s];
             }
         }
-        if (int(tid) == bo) { ptr += 1; }
+        if (int(tid) == bo) {
+            v0 = v1; i0 = i1; v1 = v2; i1 = i2; v2 = v3; i2 = i3; v3 = -INFINITY; i3 = -1;
+        }
         if (tid == 0) {
             part_ids[out_base + uint(r)] = bi;
             part_vals[out_base + uint(r)] = bv;
@@ -1408,7 +1343,7 @@ kernel void df2_topk_merge(
     uint lane                       [[thread_index_in_threadgroup]],
     uint2 tgid                      [[threadgroup_position_in_grid]]
 ) {
-    constexpr uint SHARDS = 16;
+    constexpr uint SHARDS = 32;
     const uint p = tgid.y;
     const int K = int(params[1]);
     const int VSPLIT = int(params[2]);
@@ -1419,10 +1354,10 @@ kernel void df2_topk_merge(
     const uint base = (p * SHARDS + lane) * uint(K);
     int ptr = 0;
     for (int r = 0; r < K; ++r) {
-        float cv = (lane < SHARDS && ptr < K) ? part_vals[base + uint(ptr)] : -INFINITY;
-        int ci = (lane < SHARDS && ptr < K) ? part_ids[base + uint(ptr)] : -1;
+        float cv = (ptr < K) ? part_vals[base + uint(ptr)] : -INFINITY;
+        int ci = (ptr < K) ? part_ids[base + uint(ptr)] : -1;
         int co = int(lane);
-        for (uint off = 8; off > 0; off >>= 1) {
+        for (uint off = 16; off > 0; off >>= 1) {
             float ov = simd_shuffle_down(cv, off);
             int oi = simd_shuffle_down(ci, off);
             int oo = simd_shuffle_down(co, off);

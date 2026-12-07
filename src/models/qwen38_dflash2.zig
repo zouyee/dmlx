@@ -2021,10 +2021,31 @@ pub const DFlash2Context = struct {
     /// raw backbone taps. Projects to context space, then per layer computes
     /// K/V and writes the ring slots; K gets RoPE at the absolute offset.
     pub fn observe(self: *DFlash2Context, tap_hidden: Array) !void {
-        if (tap_hidden.shape()[1] == 0) return;
+        return self.observeAt(tap_hidden, 0);
+    }
+
+    pub fn observeAt(self: *DFlash2Context, tap_hidden: Array, skipped_prefix: usize) !void {
+        const k: i64 = tap_hidden.shape()[1];
+        if (k == 0) return;
+        const skip_i64: i64 = @intCast(skipped_prefix);
+        if (k > self.ring_slots) {
+            const drop: i64 = k - self.ring_slots;
+            const d: i32 = tap_hidden.shape()[2];
+            const tail = try ops.slice(
+                self.ctx,
+                tap_hidden,
+                &[_]i32{ 0, @intCast(drop), 0 },
+                &[_]i32{ 1, @intCast(k), d },
+                &[_]i32{ 1, 1, 1 },
+            );
+            defer tail.deinit();
+            const proj = try projectContext(self.ctx, self.model, tail); // [1, ring_slots, H]
+            defer proj.deinit();
+            return self.seedFromProjectedAt(proj, self.fed + skip_i64 + drop);
+        }
         const proj = try projectContext(self.ctx, self.model, tap_hidden); // [1,k,H]
         defer proj.deinit();
-        return self.seedFromProjected(proj);
+        return self.seedFromProjectedAt(proj, self.fed + skip_i64);
     }
 
     /// Decode-path observe: feeds the ring K/V slots without maintaining

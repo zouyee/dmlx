@@ -1,0 +1,138 @@
+//! Zig FFI bindings for `qwen4_verify.m` — Single-CB Native Metal Qwen4 verify + commit engine.
+const std = @import("std");
+
+pub const Qwen4TensorView = extern struct {
+    ptr: ?*const anyopaque,
+    nbytes: usize,
+};
+
+pub const Qwen4Q4View = extern struct {
+    w: Qwen4TensorView,
+    scales: Qwen4TensorView,
+    biases: Qwen4TensorView,
+    k: i32,
+    n: i32,
+};
+
+pub const Qwen4HcView = extern struct {
+    hc_norm: Qwen4TensorView,
+    down: Qwen4Q4View,
+    up: Qwen4Q4View,
+    has_inject: i32,
+};
+
+pub const Qwen4PleDesc = extern struct {
+    key_proj: Qwen4Q4View,
+    value_proj: Qwen4Q4View,
+    norm_key: Qwen4TensorView,
+    norm_query: Qwen4TensorView,
+    norm_conv: Qwen4TensorView,
+    conv_taps: [4]Qwen4TensorView,
+};
+
+pub const Qwen4LayerDesc = extern struct {
+    is_full: i32,
+    attn_hc: Qwen4HcView,
+    mlp_hc: Qwen4HcView,
+
+    gdn_in_all: Qwen4Q4View,
+    gdn_out_proj: Qwen4Q4View,
+    gdn_conv_w: Qwen4TensorView,
+    gdn_neg_exp_a: Qwen4TensorView,
+    gdn_dt_bias: Qwen4TensorView,
+    gdn_norm_w: Qwen4TensorView,
+
+    full_qkv_idx: Qwen4Q4View,
+    full_o_proj: Qwen4Q4View,
+    full_q_norm: Qwen4TensorView,
+    full_k_norm: Qwen4TensorView,
+    full_all_proj_cols: i32,
+    full_raw_k_off: i32,
+
+    router_w_t: Qwen4TensorView,
+    sw_gate_up: Qwen4Q4View,
+    sw_down: Qwen4Q4View,
+    sh_gate_up: Qwen4Q4View,
+    sh_down: Qwen4Q4View,
+};
+
+pub const Qwen4ModelDesc = extern struct {
+    num_layers: i32,
+    start_layer: i32,
+    ple_layer: i32,
+    vocab_size: i32,
+    rotary_dims: i32,
+    rope_theta: f32,
+    rms_norm_eps: f32,
+    tap_layers: [5]i32,
+    tap_count: i32,
+    shared_dev: ?*anyopaque,
+    shared_queue: ?*anyopaque,
+    ple: Qwen4PleDesc,
+    final_mixer: Qwen4HcView,
+    lm_head: Qwen4Q4View,
+    layers: [*]const Qwen4LayerDesc,
+};
+
+pub const Qwen4GdnStateView = extern struct {
+    conv_state_ptr: ?*anyopaque,
+    conv_nbytes: usize,
+    ssm_state_ptr: ?*anyopaque,
+    ssm_nbytes: usize,
+};
+
+pub const Qwen4FullStateView = extern struct {
+    k_slab_ptr: ?*anyopaque,
+    v_slab_ptr: ?*anyopaque,
+    slab_nbytes: usize,
+    old_kv_len: i32,
+    kv_cap: i32,
+};
+
+pub const Qwen4PlePrepFn = ?*const fn (?*anyopaque, ?*anyopaque, ?[*]i32) callconv(.c) c_int;
+
+pub const Qwen4VerifyInputs = extern struct {
+    embed_bf16: ?*const anyopaque,
+    ple_emb_bf16: ?*const anyopaque,
+    ple_anc: ?[*]const i32,
+    ple_prep_cb: Qwen4PlePrepFn = null,
+    ple_prep_ctx: ?*anyopaque = null,
+    ple_conv_state_ptr: ?*anyopaque,
+    ple_conv_nbytes: usize,
+    conv_anc: [*]const i32,
+    dfs_tape: [*]const i32,
+    dfs_len: i32,
+    positions: [*]const i32,
+    row_parent: [*]const i32,
+    L: i32,
+    gdn_states: [*]const Qwen4GdnStateView,
+    full_states: [*]const Qwen4FullStateView,
+};
+
+pub const Qwen4VerifyOutputs = extern struct {
+    argmax_ids: [8]i32,
+    tap_bf16: ?*const anyopaque,
+    full_raw_k: [16]?*const anyopaque,
+    gpu_ms: f64,
+};
+
+pub const Qwen4NativeEngine = opaque {};
+
+pub extern "c" fn qwen4_native_create(desc: *const Qwen4ModelDesc) ?*Qwen4NativeEngine;
+pub extern "c" fn qwen4_native_destroy(eng: ?*Qwen4NativeEngine) void;
+pub extern "c" fn qwen4_native_sync(eng: ?*Qwen4NativeEngine) void;
+pub extern "c" fn qwen4_native_verify_tree(
+    eng: *Qwen4NativeEngine,
+    inp: *const Qwen4VerifyInputs,
+    out: *Qwen4VerifyOutputs,
+) i32;
+pub extern "c" fn qwen4_native_commit_tree(
+    eng: *Qwen4NativeEngine,
+    accepted_path: [*]const i32,
+    acc_len: i32,
+    L: i32,
+    ple_conv_state_ptr: ?*anyopaque,
+    ple_conv_nbytes: usize,
+    gdn_states: [*]const Qwen4GdnStateView,
+    full_states: [*]const Qwen4FullStateView,
+) i32;

@@ -237,16 +237,16 @@ static void encode_qmm(
     NSUInteger nsg, ct;
     if (is_lmhead) {
         pso = eng->p_qmm_lmhead;
-        nsg = 16; ct = 4; // BN=32, WK=16 (512 threads)
+        nsg = 8; ct = 4; // BN=32, WK=8 (256 threads)
     } else if ((qw->n % 32) == 0 && qw->k == 5120) {
         pso = eng->p_qmm_ct2_k5120;
-        nsg = 16; ct = 4; // BN=32, WK=16
-    } else if ((qw->n % 16) == 0 && qw->k == 6144) {
+        nsg = 8; ct = 4; // BN=32, WK=8
+    } else if ((qw->n % 32) == 0 && qw->k == 6144) {
         pso = eng->p_qmm_ct2_k6144;
-        nsg = 16; ct = 2; // BN=16, WK=16 (175.8 GB/s vs 89.4 GB/s!)
+        nsg = 8; ct = 4; // BN=32, WK=8 (4x MLP, half activation reads)
     } else if ((qw->n % 32) == 0 && qw->k == 17408) {
         pso = eng->p_qmm_ct2_k17408;
-        nsg = 16; ct = 4; // BN=32, WK=16 (191.2 GB/s on mlp_down!)
+        nsg = 8; ct = 4; // BN=32, WK=8
     } else {
         pso = eng->p_qmm_ct1;
         nsg = 4; ct = 2; // BN=16, WK=4 (gdn_a, gdn_b)
@@ -485,7 +485,7 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     eng->buf_gdn_z       = [dev newBufferWithLength:MAX_L * 6144 * 2 options:sh];
     eng->buf_gdn_a       = [dev newBufferWithLength:MAX_L * 48 * 2 options:sh];
     eng->buf_gdn_b       = [dev newBufferWithLength:MAX_L * 48 * 2 options:sh];
-    eng->buf_gdn_q_full  = [dev newBufferWithLength:MAX_L * 48 * 128 * 4 options:sh];
+    eng->buf_gdn_q_full  = [dev newBufferWithLength:MAX_L * 16 * 128 * 4 options:sh];
     eng->buf_gdn_y       = [dev newBufferWithLength:MAX_L * 48 * 128 * 4 options:sh];
     eng->buf_gdn_gated   = [dev newBufferWithLength:MAX_L * 6144 * 2 options:sh];
     eng->buf_conv_idx    = [dev newBufferWithLength:MAX_L * 4 * sizeof(int32_t) options:sh];
@@ -496,7 +496,7 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
 
     for (int g = 0; g < gdn_cnt && g < MAX_GDN; ++g) {
         eng->gdn_tape[g].qkv_lin = [dev newBufferWithLength:MAX_L * 10240 * 2 options:sh];
-        eng->gdn_tape[g].k_full  = [dev newBufferWithLength:MAX_L * 48 * 128 * 4 options:sh];
+        eng->gdn_tape[g].k_full  = [dev newBufferWithLength:MAX_L * 16 * 128 * 4 options:sh];
         eng->gdn_tape[g].v_out   = [dev newBufferWithLength:MAX_L * 48 * 128 * 4 options:sh];
         eng->gdn_tape[g].beta    = [dev newBufferWithLength:MAX_L * 48 * 4 options:sh];
         eng->gdn_tape[g].g       = [dev newBufferWithLength:MAX_L * 48 * 4 options:sh];
@@ -1017,8 +1017,8 @@ int qwen38_native_commit_tree(
             [enc setBuffer:tape->beta offset:0 atIndex:4];
             [enc setBuffer:eng->buf_path offset:0 atIndex:5];
             [enc setBytes:&path_len length:sizeof(path_len) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 128, 48)
-                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 32, 48)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
 
         // Compact all 16 Attn KV slabs in-place if path is non-contiguous

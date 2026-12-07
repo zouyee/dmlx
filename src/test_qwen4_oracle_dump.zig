@@ -266,9 +266,10 @@ pub fn main(init: std.process.Init) !void {
         {
             var vo = try model.forwardVerify(&v_ids, &tap_ids);
             defer vo.deinit();
-            const L = vo.logits.shape()[1];
-            const V = vo.logits.shape()[2];
-            var flat = try ops.reshape(ctx, vo.logits, &[_]i32{ L, V });
+            const lg = vo.logits.?;
+            const L = lg.shape()[1];
+            const V = lg.shape()[2];
+            var flat = try ops.reshape(ctx, lg, &[_]i32{ L, V });
             defer flat.deinit();
             var am = try reduce_mod.argmaxAxis(ctx, flat, -1, false);
             defer am.deinit();
@@ -281,9 +282,10 @@ pub fn main(init: std.process.Init) !void {
         for (0..n_ver) |_| {
             var vo = try model.forwardVerify(&v_ids, &tap_ids);
             defer vo.deinit();
-            const L = vo.logits.shape()[1];
-            const V = vo.logits.shape()[2];
-            var flat = try ops.reshape(ctx, vo.logits, &[_]i32{ L, V });
+            const lg = vo.logits.?;
+            const L = lg.shape()[1];
+            const V = lg.shape()[2];
+            var flat = try ops.reshape(ctx, lg, &[_]i32{ L, V });
             defer flat.deinit();
             var am = try reduce_mod.argmaxAxis(ctx, flat, -1, false);
             defer am.deinit();

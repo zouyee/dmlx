@@ -156,6 +156,7 @@ const Qwen4VTableAdapter = struct {
     df2_embed_bf16: ?Array = null, // lazily dequantized [vocab, 2048] bf16
     df2_subset_lm_head: ?qwen4_hc.QuantLinear = null, // [0..98304) || [248000..248320) (2.52x smaller!)
     df2_use_subset: bool = true,
+    df2_subset_oob_cnt: u32 = 0,
     df2_block: [7]u32 = undefined,
     df2_block_len: usize = 0,
     df2_block_idx: usize = 0,
@@ -165,12 +166,18 @@ const Qwen4VTableAdapter = struct {
         .prefillVision = &mtpPrefillVision,
         .draft = &mtpDraft,
         .draftGreedy = &mtpDraftGreedy,
+        .draftTree = &mtpDraftTree,
         .verify = &mtpVerify,
+        .verifyTree = &mtpVerifyTree,
         .verifyLogits = &mtpVerifyLogits,
         .verifyArgmax = &mtpVerifyArgmax,
+        .verifyTreeArgmax = &mtpVerifyArgmax,
         .verifyHidden = &mtpVerifyHidden,
+        .verifyTreeHidden = &mtpVerifyHidden,
         .commit = &mtpCommit,
+        .commitTree = &mtpCommitTree,
         .rollback = &mtpRollback,
+        .rollbackTree = &mtpRollbackTree,
         .freeVerify = &mtpFreeVerify,
         .num_drafts = 0,
         .greedy_only = true,
@@ -200,8 +207,8 @@ const Qwen4VTableAdapter = struct {
             const s = std.mem.span(b);
             if (std.mem.eql(u8, s, "0")) break :blk 0;
             if (std.mem.eql(u8, s, "4")) break :blk 4;
-            break :blk 8;
-        } else 8;
+            break :blk 4;
+        } else 4;
         m.* = qwen38_dflash2.DFlash2.load(self.allocator, self.model.ctx, dir, df2_bits) catch |err| {
             std.log.warn("[qwen4] DFlash2 load failed at {s} ({}; set DMLX_QWEN4_DFLASH2_DIR)", .{ dir, err });
             self.allocator.destroy(m);
@@ -357,6 +364,10 @@ const Qwen4VTableAdapter = struct {
         };
         const eng = df2_nv.dflash2_native_create(&desc) orelse return error.NativeInitFailed;
         self.df2_native = eng;
+        var s_dev: ?*anyopaque = null;
+        var s_queue: ?*anyopaque = null;
+        df2_nv.dflash2_native_get_shared_ctx(eng, &s_dev, &s_queue);
+        self.model.setNativeSharedCtx(s_dev, s_queue);
         std.log.info("[qwen4] DFlash2: native single-CB Metal drafter initialized (H=2048, Q{d}, zero-copy ring SDPA)", .{df2_bits});
     }
 
@@ -421,12 +432,16 @@ const Qwen4VTableAdapter = struct {
 
         // Check if prompt stays inside 98K active vocab subset ([0..98304) || [248000..248320))
         self.df2_ring_ready = false;
+        self.df2_subset_oob_cnt = 0;
         self.df2_use_subset = (self.df2_native != null or self.df2_subset_lm_head != null);
         if (self.df2_use_subset) {
             for (ids) |id| {
                 if (id >= 98304 and id < 248000) {
-                    self.df2_use_subset = false;
-                    break;
+                    self.df2_subset_oob_cnt += 1;
+                    if (self.df2_subset_oob_cnt >= 3) {
+                        self.df2_use_subset = false;
+                        break;
+                    }
                 }
             }
         }
@@ -505,12 +520,16 @@ const Qwen4VTableAdapter = struct {
         self.df2_block_len = 0;
         self.df2_block_idx = 0;
         self.df2_ring_ready = false;
+        self.df2_subset_oob_cnt = 0;
         self.df2_use_subset = (self.df2_native != null or self.df2_subset_lm_head != null);
         if (self.df2_use_subset) {
             for (ids) |id| {
                 if (id >= 98304 and id < 248000) {
-                    self.df2_use_subset = false;
-                    break;
+                    self.df2_subset_oob_cnt += 1;
+                    if (self.df2_subset_oob_cnt >= 3) {
+                        self.df2_use_subset = false;
+                        break;
+                    }
                 }
             }
         }
@@ -556,7 +575,10 @@ const Qwen4VTableAdapter = struct {
                 try anchor_gpu.eval();
                 const anc_slice = try anchor_gpu.dataSlice(i32);
                 const anchor: u32 = @intCast(anc_slice[0]);
-                if (anchor >= 98304 and anchor < 248000) self.df2_use_subset = false;
+                if (anchor >= 98304 and anchor < 248000) {
+                    self.df2_subset_oob_cnt += 1;
+                    if (self.df2_subset_oob_cnt >= 3) self.df2_use_subset = false;
+                }
                 var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
                 if (self.ensureDf2RingReady(&rings)) {
                     var block_ids: [8]u32 = .{m.cfg.mask_token_id} ** 8;
@@ -719,9 +741,10 @@ const Qwen4VTableAdapter = struct {
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
         const v: *qwen4.Qwen4VerifyOut = @ptrCast(@alignCast(handle));
-        const vocab: i32 = v.logits.shape()[2];
+        const lg = v.logits orelse return error.NativeVerifyArgmaxOnly;
+        const vocab: i32 = lg.shape()[2];
         const ii: i32 = @intCast(i);
-        var sl = try ops.slice(self.model.ctx, v.logits, &[_]i32{ 0, ii, 0 }, &[_]i32{ 1, ii + 1, vocab }, &[_]i32{ 1, 1, 1 });
+        var sl = try ops.slice(self.model.ctx, lg, &[_]i32{ 0, ii, 0 }, &[_]i32{ 1, ii + 1, vocab }, &[_]i32{ 1, 1, 1 });
         defer sl.deinit();
         var flat = try ops.reshape(self.model.ctx, sl, &[_]i32{vocab});
         defer flat.deinit();
@@ -733,10 +756,15 @@ const Qwen4VTableAdapter = struct {
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
         const v: *qwen4.Qwen4VerifyOut = @ptrCast(@alignCast(handle));
+        if (v.used_native) {
+            const L = v.ids.len;
+            return Array.fromData(self.allocator, i32, v.native_argmax[0..L], &[_]i32{@intCast(L)});
+        }
         const ctx = self.model.ctx;
-        const L: i32 = v.logits.shape()[1];
-        const vocab: i32 = v.logits.shape()[2];
-        const flat = try ops.reshape(ctx, v.logits, &[_]i32{ L, vocab });
+        const lg = v.logits orelse return error.MissingVerifyLogits;
+        const L: i32 = lg.shape()[1];
+        const vocab: i32 = lg.shape()[2];
+        const flat = try ops.reshape(ctx, lg, &[_]i32{ L, vocab });
         defer flat.deinit();
         return reduce_mod.argmaxAxis(ctx, flat, -1, false); // [L] i32 (bf16 argmax is strictly monotonic!)
     }
@@ -813,6 +841,240 @@ const Qwen4VTableAdapter = struct {
 
     fn mtpRollback(ctx_ptr: *anyopaque, handle: generation.MtpVerifyHandle) void {
         mtpCommit(ctx_ptr, handle, 0, &.{});
+    }
+
+    fn mtpDraftTree(ctx_ptr: *anyopaque, anchor: u32, max_nodes: usize, children: usize) anyerror!generation.MtpDraftTree {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const m = self.dflash2 orelse return error.DFlash2NotEnabled;
+        const P: usize = m.cfg.block_size - 1;
+        const K_u: usize = m.cfg.selector_top_k;
+        const R_u: usize = m.cfg.selector_rank;
+        var ring = &self.df2_ctx.?;
+        const anchor_pos: i32 = @intCast(ring.fed);
+
+        if (self.df2_native) |eng| {
+            if (ring.isCompact() or ring.isFullWindow()) {
+                if (anchor >= 98304 and anchor < 248000) {
+                    self.df2_subset_oob_cnt += 1;
+                    if (self.df2_subset_oob_cnt >= 3) self.df2_use_subset = false;
+                }
+                var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
+                if (self.ensureDf2RingReady(&rings)) {
+                    var block_ids: [8]u32 = .{m.cfg.mask_token_id} ** 8;
+                    block_ids[0] = anchor;
+                    const ctx_len: i32 = if (ring.isCompact()) @intCast(ring.fed) else @intCast(ring.ring_slots);
+                    const v_split: i32 = if (self.df2_use_subset) 98304 else 0;
+                    var front: df2_nv.DFlash2DraftFrontOut = undefined;
+                    const rc = df2_nv.dflash2_native_draft_front(
+                        eng,
+                        &block_ids,
+                        @intCast(ring.fed),
+                        ctx_len,
+                        ring.capacity,
+                        v_split,
+                        &rings,
+                        &front,
+                    );
+                    if (rc == 0) {
+                        const pcb_ptr: [*]const u16 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(m.predecessor_codebook.inner) orelse return error.MissingCodebook));
+                        const scb_ptr: [*]const u16 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(m.successor_codebook.inner) orelse return error.MissingCodebook));
+                        const vocab_u: usize = @intCast(m.cfg.vocab_size);
+                        if (anchor >= vocab_u or R_u > 256) return error.InvalidTokenId;
+                        var pcb_anchor_h: [256]f32 = undefined;
+                        const a_off = @as(usize, anchor) * R_u;
+                        for (0..R_u) |r| pcb_anchor_h[r] = df2_nv.bf16ToF32(pcb_ptr[a_off + r]);
+                        const scb_h = try self.allocator.alloc(f32, P * K_u * R_u);
+                        defer self.allocator.free(scb_h);
+                        const pcb_h = try self.allocator.alloc(f32, P * K_u * R_u);
+                        defer self.allocator.free(pcb_h);
+                        for (0..P * K_u) |idx| {
+                            const tok: usize = @intCast(front.cand_ids[idx]);
+                            const src_off = tok * R_u;
+                            const dst_off = idx * R_u;
+                            for (0..R_u) |r| {
+                                scb_h[dst_off + r] = df2_nv.bf16ToF32(scb_ptr[src_off + r]);
+                                pcb_h[dst_off + r] = df2_nv.bf16ToF32(pcb_ptr[src_off + r]);
+                            }
+                        }
+                        var tree = try qwen38_dflash2.selectTreeBestFirstHost(
+                            self.allocator,
+                            &m.cfg,
+                            P,
+                            K_u,
+                            R_u,
+                            front.cand_ids[0 .. P * K_u],
+                            front.unary[0 .. P * K_u],
+                            front.hp[0 .. P * R_u],
+                            scb_h,
+                            pcb_h,
+                            &pcb_anchor_h,
+                            ring.fed,
+                            max_nodes,
+                            children,
+                            0.0,
+                            0,
+                        );
+                        tree.allocator.free(tree.depth);
+                        return .{
+                            .tokens = tree.tokens,
+                            .parents = tree.parents,
+                            .positions = tree.positions,
+                            .anchor_pos = anchor_pos,
+                            .allocator = tree.allocator,
+                        };
+                    }
+                } else |_| {}
+            }
+        }
+
+        // Fallback: chain via df2ComputeBlock wrapped as a linear tree
+        var tok_gpu = try Array.fromData(self.allocator, i32, &[_]i32{@intCast(anchor)}, &[_]i32{1});
+        defer tok_gpu.deinit();
+        try self.df2ComputeBlock(tok_gpu);
+        const take = @min(self.df2_block_len, max_nodes);
+        const toks = try self.allocator.alloc(u32, take);
+        errdefer self.allocator.free(toks);
+        const pars = try self.allocator.alloc(i32, take);
+        errdefer self.allocator.free(pars);
+        const poss = try self.allocator.alloc(i32, take);
+        errdefer self.allocator.free(poss);
+        for (0..take) |i| {
+            toks[i] = self.df2_block[i];
+            pars[i] = if (i == 0) -1 else @as(i32, @intCast(i - 1));
+            poss[i] = anchor_pos + @as(i32, @intCast(i + 1));
+        }
+        return .{
+            .tokens = toks,
+            .parents = pars,
+            .positions = poss,
+            .anchor_pos = anchor_pos,
+            .allocator = self.allocator,
+        };
+    }
+
+    fn mtpVerifyTree(ctx_ptr: *anyopaque, tokens: []const u32, parents: []const i32, _: []const i32, anchor: u32) anyerror!generation.MtpVerifyHandle {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const m = self.dflash2 orelse return error.DFlash2NotEnabled;
+        const tap_ids = m.cfg.target_layer_ids[0..m.cfg.target_layer_count];
+        const v = try self.allocator.create(qwen4.Qwen4VerifyOut);
+        errdefer self.allocator.destroy(v);
+        v.* = try self.model.forwardVerifyTree(tokens, parents, anchor, tap_ids);
+        return @ptrCast(v);
+    }
+
+    fn mtpCommitTree(ctx_ptr: *anyopaque, handle: generation.MtpVerifyHandle, accepted_path: []const usize) void {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const v: *qwen4.Qwen4VerifyOut = @ptrCast(@alignCast(handle));
+        defer {
+            v.deinit();
+            self.allocator.destroy(v);
+        }
+        self.model.commitVerifyTree(v, accepted_path) catch |err| {
+            std.log.err("[qwen4] DFlash2 commitVerifyTree failed: {}", .{err});
+        };
+        const accepted = accepted_path.len;
+        if (accepted > 0) {
+            var observed_native = false;
+            if (v.used_native and v.native_tap_ptr != null) {
+                if (self.df2_native) |eng| {
+                    if (accepted <= 8) {
+                        var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
+                        if (self.ensureDf2RingReady(&rings)) {
+                            var path_i32: [8]i32 = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
+                            for (accepted_path, 0..) |row, j| path_i32[j] = @intCast(row);
+                            var ring = &self.df2_ctx.?;
+                            const q4_write_start: i32 = @intCast(@mod(ring.fed, ring.ring_slots));
+                            const rc = df2_nv.dflash2_native_observe_decode(
+                                eng,
+                                v.native_tap_ptr.?,
+                                @intCast(v.ids.len),
+                                &path_i32,
+                                @intCast(accepted),
+                                ring.fed,
+                                q4_write_start,
+                                @intCast(ring.ring_slots),
+                                ring.capacity,
+                                &rings,
+                            );
+                            if (rc == 0) {
+                                for (0..accepted) |j| {
+                                    const slot: usize = @intCast(@mod(ring.fed + @as(i64, @intCast(j)), ring.ring_slots));
+                                    ring.pos[slot] = ring.fed + @as(i64, @intCast(j));
+                                }
+                                ring.fed += @intCast(accepted);
+                                observed_native = true;
+                            }
+                        } else |_| {}
+                    }
+                }
+            }
+            if (!observed_native) {
+                if (v.tap_hidden) |th| {
+                    if (self.df2_native) |eng| {
+                        if (accepted <= 8) {
+                            var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
+                            if (self.ensureDf2RingReady(&rings)) {
+                                if (th.eval()) {
+                                    if (c.c.mlx_array_data_uint8(th.inner)) |tap_ptr| {
+                                        var path_i32: [8]i32 = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
+                                        for (accepted_path, 0..) |row, j| path_i32[j] = @intCast(row);
+                                        var ring = &self.df2_ctx.?;
+                                        const q4_write_start: i32 = @intCast(@mod(ring.fed, ring.ring_slots));
+                                        const rc = df2_nv.dflash2_native_observe_decode(
+                                            eng,
+                                            @ptrCast(tap_ptr),
+                                            th.shape()[1],
+                                            &path_i32,
+                                            @intCast(accepted),
+                                            ring.fed,
+                                            q4_write_start,
+                                            @intCast(ring.ring_slots),
+                                            ring.capacity,
+                                            &rings,
+                                        );
+                                        if (rc == 0) {
+                                            for (0..accepted) |j| {
+                                                const slot: usize = @intCast(@mod(ring.fed + @as(i64, @intCast(j)), ring.ring_slots));
+                                                ring.pos[slot] = ring.fed + @as(i64, @intCast(j));
+                                            }
+                                            ring.fed += @intCast(accepted);
+                                            observed_native = true;
+                                        }
+                                    }
+                                } else |_| {}
+                            } else |_| {}
+                        }
+                    }
+                    if (!observed_native) {
+                        var path_i32_buf: [16]i32 = undefined;
+                        for (accepted_path, 0..) |row, j| path_i32_buf[j] = @intCast(row);
+                        if (Array.fromData(self.allocator, i32, path_i32_buf[0..accepted], &[_]i32{@intCast(accepted)})) |p_arr| {
+                            defer p_arr.deinit();
+                            if (shape_mod.takeAxis(self.model.ctx, th, p_arr, 1)) |s_arr| {
+                                defer s_arr.deinit();
+                                verify_qmm.arm();
+                                defer verify_qmm.disarm();
+                                self.df2_ctx.?.observeDecode(s_arr) catch {};
+                                self.df2_ring_ready = false;
+                            } else |_| {}
+                        } else |_| {}
+                    }
+                }
+            }
+        }
+        self.start_pos += accepted;
+        self.df2_block_len = 0;
+        self.df2_block_idx = 0;
+    }
+
+    fn mtpRollbackTree(ctx_ptr: *anyopaque, handle: generation.MtpVerifyHandle) void {
+        mtpCommitTree(ctx_ptr, handle, &.{});
     }
 
     fn mtpFreeVerify(ctx_ptr: *anyopaque, handle: generation.MtpVerifyHandle) void {
@@ -2152,7 +2414,7 @@ pub const Qwen38VTableAdapter = struct {
 
         var tap = qwen38.Qwen38ServingModel.HiddenTap.init(&m.cfg.target_layer_ids);
         errdefer tap.deinit();
-        const res = try self.model.forwardTokensCoreTap(ids, .all, true, &tap);
+        const res = try self.model.forwardTokensCoreTap(ids, .last, true, &tap);
         defer res.logits.deinit();
         defer res.hidden.?.deinit();
 
@@ -2315,7 +2577,7 @@ pub const Qwen38VTableAdapter = struct {
         return true;
     }
 
-    const df2_vocab_split_fast: i32 = 98304;
+    const df2_vocab_split_fast: i32 = 49152;
     const df2_vocab_split: i32 = 148288;
     const df2_vocab_trail: i32 = 248000;
 
@@ -2626,8 +2888,9 @@ pub const Qwen38VTableAdapter = struct {
         const usable_prefix = if (suppress) 0 else snap_plen;
 
         var tap = qwen38.Qwen38ServingModel.HiddenTap.init(&qwen38.Qwen38ServingModel.dflash2_tap_layer_ids);
+        tap.max_rows = window;
         errdefer tap.deinit();
-        const res = try self.model.forwardTokensCoreTap(ids, .all, true, &tap);
+        const res = try self.model.forwardTokensCoreTap(ids, .last, true, &tap);
         defer res.logits.deinit();
         defer res.hidden.?.deinit();
 
@@ -2645,7 +2908,7 @@ pub const Qwen38VTableAdapter = struct {
         }
         if (try tap.finish(ctx)) |rows| {
             defer rows.deinit();
-            try self.df2_ctx.?.observe(rows);
+            try self.df2_ctx.?.observeAt(rows, tap.dropped_rows);
         }
         // Build the drafter rings in prefill, so round 1 does not pay for them.
         for (0..m.cfg.num_hidden_layers) |l| {
@@ -2662,13 +2925,18 @@ pub const Qwen38VTableAdapter = struct {
         defer flat.deinit();
         const logits = try ops.astype(ctx, flat, .float32);
         errdefer logits.deinit();
-        const hidden_dim: i32 = res.hidden.?.shape()[2];
-        const L: i32 = res.hidden.?.shape()[1];
-        const hrow = try ops.slice(ctx, res.hidden.?, &[_]i32{ 0, L - 1, 0 }, &[_]i32{ 1, L, hidden_dim }, &[_]i32{ 1, 1, 1 });
-        defer hrow.deinit();
-        const hflat = try ops.reshape(ctx, hrow, &[_]i32{ 1, hidden_dim });
-        defer hflat.deinit();
-        const hidden = try ops.copy(ctx, hflat);
+        const hshape = res.hidden.?.shape();
+        const hidden = if (hshape.len == 2)
+            try ops.copy(ctx, res.hidden.?)
+        else blk: {
+            const hidden_dim: i32 = hshape[2];
+            const L: i32 = hshape[1];
+            const hrow = try ops.slice(ctx, res.hidden.?, &[_]i32{ 0, L - 1, 0 }, &[_]i32{ 1, L, hidden_dim }, &[_]i32{ 1, 1, 1 });
+            defer hrow.deinit();
+            const hflat = try ops.reshape(ctx, hrow, &[_]i32{ 1, hidden_dim });
+            defer hflat.deinit();
+            break :blk try ops.copy(ctx, hflat);
+        };
         return .{ .logits = logits, .hidden = hidden };
     }
 
@@ -4254,10 +4522,10 @@ fn llavaLoader(
 // Tests
 // ============================================================
 
-test "DFlash2 vocab tiers fall back from 96K to 148K to full" {
+test "DFlash2 vocab tiers fall back from 48K to 148K to full" {
     const select = Qwen38VTableAdapter.df2NativeVocabSplitForTokens;
-    try std.testing.expectEqual(@as(i32, 98304), select(42, &.{ 100, 200 }));
-    try std.testing.expectEqual(@as(i32, 98304), select(248000, &.{42}));
+    try std.testing.expectEqual(@as(i32, 49152), select(42, &.{ 100, 200 }));
+    try std.testing.expectEqual(@as(i32, 49152), select(248000, &.{42}));
     try std.testing.expectEqual(@as(i32, 148288), select(100000, &.{42}));
     try std.testing.expectEqual(@as(i32, 148288), select(42, &.{ 100, 100000 }));
     try std.testing.expectEqual(@as(i32, 0), select(148288, &.{42}));

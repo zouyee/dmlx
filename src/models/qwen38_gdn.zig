@@ -3480,6 +3480,143 @@ fn convFusionDisabled() bool {
     return v;
 }
 
+var prefill_conv_post_bf16_kernel: ?c.c.mlx_fast_metal_kernel = null;
+const prefill_conv_post_bf16_source =
+    \\    constexpr uint HV = 48u, HK = 16u, HK2 = 32u, NTOT = 80u, D = 128u, QKV = 10240u, KM1 = 3u;
+    \\    const uint tid = thread_position_in_threadgroup.x;
+    \\    const uint lane = tid & 31u;
+    \\    const uint work = threadgroup_position_in_grid.y * 4u + (tid >> 5);
+    \\    const uint n = work / NTOT;
+    \\    const uint hs = work % NTOT;
+    \\    const uint ch0 = hs * D + lane * 4u;
+    \\
+    \\    float4 acc = float4(0.0f);
+    \\    #pragma unroll
+    \\    for (uint tap = 0u; tap < 4u; ++tap) {
+    \\        const uint pos = n + tap;
+    \\        const float4 xv = (pos < KM1)
+    \\            ? *((const device float4*)(conv_state + pos * QKV + ch0))
+    \\            : float4(*((const device vec<bfloat16_t, 4>*)(qkv_lin + (pos - KM1) * QKV + ch0)));
+    \\        const float4 wv = *((const device float4*)(conv_w + tap * QKV + ch0));
+    \\        acc = fma(xv, wv, acc);
+    \\    }
+    \\    const float4 vals = acc / (float4(1.0f) + exp(-acc));
+    \\
+    \\    if (hs < HK) {
+    \\        const float4 sq = vals * vals;
+    \\        const float ss = simd_sum((sq.x + sq.y) + (sq.z + sq.w));
+    \\        const float inv_rms = rsqrt(ss * (1.0f / 128.0f) + 1e-6f);
+    \\        const float4 ov = vals * inv_rms * *((const device float4*)(q_norm_w + lane * 4u));
+    \\        *((device vec<bfloat16_t, 4>*)(q_out + (n * HK + hs) * D + lane * 4u)) = vec<bfloat16_t, 4>(ov);
+    \\    } else if (hs < HK2) {
+    \\        const uint kh = hs - HK;
+    \\        const float4 sq = vals * vals;
+    \\        const float ss = simd_sum((sq.x + sq.y) + (sq.z + sq.w));
+    \\        const float inv_rms = rsqrt(ss * (1.0f / 128.0f) + 1e-6f);
+    \\        const float4 ov = vals * inv_rms * *((const device float4*)(k_norm_w + lane * 4u));
+    \\        *((device vec<bfloat16_t, 4>*)(k_out + (n * HK + kh) * D + lane * 4u)) = vec<bfloat16_t, 4>(ov);
+    \\    } else {
+    \\        const uint vh = hs - HK2;
+    \\        *((device vec<bfloat16_t, 4>*)(v_out + (n * HV + vh) * D + lane * 4u)) = vec<bfloat16_t, 4>(vals);
+    \\        if (lane == 0u) {
+    \\            const uint h_idx = n * HV + vh;
+    \\            const float bv = 1.0f / (1.0f + exp(-float(b_in[h_idx])));
+    \\            beta_out[h_idx] = float(bfloat16_t(bv));
+    \\            const float xa = float(a_in[h_idx]) + dt_bias[vh];
+    \\            const float sp = max(xa, 0.0f) + log(1.0f + exp(-abs(xa)));
+    \\            g_out[h_idx] = exp(-e_a_log[vh] * sp);
+    \\        }
+    \\    }
+;
+
+const PrefillConvPostBf16 = struct {
+    q_bf16: Array,
+    k_bf16: Array,
+    v_bf16: Array,
+    beta: Array,
+    g: Array,
+
+    fn deinit(self: *PrefillConvPostBf16) void {
+        self.q_bf16.deinit();
+        self.k_bf16.deinit();
+        self.v_bf16.deinit();
+        self.beta.deinit();
+        self.g.deinit();
+    }
+};
+
+fn prefillConvPostFusedBf16(
+    ctx: EagerContext,
+    conv_state: Array,
+    qkv_lin: Array,
+    conv_w: Array,
+    q_norm_w: Array,
+    k_norm_w: Array,
+    a_in: Array,
+    b_in: Array,
+    dt_bias: Array,
+    e_a_log: Array,
+    L: i32,
+) !?PrefillConvPostBf16 {
+    if (convFusionDisabled() or L < 3) return null;
+    if (conv_state.dtype() != .float32 or qkv_lin.dtype() != .bfloat16 or conv_w.dtype() != .float32 or
+        q_norm_w.dtype() != .float32 or k_norm_w.dtype() != .float32 or
+        a_in.dtype() != .bfloat16 or b_in.dtype() != .bfloat16 or
+        dt_bias.dtype() != .float32 or e_a_log.dtype() != .float32) return null;
+
+    if (prefill_conv_post_bf16_kernel == null) {
+        const in_vec = c.c.mlx_vector_string_new();
+        defer _ = c.c.mlx_vector_string_free(in_vec);
+        for ([_][*:0]const u8{ "conv_state", "qkv_lin", "conv_w", "q_norm_w", "k_norm_w", "a_in", "b_in", "dt_bias", "e_a_log" }) |nm|
+            try c.check(c.c.mlx_vector_string_append_value(in_vec, nm));
+        const out_vec = c.c.mlx_vector_string_new();
+        defer _ = c.c.mlx_vector_string_free(out_vec);
+        for ([_][*:0]const u8{ "q_out", "k_out", "v_out", "beta_out", "g_out" }) |nm|
+            try c.check(c.c.mlx_vector_string_append_value(out_vec, nm));
+        prefill_conv_post_bf16_kernel = c.c.mlx_fast_metal_kernel_new(
+            "dmlx_gdn_prefill_conv_post_bf16",
+            in_vec,
+            out_vec,
+            prefill_conv_post_bf16_source,
+            "",
+            true,
+            false,
+        );
+    }
+
+    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 128, L * 20, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ L, 16, 128 }, 3, c.c.MLX_BFLOAT16));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ L, 16, 128 }, 3, c.c.MLX_BFLOAT16));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ L, 48, 128 }, 3, c.c.MLX_BFLOAT16));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ L, 48 }, 2, c.c.MLX_FLOAT32));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ L, 48 }, 2, c.c.MLX_FLOAT32));
+
+    const in_arr = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(in_arr);
+    for ([_]Array{ conv_state, qkv_lin, conv_w, q_norm_w, k_norm_w, a_in, b_in, dt_bias, e_a_log }) |arr|
+        try c.check(c.c.mlx_vector_array_append_value(in_arr, arr.inner));
+
+    var out_arr = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(out_arr);
+    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_arr, prefill_conv_post_bf16_kernel.?, in_arr, cfg, ctx.stream.inner));
+
+    var outs: [5]c.c.mlx_array = undefined;
+    for (0..5) |i| {
+        outs[i] = c.c.mlx_array_new();
+        try c.check(c.c.mlx_vector_array_get(&outs[i], out_arr, i));
+    }
+    return .{
+        .q_bf16 = Array.fromHandle(outs[0]),
+        .k_bf16 = Array.fromHandle(outs[1]),
+        .v_bf16 = Array.fromHandle(outs[2]),
+        .beta = Array.fromHandle(outs[3]),
+        .g = Array.fromHandle(outs[4]),
+    };
+}
+
 fn convAccumSeqFused(
     ctx: EagerContext,
     conv1d_t_f32: Array,
@@ -5021,6 +5158,59 @@ pub const Qwen38GDN = struct {
         const prof = gdnPrefillProfEnabled();
         var t0: i128 = if (prof) nowNs() else 0;
 
+        const hk_i: i32 = @intCast(self.num_key_heads);
+        const hv_i: i32 = @intCast(self.num_value_heads);
+        const d_i: i32 = @intCast(self.head_dim);
+        const L_in: i32 = x.shape()[1];
+
+        // Fast fused prefill path: 1 kernel does causal conv + SiLU + Q/K RMSNorm + beta/g
+        // directly into BF16 q/k/v for deltaRulePrefillPipelined (skips 17GB FP32 qkv + 3 astypes!).
+        if (!prof and pipeBf16Enabled() and L_in >= 3 and hk_i == 16 and hv_i == 48 and d_i == 128 and
+            self.conv_kernel == 4 and self.conv1d_t_f32 != null and self.e_a_log != null)
+        {
+            var proj = try self.prefillProj(x, false);
+            defer proj.deinit();
+            const qkv_lin2 = try ops.reshape(ctx, proj.qkv_lin, &[_]i32{ L_in, 10240 });
+            defer qkv_lin2.deinit();
+            const a2 = try ops.reshape(ctx, proj.a, &[_]i32{ L_in, 48 });
+            defer a2.deinit();
+            const b2 = try ops.reshape(ctx, proj.b, &[_]i32{ L_in, 48 });
+            defer b2.deinit();
+            if (try prefillConvPostFusedBf16(
+                ctx,
+                cache.conv_state,
+                qkv_lin2,
+                self.conv1d_t_f32.?,
+                self.q_norm_w,
+                self.k_norm_w,
+                a2,
+                b2,
+                self.dt_bias,
+                self.e_a_log.?,
+                L_in,
+            )) |fused_cp| {
+                var fcp = fused_cp;
+                defer fcp.deinit();
+                if (try deltaRulePrefillPipelined(ctx, cache.ssm_state, fcp.k_bf16, fcp.v_bf16, fcp.beta, fcp.g, fcp.q_bf16, hk_i, hv_i, d_i)) |rec| {
+                    errdefer rec.s_new.deinit();
+                    defer rec.y.deinit();
+                    const tail_raw = try ops.slice(ctx, qkv_lin2, &[_]i32{ L_in - 3, 0 }, &[_]i32{ L_in, 10240 }, &[_]i32{ 1, 1 });
+                    defer tail_raw.deinit();
+                    const new_conv_state = try ops.astype(ctx, tail_raw, .float32);
+                    errdefer new_conv_state.deinit();
+                    const out = try self.prefillTail(rec.y, proj.z, .float32);
+                    errdefer out.deinit();
+                    if (sync) try out.eval();
+                    try eval_mod.asyncEval(allocator, &[_]Array{ new_conv_state, rec.s_new });
+                    cache.conv_state.deinit();
+                    cache.conv_state = new_conv_state;
+                    cache.ssm_state.deinit();
+                    cache.ssm_state = rec.s_new;
+                    return out;
+                }
+            }
+        }
+
         var front = try self.prefillFront(x, cache, false);
         defer front.deinit();
         if (prof) {
@@ -5046,9 +5236,6 @@ pub const Qwen38GDN = struct {
         // bf16 too; the kernel accumulates in f32, state stays f32): halves
         // the q/k/v staging + y writeback traffic. DMLX_GDN_PIPE_BF16=0 keeps
         // the f32 inputs.
-        const hk_i: i32 = @intCast(self.num_key_heads);
-        const hv_i: i32 = @intCast(self.num_value_heads);
-        const d_i: i32 = @intCast(self.head_dim);
         const rec = blk: {
             if (pipeBf16Enabled()) {
                 const qb = try ops.astype(ctx, front.q_heads, .bfloat16);

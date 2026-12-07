@@ -91,6 +91,7 @@ pub const DFlash2DraftFrontOut = extern struct {
 pub const DFlash2NativeEngine = opaque {};
 
 pub extern "c" fn dflash2_native_create(desc: *const DFlash2ModelDesc) ?*DFlash2NativeEngine;
+pub extern "c" fn dflash2_native_get_shared_ctx(eng: ?*DFlash2NativeEngine, out_dev: *?*anyopaque, out_queue: *?*anyopaque) void;
 pub extern "c" fn dflash2_native_sync(eng: ?*DFlash2NativeEngine) void;
 pub extern "c" fn dflash2_native_destroy(eng: ?*DFlash2NativeEngine) void;
 pub extern "c" fn dflash2_native_observe_decode(

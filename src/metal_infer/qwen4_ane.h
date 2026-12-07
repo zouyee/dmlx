@@ -9,14 +9,16 @@
 #define Q4_ANE_SH_GU 1056
 #define Q4_ANE_SH_INTER 512
 #define Q4_ANE_MIN_ROWS 512
-#define Q4_ANE_ROW_STEP 128
-#define Q4_ANE_FUNCTIONS 5
+#define Q4_ANE_ROW_STEP 640
+#define Q4_ANE_FUNCTIONS 4
 #define Q4_ANE_MAX_ROWS (Q4_ANE_MIN_ROWS + (Q4_ANE_FUNCTIONS - 1) * Q4_ANE_ROW_STEP)
 #define Q4_ANE_INFLIGHT 64
 
 typedef struct Qwen4Ane Qwen4Ane;
 
 Qwen4Ane *qwen4_ane_create(const Qwen38Q4View *projs, int n_layers, const char *mil, size_t mil_len);
+Qwen4Ane *qwen4_ane_create_dims(const Qwen38Q4View *projs, int n_layers, uint32_t in_dim, uint32_t out_dim,
+                                const char *proc_prefix, const char *mil, size_t mil_len);
 void qwen4_ane_destroy(Qwen4Ane *s);
 int qwen4_ane_prepare(Qwen4Ane *s, int gdn_idx, int set, void *command_buffer);
 int qwen4_ane_pack(Qwen4Ane *s, int half, const void *x, size_t x_bytes, int rows, void *command_buffer);

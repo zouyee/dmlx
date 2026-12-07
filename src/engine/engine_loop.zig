@@ -3153,8 +3153,8 @@ pub const EngineLoop = struct {
         };
         const df2_tree_max_nodes: usize = tree_nodes_override orelse 7;
         const df2_tree_children: usize = blk: {
-            const s = std.c.getenv("DMLX_DF2_TREE_CHILDREN") orelse break :blk 4;
-            break :blk std.fmt.parseInt(usize, std.mem.span(s), 10) catch 4;
+            const s = std.c.getenv("DMLX_DF2_TREE_CHILDREN") orelse break :blk 7;
+            break :blk std.fmt.parseInt(usize, std.mem.span(s), 10) catch 7;
         };
         const df2_tree_max_depth: usize = 7; // block_size - 1
         // Fixed per-request seed for keyed Gumbel-Max tree sampling: every

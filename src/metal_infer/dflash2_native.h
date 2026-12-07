@@ -90,6 +90,7 @@ typedef struct {
 typedef struct DFlash2NativeEngine DFlash2NativeEngine;
 
 DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc);
+void dflash2_native_get_shared_ctx(DFlash2NativeEngine *eng, void **out_dev, void **out_queue);
 void dflash2_native_sync(DFlash2NativeEngine *eng);
 void dflash2_native_destroy(DFlash2NativeEngine *eng);
 

@@ -1994,6 +1994,40 @@ pub const Qwen38ServingModel = struct {
         \\    out[o] = bfloat16_t(float(y[(size_t)col * 1280u + r]) * scale);
     ;
 
+    var ane_join_add_norm_kernel: ?c.c.mlx_fast_metal_kernel = null;
+    const ane_join_add_norm_source =
+        \\    uint tid = thread_position_in_threadgroup.x;
+        \\    uint r = threadgroup_position_in_grid.y;
+        \\    float scale = float(y[5120u * 1280u + r]) * float(tx[r]);
+        \\    float vals[20];
+        \\    float local = 0.0f;
+        \\    size_t row_base = (size_t)r * 5120u;
+        \\    for (uint j = 0; j < 20u; ++j) {
+        \\        uint col = tid + 256u * j;
+        \\        float bv = float(bfloat16_t(float(y[(size_t)col * 1280u + r]) * scale));
+        \\        bfloat16_t rv = bfloat16_t(float(h_in[row_base + col]) + bv);
+        \\        h_out[row_base + col] = rv;
+        \\        float fv = float(rv);
+        \\        vals[j] = fv;
+        \\        local += fv * fv;
+        \\    }
+        \\    local = simd_sum(local);
+        \\    threadgroup float red[8];
+        \\    if ((tid & 31u) == 0u) red[tid >> 5] = local;
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    if (tid < 32u) {
+        \\        float s2 = (tid < 8u) ? red[tid] : 0.0f;
+        \\        s2 = simd_sum(s2);
+        \\        if (tid == 0u) red[0] = s2;
+        \\    }
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    float inv = rsqrt(red[0] * (1.0f / 5120.0f) + as_type<float>((uint)EPS_BITS));
+        \\    for (uint j = 0; j < 20u; ++j) {
+        \\        uint col = tid + 256u * j;
+        \\        normed[row_base + col] = bfloat16_t((vals[j] * inv) * w[col]);
+        \\    }
+    ;
+
     fn noopDeleter(_: ?*anyopaque) callconv(.c) void {}
 
     /// Zero-copy view of an ANE surface as a flat fp16 array.
@@ -2185,6 +2219,48 @@ pub const Qwen38ServingModel = struct {
         half.normed2 = r1.normed;
     }
 
+    /// Fused ANE FFN output join + residual add + next-layer RMSNorm (1 coalesced kernel, zero ffn_out buffer).
+    fn aneSplitJoinAddRmsNorm(self: *Qwen38ServingModel, half: c_int, rows: i32, h_in: Array, w_f32: Array, eps: f32) !AddRmsOut {
+        const t0 = AneProf.now();
+        defer AneProf.add(&AneProf.out_ns, t0);
+        const s = self.ane_split.?;
+        var y_bytes: usize = 0;
+        const y = aneSplitSurface(ane_split_mod.ane_split_output(s, half, &y_bytes), y_bytes);
+        defer y.deinit();
+        var tx_bytes: usize = 0;
+        const tx = aneSplitSurface(ane_split_mod.ane_split_tx(s, half, &tx_bytes), tx_bytes);
+        defer tx.deinit();
+        if (ane_join_add_norm_kernel == null) {
+            const in_vec = c.c.mlx_vector_string_new();
+            defer _ = c.c.mlx_vector_string_free(in_vec);
+            for ([_][*:0]const u8{ "y", "tx", "h_in", "w" }) |nm| try c.check(c.c.mlx_vector_string_append_value(in_vec, nm));
+            const out_vec = c.c.mlx_vector_string_new();
+            defer _ = c.c.mlx_vector_string_free(out_vec);
+            for ([_][*:0]const u8{ "h_out", "normed" }) |nm| try c.check(c.c.mlx_vector_string_append_value(out_vec, nm));
+            ane_join_add_norm_kernel = c.c.mlx_fast_metal_kernel_new("dmlx_ane_split_join_add_rmsnorm", in_vec, out_vec, ane_join_add_norm_source, "", true, false);
+        }
+        const cfg = c.c.mlx_fast_metal_kernel_config_new();
+        defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+        try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 256, rows, 1));
+        try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+        const eps_bits: i32 = @bitCast(eps);
+        try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "EPS_BITS", eps_bits));
+        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, rows, ane_split_mod.hidden }, 3, c.c.MLX_BFLOAT16));
+        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, rows, ane_split_mod.hidden }, 3, c.c.MLX_BFLOAT16));
+        const in_arr = c.c.mlx_vector_array_new();
+        defer _ = c.c.mlx_vector_array_free(in_arr);
+        for ([_]Array{ y, tx, h_in, w_f32 }) |a| try c.check(c.c.mlx_vector_array_append_value(in_arr, a.inner));
+        var out_arr = c.c.mlx_vector_array_new();
+        defer _ = c.c.mlx_vector_array_free(out_arr);
+        try c.check(c.c.mlx_fast_metal_kernel_apply(&out_arr, ane_join_add_norm_kernel.?, in_arr, cfg, self.ctx.stream.inner));
+        var h_out = c.c.mlx_array_new();
+        try c.check(c.c.mlx_vector_array_get(&h_out, out_arr, 0));
+        errdefer _ = c.c.mlx_array_free(h_out);
+        var normed = c.c.mlx_array_new();
+        try c.check(c.c.mlx_vector_array_get(&normed, out_arr, 1));
+        return .{ .h = Array.fromHandle(h_out), .normed = Array.fromHandle(normed) };
+    }
+
     /// Residual add of `layer`'s ANE FFN output on one half.
     fn aneSplitJoin(self: *Qwen38ServingModel, layer: usize, half_id: c_int, half: *AneHalf, tap: ?*HiddenTap) !void {
         const ctx = self.ctx;
@@ -2192,14 +2268,14 @@ pub const Qwen38ServingModel = struct {
         half.normed2 = null;
         defer x.deinit();
         try self.aneSplitWait(half_id);
-        const ffn_out = try self.aneSplitJoinOut(half_id, x.shape()[1]);
-        defer ffn_out.deinit();
         if (layer + 1 < self.layers.len) {
-            const r2 = try addRmsNorm(ctx, half.h, ffn_out, self.layers[layer + 1].ln1_f32, self.cfg.rms_norm_eps);
+            const r2 = try self.aneSplitJoinAddRmsNorm(half_id, x.shape()[1], half.h, self.layers[layer + 1].ln1_f32, self.cfg.rms_norm_eps);
             half.h.deinit();
             half.h = r2.h;
             half.normed1 = r2.normed;
         } else {
+            const ffn_out = try self.aneSplitJoinOut(half_id, x.shape()[1]);
+            defer ffn_out.deinit();
             const next = try ops.add(ctx, half.h, ffn_out);
             half.h.deinit();
             half.h = next;
@@ -2307,8 +2383,15 @@ pub const Qwen38ServingModel = struct {
             defer rows.deinit();
             const emb = try ops.reshape(ctx, rows, &[_]i32{ 1, @intCast(part.len), hidden });
             defer emb.deinit();
+            const chunk_tap: ?*HiddenTap = if (tap) |t| blk: {
+                if (t.max_rows > 0 and end + t.max_rows <= ids.len) {
+                    t.dropped_rows += part.len;
+                    break :blk null;
+                }
+                break :blk t;
+            } else null;
             const tc = AneProf.now();
-            const h = try self.aneSplitChunk(emb, tap);
+            const h = try self.aneSplitChunk(emb, chunk_tap);
             try h.eval();
             AneProf.report(@intCast(part.len), AneProf.now() - tc);
             if (capture == .all) {
@@ -2342,7 +2425,15 @@ pub const Qwen38ServingModel = struct {
             self.storeSnapshot(ids, logits, if (capture == .all) hidden_all else null) catch |err|
                 std.log.warn("[qwen38] prefix snapshot store failed: {}", .{err});
         }
-        return .{ .logits = logits, .hidden = if (capture == .all) hidden_all else null };
+        const hidden_out: ?Array = switch (capture) {
+            .none => null,
+            .all => hidden_all,
+            .last => if (last_h) |h| blk: {
+                const L: i32 = h.shape()[1];
+                break :blk try ops.slice(ctx, h, &[_]i32{ 0, L - 1, 0 }, &[_]i32{ 1, L, hidden }, &[_]i32{ 1, 1, 1 });
+            } else hidden_all,
+        };
+        return .{ .logits = logits, .hidden = hidden_out };
     }
 
     fn mlpForwardAneSplit(
@@ -3784,6 +3875,8 @@ pub const Qwen38ServingModel = struct {
         ids: []const usize,
         rows: [5]?Array = .{ null, null, null, null, null },
         n: usize = 0,
+        max_rows: usize = 0,
+        dropped_rows: usize = 0,
 
         pub fn init(ids: []const usize) HiddenTap {
             std.debug.assert(ids.len <= 5);
@@ -4066,7 +4159,7 @@ pub const Qwen38ServingModel = struct {
         // The vision entry point runs its own allow-list; the plain entry
         // points keep rejecting every vision-range token.
         if (vision == null) try rejectVisionTokens(ids);
-        if (ids.len >= 2 * ane_split_mod.min_rows and !continuation and vision == null and capture == .all and
+        if (ids.len >= 2 * ane_split_mod.min_rows and !continuation and vision == null and (capture == .all or capture == .last) and
             last_logits_only and self.ane_split != null and
             (self.suppress_snapshot_restore or self.peekPrefixSnapshotLen(ids) == 0))
         {
