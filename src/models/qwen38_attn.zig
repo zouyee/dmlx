@@ -208,17 +208,20 @@ pub const Qwen38AttnCache = struct {
     /// (capacity beyond len is unreachable garbage); a restored cache has
     /// capacity == len and regrows on the next append, which the doubling
     /// growth path already handles.
-    pub fn deepClone(self: *const Qwen38AttnCache, ctx: EagerContext) !Qwen38AttnCache {
+    /// Lazy deep-copy without per-layer GPU sync; caller batches `mlx_eval`.
+    pub fn deepCloneLazy(self: *const Qwen38AttnCache, ctx: EagerContext) !Qwen38AttnCache {
         var out = Qwen38AttnCache{ .len_ = self.len_ };
         errdefer out.deinit();
-        if (self.keys) |k| {
-            out.keys = try cloneValidRows(ctx, k, self.len_);
-            try out.keys.?.eval();
-        }
-        if (self.values) |v| {
-            out.values = try cloneValidRows(ctx, v, self.len_);
-            try out.values.?.eval();
-        }
+        if (self.keys) |k| out.keys = try cloneValidRows(ctx, k, self.len_);
+        if (self.values) |v| out.values = try cloneValidRows(ctx, v, self.len_);
+        return out;
+    }
+
+    pub fn deepClone(self: *const Qwen38AttnCache, ctx: EagerContext) !Qwen38AttnCache {
+        var out = try self.deepCloneLazy(ctx);
+        errdefer out.deinit();
+        if (out.keys) |k| try k.eval();
+        if (out.values) |v| try v.eval();
         return out;
     }
 

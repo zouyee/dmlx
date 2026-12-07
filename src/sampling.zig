@@ -292,6 +292,37 @@ fn sampleSorted(top: []const ScoredToken, p: f32, allocator: std.mem.Allocator, 
     return .{ .token = top[idx].token, .logprob = 0.0, .support = support };
 }
 
+/// Sample directly from a pre-filtered sparse candidate list (e.g. DFlash2
+/// native top-64) without materializing a dense `[vocab]` logit array.
+pub fn sampleSparseCandidates(
+    cand_ids: []const i32,
+    cand_logits: []const f32,
+    temperature: f32,
+    k: usize,
+    p: f32,
+    allocator: std.mem.Allocator,
+    rand: std.Random,
+    want_support: bool,
+) !SampleResult {
+    const n = @min(cand_ids.len, cand_logits.len);
+    const k_actual = @min(k, n);
+    if (k_actual == 0) return .{ .token = 0, .logprob = 0.0 };
+    var scored = try allocator.alloc(ScoredToken, n);
+    defer allocator.free(scored);
+    var count: usize = 0;
+    for (0..n) |i| {
+        if (cand_ids[i] < 0) continue;
+        const s = cand_logits[i] / temperature;
+        if (std.math.isNan(s)) continue;
+        scored[count] = .{ .token = @intCast(cand_ids[i]), .score = s };
+        count += 1;
+    }
+    if (count == 0) return .{ .token = 0, .logprob = 0.0 };
+    std.mem.sort(ScoredToken, scored[0..count], {}, scoredBefore);
+    const take = @min(k_actual, count);
+    return sampleSorted(scored[0..take], p, allocator, rand, want_support);
+}
+
 /// Ties rank the lower token id first, as the streaming top-k pass does.
 fn scoredBefore(_: void, a: ScoredToken, b: ScoredToken) bool {
     return a.score > b.score or (a.score == b.score and a.token < b.token);

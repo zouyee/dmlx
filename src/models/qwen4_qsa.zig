@@ -35,6 +35,7 @@ const QsaMetalKernels = struct {
     relu_sum_mask: c.c.mlx_fast_metal_kernel,
     build_bool_mask: c.c.mlx_fast_metal_kernel,
     gather_kv_verify: c.c.mlx_fast_metal_kernel,
+    gather_kv_tree: c.c.mlx_fast_metal_kernel,
 };
 
 var qsa_kernels: ?QsaMetalKernels = null;
@@ -208,12 +209,57 @@ fn getQsaMetalKernels() ?QsaMetalKernels {
         \\}
     ) orelse return null;
 
+    const gather_kv_tree = compileQsaKernel("qsa_gather_kv_tree", &.{ "k_cache", "v_cache", "top_b", "anc_masks", "params" }, &.{ "k_sel", "v_sel", "v_mask" },
+        \\uint d4 = thread_position_in_grid.x;
+        \\uint pos = thread_position_in_grid.y;
+        \\uint sh = thread_position_in_grid.z;
+        \\uint kv_len = (uint)params[0];
+        \\uint hkv = (uint)params[1];
+        \\uint bk = (uint)params[2];
+        \\uint r = (uint)params[3];
+        \\uint pre_offset = (uint)params[4];
+        \\uint s_tree = (uint)params[5];
+        \\uint n_complete = pre_offset / r;
+        \\uint tail_start = n_complete * r;
+        \\uint prefix_tail = pre_offset - tail_start;
+        \\uint base_n = bk * r;
+        \\uint sel_len = base_n + prefix_tail + s_tree;
+        \\uint row = sh / hkv;
+        \\uint h = sh % hkv;
+        \\uint src_t = 0;
+        \\bool valid = true;
+        \\if (pos < base_n) {
+        \\    src_t = top_b[row * bk + (pos / r)] * r + (pos % r);
+        \\} else if (pos < base_n + prefix_tail) {
+        \\    src_t = tail_start + (pos - base_n);
+        \\} else {
+        \\    uint t_idx = pos - (base_n + prefix_tail);
+        \\    src_t = pre_offset + t_idx;
+        \\    valid = ((anc_masks[row] >> t_idx) & 1u) != 0u;
+        \\}
+        \\uint d0 = d4 * 4;
+        \\uint src_off = (h * kv_len + src_t) * 256 + d0;
+        \\uint dst_off = ((row * hkv + h) * sel_len + pos) * 256 + d0;
+        \\k_sel[dst_off + 0] = k_cache[src_off + 0];
+        \\k_sel[dst_off + 1] = k_cache[src_off + 1];
+        \\k_sel[dst_off + 2] = k_cache[src_off + 2];
+        \\k_sel[dst_off + 3] = k_cache[src_off + 3];
+        \\v_sel[dst_off + 0] = v_cache[src_off + 0];
+        \\v_sel[dst_off + 1] = v_cache[src_off + 1];
+        \\v_sel[dst_off + 2] = v_cache[src_off + 2];
+        \\v_sel[dst_off + 3] = v_cache[src_off + 3];
+        \\if (h == 0 && d4 == 0) {
+        \\    v_mask[row * sel_len + pos] = valid;
+        \\}
+    ) orelse return null;
+
     qsa_kernels = .{
         .expand_idx_s1 = expand_idx_s1,
         .mask_scores = mask_scores,
         .relu_sum_mask = relu_sum_mask,
         .build_bool_mask = build_bool_mask,
         .gather_kv_verify = gather_kv_verify,
+        .gather_kv_tree = gather_kv_tree,
     };
     return qsa_kernels;
 }
@@ -611,6 +657,132 @@ fn computeBlockScores(
 ///   - `k_cache`, `v_cache`: `[1, Hkv, kv_len, D]` bf16
 ///   - `q_idx_raw`: `[1, S, idx_n_heads * idx_head_dim]` bf16
 /// Returns `[1, H, S, D]` bf16.
+/// Sparse QSA attention for speculative tree verification (`2 <= S <= 16`,
+/// `kv_len > budget`). Selects top-`block_topk` committed prefix blocks per tree
+/// row on GPU, appends the incomplete prefix tail + `S` tree tokens masked by
+/// `row_parent` ancestor bitmasks, and runs batched `Lq=1` SDPA over O(budget)
+/// tokens instead of dense O(kv_len) SDPA. Returns null when dense SDPA is
+/// cheaper or not eligible.
+pub fn sparseTreeAttention(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    q_rope: Array,
+    k_cache: Array,
+    v_cache: Array,
+    q_idx_raw: Array,
+    q_layernorm: Array,
+    block_k: Array,
+    q_start_offset: i32,
+    kv_len: i32,
+    row_parent: []const i32,
+    attn_scale: f32,
+    compress_ratio: i32,
+    block_topk: i32,
+    idx_n_heads: i32,
+    idx_head_dim: i32,
+    rotary_dims: i32,
+    rope_theta: f32,
+    rms_norm_eps: f32,
+) !?Array {
+    const s = q_rope.shape()[2];
+    const head_dim = q_rope.shape()[3];
+    const hkv = k_cache.shape()[1];
+    const n_blocks = block_k.shape()[1];
+    if (s < 2 or s > 16 or head_dim != 256 or q_rope.dtype() != .bfloat16 or isCpuStream(ctx.stream)) return null;
+    const n_complete = @divTrunc(q_start_offset, compress_ratio);
+    if (n_complete <= block_topk or n_blocks < n_complete) return null;
+    const mk = getQsaMetalKernels() orelse return null;
+
+    var scores = try computeBlockScores(
+        ctx,
+        q_idx_raw,
+        q_layernorm,
+        block_k,
+        q_start_offset,
+        idx_n_heads,
+        idx_head_dim,
+        rotary_dims,
+        rope_theta,
+        rms_norm_eps,
+    ); // [S, n_blocks] f32
+    defer scores.deinit();
+
+    var valid_scores = if (n_complete < n_blocks)
+        try ops.slice(ctx, scores, &[_]i32{ 0, 0 }, &[_]i32{ s, n_complete }, &[_]i32{ 1, 1 })
+    else
+        try ops.copy(ctx, scores);
+    defer valid_scores.deinit();
+
+    // Exact per-row top-k block selection: pooling across rows drops 16K
+    // speculative acceptance by ~6 pts because each tree row attends to
+    // distinct QSA blocks.
+    var neg_scores = try ops.negative(ctx, valid_scores);
+    defer neg_scores.deinit();
+    var part = try sort_mod.argpartitionAxis(ctx, neg_scores, block_topk - 1, -1);
+    defer part.deinit();
+    var top_b = try ops.slice(ctx, part, &[_]i32{ 0, 0 }, &[_]i32{ s, block_topk }, &[_]i32{ 1, 1 });
+    defer top_b.deinit();
+
+    const s_u: usize = @intCast(s);
+    var anc_buf: [16]u32 = .{0} ** 16;
+    for (0..s_u) |r| {
+        var mask: u32 = 0;
+        var cur: i32 = @intCast(r);
+        while (cur >= 0 and cur < s) {
+            mask |= (@as(u32, 1) << @intCast(cur));
+            cur = row_parent[@intCast(cur)];
+        }
+        anc_buf[r] = mask;
+    }
+    var anc_arr = try Array.fromData(allocator, u32, anc_buf[0..s_u], &[_]i32{s});
+    defer anc_arr.deinit();
+
+    const prefix_tail = q_start_offset - n_complete * compress_ratio;
+    const sel_len_i: i32 = block_topk * compress_ratio + prefix_tail + s;
+    var g_params = try Array.fromData(allocator, i32, &[_]i32{ kv_len, hkv, block_topk, compress_ratio, q_start_offset, s }, &[_]i32{6});
+    defer g_params.deinit();
+
+    var k_sel: Array = undefined;
+    var v_sel: Array = undefined;
+    var v_mask: Array = undefined;
+    {
+        const cfg = c.c.mlx_fast_metal_kernel_config_new();
+        defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+        try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 64, sel_len_i, s * hkv));
+        try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 64, 1, 1));
+        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ s, hkv, sel_len_i, 256 }, 4, c.c.MLX_BFLOAT16));
+        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ s, hkv, sel_len_i, 256 }, 4, c.c.MLX_BFLOAT16));
+        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ s, 1, 1, sel_len_i }, 4, c.c.MLX_BOOL));
+        const in_v = c.c.mlx_vector_array_new();
+        defer _ = c.c.mlx_vector_array_free(in_v);
+        for ([_]Array{ k_cache, v_cache, top_b, anc_arr, g_params }) |inp|
+            try c.check(c.c.mlx_vector_array_append_value(in_v, inp.inner));
+        var out_v = c.c.mlx_vector_array_new();
+        defer _ = c.c.mlx_vector_array_free(out_v);
+        try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.gather_kv_tree, in_v, cfg, ctx.stream.inner));
+        var hk = c.c.mlx_array_new();
+        try c.check(c.c.mlx_vector_array_get(&hk, out_v, 0));
+        errdefer _ = c.c.mlx_array_free(hk);
+        var hv = c.c.mlx_array_new();
+        try c.check(c.c.mlx_vector_array_get(&hv, out_v, 1));
+        errdefer _ = c.c.mlx_array_free(hv);
+        var hm = c.c.mlx_array_new();
+        try c.check(c.c.mlx_vector_array_get(&hm, out_v, 2));
+        k_sel = Array.fromHandle(hk);
+        v_sel = Array.fromHandle(hv);
+        v_mask = Array.fromHandle(hm);
+    }
+    defer k_sel.deinit();
+    defer v_sel.deinit();
+    defer v_mask.deinit();
+
+    var q_t = try ops.transposeAxes(ctx, q_rope, &[_]i32{ 2, 1, 0, 3 });
+    defer q_t.deinit();
+    var attn_b = try fast_mod.scaledDotProductAttention(ctx, q_t, k_sel, v_sel, attn_scale, "", v_mask, null);
+    defer attn_b.deinit();
+    return try ops.transposeAxes(ctx, attn_b, &[_]i32{ 2, 1, 0, 3 });
+}
+
 pub fn sparseAttention(
     allocator: std.mem.Allocator,
     ctx: EagerContext,

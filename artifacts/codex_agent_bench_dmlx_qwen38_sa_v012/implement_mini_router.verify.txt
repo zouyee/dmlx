@@ -1,0 +1,9 @@
+
+test_405_vs_404 (test_router.TestMiniRouter.test_405_vs_404) ... ok
+test_param_and_wildcard (test_router.TestMiniRouter.test_param_and_wildcard) ... ok
+test_root_and_static_precedence (test_router.TestMiniRouter.test_root_and_static_precedence) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.000s
+
+OK

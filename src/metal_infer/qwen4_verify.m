@@ -880,24 +880,26 @@ int qwen4_native_verify_tree(
             }
         }
 
-        uint32_t nb = (uint32_t)e->n_lm_blocks;
-        [enc setComputePipelineState:e->p_lm_s1];
-        [enc setBuffer:e->b_mixed offset:0 atIndex:0];
-        [enc setBuffer:e->lm_head.w.buf offset:e->lm_head.w.offset atIndex:1];
-        [enc setBuffer:e->lm_head.scales.buf offset:e->lm_head.scales.offset atIndex:2];
-        [enc setBuffer:e->lm_head.biases.buf offset:e->lm_head.biases.offset atIndex:3];
-        [enc setBuffer:e->b_lm_val offset:0 atIndex:4];
-        [enc setBuffer:e->b_lm_idx offset:0 atIndex:5];
-        [enc setBytes:&S length:sizeof(uint32_t) atIndex:6];
-        [enc setBytes:&nb length:sizeof(uint32_t) atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(1, nb, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (!inp->skip_argmax) {
+            uint32_t nb = (uint32_t)e->n_lm_blocks;
+            [enc setComputePipelineState:e->p_lm_s1];
+            [enc setBuffer:e->b_mixed offset:0 atIndex:0];
+            [enc setBuffer:e->lm_head.w.buf offset:e->lm_head.w.offset atIndex:1];
+            [enc setBuffer:e->lm_head.scales.buf offset:e->lm_head.scales.offset atIndex:2];
+            [enc setBuffer:e->lm_head.biases.buf offset:e->lm_head.biases.offset atIndex:3];
+            [enc setBuffer:e->b_lm_val offset:0 atIndex:4];
+            [enc setBuffer:e->b_lm_idx offset:0 atIndex:5];
+            [enc setBytes:&S length:sizeof(uint32_t) atIndex:6];
+            [enc setBytes:&nb length:sizeof(uint32_t) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(1, nb, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        [enc setComputePipelineState:e->p_lm_s2];
-        [enc setBuffer:e->b_lm_val offset:0 atIndex:0];
-        [enc setBuffer:e->b_lm_idx offset:0 atIndex:1];
-        [enc setBuffer:e->b_argmax_ids offset:0 atIndex:2];
-        [enc setBytes:&nb length:sizeof(uint32_t) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(1, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setComputePipelineState:e->p_lm_s2];
+            [enc setBuffer:e->b_lm_val offset:0 atIndex:0];
+            [enc setBuffer:e->b_lm_idx offset:0 atIndex:1];
+            [enc setBuffer:e->b_argmax_ids offset:0 atIndex:2];
+            [enc setBytes:&nb length:sizeof(uint32_t) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(1, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
 
         [enc endEncoding];
         [cb commit];
@@ -921,8 +923,11 @@ int qwen4_native_verify_tree(
                     cb.error ? [[cb.error localizedDescription] UTF8String] : "none");
         }
         out->tap_bf16 = [e->b_tap_out contents];
+        out->final_normed_bf16 = [e->b_mixed contents];
         for (int i = 0; i < e->num_full; ++i) out->full_raw_k[i] = [e->full_raw_k[i] contents];
-        memcpy(out->argmax_ids, [e->b_argmax_ids contents], (size_t)S * sizeof(int32_t));
+        if (!inp->skip_argmax) {
+            memcpy(out->argmax_ids, [e->b_argmax_ids contents], (size_t)S * sizeof(int32_t));
+        }
         return 0;
     }
 }

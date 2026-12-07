@@ -1,0 +1,12 @@
+╭──────────────────────────────────────────────────────────────────╮
+│  dmlx × pi Coding Agent Benchmark                                │
+├──────────────────────────────────────────────────────────────────┤
+│  Backend  : dmlx-v0.0.12-qwen38-sa-dflash2                       │
+│  Model    : Qwen3.8-27B-super-adapter-MLX-4bit                   │
+│  Hardware : Apple M4 Pro · 48 GB                                 │
+├──────────────────────────────────────────────────────────────────┤
+│  Pass Rate     : 0/4 (0.0%)                             │
+│  Total Time    : 73.50s  (avg 18.38s/task)              │
+│  Agent Activity: 17 turns · 2 tool calls                │
+│  Peak RSS      : 19.05 GB   |   API Cost: $0.00 (100% local) │
+╰──────────────────────────────────────────────────────────────────╯

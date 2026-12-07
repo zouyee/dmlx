@@ -2648,6 +2648,13 @@ fn markPipeBroken(key: PipeKernelKey) void {
 /// in/out contract as deltaRulePrefillFused. Eligible when the head dims fit
 /// the kernel's fixed layout: Dk == Dv == 128, Dv % 16 == 0, Hv % Hk == 0,
 /// all inputs f32. Null → caller falls back.
+/// Pre-compile hot prefill Metal kernels at server startup so the first
+/// live prefill/suffix turn does not pay Metal JIT latency in TTFT.
+pub fn warmupPrefillKernels(allocator: std.mem.Allocator) void {
+    _ = getPipeKernel(allocator, .{ .hk = 16, .hv = 48, .bf16 = true });
+    _ = getOutGateKernel(allocator, 128, true);
+}
+
 pub fn deltaRulePrefillPipelined(
     ctx: EagerContext,
     ssm_state: Array, // [HV, D, D] f32
@@ -3127,11 +3134,16 @@ pub const Qwen38GdnCache = struct {
     }
 
     /// Independent copy of the recurrent state for prefix-snapshot restore.
-    pub fn deepClone(self: *const Qwen38GdnCache, ctx: EagerContext) !Qwen38GdnCache {
-        var out = Qwen38GdnCache{
+    /// Lazy deep-copy without per-layer GPU sync; caller batches `mlx_eval`.
+    pub fn deepCloneLazy(self: *const Qwen38GdnCache, ctx: EagerContext) !Qwen38GdnCache {
+        return .{
             .conv_state = try ownedCopy(ctx, self.conv_state),
             .ssm_state = try ownedCopy(ctx, self.ssm_state),
         };
+    }
+
+    pub fn deepClone(self: *const Qwen38GdnCache, ctx: EagerContext) !Qwen38GdnCache {
+        var out = try self.deepCloneLazy(ctx);
         errdefer out.deinit();
         try out.conv_state.eval();
         try out.ssm_state.eval();

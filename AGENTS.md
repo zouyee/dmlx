@@ -29,6 +29,8 @@ DeepSeek V4 native path and its memory constraints.
   when reporting numbers; see [README.md](README.md#benchmarks) for the
   measurement protocol.
 - Source layout and per-file responsibilities: [README.md](README.md#repository-map).
+- New model adaptation blueprint (read first when bringing up a new model/drafter): [docs/MODEL_ADAPTATION_GUIDE.md](docs/MODEL_ADAPTATION_GUIDE.md).
+- Coding agent E2E latency & model-adaptation playbook (read first when optimizing agents or adapting new models/drafters): [docs/AGENT_E2E_OPTIMIZATION.md](docs/AGENT_E2E_OPTIMIZATION.md).
 - Qwen3.8 MTP engineering history and remaining limits: [HANDOFF.md](HANDOFF.md).
 - Design philosophy & Zig coding conventions (mandatory for all code changes):
   - [.agents/rules/design-philosophy.md](.agents/rules/design-philosophy.md) — deep modules, define errors out of existence, pull complexity downward, information hiding, comments explain WHY not WHAT.

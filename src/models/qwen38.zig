@@ -2337,12 +2337,13 @@ pub const Qwen38ServingModel = struct {
         ids: []const u32,
         capture: HiddenCapture,
         last_logits_only: bool,
+        continuation: bool,
         tap: ?*HiddenTap,
     ) anyerror!ForwardCoreOut {
         const ctx = self.ctx;
         const cfg = self.cfg;
         const hidden: i32 = @intCast(cfg.hidden_size);
-        try self.reset();
+        if (!continuation) try self.reset();
         self.native_caches_synced = false;
         if (self.embed_table_bf16 == null) {
             self.embed_table_bf16 = try buildResidentEmbedTable(ctx, self.ws, hidden);
@@ -2421,7 +2422,7 @@ pub const Qwen38ServingModel = struct {
         tail_logits = null;
         try self.asyncEvalCacheStates();
         try logits.eval();
-        if (prefixSnapMax() > 0) {
+        if (!continuation and prefixSnapMax() > 0) {
             self.storeSnapshot(ids, logits, if (capture == .all) hidden_all else null) catch |err|
                 std.log.warn("[qwen38] prefix snapshot store failed: {}", .{err});
         }
@@ -2801,6 +2802,15 @@ pub const Qwen38ServingModel = struct {
         // Fresh request: the rope delta from any previous vision prefill
         // dies with the caches.
         self.setRopeDelta(0);
+    }
+
+    pub fn allocEmptyCaches(self: *Qwen38ServingModel) ![]Qwen38LayerCache {
+        return initCaches(self.allocator, self.cfg);
+    }
+
+    pub fn freeCaches(self: *Qwen38ServingModel, caches: []Qwen38LayerCache) void {
+        for (caches) |*lc| lc.deinit();
+        self.allocator.free(caches);
     }
 
     var cached_sync_every: ?usize = null;
@@ -3437,6 +3447,26 @@ pub const Qwen38ServingModel = struct {
         return v;
     }
 
+    /// Materialize all cloned layer caches in one batched GPU submission
+    /// (replaces 128 sequential per-layer `.eval()` syncs).
+    fn evalCacheSlice(caches: []const Qwen38LayerCache) !void {
+        const vec = c.c.mlx_vector_array_new();
+        defer _ = c.c.mlx_vector_array_free(vec);
+        for (caches) |*lc| {
+            switch (lc.*) {
+                .gdn => |*gc| {
+                    _ = c.c.mlx_vector_array_append_value(vec, gc.conv_state.inner);
+                    _ = c.c.mlx_vector_array_append_value(vec, gc.ssm_state.inner);
+                },
+                .attn => |*ac| {
+                    if (ac.keys) |k| _ = c.c.mlx_vector_array_append_value(vec, k.inner);
+                    if (ac.values) |v| _ = c.c.mlx_vector_array_append_value(vec, v.inner);
+                },
+            }
+        }
+        try c.check(c.c.mlx_eval(vec));
+    }
+
     /// Deep-copy every layer cache (post-prefill state).
     fn snapshotState(self: *Qwen38ServingModel) ![]Qwen38LayerCache {
         const out = try self.allocator.alloc(Qwen38LayerCache, self.caches.len);
@@ -3447,11 +3477,12 @@ pub const Qwen38ServingModel = struct {
         }
         for (self.caches, 0..) |*lc, i| {
             out[i] = switch (lc.*) {
-                .gdn => |*gc| .{ .gdn = try gc.deepClone(self.ctx) },
-                .attn => |*ac| .{ .attn = try ac.deepClone(self.ctx) },
+                .gdn => |*gc| .{ .gdn = try gc.deepCloneLazy(self.ctx) },
+                .attn => |*ac| .{ .attn = try ac.deepCloneLazy(self.ctx) },
             };
             made += 1;
         }
+        try evalCacheSlice(out);
         return out;
     }
 
@@ -3467,11 +3498,12 @@ pub const Qwen38ServingModel = struct {
         }
         for (snap.caches, 0..) |*lc, i| {
             fresh[i] = switch (lc.*) {
-                .gdn => |*gc| .{ .gdn = try gc.deepClone(self.ctx) },
-                .attn => |*ac| .{ .attn = try ac.deepClone(self.ctx) },
+                .gdn => |*gc| .{ .gdn = try gc.deepCloneLazy(self.ctx) },
+                .attn => |*ac| .{ .attn = try ac.deepCloneLazy(self.ctx) },
             };
             made += 1;
         }
+        try evalCacheSlice(fresh);
         for (self.caches) |*lc| lc.deinit();
         self.allocator.free(self.caches);
         self.caches = fresh;
@@ -3575,6 +3607,19 @@ pub const Qwen38ServingModel = struct {
         });
         self.enforceSnapshotRamBudget();
         self.persistLatestSnapshot();
+    }
+
+    /// Pre-warm persisted disk snapshot index, resident bf16 embed table, and
+    /// hot GDN prefill Metal kernels at server startup to avoid Request 1/2 JIT stalls.
+    pub fn warmup(self: *Qwen38ServingModel) void {
+        self.maybeLoadPersistedSnapshot();
+        if (self.embed_table_bf16 == null) {
+            self.embed_table_bf16 = buildResidentEmbedTable(self.ctx, self.ws, @intCast(self.cfg.hidden_size)) catch |err| blk: {
+                std.log.debug("qwen38 warmup embed table skipped: {}", .{err});
+                break :blk null;
+            };
+        }
+        qwen38_gdn.warmupPrefillKernels(self.allocator);
     }
 
     pub fn deinitPrefixSnapshots(self: *Qwen38ServingModel) void {
@@ -4077,6 +4122,9 @@ pub const Qwen38ServingModel = struct {
         var hidden_all: ?Array = prefix_hidden;
         errdefer if (hidden_all) |*ha| ha.deinit();
         var logits: ?Array = null;
+        var last_aligned_end: usize = 0;
+        const start_pos = pos;
+        const short_warm_suffix = restored and (ids.len - start_pos) < 256;
         while (pos < ids.len) {
             var end = @min(pos + chunk, ids.len);
             // Align chunk ends to the last <|im_end|> within the trailing
@@ -4087,8 +4135,10 @@ pub const Qwen38ServingModel = struct {
             // last completed turn's <|im_end|>, not the full prompt.
             // Special tokens never merge, keeping these snapshots exact
             // prefixes of every future multi-turn extension.
+            // On a warm short-suffix hit (<256 tok), run in one pass without
+            // splitting or re-snapshotting 330 MB of KV/GDN state.
             var aligned = false;
-            {
+            if (!short_warm_suffix) {
                 var b = end;
                 const lo = if (end > 512) end - 512 else pos + 1;
                 while (b > lo) : (b -= 1) {
@@ -4113,6 +4163,7 @@ pub const Qwen38ServingModel = struct {
                     std.log.info("[qwen38] turn-boundary chunk end at {d}/{d}", .{ end, ids.len });
                 self.storeSnapshot(ids[0..end], res.logits, if (capture == .all) res.hidden else null) catch |err|
                     std.log.warn("[qwen38] turn-boundary snapshot store failed: {}", .{err});
+                last_aligned_end = end;
             }
             // Only the last chunk's logits are wanted (they are the
             // last-position row either way).
@@ -4127,6 +4178,9 @@ pub const Qwen38ServingModel = struct {
                 } else {
                     hidden_all = res.hidden.?;
                 }
+            } else if (capture == .last) {
+                if (hidden_all) |*ha| ha.deinit();
+                hidden_all = res.hidden;
             }
             pos = end;
         }
@@ -4134,14 +4188,24 @@ pub const Qwen38ServingModel = struct {
         // (!continuation gate) — without this the full-prompt snapshot never
         // exists and a repeat of a chunked long prompt reuses just one chunk
         // (measured: 8.5k prompt re-prefilled 6.5k tokens every repeat).
-        if (ids.len > 1 and prefixSnapMax() > 0) {
+        // Skip redundant full-prompt snapshot when a turn-boundary <|im_end|>
+        // snapshot was just persisted within the trailing generation header (<=16 tok),
+        // or on a warm short-suffix hit (<256 tok).
+        const near_aligned = last_aligned_end > 0 and ids.len - last_aligned_end <= 16;
+        if (ids.len > 1 and prefixSnapMax() > 0 and !near_aligned and !short_warm_suffix) {
             self.storeSnapshot(ids, logits.?, if (capture == .all) hidden_all else null) catch |err|
                 std.log.warn("[qwen38] prefix snapshot store failed: {}", .{err});
         }
         return .{ .logits = logits.?, .hidden = hidden_all };
     }
 
-    fn forwardTokensCoreCont(
+    /// Drain any in-flight async native commit_tree on the engine's Metal queue
+    /// before MLX reads the mutated KV/GDN buffers directly (live-state continuation).
+    pub fn syncNativeVerify(self: *Qwen38ServingModel) void {
+        if (self.native_verify) |nv| qwen38_native.qwen38_native_sync(nv.eng);
+    }
+
+    pub fn forwardTokensCoreCont(
         self: *Qwen38ServingModel,
         ids: []const u32,
         capture: HiddenCapture,
@@ -4159,11 +4223,11 @@ pub const Qwen38ServingModel = struct {
         // The vision entry point runs its own allow-list; the plain entry
         // points keep rejecting every vision-range token.
         if (vision == null) try rejectVisionTokens(ids);
-        if (ids.len >= 2 * ane_split_mod.min_rows and !continuation and vision == null and (capture == .all or capture == .last) and
+        if (ids.len >= 2 * ane_split_mod.min_rows and vision == null and (capture == .all or capture == .last) and
             last_logits_only and self.ane_split != null and
-            (self.suppress_snapshot_restore or self.peekPrefixSnapshotLen(ids) == 0))
+            (continuation or self.suppress_snapshot_restore or self.peekPrefixSnapshotLen(ids) == 0))
         {
-            if (self.forwardAneSplitPrefill(ids, capture, last_logits_only, tap)) |out| return out else |err| {
+            if (self.forwardAneSplitPrefill(ids, capture, last_logits_only, continuation, tap)) |out| return out else |err| {
                 std.log.warn("qwen38: ANE split prefill failed ({}); GPU from now on", .{err});
                 self.deinitAneSplit();
                 if (tap) |t| t.deinit();
@@ -5162,11 +5226,15 @@ pub fn forwardVerifyTree(self: *Qwen38ServingModel, tree: qwen38_dflash2.DraftTr
 /// recurrence over its rows IS the per-node replay. Falls back to the
 /// per-row eager replay when the batched pass errors.
 fn ensureNativeCachesReady(self: *Qwen38ServingModel, L: i32) !void {
+    return ensureNativeCachesReadyFor(self, self.caches, &self.native_caches_synced, L);
+}
+
+fn ensureNativeCachesReadyFor(self: *Qwen38ServingModel, caches: []Qwen38LayerCache, synced: *bool, L: i32) !void {
     const ctx = self.ctx;
-    if (!self.native_caches_synced) {
+    if (!synced.*) {
         var to_eval: [128]Array = undefined;
         var n_eval: usize = 0;
-        for (self.caches) |*lc| {
+        for (caches) |*lc| {
             switch (lc.*) {
                 .gdn => |*gc| {
                     to_eval[n_eval] = gc.conv_state;
@@ -5190,12 +5258,9 @@ fn ensureNativeCachesReady(self: *Qwen38ServingModel, L: i32) !void {
             try eval_mod.asyncEval(self.allocator, to_eval[0..n_eval]);
             for (to_eval[0..n_eval]) |a| try a.eval();
         }
-        // Release temporary MLX prefill activation buffers back to IOGPU so
-        // MLX + native Metal NoCopy buffers stay under recommendedMaxWorkingSetSize!
         _ = c.c.mlx_clear_cache();
     }
-    // Ensure all 16 Attn KV slabs have capacity >= old_len + L
-    for (self.caches) |*lc| {
+    for (caches) |*lc| {
         switch (lc.*) {
             .attn => |*ac| {
                 const need = ac.len_ + L;
@@ -5233,7 +5298,249 @@ fn ensureNativeCachesReady(self: *Qwen38ServingModel, L: i32) !void {
             .gdn => {},
         }
     }
-    self.native_caches_synced = true;
+    synced.* = true;
+}
+
+pub const Qwen38PairTreeVerifyOut = struct {
+    s_a: usize,
+    s_b: usize,
+    attn_layers: [16]usize,
+    attn_count: usize,
+    attn_old_lens_a: [16]i32,
+    attn_old_lens_b: [16]i32,
+    native_argmax: [8]i32,
+    native_logits_ptr: ?*anyopaque,
+    native_vocab: i32,
+    native_tap_ptr: ?*anyopaque,
+    logits_cache: ?Array = null,
+
+    pub fn ensureLogits(self: *Qwen38PairTreeVerifyOut) Array {
+        if (self.logits_cache) |lg| return lg;
+        const l_tot: i32 = @intCast(self.s_a + self.s_b);
+        const lg = Array.fromHandle(c.c.mlx_array_new_data(
+            self.native_logits_ptr.?,
+            &[_]i32{ 1, l_tot, self.native_vocab },
+            3,
+            c.c.MLX_BFLOAT16,
+        ));
+        self.logits_cache = lg;
+        return lg;
+    }
+
+    pub fn deinit(self: *Qwen38PairTreeVerifyOut) void {
+        if (self.logits_cache) |*lg| lg.deinit();
+    }
+};
+
+fn collectNativeViews(
+    self: *const Qwen38ServingModel,
+    caches: []Qwen38LayerCache,
+    gdn_out: *[48]qwen38_native.Qwen38GdnStateView,
+    attn_out: *[16]qwen38_native.Qwen38AttnStateView,
+    attn_layers_out: *[16]usize,
+    attn_old_out: *[16]i32,
+) !usize {
+    var g_i: usize = 0;
+    var a_i: usize = 0;
+    for (self.layers, 0..) |*lp, layer| {
+        switch (lp.module) {
+            .gdn => {
+                const gc = &caches[layer].gdn;
+                const cv = try qwen38_native.tensorViewMut(gc.conv_state);
+                const sv = try qwen38_native.tensorViewMut(gc.ssm_state);
+                gdn_out[g_i] = .{
+                    .conv_state_ptr = cv.ptr,
+                    .conv_nbytes = cv.nbytes,
+                    .ssm_state_ptr = sv.ptr,
+                    .ssm_nbytes = sv.nbytes,
+                };
+                g_i += 1;
+            },
+            .attn => {
+                const ac = &caches[layer].attn;
+                const kv = try qwen38_native.tensorViewMut(ac.keys.?);
+                const vv = try qwen38_native.tensorViewMut(ac.values.?);
+                attn_out[a_i] = .{
+                    .k_slab_ptr = kv.ptr,
+                    .v_slab_ptr = vv.ptr,
+                    .slab_nbytes = kv.nbytes,
+                    .old_kv_len = ac.len_,
+                    .kv_cap = ac.keys.?.shape()[2],
+                };
+                attn_layers_out[a_i] = layer;
+                attn_old_out[a_i] = ac.len_;
+                a_i += 1;
+            },
+        }
+    }
+    return a_i;
+}
+
+pub fn forwardVerifyTreePair(
+    self: *Qwen38ServingModel,
+    caches_b: []Qwen38LayerCache,
+    synced_b: *bool,
+    toks_a: []const u32,
+    pars_a: []const i32,
+    poss_a: []const i32,
+    anchor_a: u32,
+    anchor_pos_a: i32,
+    toks_b: []const u32,
+    pars_b: []const i32,
+    poss_b: []const i32,
+    anchor_b: u32,
+    anchor_pos_b: i32,
+) !Qwen38PairTreeVerifyOut {
+    const nv = if (self.native_verify) |*n| n else return error.NativeVerifyUnavailable;
+    const s_a = toks_a.len + 1;
+    const s_b = toks_b.len + 1;
+    if (s_a < 1 or s_b < 1 or s_a + s_b > 8) return error.InvalidTreeShape;
+    if (pars_a.len != toks_a.len or poss_a.len != toks_a.len) return error.TreeShapeMismatch;
+    if (pars_b.len != toks_b.len or poss_b.len != toks_b.len) return error.TreeShapeMismatch;
+
+    var ids_a: [8]u32 = undefined;
+    var pf_a: [8]i32 = undefined;
+    var pos_a: [8]i32 = undefined;
+    ids_a[0] = anchor_a;
+    pf_a[0] = -1;
+    pos_a[0] = anchor_pos_a;
+    for (0..toks_a.len) |i| {
+        ids_a[i + 1] = toks_a[i];
+        pf_a[i + 1] = if (pars_a[i] < 0) 0 else pars_a[i] + 1;
+        pos_a[i + 1] = poss_a[i];
+    }
+    var ids_b: [8]u32 = undefined;
+    var pf_b: [8]i32 = undefined;
+    var pos_b: [8]i32 = undefined;
+    ids_b[0] = anchor_b;
+    pf_b[0] = -1;
+    pos_b[0] = anchor_pos_b;
+    for (0..toks_b.len) |i| {
+        ids_b[i + 1] = toks_b[i];
+        pf_b[i + 1] = if (pars_b[i] < 0) 0 else pars_b[i] + 1;
+        pos_b[i + 1] = poss_b[i];
+    }
+
+    try ensureNativeCachesReadyFor(self, self.caches, &self.native_caches_synced, @intCast(s_a));
+    try ensureNativeCachesReadyFor(self, caches_b, synced_b, @intCast(s_b));
+
+    var gdn_a: [48]qwen38_native.Qwen38GdnStateView = undefined;
+    var attn_a: [16]qwen38_native.Qwen38AttnStateView = undefined;
+    var attn_layers: [16]usize = undefined;
+    var attn_old_a: [16]i32 = undefined;
+    const a_cnt = try collectNativeViews(self, self.caches, &gdn_a, &attn_a, &attn_layers, &attn_old_a);
+
+    var gdn_b: [48]qwen38_native.Qwen38GdnStateView = undefined;
+    var attn_b: [16]qwen38_native.Qwen38AttnStateView = undefined;
+    var attn_layers_b: [16]usize = undefined;
+    var attn_old_b: [16]i32 = undefined;
+    _ = try collectNativeViews(self, caches_b, &gdn_b, &attn_b, &attn_layers_b, &attn_old_b);
+
+    const nin_a = qwen38_native.Qwen38VerifyInputs{
+        .token_ids = &ids_a,
+        .parents = &pf_a,
+        .positions = &pos_a,
+        .L = @intCast(s_a),
+        .compute_argmax = 1,
+        .gdn_states = &gdn_a,
+        .attn_states = &attn_a,
+    };
+    const nin_b = qwen38_native.Qwen38VerifyInputs{
+        .token_ids = &ids_b,
+        .parents = &pf_b,
+        .positions = &pos_b,
+        .L = @intCast(s_b),
+        .compute_argmax = 1,
+        .gdn_states = &gdn_b,
+        .attn_states = &attn_b,
+    };
+    var nout: qwen38_native.Qwen38VerifyOutputs = undefined;
+    @memset(std.mem.asBytes(&nout), 0);
+    const rc = qwen38_native.qwen38_native_verify_tree_pair(nv.eng, &nin_a, &nin_b, &nout);
+    if (rc != 0) return error.NativeVerifyFailed;
+
+    for (0..a_cnt) |i| {
+        self.caches[attn_layers[i]].attn.len_ = attn_old_a[i] + @as(i32, @intCast(s_a));
+        caches_b[attn_layers[i]].attn.len_ = attn_old_b[i] + @as(i32, @intCast(s_b));
+    }
+
+    return .{
+        .s_a = s_a,
+        .s_b = s_b,
+        .attn_layers = attn_layers,
+        .attn_count = a_cnt,
+        .attn_old_lens_a = attn_old_a,
+        .attn_old_lens_b = attn_old_b,
+        .native_argmax = nout.argmax_ids,
+        .native_logits_ptr = nout.logits_bf16,
+        .native_vocab = @intCast(self.cfg.vocab_size),
+        .native_tap_ptr = nout.tap_bf16,
+    };
+}
+
+pub fn commitVerifyTreePair(
+    self: *Qwen38ServingModel,
+    caches_b: []Qwen38LayerCache,
+    v: *Qwen38PairTreeVerifyOut,
+    path_a: []const usize,
+    path_b: []const usize,
+) void {
+    const nv = if (self.native_verify) |*n| n else return;
+    var pa_i32: [8]i32 = undefined;
+    var pb_i32: [8]i32 = undefined;
+    for (path_a, 0..) |r, i| pa_i32[i] = @intCast(r);
+    for (path_b, 0..) |r, i| pb_i32[i] = @intCast(r);
+
+    var gdn_a: [48]qwen38_native.Qwen38GdnStateView = undefined;
+    var attn_a: [16]qwen38_native.Qwen38AttnStateView = undefined;
+    var gdn_b: [48]qwen38_native.Qwen38GdnStateView = undefined;
+    var attn_b: [16]qwen38_native.Qwen38AttnStateView = undefined;
+    var g_i: usize = 0;
+    for (self.layers, 0..) |*lp, layer| {
+        if (lp.module == .gdn) {
+            const gca = &self.caches[layer].gdn;
+            const cva = qwen38_native.tensorViewMut(gca.conv_state) catch return;
+            const sva = qwen38_native.tensorViewMut(gca.ssm_state) catch return;
+            gdn_a[g_i] = .{ .conv_state_ptr = cva.ptr, .conv_nbytes = cva.nbytes, .ssm_state_ptr = sva.ptr, .ssm_nbytes = sva.nbytes };
+            const gcb = &caches_b[layer].gdn;
+            const cvb = qwen38_native.tensorViewMut(gcb.conv_state) catch return;
+            const svb = qwen38_native.tensorViewMut(gcb.ssm_state) catch return;
+            gdn_b[g_i] = .{ .conv_state_ptr = cvb.ptr, .conv_nbytes = cvb.nbytes, .ssm_state_ptr = svb.ptr, .ssm_nbytes = svb.nbytes };
+            g_i += 1;
+        }
+    }
+    for (0..v.attn_count) |i| {
+        const layer = v.attn_layers[i];
+        const aca = &self.caches[layer].attn;
+        const kva = qwen38_native.tensorViewMut(aca.keys.?) catch return;
+        const vva = qwen38_native.tensorViewMut(aca.values.?) catch return;
+        attn_a[i] = .{ .k_slab_ptr = kva.ptr, .v_slab_ptr = vva.ptr, .slab_nbytes = kva.nbytes, .old_kv_len = v.attn_old_lens_a[i], .kv_cap = aca.keys.?.shape()[2] };
+
+        const acb = &caches_b[layer].attn;
+        const kvb = qwen38_native.tensorViewMut(acb.keys.?) catch return;
+        const vvb = qwen38_native.tensorViewMut(acb.values.?) catch return;
+        attn_b[i] = .{ .k_slab_ptr = kvb.ptr, .v_slab_ptr = vvb.ptr, .slab_nbytes = kvb.nbytes, .old_kv_len = v.attn_old_lens_b[i], .kv_cap = acb.keys.?.shape()[2] };
+    }
+    if (path_a.len > 0 or path_b.len > 0) {
+        const rc = qwen38_native.qwen38_native_commit_tree_pair(
+            nv.eng,
+            @intCast(v.s_a),
+            &pa_i32,
+            @intCast(path_a.len),
+            &gdn_a,
+            &attn_a,
+            &pb_i32,
+            @intCast(path_b.len),
+            &gdn_b,
+            &attn_b,
+        );
+        if (rc != 0) std.log.err("commitVerifyTreePair: native commit returned {d}", .{rc});
+    }
+    for (0..v.attn_count) |i| {
+        const layer = v.attn_layers[i];
+        self.caches[layer].attn.len_ = v.attn_old_lens_a[i] + @as(i32, @intCast(path_a.len));
+        caches_b[layer].attn.len_ = v.attn_old_lens_b[i] + @as(i32, @intCast(path_b.len));
+    }
 }
 
 pub fn commitVerifyTree(self: *Qwen38ServingModel, v: *Qwen38TreeVerifyOut, accepted_path: []const usize) void {

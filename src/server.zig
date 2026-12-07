@@ -74,6 +74,22 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
     installSignalHandlers();
     std.log.info("Signal handlers installed (SIGTERM, SIGINT)", .{});
 
+    // Eagerly initialize speculative drafter BEFORE accepting HTTP connections
+    // so `/health` only reports ready once the drafter is loaded and Request 1
+    // does not stall in the request queue waiting on drafter init / Metal JIT.
+    if (!server_state.is_native) {
+        if (server_state.speculative_mtp) |n_drafts| {
+            if (n_drafts > 0) {
+                if (server_state.vtable.mtp) |ops_mtp| {
+                    _ = ops_mtp.enable(server_state.vtable.ptr, n_drafts) catch |err| blk: {
+                        std.log.warn("Startup MTP drafter preload failed ({}); will retry on first request", .{err});
+                        break :blk false;
+                    };
+                }
+            }
+        }
+    }
+
     // Start the accept loop in an async fiber.
     _ = io.async(acceptLoop, .{ allocator, io, &server_state, server_config });
 
@@ -284,7 +300,7 @@ fn systemMemoryGuardLoop(io: std.Io, server_state: *ServerState, warn_pct: f32) 
             const swap_mb = memory_mod.getSwapUsageBytes() / (1024 * 1024);
             switch (level) {
                 .ok => std.log.info("System memory pressure relieved (free={d}MB swap={d}MB)", .{ free_mb, swap_mb }),
-                .warn => std.log.warn("System memory pressure HIGH — rejecting new requests (free={d}MB swap={d}MB)", .{ free_mb, swap_mb }),
+                .warn => std.log.warn("System memory pressure HIGH (free={d}MB swap={d}MB)", .{ free_mb, swap_mb }),
                 .critical => std.log.err("System memory pressure CRITICAL — rejecting new requests (free={d}MB swap={d}MB)", .{ free_mb, swap_mb }),
             }
             last_level = level;

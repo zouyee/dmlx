@@ -145,6 +145,26 @@ int qwen38_native_commit_tree(
     const Qwen38AttnStateView *attn_states
 );
 
+int qwen38_native_verify_tree_pair(
+    Qwen38NativeEngine *eng,
+    const Qwen38VerifyInputs *in_a,
+    const Qwen38VerifyInputs *in_b,
+    Qwen38VerifyOutputs *out
+);
+
+int qwen38_native_commit_tree_pair(
+    Qwen38NativeEngine *eng,
+    int32_t L_a,
+    const int32_t *path_a,
+    int32_t path_len_a,
+    const Qwen38GdnStateView *gdn_states_a,
+    const Qwen38AttnStateView *attn_states_a,
+    const int32_t *path_b,
+    int32_t path_len_b,
+    const Qwen38GdnStateView *gdn_states_b,
+    const Qwen38AttnStateView *attn_states_b
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -189,7 +189,7 @@ fn handleRequest(
     if (std.mem.startsWith(u8, request, "POST /v1/chat/completions")) {
         // Shed load early when the whole machine is under memory pressure —
         // better a 503 than a macOS OOM reboot (see memory.samplePressureLevel).
-        if (state.systemPressureLevel() != .ok) {
+        if (state.systemPressureLevel() == .critical) {
             status_code = 503;
             try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"System memory pressure high — server is shedding load. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_pressure\"}}");
             return;
@@ -347,7 +347,7 @@ fn handleRequest(
     } else if (std.mem.startsWith(u8, request, "POST /v1/responses")) {
         // OpenAI Responses API — minimal compatibility layer (translation
         // onto the chat-completions machinery; see responses.zig).
-        if (state.systemPressureLevel() != .ok) {
+        if (state.systemPressureLevel() == .critical) {
             status_code = 503;
             try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"System memory pressure high — server is shedding load. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_pressure\"}}");
             return;
@@ -388,7 +388,7 @@ fn handleRequest(
         // (see embeddings.zig). The forward runs behind the model adapter's
         // embed op (null → 501 embedding_not_supported), serialized against
         // chat traffic by the adapter mutex.
-        if (state.systemPressureLevel() != .ok) {
+        if (state.systemPressureLevel() == .critical) {
             status_code = 503;
             try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"System memory pressure high — server is shedding load. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_pressure\"}}");
             return;
@@ -431,7 +431,7 @@ fn handleRequest(
         }
     } else if (std.mem.startsWith(u8, request, "POST /v1/completions")) {
         // Legacy OpenAI text completions (raw prompt, no chat template).
-        if (state.systemPressureLevel() != .ok) {
+        if (state.systemPressureLevel() == .critical) {
             status_code = 503;
             try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"System memory pressure high — server is shedding load. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_pressure\"}}");
             return;
@@ -537,7 +537,7 @@ fn handleRequest(
         try writeJsonResponse(connection, io, 200, status_json);
     } else if (std.mem.startsWith(u8, request, "POST /v1/messages")) {
         // Anthropic Messages API compatibility endpoint
-        if (state.systemPressureLevel() != .ok) {
+        if (state.systemPressureLevel() == .critical) {
             status_code = 503;
             try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"System memory pressure high — server is shedding load. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_pressure\"}}");
             return;

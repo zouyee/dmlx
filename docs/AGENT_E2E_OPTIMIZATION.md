@@ -1,0 +1,85 @@
+# Coding Agent End-to-End Optimization & Model Adaptation Guide
+
+This document captures the reusable architectural patterns and engineering invariants required to achieve low-latency, high-pass-rate local coding-agent execution (`pi`, `codex`, `claude-code`, `aider`, `cline`) across **any** model adapted in `dmlx`.
+
+Read this before adapting a new model architecture, drafter, or server path for agent workloads.
+
+---
+
+## 1. Sampled Speculative Decoding Contract (`temperature > 0`)
+
+Coding agents almost always send `temperature > 0` (`sampled` decoding), not greedy (`temperature == 0`).
+
+- **Never leave a production drafter `greedy_only = true`**: `EngineLoop` will silently fall back to plain non-speculative decoding (`~2–3×` slower on every agent turn).
+- **Prefer Coupled Gumbel-Max Tree Sampling (`draftTreeSampled` + `verifyTreeSample`) over chain-only speculative sampling**:
+  - Wire `MtpOps.draftTreeSampled` and `MtpOps.verifyTreeSample` (calling `accept_gpu.sampleTargetRowsKeyedGpu` with per-position keys `anchor_pos + depth`) across every DFlash2 / DSpine adapter (Qwen4, Qwen3.8 DFlash2, Qwen3.8 DSpine, Inkling-2-Mini DFlash2).
+  - **Nucleus-gated Gumbel noise**: In `selectTreeBestFirstHost` / `selectTreeFromTableHost`, only add Gumbel noise to plausible nucleus candidates (`det >= max_det - 5.0`) with tuned `(tau = 1.8, noise_w = 0.55)` so heavy-tailed Gumbel draws never promote low-probability tail tokens (which target `top_p=0.95`/`top_k=20` always reject) into precious tree slots. Empirically lifts Qwen4 sampled decode `+70.6%` (`77.8 -> 132.7 tok/s` at `T=0.6`; `123.3 tok/s` at `T=1.0`, bandwidth-equivalent to `~370 tok/s` on M3 Ultra).
+  - **Shared tree `CopyIndex`**: In `src/engine/engine_loop.zig`, `copy_min=6, min_avail=3` with a 2-round miss cooldown captures lossless prompt/code repetition on all models with zero drafter cost.
+- **Avoid dense `[vocab]` CPU logit materialization in `draft` (chain fallback)**:
+  - If the drafter natively produces top-K candidates (e.g., DFlash2 top-16/32/64), implement `MtpOps.draftSparseBlock` using `sampling.sampleSparseCandidates(...)` to emit `(tokens, SparseDraftSupport)` directly without allocating/memsetting `[vocab]` arrays per step.
+  - When `draft_cand_k < req.sampler.top_k` (e.g., DFlash2 `selector_top_k=16/32` vs default `top_k=50`), pad the tail of `SparseDraftSupport` with unused valid token IDs and `logq = -inf` so the distribution is mathematically exact and `accept_gpu.computeRoundWithDraftSupport` stays on the zero-copy sparse GPU path.
+- **Avoid redundant `lm_head` work & silent `tree_mode` bailouts during `verify` + `accept`**:
+  - Implement `MtpOps.verifyLogitsNative` returning the target head's native `bfloat16` logits (`accept_gpu` accepts `bfloat16` directly — converting `[L, 248K]` to `float32` doubles memory bandwidth).
+  - When a native Metal verify kernel computes fused `lm_head` argmax (`p_lm_s1/s2`) for greedy mode, pass a sticky `skip_argmax` flag on sampled verify rounds (reset in `mtpPrefill`, NOT in `mtpVerifyTree` defer — otherwise a `CopyIndex` round resets it and triggers `NativeVerifyArgmaxOnly`, kicking the request out of `tree_mode`!). If a greedy-only native verify engine has private `b_mixed`, return `null` early on sampled verify instead of wasting `~150ms` on `call=1`.
+  - Wrap lazy MLX `lm_head.apply(...)` in `verify_qmm.arm()` / `defer verify_qmm.disarm()` for quantized 4-bit batch verify.
+- **Zero-Copy KV Slabs & Sparse Tree Attention at Long Context (16K–256K)**:
+  - **Never retain FullAttn `k_cache`/`v_cache` in `verify`'s `pre_snap`** (`snapshotVerifyPreState` in `src/models/qwen4.zig`): holding a second reference bumps `refcount` to 2 and forces MLX `sliceUpdate` to copy all FullAttn KV slabs (`1.34 GB/round` at 23K context!) on every speculative round. Keeping `refcount == 1` makes `sliceUpdate` mutate in-place.
+  - **Exact per-row Sparse Tree Attention (`sparseTreeAttention` in `src/models/qwen4_qsa.zig`)**: For sparse-attention models (`kv_len > idx_budget`), run GPU per-row `top_b` + `qsa_gather_kv_tree` instead of dense O(`kv_len`) SDPA and skip allocating the dense `[1, 1, S, kv_len]` mask. Do **not** max-pool `top_b` across tree rows (pooling drops 16K acceptance by ~6 pts because each tree row attends to distinct blocks). Together with zero-copy `pre_snap`, this lifted Qwen4 23.4K decode by **+92.8%** (`33.1 -> 63.9 tok/s`).
+
+- **MoE Verify-Scaling Guard & Fused Post-GEMM Kernels (e.g., Inkling-2-Mini)**: Speculative tree verify only wins when `verify(M=8) / E[t] < decode(M=1)`. On sparse looped MoE models with large experts (Inkling-2-Mini-4bit: 48 logical visits × 128 experts, top-8, 16.4 GB weights), `M=8` activates ~64 unique experts/visit (~80ms/round vs 16.4ms/tok at `M=1`). Gate sampled tree behind `DMLX_INKLING_SAMPLED_TREE=1`, and fuse interleaved softcapped SwiGLU + weighted MoE combine into 2 single-pass Metal kernels (`inkling_swiglu_interleaved` + `inkling_moe_combine`, eliminating ~860 MLX ops/token across 48 visits; lifted 2-req batched decode `69.65 -> 72.63 tok/s`).
+
+### 1.5. 2-Request Concurrent Speculative Pair-Batching (`MtpPairOps`)
+
+When 2 concurrent requests arrive (simultaneously via `awaitBurst` or staggered mid-decode via `EngineLoop.pending_serial` + `tryPopPairCandidate`), serializing them leaves 50% of memory bandwidth on the table.
+
+- **Shared `MtpPairOps` contract (`src/generation.zig`, `src/engine/engine_loop.zig`)**:
+  - Pack **Slot 0 (`4` rows: 1 anchor + 3 drafts)** and **Slot 1 (`4` rows: 1 anchor + 3 drafts)** into a single **`M = 8` (`4 + 4`)** weight-shared verify pass — staying squarely on the Apple Silicon `verify_qmm.sg8` / native single-CB hardware knee (`pair_nodes=3` beats `4` and `5` by ~25% on M4 Pro).
+  - Share **100% of heavy weight reads** (embeddings, hyper-connections, GDN/FullAttn input & output projections, MoE / dense MLP, final norm, `lm_head`) while isolating per-slot KV/GDN/PLE caches and DFlash2/DSpine context rings.
+  - **Fused single-topk pair sampler (`accept_gpu.sampleTargetRowsKeyedPairGpu`)**: When both slots share `(temperature, top_p, top_k)`, run the vocab-wide `selectTargetSupport` top-k/top-p filter **once** on `[S_A + S_B, V]` (saving ~4ms/round) and apply each slot's independent `(seed, positions)` on the tiny `[S_i, K]` slice.
+  - **Critical async staging sync**: `dflash2_native_observe_decode` stages accepted tap rows in a single shared CPU-writable `buf_tap_gather` and returns asynchronously; always call `dflash2_native_sync` between Slot A and Slot B `observe` calls (and keep an MLX `ring.observe` fallback when native drafter is inactive).
+  - **Seamless tail promotion (`finishPair(promote_slot1_to_slot0)`)**: When Slot A finishes first, deliver Slot A's final response immediately, swap Slot 1's live state into Slot 0, and finish Slot B at full single-request `M=8` speed.
+- **Verified M4 Pro (273 GB/s) Results (`T=1.0, top_p=0.95, top_k=20, 512 tok`)**:
+  - **Qwen4-35B-A3B + DFlash2**: `1req_short = 123.2 tok/s` (M3 Ultra eq. `~370 tok/s` vs oMLX 0.8.6rc1 `258.7 tok/s`, **+43%**), `2req_short = 138.7 tok/s` (**+60.2%** vs baseline `86.6`, M3 Ultra eq. `~416 tok/s` vs oMLX `354.4 tok/s`, **+17%**), `1req_23.4k = 62.9–63.9 tok/s` (**+90–93%** vs baseline `33.1`).
+  - **Qwen3.8-27B + DSpine / DFlash2** (native single-CB `qwen38_native_verify_tree_pair`, zero new Metal shaders, 74.2ms/round combined for 15.5 GB dense weights): `1req_short = 47.1 tok/s`, `2req_short = 56.1 tok/s` (**+23.7%** vs serial `45.4`, M3 Ultra eq. `~168 tok/s` on a dense 27B model), `1req_8k = 37.7 tok/s`.
+  - **Inkling-2-Mini-4bit**: `1req_short = 60.6 tok/s`, `2req_short = 72.6 tok/s` (**+4.3%** from fused SwiGLU + MoE combine kernels).
+
+---
+
+## 2. Multi-Slot Prefix Caching for Agent System Prompts
+
+Coding agents prepend a large static system prompt + tool schema (`pi` ~1.5K, `claude-code` ~10K, `codex` ~13.5K tokens) to every request:
+
+- **Single-slot turn caches miss on every fresh session**: If an adapter only keeps one `prefix_snap` for the latest conversation turn, starting a new task overwrites/misses the shared system prompt and pays a full cold prefill (`12–45s`).
+- **Required 2-slot + disk-backed pattern** (unified in `Qwen4VTableAdapter` & `Qwen38VTableAdapter` in `src/model_registry.zig`):
+  1. `prefix_snap`: tracks the latest conversation turn (100% hit rate on multi-turn tool loops).
+  2. `sys_prefix_snap` (`findAgentPrefixBoundary`): on a cold prefill, locate the **second-to-last `<|im_end|>`** before the user turn (capturing both `system` + `developer` / tool-schema messages) and pin a snapshot there, persisted to hash-keyed files on disk (`~/.cache/dmlx/snaps`, `~/.cache/dmlx/qwen4_snapshots`) so cold server restarts cut TTFT by **85–96%** (`10.5s -> 0.40s` on Qwen3.8; `2.9s -> 0.42s` on Qwen4; `24.2s -> 0.20s` on Qwen4 23.4K).
+  3. **Batched snapshot clone/eval**: Replace per-layer `.eval()` loops in `snapshotState`/`restoreState` with lazy cloning + a single batched `mlx_eval(vec)` (saves ~70ms/restore on 64-layer models).
+  4. **Zero-copy live-state continuation (`live_tokens`)**: Track exact tokens materialized in live KV/GDN/DFlash2 state across `prefill` + `commitTree` so non-thinking / `reasoning_content`-preserving multi-turn clients continue directly on live GPU state without re-prefilling the model's own reply.
+  5. **Startup drafter & kernel preload BEFORE `acceptLoop`**: In `src/server.zig`, call `ops_mtp.enable()` and `accept_gpu.precompileKernels()` **before** binding/accepting HTTP connections so `/health` only reports ready once the drafter is loaded (eliminates `~760ms` of Request 1 `queue_ms` stall across all models).
+- **Long-context KV sizing**: For hybrid GDN + Full-Attention models (Qwen4: 10 Full-Attn layers = 20 KB/tok bf16; Qwen3.8: 16 Full-Attn layers = 64 KB/tok bf16), 215K context fits comfortably in 48 GB RAM (`~5 GB` bf16 / `~2.7 GB` 8-bit KV on Qwen4). When running `>180K` multi-session workloads, raise `--prefix-cache-mb` or enable quantized KV (`DMLX_QWEN4_KV_BITS=8` / `--kv-bits 4`).
+
+---
+
+## 3. Reasoning Effort & Tool-Loop Discipline
+
+- **`DMLX_CHAT_EMPTY_THINK=1` vs `DMLX_CHAT_REASONING_EFFORT=low`**:
+  - Forcing empty `<think></think>` suppresses multi-step planning and drops complex coding benchmark pass rates (e.g., Qwen4 `2/4 -> 4/4` when switched to `DMLX_CHAT_REASONING_EFFORT=low`).
+  - Default recommendation for local coding agents: `DMLX_CHAT_REASONING_EFFORT=low` (or harness `--thinking low`).
+
+---
+
+## 4. macOS Memory Guard & Page-Cache Awareness
+
+- Large `pread`/mmap weight files (e.g., Qwen4 11.5 GB PLE table) reside in macOS active file cache and inflate system memory usage past 92% even with `~4 GB` free RAM.
+- HTTP admission gates (`src/server/http.zig`) must only return `503` on `.critical` pressure (`>= 95%` or rapid swap growth), logging a warning on `.warn` (`>= 92%`) without aborting live agent turns.
+
+---
+
+## 5. New-Model Coding-Agent Readiness Checklist
+
+Before shipping a new model or drafter in `dmlx`:
+
+1. **Drafter discovery**: Document and verify `--speculative-mtp 7` auto-discovery (and explicit override env vars such as `DMLX_QWEN4_DFLASH2_DIR`, `DMLX_QWEN38_DFLASH2_DIR`, `DMLX_QWEN38_MTP_DIR`).
+2. **Verify sampled speculative engagement**: Check server logs on a `temperature > 0` request — confirm **no** `drafter is greedy-only` fallback, `draft` `< 4ms/round`, and no `slower than plain` bailouts.
+3. **Verify multi-turn + cross-session PrefixCache hits**: Confirm `[...] prefix cache HIT` on turns 2..N and `sys-prompt prefix cache HIT` on fresh task starts.
+4. **Run the reproducible E2E harness** (`benchmarks/pi_agent_bench/run_pi_bench.py`) for both `--harness pi` and `--harness codex`, and save `report.json` under `artifacts/`.

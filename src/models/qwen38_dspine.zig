@@ -1663,9 +1663,9 @@ pub fn selectTreeFromTableHost(
     // 3. Best-First Speculative Tree (matches DFlash2 selectTreeBestFirstHost)
     const sampled = temperature > 0.0;
     const inv_temp: f32 = if (sampled) 1.0 / @max(temperature, 1e-6) else 1.0;
-    const tau_0: f32 = 1.35;
-    const tau_deep: f32 = 1.65;
-    const noise_w: f32 = 0.7;
+    const tau_0: f32 = if (sampled) 1.8 else 1.35;
+    const tau_deep: f32 = if (sampled) 1.8 else 1.65;
+    const noise_w: f32 = 0.55;
 
     var noise_buf: ?[]f32 = null;
     defer if (noise_buf) |nb| allocator.free(nb);
@@ -1708,10 +1708,21 @@ pub fn selectTreeFromTableHost(
             t_soft: f32,
         ) !void {
             var scores: [64]f32 = undefined;
+            var det_scores: [64]f32 = undefined;
+            var max_det: f32 = -std.math.inf(f32);
+            for (0..k_n) |k| {
+                const det = row_logits[k] * inv_t;
+                det_scores[k] = det;
+                if (det > max_det) max_det = det;
+            }
             var mx: f32 = -std.math.inf(f32);
             for (0..k_n) |k| {
-                var raw = row_logits[k] * inv_t;
-                if (noise_s) |ns| raw += nw * ns[d * k_n + k];
+                var raw = det_scores[k];
+                // Gate coupled Gumbel noise to plausible nucleus candidates
+                // so low-prob tail tokens rejected by target top_p never steal tree slots.
+                if (noise_s) |ns| {
+                    if (raw >= max_det - 5.0) raw += nw * ns[d * k_n + k];
+                }
                 const v = raw / t_soft;
                 scores[k] = v;
                 if (v > mx) mx = v;

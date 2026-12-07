@@ -1,0 +1,103 @@
+{
+  "timestamp_utc": "2026-12-07T07:18:43.717682+00:00",
+  "harness": "pi",
+  "label": "dmlx-v0.0.12-qwen38-sa-mtp7",
+  "base_url": "http://127.0.0.1:8089/v1",
+  "model": "Qwen3.8-27B-super-adapter-MLX-4bit",
+  "thinking": "low",
+  "hardware": {
+    "chip": "Apple M4 Pro",
+    "memory": "48 GB",
+    "os": "macOS-26.6.2-arm64-arm-64bit-Mach-O"
+  },
+  "summary": {
+    "passed": 4,
+    "total": 4,
+    "pass_rate_pct": 100.0,
+    "total_wall_time_s": 300.38,
+    "avg_wall_time_s": 75.09,
+    "total_turns": 17,
+    "total_tool_calls": 22,
+    "total_prompt_tokens": 53716,
+    "total_completion_tokens": 7730,
+    "peak_rss_gb": 15.72
+  },
+  "tasks": [
+    {
+      "task_id": "bugfix_lru_cache",
+      "title": "Fix 3 bugs in TTL LRU Cache",
+      "passed": true,
+      "wall_time_s": 48.35,
+      "turns": 4,
+      "tool_calls": 5,
+      "prompt_tokens": 15097,
+      "completion_tokens": 1002,
+      "effective_tok_s": 20.72,
+      "pi_exit_code": 0,
+      "verify_exit_code": 0,
+      "error": "",
+      "tool_breakdown": {
+        "read": 2,
+        "bash": 2,
+        "edit": 1
+      }
+    },
+    {
+      "task_id": "refactor_csv_pipeline",
+      "title": "Fix CSV quoting & add monthly revenue rollup",
+      "passed": true,
+      "wall_time_s": 40.5,
+      "turns": 4,
+      "tool_calls": 6,
+      "prompt_tokens": 10944,
+      "completion_tokens": 935,
+      "effective_tok_s": 23.08,
+      "pi_exit_code": 0,
+      "verify_exit_code": 0,
+      "error": "",
+      "tool_breakdown": {
+        "read": 3,
+        "write": 2,
+        "bash": 1
+      }
+    },
+    {
+      "task_id": "debug_circuit_breaker",
+      "title": "Fix retry policy & circuit breaker state machine",
+      "passed": true,
+      "wall_time_s": 59.34,
+      "turns": 4,
+      "tool_calls": 5,
+      "prompt_tokens": 12696,
+      "completion_tokens": 1521,
+      "effective_tok_s": 25.63,
+      "pi_exit_code": 0,
+      "verify_exit_code": 0,
+      "error": "",
+      "tool_breakdown": {
+        "bash": 2,
+        "read": 2,
+        "edit": 1
+      }
+    },
+    {
+      "task_id": "implement_mini_router",
+      "title": "Implement HTTP router with params & 405 detection",
+      "passed": true,
+      "wall_time_s": 152.19,
+      "turns": 5,
+      "tool_calls": 6,
+      "prompt_tokens": 14979,
+      "completion_tokens": 4272,
+      "effective_tok_s": 28.07,
+      "pi_exit_code": 0,
+      "verify_exit_code": 0,
+      "error": "",
+      "tool_breakdown": {
+        "read": 3,
+        "bash": 2,
+        "write": 1
+      }
+    }
+  ]
+}

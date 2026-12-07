@@ -126,6 +126,24 @@ pub extern "c" fn qwen38_native_commit_tree(
     gdn_states: [*]const Qwen38GdnStateView,
     attn_states: [*]const Qwen38AttnStateView,
 ) c_int;
+pub extern "c" fn qwen38_native_verify_tree_pair(
+    eng: *Qwen38NativeEngine,
+    in_a: *const Qwen38VerifyInputs,
+    in_b: *const Qwen38VerifyInputs,
+    out: *Qwen38VerifyOutputs,
+) c_int;
+pub extern "c" fn qwen38_native_commit_tree_pair(
+    eng: *Qwen38NativeEngine,
+    L_a: i32,
+    path_a: [*]const i32,
+    path_len_a: i32,
+    gdn_states_a: [*]const Qwen38GdnStateView,
+    attn_states_a: [*]const Qwen38AttnStateView,
+    path_b: [*]const i32,
+    path_len_b: i32,
+    gdn_states_b: [*]const Qwen38GdnStateView,
+    attn_states_b: [*]const Qwen38AttnStateView,
+) c_int;
 
 pub fn tensorView(arr: Array) !Qwen38TensorView {
     const ptr = c.c.mlx_array_data_uint8(arr.inner) orelse return error.ArrayNotEvaluated;

@@ -1721,9 +1721,9 @@ pub fn selectTreeBestFirstHost(
 ) !DraftTree {
     const sampled = temperature > 0.0;
     const inv_temp: f32 = if (sampled) 1.0 / @max(temperature, 1e-6) else 1.0;
-    const tau: f32 = 1.5;
+    const tau: f32 = if (sampled) 1.8 else 1.5;
     const edge_w: f32 = tree_edge_weight;
-    const noise_w: f32 = 0.7;
+    const noise_w: f32 = 0.55;
 
     // Precompute keyed Gumbel noise for every candidate [P * K] when sampled.
     var noise_buf: ?[]f32 = null;
@@ -1773,14 +1773,25 @@ pub fn selectTreeBestFirstHost(
             t_soft: f32,
         ) !void {
             var scores: [64]f32 = undefined;
+            var det_scores: [64]f32 = undefined;
             const hp_row = hp_s[d * r_n ..][0..r_n];
-            var mx: f32 = -std.math.inf(f32);
+            var max_det: f32 = -std.math.inf(f32);
             for (0..k_n) |k| {
                 const scb_row = scb_s[(d * k_n + k) * r_n ..][0..r_n];
                 var edge: f32 = 0;
                 for (parent_pcb, hp_row, scb_row) |a, b, c2| edge += a * b * c2;
-                var raw = cfg.transformScoreHost(unary_s[d * k_n + k] + ew * edge) * inv_t;
-                if (noise_s) |ns| raw += nw * ns[d * k_n + k];
+                const det = cfg.transformScoreHost(unary_s[d * k_n + k] + ew * edge) * inv_t;
+                det_scores[k] = det;
+                if (det > max_det) max_det = det;
+            }
+            var mx: f32 = -std.math.inf(f32);
+            for (0..k_n) |k| {
+                var raw = det_scores[k];
+                // Only add coupled Gumbel noise to plausible nucleus candidates
+                // so tail tokens rejected by target top_p never steal tree slots.
+                if (noise_s) |ns| {
+                    if (raw >= max_det - 5.0) raw += nw * ns[d * k_n + k];
+                }
                 const v = raw / t_soft;
                 scores[k] = v;
                 if (v > mx) mx = v;

@@ -1,0 +1,9 @@
+{"type":"thread.started","thread_id":"01a24f92-3805-7302-9c7d-34e1109e2976"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata for `Qwen3.8-27B-super-adapter-MLX-4bit` not found. Defaulting to fallback metadata; this can degrade performance and cause issues."}}
+{"type":"turn.started"}
+{"type":"error","message":"Reconnecting... waiting for network (Connection failed: error sending request)"}
+{"type":"error","message":"Reconnecting... waiting for network (Connection failed: error sending request)"}
+{"type":"error","message":"Reconnecting... waiting for network (Connection failed: error sending request)"}
+{"type":"error","message":"Reconnecting... waiting for network (Connection failed: error sending request)"}
+{"type":"error","message":"Reconnecting... waiting for network (Connection failed: error sending request)"}
+{"type":"error","message":"Reconnecting... waiting for network (Connection failed: error sending request)"}

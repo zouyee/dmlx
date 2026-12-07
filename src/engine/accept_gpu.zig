@@ -722,6 +722,16 @@ fn getKeyedGumbelKernel(allocator: std.mem.Allocator) !c.c.mlx_fast_metal_kernel
     return k;
 }
 
+/// Pre-compile GPU sampling Metal kernels at server startup so Request 1
+/// does not pay Metal shader JIT latency in TTFT.
+pub fn precompileKernels(allocator: std.mem.Allocator) void {
+    if (!enabled()) return;
+    _ = getKeyedGumbelKernel(allocator) catch |err| {
+        std.log.debug("accept_gpu warmup skipped: {}", .{err});
+        return;
+    };
+}
+
 pub fn sampleTargetRowsKeyedGpu(
     allocator: std.mem.Allocator,
     ctx: EagerContext,
@@ -765,6 +775,86 @@ pub fn sampleTargetRowsKeyedGpu(
     var h = c.c.mlx_array_new();
     try c.check(c.c.mlx_vector_array_get(&h, out_vec, 0));
     return Array.fromHandle(h);
+}
+
+/// Fused 2-slot keyed Gumbel-Max sampler: runs the expensive vocab-wide
+/// `selectTargetSupport` top-k/top-p filter ONCE over `[s_a + s_b, V]` when
+/// both slots share the same `(temperature, top_p, top_k)`, then applies each
+/// slot's independent `(seed, positions)` on the tiny `[s_i, K]` support slice.
+pub fn sampleTargetRowsKeyedPairGpu(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    logits: Array,
+    shape: SamplingShape,
+    seed_a: u64,
+    pos_a: []const u32,
+    seed_b: u64,
+    pos_b: []const u32,
+) !Array {
+    const sh = logits.shape();
+    const l_tot: i32 = if (sh.len == 3) sh[1] else sh[0];
+    const v: i32 = sh[sh.len - 1];
+    const s_a: i32 = @intCast(pos_a.len);
+    const s_b: i32 = @intCast(pos_b.len);
+    std.debug.assert(s_a + s_b == l_tot);
+
+    const flat = try ops.reshape(ctx, logits, &[_]i32{ l_tot, v });
+    defer flat.deinit();
+    const support = try selectTargetSupport(allocator, ctx, flat, shape);
+    defer support.ids.deinit();
+    defer support.logp.deinit();
+    const k: i32 = support.ids.shape()[1];
+
+    const kernel = try getKeyedGumbelKernel(allocator);
+    const runSlice = struct {
+        fn f(
+            alloc: std.mem.Allocator,
+            ectx: EagerContext,
+            kern: c.c.mlx_fast_metal_kernel,
+            ids_all: Array,
+            logp_all: Array,
+            row0: i32,
+            row1: i32,
+            kk: i32,
+            seed: u64,
+            positions: []const u32,
+        ) !Array {
+            const rows: i32 = row1 - row0;
+            var ids_sl = try ops.slice(ectx, ids_all, &[_]i32{ row0, 0 }, &[_]i32{ row1, kk }, &[_]i32{ 1, 1 });
+            defer ids_sl.deinit();
+            var logp_sl = try ops.slice(ectx, logp_all, &[_]i32{ row0, 0 }, &[_]i32{ row1, kk }, &[_]i32{ 1, 1 });
+            defer logp_sl.deinit();
+            const pos_arr = try Array.fromData(alloc, u32, positions, &[_]i32{rows});
+            defer pos_arr.deinit();
+            const seed_arr = try Array.fromData(alloc, u32, &[_]u32{ @truncate(seed), @truncate(seed >> 32) }, &[_]i32{2});
+            defer seed_arr.deinit();
+
+            const cfg = c.c.mlx_fast_metal_kernel_config_new();
+            defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+            try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 32, rows, 1));
+            try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+            try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", kk));
+            try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{rows}, 1, c.c.MLX_INT32));
+
+            const in_vec = c.c.mlx_vector_array_new();
+            defer _ = c.c.mlx_vector_array_free(in_vec);
+            for ([_]Array{ ids_sl, logp_sl, pos_arr, seed_arr }) |inp| {
+                try c.check(c.c.mlx_vector_array_append_value(in_vec, inp.inner));
+            }
+            var out_vec = c.c.mlx_vector_array_new();
+            defer _ = c.c.mlx_vector_array_free(out_vec);
+            try c.check(c.c.mlx_fast_metal_kernel_apply(&out_vec, kern, in_vec, cfg, keyedGumbelStream()));
+            var h = c.c.mlx_array_new();
+            try c.check(c.c.mlx_vector_array_get(&h, out_vec, 0));
+            return Array.fromHandle(h);
+        }
+    }.f;
+
+    var res_a = try runSlice(allocator, ctx, kernel, support.ids, support.logp, 0, s_a, k, seed_a, pos_a);
+    defer res_a.deinit();
+    var res_b = try runSlice(allocator, ctx, kernel, support.ids, support.logp, s_a, l_tot, k, seed_b, pos_b);
+    defer res_b.deinit();
+    return shape_mod.concatenateAxis(ctx, &[_]Array{ res_a, res_b }, 0);
 }
 
 pub fn sampleTargetRowsGpu(
@@ -846,7 +936,8 @@ fn computeRoundInternal(
     next_key: Array,
 ) !RoundResult {
     const l = drafts.len;
-    if (l == 0 or target_rows.len != l + 1 or draft_rows.len != l or uniforms.len != l or
+    const has_sparse_support = shape.top_k <= 64 and draft_support_ids != null and draft_support_logq != null;
+    if (l == 0 or target_rows.len != l + 1 or (!has_sparse_support and draft_rows.len != l) or uniforms.len != l or
         !std.math.isFinite(shape.temperature) or shape.temperature <= 0 or shape.top_k == 0 or
         !std.math.isFinite(shape.top_p) or shape.top_p <= 0 or shape.top_p > 1)
     {
@@ -868,9 +959,12 @@ fn computeRoundInternal(
             return .{ .k = 0, .next_token = 0, .used = false };
         }
     }
-    for (draft_rows) |row| {
-        if (row.ndim() != 1 or row.shape()[0] != v or row.dtype() != .float32) {
-            return .{ .k = 0, .next_token = 0, .used = false };
+    if (!has_sparse_support or draft_rows.len > 0) {
+        if (draft_rows.len != l) return .{ .k = 0, .next_token = 0, .used = false };
+        for (draft_rows) |row| {
+            if (row.ndim() != 1 or row.shape()[0] != v or row.dtype() != .float32) {
+                return .{ .k = 0, .next_token = 0, .used = false };
+            }
         }
     }
     for (drafts) |draft| {
@@ -885,6 +979,7 @@ fn computeRoundInternal(
                 return computeRoundSparseWithDraftSupport(allocator, ctx, target_rows, draft_rows, drafts, uniforms, shape, ids, logq, next_key);
             }
         }
+        if (draft_rows.len != l) return .{ .k = 0, .next_token = 0, .used = false };
         return computeRoundSparse(allocator, ctx, target_rows, draft_rows, drafts, uniforms, shape, next_key);
     }
     return computeRoundDense(allocator, ctx, target_rows, draft_rows, drafts, uniforms, shape, next_key);
@@ -1033,6 +1128,7 @@ fn computeRoundSparseWithDraftSupport(
         target_support.ids.deinit();
         target_support.logp.deinit();
         target_live = false;
+        if (draft_rows.len != drafts.len) return .{ .k = 0, .next_token = 0, .used = false };
         return computeRoundSparse(allocator, ctx, target_rows, draft_rows, drafts, uniforms, shape, next_key);
     };
     var support = JointSupport{

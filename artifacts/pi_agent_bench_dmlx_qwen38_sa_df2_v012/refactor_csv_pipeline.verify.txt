@@ -1,0 +1,30 @@
+
+test_parse_quoted_commas_and_skip_invalid (test_pipeline.TestPipeline.test_parse_quoted_commas_and_skip_invalid) ... ERROR
+test_total_and_monthly_rollup (test_pipeline.TestPipeline.test_total_and_monthly_rollup) ... ERROR
+
+======================================================================
+ERROR: test_parse_quoted_commas_and_skip_invalid (test_pipeline.TestPipeline.test_parse_quoted_commas_and_skip_invalid)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/var/folders/w2/t790g90s0bn2rk3symm2ykj40000gn/T/pi-bench-refactor_csv_pipeline-8ydx1l4w/test_pipeline.py", line 16, in test_parse_quoted_commas_and_skip_invalid
+    orders = parse_orders(SAMPLE)
+  File "/private/var/folders/w2/t790g90s0bn2rk3symm2ykj40000gn/T/pi-bench-refactor_csv_pipeline-8ydx1l4w/parser.py", line 22, in parse_orders
+    "amount": float(raw["amount"]),
+              ~~~~~^^^^^^^^^^^^^^^
+ValueError: could not convert string to float: 'not_a_number'
+
+======================================================================
+ERROR: test_total_and_monthly_rollup (test_pipeline.TestPipeline.test_total_and_monthly_rollup)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/var/folders/w2/t790g90s0bn2rk3symm2ykj40000gn/T/pi-bench-refactor_csv_pipeline-8ydx1l4w/test_pipeline.py", line 22, in test_total_and_monthly_rollup
+    orders = parse_orders(SAMPLE)
+  File "/private/var/folders/w2/t790g90s0bn2rk3symm2ykj40000gn/T/pi-bench-refactor_csv_pipeline-8ydx1l4w/parser.py", line 22, in parse_orders
+    "amount": float(raw["amount"]),
+              ~~~~~^^^^^^^^^^^^^^^
+ValueError: could not convert string to float: 'not_a_number'
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.001s
+
+FAILED (errors=2)

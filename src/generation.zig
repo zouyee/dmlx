@@ -265,6 +265,22 @@ pub const MtpOps = struct {
     /// argmax token kept on GPU + chained hidden. Null → per-step CPU
     /// sampling fallback.
     draftGreedy: ?*const fn (ctx: *anyopaque, hidden: Array, tok_gpu: Array) anyerror!MtpGreedyDraftOut = null,
+    /// Optional sparse block drafter for sampled speculative decoding:
+    /// drafts up to `n_steps` tokens + `SparseDraftSupport` directly from
+    /// top-K candidates without materializing dense `[vocab]` logit arrays.
+    /// Returns true if handled; false falls back to the per-step `draft` loop.
+    draftSparseBlock: ?*const fn (
+        ctx: *anyopaque,
+        first_token: u32,
+        n_steps: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        rand: std.Random,
+        out_tokens: *std.ArrayList(u32),
+        out_support: *std.ArrayList(?sampling_mod.SparseDraftSupport),
+        allocator: std.mem.Allocator,
+    ) anyerror!bool = null,
     /// Backbone verify over ids (continuation, no reset) → opaque handle.
     verify: *const fn (ctx: *anyopaque, ids: []const u32) anyerror!MtpVerifyHandle,
     /// Logits column i of the verify handle → [vocab] f32 (owned).
@@ -326,10 +342,60 @@ pub const MtpOps = struct {
     rollback: *const fn (ctx: *anyopaque, handle: MtpVerifyHandle) void,
     /// Free the verify handle (call after commit/rollback).
     freeVerify: *const fn (ctx: *anyopaque, handle: MtpVerifyHandle) void,
+    /// Optional 2-request concurrent DFlash2 pair-batching hooks. When non-null,
+    /// two concurrent text requests share every backbone weight read (`M = S_A + S_B`)
+    /// while maintaining independent KV/GDN/PLE caches and DFlash2 context rings.
+    pair_batch: ?MtpPairOps = null,
     /// Maximum number of drafts the model/adapter supports and exposes to the
     /// engine; the engine clamps the requested depth to this cap (0 = unset,
     /// no cap). `enable`'s num_drafts argument is the requested value.
     num_drafts: usize,
+};
+
+/// 2-request concurrent DFlash2 tree-batching interface.
+pub const MtpPairOps = struct {
+    /// Prefill `ids` into `slot` (0 or 1), initializing that slot's backbone
+    /// KV/GDN/PLE states and DFlash2 context ring.
+    prefillSlot: *const fn (ctx: *anyopaque, slot: usize, ids: []const u32) anyerror!MtpStepOut,
+    /// Draft a DFlash2 tree for `slot` (0 or 1). Uses greedy selection when
+    /// `temperature <= 0` and coupled keyed Gumbel-Max when `temperature > 0`.
+    draftTreeSlot: *const fn (ctx: *anyopaque, slot: usize, anchor: u32, max_nodes: usize, children: usize, temperature: f32, seed: u64) anyerror!MtpDraftTree,
+    /// Verify two independent draft trees (slot 0 and slot 1) in a single
+    /// weight-shared forward pass (`M = (1 + toks_a.len) + (1 + toks_b.len)`).
+    verifyTreePair: *const fn (
+        ctx: *anyopaque,
+        toks_a: []const u32,
+        pars_a: []const i32,
+        poss_a: []const i32,
+        anchor_a: u32,
+        toks_b: []const u32,
+        pars_b: []const i32,
+        poss_b: []const i32,
+        anchor_b: u32,
+    ) anyerror!MtpVerifyHandle,
+    /// Decide target tokens for both trees in one GPU array `[S_A + S_B]` i32.
+    /// Each slot uses argmax when `temp <= 0` and exact keyed Gumbel-Max
+    /// top-k/top-p sampling when `temp > 0`.
+    verifyTreeDecidePair: *const fn (
+        ctx: *anyopaque,
+        handle: MtpVerifyHandle,
+        temp_a: f32,
+        top_p_a: f32,
+        top_k_a: usize,
+        seed_a: u64,
+        temp_b: f32,
+        top_p_b: f32,
+        top_k_b: usize,
+        seed_b: u64,
+    ) anyerror!Array,
+    /// Commit accepted paths for both slots and free `handle`.
+    commitTreePair: *const fn (ctx: *anyopaque, handle: MtpVerifyHandle, path_a: []const usize, path_b: []const usize) void,
+    /// Discard a paired verify pass (restoring both slots) and free `handle`.
+    rollbackTreePair: *const fn (ctx: *anyopaque, handle: MtpVerifyHandle) void,
+    /// Release secondary slot resources. When `promote_slot1_to_slot0` is true,
+    /// moves slot 1's live state into slot 0 so slot 1's request can finish on
+    /// the standard single-request tree path.
+    finishPair: *const fn (ctx: *anyopaque, promote_slot1_to_slot0: bool) void,
 };
 
 /// Draft depth the engine may actually use: the CLI request clamped to the

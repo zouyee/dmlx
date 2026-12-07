@@ -6,6 +6,7 @@ const shape_mod = @import("mlx").shape;
 const reduce_mod = @import("mlx").reduce;
 const sort_mod = @import("mlx").sort;
 const generation = @import("../generation.zig");
+const accept_gpu = @import("../engine/accept_gpu.zig");
 const kvcache = @import("../kvcache.zig");
 const inkling2 = @import("inkling2.zig");
 const state_mod = @import("inkling2_state.zig");
@@ -13,6 +14,7 @@ const prefix_mod = @import("inkling2_prefix.zig");
 const loader = @import("inkling2_loader.zig");
 const qwen38_dflash2 = @import("qwen38_dflash2.zig");
 const qwen38_mtp = @import("qwen38_mtp.zig");
+const verify_qmm = @import("verify_qmm.zig");
 const dspark_mod = @import("inkling2_dspark.zig");
 const safetensors_reader = @import("mlx").safetensors_reader;
 const inkling2_vit = @import("../vision/inkling2_vit.zig");
@@ -32,6 +34,8 @@ pub const InklingRequestState = struct {
     dspark_ctx: ?dspark_mod.Context = null,
     df2_tokens: ?Array = null,
     df2_block_idx: usize = 0,
+    tree_positions: [16]u32 = undefined,
+    tree_len: usize = 0,
 
     pub fn clearBlock(self: *InklingRequestState) void {
         if (self.df2_tokens) |tokens| tokens.deinit();
@@ -115,8 +119,10 @@ pub const Inkling2VTableAdapter = struct {
         .rollback = &mtpRollback,
         .freeVerify = &mtpFreeVerify,
         .draftTree = &mtpDraftTree,
+        .draftTreeSampled = &mtpDraftTreeSampled,
         .verifyTree = &mtpVerifyTree,
         .verifyTreeArgmax = &mtpVerifyArgmax,
+        .verifyTreeSample = &mtpVerifyTreeSample,
         .verifyTreeHidden = &mtpVerifyHidden,
         .commitTree = &mtpCommitTree,
         .rollbackTree = &mtpRollbackTree,
@@ -691,6 +697,13 @@ pub const Inkling2VTableAdapter = struct {
             self.dflash2 = null;
             return false;
         };
+        // Coupled Gumbel-Max sampled tree path is wired (`draftTreeSampled` +
+        // `verifyTreeSample`), gated behind `DMLX_INKLING_SAMPLED_TREE=1` until
+        // Inkling2 MoE multi-row verify is fused (currently M=8 MoE gather is
+        // ~85ms/round vs 16.4ms/tok plain decode on M4 Pro).
+        if (std.c.getenv("DMLX_INKLING_SAMPLED_TREE") != null) {
+            self.mtp_ops.greedy_only = false;
+        }
         return true;
     }
 
@@ -832,13 +845,23 @@ pub const Inkling2VTableAdapter = struct {
         return .{ .hidden = draft_hidden, .logits = logits };
     }
 
-    /// DFlash2 tree draft: one block forward, then `selectTree`, whose greedy
-    /// chain is always a sub-path. Node positions are `start_pos + depth`.
+    /// DFlash2 tree draft: one block forward, then `selectTree` (greedy) or
+    /// `selectTreeBestFirst` (coupled Gumbel-Max sampled). Node positions are `start_pos + depth`.
     fn mtpDraftTree(ctx_ptr: *anyopaque, anchor: u32, max_nodes: usize, children: usize) anyerror!generation.MtpDraftTree {
+        return mtpDraftTreeImpl(ctx_ptr, anchor, max_nodes, children, 0.0, 0);
+    }
+
+    fn mtpDraftTreeSampled(ctx_ptr: *anyopaque, anchor: u32, max_nodes: usize, children: usize, temperature: f32, seed: u64) anyerror!generation.MtpDraftTree {
+        return mtpDraftTreeImpl(ctx_ptr, anchor, max_nodes, children, temperature, seed);
+    }
+
+    fn mtpDraftTreeImpl(ctx_ptr: *anyopaque, anchor: u32, max_nodes: usize, children: usize, temperature: f32, seed: u64) anyerror!generation.MtpDraftTree {
         const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
         const drafter = self.dflash2 orelse return error.TreeVerifyUnavailable;
+        verify_qmm.arm();
+        defer verify_qmm.disarm();
         self.clearBlock();
         const anchor_data = [_]i32{@intCast(anchor)};
         const anchor_array = try Array.fromData(self.allocator, i32, &anchor_data, &.{1});
@@ -846,7 +869,10 @@ pub const Inkling2VTableAdapter = struct {
         var block = try self.draftBlock(anchor_array);
         defer block.deinit();
         const anchor_pos: i64 = @intCast(self.req.start_pos);
-        var tree = try qwen38_dflash2.selectTree(self.model.ctx, drafter, block.hidden, block.logits, anchor, anchor_pos, max_nodes, children);
+        var tree = if (temperature > 0.0)
+            try qwen38_dflash2.selectTreeBestFirst(self.model.ctx, drafter, block.hidden, block.logits, 0, 0, anchor, anchor_pos, max_nodes, children, temperature, seed)
+        else
+            try qwen38_dflash2.selectTree(self.model.ctx, drafter, block.hidden, block.logits, anchor, anchor_pos, max_nodes, children);
         tree.allocator.free(tree.depth);
         return .{
             .tokens = tree.tokens,
@@ -874,12 +900,20 @@ pub const Inkling2VTableAdapter = struct {
         ids[0] = anchor;
         rows[0] = -1;
         depths[0] = 0;
+        const total = n + 1;
+        if (total <= self.req.tree_positions.len) {
+            self.req.tree_positions[0] = @intCast(self.req.start_pos);
+            self.req.tree_len = total;
+        } else {
+            self.req.tree_len = 0;
+        }
         for (tokens, parents, positions, 1..) |token, parent, position, r| {
             if (parent >= @as(i32, @intCast(r - 1)) or parent < -1) return error.TreeParentOrder;
             ids[r] = token;
             rows[r] = parent + 1;
             depths[r] = depths[@intCast(parent + 1)] + 1;
             if (position != @as(i64, @intCast(self.req.start_pos + depths[r]))) return error.TreePositionMismatch;
+            if (r < self.req.tree_len) self.req.tree_positions[r] = @intCast(position);
         }
         var tap = try inkling2.HiddenTap.init(self.allocator, try self.targetTapIds());
         errdefer tap.deinit();
@@ -989,6 +1023,29 @@ pub const Inkling2VTableAdapter = struct {
         const flat = try ops.reshape(self.model.ctx, v.logits, &.{ length, vocab });
         defer flat.deinit();
         return reduce_mod.argmaxAxis(self.model.ctx, flat, -1, false);
+    }
+
+    fn mtpVerifyTreeSample(
+        ctx_ptr: *anyopaque,
+        handle: generation.MtpVerifyHandle,
+        temperature: f32,
+        top_p: f32,
+        top_k: usize,
+        seed: u64,
+    ) anyerror!Array {
+        const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const v: *inkling2.VerifyHandle = @ptrCast(@alignCast(handle));
+        if (self.req.tree_len != @as(usize, @intCast(v.logits.shape()[1]))) return error.TreeShapeMismatch;
+        return accept_gpu.sampleTargetRowsKeyedGpu(
+            self.allocator,
+            self.model.ctx,
+            v.logits,
+            .{ .temperature = temperature, .top_p = top_p, .top_k = top_k },
+            seed,
+            self.req.tree_positions[0..self.req.tree_len],
+        );
     }
 
     fn mtpVerifyHidden(ctx_ptr: *anyopaque, handle: generation.MtpVerifyHandle, i: usize) anyerror!Array {

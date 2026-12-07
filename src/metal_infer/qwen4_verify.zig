@@ -107,11 +107,13 @@ pub const Qwen4VerifyInputs = extern struct {
     L: i32,
     gdn_states: [*]const Qwen4GdnStateView,
     full_states: [*]const Qwen4FullStateView,
+    skip_argmax: i32 = 0,
 };
 
 pub const Qwen4VerifyOutputs = extern struct {
     argmax_ids: [8]i32,
     tap_bf16: ?*const anyopaque,
+    final_normed_bf16: ?*const anyopaque,
     full_raw_k: [16]?*const anyopaque,
     gpu_ms: f64,
 };

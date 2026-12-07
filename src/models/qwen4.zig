@@ -1409,6 +1409,19 @@ pub const Qwen4FullAttn = struct {
         return self.forwardInner(allocator, ctx, all_proj, all_proj, state, rope_delta, null, null, null, null, false, true);
     }
 
+    pub fn forwardBodyWithAllProjTree(
+        self: *const Qwen4FullAttn,
+        allocator: std.mem.Allocator,
+        ctx: EagerContext,
+        all_proj: Array,
+        state: *FullAttnState,
+        rope_delta: i32,
+        vcache: ?*LayerVerifyCache,
+        tree: ?*const TreeVerifySpec,
+    ) !Array {
+        return self.forwardInner(allocator, ctx, all_proj, all_proj, state, rope_delta, null, null, vcache, tree, false, true);
+    }
+
     /// Prefix-only fast path for the final layer (no downstream layers or logits):
     /// updates KV cache + QSA block keys and skips Q norm/RoPE, SDPA/QSA, o_proj.
     pub fn updateCacheOnly(
@@ -1750,6 +1763,31 @@ pub const Qwen4FullAttn = struct {
 
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
         var attn = if (tree) |tr| blk: {
+            if (kv_len > self.idx_budget and state.qsa.block_k != null) {
+                var q_idx_raw = try ops.slice(ctx, idx_qk, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, s, q_idx_w }, &[_]i32{ 1, 1, 1 });
+                defer q_idx_raw.deinit();
+                if (try qsa_mod.sparseTreeAttention(
+                    allocator,
+                    ctx,
+                    q_rope,
+                    k_view,
+                    v_view,
+                    q_idx_raw,
+                    self.indexer_q_norm,
+                    state.qsa.block_k.?,
+                    q_start_offset,
+                    kv_len,
+                    tr.row_parent,
+                    scale,
+                    self.idx_compress_ratio,
+                    self.idx_block_topk,
+                    self.idx_n_heads,
+                    self.idx_head_dim,
+                    self.rotary_dims,
+                    self.rope_theta,
+                    self.rms_norm_eps,
+                )) |sp| break :blk sp;
+            }
             break :blk try fast_mod.scaledDotProductAttention(
                 ctx,
                 q_rope,
@@ -1844,6 +1882,7 @@ pub const Qwen4FullAttn = struct {
         defer gate_sig.deinit();
 
         var gated = try ops.multiply(ctx, attn_flat, gate_sig);
+        if (skip_o_proj) return gated;
         defer gated.deinit();
 
         return self.o_proj.apply(ctx, gated);
@@ -3004,6 +3043,7 @@ pub const Qwen4VerifyOut = struct {
     used_native: bool = false,
     native_argmax: [8]i32 = .{0} ** 8,
     native_tap_ptr: ?*const anyopaque = null,
+    native_final_normed_ptr: ?*const anyopaque = null,
     native_full_raw_k: [16]?*const anyopaque = .{null} ** 16,
 
     pub fn deinit(self: *Qwen4VerifyOut) void {
@@ -3013,6 +3053,33 @@ pub const Qwen4VerifyOut = struct {
         for (self.replay_cache) |*rc| rc.deinit();
         if (self.replay_cache.len > 0) self.allocator.free(self.replay_cache);
         self.allocator.free(self.ids);
+    }
+};
+
+pub const Qwen4PairVerifyOut = struct {
+    logits: Array, // [1, s_a + s_b, V]
+    tap_hidden: ?Array = null, // [1, s_a + s_b, 5*H]
+    s_a: usize,
+    s_b: usize,
+    pre_snap_a: Qwen4StateSnapshot,
+    pre_snap_b: Qwen4StateSnapshot,
+    replay_cache_a: []LayerVerifyCache,
+    replay_cache_b: []LayerVerifyCache,
+    ids_a: []u32,
+    ids_b: []u32,
+    allocator: std.mem.Allocator,
+
+    pub fn deinit(self: *Qwen4PairVerifyOut) void {
+        self.logits.deinit();
+        if (self.tap_hidden) |*th| th.deinit();
+        self.pre_snap_a.deinit();
+        self.pre_snap_b.deinit();
+        for (self.replay_cache_a) |*rc| rc.deinit();
+        if (self.replay_cache_a.len > 0) self.allocator.free(self.replay_cache_a);
+        for (self.replay_cache_b) |*rc| rc.deinit();
+        if (self.replay_cache_b.len > 0) self.allocator.free(self.replay_cache_b);
+        self.allocator.free(self.ids_a);
+        self.allocator.free(self.ids_b);
     }
 };
 
@@ -3033,6 +3100,7 @@ pub const Qwen4ServingModel = struct {
     ane_gdn_idx: [40]i32 = .{-1} ** 40,
     native_verify: ?*qwen4_nv.Qwen4NativeEngine = null,
     native_verify_broken: bool = false,
+    native_verify_skip_argmax: bool = false,
     native_shared_dev: ?*anyopaque = null,
     native_shared_queue: ?*anyopaque = null,
     native_states_evaled: bool = false,
@@ -3240,6 +3308,25 @@ pub const Qwen4ServingModel = struct {
         for (self.states) |*st| st.reset();
         self.rope_delta = 0;
         self.native_states_evaled = false;
+    }
+
+    pub fn allocEmptyStates(self: *Qwen4ServingModel) ![]LayerState {
+        const states = try self.allocator.alloc(LayerState, self.layers.len);
+        for (self.layers, 0..) |*layer, li| {
+            states[li] = .{
+                .ple = if (layer.ple != null) PleState.init(self.cfg.ple_eos_token_id) else null,
+            };
+        }
+        return states;
+    }
+
+    pub fn freeStates(self: *Qwen4ServingModel, states: []LayerState) void {
+        for (states) |*st| st.deinit();
+        self.allocator.free(states);
+    }
+
+    pub fn resetStates(states: []LayerState) void {
+        for (states) |*st| st.reset();
     }
 
     var ane_unpack_kernel: ?c.c.mlx_fast_metal_kernel = null;
@@ -4058,18 +4145,24 @@ pub const Qwen4ServingModel = struct {
     }
 
     fn cloneLayerState(ctx: EagerContext, src: *const LayerState) !LayerState {
+        return cloneLayerStateOpts(ctx, src, false);
+    }
+
+    fn cloneLayerStateOpts(ctx: EagerContext, src: *const LayerState, skip_full_kv: bool) !LayerState {
         var dst = LayerState{};
         errdefer dst.deinit();
         dst.gdn.conv_state = try cloneOptArray(ctx, src.gdn.conv_state);
         dst.gdn.ssm_state = try cloneOptArray(ctx, src.gdn.ssm_state);
-        dst.full.k_cache = try cloneOptArray(ctx, src.full.k_cache);
-        dst.full.v_cache = try cloneOptArray(ctx, src.full.v_cache);
-        dst.full.k_q = try cloneOptArray(ctx, src.full.k_q);
-        dst.full.k_s = try cloneOptArray(ctx, src.full.k_s);
-        dst.full.k_b = try cloneOptArray(ctx, src.full.k_b);
-        dst.full.v_q = try cloneOptArray(ctx, src.full.v_q);
-        dst.full.v_s = try cloneOptArray(ctx, src.full.v_s);
-        dst.full.v_b = try cloneOptArray(ctx, src.full.v_b);
+        if (!skip_full_kv) {
+            dst.full.k_cache = try cloneOptArray(ctx, src.full.k_cache);
+            dst.full.v_cache = try cloneOptArray(ctx, src.full.v_cache);
+            dst.full.k_q = try cloneOptArray(ctx, src.full.k_q);
+            dst.full.k_s = try cloneOptArray(ctx, src.full.k_s);
+            dst.full.k_b = try cloneOptArray(ctx, src.full.k_b);
+            dst.full.v_q = try cloneOptArray(ctx, src.full.v_q);
+            dst.full.v_s = try cloneOptArray(ctx, src.full.v_s);
+            dst.full.v_b = try cloneOptArray(ctx, src.full.v_b);
+        }
         dst.full.kv_cap = src.full.kv_cap;
         dst.full.qsa.raw_k = try cloneOptArray(ctx, src.full.qsa.raw_k);
         dst.full.qsa.block_k = try cloneOptArray(ctx, src.full.qsa.block_k);
@@ -4090,33 +4183,330 @@ pub const Qwen4ServingModel = struct {
     }
 
     fn snapshotStateNoEval(self: *Qwen4ServingModel, tokens: []const u32) !Qwen4StateSnapshot {
-        const cloned = try self.allocator.alloc(LayerState, self.states.len);
+        return self.snapshotStateNoEvalOpts(tokens, false);
+    }
+
+    /// Lightweight pre-verify snapshot that omits retaining FullAttn KV slabs so
+    /// their refcount stays 1 and MLX `sliceUpdate` mutates them in-place instead
+    /// of copying all 10 x 33.5 MB KV slabs every speculative round.
+    fn snapshotVerifyPreState(self: *Qwen4ServingModel) !Qwen4StateSnapshot {
+        return self.snapshotVerifyPreStates(self.states, self.rope_delta);
+    }
+
+    fn snapshotVerifyPreStates(self: *Qwen4ServingModel, states: []LayerState, rope_delta: i32) !Qwen4StateSnapshot {
+        return self.snapshotStatesNoEvalOpts(states, rope_delta, &.{}, true);
+    }
+
+    fn snapshotStateNoEvalOpts(self: *Qwen4ServingModel, tokens: []const u32, skip_full_kv: bool) !Qwen4StateSnapshot {
+        return self.snapshotStatesNoEvalOpts(self.states, self.rope_delta, tokens, skip_full_kv);
+    }
+
+    fn snapshotStatesNoEvalOpts(self: *Qwen4ServingModel, states: []LayerState, rope_delta: i32, tokens: []const u32, skip_full_kv: bool) !Qwen4StateSnapshot {
+        const cloned = try self.allocator.alloc(LayerState, states.len);
         var built: usize = 0;
         errdefer {
             for (cloned[0..built]) |*st| st.deinit();
             self.allocator.free(cloned);
         }
-        for (self.states, 0..) |*st, i| {
-            cloned[i] = try cloneLayerState(self.ctx, st);
+        for (states, 0..) |*st, i| {
+            cloned[i] = try cloneLayerStateOpts(self.ctx, st, skip_full_kv);
             built += 1;
         }
         const tok_copy: []u32 = if (tokens.len > 0) try self.allocator.dupe(u32, tokens) else &.{};
         return .{
             .allocator = self.allocator,
             .layers = cloned,
-            .rope_delta = self.rope_delta,
+            .rope_delta = rope_delta,
             .tokens = tok_copy,
         };
     }
 
     pub fn restoreState(self: *Qwen4ServingModel, snap: *const Qwen4StateSnapshot) !void {
-        std.debug.assert(snap.layers.len == self.states.len);
-        for (self.states, 0..) |*st, i| {
-            const next = try cloneLayerState(self.ctx, &snap.layers[i]);
-            st.deinit();
-            st.* = next;
+        return self.restoreStates(self.states, &self.rope_delta, snap);
+    }
+
+    pub fn restoreStates(self: *Qwen4ServingModel, states: []LayerState, rope_delta_out: *i32, snap: *const Qwen4StateSnapshot) !void {
+        std.debug.assert(snap.layers.len == states.len);
+        for (states, 0..) |*st, i| {
+            const sp = &snap.layers[i];
+            if (sp.full.k_cache == null and sp.full.k_q == null and (st.full.k_cache != null or st.full.k_q != null)) {
+                const next_gdn_conv = try cloneOptArray(self.ctx, sp.gdn.conv_state);
+                const next_gdn_ssm = try cloneOptArray(self.ctx, sp.gdn.ssm_state);
+                const next_raw_k = try cloneOptArray(self.ctx, sp.full.qsa.raw_k);
+                const next_block_k = try cloneOptArray(self.ctx, sp.full.qsa.block_k);
+                if (st.gdn.conv_state) |*a| a.deinit();
+                if (st.gdn.ssm_state) |*a| a.deinit();
+                if (st.full.qsa.raw_k) |*a| a.deinit();
+                if (st.full.qsa.block_k) |*a| a.deinit();
+                st.gdn.conv_state = next_gdn_conv;
+                st.gdn.ssm_state = next_gdn_ssm;
+                st.full.qsa.raw_k = next_raw_k;
+                st.full.qsa.block_k = next_block_k;
+                st.full.qsa.pooled_blocks = sp.full.qsa.pooled_blocks;
+                st.full.offset = sp.full.offset;
+                if (sp.ple) |p| {
+                    const next_ple_conv = try cloneOptArray(self.ctx, p.conv_state);
+                    if (st.ple) |*old_p| {
+                        if (old_p.conv_state) |*a| a.deinit();
+                    }
+                    st.ple = .{ .conv_state = next_ple_conv, .history = p.history };
+                }
+            } else {
+                const next = try cloneLayerState(self.ctx, sp);
+                st.deinit();
+                st.* = next;
+            }
         }
-        self.rope_delta = snap.rope_delta;
+        rope_delta_out.* = snap.rope_delta;
+    }
+
+    pub const DiskLoadedSnapshot = struct {
+        snap: Qwen4StateSnapshot,
+        df2_shadow: ?Array,
+        df2_fed: i64,
+    };
+
+    fn qwen4TokensHash(ids: []const u32) u64 {
+        var h: u64 = 14695981039346656037;
+        for (ids) |t| {
+            h ^= t;
+            h *%= 1099511628211;
+        }
+        return h;
+    }
+
+    fn qwen4SnapDir(buf: []u8) ?[]const u8 {
+        if (std.c.getenv("DMLX_QWEN4_PREFIX_SNAP")) |v| {
+            if (v[0] == '0') return null;
+        }
+        if (std.c.getenv("DMLX_PREFIX_SNAPSHOT_DIR")) |d| {
+            const s = std.mem.span(d);
+            if (s.len > 0) return std.fmt.bufPrint(buf, "{s}/qwen4", .{s}) catch null;
+        }
+        const home = std.c.getenv("HOME") orelse return null;
+        return std.fmt.bufPrint(buf, "{s}/.cache/dmlx/qwen4_snapshots", .{std.mem.span(home)}) catch null;
+    }
+
+    fn mkdirP(allocator: std.mem.Allocator, dir: []const u8) void {
+        const mkdir_c = struct {
+            extern "c" fn mkdir(path: [*:0]const u8, mode: u16) c_int;
+        };
+        var i: usize = 0;
+        while (i <= dir.len) : (i += 1) {
+            if (i != dir.len and dir[i] != '/') continue;
+            if (i == 0) continue;
+            const part_z = allocator.dupeZ(u8, dir[0..i]) catch return;
+            defer allocator.free(part_z);
+            _ = mkdir_c.mkdir(part_z.ptr, 0o755);
+        }
+    }
+
+    pub fn saveSnapshotToDisk(
+        self: *Qwen4ServingModel,
+        snap: *const Qwen4StateSnapshot,
+        df2_shadow: ?Array,
+        df2_fed: i64,
+    ) !void {
+        if (snap.tokens.len < 512) return;
+        var dir_buf: [512]u8 = undefined;
+        const dir = qwen4SnapDir(&dir_buf) orelse return;
+        mkdirP(self.allocator, dir);
+        var path_buf: [768]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, "{s}/snap_{x:0>16}.safetensors", .{ dir, qwen4TokensHash(snap.tokens) });
+        const path_z = try self.allocator.dupeZ(u8, path);
+        defer self.allocator.free(path_z);
+        if (std.c.access(path_z.ptr, 0) == 0) return;
+
+        const mlx_io = @import("mlx").io;
+        var weights = std.StringHashMap(Array).init(self.allocator);
+        defer weights.deinit();
+        var owned_keys = std.ArrayList([]u8).empty;
+        defer {
+            for (owned_keys.items) |k| self.allocator.free(k);
+            owned_keys.deinit(self.allocator);
+        }
+        var owned_arrs = std.ArrayList(Array).empty;
+        defer {
+            for (owned_arrs.items) |a| a.deinit();
+            owned_arrs.deinit(self.allocator);
+        }
+
+        const toks_i32 = try self.allocator.alloc(i32, snap.tokens.len);
+        defer self.allocator.free(toks_i32);
+        for (snap.tokens, 0..) |t, j| toks_i32[j] = @intCast(t);
+        const toks_arr = try Array.fromData(self.allocator, i32, toks_i32, &[_]i32{@intCast(toks_i32.len)});
+        try owned_arrs.append(self.allocator, toks_arr);
+        try weights.put("tokens", toks_arr);
+
+        var meta = [_]i64{ snap.rope_delta, df2_fed, 0, 0, 0, 0, 0, 0 };
+        for (snap.layers, 0..) |*st, i| {
+            if (st.full.k_q != null) return; // skip 8-bit KV for disk snap
+            if (st.gdn.conv_state) |a| {
+                const k = try std.fmt.allocPrint(self.allocator, "l{d}.gdn.conv", .{i});
+                try owned_keys.append(self.allocator, k);
+                try weights.put(k, a);
+            }
+            if (st.gdn.ssm_state) |a| {
+                const k = try std.fmt.allocPrint(self.allocator, "l{d}.gdn.ssm", .{i});
+                try owned_keys.append(self.allocator, k);
+                try weights.put(k, a);
+            }
+            if (st.full.k_cache) |a| {
+                const off = st.full.offset;
+                meta[2] = off;
+                meta[3] = off;
+                meta[4] = st.full.qsa.pooled_blocks;
+                const sh = a.shape();
+                const trimmed = if (off > 0 and off < sh[2]) blk_tk: {
+                    const sl = try ops.slice(self.ctx, a, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ sh[0], sh[1], off, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+                    try owned_arrs.append(self.allocator, sl);
+                    break :blk_tk sl;
+                } else a;
+                const k = try std.fmt.allocPrint(self.allocator, "l{d}.full.k", .{i});
+                try owned_keys.append(self.allocator, k);
+                try weights.put(k, trimmed);
+            }
+            if (st.full.v_cache) |a| {
+                const off = st.full.offset;
+                const sh = a.shape();
+                const trimmed = if (off > 0 and off < sh[2]) blk_tv: {
+                    const sl = try ops.slice(self.ctx, a, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ sh[0], sh[1], off, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+                    try owned_arrs.append(self.allocator, sl);
+                    break :blk_tv sl;
+                } else a;
+                const k = try std.fmt.allocPrint(self.allocator, "l{d}.full.v", .{i});
+                try owned_keys.append(self.allocator, k);
+                try weights.put(k, trimmed);
+            }
+            if (st.full.qsa.raw_k) |a| {
+                const k = try std.fmt.allocPrint(self.allocator, "l{d}.full.raw_k", .{i});
+                try owned_keys.append(self.allocator, k);
+                try weights.put(k, a);
+            }
+            if (st.full.qsa.block_k) |a| {
+                const k = try std.fmt.allocPrint(self.allocator, "l{d}.full.block_k", .{i});
+                try owned_keys.append(self.allocator, k);
+                try weights.put(k, a);
+            }
+            if (st.ple) |p| {
+                meta[5] = p.history.prev[0];
+                meta[6] = p.history.prev[1];
+                meta[7] = p.history.eos_token_id;
+                if (p.conv_state) |a| {
+                    const k = try std.fmt.allocPrint(self.allocator, "l{d}.ple.conv", .{i});
+                    try owned_keys.append(self.allocator, k);
+                    try weights.put(k, a);
+                }
+            }
+        }
+        if (df2_shadow) |sh| try weights.put("df2_shadow", sh);
+        const meta_arr = try Array.fromData(self.allocator, i64, &meta, &[_]i32{meta.len});
+        try owned_arrs.append(self.allocator, meta_arr);
+        try weights.put("meta", meta_arr);
+
+        var metadata = std.StringHashMap([]const u8).init(self.allocator);
+        defer metadata.deinit();
+        try mlx_io.saveSafetensors(self.allocator, path, weights, metadata);
+    }
+
+    pub fn loadSnapshotFromDisk(self: *Qwen4ServingModel, prefix_ids: []const u32) !?DiskLoadedSnapshot {
+        if (prefix_ids.len < 512) return null;
+        var dir_buf: [512]u8 = undefined;
+        const dir = qwen4SnapDir(&dir_buf) orelse return null;
+        var path_buf: [768]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, "{s}/snap_{x:0>16}.safetensors", .{ dir, qwen4TokensHash(prefix_ids) });
+        const path_z = try self.allocator.dupeZ(u8, path);
+        defer self.allocator.free(path_z);
+        if (std.c.access(path_z.ptr, 0) != 0) return null;
+
+        const mlx_io = @import("mlx").io;
+        var res = mlx_io.loadSafetensors(self.allocator, path) catch return null;
+        defer res.deinit(self.allocator);
+
+        const toks_it = res.weights.fetchRemove("tokens") orelse return null;
+        defer self.allocator.free(toks_it.key);
+        var toks_arr = toks_it.value;
+        defer toks_arr.deinit();
+        try toks_arr.eval();
+        const tslice = try toks_arr.dataSlice(i32);
+        if (tslice.len != prefix_ids.len) return null;
+        for (tslice, prefix_ids) |a, b| {
+            if (a < 0 or @as(u32, @intCast(a)) != b) return null;
+        }
+
+        const meta_it = res.weights.fetchRemove("meta") orelse return null;
+        defer self.allocator.free(meta_it.key);
+        var meta_arr = meta_it.value;
+        defer meta_arr.deinit();
+        try meta_arr.eval();
+        const meta = try meta_arr.dataSlice(i64);
+        if (meta.len < 8) return null;
+
+        const layers = try self.allocator.alloc(LayerState, self.states.len);
+        for (layers) |*st| st.* = .{};
+        errdefer {
+            for (layers) |*st| st.deinit();
+            self.allocator.free(layers);
+        }
+        var key_buf: [64]u8 = undefined;
+        const off: i32 = @intCast(meta[2]);
+        const kv_cap: i32 = @intCast(meta[3]);
+        const pooled: i32 = @intCast(meta[4]);
+        for (layers, 0..) |*st, i| {
+            if (res.weights.fetchRemove(try std.fmt.bufPrint(&key_buf, "l{d}.gdn.conv", .{i}))) |kv| {
+                self.allocator.free(kv.key);
+                st.gdn.conv_state = kv.value;
+            }
+            if (res.weights.fetchRemove(try std.fmt.bufPrint(&key_buf, "l{d}.gdn.ssm", .{i}))) |kv| {
+                self.allocator.free(kv.key);
+                st.gdn.ssm_state = kv.value;
+            }
+            if (res.weights.fetchRemove(try std.fmt.bufPrint(&key_buf, "l{d}.full.k", .{i}))) |kv| {
+                self.allocator.free(kv.key);
+                st.full.k_cache = kv.value;
+                st.full.offset = off;
+                st.full.kv_cap = kv_cap;
+                st.full.qsa.pooled_blocks = pooled;
+            }
+            if (res.weights.fetchRemove(try std.fmt.bufPrint(&key_buf, "l{d}.full.v", .{i}))) |kv| {
+                self.allocator.free(kv.key);
+                st.full.v_cache = kv.value;
+            }
+            if (res.weights.fetchRemove(try std.fmt.bufPrint(&key_buf, "l{d}.full.raw_k", .{i}))) |kv| {
+                self.allocator.free(kv.key);
+                st.full.qsa.raw_k = kv.value;
+            }
+            if (res.weights.fetchRemove(try std.fmt.bufPrint(&key_buf, "l{d}.full.block_k", .{i}))) |kv| {
+                self.allocator.free(kv.key);
+                st.full.qsa.block_k = kv.value;
+            }
+            if (res.weights.fetchRemove(try std.fmt.bufPrint(&key_buf, "l{d}.ple.conv", .{i}))) |kv| {
+                self.allocator.free(kv.key);
+                st.ple = .{
+                    .conv_state = kv.value,
+                    .history = .{
+                        .prev = .{ @intCast(meta[5]), @intCast(meta[6]) },
+                        .eos_token_id = @intCast(meta[7]),
+                    },
+                };
+            }
+        }
+        var df2_shadow: ?Array = null;
+        if (res.weights.fetchRemove("df2_shadow")) |kv| {
+            self.allocator.free(kv.key);
+            df2_shadow = kv.value;
+        }
+        const tok_copy = try self.allocator.dupe(u32, prefix_ids);
+        return .{
+            .snap = .{
+                .allocator = self.allocator,
+                .layers = layers,
+                .rope_delta = @intCast(meta[0]),
+                .tokens = tok_copy,
+            },
+            .df2_shadow = df2_shadow,
+            .df2_fed = meta[1],
+        };
     }
 
     /// Runs `ids` with DFlash2 hidden taps (returns logits + `[1, <=512, K*H]` tap tensor).
@@ -4182,7 +4572,7 @@ pub const Qwen4ServingModel = struct {
     /// lightweight per-layer verify caches for zero-replay `commitVerify(out, accepted)`.
     pub fn forwardVerify(self: *Qwen4ServingModel, ids: []const u32, tap_ids: ?[]const usize) !Qwen4VerifyOut {
         if (ids.len == 0) return error.EmptyInput;
-        var pre_snap = try self.snapshotStateNoEval(&.{});
+        var pre_snap = try self.snapshotVerifyPreState();
         errdefer {
             self.restoreState(&pre_snap) catch {};
             pre_snap.deinit();
@@ -4606,6 +4996,7 @@ pub const Qwen4ServingModel = struct {
         const t_len = ids_copy.len;
         const t_i32: i32 = @intCast(t_len);
         if (t_len < 2 or t_len > 8 or useQ8Kv() or self.layers.len != 40) return null;
+        if (self.native_verify_skip_argmax) return null;
         if (std.c.getenv("DMLX_NO_QWEN4_NATIVE_VERIFY") != null) return null;
 
         for (self.layers, 0..) |*layer, li| {
@@ -4782,6 +5173,7 @@ pub const Qwen4ServingModel = struct {
             .L = t_i32,
             .gdn_states = &gdn_views,
             .full_states = &full_views,
+            .skip_argmax = @intFromBool(self.native_verify_skip_argmax),
         };
         var vout: qwen4_nv.Qwen4VerifyOutputs = std.mem.zeroes(qwen4_nv.Qwen4VerifyOutputs);
         if (qwen4_nv.qwen4_native_verify_tree(eng, &vinp, &vout) != 0) return null;
@@ -4796,6 +5188,7 @@ pub const Qwen4ServingModel = struct {
             .used_native = true,
             .native_argmax = vout.argmax_ids,
             .native_tap_ptr = vout.tap_bf16,
+            .native_final_normed_ptr = vout.final_normed_bf16,
             .native_full_raw_k = vout.full_raw_k,
         };
     }
@@ -4804,6 +5197,11 @@ pub const Qwen4ServingModel = struct {
     /// rows (`[anchor, tokens...]`) in a single 40-layer forward pass with tree
     /// causal attention mask, per-depth RoPE, tree PLE conv/hashing, and heavy-light
     /// DFS GDN recurrence. Commit the winning path via `commitVerifyTree`.
+    /// Drain any in-flight async native commit_tree before MLX reads live state.
+    pub fn syncNativeVerify(self: *Qwen4ServingModel) void {
+        if (self.native_verify) |nv| qwen4_nv.qwen4_native_sync(nv);
+    }
+
     pub fn forwardVerifyTree(
         self: *Qwen4ServingModel,
         tokens: []const u32,
@@ -4872,7 +5270,7 @@ pub const Qwen4ServingModel = struct {
             return nv_out;
         }
 
-        var pre_snap = try self.snapshotStateNoEval(&.{});
+        var pre_snap = try self.snapshotVerifyPreState();
         errdefer {
             self.restoreState(&pre_snap) catch {};
             pre_snap.deinit();
@@ -4901,24 +5299,41 @@ pub const Qwen4ServingModel = struct {
         );
         errdefer tree_mrope.deinit();
 
-        const kv_len_u: usize = @intCast(pre_offset + t_i32);
-        const mask_f32 = try self.allocator.alloc(f32, t_len * kv_len_u);
-        defer self.allocator.free(mask_f32);
-        const neg_inf = -std.math.inf(f32);
-        const pre_u: usize = @intCast(pre_offset);
-        for (0..t_len) |r| {
-            const row_base = r * kv_len_u;
-            @memset(mask_f32[row_base .. row_base + pre_u], 0.0);
-            @memset(mask_f32[row_base + pre_u .. row_base + kv_len_u], neg_inf);
-            var cur: i32 = @intCast(r);
-            while (cur >= 0) {
-                mask_f32[row_base + pre_u + @as(usize, @intCast(cur))] = 0.0;
-                cur = row_parent[@intCast(cur)];
+        // Skip building the dense [1, 1, S, kv_len] mask when all FullAttn
+        // layers will take sparseTreeAttention (saves ~750 KB alloc/cast/round at 23K).
+        var all_sparse = true;
+        for (self.layers, 0..) |*layer, li| {
+            if (layer.mixer == .full) {
+                const fa = &layer.mixer.full;
+                const n_comp = @divTrunc(pre_offset, fa.idx_compress_ratio);
+                if (pre_offset + t_i32 <= fa.idx_budget or self.states[li].full.qsa.block_k == null or n_comp <= fa.idx_block_topk) {
+                    all_sparse = false;
+                    break;
+                }
             }
         }
-        var mask_arr_f32 = try Array.fromData(self.allocator, f32, mask_f32, &[_]i32{ 1, 1, t_i32, pre_offset + t_i32 });
-        defer mask_arr_f32.deinit();
-        var attn_mask = try ops.astype(self.ctx, mask_arr_f32, .bfloat16);
+        var attn_mask = if (all_sparse)
+            try Array.zeros(self.allocator, &[_]i32{ 1, 1, 1, 1 }, .bfloat16)
+        else blk_m: {
+            const kv_len_u: usize = @intCast(pre_offset + t_i32);
+            const mask_f32 = try self.allocator.alloc(f32, t_len * kv_len_u);
+            defer self.allocator.free(mask_f32);
+            const neg_inf = -std.math.inf(f32);
+            const pre_u: usize = @intCast(pre_offset);
+            for (0..t_len) |r| {
+                const row_base = r * kv_len_u;
+                @memset(mask_f32[row_base .. row_base + pre_u], 0.0);
+                @memset(mask_f32[row_base + pre_u .. row_base + kv_len_u], neg_inf);
+                var cur: i32 = @intCast(r);
+                while (cur >= 0) {
+                    mask_f32[row_base + pre_u + @as(usize, @intCast(cur))] = 0.0;
+                    cur = row_parent[@intCast(cur)];
+                }
+            }
+            var mask_arr_f32 = try Array.fromData(self.allocator, f32, mask_f32, &[_]i32{ 1, 1, t_i32, pre_offset + t_i32 });
+            defer mask_arr_f32.deinit();
+            break :blk_m try ops.astype(self.ctx, mask_arr_f32, .bfloat16);
+        };
         errdefer attn_mask.deinit();
 
         var tree_spec: TreeVerifySpec = .{
@@ -5034,16 +5449,46 @@ pub const Qwen4ServingModel = struct {
             return;
         }
 
-        const ctx = self.ctx;
         const pre_snap = &v.pre_snap.?;
-        self.rope_delta = pre_snap.rope_delta;
+        try self.commitVerifyTreeOnStates(self.states, &self.rope_delta, pre_snap, v.replay_cache, v.ids, accepted_path);
+    }
+
+    fn commitVerifyTreeOnStates(
+        self: *Qwen4ServingModel,
+        states: []LayerState,
+        rope_delta_out: *i32,
+        pre_snap: *const Qwen4StateSnapshot,
+        replay_cache: []const LayerVerifyCache,
+        ids: []const u32,
+        accepted_path: []const usize,
+    ) !void {
+        if (accepted_path.len == 0) {
+            try self.restoreStates(states, rope_delta_out, pre_snap);
+            return;
+        }
+        const acc_len = accepted_path.len;
+        const acc_i: i32 = @intCast(acc_len);
+        const t_i: i32 = @intCast(ids.len);
+
+        var acc_ids_buf: [16]u32 = undefined;
+        var path_i32_buf: [16]i32 = undefined;
+        var is_seq = true;
+        for (accepted_path, 0..) |row, j| {
+            acc_ids_buf[j] = ids[row];
+            path_i32_buf[j] = @intCast(row);
+            if (row != j) is_seq = false;
+        }
+        const acc_ids = acc_ids_buf[0..acc_len];
+
+        const ctx = self.ctx;
+        rope_delta_out.* = pre_snap.rope_delta;
         var path_arr = try Array.fromData(self.allocator, i32, path_i32_buf[0..acc_len], &[_]i32{acc_i});
         defer path_arr.deinit();
 
         for (self.layers, 0..) |*layer, li| {
             const pre = &pre_snap.layers[li];
-            const st = &self.states[li];
-            const rc = &v.replay_cache[li];
+            const st = &states[li];
+            const rc = &replay_cache[li];
 
             // 1. PLE commit (layer 1)
             if (layer.ple) |*ple| {
@@ -5200,7 +5645,7 @@ pub const Qwen4ServingModel = struct {
                             fa.rotary_dims,
                             fa.rope_theta,
                             fa.rms_norm_eps,
-                            self.rope_delta,
+                            rope_delta_out.*,
                             null,
                         );
                     }
@@ -5208,6 +5653,242 @@ pub const Qwen4ServingModel = struct {
                 },
             }
         }
+    }
+
+    fn buildTreeVerifySpecForStates(
+        self: *Qwen4ServingModel,
+        states: []const LayerState,
+        rope_delta: i32,
+        parents: []const i32,
+        row_parent_buf: *[16]i32,
+        row_depth_buf: *[16]i32,
+    ) !TreeVerifySpec {
+        const n = parents.len;
+        if (n + 1 > 16) return error.InvalidTreeShape;
+        const t_len: usize = n + 1;
+        const t_i32: i32 = @intCast(t_len);
+
+        row_parent_buf[0] = -1;
+        row_depth_buf[0] = 0;
+        for (0..n) |i| {
+            const p = parents[i];
+            const rp: i32 = if (p < 0) 0 else p + 1;
+            if (rp < 0 or @as(usize, @intCast(rp)) >= i + 1) return error.InvalidTreeShape;
+            row_parent_buf[i + 1] = rp;
+            row_depth_buf[i + 1] = row_depth_buf[@intCast(rp)] + 1;
+        }
+        const row_parent = row_parent_buf[0..t_len];
+        const row_depth = row_depth_buf[0..t_len];
+
+        var conv_anc_buf: [16 * 4]i32 = undefined;
+        for (0..t_len) |r| {
+            for (0..4) |j| {
+                var cur: i32 = @intCast(r);
+                var steps: usize = 3 - j;
+                while (cur >= 0 and steps > 0) : (steps -= 1) {
+                    cur = row_parent[@intCast(cur)];
+                }
+                conv_anc_buf[r * 4 + j] = if (cur >= 0) cur else -1 - @as(i32, @intCast(steps));
+            }
+        }
+
+        var tape_buf: [64]i32 = undefined;
+        const tape_len = buildHeavyLightDfsTape(row_parent, &tape_buf);
+
+        var pre_offset: i32 = 0;
+        var rotary_dims: usize = 64;
+        var rope_theta: f32 = 10_000_000.0;
+        for (self.layers, 0..) |*layer, li| {
+            if (layer.mixer == .full) {
+                pre_offset = states[li].full.offset;
+                rotary_dims = @intCast(layer.mixer.full.rotary_dims);
+                rope_theta = layer.mixer.full.rope_theta;
+                break;
+            }
+        }
+        var pos_buf: [16]i32 = undefined;
+        for (0..t_len) |r| pos_buf[r] = pre_offset + rope_delta + row_depth[r];
+        const pos_sl = pos_buf[0..t_len];
+
+        var conv_anc = try Array.fromData(self.allocator, i32, conv_anc_buf[0 .. t_len * 4], &[_]i32{ t_i32, 4 });
+        errdefer conv_anc.deinit();
+        var dfs_tape = try Array.fromData(self.allocator, i32, tape_buf[0..tape_len], &[_]i32{@intCast(tape_len)});
+        errdefer dfs_tape.deinit();
+        var dfs_len = try Array.fromData(self.allocator, i32, &[_]i32{@intCast(tape_len)}, &[_]i32{1});
+        errdefer dfs_len.deinit();
+
+        var tree_mrope = try qsa_mod.buildMropeCosSin(
+            self.allocator,
+            .{ pos_sl, pos_sl, pos_sl },
+            .{ 11, 11, 10 },
+            rotary_dims,
+            rope_theta,
+        );
+        errdefer tree_mrope.deinit();
+
+        var all_sparse = true;
+        for (self.layers, 0..) |*layer, li| {
+            if (layer.mixer == .full) {
+                const fa = &layer.mixer.full;
+                const n_comp = @divTrunc(pre_offset, fa.idx_compress_ratio);
+                if (pre_offset + t_i32 <= fa.idx_budget or states[li].full.qsa.block_k == null or n_comp <= fa.idx_block_topk) {
+                    all_sparse = false;
+                    break;
+                }
+            }
+        }
+        var attn_mask = if (all_sparse)
+            try Array.zeros(self.allocator, &[_]i32{ 1, 1, 1, 1 }, .bfloat16)
+        else blk_m: {
+            const kv_len_u: usize = @intCast(pre_offset + t_i32);
+            const mask_f32 = try self.allocator.alloc(f32, t_len * kv_len_u);
+            defer self.allocator.free(mask_f32);
+            const neg_inf = -std.math.inf(f32);
+            const pre_u: usize = @intCast(pre_offset);
+            for (0..t_len) |r| {
+                const row_base = r * kv_len_u;
+                @memset(mask_f32[row_base .. row_base + pre_u], 0.0);
+                @memset(mask_f32[row_base + pre_u .. row_base + kv_len_u], neg_inf);
+                var cur: i32 = @intCast(r);
+                while (cur >= 0) {
+                    mask_f32[row_base + pre_u + @as(usize, @intCast(cur))] = 0.0;
+                    cur = row_parent[@intCast(cur)];
+                }
+            }
+            var mask_arr_f32 = try Array.fromData(self.allocator, f32, mask_f32, &[_]i32{ 1, 1, t_i32, pre_offset + t_i32 });
+            defer mask_arr_f32.deinit();
+            break :blk_m try ops.astype(self.ctx, mask_arr_f32, .bfloat16);
+        };
+        errdefer attn_mask.deinit();
+
+        return .{
+            .row_parent = row_parent,
+            .row_depth = row_depth,
+            .conv_anc = conv_anc,
+            .dfs_tape = dfs_tape,
+            .dfs_len = dfs_len,
+            .attn_mask = attn_mask,
+            .tree_mrope = tree_mrope,
+        };
+    }
+
+    pub fn forwardVerifyTreePair(
+        self: *Qwen4ServingModel,
+        states_b: []LayerState,
+        rope_delta_b: i32,
+        toks_a: []const u32,
+        pars_a: []const i32,
+        anchor_a: u32,
+        toks_b: []const u32,
+        pars_b: []const i32,
+        anchor_b: u32,
+        tap_ids: ?[]const usize,
+    ) !Qwen4PairVerifyOut {
+        if (pars_a.len != toks_a.len or pars_b.len != toks_b.len) return error.InvalidTreeShape;
+        const s_a = toks_a.len + 1;
+        const s_b = toks_b.len + 1;
+        if (s_a > 16 or s_b > 16 or s_a + s_b > 16) return error.InvalidTreeShape;
+
+        const ids_a = try self.allocator.alloc(u32, s_a);
+        errdefer self.allocator.free(ids_a);
+        ids_a[0] = anchor_a;
+        @memcpy(ids_a[1..], toks_a);
+
+        const ids_b = try self.allocator.alloc(u32, s_b);
+        errdefer self.allocator.free(ids_b);
+        ids_b[0] = anchor_b;
+        @memcpy(ids_b[1..], toks_b);
+
+        var ids_ab_buf: [16]u32 = undefined;
+        @memcpy(ids_ab_buf[0..s_a], ids_a);
+        @memcpy(ids_ab_buf[s_a .. s_a + s_b], ids_b);
+        const ids_ab = ids_ab_buf[0 .. s_a + s_b];
+
+        var pre_snap_a = try self.snapshotVerifyPreStates(self.states, self.rope_delta);
+        errdefer {
+            self.restoreStates(self.states, &self.rope_delta, &pre_snap_a) catch {};
+            pre_snap_a.deinit();
+        }
+        var rd_b = rope_delta_b;
+        var pre_snap_b = try self.snapshotVerifyPreStates(states_b, rope_delta_b);
+        errdefer {
+            self.restoreStates(states_b, &rd_b, &pre_snap_b) catch {};
+            pre_snap_b.deinit();
+        }
+
+        const rc_a = try self.allocator.alloc(LayerVerifyCache, self.layers.len);
+        @memset(rc_a, .{});
+        errdefer {
+            for (rc_a) |*rc| rc.deinit();
+            self.allocator.free(rc_a);
+        }
+        const rc_b = try self.allocator.alloc(LayerVerifyCache, self.layers.len);
+        @memset(rc_b, .{});
+        errdefer {
+            for (rc_b) |*rc| rc.deinit();
+            self.allocator.free(rc_b);
+        }
+
+        var rp_a: [16]i32 = undefined;
+        var rd_a_buf: [16]i32 = undefined;
+        var tree_a = try self.buildTreeVerifySpecForStates(self.states, self.rope_delta, pars_a, &rp_a, &rd_a_buf);
+        defer tree_a.deinit();
+
+        var rp_b: [16]i32 = undefined;
+        var rd_b_buf: [16]i32 = undefined;
+        var tree_b = try self.buildTreeVerifySpecForStates(states_b, rope_delta_b, pars_b, &rp_b, &rd_b_buf);
+        defer tree_b.deinit();
+
+        var tap_opt: ?HiddenTap = if (tap_ids) |tids| HiddenTap.init(tids) else null;
+        defer if (tap_opt) |*t| t.deinit();
+
+        verify_qmm.arm();
+        defer verify_qmm.disarm();
+
+        var h0 = try self.embedLookup(ids_ab);
+        defer h0.deinit();
+        var logits = try self.forwardFromEmbedPair(
+            h0,
+            ids_a,
+            ids_b,
+            self.states,
+            states_b,
+            self.rope_delta,
+            rope_delta_b,
+            if (tap_opt != null) &tap_opt.? else null,
+            rc_a,
+            rc_b,
+            &tree_a,
+            &tree_b,
+        );
+        errdefer logits.deinit();
+
+        const th = if (tap_opt) |*t| try t.finish(self.ctx) else null;
+        return .{
+            .logits = logits,
+            .tap_hidden = th,
+            .s_a = s_a,
+            .s_b = s_b,
+            .pre_snap_a = pre_snap_a,
+            .pre_snap_b = pre_snap_b,
+            .replay_cache_a = rc_a,
+            .replay_cache_b = rc_b,
+            .ids_a = ids_a,
+            .ids_b = ids_b,
+            .allocator = self.allocator,
+        };
+    }
+
+    pub fn commitVerifyTreePair(
+        self: *Qwen4ServingModel,
+        v: *Qwen4PairVerifyOut,
+        states_b: []LayerState,
+        rope_delta_b_out: *i32,
+        path_a: []const usize,
+        path_b: []const usize,
+    ) !void {
+        try self.commitVerifyTreeOnStates(self.states, &self.rope_delta, &v.pre_snap_a, v.replay_cache_a, v.ids_a, path_a);
+        try self.commitVerifyTreeOnStates(states_b, rope_delta_b_out, &v.pre_snap_b, v.replay_cache_b, v.ids_b, path_b);
     }
 
     fn embedLookup(self: *const Qwen4ServingModel, ids: []const u32) !Array {
@@ -5770,6 +6451,152 @@ pub const Qwen4ServingModel = struct {
             defer last_h.deinit();
             return self.lm_head.apply(self.ctx, last_h);
         }
+
+        return self.lm_head.apply(self.ctx, final_mix.mixed);
+    }
+
+    fn forwardFromEmbedPair(
+        self: *Qwen4ServingModel,
+        h0: Array,
+        ids_a: []const u32,
+        ids_b: []const u32,
+        states_a: []LayerState,
+        states_b: []LayerState,
+        rope_delta_a: i32,
+        rope_delta_b: i32,
+        tap: ?*HiddenTap,
+        rc_a: []LayerVerifyCache,
+        rc_b: []LayerVerifyCache,
+        tree_a: *const TreeVerifySpec,
+        tree_b: *const TreeVerifySpec,
+    ) !Array {
+        self.native_states_evaled = false;
+        const s_a: i32 = @intCast(ids_a.len);
+        const s_b: i32 = @intCast(ids_b.len);
+        const s_tot: i32 = s_a + s_b;
+        const hyper_w: i32 = @intCast(self.cfg.hc_count * self.cfg.hidden_size);
+
+        var h = try ops.tile(self.ctx, h0, &[_]i32{ 1, 1, @intCast(self.cfg.hc_count) });
+        errdefer h.deinit();
+        var pre_normed: ?Array = null;
+        defer if (pre_normed) |*pn| pn.deinit();
+
+        for (self.layers, 0..) |*layer, li| {
+            if (layer.ple) |*ple| {
+                if (pre_normed) |*pn| {
+                    pn.deinit();
+                    pre_normed = null;
+                }
+                var h_a = try ops.slice(self.ctx, h, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, s_a, hyper_w }, &[_]i32{ 1, 1, 1 });
+                defer h_a.deinit();
+                var h_b = try ops.slice(self.ctx, h, &[_]i32{ 0, s_a, 0 }, &[_]i32{ 1, s_tot, hyper_w }, &[_]i32{ 1, 1, 1 });
+                defer h_b.deinit();
+
+                var ple_a = try ple.forwardCapturePrefetchedTree(self.allocator, self.ctx, h_a, ids_a, &states_a[li].ple.?, &rc_a[li].ple_c_in, null, tree_a.row_parent);
+                defer ple_a.deinit();
+                var ple_b = try ple.forwardCapturePrefetchedTree(self.allocator, self.ctx, h_b, ids_b, &states_b[li].ple.?, &rc_b[li].ple_c_in, null, tree_b.row_parent);
+                defer ple_b.deinit();
+
+                const h_ple = try shape_mod.concatenateAxis(self.ctx, &[_]Array{ ple_a, ple_b }, 1);
+                h.deinit();
+                h = h_ple;
+            }
+
+            var attn_mix = if (pre_normed) |*pn| blk: {
+                const m = try layer.attn_hc.forwardFromNormed(self.ctx, pn.*);
+                pn.deinit();
+                pre_normed = null;
+                break :blk m;
+            } else try layer.attn_hc.forward(self.ctx, h);
+            defer attn_mix.deinit();
+            if (tap) |t| try t.maybeCapture(self.ctx, li, attn_mix.mixed);
+
+            var attn_out = switch (layer.mixer) {
+                .linear => |*lin| blk_lin: {
+                    var in_all = try lin.in_proj_all.apply(self.ctx, attn_mix.mixed);
+                    defer in_all.deinit();
+                    const d_in = in_all.shape()[2];
+                    var in_a = try ops.slice(self.ctx, in_all, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, s_a, d_in }, &[_]i32{ 1, 1, 1 });
+                    defer in_a.deinit();
+                    var in_b = try ops.slice(self.ctx, in_all, &[_]i32{ 0, s_a, 0 }, &[_]i32{ 1, s_tot, d_in }, &[_]i32{ 1, 1, 1 });
+                    defer in_b.deinit();
+
+                    var flat_a = try lin.forwardBodyWithInAll(self.allocator, self.ctx, in_a, s_a, &states_a[li].gdn, &rc_a[li], tree_a);
+                    defer flat_a.deinit();
+                    var flat_b = try lin.forwardBodyWithInAll(self.allocator, self.ctx, in_b, s_b, &states_b[li].gdn, &rc_b[li], tree_b);
+                    defer flat_b.deinit();
+
+                    var flat_ab = try shape_mod.concatenateAxis(self.ctx, &[_]Array{ flat_a, flat_b }, 1);
+                    defer flat_ab.deinit();
+                    break :blk_lin try lin.out_proj.apply(self.ctx, flat_ab);
+                },
+                .full => |*fa| blk_fa: {
+                    var all_proj = try fa.qkv_idx_proj.apply(self.ctx, attn_mix.mixed);
+                    defer all_proj.deinit();
+                    const d_ap = all_proj.shape()[2];
+                    var ap_a = try ops.slice(self.ctx, all_proj, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, s_a, d_ap }, &[_]i32{ 1, 1, 1 });
+                    defer ap_a.deinit();
+                    var ap_b = try ops.slice(self.ctx, all_proj, &[_]i32{ 0, s_a, 0 }, &[_]i32{ 1, s_tot, d_ap }, &[_]i32{ 1, 1, 1 });
+                    defer ap_b.deinit();
+
+                    var body_a = try fa.forwardBodyWithAllProjTree(self.allocator, self.ctx, ap_a, &states_a[li].full, rope_delta_a, &rc_a[li], tree_a);
+                    defer body_a.deinit();
+                    var body_b = try fa.forwardBodyWithAllProjTree(self.allocator, self.ctx, ap_b, &states_b[li].full, rope_delta_b, &rc_b[li], tree_b);
+                    defer body_b.deinit();
+
+                    var body_ab = try shape_mod.concatenateAxis(self.ctx, &[_]Array{ body_a, body_b }, 1);
+                    defer body_ab.deinit();
+                    break :blk_fa try fa.o_proj.apply(self.ctx, body_ab);
+                },
+            };
+            defer attn_out.deinit();
+
+            const attn_pair = try layer.attn_hc.combineAndNorm(self.ctx, h, attn_out, attn_mix.inject.?, layer.mlp_hc.hc_norm);
+            h.deinit();
+            h = attn_pair[0];
+            var mlp_normed = attn_pair[1];
+
+            var mlp_mix = try layer.mlp_hc.forwardFromNormed(self.ctx, mlp_normed);
+            mlp_normed.deinit();
+            defer mlp_mix.deinit();
+
+            var moe_out = try layer.moe.forward(self.ctx, mlp_mix.mixed);
+            defer moe_out.deinit();
+
+            const next_w: ?Array = if (li + 1 < self.layers.len)
+                (if (self.layers[li + 1].ple == null) self.layers[li + 1].attn_hc.hc_norm else null)
+            else
+                self.final_mixer.hc_norm;
+
+            if (next_w) |nw| {
+                const mlp_pair = try layer.mlp_hc.combineAndNorm(self.ctx, h, moe_out, mlp_mix.inject.?, nw);
+                h.deinit();
+                h = mlp_pair[0];
+                pre_normed = mlp_pair[1];
+            } else {
+                const h_after_mlp = try layer.mlp_hc.combine(self.ctx, h, moe_out, mlp_mix.inject.?);
+                h.deinit();
+                h = h_after_mlp;
+            }
+
+            if ((li & 3) == 1) {
+                const vec = c.c.mlx_vector_array_new();
+                defer _ = c.c.mlx_vector_array_free(vec);
+                try c.check(c.c.mlx_vector_array_append_value(vec, h.inner));
+                if (pre_normed) |pn| try c.check(c.c.mlx_vector_array_append_value(vec, pn.inner));
+                _ = c.c.mlx_async_eval(vec);
+            }
+        }
+
+        var final_mix = if (pre_normed) |*pn| blk: {
+            const m = try self.final_mixer.forwardFromNormed(self.ctx, pn.*);
+            pn.deinit();
+            pre_normed = null;
+            break :blk m;
+        } else try self.final_mixer.forward(self.ctx, h);
+        h.deinit();
+        defer final_mix.deinit();
+        if (tap) |t| try t.maybeCapture(self.ctx, self.layers.len, final_mix.mixed);
 
         return self.lm_head.apply(self.ctx, final_mix.mixed);
     }

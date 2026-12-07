@@ -1,0 +1,93 @@
+{
+  "timestamp_utc": "2026-12-07T08:03:17.514992+00:00",
+  "harness": "codex",
+  "label": "dmlx-v0.0.12-qwen4-opt2",
+  "base_url": "http://127.0.0.1:8089/v1",
+  "model": "Qwen4-35B-A3B-4bit",
+  "thinking": "low",
+  "hardware": {
+    "chip": "Apple M4 Pro",
+    "memory": "48 GB",
+    "os": "macOS-26.6.2-arm64-arm-64bit-Mach-O"
+  },
+  "summary": {
+    "passed": 3,
+    "total": 4,
+    "pass_rate_pct": 75.0,
+    "total_wall_time_s": 211.2,
+    "avg_wall_time_s": 52.8,
+    "total_turns": 4,
+    "total_tool_calls": 14,
+    "total_prompt_tokens": 267551,
+    "total_completion_tokens": 9131,
+    "peak_rss_gb": 9.21
+  },
+  "tasks": [
+    {
+      "task_id": "bugfix_lru_cache",
+      "title": "Fix 3 bugs in TTL LRU Cache",
+      "passed": true,
+      "wall_time_s": 55.09,
+      "turns": 1,
+      "tool_calls": 5,
+      "prompt_tokens": 91812,
+      "completion_tokens": 2258,
+      "effective_tok_s": 40.99,
+      "pi_exit_code": 0,
+      "verify_exit_code": 0,
+      "error": "",
+      "tool_breakdown": {
+        "command_execution": 5
+      }
+    },
+    {
+      "task_id": "refactor_csv_pipeline",
+      "title": "Fix CSV quoting & add monthly revenue rollup",
+      "passed": true,
+      "wall_time_s": 29.28,
+      "turns": 1,
+      "tool_calls": 5,
+      "prompt_tokens": 89717,
+      "completion_tokens": 841,
+      "effective_tok_s": 28.72,
+      "pi_exit_code": 0,
+      "verify_exit_code": 0,
+      "error": "",
+      "tool_breakdown": {
+        "command_execution": 5
+      }
+    },
+    {
+      "task_id": "debug_circuit_breaker",
+      "title": "Fix retry policy & circuit breaker state machine",
+      "passed": false,
+      "wall_time_s": 24.85,
+      "turns": 1,
+      "tool_calls": 0,
+      "prompt_tokens": 27180,
+      "completion_tokens": 585,
+      "effective_tok_s": 23.54,
+      "pi_exit_code": 0,
+      "verify_exit_code": 1,
+      "error": "",
+      "tool_breakdown": {}
+    },
+    {
+      "task_id": "implement_mini_router",
+      "title": "Implement HTTP router with params & 405 detection",
+      "passed": true,
+      "wall_time_s": 101.98,
+      "turns": 1,
+      "tool_calls": 4,
+      "prompt_tokens": 58842,
+      "completion_tokens": 5447,
+      "effective_tok_s": 53.41,
+      "pi_exit_code": 0,
+      "verify_exit_code": 0,
+      "error": "",
+      "tool_breakdown": {
+        "command_execution": 4
+      }
+    }
+  ]
+}
