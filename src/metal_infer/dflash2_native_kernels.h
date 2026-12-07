@@ -545,62 +545,13 @@ kernel void df2_qmm_k4096(
     const device bfloat16_t* scales [[buffer(2)]],
     const device bfloat16_t* biases [[buffer(3)]],
     device bfloat16_t* y            [[buffer(4)]],
-    constant int* dims              [[buffer(5)]],
+    constant int* dims              [[buffer(5)]], // [M, out_stride, n_off, out_off]
     uint sgid                       [[simdgroup_index_in_threadgroup]],
     uint lane                       [[thread_index_in_simdgroup]],
     uint tgx                        [[threadgroup_position_in_grid]]
 ) {
-    constexpr int K = 4096, WK = 16, BK = 128, GS = 64, TN = 2, BN = 16;
-    constexpr long ROW_BYTES = long(K) / 2;
-    constexpr int GROUPS = K / GS;
-    const int M = dims[0], N = dims[1];
-    const uint qid = lane >> 2;
-    const uint fm = (qid & 4) | ((lane >> 1) & 3);
-    const uint fn_ = ((qid & 2) << 1) | ((lane & 1) << 1);
-    const long y_col = long(tgx) * BN;
-    const bool r0 = int(fn_) < M;
-    const bool r1 = int(fn_) + 1 < M;
-    const device uchar* wl = (const device uchar*)w_q + (y_col + long(fm)) * ROW_BYTES + 8 * fn_;
-    const device bfloat16_t* x0 = x + min(int(fn_), M - 1) * K + 16 * fm;
-    const device bfloat16_t* x1 = x + min(int(fn_) + 1, M - 1) * K + 16 * fm;
-
-    simdgroup_matrix<float, 8, 8> acc0 = simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_matrix<float, 8, 8> acc1 = simdgroup_matrix<float, 8, 8>(0.0f);
-    const int g_off = int(fn_) >> 2;
-    const long sb_base = (y_col + long(fm)) * GROUPS + g_off;
-
-    for (int k = int(sgid) * BK; k < K; k += WK * BK) {
-        const vec<bfloat16_t, 8> xa0 = *((const device vec<bfloat16_t, 8>*)(x0 + k));
-        const vec<bfloat16_t, 8> xb0 = *((const device vec<bfloat16_t, 8>*)(x0 + k + 8));
-        const vec<bfloat16_t, 8> xa1 = *((const device vec<bfloat16_t, 8>*)(x1 + k));
-        const vec<bfloat16_t, 8> xb1 = *((const device vec<bfloat16_t, 8>*)(x1 + k + 8));
-        const int kg = k / GS;
-        const uint4 wq0 = *((const device uint4*)(wl + 0 * ROW_BYTES + k / 2));
-        const uint4 wq1 = *((const device uint4*)(wl + 8 * ROW_BYTES + k / 2));
-        const float sc0 = float(scales[sb_base + 0 * GROUPS + kg]);
-        const float bs0 = float(biases[sb_base + 0 * GROUPS + kg]);
-        const float sc1 = float(scales[sb_base + 8 * GROUPS + kg]);
-        const float bs1 = float(biases[sb_base + 8 * GROUPS + kg]);
-        DF2_MMA_STEP(acc0, wq0, sc0, bs0, xa0, xa1, xb0, xb1);
-        DF2_MMA_STEP(acc1, wq1, sc1, bs1, xa0, xa1, xb0, xb1);
-    }
-    threadgroup float2 part[15 * 2 * 32];
-    if (sgid > 0) {
-        part[((int(sgid) - 1) * TN + 0) * 32 + int(lane)] = float2(acc0.thread_elements()[0], acc0.thread_elements()[1]);
-        part[((int(sgid) - 1) * TN + 1) * 32 + int(lane)] = float2(acc1.thread_elements()[0], acc1.thread_elements()[1]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sgid == 0) {
-        float2 t0 = float2(acc0.thread_elements()[0], acc0.thread_elements()[1]);
-        float2 t1 = float2(acc1.thread_elements()[0], acc1.thread_elements()[1]);
-        #pragma unroll
-        for (int wk = 0; wk < WK - 1; ++wk) {
-            t0 += part[(wk * TN + 0) * 32 + int(lane)];
-            t1 += part[(wk * TN + 1) * 32 + int(lane)];
-        }
-        if (r0) { y[long(fn_) * N + y_col + 0 + long(fm)] = bfloat16_t(t0.x); y[long(fn_) * N + y_col + 8 + long(fm)] = bfloat16_t(t1.x); }
-        if (r1) { y[(long(fn_) + 1) * N + y_col + 0 + long(fm)] = bfloat16_t(t0.y); y[(long(fn_) + 1) * N + y_col + 8 + long(fm)] = bfloat16_t(t1.y); }
-    }
+    threadgroup float2 part[7 * 4 * 32];
+    df2_mma_bn32_impl<4096, 8, bfloat16_t>(x, w_q, scales, biases, y, part, dims[0], dims[1], dims[2], dims[3], sgid, lane, tgx);
 }
 
 // Fused SwiGLU: silu(x @ gate^T) * (x @ up^T), BN=16, WK=8, K=5120

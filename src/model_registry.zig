@@ -2414,7 +2414,7 @@ pub const Qwen38VTableAdapter = struct {
 
         var tap = qwen38.Qwen38ServingModel.HiddenTap.init(&m.cfg.target_layer_ids);
         errdefer tap.deinit();
-        const res = try self.model.forwardTokensCoreTap(ids, .all, true, &tap);
+        const res = try self.model.forwardTokensCoreTap(ids, .last, true, &tap);
         defer res.logits.deinit();
         defer res.hidden.?.deinit();
 
@@ -2577,7 +2577,7 @@ pub const Qwen38VTableAdapter = struct {
         return true;
     }
 
-    const df2_vocab_split_fast: i32 = 98304;
+    const df2_vocab_split_fast: i32 = 49152;
     const df2_vocab_split: i32 = 148288;
     const df2_vocab_trail: i32 = 248000;
 
@@ -2888,8 +2888,9 @@ pub const Qwen38VTableAdapter = struct {
         const usable_prefix = if (suppress) 0 else snap_plen;
 
         var tap = qwen38.Qwen38ServingModel.HiddenTap.init(&qwen38.Qwen38ServingModel.dflash2_tap_layer_ids);
+        tap.max_rows = window;
         errdefer tap.deinit();
-        const res = try self.model.forwardTokensCoreTap(ids, .all, true, &tap);
+        const res = try self.model.forwardTokensCoreTap(ids, .last, true, &tap);
         defer res.logits.deinit();
         defer res.hidden.?.deinit();
 
@@ -2907,7 +2908,7 @@ pub const Qwen38VTableAdapter = struct {
         }
         if (try tap.finish(ctx)) |rows| {
             defer rows.deinit();
-            try self.df2_ctx.?.observe(rows);
+            try self.df2_ctx.?.observeAt(rows, tap.dropped_rows);
         }
         // Build the drafter rings in prefill, so round 1 does not pay for them.
         for (0..m.cfg.num_hidden_layers) |l| {
@@ -2924,13 +2925,18 @@ pub const Qwen38VTableAdapter = struct {
         defer flat.deinit();
         const logits = try ops.astype(ctx, flat, .float32);
         errdefer logits.deinit();
-        const hidden_dim: i32 = res.hidden.?.shape()[2];
-        const L: i32 = res.hidden.?.shape()[1];
-        const hrow = try ops.slice(ctx, res.hidden.?, &[_]i32{ 0, L - 1, 0 }, &[_]i32{ 1, L, hidden_dim }, &[_]i32{ 1, 1, 1 });
-        defer hrow.deinit();
-        const hflat = try ops.reshape(ctx, hrow, &[_]i32{ 1, hidden_dim });
-        defer hflat.deinit();
-        const hidden = try ops.copy(ctx, hflat);
+        const hshape = res.hidden.?.shape();
+        const hidden = if (hshape.len == 2)
+            try ops.copy(ctx, res.hidden.?)
+        else blk: {
+            const hidden_dim: i32 = hshape[2];
+            const L: i32 = hshape[1];
+            const hrow = try ops.slice(ctx, res.hidden.?, &[_]i32{ 0, L - 1, 0 }, &[_]i32{ 1, L, hidden_dim }, &[_]i32{ 1, 1, 1 });
+            defer hrow.deinit();
+            const hflat = try ops.reshape(ctx, hrow, &[_]i32{ 1, hidden_dim });
+            defer hflat.deinit();
+            break :blk try ops.copy(ctx, hflat);
+        };
         return .{ .logits = logits, .hidden = hidden };
     }
 
@@ -4509,10 +4515,10 @@ fn llavaLoader(
 // Tests
 // ============================================================
 
-test "DFlash2 vocab tiers fall back from 96K to 148K to full" {
+test "DFlash2 vocab tiers fall back from 48K to 148K to full" {
     const select = Qwen38VTableAdapter.df2NativeVocabSplitForTokens;
-    try std.testing.expectEqual(@as(i32, 98304), select(42, &.{ 100, 200 }));
-    try std.testing.expectEqual(@as(i32, 98304), select(248000, &.{42}));
+    try std.testing.expectEqual(@as(i32, 49152), select(42, &.{ 100, 200 }));
+    try std.testing.expectEqual(@as(i32, 49152), select(248000, &.{42}));
     try std.testing.expectEqual(@as(i32, 148288), select(100000, &.{42}));
     try std.testing.expectEqual(@as(i32, 148288), select(42, &.{ 100, 100000 }));
     try std.testing.expectEqual(@as(i32, 0), select(148288, &.{42}));
