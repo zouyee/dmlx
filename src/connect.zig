@@ -117,6 +117,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
             std.debug.print("\nRe-run with 'dmlx connect --all --apply' to write all {d} detected configs (model: {s}).\n", .{ wired, model_id });
         } else {
             std.debug.print("\nWired {d} detected agent harness(es) to http://127.0.0.1:{d} (model: {s}).\n", .{ wired, port, model_id });
+            if (isServerLive(allocator, io, port)) {
+                std.debug.print("  server: RUNNING on http://127.0.0.1:{d} (ready to use!)\n", .{port});
+            } else {
+                std.debug.print("  server: not running yet — start with: dmlx serve -d --port {d}\n", .{port});
+            }
         }
         return 0;
     }
@@ -145,6 +150,21 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
 fn usage() u8 {
     std.debug.print("usage: dmlx connect [--all|claude-code|codex|pi|opencode|aider|cline|dsh] [--model <name>] [--apply] [--port <n>]\n", .{});
     return 1;
+}
+
+fn isServerLive(allocator: std.mem.Allocator, io: std.Io, port: u16) bool {
+    const url = std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/health", .{port}) catch return false;
+    defer allocator.free(url);
+    const res = std.process.run(allocator, io, .{
+        .argv = &.{ "curl", "-fsS", "--max-time", "1", url },
+        .stdout_limit = .limited(1 << 12),
+    }) catch return false;
+    allocator.free(res.stdout);
+    allocator.free(res.stderr);
+    return switch (res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
 }
 
 fn which(allocator: std.mem.Allocator, io: std.Io, exe: []const u8) !bool {

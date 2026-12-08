@@ -142,10 +142,12 @@ fn pullEntry(allocator: std.mem.Allocator, io: std.Io, entry: *const catalog.Ent
     try std.Io.Dir.cwd().createDirPath(io, dest_dir);
 
     var done: usize = 0;
+    var done_bytes: u64 = 0;
     for (parsed_tree.value) |fe| {
         if (!wantFile(fe)) continue;
         done += 1;
-        try downloadFile(allocator, io, entry, dest_dir, fe, done, file_count, force);
+        try downloadFile(allocator, io, entry, dest_dir, fe, done, file_count, done_bytes, total_bytes, force);
+        done_bytes += fe.size;
     }
 
     if (!catalog.isCompleteInstall(io, dest_dir, entry)) {
@@ -204,6 +206,8 @@ fn downloadFile(
     fe: TreeEntry,
     index: usize,
     total: usize,
+    done_bytes: u64,
+    total_bytes: u64,
     force: bool,
 ) !void {
     if (!isSafeRelativePath(fe.path)) {
@@ -246,13 +250,20 @@ fn downloadFile(
     defer allocator.free(part_path);
 
     std.debug.print(
-        "[{d}/{d}] {s} ({d:.2} GB)\n",
-        .{ index, total, fe.path, @as(f64, @floatFromInt(fe.size)) / (1 << 30) },
+        "[{d}/{d} · {d:.1}/{d:.1} GB] {s} ({d:.2} GB)\n",
+        .{
+            index,
+            total,
+            @as(f64, @floatFromInt(done_bytes)) / (1 << 30),
+            @as(f64, @floatFromInt(total_bytes)) / (1 << 30),
+            fe.path,
+            @as(f64, @floatFromInt(fe.size)) / (1 << 30),
+        },
     );
-    // curl -C - resumes a partial .part file; stderr stays attached so the
-    // progress meter reaches the user's terminal.
+    // curl -C - resumes a partial .part file; --progress-bar renders a clean
+    // single-line terminal progress bar instead of curl's dense 12-column table.
     var child = try std.process.spawn(io, .{
-        .argv = &.{ "curl", "-fL", "--retry", "3", "-C", "-", "-o", part_path, url },
+        .argv = &.{ "curl", "-fL", "--progress-bar", "--retry", "3", "-C", "-", "-o", part_path, url },
     });
     const term = try child.wait(io);
     switch (term) {

@@ -157,7 +157,8 @@ pub fn find(name: []const u8) ?*const Entry {
     return null;
 }
 
-/// Directory where pulled models live: $DMLX_MODEL_HOME or
+/// Directory where pulled models live: $DMLX_MODEL_HOME, then saved
+/// ~/.cache/dmlx/model_home (written by `dmlx setup --dir`), else
 /// ~/.cache/dmlx/models. Caller owns the returned slice.
 pub fn modelsDir(allocator: std.mem.Allocator) ![]u8 {
     if (std.c.getenv("DMLX_MODEL_HOME")) |p| {
@@ -165,7 +166,43 @@ pub fn modelsDir(allocator: std.mem.Allocator) ![]u8 {
         if (sp.len > 0) return allocator.dupe(u8, sp);
     }
     const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
+    const cfg_path = try std.fs.path.join(allocator, &.{ home, ".cache", "dmlx", "model_home" });
+    defer allocator.free(cfg_path);
+    if (readSmallFileC(allocator, cfg_path)) |raw| {
+        defer allocator.free(raw);
+        const trimmed = std.mem.trim(u8, raw, " \r\n\t");
+        if (trimmed.len > 0) return allocator.dupe(u8, trimmed);
+    }
     return std.fs.path.join(allocator, &.{ home, ".cache", "dmlx", "models" });
+}
+
+/// Persist a user-chosen model root directory in ~/.cache/dmlx/model_home so
+/// subsequent `dmlx serve`, `dmlx ls`, and `dmlx doctor` calls find it without
+/// needing `DMLX_MODEL_HOME` exported in every shell.
+pub fn saveModelHome(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) !void {
+    const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
+    const cache_dir = try std.fs.path.join(allocator, &.{ home, ".cache", "dmlx" });
+    defer allocator.free(cache_dir);
+    try std.Io.Dir.cwd().createDirPath(io, cache_dir);
+
+    const cfg_path = try std.fs.path.join(allocator, &.{ cache_dir, "model_home" });
+    defer allocator.free(cfg_path);
+    const content = try std.fmt.allocPrint(allocator, "{s}\n", .{dir_path});
+    defer allocator.free(content);
+    const file = try std.Io.Dir.cwd().createFile(io, cfg_path, .{});
+    defer file.close(io);
+    try file.writeStreamingAll(io, content);
+}
+
+fn readSmallFileC(allocator: std.mem.Allocator, abs_path: []const u8) ?[]u8 {
+    const path_z = allocator.dupeZ(u8, abs_path) catch return null;
+    defer allocator.free(path_z);
+    const fp = std.c.fopen(path_z.ptr, "rb") orelse return null;
+    defer _ = std.c.fclose(fp);
+    var buf: [4096]u8 = undefined;
+    const n = std.c.fread(&buf, 1, buf.len, fp);
+    if (n == 0) return null;
+    return allocator.dupe(u8, buf[0..n]) catch null;
 }
 
 /// Absolute install path of a registry entry, whether or not it exists.

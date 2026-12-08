@@ -81,6 +81,7 @@ const ServerCommand = struct {
     speculative_ngram: ?usize = null,
     speculative_mtp: ?usize = null, // MTP/DFlash2/DSpine speculative decoding (auto-enabled at 7 when drafter is installed)
     speculative_explicit_off: bool = false,
+    daemon: bool = false,
     smelt: bool = false,
     smelt_experts: f32 = 1.0,
     smelt_strategy: []const u8 = "preload", // "preload" or "stream"
@@ -180,13 +181,21 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, command, "chat")) {
         var cmd = try parseChatArgs(allocator, args[2..]);
         defer {
-            allocator.free(cmd.model_path);
+            if (cmd.model_path.len > 0) allocator.free(cmd.model_path);
             allocator.free(cmd.prompt);
             for (cmd.images) |img| allocator.free(img);
             allocator.free(cmd.images);
         }
-        const resolved = try catalog.resolveModelArg(allocator, init.io, cmd.model_path);
-        allocator.free(cmd.model_path);
+        const resolved = if (cmd.model_path.len > 0)
+            try catalog.resolveModelArg(allocator, init.io, cmd.model_path)
+        else if (try catalog.defaultInstalledChatModel(allocator, init.io)) |picked| blk: {
+            std.log.info("No --model given; auto-selected installed model '{s}'", .{picked.entry.alias});
+            break :blk picked.path;
+        } else {
+            std.log.err("no model specified and no flagship model is installed yet. Run: dmlx setup", .{});
+            return error.ModelNotInstalled;
+        };
+        if (cmd.model_path.len > 0) allocator.free(cmd.model_path);
         cmd.model_path = resolved;
         try runChat(allocator, init.io, cmd);
     } else if (std.mem.eql(u8, command, "convert")) {
@@ -214,6 +223,9 @@ pub fn main(init: std.process.Init) !void {
             if (cmd.kv_cold_dir) |d| allocator.free(d);
             if (cmd.prompt_cache_file) |f| allocator.free(f);
             if (cmd.dspark_dir) |d| allocator.free(d);
+        }
+        if (cmd.daemon) {
+            std.c._exit(try launchServeDaemon(allocator, init.io, args, cmd.port));
         }
         const resolved_model_path = if (cmd.model_path.len > 0)
             try catalog.resolveModelArg(allocator, init.io, cmd.model_path)
@@ -316,10 +328,18 @@ pub fn main(init: std.process.Init) !void {
         try runImageGen(allocator, init.io, cmd);
     } else if (std.mem.eql(u8, command, "pull")) {
         try pull_mod.run(allocator, init.io, args[2..]);
+    } else if (std.mem.eql(u8, command, "setup")) {
+        std.c._exit(try runSetup(allocator, init.io, args[2..]));
     } else if (std.mem.eql(u8, command, "ls") or std.mem.eql(u8, command, "list") or std.mem.eql(u8, command, "models")) {
         try catalog.printList(allocator, init.io);
     } else if (std.mem.eql(u8, command, "status")) {
         std.c._exit(try runStatus(allocator, init.io, args[2..]));
+    } else if (std.mem.eql(u8, command, "stop")) {
+        std.c._exit(try runStop(allocator, init.io, args[2..]));
+    } else if (std.mem.eql(u8, command, "ask")) {
+        std.c._exit(try runAsk(allocator, init.io, args[2..]));
+    } else if (std.mem.eql(u8, command, "logs")) {
+        std.c._exit(try runLogs(allocator, init.io, args[2..]));
     } else if (std.mem.eql(u8, command, "doctor")) {
         std.c._exit(try doctor_mod.run(allocator, init.io));
     } else if (std.mem.eql(u8, command, "connect")) {
@@ -384,17 +404,363 @@ fn runStatus(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u
     return 0;
 }
 
+fn runStop(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !u8 {
+    var port: u16 = 8080;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--port") and i + 1 < args.len) {
+            i += 1;
+            port = std.fmt.parseInt(u16, args[i], 10) catch {
+                std.debug.print("usage: dmlx stop [--port <n>]\n", .{});
+                return 1;
+            };
+        } else {
+            std.debug.print("usage: dmlx stop [--port <n>]\n", .{});
+            return 1;
+        }
+    }
+
+    const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/shutdown", .{port});
+    defer allocator.free(url);
+    const res = std.process.run(allocator, io, .{
+        .argv = &.{ "curl", "-fsS", "-X", "POST", "--max-time", "3", url },
+        .stdout_limit = .limited(1 << 12),
+    }) catch {
+        std.debug.print("dmlx stop: no server running on http://127.0.0.1:{d}\n", .{port});
+        return 1;
+    };
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+
+    const ok = switch (res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!ok) {
+        std.debug.print("dmlx stop: no server running on http://127.0.0.1:{d}\n", .{port});
+        return 1;
+    }
+    std.debug.print("dmlx stop: shutdown requested on http://127.0.0.1:{d}\n", .{port});
+    return 0;
+}
+
+fn serverLogPath(allocator: std.mem.Allocator) ![]u8 {
+    const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
+    return std.fs.path.join(allocator, &.{ home, ".cache", "dmlx", "server.log" });
+}
+
+fn launchServeDaemon(allocator: std.mem.Allocator, io: std.Io, orig_args: []const [:0]const u8, port: u16) !u8 {
+    const log_path = try serverLogPath(allocator);
+    defer allocator.free(log_path);
+    if (std.fs.path.dirname(log_path)) |dir| {
+        try std.Io.Dir.cwd().createDirPath(io, dir);
+    }
+
+    // Build a POSIX shell command that launches `orig_args` without `-d`/`--daemon`
+    // detached via nohup so closing the terminal keeps the local server alive.
+    var cmd_buf = std.ArrayList(u8).empty;
+    defer cmd_buf.deinit(allocator);
+    try cmd_buf.appendSlice(allocator, "nohup ");
+    for (orig_args) |arg| {
+        if (std.mem.eql(u8, arg, "-d") or std.mem.eql(u8, arg, "--daemon")) continue;
+        try appendShellQuoted(&cmd_buf, allocator, arg);
+        try cmd_buf.append(allocator, ' ');
+    }
+    try cmd_buf.appendSlice(allocator, ">> ");
+    try appendShellQuoted(&cmd_buf, allocator, log_path);
+    try cmd_buf.appendSlice(allocator, " 2>&1 < /dev/null & echo $!");
+
+    const res = try std.process.run(allocator, io, .{
+        .argv = &.{ "/bin/sh", "-c", cmd_buf.items },
+        .stdout_limit = .limited(1 << 10),
+    });
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+
+    const pid = std.mem.trim(u8, res.stdout, " \r\n\t");
+    std.debug.print(
+        \\dmlx serve started in background (pid {s})
+        \\  endpoint : http://127.0.0.1:{d}
+        \\  logs     : {s}  (run: dmlx logs)
+        \\  status   : dmlx status --port {d}
+        \\  stop     : dmlx stop --port {d}
+        \\
+    , .{ pid, port, log_path, port, port });
+    return 0;
+}
+
+fn appendShellQuoted(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+    try buf.append(allocator, '\'');
+    for (s) |ch| {
+        if (ch == '\'') {
+            try buf.appendSlice(allocator, "'\\''");
+        } else {
+            try buf.append(allocator, ch);
+        }
+    }
+    try buf.append(allocator, '\'');
+}
+
+fn runLogs(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !u8 {
+    var lines_str: []const u8 = "50";
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if ((std.mem.eql(u8, args[i], "-n") or std.mem.eql(u8, args[i], "--lines")) and i + 1 < args.len) {
+            i += 1;
+            lines_str = args[i];
+        } else {
+            std.debug.print("usage: dmlx logs [-n <lines>]\n", .{});
+            return 1;
+        }
+    }
+    const log_path = try serverLogPath(allocator);
+    defer allocator.free(log_path);
+    std.Io.Dir.accessAbsolute(io, log_path, .{}) catch {
+        std.debug.print("no background server log yet ({s}). Start one with: dmlx serve -d\n", .{log_path});
+        return 1;
+    };
+    const res = try std.process.run(allocator, io, .{
+        .argv = &.{ "tail", "-n", lines_str, log_path },
+        .stdout_limit = .limited(2 << 20),
+    });
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+    std.debug.print("{s}", .{res.stdout});
+    return 0;
+}
+
+fn runAsk(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !u8 {
+    var port: u16 = 8080;
+    var max_tokens: usize = 512;
+    var prompt: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--port") and i + 1 < args.len) {
+            i += 1;
+            port = std.fmt.parseInt(u16, args[i], 10) catch return 1;
+        } else if (std.mem.eql(u8, a, "--max-tokens") and i + 1 < args.len) {
+            i += 1;
+            max_tokens = std.fmt.parseInt(usize, args[i], 10) catch return 1;
+        } else if (!std.mem.startsWith(u8, a, "-") and prompt == null) {
+            prompt = a;
+        } else {
+            std.debug.print("usage: dmlx ask \"<prompt>\" [--port <n>] [--max-tokens <n>]\n", .{});
+            return 1;
+        }
+    }
+    const q = prompt orelse {
+        std.debug.print("usage: dmlx ask \"<prompt>\" [--port <n>] [--max-tokens <n>]\n", .{});
+        return 1;
+    };
+
+    var escaped = std.ArrayList(u8).empty;
+    defer escaped.deinit(allocator);
+    try root.server.utils.jsonEscapeInto(&escaped, allocator, q);
+
+    const payload = try std.fmt.allocPrint(
+        allocator,
+        "{{\"model\":\"default\",\"messages\":[{{\"role\":\"user\",\"content\":\"{s}\"}}],\"max_tokens\":{d},\"stream\":false}}",
+        .{ escaped.items, max_tokens },
+    );
+    defer allocator.free(payload);
+
+    const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/v1/chat/completions", .{port});
+    defer allocator.free(url);
+
+    const res = std.process.run(allocator, io, .{
+        .argv = &.{ "curl", "-fsS", "--max-time", "120", "-H", "Content-Type: application/json", "-d", payload, url },
+        .stdout_limit = .limited(4 << 20),
+    }) catch {
+        std.debug.print("dmlx ask: server not reachable at http://127.0.0.1:{d} (start with: dmlx serve -d)\n", .{port});
+        return 1;
+    };
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+
+    const ok = switch (res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!ok) {
+        std.debug.print("dmlx ask: request failed ({s}). Is `dmlx serve` running on port {d}?\n", .{
+            std.mem.trim(u8, res.stderr, " \r\n\t"), port,
+        });
+        return 1;
+    }
+
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, res.stdout, .{}) catch {
+        std.debug.print("{s}\n", .{res.stdout});
+        return 0;
+    };
+    defer parsed.deinit();
+    if (parsed.value == .object) {
+        if (parsed.value.object.get("choices")) |choices| {
+            if (choices == .array and choices.array.items.len > 0) {
+                const c0 = choices.array.items[0];
+                if (c0 == .object) {
+                    if (c0.object.get("message")) |msg| {
+                        if (msg == .object) {
+                            if (msg.object.get("content")) |content| {
+                                if (content == .string) {
+                                    std.debug.print("{s}\n", .{content.string});
+                                    return 0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std.debug.print("{s}\n", .{res.stdout});
+    return 0;
+}
+
+fn expandTilde(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    if (std.mem.eql(u8, raw, "~")) {
+        const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
+        return allocator.dupe(u8, home);
+    }
+    if (std.mem.startsWith(u8, raw, "~/")) {
+        const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
+        return std.fs.path.join(allocator, &.{ home, raw[2..] });
+    }
+    return allocator.dupe(u8, raw);
+}
+
+fn readStdinLine(buf: []u8) ?[]const u8 {
+    var len: usize = 0;
+    while (len < buf.len) {
+        var b: [1]u8 = undefined;
+        const n = std.posix.read(0, &b) catch return null;
+        if (n == 0) break;
+        if (b[0] == '\n') break;
+        buf[len] = b[0];
+        len += 1;
+    }
+    return std.mem.trim(u8, buf[0..len], " \r\n\t");
+}
+
+fn runSetup(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !u8 {
+    var model_arg: ?[]const u8 = null;
+    var custom_dir: ?[]const u8 = null;
+    var non_interactive = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if ((std.mem.eql(u8, a, "--dir") or std.mem.eql(u8, a, "--model-dir")) and i + 1 < args.len) {
+            i += 1;
+            custom_dir = args[i];
+        } else if (std.mem.eql(u8, a, "--yes") or std.mem.eql(u8, a, "-y")) {
+            non_interactive = true;
+        } else if (std.mem.startsWith(u8, a, "-")) {
+            std.debug.print("usage: dmlx setup [model-alias|local-model-dir] [--dir <models-root>] [--yes]\n", .{});
+            return 1;
+        } else {
+            model_arg = a;
+        }
+    }
+
+    std.debug.print("\n== dmlx setup (1/2) model location ==\n", .{});
+    if (custom_dir) |d| {
+        const expanded = try expandTilde(allocator, d);
+        defer allocator.free(expanded);
+        try catalog.saveModelHome(allocator, io, expanded);
+        std.debug.print("  saved model directory: {s}\n", .{expanded});
+    } else if (!non_interactive and std.c.isatty(0) != 0) {
+        const current_dir = try catalog.modelsDir(allocator);
+        defer allocator.free(current_dir);
+        std.debug.print("  model directory [{s}] (Enter to keep, or enter path): ", .{current_dir});
+        var line_buf: [1024]u8 = undefined;
+        if (readStdinLine(&line_buf)) |entered| {
+            if (entered.len > 0) {
+                const expanded = try expandTilde(allocator, entered);
+                defer allocator.free(expanded);
+                try catalog.saveModelHome(allocator, io, expanded);
+                std.debug.print("  saved model directory: {s}\n", .{expanded});
+            }
+        }
+    } else {
+        const current_dir = try catalog.modelsDir(allocator);
+        defer allocator.free(current_dir);
+        std.debug.print("  model directory: {s}\n", .{current_dir});
+    }
+
+    var serve_hint_owned: ?[]u8 = null;
+    defer if (serve_hint_owned) |s| allocator.free(s);
+    var serve_hint: []const u8 = "";
+
+    if (model_arg) |arg| {
+        const expanded = try expandTilde(allocator, arg);
+        defer allocator.free(expanded);
+        const cfg_path = try std.fs.path.join(allocator, &.{ expanded, "config.json" });
+        defer allocator.free(cfg_path);
+        if (std.Io.Dir.cwd().access(io, cfg_path, .{})) {
+            std.debug.print("  found existing local model at {s} (skipping download)\n", .{expanded});
+            serve_hint_owned = try allocator.dupe(u8, expanded);
+            serve_hint = serve_hint_owned.?;
+        } else |_| {
+            const pull_args = [_][]const u8{arg};
+            try pull_mod.run(allocator, io, &pull_args);
+            serve_hint = arg;
+        }
+    } else if (try catalog.defaultInstalledChatModel(allocator, io)) |picked| {
+        defer allocator.free(picked.path);
+        std.debug.print("  found installed model: {s} ({s})\n", .{ picked.entry.alias, picked.path });
+        if (picked.entry.companion) |comp| {
+            if (catalog.find(comp)) |ce| {
+                const cp = try catalog.installedPath(allocator, io, ce);
+                if (cp) |p| {
+                    allocator.free(p);
+                } else {
+                    std.debug.print("  pulling companion drafter: {s}\n", .{comp});
+                    const comp_args = [_][]const u8{comp};
+                    try pull_mod.run(allocator, io, &comp_args);
+                }
+            }
+        }
+    } else {
+        std.debug.print("  no flagship model found locally; downloading qwen4-35b-a3b-4bit + DFlash2...\n", .{});
+        const pull_args = [_][]const u8{"qwen4-35b-a3b-4bit"};
+        try pull_mod.run(allocator, io, &pull_args);
+    }
+
+    std.debug.print("\n== dmlx setup (2/2) coding agents ==\n", .{});
+    const connect_args = [_][]const u8{ "--all", "--apply" };
+    _ = try connect_mod.run(allocator, io, &connect_args);
+
+    if (serve_hint.len > 0) {
+        std.debug.print(
+            \\
+            \\Setup complete! Start your local AI server:
+            \\  dmlx serve {s} -d     # background daemon (logs: dmlx logs, stop: dmlx stop)
+            \\  dmlx ask "hello"      # instant test against the running server
+            \\
+        , .{serve_hint});
+    } else {
+        std.debug.print(
+            \\
+            \\Setup complete! Start your local AI server:
+            \\  dmlx serve -d         # background daemon (logs: dmlx logs, stop: dmlx stop)
+            \\  dmlx ask "hello"      # instant test against the running server
+            \\
+        , .{});
+    }
+    return 0;
+}
+
 fn printUsage() void {
     std.debug.print("dmlx {s}\n\n", .{root.version});
     std.debug.print(
         \\Quick start:
-        \\  dmlx pull qwen4-35b-a3b-4bit   # downloads model + speculative drafter
-        \\  dmlx serve                     # auto-selects installed model & drafter
-        \\  dmlx connect --all --apply     # wires detected coding agents (claude-code/codex/pi/dsh)
+        \\  dmlx setup                     # 1-command onboarding: model + drafter + coding agents
+        \\  dmlx serve -d                  # start local server in background (auto-picks model & drafter)
+        \\  dmlx ask "hello"               # instant query against the running server
         \\
         \\Usage:
-        \\  dmlx chat [options]
-        \\    --model <path>      Path to model directory, or a registered alias (see dmlx pull)
+        \\  dmlx chat [prompt] [options]
+        \\    --model <path>      Model path or alias (omit to auto-pick best installed model)
         \\    --prompt <text>     Prompt text
         \\    --image <path>      Image for a vision prompt (repeatable)
         \\    --max-tokens <n>    Maximum tokens (default: 256)
@@ -406,6 +772,7 @@ fn printUsage() void {
         \\
         \\  dmlx serve [model] [options]  (alias: server)
         \\    [model] / --model <path>    Model path or alias (omit to auto-pick best installed model)
+        \\    -d, --daemon        Run server in background (logs at ~/.cache/dmlx/server.log)
         \\    --mlx               Use the MLX-backed engine path
         \\    --native            Use the native engine (DeepSeek V4; default)
         \\    --speculative-mtp <n>  Max draft depth (default: auto 7 when drafter installed; 0 disables)
@@ -477,14 +844,26 @@ fn printUsage() void {
         \\    --steps <n>         Denoising steps (default: 20)
         \\    --output <path>     Output image path
         \\
+        \\  dmlx setup [model|local-path] [--dir <models-root>] [--yes]
+        \\    1-command onboarding: pick model dir, reuse local or pull (+ progress bar), wire agents
+        \\
         \\  dmlx pull <alias> [--force] [--no-drafter]
         \\    Download a registered model (+ its speculative drafter) from Hugging Face
         \\
         \\  dmlx ls  (aliases: list, models)
         \\    List installed and available models with RAM & speculative drafter status
         \\
+        \\  dmlx ask "<prompt>" [--port <n>] [--max-tokens <n>]
+        \\    Send a one-shot prompt to a running `dmlx serve` instance (no model reload)
+        \\
         \\  dmlx status [--port <n>]
         \\    Check whether a local dmlx server is running and show its active model & endpoints
+        \\
+        \\  dmlx stop [--port <n>]
+        \\    Gracefully stop a running local `dmlx serve` instance
+        \\
+        \\  dmlx logs [-n <lines>]
+        \\    Show recent logs from a background `dmlx serve -d` daemon
         \\
         \\  dmlx doctor
         \\    Check hardware, Metal, runtime, and installed models
@@ -589,6 +968,8 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
         } else if (std.mem.eql(u8, flag, "--no-speculative")) {
             cmd.speculative_explicit_off = true;
             cmd.speculative_mtp = null;
+        } else if (std.mem.eql(u8, flag, "--daemon") or std.mem.eql(u8, flag, "-d")) {
+            cmd.daemon = true;
         } else if (std.mem.eql(u8, flag, "--smelt")) {
             cmd.smelt = true;
         } else if (std.mem.eql(u8, flag, "--smelt-experts")) {
@@ -650,6 +1031,13 @@ fn parseChatArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Chat
     var i: usize = 0;
     while (i < args.len) {
         const flag = args[i];
+        // Allow positional prompt (`dmlx chat "Explain unified memory"`)
+        // when --prompt is omitted.
+        if (!std.mem.startsWith(u8, flag, "-") and cmd.prompt.len == 0) {
+            cmd.prompt = try allocator.dupe(u8, flag);
+            i += 1;
+            continue;
+        }
         // Boolean flags don't consume a value.
         const is_bool = cli_flags.isBooleanFlag(flag, true);
         if (!is_bool and i + 1 >= args.len) {
@@ -720,10 +1108,6 @@ fn parseChatArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Chat
 
     // If --system was provided, it was allocated and needs cleanup
     // (deferred in main)
-
-    if (cmd.model_path.len == 0) {
-        return error.MissingRequiredArgument;
-    }
 
     cmd.images = try images.toOwnedSlice(allocator);
     return cmd;

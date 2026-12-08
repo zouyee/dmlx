@@ -103,23 +103,28 @@ Measured on an Apple M4 Pro with 48GB unified memory; see
 
 ### Models the easy way
 
-`dmlx pull` downloads a registered model from Hugging Face with resumable
-transfers and SHA256 verification; `dmlx doctor` checks hardware, Metal, and
-installed models. Model aliases work anywhere `--model` takes a path.
+One-command onboarding pulls the flagship model + its speculative drafter and wires every detected coding agent (`claude-code`, `codex`, `pi`, `opencode`, `dsh`):
 
 ```bash
-./dmlx/bin/dmlx doctor
-./dmlx/bin/dmlx pull qwen3.8-27b-4bit        # target model (plain chat)
-./dmlx/bin/dmlx pull qwen3.8-27b-super-adapter-4bit   # agent-tuned (codex/pi recommended)
-./dmlx/bin/dmlx pull qwen3.8-27b-mtp-4bit    # MTP drafter for speculative decode
-./dmlx/bin/dmlx serve --model qwen3.8-27b-4bit --speculative-mtp 7 --port 8080
+dmlx setup                     # ensure flagship model + drafter + wire detected agents
+dmlx serve -d                  # start in background (auto-picks model & drafter)
+dmlx ask "Explain unified memory briefly."   # instant test against the running server
 ```
 
-Pulled models land in `~/.cache/dmlx/models/` (override with
-`DMLX_MODEL_HOME`). Registered aliases: `qwen3.8-27b-4bit`,
-`qwen3.8-27b-super-adapter-4bit` (agent workloads: merged pi/OpenCode/Hermes
-tool formats; `dmlx connect codex`/`dmlx connect dsh` default to it),
-`qwen3.8-27b-mtp-4bit`, `deepseek-v4-flash-4bit`.
+Day-to-day commands:
+
+```bash
+dmlx ls                        # list installed & available models + drafter status
+dmlx pull qwen4-35b-a3b-4bit   # downloads model + companion DFlash2 drafter automatically
+dmlx pull qwen3.8-27b-4bit     # downloads 27B dense + companion DSpine drafter automatically
+dmlx serve                     # foreground serve (auto-picks model & speculative drafter)
+dmlx status                    # check live server health & endpoints
+dmlx logs                      # tail ~/.cache/dmlx/server.log
+dmlx stop                      # gracefully shut down background server
+dmlx doctor                    # hardware, Metal, runtime & model diagnostics
+```
+
+Pulled models land in `~/.cache/dmlx/models/` (override with `DMLX_MODEL_HOME`). Registered aliases: `qwen4-35b-a3b-4bit` (+ `qwen4-35b-a3b-dflash2`), `qwen3.8-27b-4bit` (+ `qwen3.8-27b-dspine` / `qwen3.8-27b-dflash2` / `qwen3.8-27b-mtp-4bit`), `qwen3.8-27b-super-adapter-4bit`, `inkling-2-mini-4bit` (+ `inkling-2-mini-dflash2`), and `deepseek-v4-flash-4bit`.
 
 ### Install from a release (no Zig required)
 
@@ -274,13 +279,15 @@ The server exposes OpenAI-style Chat Completions and an Anthropic-style Messages
 
 ### Connect an agent harness
 
-`dmlx connect` prints the exact config per harness, and `--apply` writes it where supported:
+`dmlx connect` detects installed coding-agent CLIs and writes their config in one step (backing up existing files first):
 
 ```bash
 dmlx connect                     # list harnesses, detect installed CLIs
-dmlx connect pi --apply          # merge providers.dmlx into ~/.pi/agent/models.json
-dmlx connect codex --apply       # append [model_providers.dmlx] to ~/.codex/config.toml
+dmlx connect --all --apply       # wire every detected harness at once
 dmlx connect claude-code --apply # merge ANTHROPIC_* env into ~/.claude/settings.json
+dmlx connect codex --apply       # append [model_providers.dmlx] to ~/.codex/config.toml
+dmlx connect pi --apply          # merge providers.dmlx into ~/.pi/agent/models.json
+dmlx connect opencode --apply    # merge provider.dmlx into ~/.config/opencode/opencode.json
 dmlx connect dsh --apply         # write dsh profile patches (web/headless/dsh-tui)
 dmlx connect aider               # print OPENAI_API_BASE exports
 dmlx connect cline               # print Cline provider fields

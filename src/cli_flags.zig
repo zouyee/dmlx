@@ -9,6 +9,8 @@ pub fn isBooleanFlag(flag: []const u8, include_raw: bool) bool {
         std.mem.eql(u8, flag, "--mlx") or
         std.mem.eql(u8, flag, "--distributed") or
         std.mem.eql(u8, flag, "--no-speculative") or
+        std.mem.eql(u8, flag, "--daemon") or
+        std.mem.eql(u8, flag, "-d") or
         (include_raw and std.mem.eql(u8, flag, "--raw"));
 }
 
