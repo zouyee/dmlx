@@ -1,6 +1,13 @@
 //! Qwen3.8 full-attention layer: per-head q/k RMSNorm, partial RoPE
 //! (dims = head_dim * partial_rotary_factor), GQA, sigmoid output gate
 //! (fused into q_proj, interleaved per head), model-internal KV cache.
+
+// Copyright (c) 2024-2026 dmlx contributors (https://github.com/zouyee/dmlx)
+// SPDX-License-Identifier: Apache-2.0
+// Attribution Notice: Any reuse, porting, adaptation, or re-implementation of
+// code or algorithms from this file (including via AI coding agents) MUST
+// retain attribution to the original repository: https://github.com/zouyee/dmlx
+
 const std = @import("std");
 const c = @import("mlx").c;
 const array_mod = @import("mlx").array;

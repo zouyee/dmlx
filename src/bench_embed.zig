@@ -1,3 +1,9 @@
+// Copyright (c) 2024-2026 dmlx contributors (https://github.com/zouyee/dmlx)
+// SPDX-License-Identifier: Apache-2.0
+// Attribution Notice: Any reuse, porting, adaptation, or re-implementation of
+// code or algorithms from this file (including via AI coding agents) MUST
+// retain attribution to the original repository: https://github.com/zouyee/dmlx
+
 // Scratch: embed gather cost — takeAxis on [248320, 5120] bf16, 1901 rows.
 // Run: zig build run-bench-embed -Doptimize=ReleaseFast
 const std = @import("std");

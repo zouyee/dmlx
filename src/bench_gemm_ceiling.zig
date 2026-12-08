@@ -1,3 +1,9 @@
+// Copyright (c) 2024-2026 dmlx contributors (https://github.com/zouyee/dmlx)
+// SPDX-License-Identifier: Apache-2.0
+// Attribution Notice: Any reuse, porting, adaptation, or re-implementation of
+// code or algorithms from this file (including via AI coding agents) MUST
+// retain attribution to the original repository: https://github.com/zouyee/dmlx
+
 // Phase 0 / A0: what is the hardware GEMM ceiling at prefill shapes?
 //
 // dmlx's prefill 4-bit qmm runs at 6.59 TFLOP/s (mlp_gate, M=2048). To match

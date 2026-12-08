@@ -6,6 +6,13 @@
 //! Pixel row order is (grid_t, bh, bw, ir, ic) — merge-block order, NOT plain
 //! row-major — and each row is (channel, temporal, ky, kx) flattened, matching
 //! the reference processor's reshape/transpose (0,1,4,7,5,8,3,2,6,9).
+
+// Copyright (c) 2024-2026 dmlx contributors (https://github.com/zouyee/dmlx)
+// SPDX-License-Identifier: Apache-2.0
+// Attribution Notice: Any reuse, porting, adaptation, or re-implementation of
+// code or algorithms from this file (including via AI coding agents) MUST
+// retain attribution to the original repository: https://github.com/zouyee/dmlx
+
 const std = @import("std");
 const c = @import("mlx").c;
 const array_mod = @import("mlx").array;

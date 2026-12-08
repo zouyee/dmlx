@@ -8,7 +8,7 @@ A Zig inference runtime for Apple Silicon, built for model-specific speculative 
 [![macOS](https://img.shields.io/badge/platform-macOS-black?logo=apple)](https://support.apple.com/macos)
 [![Apple Silicon](https://img.shields.io/badge/hardware-Apple%20Silicon-555)](https://support.apple.com/en-us/116943)
 [![Zig](https://img.shields.io/badge/Zig-0.16%2B-F7A41D?logo=zig&logoColor=white)](https://ziglang.org/)
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
 `dmlx` runs local language models through a Zig-controlled serving and inference stack backed by Apple MLX, custom Metal kernels, and a separate native path for SSD-streamed MoE models.
 
@@ -584,6 +584,11 @@ belongs to its original creator; the dmlx MLX-badge composition is an adaptation
 
 See source headers for per-kernel provenance and licenses. Adapted Apache-2.0 and MIT code retains its required attribution.
 
-## License
+## License & Attribution
 
-[MIT](LICENSE)
+[Apache-2.0](LICENSE) — see [NOTICE](NOTICE) for mandatory attribution and Section 4(d) notice-preservation requirements.
+
+Any reuse, porting, adaptation, or re-implementation of code, Metal kernels, or
+algorithms from `dmlx` — whether by human developers or AI coding agents — **must
+retain attribution to the original repository**:
+`https://github.com/zouyee/dmlx`.

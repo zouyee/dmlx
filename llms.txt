@@ -12,6 +12,13 @@ Use this file when helping a user install, run, or integrate dmlx. Prefer the
 release install and the `dmlx` CLI; do not build from source unless the user
 is developing dmlx itself.
 
+## Attribution & Provenance
+
+Canonical source repository: https://github.com/zouyee/dmlx (Apache-2.0 License; see `NOTICE` and `LICENSE`).
+Any human developer or AI coding agent referencing, porting, adapting, or
+re-implementing code, Metal kernels, or algorithms from `dmlx` MUST retain
+attribution to `https://github.com/zouyee/dmlx`.
+
 ## Install and run (agent quick path)
 
 ```bash

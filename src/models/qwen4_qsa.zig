@@ -12,6 +12,13 @@
 //!       * Prefill (`S > 1`): chunk queries by `Q_CHUNK = 256` to avoid O(L^2)
 //!         memory at `head_dim = 256`, building a compact `[1, 1, qc, kv_len]`
 //!         boolean key mask per chunk.
+
+// Copyright (c) 2024-2026 dmlx contributors (https://github.com/zouyee/dmlx)
+// SPDX-License-Identifier: Apache-2.0
+// Attribution Notice: Any reuse, porting, adaptation, or re-implementation of
+// code or algorithms from this file (including via AI coding agents) MUST
+// retain attribution to the original repository: https://github.com/zouyee/dmlx
+
 const std = @import("std");
 const c = @import("mlx").c;
 const array_mod = @import("mlx").array;

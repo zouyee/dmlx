@@ -79,4 +79,4 @@ Use GitHub issues to report bugs. Please include:
 ## License
 
 By contributing to DMLX, you agree that your contributions will be licensed
-under the MIT License in the root directory of this source tree.
+under the Apache License, Version 2.0 in the root directory of this source tree.
