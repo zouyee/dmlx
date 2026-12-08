@@ -927,13 +927,17 @@ pub const EngineLoop = struct {
         // sequential agent runs even after caches/snapshots are deinited.
         // Clear only above a threshold so steady-state request performance
         // is unaffected; DMLX_ENGINE_CACHE_CLEAR_GB=0 disables.
-        var pool_bytes: usize = 0;
-        if (c.c.mlx_get_cache_memory(&pool_bytes) == 0 and pool_bytes > engineCacheClearThreshold()) {
-            std.log.info("[Engine] clearing MLX buffer pool ({d} MiB) after request", .{pool_bytes / (1024 * 1024)});
-            _ = c.c.mlx_clear_cache();
-        }
+        maybeClearMlxPool("after request");
 
         if (req.phase != .decoding) logRequestCompletion(self.io, req);
+    }
+
+    fn maybeClearMlxPool(stage: []const u8) void {
+        var pool_bytes: usize = 0;
+        if (c.c.mlx_get_cache_memory(&pool_bytes) == 0 and pool_bytes > engineCacheClearThreshold()) {
+            std.log.info("[Engine] clearing MLX buffer pool ({d} MiB) {s}", .{ pool_bytes / (1024 * 1024), stage });
+            _ = c.c.mlx_clear_cache();
+        }
     }
 
     /// Batch prefill: each request gets its own private caches for prefill,
@@ -3057,12 +3061,16 @@ pub const EngineLoop = struct {
             return;
         };
         defer pf.logits.deinit();
+        if (mtp.lastCachedTokens) |get_cached| {
+            req.cached_prompt_tokens = get_cached(self.model.ptr);
+        }
         // Repay the prefill's lazy-eval debt before decode starts: without a
         // sync here the first MTP round absorbs everything still queued
         // (measured: round 1 spikes to ~3s at 15.6k context while steady
         // rounds are ~132ms, which also distorts the depth controller's
         // early cost estimates).
         c.synchronize(self.stream) catch {};
+        maybeClearMlxPool("after prefill");
         req.first_token_ticks = std.c.mach_absolute_time();
         if (pf_t0 != 0) {
             std.log.info("[PREFILL_TRACE] mtp req={d} prompt={d} prefill_ms={d:.1}", .{ req.id, req.prompt_tokens.len, @as(f64, @floatFromInt(monotonicNs() - pf_t0)) / 1e6 });
@@ -4616,7 +4624,11 @@ pub const EngineLoop = struct {
         };
         defer pf_b.logits.deinit();
         defer pf_b.hidden.deinit();
+        if (mtp.lastCachedTokens) |get_cached| {
+            req_b.cached_prompt_tokens = get_cached(self.model.ptr);
+        }
         c.synchronize(self.stream) catch {};
+        maybeClearMlxPool("after pair prefill");
         req_b.first_token_ticks = std.c.mach_absolute_time();
 
         var t_next_b = req_b.sampler.sample(pf_b.logits, allocator) catch {

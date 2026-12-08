@@ -194,7 +194,7 @@ pub fn handleStreamingCompletion(
                     ka_future.cancel(io);
                     ka_running = false;
                 }
-                streamInklingEvent(allocator, &sse, sp, e, completion_id, created, req.model, tool_system != null, include_usage, prompt_tokens.len, if (e.is_final) req_state.finalTokenCount(io) else 0) catch {
+                streamInklingEvent(allocator, &sse, sp, e, completion_id, created, req.model, tool_system != null, include_usage, prompt_tokens.len, if (e.is_final) req_state.finalTokenCount(io) else 0, if (e.is_final) req_state.cached_prompt_tokens else 0) catch {
                     abortStream(io, req_state, allocator);
                     return;
                 };
@@ -360,7 +360,7 @@ pub fn handleStreamingCompletion(
                             abortStream(io, req_state, allocator);
                             return;
                         };
-                        if (include_usage) sendUsageChunk(&sse, allocator, completion_id, created, req.model, prompt_tokens.len, req_state.finalTokenCount(io)) catch {
+                        if (include_usage) sendUsageChunk(&sse, allocator, completion_id, created, req.model, prompt_tokens.len, req_state.finalTokenCount(io), req_state.cached_prompt_tokens) catch {
                             abortStream(io, req_state, allocator);
                             return;
                         };
@@ -402,7 +402,7 @@ pub fn handleStreamingCompletion(
                         return;
                     };
                 }
-                if (include_usage) sendUsageChunk(&sse, allocator, completion_id, created, req.model, prompt_tokens.len, req_state.finalTokenCount(io)) catch {
+                if (include_usage) sendUsageChunk(&sse, allocator, completion_id, created, req.model, prompt_tokens.len, req_state.finalTokenCount(io), req_state.cached_prompt_tokens) catch {
                     abortStream(io, req_state, allocator);
                     return;
                 };
@@ -450,7 +450,7 @@ pub fn handleStreamingCompletion(
             };
 
             if (e.is_final) {
-                if (include_usage) sendUsageChunk(&sse, allocator, completion_id, created, req.model, prompt_tokens.len, req_state.finalTokenCount(io)) catch {
+                if (include_usage) sendUsageChunk(&sse, allocator, completion_id, created, req.model, prompt_tokens.len, req_state.finalTokenCount(io), req_state.cached_prompt_tokens) catch {
                     abortStream(io, req_state, allocator);
                     return;
                 };
@@ -507,6 +507,7 @@ fn streamInklingEvent(
     include_usage: bool,
     prompt_tokens: usize,
     completion_tokens: usize,
+    cached_tokens: usize,
 ) !void {
     const r0 = sp.reasoning.items.len;
     const c0 = sp.content.items.len;
@@ -537,7 +538,7 @@ fn streamInklingEvent(
         if (sp.tool.items.len > 0) try sendContentChunk(sse, allocator, completion_id, created, model, sp.tool.items, null);
         try sendContentChunk(sse, allocator, completion_id, created, model, "", finish);
     }
-    if (include_usage) try sendUsageChunk(sse, allocator, completion_id, created, model, prompt_tokens, completion_tokens);
+    if (include_usage) try sendUsageChunk(sse, allocator, completion_id, created, model, prompt_tokens, completion_tokens, cached_tokens);
     try sse.sendEvent("[DONE]");
 }
 
@@ -565,10 +566,11 @@ fn sendUsageChunk(
     model: []const u8,
     prompt_tokens: usize,
     completion_tokens: usize,
+    cached_tokens: usize,
 ) !void {
     const chunk = try std.fmt.allocPrint(allocator,
-        \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","choices":[],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d}}}}}
-    , .{ completion_id, created, model, prompt_tokens, completion_tokens, prompt_tokens + completion_tokens });
+        \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","choices":[],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d},"prompt_tokens_details":{{"cached_tokens":{d}}}}}}}
+    , .{ completion_id, created, model, prompt_tokens, completion_tokens, prompt_tokens + completion_tokens, cached_tokens });
     defer allocator.free(chunk);
     try sse.sendEvent(chunk);
 }

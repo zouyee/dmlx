@@ -106,6 +106,7 @@ fn formatAnthropicResponse(
     model: []const u8,
     blocks: []const ResponseBlock,
     input_tokens: usize,
+    cached_input_tokens: usize,
     output_tokens: usize,
     stop_reason: []const u8,
 ) ![]u8 {
@@ -123,8 +124,8 @@ fn formatAnthropicResponse(
     try jsonEscapeInto(&escaped_model, allocator, model);
 
     return try std.fmt.allocPrint(allocator,
-        \\{{"id":"msg_1","type":"message","role":"assistant","content":{s},"model":"{s}","stop_reason":"{s}","usage":{{"input_tokens":{d},"output_tokens":{d}}}}}
-    , .{ content.items, escaped_model.items, stop_reason, input_tokens, output_tokens });
+        \\{{"id":"msg_1","type":"message","role":"assistant","content":{s},"model":"{s}","stop_reason":"{s}","usage":{{"input_tokens":{d},"cache_read_input_tokens":{d},"output_tokens":{d}}}}}
+    , .{ content.items, escaped_model.items, stop_reason, input_tokens, cached_input_tokens, output_tokens });
 }
 
 // ------------------------------------------------------------------
@@ -415,6 +416,8 @@ const AnthropicStreamEmitter = struct {
         family: tool_calling_mod.ModelFamily,
         extra_tool_text: ?[]const u8,
         initial_stop_reason: []const u8,
+        input_tokens: usize,
+        cached_input_tokens: usize,
         output_tokens: usize,
     ) !void {
         if (self.holdback.items.len > 0) {
@@ -452,8 +455,8 @@ const AnthropicStreamEmitter = struct {
         }
         try self.closeOpenBlock();
         const msg_delta = try std.fmt.allocPrint(self.allocator,
-            \\{{"type":"message_delta","delta":{{"stop_reason":"{s}"}},"usage":{{"output_tokens":{d}}}}}
-        , .{ stop_reason, output_tokens });
+            \\{{"type":"message_delta","delta":{{"stop_reason":"{s}"}},"usage":{{"input_tokens":{d},"cache_read_input_tokens":{d},"output_tokens":{d}}}}}
+        , .{ stop_reason, input_tokens, cached_input_tokens, output_tokens });
         defer self.allocator.free(msg_delta);
         try sendSSE(self.sse, self.allocator, "message_delta", msg_delta);
         try sendSSE(self.sse, self.allocator, "message_stop", "{\"type\":\"message_stop\"}");
@@ -878,6 +881,8 @@ pub fn handleAnthropicMessages(
             family,
             if (family == .inkling) inkling.tool.items else null,
             stop_reason,
+            prompt_tokens.len,
+            req_state.cached_prompt_tokens,
             req_state.token_count,
         ) catch return;
         return;
@@ -980,6 +985,7 @@ pub fn handleAnthropicMessages(
         model,
         blocks.items,
         prompt_tokens.len,
+        req_state.cached_prompt_tokens,
         req_state.token_count,
         stop_reason,
     );
@@ -1033,7 +1039,7 @@ test "formatAnthropicResponse emits tool_use blocks with object input" {
         .{ .text = "Let me check." },
         .{ .tool_use = .{ .id = "toolu_1", .name = "get_weather", .input_json = "{\"city\":\"Paris\"}" } },
     };
-    const json = try formatAnthropicResponse(allocator, "m", &blocks, 10, 5, "tool_use");
+    const json = try formatAnthropicResponse(allocator, "m", &blocks, 10, 4, 5, "tool_use");
     defer allocator.free(json);
 
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
@@ -1049,6 +1055,7 @@ test "formatAnthropicResponse emits tool_use blocks with object input" {
     // input must be an embedded JSON object, not an escaped string
     try std.testing.expect(tu.get("input").? == .object);
     try std.testing.expectEqualStrings("Paris", tu.get("input").?.object.get("city").?.string);
+    try std.testing.expectEqual(@as(i64, 4), obj.get("usage").?.object.get("cache_read_input_tokens").?.integer);
 }
 
 test "flattenContent renders block arrays and tool history" {
@@ -1098,7 +1105,7 @@ test "AnthropicStreamEmitter streams thinking then text with incrementing indice
         try emitter.emitThinkingDelta("step 2");
         try emitter.feedContent("Hello ");
         try emitter.feedContent("world");
-        try emitter.finish(.qwen, null, "end_turn", 5);
+        try emitter.finish(.qwen, null, "end_turn", 10, 6, 5);
     }
 
     const wire = try readAllFd(allocator, fds[0]);
@@ -1112,6 +1119,7 @@ test "AnthropicStreamEmitter streams thinking then text with incrementing indice
     const p_text_d1 = std.mem.indexOf(u8, wire, "\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello \"}") orelse return error.MissingEvent;
     const p_text_stop = std.mem.indexOf(u8, wire, "{\"type\":\"content_block_stop\",\"index\":1}") orelse return error.MissingEvent;
     const p_msg_delta = std.mem.indexOf(u8, wire, "\"stop_reason\":\"end_turn\"") orelse return error.MissingEvent;
+    try std.testing.expect(std.mem.indexOf(u8, wire, "\"cache_read_input_tokens\":6") != null);
     const p_msg_stop = std.mem.indexOf(u8, wire, "event: message_stop\n") orelse return error.MissingEvent;
 
     try std.testing.expect(p_msg_start < p_think_start);
@@ -1140,7 +1148,7 @@ test "AnthropicStreamEmitter holds back split tool_call marker and emits tool_us
         try emitter.sendMessageStart(7, "qwen", 12);
         try emitter.feedContent("Let me check <tool_");
         try emitter.feedContent("call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}</tool_call>");
-        try emitter.finish(.qwen, null, "end_turn", 9);
+        try emitter.finish(.qwen, null, "end_turn", 12, 0, 9);
     }
 
     const wire = try readAllFd(allocator, fds[0]);
@@ -1171,7 +1179,7 @@ test "AnthropicStreamEmitter flushes false-alarm tool marker as text" {
         defer emitter.deinit();
 
         try emitter.feedContent("Use <tool_call> in docs.");
-        try emitter.finish(.qwen, null, "end_turn", 4);
+        try emitter.finish(.qwen, null, "end_turn", 8, 0, 4);
     }
 
     const wire = try readAllFd(allocator, fds[0]);
@@ -1194,7 +1202,7 @@ test "AnthropicStreamEmitter guarantees one text block on empty reply" {
         var emitter = AnthropicStreamEmitter.init(allocator, &sse, null);
         defer emitter.deinit();
 
-        try emitter.finish(.qwen, null, "end_turn", 0);
+        try emitter.finish(.qwen, null, "end_turn", 0, 0, 0);
     }
 
     const wire = try readAllFd(allocator, fds[0]);

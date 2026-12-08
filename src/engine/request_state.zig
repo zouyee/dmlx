@@ -111,6 +111,8 @@ pub const RequestState = struct {
     stream_detok: ?streaming_mod.StreamingDetokenizer,
     /// Number of tokens generated so far.
     token_count: usize,
+    /// Number of prompt tokens served from prefix/live/disk cache during prefill.
+    cached_prompt_tokens: usize,
     /// Whether generation is complete.
     done: bool,
     /// Finish reason (null while generating).
@@ -186,6 +188,7 @@ pub const RequestState = struct {
             .stop_matcher = if (config.stop_strings) |strings| (if (strings.len > 0) StopMatcher.init(strings) else null) else null,
             .stream_detok = null,
             .token_count = 0,
+            .cached_prompt_tokens = 0,
             .done = false,
             .finish_reason = null,
             .error_msg = null,

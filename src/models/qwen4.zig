@@ -4311,11 +4311,15 @@ pub const Qwen4ServingModel = struct {
         var dir_buf: [512]u8 = undefined;
         const dir = qwen4SnapDir(&dir_buf) orelse return;
         mkdirP(self.allocator, dir);
+        const hash = qwen4TokensHash(snap.tokens);
         var path_buf: [768]u8 = undefined;
-        const path = try std.fmt.bufPrint(&path_buf, "{s}/snap_{x:0>16}.safetensors", .{ dir, qwen4TokensHash(snap.tokens) });
+        const path = try std.fmt.bufPrint(&path_buf, "{s}/snap_{x:0>16}.safetensors", .{ dir, hash });
         const path_z = try self.allocator.dupeZ(u8, path);
         defer self.allocator.free(path_z);
-        if (std.c.access(path_z.ptr, 0) == 0) return;
+        if (std.c.access(path_z.ptr, 0) == 0) {
+            recordDiskSnapIndex(self.allocator, dir, snap.tokens.len, hash);
+            return;
+        }
 
         const mlx_io = @import("mlx").io;
         var weights = std.StringHashMap(Array).init(self.allocator);
@@ -4407,6 +4411,82 @@ pub const Qwen4ServingModel = struct {
         var metadata = std.StringHashMap([]const u8).init(self.allocator);
         defer metadata.deinit();
         try mlx_io.saveSafetensors(self.allocator, path, weights, metadata);
+        recordDiskSnapIndex(self.allocator, dir, snap.tokens.len, hash);
+    }
+
+    /// Record `(token_len, hash)` in `{dir}/index.txt` (deduplicated, capped at 32
+    /// recent entries) so a freshly restarted server can find the longest matching
+    /// static agent prefix on Turn 1 without waiting for a second session's LCP.
+    fn recordDiskSnapIndex(allocator: std.mem.Allocator, dir: []const u8, tok_len: usize, hash: u64) void {
+        var idx_buf: [768]u8 = undefined;
+        const idx_path = std.fmt.bufPrintZ(&idx_buf, "{s}/index.txt", .{dir}) catch return;
+        const Entry = struct { len: usize, hash: u64 };
+        var entries: [32]Entry = undefined;
+        var count: usize = 0;
+
+        if (std.c.fopen(idx_path.ptr, "rb")) |fp| {
+            defer _ = std.c.fclose(fp);
+            var raw: [4096]u8 = undefined;
+            const n = std.c.fread(&raw, 1, raw.len, fp);
+            var it = std.mem.splitScalar(u8, raw[0..n], '\n');
+            while (it.next()) |line| {
+                if (line.len == 0) continue;
+                var sp = std.mem.splitScalar(u8, line, ' ');
+                const l_str = sp.next() orelse continue;
+                const h_str = sp.next() orelse continue;
+                const l = std.fmt.parseInt(usize, l_str, 10) catch continue;
+                const h = std.fmt.parseInt(u64, h_str, 16) catch continue;
+                if (l == tok_len and h == hash) return; // already recorded
+                if (count < entries.len) {
+                    entries[count] = .{ .len = l, .hash = h };
+                    count += 1;
+                }
+            }
+        }
+
+        // Keep at most 31 old entries + the new one.
+        const start: usize = if (count >= entries.len) 1 else 0;
+        if (std.c.fopen(idx_path.ptr, "wb")) |fp| {
+            defer _ = std.c.fclose(fp);
+            var out = std.ArrayList(u8).empty;
+            defer out.deinit(allocator);
+            for (entries[start..count]) |e| {
+                out.print(allocator, "{d} {x:0>16}\n", .{ e.len, e.hash }) catch return;
+            }
+            out.print(allocator, "{d} {x:0>16}\n", .{ tok_len, hash }) catch return;
+            _ = std.c.fwrite(out.items.ptr, 1, out.items.len, fp);
+        }
+    }
+
+    /// Scan `{dir}/index.txt` for the longest disk snapshot whose `(len, hash)`
+    /// matches `ids[0..len]` (`len < search_limit`), and load it if present.
+    pub fn loadBestDiskSnapshot(self: *Qwen4ServingModel, ids: []const u32, search_limit: usize) !?DiskLoadedSnapshot {
+        const lim = @min(ids.len, search_limit);
+        if (lim <= 512) return null;
+        var dir_buf: [512]u8 = undefined;
+        const dir = qwen4SnapDir(&dir_buf) orelse return null;
+        var idx_buf: [768]u8 = undefined;
+        const idx_path = std.fmt.bufPrintZ(&idx_buf, "{s}/index.txt", .{dir}) catch return null;
+        const fp = std.c.fopen(idx_path.ptr, "rb") orelse return null;
+        var raw: [4096]u8 = undefined;
+        const n = std.c.fread(&raw, 1, raw.len, fp);
+        _ = std.c.fclose(fp);
+
+        var best_len: usize = 0;
+        var it = std.mem.splitScalar(u8, raw[0..n], '\n');
+        while (it.next()) |line| {
+            if (line.len == 0) continue;
+            var sp = std.mem.splitScalar(u8, line, ' ');
+            const l_str = sp.next() orelse continue;
+            const h_str = sp.next() orelse continue;
+            const l = std.fmt.parseInt(usize, l_str, 10) catch continue;
+            const h = std.fmt.parseInt(u64, h_str, 16) catch continue;
+            if (l >= 512 and l < lim and l > best_len and qwen4TokensHash(ids[0..l]) == h) {
+                best_len = l;
+            }
+        }
+        if (best_len == 0) return null;
+        return try self.loadSnapshotFromDisk(ids[0..best_len]);
     }
 
     pub fn loadSnapshotFromDisk(self: *Qwen4ServingModel, prefix_ids: []const u32) !?DiskLoadedSnapshot {

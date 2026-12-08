@@ -253,6 +253,9 @@ pub const MtpOps = struct {
     /// Prefill the prompt (resets backbone + drafter state) → last-position
     /// logits + hidden.
     prefill: *const fn (ctx: *anyopaque, ids: []const u32) anyerror!MtpStepOut,
+    /// Optional query returning how many prompt tokens were served from
+    /// prefix/live/disk cache by the most recent `prefill` call.
+    lastCachedTokens: ?*const fn (ctx: *anyopaque) usize = null,
     /// Set or clear the probe that `prefill` polls between chunks.
     setCancelProbe: ?*const fn (ctx: *anyopaque, probe: ?CancelProbe) void = null,
     /// Optional vision variant of prefill: backbone vision prefill + drafter

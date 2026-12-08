@@ -429,6 +429,7 @@ fn handleResponsesStream(
                     output.items,
                     "stop",
                     prompt_tokens.len,
+                    req_state.cached_prompt_tokens,
                     req_state.token_count,
                 );
                 defer allocator.free(final_response);
@@ -477,6 +478,7 @@ fn handleResponsesStream(
         output_json,
         finish_reason,
         prompt_tokens.len,
+        req_state.cached_prompt_tokens,
         req_state.token_count,
     );
     defer allocator.free(final_response);

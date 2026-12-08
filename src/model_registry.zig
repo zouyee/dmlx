@@ -184,17 +184,34 @@ fn resolveDrafterDir(
     return null;
 }
 
+const Qwen4SysPrefixSlot = struct {
+    snap: qwen4.Qwen4StateSnapshot,
+    df2_shadow: ?Array = null,
+    df2_fed: i64 = 0,
+    last_used: u64 = 0,
+
+    fn deinit(self: *Qwen4SysPrefixSlot) void {
+        self.snap.deinit();
+        if (self.df2_shadow) |sh| sh.deinit();
+    }
+};
+
 const Qwen4VTableAdapter = struct {
+    const max_sys_prefix_slots = 4;
+
     model: *qwen4.Qwen4ServingModel,
     allocator: std.mem.Allocator,
     model_path: []const u8,
     mu: pthread.pthread_mutex_t,
     start_pos: usize = 0,
     /// P4 bounded prefix cache snapshots (all 40 layers + PLE + QSA):
-    /// `prefix_snap` tracks the latest turn; `sys_prefix_snap` pins the shared
-    /// system prompt (up to the first `<|im_end|>`) so fresh sessions reuse it.
+    /// `prefix_snap` tracks the latest turn; `sys_prefix_snaps` holds up to 4
+    /// LRU-managed static agent prefixes (e.g. concurrent pi / codex / sub-agent
+    /// / compaction prompts) so fresh sessions never evict each other.
     prefix_snap: ?qwen4.Qwen4StateSnapshot = null,
-    sys_prefix_snap: ?qwen4.Qwen4StateSnapshot = null,
+    sys_prefix_snaps: [max_sys_prefix_slots]?Qwen4SysPrefixSlot = .{ null, null, null, null },
+    sys_prefix_lru_tick: u64 = 0,
+    last_prefill_cached_tokens: usize = 0,
     /// P3 lazy-loaded ViT tower (`model.vision_tower.*`).
     vit: ?*qwen38_vit.Qwen38Vit = null,
     vit_weights: ?std.StringHashMap(Array) = null,
@@ -212,8 +229,6 @@ const Qwen4VTableAdapter = struct {
     df2_ring_ready: bool = false,
     df2_prefix_shadow: ?Array = null,
     df2_prefix_fed: i64 = 0,
-    df2_sys_prefix_shadow: ?Array = null,
-    df2_sys_prefix_fed: i64 = 0,
     df2_embed_bf16: ?Array = null, // lazily dequantized [vocab, 2048] bf16
     df2_subset_lm_head: ?qwen4_hc.QuantLinear = null, // [0..98304) || [248000..248320) (2.52x smaller!)
     df2_use_subset: bool = true,
@@ -243,6 +258,7 @@ const Qwen4VTableAdapter = struct {
     mtp_ops: generation.MtpOps = .{
         .enable = &mtpEnable,
         .prefill = &mtpPrefill,
+        .lastCachedTokens = &mtpLastCachedTokens,
         .prefillVision = &mtpPrefillVision,
         .draft = &mtpDraft,
         .draftGreedy = &mtpDraftGreedy,
@@ -501,9 +517,88 @@ const Qwen4VTableAdapter = struct {
         return self.mtpPrefillLocked(ids);
     }
 
+    fn mtpLastCachedTokens(ctx_ptr: *anyopaque) usize {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        return self.last_prefill_cached_tokens;
+    }
+
+    fn findBestSysPrefixSlot(self: *Qwen4VTableAdapter, ids: []const u32) ?usize {
+        var best_idx: ?usize = null;
+        var best_len: usize = 0;
+        for (&self.sys_prefix_snaps, 0..) |*slot_opt, idx| {
+            const slot = &(slot_opt.* orelse continue);
+            const n = slot.snap.tokens.len;
+            if (n > best_len and ids.len > n and std.mem.eql(u32, ids[0..n], slot.snap.tokens)) {
+                best_len = n;
+                best_idx = idx;
+            }
+        }
+        return best_idx;
+    }
+
+    fn findBestSysPrefixLcpTokens(self: *Qwen4VTableAdapter, ids: []const u32, search_limit: usize) ?[]const u32 {
+        const lim = @min(ids.len, search_limit);
+        var best_tokens: ?[]const u32 = null;
+        var best_lcp: usize = 0;
+        for (&self.sys_prefix_snaps) |*slot_opt| {
+            const slot = &(slot_opt.* orelse continue);
+            const lcp = commonPrefixLen(ids[0..lim], slot.snap.tokens);
+            if (lcp >= 512 and lcp < slot.snap.tokens.len and lcp < lim and lcp > best_lcp) {
+                best_lcp = lcp;
+                best_tokens = slot.snap.tokens;
+            }
+        }
+        return best_tokens;
+    }
+
+    fn putSysPrefixSlot(
+        self: *Qwen4VTableAdapter,
+        snap: qwen4.Qwen4StateSnapshot,
+        df2_shadow: ?Array,
+        df2_fed: i64,
+    ) *Qwen4SysPrefixSlot {
+        self.sys_prefix_lru_tick += 1;
+        var target_idx: usize = 0;
+        var found_slot = false;
+        for (&self.sys_prefix_snaps, 0..) |*slot_opt, idx| {
+            if (slot_opt.* == null) {
+                target_idx = idx;
+                found_slot = true;
+                break;
+            }
+            const existing = &slot_opt.*.?;
+            if (existing.snap.tokens.len >= snap.tokens.len and
+                std.mem.eql(u32, existing.snap.tokens[0..snap.tokens.len], snap.tokens))
+            {
+                target_idx = idx;
+                found_slot = true;
+                break;
+            }
+        }
+        if (!found_slot) {
+            var oldest_tick: u64 = std.math.maxInt(u64);
+            for (&self.sys_prefix_snaps, 0..) |*slot_opt, idx| {
+                const existing = &slot_opt.*.?;
+                if (existing.last_used < oldest_tick) {
+                    oldest_tick = existing.last_used;
+                    target_idx = idx;
+                }
+            }
+        }
+        if (self.sys_prefix_snaps[target_idx]) |*old| old.deinit();
+        self.sys_prefix_snaps[target_idx] = .{
+            .snap = snap,
+            .df2_shadow = df2_shadow,
+            .df2_fed = df2_fed,
+            .last_used = self.sys_prefix_lru_tick,
+        };
+        return &self.sys_prefix_snaps[target_idx].?;
+    }
+
     fn mtpPrefillLocked(self: *Qwen4VTableAdapter, ids: []const u32) anyerror!generation.MtpStepOut {
         if (ids.len == 0) return error.EmptyInput;
         const m = self.dflash2 orelse return error.DFlash2NotEnabled;
+        self.last_prefill_cached_tokens = 0;
         // Drain any in-flight async observe_decode / native_commit before reading or resetting rings.
         df2_nv.dflash2_native_sync(self.df2_native);
         self.model.syncNativeVerify();
@@ -521,6 +616,7 @@ const Qwen4VTableAdapter = struct {
         var was_new_session = false;
         if (live_hit) {
             self.start_pos = live_len;
+            self.last_prefill_cached_tokens = live_len;
             suffix = ids[live_len..];
             std.log.info("[qwen4] mtp LIVE-STATE continuation HIT ({d}/{d} tokens), prefilling {d} suffix tokens", .{
                 live_len,
@@ -535,16 +631,14 @@ const Qwen4VTableAdapter = struct {
                     std.mem.eql(u32, ids[0..snap.tokens.len], snap.tokens)) snap.tokens.len else 0)
             else
                 0;
-            const sys_len: usize = if (self.sys_prefix_snap) |*snap|
-                (if (snap.tokens.len > 0 and ids.len > snap.tokens.len and
-                    std.mem.eql(u32, ids[0..snap.tokens.len], snap.tokens)) snap.tokens.len else 0)
-            else
-                0;
+            const sys_idx = self.findBestSysPrefixSlot(ids);
+            const sys_len: usize = if (sys_idx) |idx| self.sys_prefix_snaps[idx].?.snap.tokens.len else 0;
             if (turn_len == 0) was_new_session = true;
             if (turn_len >= sys_len and turn_len > 0) {
                 const snap = &self.prefix_snap.?;
                 try self.model.restoreState(snap);
                 self.start_pos = snap.tokens.len;
+                self.last_prefill_cached_tokens = snap.tokens.len;
                 suffix = ids[snap.tokens.len..];
                 if (self.df2_prefix_shadow) |sh| {
                     const sh_len: i64 = sh.shape()[1];
@@ -556,18 +650,22 @@ const Qwen4VTableAdapter = struct {
                     ids.len,
                     suffix.len,
                 });
-            } else if (sys_len > 0) {
-                const snap = &self.sys_prefix_snap.?;
-                try self.model.restoreState(snap);
-                self.start_pos = snap.tokens.len;
-                suffix = ids[snap.tokens.len..];
-                if (self.df2_sys_prefix_shadow) |sh| {
+            } else if (sys_idx) |idx| {
+                self.sys_prefix_lru_tick += 1;
+                const slot = &self.sys_prefix_snaps[idx].?;
+                slot.last_used = self.sys_prefix_lru_tick;
+                try self.model.restoreState(&slot.snap);
+                self.start_pos = slot.snap.tokens.len;
+                self.last_prefill_cached_tokens = slot.snap.tokens.len;
+                suffix = ids[slot.snap.tokens.len..];
+                if (slot.df2_shadow) |sh| {
                     const sh_len: i64 = sh.shape()[1];
-                    const fed_start: i64 = @max(0, self.df2_sys_prefix_fed - sh_len);
+                    const fed_start: i64 = @max(0, slot.df2_fed - sh_len);
                     try self.df2_ctx.?.seedFromProjectedAt(sh, fed_start);
                 }
-                std.log.info("[qwen4] mtp sys-prompt prefix cache HIT ({d}/{d} tokens), prefilling {d} suffix tokens", .{
-                    snap.tokens.len,
+                std.log.info("[qwen4] mtp sys-prompt prefix cache HIT (slot {d}, {d}/{d} tokens), prefilling {d} suffix tokens", .{
+                    idx,
+                    slot.snap.tokens.len,
                     ids.len,
                     suffix.len,
                 });
@@ -603,54 +701,70 @@ const Qwen4VTableAdapter = struct {
         // fresh sessions (e.g. new codex/pi tasks) skip re-prefilling it.
         if (self.start_pos == 0 and ids.len > 512 + tail_keep) {
             const search_limit = ids.len - tail_keep;
-            const prev_sys: ?[]const u32 = if (self.sys_prefix_snap) |*s| s.tokens else null;
-            if (resolveAgentPrefixBoundary(ids, prev_sys, 248046, 512, search_limit)) |sys_cut| {
-                var restored_disk = false;
-                if (self.model.loadSnapshotFromDisk(ids[0..sys_cut]) catch null) |loaded| {
-                    if (self.sys_prefix_snap) |*old| old.deinit();
-                    self.sys_prefix_snap = loaded.snap;
-                    if (self.df2_sys_prefix_shadow) |old_sh| old_sh.deinit();
-                    self.df2_sys_prefix_shadow = loaded.df2_shadow;
-                    self.df2_sys_prefix_fed = loaded.df2_fed;
-                    const snap = &self.sys_prefix_snap.?;
-                    try self.model.restoreState(snap);
-                    self.start_pos = snap.tokens.len;
-                    suffix = ids[snap.tokens.len..];
-                    if (self.df2_sys_prefix_shadow) |sh| {
-                        const sh_len: i64 = sh.shape()[1];
-                        const fed_start: i64 = @max(0, self.df2_sys_prefix_fed - sh_len);
-                        try self.df2_ctx.?.seedFromProjectedAt(sh, fed_start);
-                    }
-                    std.log.info("[qwen4] mtp disk sys-prompt prefix cache HIT ({d}/{d} tokens), prefilling {d} suffix tokens", .{
-                        snap.tokens.len,
-                        ids.len,
-                        suffix.len,
-                    });
-                    restored_disk = true;
+            var restored_disk = false;
+            // First consult the persistent disk prefix index so even Task 1 Turn 1
+            // after a server restart hits the previously learned LCP snapshot.
+            if (self.model.loadBestDiskSnapshot(ids, search_limit) catch null) |loaded| {
+                const slot = self.putSysPrefixSlot(loaded.snap, loaded.df2_shadow, loaded.df2_fed);
+                try self.model.restoreState(&slot.snap);
+                self.start_pos = slot.snap.tokens.len;
+                self.last_prefill_cached_tokens = slot.snap.tokens.len;
+                suffix = ids[slot.snap.tokens.len..];
+                if (slot.df2_shadow) |sh| {
+                    const sh_len: i64 = sh.shape()[1];
+                    const fed_start: i64 = @max(0, slot.df2_fed - sh_len);
+                    try self.df2_ctx.?.seedFromProjectedAt(sh, fed_start);
                 }
-                if (!restored_disk) {
-                    var sys_pre = try self.model.forwardTokensTapped(ids[0..sys_cut], true, tap_ids);
-                    sys_pre.logits.deinit();
-                    defer sys_pre.tap_hidden.deinit();
-                    try self.df2_ctx.?.observe(sys_pre.tap_hidden);
-                    self.start_pos = sys_cut;
-                    suffix = ids[sys_cut..];
-                    if (self.model.snapshotState(ids[0..sys_cut])) |new_sys| {
-                        if (self.sys_prefix_snap) |*old| old.deinit();
-                        self.sys_prefix_snap = new_sys;
-                        if (self.df2_sys_prefix_shadow) |old_sh| old_sh.deinit();
-                        self.df2_sys_prefix_shadow = null;
-                        self.df2_sys_prefix_fed = self.df2_ctx.?.fed;
-                        if (self.df2_ctx.?.rowsShadow()) |sh| {
-                            if (ops.copy(self.model.ctx, sh)) |sh_copy| {
-                                sh_copy.eval() catch {};
-                                self.df2_sys_prefix_shadow = sh_copy;
-                            } else |_| {}
+                std.log.info("[qwen4] mtp disk sys-prompt prefix cache HIT ({d}/{d} tokens), prefilling {d} suffix tokens", .{
+                    slot.snap.tokens.len,
+                    ids.len,
+                    suffix.len,
+                });
+                restored_disk = true;
+            }
+            if (!restored_disk) {
+                const prev_sys = self.findBestSysPrefixLcpTokens(ids, search_limit);
+                if (resolveAgentPrefixBoundary(ids, prev_sys, 248046, 512, search_limit)) |sys_cut| {
+                    if (self.model.loadSnapshotFromDisk(ids[0..sys_cut]) catch null) |loaded| {
+                        const slot = self.putSysPrefixSlot(loaded.snap, loaded.df2_shadow, loaded.df2_fed);
+                        try self.model.restoreState(&slot.snap);
+                        self.start_pos = slot.snap.tokens.len;
+                        self.last_prefill_cached_tokens = slot.snap.tokens.len;
+                        suffix = ids[slot.snap.tokens.len..];
+                        if (slot.df2_shadow) |sh| {
+                            const sh_len: i64 = sh.shape()[1];
+                            const fed_start: i64 = @max(0, slot.df2_fed - sh_len);
+                            try self.df2_ctx.?.seedFromProjectedAt(sh, fed_start);
                         }
-                        self.model.saveSnapshotToDisk(&self.sys_prefix_snap.?, self.df2_sys_prefix_shadow, self.df2_sys_prefix_fed) catch |err| {
-                            std.log.warn("[qwen4] disk sys-prompt snapshot save failed: {}", .{err});
-                        };
-                    } else |_| {}
+                        std.log.info("[qwen4] mtp disk sys-prompt prefix cache HIT ({d}/{d} tokens), prefilling {d} suffix tokens", .{
+                            slot.snap.tokens.len,
+                            ids.len,
+                            suffix.len,
+                        });
+                        restored_disk = true;
+                    }
+                    if (!restored_disk) {
+                        var sys_pre = try self.model.forwardTokensTapped(ids[0..sys_cut], true, tap_ids);
+                        sys_pre.logits.deinit();
+                        defer sys_pre.tap_hidden.deinit();
+                        try self.df2_ctx.?.observe(sys_pre.tap_hidden);
+                        self.start_pos = sys_cut;
+                        suffix = ids[sys_cut..];
+                        if (self.model.snapshotState(ids[0..sys_cut])) |new_sys| {
+                            var sh_copy_opt: ?Array = null;
+                            const fed = self.df2_ctx.?.fed;
+                            if (self.df2_ctx.?.rowsShadow()) |sh| {
+                                if (ops.copy(self.model.ctx, sh)) |sh_copy| {
+                                    sh_copy.eval() catch {};
+                                    sh_copy_opt = sh_copy;
+                                } else |_| {}
+                            }
+                            const slot = self.putSysPrefixSlot(new_sys, sh_copy_opt, fed);
+                            self.model.saveSnapshotToDisk(&slot.snap, slot.df2_shadow, slot.df2_fed) catch |err| {
+                                std.log.warn("[qwen4] disk sys-prompt snapshot save failed: {}", .{err});
+                            };
+                        } else |_| {}
+                    }
                 }
             }
         }
@@ -1514,14 +1628,16 @@ const Qwen4VTableAdapter = struct {
         std.mem.swap(?qwen38_dflash2.DFlash2Context, &self.df2_ctx, &self.df2_ctx_b);
         std.mem.swap(bool, &self.df2_ring_ready, &self.df2_ring_ready_b);
         std.mem.swap(usize, &self.start_pos, &self.start_pos_b);
-        self.df2_use_subset_b = true;
-        self.df2_subset_oob_cnt_b = 0;
+        std.mem.swap(bool, &self.df2_use_subset, &self.df2_use_subset_b);
+        std.mem.swap(u32, &self.df2_subset_oob_cnt, &self.df2_subset_oob_cnt_b);
         defer {
             std.mem.swap([]qwen4.LayerState, &self.model.states, &self.states_b.?);
             std.mem.swap(i32, &self.model.rope_delta, &self.rope_delta_b);
             std.mem.swap(?qwen38_dflash2.DFlash2Context, &self.df2_ctx, &self.df2_ctx_b);
             std.mem.swap(bool, &self.df2_ring_ready, &self.df2_ring_ready_b);
             std.mem.swap(usize, &self.start_pos, &self.start_pos_b);
+            std.mem.swap(bool, &self.df2_use_subset, &self.df2_use_subset_b);
+            std.mem.swap(u32, &self.df2_subset_oob_cnt, &self.df2_subset_oob_cnt_b);
             self.live_tokens.clearRetainingCapacity();
         }
         return self.mtpPrefillLocked(ids);
@@ -1985,9 +2101,10 @@ const Qwen4VTableAdapter = struct {
         const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_destroy(&self.mu);
         if (self.prefix_snap) |*ps| ps.deinit();
-        if (self.sys_prefix_snap) |*ps| ps.deinit();
+        for (&self.sys_prefix_snaps) |*slot_opt| {
+            if (slot_opt.*) |*slot| slot.deinit();
+        }
         if (self.df2_prefix_shadow) |sh| sh.deinit();
-        if (self.df2_sys_prefix_shadow) |sh| sh.deinit();
         if (self.df2_native) |eng| {
             df2_nv.dflash2_native_destroy(eng);
             self.df2_native = null;
@@ -2715,9 +2832,11 @@ pub const Qwen38VTableAdapter = struct {
     mtp_chain_dump: ?bool = null,
     /// `DMLX_MTP_TRUNK_POSTNORM=1` cached lookup (see maybeTrunkNorm).
     mtp_trunk_postnorm: ?bool = null,
+    last_prefill_cached_tokens: usize = 0,
     mtp_ops: generation.MtpOps = .{
         .enable = &mtpEnable,
         .prefill = &mtpPrefill,
+        .lastCachedTokens = &mtpLastCachedTokens,
         .prefillVision = &mtpPrefillVision,
         .draft = &mtpDraft,
         .draftGreedy = &mtpDraftGreedy,
@@ -3160,7 +3279,13 @@ pub const Qwen38VTableAdapter = struct {
         return df2NativeVocabSplitForTokens(anchor, self.df2_recent_tokens[0..self.df2_recent_len]);
     }
 
+    fn mtpLastCachedTokens(ctx_ptr: *anyopaque) usize {
+        const self: *Qwen38VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        return self.last_prefill_cached_tokens;
+    }
+
     fn dspinePrefill(self: *Qwen38VTableAdapter, ids: []const u32) anyerror!generation.MtpStepOut {
+        self.last_prefill_cached_tokens = 0;
         const m = self.dspine.?;
         const ctx = self.model.ctx;
         self.dspine_block_len = 0;
@@ -3870,6 +3995,7 @@ pub const Qwen38VTableAdapter = struct {
         }
 
         const snap_plen = if (live_hit) 0 else self.model.peekPrefixSnapshotLen(ids);
+        self.last_prefill_cached_tokens = if (live_hit) live_len else snap_plen;
         // On a cold prefill, pin the static agent prefix (system + developer
         // messages) into both the backbone snapshot cache and `df2_sys_cache_*`,
         // then continue directly on the live KV/GDN state (zero restore overhead).

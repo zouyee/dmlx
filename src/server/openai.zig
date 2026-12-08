@@ -1119,7 +1119,7 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
                     try content_json.append(allocator, '"');
                 } else try content_json.appendSlice(allocator, "null");
                 return try std.fmt.allocPrint(allocator,
-                    \\{{"id":"chatcmpl-{d}","object":"chat.completion","created":{d},"model":"{s}","choices":[{{"index":0,"message":{{"role":"assistant","content":{s}{s},"tool_calls":{s}}},"finish_reason":"tool_calls"}}],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d}}}}}
+                    \\{{"id":"chatcmpl-{d}","object":"chat.completion","created":{d},"model":"{s}","choices":[{{"index":0,"message":{{"role":"assistant","content":{s}{s},"tool_calls":{s}}},"finish_reason":"tool_calls"}}],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d},"prompt_tokens_details":{{"cached_tokens":{d}}}}}}}
                 , .{
                     created,
                     created,
@@ -1130,6 +1130,7 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
                     prompt_tokens.len,
                     new_tokens_len,
                     prompt_tokens.len + new_tokens_len,
+                    req_state.cached_prompt_tokens,
                 });
             }
         }
@@ -1148,7 +1149,7 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
     try jsonEscapeInto(&escaped_model, allocator, req.model);
 
     return try std.fmt.allocPrint(allocator,
-        \\{{"id":"chatcmpl-{d}","object":"chat.completion","created":{d},"model":"{s}","choices":[{{"index":0,"message":{{"role":"assistant","content":"{s}"{s}}},"finish_reason":"{s}"}}],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d}}}}}
+        \\{{"id":"chatcmpl-{d}","object":"chat.completion","created":{d},"model":"{s}","choices":[{{"index":0,"message":{{"role":"assistant","content":"{s}"{s}}},"finish_reason":"{s}"}}],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d},"prompt_tokens_details":{{"cached_tokens":{d}}}}}}}
     , .{
         created,
         created,
@@ -1159,6 +1160,7 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
         prompt_tokens.len,
         new_tokens_len,
         prompt_tokens.len + new_tokens_len,
+        req_state.cached_prompt_tokens,
     });
 }
 

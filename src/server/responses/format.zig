@@ -70,6 +70,7 @@ pub fn formatResponseJson(
     output_json: []const u8,
     finish_reason: []const u8,
     input_tokens: usize,
+    cached_input_tokens: usize,
     output_tokens: usize,
 ) ![]u8 {
     const st = statusForFinishReason(finish_reason);
@@ -84,7 +85,7 @@ pub fn formatResponseJson(
     defer allocator.free(incomplete);
 
     return std.fmt.allocPrint(allocator,
-        \\{{"id":"{s}","object":"response","created_at":{d},"status":"{s}","model":"{s}","output":{s},"usage":{{"input_tokens":{d},"output_tokens":{d},"total_tokens":{d}}},"error":null,"incomplete_details":{s}}}
+        \\{{"id":"{s}","object":"response","created_at":{d},"status":"{s}","model":"{s}","output":{s},"usage":{{"input_tokens":{d},"input_tokens_details":{{"cached_tokens":{d}}},"output_tokens":{d},"total_tokens":{d}}},"error":null,"incomplete_details":{s}}}
     , .{
         resp_id,
         created_at,
@@ -92,6 +93,7 @@ pub fn formatResponseJson(
         escaped_model.items,
         output_json,
         input_tokens,
+        cached_input_tokens,
         output_tokens,
         input_tokens + output_tokens,
         incomplete,
@@ -138,6 +140,13 @@ pub fn buildResponseObject(
     const usage = obj.get("usage").?.object;
     const input_tokens: usize = @intCast(usage.get("prompt_tokens").?.integer);
     const output_tokens: usize = @intCast(usage.get("completion_tokens").?.integer);
+    const cached_input_tokens: usize = blk: {
+        const details = usage.get("prompt_tokens_details") orelse break :blk 0;
+        if (details != .object) break :blk 0;
+        const ct = details.object.get("cached_tokens") orelse break :blk 0;
+        if (ct != .integer or ct.integer < 0) break :blk 0;
+        break :blk @intCast(ct.integer);
+    };
 
     var output = std.ArrayList(u8).empty;
     defer output.deinit(allocator);
@@ -179,7 +188,7 @@ pub fn buildResponseObject(
     }
     try output.append(allocator, ']');
 
-    return formatResponseJson(allocator, resp_id, created, model, output.items, finish, input_tokens, output_tokens);
+    return formatResponseJson(allocator, resp_id, created, model, output.items, finish, input_tokens, cached_input_tokens, output_tokens);
 }
 
 /// Wrap a FAILED chat-path error body in a failed Responses object (status
