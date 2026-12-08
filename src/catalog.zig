@@ -65,14 +65,36 @@ pub const entries = [_]Entry{
         .approx_size_gb = 15.5,
         .min_ram_gb = 32,
         .role = .chat_model,
-        .companion = "qwen3.8-27b-mtp-4bit",
+        .companion = "qwen3.8-27b-dspine",
         .dir_name = "Qwen3.8-27B-4bit",
         .required_files = &.{ "config.json", "tokenizer.json", "model.safetensors.index.json" },
     },
     .{
+        .alias = "qwen3.8-27b-dspine",
+        .hf_repo = "tencent/Qwen3.8-27B-DSpine-b16",
+        .blurb = "Tencent DSpine block-parallel drafter for Qwen3.8-27B (recommended for T=1.0 agents)",
+        .approx_size_gb = 1.4,
+        .min_ram_gb = 32,
+        .role = .mtp_drafter,
+        .companion = "qwen3.8-27b-4bit",
+        .dir_name = "Qwen3.8-27B-DSpine-b16",
+        .required_files = &.{ "config.json", "model.safetensors" },
+    },
+    .{
+        .alias = "qwen3.8-27b-dflash2",
+        .hf_repo = "z-lab/Qwen3.8-27B-DFlash2",
+        .blurb = "z-lab DFlash2 block-parallel drafter for Qwen3.8-27B",
+        .approx_size_gb = 1.4,
+        .min_ram_gb = 32,
+        .role = .mtp_drafter,
+        .companion = "qwen3.8-27b-4bit",
+        .dir_name = "Qwen3.8-27B-DFlash2",
+        .required_files = &.{ "config.json", "model.safetensors" },
+    },
+    .{
         .alias = "qwen3.8-27b-mtp-4bit",
         .hf_repo = "mlx-community/Qwen3.8-27B-MTP-4bit",
-        .blurb = "MTP drafter for qwen3.8-27b-4bit speculative decoding",
+        .blurb = "Sequential MTP drafter for qwen3.8-27b-4bit speculative decoding",
         .approx_size_gb = 1.0,
         .min_ram_gb = 32,
         .role = .mtp_drafter,
@@ -109,7 +131,7 @@ pub const entries = [_]Entry{
         .approx_size_gb = 15.5,
         .min_ram_gb = 32,
         .role = .chat_model,
-        .companion = "qwen3.8-27b-mtp-4bit",
+        .companion = "qwen3.8-27b-dspine",
         .dir_name = "Qwen3.8-27B-super-adapter-MLX-4bit",
         .required_files = &.{ "config.json", "tokenizer.json", "model.safetensors.index.json" },
     },
@@ -205,4 +227,101 @@ pub fn resolveModelArg(allocator: std.mem.Allocator, io: std.Io, arg: []const u8
         return error.ModelNotInstalled;
     }
     return allocator.dupe(u8, arg);
+}
+
+/// Best installed standalone chat model in flagship priority order, used when
+/// `dmlx serve` is invoked without `--model` or a positional model argument.
+/// Caller owns the returned path slice.
+pub fn defaultInstalledChatModel(allocator: std.mem.Allocator, io: std.Io) !?struct {
+    entry: *const Entry,
+    path: []u8,
+} {
+    const preferred = [_][]const u8{
+        "qwen4-35b-a3b-4bit",
+        "qwen3.8-27b-super-adapter-4bit",
+        "qwen3.8-27b-4bit",
+        "inkling-2-mini-4bit",
+    };
+    for (preferred) |alias| {
+        if (find(alias)) |entry| {
+            if (try installedPath(allocator, io, entry)) |path| {
+                if (isCompleteInstall(io, path, entry)) {
+                    return .{ .entry = entry, .path = path };
+                }
+                allocator.free(path);
+            }
+        }
+    }
+    for (&entries) |*entry| {
+        if (entry.role != .chat_model) continue;
+        if (try installedPath(allocator, io, entry)) |path| {
+            if (isCompleteInstall(io, path, entry)) {
+                return .{ .entry = entry, .path = path };
+            }
+            allocator.free(path);
+        }
+    }
+    return null;
+}
+
+/// Print a compact Ollama-style table of registered models and their local
+/// install / companion-drafter status (`dmlx ls` / `dmlx list` / `dmlx models`).
+pub fn printList(allocator: std.mem.Allocator, io: std.Io) !void {
+    std.debug.print("\n  {s:<34} {s:<11} {s:>7}  {s:<22} {s}\n", .{
+        "MODEL", "STATUS", "SIZE", "DRAFTER", "NOTES",
+    });
+    std.debug.print("  {s:<34} {s:<11} {s:>7}  {s:<22} {s}\n", .{
+        "----------------------------------", "-----------", "-------", "----------------------", "-----",
+    });
+    var installed_chat: usize = 0;
+    for (&entries) |*e| {
+        if (e.role == .mtp_drafter) continue;
+        const path_opt = try installedPath(allocator, io, e);
+        defer if (path_opt) |p| allocator.free(p);
+        const status: []const u8 = if (path_opt) |p|
+            (if (isCompleteInstall(io, p, e)) "installed" else "incomplete")
+        else
+            "available";
+        if (std.mem.eql(u8, status, "installed")) installed_chat += 1;
+
+        var drafter_buf: [64]u8 = undefined;
+        const drafter_str: []const u8 = if (e.companion) |comp_alias| blk: {
+            if (find(comp_alias)) |comp| {
+                const cp_opt = try installedPath(allocator, io, comp);
+                defer if (cp_opt) |cp| allocator.free(cp);
+                const ready = if (cp_opt) |cp| isCompleteInstall(io, cp, comp) else false;
+                break :blk std.fmt.bufPrint(&drafter_buf, "{s} ({s})", .{
+                    comp.alias,
+                    if (ready) "ok" else "missing",
+                }) catch comp.alias;
+            }
+            break :blk comp_alias;
+        } else "-";
+
+        std.debug.print("  {s:<34} {s:<11} {d:>5.1}GB  {s:<22} {s}\n", .{
+            e.alias,
+            status,
+            e.approx_size_gb,
+            drafter_str,
+            e.blurb,
+        });
+    }
+    if (installed_chat == 0) {
+        std.debug.print("\nNo models installed yet. Start with:\n  dmlx pull qwen4-35b-a3b-4bit && dmlx serve\n\n", .{});
+    } else {
+        std.debug.print("\nStart serving with: dmlx serve [model]\n\n", .{});
+    }
+}
+
+test "catalog registers Qwen3.8 DSpine and DFlash2 drafters" {
+    const dspine = find("qwen3.8-27b-dspine") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Role.mtp_drafter, dspine.role);
+    try std.testing.expectEqualStrings("tencent/Qwen3.8-27B-DSpine-b16", dspine.hf_repo);
+
+    const df2 = find("qwen3.8-27b-dflash2") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Role.mtp_drafter, df2.role);
+    try std.testing.expectEqualStrings("z-lab/Qwen3.8-27B-DFlash2", df2.hf_repo);
+
+    const q38 = find("qwen3.8-27b-4bit") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("qwen3.8-27b-dspine", q38.companion.?);
 }

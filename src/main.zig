@@ -79,7 +79,8 @@ const ServerCommand = struct {
     kv_cold_dir: ?[]const u8 = null,
     prompt_cache_file: ?[]const u8 = null,
     speculative_ngram: ?usize = null,
-    speculative_mtp: ?usize = null, // MTP speculative decoding (Qwen3.8 drafter): draft tokens/round
+    speculative_mtp: ?usize = null, // MTP/DFlash2/DSpine speculative decoding (auto-enabled at 7 when drafter is installed)
+    speculative_explicit_off: bool = false,
     smelt: bool = false,
     smelt_experts: f32 = 1.0,
     smelt_strategy: []const u8 = "preload", // "preload" or "stream"
@@ -208,14 +209,38 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, command, "server") or std.mem.eql(u8, command, "serve")) {
         const cmd = try parseServerArgs(allocator, args[2..]);
         defer {
-            allocator.free(cmd.model_path);
+            if (cmd.model_path.len > 0) allocator.free(cmd.model_path);
             if (cmd.expert_packed_dir) |d| allocator.free(d);
             if (cmd.kv_cold_dir) |d| allocator.free(d);
             if (cmd.prompt_cache_file) |f| allocator.free(f);
             if (cmd.dspark_dir) |d| allocator.free(d);
         }
+        const resolved_model_path = if (cmd.model_path.len > 0)
+            try catalog.resolveModelArg(allocator, init.io, cmd.model_path)
+        else if (try catalog.defaultInstalledChatModel(allocator, init.io)) |picked| blk: {
+            std.log.info("No --model given; auto-selected installed model '{s}' ({s})", .{
+                picked.entry.alias, picked.path,
+            });
+            break :blk picked.path;
+        } else {
+            std.log.err("no model specified and no flagship model is installed yet.\n  Get started with:\n    dmlx pull qwen4-35b-a3b-4bit\n    dmlx serve", .{});
+            return error.ModelNotInstalled;
+        };
+        defer allocator.free(resolved_model_path);
+
+        // Auto-enable speculative decoding (depth 7) by default when not
+        // explicitly disabled via `--no-speculative`, `--speculative-mtp 0`,
+        // or `--speculative-ngram`. If no drafter is installed, server startup
+        // cleanly falls back to plain decode.
+        const effective_spec_mtp: ?usize = if (cmd.speculative_explicit_off or cmd.speculative_ngram != null)
+            null
+        else if (cmd.speculative_mtp) |n|
+            (if (n == 0) null else n)
+        else
+            7;
+
         const server_config = root.server.ServerConfig{
-            .model_path = try catalog.resolveModelArg(allocator, init.io, cmd.model_path),
+            .model_path = resolved_model_path,
             .host = cmd.host,
             .port = cmd.port,
             .max_tokens = cmd.max_tokens,
@@ -232,7 +257,7 @@ pub fn main(init: std.process.Init) !void {
             .kv_cold_dir = cmd.kv_cold_dir,
             .prompt_cache_file = cmd.prompt_cache_file,
             .speculative_ngram = cmd.speculative_ngram,
-            .speculative_mtp = cmd.speculative_mtp,
+            .speculative_mtp = effective_spec_mtp,
             .smelt = cmd.smelt,
             .smelt_experts = cmd.smelt_experts,
             .smelt_strategy = cmd.smelt_strategy,
@@ -291,6 +316,10 @@ pub fn main(init: std.process.Init) !void {
         try runImageGen(allocator, init.io, cmd);
     } else if (std.mem.eql(u8, command, "pull")) {
         try pull_mod.run(allocator, init.io, args[2..]);
+    } else if (std.mem.eql(u8, command, "ls") or std.mem.eql(u8, command, "list") or std.mem.eql(u8, command, "models")) {
+        try catalog.printList(allocator, init.io);
+    } else if (std.mem.eql(u8, command, "status")) {
+        std.c._exit(try runStatus(allocator, init.io, args[2..]));
     } else if (std.mem.eql(u8, command, "doctor")) {
         std.c._exit(try doctor_mod.run(allocator, init.io));
     } else if (std.mem.eql(u8, command, "connect")) {
@@ -307,9 +336,62 @@ pub fn main(init: std.process.Init) !void {
     std.c._exit(0);
 }
 
+fn runStatus(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !u8 {
+    var port: u16 = 8080;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--port") and i + 1 < args.len) {
+            i += 1;
+            port = std.fmt.parseInt(u16, args[i], 10) catch {
+                std.debug.print("usage: dmlx status [--port <n>]\n", .{});
+                return 1;
+            };
+        } else {
+            std.debug.print("usage: dmlx status [--port <n>]\n", .{});
+            return 1;
+        }
+    }
+
+    const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/health", .{port});
+    defer allocator.free(url);
+    const res = std.process.run(allocator, io, .{
+        .argv = &.{ "curl", "-fsS", "--max-time", "2", url },
+        .stdout_limit = .limited(1 << 16),
+    }) catch {
+        std.debug.print("dmlx status: NOT RUNNING on http://127.0.0.1:{d}\n  Start with: dmlx serve --port {d}\n", .{ port, port });
+        return 1;
+    };
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+
+    const ok = switch (res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!ok) {
+        std.debug.print("dmlx status: NOT RUNNING on http://127.0.0.1:{d}\n  Start with: dmlx serve --port {d}\n", .{ port, port });
+        return 1;
+    }
+
+    std.debug.print(
+        \\dmlx status: RUNNING on http://127.0.0.1:{d}
+        \\  health    : {s}
+        \\  OpenAI    : http://127.0.0.1:{d}/v1/chat/completions
+        \\  Responses : http://127.0.0.1:{d}/v1/responses
+        \\  Anthropic : http://127.0.0.1:{d}/v1/messages
+        \\
+    , .{ port, std.mem.trim(u8, res.stdout, " \r\n\t"), port, port, port });
+    return 0;
+}
+
 fn printUsage() void {
     std.debug.print("dmlx {s}\n\n", .{root.version});
     std.debug.print(
+        \\Quick start:
+        \\  dmlx pull qwen4-35b-a3b-4bit   # downloads model + speculative drafter
+        \\  dmlx serve                     # auto-selects installed model & drafter
+        \\  dmlx connect --all --apply     # wires detected coding agents (claude-code/codex/pi/dsh)
+        \\
         \\Usage:
         \\  dmlx chat [options]
         \\    --model <path>      Path to model directory, or a registered alias (see dmlx pull)
@@ -322,11 +404,12 @@ fn printUsage() void {
         \\    --seed <n>          Random seed for sampling (optional)
         \\    --max-kv-size <v>   KV cache size: "auto" (default) or integer
         \\
-        \\  dmlx serve [options]  (alias: server)
-        \\    --model <path>      Path to model directory, or a registered alias (see dmlx pull)
+        \\  dmlx serve [model] [options]  (alias: server)
+        \\    [model] / --model <path>    Model path or alias (omit to auto-pick best installed model)
         \\    --mlx               Use the MLX-backed engine path
         \\    --native            Use the native engine (DeepSeek V4; default)
-        \\    --speculative-mtp <n>  MTP speculative decoding, max draft depth (Qwen3.8/Inkling)
+        \\    --speculative-mtp <n>  Max draft depth (default: auto 7 when drafter installed; 0 disables)
+        \\    --no-speculative    Disable speculative decoding explicitly
         \\    --port <n>          HTTP port (default: 8080)
         \\    --max-tokens <n>    Maximum tokens per request (default: 16384)
         \\    --temperature <t>   Sampling temperature (default: 0.8)
@@ -394,14 +477,20 @@ fn printUsage() void {
         \\    --steps <n>         Denoising steps (default: 20)
         \\    --output <path>     Output image path
         \\
-        \\  dmlx pull <alias> [--force]
-        \\    Download a registered model from Hugging Face (resumable, sha256-verified)
+        \\  dmlx pull <alias> [--force] [--no-drafter]
+        \\    Download a registered model (+ its speculative drafter) from Hugging Face
+        \\
+        \\  dmlx ls  (aliases: list, models)
+        \\    List installed and available models with RAM & speculative drafter status
+        \\
+        \\  dmlx status [--port <n>]
+        \\    Check whether a local dmlx server is running and show its active model & endpoints
         \\
         \\  dmlx doctor
         \\    Check hardware, Metal, runtime, and installed models
         \\
-        \\  dmlx connect [claude-code|codex|aider|cline] [--apply] [--port <n>]
-        \\    Show or write the config that points an agent harness at dmlx serve
+        \\  dmlx connect [--all|claude-code|codex|pi|opencode|aider|cline|dsh] [--model <name>] [--apply] [--port <n>]
+        \\    Show or write the config that points coding agents at dmlx serve
         \\
         \\  dmlx version
         \\    Show version information
@@ -421,12 +510,20 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
     var i: usize = 0;
     while (i < args.len) {
         const flag = args[i];
+        // Allow a single positional model alias or path (`dmlx serve qwen4-35b-a3b-4bit`)
+        // alongside `--model <path>` for lower CLI friction.
+        if (!std.mem.startsWith(u8, flag, "-") and cmd.model_path.len == 0) {
+            cmd.model_path = try allocator.dupe(u8, flag);
+            i += 1;
+            continue;
+        }
         // Boolean flags don't consume a value.
         const is_bool = cli_flags.isBooleanFlag(flag, false);
         if (!is_bool and i + 1 >= args.len) break;
         const value = if (!is_bool) args[i + 1] else "";
 
         if (std.mem.eql(u8, flag, "--model")) {
+            if (cmd.model_path.len > 0) allocator.free(cmd.model_path);
             cmd.model_path = try allocator.dupe(u8, value);
         } else if (std.mem.eql(u8, flag, "--host")) {
             cmd.host = try allocator.dupe(u8, value);
@@ -488,6 +585,10 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
             cmd.speculative_ngram = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, flag, "--speculative-mtp")) {
             cmd.speculative_mtp = try std.fmt.parseInt(usize, value, 10);
+            if (cmd.speculative_mtp == 0) cmd.speculative_explicit_off = true;
+        } else if (std.mem.eql(u8, flag, "--no-speculative")) {
+            cmd.speculative_explicit_off = true;
+            cmd.speculative_mtp = null;
         } else if (std.mem.eql(u8, flag, "--smelt")) {
             cmd.smelt = true;
         } else if (std.mem.eql(u8, flag, "--smelt-experts")) {
@@ -530,10 +631,6 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
         } else {
             i += 2;
         }
-    }
-
-    if (cmd.model_path.len == 0) {
-        return error.MissingRequiredArgument;
     }
 
     return cmd;

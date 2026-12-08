@@ -22,14 +22,18 @@ const TreeEntry = struct {
 const PullArgs = struct {
     alias: []const u8,
     force: bool = false,
+    with_drafter: bool = true,
 };
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     var alias: ?[]const u8 = null;
     var force = false;
+    var with_drafter = true;
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "--force")) {
             force = true;
+        } else if (std.mem.eql(u8, arg, "--no-drafter")) {
+            with_drafter = false;
         } else if (std.mem.startsWith(u8, arg, "--source")) {
             std.log.err("--source: only the default Hugging Face source is supported right now", .{});
             return error.UnsupportedSource;
@@ -43,11 +47,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     }
     const pa = PullArgs{
         .alias = alias orelse {
-            std.log.err("usage: dmlx pull <model-alias> [--force]", .{});
+            std.log.err("usage: dmlx pull <model-alias> [--force] [--no-drafter]", .{});
             printAvailable();
             return error.MissingAlias;
         },
         .force = force,
+        .with_drafter = with_drafter,
     };
 
     const entry = catalog.find(pa.alias) orelse {
@@ -56,10 +61,43 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
         return error.UnknownModel;
     };
 
+    try pullEntry(allocator, io, entry, pa.force);
+
+    // Pull the paired speculative drafter automatically for standalone chat
+    // models so `dmlx serve` runs at full speculative speed without a second
+    // manual download step.
+    if (entry.role == .chat_model and pa.with_drafter) {
+        if (entry.companion) |comp| {
+            if (catalog.find(comp)) |comp_entry| {
+                if (comp_entry.role == .mtp_drafter) {
+                    const existing = try catalog.installedPath(allocator, io, comp_entry);
+                    if (existing) |p| {
+                        defer allocator.free(p);
+                        if (!pa.force and catalog.isCompleteInstall(io, p, comp_entry)) {
+                            std.debug.print("speculative drafter {s} already installed at {s}\n", .{ comp_entry.alias, p });
+                        } else {
+                            std.debug.print("pulling companion speculative drafter: {s}\n", .{comp_entry.alias});
+                            try pullEntry(allocator, io, comp_entry, pa.force);
+                        }
+                    } else {
+                        std.debug.print("pulling companion speculative drafter: {s} (pass --no-drafter to skip)\n", .{comp_entry.alias});
+                        try pullEntry(allocator, io, comp_entry, pa.force);
+                    }
+                }
+            }
+        }
+    }
+
+    if (entry.role == .chat_model) {
+        std.debug.print("\nready! start serving with:\n  dmlx serve {s}\n", .{entry.alias});
+    }
+}
+
+fn pullEntry(allocator: std.mem.Allocator, io: std.Io, entry: *const catalog.Entry, force: bool) !void {
     const dest_dir = try catalog.installPath(allocator, entry);
     defer allocator.free(dest_dir);
 
-    if (!pa.force and catalog.isCompleteInstall(io, dest_dir, entry)) {
+    if (!force and catalog.isCompleteInstall(io, dest_dir, entry)) {
         std.debug.print("{s} already installed at {s} (use --force to re-download)\n", .{
             entry.alias, dest_dir,
         });
@@ -107,7 +145,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     for (parsed_tree.value) |fe| {
         if (!wantFile(fe)) continue;
         done += 1;
-        try downloadFile(allocator, io, entry, dest_dir, fe, done, file_count, pa.force);
+        try downloadFile(allocator, io, entry, dest_dir, fe, done, file_count, force);
     }
 
     if (!catalog.isCompleteInstall(io, dest_dir, entry)) {
@@ -121,15 +159,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
                 "  python3 scripts/repack_experts.py {s}\n",
             .{dest_dir},
         );
-    }
-    if (entry.companion) |comp| {
-        const comp_entry = catalog.find(comp).?;
-        const comp_path = try catalog.installedPath(allocator, io, comp_entry);
-        if (comp_path) |p| {
-            allocator.free(p);
-        } else {
-            std.debug.print("note: companion model not installed: dmlx pull {s}\n", .{comp});
-        }
     }
 }
 

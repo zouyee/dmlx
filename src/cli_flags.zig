@@ -8,6 +8,7 @@ pub fn isBooleanFlag(flag: []const u8, include_raw: bool) bool {
         std.mem.eql(u8, flag, "--native") or
         std.mem.eql(u8, flag, "--mlx") or
         std.mem.eql(u8, flag, "--distributed") or
+        std.mem.eql(u8, flag, "--no-speculative") or
         (include_raw and std.mem.eql(u8, flag, "--raw"));
 }
 
@@ -50,4 +51,10 @@ test "chat mlx selector preserves following prompt" {
 test "engine selectors use last-selector-wins semantics" {
     try std.testing.expect(scan(&.{ "--mlx", "--native" }, false, true).native);
     try std.testing.expect(!scan(&.{ "--native", "--mlx" }, false, true).native);
+}
+
+test "no-speculative flag is valueless" {
+    try std.testing.expect(isBooleanFlag("--no-speculative", false));
+    const res = scan(&.{ "--model", "model", "--no-speculative", "--port", "8081" }, false, true);
+    try std.testing.expect(res.port_seen);
 }

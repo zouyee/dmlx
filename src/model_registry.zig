@@ -3040,10 +3040,23 @@ pub const Qwen38VTableAdapter = struct {
             }
             return self.dflash2Enable(dir);
         }
+        // Auto-discover installed Qwen3.8 block-parallel drafters when no
+        // explicit env override is set: DSpine first (fastest under T=1.0
+        // agent sampling), then DFlash2, then sequential MTP.
+        if (std.c.getenv("DMLX_QWEN38_MTP_DIR") == null) {
+            if (try resolveDrafterDir(self.allocator, "DMLX_QWEN38_DSPINE_DIR", "qwen3.8-27b-dspine", "Qwen3.8-27B-DSpine-b16")) |dir_owned| {
+                defer self.allocator.free(dir_owned);
+                return self.dspineEnable(dir_owned, num_drafts);
+            }
+            if (try resolveDrafterDir(self.allocator, "DMLX_QWEN38_DFLASH2_DIR", "qwen3.8-27b-dflash2", "Qwen3.8-27B-DFlash2")) |dir_owned| {
+                defer self.allocator.free(dir_owned);
+                return self.dflash2Enable(dir_owned);
+            }
+        }
         self.mtp_ops.num_drafts = num_drafts;
         if (self.mtp != null) return true;
         const dir_owned = try resolveDrafterDir(self.allocator, "DMLX_QWEN38_MTP_DIR", "qwen3.8-27b-mtp-4bit", "Qwen3.8-27B-MTP-4bit") orelse {
-            std.log.warn("Qwen3.8 MTP drafter not found; pull qwen3.8-27b-mtp-4bit or set DMLX_QWEN38_MTP_DIR", .{});
+            std.log.info("Qwen3.8 speculative drafter not installed; serving plain decode (run: dmlx pull qwen3.8-27b-dspine)", .{});
             return false;
         };
         defer self.allocator.free(dir_owned);

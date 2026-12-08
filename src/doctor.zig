@@ -143,15 +143,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io) !u8 {
         }
     }
     if (installed_count == 0) {
-        report(.info, "no models installed yet — start with: dmlx pull qwen3.8-27b-4bit", .{});
+        report(.info, "no models installed yet — start with: dmlx pull qwen4-35b-a3b-4bit", .{});
     }
 
     std.debug.print("\n== recommendation ==\n", .{});
     if (total_ram_gb >= 48) {
-        report(.info, "this machine can run every flagship path (Qwen3.8 + MTP, DeepSeek V4 native)", .{});
+        report(.info, "fastest local agent stack (~8 GB RSS): dmlx pull qwen4-35b-a3b-4bit && dmlx serve", .{});
+        report(.info, "27B dense + DSpine: dmlx pull qwen3.8-27b-4bit && dmlx serve qwen3.8-27b-4bit", .{});
+        report(.info, "wire all detected coding agents in one step: dmlx connect --all --apply", .{});
     } else if (total_ram_gb >= 32) {
-        report(.info, "recommended: dmlx pull qwen3.8-27b-4bit && dmlx pull qwen3.8-27b-mtp-4bit", .{});
-        report(.info, "agent workloads (codex/pi): dmlx pull qwen3.8-27b-super-adapter-4bit (same MTP drafter)", .{});
+        report(.info, "recommended (~8 GB RSS): dmlx pull qwen4-35b-a3b-4bit && dmlx serve", .{});
+        report(.info, "27B dense alternative: dmlx pull qwen3.8-27b-super-adapter-4bit (auto-pulls DSpine)", .{});
+        report(.info, "wire coding agents: dmlx connect --all --apply", .{});
     }
 
     std.debug.print("\n", .{});

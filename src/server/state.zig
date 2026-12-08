@@ -375,7 +375,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         return server_state;
     }
     if (config.native) {
-        std.log.warn("'{s}' is not supported by the native engine — falling back to legacy MLX path", .{arch_name});
+        std.log.info("Using MLX + custom Metal engine for {s}", .{arch_name});
     }
 
     // Configure MLX GPU wired memory limit (75% of system RAM) before loading

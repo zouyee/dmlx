@@ -313,6 +313,18 @@ fn handleRequest(
         defer allocator.free(models_json);
         status_code = 200;
         try writeJsonResponse(connection, io, 200, models_json);
+    } else if (std.mem.startsWith(u8, request, "GET / HTTP/")) {
+        var escaped_model = std.ArrayList(u8).empty;
+        defer escaped_model.deinit(allocator);
+        try utils_mod.jsonEscapeInto(&escaped_model, allocator, std.fs.path.basename(server_config.model_path));
+        const root_json = try std.fmt.allocPrint(
+            allocator,
+            "{{\"service\":\"dmlx\",\"status\":\"ok\",\"model\":\"{s}\",\"endpoints\":[\"/v1/chat/completions\",\"/v1/responses\",\"/v1/messages\",\"/v1/models\",\"/health\"]}}",
+            .{escaped_model.items},
+        );
+        defer allocator.free(root_json);
+        status_code = 200;
+        try writeJsonResponse(connection, io, 200, root_json);
     } else if (std.mem.startsWith(u8, request, "GET /health")) {
         const active = state.active_requests.load(.acquire);
         var escaped_model = std.ArrayList(u8).empty;

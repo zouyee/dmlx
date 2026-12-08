@@ -6,11 +6,13 @@
 /// `dmlx connect <name> --apply` writes it where supported (claude-code, codex,
 /// pi, dsh), backing up any file it modifies.
 const std = @import("std");
+const catalog = @import("catalog.zig");
 
 const Harness = enum {
     claude_code,
     codex,
     pi,
+    opencode,
     aider,
     cline,
     dsh,
@@ -20,6 +22,7 @@ const Harness = enum {
             .claude_code => "claude-code",
             .codex => "codex",
             .pi => "pi",
+            .opencode => "opencode",
             .aider => "aider",
             .cline => "cline",
             .dsh => "dsh",
@@ -31,6 +34,7 @@ const Harness = enum {
             .claude_code => "claude",
             .codex => "codex",
             .pi => "pi",
+            .opencode => "opencode",
             .aider => "aider",
             .cline => "code",
             .dsh => "dsh",
@@ -50,29 +54,36 @@ const agentModelAlias = "qwen3.8-27b-super-adapter-4bit";
 
 const ModelNote =
     \\
-    \\Recommended server side (agent workloads want clean output, not
-    \\reasoning traces):
-    \\  DMLX_CHAT_EMPTY_THINK=1 dmlx serve --model <model> --port {d}
+    \\Recommended server side (speculative drafter auto-enables when installed):
+    \\  DMLX_CHAT_REASONING_EFFORT=low dmlx serve qwen4-35b-a3b-4bit --port {d}
     \\
-    \\Agent default model: {s} (super-adapter, merged pi/OpenCode/Hermes
-    \\tool formats). Measured ~1.5x faster wall clock than the base chat
-    \\model on a 5-task x2 codex suite; plain chat can keep qwen3.8-27b-4bit.
+    \\Flagship local agent models:
+    \\  - qwen4-35b-a3b-4bit (~8 GB RSS, 123–138 tok/s with auto-pulled DFlash2)
+    \\  - {s} (27B dense + auto-pulled DSpine, 52–62 tok/s)
     \\
 ;
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !u8 {
     var apply = false;
+    var connect_all = false;
     var port: u16 = 8080;
     var target: ?Harness = null;
+    var explicit_model: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
         if (std.mem.eql(u8, a, "--apply")) {
             apply = true;
+        } else if (std.mem.eql(u8, a, "--all")) {
+            connect_all = true;
         } else if (std.mem.eql(u8, a, "--port")) {
             i += 1;
             if (i >= args.len) return usage();
             port = std.fmt.parseInt(u16, args[i], 10) catch return usage();
+        } else if (std.mem.eql(u8, a, "--model")) {
+            i += 1;
+            if (i >= args.len) return usage();
+            explicit_model = args[i];
         } else if (Harness.fromName(a)) |h| {
             target = h;
         } else {
@@ -80,8 +91,38 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
         }
     }
 
+    // Pick the user's explicit --model, or their best installed flagship model,
+    // falling back to qwen4-35b-a3b-4bit so generated configs match reality.
+    var detected_path: ?[]u8 = null;
+    defer if (detected_path) |p| allocator.free(p);
+    const model_id: []const u8 = if (explicit_model) |m|
+        m
+    else if (try catalog.defaultInstalledChatModel(allocator, io)) |picked| blk: {
+        detected_path = picked.path;
+        break :blk picked.entry.alias;
+    } else "qwen4-35b-a3b-4bit";
+
+    if (connect_all) {
+        var wired: usize = 0;
+        const auto_harnesses = [_]Harness{ .claude_code, .codex, .pi, .opencode, .dsh };
+        for (auto_harnesses) |h| {
+            if (try which(allocator, io, h.cli())) {
+                _ = try connectOne(allocator, io, h, port, model_id, apply);
+                wired += 1;
+            }
+        }
+        if (wired == 0) {
+            std.debug.print("no supported agent CLIs detected (claude, codex, pi, opencode, dsh).\nRun 'dmlx connect <name>' for manual snippets.\n", .{});
+        } else if (!apply) {
+            std.debug.print("\nRe-run with 'dmlx connect --all --apply' to write all {d} detected configs (model: {s}).\n", .{ wired, model_id });
+        } else {
+            std.debug.print("\nWired {d} detected agent harness(es) to http://127.0.0.1:{d} (model: {s}).\n", .{ wired, port, model_id });
+        }
+        return 0;
+    }
+
     if (target) |h| {
-        return try connectOne(allocator, io, h, port, apply);
+        return try connectOne(allocator, io, h, port, model_id, apply);
     }
 
     std.debug.print("\ndmlx connect — use a local dmlx server from an agent harness\n\n", .{});
@@ -93,15 +134,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     }
     std.debug.print(
         \\
-        \\Run 'dmlx connect <harness>' for the config snippet, add --apply to
-        \\write it where supported (claude-code, codex, pi, dsh).
+        \\Default model: {s} (override with --model <alias>)
+        \\Quick setup:   dmlx connect --all --apply
+        \\Single tool:   dmlx connect <harness> [--apply] [--port <n>]
         \\
-    , .{});
+    , .{model_id});
     return 0;
 }
 
 fn usage() u8 {
-    std.debug.print("usage: dmlx connect [claude-code|codex|pi|aider|cline|dsh] [--apply] [--port <n>]\n", .{});
+    std.debug.print("usage: dmlx connect [--all|claude-code|codex|pi|opencode|aider|cline|dsh] [--model <name>] [--apply] [--port <n>]\n", .{});
     return 1;
 }
 
@@ -150,7 +192,7 @@ fn backupIfMissing(allocator: std.mem.Allocator, io: std.Io, path: []const u8, t
     std.debug.print("  backup: {s}\n", .{backup});
 }
 
-fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, apply: bool) !u8 {
+fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, model_id: []const u8, apply: bool) !u8 {
     var home_buf: [4096]u8 = undefined;
     const home = try homeDir(&home_buf);
 
@@ -162,14 +204,14 @@ fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, a
                 \\Point Claude Code at the local server (Anthropic Messages API):
                 \\  export ANTHROPIC_BASE_URL=http://127.0.0.1:{d}
                 \\  export ANTHROPIC_AUTH_TOKEN=dummy
-                \\  export ANTHROPIC_MODEL=qwen3.8-27b
-                \\  export ANTHROPIC_SMALL_FAST_MODEL=qwen3.8-27b
+                \\  export ANTHROPIC_MODEL={s}
+                \\  export ANTHROPIC_SMALL_FAST_MODEL={s}
                 \\
-            , .{port});
+            , .{ port, model_id, model_id });
             if (apply) {
                 const path = try std.fmt.allocPrint(allocator, "{s}/.claude/settings.json", .{home});
                 defer allocator.free(path);
-                try applyClaudeCode(allocator, io, path, port);
+                try applyClaudeCode(allocator, io, path, port, model_id);
             } else {
                 std.debug.print("  (or run with --apply to write these into ~/.claude/settings.json)\n", .{});
             }
@@ -225,15 +267,34 @@ fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, a
                 std.debug.print("  (or run with --apply to merge providers.dmlx into ~/.pi/agent/models.json)\n", .{});
             }
         },
+        .opencode => {
+            std.debug.print(
+                \\
+                \\== opencode ==
+                \\OpenCode config (~/.config/opencode/opencode.json, OpenAI-compatible):
+                \\  provider.dmlx.npm              = "@ai-sdk/openai-compatible"
+                \\  provider.dmlx.options.baseURL  = "http://127.0.0.1:{d}/v1"
+                \\  provider.dmlx.options.apiKey   = "dummy"
+                \\  default model                  = "dmlx/{s}"
+                \\
+            , .{ port, model_id });
+            if (apply) {
+                const path = try std.fmt.allocPrint(allocator, "{s}/.config/opencode/opencode.json", .{home});
+                defer allocator.free(path);
+                try applyOpenCode(allocator, io, path, port, model_id);
+            } else {
+                std.debug.print("  (or run with --apply to merge provider.dmlx into ~/.config/opencode/opencode.json)\n", .{});
+            }
+        },
         .aider => {
             std.debug.print(
                 \\
                 \\== aider ==
                 \\  export OPENAI_API_BASE=http://127.0.0.1:{d}/v1
                 \\  export OPENAI_API_KEY=dummy
-                \\  aider --model openai/qwen3.8-27b
+                \\  aider --model openai/{s}
                 \\
-            , .{port});
+            , .{ port, model_id });
         },
         .cline => {
             std.debug.print(
@@ -242,10 +303,10 @@ fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, a
                 \\In the Cline settings UI choose "OpenAI Compatible" and set:
                 \\  Base URL:  http://127.0.0.1:{d}/v1
                 \\  API Key:   dummy
-                \\  Model ID:  qwen3.8-27b
+                \\  Model ID:  {s}
                 \\  [x] Supports images: off   [x] Supports prompt cache: off
                 \\
-            , .{port});
+            , .{ port, model_id });
         },
         .dsh => {
             std.debug.print(
@@ -340,7 +401,7 @@ fn applyDsh(allocator: std.mem.Allocator, io: std.Io, home: []const u8, port: u1
 
 /// Merge ANTHROPIC_* env entries into ~/.claude/settings.json, backing up
 /// the original file first.
-fn applyClaudeCode(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16) !void {
+fn applyClaudeCode(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16, model_id: []const u8) !void {
     var root: std.json.Value = undefined;
     // Mutations of the parsed tree must use the parser's own arena: the
     // tree's internal buffers belong to it, and freeing them through any
@@ -368,10 +429,71 @@ fn applyClaudeCode(allocator: std.mem.Allocator, io: std.Io, path: []const u8, p
     }
     const env = &gop.value_ptr.object;
     const base_url = try std.fmt.allocPrint(json_alloc, "http://127.0.0.1:{d}", .{port});
+    const model_copy = try json_alloc.dupe(u8, model_id);
     try env.put(json_alloc, "ANTHROPIC_BASE_URL", .{ .string = base_url });
     try env.put(json_alloc, "ANTHROPIC_AUTH_TOKEN", .{ .string = "dummy" });
-    try env.put(json_alloc, "ANTHROPIC_MODEL", .{ .string = "qwen3.8-27b" });
-    try env.put(json_alloc, "ANTHROPIC_SMALL_FAST_MODEL", .{ .string = "qwen3.8-27b" });
+    try env.put(json_alloc, "ANTHROPIC_MODEL", .{ .string = model_copy });
+    try env.put(json_alloc, "ANTHROPIC_SMALL_FAST_MODEL", .{ .string = model_copy });
+
+    const out = try std.json.Stringify.valueAlloc(allocator, root, .{ .whitespace = .indent_2 });
+    defer allocator.free(out);
+    try writeFileAll(allocator, io, path, out);
+    std.debug.print("  wrote: {s}\n", .{path});
+}
+
+/// Merge `provider.dmlx` into OpenCode's `opencode.json` while preserving
+/// existing providers and backing up any pre-existing file first.
+fn applyOpenCode(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16, model_id: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const json_alloc = arena.allocator();
+
+    var root: std.json.Value = undefined;
+    if (std.Io.Dir.cwd().readFileAlloc(io, path, json_alloc, .limited(1 << 20))) |text| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, json_alloc, text, .{});
+        root = parsed.value;
+        try backupIfMissing(allocator, io, path, text);
+    } else |err| switch (err) {
+        error.FileNotFound => {
+            if (std.fs.path.dirname(path)) |dir| try std.Io.Dir.cwd().createDirPath(io, dir);
+            root = .{ .object = std.json.ObjectMap.empty };
+        },
+        else => return err,
+    }
+    if (root != .object) return error.InvalidSettings;
+
+    var providers_gop = try root.object.getOrPut(json_alloc, "provider");
+    if (!providers_gop.found_existing or providers_gop.value_ptr.* != .object) {
+        providers_gop.value_ptr.* = .{ .object = std.json.ObjectMap.empty };
+    }
+
+    var opts = std.json.ObjectMap.empty;
+    const base_url = try std.fmt.allocPrint(json_alloc, "http://127.0.0.1:{d}/v1", .{port});
+    try opts.put(json_alloc, "baseURL", .{ .string = base_url });
+    try opts.put(json_alloc, "apiKey", .{ .string = "dummy" });
+
+    var models = std.json.ObjectMap.empty;
+    var q4 = std.json.ObjectMap.empty;
+    try q4.put(json_alloc, "name", .{ .string = "Qwen4-35B-A3B 4bit (local)" });
+    try models.put(json_alloc, "qwen4-35b-a3b-4bit", .{ .object = q4 });
+
+    var q38 = std.json.ObjectMap.empty;
+    try q38.put(json_alloc, "name", .{ .string = "Qwen3.8-27B 4bit super-adapter (local)" });
+    try models.put(json_alloc, agentModelAlias, .{ .object = q38 });
+
+    if (!std.mem.eql(u8, model_id, "qwen4-35b-a3b-4bit") and !std.mem.eql(u8, model_id, agentModelAlias)) {
+        var custom = std.json.ObjectMap.empty;
+        try custom.put(json_alloc, "name", .{ .string = try json_alloc.dupe(u8, model_id) });
+        try models.put(json_alloc, try json_alloc.dupe(u8, model_id), .{ .object = custom });
+    }
+
+    var provider = std.json.ObjectMap.empty;
+    try provider.put(json_alloc, "npm", .{ .string = "@ai-sdk/openai-compatible" });
+    try provider.put(json_alloc, "name", .{ .string = "dmlx (local)" });
+    try provider.put(json_alloc, "options", .{ .object = opts });
+    try provider.put(json_alloc, "models", .{ .object = models });
+
+    try providers_gop.value_ptr.object.put(json_alloc, "dmlx", .{ .object = provider });
 
     const out = try std.json.Stringify.valueAlloc(allocator, root, .{ .whitespace = .indent_2 });
     defer allocator.free(out);
@@ -488,9 +610,31 @@ fn makePiModel(
     return .{ .object = obj };
 }
 
-test "Harness.fromName parses pi" {
+test "Harness.fromName parses pi and opencode" {
     try std.testing.expectEqual(@as(?Harness, .pi), Harness.fromName("pi"));
     try std.testing.expectEqualStrings("pi", Harness.pi.cli());
+    try std.testing.expectEqual(@as(?Harness, .opencode), Harness.fromName("opencode"));
+    try std.testing.expectEqualStrings("opencode", Harness.opencode.cli());
+}
+
+test "applyOpenCode creates and merges opencode.json cleanly" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tmp_dir = "/tmp/dmlx-connect-opencode-test";
+    try std.Io.Dir.cwd().deleteTree(io, tmp_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch |err| {
+        std.log.warn("test cleanup failed for {s}: {}", .{ tmp_dir, err });
+    };
+
+    const cfg_path = tmp_dir ++ "/opencode.json";
+    try applyOpenCode(allocator, io, cfg_path, 8091, "qwen4-35b-a3b-4bit");
+
+    const text = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, allocator, .limited(1 << 16));
+    defer allocator.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text, "http://127.0.0.1:8091/v1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "@ai-sdk/openai-compatible") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "qwen4-35b-a3b-4bit") != null);
 }
 
 test "applyPi creates and merges models.json while preserving existing providers" {

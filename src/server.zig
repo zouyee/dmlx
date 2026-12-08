@@ -77,18 +77,44 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
     // Eagerly initialize speculative drafter BEFORE accepting HTTP connections
     // so `/health` only reports ready once the drafter is loaded and Request 1
     // does not stall in the request queue waiting on drafter init / Metal JIT.
+    var speculative_active = false;
     if (!server_state.is_native) {
         if (server_state.speculative_mtp) |n_drafts| {
             if (n_drafts > 0) {
                 if (server_state.vtable.mtp) |ops_mtp| {
-                    _ = ops_mtp.enable(server_state.vtable.ptr, n_drafts) catch |err| blk: {
-                        std.log.warn("Startup MTP drafter preload failed ({}); will retry on first request", .{err});
+                    const enabled = ops_mtp.enable(server_state.vtable.ptr, n_drafts) catch |err| blk: {
+                        std.log.warn("Startup speculative drafter preload failed ({}); falling back to plain decode", .{err});
                         break :blk false;
                     };
+                    if (enabled) {
+                        speculative_active = true;
+                    } else {
+                        // Clear auto-enabled depth so subsequent requests do not
+                        // repeatedly re-probe a missing drafter.
+                        server_state.speculative_mtp = null;
+                    }
+                } else {
+                    server_state.speculative_mtp = null;
                 }
             }
         }
     }
+
+    // Print a concise human-readable ready banner with copyable next steps.
+    std.debug.print(
+        \\
+        \\dmlx ready  http://{s}:{d}
+        \\  model       : {s}
+        \\  speculative : {s}
+        \\  APIs        : /v1/chat/completions · /v1/responses · /v1/messages
+        \\  agents      : dmlx connect --all --apply
+        \\
+    , .{
+        server_config.host,
+        server_config.port,
+        std.fs.path.basename(server_config.model_path),
+        if (speculative_active) "enabled (auto-discovered drafter)" else "off (plain decode)",
+    });
 
     // Start the accept loop in an async fiber.
     _ = io.async(acceptLoop, .{ allocator, io, &server_state, server_config });
