@@ -140,7 +140,7 @@ static id<MTLComputePipelineState> df2_make_pso(id<MTLDevice> dev, id<MTLLibrary
     int32_t num_layers;
     int32_t H, I, nh, nkv, hd, vocab, block_size;
     int32_t conv_ks, conv_gs, conv_g;
-    int32_t wk_H, swiglu_wk;
+    int32_t wk_H, swiglu_wk, wk_I, wk_fc, wk_sel;
     int32_t sel_rank, sel_topk;
     int32_t vocab_split, vocab_trail;
     float rope_theta, rms_eps, softcap;
@@ -150,6 +150,7 @@ static id<MTLComputePipelineState> df2_make_pso(id<MTLDevice> dev, id<MTLLibrary
 
     const void *embed_host_ptr;
     size_t embed_nbytes;
+    Df2BufSlice embed_norm;
 
     Df2Q4 fc;
     Df2BufSlice hidden_norm;
@@ -359,11 +360,13 @@ static inline void df2_enc_rmsnorm(
 DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
     @autoreleasepool {
         if (!desc || desc->num_layers <= 0 || desc->num_layers > DF2_MAX_LAYERS) return NULL;
-        const BOOL is_q38 = (desc->hidden_size == 5120 && desc->intermediate_size == 17408 &&
-                             desc->num_heads == 32 && desc->num_kv_heads == 8);
-        const BOOL is_q4  = (desc->hidden_size == 2048 && desc->intermediate_size == 6144 &&
-                             desc->num_heads == 16 && desc->num_kv_heads == 2);
-        if ((!is_q38 && !is_q4) || desc->head_dim != 128 || desc->block_size != 8 ||
+        const BOOL is_q38  = (desc->hidden_size == 5120 && desc->intermediate_size == 17408 &&
+                              desc->num_heads == 32 && desc->num_kv_heads == 8);
+        const BOOL is_q4   = (desc->hidden_size == 2048 && desc->intermediate_size == 6144 &&
+                              desc->num_heads == 16 && desc->num_kv_heads == 2);
+        const BOOL is_ink2 = (desc->hidden_size == 2304 && desc->intermediate_size == 6912 &&
+                              desc->num_heads == 32 && desc->num_kv_heads == 8);
+        if ((!is_q38 && !is_q4 && !is_ink2) || desc->head_dim != 128 || desc->block_size != 8 ||
             (!desc->is_dspine && (desc->conv_kernel_size != 2 || desc->conv_group_size != 16))) {
             fprintf(stderr, "[dflash2_native] unsupported config shapes\n");
             return NULL;
@@ -430,6 +433,22 @@ DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
             }
             e->wk_H = 8;
             e->swiglu_wk = 4;
+            e->wk_I = 16;
+            e->wk_fc = 16;
+            e->wk_sel = 8;
+        } else if (is_ink2) {
+            e->pso_qmm_k5120 = df2_make_pso(dev, lib, @"df2_qmm_k2304");
+            e->pso_qmm_lm_head = e->pso_qmm_k5120;
+            e->pso_qmm_k5120_f32 = df2_make_pso(dev, lib, @"df2_qmm_k2304_f32");
+            e->pso_qmm_k17408 = df2_make_pso(dev, lib, @"df2_qmm_k6912");
+            e->pso_qmm_k25600 = df2_make_pso(dev, lib, @"df2_qmm_k9216");
+            e->pso_qmm_k4096 = df2_make_pso(dev, lib, @"df2_qmm_k4096");
+            e->pso_swiglu_k5120 = df2_make_pso(dev, lib, @"df2_swiglu_k2304");
+            e->wk_H = 9;
+            e->swiglu_wk = 6;
+            e->wk_I = 9;
+            e->wk_fc = 9;
+            e->wk_sel = 9;
         } else {
             e->pso_qmm_k5120 = df2_make_pso(dev, lib, @"df2_qmm_k5120");
             e->pso_qmm_lm_head = e->pso_qmm_k5120;
@@ -440,6 +459,9 @@ DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
             e->pso_swiglu_k5120 = df2_make_pso(dev, lib, @"df2_swiglu_k5120");
             e->wk_H = 16;
             e->swiglu_wk = 8;
+            e->wk_I = 16;
+            e->wk_fc = 16;
+            e->wk_sel = 8;
         }
         e->pso_conv_prepare = df2_make_pso(dev, lib, @"df2_conv_prepare");
         e->pso_conv_finish_add = df2_make_pso(dev, lib, @"df2_conv_finish_add");
@@ -504,6 +526,10 @@ DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
 
         e->embed_host_ptr = desc->embed_bf16.ptr;
         e->embed_nbytes = desc->embed_bf16.nbytes;
+        if (desc->embed_norm_bf16.ptr && desc->embed_norm_bf16.nbytes > 0) {
+            e->embed_norm = df2_wrap_view(dev, desc->embed_norm_bf16);
+            if (!e->embed_norm.buf) return NULL;
+        }
         if (!e->embed_host_ptr || e->vocab <= 0 ||
             (!desc->is_dspine && (e->sel_rank <= 0 || e->sel_rank > 256)) ||
             e->sel_topk <= 0 || e->sel_topk > 64 ||
@@ -665,8 +691,8 @@ int dflash2_native_observe_decode(
         DFlash2NativeEngineImpl *e = (__bridge DFlash2NativeEngineImpl *)eng;
         df2_refresh_ring_cache(e, rings);
 
-        // CPU-gather accepted tap rows [k, 25600] bf16 (<= 400 KB, ~10 us)
-        const size_t row_bytes = (size_t)(5 * e->H) * 2;
+        // CPU-gather accepted tap rows [k, fc.k] bf16 (<= 400 KB, ~10 us)
+        const size_t row_bytes = (size_t)e->fc.k * 2;
         uint8_t *dst = (uint8_t *)[e->buf_tap_gather contents];
         const uint8_t *src = (const uint8_t *)tap_bf16;
         for (int i = 0; i < k; ++i) {
@@ -679,7 +705,7 @@ int dflash2_native_observe_decode(
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
         // 1. fc: [k, 25600] -> [k, 5120]
-        df2_enc_qmm_bn32(enc, e->pso_qmm_k25600, e->buf_tap_gather, 0, &e->fc, e->buf_ctx_proj, 0, k, e->H, e->H, 0, 0, 16);
+        df2_enc_qmm_bn32(enc, e->pso_qmm_k25600, e->buf_tap_gather, 0, &e->fc, e->buf_ctx_proj, 0, k, e->H, e->H, 0, 0, e->wk_fc);
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         // 2. hidden_norm: [k, 5120] -> [k, 5120]
@@ -758,9 +784,9 @@ int dflash2_native_draft_front(
         const int32_t L = e->block_size; // 8
         const int32_t P = L - 1;         // 7
 
-        // CPU-gather 8 embed rows [8, 5120] bf16 (80 KB, ~2 us)
+        // CPU-gather 8 embed rows [8, H] bf16
         const size_t row_bytes = (size_t)e->H * 2;
-        uint8_t *h_dst = (uint8_t *)[e->buf_h contents];
+        uint8_t *h_dst = (uint8_t *)[(e->embed_norm.buf ? e->buf_prep : e->buf_h) contents];
         const uint8_t *emb_src = (const uint8_t *)e->embed_host_ptr;
         for (int i = 0; i < L; ++i) {
             uint32_t tid = block_ids[i];
@@ -768,8 +794,12 @@ int dflash2_native_draft_front(
             memcpy(h_dst + (size_t)i * row_bytes, emb_src + (size_t)tid * row_bytes, row_bytes);
         }
 
-        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+        if (e->embed_norm.buf) {
+            df2_enc_rmsnorm(enc, e->pso_rmsnorm, e->buf_prep, e->embed_norm, e->buf_h, (uint32_t)e->H, e->rms_eps, 0, (uint32_t)L);
+        }
 
         const uint32_t conv_params[5] = {
             (uint32_t)L, (uint32_t)e->H, (uint32_t)e->conv_ks, (uint32_t)e->conv_gs, (uint32_t)e->conv_g
@@ -849,7 +879,7 @@ int dflash2_native_draft_front(
                 }
             }
 
-            if (e->H == 5120) {
+            if (e->nh * e->hd == 4096) {
                 df2_enc_qmm_k4096(enc, e->pso_qmm_k4096, e->buf_attn_out, &wl->o_proj, e->buf_branch, L, e->H);
             } else {
                 df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_attn_out, 0, &wl->o_proj, e->buf_branch, 0, L, e->H, e->H, 0, 0, e->wk_H);
@@ -892,7 +922,7 @@ int dflash2_native_draft_front(
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(e->I / 16), 1, 1)
                 threadsPerThreadgroup:MTLSizeMake((NSUInteger)(e->swiglu_wk * 32), 1, 1)];
 
-            df2_enc_qmm_bn32(enc, e->pso_qmm_k17408, e->buf_mlp_mid, 0, &wl->down_proj, e->buf_branch, 0, L, e->H, e->H, 0, 0, 16);
+            df2_enc_qmm_bn32(enc, e->pso_qmm_k17408, e->buf_mlp_mid, 0, &wl->down_proj, e->buf_branch, 0, L, e->H, e->H, 0, 0, e->wk_I);
 
             [enc setComputePipelineState:e->pso_conv_finish_add];
             [enc setBuffer:e->buf_branch offset:0 atIndex:0];
@@ -920,7 +950,7 @@ int dflash2_native_draft_front(
         } else {
             df2_enc_qmm_bn32(enc, e->pso_qmm_lm_head, e->buf_xn, 0, &e->lm_head, e->buf_logits, 0, P, e->vocab, e->vocab, 0, 0, e->wk_H);
         }
-        df2_enc_qmm_bn32(enc, e->pso_qmm_k5120_f32, e->buf_xn, 0, &e->selector_hp, e->buf_hp, 0, P, e->sel_rank, e->sel_rank, 0, 0, 8);
+        df2_enc_qmm_bn32(enc, e->pso_qmm_k5120_f32, e->buf_xn, 0, &e->selector_hp, e->buf_hp, 0, P, e->sel_rank, e->sel_rank, 0, 0, e->wk_sel);
         PROF_FLUSH(p_lm_selector);
 
         {
@@ -1251,7 +1281,7 @@ int dflash2_native_draft_front_pair(
 
         // Selector projection per slot (tiny: 2048 -> sel_rank)
         const NSUInteger off_hp_b = (NSUInteger)L * (NSUInteger)e->sel_rank * 4;
-        df2_enc_qmm_bn32(enc, e->pso_qmm_k5120_f32, e->buf_xn, 0, &e->selector_hp, e->buf_hp, 0, P, e->sel_rank, e->sel_rank, 0, 0, 8);
+        df2_enc_qmm_bn32(enc, e->pso_qmm_k5120_f32, e->buf_xn, 0, &e->selector_hp, e->buf_hp, 0, P, e->sel_rank, e->sel_rank, 0, 0, e->wk_sel);
         df2_enc_qmm_bn32(enc, e->pso_qmm_k5120_f32, e->buf_xn, off_h_b, &e->selector_hp, e->buf_hp, off_hp_b, P, e->sel_rank, e->sel_rank, 0, 0, 8);
 
         // Top-K shard + merge for Slot A (rows 0..6) and Slot B (rows 8..14)
@@ -1478,7 +1508,7 @@ int dflash2_native_dspine_draft_front(
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(e->I / 16), 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(8 * 32, 1, 1)];
 
-            df2_enc_qmm_bn32(enc, e->pso_qmm_k17408, e->buf_mlp_mid, 0, &wl->down_proj, e->buf_branch, 0, L, e->H, e->H, 0, 0, 16);
+            df2_enc_qmm_bn32(enc, e->pso_qmm_k17408, e->buf_mlp_mid, 0, &wl->down_proj, e->buf_branch, 0, L, e->H, e->H, 0, 0, e->wk_I);
 
             // --- DSpineCodeBridge (single-CB coalesced BF16 GEMMs!) ---
             [enc setComputePipelineState:e->pso_dspine_prep_read];

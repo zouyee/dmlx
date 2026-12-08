@@ -70,6 +70,7 @@ typedef struct {
     int32_t is_dspine;          // 0 = DFlash2, 1 = DSpine
 
     Qwen38TensorView embed_bf16;       // [vocab, H] bf16 (CPU-gathered, not GPU-wrapped)
+    Qwen38TensorView embed_norm_bf16;  // optional [H] bf16 RMSNorm after embed lookup (Inkling2)
     Qwen38Q4View fc;                   // [H, 5*H] (5120 x 25600)
     Qwen38TensorView hidden_norm_f32;  // [H] f32
     Qwen38TensorView norm_f32;         // [H] f32

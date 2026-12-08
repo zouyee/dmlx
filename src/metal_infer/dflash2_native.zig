@@ -72,6 +72,7 @@ pub const DFlash2ModelDesc = extern struct {
     is_dspine: i32 = 0,
 
     embed_bf16: q38_nv.Qwen38TensorView,
+    embed_norm_bf16: q38_nv.Qwen38TensorView = .{ .ptr = null, .nbytes = 0 },
     fc: q38_nv.Qwen38Q4View,
     hidden_norm_f32: q38_nv.Qwen38TensorView,
     norm_f32: q38_nv.Qwen38TensorView,
