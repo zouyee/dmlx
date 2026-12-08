@@ -2160,6 +2160,16 @@ fn routeExpertsGrouped(ctx: EagerContext, experts: *const ExpertWeights, x: Arra
         defer summed.deinit();
         return ops.astype(ctx, summed, x.dtype());
     }
+    if (gu.kind == .affine) {
+        const gu_a: moe_kernel.Affine4Experts = .{ .weight = gu.weight, .scales = gu.scales.?, .biases = gu.biases.?, .group_size = gu.group_size };
+        const dn_a: moe_kernel.Affine4Experts = .{ .weight = dn.weight, .scales = dn.scales.?, .biases = dn.biases.?, .group_size = dn.group_size };
+        const picks = try moe_kernel.fewExpertsAffine4(ctx, x_flat, idx, w, gu_a, dn_a, @intCast(top_k), cfg.mlp_gate_softcap, cfg.mlp_up_softcap);
+        defer picks.deinit();
+        const summed = try moe_kernel.pickSum(ctx, picks, @intCast(top_k), xs);
+        if (x.dtype() == .bfloat16) return summed;
+        defer summed.deinit();
+        return ops.astype(ctx, summed, x.dtype());
+    }
     const gu_e: moe_kernel.NvExperts = .{ .weight = gu.weight, .scales = gu.scales.?, .global_scale = gu.global_scale.? };
     const dn_e: moe_kernel.NvExperts = .{ .weight = dn.weight, .scales = dn.scales.?, .global_scale = dn.global_scale.? };
     const picks = if (@TypeOf(mode) == void)
@@ -2196,7 +2206,13 @@ pub fn routeExperts(ctx: EagerContext, layer: *const MoeWeights, x: Array, cfg: 
         }
     }
     const pairs = x.shape()[0] * rows * routed.indices.shape()[2];
-    if (!fused_moe_rows_broken and !reference_prefill_kernels and nvfp4_experts and x.shape()[0] * rows > 1 and pairs < min_wide_moe_pairs) {
+    const affine4_experts = layer.experts.gate_up_proj.kind == .affine and layer.experts.down_proj.kind == .affine and
+        layer.experts.gate_up_proj.bits == 4 and layer.experts.down_proj.bits == 4 and
+        layer.experts.gate_up_proj.scales != null and layer.experts.gate_up_proj.biases != null and
+        layer.experts.down_proj.scales != null and layer.experts.down_proj.biases != null and
+        (layer.experts.gate_up_proj.group_size == 32 or layer.experts.gate_up_proj.group_size == 64 or layer.experts.gate_up_proj.group_size == 128) and
+        layer.experts.down_proj.group_size == layer.experts.gate_up_proj.group_size;
+    if (!fused_moe_rows_broken and !reference_prefill_kernels and (nvfp4_experts or affine4_experts) and x.shape()[0] * rows > 1 and pairs < min_wide_moe_pairs) {
         if (routeExpertsFew(ctx, &layer.experts, x, cfg, &routed)) |output| {
             return output;
         } else |err| {

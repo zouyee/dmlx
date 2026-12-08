@@ -1406,8 +1406,138 @@ const few_gather_source =
 var few_up_kernel: ?c.c.mlx_fast_metal_kernel = null;
 var few_down_kernel: ?c.c.mlx_fast_metal_kernel = null;
 var few_gather_kernel: ?c.c.mlx_fast_metal_kernel = null;
+var few_up_aff4_kernel: ?c.c.mlx_fast_metal_kernel = null;
+var few_down_aff4_kernel: ?c.c.mlx_fast_metal_kernel = null;
 const few_rows_per_tile = 8;
 const few_rows_per_simdgroup = 4;
+
+const few_aff4_header = decode_header ++
+    \\  template <int V, int R, int K, int N, int LW, int GS, typename TA, typename TS>
+    \\  static inline void few_rows_aff4(const device TA* a, const thread int* arow, const device uint32_t* w, const device TS* s, const device TS* b,
+    \\      int expert, int row0, uint lane, thread float (*acc)[R]) {
+    \\    constexpr int KW = K / 8;
+    \\    constexpr int KG = K / GS;
+    \\    constexpr int NW = LW / 8;
+    \\    const device uint32_t* wr = w + (size_t(expert) * N + row0) * KW;
+    \\    const device TS* sr = s + (size_t(expert) * N + row0) * KG;
+    \\    const device TS* br = b + (size_t(expert) * N + row0) * KG;
+    \\    #pragma clang loop unroll(full)
+    \\    for (int v = 0; v < V; ++v)
+    \\      #pragma clang loop unroll(full)
+    \\      for (int r = 0; r < R; ++r) acc[v][r] = 0.0f;
+    \\    for (int k0 = int(lane) * LW; k0 < K; k0 += 32 * LW) {
+    \\      uint q[R][NW];
+    \\      float sc[R];
+    \\      float bs[R];
+    \\      const int kg = k0 / GS;
+    \\      const int kw = k0 >> 3;
+    \\      #pragma clang loop unroll(full)
+    \\      for (int r = 0; r < R; ++r) {
+    \\        #pragma clang loop unroll(full)
+    \\        for (int i = 0; i < NW; ++i) q[r][i] = wr[r * KW + kw + i];
+    \\        sc[r] = float(sr[r * KG + kg]);
+    \\        bs[r] = float(br[r * KG + kg]);
+    \\      }
+    \\      #pragma clang loop unroll(full)
+    \\      for (int v = 0; v < V; ++v) {
+    \\        const device vec<TA, 4>* xp = (const device vec<TA, 4>*)(a + size_t(arow[v]) * K + k0);
+    \\        float4 xv[2 * NW];
+    \\        float xsum = 0.0f;
+    \\        #pragma clang loop unroll(full)
+    \\        for (int i = 0; i < 2 * NW; ++i) {
+    \\          xv[i] = float4(xp[i]);
+    \\          xsum += xv[i].x + xv[i].y + xv[i].z + xv[i].w;
+    \\        }
+    \\        #pragma clang loop unroll(full)
+    \\        for (int r = 0; r < R; ++r) {
+    \\          float d = 0.0f;
+    \\          #pragma clang loop unroll(full)
+    \\          for (int i = 0; i < NW; ++i) {
+    \\            const uint qv = q[r][i];
+    \\            const float4 w0 = float4(float(qv & 15u), float((qv >> 4) & 15u), float((qv >> 8) & 15u), float((qv >> 12) & 15u));
+    \\            const float4 w1 = float4(float((qv >> 16) & 15u), float((qv >> 20) & 15u), float((qv >> 24) & 15u), float((qv >> 28) & 15u));
+    \\            d += dot(xv[2 * i], w0) + dot(xv[2 * i + 1], w1);
+    \\          }
+    \\          acc[v][r] = fma(sc[r], d, fma(bs[r], xsum, acc[v][r]));
+    \\        }
+    \\      }
+    \\    }
+    \\  }
+    \\  static inline float few_aff4_swiglu(float ga, float ua, float gcap, float ucap) {
+    \\    const float gv = float(bfloat16_t(ga));
+    \\    const float uv = float(bfloat16_t(ua));
+    \\    const float gated = metal::precise::tanh(gv / gcap) * gcap * nv_sigmoid(gv);
+    \\    return float(bfloat16_t(gated * (metal::precise::tanh(uv / ucap) * ucap)));
+    \\  }
+    \\  template <int V, int R, int K, int N, int LW, int GS, int TOPK, typename TS>
+    \\  static inline void few_up_aff4_rows(const device bfloat16_t* x, const device int* rowmap, int b, const device uint32_t* w, const device TS* s, const device TS* bs,
+    \\      int expert, int row0, uint lane, float gcap, float ucap, device half* act) {
+    \\    int arow[V];
+    \\    #pragma clang loop unroll(full)
+    \\    for (int v = 0; v < V; ++v) arow[v] = rowmap[b + v] / TOPK;
+    \\    float acc[V][R];
+    \\    few_rows_aff4<V, R, K, N, LW, GS>(x, arow, w, s, bs, expert, row0, lane, acc);
+    \\    #pragma clang loop unroll(full)
+    \\    for (int v = 0; v < V; ++v) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (int h = 0; h < R / 2; ++h) {
+    \\        const float ga = simd_sum(acc[v][2 * h]);
+    \\        const float ua = simd_sum(acc[v][2 * h + 1]);
+    \\        if (lane == 0) act[size_t(b + v) * (N / 2) + row0 / 2 + h] = half(few_aff4_swiglu(ga, ua, gcap, ucap));
+    \\      }
+    \\    }
+    \\  }
+    \\  template <int V, int R, int K, int N, int LW, int GS, typename TS>
+    \\  static inline void few_down_aff4_rows(const device half* act, const device int* rowmap, int b, const device uint32_t* w, const device TS* s, const device TS* bs,
+    \\      int expert, int row0, uint lane, const device float* rw, device float* out) {
+    \\    int arow[V];
+    \\    #pragma clang loop unroll(full)
+    \\    for (int v = 0; v < V; ++v) arow[v] = b + v;
+    \\    float acc[V][R];
+    \\    few_rows_aff4<V, R, K, N, LW, GS>(act, arow, w, s, bs, expert, row0, lane, acc);
+    \\    #pragma clang loop unroll(full)
+    \\    for (int v = 0; v < V; ++v) {
+    \\      const int pair = rowmap[b + v];
+    \\      const float rwv = rw[pair];
+    \\      #pragma clang loop unroll(full)
+    \\      for (int r = 0; r < R; ++r) {
+    \\        const float d = simd_sum(acc[v][r]);
+    \\        if (lane == 0) out[size_t(pair) * N + row0 + r] = float(bfloat16_t(d)) * rwv;
+    \\      }
+    \\    }
+    \\  }
+    \\
+;
+const few_up_aff4_source = few_tile_prologue ++
+    \\  const float gcap = as_type<float>(GCAP);
+    \\  const float ucap = as_type<float>(UCAP);
+    \\  const int row0 = (int(threadgroup_position_in_grid.x) * SG + int(sg)) * R;
+    \\  for (int b = begin; b < end;) {
+    \\    const int n = min(end - b, 4);
+    \\    switch (n) {
+    \\      case 4: few_up_aff4_rows<4, R, K, N, LW, GS, TOPK>(x, rowmap, b, w, s, g, expert, row0, lane, gcap, ucap, act); break;
+    \\      case 3: few_up_aff4_rows<3, R, K, N, LW, GS, TOPK>(x, rowmap, b, w, s, g, expert, row0, lane, gcap, ucap, act); break;
+    \\      case 2: few_up_aff4_rows<2, R, K, N, LW, GS, TOPK>(x, rowmap, b, w, s, g, expert, row0, lane, gcap, ucap, act); break;
+    \\      default: few_up_aff4_rows<1, R, K, N, LW, GS, TOPK>(x, rowmap, b, w, s, g, expert, row0, lane, gcap, ucap, act); break;
+    \\    }
+    \\    b += n;
+    \\  }
+    \\
+;
+const few_down_aff4_source = few_tile_prologue ++
+    \\  const int row0 = (int(threadgroup_position_in_grid.x) * SG + int(sg)) * R;
+    \\  for (int b = begin; b < end;) {
+    \\    const int n = min(end - b, 4);
+    \\    switch (n) {
+    \\      case 4: few_down_aff4_rows<4, R, K, N, LW, GS>(act, rowmap, b, w, s, g, expert, row0, lane, rw, out); break;
+    \\      case 3: few_down_aff4_rows<3, R, K, N, LW, GS>(act, rowmap, b, w, s, g, expert, row0, lane, rw, out); break;
+    \\      case 2: few_down_aff4_rows<2, R, K, N, LW, GS>(act, rowmap, b, w, s, g, expert, row0, lane, rw, out); break;
+    \\      default: few_down_aff4_rows<1, R, K, N, LW, GS>(act, rowmap, b, w, s, g, expert, row0, lane, rw, out); break;
+    \\    }
+    \\    b += n;
+    \\  }
+    \\
+;
 const few_simdgroups = 2;
 const mma_row_blocks = 4;
 /// Kernels of the `fewExperts` tiles. A pair's result depends only on its
@@ -1493,6 +1623,67 @@ pub fn fewExperts(ctx: EagerContext, x: Array, indices: Array, weights: Array, g
         .{ .int = .{ "K", I } },
         .{ .int = .{ "N", N } },
         .{ .int = .{ "LW", laneWidth(I) } },
+    }, &.{
+        .{ .shape = &.{ P, N }, .dtype = c.c.MLX_FLOAT32 },
+    }, &out);
+    return out[0];
+}
+/// Grouped few-row Affine 4-bit MoE (weight-shared across rows hitting the same expert).
+pub fn fewExpertsAffine4(ctx: EagerContext, x: Array, indices: Array, weights: Array, gate_up: Affine4Experts, down: Affine4Experts, top_k: usize, gate_cap: f32, up_cap: f32) !Array {
+    const us = gate_up.weight.shape();
+    const ds = down.weight.shape();
+    const K: i32 = x.shape()[1];
+    const N2: i32 = us[1];
+    const I: i32 = @divExact(N2, 2);
+    const N: i32 = ds[1];
+    const E: i32 = us[0];
+    const P: i32 = indices.shape()[0];
+    const gs = gate_up.group_size;
+    const few_cols = few_rows_per_simdgroup * few_simdgroups;
+    if (x.dtype() != .bfloat16 or us.len != 3 or ds.len != 3 or us[2] * 8 != K or ds[2] * 8 != I or ds[0] != E or
+        gs != down.group_size or (gs != 32 and gs != 64 and gs != 128) or @mod(K, gs) != 0 or @mod(I, gs) != 0 or
+        @mod(N2, few_cols) != 0 or @mod(N, few_cols) != 0 or
+        (indices.dtype() != .int32 and indices.dtype() != .uint32) or weights.dtype() != .float32 or E > 1024)
+        return error.UnsupportedMoeShape;
+    if (wide_plan_kernel == null) wide_plan_kernel = try newKernelWithHeader(ctx.allocator, "dmlx_inkling_wide_plan", &.{"idx"}, &.{ "rowmap", "tile" }, wide_plan_source, "");
+    if (few_up_aff4_kernel == null) few_up_aff4_kernel = try newKernelWithHeader(ctx.allocator, "dmlx_inkling_few_up_aff4", &.{ "x", "w", "s", "g", "rowmap", "tile" }, &.{"act"}, few_up_aff4_source, few_aff4_header);
+    if (few_down_aff4_kernel == null) few_down_aff4_kernel = try newKernelWithHeader(ctx.allocator, "dmlx_inkling_few_down_aff4", &.{ "act", "w", "s", "g", "rowmap", "tile", "rw" }, &.{"out"}, few_down_aff4_source, few_aff4_header);
+    const max_tiles: i32 = @min(P, @divFloor(P, few_rows_per_tile) + E);
+    var plan: [2]Array = undefined;
+    try launchGroups(ctx, wide_plan_kernel.?, &.{indices}, .{ 1024, 1, 1 }, .{ 1024, 1, 1 }, &.{
+        .{ .int = .{ "E", E } },
+        .{ .int = .{ "BM", few_rows_per_tile } },
+        .{ .int = .{ "NT", 1024 } },
+        .{ .int = .{ "STABLE", 0 } },
+    }, &.{
+        .{ .shape = &.{P}, .dtype = c.c.MLX_INT32 },
+        .{ .shape = &.{max_tiles * 3}, .dtype = c.c.MLX_INT32 },
+    }, &plan);
+    defer plan[0].deinit();
+    defer plan[1].deinit();
+    var act: [1]Array = undefined;
+    try launchGroups(ctx, few_up_aff4_kernel.?, &.{ x, gate_up.weight, gate_up.scales, gate_up.biases, plan[0], plan[1] }, .{ @divExact(N2, few_cols) * 32, max_tiles * few_simdgroups, 1 }, .{ 32, few_simdgroups, 1 }, &.{
+        .{ .int = .{ "R", few_rows_per_simdgroup } },
+        .{ .int = .{ "SG", few_simdgroups } },
+        .{ .int = .{ "K", K } },
+        .{ .int = .{ "N", N2 } },
+        .{ .int = .{ "LW", laneWidth(K) } },
+        .{ .int = .{ "GS", gs } },
+        .{ .int = .{ "TOPK", @intCast(top_k) } },
+        .{ .int = .{ "GCAP", @bitCast(gate_cap) } },
+        .{ .int = .{ "UCAP", @bitCast(up_cap) } },
+    }, &.{
+        .{ .shape = &.{ P + 8, I }, .dtype = c.c.MLX_FLOAT16 },
+    }, &act);
+    defer act[0].deinit();
+    var out: [1]Array = undefined;
+    try launchGroups(ctx, few_down_aff4_kernel.?, &.{ act[0], down.weight, down.scales, down.biases, plan[0], plan[1], weights }, .{ @divExact(N, few_cols) * 32, max_tiles * few_simdgroups, 1 }, .{ 32, few_simdgroups, 1 }, &.{
+        .{ .int = .{ "R", few_rows_per_simdgroup } },
+        .{ .int = .{ "SG", few_simdgroups } },
+        .{ .int = .{ "K", I } },
+        .{ .int = .{ "N", N } },
+        .{ .int = .{ "LW", laneWidth(I) } },
+        .{ .int = .{ "GS", gs } },
     }, &.{
         .{ .shape = &.{ P, N }, .dtype = c.c.MLX_FLOAT32 },
     }, &out);
