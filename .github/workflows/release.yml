@@ -72,8 +72,23 @@ jobs:
             if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
               gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
             else
-              gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
-                --title "$GITHUB_REF_NAME" --generate-notes
+              # Extract matching `## [X.Y.Z]` section from CHANGELOG.md so direct pushes
+              # to main still get rich Release Highlights (falling back to --generate-notes).
+              ver="${GITHUB_REF_NAME#v}"
+              notes_file="$(mktemp)"
+              awk -v hdr="## [${ver}]" '
+                index($0, hdr) == 1 { found = 1; next }
+                found && index($0, "## [") == 1 { exit }
+                found { print }
+              ' CHANGELOG.md > "$notes_file"
+              if [[ -s "$notes_file" ]]; then
+                gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
+                  --title "$GITHUB_REF_NAME" --notes-file "$notes_file"
+              else
+                gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
+                  --title "$GITHUB_REF_NAME" --generate-notes
+              fi
+              rm -f "$notes_file"
             fi
           else
             echo "workflow_dispatch run; skipping release upload"
