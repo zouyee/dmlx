@@ -70,10 +70,11 @@ Coding agents prepend a large static system prompt + tool schema (`pi` ~1.5K, `c
 
 ---
 
-## 4. macOS Memory Guard & Page-Cache Awareness
+## 4. macOS Memory Guard, Page-Cache & Multi-Protocol Agent Hardening
 
-- Large `pread`/mmap weight files (e.g., Qwen4 11.5 GB PLE table) reside in macOS active file cache and inflate system memory usage past 92% even with `~4 GB` free RAM.
-- HTTP admission gates (`src/server/http.zig`) must only return `503` on `.critical` pressure (`>= 95%` or rapid swap growth), logging a warning on `.warn` (`>= 92%`) without aborting live agent turns.
+- **Transient 503 prevention & `Retry-After` (`src/server/state.zig`, `src/server/http.zig`)**: Large `pread`/mmap weight files (e.g., Qwen4 11.5 GB PLE table) and post-prefill MLX buffer pools (`~14.6 GB` after a 16K–23K prefill) can transiently trip `.critical` pressure. Before rejecting with `503`, `ServerState.reclaimAndCheckPressure()` flushes `mlx_clear_cache()` and immediately re-samples `memory.samplePressureLevel(0.92, 0.95)`; all `429`/`503` responses include `Retry-After: 2` so OpenAI/Anthropic SDKs (`pi`, `codex`, `claude-code`, `aider`, `cline`) cleanly retry instead of aborting the agent session.
+- **Disconnect cancellation & SSE keepalive across ALL 3 agent APIs**: OpenAI `/v1/chat/completions` (`streaming.zig`), Anthropic `/v1/messages` (`anthropic.zig`, `event: ping`), and OpenAI `/v1/responses` (`responses/mod.zig`, `: keepalive`) all run `watchDisconnect` (canceling prefill/decode immediately on client Ctrl+C/Escape) and emit 5s SSE keepalives during long cold prefills.
+- **Agent message compatibility (`src/server/openai.zig`)**: Normalize `role: "developer"` to `"system"` for ChatML/model templates, and gracefully tolerate empty or malformed historical `tool_calls[].function.arguments` JSON so an agent harness can feed back a tool-parse error on Turn N+1 without triggering a 400/500 loop crash.
 
 ---
 

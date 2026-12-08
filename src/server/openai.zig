@@ -567,7 +567,9 @@ fn tokenizeMessages(
     }
     for (texts, 0..) |t, i| {
         var content = t;
-        var role = req_messages[i].role;
+        // OpenAI o-series / Codex / modern agent SDKs send role="developer" for
+        // system-level instructions; normalize to "system" for ChatML/model templates.
+        var role = if (std.mem.eql(u8, req_messages[i].role, "developer")) "system" else req_messages[i].role;
         if (vision) |v| {
             if (v[i].len > 0) {
                 const merged = try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ v[i], t });
@@ -593,9 +595,12 @@ fn tokenizeMessages(
                         var args_val: ?std.json.Value = null;
                         if (fn_v.object.get("arguments")) |a| switch (a) {
                             .string => |str| {
-                                const p = std.json.parseFromSlice(std.json.Value, allocator, str, .{ .parse_numbers = false }) catch return error.InvalidContent;
-                                try parsed_args.append(allocator, p);
-                                args_val = p.value;
+                                if (str.len > 0) {
+                                    if (std.json.parseFromSlice(std.json.Value, allocator, str, .{ .parse_numbers = false })) |p| {
+                                        try parsed_args.append(allocator, p);
+                                        args_val = p.value;
+                                    } else |_| {}
+                                }
                             },
                             .object => args_val = a,
                             else => {},
@@ -629,9 +634,12 @@ fn tokenizeMessages(
                             if (fn_v.object.get("arguments")) |a| {
                                 switch (a) {
                                     .string => |s| {
-                                        const p = try std.json.parseFromSlice(std.json.Value, allocator, s, .{});
-                                        try parsed_args.append(allocator, p);
-                                        args_val = parsed_args.items[parsed_args.items.len - 1].value;
+                                        if (s.len > 0) {
+                                            if (std.json.parseFromSlice(std.json.Value, allocator, s, .{})) |p| {
+                                                try parsed_args.append(allocator, p);
+                                                args_val = parsed_args.items[parsed_args.items.len - 1].value;
+                                            } else |_| {}
+                                        }
                                     },
                                     .object => args_val = a,
                                     else => {},

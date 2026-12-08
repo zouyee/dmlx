@@ -612,7 +612,7 @@ pub fn watchDisconnect(io: std.Io, connection: std.Io.net.Stream, req_state: *en
 /// cancels the fiber before its stack frame exits; `sleep` is the
 /// cancellation point, and write failures (e.g. the client aborted the
 /// connection) terminate the loop.
-fn keepAliveLoop(io_arg: std.Io, sse_arg: *SSEWriter, stop: *std.atomic.Value(bool)) void {
+pub fn keepAliveLoop(io_arg: std.Io, sse_arg: *SSEWriter, stop: *std.atomic.Value(bool)) void {
     while (!stop.load(.acquire)) {
         io_arg.sleep(.fromMilliseconds(5000), .awake) catch break;
         if (stop.load(.acquire)) break;

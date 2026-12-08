@@ -15,6 +15,7 @@ const metrics_mod = @import("metrics.zig");
 const sse_mod = @import("sse.zig");
 const tool_calling_mod = @import("../tool_calling.zig");
 const openai_mod = @import("openai.zig");
+const streaming_mod = @import("streaming.zig");
 
 const ServerConfig = config_mod.ServerConfig;
 const ServerState = state_mod.ServerState;
@@ -557,8 +558,31 @@ pub fn handleAnthropicMessages(
     _ = state.active_requests.fetchAdd(1, .monotonic);
     defer _ = state.active_requests.fetchSub(1, .monotonic);
 
+    var sse_opt: ?sse_mod.SSEWriter = null;
+    if (want_stream) {
+        status_out.* = 200;
+        try sse_mod.writeSSEHeaders(connection, io);
+        sse_opt = sse_mod.SSEWriter{ .connection = connection, .io = io };
+    }
+
     var node = engine.QueueNode.init(req_state);
     state.request_queue.push(&node);
+
+    // Cancel generation immediately on client disconnect (e.g. Claude Code Escape/Ctrl+C),
+    // and emit Anthropic `event: ping` keepalives every 5s during long prefills.
+    var watch_future = try io.concurrent(streaming_mod.watchDisconnect, .{ io, connection, req_state });
+    defer watch_future.cancel(io);
+    var stop_ping = std.atomic.Value(bool).init(false);
+    var ping_future: ?std.Io.Future(void) = if (sse_opt != null)
+        try io.concurrent(anthropicPingLoop, .{ io, &sse_opt.?, &stop_ping })
+    else
+        null;
+    defer {
+        if (ping_future) |*pf| {
+            stop_ping.store(true, .release);
+            pf.cancel(io);
+        }
+    }
 
     // Wait for completion
     var all_text = std.ArrayList(u8).empty;
@@ -586,6 +610,13 @@ pub fn handleAnthropicMessages(
         } else {
             break;
         }
+    }
+
+    // Stop ping fiber before writing final Anthropic SSE blocks so socket writes never interleave.
+    if (ping_future) |*pf| {
+        stop_ping.store(true, .release);
+        pf.cancel(io);
+        ping_future = null;
     }
 
     // Engine may still be finishing after the final event; wait so the
@@ -649,11 +680,8 @@ pub fn handleAnthropicMessages(
 
     metrics_mod.global.addTokenCounts(@intCast(prompt_tokens.len), @intCast(req_state.token_count));
 
-    if (want_stream) {
-        status_out.* = 200;
-        try sse_mod.writeSSEHeaders(connection, io);
-        var sse = sse_mod.SSEWriter{ .connection = connection, .io = io };
-        try streamBlocks(allocator, &sse, model, blocks.items, stop_reason, prompt_tokens.len, req_state.token_count);
+    if (sse_opt) |*sse| {
+        try streamBlocks(allocator, sse, model, blocks.items, stop_reason, prompt_tokens.len, req_state.token_count);
         return;
     }
 
@@ -669,6 +697,16 @@ pub fn handleAnthropicMessages(
 
     status_out.* = 200;
     try writeJsonResponse(connection, io, 200, response);
+}
+
+/// Anthropic SSE keep-alive fiber: emits standard `event: ping` frames every 5s
+/// during long cold prefills so Claude Code / Anthropic SDKs never hit read timeouts.
+fn anthropicPingLoop(io_arg: std.Io, sse_arg: *sse_mod.SSEWriter, stop: *std.atomic.Value(bool)) void {
+    while (!stop.load(.acquire)) {
+        io_arg.sleep(.fromMilliseconds(5000), .awake) catch break;
+        if (stop.load(.acquire)) break;
+        sse_arg.sendNamedEvent("ping", "{\"type\":\"ping\"}") catch break;
+    }
 }
 
 // ------------------------------------------------------------------

@@ -263,6 +263,20 @@ fn handleResponsesStream(
     state.request_queue.push(&node);
     req_submitted = true;
 
+    // Cancel generation on client disconnect (e.g. Codex Ctrl+C) and send
+    // SSE keepalives every 5s during long cold prefills so clients never time out.
+    var watch_future = try io.concurrent(streaming_mod.watchDisconnect, .{ io, connection, req_state });
+    defer watch_future.cancel(io);
+    var stop_keepalive = std.atomic.Value(bool).init(false);
+    var ka_future = try io.concurrent(streaming_mod.keepAliveLoop, .{ io, &sse, &stop_keepalive });
+    var ka_running = true;
+    defer {
+        if (ka_running) {
+            stop_keepalive.store(true, .release);
+            ka_future.cancel(io);
+        }
+    }
+
     var all_text = std.ArrayList(u8).empty;
     defer all_text.deinit(allocator);
     var finish_reason: []const u8 = "stop";
@@ -293,6 +307,11 @@ fn handleResponsesStream(
         };
         if (event) |e| {
             defer if (e.token_text.len > 0) allocator.free(e.token_text);
+            if (ka_running) {
+                stop_keepalive.store(true, .release);
+                ka_future.cancel(io);
+                ka_running = false;
+            }
             var delta: []const u8 = e.token_text;
             if (inkling) |*sp| {
                 const c0 = sp.content.items.len;

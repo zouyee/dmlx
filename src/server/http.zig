@@ -189,7 +189,7 @@ fn handleRequest(
     if (std.mem.startsWith(u8, request, "POST /v1/chat/completions")) {
         // Shed load early when the whole machine is under memory pressure —
         // better a 503 than a macOS OOM reboot (see memory.samplePressureLevel).
-        if (state.systemPressureLevel() == .critical) {
+        if (state.reclaimAndCheckPressure() == .critical) {
             status_code = 503;
             try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"System memory pressure high — server is shedding load. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_pressure\"}}");
             return;
@@ -347,7 +347,7 @@ fn handleRequest(
     } else if (std.mem.startsWith(u8, request, "POST /v1/responses")) {
         // OpenAI Responses API — minimal compatibility layer (translation
         // onto the chat-completions machinery; see responses.zig).
-        if (state.systemPressureLevel() == .critical) {
+        if (state.reclaimAndCheckPressure() == .critical) {
             status_code = 503;
             try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"System memory pressure high — server is shedding load. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_pressure\"}}");
             return;
@@ -388,7 +388,7 @@ fn handleRequest(
         // (see embeddings.zig). The forward runs behind the model adapter's
         // embed op (null → 501 embedding_not_supported), serialized against
         // chat traffic by the adapter mutex.
-        if (state.systemPressureLevel() == .critical) {
+        if (state.reclaimAndCheckPressure() == .critical) {
             status_code = 503;
             try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"System memory pressure high — server is shedding load. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_pressure\"}}");
             return;
@@ -431,7 +431,7 @@ fn handleRequest(
         }
     } else if (std.mem.startsWith(u8, request, "POST /v1/completions")) {
         // Legacy OpenAI text completions (raw prompt, no chat template).
-        if (state.systemPressureLevel() == .critical) {
+        if (state.reclaimAndCheckPressure() == .critical) {
             status_code = 503;
             try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"System memory pressure high — server is shedding load. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_pressure\"}}");
             return;
@@ -537,7 +537,7 @@ fn handleRequest(
         try writeJsonResponse(connection, io, 200, status_json);
     } else if (std.mem.startsWith(u8, request, "POST /v1/messages")) {
         // Anthropic Messages API compatibility endpoint
-        if (state.systemPressureLevel() == .critical) {
+        if (state.reclaimAndCheckPressure() == .critical) {
             status_code = 503;
             try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"System memory pressure high — server is shedding load. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_pressure\"}}");
             return;
@@ -690,8 +690,9 @@ pub fn writeJsonResponseAlloc(connection: std.Io.net.Stream, status: u16, body: 
 
 /// Write HTTP response header and body separately without copying the body.
 pub fn writeResponseAlloc(connection: std.Io.net.Stream, status: u16, content_type: []const u8, body: []const u8) !void {
-    var hdr_buf: [256]u8 = undefined;
-    const hdr = try std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, httpStatusText(status), content_type, body.len });
+    var hdr_buf: [320]u8 = undefined;
+    const retry_hdr: []const u8 = if (status == 503 or status == 429) "Retry-After: 2\r\n" else "";
+    const hdr = try std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}Connection: close\r\n\r\n", .{ status, httpStatusText(status), content_type, body.len, retry_hdr });
     try writeAllFd(connection.socket.handle, hdr);
     if (body.len > 0) try writeAllFd(connection.socket.handle, body);
 }

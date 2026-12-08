@@ -157,6 +157,21 @@ pub const ServerState = struct {
     pub fn systemPressureLevel(self: *const ServerState) memory_mod.PressureLevel {
         return @enumFromInt(self.system_pressure.load(.acquire));
     }
+
+    /// Re-check memory pressure before rejecting a request with 503.
+    /// After a large prefill (16K-32K), MLX can transiently hold >10 GB in its
+    /// buffer pool until cleared; flushing the pool and re-sampling immediately
+    /// prevents false-positive 503s between back-to-back agent turns.
+    pub fn reclaimAndCheckPressure(self: *ServerState) memory_mod.PressureLevel {
+        const cached = self.systemPressureLevel();
+        if (cached != .critical) return cached;
+        if (!self.is_native) {
+            _ = c.c.mlx_clear_cache();
+        }
+        const fresh = memory_mod.samplePressureLevel(0.92, 0.95);
+        self.system_pressure.store(@intFromEnum(fresh), .release);
+        return fresh;
+    }
     /// Message for the 400 sent when a prompt plus its generation budget
     /// exceeds the context limit; null when it fits. Caller frees.
     pub fn contextLimitMessage(self: *const ServerState, allocator: std.mem.Allocator, prompt_tokens: usize, max_new_tokens: usize) !?[]u8 {
