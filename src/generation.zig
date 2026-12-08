@@ -363,6 +363,20 @@ pub const MtpPairOps = struct {
     /// Draft a DFlash2 tree for `slot` (0 or 1). Uses greedy selection when
     /// `temperature <= 0` and coupled keyed Gumbel-Max when `temperature > 0`.
     draftTreeSlot: *const fn (ctx: *anyopaque, slot: usize, anchor: u32, max_nodes: usize, children: usize, temperature: f32, seed: u64) anyerror!MtpDraftTree,
+    /// Optional weight-shared paired DFlash2 draft for slot 0 + slot 1 in one CB.
+    draftTreePair: ?*const fn (
+        ctx: *anyopaque,
+        anchor_a: u32,
+        anchor_b: u32,
+        max_nodes: usize,
+        children: usize,
+        temp_a: f32,
+        seed_a: u64,
+        temp_b: f32,
+        seed_b: u64,
+        out_a: *MtpDraftTree,
+        out_b: *MtpDraftTree,
+    ) anyerror!void = null,
     /// Verify two independent draft trees (slot 0 and slot 1) in a single
     /// weight-shared forward pass (`M = (1 + toks_a.len) + (1 + toks_b.len)`).
     verifyTreePair: *const fn (

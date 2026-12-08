@@ -55,7 +55,9 @@ typedef struct {
     Qwen4Q4View full_o_proj;       // [2048, 4096] Q4
     Qwen4TensorView full_q_norm;   // [256] bf16
     Qwen4TensorView full_k_norm;   // [256] bf16
+    Qwen4TensorView full_idx_q_norm; // [128] bf16 (QSA indexer q_layernorm)
     int32_t full_all_proj_cols;    // e.g. 9792 or 9856
+    int32_t full_idx_q_off;        // offset of q_idx_raw (512 cols) inside all_proj
     int32_t full_raw_k_off;        // offset of raw_k (128 cols) inside all_proj
 
     // MoE (all layers)
@@ -97,6 +99,8 @@ typedef struct {
     size_t slab_nbytes;
     int32_t old_kv_len;
     int32_t kv_cap;
+    int32_t qsa_n_complete; // > 0 => use engine's shared b_qsa_block_k[fi] with QSA sparse SDPA
+    int32_t qsa_block_topk;
 } Qwen4FullStateView;
 
 typedef int (*Qwen4PlePrepFn)(void *ctx, void *ple_emb_out, int32_t *ple_anc_out);
@@ -141,6 +145,19 @@ int qwen4_native_verify_tree(
     const Qwen4VerifyInputs *inp,
     Qwen4VerifyOutputs *out);
 
+// Runs fused lm_head + exact top-k/top-p + keyed Gumbel-Max sampling directly on
+// the live final_normed buffer (`b_mixed`) from the preceding `qwen4_native_verify_tree`
+// call in ONE Metal CB (zero MLX ops / zero host logit transfer).
+int qwen4_native_sample_lm_head(
+    Qwen4NativeEngine *eng,
+    int32_t L,
+    float temperature,
+    float top_p,
+    int32_t top_k,
+    uint64_t seed,
+    const uint32_t *positions,
+    int32_t *out_tokens);
+
 // Commits the accepted path (acc_len rows from accepted_path[0..acc_len-1]) to all
 // GDN conv/ssm states, PLE conv_state, and compacts FullAttn KV slabs in ONE async CB.
 int qwen4_native_commit_tree(
@@ -153,7 +170,51 @@ int qwen4_native_commit_tree(
     const Qwen4GdnStateView *gdn_states,
     const Qwen4FullStateView *full_states);
 
+// Batched pair verify for two concurrent requests (L_a + L_b <= 8) in ONE Metal CB.
+// Shares all dense/HC/MoE/LM-head weight reads across both slots while keeping
+// PLE conv, GDN conv/SSM, and FullAttn KV caches isolated per slot.
+int qwen4_native_verify_tree_pair(
+    Qwen4NativeEngine *eng,
+    const Qwen4VerifyInputs *inp_a,
+    const Qwen4VerifyInputs *inp_b,
+    Qwen4VerifyOutputs *out);
+
+// Fused lm_head + top-k/top-p + keyed Gumbel-Max sampling for a verified pair
+// (rows 0..L_a-1 use seed_a, rows L_a..L_a+L_b-1 use seed_b) in ONE Metal CB.
+int qwen4_native_sample_lm_head_pair(
+    Qwen4NativeEngine *eng,
+    int32_t L_a,
+    int32_t L_b,
+    float temperature,
+    float top_p,
+    int32_t top_k,
+    uint64_t seed_a,
+    uint64_t seed_b,
+    const uint32_t *positions_ab,
+    int32_t *out_tokens_ab);
+
+// Commits accepted paths for both Slot A and Slot B in ONE async Metal CB.
+int qwen4_native_commit_tree_pair(
+    Qwen4NativeEngine *eng,
+    const int32_t *accepted_path_a,
+    int32_t acc_len_a,
+    int32_t L_a,
+    void *ple_conv_state_ptr_a,
+    size_t ple_conv_nbytes_a,
+    const Qwen4GdnStateView *gdn_states_a,
+    const Qwen4FullStateView *full_states_a,
+    const int32_t *accepted_path_b,
+    int32_t acc_len_b,
+    int32_t L_b,
+    void *ple_conv_state_ptr_b,
+    size_t ple_conv_nbytes_b,
+    const Qwen4GdnStateView *gdn_states_b,
+    const Qwen4FullStateView *full_states_b);
+
 void qwen4_native_sync(Qwen4NativeEngine *eng);
+
+// Returns CPU-writable shared pointer to QSA block_k slab [16384, 128] bf16 for FullAttn layer fi.
+void *qwen4_native_qsa_block_k_ptr(Qwen4NativeEngine *eng, int32_t fi);
 
 #ifdef __cplusplus
 }

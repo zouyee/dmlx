@@ -46,7 +46,9 @@ pub const Qwen4LayerDesc = extern struct {
     full_o_proj: Qwen4Q4View,
     full_q_norm: Qwen4TensorView,
     full_k_norm: Qwen4TensorView,
+    full_idx_q_norm: Qwen4TensorView,
     full_all_proj_cols: i32,
+    full_idx_q_off: i32,
     full_raw_k_off: i32,
 
     router_w_t: Qwen4TensorView,
@@ -87,6 +89,8 @@ pub const Qwen4FullStateView = extern struct {
     slab_nbytes: usize,
     old_kv_len: i32,
     kv_cap: i32,
+    qsa_n_complete: i32 = 0,
+    qsa_block_topk: i32 = 0,
 };
 
 pub const Qwen4PlePrepFn = ?*const fn (?*anyopaque, ?*anyopaque, ?[*]i32) callconv(.c) c_int;
@@ -123,10 +127,21 @@ pub const Qwen4NativeEngine = opaque {};
 pub extern "c" fn qwen4_native_create(desc: *const Qwen4ModelDesc) ?*Qwen4NativeEngine;
 pub extern "c" fn qwen4_native_destroy(eng: ?*Qwen4NativeEngine) void;
 pub extern "c" fn qwen4_native_sync(eng: ?*Qwen4NativeEngine) void;
+pub extern "c" fn qwen4_native_qsa_block_k_ptr(eng: *Qwen4NativeEngine, fi: i32) ?*anyopaque;
 pub extern "c" fn qwen4_native_verify_tree(
     eng: *Qwen4NativeEngine,
     inp: *const Qwen4VerifyInputs,
     out: *Qwen4VerifyOutputs,
+) i32;
+pub extern "c" fn qwen4_native_sample_lm_head(
+    eng: *Qwen4NativeEngine,
+    L: i32,
+    temperature: f32,
+    top_p: f32,
+    top_k: i32,
+    seed: u64,
+    positions: [*]const u32,
+    out_tokens: [*]i32,
 ) i32;
 pub extern "c" fn qwen4_native_commit_tree(
     eng: *Qwen4NativeEngine,
@@ -137,4 +152,39 @@ pub extern "c" fn qwen4_native_commit_tree(
     ple_conv_nbytes: usize,
     gdn_states: [*]const Qwen4GdnStateView,
     full_states: [*]const Qwen4FullStateView,
+) i32;
+pub extern "c" fn qwen4_native_verify_tree_pair(
+    eng: *Qwen4NativeEngine,
+    inp_a: *const Qwen4VerifyInputs,
+    inp_b: *const Qwen4VerifyInputs,
+    out: *Qwen4VerifyOutputs,
+) i32;
+pub extern "c" fn qwen4_native_sample_lm_head_pair(
+    eng: *Qwen4NativeEngine,
+    L_a: i32,
+    L_b: i32,
+    temperature: f32,
+    top_p: f32,
+    top_k: i32,
+    seed_a: u64,
+    seed_b: u64,
+    positions_ab: [*]const u32,
+    out_tokens_ab: [*]i32,
+) i32;
+pub extern "c" fn qwen4_native_commit_tree_pair(
+    eng: *Qwen4NativeEngine,
+    accepted_path_a: ?[*]const i32,
+    acc_len_a: i32,
+    L_a: i32,
+    ple_conv_state_ptr_a: ?*anyopaque,
+    ple_conv_nbytes_a: usize,
+    gdn_states_a: ?[*]const Qwen4GdnStateView,
+    full_states_a: ?[*]const Qwen4FullStateView,
+    accepted_path_b: ?[*]const i32,
+    acc_len_b: i32,
+    L_b: i32,
+    ple_conv_state_ptr_b: ?*anyopaque,
+    ple_conv_nbytes_b: usize,
+    gdn_states_b: ?[*]const Qwen4GdnStateView,
+    full_states_b: ?[*]const Qwen4FullStateView,
 ) i32;

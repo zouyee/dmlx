@@ -126,6 +126,25 @@ int dflash2_native_draft_front(
     DFlash2DraftFrontOut *out
 );
 
+// Weight-shared pair DFlash2 draft front (Slot A + Slot B in ONE Metal CB).
+// Reads all 5 DFlash2 layers + lm_head weights ONCE for both full L=8 blocks.
+int dflash2_native_draft_front_pair(
+    DFlash2NativeEngine *eng,
+    const uint32_t *block_ids_a,
+    int32_t q_off_a,
+    int32_t ctx_len_a,
+    int32_t capacity_a,
+    const DFlash2RingLayerView *rings_a,
+    DFlash2DraftFrontOut *out_a,
+    const uint32_t *block_ids_b,
+    int32_t q_off_b,
+    int32_t ctx_len_b,
+    int32_t capacity_b,
+    const DFlash2RingLayerView *rings_b,
+    DFlash2DraftFrontOut *out_b,
+    int32_t vocab_split
+);
+
 typedef struct {
     int32_t cand_ids[7 * 16];
     float unary[7 * 16];

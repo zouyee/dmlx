@@ -4685,15 +4685,37 @@ pub const EngineLoop = struct {
             const temp_a: f32 = if (a.greedy) 0.0 else a.req.sampler.temperature;
             const temp_b: f32 = if (greedy_b) 0.0 else req_b.sampler.temperature;
 
-            var dt_a = pair.draftTreeSlot(self.model.ptr, 0, a.t_next.token, pair_nodes, pair_children, temp_a, a.tree_sample_seed) catch |err| {
-                std.log.warn("EngineLoop: MTP pair draft slot 0 failed ({})", .{err});
-                break;
-            };
+            var dt_a: generation_mod.MtpDraftTree = undefined;
+            var dt_b: generation_mod.MtpDraftTree = undefined;
+            if (pair.draftTreePair) |draft_pair| {
+                draft_pair(
+                    self.model.ptr,
+                    a.t_next.token,
+                    t_next_b.token,
+                    pair_nodes,
+                    pair_children,
+                    temp_a,
+                    a.tree_sample_seed,
+                    temp_b,
+                    tree_sample_seed_b,
+                    &dt_a,
+                    &dt_b,
+                ) catch |err| {
+                    std.log.warn("EngineLoop: MTP pair draft failed ({})", .{err});
+                    break;
+                };
+            } else {
+                dt_a = pair.draftTreeSlot(self.model.ptr, 0, a.t_next.token, pair_nodes, pair_children, temp_a, a.tree_sample_seed) catch |err| {
+                    std.log.warn("EngineLoop: MTP pair draft slot 0 failed ({})", .{err});
+                    break;
+                };
+                dt_b = pair.draftTreeSlot(self.model.ptr, 1, t_next_b.token, pair_nodes, pair_children, temp_b, tree_sample_seed_b) catch |err| {
+                    dt_a.deinit();
+                    std.log.warn("EngineLoop: MTP pair draft slot 1 failed ({})", .{err});
+                    break;
+                };
+            }
             defer dt_a.deinit();
-            var dt_b = pair.draftTreeSlot(self.model.ptr, 1, t_next_b.token, pair_nodes, pair_children, temp_b, tree_sample_seed_b) catch |err| {
-                std.log.warn("EngineLoop: MTP pair draft slot 1 failed ({})", .{err});
-                break;
-            };
             defer dt_b.deinit();
             if (dt_a.tokens.len == 0 or dt_b.tokens.len == 0) break;
 

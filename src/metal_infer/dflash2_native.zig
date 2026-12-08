@@ -117,6 +117,23 @@ pub extern "c" fn dflash2_native_draft_front(
     out: *DFlash2DraftFrontOut,
 ) c_int;
 
+pub extern "c" fn dflash2_native_draft_front_pair(
+    eng: *DFlash2NativeEngine,
+    block_ids_a: [*]const u32,
+    q_off_a: i32,
+    ctx_len_a: i32,
+    capacity_a: i32,
+    rings_a: [*]const DFlash2RingLayerView,
+    out_a: *DFlash2DraftFrontOut,
+    block_ids_b: [*]const u32,
+    q_off_b: i32,
+    ctx_len_b: i32,
+    capacity_b: i32,
+    rings_b: [*]const DFlash2RingLayerView,
+    out_b: *DFlash2DraftFrontOut,
+    vocab_split: i32,
+) c_int;
+
 pub const DSpineDraftFrontOut = extern struct {
     cand_ids: [7 * 16]i32,
     unary: [7 * 16]f32,

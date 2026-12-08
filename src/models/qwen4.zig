@@ -3057,23 +3057,27 @@ pub const Qwen4VerifyOut = struct {
 };
 
 pub const Qwen4PairVerifyOut = struct {
-    logits: Array, // [1, s_a + s_b, V]
+    logits: ?Array = null, // [1, s_a + s_b, V] (null when used_native)
     tap_hidden: ?Array = null, // [1, s_a + s_b, 5*H]
     s_a: usize,
     s_b: usize,
-    pre_snap_a: Qwen4StateSnapshot,
-    pre_snap_b: Qwen4StateSnapshot,
+    pre_snap_a: ?Qwen4StateSnapshot = null,
+    pre_snap_b: ?Qwen4StateSnapshot = null,
     replay_cache_a: []LayerVerifyCache,
     replay_cache_b: []LayerVerifyCache,
     ids_a: []u32,
     ids_b: []u32,
     allocator: std.mem.Allocator,
+    used_native: bool = false,
+    native_argmax: [8]i32 = .{0} ** 8,
+    native_tap_ptr: ?*const anyopaque = null,
+    native_final_normed_ptr: ?*const anyopaque = null,
 
     pub fn deinit(self: *Qwen4PairVerifyOut) void {
-        self.logits.deinit();
+        if (self.logits) |*lg| lg.deinit();
         if (self.tap_hidden) |*th| th.deinit();
-        self.pre_snap_a.deinit();
-        self.pre_snap_b.deinit();
+        if (self.pre_snap_a) |*ps| ps.deinit();
+        if (self.pre_snap_b) |*ps| ps.deinit();
         for (self.replay_cache_a) |*rc| rc.deinit();
         if (self.replay_cache_a.len > 0) self.allocator.free(self.replay_cache_a);
         for (self.replay_cache_b) |*rc| rc.deinit();
@@ -3104,6 +3108,11 @@ pub const Qwen4ServingModel = struct {
     native_shared_dev: ?*anyopaque = null,
     native_shared_queue: ?*anyopaque = null,
     native_states_evaled: bool = false,
+    native_states_evaled_b: bool = false,
+    native_qsa_n_blocks: [16]i32 = .{0} ** 16,
+    native_qsa_pending: [16][4][128]u16 = undefined,
+    native_qsa_pending_len: [16]u8 = .{0} ** 16,
+    native_qsa_knorm: [16][128]f32 = undefined,
 
     pub fn init(allocator: std.mem.Allocator, ctx: EagerContext, model_path: []const u8, io: std.Io) !Qwen4ServingModel {
         const cfg_path = try std.fs.path.join(allocator, &.{ model_path, "config.json" });
@@ -4998,8 +5007,28 @@ pub const Qwen4ServingModel = struct {
                         self.native_verify_broken = true;
                         return null;
                     };
+                    ld.full_idx_q_norm = tensorView(&fa.indexer_q_norm) catch {
+                        self.native_verify_broken = true;
+                        return null;
+                    };
                     ld.full_all_proj_cols = fa.qkv_idx_proj.weight.shape()[0];
-                    ld.full_raw_k_off = fa.n_heads * fa.head_dim * 2 + fa.n_kv_heads * fa.head_dim * 2 + fa.idx_n_heads * fa.idx_head_dim;
+                    ld.full_idx_q_off = fa.n_heads * fa.head_dim * 2 + fa.n_kv_heads * fa.head_dim * 2;
+                    ld.full_raw_k_off = ld.full_idx_q_off + fa.idx_n_heads * fa.idx_head_dim;
+                    // Cache indexer_k_norm [128] f32 on host for zero-MLX incremental QSA block commits.
+                    var fi_k: usize = 0;
+                    for (self.layers[0..li]) |*pl| {
+                        if (pl.mixer == .full) fi_k += 1;
+                    }
+                    if (fi_k < 16) {
+                        var kn_f32 = ops.astype(self.ctx, fa.indexer_k_norm, .float32) catch null;
+                        if (kn_f32) |*ka| {
+                            defer ka.deinit();
+                            ka.eval() catch {};
+                            if (ka.dataSlice(f32)) |sl| {
+                                if (sl.len == 128) @memcpy(&self.native_qsa_knorm[fi_k], sl);
+                            } else |_| {}
+                        }
+                    }
                 },
             }
             ld.router_w_t = tensorView(&layer.moe.router_w_t_f32) catch {
@@ -5076,13 +5105,23 @@ pub const Qwen4ServingModel = struct {
         const t_len = ids_copy.len;
         const t_i32: i32 = @intCast(t_len);
         if (t_len < 2 or t_len > 8 or useQ8Kv() or self.layers.len != 40) return null;
-        if (self.native_verify_skip_argmax) return null;
         if (std.c.getenv("DMLX_NO_QWEN4_NATIVE_VERIFY") != null) return null;
 
         for (self.layers, 0..) |*layer, li| {
             if (layer.mixer == .full) {
                 const fa = &layer.mixer.full;
-                if (self.states[li].full.offset + t_i32 > fa.idx_budget) return null;
+                const off = self.states[li].full.offset;
+                if (off + t_i32 > fa.idx_budget) {
+                    const n_comp = @divTrunc(off, fa.idx_compress_ratio);
+                    if (self.states[li].full.qsa.block_k == null or
+                        fa.idx_compress_ratio != 4 or
+                        fa.idx_block_topk > 512 or
+                        n_comp > 16384 or
+                        self.states[li].full.qsa.block_k.?.shape()[1] < @min(n_comp, self.states[li].full.qsa.pooled_blocks))
+                    {
+                        return null;
+                    }
+                }
             }
         }
         const eng = self.ensureNativeVerify(tap_ids) orelse return null;
@@ -5216,12 +5255,59 @@ pub const Qwen4ServingModel = struct {
                         try st.full.k_cache.?.eval();
                         try st.full.v_cache.?.eval();
                     }
+                    var qsa_n_comp: i32 = 0;
+                    var qsa_btopk: i32 = 0;
+                    if (st.full.offset + t_i32 > fa.idx_budget) {
+                        if (!self.native_states_evaled) {
+                            // One-time sync of prefill QSA block_k + tail raw_k into engine's shared slab.
+                            if (st.full.qsa.block_k) |*bk| {
+                                const c_bk = try shape_mod.contiguous(self.ctx, bk.*);
+                                bk.deinit();
+                                bk.* = c_bk;
+                                try bk.eval();
+                                const nb = bk.shape()[1];
+                                const dst_raw = qwen4_nv.qwen4_native_qsa_block_k_ptr(eng, @intCast(fi)) orelse return null;
+                                const src_raw = c.c.mlx_array_data_uint8(bk.inner) orelse return null;
+                                const copy_bytes: usize = @intCast(@as(usize, @intCast(@min(nb, 16384))) * 128 * 2);
+                                @memcpy(@as([*]u8, @ptrCast(dst_raw))[0..copy_bytes], src_raw[0..copy_bytes]);
+                                self.native_qsa_n_blocks[fi] = @min(nb, 16384);
+                            } else {
+                                self.native_qsa_n_blocks[fi] = 0;
+                            }
+                            self.native_qsa_pending_len[fi] = 0;
+                            if (st.full.qsa.raw_k) |*rk| {
+                                const total_rk = rk.shape()[1];
+                                const rem = total_rk - self.native_qsa_n_blocks[fi] * 4;
+                                if (rem > 0 and rem < 4) {
+                                    var tail = try ops.slice(self.ctx, rk.*, &[_]i32{ 0, self.native_qsa_n_blocks[fi] * 4, 0 }, &[_]i32{ 1, total_rk, 128 }, &[_]i32{ 1, 1, 1 });
+                                    defer tail.deinit();
+                                    const c_tail = try shape_mod.contiguous(self.ctx, tail);
+                                    defer c_tail.deinit();
+                                    try c_tail.eval();
+                                    if (c.c.mlx_array_data_uint8(c_tail.inner)) |tp| {
+                                        const rem_u: usize = @intCast(rem);
+                                        const src_u16: [*]const u16 = @ptrCast(@alignCast(tp));
+                                        for (0..rem_u) |r_i| {
+                                            @memcpy(&self.native_qsa_pending[fi][r_i], src_u16[r_i * 128 .. (r_i + 1) * 128]);
+                                        }
+                                        self.native_qsa_pending_len[fi] = @intCast(rem_u);
+                                    }
+                                }
+                            }
+                        }
+                        if (self.native_qsa_n_blocks[fi] > fa.idx_block_topk) {
+                            qsa_n_comp = self.native_qsa_n_blocks[fi];
+                            qsa_btopk = fa.idx_block_topk;
+                        }
+                    }
                     full_views[fi] = .{
                         .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.k_cache.?.inner) orelse return null),
                         .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.v_cache.?.inner) orelse return null),
                         .slab_nbytes = c.c.mlx_array_nbytes(st.full.k_cache.?.inner),
                         .old_kv_len = st.full.offset,
                         .kv_cap = st.full.kv_cap,
+                        .qsa_n_complete = qsa_n_comp,
+                        .qsa_block_topk = qsa_btopk,
                     };
                     fi += 1;
                 },
@@ -5280,6 +5366,30 @@ pub const Qwen4ServingModel = struct {
     /// Drain any in-flight async native commit_tree before MLX reads live state.
     pub fn syncNativeVerify(self: *Qwen4ServingModel) void {
         if (self.native_verify) |nv| qwen4_nv.qwen4_native_sync(nv);
+    }
+
+    pub fn sampleNativeVerifyLmHead(
+        self: *Qwen4ServingModel,
+        L: usize,
+        temperature: f32,
+        top_p: f32,
+        top_k: usize,
+        seed: u64,
+        positions: []const u32,
+        out_tokens: []i32,
+    ) bool {
+        const nv = self.native_verify orelse return false;
+        if (L < 1 or L > 8 or top_k < 1 or top_k > 64 or positions.len != L or out_tokens.len < L) return false;
+        return qwen4_nv.qwen4_native_sample_lm_head(
+            nv,
+            @intCast(L),
+            temperature,
+            top_p,
+            @intCast(top_k),
+            seed,
+            positions.ptr,
+            out_tokens.ptr,
+        ) == 0;
     }
 
     pub fn forwardVerifyTree(
@@ -5464,7 +5574,9 @@ pub const Qwen4ServingModel = struct {
     /// `forwardVerifyTree` without 40-layer replay.
     pub fn commitVerifyTree(self: *Qwen4ServingModel, v: *Qwen4VerifyOut, accepted_path: []const usize) !void {
         if (accepted_path.len == 0) {
-            if (!v.used_native) {
+            if (v.used_native) {
+                self.syncNativeVerify();
+            } else {
                 if (v.pre_snap) |*ps| try self.restoreState(ps);
             }
             return;
@@ -5502,7 +5614,7 @@ pub const Qwen4ServingModel = struct {
                         };
                         gi += 1;
                     },
-                    .full => {
+                    .full => |*fa| {
                         full_views[fi] = .{
                             .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.k_cache.?.inner)),
                             .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.v_cache.?.inner)),
@@ -5510,6 +5622,65 @@ pub const Qwen4ServingModel = struct {
                             .old_kv_len = st.full.offset,
                             .kv_cap = st.full.kv_cap,
                         };
+                        // Zero-MLX incremental CPU QSA block_k update (only for >idx_budget contexts).
+                        if (st.full.offset + acc_i > fa.idx_budget and self.native_qsa_n_blocks[fi] > 0) {
+                            if (v.native_full_raw_k[fi]) |rk_ptr| {
+                                if (qwen4_nv.qwen4_native_qsa_block_k_ptr(self.native_verify.?, @intCast(fi))) |bk_raw| {
+                                    const src_u16: [*]const u16 = @ptrCast(@alignCast(rk_ptr));
+                                    const dst_u16: [*]u16 = @ptrCast(@alignCast(bk_raw));
+                                    for (accepted_path) |row| {
+                                        const pl = self.native_qsa_pending_len[fi];
+                                        @memcpy(&self.native_qsa_pending[fi][pl], src_u16[row * 128 .. (row + 1) * 128]);
+                                        self.native_qsa_pending_len[fi] = pl + 1;
+                                        if (self.native_qsa_pending_len[fi] == 4) {
+                                            self.native_qsa_pending_len[fi] = 0;
+                                            const nb = self.native_qsa_n_blocks[fi];
+                                            if (nb < 16384) {
+                                                var mean_v: [128]f32 = undefined;
+                                                var ssq: f32 = 0.0;
+                                                for (0..128) |d| {
+                                                    var s_acc: f32 = 0.0;
+                                                    inline for (0..4) |k_i| {
+                                                        const bits: u32 = @as(u32, self.native_qsa_pending[fi][k_i][d]) << 16;
+                                                        s_acc += @as(f32, @bitCast(bits));
+                                                    }
+                                                    // Round mean to bf16 before RMSNorm to match qwen4_qsa.zig
+                                                    const m_bits: u32 = (@as(u32, @bitCast(s_acc * 0.25)) + 0x7FFF) & 0xFFFF0000;
+                                                    const mf: f32 = @bitCast(m_bits);
+                                                    mean_v[d] = mf;
+                                                    ssq += mf * mf;
+                                                }
+                                                const inv_rms = 1.0 / @sqrt(ssq / 128.0 + fa.rms_norm_eps);
+                                                var normed_v: [128]f32 = undefined;
+                                                for (0..128) |d| {
+                                                    const nf = mean_v[d] * inv_rms * self.native_qsa_knorm[fi][d];
+                                                    const n_bits: u32 = (@as(u32, @bitCast(nf)) + 0x7FFF) & 0xFFFF0000;
+                                                    normed_v[d] = @bitCast(n_bits);
+                                                }
+                                                const pos_f: f32 = @floatFromInt(nb * 4 + self.rope_delta);
+                                                for (0..32) |pair| {
+                                                    const exp_arg = -2.0 * @as(f32, @floatFromInt(pair)) / 64.0;
+                                                    const freq = std.math.pow(f32, fa.rope_theta, exp_arg);
+                                                    const ang = pos_f * freq;
+                                                    const cs = @cos(ang);
+                                                    const sn = @sin(ang);
+                                                    const x0 = normed_v[pair];
+                                                    const x1 = normed_v[pair + 32];
+                                                    normed_v[pair] = x0 * cs - x1 * sn;
+                                                    normed_v[pair + 32] = x1 * cs + x0 * sn;
+                                                }
+                                                const out_row = dst_u16[@as(usize, @intCast(nb)) * 128 .. (@as(usize, @intCast(nb)) + 1) * 128];
+                                                for (0..128) |d| {
+                                                    const ob: u32 = @bitCast(normed_v[d]);
+                                                    out_row[d] = @truncate((ob + 0x7FFF + ((ob >> 16) & 1)) >> 16);
+                                                }
+                                                self.native_qsa_n_blocks[fi] = nb + 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         st.full.offset += acc_i;
                         fi += 1;
                     },
@@ -5852,6 +6023,344 @@ pub const Qwen4ServingModel = struct {
         };
     }
 
+    pub fn sampleNativeVerifyLmHeadPair(
+        self: *Qwen4ServingModel,
+        L_a: usize,
+        L_b: usize,
+        temperature: f32,
+        top_p: f32,
+        top_k: usize,
+        seed_a: u64,
+        seed_b: u64,
+        positions_ab: []const u32,
+        out_tokens_ab: []i32,
+    ) bool {
+        const nv = self.native_verify orelse return false;
+        const tot = L_a + L_b;
+        if (L_a < 1 or L_b < 1 or tot > 8 or top_k < 1 or top_k > 64 or positions_ab.len != tot or out_tokens_ab.len < tot) return false;
+        return qwen4_nv.qwen4_native_sample_lm_head_pair(
+            nv,
+            @intCast(L_a),
+            @intCast(L_b),
+            temperature,
+            top_p,
+            @intCast(top_k),
+            seed_a,
+            seed_b,
+            positions_ab.ptr,
+            out_tokens_ab.ptr,
+        ) == 0;
+    }
+
+    fn prepareNativeStatesForSlot(
+        self: *Qwen4ServingModel,
+        states: []LayerState,
+        evaled: *bool,
+        t_i32: i32,
+        gdn_views: *[36]qwen4_nv.Qwen4GdnStateView,
+        full_views: *[16]qwen4_nv.Qwen4FullStateView,
+    ) !bool {
+        const ple_st = &states[1].ple.?;
+        if (ple_st.conv_state == null) {
+            ple_st.conv_state = try Array.zeros(self.allocator, &[_]i32{ 1, 9, @intCast(self.cfg.hyperWidth()) }, .bfloat16);
+            evaled.* = false;
+        }
+        var gi: usize = 0;
+        var fi: usize = 0;
+        for (self.layers, 0..) |*layer, li| {
+            const st = &states[li];
+            switch (layer.mixer) {
+                .linear => |*lin| {
+                    if (st.gdn.conv_state == null) {
+                        st.gdn.conv_state = try Array.zeros(self.allocator, &[_]i32{ 1, 3, lin.qkv_dim }, .bfloat16);
+                        evaled.* = false;
+                    }
+                    if (st.gdn.ssm_state == null) {
+                        st.gdn.ssm_state = try Array.zeros(self.allocator, &[_]i32{ 1, lin.hv, lin.dv, lin.dk }, .float32);
+                        evaled.* = false;
+                    }
+                    if (!evaled.*) {
+                        if (st.gdn.conv_state) |*gcs| {
+                            const cp = try shape_mod.contiguous(self.ctx, gcs.*);
+                            gcs.deinit();
+                            gcs.* = cp;
+                        }
+                        if (st.gdn.ssm_state) |*gss| {
+                            const cp = try shape_mod.contiguous(self.ctx, gss.*);
+                            gss.deinit();
+                            gss.* = cp;
+                        }
+                        try st.gdn.conv_state.?.eval();
+                        try st.gdn.ssm_state.?.eval();
+                    }
+                    gdn_views[gi] = .{
+                        .conv_state_ptr = @constCast(c.c.mlx_array_data_uint8(st.gdn.conv_state.?.inner) orelse return false),
+                        .conv_nbytes = c.c.mlx_array_nbytes(st.gdn.conv_state.?.inner),
+                        .ssm_state_ptr = @constCast(c.c.mlx_array_data_uint8(st.gdn.ssm_state.?.inner) orelse return false),
+                        .ssm_nbytes = c.c.mlx_array_nbytes(st.gdn.ssm_state.?.inner),
+                    };
+                    gi += 1;
+                },
+                .full => |*fa| {
+                    const need = st.full.offset + t_i32;
+                    if (need > fa.idx_budget) return false;
+                    if (st.full.k_cache == null or need > st.full.kv_cap) {
+                        var new_cap: i32 = if (st.full.kv_cap == 0) 512 else st.full.kv_cap * 2;
+                        while (new_cap < need) new_cap *= 2;
+                        var nk = try Array.zeros(self.allocator, &[_]i32{ 1, fa.n_kv_heads, new_cap, fa.head_dim }, .bfloat16);
+                        errdefer nk.deinit();
+                        var nv = try Array.zeros(self.allocator, &[_]i32{ 1, fa.n_kv_heads, new_cap, fa.head_dim }, .bfloat16);
+                        errdefer nv.deinit();
+                        if (st.full.k_cache) |*old_k| {
+                            if (st.full.offset > 0) {
+                                var ok_v = try ops.slice(self.ctx, old_k.*, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                defer ok_v.deinit();
+                                const uk = try shape_mod.sliceUpdate(self.ctx, nk, ok_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                nk.deinit();
+                                nk = uk;
+                                var ov_v = try ops.slice(self.ctx, st.full.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                defer ov_v.deinit();
+                                const uv = try shape_mod.sliceUpdate(self.ctx, nv, ov_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                nv.deinit();
+                                nv = uv;
+                            }
+                            old_k.deinit();
+                            st.full.v_cache.?.deinit();
+                        }
+                        st.full.k_cache = nk;
+                        st.full.v_cache = nv;
+                        st.full.kv_cap = new_cap;
+                        evaled.* = false;
+                    }
+                    if (!evaled.*) {
+                        try st.full.k_cache.?.eval();
+                        try st.full.v_cache.?.eval();
+                    }
+                    full_views[fi] = .{
+                        .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.k_cache.?.inner) orelse return false),
+                        .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.v_cache.?.inner) orelse return false),
+                        .slab_nbytes = c.c.mlx_array_nbytes(st.full.k_cache.?.inner),
+                        .old_kv_len = st.full.offset,
+                        .kv_cap = st.full.kv_cap,
+                        .qsa_n_complete = 0,
+                        .qsa_block_topk = 0,
+                    };
+                    fi += 1;
+                },
+            }
+        }
+        if (!evaled.*) {
+            if (ple_st.conv_state) |*pcs| {
+                const cp = try shape_mod.contiguous(self.ctx, pcs.*);
+                pcs.deinit();
+                pcs.* = cp;
+            }
+            try ple_st.conv_state.?.eval();
+            evaled.* = true;
+        }
+        return true;
+    }
+
+    fn tryNativeVerifyTreePair(
+        self: *Qwen4ServingModel,
+        states_b: []LayerState,
+        rope_delta_b: i32,
+        ids_a: []u32,
+        pars_a: []const i32,
+        ids_b: []u32,
+        pars_b: []const i32,
+        tap_ids: ?[]const usize,
+    ) !?Qwen4PairVerifyOut {
+        const s_a = ids_a.len;
+        const s_b = ids_b.len;
+        if (s_a < 1 or s_b < 1 or s_a + s_b > 8 or useQ8Kv() or self.layers.len != 40) return null;
+        if (std.c.getenv("DMLX_NO_QWEN4_NATIVE_VERIFY") != null) return null;
+
+        for (self.layers, 0..) |*layer, li| {
+            if (layer.mixer == .full) {
+                const fa = &layer.mixer.full;
+                if (self.states[li].full.offset + @as(i32, @intCast(s_a)) > fa.idx_budget) return null;
+                if (states_b[li].full.offset + @as(i32, @intCast(s_b)) > fa.idx_budget) return null;
+            }
+        }
+        const eng = self.ensureNativeVerify(tap_ids) orelse return null;
+
+        var rp_a_buf: [8]i32 = undefined;
+        var rd_a_buf: [8]i32 = undefined;
+        rp_a_buf[0] = -1;
+        rd_a_buf[0] = 0;
+        for (pars_a, 0..) |p, i| {
+            const rp: i32 = if (p < 0) 0 else p + 1;
+            rp_a_buf[i + 1] = rp;
+            rd_a_buf[i + 1] = rd_a_buf[@intCast(rp)] + 1;
+        }
+        const rp_a = rp_a_buf[0..s_a];
+
+        var rp_b_buf: [8]i32 = undefined;
+        var rd_b_buf: [8]i32 = undefined;
+        rp_b_buf[0] = -1;
+        rd_b_buf[0] = 0;
+        for (pars_b, 0..) |p, i| {
+            const rp: i32 = if (p < 0) 0 else p + 1;
+            rp_b_buf[i + 1] = rp;
+            rd_b_buf[i + 1] = rd_b_buf[@intCast(rp)] + 1;
+        }
+        const rp_b = rp_b_buf[0..s_b];
+
+        var conv_anc_a: [8 * 4]i32 = undefined;
+        for (0..s_a) |r| {
+            for (0..4) |j| {
+                var cur: i32 = @intCast(r);
+                var steps: usize = 3 - j;
+                while (cur >= 0 and steps > 0) : (steps -= 1) cur = rp_a[@intCast(cur)];
+                conv_anc_a[r * 4 + j] = if (cur >= 0) cur else -1 - @as(i32, @intCast(steps));
+            }
+        }
+        var conv_anc_b: [8 * 4]i32 = undefined;
+        for (0..s_b) |r| {
+            for (0..4) |j| {
+                var cur: i32 = @intCast(r);
+                var steps: usize = 3 - j;
+                while (cur >= 0 and steps > 0) : (steps -= 1) cur = rp_b[@intCast(cur)];
+                conv_anc_b[r * 4 + j] = if (cur >= 0) cur else -1 - @as(i32, @intCast(steps));
+            }
+        }
+
+        var tape_a: [64]i32 = undefined;
+        const tape_len_a = buildHeavyLightDfsTape(rp_a, &tape_a);
+        var tape_b: [64]i32 = undefined;
+        const tape_len_b = buildHeavyLightDfsTape(rp_b, &tape_b);
+
+        var pre_off_a: i32 = 0;
+        var pre_off_b: i32 = 0;
+        for (self.layers, 0..) |*layer, li| {
+            if (layer.mixer == .full) {
+                pre_off_a = self.states[li].full.offset;
+                pre_off_b = states_b[li].full.offset;
+                break;
+            }
+        }
+        var pos_a: [8]i32 = undefined;
+        for (0..s_a) |r| pos_a[r] = pre_off_a + self.rope_delta + rd_a_buf[r];
+        var pos_b: [8]i32 = undefined;
+        for (0..s_b) |r| pos_b[r] = pre_off_b + rope_delta_b + rd_b_buf[r];
+
+        var embed_a: [8 * 2048]u16 = undefined;
+        var embed_b: [8 * 2048]u16 = undefined;
+        if (!self.dequantizeEmbedRows(ids_a, &embed_a)) return null;
+        if (!self.dequantizeEmbedRows(ids_b, &embed_b)) return null;
+
+        var gdn_views_a: [36]qwen4_nv.Qwen4GdnStateView = undefined;
+        var full_views_a: [16]qwen4_nv.Qwen4FullStateView = undefined;
+        if (!try self.prepareNativeStatesForSlot(self.states, &self.native_states_evaled, @intCast(s_a), &gdn_views_a, &full_views_a)) return null;
+
+        var gdn_views_b: [36]qwen4_nv.Qwen4GdnStateView = undefined;
+        var full_views_b: [16]qwen4_nv.Qwen4FullStateView = undefined;
+        if (!try self.prepareNativeStatesForSlot(states_b, &self.native_states_evaled_b, @intCast(s_b), &gdn_views_b, &full_views_b)) return null;
+
+        const PairPlePrepCtx = struct {
+            self: *Qwen4ServingModel,
+            ple_state: *PleState,
+            ids: []const u32,
+            row_parent: []const i32,
+            fn run(raw_ctx: ?*anyopaque, ple_emb_out: ?*anyopaque, ple_anc_out: ?[*]i32) callconv(.c) c_int {
+                const pctx: *@This() = @ptrCast(@alignCast(raw_ctx orelse return -1));
+                const s = pctx.self;
+                const t_l = pctx.ids.len;
+                const ple1 = &s.layers[1].ple.?;
+                var ple_rows_buf: [8 * 16]i64 = undefined;
+                const nh = ple1.table_store.heads.len;
+                const ple_rows = if (t_l * nh <= ple_rows_buf.len) ple_rows_buf[0 .. t_l * nh] else (s.allocator.alloc(i64, t_l * nh) catch return -1);
+                defer if (t_l * nh > ple_rows_buf.len) s.allocator.free(ple_rows);
+                pctx.ple_state.history.hashTokensTree(
+                    pctx.ids,
+                    pctx.row_parent,
+                    &ple1.table_store.mults,
+                    ple1.table_store.primes,
+                    ple1.table_store.heads_per_ngram,
+                    ple_rows,
+                );
+                const emb_dst: [*]u16 = @ptrCast(@alignCast(ple_emb_out orelse return -1));
+                if (!ple1.table_store.preadAndDequantizeHostBf16(ple_rows, t_l, emb_dst[0 .. t_l * 2048])) return -1;
+                const anc_dst = ple_anc_out orelse return -1;
+                for (0..t_l) |r| {
+                    for (0..4) |j| {
+                        const dist: usize = (3 - j) * 3;
+                        var cur: i32 = @intCast(r);
+                        var steps: usize = dist;
+                        while (cur >= 0 and steps > 0) : (steps -= 1) cur = pctx.row_parent[@intCast(cur)];
+                        anc_dst[r * 4 + j] = if (cur >= 0)
+                            9 + cur
+                        else
+                            @max(@as(i32, 0), 8 - @as(i32, @intCast(steps)));
+                    }
+                }
+                return 0;
+            }
+        };
+        var ple_ctx_a: PairPlePrepCtx = .{ .self = self, .ple_state = &self.states[1].ple.?, .ids = ids_a, .row_parent = rp_a };
+        var ple_ctx_b: PairPlePrepCtx = .{ .self = self, .ple_state = &states_b[1].ple.?, .ids = ids_b, .row_parent = rp_b };
+
+        const ple_st_a = &self.states[1].ple.?;
+        const ple_st_b = &states_b[1].ple.?;
+        const vinp_a: qwen4_nv.Qwen4VerifyInputs = .{
+            .embed_bf16 = &embed_a,
+            .ple_emb_bf16 = null,
+            .ple_anc = null,
+            .ple_prep_cb = &PairPlePrepCtx.run,
+            .ple_prep_ctx = &ple_ctx_a,
+            .ple_conv_state_ptr = @constCast(c.c.mlx_array_data_uint8(ple_st_a.conv_state.?.inner) orelse return null),
+            .ple_conv_nbytes = c.c.mlx_array_nbytes(ple_st_a.conv_state.?.inner),
+            .conv_anc = &conv_anc_a,
+            .dfs_tape = &tape_a,
+            .dfs_len = @intCast(tape_len_a),
+            .positions = &pos_a,
+            .row_parent = rp_a.ptr,
+            .L = @intCast(s_a),
+            .gdn_states = &gdn_views_a,
+            .full_states = &full_views_a,
+            .skip_argmax = @intFromBool(self.native_verify_skip_argmax),
+        };
+        const vinp_b: qwen4_nv.Qwen4VerifyInputs = .{
+            .embed_bf16 = &embed_b,
+            .ple_emb_bf16 = null,
+            .ple_anc = null,
+            .ple_prep_cb = &PairPlePrepCtx.run,
+            .ple_prep_ctx = &ple_ctx_b,
+            .ple_conv_state_ptr = @constCast(c.c.mlx_array_data_uint8(ple_st_b.conv_state.?.inner) orelse return null),
+            .ple_conv_nbytes = c.c.mlx_array_nbytes(ple_st_b.conv_state.?.inner),
+            .conv_anc = &conv_anc_b,
+            .dfs_tape = &tape_b,
+            .dfs_len = @intCast(tape_len_b),
+            .positions = &pos_b,
+            .row_parent = rp_b.ptr,
+            .L = @intCast(s_b),
+            .gdn_states = &gdn_views_b,
+            .full_states = &full_views_b,
+            .skip_argmax = @intFromBool(self.native_verify_skip_argmax),
+        };
+        var vout: qwen4_nv.Qwen4VerifyOutputs = std.mem.zeroes(qwen4_nv.Qwen4VerifyOutputs);
+        if (qwen4_nv.qwen4_native_verify_tree_pair(eng, &vinp_a, &vinp_b, &vout) != 0) return null;
+
+        return .{
+            .logits = null,
+            .tap_hidden = null,
+            .s_a = s_a,
+            .s_b = s_b,
+            .pre_snap_a = null,
+            .pre_snap_b = null,
+            .replay_cache_a = &.{},
+            .replay_cache_b = &.{},
+            .ids_a = ids_a,
+            .ids_b = ids_b,
+            .allocator = self.allocator,
+            .used_native = true,
+            .native_argmax = vout.argmax_ids,
+            .native_tap_ptr = vout.tap_bf16,
+            .native_final_normed_ptr = vout.final_normed_bf16,
+        };
+    }
+
     pub fn forwardVerifyTreePair(
         self: *Qwen4ServingModel,
         states_b: []LayerState,
@@ -5878,6 +6387,10 @@ pub const Qwen4ServingModel = struct {
         errdefer self.allocator.free(ids_b);
         ids_b[0] = anchor_b;
         @memcpy(ids_b[1..], toks_b);
+
+        if (try self.tryNativeVerifyTreePair(states_b, rope_delta_b, ids_a, pars_a, ids_b, pars_b, tap_ids)) |nv_out| {
+            return nv_out;
+        }
 
         var ids_ab_buf: [16]u32 = undefined;
         @memcpy(ids_ab_buf[0..s_a], ids_a);
@@ -5967,8 +6480,104 @@ pub const Qwen4ServingModel = struct {
         path_a: []const usize,
         path_b: []const usize,
     ) !void {
-        try self.commitVerifyTreeOnStates(self.states, &self.rope_delta, &v.pre_snap_a, v.replay_cache_a, v.ids_a, path_a);
-        try self.commitVerifyTreeOnStates(states_b, rope_delta_b_out, &v.pre_snap_b, v.replay_cache_b, v.ids_b, path_b);
+        if (v.used_native) {
+            if (path_a.len == 0 and path_b.len == 0) {
+                self.syncNativeVerify();
+                return;
+            }
+            var path_a_i32: [8]i32 = .{0} ** 8;
+            var acc_ids_a: [8]u32 = undefined;
+            for (path_a, 0..) |row, j| {
+                path_a_i32[j] = @intCast(row);
+                acc_ids_a[j] = v.ids_a[row];
+            }
+            var path_b_i32: [8]i32 = .{0} ** 8;
+            var acc_ids_b: [8]u32 = undefined;
+            for (path_b, 0..) |row, j| {
+                path_b_i32[j] = @intCast(row);
+                acc_ids_b[j] = v.ids_b[row];
+            }
+            if (path_a.len > 0) self.states[1].ple.?.history.advance(acc_ids_a[0..path_a.len]);
+            if (path_b.len > 0) states_b[1].ple.?.history.advance(acc_ids_b[0..path_b.len]);
+
+            var gdn_a: [36]qwen4_nv.Qwen4GdnStateView = undefined;
+            var full_a: [16]qwen4_nv.Qwen4FullStateView = undefined;
+            var gdn_b: [36]qwen4_nv.Qwen4GdnStateView = undefined;
+            var full_b: [16]qwen4_nv.Qwen4FullStateView = undefined;
+            var gi: usize = 0;
+            var fi: usize = 0;
+            for (self.layers, 0..) |*layer, li| {
+                const st_a = &self.states[li];
+                const st_b = &states_b[li];
+                switch (layer.mixer) {
+                    .linear => {
+                        if (path_a.len > 0) {
+                            gdn_a[gi] = .{
+                                .conv_state_ptr = @constCast(c.c.mlx_array_data_uint8(st_a.gdn.conv_state.?.inner)),
+                                .conv_nbytes = c.c.mlx_array_nbytes(st_a.gdn.conv_state.?.inner),
+                                .ssm_state_ptr = @constCast(c.c.mlx_array_data_uint8(st_a.gdn.ssm_state.?.inner)),
+                                .ssm_nbytes = c.c.mlx_array_nbytes(st_a.gdn.ssm_state.?.inner),
+                            };
+                        }
+                        if (path_b.len > 0) {
+                            gdn_b[gi] = .{
+                                .conv_state_ptr = @constCast(c.c.mlx_array_data_uint8(st_b.gdn.conv_state.?.inner)),
+                                .conv_nbytes = c.c.mlx_array_nbytes(st_b.gdn.conv_state.?.inner),
+                                .ssm_state_ptr = @constCast(c.c.mlx_array_data_uint8(st_b.gdn.ssm_state.?.inner)),
+                                .ssm_nbytes = c.c.mlx_array_nbytes(st_b.gdn.ssm_state.?.inner),
+                            };
+                        }
+                        gi += 1;
+                    },
+                    .full => {
+                        if (path_a.len > 0) {
+                            full_a[fi] = .{
+                                .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st_a.full.k_cache.?.inner)),
+                                .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st_a.full.v_cache.?.inner)),
+                                .slab_nbytes = c.c.mlx_array_nbytes(st_a.full.k_cache.?.inner),
+                                .old_kv_len = st_a.full.offset,
+                                .kv_cap = st_a.full.kv_cap,
+                            };
+                            st_a.full.offset += @intCast(path_a.len);
+                        }
+                        if (path_b.len > 0) {
+                            full_b[fi] = .{
+                                .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st_b.full.k_cache.?.inner)),
+                                .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st_b.full.v_cache.?.inner)),
+                                .slab_nbytes = c.c.mlx_array_nbytes(st_b.full.k_cache.?.inner),
+                                .old_kv_len = st_b.full.offset,
+                                .kv_cap = st_b.full.kv_cap,
+                            };
+                            st_b.full.offset += @intCast(path_b.len);
+                        }
+                        fi += 1;
+                    },
+                }
+            }
+            const ple_a = &self.states[1].ple.?;
+            const ple_b = &states_b[1].ple.?;
+            const rc = qwen4_nv.qwen4_native_commit_tree_pair(
+                self.native_verify.?,
+                if (path_a.len > 0) &path_a_i32 else null,
+                @intCast(path_a.len),
+                @intCast(v.s_a),
+                if (path_a.len > 0) @constCast(c.c.mlx_array_data_uint8(ple_a.conv_state.?.inner)) else null,
+                if (path_a.len > 0) c.c.mlx_array_nbytes(ple_a.conv_state.?.inner) else 0,
+                if (path_a.len > 0) &gdn_a else null,
+                if (path_a.len > 0) &full_a else null,
+                if (path_b.len > 0) &path_b_i32 else null,
+                @intCast(path_b.len),
+                @intCast(v.s_b),
+                if (path_b.len > 0) @constCast(c.c.mlx_array_data_uint8(ple_b.conv_state.?.inner)) else null,
+                if (path_b.len > 0) c.c.mlx_array_nbytes(ple_b.conv_state.?.inner) else 0,
+                if (path_b.len > 0) &gdn_b else null,
+                if (path_b.len > 0) &full_b else null,
+            );
+            if (rc != 0) return error.NativeCommitFailed;
+            return;
+        }
+        try self.commitVerifyTreeOnStates(self.states, &self.rope_delta, &v.pre_snap_a.?, v.replay_cache_a, v.ids_a, path_a);
+        try self.commitVerifyTreeOnStates(states_b, rope_delta_b_out, &v.pre_snap_b.?, v.replay_cache_b, v.ids_b, path_b);
     }
 
     fn embedLookup(self: *const Qwen4ServingModel, ids: []const u32) !Array {
