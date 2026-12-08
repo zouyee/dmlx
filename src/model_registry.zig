@@ -119,6 +119,36 @@ fn findAgentPrefixBoundary(ids: []const u32, im_end_id: u32, min_len: usize, sea
     return null;
 }
 
+fn commonPrefixLen(a: []const u32, b: []const u32) usize {
+    const n = @min(a.len, b.len);
+    var i: usize = 0;
+    while (i < n and a[i] == b[i]) : (i += 1) {}
+    return i;
+}
+
+/// Choose the static agent prefix cut point for a cold prefill.
+/// When a previous system-prefix snapshot exists and shares a long common
+/// prefix (`>= min_len`) with `ids` before diverging (e.g. a per-session
+/// timestamp or temp `cwd` path near the end of the system/developer prompt),
+/// narrow the pinned boundary to that exact LCP so all subsequent sessions
+/// hit the cached static prefix on Turn 1.
+fn resolveAgentPrefixBoundary(
+    ids: []const u32,
+    prev_sys_tokens: ?[]const u32,
+    im_end_id: u32,
+    min_len: usize,
+    search_limit: usize,
+) ?usize {
+    const lim = @min(ids.len, search_limit);
+    if (prev_sys_tokens) |prev| {
+        const lcp = commonPrefixLen(ids[0..lim], prev);
+        if (lcp >= min_len and lcp < prev.len and lcp < lim) {
+            return lcp;
+        }
+    }
+    return findAgentPrefixBoundary(ids, im_end_id, min_len, lim);
+}
+
 /// Locate a speculative drafter directory by env override, `$DMLX_MODEL_HOME`,
 /// default dmlx cache, or legacy `~/models` directory. Returns an owned path or null.
 fn resolveDrafterDir(
@@ -488,6 +518,7 @@ const Qwen4VTableAdapter = struct {
             self.df2_ctx.?.fed == @as(i64, @intCast(live_len));
 
         var suffix = ids;
+        var was_new_session = false;
         if (live_hit) {
             self.start_pos = live_len;
             suffix = ids[live_len..];
@@ -509,6 +540,7 @@ const Qwen4VTableAdapter = struct {
                     std.mem.eql(u32, ids[0..snap.tokens.len], snap.tokens)) snap.tokens.len else 0)
             else
                 0;
+            if (turn_len == 0) was_new_session = true;
             if (turn_len >= sys_len and turn_len > 0) {
                 const snap = &self.prefix_snap.?;
                 try self.model.restoreState(snap);
@@ -571,7 +603,8 @@ const Qwen4VTableAdapter = struct {
         // fresh sessions (e.g. new codex/pi tasks) skip re-prefilling it.
         if (self.start_pos == 0 and ids.len > 512 + tail_keep) {
             const search_limit = ids.len - tail_keep;
-            if (findAgentPrefixBoundary(ids, 248046, 512, search_limit)) |sys_cut| {
+            const prev_sys: ?[]const u32 = if (self.sys_prefix_snap) |*s| s.tokens else null;
+            if (resolveAgentPrefixBoundary(ids, prev_sys, 248046, 512, search_limit)) |sys_cut| {
                 var restored_disk = false;
                 if (self.model.loadSnapshotFromDisk(ids[0..sys_cut]) catch null) |loaded| {
                     if (self.sys_prefix_snap) |*old| old.deinit();
@@ -622,8 +655,9 @@ const Qwen4VTableAdapter = struct {
             }
         }
         // Only split & re-snapshot when prefilling a substantial new suffix (>= 256 tok),
-        // or on Turn 1 after pinning sys_prefix_snap so Turn 2 hits the full Turn 1 prefix.
-        if (!live_hit and ids.len >= 128 and (suffix.len >= 256 or (self.prefix_snap == null and suffix.len >= 32)) and suffix.len > tail_keep) {
+        // or on Turn 1 of a new session (`was_new_session`) so Turn 2 hits the full Turn 1 prefix
+        // instead of falling back to `sys_prefix_snap` and re-prefilling the user prompt.
+        if (!live_hit and ids.len >= 128 and (suffix.len >= 256 or (was_new_session and suffix.len >= 32)) and suffix.len > tail_keep) {
             const split = suffix.len - tail_keep;
             var pre = try self.model.forwardTokensTapped(suffix[0..split], true, tap_ids);
             pre.logits.deinit();
@@ -3841,7 +3875,8 @@ pub const Qwen38VTableAdapter = struct {
         // then continue directly on the live KV/GDN state (zero restore overhead).
         if (!live_hit and snap_plen == 0 and ids.len > 512 + 5) {
             const tail_keep: usize = if (ids[ids.len - 1] == 248069) 5 else 4;
-            if (findAgentPrefixBoundary(ids, 248046, 512, ids.len - tail_keep)) |sys_cut| {
+            const prev_sys: ?[]const u32 = if (self.df2_sys_cache_ids.len > 0) self.df2_sys_cache_ids else null;
+            if (resolveAgentPrefixBoundary(ids, prev_sys, 248046, 512, ids.len - tail_keep)) |sys_cut| {
                 var sys_tap = qwen38.Qwen38ServingModel.HiddenTap.init(&qwen38.Qwen38ServingModel.dflash2_tap_layer_ids);
                 sys_tap.max_rows = window;
                 errdefer sys_tap.deinit();
@@ -6186,4 +6221,34 @@ test "Property 4: Model Registry Lookup Correctness — registered succeed, unre
             try std.testing.expectEqual(RegistryError.UnsupportedArchitecture, err);
         }
     }
+}
+
+test "resolveAgentPrefixBoundary narrows to LCP when dynamic tail diverges" {
+    const im_end: u32 = 248046;
+    var task1: [700]u32 = undefined;
+    var task2: [700]u32 = undefined;
+    for (0..700) |i| {
+        task1[i] = @intCast(i + 10);
+        task2[i] = @intCast(i + 10);
+    }
+    // Dynamic cwd suffix starts at token 580; system message ends at 610; user message ends at 690.
+    task1[609] = im_end;
+    task2[609] = im_end;
+    task1[689] = im_end;
+    task2[689] = im_end;
+    task2[580] = 99999;
+
+    // Task 1 (no previous snapshot): cuts at <|im_end|> of system prompt (610).
+    const cut1 = resolveAgentPrefixBoundary(&task1, null, im_end, 512, 696);
+    try std.testing.expectEqual(@as(?usize, 610), cut1);
+
+    // Task 2 (same harness, different temp cwd at 580): narrows to exact LCP (580).
+    const cut2 = resolveAgentPrefixBoundary(&task2, task1[0..cut1.?], im_end, 512, 696);
+    try std.testing.expectEqual(@as(?usize, 580), cut2);
+
+    // Different harness (diverges at token 10 < min_len): falls back to findAgentPrefixBoundary.
+    var other = task1;
+    other[10] = 88888;
+    const cut_other = resolveAgentPrefixBoundary(&other, task1[0..cut1.?], im_end, 512, 696);
+    try std.testing.expectEqual(@as(?usize, 610), cut_other);
 }
