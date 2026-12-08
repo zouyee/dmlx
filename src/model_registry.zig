@@ -3433,6 +3433,7 @@ pub const Qwen38VTableAdapter = struct {
             self.mtp_ops.pair_batch = .{
                 .prefillSlot = &mtpPrefillSlot,
                 .draftTreeSlot = &mtpDraftTreeSlot,
+                .draftTreePair = &mtpDraftTreePair,
                 .verifyTreePair = &mtpVerifyTreePair,
                 .verifyTreeDecidePair = &mtpVerifyTreeDecidePair,
                 .commitTreePair = &mtpCommitTreePair,
@@ -3555,8 +3556,7 @@ pub const Qwen38VTableAdapter = struct {
         std.log.info("Qwen3.8 DSpine: native single-CB Metal drafter initialized (zero-copy causal ring SDPA + fused Table)", .{});
     }
 
-    fn ensureDSpineRings(self: *Qwen38VTableAdapter, rings_out: *[5]df2_nv.DFlash2RingLayerView) bool {
-        const ring = &self.dspine_ctx.?;
+    fn ensureDSpineRingsFor(ring: *const qwen38_dspine.DSpineContext, rings_out: *[5]df2_nv.DFlash2RingLayerView) bool {
         for (0..5) |l| {
             const ka = ring.k_ctx[l] orelse return false;
             const va = ring.v_ctx[l] orelse return false;
@@ -3569,6 +3569,10 @@ pub const Qwen38VTableAdapter = struct {
             };
         }
         return true;
+    }
+
+    fn ensureDSpineRings(self: *Qwen38VTableAdapter, rings_out: *[5]df2_nv.DFlash2RingLayerView) bool {
+        return ensureDSpineRingsFor(&self.dspine_ctx.?, rings_out);
     }
 
     fn dspineUpdateVocabTier(self: *Qwen38VTableAdapter, id: u32) void {
@@ -3909,6 +3913,7 @@ pub const Qwen38VTableAdapter = struct {
             self.mtp_ops.pair_batch = .{
                 .prefillSlot = &mtpPrefillSlot,
                 .draftTreeSlot = &mtpDraftTreeSlot,
+                .draftTreePair = &mtpDraftTreePair,
                 .verifyTreePair = &mtpVerifyTreePair,
                 .verifyTreeDecidePair = &mtpVerifyTreeDecidePair,
                 .commitTreePair = &mtpCommitTreePair,
@@ -5434,6 +5439,129 @@ pub const Qwen38VTableAdapter = struct {
             return self.mtpDraftTreeLocked(anchor, max_nodes, children, temperature, seed);
         }
         return self.mtpDraftTreeLocked(anchor, max_nodes, children, temperature, seed);
+    }
+
+    fn mtpDraftTreePair(
+        ctx_ptr: *anyopaque,
+        anchor_a: u32,
+        anchor_b: u32,
+        max_nodes: usize,
+        children: usize,
+        temp_a: f32,
+        seed_a: u64,
+        temp_b: f32,
+        seed_b: u64,
+        out_a: *generation.MtpDraftTree,
+        out_b: *generation.MtpDraftTree,
+    ) anyerror!void {
+        const self: *Qwen38VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+
+        if (self.dspine) |m| {
+            if (self.dspine_native) |eng| {
+                const dctx_a = &self.dspine_ctx.?;
+                const dctx_b = &self.dspine_ctx_b.?;
+                const p_eff: usize = @min(@as(usize, 3), @max(@as(usize, 1), max_nodes));
+                if (dctx_a.len <= dctx_a.cap and dctx_a.cap > 0 and dctx_b.len <= dctx_b.cap and dctx_b.cap > 0 and max_nodes <= 3) {
+                    self.df2RecordToken(anchor_a);
+                    self.df2RecordToken(anchor_b);
+                    self.dspineUpdateVocabTier(anchor_a);
+                    self.dspineUpdateVocabTier(anchor_b);
+                    if (self.dspine_vocab_tier > 0) self.dspine_use_subset = false;
+                    var rings_a: [5]df2_nv.DFlash2RingLayerView = undefined;
+                    var rings_b: [5]df2_nv.DFlash2RingLayerView = undefined;
+                    if (ensureDSpineRingsFor(dctx_a, &rings_a) and ensureDSpineRingsFor(dctx_b, &rings_b)) {
+                        var block_ids_a: [8]u32 = .{m.cfg.mask_token_id} ** 8;
+                        var block_ids_b: [8]u32 = .{m.cfg.mask_token_id} ** 8;
+                        block_ids_a[0] = anchor_a;
+                        block_ids_b[0] = anchor_b;
+                        const vs_a = self.dspineVocabSplit(anchor_a);
+                        const vs_b = self.dspineVocabSplit(anchor_b);
+                        const v_split: i32 = if (vs_a == 0 or vs_b == 0) 0 else @max(vs_a, vs_b);
+                        var nout_a: df2_nv.DSpineDraftFrontOut = undefined;
+                        var nout_b: df2_nv.DSpineDraftFrontOut = undefined;
+                        if (df2_nv.dflash2_native_dspine_draft_front_pair(
+                            eng,
+                            &block_ids_a,
+                            @intCast(dctx_a.fed),
+                            dctx_a.len,
+                            dctx_a.cap,
+                            &rings_a,
+                            &nout_a,
+                            &block_ids_b,
+                            @intCast(dctx_b.fed),
+                            dctx_b.len,
+                            dctx_b.cap,
+                            &rings_b,
+                            &nout_b,
+                            v_split,
+                            @intCast(p_eff),
+                        ) == 0) {
+                            var tree_a = try qwen38_dspine.selectTreeFromTableHost(
+                                self.allocator,
+                                p_eff,
+                                16,
+                                6,
+                                &nout_a.cand_ids,
+                                &nout_a.unary,
+                                &nout_a.table,
+                                dctx_a.fed,
+                                max_nodes,
+                                children,
+                                temp_a,
+                                seed_a,
+                            );
+                            tree_a.allocator.free(tree_a.depth);
+                            out_a.* = .{
+                                .tokens = tree_a.tokens,
+                                .parents = tree_a.parents,
+                                .positions = tree_a.positions,
+                                .anchor_pos = dctx_a.fed,
+                                .allocator = tree_a.allocator,
+                            };
+                            errdefer out_a.deinit();
+
+                            var tree_b = try qwen38_dspine.selectTreeFromTableHost(
+                                self.allocator,
+                                p_eff,
+                                16,
+                                6,
+                                &nout_b.cand_ids,
+                                &nout_b.unary,
+                                &nout_b.table,
+                                dctx_b.fed,
+                                max_nodes,
+                                children,
+                                temp_b,
+                                seed_b,
+                            );
+                            tree_b.allocator.free(tree_b.depth);
+                            out_b.* = .{
+                                .tokens = tree_b.tokens,
+                                .parents = tree_b.parents,
+                                .positions = tree_b.positions,
+                                .anchor_pos = dctx_b.fed,
+                                .allocator = tree_b.allocator,
+                            };
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        out_a.* = try self.mtpDraftTreeLocked(anchor_a, max_nodes, children, temp_a, seed_a);
+        errdefer out_a.deinit();
+        std.mem.swap(?qwen38_dspine.DSpineContext, &self.dspine_ctx, &self.dspine_ctx_b);
+        std.mem.swap(?qwen38_dflash2.DFlash2Context, &self.df2_ctx, &self.df2_ctx_b);
+        std.mem.swap(bool, &self.df2_ring_ready, &self.df2_ring_ready_b);
+        defer {
+            std.mem.swap(?qwen38_dspine.DSpineContext, &self.dspine_ctx, &self.dspine_ctx_b);
+            std.mem.swap(?qwen38_dflash2.DFlash2Context, &self.df2_ctx, &self.df2_ctx_b);
+            std.mem.swap(bool, &self.df2_ring_ready, &self.df2_ring_ready_b);
+        }
+        out_b.* = try self.mtpDraftTreeLocked(anchor_b, max_nodes, children, temp_b, seed_b);
     }
 
     fn mtpVerifyTreePair(

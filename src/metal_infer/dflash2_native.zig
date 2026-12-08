@@ -161,6 +161,24 @@ pub extern "c" fn dflash2_native_dspine_draft_front(
     out: *DSpineDraftFrontOut,
 ) c_int;
 
+pub extern "c" fn dflash2_native_dspine_draft_front_pair(
+    eng: *DFlash2NativeEngine,
+    block_ids_a: [*]const u32,
+    q_off_a: i32,
+    ctx_len_a: i32,
+    capacity_a: i32,
+    rings_a: [*]const DFlash2RingLayerView,
+    out_a: *DSpineDraftFrontOut,
+    block_ids_b: [*]const u32,
+    q_off_b: i32,
+    ctx_len_b: i32,
+    capacity_b: i32,
+    rings_b: [*]const DFlash2RingLayerView,
+    out_b: *DSpineDraftFrontOut,
+    vocab_split: i32,
+    max_nodes: i32,
+) c_int;
+
 pub fn q4ViewFromMtpLinear(w: Array, scales_opt: ?Array, biases_opt: ?Array) !q38_nv.Qwen38Q4View {
     return qViewFromMtpLinear(w, scales_opt, biases_opt, 4);
 }

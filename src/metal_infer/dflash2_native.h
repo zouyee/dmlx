@@ -171,6 +171,26 @@ int dflash2_native_dspine_draft_front(
     DSpineDraftFrontOut *out
 );
 
+// Weight-shared pair DSpine draft front (L_a + L_b <= 8, e.g. 4+4 in pair mode).
+// Reads all 5 DSpine layers + lm_head ONCE for both slots in ONE Metal CB.
+int dflash2_native_dspine_draft_front_pair(
+    DFlash2NativeEngine *eng,
+    const uint32_t *block_ids_a,
+    int32_t q_off_a,
+    int32_t ctx_len_a,
+    int32_t capacity_a,
+    const DFlash2RingLayerView *rings_a,
+    DSpineDraftFrontOut *out_a,
+    const uint32_t *block_ids_b,
+    int32_t q_off_b,
+    int32_t ctx_len_b,
+    int32_t capacity_b,
+    const DFlash2RingLayerView *rings_b,
+    DSpineDraftFrontOut *out_b,
+    int32_t vocab_split,
+    int32_t max_nodes
+);
+
 #ifdef __cplusplus
 }
 #endif
