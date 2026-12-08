@@ -3129,7 +3129,6 @@ pub const Qwen38VTableAdapter = struct {
     fn dspinePrefill(self: *Qwen38VTableAdapter, ids: []const u32) anyerror!generation.MtpStepOut {
         const m = self.dspine.?;
         const ctx = self.model.ctx;
-        self.dspine_ctx.?.reset();
         self.dspine_block_len = 0;
         self.dspine_block_idx = 0;
         self.df2_recent_len = 0;
@@ -3141,81 +3140,147 @@ pub const Qwen38VTableAdapter = struct {
         self.dspine_use_subset = (self.df2_subset_lm_head != null and self.dspine_vocab_tier == 0);
 
         const max_win: usize = m.cfg.sliding_window - 1;
-        const snap_plen = self.model.peekPrefixSnapshotLen(ids);
-        var chosen_rows: ?Array = null;
-        if (snap_plen > 0) {
-            if (self.df2_cache_rows) |cr| {
-                const n_rows: usize = @intCast(cr.shape()[1]);
-                if (self.df2_cache_ids.len >= snap_plen and n_rows >= snap_plen and
-                    std.mem.eql(u32, ids[0..snap_plen], self.df2_cache_ids[0..snap_plen]))
-                {
-                    chosen_rows = cr;
-                }
+
+        // Zero-copy live-state continuation: if live KV/GDN and dspine_ctx already hold
+        // an exact prefix of `ids`, prefill ONLY the new user/tool suffix!
+        const live_len = self.live_tokens.items.len;
+        const live_hit = live_len > 0 and ids.len > live_len and
+            std.mem.eql(u32, ids[0..live_len], self.live_tokens.items) and
+            self.dspine_ctx != null and
+            self.dspine_ctx.?.fed == @as(i64, @intCast(live_len));
+
+        var prefilled_res: ?qwen38.Qwen38ServingModel.ForwardCoreOut = null;
+        if (live_hit) {
+            df2_nv.dflash2_native_sync(self.dspine_native);
+            self.model.syncNativeVerify();
+            std.log.info("[qwen38-dspine] LIVE-STATE continuation HIT ({d}/{d} tokens), prefilling {d} suffix tokens", .{
+                live_len,
+                ids.len,
+                ids.len - live_len,
+            });
+            var live_tap = qwen38.Qwen38ServingModel.HiddenTap.init(&m.cfg.target_layer_ids);
+            errdefer live_tap.deinit();
+            const live_res = try self.model.forwardTokensCoreCont(ids[live_len..], .last, true, true, null, &live_tap);
+            if (try live_tap.finish(ctx)) |rows| {
+                defer rows.deinit();
+                try self.dspine_ctx.?.observe(rows);
             }
-            if (chosen_rows == null) {
-                if (self.df2_sys_cache_rows) |cr| {
+            prefilled_res = live_res;
+        } else {
+            self.dspine_ctx.?.reset();
+            self.live_tokens.clearRetainingCapacity();
+        }
+
+        const res = if (prefilled_res) |pr| pr else blk_prefill: {
+            const snap_plen = self.model.peekPrefixSnapshotLen(ids);
+            var chosen_rows: ?Array = null;
+            if (snap_plen > 0) {
+                if (self.df2_cache_rows) |cr| {
                     const n_rows: usize = @intCast(cr.shape()[1]);
-                    if (self.df2_sys_cache_ids.len >= snap_plen and n_rows >= snap_plen and
-                        std.mem.eql(u32, ids[0..snap_plen], self.df2_sys_cache_ids[0..snap_plen]))
+                    if (self.df2_cache_ids.len >= snap_plen and n_rows >= snap_plen and
+                        std.mem.eql(u32, ids[0..snap_plen], self.df2_cache_ids[0..snap_plen]))
                     {
                         chosen_rows = cr;
                     }
                 }
+                if (chosen_rows == null) {
+                    if (self.df2_sys_cache_rows) |cr| {
+                        const n_rows: usize = @intCast(cr.shape()[1]);
+                        if (self.df2_sys_cache_ids.len >= snap_plen and n_rows >= snap_plen and
+                            std.mem.eql(u32, ids[0..snap_plen], self.df2_sys_cache_ids[0..snap_plen]))
+                        {
+                            chosen_rows = cr;
+                        }
+                    }
+                }
+                if (chosen_rows == null) {
+                    if (self.model.snapshotDir()) |dir| {
+                        if (self.loadDspineCacheForPrefix(dir, ids[0..snap_plen]) catch null) |loaded| {
+                            const n_rows: usize = @intCast(loaded.shape()[1]);
+                            if (n_rows >= snap_plen) {
+                                if (self.df2_sys_cache_ids.len > 0) self.allocator.free(self.df2_sys_cache_ids);
+                                if (self.df2_sys_cache_rows) |old_sys| old_sys.deinit();
+                                self.df2_sys_cache_ids = self.df2_cache_ids;
+                                self.df2_sys_cache_rows = self.df2_cache_rows;
+                                self.df2_cache_ids = self.allocator.dupe(u32, ids[0..snap_plen]) catch &.{};
+                                self.df2_cache_rows = loaded;
+                                chosen_rows = loaded;
+                            } else {
+                                loaded.deinit();
+                            }
+                        }
+                    }
+                }
             }
-        }
 
-        // Suppress prefix snapshot restore only when we do not have cached tapped rows
-        // covering the restored prefix.
-        const suppress = snap_plen > 0 and chosen_rows == null;
-        if (suppress) self.model.suppress_snapshot_restore = true;
-        defer self.model.suppress_snapshot_restore = false;
-        const usable_prefix = if (suppress) 0 else snap_plen;
+            // Suppress prefix snapshot restore only when we do not have cached tapped rows
+            // covering the restored prefix.
+            const suppress = snap_plen > 0 and chosen_rows == null;
+            if (suppress) self.model.suppress_snapshot_restore = true;
+            defer self.model.suppress_snapshot_restore = false;
+            const usable_prefix = if (suppress) 0 else snap_plen;
 
-        var tap = qwen38.Qwen38ServingModel.HiddenTap.init(&m.cfg.target_layer_ids);
-        errdefer tap.deinit();
-        const res = try self.model.forwardTokensCoreTap(ids, .last, true, &tap);
-        defer res.logits.deinit();
-        defer if (res.hidden) |rh| rh.deinit();
+            var tap = qwen38.Qwen38ServingModel.HiddenTap.init(&m.cfg.target_layer_ids);
+            errdefer tap.deinit();
+            const r = try self.model.forwardTokensCoreTap(ids, .last, true, &tap);
+            errdefer r.logits.deinit();
+            errdefer if (r.hidden) |rh| rh.deinit();
 
-        if (usable_prefix > 0) {
-            const cr = chosen_rows.?;
-            const n_rows: usize = @intCast(cr.shape()[1]);
-            const width: i32 = cr.shape()[2];
-            if (n_rows == usable_prefix) {
-                try self.dspine_ctx.?.observe(cr);
-            } else {
-                var sub = try ops.slice(ctx, cr, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, @intCast(usable_prefix), width }, &[_]i32{ 1, 1, 1 });
-                defer sub.deinit();
-                try self.dspine_ctx.?.observe(sub);
-            }
-            if (try tap.finish(ctx)) |rows| {
+            if (usable_prefix > 0) {
+                const cr = chosen_rows.?;
+                const n_rows: usize = @intCast(cr.shape()[1]);
+                const width: i32 = cr.shape()[2];
+                if (n_rows == usable_prefix) {
+                    try self.dspine_ctx.?.observe(cr);
+                } else {
+                    var sub = try ops.slice(ctx, cr, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, @intCast(usable_prefix), width }, &[_]i32{ 1, 1, 1 });
+                    defer sub.deinit();
+                    try self.dspine_ctx.?.observe(sub);
+                }
+                if (try tap.finish(ctx)) |rows| {
+                    defer rows.deinit();
+                    try self.dspine_ctx.?.observe(rows);
+                }
+            } else if (try tap.finish(ctx)) |rows| {
                 defer rows.deinit();
                 try self.dspine_ctx.?.observe(rows);
+                // 2-slot LRU tap-row cache + disk persistence (512..4096 tok) so
+                // concurrent pair-batching and cold server restarts hit PrefixCache.
+                const n_rows: usize = @intCast(rows.shape()[1]);
+                if (n_rows == ids.len and ids.len <= @min(max_win, @as(usize, 4096))) {
+                    if (self.df2_sys_cache_ids.len > 0) self.allocator.free(self.df2_sys_cache_ids);
+                    if (self.df2_sys_cache_rows) |old_sys| old_sys.deinit();
+                    self.df2_sys_cache_ids = self.df2_cache_ids;
+                    self.df2_sys_cache_rows = self.df2_cache_rows;
+                    self.df2_cache_ids = try self.allocator.dupe(u32, ids);
+                    self.df2_cache_rows = null;
+                    const copy = try ops.copy(ctx, rows);
+                    copy.eval() catch {};
+                    self.df2_cache_rows = copy;
+                    if (ids.len >= 512) {
+                        if (self.model.snapshotDir()) |dir| {
+                            if (!dspineCacheFileExists(dir, ids)) {
+                                self.persistDspineCache(dir, ids, copy) catch |err| {
+                                    std.log.warn("DSpine context persist failed: {}", .{err});
+                                };
+                            }
+                        }
+                    }
+                }
             }
-        } else if (try tap.finish(ctx)) |rows| {
-            defer rows.deinit();
-            try self.dspine_ctx.?.observe(rows);
-            // 2-slot LRU tap-row cache so concurrent 2-req pair-batching hits the
-            // backbone prefix snapshot regardless of which request arrives first.
-            const n_rows: usize = @intCast(rows.shape()[1]);
-            if (n_rows == ids.len and ids.len <= @min(max_win, @as(usize, 2048))) {
-                if (self.df2_sys_cache_ids.len > 0) self.allocator.free(self.df2_sys_cache_ids);
-                if (self.df2_sys_cache_rows) |old_sys| old_sys.deinit();
-                self.df2_sys_cache_ids = self.df2_cache_ids;
-                self.df2_sys_cache_rows = self.df2_cache_rows;
-                self.df2_cache_ids = try self.allocator.dupe(u32, ids);
-                self.df2_cache_rows = null;
-                const copy = try ops.copy(ctx, rows);
-                copy.eval() catch {};
-                self.df2_cache_rows = copy;
-            }
-        }
+            break :blk_prefill r;
+        };
+        defer res.logits.deinit();
+        defer if (res.hidden) |rh| rh.deinit();
         if (self.dspine_native != null) {
             const init_cap: i32 = @intCast(@min(m.cfg.sliding_window, @max(@as(usize, 512), ids.len + 512)));
             try self.dspine_ctx.?.ensureCap(init_cap);
             try self.dspine_ctx.?.evalSlabs();
             _ = c.c.mlx_clear_cache();
         }
+
+        self.live_tokens.clearRetainingCapacity();
+        self.live_tokens.appendSlice(self.allocator, ids) catch {};
 
         const vocab: i32 = res.logits.shape()[2];
         const flat_bf16 = try ops.reshape(ctx, res.logits, &[_]i32{vocab});
@@ -3224,6 +3289,57 @@ pub const Qwen38VTableAdapter = struct {
         errdefer logits.deinit();
         const dummy_h = try Array.zeros(self.allocator, &[_]i32{ 1, 1 }, .bfloat16);
         return .{ .logits = logits, .hidden = dummy_h };
+    }
+
+    fn dspineCacheFileExists(dir: []const u8, ids: []const u32) bool {
+        var buf: [1024]u8 = undefined;
+        const path = std.fmt.bufPrintZ(&buf, "{s}/dspine_{x:0>16}.safetensors", .{ dir, df2TokensHash(ids) }) catch return false;
+        return std.c.access(path.ptr, 0) == 0;
+    }
+
+    fn persistDspineCache(self: *Qwen38VTableAdapter, dir: []const u8, ids: []const u32, rows: Array) !void {
+        const mlx_io = @import("mlx").io;
+        var buf: [1024]u8 = undefined;
+        var i: usize = 0;
+        while (i <= dir.len) : (i += 1) {
+            if (i != dir.len and dir[i] != '/') continue;
+            if (i == 0) continue;
+            const part_z = self.allocator.dupeZ(u8, dir[0..i]) catch return;
+            defer self.allocator.free(part_z);
+            _ = mkdir_c.mkdir(part_z.ptr, 0o755);
+        }
+        var weights = std.StringHashMap(Array).init(self.allocator);
+        defer weights.deinit();
+        try weights.put("rows", rows);
+        var metadata = std.StringHashMap([]const u8).init(self.allocator);
+        defer metadata.deinit();
+        const path = try std.fmt.bufPrintZ(&buf, "{s}/dspine_{x:0>16}.safetensors", .{ dir, df2TokensHash(ids) });
+        try mlx_io.saveSafetensors(self.allocator, path, weights, metadata);
+    }
+
+    fn loadDspineCacheForPrefix(self: *Qwen38VTableAdapter, dir: []const u8, prefix_ids: []const u32) !?Array {
+        const mlx_io = @import("mlx").io;
+        var buf: [1024]u8 = undefined;
+        const path = std.fmt.bufPrintZ(&buf, "{s}/dspine_{x:0>16}.safetensors", .{ dir, df2TokensHash(prefix_ids) }) catch return null;
+        if (std.c.access(path.ptr, 0) != 0) return null;
+        var loaded = mlx_io.loadSafetensors(self.allocator, path) catch return null;
+        defer {
+            var it = loaded.weights.iterator();
+            while (it.next()) |e| {
+                self.allocator.free(e.key_ptr.*);
+                e.value_ptr.deinit();
+            }
+            loaded.weights.deinit();
+            var mit = loaded.metadata.iterator();
+            while (mit.next()) |e| {
+                self.allocator.free(e.key_ptr.*);
+                self.allocator.free(e.value_ptr.*);
+            }
+            loaded.metadata.deinit();
+        }
+        const rows_it = loaded.weights.fetchRemove("rows") orelse return null;
+        self.allocator.free(rows_it.key);
+        return rows_it.value;
     }
 
     fn dspineComputeBlock(self: *Qwen38VTableAdapter, anchor_u32: u32) !void {
@@ -5420,7 +5536,7 @@ pub const Qwen38VTableAdapter = struct {
             }
         }
         self.dflash2ClearBlock();
-        if (self.dflash2 != null and accepted_path.len > 0 and self.live_tokens.items.len > 0) {
+        if ((self.dflash2 != null or self.dspine != null) and accepted_path.len > 0 and self.live_tokens.items.len > 0) {
             for (accepted_path) |row| {
                 const tok: u32 = if (row == 0)
                     self.last_tree_anchor

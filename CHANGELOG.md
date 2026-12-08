@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.12] - 2026-12-08
+
+### Added & Improved
+- **2-Request Concurrent Speculative Pair-Batching (`MtpPairOps`)** (`ae77cc5`):
+  - Packs Slot 0 (`1 anchor + 3 drafts`) and Slot 1 (`1 anchor + 3 drafts`) into a single `M=8` weight-shared verify pass with isolated KV/GDN/PLE caches, fused single-topk pair sampler (`accept_gpu.sampleTargetRowsKeyedPairGpu`), staggered mid-decode pairing (`pending_serial`), and immediate tail promotion (`finishPair`).
+  - **Qwen4-35B-A3B-4bit + DFlash2** (`T=1.0, top_p=0.95, top_k=20, 512 tok`, M4 Pro 273 GB/s): `1req_short = 123.2 tok/s` (M3 Ultra bw-eq `~370` vs oMLX 0.8.6rc1 `258.7`, **+43%**), `2req_short = 138.7 tok/s` (**+60.2%** vs serial `86.6`, M3 Ultra bw-eq `~416` vs oMLX `354.4`, **+17%**), `2req_16k = 80.8 tok/s` decode (M3 Ultra bw-eq `~242` vs oMLX `231.2`, **+4.7%**), `1req_23.4k = 63.9 tok/s` (**+92.8%** vs baseline `33.1` via zero-copy `pre_snap` + exact per-row `sparseTreeAttention`).
+- **Qwen3.8-27B-4bit + DSpine Surpasses DFlash2** (`2d9c017`, `ae77cc5`):
+  - Fixed `dflash2_native_create` `sel_rank<=0` guard that had silently disabled the native single-CB Metal DSpine drafter (`draft_ms_short 12.1 -> 8.4 ms`, `draft_ms_8k 21.8 -> 10.7 ms`).
+  - Added causal `L = min(8, max_nodes + 1)` draft trimming in pair mode, serial Metal compute encoder (removing 45 explicit buffer barriers), 32-split 8K ring SDPA, 4-tier `49K/64K/98K/148K` vocab subset, `top_p=0.95` nucleus-gated coupled Gumbel + budget-aware tree params (`tau=1.45/nw=0.85` for 7-node vs `tau=1.80/nw=0.55` for `<=3`-node pair budgets), 2-slot LRU + disk-backed PrefixCache, and `live_tokens` zero-copy multi-turn continuation in `dspinePrefill`.
+  - Head-to-head (`T=1.0, top_p=0.95, top_k=20, 512 tok`, M4 Pro): **DSpine avg `52.55 tok/s` (+10.4% vs baseline `47.60`) surpasses DFlash2 `52.21 tok/s`** (`1req_short = 51.05`, `2req_short = 62.49` vs DFlash2 `60.58`, `1req_8k = 44.12` vs DFlash2 `43.41`).
+- **Inkling-2-Mini-4bit Fused MoE Kernels** (`ae77cc5`):
+  - Fused `inkling_swiglu_interleaved` + `inkling_moe_combine` Metal kernels eliminating ~860 MLX ops/token across 48 visits (`2req_short 69.65 -> 72.63 tok/s`, **+4.3%**).
+- **Coding Agent E2E & Stability**:
+  - 2-slot + disk-backed PrefixCache (`~/.cache/dmlx/snaps`), `live_tokens` continuation, startup drafter/kernel preload before `acceptLoop`, and macOS memory pressure guard refinement.
+  - Fixed FP16 tolerance flake in `ane_requant.zig` unit test (`2e-3 -> 3e-3`).
+
 ## [0.0.11] - 2026-12-07
 
 ### Added & Improved

@@ -328,6 +328,17 @@ reasoning/encrypted-content fields.
 
 Benchmark claims in this README are deliberately narrow. Each result names its model, hardware, content mode, and raw artifact. Do not compare results across different prompt templates, thinking modes, sampling settings, cache states, or metric definitions.
 
+### Sampled Speculative Decoding & 2-Request Pair-Batching (v0.0.12, Apple M4 Pro 48GB)
+
+Single-machine measurements on Apple M4 Pro (48 GB unified memory, 273 GB/s), `T=1.0, top_p=0.95, top_k=20, 512 output tokens`, `--speculative-mtp 7`, `DMLX_CHAT_REASONING_EFFORT=low`:
+
+| Model / Drafter | `1req_short` | `2req_short` (total) | Long Context | Notes |
+|---|---:|---:|---:|---|
+| **Qwen4-35B-A3B-4bit + DFlash2** | **123.2 tok/s** | **138.7 tok/s** | **80.8 tok/s** *(2req 16K decode)* · **63.9 tok/s** *(1req 23.4K)* | M3 Ultra bw-eq: `~370` / `~416` / `~242 tok/s` |
+| **Qwen3.8-27B-4bit + DSpine** | **51.05 tok/s** | **62.49 tok/s** | **44.12 tok/s** *(1req 8K)* | Avg **52.55 tok/s** (+10.4% vs baseline; surpasses DFlash2 `52.21`) |
+| **Qwen3.8-27B-4bit + DFlash2** | **52.65 tok/s** | **60.58 tok/s** | **43.41 tok/s** *(1req 8K)* | Avg `52.21 tok/s`; native single-CB pair verify (`74.2 ms/round`) |
+| **Inkling-2-Mini-4bit** | **60.6 tok/s** | **72.6 tok/s** | — | Fused `inkling_swiglu_interleaved` + `inkling_moe_combine` (+4.3%) |
+
 ### Qwen4-35B-A3B & Qwen3.8-27B DFlash2 + ANE (v0.0.11, Apple M4 Pro 48GB)
 
 Single-machine measurements on Apple M4 Pro (48 GB unified memory, 273 GB/s), `--prefix-cache-entries 0 --prefix-cache-mb 0`, `--speculative-mtp 7` with native DFlash2 drafters, streaming SSE:
