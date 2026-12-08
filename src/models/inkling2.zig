@@ -2021,10 +2021,13 @@ fn fusedDecodeMoeShapes(moe: *const MoeWeights) bool {
     const dn = &moe.experts.down_proj;
     const nvfp4 = gu.kind == .nvfp4 and dn.kind == .nvfp4 and gu.group_size == 16 and dn.group_size == 16 and gu.bits == 4 and dn.bits == 4 and gu.global_scale != null and dn.global_scale != null;
     const mxfp8 = gu.kind == .mxfp8 and dn.kind == .mxfp8 and gu.group_size == 32 and dn.group_size == 32 and gu.bits == 8 and dn.bits == 8;
-    return nvfp4 or mxfp8;
+    const affine4 = gu.kind == .affine and dn.kind == .affine and gu.bits == 4 and dn.bits == 4 and gu.scales != null and gu.biases != null and dn.scales != null and dn.biases != null and
+        (gu.group_size == 32 or gu.group_size == 64 or gu.group_size == 128) and dn.group_size == gu.group_size;
+    return nvfp4 or mxfp8 or affine4;
 }
 fn decodeExperts(q: *const QuantLinear) moe_kernel.DecodeExperts {
     if (q.kind == .nvfp4) return .{ .nvfp4 = .{ .weight = q.weight, .scales = q.scales.?, .global_scale = q.global_scale.? } };
+    if (q.kind == .affine) return .{ .affine4 = .{ .weight = q.weight, .scales = q.scales.?, .biases = q.biases.?, .group_size = q.group_size } };
     return .{ .mxfp8 = .{ .weight = q.weight, .scales = q.scales.? } };
 }
 

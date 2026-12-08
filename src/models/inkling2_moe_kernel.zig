@@ -331,6 +331,36 @@ const decode_header =
     \\  }
     \\  for (int r = 0; r < 4; ++r) acc[r] = simd_sum(acc[r]);
     \\}
+    \\// Dot products of 4 consecutive Affine 4-bit rows (w = scale * nibble + bias) with x.
+    \\// Vectorized 16-elem/lane (uint2 + 4x vec4) when GS >= 16: single scale/bias load per 16 elems.
+    \\template <int KIN, int GS, typename TI, typename TS>
+    \\static inline void aff4_rows4(const device TI* xin, const device uint32_t* wr, const device TS* sr, const device TS* br, uint lane, thread float* acc) {
+    \\  constexpr int KW = KIN / 8;
+    \\  constexpr int KG = KIN / GS;
+    \\  for (int r = 0; r < 4; ++r) acc[r] = 0.0f;
+    \\  for (int k0 = int(lane) * 16; k0 < KIN; k0 += 512) {
+    \\    const vec<TI, 4> x0 = *((const device vec<TI, 4>*)(xin + k0 + 0));
+    \\    const vec<TI, 4> x1 = *((const device vec<TI, 4>*)(xin + k0 + 4));
+    \\    const vec<TI, 4> x2 = *((const device vec<TI, 4>*)(xin + k0 + 8));
+    \\    const vec<TI, 4> x3 = *((const device vec<TI, 4>*)(xin + k0 + 12));
+    \\    const float4 f0 = float4(x0), f1 = float4(x1), f2 = float4(x2), f3 = float4(x3);
+    \\    const float xsum = (f0.x + f0.y + f0.z + f0.w) + (f1.x + f1.y + f1.z + f1.w) +
+    \\                       (f2.x + f2.y + f2.z + f2.w) + (f3.x + f3.y + f3.z + f3.w);
+    \\    const int kg = k0 / GS;
+    \\    const int kw = k0 >> 3;
+    \\    for (int r = 0; r < 4; ++r) {
+    \\      const uint2 q2 = *((const device uint2*)(wr + r * KW + kw));
+    \\      const uint q0 = q2.x, q1 = q2.y;
+    \\      const float4 w0 = float4(float(q0 & 15u), float((q0 >> 4) & 15u), float((q0 >> 8) & 15u), float((q0 >> 12) & 15u));
+    \\      const float4 w1 = float4(float((q0 >> 16) & 15u), float((q0 >> 20) & 15u), float((q0 >> 24) & 15u), float((q0 >> 28) & 15u));
+    \\      const float4 w2 = float4(float(q1 & 15u), float((q1 >> 4) & 15u), float((q1 >> 8) & 15u), float((q1 >> 12) & 15u));
+    \\      const float4 w3 = float4(float((q1 >> 16) & 15u), float((q1 >> 20) & 15u), float((q1 >> 24) & 15u), float((q1 >> 28) & 15u));
+    \\      const float d = dot(f0, w0) + dot(f1, w1) + dot(f2, w2) + dot(f3, w3);
+    \\      acc[r] = fma(float(sr[r * KG + kg]), d, fma(float(br[r * KG + kg]), xsum, acc[r]));
+    \\    }
+    \\  }
+    \\  for (int r = 0; r < 4; ++r) acc[r] = simd_sum(acc[r]);
+    \\}
     \\
 ;
 const head_source =
@@ -367,7 +397,9 @@ const head_source =
     \\  const int row0 = int(threadgroup_position_in_grid.y) * 8 + int(sg) * 4;
     \\  float acc[4];
     \\  float inv = 1.0f;
-    \\  if constexpr (BITS == 4) {
+    \\  if constexpr (AFF_GS > 0) {
+    \\    aff4_rows4<K, AFF_GS>(x, w + (size_t(expert) * N2 + row0) * (K / 8), s + (size_t(expert) * N2 + row0) * (K / AFF_GS), g + (size_t(expert) * N2 + row0) * (K / AFF_GS), lane, acc);
+    \\  } else if constexpr (BITS == 4) {
     \\    nv_rows4<K>(x, w + (size_t(expert) * N2 + row0) * (K / 8), s + (size_t(expert) * N2 + row0) * (K / 16), lane, acc);
     \\    inv = g[expert] / 2688.0f;
     \\  } else {
@@ -395,7 +427,9 @@ const tail_source =
     \\    const uint expert = idx[k];
     \\    float acc[4];
     \\    float inv = 1.0f;
-    \\    if constexpr (BITS == 4) {
+    \\    if constexpr (AFF_GS > 0) {
+    \\      aff4_rows4<K, AFF_GS>(act + k * K, w + (size_t(expert) * N + row0) * (K / 8), s + (size_t(expert) * N + row0) * (K / AFF_GS), g + (size_t(expert) * N + row0) * (K / AFF_GS), lane, acc);
+    \\    } else if constexpr (BITS == 4) {
     \\      nv_rows4<K>(act + k * K, w + (size_t(expert) * N + row0) * (K / 8), s + (size_t(expert) * N + row0) * (K / 16), lane, acc);
     \\      inv = g[expert] / 2688.0f;
     \\    } else {
@@ -473,12 +507,21 @@ fn mlxDtype(a: Array) c.c.mlx_dtype {
 pub const NvExperts = struct { weight: Array, scales: Array, global_scale: Array };
 /// MXFP8 experts (no global scale) for `moeHead` and `moeTail`.
 pub const MxExperts = struct { weight: Array, scales: Array };
-/// Expert weights of `moeHead` and `moeTail`: NVFP4 group 16 or MXFP8 group 32.
+/// Affine 4-bit experts (scales + biases, group_size 32/64/128) for `moeHead` and `moeTail`.
+pub const Affine4Experts = struct { weight: Array, scales: Array, biases: Array, group_size: i32 };
+/// Expert weights of `moeHead` and `moeTail`: NVFP4 group 16, MXFP8 group 32, or Affine 4-bit.
 pub const DecodeExperts = union(enum) {
     nvfp4: NvExperts,
     mxfp8: MxExperts,
+    affine4: Affine4Experts,
     fn bits(self: DecodeExperts) i32 {
-        return if (self == .nvfp4) 4 else 8;
+        return if (self == .mxfp8) 8 else 4;
+    }
+    fn affineGroupSize(self: DecodeExperts) i32 {
+        return switch (self) {
+            .affine4 => |e| e.group_size,
+            else => 0,
+        };
     }
     fn weight(self: DecodeExperts) Array {
         return switch (self) {
@@ -490,7 +533,7 @@ pub const DecodeExperts = union(enum) {
             inline else => |e| e.scales,
         };
     }
-    /// Global scale input; MXFP8 passes its scales, which the kernel does not read as `g`.
+    /// Auxiliary scale/bias input: NVFP4 global_scale, Affine4 biases, or MXFP8 unused scales.
     fn global(self: DecodeExperts) !Array {
         switch (self) {
             .nvfp4 => |e| {
@@ -498,15 +541,30 @@ pub const DecodeExperts = union(enum) {
                 return e.global_scale;
             },
             .mxfp8 => |e| return e.scales,
+            .affine4 => |e| return e.biases,
         }
     }
     /// True when rows of `in_features` inputs match the packed width.
     fn fits(self: DecodeExperts, in_features: i32) bool {
         const ws = self.weight().shape();
         const ss = self.scales().shape();
-        const group: i32 = if (self == .nvfp4) 16 else 32;
-        return ws.len == 3 and ss.len == 3 and ws[2] * @divExact(32, self.bits()) == in_features and @mod(in_features, group) == 0 and
-            ss[2] * group == in_features and (self == .nvfp4 or @mod(in_features, 128) == 0);
+        const group: i32 = switch (self) {
+            .nvfp4 => 16,
+            .mxfp8 => 32,
+            .affine4 => |e| e.group_size,
+        };
+        if (group <= 0) return false;
+        const base_ok = ws.len == 3 and ss.len == 3 and ws[2] * @divExact(32, self.bits()) == in_features and @mod(in_features, group) == 0 and
+            ss[2] * group == in_features;
+        if (!base_ok) return false;
+        return switch (self) {
+            .nvfp4 => true,
+            .mxfp8 => @mod(in_features, 128) == 0,
+            .affine4 => |e| blk: {
+                const bs = e.biases.shape();
+                break :blk bs.len == 3 and bs[0] == ss[0] and bs[1] == ss[1] and bs[2] == ss[2];
+            },
+        };
     }
 };
 pub const HeadOut = struct {
@@ -541,6 +599,7 @@ pub fn moeHead(ctx: EagerContext, logits: Array, bias: Array, x: Array, gate_up:
         .{ .int = .{ "K", K } },
         .{ .int = .{ "N2", N2 } },
         .{ .int = .{ "BITS", gate_up.bits() } },
+        .{ .int = .{ "AFF_GS", gate_up.affineGroupSize() } },
         .{ .int = .{ "SCALE", @bitCast(route_scale) } },
         .{ .int = .{ "GCAP", @bitCast(gate_cap) } },
         .{ .int = .{ "UCAP", @bitCast(up_cap) } },
@@ -582,6 +641,7 @@ pub fn moeTail(ctx: EagerContext, head: *const HeadOut, down: DecodeExperts, sta
         .{ .int = .{ "N", N } },
         .{ .int = .{ "KC", KC } },
         .{ .int = .{ "BITS", down.bits() } },
+        .{ .int = .{ "AFF_GS", down.affineGroupSize() } },
         .{ .dtype = .{ "TW", mlxDtype(conv_weight) } },
     }, &.{
         .{ .shape = &.{ 1, 1, N }, .dtype = c.c.MLX_BFLOAT16 },
