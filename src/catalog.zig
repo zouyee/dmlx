@@ -163,41 +163,124 @@ pub fn find(name: []const u8) ?*const Entry {
     return null;
 }
 
-/// Directory where pulled models live: $DMLX_MODEL_HOME, then saved
-/// ~/.cache/dmlx/model_home (written by `dmlx setup --dir`), else
-/// ~/.cache/dmlx/models. Caller owns the returned slice.
+fn stripTrailingSlash(p: []const u8) []const u8 {
+    return if (p.len > 1) std.mem.trimEnd(u8, p, "/") else p;
+}
+
+/// Path to the unified user config file (`~/.config/dmlx/config.json`).
+/// Caller owns the returned slice.
+pub fn configPath(allocator: std.mem.Allocator) ![]u8 {
+    const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
+    return std.fs.path.join(allocator, &.{ home, ".config", "dmlx", "config.json" });
+}
+
+/// Read a string field from `~/.config/dmlx/config.json`.
+/// If `nested_key` is null, reads `root[key]`; otherwise reads `root[key][nested_key]`.
+/// Caller owns the returned slice.
+pub fn readConfigString(allocator: std.mem.Allocator, key: []const u8, nested_key: ?[]const u8) ?[]u8 {
+    const cfg_path = configPath(allocator) catch return null;
+    defer allocator.free(cfg_path);
+    const raw = readSmallFileC(allocator, cfg_path) orelse return null;
+    defer allocator.free(raw);
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const top = parsed.value.object.get(key) orelse return null;
+    const target = if (nested_key) |nk| blk: {
+        if (top != .object) return null;
+        break :blk top.object.get(nk) orelse return null;
+    } else top;
+    if (target != .string) return null;
+    const trimmed = std.mem.trim(u8, target.string, " \r\n\t");
+    if (trimmed.len == 0) return null;
+    return allocator.dupe(u8, trimmed) catch null;
+}
+
+/// Merge a string field into `~/.config/dmlx/config.json`, preserving all
+/// existing keys. When `nested_key` is non-null, writes `root[key][nested_key]`.
+pub fn writeConfigString(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    key: []const u8,
+    nested_key: ?[]const u8,
+    value: []const u8,
+) !void {
+    const cfg_path = try configPath(allocator);
+    defer allocator.free(cfg_path);
+    if (std.fs.path.dirname(cfg_path)) |dir| {
+        try std.Io.Dir.cwd().createDirPath(io, dir);
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const ja = arena.allocator();
+
+    var root: std.json.Value = .{ .object = std.json.ObjectMap.empty };
+    if (std.Io.Dir.cwd().readFileAlloc(io, cfg_path, ja, .limited(1 << 20))) |text| {
+        if (std.json.parseFromSlice(std.json.Value, ja, text, .{})) |parsed| {
+            if (parsed.value == .object) root = parsed.value;
+        } else |_| {}
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+
+    const val_copy = try ja.dupe(u8, value);
+    if (nested_key) |nk| {
+        var gop = try root.object.getOrPut(ja, try ja.dupe(u8, key));
+        if (!gop.found_existing or gop.value_ptr.* != .object) {
+            gop.value_ptr.* = .{ .object = std.json.ObjectMap.empty };
+        }
+        try gop.value_ptr.object.put(ja, try ja.dupe(u8, nk), .{ .string = val_copy });
+    } else {
+        try root.object.put(ja, try ja.dupe(u8, key), .{ .string = val_copy });
+    }
+
+    const out = try std.json.Stringify.valueAlloc(allocator, root, .{ .whitespace = .indent_2 });
+    defer allocator.free(out);
+    const file = try std.Io.Dir.cwd().createFile(io, cfg_path, .{});
+    defer file.close(io);
+    try file.writeStreamingAll(io, out);
+    try file.writeStreamingAll(io, "\n");
+}
+
+/// Directory where pulled models live: $DMLX_MODEL_HOME, then `model_dir` in
+/// `~/.config/dmlx/config.json`, else `~/.cache/dmlx/models`.
+/// Caller owns the returned slice.
 pub fn modelsDir(allocator: std.mem.Allocator) ![]u8 {
     if (std.c.getenv("DMLX_MODEL_HOME")) |p| {
-        const sp = std.mem.span(p);
+        const sp = stripTrailingSlash(std.mem.span(p));
         if (sp.len > 0) return allocator.dupe(u8, sp);
     }
-    const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
-    const cfg_path = try std.fs.path.join(allocator, &.{ home, ".cache", "dmlx", "model_home" });
-    defer allocator.free(cfg_path);
-    if (readSmallFileC(allocator, cfg_path)) |raw| {
-        defer allocator.free(raw);
-        const trimmed = std.mem.trim(u8, raw, " \r\n\t");
-        if (trimmed.len > 0) return allocator.dupe(u8, trimmed);
+    if (readConfigString(allocator, "model_dir", null)) |saved| {
+        defer allocator.free(saved);
+        const clean = stripTrailingSlash(saved);
+        if (clean.len > 0) return allocator.dupe(u8, clean);
     }
+    const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
     return std.fs.path.join(allocator, &.{ home, ".cache", "dmlx", "models" });
 }
 
-/// Persist a user-chosen model root directory in ~/.cache/dmlx/model_home so
-/// subsequent `dmlx serve`, `dmlx ls`, and `dmlx doctor` calls find it without
-/// needing `DMLX_MODEL_HOME` exported in every shell.
+/// Persist user-chosen `model_dir` in `~/.config/dmlx/config.json`.
 pub fn saveModelHome(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) !void {
-    const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
-    const cache_dir = try std.fs.path.join(allocator, &.{ home, ".cache", "dmlx" });
-    defer allocator.free(cache_dir);
-    try std.Io.Dir.cwd().createDirPath(io, cache_dir);
+    try writeConfigString(allocator, io, "model_dir", null, stripTrailingSlash(dir_path));
+}
 
-    const cfg_path = try std.fs.path.join(allocator, &.{ cache_dir, "model_home" });
-    defer allocator.free(cfg_path);
-    const content = try std.fmt.allocPrint(allocator, "{s}\n", .{dir_path});
-    defer allocator.free(content);
-    const file = try std.Io.Dir.cwd().createFile(io, cfg_path, .{});
-    defer file.close(io);
-    try file.writeStreamingAll(io, content);
+/// Persist user-chosen `default_model` in `~/.config/dmlx/config.json`.
+pub fn saveDefaultModel(allocator: std.mem.Allocator, io: std.Io, model_id: []const u8) !void {
+    try writeConfigString(allocator, io, "default_model", null, model_id);
+}
+
+/// Persist preferred speculative drafter for a model family (e.g. "qwen3.8")
+/// in `~/.config/dmlx/config.json` under `drafters.<family>`.
+pub fn saveDrafterPref(allocator: std.mem.Allocator, io: std.Io, family: []const u8, pref: []const u8) !void {
+    try writeConfigString(allocator, io, "drafters", family, pref);
+}
+
+/// Read preferred speculative drafter for `family` from `~/.config/dmlx/config.json`.
+/// Caller owns the returned slice.
+pub fn loadDrafterPref(allocator: std.mem.Allocator, family: []const u8) ?[]u8 {
+    return readConfigString(allocator, "drafters", family);
 }
 
 fn readSmallFileC(allocator: std.mem.Allocator, abs_path: []const u8) ?[]u8 {
@@ -225,8 +308,9 @@ fn dirExists(io: std.Io, abs_path: []const u8) bool {
 }
 
 /// Where an installed copy of `entry` actually is: the pull cache first, then
-/// ~/models/<dir_name> for developer setups. Returns null when not installed.
-/// Caller owns the returned slice.
+/// ~/models/<dir_name> for developer setups, then ~/.cache/huggingface/hub
+/// (via refs/main) for checkpoints pulled with `huggingface-cli`.
+/// Returns null when not installed. Caller owns the returned slice.
 pub fn installedPath(allocator: std.mem.Allocator, io: std.Io, entry: *const Entry) !?[]u8 {
     const cache_path = try installPath(allocator, entry);
     if (dirExists(io, cache_path)) return cache_path;
@@ -236,6 +320,70 @@ pub fn installedPath(allocator: std.mem.Allocator, io: std.Io, entry: *const Ent
     const dev_path = try std.fs.path.join(allocator, &.{ home, "models", entry.dir_name });
     if (dirExists(io, dev_path)) return dev_path;
     allocator.free(dev_path);
+
+    if (try hfHubSnapshotPath(allocator, io, home, entry.hf_repo)) |hf_path| {
+        return hf_path;
+    }
+    return null;
+}
+
+/// Check if `<dir>/config.json` exists using POSIX `access` (no `std.Io` needed).
+fn hasConfigJsonC(allocator: std.mem.Allocator, dir: []const u8) bool {
+    const cfg = std.fs.path.join(allocator, &.{ dir, "config.json" }) catch return false;
+    defer allocator.free(cfg);
+    const z = allocator.dupeZ(u8, cfg) catch return false;
+    defer allocator.free(z);
+    return std.c.access(z.ptr, std.c.F_OK) == 0;
+}
+
+/// Same search order as `installedPath` (`model_dir`, `~/models`, HF Hub cache)
+/// without requiring a `std.Io` handle, for runtime model/drafter loaders.
+/// Verifies `config.json` exists inside the directory. Caller owns the slice.
+pub fn installedPathNoIo(allocator: std.mem.Allocator, entry: *const Entry) !?[]u8 {
+    const cache_path = try installPath(allocator, entry);
+    if (hasConfigJsonC(allocator, cache_path)) return cache_path;
+    allocator.free(cache_path);
+
+    const home = std.mem.span(std.c.getenv("HOME") orelse return null);
+    const dev_path = try std.fs.path.join(allocator, &.{ home, "models", entry.dir_name });
+    if (hasConfigJsonC(allocator, dev_path)) return dev_path;
+    allocator.free(dev_path);
+
+    const slash = std.mem.indexOfScalar(u8, entry.hf_repo, '/') orelse return null;
+    const hub_folder = try std.fmt.allocPrint(allocator, "models--{s}--{s}", .{
+        entry.hf_repo[0..slash], entry.hf_repo[slash + 1 ..],
+    });
+    defer allocator.free(hub_folder);
+    const ref_path = try std.fs.path.join(allocator, &.{ home, ".cache", "huggingface", "hub", hub_folder, "refs", "main" });
+    defer allocator.free(ref_path);
+    const rev_raw = readSmallFileC(allocator, ref_path) orelse return null;
+    defer allocator.free(rev_raw);
+    const rev = std.mem.trim(u8, rev_raw, " \r\n\t");
+    if (rev.len == 0) return null;
+    const snap = try std.fs.path.join(allocator, &.{ home, ".cache", "huggingface", "hub", hub_folder, "snapshots", rev });
+    if (hasConfigJsonC(allocator, snap)) return snap;
+    allocator.free(snap);
+    return null;
+}
+
+/// Resolve `~/.cache/huggingface/hub/models--<org>--<name>/snapshots/<rev>`
+/// via `refs/main` so drafters/models downloaded with `huggingface-cli` are
+/// discovered automatically without re-downloading.
+fn hfHubSnapshotPath(allocator: std.mem.Allocator, io: std.Io, home: []const u8, hf_repo: []const u8) !?[]u8 {
+    const slash = std.mem.indexOfScalar(u8, hf_repo, '/') orelse return null;
+    const hub_folder = try std.fmt.allocPrint(allocator, "models--{s}--{s}", .{
+        hf_repo[0..slash], hf_repo[slash + 1 ..],
+    });
+    defer allocator.free(hub_folder);
+    const ref_path = try std.fs.path.join(allocator, &.{ home, ".cache", "huggingface", "hub", hub_folder, "refs", "main" });
+    defer allocator.free(ref_path);
+    const rev_raw = readSmallFileC(allocator, ref_path) orelse return null;
+    defer allocator.free(rev_raw);
+    const rev = std.mem.trim(u8, rev_raw, " \r\n\t");
+    if (rev.len == 0) return null;
+    const snap = try std.fs.path.join(allocator, &.{ home, ".cache", "huggingface", "hub", hub_folder, "snapshots", rev });
+    if (dirExists(io, snap)) return snap;
+    allocator.free(snap);
     return null;
 }
 
@@ -279,6 +427,18 @@ pub fn defaultInstalledChatModel(allocator: std.mem.Allocator, io: std.Io) !?str
     entry: *const Entry,
     path: []u8,
 } {
+    // Honor `default_model` from `~/.config/dmlx/config.json` first.
+    if (readConfigString(allocator, "default_model", null)) |saved_alias| {
+        defer allocator.free(saved_alias);
+        if (find(saved_alias)) |entry| {
+            if (try installedPath(allocator, io, entry)) |path| {
+                if (isCompleteInstall(io, path, entry)) {
+                    return .{ .entry = entry, .path = path };
+                }
+                allocator.free(path);
+            }
+        }
+    }
     const preferred = [_][]const u8{
         "qwen4-35b-a3b-4bit",
         "qwen3.8-27b-super-adapter-4bit",
@@ -354,6 +514,50 @@ pub fn printList(allocator: std.mem.Allocator, io: std.Io) !void {
     } else {
         std.debug.print("\nStart serving with: dmlx serve [model]\n\n", .{});
     }
+}
+
+/// Inspect `<dir_path>/config.json` and return its first `architectures` string
+/// (if present) so `dmlx setup` can verify local model directories early.
+/// Caller owns the returned slice.
+pub fn detectLocalModelArch(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) !?[]u8 {
+    const cfg_path = try std.fs.path.join(allocator, &.{ dir_path, "config.json" });
+    defer allocator.free(cfg_path);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, allocator, .limited(1 << 20)) catch return null;
+    defer allocator.free(bytes);
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    if (parsed.value.object.get("architectures")) |archs| {
+        if (archs == .array and archs.array.items.len > 0 and archs.array.items[0] == .string) {
+            return try allocator.dupe(u8, archs.array.items[0].string);
+        }
+    }
+    return null;
+}
+
+/// True when `arch` matches a model family implemented in `dmlx`.
+pub fn isSupportedArch(arch: []const u8) bool {
+    const known = [_][]const u8{
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen3_5ForConditionalGeneration",
+        "Qwen3ForCausalLM",
+        "Qwen2ForCausalLM",
+        "DeepseekV3ForCausalLM",
+        "DeepseekV4ForCausalLM",
+        "Inkling2ForCausalLM",
+        "Inkling2ForConditionalGeneration",
+        "LlamaForCausalLM",
+        "MistralForCausalLM",
+        "Gemma2ForCausalLM",
+        "Gemma3ForCausalLM",
+        "Glm4ForCausalLM",
+        "Phi3ForCausalLM",
+        "LlavaForConditionalGeneration",
+    };
+    for (known) |k| {
+        if (std.mem.eql(u8, arch, k)) return true;
+    }
+    return false;
 }
 
 test "catalog registers Qwen3.8 DSpine and DFlash2 drafters" {

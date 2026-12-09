@@ -37,47 +37,110 @@ fn report(status: Status, comptime fmt: []const u8, args: anytype) void {
     std.debug.print("\n", .{});
 }
 
+pub const Preflight = struct {
+    macos_ok: bool,
+    arm64_ok: bool,
+    macos_version: ?[]u8 = null,
+    chip: ?[]u8 = null,
+    total_ram_gb: u64 = 0,
+    free_ram_gb: ?f64 = null,
+    metal_ok: bool = false,
+
+    pub fn deinit(self: *Preflight, allocator: std.mem.Allocator) void {
+        if (self.macos_version) |v| allocator.free(v);
+        if (self.chip) |c| allocator.free(c);
+    }
+
+    pub fn isSupported(self: Preflight) bool {
+        return self.macos_ok and self.arm64_ok and self.metal_ok;
+    }
+};
+
+/// Collect hardware, OS, memory, and Metal readiness once so both `dmlx doctor`
+/// and `dmlx setup` share the exact same preflight checks without duplicating
+/// platform probes.
+pub fn preflight(allocator: std.mem.Allocator, io: std.Io) !Preflight {
+    var pf = Preflight{
+        .macos_ok = builtin.os.tag == .macos,
+        .arm64_ok = builtin.cpu.arch == .aarch64,
+    };
+    errdefer pf.deinit(allocator);
+    if (!pf.macos_ok or !pf.arm64_ok) return pf;
+
+    pf.macos_version = try capture(allocator, io, &.{ "sw_vers", "-productVersion" });
+    pf.chip = try capture(allocator, io, &.{ "sysctl", "-n", "machdep.cpu.brand_string" });
+    if (try capture(allocator, io, &.{ "sysctl", "-n", "hw.memsize" })) |mem| {
+        defer allocator.free(mem);
+        const bytes = std.fmt.parseInt(u64, mem, 10) catch 0;
+        pf.total_ram_gb = bytes / (1 << 30);
+    }
+    pf.free_ram_gb = try freeMemoryGB(allocator, io);
+    var metal_ok: bool = false;
+    pf.metal_ok = (mlx_metal_is_available(&metal_ok) == 0 and metal_ok);
+    return pf;
+}
+
+/// Available disk space (GB) on the filesystem containing `path` (or its
+/// nearest existing parent). Returns null if `df` cannot inspect it.
+pub fn freeDiskGB(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !?f64 {
+    var probe: []const u8 = path;
+    while (probe.len > 1) {
+        if (std.Io.Dir.accessAbsolute(io, probe, .{})) {
+            break;
+        } else |_| {
+            probe = std.fs.path.dirname(probe) orelse "/";
+        }
+    }
+    const out = (try capture(allocator, io, &.{ "df", "-k", probe })) orelse return null;
+    defer allocator.free(out);
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    _ = lines.next(); // header
+    const row = lines.next() orelse return null;
+    var cols = std.mem.tokenizeAny(u8, row, " \t");
+    _ = cols.next(); // Filesystem
+    _ = cols.next(); // 1024-blocks
+    _ = cols.next(); // Used
+    const avail_str = cols.next() orelse return null;
+    const avail_kb = std.fmt.parseInt(u64, avail_str, 10) catch return null;
+    return @as(f64, @floatFromInt(avail_kb)) / (1024.0 * 1024.0);
+}
+
 pub fn run(allocator: std.mem.Allocator, io: std.Io) !u8 {
     any_fail = false;
     any_warn = false;
-    std.debug.print("\n== platform ==\n", .{});
+    var pf = try preflight(allocator, io);
+    defer pf.deinit(allocator);
 
-    if (builtin.os.tag != .macos) {
+    std.debug.print("\n== platform ==\n", .{});
+    if (!pf.macos_ok) {
         report(.fail, "dmlx requires macOS on Apple Silicon", .{});
         return 1;
     }
-    if (builtin.cpu.arch != .aarch64) {
+    if (!pf.arm64_ok) {
         report(.fail, "dmlx requires Apple Silicon (arm64); this is {s}", .{@tagName(builtin.cpu.arch)});
         return 1;
     }
     report(.pass, "architecture: arm64", .{});
 
-    if (try capture(allocator, io, &.{ "sw_vers", "-productVersion" })) |v| {
-        defer allocator.free(v);
+    if (pf.macos_version) |v| {
         report(.pass, "macOS {s}", .{v});
     }
-
-    var total_ram_gb: u64 = 0;
-    if (try capture(allocator, io, &.{ "sysctl", "-n", "machdep.cpu.brand_string" })) |chip| {
-        defer allocator.free(chip);
+    if (pf.chip) |chip| {
         report(.pass, "chip: {s}", .{chip});
     } else {
         report(.warn, "could not read chip name (sysctl)", .{});
     }
-    if (try capture(allocator, io, &.{ "sysctl", "-n", "hw.memsize" })) |mem| {
-        defer allocator.free(mem);
-        const bytes = std.fmt.parseInt(u64, mem, 10) catch 0;
-        total_ram_gb = bytes / (1 << 30);
-        if (total_ram_gb >= 48) {
-            report(.pass, "unified memory: {d} GB (all flagship models supported)", .{total_ram_gb});
-        } else if (total_ram_gb >= 32) {
-            report(.pass, "unified memory: {d} GB (Qwen3.8 ok; DeepSeek V4 needs 48 GB)", .{total_ram_gb});
-        } else if (total_ram_gb > 0) {
-            report(.warn, "unified memory: {d} GB — below the 32 GB recommended for flagship models", .{total_ram_gb});
-        }
+
+    const total_ram_gb = pf.total_ram_gb;
+    if (total_ram_gb >= 48) {
+        report(.pass, "unified memory: {d} GB (all flagship models supported)", .{total_ram_gb});
+    } else if (total_ram_gb >= 32) {
+        report(.pass, "unified memory: {d} GB (Qwen4 / Qwen3.8 ok; DeepSeek V4 needs 48 GB)", .{total_ram_gb});
+    } else if (total_ram_gb > 0) {
+        report(.warn, "unified memory: {d} GB — below the 32 GB recommended for flagship models", .{total_ram_gb});
     }
 
-    if (try freeMemoryGB(allocator, io)) |free_gb| {
+    if (pf.free_ram_gb) |free_gb| {
         if (free_gb < 8) {
             report(.warn, "free memory now: {d:.1} GB — loading a model may exhaust memory", .{free_gb});
         } else {
@@ -86,8 +149,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io) !u8 {
     }
 
     std.debug.print("\n== gpu ==\n", .{});
-    var metal_ok: bool = false;
-    if (mlx_metal_is_available(&metal_ok) == 0 and metal_ok) {
+    if (pf.metal_ok) {
         report(.pass, "Metal device available (mlx)", .{});
     } else {
         report(.fail, "Metal is not available — MLX GPU path cannot run", .{});

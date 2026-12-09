@@ -158,6 +158,37 @@ fn usage() u8 {
     return 1;
 }
 
+pub const AutoHarness = struct {
+    name: []const u8,
+    config_hint: []const u8,
+};
+
+/// Detect all supported auto-configurable agent CLIs installed on this machine
+/// so `dmlx setup` can present an interactive checkbox picker.
+pub fn detectAutoHarnesses(allocator: std.mem.Allocator, io: std.Io, out: *[5]AutoHarness) !usize {
+    const candidates = [_]struct { h: Harness, hint: []const u8 }{
+        .{ .h = .claude_code, .hint = "~/.claude/settings.json" },
+        .{ .h = .codex, .hint = "~/.codex/config.toml" },
+        .{ .h = .pi, .hint = "~/.pi/agent/models.json" },
+        .{ .h = .opencode, .hint = "~/.config/opencode/opencode.json" },
+        .{ .h = .dsh, .hint = "~/.dsh/profiles/*/cordis.patch.yml" },
+    };
+    var n: usize = 0;
+    for (candidates) |c| {
+        if (try which(allocator, io, c.h.cli())) {
+            out[n] = .{ .name = c.h.name(), .config_hint = c.hint };
+            n += 1;
+        }
+    }
+    return n;
+}
+
+/// Apply one named harness quietly with a single-line status confirmation.
+pub fn applyOneCompact(allocator: std.mem.Allocator, io: std.Io, harness_name: []const u8, port: u16, model_id: []const u8) !void {
+    const h = Harness.fromName(harness_name) orelse return;
+    try connectCompact(allocator, io, h, port, model_id, true);
+}
+
 pub fn isServerLive(allocator: std.mem.Allocator, io: std.Io, port: u16) bool {
     const url = std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/health", .{port}) catch return false;
     defer allocator.free(url);
@@ -171,6 +202,34 @@ pub fn isServerLive(allocator: std.mem.Allocator, io: std.Io, port: u16) bool {
         .exited => |code| code == 0,
         else => false,
     };
+}
+
+/// Query `GET http://127.0.0.1:<port>/v1/models` and return the first served
+/// model ID (e.g. `qwen3.8-27b-4bit`), or null if no OpenAI-compatible server
+/// is responding. Caller owns the returned slice.
+pub fn liveServerModel(allocator: std.mem.Allocator, io: std.Io, port: u16) ?[]u8 {
+    const url = std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/v1/models", .{port}) catch return null;
+    defer allocator.free(url);
+    const res = std.process.run(allocator, io, .{
+        .argv = &.{ "curl", "-fsS", "--max-time", "1", url },
+        .stdout_limit = .limited(64 * 1024),
+    }) catch return null;
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+    switch (res.term) {
+        .exited => |code| if (code != 0) return null,
+        else => return null,
+    }
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, res.stdout, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const data = parsed.value.object.get("data") orelse return null;
+    if (data != .array or data.array.items.len == 0) return null;
+    const first = data.array.items[0];
+    if (first != .object) return null;
+    const id = first.object.get("id") orelse return null;
+    if (id != .string or id.string.len == 0) return null;
+    return allocator.dupe(u8, id.string) catch null;
 }
 
 fn which(allocator: std.mem.Allocator, io: std.Io, exe: []const u8) !bool {

@@ -155,8 +155,10 @@ fn resolveAgentPrefixBoundary(
     return findAgentPrefixBoundary(ids, im_end_id, min_len, lim);
 }
 
-/// Locate a speculative drafter directory by env override, `$DMLX_MODEL_HOME`,
-/// default dmlx cache, or legacy `~/models` directory. Returns an owned path or null.
+/// Locate a speculative drafter directory by env override, then unified catalog
+/// search (`$DMLX_MODEL_HOME` / `~/.config/dmlx/config.json` `model_dir` /
+/// `~/.cache/dmlx/models` / `~/models` / `~/.cache/huggingface/hub`), with a
+/// final fallback on `legacy_name` under `~/models`. Returns an owned path or null.
 fn resolveDrafterDir(
     allocator: std.mem.Allocator,
     env_var: [:0]const u8,
@@ -166,6 +168,10 @@ fn resolveDrafterDir(
     if (std.c.getenv(env_var.ptr)) |d| {
         const s = std.mem.span(d);
         if (s.len > 0) return try allocator.dupe(u8, s);
+    }
+    const catalog = @import("catalog.zig");
+    if (catalog.find(slug)) |entry| {
+        if (try catalog.installedPathNoIo(allocator, entry)) |p| return p;
     }
     var candidates: [3]?[]u8 = .{ null, null, null };
     defer for (candidates) |c_opt| if (c_opt) |p| allocator.free(p);
@@ -3333,17 +3339,38 @@ pub const Qwen38VTableAdapter = struct {
             }
             return self.dflash2Enable(dir);
         }
-        // Auto-discover installed Qwen3.8 block-parallel drafters when no
-        // explicit env override is set: DSpine first (fastest under T=1.0
-        // agent sampling), then DFlash2, then sequential MTP.
+        // Honor saved `dmlx setup` drafter preference when no explicit env
+        // override is set, then fall back to priority order: DSpine -> DFlash2 -> MTP.
         if (std.c.getenv("DMLX_QWEN38_MTP_DIR") == null) {
-            if (try resolveDrafterDir(self.allocator, "DMLX_QWEN38_DSPINE_DIR", "qwen3.8-27b-dspine", "Qwen3.8-27B-DSpine-b16")) |dir_owned| {
-                defer self.allocator.free(dir_owned);
-                return self.dspineEnable(dir_owned, num_drafts);
+            const catalog = @import("catalog.zig");
+            const pref = catalog.loadDrafterPref(self.allocator, "qwen3.8");
+            defer if (pref) |p| self.allocator.free(p);
+            if (pref) |p| {
+                if (std.mem.eql(u8, p, "none")) {
+                    std.log.info("Qwen3.8 speculative drafter disabled by ~/.config/dmlx/config.json", .{});
+                    return false;
+                } else if (std.mem.eql(u8, p, "dflash2")) {
+                    if (try resolveDrafterDir(self.allocator, "DMLX_QWEN38_DFLASH2_DIR", "qwen3.8-27b-dflash2", "Qwen3.8-27B-DFlash2")) |dir_owned| {
+                        defer self.allocator.free(dir_owned);
+                        return self.dflash2Enable(dir_owned);
+                    }
+                } else if (std.mem.eql(u8, p, "dspine")) {
+                    if (try resolveDrafterDir(self.allocator, "DMLX_QWEN38_DSPINE_DIR", "qwen3.8-27b-dspine", "Qwen3.8-27B-DSpine-b16")) |dir_owned| {
+                        defer self.allocator.free(dir_owned);
+                        return self.dspineEnable(dir_owned, num_drafts);
+                    }
+                }
             }
-            if (try resolveDrafterDir(self.allocator, "DMLX_QWEN38_DFLASH2_DIR", "qwen3.8-27b-dflash2", "Qwen3.8-27B-DFlash2")) |dir_owned| {
-                defer self.allocator.free(dir_owned);
-                return self.dflash2Enable(dir_owned);
+            const want_mtp = if (pref) |p| std.mem.eql(u8, p, "mtp") else false;
+            if (!want_mtp) {
+                if (try resolveDrafterDir(self.allocator, "DMLX_QWEN38_DSPINE_DIR", "qwen3.8-27b-dspine", "Qwen3.8-27B-DSpine-b16")) |dir_owned| {
+                    defer self.allocator.free(dir_owned);
+                    return self.dspineEnable(dir_owned, num_drafts);
+                }
+                if (try resolveDrafterDir(self.allocator, "DMLX_QWEN38_DFLASH2_DIR", "qwen3.8-27b-dflash2", "Qwen3.8-27B-DFlash2")) |dir_owned| {
+                    defer self.allocator.free(dir_owned);
+                    return self.dflash2Enable(dir_owned);
+                }
             }
         }
         self.mtp_ops.num_drafts = num_drafts;

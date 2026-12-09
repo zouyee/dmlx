@@ -31,6 +31,7 @@ const catalog = @import("catalog.zig");
 const pull_mod = @import("pull.zig");
 const doctor_mod = @import("doctor.zig");
 const connect_mod = @import("connect.zig");
+const tui = @import("tui.zig");
 
 const ChatCommand = struct {
     model_path: []const u8,
@@ -670,34 +671,61 @@ fn runSetup(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8
     }
 
     const interactive = !non_interactive and std.c.isatty(0) != 0;
-    std.debug.print("\n== dmlx setup ==\n", .{});
+    std.debug.print("\n{s}{s}◆  dmlx setup{s}\n", .{ tui.cBold(), tui.cCyan(), tui.cReset() });
+
+    // Reuse `doctor.preflight` so setup fails fast on unsupported OS/arch/Metal
+    // and surfaces RAM limits before downloading tens of GBs.
+    var pf = try doctor_mod.preflight(allocator, io);
+    defer pf.deinit(allocator);
+    if (!pf.macos_ok or !pf.arm64_ok) {
+        std.debug.print("  {s}✗{s} dmlx requires macOS on Apple Silicon (arm64)\n", .{ tui.cRed(), tui.cReset() });
+        return 1;
+    }
+    if (!pf.metal_ok) {
+        std.debug.print("  {s}✗{s} Metal GPU is not available — cannot run local inference\n", .{ tui.cRed(), tui.cReset() });
+        return 1;
+    }
+    std.debug.print("  {s}✓{s} {s} · {d} GB RAM · Metal ready\n", .{
+        tui.cGreen(),
+        tui.cReset(),
+        pf.chip orelse "Apple Silicon",
+        pf.total_ram_gb,
+    });
+    if (pf.total_ram_gb > 0 and pf.total_ram_gb < 32) {
+        std.debug.print("  {s}!{s} {d} GB RAM is below 32 GB recommended (Qwen4 ~8 GB RSS is lightest)\n", .{
+            tui.cAmber(), tui.cReset(), pf.total_ram_gb,
+        });
+    }
     if (custom_dir) |d| {
         const expanded = try expandTilde(allocator, d);
         defer allocator.free(expanded);
         try catalog.saveModelHome(allocator, io, expanded);
-        std.debug.print("  model dir : {s} (saved)\n", .{expanded});
+        std.debug.print("  {s}✓{s} model dir: {s}\n", .{ tui.cGreen(), tui.cReset(), expanded });
     } else if (interactive) {
         const current_dir = try catalog.modelsDir(allocator);
         defer allocator.free(current_dir);
-        std.debug.print("  model dir [{s}] (Enter to keep, or path): ", .{current_dir});
+        std.debug.print("  {s}model dir{s} [{s}] (Enter to keep, or path): ", .{ tui.cBold(), tui.cReset(), current_dir });
         var line_buf: [1024]u8 = undefined;
         if (readStdinLine(&line_buf)) |entered| {
             if (entered.len > 0) {
                 const expanded = try expandTilde(allocator, entered);
                 defer allocator.free(expanded);
                 try catalog.saveModelHome(allocator, io, expanded);
-                std.debug.print("  model dir : {s} (saved)\n", .{expanded});
+                std.debug.print("  {s}✓{s} model dir: {s}\n", .{ tui.cGreen(), tui.cReset(), expanded });
+            } else {
+                std.debug.print("  {s}✓{s} model dir: {s}\n", .{ tui.cGreen(), tui.cReset(), current_dir });
             }
         }
     } else {
         const current_dir = try catalog.modelsDir(allocator);
         defer allocator.free(current_dir);
-        std.debug.print("  model dir : {s}\n", .{current_dir});
+        std.debug.print("  {s}✓{s} model dir: {s}\n", .{ tui.cGreen(), tui.cReset(), current_dir });
     }
 
     var chosen_owned: ?[]u8 = null;
     defer if (chosen_owned) |s| allocator.free(s);
     var chosen_model: []const u8 = "qwen4-35b-a3b-4bit";
+    var pending_drafter_pull: ?[]const u8 = null;
 
     if (model_arg) |arg| {
         const expanded = try expandTilde(allocator, arg);
@@ -705,103 +733,278 @@ fn runSetup(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8
         const cfg_path = try std.fs.path.join(allocator, &.{ expanded, "config.json" });
         defer allocator.free(cfg_path);
         if (std.Io.Dir.cwd().access(io, cfg_path, .{})) {
-            std.debug.print("  model     : {s} (local, skipping download)\n", .{expanded});
+            if (try catalog.detectLocalModelArch(allocator, io, expanded)) |arch| {
+                defer allocator.free(arch);
+                if (catalog.isSupportedArch(arch)) {
+                    std.debug.print("  {s}✓{s} model: {s} ({s})\n", .{ tui.cGreen(), tui.cReset(), expanded, arch });
+                } else {
+                    std.debug.print("  {s}!{s} {s} declares '{s}' which may not be supported by dmlx\n", .{
+                        tui.cAmber(), tui.cReset(), expanded, arch,
+                    });
+                }
+            } else {
+                std.debug.print("  {s}✓{s} model: {s}\n", .{ tui.cGreen(), tui.cReset(), expanded });
+            }
             chosen_owned = try allocator.dupe(u8, expanded);
             chosen_model = chosen_owned.?;
         } else |_| {
+            const mdir = try catalog.modelsDir(allocator);
+            defer allocator.free(mdir);
+            if (try doctor_mod.freeDiskGB(allocator, io, mdir)) |free_disk| {
+                if (catalog.find(arg)) |e| {
+                    if (free_disk < e.approx_size_gb + 2.0) {
+                        std.debug.print("  {s}!{s} low disk space ({d:.1} GB free, {s} needs ~{d:.1} GB)\n", .{
+                            tui.cAmber(), tui.cReset(), free_disk, e.alias, e.approx_size_gb,
+                        });
+                    }
+                }
+            }
             const pull_args = [_][]const u8{arg};
             try pull_mod.run(allocator, io, &pull_args);
             chosen_model = arg;
         }
     } else {
-        // List all installed flagship models so users with multiple local
-        // checkpoints see everything detected and can pick their default.
+        // Collect all installed flagship models in recommended priority order
+        // (with real drafter detection including HF hub cache for DSpine/DFlash2).
         var found_entries: [16]*const catalog.Entry = undefined;
+        var found_opts: [16]tui.Option = undefined;
         var found_count: usize = 0;
         for (&catalog.entries) |*e| {
             if (e.role != .chat_model) continue;
             if (try catalog.installedPath(allocator, io, e)) |p| {
                 defer allocator.free(p);
                 if (catalog.isCompleteInstall(io, p, e) and found_count < found_entries.len) {
+                    const badge: []const u8 = blk: {
+                        if (std.mem.startsWith(u8, e.alias, "qwen3.8-")) {
+                            var has_ds = false;
+                            var has_df = false;
+                            var has_mtp = false;
+                            if (catalog.find("qwen3.8-27b-dspine")) |ce| {
+                                if (try catalog.installedPath(allocator, io, ce)) |cp| {
+                                    allocator.free(cp);
+                                    has_ds = true;
+                                }
+                            }
+                            if (catalog.find("qwen3.8-27b-dflash2")) |ce| {
+                                if (try catalog.installedPath(allocator, io, ce)) |cp| {
+                                    allocator.free(cp);
+                                    has_df = true;
+                                }
+                            }
+                            if (catalog.find("qwen3.8-27b-mtp-4bit")) |ce| {
+                                if (try catalog.installedPath(allocator, io, ce)) |cp| {
+                                    allocator.free(cp);
+                                    has_mtp = true;
+                                }
+                            }
+                            if (has_ds and has_df and has_mtp) break :blk "[DSpine/DF2/MTP]";
+                            if (has_ds and has_df) break :blk "[DSpine/DF2]";
+                            if (has_ds and has_mtp) break :blk "[DSpine/MTP]";
+                            if (has_df and has_mtp) break :blk "[DF2/MTP]";
+                            if (has_ds) break :blk "[DSpine]";
+                            if (has_df) break :blk "[DFlash2]";
+                            if (has_mtp) break :blk "[MTP]";
+                            break :blk "[plain]";
+                        }
+                        if (e.companion) |comp| {
+                            if (catalog.find(comp)) |ce| {
+                                if (try catalog.installedPath(allocator, io, ce)) |cp| {
+                                    allocator.free(cp);
+                                    if (std.mem.indexOf(u8, comp, "dflash2") != null) break :blk "[DFlash2]";
+                                    break :blk "[MTP]";
+                                }
+                            }
+                        }
+                        break :blk "[plain]";
+                    };
+                    const detail: []const u8 = if (std.mem.eql(u8, e.alias, "qwen4-35b-a3b-4bit"))
+                        "~8GB · hybrid MoE + vision"
+                    else if (std.mem.eql(u8, e.alias, "qwen3.8-27b-super-adapter-4bit"))
+                        "~16GB · 27B agent-tuned"
+                    else if (std.mem.eql(u8, e.alias, "qwen3.8-27b-4bit"))
+                        "~16GB · 27B dense + vision"
+                    else
+                        "~18GB · looped MoE";
+
                     found_entries[found_count] = e;
+                    found_opts[found_count] = .{
+                        .label = e.alias,
+                        .badge = badge,
+                        .detail = detail,
+                    };
                     found_count += 1;
                 }
             }
         }
         if (found_count > 0) {
-            std.debug.print("  installed models ({d}):\n", .{found_count});
-            for (found_entries[0..found_count], 0..) |e, idx| {
-                const drafter_note: []const u8 = if (e.companion) |comp| blk: {
-                    if (catalog.find(comp)) |ce| {
-                        if (try catalog.installedPath(allocator, io, ce)) |cp| {
-                            allocator.free(cp);
-                            break :blk comp;
-                        }
-                    }
-                    // Qwen3.8 also auto-discovers DFlash2 / MTP drafters.
-                    if (std.mem.startsWith(u8, e.alias, "qwen3.8-")) {
-                        if (catalog.find("qwen3.8-27b-dflash2")) |df2| {
-                            if (try catalog.installedPath(allocator, io, df2)) |cp| {
-                                allocator.free(cp);
-                                break :blk "qwen3.8-27b-dflash2";
-                            }
-                        }
-                        if (catalog.find("qwen3.8-27b-mtp-4bit")) |mtp| {
-                            if (try catalog.installedPath(allocator, io, mtp)) |cp| {
-                                allocator.free(cp);
-                                break :blk "qwen3.8-27b-mtp-4bit";
-                            }
-                        }
-                    }
-                    break :blk "none";
-                } else "none";
-                std.debug.print("    {d}. {s:<32} (drafter: {s}){s}\n", .{
-                    idx + 1,
-                    e.alias,
-                    drafter_note,
-                    if (idx == 0) "  [default]" else "",
-                });
-            }
-            var pick_idx: usize = 0;
-            if (interactive and found_count > 1) {
-                std.debug.print("  select default model [1-{d}, Enter=1]: ", .{found_count});
-                var pick_buf: [64]u8 = undefined;
-                if (readStdinLine(&pick_buf)) |entered| {
-                    if (entered.len > 0) {
-                        const n = std.fmt.parseInt(usize, entered, 10) catch 1;
-                        if (n >= 1 and n <= found_count) pick_idx = n - 1;
+            var default_model_idx: usize = 0;
+            if (catalog.readConfigString(allocator, "default_model", null)) |saved_m| {
+                defer allocator.free(saved_m);
+                for (found_entries[0..found_count], 0..) |fe, idx| {
+                    if (std.ascii.eqlIgnoreCase(fe.alias, saved_m)) {
+                        default_model_idx = idx;
+                        break;
                     }
                 }
             }
+            const pick_idx = if (interactive and found_count > 1)
+                tui.selectOne("Select default model", "model", found_opts[0..found_count], default_model_idx) orelse return 0
+            else blk: {
+                std.debug.print("  {s}✓{s} model: {s} {s}{s}{s}\n", .{
+                    tui.cGreen(), tui.cReset(), found_entries[0].alias, tui.cGreen(), found_opts[0].badge, tui.cReset(),
+                });
+                break :blk @as(usize, 0);
+            };
             chosen_model = found_entries[pick_idx].alias;
+            try catalog.saveDefaultModel(allocator, io, chosen_model);
+
+            // Show speculative drafter selection only for models where dmlx
+            // supports multiple drafters including DSpine or DFlash2 (currently
+            // Qwen3.8). List all supported drafters regardless of whether they
+            // are already on disk, and queue a download at the end if the user
+            // picks one that isn't installed yet.
+            if (interactive and std.mem.startsWith(u8, chosen_model, "qwen3.8-")) {
+                const d_specs = [_]struct {
+                    alias: []const u8,
+                    key: []const u8,
+                    label: []const u8,
+                    dl_badge: []const u8,
+                    detail: []const u8,
+                }{
+                    .{ .alias = "qwen3.8-27b-dspine", .key = "dspine", .label = "DSpine", .dl_badge = "[download ~1.4GB]", .detail = "recommended · block drafter, best at T>0" },
+                    .{ .alias = "qwen3.8-27b-dflash2", .key = "dflash2", .label = "DFlash2", .dl_badge = "[download ~1.4GB]", .detail = "block drafter · parallel draft" },
+                    .{ .alias = "qwen3.8-27b-mtp-4bit", .key = "mtp", .label = "MTP", .dl_badge = "[download ~1.0GB]", .detail = "sequential drafter · lowest memory" },
+                };
+                var d_opts: [d_specs.len]tui.Option = undefined;
+                var d_installed: [d_specs.len]bool = .{ false, false, false };
+                for (d_specs, 0..) |sp, idx| {
+                    if (catalog.find(sp.alias)) |ce| {
+                        if (try catalog.installedPath(allocator, io, ce)) |cp| {
+                            allocator.free(cp);
+                            d_installed[idx] = true;
+                        }
+                    }
+                    d_opts[idx] = .{
+                        .label = sp.label,
+                        .badge = if (d_installed[idx]) "[installed]" else sp.dl_badge,
+                        .detail = sp.detail,
+                    };
+                }
+                var default_d_idx: usize = 0;
+                if (catalog.loadDrafterPref(allocator, "qwen3.8")) |saved_d| {
+                    defer allocator.free(saved_d);
+                    for (d_specs, 0..) |sp, idx| {
+                        if (std.ascii.eqlIgnoreCase(sp.key, saved_d)) {
+                            default_d_idx = idx;
+                            break;
+                        }
+                    }
+                }
+                if (tui.selectOne("Select Qwen3.8 speculative drafter", "drafter", &d_opts, default_d_idx)) |di| {
+                    try catalog.saveDrafterPref(allocator, io, "qwen3.8", d_specs[di].key);
+                    if (!d_installed[di]) pending_drafter_pull = d_specs[di].alias;
+                }
+            } else if (found_entries[pick_idx].companion) |comp| {
+                // Single-drafter DFlash2 models (Qwen4, Inkling): queue download
+                // at the end if the companion DFlash2 drafter isn't installed yet.
+                if (std.mem.indexOf(u8, comp, "dflash2") != null) {
+                    if (catalog.find(comp)) |ce| {
+                        if (try catalog.installedPath(allocator, io, ce)) |cp| {
+                            allocator.free(cp);
+                        } else {
+                            pending_drafter_pull = comp;
+                        }
+                    }
+                }
+            }
         } else {
-            std.debug.print("  no flagship model found locally; downloading qwen4-35b-a3b-4bit + DFlash2...\n", .{});
+            const mdir = try catalog.modelsDir(allocator);
+            defer allocator.free(mdir);
+            if (try doctor_mod.freeDiskGB(allocator, io, mdir)) |free_disk| {
+                if (free_disk < 32.0) {
+                    std.debug.print("  {s}!{s} low disk space ({d:.1} GB free, qwen4-35b-a3b-4bit needs ~31.2 GB)\n", .{
+                        tui.cAmber(), tui.cReset(), free_disk,
+                    });
+                }
+            }
+            std.debug.print("  downloading qwen4-35b-a3b-4bit + DFlash2...\n", .{});
             const pull_args = [_][]const u8{"qwen4-35b-a3b-4bit"};
             try pull_mod.run(allocator, io, &pull_args);
             chosen_model = "qwen4-35b-a3b-4bit";
         }
     }
 
-    var do_connect = true;
-    if (interactive) {
-        std.debug.print("  wire detected coding agents (claude-code/codex/pi/opencode/dsh)? [Y/n]: ", .{});
-        var yn_buf: [32]u8 = undefined;
-        if (readStdinLine(&yn_buf)) |entered| {
-            if (entered.len > 0 and (entered[0] == 'n' or entered[0] == 'N')) {
-                do_connect = false;
+    if (catalog.configPath(allocator)) |cfg_p| {
+        defer allocator.free(cfg_p);
+        std.debug.print("  {s}✓{s} config: {s}{s}{s}\n", .{ tui.cGreen(), tui.cReset(), tui.cDim(), cfg_p, tui.cReset() });
+    } else |_| {}
+
+    var detected: [5]connect_mod.AutoHarness = undefined;
+    const det_count = try connect_mod.detectAutoHarnesses(allocator, io, &detected);
+    if (det_count > 0) {
+        var agent_opts: [5]tui.Option = undefined;
+        var checked = [_]bool{ false, false, false, false, false };
+        for (detected[0..det_count], 0..) |h, idx| {
+            agent_opts[idx] = .{ .label = h.name, .detail = h.config_hint };
+            // Only pre-check `pi` by default so other coding agents aren't
+            // modified unless the user explicitly toggles them on.
+            if (std.mem.eql(u8, h.name, "pi")) checked[idx] = true;
+        }
+        const proceed = if (interactive) blk: {
+            std.debug.print("\n", .{});
+            break :blk tui.selectMany("Select coding agents to configure", agent_opts[0..det_count], checked[0..det_count]);
+        } else true;
+
+        if (proceed) {
+            var wired: usize = 0;
+            for (detected[0..det_count], 0..) |h, idx| {
+                if (!checked[idx]) continue;
+                try connect_mod.applyOneCompact(allocator, io, h.name, 8080, chosen_model);
+                wired += 1;
             }
+            if (wired == 0) {
+                std.debug.print("  {s}–{s} skipped agent wiring\n", .{ tui.cDim(), tui.cReset() });
+            }
+        } else {
+            std.debug.print("  {s}–{s} skipped agent wiring\n", .{ tui.cDim(), tui.cReset() });
         }
     }
-    if (do_connect) {
-        const connect_args = [_][]const u8{ "--all", "--apply", "--model", chosen_model };
-        _ = try connect_mod.run(allocator, io, &connect_args);
-    } else {
-        std.debug.print("  skipped agent wiring (run 'dmlx connect --all --apply' anytime).\n", .{});
-        if (!connect_mod.isServerLive(allocator, io, 8080)) {
-            std.debug.print("  start server: dmlx serve {s} -d\n", .{chosen_model});
-        }
+
+    if (pending_drafter_pull) |drafter_alias| {
+        std.debug.print("\n  downloading speculative drafter: {s}...\n", .{drafter_alias});
+        const pull_args = [_][]const u8{drafter_alias};
+        try pull_mod.run(allocator, io, &pull_args);
     }
+
     std.debug.print("\n", .{});
+    if (connect_mod.liveServerModel(allocator, io, 8080)) |running_model| {
+        defer allocator.free(running_model);
+        const same_model = blk: {
+            if (std.ascii.eqlIgnoreCase(running_model, chosen_model)) break :blk true;
+            if (catalog.find(chosen_model)) |ce| {
+                if (std.ascii.eqlIgnoreCase(running_model, ce.dir_name)) break :blk true;
+                if (std.ascii.endsWithIgnoreCase(running_model, ce.dir_name)) break :blk true;
+            }
+            break :blk false;
+        };
+        if (same_model) {
+            std.debug.print("  {s}✓{s} server running {s} on http://127.0.0.1:8080  {s}(try: dmlx ask \"hello\"){s}\n\n", .{
+                tui.cGreen(), tui.cReset(), running_model, tui.cDim(), tui.cReset(),
+            });
+        } else {
+            std.debug.print("  {s}!{s} server on :8080 is running {s} (selected: {s})\n", .{
+                tui.cAmber(), tui.cReset(), running_model, chosen_model,
+            });
+            std.debug.print("  {s}Next:{s} dmlx stop && dmlx serve -d\n\n", .{ tui.cBold(), tui.cReset() });
+        }
+    } else if (connect_mod.isServerLive(allocator, io, 8080)) {
+        std.debug.print("  {s}!{s} port 8080 is already in use by another process\n", .{ tui.cAmber(), tui.cReset() });
+        std.debug.print("  {s}Next:{s} dmlx serve -d --port 8081\n\n", .{ tui.cBold(), tui.cReset() });
+    } else {
+        std.debug.print("  {s}Next:{s} dmlx serve -d   {s}(logs: dmlx logs · stop: dmlx stop){s}\n\n", .{
+            tui.cBold(), tui.cReset(), tui.cDim(), tui.cReset(),
+        });
+    }
     return 0;
 }
 
