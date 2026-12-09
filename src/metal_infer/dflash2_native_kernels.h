@@ -252,6 +252,63 @@ kernel void df2_qmm_k2048(
     df2_mma_bn32_impl<2048, 8, bfloat16_t>(x, w_q, scales, biases, y, part, dims[0], dims[1], dims[2], dims[3], sgid, lane, tgx);
 }
 
+// Zero-barrier, zero-TG-mem N-split K=2048 Q4 QMM for large-N DFlash2 lm_head (4 sg x 16 cols/sg = 64 cols/TG).
+kernel void df2_qmm_k2048_nsplit(
+    const device bfloat16_t* x      [[buffer(0)]],
+    const device uint* w_q          [[buffer(1)]],
+    const device bfloat16_t* scales [[buffer(2)]],
+    const device bfloat16_t* biases [[buffer(3)]],
+    device bfloat16_t* y            [[buffer(4)]],
+    constant int* dims              [[buffer(5)]], // [M, out_stride, n_off, out_off]
+    uint sgid                       [[simdgroup_index_in_threadgroup]],
+    uint lane                       [[thread_index_in_simdgroup]],
+    uint tgx                        [[threadgroup_position_in_grid]]
+) {
+    constexpr int K = 2048, BK = 128, GS = 64;
+    constexpr long ROW_BYTES = long(K) / 2;
+    constexpr int GROUPS = K / GS;
+    const int M = dims[0], out_stride = dims[1], n_off = dims[2], out_off = dims[3];
+    const uint qid = lane >> 2;
+    const uint fm = (qid & 4) | ((lane >> 1) & 3);
+    const uint fn_ = ((qid & 2) << 1) | ((lane & 1) << 1);
+    const long w_col = long(n_off) + long(tgx) * 64 + long(sgid) * 16;
+    const long y_col = long(out_off) + long(tgx) * 64 + long(sgid) * 16;
+    const bool r0 = int(fn_) < M;
+    const bool r1 = int(fn_) + 1 < M;
+    const device uchar* wl = (const device uchar*)w_q + (w_col + long(fm)) * ROW_BYTES + 8 * fn_;
+    const device bfloat16_t* x0 = x + min(int(fn_), M - 1) * K + 16 * fm;
+    const device bfloat16_t* x1 = x + min(int(fn_) + 1, M - 1) * K + 16 * fm;
+
+    simdgroup_matrix<float, 8, 8> acc0 = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc1 = simdgroup_matrix<float, 8, 8>(0.0f);
+    const int g_off = int(fn_) >> 2;
+    const long sb_base = (w_col + long(fm)) * GROUPS + g_off;
+
+    for (int k = 0; k < K; k += BK) {
+        const vec<bfloat16_t, 8> xa0 = *((const device vec<bfloat16_t, 8>*)(x0 + k));
+        const vec<bfloat16_t, 8> xb0 = *((const device vec<bfloat16_t, 8>*)(x0 + k + 8));
+        const vec<bfloat16_t, 8> xa1 = *((const device vec<bfloat16_t, 8>*)(x1 + k));
+        const vec<bfloat16_t, 8> xb1 = *((const device vec<bfloat16_t, 8>*)(x1 + k + 8));
+        const int kg = k / GS;
+        const uint4 wq0 = *((const device uint4*)(wl + 0 * ROW_BYTES + k / 2));
+        const uint4 wq1 = *((const device uint4*)(wl + 8 * ROW_BYTES + k / 2));
+        const float sc0 = float(scales[sb_base + 0 * GROUPS + kg]);
+        const float bs0 = float(biases[sb_base + 0 * GROUPS + kg]);
+        const float sc1 = float(scales[sb_base + 8 * GROUPS + kg]);
+        const float bs1 = float(biases[sb_base + 8 * GROUPS + kg]);
+        DF2_MMA_STEP(acc0, wq0, sc0, bs0, xa0, xa1, xb0, xb1);
+        DF2_MMA_STEP(acc1, wq1, sc1, bs1, xa0, xa1, xb0, xb1);
+    }
+    if (r0) {
+        y[long(fn_) * long(out_stride) + y_col + 0 + long(fm)] = bfloat16_t(acc0.thread_elements()[0]);
+        y[long(fn_) * long(out_stride) + y_col + 8 + long(fm)] = bfloat16_t(acc1.thread_elements()[0]);
+    }
+    if (r1) {
+        y[(long(fn_) + 1) * long(out_stride) + y_col + 0 + long(fm)] = bfloat16_t(acc0.thread_elements()[1]);
+        y[(long(fn_) + 1) * long(out_stride) + y_col + 8 + long(fm)] = bfloat16_t(acc1.thread_elements()[1]);
+    }
+}
+
 kernel void df2_qmm_k2048_f32(
     const device bfloat16_t* x      [[buffer(0)]],
     const device uint* w_q          [[buffer(1)]],
@@ -453,6 +510,76 @@ kernel void df2_qmm_k2048_m16(
 ) {
     threadgroup float2 part[7 * 4 * 32];
     df2_mma_bn16_m16_impl<2048, 8, bfloat16_t>(x, w_q, scales, biases, y, part, dims[0], dims[1], dims[2], dims[3], sgid, lane, tgx);
+}
+
+// Fused Q+K+V Q4 MMA projection for K=2048, M<=8 (BN=32, WK=8)
+kernel void df2_qkv_qmm_k2048(
+    const device bfloat16_t* x       [[buffer(0)]],
+    const device uint* wq            [[buffer(1)]],
+    const device bfloat16_t* sq      [[buffer(2)]],
+    const device bfloat16_t* bq      [[buffer(3)]],
+    const device uint* wk            [[buffer(4)]],
+    const device bfloat16_t* sk      [[buffer(5)]],
+    const device bfloat16_t* bk      [[buffer(6)]],
+    const device uint* wv            [[buffer(7)]],
+    const device bfloat16_t* sv      [[buffer(8)]],
+    const device bfloat16_t* bv      [[buffer(9)]],
+    device bfloat16_t* yq            [[buffer(10)]],
+    device bfloat16_t* yk            [[buffer(11)]],
+    device bfloat16_t* yv            [[buffer(12)]],
+    constant int* dims               [[buffer(13)]], // [M, q_dim, kv_dim]
+    uint sgid                        [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint tgx                         [[threadgroup_position_in_grid]]
+) {
+    threadgroup float2 part[7 * 4 * 32];
+    const int M = dims[0];
+    const int q_dim = dims[1];
+    const int kv_dim = dims[2];
+    const uint q_tgs = uint(q_dim >> 5);
+    const uint kv_tgs = uint(kv_dim >> 5);
+    if (tgx < q_tgs) {
+        df2_mma_bn32_impl<2048, 8, bfloat16_t>(x, wq, sq, bq, yq, part, M, q_dim, 0, 0, sgid, lane, tgx);
+    } else if (tgx < q_tgs + kv_tgs) {
+        df2_mma_bn32_impl<2048, 8, bfloat16_t>(x, wk, sk, bk, yk, part, M, kv_dim, 0, 0, sgid, lane, tgx - q_tgs);
+    } else {
+        df2_mma_bn32_impl<2048, 8, bfloat16_t>(x, wv, sv, bv, yv, part, M, kv_dim, 0, 0, sgid, lane, tgx - q_tgs - kv_tgs);
+    }
+}
+
+// Fused Q+K+V Q4 MMA projection for K=2048, M<=16 pair (BN=16, WK=8)
+kernel void df2_qkv_qmm_k2048_m16(
+    const device bfloat16_t* x       [[buffer(0)]],
+    const device uint* wq            [[buffer(1)]],
+    const device bfloat16_t* sq      [[buffer(2)]],
+    const device bfloat16_t* bq      [[buffer(3)]],
+    const device uint* wk            [[buffer(4)]],
+    const device bfloat16_t* sk      [[buffer(5)]],
+    const device bfloat16_t* bk      [[buffer(6)]],
+    const device uint* wv            [[buffer(7)]],
+    const device bfloat16_t* sv      [[buffer(8)]],
+    const device bfloat16_t* bv      [[buffer(9)]],
+    device bfloat16_t* yq            [[buffer(10)]],
+    device bfloat16_t* yk            [[buffer(11)]],
+    device bfloat16_t* yv            [[buffer(12)]],
+    constant int* dims               [[buffer(13)]], // [M, q_dim, kv_dim]
+    uint sgid                        [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint tgx                         [[threadgroup_position_in_grid]]
+) {
+    threadgroup float2 part[7 * 4 * 32];
+    const int M = dims[0];
+    const int q_dim = dims[1];
+    const int kv_dim = dims[2];
+    const uint q_tgs = uint(q_dim >> 4);
+    const uint kv_tgs = uint(kv_dim >> 4);
+    if (tgx < q_tgs) {
+        df2_mma_bn16_m16_impl<2048, 8, bfloat16_t>(x, wq, sq, bq, yq, part, M, q_dim, 0, 0, sgid, lane, tgx);
+    } else if (tgx < q_tgs + kv_tgs) {
+        df2_mma_bn16_m16_impl<2048, 8, bfloat16_t>(x, wk, sk, bk, yk, part, M, kv_dim, 0, 0, sgid, lane, tgx - q_tgs);
+    } else {
+        df2_mma_bn16_m16_impl<2048, 8, bfloat16_t>(x, wv, sv, bv, yv, part, M, kv_dim, 0, 0, sgid, lane, tgx - q_tgs - kv_tgs);
+    }
 }
 
 kernel void df2_qmm_k6144_m16(
@@ -1091,15 +1218,16 @@ kernel void df2_swiglu_k2304(
 // 3. Two-Tap Grouped Dynamic Causal Conv (prepare + finish_add)
 // ============================================================
 kernel void df2_conv_prepare(
-    const device bfloat16_t* x    [[buffer(0)]], // [L, H]
-    const device bfloat16_t* dyn  [[buffer(1)]], // [L, 2*KS*G]
+    const device bfloat16_t* x    [[buffer(0)]], // [S*L, H]
+    const device bfloat16_t* dyn  [[buffer(1)]], // [S*L, 2*KS*G]
     const device bfloat16_t* base [[buffer(2)]], // [2, KS, H]
-    device bfloat16_t* out        [[buffer(3)]], // [L, H]
+    device bfloat16_t* out        [[buffer(3)]], // [S*L, H]
     constant uint* params         [[buffer(4)]], // [L, H, KS, GS, G]
-    uint2 gid                     [[thread_position_in_grid]]
+    uint3 gid                     [[thread_position_in_grid]]
 ) {
     const uint h = gid.x;
     const uint t = gid.y;
+    const uint slot = gid.z;
     const uint L = params[0];
     const uint H = params[1];
     const uint KS = params[2];
@@ -1107,30 +1235,32 @@ kernel void df2_conv_prepare(
     const uint G = params[4];
     if (h >= H || t >= L) return;
     const uint g = h / GS;
-    const uint dyn_base = t * (2u * KS * G); // SET_IDX = 0
+    const uint row_off = slot * L;
+    const uint dyn_base = (row_off + t) * (2u * KS * G); // SET_IDX = 0
     float acc = 0.0f;
     for (uint o = 0; o < KS; ++o) {
         if (t >= o) {
             bfloat16_t bv = base[o * H + h];
             bfloat16_t dv = dyn[dyn_base + o * G + g];
-            bfloat16_t xv = x[(t - o) * H + h];
+            bfloat16_t xv = x[(row_off + t - o) * H + h];
             bfloat16_t kv = bfloat16_t(float(bv) + float(dv));
             acc += float(bfloat16_t(float(kv) * float(xv)));
         }
     }
-    out[t * H + h] = bfloat16_t(acc);
+    out[(row_off + t) * H + h] = bfloat16_t(acc);
 }
 
 kernel void df2_conv_finish_add(
-    const device bfloat16_t* x    [[buffer(0)]], // [L, H]
-    const device bfloat16_t* dyn  [[buffer(1)]], // [L, 2*KS*G]
+    const device bfloat16_t* x    [[buffer(0)]], // [S*L, H]
+    const device bfloat16_t* dyn  [[buffer(1)]], // [S*L, 2*KS*G]
     const device bfloat16_t* base [[buffer(2)]], // [2, KS, H]
-    device bfloat16_t* res        [[buffer(3)]], // [L, H] in-place residual add
+    device bfloat16_t* res        [[buffer(3)]], // [S*L, H] in-place residual add
     constant uint* params         [[buffer(4)]], // [L, H, KS, GS, G]
-    uint2 gid                     [[thread_position_in_grid]]
+    uint3 gid                     [[thread_position_in_grid]]
 ) {
     const uint h = gid.x;
     const uint t = gid.y;
+    const uint slot = gid.z;
     const uint L = params[0];
     const uint H = params[1];
     const uint KS = params[2];
@@ -1138,19 +1268,20 @@ kernel void df2_conv_finish_add(
     const uint G = params[4];
     if (h >= H || t >= L) return;
     const uint g = h / GS;
-    const uint dyn_base = t * (2u * KS * G) + KS * G; // SET_IDX = 1
+    const uint row_off = slot * L;
+    const uint dyn_base = (row_off + t) * (2u * KS * G) + KS * G; // SET_IDX = 1
     const uint base_off = KS * H + h;
     float acc = 0.0f;
     for (uint o = 0; o < KS; ++o) {
         if (t >= o) {
             bfloat16_t bv = base[base_off + o * H];
             bfloat16_t dv = dyn[dyn_base + o * G + g];
-            bfloat16_t xv = x[(t - o) * H + h];
+            bfloat16_t xv = x[(row_off + t - o) * H + h];
             bfloat16_t kv = bfloat16_t(float(bv) + float(dv));
             acc += float(bfloat16_t(float(kv) * float(xv)));
         }
     }
-    const uint idx = t * H + h;
+    const uint idx = (row_off + t) * H + h;
     res[idx] = bfloat16_t(float(res[idx]) + float(bfloat16_t(acc)));
 }
 
@@ -1228,6 +1359,58 @@ kernel void df2_qk_norm_rope(
     const float theta = as_type<float>(params[3]);
 
     const uint idx = (t * n_heads + h) * 128u + d;
+    const float v = float(buf[idx]);
+    float ss = simd_sum(v * v);
+    threadgroup float red[4];
+    const uint lane = d & 31u;
+    const uint sg = d >> 5u;
+    if (lane == 0) red[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float total_ss = red[0] + red[1] + red[2] + red[3];
+    const float inv = rsqrt(total_ss / 128.0f + eps);
+
+    threadgroup float s_norm[128];
+    s_norm[d] = (v * inv) * norm_w[d];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint half_d = d & 63u;
+    const float inv_freq = precise::pow(theta, -float(2u * half_d) / 128.0f);
+    const float ang = float(q_off + t) * inv_freq;
+    const float cs = precise::cos(ang);
+    const float sn = precise::sin(ang);
+    const float x0 = s_norm[half_d];
+    const float x1 = s_norm[half_d + 64u];
+    const float rot = (d < 64u) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
+    buf[idx] = bfloat16_t(rot);
+}
+
+// Fused Q + K per-head RMSNorm + NeoX RoPE across 1 or 2 slots in one dispatch.
+// Grid: (nh + nkv, L, n_slots), TG: (128, 1, 1)
+kernel void df2_qk_norm_rope_fused(
+    device bfloat16_t* q_buf      [[buffer(0)]],
+    device bfloat16_t* k_buf      [[buffer(1)]],
+    const device float* q_norm_w  [[buffer(2)]],
+    const device float* k_norm_w  [[buffer(3)]],
+    constant uint* params         [[buffer(4)]], // [nh, nkv, L, q_off_a, q_off_b, eps_bits, theta_bits]
+    uint d                        [[thread_index_in_threadgroup]],
+    uint3 tgid                    [[threadgroup_position_in_grid]]
+) {
+    const uint nh = params[0];
+    const uint nkv = params[1];
+    const uint L = params[2];
+    const uint q_off = (tgid.z == 0u) ? params[3] : params[4];
+    const float eps = as_type<float>(params[5]);
+    const float theta = as_type<float>(params[6]);
+
+    const bool is_q = (tgid.x < nh);
+    const uint h = is_q ? tgid.x : (tgid.x - nh);
+    const uint n_heads = is_q ? nh : nkv;
+    const uint t = tgid.y;
+    const uint row = tgid.z * L + t;
+    device bfloat16_t* buf = is_q ? q_buf : k_buf;
+    const device float* norm_w = is_q ? q_norm_w : k_norm_w;
+
+    const uint idx = (row * n_heads + h) * 128u + d;
     const float v = float(buf[idx]);
     float ss = simd_sum(v * v);
     threadgroup float red[4];

@@ -4663,7 +4663,7 @@ pub const EngineLoop = struct {
             const parsed = std.fmt.parseInt(usize, std.mem.span(s), 10) catch 3;
             break :blk @max(1, @min(parsed, 7));
         };
-        const pair_children: usize = @min(pair_nodes, single_children);
+        const pair_children: usize = @min(@as(usize, 2), @min(pair_nodes, single_children));
 
         var path_a = std.ArrayList(usize).empty;
         defer path_a.deinit(allocator);

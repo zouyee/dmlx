@@ -1728,9 +1728,10 @@ pub fn selectTreeBestFirstHost(
 ) !DraftTree {
     const sampled = temperature > 0.0;
     const inv_temp: f32 = if (sampled) 1.0 / @max(temperature, 1e-6) else 1.0;
-    const tau: f32 = if (sampled) 1.8 else 1.5;
+    const wide_budget = max_nodes >= 5;
+    const tau: f32 = if (sampled) (if (wide_budget) @as(f32, 1.6) else @as(f32, 1.8)) else 1.5;
     const edge_w: f32 = tree_edge_weight;
-    const noise_w: f32 = 0.55;
+    const noise_w: f32 = if (wide_budget) 0.85 else 0.55;
 
     // Precompute keyed Gumbel noise for every candidate [P * K] when sampled.
     var noise_buf: ?[]f32 = null;
@@ -1869,7 +1870,7 @@ pub fn selectTreeBestFirstHost(
         raw_parents[n] = it.parent;
         raw_depth[n] = it.depth;
         raw_val[n] = it.value;
-        if (it.depth < P) {
+        if (n + 1 < max_nodes and it.depth < P) {
             try PushHelper.push(
                 allocator,
                 &queue,
@@ -1951,6 +1952,322 @@ pub fn selectTreeBestFirstHost(
         positions[out_i] = @intCast(anchor_pos + @as(i64, raw_depth[old]));
         out_i += 1;
         try pushChildrenDfs(allocator, &stack, raw_parents[0..n], raw_val[0..n], @intCast(old));
+    }
+    return .{ .tokens = tokens, .parents = parents, .positions = positions, .depth = depths, .allocator = allocator };
+}
+
+inline fn bf16BitsToF32(bits: u16) f32 {
+    return @bitCast(@as(u32, bits) << 16);
+}
+
+inline fn bf16Vec8ToF32(v: @Vector(8, u16)) @Vector(8, f32) {
+    const u32v: @Vector(8, u32) = @as(@Vector(8, u32), v) << @splat(16);
+    return @bitCast(u32v);
+}
+
+/// Zero-alloc lazy-codebook version of `selectTreeBestFirstHost` for the native
+/// Metal DFlash2 path. Reads `predecessor_codebook` only for the `<= max_nodes`
+/// expanded parents (instead of eagerly gathering all `P * K` candidates into a
+/// 917KB f32 scratch buffer) and computes the bilinear edge score with an 8-wide
+/// SIMD dot product directly over the bf16 `successor_codebook`.
+pub fn selectTreeBestFirstHostDirect(
+    allocator: std.mem.Allocator,
+    df2_cfg: *const DFlash2Config,
+    P: usize,
+    K: usize,
+    R: usize,
+    vocab_size: usize,
+    cand_h: []const i32,
+    unary_h: []const f32,
+    hp_h: []const f32,
+    scb_bf16: [*]const u16,
+    pcb_bf16: [*]const u16,
+    anchor_tok: u32,
+    anchor_pos: i64,
+    max_nodes: usize,
+    children: usize,
+    temperature: f32,
+    seed: u64,
+) !DraftTree {
+    if (R > 256 or K > 64 or max_nodes > 32 or anchor_tok >= vocab_size) {
+        return error.InvalidInput;
+    }
+    const sampled = temperature > 0.0;
+    const inv_temp: f32 = if (sampled) 1.0 / @max(temperature, 1e-6) else 1.0;
+    const wide_budget = max_nodes >= 5;
+    const tau: f32 = if (sampled) (if (wide_budget) @as(f32, 1.6) else @as(f32, 1.8)) else 1.5;
+    const edge_w: f32 = tree_edge_weight;
+    const noise_w: f32 = if (wide_budget) 0.85 else 0.55;
+
+    const Item = struct {
+        value: f32,
+        parent: i32,
+        depth: u8, // 1..P
+        tok: u32,
+    };
+    var queue_buf: [256]Item = undefined;
+    var queue_len: usize = 0;
+
+    var noise_rows: [16][64]f32 = undefined;
+    var noise_ready = [_]bool{false} ** 16;
+
+    const PushHelper = struct {
+        fn push(
+            q_buf: *[256]Item,
+            q_len: *usize,
+            n_rows: *[16][64]f32,
+            n_ready: *[16]bool,
+            cfg: *const DFlash2Config,
+            cand_s: []const i32,
+            unary_s: []const f32,
+            hp_s: []const f32,
+            scb_ptr: [*]const u16,
+            pcb_ptr: [*]const u16,
+            v_size: usize,
+            a_pos: i64,
+            s_seed: u64,
+            is_sampled: bool,
+            parent: i32,
+            parent_tok: u32,
+            d: usize,
+            k_n: usize,
+            r_n: usize,
+            max_ch: usize,
+            base_val: f32,
+            inv_t: f32,
+            ew: f32,
+            nw: f32,
+            t_soft: f32,
+        ) void {
+            if (is_sampled and d < 16 and !n_ready[d]) {
+                const key_pos: u64 = @intCast(a_pos + @as(i64, @intCast(d)));
+                const row_off = d * k_n;
+                for (0..k_n) |k| {
+                    const tok: u32 = @intCast(cand_s[row_off + k]);
+                    n_rows[d][k] = accept_gpu.keyedGumbel(s_seed, key_pos, tok);
+                }
+                n_ready[d] = true;
+            }
+
+            var ph: [256]f32 = undefined;
+            const hp_row = hp_s[d * r_n ..][0..r_n];
+            const p_off = @as(usize, parent_tok) * r_n;
+            var r: usize = 0;
+            while (r + 8 <= r_n) : (r += 8) {
+                const pv_u16: @Vector(8, u16) = pcb_ptr[p_off + r ..][0..8].*;
+                const pv = bf16Vec8ToF32(pv_u16);
+                const hv: @Vector(8, f32) = hp_row[r..][0..8].*;
+                ph[r..][0..8].* = pv * hv;
+            }
+            while (r < r_n) : (r += 1) {
+                ph[r] = bf16BitsToF32(pcb_ptr[p_off + r]) * hp_row[r];
+            }
+
+            var scores: [64]f32 = undefined;
+            var det_scores: [64]f32 = undefined;
+            var max_det: f32 = -std.math.inf(f32);
+            const row_base = d * k_n;
+            for (0..k_n) |k| {
+                const tok_i = cand_s[row_base + k];
+                var edge: f32 = 0.0;
+                if (tok_i >= 0 and @as(usize, @intCast(tok_i)) < v_size) {
+                    const s_off = @as(usize, @intCast(tok_i)) * r_n;
+                    var acc0: @Vector(8, f32) = @splat(0.0);
+                    var acc1: @Vector(8, f32) = @splat(0.0);
+                    var ri: usize = 0;
+                    while (ri + 16 <= r_n) : (ri += 16) {
+                        const sv0: @Vector(8, u16) = scb_ptr[s_off + ri ..][0..8].*;
+                        const sv1: @Vector(8, u16) = scb_ptr[s_off + ri + 8 ..][0..8].*;
+                        const ph0: @Vector(8, f32) = ph[ri..][0..8].*;
+                        const ph1: @Vector(8, f32) = ph[ri + 8 ..][0..8].*;
+                        acc0 += bf16Vec8ToF32(sv0) * ph0;
+                        acc1 += bf16Vec8ToF32(sv1) * ph1;
+                    }
+                    while (ri + 8 <= r_n) : (ri += 8) {
+                        const sv0: @Vector(8, u16) = scb_ptr[s_off + ri ..][0..8].*;
+                        const ph0: @Vector(8, f32) = ph[ri..][0..8].*;
+                        acc0 += bf16Vec8ToF32(sv0) * ph0;
+                    }
+                    edge = @reduce(.Add, acc0 + acc1);
+                    while (ri < r_n) : (ri += 1) {
+                        edge += bf16BitsToF32(scb_ptr[s_off + ri]) * ph[ri];
+                    }
+                }
+                const det = cfg.transformScoreHost(unary_s[row_base + k] + ew * edge) * inv_t;
+                det_scores[k] = det;
+                if (det > max_det) max_det = det;
+            }
+
+            var mx: f32 = -std.math.inf(f32);
+            for (0..k_n) |k| {
+                var raw = det_scores[k];
+                if (is_sampled and d < 16) {
+                    if (raw >= max_det - 5.0) raw += nw * n_rows[d][k];
+                }
+                const v = raw / t_soft;
+                scores[k] = v;
+                if (v > mx) mx = v;
+            }
+            var sum_exp: f32 = 0.0;
+            for (0..k_n) |k| sum_exp += @exp(scores[k] - mx);
+            const lse = mx + @log(sum_exp);
+
+            var taken = [_]bool{false} ** 64;
+            const take = @min(max_ch, k_n);
+            for (0..take) |_| {
+                var bk: ?usize = null;
+                for (0..k_n) |k| {
+                    if (taken[k]) continue;
+                    if (bk == null or scores[k] > scores[bk.?]) bk = k;
+                }
+                const best = bk orelse break;
+                taken[best] = true;
+                if (q_len.* < q_buf.len) {
+                    q_buf[q_len.*] = .{
+                        .value = base_val + scores[best] - lse,
+                        .parent = parent,
+                        .depth = @intCast(d + 1),
+                        .tok = @intCast(cand_s[row_base + best]),
+                    };
+                    q_len.* += 1;
+                }
+            }
+        }
+    };
+
+    PushHelper.push(
+        &queue_buf,
+        &queue_len,
+        &noise_rows,
+        &noise_ready,
+        df2_cfg,
+        cand_h,
+        unary_h,
+        hp_h,
+        scb_bf16,
+        pcb_bf16,
+        vocab_size,
+        anchor_pos,
+        seed,
+        sampled,
+        -1,
+        anchor_tok,
+        0,
+        K,
+        R,
+        children,
+        0.0,
+        inv_temp,
+        edge_w,
+        noise_w,
+        tau,
+    );
+
+    var raw_tokens: [32]u32 = undefined;
+    var raw_parents: [32]i32 = undefined;
+    var raw_depth: [32]u8 = undefined;
+    var raw_val: [32]f32 = undefined;
+
+    var n: usize = 0;
+    while (n < max_nodes and queue_len > 0) {
+        var bi: usize = 0;
+        for (queue_buf[0..queue_len], 0..) |it, i| {
+            if (it.value > queue_buf[bi].value) bi = i;
+        }
+        const it = queue_buf[bi];
+        queue_len -= 1;
+        queue_buf[bi] = queue_buf[queue_len];
+
+        raw_tokens[n] = it.tok;
+        raw_parents[n] = it.parent;
+        raw_depth[n] = it.depth;
+        raw_val[n] = it.value;
+        if (n + 1 < max_nodes and it.depth < P and it.tok < vocab_size) {
+            PushHelper.push(
+                &queue_buf,
+                &queue_len,
+                &noise_rows,
+                &noise_ready,
+                df2_cfg,
+                cand_h,
+                unary_h,
+                hp_h,
+                scb_bf16,
+                pcb_bf16,
+                vocab_size,
+                anchor_pos,
+                seed,
+                sampled,
+                @intCast(n),
+                it.tok,
+                it.depth,
+                K,
+                R,
+                children,
+                it.value,
+                inv_temp,
+                edge_w,
+                noise_w,
+                tau,
+            );
+        }
+        n += 1;
+    }
+
+    const tokens = try allocator.alloc(u32, n);
+    errdefer allocator.free(tokens);
+    const parents = try allocator.alloc(i32, n);
+    errdefer allocator.free(parents);
+    const positions = try allocator.alloc(i32, n);
+    errdefer allocator.free(positions);
+    const depths = try allocator.alloc(u8, n);
+    errdefer allocator.free(depths);
+
+    var old_to_new = [_]i32{-1} ** 32;
+    var stack_buf: [64]usize = undefined;
+    var stack_len: usize = 0;
+
+    const pushChildrenDfs = struct {
+        fn f(st: *[64]usize, st_len: *usize, r_par: []const i32, r_val: []const f32, par: i32) void {
+            var ch: [32]usize = undefined;
+            var cnt: usize = 0;
+            for (r_par, 0..) |p, idx| {
+                if (p == par and cnt < ch.len) {
+                    ch[cnt] = idx;
+                    cnt += 1;
+                }
+            }
+            var i: usize = 1;
+            while (i < cnt) : (i += 1) {
+                const key = ch[i];
+                var j: usize = i;
+                while (j > 0 and r_val[ch[j - 1]] > r_val[key]) : (j -= 1) {
+                    ch[j] = ch[j - 1];
+                }
+                ch[j] = key;
+            }
+            for (ch[0..cnt]) |idx| {
+                if (st_len.* < st.len) {
+                    st[st_len.*] = idx;
+                    st_len.* += 1;
+                }
+            }
+        }
+    }.f;
+
+    pushChildrenDfs(&stack_buf, &stack_len, raw_parents[0..n], raw_val[0..n], -1);
+    var out_i: usize = 0;
+    while (stack_len > 0) {
+        stack_len -= 1;
+        const old = stack_buf[stack_len];
+        old_to_new[old] = @intCast(out_i);
+        tokens[out_i] = raw_tokens[old];
+        const op = raw_parents[old];
+        parents[out_i] = if (op < 0) -1 else old_to_new[@intCast(op)];
+        depths[out_i] = raw_depth[old];
+        positions[out_i] = @intCast(anchor_pos + @as(i64, raw_depth[old]));
+        out_i += 1;
+        pushChildrenDfs(&stack_buf, &stack_len, raw_parents[0..n], raw_val[0..n], @intCast(old));
     }
     return .{ .tokens = tokens, .parents = parents, .positions = positions, .depth = depths, .allocator = allocator };
 }
@@ -3135,4 +3452,80 @@ fn expectShape(expected: []const i32, arr: Array) !void {
     const s = arr.shape();
     try std.testing.expectEqual(expected.len, s.len);
     for (expected, s) |e, g| try std.testing.expectEqual(e, g);
+}
+
+test "dflash2 selectTreeBestFirstHostDirect matches selectTreeBestFirstHost" {
+    const alloc = std.testing.allocator;
+    const P: usize = 7;
+    const K: usize = 64;
+    const R: usize = 256;
+    const V: usize = 512;
+    const cfg: DFlash2Config = .{
+        .hidden_size = 256,
+        .intermediate_size = 512,
+        .num_hidden_layers = 2,
+        .num_attention_heads = 4,
+        .num_key_value_heads = 2,
+        .head_dim = 64,
+        .vocab_size = @intCast(V),
+        .block_size = 8,
+        .mask_token_id = 511,
+        .target_layer_ids = .{ 1, 3, 5, 7, 9 },
+        .num_target_layers = 12,
+        .sliding_window = 64,
+        .conv_kernel_size = 2,
+        .conv_group_size = 16,
+        .selector_rank = R,
+        .selector_top_k = K,
+    };
+
+    const scb_bf16 = try alloc.alloc(u16, V * R);
+    defer alloc.free(scb_bf16);
+    const pcb_bf16 = try alloc.alloc(u16, V * R);
+    defer alloc.free(pcb_bf16);
+    for (0..V * R) |i| {
+        const sf: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(i % 29)) - 14)) * 0.05;
+        const pf: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((i * 7 + 3) % 31)) - 15)) * 0.05;
+        scb_bf16[i] = @truncate(@as(u32, @bitCast(sf)) >> 16);
+        pcb_bf16[i] = @truncate(@as(u32, @bitCast(pf)) >> 16);
+    }
+
+    var cand_h: [P * K]i32 = undefined;
+    var unary_h: [P * K]f32 = undefined;
+    var hp_h: [P * R]f32 = undefined;
+    for (0..P) |d| {
+        for (0..K) |k| {
+            cand_h[d * K + k] = @intCast((d * 67 + k * 7 + 5) % V);
+            unary_h[d * K + k] = 4.0 - @as(f32, @floatFromInt(k)) * 0.15 + @as(f32, @floatFromInt(d)) * 0.03;
+        }
+        for (0..R) |r| {
+            hp_h[d * R + r] = @as(f32, @floatFromInt(@as(i32, @intCast((d * 13 + r) % 19)) - 9)) * 0.04;
+        }
+    }
+
+    const anchor: u32 = 42;
+    var pcb_anchor_h: [R]f32 = undefined;
+    for (0..R) |r| pcb_anchor_h[r] = bf16BitsToF32(pcb_bf16[anchor * R + r]);
+    const scb_h = try alloc.alloc(f32, P * K * R);
+    defer alloc.free(scb_h);
+    const pcb_h = try alloc.alloc(f32, P * K * R);
+    defer alloc.free(pcb_h);
+    for (0..P * K) |idx| {
+        const tok: usize = @intCast(cand_h[idx]);
+        for (0..R) |r| {
+            scb_h[idx * R + r] = bf16BitsToF32(scb_bf16[tok * R + r]);
+            pcb_h[idx * R + r] = bf16BitsToF32(pcb_bf16[tok * R + r]);
+        }
+    }
+
+    for ([_]usize{ 3, 7 }) |mn| {
+        var t_ref = try selectTreeBestFirstHost(alloc, &cfg, P, K, R, &cand_h, &unary_h, &hp_h, scb_h, pcb_h, &pcb_anchor_h, 100, mn, 3, 1.0, 12345);
+        defer t_ref.deinit();
+        var t_dir = try selectTreeBestFirstHostDirect(alloc, &cfg, P, K, R, V, &cand_h, &unary_h, &hp_h, scb_bf16.ptr, pcb_bf16.ptr, anchor, 100, mn, 3, 1.0, 12345);
+        defer t_dir.deinit();
+        try std.testing.expectEqualSlices(u32, t_ref.tokens, t_dir.tokens);
+        try std.testing.expectEqualSlices(i32, t_ref.parents, t_dir.parents);
+        try std.testing.expectEqualSlices(i32, t_ref.positions, t_dir.positions);
+        try std.testing.expectEqualSlices(u8, t_ref.depth, t_dir.depth);
+    }
 }

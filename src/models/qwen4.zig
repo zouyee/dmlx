@@ -1599,7 +1599,7 @@ pub const Qwen4FullAttn = struct {
             const q_d = @divExact(self.head_dim, 4);
             const g_d = @divExact(self.head_dim, 64);
             if (state.k_q == null or need > state.kv_cap) {
-                var new_cap: i32 = if (state.kv_cap == 0) 512 else state.kv_cap * 2;
+                var new_cap: i32 = if (state.kv_cap == 0) 1024 else state.kv_cap * 2;
                 while (new_cap < need) new_cap *= 2;
                 var nkq = try Array.zeros(allocator, &[_]i32{ 1, self.n_kv_heads, new_cap, q_d }, kq.data.dtype());
                 errdefer nkq.deinit();
@@ -1667,7 +1667,7 @@ pub const Qwen4FullAttn = struct {
             }
         } else {
             if (state.k_cache == null or need > state.kv_cap) {
-                var new_cap: i32 = if (state.kv_cap == 0) 512 else state.kv_cap * 2;
+                var new_cap: i32 = if (state.kv_cap == 0) 1024 else state.kv_cap * 2;
                 while (new_cap < need) new_cap *= 2;
                 var nk = try Array.zeros(allocator, &[_]i32{ 1, self.n_kv_heads, new_cap, self.head_dim }, dt);
                 errdefer nk.deinit();
@@ -5231,7 +5231,7 @@ pub const Qwen4ServingModel = struct {
                 .full => |*fa| {
                     const need = st.full.offset + t_i32;
                     if (st.full.k_cache == null or need > st.full.kv_cap) {
-                        var new_cap: i32 = if (st.full.kv_cap == 0) 512 else st.full.kv_cap * 2;
+                        var new_cap: i32 = if (st.full.kv_cap == 0) 1024 else st.full.kv_cap * 2;
                         while (new_cap < need) new_cap *= 2;
                         var nk = try Array.zeros(self.allocator, &[_]i32{ 1, fa.n_kv_heads, new_cap, fa.head_dim }, .bfloat16);
                         errdefer nk.deinit();
@@ -6112,7 +6112,7 @@ pub const Qwen4ServingModel = struct {
                     const need = st.full.offset + t_i32;
                     if (need > fa.idx_budget) return false;
                     if (st.full.k_cache == null or need > st.full.kv_cap) {
-                        var new_cap: i32 = if (st.full.kv_cap == 0) 512 else st.full.kv_cap * 2;
+                        var new_cap: i32 = if (st.full.kv_cap == 0) 1024 else st.full.kv_cap * 2;
                         while (new_cap < need) new_cap *= 2;
                         var nk = try Array.zeros(self.allocator, &[_]i32{ 1, fa.n_kv_heads, new_cap, fa.head_dim }, .bfloat16);
                         errdefer nk.deinit();

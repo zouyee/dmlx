@@ -118,6 +118,29 @@ int dflash2_native_observe_decode(
     const DFlash2RingLayerView *rings
 );
 
+// Weight-shared single-CB pair observe_decode: packs Slot A (k_a <= 4) and
+// Slot B (k_b <= 4) into ONE M=(k_a+k_b)<=8 pass through fc + hidden_norm +
+// 5L k_proj/v_proj, then writes each slot's KV ring concurrently with zero sync.
+int dflash2_native_observe_decode_pair(
+    DFlash2NativeEngine *eng,
+    const void *tap_bf16,
+    int32_t tap_rows_total,
+    const int32_t *accepted_path_a,
+    int32_t k_a,
+    int64_t fed_start_a,
+    int32_t write_start_a,
+    int32_t ring_slots_a,
+    int32_t capacity_a,
+    const DFlash2RingLayerView *rings_a,
+    const int32_t *accepted_path_b,
+    int32_t k_b,
+    int64_t fed_start_b,
+    int32_t write_start_b,
+    int32_t ring_slots_b,
+    int32_t capacity_b,
+    const DFlash2RingLayerView *rings_b
+);
+
 // Run full 5-layer DFlash2 block forward (zero-copy ring SDPA) + final norm +
 // lm_head (subset or full) + top-K + selector_hidden_projection in ONE
 // MTLCommandBuffer. Returns host-readable cand_ids, unary, and hp for
@@ -149,7 +172,8 @@ int dflash2_native_draft_front_pair(
     int32_t capacity_b,
     const DFlash2RingLayerView *rings_b,
     DFlash2DraftFrontOut *out_b,
-    int32_t vocab_split
+    int32_t vocab_split,
+    int32_t max_nodes
 );
 
 typedef struct {

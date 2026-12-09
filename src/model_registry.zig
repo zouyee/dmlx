@@ -945,34 +945,19 @@ const Qwen4VTableAdapter = struct {
                         const scb_ptr: [*]const u16 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(m.successor_codebook.inner) orelse return error.MissingCodebook));
                         const vocab_u: usize = @intCast(m.cfg.vocab_size);
                         if (anchor >= vocab_u or R_u > 256) return error.InvalidTokenId;
-                        var pcb_anchor_h: [256]f32 = undefined;
-                        const a_off = @as(usize, anchor) * R_u;
-                        for (0..R_u) |r| pcb_anchor_h[r] = df2_nv.bf16ToF32(pcb_ptr[a_off + r]);
-                        const scb_h = try self.allocator.alloc(f32, P_u * K_u * R_u);
-                        defer self.allocator.free(scb_h);
-                        const pcb_h = try self.allocator.alloc(f32, P_u * K_u * R_u);
-                        defer self.allocator.free(pcb_h);
-                        for (0..P_u * K_u) |idx| {
-                            const tok: usize = @intCast(front.cand_ids[idx]);
-                            const src_off = tok * R_u;
-                            const dst_off = idx * R_u;
-                            for (0..R_u) |r| {
-                                scb_h[dst_off + r] = df2_nv.bf16ToF32(scb_ptr[src_off + r]);
-                                pcb_h[dst_off + r] = df2_nv.bf16ToF32(pcb_ptr[src_off + r]);
-                            }
-                        }
-                        var tree = try qwen38_dflash2.selectTreeBestFirstHost(
+                        var tree = try qwen38_dflash2.selectTreeBestFirstHostDirect(
                             self.allocator,
                             &m.cfg,
                             P_u,
                             K_u,
                             R_u,
+                            vocab_u,
                             front.cand_ids[0 .. P_u * K_u],
                             front.unary[0 .. P_u * K_u],
                             front.hp[0 .. P_u * R_u],
-                            scb_h,
-                            pcb_h,
-                            &pcb_anchor_h,
+                            scb_ptr,
+                            pcb_ptr,
+                            anchor,
                             ring.fed,
                             P_u,
                             1,
@@ -1386,34 +1371,19 @@ const Qwen4VTableAdapter = struct {
                         const scb_ptr: [*]const u16 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(m.successor_codebook.inner) orelse return error.MissingCodebook));
                         const vocab_u: usize = @intCast(m.cfg.vocab_size);
                         if (anchor >= vocab_u or R_u > 256) return error.InvalidTokenId;
-                        var pcb_anchor_h: [256]f32 = undefined;
-                        const a_off = @as(usize, anchor) * R_u;
-                        for (0..R_u) |r| pcb_anchor_h[r] = df2_nv.bf16ToF32(pcb_ptr[a_off + r]);
-                        const scb_h = try self.allocator.alloc(f32, P * K_u * R_u);
-                        defer self.allocator.free(scb_h);
-                        const pcb_h = try self.allocator.alloc(f32, P * K_u * R_u);
-                        defer self.allocator.free(pcb_h);
-                        for (0..P * K_u) |idx| {
-                            const tok: usize = @intCast(front.cand_ids[idx]);
-                            const src_off = tok * R_u;
-                            const dst_off = idx * R_u;
-                            for (0..R_u) |r| {
-                                scb_h[dst_off + r] = df2_nv.bf16ToF32(scb_ptr[src_off + r]);
-                                pcb_h[dst_off + r] = df2_nv.bf16ToF32(pcb_ptr[src_off + r]);
-                            }
-                        }
-                        var tree = try qwen38_dflash2.selectTreeBestFirstHost(
+                        var tree = try qwen38_dflash2.selectTreeBestFirstHostDirect(
                             self.allocator,
                             &m.cfg,
                             P,
                             K_u,
                             R_u,
+                            vocab_u,
                             front.cand_ids[0 .. P * K_u],
                             front.unary[0 .. P * K_u],
                             front.hp[0 .. P * R_u],
-                            scb_h,
-                            pcb_h,
-                            &pcb_anchor_h,
+                            scb_ptr,
+                            pcb_ptr,
+                            anchor,
                             ring.fed,
                             max_nodes,
                             children,
@@ -1743,6 +1713,7 @@ const Qwen4VTableAdapter = struct {
                     const v_split: i32 = if (self.df2_use_subset and self.df2_use_subset_b) 98304 else 0;
                     var front_a: df2_nv.DFlash2DraftFrontOut = undefined;
                     var front_b: df2_nv.DFlash2DraftFrontOut = undefined;
+                    const P_eff: usize = @min(P, @max(@as(usize, 1), max_nodes));
                     const rc = df2_nv.dflash2_native_draft_front_pair(
                         eng,
                         &block_ids_a,
@@ -1758,42 +1729,28 @@ const Qwen4VTableAdapter = struct {
                         &rings_b,
                         &front_b,
                         v_split,
+                        @intCast(P_eff),
                     );
                     if (rc == 0) {
                         const pcb_ptr: [*]const u16 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(m.predecessor_codebook.inner) orelse return error.MissingCodebook));
                         const scb_ptr: [*]const u16 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(m.successor_codebook.inner) orelse return error.MissingCodebook));
                         const vocab_u: usize = @intCast(m.cfg.vocab_size);
                         if (anchor_a >= vocab_u or anchor_b >= vocab_u or R_u > 256) return error.InvalidTokenId;
-                        const scb_h = try self.allocator.alloc(f32, P * K_u * R_u);
-                        defer self.allocator.free(scb_h);
-                        const pcb_h = try self.allocator.alloc(f32, P * K_u * R_u);
-                        defer self.allocator.free(pcb_h);
-                        var pcb_anchor_h: [256]f32 = undefined;
 
-                        // Slot A host tree selection
-                        const a_off = @as(usize, anchor_a) * R_u;
-                        for (0..R_u) |r| pcb_anchor_h[r] = df2_nv.bf16ToF32(pcb_ptr[a_off + r]);
-                        for (0..P * K_u) |idx| {
-                            const tok: usize = @intCast(front_a.cand_ids[idx]);
-                            const src_off = tok * R_u;
-                            const dst_off = idx * R_u;
-                            for (0..R_u) |r| {
-                                scb_h[dst_off + r] = df2_nv.bf16ToF32(scb_ptr[src_off + r]);
-                                pcb_h[dst_off + r] = df2_nv.bf16ToF32(pcb_ptr[src_off + r]);
-                            }
-                        }
-                        var tree_a = try qwen38_dflash2.selectTreeBestFirstHost(
+                        // Slot A host tree selection (zero-alloc lazy SIMD codebook)
+                        var tree_a = try qwen38_dflash2.selectTreeBestFirstHostDirect(
                             self.allocator,
                             &m.cfg,
-                            P,
+                            P_eff,
                             K_u,
                             R_u,
-                            front_a.cand_ids[0 .. P * K_u],
-                            front_a.unary[0 .. P * K_u],
-                            front_a.hp[0 .. P * R_u],
-                            scb_h,
-                            pcb_h,
-                            &pcb_anchor_h,
+                            vocab_u,
+                            front_a.cand_ids[0 .. P_eff * K_u],
+                            front_a.unary[0 .. P_eff * K_u],
+                            front_a.hp[0 .. P_eff * R_u],
+                            scb_ptr,
+                            pcb_ptr,
+                            anchor_a,
                             ring_a.fed,
                             max_nodes,
                             children,
@@ -1810,30 +1767,20 @@ const Qwen4VTableAdapter = struct {
                         };
                         errdefer out_a.deinit();
 
-                        // Slot B host tree selection
-                        const b_off = @as(usize, anchor_b) * R_u;
-                        for (0..R_u) |r| pcb_anchor_h[r] = df2_nv.bf16ToF32(pcb_ptr[b_off + r]);
-                        for (0..P * K_u) |idx| {
-                            const tok: usize = @intCast(front_b.cand_ids[idx]);
-                            const src_off = tok * R_u;
-                            const dst_off = idx * R_u;
-                            for (0..R_u) |r| {
-                                scb_h[dst_off + r] = df2_nv.bf16ToF32(scb_ptr[src_off + r]);
-                                pcb_h[dst_off + r] = df2_nv.bf16ToF32(pcb_ptr[src_off + r]);
-                            }
-                        }
-                        var tree_b = try qwen38_dflash2.selectTreeBestFirstHost(
+                        // Slot B host tree selection (zero-alloc lazy SIMD codebook)
+                        var tree_b = try qwen38_dflash2.selectTreeBestFirstHostDirect(
                             self.allocator,
                             &m.cfg,
-                            P,
+                            P_eff,
                             K_u,
                             R_u,
-                            front_b.cand_ids[0 .. P * K_u],
-                            front_b.unary[0 .. P * K_u],
-                            front_b.hp[0 .. P * R_u],
-                            scb_h,
-                            pcb_h,
-                            &pcb_anchor_h,
+                            vocab_u,
+                            front_b.cand_ids[0 .. P_eff * K_u],
+                            front_b.unary[0 .. P_eff * K_u],
+                            front_b.hp[0 .. P_eff * R_u],
+                            scb_ptr,
+                            pcb_ptr,
+                            anchor_b,
                             ring_b.fed,
                             max_nodes,
                             children,
@@ -2106,64 +2053,115 @@ const Qwen4VTableAdapter = struct {
             const eng = self.df2_native.?;
             const tp = v.native_tap_ptr.?;
             const total_rows: i32 = @intCast(v.s_a + v.s_b);
-            if (path_a.len > 0 and path_a.len <= 8) {
-                var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
-                if (ensureDf2RingReadyFor(&self.df2_ctx.?, &self.df2_ring_ready, &rings)) |_| {
-                    var path_i32: [8]i32 = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
-                    for (path_a, 0..) |row, j| path_i32[j] = @intCast(row);
-                    const ring = &self.df2_ctx.?;
-                    const q4_write_start: i32 = @intCast(@mod(ring.fed, ring.ring_slots));
-                    const rc = df2_nv.dflash2_native_observe_decode(
+            if (path_a.len > 0 and path_b.len > 0 and path_a.len + path_b.len <= 8) {
+                var rings_a: [5]df2_nv.DFlash2RingLayerView = undefined;
+                var rings_b: [5]df2_nv.DFlash2RingLayerView = undefined;
+                const ok = blk: {
+                    ensureDf2RingReadyFor(&self.df2_ctx.?, &self.df2_ring_ready, &rings_a) catch break :blk false;
+                    ensureDf2RingReadyFor(&self.df2_ctx_b.?, &self.df2_ring_ready_b, &rings_b) catch break :blk false;
+                    break :blk true;
+                };
+                if (ok) {
+                    var path_a_i32: [8]i32 = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
+                    var path_b_i32: [8]i32 = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
+                    for (path_a, 0..) |row, j| path_a_i32[j] = @intCast(row);
+                    for (path_b, 0..) |row, j| path_b_i32[j] = @intCast(v.s_a + row);
+                    const ring_a = &self.df2_ctx.?;
+                    const ring_b = &self.df2_ctx_b.?;
+                    const ws_a: i32 = @intCast(@mod(ring_a.fed, ring_a.ring_slots));
+                    const ws_b: i32 = @intCast(@mod(ring_b.fed, ring_b.ring_slots));
+                    const rc = df2_nv.dflash2_native_observe_decode_pair(
                         eng,
                         tp,
                         total_rows,
-                        &path_i32,
+                        &path_a_i32,
                         @intCast(path_a.len),
-                        ring.fed,
-                        q4_write_start,
-                        @intCast(ring.ring_slots),
-                        ring.capacity,
-                        &rings,
+                        ring_a.fed,
+                        ws_a,
+                        @intCast(ring_a.ring_slots),
+                        ring_a.capacity,
+                        &rings_a,
+                        &path_b_i32,
+                        @intCast(path_b.len),
+                        ring_b.fed,
+                        ws_b,
+                        @intCast(ring_b.ring_slots),
+                        ring_b.capacity,
+                        &rings_b,
                     );
                     if (rc == 0) {
                         for (0..path_a.len) |j| {
-                            const slot: usize = @intCast(@mod(ring.fed + @as(i64, @intCast(j)), ring.ring_slots));
-                            ring.pos[slot] = ring.fed + @as(i64, @intCast(j));
+                            const slot: usize = @intCast(@mod(ring_a.fed + @as(i64, @intCast(j)), ring_a.ring_slots));
+                            ring_a.pos[slot] = ring_a.fed + @as(i64, @intCast(j));
                         }
-                        ring.fed += @intCast(path_a.len);
-                    }
-                } else |_| {}
-            }
-            if (path_a.len > 0 and path_b.len > 0) {
-                df2_nv.dflash2_native_sync(self.df2_native);
-            }
-            if (path_b.len > 0 and path_b.len <= 8) {
-                var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
-                if (ensureDf2RingReadyFor(&self.df2_ctx_b.?, &self.df2_ring_ready_b, &rings)) |_| {
-                    var path_i32: [8]i32 = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
-                    for (path_b, 0..) |row, j| path_i32[j] = @intCast(v.s_a + row);
-                    const ring = &self.df2_ctx_b.?;
-                    const q4_write_start: i32 = @intCast(@mod(ring.fed, ring.ring_slots));
-                    const rc = df2_nv.dflash2_native_observe_decode(
-                        eng,
-                        tp,
-                        total_rows,
-                        &path_i32,
-                        @intCast(path_b.len),
-                        ring.fed,
-                        q4_write_start,
-                        @intCast(ring.ring_slots),
-                        ring.capacity,
-                        &rings,
-                    );
-                    if (rc == 0) {
+                        ring_a.fed += @intCast(path_a.len);
                         for (0..path_b.len) |j| {
-                            const slot: usize = @intCast(@mod(ring.fed + @as(i64, @intCast(j)), ring.ring_slots));
-                            ring.pos[slot] = ring.fed + @as(i64, @intCast(j));
+                            const slot: usize = @intCast(@mod(ring_b.fed + @as(i64, @intCast(j)), ring_b.ring_slots));
+                            ring_b.pos[slot] = ring_b.fed + @as(i64, @intCast(j));
                         }
-                        ring.fed += @intCast(path_b.len);
+                        ring_b.fed += @intCast(path_b.len);
                     }
-                } else |_| {}
+                }
+            } else {
+                if (path_a.len > 0 and path_a.len <= 8) {
+                    var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
+                    if (ensureDf2RingReadyFor(&self.df2_ctx.?, &self.df2_ring_ready, &rings)) |_| {
+                        var path_i32: [8]i32 = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
+                        for (path_a, 0..) |row, j| path_i32[j] = @intCast(row);
+                        const ring = &self.df2_ctx.?;
+                        const q4_write_start: i32 = @intCast(@mod(ring.fed, ring.ring_slots));
+                        const rc = df2_nv.dflash2_native_observe_decode(
+                            eng,
+                            tp,
+                            total_rows,
+                            &path_i32,
+                            @intCast(path_a.len),
+                            ring.fed,
+                            q4_write_start,
+                            @intCast(ring.ring_slots),
+                            ring.capacity,
+                            &rings,
+                        );
+                        if (rc == 0) {
+                            for (0..path_a.len) |j| {
+                                const slot: usize = @intCast(@mod(ring.fed + @as(i64, @intCast(j)), ring.ring_slots));
+                                ring.pos[slot] = ring.fed + @as(i64, @intCast(j));
+                            }
+                            ring.fed += @intCast(path_a.len);
+                        }
+                    } else |_| {}
+                }
+                if (path_a.len > 0 and path_b.len > 0) {
+                    df2_nv.dflash2_native_sync(self.df2_native);
+                }
+                if (path_b.len > 0 and path_b.len <= 8) {
+                    var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
+                    if (ensureDf2RingReadyFor(&self.df2_ctx_b.?, &self.df2_ring_ready_b, &rings)) |_| {
+                        var path_i32: [8]i32 = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
+                        for (path_b, 0..) |row, j| path_i32[j] = @intCast(v.s_a + row);
+                        const ring = &self.df2_ctx_b.?;
+                        const q4_write_start: i32 = @intCast(@mod(ring.fed, ring.ring_slots));
+                        const rc = df2_nv.dflash2_native_observe_decode(
+                            eng,
+                            tp,
+                            total_rows,
+                            &path_i32,
+                            @intCast(path_b.len),
+                            ring.fed,
+                            q4_write_start,
+                            @intCast(ring.ring_slots),
+                            ring.capacity,
+                            &rings,
+                        );
+                        if (rc == 0) {
+                            for (0..path_b.len) |j| {
+                                const slot: usize = @intCast(@mod(ring.fed + @as(i64, @intCast(j)), ring.ring_slots));
+                                ring.pos[slot] = ring.fed + @as(i64, @intCast(j));
+                            }
+                            ring.fed += @intCast(path_b.len);
+                        }
+                    } else |_| {}
+                }
             }
         } else if (v.tap_hidden) |th| {
             var tap_ptr: ?*const anyopaque = null;

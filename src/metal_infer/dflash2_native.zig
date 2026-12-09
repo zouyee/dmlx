@@ -114,6 +114,25 @@ pub extern "c" fn dflash2_native_observe_decode(
     capacity: i32,
     rings: [*]const DFlash2RingLayerView,
 ) c_int;
+pub extern "c" fn dflash2_native_observe_decode_pair(
+    eng: *DFlash2NativeEngine,
+    tap_bf16: *const anyopaque,
+    tap_rows_total: i32,
+    accepted_path_a: [*]const i32,
+    k_a: i32,
+    fed_start_a: i64,
+    write_start_a: i32,
+    ring_slots_a: i32,
+    capacity_a: i32,
+    rings_a: [*]const DFlash2RingLayerView,
+    accepted_path_b: [*]const i32,
+    k_b: i32,
+    fed_start_b: i64,
+    write_start_b: i32,
+    ring_slots_b: i32,
+    capacity_b: i32,
+    rings_b: [*]const DFlash2RingLayerView,
+) c_int;
 pub extern "c" fn dflash2_native_draft_front(
     eng: *DFlash2NativeEngine,
     block_ids: [*]const u32,
@@ -140,6 +159,7 @@ pub extern "c" fn dflash2_native_draft_front_pair(
     rings_b: [*]const DFlash2RingLayerView,
     out_b: *DFlash2DraftFrontOut,
     vocab_split: i32,
+    max_nodes: i32,
 ) c_int;
 
 pub const DSpineDraftFrontOut = extern struct {
