@@ -351,6 +351,8 @@ pub fn main(init: std.process.Init) !void {
         std.c._exit(try doctor_mod.run(allocator, init.io));
     } else if (std.mem.eql(u8, command, "connect")) {
         std.c._exit(try connect_mod.run(allocator, init.io, args[2..]));
+    } else if (std.mem.eql(u8, command, "config")) {
+        std.c._exit(try runConfig(allocator, init.io, args[2..]));
     } else if (std.mem.eql(u8, command, "version") or std.mem.eql(u8, command, "--version") or std.mem.eql(u8, command, "-v")) {
         std.debug.print("dmlx {s}\n", .{root.version});
     } else if (std.mem.eql(u8, command, "--help") or std.mem.eql(u8, command, "-h") or std.mem.eql(u8, command, "help")) {
@@ -361,6 +363,75 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     }
     std.c._exit(0);
+}
+
+fn runConfig(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !u8 {
+    if (args.len == 0 or std.mem.eql(u8, args[0], "show") or std.mem.eql(u8, args[0], "get")) {
+        const cfg_path = try catalog.configPath(allocator);
+        defer allocator.free(cfg_path);
+        const mdir = try catalog.modelsDir(allocator);
+        defer allocator.free(mdir);
+        const def_model = catalog.readConfigString(allocator, "default_model", null);
+        defer if (def_model) |s| allocator.free(s);
+        const q38_drafter = catalog.loadDrafterPref(allocator, "qwen3.8");
+        defer if (q38_drafter) |s| allocator.free(s);
+
+        std.debug.print(
+            \\config: {s}
+            \\  model_dir      : {s}
+            \\  default_model  : {s}
+            \\  drafters.qwen3.8 : {s}
+            \\
+        , .{
+            cfg_path,
+            mdir,
+            def_model orelse "(auto)",
+            q38_drafter orelse "(auto: dspine -> dflash2 -> mtp)",
+        });
+        return 0;
+    }
+    if (std.mem.eql(u8, args[0], "set") and args.len == 3) {
+        const key = args[1];
+        const val = args[2];
+        if (std.mem.eql(u8, key, "model_dir")) {
+            const expanded = try expandTilde(allocator, val);
+            defer allocator.free(expanded);
+            try catalog.saveModelHome(allocator, io, expanded);
+            std.debug.print("  {s}✓{s} model_dir = {s}\n", .{ tui.cGreen(), tui.cReset(), expanded });
+            return 0;
+        } else if (std.mem.eql(u8, key, "default_model") or std.mem.eql(u8, key, "model")) {
+            if (catalog.find(val)) |e| {
+                try catalog.saveDefaultModel(allocator, io, e.alias);
+                std.debug.print("  {s}✓{s} default_model = {s}\n", .{ tui.cGreen(), tui.cReset(), e.alias });
+                return 0;
+            }
+            std.debug.print("unknown model alias '{s}' (run: dmlx ls)\n", .{val});
+            return 1;
+        } else if (std.mem.eql(u8, key, "drafter") or std.mem.eql(u8, key, "drafters.qwen3.8")) {
+            if (std.ascii.eqlIgnoreCase(val, "dspine") or
+                std.ascii.eqlIgnoreCase(val, "dflash2") or
+                std.ascii.eqlIgnoreCase(val, "mtp") or
+                std.ascii.eqlIgnoreCase(val, "none"))
+            {
+                var lower_buf: [16]u8 = undefined;
+                const lower = std.ascii.lowerString(&lower_buf, val);
+                try catalog.saveDrafterPref(allocator, io, "qwen3.8", lower);
+                std.debug.print("  {s}✓{s} drafters.qwen3.8 = {s}\n", .{ tui.cGreen(), tui.cReset(), lower });
+                return 0;
+            }
+            std.debug.print("invalid drafter '{s}' (expected: dspine | dflash2 | mtp | none)\n", .{val});
+            return 1;
+        }
+    }
+    std.debug.print(
+        \\usage:
+        \\  dmlx config                                  Show ~/.config/dmlx/config.json settings
+        \\  dmlx config set model_dir <path>             Set model directory
+        \\  dmlx config set default_model <alias>        Set default model (see: dmlx ls)
+        \\  dmlx config set drafter <dspine|dflash2|mtp> Set Qwen3.8 speculative drafter
+        \\
+    , .{});
+    return 1;
 }
 
 fn runStatus(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !u8 {
@@ -379,35 +450,52 @@ fn runStatus(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u
         }
     }
 
-    const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/health", .{port});
-    defer allocator.free(url);
-    const res = std.process.run(allocator, io, .{
-        .argv = &.{ "curl", "-fsS", "--max-time", "2", url },
-        .stdout_limit = .limited(1 << 16),
-    }) catch {
-        std.debug.print("dmlx status: NOT RUNNING on http://127.0.0.1:{d}\n  Start with: dmlx serve --port {d}\n", .{ port, port });
-        return 1;
-    };
-    defer allocator.free(res.stdout);
-    defer allocator.free(res.stderr);
+    const def_model = catalog.readConfigString(allocator, "default_model", null);
+    defer if (def_model) |s| allocator.free(s);
+    const q38_drafter = catalog.loadDrafterPref(allocator, "qwen3.8");
+    defer if (q38_drafter) |s| allocator.free(s);
 
-    const ok = switch (res.term) {
-        .exited => |code| code == 0,
-        else => false,
-    };
-    if (!ok) {
-        std.debug.print("dmlx status: NOT RUNNING on http://127.0.0.1:{d}\n  Start with: dmlx serve --port {d}\n", .{ port, port });
+    const running_model = connect_mod.liveServerModel(allocator, io, port);
+    defer if (running_model) |m| allocator.free(m);
+
+    if (running_model == null and !connect_mod.isServerLive(allocator, io, port)) {
+        std.debug.print("dmlx status: NOT RUNNING on http://127.0.0.1:{d}\n", .{port});
+        if (def_model) |m| {
+            std.debug.print("  configured : {s}{s}{s}\n", .{
+                m,
+                if (q38_drafter != null and std.mem.startsWith(u8, m, "qwen3.8-")) " · drafter=" else "",
+                if (q38_drafter != null and std.mem.startsWith(u8, m, "qwen3.8-")) q38_drafter.? else "",
+            });
+        }
+        std.debug.print("  Start with : dmlx serve -d{s}\n", .{if (port == 8080) "" else " --port <n>"});
         return 1;
     }
 
     std.debug.print(
         \\dmlx status: RUNNING on http://127.0.0.1:{d}
-        \\  health    : {s}
+        \\  model     : {s}
         \\  OpenAI    : http://127.0.0.1:{d}/v1/chat/completions
         \\  Responses : http://127.0.0.1:{d}/v1/responses
         \\  Anthropic : http://127.0.0.1:{d}/v1/messages
         \\
-    , .{ port, std.mem.trim(u8, res.stdout, " \r\n\t"), port, port, port });
+    , .{ port, running_model orelse "(non-dmlx process)", port, port, port });
+
+    if (running_model) |rm| {
+        if (def_model) |dm| {
+            const same = blk: {
+                if (std.ascii.eqlIgnoreCase(rm, dm)) break :blk true;
+                if (catalog.find(dm)) |ce| {
+                    if (std.ascii.eqlIgnoreCase(rm, ce.dir_name) or std.ascii.endsWithIgnoreCase(rm, ce.dir_name)) break :blk true;
+                }
+                break :blk false;
+            };
+            if (!same) {
+                std.debug.print("  {s}!{s} config default_model is '{s}' (restart: dmlx stop && dmlx serve -d)\n", .{
+                    tui.cAmber(), tui.cReset(), dm,
+                });
+            }
+        }
+    }
     return 0;
 }
 
@@ -447,7 +535,18 @@ fn runStop(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8)
         std.debug.print("dmlx stop: no server running on http://127.0.0.1:{d}\n", .{port});
         return 1;
     }
-    std.debug.print("dmlx stop: shutdown requested on http://127.0.0.1:{d}\n", .{port});
+
+    // Wait briefly until the listener actually exits so `dmlx stop && dmlx serve -d`
+    // never races with the old process still holding the port.
+    var attempt: usize = 0;
+    while (attempt < 15) : (attempt += 1) {
+        if (!connect_mod.isServerLive(allocator, io, port)) break;
+        std.Io.sleep(io, .fromMilliseconds(200), .awake) catch |err| {
+            std.log.warn("sleep interrupted while waiting for server stop: {}", .{err});
+            break;
+        };
+    }
+    std.debug.print("dmlx stop: stopped server on http://127.0.0.1:{d}\n", .{port});
     return 0;
 }
 
@@ -457,6 +556,17 @@ fn serverLogPath(allocator: std.mem.Allocator) ![]u8 {
 }
 
 fn launchServeDaemon(allocator: std.mem.Allocator, io: std.Io, orig_args: []const [:0]const u8, port: u16) !u8 {
+    // Fail fast if a server is already listening on this port so we don't spawn
+    // a background process that immediately crashes with AddressInUse.
+    if (connect_mod.liveServerModel(allocator, io, port)) |running| {
+        defer allocator.free(running);
+        std.debug.print("dmlx serve: port {d} is already running '{s}'.\n  Restart with: dmlx stop && dmlx serve -d\n", .{ port, running });
+        return 1;
+    } else if (connect_mod.isServerLive(allocator, io, port)) {
+        std.debug.print("dmlx serve: port {d} is already in use by another process (try --port {d})\n", .{ port, port + 1 });
+        return 1;
+    }
+
     const log_path = try serverLogPath(allocator);
     defer allocator.free(log_path);
     if (std.fs.path.dirname(log_path)) |dir| {
@@ -488,11 +598,11 @@ fn launchServeDaemon(allocator: std.mem.Allocator, io: std.Io, orig_args: []cons
     std.debug.print(
         \\dmlx serve started in background (pid {s})
         \\  endpoint : http://127.0.0.1:{d}
-        \\  logs     : {s}  (run: dmlx logs)
-        \\  status   : dmlx status --port {d}
-        \\  stop     : dmlx stop --port {d}
+        \\  logs     : dmlx logs -f   ({s})
+        \\  status   : dmlx status
+        \\  stop     : dmlx stop
         \\
-    , .{ pid, port, log_path, port, port });
+    , .{ pid, port, log_path });
     return 0;
 }
 
@@ -510,13 +620,16 @@ fn appendShellQuoted(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, s: [
 
 fn runLogs(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !u8 {
     var lines_str: []const u8 = "50";
+    var follow = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if ((std.mem.eql(u8, args[i], "-n") or std.mem.eql(u8, args[i], "--lines")) and i + 1 < args.len) {
             i += 1;
             lines_str = args[i];
+        } else if (std.mem.eql(u8, args[i], "-f") or std.mem.eql(u8, args[i], "--follow")) {
+            follow = true;
         } else {
-            std.debug.print("usage: dmlx logs [-n <lines>]\n", .{});
+            std.debug.print("usage: dmlx logs [-n <lines>] [-f|--follow]\n", .{});
             return 1;
         }
     }
@@ -526,6 +639,13 @@ fn runLogs(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8)
         std.debug.print("no background server log yet ({s}). Start one with: dmlx serve -d\n", .{log_path});
         return 1;
     };
+    if (follow) {
+        var child = try std.process.spawn(io, .{
+            .argv = &.{ "tail", "-n", lines_str, "-f", log_path },
+        });
+        _ = try child.wait(io);
+        return 0;
+    }
     const res = try std.process.run(allocator, io, .{
         .argv = &.{ "tail", "-n", lines_str, log_path },
         .stdout_limit = .limited(2 << 20),
@@ -539,7 +659,9 @@ fn runLogs(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8)
 fn runAsk(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !u8 {
     var port: u16 = 8080;
     var max_tokens: usize = 512;
-    var prompt: ?[]const u8 = null;
+    var reasoning: ?[]const u8 = "low";
+    var prompt_buf = std.ArrayList(u8).empty;
+    defer prompt_buf.deinit(allocator);
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -549,27 +671,40 @@ fn runAsk(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) 
         } else if (std.mem.eql(u8, a, "--max-tokens") and i + 1 < args.len) {
             i += 1;
             max_tokens = std.fmt.parseInt(usize, args[i], 10) catch return 1;
-        } else if (!std.mem.startsWith(u8, a, "-") and prompt == null) {
-            prompt = a;
+        } else if (std.mem.eql(u8, a, "--reasoning") and i + 1 < args.len) {
+            i += 1;
+            reasoning = args[i];
+        } else if (std.mem.eql(u8, a, "--no-think")) {
+            reasoning = "none";
+        } else if (!std.mem.startsWith(u8, a, "-")) {
+            if (prompt_buf.items.len > 0) try prompt_buf.append(allocator, ' ');
+            try prompt_buf.appendSlice(allocator, a);
         } else {
-            std.debug.print("usage: dmlx ask \"<prompt>\" [--port <n>] [--max-tokens <n>]\n", .{});
+            std.debug.print("usage: dmlx ask <prompt...> [--port <n>] [--max-tokens <n>] [--reasoning none|low|medium|high] [--no-think]\n", .{});
             return 1;
         }
     }
-    const q = prompt orelse {
-        std.debug.print("usage: dmlx ask \"<prompt>\" [--port <n>] [--max-tokens <n>]\n", .{});
+    if (prompt_buf.items.len == 0) {
+        std.debug.print("usage: dmlx ask <prompt...> [--port <n>] [--max-tokens <n>] [--reasoning none|low|medium|high] [--no-think]\n", .{});
         return 1;
-    };
+    }
 
     var escaped = std.ArrayList(u8).empty;
     defer escaped.deinit(allocator);
-    try root.server.utils.jsonEscapeInto(&escaped, allocator, q);
+    try root.server.utils.jsonEscapeInto(&escaped, allocator, prompt_buf.items);
 
-    const payload = try std.fmt.allocPrint(
-        allocator,
-        "{{\"model\":\"default\",\"messages\":[{{\"role\":\"user\",\"content\":\"{s}\"}}],\"max_tokens\":{d},\"stream\":false}}",
-        .{ escaped.items, max_tokens },
-    );
+    const payload = if (reasoning) |r|
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"model\":\"default\",\"messages\":[{{\"role\":\"user\",\"content\":\"{s}\"}}],\"max_tokens\":{d},\"reasoning_effort\":\"{s}\",\"stream\":false}}",
+            .{ escaped.items, max_tokens, r },
+        )
+    else
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"model\":\"default\",\"messages\":[{{\"role\":\"user\",\"content\":\"{s}\"}}],\"max_tokens\":{d},\"stream\":false}}",
+            .{ escaped.items, max_tokens },
+        );
     defer allocator.free(payload);
 
     const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/v1/chat/completions", .{port});
@@ -609,8 +744,14 @@ fn runAsk(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) 
                     if (c0.object.get("message")) |msg| {
                         if (msg == .object) {
                             if (msg.object.get("content")) |content| {
-                                if (content == .string) {
+                                if (content == .string and content.string.len > 0) {
                                     std.debug.print("{s}\n", .{content.string});
+                                    return 0;
+                                }
+                            }
+                            if (msg.object.get("reasoning_content")) |rc| {
+                                if (rc == .string and rc.string.len > 0) {
+                                    std.debug.print("{s}\n", .{rc.string});
                                     return 0;
                                 }
                             }
@@ -1012,125 +1153,53 @@ fn printUsage() void {
     std.debug.print("dmlx {s}\n\n", .{root.version});
     std.debug.print(
         \\Quick start:
-        \\  dmlx setup                     # 1-command onboarding: model + drafter + coding agents
-        \\  dmlx serve -d                  # start local server in background (auto-picks model & drafter)
+        \\  dmlx setup                     # interactive onboarding: model + drafter + coding agents
+        \\  dmlx serve -d                  # start local server in background (uses ~/.config/dmlx/config.json)
         \\  dmlx ask "hello"               # instant query against the running server
         \\
-        \\Usage:
-        \\  dmlx chat [prompt] [options]
-        \\    --model <path>      Model path or alias (omit to auto-pick best installed model)
-        \\    --prompt <text>     Prompt text
-        \\    --image <path>      Image for a vision prompt (repeatable)
-        \\    --max-tokens <n>    Maximum tokens (default: 256)
-        \\    --temperature <t>   Sampling temperature (default: 0.8)
-        \\    --top-k <k>         Top-k sampling (default: 50)
-        \\    --top-p <p>         Top-p sampling (default: 1.0)
-        \\    --seed <n>          Random seed for sampling (optional)
-        \\    --max-kv-size <v>   KV cache size: "auto" (default) or integer
+        \\Core commands:
+        \\  dmlx setup [model|path] [--dir <path>] [--yes]   Interactive onboarding wizard
+        \\  dmlx serve [model] [-d] [--port <n>] [options]   Start OpenAI/Anthropic/Responses server
+        \\  dmlx status [--port <n>]                         Show running model, endpoints, and config drift
+        \\  dmlx stop [--port <n>]                           Gracefully stop the local server (waits for exit)
+        \\  dmlx ask <prompt...> [--reasoning low|none|...]  One-shot prompt against the running server
+        \\  dmlx logs [-n <lines>] [-f|--follow]             View or follow background server logs
+        \\  dmlx ls  (aliases: list, models)                 List installed/available models & active drafter
+        \\  dmlx pull <alias> [--force] [--no-drafter]       Download model + speculative drafter
+        \\  dmlx connect [--all|<harness>] [--apply]         Wire coding agents (pi, codex, opencode, claude-code, dsh)
+        \\  dmlx config [set <key> <value>]                  Inspect or update ~/.config/dmlx/config.json
+        \\  dmlx doctor                                      Check Apple Silicon, Metal, RAM, and installed models
+        \\  dmlx chat [prompt] [options]                     Direct single-shot CLI generation
+        \\  dmlx version                                     Show version information
         \\
-        \\  dmlx serve [model] [options]  (alias: server)
-        \\    [model] / --model <path>    Model path or alias (omit to auto-pick best installed model)
-        \\    -d, --daemon        Run server in background (logs at ~/.cache/dmlx/server.log)
-        \\    --mlx               Use the MLX-backed engine path
-        \\    --native            Use the native engine (DeepSeek V4; default)
-        \\    --speculative-mtp <n>  Max draft depth (default: auto 7 when drafter installed; 0 disables)
-        \\    --no-speculative    Disable speculative decoding explicitly
-        \\    --port <n>          HTTP port (default: 8080)
-        \\    --max-tokens <n>    Maximum tokens per request (default: 16384)
-        \\    --temperature <t>   Sampling temperature (default: 0.8)
-        \\    --top-k <k>         Top-k sampling (default: 50)
-        \\    --top-p <p>         Top-p sampling (default: 1.0)
-        \\    --max-kv-size <v>   KV cache size: "auto" (default) or integer
-        \\    --system-mem-guard <f>  Shed load when system RAM used ≥ this fraction (default: 0.92, 0 disables)
-        \\    --kv-bits <n>       KV cache quantization: 4, 8, or 16 (default: 4)
-        \\    --kv-strategy <s>   KV cache strategy: standard|paged|quantized|paged_quantized (default: paged_quantized)
-        \\    --kv-quant <q>      KV quantization algorithm: simple|turbo (default: simple);
-        \\                        Inkling: 8|off for 8-bit global-visit KV (default: off)
-        \\    --kv-tier <t>       KV storage tier: ram|ssd (default: ram)
-        \\    --kv-cold-dir <p>   SSD cold-tier directory (required when --kv-tier ssd)
-        \\    --prompt-cache-file <path>  Prompt cache file for KV state persistence
-        \\    --speculative-ngram <n>     Enable speculative decoding with n-gram size
-        \\    --smelt                     Enable Smelt mode (partial expert loading for MoE)
-        \\    --smelt-experts <f>         Fraction of experts to load (default: 1.0, recommend: 0.1)
-        \\    --smelt-strategy <s>        Strategy: "preload" or "stream" (default: "preload")
-        \\    --smelt-cache <n>           Expert cache size in MB for stream mode (default: 0 = Trust OS)
-        \\    --mlock-backbone            Lock backbone weights in RAM (prevents OS eviction, reduces cold-start latency)
-        \\    --prefix-cache-entries <n>  Number of prefix cache entries, 0 to disable (default: 16)
-        \\    --prefix-cache-mb <n>       Prefix state snapshot budget in MiB, 0 to disable (default: 4096)
-        \\    --mlx-cache-limit-mb <n>    MLX buffer cache limit in MiB (default: MLX default; Inkling: min(4096, RAM/8))
+        \\Serve options:
+        \\    [model] / --model <path>    Model path or alias (omit to use default_model in config.json)
+        \\    -d, --daemon                Run server in background (logs at ~/.cache/dmlx/server.log)
+        \\    --port <n>                  HTTP port (default: 8080)
+        \\    --speculative-mtp <n>       Max draft depth (default: auto 7 when drafter installed; 0 disables)
+        \\    --no-speculative            Disable speculative decoding explicitly
+        \\    --max-tokens <n>            Maximum tokens per request (default: 16384)
+        \\    --temperature <t>           Sampling temperature (default: 0.8)
+        \\    --top-k <k> / --top-p <p>   Sampling filters (default: 50 / 1.0)
+        \\    --max-kv-size <v>           KV cache size: "auto" (default) or integer
+        \\    --kv-bits <n>               KV cache quantization: 4, 8, or 16 (default: 4)
+        \\    --kv-strategy <s>           standard|paged|quantized|paged_quantized (default: paged_quantized)
+        \\    --kv-quant <q>              simple|turbo (default: simple); Inkling: 8|off
+        \\    --kv-tier <t>               ram|ssd (default: ram; ssd requires --kv-cold-dir <path>)
+        \\    --system-mem-guard <f>      Shed load when RAM used >= fraction (default: 0.92, 0 disables)
+        \\    --prefix-cache-entries <n>  Prefix cache slots, 0 disables (default: 16)
+        \\    --prefix-cache-mb <n>       Prefix snapshot budget in MiB, 0 disables (default: 4096)
+        \\    --mlx / --native            Engine path (DeepSeek V4 native default)
+        \\    --smelt / --mlock-backbone  MoE partial loading / lock backbone in RAM
         \\    --distributed               Enable distributed tensor parallelism
         \\
-        \\  dmlx benchmark [options]
-        \\    --model <path>      Path to model directory
-        \\    --input-tokens <n>  Number of input tokens (default: 32)
-        \\    --output-tokens <n> Number of output tokens (default: 128)
-        \\    --warmup-runs <n>   Warmup iterations (default: 1)
-        \\    --num-runs <n>      Timed iterations (default: 3)
-        \\
-        \\  dmlx quantize [options]
-        \\    --model <path>      Path to model directory
-        \\    --output <path>     Output path for quantized model
-        \\    --bits <n>          Quantization bits: 4 or 8 (default: 4)
-        \\    --group-size <n>    Quantization group size (default: 64)
-        \\
-        \\  dmlx evaluate [options]
-        \\    --model <path>      Path to model directory
-        \\    --data <path>       Path to evaluation text file
-        \\    --max-tokens <n>    Maximum tokens to evaluate (default: all)
-        \\    --stride <n>        Sliding window stride (default: 512)
-        \\    --context-size <n>  Context window size (default: 1024)
-        \\
-        \\  dmlx lora-train [options]
-        \\    --model <path>      Base model directory
-        \\    --data <path>       Training dataset (JSONL)
-        \\    --output <path>     Output adapter path
-        \\    --rank <r>          LoRA rank (default: 16)
-        \\    --alpha <a>         LoRA alpha (default: 32)
-        \\    --lr <lr>           Learning rate (default: 1e-4)
-        \\    --epochs <n>        Number of epochs (default: 3)
-        \\
-        \\  dmlx jang-convert [options]
-        \\    --model <path>      Path to FP16 model directory
-        \\    --output <path>     Output path for JANG quantized model
-        \\    --profile <name>    JANG profile: 2M|2L|3M|4M|6M
-        \\
-        \\  dmlx image-gen [options]
-        \\    --model <path>      Path to Flux model directory
-        \\    --prompt <text>     Text prompt for image generation
-        \\    --height <n>        Image height (default: 512)
-        \\    --width <n>         Image width (default: 512)
-        \\    --steps <n>         Denoising steps (default: 20)
-        \\    --output <path>     Output image path
-        \\
-        \\  dmlx setup [model|local-path] [--dir <models-root>] [--yes]
-        \\    1-command onboarding: pick model dir, reuse local or pull (+ progress bar), wire agents
-        \\
-        \\  dmlx pull <alias> [--force] [--no-drafter]
-        \\    Download a registered model (+ its speculative drafter) from Hugging Face
-        \\
-        \\  dmlx ls  (aliases: list, models)
-        \\    List installed and available models with RAM & speculative drafter status
-        \\
-        \\  dmlx ask "<prompt>" [--port <n>] [--max-tokens <n>]
-        \\    Send a one-shot prompt to a running `dmlx serve` instance (no model reload)
-        \\
-        \\  dmlx status [--port <n>]
-        \\    Check whether a local dmlx server is running and show its active model & endpoints
-        \\
-        \\  dmlx stop [--port <n>]
-        \\    Gracefully stop a running local `dmlx serve` instance
-        \\
-        \\  dmlx logs [-n <lines>]
-        \\    Show recent logs from a background `dmlx serve -d` daemon
-        \\
-        \\  dmlx doctor
-        \\    Check hardware, Metal, runtime, and installed models
-        \\
-        \\  dmlx connect [--all|claude-code|codex|pi|opencode|aider|cline|dsh] [--model <name>] [--apply] [--port <n>]
-        \\    Show or write the config that points coding agents at dmlx serve
-        \\
-        \\  dmlx version
-        \\    Show version information
+        \\Model tools:
+        \\  dmlx benchmark --model <path> [--input-tokens <n>] [--output-tokens <n>]
+        \\  dmlx quantize --model <path> --output <path> [--bits 4|8] [--group-size 64]
+        \\  dmlx evaluate --model <path> --data <path>
+        \\  dmlx lora-train --model <path> --data <path> --output <path>
+        \\  dmlx jang-convert --model <path> --output <path> --profile 2M|2L|3M|4M|6M
+        \\  dmlx image-gen --model <path> --prompt <text> --output <path>
         \\
     , .{});
 }

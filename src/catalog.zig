@@ -469,12 +469,19 @@ pub fn defaultInstalledChatModel(allocator: std.mem.Allocator, io: std.Io) !?str
 
 /// Print a compact Ollama-style table of registered models and their local
 /// install / companion-drafter status (`dmlx ls` / `dmlx list` / `dmlx models`).
+/// Marks the configured `default_model` and honors `drafters.qwen3.8` from
+/// `~/.config/dmlx/config.json`.
 pub fn printList(allocator: std.mem.Allocator, io: std.Io) !void {
-    std.debug.print("\n  {s:<34} {s:<11} {s:>7}  {s:<22} {s}\n", .{
+    const saved_default = readConfigString(allocator, "default_model", null);
+    defer if (saved_default) |s| allocator.free(s);
+    const saved_q38_drafter = loadDrafterPref(allocator, "qwen3.8");
+    defer if (saved_q38_drafter) |s| allocator.free(s);
+
+    std.debug.print("\n  {s:<34} {s:<11} {s:>7}  {s:<24} {s}\n", .{
         "MODEL", "STATUS", "SIZE", "DRAFTER", "NOTES",
     });
-    std.debug.print("  {s:<34} {s:<11} {s:>7}  {s:<22} {s}\n", .{
-        "----------------------------------", "-----------", "-------", "----------------------", "-----",
+    std.debug.print("  {s:<34} {s:<11} {s:>7}  {s:<24} {s}\n", .{
+        "----------------------------------", "-----------", "-------", "------------------------", "-----",
     });
     var installed_chat: usize = 0;
     for (&entries) |*e| {
@@ -487,8 +494,27 @@ pub fn printList(allocator: std.mem.Allocator, io: std.Io) !void {
             "available";
         if (std.mem.eql(u8, status, "installed")) installed_chat += 1;
 
+        const is_default = if (saved_default) |d| std.ascii.eqlIgnoreCase(d, e.alias) else false;
+        var model_buf: [40]u8 = undefined;
+        const model_col: []const u8 = if (is_default)
+            (std.fmt.bufPrint(&model_buf, "* {s}", .{e.alias}) catch e.alias)
+        else
+            (std.fmt.bufPrint(&model_buf, "  {s}", .{e.alias}) catch e.alias);
+
+        // Resolve the effective drafter alias for this model (honoring
+        // `drafters.qwen3.8` in ~/.config/dmlx/config.json for Qwen3.8).
+        const eff_comp: ?[]const u8 = if (std.mem.startsWith(u8, e.alias, "qwen3.8-")) blk: {
+            if (saved_q38_drafter) |pref| {
+                if (std.ascii.eqlIgnoreCase(pref, "none")) break :blk null;
+                if (std.ascii.eqlIgnoreCase(pref, "dflash2")) break :blk "qwen3.8-27b-dflash2";
+                if (std.ascii.eqlIgnoreCase(pref, "mtp")) break :blk "qwen3.8-27b-mtp-4bit";
+                if (std.ascii.eqlIgnoreCase(pref, "dspine")) break :blk "qwen3.8-27b-dspine";
+            }
+            break :blk e.companion;
+        } else e.companion;
+
         var drafter_buf: [64]u8 = undefined;
-        const drafter_str: []const u8 = if (e.companion) |comp_alias| blk: {
+        const drafter_str: []const u8 = if (eff_comp) |comp_alias| blk: {
             if (find(comp_alias)) |comp| {
                 const cp_opt = try installedPath(allocator, io, comp);
                 defer if (cp_opt) |cp| allocator.free(cp);
@@ -499,10 +525,10 @@ pub fn printList(allocator: std.mem.Allocator, io: std.Io) !void {
                 }) catch comp.alias;
             }
             break :blk comp_alias;
-        } else "-";
+        } else if (std.mem.startsWith(u8, e.alias, "qwen3.8-")) "disabled (config)" else "-";
 
-        std.debug.print("  {s:<34} {s:<11} {d:>5.1}GB  {s:<22} {s}\n", .{
-            e.alias,
+        std.debug.print("{s:<36} {s:<11} {d:>5.1}GB  {s:<24} {s}\n", .{
+            model_col,
             status,
             e.approx_size_gb,
             drafter_str,
@@ -510,9 +536,11 @@ pub fn printList(allocator: std.mem.Allocator, io: std.Io) !void {
         });
     }
     if (installed_chat == 0) {
-        std.debug.print("\nNo models installed yet. Start with:\n  dmlx pull qwen4-35b-a3b-4bit && dmlx serve\n\n", .{});
+        std.debug.print("\nNo models installed yet. Start with:\n  dmlx setup\n\n", .{});
+    } else if (saved_default) |d| {
+        std.debug.print("\n* default model ({s}) — start with: dmlx serve -d\n\n", .{d});
     } else {
-        std.debug.print("\nStart serving with: dmlx serve [model]\n\n", .{});
+        std.debug.print("\nStart serving with: dmlx serve -d   (or configure defaults: dmlx setup)\n\n", .{});
     }
 }
 

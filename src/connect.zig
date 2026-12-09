@@ -60,12 +60,12 @@ const agentModelAlias = "qwen3.8-27b-super-adapter-4bit";
 
 const ModelNote =
     \\
-    \\Recommended server side (speculative drafter auto-enables when installed):
-    \\  DMLX_CHAT_REASONING_EFFORT=low dmlx serve qwen4-35b-a3b-4bit --port {d}
+    \\Recommended server side (speculative drafter auto-enables from ~/.config/dmlx/config.json):
+    \\  dmlx serve -d --port {d}
     \\
     \\Flagship local agent models:
-    \\  - qwen4-35b-a3b-4bit (~8 GB RSS, 123–138 tok/s with auto-pulled DFlash2)
-    \\  - {s} (27B dense + auto-pulled DSpine, 52–62 tok/s)
+    \\  - qwen4-35b-a3b-4bit (~8 GB RSS, hybrid MoE + DFlash2)
+    \\  - {s} (27B dense agent-tuned + DSpine)
     \\
 ;
 
@@ -123,8 +123,15 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
         } else if (!apply) {
             std.debug.print("  run 'dmlx connect --all --apply' to write all {d} detected configs.\n", .{wired});
         } else {
-            if (isServerLive(allocator, io, port)) {
-                std.debug.print("  server: RUNNING on http://127.0.0.1:{d} (ready — try: dmlx ask \"hello\")\n", .{port});
+            if (liveServerModel(allocator, io, port)) |running| {
+                defer allocator.free(running);
+                if (std.ascii.eqlIgnoreCase(running, model_id)) {
+                    std.debug.print("  server: RUNNING {s} on http://127.0.0.1:{d} (ready — try: dmlx ask \"hello\")\n", .{ running, port });
+                } else {
+                    std.debug.print("  server: running {s} on :{d} (configured: {s}) — restart: dmlx stop && dmlx serve -d\n", .{ running, port, model_id });
+                }
+            } else if (isServerLive(allocator, io, port)) {
+                std.debug.print("  server: port {d} is in use by another process\n", .{port});
             } else {
                 std.debug.print("  server: not running yet — start with: dmlx serve -d --port {d}\n", .{port});
             }
@@ -310,10 +317,10 @@ fn connectCompact(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u1
                 try std.fmt.allocPrint(allocator, "{s}/.pi/agent/models.json", .{home});
             defer allocator.free(path);
             if (apply) {
-                try applyPiQuiet(allocator, io, path, port);
-                std.debug.print("    ok  pi           -> {s}\n", .{path});
+                try applyPiQuiet(allocator, io, path, port, model_id);
+                std.debug.print("  ok  pi           -> {s}\n", .{path});
             } else {
-                std.debug.print("    --  pi           ({s})\n", .{path});
+                std.debug.print("  --  pi           ({s})\n", .{path});
             }
         },
         .opencode => {
@@ -346,8 +353,8 @@ fn applyCodexQuiet(allocator: std.mem.Allocator, io: std.Io, path: []const u8, p
     return applyCodexImpl(allocator, io, path, port, false);
 }
 
-fn applyPiQuiet(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16) !void {
-    try applyPiImpl(allocator, io, path, port, false);
+fn applyPiQuiet(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16, model_id: []const u8) !void {
+    try applyPiImpl(allocator, io, path, port, model_id, false);
 }
 
 fn applyOpenCodeQuiet(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16, model_id: []const u8) !void {
@@ -424,7 +431,7 @@ fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, m
                 else
                     try std.fmt.allocPrint(allocator, "{s}/.pi/agent/models.json", .{home});
                 defer allocator.free(path);
-                try applyPi(allocator, io, path, port);
+                try applyPi(allocator, io, path, port, model_id);
             } else {
                 std.debug.print("  (or run with --apply to merge providers.dmlx into ~/.pi/agent/models.json)\n", .{});
             }
@@ -721,11 +728,11 @@ fn applyCodexImpl(allocator: std.mem.Allocator, io: std.Io, path: []const u8, po
 
 /// Merge `providers.dmlx` into pi's `models.json` while preserving other user
 /// providers and backing up any pre-existing file before first modification.
-fn applyPi(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16) !void {
-    try applyPiImpl(allocator, io, path, port, true);
+fn applyPi(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16, model_id: []const u8) !void {
+    try applyPiImpl(allocator, io, path, port, model_id, true);
 }
 
-fn applyPiImpl(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16, verbose: bool) !void {
+fn applyPiImpl(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16, model_id: []const u8, verbose: bool) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const json_alloc = arena.allocator();
@@ -749,21 +756,30 @@ fn applyPiImpl(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port:
         providers_gop.value_ptr.* = .{ .object = std.json.ObjectMap.empty };
     }
 
+    // Ensure the user's selected default model is listed first, followed by
+    // the remaining flagship local models without duplicates.
+    const pi_catalog = [_]struct { id: []const u8, name: []const u8, ctx: i64, max_out: i64 }{
+        .{ .id = "qwen4-35b-a3b-4bit", .name = "Qwen4-35B-A3B 4bit (local)", .ctx = 131072, .max_out = 16384 },
+        .{ .id = "qwen3.8-27b-4bit", .name = "Qwen3.8-27B 4bit (local)", .ctx = 40960, .max_out = 16384 },
+        .{ .id = agentModelAlias, .name = "Qwen3.8-27B 4bit super-adapter (local)", .ctx = 40960, .max_out = 16384 },
+        .{ .id = "inkling-2-mini-4bit", .name = "Inkling-2-Mini 4bit (local)", .ctx = 32768, .max_out = 16384 },
+    };
     var models = std.json.Array.init(json_alloc);
-    try models.append(try makePiModel(
-        json_alloc,
-        "qwen4-35b-a3b-4bit",
-        "Qwen4-35B-A3B 4bit (local)",
-        131072,
-        16384,
-    ));
-    try models.append(try makePiModel(
-        json_alloc,
-        agentModelAlias,
-        "Qwen3.8-27B 4bit super-adapter (local)",
-        40960,
-        16384,
-    ));
+    var added_primary = false;
+    for (pi_catalog) |entry| {
+        if (std.ascii.eqlIgnoreCase(entry.id, model_id)) {
+            try models.append(try makePiModel(json_alloc, entry.id, entry.name, entry.ctx, entry.max_out));
+            added_primary = true;
+            break;
+        }
+    }
+    if (!added_primary and model_id.len > 0) {
+        try models.append(try makePiModel(json_alloc, model_id, model_id, 40960, 16384));
+    }
+    for (pi_catalog) |entry| {
+        if (std.ascii.eqlIgnoreCase(entry.id, model_id)) continue;
+        try models.append(try makePiModel(json_alloc, entry.id, entry.name, entry.ctx, entry.max_out));
+    }
 
     var provider = std.json.ObjectMap.empty;
     const base_url = try std.fmt.allocPrint(json_alloc, "http://127.0.0.1:{d}/v1", .{port});
@@ -833,11 +849,12 @@ test "applyPi creates and merges models.json while preserving existing providers
     };
 
     const models_path = tmp_dir ++ "/models.json";
-    try applyPi(allocator, io, models_path, 8089);
+    try applyPi(allocator, io, models_path, 8089, "qwen3.8-27b-4bit");
 
     const first = try std.Io.Dir.cwd().readFileAlloc(io, models_path, allocator, .limited(1 << 16));
     defer allocator.free(first);
     try std.testing.expect(std.mem.indexOf(u8, first, "http://127.0.0.1:8089/v1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "\"qwen3.8-27b-4bit\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, first, "qwen4-35b-a3b-4bit") != null);
     try std.testing.expect(std.mem.indexOf(u8, first, agentModelAlias) != null);
 
@@ -846,7 +863,7 @@ test "applyPi creates and merges models.json while preserving existing providers
         \\{"providers":{"custom":{"baseUrl":"http://localhost:9999/v1","api":"openai-completions","apiKey":"k","models":[{"id":"m"}]}}}
     ;
     try writeFileAll(allocator, io, models_path, existing);
-    try applyPi(allocator, io, models_path, 8090);
+    try applyPi(allocator, io, models_path, 8090, "qwen4-35b-a3b-4bit");
 
     const merged = try std.Io.Dir.cwd().readFileAlloc(io, models_path, allocator, .limited(1 << 16));
     defer allocator.free(merged);
