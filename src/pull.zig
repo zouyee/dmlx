@@ -13,6 +13,7 @@
 /// verification after each download.
 const std = @import("std");
 const catalog = @import("catalog.zig");
+const tui = @import("tui.zig");
 
 const HF_API = "https://huggingface.co/api/models";
 const HF_RESOLVE = "https://huggingface.co";
@@ -51,9 +52,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
             alias = arg;
         }
     }
+    // When invoked with no model argument, read `default_model` (and its
+    // configured drafter) from `~/.config/dmlx/config.json` and resume/download
+    // whichever pieces are missing or incomplete.
+    var saved_alias_owned: ?[]u8 = null;
+    defer if (saved_alias_owned) |s| allocator.free(s);
+    const from_config = alias == null;
+    if (alias == null) {
+        if (catalog.readConfigString(allocator, "default_model", null)) |saved| {
+            saved_alias_owned = saved;
+            alias = saved;
+        }
+    }
+
     const pa = PullArgs{
         .alias = alias orelse {
-            std.log.err("usage: dmlx pull <model-alias> [--force] [--no-drafter]", .{});
+            std.log.err("usage: dmlx pull [model-alias] [--force] [--no-drafter]", .{});
             printAvailable();
             return error.MissingAlias;
         },
@@ -67,27 +81,78 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
         return error.UnknownModel;
     };
 
-    try pullEntry(allocator, io, entry, pa.force);
+    if (from_config) {
+        std.debug.print("\n{s}◆{s}  {s}dmlx pull{s} {s}(~/.config/dmlx/config.json){s}\n", .{
+            tui.cCyan(), tui.cReset(), tui.cBold(), tui.cReset(), tui.cDim(), tui.cReset(),
+        });
+    } else {
+        std.debug.print("\n{s}◆{s}  {s}dmlx pull{s}\n", .{
+            tui.cCyan(), tui.cReset(), tui.cBold(), tui.cReset(),
+        });
+    }
 
-    // Pull the paired speculative drafter automatically for standalone chat
-    // models so `dmlx serve` runs at full speculative speed without a second
-    // manual download step.
+    var any_downloaded = false;
+    const role_label: []const u8 = if (entry.role == .mtp_drafter) "drafter" else "model  ";
+    if (!pa.force) {
+        if (try catalog.installedPath(allocator, io, entry)) |existing| {
+            defer allocator.free(existing);
+            if (catalog.isCompleteInstall(io, existing, entry)) {
+                var disp_buf: [256]u8 = undefined;
+                const disp = formatDisplayPath(&disp_buf, existing, entry.hf_repo);
+                std.debug.print("  {s}✓{s} {s}  {s}{s:<28}{s}  {s}{s}{s}\n", .{
+                    tui.cGreen(), tui.cReset(), role_label, tui.cBold(), entry.alias, tui.cReset(), tui.cDim(), disp, tui.cReset(),
+                });
+            } else {
+                std.debug.print("  {s}↓{s} {s}  {s}{s:<28}{s}  {s}resuming...{s}\n", .{
+                    tui.cCyan(), tui.cReset(), role_label, tui.cBold(), entry.alias, tui.cReset(), tui.cDim(), tui.cReset(),
+                });
+                try pullEntry(allocator, io, entry, false);
+                any_downloaded = true;
+            }
+        } else {
+            std.debug.print("  {s}↓{s} {s}  {s}{s:<28}{s}  {s}downloading ~{d:.1} GB...{s}\n", .{
+                tui.cCyan(), tui.cReset(), role_label, tui.cBold(), entry.alias, tui.cReset(), tui.cDim(), entry.approx_size_gb, tui.cReset(),
+            });
+            try pullEntry(allocator, io, entry, false);
+            any_downloaded = true;
+        }
+    } else {
+        std.debug.print("  {s}↓{s} {s}  {s}{s:<28}{s}  {s}re-downloading...{s}\n", .{
+            tui.cCyan(), tui.cReset(), role_label, tui.cBold(), entry.alias, tui.cReset(), tui.cDim(), tui.cReset(),
+        });
+        try pullEntry(allocator, io, entry, true);
+        any_downloaded = true;
+    }
+
+    // Pull the configured speculative drafter automatically for standalone chat
+    // models (honoring `drafters.qwen3.8` in ~/.config/dmlx/config.json) so
+    // `dmlx serve` runs at full speculative speed without a second step.
     if (entry.role == .chat_model and pa.with_drafter) {
-        if (entry.companion) |comp| {
+        if (catalog.effectiveDrafterAlias(allocator, entry)) |comp| {
             if (catalog.find(comp)) |comp_entry| {
                 if (comp_entry.role == .mtp_drafter) {
                     const existing = try catalog.installedPath(allocator, io, comp_entry);
                     if (existing) |p| {
                         defer allocator.free(p);
                         if (!pa.force and catalog.isCompleteInstall(io, p, comp_entry)) {
-                            std.debug.print("speculative drafter {s} already installed at {s}\n", .{ comp_entry.alias, p });
+                            var disp_buf: [256]u8 = undefined;
+                            const disp = formatDisplayPath(&disp_buf, p, comp_entry.hf_repo);
+                            std.debug.print("  {s}✓{s} drafter  {s}{s:<28}{s}  {s}{s}{s}\n", .{
+                                tui.cGreen(), tui.cReset(), tui.cBold(), comp_entry.alias, tui.cReset(), tui.cDim(), disp, tui.cReset(),
+                            });
                         } else {
-                            std.debug.print("pulling companion speculative drafter: {s}\n", .{comp_entry.alias});
+                            std.debug.print("  {s}↓{s} drafter  {s}{s:<28}{s}  {s}resuming...{s}\n", .{
+                                tui.cCyan(), tui.cReset(), tui.cBold(), comp_entry.alias, tui.cReset(), tui.cDim(), tui.cReset(),
+                            });
                             try pullEntry(allocator, io, comp_entry, pa.force);
+                            any_downloaded = true;
                         }
                     } else {
-                        std.debug.print("pulling companion speculative drafter: {s} (pass --no-drafter to skip)\n", .{comp_entry.alias});
+                        std.debug.print("  {s}↓{s} drafter  {s}{s:<28}{s}  {s}downloading ~{d:.1} GB...{s}\n", .{
+                            tui.cCyan(), tui.cReset(), tui.cBold(), comp_entry.alias, tui.cReset(), tui.cDim(), comp_entry.approx_size_gb, tui.cReset(),
+                        });
                         try pullEntry(allocator, io, comp_entry, pa.force);
+                        any_downloaded = true;
                     }
                 }
             }
@@ -95,8 +160,29 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     }
 
     if (entry.role == .chat_model) {
-        std.debug.print("\nready! start serving with:\n  dmlx serve {s}\n", .{entry.alias});
+        if (any_downloaded) {
+            std.debug.print("\n  {s}Next:{s} dmlx serve -d\n\n", .{ tui.cBold(), tui.cReset() });
+        } else {
+            std.debug.print("\n  {s}Next:{s} dmlx serve -d   {s}(re-download: dmlx pull --force){s}\n\n", .{
+                tui.cBold(), tui.cReset(), tui.cDim(), tui.cReset(),
+            });
+        }
     }
+}
+
+/// Format an installed model path concisely for terminal display: collapse
+/// `$HOME` to `~` and replace long HF Hub snapshot hashes with `HF cache (<repo>)`.
+fn formatDisplayPath(buf: []u8, path: []const u8, hf_repo: []const u8) []const u8 {
+    if (std.mem.indexOf(u8, path, "/.cache/huggingface/hub/") != null) {
+        return std.fmt.bufPrint(buf, "HF cache ({s})", .{hf_repo}) catch path;
+    }
+    if (std.c.getenv("HOME")) |home_c| {
+        const home = std.mem.span(home_c);
+        if (home.len > 0 and std.mem.startsWith(u8, path, home)) {
+            return std.fmt.bufPrint(buf, "~{s}", .{path[home.len..]}) catch path;
+        }
+    }
+    return path;
 }
 
 fn pullEntry(allocator: std.mem.Allocator, io: std.Io, entry: *const catalog.Entry, force: bool) !void {
@@ -147,10 +233,19 @@ fn pullEntry(allocator: std.mem.Allocator, io: std.Io, entry: *const catalog.Ent
     });
     try std.Io.Dir.cwd().createDirPath(io, dest_dir);
 
+    // Download weights and auxiliary files first, then commit manifest files
+    // (`config.json`, `model.safetensors.index.json`) last so an interrupted
+    // download is never mistaken for a complete installation.
     var done: usize = 0;
     var done_bytes: u64 = 0;
     for (parsed_tree.value) |fe| {
-        if (!wantFile(fe)) continue;
+        if (!wantFile(fe) or isManifestFile(fe.path)) continue;
+        done += 1;
+        try downloadFile(allocator, io, entry, dest_dir, fe, done, file_count, done_bytes, total_bytes, force);
+        done_bytes += fe.size;
+    }
+    for (parsed_tree.value) |fe| {
+        if (!wantFile(fe) or !isManifestFile(fe.path)) continue;
         done += 1;
         try downloadFile(allocator, io, entry, dest_dir, fe, done, file_count, done_bytes, total_bytes, force);
         done_bytes += fe.size;
@@ -168,6 +263,11 @@ fn pullEntry(allocator: std.mem.Allocator, io: std.Io, entry: *const catalog.Ent
             .{dest_dir},
         );
     }
+}
+
+fn isManifestFile(path: []const u8) bool {
+    return std.mem.eql(u8, path, "config.json") or
+        std.mem.eql(u8, path, "model.safetensors.index.json");
 }
 
 /// Skip directories and repo metadata that serve no purpose at runtime.

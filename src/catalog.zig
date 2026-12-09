@@ -387,14 +387,38 @@ fn hfHubSnapshotPath(allocator: std.mem.Allocator, io: std.Io, home: []const u8,
     return null;
 }
 
-/// True when every required file of the entry exists under `dir_path`.
+/// True when every required file of the entry exists under `dir_path` and no
+/// unfinished `.part` download files remain in the directory.
 pub fn isCompleteInstall(io: std.Io, dir_path: []const u8, entry: *const Entry) bool {
     var buf: [4096]u8 = undefined;
     for (entry.required_files) |rel| {
         const p = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir_path, rel }) catch return false;
         std.Io.Dir.accessAbsolute(io, p, .{}) catch return false;
     }
+    var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch return true;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |item| {
+        if (std.mem.endsWith(u8, item.name, ".part")) return false;
+    }
     return true;
+}
+
+/// Resolve the effective speculative drafter alias for `entry`, honoring
+/// `drafters.qwen3.8` in `~/.config/dmlx/config.json` for Qwen3.8 models and
+/// falling back to `entry.companion`. Returns null when explicitly disabled
+/// (`"none"`) or when the model has no companion drafter.
+pub fn effectiveDrafterAlias(allocator: std.mem.Allocator, entry: *const Entry) ?[]const u8 {
+    if (std.mem.startsWith(u8, entry.alias, "qwen3.8-")) {
+        if (loadDrafterPref(allocator, "qwen3.8")) |pref| {
+            defer allocator.free(pref);
+            if (std.ascii.eqlIgnoreCase(pref, "none")) return null;
+            if (std.ascii.eqlIgnoreCase(pref, "dflash2")) return "qwen3.8-27b-dflash2";
+            if (std.ascii.eqlIgnoreCase(pref, "mtp")) return "qwen3.8-27b-mtp-4bit";
+            if (std.ascii.eqlIgnoreCase(pref, "dspine")) return "qwen3.8-27b-dspine";
+        }
+    }
+    return entry.companion;
 }
 
 /// Resolve a `--model` argument. Existing filesystem paths pass through
@@ -474,8 +498,6 @@ pub fn defaultInstalledChatModel(allocator: std.mem.Allocator, io: std.Io) !?str
 pub fn printList(allocator: std.mem.Allocator, io: std.Io) !void {
     const saved_default = readConfigString(allocator, "default_model", null);
     defer if (saved_default) |s| allocator.free(s);
-    const saved_q38_drafter = loadDrafterPref(allocator, "qwen3.8");
-    defer if (saved_q38_drafter) |s| allocator.free(s);
 
     std.debug.print("\n  {s:<34} {s:<11} {s:>7}  {s:<24} {s}\n", .{
         "MODEL", "STATUS", "SIZE", "DRAFTER", "NOTES",
@@ -501,17 +523,7 @@ pub fn printList(allocator: std.mem.Allocator, io: std.Io) !void {
         else
             (std.fmt.bufPrint(&model_buf, "  {s}", .{e.alias}) catch e.alias);
 
-        // Resolve the effective drafter alias for this model (honoring
-        // `drafters.qwen3.8` in ~/.config/dmlx/config.json for Qwen3.8).
-        const eff_comp: ?[]const u8 = if (std.mem.startsWith(u8, e.alias, "qwen3.8-")) blk: {
-            if (saved_q38_drafter) |pref| {
-                if (std.ascii.eqlIgnoreCase(pref, "none")) break :blk null;
-                if (std.ascii.eqlIgnoreCase(pref, "dflash2")) break :blk "qwen3.8-27b-dflash2";
-                if (std.ascii.eqlIgnoreCase(pref, "mtp")) break :blk "qwen3.8-27b-mtp-4bit";
-                if (std.ascii.eqlIgnoreCase(pref, "dspine")) break :blk "qwen3.8-27b-dspine";
-            }
-            break :blk e.companion;
-        } else e.companion;
+        const eff_comp = effectiveDrafterAlias(allocator, e);
 
         var drafter_buf: [64]u8 = undefined;
         const drafter_str: []const u8 = if (eff_comp) |comp_alias| blk: {

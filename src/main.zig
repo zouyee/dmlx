@@ -1165,7 +1165,7 @@ fn printUsage() void {
         \\  dmlx ask <prompt...> [--reasoning low|none|...]  One-shot prompt against the running server
         \\  dmlx logs [-n <lines>] [-f|--follow]             View or follow background server logs
         \\  dmlx ls  (aliases: list, models)                 List installed/available models & active drafter
-        \\  dmlx pull <alias> [--force] [--no-drafter]       Download model + speculative drafter
+        \\  dmlx pull [alias] [--force] [--no-drafter]       Download or resume configured model + drafter
         \\  dmlx connect [--all|<harness>] [--apply]         Wire coding agents (pi, codex, opencode, claude-code, dsh)
         \\  dmlx config [set <key> <value>]                  Inspect or update ~/.config/dmlx/config.json
         \\  dmlx doctor                                      Check Apple Silicon, Metal, RAM, and installed models
