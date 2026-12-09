@@ -111,20 +111,20 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     if (connect_all) {
         var wired: usize = 0;
         const auto_harnesses = [_]Harness{ .claude_code, .codex, .pi, .opencode, .dsh };
+        std.debug.print("  coding agents (model: {s}, http://127.0.0.1:{d}):\n", .{ model_id, port });
         for (auto_harnesses) |h| {
             if (try which(allocator, io, h.cli())) {
-                _ = try connectOne(allocator, io, h, port, model_id, apply);
+                try connectCompact(allocator, io, h, port, model_id, apply);
                 wired += 1;
             }
         }
         if (wired == 0) {
-            std.debug.print("no supported agent CLIs detected (claude, codex, pi, opencode, dsh).\nRun 'dmlx connect <name>' for manual snippets.\n", .{});
+            std.debug.print("    (none detected — run 'dmlx connect <name>' for manual snippets)\n", .{});
         } else if (!apply) {
-            std.debug.print("\nRe-run with 'dmlx connect --all --apply' to write all {d} detected configs (model: {s}).\n", .{ wired, model_id });
+            std.debug.print("  run 'dmlx connect --all --apply' to write all {d} detected configs.\n", .{wired});
         } else {
-            std.debug.print("\nWired {d} detected agent harness(es) to http://127.0.0.1:{d} (model: {s}).\n", .{ wired, port, model_id });
             if (isServerLive(allocator, io, port)) {
-                std.debug.print("  server: RUNNING on http://127.0.0.1:{d} (ready to use!)\n", .{port});
+                std.debug.print("  server: RUNNING on http://127.0.0.1:{d} (ready — try: dmlx ask \"hello\")\n", .{port});
             } else {
                 std.debug.print("  server: not running yet — start with: dmlx serve -d --port {d}\n", .{port});
             }
@@ -158,7 +158,7 @@ fn usage() u8 {
     return 1;
 }
 
-fn isServerLive(allocator: std.mem.Allocator, io: std.Io, port: u16) bool {
+pub fn isServerLive(allocator: std.mem.Allocator, io: std.Io, port: u16) bool {
     const url = std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/health", .{port}) catch return false;
     defer allocator.free(url);
     const res = std.process.run(allocator, io, .{
@@ -216,6 +216,83 @@ fn backupIfMissing(allocator: std.mem.Allocator, io: std.Io, path: []const u8, t
     }
     try writeFileAll(allocator, io, backup, text);
     std.debug.print("  backup: {s}\n", .{backup});
+}
+
+/// Concise 1-line-per-harness output used by `--all` so wiring 5 agents does
+/// not spam 80+ lines of repetitive manual snippets.
+fn connectCompact(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, model_id: []const u8, apply: bool) !void {
+    var home_buf: [4096]u8 = undefined;
+    const home = try homeDir(&home_buf);
+    switch (h) {
+        .claude_code => {
+            const path = try std.fmt.allocPrint(allocator, "{s}/.claude/settings.json", .{home});
+            defer allocator.free(path);
+            if (apply) {
+                try applyClaudeCodeQuiet(allocator, io, path, port, model_id);
+                std.debug.print("    ok  claude-code  -> {s}\n", .{path});
+            } else {
+                std.debug.print("    --  claude-code  ({s})\n", .{path});
+            }
+        },
+        .codex => {
+            const path = try std.fmt.allocPrint(allocator, "{s}/.codex/config.toml", .{home});
+            defer allocator.free(path);
+            if (apply) {
+                const changed = try applyCodexQuiet(allocator, io, path, port);
+                std.debug.print("    ok  codex        -> {s}{s}\n", .{ path, if (changed) "" else " (already configured)" });
+            } else {
+                std.debug.print("    --  codex        ({s})\n", .{path});
+            }
+        },
+        .pi => {
+            const path = if (std.c.getenv("PI_CODING_AGENT_DIR")) |dir_c|
+                try std.fmt.allocPrint(allocator, "{s}/models.json", .{std.mem.span(dir_c)})
+            else
+                try std.fmt.allocPrint(allocator, "{s}/.pi/agent/models.json", .{home});
+            defer allocator.free(path);
+            if (apply) {
+                try applyPiQuiet(allocator, io, path, port);
+                std.debug.print("    ok  pi           -> {s}\n", .{path});
+            } else {
+                std.debug.print("    --  pi           ({s})\n", .{path});
+            }
+        },
+        .opencode => {
+            const path = try std.fmt.allocPrint(allocator, "{s}/.config/opencode/opencode.json", .{home});
+            defer allocator.free(path);
+            if (apply) {
+                try applyOpenCodeQuiet(allocator, io, path, port, model_id);
+                std.debug.print("    ok  opencode     -> {s}\n", .{path});
+            } else {
+                std.debug.print("    --  opencode     ({s})\n", .{path});
+            }
+        },
+        .dsh => {
+            if (apply) {
+                try applyDshImpl(allocator, io, home, port, model_id, false);
+                std.debug.print("    ok  dsh          -> {s}/.dsh/profiles/{{web,headless,dsh-tui}}/cordis.patch.yml\n", .{home});
+            } else {
+                std.debug.print("    --  dsh          ({s}/.dsh/profiles/...)\n", .{home});
+            }
+        },
+        else => {},
+    }
+}
+
+fn applyClaudeCodeQuiet(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16, model_id: []const u8) !void {
+    try applyClaudeCodeImpl(allocator, io, path, port, model_id, false);
+}
+
+fn applyCodexQuiet(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16) !bool {
+    return applyCodexImpl(allocator, io, path, port, false);
+}
+
+fn applyPiQuiet(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16) !void {
+    try applyPiImpl(allocator, io, path, port, false);
+}
+
+fn applyOpenCodeQuiet(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16, model_id: []const u8) !void {
+    try applyOpenCodeImpl(allocator, io, path, port, model_id, false);
 }
 
 fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, model_id: []const u8, apply: bool) !u8 {
@@ -363,6 +440,10 @@ fn connectOne(allocator: std.mem.Allocator, io: std.Io, h: Harness, port: u16, m
 /// Write the dsh profile patch (dmlx provider + default model) for the
 /// web/headless/dsh-tui profiles, backing up any existing patch file.
 fn applyDsh(allocator: std.mem.Allocator, io: std.Io, home: []const u8, port: u16) !void {
+    try applyDshImpl(allocator, io, home, port, agentModelAlias, true);
+}
+
+fn applyDshImpl(allocator: std.mem.Allocator, io: std.Io, home: []const u8, port: u16, model_id: []const u8, verbose: bool) !void {
     const profiles = [_][]const u8{ "web", "headless", "dsh-tui" };
     for (profiles) |profile| {
         const dir = try std.fmt.allocPrint(allocator, "{s}/.dsh/profiles/{s}", .{ home, profile });
@@ -395,39 +476,43 @@ fn applyDsh(allocator: std.mem.Allocator, io: std.Io, home: []const u8, port: u1
         ;
         const patch = try std.fmt.allocPrint(allocator,
             \\# dmlx local inference route (written by `dmlx connect dsh --apply`).
-            \\# Serve the model with: dmlx serve --model qwen3.8-27b-super-adapter-4bit --speculative-mtp 7 --port {d}
+            \\# Serve the model with: dmlx serve {s} --port {d}
             \\# pi-ai requires a credential reference; dmlx ignores the value,
             \\# so launch dsh with DMLX_LOCAL_KEY=local.
             \\- id: llm-pi-ai
             \\  config:
             \\    providers:
             \\      dmlx:
-            \\        displayName: dmlx (local Qwen3.8-27B super-adapter)
+            \\        displayName: dmlx (local)
             \\        api: openai-completions
             \\        baseURL: http://127.0.0.1:{d}/v1
             \\        apiKeyEnv: DMLX_LOCAL_KEY
             \\        models:
-            \\          - id: qwen3.8-27b-super-adapter-4bit
-            \\            name: Qwen3.8 27B 4bit super-adapter (local, agent-tuned)
+            \\          - id: {s}
+            \\            name: {s} (local)
             \\            contextWindow: 40960
             \\            maxTokens: 16384
             \\            input: [text, image]
             \\- id: agent-default-model
             \\  config:
             \\    provider: dmlx
-            \\    model: qwen3.8-27b-super-adapter-4bit
+            \\    model: {s}
             \\{s}
-        , .{ port, port, if (std.mem.eql(u8, profile, "web")) web_tools else "" });
+        , .{ model_id, port, port, model_id, model_id, model_id, if (std.mem.eql(u8, profile, "web")) web_tools else "" });
         defer allocator.free(patch);
         try writeFileAll(allocator, io, path, patch);
-        std.debug.print("  wrote: {s}\n", .{path});
+        if (verbose) std.debug.print("  wrote: {s}\n", .{path});
     }
-    std.debug.print("  done. Launch with: DMLX_LOCAL_KEY=local dsh web\n", .{});
+    if (verbose) std.debug.print("  done. Launch with: DMLX_LOCAL_KEY=local dsh web\n", .{});
 }
 
 /// Merge ANTHROPIC_* env entries into ~/.claude/settings.json, backing up
 /// the original file first.
 fn applyClaudeCode(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16, model_id: []const u8) !void {
+    try applyClaudeCodeImpl(allocator, io, path, port, model_id, true);
+}
+
+fn applyClaudeCodeImpl(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16, model_id: []const u8, verbose: bool) !void {
     var root: std.json.Value = undefined;
     // Mutations of the parsed tree must use the parser's own arena: the
     // tree's internal buffers belong to it, and freeing them through any
@@ -464,12 +549,16 @@ fn applyClaudeCode(allocator: std.mem.Allocator, io: std.Io, path: []const u8, p
     const out = try std.json.Stringify.valueAlloc(allocator, root, .{ .whitespace = .indent_2 });
     defer allocator.free(out);
     try writeFileAll(allocator, io, path, out);
-    std.debug.print("  wrote: {s}\n", .{path});
+    if (verbose) std.debug.print("  wrote: {s}\n", .{path});
 }
 
 /// Merge `provider.dmlx` into OpenCode's `opencode.json` while preserving
 /// existing providers and backing up any pre-existing file first.
 fn applyOpenCode(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16, model_id: []const u8) !void {
+    try applyOpenCodeImpl(allocator, io, path, port, model_id, true);
+}
+
+fn applyOpenCodeImpl(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16, model_id: []const u8, verbose: bool) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const json_alloc = arena.allocator();
@@ -524,11 +613,15 @@ fn applyOpenCode(allocator: std.mem.Allocator, io: std.Io, path: []const u8, por
     const out = try std.json.Stringify.valueAlloc(allocator, root, .{ .whitespace = .indent_2 });
     defer allocator.free(out);
     try writeFileAll(allocator, io, path, out);
-    std.debug.print("  wrote: {s}\n", .{path});
+    if (verbose) std.debug.print("  wrote: {s}\n", .{path});
 }
 
 /// Append the dmlx provider block to ~/.codex/config.toml if absent.
 fn applyCodex(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16) !void {
+    _ = try applyCodexImpl(allocator, io, path, port, true);
+}
+
+fn applyCodexImpl(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16, verbose: bool) !bool {
     const block = try std.fmt.allocPrint(allocator,
         \\
         \\[model_providers.dmlx]
@@ -544,8 +637,8 @@ fn applyCodex(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: 
         existing = text;
         if (std.mem.indexOf(u8, text, "[model_providers.dmlx]") != null) {
             allocator.free(text);
-            std.debug.print("  already present: {s} (no changes)\n", .{path});
-            return;
+            if (verbose) std.debug.print("  already present: {s} (no changes)\n", .{path});
+            return false;
         }
         try backupIfMissing(allocator, io, path, text);
     } else |err| switch (err) {
@@ -559,14 +652,21 @@ fn applyCodex(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: 
     const merged = try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ existing, block });
     defer allocator.free(merged);
     try writeFileAll(allocator, io, path, merged);
-    std.debug.print("  wrote: {s}\n", .{path});
-    std.debug.print("  note: set 'model_provider = \"dmlx\"' and 'model = \"" ++ agentModelAlias ++
-        "\"' (super-adapter, recommended for agent work; plain chat can use \"qwen3.8-27b-4bit\") to use it by default\n", .{});
+    if (verbose) {
+        std.debug.print("  wrote: {s}\n", .{path});
+        std.debug.print("  note: set 'model_provider = \"dmlx\"' and 'model = \"" ++ agentModelAlias ++
+            "\"' to use it by default\n", .{});
+    }
+    return true;
 }
 
 /// Merge `providers.dmlx` into pi's `models.json` while preserving other user
 /// providers and backing up any pre-existing file before first modification.
 fn applyPi(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16) !void {
+    try applyPiImpl(allocator, io, path, port, true);
+}
+
+fn applyPiImpl(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16, verbose: bool) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const json_alloc = arena.allocator();
@@ -618,7 +718,7 @@ fn applyPi(allocator: std.mem.Allocator, io: std.Io, path: []const u8, port: u16
     const out = try std.json.Stringify.valueAlloc(allocator, root, .{ .whitespace = .indent_2 });
     defer allocator.free(out);
     try writeFileAll(allocator, io, path, out);
-    std.debug.print("  wrote: {s}\n", .{path});
+    if (verbose) std.debug.print("  wrote: {s}\n", .{path});
 }
 
 fn makePiModel(

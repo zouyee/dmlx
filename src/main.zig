@@ -624,15 +624,16 @@ fn runAsk(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) 
 }
 
 fn expandTilde(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
-    if (std.mem.eql(u8, raw, "~")) {
+    const trimmed = if (raw.len > 1) std.mem.trimEnd(u8, raw, "/") else raw;
+    if (std.mem.eql(u8, trimmed, "~")) {
         const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
         return allocator.dupe(u8, home);
     }
-    if (std.mem.startsWith(u8, raw, "~/")) {
+    if (std.mem.startsWith(u8, trimmed, "~/")) {
         const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
-        return std.fs.path.join(allocator, &.{ home, raw[2..] });
+        return std.fs.path.join(allocator, &.{ home, trimmed[2..] });
     }
-    return allocator.dupe(u8, raw);
+    return allocator.dupe(u8, trimmed);
 }
 
 fn readStdinLine(buf: []u8) ?[]const u8 {
@@ -668,34 +669,35 @@ fn runSetup(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8
         }
     }
 
-    std.debug.print("\n== dmlx setup (1/2) model location ==\n", .{});
+    const interactive = !non_interactive and std.c.isatty(0) != 0;
+    std.debug.print("\n== dmlx setup ==\n", .{});
     if (custom_dir) |d| {
         const expanded = try expandTilde(allocator, d);
         defer allocator.free(expanded);
         try catalog.saveModelHome(allocator, io, expanded);
-        std.debug.print("  saved model directory: {s}\n", .{expanded});
-    } else if (!non_interactive and std.c.isatty(0) != 0) {
+        std.debug.print("  model dir : {s} (saved)\n", .{expanded});
+    } else if (interactive) {
         const current_dir = try catalog.modelsDir(allocator);
         defer allocator.free(current_dir);
-        std.debug.print("  model directory [{s}] (Enter to keep, or enter path): ", .{current_dir});
+        std.debug.print("  model dir [{s}] (Enter to keep, or path): ", .{current_dir});
         var line_buf: [1024]u8 = undefined;
         if (readStdinLine(&line_buf)) |entered| {
             if (entered.len > 0) {
                 const expanded = try expandTilde(allocator, entered);
                 defer allocator.free(expanded);
                 try catalog.saveModelHome(allocator, io, expanded);
-                std.debug.print("  saved model directory: {s}\n", .{expanded});
+                std.debug.print("  model dir : {s} (saved)\n", .{expanded});
             }
         }
     } else {
         const current_dir = try catalog.modelsDir(allocator);
         defer allocator.free(current_dir);
-        std.debug.print("  model directory: {s}\n", .{current_dir});
+        std.debug.print("  model dir : {s}\n", .{current_dir});
     }
 
-    var serve_hint_owned: ?[]u8 = null;
-    defer if (serve_hint_owned) |s| allocator.free(s);
-    var serve_hint: []const u8 = "";
+    var chosen_owned: ?[]u8 = null;
+    defer if (chosen_owned) |s| allocator.free(s);
+    var chosen_model: []const u8 = "qwen4-35b-a3b-4bit";
 
     if (model_arg) |arg| {
         const expanded = try expandTilde(allocator, arg);
@@ -703,56 +705,103 @@ fn runSetup(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8
         const cfg_path = try std.fs.path.join(allocator, &.{ expanded, "config.json" });
         defer allocator.free(cfg_path);
         if (std.Io.Dir.cwd().access(io, cfg_path, .{})) {
-            std.debug.print("  found existing local model at {s} (skipping download)\n", .{expanded});
-            serve_hint_owned = try allocator.dupe(u8, expanded);
-            serve_hint = serve_hint_owned.?;
+            std.debug.print("  model     : {s} (local, skipping download)\n", .{expanded});
+            chosen_owned = try allocator.dupe(u8, expanded);
+            chosen_model = chosen_owned.?;
         } else |_| {
             const pull_args = [_][]const u8{arg};
             try pull_mod.run(allocator, io, &pull_args);
-            serve_hint = arg;
+            chosen_model = arg;
         }
-    } else if (try catalog.defaultInstalledChatModel(allocator, io)) |picked| {
-        defer allocator.free(picked.path);
-        std.debug.print("  found installed model: {s} ({s})\n", .{ picked.entry.alias, picked.path });
-        if (picked.entry.companion) |comp| {
-            if (catalog.find(comp)) |ce| {
-                const cp = try catalog.installedPath(allocator, io, ce);
-                if (cp) |p| {
-                    allocator.free(p);
-                } else {
-                    std.debug.print("  pulling companion drafter: {s}\n", .{comp});
-                    const comp_args = [_][]const u8{comp};
-                    try pull_mod.run(allocator, io, &comp_args);
+    } else {
+        // List all installed flagship models so users with multiple local
+        // checkpoints see everything detected and can pick their default.
+        var found_entries: [16]*const catalog.Entry = undefined;
+        var found_count: usize = 0;
+        for (&catalog.entries) |*e| {
+            if (e.role != .chat_model) continue;
+            if (try catalog.installedPath(allocator, io, e)) |p| {
+                defer allocator.free(p);
+                if (catalog.isCompleteInstall(io, p, e) and found_count < found_entries.len) {
+                    found_entries[found_count] = e;
+                    found_count += 1;
                 }
             }
         }
-    } else {
-        std.debug.print("  no flagship model found locally; downloading qwen4-35b-a3b-4bit + DFlash2...\n", .{});
-        const pull_args = [_][]const u8{"qwen4-35b-a3b-4bit"};
-        try pull_mod.run(allocator, io, &pull_args);
+        if (found_count > 0) {
+            std.debug.print("  installed models ({d}):\n", .{found_count});
+            for (found_entries[0..found_count], 0..) |e, idx| {
+                const drafter_note: []const u8 = if (e.companion) |comp| blk: {
+                    if (catalog.find(comp)) |ce| {
+                        if (try catalog.installedPath(allocator, io, ce)) |cp| {
+                            allocator.free(cp);
+                            break :blk comp;
+                        }
+                    }
+                    // Qwen3.8 also auto-discovers DFlash2 / MTP drafters.
+                    if (std.mem.startsWith(u8, e.alias, "qwen3.8-")) {
+                        if (catalog.find("qwen3.8-27b-dflash2")) |df2| {
+                            if (try catalog.installedPath(allocator, io, df2)) |cp| {
+                                allocator.free(cp);
+                                break :blk "qwen3.8-27b-dflash2";
+                            }
+                        }
+                        if (catalog.find("qwen3.8-27b-mtp-4bit")) |mtp| {
+                            if (try catalog.installedPath(allocator, io, mtp)) |cp| {
+                                allocator.free(cp);
+                                break :blk "qwen3.8-27b-mtp-4bit";
+                            }
+                        }
+                    }
+                    break :blk "none";
+                } else "none";
+                std.debug.print("    {d}. {s:<32} (drafter: {s}){s}\n", .{
+                    idx + 1,
+                    e.alias,
+                    drafter_note,
+                    if (idx == 0) "  [default]" else "",
+                });
+            }
+            var pick_idx: usize = 0;
+            if (interactive and found_count > 1) {
+                std.debug.print("  select default model [1-{d}, Enter=1]: ", .{found_count});
+                var pick_buf: [64]u8 = undefined;
+                if (readStdinLine(&pick_buf)) |entered| {
+                    if (entered.len > 0) {
+                        const n = std.fmt.parseInt(usize, entered, 10) catch 1;
+                        if (n >= 1 and n <= found_count) pick_idx = n - 1;
+                    }
+                }
+            }
+            chosen_model = found_entries[pick_idx].alias;
+        } else {
+            std.debug.print("  no flagship model found locally; downloading qwen4-35b-a3b-4bit + DFlash2...\n", .{});
+            const pull_args = [_][]const u8{"qwen4-35b-a3b-4bit"};
+            try pull_mod.run(allocator, io, &pull_args);
+            chosen_model = "qwen4-35b-a3b-4bit";
+        }
     }
 
-    std.debug.print("\n== dmlx setup (2/2) coding agents ==\n", .{});
-    const connect_args = [_][]const u8{ "--all", "--apply" };
-    _ = try connect_mod.run(allocator, io, &connect_args);
-
-    if (serve_hint.len > 0) {
-        std.debug.print(
-            \\
-            \\Setup complete! Start your local AI server:
-            \\  dmlx serve {s} -d     # background daemon (logs: dmlx logs, stop: dmlx stop)
-            \\  dmlx ask "hello"      # instant test against the running server
-            \\
-        , .{serve_hint});
-    } else {
-        std.debug.print(
-            \\
-            \\Setup complete! Start your local AI server:
-            \\  dmlx serve -d         # background daemon (logs: dmlx logs, stop: dmlx stop)
-            \\  dmlx ask "hello"      # instant test against the running server
-            \\
-        , .{});
+    var do_connect = true;
+    if (interactive) {
+        std.debug.print("  wire detected coding agents (claude-code/codex/pi/opencode/dsh)? [Y/n]: ", .{});
+        var yn_buf: [32]u8 = undefined;
+        if (readStdinLine(&yn_buf)) |entered| {
+            if (entered.len > 0 and (entered[0] == 'n' or entered[0] == 'N')) {
+                do_connect = false;
+            }
+        }
     }
+    if (do_connect) {
+        const connect_args = [_][]const u8{ "--all", "--apply", "--model", chosen_model };
+        _ = try connect_mod.run(allocator, io, &connect_args);
+    } else {
+        std.debug.print("  skipped agent wiring (run 'dmlx connect --all --apply' anytime).\n", .{});
+        if (!connect_mod.isServerLive(allocator, io, 8080)) {
+            std.debug.print("  start server: dmlx serve {s} -d\n", .{chosen_model});
+        }
+    }
+    std.debug.print("\n", .{});
     return 0;
 }
 
