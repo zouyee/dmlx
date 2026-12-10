@@ -5523,7 +5523,7 @@ pub const Qwen38VTableAdapter = struct {
                             v_split,
                             @intCast(p_eff),
                         ) == 0) {
-                            var tree_a = try qwen38_dspine.selectTreeFromTableHost(
+                            const pair_trees = try qwen38_dspine.selectTreePairFromTableHost(
                                 self.allocator,
                                 p_eff,
                                 16,
@@ -5532,42 +5532,32 @@ pub const Qwen38VTableAdapter = struct {
                                 &nout_a.unary,
                                 &nout_a.table,
                                 dctx_a.fed,
-                                max_nodes,
-                                children,
                                 temp_a,
                                 seed_a,
-                            );
-                            tree_a.allocator.free(tree_a.depth);
-                            out_a.* = .{
-                                .tokens = tree_a.tokens,
-                                .parents = tree_a.parents,
-                                .positions = tree_a.positions,
-                                .anchor_pos = dctx_a.fed,
-                                .allocator = tree_a.allocator,
-                            };
-                            errdefer out_a.deinit();
-
-                            var tree_b = try qwen38_dspine.selectTreeFromTableHost(
-                                self.allocator,
-                                p_eff,
-                                16,
-                                6,
                                 &nout_b.cand_ids,
                                 &nout_b.unary,
                                 &nout_b.table,
                                 dctx_b.fed,
-                                max_nodes,
-                                children,
                                 temp_b,
                                 seed_b,
+                                max_nodes * 2,
+                                @max(children, 3),
                             );
-                            tree_b.allocator.free(tree_b.depth);
+                            pair_trees.a.allocator.free(pair_trees.a.depth);
+                            pair_trees.b.allocator.free(pair_trees.b.depth);
+                            out_a.* = .{
+                                .tokens = pair_trees.a.tokens,
+                                .parents = pair_trees.a.parents,
+                                .positions = pair_trees.a.positions,
+                                .anchor_pos = dctx_a.fed,
+                                .allocator = pair_trees.a.allocator,
+                            };
                             out_b.* = .{
-                                .tokens = tree_b.tokens,
-                                .parents = tree_b.parents,
-                                .positions = tree_b.positions,
+                                .tokens = pair_trees.b.tokens,
+                                .parents = pair_trees.b.parents,
+                                .positions = pair_trees.b.positions,
                                 .anchor_pos = dctx_b.fed,
-                                .allocator = tree_b.allocator,
+                                .allocator = pair_trees.b.allocator,
                             };
                             return;
                         }

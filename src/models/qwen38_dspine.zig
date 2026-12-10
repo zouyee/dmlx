@@ -1676,7 +1676,7 @@ pub fn selectTreeFromTableHost(
     const small_budget = max_nodes <= 3;
     const tau_0: f32 = if (sampled) (if (small_budget) @as(f32, 1.80) else 1.45) else 1.35;
     const tau_deep: f32 = if (sampled) (if (small_budget) @as(f32, 1.80) else 1.45) else 1.65;
-    const noise_w: f32 = if (sampled) (if (small_budget) @as(f32, 0.55) else 0.85) else 0.55;
+    const noise_w: f32 = if (sampled) (if (small_budget) @as(f32, 0.55) else 0.95) else 0.55;
     const use_nuc_gate = sampled and !small_budget;
 
     var noise_buf: ?[]f32 = null;
@@ -1732,6 +1732,7 @@ pub fn selectTreeFromTableHost(
             // filter before adding Gumbel noise so tail tokens outside the nucleus
             // never get Gumbel spikes that steal tree slots.
             var in_nuc = [_]bool{false} ** 64;
+            var t_eff: f32 = t_soft;
             if (noise_s != null and nuc_gate) {
                 var probs: [64]f32 = undefined;
                 var psum: f32 = 0.0;
@@ -1740,6 +1741,9 @@ pub fn selectTreeFromTableHost(
                     psum += probs[k];
                 }
                 const inv_psum = 1.0 / @max(psum, 1e-12);
+                // Entropy-adaptive tau: sharper (1.05) when top-1 prob is high (go deep),
+                // wider (1.65) when uncertain (hedge siblings).
+                t_eff = std.math.clamp(1.75 - 0.85 * inv_psum, 1.05, 1.65);
                 var order: [64]usize = undefined;
                 for (0..k_n) |k| order[k] = k;
                 var idx_i: usize = 1;
@@ -1767,7 +1771,7 @@ pub fn selectTreeFromTableHost(
                         raw += nw * ns[d * k_n + k];
                     }
                 }
-                const v = raw / t_soft;
+                const v = raw / t_eff;
                 scores[k] = v;
                 if (v > mx) mx = v;
             }
@@ -1870,5 +1874,284 @@ pub fn selectTreeFromTableHost(
         .positions = try positions.toOwnedSlice(allocator),
         .depth = try depth_list.toOwnedSlice(allocator),
         .allocator = allocator,
+    };
+}
+
+/// Joint Best-First Speculative Tree builder for 2-request pair-batching.
+/// Allocates `total_budget` draft nodes (default 6 -> L_a + L_b = 8 verify rows)
+/// dynamically between Slot A and Slot B by picking the globally highest-probability
+/// nodes across both slots (guaranteeing at least 1 node per slot), maximizing
+/// E[t_a] + E[t_b] at zero extra verify cost.
+pub fn selectTreePairFromTableHost(
+    allocator: std.mem.Allocator,
+    P_usize: usize,
+    K_usize: usize,
+    S_usize: usize,
+    cand_a: []const i32,
+    top1_a: []const f32,
+    table_a: []const f32,
+    anchor_pos_a: i64,
+    temp_a: f32,
+    seed_a: u64,
+    cand_b: []const i32,
+    top1_b: []const f32,
+    table_b: []const f32,
+    anchor_pos_b: i64,
+    temp_b: f32,
+    seed_b: u64,
+    total_budget: usize,
+    children: usize,
+) !struct { a: qwen38_dflash2.DraftTree, b: qwen38_dflash2.DraftTree } {
+    const S_off: usize = K_usize - S_usize;
+    const max_ch = @max(@as(usize, 1), children);
+    const budget = @max(@as(usize, 2), total_budget);
+    const max_per_slot = budget - 1;
+
+    const SlotCtx = struct {
+        cand_h: []const i32,
+        top1_h: []const f32,
+        table_h: []const f32,
+        anchor_pos: i64,
+        sampled: bool,
+        inv_temp: f32,
+        tau: f32,
+        noise_w: f32,
+        use_nuc_gate: bool,
+        noise_buf: ?[]f32,
+        tokens: std.ArrayList(u32),
+        parents: std.ArrayList(i32),
+        positions: std.ArrayList(i32),
+        depth_list: std.ArrayList(u8),
+
+        fn init(
+            alloc: std.mem.Allocator,
+            P_n: usize,
+            K_n: usize,
+            cand_h: []const i32,
+            top1_h: []const f32,
+            table_h: []const f32,
+            anchor_pos: i64,
+            temp: f32,
+            seed: u64,
+        ) !@This() {
+            const sampled = temp > 0.0;
+            const inv_t: f32 = if (sampled) 1.0 / @max(temp, 1e-6) else 1.0;
+            var nb: ?[]f32 = null;
+            if (sampled) {
+                const buf = try alloc.alloc(f32, P_n * K_n);
+                for (0..P_n) |d| {
+                    const key_pos: u64 = @intCast(anchor_pos + @as(i64, @intCast(d)));
+                    for (0..K_n) |k| {
+                        const tok: u32 = @intCast(cand_h[d * K_n + k]);
+                        buf[d * K_n + k] = accept_gpu.keyedGumbel(seed, key_pos, tok);
+                    }
+                }
+                nb = buf;
+            }
+            return .{
+                .cand_h = cand_h,
+                .top1_h = top1_h,
+                .table_h = table_h,
+                .anchor_pos = anchor_pos,
+                .sampled = sampled,
+                .inv_temp = inv_t,
+                .tau = if (sampled) @as(f32, 1.60) else @as(f32, 1.45),
+                .noise_w = if (sampled) @as(f32, 0.85) else @as(f32, 0.55),
+                .use_nuc_gate = sampled,
+                .noise_buf = nb,
+                .tokens = std.ArrayList(u32).empty,
+                .parents = std.ArrayList(i32).empty,
+                .positions = std.ArrayList(i32).empty,
+                .depth_list = std.ArrayList(u8).empty,
+            };
+        }
+
+        fn deinitWork(self: *@This(), alloc: std.mem.Allocator) void {
+            if (self.noise_buf) |nb| alloc.free(nb);
+            self.tokens.deinit(alloc);
+            self.parents.deinit(alloc);
+            self.positions.deinit(alloc);
+            self.depth_list.deinit(alloc);
+        }
+    };
+
+    var slots: [2]SlotCtx = .{
+        try SlotCtx.init(allocator, P_usize, K_usize, cand_a, top1_a, table_a, anchor_pos_a, temp_a, seed_a),
+        try SlotCtx.init(allocator, P_usize, K_usize, cand_b, top1_b, table_b, anchor_pos_b, temp_b, seed_b),
+    };
+    defer {
+        if (slots[0].noise_buf) |nb| allocator.free(nb);
+        if (slots[1].noise_buf) |nb| allocator.free(nb);
+    }
+    errdefer {
+        slots[0].tokens.deinit(allocator);
+        slots[0].parents.deinit(allocator);
+        slots[0].positions.deinit(allocator);
+        slots[0].depth_list.deinit(allocator);
+        slots[1].tokens.deinit(allocator);
+        slots[1].parents.deinit(allocator);
+        slots[1].positions.deinit(allocator);
+        slots[1].depth_list.deinit(allocator);
+    }
+
+    const Item = struct {
+        value: f32,
+        slot: u8,
+        parent: i32,
+        depth: u8,
+        cand_idx: usize,
+        tok: u32,
+    };
+    var queue = std.ArrayList(Item).empty;
+    defer queue.deinit(allocator);
+
+    const Push = struct {
+        fn push(
+            alloc: std.mem.Allocator,
+            q: *std.ArrayList(Item),
+            s: *const SlotCtx,
+            slot_id: u8,
+            row_logits: []const f32,
+            parent: i32,
+            d: usize,
+            k_n: usize,
+            m_ch: usize,
+            base_val: f32,
+        ) !void {
+            var scores: [64]f32 = undefined;
+            var det_scores: [64]f32 = undefined;
+            var max_det: f32 = -std.math.inf(f32);
+            for (0..k_n) |k| {
+                const det = row_logits[k] * s.inv_temp;
+                det_scores[k] = det;
+                if (det > max_det) max_det = det;
+            }
+            var in_nuc = [_]bool{false} ** 64;
+            if (s.noise_buf != null and s.use_nuc_gate) {
+                var probs: [64]f32 = undefined;
+                var psum: f32 = 0.0;
+                for (0..k_n) |k| {
+                    probs[k] = @exp(det_scores[k] - max_det);
+                    psum += probs[k];
+                }
+                const inv_psum = 1.0 / @max(psum, 1e-12);
+                var order: [64]usize = undefined;
+                for (0..k_n) |k| order[k] = k;
+                var idx_i: usize = 1;
+                while (idx_i < k_n) : (idx_i += 1) {
+                    const key = order[idx_i];
+                    var idx_j = idx_i;
+                    while (idx_j > 0 and det_scores[order[idx_j - 1]] < det_scores[key]) : (idx_j -= 1) {
+                        order[idx_j] = order[idx_j - 1];
+                    }
+                    order[idx_j] = key;
+                }
+                var cum: f32 = 0.0;
+                for (0..k_n) |rank| {
+                    const k = order[rank];
+                    in_nuc[k] = true;
+                    cum += probs[k] * inv_psum;
+                    if (cum >= 0.95) break;
+                }
+            }
+            var mx: f32 = -std.math.inf(f32);
+            for (0..k_n) |k| {
+                var raw = det_scores[k];
+                if (s.noise_buf) |ns| {
+                    if (if (s.use_nuc_gate) in_nuc[k] else (raw >= max_det - 5.0)) {
+                        raw += s.noise_w * ns[d * k_n + k];
+                    }
+                }
+                const v = raw / s.tau;
+                scores[k] = v;
+                if (v > mx) mx = v;
+            }
+            var sum_exp: f32 = 0;
+            for (0..k_n) |k| sum_exp += @exp(scores[k] - mx);
+            const lse = mx + @log(sum_exp);
+            var taken = [_]bool{false} ** 64;
+            const take = @min(m_ch, k_n);
+            for (0..take) |_| {
+                var bk: ?usize = null;
+                for (0..k_n) |k| {
+                    if (taken[k]) continue;
+                    if (bk == null or scores[k] > scores[bk.?]) bk = k;
+                }
+                if (bk) |k| {
+                    taken[k] = true;
+                    const logp = scores[k] - lse;
+                    try q.append(alloc, .{
+                        .value = base_val + logp,
+                        .slot = slot_id,
+                        .parent = parent,
+                        .depth = @intCast(d + 1),
+                        .cand_idx = k,
+                        .tok = @intCast(s.cand_h[d * k_n + k]),
+                    });
+                }
+            }
+        }
+    };
+
+    // Seed depth 1 for both slots
+    try Push.push(allocator, &queue, &slots[0], 0, slots[0].top1_h[0..K_usize], -1, 0, K_usize, max_ch, 0.0);
+    try Push.push(allocator, &queue, &slots[1], 1, slots[1].top1_h[0..K_usize], -1, 0, K_usize, max_ch, 0.0);
+
+    // Guarantee at least 1 draft node per slot, then greedily allocate remaining nodes across both slots.
+    var total_taken: usize = 0;
+    while (total_taken < budget and queue.items.len > 0) {
+        const force_slot: ?u8 = if (slots[0].tokens.items.len == 0)
+            0
+        else if (slots[1].tokens.items.len == 0)
+            1
+        else
+            null;
+
+        var best_opt: ?usize = null;
+        for (queue.items, 0..) |it, idx| {
+            if (force_slot) |fs| {
+                if (it.slot != fs) continue;
+            } else if (slots[it.slot].tokens.items.len >= max_per_slot) {
+                continue;
+            }
+            if (best_opt == null or it.value > queue.items[best_opt.?].value) {
+                best_opt = idx;
+            }
+        }
+        const best_i = best_opt orelse break;
+        const cur = queue.swapRemove(best_i);
+        const s = &slots[cur.slot];
+        const node_idx: i32 = @intCast(s.tokens.items.len);
+        try s.tokens.append(allocator, cur.tok);
+        try s.parents.append(allocator, cur.parent);
+        try s.positions.append(allocator, @intCast(s.anchor_pos + @as(i64, cur.depth)));
+        try s.depth_list.append(allocator, cur.depth);
+        total_taken += 1;
+
+        const next_d: usize = cur.depth;
+        if (next_d < P_usize and total_taken < budget and s.tokens.items.len < max_per_slot) {
+            const row_logits = if (cur.cand_idx >= S_off) blk: {
+                const row_off = ((next_d - 1) * S_usize + (cur.cand_idx - S_off)) * K_usize;
+                break :blk s.table_h[row_off .. row_off + K_usize];
+            } else s.top1_h[next_d * K_usize ..][0..K_usize];
+            try Push.push(allocator, &queue, s, cur.slot, row_logits, node_idx, next_d, K_usize, max_ch, cur.value);
+        }
+    }
+
+    return .{
+        .a = .{
+            .tokens = try slots[0].tokens.toOwnedSlice(allocator),
+            .parents = try slots[0].parents.toOwnedSlice(allocator),
+            .positions = try slots[0].positions.toOwnedSlice(allocator),
+            .depth = try slots[0].depth_list.toOwnedSlice(allocator),
+            .allocator = allocator,
+        },
+        .b = .{
+            .tokens = try slots[1].tokens.toOwnedSlice(allocator),
+            .parents = try slots[1].parents.toOwnedSlice(allocator),
+            .positions = try slots[1].positions.toOwnedSlice(allocator),
+            .depth = try slots[1].depth_list.toOwnedSlice(allocator),
+            .allocator = allocator,
+        },
     };
 }

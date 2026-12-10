@@ -1731,7 +1731,7 @@ pub fn selectTreeBestFirstHost(
     const wide_budget = max_nodes >= 5;
     const tau: f32 = if (sampled) (if (wide_budget) @as(f32, 1.6) else @as(f32, 1.8)) else 1.5;
     const edge_w: f32 = tree_edge_weight;
-    const noise_w: f32 = if (wide_budget) 0.85 else 0.55;
+    const noise_w: f32 = if (wide_budget) 1.00 else 0.55;
 
     // Precompute keyed Gumbel noise for every candidate [P * K] when sampled.
     var noise_buf: ?[]f32 = null;
@@ -1784,14 +1784,26 @@ pub fn selectTreeBestFirstHost(
             var det_scores: [64]f32 = undefined;
             const hp_row = hp_s[d * r_n ..][0..r_n];
             var max_det: f32 = -std.math.inf(f32);
+            var second_det: f32 = -std.math.inf(f32);
             for (0..k_n) |k| {
                 const scb_row = scb_s[(d * k_n + k) * r_n ..][0..r_n];
                 var edge: f32 = 0;
                 for (parent_pcb, hp_row, scb_row) |a, b, c2| edge += a * b * c2;
                 const det = cfg.transformScoreHost(unary_s[d * k_n + k] + ew * edge) * inv_t;
                 det_scores[k] = det;
-                if (det > max_det) max_det = det;
+                if (det > max_det) {
+                    second_det = max_det;
+                    max_det = det;
+                } else if (det > second_det) {
+                    second_det = det;
+                }
             }
+            // Margin-adaptive tau for sampled DFlash2: sharper (1.00) when top-1 leads
+            // decisively so the tree goes deep; wider (1.60) when top-1/top-2 are close.
+            const t_eff: f32 = if (noise_s != null and t_soft <= 1.65)
+                std.math.clamp(1.65 - 0.22 * @max(max_det - second_det, 0.0), 1.00, 1.60)
+            else
+                t_soft;
             var mx: f32 = -std.math.inf(f32);
             for (0..k_n) |k| {
                 var raw = det_scores[k];
@@ -1800,7 +1812,7 @@ pub fn selectTreeBestFirstHost(
                 if (noise_s) |ns| {
                     if (raw >= max_det - 5.0) raw += nw * ns[d * k_n + k];
                 }
-                const v = raw / t_soft;
+                const v = raw / t_eff;
                 scores[k] = v;
                 if (v > mx) mx = v;
             }
@@ -1997,7 +2009,7 @@ pub fn selectTreeBestFirstHostDirect(
     const wide_budget = max_nodes >= 5;
     const tau: f32 = if (sampled) (if (wide_budget) @as(f32, 1.6) else @as(f32, 1.8)) else 1.5;
     const edge_w: f32 = tree_edge_weight;
-    const noise_w: f32 = if (wide_budget) 0.85 else 0.55;
+    const noise_w: f32 = if (wide_budget) 1.00 else 0.55;
 
     const Item = struct {
         value: f32,

@@ -188,8 +188,8 @@ kernel void df2_qmm_k5120(
     uint lane                       [[thread_index_in_simdgroup]],
     uint tgx                        [[threadgroup_position_in_grid]]
 ) {
-    threadgroup float2 part[15 * 4 * 32];
-    df2_mma_bn32_impl<5120, 16, bfloat16_t>(x, w_q, scales, biases, y, part, dims[0], dims[1], dims[2], dims[3], sgid, lane, tgx);
+    threadgroup float2 part[7 * 4 * 32];
+    df2_mma_bn32_impl<5120, 8, bfloat16_t>(x, w_q, scales, biases, y, part, dims[0], dims[1], dims[2], dims[3], sgid, lane, tgx);
 }
 
 kernel void df2_qmm_k5120_f32(
@@ -218,8 +218,8 @@ kernel void df2_qmm_k17408(
     uint lane                       [[thread_index_in_simdgroup]],
     uint tgx                        [[threadgroup_position_in_grid]]
 ) {
-    threadgroup float2 part[15 * 4 * 32];
-    df2_mma_bn32_impl<17408, 16, bfloat16_t>(x, w_q, scales, biases, y, part, dims[0], dims[1], dims[2], dims[3], sgid, lane, tgx);
+    threadgroup float2 part[7 * 4 * 32];
+    df2_mma_bn32_impl<17408, 8, bfloat16_t>(x, w_q, scales, biases, y, part, dims[0], dims[1], dims[2], dims[3], sgid, lane, tgx);
 }
 
 kernel void df2_qmm_k25600(
@@ -233,8 +233,43 @@ kernel void df2_qmm_k25600(
     uint lane                       [[thread_index_in_simdgroup]],
     uint tgx                        [[threadgroup_position_in_grid]]
 ) {
-    threadgroup float2 part[15 * 4 * 32];
-    df2_mma_bn32_impl<25600, 16, bfloat16_t>(x, w_q, scales, biases, y, part, dims[0], dims[1], dims[2], dims[3], sgid, lane, tgx);
+    threadgroup float2 part[7 * 4 * 32];
+    df2_mma_bn32_impl<25600, 8, bfloat16_t>(x, w_q, scales, biases, y, part, dims[0], dims[1], dims[2], dims[3], sgid, lane, tgx);
+}
+
+// Fused Q+K+V Q4 MMA projection for K=5120 (BN=32, WK=8, 7 KB TG mem)
+kernel void df2_qkv_qmm_k5120(
+    const device bfloat16_t* x       [[buffer(0)]],
+    const device uint* wq            [[buffer(1)]],
+    const device bfloat16_t* sq      [[buffer(2)]],
+    const device bfloat16_t* bq      [[buffer(3)]],
+    const device uint* wk            [[buffer(4)]],
+    const device bfloat16_t* sk      [[buffer(5)]],
+    const device bfloat16_t* bk      [[buffer(6)]],
+    const device uint* wv            [[buffer(7)]],
+    const device bfloat16_t* sv      [[buffer(8)]],
+    const device bfloat16_t* bv      [[buffer(9)]],
+    device bfloat16_t* yq            [[buffer(10)]],
+    device bfloat16_t* yk            [[buffer(11)]],
+    device bfloat16_t* yv            [[buffer(12)]],
+    constant int* dims               [[buffer(13)]], // [M, q_dim, kv_dim]
+    uint sgid                        [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint tgx                         [[threadgroup_position_in_grid]]
+) {
+    threadgroup float2 part[7 * 4 * 32];
+    const int M = dims[0];
+    const int q_dim = dims[1];
+    const int kv_dim = dims[2];
+    const uint q_tgs = uint(q_dim >> 5);
+    const uint kv_tgs = uint(kv_dim >> 5);
+    if (tgx < q_tgs) {
+        df2_mma_bn32_impl<5120, 8, bfloat16_t>(x, wq, sq, bq, yq, part, M, q_dim, 0, 0, sgid, lane, tgx);
+    } else if (tgx < q_tgs + kv_tgs) {
+        df2_mma_bn32_impl<5120, 8, bfloat16_t>(x, wk, sk, bk, yk, part, M, kv_dim, 0, 0, sgid, lane, tgx - q_tgs);
+    } else {
+        df2_mma_bn32_impl<5120, 8, bfloat16_t>(x, wv, sv, bv, yv, part, M, kv_dim, 0, 0, sgid, lane, tgx - q_tgs - kv_tgs);
+    }
 }
 
 kernel void df2_qmm_k2048(
