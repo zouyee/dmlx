@@ -886,7 +886,6 @@ kernel void q38_sdpa_verify_single(
                 P[r * PS + cp + e] = bfloat16_t(p);
             }
             for (int off = 1; off < 16; off <<= 1) rsum += simd_shuffle_xor(rsum, ushort(off));
-            threadgroup_barrier(mem_flags::mem_threadgroup);
             if ((tid % 16) == 0) {
                 float alpha = m_new == -INFINITY ? 1.0f : exp(m_old - m_new);
                 st_a[r] = alpha;

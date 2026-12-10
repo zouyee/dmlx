@@ -1741,9 +1741,10 @@ pub fn selectTreeFromTableHost(
                     psum += probs[k];
                 }
                 const inv_psum = 1.0 / @max(psum, 1e-12);
-                // Entropy-adaptive tau: sharper (1.05) when top-1 prob is high (go deep),
-                // wider (1.65) when uncertain (hedge siblings).
-                t_eff = std.math.clamp(1.75 - 0.85 * inv_psum, 1.05, 1.65);
+                // Entropy-adaptive + depth-scheduled tau: hedge slightly wider at root (d=0)
+                // and sharpen linearly at deeper speculative depths (d>=1) to extend chains.
+                const depth_adj: f32 = if (d == 0) 0.10 else -0.05 * @as(f32, @floatFromInt(d));
+                t_eff = std.math.clamp(1.75 - 0.85 * inv_psum + depth_adj, 0.95, 1.75);
                 var order: [64]usize = undefined;
                 for (0..k_n) |k| order[k] = k;
                 var idx_i: usize = 1;
