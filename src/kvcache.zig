@@ -61,6 +61,9 @@ pub const TieredKVCache = tiered.TieredKVCache;
 pub const createTiered = tiered.createTiered;
 pub const createTieredWithConfig = tiered.createTieredWithConfig;
 
+pub const paged_ssd_store = @import("kvcache/paged_ssd_store.zig");
+pub const PagedTieredKVStore = paged_ssd_store.PagedTieredKVStore;
+
 pub const prefix_disk = @import("kvcache/prefix_disk.zig");
 pub const PrefixDiskCache = prefix_disk.PrefixDiskCache;
 pub const PrefixBlockData = prefix_disk.PrefixBlockData;

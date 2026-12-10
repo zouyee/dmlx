@@ -104,6 +104,8 @@ pub const qwen38_tests = @import("models/qwen38.zig");
 pub const qwen4_loader_tests = @import("models/qwen4_loader.zig");
 pub const qwen4_ple_tests = @import("models/qwen4_ple.zig");
 pub const qwen4_qsa_tests = @import("models/qwen4_qsa.zig");
+pub const qwen4_qsa_paged_tests = @import("models/qwen4_qsa_paged.zig");
+pub const paged_ssd_store_tests = @import("kvcache/paged_ssd_store.zig");
 pub const engine_loop_tests = @import("engine/engine_loop.zig");
 pub const stop_matcher_tests = @import("engine/stop_matcher.zig");
 pub const accept_gpu_tests = @import("engine/accept_gpu.zig");
@@ -210,6 +212,8 @@ test {
     _ = qwen4_loader_tests;
     _ = qwen4_ple_tests;
     _ = qwen4_qsa_tests;
+    _ = qwen4_qsa_paged_tests;
+    _ = paged_ssd_store_tests;
     _ = engine_loop_tests;
     _ = stop_matcher_tests;
     _ = accept_gpu_tests;
