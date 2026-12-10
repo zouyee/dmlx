@@ -45,13 +45,26 @@ Bring up every new model in **4 incremental, verifiable stages** — never jump 
    - Wire `verifyLogitsNative` returning native `bfloat16` target logits and pass a sticky `skip_argmax` flag to native verify kernels on sampled rounds (reset in `mtpPrefill`, never in `mtpVerifyTree` defer) so `lm_head` is never computed twice and `CopyIndex` rounds never fall out of `tree_mode`.
    - Ensure `src/server.zig` preloads `ops_mtp.enable()` and `accept_gpu.precompileKernels()` before `acceptLoop` so Request 1 has zero drafter-init `queue_ms`.
 
-### Stage 4: Apple Silicon Performance Engineering (Metal Single-CB + ANE)
-1. **Native Metal single-CB verify (`src/metal_infer/<arch>_verify.m`)**:
-   - Fuse the entire verify pass (`L = 2..8` tokens) into a single `MTLCommandBuffer` to eliminate MLX graph/dispatch overhead.
+### Stage 4: Apple Silicon Performance Engineering (Mandatory Native Metal + ANE)
+Every production model + drafter in `dmlx` must follow the **Native Metal + ANE** architecture (MLX is used only for Stage 1 correctness bring-up, weight loading, and cold-path fallback — never on the steady-state decode/verify/draft hot path):
+
+1. **Native Metal single-CB target verify & pair verify (`src/metal_infer/<arch>_verify.m`)**:
+   - Fuse the entire verify pass (`L = 2..8` solo and `4 + 4 = 8` weight-shared pair) into a **single `MTLCommandBuffer`**, eliminating MLX graph/dispatch overhead.
+   - Keep **one shared `MTLCommandQueue`** with zero cross-queue `MTLEvent`s (separate commit queues + events add DRAM contention and stall overhead).
+   - **Q4 dense GEMMs**: Use `CT=2, NSG=4` (`16 cols/TG`, K-split) for `M <= 8` (`CT=4` doubles register/TG-mem pressure; zero K-split starves 20-core occupancy).
+   - **MoE + Hyper-Connection fusion**: Fuse `hc_combine + rmsnorm` into a single pass (`q4_moe_hc_combine_rmsnorm`), keep `q4_moe_gu_swiglu_sg8` + `q4_moe_down_sg8` saturated at DRAM BW, and use `simd_broadcast_first` in recurrent/GDN state commit kernels.
+   - **Concurrent `commit_tree` (solo only)**: Overlap independent per-layer KV/GDN commits with a concurrent Metal compute encoder on solo rounds (keep serial encoder on pair rounds where shared scratch buffers require ordering).
+   - **Sparse/QSA attention**: Reuse `block_k` across 8 heads/rows and register-cache top-k indices (`NSPLIT=8`, not `16`).
    - Expose `final_normed_bf16` (shared Metal buffer) so sampled rounds can lazily run `lm_head` without re-running the backbone, and gate `p_lm_s1/s2` behind `!inp->skip_argmax`.
-2. **ANE offload (`src/metal_infer/<arch>_ane.m`)**:
-   - Offload compute-heavy, bandwidth-friendly dense projections during prefill (e.g., GDN `in_proj_all`, shared expert, `o_proj`) to CoreML/ANE when `seq_len >= ane_min_tokens`, verifying relative RMS error (`rel_rms < 0.03`) and prefill speedup on 2K/8K prompts.
-3. **KV quantization**:
+   - Overlap async host/pread PLE prep (`ple_prep_cb`) with Layer 0 GPU execution when PLE/disk-backed tables are present.
+2. **Native Metal single-CB drafter (`src/metal_infer/dflash2_native.m`)**:
+   - Run `observe_decode`, `observe_decode_pair` (weight-shared single-CB), `draft_front`, and `draft_front_pair` (`M = 16` weight-shared across Slot A + Slot B, compact `M_lm <= 8` head) entirely in Native Metal with zero-copy ring SDPA.
+   - Fuse QKV projections (`df2_qkv_qmm_k2048` / `_m16`), QK norm + RoPE (`df2_qk_norm_rope_fused`), and 3D `gid.z` 2-slot conv prepare/finish dispatches to minimize command-encoder launch count.
+   - Keep host tree selection zero-alloc with lazy bf16 codebook reads (`selectTreeBestFirstHostDirect`, SIMD `@Vector(8, f32)` dot product) instead of eagerly gathering all `P * K` candidates per round.
+3. **ANE offload (`src/metal_infer/<arch>_ane.m`)**:
+   - Offload compute-heavy, bandwidth-friendly dense projections during prefill (e.g., GDN `in_proj_all`, shared expert, `o_proj` / `out_proj`) to CoreML/ANE when `seq_len >= ane_min_tokens`, verifying relative RMS error (`rel_rms < 0.03`) and prefill speedup on 2K/8K prompts.
+   - Keep ANE engines resident across requests so prefill offload has zero reload latency.
+4. **KV quantization**:
    - Support 8-bit or 4-bit KV slabs (`DMLX_QWEN4_KV_BITS=8` / `--kv-bits 4`) so 128K–256K contexts fit cleanly in 32–48 GB unified memory.
 
 ---
