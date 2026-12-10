@@ -526,7 +526,7 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     eng->buf_attn_q_lin  = [dev newBufferWithLength:MAX_L * 12288 * 2 options:sh];
     eng->buf_attn_k_lin  = [dev newBufferWithLength:MAX_L * 1024 * 2 options:sh];
     eng->buf_attn_v_lin  = [dev newBufferWithLength:MAX_L * 1024 * 2 options:sh];
-    eng->buf_attn_q8     = [dev newBufferWithLength:24 * 8 * 256 * 2 options:sh];
+    eng->buf_attn_q8     = [dev newBufferWithLength:2 * 24 * 8 * 256 * 2 options:sh];
     eng->buf_attn_cos    = [dev newBufferWithLength:MAX_L * 64 * 4 options:sh];
     eng->buf_attn_sin    = [dev newBufferWithLength:MAX_L * 64 * 4 options:sh];
     eng->buf_attn_mask   = [dev newBufferWithLength:MAX_L * MAX_L options:sh];
@@ -544,7 +544,7 @@ void qwen38_native_sync(Qwen38NativeEngine *eng_ptr) {
     Qwen38NativeEngineImpl *eng = (__bridge Qwen38NativeEngineImpl *)eng_ptr;
     if (!eng->queue) return;
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+        id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
         [cb commit];
         [cb waitUntilCompleted];
     }
@@ -696,13 +696,13 @@ static int qwen38_verify_tree_impl(
             [enc endEncoding]; [cb commit]; [cb waitUntilCompleted]; \
             uint64_t _t1 = mach_absolute_time(); \
             (ACC) += (double)(_t1 - _tp) * (double)ptb.numer / (double)ptb.denom / 1e6; \
-            cb = [eng->queue commandBuffer]; enc = [cb computeCommandEncoder]; \
+            cb = [eng->queue commandBufferWithUnretainedReferences]; enc = [cb computeCommandEncoder]; \
             _tp = mach_absolute_time(); \
         } } while (0)
 
         uint64_t t0 = mach_absolute_time();
         uint64_t _tp = t0;
-        id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+        id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         #define BARRIER() [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]
 
@@ -853,6 +853,17 @@ static int qwen38_verify_tree_impl(
                 PROF_FLUSH(p_attn_qmm);
 
                 const int n_slots = in_b ? 2 : 1;
+                const NSUInteger q8_stride = 24 * 8 * 256 * 2;
+                BufSlice ks_arr[2], vs_arr[2];
+                int32_t Ls_arr[2], kv_len_arr[2], n_splits_arr[2], chunk_arr[2];
+                NSUInteger row_off_arr[2];
+                id<MTLBuffer> mask_arr[2];
+                const Qwen38AttnStateView *as_arr[2];
+                float scale = 1.0f / sqrtf((float)eng->attn_head_dim);
+                uint32_t scale_bits;
+                memcpy(&scale_bits, &scale, sizeof(uint32_t));
+
+                // Stage 1: Q-norm+RoPE & KV-norm+RoPE+write for ALL slots concurrently!
                 for (int slot = 0; slot < n_slots; ++slot) {
                     const int32_t L_s = (slot == 0) ? L_a : L_b;
                     const NSUInteger row_off = (slot == 0) ? 0 : (NSUInteger)L_a;
@@ -860,6 +871,20 @@ static int qwen38_verify_tree_impl(
                     BufSlice ks = (slot == 0) ? k_slab : wrap_cached(eng->dev, &eng->attn_k_wrap_b[attn_idx], as_s->k_slab_ptr, as_s->slab_nbytes);
                     BufSlice vs = (slot == 0) ? v_slab : wrap_cached(eng->dev, &eng->attn_v_wrap_b[attn_idx], as_s->v_slab_ptr, as_s->slab_nbytes);
                     id<MTLBuffer> mask_s = (slot == 0) ? eng->buf_attn_mask : eng->buf_attn_mask_b;
+                    ks_arr[slot] = ks; vs_arr[slot] = vs; Ls_arr[slot] = L_s;
+                    row_off_arr[slot] = row_off; mask_arr[slot] = mask_s; as_arr[slot] = as_s;
+
+                    int32_t kv_len = as_s->old_kv_len + L_s;
+                    int32_t target_splits = (kv_len <= 512) ? 1 : (kv_len <= 4096 ? 10 : 15);
+                    int32_t chunk = ((kv_len + target_splits - 1) / target_splits + 31) / 32 * 32;
+                    if (chunk < 512) chunk = 512;
+                    if (chunk > 2048) chunk = 2048;
+                    int32_t n_splits = (kv_len + chunk - 1) / chunk;
+                    if (n_splits > MAX_SPLITS) {
+                        n_splits = MAX_SPLITS;
+                        chunk = ((kv_len + MAX_SPLITS - 1) / MAX_SPLITS + 31) / 32 * 32;
+                    }
+                    kv_len_arr[slot] = kv_len; n_splits_arr[slot] = n_splits; chunk_arr[slot] = chunk;
 
                     uint32_t q_params[2] = { (uint32_t)L_s, eps_bits };
                     [enc setComputePipelineState:eng->p_attn_q_rope];
@@ -867,7 +892,7 @@ static int qwen38_verify_tree_impl(
                     [enc setBuffer:lb->attn_q_norm.buf offset:lb->attn_q_norm.offset atIndex:1];
                     [enc setBuffer:eng->buf_attn_cos offset:row_off * 64 * 4 atIndex:2];
                     [enc setBuffer:eng->buf_attn_sin offset:row_off * 64 * 4 atIndex:3];
-                    [enc setBuffer:eng->buf_attn_q8 offset:0 atIndex:4];
+                    [enc setBuffer:eng->buf_attn_q8 offset:(NSUInteger)slot * q8_stride atIndex:4];
                     [enc setBytes:q_params length:sizeof(q_params) atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake(24, 8, 1)
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -884,69 +909,56 @@ static int qwen38_verify_tree_impl(
                     [enc setBytes:kv_params length:sizeof(kv_params) atIndex:7];
                     [enc dispatchThreadgroups:MTLSizeMake(4, (NSUInteger)L_s, 1)
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    BARRIER();
+                }
+                BARRIER();
 
-                    int32_t kv_len = as_s->old_kv_len + L_s;
-                    int32_t target_splits = (kv_len <= 512) ? 1 : (kv_len <= 4096 ? 5 : 10);
-                    int32_t chunk = ((kv_len + target_splits - 1) / target_splits + 31) / 32 * 32;
-                    if (chunk < 512) chunk = 512;
-                    if (chunk > 2048) chunk = 2048;
-                    int32_t n_splits = (kv_len + chunk - 1) / chunk;
-                    if (n_splits > MAX_SPLITS) {
-                        n_splits = MAX_SPLITS;
-                        chunk = ((kv_len + MAX_SPLITS - 1) / MAX_SPLITS + 31) / 32 * 32;
-                    }
-                    float scale = 1.0f / sqrtf((float)eng->attn_head_dim);
-                    uint32_t scale_bits;
-                    memcpy(&scale_bits, &scale, sizeof(uint32_t));
+                // Stage 2: SDPA with bit-exact fused out-gate (concurrent across slots when n_splits==1!)
+                const bool all_single = (n_slots == 1 && n_splits_arr[0] == 1) ||
+                                        (n_slots == 2 && n_splits_arr[0] == 1 && n_splits_arr[1] == 1);
+                for (int slot = 0; slot < n_slots; ++slot) {
+                    const int32_t L_s = Ls_arr[slot];
+                    const NSUInteger row_off = row_off_arr[slot];
+                    const Qwen38AttnStateView *as_s = as_arr[slot];
                     uint32_t sdpa_params[8] = {
-                        (uint32_t)kv_len, (uint32_t)L_s, (uint32_t)chunk, (uint32_t)n_splits,
+                        (uint32_t)kv_len_arr[slot], (uint32_t)L_s, (uint32_t)chunk_arr[slot], (uint32_t)n_splits_arr[slot],
                         scale_bits, 1u, (uint32_t)as_s->old_kv_len, (uint32_t)as_s->kv_cap
                     };
-
-                    if (n_splits == 1) {
+                    if (n_splits_arr[slot] == 1) {
                         [enc setComputePipelineState:eng->p_sdpa_single];
-                        [enc setBuffer:eng->buf_attn_q8 offset:0 atIndex:0];
-                        [enc setBuffer:ks.buf offset:ks.offset atIndex:1];
-                        [enc setBuffer:vs.buf offset:vs.offset atIndex:2];
+                        [enc setBuffer:eng->buf_attn_q8 offset:(NSUInteger)slot * q8_stride atIndex:0];
+                        [enc setBuffer:ks_arr[slot].buf offset:ks_arr[slot].offset atIndex:1];
+                        [enc setBuffer:vs_arr[slot].buf offset:vs_arr[slot].offset atIndex:2];
                         [enc setBytes:sdpa_params length:sizeof(sdpa_params) atIndex:3];
-                        [enc setBuffer:mask_s offset:0 atIndex:4];
-                        [enc setBuffer:eng->buf_attn_out offset:0 atIndex:5];
+                        [enc setBuffer:mask_arr[slot] offset:0 atIndex:4];
+                        [enc setBuffer:eng->buf_attn_gated offset:row_off * 6144 * 2 atIndex:5];
+                        [enc setBuffer:eng->buf_attn_q_lin offset:row_off * 12288 * 2 atIndex:6];
                         [enc dispatchThreadgroups:MTLSizeMake(24, 1, 1)
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     } else {
                         [enc setComputePipelineState:eng->p_sdpa_partial];
-                        [enc setBuffer:eng->buf_attn_q8 offset:0 atIndex:0];
-                        [enc setBuffer:ks.buf offset:ks.offset atIndex:1];
-                        [enc setBuffer:vs.buf offset:vs.offset atIndex:2];
+                        [enc setBuffer:eng->buf_attn_q8 offset:(NSUInteger)slot * q8_stride atIndex:0];
+                        [enc setBuffer:ks_arr[slot].buf offset:ks_arr[slot].offset atIndex:1];
+                        [enc setBuffer:vs_arr[slot].buf offset:vs_arr[slot].offset atIndex:2];
                         [enc setBytes:sdpa_params length:sizeof(sdpa_params) atIndex:3];
-                        [enc setBuffer:mask_s offset:0 atIndex:4];
+                        [enc setBuffer:mask_arr[slot] offset:0 atIndex:4];
                         [enc setBuffer:eng->buf_sdpa_opart offset:0 atIndex:5];
                         [enc setBuffer:eng->buf_sdpa_mlpart offset:0 atIndex:6];
-                        [enc dispatchThreadgroups:MTLSizeMake(12, (NSUInteger)n_splits, 1)
-                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        [enc dispatchThreadgroups:MTLSizeMake(4, (NSUInteger)n_splits_arr[slot], 1)
+                            threadsPerThreadgroup:MTLSizeMake(768, 1, 1)];
                         BARRIER();
 
                         [enc setComputePipelineState:eng->p_sdpa_combine];
                         [enc setBuffer:eng->buf_sdpa_opart offset:0 atIndex:0];
                         [enc setBuffer:eng->buf_sdpa_mlpart offset:0 atIndex:1];
                         [enc setBytes:sdpa_params length:sizeof(sdpa_params) atIndex:2];
-                        [enc setBuffer:eng->buf_attn_out offset:0 atIndex:3];
+                        [enc setBuffer:eng->buf_attn_gated offset:row_off * 6144 * 2 atIndex:3];
+                        [enc setBuffer:eng->buf_attn_q_lin offset:row_off * 12288 * 2 atIndex:4];
                         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)L_s, 24, 1)
                             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        if (!all_single && slot + 1 < n_slots) BARRIER();
                     }
-                    BARRIER();
-
-                    uint32_t Ls_u32 = (uint32_t)L_s;
-                    [enc setComputePipelineState:eng->p_attn_out_gate];
-                    [enc setBuffer:eng->buf_attn_out offset:0 atIndex:0];
-                    [enc setBuffer:eng->buf_attn_q_lin offset:row_off * 12288 * 2 atIndex:1];
-                    [enc setBuffer:eng->buf_attn_gated offset:row_off * 6144 * 2 atIndex:2];
-                    [enc setBytes:&Ls_u32 length:sizeof(Ls_u32) atIndex:3];
-                    [enc dispatchThreads:MTLSizeMake(64, (NSUInteger)L_s, 24)
-                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                    BARRIER();
                 }
+                BARRIER();
                 PROF_FLUSH(p_attn_core);
 
                 // o_proj
@@ -1108,7 +1120,7 @@ int qwen38_native_commit_tree(
 
     @autoreleasepool {
         memcpy([eng->buf_path contents], path, (size_t)path_len * sizeof(int32_t));
-        id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+        id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
         int gdn_cnt = 0, attn_cnt = 0;
@@ -1201,7 +1213,7 @@ int qwen38_native_commit_tree_pair(
     @autoreleasepool {
         if (path_len_a > 0) memcpy([eng->buf_path contents], path_a, (size_t)path_len_a * sizeof(int32_t));
         if (path_len_b > 0) memcpy([eng->buf_path_b contents], path_b, (size_t)path_len_b * sizeof(int32_t));
-        id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+        id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
         int gdn_cnt = 0, attn_cnt = 0;
