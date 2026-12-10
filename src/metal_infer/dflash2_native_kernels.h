@@ -309,6 +309,63 @@ kernel void df2_qmm_k2048_nsplit(
     }
 }
 
+// Zero-barrier, zero-TG-mem N-split Q4 lm_head for Inkling-2-Mini DFlash2 (K=2304, 4 sg x 16 cols/sg = 64 cols/TG).
+kernel void df2_qmm_k2304_nsplit(
+    const device bfloat16_t* x      [[buffer(0)]],
+    const device uint* w_q          [[buffer(1)]],
+    const device bfloat16_t* scales [[buffer(2)]],
+    const device bfloat16_t* biases [[buffer(3)]],
+    device bfloat16_t* y            [[buffer(4)]],
+    constant int* dims              [[buffer(5)]], // [M, out_stride, n_off, out_off]
+    uint sgid                       [[simdgroup_index_in_threadgroup]],
+    uint lane                       [[thread_index_in_simdgroup]],
+    uint tgx                        [[threadgroup_position_in_grid]]
+) {
+    constexpr int K = 2304, BK = 128, GS = 64;
+    constexpr long ROW_BYTES = long(K) / 2;
+    constexpr int GROUPS = K / GS;
+    const int M = dims[0], out_stride = dims[1], n_off = dims[2], out_off = dims[3];
+    const uint qid = lane >> 2;
+    const uint fm = (qid & 4) | ((lane >> 1) & 3);
+    const uint fn_ = ((qid & 2) << 1) | ((lane & 1) << 1);
+    const long w_col = long(n_off) + long(tgx) * 64 + long(sgid) * 16;
+    const long y_col = long(out_off) + long(tgx) * 64 + long(sgid) * 16;
+    const bool r0 = int(fn_) < M;
+    const bool r1 = int(fn_) + 1 < M;
+    const device uchar* wl = (const device uchar*)w_q + (w_col + long(fm)) * ROW_BYTES + 8 * fn_;
+    const device bfloat16_t* x0 = x + min(int(fn_), M - 1) * K + 16 * fm;
+    const device bfloat16_t* x1 = x + min(int(fn_) + 1, M - 1) * K + 16 * fm;
+
+    simdgroup_matrix<float, 8, 8> acc0 = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc1 = simdgroup_matrix<float, 8, 8>(0.0f);
+    const int g_off = int(fn_) >> 2;
+    const long sb_base = (w_col + long(fm)) * GROUPS + g_off;
+
+    for (int k = 0; k < K; k += BK) {
+        const vec<bfloat16_t, 8> xa0 = *((const device vec<bfloat16_t, 8>*)(x0 + k));
+        const vec<bfloat16_t, 8> xb0 = *((const device vec<bfloat16_t, 8>*)(x0 + k + 8));
+        const vec<bfloat16_t, 8> xa1 = *((const device vec<bfloat16_t, 8>*)(x1 + k));
+        const vec<bfloat16_t, 8> xb1 = *((const device vec<bfloat16_t, 8>*)(x1 + k + 8));
+        const int kg = k / GS;
+        const uint4 wq0 = *((const device uint4*)(wl + 0 * ROW_BYTES + k / 2));
+        const uint4 wq1 = *((const device uint4*)(wl + 8 * ROW_BYTES + k / 2));
+        const float sc0 = float(scales[sb_base + 0 * GROUPS + kg]);
+        const float bs0 = float(biases[sb_base + 0 * GROUPS + kg]);
+        const float sc1 = float(scales[sb_base + 8 * GROUPS + kg]);
+        const float bs1 = float(biases[sb_base + 8 * GROUPS + kg]);
+        DF2_MMA_STEP(acc0, wq0, sc0, bs0, xa0, xa1, xb0, xb1);
+        DF2_MMA_STEP(acc1, wq1, sc1, bs1, xa0, xa1, xb0, xb1);
+    }
+    if (r0) {
+        y[long(fn_) * long(out_stride) + y_col + 0 + long(fm)] = bfloat16_t(acc0.thread_elements()[0]);
+        y[long(fn_) * long(out_stride) + y_col + 8 + long(fm)] = bfloat16_t(acc1.thread_elements()[0]);
+    }
+    if (r1) {
+        y[(long(fn_) + 1) * long(out_stride) + y_col + 0 + long(fm)] = bfloat16_t(acc0.thread_elements()[1]);
+        y[(long(fn_) + 1) * long(out_stride) + y_col + 8 + long(fm)] = bfloat16_t(acc1.thread_elements()[1]);
+    }
+}
+
 kernel void df2_qmm_k2048_f32(
     const device bfloat16_t* x      [[buffer(0)]],
     const device uint* w_q          [[buffer(1)]],

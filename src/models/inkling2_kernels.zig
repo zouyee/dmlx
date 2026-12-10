@@ -244,6 +244,139 @@ pub fn dynamicConvolutionRow(ctx: EagerContext, x: Array, dynamic: Array, state:
     }, &out);
     return .{ .output = out[0], .state = out[1] };
 }
+
+const tree_static_conv_residual_source =
+    \\    const uint ch = thread_position_in_grid.x;
+    \\    const uint l = thread_position_in_grid.y;
+    \\    if (ch >= C) return;
+    \\    const uint L = x_shape[1];
+    \\    const size_t xb = ch;
+    \\    const size_t so = ch;
+    \\    const TX xv = x[(size_t)l * C + ch];
+    \\    float acc = 0.0f;
+    \\    for (uint k = 0; k < K; ++k) {
+    \\        const uint wi = uint(idx[l * K + k]);
+    \\        const TX wv = WIN(wi);
+    \\        acc += float(TW(wv)) * float(w[(size_t)ch * K + k]);
+    \\    }
+    \\    const float conv = float(TW(acc));
+    \\    const float num = conv + float(xv);
+    \\    const float y = float(TX(num / DENOM));
+    \\    out[(size_t)l * C + ch] = TO(HAS_RES ? float(res[(size_t)l * C + ch]) + y : y);
+    \\    for (uint t = l; t + 1 < K; t += L) ns[(size_t)t * C + ch] = WIN(uint(idx[(L - 1) * K + 1 + t]));
+    \\
+;
+const tree_dynamic_conv_source =
+    \\    const uint ch = thread_position_in_grid.x;
+    \\    const uint l = thread_position_in_grid.y;
+    \\    if (ch >= C) return;
+    \\    const uint L = x_shape[1];
+    \\    const size_t xb = ch;
+    \\    const size_t so = ch;
+    \\    const uint head = ch / (C / HEADS);
+    \\    const TX xv = x[(size_t)l * C + ch];
+    \\    float sum = 0.0f;
+    \\    for (uint lag = 0; lag < K; ++lag) {
+    \\        const uint wi = uint(idx[l * K + (K - 1 - lag)]);
+    \\        const TX wv = WIN(wi);
+    \\        const float kern = float(sw[(size_t)lag * C + ch]) + float(dyn[((size_t)l * HEADS + head) * K + lag]);
+    \\        sum = sum + float(wv) * kern;
+    \\    }
+    \\    const float num = sum + float(xv);
+    \\    out[(size_t)l * C + ch] = TX(num / DENOM);
+    \\    for (uint t = l; t + 1 < K; t += L) ns[(size_t)t * C + ch] = WIN(uint(idx[(L - 1) * K + 1 + t]));
+    \\
+;
+var tree_static_conv_residual_kernel: ?c.c.mlx_fast_metal_kernel = null;
+var tree_dynamic_conv_kernel: ?c.c.mlx_fast_metal_kernel = null;
+
+/// Tree-indexed static short convolution + optional residual add in one dispatch.
+/// `idx` is [L*K] i32 window indices from `treeConvIndices`.
+pub fn treeShortConvolutionResidual(
+    ctx: EagerContext,
+    x: Array,
+    state: ?Array,
+    weight: Array,
+    idx: []const i32,
+    residual: ?Array,
+    out_dtype: Dtype,
+) !ConvOut {
+    const ws = weight.shape();
+    const K: usize = @intCast(if (ws[1] == 1 and ws[2] > 1) ws[2] else ws[1]);
+    if (!convShapesOk(x, state, K)) return error.UnsupportedConvShape;
+    const xs = x.shape();
+    if (xs[0] != 1 or idx.len != @as(usize, @intCast(xs[1])) * K) return error.UnsupportedConvShape;
+    if (residual) |r| if (!std.mem.eql(@TypeOf(xs[0]), r.shape(), xs)) return error.UnsupportedConvShape;
+    if (tree_static_conv_residual_kernel == null) {
+        tree_static_conv_residual_kernel = try newKernel(
+            ctx.allocator,
+            "dmlx_inkling_tree_short_conv_residual",
+            &.{ "x", "st", "w", "res", "idx" },
+            &.{ "out", "ns" },
+            tree_static_conv_residual_source,
+            conv_header,
+        );
+    }
+    const idx_arr = try Array.fromData(ctx.allocator, i32, idx, &.{@intCast(idx.len)});
+    defer idx_arr.deinit();
+    var out: [2]Array = undefined;
+    try apply(ctx, tree_static_conv_residual_kernel.?, &.{ x, state orelse x, weight, residual orelse x, idx_arr }, .{ xs[2], xs[1], 1 }, .{ 256, 1, 1 }, &.{
+        .{ .int = .{ "C", xs[2] } },
+        .{ .int = .{ "K", @intCast(K) } },
+        .{ .int = .{ "DEN", @intCast(K + 1) } },
+        .{ .boolean = .{ "HAS_STATE", state != null } },
+        .{ .boolean = .{ "HAS_RES", residual != null } },
+        .{ .dtype = .{ "TX", x.dtype() } },
+        .{ .dtype = .{ "TW", weight.dtype() } },
+        .{ .dtype = .{ "TO", out_dtype } },
+    }, &.{
+        .{ .shape = xs, .dtype = out_dtype },
+        .{ .shape = &shape(.{ 1, K - 1, xs[2] }), .dtype = x.dtype() },
+    }, &out);
+    return .{ .output = out[0], .state = out[1] };
+}
+
+/// Tree-indexed dynamic short convolution in one dispatch.
+pub fn treeDynamicConvolutionRow(
+    ctx: EagerContext,
+    x: Array,
+    dynamic: Array,
+    state: ?Array,
+    static_weight: Array,
+    heads: usize,
+    idx: []const i32,
+) !ConvOut {
+    const K: usize = @intCast(static_weight.shape()[0]);
+    if (!convShapesOk(x, state, K)) return error.UnsupportedConvShape;
+    const xs = x.shape();
+    if (xs[0] != 1 or idx.len != @as(usize, @intCast(xs[1])) * K) return error.UnsupportedConvShape;
+    if (@mod(xs[2], @as(i32, @intCast(heads))) != 0 or dynamic.size() != @as(usize, @intCast(xs[1])) * heads * K) return error.UnsupportedConvShape;
+    if (tree_dynamic_conv_kernel == null) {
+        tree_dynamic_conv_kernel = try newKernel(
+            ctx.allocator,
+            "dmlx_inkling_tree_dynamic_conv",
+            &.{ "x", "dyn", "st", "sw", "idx" },
+            &.{ "out", "ns" },
+            tree_dynamic_conv_source,
+            conv_header,
+        );
+    }
+    const idx_arr = try Array.fromData(ctx.allocator, i32, idx, &.{@intCast(idx.len)});
+    defer idx_arr.deinit();
+    var out: [2]Array = undefined;
+    try apply(ctx, tree_dynamic_conv_kernel.?, &.{ x, dynamic, state orelse x, static_weight, idx_arr }, .{ xs[2], xs[1], 1 }, .{ 256, 1, 1 }, &.{
+        .{ .int = .{ "C", xs[2] } },
+        .{ .int = .{ "K", @intCast(K) } },
+        .{ .int = .{ "HEADS", @intCast(heads) } },
+        .{ .int = .{ "DEN", @intCast(2 * K + 1) } },
+        .{ .boolean = .{ "HAS_STATE", state != null } },
+        .{ .dtype = .{ "TX", x.dtype() } },
+    }, &.{
+        .{ .shape = xs, .dtype = x.dtype() },
+        .{ .shape = &shape(.{ 1, K - 1, xs[2] }), .dtype = x.dtype() },
+    }, &out);
+    return .{ .output = out[0], .state = out[1] };
+}
 // ---------------------------------------------------------------------------
 // Attention prep for one decode row per sequence. One threadgroup of HD
 // threads handles a q head (and its relative states) or a k or v head.
@@ -401,6 +534,121 @@ pub fn attentionPrep(ctx: EagerContext, qg: Array, kg: Array, vg: Array, k_state
         .{ .shape = &shape(.{ B, cfg.taps - 1, C }), .dtype = qg.dtype() },
     }, &out);
     return .{ .q = out[0], .k = out[1], .v = out[2], .rel = out[3], .k_state = out[4], .v_state = out[5] };
+}
+
+const post_conv_prep_source =
+    \\    const uint g = threadgroup_position_in_grid.x;
+    \\    const uint l = threadgroup_position_in_grid.y;
+    \\    const uint t = thread_position_in_threadgroup.x;
+    \\    const uint lane = thread_index_in_simdgroup;
+    \\    const uint sg = simdgroup_index_in_threadgroup;
+    \\    const uint L = QP_shape[1];
+    \\    const float tau = HAS_TAU ? float(TAU[l]) : 1.0f;
+    \\    threadgroup float part[HD / 32];
+    \\    if (g < NH) {
+    \\        const uint i = g * HD + t;
+    \\        const float x = float(QP[(size_t)l * NH * HD + i]) * float(QS[i]);
+    \\        const float s = simd_sum(x * x);
+    \\        if (lane == 0) part[sg] = s;
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        float n2 = 0.0f;
+    \\        for (uint j = 0; j < HD / 32; ++j) n2 += part[j];
+    \\        const float f = metal::min(QK_THR / (metal::sqrt(n2) + 1e-6f), 1.0f);
+    \\        TQ q = TQ(T(x * f));
+    \\        if (HAS_TAU) q = TQ(float(q) * tau);
+    \\        Q[((size_t)g * L + l) * HD + t] = q;
+    \\        if (t < DREL) {
+    \\            const size_t rp = ((size_t)l * NH + g) * DREL;
+    \\            float r2 = 0.0f;
+    \\            for (uint j = 0; j < DREL; ++j) {
+    \\                const float v = float(RP[rp + j]) * float(RS[g * DREL + j]);
+    \\                r2 += v * v;
+    \\            }
+    \\            const float rf = metal::min(REL_THR / (metal::sqrt(r2) + 1e-6f), 1.0f);
+    \\            const float mine = float(RP[rp + t]) * float(RS[g * DREL + t]);
+    \\            TQ rv = TQ(T(mine * rf));
+    \\            if (HAS_TAU) rv = TQ(float(rv) * tau);
+    \\            REL[rp + t] = rv;
+    \\        }
+    \\    } else {
+    \\        const bool is_v = g >= NH + NKV;
+    \\        const uint h = g - NH - (is_v ? NKV : 0);
+    \\        const uint ch = h * HD + t;
+    \\        const float y = float(is_v ? VC[(size_t)l * NKV * HD + ch] : KC[(size_t)l * NKV * HD + ch]);
+    \\        const float s = simd_sum(y * y);
+    \\        if (lane == 0) part[sg] = s;
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        float n2 = 0.0f;
+    \\        for (uint j = 0; j < HD / 32; ++j) n2 += part[j];
+    \\        const size_t at = ((size_t)h * L + l) * HD + t;
+    \\        if (is_v) V[at] = T(y * metal::rsqrt(n2 / float(HD) + EPS));
+    \\        else K[at] = T(y * metal::min(QK_THR / (metal::sqrt(n2) + 1e-6f), 1.0f));
+    \\    }
+    \\
+;
+var post_conv_prep_kernel: ?c.c.mlx_fast_metal_kernel = null;
+
+pub const PostConvPrepOut = struct {
+    qt: Array,
+    kt: Array,
+    vt: Array,
+    rel: Array,
+};
+
+/// Fused Q/K/R L2-clip+tau + V RMSNorm + [1,L,H,D]->[1,H,L,D] transpose in one dispatch.
+pub fn attentionPostConvPrep(
+    ctx: EagerContext,
+    q_proj: Array,
+    k_conv: Array,
+    v_conv: Array,
+    r_proj: Array,
+    q_scale: Array,
+    rel_scale: Array,
+    tau: ?Array,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    d_rel: usize,
+    qk_threshold: f32,
+    rel_threshold: f32,
+    eps: f32,
+) !PostConvPrepOut {
+    const qs = q_proj.shape();
+    if (qs.len != 3 or qs[0] != 1 or head_dim % 32 != 0 or head_dim > 1024 or d_rel > head_dim or
+        k_conv.dtype() != q_proj.dtype() or v_conv.dtype() != q_proj.dtype() or r_proj.dtype() != q_proj.dtype())
+        return error.UnsupportedPrepShape;
+    const L = qs[1];
+    if (post_conv_prep_kernel == null) {
+        post_conv_prep_kernel = try newKernel(
+            ctx.allocator,
+            "dmlx_inkling_post_conv_prep",
+            &.{ "QP", "KC", "VC", "RP", "QS", "RS", "TAU" },
+            &.{ "Q", "K", "V", "REL" },
+            post_conv_prep_source,
+            prep_header,
+        );
+    }
+    const groups = heads + 2 * kv_heads;
+    const qd: Dtype = if (tau != null) .float32 else q_proj.dtype();
+    var out: [4]Array = undefined;
+    try apply(ctx, post_conv_prep_kernel.?, &.{ q_proj, k_conv, v_conv, r_proj, q_scale, rel_scale, tau orelse q_scale }, .{ @intCast(groups * head_dim), L, 1 }, .{ @intCast(head_dim), 1, 1 }, &.{
+        .{ .int = .{ "NH", @intCast(heads) } },
+        .{ .int = .{ "NKV", @intCast(kv_heads) } },
+        .{ .int = .{ "HD", @intCast(head_dim) } },
+        .{ .int = .{ "DREL", @intCast(d_rel) } },
+        .{ .int = .{ "QKB", @bitCast(qk_threshold) } },
+        .{ .int = .{ "RLB", @bitCast(rel_threshold) } },
+        .{ .int = .{ "EPB", @bitCast(eps) } },
+        .{ .boolean = .{ "HAS_TAU", tau != null } },
+        .{ .dtype = .{ "T", q_proj.dtype() } },
+        .{ .dtype = .{ "TQ", qd } },
+    }, &.{
+        .{ .shape = &shape(.{ 1, heads, L, head_dim }), .dtype = qd },
+        .{ .shape = &shape(.{ 1, kv_heads, L, head_dim }), .dtype = q_proj.dtype() },
+        .{ .shape = &shape(.{ 1, kv_heads, L, head_dim }), .dtype = q_proj.dtype() },
+        .{ .shape = &shape(.{ 1, L, heads, d_rel }), .dtype = qd },
+    }, &out);
+    return .{ .qt = out[0], .kt = out[1], .vt = out[2], .rel = out[3] };
 }
 
 // ---------------------------------------------------------------------------
@@ -616,6 +864,188 @@ pub fn relativeDecodeAttentionSlots(ctx: EagerContext, q: Array, rel: Array, key
         .{ .dtype = .{ "TO", out_dtype } },
     }, &.{
         .{ .shape = &shape(.{ qs[0], 1, heads, D }), .dtype = out_dtype },
+    }, &out);
+    return out[0];
+}
+
+const tree_attention_source =
+    \\    const uint h = threadgroup_position_in_grid.x;
+    \\    const uint r = threadgroup_position_in_grid.y;
+    \\    const uint sg = simdgroup_index_in_threadgroup;
+    \\    const uint lane = thread_index_in_simdgroup;
+    \\    constexpr uint NSG = 8;
+    \\    constexpr uint EPT = HD / 32;
+    \\    const uint L = Q_shape[2];
+    \\    const uint cap = CK_shape[2];
+    \\    const uint R = RJ_shape[1];
+    \\    const uint kvh = h / (NH / NKV);
+    \\    const float scale = as_type<float>(SCB);
+    \\    const uint cache_start = uint(PRM[0]);
+    \\    const uint offset = uint(PRM[1]);
+    \\    const uint window = uint(PRM[2]);
+    \\    const uint depth_r = uint(PRM[3 + r]);
+    \\    const uint anc_mask = uint(PRM[3 + L + r]);
+    \\    const uint pos_r = offset + depth_r;
+    \\    const uint key_from = (window > 0 && pos_r + 1 > window) ? (pos_r + 1 - window) : 0;
+    \\    const uint comm_start = key_from < offset ? (key_from - cache_start) : 0;
+    \\    const uint n_comm = key_from < offset ? (offset - key_from) : 0;
+    \\
+    \\    float q[EPT];
+    \\    const device TQ* qp = Q + ((size_t)h * L + r) * HD + lane * EPT;
+    \\    for (uint e = 0; e < EPT; ++e) q[e] = scale * float(qp[e]);
+    \\    const float rel = lane < DREL ? float(REL[((size_t)r * NH + h) * DREL + lane]) : 0.0f;
+    \\
+    \\    float m = Limits<float>::finite_min;
+    \\    float l = 0.0f;
+    \\    if (sg == 0) {
+    \\        m = float(TQ(SINK[(size_t)r * NH + h]));
+    \\        l = 1.0f;
+    \\    }
+    \\    float o[EPT];
+    \\    for (uint e = 0; e < EPT; ++e) o[e] = 0.0f;
+    \\
+    \\    const device T* ckp = CK + ((size_t)kvh * cap + comm_start) * HD + lane * EPT;
+    \\    const device T* cvp = CV + ((size_t)kvh * cap + comm_start) * HD + lane * EPT;
+    \\    constexpr uint U = 4;
+    \\    for (uint i0 = sg; i0 < n_comm; i0 += NSG * U) {
+    \\        float kr[U][EPT];
+    \\        float vr[U][EPT];
+    \\        float br[U];
+    \\        for (uint u = 0; u < U; ++u) {
+    \\            const uint i = min(i0 + NSG * u, n_comm - 1);
+    \\            const uint dist = pos_r - (key_from + i);
+    \\            for (uint e = 0; e < EPT; ++e) {
+    \\                kr[u][e] = float(ckp[(size_t)i * HD + e]);
+    \\                vr[u][e] = float(cvp[(size_t)i * HD + e]);
+    \\            }
+    \\            br[u] = lane < DREL && dist < R ? float(RJ[lane * R + dist]) : 0.0f;
+    \\        }
+    \\        for (uint u = 0; u < U; ++u) {
+    \\            if (i0 + NSG * u >= n_comm) break;
+    \\            float part = 0.0f;
+    \\            for (uint e = 0; e < EPT; ++e) part += q[e] * kr[u][e];
+    \\            const float bias = simd_sum(rel * br[u]);
+    \\            const float score = simd_sum(part) + float(TQ(bias));
+    \\            const float nm = metal::max(m, score);
+    \\            const float f = fast::exp(m - nm);
+    \\            const float es = fast::exp(score - nm);
+    \\            m = nm;
+    \\            l = l * f + es;
+    \\            for (uint e = 0; e < EPT; ++e) o[e] = o[e] * f + es * vr[u][e];
+    \\        }
+    \\    }
+    \\
+    \\    const device T* tkp = TK + (size_t)kvh * L * HD + lane * EPT;
+    \\    const device T* tvp = TV + (size_t)kvh * L * HD + lane * EPT;
+    \\    for (uint k = sg; k < L; k += NSG) {
+    \\        if (((anc_mask >> k) & 1u) == 0u) continue;
+    \\        const uint depth_k = uint(PRM[3 + k]);
+    \\        const uint dist = depth_r - depth_k;
+    \\        if (window > 0 && dist >= window) continue;
+    \\        float part = 0.0f;
+    \\        for (uint e = 0; e < EPT; ++e) part += q[e] * float(tkp[(size_t)k * HD + e]);
+    \\        const float b = lane < DREL && dist < R ? float(RJ[lane * R + dist]) : 0.0f;
+    \\        const float bias = simd_sum(rel * b);
+    \\        const float score = simd_sum(part) + float(TQ(bias));
+    \\        const float nm = metal::max(m, score);
+    \\        const float f = fast::exp(m - nm);
+    \\        const float es = fast::exp(score - nm);
+    \\        m = nm;
+    \\        l = l * f + es;
+    \\        for (uint e = 0; e < EPT; ++e) o[e] = o[e] * f + es * float(tvp[(size_t)k * HD + e]);
+    \\    }
+    \\
+    \\    threadgroup float tm[NSG];
+    \\    threadgroup float tl[NSG];
+    \\    threadgroup float tf[NSG];
+    \\    threadgroup float to[NSG * HD];
+    \\    if (lane == 0) { tm[sg] = m; tl[sg] = l; }
+    \\    for (uint e = 0; e < EPT; ++e) to[sg * HD + lane * EPT + e] = o[e];
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\    if (sg == 0) {
+    \\        const float mine = lane < NSG ? tm[lane] : Limits<float>::finite_min;
+    \\        const float max_m = simd_max(mine);
+    \\        const float factor = lane < NSG ? fast::exp(mine - max_m) : 0.0f;
+    \\        const float den = simd_sum(lane < NSG ? tl[lane] * factor : 0.0f);
+    \\        if (lane < NSG) tf[lane] = factor;
+    \\        simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\        const size_t base = ((size_t)r * NH + h) * HD + lane * EPT;
+    \\        for (uint e = 0; e < EPT; ++e) {
+    \\            float acc = 0.0f;
+    \\            for (uint s = 0; s < NSG; ++s) acc += to[s * HD + lane * EPT + e] * tf[s];
+    \\            const float val = den == 0.0f ? acc : acc / den;
+    \\            const float gv = float(GATE[base + e]);
+    \\            const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(gv)));
+    \\            O[base + e] = TO(float(TQ(val)) * (gv < 0.0f ? y : 1.0f - y));
+    \\        }
+    \\    }
+    \\
+;
+var tree_attention_kernel: ?c.c.mlx_fast_metal_kernel = null;
+
+/// Fused tree-verify relative attention + output sigmoid gate in a single dispatch.
+/// Reads committed KV directly from the cache buffers and tree KV from `tree_k`/`tree_v`.
+pub fn relativeTreeAttention(
+    ctx: EagerContext,
+    q: Array,
+    rel: Array,
+    comm_k: Array,
+    comm_v: Array,
+    tree_k: Array,
+    tree_v: Array,
+    rel_proj: Array,
+    sinks: Array,
+    gate: Array,
+    cache_start: usize,
+    offset: usize,
+    window: usize,
+    depths: []const usize,
+    anc_masks: []const u32,
+    scale: f32,
+) !Array {
+    const qs = q.shape();
+    const tks = tree_k.shape();
+    const heads = qs[1];
+    const L: usize = @intCast(qs[2]);
+    const D = qs[3];
+    if (qs[0] != 1 or tks[0] != 1 or L == 0 or L > 16 or depths.len != L or anc_masks.len != L or
+        D != tks[3] or @mod(D, 32) != 0 or D > 256 or @mod(heads, tks[1]) != 0 or rel.shape()[3] > 32 or
+        comm_k.dtype() != comm_v.dtype() or comm_k.dtype() != tree_k.dtype() or tree_k.dtype() != tree_v.dtype())
+        return error.UnsupportedAttentionShape;
+    if (tree_attention_kernel == null) {
+        tree_attention_kernel = try newKernel(
+            ctx.allocator,
+            "dmlx_inkling_rel_tree_attention",
+            &.{ "Q", "REL", "CK", "CV", "TK", "TV", "RJ", "SINK", "GATE", "PRM" },
+            &.{"O"},
+            tree_attention_source,
+            "",
+        );
+    }
+    var prm_buf: [3 + 32]i32 = undefined;
+    prm_buf[0] = @intCast(cache_start);
+    prm_buf[1] = @intCast(offset);
+    prm_buf[2] = @intCast(window);
+    for (0..L) |r| {
+        prm_buf[3 + r] = @intCast(depths[r]);
+        prm_buf[3 + L + r] = @bitCast(anc_masks[r]);
+    }
+    const prm = try Array.fromData(ctx.allocator, i32, prm_buf[0 .. 3 + 2 * L], &.{@intCast(3 + 2 * L)});
+    defer prm.deinit();
+    const out_dtype = gate.dtype();
+    var out: [1]Array = undefined;
+    try apply(ctx, tree_attention_kernel.?, &.{ q, rel, comm_k, comm_v, tree_k, tree_v, rel_proj, sinks, gate, prm }, .{ heads * 256, @intCast(L), 1 }, .{ 256, 1, 1 }, &.{
+        .{ .int = .{ "NH", heads } },
+        .{ .int = .{ "NKV", tks[1] } },
+        .{ .int = .{ "HD", D } },
+        .{ .int = .{ "DREL", rel.shape()[3] } },
+        .{ .int = .{ "SCB", @bitCast(scale) } },
+        .{ .dtype = .{ "T", tree_k.dtype() } },
+        .{ .dtype = .{ "TQ", q.dtype() } },
+        .{ .dtype = .{ "TO", out_dtype } },
+    }, &.{
+        .{ .shape = &shape(.{ 1, @as(i32, @intCast(L)), heads, D }), .dtype = out_dtype },
     }, &out);
     return out[0];
 }
@@ -1906,18 +2336,19 @@ const softcap_source =
     \\
 ;
 var softcap_kernel: ?c.c.mlx_fast_metal_kernel = null;
-/// `raw` [B,1,VP] logits to [B,1,V] f32 `tanh(raw / cap) * cap`.
+/// `raw` [B,L,VP] logits to [B,L,V] f32 `tanh(raw / cap) * cap`.
 pub fn softcapRows(ctx: EagerContext, raw: Array, vocab: usize, cap: f32) !Array {
     const rs = raw.shape();
-    if (rs.len != 3 or rs[1] != 1 or rs[2] < vocab) return error.UnsupportedSoftcapShape;
+    if (rs.len != 3 or rs[2] < vocab) return error.UnsupportedSoftcapShape;
     if (softcap_kernel == null) softcap_kernel = try newKernel(ctx.allocator, "dmlx_inkling_softcap", &.{"raw"}, &.{"out"}, softcap_source, "");
     const V: i32 = @intCast(vocab);
+    const total_rows: c_int = rs[0] * rs[1];
     var out: [1]Array = undefined;
-    try apply(ctx, softcap_kernel.?, &.{raw}, .{ V, rs[0], 1 }, .{ 256, 1, 1 }, &.{
+    try apply(ctx, softcap_kernel.?, &.{raw}, .{ V, total_rows, 1 }, .{ 256, 1, 1 }, &.{
         .{ .int = .{ "V", V } },
         .{ .int = .{ "VP", rs[2] } },
         .{ .int = .{ "CAP", @bitCast(cap) } },
-    }, &.{.{ .shape = &shape(.{ rs[0], 1, V }), .dtype = .float32 }}, &out);
+    }, &.{.{ .shape = &shape(.{ rs[0], rs[1], V }), .dtype = .float32 }}, &out);
     return out[0];
 }
 // ---------------------------------------------------------------------------

@@ -1408,6 +1408,8 @@ var few_down_kernel: ?c.c.mlx_fast_metal_kernel = null;
 var few_gather_kernel: ?c.c.mlx_fast_metal_kernel = null;
 var few_up_aff4_kernel: ?c.c.mlx_fast_metal_kernel = null;
 var few_down_aff4_kernel: ?c.c.mlx_fast_metal_kernel = null;
+var few_up_aff4_mma_kernel: ?c.c.mlx_fast_metal_kernel = null;
+var few_down_aff4_mma_kernel: ?c.c.mlx_fast_metal_kernel = null;
 const few_rows_per_tile = 8;
 const few_rows_per_simdgroup = 4;
 
@@ -1538,6 +1540,157 @@ const few_down_aff4_source = few_tile_prologue ++
     \\  }
     \\
 ;
+// Zero-barrier, zero-TG-mem hardware simdgroup_matrix<bfloat, 8, 8> MMA Affine4 MoE (GS=64, 4 sg x 16 cols/sg = 64 cols/TG).
+const few_up_aff4_mma_source = few_tile_prologue ++
+    \\  const int cnt = end - begin;
+    \\  if (cnt <= 0) return;
+    \\  const float gcap = as_type<float>(GCAP);
+    \\  const float ucap = as_type<float>(UCAP);
+    \\  const uint qid = lane >> 2u;
+    \\  const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
+    \\  const uint fn_ = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
+    \\  const bool r0 = int(fn_) < cnt;
+    \\  const bool r1 = int(fn_) + 1 < cnt;
+    \\  const uint kx = (fm >> 1u) * 8u + (fm & 1u) * 4u;
+    \\  const int tok0 = rowmap[begin + min(int(fn_), cnt - 1)] / TOPK;
+    \\  const int tok1 = rowmap[begin + min(int(fn_) + 1, cnt - 1)] / TOPK;
+    \\  const device bfloat* x0 = (const device bfloat*)x + size_t(tok0) * K + kx;
+    \\  const device bfloat* x1 = (const device bfloat*)x + size_t(tok1) * K + kx;
+    \\  const long nbase = long(threadgroup_position_in_grid.x) * 64 + long(sg) * 16;
+    \\  const long r0_col = nbase + long(fm);
+    \\  const long r1_col = r0_col + 8;
+    \\  const long r0_row = long(expert) * N + r0_col;
+    \\  const long r1_row = r0_row + 8;
+    \\  constexpr int GROUPS = K / 64;
+    \\  constexpr long ROW_BYTES = long(K) / 2;
+    \\  float2 out0 = float2(0.0f), out1 = float2(0.0f);
+    \\  const device uchar* wbase = (const device uchar*)w;
+    \\  for (int gr = 0; gr < GROUPS; ++gr) {
+    \\    simdgroup_matrix<float, 8, 8> acc0 = simdgroup_matrix<float, 8, 8>(0.0f);
+    \\    simdgroup_matrix<float, 8, 8> acc1 = simdgroup_matrix<float, 8, 8>(0.0f);
+    \\    float2 xsum = float2(0.0f);
+    \\    const device uchar* w0 = wbase + r0_row * ROW_BYTES + long(gr) * 32;
+    \\    const device uchar* w1 = w0 + 8 * ROW_BYTES;
+    \\    #pragma unroll
+    \\    for (int qd = 0; qd < 2; ++qd) {
+    \\      const int kq = gr * 64 + qd * 32;
+    \\      const bfloat4 va = *((const device bfloat4*)(x0 + kq));
+    \\      const bfloat4 vb = *((const device bfloat4*)(x1 + kq));
+    \\      xsum += float2(float(va[0]) + float(va[1]) + float(va[2]) + float(va[3]),
+    \\                     float(vb[0]) + float(vb[1]) + float(vb[2]) + float(vb[3]));
+    \\      const uint wd0 = ((const device uint*)(w0 + qd * 16))[fn_ >> 1u];
+    \\      const uint wd1 = ((const device uint*)(w1 + qd * 16))[fn_ >> 1u];
+    \\      #pragma unroll
+    \\      for (int j = 0; j < 4; ++j) {
+    \\        simdgroup_matrix<bfloat, 8, 8> ma, mb;
+    \\        mb.thread_elements()[0] = va[j];
+    \\        mb.thread_elements()[1] = vb[j];
+    \\        uint pr = ((wd0 >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
+    \\        ma.thread_elements()[0] = as_type<bfloat>(ushort(pr));
+    \\        ma.thread_elements()[1] = as_type<bfloat>(ushort(pr >> 16));
+    \\        simdgroup_multiply_accumulate(acc0, ma, mb, acc0);
+    \\        pr = ((wd1 >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
+    \\        ma.thread_elements()[0] = as_type<bfloat>(ushort(pr));
+    \\        ma.thread_elements()[1] = as_type<bfloat>(ushort(pr >> 16));
+    \\        simdgroup_multiply_accumulate(acc1, ma, mb, acc1);
+    \\      }
+    \\    }
+    \\    xsum += float2(simd_shuffle_xor(xsum.x, 2), simd_shuffle_xor(xsum.y, 2));
+    \\    xsum += float2(simd_shuffle_xor(xsum.x, 4), simd_shuffle_xor(xsum.y, 4));
+    \\    xsum += float2(simd_shuffle_xor(xsum.x, 16), simd_shuffle_xor(xsum.y, 16));
+    \\    { const float sc = float(s[r0_row * GROUPS + gr]); const float bi = float(g[r0_row * GROUPS + gr]); out0 += sc * float2(acc0.thread_elements()[0], acc0.thread_elements()[1]) + (bi - 128.0f * sc) * xsum; }
+    \\    { const float sc = float(s[r1_row * GROUPS + gr]); const float bi = float(g[r1_row * GROUPS + gr]); out1 += sc * float2(acc1.thread_elements()[0], acc1.thread_elements()[1]) + (bi - 128.0f * sc) * xsum; }
+    \\  }
+    \\  const float u0x = simd_shuffle_xor(out0.x, 2);
+    \\  const float u0y = simd_shuffle_xor(out0.y, 2);
+    \\  const float u1x = simd_shuffle_xor(out1.x, 2);
+    \\  const float u1y = simd_shuffle_xor(out1.y, 2);
+    \\  if ((fm & 1u) == 0u) {
+    \\    if (r0) {
+    \\      act[size_t(begin + int(fn_)) * (N / 2) + size_t(r0_col >> 1)] = half(few_aff4_swiglu(out0.x, u0x, gcap, ucap));
+    \\      act[size_t(begin + int(fn_)) * (N / 2) + size_t(r1_col >> 1)] = half(few_aff4_swiglu(out1.x, u1x, gcap, ucap));
+    \\    }
+    \\    if (r1) {
+    \\      act[size_t(begin + int(fn_) + 1) * (N / 2) + size_t(r0_col >> 1)] = half(few_aff4_swiglu(out0.y, u0y, gcap, ucap));
+    \\      act[size_t(begin + int(fn_) + 1) * (N / 2) + size_t(r1_col >> 1)] = half(few_aff4_swiglu(out1.y, u1y, gcap, ucap));
+    \\    }
+    \\  }
+    \\
+;
+const few_down_aff4_mma_source = few_tile_prologue ++
+    \\  const int cnt = end - begin;
+    \\  if (cnt <= 0) return;
+    \\  const uint qid = lane >> 2u;
+    \\  const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
+    \\  const uint fn_ = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
+    \\  const bool r0 = int(fn_) < cnt;
+    \\  const bool r1 = int(fn_) + 1 < cnt;
+    \\  const uint kx = (fm >> 1u) * 8u + (fm & 1u) * 4u;
+    \\  const int a0 = begin + min(int(fn_), cnt - 1);
+    \\  const int a1 = begin + min(int(fn_) + 1, cnt - 1);
+    \\  const device half* x0 = act + size_t(a0) * K + kx;
+    \\  const device half* x1 = act + size_t(a1) * K + kx;
+    \\  const long nbase = long(threadgroup_position_in_grid.x) * 64 + long(sg) * 16;
+    \\  const long r0_col = nbase + long(fm);
+    \\  const long r1_col = r0_col + 8;
+    \\  const long r0_row = long(expert) * N + r0_col;
+    \\  const long r1_row = r0_row + 8;
+    \\  constexpr int GROUPS = K / 64;
+    \\  constexpr long ROW_BYTES = long(K) / 2;
+    \\  float2 out0 = float2(0.0f), out1 = float2(0.0f);
+    \\  const device uchar* wbase = (const device uchar*)w;
+    \\  for (int gr = 0; gr < GROUPS; ++gr) {
+    \\    simdgroup_matrix<float, 8, 8> acc0 = simdgroup_matrix<float, 8, 8>(0.0f);
+    \\    simdgroup_matrix<float, 8, 8> acc1 = simdgroup_matrix<float, 8, 8>(0.0f);
+    \\    float2 xsum = float2(0.0f);
+    \\    const device uchar* w0 = wbase + r0_row * ROW_BYTES + long(gr) * 32;
+    \\    const device uchar* w1 = w0 + 8 * ROW_BYTES;
+    \\    #pragma unroll
+    \\    for (int qd = 0; qd < 2; ++qd) {
+    \\      const int kq = gr * 64 + qd * 32;
+    \\      const float4 fa = float4(*((const device half4*)(x0 + kq)));
+    \\      const float4 fb = float4(*((const device half4*)(x1 + kq)));
+    \\      const bfloat4 va = bfloat4(fa);
+    \\      const bfloat4 vb = bfloat4(fb);
+    \\      xsum += float2(float(va[0]) + float(va[1]) + float(va[2]) + float(va[3]),
+    \\                     float(vb[0]) + float(vb[1]) + float(vb[2]) + float(vb[3]));
+    \\      const uint wd0 = ((const device uint*)(w0 + qd * 16))[fn_ >> 1u];
+    \\      const uint wd1 = ((const device uint*)(w1 + qd * 16))[fn_ >> 1u];
+    \\      #pragma unroll
+    \\      for (int j = 0; j < 4; ++j) {
+    \\        simdgroup_matrix<bfloat, 8, 8> ma, mb;
+    \\        mb.thread_elements()[0] = va[j];
+    \\        mb.thread_elements()[1] = vb[j];
+    \\        uint pr = ((wd0 >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
+    \\        ma.thread_elements()[0] = as_type<bfloat>(ushort(pr));
+    \\        ma.thread_elements()[1] = as_type<bfloat>(ushort(pr >> 16));
+    \\        simdgroup_multiply_accumulate(acc0, ma, mb, acc0);
+    \\        pr = ((wd1 >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
+    \\        ma.thread_elements()[0] = as_type<bfloat>(ushort(pr));
+    \\        ma.thread_elements()[1] = as_type<bfloat>(ushort(pr >> 16));
+    \\        simdgroup_multiply_accumulate(acc1, ma, mb, acc1);
+    \\      }
+    \\    }
+    \\    xsum += float2(simd_shuffle_xor(xsum.x, 2), simd_shuffle_xor(xsum.y, 2));
+    \\    xsum += float2(simd_shuffle_xor(xsum.x, 4), simd_shuffle_xor(xsum.y, 4));
+    \\    xsum += float2(simd_shuffle_xor(xsum.x, 16), simd_shuffle_xor(xsum.y, 16));
+    \\    { const float sc = float(s[r0_row * GROUPS + gr]); const float bi = float(g[r0_row * GROUPS + gr]); out0 += sc * float2(acc0.thread_elements()[0], acc0.thread_elements()[1]) + (bi - 128.0f * sc) * xsum; }
+    \\    { const float sc = float(s[r1_row * GROUPS + gr]); const float bi = float(g[r1_row * GROUPS + gr]); out1 += sc * float2(acc1.thread_elements()[0], acc1.thread_elements()[1]) + (bi - 128.0f * sc) * xsum; }
+    \\  }
+    \\  if (r0) {
+    \\    const int pair0 = rowmap[begin + int(fn_)];
+    \\    const float rw0 = rw[pair0];
+    \\    out[size_t(pair0) * N + size_t(r0_col)] = float(bfloat16_t(out0.x)) * rw0;
+    \\    out[size_t(pair0) * N + size_t(r1_col)] = float(bfloat16_t(out1.x)) * rw0;
+    \\  }
+    \\  if (r1) {
+    \\    const int pair1 = rowmap[begin + int(fn_) + 1];
+    \\    const float rw1 = rw[pair1];
+    \\    out[size_t(pair1) * N + size_t(r0_col)] = float(bfloat16_t(out0.y)) * rw1;
+    \\    out[size_t(pair1) * N + size_t(r1_col)] = float(bfloat16_t(out1.y)) * rw1;
+    \\  }
+    \\
+;
 const few_simdgroups = 2;
 const mma_row_blocks = 4;
 /// Kernels of the `fewExperts` tiles. A pair's result depends only on its
@@ -1661,6 +1814,30 @@ pub fn fewExpertsAffine4(ctx: EagerContext, x: Array, indices: Array, weights: A
     }, &plan);
     defer plan[0].deinit();
     defer plan[1].deinit();
+    const use_mma = (gs == 64 and @mod(N2, 64) == 0 and @mod(N, 64) == 0);
+    if (use_mma) {
+        if (few_up_aff4_mma_kernel == null) few_up_aff4_mma_kernel = try newKernelWithHeader(ctx.allocator, "dmlx_inkling_few_up_aff4_mma", &.{ "x", "w", "s", "g", "rowmap", "tile" }, &.{"act"}, few_up_aff4_mma_source, few_aff4_header);
+        if (few_down_aff4_mma_kernel == null) few_down_aff4_mma_kernel = try newKernelWithHeader(ctx.allocator, "dmlx_inkling_few_down_aff4_mma", &.{ "act", "w", "s", "g", "rowmap", "tile", "rw" }, &.{"out"}, few_down_aff4_mma_source, few_aff4_header);
+        var act: [1]Array = undefined;
+        try launchGroups(ctx, few_up_aff4_mma_kernel.?, &.{ x, gate_up.weight, gate_up.scales, gate_up.biases, plan[0], plan[1] }, .{ @divExact(N2, 64) * 32, max_tiles * 4, 1 }, .{ 32, 4, 1 }, &.{
+            .{ .int = .{ "K", K } },
+            .{ .int = .{ "N", N2 } },
+            .{ .int = .{ "TOPK", @intCast(top_k) } },
+            .{ .int = .{ "GCAP", @bitCast(gate_cap) } },
+            .{ .int = .{ "UCAP", @bitCast(up_cap) } },
+        }, &.{
+            .{ .shape = &.{ P + 8, I }, .dtype = c.c.MLX_FLOAT16 },
+        }, &act);
+        defer act[0].deinit();
+        var out: [1]Array = undefined;
+        try launchGroups(ctx, few_down_aff4_mma_kernel.?, &.{ act[0], down.weight, down.scales, down.biases, plan[0], plan[1], weights }, .{ @divExact(N, 64) * 32, max_tiles * 4, 1 }, .{ 32, 4, 1 }, &.{
+            .{ .int = .{ "K", I } },
+            .{ .int = .{ "N", N } },
+        }, &.{
+            .{ .shape = &.{ P, N }, .dtype = c.c.MLX_FLOAT32 },
+        }, &out);
+        return out[0];
+    }
     var act: [1]Array = undefined;
     try launchGroups(ctx, few_up_aff4_kernel.?, &.{ x, gate_up.weight, gate_up.scales, gate_up.biases, plan[0], plan[1] }, .{ @divExact(N2, few_cols) * 32, max_tiles * few_simdgroups, 1 }, .{ 32, few_simdgroups, 1 }, &.{
         .{ .int = .{ "R", few_rows_per_simdgroup } },

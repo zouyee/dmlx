@@ -471,6 +471,7 @@ DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
         } else if (is_ink2) {
             e->pso_qmm_k5120 = df2_make_pso(dev, lib, @"df2_qmm_k2304");
             e->pso_qmm_lm_head = e->pso_qmm_k5120;
+            e->pso_qmm_lm_head_nsplit = df2_make_pso(dev, lib, @"df2_qmm_k2304_nsplit");
             e->pso_qmm_k5120_f32 = df2_make_pso(dev, lib, @"df2_qmm_k2304_f32");
             e->pso_qmm_k17408 = df2_make_pso(dev, lib, @"df2_qmm_k6912");
             e->pso_qmm_k25600 = df2_make_pso(dev, lib, @"df2_qmm_k9216");

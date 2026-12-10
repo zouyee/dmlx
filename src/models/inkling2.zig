@@ -264,7 +264,7 @@ pub const InputProjection = struct {
         const widths = [_]i32{ self.q, self.r, self.gate, self.sink, self.k, self.k_dyn, self.v, self.v_dyn };
         var pieces: [8]?Array = .{null} ** 8;
         errdefer for (pieces) |a| if (a) |v| v.deinit();
-        if (q_in.shape()[1] == 1) {
+        if (q_in.shape()[1] <= 16) {
             var groups: [3]Array = undefined;
             var made: usize = 0;
             defer for (groups[0..made]) |g| g.deinit();
@@ -890,7 +890,7 @@ fn onGpu(ctx: EagerContext) bool {
     return kind == c.c.MLX_GPU;
 }
 /// Fused decode kernels that failed once; later calls use the MLX ops.
-const FusedKernel = enum { conv, dynamic_conv, router, prep, moe, entry, middle, softcap, gate_apply, depth_rows };
+const FusedKernel = enum { conv, dynamic_conv, router, prep, moe, entry, middle, softcap, gate_apply, depth_rows, tree_attn };
 var fused_kernel_broken = std.EnumSet(FusedKernel).initEmpty();
 fn fusedUsable(ctx: EagerContext, kernel: FusedKernel) bool {
     return !fused_kernel_broken.contains(kernel) and onGpu(ctx);
@@ -910,8 +910,12 @@ pub fn unweightedRmsNorm(ctx: EagerContext, input: Array, eps: f32) !Array {
 }
 
 pub fn weightedRmsNorm(ctx: EagerContext, input: Array, weight: Array, eps: f32) !Array {
-    const w = try ops.astype(ctx, weight, input.dtype());
-    defer w.deinit();
+    var owned_w: ?Array = null;
+    defer if (owned_w) |a| a.deinit();
+    const w = if (weight.dtype() == input.dtype()) weight else blk: {
+        owned_w = try ops.astype(ctx, weight, input.dtype());
+        break :blk owned_w.?;
+    };
     const normed = try fast_mod.rmsNorm(ctx, input, w, eps);
     if (input.dtype() == .float32) {
         defer normed.deinit();
@@ -1219,6 +1223,13 @@ fn treeShortConvolution(ctx: EagerContext, x: Array, state: ?Array, weight: Arra
     }
     defer if (w_t) |*t| t.deinit();
     const K: usize = @intCast(w.shape()[1]);
+    if (fusedUsable(ctx, .conv)) {
+        const idx = try treeConvIndices(ctx.allocator, tree, K);
+        defer ctx.allocator.free(idx);
+        if (kernels.treeShortConvolutionResidual(ctx, x, state, w, idx, null, x.dtype())) |r| {
+            return .{ .output = r.output, .state = r.state };
+        } else |err| fusedFailed(.conv, err);
+    }
     const windows = try treeConvWindows(ctx, x, state, K, tree);
     defer windows.deinit();
     const windows_t = try ops.astype(ctx, windows, w.dtype());
@@ -1241,6 +1252,13 @@ fn treeDynamicConvolution(ctx: EagerContext, x: Array, dynamic: Array, state: ?A
     const L = xs[1];
     const C = xs[2];
     const K: usize = @intCast(static_weight.shape()[0]);
+    if (fusedUsable(ctx, .dynamic_conv)) {
+        const idx = try treeConvIndices(ctx.allocator, tree, K);
+        defer ctx.allocator.free(idx);
+        if (kernels.treeDynamicConvolutionRow(ctx, x, dynamic, state, static_weight, heads, idx)) |r| {
+            return .{ .output = r.output, .state = r.state };
+        } else |err| fusedFailed(.dynamic_conv, err);
+    }
     const channels: i32 = @divExact(C, @as(i32, @intCast(heads)));
     const dynamic_f = try ops.astype(ctx, dynamic, .float32);
     defer dynamic_f.deinit();
@@ -2951,6 +2969,7 @@ pub fn prefillChunkLen(remaining: usize, budget: usize) usize {
     return if (remaining <= budget + budget / 4) remaining else budget;
 }
 const decode_pipeline_visits = 2;
+const tree_pipeline_visits = 6;
 /// Context limit of one sequence on a host with `total_memory` bytes after
 /// `weight_bytes` of resident weights.
 pub fn contextTokenLimit(cfg: *const Inkling2Config, total_memory: u64, weight_bytes: u64, cache_bytes: u64, prefix_bytes: u64, kv_bits: u8) u32 {
@@ -3035,9 +3054,11 @@ fn storedRows(ctx: EagerContext, cache: *const VisitCache, rows: Array) !Array {
 /// position `offset + depth` reads the committed keys of its window plus its
 /// own ancestor rows, which are contiguous in position. Tree rows are not
 /// appended to the cache; commit rebuilds it from the accepted path.
-fn treeAttention(ctx: EagerContext, cache: *const VisitCache, pre: *const PreAttentionOut, scale: f32, window: usize, tree: *const VerifyTree) !Array {
+fn treeAttention(ctx: EagerContext, cache: *const VisitCache, pre: *const PreAttentionOut, rel_proj: Array, scale: f32, window: usize, tree: *const VerifyTree) !Array {
     const qs = pre.qt.shape();
-    const bs = pre.position_bias.shape();
+    const position_bias = try ops.matmul(ctx, pre.rel, rel_proj);
+    defer position_bias.deinit();
+    const bs = position_bias.shape();
     const ss = pre.sinks.shape();
     const rows = tree.parents.len;
     if (qs[0] != 1 or qs[2] != @as(i32, @intCast(rows))) return error.TreeShapeMismatch;
@@ -3076,7 +3097,7 @@ fn treeAttention(ctx: EagerContext, cache: *const VisitCache, pre: *const PreAtt
         const i: i32 = @intCast(r);
         const query = try ops.slice(ctx, pre.qt, &.{ 0, 0, i, 0 }, &.{ qs[0], qs[1], i + 1, qs[3] }, &.{ 1, 1, 1, 1 });
         defer query.deinit();
-        const bias = try ops.slice(ctx, pre.position_bias, &.{ 0, i, 0, 0 }, &.{ bs[0], i + 1, bs[2], bs[3] }, &.{ 1, 1, 1, 1 });
+        const bias = try ops.slice(ctx, position_bias, &.{ 0, i, 0, 0 }, &.{ bs[0], i + 1, bs[2], bs[3] }, &.{ 1, 1, 1, 1 });
         defer bias.deinit();
         const sinks = try ops.slice(ctx, pre.sinks, &.{ 0, i, 0 }, &.{ ss[0], i + 1, ss[2] }, &.{ 1, 1, 1 });
         defer sinks.deinit();
@@ -3419,49 +3440,52 @@ fn attentionInputs(ctx: EagerContext, p: *const PreAttentionParts) !AttentionInp
     defer if (base_attention.inner.ctx != input_hidden.inner.ctx and
         (attention_inputs == null or base_attention.inner.ctx != attention_inputs.?.inner.ctx)) base_attention.deinit();
 
-    var q_state = try ops.copy(ctx, base_attention);
-    var k_state = try ops.copy(ctx, base_attention);
-    var v_state = try ops.copy(ctx, base_attention);
-    if (!local and attention_inputs != null) {
-        q_state.deinit();
-        k_state.deinit();
-        v_state.deinit();
-        const q_squeezed = try ops.slice(ctx, base_attention, &.{ 0, 0, 0, 0 }, &.{ B, L, 1, H }, &.{ 1, 1, 1, 1 });
-        defer q_squeezed.deinit();
-        const k_squeezed = try ops.slice(ctx, base_attention, &.{ 0, 0, 1, 0 }, &.{ B, L, 2, H }, &.{ 1, 1, 1, 1 });
-        defer k_squeezed.deinit();
-        const v_squeezed = try ops.slice(ctx, base_attention, &.{ 0, 0, 2, 0 }, &.{ B, L, 3, H }, &.{ 1, 1, 1, 1 });
-        defer v_squeezed.deinit();
-        q_state = try ops.reshape(ctx, q_squeezed, &.{ B, L, H });
-        k_state = try ops.reshape(ctx, k_squeezed, &.{ B, L, H });
-        v_state = try ops.reshape(ctx, v_squeezed, &.{ B, L, H });
-    }
-    defer q_state.deinit();
-    defer k_state.deinit();
-    defer v_state.deinit();
+    // Local layers share one norm weight, so without messages all three inputs are equal.
+    const shared = local and p.messages == null;
+    var q_state_own: ?Array = null;
+    defer if (q_state_own) |a| a.deinit();
+    var k_state_own: ?Array = null;
+    defer if (k_state_own) |a| a.deinit();
+    var v_state_own: ?Array = null;
+    defer if (v_state_own) |a| a.deinit();
+
+    var q_state: Array = base_attention;
+    var k_state: Array = base_attention;
+    var v_state: Array = base_attention;
 
     if (p.messages) |m| {
         const mqkv = try ops.slice(ctx, m, &.{ 0, 0, 0, 0 }, &.{ B, L, 3, H }, &.{ 1, 1, 1, 1 });
         defer mqkv.deinit();
         const gated = try applyMessageGates(ctx, p.qkv_gates.?, base_attention, mqkv);
         defer gated.deinit();
-        q_state.deinit();
-        k_state.deinit();
-        v_state.deinit();
         var states: [3]Array = undefined;
         for (&states, 0..) |*state, i| {
             const row = try ops.slice(ctx, gated, &.{ 0, 0, @intCast(i), 0 }, &.{ B, L, @intCast(i + 1), H }, &.{ 1, 1, 1, 1 });
             defer row.deinit();
             state.* = try ops.reshape(ctx, row, &.{ B, L, H });
         }
+        q_state_own = states[0];
+        k_state_own = states[1];
+        v_state_own = states[2];
         q_state = states[0];
         k_state = states[1];
         v_state = states[2];
+    } else if (!local and attention_inputs != null) {
+        const q_squeezed = try ops.slice(ctx, base_attention, &.{ 0, 0, 0, 0 }, &.{ B, L, 1, H }, &.{ 1, 1, 1, 1 });
+        defer q_squeezed.deinit();
+        const k_squeezed = try ops.slice(ctx, base_attention, &.{ 0, 0, 1, 0 }, &.{ B, L, 2, H }, &.{ 1, 1, 1, 1 });
+        defer k_squeezed.deinit();
+        const v_squeezed = try ops.slice(ctx, base_attention, &.{ 0, 0, 2, 0 }, &.{ B, L, 3, H }, &.{ 1, 1, 1, 1 });
+        defer v_squeezed.deinit();
+        q_state_own = try ops.reshape(ctx, q_squeezed, &.{ B, L, H });
+        k_state_own = try ops.reshape(ctx, k_squeezed, &.{ B, L, H });
+        v_state_own = try ops.reshape(ctx, v_squeezed, &.{ B, L, H });
+        q_state = q_state_own.?;
+        k_state = k_state_own.?;
+        v_state = v_state_own.?;
     }
     const q_normed = try weightedRmsNorm(ctx, q_state, p.q_ln, cfg.rms_norm_eps);
     errdefer q_normed.deinit();
-    // Local layers share one norm weight, so without messages all three inputs are equal.
-    const shared = local and p.messages == null;
     var k_normed_own: ?Array = null;
     errdefer if (k_normed_own) |a| a.deinit();
     var v_normed_own: ?Array = null;
@@ -3598,38 +3622,77 @@ fn preAttention(ctx: EagerContext, p: *const PreAttentionParts) anyerror!PreAtte
     errdefer v_conv.state.deinit();
     if (p.debug) try debugArray(ctx, "v_sconv", v_conv.output);
 
-    const q4 = try ops.reshape(ctx, q_proj, &.{ B, L, nh, hd });
-    defer q4.deinit();
-    const q_final = try scaledL2ClipTau(ctx, q4, attention.q_l2_clip_scale, cfg.qk_l2_clip_threshold, if (local) null else p.tau);
-    defer q_final.deinit();
-    const k4 = try ops.reshape(ctx, k_conv.output, &.{ B, L, nkv, hd });
-    defer k4.deinit();
-    const k_clipped = try scaledL2ClipTau(ctx, k4, null, cfg.qk_l2_clip_threshold, null);
-    defer k_clipped.deinit();
-    const v4 = try ops.reshape(ctx, v_conv.output, &.{ B, L, nkv, hd });
-    defer v4.deinit();
-    const v_norm = try unweightedRmsNorm(ctx, v4, cfg.rms_norm_eps);
-    defer v_norm.deinit();
-    const v_cast = try ops.astype(ctx, v_norm, v4.dtype());
-    defer v_cast.deinit();
     const r_proj = projected.r;
     if (p.debug) try debugArray(ctx, "r_proj", r_proj);
-    const r4 = try ops.reshape(ctx, r_proj, &.{ B, L, nh, drel });
-    defer r4.deinit();
-    const r_final = try scaledL2ClipTau(ctx, r4, attention.rel_l2_clip_scale, cfg.rel_l2_clip_threshold, if (local) null else p.tau);
-    defer r_final.deinit();
 
-    // One-row decode reads the bias table newest key first, see `decodeRowAttention`.
-    const position_bias = try ops.matmul(ctx, r_final, if (L == 1) attention.rel_logits_proj_rev else attention.rel_logits_proj);
+    var qt: Array = undefined;
+    var kt: Array = undefined;
+    var vt: Array = undefined;
+    var rel: Array = undefined;
+    var used_fused_prep = false;
+    if (B == 1 and !p.debug and fusedUsable(ctx, .prep)) {
+        if (kernels.attentionPostConvPrep(
+            ctx,
+            q_proj,
+            k_conv.output,
+            v_conv.output,
+            r_proj,
+            attention.q_l2_clip_scale,
+            attention.rel_l2_clip_scale,
+            if (local) null else p.tau,
+            cfg.num_attention_heads,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            cfg.d_rel,
+            cfg.qk_l2_clip_threshold,
+            cfg.rel_l2_clip_threshold,
+            cfg.rms_norm_eps,
+        )) |pp| {
+            qt = pp.qt;
+            kt = pp.kt;
+            vt = pp.vt;
+            rel = pp.rel;
+            used_fused_prep = true;
+        } else |err| fusedFailed(.prep, err);
+    }
+    if (!used_fused_prep) {
+        const q4 = try ops.reshape(ctx, q_proj, &.{ B, L, nh, hd });
+        defer q4.deinit();
+        const q_final = try scaledL2ClipTau(ctx, q4, attention.q_l2_clip_scale, cfg.qk_l2_clip_threshold, if (local) null else p.tau);
+        defer q_final.deinit();
+        const k4 = try ops.reshape(ctx, k_conv.output, &.{ B, L, nkv, hd });
+        defer k4.deinit();
+        const k_clipped = try scaledL2ClipTau(ctx, k4, null, cfg.qk_l2_clip_threshold, null);
+        defer k_clipped.deinit();
+        const v4 = try ops.reshape(ctx, v_conv.output, &.{ B, L, nkv, hd });
+        defer v4.deinit();
+        const v_norm = try unweightedRmsNorm(ctx, v4, cfg.rms_norm_eps);
+        defer v_norm.deinit();
+        const v_cast = try ops.astype(ctx, v_norm, v4.dtype());
+        defer v_cast.deinit();
+        const r4 = try ops.reshape(ctx, r_proj, &.{ B, L, nh, drel });
+        defer r4.deinit();
+        rel = try scaledL2ClipTau(ctx, r4, attention.rel_l2_clip_scale, cfg.rel_l2_clip_threshold, if (local) null else p.tau);
+        errdefer rel.deinit();
+        qt = try ops.transposeAxes(ctx, q_final, &.{ 0, 2, 1, 3 });
+        errdefer qt.deinit();
+        kt = try ops.transposeAxes(ctx, k_clipped, &.{ 0, 2, 1, 3 });
+        errdefer kt.deinit();
+        vt = try ops.transposeAxes(ctx, v_cast, &.{ 0, 2, 1, 3 });
+    }
+    errdefer {
+        qt.deinit();
+        kt.deinit();
+        vt.deinit();
+        rel.deinit();
+    }
+
+    // Tree verify computes relative bias inside `relativeTreeAttention` (or lazily in fallback `treeAttention`).
+    const position_bias = if (p.tree != null)
+        try retainArray(rel)
+    else
+        try ops.matmul(ctx, rel, if (L == 1) attention.rel_logits_proj_rev else attention.rel_logits_proj);
     errdefer position_bias.deinit();
-    const rel = try retainArray(r_final);
-    errdefer rel.deinit();
-    const qt = try ops.transposeAxes(ctx, q_final, &.{ 0, 2, 1, 3 });
-    errdefer qt.deinit();
-    const kt = try ops.transposeAxes(ctx, k_clipped, &.{ 0, 2, 1, 3 });
-    errdefer kt.deinit();
-    const vt = try ops.transposeAxes(ctx, v_cast, &.{ 0, 2, 1, 3 });
-    errdefer vt.deinit();
     const gate = try retainArray(projected.gate);
     errdefer gate.deinit();
     if (p.debug) try debugArray(ctx, "gate_proj", gate);
@@ -3769,7 +3832,16 @@ fn postAttention(ctx: EagerContext, p: *const PostAttentionParts) anyerror!PostA
 /// Short convolution of `x` cast to f32 and added to `residual` (when given),
 /// returned as `out_dtype`. `debug_name` prints the convolution output.
 fn convResidual(ctx: EagerContext, x: Array, state: ?Array, weight: Array, residual: ?Array, out_dtype: anytype, tree: ?*const VerifyTree, debug_name: ?[]const u8) !ConvResult {
-    if (tree == null and debug_name == null and fusedUsable(ctx, .conv)) {
+    if (tree) |t| {
+        if (debug_name == null and fusedUsable(ctx, .conv)) {
+            const K = staticConvKernelSize(weight);
+            const idx = try treeConvIndices(ctx.allocator, t, K);
+            defer ctx.allocator.free(idx);
+            if (kernels.treeShortConvolutionResidual(ctx, x, state, weight, idx, residual, out_dtype)) |r| {
+                return .{ .output = r.output, .state = r.state };
+            } else |err| fusedFailed(.conv, err);
+        }
+    } else if (debug_name == null and fusedUsable(ctx, .conv)) {
         if (kernels.shortConvolutionResidual(ctx, x, state, weight, residual, out_dtype)) |r| return .{ .output = r.output, .state = r.state } else |err| fusedFailed(.conv, err);
     }
     var conv_out = if (tree) |t| try treeShortConvolution(ctx, x, state, weight, t) else try shortConvolution(ctx, x, state, weight);
@@ -4343,9 +4415,45 @@ pub const Inkling2ServingModel = struct {
         const attention_started = rowsProfileStart(L);
         const slot_rows = verify_capture != null and states.len == 1 and L > 1 and L <= max_verify_slot_rows and
             cache.kv_quant[0] == null and self.kvBits(window) == 0 and !reference_prefill_kernels;
-        const attended = if (tree) |t|
-            try treeAttention(ctx, cache, &pre, scale, window, t)
-        else if (slot_rows)
+        var tree_fused_gate = false;
+        const attended = if (tree) |t| blk_tree: {
+            if (cache.kv_quant[0] == null and !reference_prefill_kernels and fusedUsable(ctx, .tree_attn) and t.parents.len <= 16) {
+                var anc_masks: [16]u32 = .{0} ** 16;
+                for (0..t.parents.len) |r| {
+                    var mask: u32 = 0;
+                    var cur: i64 = @intCast(r);
+                    while (cur >= 0) {
+                        mask |= @as(u32, 1) << @intCast(cur);
+                        cur = t.parents[@intCast(cur)];
+                    }
+                    anc_masks[r] = mask;
+                }
+                const ck = cache.keys orelse pre.kt;
+                const cv = cache.values orelse pre.vt;
+                if (kernels.relativeTreeAttention(
+                    ctx,
+                    pre.qt,
+                    pre.rel,
+                    ck,
+                    cv,
+                    pre.kt,
+                    pre.vt,
+                    layer.attention.rel_logits_proj,
+                    pre.sinks,
+                    pre.gate,
+                    cache.start,
+                    cache.offset,
+                    window,
+                    t.depths,
+                    anc_masks[0..t.parents.len],
+                    scale,
+                )) |out| {
+                    tree_fused_gate = true;
+                    break :blk_tree out;
+                } else |err| fusedFailed(.tree_attn, err);
+            }
+            break :blk_tree try treeAttention(ctx, cache, &pre, layer.attention.rel_logits_proj, scale, window, t);
+        } else if (slot_rows)
             try self.slotRowsAttention(cache, &pre, layer.attention.rel_logits_proj, scale, window)
         else if (L == 1)
             try self.decodeAttentionRows(states, logical, &pre, scale, window)
@@ -4355,7 +4463,7 @@ pub const Inkling2ServingModel = struct {
         try rowsProfileBoundary(attended, .attention, attention_started);
         const normed_residual = try retainArray(pre.normed_residual);
         errdefer normed_residual.deinit();
-        return .{ .normed_residual = normed_residual, .gate = try retainArray(pre.gate), .attended = attended };
+        return .{ .normed_residual = normed_residual, .gate = if (tree_fused_gate) null else try retainArray(pre.gate), .attended = attended };
     }
 
     /// Appends each row's K/V to its own sequence and runs the L=1 decode
@@ -4632,7 +4740,7 @@ pub const Inkling2ServingModel = struct {
         const raw = try self.weights.lm_head.apply(ctx, hidden);
         defer raw.deinit();
         const hs = hidden.shape();
-        if (hs[1] == 1 and fusedUsable(ctx, .softcap)) {
+        if (fusedUsable(ctx, .softcap)) {
             if (kernels.softcapRows(ctx, raw, self.cfg.unpadded_vocab_size, self.cfg.final_logit_softcapping)) |logits| {
                 return logits;
             } else |err| fusedFailed(.softcap, err);
@@ -4754,9 +4862,11 @@ pub const Inkling2ServingModel = struct {
     /// Starts GPU work on decode hidden states every `decode_pipeline_visits`
     /// visits while later visits are still being built.
     fn pipelineVisit(self: *Inkling2ServingModel, visits: *usize, hidden: Array) !void {
-        if (hidden.shape()[1] != 1) return;
+        const len = hidden.shape()[1];
+        if (len > 8) return;
+        const stride: usize = if (len == 1) decode_pipeline_visits else tree_pipeline_visits;
         visits.* += 1;
-        if (visits.* % decode_pipeline_visits != 0) return;
+        if (visits.* % stride != 0) return;
         try eval_mod.asyncEval(self.allocator, &.{hidden});
     }
     /// `states.len` rows of `ids.len / states.len` tokens. B>1 requires L=1.
