@@ -1723,24 +1723,22 @@ kernel void df2_ring_sdpa_partial(
             simdgroup_load(vb, bvh + j * 8, nkv * D);
             simdgroup_multiply_accumulate(o[j], pa, vb, o[j]);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if (n_splits == 1) {
-        float inv_l = 1.0f / max(st_l[q_local * 8 + fm], 1e-20f);
-        device float* tmp_o = partial_O + ulong(q_h) * 8ul * ulong(D) + sg * 64;
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            o[j].thread_elements()[0] *= inv_l;
-            o[j].thread_elements()[1] *= inv_l;
-            simdgroup_store(o[j], tmp_o + j * 8, D);
-        }
-        threadgroup_barrier(mem_flags::mem_device);
-        // Copy [8, 128] f32 -> direct_O[r, q_h, d] bf16
-        for (int idx = ltid; idx < 8 * D; idx += 64) {
-            int r = idx / D;
-            int d = idx % D;
-            direct_O[(ulong(r) * ulong(nh) + ulong(q_h)) * ulong(D) + ulong(d)] = bfloat16_t(partial_O[(ulong(q_h) * 8ul + ulong(r)) * ulong(D) + ulong(d)]);
+        if (int(fm) < int(params[0])) {
+            const float inv_l = 1.0f / max(st_l[q_local * 8 + fm], 1e-20f);
+            const uint qid = lane >> 2;
+            const uint fn_ = ((qid & 2) << 1) | ((lane & 1) << 1);
+            const ulong row_stride = ulong(nh) * ulong(D);
+            device bfloat16_t* dst_row = direct_O + ulong(fm) * row_stride + ulong(q_h) * ulong(D) + ulong(sg * 64 + fn_);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float v0 = o[j].thread_elements()[0] * inv_l;
+                const float v1 = o[j].thread_elements()[1] * inv_l;
+                dst_row[j * 8] = bfloat16_t(v0);
+                dst_row[j * 8 + 1] = bfloat16_t(v1);
+            }
         }
     } else {
         device float* ob = partial_O + ulong(split_id * nh + q_h) * 8ul * ulong(D) + sg * 64;

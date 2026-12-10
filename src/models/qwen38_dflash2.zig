@@ -2078,6 +2078,7 @@ pub fn selectTreeBestFirstHostDirect(
             var scores: [64]f32 = undefined;
             var det_scores: [64]f32 = undefined;
             var max_det: f32 = -std.math.inf(f32);
+            var second_det: f32 = -std.math.inf(f32);
             const row_base = d * k_n;
             for (0..k_n) |k| {
                 const tok_i = cand_s[row_base + k];
@@ -2107,8 +2108,19 @@ pub fn selectTreeBestFirstHostDirect(
                 }
                 const det = cfg.transformScoreHost(unary_s[row_base + k] + ew * edge) * inv_t;
                 det_scores[k] = det;
-                if (det > max_det) max_det = det;
+                if (det > max_det) {
+                    second_det = max_det;
+                    max_det = det;
+                } else if (det > second_det) {
+                    second_det = det;
+                }
             }
+            // Margin-adaptive tau (matches selectTreeBestFirstHost): sharper (1.00) when
+            // top-1 leads decisively so the tree goes deep; wider (1.60) when close.
+            const t_eff: f32 = if (is_sampled and t_soft <= 1.65)
+                std.math.clamp(1.65 - 0.22 * @max(max_det - second_det, 0.0), 1.00, 1.60)
+            else
+                t_soft;
 
             var mx: f32 = -std.math.inf(f32);
             for (0..k_n) |k| {
@@ -2116,7 +2128,7 @@ pub fn selectTreeBestFirstHostDirect(
                 if (is_sampled and d < 16) {
                     if (raw >= max_det - 5.0) raw += nw * n_rows[d][k];
                 }
-                const v = raw / t_soft;
+                const v = raw / t_eff;
                 scores[k] = v;
                 if (v > mx) mx = v;
             }
