@@ -158,6 +158,30 @@ int qwen38_native_verify_tree_pair(
     Qwen38VerifyOutputs *out
 );
 
+int qwen38_native_sample_logits(
+    Qwen38NativeEngine *eng,
+    int32_t L,
+    const uint64_t *key_positions,
+    uint64_t seed,
+    float temperature,
+    float top_p,
+    int32_t top_k,
+    int32_t *out_ids
+);
+
+int qwen38_native_sample_logits_pair(
+    Qwen38NativeEngine *eng,
+    int32_t L_a,
+    int32_t L_tot,
+    const uint64_t *key_positions,
+    uint64_t seed_a,
+    uint64_t seed_b,
+    float temperature,
+    float top_p,
+    int32_t top_k,
+    int32_t *out_ids
+);
+
 int qwen38_native_commit_tree_pair(
     Qwen38NativeEngine *eng,
     int32_t L_a,

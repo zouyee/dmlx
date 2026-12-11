@@ -1732,6 +1732,7 @@ pub fn selectTreeBestFirstHost(
     const tau: f32 = if (sampled) (if (wide_budget) @as(f32, 1.6) else @as(f32, 1.8)) else 1.5;
     const edge_w: f32 = tree_edge_weight;
     const noise_w: f32 = if (wide_budget) 1.00 else 0.55;
+    const root_ch: usize = if (sampled) @max(children, @as(usize, 4)) else children;
 
     // Precompute keyed Gumbel noise for every candidate [P * K] when sampled.
     var noise_buf: ?[]f32 = null;
@@ -1798,21 +1799,35 @@ pub fn selectTreeBestFirstHost(
                     second_det = det;
                 }
             }
-            // Margin-adaptive tau for sampled DFlash2: sharper (1.00) when top-1 leads
-            // decisively so the tree goes deep; wider (1.60) when top-1/top-2 are close.
-            const t_eff: f32 = if (noise_s != null and t_soft <= 1.65)
-                std.math.clamp(1.65 - 0.22 * @max(max_det - second_det, 0.0), 1.00, 1.60)
+            var noisy_scores: [64]f32 = undefined;
+            var max_noisy: f32 = -std.math.inf(f32);
+            var second_noisy: f32 = -std.math.inf(f32);
+            const nw_eff: f32 = if (t_soft <= 1.65 and d > 0) @max(@as(f32, 0.70), nw - 0.08 * @as(f32, @floatFromInt(d))) else nw;
+            for (0..k_n) |k| {
+                var raw = det_scores[k];
+                if (noise_s) |ns| {
+                    if (raw >= max_det - 5.0) raw += nw_eff * ns[d * k_n + k];
+                }
+                noisy_scores[k] = raw;
+                if (raw > max_noisy) {
+                    second_noisy = max_noisy;
+                    max_noisy = raw;
+                } else if (raw > second_noisy) {
+                    second_noisy = raw;
+                }
+            }
+            const margin = @max(max_det - second_det, 0.0);
+            const noisy_margin = @max(max_noisy - second_noisy, 0.0);
+            const t_eff: f32 = if (noise_s != null and t_soft <= 1.65) blk: {
+                const depth_adj: f32 = if (d == 0) 0.08 else -0.04 * @as(f32, @floatFromInt(d));
+                break :blk std.math.clamp(1.65 - 0.25 * noisy_margin + depth_adj, 0.85, 1.68);
+            } else if (noise_s != null)
+                std.math.clamp(1.85 - 0.18 * margin, 1.25, 1.85)
             else
                 t_soft;
             var mx: f32 = -std.math.inf(f32);
             for (0..k_n) |k| {
-                var raw = det_scores[k];
-                // Only add coupled Gumbel noise to plausible nucleus candidates
-                // so tail tokens rejected by target top_p never steal tree slots.
-                if (noise_s) |ns| {
-                    if (raw >= max_det - 5.0) raw += nw * ns[d * k_n + k];
-                }
-                const v = raw / t_eff;
+                const v = noisy_scores[k] / t_eff;
                 scores[k] = v;
                 if (v > mx) mx = v;
             }
@@ -1854,7 +1869,7 @@ pub fn selectTreeBestFirstHost(
         0,
         K,
         R,
-        children,
+        root_ch,
         0.0,
         inv_temp,
         edge_w,
@@ -1982,8 +1997,15 @@ inline fn bf16Vec8ToF32(v: @Vector(8, u16)) @Vector(8, f32) {
 /// expanded parents (instead of eagerly gathering all `P * K` candidates into a
 /// 917KB f32 scratch buffer) and computes the bilinear edge score with an 8-wide
 /// SIMD dot product directly over the bf16 `successor_codebook`.
-pub fn selectTreeBestFirstHostDirect(
-    allocator: std.mem.Allocator,
+const RawDirectTree = struct {
+    tokens: [32]u32,
+    parents: [32]i32,
+    depth: [32]u8,
+    val: [32]f32,
+    n: usize,
+};
+
+fn buildRawTreeDirect(
     df2_cfg: *const DFlash2Config,
     P: usize,
     K: usize,
@@ -2000,7 +2022,7 @@ pub fn selectTreeBestFirstHostDirect(
     children: usize,
     temperature: f32,
     seed: u64,
-) !DraftTree {
+) !RawDirectTree {
     if (R > 256 or K > 64 or max_nodes > 32 or anchor_tok >= vocab_size) {
         return error.InvalidInput;
     }
@@ -2010,6 +2032,7 @@ pub fn selectTreeBestFirstHostDirect(
     const tau: f32 = if (sampled) (if (wide_budget) @as(f32, 1.6) else @as(f32, 1.8)) else 1.5;
     const edge_w: f32 = tree_edge_weight;
     const noise_w: f32 = if (wide_budget) 1.00 else 0.55;
+    const root_ch: usize = if (sampled) @max(children, @as(usize, 4)) else children;
 
     const Item = struct {
         value: f32,
@@ -2115,20 +2138,37 @@ pub fn selectTreeBestFirstHostDirect(
                     second_det = det;
                 }
             }
-            // Margin-adaptive tau (matches selectTreeBestFirstHost): sharper (1.00) when
-            // top-1 leads decisively so the tree goes deep; wider (1.60) when close.
-            const t_eff: f32 = if (is_sampled and t_soft <= 1.65)
-                std.math.clamp(1.65 - 0.22 * @max(max_det - second_det, 0.0), 1.00, 1.60)
+            var noisy_scores: [64]f32 = undefined;
+            var max_noisy: f32 = -std.math.inf(f32);
+            var second_noisy: f32 = -std.math.inf(f32);
+            const nw_eff: f32 = if (t_soft <= 1.65 and d > 0) @max(@as(f32, 0.70), nw - 0.08 * @as(f32, @floatFromInt(d))) else nw;
+            for (0..k_n) |k| {
+                var raw = det_scores[k];
+                if (is_sampled and d < 16) {
+                    if (raw >= max_det - 5.0) raw += nw_eff * n_rows[d][k];
+                }
+                noisy_scores[k] = raw;
+                if (raw > max_noisy) {
+                    second_noisy = max_noisy;
+                    max_noisy = raw;
+                } else if (raw > second_noisy) {
+                    second_noisy = raw;
+                }
+            }
+            // Hybrid post-Gumbel solo / pre-Gumbel pair margin-adaptive + depth-scheduled tau
+            const margin = @max(max_det - second_det, 0.0);
+            const noisy_margin = @max(max_noisy - second_noisy, 0.0);
+            const t_eff: f32 = if (is_sampled and t_soft <= 1.65) blk: {
+                const depth_adj: f32 = if (d == 0) 0.08 else -0.04 * @as(f32, @floatFromInt(d));
+                break :blk std.math.clamp(1.65 - 0.25 * noisy_margin + depth_adj, 0.85, 1.68);
+            } else if (is_sampled)
+                std.math.clamp(1.85 - 0.18 * margin, 1.25, 1.85)
             else
                 t_soft;
 
             var mx: f32 = -std.math.inf(f32);
             for (0..k_n) |k| {
-                var raw = det_scores[k];
-                if (is_sampled and d < 16) {
-                    if (raw >= max_det - 5.0) raw += nw * n_rows[d][k];
-                }
-                const v = raw / t_eff;
+                const v = noisy_scores[k] / t_eff;
                 scores[k] = v;
                 if (v > mx) mx = v;
             }
@@ -2179,7 +2219,7 @@ pub fn selectTreeBestFirstHostDirect(
         0,
         K,
         R,
-        children,
+        root_ch,
         0.0,
         inv_temp,
         edge_w,
@@ -2238,6 +2278,22 @@ pub fn selectTreeBestFirstHostDirect(
         n += 1;
     }
 
+    return .{
+        .tokens = raw_tokens,
+        .parents = raw_parents,
+        .depth = raw_depth,
+        .val = raw_val,
+        .n = n,
+    };
+}
+
+fn compactRawTreeDfs(
+    allocator: std.mem.Allocator,
+    raw: *const RawDirectTree,
+    take_n: usize,
+    anchor_pos: i64,
+) !DraftTree {
+    const n = @min(take_n, raw.n);
     const tokens = try allocator.alloc(u32, n);
     errdefer allocator.free(tokens);
     const parents = try allocator.alloc(i32, n);
@@ -2279,21 +2335,151 @@ pub fn selectTreeBestFirstHostDirect(
         }
     }.f;
 
-    pushChildrenDfs(&stack_buf, &stack_len, raw_parents[0..n], raw_val[0..n], -1);
+    pushChildrenDfs(&stack_buf, &stack_len, raw.parents[0..n], raw.val[0..n], -1);
     var out_i: usize = 0;
     while (stack_len > 0) {
         stack_len -= 1;
         const old = stack_buf[stack_len];
         old_to_new[old] = @intCast(out_i);
-        tokens[out_i] = raw_tokens[old];
-        const op = raw_parents[old];
+        tokens[out_i] = raw.tokens[old];
+        const op = raw.parents[old];
         parents[out_i] = if (op < 0) -1 else old_to_new[@intCast(op)];
-        depths[out_i] = raw_depth[old];
-        positions[out_i] = @intCast(anchor_pos + @as(i64, raw_depth[old]));
+        depths[out_i] = raw.depth[old];
+        positions[out_i] = @intCast(anchor_pos + @as(i64, raw.depth[old]));
         out_i += 1;
-        pushChildrenDfs(&stack_buf, &stack_len, raw_parents[0..n], raw_val[0..n], @intCast(old));
+        pushChildrenDfs(&stack_buf, &stack_len, raw.parents[0..n], raw.val[0..n], @intCast(old));
     }
     return .{ .tokens = tokens, .parents = parents, .positions = positions, .depth = depths, .allocator = allocator };
+}
+
+pub fn selectTreeBestFirstHostDirect(
+    allocator: std.mem.Allocator,
+    df2_cfg: *const DFlash2Config,
+    P: usize,
+    K: usize,
+    R: usize,
+    vocab_size: usize,
+    cand_h: []const i32,
+    unary_h: []const f32,
+    hp_h: []const f32,
+    scb_bf16: [*]const u16,
+    pcb_bf16: [*]const u16,
+    anchor_tok: u32,
+    anchor_pos: i64,
+    max_nodes: usize,
+    children: usize,
+    temperature: f32,
+    seed: u64,
+) !DraftTree {
+    const raw = try buildRawTreeDirect(
+        df2_cfg,
+        P,
+        K,
+        R,
+        vocab_size,
+        cand_h,
+        unary_h,
+        hp_h,
+        scb_bf16,
+        pcb_bf16,
+        anchor_tok,
+        anchor_pos,
+        max_nodes,
+        children,
+        temperature,
+        seed,
+    );
+    return compactRawTreeDfs(allocator, &raw, raw.n, anchor_pos);
+}
+
+/// Joint confidence-allocated pair tree selection (`S_a + S_b = total_budget`,
+/// each in `[min_per, max_per]`). Maximizes expected total accepted tokens
+/// `sum exp(val_a) + sum exp(val_b)` at zero extra GPU verify or lm_head cost.
+pub fn selectTreeBestFirstPairDirect(
+    allocator: std.mem.Allocator,
+    df2_cfg: *const DFlash2Config,
+    P: usize,
+    K: usize,
+    R: usize,
+    vocab_size: usize,
+    cand_a: []const i32,
+    unary_a: []const f32,
+    hp_a: []const f32,
+    anchor_a: u32,
+    pos_a: i64,
+    temp_a: f32,
+    seed_a: u64,
+    cand_b: []const i32,
+    unary_b: []const f32,
+    hp_b: []const f32,
+    anchor_b: u32,
+    pos_b: i64,
+    temp_b: f32,
+    seed_b: u64,
+    scb_bf16: [*]const u16,
+    pcb_bf16: [*]const u16,
+    total_budget: usize,
+    children: usize,
+) !struct { a: DraftTree, b: DraftTree } {
+    const max_per: usize = @min(P, @min(@as(usize, 4), total_budget - 1));
+    const min_per: usize = if (total_budget >= 4) 2 else 1;
+    const raw_a = try buildRawTreeDirect(
+        df2_cfg,
+        P,
+        K,
+        R,
+        vocab_size,
+        cand_a,
+        unary_a,
+        hp_a,
+        scb_bf16,
+        pcb_bf16,
+        anchor_a,
+        pos_a,
+        max_per,
+        children,
+        temp_a,
+        seed_a,
+    );
+    const raw_b = try buildRawTreeDirect(
+        df2_cfg,
+        P,
+        K,
+        R,
+        vocab_size,
+        cand_b,
+        unary_b,
+        hp_b,
+        scb_bf16,
+        pcb_bf16,
+        anchor_b,
+        pos_b,
+        max_per,
+        children,
+        temp_b,
+        seed_b,
+    );
+    var best_na: usize = @min(raw_a.n, total_budget / 2);
+    var best_nb: usize = @min(raw_b.n, total_budget - best_na);
+    var best_score: f32 = -std.math.inf(f32);
+    var na: usize = min_per;
+    while (na <= max_per) : (na += 1) {
+        if (na > raw_a.n or na >= total_budget) continue;
+        const nb = total_budget - na;
+        if (nb < min_per or nb > max_per or nb > raw_b.n) continue;
+        var score: f32 = 0.0;
+        for (raw_a.val[0..na]) |v| score += @exp(v);
+        for (raw_b.val[0..nb]) |v| score += @exp(v);
+        if (score > best_score) {
+            best_score = score;
+            best_na = na;
+            best_nb = nb;
+        }
+    }
+    var tree_a = try compactRawTreeDfs(allocator, &raw_a, best_na, pos_a);
+    errdefer tree_a.deinit();
+    const tree_b = try compactRawTreeDfs(allocator, &raw_b, best_nb, pos_b);
+    return .{ .a = tree_a, .b = tree_b };
 }
 
 // ---------------------------------------------------------------------------

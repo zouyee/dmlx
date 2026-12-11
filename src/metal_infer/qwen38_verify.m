@@ -102,6 +102,8 @@ typedef struct {
     id<MTLComputePipelineState> p_attn_kv_compact;
     id<MTLComputePipelineState> p_argmax_part;
     id<MTLComputePipelineState> p_argmax_reduce;
+    id<MTLComputePipelineState> p_sample_part;
+    id<MTLComputePipelineState> p_sample_reduce;
 
     // Model dims
     int32_t num_layers;
@@ -133,6 +135,10 @@ typedef struct {
     id<MTLBuffer> buf_argmax;      // [8] i32
     id<MTLBuffer> buf_argmax_pv;   // [8, 16] f32
     id<MTLBuffer> buf_argmax_pi;   // [8, 16] i32
+    id<MTLBuffer> buf_sample_pv;   // [8, 16, 32] f32
+    id<MTLBuffer> buf_sample_pi;   // [8, 16, 32] i32
+    id<MTLBuffer> buf_sample_kpos; // [8] u64
+    id<MTLBuffer> buf_sample_out;  // [8] i32
 
     // GDN scratch + per-layer verify tape
     id<MTLBuffer> buf_gdn_z;       // [8, 6144] bf16
@@ -421,6 +427,8 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     eng->p_attn_kv_compact  = make_pso(dev, lib, "q38_attn_kv_compact");
     eng->p_argmax_part      = make_pso(dev, lib, "q38_argmax_part");
     eng->p_argmax_reduce    = make_pso(dev, lib, "q38_argmax_reduce");
+    eng->p_sample_part      = make_pso(dev, lib, "q38_sample_topk_part");
+    eng->p_sample_reduce    = make_pso(dev, lib, "q38_sample_topk_reduce");
 
     if (!eng->p_embed_rmsnorm || !eng->p_add_rmsnorm || !eng->p_copy_tap ||
         !eng->p_qmm_ct2_k5120 || !eng->p_qmm_ct2_k6144 || !eng->p_qmm_ct2_k17408 ||
@@ -429,7 +437,8 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
         !eng->p_gdn_commit_conv || !eng->p_gdn_commit_ssm ||
         !eng->p_attn_q_rope || !eng->p_attn_kv_rope_write || !eng->p_sdpa_single ||
         !eng->p_sdpa_partial || !eng->p_sdpa_combine || !eng->p_attn_out_gate ||
-        !eng->p_attn_kv_compact || !eng->p_argmax_part || !eng->p_argmax_reduce) {
+        !eng->p_attn_kv_compact || !eng->p_argmax_part || !eng->p_argmax_reduce ||
+        !eng->p_sample_part || !eng->p_sample_reduce) {
         return NULL;
     }
     if (desc->vocab_size <= 0 || desc->attn_rotary_dims <= 0 || desc->attn_rotary_dims > 64 || !desc->embed_bf16.ptr) {
@@ -497,6 +506,10 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     eng->buf_argmax      = [dev newBufferWithLength:MAX_L * sizeof(int32_t) options:sh];
     eng->buf_argmax_pv   = [dev newBufferWithLength:MAX_L * 16 * sizeof(float) options:sh];
     eng->buf_argmax_pi   = [dev newBufferWithLength:MAX_L * 16 * sizeof(int32_t) options:sh];
+    eng->buf_sample_pv   = [dev newBufferWithLength:MAX_L * 32 * 32 * sizeof(float) options:sh];
+    eng->buf_sample_pi   = [dev newBufferWithLength:MAX_L * 32 * 32 * sizeof(int32_t) options:sh];
+    eng->buf_sample_kpos = [dev newBufferWithLength:MAX_L * sizeof(uint64_t) options:sh];
+    eng->buf_sample_out  = [dev newBufferWithLength:MAX_L * sizeof(int32_t) options:sh];
 
     eng->buf_gdn_z       = [dev newBufferWithLength:MAX_L * 6144 * 2 options:sh];
     eng->buf_gdn_a       = [dev newBufferWithLength:MAX_L * 48 * 2 options:sh];
@@ -875,7 +888,7 @@ static int qwen38_verify_tree_impl(
                     row_off_arr[slot] = row_off; mask_arr[slot] = mask_s; as_arr[slot] = as_s;
 
                     int32_t kv_len = as_s->old_kv_len + L_s;
-                    int32_t target_splits = (kv_len <= 512) ? 1 : (kv_len <= 4096 ? 10 : 15);
+                    int32_t target_splits = (kv_len <= 768) ? 1 : (kv_len <= 4096 ? 10 : 15);
                     int32_t chunk = ((kv_len + target_splits - 1) / target_splits + 31) / 32 * 32;
                     if (chunk < 512) chunk = 512;
                     if (chunk > 2048) chunk = 2048;
@@ -1302,4 +1315,75 @@ int qwen38_native_commit_tree_pair(
         [cb commit];
     }
     return 0;
+}
+
+int qwen38_native_sample_logits_pair(
+    Qwen38NativeEngine *eng_ptr,
+    int32_t L_a,
+    int32_t L_tot,
+    const uint64_t *key_positions,
+    uint64_t seed_a,
+    uint64_t seed_b,
+    float temperature,
+    float top_p,
+    int32_t top_k,
+    int32_t *out_ids
+) {
+    if (!eng_ptr || L_tot <= 0 || L_tot > MAX_L || L_a < 0 || L_a > L_tot || !key_positions || !out_ids) return -1;
+    if (top_k <= 0 || top_k > 32) return -2;
+    Qwen38NativeEngineImpl *eng = (__bridge Qwen38NativeEngineImpl *)eng_ptr;
+    memcpy([eng->buf_sample_kpos contents], key_positions, (size_t)L_tot * sizeof(uint64_t));
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+
+        uint32_t p1[2] = { (uint32_t)eng->V, (uint32_t)top_k };
+        [enc setComputePipelineState:eng->p_sample_part];
+        [enc setBuffer:eng->buf_logits offset:0 atIndex:0];
+        [enc setBuffer:eng->buf_sample_pv offset:0 atIndex:1];
+        [enc setBuffer:eng->buf_sample_pi offset:0 atIndex:2];
+        [enc setBytes:p1 length:sizeof(p1) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(32, (NSUInteger)L_tot, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        uint32_t temp_bits, topp_bits;
+        memcpy(&temp_bits, &temperature, sizeof(uint32_t));
+        memcpy(&topp_bits, &top_p, sizeof(uint32_t));
+        uint32_t p2[8] = {
+            (uint32_t)top_k, temp_bits, topp_bits,
+            (uint32_t)(seed_a & 0xFFFFFFFFULL), (uint32_t)(seed_a >> 32),
+            (uint32_t)L_a,
+            (uint32_t)(seed_b & 0xFFFFFFFFULL), (uint32_t)(seed_b >> 32)
+        };
+        [enc setComputePipelineState:eng->p_sample_reduce];
+        [enc setBuffer:eng->buf_sample_pv offset:0 atIndex:0];
+        [enc setBuffer:eng->buf_sample_pi offset:0 atIndex:1];
+        [enc setBuffer:eng->buf_sample_kpos offset:0 atIndex:2];
+        [enc setBuffer:eng->buf_sample_out offset:0 atIndex:3];
+        [enc setBytes:p2 length:sizeof(p2) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)L_tot, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+    }
+    memcpy(out_ids, [eng->buf_sample_out contents], (size_t)L_tot * sizeof(int32_t));
+    return 0;
+}
+
+int qwen38_native_sample_logits(
+    Qwen38NativeEngine *eng_ptr,
+    int32_t L,
+    const uint64_t *key_positions,
+    uint64_t seed,
+    float temperature,
+    float top_p,
+    int32_t top_k,
+    int32_t *out_ids
+) {
+    return qwen38_native_sample_logits_pair(
+        eng_ptr, L, L, key_positions, seed, seed, temperature, top_p, top_k, out_ids
+    );
 }

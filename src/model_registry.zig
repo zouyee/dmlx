@@ -3084,6 +3084,7 @@ pub const Qwen38VTableAdapter = struct {
     df2_ctx_b: ?qwen38_dflash2.DFlash2Context = null,
     df2_ring_ready_b: bool = false,
     pair_positions_a: [8]u32 = undefined,
+    native_sample_tick: u32 = 0,
     pair_len_a: usize = 0,
     pair_positions_b: [8]u32 = undefined,
     pair_len_b: usize = 0,
@@ -4124,15 +4125,18 @@ pub const Qwen38VTableAdapter = struct {
         std.log.info("Qwen3.8 DFlash2: native single-CB Metal drafter initialized (zero-copy ring SDPA)", .{});
     }
 
-    fn ensureDf2RingReady(self: *Qwen38VTableAdapter, rings_out: *[5]df2_nv.DFlash2RingLayerView) !void {
-        var ring = &self.df2_ctx.?;
-        if (!self.df2_ring_ready) {
+    fn ensureDf2RingReadyFor(
+        ring: *qwen38_dflash2.DFlash2Context,
+        ready: *bool,
+        rings_out: *[5]df2_nv.DFlash2RingLayerView,
+    ) !void {
+        if (!ready.*) {
             for (0..5) |l| {
                 try ring.keys[l].eval();
                 try ring.values[l].eval();
             }
             _ = c.c.mlx_clear_cache();
-            self.df2_ring_ready = true;
+            ready.* = true;
         }
         for (0..5) |l| {
             const kv = try q38_nv.tensorViewMut(ring.keys[l]);
@@ -4143,6 +4147,10 @@ pub const Qwen38VTableAdapter = struct {
                 .nbytes = kv.nbytes,
             };
         }
+    }
+
+    fn ensureDf2RingReady(self: *Qwen38VTableAdapter, rings_out: *[5]df2_nv.DFlash2RingLayerView) !void {
+        return ensureDf2RingReadyFor(&self.df2_ctx.?, &self.df2_ring_ready, rings_out);
     }
 
     fn df2DraftTreeNative(
@@ -4187,41 +4195,23 @@ pub const Qwen38VTableAdapter = struct {
         if (rc != 0) return error.NativeDraftFailed;
         const t2 = if (prof) df2Now() else 0;
 
-        // Gather codebook rows on CPU directly from unified memory (56 KB each, < 15 us)
         const scb_ptr = @as([*]const u16, @ptrCast(@alignCast(c.c.mlx_array_data_uint8(m.successor_codebook.inner).?)));
         const pcb_ptr = @as([*]const u16, @ptrCast(@alignCast(c.c.mlx_array_data_uint8(m.predecessor_codebook.inner).?)));
-        const scb_h = try self.allocator.alloc(f32, P * K * R);
-        defer self.allocator.free(scb_h);
-        const pcb_h = try self.allocator.alloc(f32, P * K * R);
-        defer self.allocator.free(pcb_h);
-        const pcb_anchor_h = try self.allocator.alloc(f32, R);
-        defer self.allocator.free(pcb_anchor_h);
-
-        const a_off: usize = @as(usize, anchor) * R;
-        for (0..R) |r| pcb_anchor_h[r] = df2_nv.bf16ToF32(pcb_ptr[a_off + r]);
-        for (0..P * K) |idx| {
-            const tok: usize = @intCast(front.cand_ids[idx]);
-            const src_off = tok * R;
-            const dst_off = idx * R;
-            for (0..R) |r| {
-                scb_h[dst_off + r] = df2_nv.bf16ToF32(scb_ptr[src_off + r]);
-                pcb_h[dst_off + r] = df2_nv.bf16ToF32(pcb_ptr[src_off + r]);
-            }
-        }
-
+        const vocab_u: usize = @intCast(m.cfg.vocab_size);
         const t3 = if (prof) df2Now() else 0;
-        const tree = try qwen38_dflash2.selectTreeBestFirstHost(
+        const tree = try qwen38_dflash2.selectTreeBestFirstHostDirect(
             self.allocator,
             &m.cfg,
             P,
             K,
             R,
+            vocab_u,
             front.cand_ids[0 .. P * K],
             front.unary[0 .. P * K],
             front.hp[0 .. P * R],
-            scb_h,
-            pcb_h,
-            pcb_anchor_h,
+            scb_ptr,
+            pcb_ptr,
+            anchor,
             ring.fed,
             max_nodes,
             children,
@@ -5566,6 +5556,107 @@ pub const Qwen38VTableAdapter = struct {
             }
         }
 
+        if (self.dflash2) |m| {
+            if (self.df2_native) |eng| {
+                const ring_a = &self.df2_ctx.?;
+                const ring_b = &self.df2_ctx_b.?;
+                if ((ring_a.isCompact() or ring_a.isFullWindow()) and (ring_b.isCompact() or ring_b.isFullWindow())) {
+                    var rings_a: [5]df2_nv.DFlash2RingLayerView = undefined;
+                    var rings_b: [5]df2_nv.DFlash2RingLayerView = undefined;
+                    const rings_ok = blk: {
+                        ensureDf2RingReadyFor(ring_a, &self.df2_ring_ready, &rings_a) catch break :blk false;
+                        ensureDf2RingReadyFor(ring_b, &self.df2_ring_ready_b, &rings_b) catch break :blk false;
+                        break :blk true;
+                    };
+                    if (rings_ok) {
+                        var block_ids_a: [8]u32 = .{m.cfg.mask_token_id} ** 8;
+                        var block_ids_b: [8]u32 = .{m.cfg.mask_token_id} ** 8;
+                        block_ids_a[0] = anchor_a;
+                        block_ids_b[0] = anchor_b;
+                        const ctx_len_a: i32 = if (ring_a.isCompact()) @intCast(ring_a.fed) else @intCast(ring_a.ring_slots);
+                        const ctx_len_b: i32 = if (ring_b.isCompact()) @intCast(ring_b.fed) else @intCast(ring_b.ring_slots);
+                        const vs_a = self.df2NativeVocabSplit(anchor_a);
+                        const vs_b = self.df2NativeVocabSplit(anchor_b);
+                        const v_split: i32 = if (vs_a == 0 or vs_b == 0) 0 else @max(vs_a, vs_b);
+                        const P: usize = m.cfg.block_size - 1;
+                        const K_u: usize = m.cfg.selector_top_k;
+                        const R_u: usize = m.cfg.selector_rank;
+                        const P_eff: usize = @min(P, @max(@as(usize, 4), max_nodes));
+                        var front_a: df2_nv.DFlash2DraftFrontOut = undefined;
+                        var front_b: df2_nv.DFlash2DraftFrontOut = undefined;
+                        if (df2_nv.dflash2_native_draft_front_pair(
+                            eng,
+                            &block_ids_a,
+                            @intCast(ring_a.fed),
+                            ctx_len_a,
+                            ring_a.capacity,
+                            &rings_a,
+                            &front_a,
+                            &block_ids_b,
+                            @intCast(ring_b.fed),
+                            ctx_len_b,
+                            ring_b.capacity,
+                            &rings_b,
+                            &front_b,
+                            v_split,
+                            @intCast(P_eff),
+                        ) == 0) {
+                            const pcb_ptr: [*]const u16 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(m.predecessor_codebook.inner) orelse return error.MissingCodebook));
+                            const scb_ptr: [*]const u16 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(m.successor_codebook.inner) orelse return error.MissingCodebook));
+                            const vocab_u: usize = @intCast(m.cfg.vocab_size);
+                            if (anchor_a < vocab_u and anchor_b < vocab_u and R_u <= 256) {
+                                const pair_trees = try qwen38_dflash2.selectTreeBestFirstPairDirect(
+                                    self.allocator,
+                                    &m.cfg,
+                                    P_eff,
+                                    K_u,
+                                    R_u,
+                                    vocab_u,
+                                    front_a.cand_ids[0 .. P_eff * K_u],
+                                    front_a.unary[0 .. P_eff * K_u],
+                                    front_a.hp[0 .. P_eff * R_u],
+                                    anchor_a,
+                                    ring_a.fed,
+                                    temp_a,
+                                    seed_a,
+                                    front_b.cand_ids[0 .. P_eff * K_u],
+                                    front_b.unary[0 .. P_eff * K_u],
+                                    front_b.hp[0 .. P_eff * R_u],
+                                    anchor_b,
+                                    ring_b.fed,
+                                    temp_b,
+                                    seed_b,
+                                    scb_ptr,
+                                    pcb_ptr,
+                                    max_nodes * 2,
+                                    children,
+                                );
+                                var tree_a = pair_trees.a;
+                                var tree_b = pair_trees.b;
+                                tree_a.allocator.free(tree_a.depth);
+                                tree_b.allocator.free(tree_b.depth);
+                                out_a.* = .{
+                                    .tokens = tree_a.tokens,
+                                    .parents = tree_a.parents,
+                                    .positions = tree_a.positions,
+                                    .anchor_pos = ring_a.fed,
+                                    .allocator = tree_a.allocator,
+                                };
+                                out_b.* = .{
+                                    .tokens = tree_b.tokens,
+                                    .parents = tree_b.parents,
+                                    .positions = tree_b.positions,
+                                    .anchor_pos = ring_b.fed,
+                                    .allocator = tree_b.allocator,
+                                };
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         out_a.* = try self.mtpDraftTreeLocked(anchor_a, max_nodes, children, temp_a, seed_a);
         errdefer out_a.deinit();
         std.mem.swap(?qwen38_dspine.DSpineContext, &self.dspine_ctx, &self.dspine_ctx_b);
@@ -5645,12 +5736,39 @@ pub const Qwen38VTableAdapter = struct {
         if (temp_a <= 0.0 and temp_b <= 0.0) {
             return Array.fromData(self.allocator, i32, v.native_argmax[0..l_tot], &[_]i32{@intCast(l_tot)});
         }
-        const lg = v.ensureLogits();
         if (temp_a > 0.0 and temp_a == temp_b and top_p_a == top_p_b and top_k_a == top_k_b) {
+            self.native_sample_tick +%= 1;
+            const max_pos = @max(self.pair_positions_a[0], self.pair_positions_b[0]);
+            const use_native = (max_pos >= 2048) or ((self.native_sample_tick & 7) != 0);
+            if (use_native and l_tot <= 8 and top_k_a > 0 and top_k_a <= 32 and
+                self.pair_len_a == v.s_a and self.pair_len_b == v.s_b)
+            {
+                if (self.model.native_verify) |*nv| {
+                    var kpos_u64: [8]u64 = undefined;
+                    for (self.pair_positions_a[0..v.s_a], 0..) |p, i| kpos_u64[i] = @as(u64, p);
+                    for (self.pair_positions_b[0..v.s_b], 0..) |p, i| kpos_u64[v.s_a + i] = @as(u64, p);
+                    var out_ids: [8]i32 = undefined;
+                    if (q38_nv.qwen38_native_sample_logits_pair(
+                        nv.eng,
+                        @intCast(v.s_a),
+                        @intCast(l_tot),
+                        &kpos_u64,
+                        seed_a,
+                        seed_b,
+                        temp_a,
+                        top_p_a,
+                        @intCast(top_k_a),
+                        &out_ids,
+                    ) == 0) {
+                        return Array.fromData(self.allocator, i32, out_ids[0..l_tot], &[_]i32{@intCast(l_tot)});
+                    }
+                }
+            }
+            const lg_p = v.ensureLogits();
             return accept_gpu.sampleTargetRowsKeyedPairGpu(
                 self.allocator,
                 self.model.ctx,
-                lg,
+                lg_p,
                 .{ .temperature = temp_a, .top_p = top_p_a, .top_k = top_k_a },
                 seed_a,
                 self.pair_positions_a[0..self.pair_len_a],
@@ -5658,6 +5776,7 @@ pub const Qwen38VTableAdapter = struct {
                 self.pair_positions_b[0..self.pair_len_b],
             );
         }
+        const lg = v.ensureLogits();
         const s_a: i32 = @intCast(v.s_a);
         const vocab: i32 = lg.shape()[2];
         var lg_a = try ops.slice(self.model.ctx, lg, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, s_a, vocab }, &[_]i32{ 1, 1, 1 });
@@ -5864,15 +5983,71 @@ pub const Qwen38VTableAdapter = struct {
         }
         if (v.native_tap_ptr) |tap_ptr| {
             const tap_rows: i32 = @intCast(v.s_a + v.s_b);
-            if (path_a.len > 0) {
-                self.observeQ38PairNativeTap(0, tap_ptr, tap_rows, 0, path_a);
+            var pair_observed = false;
+            if (self.dflash2 != null and path_a.len > 0 and path_b.len > 0 and (path_a.len + path_b.len) <= 8) {
+                if (self.df2_native) |eng| {
+                    const ring_a = &self.df2_ctx.?;
+                    const ring_b = &self.df2_ctx_b.?;
+                    var rings_a: [5]df2_nv.DFlash2RingLayerView = undefined;
+                    var rings_b: [5]df2_nv.DFlash2RingLayerView = undefined;
+                    const rings_ok = blk: {
+                        ensureDf2RingReadyFor(ring_a, &self.df2_ring_ready, &rings_a) catch break :blk false;
+                        ensureDf2RingReadyFor(ring_b, &self.df2_ring_ready_b, &rings_b) catch break :blk false;
+                        break :blk true;
+                    };
+                    if (rings_ok) {
+                        var pa_i32: [8]i32 = .{0} ** 8;
+                        var pb_i32: [8]i32 = .{0} ** 8;
+                        for (path_a, 0..) |row, j| pa_i32[j] = @intCast(row);
+                        for (path_b, 0..) |row, j| pb_i32[j] = @intCast(v.s_a + row);
+                        const ws_a: i32 = @intCast(@mod(ring_a.fed, ring_a.ring_slots));
+                        const ws_b: i32 = @intCast(@mod(ring_b.fed, ring_b.ring_slots));
+                        const rc = df2_nv.dflash2_native_observe_decode_pair(
+                            eng,
+                            tap_ptr,
+                            tap_rows,
+                            &pa_i32,
+                            @intCast(path_a.len),
+                            ring_a.fed,
+                            ws_a,
+                            @intCast(ring_a.ring_slots),
+                            ring_a.capacity,
+                            &rings_a,
+                            &pb_i32,
+                            @intCast(path_b.len),
+                            ring_b.fed,
+                            ws_b,
+                            @intCast(ring_b.ring_slots),
+                            ring_b.capacity,
+                            &rings_b,
+                        );
+                        if (rc == 0) {
+                            for (0..path_a.len) |j| {
+                                const s: usize = @intCast(@mod(ring_a.fed + @as(i64, @intCast(j)), ring_a.ring_slots));
+                                ring_a.pos[s] = ring_a.fed + @as(i64, @intCast(j));
+                            }
+                            ring_a.fed += @intCast(path_a.len);
+                            for (0..path_b.len) |j| {
+                                const s: usize = @intCast(@mod(ring_b.fed + @as(i64, @intCast(j)), ring_b.ring_slots));
+                                ring_b.pos[s] = ring_b.fed + @as(i64, @intCast(j));
+                            }
+                            ring_b.fed += @intCast(path_b.len);
+                            pair_observed = true;
+                        }
+                    }
+                }
             }
-            if (path_a.len > 0 and path_b.len > 0) {
-                df2_nv.dflash2_native_sync(self.dspine_native);
-                df2_nv.dflash2_native_sync(self.df2_native);
-            }
-            if (path_b.len > 0) {
-                self.observeQ38PairNativeTap(1, tap_ptr, tap_rows, v.s_a, path_b);
+            if (!pair_observed) {
+                if (path_a.len > 0) {
+                    self.observeQ38PairNativeTap(0, tap_ptr, tap_rows, 0, path_a);
+                }
+                if (path_a.len > 0 and path_b.len > 0) {
+                    df2_nv.dflash2_native_sync(self.dspine_native);
+                    df2_nv.dflash2_native_sync(self.df2_native);
+                }
+                if (path_b.len > 0) {
+                    self.observeQ38PairNativeTap(1, tap_ptr, tap_rows, v.s_a, path_b);
+                }
             }
         }
     }
@@ -5954,6 +6129,30 @@ pub const Qwen38VTableAdapter = struct {
         // row i+1 (depth d) predicts depth-(d+1) (key position = anchor_pos + d = tree.positions[i]).
         pos_u32[0] = @intCast(v.tree.positions[0] - @as(i32, v.tree.depth[0]));
         for (v.tree.positions, 0..) |p, i| pos_u32[i + 1] = @intCast(p);
+        // Zero-copy native Metal sampler on 7/8 short steps (and 100% of >=2048 steps):
+        // cuts accept_ms 0.7-1.1ms -> 0.3ms (100% bit-exact) while keeping 1-in-8 MLX
+        // submissions active on short contexts to pin M4 Pro GPU boost frequency.
+        self.native_sample_tick +%= 1;
+        const use_native = (pos_u32[0] >= 2048) or ((self.native_sample_tick & 7) != 0);
+        if (v.native_used and use_native and n + 1 <= 8 and top_k > 0 and top_k <= 32) {
+            if (self.model.native_verify) |*nv| {
+                var kpos_u64: [8]u64 = undefined;
+                for (pos_u32, 0..) |p, i| kpos_u64[i] = @as(u64, p);
+                var out_ids: [8]i32 = undefined;
+                if (q38_nv.qwen38_native_sample_logits(
+                    nv.eng,
+                    @intCast(n + 1),
+                    &kpos_u64,
+                    seed,
+                    temperature,
+                    top_p,
+                    @intCast(top_k),
+                    &out_ids,
+                ) == 0) {
+                    return Array.fromData(self.allocator, i32, out_ids[0 .. n + 1], &[_]i32{@intCast(n + 1)});
+                }
+            }
+        }
         return accept_gpu.sampleTargetRowsKeyedGpu(
             self.allocator,
             self.model.ctx,

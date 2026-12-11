@@ -116,6 +116,7 @@ static id<MTLComputePipelineState> df2_make_pso(id<MTLDevice> dev, id<MTLLibrary
     id<MTLComputePipelineState> pso_qmm_k2048_m16;
     id<MTLComputePipelineState> pso_qkv_k2048;
     id<MTLComputePipelineState> pso_qkv_k2048_m16;
+    id<MTLComputePipelineState> pso_qmm_o_m16;
     id<MTLComputePipelineState> pso_qmm_k6144_m16;
     id<MTLComputePipelineState> pso_swiglu_k2048_m16;
     id<MTLComputePipelineState> pso_conv_prepare;
@@ -460,6 +461,7 @@ DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
                 e->pso_qmm_k2048_m16 = df2_make_pso(dev, lib, @"df2_qmm_k2048_m16");
                 e->pso_qkv_k2048 = df2_make_pso(dev, lib, @"df2_qkv_qmm_k2048");
                 e->pso_qkv_k2048_m16 = df2_make_pso(dev, lib, @"df2_qkv_qmm_k2048_m16");
+                e->pso_qmm_o_m16 = e->pso_qmm_k2048_m16;
                 e->pso_qmm_k6144_m16 = df2_make_pso(dev, lib, @"df2_qmm_k6144_m16");
                 e->pso_swiglu_k2048_m16 = df2_make_pso(dev, lib, @"df2_swiglu_k2048_m16");
             }
@@ -491,6 +493,13 @@ DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
             e->pso_qmm_k4096 = df2_make_pso(dev, lib, @"df2_qmm_k4096");
             e->pso_swiglu_k5120 = df2_make_pso(dev, lib, @"df2_swiglu_k5120");
             e->pso_qkv_k2048 = df2_make_pso(dev, lib, @"df2_qkv_qmm_k5120");
+            if (!desc->is_dspine) {
+                e->pso_qmm_k2048_m16 = df2_make_pso(dev, lib, @"df2_qmm_k5120_m16");
+                e->pso_qkv_k2048_m16 = df2_make_pso(dev, lib, @"df2_qkv_qmm_k5120_m16");
+                e->pso_qmm_o_m16 = df2_make_pso(dev, lib, @"df2_qmm_k4096_m16");
+                e->pso_qmm_k6144_m16 = df2_make_pso(dev, lib, @"df2_qmm_k17408_m16");
+                e->pso_swiglu_k2048_m16 = df2_make_pso(dev, lib, @"df2_swiglu_k5120_m16");
+            }
             e->wk_H = 8;
             e->swiglu_wk = 8;
             e->wk_I = 8;
@@ -950,7 +959,7 @@ int dflash2_native_draft_front(
             (uint32_t)L, (uint32_t)e->H, (uint32_t)e->conv_ks, (uint32_t)e->conv_gs, (uint32_t)e->conv_g
         };
         const uint32_t total_kv = (uint32_t)(ctx_len + L);
-        const uint32_t n_splits = (total_kv <= 256u) ? 1u : ((total_kv <= 1024u) ? 8u : 16u);
+        const uint32_t n_splits = (total_kv <= 512u) ? 1u : ((total_kv <= 1024u) ? 8u : ((total_kv <= 2048u) ? 16u : 32u));
         const float sdpa_scale = 1.0f / sqrtf((float)e->hd);
 
         const int32_t q_dim = e->nh * e->hd;
@@ -1241,9 +1250,9 @@ int dflash2_native_draft_front_pair(
             (uint32_t)L, (uint32_t)e->H, (uint32_t)e->conv_ks, (uint32_t)e->conv_gs, (uint32_t)e->conv_g
         };
         const uint32_t total_kv_a = (uint32_t)(ctx_len_a + L);
-        const uint32_t n_splits_a = (total_kv_a <= 256u) ? 1u : ((total_kv_a <= 1024u) ? 8u : 16u);
+        const uint32_t n_splits_a = (total_kv_a <= 512u) ? 1u : ((total_kv_a <= 1024u) ? 8u : ((total_kv_a <= 2048u) ? 16u : 32u));
         const uint32_t total_kv_b = (uint32_t)(ctx_len_b + L);
-        const uint32_t n_splits_b = (total_kv_b <= 256u) ? 1u : ((total_kv_b <= 1024u) ? 8u : 16u);
+        const uint32_t n_splits_b = (total_kv_b <= 512u) ? 1u : ((total_kv_b <= 1024u) ? 8u : ((total_kv_b <= 2048u) ? 16u : 32u));
         const float sdpa_scale = 1.0f / sqrtf((float)e->hd);
 
         const int32_t q_dim = e->nh * e->hd;
@@ -1376,7 +1385,7 @@ int dflash2_native_draft_front_pair(
             }
 
             // O projection weight-shared M=16
-            df2_enc_qmm_m16(enc, e->pso_qmm_k2048_m16, e->buf_attn_out, 0, &wl->o_proj, e->buf_branch, 0, M, e->H, e->H, 0, 0, e->wk_H);
+            df2_enc_qmm_m16(enc, e->pso_qmm_o_m16, e->buf_attn_out, 0, &wl->o_proj, e->buf_branch, 0, M, e->H, e->H, 0, 0, e->wk_H);
             DF2_BARRIER(enc);
 
             // Causal conv finish + residual add across both slots in one 3D dispatch
@@ -1423,7 +1432,7 @@ int dflash2_native_draft_front_pair(
             DF2_BARRIER(enc);
 
             // Down projection weight-shared M=16
-            df2_enc_qmm_m16(enc, e->pso_qmm_k6144_m16, e->buf_mlp_mid, 0, &wl->down_proj, e->buf_branch, 0, M, e->H, e->H, 0, 0, 16);
+            df2_enc_qmm_m16(enc, e->pso_qmm_k6144_m16, e->buf_mlp_mid, 0, &wl->down_proj, e->buf_branch, 0, M, e->H, e->H, 0, 0, e->wk_I);
             DF2_BARRIER(enc);
 
             // Causal conv finish + residual add across both slots in one 3D dispatch
@@ -1640,7 +1649,7 @@ int dflash2_native_dspine_draft_front(
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
         const uint32_t total_kv = (uint32_t)(ctx_len + L);
-        const uint32_t n_splits = (total_kv <= 256u) ? 1u : ((total_kv <= 1024u) ? 8u : ((total_kv <= 2048u) ? 16u : 32u));
+        const uint32_t n_splits = (total_kv <= 512u) ? 1u : ((total_kv <= 1024u) ? 8u : ((total_kv <= 2048u) ? 16u : 32u));
         const float sdpa_scale = 1.0f / sqrtf((float)e->hd);
 
         // Layer 0 input_layernorm (layers 1..4 arrive pre-normed from previous layer's bridge finish!)
@@ -1967,9 +1976,9 @@ int dflash2_native_dspine_draft_front_pair(
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
         const uint32_t total_kv_a = (uint32_t)(ctx_len_a + L);
-        const uint32_t n_splits_a = (total_kv_a <= 256u) ? 1u : ((total_kv_a <= 1024u) ? 8u : ((total_kv_a <= 2048u) ? 16u : 32u));
+        const uint32_t n_splits_a = (total_kv_a <= 512u) ? 1u : ((total_kv_a <= 1024u) ? 8u : ((total_kv_a <= 2048u) ? 16u : 32u));
         const uint32_t total_kv_b = (uint32_t)(ctx_len_b + L);
-        const uint32_t n_splits_b = (total_kv_b <= 256u) ? 1u : ((total_kv_b <= 1024u) ? 8u : ((total_kv_b <= 2048u) ? 16u : 32u));
+        const uint32_t n_splits_b = (total_kv_b <= 512u) ? 1u : ((total_kv_b <= 1024u) ? 8u : ((total_kv_b <= 2048u) ? 16u : 32u));
         const float sdpa_scale = 1.0f / sqrtf((float)e->hd);
 
         const NSUInteger off_h_b = (NSUInteger)L * (NSUInteger)H * 2u;
