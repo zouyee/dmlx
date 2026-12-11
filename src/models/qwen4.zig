@@ -4344,16 +4344,27 @@ pub const Qwen4ServingModel = struct {
         dst.gdn.conv_state = try cloneOptArray(ctx, src.gdn.conv_state);
         dst.gdn.ssm_state = try cloneOptArray(ctx, src.gdn.ssm_state);
         if (!skip_full_kv) {
-            dst.full.k_cache = try cloneOptArray(ctx, src.full.k_cache);
-            dst.full.v_cache = try cloneOptArray(ctx, src.full.v_cache);
-            dst.full.k_q = try cloneOptArray(ctx, src.full.k_q);
-            dst.full.k_s = try cloneOptArray(ctx, src.full.k_s);
-            dst.full.k_b = try cloneOptArray(ctx, src.full.k_b);
-            dst.full.v_q = try cloneOptArray(ctx, src.full.v_q);
-            dst.full.v_s = try cloneOptArray(ctx, src.full.v_s);
-            dst.full.v_b = try cloneOptArray(ctx, src.full.v_b);
+            if (src.full.paged) |paged| {
+                if (src.full.offset > 0) {
+                    const dense = try paged.materializeDenseKV(src.full.offset);
+                    dst.full.k_cache = dense.k;
+                    dst.full.v_cache = dense.v;
+                    dst.full.kv_cap = src.full.offset;
+                }
+            } else {
+                dst.full.k_cache = try cloneOptArray(ctx, src.full.k_cache);
+                dst.full.v_cache = try cloneOptArray(ctx, src.full.v_cache);
+                dst.full.k_q = try cloneOptArray(ctx, src.full.k_q);
+                dst.full.k_s = try cloneOptArray(ctx, src.full.k_s);
+                dst.full.k_b = try cloneOptArray(ctx, src.full.k_b);
+                dst.full.v_q = try cloneOptArray(ctx, src.full.v_q);
+                dst.full.v_s = try cloneOptArray(ctx, src.full.v_s);
+                dst.full.v_b = try cloneOptArray(ctx, src.full.v_b);
+                dst.full.kv_cap = src.full.kv_cap;
+            }
+        } else {
+            dst.full.kv_cap = src.full.kv_cap;
         }
-        dst.full.kv_cap = src.full.kv_cap;
         dst.full.qsa.raw_k = try cloneOptArray(ctx, src.full.qsa.raw_k);
         dst.full.qsa.raw_k_base = src.full.qsa.raw_k_base;
         dst.full.qsa.total_tokens = src.full.qsa.total_tokens;
