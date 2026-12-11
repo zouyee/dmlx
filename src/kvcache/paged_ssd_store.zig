@@ -41,6 +41,70 @@ pub const Error = error{
     OutOfMemory,
 };
 
+pub const IoSpan = struct {
+    start_block: u32,
+    count: u32,
+    /// Index into `miss_slots` for the first block in this span.
+    miss_offset: usize,
+};
+
+/// Pluggable I/O backend interface so `PagedTieredKVStore` can switch between
+/// POSIX multithreaded `pread`/`pwrite` (default) and future Metal 3 `MTLIOCommandQueue`
+/// or remote NVMe transports without changing eviction or watermark logic.
+pub const CustomIoVTable = struct {
+    ctx: *anyopaque,
+    readSpans: *const fn (
+        ctx: *anyopaque,
+        fd: c_int,
+        block_bytes: usize,
+        arena_ptr: [*]u8,
+        spans: []const IoSpan,
+        miss_slots: []const u32,
+    ) Error!void,
+    writeRange: *const fn (
+        ctx: *anyopaque,
+        fd: c_int,
+        buf: []const u8,
+        offset: u64,
+    ) Error!void,
+};
+
+pub const IoBackend = union(enum) {
+    posix_pread: void,
+    custom: CustomIoVTable,
+};
+
+/// Global RAM budget coordinator shared across multiple layers and concurrent sessions.
+/// Enforces a single unified HotPool watermark (e.g. 4 GB total) so idle sessions
+/// spill cold blocks to SSD before total process RSS exceeds the limit.
+pub const SharedHotBudget = struct {
+    max_bytes: usize,
+    resident_bytes: std.atomic.Value(usize),
+
+    pub fn init(max_bytes: usize) SharedHotBudget {
+        return .{
+            .max_bytes = max_bytes,
+            .resident_bytes = std.atomic.Value(usize).init(0),
+        };
+    }
+
+    pub fn currentBytes(self: *const SharedHotBudget) usize {
+        return self.resident_bytes.load(.monotonic);
+    }
+
+    pub fn isOverBudget(self: *const SharedHotBudget) bool {
+        return self.resident_bytes.load(.monotonic) >= self.max_bytes;
+    }
+
+    pub fn addBytes(self: *SharedHotBudget, n: usize) void {
+        _ = self.resident_bytes.fetchAdd(n, .monotonic);
+    }
+
+    pub fn subBytes(self: *SharedHotBudget, n: usize) void {
+        _ = self.resident_bytes.fetchSub(n, .monotonic);
+    }
+};
+
 pub const Config = struct {
     /// Bytes per logical KV block (e.g. 8192 for Qwen4 BF16 4-token KV, 4096 for FP8).
     /// Must be a non-zero multiple of 4096 (APFS/NVMe physical block size).
@@ -52,6 +116,13 @@ pub const Config = struct {
     /// Optional directory for lazily created cold SSD backing files.
     /// When null, eviction to disk is disabled and exceeding `hot_slots` returns `error.ColdStoreDisabled`.
     cold_dir: ?[]const u8 = null,
+    /// Optional shared global RAM budget across multiple layers/sessions.
+    shared_budget: ?*SharedHotBudget = null,
+    /// Optional deterministic prefix hash key for persistent cross-session cold files.
+    /// When set, the cold file is named by this key and preserved across `deinit()`.
+    persist_key: ?u64 = null,
+    /// Pluggable I/O backend (defaults to coalesced multithreaded POSIX `pread`/`pwrite`).
+    io_backend: IoBackend = .{ .posix_pread = {} },
     /// Number of blocks batched into a single sequential `pwrite` when flushing cold blocks.
     flush_batch_blocks: usize = 256,
     /// Maximum contiguous blocks merged into a single `pread` span.
@@ -80,13 +151,6 @@ pub const Stats = struct {
     disk_bytes_written: u64 = 0,
     clean_evictions: u64 = 0,
     flush_evictions: u64 = 0,
-};
-
-const IoSpan = struct {
-    start_block: u32,
-    count: u32,
-    /// Index into `miss_slots` for the first block in this span.
-    miss_offset: usize,
 };
 
 const ReadWorkerCtx = struct {
@@ -241,7 +305,11 @@ pub const PagedTieredKVStore = struct {
     }
 
     pub fn deinit(self: *PagedTieredKVStore) void {
-        self.closeAndUnlinkColdFile();
+        if (self.config.shared_budget) |sb| {
+            const res = self.residentCount();
+            if (res > 0) sb.subBytes(res * self.config.block_bytes);
+        }
+        self.closeColdFile(self.config.persist_key == null);
         self.blocks.deinit(self.allocator);
         self.free_slots.deinit(self.allocator);
         self.allocator.free(self.slot_owner);
@@ -251,7 +319,11 @@ pub const PagedTieredKVStore = struct {
 
     /// Resets all logical blocks and hot slots without reallocating the 16 KiB-aligned arena.
     pub fn reset(self: *PagedTieredKVStore) void {
-        self.closeAndUnlinkColdFile();
+        if (self.config.shared_budget) |sb| {
+            const res = self.residentCount();
+            if (res > 0) sb.subBytes(res * self.config.block_bytes);
+        }
+        self.closeColdFile(self.config.persist_key == null);
         self.blocks.clearRetainingCapacity();
         @memset(self.slot_owner, invalid_block);
         self.free_slots.clearRetainingCapacity();
@@ -262,6 +334,124 @@ pub const PagedTieredKVStore = struct {
         }
         self.clock_hand = 0;
         self.stats = .{};
+    }
+
+    /// Flushes all resident blocks (including pinned tail) to SSD and releases 100%
+    /// of this store's HotPool slots. Ideal for sleeping/idle sessions in multi-session
+    /// servers or before persisting a shared prefix cache to disk.
+    pub fn evictAllToCold(self: *PagedTieredKVStore) Error!void {
+        if (self.residentCount() == 0) return;
+        const fd = try self.ensureColdFile();
+        const total = self.blocks.items.len;
+        const max_batch = self.config.flush_batch_blocks;
+
+        var bid: usize = 0;
+        while (bid < total) {
+            const m = self.blocks.items[bid];
+            if (m.hot_slot == invalid_slot) {
+                bid += 1;
+                continue;
+            }
+            if (m.on_disk) {
+                const slot = m.hot_slot;
+                self.blocks.items[bid].hot_slot = invalid_slot;
+                self.blocks.items[bid].pinned = false;
+                self.slot_owner[slot] = invalid_block;
+                self.free_slots.appendAssumeCapacity(slot);
+                if (self.config.shared_budget) |sb| sb.subBytes(self.config.block_bytes);
+                self.stats.clean_evictions += 1;
+                bid += 1;
+                continue;
+            }
+            // Collect contiguous run of dirty blocks for a single sequential write.
+            var count: usize = 0;
+            while (bid + count < total and count < max_batch) {
+                const cm = self.blocks.items[bid + count];
+                if (cm.hot_slot == invalid_slot or cm.on_disk) break;
+                count += 1;
+            }
+            const batch_bytes = count * self.config.block_bytes;
+            const staging = self.allocator.alloc(u8, batch_bytes) catch return error.OutOfMemory;
+            defer self.allocator.free(staging);
+            for (0..count) |i| {
+                const slot = self.blocks.items[bid + i].hot_slot;
+                @memcpy(
+                    staging[i * self.config.block_bytes .. (i + 1) * self.config.block_bytes],
+                    self.slotSliceConst(slot),
+                );
+            }
+            const off: u64 = @as(u64, bid) * @as(u64, self.config.block_bytes);
+            try self.writeColdRange(fd, staging, off);
+            self.stats.disk_write_ops += 1;
+            self.stats.disk_bytes_written += batch_bytes;
+
+            for (0..count) |i| {
+                const slot = self.blocks.items[bid + i].hot_slot;
+                self.blocks.items[bid + i].on_disk = true;
+                self.blocks.items[bid + i].hot_slot = invalid_slot;
+                self.blocks.items[bid + i].pinned = false;
+                self.slot_owner[slot] = invalid_block;
+                self.free_slots.appendAssumeCapacity(slot);
+                if (self.config.shared_budget) |sb| sb.subBytes(self.config.block_bytes);
+                self.stats.flush_evictions += 1;
+            }
+            bid += count;
+        }
+    }
+
+    /// Attempts to reopen an existing persisted cold prefix file matching `config.persist_key`.
+    /// On hit, registers all on-disk blocks as cold (`hot_slot = invalid_slot, on_disk = true`)
+    /// so subsequent `resolveBlocks` calls fault them in lazily with zero prefill.
+    /// Returns the number of restored blocks (0 if no persisted file exists).
+    pub fn openPersistedPrefix(self: *PagedTieredKVStore) Error!u32 {
+        const key = self.config.persist_key orelse return 0;
+        const dir = self.cold_dir_owned orelse return 0;
+        if (self.blocks.items.len > 0 or self.cold_fd != null) return error.InvalidConfig;
+
+        const path = std.fmt.allocPrintSentinel(
+            self.allocator,
+            "{s}/dmlx_kv_prefix_{x:0>16}.bin",
+            .{ dir, key },
+            0,
+        ) catch return error.OutOfMemory;
+        errdefer self.allocator.free(path);
+
+        const fd = posix_c.open(path.ptr, posix_c.O_RDWR, @as(c_int, 0o600));
+        if (fd < 0) {
+            self.allocator.free(path);
+            return 0;
+        }
+        errdefer _ = posix_c.close(fd);
+
+        var st_buf: posix_c.struct_stat = undefined;
+        if (posix_c.fstat(fd, &st_buf) != 0) return error.IoFailed;
+        const file_bytes: usize = if (st_buf.st_size > 0) @intCast(st_buf.st_size) else 0;
+        const n_blocks: usize = file_bytes / self.config.block_bytes;
+        if (n_blocks == 0) {
+            _ = posix_c.close(fd);
+            self.allocator.free(path);
+            return 0;
+        }
+
+        if (self.config.use_nocache) {
+            if (@hasDecl(posix_c, "F_NOCACHE")) {
+                _ = posix_c.fcntl(fd, posix_c.F_NOCACHE, @as(c_int, 1));
+            }
+        }
+
+        self.blocks.ensureTotalCapacity(self.allocator, n_blocks) catch return error.OutOfMemory;
+        for (0..n_blocks) |_| {
+            self.blocks.appendAssumeCapacity(.{
+                .hot_slot = invalid_slot,
+                .on_disk = true,
+                .pinned = false,
+                .clock_ref = false,
+                .step_pin = false,
+            });
+        }
+        self.cold_path_owned = path;
+        self.cold_fd = fd;
+        return @intCast(n_blocks);
     }
 
     pub fn blockCount(self: *const PagedTieredKVStore) u32 {
@@ -333,6 +523,7 @@ pub const PagedTieredKVStore = struct {
             if (meta.hot_slot != invalid_slot) {
                 self.slot_owner[meta.hot_slot] = invalid_block;
                 self.free_slots.appendAssumeCapacity(meta.hot_slot);
+                if (self.config.shared_budget) |sb| sb.subBytes(self.config.block_bytes);
             }
         }
         self.blocks.shrinkRetainingCapacity(new_block_count);
@@ -448,6 +639,12 @@ pub const PagedTieredKVStore = struct {
         spans: []const IoSpan,
         miss_slots: []const u32,
     ) Error!void {
+        switch (self.config.io_backend) {
+            .custom => |vtable| {
+                return vtable.readSpans(vtable.ctx, fd, self.config.block_bytes, self.arena.ptr, spans, miss_slots);
+            },
+            .posix_pread => {},
+        }
         const use_threads = @min(self.config.io_threads, spans.len);
         if (use_threads <= 1 or spans.len < 4) {
             const staging_bytes = self.config.max_coalesce_blocks * self.config.block_bytes;
@@ -509,17 +706,33 @@ pub const PagedTieredKVStore = struct {
         }
     }
 
+    fn writeColdRange(self: *PagedTieredKVStore, fd: c_int, buf: []const u8, offset: u64) Error!void {
+        switch (self.config.io_backend) {
+            .custom => |vtable| return vtable.writeRange(vtable.ctx, fd, buf, offset),
+            .posix_pread => return pwriteAll(fd, buf, offset),
+        }
+    }
+
     fn acquireSlot(self: *PagedTieredKVStore) Error!u32 {
-        if (self.free_slots.items.len > 0) {
-            return self.free_slots.pop().?;
+        const over_shared = if (self.config.shared_budget) |sb| sb.isOverBudget() else false;
+        if (self.free_slots.items.len > 0 and !over_shared) {
+            const slot = self.free_slots.pop().?;
+            if (self.config.shared_budget) |sb| sb.addBytes(self.config.block_bytes);
+            return slot;
         }
         if (self.cold_dir_owned == null) {
+            if (self.free_slots.items.len > 0) {
+                const slot = self.free_slots.pop().?;
+                if (self.config.shared_budget) |sb| sb.addBytes(self.config.block_bytes);
+                return slot;
+            }
             return error.ColdStoreDisabled;
         }
 
         // First try a fast Clock sweep for a clean (already on_disk) unpinned victim.
         if (self.findClockVictim(true)) |slot| {
             self.evictCleanSlot(slot);
+            // Slot stays occupied (net 0 change to shared_budget).
             return slot;
         }
 
@@ -527,7 +740,9 @@ pub const PagedTieredKVStore = struct {
         try self.flushOldestDirtyBatch();
 
         if (self.free_slots.items.len > 0) {
-            return self.free_slots.pop().?;
+            const slot = self.free_slots.pop().?;
+            if (self.config.shared_budget) |sb| sb.addBytes(self.config.block_bytes);
+            return slot;
         }
         if (self.findClockVictim(true)) |slot| {
             self.evictCleanSlot(slot);
@@ -547,7 +762,7 @@ pub const PagedTieredKVStore = struct {
             const slot: u32 = @intCast(self.clock_hand);
             self.clock_hand = (self.clock_hand + 1) % n;
             const bid = self.slot_owner[slot];
-            if (bid == invalid_block) return slot;
+            if (bid == invalid_block) continue;
             var meta = &self.blocks.items[bid];
             if (meta.pinned or meta.step_pin) continue;
             if (clean_only and !meta.on_disk) continue;
@@ -575,7 +790,7 @@ pub const PagedTieredKVStore = struct {
         const fd = try self.ensureColdFile();
         if (!self.blocks.items[bid].on_disk) {
             const off: u64 = @as(u64, bid) * @as(u64, self.config.block_bytes);
-            try pwriteAll(fd, self.slotSliceConst(slot), off);
+            try self.writeColdRange(fd, self.slotSliceConst(slot), off);
             self.blocks.items[bid].on_disk = true;
             self.stats.disk_write_ops += 1;
             self.stats.disk_bytes_written += self.config.block_bytes;
@@ -624,7 +839,7 @@ pub const PagedTieredKVStore = struct {
         }
 
         const off: u64 = @as(u64, first) * @as(u64, self.config.block_bytes);
-        try pwriteAll(fd, staging, off);
+        try self.writeColdRange(fd, staging, off);
         self.stats.disk_write_ops += 1;
         self.stats.disk_bytes_written += batch_bytes;
 
@@ -635,6 +850,7 @@ pub const PagedTieredKVStore = struct {
             self.blocks.items[bid].hot_slot = invalid_slot;
             self.slot_owner[slot] = invalid_block;
             self.free_slots.appendAssumeCapacity(slot);
+            if (self.config.shared_budget) |sb| sb.subBytes(self.config.block_bytes);
             self.stats.flush_evictions += 1;
         }
     }
@@ -648,17 +864,29 @@ pub const PagedTieredKVStore = struct {
         defer self.allocator.free(dir_z);
         _ = posix_c.mkdir(dir_z.ptr, 0o755);
 
-        const seq = global_file_seq.fetchAdd(1, .monotonic);
-        const pid = posix_c.getpid();
-        const path = std.fmt.allocPrintSentinel(
-            self.allocator,
-            "{s}/dmlx_kv_{d}_{d}.bin",
-            .{ dir, pid, seq },
-            0,
-        ) catch return error.OutOfMemory;
+        const path = if (self.config.persist_key) |key|
+            std.fmt.allocPrintSentinel(
+                self.allocator,
+                "{s}/dmlx_kv_prefix_{x:0>16}.bin",
+                .{ dir, key },
+                0,
+            ) catch return error.OutOfMemory
+        else blk: {
+            const seq = global_file_seq.fetchAdd(1, .monotonic);
+            const pid = posix_c.getpid();
+            break :blk std.fmt.allocPrintSentinel(
+                self.allocator,
+                "{s}/dmlx_kv_{d}_{d}.bin",
+                .{ dir, pid, seq },
+                0,
+            ) catch return error.OutOfMemory;
+        };
         errdefer self.allocator.free(path);
 
-        const flags: c_int = posix_c.O_RDWR | posix_c.O_CREAT | posix_c.O_TRUNC;
+        const flags: c_int = if (self.config.persist_key != null)
+            posix_c.O_RDWR | posix_c.O_CREAT
+        else
+            posix_c.O_RDWR | posix_c.O_CREAT | posix_c.O_TRUNC;
         const fd = posix_c.open(path.ptr, flags, @as(c_int, 0o600));
         if (fd < 0) return error.IoFailed;
 
@@ -674,13 +902,13 @@ pub const PagedTieredKVStore = struct {
         return fd;
     }
 
-    fn closeAndUnlinkColdFile(self: *PagedTieredKVStore) void {
+    fn closeColdFile(self: *PagedTieredKVStore, unlink_file: bool) void {
         if (self.cold_fd) |fd| {
             _ = posix_c.close(fd);
             self.cold_fd = null;
         }
         if (self.cold_path_owned) |p| {
-            _ = posix_c.unlink(p.ptr);
+            if (unlink_file) _ = posix_c.unlink(p.ptr);
             self.allocator.free(p);
             self.cold_path_owned = null;
         }
@@ -813,4 +1041,72 @@ test "PagedTieredKVStore: truncateBlocks O(1) rollback" {
     store.truncateBlocks(6);
     try std.testing.expectEqual(@as(u32, 6), store.blockCount());
     try std.testing.expectEqual(@as(usize, 6), store.residentCount());
+}
+
+test "PagedTieredKVStore: SharedHotBudget, evictAllToCold, and cross-session openPersistedPrefix" {
+    const allocator = std.testing.allocator;
+    const cold_dir = "/tmp/dmlx_paged_ssd_persist_test";
+    const key: u64 = 0xCAFE_BABE_1234_5678;
+
+    // Clean up any leftover test file first.
+    const cleanup_path = try std.fmt.allocPrintSentinel(allocator, "{s}/dmlx_kv_prefix_{x:0>16}.bin", .{ cold_dir, key }, 0);
+    defer allocator.free(cleanup_path);
+    _ = posix_c.unlink(cleanup_path.ptr);
+    defer _ = posix_c.unlink(cleanup_path.ptr);
+
+    var budget = SharedHotBudget.init(10 * 4096); // 40 KiB shared across two stores
+
+    // Session 1: write 12 blocks, then evictAllToCold() to sleep session and persist to SSD.
+    {
+        var s1 = try PagedTieredKVStore.init(allocator, .{
+            .block_bytes = 4096,
+            .hot_slots = 16,
+            .tail_pin_slots = 2,
+            .cold_dir = cold_dir,
+            .shared_budget = &budget,
+            .persist_key = key,
+            .flush_batch_blocks = 4,
+        });
+        defer s1.deinit();
+
+        var buf: [4096]u8 = undefined;
+        for (0..12) |i| {
+            @memset(&buf, @intCast((i + 11) & 0xFF));
+            buf[4095] = @intCast((i * 5 + 1) & 0xFF);
+            _ = try s1.appendBlock(&buf);
+        }
+        try std.testing.expect(budget.currentBytes() <= 10 * 4096);
+
+        try s1.evictAllToCold();
+        try std.testing.expectEqual(@as(usize, 0), s1.residentCount());
+        try std.testing.expectEqual(@as(usize, 0), budget.currentBytes());
+    }
+
+    // Session 2: reopen persisted prefix file with ZERO prefill writes and fault in blocks lazily!
+    {
+        var s2 = try PagedTieredKVStore.init(allocator, .{
+            .block_bytes = 4096,
+            .hot_slots = 8,
+            .tail_pin_slots = 2,
+            .cold_dir = cold_dir,
+            .shared_budget = &budget,
+            .persist_key = key,
+        });
+        defer s2.deinit();
+
+        const restored = try s2.openPersistedPrefix();
+        try std.testing.expectEqual(@as(u32, 12), restored);
+        try std.testing.expectEqual(@as(usize, 0), s2.residentCount());
+
+        const req = [_]u32{ 0, 5, 11 };
+        var slots: [3]u32 = undefined;
+        try s2.resolveBlocks(&req, &slots);
+        try std.testing.expectEqual(@as(u64, 0), s2.stats.disk_write_ops);
+        for (req, 0..) |bid, i| {
+            const data = s2.slotSliceConst(slots[i]);
+            try std.testing.expectEqual(@as(u8, @intCast((bid + 11) & 0xFF)), data[0]);
+            try std.testing.expectEqual(@as(u8, @intCast((bid * 5 + 1) & 0xFF)), data[4095]);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), budget.currentBytes());
 }

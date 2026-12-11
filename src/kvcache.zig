@@ -63,6 +63,9 @@ pub const createTieredWithConfig = tiered.createTieredWithConfig;
 
 pub const paged_ssd_store = @import("kvcache/paged_ssd_store.zig");
 pub const PagedTieredKVStore = paged_ssd_store.PagedTieredKVStore;
+pub const SharedHotBudget = paged_ssd_store.SharedHotBudget;
+pub const quest_indexer = @import("kvcache/quest_indexer.zig");
+pub const QuestBlockIndexer = quest_indexer.QuestBlockIndexer;
 
 pub const prefix_disk = @import("kvcache/prefix_disk.zig");
 pub const PrefixDiskCache = prefix_disk.PrefixDiskCache;

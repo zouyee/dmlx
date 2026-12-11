@@ -34,6 +34,7 @@ const loader = @import("qwen4_loader.zig");
 const hc_mod = @import("qwen4_hc.zig");
 const ple_mod = @import("qwen4_ple.zig");
 const qsa_mod = @import("qwen4_qsa.zig");
+const paged_store_mod = @import("../kvcache/paged_ssd_store.zig");
 const qsa_paged = @import("qwen4_qsa_paged.zig");
 const qwen38_mrope = @import("qwen38_mrope.zig");
 const qwen38_gdn = @import("qwen38_gdn.zig");
@@ -1263,9 +1264,11 @@ fn useQ8Kv() bool {
     return qwen4_kv_bits_cached == 1;
 }
 
+var global_qwen4_hot_budget: ?paged_store_mod.SharedHotBudget = null;
+
 /// Returns paged/SSD tiered KV config when `DMLX_QWEN4_SSD_KV_DIR` is set or
-/// `DMLX_QWEN4_PAGED_KV=1`. Default HotPool watermark is 4096 MiB (4 GB) across
-/// all 10 QSA FullAttn layers; below this watermark zero SSD I/O occurs.
+/// `DMLX_QWEN4_PAGED_KV=1`. Default HotPool watermark is 4096 MiB (4 GB) shared
+/// across all 10 QSA FullAttn layers and concurrent sessions; below this watermark zero SSD I/O occurs.
 fn pagedKvConfig() ?qsa_paged.PagedConfig {
     const cold_dir: ?[]const u8 = if (std.c.getenv("DMLX_QWEN4_SSD_KV_DIR")) |v| blk: {
         const s = std.mem.span(v);
@@ -1286,10 +1289,14 @@ fn pagedKvConfig() ?qsa_paged.PagedConfig {
             std.log.warn("[qwen4] invalid DMLX_QWEN4_KV_HOT_MB='{s}' ({}), using default {d} MiB", .{ raw, err, hot_mb });
         }
     }
+    if (global_qwen4_hot_budget == null) {
+        global_qwen4_hot_budget = paged_store_mod.SharedHotBudget.init(hot_mb * 1024 * 1024);
+    }
     return .{
         .hot_budget_mb = hot_mb,
         .num_full_layers = 10,
         .cold_dir = cold_dir,
+        .shared_budget = &global_qwen4_hot_budget.?,
     };
 }
 
@@ -3451,6 +3458,32 @@ pub const Qwen4ServingModel = struct {
         for (self.states) |*st| st.reset();
         self.rope_delta = 0;
         self.native_states_evaled = false;
+    }
+
+    /// Flushes all paged FullAttn layers in `states` to cold SSD, releasing 100%
+    /// of this session's HotPool RAM for other active sessions.
+    pub fn evictSessionToCold(states: []LayerState) !void {
+        for (states) |*st| {
+            if (st.full.paged) |p| try p.store.evictAllToCold();
+        }
+    }
+
+    /// Aggregates paged/SSD KV cache hit/miss and I/O counters across all layers in `states`.
+    pub fn pagedKvStats(states: []const LayerState) paged_store_mod.Stats {
+        var total: paged_store_mod.Stats = .{};
+        for (states) |*st| {
+            if (st.full.paged) |p| {
+                total.hot_hits += p.store.stats.hot_hits;
+                total.cold_misses += p.store.stats.cold_misses;
+                total.disk_read_ops += p.store.stats.disk_read_ops;
+                total.disk_bytes_read += p.store.stats.disk_bytes_read;
+                total.disk_write_ops += p.store.stats.disk_write_ops;
+                total.disk_bytes_written += p.store.stats.disk_bytes_written;
+                total.clean_evictions += p.store.stats.clean_evictions;
+                total.flush_evictions += p.store.stats.flush_evictions;
+            }
+        }
+        return total;
     }
 
     pub fn allocEmptyStates(self: *Qwen4ServingModel) ![]LayerState {

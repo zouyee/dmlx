@@ -41,6 +41,10 @@ pub const PagedConfig = struct {
     num_full_layers: usize = 10,
     /// Optional cold SSD directory; when null, operates in pure-RAM paged mode.
     cold_dir: ?[]const u8 = null,
+    /// Optional global RAM budget shared across all layers and concurrent sessions.
+    shared_budget: ?*paged_store_mod.SharedHotBudget = null,
+    /// Optional deterministic prefix hash key for cross-session cold SSD persistence.
+    persist_key: ?u64 = null,
     /// Minimum hot slots per layer (ensures tail_pin + top_k fit comfortably).
     min_hot_slots_per_layer: usize = 1024,
     /// Number of recent blocks pinned in HotPool (512 blocks = 2048 tokens = QSA budget).
@@ -88,6 +92,8 @@ pub const Qwen4PagedKV = struct {
             .hot_slots = hot_slots,
             .tail_pin_slots = pin_slots,
             .cold_dir = cfg.cold_dir,
+            .shared_budget = cfg.shared_budget,
+            .persist_key = cfg.persist_key,
             .flush_batch_blocks = 256,
             .max_coalesce_blocks = 8,
             .io_threads = 8,
