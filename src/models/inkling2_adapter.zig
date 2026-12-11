@@ -26,6 +26,7 @@ const safetensors_reader = @import("mlx").safetensors_reader;
 const inkling2_vit = @import("../vision/inkling2_vit.zig");
 const inkling2_preprocess = @import("../vision/inkling2_preprocess.zig");
 const df2_nv = @import("../metal_infer/dflash2_native.zig");
+const ink2_nv = @import("../metal_infer/inkling2_verify.zig");
 const q38_nv = @import("../metal_infer/qwen38_verify.zig");
 
 const Array = array_mod.Array;
@@ -43,6 +44,7 @@ pub const InklingRequestState = struct {
     df2_tokens: ?Array = null,
     df2_block_idx: usize = 0,
     df2_ring_ready: bool = false,
+    native_state_synced: bool = false,
     tree_positions: [16]u32 = undefined,
     tree_len: usize = 0,
 
@@ -57,6 +59,7 @@ pub const InklingRequestState = struct {
         if (self.df2_ctx) |*context| context.deinit();
         self.df2_ctx = null;
         self.df2_ring_ready = false;
+        self.native_state_synced = false;
         if (self.dspark_ctx) |*context| context.deinit();
         self.dspark_ctx = null;
         self.start_pos = 0;
@@ -109,6 +112,8 @@ pub const Inkling2VTableAdapter = struct {
     dflash2: ?*qwen38_dflash2.DFlash2 = null,
     df2_native: ?*df2_nv.DFlash2NativeEngine = null,
     df2_native_keep: std.ArrayList(Array) = .empty,
+    ink2_native: ?*ink2_nv.Ink2NativeEngine = null,
+    ink2_native_keep: std.ArrayList(Array) = .empty,
     /// Bundled DSpark head from `<model>/mtp.safetensors`, used when no
     /// external DFlash2 drafter is found. At most one drafter is loaded.
     dspark: ?*dspark_mod.DSpark = null,
@@ -169,6 +174,8 @@ pub const Inkling2VTableAdapter = struct {
         const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        self.syncNativeVerify();
+        self.req.native_state_synced = false;
         _ = mask;
         _ = caches;
         try input.eval();
@@ -267,6 +274,8 @@ pub const Inkling2VTableAdapter = struct {
         const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        self.syncNativeVerify();
+        self.req.native_state_synced = false;
         if (ids.len == 0) return error.EmptyPrompt;
         self.model.reset();
         errdefer self.model.reset();
@@ -513,6 +522,8 @@ pub const Inkling2VTableAdapter = struct {
         const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        self.syncNativeVerify();
+        self.req.native_state_synced = false;
         std.debug.assert(self.model.active == self.model.default_state);
         if (self.model.default_state.position() != fed.len) return error.SequenceMismatch;
         const seq = try self.allocator.create(PlainSequence);
@@ -727,11 +738,17 @@ pub const Inkling2VTableAdapter = struct {
             self.dflash2 = null;
             return false;
         };
-        // Coupled Gumbel-Max sampled tree path is wired (`draftTreeSampled` +
-        // `verifyTreeSample`), gated behind `DMLX_INKLING_SAMPLED_TREE=1` until
-        // Inkling2 MoE multi-row verify is fused (currently M=8 MoE gather is
-        // ~85ms/round vs 16.4ms/tok plain decode on M4 Pro).
-        if (std.c.getenv("DMLX_INKLING_SAMPLED_TREE") != null) {
+        if (std.c.getenv("DMLX_INKLING2_NO_NATIVE_VERIFY") == null) {
+            self.initInk2Native() catch |err| {
+                std.log.warn("Inkling2: native single-CB Metal verify init failed ({}); using MLX path", .{err});
+            };
+        }
+        // Enable coupled Gumbel-Max sampled tree decode automatically when the
+        // native single-CB Metal verify engine is active (or when explicitly
+        // requested via DMLX_INKLING_SAMPLED_TREE).
+        if ((self.ink2_native != null and std.c.getenv("DMLX_INKLING_GREEDY_ONLY") == null) or
+            std.c.getenv("DMLX_INKLING_SAMPLED_TREE") != null)
+        {
             self.mtp_ops.greedy_only = false;
         }
         if (std.c.getenv("DMLX_NO_DF2_NATIVE") == null) {
@@ -740,6 +757,186 @@ pub const Inkling2VTableAdapter = struct {
             };
         }
         return true;
+    }
+
+    fn syncNativeVerify(self: *Inkling2VTableAdapter) void {
+        if (self.ink2_native) |eng| ink2_nv.inkling2_native_sync(eng);
+    }
+
+    fn ink2RawView(arr: Array) !ink2_nv.Ink2TensorView {
+        try arr.eval();
+        const ptr = c.c.mlx_array_data_uint8(arr.inner) orelse return error.MissingTensorData;
+        return .{ .ptr = ptr, .nbytes = c.c.mlx_array_nbytes(arr.inner) };
+    }
+
+    fn ink2TypedView(self: *Inkling2VTableAdapter, arr: Array, want: @TypeOf(arr.dtype())) !ink2_nv.Ink2TensorView {
+        if (arr.dtype() == want) return ink2RawView(arr);
+        const conv = try ops.astype(self.model.ctx, arr, want);
+        errdefer conv.deinit();
+        try conv.eval();
+        try self.ink2_native_keep.append(self.allocator, conv);
+        return ink2RawView(conv);
+    }
+
+    fn ink2Q4View(ql: inkling2.QuantLinear) !ink2_nv.Ink2Q4View {
+        if (ql.kind != .affine or ql.bits != 4 or ql.group_size != 64 or ql.scales == null or ql.biases == null) {
+            return error.UnsupportedQuantLinear;
+        }
+        const ws = ql.weight.shape();
+        return .{
+            .w = try ink2RawView(ql.weight),
+            .scales = try ink2RawView(ql.scales.?),
+            .biases = try ink2RawView(ql.biases.?),
+            .k = ws[1] * 8,
+            .n = ws[0],
+        };
+    }
+
+    fn ink2Nvfp4View(ql: inkling2.QuantLinear) !ink2_nv.Ink2Nvfp4ExpertsView {
+        if (ql.scales == null) return error.UnsupportedExpertQuant;
+        const ws = ql.weight.shape();
+        if (ql.kind == .nvfp4) {
+            if (ql.global_scale == null) return error.UnsupportedExpertQuant;
+            return .{
+                .w = try ink2RawView(ql.weight),
+                .scales = try ink2RawView(ql.scales.?),
+                .global_scale = try ink2RawView(ql.global_scale.?),
+                .num_experts = ws[0],
+                .k = ws[2] * 8,
+                .n = ws[1],
+                .is_mxfp8 = 0,
+            };
+        } else if (ql.kind == .mxfp8) {
+            return .{
+                .w = try ink2RawView(ql.weight),
+                .scales = try ink2RawView(ql.scales.?),
+                .global_scale = .{ .ptr = null, .nbytes = 0 },
+                .num_experts = ws[0],
+                .k = ws[2] * 4,
+                .n = ws[1],
+                .is_mxfp8 = 1,
+            };
+        }
+        return error.UnsupportedExpertQuant;
+    }
+
+    fn initInk2Native(self: *Inkling2VTableAdapter) !void {
+        const m = self.model;
+        const cfg = &m.cfg;
+        if (cfg.hidden_size != 2304 or cfg.intermediate_size != 1152 or
+            cfg.num_attention_heads != 24 or cfg.num_key_value_heads != 8 or cfg.head_dim != 128 or
+            cfg.d_rel != 16 or cfg.num_hidden_layers != 24 or cfg.layer_visits.len != 48 or
+            cfg.n_routed_experts != 128 or cfg.num_experts_per_tok != 8)
+        {
+            return error.UnsupportedShape;
+        }
+        var ldescs: [24]ink2_nv.Ink2LayerDesc = undefined;
+        for (m.weights.layers, 0..) |*l, i| {
+            const local = cfg.isLocalPhysicalLayer(@intCast(i));
+            const k_sconv_v = switch (l.attention.k_sconv) {
+                .static => |w| try self.ink2TypedView(w, .bfloat16),
+                .dynamic => |d| try self.ink2TypedView(d.static_weight, .float32),
+            };
+            const v_sconv_v = switch (l.attention.v_sconv) {
+                .static => |w| try self.ink2TypedView(w, .bfloat16),
+                .dynamic => |d| try self.ink2TypedView(d.static_weight, .float32),
+            };
+            const q_ln = if (local) l.input_layernorm.? else l.q_input_layernorm.?;
+            const k_ln = if (local) l.input_layernorm.? else l.k_input_layernorm.?;
+            const v_ln = if (local) l.input_layernorm.? else l.v_input_layernorm.?;
+            const has_msg = l.qkv_message_gates != null and l.mlp_message_gate != null;
+            ldescs[i] = .{
+                .is_local = if (local) 1 else 0,
+                .has_attn_query = if (l.attention_input_query != null) 1 else 0,
+                .has_msg_gates = if (has_msg) 1 else 0,
+                .attn_input_query_f32 = if (l.attention_input_query) |q| try self.ink2TypedView(q, .float32) else .{ .ptr = null, .nbytes = 0 },
+                .mlp_input_query_f32 = try self.ink2TypedView(l.mlp_input_query, .float32),
+                .q_ln_f32 = try self.ink2TypedView(q_ln, .float32),
+                .k_ln_f32 = try self.ink2TypedView(k_ln, .float32),
+                .v_ln_f32 = try self.ink2TypedView(v_ln, .float32),
+                .post_attn_ln_f32 = try self.ink2TypedView(l.post_attention_layernorm, .float32),
+                .in_proj = try ink2Q4View(l.attention.in_proj.linear),
+                .in_q = l.attention.in_proj.q,
+                .in_r = l.attention.in_proj.r,
+                .in_gate = l.attention.in_proj.gate,
+                .in_sink = l.attention.in_proj.sink,
+                .in_k = l.attention.in_proj.k,
+                .in_k_dyn = l.attention.in_proj.k_dyn,
+                .in_v = l.attention.in_proj.v,
+                .in_v_dyn = l.attention.in_proj.v_dyn,
+                .o_proj = try ink2Q4View(l.attention.o_proj),
+                .rel_logits_proj_bf16 = try self.ink2TypedView(l.attention.rel_logits_proj, .bfloat16),
+                .q_l2_clip_scale_bf16 = try self.ink2TypedView(l.attention.q_l2_clip_scale, .bfloat16),
+                .rel_l2_clip_scale_bf16 = try self.ink2TypedView(l.attention.rel_l2_clip_scale, .bfloat16),
+                .k_sconv_w = k_sconv_v,
+                .v_sconv_w = v_sconv_v,
+                .post_attn_conv_w_bf16 = try self.ink2TypedView(l.post_attention_convolution, .bfloat16),
+                .post_mlp_conv_w_bf16 = try self.ink2TypedView(l.post_mlp_convolution, .bfloat16),
+                .router_w_f32 = try self.ink2TypedView(l.router_weight, .float32),
+                .router_bias_f32 = try self.ink2TypedView(l.router_bias, .float32),
+                .gate_up_experts = try ink2Nvfp4View(l.experts.gate_up_proj),
+                .down_experts = try ink2Nvfp4View(l.experts.down_proj),
+                .qkv_msg_gates = if (has_msg) .{
+                    .down_proj = try self.ink2TypedView(l.qkv_message_gates.?.down_proj, .bfloat16),
+                    .gate_proj = try self.ink2TypedView(l.qkv_message_gates.?.gate_proj, .float32),
+                    .num_streams = 3,
+                    .rank = l.qkv_message_gates.?.down_proj.shape()[1],
+                } else .{ .down_proj = .{ .ptr = null, .nbytes = 0 }, .gate_proj = .{ .ptr = null, .nbytes = 0 }, .num_streams = 0, .rank = 0 },
+                .mlp_msg_gate = if (has_msg) .{
+                    .down_proj = try self.ink2TypedView(l.mlp_message_gate.?.down_proj, .bfloat16),
+                    .gate_proj = try self.ink2TypedView(l.mlp_message_gate.?.gate_proj, .float32),
+                    .num_streams = 1,
+                    .rank = l.mlp_message_gate.?.down_proj.shape()[1],
+                } else .{ .down_proj = .{ .ptr = null, .nbytes = 0 }, .gate_proj = .{ .ptr = null, .nbytes = 0 }, .num_streams = 0, .rank = 0 },
+            };
+        }
+        const tap_ids = try self.targetTapIds();
+        var tap_v: [4]i32 = .{ 5, 23, 41, 48 };
+        for (tap_ids, 0..) |tid, i| {
+            if (i < 4) tap_v[i] = @intCast(tid);
+        }
+        const desc: ink2_nv.Ink2ModelDesc = .{
+            .num_physical_layers = @intCast(cfg.num_hidden_layers),
+            .num_visits = @intCast(cfg.layer_visits.len),
+            .core_start = @intCast(cfg.core_start),
+            .core_end = @intCast(cfg.core_end),
+            .num_passes = @intCast(cfg.num_passes),
+            .layers_per_block = @intCast(cfg.n_layers_per_attn_res_block),
+            .hidden_size = @intCast(cfg.hidden_size),
+            .intermediate_size = @intCast(cfg.intermediate_size),
+            .vocab_size = @intCast(cfg.vocab_size),
+            .unpadded_vocab_size = @intCast(cfg.unpadded_vocab_size),
+            .num_heads = @intCast(cfg.num_attention_heads),
+            .num_kv_heads = @intCast(cfg.num_key_value_heads),
+            .head_dim = @intCast(cfg.head_dim),
+            .d_rel = @intCast(cfg.d_rel),
+            .rel_extent = @intCast(cfg.rel_extent),
+            .sliding_window = @intCast(cfg.sliding_window_size),
+            .sconv_k = @intCast(cfg.sconv_kernel_size),
+            .num_experts = @intCast(cfg.n_routed_experts),
+            .top_k = @intCast(cfg.num_experts_per_tok),
+            .rms_norm_eps = cfg.rms_norm_eps,
+            .qk_l2_clip_threshold = cfg.qk_l2_clip_threshold,
+            .rel_l2_clip_threshold = cfg.rel_l2_clip_threshold,
+            .log_scaling_n_floor = cfg.log_scaling_n_floor,
+            .log_scaling_alpha = cfg.log_scaling_alpha,
+            .route_scale = cfg.route_scale,
+            .mlp_gate_softcap = cfg.mlp_gate_softcap,
+            .mlp_up_softcap = cfg.mlp_up_softcap,
+            .final_logit_softcap = cfg.final_logit_softcapping,
+            .tap_visits = tap_v,
+            .num_taps = @intCast(@min(tap_ids.len, 4)),
+            .embed_bf16 = try self.ink2TypedView(m.weights.embed_table, .bfloat16),
+            .embed_norm_bf16 = try self.ink2TypedView(m.weights.embed_norm, .bfloat16),
+            .final_input_query_f32 = try self.ink2TypedView(m.weights.final_input_query, .float32),
+            .final_norm_bf16 = try self.ink2TypedView(m.weights.final_norm, .bfloat16),
+            .message_input_query_f32 = try self.ink2TypedView(m.weights.message_input_query.?, .float32),
+            .lm_head = try ink2Q4View(m.weights.lm_head),
+            .layers = &ldescs,
+        };
+        const eng = ink2_nv.inkling2_native_create(&desc) orelse return error.NativeInitFailed;
+        self.ink2_native = eng;
+        std.log.info("Inkling2: native single-CB Metal verify engine ready (24L/48V, H=2304, 128E NVFP4, fused lm_head+softcap)", .{});
     }
 
     fn initDf2Native(self: *Inkling2VTableAdapter) !void {
@@ -874,6 +1071,8 @@ pub const Inkling2VTableAdapter = struct {
         const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        self.syncNativeVerify();
+        self.req.native_state_synced = false;
         self.clearBlock();
         try self.resetDraftContext();
         var tap = try inkling2.HiddenTap.init(self.allocator, try self.targetTapIds());
@@ -888,6 +1087,8 @@ pub const Inkling2VTableAdapter = struct {
         const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        self.syncNativeVerify();
+        self.req.native_state_synced = false;
         self.clearBlock();
         try self.resetDraftContext();
         var tap = try inkling2.HiddenTap.init(self.allocator, try self.targetTapIds());
@@ -1052,6 +1253,57 @@ pub const Inkling2VTableAdapter = struct {
         };
     }
 
+    const NativeVerifyState = struct {
+        L: usize,
+        outputs: ink2_nv.Ink2VerifyOutputs,
+        visits: [48]ink2_nv.Ink2VisitStateView,
+    };
+
+    const AdapterVerifyHandle = union(enum) {
+        mlx: *inkling2.VerifyHandle,
+        native: NativeVerifyState,
+
+        fn deinit(self: *AdapterVerifyHandle, allocator: std.mem.Allocator) void {
+            switch (self.*) {
+                .mlx => |v| {
+                    v.deinit();
+                    allocator.destroy(v);
+                },
+                .native => {},
+            }
+        }
+    };
+
+    fn buildNativeVisitViews(self: *Inkling2VTableAdapter, out: *[48]ink2_nv.Ink2VisitStateView) bool {
+        if (self.model.active.caches.len != 48) return false;
+        for (self.model.active.caches, 0..) |*cache, v| {
+            const k = cache.keys orelse return false;
+            const val = cache.values orelse return false;
+            const kp = c.c.mlx_array_data_uint8(k.inner) orelse return false;
+            const vp = c.c.mlx_array_data_uint8(val.inner) orelse return false;
+            var c_ptrs: [4]?*anyopaque = .{ null, null, null, null };
+            var c_nbytes: [4]usize = .{ 0, 0, 0, 0 };
+            for (0..4) |s| {
+                const cs = cache.conv[s] orelse return false;
+                const cp = c.c.mlx_array_data_uint8(cs.inner) orelse return false;
+                c_ptrs[s] = @ptrCast(@constCast(cp));
+                c_nbytes[s] = c.c.mlx_array_nbytes(cs.inner);
+            }
+            out[v] = .{
+                .k_slab_ptr = @ptrCast(@constCast(kp)),
+                .v_slab_ptr = @ptrCast(@constCast(vp)),
+                .slab_nbytes = c.c.mlx_array_nbytes(k.inner),
+                .cache_start = @intCast(cache.start),
+                .cache_len = @intCast(cache.len),
+                .cache_offset = @intCast(cache.offset),
+                .cache_cap = k.shape()[2],
+                .conv_ptr = c_ptrs,
+                .conv_nbytes = c_nbytes,
+            };
+        }
+        return true;
+    }
+
     /// Tree verify over rows [anchor, tokens...]. Node parents index
     /// `tokens` (-1 = anchor); positions must equal `start_pos + depth`.
     fn mtpVerifyTree(ctx_ptr: *anyopaque, tokens: []const u32, parents: []const i32, positions: []const i32, anchor: u32) anyerror!generation.MtpVerifyHandle {
@@ -1084,11 +1336,112 @@ pub const Inkling2VTableAdapter = struct {
             if (position != @as(i64, @intCast(self.req.start_pos + depths[r]))) return error.TreePositionMismatch;
             if (r < self.req.tree_len) self.req.tree_positions[r] = @intCast(position);
         }
+
+        // Fast path: single-CB native Metal verify engine (L <= 8, unquantized BF16 KV)
+        if (self.ink2_native) |eng| {
+            if (total <= 8 and std.c.getenv("DMLX_INKLING2_NO_NATIVE_VERIFY") == null) {
+                // If any slab needs growth, finish any pending async native commit first.
+                var need_grow = false;
+                for (self.model.active.caches) |*cache| {
+                    if (cache.keys) |k| {
+                        if (cache.len + total + 1 > @as(usize, @intCast(k.shape()[2]))) {
+                            need_grow = true;
+                            break;
+                        }
+                    }
+                }
+                if (need_grow) ink2_nv.inkling2_native_sync(eng);
+                const ready = try self.model.ensureNativeVerifyReady(total, !self.req.native_state_synced);
+                if (ready) {
+                    self.req.native_state_synced = true;
+                    var visits: [48]ink2_nv.Ink2VisitStateView = undefined;
+                    if (self.buildNativeVisitViews(&visits)) {
+                        var vin: ink2_nv.Ink2VerifyInputs = .{
+                            .token_ids = ids.ptr,
+                            .parents = rows.ptr,
+                            .L = @intCast(total),
+                            .compute_argmax = 1,
+                            .visits = &visits,
+                        };
+                        var vout: ink2_nv.Ink2VerifyOutputs = undefined;
+                        if (ink2_nv.inkling2_native_verify_tree(eng, &vin, &vout) == 0) {
+                            if (std.c.getenv("DMLX_INK2_VERIFY_PARITY") != null) {
+                                var tap_ref = try inkling2.HiddenTap.init(self.allocator, try self.targetTapIds());
+                                defer tap_ref.deinit();
+                                const ref_h = try self.model.forwardVerifyTree(ids, rows, &tap_ref);
+                                defer {
+                                    self.model.rollbackVerify(ref_h);
+                                    ref_h.deinit();
+                                    self.allocator.destroy(ref_h);
+                                }
+                                try ref_h.logits.eval();
+                                const ref_f32 = try ref_h.logits.dataSlice(f32);
+                                const nv_f32: [*]const f32 = @ptrCast(@alignCast(vout.logits_f32.?));
+                                const vocab: usize = self.model.cfg.unpadded_vocab_size;
+                                var max_d: f32 = 0;
+                                var max_r: usize = 0;
+                                var max_c: usize = 0;
+                                var arg_mismatch: usize = 0;
+                                for (0..total) |r| {
+                                    var ref_best: f32 = -std.math.inf(f32);
+                                    var ref_id: usize = 0;
+                                    for (0..vocab) |col| {
+                                        const rv = ref_f32[r * vocab + col];
+                                        if (rv > ref_best) {
+                                            ref_best = rv;
+                                            ref_id = col;
+                                        }
+                                        const d = @abs(rv - nv_f32[r * vocab + col]);
+                                        if (d > max_d) {
+                                            max_d = d;
+                                            max_r = r;
+                                            max_c = col;
+                                        }
+                                    }
+                                    if (ref_id != @as(usize, @intCast(vout.argmax_ids[r]))) arg_mismatch += 1;
+                                }
+                                std.debug.print("[INK2_PARITY] L={d} max_abs_diff={d:.5} (at r={d},c={d}) argmax_mismatch={d}/{d} gpu_ms={d:.2}\n", .{
+                                    total, max_d, max_r, max_c, arg_mismatch, total, vout.gpu_ms,
+                                });
+                                if (try tap_ref.finish(self.model.ctx)) |tap_arr| {
+                                    defer tap_arr.deinit();
+                                    const tap_f = try ops.astype(self.model.ctx, tap_arr, .float32);
+                                    defer tap_f.deinit();
+                                    try tap_f.eval();
+                                    const tf = try tap_f.dataSlice(f32);
+                                    const nv_u16: [*]const u16 = @ptrCast(@alignCast(vout.tap_bf16.?));
+                                    const H_d: usize = self.model.cfg.hidden_size;
+                                    for (0..4) |slot| {
+                                        var smax: f32 = 0;
+                                        for (0..H_d) |c_i| {
+                                            const bits: u32 = @as(u32, nv_u16[slot * H_d + c_i]) << 16;
+                                            const nv_val: f32 = @bitCast(bits);
+                                            const d = @abs(tf[slot * H_d + c_i] - nv_val);
+                                            if (d > smax) smax = d;
+                                        }
+                                        std.debug.print("  [TAP slot={d}] r=0 max_diff={d:.5}\n", .{ slot, smax });
+                                    }
+                                }
+                            }
+                            const h = try self.allocator.create(AdapterVerifyHandle);
+                            h.* = .{ .native = .{ .L = total, .outputs = vout, .visits = visits } };
+                            return h;
+                        }
+                    }
+                }
+            }
+            // Falling back to MLX: ensure any prior async native commit finished
+            ink2_nv.inkling2_native_sync(eng);
+            self.req.native_state_synced = false;
+        }
+
         var tap = try inkling2.HiddenTap.init(self.allocator, try self.targetTapIds());
         errdefer tap.deinit();
         const handle = try self.model.forwardVerifyTree(ids, rows, &tap);
         if (try tap.finish(self.model.ctx)) |tap_rows| handle.tap_hidden = tap_rows;
-        return handle;
+        const wrapped = try self.allocator.create(AdapterVerifyHandle);
+        wrapped.* = .{ .mlx = handle };
+        return wrapped;
     }
 
     /// Commit the accepted row path (target, then drafter context) and free
@@ -1097,13 +1450,83 @@ pub const Inkling2VTableAdapter = struct {
         const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        const v: *inkling2.VerifyHandle = @ptrCast(@alignCast(handle));
+        const wrapped: *AdapterVerifyHandle = @ptrCast(@alignCast(handle));
         defer {
-            v.deinit();
-            self.allocator.destroy(v);
+            wrapped.deinit(self.allocator);
+            self.allocator.destroy(wrapped);
             self.clearBlock();
         }
-        self.commitPath(v, accepted_path) catch |err| std.log.err("Inkling tree commit failed: {}", .{err});
+        switch (wrapped.*) {
+            .native => |*nv| {
+                self.commitNativePath(nv, accepted_path) catch |err| std.log.err("Inkling native tree commit failed: {}", .{err});
+            },
+            .mlx => |v| {
+                self.commitPath(v, accepted_path) catch |err| std.log.err("Inkling tree commit failed: {}", .{err});
+            },
+        }
+    }
+
+    fn commitNativePath(self: *Inkling2VTableAdapter, nv: *NativeVerifyState, path: []const usize) !void {
+        const eng = self.ink2_native orelse return error.NativeVerifyUnavailable;
+        if (path.len == 0 or path.len > 8) return error.InvalidAcceptPath;
+        var path_i32: [8]i32 = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
+        for (path, 0..) |row, j| path_i32[j] = @intCast(row);
+
+        // 1. Observe target taps into native DFlash2 ring directly (zero MLX copy!)
+        var observed_native = false;
+        if (self.df2_native) |df2_eng| {
+            if (self.dspark == null and nv.outputs.tap_bf16 != null) {
+                const ring = &self.req.df2_ctx.?;
+                var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
+                if (ensureDf2RingReady(ring, &self.req.df2_ring_ready, &rings)) {
+                    const write_start: i32 = @intCast(@mod(ring.fed, ring.ring_slots));
+                    const rc = df2_nv.dflash2_native_observe_decode(
+                        df2_eng,
+                        nv.outputs.tap_bf16.?,
+                        @intCast(nv.L),
+                        &path_i32,
+                        @intCast(path.len),
+                        ring.fed,
+                        write_start,
+                        @intCast(ring.ring_slots),
+                        ring.capacity,
+                        &rings,
+                    );
+                    if (rc == 0) {
+                        for (0..path.len) |j| {
+                            const slot: usize = @intCast(@mod(ring.fed + @as(i64, @intCast(j)), ring.ring_slots));
+                            ring.pos[slot] = ring.fed + @as(i64, @intCast(j));
+                        }
+                        ring.fed += @intCast(path.len);
+                        observed_native = true;
+                    }
+                }
+            }
+        }
+        if (!observed_native and nv.outputs.tap_bf16 != null) {
+            // Fallback: copy accepted tap rows into MLX drafter context
+            const tap_w: usize = (try self.targetTapIds()).len * self.model.cfg.hidden_size;
+            const src_u16: [*]const u16 = @ptrCast(@alignCast(nv.outputs.tap_bf16.?));
+            const buf = try self.allocator.alloc(u16, path.len * tap_w);
+            defer self.allocator.free(buf);
+            for (path, 0..) |row, j| {
+                @memcpy(buf[j * tap_w .. (j + 1) * tap_w], src_u16[row * tap_w .. (row + 1) * tap_w]);
+            }
+            const bf = Array.fromHandle(c.c.mlx_array_new_data(buf.ptr, &[_]i32{ 1, @intCast(path.len), @intCast(tap_w) }, 3, c.c.MLX_BFLOAT16));
+            defer bf.deinit();
+            self.req.df2_ring_ready = false;
+            try self.observeDraft(bf);
+        }
+
+        // 2. Async single-CB commit of all 48 visits' conv states + KV slabs
+        if (ink2_nv.inkling2_native_commit_tree(eng, &path_i32, @intCast(path.len), &nv.visits) != 0) {
+            return error.NativeCommitFailed;
+        }
+        for (self.model.active.caches) |*cache| {
+            cache.len += path.len;
+            cache.offset += path.len;
+        }
+        self.req.start_pos += path.len;
     }
 
     fn commitPath(self: *Inkling2VTableAdapter, v: *inkling2.VerifyHandle, path: []const usize) !void {
@@ -1174,10 +1597,13 @@ pub const Inkling2VTableAdapter = struct {
         const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        const v: *inkling2.VerifyHandle = @ptrCast(@alignCast(handle));
-        self.model.rollbackVerify(v);
-        v.deinit();
-        self.allocator.destroy(v);
+        const wrapped: *AdapterVerifyHandle = @ptrCast(@alignCast(handle));
+        switch (wrapped.*) {
+            .native => {},
+            .mlx => |v| self.model.rollbackVerify(v),
+        }
+        wrapped.deinit(self.allocator);
+        self.allocator.destroy(wrapped);
         self.clearBlock();
     }
 
@@ -1204,38 +1630,60 @@ pub const Inkling2VTableAdapter = struct {
         const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        self.syncNativeVerify();
+        self.req.native_state_synced = false;
         var tap = try inkling2.HiddenTap.init(self.allocator, try self.targetTapIds());
         errdefer tap.deinit();
         const handle = try self.model.forwardVerify(ids, &tap);
         if (try tap.finish(self.model.ctx)) |rows| {
             handle.tap_hidden = rows;
         }
-        return handle;
+        const wrapped = try self.allocator.create(AdapterVerifyHandle);
+        wrapped.* = .{ .mlx = handle };
+        return wrapped;
     }
 
     fn mtpVerifyLogits(ctx_ptr: *anyopaque, handle: generation.MtpVerifyHandle, i: usize) anyerror!Array {
         const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        const v: *inkling2.VerifyHandle = @ptrCast(@alignCast(handle));
-        const vocab: i32 = v.logits.shape()[2];
-        const column = try ops.slice(self.model.ctx, v.logits, &.{ 0, @intCast(i), 0 }, &.{ 1, @intCast(i + 1), vocab }, &.{ 1, 1, 1 });
-        defer column.deinit();
-        const flat = try ops.reshape(self.model.ctx, column, &.{vocab});
-        defer flat.deinit();
-        return ops.astype(self.model.ctx, flat, .float32);
+        const wrapped: *AdapterVerifyHandle = @ptrCast(@alignCast(handle));
+        switch (wrapped.*) {
+            .native => |nv| {
+                const vocab: usize = self.model.cfg.unpadded_vocab_size;
+                const base: [*]const f32 = @ptrCast(@alignCast(nv.outputs.logits_f32.?));
+                return Array.fromData(self.allocator, f32, base[i * vocab .. (i + 1) * vocab], &.{@intCast(vocab)});
+            },
+            .mlx => |v| {
+                const vocab: i32 = v.logits.shape()[2];
+                const column = try ops.slice(self.model.ctx, v.logits, &.{ 0, @intCast(i), 0 }, &.{ 1, @intCast(i + 1), vocab }, &.{ 1, 1, 1 });
+                defer column.deinit();
+                const flat = try ops.reshape(self.model.ctx, column, &.{vocab});
+                defer flat.deinit();
+                return ops.astype(self.model.ctx, flat, .float32);
+            },
+        }
     }
 
     fn mtpVerifyArgmax(ctx_ptr: *anyopaque, handle: generation.MtpVerifyHandle) anyerror!Array {
         const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        const v: *inkling2.VerifyHandle = @ptrCast(@alignCast(handle));
-        const length: i32 = v.logits.shape()[1];
-        const vocab: i32 = v.logits.shape()[2];
-        const flat = try ops.reshape(self.model.ctx, v.logits, &.{ length, vocab });
-        defer flat.deinit();
-        return reduce_mod.argmaxAxis(self.model.ctx, flat, -1, false);
+        const wrapped: *AdapterVerifyHandle = @ptrCast(@alignCast(handle));
+        switch (wrapped.*) {
+            .native => |nv| {
+                var ids_u32: [8]u32 = undefined;
+                for (0..nv.L) |r| ids_u32[r] = @intCast(nv.outputs.argmax_ids[r]);
+                return Array.fromData(self.allocator, u32, ids_u32[0..nv.L], &.{@intCast(nv.L)});
+            },
+            .mlx => |v| {
+                const length: i32 = v.logits.shape()[1];
+                const vocab: i32 = v.logits.shape()[2];
+                const flat = try ops.reshape(self.model.ctx, v.logits, &.{ length, vocab });
+                defer flat.deinit();
+                return reduce_mod.argmaxAxis(self.model.ctx, flat, -1, false);
+            },
+        }
     }
 
     fn mtpVerifyTreeSample(
@@ -1249,27 +1697,68 @@ pub const Inkling2VTableAdapter = struct {
         const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        const v: *inkling2.VerifyHandle = @ptrCast(@alignCast(handle));
-        if (self.req.tree_len != @as(usize, @intCast(v.logits.shape()[1]))) return error.TreeShapeMismatch;
-        return accept_gpu.sampleTargetRowsKeyedGpu(
-            self.allocator,
-            self.model.ctx,
-            v.logits,
-            .{ .temperature = temperature, .top_p = top_p, .top_k = top_k },
-            seed,
-            self.req.tree_positions[0..self.req.tree_len],
-        );
+        const wrapped: *AdapterVerifyHandle = @ptrCast(@alignCast(handle));
+        switch (wrapped.*) {
+            .native => |nv| {
+                if (self.req.tree_len != nv.L) return error.TreeShapeMismatch;
+                if (self.ink2_native) |eng| {
+                    if (top_k > 0 and top_k <= 32) {
+                        var kpos: [8]u64 = undefined;
+                        for (0..nv.L) |r| kpos[r] = self.req.tree_positions[r];
+                        var out_ids: [8]i32 = undefined;
+                        if (ink2_nv.inkling2_native_sample_logits(eng, @intCast(nv.L), &kpos, seed, temperature, top_p, @intCast(top_k), &out_ids) == 0) {
+                            var ids_u32: [8]u32 = undefined;
+                            for (0..nv.L) |r| ids_u32[r] = @intCast(out_ids[r]);
+                            return Array.fromData(self.allocator, u32, ids_u32[0..nv.L], &.{@intCast(nv.L)});
+                        }
+                    }
+                }
+                // Fallback when top_k > 32 or top_k == 0
+                const vocab: usize = self.model.cfg.unpadded_vocab_size;
+                const base: [*]const f32 = @ptrCast(@alignCast(nv.outputs.logits_f32.?));
+                const logits_arr = try Array.fromData(self.allocator, f32, base[0 .. nv.L * vocab], &.{ 1, @intCast(nv.L), @intCast(vocab) });
+                defer logits_arr.deinit();
+                return accept_gpu.sampleTargetRowsKeyedGpu(
+                    self.allocator,
+                    self.model.ctx,
+                    logits_arr,
+                    .{ .temperature = temperature, .top_p = top_p, .top_k = top_k },
+                    seed,
+                    self.req.tree_positions[0..self.req.tree_len],
+                );
+            },
+            .mlx => |v| {
+                if (self.req.tree_len != @as(usize, @intCast(v.logits.shape()[1]))) return error.TreeShapeMismatch;
+                return accept_gpu.sampleTargetRowsKeyedGpu(
+                    self.allocator,
+                    self.model.ctx,
+                    v.logits,
+                    .{ .temperature = temperature, .top_p = top_p, .top_k = top_k },
+                    seed,
+                    self.req.tree_positions[0..self.req.tree_len],
+                );
+            },
+        }
     }
 
     fn mtpVerifyHidden(ctx_ptr: *anyopaque, handle: generation.MtpVerifyHandle, i: usize) anyerror!Array {
         const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        const v: *inkling2.VerifyHandle = @ptrCast(@alignCast(handle));
-        const hidden: i32 = v.hidden.shape()[2];
-        const row = try ops.slice(self.model.ctx, v.hidden, &.{ 0, @intCast(i), 0 }, &.{ 1, @intCast(i + 1), hidden }, &.{ 1, 1, 1 });
-        defer row.deinit();
-        return ops.reshape(self.model.ctx, row, &.{ 1, hidden });
+        const wrapped: *AdapterVerifyHandle = @ptrCast(@alignCast(handle));
+        switch (wrapped.*) {
+            .native => |nv| {
+                const h_dim: usize = self.model.cfg.hidden_size;
+                const base: [*]const u16 = @ptrCast(@alignCast(nv.outputs.hidden_bf16.?));
+                return Array.fromHandle(c.c.mlx_array_new_data(base + i * h_dim, &[_]i32{ 1, @intCast(h_dim) }, 2, c.c.MLX_BFLOAT16));
+            },
+            .mlx => |v| {
+                const hidden: i32 = v.hidden.shape()[2];
+                const row = try ops.slice(self.model.ctx, v.hidden, &.{ 0, @intCast(i), 0 }, &.{ 1, @intCast(i + 1), hidden }, &.{ 1, 1, 1 });
+                defer row.deinit();
+                return ops.reshape(self.model.ctx, row, &.{ 1, hidden });
+            },
+        }
     }
 
     fn mtpCommit(ctx_ptr: *anyopaque, handle: generation.MtpVerifyHandle, accepted: usize, tokens: []const u32) void {
@@ -1277,30 +1766,45 @@ pub const Inkling2VTableAdapter = struct {
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
         _ = tokens;
-        const v: *inkling2.VerifyHandle = @ptrCast(@alignCast(handle));
-        self.model.commitVerify(v, accepted) catch |err| {
-            std.log.err("Inkling verify commit failed: {}", .{err});
-            return;
-        };
-        if (v.tap_hidden) |tap_rows| {
-            const width: i32 = tap_rows.shape()[2];
-            const rows = ops.slice(self.model.ctx, tap_rows, &.{ 0, 0, 0 }, &.{ 1, @intCast(accepted), width }, &.{ 1, 1, 1 }) catch return;
-            defer rows.deinit();
-            self.observeDraft(rows) catch |err| {
-                std.log.err("Inkling drafter context commit failed: {}", .{err});
-                return;
-            };
+        const wrapped: *AdapterVerifyHandle = @ptrCast(@alignCast(handle));
+        switch (wrapped.*) {
+            .native => |*nv| {
+                var path: [8]usize = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
+                self.commitNativePath(nv, path[0..@min(accepted, 8)]) catch |err| {
+                    std.log.err("Inkling native verify commit failed: {}", .{err});
+                    return;
+                };
+                self.clearBlock();
+            },
+            .mlx => |v| {
+                self.model.commitVerify(v, accepted) catch |err| {
+                    std.log.err("Inkling verify commit failed: {}", .{err});
+                    return;
+                };
+                if (v.tap_hidden) |tap_rows| {
+                    const width: i32 = tap_rows.shape()[2];
+                    const rows = ops.slice(self.model.ctx, tap_rows, &.{ 0, 0, 0 }, &.{ 1, @intCast(accepted), width }, &.{ 1, 1, 1 }) catch return;
+                    defer rows.deinit();
+                    self.observeDraft(rows) catch |err| {
+                        std.log.err("Inkling drafter context commit failed: {}", .{err});
+                        return;
+                    };
+                }
+                self.req.start_pos += accepted;
+                self.clearBlock();
+            },
         }
-        self.req.start_pos += accepted;
-        self.clearBlock();
     }
 
     fn mtpRollback(ctx_ptr: *anyopaque, handle: generation.MtpVerifyHandle) void {
         const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        const v: *inkling2.VerifyHandle = @ptrCast(@alignCast(handle));
-        self.model.rollbackVerify(v);
+        const wrapped: *AdapterVerifyHandle = @ptrCast(@alignCast(handle));
+        switch (wrapped.*) {
+            .native => {},
+            .mlx => |v| self.model.rollbackVerify(v),
+        }
         self.clearBlock();
     }
 
@@ -1308,9 +1812,9 @@ pub const Inkling2VTableAdapter = struct {
         const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        const v: *inkling2.VerifyHandle = @ptrCast(@alignCast(handle));
-        v.deinit();
-        self.allocator.destroy(v);
+        const wrapped: *AdapterVerifyHandle = @ptrCast(@alignCast(handle));
+        wrapped.deinit(self.allocator);
+        self.allocator.destroy(wrapped);
         self.clearBlock();
     }
 
@@ -1318,6 +1822,12 @@ pub const Inkling2VTableAdapter = struct {
         const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         self.default_request.deinit();
         self.prefix.deinit();
+        if (self.ink2_native) |eng| {
+            ink2_nv.inkling2_native_destroy(eng);
+            self.ink2_native = null;
+        }
+        for (self.ink2_native_keep.items) |a| a.deinit();
+        self.ink2_native_keep.deinit(allocator);
         if (self.df2_native) |eng| {
             df2_nv.dflash2_native_destroy(eng);
             self.df2_native = null;

@@ -1268,6 +1268,7 @@ pub fn build(b: *std.Build) void {
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/routing_trace.c"), .flags = &.{"-std=c11"}, .language = .c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mla_attention.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/qwen38_verify.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
+    lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/inkling2_verify.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dflash2_native.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/ane_ffn.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/ane_split.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
@@ -1386,6 +1387,11 @@ pub fn build(b: *std.Build) void {
         });
         target_step.root_module.addCSourceFile(.{
             .file = b.path("src/metal_infer/qwen38_verify.m"),
+            .flags = &.{"-fobjc-arc"},
+            .language = .objective_c,
+        });
+        target_step.root_module.addCSourceFile(.{
+            .file = b.path("src/metal_infer/inkling2_verify.m"),
             .flags = &.{"-fobjc-arc"},
             .language = .objective_c,
         });

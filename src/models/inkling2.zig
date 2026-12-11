@@ -5153,6 +5153,69 @@ pub const Inkling2ServingModel = struct {
         _ = self;
         restoreSnapshots(handle.state, handle.snapshots);
     }
+
+    /// Ensure every visit's KV slab has room for `extra_rows + 1` rows and all
+    /// KV/conv buffers are unquantized BF16 materialized in memory. When
+    /// `force_eval` is set (e.g. immediately after MLX prefill), synchronously
+    /// evaluates all state buffers so native Metal sees finished MLX writes.
+    pub fn ensureNativeVerifyReady(self: *Inkling2ServingModel, extra_rows: usize, force_eval: bool) !bool {
+        const ctx = self.ctx;
+        var to_eval = std.ArrayList(Array).empty;
+        defer to_eval.deinit(self.allocator);
+        for (self.active.caches, 0..) |*cache, logical| {
+            if (cache.kv_quant[0] != null) return false;
+            const k = cache.keys orelse return false;
+            const v = cache.values orelse return false;
+            if (k.dtype() != .bfloat16 or v.dtype() != .bfloat16) return false;
+            const physical: u16 = @intCast(self.cfg.layer_visits[logical]);
+            const window: usize = if (self.cfg.isLocalPhysicalLayer(physical)) self.cfg.sliding_window_size else 0;
+            if (self.kvBits(window) != 0) return false;
+            const cap: usize = @intCast(k.shape()[2]);
+            if (cache.len + extra_rows + 1 > cap) {
+                const end = cache.start + cache.len;
+                const keep_from = @max(cache.start, windowStart(end, window));
+                const keep = end - keep_from;
+                const target = if (window > 0) keep + extra_rows + 1 + kv_slab_rows else @max(cap * 2, keep + extra_rows + 1);
+                const new_cap = std.mem.alignForward(usize, target, kv_slab_rows);
+                const new_k = if (keep == 0)
+                    try creation.zeros(ctx, &.{ k.shape()[0], k.shape()[1], @intCast(new_cap), k.shape()[3] }, .bfloat16)
+                else blk: {
+                    const kept = try bufferRows(ctx, k, keep_from - cache.start, end - cache.start);
+                    defer kept.deinit();
+                    break :blk try freshBuffer(ctx, kept, new_cap);
+                };
+                errdefer new_k.deinit();
+                const new_v = if (keep == 0)
+                    try creation.zeros(ctx, &.{ v.shape()[0], v.shape()[1], @intCast(new_cap), v.shape()[3] }, .bfloat16)
+                else blk: {
+                    const kept = try bufferRows(ctx, v, keep_from - cache.start, end - cache.start);
+                    defer kept.deinit();
+                    break :blk try freshBuffer(ctx, kept, new_cap);
+                };
+                k.deinit();
+                v.deinit();
+                cache.keys = new_k;
+                cache.values = new_v;
+                cache.start = keep_from;
+                cache.len = keep;
+                try to_eval.append(self.allocator, new_k);
+                try to_eval.append(self.allocator, new_v);
+            } else if (force_eval) {
+                try to_eval.append(self.allocator, k);
+                try to_eval.append(self.allocator, v);
+            }
+            for (&cache.conv) |*cs| {
+                const a = cs.* orelse return false;
+                if (a.dtype() != .bfloat16) return false;
+                if (force_eval) try to_eval.append(self.allocator, a);
+            }
+        }
+        if (to_eval.items.len > 0) {
+            try eval_mod.asyncEval(self.allocator, to_eval.items);
+            for (to_eval.items) |a| try a.eval();
+        }
+        return true;
+    }
 };
 
 test "Inkling verify convolution prefix state matches sequential windows" {
