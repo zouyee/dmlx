@@ -34,6 +34,8 @@ const loader = @import("qwen4_loader.zig");
 const hc_mod = @import("qwen4_hc.zig");
 const ple_mod = @import("qwen4_ple.zig");
 const qsa_mod = @import("qwen4_qsa.zig");
+const paged_store_mod = @import("../kvcache/paged_ssd_store.zig");
+const qsa_paged = @import("qwen4_qsa_paged.zig");
 const qwen38_mrope = @import("qwen38_mrope.zig");
 const qwen38_gdn = @import("qwen38_gdn.zig");
 const verify_qmm = @import("verify_qmm.zig");
@@ -1262,6 +1264,42 @@ fn useQ8Kv() bool {
     return qwen4_kv_bits_cached == 1;
 }
 
+var global_qwen4_hot_budget: ?paged_store_mod.SharedHotBudget = null;
+
+/// Returns paged/SSD tiered KV config when `DMLX_QWEN4_SSD_KV_DIR` is set or
+/// `DMLX_QWEN4_PAGED_KV=1`. Default HotPool watermark is 4096 MiB (4 GB) shared
+/// across all 10 QSA FullAttn layers and concurrent sessions; below this watermark zero SSD I/O occurs.
+fn pagedKvConfig() ?qsa_paged.PagedConfig {
+    const cold_dir: ?[]const u8 = if (std.c.getenv("DMLX_QWEN4_SSD_KV_DIR")) |v| blk: {
+        const s = std.mem.span(v);
+        break :blk if (s.len > 0) s else null;
+    } else null;
+    const force_paged = if (std.c.getenv("DMLX_QWEN4_PAGED_KV")) |v|
+        std.mem.eql(u8, std.mem.span(v), "1")
+    else
+        false;
+    if (cold_dir == null and !force_paged) return null;
+
+    var hot_mb: usize = 4096;
+    if (std.c.getenv("DMLX_QWEN4_KV_HOT_MB")) |v| {
+        const raw = std.mem.span(v);
+        if (std.fmt.parseInt(usize, raw, 10)) |parsed| {
+            hot_mb = parsed;
+        } else |err| {
+            std.log.warn("[qwen4] invalid DMLX_QWEN4_KV_HOT_MB='{s}' ({}), using default {d} MiB", .{ raw, err, hot_mb });
+        }
+    }
+    if (global_qwen4_hot_budget == null) {
+        global_qwen4_hot_budget = paged_store_mod.SharedHotBudget.init(hot_mb * 1024 * 1024);
+    }
+    return .{
+        .hot_budget_mb = hot_mb,
+        .num_full_layers = 10,
+        .cold_dir = cold_dir,
+        .shared_budget = &global_qwen4_hot_budget.?,
+    };
+}
+
 pub const FullAttnState = struct {
     k_cache: ?Array = null, // [1, Hkv, kv_cap, D] bf16 pre-allocated slab
     v_cache: ?Array = null, // [1, Hkv, kv_cap, D] bf16 pre-allocated slab
@@ -1272,6 +1310,9 @@ pub const FullAttnState = struct {
     v_q: ?Array = null, // [1, Hkv, kv_cap, D/4] uint32
     v_s: ?Array = null, // [1, Hkv, kv_cap, D/64] bf16
     v_b: ?Array = null, // [1, Hkv, kv_cap, D/64] bf16
+    // Optional Apple-MFlashKV paged + SSD tiered store (DMLX_QWEN4_SSD_KV_DIR / DMLX_QWEN4_PAGED_KV=1)
+    paged: ?*qsa_paged.Qwen4PagedKV = null,
+    paged_allocator: ?std.mem.Allocator = null,
     kv_cap: i32 = 0,
     qsa: qsa_mod.QsaIndexerState = .{},
     offset: i32 = 0,
@@ -1285,6 +1326,10 @@ pub const FullAttnState = struct {
         if (self.v_q) |*a| a.deinit();
         if (self.v_s) |*a| a.deinit();
         if (self.v_b) |*a| a.deinit();
+        if (self.paged) |p| {
+            p.deinit();
+            if (self.paged_allocator) |alloc| alloc.destroy(p);
+        }
         self.qsa.deinit();
         self.k_cache = null;
         self.v_cache = null;
@@ -1294,6 +1339,8 @@ pub const FullAttnState = struct {
         self.v_q = null;
         self.v_s = null;
         self.v_b = null;
+        self.paged = null;
+        self.paged_allocator = null;
         self.kv_cap = 0;
         self.offset = 0;
     }
@@ -1579,10 +1626,35 @@ pub const Qwen4FullAttn = struct {
         var idx_qk = try ops.slice(ctx, all_proj, &[_]i32{ 0, 0, q_w + kv_w * 2 }, &[_]i32{ 1, s, q_w + kv_w * 2 + idx_w }, &[_]i32{ 1, 1, 1 });
         defer idx_qk.deinit();
 
-        // Update pre-allocated KV slab in-place (zero concatenateAxis copies!)
+        // Update KV cache: paged+SSD tiered store when configured, else pre-allocated slab.
         const need = state.offset + s;
-        const q8_kv = useQ8Kv();
-        if (q8_kv) {
+        const paged_cfg = pagedKvConfig();
+        const q8_kv = (paged_cfg == null) and useQ8Kv();
+        if (paged_cfg) |pcfg| {
+            if (state.paged == null) {
+                const p = try allocator.create(qsa_paged.Qwen4PagedKV);
+                errdefer allocator.destroy(p);
+                p.* = try qsa_paged.Qwen4PagedKV.init(allocator, pcfg);
+                errdefer p.deinit();
+                // If state was restored from a legacy slab prefix snapshot, hydrate `paged` seamlessly.
+                if (state.offset > 0 and state.k_cache != null and state.v_cache != null) {
+                    var k_prev = try ops.slice(ctx, state.k_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.offset, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                    defer k_prev.deinit();
+                    var v_prev = try ops.slice(ctx, state.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.offset, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                    defer v_prev.deinit();
+                    try p.appendTokens(ctx, k_prev, v_prev, false);
+                    state.k_cache.?.deinit();
+                    state.v_cache.?.deinit();
+                    state.k_cache = null;
+                    state.v_cache = null;
+                    state.kv_cap = 0;
+                }
+                state.paged = p;
+                state.paged_allocator = allocator;
+            }
+            const defer_commit = (tree != null) or (vcache != null);
+            try state.paged.?.appendTokens(ctx, k_rope, v_t, defer_commit);
+        } else if (q8_kv) {
             const qcfg: quantize_mod.QuantConfig = .{ .bits = 8, .group_size = 64, .mode = .affine };
             var kq = try quantize_mod.quantize(ctx, k_rope, qcfg);
             defer {
@@ -1727,53 +1799,175 @@ pub const Qwen4FullAttn = struct {
         const q_rope = q_rope_opt.?;
 
         const kv_len = state.offset;
-        var k_view: Array = undefined;
-        var v_view: Array = undefined;
-        if (q8_kv) {
-            const q_d = @divExact(self.head_dim, 4);
-            const g_d = @divExact(self.head_dim, 64);
-            const s0 = [_]i32{ 0, 0, 0, 0 };
-            const st = [_]i32{ 1, 1, 1, 1 };
-            const eq = [_]i32{ 1, self.n_kv_heads, kv_len, q_d };
-            const eg = [_]i32{ 1, self.n_kv_heads, kv_len, g_d };
-            var kqv = try ops.slice(ctx, state.k_q.?, &s0, &eq, &st);
-            defer kqv.deinit();
-            var ksv = try ops.slice(ctx, state.k_s.?, &s0, &eg, &st);
-            defer ksv.deinit();
-            var kbv = try ops.slice(ctx, state.k_b.?, &s0, &eg, &st);
-            defer kbv.deinit();
-            var vqv = try ops.slice(ctx, state.v_q.?, &s0, &eq, &st);
-            defer vqv.deinit();
-            var vsv = try ops.slice(ctx, state.v_s.?, &s0, &eg, &st);
-            defer vsv.deinit();
-            var vbv = try ops.slice(ctx, state.v_b.?, &s0, &eg, &st);
-            defer vbv.deinit();
-            const qcfg: quantize_mod.QuantConfig = .{ .bits = 8, .group_size = 64, .mode = .affine };
-            var kd = try quantize_mod.dequantize(ctx, .{ .data = kqv, .scales = ksv, .biases = kbv, .config = qcfg, .original_shape = &.{} });
-            errdefer kd.deinit();
-            var vd = try quantize_mod.dequantize(ctx, .{ .data = vqv, .scales = vsv, .biases = vbv, .config = qcfg, .original_shape = &.{} });
-            errdefer vd.deinit();
-            k_view = if (kd.dtype() == dt) kd else blk_kd: {
-                defer kd.deinit();
-                break :blk_kd try ops.astype(ctx, kd, dt);
-            };
-            v_view = if (vd.dtype() == dt) vd else blk_vd: {
-                defer vd.deinit();
-                break :blk_vd try ops.astype(ctx, vd, dt);
-            };
-        } else {
-            k_view = try ops.slice(ctx, state.k_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, kv_len, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-            v_view = try ops.slice(ctx, state.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, kv_len, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-        }
-        defer k_view.deinit();
-        defer v_view.deinit();
-
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
-        var attn = if (tree) |tr| blk: {
-            if (kv_len > self.idx_budget and state.qsa.block_k != null) {
+        var attn: Array = if (state.paged) |paged| blk_paged: {
+            if (tree) |tr| {
+                if (kv_len > self.idx_budget and state.qsa.block_k != null) {
+                    var q_idx_raw = try ops.slice(ctx, idx_qk, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, s, q_idx_w }, &[_]i32{ 1, 1, 1 });
+                    defer q_idx_raw.deinit();
+                    if (try qsa_mod.sparseTreeAttentionPaged(
+                        allocator,
+                        ctx,
+                        q_rope,
+                        paged,
+                        q_idx_raw,
+                        self.indexer_q_norm,
+                        state.qsa.block_k.?,
+                        q_start_offset,
+                        tr.row_parent,
+                        scale,
+                        self.idx_compress_ratio,
+                        self.idx_block_topk,
+                        self.idx_n_heads,
+                        self.idx_head_dim,
+                        self.rotary_dims,
+                        self.rope_theta,
+                        self.rms_norm_eps,
+                    )) |sp| break :blk_paged sp;
+                }
+                var dense = try paged.materializeDenseKV(kv_len);
+                defer dense.deinit();
+                break :blk_paged try fast_mod.scaledDotProductAttention(
+                    ctx,
+                    q_rope,
+                    dense.k,
+                    dense.v,
+                    scale,
+                    "",
+                    tr.attn_mask,
+                    null,
+                );
+            } else if (kv_len <= self.idx_budget or state.qsa.block_k == null) {
+                var dense = try paged.materializeDenseKV(kv_len);
+                defer dense.deinit();
+                const mask_mode: []const u8 = if (s > 1) "causal" else "";
+                break :blk_paged try fast_mod.scaledDotProductAttention(
+                    ctx,
+                    q_rope,
+                    dense.k,
+                    dense.v,
+                    scale,
+                    mask_mode,
+                    null,
+                    null,
+                );
+            } else {
                 var q_idx_raw = try ops.slice(ctx, idx_qk, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, s, q_idx_w }, &[_]i32{ 1, 1, 1 });
                 defer q_idx_raw.deinit();
-                if (try qsa_mod.sparseTreeAttention(
+                break :blk_paged try qsa_mod.sparseAttentionPaged(
+                    allocator,
+                    ctx,
+                    q_rope,
+                    paged,
+                    q_idx_raw,
+                    self.indexer_q_norm,
+                    state.qsa.block_k.?,
+                    q_start_offset,
+                    kv_len,
+                    scale,
+                    self.idx_compress_ratio,
+                    self.idx_block_topk,
+                    self.idx_n_heads,
+                    self.idx_head_dim,
+                    self.rotary_dims,
+                    self.rope_theta,
+                    self.rms_norm_eps,
+                );
+            }
+        } else blk_slab: {
+            var k_view: Array = undefined;
+            var v_view: Array = undefined;
+            if (q8_kv) {
+                const q_d = @divExact(self.head_dim, 4);
+                const g_d = @divExact(self.head_dim, 64);
+                const s0 = [_]i32{ 0, 0, 0, 0 };
+                const st = [_]i32{ 1, 1, 1, 1 };
+                const eq = [_]i32{ 1, self.n_kv_heads, kv_len, q_d };
+                const eg = [_]i32{ 1, self.n_kv_heads, kv_len, g_d };
+                var kqv = try ops.slice(ctx, state.k_q.?, &s0, &eq, &st);
+                defer kqv.deinit();
+                var ksv = try ops.slice(ctx, state.k_s.?, &s0, &eg, &st);
+                defer ksv.deinit();
+                var kbv = try ops.slice(ctx, state.k_b.?, &s0, &eg, &st);
+                defer kbv.deinit();
+                var vqv = try ops.slice(ctx, state.v_q.?, &s0, &eq, &st);
+                defer vqv.deinit();
+                var vsv = try ops.slice(ctx, state.v_s.?, &s0, &eg, &st);
+                defer vsv.deinit();
+                var vbv = try ops.slice(ctx, state.v_b.?, &s0, &eg, &st);
+                defer vbv.deinit();
+                const qcfg: quantize_mod.QuantConfig = .{ .bits = 8, .group_size = 64, .mode = .affine };
+                var kd = try quantize_mod.dequantize(ctx, .{ .data = kqv, .scales = ksv, .biases = kbv, .config = qcfg, .original_shape = &.{} });
+                errdefer kd.deinit();
+                var vd = try quantize_mod.dequantize(ctx, .{ .data = vqv, .scales = vsv, .biases = vbv, .config = qcfg, .original_shape = &.{} });
+                errdefer vd.deinit();
+                k_view = if (kd.dtype() == dt) kd else blk_kd: {
+                    defer kd.deinit();
+                    break :blk_kd try ops.astype(ctx, kd, dt);
+                };
+                v_view = if (vd.dtype() == dt) vd else blk_vd: {
+                    defer vd.deinit();
+                    break :blk_vd try ops.astype(ctx, vd, dt);
+                };
+            } else {
+                k_view = try ops.slice(ctx, state.k_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, kv_len, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                v_view = try ops.slice(ctx, state.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, kv_len, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+            }
+            defer k_view.deinit();
+            defer v_view.deinit();
+
+            break :blk_slab if (tree) |tr| blk: {
+                if (kv_len > self.idx_budget and state.qsa.block_k != null) {
+                    var q_idx_raw = try ops.slice(ctx, idx_qk, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, s, q_idx_w }, &[_]i32{ 1, 1, 1 });
+                    defer q_idx_raw.deinit();
+                    if (try qsa_mod.sparseTreeAttention(
+                        allocator,
+                        ctx,
+                        q_rope,
+                        k_view,
+                        v_view,
+                        q_idx_raw,
+                        self.indexer_q_norm,
+                        state.qsa.block_k.?,
+                        q_start_offset,
+                        kv_len,
+                        tr.row_parent,
+                        scale,
+                        self.idx_compress_ratio,
+                        self.idx_block_topk,
+                        self.idx_n_heads,
+                        self.idx_head_dim,
+                        self.rotary_dims,
+                        self.rope_theta,
+                        self.rms_norm_eps,
+                    )) |sp| break :blk sp;
+                }
+                break :blk try fast_mod.scaledDotProductAttention(
+                    ctx,
+                    q_rope,
+                    k_view,
+                    v_view,
+                    scale,
+                    "",
+                    tr.attn_mask,
+                    null,
+                );
+            } else if (kv_len <= self.idx_budget) blk: {
+                const mask_mode: []const u8 = if (s > 1) "causal" else "";
+                break :blk try fast_mod.scaledDotProductAttention(
+                    ctx,
+                    q_rope,
+                    k_view,
+                    v_view,
+                    scale,
+                    mask_mode,
+                    null,
+                    null,
+                );
+            } else blk: {
+                var q_idx_raw = try ops.slice(ctx, idx_qk, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, s, q_idx_w }, &[_]i32{ 1, 1, 1 });
+                defer q_idx_raw.deinit();
+                break :blk try qsa_mod.sparseAttention(
                     allocator,
                     ctx,
                     q_rope,
@@ -1784,7 +1978,6 @@ pub const Qwen4FullAttn = struct {
                     state.qsa.block_k.?,
                     q_start_offset,
                     kv_len,
-                    tr.row_parent,
                     scale,
                     self.idx_compress_ratio,
                     self.idx_block_topk,
@@ -1793,53 +1986,8 @@ pub const Qwen4FullAttn = struct {
                     self.rotary_dims,
                     self.rope_theta,
                     self.rms_norm_eps,
-                )) |sp| break :blk sp;
-            }
-            break :blk try fast_mod.scaledDotProductAttention(
-                ctx,
-                q_rope,
-                k_view,
-                v_view,
-                scale,
-                "",
-                tr.attn_mask,
-                null,
-            );
-        } else if (kv_len <= self.idx_budget) blk: {
-            const mask_mode: []const u8 = if (s > 1) "causal" else "";
-            break :blk try fast_mod.scaledDotProductAttention(
-                ctx,
-                q_rope,
-                k_view,
-                v_view,
-                scale,
-                mask_mode,
-                null,
-                null,
-            );
-        } else blk: {
-            var q_idx_raw = try ops.slice(ctx, idx_qk, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, s, q_idx_w }, &[_]i32{ 1, 1, 1 });
-            defer q_idx_raw.deinit();
-            break :blk try qsa_mod.sparseAttention(
-                allocator,
-                ctx,
-                q_rope,
-                k_view,
-                v_view,
-                q_idx_raw,
-                self.indexer_q_norm,
-                state.qsa.block_k.?,
-                q_start_offset,
-                kv_len,
-                scale,
-                self.idx_compress_ratio,
-                self.idx_block_topk,
-                self.idx_n_heads,
-                self.idx_head_dim,
-                self.rotary_dims,
-                self.rope_theta,
-                self.rms_norm_eps,
-            );
+                );
+            };
         };
         defer attn.deinit();
 
@@ -3326,6 +3474,32 @@ pub const Qwen4ServingModel = struct {
         self.native_states_evaled = false;
     }
 
+    /// Flushes all paged FullAttn layers in `states` to cold SSD, releasing 100%
+    /// of this session's HotPool RAM for other active sessions.
+    pub fn evictSessionToCold(states: []LayerState) !void {
+        for (states) |*st| {
+            if (st.full.paged) |p| try p.store.evictAllToCold();
+        }
+    }
+
+    /// Aggregates paged/SSD KV cache hit/miss and I/O counters across all layers in `states`.
+    pub fn pagedKvStats(states: []const LayerState) paged_store_mod.Stats {
+        var total: paged_store_mod.Stats = .{};
+        for (states) |*st| {
+            if (st.full.paged) |p| {
+                total.hot_hits += p.store.stats.hot_hits;
+                total.cold_misses += p.store.stats.cold_misses;
+                total.disk_read_ops += p.store.stats.disk_read_ops;
+                total.disk_bytes_read += p.store.stats.disk_bytes_read;
+                total.disk_write_ops += p.store.stats.disk_write_ops;
+                total.disk_bytes_written += p.store.stats.disk_bytes_written;
+                total.clean_evictions += p.store.stats.clean_evictions;
+                total.flush_evictions += p.store.stats.flush_evictions;
+            }
+        }
+        return total;
+    }
+
     pub fn allocEmptyStates(self: *Qwen4ServingModel) ![]LayerState {
         const states = try self.allocator.alloc(LayerState, self.layers.len);
         for (self.layers, 0..) |*layer, li| {
@@ -4170,17 +4344,30 @@ pub const Qwen4ServingModel = struct {
         dst.gdn.conv_state = try cloneOptArray(ctx, src.gdn.conv_state);
         dst.gdn.ssm_state = try cloneOptArray(ctx, src.gdn.ssm_state);
         if (!skip_full_kv) {
-            dst.full.k_cache = try cloneOptArray(ctx, src.full.k_cache);
-            dst.full.v_cache = try cloneOptArray(ctx, src.full.v_cache);
-            dst.full.k_q = try cloneOptArray(ctx, src.full.k_q);
-            dst.full.k_s = try cloneOptArray(ctx, src.full.k_s);
-            dst.full.k_b = try cloneOptArray(ctx, src.full.k_b);
-            dst.full.v_q = try cloneOptArray(ctx, src.full.v_q);
-            dst.full.v_s = try cloneOptArray(ctx, src.full.v_s);
-            dst.full.v_b = try cloneOptArray(ctx, src.full.v_b);
+            if (src.full.paged) |paged| {
+                if (src.full.offset > 0) {
+                    const dense = try paged.materializeDenseKV(src.full.offset);
+                    dst.full.k_cache = dense.k;
+                    dst.full.v_cache = dense.v;
+                    dst.full.kv_cap = src.full.offset;
+                }
+            } else {
+                dst.full.k_cache = try cloneOptArray(ctx, src.full.k_cache);
+                dst.full.v_cache = try cloneOptArray(ctx, src.full.v_cache);
+                dst.full.k_q = try cloneOptArray(ctx, src.full.k_q);
+                dst.full.k_s = try cloneOptArray(ctx, src.full.k_s);
+                dst.full.k_b = try cloneOptArray(ctx, src.full.k_b);
+                dst.full.v_q = try cloneOptArray(ctx, src.full.v_q);
+                dst.full.v_s = try cloneOptArray(ctx, src.full.v_s);
+                dst.full.v_b = try cloneOptArray(ctx, src.full.v_b);
+                dst.full.kv_cap = src.full.kv_cap;
+            }
+        } else {
+            dst.full.kv_cap = src.full.kv_cap;
         }
-        dst.full.kv_cap = src.full.kv_cap;
         dst.full.qsa.raw_k = try cloneOptArray(ctx, src.full.qsa.raw_k);
+        dst.full.qsa.raw_k_base = src.full.qsa.raw_k_base;
+        dst.full.qsa.total_tokens = src.full.qsa.total_tokens;
         dst.full.qsa.block_k = try cloneOptArray(ctx, src.full.qsa.block_k);
         dst.full.qsa.pooled_blocks = src.full.qsa.pooled_blocks;
         dst.full.offset = src.full.offset;
@@ -4245,7 +4432,7 @@ pub const Qwen4ServingModel = struct {
         std.debug.assert(snap.layers.len == states.len);
         for (states, 0..) |*st, i| {
             const sp = &snap.layers[i];
-            if (sp.full.k_cache == null and sp.full.k_q == null and (st.full.k_cache != null or st.full.k_q != null)) {
+            if (sp.full.k_cache == null and sp.full.k_q == null and sp.full.paged == null and (st.full.k_cache != null or st.full.k_q != null or st.full.paged != null)) {
                 const next_gdn_conv = try cloneOptArray(self.ctx, sp.gdn.conv_state);
                 const next_gdn_ssm = try cloneOptArray(self.ctx, sp.gdn.ssm_state);
                 const next_raw_k = try cloneOptArray(self.ctx, sp.full.qsa.raw_k);
@@ -4254,12 +4441,18 @@ pub const Qwen4ServingModel = struct {
                 if (st.gdn.ssm_state) |*a| a.deinit();
                 if (st.full.qsa.raw_k) |*a| a.deinit();
                 if (st.full.qsa.block_k) |*a| a.deinit();
+                if (st.full.qsa.block_k_slab) |*a| a.deinit();
                 st.gdn.conv_state = next_gdn_conv;
                 st.gdn.ssm_state = next_gdn_ssm;
                 st.full.qsa.raw_k = next_raw_k;
+                st.full.qsa.raw_k_base = sp.full.qsa.raw_k_base;
+                st.full.qsa.total_tokens = sp.full.qsa.total_tokens;
                 st.full.qsa.block_k = next_block_k;
+                st.full.qsa.block_k_slab = null;
+                st.full.qsa.block_k_cap = 0;
                 st.full.qsa.pooled_blocks = sp.full.qsa.pooled_blocks;
                 st.full.offset = sp.full.offset;
+                if (st.full.paged) |p| try p.commitTo(sp.full.offset);
                 if (sp.ple) |p| {
                     const next_ple_conv = try cloneOptArray(self.ctx, p.conv_state);
                     if (st.ple) |*old_p| {
@@ -4571,6 +4764,8 @@ pub const Qwen4ServingModel = struct {
             if (res.weights.fetchRemove(try std.fmt.bufPrint(&key_buf, "l{d}.full.raw_k", .{i}))) |kv| {
                 self.allocator.free(kv.key);
                 st.full.qsa.raw_k = kv.value;
+                st.full.qsa.total_tokens = off;
+                st.full.qsa.raw_k_base = @max(@as(i32, 0), off - kv.value.shape()[1]);
             }
             if (res.weights.fetchRemove(try std.fmt.bufPrint(&key_buf, "l{d}.full.block_k", .{i}))) |kv| {
                 self.allocator.free(kv.key);
@@ -4810,25 +5005,10 @@ pub const Qwen4ServingModel = struct {
                     st.gdn.ssm_state = wide.s_out;
                 },
                 .full => |*fa| {
-                    // Instant O(1) rollback on pre-allocated KV slabs (just rewind offset!)
+                    // Instant O(1) rollback on pre-allocated KV slabs or paged tail buffer!
                     const new_len = pre.full.offset + acc_i;
-                    if (st.full.qsa.raw_k) |*rk| {
-                        const sh = rk.shape();
-                        const next_rk = try ops.slice(ctx, rk.*, &[_]i32{ 0, 0, 0 }, &[_]i32{ sh[0], new_len, sh[2] }, &[_]i32{ 1, 1, 1 });
-                        rk.deinit();
-                        rk.* = next_rk;
-                    }
-                    const new_blocks = @divTrunc(new_len, fa.idx_compress_ratio);
-                    if (new_blocks == 0) {
-                        if (st.full.qsa.block_k) |*bk| bk.deinit();
-                        st.full.qsa.block_k = null;
-                    } else if (st.full.qsa.block_k) |*bk| {
-                        const sh = bk.shape();
-                        const next_bk = try ops.slice(ctx, bk.*, &[_]i32{ 0, 0, 0 }, &[_]i32{ sh[0], new_blocks, sh[2] }, &[_]i32{ 1, 1, 1 });
-                        bk.deinit();
-                        bk.* = next_bk;
-                    }
-                    st.full.qsa.pooled_blocks = new_blocks;
+                    try st.full.qsa.rollback(ctx, new_len, fa.idx_compress_ratio);
+                    if (st.full.paged) |p| try p.commitTo(new_len);
                     st.full.offset = new_len;
                 },
             }
@@ -5192,6 +5372,20 @@ pub const Qwen4ServingModel = struct {
         }
         var gdn_views: [36]qwen4_nv.Qwen4GdnStateView = undefined;
         var full_views: [16]qwen4_nv.Qwen4FullStateView = undefined;
+        const QsaResolveCtx = struct {
+            paged_ptrs: [16]?*qsa_paged.Qwen4PagedKV = .{null} ** 16,
+            fn run(raw_ctx: ?*anyopaque, full_idx: i32, top_b: [*]const i32, s: i32, btopk: i32, out_slots: [*]u32) callconv(.c) c_int {
+                const rc: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+                const fi_u: usize = @intCast(full_idx);
+                const paged = rc.paged_ptrs[fi_u] orelse return -1;
+                paged.resolveNativeTopB(top_b, @intCast(s), @intCast(btopk), out_slots) catch return -1;
+                return 0;
+            }
+        };
+        var qsa_resolve_ctx: QsaResolveCtx = .{};
+        var b2s_bufs: [16]?[]u32 = .{null} ** 16;
+        defer for (b2s_bufs) |mb| if (mb) |b| self.allocator.free(b);
+        var any_paged = false;
         var gi: usize = 0;
         var fi: usize = 0;
         for (self.layers, 0..) |*layer, li| {
@@ -5230,37 +5424,62 @@ pub const Qwen4ServingModel = struct {
                 },
                 .full => |*fa| {
                     const need = st.full.offset + t_i32;
-                    if (st.full.k_cache == null or need > st.full.kv_cap) {
-                        var new_cap: i32 = if (st.full.kv_cap == 0) 1024 else st.full.kv_cap * 2;
-                        while (new_cap < need) new_cap *= 2;
-                        var nk = try Array.zeros(self.allocator, &[_]i32{ 1, fa.n_kv_heads, new_cap, fa.head_dim }, .bfloat16);
-                        errdefer nk.deinit();
-                        var nv = try Array.zeros(self.allocator, &[_]i32{ 1, fa.n_kv_heads, new_cap, fa.head_dim }, .bfloat16);
-                        errdefer nv.deinit();
-                        if (st.full.k_cache) |*old_k| {
-                            if (st.full.offset > 0) {
-                                var ok_v = try ops.slice(self.ctx, old_k.*, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                                defer ok_v.deinit();
-                                const uk = try shape_mod.sliceUpdate(self.ctx, nk, ok_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                                nk.deinit();
-                                nk = uk;
-                                var ov_v = try ops.slice(self.ctx, st.full.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                                defer ov_v.deinit();
-                                const uv = try shape_mod.sliceUpdate(self.ctx, nv, ov_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                                nv.deinit();
-                                nv = uv;
+                    const paged_cfg = pagedKvConfig();
+                    if (paged_cfg) |pcfg| {
+                        any_paged = true;
+                        if (st.full.paged == null) {
+                            const p = try self.allocator.create(qsa_paged.Qwen4PagedKV);
+                            errdefer self.allocator.destroy(p);
+                            p.* = try qsa_paged.Qwen4PagedKV.init(self.allocator, pcfg);
+                            errdefer p.deinit();
+                            if (st.full.offset > 0 and st.full.k_cache != null and st.full.v_cache != null) {
+                                var k_prev = try ops.slice(self.ctx, st.full.k_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                defer k_prev.deinit();
+                                var v_prev = try ops.slice(self.ctx, st.full.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                defer v_prev.deinit();
+                                try p.appendTokens(self.ctx, k_prev, v_prev, false);
+                                st.full.k_cache.?.deinit();
+                                st.full.v_cache.?.deinit();
+                                st.full.k_cache = null;
+                                st.full.v_cache = null;
+                                st.full.kv_cap = 0;
                             }
-                            old_k.deinit();
-                            st.full.v_cache.?.deinit();
+                            st.full.paged = p;
+                            st.full.paged_allocator = self.allocator;
                         }
-                        st.full.k_cache = nk;
-                        st.full.v_cache = nv;
-                        st.full.kv_cap = new_cap;
-                        self.native_states_evaled = false;
-                    }
-                    if (!self.native_states_evaled) {
-                        try st.full.k_cache.?.eval();
-                        try st.full.v_cache.?.eval();
+                    } else {
+                        if (st.full.k_cache == null or need > st.full.kv_cap) {
+                            var new_cap: i32 = if (st.full.kv_cap == 0) 1024 else st.full.kv_cap * 2;
+                            while (new_cap < need) new_cap *= 2;
+                            var nk = try Array.zeros(self.allocator, &[_]i32{ 1, fa.n_kv_heads, new_cap, fa.head_dim }, .bfloat16);
+                            errdefer nk.deinit();
+                            var nv = try Array.zeros(self.allocator, &[_]i32{ 1, fa.n_kv_heads, new_cap, fa.head_dim }, .bfloat16);
+                            errdefer nv.deinit();
+                            if (st.full.k_cache) |*old_k| {
+                                if (st.full.offset > 0) {
+                                    var ok_v = try ops.slice(self.ctx, old_k.*, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                    defer ok_v.deinit();
+                                    const uk = try shape_mod.sliceUpdate(self.ctx, nk, ok_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                    nk.deinit();
+                                    nk = uk;
+                                    var ov_v = try ops.slice(self.ctx, st.full.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                    defer ov_v.deinit();
+                                    const uv = try shape_mod.sliceUpdate(self.ctx, nv, ov_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                    nv.deinit();
+                                    nv = uv;
+                                }
+                                old_k.deinit();
+                                st.full.v_cache.?.deinit();
+                            }
+                            st.full.k_cache = nk;
+                            st.full.v_cache = nv;
+                            st.full.kv_cap = new_cap;
+                            self.native_states_evaled = false;
+                        }
+                        if (!self.native_states_evaled) {
+                            try st.full.k_cache.?.eval();
+                            try st.full.v_cache.?.eval();
+                        }
                     }
                     var qsa_n_comp: i32 = 0;
                     var qsa_btopk: i32 = 0;
@@ -5283,10 +5502,12 @@ pub const Qwen4ServingModel = struct {
                             }
                             self.native_qsa_pending_len[fi] = 0;
                             if (st.full.qsa.raw_k) |*rk| {
-                                const total_rk = rk.shape()[1];
+                                const total_rk = st.full.qsa.totalTokens();
                                 const rem = total_rk - self.native_qsa_n_blocks[fi] * 4;
                                 if (rem > 0 and rem < 4) {
-                                    var tail = try ops.slice(self.ctx, rk.*, &[_]i32{ 0, self.native_qsa_n_blocks[fi] * 4, 0 }, &[_]i32{ 1, total_rk, 128 }, &[_]i32{ 1, 1, 1 });
+                                    const rel_start = self.native_qsa_n_blocks[fi] * 4 - st.full.qsa.raw_k_base;
+                                    const rel_end = total_rk - st.full.qsa.raw_k_base;
+                                    var tail = try ops.slice(self.ctx, rk.*, &[_]i32{ 0, rel_start, 0 }, &[_]i32{ 1, rel_end, 128 }, &[_]i32{ 1, 1, 1 });
                                     defer tail.deinit();
                                     const c_tail = try shape_mod.contiguous(self.ctx, tail);
                                     defer c_tail.deinit();
@@ -5307,15 +5528,41 @@ pub const Qwen4ServingModel = struct {
                             qsa_btopk = fa.idx_block_topk;
                         }
                     }
-                    full_views[fi] = .{
-                        .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.k_cache.?.inner) orelse return null),
-                        .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.v_cache.?.inner) orelse return null),
-                        .slab_nbytes = c.c.mlx_array_nbytes(st.full.k_cache.?.inner),
-                        .old_kv_len = st.full.offset,
-                        .kv_cap = st.full.kv_cap,
-                        .qsa_n_complete = qsa_n_comp,
-                        .qsa_block_topk = qsa_btopk,
-                    };
+                    if (st.full.paged) |paged| {
+                        qsa_resolve_ctx.paged_ptrs[fi] = paged;
+                        const nb: usize = paged.store.blockCount();
+                        var all_hot = true;
+                        var b2s_ptr: ?[*]const u32 = null;
+                        if (nb > 0) {
+                            const b2s = try self.allocator.alloc(u32, nb);
+                            b2s_bufs[fi] = b2s;
+                            all_hot = paged.fillBlockToSlot(b2s);
+                            if (all_hot) b2s_ptr = b2s.ptr;
+                        }
+                        const arena_bytes = paged.store.arenaBytes();
+                        full_views[fi] = .{
+                            .old_kv_len = st.full.offset,
+                            .qsa_n_complete = qsa_n_comp,
+                            .qsa_block_topk = qsa_btopk,
+                            .paged_arena_ptr = @ptrCast(arena_bytes.ptr),
+                            .paged_arena_nbytes = arena_bytes.len,
+                            .paged_tail_k_ptr = @ptrCast(paged.tail_k.ptr),
+                            .paged_tail_v_ptr = @ptrCast(paged.tail_v.ptr),
+                            .paged_tail_nbytes = paged.tail_k.len * @sizeOf(u16),
+                            .paged_block_to_slot = b2s_ptr,
+                            .paged_has_cold = if (all_hot) 0 else 1,
+                        };
+                    } else {
+                        full_views[fi] = .{
+                            .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.k_cache.?.inner) orelse return null),
+                            .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.v_cache.?.inner) orelse return null),
+                            .slab_nbytes = c.c.mlx_array_nbytes(st.full.k_cache.?.inner),
+                            .old_kv_len = st.full.offset,
+                            .kv_cap = st.full.kv_cap,
+                            .qsa_n_complete = qsa_n_comp,
+                            .qsa_block_topk = qsa_btopk,
+                        };
+                    }
                     fi += 1;
                 },
             }
@@ -5347,9 +5594,21 @@ pub const Qwen4ServingModel = struct {
             .gdn_states = &gdn_views,
             .full_states = &full_views,
             .skip_argmax = @intFromBool(self.native_verify_skip_argmax),
+            .qsa_resolve_cb = if (any_paged) &QsaResolveCtx.run else null,
+            .qsa_resolve_ctx = if (any_paged) @ptrCast(&qsa_resolve_ctx) else null,
         };
         var vout: qwen4_nv.Qwen4VerifyOutputs = std.mem.zeroes(qwen4_nv.Qwen4VerifyOutputs);
         if (qwen4_nv.qwen4_native_verify_tree(eng, &vinp, &vout) != 0) return null;
+
+        // Account for the `t_len` draft tokens written directly into `paged.tail_k`/`tail_v` by Metal.
+        if (any_paged) {
+            for (0..fi) |p_i| {
+                if (qsa_resolve_ctx.paged_ptrs[p_i]) |paged| {
+                    paged.tail_len += t_len;
+                    paged.total_tokens += t_i32;
+                }
+            }
+        }
 
         return .{
             .logits = null,
@@ -5622,13 +5881,34 @@ pub const Qwen4ServingModel = struct {
                         gi += 1;
                     },
                     .full => |*fa| {
-                        full_views[fi] = .{
-                            .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.k_cache.?.inner)),
-                            .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.v_cache.?.inner)),
-                            .slab_nbytes = c.c.mlx_array_nbytes(st.full.k_cache.?.inner),
-                            .old_kv_len = st.full.offset,
-                            .kv_cap = st.full.kv_cap,
-                        };
+                        if (st.full.paged) |paged| {
+                            const arena_bytes = paged.store.arenaBytes();
+                            full_views[fi] = .{
+                                .old_kv_len = st.full.offset,
+                                .paged_arena_ptr = @ptrCast(arena_bytes.ptr),
+                                .paged_arena_nbytes = arena_bytes.len,
+                            };
+                            var is_seq_path = true;
+                            for (accepted_path, 0..) |row, j| {
+                                if (row != j) {
+                                    is_seq_path = false;
+                                    break;
+                                }
+                            }
+                            if (is_seq_path) {
+                                try paged.commitTo(st.full.offset + acc_i);
+                            } else {
+                                try paged.commitTreePath(st.full.offset, accepted_path);
+                            }
+                        } else {
+                            full_views[fi] = .{
+                                .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.k_cache.?.inner)),
+                                .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.v_cache.?.inner)),
+                                .slab_nbytes = c.c.mlx_array_nbytes(st.full.k_cache.?.inner),
+                                .old_kv_len = st.full.offset,
+                                .kv_cap = st.full.kv_cap,
+                            };
+                        }
                         // Zero-MLX incremental CPU QSA block_k update (only for >idx_budget contexts).
                         if (st.full.offset + acc_i > fa.idx_budget and self.native_qsa_n_blocks[fi] > 0) {
                             if (v.native_full_raw_k[fi]) |rk_ptr| {
@@ -5847,7 +6127,13 @@ pub const Qwen4ServingModel = struct {
                 .full => |*fa| {
                     const pre_off = pre.full.offset;
                     const new_len = pre_off + acc_i;
-                    if (!is_seq) {
+                    if (st.full.paged) |paged| {
+                        if (is_seq) {
+                            try paged.commitTo(new_len);
+                        } else {
+                            try paged.commitTreePath(pre_off, accepted_path);
+                        }
+                    } else if (!is_seq) {
                         if (useQ8Kv()) {
                             const q_d = @divExact(fa.head_dim, 4);
                             const g_d = @divExact(fa.head_dim, 64);
@@ -6067,6 +6353,7 @@ pub const Qwen4ServingModel = struct {
         gdn_views: *[36]qwen4_nv.Qwen4GdnStateView,
         full_views: *[16]qwen4_nv.Qwen4FullStateView,
     ) !bool {
+        if (pagedKvConfig() != null) return false;
         const ple_st = &states[1].ple.?;
         if (ple_st.conv_state == null) {
             ple_st.conv_state = try Array.zeros(self.allocator, &[_]i32{ 1, 9, @intCast(self.cfg.hyperWidth()) }, .bfloat16);

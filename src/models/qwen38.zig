@@ -40,6 +40,8 @@ const qwen38_dflash2 = @import("qwen38_dflash2.zig");
 const qwen38_mrope = @import("qwen38_mrope.zig");
 const verify_qmm = @import("verify_qmm.zig");
 const qwen38_native = @import("../metal_infer/qwen38_verify.zig");
+const qwen38_paged_kv = @import("qwen38_paged_kv.zig");
+const paged_store_mod = @import("../kvcache/paged_ssd_store.zig");
 const ane_ffn_mod = @import("../metal_infer/ane_ffn.zig");
 const ane_split_mod = @import("../metal_infer/ane_split.zig");
 const closure_mod = @import("mlx").closure;
@@ -1541,6 +1543,12 @@ pub const Qwen38ServingModel = struct {
     ane_gdn_qkv: ?*ane_ffn_mod.AneProjEngine = null,
     ane_out: ?*ane_ffn_mod.AneProjEngine = null,
     ane_split: ?*ane_split_mod.AneSplit = null,
+    /// Optional MFlashKV-style paged/SSD KV-cache tiering for the 16 FullAttn layers.
+    paged_kv_enabled: bool = false,
+    paged_cold_dir: ?[]u8 = null,
+    paged_hot_slots_per_layer: usize = 0,
+    paged_topk_blocks: usize = qwen38_paged_kv.DEFAULT_TOPK_BLOCKS,
+    paged_shared_budget: ?*paged_store_mod.SharedHotBudget = null,
 
     /// Propagate the MRoPE delta to every full-attention layer (their rope
     /// offset is cache.len() + rope_extra). GDN layers carry no rope.
@@ -1677,7 +1685,92 @@ pub const Qwen38ServingModel = struct {
         if (self.layers.len == 64 and std.c.getenv("DMLX_NO_QWEN38_NATIVE") == null) {
             self.initNativeVerifyEngine();
         }
+        try self.initPagedKvConfig();
+        try self.attachPagedCachesFor(self.caches);
         return self;
+    }
+
+    fn initPagedKvConfig(self: *Qwen38ServingModel) !void {
+        const paged_env = std.c.getenv("DMLX_QWEN38_PAGED_KV");
+        const dir_env = std.c.getenv("DMLX_QWEN38_SSD_KV_DIR");
+        const enabled = (paged_env != null and !std.mem.eql(u8, std.mem.span(paged_env.?), "0")) or
+            (dir_env != null and std.mem.span(dir_env.?).len > 0);
+        if (!enabled) return;
+
+        // Only attach when model matches Qwen3.8 FullAttn geometry (HKV=4, D=256).
+        if (self.cfg.num_key_value_heads != qwen38_paged_kv.NUM_KV_HEADS or
+            self.cfg.head_dim != qwen38_paged_kv.HEAD_DIM) return;
+
+        var n_attn: usize = 0;
+        for (self.caches) |lc| {
+            if (lc == .attn) n_attn += 1;
+        }
+        if (n_attn == 0) return;
+
+        var hot_mb: usize = 4096; // Default 4 GB RAM watermark (0 SSD I/O below 64K ctx).
+        if (std.c.getenv("DMLX_QWEN38_KV_HOT_MB")) |mb_c| {
+            if (std.fmt.parseInt(usize, std.mem.span(mb_c), 10)) |parsed| {
+                if (parsed > 0) hot_mb = parsed;
+            } else |_| {}
+        }
+        const total_budget_bytes = hot_mb * 1024 * 1024;
+        const per_layer_bytes = total_budget_bytes / n_attn;
+        const slots_per_layer = @max(
+            per_layer_bytes / qwen38_paged_kv.BLOCK_BYTES,
+            qwen38_paged_kv.MIN_HOT_SLOTS_PER_LAYER,
+        );
+
+        var topk = qwen38_paged_kv.DEFAULT_TOPK_BLOCKS;
+        if (std.c.getenv("DMLX_QWEN38_QUEST_TOPK")) |tk_c| {
+            if (std.fmt.parseInt(usize, std.mem.span(tk_c), 10)) |parsed| {
+                if (parsed > 0) topk = parsed;
+            } else |_| {}
+        }
+
+        const dir_slice = if (dir_env) |d| std.mem.span(d) else "/tmp/dmlx_qwen38_kv";
+        self.paged_cold_dir = try self.allocator.dupe(u8, dir_slice);
+        errdefer {
+            if (self.paged_cold_dir) |d| self.allocator.free(d);
+            self.paged_cold_dir = null;
+        }
+        const budget = try self.allocator.create(paged_store_mod.SharedHotBudget);
+        budget.* = paged_store_mod.SharedHotBudget.init(total_budget_bytes);
+        self.paged_shared_budget = budget;
+        self.paged_hot_slots_per_layer = slots_per_layer;
+        self.paged_topk_blocks = topk;
+        self.paged_kv_enabled = true;
+
+        std.log.info(
+            "[qwen38] MFlashKV paged KV enabled: hot_budget={d} MiB ({d} slots/layer, block=32KiB/8tok), quest_topk={d} blocks, cold_dir={s}",
+            .{ hot_mb, slots_per_layer, topk, dir_slice },
+        );
+    }
+
+    fn attachPagedCachesFor(self: *Qwen38ServingModel, caches: []Qwen38LayerCache) !void {
+        if (!self.paged_kv_enabled) return;
+        for (caches, 0..) |*lc, layer| {
+            switch (lc.*) {
+                .attn => |*ac| {
+                    if (ac.paged == null) {
+                        const p = try self.allocator.create(qwen38_paged_kv.Qwen38PagedKV);
+                        errdefer self.allocator.destroy(p);
+                        p.* = try qwen38_paged_kv.Qwen38PagedKV.init(
+                            self.allocator,
+                            layer,
+                            self.paged_cold_dir,
+                            self.paged_hot_slots_per_layer,
+                            self.paged_shared_budget,
+                            self.paged_topk_blocks,
+                        );
+                        ac.paged = p;
+                    }
+                    if (ac.keys != null and ac.values != null and ac.len_ > 0) {
+                        try ac.hydratePagedFromSlab(self.ctx);
+                    }
+                },
+                .gdn => {},
+            }
+        }
     }
 
     fn initNativeVerifyEngine(self: *Qwen38ServingModel) void {
@@ -2782,6 +2875,14 @@ pub const Qwen38ServingModel = struct {
         self.deinitPrefixSnapshots();
         for (self.caches) |*lc| lc.deinit();
         self.allocator.free(self.caches);
+        if (self.paged_cold_dir) |d| {
+            self.allocator.free(d);
+            self.paged_cold_dir = null;
+        }
+        if (self.paged_shared_budget) |b| {
+            self.allocator.destroy(b);
+            self.paged_shared_budget = null;
+        }
         // Shallow: frees only module-owned derived arrays (GDN conv1d_t /
         // q_norm_w / k_norm_w / qk_idx) and the f32 layernorms; borrowed weight Arrays
         // stay with the resident map (freed by the caller after deinit).
@@ -2805,6 +2906,7 @@ pub const Qwen38ServingModel = struct {
         for (self.caches) |*lc| lc.deinit();
         self.allocator.free(self.caches);
         self.caches = new_caches;
+        try self.attachPagedCachesFor(self.caches);
         self.native_caches_synced = false;
         // Fresh request: the rope delta from any previous vision prefill
         // dies with the caches.
@@ -3514,6 +3616,7 @@ pub const Qwen38ServingModel = struct {
         for (self.caches) |*lc| lc.deinit();
         self.allocator.free(self.caches);
         self.caches = fresh;
+        try self.attachPagedCachesFor(self.caches);
         self.native_caches_synced = false;
         self.setRopeDelta(snap.rope_delta);
     }
@@ -4212,6 +4315,120 @@ pub const Qwen38ServingModel = struct {
         if (self.native_verify) |nv| qwen38_native.qwen38_native_sync(nv.eng);
     }
 
+    fn questResolveCallback(
+        user_ctx: ?*anyopaque,
+        layer_idx: i32,
+        q8_bf16: ?*const anyopaque,
+        out_slot_table: *?[*]i32,
+        out_num_active: *i32,
+    ) callconv(.c) c_int {
+        const self: *Qwen38ServingModel = @ptrCast(@alignCast(user_ctx orelse return -1));
+        const li: usize = @intCast(layer_idx);
+        if (li >= self.caches.len) return -2;
+        const p = self.caches[li].attn.paged orelse return -3;
+        const q8_ptr: [*]const u16 = @ptrCast(@alignCast(q8_bf16 orelse return -4));
+        const slots = p.resolveQuestTopKFromQ8(q8_ptr, self.cfg.num_attention_heads) catch return -5;
+        out_slot_table.* = if (slots.len > 0) slots.ptr else null;
+        out_num_active.* = @intCast(slots.len);
+        return 0;
+    }
+
+    /// Runs a single decode token (`L=1`) through the native single-MTLCommandBuffer
+    /// Metal engine (`qwen38_verify.m`) with zero-copy 16 KiB-aligned paged KV.
+    fn forwardNativeSingleToken(self: *Qwen38ServingModel, token_id: u32) !?Array {
+        const nv = &(self.native_verify orelse return null);
+        try ensureNativeCachesReady(self, 1);
+        var gdn_states: [48]qwen38_native.Qwen38GdnStateView = undefined;
+        var attn_states: [16]qwen38_native.Qwen38AttnStateView = undefined;
+        var g_i: usize = 0;
+        var a_i: usize = 0;
+        var cur_pos: i32 = 0;
+        var any_cold = false;
+        for (self.layers, 0..) |*lp, layer| {
+            switch (lp.module) {
+                .gdn => {
+                    const gc = &self.caches[layer].gdn;
+                    const cv = try qwen38_native.tensorViewMut(gc.conv_state);
+                    const sv = try qwen38_native.tensorViewMut(gc.ssm_state);
+                    gdn_states[g_i] = .{
+                        .conv_state_ptr = cv.ptr,
+                        .conv_nbytes = cv.nbytes,
+                        .ssm_state_ptr = sv.ptr,
+                        .ssm_nbytes = sv.nbytes,
+                    };
+                    g_i += 1;
+                },
+                .attn => {
+                    const ac = &self.caches[layer].attn;
+                    const p = ac.paged orelse return null;
+                    if (a_i == 0) cur_pos = @intCast(p.total_len);
+                    const has_cold = p.hasCold();
+                    if (has_cold) any_cold = true;
+                    const arena = p.store.arenaBytes();
+                    var slot_ptr: ?[*]i32 = null;
+                    var num_active: i32 = 0;
+                    if (!has_cold) {
+                        const slots = try p.prepareAllHotSlots();
+                        slot_ptr = if (slots.len > 0) slots.ptr else null;
+                        num_active = @intCast(slots.len);
+                    }
+                    attn_states[a_i] = .{
+                        .old_kv_len = @intCast(p.total_len),
+                        .paged_arena_ptr = @ptrCast(arena.ptr),
+                        .paged_arena_nbytes = arena.len,
+                        .paged_tail_k_ptr = @ptrCast(p.tail_k.ptr),
+                        .paged_tail_v_ptr = @ptrCast(p.tail_v.ptr),
+                        .paged_tail_nbytes = qwen38_paged_kv.TAIL_BYTES,
+                        .paged_slot_table = slot_ptr,
+                        .paged_num_active_blocks = num_active,
+                        .paged_tail_len = @intCast(p.tail_len),
+                        .paged_has_cold = if (has_cold) 1 else 0,
+                        .paged_layer_idx = @intCast(layer),
+                    };
+                    a_i += 1;
+                },
+            }
+        }
+        const ids_arr = [_]u32{token_id};
+        const parents_arr = [_]i32{-1};
+        const pos_arr = [_]i32{cur_pos};
+        const nin = qwen38_native.Qwen38VerifyInputs{
+            .token_ids = &ids_arr,
+            .parents = &parents_arr,
+            .positions = &pos_arr,
+            .L = 1,
+            .compute_argmax = 0,
+            .gdn_states = &gdn_states,
+            .attn_states = &attn_states,
+            .quest_resolve_cb = if (any_cold) &questResolveCallback else null,
+            .quest_resolve_ctx = if (any_cold) @ptrCast(self) else null,
+        };
+        var nout: qwen38_native.Qwen38VerifyOutputs = undefined;
+        @memset(std.mem.asBytes(&nout), 0);
+        if (qwen38_native.qwen38_native_verify_tree(nv.eng, &nin, &nout) != 0) return null;
+
+        // Commit GDN states on GPU and paged KV tail on host (already synced by verify_tree).
+        const path_arr = [_]i32{0};
+        _ = qwen38_native.qwen38_native_commit_tree(nv.eng, &path_arr, 1, &gdn_states, &attn_states);
+        const path_usize = [_]usize{0};
+        for (self.layers, 0..) |*lp, layer| {
+            if (lp.module == .attn) {
+                const ac = &self.caches[layer].attn;
+                try ac.paged.?.commitAcceptedTail(&path_usize);
+                ac.len_ = @intCast(ac.paged.?.total_len);
+            }
+        }
+        self.native_caches_synced = true;
+
+        const v_i32: i32 = @intCast(self.cfg.vocab_size);
+        return Array.fromHandle(c.c.mlx_array_new_data(
+            nout.logits_bf16.?,
+            &[_]i32{ 1, 1, v_i32 },
+            3,
+            c.c.MLX_BFLOAT16,
+        ));
+    }
+
     pub fn forwardTokensCoreCont(
         self: *Qwen38ServingModel,
         ids: []const u32,
@@ -4225,6 +4442,17 @@ pub const Qwen38ServingModel = struct {
         const cfg = self.cfg;
         const ctx = self.ctx;
         const hidden: i32 = @intCast(cfg.hidden_size);
+
+        // Fast single-token native Metal decode when paged KV is enabled:
+        // runs all 64 layers (48 GDN + 16 Paged FullAttn + lm_head) in ONE MTLCommandBuffer!
+        if (self.paged_kv_enabled and self.native_verify != null and
+            ids.len == 1 and vision == null and capture == .none and
+            self.rope_delta == 0 and std.c.getenv("DMLX_NO_QWEN38_NATIVE") == null)
+        {
+            if (try self.forwardNativeSingleToken(ids[0])) |lg| {
+                return .{ .logits = lg, .hidden = null };
+            }
+        }
         self.native_caches_synced = false;
 
         // The vision entry point runs its own allow-list; the plain entry
@@ -4925,6 +5153,7 @@ pub fn forwardVerifyTree(self: *Qwen38ServingModel, tree: qwen38_dflash2.DraftTr
             var a_i: usize = 0;
             var attn_old_buf: [16]i32 = undefined;
             var attn_layer_buf: [16]usize = undefined;
+            var any_cold = false;
             for (self.layers, 0..) |*lp, layer| {
                 switch (lp.module) {
                     .gdn => {
@@ -4941,16 +5170,43 @@ pub fn forwardVerifyTree(self: *Qwen38ServingModel, tree: qwen38_dflash2.DraftTr
                     },
                     .attn => {
                         const ac = &self.caches[layer].attn;
-                        const kv = try qwen38_native.tensorViewMut(ac.keys.?);
-                        const vv = try qwen38_native.tensorViewMut(ac.values.?);
-                        attn_states[a_i] = .{
-                            .k_slab_ptr = kv.ptr,
-                            .v_slab_ptr = vv.ptr,
-                            .slab_nbytes = kv.nbytes,
-                            .old_kv_len = ac.len_,
-                            .kv_cap = ac.keys.?.shape()[2],
-                        };
-                        attn_old_buf[a_i] = ac.len_;
+                        if (ac.paged) |p| {
+                            const has_cold = p.hasCold();
+                            if (has_cold) any_cold = true;
+                            const arena = p.store.arenaBytes();
+                            var slot_ptr: ?[*]i32 = null;
+                            var num_active: i32 = 0;
+                            if (!has_cold) {
+                                const slots = try p.prepareAllHotSlots();
+                                slot_ptr = if (slots.len > 0) slots.ptr else null;
+                                num_active = @intCast(slots.len);
+                            }
+                            attn_states[a_i] = .{
+                                .old_kv_len = @intCast(p.total_len),
+                                .paged_arena_ptr = @ptrCast(arena.ptr),
+                                .paged_arena_nbytes = arena.len,
+                                .paged_tail_k_ptr = @ptrCast(p.tail_k.ptr),
+                                .paged_tail_v_ptr = @ptrCast(p.tail_v.ptr),
+                                .paged_tail_nbytes = qwen38_paged_kv.TAIL_BYTES,
+                                .paged_slot_table = slot_ptr,
+                                .paged_num_active_blocks = num_active,
+                                .paged_tail_len = @intCast(p.tail_len),
+                                .paged_has_cold = if (has_cold) 1 else 0,
+                                .paged_layer_idx = @intCast(layer),
+                            };
+                            attn_old_buf[a_i] = @intCast(p.total_len);
+                        } else {
+                            const kv = try qwen38_native.tensorViewMut(ac.keys.?);
+                            const vv = try qwen38_native.tensorViewMut(ac.values.?);
+                            attn_states[a_i] = .{
+                                .k_slab_ptr = kv.ptr,
+                                .v_slab_ptr = vv.ptr,
+                                .slab_nbytes = kv.nbytes,
+                                .old_kv_len = ac.len_,
+                                .kv_cap = ac.keys.?.shape()[2],
+                            };
+                            attn_old_buf[a_i] = ac.len_;
+                        }
                         attn_layer_buf[a_i] = layer;
                         a_i += 1;
                     },
@@ -4964,6 +5220,8 @@ pub fn forwardVerifyTree(self: *Qwen38ServingModel, tree: qwen38_dflash2.DraftTr
                 .compute_argmax = 1,
                 .gdn_states = &gdn_states,
                 .attn_states = &attn_states,
+                .quest_resolve_cb = if (any_cold) &Qwen38ServingModel.questResolveCallback else null,
+                .quest_resolve_ctx = if (any_cold) @ptrCast(self) else null,
             };
             var nout: qwen38_native.Qwen38VerifyOutputs = undefined;
             @memset(std.mem.asBytes(&nout), 0);
@@ -5270,6 +5528,12 @@ fn ensureNativeCachesReadyFor(self: *Qwen38ServingModel, caches: []Qwen38LayerCa
     for (caches) |*lc| {
         switch (lc.*) {
             .attn => |*ac| {
+                if (ac.paged != null) {
+                    if (ac.keys != null and ac.values != null) {
+                        try ac.hydratePagedFromSlab(ctx);
+                    }
+                    continue;
+                }
                 const need = ac.len_ + L;
                 const cur_cap: i32 = if (ac.keys) |k| k.shape()[2] else 0;
                 if (ac.keys == null or ac.values == null or need > cur_cap) {
@@ -5582,15 +5846,24 @@ pub fn commitVerifyTree(self: *Qwen38ServingModel, v: *Qwen38TreeVerifyOut, acce
             }
             for (v.attn_layers, v.attn_old_lens, 0..) |layer, old, a_i| {
                 const ac = &self.caches[layer].attn;
-                const kv = qwen38_native.tensorViewMut(ac.keys.?) catch return;
-                const vv = qwen38_native.tensorViewMut(ac.values.?) catch return;
-                attn_states[a_i] = .{
-                    .k_slab_ptr = kv.ptr,
-                    .v_slab_ptr = vv.ptr,
-                    .slab_nbytes = kv.nbytes,
-                    .old_kv_len = old,
-                    .kv_cap = ac.keys.?.shape()[2],
-                };
+                if (ac.paged) |p| {
+                    const arena = p.store.arenaBytes();
+                    attn_states[a_i] = .{
+                        .old_kv_len = old,
+                        .paged_arena_ptr = @ptrCast(arena.ptr),
+                        .paged_arena_nbytes = arena.len,
+                    };
+                } else {
+                    const kv = qwen38_native.tensorViewMut(ac.keys.?) catch return;
+                    const vv = qwen38_native.tensorViewMut(ac.values.?) catch return;
+                    attn_states[a_i] = .{
+                        .k_slab_ptr = kv.ptr,
+                        .v_slab_ptr = vv.ptr,
+                        .slab_nbytes = kv.nbytes,
+                        .old_kv_len = old,
+                        .kv_cap = ac.keys.?.shape()[2],
+                    };
+                }
             }
             const rc = qwen38_native.qwen38_native_commit_tree(
                 nv.eng,
@@ -5604,7 +5877,15 @@ pub fn commitVerifyTree(self: *Qwen38ServingModel, v: *Qwen38TreeVerifyOut, acce
             }
             const plen: i32 = @intCast(accepted_path.len);
             for (v.attn_layers, v.attn_old_lens) |layer, old| {
-                self.caches[layer].attn.len_ = old + plen;
+                const ac = &self.caches[layer].attn;
+                if (ac.paged) |p| {
+                    p.commitAcceptedTail(accepted_path) catch |err| {
+                        std.log.err("commitVerifyTree: paged tail commit failed ({})", .{err});
+                    };
+                    ac.len_ = @intCast(p.total_len);
+                } else {
+                    ac.len_ = old + plen;
+                }
             }
             return;
         }

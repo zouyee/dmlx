@@ -107,9 +107,18 @@ typedef struct {
     int32_t kv_cap;
     int32_t qsa_n_complete; // > 0 => use engine's shared b_qsa_block_k[fi] with QSA sparse SDPA
     int32_t qsa_block_topk;
+    // Optional Apple-MFlashKV zero-copy 16 KiB-aligned HotPool + slot_table fields.
+    void *paged_arena_ptr;       // 16 KiB-aligned HotPool arena (NULL => legacy k_slab/v_slab)
+    size_t paged_arena_nbytes;
+    void *paged_tail_k_ptr;      // 16 KiB-aligned [32, 2, 256] bf16 (mutable)
+    void *paged_tail_v_ptr;      // 16 KiB-aligned [32, 2, 256] bf16 (mutable)
+    size_t paged_tail_nbytes;
+    const uint32_t *paged_block_to_slot; // [n_complete] u32 when all blocks resident (single-CB!)
+    int32_t paged_has_cold;      // non-zero => invoke qsa_resolve_cb after topk to fault cold SSD blocks
 } Qwen4FullStateView;
 
 typedef int (*Qwen4PlePrepFn)(void *ctx, void *ple_emb_out, int32_t *ple_anc_out);
+typedef int (*Qwen4QsaResolveFn)(void *ctx, int32_t full_idx, const int32_t *top_b, int32_t S, int32_t btopk, uint32_t *out_slots);
 
 typedef struct {
     const void *embed_bf16;      // [L, 2048] bf16 (CPU-gathered)
@@ -128,6 +137,8 @@ typedef struct {
     const Qwen4GdnStateView *gdn_states;   // [30] for layers 0..39 GDN
     const Qwen4FullStateView *full_states; // [10] for layers 0..39 FullAttn
     int32_t skip_argmax;         // non-zero on sampled verify: skip redundant lm_head argmax
+    Qwen4QsaResolveFn qsa_resolve_cb;      // optional SSD cold-block resolver for paged QSA
+    void *qsa_resolve_ctx;
 } Qwen4VerifyInputs;
 
 typedef struct {

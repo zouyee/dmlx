@@ -30,6 +30,7 @@ const reduce_mod = @import("mlx").reduce;
 const sort_mod = @import("mlx").sort;
 const eval_mod = @import("mlx").eval;
 const qwen38_mrope = @import("qwen38_mrope.zig");
+const qwen4_paged = @import("qwen4_qsa_paged.zig");
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -435,21 +436,77 @@ pub fn applyMropeCosSin(ctx: EagerContext, x: Array, mr: MropeCosSin) !Array {
     return shape_mod.concatenateAxis(ctx, &[_]Array{ y_rot, x_pass }, 3);
 }
 
+/// Minimum already-pooled tokens retained in `raw_k` before trimming so
+/// speculative verify rollback (S <= 16) always stays within `raw_k`.
+const raw_k_rollback_guard: i32 = 32;
+
+/// Slab growth step for `block_k_slab` once past 4096 blocks (4096 blocks * 128 * 2 B = 1 MiB/layer).
+const block_k_slab_step: i32 = 4096;
+
 pub const QsaIndexerState = struct {
-    raw_k: ?Array = null, // [1, T, idx_D] bf16
-    block_k: ?Array = null, // [1, n_blocks, idx_D] bf16 (RoPE'd at 4*b)
+    /// Sliding tail of raw indexer keys `[1, total_tokens - raw_k_base, idx_D]` bf16.
+    /// Trimmed once pooled so 1M contexts keep < 16 KiB instead of 2.5 GiB.
+    raw_k: ?Array = null,
+    raw_k_base: i32 = 0,
+    total_tokens: i32 = 0,
+    /// Zero-copy slice view `[1, pooled_blocks, idx_D]` bf16 into `block_k_slab`.
+    block_k: ?Array = null,
+    /// Pre-allocated backing slab `[1, block_k_cap, idx_D]` bf16 updated in-place via `sliceUpdate`
+    /// so 1M contexts never copy 640 MiB every 4 decode tokens.
+    block_k_slab: ?Array = null,
+    block_k_cap: i32 = 0,
     pooled_blocks: i32 = 0,
 
     pub fn deinit(self: *QsaIndexerState) void {
         if (self.raw_k) |*rk| rk.deinit();
         if (self.block_k) |*bk| bk.deinit();
+        if (self.block_k_slab) |*sl| sl.deinit();
         self.raw_k = null;
+        self.raw_k_base = 0;
+        self.total_tokens = 0;
         self.block_k = null;
+        self.block_k_slab = null;
+        self.block_k_cap = 0;
         self.pooled_blocks = 0;
     }
 
     pub fn totalTokens(self: *const QsaIndexerState) i32 {
-        return if (self.raw_k) |rk| rk.shape()[1] else 0;
+        return self.total_tokens;
+    }
+
+    /// Rewinds indexer state to `new_len` tokens (used by speculative `commitVerify`).
+    pub fn rollback(self: *QsaIndexerState, ctx: EagerContext, new_len: i32, compress_ratio: i32) !void {
+        if (self.raw_k) |*rk| {
+            const sh = rk.shape();
+            const rel_len = @max(@as(i32, 0), new_len - self.raw_k_base);
+            if (rel_len == 0) {
+                rk.deinit();
+                self.raw_k = null;
+                self.raw_k_base = new_len;
+            } else if (rel_len < sh[1]) {
+                const next_rk = try ops.slice(ctx, rk.*, &[_]i32{ 0, 0, 0 }, &[_]i32{ sh[0], rel_len, sh[2] }, &[_]i32{ 1, 1, 1 });
+                rk.deinit();
+                rk.* = next_rk;
+            }
+        }
+        const new_blocks = @divTrunc(new_len, compress_ratio);
+        if (new_blocks == 0) {
+            if (self.block_k) |*bk| bk.deinit();
+            self.block_k = null;
+        } else if (self.block_k_slab) |slab| {
+            const idx_d = slab.shape()[2];
+            if (self.block_k) |*bk| bk.deinit();
+            self.block_k = try ops.slice(ctx, slab, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, new_blocks, idx_d }, &[_]i32{ 1, 1, 1 });
+        } else if (self.block_k) |*bk| {
+            const sh = bk.shape();
+            if (new_blocks < sh[1]) {
+                const next_bk = try ops.slice(ctx, bk.*, &[_]i32{ 0, 0, 0 }, &[_]i32{ sh[0], new_blocks, sh[2] }, &[_]i32{ 1, 1, 1 });
+                bk.deinit();
+                bk.* = next_bk;
+            }
+        }
+        self.pooled_blocks = new_blocks;
+        self.total_tokens = new_len;
     }
 };
 
@@ -475,15 +532,17 @@ pub fn updateBlockKeys(
         state.raw_k = try ops.copy(ctx, new_raw_k);
     }
 
-    const kv_len = state.raw_k.?.shape()[1];
+    const rk_len = state.raw_k.?.shape()[1];
+    const kv_len = state.raw_k_base + rk_len;
+    state.total_tokens = kv_len;
     const idx_d = state.raw_k.?.shape()[2];
     const total_blocks = @divTrunc(kv_len, compress_ratio);
     if (total_blocks <= state.pooled_blocks) return;
 
     const old_blocks = state.pooled_blocks;
     const new_blocks = total_blocks - old_blocks;
-    const start_tok = old_blocks * compress_ratio;
-    const end_tok = total_blocks * compress_ratio;
+    const start_tok = old_blocks * compress_ratio - state.raw_k_base;
+    const end_tok = total_blocks * compress_ratio - state.raw_k_base;
 
     var slice_rk = try ops.slice(
         ctx,
@@ -536,17 +595,67 @@ pub fn updateBlockKeys(
         );
     defer roped_4d.deinit();
     var new_bk = try ops.reshape(ctx, roped_4d, &[_]i32{ 1, new_blocks, idx_d });
-    errdefer new_bk.deinit();
+    defer new_bk.deinit();
 
-    if (state.block_k) |*bk| {
-        const next_bk = try shape_mod.concatenateAxis(ctx, &[_]Array{ bk.*, new_bk }, 1);
+    // Update pre-allocated `block_k_slab` in-place via `sliceUpdate` (dropping the old
+    // `block_k` slice view first so refcount == 1 and MLX mutates without copying).
+    const dt = new_bk.dtype();
+    if (state.block_k_slab == null or total_blocks > state.block_k_cap) {
+        var new_cap: i32 = if (state.block_k_cap == 0) 512 else if (state.block_k_cap < block_k_slab_step) state.block_k_cap * 2 else state.block_k_cap + block_k_slab_step;
+        while (new_cap < total_blocks) {
+            new_cap = if (new_cap < block_k_slab_step) new_cap * 2 else new_cap + block_k_slab_step;
+        }
+        var next_slab = try Array.zeros(ctx.allocator, &[_]i32{ 1, new_cap, idx_d }, dt);
+        errdefer next_slab.deinit();
+        if (old_blocks > 0) {
+            const src_existing = state.block_k orelse state.block_k_slab.?;
+            var prev_v = try ops.slice(ctx, src_existing, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, old_blocks, idx_d }, &[_]i32{ 1, 1, 1 });
+            defer prev_v.deinit();
+            const copied = try shape_mod.sliceUpdate(ctx, next_slab, prev_v, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, old_blocks, idx_d }, &[_]i32{ 1, 1, 1 });
+            next_slab.deinit();
+            next_slab = copied;
+        }
+        if (state.block_k) |*bk| {
+            bk.deinit();
+            state.block_k = null;
+        }
+        if (state.block_k_slab) |*sl| sl.deinit();
+        state.block_k_slab = next_slab;
+        state.block_k_cap = new_cap;
+    } else if (state.block_k) |*bk| {
+        // Release view before in-place sliceUpdate so slab refcount stays 1.
         bk.deinit();
-        new_bk.deinit();
-        bk.* = next_bk;
-    } else {
-        state.block_k = new_bk;
+        state.block_k = null;
     }
+
+    const updated_slab = try shape_mod.sliceUpdate(
+        ctx,
+        state.block_k_slab.?,
+        new_bk,
+        &[_]i32{ 0, old_blocks, 0 },
+        &[_]i32{ 1, total_blocks, idx_d },
+        &[_]i32{ 1, 1, 1 },
+    );
+    state.block_k_slab.?.deinit();
+    state.block_k_slab = updated_slab;
+    state.block_k = try ops.slice(ctx, updated_slab, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, total_blocks, idx_d }, &[_]i32{ 1, 1, 1 });
     state.pooled_blocks = total_blocks;
+
+    // Trim already-pooled prefix of `raw_k`, retaining `raw_k_rollback_guard` tokens for O(1) verify rollback.
+    const keep_from = total_blocks * compress_ratio - raw_k_rollback_guard;
+    if (keep_from > state.raw_k_base and rk_len > raw_k_rollback_guard * 2) {
+        const drop = keep_from - state.raw_k_base;
+        const trimmed = try ops.slice(
+            ctx,
+            state.raw_k.?,
+            &[_]i32{ 0, drop, 0 },
+            &[_]i32{ 1, rk_len, idx_d },
+            &[_]i32{ 1, 1, 1 },
+        );
+        state.raw_k.?.deinit();
+        state.raw_k = trimmed;
+        state.raw_k_base = keep_from;
+    }
 }
 
 /// Computes raw bf16 per-head block dot products `[1, H_idx, S, n_blocks]` (2x faster MMA & 2x less bandwidth).
@@ -1234,6 +1343,318 @@ pub fn sparseAttention(
         return res;
     }
     return shape_mod.concatenateAxis(ctx, chunk_outs, 2);
+}
+
+/// Paged/SSD-backed QSA sparse attention (Apple-MFlashKV).
+///
+/// Computes `top_b` from the RAM-resident `block_k` indexer, resolves cold misses
+/// via `paged.gatherSelectedKV` (coalesced multithreaded `pread` from 8 KiB SSD blocks),
+/// and runs O(budget) SDPA without ever materializing full `[1, Hkv, kv_len, D]` KV in RAM.
+/// Processes long prefill chunks (`S > 16`) in 16-query micro-batches so 1M prefill stays O(1) RAM.
+pub fn sparseAttentionPaged(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    q_rope: Array,
+    paged: *qwen4_paged.Qwen4PagedKV,
+    q_idx_raw: Array,
+    q_layernorm: Array,
+    block_k: Array,
+    q_start_offset: i32,
+    kv_len: i32,
+    attn_scale: f32,
+    compress_ratio: i32,
+    block_topk: i32,
+    idx_n_heads: i32,
+    idx_head_dim: i32,
+    rotary_dims: i32,
+    rope_theta: f32,
+    rms_norm_eps: f32,
+) !Array {
+    const s = q_rope.shape()[2];
+    const n_blocks = block_k.shape()[1];
+    const budget = block_topk * compress_ratio;
+
+    // Fast path when all queries fit inside budget: materialize dense <=2048-token KV from pinned HotPool.
+    if (kv_len <= budget or n_blocks <= block_topk) {
+        var dense = try paged.materializeDenseKV(kv_len);
+        defer dense.deinit();
+        const mask_mode: []const u8 = if (s > 1) "causal" else "";
+        return fast_mod.scaledDotProductAttention(ctx, q_rope, dense.k, dense.v, attn_scale, mask_mode, null, null);
+    }
+
+    // Prefill fast-path (S > 16, kv_len <= 32768): materialize dense KV once for this chunk
+    // and run GPU `sparseAttention` (avoids 128x 16-query CPU gather copies & 13 GB MLX lazy graph bloat).
+    if (s > 16 and kv_len <= 32768) {
+        var dense = try paged.materializeDenseKV(kv_len);
+        defer dense.deinit();
+        return sparseAttention(
+            allocator,
+            ctx,
+            q_rope,
+            dense.k,
+            dense.v,
+            q_idx_raw,
+            q_layernorm,
+            block_k,
+            q_start_offset,
+            kv_len,
+            attn_scale,
+            compress_ratio,
+            block_topk,
+            idx_n_heads,
+            idx_head_dim,
+            rotary_dims,
+            rope_theta,
+            rms_norm_eps,
+        );
+    }
+
+    // Compute per-query block scores `[S, n_blocks]` f32 on GPU.
+    var scores = try computeBlockScores(
+        ctx,
+        q_idx_raw,
+        q_layernorm,
+        block_k,
+        q_start_offset,
+        idx_n_heads,
+        idx_head_dim,
+        rotary_dims,
+        rope_theta,
+        rms_norm_eps,
+    );
+    defer scores.deinit();
+
+    // Fast S == 1 decode path.
+    if (s == 1) {
+        const n_complete = @divTrunc(q_start_offset + 1, compress_ratio);
+        if (n_complete <= block_topk) {
+            var dense = try paged.materializeDenseKV(kv_len);
+            defer dense.deinit();
+            return fast_mod.scaledDotProductAttention(ctx, q_rope, dense.k, dense.v, attn_scale, "", null, null);
+        }
+        var valid_scores = if (n_complete < n_blocks)
+            try ops.slice(ctx, scores, &[_]i32{ 0, 0 }, &[_]i32{ 1, n_complete }, &[_]i32{ 1, 1 })
+        else
+            try ops.copy(ctx, scores);
+        defer valid_scores.deinit();
+
+        var neg_scores = try ops.negative(ctx, valid_scores);
+        defer neg_scores.deinit();
+        var part = try sort_mod.argpartitionAxis(ctx, neg_scores, block_topk - 1, -1);
+        defer part.deinit();
+        var top_b = try ops.slice(ctx, part, &[_]i32{ 0, 0 }, &[_]i32{ 1, block_topk }, &[_]i32{ 1, 1 });
+        defer top_b.deinit();
+
+        var gathered = try paged.gatherSelectedKV(ctx, top_b, 1, block_topk, q_start_offset);
+        defer gathered.deinit();
+        return fast_mod.scaledDotProductAttention(ctx, q_rope, gathered.k_sel, gathered.v_sel, attn_scale, "", gathered.v_mask, null);
+    }
+
+    // General S >= 2 (verify S <= 16 or long prefill chunks): process in 16-query micro-batches
+    // so peak gathered KV RAM stays <= 64 MiB even at 1M context.
+    const micro_batch: i32 = 16;
+    const n_batches: usize = @intCast(@divTrunc(s + micro_batch - 1, micro_batch));
+    const batch_outs = try allocator.alloc(Array, n_batches);
+    var built: usize = 0;
+    defer {
+        for (0..built) |i| batch_outs[i].deinit();
+        allocator.free(batch_outs);
+    }
+
+    try eval_mod.eval(scores);
+    const scores_f32 = try scores.dataSlice(f32);
+    const nb_usize: usize = @intCast(n_blocks);
+    const bk_usize: usize = @intCast(block_topk);
+
+    const BlockScore = struct {
+        idx: u32,
+        val: f32,
+        fn greater(_: void, a: @This(), b: @This()) bool {
+            if (a.val != b.val) return a.val > b.val;
+            return a.idx > b.idx;
+        }
+    };
+    const scratch = try allocator.alloc(BlockScore, nb_usize);
+    defer allocator.free(scratch);
+    const top_b_host = try allocator.alloc(u32, @as(usize, @intCast(micro_batch)) * bk_usize);
+    defer allocator.free(top_b_host);
+
+    const n_heads = q_rope.shape()[1];
+    const head_dim = q_rope.shape()[3];
+    for (0..n_batches) |bi| {
+        const q0: i32 = @intCast(bi * @as(usize, @intCast(micro_batch)));
+        const qc: i32 = @min(micro_batch, s - q0);
+        const qc_u: usize = @intCast(qc);
+
+        var q_sub = try ops.slice(ctx, q_rope, &[_]i32{ 0, 0, q0, 0 }, &[_]i32{ 1, n_heads, q0 + qc, head_dim }, &[_]i32{ 1, 1, 1, 1 });
+        defer q_sub.deinit();
+
+        const first_n_comp = @divTrunc(q_start_offset + q0 + 1, compress_ratio);
+        if (first_n_comp <= block_topk) {
+            // Early queries still within budget: dense causal slice up to last query in this micro-batch.
+            const max_kv = q_start_offset + q0 + qc;
+            var dense = try paged.materializeDenseKV(max_kv);
+            defer dense.deinit();
+            batch_outs[bi] = try fast_mod.scaledDotProductAttention(ctx, q_sub, dense.k, dense.v, attn_scale, "causal", null, null);
+            built += 1;
+            continue;
+        }
+
+        for (0..qc_u) |row| {
+            const global_row: usize = @intCast(q0 + @as(i32, @intCast(row)));
+            const q_pos = q_start_offset + q0 + @as(i32, @intCast(row));
+            const n_complete: usize = @intCast(@divTrunc(q_pos + 1, compress_ratio));
+            const s_row = scores_f32[global_row * nb_usize .. (global_row + 1) * nb_usize];
+            for (0..n_complete) |b_i| {
+                scratch[b_i] = .{ .idx = @intCast(b_i), .val = s_row[b_i] };
+            }
+            std.mem.sort(BlockScore, scratch[0..n_complete], {}, BlockScore.greater);
+            for (0..bk_usize) |k_i| {
+                top_b_host[row * bk_usize + k_i] = scratch[k_i].idx;
+            }
+        }
+
+        var top_b_arr = try Array.fromData(allocator, u32, top_b_host[0 .. qc_u * bk_usize], &[_]i32{ qc, block_topk });
+        defer top_b_arr.deinit();
+
+        var gathered = try paged.gatherSelectedKV(ctx, top_b_arr, qc, block_topk, q_start_offset + q0);
+        defer gathered.deinit();
+
+        var q_t = try ops.transposeAxes(ctx, q_sub, &[_]i32{ 2, 1, 0, 3 });
+        defer q_t.deinit();
+        var attn_b = try fast_mod.scaledDotProductAttention(ctx, q_t, gathered.k_sel, gathered.v_sel, attn_scale, "", gathered.v_mask, null);
+        defer attn_b.deinit();
+        batch_outs[bi] = try ops.transposeAxes(ctx, attn_b, &[_]i32{ 2, 1, 0, 3 });
+        // Evaluate each ultra-long (>32K) prefill micro-batch so MLX does not accumulate multi-GB lazy buffers.
+        if (s > 16) try eval_mod.eval(batch_outs[bi]);
+        built += 1;
+    }
+
+    if (n_batches == 1) return ops.copy(ctx, batch_outs[0]);
+    return shape_mod.concatenateAxis(ctx, batch_outs, 2);
+}
+
+/// Paged/SSD-backed QSA sparse tree attention for DFlash2 speculative verify.
+pub fn sparseTreeAttentionPaged(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    q_rope: Array,
+    paged: *qwen4_paged.Qwen4PagedKV,
+    q_idx_raw: Array,
+    q_layernorm: Array,
+    block_k: Array,
+    pre_offset: i32,
+    row_parent: []const i32,
+    attn_scale: f32,
+    compress_ratio: i32,
+    block_topk: i32,
+    idx_n_heads: i32,
+    idx_head_dim: i32,
+    rotary_dims: i32,
+    rope_theta: f32,
+    rms_norm_eps: f32,
+) !?Array {
+    _ = allocator;
+    const s = q_rope.shape()[2];
+    const n_blocks = block_k.shape()[1];
+    const n_complete = @divTrunc(pre_offset, compress_ratio);
+    if (s < 1 or s > 16 or n_complete <= block_topk or n_blocks < n_complete) return null;
+
+    var scores = try computeBlockScores(
+        ctx,
+        q_idx_raw,
+        q_layernorm,
+        block_k,
+        pre_offset,
+        idx_n_heads,
+        idx_head_dim,
+        rotary_dims,
+        rope_theta,
+        rms_norm_eps,
+    );
+    defer scores.deinit();
+
+    var valid_scores = if (n_complete < n_blocks)
+        try ops.slice(ctx, scores, &[_]i32{ 0, 0 }, &[_]i32{ s, n_complete }, &[_]i32{ 1, 1 })
+    else
+        try ops.copy(ctx, scores);
+    defer valid_scores.deinit();
+
+    var neg_scores = try ops.negative(ctx, valid_scores);
+    defer neg_scores.deinit();
+    var part = try sort_mod.argpartitionAxis(ctx, neg_scores, block_topk - 1, -1);
+    defer part.deinit();
+    var top_b = try ops.slice(ctx, part, &[_]i32{ 0, 0 }, &[_]i32{ s, block_topk }, &[_]i32{ 1, 1 });
+    defer top_b.deinit();
+
+    var anc_masks: [16]u32 = .{0} ** 16;
+    const s_u: usize = @intCast(s);
+    for (0..s_u) |r_i| {
+        var mask: u32 = @as(u32, 1) << @as(u5, @intCast(r_i));
+        var cur: i32 = row_parent[r_i];
+        while (cur >= 0 and cur < s) {
+            const cu: u5 = @intCast(cur);
+            mask |= @as(u32, 1) << cu;
+            cur = row_parent[@intCast(cur)];
+        }
+        anc_masks[r_i] = mask;
+    }
+
+    var gathered = try paged.gatherTreeKV(ctx, top_b, anc_masks[0..s_u], pre_offset, s, block_topk);
+    defer gathered.deinit();
+
+    var q_t = try ops.transposeAxes(ctx, q_rope, &[_]i32{ 2, 1, 0, 3 });
+    defer q_t.deinit();
+    var attn_b = try fast_mod.scaledDotProductAttention(ctx, q_t, gathered.k_sel, gathered.v_sel, attn_scale, "", gathered.v_mask, null);
+    defer attn_b.deinit();
+    return try ops.transposeAxes(ctx, attn_b, &[_]i32{ 2, 1, 0, 3 });
+}
+
+test "qwen4_qsa: QsaIndexerState trims raw_k to bounded tail and supports O(1) rollback" {
+    const allocator = std.testing.allocator;
+    const stream = c.c.mlx_default_cpu_stream_new();
+    defer _ = c.c.mlx_stream_free(stream);
+    const ctx = EagerContext{ .allocator = allocator, .stream = .{ .inner = stream } };
+
+    const d: i32 = 128;
+    const ones = try allocator.alloc(f32, @intCast(d));
+    defer allocator.free(ones);
+    @memset(ones, 1.0);
+    var norm_w = try Array.fromData(allocator, f32, ones, &[_]i32{d});
+    defer norm_w.deinit();
+
+    var st = QsaIndexerState{};
+    defer st.deinit();
+
+    // Append 120 tokens in chunks of 4 -> 30 pooled blocks; raw_k must trim well below 120!
+    const chunk_data = try allocator.alloc(f32, @intCast(4 * d));
+    defer allocator.free(chunk_data);
+    for (0..30) |b| {
+        for (chunk_data, 0..) |*v, i| v.* = @as(f32, @floatFromInt((b * 13 + i) % 19)) * 0.05;
+        var rk_chunk = try Array.fromData(allocator, f32, chunk_data, &[_]i32{ 1, 4, d });
+        defer rk_chunk.deinit();
+        try updateBlockKeys(ctx, rk_chunk, norm_w, &st, 4, 64, 1e7, 1e-6, 0, null);
+    }
+
+    try std.testing.expectEqual(@as(i32, 120), st.totalTokens());
+    try std.testing.expectEqual(@as(i32, 30), st.pooled_blocks);
+    try std.testing.expect(st.raw_k_base > 0);
+    try std.testing.expect(st.raw_k.?.shape()[1] <= raw_k_rollback_guard * 2);
+
+    // Speculative append of 6 tokens (total 126, 31 blocks) then rollback to 122 (30 blocks).
+    const draft_data = try allocator.alloc(f32, @intCast(6 * d));
+    defer allocator.free(draft_data);
+    @memset(draft_data, 0.25);
+    var rk_draft = try Array.fromData(allocator, f32, draft_data, &[_]i32{ 1, 6, d });
+    defer rk_draft.deinit();
+    try updateBlockKeys(ctx, rk_draft, norm_w, &st, 4, 64, 1e7, 1e-6, 0, null);
+    try std.testing.expectEqual(@as(i32, 126), st.totalTokens());
+    try std.testing.expectEqual(@as(i32, 31), st.pooled_blocks);
+
+    try st.rollback(ctx, 122, 4);
+    try std.testing.expectEqual(@as(i32, 122), st.totalTokens());
+    try std.testing.expectEqual(@as(i32, 30), st.pooled_blocks);
+    try std.testing.expectEqual(@as(i32, 30), st.block_k.?.shape()[1]);
 }
 
 test "qwen4_qsa: fast.rope scale=4.0 offset=b matches stride-4 positions 4*b" {

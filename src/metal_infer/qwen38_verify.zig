@@ -90,12 +90,30 @@ pub const Qwen38GdnStateView = extern struct {
 };
 
 pub const Qwen38AttnStateView = extern struct {
-    k_slab_ptr: ?*anyopaque,
-    v_slab_ptr: ?*anyopaque,
-    slab_nbytes: usize,
-    old_kv_len: i32,
-    kv_cap: i32,
+    k_slab_ptr: ?*anyopaque = null,
+    v_slab_ptr: ?*anyopaque = null,
+    slab_nbytes: usize = 0,
+    old_kv_len: i32 = 0,
+    kv_cap: i32 = 0,
+    paged_arena_ptr: ?*anyopaque = null,
+    paged_arena_nbytes: usize = 0,
+    paged_tail_k_ptr: ?*anyopaque = null,
+    paged_tail_v_ptr: ?*anyopaque = null,
+    paged_tail_nbytes: usize = 0,
+    paged_slot_table: ?[*]i32 = null,
+    paged_num_active_blocks: i32 = 0,
+    paged_tail_len: i32 = 0,
+    paged_has_cold: i32 = 0,
+    paged_layer_idx: i32 = 0,
 };
+
+pub const Qwen38QuestResolveFn = *const fn (
+    user_ctx: ?*anyopaque,
+    layer_idx: i32,
+    q8_bf16: ?*const anyopaque,
+    out_slot_table: *?[*]i32,
+    out_num_active: *i32,
+) callconv(.c) c_int;
 
 pub const Qwen38VerifyInputs = extern struct {
     token_ids: [*]const u32,
@@ -105,6 +123,8 @@ pub const Qwen38VerifyInputs = extern struct {
     compute_argmax: i32,
     gdn_states: [*]const Qwen38GdnStateView,
     attn_states: [*]const Qwen38AttnStateView,
+    quest_resolve_cb: ?Qwen38QuestResolveFn = null,
+    quest_resolve_ctx: ?*anyopaque = null,
 };
 
 pub const Qwen38VerifyOutputs = extern struct {

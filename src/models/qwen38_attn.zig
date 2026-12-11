@@ -25,6 +25,7 @@ const qwen38_gdn = @import("qwen38_gdn.zig");
 const verify_qmm = @import("verify_qmm.zig");
 const qmm_v8 = @import("qwen38_qmm_v8.zig");
 const ane_ffn_mod = @import("../metal_infer/ane_ffn.zig");
+const qwen38_paged_kv = @import("qwen38_paged_kv.zig");
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -196,17 +197,43 @@ pub const Qwen38AttnCache = struct {
     keys: ?Array = null, // [1, n_kv, capacity, head_dim], len tokens valid
     values: ?Array = null,
     len_: i32 = 0,
+    paged: ?*qwen38_paged_kv.Qwen38PagedKV = null,
 
     pub fn deinit(self: *Qwen38AttnCache) void {
         if (self.keys) |*k| k.deinit();
         if (self.values) |*v| v.deinit();
+        if (self.paged) |p| {
+            const alloc = p.allocator;
+            p.deinit();
+            alloc.destroy(p);
+        }
         self.keys = null;
         self.values = null;
+        self.paged = null;
         self.len_ = 0;
     }
 
     pub fn len(self: *const Qwen38AttnCache) i32 {
         return self.len_;
+    }
+
+    /// Hydrates `self.paged` from dense `keys`/`values` slabs (e.g. after restoring a
+    /// multi-turn prefix snapshot) and releases the dense slabs so RAM stays bounded.
+    pub fn hydratePagedFromSlab(self: *Qwen38AttnCache, ctx: EagerContext) !void {
+        const p = self.paged orelse return;
+        if (self.keys == null or self.values == null) return;
+        if (self.len_ > 0 and p.total_len == 0) {
+            const k_shape = self.keys.?.shape();
+            const k_slice = try ops.slice(ctx, self.keys.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, k_shape[1], self.len_, k_shape[3] }, &[_]i32{ 1, 1, 1, 1 });
+            defer k_slice.deinit();
+            const v_slice = try ops.slice(ctx, self.values.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, k_shape[1], self.len_, k_shape[3] }, &[_]i32{ 1, 1, 1, 1 });
+            defer v_slice.deinit();
+            try p.appendKV(ctx, k_slice, v_slice);
+        }
+        if (self.keys) |*k| k.deinit();
+        if (self.values) |*v| v.deinit();
+        self.keys = null;
+        self.values = null;
     }
 
     /// Independent copy of the KV slabs for prefix-snapshot restore: slab
@@ -219,6 +246,15 @@ pub const Qwen38AttnCache = struct {
     pub fn deepCloneLazy(self: *const Qwen38AttnCache, ctx: EagerContext) !Qwen38AttnCache {
         var out = Qwen38AttnCache{ .len_ = self.len_ };
         errdefer out.deinit();
+        if (self.paged) |p| {
+            if (p.total_len > 0) {
+                const dense = try p.materializeDenseKV();
+                out.keys = dense.k;
+                out.values = dense.v;
+                out.len_ = @intCast(p.total_len);
+                return out;
+            }
+        }
         if (self.keys) |k| out.keys = try cloneValidRows(ctx, k, self.len_);
         if (self.values) |v| out.values = try cloneValidRows(ctx, v, self.len_);
         return out;
@@ -2456,32 +2492,74 @@ pub const Qwen38Attn = struct {
             return self.linear(sub, self.o_proj, self.o_scales, self.o_biases, self.o_quant);
         }
 
-        // Slab cache write (see postCache).
-        try cacheAppend(ctx, cache, k_t, v_t, L, HKV, D);
-
-        // SDPA reads a [1, HKV, len, D] view of the slab — no copy; MLX
-        // scaled_dot_product_attention handles GQA (H % HKV == 0) natively.
-        const kv_len: i32 = cache.len();
-        const k_view = try ops.slice(ctx, cache.keys.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, HKV, kv_len, D }, &[_]i32{ 1, 1, 1, 1 });
-        defer k_view.deinit();
-        const v_view = try ops.slice(ctx, cache.values.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, HKV, kv_len, D }, &[_]i32{ 1, 1, 1, 1 });
-        defer v_view.deinit();
-
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
-        // Verify-width split-KV (FlashDecoding-style): one threadgroup per
-        // (q head, key split) holds all rows; stock composed SDPA is the
-        // fallback for shapes the kernel does not cover.
-        const attn = (try sdpaVerifySplit(ctx, q_t, cache.keys.?, cache.values.?, scale, H, HKV, D, L, kv_len, null)) orelse
-            try fast_mod.scaledDotProductAttention(
-                ctx,
-                q_t,
-                k_view,
-                v_view,
-                scale,
-                "causal",
-                null,
-                null,
-            );
+        const attn = if (cache.paged) |p| blk_paged: {
+            try cache.hydratePagedFromSlab(ctx);
+            if (p.total_len == 0) {
+                const a_out = try fast_mod.scaledDotProductAttention(
+                    ctx,
+                    q_t,
+                    k_t,
+                    v_t,
+                    scale,
+                    "causal",
+                    null,
+                    null,
+                );
+                errdefer a_out.deinit();
+                try p.appendKV(ctx, k_t, v_t);
+                cache.len_ = @intCast(p.total_len);
+                break :blk_paged a_out;
+            } else {
+                const old_kv = try p.materializeDenseKV();
+                defer old_kv.k.deinit();
+                defer old_kv.v.deinit();
+                const k_all = try shape_mod.concatenateAxis(ctx, &[_]Array{ old_kv.k, k_t }, 2);
+                defer k_all.deinit();
+                const v_all = try shape_mod.concatenateAxis(ctx, &[_]Array{ old_kv.v, v_t }, 2);
+                defer v_all.deinit();
+                const a_out = try fast_mod.scaledDotProductAttention(
+                    ctx,
+                    q_t,
+                    k_all,
+                    v_all,
+                    scale,
+                    "causal",
+                    null,
+                    null,
+                );
+                errdefer a_out.deinit();
+                try p.appendKV(ctx, k_t, v_t);
+                cache.len_ = @intCast(p.total_len);
+                break :blk_paged a_out;
+            }
+        } else blk_slab: {
+            // Slab cache write (see postCache).
+            try cacheAppend(ctx, cache, k_t, v_t, L, HKV, D);
+
+            // SDPA reads a [1, HKV, len, D] view of the slab — no copy; MLX
+            // scaled_dot_product_attention handles GQA (H % HKV == 0) natively.
+            const kv_len: i32 = cache.len();
+            const k_view = try ops.slice(ctx, cache.keys.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, HKV, kv_len, D }, &[_]i32{ 1, 1, 1, 1 });
+            defer k_view.deinit();
+            const v_view = try ops.slice(ctx, cache.values.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, HKV, kv_len, D }, &[_]i32{ 1, 1, 1, 1 });
+            defer v_view.deinit();
+
+            // Verify-width split-KV (FlashDecoding-style): one threadgroup per
+            // (q head, key split) holds all rows; stock composed SDPA is the
+            // fallback for shapes the kernel does not cover.
+            break :blk_slab (try sdpaVerifySplit(ctx, q_t, cache.keys.?, cache.values.?, scale, H, HKV, D, L, kv_len, null)) orelse
+                try fast_mod.scaledDotProductAttention(
+                    ctx,
+                    q_t,
+                    k_view,
+                    v_view,
+                    scale,
+                    "causal",
+                    null,
+                    null,
+                );
+        };
         defer attn.deinit(); // [1, H, L, D]
 
         // Back to [1, L, H*D].
@@ -2857,19 +2935,28 @@ pub const Qwen38Attn = struct {
             return self.linear(sub, self.o_proj, self.o_scales, self.o_biases, self.o_quant);
         }
 
-        try cacheAppend(ctx, cache, pre.k_t, pre.v_t, 1, HKV, D);
-        // No eval here: the caller (Qwen38ServingModel.forwardTokens) submits
-        // the updated cache states via asyncEval once per token.
-
-        const kv_len: i32 = cache.len();
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
-        const attn = (try sdpaDecodeFused(ctx, pre.q_t, cache.keys.?, cache.values.?, scale, H, HKV, D, kv_len)) orelse blk: {
-            // Fallback: stock fused SDPA on [1, HKV, len, D] slab views.
-            const k_view = try ops.slice(ctx, cache.keys.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, HKV, kv_len, D }, &[_]i32{ 1, 1, 1, 1 });
-            defer k_view.deinit();
-            const v_view = try ops.slice(ctx, cache.values.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, HKV, kv_len, D }, &[_]i32{ 1, 1, 1, 1 });
-            defer v_view.deinit();
-            break :blk try fast_mod.scaledDotProductAttention(ctx, pre.q_t, k_view, v_view, scale, "", null, null);
+        const attn = if (cache.paged) |p| blk_paged: {
+            try cache.hydratePagedFromSlab(ctx);
+            try p.appendKV(ctx, pre.k_t, pre.v_t);
+            cache.len_ = @intCast(p.total_len);
+            const dense = try p.materializeDenseKV();
+            defer dense.k.deinit();
+            defer dense.v.deinit();
+            break :blk_paged try fast_mod.scaledDotProductAttention(ctx, pre.q_t, dense.k, dense.v, scale, "", null, null);
+        } else blk_slab: {
+            try cacheAppend(ctx, cache, pre.k_t, pre.v_t, 1, HKV, D);
+            // No eval here: the caller (Qwen38ServingModel.forwardTokens) submits
+            // the updated cache states via asyncEval once per token.
+            const kv_len: i32 = cache.len();
+            break :blk_slab (try sdpaDecodeFused(ctx, pre.q_t, cache.keys.?, cache.values.?, scale, H, HKV, D, kv_len)) orelse blk: {
+                // Fallback: stock fused SDPA on [1, HKV, len, D] slab views.
+                const k_view = try ops.slice(ctx, cache.keys.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, HKV, kv_len, D }, &[_]i32{ 1, 1, 1, 1 });
+                defer k_view.deinit();
+                const v_view = try ops.slice(ctx, cache.values.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, HKV, kv_len, D }, &[_]i32{ 1, 1, 1, 1 });
+                defer v_view.deinit();
+                break :blk try fast_mod.scaledDotProductAttention(ctx, pre.q_t, k_view, v_view, scale, "", null, null);
+            };
         };
         defer attn.deinit(); // [1, H, 1, D]
 

@@ -1324,6 +1324,374 @@ kernel void q4_full_qsa_tree_sdpa_merge_gate(
     out[(s * 16u + h) * 256u + d] = bfloat(float(a_val) * float(gs));
 }
 
+// ---------------------------------------------------------------------------
+// 5b. Paged HotPool + slot_table Zero-Copy FullAttn Kernels (Apple-MFlashKV)
+// ---------------------------------------------------------------------------
+// HotPool slot layout: 8192 B = 4096 bfloat elements per 4-token block:
+//   K: [4, 2, 256] bf16 at slot * 4096 + (j * 2 + hk) * 256 + d
+//   V: [4, 2, 256] bf16 at slot * 4096 + 2048 + (j * 2 + hk) * 256 + d
+// Tail buffer layout (16 KiB-aligned, 32 tokens):
+//   tail_k / tail_v: [32, 2, 256] bf16 at t_idx * 512 + hk * 256 + d
+kernel void q4_full_qkv_norm_rope_kvwrite_paged(
+    const device bfloat* all_proj [[buffer(0)]],
+    const device bfloat* q_norm_w [[buffer(1)]],
+    const device bfloat* k_norm_w [[buffer(2)]],
+    const device int* positions [[buffer(3)]],
+    device bfloat* q_out [[buffer(4)]],
+    device bfloat* tail_k [[buffer(5)]],
+    device bfloat* tail_v [[buffer(6)]],
+    device bfloat* raw_k_out [[buffer(7)]],
+    constant uint& S [[buffer(8)]],
+    constant uint& prefix_tail [[buffer(9)]],
+    constant uint& all_proj_cols [[buffer(10)]],
+    constant uint& raw_k_off [[buffer(11)]],
+    constant float& rope_theta [[buffer(12)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint d = tid3.x;
+    const uint blk = tgid.x;
+    const uint s = tgid.y;
+    if (s >= S) return;
+    const uint row_base = s * all_proj_cols;
+    const bool is_q = (blk < 16u);
+    const uint h = is_q ? blk : (blk - 16u);
+    const uint src_off = is_q ? (row_base + h * 512u + d) : (row_base + 8192u + h * 256u + d);
+    float val = float(all_proj[src_off]);
+
+    float ssq = simd_sum(val * val);
+    threadgroup float shared[8];
+    threadgroup float rbuf[64];
+    if ((d & 31u) == 0u) shared[d >> 5u] = ssq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (d < 32u) {
+        float v = (d < 8u) ? shared[d] : 0.0f;
+        v = simd_sum(v);
+        if (d == 0u) shared[0] = rsqrt(v / 256.0f + 1e-6f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float nw = is_q ? float(q_norm_w[d]) : float(k_norm_w[d]);
+    float nv = float(bfloat(val * shared[0] * nw));
+    if (d < 64u) rbuf[d] = nv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (d < 64u) {
+        uint pair = d & 31u;
+        float freq = pow(rope_theta, -2.0f * float(pair) / 64.0f);
+        float ang = float(positions[s]) * freq;
+        float cs = cos(ang);
+        float sn = sin(ang);
+        float x0 = rbuf[pair];
+        float x1 = rbuf[pair + 32u];
+        nv = (d < 32u) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
+    }
+    if (is_q) {
+        q_out[(s * 16u + h) * 256u + d] = bfloat(nv);
+    } else {
+        const size_t dst = ((size_t)(prefix_tail + s) * 2u + (size_t)h) * 256u + d;
+        tail_k[dst] = bfloat(nv);
+        tail_v[dst] = all_proj[row_base + 8704u + h * 256u + d];
+        if (h == 0u && d < 128u) {
+            raw_k_out[s * 128u + d] = all_proj[row_base + raw_k_off + d];
+        }
+    }
+}
+
+kernel void q4_full_tree_sdpa_gate_paged(
+    const device bfloat* q_in [[buffer(0)]],
+    const device bfloat* hot_arena [[buffer(1)]],
+    const device bfloat* tail_k [[buffer(2)]],
+    const device bfloat* tail_v [[buffer(3)]],
+    const device uint* block_to_slot [[buffer(4)]],
+    const device bfloat* all_proj [[buffer(5)]],
+    const device int* row_parent [[buffer(6)]],
+    device bfloat* out [[buffer(7)]],
+    constant uint& S [[buffer(8)]],
+    constant uint& old_kv_len [[buffer(9)]],
+    constant uint& all_proj_cols [[buffer(10)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint d = tid3.x;
+    const uint sg = d >> 5u;
+    const uint lane = d & 31u;
+    const uint hk = tgid.x;
+    const uint s = tgid.y;
+    if (s >= S || hk >= 2u) return;
+
+    const uint h0 = hk * 8u;
+    float qd[8];
+    float acc[8];
+    #pragma unroll
+    for (uint q = 0u; q < 8u; ++q) {
+        qd[q] = float(q_in[(s * 16u + h0 + q) * 256u + d]) * 0.0625f;
+        acc[q] = 0.0f;
+    }
+
+    uint anc_mask = 0u;
+    int cur = int(s);
+    for (uint step = 0u; step < 8u && cur >= 0; ++step) {
+        anc_mask |= (1u << uint(cur));
+        cur = row_parent[cur];
+    }
+
+    threadgroup float4 shared4[8][8];
+    threadgroup float4 tg_p4[8];
+    threadgroup float tg_alpha[8];
+    threadgroup float tg_l[8];
+
+    float m_sg = -1e38f;
+    float l_sg = 0.0f;
+
+    const uint n_complete = old_kv_len >> 2u;
+    const uint prefix_tail = old_kv_len & 3u;
+    for (uint b = 0u; b < n_complete; ++b) {
+        const size_t slot_base = (size_t)block_to_slot[b] * 4096u;
+        const device bfloat* k_blk = hot_arena + slot_base;
+        const device bfloat* v_blk = k_blk + 2048u;
+        const float k0 = float(k_blk[(0u * 2u + hk) * 256u + d]);
+        const float k1 = float(k_blk[(1u * 2u + hk) * 256u + d]);
+        const float k2 = float(k_blk[(2u * 2u + hk) * 256u + d]);
+        const float k3 = float(k_blk[(3u * 2u + hk) * 256u + d]);
+        #pragma unroll
+        for (uint q = 0u; q < 8u; ++q) {
+            float4 p4 = float4(
+                simd_sum(qd[q] * k0),
+                simd_sum(qd[q] * k1),
+                simd_sum(qd[q] * k2),
+                simd_sum(qd[q] * k3));
+            if (lane == 0u) shared4[q][sg] = p4;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            float4 v = (lane < 8u) ? shared4[sg][lane] : float4(0.0f);
+            float4 sc4 = float4(simd_sum(v.x), simd_sum(v.y), simd_sum(v.z), simd_sum(v.w));
+            if (lane == 0u) {
+                float m_blk = max(max(sc4.x, sc4.y), max(sc4.z, sc4.w));
+                float m_new = max(m_sg, m_blk);
+                float alpha = exp(m_sg - m_new);
+                float4 p4 = float4(
+                    exp(sc4.x - m_new),
+                    exp(sc4.y - m_new),
+                    exp(sc4.z - m_new),
+                    exp(sc4.w - m_new));
+                l_sg = l_sg * alpha + (p4.x + p4.y + p4.z + p4.w);
+                m_sg = m_new;
+                tg_alpha[sg] = alpha;
+                tg_p4[sg] = p4;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float v0 = float(v_blk[(0u * 2u + hk) * 256u + d]);
+        const float v1 = float(v_blk[(1u * 2u + hk) * 256u + d]);
+        const float v2 = float(v_blk[(2u * 2u + hk) * 256u + d]);
+        const float v3 = float(v_blk[(3u * 2u + hk) * 256u + d]);
+        #pragma unroll
+        for (uint q = 0u; q < 8u; ++q) {
+            float alpha = tg_alpha[q];
+            float4 p4 = tg_p4[q];
+            acc[q] = acc[q] * alpha + p4.x * v0 + p4.y * v1 + p4.z * v2 + p4.w * v3;
+        }
+    }
+
+    const uint tail_total = prefix_tail + S;
+    for (uint ti = 0u; ti < tail_total; ++ti) {
+        if (ti >= prefix_tail && ((anc_mask & (1u << (ti - prefix_tail))) == 0u)) continue;
+        const size_t t_off = ((size_t)ti * 2u + (size_t)hk) * 256u + d;
+        const float k0 = float(tail_k[t_off]);
+        #pragma unroll
+        for (uint q = 0u; q < 8u; ++q) {
+            float psum = simd_sum(qd[q] * k0);
+            if (lane == 0u) shared4[q][sg].x = psum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            float v = (lane < 8u) ? shared4[sg][lane].x : 0.0f;
+            float score = simd_sum(v);
+            if (lane == 0u) {
+                float m_new = max(m_sg, score);
+                float alpha = exp(m_sg - m_new);
+                float p = exp(score - m_new);
+                l_sg = l_sg * alpha + p;
+                m_sg = m_new;
+                tg_alpha[sg] = alpha;
+                tg_p4[sg].x = p;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float v0 = float(tail_v[t_off]);
+        #pragma unroll
+        for (uint q = 0u; q < 8u; ++q) {
+            acc[q] = acc[q] * tg_alpha[q] + tg_p4[q].x * v0;
+        }
+    }
+
+    if (lane == 0u) tg_l[sg] = l_sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma unroll
+    for (uint q = 0u; q < 8u; ++q) {
+        const uint h = h0 + q;
+        bfloat a_val = bfloat(acc[q] / tg_l[q]);
+        float g = float(all_proj[s * all_proj_cols + h * 512u + 256u + d]);
+        bfloat gs = bfloat(1.0f / (1.0f + exp(-g)));
+        out[(s * 16u + h) * 256u + d] = bfloat(float(a_val) * float(gs));
+    }
+}
+
+kernel void q4_full_qsa_tree_sdpa_split_paged(
+    const device bfloat* q_in [[buffer(0)]],
+    const device bfloat* hot_arena [[buffer(1)]],
+    const device bfloat* tail_k [[buffer(2)]],
+    const device bfloat* tail_v [[buffer(3)]],
+    const device int* row_parent [[buffer(4)]],
+    const device int* top_blocks [[buffer(5)]],
+    const device uint* slot_table [[buffer(6)]],
+    device float* part_o [[buffer(7)]],
+    device float2* part_ml [[buffer(8)]],
+    constant uint& S [[buffer(9)]],
+    constant uint& old_kv_len [[buffer(10)]],
+    constant uint& n_complete [[buffer(11)]],
+    constant uint& block_topk [[buffer(12)]],
+    constant uint& slot_table_direct [[buffer(13)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint sg = tid3.x >> 5u;
+    const uint lane = tid3.x & 31u;
+    const uint d0 = lane * 8u;
+    const uint hk = tgid.x;
+    const uint s = tgid.y;
+    const uint sp = tgid.z;
+    if (s >= S || hk >= 2u || sp >= 8u) return;
+
+    const uint h_a = hk * 8u + sg * 2u;
+    const uint h_b = h_a + 1u;
+    const device bfloat4* qa_ptr = (const device bfloat4*)(q_in + (s * 16u + h_a) * 256u + d0);
+    const device bfloat4* qb_ptr = (const device bfloat4*)(q_in + (s * 16u + h_b) * 256u + d0);
+    float4 q0a = float4(qa_ptr[0]) * 0.0625f;
+    float4 q0b = float4(qa_ptr[1]) * 0.0625f;
+    float4 q1a = float4(qb_ptr[0]) * 0.0625f;
+    float4 q1b = float4(qb_ptr[1]) * 0.0625f;
+    float4 acc0a = float4(0.0f), acc0b = float4(0.0f);
+    float4 acc1a = float4(0.0f), acc1b = float4(0.0f);
+
+    const device int* tb = top_blocks + (size_t)s * (size_t)block_topk;
+    float m0 = -1e38f, l0 = 0.0f;
+    float m1 = -1e38f, l1 = 0.0f;
+
+    const uint b_start = (sp * block_topk) >> 3u;
+    const uint b_end = ((sp + 1u) * block_topk) >> 3u;
+    for (uint bi = b_start; bi < b_end; ++bi) {
+        const uint slot = (slot_table_direct != 0u)
+            ? slot_table[(size_t)s * (size_t)block_topk + bi]
+            : slot_table[(uint)tb[bi]];
+        const device bfloat* k_blk = hot_arena + (size_t)slot * 4096u;
+        const device bfloat* v_blk = k_blk + 2048u;
+        float sc0[4], sc1[4];
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const device bfloat4* kp = (const device bfloat4*)(k_blk + (size_t)(j * 2u + hk) * 256u + d0);
+            float4 ka = float4(kp[0]);
+            float4 kb = float4(kp[1]);
+            sc0[j] = simd_sum(dot(q0a, ka) + dot(q0b, kb));
+            sc1[j] = simd_sum(dot(q1a, ka) + dot(q1b, kb));
+        }
+        float alpha0 = 0.0f, alpha1 = 0.0f;
+        float4 p0 = float4(0.0f), p1 = float4(0.0f);
+        if (lane == 0u) {
+            float mb0 = max(max(sc0[0], sc0[1]), max(sc0[2], sc0[3]));
+            float mn0 = max(m0, mb0);
+            alpha0 = exp(m0 - mn0);
+            p0 = float4(exp(sc0[0] - mn0), exp(sc0[1] - mn0), exp(sc0[2] - mn0), exp(sc0[3] - mn0));
+            l0 = l0 * alpha0 + (p0.x + p0.y + p0.z + p0.w);
+            m0 = mn0;
+
+            float mb1 = max(max(sc1[0], sc1[1]), max(sc1[2], sc1[3]));
+            float mn1 = max(m1, mb1);
+            alpha1 = exp(m1 - mn1);
+            p1 = float4(exp(sc1[0] - mn1), exp(sc1[1] - mn1), exp(sc1[2] - mn1), exp(sc1[3] - mn1));
+            l1 = l1 * alpha1 + (p1.x + p1.y + p1.z + p1.w);
+            m1 = mn1;
+        }
+        alpha0 = simd_broadcast_first(alpha0);
+        p0 = simd_broadcast_first(p0);
+        alpha1 = simd_broadcast_first(alpha1);
+        p1 = simd_broadcast_first(p1);
+
+        acc0a *= alpha0; acc0b *= alpha0;
+        acc1a *= alpha1; acc1b *= alpha1;
+        float p0a[4] = { p0.x, p0.y, p0.z, p0.w };
+        float p1a[4] = { p1.x, p1.y, p1.z, p1.w };
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const device bfloat4* vp = (const device bfloat4*)(v_blk + (size_t)(j * 2u + hk) * 256u + d0);
+            float4 va = float4(vp[0]);
+            float4 vb = float4(vp[1]);
+            acc0a = fma(p0a[j], va, acc0a);
+            acc0b = fma(p0a[j], vb, acc0b);
+            acc1a = fma(p1a[j], va, acc1a);
+            acc1b = fma(p1a[j], vb, acc1b);
+        }
+    }
+
+    if (sp == 7u) {
+        uint anc_mask = 0u;
+        int cur = int(s);
+        for (uint step = 0u; step < 8u && cur >= 0; ++step) {
+            anc_mask |= (1u << uint(cur));
+            cur = row_parent[cur];
+        }
+        const uint prefix_tail = old_kv_len - n_complete * 4u;
+        const uint tail_total = prefix_tail + S;
+        for (uint ti = 0u; ti < tail_total; ++ti) {
+            if (ti >= prefix_tail && ((anc_mask & (1u << (ti - prefix_tail))) == 0u)) continue;
+            const size_t t_off = ((size_t)ti * 2u + (size_t)hk) * 256u + d0;
+            const device bfloat4* kp = (const device bfloat4*)(tail_k + t_off);
+            float4 ka = float4(kp[0]);
+            float4 kb = float4(kp[1]);
+            float s0 = simd_sum(dot(q0a, ka) + dot(q0b, kb));
+            float s1 = simd_sum(dot(q1a, ka) + dot(q1b, kb));
+            float alpha0 = 0.0f, p0 = 0.0f, alpha1 = 0.0f, p1 = 0.0f;
+            if (lane == 0u) {
+                float mn0 = max(m0, s0);
+                alpha0 = exp(m0 - mn0);
+                p0 = exp(s0 - mn0);
+                l0 = l0 * alpha0 + p0;
+                m0 = mn0;
+
+                float mn1 = max(m1, s1);
+                alpha1 = exp(m1 - mn1);
+                p1 = exp(s1 - mn1);
+                l1 = l1 * alpha1 + p1;
+                m1 = mn1;
+            }
+            alpha0 = simd_broadcast_first(alpha0);
+            p0 = simd_broadcast_first(p0);
+            alpha1 = simd_broadcast_first(alpha1);
+            p1 = simd_broadcast_first(p1);
+            const device bfloat4* vp = (const device bfloat4*)(tail_v + t_off);
+            float4 va = float4(vp[0]);
+            float4 vb = float4(vp[1]);
+            acc0a = fma(p0, va, acc0a * alpha0);
+            acc0b = fma(p0, vb, acc0b * alpha0);
+            acc1a = fma(p1, va, acc1a * alpha1);
+            acc1b = fma(p1, vb, acc1b * alpha1);
+        }
+    }
+
+    const size_t slot_a = ((size_t)s * 16u + (size_t)h_a) * 8u + (size_t)sp;
+    const size_t slot_b = ((size_t)s * 16u + (size_t)h_b) * 8u + (size_t)sp;
+    if (lane == 0u) {
+        part_ml[slot_a] = float2(m0, l0);
+        part_ml[slot_b] = float2(m1, l1);
+    }
+    device float4* oa = (device float4*)(part_o + slot_a * 256u + d0);
+    device float4* ob = (device float4*)(part_o + slot_b * 256u + d0);
+    oa[0] = acc0a; oa[1] = acc0b;
+    ob[0] = acc1a; ob[1] = acc1b;
+}
+
 kernel void q4_kv_compact(
     device bfloat* k_slab [[buffer(0)]],
     device bfloat* v_slab [[buffer(1)]],

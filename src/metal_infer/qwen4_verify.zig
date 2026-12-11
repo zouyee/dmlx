@@ -91,16 +91,24 @@ pub const Qwen4GdnStateView = extern struct {
 };
 
 pub const Qwen4FullStateView = extern struct {
-    k_slab_ptr: ?*anyopaque,
-    v_slab_ptr: ?*anyopaque,
-    slab_nbytes: usize,
+    k_slab_ptr: ?*anyopaque = null,
+    v_slab_ptr: ?*anyopaque = null,
+    slab_nbytes: usize = 0,
     old_kv_len: i32,
-    kv_cap: i32,
+    kv_cap: i32 = 0,
     qsa_n_complete: i32 = 0,
     qsa_block_topk: i32 = 0,
+    paged_arena_ptr: ?*anyopaque = null,
+    paged_arena_nbytes: usize = 0,
+    paged_tail_k_ptr: ?*anyopaque = null,
+    paged_tail_v_ptr: ?*anyopaque = null,
+    paged_tail_nbytes: usize = 0,
+    paged_block_to_slot: ?[*]const u32 = null,
+    paged_has_cold: i32 = 0,
 };
 
 pub const Qwen4PlePrepFn = ?*const fn (?*anyopaque, ?*anyopaque, ?[*]i32) callconv(.c) c_int;
+pub const Qwen4QsaResolveFn = ?*const fn (?*anyopaque, i32, [*]const i32, i32, i32, [*]u32) callconv(.c) c_int;
 
 pub const Qwen4VerifyInputs = extern struct {
     embed_bf16: ?*const anyopaque,
@@ -119,6 +127,8 @@ pub const Qwen4VerifyInputs = extern struct {
     gdn_states: [*]const Qwen4GdnStateView,
     full_states: [*]const Qwen4FullStateView,
     skip_argmax: i32 = 0,
+    qsa_resolve_cb: Qwen4QsaResolveFn = null,
+    qsa_resolve_ctx: ?*anyopaque = null,
 };
 
 pub const Qwen4VerifyOutputs = extern struct {

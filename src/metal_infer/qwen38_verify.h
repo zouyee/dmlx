@@ -92,7 +92,29 @@ typedef struct {
     size_t slab_nbytes;
     int32_t old_kv_len;
     int32_t kv_cap;
+    // Optional zero-copy 16 KiB-aligned paged KV fields (NULL when using dense slab).
+    void *paged_arena_ptr;
+    size_t paged_arena_nbytes;
+    void *paged_tail_k_ptr;
+    void *paged_tail_v_ptr;
+    size_t paged_tail_nbytes;
+    int32_t *paged_slot_table;     // [paged_num_active_blocks] hot slot IDs
+    int32_t paged_num_active_blocks;
+    int32_t paged_tail_len;        // committed tail tokens (0..7)
+    int32_t paged_has_cold;        // 1 if cold SSD blocks exist -> invoke quest_resolve_cb
+    int32_t paged_layer_idx;
 } Qwen38AttnStateView;
+
+// Callback invoked ONLY when `paged_has_cold != 0` at a FullAttn layer:
+// receives roped `q8_bf16` ([24, 8, 256] bf16), selects Quest Top-K blocks,
+// faults cold blocks via `preadv + GCD`, and returns `out_slot_table` + `out_num_active`.
+typedef int (*Qwen38QuestResolveFn)(
+    void *user_ctx,
+    int32_t layer_idx,
+    const void *q8_bf16,
+    int32_t **out_slot_table,
+    int32_t *out_num_active
+);
 
 typedef struct {
     const uint32_t *token_ids;    // [L]
@@ -102,6 +124,8 @@ typedef struct {
     int32_t compute_argmax;       // 1 = compute greedy argmax[L] inside same CB
     const Qwen38GdnStateView *gdn_states;   // [48] in layer order
     const Qwen38AttnStateView *attn_states; // [16] in layer order
+    Qwen38QuestResolveFn quest_resolve_cb;  // NULL when no cold SSD blocks
+    void *quest_resolve_ctx;
 } Qwen38VerifyInputs;
 
 typedef struct {

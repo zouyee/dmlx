@@ -190,9 +190,19 @@ pub const PrefixStore = struct {
             dst.len = src.len;
             dst.start = src.start;
             dst.offset = src.offset;
-            dst.keys = try retainOptional(src.keys);
-            dst.values = try retainOptional(src.values);
-            for (0..4) |i| dst.kv_quant[i] = try retainOptional(src.kv_quant[i]);
+            if (src.paged) |p| {
+                if (p.total_len > 0) {
+                    const mat = try p.materializeRange(0, p.total_len);
+                    dst.keys = mat.k;
+                    dst.values = mat.v;
+                    dst.len = p.total_len;
+                    dst.start = 0;
+                }
+            } else {
+                dst.keys = try retainOptional(src.keys);
+                dst.values = try retainOptional(src.values);
+                for (0..4) |i| dst.kv_quant[i] = try retainOptional(src.kv_quant[i]);
+            }
             // A convolution state is a view of the whole convolution window;
             // a compact copy keeps the entry from holding that buffer.
             for (0..4) |i| if (src.conv[i]) |s| {
