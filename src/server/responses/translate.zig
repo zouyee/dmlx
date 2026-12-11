@@ -23,6 +23,48 @@ const utils_mod = @import("../utils.zig");
 
 const jsonEscapeInto = utils_mod.jsonEscapeInto;
 
+/// Prefix for base64-encoded compaction summaries stored in `encrypted_content`.
+/// Stateless/ZDR-compatible: survives server restarts and round-trips through
+/// subsequent `POST /v1/responses` calls.
+pub const compaction_prefix = "dmlx_cmp_v1:";
+
+const compact_prompt =
+    "Produce a concise, lossless handoff summary of the conversation above so work can continue seamlessly. " ++
+    "Preserve: (1) user goals and constraints, (2) key decisions and file paths or symbols inspected/modified, " ++
+    "(3) command/test results and errors, and (4) pending next steps. " ++
+    "Output plain markdown only; do not call tools.";
+
+/// Encode a UTF-8 summary into the opaque `encrypted_content` string emitted by
+/// `POST /v1/responses/compact`. Caller owns the returned slice.
+pub fn encodeCompactionContent(allocator: std.mem.Allocator, summary: []const u8) ![]u8 {
+    const enc = std.base64.standard.Encoder;
+    const b64_len = enc.calcSize(summary.len);
+    var out = try allocator.alloc(u8, compaction_prefix.len + b64_len);
+    @memcpy(out[0..compaction_prefix.len], compaction_prefix);
+    _ = enc.encode(out[compaction_prefix.len..], summary);
+    return out;
+}
+
+/// Decode a `type: "compaction"` item's `encrypted_content`. Decodes our own
+/// `dmlx_cmp_v1:` base64 payloads; for foreign opaque blobs returns a safe
+/// placeholder so clients remain functional. Caller owns the returned slice.
+pub fn decodeCompactionContent(allocator: std.mem.Allocator, encrypted: []const u8) ![]u8 {
+    if (std.mem.startsWith(u8, encrypted, compaction_prefix)) {
+        const b64 = encrypted[compaction_prefix.len..];
+        const dec = std.base64.standard.Decoder;
+        if (dec.calcSizeForSlice(b64)) |size| {
+            const out = try allocator.alloc(u8, size);
+            errdefer allocator.free(out);
+            if (dec.decode(out, b64)) |_| {
+                return out;
+            } else |_| {
+                allocator.free(out);
+            }
+        } else |_| {}
+    }
+    return allocator.dupe(u8, "[Prior compacted conversation context (opaque)]");
+}
+
 pub const TranslateOutcome = union(enum) {
     /// Translated request, ready to feed into the chat-completions flow.
     ok: struct {
@@ -452,13 +494,170 @@ fn translateInputItem(
         if (std.mem.eql(u8, ts, "function_call_output")) {
             return translateFunctionCallOutputItem(allocator, messages, obj, first);
         }
+        if (std.mem.eql(u8, ts, "compaction")) {
+            return translateCompactionItem(allocator, messages, obj, first);
+        }
         // Reasoning items echo server-side thinking the local model never
         // produced (or produced as plain text); dropping them keeps the
         // conversation faithful without inventing content.
         if (std.mem.eql(u8, ts, "reasoning")) return null;
-        return try invalidRequestFmt(allocator, "unsupported input item type '{s}' (supported: message, function_call, function_call_output)", .{ts});
+        return try invalidRequestFmt(allocator, "unsupported input item type '{s}' (supported: message, function_call, function_call_output, compaction)", .{ts});
     }
     return translateMessageItem(allocator, messages, obj, first);
+}
+
+/// Append a `type: "compaction"` item back into the chat history as a compact
+/// assistant summary message so subsequent Responses turns preserve context.
+fn translateCompactionItem(
+    allocator: std.mem.Allocator,
+    messages: *std.ArrayList(u8),
+    obj: std.json.ObjectMap,
+    first: *bool,
+) !?TranslateOutcome {
+    const enc = switch (obj.get("encrypted_content") orelse
+        return try invalidRequest(allocator, "compaction item is missing 'encrypted_content'")) {
+        .string => |s| s,
+        else => return try invalidRequest(allocator, "compaction 'encrypted_content' must be a string"),
+    };
+    const decoded = try decodeCompactionContent(allocator, enc);
+    defer allocator.free(decoded);
+
+    if (!first.*) try messages.append(allocator, ',');
+    first.* = false;
+    try messages.appendSlice(allocator, "{\"role\":\"assistant\",\"content\":\"[Compacted conversation summary]\\n");
+    try jsonEscapeInto(messages, allocator, decoded);
+    try messages.appendSlice(allocator, "\"}");
+    return null;
+}
+
+/// Translate a `POST /v1/responses/compact` request body into a non-streaming
+/// summarization chat-completions request. Preserves `instructions` as the
+/// leading system message so `sys_prefix_snaps` hits cleanly.
+pub fn translateCompactRequest(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+    default_model: []const u8,
+) !TranslateOutcome {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
+        return invalidRequest(allocator, "request body is not valid JSON");
+    };
+    defer parsed.deinit();
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return invalidRequest(allocator, "request body must be a JSON object"),
+    };
+
+    var it = obj.iterator();
+    while (it.next()) |kv| {
+        const name = kv.key_ptr.*;
+        if (std.mem.eql(u8, name, "model") or
+            std.mem.eql(u8, name, "input") or
+            std.mem.eql(u8, name, "instructions") or
+            std.mem.eql(u8, name, "max_output_tokens") or
+            std.mem.eql(u8, name, "tools") or
+            std.mem.eql(u8, name, "store")) continue;
+        var is_ignored = false;
+        for (ignored_fields) |f| {
+            if (std.mem.eql(u8, name, f)) {
+                is_ignored = true;
+                break;
+            }
+        }
+        if (!is_ignored) {
+            for (rejected_fields) |rf| {
+                if (std.mem.eql(u8, name, rf.name)) {
+                    return invalidRequestFmt(allocator, "unsupported field '{s}': {s}", .{ name, rf.reason });
+                }
+            }
+            return invalidRequestFmt(allocator, "unsupported field '{s}' in /v1/responses/compact", .{name});
+        }
+    }
+
+    var model: []const u8 = default_model;
+    if (obj.get("model")) |m| {
+        switch (m) {
+            .string => |s| model = s,
+            .null => {},
+            else => return invalidRequest(allocator, "'model' must be a string"),
+        }
+    }
+
+    const input = obj.get("input") orelse
+        return invalidRequest(allocator, "missing required field 'input' (string or array of message items)");
+
+    var instructions: ?[]const u8 = null;
+    if (obj.get("instructions")) |v| {
+        switch (v) {
+            .string => |s| instructions = s,
+            .null => {},
+            else => return invalidRequest(allocator, "'instructions' must be a string"),
+        }
+    }
+
+    var max_tokens: u64 = 1024;
+    if (obj.get("max_output_tokens")) |v| {
+        switch (v) {
+            .integer => |n| {
+                if (n <= 0) return invalidRequest(allocator, "'max_output_tokens' must be a positive integer");
+                max_tokens = @intCast(n);
+            },
+            .null => {},
+            else => return invalidRequest(allocator, "'max_output_tokens' must be an integer"),
+        }
+    }
+
+    var messages = std.ArrayList(u8).empty;
+    defer messages.deinit(allocator);
+    try messages.append(allocator, '[');
+    var first = true;
+
+    if (instructions) |inst| {
+        try messages.appendSlice(allocator, "{\"role\":\"system\",\"content\":\"");
+        try jsonEscapeInto(&messages, allocator, inst);
+        try messages.appendSlice(allocator, "\"}");
+        first = false;
+    }
+
+    switch (input) {
+        .string => |s| {
+            if (!first) try messages.append(allocator, ',');
+            try messages.appendSlice(allocator, "{\"role\":\"user\",\"content\":\"");
+            try jsonEscapeInto(&messages, allocator, s);
+            try messages.appendSlice(allocator, "\"}");
+            first = false;
+        },
+        .array => |arr| {
+            for (arr.items) |item| {
+                if (try translateInputItem(allocator, &messages, item, &first)) |err_outcome| {
+                    return err_outcome;
+                }
+            }
+        },
+        else => return invalidRequest(allocator, "'input' must be a string or array of items"),
+    }
+
+    if (!first) try messages.append(allocator, ',');
+    try messages.appendSlice(allocator, "{\"role\":\"user\",\"content\":\"");
+    try jsonEscapeInto(&messages, allocator, compact_prompt);
+    try messages.appendSlice(allocator, "\"}]");
+
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "{\"model\":\"");
+    try jsonEscapeInto(&out, allocator, model);
+    try out.appendSlice(allocator, "\",\"messages\":");
+    try out.appendSlice(allocator, messages.items);
+    var num_buf: [64]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&num_buf, ",\"max_tokens\":{d}", .{max_tokens}));
+    try out.appendSlice(allocator, ",\"temperature\":0.2,\"stream\":false}");
+
+    return .{ .ok = .{
+        .body = try out.toOwnedSlice(allocator),
+        .model = try allocator.dupe(u8, model),
+        .stream = false,
+        .store = false,
+        .has_tools = false,
+    } };
 }
 
 /// Append a message item (role + content) to the chat messages array.
@@ -919,4 +1118,56 @@ test "translateRequest rejects max_output_tokens overflow" {
     );
     defer parsed.deinit();
     try std.testing.expectEqual(@as(i64, 4294967295), parsed.value.object.get("max_tokens").?.integer);
+}
+
+test "compaction content encode/decode round-trip and translateInputItem" {
+    const allocator = std.testing.allocator;
+    const summary = "Goal: add compact endpoint.\nFiles: src/server/http.zig";
+    const enc = try encodeCompactionContent(allocator, summary);
+    defer allocator.free(enc);
+    try std.testing.expect(std.mem.startsWith(u8, enc, compaction_prefix));
+
+    const dec = try decodeCompactionContent(allocator, enc);
+    defer allocator.free(dec);
+    try std.testing.expectEqualStrings(summary, dec);
+
+    // Foreign opaque blob falls back to safe placeholder.
+    const foreign = try decodeCompactionContent(allocator, "gAAAAABpM0Yj-opaque");
+    defer allocator.free(foreign);
+    try std.testing.expect(std.mem.indexOf(u8, foreign, "opaque") != null);
+
+    // Subsequent POST /v1/responses passing compaction item back in input.
+    const req = try std.fmt.allocPrint(allocator,
+        \\{{"input":[{{"type":"compaction","id":"cmp_1","encrypted_content":"{s}"}},{{"role":"user","content":"continue"}}]}}
+    , .{enc});
+    defer allocator.free(req);
+    var parsed = try expectTranslateOk(allocator, req);
+    defer parsed.deinit();
+    const msgs = parsed.value.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), msgs.len);
+    try std.testing.expectEqualStrings("assistant", msgs[0].object.get("role").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, msgs[0].object.get("content").?.string, "src/server/http.zig") != null);
+    try std.testing.expectEqualStrings("user", msgs[1].object.get("role").?.string);
+}
+
+test "translateCompactRequest preserves instructions and appends summary prompt" {
+    const allocator = std.testing.allocator;
+    const req =
+        \\{"model":"qwen4","instructions":"You are a coding agent.","input":[{"role":"user","content":"fix bug"},{"role":"assistant","content":"done"}]}
+    ;
+    const outcome = try translateCompactRequest(allocator, req, "default-m");
+    defer outcome.deinit(allocator);
+    const ok = switch (outcome) {
+        .ok => |o| o,
+        .err => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(!ok.stream);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, ok.body, .{});
+    defer parsed.deinit();
+    const msgs = parsed.value.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), msgs.len);
+    try std.testing.expectEqualStrings("system", msgs[0].object.get("role").?.string);
+    try std.testing.expectEqualStrings("You are a coding agent.", msgs[0].object.get("content").?.string);
+    try std.testing.expectEqualStrings("user", msgs[3].object.get("role").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, msgs[3].object.get("content").?.string, "handoff summary") != null);
 }

@@ -325,7 +325,7 @@ fn handleRequest(
         try utils_mod.jsonEscapeInto(&escaped_model, allocator, std.fs.path.basename(server_config.model_path));
         const root_json = try std.fmt.allocPrint(
             allocator,
-            "{{\"service\":\"dmlx\",\"status\":\"ok\",\"model\":\"{s}\",\"endpoints\":[\"/v1/chat/completions\",\"/v1/responses\",\"/v1/messages\",\"/v1/models\",\"/health\"]}}",
+            "{{\"service\":\"dmlx\",\"status\":\"ok\",\"model\":\"{s}\",\"endpoints\":[\"/v1/chat/completions\",\"/v1/responses\",\"/v1/responses/compact\",\"/v1/messages\",\"/v1/models\",\"/health\"]}}",
             .{escaped_model.items},
         );
         defer allocator.free(root_json);
@@ -362,6 +362,30 @@ fn handleRequest(
         engine.requestShutdown();
         status_code = 200;
         try writeJsonResponse(connection, io, 200, "{\"status\":\"shutting_down\"}");
+    } else if (std.mem.startsWith(u8, request, "POST /v1/responses/compact ") or
+        std.mem.startsWith(u8, request, "POST /v1/responses/compact?"))
+    {
+        if (state.reclaimAndCheckPressure() == .critical) {
+            status_code = 503;
+            try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"System memory pressure high — server is shedding load. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_pressure\"}}");
+            return;
+        }
+        memory_mod.enforceMemoryLimit(
+            if (state.model_pool) |*pool| pool else null,
+            null,
+            server_config.memory_config,
+        ) catch {
+            status_code = 503;
+            try writeJsonResponse(connection, io, 503, "{\"error\":{\"message\":\"Memory limit exceeded — server is under memory pressure. Please retry later.\",\"type\":\"server_error\",\"code\":\"memory_limit_exceeded\"}}");
+            return;
+        };
+        if (std.mem.find(u8, request, "\r\n\r\n")) |header_end| {
+            const body = request[header_end + 4 ..];
+            try responses_mod.handleResponsesCompact(allocator, io, state, connection, server_config, body, &status_code);
+        } else {
+            status_code = 400;
+            try writeJsonResponse(connection, io, 400, "{\"error\":\"bad_request\"}");
+        }
     } else if (std.mem.startsWith(u8, request, "POST /v1/responses")) {
         // OpenAI Responses API — minimal compatibility layer (translation
         // onto the chat-completions machinery; see responses.zig).

@@ -36,10 +36,12 @@ pub const format = @import("format.zig");
 
 pub const TranslateOutcome = translate.TranslateOutcome;
 pub const translateRequest = translate.translateRequest;
+pub const translateCompactRequest = translate.translateCompactRequest;
 pub const ResponseStatus = format.ResponseStatus;
 pub const statusForFinishReason = format.statusForFinishReason;
 pub const formatResponseJson = format.formatResponseJson;
 pub const buildResponseObject = format.buildResponseObject;
+pub const buildCompactionObject = format.buildCompactionObject;
 pub const buildFailedResponseObject = format.buildFailedResponseObject;
 
 const ServerConfig = config_mod.ServerConfig;
@@ -122,6 +124,52 @@ pub fn handleResponses(
     if (translated.store) try state.response_store.put(resp_id, response_json);
     status_out.* = 200;
     try http_mod.writeJsonResponse(connection, io, 200, response_json);
+}
+
+/// Handle `POST /v1/responses/compact` — stateless context compaction for
+/// Codex and OpenAI Responses API clients. Summarizes `input` into a single
+/// `type: "compaction"` output item whose `encrypted_content` round-trips back
+/// into subsequent `POST /v1/responses` calls.
+pub fn handleResponsesCompact(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    state: *ServerState,
+    connection: std.Io.net.Stream,
+    server_config: ServerConfig,
+    body: []const u8,
+    status_out: *u16,
+) !void {
+    const default_model = std.fs.path.basename(server_config.model_path);
+    const outcome = try translate.translateCompactRequest(allocator, body, default_model);
+    defer outcome.deinit(allocator);
+    const translated = switch (outcome) {
+        .err => |err_body| {
+            status_out.* = 400;
+            try http_mod.writeJsonResponse(connection, io, 400, err_body);
+            return;
+        },
+        .ok => |o| o,
+    };
+
+    const resp_id = try randomHexId(allocator, io, "resp_");
+    defer allocator.free(resp_id);
+    const cmp_id = try randomHexId(allocator, io, "cmp_");
+    defer allocator.free(cmp_id);
+
+    const chat_response = try openai_mod.generateChatCompletion(allocator, io, state, connection, translated.body, server_config);
+    defer allocator.free(chat_response);
+
+    if (std.mem.startsWith(u8, std.mem.trimStart(u8, chat_response, " \t\r\n"), "{\"error\":")) {
+        const status = errorBodyStatus(allocator, chat_response);
+        status_out.* = status;
+        try http_mod.writeJsonResponse(connection, io, status, chat_response);
+        return;
+    }
+
+    const compact_json = try format.buildCompactionObject(allocator, chat_response, resp_id, cmp_id);
+    defer allocator.free(compact_json);
+    status_out.* = 200;
+    try http_mod.writeJsonResponse(connection, io, 200, compact_json);
 }
 
 /// HTTP status for a chat-path error body: 500 for server_error, else 400.

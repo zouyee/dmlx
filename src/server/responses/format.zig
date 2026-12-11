@@ -14,6 +14,7 @@
 ///     (`arguments` stays a JSON string, per the Responses convention).
 const std = @import("std");
 const utils_mod = @import("../utils.zig");
+const translate = @import("translate.zig");
 
 const jsonEscapeInto = utils_mod.jsonEscapeInto;
 
@@ -195,6 +196,58 @@ pub fn buildResponseObject(
     try output.append(allocator, ']');
 
     return formatResponseJson(allocator, resp_id, created, model, output.items, finish, input_tokens, cached_input_tokens, output_tokens);
+}
+
+/// Wrap a successful chat-completion summarization body into an OpenAI
+/// `response.compaction` object returned by `POST /v1/responses/compact`.
+/// Caller owns the returned slice.
+pub fn buildCompactionObject(
+    allocator: std.mem.Allocator,
+    chat_body: []const u8,
+    resp_id: []const u8,
+    cmp_id: []const u8,
+) ![]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, chat_body, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+
+    const created: u64 = @intCast(obj.get("created").?.integer);
+    const choice = obj.get("choices").?.array.items[0].object;
+    const message = choice.get("message").?.object;
+    const summary: []const u8 = switch (message.get("content") orelse .null) {
+        .string => |s| s,
+        else => "",
+    };
+    const usage = obj.get("usage").?.object;
+    const input_tokens: usize = @intCast(usage.get("prompt_tokens").?.integer);
+    const output_tokens: usize = @intCast(usage.get("completion_tokens").?.integer);
+    const cached_input_tokens: usize = blk: {
+        const details = usage.get("prompt_tokens_details") orelse break :blk 0;
+        if (details != .object) break :blk 0;
+        const ct = details.object.get("cached_tokens") orelse break :blk 0;
+        if (ct != .integer or ct.integer < 0) break :blk 0;
+        break :blk @intCast(ct.integer);
+    };
+
+    const encrypted = try translate.encodeCompactionContent(allocator, summary);
+    defer allocator.free(encrypted);
+
+    var esc_enc = std.ArrayList(u8).empty;
+    defer esc_enc.deinit(allocator);
+    try jsonEscapeInto(&esc_enc, allocator, encrypted);
+
+    return std.fmt.allocPrint(allocator,
+        \\{{"id":"{s}","object":"response.compaction","created_at":{d},"output":[{{"id":"{s}","type":"compaction","encrypted_content":"{s}"}}],"usage":{{"input_tokens":{d},"input_tokens_details":{{"cached_tokens":{d}}},"output_tokens":{d},"output_tokens_details":{{"reasoning_tokens":0}},"total_tokens":{d}}}}}
+    , .{
+        resp_id,
+        created,
+        cmp_id,
+        esc_enc.items,
+        input_tokens,
+        cached_input_tokens,
+        output_tokens,
+        input_tokens + output_tokens,
+    });
 }
 
 /// Wrap a FAILED chat-path error body in a failed Responses object (status
@@ -429,4 +482,32 @@ test "SSE payload builders escape content" {
     const done = try itemDonePayload(allocator, "resp_1", "{\"type\":\"function_call\"}", 2);
     defer allocator.free(done);
     try std.testing.expect(std.mem.indexOf(u8, done, "\"output_index\":2") != null);
+}
+
+test "buildCompactionObject emits response.compaction schema with decodable encrypted_content" {
+    const allocator = std.testing.allocator;
+    const chat =
+        \\{"id":"chatcmpl-c1","object":"chat.completion","created":1764967971,"model":"qwen4","choices":[{"index":0,"message":{"role":"assistant","content":"Summary: fixed bug in http.zig"},"finish_reason":"stop"}],"usage":{"prompt_tokens":500,"prompt_tokens_details":{"cached_tokens":400},"completion_tokens":42,"total_tokens":542}}
+    ;
+    const body = try buildCompactionObject(allocator, chat, "resp_c1", "cmp_c1");
+    defer allocator.free(body);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqualStrings("resp_c1", obj.get("id").?.string);
+    try std.testing.expectEqualStrings("response.compaction", obj.get("object").?.string);
+    try std.testing.expectEqual(@as(i64, 1764967971), obj.get("created_at").?.integer);
+    const output = obj.get("output").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), output.len);
+    const item = output[0].object;
+    try std.testing.expectEqualStrings("cmp_c1", item.get("id").?.string);
+    try std.testing.expectEqualStrings("compaction", item.get("type").?.string);
+    const decoded = try translate.decodeCompactionContent(allocator, item.get("encrypted_content").?.string);
+    defer allocator.free(decoded);
+    try std.testing.expectEqualStrings("Summary: fixed bug in http.zig", decoded);
+    const usage = obj.get("usage").?.object;
+    try std.testing.expectEqual(@as(i64, 500), usage.get("input_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 400), usage.get("input_tokens_details").?.object.get("cached_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 42), usage.get("output_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 542), usage.get("total_tokens").?.integer);
 }
