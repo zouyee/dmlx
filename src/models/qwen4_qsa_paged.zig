@@ -164,16 +164,33 @@ pub const Qwen4PagedKV = struct {
         const k_u16: [*]const u16 = @ptrCast(@alignCast(k_raw));
         const v_u16: [*]const u16 = @ptrCast(@alignCast(v_raw));
 
-        var block_buf: [bf16_block_bytes]u8 align(16) = undefined;
-        const blk_u16: [*]u16 = @ptrCast(@alignCast(&block_buf));
+        var t: usize = 0;
+        while (t < s) {
+            // Fast direct-to-slot prefill path: pack 4 tokens straight into a HotPool slot (1 copy instead of 3).
+            if (!defer_block_commit and self.tail_len == 0 and t + compress_ratio <= s) {
+                const direct = try self.store.appendBlockDirect();
+                const blk_u16: [*]u16 = @ptrCast(@alignCast(direct.dst.ptr));
+                const k_dst = blk_u16[0..kv_block_half_elems];
+                const v_dst = blk_u16[kv_block_half_elems .. kv_block_half_elems * 2];
+                for (0..compress_ratio) |ti| {
+                    const tok_off = ti * kv_token_elems;
+                    for (0..n_kv_heads) |h| {
+                        const src_off = (h * s + (t + ti)) * head_dim;
+                        @memcpy(k_dst[tok_off + h * head_dim .. tok_off + (h + 1) * head_dim], k_u16[src_off .. src_off + head_dim]);
+                        @memcpy(v_dst[tok_off + h * head_dim .. tok_off + (h + 1) * head_dim], v_u16[src_off .. src_off + head_dim]);
+                    }
+                }
+                self.total_tokens += compress_ratio;
+                t += compress_ratio;
+                continue;
+            }
 
-        for (0..s) |t| {
             if (!defer_block_commit and self.tail_len == compress_ratio) {
-                try self.flushOneTailBlock(blk_u16, &block_buf);
+                try self.flushOneTailBlock();
             }
             if (self.tail_len >= max_tail_tokens) {
                 // Only reachable if caller appended > max_tail_tokens with defer_block_commit=true.
-                try self.flushOneTailBlock(blk_u16, &block_buf);
+                try self.flushOneTailBlock();
             }
             const dst_off = self.tail_len * kv_token_elems;
             for (0..n_kv_heads) |h| {
@@ -189,9 +206,10 @@ pub const Qwen4PagedKV = struct {
             }
             self.tail_len += 1;
             self.total_tokens += 1;
+            t += 1;
 
             if (!defer_block_commit and self.tail_len == compress_ratio) {
-                try self.flushOneTailBlock(blk_u16, &block_buf);
+                try self.flushOneTailBlock();
             }
         }
     }
@@ -210,10 +228,8 @@ pub const Qwen4PagedKV = struct {
         self.tail_len = @intCast(new_len - committed_tokens);
         self.total_tokens = new_len;
 
-        var block_buf: [bf16_block_bytes]u8 align(16) = undefined;
-        const blk_u16: [*]u16 = @ptrCast(@alignCast(&block_buf));
         while (self.tail_len >= compress_ratio) {
-            try self.flushOneTailBlock(blk_u16, &block_buf);
+            try self.flushOneTailBlock();
         }
     }
 
@@ -242,10 +258,11 @@ pub const Qwen4PagedKV = struct {
         try self.commitTo(pre_offset + @as(i32, @intCast(accepted_path.len)));
     }
 
-    fn flushOneTailBlock(self: *Qwen4PagedKV, blk_u16: [*]u16, block_buf: *[bf16_block_bytes]u8) !void {
+    fn flushOneTailBlock(self: *Qwen4PagedKV) !void {
+        const direct = try self.store.appendBlockDirect();
+        const blk_u16: [*]u16 = @ptrCast(@alignCast(direct.dst.ptr));
         @memcpy(blk_u16[0..kv_block_half_elems], self.tail_k[0..kv_block_half_elems]);
         @memcpy(blk_u16[kv_block_half_elems .. kv_block_half_elems * 2], self.tail_v[0..kv_block_half_elems]);
-        _ = try self.store.appendBlock(block_buf);
 
         const rem = self.tail_len - compress_ratio;
         if (rem > 0) {
@@ -366,9 +383,6 @@ pub const Qwen4PagedKV = struct {
         const k_out = self.gather_k_buf.items;
         const v_out = self.gather_v_buf.items;
         const mask_out = self.gather_mask_buf.items;
-        @memset(k_out, 0);
-        @memset(v_out, 0);
-        @memset(mask_out, false);
 
         var req_cursor: usize = 0;
         for (0..s_u) |row| {
@@ -422,6 +436,7 @@ pub const Qwen4PagedKV = struct {
                     try self.copySingleToken(cand, k_out, v_out, row, sel_len, pos);
                 } else {
                     mask_out[row * sel_len + pos] = false;
+                    zeroSingleToken(k_out, v_out, row, sel_len, pos);
                 }
             }
         }
@@ -475,9 +490,6 @@ pub const Qwen4PagedKV = struct {
         const k_out = self.gather_k_buf.items;
         const v_out = self.gather_v_buf.items;
         const mask_out = self.gather_mask_buf.items;
-        @memset(k_out, 0);
-        @memset(v_out, 0);
-        @memset(mask_out, false);
 
         for (0..s_u) |row| {
             for (0..bk_u) |bi| {
@@ -508,6 +520,8 @@ pub const Qwen4PagedKV = struct {
                 mask_out[row * sel_len + pos] = valid;
                 if (valid) {
                     try self.copySingleToken(pre_u + t_idx, k_out, v_out, row, sel_len, pos);
+                } else {
+                    zeroSingleToken(k_out, v_out, row, sel_len, pos);
                 }
             }
         }
@@ -520,6 +534,20 @@ pub const Qwen4PagedKV = struct {
         errdefer v_arr.deinit();
         const m_arr = try Array.fromData(self.allocator, bool, mask_out, &mask_shape);
         return .{ .k_sel = k_arr, .v_sel = v_arr, .v_mask = m_arr };
+    }
+
+    fn zeroSingleToken(
+        k_out: []u16,
+        v_out: []u16,
+        row: usize,
+        sel_len: usize,
+        pos: usize,
+    ) void {
+        for (0..n_kv_heads) |h| {
+            const dst = ((row * n_kv_heads + h) * sel_len + pos) * head_dim;
+            @memset(k_out[dst .. dst + head_dim], 0);
+            @memset(v_out[dst .. dst + head_dim], 0);
+        }
     }
 
     fn copySingleToken(

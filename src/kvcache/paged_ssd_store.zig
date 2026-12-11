@@ -523,10 +523,15 @@ pub const PagedTieredKVStore = struct {
         return self.arena[start .. start + self.config.block_bytes];
     }
 
-    /// Appends one immutable logical block into HotPool, flushing cold blocks to SSD
-    /// only when HotPool reaches capacity. Returns the new logical `block_id`.
-    pub fn appendBlock(self: *PagedTieredKVStore, data: []const u8) Error!u32 {
-        if (data.len != self.config.block_bytes) return error.BlockSizeMismatch;
+    pub const DirectBlock = struct {
+        block_id: u32,
+        dst: []u8,
+    };
+
+    /// Reserves a new logical block directly inside a 16 KiB-aligned HotPool slot so
+    /// callers (e.g. prefill packers) can write the packed KV block in one pass with
+    /// zero intermediate staging buffer or extra memcpy.
+    pub fn appendBlockDirect(self: *PagedTieredKVStore) Error!DirectBlock {
         const slot = try self.acquireSlot();
         const block_id: u32 = @intCast(self.blocks.items.len);
         self.blocks.append(self.allocator, .{
@@ -537,12 +542,21 @@ pub const PagedTieredKVStore = struct {
             .step_pin = false,
         }) catch {
             self.free_slots.appendAssumeCapacity(slot);
+            if (self.config.shared_budget) |sb| sb.subBytes(self.config.block_bytes);
             return error.OutOfMemory;
         };
         self.slot_owner[slot] = block_id;
-        @memcpy(self.slotSlice(slot), data);
         self.updateTailPins();
-        return block_id;
+        return .{ .block_id = block_id, .dst = self.slotSlice(slot) };
+    }
+
+    /// Appends one immutable logical block into HotPool, flushing cold blocks to SSD
+    /// only when HotPool reaches capacity. Returns the new logical `block_id`.
+    pub fn appendBlock(self: *PagedTieredKVStore, data: []const u8) Error!u32 {
+        if (data.len != self.config.block_bytes) return error.BlockSizeMismatch;
+        const direct = try self.appendBlockDirect();
+        @memcpy(direct.dst, data);
+        return direct.block_id;
     }
 
     /// Appends `count` contiguous blocks (e.g. from a prefill chunk) and returns the first `block_id`.
