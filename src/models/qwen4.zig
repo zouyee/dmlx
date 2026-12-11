@@ -1635,6 +1635,20 @@ pub const Qwen4FullAttn = struct {
                 const p = try allocator.create(qsa_paged.Qwen4PagedKV);
                 errdefer allocator.destroy(p);
                 p.* = try qsa_paged.Qwen4PagedKV.init(allocator, pcfg);
+                errdefer p.deinit();
+                // If state was restored from a legacy slab prefix snapshot, hydrate `paged` seamlessly.
+                if (state.offset > 0 and state.k_cache != null and state.v_cache != null) {
+                    var k_prev = try ops.slice(ctx, state.k_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.offset, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                    defer k_prev.deinit();
+                    var v_prev = try ops.slice(ctx, state.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.offset, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                    defer v_prev.deinit();
+                    try p.appendTokens(ctx, k_prev, v_prev, false);
+                    state.k_cache.?.deinit();
+                    state.v_cache.?.deinit();
+                    state.k_cache = null;
+                    state.v_cache = null;
+                    state.kv_cap = 0;
+                }
                 state.paged = p;
                 state.paged_allocator = allocator;
             }

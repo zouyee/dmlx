@@ -91,7 +91,9 @@ pub const Qwen4PagedKV = struct {
         const layers = @max(@as(usize, 1), cfg.num_full_layers);
         const per_layer_bytes = (cfg.hot_budget_mb * 1024 * 1024) / layers;
         const hot_slots = @max(cfg.min_hot_slots_per_layer, per_layer_bytes / bf16_block_bytes);
-        const pin_slots = @min(cfg.tail_pin_slots, hot_slots / 2);
+        // Ensure at least `512` unpinned slots remain for one QSA top-k (512 blocks) resolve step.
+        const max_pin = if (hot_slots > 512) hot_slots - 512 else 0;
+        const pin_slots = @min(cfg.tail_pin_slots, max_pin);
 
         var store = try PagedTieredKVStore.init(allocator, .{
             .block_bytes = bf16_block_bytes,
@@ -294,28 +296,36 @@ pub const Qwen4PagedKV = struct {
         const blocks_needed: usize = @min(@as(usize, n_blocks), (len_u + compress_ratio - 1) / compress_ratio);
 
         if (blocks_needed > 0) {
-            try self.req_buf.resize(self.allocator, blocks_needed);
-            try self.slot_buf.resize(self.allocator, blocks_needed);
-            const req = self.req_buf.items;
-            const slots = self.slot_buf.items;
-            for (0..blocks_needed) |b| req[b] = @intCast(b);
-            try self.store.resolveBlocks(req, slots);
+            // Resolve in chunks <= unpinned hot capacity so even tiny HotPools never hit HotPoolTooSmall.
+            const max_chunk = @max(@as(usize, 1), self.store.config.hot_slots / 2);
+            var b_start: usize = 0;
+            while (b_start < blocks_needed) {
+                const chunk = @min(max_chunk, blocks_needed - b_start);
+                try self.req_buf.resize(self.allocator, chunk);
+                try self.slot_buf.resize(self.allocator, chunk);
+                const req = self.req_buf.items;
+                const slots = self.slot_buf.items;
+                for (0..chunk) |ci| req[ci] = @intCast(b_start + ci);
+                try self.store.resolveBlocks(req, slots);
 
-            for (0..blocks_needed) |b| {
-                const raw = self.store.slotSliceConst(slots[b]);
-                const u16_ptr: [*]const u16 = @ptrCast(@alignCast(raw.ptr));
-                const k_blk = u16_ptr[0..kv_block_half_elems];
-                const v_blk = u16_ptr[kv_block_half_elems .. kv_block_half_elems * 2];
-                for (0..compress_ratio) |ti| {
-                    const tok = b * compress_ratio + ti;
-                    if (tok >= len_u) break;
-                    for (0..n_kv_heads) |h| {
-                        const src = ti * kv_token_elems + h * head_dim;
-                        const dst = (h * len_u + tok) * head_dim;
-                        @memcpy(k_out[dst .. dst + head_dim], k_blk[src .. src + head_dim]);
-                        @memcpy(v_out[dst .. dst + head_dim], v_blk[src .. src + head_dim]);
+                for (0..chunk) |ci| {
+                    const b = b_start + ci;
+                    const raw = self.store.slotSliceConst(slots[ci]);
+                    const u16_ptr: [*]const u16 = @ptrCast(@alignCast(raw.ptr));
+                    const k_blk = u16_ptr[0..kv_block_half_elems];
+                    const v_blk = u16_ptr[kv_block_half_elems .. kv_block_half_elems * 2];
+                    for (0..compress_ratio) |ti| {
+                        const tok = b * compress_ratio + ti;
+                        if (tok >= len_u) break;
+                        for (0..n_kv_heads) |h| {
+                            const src = ti * kv_token_elems + h * head_dim;
+                            const dst = (h * len_u + tok) * head_dim;
+                            @memcpy(k_out[dst .. dst + head_dim], k_blk[src .. src + head_dim]);
+                            @memcpy(v_out[dst .. dst + head_dim], v_blk[src .. src + head_dim]);
+                        }
                     }
                 }
+                b_start += chunk;
             }
         }
 
@@ -364,16 +374,6 @@ pub const Qwen4PagedKV = struct {
         const n_store_blocks = self.store.blockCount();
         const committed_toks: usize = @as(usize, n_store_blocks) * compress_ratio;
 
-        // Collect all block IDs that reside in `store` (vs uncommitted tail blocks) for one batched resolve.
-        self.req_buf.clearRetainingCapacity();
-        try self.req_buf.ensureTotalCapacity(self.allocator, top_b_flat.len + s_u);
-        for (top_b_flat) |bid| {
-            if (bid < n_store_blocks) self.req_buf.appendAssumeCapacity(bid);
-        }
-        try self.slot_buf.resize(self.allocator, self.req_buf.items.len);
-        const resolved_slots = self.slot_buf.items;
-        try self.store.resolveBlocks(self.req_buf.items, resolved_slots);
-
         const base_n = bk_u * compress_ratio;
         const sel_len = base_n + compress_ratio;
         const total_kv_elems = s_u * n_kv_heads * sel_len * head_dim;
@@ -384,15 +384,26 @@ pub const Qwen4PagedKV = struct {
         const v_out = self.gather_v_buf.items;
         const mask_out = self.gather_mask_buf.items;
 
-        var req_cursor: usize = 0;
+        // Resolve per query row (<= 512 blocks) so HotPool only needs `bk` unpinned slots regardless of S.
         for (0..s_u) |row| {
+            const row_top_b = top_b_flat[row * bk_u .. (row + 1) * bk_u];
+            self.req_buf.clearRetainingCapacity();
+            try self.req_buf.ensureTotalCapacity(self.allocator, bk_u);
+            for (row_top_b) |bid| {
+                if (bid < n_store_blocks) self.req_buf.appendAssumeCapacity(bid);
+            }
+            try self.slot_buf.resize(self.allocator, self.req_buf.items.len);
+            const resolved_slots = self.slot_buf.items;
+            try self.store.resolveBlocks(self.req_buf.items, resolved_slots);
+
             const q_pos: usize = @intCast(q_start + @as(i32, @intCast(row)));
             const n_complete = (q_pos + 1) / compress_ratio;
             const tail_start = n_complete * compress_ratio;
 
             // 1. Copy the `bk` selected 4-token blocks.
+            var req_cursor: usize = 0;
             for (0..bk_u) |bi| {
-                const bid = top_b_flat[row * bk_u + bi];
+                const bid = row_top_b[bi];
                 if (bid < n_store_blocks) {
                     const slot = resolved_slots[req_cursor];
                     req_cursor += 1;
@@ -479,10 +490,6 @@ pub const Qwen4PagedKV = struct {
         const tb_ptr: [*]const u32 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(tb_c.inner) orelse return error.NullTensorData));
         const top_b_flat = tb_ptr[0 .. s_u * bk_u];
 
-        try self.slot_buf.resize(self.allocator, top_b_flat.len);
-        const resolved_slots = self.slot_buf.items;
-        try self.store.resolveBlocks(top_b_flat, resolved_slots);
-
         const total_kv_elems = s_u * n_kv_heads * sel_len * head_dim;
         try self.gather_k_buf.resize(self.allocator, total_kv_elems);
         try self.gather_v_buf.resize(self.allocator, total_kv_elems);
@@ -491,9 +498,14 @@ pub const Qwen4PagedKV = struct {
         const v_out = self.gather_v_buf.items;
         const mask_out = self.gather_mask_buf.items;
 
+        // Resolve per tree row (<= 512 blocks) so HotPool never hits HotPoolTooSmall even at 64 MiB budget.
+        try self.slot_buf.resize(self.allocator, bk_u);
+        const row_slots = self.slot_buf.items;
         for (0..s_u) |row| {
+            const row_top_b = top_b_flat[row * bk_u .. (row + 1) * bk_u];
+            try self.store.resolveBlocks(row_top_b, row_slots);
             for (0..bk_u) |bi| {
-                const slot = resolved_slots[row * bk_u + bi];
+                const slot = row_slots[bi];
                 const raw = self.store.slotSliceConst(slot);
                 const u16_ptr: [*]const u16 = @ptrCast(@alignCast(raw.ptr));
                 const k_blk = u16_ptr[0..kv_block_half_elems];

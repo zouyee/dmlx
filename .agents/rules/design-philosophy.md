@@ -41,6 +41,13 @@ Java I/O is shallow: requires composing multiple stream classes.
 - Don't repeat what the code already shows
 - Write interface comments BEFORE implementation
 
+### 6. Architecture-First Multi-Model Coverage
+
+- Before implementing any memory, KV-cache, attention, I/O, or speculative-decoding optimization, map its applicability across **all flagship model families** (`Qwen4`, `Qwen3.8`, `Inkling-2-Mini`, `DeepSeek V4`, etc.) first.
+- Push shared mechanics downward into **model-agnostic core modules** (e.g. `src/kvcache/`, `src/engine/`, `src/metal_infer/`) and keep per-model integration as thin adapters.
+- Avoid one-off single-model hacks that create misaligned optimizations, incomplete model coverage, or duplicated engineering work; explicitly state which models are covered now vs. queued next and why.
+- **Never sacrifice single-model peak performance for artificial abstraction**: keep model-specific Metal kernels, layout tricks, and hardware fast-paths (e.g., QSA, GDN, ANE, DSpine) in thin per-model adapters while sharing the underlying infrastructure.
+
 ## Red Flags
 
 | Signal | Meaning |
@@ -50,6 +57,7 @@ Java I/O is shallow: requires composing multiple stream classes.
 | Pass-Through Method | Method just forwards to another |
 | Vague Name | Name too generic (`data`, `result`, `tmp`) |
 | Comment Repeats Code | Waste of space |
+| Single-Model Silo | Optimization duplicated or locked to one model when it belongs in shared infrastructure |
 
 ## Design It Twice
 
@@ -62,3 +70,4 @@ For any important decision, conceive at least two approaches before choosing.
 - [ ] Is complexity pushed to callers?
 - [ ] Does this comment explain WHY, not WHAT?
 - [ ] Are names precise and consistent?
+- [ ] Did we audit multi-model coverage (`Qwen4` / `Qwen3.8` / `Inkling` / `DeepSeek V4`) and put shared logic in model-agnostic modules?

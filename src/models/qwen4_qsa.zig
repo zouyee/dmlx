@@ -1382,6 +1382,33 @@ pub fn sparseAttentionPaged(
         return fast_mod.scaledDotProductAttention(ctx, q_rope, dense.k, dense.v, attn_scale, mask_mode, null, null);
     }
 
+    // Prefill fast-path (S > 16, kv_len <= 32768): materialize dense KV once for this chunk
+    // and run GPU `sparseAttention` (avoids 128x 16-query CPU gather copies & 13 GB MLX lazy graph bloat).
+    if (s > 16 and kv_len <= 32768) {
+        var dense = try paged.materializeDenseKV(kv_len);
+        defer dense.deinit();
+        return sparseAttention(
+            allocator,
+            ctx,
+            q_rope,
+            dense.k,
+            dense.v,
+            q_idx_raw,
+            q_layernorm,
+            block_k,
+            q_start_offset,
+            kv_len,
+            attn_scale,
+            compress_ratio,
+            block_topk,
+            idx_n_heads,
+            idx_head_dim,
+            rotary_dims,
+            rope_theta,
+            rms_norm_eps,
+        );
+    }
+
     // Compute per-query block scores `[S, n_blocks]` f32 on GPU.
     var scores = try computeBlockScores(
         ctx,
@@ -1498,6 +1525,8 @@ pub fn sparseAttentionPaged(
         var attn_b = try fast_mod.scaledDotProductAttention(ctx, q_t, gathered.k_sel, gathered.v_sel, attn_scale, "", gathered.v_mask, null);
         defer attn_b.deinit();
         batch_outs[bi] = try ops.transposeAxes(ctx, attn_b, &[_]i32{ 2, 1, 0, 3 });
+        // Evaluate each ultra-long (>32K) prefill micro-batch so MLX does not accumulate multi-GB lazy buffers.
+        if (s > 16) try eval_mod.eval(batch_outs[bi]);
         built += 1;
     }
 
