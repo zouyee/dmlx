@@ -51,18 +51,23 @@ Every production model + drafter in `dmlx` must follow the **Native Metal + ANE*
 1. **Native Metal single-CB target verify & pair verify (`src/metal_infer/<arch>_verify.m`)**:
    - Fuse the entire verify pass (`L = 2..8` solo and `4 + 4 = 8` weight-shared pair) into a **single `MTLCommandBuffer`**, eliminating MLX graph/dispatch overhead.
    - Keep **one shared `MTLCommandQueue`** with zero cross-queue `MTLEvent`s (separate commit queues + events add DRAM contention and stall overhead).
-   - **Q4 dense GEMMs**: Use `CT=2, NSG=4` (`16 cols/TG`, K-split) for `M <= 8` (`CT=4` doubles register/TG-mem pressure; zero K-split starves 20-core occupancy).
-   - **MoE + Hyper-Connection fusion**: Fuse `hc_combine + rmsnorm` into a single pass (`q4_moe_hc_combine_rmsnorm`), keep `q4_moe_gu_swiglu_sg8` + `q4_moe_down_sg8` saturated at DRAM BW, and use `simd_broadcast_first` in recurrent/GDN state commit kernels.
-   - **Concurrent `commit_tree` (solo only)**: Overlap independent per-layer KV/GDN commits with a concurrent Metal compute encoder on solo rounds (keep serial encoder on pair rounds where shared scratch buffers require ordering).
+   - **Q4 dense GEMMs**: Use `CT=2, NSG=4` (`16 cols/TG`, K-split) or `BN=32` `uint4` MMA for `M <= 8` (`CT=4` doubles register/TG-mem pressure; zero K-split starves 20-core occupancy). Fuse multi-output projections (e.g., `Q + K + V` `in_proj`) into a single dispatch to avoid wave quantization on small grids.
+   - **MoE & mixed quantization**: Fuse `hc_combine + rmsnorm` into a single pass (`q4_moe_hc_combine_rmsnorm`), keep `q4_moe_gu_swiglu_sg8` + `q4_moe_down_sg8` saturated at DRAM BW, and use `simd_broadcast_first` in recurrent/GDN state commit kernels. For NVFP4/MXFP8 MoE (e.g., Inkling2), use `few_rows`-style 1-token-at-a-time `xv` loops (`TG=(32, 2, 1)`, `nv_pair` + `nv_scale_x`, `half` intermediate activations, per-projection `LW=16/8`) to prevent register spilling, and coalesce low-rank `[G, 2H, R]` reads across lanes (e.g., 16 lanes × `float4` per channel for `R=64`).
+   - **Concurrent `commit_tree` (solo only)**: Overlap independent per-layer KV/GDN/conv commits with a concurrent Metal compute encoder on solo rounds (keep serial encoder on pair rounds where shared scratch buffers require ordering).
+   - **Native single-pass lossless sampler (`<arch>_native_sample_logits`)**: For models where MLX `accept_gpu` adds multi-millisecond overhead (e.g., Inkling2 `7.1 -> 0.3 ms`), lower the coupled keyed Gumbel-Max (`temperature`, `top_p`, `top_k`) sampler directly into the native Metal verify engine. Note: verify GPU DVFS behavior on dense models (e.g., Qwen3.8) when removing all MLX queue activity during decode.
    - **Sparse/QSA attention**: Reuse `block_k` across 8 heads/rows and register-cache top-k indices (`NSPLIT=8`, not `16`).
    - Expose `final_normed_bf16` (shared Metal buffer) so sampled rounds can lazily run `lm_head` without re-running the backbone, and gate `p_lm_s1/s2` behind `!inp->skip_argmax`.
    - Overlap async host/pread PLE prep (`ple_prep_cb`) with Layer 0 GPU execution when PLE/disk-backed tables are present.
+   - **Build-cache note**: When modifying embedded MSL headers (`src/metal_infer/*_kernels.h`), `touch` the including `.m` file so Zig's build cache reliably recompiles the kernel string.
 2. **Native Metal single-CB drafter (`src/metal_infer/dflash2_native.m`)**:
    - Run `observe_decode`, `observe_decode_pair` (weight-shared single-CB), `draft_front`, and `draft_front_pair` (`M = 16` weight-shared across Slot A + Slot B, compact `M_lm <= 8` head) entirely in Native Metal with zero-copy ring SDPA.
+   - Share `MTLDevice`, `MTLCommandQueue`, and `lm_head` buffers from the native verify engine via `<arch>_native_get_shared_ctx` to avoid duplicate ~230 MB `lm_head` residency and cross-queue sync stalls.
    - Fuse QKV projections (`df2_qkv_qmm_k2048` / `_m16`), QK norm + RoPE (`df2_qk_norm_rope_fused`), and 3D `gid.z` 2-slot conv prepare/finish dispatches to minimize command-encoder launch count.
    - Keep host tree selection zero-alloc with lazy bf16 codebook reads (`selectTreeBestFirstHostDirect`, SIMD `@Vector(8, f32)` dot product) instead of eagerly gathering all `P * K` candidates per round.
-3. **ANE offload (`src/metal_infer/<arch>_ane.m`)**:
-   - Offload compute-heavy, bandwidth-friendly dense projections during prefill (e.g., GDN `in_proj_all`, shared expert, `o_proj` / `out_proj`) to CoreML/ANE when `seq_len >= ane_min_tokens`, verifying relative RMS error (`rel_rms < 0.03`) and prefill speedup on 2K/8K prompts.
+3. **ANE offload (`src/metal_infer/<arch>_ane.m`) — Prefill only**:
+   - **Scope**: Offload compute-bound dense projections during **prefill** (`seq_len >= ane_min_tokens`, e.g., `in_proj`, `o_proj`, shared expert) to resident CoreML/ANE int8 IOSurface programs with `MTLSharedEvent` GPU↔ANE overlap, verifying relative RMS error (`rel_rms < 0.03`) and prefill TTFT speedup on 2K/8K prompts.
+   - **Why prefill-only**: Decode (`L = 1..8`) is DRAM-bandwidth bound on the same unified memory bus shared by GPU and ANE, and ANE int8 weights are 2× larger than 4-bit GPU weights — never offload small-batch decode to ANE.
+   - **Loop/shared-layer bonus**: For Loop Transformers (e.g., Inkling2 physical layers `4..19` visited 2–3× per prefill), cache/reuse the requantized int8 weights across visits.
    - Keep ANE engines resident across requests so prefill offload has zero reload latency.
 4. **KV quantization**:
    - Support 8-bit or 4-bit KV slabs (`DMLX_QWEN4_KV_BITS=8` / `--kv-bits 4`) so 128K–256K contexts fit cleanly in 32–48 GB unified memory.

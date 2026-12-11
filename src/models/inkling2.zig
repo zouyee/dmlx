@@ -29,6 +29,120 @@ const generation = @import("../generation.zig");
 const moe_kernel = @import("inkling2_moe_kernel.zig");
 const kernels = @import("inkling2_kernels.zig");
 const verify_qmm = @import("verify_qmm.zig");
+const qwen4_ane_mod = @import("../metal_infer/qwen4_ane.zig");
+const ane_split_mod = @import("../metal_infer/ane_split.zig");
+const q38_nv = @import("../metal_infer/qwen38_verify.zig");
+
+const ink2_ane_qrg_mil = @embedFile("../metal_infer/inkling2_ane_qrg.mil");
+const ink2_ane_out_mil = @embedFile("../metal_infer/inkling2_ane_out.mil");
+const ink2_ane_qrg_out_dim: u32 = 6560;
+const ink2_ane_qrg_valid_rows: i32 = 6552;
+
+var ink2_ane_unpack_kernel: ?c.c.mlx_fast_metal_kernel = null;
+
+fn ink2AneNoopDeleter(_: ?*anyopaque) callconv(.c) void {}
+
+const ink2_ane_unpack_source =
+    \\    const uint rows = (uint)params[0];
+    \\    const uint out_dim = (uint)params[1];
+    \\    const uint r_base = threadgroup_position_in_grid.x * 32u;
+    \\    const uint c_base = threadgroup_position_in_grid.y * 32u;
+    \\    const uint lane = thread_position_in_threadgroup.x;
+    \\    const uint sg = thread_position_in_threadgroup.y;
+    \\    threadgroup bfloat16_t tile[32][33];
+    \\    const uint r_in = r_base + lane;
+    \\    if (r_in < rows) {
+    \\        #pragma unroll
+    \\        for (uint k = 0u; k < 4u; ++k) {
+    \\            const uint lc = sg + k * 8u;
+    \\            const uint col_in = c_base + lc;
+    \\            tile[lane][lc] = (col_in < out_dim) ? bfloat16_t(float(y[(size_t)col_in * 2432u + r_in])) : bfloat16_t(0.0f);
+    \\        }
+    \\    }
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    const uint col = c_base + lane;
+    \\    if (col < out_dim) {
+    \\        #pragma unroll
+    \\        for (uint k = 0u; k < 4u; ++k) {
+    \\            const uint lr = sg + k * 8u;
+    \\            const uint r_out = r_base + lr;
+    \\            if (r_out < rows) {
+    \\                out[(size_t)r_out * (size_t)out_dim + col] = tile[lr][lane];
+    \\            }
+    \\        }
+    \\    }
+;
+
+const Ink2AneCtx = struct {
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    ane_qrg: *qwen4_ane_mod.Qwen4Ane,
+    ane_out: ?*qwen4_ane_mod.Qwen4Ane,
+    keep: *std.ArrayList(Array),
+    physical: usize,
+    logical: usize,
+    next_physical: ?usize,
+};
+
+fn ink2AnePrepare(ctx: EagerContext, eng: *qwen4_ane_mod.Qwen4Ane, layer_idx: c_int, set: c_int) !void {
+    if (qwen4_ane_mod.qwen4_ane_prepare(eng, layer_idx, set, ane_split_mod.commandBuffer(ctx.stream.inner)) != 0)
+        return error.Ink2AnePrepare;
+}
+
+fn ink2AneSubmit(allocator: std.mem.Allocator, ctx: EagerContext, eng: *qwen4_ane_mod.Qwen4Ane, half: c_int, set: c_int, x: Array, keep: *std.ArrayList(Array)) !void {
+    const xc = try shape_mod.contiguous(ctx, x);
+    try keep.append(allocator, xc);
+    try eval_mod.asyncEval(allocator, &[_]Array{xc});
+    const ptr = c.c.mlx_array_data_uint8(xc.inner) orelse return error.Ink2AneInput;
+    const rows: c_int = @intCast(x.shape()[1]);
+    if (qwen4_ane_mod.qwen4_ane_pack(eng, half, ptr, c.c.mlx_array_nbytes(xc.inner), rows, ane_split_mod.commandBuffer(ctx.stream.inner)) != 0)
+        return error.Ink2AnePack;
+    ane_split_mod.commit(ctx.stream.inner);
+    if (qwen4_ane_mod.qwen4_ane_queue(eng, half, set, rows) != 0)
+        return error.Ink2AneQueue;
+}
+
+fn ink2AneWait(ctx: EagerContext, eng: *qwen4_ane_mod.Qwen4Ane, half: c_int) !void {
+    if (qwen4_ane_mod.qwen4_ane_encode_wait(eng, half, ane_split_mod.commandBuffer(ctx.stream.inner)) != 0)
+        return error.Ink2AneWait;
+}
+
+fn ink2AneUnpack(allocator: std.mem.Allocator, ctx: EagerContext, eng: *qwen4_ane_mod.Qwen4Ane, half: c_int, rows: i32, out_dim: i32) !Array {
+    var y_bytes: usize = 0;
+    const y_ptr = qwen4_ane_mod.qwen4_ane_output(eng, half, &y_bytes);
+    const n: i32 = @intCast(y_bytes / 2);
+    const y = Array.fromHandle(c.c.mlx_array_new_data_managed(y_ptr, &[_]i32{n}, 1, c.c.MLX_FLOAT16, ink2AneNoopDeleter));
+    defer y.deinit();
+    if (ink2_ane_unpack_kernel == null) {
+        const in_vec = c.c.mlx_vector_string_new();
+        defer _ = c.c.mlx_vector_string_free(in_vec);
+        try c.check(c.c.mlx_vector_string_append_value(in_vec, "y"));
+        try c.check(c.c.mlx_vector_string_append_value(in_vec, "params"));
+        const out_vec = c.c.mlx_vector_string_new();
+        defer _ = c.c.mlx_vector_string_free(out_vec);
+        try c.check(c.c.mlx_vector_string_append_value(out_vec, "out"));
+        ink2_ane_unpack_kernel = c.c.mlx_fast_metal_kernel_new("dmlx_ink2_ane_unpack", in_vec, out_vec, ink2_ane_unpack_source, "", true, false);
+    }
+    var params = try Array.fromData(allocator, i32, &[_]i32{ rows, out_dim }, &[_]i32{2});
+    defer params.deinit();
+    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+    const rows_pad: i32 = @divTrunc(rows + 31, 32) * 32;
+    const col_grid: i32 = @divTrunc(out_dim + 31, 32) * 8;
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, rows_pad, col_grid, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 8, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, rows, out_dim }, 3, c.c.MLX_BFLOAT16));
+    const in_arr = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(in_arr);
+    try c.check(c.c.mlx_vector_array_append_value(in_arr, y.inner));
+    try c.check(c.c.mlx_vector_array_append_value(in_arr, params.inner));
+    var out_arr = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(out_arr);
+    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_arr, ink2_ane_unpack_kernel.?, in_arr, cfg, ctx.stream.inner));
+    var h = c.c.mlx_array_new();
+    try c.check(c.c.mlx_vector_array_get(&h, out_arr, 0));
+    return Array.fromHandle(h);
+}
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -3148,8 +3262,9 @@ pub const HiddenTap = struct {
         }
         if (count == 0) return null;
         if (count != self.rows.len) return error.IncompleteHiddenTap;
-        const arrays = try self.allocator.alloc(Array, count);
-        defer self.allocator.free(arrays);
+        const allocator = self.allocator;
+        const arrays = try allocator.alloc(Array, count);
+        defer allocator.free(arrays);
         for (self.rows, 0..) |row, i| arrays[i] = row.?;
         const joined = try shape_mod.concatenateAxis(ctx, arrays, 2);
         self.deinit();
@@ -3337,6 +3452,7 @@ const PreAttentionParts = struct {
     local: bool,
     debug: bool,
     tree: ?*const VerifyTree,
+    ane_ctx: ?*const Ink2AneCtx = null,
 };
 
 const PreAttentionOut = struct {
@@ -3603,26 +3719,83 @@ fn preAttention(ctx: EagerContext, p: *const PreAttentionParts) anyerror!PreAtte
     const normed_residual = inputs.normed_residual;
     errdefer normed_residual.deinit();
     const q_normed = inputs.q;
-    var projected = try attention.in_proj.project(ctx, q_normed, inputs.k orelse q_normed, inputs.v orelse q_normed, inputs.shared);
-    defer projected.deinit();
-    const q_proj = projected.q;
-    if (p.debug) try debugArray(ctx, "q_proj", q_proj);
-    const k_proj = try retainArray(projected.k);
+    var q_proj: Array = undefined;
+    var r_proj: Array = undefined;
+    var gate_proj: Array = undefined;
+    var sink_proj: Array = undefined;
+    var k_proj: Array = undefined;
+    var v_proj: Array = undefined;
+    var k_conv: ConvResult = undefined;
+    var v_conv: ConvResult = undefined;
+    if (p.ane_ctx) |ane| {
+        // Overlap ANE q_r_gate_sink ([6552, 2304]) with GPU K/V projections, K/V convs, and next-visit weight staging!
+        try ink2AneSubmit(ane.allocator, ctx, ane.ane_qrg, 0, @intCast(ane.logical & 1), q_normed, ane.keep);
+        const k_in = inputs.k orelse q_normed;
+        const v_in = inputs.v orelse q_normed;
+        const start_k = attention.in_proj.queryRows();
+        const start_v = start_k + attention.in_proj.keyRows();
+        k_proj = try attention.in_proj.applyRows(ctx, k_in, start_k, start_k + attention.in_proj.k);
+        errdefer k_proj.deinit();
+        const k_dyn: ?Array = if (attention.in_proj.k_dyn > 0)
+            try attention.in_proj.applyRows(ctx, k_in, start_k + attention.in_proj.k, start_v)
+        else
+            null;
+        defer if (k_dyn) |a| a.deinit();
+        v_proj = try attention.in_proj.applyRows(ctx, v_in, start_v, start_v + attention.in_proj.v);
+        errdefer v_proj.deinit();
+        const v_dyn: ?Array = if (attention.in_proj.v_dyn > 0)
+            try attention.in_proj.applyRows(ctx, v_in, start_v + attention.in_proj.v, start_v + attention.in_proj.valueRows())
+        else
+            null;
+        defer if (v_dyn) |a| a.deinit();
+        k_conv = try projectedConv(ctx, attention.k_sconv, k_proj, k_dyn, p.conv_k, @intCast(nkv), p.tree);
+        errdefer k_conv.deinit();
+        v_conv = try projectedConv(ctx, attention.v_sconv, v_proj, v_dyn, p.conv_v, @intCast(nkv), p.tree);
+        errdefer v_conv.deinit();
+        if (ane.next_physical) |next_phys| {
+            try ink2AnePrepare(ctx, ane.ane_qrg, @intCast(next_phys), @intCast((ane.logical + 1) & 1));
+        }
+        if (ane.ane_out) |ao| {
+            try ink2AnePrepare(ctx, ao, @intCast(ane.physical), @intCast(ane.logical & 1));
+        }
+        try ink2AneWait(ctx, ane.ane_qrg, 0);
+        const qrg = try ink2AneUnpack(ane.allocator, ctx, ane.ane_qrg, 0, L, start_k);
+        defer qrg.deinit();
+        var off: i32 = 0;
+        q_proj = try lastAxisSlice(ctx, qrg, off, attention.in_proj.q);
+        off += attention.in_proj.q;
+        r_proj = try lastAxisSlice(ctx, qrg, off, attention.in_proj.r);
+        off += attention.in_proj.r;
+        gate_proj = try lastAxisSlice(ctx, qrg, off, attention.in_proj.gate);
+        off += attention.in_proj.gate;
+        sink_proj = try lastAxisSlice(ctx, qrg, off, attention.in_proj.sink);
+    } else {
+        var projected = try attention.in_proj.project(ctx, q_normed, inputs.k orelse q_normed, inputs.v orelse q_normed, inputs.shared);
+        defer projected.deinit();
+        q_proj = try retainArray(projected.q);
+        r_proj = try retainArray(projected.r);
+        gate_proj = try retainArray(projected.gate);
+        sink_proj = try retainArray(projected.sink);
+        k_proj = try retainArray(projected.k);
+        v_proj = try retainArray(projected.v);
+        k_conv = try projectedConv(ctx, attention.k_sconv, k_proj, projected.k_dyn, p.conv_k, @intCast(nkv), p.tree);
+        v_conv = try projectedConv(ctx, attention.v_sconv, v_proj, projected.v_dyn, p.conv_v, @intCast(nkv), p.tree);
+    }
+    defer q_proj.deinit();
+    defer r_proj.deinit();
+    defer gate_proj.deinit();
+    defer sink_proj.deinit();
     errdefer k_proj.deinit();
-    if (p.debug) try debugArray(ctx, "k_proj", k_proj);
-    const v_proj = try retainArray(projected.v);
     errdefer v_proj.deinit();
-    if (p.debug) try debugArray(ctx, "v_proj", v_proj);
-    var k_conv = try projectedConv(ctx, attention.k_sconv, k_proj, projected.k_dyn, p.conv_k, @intCast(nkv), p.tree);
     defer k_conv.output.deinit();
     errdefer k_conv.state.deinit();
-    if (p.debug) try debugArray(ctx, "k_sconv", k_conv.output);
-    var v_conv = try projectedConv(ctx, attention.v_sconv, v_proj, projected.v_dyn, p.conv_v, @intCast(nkv), p.tree);
     defer v_conv.output.deinit();
     errdefer v_conv.state.deinit();
+    if (p.debug) try debugArray(ctx, "q_proj", q_proj);
+    if (p.debug) try debugArray(ctx, "k_proj", k_proj);
+    if (p.debug) try debugArray(ctx, "v_proj", v_proj);
+    if (p.debug) try debugArray(ctx, "k_sconv", k_conv.output);
     if (p.debug) try debugArray(ctx, "v_sconv", v_conv.output);
-
-    const r_proj = projected.r;
     if (p.debug) try debugArray(ctx, "r_proj", r_proj);
 
     var qt: Array = undefined;
@@ -3693,10 +3866,10 @@ fn preAttention(ctx: EagerContext, p: *const PreAttentionParts) anyerror!PreAtte
     else
         try ops.matmul(ctx, rel, if (L == 1) attention.rel_logits_proj_rev else attention.rel_logits_proj);
     errdefer position_bias.deinit();
-    const gate = try retainArray(projected.gate);
+    const gate = try retainArray(gate_proj);
     errdefer gate.deinit();
     if (p.debug) try debugArray(ctx, "gate_proj", gate);
-    const sinks = try retainArray(projected.sink);
+    const sinks = try retainArray(sink_proj);
     errdefer sinks.deinit();
     if (p.debug) try debugArray(ctx, "sink_proj", sinks);
     return .{
@@ -3738,6 +3911,7 @@ const PostAttentionParts = struct {
     cfg: *const Inkling2Config,
     debug: bool,
     tree: ?*const VerifyTree,
+    ane_ctx: ?*const Ink2AneCtx = null,
 };
 
 const PostAttentionOut = struct {
@@ -3776,7 +3950,14 @@ fn postAttention(ctx: EagerContext, p: *const PostAttentionParts) anyerror!PostA
         break :blk try ops.astype(ctx, gated, gate.dtype());
     } else try retainArray(attended_flat);
     defer gated_cast.deinit();
-    const attention_out = if (B * L == 1) try p.o_proj.applyRow(ctx, gated_cast) else try p.o_proj.apply(ctx, gated_cast);
+    const attention_out = if (p.ane_ctx) |ane| blk: {
+        if (ane.ane_out) |ao| {
+            try ink2AneSubmit(ane.allocator, ctx, ao, 0, @intCast(ane.logical & 1), gated_cast, ane.keep);
+            try ink2AneWait(ctx, ao, 0);
+            break :blk try ink2AneUnpack(ane.allocator, ctx, ao, 0, L, H);
+        }
+        break :blk try p.o_proj.apply(ctx, gated_cast);
+    } else if (B * L == 1) try p.o_proj.applyRow(ctx, gated_cast) else try p.o_proj.apply(ctx, gated_cast);
     errdefer attention_out.deinit();
     if (p.debug) try debugArray(ctx, "L0 attention", attention_out);
     if (B * L == 1 and p.tree == null and p.conv_attention != null and fusedUsable(ctx, .middle)) {
@@ -4037,6 +4218,10 @@ pub const Inkling2ServingModel = struct {
     /// Bits of global-visit KV rows: 8 for 8-bit affine, 0 for BF16. Set
     /// before the first forward.
     kv_bits: u8 = 0,
+    /// Resident ANE prefill engines (in_proj q_r_gate_sink [6552, 2304] & optional o_proj [2304, 3072]).
+    ane_qrg: ?*qwen4_ane_mod.Qwen4Ane = null,
+    ane_out: ?*qwen4_ane_mod.Qwen4Ane = null,
+    ane_min_tokens: usize = qwen4_ane_mod.min_rows,
 
     pub fn init(allocator: std.mem.Allocator, ctx: EagerContext, model_dir: []const u8, io: std.Io) !Inkling2ServingModel {
         const config_path = try std.fs.path.join(allocator, &.{ model_dir, "config.json" });
@@ -4050,10 +4235,175 @@ pub const Inkling2ServingModel = struct {
         const default_state = try allocator.create(state_mod.InklingSequenceState);
         errdefer allocator.destroy(default_state);
         default_state.* = try state_mod.InklingSequenceState.init(allocator, cfg.layer_visits.len);
-        return .{ .allocator = allocator, .ctx = ctx, .cfg = cfg, .weights = weights, .default_state = default_state, .active = default_state, .compiled_visits = std.AutoHashMap(u64, Closure).init(allocator) };
+        var model: Inkling2ServingModel = .{
+            .allocator = allocator,
+            .ctx = ctx,
+            .cfg = cfg,
+            .weights = weights,
+            .default_state = default_state,
+            .active = default_state,
+            .compiled_visits = std.AutoHashMap(u64, Closure).init(allocator),
+        };
+        if (std.c.getenv("DMLX_INKLING2_ANE_MIN_TOKENS")) |mt| {
+            const parsed = std.fmt.parseInt(usize, std.mem.span(mt), 10) catch qwen4_ane_mod.min_rows;
+            model.ane_min_tokens = @max(parsed, qwen4_ane_mod.min_rows);
+        }
+        const no_ane = if (std.c.getenv("DMLX_INKLING2_NO_ANE")) |v| v[0] == '1' else false;
+        if (!no_ane) {
+            const enable_out = if (std.c.getenv("DMLX_INKLING2_ANE_OUT")) |v| v[0] != '0' else true;
+            model.initAne(enable_out) catch |err| {
+                std.log.warn("[inkling2_ane] unavailable ({}); using pure GPU prefill", .{err});
+            };
+        }
+        return model;
+    }
+
+    pub fn disableAne(self: *Inkling2ServingModel) void {
+        if (self.ane_qrg != null or self.ane_out != null) {
+            _ = c.c.mlx_synchronize(self.ctx.stream.inner);
+        }
+        if (self.ane_qrg) |a| qwen4_ane_mod.qwen4_ane_destroy(a);
+        self.ane_qrg = null;
+        if (self.ane_out) |a| qwen4_ane_mod.qwen4_ane_destroy(a);
+        self.ane_out = null;
+    }
+
+    fn testAneRelRms(self: *Inkling2ServingModel, eng: *qwen4_ane_mod.Qwen4Ane, ref: Array, x: Array, out_dim: i32) !f32 {
+        const rows: i32 = @intCast(x.shape()[1]);
+        var keep = std.ArrayList(Array).empty;
+        defer {
+            _ = c.c.mlx_synchronize(self.ctx.stream.inner);
+            for (keep.items) |k| k.deinit();
+            keep.deinit(self.allocator);
+        }
+        try ink2AnePrepare(self.ctx, eng, 0, 0);
+        try ink2AneSubmit(self.allocator, self.ctx, eng, 0, 0, x, &keep);
+        try ink2AneWait(self.ctx, eng, 0);
+        var ane_y = try ink2AneUnpack(self.allocator, self.ctx, eng, 0, rows, out_dim);
+        defer ane_y.deinit();
+        try ane_y.eval();
+        if (qwen4_ane_mod.qwen4_ane_failed(eng) != 0) return error.AneSelfTestFailed;
+        var gf = try ops.astype(self.ctx, ref, .float32);
+        defer gf.deinit();
+        var af = try ops.astype(self.ctx, ane_y, .float32);
+        defer af.deinit();
+        var diff = try ops.subtract(self.ctx, af, gf);
+        defer diff.deinit();
+        var d2 = try ops.multiply(self.ctx, diff, diff);
+        defer d2.deinit();
+        var g2 = try ops.multiply(self.ctx, gf, gf);
+        defer g2.deinit();
+        var md = try reduce_mod.mean(self.ctx, d2, false);
+        defer md.deinit();
+        var mg = try reduce_mod.mean(self.ctx, g2, false);
+        defer mg.deinit();
+        try md.eval();
+        try mg.eval();
+        const rms_diff = @sqrt(try md.item(f32));
+        const rms_ref = @sqrt(try mg.item(f32));
+        return if (rms_ref > 0) rms_diff / rms_ref else 1.0;
+    }
+
+    fn initAne(self: *Inkling2ServingModel, enable_out: bool) !void {
+        const n_phys = self.weights.layers.len;
+        if (n_phys == 0 or self.cfg.hidden_size != 2304 or self.cfg.num_attention_heads * self.cfg.head_dim != 3072)
+            return error.UnsupportedShape;
+        const qrg_views = try self.allocator.alloc(q38_nv.Qwen38Q4View, n_phys);
+        defer self.allocator.free(qrg_views);
+        for (self.weights.layers, 0..) |*l, li| {
+            const q = l.attention.in_proj.linear;
+            const qr = l.attention.in_proj.queryRows();
+            if (q.bits != 4 or q.group_size != 64 or q.scales == null or q.biases == null or qr != ink2_ane_qrg_valid_rows)
+                return error.UnsupportedQuant;
+            try q.weight.eval();
+            try q.scales.?.eval();
+            try q.biases.?.eval();
+            qrg_views[li] = .{
+                .w = try q38_nv.tensorView(q.weight),
+                .scales = try q38_nv.tensorView(q.scales.?),
+                .biases = try q38_nv.tensorView(q.biases.?),
+                .k = 2304,
+                .n = @intCast(qr),
+            };
+        }
+        self.ane_qrg = qwen4_ane_mod.qwen4_ane_create_dims(
+            qrg_views.ptr,
+            @intCast(n_phys),
+            2304,
+            ink2_ane_qrg_out_dim,
+            "qrg",
+            ink2_ane_qrg_mil.ptr,
+            ink2_ane_qrg_mil.len,
+        ) orelse return error.AneCreateFailed;
+        errdefer self.disableAne();
+
+        const rows: i32 = @intCast(qwen4_ane_mod.min_rows);
+        var raw = try @import("mlx").random.normal(self.ctx, &[_]i32{ 1, rows, 2304 }, .float32, 0.0, 1.0, null);
+        defer raw.deinit();
+        var x = try ops.astype(self.ctx, raw, .bfloat16);
+        defer x.deinit();
+        try x.eval();
+        var ref_qrg = try self.weights.layers[0].attention.in_proj.applyRows(self.ctx, x, 0, ink2_ane_qrg_valid_rows);
+        defer ref_qrg.deinit();
+        try ref_qrg.eval();
+        const rel_qrg = try self.testAneRelRms(self.ane_qrg.?, ref_qrg, x, ink2_ane_qrg_valid_rows);
+        if (!std.math.isFinite(rel_qrg) or rel_qrg > 0.03) {
+            std.log.warn("[inkling2_ane] qrg self-test rejected (rel_rms={d:.4}); disabling ANE", .{rel_qrg});
+            return error.AneSelfTestAccuracy;
+        }
+        std.log.info("[inkling2_ane] resident in_proj qrg ANE engine ready ({d} layers, rel_rms={d:.4})", .{ n_phys, rel_qrg });
+
+        if (!enable_out) return;
+        const out_views = try self.allocator.alloc(q38_nv.Qwen38Q4View, n_phys);
+        defer self.allocator.free(out_views);
+        for (self.weights.layers, 0..) |*l, li| {
+            const q = l.attention.o_proj;
+            if (q.bits != 4 or q.group_size != 64 or q.scales == null or q.biases == null)
+                return;
+            try q.weight.eval();
+            try q.scales.?.eval();
+            try q.biases.?.eval();
+            out_views[li] = .{
+                .w = try q38_nv.tensorView(q.weight),
+                .scales = try q38_nv.tensorView(q.scales.?),
+                .biases = try q38_nv.tensorView(q.biases.?),
+                .k = 3072,
+                .n = 2304,
+            };
+        }
+        const ao = qwen4_ane_mod.qwen4_ane_create_dims(
+            out_views.ptr,
+            @intCast(n_phys),
+            3072,
+            2304,
+            "out",
+            ink2_ane_out_mil.ptr,
+            ink2_ane_out_mil.len,
+        ) orelse return;
+        var raw_o = try @import("mlx").random.normal(self.ctx, &[_]i32{ 1, rows, 3072 }, .float32, 0.0, 1.0, null);
+        defer raw_o.deinit();
+        var xo = try ops.astype(self.ctx, raw_o, .bfloat16);
+        defer xo.deinit();
+        try xo.eval();
+        var ref_o = try self.weights.layers[0].attention.o_proj.apply(self.ctx, xo);
+        defer ref_o.deinit();
+        try ref_o.eval();
+        const rel_o = self.testAneRelRms(ao, ref_o, xo, 2304) catch |err| {
+            qwen4_ane_mod.qwen4_ane_destroy(ao);
+            std.log.warn("[inkling2_ane] o_proj self-test failed ({}); keeping qrg only", .{err});
+            return;
+        };
+        if (!std.math.isFinite(rel_o) or rel_o > 0.03) {
+            qwen4_ane_mod.qwen4_ane_destroy(ao);
+            std.log.warn("[inkling2_ane] o_proj self-test rejected (rel_rms={d:.4}); keeping qrg only", .{rel_o});
+            return;
+        }
+        self.ane_out = ao;
+        std.log.info("[inkling2_ane] resident o_proj ANE engine ready ({d} layers, rel_rms={d:.4})", .{ n_phys, rel_o });
     }
 
     pub fn deinit(self: *Inkling2ServingModel) void {
+        self.disableAne();
         var closures = self.compiled_visits.valueIterator();
         while (closures.next()) |closure| closure.deinit();
         self.compiled_visits.deinit();
@@ -4156,6 +4506,7 @@ pub const Inkling2ServingModel = struct {
         tap: ?*HiddenTap,
         verify_capture: ?*VerifyCapture,
         states: []const *state_mod.InklingSequenceState,
+        ane_ctx: ?*const Ink2AneCtx,
     ) !Array {
         const ctx = self.ctx;
         const cfg = &self.cfg;
@@ -4191,6 +4542,7 @@ pub const Inkling2ServingModel = struct {
             .local = local,
             .debug = debug,
             .tree = tree,
+            .ane_ctx = ane_ctx,
         };
         const window: usize = if (local) cfg.sliding_window_size else 0;
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
@@ -4222,6 +4574,7 @@ pub const Inkling2ServingModel = struct {
             .cfg = cfg,
             .debug = debug,
             .tree = tree,
+            .ane_ctx = ane_ctx,
         };
         var post = try self.runSegment(PostAttentionParts, PostAttentionOut, postAttention, &post_parts, compiled);
         defer post.attention_out.deinit();
@@ -4920,9 +5273,29 @@ pub const Inkling2ServingModel = struct {
         const tree: ?*const VerifyTree = if (verify_capture) |vc| vc.tree else null;
         var tau = if (tree) |t| try self.treeLogScalingTau(states[0].caches[0].offset, t) else try self.batchLogScalingTau(states, ids.len / B);
         defer tau.deinit();
+        const L_seq: usize = ids.len / B;
+        const use_ane = (self.ane_qrg != null and B == 1 and verify_capture == null and L_seq >= self.ane_min_tokens and L_seq <= qwen4_ane_mod.max_rows);
+        var ane_keep = std.ArrayList(Array).empty;
+        defer {
+            if (ane_keep.items.len > 0) _ = c.c.mlx_synchronize(ctx.stream.inner);
+            for (ane_keep.items) |a| a.deinit();
+            ane_keep.deinit(self.allocator);
+        }
+        if (use_ane) try ink2AnePrepare(ctx, self.ane_qrg.?, 0, 0);
         var visits: usize = 0;
         for (0..core_start) |physical| {
-            const next = try self.decoderVisit(physical, physical, hidden, &blocks, null, tau, tap, verify_capture, states);
+            const next_phys: ?usize = if (physical + 1 < self.cfg.layer_visits.len) self.cfg.layer_visits[physical + 1] else null;
+            const actx: ?Ink2AneCtx = if (use_ane) .{
+                .allocator = self.allocator,
+                .ctx = ctx,
+                .ane_qrg = self.ane_qrg.?,
+                .ane_out = self.ane_out,
+                .keep = &ane_keep,
+                .physical = physical,
+                .logical = physical,
+                .next_physical = next_phys,
+            } else null;
+            const next = try self.decoderVisit(physical, physical, hidden, &blocks, null, tau, tap, verify_capture, states, if (actx) |*a| a else null);
             hidden.deinit();
             hidden = next;
             try self.pipelineVisit(&visits, hidden);
@@ -4979,7 +5352,18 @@ pub const Inkling2ServingModel = struct {
                     defer query4.deinit();
                     messages = try depthAttention(ctx, bank_blocks.items, bank_hidden.?, query4);
                 }
-                const next = try self.decoderVisit(physical, logical, hidden, &blocks, messages, tau, tap, verify_capture, states);
+                const next_phys: ?usize = if (logical + 1 < self.cfg.layer_visits.len) self.cfg.layer_visits[logical + 1] else null;
+                const actx: ?Ink2AneCtx = if (use_ane) .{
+                    .allocator = self.allocator,
+                    .ctx = ctx,
+                    .ane_qrg = self.ane_qrg.?,
+                    .ane_out = self.ane_out,
+                    .keep = &ane_keep,
+                    .physical = physical,
+                    .logical = logical,
+                    .next_physical = next_phys,
+                } else null;
+                const next = try self.decoderVisit(physical, logical, hidden, &blocks, messages, tau, tap, verify_capture, states, if (actx) |*a| a else null);
                 hidden.deinit();
                 hidden = next;
                 try self.pipelineVisit(&visits, hidden);
@@ -4996,7 +5380,18 @@ pub const Inkling2ServingModel = struct {
             }
         }
         for (core_end..self.cfg.num_hidden_layers) |physical| {
-            const next = try self.decoderVisit(physical, logical, hidden, &blocks, null, tau, tap, verify_capture, states);
+            const next_phys: ?usize = if (logical + 1 < self.cfg.layer_visits.len) self.cfg.layer_visits[logical + 1] else null;
+            const actx: ?Ink2AneCtx = if (use_ane) .{
+                .allocator = self.allocator,
+                .ctx = ctx,
+                .ane_qrg = self.ane_qrg.?,
+                .ane_out = self.ane_out,
+                .keep = &ane_keep,
+                .physical = physical,
+                .logical = logical,
+                .next_physical = next_phys,
+            } else null;
+            const next = try self.decoderVisit(physical, logical, hidden, &blocks, null, tau, tap, verify_capture, states, if (actx) |*a| a else null);
             hidden.deinit();
             hidden = next;
             try self.pipelineVisit(&visits, hidden);

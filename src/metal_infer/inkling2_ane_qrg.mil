@@ -1,0 +1,51 @@
+program(1.3)
+{
+    func qrg_512<ios18>(tensor_buffer<int8, shape=[1, 1, 2304, 512], strides=[5603328, 5603328, 2432, 1], interleave_factors=[1, 1, 1, 1]> x, tensor_buffer<fp16, shape=[1, 1, 1, 512], strides=[2432, 2432, 2432, 1], interleave_factors=[1, 1, 1, 1]> tx, tensor_buffer<int8, shape=[1, 1, 6560, 2304], strides=[15114240, 15114240, 2304, 1], interleave_factors=[1, 1, 1, 1]> w, tensor_buffer<fp16, shape=[1, 1, 6560, 1], strides=[209920, 209920, 32, 1], interleave_factors=[1, 1, 1, 1]> sw) {
+        tensor<int8, [1, 1, 2304, 512]> x_t = tensor_buffer_to_tensor<ios17>(input = x);
+        tensor<fp16, [1, 1, 1, 512]> tx_t = tensor_buffer_to_tensor<ios17>(input = tx);
+        tensor<int8, [1, 1, 6560, 2304]> w_t = tensor_buffer_to_tensor<ios17>(input = w);
+        tensor<fp16, [1, 1, 6560, 1]> sw_t = tensor_buffer_to_tensor<ios17>(input = sw);
+        tensor<fp16, [1, 1, 2304, 512]> x_d = dequantize(input = x_t, scale = fp16(0x1p-7));
+        tensor<fp16, [1, 1, 6560, 2304]> w_d = dequantize(input = w_t, scale = fp16(0x1p-7));
+        tensor<fp16, [1, 1, 6560, 512]> mm = matmul(transpose_x = bool(false), transpose_y = bool(false), x = w_d, y = x_d);
+        tensor<fp16, [1, 1, 6560, 512]> ms = mul(x = mm, y = sw_t);
+        tensor<fp16, [1, 1, 6560, 512]> yt = mul(x = ms, y = tx_t);
+        tensor_buffer<fp16, shape=[1, 1, 6560, 512], strides=[15953920, 15953920, 2432, 1], interleave_factors=[1, 1, 1, 1]> y = tensor_to_tensor_buffer<ios17>(input = yt, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>([15953920, 15953920, 2432, 1]));
+    } -> (y);
+    func qrg_1152<ios18>(tensor_buffer<int8, shape=[1, 1, 2304, 1152], strides=[5603328, 5603328, 2432, 1], interleave_factors=[1, 1, 1, 1]> x, tensor_buffer<fp16, shape=[1, 1, 1, 1152], strides=[2432, 2432, 2432, 1], interleave_factors=[1, 1, 1, 1]> tx, tensor_buffer<int8, shape=[1, 1, 6560, 2304], strides=[15114240, 15114240, 2304, 1], interleave_factors=[1, 1, 1, 1]> w, tensor_buffer<fp16, shape=[1, 1, 6560, 1], strides=[209920, 209920, 32, 1], interleave_factors=[1, 1, 1, 1]> sw) {
+        tensor<int8, [1, 1, 2304, 1152]> x_t = tensor_buffer_to_tensor<ios17>(input = x);
+        tensor<fp16, [1, 1, 1, 1152]> tx_t = tensor_buffer_to_tensor<ios17>(input = tx);
+        tensor<int8, [1, 1, 6560, 2304]> w_t = tensor_buffer_to_tensor<ios17>(input = w);
+        tensor<fp16, [1, 1, 6560, 1]> sw_t = tensor_buffer_to_tensor<ios17>(input = sw);
+        tensor<fp16, [1, 1, 2304, 1152]> x_d = dequantize(input = x_t, scale = fp16(0x1p-7));
+        tensor<fp16, [1, 1, 6560, 2304]> w_d = dequantize(input = w_t, scale = fp16(0x1p-7));
+        tensor<fp16, [1, 1, 6560, 1152]> mm = matmul(transpose_x = bool(false), transpose_y = bool(false), x = w_d, y = x_d);
+        tensor<fp16, [1, 1, 6560, 1152]> ms = mul(x = mm, y = sw_t);
+        tensor<fp16, [1, 1, 6560, 1152]> yt = mul(x = ms, y = tx_t);
+        tensor_buffer<fp16, shape=[1, 1, 6560, 1152], strides=[15953920, 15953920, 2432, 1], interleave_factors=[1, 1, 1, 1]> y = tensor_to_tensor_buffer<ios17>(input = yt, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>([15953920, 15953920, 2432, 1]));
+    } -> (y);
+    func qrg_1792<ios18>(tensor_buffer<int8, shape=[1, 1, 2304, 1792], strides=[5603328, 5603328, 2432, 1], interleave_factors=[1, 1, 1, 1]> x, tensor_buffer<fp16, shape=[1, 1, 1, 1792], strides=[2432, 2432, 2432, 1], interleave_factors=[1, 1, 1, 1]> tx, tensor_buffer<int8, shape=[1, 1, 6560, 2304], strides=[15114240, 15114240, 2304, 1], interleave_factors=[1, 1, 1, 1]> w, tensor_buffer<fp16, shape=[1, 1, 6560, 1], strides=[209920, 209920, 32, 1], interleave_factors=[1, 1, 1, 1]> sw) {
+        tensor<int8, [1, 1, 2304, 1792]> x_t = tensor_buffer_to_tensor<ios17>(input = x);
+        tensor<fp16, [1, 1, 1, 1792]> tx_t = tensor_buffer_to_tensor<ios17>(input = tx);
+        tensor<int8, [1, 1, 6560, 2304]> w_t = tensor_buffer_to_tensor<ios17>(input = w);
+        tensor<fp16, [1, 1, 6560, 1]> sw_t = tensor_buffer_to_tensor<ios17>(input = sw);
+        tensor<fp16, [1, 1, 2304, 1792]> x_d = dequantize(input = x_t, scale = fp16(0x1p-7));
+        tensor<fp16, [1, 1, 6560, 2304]> w_d = dequantize(input = w_t, scale = fp16(0x1p-7));
+        tensor<fp16, [1, 1, 6560, 1792]> mm = matmul(transpose_x = bool(false), transpose_y = bool(false), x = w_d, y = x_d);
+        tensor<fp16, [1, 1, 6560, 1792]> ms = mul(x = mm, y = sw_t);
+        tensor<fp16, [1, 1, 6560, 1792]> yt = mul(x = ms, y = tx_t);
+        tensor_buffer<fp16, shape=[1, 1, 6560, 1792], strides=[15953920, 15953920, 2432, 1], interleave_factors=[1, 1, 1, 1]> y = tensor_to_tensor_buffer<ios17>(input = yt, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>([15953920, 15953920, 2432, 1]));
+    } -> (y);
+    func qrg_2432<ios18>(tensor_buffer<int8, shape=[1, 1, 2304, 2432], strides=[5603328, 5603328, 2432, 1], interleave_factors=[1, 1, 1, 1]> x, tensor_buffer<fp16, shape=[1, 1, 1, 2432], strides=[2432, 2432, 2432, 1], interleave_factors=[1, 1, 1, 1]> tx, tensor_buffer<int8, shape=[1, 1, 6560, 2304], strides=[15114240, 15114240, 2304, 1], interleave_factors=[1, 1, 1, 1]> w, tensor_buffer<fp16, shape=[1, 1, 6560, 1], strides=[209920, 209920, 32, 1], interleave_factors=[1, 1, 1, 1]> sw) {
+        tensor<int8, [1, 1, 2304, 2432]> x_t = tensor_buffer_to_tensor<ios17>(input = x);
+        tensor<fp16, [1, 1, 1, 2432]> tx_t = tensor_buffer_to_tensor<ios17>(input = tx);
+        tensor<int8, [1, 1, 6560, 2304]> w_t = tensor_buffer_to_tensor<ios17>(input = w);
+        tensor<fp16, [1, 1, 6560, 1]> sw_t = tensor_buffer_to_tensor<ios17>(input = sw);
+        tensor<fp16, [1, 1, 2304, 2432]> x_d = dequantize(input = x_t, scale = fp16(0x1p-7));
+        tensor<fp16, [1, 1, 6560, 2304]> w_d = dequantize(input = w_t, scale = fp16(0x1p-7));
+        tensor<fp16, [1, 1, 6560, 2432]> mm = matmul(transpose_x = bool(false), transpose_y = bool(false), x = w_d, y = x_d);
+        tensor<fp16, [1, 1, 6560, 2432]> ms = mul(x = mm, y = sw_t);
+        tensor<fp16, [1, 1, 6560, 2432]> yt = mul(x = ms, y = tx_t);
+        tensor_buffer<fp16, shape=[1, 1, 6560, 2432], strides=[15953920, 15953920, 2432, 1], interleave_factors=[1, 1, 1, 1]> y = tensor_to_tensor_buffer<ios17>(input = yt, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>([15953920, 15953920, 2432, 1]));
+    } -> (y);
+}

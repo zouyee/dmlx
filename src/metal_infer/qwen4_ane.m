@@ -208,6 +208,7 @@ static const char *q4_ane_msl =
     "    if (row >= N_rows) return;\n"
     "    const uint block = gid.y;\n"
     "    const uint base_col = block * 512u + lane * 16u;\n"
+    "    if (base_col >= p.pad) return;\n"
     "    device char4 *dst = (device char4 *)(out + (size_t)row * p.out_stride + base_col);\n"
     "    if (p.valid_rows > 0u && row >= p.valid_rows) {\n"
     "        dst[0] = char4(0); dst[1] = char4(0); dst[2] = char4(0); dst[3] = char4(0);\n"
@@ -438,7 +439,7 @@ static BOOL q4_compute_row_scales(Qwen4Ane *s) {
 Qwen4Ane *qwen4_ane_create_dims(const Qwen38Q4View *projs, int n_layers, uint32_t in_dim, uint32_t out_dim,
                                 const char *proc_prefix, const char *mil, size_t mil_len) {
     @autoreleasepool {
-        if (!projs || n_layers <= 0 || in_dim == 0 || (in_dim % 512) != 0 || out_dim == 0 || !proc_prefix || !mil || mil_len == 0) return NULL;
+        if (!projs || n_layers <= 0 || in_dim == 0 || (in_dim % 64) != 0 || out_dim == 0 || !proc_prefix || !mil || mil_len == 0) return NULL;
         if (!q4_check_api()) {
             fprintf(stderr, "[qwen4_ane] AppleNeuralEngine interface check failed\n");
             return NULL;
@@ -548,7 +549,7 @@ int qwen4_ane_prepare(Qwen4Ane *s, int gdn_idx, int set, void *command_buffer) {
         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)command_buffer;
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         const int base = gdn_idx * 3;
-        Q4StageParams p = {s->in_dim / 8, s->in_dim / 64, s->w[set].stride, s->sw[set].stride / 2, s->layer_n[gdn_idx], 0};
+        Q4StageParams p = {s->in_dim / 8, s->in_dim / 64, s->w[set].stride, s->sw[set].stride / 2, s->layer_n[gdn_idx], s->in_dim};
         uint32_t n_rows = s->out_dim;
         [enc setComputePipelineState:s->pso_stage];
         [enc setBuffer:s->weights[base] offset:s->offsets[base] atIndex:0];
@@ -559,7 +560,7 @@ int qwen4_ane_prepare(Qwen4Ane *s, int gdn_idx, int set, void *command_buffer) {
         [enc setBuffer:s->sw[set].buf offset:0 atIndex:5];
         [enc setBuffer:s->w[set].buf offset:0 atIndex:6];
         [enc setBytes:&n_rows length:sizeof(n_rows) atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake((s->out_dim + 7) / 8, s->in_dim / 512, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake((s->out_dim + 7) / 8, (s->in_dim + 511) / 512, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [enc endEncoding];
         return 0;
     }
