@@ -1713,7 +1713,7 @@ const Qwen4VTableAdapter = struct {
                     const v_split: i32 = if (self.df2_use_subset and self.df2_use_subset_b) 98304 else 0;
                     var front_a: df2_nv.DFlash2DraftFrontOut = undefined;
                     var front_b: df2_nv.DFlash2DraftFrontOut = undefined;
-                    const P_eff: usize = @min(P, @max(@as(usize, 1), max_nodes));
+                    const P_eff: usize = @min(P, @max(@as(usize, 4), max_nodes));
                     const rc = df2_nv.dflash2_native_draft_front_pair(
                         eng,
                         &block_ids_a,
@@ -1737,8 +1737,7 @@ const Qwen4VTableAdapter = struct {
                         const vocab_u: usize = @intCast(m.cfg.vocab_size);
                         if (anchor_a >= vocab_u or anchor_b >= vocab_u or R_u > 256) return error.InvalidTokenId;
 
-                        // Slot A host tree selection (zero-alloc lazy SIMD codebook)
-                        var tree_a = try qwen38_dflash2.selectTreeBestFirstHostDirect(
+                        const pair_trees = try qwen38_dflash2.selectTreeBestFirstPairDirect(
                             self.allocator,
                             &m.cfg,
                             P_eff,
@@ -1748,16 +1747,26 @@ const Qwen4VTableAdapter = struct {
                             front_a.cand_ids[0 .. P_eff * K_u],
                             front_a.unary[0 .. P_eff * K_u],
                             front_a.hp[0 .. P_eff * R_u],
-                            scb_ptr,
-                            pcb_ptr,
                             anchor_a,
                             ring_a.fed,
-                            max_nodes,
-                            children,
                             temp_a,
                             seed_a,
+                            front_b.cand_ids[0 .. P_eff * K_u],
+                            front_b.unary[0 .. P_eff * K_u],
+                            front_b.hp[0 .. P_eff * R_u],
+                            anchor_b,
+                            ring_b.fed,
+                            temp_b,
+                            seed_b,
+                            scb_ptr,
+                            pcb_ptr,
+                            max_nodes * 2,
+                            children,
                         );
+                        var tree_a = pair_trees.a;
+                        var tree_b = pair_trees.b;
                         tree_a.allocator.free(tree_a.depth);
+                        tree_b.allocator.free(tree_b.depth);
                         out_a.* = .{
                             .tokens = tree_a.tokens,
                             .parents = tree_a.parents,
@@ -1765,29 +1774,6 @@ const Qwen4VTableAdapter = struct {
                             .anchor_pos = @intCast(ring_a.fed),
                             .allocator = tree_a.allocator,
                         };
-                        errdefer out_a.deinit();
-
-                        // Slot B host tree selection (zero-alloc lazy SIMD codebook)
-                        var tree_b = try qwen38_dflash2.selectTreeBestFirstHostDirect(
-                            self.allocator,
-                            &m.cfg,
-                            P_eff,
-                            K_u,
-                            R_u,
-                            vocab_u,
-                            front_b.cand_ids[0 .. P_eff * K_u],
-                            front_b.unary[0 .. P_eff * K_u],
-                            front_b.hp[0 .. P_eff * R_u],
-                            scb_ptr,
-                            pcb_ptr,
-                            anchor_b,
-                            ring_b.fed,
-                            max_nodes,
-                            children,
-                            temp_b,
-                            seed_b,
-                        );
-                        tree_b.allocator.free(tree_b.depth);
                         out_b.* = .{
                             .tokens = tree_b.tokens,
                             .parents = tree_b.parents,
