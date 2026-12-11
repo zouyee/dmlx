@@ -3,7 +3,7 @@
 ## Project & License
 
 - **Project**: `dmlx` — native Apple Silicon LLM inference engine and server in Zig (0.16+) + Metal / MLX / ANE.
-- **License**: MIT — maintain MIT license compatibility on all contributions.
+- **License**: Apache-2.0 — maintain Apache-2.0 license and repository provenance notice compatibility on all contributions.
 
 ## Build Requirements
 
@@ -99,4 +99,4 @@ test "error case" {
 - [ ] No empty `catch {}` blocks
 - [ ] No new `// ===...` section separators
 - [ ] Every allocation paired with `defer` / `errdefer`
-- [ ] MIT license maintained
+- [ ] Apache-2.0 license maintained
