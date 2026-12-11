@@ -29,6 +29,8 @@ const generation = @import("../generation.zig");
 const moe_kernel = @import("inkling2_moe_kernel.zig");
 const kernels = @import("inkling2_kernels.zig");
 const verify_qmm = @import("verify_qmm.zig");
+const inkling2_paged_kv = @import("inkling2_paged_kv.zig");
+const paged_store_mod = @import("../kvcache/paged_ssd_store.zig");
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -2746,11 +2748,17 @@ pub const VisitCache = struct {
     start: usize = 0,
     conv: [4]?Array = .{ null, null, null, null },
     offset: usize = 0,
+    paged: ?*inkling2_paged_kv.Inkling2PagedKV = null,
     pub fn deinit(self: *VisitCache) void {
         if (self.keys) |a| a.deinit();
         if (self.values) |a| a.deinit();
         for (&self.kv_quant) |*a| if (a.*) |v| v.deinit();
         for (&self.conv) |*a| if (a.*) |v| v.deinit();
+        if (self.paged) |p| {
+            const alloc = p.allocator;
+            p.deinit();
+            alloc.destroy(p);
+        }
         self.* = .{};
     }
 };
@@ -2863,6 +2871,10 @@ fn quantizedBufferRows(ctx: EagerContext, packed_rows: Array, scales: Array, bia
 /// Keys and values of absolute positions [from, to), which must lie in the
 /// valid rows: views of BF16 buffers, or dequantized rows of 8-bit buffers.
 fn kvView(ctx: EagerContext, cache: *const VisitCache, from: usize, to: usize) !KvView {
+    if (cache.paged) |p| {
+        const mat = try p.materializeRange(from, to);
+        return .{ .keys = mat.k, .values = mat.v };
+    }
     const a = from - cache.start;
     const b = to - cache.start;
     if (cache.kv_quant[0]) |key_scales| {
@@ -4037,6 +4049,12 @@ pub const Inkling2ServingModel = struct {
     /// Bits of global-visit KV rows: 8 for 8-bit affine, 0 for BF16. Set
     /// before the first forward.
     kv_bits: u8 = 0,
+    /// Optional MFlashKV-style paged/SSD KV-cache tiering for Global Visits (`window == 0`).
+    paged_kv_enabled: bool = false,
+    paged_cold_dir: ?[]u8 = null,
+    paged_hot_slots_per_visit: usize = 0,
+    paged_topk_blocks: usize = inkling2_paged_kv.DEFAULT_TOPK_BLOCKS,
+    paged_shared_budget: ?*paged_store_mod.SharedHotBudget = null,
 
     pub fn init(allocator: std.mem.Allocator, ctx: EagerContext, model_dir: []const u8, io: std.Io) !Inkling2ServingModel {
         const config_path = try std.fs.path.join(allocator, &.{ model_dir, "config.json" });
@@ -4050,7 +4068,109 @@ pub const Inkling2ServingModel = struct {
         const default_state = try allocator.create(state_mod.InklingSequenceState);
         errdefer allocator.destroy(default_state);
         default_state.* = try state_mod.InklingSequenceState.init(allocator, cfg.layer_visits.len);
-        return .{ .allocator = allocator, .ctx = ctx, .cfg = cfg, .weights = weights, .default_state = default_state, .active = default_state, .compiled_visits = std.AutoHashMap(u64, Closure).init(allocator) };
+        var self = Inkling2ServingModel{ .allocator = allocator, .ctx = ctx, .cfg = cfg, .weights = weights, .default_state = default_state, .active = default_state, .compiled_visits = std.AutoHashMap(u64, Closure).init(allocator) };
+        try self.initPagedKvConfig();
+        return self;
+    }
+
+    fn initPagedKvConfig(self: *Inkling2ServingModel) !void {
+        const paged_env = std.c.getenv("DMLX_INKLING2_PAGED_KV");
+        const dir_env = std.c.getenv("DMLX_INKLING2_SSD_KV_DIR");
+        const enabled = (paged_env != null and !std.mem.eql(u8, std.mem.span(paged_env.?), "0")) or
+            (dir_env != null and std.mem.span(dir_env.?).len > 0);
+        if (!enabled) return;
+
+        if (self.cfg.num_key_value_heads != inkling2_paged_kv.NUM_KV_HEADS or
+            self.cfg.head_dim != inkling2_paged_kv.HEAD_DIM) return;
+
+        var n_global: usize = 0;
+        for (self.cfg.layer_visits) |v| {
+            if (!self.cfg.isLocalPhysicalLayer(v)) n_global += 1;
+        }
+        if (n_global == 0) return;
+
+        var hot_mb: usize = 4096; // Default 4 GB RAM watermark (0 SSD I/O below 128K ctx).
+        if (std.c.getenv("DMLX_INKLING2_KV_HOT_MB")) |mb_c| {
+            if (std.fmt.parseInt(usize, std.mem.span(mb_c), 10)) |parsed| {
+                if (parsed > 0) hot_mb = parsed;
+            } else |_| {}
+        }
+        const total_budget_bytes = hot_mb * 1024 * 1024;
+        const per_visit_bytes = total_budget_bytes / n_global;
+        const slots_per_visit = @max(
+            per_visit_bytes / inkling2_paged_kv.BLOCK_BYTES,
+            inkling2_paged_kv.MIN_HOT_SLOTS_PER_VISIT,
+        );
+
+        var topk = inkling2_paged_kv.DEFAULT_TOPK_BLOCKS;
+        if (std.c.getenv("DMLX_INKLING2_QUEST_TOPK")) |tk_c| {
+            if (std.fmt.parseInt(usize, std.mem.span(tk_c), 10)) |parsed| {
+                if (parsed > 0) topk = parsed;
+            } else |_| {}
+        }
+
+        const dir_slice = if (dir_env) |d| std.mem.span(d) else "/tmp/dmlx_inkling2_kv";
+        self.paged_cold_dir = try self.allocator.dupe(u8, dir_slice);
+        errdefer {
+            if (self.paged_cold_dir) |d| self.allocator.free(d);
+            self.paged_cold_dir = null;
+        }
+        const budget = try self.allocator.create(paged_store_mod.SharedHotBudget);
+        budget.* = paged_store_mod.SharedHotBudget.init(total_budget_bytes);
+        self.paged_shared_budget = budget;
+        self.paged_hot_slots_per_visit = slots_per_visit;
+        self.paged_topk_blocks = topk;
+        self.paged_kv_enabled = true;
+
+        std.log.info(
+            "[inkling2] MFlashKV paged KV enabled: global_visits={d} hot_budget={d} MiB ({d} slots/visit, block=32KiB/8tok), quest_topk={d} blocks, cold_dir={s}",
+            .{ n_global, hot_mb, slots_per_visit, topk, dir_slice },
+        );
+    }
+
+    /// Appends K/V to `cache`. For Global Visits (`window == 0`) with paged KV enabled,
+    /// keeps zero-overhead MLX slabs below the RAM watermark, and lazily transitions to
+    /// `Inkling2PagedKV` (freeing MLX slabs) once the watermark is crossed.
+    fn appendVisitKv(self: *Inkling2ServingModel, cache: *VisitCache, keys: Array, values: Array, window: usize, visit_idx: usize) !void {
+        const ctx = self.ctx;
+        if (!self.paged_kv_enabled or window != 0) {
+            return appendKv(ctx, cache, keys, values, window, self.kvBits(window));
+        }
+        const add_len: usize = @intCast(keys.shape()[2]);
+        const hot_tok_limit = self.paged_hot_slots_per_visit * inkling2_paged_kv.BLOCK_SIZE;
+        if (cache.paged == null and (cache.len + add_len) <= hot_tok_limit) {
+            return appendKv(ctx, cache, keys, values, window, self.kvBits(window));
+        }
+        if (cache.paged == null) {
+            const p = try self.allocator.create(inkling2_paged_kv.Inkling2PagedKV);
+            errdefer self.allocator.destroy(p);
+            p.* = try inkling2_paged_kv.Inkling2PagedKV.init(
+                self.allocator,
+                visit_idx,
+                self.paged_cold_dir,
+                self.paged_hot_slots_per_visit,
+                self.paged_shared_budget,
+                self.paged_topk_blocks,
+            );
+            if (cache.keys != null and cache.len > 0) {
+                var old = try kvView(ctx, cache, cache.start, cache.start + cache.len);
+                defer old.deinit();
+                try p.appendKV(ctx, old.keys, old.values);
+            }
+            if (cache.keys) |a| a.deinit();
+            if (cache.values) |a| a.deinit();
+            for (&cache.kv_quant) |*a| {
+                if (a.*) |v| v.deinit();
+                a.* = null;
+            }
+            cache.keys = null;
+            cache.values = null;
+            cache.start = 0;
+            cache.paged = p;
+        }
+        try cache.paged.?.appendKV(ctx, keys, values);
+        cache.len = cache.paged.?.total_len;
+        cache.start = 0;
     }
 
     pub fn deinit(self: *Inkling2ServingModel) void {
@@ -4061,6 +4181,14 @@ pub const Inkling2ServingModel = struct {
         self.decode_masks.deinit(self.allocator);
         self.default_state.deinit();
         self.allocator.destroy(self.default_state);
+        if (self.paged_cold_dir) |d| {
+            self.allocator.free(d);
+            self.paged_cold_dir = null;
+        }
+        if (self.paged_shared_budget) |b| {
+            self.allocator.destroy(b);
+            self.paged_shared_budget = null;
+        }
         self.weights.deinit();
         self.cfg.deinit();
         self.* = undefined;
@@ -4310,16 +4438,23 @@ pub const Inkling2ServingModel = struct {
                 slot.* = if (B == 1) try retainArray(a) else try batchRow(ctx, a, b);
                 made += 1;
             }
-            try appendKv(ctx, cache, parts[1], parts[2], window, self.kvBits(window));
+            try self.appendVisitKv(cache, parts[1], parts[2], window, logical);
             const end = cache.offset + 1;
             const from = windowStart(end, window);
-            var dequantized: ?KvView = null;
-            defer if (dequantized) |*d| d.deinit();
-            if (cache.kv_quant[0] != null) dequantized = try kvView(ctx, cache, from, end);
-            const keys = if (dequantized) |d| d.keys else cache.keys.?;
-            const values = if (dequantized) |d| d.values else cache.values.?;
-            const start = if (dequantized != null) 0 else from - cache.start;
-            try rows.append(ctx.allocator, try kernels.relativeDecodeAttention(ctx, parts[0], parts[3], keys, values, att.rel_logits_proj, parts[4], sink_from, @intCast(in.q + in.r), start, end - from, scale));
+            if (cache.paged) |p| {
+                const gathered = try p.gatherQuestTopK(ctx, parts[0]);
+                defer gathered.k.deinit();
+                defer gathered.v.deinit();
+                try rows.append(ctx.allocator, try kernels.relativeDecodeAttention(ctx, parts[0], parts[3], gathered.k, gathered.v, att.rel_logits_proj, parts[4], sink_from, @intCast(in.q + in.r), 0, gathered.n, scale));
+            } else {
+                var dequantized: ?KvView = null;
+                defer if (dequantized) |*d| d.deinit();
+                if (cache.kv_quant[0] != null) dequantized = try kvView(ctx, cache, from, end);
+                const keys = if (dequantized) |d| d.keys else cache.keys.?;
+                const values = if (dequantized) |d| d.values else cache.values.?;
+                const start = if (dequantized != null) 0 else from - cache.start;
+                try rows.append(ctx.allocator, try kernels.relativeDecodeAttention(ctx, parts[0], parts[3], keys, values, att.rel_logits_proj, parts[4], sink_from, @intCast(in.q + in.r), start, end - from, scale));
+            }
             cache.offset = end;
         }
         const attended = if (B == 1) try retainArray(rows.items[0]) else try shape_mod.concatenateAxis(ctx, rows.items, 0);
@@ -4346,6 +4481,7 @@ pub const Inkling2ServingModel = struct {
         const bits = self.kvBits(window);
         for (states) |state| {
             const cache = &state.caches[logical];
+            if (cache.paged != null or (self.paged_kv_enabled and window == 0)) return null;
             if (if (cache.keys != null) cache.kv_quant[0] != null else bits > 0) return null;
         }
         var keys: [kernels.max_attention_slots]Array = undefined;
@@ -4512,7 +4648,7 @@ pub const Inkling2ServingModel = struct {
     ) !Array {
         const ctx = self.ctx;
         const old_offset = cache.offset;
-        try appendKv(ctx, cache, key, value, window, self.kvBits(window));
+        try self.appendVisitKv(cache, key, value, window, 0);
         const end = old_offset + 1;
         const key_from = windowStart(end, window);
         var padded = try kvView(ctx, cache, key_from, end + 1);
@@ -4618,9 +4754,33 @@ pub const Inkling2ServingModel = struct {
         const ctx = self.ctx;
         const B = qt.shape()[0];
         const old_offset = cache.offset;
-        try appendKv(ctx, cache, kt, vt, window, self.kvBits(window));
         const rows_l: usize = @intCast(qt.shape()[2]);
         const end = old_offset + rows_l;
+        // Fast path for fresh paged prefill (`old_offset == 0`): attend directly on (kt, vt),
+        // then pack into paged/SSD store without materializing back out.
+        if (self.paged_kv_enabled and window == 0 and old_offset == 0 and B == 1) {
+            const full_args = RelativeAttentionArgs{
+                .query = qt,
+                .key = kt,
+                .value = vt,
+                .position_bias = position_bias,
+                .sinks = sinks,
+                .scale = scale,
+                .window = window,
+                .query_start = 0,
+                .key_start = 0,
+            };
+            const out = if (rows_l <= max_rowwise_attention_len)
+                try rowwiseRelativeAttention(ctx, full_args, rows_l, window)
+            else if (reference_prefill_kernels)
+                try relativeAttentionMasked(ctx, full_args)
+            else
+                try kernels.relativeBlockAttention(ctx, qt, kt, vt, rel, rel_proj, sinks, scale, window, 0, 0);
+            errdefer out.deinit();
+            try self.appendVisitKv(cache, kt, vt, window, 0);
+            return out;
+        }
+        try self.appendVisitKv(cache, kt, vt, window, 0);
         // Multi-row blocks read the rows kept before this append plus the new rows.
         var full_kv = try kvView(ctx, cache, windowStart(old_offset, window), end);
         defer full_kv.deinit();
