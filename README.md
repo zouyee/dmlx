@@ -140,9 +140,15 @@ The tarball bundles `libmlxc`, `libmlx`, and `mlx.metallib`; nothing else
 needs to be installed. The binary is ad-hoc signed, so on first run macOS may
 require `xattr -dr com.apple.quarantine dmlx/` or right-click → Open.
 
-A Homebrew tap formula lives in
-[`packaging/homebrew/dmlx.rb`](packaging/homebrew/dmlx.rb) and can be copied
-into a `homebrew-tap` repository for `brew install` distribution.
+### Install with Homebrew
+
+```bash
+brew install zouyee/tap/dmlx
+```
+
+The Homebrew tap lives in [`zouyee/homebrew-tap`](https://github.com/zouyee/homebrew-tap)
+(mirrored in [`packaging/homebrew/dmlx.rb`](packaging/homebrew/dmlx.rb)) and is
+updated automatically by the release workflow on every `v*` tag.
 
 ### Build from source
 

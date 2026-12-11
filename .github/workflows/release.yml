@@ -95,3 +95,55 @@ jobs:
             echo "artifacts ready under dist/:"
             ls -lh dist/
           fi
+
+      - name: Update Homebrew formula
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          sha_file="dist/dmlx-${tag}-macos-arm64.tar.gz.sha256"
+          sha="$(awk '{print $1}' "$sha_file")"
+          url="https://github.com/zouyee/dmlx/releases/download/${tag}/dmlx-${tag}-macos-arm64.tar.gz"
+
+          git fetch origin main
+          git checkout -B main origin/main
+
+          python3 - "$url" "$sha" packaging/homebrew/dmlx.rb <<'PY'
+          import re, sys
+          url, sha, path = sys.argv[1:]
+          with open(path, "r", encoding="utf-8") as f:
+              text = f.read()
+          text = re.sub(r'^\s*url\s+"[^"]+"', f'  url "{url}"', text, count=1, flags=re.M)
+          text = re.sub(r'^\s*sha256\s+"[^"]+"', f'  sha256 "{sha}"', text, count=1, flags=re.M)
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(text)
+          PY
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if ! git diff --quiet packaging/homebrew/dmlx.rb; then
+            git add packaging/homebrew/dmlx.rb
+            git commit -m "chore(homebrew): bump dmlx formula to ${tag}"
+            git push origin main
+          fi
+
+          if [[ -n "${HOMEBREW_TAP_TOKEN:-}" ]]; then
+            tap_dir="$(mktemp -d)"
+            git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/zouyee/homebrew-tap.git" "$tap_dir"
+            mkdir -p "$tap_dir/Formula"
+            cp packaging/homebrew/dmlx.rb "$tap_dir/Formula/dmlx.rb"
+            git -C "$tap_dir" config user.name "github-actions[bot]"
+            git -C "$tap_dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            if ! git -C "$tap_dir" diff --quiet Formula/dmlx.rb; then
+              git -C "$tap_dir" add Formula/dmlx.rb
+              git -C "$tap_dir" commit -m "dmlx ${tag}"
+              git -C "$tap_dir" push origin HEAD
+            fi
+            rm -rf "$tap_dir"
+          else
+            echo "::warning::HOMEBREW_TAP_TOKEN not set; skipped pushing Formula/dmlx.rb to zouyee/homebrew-tap"
+          fi
