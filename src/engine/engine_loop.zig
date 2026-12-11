@@ -3361,8 +3361,8 @@ pub const EngineLoop = struct {
                 var tposs = std.ArrayList(i32).empty;
                 defer tposs.deinit(allocator);
 
-                // Lossless CopyIndex (copy_min=6, min_avail=3, copy_max=df2_tree_max_nodes):
-                // When the last 6 tokens occurred earlier in context (prompt + generated),
+                // Lossless CopyIndex (default copy_min=8, min_avail=3, copy_max=df2_tree_max_nodes):
+                // When the latest copy_min tokens occurred earlier in context (prompt + generated),
                 // propose the exact continuation chain and skip the drafter GPU pass completely.
                 // 100% lossless in both greedy and sampled modes; a 0-accept miss cools down
                 // for 2 rounds so repetitive false matches never stall the drafter.
@@ -3370,7 +3370,10 @@ pub const EngineLoop = struct {
                 if (tree_copy_cooldown > 0) {
                     tree_copy_cooldown -= 1;
                 } else if (std.c.getenv("DMLX_NO_TREE_COPY_INDEX") == null and context.items.len >= 10) {
-                    const copy_min: usize = 6;
+                    const copy_min: usize = blk: {
+                        const s = std.c.getenv("DMLX_DF2_COPY_MIN") orelse break :blk 8;
+                        break :blk std.fmt.parseInt(usize, std.mem.span(s), 10) catch 8;
+                    };
                     const clen = context.items.len;
                     const suffix = context.items[clen - copy_min .. clen];
                     const last_tok = suffix[copy_min - 1];

@@ -7326,7 +7326,28 @@ pub const Qwen4ServingModel = struct {
             }
 
             const th1 = if (prof) profNow() else 0;
-            const attn_pair = try layer.attn_hc.combineAndNorm(self.ctx, h, attn_out, attn_mix.inject.?, layer.mlp_hc.hc_norm);
+            // Only the final row reaches the next-token head. On the last
+            // layer, skip HC/MLP/MoE work for every other row while retaining
+            // all mixer-produced KV/GDN states and DFlash2 taps.
+            const read_rows_only = last_only and s > 1 and li + 1 == self.layers.len;
+            var last_h: ?Array = null;
+            defer if (last_h) |*a| a.deinit();
+            var last_attn: ?Array = null;
+            defer if (last_attn) |*a| a.deinit();
+            var last_inject: ?Array = null;
+            defer if (last_inject) |*a| a.deinit();
+            if (read_rows_only) {
+                last_h = try ops.slice(self.ctx, h, &[_]i32{ 0, s - 1, 0 }, &[_]i32{ 1, s, @intCast(self.cfg.hyperWidth()) }, &[_]i32{ 1, 1, 1 });
+                last_attn = try ops.slice(self.ctx, attn_out, &[_]i32{ 0, s - 1, 0 }, &[_]i32{ 1, s, @intCast(self.cfg.hidden_size) }, &[_]i32{ 1, 1, 1 });
+                last_inject = try ops.slice(self.ctx, attn_mix.inject.?, &[_]i32{ 0, s - 1, 0 }, &[_]i32{ 1, s, @intCast(self.cfg.hc_count) }, &[_]i32{ 1, 1, 1 });
+            }
+            const attn_pair = try layer.attn_hc.combineAndNorm(
+                self.ctx,
+                if (last_h) |a| a else h,
+                if (last_attn) |a| a else attn_out,
+                if (last_inject) |a| a else attn_mix.inject.?,
+                layer.mlp_hc.hc_norm,
+            );
             h.deinit();
             h = attn_pair[0];
             var mlp_normed = attn_pair[1];
@@ -7423,12 +7444,13 @@ pub const Qwen4ServingModel = struct {
         if (tap) |t| try t.maybeCapture(self.ctx, self.layers.len, final_mix.mixed);
         if (hook) |hk| try hk.onTensor(hk.ctx_ptr, "mixer", final_mix.mixed);
 
-        if (last_only and s > 1) {
+        if (last_only and final_mix.mixed.shape()[1] > 1) {
+            const final_s = final_mix.mixed.shape()[1];
             var last_h = try ops.slice(
                 self.ctx,
                 final_mix.mixed,
-                &[_]i32{ 0, s - 1, 0 },
-                &[_]i32{ 1, s, @intCast(self.cfg.hidden_size) },
+                &[_]i32{ 0, final_s - 1, 0 },
+                &[_]i32{ 1, final_s, @intCast(self.cfg.hidden_size) },
                 &[_]i32{ 1, 1, 1 },
             );
             defer last_h.deinit();
