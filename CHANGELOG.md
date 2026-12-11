@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.13] - 2026-12-11
+
+### Highlights
+- **Apple-MFlashKV Paged & NVMe SSD Tiered KV-Cache Across All 3 Flagship Models** (`7e235b1`):
+  - Model-agnostic `PagedTieredKVStore` (`src/kvcache/paged_ssd_store.zig`): 16 KiB Apple Silicon VM-page-aligned RAM `HotPool` (shared cross-layer `SharedHotBudget`, default **4 GB watermark with 0 SSD I/O below watermark**) + 4 KiB NVMe-aligned `ColdStore` (`F_NOCACHE`, Write-Once sequential flush, zero-copy `preadv`/`pwritev`, macOS GCD concurrent read pool, O(1) monotonic dirty cursor) + ARM64 NEON `QuestBlockIndexer` (`src/kvcache/quest_indexer.zig`).
+  - Zero-copy `HotPool + slot_table` native single-CB Metal SDPA on **Qwen4-35B-A3B** (`8 KiB / 4-tok` blocks + QSA) and **Qwen3.8-27B** (`32 KiB / 8-tok` blocks aligned directly to Metal 8×8 `simdgroup_matrix` MMA + NEON Quest), plus lazy-tiered Global Visit offloading on **Inkling-2-Mini** (`32 KiB / 8-tok` blocks with `recent_blocks=128 == rel_extent=1024` for exact relative position bias).
+  - Strict cold-start 3-way benchmarks (M4 Pro 48 GB, `T=0.0`, 16K context) & Rex `pi` Coding Agent E2E (`refactor_csv_pipeline`):
+    - **Qwen4-35B-A3B-4bit** (`DMLX_QWEN4_PAGED_KV=1`): 16K Decode **61.02 vs 61.12 tok/s (99.8%)** in RAM, **41.84 tok/s** forced-cold SSD (259 MB on disk), 6/6 Needle PASS, `pi` E2E **PASS 1/1 in 27.87 s** (9.62 GB RSS).
+    - **Qwen3.8-27B-4bit** (`DMLX_QWEN38_PAGED_KV=1`): 16K Decode **54.34 vs 55.65 tok/s (97.6%)** in RAM, **39.14 tok/s** forced-cold SSD (928 MB on disk), 6/6 Needle PASS, `pi` E2E **PASS 1/1 in 109.23 s** (19.35 GB RSS).
+    - **Inkling-2-Mini-4bit** (`DMLX_INKLING2_PAGED_KV=1`): 16K Decode **44.11 vs 44.08 tok/s (100.1%)** in RAM, **25.49 tok/s** forced-cold SSD (~450 MB on disk), 6/6 Needle PASS, `pi` E2E **PASS 1/1 in 26.93 s** (17.98 GB RSS).
+- **Native Single-CB Metal & ANE Breakthroughs Across All 3 Flagship Models**:
+  - **Inkling-2-Mini-4bit** (`7c3f1e8`, `618f074`, `8bdfe8f`, `abf67e5`, `45054f4`): **+56% lossless DFlash2 speculative decode (`38.88 -> 60.64 tok/s`)**, single-CB native Metal verify + lossless sampler, single-CB native Metal DFlash2 drafter, grouped fused Affine-4bit Metal MoE, and resident ANE prefill offload (`in_proj` + `o_proj`).
+  - **Qwen3.8-27B-4bit** (`53cc113`, `ac9b63a`, `eb2821a`, `a865e40`): **Lossless 56.35 tok/s (+11.5%)** via native Metal coupled keyed-Gumbel sampler, FP16 QMM activations, bit-exact 2-barrier GQA-6 SDPA with fused output gate, BF16 MMA `dspine_bf16_gemm`, weight-shared pair DSpine draft, and dynamic pair tree budget.
+  - **Qwen4-35B-A3B-4bit** (`76a6636`, `f935a58`, `7da85c9`): **+20.2% lossless tree decode** via Phase 2 Metal concurrency, zero-barrier N-split `lm_head`, QSA Split-K, N-split MoE, `M=16` pair DFlash2, and confidence-allocated dynamic pair budget (`selectTreeBestFirstPairDirect`).
+- **Zero-Friction CLI, Daemon Management & Coding Agent Experience**:
+  - Interactive `dmlx setup` wizard, unified `config.json` + `dmlx config`, config-driven resumable `dmlx pull` with partial-download detection, background daemon `serve`/`stop`/`logs`, `dmlx ask`, `dmlx connect --all` & OpenCode support (`afe9732`, `ad9b78a`, `349c05a`, `93e7126`, `e62b212`).
+  - True token-by-token SSE streaming on Anthropic `/v1/messages`, 4-slot LRU + disk prefix index, LCP auto-narrowing for system prefix snapshots, `cached_tokens` usage reporting across OpenAI / Anthropic / Responses APIs, and post-prefill MLX pool release (`8c3e939`, `fc3d842`, `48435ab`, `45545d3`).
+- **Licensing & Governance**:
+  - Upgraded license to **Apache-2.0** with repository-wide provenance/attribution notice (`4724cfc`), and added Principle 6 (Architecture-First Multi-Model Coverage) to `.agents/rules/design-philosophy.md`.
+
 ## [0.0.12] - 2026-12-08
 
 ### Added & Improved
