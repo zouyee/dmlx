@@ -177,6 +177,9 @@ static int wrap_ple(id<MTLDevice> dev, const Qwen4PleDesc *v, Q4PleBuf *out, NSM
     id<MTLComputePipelineState> p_qsa_topk_blocks;
     id<MTLComputePipelineState> p_full_qsa_sdpa_split;
     id<MTLComputePipelineState> p_full_qsa_sdpa_merge;
+    id<MTLComputePipelineState> p_full_qkv_rope_paged;
+    id<MTLComputePipelineState> p_full_sdpa_gate_paged;
+    id<MTLComputePipelineState> p_full_qsa_sdpa_split_paged;
     id<MTLComputePipelineState> p_kv_compact;
     id<MTLComputePipelineState> p_router_gemm;
     id<MTLComputePipelineState> p_router_topk8_pack;
@@ -263,12 +266,16 @@ static int wrap_ple(id<MTLDevice> dev, const Qwen4PleDesc *v, Q4PleBuf *out, NSM
     Q4GdnReplay gdn_replay[Q4_MAX_GDN];
     id<MTLBuffer> full_raw_k[Q4_MAX_FULL];
     id<MTLBuffer> b_qsa_block_k[Q4_MAX_FULL];
+    id<MTLBuffer> b_qsa_slot_tbl[Q4_MAX_FULL];
 
     Q4CachedSlice cache_ple_conv;
     Q4CachedSlice cache_gdn_conv[Q4_MAX_GDN];
     Q4CachedSlice cache_gdn_ssm[Q4_MAX_GDN];
     Q4CachedSlice cache_full_k[Q4_MAX_FULL];
     Q4CachedSlice cache_full_v[Q4_MAX_FULL];
+    Q4CachedSlice cache_paged_arena[Q4_MAX_FULL];
+    Q4CachedSlice cache_paged_tail_k[Q4_MAX_FULL];
+    Q4CachedSlice cache_paged_tail_v[Q4_MAX_FULL];
 
     Q4CachedSlice cache_ple_conv_b;
     Q4CachedSlice cache_gdn_conv_b[Q4_MAX_GDN];
@@ -423,6 +430,9 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
         e->p_qsa_topk_blocks = make_pso(dev, lib, @"q4_qsa_topk_blocks");
         e->p_full_qsa_sdpa_split = make_pso(dev, lib, @"q4_full_qsa_tree_sdpa_split");
         e->p_full_qsa_sdpa_merge = make_pso(dev, lib, @"q4_full_qsa_tree_sdpa_merge_gate");
+        e->p_full_qkv_rope_paged = make_pso(dev, lib, @"q4_full_qkv_norm_rope_kvwrite_paged");
+        e->p_full_sdpa_gate_paged = make_pso(dev, lib, @"q4_full_tree_sdpa_gate_paged");
+        e->p_full_qsa_sdpa_split_paged = make_pso(dev, lib, @"q4_full_qsa_tree_sdpa_split_paged");
         e->p_kv_compact = make_pso(dev, lib, @"q4_kv_compact");
         e->p_router_gemm = make_pso(dev, lib, @"q4_router_gemm");
         e->p_router_topk8_pack = make_pso(dev, lib, @"q4_router_topk8_pack");
@@ -451,7 +461,8 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
             !e->p_lm_s1 || !e->p_lm_s2 || !e->p_lm_logits ||
             !e->p_sample_topk_s1 || !e->p_sample_topk_s2 ||
             !e->p_qsa_norm_rope || !e->p_qsa_block_scores ||
-            !e->p_qsa_topk_blocks || !e->p_full_qsa_sdpa_split || !e->p_full_qsa_sdpa_merge) {
+            !e->p_qsa_topk_blocks || !e->p_full_qsa_sdpa_split || !e->p_full_qsa_sdpa_merge ||
+            !e->p_full_qkv_rope_paged || !e->p_full_sdpa_gate_paged || !e->p_full_qsa_sdpa_split_paged) {
             return NULL;
         }
 
@@ -523,7 +534,7 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
         e->b_full_gated = alloc_buf(dev, Q4_MAX_L * 4096 * 2, priv, rl);
         e->b_qsa_q = alloc_buf(dev, Q4_MAX_L * 4 * 128 * 4, priv, rl);
         e->b_qsa_scores = alloc_buf(dev, Q4_MAX_L * 16384 * 4, priv, rl);
-        e->b_qsa_top_b = alloc_buf(dev, Q4_MAX_L * 512 * 4, priv, rl);
+        e->b_qsa_top_b = alloc_buf(dev, Q4_MAX_L * 512 * 4, shared, rl);
         e->b_qsa_part_o = alloc_buf(dev, Q4_MAX_L * 16 * 8 * 256 * 4, priv, rl);
         e->b_qsa_part_ml = alloc_buf(dev, Q4_MAX_L * 16 * 8 * 8, priv, rl);
         e->b_router_logits = alloc_buf(dev, Q4_MAX_L * 256 * 2, priv, rl);
@@ -560,6 +571,7 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
         for (int i = 0; i < nf; ++i) {
             e->full_raw_k[i] = alloc_buf(dev, Q4_MAX_L * 128 * 2, shared, rl);
             e->b_qsa_block_k[i] = alloc_buf(dev, (size_t)16384 * 128 * 2, shared, rl);
+            e->b_qsa_slot_tbl[i] = alloc_buf(dev, (size_t)16384 * 4, shared, rl);
         }
 
         if (@available(macOS 15.0, *)) {
@@ -637,10 +649,28 @@ int qwen4_native_verify_tree(
             if (!gdn_conv[i].buf || !gdn_ssm[i].buf) return -1;
         }
         Q4BufSlice full_k[Q4_MAX_FULL], full_v[Q4_MAX_FULL];
+        Q4BufSlice paged_arena[Q4_MAX_FULL], paged_tail_k[Q4_MAX_FULL], paged_tail_v[Q4_MAX_FULL];
+        bool full_is_paged[Q4_MAX_FULL];
         for (int i = 0; i < e->num_full; ++i) {
-            full_k[i] = wrap_cached(e->dev, &e->cache_full_k[i], inp->full_states[i].k_slab_ptr, inp->full_states[i].slab_nbytes);
-            full_v[i] = wrap_cached(e->dev, &e->cache_full_v[i], inp->full_states[i].v_slab_ptr, inp->full_states[i].slab_nbytes);
-            if (!full_k[i].buf || !full_v[i].buf) return -1;
+            if (inp->full_states[i].paged_arena_ptr != NULL) {
+                full_is_paged[i] = true;
+                paged_arena[i] = wrap_cached(e->dev, &e->cache_paged_arena[i], inp->full_states[i].paged_arena_ptr, inp->full_states[i].paged_arena_nbytes);
+                paged_tail_k[i] = wrap_cached(e->dev, &e->cache_paged_tail_k[i], inp->full_states[i].paged_tail_k_ptr, inp->full_states[i].paged_tail_nbytes);
+                paged_tail_v[i] = wrap_cached(e->dev, &e->cache_paged_tail_v[i], inp->full_states[i].paged_tail_v_ptr, inp->full_states[i].paged_tail_nbytes);
+                if (!paged_arena[i].buf || !paged_tail_k[i].buf || !paged_tail_v[i].buf) return -1;
+                if (inp->full_states[i].paged_has_cold == 0 && inp->full_states[i].paged_block_to_slot != NULL) {
+                    uint32_t nb = (uint32_t)(inp->full_states[i].old_kv_len / 4);
+                    if (nb > 16384u) nb = 16384u;
+                    if (nb > 0u) {
+                        memcpy([e->b_qsa_slot_tbl[i] contents], inp->full_states[i].paged_block_to_slot, (size_t)nb * sizeof(uint32_t));
+                    }
+                }
+            } else {
+                full_is_paged[i] = false;
+                full_k[i] = wrap_cached(e->dev, &e->cache_full_k[i], inp->full_states[i].k_slab_ptr, inp->full_states[i].slab_nbytes);
+                full_v[i] = wrap_cached(e->dev, &e->cache_full_v[i], inp->full_states[i].v_slab_ptr, inp->full_states[i].slab_nbytes);
+                if (!full_k[i].buf || !full_v[i].buf) return -1;
+            }
         }
 
         static int dbg_cnt = 0;
@@ -846,6 +876,122 @@ int qwen4_native_verify_tree(
                 enc_sg8(enc, e->p_sg8_qmm, e->b_mixed, 0, &lb->full_qkv_idx, e->b_full_all, S);
                 Q4_BARRIER(enc);
 
+                if (full_is_paged[fi]) {
+                    uint32_t prefix_tail = old_kv & 3u;
+                    [enc setComputePipelineState:e->p_full_qkv_rope_paged];
+                    [enc setBuffer:e->b_full_all offset:0 atIndex:0];
+                    [enc setBuffer:lb->full_q_norm.buf offset:lb->full_q_norm.offset atIndex:1];
+                    [enc setBuffer:lb->full_k_norm.buf offset:lb->full_k_norm.offset atIndex:2];
+                    [enc setBuffer:e->b_positions offset:0 atIndex:3];
+                    [enc setBuffer:e->b_full_q offset:0 atIndex:4];
+                    [enc setBuffer:paged_tail_k[fi].buf offset:paged_tail_k[fi].offset atIndex:5];
+                    [enc setBuffer:paged_tail_v[fi].buf offset:paged_tail_v[fi].offset atIndex:6];
+                    [enc setBuffer:e->full_raw_k[fi] offset:0 atIndex:7];
+                    [enc setBytes:&S length:sizeof(uint32_t) atIndex:8];
+                    [enc setBytes:&prefix_tail length:sizeof(uint32_t) atIndex:9];
+                    [enc setBytes:&apc length:sizeof(uint32_t) atIndex:10];
+                    [enc setBytes:&rko length:sizeof(uint32_t) atIndex:11];
+                    [enc setBytes:&e->rope_theta length:sizeof(float) atIndex:12];
+                    [enc dispatchThreadgroups:MTLSizeMake(18, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                    if (inp->full_states[fi].qsa_n_complete > inp->full_states[fi].qsa_block_topk &&
+                        inp->full_states[fi].qsa_n_complete <= 16384 &&
+                        inp->full_states[fi].qsa_block_topk > 0 &&
+                        inp->full_states[fi].qsa_block_topk <= 512) {
+                        uint32_t iqo = (uint32_t)lb->full_idx_q_off;
+                        uint32_t ncomp = (uint32_t)inp->full_states[fi].qsa_n_complete;
+                        uint32_t btopk = (uint32_t)inp->full_states[fi].qsa_block_topk;
+
+                        [enc setComputePipelineState:e->p_qsa_norm_rope];
+                        [enc setBuffer:e->b_full_all offset:0 atIndex:0];
+                        [enc setBuffer:lb->full_idx_q_norm.buf offset:lb->full_idx_q_norm.offset atIndex:1];
+                        [enc setBuffer:e->b_qsa_q offset:0 atIndex:2];
+                        [enc setBytes:&S length:sizeof(uint32_t) atIndex:3];
+                        [enc setBytes:&old_kv length:sizeof(uint32_t) atIndex:4];
+                        [enc setBytes:&apc length:sizeof(uint32_t) atIndex:5];
+                        [enc setBytes:&iqo length:sizeof(uint32_t) atIndex:6];
+                        [enc setBytes:&e->rope_theta length:sizeof(float) atIndex:7];
+                        [enc dispatchThreadgroups:MTLSizeMake(4, S, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        Q4_BARRIER(enc);
+
+                        [enc setComputePipelineState:e->p_qsa_block_scores];
+                        [enc setBuffer:e->b_qsa_q offset:0 atIndex:0];
+                        [enc setBuffer:e->b_qsa_block_k[fi] offset:0 atIndex:1];
+                        [enc setBuffer:e->b_qsa_scores offset:0 atIndex:2];
+                        [enc setBytes:&ncomp length:sizeof(uint32_t) atIndex:3];
+                        [enc setBytes:&S length:sizeof(uint32_t) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake((ncomp + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        Q4_BARRIER(enc);
+
+                        [enc setComputePipelineState:e->p_qsa_topk_blocks];
+                        [enc setBuffer:e->b_qsa_scores offset:0 atIndex:0];
+                        [enc setBuffer:e->b_qsa_top_b offset:0 atIndex:1];
+                        [enc setBytes:&ncomp length:sizeof(uint32_t) atIndex:2];
+                        [enc setBytes:&btopk length:sizeof(uint32_t) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake(1, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        Q4_BARRIER(enc);
+
+                        uint32_t slot_direct = 0u;
+                        if (inp->full_states[fi].paged_has_cold != 0 && inp->qsa_resolve_cb != NULL) {
+                            [enc endEncoding];
+                            [cb commit];
+                            [cb waitUntilCompleted];
+                            if (inp->qsa_resolve_cb(inp->qsa_resolve_ctx, (int32_t)fi,
+                                    (const int32_t *)[e->b_qsa_top_b contents],
+                                    (int32_t)S, (int32_t)btopk,
+                                    (uint32_t *)[e->b_qsa_slot_tbl[fi] contents]) != 0) {
+                                return -1;
+                            }
+                            cb = [e->queue commandBuffer];
+                            enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                            slot_direct = 1u;
+                        }
+
+                        [enc setComputePipelineState:e->p_full_qsa_sdpa_split_paged];
+                        [enc setBuffer:e->b_full_q offset:0 atIndex:0];
+                        [enc setBuffer:paged_arena[fi].buf offset:paged_arena[fi].offset atIndex:1];
+                        [enc setBuffer:paged_tail_k[fi].buf offset:paged_tail_k[fi].offset atIndex:2];
+                        [enc setBuffer:paged_tail_v[fi].buf offset:paged_tail_v[fi].offset atIndex:3];
+                        [enc setBuffer:e->b_row_parent offset:0 atIndex:4];
+                        [enc setBuffer:e->b_qsa_top_b offset:0 atIndex:5];
+                        [enc setBuffer:e->b_qsa_slot_tbl[fi] offset:0 atIndex:6];
+                        [enc setBuffer:e->b_qsa_part_o offset:0 atIndex:7];
+                        [enc setBuffer:e->b_qsa_part_ml offset:0 atIndex:8];
+                        [enc setBytes:&S length:sizeof(uint32_t) atIndex:9];
+                        [enc setBytes:&old_kv length:sizeof(uint32_t) atIndex:10];
+                        [enc setBytes:&ncomp length:sizeof(uint32_t) atIndex:11];
+                        [enc setBytes:&btopk length:sizeof(uint32_t) atIndex:12];
+                        [enc setBytes:&slot_direct length:sizeof(uint32_t) atIndex:13];
+                        [enc dispatchThreadgroups:MTLSizeMake(2, S, 8) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        Q4_BARRIER(enc);
+
+                        [enc setComputePipelineState:e->p_full_qsa_sdpa_merge];
+                        [enc setBuffer:e->b_qsa_part_o offset:0 atIndex:0];
+                        [enc setBuffer:e->b_qsa_part_ml offset:0 atIndex:1];
+                        [enc setBuffer:e->b_full_all offset:0 atIndex:2];
+                        [enc setBuffer:e->b_full_gated offset:0 atIndex:3];
+                        [enc setBytes:&S length:sizeof(uint32_t) atIndex:4];
+                        [enc setBytes:&apc length:sizeof(uint32_t) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake(16, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        Q4_BARRIER(enc);
+                    } else {
+                        Q4_BARRIER(enc);
+                        [enc setComputePipelineState:e->p_full_sdpa_gate_paged];
+                        [enc setBuffer:e->b_full_q offset:0 atIndex:0];
+                        [enc setBuffer:paged_arena[fi].buf offset:paged_arena[fi].offset atIndex:1];
+                        [enc setBuffer:paged_tail_k[fi].buf offset:paged_tail_k[fi].offset atIndex:2];
+                        [enc setBuffer:paged_tail_v[fi].buf offset:paged_tail_v[fi].offset atIndex:3];
+                        [enc setBuffer:e->b_qsa_slot_tbl[fi] offset:0 atIndex:4];
+                        [enc setBuffer:e->b_full_all offset:0 atIndex:5];
+                        [enc setBuffer:e->b_row_parent offset:0 atIndex:6];
+                        [enc setBuffer:e->b_full_gated offset:0 atIndex:7];
+                        [enc setBytes:&S length:sizeof(uint32_t) atIndex:8];
+                        [enc setBytes:&old_kv length:sizeof(uint32_t) atIndex:9];
+                        [enc setBytes:&apc length:sizeof(uint32_t) atIndex:10];
+                        [enc dispatchThreadgroups:MTLSizeMake(2, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        Q4_BARRIER(enc);
+                    }
+                } else {
                 [enc setComputePipelineState:e->p_full_qkv_rope];
                 [enc setBuffer:e->b_full_all offset:0 atIndex:0];
                 [enc setBuffer:lb->full_q_norm.buf offset:lb->full_q_norm.offset atIndex:1];
@@ -940,6 +1086,7 @@ int qwen4_native_verify_tree(
                     [enc setBytes:&apc length:sizeof(uint32_t) atIndex:9];
                     [enc dispatchThreadgroups:MTLSizeMake(2, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     Q4_BARRIER(enc);
+                }
                 }
 
                 enc_sg8(enc, e->p_sg8_qmm, e->b_full_gated, 0, &lb->full_o_proj, e->b_branch, S);
@@ -1264,7 +1411,7 @@ int qwen4_native_commit_tree(
                 [enc dispatchThreadgroups:MTLSizeMake(1, 32, 32) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
                 gi++;
             } else {
-                if (!is_seq) {
+                if (!is_seq && full_states[fi].paged_arena_ptr == NULL) {
                     Q4BufSlice ks = wrap_cached(e->dev, &e->cache_full_k[fi], full_states[fi].k_slab_ptr, full_states[fi].slab_nbytes);
                     Q4BufSlice vs = wrap_cached(e->dev, &e->cache_full_v[fi], full_states[fi].v_slab_ptr, full_states[fi].slab_nbytes);
                     if (!ks.buf || !vs.buf) { [enc endEncoding]; return -1; }

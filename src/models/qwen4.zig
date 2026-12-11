@@ -5291,7 +5291,7 @@ pub const Qwen4ServingModel = struct {
     ) !?Qwen4VerifyOut {
         const t_len = ids_copy.len;
         const t_i32: i32 = @intCast(t_len);
-        if (t_len < 2 or t_len > 8 or useQ8Kv() or pagedKvConfig() != null or self.layers.len != 40) return null;
+        if (t_len < 2 or t_len > 8 or useQ8Kv() or self.layers.len != 40) return null;
         if (std.c.getenv("DMLX_NO_QWEN4_NATIVE_VERIFY") != null) return null;
 
         for (self.layers, 0..) |*layer, li| {
@@ -5372,6 +5372,20 @@ pub const Qwen4ServingModel = struct {
         }
         var gdn_views: [36]qwen4_nv.Qwen4GdnStateView = undefined;
         var full_views: [16]qwen4_nv.Qwen4FullStateView = undefined;
+        const QsaResolveCtx = struct {
+            paged_ptrs: [16]?*qsa_paged.Qwen4PagedKV = .{null} ** 16,
+            fn run(raw_ctx: ?*anyopaque, full_idx: i32, top_b: [*]const i32, s: i32, btopk: i32, out_slots: [*]u32) callconv(.c) c_int {
+                const rc: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+                const fi_u: usize = @intCast(full_idx);
+                const paged = rc.paged_ptrs[fi_u] orelse return -1;
+                paged.resolveNativeTopB(top_b, @intCast(s), @intCast(btopk), out_slots) catch return -1;
+                return 0;
+            }
+        };
+        var qsa_resolve_ctx: QsaResolveCtx = .{};
+        var b2s_bufs: [16]?[]u32 = .{null} ** 16;
+        defer for (b2s_bufs) |mb| if (mb) |b| self.allocator.free(b);
+        var any_paged = false;
         var gi: usize = 0;
         var fi: usize = 0;
         for (self.layers, 0..) |*layer, li| {
@@ -5410,37 +5424,62 @@ pub const Qwen4ServingModel = struct {
                 },
                 .full => |*fa| {
                     const need = st.full.offset + t_i32;
-                    if (st.full.k_cache == null or need > st.full.kv_cap) {
-                        var new_cap: i32 = if (st.full.kv_cap == 0) 1024 else st.full.kv_cap * 2;
-                        while (new_cap < need) new_cap *= 2;
-                        var nk = try Array.zeros(self.allocator, &[_]i32{ 1, fa.n_kv_heads, new_cap, fa.head_dim }, .bfloat16);
-                        errdefer nk.deinit();
-                        var nv = try Array.zeros(self.allocator, &[_]i32{ 1, fa.n_kv_heads, new_cap, fa.head_dim }, .bfloat16);
-                        errdefer nv.deinit();
-                        if (st.full.k_cache) |*old_k| {
-                            if (st.full.offset > 0) {
-                                var ok_v = try ops.slice(self.ctx, old_k.*, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                                defer ok_v.deinit();
-                                const uk = try shape_mod.sliceUpdate(self.ctx, nk, ok_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                                nk.deinit();
-                                nk = uk;
-                                var ov_v = try ops.slice(self.ctx, st.full.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                                defer ov_v.deinit();
-                                const uv = try shape_mod.sliceUpdate(self.ctx, nv, ov_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                                nv.deinit();
-                                nv = uv;
+                    const paged_cfg = pagedKvConfig();
+                    if (paged_cfg) |pcfg| {
+                        any_paged = true;
+                        if (st.full.paged == null) {
+                            const p = try self.allocator.create(qsa_paged.Qwen4PagedKV);
+                            errdefer self.allocator.destroy(p);
+                            p.* = try qsa_paged.Qwen4PagedKV.init(self.allocator, pcfg);
+                            errdefer p.deinit();
+                            if (st.full.offset > 0 and st.full.k_cache != null and st.full.v_cache != null) {
+                                var k_prev = try ops.slice(self.ctx, st.full.k_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                defer k_prev.deinit();
+                                var v_prev = try ops.slice(self.ctx, st.full.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                defer v_prev.deinit();
+                                try p.appendTokens(self.ctx, k_prev, v_prev, false);
+                                st.full.k_cache.?.deinit();
+                                st.full.v_cache.?.deinit();
+                                st.full.k_cache = null;
+                                st.full.v_cache = null;
+                                st.full.kv_cap = 0;
                             }
-                            old_k.deinit();
-                            st.full.v_cache.?.deinit();
+                            st.full.paged = p;
+                            st.full.paged_allocator = self.allocator;
                         }
-                        st.full.k_cache = nk;
-                        st.full.v_cache = nv;
-                        st.full.kv_cap = new_cap;
-                        self.native_states_evaled = false;
-                    }
-                    if (!self.native_states_evaled) {
-                        try st.full.k_cache.?.eval();
-                        try st.full.v_cache.?.eval();
+                    } else {
+                        if (st.full.k_cache == null or need > st.full.kv_cap) {
+                            var new_cap: i32 = if (st.full.kv_cap == 0) 1024 else st.full.kv_cap * 2;
+                            while (new_cap < need) new_cap *= 2;
+                            var nk = try Array.zeros(self.allocator, &[_]i32{ 1, fa.n_kv_heads, new_cap, fa.head_dim }, .bfloat16);
+                            errdefer nk.deinit();
+                            var nv = try Array.zeros(self.allocator, &[_]i32{ 1, fa.n_kv_heads, new_cap, fa.head_dim }, .bfloat16);
+                            errdefer nv.deinit();
+                            if (st.full.k_cache) |*old_k| {
+                                if (st.full.offset > 0) {
+                                    var ok_v = try ops.slice(self.ctx, old_k.*, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                    defer ok_v.deinit();
+                                    const uk = try shape_mod.sliceUpdate(self.ctx, nk, ok_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                    nk.deinit();
+                                    nk = uk;
+                                    var ov_v = try ops.slice(self.ctx, st.full.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                    defer ov_v.deinit();
+                                    const uv = try shape_mod.sliceUpdate(self.ctx, nv, ov_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                    nv.deinit();
+                                    nv = uv;
+                                }
+                                old_k.deinit();
+                                st.full.v_cache.?.deinit();
+                            }
+                            st.full.k_cache = nk;
+                            st.full.v_cache = nv;
+                            st.full.kv_cap = new_cap;
+                            self.native_states_evaled = false;
+                        }
+                        if (!self.native_states_evaled) {
+                            try st.full.k_cache.?.eval();
+                            try st.full.v_cache.?.eval();
+                        }
                     }
                     var qsa_n_comp: i32 = 0;
                     var qsa_btopk: i32 = 0;
@@ -5489,15 +5528,41 @@ pub const Qwen4ServingModel = struct {
                             qsa_btopk = fa.idx_block_topk;
                         }
                     }
-                    full_views[fi] = .{
-                        .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.k_cache.?.inner) orelse return null),
-                        .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.v_cache.?.inner) orelse return null),
-                        .slab_nbytes = c.c.mlx_array_nbytes(st.full.k_cache.?.inner),
-                        .old_kv_len = st.full.offset,
-                        .kv_cap = st.full.kv_cap,
-                        .qsa_n_complete = qsa_n_comp,
-                        .qsa_block_topk = qsa_btopk,
-                    };
+                    if (st.full.paged) |paged| {
+                        qsa_resolve_ctx.paged_ptrs[fi] = paged;
+                        const nb: usize = paged.store.blockCount();
+                        var all_hot = true;
+                        var b2s_ptr: ?[*]const u32 = null;
+                        if (nb > 0) {
+                            const b2s = try self.allocator.alloc(u32, nb);
+                            b2s_bufs[fi] = b2s;
+                            all_hot = paged.fillBlockToSlot(b2s);
+                            if (all_hot) b2s_ptr = b2s.ptr;
+                        }
+                        const arena_bytes = paged.store.arenaBytes();
+                        full_views[fi] = .{
+                            .old_kv_len = st.full.offset,
+                            .qsa_n_complete = qsa_n_comp,
+                            .qsa_block_topk = qsa_btopk,
+                            .paged_arena_ptr = @ptrCast(arena_bytes.ptr),
+                            .paged_arena_nbytes = arena_bytes.len,
+                            .paged_tail_k_ptr = @ptrCast(paged.tail_k.ptr),
+                            .paged_tail_v_ptr = @ptrCast(paged.tail_v.ptr),
+                            .paged_tail_nbytes = paged.tail_k.len * @sizeOf(u16),
+                            .paged_block_to_slot = b2s_ptr,
+                            .paged_has_cold = if (all_hot) 0 else 1,
+                        };
+                    } else {
+                        full_views[fi] = .{
+                            .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.k_cache.?.inner) orelse return null),
+                            .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.v_cache.?.inner) orelse return null),
+                            .slab_nbytes = c.c.mlx_array_nbytes(st.full.k_cache.?.inner),
+                            .old_kv_len = st.full.offset,
+                            .kv_cap = st.full.kv_cap,
+                            .qsa_n_complete = qsa_n_comp,
+                            .qsa_block_topk = qsa_btopk,
+                        };
+                    }
                     fi += 1;
                 },
             }
@@ -5529,9 +5594,21 @@ pub const Qwen4ServingModel = struct {
             .gdn_states = &gdn_views,
             .full_states = &full_views,
             .skip_argmax = @intFromBool(self.native_verify_skip_argmax),
+            .qsa_resolve_cb = if (any_paged) &QsaResolveCtx.run else null,
+            .qsa_resolve_ctx = if (any_paged) @ptrCast(&qsa_resolve_ctx) else null,
         };
         var vout: qwen4_nv.Qwen4VerifyOutputs = std.mem.zeroes(qwen4_nv.Qwen4VerifyOutputs);
         if (qwen4_nv.qwen4_native_verify_tree(eng, &vinp, &vout) != 0) return null;
+
+        // Account for the `t_len` draft tokens written directly into `paged.tail_k`/`tail_v` by Metal.
+        if (any_paged) {
+            for (0..fi) |p_i| {
+                if (qsa_resolve_ctx.paged_ptrs[p_i]) |paged| {
+                    paged.tail_len += t_len;
+                    paged.total_tokens += t_i32;
+                }
+            }
+        }
 
         return .{
             .logits = null,
@@ -5804,13 +5881,34 @@ pub const Qwen4ServingModel = struct {
                         gi += 1;
                     },
                     .full => |*fa| {
-                        full_views[fi] = .{
-                            .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.k_cache.?.inner)),
-                            .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.v_cache.?.inner)),
-                            .slab_nbytes = c.c.mlx_array_nbytes(st.full.k_cache.?.inner),
-                            .old_kv_len = st.full.offset,
-                            .kv_cap = st.full.kv_cap,
-                        };
+                        if (st.full.paged) |paged| {
+                            const arena_bytes = paged.store.arenaBytes();
+                            full_views[fi] = .{
+                                .old_kv_len = st.full.offset,
+                                .paged_arena_ptr = @ptrCast(arena_bytes.ptr),
+                                .paged_arena_nbytes = arena_bytes.len,
+                            };
+                            var is_seq_path = true;
+                            for (accepted_path, 0..) |row, j| {
+                                if (row != j) {
+                                    is_seq_path = false;
+                                    break;
+                                }
+                            }
+                            if (is_seq_path) {
+                                try paged.commitTo(st.full.offset + acc_i);
+                            } else {
+                                try paged.commitTreePath(st.full.offset, accepted_path);
+                            }
+                        } else {
+                            full_views[fi] = .{
+                                .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.k_cache.?.inner)),
+                                .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.v_cache.?.inner)),
+                                .slab_nbytes = c.c.mlx_array_nbytes(st.full.k_cache.?.inner),
+                                .old_kv_len = st.full.offset,
+                                .kv_cap = st.full.kv_cap,
+                            };
+                        }
                         // Zero-MLX incremental CPU QSA block_k update (only for >idx_budget contexts).
                         if (st.full.offset + acc_i > fa.idx_budget and self.native_qsa_n_blocks[fi] > 0) {
                             if (v.native_full_raw_k[fi]) |rk_ptr| {

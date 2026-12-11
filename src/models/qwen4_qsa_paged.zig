@@ -45,8 +45,8 @@ pub const PagedConfig = struct {
     shared_budget: ?*paged_store_mod.SharedHotBudget = null,
     /// Optional deterministic prefix hash key for cross-session cold SSD persistence.
     persist_key: ?u64 = null,
-    /// Minimum hot slots per layer (ensures tail_pin + top_k fit comfortably).
-    min_hot_slots_per_layer: usize = 1024,
+    /// Minimum hot slots per layer (2048 slots = 16 MiB/layer; guarantees S<=8 tree verify fits in one resolve).
+    min_hot_slots_per_layer: usize = 2048,
     /// Number of recent blocks pinned in HotPool (512 blocks = 2048 tokens = QSA budget).
     tail_pin_slots: usize = 512,
 };
@@ -76,8 +76,8 @@ pub const DenseKV = struct {
 pub const Qwen4PagedKV = struct {
     allocator: std.mem.Allocator,
     store: PagedTieredKVStore,
-    tail_k: []u16, // [max_tail_tokens * kv_token_elems]
-    tail_v: []u16, // [max_tail_tokens * kv_token_elems]
+    tail_k: []align(paged_store_mod.vm_page_align) u16, // 16 KiB-aligned [max_tail_tokens * kv_token_elems] for zero-copy Metal
+    tail_v: []align(paged_store_mod.vm_page_align) u16, // 16 KiB-aligned [max_tail_tokens * kv_token_elems] for zero-copy Metal
     tail_len: usize = 0,
     total_tokens: i32 = 0,
     // Reusable gather scratch buffers to avoid repeated >1 MiB mmap/munmap syscalls per layer.
@@ -109,9 +109,9 @@ pub const Qwen4PagedKV = struct {
         });
         errdefer store.deinit();
 
-        const tail_k = try allocator.alloc(u16, max_tail_tokens * kv_token_elems);
+        const tail_k = try allocator.alignedAlloc(u16, comptime std.mem.Alignment.fromByteUnits(paged_store_mod.vm_page_align), max_tail_tokens * kv_token_elems);
         errdefer allocator.free(tail_k);
-        const tail_v = try allocator.alloc(u16, max_tail_tokens * kv_token_elems);
+        const tail_v = try allocator.alignedAlloc(u16, comptime std.mem.Alignment.fromByteUnits(paged_store_mod.vm_page_align), max_tail_tokens * kv_token_elems);
         errdefer allocator.free(tail_v);
 
         return .{
@@ -137,6 +137,38 @@ pub const Qwen4PagedKV = struct {
         self.store.reset();
         self.tail_len = 0;
         self.total_tokens = 0;
+    }
+
+    /// Populates `out[0..blockCount()]` with each block's HotPool slot index.
+    /// Returns `true` iff every block is currently resident in HotPool (enabling
+    /// 100% single-CB native Metal verification with zero CPU sync).
+    pub fn fillBlockToSlot(self: *const Qwen4PagedKV, out: []u32) bool {
+        const nb = self.store.blockCount();
+        if (nb > out.len) return false;
+        for (0..nb) |b| {
+            const slot = self.store.blocks.items[b].hot_slot;
+            if (slot == paged_store_mod.invalid_slot) return false;
+            out[b] = slot;
+        }
+        return true;
+    }
+
+    /// Callback helper for native Metal `qwen4_verify.m` when cold SSD blocks exist:
+    /// resolves `top_b[0..s*btopk]` via `PagedTieredKVStore.resolveBlocks` (zero-copy
+    /// `preadv` + GCD directly into `HotPool.arena`) and writes `out_slots[0..s*btopk]`.
+    pub fn resolveNativeTopB(
+        self: *Qwen4PagedKV,
+        top_b: [*]const i32,
+        s: usize,
+        btopk: usize,
+        out_slots: [*]u32,
+    ) !void {
+        const total = s * btopk;
+        try self.req_buf.resize(self.allocator, total);
+        for (0..total) |i| {
+            self.req_buf.items[i] = @intCast(top_b[i]);
+        }
+        try self.store.resolveBlocks(self.req_buf.items, out_slots[0..total]);
     }
 
     /// Appends `k_rope` and `v_t` (`[1, 2, S, 256]` bf16).
