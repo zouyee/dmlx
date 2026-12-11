@@ -4416,12 +4416,15 @@ pub const Qwen4ServingModel = struct {
                 if (st.gdn.ssm_state) |*a| a.deinit();
                 if (st.full.qsa.raw_k) |*a| a.deinit();
                 if (st.full.qsa.block_k) |*a| a.deinit();
+                if (st.full.qsa.block_k_slab) |*a| a.deinit();
                 st.gdn.conv_state = next_gdn_conv;
                 st.gdn.ssm_state = next_gdn_ssm;
                 st.full.qsa.raw_k = next_raw_k;
                 st.full.qsa.raw_k_base = sp.full.qsa.raw_k_base;
                 st.full.qsa.total_tokens = sp.full.qsa.total_tokens;
                 st.full.qsa.block_k = next_block_k;
+                st.full.qsa.block_k_slab = null;
+                st.full.qsa.block_k_cap = 0;
                 st.full.qsa.pooled_blocks = sp.full.qsa.pooled_blocks;
                 st.full.offset = sp.full.offset;
                 if (st.full.paged) |p| try p.commitTo(sp.full.offset);

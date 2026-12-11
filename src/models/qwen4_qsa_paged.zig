@@ -80,6 +80,12 @@ pub const Qwen4PagedKV = struct {
     tail_v: []u16, // [max_tail_tokens * kv_token_elems]
     tail_len: usize = 0,
     total_tokens: i32 = 0,
+    // Reusable gather scratch buffers to avoid repeated >1 MiB mmap/munmap syscalls per layer.
+    gather_k_buf: std.ArrayList(u16) = .empty,
+    gather_v_buf: std.ArrayList(u16) = .empty,
+    gather_mask_buf: std.ArrayList(bool) = .empty,
+    req_buf: std.ArrayList(u32) = .empty,
+    slot_buf: std.ArrayList(u32) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, cfg: PagedConfig) !Qwen4PagedKV {
         const layers = @max(@as(usize, 1), cfg.num_full_layers);
@@ -116,6 +122,11 @@ pub const Qwen4PagedKV = struct {
 
     pub fn deinit(self: *Qwen4PagedKV) void {
         self.store.deinit();
+        self.gather_k_buf.deinit(self.allocator);
+        self.gather_v_buf.deinit(self.allocator);
+        self.gather_mask_buf.deinit(self.allocator);
+        self.req_buf.deinit(self.allocator);
+        self.slot_buf.deinit(self.allocator);
         self.allocator.free(self.tail_k);
         self.allocator.free(self.tail_v);
     }
@@ -256,20 +267,20 @@ pub const Qwen4PagedKV = struct {
     pub fn materializeDenseKV(self: *Qwen4PagedKV, kv_len: i32) !DenseKV {
         const len_u: usize = @intCast(kv_len);
         const total_elems = n_kv_heads * len_u * head_dim;
-        const k_out = try self.allocator.alloc(u16, total_elems);
-        defer self.allocator.free(k_out);
-        const v_out = try self.allocator.alloc(u16, total_elems);
-        defer self.allocator.free(v_out);
+        try self.gather_k_buf.resize(self.allocator, total_elems);
+        try self.gather_v_buf.resize(self.allocator, total_elems);
+        const k_out = self.gather_k_buf.items;
+        const v_out = self.gather_v_buf.items;
 
         const n_blocks = self.store.blockCount();
         const committed_toks: usize = @as(usize, n_blocks) * compress_ratio;
         const blocks_needed: usize = @min(@as(usize, n_blocks), (len_u + compress_ratio - 1) / compress_ratio);
 
         if (blocks_needed > 0) {
-            const req = try self.allocator.alloc(u32, blocks_needed);
-            defer self.allocator.free(req);
-            const slots = try self.allocator.alloc(u32, blocks_needed);
-            defer self.allocator.free(slots);
+            try self.req_buf.resize(self.allocator, blocks_needed);
+            try self.slot_buf.resize(self.allocator, blocks_needed);
+            const req = self.req_buf.items;
+            const slots = self.slot_buf.items;
             for (0..blocks_needed) |b| req[b] = @intCast(b);
             try self.store.resolveBlocks(req, slots);
 
@@ -337,26 +348,24 @@ pub const Qwen4PagedKV = struct {
         const committed_toks: usize = @as(usize, n_store_blocks) * compress_ratio;
 
         // Collect all block IDs that reside in `store` (vs uncommitted tail blocks) for one batched resolve.
-        var store_req: std.ArrayList(u32) = .empty;
-        defer store_req.deinit(self.allocator);
-        try store_req.ensureTotalCapacity(self.allocator, top_b_flat.len + s_u);
+        self.req_buf.clearRetainingCapacity();
+        try self.req_buf.ensureTotalCapacity(self.allocator, top_b_flat.len + s_u);
         for (top_b_flat) |bid| {
-            if (bid < n_store_blocks) store_req.appendAssumeCapacity(bid);
+            if (bid < n_store_blocks) self.req_buf.appendAssumeCapacity(bid);
         }
-        // Also ensure any tail_start tokens that happen to fall in `store` (rare) are resolved.
-        const resolved_slots = try self.allocator.alloc(u32, store_req.items.len);
-        defer self.allocator.free(resolved_slots);
-        try self.store.resolveBlocks(store_req.items, resolved_slots);
+        try self.slot_buf.resize(self.allocator, self.req_buf.items.len);
+        const resolved_slots = self.slot_buf.items;
+        try self.store.resolveBlocks(self.req_buf.items, resolved_slots);
 
         const base_n = bk_u * compress_ratio;
         const sel_len = base_n + compress_ratio;
         const total_kv_elems = s_u * n_kv_heads * sel_len * head_dim;
-        const k_out = try self.allocator.alloc(u16, total_kv_elems);
-        defer self.allocator.free(k_out);
-        const v_out = try self.allocator.alloc(u16, total_kv_elems);
-        defer self.allocator.free(v_out);
-        const mask_out = try self.allocator.alloc(bool, s_u * sel_len);
-        defer self.allocator.free(mask_out);
+        try self.gather_k_buf.resize(self.allocator, total_kv_elems);
+        try self.gather_v_buf.resize(self.allocator, total_kv_elems);
+        try self.gather_mask_buf.resize(self.allocator, s_u * sel_len);
+        const k_out = self.gather_k_buf.items;
+        const v_out = self.gather_v_buf.items;
+        const mask_out = self.gather_mask_buf.items;
         @memset(k_out, 0);
         @memset(v_out, 0);
         @memset(mask_out, false);
@@ -455,17 +464,17 @@ pub const Qwen4PagedKV = struct {
         const tb_ptr: [*]const u32 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(tb_c.inner) orelse return error.NullTensorData));
         const top_b_flat = tb_ptr[0 .. s_u * bk_u];
 
-        const resolved_slots = try self.allocator.alloc(u32, top_b_flat.len);
-        defer self.allocator.free(resolved_slots);
+        try self.slot_buf.resize(self.allocator, top_b_flat.len);
+        const resolved_slots = self.slot_buf.items;
         try self.store.resolveBlocks(top_b_flat, resolved_slots);
 
         const total_kv_elems = s_u * n_kv_heads * sel_len * head_dim;
-        const k_out = try self.allocator.alloc(u16, total_kv_elems);
-        defer self.allocator.free(k_out);
-        const v_out = try self.allocator.alloc(u16, total_kv_elems);
-        defer self.allocator.free(v_out);
-        const mask_out = try self.allocator.alloc(bool, s_u * sel_len);
-        defer self.allocator.free(mask_out);
+        try self.gather_k_buf.resize(self.allocator, total_kv_elems);
+        try self.gather_v_buf.resize(self.allocator, total_kv_elems);
+        try self.gather_mask_buf.resize(self.allocator, s_u * sel_len);
+        const k_out = self.gather_k_buf.items;
+        const v_out = self.gather_v_buf.items;
+        const mask_out = self.gather_mask_buf.items;
         @memset(k_out, 0);
         @memset(v_out, 0);
         @memset(mask_out, false);

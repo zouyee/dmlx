@@ -21,10 +21,22 @@ const std = @import("std");
 const posix_c = @cImport({
     @cInclude("unistd.h");
     @cInclude("fcntl.h");
-    @cInclude("pthread.h");
     @cInclude("errno.h");
     @cInclude("sys/stat.h");
+    @cInclude("sys/uio.h");
 });
+
+// Declared directly instead of `@cInclude("dispatch/dispatch.h")`, which pulls in
+// Mach headers that trip Zig translate-c static assertions on `mach_msg_*_trailer_t`.
+const dispatch_queue_t = *opaque {};
+const qos_class_user_initiated: c_long = 0x19;
+extern "c" fn dispatch_get_global_queue(identifier: c_long, flags: c_ulong) dispatch_queue_t;
+extern "c" fn dispatch_apply_f(
+    iterations: usize,
+    queue: dispatch_queue_t,
+    context: ?*anyopaque,
+    work: *const fn (?*anyopaque, usize) callconv(.c) void,
+) void;
 
 pub const vm_page_align: usize = 16384;
 pub const nvme_block_align: usize = 4096;
@@ -153,15 +165,13 @@ pub const Stats = struct {
     flush_evictions: u64 = 0,
 };
 
-const ReadWorkerCtx = struct {
+const DispatchReadCtx = struct {
     fd: c_int,
     block_bytes: usize,
     arena_ptr: [*]u8,
     spans: []const IoSpan,
     miss_slots: []const u32,
-    start_idx: usize,
-    end_idx: usize,
-    failed: bool = false,
+    failed: std.atomic.Value(bool),
 };
 
 var global_file_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(1);
@@ -170,8 +180,7 @@ fn pwriteAll(fd: c_int, buf: []const u8, offset: u64) Error!void {
     var done: usize = 0;
     while (done < buf.len) {
         const n = posix_c.pwrite(fd, buf.ptr + done, buf.len - done, @intCast(offset + done));
-        if (n < 0) return error.IoFailed;
-        if (n == 0) return error.IoFailed;
+        if (n <= 0) return error.IoFailed;
         done += @intCast(n);
     }
 }
@@ -180,19 +189,19 @@ fn preadAll(fd: c_int, buf: []u8, offset: u64) Error!void {
     var done: usize = 0;
     while (done < buf.len) {
         const n = posix_c.pread(fd, buf.ptr + done, buf.len - done, @intCast(offset + done));
-        if (n < 0) return error.IoFailed;
-        if (n == 0) return error.IoFailed;
+        if (n <= 0) return error.IoFailed;
         done += @intCast(n);
     }
 }
 
+/// Zero-copy scatter read via `preadv`: reads a contiguous NVMe span directly into
+/// non-contiguous 16 KiB-aligned HotPool slots without any staging buffer or memcpy.
 fn readSpanIntoSlots(
     fd: c_int,
     block_bytes: usize,
     arena_ptr: [*]u8,
     span: IoSpan,
     miss_slots: []const u32,
-    staging: []u8,
 ) Error!void {
     const base_off: u64 = @as(u64, span.start_block) * @as(u64, block_bytes);
     if (span.count == 1) {
@@ -201,46 +210,79 @@ fn readSpanIntoSlots(
         return preadAll(fd, dst, base_off);
     }
 
-    // Coalesced multi-block read into staging buffer, then scatter into destination hot slots.
-    const total_bytes = @as(usize, span.count) * block_bytes;
-    try preadAll(fd, staging[0..total_bytes], base_off);
-    for (0..span.count) |i| {
-        const slot = miss_slots[span.miss_offset + i];
-        const dst = arena_ptr[@as(usize, slot) * block_bytes .. (@as(usize, slot) + 1) * block_bytes];
-        const src = staging[i * block_bytes .. (i + 1) * block_bytes];
-        @memcpy(dst, src);
+    var cursor: usize = 0;
+    const total_cnt: usize = @intCast(span.count);
+    var iovs: [16]posix_c.struct_iovec = undefined;
+    while (cursor < total_cnt) {
+        const chunk = @min(total_cnt - cursor, iovs.len);
+        var chunk_bytes: usize = 0;
+        for (0..chunk) |i| {
+            const slot = miss_slots[span.miss_offset + cursor + i];
+            iovs[i] = .{
+                .iov_base = @ptrCast(arena_ptr + @as(usize, slot) * block_bytes),
+                .iov_len = block_bytes,
+            };
+            chunk_bytes += block_bytes;
+        }
+        const chunk_off = base_off + @as(u64, cursor) * @as(u64, block_bytes);
+        const n = posix_c.preadv(fd, &iovs, @intCast(chunk), @intCast(chunk_off));
+        if (n < 0) return error.IoFailed;
+        if (@as(usize, @intCast(n)) != chunk_bytes) {
+            // Short read fallback: complete each block cleanly via `preadAll`.
+            for (0..chunk) |i| {
+                const slot = miss_slots[span.miss_offset + cursor + i];
+                const dst = arena_ptr[@as(usize, slot) * block_bytes .. (@as(usize, slot) + 1) * block_bytes];
+                try preadAll(fd, dst, chunk_off + @as(u64, i) * @as(u64, block_bytes));
+            }
+        }
+        cursor += chunk;
     }
 }
 
-fn readWorkerMain(raw_ctx: ?*anyopaque) callconv(.c) ?*anyopaque {
-    const ctx: *ReadWorkerCtx = @ptrCast(@alignCast(raw_ctx.?));
-    const max_blocks: usize = 16;
-    const stack_cap = max_blocks * 8192;
-    var stack_buf: [stack_cap]u8 align(16) = undefined;
-    var heap_buf: ?[]u8 = null;
-    defer if (heap_buf) |hb| std.heap.c_allocator.free(hb);
-
-    for (ctx.spans[ctx.start_idx..ctx.end_idx]) |span| {
-        const need = @as(usize, span.count) * ctx.block_bytes;
-        const staging: []u8 = if (need <= stack_buf.len)
-            stack_buf[0..need]
-        else blk: {
-            if (heap_buf == null or heap_buf.?.len < need) {
-                if (heap_buf) |hb| std.heap.c_allocator.free(hb);
-                heap_buf = std.heap.c_allocator.alloc(u8, need) catch {
-                    ctx.failed = true;
-                    return null;
-                };
+/// Zero-copy gather write via `pwritev`: flushes a contiguous run of logical blocks
+/// directly from their HotPool slots to SSD without allocating or copying a staging buffer.
+fn pwriteSlotsContiguous(
+    fd: c_int,
+    block_bytes: usize,
+    arena_ptr: [*]const u8,
+    blocks: []const BlockMeta,
+    first_bid: usize,
+    count: usize,
+) Error!void {
+    const base_off: u64 = @as(u64, first_bid) * @as(u64, block_bytes);
+    var cursor: usize = 0;
+    var iovs: [64]posix_c.struct_iovec = undefined;
+    while (cursor < count) {
+        const chunk = @min(count - cursor, iovs.len);
+        var chunk_bytes: usize = 0;
+        for (0..chunk) |i| {
+            const slot = blocks[first_bid + cursor + i].hot_slot;
+            iovs[i] = .{
+                .iov_base = @ptrCast(@constCast(arena_ptr + @as(usize, slot) * block_bytes)),
+                .iov_len = block_bytes,
+            };
+            chunk_bytes += block_bytes;
+        }
+        const chunk_off = base_off + @as(u64, cursor) * @as(u64, block_bytes);
+        const n = posix_c.pwritev(fd, &iovs, @intCast(chunk), @intCast(chunk_off));
+        if (n < 0) return error.IoFailed;
+        if (@as(usize, @intCast(n)) != chunk_bytes) {
+            for (0..chunk) |i| {
+                const slot = blocks[first_bid + cursor + i].hot_slot;
+                const src = arena_ptr[@as(usize, slot) * block_bytes .. (@as(usize, slot) + 1) * block_bytes];
+                try pwriteAll(fd, src, chunk_off + @as(u64, i) * @as(u64, block_bytes));
             }
-            break :blk heap_buf.?[0..need];
-        };
-
-        readSpanIntoSlots(ctx.fd, ctx.block_bytes, ctx.arena_ptr, span, ctx.miss_slots, staging) catch {
-            ctx.failed = true;
-            return null;
-        };
+        }
+        cursor += chunk;
     }
-    return null;
+}
+
+fn dispatchReadWorker(raw_ctx: ?*anyopaque, span_idx: usize) callconv(.c) void {
+    const ctx: *DispatchReadCtx = @ptrCast(@alignCast(raw_ctx.?));
+    if (ctx.failed.load(.monotonic)) return;
+    readSpanIntoSlots(ctx.fd, ctx.block_bytes, ctx.arena_ptr, ctx.spans[span_idx], ctx.miss_slots) catch {
+        ctx.failed.store(true, .monotonic);
+    };
 }
 
 pub const PagedTieredKVStore = struct {
@@ -251,10 +293,16 @@ pub const PagedTieredKVStore = struct {
     free_slots: std.ArrayList(u32),
     blocks: std.ArrayList(BlockMeta),
     clock_hand: usize = 0,
+    dirty_flush_cursor: usize = 0,
     cold_dir_owned: ?[]u8 = null,
     cold_path_owned: ?[:0]u8 = null,
     cold_fd: ?c_int = null,
     stats: Stats = .{},
+    // Reusable scratch buffers for zero-allocation steady-state `resolveBlocks`.
+    scratch_misses: std.ArrayList(u32) = .empty,
+    scratch_step_pinned: std.ArrayList(u32) = .empty,
+    scratch_miss_slots: std.ArrayList(u32) = .empty,
+    scratch_spans: std.ArrayList(IoSpan) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, config: Config) Error!PagedTieredKVStore {
         if (config.block_bytes == 0 or (config.block_bytes % nvme_block_align) != 0) {
@@ -310,6 +358,10 @@ pub const PagedTieredKVStore = struct {
             if (res > 0) sb.subBytes(res * self.config.block_bytes);
         }
         self.closeColdFile(self.config.persist_key == null);
+        self.scratch_misses.deinit(self.allocator);
+        self.scratch_step_pinned.deinit(self.allocator);
+        self.scratch_miss_slots.deinit(self.allocator);
+        self.scratch_spans.deinit(self.allocator);
         self.blocks.deinit(self.allocator);
         self.free_slots.deinit(self.allocator);
         self.allocator.free(self.slot_owner);
@@ -333,6 +385,7 @@ pub const PagedTieredKVStore = struct {
             self.free_slots.appendAssumeCapacity(@intCast(s));
         }
         self.clock_hand = 0;
+        self.dirty_flush_cursor = 0;
         self.stats = .{};
     }
 
@@ -371,17 +424,7 @@ pub const PagedTieredKVStore = struct {
                 count += 1;
             }
             const batch_bytes = count * self.config.block_bytes;
-            const staging = self.allocator.alloc(u8, batch_bytes) catch return error.OutOfMemory;
-            defer self.allocator.free(staging);
-            for (0..count) |i| {
-                const slot = self.blocks.items[bid + i].hot_slot;
-                @memcpy(
-                    staging[i * self.config.block_bytes .. (i + 1) * self.config.block_bytes],
-                    self.slotSliceConst(slot),
-                );
-            }
-            const off: u64 = @as(u64, bid) * @as(u64, self.config.block_bytes);
-            try self.writeColdRange(fd, staging, off);
+            try self.writeColdBlocks(fd, bid, count);
             self.stats.disk_write_ops += 1;
             self.stats.disk_bytes_written += batch_bytes;
 
@@ -527,6 +570,7 @@ pub const PagedTieredKVStore = struct {
             }
         }
         self.blocks.shrinkRetainingCapacity(new_block_count);
+        if (self.dirty_flush_cursor > new_block_count) self.dirty_flush_cursor = new_block_count;
         self.updateTailPins();
     }
 
@@ -549,16 +593,14 @@ pub const PagedTieredKVStore = struct {
             if (bid >= n_blocks) return error.BlockOutOfRange;
         }
 
-        // 1. Pin already-resident requested blocks and collect unique cold misses.
-        var misses: std.ArrayList(u32) = .empty;
-        defer misses.deinit(self.allocator);
-
-        var step_pinned: std.ArrayList(u32) = .empty;
+        // 1. Pin already-resident requested blocks and collect unique cold misses
+        // using reusable scratch buffers (zero heap allocations in steady state).
+        self.scratch_misses.clearRetainingCapacity();
+        self.scratch_step_pinned.clearRetainingCapacity();
         defer {
-            for (step_pinned.items) |bid| {
+            for (self.scratch_step_pinned.items) |bid| {
                 self.blocks.items[bid].step_pin = false;
             }
-            step_pinned.deinit(self.allocator);
         }
 
         for (block_ids) |bid| {
@@ -567,34 +609,34 @@ pub const PagedTieredKVStore = struct {
                 meta.clock_ref = true;
                 if (!meta.step_pin) {
                     meta.step_pin = true;
-                    step_pinned.append(self.allocator, bid) catch return error.OutOfMemory;
+                    self.scratch_step_pinned.append(self.allocator, bid) catch return error.OutOfMemory;
                 }
                 self.stats.hot_hits += 1;
             } else {
                 // Deduplicate cold misses using `step_pin` as a visited marker.
                 if (!meta.step_pin) {
                     meta.step_pin = true;
-                    step_pinned.append(self.allocator, bid) catch return error.OutOfMemory;
-                    misses.append(self.allocator, bid) catch return error.OutOfMemory;
+                    self.scratch_step_pinned.append(self.allocator, bid) catch return error.OutOfMemory;
+                    self.scratch_misses.append(self.allocator, bid) catch return error.OutOfMemory;
                 }
                 self.stats.cold_misses += 1;
             }
         }
 
         // 2. Fetch cold misses from SSD if any.
-        if (misses.items.len > 0) {
+        if (self.scratch_misses.items.len > 0) {
             const fd = self.cold_fd orelse return error.ColdStoreDisabled;
 
             // Sort misses by logical block_id to maximize contiguous NVMe read coalescing.
-            std.mem.sort(u32, misses.items, {}, std.sort.asc(u32));
+            std.mem.sort(u32, self.scratch_misses.items, {}, std.sort.asc(u32));
 
-            const miss_slots = self.allocator.alloc(u32, misses.items.len) catch return error.OutOfMemory;
-            defer self.allocator.free(miss_slots);
+            self.scratch_miss_slots.clearRetainingCapacity();
+            self.scratch_miss_slots.ensureTotalCapacity(self.allocator, self.scratch_misses.items.len) catch return error.OutOfMemory;
 
             // Acquire hot slots for all misses before reading (step-pinning each newly assigned block).
-            for (misses.items, 0..) |bid, i| {
+            for (self.scratch_misses.items) |bid| {
                 const slot = try self.acquireSlot();
-                miss_slots[i] = slot;
+                self.scratch_miss_slots.appendAssumeCapacity(slot);
                 self.slot_owner[slot] = bid;
                 var meta = &self.blocks.items[bid];
                 meta.hot_slot = slot;
@@ -602,19 +644,18 @@ pub const PagedTieredKVStore = struct {
             }
 
             // Build coalesced contiguous I/O spans.
-            var spans: std.ArrayList(IoSpan) = .empty;
-            defer spans.deinit(self.allocator);
+            self.scratch_spans.clearRetainingCapacity();
             var idx: usize = 0;
-            while (idx < misses.items.len) {
-                const start_bid = misses.items[idx];
+            while (idx < self.scratch_misses.items.len) {
+                const start_bid = self.scratch_misses.items[idx];
                 var cnt: u32 = 1;
-                while (idx + cnt < misses.items.len and
+                while (idx + cnt < self.scratch_misses.items.len and
                     cnt < self.config.max_coalesce_blocks and
-                    misses.items[idx + cnt] == start_bid + cnt)
+                    self.scratch_misses.items[idx + cnt] == start_bid + cnt)
                 {
                     cnt += 1;
                 }
-                spans.append(self.allocator, .{
+                self.scratch_spans.append(self.allocator, .{
                     .start_block = start_bid,
                     .count = cnt,
                     .miss_offset = idx,
@@ -622,9 +663,9 @@ pub const PagedTieredKVStore = struct {
                 idx += cnt;
             }
 
-            try self.executeCoalescedReads(fd, spans.items, miss_slots);
-            self.stats.disk_read_ops += spans.items.len;
-            self.stats.disk_bytes_read += misses.items.len * self.config.block_bytes;
+            try self.executeCoalescedReads(fd, self.scratch_spans.items, self.scratch_miss_slots.items);
+            self.stats.disk_read_ops += self.scratch_spans.items.len;
+            self.stats.disk_bytes_read += self.scratch_misses.items.len * self.config.block_bytes;
         }
 
         // 3. Emit resolved hot_slot indices.
@@ -645,56 +686,25 @@ pub const PagedTieredKVStore = struct {
             },
             .posix_pread => {},
         }
-        const use_threads = @min(self.config.io_threads, spans.len);
-        if (use_threads <= 1 or spans.len < 4) {
-            const staging_bytes = self.config.max_coalesce_blocks * self.config.block_bytes;
-            const staging = self.allocator.alloc(u8, staging_bytes) catch return error.OutOfMemory;
-            defer self.allocator.free(staging);
+        if (self.config.io_threads <= 1 or spans.len < 4) {
             for (spans) |span| {
-                try readSpanIntoSlots(fd, self.config.block_bytes, self.arena.ptr, span, miss_slots, staging);
+                try readSpanIntoSlots(fd, self.config.block_bytes, self.arena.ptr, span, miss_slots);
             }
             return;
         }
 
-        var threads: [12]posix_c.pthread_t = undefined;
-        var ctxs: [12]ReadWorkerCtx = undefined;
-        var spawned: usize = 0;
-
-        const base = spans.len / use_threads;
-        const rem = spans.len % use_threads;
-        var cursor: usize = 0;
-        for (0..use_threads) |t| {
-            const take = base + @as(usize, if (t < rem) 1 else 0);
-            ctxs[t] = .{
-                .fd = fd,
-                .block_bytes = self.config.block_bytes,
-                .arena_ptr = self.arena.ptr,
-                .spans = spans,
-                .miss_slots = miss_slots,
-                .start_idx = cursor,
-                .end_idx = cursor + take,
-            };
-            cursor += take;
-            if (posix_c.pthread_create(&threads[t], null, readWorkerMain, &ctxs[t]) == 0) {
-                spawned += 1;
-            } else {
-                // Fallback inline for this worker's slice if thread creation fails.
-                _ = readWorkerMain(&ctxs[t]);
-                break;
-            }
-        }
-
-        var any_failed = false;
-        for (0..spawned) |t| {
-            _ = posix_c.pthread_join(threads[t], null);
-        }
-        for (0..use_threads) |t| {
-            if (t >= spawned and ctxs[t].start_idx < ctxs[t].end_idx and !ctxs[t].failed) {
-                if (t > spawned) _ = readWorkerMain(&ctxs[t]);
-            }
-            if (ctxs[t].failed) any_failed = true;
-        }
-        if (any_failed) return error.IoFailed;
+        // Use macOS Grand Central Dispatch persistent kernel thread pool (~1-2 us dispatch, zero pthread_create overhead).
+        var ctx = DispatchReadCtx{
+            .fd = fd,
+            .block_bytes = self.config.block_bytes,
+            .arena_ptr = self.arena.ptr,
+            .spans = spans,
+            .miss_slots = miss_slots,
+            .failed = std.atomic.Value(bool).init(false),
+        };
+        const queue = dispatch_get_global_queue(qos_class_user_initiated, 0);
+        dispatch_apply_f(spans.len, queue, &ctx, dispatchReadWorker);
+        if (ctx.failed.load(.monotonic)) return error.IoFailed;
     }
 
     fn updateTailPins(self: *PagedTieredKVStore) void {
@@ -800,18 +810,46 @@ pub const PagedTieredKVStore = struct {
         self.stats.flush_evictions += 1;
     }
 
-    /// Flushes a contiguous run of oldest unpinned dirty blocks in a single sequential `pwrite`
-    /// to keep write amplification (WAF) near 1.0, then frees their hot slots.
+    fn writeColdBlocks(self: *PagedTieredKVStore, fd: c_int, first_bid: usize, count: usize) Error!void {
+        switch (self.config.io_backend) {
+            .posix_pread => return pwriteSlotsContiguous(fd, self.config.block_bytes, self.arena.ptr, self.blocks.items, first_bid, count),
+            .custom => |vtable| {
+                const batch_bytes = count * self.config.block_bytes;
+                const staging = self.allocator.alloc(u8, batch_bytes) catch return error.OutOfMemory;
+                defer self.allocator.free(staging);
+                for (0..count) |i| {
+                    const slot = self.blocks.items[first_bid + i].hot_slot;
+                    @memcpy(
+                        staging[i * self.config.block_bytes .. (i + 1) * self.config.block_bytes],
+                        self.slotSliceConst(slot),
+                    );
+                }
+                const off: u64 = @as(u64, first_bid) * @as(u64, self.config.block_bytes);
+                return vtable.writeRange(vtable.ctx, fd, staging, off);
+            },
+        }
+    }
+
+    /// Flushes a contiguous run of oldest unpinned dirty blocks using zero-copy `pwritev`
+    /// and a monotonic O(1)-amortized `dirty_flush_cursor`, then frees their hot slots.
     fn flushOldestDirtyBatch(self: *PagedTieredKVStore) Error!void {
         const fd = try self.ensureColdFile();
         const total = self.blocks.items.len;
         const max_batch = self.config.flush_batch_blocks;
 
+        // Advance monotonic cursor past already-flushed / non-resident blocks.
+        while (self.dirty_flush_cursor < total) {
+            const m = self.blocks.items[self.dirty_flush_cursor];
+            if (m.hot_slot != invalid_slot and !m.on_disk) break;
+            self.dirty_flush_cursor += 1;
+        }
+
         var start_bid: ?usize = null;
-        for (0..total) |bid| {
-            const m = self.blocks.items[bid];
+        var scan = self.dirty_flush_cursor;
+        while (scan < total) : (scan += 1) {
+            const m = self.blocks.items[scan];
             if (m.hot_slot != invalid_slot and !m.on_disk and !m.pinned and !m.step_pin) {
-                start_bid = bid;
+                start_bid = scan;
                 break;
             }
         }
@@ -826,20 +864,7 @@ pub const PagedTieredKVStore = struct {
         if (count == 0) return;
 
         const batch_bytes = count * self.config.block_bytes;
-        const staging = self.allocator.alloc(u8, batch_bytes) catch return error.OutOfMemory;
-        defer self.allocator.free(staging);
-
-        for (0..count) |i| {
-            const bid = first + i;
-            const slot = self.blocks.items[bid].hot_slot;
-            @memcpy(
-                staging[i * self.config.block_bytes .. (i + 1) * self.config.block_bytes],
-                self.slotSliceConst(slot),
-            );
-        }
-
-        const off: u64 = @as(u64, first) * @as(u64, self.config.block_bytes);
-        try self.writeColdRange(fd, staging, off);
+        try self.writeColdBlocks(fd, first, count);
         self.stats.disk_write_ops += 1;
         self.stats.disk_bytes_written += batch_bytes;
 
@@ -852,6 +877,9 @@ pub const PagedTieredKVStore = struct {
             self.free_slots.appendAssumeCapacity(slot);
             if (self.config.shared_budget) |sb| sb.subBytes(self.config.block_bytes);
             self.stats.flush_evictions += 1;
+        }
+        if (first == self.dirty_flush_cursor) {
+            self.dirty_flush_cursor = first + count;
         }
     }
 

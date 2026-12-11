@@ -440,22 +440,33 @@ pub fn applyMropeCosSin(ctx: EagerContext, x: Array, mr: MropeCosSin) !Array {
 /// speculative verify rollback (S <= 16) always stays within `raw_k`.
 const raw_k_rollback_guard: i32 = 32;
 
+/// Slab growth step for `block_k_slab` once past 4096 blocks (4096 blocks * 128 * 2 B = 1 MiB/layer).
+const block_k_slab_step: i32 = 4096;
+
 pub const QsaIndexerState = struct {
     /// Sliding tail of raw indexer keys `[1, total_tokens - raw_k_base, idx_D]` bf16.
     /// Trimmed once pooled so 1M contexts keep < 16 KiB instead of 2.5 GiB.
     raw_k: ?Array = null,
     raw_k_base: i32 = 0,
     total_tokens: i32 = 0,
-    block_k: ?Array = null, // [1, n_blocks, idx_D] bf16 (RoPE'd at 4*b)
+    /// Zero-copy slice view `[1, pooled_blocks, idx_D]` bf16 into `block_k_slab`.
+    block_k: ?Array = null,
+    /// Pre-allocated backing slab `[1, block_k_cap, idx_D]` bf16 updated in-place via `sliceUpdate`
+    /// so 1M contexts never copy 640 MiB every 4 decode tokens.
+    block_k_slab: ?Array = null,
+    block_k_cap: i32 = 0,
     pooled_blocks: i32 = 0,
 
     pub fn deinit(self: *QsaIndexerState) void {
         if (self.raw_k) |*rk| rk.deinit();
         if (self.block_k) |*bk| bk.deinit();
+        if (self.block_k_slab) |*sl| sl.deinit();
         self.raw_k = null;
         self.raw_k_base = 0;
         self.total_tokens = 0;
         self.block_k = null;
+        self.block_k_slab = null;
+        self.block_k_cap = 0;
         self.pooled_blocks = 0;
     }
 
@@ -482,6 +493,10 @@ pub const QsaIndexerState = struct {
         if (new_blocks == 0) {
             if (self.block_k) |*bk| bk.deinit();
             self.block_k = null;
+        } else if (self.block_k_slab) |slab| {
+            const idx_d = slab.shape()[2];
+            if (self.block_k) |*bk| bk.deinit();
+            self.block_k = try ops.slice(ctx, slab, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, new_blocks, idx_d }, &[_]i32{ 1, 1, 1 });
         } else if (self.block_k) |*bk| {
             const sh = bk.shape();
             if (new_blocks < sh[1]) {
@@ -580,16 +595,50 @@ pub fn updateBlockKeys(
         );
     defer roped_4d.deinit();
     var new_bk = try ops.reshape(ctx, roped_4d, &[_]i32{ 1, new_blocks, idx_d });
-    errdefer new_bk.deinit();
+    defer new_bk.deinit();
 
-    if (state.block_k) |*bk| {
-        const next_bk = try shape_mod.concatenateAxis(ctx, &[_]Array{ bk.*, new_bk }, 1);
+    // Update pre-allocated `block_k_slab` in-place via `sliceUpdate` (dropping the old
+    // `block_k` slice view first so refcount == 1 and MLX mutates without copying).
+    const dt = new_bk.dtype();
+    if (state.block_k_slab == null or total_blocks > state.block_k_cap) {
+        var new_cap: i32 = if (state.block_k_cap == 0) 512 else if (state.block_k_cap < block_k_slab_step) state.block_k_cap * 2 else state.block_k_cap + block_k_slab_step;
+        while (new_cap < total_blocks) {
+            new_cap = if (new_cap < block_k_slab_step) new_cap * 2 else new_cap + block_k_slab_step;
+        }
+        var next_slab = try Array.zeros(ctx.allocator, &[_]i32{ 1, new_cap, idx_d }, dt);
+        errdefer next_slab.deinit();
+        if (old_blocks > 0) {
+            const src_existing = state.block_k orelse state.block_k_slab.?;
+            var prev_v = try ops.slice(ctx, src_existing, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, old_blocks, idx_d }, &[_]i32{ 1, 1, 1 });
+            defer prev_v.deinit();
+            const copied = try shape_mod.sliceUpdate(ctx, next_slab, prev_v, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, old_blocks, idx_d }, &[_]i32{ 1, 1, 1 });
+            next_slab.deinit();
+            next_slab = copied;
+        }
+        if (state.block_k) |*bk| {
+            bk.deinit();
+            state.block_k = null;
+        }
+        if (state.block_k_slab) |*sl| sl.deinit();
+        state.block_k_slab = next_slab;
+        state.block_k_cap = new_cap;
+    } else if (state.block_k) |*bk| {
+        // Release view before in-place sliceUpdate so slab refcount stays 1.
         bk.deinit();
-        new_bk.deinit();
-        bk.* = next_bk;
-    } else {
-        state.block_k = new_bk;
+        state.block_k = null;
     }
+
+    const updated_slab = try shape_mod.sliceUpdate(
+        ctx,
+        state.block_k_slab.?,
+        new_bk,
+        &[_]i32{ 0, old_blocks, 0 },
+        &[_]i32{ 1, total_blocks, idx_d },
+        &[_]i32{ 1, 1, 1 },
+    );
+    state.block_k_slab.?.deinit();
+    state.block_k_slab = updated_slab;
+    state.block_k = try ops.slice(ctx, updated_slab, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, total_blocks, idx_d }, &[_]i32{ 1, 1, 1 });
     state.pooled_blocks = total_blocks;
 
     // Trim already-pooled prefix of `raw_k`, retaining `raw_k_rollback_guard` tokens for O(1) verify rollback.

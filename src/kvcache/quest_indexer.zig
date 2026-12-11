@@ -172,19 +172,24 @@ pub const QuestBlockIndexer = struct {
 
         if (middle_k > 0 and recent_start > sink_n) {
             const cand_count = recent_start - sink_n;
+            const take = @min(middle_k, cand_count);
             const Scored = struct {
                 id: u32,
                 score: f32,
-                fn greater(_: void, a: @This(), b: @This()) bool {
-                    if (a.score != b.score) return a.score > b.score;
-                    return a.id > b.id;
+                /// Min-heap ordering: smallest score (and smallest id on tie) at root.
+                fn less(a: @This(), b: @This()) bool {
+                    if (a.score != b.score) return a.score < b.score;
+                    return a.id < b.id;
                 }
             };
-            const scored = self.allocator.alloc(Scored, cand_count) catch return error.OutOfMemory;
-            defer self.allocator.free(scored);
+            // Fixed-size min-heap of size `take` (<= top_k): O(N log K) and avoids allocating `cand_count` (65K+) items!
+            const heap = self.allocator.alloc(Scored, take) catch return error.OutOfMemory;
+            defer self.allocator.free(heap);
+            var heap_len: usize = 0;
 
             const group = n_q_heads / hkv;
             const stride = hkv * d;
+            const Vec8 = @Vector(8, f32);
 
             for (0..cand_count) |ci| {
                 const b = sink_n + ci;
@@ -197,20 +202,62 @@ pub const QuestBlockIndexer = struct {
                     const kv_h = qh / group;
                     const q_row = q[qh * d .. (qh + 1) * d];
                     const k_off = kv_h * d;
-                    for (0..d) |di| {
+                    var di: usize = 0;
+                    var v_acc: Vec8 = @splat(0.0);
+                    while (di + 8 <= d) : (di += 8) {
+                        const qv: Vec8 = q_row[di..][0..8].*;
+                        const mn_h: @Vector(8, f16) = b_min[k_off + di ..][0..8].*;
+                        const mx_h: @Vector(8, f16) = b_max[k_off + di ..][0..8].*;
+                        const mn: Vec8 = @floatCast(mn_h);
+                        const mx: Vec8 = @floatCast(mx_h);
+                        v_acc += @max(qv * mn, qv * mx);
+                    }
+                    acc += @reduce(.Add, v_acc);
+                    while (di < d) : (di += 1) {
                         const qv = q_row[di];
                         const p0 = qv * @as(f32, @floatCast(b_min[k_off + di]));
                         const p1 = qv * @as(f32, @floatCast(b_max[k_off + di]));
                         acc += @max(p0, p1);
                     }
                 }
-                scored[ci] = .{ .id = @intCast(b), .score = acc };
+
+                const cand = Scored{ .id = @intCast(b), .score = acc };
+                if (heap_len < take) {
+                    // Sift up into min-heap.
+                    var pos = heap_len;
+                    heap[pos] = cand;
+                    heap_len += 1;
+                    while (pos > 0) {
+                        const parent = (pos - 1) / 2;
+                        if (!Scored.less(heap[pos], heap[parent])) break;
+                        const tmp = heap[parent];
+                        heap[parent] = heap[pos];
+                        heap[pos] = tmp;
+                        pos = parent;
+                    }
+                } else if (Scored.less(heap[0], cand)) {
+                    // Replace root and sift down.
+                    heap[0] = cand;
+                    var pos: usize = 0;
+                    while (true) {
+                        const left = pos * 2 + 1;
+                        if (left >= heap_len) break;
+                        const right = left + 1;
+                        var smallest = left;
+                        if (right < heap_len and Scored.less(heap[right], heap[left])) {
+                            smallest = right;
+                        }
+                        if (!Scored.less(heap[smallest], heap[pos])) break;
+                        const tmp = heap[pos];
+                        heap[pos] = heap[smallest];
+                        heap[smallest] = tmp;
+                        pos = smallest;
+                    }
+                }
             }
 
-            std.mem.sort(Scored, scored, {}, Scored.greater);
-            const take = @min(middle_k, cand_count);
-            for (0..take) |i| {
-                out_blocks[written] = scored[i].id;
+            for (0..heap_len) |i| {
+                out_blocks[written] = heap[i].id;
                 written += 1;
             }
         }
