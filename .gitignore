@@ -69,3 +69,6 @@ zig-pkg/
 
 # Release bundles (make bundle)
 dist/
+
+# Local benchmark outputs and raw logs (kept on disk, not versioned)
+artifacts/
