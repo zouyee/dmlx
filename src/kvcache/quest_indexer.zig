@@ -120,6 +120,38 @@ pub const QuestBlockIndexer = struct {
         }
     }
 
+    /// Appends one completed block laid out head-first as `[n_kv_heads, block_size, head_dim]`
+    /// raw BF16 (`u16`). Avoids intermediate f32 buffer allocations during paged prefill/commit.
+    pub fn appendBlockBf16HeadFirst(self: *QuestBlockIndexer, k_bf16: []const u16) Error!void {
+        const hkv = self.config.n_kv_heads;
+        const bs = self.config.block_size;
+        const d = self.config.head_dim;
+        const stride = hkv * d;
+        if (k_bf16.len != hkv * bs * d) return error.InvalidShape;
+
+        self.k_min.ensureUnusedCapacity(self.allocator, stride) catch return error.OutOfMemory;
+        self.k_max.ensureUnusedCapacity(self.allocator, stride) catch return error.OutOfMemory;
+
+        for (0..hkv) |h| {
+            const h_base = h * bs * d;
+            for (0..d) |di| {
+                const first: f32 = @bitCast(@as(u32, k_bf16[h_base + di]) << 16);
+                var mn = first;
+                var mx = first;
+                for (1..bs) |t| {
+                    const v: f32 = @bitCast(@as(u32, k_bf16[h_base + t * d + di]) << 16);
+                    if (v < mn) mn = v;
+                    if (v > mx) mx = v;
+                }
+                self.k_min.appendAssumeCapacity(@floatCast(mn));
+                self.k_max.appendAssumeCapacity(@floatCast(mx));
+            }
+        }
+        self.n_blocks += 1;
+        self.cur_len = 0;
+        self.total_tokens = self.n_blocks * bs;
+    }
+
     /// O(1) rollback to `new_block_count` completed blocks (clears incomplete tail).
     pub fn truncateBlocks(self: *QuestBlockIndexer, new_block_count: usize) void {
         if (new_block_count >= self.n_blocks) return;
