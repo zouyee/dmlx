@@ -584,6 +584,33 @@ const Qwen4VTableAdapter = struct {
         slot.df2_ring_k = rk;
         slot.df2_ring_v = rv;
         slot.df2_ring_pos = pos_copy;
+        var rk_c: [5][]const u8 = undefined;
+        var rv_c: [5][]const u8 = undefined;
+        for (0..5) |l| {
+            rk_c[l] = rk[l];
+            rv_c[l] = rv[l];
+        }
+        qwen4.Qwen4ServingModel.saveDf2RingToDisk(self.allocator, slot.snap.tokens, rk_c, rv_c, pos_copy);
+    }
+
+    fn tryLoadSlotDf2RingFromDisk(self: *Qwen4VTableAdapter, slot: *Qwen4SysPrefixSlot) bool {
+        if (self.df2_native == null or self.df2_ctx == null) return false;
+        var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
+        self.ensureDf2RingReady(&rings) catch return false;
+        const ring = &self.df2_ctx.?;
+        const loaded = qwen4.Qwen4ServingModel.loadDf2RingFromDisk(
+            self.allocator,
+            slot.snap.tokens,
+            rings[0].nbytes,
+            ring.pos.len,
+        ) orelse return false;
+        if (slot.df2_ring_k) |old_k| for (old_k) |b| self.allocator.free(b);
+        if (slot.df2_ring_v) |old_v| for (old_v) |b| self.allocator.free(b);
+        if (slot.df2_ring_pos) |old_p| self.allocator.free(old_p);
+        slot.df2_ring_k = loaded.k;
+        slot.df2_ring_v = loaded.v;
+        slot.df2_ring_pos = loaded.pos;
+        return self.restoreSlotDf2Ring(slot);
     }
 
     fn restoreSlotDf2Ring(self: *Qwen4VTableAdapter, slot: *const Qwen4SysPrefixSlot) bool {
@@ -903,12 +930,14 @@ const Qwen4VTableAdapter = struct {
                 self.start_pos = slot.snap.tokens.len;
                 self.last_prefill_cached_tokens = slot.snap.tokens.len;
                 suffix = ids[slot.snap.tokens.len..];
-                if (slot.df2_shadow) |sh| {
-                    const sh_len: i64 = sh.shape()[1];
-                    const fed_start: i64 = @max(0, slot.df2_fed - sh_len);
-                    try self.df2_ctx.?.seedFromProjectedAt(sh, fed_start);
-                    self.df2_ring_ready = false;
-                    self.captureSlotDf2Ring(slot);
+                if (!self.tryLoadSlotDf2RingFromDisk(slot)) {
+                    if (slot.df2_shadow) |sh| {
+                        const sh_len: i64 = sh.shape()[1];
+                        const fed_start: i64 = @max(0, slot.df2_fed - sh_len);
+                        try self.df2_ctx.?.seedFromProjectedAt(sh, fed_start);
+                        self.df2_ring_ready = false;
+                        self.captureSlotDf2Ring(slot);
+                    }
                 }
                 std.log.info("[qwen4] mtp disk sys-prompt prefix cache HIT ({d}/{d} tokens), prefilling {d} suffix tokens", .{
                     slot.snap.tokens.len,
@@ -926,12 +955,14 @@ const Qwen4VTableAdapter = struct {
                         self.start_pos = slot.snap.tokens.len;
                         self.last_prefill_cached_tokens = slot.snap.tokens.len;
                         suffix = ids[slot.snap.tokens.len..];
-                        if (slot.df2_shadow) |sh| {
-                            const sh_len: i64 = sh.shape()[1];
-                            const fed_start: i64 = @max(0, slot.df2_fed - sh_len);
-                            try self.df2_ctx.?.seedFromProjectedAt(sh, fed_start);
-                            self.df2_ring_ready = false;
-                            self.captureSlotDf2Ring(slot);
+                        if (!self.tryLoadSlotDf2RingFromDisk(slot)) {
+                            if (slot.df2_shadow) |sh| {
+                                const sh_len: i64 = sh.shape()[1];
+                                const fed_start: i64 = @max(0, slot.df2_fed - sh_len);
+                                try self.df2_ctx.?.seedFromProjectedAt(sh, fed_start);
+                                self.df2_ring_ready = false;
+                                self.captureSlotDf2Ring(slot);
+                            }
                         }
                         std.log.info("[qwen4] mtp disk sys-prompt prefix cache HIT ({d}/{d} tokens), prefilling {d} suffix tokens", .{
                             slot.snap.tokens.len,

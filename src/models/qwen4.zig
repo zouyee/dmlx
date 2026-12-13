@@ -4798,6 +4798,101 @@ pub const Qwen4ServingModel = struct {
         self.native_states_evaled = false;
     }
 
+    pub const DiskDf2Ring = struct {
+        k: [5][]u8,
+        v: [5][]u8,
+        pos: []i64,
+    };
+
+    pub fn saveDf2RingToDisk(
+        allocator: std.mem.Allocator,
+        tokens: []const u32,
+        rk: [5][]const u8,
+        rv: [5][]const u8,
+        pos: []const i64,
+    ) void {
+        if (tokens.len < 512) return;
+        var dir_buf: [512]u8 = undefined;
+        const dir = qwen4SnapDir(&dir_buf) orelse return;
+        mkdirP(allocator, dir);
+        const hash = qwen4TokensHash(tokens);
+        var path_buf: [768]u8 = undefined;
+        const path = std.fmt.bufPrintZ(&path_buf, "{s}/snap_{x:0>16}.df2ring", .{ dir, hash }) catch return;
+        if (std.c.access(path.ptr, 0) == 0) return;
+        const fp = std.c.fopen(path.ptr, "wb") orelse return;
+        defer _ = std.c.fclose(fp);
+        const hdr = [3]u64{ 0x44463252, rk[0].len, pos.len };
+        if (std.c.fwrite(@ptrCast(&hdr), @sizeOf(u64), 3, fp) != 3) return;
+        for (0..5) |l| {
+            if (std.c.fwrite(rk[l].ptr, 1, rk[l].len, fp) != rk[l].len) return;
+            if (std.c.fwrite(rv[l].ptr, 1, rv[l].len, fp) != rv[l].len) return;
+        }
+        _ = std.c.fwrite(@ptrCast(pos.ptr), @sizeOf(i64), pos.len, fp);
+    }
+
+    pub fn loadDf2RingFromDisk(
+        allocator: std.mem.Allocator,
+        tokens: []const u32,
+        expected_nbytes: usize,
+        expected_pos_len: usize,
+    ) ?DiskDf2Ring {
+        if (tokens.len < 512) return null;
+        var dir_buf: [512]u8 = undefined;
+        const dir = qwen4SnapDir(&dir_buf) orelse return null;
+        const hash = qwen4TokensHash(tokens);
+        var path_buf: [768]u8 = undefined;
+        const path = std.fmt.bufPrintZ(&path_buf, "{s}/snap_{x:0>16}.df2ring", .{ dir, hash }) catch return null;
+        const fp = std.c.fopen(path.ptr, "rb") orelse return null;
+        defer _ = std.c.fclose(fp);
+        var hdr: [3]u64 = undefined;
+        if (std.c.fread(@ptrCast(&hdr), @sizeOf(u64), 3, fp) != 3) return null;
+        if (hdr[0] != 0x44463252 or hdr[1] != expected_nbytes or hdr[2] != expected_pos_len) return null;
+        var rk: [5][]u8 = undefined;
+        var rv: [5][]u8 = undefined;
+        var n_k: usize = 0;
+        var n_v: usize = 0;
+        for (0..5) |l| {
+            rk[l] = allocator.alloc(u8, expected_nbytes) catch {
+                for (0..n_k) |i| allocator.free(rk[i]);
+                for (0..n_v) |i| allocator.free(rv[i]);
+                return null;
+            };
+            n_k += 1;
+            if (std.c.fread(rk[l].ptr, 1, expected_nbytes, fp) != expected_nbytes) {
+                for (0..n_k) |i| allocator.free(rk[i]);
+                for (0..n_v) |i| allocator.free(rv[i]);
+                return null;
+            }
+            rv[l] = allocator.alloc(u8, expected_nbytes) catch {
+                for (0..n_k) |i| allocator.free(rk[i]);
+                for (0..n_v) |i| allocator.free(rv[i]);
+                return null;
+            };
+            n_v += 1;
+            if (std.c.fread(rv[l].ptr, 1, expected_nbytes, fp) != expected_nbytes) {
+                for (0..n_k) |i| allocator.free(rk[i]);
+                for (0..n_v) |i| allocator.free(rv[i]);
+                return null;
+            }
+        }
+        const pos = allocator.alloc(i64, expected_pos_len) catch {
+            for (0..5) |i| {
+                allocator.free(rk[i]);
+                allocator.free(rv[i]);
+            }
+            return null;
+        };
+        if (std.c.fread(@ptrCast(pos.ptr), @sizeOf(i64), expected_pos_len, fp) != expected_pos_len) {
+            allocator.free(pos);
+            for (0..5) |i| {
+                allocator.free(rk[i]);
+                allocator.free(rv[i]);
+            }
+            return null;
+        }
+        return .{ .k = rk, .v = rv, .pos = pos };
+    }
+
     pub const DiskLoadedSnapshot = struct {
         snap: Qwen4StateSnapshot,
         df2_shadow: ?Array,
