@@ -77,10 +77,11 @@ struct Qwen4Ane {
     id<MTLBuffer> row_scales; // [n_layers][OUT] fp16
     id client, model;
     NSArray *symbols;
-    NSNumber *procedure[FUNCS];
-    NSArray *input_indices[FUNCS];
-    NSNumber *output_index[FUNCS];
-    uint32_t function_rows[FUNCS];
+    int n_funcs;
+    NSNumber *procedure[8];
+    NSArray *input_indices[8];
+    NSNumber *output_index[8];
+    uint32_t function_rows[8];
     int n_layers;
     uint32_t in_dim, out_dim;
     uint32_t *layer_n;
@@ -386,13 +387,31 @@ static BOOL q4_load_program(Qwen4Ane *s, const char *proc_prefix, const char *mi
     NSDictionary *desc = [s->model modelAttributes][@"ANEFModelDescription"];
     NSArray *procedures = desc[@"ANEFModelProcedures"];
     s->symbols = desc[@"kANEFModelInputSymbolsArrayKey"];
-    if (!s->symbols || procedures.count != FUNCS) {
-        fprintf(stderr, "[qwen4_ane] program has %lu functions, want %d\n", (unsigned long)procedures.count, FUNCS);
+    if (!s->symbols || procedures.count == 0 || procedures.count > 8) {
+        fprintf(stderr, "[qwen4_ane] program has %lu functions, want 1..8\n", (unsigned long)procedures.count);
         return NO;
     }
     NSDictionary *ids = desc[@"kANEFModelProcedureNameToIDMapKey"];
-    for (int f = 0; f < FUNCS; ++f) {
-        const uint32_t rows = Q4_ANE_MIN_ROWS + (uint32_t)f * Q4_ANE_ROW_STEP;
+    NSString *prefix_str = [NSString stringWithFormat:@"%s_", proc_prefix];
+    uint32_t found_rows[8];
+    int nf = 0;
+    for (NSString *key in ids) {
+        if (![key hasPrefix:prefix_str]) continue;
+        int r = [[key substringFromIndex:prefix_str.length] intValue];
+        if (r <= 0 || nf >= 8) return NO;
+        found_rows[nf++] = (uint32_t)r;
+    }
+    if (nf != (int)procedures.count) return NO;
+    for (int i = 0; i < nf; ++i) {
+        for (int j = i + 1; j < nf; ++j) {
+            if (found_rows[j] < found_rows[i]) {
+                uint32_t tmp = found_rows[i]; found_rows[i] = found_rows[j]; found_rows[j] = tmp;
+            }
+        }
+    }
+    s->n_funcs = nf;
+    for (int f = 0; f < nf; ++f) {
+        const uint32_t rows = found_rows[f];
         NSNumber *id_value = ids[[NSString stringWithFormat:@"%s_%u", proc_prefix, rows]];
         if (!id_value || id_value.unsignedIntegerValue >= procedures.count) return NO;
         NSDictionary *entry = procedures[id_value.unsignedIntegerValue];
@@ -577,7 +596,7 @@ int qwen4_ane_pack(Qwen4Ane *s, int half, const void *x, size_t x_bytes, int row
         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)command_buffer;
         q4_barrier(s, cb);
         int f = 0;
-        while (f + 1 < FUNCS && s->function_rows[f] < (uint32_t)rows) ++f;
+        while (f + 1 < s->n_funcs && s->function_rows[f] < (uint32_t)rows) ++f;
         const uint32_t fn_rows = s->function_rows[f];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         Q4PackParams p = {fn_rows, (uint32_t)rows, s->x[half].stride, s->in_dim};
@@ -600,7 +619,7 @@ int qwen4_ane_pack(Qwen4Ane *s, int half, const void *x, size_t x_bytes, int row
 int qwen4_ane_queue(Qwen4Ane *s, int half, int set, int rows) {
     if (!s || half < 0 || half > 1 || set < 0 || set > 1 || rows <= 0 || rows > R || atomic_load(&s->failed)) return -1;
     int f = 0;
-    while (f + 1 < FUNCS && s->function_rows[f] < (uint32_t)rows) ++f;
+    while (f + 1 < s->n_funcs && s->function_rows[f] < (uint32_t)rows) ++f;
     @autoreleasepool {
         const uint64_t base = s->value[half];
         id<MTLSharedEvent> event = s->event[half];
@@ -683,10 +702,11 @@ struct Qwen4AneSh {
     id<MTLBuffer> row_scales; // [n_layers][SH_GU + H] fp16
     id client, model;
     NSArray *symbols;
-    NSNumber *procedure[FUNCS];
-    NSArray *input_indices[FUNCS];
-    NSNumber *output_index[FUNCS];
-    uint32_t function_rows[FUNCS];
+    int n_funcs;
+    NSNumber *procedure[8];
+    NSArray *input_indices[8];
+    NSNumber *output_index[8];
+    uint32_t function_rows[8];
     int n_layers;
     NSMutableArray<id<MTLBuffer>> *weights; // [layer * 6 + {gu w/s/b, down w/s/b}]
     NSUInteger *offsets;
@@ -747,6 +767,7 @@ static BOOL q4_sh_load_program(Qwen4AneSh *s, const char *mil, size_t mil_len) {
     NSArray *procedures = desc[@"ANEFModelProcedures"];
     s->symbols = desc[@"kANEFModelInputSymbolsArrayKey"];
     if (!s->symbols || procedures.count != FUNCS) return NO;
+    s->n_funcs = FUNCS;
     NSDictionary *ids = desc[@"kANEFModelProcedureNameToIDMapKey"];
     for (int f = 0; f < FUNCS; ++f) {
         const uint32_t rows = Q4_ANE_MIN_ROWS + (uint32_t)f * Q4_ANE_ROW_STEP;
@@ -940,7 +961,7 @@ int qwen4_ane_sh_pack(Qwen4AneSh *s, int half, const void *x, size_t x_bytes, in
         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)command_buffer;
         q4_sh_barrier(s, cb);
         int f = 0;
-        while (f + 1 < FUNCS && s->function_rows[f] < (uint32_t)rows) ++f;
+        while (f + 1 < s->n_funcs && s->function_rows[f] < (uint32_t)rows) ++f;
         const uint32_t fn_rows = s->function_rows[f];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         Q4PackParams p = {fn_rows, (uint32_t)rows, s->x[half].stride, H};
@@ -960,7 +981,7 @@ int qwen4_ane_sh_pack(Qwen4AneSh *s, int half, const void *x, size_t x_bytes, in
 int qwen4_ane_sh_queue(Qwen4AneSh *s, int half, int set, int rows) {
     if (!s || half < 0 || half > 1 || set < 0 || set > 1 || rows <= 0 || rows > R || atomic_load(&s->failed)) return -1;
     int f = 0;
-    while (f + 1 < FUNCS && s->function_rows[f] < (uint32_t)rows) ++f;
+    while (f + 1 < s->n_funcs && s->function_rows[f] < (uint32_t)rows) ++f;
     @autoreleasepool {
         const uint64_t base = s->value[half];
         id<MTLSharedEvent> event = s->event[half];

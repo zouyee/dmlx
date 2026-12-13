@@ -2257,7 +2257,7 @@ fn routeExpertsWide(ctx: EagerContext, experts: *const ExpertWeights, x: Array, 
     return routeExpertsGrouped(ctx, experts, x, cfg, routed, moe_kernel.wideExperts, {});
 }
 /// Route pairs from which `routeExpertsFew` runs every tile on simdgroup matrices.
-pub const min_few_matrix_pairs = 128;
+pub const min_few_matrix_pairs = 512;
 /// Largest batched decode step (one row per sequence) whose shared experts run on
 /// simdgroup matrices; its rows then depend on the other rows of the batch.
 /// Steps of up to 4 rows never fill a matrix tile and run the vector kernel.
@@ -2265,9 +2265,12 @@ pub const max_few_mixed_pairs = 64;
 /// Few-row NVFP4 MoE through `moe_kernel.fewExperts`, summed like `routeExpertsWide`.
 fn routeExpertsFew(ctx: EagerContext, experts: *const ExpertWeights, x: Array, cfg: *const Inkling2Config, routed: *const RouteResult) !Array {
     const pairs = x.shape()[0] * x.shape()[1] * routed.indices.shape()[2];
-    const mode: moe_kernel.FewMode = if (x.shape()[1] == 1 and x.shape()[0] > 4 and pairs <= max_few_mixed_pairs)
+    const mode: moe_kernel.FewMode = if (pairs >= min_few_matrix_pairs)
+        .matrix
+    else if (pairs >= 128 or (x.shape()[1] == 1 and x.shape()[0] > 4 and pairs <= max_few_mixed_pairs))
         .mixed
-    else if (pairs >= min_few_matrix_pairs) .matrix else .vector;
+    else
+        .vector;
     return routeExpertsGrouped(ctx, experts, x, cfg, routed, moe_kernel.fewExperts, mode);
 }
 fn routeExpertsGrouped(ctx: EagerContext, experts: *const ExpertWeights, x: Array, cfg: *const Inkling2Config, routed: *const RouteResult, comptime run: anytype, mode: anytype) !Array {
