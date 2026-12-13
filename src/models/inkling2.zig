@@ -41,6 +41,59 @@ const ink2_ane_qrg_out_dim: u32 = 6560;
 const ink2_ane_qrg_valid_rows: i32 = 6552;
 
 var ink2_ane_unpack_kernel: ?c.c.mlx_fast_metal_kernel = null;
+var ink2_attn_gate_mul_kernel: ?c.c.mlx_fast_metal_kernel = null;
+
+const ink2_attn_gate_mul_source =
+    \\    uint idx = thread_position_in_grid.x;
+    \\    uint base = idx * 4u;
+    \\    vec<bfloat16_t, 4> a = *((const device vec<bfloat16_t, 4>*)(attended + base));
+    \\    vec<bfloat16_t, 4> g = *((const device vec<bfloat16_t, 4>*)(gate + base));
+    \\    float4 af = float4(a);
+    \\    float4 gf = float4(g);
+    \\    float4 r = af / (float4(1.0f) + exp(-gf));
+    \\    *((device vec<bfloat16_t, 4>*)(out + base)) = vec<bfloat16_t, 4>(r);
+;
+
+fn fusedAttnGateMul(ctx: EagerContext, attended_flat: Array, gate: Array) !?Array {
+    if (attended_flat.dtype() != .bfloat16 or gate.dtype() != .bfloat16) return null;
+    const total: usize = @intCast(attended_flat.size());
+    if (total == 0 or (total & 3) != 0) return null;
+    if (ink2_attn_gate_mul_kernel == null) {
+        const in_vec = c.c.mlx_vector_string_new();
+        defer _ = c.c.mlx_vector_string_free(in_vec);
+        try c.check(c.c.mlx_vector_string_append_value(in_vec, "attended"));
+        try c.check(c.c.mlx_vector_string_append_value(in_vec, "gate"));
+        const out_vec = c.c.mlx_vector_string_new();
+        defer _ = c.c.mlx_vector_string_free(out_vec);
+        try c.check(c.c.mlx_vector_string_append_value(out_vec, "out"));
+        ink2_attn_gate_mul_kernel = c.c.mlx_fast_metal_kernel_new(
+            "dmlx_ink2_attn_gate_mul",
+            in_vec,
+            out_vec,
+            ink2_attn_gate_mul_source,
+            "",
+            true,
+            false,
+        );
+    }
+    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+    const n4: i32 = @intCast(total >> 2);
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, n4, 1, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(n4, 256), 1, 1));
+    const sh = gate.shape();
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, sh.ptr, sh.len, c.c.MLX_BFLOAT16));
+    const in_arr = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(in_arr);
+    try c.check(c.c.mlx_vector_array_append_value(in_arr, attended_flat.inner));
+    try c.check(c.c.mlx_vector_array_append_value(in_arr, gate.inner));
+    var out_arr = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(out_arr);
+    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_arr, ink2_attn_gate_mul_kernel.?, in_arr, cfg, ctx.stream.inner));
+    var res = c.c.mlx_array_new();
+    try c.check(c.c.mlx_vector_array_get(&res, out_arr, 0));
+    return Array.fromHandle(res);
+}
 
 fn ink2AneNoopDeleter(_: ?*anyopaque) callconv(.c) void {}
 
@@ -3749,20 +3802,40 @@ fn preAttention(ctx: EagerContext, p: *const PreAttentionParts) anyerror!PreAtte
         const v_in = inputs.v orelse q_normed;
         const start_k = attention.in_proj.queryRows();
         const start_v = start_k + attention.in_proj.keyRows();
-        k_proj = try attention.in_proj.applyRows(ctx, k_in, start_k, start_k + attention.in_proj.k);
-        errdefer k_proj.deinit();
-        const k_dyn: ?Array = if (attention.in_proj.k_dyn > 0)
-            try attention.in_proj.applyRows(ctx, k_in, start_k + attention.in_proj.k, start_v)
-        else
-            null;
+        const end_v = start_v + attention.in_proj.valueRows();
+        var k_dyn: ?Array = null;
         defer if (k_dyn) |a| a.deinit();
-        v_proj = try attention.in_proj.applyRows(ctx, v_in, start_v, start_v + attention.in_proj.v);
-        errdefer v_proj.deinit();
-        const v_dyn: ?Array = if (attention.in_proj.v_dyn > 0)
-            try attention.in_proj.applyRows(ctx, v_in, start_v + attention.in_proj.v, start_v + attention.in_proj.valueRows())
-        else
-            null;
+        var v_dyn: ?Array = null;
         defer if (v_dyn) |a| a.deinit();
+        if (inputs.shared and attention.in_proj.k_dyn == 0 and attention.in_proj.v_dyn == 0) {
+            const kv_both = try attention.in_proj.applyRows(ctx, k_in, start_k, end_v);
+            defer kv_both.deinit();
+            k_proj = try lastAxisSlice(ctx, kv_both, 0, attention.in_proj.k);
+            errdefer k_proj.deinit();
+            v_proj = try lastAxisSlice(ctx, kv_both, attention.in_proj.k, attention.in_proj.v);
+            errdefer v_proj.deinit();
+        } else {
+            if (attention.in_proj.k_dyn > 0) {
+                const k_both = try attention.in_proj.applyRows(ctx, k_in, start_k, start_v);
+                defer k_both.deinit();
+                k_proj = try lastAxisSlice(ctx, k_both, 0, attention.in_proj.k);
+                errdefer k_proj.deinit();
+                k_dyn = try lastAxisSlice(ctx, k_both, attention.in_proj.k, attention.in_proj.k_dyn);
+            } else {
+                k_proj = try attention.in_proj.applyRows(ctx, k_in, start_k, start_k + attention.in_proj.k);
+                errdefer k_proj.deinit();
+            }
+            if (attention.in_proj.v_dyn > 0) {
+                const v_both = try attention.in_proj.applyRows(ctx, v_in, start_v, end_v);
+                defer v_both.deinit();
+                v_proj = try lastAxisSlice(ctx, v_both, 0, attention.in_proj.v);
+                errdefer v_proj.deinit();
+                v_dyn = try lastAxisSlice(ctx, v_both, attention.in_proj.v, attention.in_proj.v_dyn);
+            } else {
+                v_proj = try attention.in_proj.applyRows(ctx, v_in, start_v, start_v + attention.in_proj.v);
+                errdefer v_proj.deinit();
+            }
+        }
         k_conv = try projectedConv(ctx, attention.k_sconv, k_proj, k_dyn, p.conv_k, @intCast(nkv), p.tree);
         errdefer k_conv.deinit();
         v_conv = try projectedConv(ctx, attention.v_sconv, v_proj, v_dyn, p.conv_v, @intCast(nkv), p.tree);
@@ -3954,6 +4027,7 @@ fn postAttention(ctx: EagerContext, p: *const PostAttentionParts) anyerror!PostA
     const attended_flat = try ops.reshape(ctx, p.attended, &.{ B, L, nh * hd });
     defer attended_flat.deinit();
     const gated_cast = if (p.gate) |gate| blk: {
+        if (try fusedAttnGateMul(ctx, attended_flat, gate)) |fg| break :blk fg;
         const attended_f = try ops.astype(ctx, attended_flat, .float32);
         defer attended_f.deinit();
         const gate_f = try ops.astype(ctx, gate, .float32);
@@ -5420,8 +5494,8 @@ pub const Inkling2ServingModel = struct {
     /// visits while later visits are still being built.
     fn pipelineVisit(self: *Inkling2ServingModel, visits: *usize, hidden: Array) !void {
         const len = hidden.shape()[1];
-        if (len > 8) return;
-        const stride: usize = if (len == 1) decode_pipeline_visits else tree_pipeline_visits;
+        if (len >= self.ane_min_tokens) return;
+        const stride: usize = if (len == 1) decode_pipeline_visits else if (len <= 8) tree_pipeline_visits else 6;
         visits.* += 1;
         if (visits.* % stride != 0) return;
         try eval_mod.asyncEval(self.allocator, &.{hidden});
