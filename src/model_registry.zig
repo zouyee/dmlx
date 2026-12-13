@@ -1045,7 +1045,7 @@ const Qwen4VTableAdapter = struct {
                 }
             } else |_| {}
             out_logits = out.logits;
-        } else if (!live_hit and ids.len >= 256 and (suffix.len >= 256 or (was_new_session and suffix.len >= 32)) and suffix.len > tail_keep) {
+        } else if (!live_hit and ids.len >= 256 and (suffix.len >= 256 or (self.start_pos == 0 and was_new_session and suffix.len >= 32)) and suffix.len > tail_keep) {
             const split = suffix.len - tail_keep;
             var pre = try self.model.forwardTokensTapped(suffix[0..split], true, tap_ids);
             pre.logits.deinit();
