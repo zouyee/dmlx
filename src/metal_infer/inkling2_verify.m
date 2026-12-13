@@ -1089,9 +1089,9 @@ static void encode_visit(
             (uint32_t)qrg_rows, (uint32_t)(lb->in_q + lb->in_r), (uint32_t)(lb->in_q + lb->in_r + lb->in_gate),
             f32_bits(scale), local ? 1u : 0u
         };
-        const bool use_split = (!local && vs->cache_offset >= 3072 && eng->nh == eng->nkv * 3);
+        const bool use_split = (vs->cache_offset >= 3072 && eng->nh == eng->nkv * 3);
         if (use_split) {
-            const uint32_t n_splits = 8u;
+            const uint32_t n_splits = local ? 4u : 8u;
             uint32_t sprm[16];
             memcpy(sprm, prm, sizeof(prm));
             sprm[15] = n_splits;
@@ -1114,7 +1114,7 @@ static void encode_visit(
 
             uint32_t cprm[6] = {
                 (uint32_t)eng->nh, (uint32_t)eng->hd, (uint32_t)qrg_rows,
-                (uint32_t)(lb->in_q + lb->in_r), 0u, n_splits
+                (uint32_t)(lb->in_q + lb->in_r), local ? 1u : 0u, n_splits
             };
             [enc setComputePipelineState:eng->p_rel_tree_sdpa_combine];
             [enc setBuffer:eng->buf_sdpa_part_m offset:0 atIndex:0];

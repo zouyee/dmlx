@@ -249,16 +249,7 @@ pub const BpeTokenizer = struct {
 
         // Pre-split text by added_tokens (special tokens that should not be BPE-encoded)
         var segments = try self.splitByAddedTokens(text);
-        defer {
-            for (segments.items) |seg| {
-                if (seg.is_special_token) {
-                    // Token ID already stored, no need to free
-                } else {
-                    self.allocator.free(seg.text);
-                }
-            }
-            segments.deinit(self.allocator);
-        }
+        defer segments.deinit(self.allocator);
 
         for (segments.items) |seg| {
             if (seg.is_special_token) {
@@ -283,62 +274,76 @@ pub const BpeTokenizer = struct {
         token_id: u32, // Only valid if is_special_token == true
     };
 
+    const AddedTokenEntry = struct {
+        str: []const u8,
+        id: u32,
+    };
+
     fn splitByAddedTokens(self: *BpeTokenizer, text: []const u8) !std.ArrayList(TextSegment) {
         var segments = std.ArrayList(TextSegment).empty;
-        errdefer {
-            for (segments.items) |seg| {
-                if (!seg.is_special_token) self.allocator.free(seg.text);
-            }
-            segments.deinit(self.allocator);
+        errdefer segments.deinit(self.allocator);
+
+        if (text.len == 0) return segments;
+        if (self.added_tokens.count() == 0) {
+            try segments.append(self.allocator, .{
+                .text = text,
+                .is_special_token = false,
+                .token_id = 0,
+            });
+            return segments;
+        }
+
+        var entries = std.ArrayList(AddedTokenEntry).empty;
+        defer entries.deinit(self.allocator);
+        try entries.ensureTotalCapacity(self.allocator, self.added_tokens.count());
+
+        var first_byte: [256]bool = @splat(false);
+        var it = self.added_tokens.iterator();
+        while (it.next()) |entry| {
+            const s = entry.key_ptr.*;
+            if (s.len == 0) continue;
+            first_byte[s[0]] = true;
+            entries.appendAssumeCapacity(.{ .str = s, .id = entry.value_ptr.* });
         }
 
         var pos: usize = 0;
+        var text_start: usize = 0;
         while (pos < text.len) {
-            // Try to match any added_token at current position
-            var matched = false;
-            var it = self.added_tokens.iterator();
-            while (it.next()) |entry| {
-                const token_str = entry.key_ptr.*;
-                const token_id = entry.value_ptr.*;
-                if (pos + token_str.len <= text.len and std.mem.eql(u8, text[pos .. pos + token_str.len], token_str)) {
-                    // Found a special token
-                    try segments.append(self.allocator, .{
-                        .text = token_str,
-                        .is_special_token = true,
-                        .token_id = token_id,
-                    });
-                    pos += token_str.len;
-                    matched = true;
-                    break;
-                }
-            }
-
-            if (!matched) {
-                // Find the next special token or end of string
-                var next_special_pos = text.len;
-                var it2 = self.added_tokens.iterator();
-                while (it2.next()) |entry| {
-                    const token_str = entry.key_ptr.*;
-                    if (std.mem.indexOf(u8, text[pos..], token_str)) |offset| {
-                        const abs_pos = pos + offset;
-                        if (abs_pos < next_special_pos) {
-                            next_special_pos = abs_pos;
-                        }
+            if (first_byte[text[pos]]) {
+                var matched_entry: ?AddedTokenEntry = null;
+                for (entries.items) |e| {
+                    if (pos + e.str.len <= text.len and std.mem.eql(u8, text[pos .. pos + e.str.len], e.str)) {
+                        matched_entry = e;
+                        break;
                     }
                 }
-
-                // Add the text segment before the next special token
-                const segment_text = text[pos..next_special_pos];
-                if (segment_text.len > 0) {
-                    const owned_text = try self.allocator.dupe(u8, segment_text);
+                if (matched_entry) |e| {
+                    if (pos > text_start) {
+                        try segments.append(self.allocator, .{
+                            .text = text[text_start..pos],
+                            .is_special_token = false,
+                            .token_id = 0,
+                        });
+                    }
                     try segments.append(self.allocator, .{
-                        .text = owned_text,
-                        .is_special_token = false,
-                        .token_id = 0,
+                        .text = e.str,
+                        .is_special_token = true,
+                        .token_id = e.id,
                     });
+                    pos += e.str.len;
+                    text_start = pos;
+                    continue;
                 }
-                pos = next_special_pos;
             }
+            pos += 1;
+        }
+
+        if (text_start < text.len) {
+            try segments.append(self.allocator, .{
+                .text = text[text_start..],
+                .is_special_token = false,
+                .token_id = 0,
+            });
         }
 
         return segments;
@@ -370,6 +375,12 @@ pub const BpeTokenizer = struct {
             segments.deinit(self.allocator);
         }
 
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const arena_alloc = arena.allocator();
+        var word_cache = std.StringHashMap([]const u32).init(arena_alloc);
+        try result.ensureUnusedCapacity(self.allocator, segments.items.len);
+
         // Encode each segment independently
         for (segments.items) |segment| {
             // HF tokenizers `ignore_merges: true` (used by Qwen4): if the
@@ -382,21 +393,39 @@ pub const BpeTokenizer = struct {
                 }
             }
 
-            // Split into code points (initial tokens)
-            var tokens = try splitCodepoints(self.allocator, segment);
-            defer {
-                for (tokens.items) |t| self.allocator.free(t);
-                tokens.deinit(self.allocator);
+            if (word_cache.get(segment)) |cached| {
+                try result.appendSlice(self.allocator, cached);
+                continue;
             }
 
-            // Apply BPE merges
-            while (true) {
+            const out_start = result.items.len;
+
+            // Split into code point byte boundaries (zero heap alloc for <=256 byte words)
+            var stack_bounds: [257]usize = undefined;
+            const bounds: []usize = if (segment.len <= 256)
+                stack_bounds[0 .. segment.len + 1]
+            else
+                try arena_alloc.alloc(usize, segment.len + 1);
+
+            const view = try std.unicode.Utf8View.init(segment);
+            var iter = view.iterator();
+            var pos_b: usize = 0;
+            bounds[0] = 0;
+            var n: usize = 0;
+            while (iter.nextCodepointSlice()) |slice| {
+                pos_b += slice.len;
+                n += 1;
+                bounds[n] = pos_b;
+            }
+
+            // Apply BPE merges in-place on boundary indices
+            while (n > 1) {
                 var best_rank: usize = std.math.maxInt(usize);
                 var best_idx: usize = std.math.maxInt(usize);
 
-                for (0..tokens.items.len -| 1) |i| {
-                    const a = tokens.items[i];
-                    const b = tokens.items[i + 1];
+                for (0..n - 1) |i| {
+                    const a = segment[bounds[i]..bounds[i + 1]];
+                    const b = segment[bounds[i + 1]..bounds[i + 2]];
                     var key_buf: [512]u8 = undefined;
                     if (a.len + 1 + b.len > key_buf.len) continue;
                     @memcpy(key_buf[0..a.len], a);
@@ -412,19 +441,20 @@ pub const BpeTokenizer = struct {
 
                 if (best_idx == std.math.maxInt(usize)) break;
 
-                // Merge tokens[best_idx] and tokens[best_idx+1]
-                const merged = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ tokens.items[best_idx], tokens.items[best_idx + 1] });
-                self.allocator.free(tokens.items[best_idx]);
-                self.allocator.free(tokens.items[best_idx + 1]);
-                tokens.items[best_idx] = merged;
-                _ = tokens.orderedRemove(best_idx + 1);
+                // Merge tokens[best_idx] and tokens[best_idx+1] by removing bounds[best_idx+1]
+                std.mem.copyForwards(usize, bounds[best_idx + 1 .. n], bounds[best_idx + 2 .. n + 1]);
+                n -= 1;
             }
 
             // Map tokens to IDs
-            for (tokens.items) |token| {
+            for (0..n) |i| {
+                const token = segment[bounds[i]..bounds[i + 1]];
                 const id = self.vocab.get(token) orelse self.unk_id orelse 0;
                 try result.append(self.allocator, id);
             }
+
+            const emitted = try arena_alloc.dupe(u32, result.items[out_start..]);
+            try word_cache.put(segment, emitted);
         }
     }
 
