@@ -2455,10 +2455,11 @@ pub const Qwen38ServingModel = struct {
         var tail_logits: ?Array = null;
         errdefer if (tail_logits) |tl| tl.deinit();
         var pos: usize = 0;
+        const ane_trigger: usize = 256;
         while (pos < ids.len) {
             const end = pos + aneSplitChunkRows(ids.len - pos);
             const part = ids[pos..end];
-            if (part.len < 2 * ane_split_mod.min_rows) {
+            if (part.len < ane_trigger) {
                 // Short tail: the GPU path continues the same caches.
                 const res = try self.forwardTokensCoreCont(part, capture, last_logits_only, true, null, tap);
                 if (tail_logits) |tl| tl.deinit();
@@ -4630,16 +4631,6 @@ pub const Qwen38ServingModel = struct {
         // The vision entry point runs its own allow-list; the plain entry
         // points keep rejecting every vision-range token.
         if (vision == null) try rejectVisionTokens(ids);
-        if (ids.len >= 2 * ane_split_mod.min_rows and vision == null and (capture == .all or capture == .last) and
-            last_logits_only and self.ane_split != null and
-            (continuation or self.suppress_snapshot_restore or self.peekPrefixSnapshotLen(ids) == 0))
-        {
-            if (self.forwardAneSplitPrefill(ids, capture, last_logits_only, continuation, tap)) |out| return out else |err| {
-                std.log.warn("qwen38: ANE split prefill failed ({}); GPU from now on", .{err});
-                self.deinitAneSplit();
-                if (tap) |t| t.deinit();
-            }
-        }
         if (ids.len > 1 and !continuation) {
             const chunk = prefillChunkSize();
             // Opt-in chunked long prefill (see prefillChunkSize — perf-neutral,
@@ -4665,6 +4656,18 @@ pub const Qwen38ServingModel = struct {
                 defer cached_prefill_chunk = saved;
                 return self.forwardChunkedPrefill(ids, capture, last_logits_only, tap);
             }
+        }
+        if (ids.len >= 256 and vision == null and
+            last_logits_only and self.ane_split != null and
+            (continuation or self.suppress_snapshot_restore or self.peekPrefixSnapshotLen(ids) == 0))
+        {
+            if (self.forwardAneSplitPrefill(ids, capture, last_logits_only, continuation, tap)) |out| return out else |err| {
+                std.log.warn("qwen38: ANE split prefill failed ({}); GPU from now on", .{err});
+                self.deinitAneSplit();
+                if (tap) |t| t.deinit();
+            }
+        }
+        if (ids.len > 1 and !continuation) {
             // Longest-prefix snapshot restore (text path). Capture .all is
             // the MTP drafter-priming path: it additionally needs per-position
             // hidden rows, so it can only use snapshots that stored them.
