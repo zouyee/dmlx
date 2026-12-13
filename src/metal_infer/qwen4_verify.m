@@ -173,6 +173,7 @@ static int wrap_ple(id<MTLDevice> dev, const Qwen4PleDesc *v, Q4PleBuf *out, NSM
     id<MTLComputePipelineState> p_gdn_commit_ssm;
     id<MTLComputePipelineState> p_full_qkv_rope;
     id<MTLComputePipelineState> p_full_sdpa_gate;
+    id<MTLComputePipelineState> p_full_dense_sdpa_split;
     id<MTLComputePipelineState> p_qsa_norm_rope;
     id<MTLComputePipelineState> p_qsa_block_scores;
     id<MTLComputePipelineState> p_qsa_topk_blocks;
@@ -494,6 +495,7 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
         e->p_gdn_commit_ssm = make_pso(dev, lib, @"q4_gdn_commit_ssm");
         e->p_full_qkv_rope = make_pso(dev, lib, @"q4_full_qkv_norm_rope_kvwrite");
         e->p_full_sdpa_gate = make_pso(dev, lib, @"q4_full_tree_sdpa_gate");
+        e->p_full_dense_sdpa_split = make_pso(dev, lib, @"q4_full_dense_tree_sdpa_split");
         e->p_qsa_norm_rope = make_pso(dev, lib, @"q4_qsa_norm_rope");
         e->p_qsa_block_scores = make_pso(dev, lib, @"q4_qsa_block_scores");
         e->p_qsa_topk_blocks = make_pso(dev, lib, @"q4_qsa_topk_blocks");
@@ -542,6 +544,7 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
             !e->p_sample_topk_s1 || !e->p_sample_topk_s2 ||
             !e->p_qsa_norm_rope || !e->p_qsa_block_scores ||
             !e->p_qsa_topk_blocks || !e->p_full_qsa_sdpa_split || !e->p_full_qsa_sdpa_merge ||
+            !e->p_full_dense_sdpa_split ||
             !e->p_full_qkv_rope_paged || !e->p_full_sdpa_gate_paged || !e->p_full_qsa_sdpa_split_paged ||
             !e->p_qmm_tile16 || !e->p_qmm_tile32 || !e->p_gdn_wide_chain_inplace || !e->p_gdn_commit_conv_chain ||
             !e->p_full_prefill_sdpa_gate || !e->p_router_topk8_pack_prefill ||
@@ -1170,6 +1173,34 @@ int qwen4_native_verify_tree(
                     [enc setBuffer:full_pv[fi].buf offset:full_pv[fi].offset atIndex:13];
                     [enc setBytes:&pref_len length:sizeof(uint32_t) atIndex:14];
                     [enc setBytes:&pref_cap length:sizeof(uint32_t) atIndex:15];
+                    [enc dispatchThreadgroups:MTLSizeMake(2, S, 8) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    Q4_BARRIER(enc);
+
+                    [enc setComputePipelineState:e->p_full_qsa_sdpa_merge];
+                    [enc setBuffer:e->b_qsa_part_o offset:0 atIndex:0];
+                    [enc setBuffer:e->b_qsa_part_ml offset:0 atIndex:1];
+                    [enc setBuffer:e->b_full_all offset:0 atIndex:2];
+                    [enc setBuffer:e->b_full_gated offset:0 atIndex:3];
+                    [enc setBytes:&S length:sizeof(uint32_t) atIndex:4];
+                    [enc setBytes:&apc length:sizeof(uint32_t) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(16, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    Q4_BARRIER(enc);
+                } else if (old_kv >= 256u) {
+                    Q4_BARRIER(enc);
+                    [enc setComputePipelineState:e->p_full_dense_sdpa_split];
+                    [enc setBuffer:e->b_full_q offset:0 atIndex:0];
+                    [enc setBuffer:full_k[fi].buf offset:full_k[fi].offset atIndex:1];
+                    [enc setBuffer:full_v[fi].buf offset:full_v[fi].offset atIndex:2];
+                    [enc setBuffer:e->b_row_parent offset:0 atIndex:3];
+                    [enc setBuffer:e->b_qsa_part_o offset:0 atIndex:4];
+                    [enc setBuffer:e->b_qsa_part_ml offset:0 atIndex:5];
+                    [enc setBytes:&S length:sizeof(uint32_t) atIndex:6];
+                    [enc setBytes:&old_kv length:sizeof(uint32_t) atIndex:7];
+                    [enc setBytes:&kv_cap length:sizeof(uint32_t) atIndex:8];
+                    [enc setBuffer:full_pk[fi].buf offset:full_pk[fi].offset atIndex:9];
+                    [enc setBuffer:full_pv[fi].buf offset:full_pv[fi].offset atIndex:10];
+                    [enc setBytes:&pref_len length:sizeof(uint32_t) atIndex:11];
+                    [enc setBytes:&pref_cap length:sizeof(uint32_t) atIndex:12];
                     [enc dispatchThreadgroups:MTLSizeMake(2, S, 8) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     Q4_BARRIER(enc);
 
@@ -2768,6 +2799,33 @@ int qwen4_native_prefill_chunk(
                     [enc setBuffer:full_pv[fi].buf offset:full_pv[fi].offset atIndex:13];
                     [enc setBytes:&pref_len length:sizeof(uint32_t) atIndex:14];
                     [enc setBytes:&pref_cap length:sizeof(uint32_t) atIndex:15];
+                    [enc dispatchThreadgroups:MTLSizeMake(2, S, 8) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    Q4_BARRIER(enc);
+
+                    [enc setComputePipelineState:e->p_full_qsa_sdpa_merge];
+                    [enc setBuffer:e->b_qsa_part_o offset:0 atIndex:0];
+                    [enc setBuffer:e->b_qsa_part_ml offset:0 atIndex:1];
+                    [enc setBuffer:e->b_full_all offset:0 atIndex:2];
+                    [enc setBuffer:e->b_full_gated offset:0 atIndex:3];
+                    [enc setBytes:&S length:sizeof(uint32_t) atIndex:4];
+                    [enc setBytes:&all_cols length:sizeof(uint32_t) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(16, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    Q4_BARRIER(enc);
+                } else if (old_kv >= 256u) {
+                    [enc setComputePipelineState:e->p_full_dense_sdpa_split];
+                    [enc setBuffer:e->b_full_q offset:0 atIndex:0];
+                    [enc setBuffer:full_k[fi].buf offset:full_k[fi].offset atIndex:1];
+                    [enc setBuffer:full_v[fi].buf offset:full_v[fi].offset atIndex:2];
+                    [enc setBuffer:e->b_row_parent offset:0 atIndex:3];
+                    [enc setBuffer:e->b_qsa_part_o offset:0 atIndex:4];
+                    [enc setBuffer:e->b_qsa_part_ml offset:0 atIndex:5];
+                    [enc setBytes:&S length:sizeof(uint32_t) atIndex:6];
+                    [enc setBytes:&old_kv length:sizeof(uint32_t) atIndex:7];
+                    [enc setBytes:&kv_cap length:sizeof(uint32_t) atIndex:8];
+                    [enc setBuffer:full_pk[fi].buf offset:full_pk[fi].offset atIndex:9];
+                    [enc setBuffer:full_pv[fi].buf offset:full_pv[fi].offset atIndex:10];
+                    [enc setBytes:&pref_len length:sizeof(uint32_t) atIndex:11];
+                    [enc setBytes:&pref_cap length:sizeof(uint32_t) atIndex:12];
                     [enc dispatchThreadgroups:MTLSizeMake(2, S, 8) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     Q4_BARRIER(enc);
 

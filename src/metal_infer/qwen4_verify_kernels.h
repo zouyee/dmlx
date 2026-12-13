@@ -1317,6 +1317,189 @@ kernel void q4_full_qsa_tree_sdpa_split(
     ob[0] = acc1a; ob[1] = acc1b;
 }
 
+// Dense 8-way K-split tree/causal SDPA for old_kv_len >= 256 (reuses q4_full_qsa_tree_sdpa_merge_gate).
+// Grid: (2, S, 8), TG: (128, 1, 1) — saturates all GPU cores on 2K dense context.
+kernel void q4_full_dense_tree_sdpa_split(
+    const device bfloat* q_in [[buffer(0)]],
+    const device bfloat* k_slab [[buffer(1)]],
+    const device bfloat* v_slab [[buffer(2)]],
+    const device int* row_parent [[buffer(3)]],
+    device float* part_o [[buffer(4)]],
+    device float2* part_ml [[buffer(5)]],
+    constant uint& S [[buffer(6)]],
+    constant uint& old_kv_len [[buffer(7)]],
+    constant uint& kv_cap [[buffer(8)]],
+    const device bfloat* prefix_k_slab [[buffer(9)]],
+    const device bfloat* prefix_v_slab [[buffer(10)]],
+    constant uint& prefix_len [[buffer(11)]],
+    constant uint& prefix_cap [[buffer(12)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint sg = tid3.x >> 5u;
+    const uint lane = tid3.x & 31u;
+    const uint d0 = lane * 8u;
+    const uint hk = tgid.x;
+    const uint s = tgid.y;
+    const uint sp = tgid.z;
+    if (s >= S || hk >= 2u || sp >= 8u) return;
+
+    const uint h_a = hk * 8u + sg * 2u;
+    const uint h_b = h_a + 1u;
+    const device bfloat4* qa_ptr = (const device bfloat4*)(q_in + (s * 16u + h_a) * 256u + d0);
+    const device bfloat4* qb_ptr = (const device bfloat4*)(q_in + (s * 16u + h_b) * 256u + d0);
+    float4 q0a = float4(qa_ptr[0]) * 0.0625f;
+    float4 q0b = float4(qa_ptr[1]) * 0.0625f;
+    float4 q1a = float4(qb_ptr[0]) * 0.0625f;
+    float4 q1b = float4(qb_ptr[1]) * 0.0625f;
+    float4 acc0a = float4(0.0f), acc0b = float4(0.0f);
+    float4 acc1a = float4(0.0f), acc1b = float4(0.0f);
+
+    const device bfloat* k_base = k_slab + (size_t)hk * kv_cap * 256u;
+    const device bfloat* v_base = v_slab + (size_t)hk * kv_cap * 256u;
+    const device bfloat* pk_base = prefix_k_slab + (size_t)hk * prefix_cap * 256u;
+    const device bfloat* pv_base = prefix_v_slab + (size_t)hk * prefix_cap * 256u;
+
+    float m0 = -1e38f, l0 = 0.0f;
+    float m1 = -1e38f, l1 = 0.0f;
+
+    const uint p_start = (sp * old_kv_len) >> 3u;
+    const uint p_end = ((sp + 1u) * old_kv_len) >> 3u;
+    uint pos = p_start;
+    for (; pos + 4u <= p_end; pos += 4u) {
+        float sc0[4], sc1[4];
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const device bfloat4* kp = (const device bfloat4*)(q4_kv_row(pk_base, k_base, prefix_len, pos + j) + d0);
+            float4 ka = float4(kp[0]);
+            float4 kb = float4(kp[1]);
+            sc0[j] = simd_sum(dot(q0a, ka) + dot(q0b, kb));
+            sc1[j] = simd_sum(dot(q1a, ka) + dot(q1b, kb));
+        }
+        float alpha0 = 0.0f, alpha1 = 0.0f;
+        float4 p0 = float4(0.0f), p1 = float4(0.0f);
+        if (lane == 0u) {
+            float mb0 = max(max(sc0[0], sc0[1]), max(sc0[2], sc0[3]));
+            float mn0 = max(m0, mb0);
+            alpha0 = exp(m0 - mn0);
+            p0 = float4(exp(sc0[0] - mn0), exp(sc0[1] - mn0), exp(sc0[2] - mn0), exp(sc0[3] - mn0));
+            l0 = l0 * alpha0 + (p0.x + p0.y + p0.z + p0.w);
+            m0 = mn0;
+
+            float mb1 = max(max(sc1[0], sc1[1]), max(sc1[2], sc1[3]));
+            float mn1 = max(m1, mb1);
+            alpha1 = exp(m1 - mn1);
+            p1 = float4(exp(sc1[0] - mn1), exp(sc1[1] - mn1), exp(sc1[2] - mn1), exp(sc1[3] - mn1));
+            l1 = l1 * alpha1 + (p1.x + p1.y + p1.z + p1.w);
+            m1 = mn1;
+        }
+        alpha0 = simd_broadcast_first(alpha0);
+        p0 = simd_broadcast_first(p0);
+        alpha1 = simd_broadcast_first(alpha1);
+        p1 = simd_broadcast_first(p1);
+        acc0a *= alpha0; acc0b *= alpha0;
+        acc1a *= alpha1; acc1b *= alpha1;
+        float p0a[4] = { p0.x, p0.y, p0.z, p0.w };
+        float p1a[4] = { p1.x, p1.y, p1.z, p1.w };
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const device bfloat4* vp = (const device bfloat4*)(q4_kv_row(pv_base, v_base, prefix_len, pos + j) + d0);
+            float4 va = float4(vp[0]);
+            float4 vb = float4(vp[1]);
+            acc0a = fma(p0a[j], va, acc0a);
+            acc0b = fma(p0a[j], vb, acc0b);
+            acc1a = fma(p1a[j], va, acc1a);
+            acc1b = fma(p1a[j], vb, acc1b);
+        }
+    }
+    for (; pos < p_end; ++pos) {
+        const device bfloat4* kp = (const device bfloat4*)(q4_kv_row(pk_base, k_base, prefix_len, pos) + d0);
+        float4 ka = float4(kp[0]);
+        float4 kb = float4(kp[1]);
+        float s0 = simd_sum(dot(q0a, ka) + dot(q0b, kb));
+        float s1 = simd_sum(dot(q1a, ka) + dot(q1b, kb));
+        float alpha0 = 0.0f, p0 = 0.0f, alpha1 = 0.0f, p1 = 0.0f;
+        if (lane == 0u) {
+            float mn0 = max(m0, s0);
+            alpha0 = exp(m0 - mn0);
+            p0 = exp(s0 - mn0);
+            l0 = l0 * alpha0 + p0;
+            m0 = mn0;
+
+            float mn1 = max(m1, s1);
+            alpha1 = exp(m1 - mn1);
+            p1 = exp(s1 - mn1);
+            l1 = l1 * alpha1 + p1;
+            m1 = mn1;
+        }
+        alpha0 = simd_broadcast_first(alpha0);
+        p0 = simd_broadcast_first(p0);
+        alpha1 = simd_broadcast_first(alpha1);
+        p1 = simd_broadcast_first(p1);
+        const device bfloat4* vp = (const device bfloat4*)(q4_kv_row(pv_base, v_base, prefix_len, pos) + d0);
+        float4 va = float4(vp[0]);
+        float4 vb = float4(vp[1]);
+        acc0a = fma(p0, va, acc0a * alpha0);
+        acc0b = fma(p0, vb, acc0b * alpha0);
+        acc1a = fma(p1, va, acc1a * alpha1);
+        acc1b = fma(p1, vb, acc1b * alpha1);
+    }
+
+    if (sp == 7u) {
+        ulong anc_mask = 0ul;
+        int cur = int(s);
+        for (uint step = 0u; step < 64u && cur >= 0; ++step) {
+            anc_mask |= (1ul << uint(cur));
+            cur = row_parent[cur];
+        }
+        const uint total_kv = old_kv_len + S;
+        for (uint tpos = old_kv_len; tpos < total_kv; ++tpos) {
+            if ((anc_mask & (1ul << (tpos - old_kv_len))) == 0ul) continue;
+            const device bfloat4* kp = (const device bfloat4*)(q4_kv_row(pk_base, k_base, prefix_len, tpos) + d0);
+            float4 ka = float4(kp[0]);
+            float4 kb = float4(kp[1]);
+            float s0 = simd_sum(dot(q0a, ka) + dot(q0b, kb));
+            float s1 = simd_sum(dot(q1a, ka) + dot(q1b, kb));
+            float alpha0 = 0.0f, p0 = 0.0f, alpha1 = 0.0f, p1 = 0.0f;
+            if (lane == 0u) {
+                float mn0 = max(m0, s0);
+                alpha0 = exp(m0 - mn0);
+                p0 = exp(s0 - mn0);
+                l0 = l0 * alpha0 + p0;
+                m0 = mn0;
+
+                float mn1 = max(m1, s1);
+                alpha1 = exp(m1 - mn1);
+                p1 = exp(s1 - mn1);
+                l1 = l1 * alpha1 + p1;
+                m1 = mn1;
+            }
+            alpha0 = simd_broadcast_first(alpha0);
+            p0 = simd_broadcast_first(p0);
+            alpha1 = simd_broadcast_first(alpha1);
+            p1 = simd_broadcast_first(p1);
+            const device bfloat4* vp = (const device bfloat4*)(q4_kv_row(pv_base, v_base, prefix_len, tpos) + d0);
+            float4 va = float4(vp[0]);
+            float4 vb = float4(vp[1]);
+            acc0a = fma(p0, va, acc0a * alpha0);
+            acc0b = fma(p0, vb, acc0b * alpha0);
+            acc1a = fma(p1, va, acc1a * alpha1);
+            acc1b = fma(p1, vb, acc1b * alpha1);
+        }
+    }
+
+    const size_t slot_a = ((size_t)s * 16u + (size_t)h_a) * 8u + (size_t)sp;
+    const size_t slot_b = ((size_t)s * 16u + (size_t)h_b) * 8u + (size_t)sp;
+    if (lane == 0u) {
+        part_ml[slot_a] = float2(m0, l0);
+        part_ml[slot_b] = float2(m1, l1);
+    }
+    device float4* oa = (device float4*)(part_o + slot_a * 256u + d0);
+    device float4* ob = (device float4*)(part_o + slot_b * 256u + d0);
+    oa[0] = acc0a; oa[1] = acc0b;
+    ob[0] = acc1a; ob[1] = acc1b;
+}
+
 // QSA Stage 4b: Merge 8 splits + apply sigmoid gate -> out [S, 16, 256] bf16
 // Grid: (16, S, 1), TG: (256, 1, 1)
 kernel void q4_full_qsa_tree_sdpa_merge_gate(

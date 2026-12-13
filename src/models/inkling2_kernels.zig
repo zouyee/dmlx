@@ -2302,8 +2302,9 @@ pub fn relativeBlockAttention(ctx: EagerContext, q: Array, keys: Array, values: 
     const prm_data = [3]i32{ query_start, key_start, @intCast(window) };
     const prm = try Array.fromData(ctx.allocator, i32, &prm_data, &.{3});
     defer prm.deinit();
-    const rows = block_attention_row_groups * 8;
-    const threads = @divExact(heads, ks[1]) * block_attention_row_groups * 32;
+    const rb: i32 = if (L <= 64) 1 else block_attention_row_groups;
+    const rows = rb * 8;
+    const threads = @divExact(heads, ks[1]) * rb * 32;
     const blocks = @divFloor(L + rows - 1, rows);
     var out: [1]Array = undefined;
     try apply(ctx, block_attention_kernel.?, &.{ q, keys, values, rel, rj, sinks, prm }, .{ blocks * threads, ks[1], 1 }, .{ threads, 1, 1 }, &.{
@@ -2311,7 +2312,7 @@ pub fn relativeBlockAttention(ctx: EagerContext, q: Array, keys: Array, values: 
         .{ .int = .{ "NKV", ks[1] } },
         .{ .int = .{ "HD", D } },
         .{ .int = .{ "DREL", drel } },
-        .{ .int = .{ "RB", block_attention_row_groups } },
+        .{ .int = .{ "RB", rb } },
         .{ .int = .{ "SCB", @bitCast(scale) } },
         .{ .dtype = .{ "T", keys.dtype() } },
         .{ .dtype = .{ "TQ", q.dtype() } },
