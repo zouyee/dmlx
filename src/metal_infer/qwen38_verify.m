@@ -98,6 +98,9 @@ typedef struct {
     id<MTLComputePipelineState> p_qmm_sg32_k6144;
     id<MTLComputePipelineState> p_qmm_sg32_k17408;
     id<MTLComputePipelineState> p_qmm_sg32_swiglu;
+    id<MTLComputePipelineState> p_qmm_sg40_k5120;
+    id<MTLComputePipelineState> p_qmm_sg40_k6144;
+    id<MTLComputePipelineState> p_qmm_sg40_k17408;
     id<MTLComputePipelineState> p_gdn_conv_post;
     id<MTLComputePipelineState> p_gdn_dfs_rec;
     id<MTLComputePipelineState> p_gdn_tail;
@@ -506,6 +509,9 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     eng->p_qmm_sg32_k6144   = make_pso(dev, lib, "q38_qmm_sg32_k6144");
     eng->p_qmm_sg32_k17408  = make_pso(dev, lib, "q38_qmm_sg32_k17408");
     eng->p_qmm_sg32_swiglu  = make_pso(dev, lib, "q38_qmm_sg32_swiglu");
+    eng->p_qmm_sg40_k5120   = make_pso(dev, lib, "q38_qmm_sg40_k5120");
+    eng->p_qmm_sg40_k6144   = make_pso(dev, lib, "q38_qmm_sg40_k6144");
+    eng->p_qmm_sg40_k17408  = make_pso(dev, lib, "q38_qmm_sg40_k17408");
     eng->p_gdn_conv_post    = make_pso(dev, lib, "q38_gdn_tree_conv_post");
     eng->p_gdn_dfs_rec      = make_pso(dev, lib, "q38_gdn_tree_dfs_rec");
     eng->p_gdn_tail         = make_pso(dev, lib, "q38_gdn_verify_tail");
@@ -1721,6 +1727,23 @@ static inline void encode_qmm_prefill(
         [enc setBuffer:y offset:0 atIndex:4];
         [enc setBytes:dims length:sizeof(dims) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(qw->n / 16), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return;
+    }
+    if (S <= 40u && (qw->n % 8) == 0 && eng->p_qmm_sg40_k5120 &&
+        (qw->k == 5120 || qw->k == 6144 || qw->k == 17408)) {
+        int32_t dims[3] = { (int32_t)S, qw->k, qw->n };
+        id<MTLComputePipelineState> pso = (qw->k == 5120) ? eng->p_qmm_sg40_k5120
+                                        : (qw->k == 6144) ? eng->p_qmm_sg40_k6144
+                                                          : eng->p_qmm_sg40_k17408;
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:x offset:0 atIndex:0];
+        [enc setBuffer:qw->w.buf offset:qw->w.offset atIndex:1];
+        [enc setBuffer:qw->scales.buf offset:qw->scales.offset atIndex:2];
+        [enc setBuffer:qw->biases.buf offset:qw->biases.offset atIndex:3];
+        [enc setBuffer:y offset:0 atIndex:4];
+        [enc setBytes:dims length:sizeof(dims) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(qw->n / 8), 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         return;
     }
