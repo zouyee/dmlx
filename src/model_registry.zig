@@ -523,6 +523,49 @@ const Qwen4VTableAdapter = struct {
         }
     }
 
+    /// Observes `[1, N, 5*H]` bf16 `tap_hidden` into the DFlash2 KV ring via
+    /// Single-CB Native Metal (`dflash2_native_observe_decode`) in <=8-row chunks,
+    /// avoiding MLX's ~170ms 5-layer graph eval on prefill. Returns true if handled natively.
+    fn observeTapNative(self: *Qwen4VTableAdapter, tap_hidden: Array) bool {
+        const eng = self.df2_native orelse return false;
+        var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
+        self.ensureDf2RingReady(&rings) catch return false;
+        tap_hidden.eval() catch return false;
+        const tap_ptr = c.c.mlx_array_data_uint8(tap_hidden.inner) orelse return false;
+        const n_rows: usize = @intCast(tap_hidden.shape()[1]);
+        if (n_rows == 0) return true;
+        var ring = &self.df2_ctx.?;
+        var off: usize = 0;
+        while (off < n_rows) {
+            const step: usize = @min(n_rows - off, 8);
+            var path_i32: [8]i32 = undefined;
+            for (0..step) |j| path_i32[j] = @intCast(off + j);
+            const write_start: i32 = @intCast(@mod(ring.fed, ring.ring_slots));
+            const rc = df2_nv.dflash2_native_observe_decode(
+                eng,
+                @ptrCast(tap_ptr),
+                @intCast(n_rows),
+                &path_i32,
+                @intCast(step),
+                ring.fed,
+                write_start,
+                @intCast(ring.ring_slots),
+                ring.capacity,
+                &rings,
+            );
+            if (rc != 0) return false;
+            for (0..step) |j| {
+                const slot: usize = @intCast(@mod(ring.fed + @as(i64, @intCast(j)), ring.ring_slots));
+                ring.pos[slot] = ring.fed + @as(i64, @intCast(j));
+            }
+            ring.fed += @intCast(step);
+            off += step;
+            // Sync before next chunk reuses `buf_tap_gather`; leave final chunk pipelined!
+            if (off < n_rows) df2_nv.dflash2_native_sync(eng);
+        }
+        return true;
+    }
+
     fn mtpPrefill(ctx_ptr: *anyopaque, ids: []const u32) anyerror!generation.MtpStepOut {
         const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
@@ -807,21 +850,30 @@ const Qwen4VTableAdapter = struct {
             var tail_out = try self.model.forwardTokensTapped(suffix[split..], true, tap_ids);
             defer tail_out.tap_hidden.deinit();
             errdefer tail_out.logits.deinit();
-            try self.df2_ctx.?.observe(tail_out.tap_hidden);
+            if (!self.observeTapNative(tail_out.tap_hidden)) {
+                try self.df2_ctx.?.observe(tail_out.tap_hidden);
+                self.df2_ring_ready = false;
+            }
             self.start_pos += suffix.len - split;
             out_logits = tail_out.logits;
         } else if (live_hit) {
             var out = try self.model.forwardTokensTapped(suffix, true, tap_ids);
             defer out.tap_hidden.deinit();
             errdefer out.logits.deinit();
-            try self.df2_ctx.?.observeDecode(out.tap_hidden);
+            if (!self.observeTapNative(out.tap_hidden)) {
+                try self.df2_ctx.?.observeDecode(out.tap_hidden);
+                self.df2_ring_ready = false;
+            }
             self.start_pos += suffix.len;
             out_logits = out.logits;
         } else {
             var out = try self.model.forwardTokensTapped(suffix, true, tap_ids);
             defer out.tap_hidden.deinit();
             errdefer out.logits.deinit();
-            try self.df2_ctx.?.observe(out.tap_hidden);
+            if (!self.observeTapNative(out.tap_hidden)) {
+                try self.df2_ctx.?.observe(out.tap_hidden);
+                self.df2_ring_ready = false;
+            }
             self.start_pos += suffix.len;
             out_logits = out.logits;
         }
@@ -835,9 +887,7 @@ const Qwen4VTableAdapter = struct {
         out_logits.deinit();
         defer flat_bf16.deinit();
         const flat_logits = try ops.astype(self.model.ctx, flat_bf16, .float32);
-        // Materialize the DFlash2 KV ring right here at the end of prefill (batched with
-        // flat_logits) so decode round 1 doesn't stall evaluating the prefill observe graph.
-        if (self.df2_native != null) {
+        if (self.df2_native != null and !self.df2_ring_ready) {
             const ring = &self.df2_ctx.?;
             const vec = c.c.mlx_vector_array_new();
             defer _ = c.c.mlx_vector_array_free(vec);
@@ -848,6 +898,8 @@ const Qwen4VTableAdapter = struct {
             }
             try c.check(c.c.mlx_eval(vec));
             self.df2_ring_ready = true;
+        } else {
+            try flat_logits.eval();
         }
         if (std.c.getenv("DMLX_QWEN4_PREFILL_TRACE") != null) {
             const dt_eval_ms = @as(f64, @floatFromInt((std.c.mach_absolute_time() - t_pf_end_fwd) * 125 / 3)) / 1e6;
