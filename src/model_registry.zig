@@ -3977,16 +3977,30 @@ pub const Qwen38VTableAdapter = struct {
             const init_cap: i32 = @intCast(@min(m.cfg.sliding_window, @max(@as(usize, 512), ids.len + 512)));
             try self.dspine_ctx.?.ensureCap(init_cap);
             try self.dspine_ctx.?.evalSlabs();
-            _ = c.c.mlx_clear_cache();
+            if (ids.len >= 4096) _ = c.c.mlx_clear_cache();
         }
 
         self.live_tokens.clearRetainingCapacity();
         self.live_tokens.appendSlice(self.allocator, ids) catch {};
 
         const vocab: i32 = res.logits.shape()[2];
-        const flat_bf16 = try ops.reshape(ctx, res.logits, &[_]i32{vocab});
-        defer flat_bf16.deinit();
-        const logits = try ops.astype(ctx, flat_bf16, .float32);
+        const logits: Array = blk_dsp_lg: {
+            if (res.logits.dtype() == .bfloat16) {
+                try res.logits.eval();
+                if (c.c.mlx_array_data_uint8(res.logits.inner)) |raw_p| {
+                    const v_u: usize = @intCast(vocab);
+                    const src_u16: [*]const u16 = @ptrCast(@alignCast(raw_p));
+                    const f32_buf = try self.allocator.alloc(f32, v_u);
+                    defer self.allocator.free(f32_buf);
+                    for (0..v_u) |i| f32_buf[i] = @bitCast(@as(u32, src_u16[i]) << 16);
+                    const f_shape = [_]i32{vocab};
+                    break :blk_dsp_lg Array.fromHandle(c.c.mlx_array_new_data(f32_buf.ptr, &f_shape, 1, c.c.MLX_FLOAT32));
+                }
+            }
+            const flat_bf16 = try ops.reshape(ctx, res.logits, &[_]i32{vocab});
+            defer flat_bf16.deinit();
+            break :blk_dsp_lg try ops.astype(ctx, flat_bf16, .float32);
+        };
         errdefer logits.deinit();
         const dummy_h = try Array.zeros(self.allocator, &[_]i32{ 1, 1 }, .bfloat16);
         return .{ .logits = logits, .hidden = dummy_h };

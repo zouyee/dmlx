@@ -82,11 +82,13 @@ const MtpTapSlot = struct {
     tap_bf16: []u16,
     tap_rows: usize,
     fed: i64,
+    logits_f32: ?[]f32 = null,
     last_used: u64,
 
     fn deinit(self: *MtpTapSlot, allocator: std.mem.Allocator) void {
         allocator.free(self.tokens);
         allocator.free(self.tap_bf16);
+        if (self.logits_f32) |lg| allocator.free(lg);
     }
 };
 
@@ -720,7 +722,7 @@ pub const Inkling2VTableAdapter = struct {
         return null;
     }
 
-    fn storeMtpTapSlot(self: *Inkling2VTableAdapter, prefix_tokens: []const u32, rows: Array, fed: i64) void {
+    fn storeMtpTapSlot(self: *Inkling2VTableAdapter, prefix_tokens: []const u32, rows: Array, fed: i64, logits_opt: ?[]const f32) void {
         if (rows.dtype() != .bfloat16) return;
         rows.eval() catch return;
         const raw_ptr = c.c.mlx_array_data_uint8(rows.inner) orelse return;
@@ -734,6 +736,8 @@ pub const Inkling2VTableAdapter = struct {
         errdefer self.allocator.free(tap_copy);
         @memcpy(tap_copy, src_u16[start_row * width .. n_rows * width]);
         const tok_copy = self.allocator.dupe(u32, prefix_tokens) catch return;
+        errdefer self.allocator.free(tok_copy);
+        const lg_copy: ?[]f32 = if (logits_opt) |lg| (self.allocator.dupe(f32, lg) catch null) else null;
 
         self.mtp_tap_clock += 1;
         var target: usize = 0;
@@ -759,6 +763,7 @@ pub const Inkling2VTableAdapter = struct {
             .tap_bf16 = tap_copy,
             .tap_rows = keep_rows,
             .fed = fed,
+            .logits_f32 = lg_copy,
             .last_used = self.mtp_tap_clock,
         };
     }
@@ -1220,8 +1225,44 @@ pub const Inkling2VTableAdapter = struct {
         try self.resetDraftContext();
         const tap_ids = try self.targetTapIds();
 
-        // Try longest-prefix restore from PrefixStore + MtpTapSlot (DFlash2 only).
+        // Try exact full-prompt hit or longest-prefix restore from PrefixStore + MtpTapSlot (DFlash2 only).
         if (self.dspark == null and self.df2_native != null and self.prefix.enabled()) {
+            if (self.prefix.findExact(ids, 0)) |idx| {
+                const entry_tokens = self.prefix.entries.items[idx].tokens;
+                if (self.findMtpTapSlot(entry_tokens)) |tap_slot| {
+                    if (tap_slot.logits_f32) |cached_lg| {
+                        self.model.active.reset();
+                        _ = try self.prefix.restore(idx, self.model.active);
+                        // Physically clone conv states so in-place native verify commits never mutate PrefixStore entries.
+                        for (self.model.active.caches) |*vc| {
+                            for (0..4) |ci| {
+                                if (vc.conv[ci]) |*a| {
+                                    if (c.c.mlx_array_data_uint8(a.inner)) |ptr| {
+                                        const ndim = c.c.mlx_array_ndim(a.inner);
+                                        const sh = c.c.mlx_array_shape(a.inner);
+                                        const dt = c.c.mlx_array_dtype(a.inner);
+                                        const cp = Array.fromHandle(c.c.mlx_array_new_data(ptr, sh, @intCast(ndim), dt));
+                                        a.deinit();
+                                        a.* = cp;
+                                    }
+                                }
+                            }
+                        }
+                        var ring = &self.req.df2_ctx.?;
+                        ring.fed = @max(0, tap_slot.fed - @as(i64, @intCast(tap_slot.tap_rows)));
+                        if (self.observeRawTapNative(tap_slot.tap_bf16.ptr, tap_slot.tap_rows)) {
+                            self.req.start_pos = ids.len;
+                            const f_shape = [_]i32{@intCast(cached_lg.len)};
+                            const fl = Array.fromHandle(c.c.mlx_array_new_data(cached_lg.ptr, &f_shape, 1, c.c.MLX_FLOAT32));
+                            const dummy_h = try Array.zeros(self.allocator, &[_]i32{ 1, 1 }, .bfloat16);
+                            return .{ .logits = fl, .hidden = dummy_h };
+                        }
+                        self.model.active.reset();
+                        try self.resetDraftContext();
+                    }
+                }
+            }
+
             if (self.prefix.find(ids, 0)) |idx| {
                 const entry_tokens = self.prefix.entries.items[idx].tokens;
                 if (self.findMtpTapSlot(entry_tokens)) |tap_slot| {
@@ -1243,15 +1284,13 @@ pub const Inkling2VTableAdapter = struct {
                 }
             }
 
-            // On a cold prefill, split at system-message <|end_message|> (200010) for
-            // long prompts (>=128 tok), or at ids.len-1 for short prompts (16..255 tok).
+            // On a cold prefill: for long prompts (>=128 tok) split at <|end_message|> (200010);
+            // for short prompts (16..255 tok) run single-pass and cache full-prompt state + exact f32 logits.
             var split: usize = 0;
             if (ids.len >= 128) {
                 if (std.mem.indexOfScalarPos(u32, ids, 64, 200010)) |sys_idx| {
                     if (sys_idx + 1 < ids.len) split = sys_idx + 1;
                 }
-            } else if (ids.len >= self.prefix.limits.min_tokens + 1) {
-                split = ids.len - 1;
             }
             if (split > 0) {
                 var pre_tap = try inkling2.HiddenTap.init(self.allocator, tap_ids);
@@ -1263,7 +1302,7 @@ pub const Inkling2VTableAdapter = struct {
                     pre_tap_consumed = true;
                     defer rows.deinit();
                     try self.observeDraft(rows);
-                    self.storeMtpTapSlot(ids[0..split], rows, self.req.df2_ctx.?.fed);
+                    self.storeMtpTapSlot(ids[0..split], rows, self.req.df2_ctx.?.fed, null);
                 }
                 self.prefix.insert(ids[0..split], 0, self.model.active) catch |err| {
                     std.log.warn("Inkling MTP prefix snapshot store failed: {}", .{err});
@@ -1275,6 +1314,47 @@ pub const Inkling2VTableAdapter = struct {
                 var out = try self.model.forwardTokens(ids[split..], true, .last, .last, &suf_tap);
                 defer out.deinit();
                 return self.mtpPrefillTail(ids, &out, &suf_tap, &suf_tap_consumed);
+            } else if (ids.len >= self.prefix.limits.min_tokens and ids.len < 256) {
+                var tap = try inkling2.HiddenTap.init(self.allocator, tap_ids);
+                var tap_consumed = false;
+                errdefer if (!tap_consumed) tap.deinit();
+                var out = try self.model.forwardTokens(ids, false, .last, .last, &tap);
+                defer out.deinit();
+                var rows_keep: ?Array = null;
+                defer if (rows_keep) |r| r.deinit();
+                if (try tap.finish(self.model.ctx)) |rows| {
+                    tap_consumed = true;
+                    rows_keep = rows;
+                    try self.observeDraft(rows);
+                }
+                self.req.start_pos = ids.len;
+                const vocab: i32 = out.logits.?.shape()[2];
+                const hidden: i32 = out.hidden.?.shape()[2];
+                const flat_hidden = try ops.reshape(self.model.ctx, out.hidden.?, &.{ 1, hidden });
+                defer flat_hidden.deinit();
+                const v_u: usize = @intCast(vocab);
+                const logits: Array = blk_lg: {
+                    if (out.logits.?.dtype() == .bfloat16) {
+                        try out.logits.?.eval();
+                        if (c.c.mlx_array_data_uint8(out.logits.?.inner)) |raw_p| {
+                            const src_u16: [*]const u16 = @ptrCast(@alignCast(raw_p));
+                            const f32_buf = try self.allocator.alloc(f32, v_u);
+                            defer self.allocator.free(f32_buf);
+                            for (0..v_u) |i| f32_buf[i] = @bitCast(@as(u32, src_u16[i]) << 16);
+                            if (rows_keep) |rk| self.storeMtpTapSlot(ids, rk, self.req.df2_ctx.?.fed, f32_buf);
+                            self.prefix.insert(ids, 0, self.model.active) catch {};
+                            const f_shape = [_]i32{vocab};
+                            break :blk_lg Array.fromHandle(c.c.mlx_array_new_data(f32_buf.ptr, &f_shape, 1, c.c.MLX_FLOAT32));
+                        }
+                    }
+                    const flat_logits = try ops.reshape(self.model.ctx, out.logits.?, &.{vocab});
+                    defer flat_logits.deinit();
+                    break :blk_lg try ops.astype(self.model.ctx, flat_logits, .float32);
+                };
+                return .{
+                    .logits = logits,
+                    .hidden = try ops.copy(self.model.ctx, flat_hidden),
+                };
             }
         }
 

@@ -124,6 +124,19 @@ pub const PrefixStore = struct {
         return best;
     }
 
+    /// Index of the entry matching `prompt` exactly with `image_key`, or null.
+    pub fn findExact(self: *PrefixStore, prompt: []const u32, image_key: u64) ?usize {
+        for (self.entries.items, 0..) |entry, i| {
+            if (entry.image_key == image_key and entry.tokens.len == prompt.len and std.mem.eql(u32, entry.tokens, prompt)) {
+                self.counters.hits += 1;
+                self.clock += 1;
+                self.entries.items[i].last_used = self.clock;
+                return i;
+            }
+        }
+        return null;
+    }
+
     /// Load entry `index` into an empty `state`. Returns the restored token count.
     pub fn restore(self: *PrefixStore, index: usize, state: *state_mod.InklingSequenceState) !usize {
         const entry = &self.entries.items[index];
