@@ -231,9 +231,17 @@ pub fn handleStreamingCompletion(
                     think_tail.clearRetainingCapacity();
                     text = rest;
                 } else {
-                    // Hold back up to think_close.len-1 bytes (a "</think>"
-                    // opening may be split across tokens).
-                    const keep = think_close.len - 1;
+                    // Hold back only a trailing suffix that can start "</think>".
+                    // Unconditionally holding think_close.len-1 bytes delays token 0
+                    // (often 1-6 bytes of plain reasoning text) by an entire decode round.
+                    var keep: usize = 0;
+                    var k = @min(think_tail.items.len, think_close.len - 1);
+                    while (k > 0) : (k -= 1) {
+                        if (std.mem.endsWith(u8, think_tail.items, think_close[0..k])) {
+                            keep = k;
+                            break;
+                        }
+                    }
                     if (think_tail.items.len > keep) {
                         var flush_len = think_tail.items.len - keep;
                         // UTF-8 boundary back-off (continuation bytes 10xxxxxx).
