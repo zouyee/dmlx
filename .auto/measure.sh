@@ -105,7 +105,9 @@ try:
     )
     frep = h2h.stream_once(BASE_URL, "qwen4", file_prompt, 0.0, 1200, 555)
     peak_rss = max(peak_rss, rss_gb(proc.pid))
-    print(f"file_repeat: ttft={frep['ttft_ms']:.1f}ms decode={frep['decode_tok_s']:.1f} tok/s", flush=True)
+    print(f"file_repeat: ttft={frep['ttft_ms']:.1f}ms decode={frep['decode_tok_s']:.1f} tok/s n={frep['completion_tokens']}", flush=True)
+    if frep["completion_tokens"] < 50:
+        raise RuntimeError(f"file_repeat truncated/crashed: completion_tokens={frep['completion_tokens']}")
 
     if peak_rss > 34.0:
         raise RuntimeError(f"RSS {peak_rss:.2f} GB exceeded 34.0 GB cap")

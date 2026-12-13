@@ -240,6 +240,8 @@ const Qwen4VTableAdapter = struct {
     df2_native_keep: std.ArrayList(Array) = .empty,
     df2_ring_ready: bool = false,
     df2_prefix_shadow: ?Array = null,
+    df2_prefix_tap: ?[]u8 = null,
+    df2_prefix_tap_rows: usize = 0,
     df2_prefix_fed: i64 = 0,
     df2_embed_bf16: ?Array = null, // lazily dequantized [vocab, 2048] bf16
     df2_subset_lm_head: ?qwen4_hc.QuantLinear = null, // [0..98304) || [248000..248320) (2.52x smaller!)
@@ -523,23 +525,11 @@ const Qwen4VTableAdapter = struct {
         }
     }
 
-    /// Observes `[1, N, 5*H]` bf16 `tap_hidden` into the DFlash2 KV ring via
-    /// Single-CB Native Metal (`dflash2_native_observe_decode`) in <=8-row chunks,
-    /// avoiding MLX's ~170ms 5-layer graph eval on prefill. Returns true if handled natively.
-    fn observeTapNative(self: *Qwen4VTableAdapter, tap_hidden: Array) bool {
-        const eng = self.df2_native orelse {
-            if (std.c.getenv("DMLX_QWEN4_PREFILL_TRACE") != null) std.log.info("[df2_obs] fallback: df2_native=null", .{});
-            return false;
-        };
+    fn observeRawTapNative(self: *Qwen4VTableAdapter, tap_ptr: [*]const u8, n_rows: usize) bool {
+        const eng = self.df2_native orelse return false;
         const t0 = std.c.mach_absolute_time();
         var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
-        self.ensureDf2RingReady(&rings) catch |err| {
-            if (std.c.getenv("DMLX_QWEN4_PREFILL_TRACE") != null) std.log.info("[df2_obs] fallback: ensureDf2RingReady={}", .{err});
-            return false;
-        };
-        tap_hidden.eval() catch return false;
-        const tap_ptr = c.c.mlx_array_data_uint8(tap_hidden.inner) orelse return false;
-        const n_rows: usize = @intCast(tap_hidden.shape()[1]);
+        self.ensureDf2RingReady(&rings) catch return false;
         if (n_rows == 0) return true;
         var ring = &self.df2_ctx.?;
         var off: usize = 0;
@@ -560,17 +550,13 @@ const Qwen4VTableAdapter = struct {
                 ring.capacity,
                 &rings,
             );
-            if (rc != 0) {
-                if (std.c.getenv("DMLX_QWEN4_PREFILL_TRACE") != null) std.log.info("[df2_obs] fallback: rc={} off={} n_rows={}", .{ rc, off, n_rows });
-                return false;
-            }
+            if (rc != 0) return false;
             for (0..step) |j| {
                 const slot: usize = @intCast(@mod(ring.fed + @as(i64, @intCast(j)), ring.ring_slots));
                 ring.pos[slot] = ring.fed + @as(i64, @intCast(j));
             }
             ring.fed += @intCast(step);
             off += step;
-            // Sync before next chunk reuses `buf_tap_gather`; leave final chunk pipelined!
             if (off < n_rows) df2_nv.dflash2_native_sync(eng);
         }
         if (std.c.getenv("DMLX_QWEN4_PREFILL_TRACE") != null) {
@@ -578,6 +564,14 @@ const Qwen4VTableAdapter = struct {
             std.log.info("[df2_obs_native] n_rows={} ms={d:.2}", .{ n_rows, dt_ms });
         }
         return true;
+    }
+
+    fn observeTapNative(self: *Qwen4VTableAdapter, tap_hidden: Array) bool {
+        if (self.df2_native == null) return false;
+        tap_hidden.eval() catch return false;
+        const tap_ptr = c.c.mlx_array_data_uint8(tap_hidden.inner) orelse return false;
+        const n_rows: usize = @intCast(tap_hidden.shape()[1]);
+        return self.observeRawTapNative(tap_ptr, n_rows);
     }
 
     fn mtpPrefill(ctx_ptr: *anyopaque, ids: []const u32) anyerror!generation.MtpStepOut {
@@ -704,13 +698,20 @@ const Qwen4VTableAdapter = struct {
             const sys_idx = self.findBestSysPrefixSlot(ids);
             const sys_len: usize = if (sys_idx) |idx| self.sys_prefix_snaps[idx].?.snap.tokens.len else 0;
             if (turn_len == 0) was_new_session = true;
+            var df2_restored_native = false;
             if (turn_len >= sys_len and turn_len > 0) {
                 const snap = &self.prefix_snap.?;
                 try self.model.restoreState(snap);
                 self.start_pos = snap.tokens.len;
                 self.last_prefill_cached_tokens = snap.tokens.len;
                 suffix = ids[snap.tokens.len..];
-                if (self.df2_prefix_shadow) |sh| {
+                if (self.df2_prefix_tap) |tap_buf| {
+                    const tap_rows = self.df2_prefix_tap_rows;
+                    self.df2_ctx.?.fed = @max(0, self.df2_prefix_fed - @as(i64, @intCast(tap_rows)));
+                    if (self.observeRawTapNative(tap_buf.ptr, tap_rows)) {
+                        df2_restored_native = true;
+                    }
+                } else if (self.df2_prefix_shadow) |sh| {
                     const sh_len: i64 = sh.shape()[1];
                     const fed_start: i64 = @max(0, self.df2_prefix_fed - sh_len);
                     try self.df2_ctx.?.seedFromProjectedAt(sh, fed_start);
@@ -743,10 +744,11 @@ const Qwen4VTableAdapter = struct {
                 self.model.reset();
                 self.start_pos = 0;
             }
+            if (!df2_restored_native) self.df2_ring_ready = false;
         }
 
         // Check if prompt stays inside 98K active vocab subset ([0..98304) || [248000..248320))
-        self.df2_ring_ready = false;
+        if (live_hit) self.df2_ring_ready = false;
         self.df2_subset_oob_cnt = 0;
         self.df2_use_subset = (self.df2_native != null or self.df2_subset_lm_head != null);
         if (self.df2_use_subset) {
@@ -841,20 +843,40 @@ const Qwen4VTableAdapter = struct {
         // Only split & re-snapshot when prefilling a substantial new suffix (>= 256 tok),
         // or on Turn 1 of a new session (`was_new_session`) so Turn 2 hits the full Turn 1 prefix
         // instead of falling back to `sys_prefix_snap` and re-prefilling the user prompt.
-        if (!live_hit and ids.len >= 128 and (suffix.len >= 256 or (was_new_session and suffix.len >= 32)) and suffix.len > tail_keep) {
+        if (!live_hit and ids.len >= 32 and (suffix.len >= 256 or (was_new_session and suffix.len >= 32)) and suffix.len > tail_keep) {
             const split = suffix.len - tail_keep;
             var pre = try self.model.forwardTokensTapped(suffix[0..split], true, tap_ids);
             pre.logits.deinit();
             defer pre.tap_hidden.deinit();
-            try self.df2_ctx.?.observe(pre.tap_hidden);
+            const pre_native = self.observeTapNative(pre.tap_hidden);
+            if (!pre_native) {
+                try self.df2_ctx.?.observe(pre.tap_hidden);
+                self.df2_ring_ready = false;
+            }
             self.start_pos += split;
             if (self.model.snapshotState(ids[0 .. ids.len - tail_keep])) |new_snap| {
                 if (self.prefix_snap) |*old| old.deinit();
                 self.prefix_snap = new_snap;
                 if (self.df2_prefix_shadow) |old_sh| old_sh.deinit();
                 self.df2_prefix_shadow = null;
+                if (self.df2_prefix_tap) |old_tap| self.allocator.free(old_tap);
+                self.df2_prefix_tap = null;
+                self.df2_prefix_tap_rows = 0;
                 self.df2_prefix_fed = self.df2_ctx.?.fed;
-                if (self.df2_ctx.?.rowsShadow()) |sh| {
+                if (pre_native) {
+                    if (c.c.mlx_array_data_uint8(pre.tap_hidden.inner)) |tap_p| {
+                        const n_rows: usize = @intCast(pre.tap_hidden.shape()[1]);
+                        const keep_rows: usize = @min(n_rows, 256);
+                        const row_bytes: usize = @as(usize, @intCast(pre.tap_hidden.shape()[2])) * 2;
+                        const skip_bytes: usize = (n_rows - keep_rows) * row_bytes;
+                        const copy_bytes: usize = keep_rows * row_bytes;
+                        if (self.allocator.alloc(u8, copy_bytes)) |buf| {
+                            @memcpy(buf, tap_p[skip_bytes .. skip_bytes + copy_bytes]);
+                            self.df2_prefix_tap = buf;
+                            self.df2_prefix_tap_rows = keep_rows;
+                        } else |_| {}
+                    }
+                } else if (self.df2_ctx.?.rowsShadow()) |sh| {
                     if (ops.copy(self.model.ctx, sh)) |sh_copy| {
                         sh_copy.eval() catch {};
                         self.df2_prefix_shadow = sh_copy;
@@ -899,6 +921,7 @@ const Qwen4VTableAdapter = struct {
         const vocab: i32 = out_logits.shape()[2];
         const flat_logits: Array = blk_fl: {
             if (self.df2_native != null and self.df2_ring_ready and out_logits.dtype() == .bfloat16) {
+                try out_logits.eval();
                 if (c.c.mlx_array_data_uint8(out_logits.inner)) |raw_p| {
                     const v_u: usize = @intCast(vocab);
                     const src_u16: [*]const u16 = @ptrCast(@alignCast(raw_p));
@@ -2458,6 +2481,9 @@ const Qwen4VTableAdapter = struct {
                     self.prefix_snap = new_snap;
                     if (self.df2_prefix_shadow) |old_sh| old_sh.deinit();
                     self.df2_prefix_shadow = null;
+                    if (self.df2_prefix_tap) |old_tap| self.allocator.free(old_tap);
+                    self.df2_prefix_tap = null;
+                    self.df2_prefix_tap_rows = 0;
                     self.df2_prefix_fed = 0;
                 } else |_| {}
                 const logits = try self.model.forwardTokens(suffix[split..], true, null);
@@ -2481,6 +2507,7 @@ const Qwen4VTableAdapter = struct {
             if (slot_opt.*) |*slot| slot.deinit();
         }
         if (self.df2_prefix_shadow) |sh| sh.deinit();
+        if (self.df2_prefix_tap) |tap_buf| allocator.free(tap_buf);
         if (self.df2_native) |eng| {
             df2_nv.dflash2_native_destroy(eng);
             self.df2_native = null;
