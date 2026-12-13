@@ -77,6 +77,19 @@ const PlainSequence = struct {
     restored: usize = 0,
 };
 
+const MtpTapSlot = struct {
+    tokens: []u32,
+    tap_bf16: []u16,
+    tap_rows: usize,
+    fed: i64,
+    last_used: u64,
+
+    fn deinit(self: *MtpTapSlot, allocator: std.mem.Allocator) void {
+        allocator.free(self.tokens);
+        allocator.free(self.tap_bf16);
+    }
+};
+
 pub const Inkling2VTableAdapter = struct {
     /// Depth before `mtpEnable`; enable raises it to the requested depth,
     /// capped by the drafter block. Verify rows up to
@@ -109,6 +122,8 @@ pub const Inkling2VTableAdapter = struct {
     /// MTP prefill does not use it: drafter context is not snapshotted. An
     /// MTP request handed to the batch (`adoptSerial`) stores at free.
     prefix: prefix_mod.PrefixStore,
+    mtp_tap_slots: [4]?MtpTapSlot = .{ null, null, null, null },
+    mtp_tap_clock: u64 = 0,
     dflash2: ?*qwen38_dflash2.DFlash2 = null,
     df2_native: ?*df2_nv.DFlash2NativeEngine = null,
     df2_native_keep: std.ArrayList(Array) = .empty,
@@ -644,15 +659,12 @@ pub const Inkling2VTableAdapter = struct {
         return true;
     }
 
-    fn observeTapNative(self: *Inkling2VTableAdapter, tap_hidden: Array) bool {
+    fn observeRawTapNative(self: *Inkling2VTableAdapter, tap_ptr: [*]const u16, n_rows: usize) bool {
         const eng = self.df2_native orelse return false;
-        if (self.dspark != null or tap_hidden.dtype() != .bfloat16) return false;
+        if (self.dspark != null) return false;
         const ring = if (self.req.df2_ctx) |*r| r else return false;
         var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
         if (!ensureDf2RingReady(ring, &self.req.df2_ring_ready, &rings)) return false;
-        tap_hidden.eval() catch return false;
-        const tap_ptr = c.c.mlx_array_data_uint8(tap_hidden.inner) orelse return false;
-        const n_rows: usize = @intCast(tap_hidden.shape()[1]);
         if (n_rows == 0) return true;
         var off: usize = 0;
         while (off < n_rows) {
@@ -685,6 +697,70 @@ pub const Inkling2VTableAdapter = struct {
             if (off < n_rows) df2_nv.dflash2_native_sync(eng);
         }
         return true;
+    }
+
+    fn observeTapNative(self: *Inkling2VTableAdapter, tap_hidden: Array) bool {
+        if (self.df2_native == null or self.dspark != null or tap_hidden.dtype() != .bfloat16) return false;
+        tap_hidden.eval() catch return false;
+        const tap_ptr = c.c.mlx_array_data_uint8(tap_hidden.inner) orelse return false;
+        const n_rows: usize = @intCast(tap_hidden.shape()[1]);
+        return self.observeRawTapNative(@ptrCast(@alignCast(tap_ptr)), n_rows);
+    }
+
+    fn findMtpTapSlot(self: *Inkling2VTableAdapter, prefix_tokens: []const u32) ?*MtpTapSlot {
+        for (&self.mtp_tap_slots) |*slot_opt| {
+            if (slot_opt.*) |*slot| {
+                if (std.mem.eql(u32, slot.tokens, prefix_tokens)) {
+                    self.mtp_tap_clock += 1;
+                    slot.last_used = self.mtp_tap_clock;
+                    return slot;
+                }
+            }
+        }
+        return null;
+    }
+
+    fn storeMtpTapSlot(self: *Inkling2VTableAdapter, prefix_tokens: []const u32, rows: Array, fed: i64) void {
+        if (rows.dtype() != .bfloat16) return;
+        rows.eval() catch return;
+        const raw_ptr = c.c.mlx_array_data_uint8(rows.inner) orelse return;
+        const n_rows: usize = @intCast(rows.shape()[1]);
+        const width: usize = @intCast(rows.shape()[2]);
+        if (n_rows == 0 or width == 0) return;
+        const keep_rows: usize = @min(n_rows, 256);
+        const start_row: usize = n_rows - keep_rows;
+        const src_u16: [*]const u16 = @ptrCast(@alignCast(raw_ptr));
+        const tap_copy = self.allocator.alloc(u16, keep_rows * width) catch return;
+        errdefer self.allocator.free(tap_copy);
+        @memcpy(tap_copy, src_u16[start_row * width .. n_rows * width]);
+        const tok_copy = self.allocator.dupe(u32, prefix_tokens) catch return;
+
+        self.mtp_tap_clock += 1;
+        var target: usize = 0;
+        var oldest: u64 = std.math.maxInt(u64);
+        for (&self.mtp_tap_slots, 0..) |*slot_opt, idx| {
+            if (slot_opt.*) |*slot| {
+                if (std.mem.eql(u32, slot.tokens, prefix_tokens)) {
+                    target = idx;
+                    break;
+                }
+                if (slot.last_used < oldest) {
+                    oldest = slot.last_used;
+                    target = idx;
+                }
+            } else {
+                target = idx;
+                break;
+            }
+        }
+        if (self.mtp_tap_slots[target]) |*old| old.deinit(self.allocator);
+        self.mtp_tap_slots[target] = .{
+            .tokens = tok_copy,
+            .tap_bf16 = tap_copy,
+            .tap_rows = keep_rows,
+            .fed = fed,
+            .last_used = self.mtp_tap_clock,
+        };
     }
 
     /// Feed committed tap rows to the request's drafter context.
@@ -1142,7 +1218,67 @@ pub const Inkling2VTableAdapter = struct {
         self.req.native_state_synced = false;
         self.clearBlock();
         try self.resetDraftContext();
-        var tap = try inkling2.HiddenTap.init(self.allocator, try self.targetTapIds());
+        const tap_ids = try self.targetTapIds();
+
+        // Try longest-prefix restore from PrefixStore + MtpTapSlot (DFlash2 only).
+        if (self.dspark == null and self.df2_native != null and self.prefix.enabled()) {
+            if (self.prefix.find(ids, 0)) |idx| {
+                const entry_tokens = self.prefix.entries.items[idx].tokens;
+                if (self.findMtpTapSlot(entry_tokens)) |tap_slot| {
+                    self.model.active.reset();
+                    const restored = try self.prefix.restore(idx, self.model.active);
+                    var ring = &self.req.df2_ctx.?;
+                    ring.fed = @max(0, tap_slot.fed - @as(i64, @intCast(tap_slot.tap_rows)));
+                    if (self.observeRawTapNative(tap_slot.tap_bf16.ptr, tap_slot.tap_rows)) {
+                        var tap = try inkling2.HiddenTap.init(self.allocator, tap_ids);
+                        var tap_consumed = false;
+                        errdefer if (!tap_consumed) tap.deinit();
+                        var out = try self.model.forwardTokens(ids[restored..], true, .last, .last, &tap);
+                        defer out.deinit();
+                        return self.mtpPrefillTail(ids, &out, &tap, &tap_consumed);
+                    }
+                    // Fallback to cold prefill if native tap restore failed.
+                    self.model.active.reset();
+                    try self.resetDraftContext();
+                }
+            }
+
+            // On a cold prefill, split at system-message <|end_message|> (200010) for
+            // long prompts (>=128 tok), or at ids.len-1 for short prompts (16..255 tok).
+            var split: usize = 0;
+            if (ids.len >= 128) {
+                if (std.mem.indexOfScalarPos(u32, ids, 64, 200010)) |sys_idx| {
+                    if (sys_idx + 1 < ids.len) split = sys_idx + 1;
+                }
+            } else if (ids.len >= self.prefix.limits.min_tokens + 1) {
+                split = ids.len - 1;
+            }
+            if (split > 0) {
+                var pre_tap = try inkling2.HiddenTap.init(self.allocator, tap_ids);
+                var pre_tap_consumed = false;
+                errdefer if (!pre_tap_consumed) pre_tap.deinit();
+                var pre_out = try self.model.forwardTokens(ids[0..split], false, .none, .none, &pre_tap);
+                pre_out.deinit();
+                if (try pre_tap.finish(self.model.ctx)) |rows| {
+                    pre_tap_consumed = true;
+                    defer rows.deinit();
+                    try self.observeDraft(rows);
+                    self.storeMtpTapSlot(ids[0..split], rows, self.req.df2_ctx.?.fed);
+                }
+                self.prefix.insert(ids[0..split], 0, self.model.active) catch |err| {
+                    std.log.warn("Inkling MTP prefix snapshot store failed: {}", .{err});
+                };
+
+                var suf_tap = try inkling2.HiddenTap.init(self.allocator, tap_ids);
+                var suf_tap_consumed = false;
+                errdefer if (!suf_tap_consumed) suf_tap.deinit();
+                var out = try self.model.forwardTokens(ids[split..], true, .last, .last, &suf_tap);
+                defer out.deinit();
+                return self.mtpPrefillTail(ids, &out, &suf_tap, &suf_tap_consumed);
+            }
+        }
+
+        var tap = try inkling2.HiddenTap.init(self.allocator, tap_ids);
         var tap_consumed = false;
         errdefer if (!tap_consumed) tap.deinit();
         var out = try self.model.forwardTokens(ids, false, .last, .last, &tap);
@@ -1897,6 +2033,10 @@ pub const Inkling2VTableAdapter = struct {
     fn deinitFn(ctx_ptr: *anyopaque, allocator: std.mem.Allocator) void {
         const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         self.default_request.deinit();
+        for (&self.mtp_tap_slots) |*slot_opt| {
+            if (slot_opt.*) |*slot| slot.deinit(allocator);
+            slot_opt.* = null;
+        }
         self.prefix.deinit();
         if (self.ink2_native) |eng| {
             ink2_nv.inkling2_native_destroy(eng);
