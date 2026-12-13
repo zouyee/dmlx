@@ -4051,6 +4051,9 @@ fn preAttention(ctx: EagerContext, p: *const PreAttentionParts) anyerror!PreAtte
         errdefer k_conv.deinit();
         v_conv = try projectedConv(ctx, attention.v_sconv, v_proj, v_dyn, p.conv_v, @intCast(nkv), p.tree);
         errdefer v_conv.deinit();
+        // Flush lazy K/V projections and convs onto the GPU stream BEFORE encoding the ANE wait event,
+        // so GPU K/V actually overlaps with ANE q_r_gate_sink instead of running after the wait.
+        try eval_mod.asyncEval(ane.allocator, &[_]Array{ k_conv.output, v_conv.output, k_conv.state, v_conv.state });
         if (ane.next_physical) |next_phys| {
             try ink2AnePrepare(ctx, ane.ane_qrg, @intCast(next_phys), @intCast((ane.logical + 1) & 1));
         }
