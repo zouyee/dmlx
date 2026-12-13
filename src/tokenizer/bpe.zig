@@ -353,31 +353,32 @@ pub const BpeTokenizer = struct {
         // Detect legacy mode (old tokenizer.json without config fields)
         const is_legacy = (self.normalizer == .none and self.pre_tokenizer == null and self.decoder == null);
 
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const arena_alloc = arena.allocator();
+
         // Normalize
         const normalized = if (is_legacy)
             try self.legacyNormalize(text)
         else
-            try self.normalizer.normalize(self.allocator, text);
-        defer self.allocator.free(normalized);
+            try self.normalizer.normalize(arena_alloc, text);
+        defer if (is_legacy) self.allocator.free(normalized);
 
         // Pre-tokenize
         var segments: std.ArrayList([]const u8) = undefined;
         if (self.pre_tokenizer) |pre_tok| {
-            segments = try pre_tok.preTokenize(self.allocator, normalized);
+            segments = try pre_tok.preTokenize(arena_alloc, normalized);
         } else if (is_legacy) {
             segments = try self.legacyPreTokenize(normalized);
         } else {
             segments = std.ArrayList([]const u8).empty;
-            try segments.append(self.allocator, try self.allocator.dupe(u8, normalized));
+            try segments.append(arena_alloc, normalized);
         }
-        defer {
+        defer if (is_legacy and self.pre_tokenizer == null) {
             for (segments.items) |s| self.allocator.free(s);
             segments.deinit(self.allocator);
-        }
+        };
 
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const arena_alloc = arena.allocator();
         var word_cache = std.StringHashMap([]const u32).init(arena_alloc);
         try result.ensureUnusedCapacity(self.allocator, segments.items.len);
 

@@ -2359,11 +2359,14 @@ int qwen38_native_ane_prefill_chunk(
         float *cos_p = (float *)[eng->ane_attn_cos contents];
         float *sin_p = (float *)[eng->ane_attn_sin contents];
         const int32_t half_rd = eng->attn_rotary_dims / 2;
+        double inv_freq[64];
+        for (int32_t i = 0; i < half_rd; ++i) {
+            inv_freq[i] = pow((double)eng->rope_theta, -2.0 * (double)i / (double)eng->attn_rotary_dims);
+        }
         for (int32_t s = 0; s < S; ++s) {
             double pos = (double)(inp->start_pos + s);
             for (int32_t i = 0; i < half_rd; ++i) {
-                double inv = pow((double)eng->rope_theta, -2.0 * (double)i / (double)eng->attn_rotary_dims);
-                double ang = pos * inv;
+                double ang = pos * inv_freq[i];
                 cos_p[s * 64 + i] = (float)cos(ang);
                 sin_p[s * 64 + i] = (float)sin(ang);
             }
