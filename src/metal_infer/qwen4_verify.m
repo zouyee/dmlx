@@ -18,7 +18,7 @@
 #define Q4_MAX_LAYERS 48
 #define Q4_MAX_GDN 36
 #define Q4_MAX_FULL 16
-#define Q4_MAX_L 32
+#define Q4_MAX_L 64
 #define Q4_MAX_PREFILL 64
 #define Q4_PAGE_SIZE 16384ULL
 
@@ -637,7 +637,7 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
         e->b_sample_pos = alloc_buf(dev, Q4_MAX_L * 4, shared, rl);
         e->b_argmax_ids = alloc_buf(dev, Q4_MAX_L * 4, shared, rl);
         e->b_conv_anc = alloc_buf(dev, Q4_MAX_PREFILL * 4 * 4, shared, rl);
-        e->b_dfs_tape = alloc_buf(dev, 128 * 4, shared, rl);
+        e->b_dfs_tape = alloc_buf(dev, 256 * 4, shared, rl);
         e->b_positions = alloc_buf(dev, Q4_MAX_PREFILL * 4, shared, rl);
         e->b_row_parent = alloc_buf(dev, Q4_MAX_L * 4, shared, rl);
         e->b_acc_path = alloc_buf(dev, 2 * Q4_MAX_L * 4, shared, rl);

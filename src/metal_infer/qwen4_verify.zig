@@ -132,7 +132,7 @@ pub const Qwen4VerifyInputs = extern struct {
 };
 
 pub const Qwen4VerifyOutputs = extern struct {
-    argmax_ids: [32]i32,
+    argmax_ids: [64]i32,
     tap_bf16: ?*const anyopaque,
     final_normed_bf16: ?*const anyopaque,
     full_raw_k: [16]?*const anyopaque,

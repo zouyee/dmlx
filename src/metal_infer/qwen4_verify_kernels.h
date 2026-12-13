@@ -821,10 +821,10 @@ kernel void q4_full_tree_sdpa_gate(
         acc[q] = 0.0f;
     }
 
-    uint anc_mask = 0u;
+    ulong anc_mask = 0ul;
     int cur = int(s);
-    for (uint step = 0u; step < 32u && cur >= 0; ++step) {
-        anc_mask |= (1u << uint(cur));
+    for (uint step = 0u; step < 64u && cur >= 0; ++step) {
+        anc_mask |= (1ul << uint(cur));
         cur = row_parent[cur];
     }
 
@@ -889,7 +889,7 @@ kernel void q4_full_tree_sdpa_gate(
         }
     }
     for (; pos < total_kv; ++pos) {
-        if (pos >= old_kv_len && ((anc_mask & (1u << (pos - old_kv_len))) == 0u)) continue;
+        if (pos >= old_kv_len && ((anc_mask & (1ul << (pos - old_kv_len))) == 0ul)) continue;
         const float k0 = float(k_base[(size_t)pos * 256u + d]);
         #pragma unroll
         for (uint q = 0u; q < 8u; ++q) {
@@ -1240,15 +1240,15 @@ kernel void q4_full_qsa_tree_sdpa_split(
     }
 
     if (sp == 7u) {
-        uint anc_mask = 0u;
+        ulong anc_mask = 0ul;
         int cur = int(s);
-        for (uint step = 0u; step < 32u && cur >= 0; ++step) {
-            anc_mask |= (1u << uint(cur));
+        for (uint step = 0u; step < 64u && cur >= 0; ++step) {
+            anc_mask |= (1ul << uint(cur));
             cur = row_parent[cur];
         }
         const uint total_kv = old_kv_len + S;
         for (uint pos = n_complete * 4u; pos < total_kv; ++pos) {
-            if (pos >= old_kv_len && ((anc_mask & (1u << (pos - old_kv_len))) == 0u)) continue;
+            if (pos >= old_kv_len && ((anc_mask & (1ul << (pos - old_kv_len))) == 0ul)) continue;
             const device bfloat4* kp = (const device bfloat4*)(k_base + (size_t)pos * 256u + d0);
             float4 ka = float4(kp[0]);
             float4 kb = float4(kp[1]);
@@ -1436,10 +1436,10 @@ kernel void q4_full_tree_sdpa_gate_paged(
         acc[q] = 0.0f;
     }
 
-    uint anc_mask = 0u;
+    ulong anc_mask = 0ul;
     int cur = int(s);
-    for (uint step = 0u; step < 32u && cur >= 0; ++step) {
-        anc_mask |= (1u << uint(cur));
+    for (uint step = 0u; step < 64u && cur >= 0; ++step) {
+        anc_mask |= (1ul << uint(cur));
         cur = row_parent[cur];
     }
 
@@ -1505,7 +1505,7 @@ kernel void q4_full_tree_sdpa_gate_paged(
 
     const uint tail_total = prefix_tail + S;
     for (uint ti = 0u; ti < tail_total; ++ti) {
-        if (ti >= prefix_tail && ((anc_mask & (1u << (ti - prefix_tail))) == 0u)) continue;
+        if (ti >= prefix_tail && ((anc_mask & (1ul << (ti - prefix_tail))) == 0ul)) continue;
         const size_t t_off = ((size_t)ti * 2u + (size_t)hk) * 256u + d;
         const float k0 = float(tail_k[t_off]);
         #pragma unroll
@@ -1645,16 +1645,16 @@ kernel void q4_full_qsa_tree_sdpa_split_paged(
     }
 
     if (sp == 7u) {
-        uint anc_mask = 0u;
+        ulong anc_mask = 0ul;
         int cur = int(s);
-        for (uint step = 0u; step < 32u && cur >= 0; ++step) {
-            anc_mask |= (1u << uint(cur));
+        for (uint step = 0u; step < 64u && cur >= 0; ++step) {
+            anc_mask |= (1ul << uint(cur));
             cur = row_parent[cur];
         }
         const uint prefix_tail = old_kv_len - n_complete * 4u;
         const uint tail_total = prefix_tail + S;
         for (uint ti = 0u; ti < tail_total; ++ti) {
-            if (ti >= prefix_tail && ((anc_mask & (1u << (ti - prefix_tail))) == 0u)) continue;
+            if (ti >= prefix_tail && ((anc_mask & (1ul << (ti - prefix_tail))) == 0ul)) continue;
             const size_t t_off = ((size_t)ti * 2u + (size_t)hk) * 256u + d0;
             const device bfloat4* kp = (const device bfloat4*)(tail_k + t_off);
             float4 ka = float4(kp[0]);

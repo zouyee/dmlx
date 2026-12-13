@@ -1198,7 +1198,7 @@ fn runQwen4GdnWideTree(
 
 fn buildHeavyLightDfsTape(row_parent: []const i32, out_tape: []i32) usize {
     const n = row_parent.len;
-    var sub_sz: [32]u8 = .{1} ** 32;
+    var sub_sz: [64]u8 = .{1} ** 64;
     var i: usize = n;
     while (i > 0) {
         i -= 1;
@@ -1206,10 +1206,10 @@ fn buildHeavyLightDfsTape(row_parent: []const i32, out_tape: []i32) usize {
         if (p >= 0) sub_sz[@intCast(p)] += sub_sz[i];
     }
     const Rec = struct {
-        fn emit(u: usize, rp: []const i32, sz: *const [32]u8, tape: []i32, len: *usize) void {
+        fn emit(u: usize, rp: []const i32, sz: *const [64]u8, tape: []i32, len: *usize) void {
             tape[len.*] = @intCast(u);
             len.* += 1;
-            var kids: [32]usize = undefined;
+            var kids: [64]usize = undefined;
             var nk: usize = 0;
             for (0..rp.len) |v| {
                 if (rp[v] == @as(i32, @intCast(u))) {
@@ -3196,7 +3196,7 @@ pub const Qwen4VerifyOut = struct {
     ids: []u32,
     allocator: std.mem.Allocator,
     used_native: bool = false,
-    native_argmax: [32]i32 = .{0} ** 32,
+    native_argmax: [64]i32 = .{0} ** 64,
     native_tap_ptr: ?*const anyopaque = null,
     native_final_normed_ptr: ?*const anyopaque = null,
     native_full_raw_k: [16]?*const anyopaque = .{null} ** 16,
@@ -3224,7 +3224,7 @@ pub const Qwen4PairVerifyOut = struct {
     ids_b: []u32,
     allocator: std.mem.Allocator,
     used_native: bool = false,
-    native_argmax: [32]i32 = .{0} ** 32,
+    native_argmax: [64]i32 = .{0} ** 64,
     native_tap_ptr: ?*const anyopaque = null,
     native_final_normed_ptr: ?*const anyopaque = null,
 
@@ -5783,7 +5783,7 @@ pub const Qwen4ServingModel = struct {
     ) !?Qwen4VerifyOut {
         const t_len = ids_copy.len;
         const t_i32: i32 = @intCast(t_len);
-        if (t_len < 2 or t_len > 32 or useQ8Kv() or self.layers.len != 40) return null;
+        if (t_len < 2 or t_len > 64 or useQ8Kv() or self.layers.len != 40) return null;
         if (std.c.getenv("DMLX_NO_QWEN4_NATIVE_VERIFY") != null) return null;
 
         var f_chk: usize = 0;
@@ -5809,7 +5809,7 @@ pub const Qwen4ServingModel = struct {
         const eng = self.ensureNativeVerify(tap_ids) orelse return null;
 
         // CPU-side embed gather (PLE gather runs overlapped with Layer 0 GPU via ple_prep_cb!)
-        var embed_bf16: [32 * 2048]u16 = undefined;
+        var embed_bf16: [64 * 2048]u16 = undefined;
         if (!self.dequantizeEmbedRows(ids_copy, &embed_bf16)) return null;
 
         const PlePrepCtx = struct {
@@ -5821,7 +5821,7 @@ pub const Qwen4ServingModel = struct {
                 const s = pctx.self;
                 const t_l = pctx.ids.len;
                 const ple1 = &s.layers[1].ple.?;
-                var ple_rows_buf: [32 * 16]i64 = undefined;
+                var ple_rows_buf: [64 * 16]i64 = undefined;
                 const nh = ple1.table_store.heads.len;
                 const ple_rows = if (t_l * nh <= ple_rows_buf.len) ple_rows_buf[0 .. t_l * nh] else (s.allocator.alloc(i64, t_l * nh) catch return -1);
                 defer if (t_l * nh > ple_rows_buf.len) s.allocator.free(ple_rows);
@@ -6140,7 +6140,7 @@ pub const Qwen4ServingModel = struct {
         out_tokens: []i32,
     ) bool {
         const nv = self.native_verify orelse return false;
-        if (L < 1 or L > 32 or top_k < 1 or top_k > 64 or positions.len != L or out_tokens.len < L) return false;
+        if (L < 1 or L > 64 or top_k < 1 or top_k > 64 or positions.len != L or out_tokens.len < L) return false;
         return qwen4_nv.qwen4_native_sample_lm_head(
             nv,
             @intCast(L),
@@ -6161,7 +6161,7 @@ pub const Qwen4ServingModel = struct {
         tap_ids: ?[]const usize,
     ) !Qwen4VerifyOut {
         const n = tokens.len;
-        if (parents.len != n or n + 1 > 32) return error.InvalidTreeShape;
+        if (parents.len != n or n + 1 > 64) return error.InvalidTreeShape;
         const t_len: usize = n + 1;
         const t_i32: i32 = @intCast(t_len);
 
@@ -6170,8 +6170,8 @@ pub const Qwen4ServingModel = struct {
         ids_copy[0] = anchor;
         @memcpy(ids_copy[1..], tokens);
 
-        var row_parent_buf: [32]i32 = undefined;
-        var row_depth_buf: [32]i32 = undefined;
+        var row_parent_buf: [64]i32 = undefined;
+        var row_depth_buf: [64]i32 = undefined;
         row_parent_buf[0] = -1;
         row_depth_buf[0] = 0;
         for (0..n) |i| {
@@ -6185,7 +6185,7 @@ pub const Qwen4ServingModel = struct {
         const row_depth = row_depth_buf[0..t_len];
 
         // 1. GDN 4-tap conv ancestor table [T, 4]
-        var conv_anc_buf: [32 * 4]i32 = undefined;
+        var conv_anc_buf: [64 * 4]i32 = undefined;
         for (0..t_len) |r| {
             for (0..4) |j| {
                 var cur: i32 = @intCast(r);
@@ -6197,8 +6197,8 @@ pub const Qwen4ServingModel = struct {
             }
         }
 
-        // 2. Heavy-light DFS tape for GDN wide tree scan (max stack depth <= 5 for T <= 32)
-        var tape_buf: [128]i32 = undefined;
+        // 2. Heavy-light DFS tape for GDN wide tree scan (max stack depth <= 6 for T <= 64)
+        var tape_buf: [256]i32 = undefined;
         const tape_len = buildHeavyLightDfsTape(row_parent, &tape_buf);
 
         // 3. Per-depth RoPE positions
@@ -6213,7 +6213,7 @@ pub const Qwen4ServingModel = struct {
                 break;
             }
         }
-        var pos_buf: [32]i32 = undefined;
+        var pos_buf: [64]i32 = undefined;
         for (0..t_len) |r| pos_buf[r] = pre_offset + self.rope_delta + row_depth[r];
         const pos_sl = pos_buf[0..t_len];
 
@@ -6346,8 +6346,8 @@ pub const Qwen4ServingModel = struct {
         const acc_i: i32 = @intCast(acc_len);
         const t_i: i32 = @intCast(v.ids.len);
 
-        var acc_ids_buf: [32]u32 = undefined;
-        var path_i32_buf: [32]i32 = undefined;
+        var acc_ids_buf: [64]u32 = undefined;
+        var path_i32_buf: [64]i32 = undefined;
         var is_seq = true;
         for (accepted_path, 0..) |row, j| {
             acc_ids_buf[j] = v.ids[row];
@@ -6503,8 +6503,8 @@ pub const Qwen4ServingModel = struct {
         const acc_i: i32 = @intCast(acc_len);
         const t_i: i32 = @intCast(ids.len);
 
-        var acc_ids_buf: [32]u32 = undefined;
-        var path_i32_buf: [32]i32 = undefined;
+        var acc_ids_buf: [64]u32 = undefined;
+        var path_i32_buf: [64]i32 = undefined;
         var is_seq = true;
         for (accepted_path, 0..) |row, j| {
             acc_ids_buf[j] = ids[row];

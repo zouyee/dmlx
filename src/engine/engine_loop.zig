@@ -3385,7 +3385,7 @@ pub const EngineLoop = struct {
                             if (std.mem.eql(u32, context.items[start_i .. end_i + 1], suffix)) {
                                 const avail = clen - (end_i + 1);
                                 if (avail >= 3) {
-                                    const copy_max: usize = @max(df2_tree_max_nodes, 31);
+                                    const copy_max: usize = @max(df2_tree_max_nodes, 63);
                                     const take = @min(avail, copy_max);
                                     const anchor_pos_i64: i64 = @intCast(clen - 1);
                                     for (0..take) |j| {
