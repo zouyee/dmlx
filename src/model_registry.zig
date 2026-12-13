@@ -242,6 +242,7 @@ const Qwen4VTableAdapter = struct {
     df2_prefix_shadow: ?Array = null,
     df2_prefix_tap: ?[]u8 = null,
     df2_prefix_tap_rows: usize = 0,
+    prefix_logits: ?[]f32 = null,
     df2_prefix_fed: i64 = 0,
     df2_embed_bf16: ?Array = null, // lazily dequantized [vocab, 2048] bf16
     df2_subset_lm_head: ?qwen4_hc.QuantLinear = null, // [0..98304) || [248000..248320) (2.52x smaller!)
@@ -691,7 +692,8 @@ const Qwen4VTableAdapter = struct {
             self.df2_ctx.?.reset();
             self.live_tokens.clearRetainingCapacity();
             const turn_len: usize = if (self.prefix_snap) |*snap|
-                (if (snap.tokens.len > 0 and ids.len > snap.tokens.len and
+                (if (snap.tokens.len > 0 and
+                    (ids.len > snap.tokens.len or (ids.len == snap.tokens.len and self.prefix_logits != null)) and
                     std.mem.eql(u32, ids[0..snap.tokens.len], snap.tokens)) snap.tokens.len else 0)
             else
                 0;
@@ -721,6 +723,35 @@ const Qwen4VTableAdapter = struct {
                     ids.len,
                     suffix.len,
                 });
+                if (suffix.len == 0) {
+                    if (self.prefix_logits) |cached_l| {
+                        self.live_tokens.clearRetainingCapacity();
+                        self.live_tokens.appendSlice(self.allocator, ids) catch {};
+                        self.df2_subset_oob_cnt = 0;
+                        self.df2_use_subset = (self.df2_native != null or self.df2_subset_lm_head != null);
+                        if (self.df2_use_subset) {
+                            for (ids) |id| {
+                                if (id >= 98304 and id < 248000) {
+                                    self.df2_subset_oob_cnt += 1;
+                                    if (self.df2_subset_oob_cnt >= 3) {
+                                        self.df2_use_subset = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (!df2_restored_native) self.df2_ring_ready = false;
+                        const f_shape = [_]i32{@intCast(cached_l.len)};
+                        const fl = Array.fromHandle(c.c.mlx_array_new_data(
+                            cached_l.ptr,
+                            &f_shape,
+                            1,
+                            c.c.MLX_FLOAT32,
+                        ));
+                        const dummy_h = try Array.zeros(self.allocator, &[_]i32{ 1, 1 }, .bfloat16);
+                        return .{ .logits = fl, .hidden = dummy_h };
+                    }
+                }
             } else if (sys_idx) |idx| {
                 self.sys_prefix_lru_tick += 1;
                 const slot = &self.sys_prefix_snaps[idx].?;
@@ -845,10 +876,54 @@ const Qwen4VTableAdapter = struct {
                 }
             }
         }
-        // Only split & re-snapshot when prefilling a substantial new suffix (>= 256 tok),
-        // or on Turn 1 of a new session (`was_new_session`) so Turn 2 hits the full Turn 1 prefix
-        // instead of falling back to `sys_prefix_snap` and re-prefilling the user prompt.
-        if (!live_hit and ids.len >= 32 and (suffix.len >= 256 or (was_new_session and suffix.len >= 32)) and suffix.len > tail_keep) {
+        // Short prompts (<256 tok) snapshot the full prompt + exact f32 logits in a single forward pass
+        // (zero split overhead on cold prefill, instant exact-match restore on repeats, and full-prefix
+        // continuation on multi-turn follow-ups). Longer prompts (>=256 tok) preserve tail_keep=4/5.
+        var save_full_logits = false;
+        if (!live_hit and ids.len >= 32 and ids.len < 256 and was_new_session and suffix.len == ids.len) {
+            var out = try self.model.forwardTokensTapped(suffix, true, tap_ids);
+            defer out.tap_hidden.deinit();
+            errdefer out.logits.deinit();
+            const pre_native = self.observeTapNative(out.tap_hidden);
+            if (!pre_native) {
+                try self.df2_ctx.?.observe(out.tap_hidden);
+                self.df2_ring_ready = false;
+            }
+            self.start_pos += suffix.len;
+            if (self.model.snapshotState(ids)) |new_snap| {
+                if (self.prefix_snap) |*old| old.deinit();
+                self.prefix_snap = new_snap;
+                if (self.df2_prefix_shadow) |old_sh| old_sh.deinit();
+                self.df2_prefix_shadow = null;
+                if (self.df2_prefix_tap) |old_tap| self.allocator.free(old_tap);
+                self.df2_prefix_tap = null;
+                self.df2_prefix_tap_rows = 0;
+                if (self.prefix_logits) |old_l| self.allocator.free(old_l);
+                self.prefix_logits = null;
+                self.df2_prefix_fed = self.df2_ctx.?.fed;
+                if (pre_native) {
+                    if (c.c.mlx_array_data_uint8(out.tap_hidden.inner)) |tap_p| {
+                        const n_rows: usize = @intCast(out.tap_hidden.shape()[1]);
+                        const keep_rows: usize = @min(n_rows, 256);
+                        const row_bytes: usize = @as(usize, @intCast(out.tap_hidden.shape()[2])) * 2;
+                        const skip_bytes: usize = (n_rows - keep_rows) * row_bytes;
+                        const copy_bytes: usize = keep_rows * row_bytes;
+                        if (self.allocator.alloc(u8, copy_bytes)) |buf| {
+                            @memcpy(buf, tap_p[skip_bytes .. skip_bytes + copy_bytes]);
+                            self.df2_prefix_tap = buf;
+                            self.df2_prefix_tap_rows = keep_rows;
+                        } else |_| {}
+                    }
+                    save_full_logits = true;
+                } else if (self.df2_ctx.?.rowsShadow()) |sh| {
+                    if (ops.copy(self.model.ctx, sh)) |sh_copy| {
+                        sh_copy.eval() catch {};
+                        self.df2_prefix_shadow = sh_copy;
+                    } else |_| {}
+                }
+            } else |_| {}
+            out_logits = out.logits;
+        } else if (!live_hit and ids.len >= 256 and (suffix.len >= 256 or (was_new_session and suffix.len >= 32)) and suffix.len > tail_keep) {
             const split = suffix.len - tail_keep;
             var pre = try self.model.forwardTokensTapped(suffix[0..split], true, tap_ids);
             pre.logits.deinit();
@@ -867,6 +942,8 @@ const Qwen4VTableAdapter = struct {
                 if (self.df2_prefix_tap) |old_tap| self.allocator.free(old_tap);
                 self.df2_prefix_tap = null;
                 self.df2_prefix_tap_rows = 0;
+                if (self.prefix_logits) |old_l| self.allocator.free(old_l);
+                self.prefix_logits = null;
                 self.df2_prefix_fed = self.df2_ctx.?.fed;
                 if (pre_native) {
                     if (c.c.mlx_array_data_uint8(pre.tap_hidden.inner)) |tap_p| {
@@ -931,18 +1008,25 @@ const Qwen4VTableAdapter = struct {
                     const v_u: usize = @intCast(vocab);
                     const src_u16: [*]const u16 = @ptrCast(@alignCast(raw_p));
                     const f32_buf = try self.allocator.alloc(f32, v_u);
-                    defer self.allocator.free(f32_buf);
+                    var keep_buf = false;
+                    defer if (!keep_buf) self.allocator.free(f32_buf);
                     for (0..v_u) |i| {
                         f32_buf[i] = @bitCast(@as(u32, src_u16[i]) << 16);
                     }
                     out_logits.deinit();
                     const f_shape = [_]i32{vocab};
-                    break :blk_fl Array.fromHandle(c.c.mlx_array_new_data(
+                    const arr = Array.fromHandle(c.c.mlx_array_new_data(
                         f32_buf.ptr,
                         &f_shape,
                         1,
                         c.c.MLX_FLOAT32,
                     ));
+                    if (save_full_logits) {
+                        if (self.prefix_logits) |old_l| self.allocator.free(old_l);
+                        self.prefix_logits = f32_buf;
+                        keep_buf = true;
+                    }
+                    break :blk_fl arr;
                 }
             }
             var flat_bf16 = try ops.reshape(self.model.ctx, out_logits, &[_]i32{vocab});
@@ -2489,6 +2573,8 @@ const Qwen4VTableAdapter = struct {
                     if (self.df2_prefix_tap) |old_tap| self.allocator.free(old_tap);
                     self.df2_prefix_tap = null;
                     self.df2_prefix_tap_rows = 0;
+                    if (self.prefix_logits) |old_l| self.allocator.free(old_l);
+                    self.prefix_logits = null;
                     self.df2_prefix_fed = 0;
                 } else |_| {}
                 const logits = try self.model.forwardTokens(suffix[split..], true, null);
@@ -2513,6 +2599,7 @@ const Qwen4VTableAdapter = struct {
         }
         if (self.df2_prefix_shadow) |sh| sh.deinit();
         if (self.df2_prefix_tap) |tap_buf| allocator.free(tap_buf);
+        if (self.prefix_logits) |cached_l| allocator.free(cached_l);
         if (self.df2_native) |eng| {
             df2_nv.dflash2_native_destroy(eng);
             self.df2_native = null;
