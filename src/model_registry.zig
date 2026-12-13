@@ -765,9 +765,14 @@ const Qwen4VTableAdapter = struct {
 
         const tap_ids = m.cfg.target_layer_ids[0..m.cfg.target_layer_count];
         var out_logits: Array = undefined;
-        // Preserve 4 tokens for `<|im_start|>assistant\n<think>` or 5 tokens for
-        // `<|im_start|>assistant\n<think></think>` (248069 = `</think>`).
-        const tail_keep: usize = if (ids.len >= 5 and ids[ids.len - 1] == 248069) 5 else 4;
+        // Preserve 4/5 tokens on long agent prompts (>=256) for `<|im_start|>assistant\n<think>[</think>]`
+        // role-boundary flexibility; short prompts use tail_keep=1 so split & prefix-hit run a single S=1 step.
+        const tail_keep: usize = if (ids.len < 256)
+            1
+        else if (ids.len >= 5 and ids[ids.len - 1] == 248069)
+            5
+        else
+            4;
         // On a cold prefill, pin the static agent prefix (system + developer
         // messages, up to the `<|im_end|>` right before the user turn) so
         // fresh sessions (e.g. new codex/pi tasks) skip re-prefilling it.
