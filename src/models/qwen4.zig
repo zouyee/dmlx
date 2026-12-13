@@ -3469,6 +3469,61 @@ pub const Qwen4ServingModel = struct {
 
     pub fn reset(self: *Qwen4ServingModel) void {
         if (self.native_verify) |eng| qwen4_nv.qwen4_native_sync(eng);
+        // Fast path: when all contiguous state slabs are already allocated & evaluated
+        // (and KV cap <= 2048 so we don't pin giant slabs), zero recurrent states in-place
+        // on CPU (~0.5ms) and keep KV slabs alive (offset=0), avoiding 71 MLX alloc+zeros/req!
+        if (self.native_states_evaled and pagedKvConfig() == null) {
+            var can_reuse = true;
+            for (self.layers, 0..) |*layer, li| {
+                const st = &self.states[li];
+                switch (layer.mixer) {
+                    .linear => {
+                        if (st.gdn.conv_state == null or st.gdn.ssm_state == null) {
+                            can_reuse = false;
+                            break;
+                        }
+                    },
+                    .full => {
+                        if (st.full.k_cache == null or st.full.v_cache == null or st.full.kv_cap > 2048 or st.full.paged != null) {
+                            can_reuse = false;
+                            break;
+                        }
+                    },
+                }
+            }
+            if (can_reuse and self.states.len > 1 and self.states[1].ple != null and self.states[1].ple.?.conv_state != null) {
+                for (self.layers, 0..) |*layer, li| {
+                    const st = &self.states[li];
+                    switch (layer.mixer) {
+                        .linear => {
+                            if (c.c.mlx_array_data_uint8(st.gdn.conv_state.?.inner)) |p| {
+                                const nb = c.c.mlx_array_nbytes(st.gdn.conv_state.?.inner);
+                                @memset(@constCast(p)[0..nb], 0);
+                            }
+                            if (c.c.mlx_array_data_uint8(st.gdn.ssm_state.?.inner)) |p| {
+                                const nb = c.c.mlx_array_nbytes(st.gdn.ssm_state.?.inner);
+                                @memset(@constCast(p)[0..nb], 0);
+                            }
+                        },
+                        .full => {
+                            st.full.offset = 0;
+                            st.full.qsa.deinit();
+                        },
+                    }
+                    if (st.ple) |*p| {
+                        p.history.reset();
+                        if (p.conv_state) |cs| {
+                            if (c.c.mlx_array_data_uint8(cs.inner)) |ptr| {
+                                const nb = c.c.mlx_array_nbytes(cs.inner);
+                                @memset(@constCast(ptr)[0..nb], 0);
+                            }
+                        }
+                    }
+                }
+                self.rope_delta = 0;
+                return;
+            }
+        }
         for (self.states) |*st| st.reset();
         self.rope_delta = 0;
         self.native_states_evaled = false;
@@ -4380,9 +4435,102 @@ pub const Qwen4ServingModel = struct {
         return dst;
     }
 
+    /// Allocates a physically independent MLX buffer via `mlx_array_new_data`,
+    /// bypassing MLX's zero-copy COW alias in `ops.copy` so in-place native Metal
+    /// writes never corrupt PrefixCache snapshots.
+    fn cloneArrayPhysical(a: Array) !Array {
+        const ptr = c.c.mlx_array_data_uint8(a.inner) orelse return error.NullData;
+        const ndim = c.c.mlx_array_ndim(a.inner);
+        const shape_ptr = c.c.mlx_array_shape(a.inner);
+        const dtype = c.c.mlx_array_dtype(a.inner);
+        return Array.fromHandle(c.c.mlx_array_new_data(ptr, shape_ptr, @intCast(ndim), dtype));
+    }
+
+    fn deepCopyPhysicalStates(self: *Qwen4ServingModel, layers: []LayerState) !void {
+        // First ensure all source arrays are contiguous & evaluated in ONE batch.
+        const vec = c.c.mlx_vector_array_new();
+        defer _ = c.c.mlx_vector_array_free(vec);
+        var count: usize = 0;
+        for (layers) |*st| {
+            if (st.gdn.conv_state) |*a| {
+                const cp = try shape_mod.contiguous(self.ctx, a.*);
+                a.deinit();
+                a.* = cp;
+                try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
+                count += 1;
+            }
+            if (st.gdn.ssm_state) |*a| {
+                const cp = try shape_mod.contiguous(self.ctx, a.*);
+                a.deinit();
+                a.* = cp;
+                try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
+                count += 1;
+            }
+            if (st.full.k_cache) |*a| {
+                const cp = try shape_mod.contiguous(self.ctx, a.*);
+                a.deinit();
+                a.* = cp;
+                try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
+                count += 1;
+            }
+            if (st.full.v_cache) |*a| {
+                const cp = try shape_mod.contiguous(self.ctx, a.*);
+                a.deinit();
+                a.* = cp;
+                try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
+                count += 1;
+            }
+            if (st.ple) |*p| {
+                if (p.conv_state) |*a| {
+                    const cp = try shape_mod.contiguous(self.ctx, a.*);
+                    a.deinit();
+                    a.* = cp;
+                    try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
+                    count += 1;
+                }
+            }
+        }
+        if (count > 0) try c.check(c.c.mlx_eval(vec));
+
+        // Now physically copy each evaluated buffer into a fresh MLX allocation.
+        for (layers) |*st| {
+            if (st.gdn.conv_state) |*a| {
+                const cp = try cloneArrayPhysical(a.*);
+                a.deinit();
+                a.* = cp;
+            }
+            if (st.gdn.ssm_state) |*a| {
+                const cp = try cloneArrayPhysical(a.*);
+                a.deinit();
+                a.* = cp;
+            }
+            if (st.full.k_cache) |*a| {
+                const cp = try cloneArrayPhysical(a.*);
+                a.deinit();
+                a.* = cp;
+            }
+            if (st.full.v_cache) |*a| {
+                const cp = try cloneArrayPhysical(a.*);
+                a.deinit();
+                a.* = cp;
+            }
+            if (st.ple) |*p| {
+                if (p.conv_state) |*a| {
+                    const cp = try cloneArrayPhysical(a.*);
+                    a.deinit();
+                    a.* = cp;
+                }
+            }
+        }
+    }
+
     pub fn snapshotState(self: *Qwen4ServingModel, tokens: []const u32) !Qwen4StateSnapshot {
+        self.syncNativeVerify();
         try self.evalStates();
-        return self.snapshotStateNoEval(tokens);
+        var snap = try self.snapshotStateNoEval(tokens);
+        errdefer snap.deinit();
+        try self.deepCopyPhysicalStates(snap.layers);
+        return snap;
     }
 
     fn snapshotStateNoEval(self: *Qwen4ServingModel, tokens: []const u32) !Qwen4StateSnapshot {
@@ -4467,6 +4615,8 @@ pub const Qwen4ServingModel = struct {
             }
         }
         rope_delta_out.* = snap.rope_delta;
+        try self.deepCopyPhysicalStates(states);
+        self.native_states_evaled = false;
     }
 
     pub const DiskLoadedSnapshot = struct {
@@ -4800,6 +4950,343 @@ pub const Qwen4ServingModel = struct {
         };
     }
 
+    /// Full-graph Single-CB Native Metal prefill (`B <= 64`, `total_kv <= 2048`).
+    /// Runs all 40 layers (HC + PLE + GDN + FullAttn + MoE + final_mixer + last-row lm_head)
+    /// in native Metal, updating all states in-place so the following decode/verify starts
+    /// with zero MLX graph sync. Returns `null` if preconditions are not met.
+    fn forwardNativePrefill(
+        self: *Qwen4ServingModel,
+        ids: []const u32,
+        tap_ids: []const usize,
+    ) !?struct { logits: Array, tap_hidden: Array } {
+        if (ids.len == 0) return null;
+        if (std.c.getenv("DMLX_NO_QWEN4_NATIVE_PREFILL") != null) return null;
+        if (std.c.getenv("DMLX_NO_QWEN4_NATIVE_VERIFY") != null) return null;
+        if (pagedKvConfig() != null) return null;
+        if (self.layers.len < 2 or self.layers[1].ple == null or self.states[1].ple == null) return null;
+        if (tap_ids.len > 5) return null;
+
+        var cur_offset: i32 = 0;
+        for (self.layers, 0..) |*layer, li| {
+            if (layer.mixer == .full) {
+                const fa = &layer.mixer.full;
+                cur_offset = self.states[li].full.offset;
+                if (cur_offset + @as(i32, @intCast(ids.len)) > fa.idx_budget) return null;
+            }
+        }
+
+        const eng = self.ensureNativeVerify(tap_ids) orelse return null;
+        self.syncNativeVerify();
+
+        const ple_st = &self.states[1].ple.?;
+        const eval_vec = c.c.mlx_vector_array_new();
+        defer _ = c.c.mlx_vector_array_free(eval_vec);
+        var eval_count: usize = 0;
+
+        if (ple_st.conv_state == null) {
+            ple_st.conv_state = try Array.zeros(self.allocator, &[_]i32{ 1, 9, @intCast(self.cfg.hyperWidth()) }, .bfloat16);
+            self.native_states_evaled = false;
+        }
+        const total_need = cur_offset + @as(i32, @intCast(ids.len));
+        for (self.layers, 0..) |*layer, li| {
+            const st = &self.states[li];
+            switch (layer.mixer) {
+                .linear => |*lin| {
+                    if (st.gdn.conv_state == null) {
+                        st.gdn.conv_state = try Array.zeros(self.allocator, &[_]i32{ 1, 3, lin.qkv_dim }, .bfloat16);
+                        self.native_states_evaled = false;
+                    }
+                    if (st.gdn.ssm_state == null) {
+                        st.gdn.ssm_state = try Array.zeros(self.allocator, &[_]i32{ 1, lin.hv, lin.dv, lin.dk }, .float32);
+                        self.native_states_evaled = false;
+                    }
+                    if (!self.native_states_evaled) {
+                        if (st.gdn.conv_state) |*gcs| {
+                            const cp = try shape_mod.contiguous(self.ctx, gcs.*);
+                            gcs.deinit();
+                            gcs.* = cp;
+                            try c.check(c.c.mlx_vector_array_append_value(eval_vec, gcs.inner));
+                            eval_count += 1;
+                        }
+                        if (st.gdn.ssm_state) |*gss| {
+                            const cp = try shape_mod.contiguous(self.ctx, gss.*);
+                            gss.deinit();
+                            gss.* = cp;
+                            try c.check(c.c.mlx_vector_array_append_value(eval_vec, gss.inner));
+                            eval_count += 1;
+                        }
+                    }
+                },
+                .full => |*fa| {
+                    if (st.full.k_cache == null or total_need > st.full.kv_cap) {
+                        var new_cap: i32 = if (st.full.kv_cap == 0) 1024 else st.full.kv_cap * 2;
+                        while (new_cap < total_need) new_cap *= 2;
+                        var nk = try Array.zeros(self.allocator, &[_]i32{ 1, fa.n_kv_heads, new_cap, fa.head_dim }, .bfloat16);
+                        errdefer nk.deinit();
+                        var nv = try Array.zeros(self.allocator, &[_]i32{ 1, fa.n_kv_heads, new_cap, fa.head_dim }, .bfloat16);
+                        errdefer nv.deinit();
+                        if (st.full.k_cache) |*old_k| {
+                            if (st.full.offset > 0) {
+                                var ok_v = try ops.slice(self.ctx, old_k.*, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                defer ok_v.deinit();
+                                const uk = try shape_mod.sliceUpdate(self.ctx, nk, ok_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                nk.deinit();
+                                nk = uk;
+                                var ov_v = try ops.slice(self.ctx, st.full.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                defer ov_v.deinit();
+                                const uv = try shape_mod.sliceUpdate(self.ctx, nv, ov_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                nv.deinit();
+                                nv = uv;
+                            }
+                            old_k.deinit();
+                            st.full.v_cache.?.deinit();
+                        }
+                        st.full.k_cache = nk;
+                        st.full.v_cache = nv;
+                        st.full.kv_cap = new_cap;
+                        try c.check(c.c.mlx_vector_array_append_value(eval_vec, st.full.k_cache.?.inner));
+                        try c.check(c.c.mlx_vector_array_append_value(eval_vec, st.full.v_cache.?.inner));
+                        eval_count += 2;
+                    } else if (!self.native_states_evaled) {
+                        try c.check(c.c.mlx_vector_array_append_value(eval_vec, st.full.k_cache.?.inner));
+                        try c.check(c.c.mlx_vector_array_append_value(eval_vec, st.full.v_cache.?.inner));
+                        eval_count += 2;
+                    }
+                },
+            }
+        }
+        if (!self.native_states_evaled) {
+            if (ple_st.conv_state) |*pcs| {
+                const cp = try shape_mod.contiguous(self.ctx, pcs.*);
+                pcs.deinit();
+                pcs.* = cp;
+                try c.check(c.c.mlx_vector_array_append_value(eval_vec, pcs.inner));
+                eval_count += 1;
+            }
+        }
+        if (eval_count > 0) {
+            try c.check(c.c.mlx_eval(eval_vec));
+        }
+        self.native_states_evaled = true;
+
+        var gdn_views: [36]qwen4_nv.Qwen4GdnStateView = undefined;
+        var full_views: [16]qwen4_nv.Qwen4FullStateView = undefined;
+        var gi: usize = 0;
+        var fi: usize = 0;
+        for (self.layers, 0..) |*layer, li| {
+            const st = &self.states[li];
+            switch (layer.mixer) {
+                .linear => {
+                    gdn_views[gi] = .{
+                        .conv_state_ptr = @constCast(c.c.mlx_array_data_uint8(st.gdn.conv_state.?.inner) orelse return null),
+                        .conv_nbytes = c.c.mlx_array_nbytes(st.gdn.conv_state.?.inner),
+                        .ssm_state_ptr = @constCast(c.c.mlx_array_data_uint8(st.gdn.ssm_state.?.inner) orelse return null),
+                        .ssm_nbytes = c.c.mlx_array_nbytes(st.gdn.ssm_state.?.inner),
+                    };
+                    gi += 1;
+                },
+                .full => {
+                    if (st.full.offset == 0) {
+                        self.native_qsa_n_blocks[fi] = 0;
+                        self.native_qsa_pending_len[fi] = 0;
+                    }
+                    full_views[fi] = .{
+                        .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.k_cache.?.inner) orelse return null),
+                        .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.v_cache.?.inner) orelse return null),
+                        .slab_nbytes = c.c.mlx_array_nbytes(st.full.k_cache.?.inner),
+                        .old_kv_len = st.full.offset,
+                        .kv_cap = st.full.kv_cap,
+                    };
+                    fi += 1;
+                },
+            }
+        }
+
+        const ple_conv_ptr = @constCast(c.c.mlx_array_data_uint8(ple_st.conv_state.?.inner) orelse return null);
+        const ple_conv_nbytes = c.c.mlx_array_nbytes(ple_st.conv_state.?.inner);
+
+        const max_chunk: usize = 64;
+        const keep_taps: usize = @min(ids.len, 256);
+        const tap_start: usize = ids.len - keep_taps;
+        const tap_cols: usize = tap_ids.len * 2048;
+        const tap_buf = try self.allocator.alloc(u16, keep_taps * tap_cols);
+        defer self.allocator.free(tap_buf);
+
+        var embed_bf16: [max_chunk * 2048]u16 = undefined;
+        var pos: usize = 0;
+        var total_gpu_ms: f64 = 0.0;
+        var n_chunks: usize = 0;
+        var last_logits_ptr: ?*const anyopaque = null;
+
+        const PlePrefillCtx = struct {
+            self: *Qwen4ServingModel,
+            chunk_ids: []const u32,
+            fn run(raw_ctx: ?*anyopaque, ple_emb_out: ?*anyopaque, ple_anc_out: ?[*]i32) callconv(.c) c_int {
+                const pctx: *@This() = @ptrCast(@alignCast(raw_ctx orelse return -1));
+                const s = pctx.self;
+                const t_l = pctx.chunk_ids.len;
+                const ple1 = &s.layers[1].ple.?;
+                const nh = ple1.table_store.heads.len;
+                var ple_rows_buf: [64 * 16]i64 = undefined;
+                const ple_rows = if (t_l * nh <= ple_rows_buf.len) ple_rows_buf[0 .. t_l * nh] else (s.allocator.alloc(i64, t_l * nh) catch return -1);
+                defer if (t_l * nh > ple_rows_buf.len) s.allocator.free(ple_rows);
+                var tmp_hist = s.states[1].ple.?.history;
+                tmp_hist.hashTokens(
+                    pctx.chunk_ids,
+                    &ple1.table_store.mults,
+                    ple1.table_store.primes,
+                    ple1.table_store.heads_per_ngram,
+                    ple_rows,
+                );
+                const emb_dst: [*]u16 = @ptrCast(@alignCast(ple_emb_out orelse return -1));
+                if (!ple1.table_store.preadAndDequantizeHostBf16(ple_rows, t_l, emb_dst[0 .. t_l * 2048])) return -1;
+                const anc_dst = ple_anc_out orelse return -1;
+                for (0..t_l) |r| {
+                    for (0..4) |j| {
+                        const dist: i32 = @intCast((3 - j) * 3);
+                        anc_dst[r * 4 + j] = @max(@as(i32, 0), 9 + @as(i32, @intCast(r)) - dist);
+                    }
+                }
+                return 0;
+            }
+        };
+
+        while (pos < ids.len) {
+            const step: usize = @min(ids.len - pos, max_chunk);
+            const chunk_ids = ids[pos .. pos + step];
+            if (!self.dequantizeEmbedRows(chunk_ids, embed_bf16[0 .. step * 2048])) return null;
+
+            const is_last_chunk = (pos + step == ids.len);
+            const need_taps = (tap_ids.len > 0) and (pos + step > tap_start);
+
+            var ple_ctx: PlePrefillCtx = .{ .self = self, .chunk_ids = chunk_ids };
+            const pinp: qwen4_nv.Qwen4PrefillInputs = .{
+                .embed_bf16 = &embed_bf16,
+                .ple_emb_bf16 = null,
+                .ple_anc = null,
+                .ple_prep_cb = &PlePrefillCtx.run,
+                .ple_prep_ctx = &ple_ctx,
+                .ple_conv_state_ptr = ple_conv_ptr,
+                .ple_conv_nbytes = ple_conv_nbytes,
+                .S = @intCast(step),
+                .start_pos = cur_offset + self.rope_delta,
+                .compute_logits = @intFromBool(is_last_chunk),
+                .capture_taps = @intFromBool(need_taps),
+                .gdn_states = &gdn_views,
+                .full_states = &full_views,
+            };
+            var pout: qwen4_nv.Qwen4PrefillOutputs = std.mem.zeroes(qwen4_nv.Qwen4PrefillOutputs);
+            if (qwen4_nv.qwen4_native_prefill_chunk(eng, &pinp, &pout) != 0) return null;
+
+            total_gpu_ms += pout.gpu_ms;
+            n_chunks += 1;
+
+            ple_st.history.advance(chunk_ids);
+            var f_idx: usize = 0;
+            for (self.layers, 0..) |*layer, li| {
+                if (layer.mixer == .full) {
+                    const fa = &layer.mixer.full;
+                    self.states[li].full.offset += @intCast(step);
+                    full_views[f_idx].old_kv_len = self.states[li].full.offset;
+                    if (pout.full_raw_k[f_idx]) |rk_ptr| {
+                        if (qwen4_nv.qwen4_native_qsa_block_k_ptr(eng, @intCast(f_idx))) |bk_raw| {
+                            const src_u16: [*]const u16 = @ptrCast(@alignCast(rk_ptr));
+                            const dst_u16: [*]u16 = @ptrCast(@alignCast(bk_raw));
+                            for (0..step) |row| {
+                                const pl = self.native_qsa_pending_len[f_idx];
+                                @memcpy(&self.native_qsa_pending[f_idx][pl], src_u16[row * 128 .. (row + 1) * 128]);
+                                self.native_qsa_pending_len[f_idx] = pl + 1;
+                                if (self.native_qsa_pending_len[f_idx] == 4) {
+                                    self.native_qsa_pending_len[f_idx] = 0;
+                                    const nb = self.native_qsa_n_blocks[f_idx];
+                                    if (nb < 16384) {
+                                        var mean_v: [128]f32 = undefined;
+                                        var ssq: f32 = 0.0;
+                                        for (0..128) |d| {
+                                            var s_acc: f32 = 0.0;
+                                            inline for (0..4) |k_i| {
+                                                const bits: u32 = @as(u32, self.native_qsa_pending[f_idx][k_i][d]) << 16;
+                                                s_acc += @as(f32, @bitCast(bits));
+                                            }
+                                            const m_bits: u32 = (@as(u32, @bitCast(s_acc * 0.25)) + 0x7FFF) & 0xFFFF0000;
+                                            const mf: f32 = @bitCast(m_bits);
+                                            mean_v[d] = mf;
+                                            ssq += mf * mf;
+                                        }
+                                        const inv_rms = 1.0 / @sqrt(ssq / 128.0 + fa.rms_norm_eps);
+                                        var normed_v: [128]f32 = undefined;
+                                        for (0..128) |d| {
+                                            const nf = mean_v[d] * inv_rms * self.native_qsa_knorm[f_idx][d];
+                                            const n_bits: u32 = (@as(u32, @bitCast(nf)) + 0x7FFF) & 0xFFFF0000;
+                                            normed_v[d] = @bitCast(n_bits);
+                                        }
+                                        const pos_f: f32 = @floatFromInt(nb * 4 + self.rope_delta);
+                                        for (0..32) |pair| {
+                                            const exp_arg = -2.0 * @as(f32, @floatFromInt(pair)) / 64.0;
+                                            const freq = std.math.pow(f32, fa.rope_theta, exp_arg);
+                                            const ang = pos_f * freq;
+                                            const cs = @cos(ang);
+                                            const sn = @sin(ang);
+                                            const x0 = normed_v[pair];
+                                            const x1 = normed_v[pair + 32];
+                                            normed_v[pair] = x0 * cs - x1 * sn;
+                                            normed_v[pair + 32] = x1 * cs + x0 * sn;
+                                        }
+                                        const out_row = dst_u16[@as(usize, @intCast(nb)) * 128 .. (@as(usize, @intCast(nb)) + 1) * 128];
+                                        for (0..128) |d| {
+                                            const ob: u32 = @bitCast(normed_v[d]);
+                                            out_row[d] = @truncate((ob + 0x7FFF + ((ob >> 16) & 1)) >> 16);
+                                        }
+                                        self.native_qsa_n_blocks[f_idx] = nb + 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    f_idx += 1;
+                }
+            }
+
+            if (need_taps) {
+                const src_taps: [*]const u16 = @ptrCast(@alignCast(pout.tap_bf16 orelse return null));
+                const copy_from = if (pos < tap_start) tap_start - pos else 0;
+                const copy_rows = step - copy_from;
+                const dst_row0 = (pos + copy_from) - tap_start;
+                @memcpy(
+                    tap_buf[dst_row0 * tap_cols .. (dst_row0 + copy_rows) * tap_cols],
+                    src_taps[copy_from * tap_cols .. (copy_from + copy_rows) * tap_cols],
+                );
+            }
+            if (is_last_chunk) last_logits_ptr = pout.logits_bf16;
+
+            cur_offset += @intCast(step);
+            pos += step;
+        }
+
+        if (std.c.getenv("DMLX_QWEN4_PREFILL_TRACE") != null) {
+            std.log.info("[qwen4_native_prefill] S={} chunks={} gpu_ms={d:.2}", .{ ids.len, n_chunks, total_gpu_ms });
+        }
+
+        const v_i32: i32 = @intCast(self.cfg.vocab_size);
+        const logits_shape = [_]i32{ 1, 1, v_i32 };
+        const logits = Array.fromHandle(c.c.mlx_array_new_data(
+            last_logits_ptr orelse return null,
+            &logits_shape,
+            3,
+            c.c.MLX_BFLOAT16,
+        ));
+        errdefer logits.deinit();
+
+        const tap_shape = [_]i32{ 1, @intCast(keep_taps), @intCast(tap_cols) };
+        const tap_hidden = Array.fromHandle(c.c.mlx_array_new_data(
+            tap_buf.ptr,
+            &tap_shape,
+            3,
+            c.c.MLX_BFLOAT16,
+        ));
+        return .{ .logits = logits, .tap_hidden = tap_hidden };
+    }
+
     /// Runs `ids` with DFlash2 hidden taps (returns logits + `[1, <=512, K*H]` tap tensor).
     /// Chunks long prompts (`> 512` tokens) to bound peak memory on 48 GB Macs,
     /// capturing taps only on the final chunk (since DFlash2 ring buffer is 256 tokens).
@@ -4809,6 +5296,11 @@ pub const Qwen4ServingModel = struct {
         last_only: bool,
         tap_ids: []const usize,
     ) !struct { logits: Array, tap_hidden: Array } {
+        if (last_only) {
+            if (try self.forwardNativePrefill(ids, tap_ids)) |res| {
+                return .{ .logits = res.logits, .tap_hidden = res.tap_hidden };
+            }
+        }
         const chunk_size: usize = 1024;
         var pos: usize = 0;
         if (last_only and ids.len > chunk_size) {
@@ -5294,21 +5786,24 @@ pub const Qwen4ServingModel = struct {
         if (t_len < 2 or t_len > 8 or useQ8Kv() or self.layers.len != 40) return null;
         if (std.c.getenv("DMLX_NO_QWEN4_NATIVE_VERIFY") != null) return null;
 
+        var f_chk: usize = 0;
         for (self.layers, 0..) |*layer, li| {
             if (layer.mixer == .full) {
                 const fa = &layer.mixer.full;
                 const off = self.states[li].full.offset;
                 if (off + t_i32 > fa.idx_budget) {
                     const n_comp = @divTrunc(off, fa.idx_compress_ratio);
-                    if (self.states[li].full.qsa.block_k == null or
-                        fa.idx_compress_ratio != 4 or
-                        fa.idx_block_topk > 512 or
-                        n_comp > 16384 or
-                        self.states[li].full.qsa.block_k.?.shape()[1] < @min(n_comp, self.states[li].full.qsa.pooled_blocks))
+                    const has_native_qsa = self.native_qsa_n_blocks[f_chk] >= n_comp;
+                    if (!has_native_qsa and (self.states[li].full.qsa.block_k == null or
+                        self.states[li].full.qsa.block_k.?.shape()[1] < @min(n_comp, self.states[li].full.qsa.pooled_blocks)))
                     {
                         return null;
                     }
+                    if (fa.idx_compress_ratio != 4 or fa.idx_block_topk > 512 or n_comp > 16384) {
+                        return null;
+                    }
                 }
+                f_chk += 1;
             }
         }
         const eng = self.ensureNativeVerify(tap_ids) orelse return null;

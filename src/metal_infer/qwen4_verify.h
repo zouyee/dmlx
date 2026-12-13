@@ -233,6 +233,36 @@ void qwen4_native_sync(Qwen4NativeEngine *eng);
 // Returns CPU-writable shared pointer to QSA block_k slab [16384, 128] bf16 for FullAttn layer fi.
 void *qwen4_native_qsa_block_k_ptr(Qwen4NativeEngine *eng, int32_t fi);
 
+typedef struct {
+    const void *embed_bf16;      // [S, 2048] bf16 (CPU-gathered)
+    const void *ple_emb_bf16;    // [S, 2048] bf16 (optional if ple_prep_cb != NULL)
+    const int32_t *ple_anc;      // [S, 4] i32 (optional if ple_prep_cb != NULL)
+    Qwen4PlePrepFn ple_prep_cb;  // optional callback overlapped with Layer 0 GPU
+    void *ple_prep_ctx;
+    void *ple_conv_state_ptr;    // [1, 9, 8192] bf16 (mutable, updated in-place)
+    size_t ple_conv_nbytes;
+    int32_t S;                   // 1..64
+    int32_t start_pos;           // absolute position of row 0
+    int32_t compute_logits;      // non-zero => run final_mixer + lm_head on row S-1
+    int32_t capture_taps;        // non-zero => capture tap_bf16 [S, tap_count * 2048]
+    const Qwen4GdnStateView *gdn_states;   // [30] mutable, updated in-place
+    const Qwen4FullStateView *full_states; // [10] mutable, updated in-place
+} Qwen4PrefillInputs;
+
+typedef struct {
+    const void *logits_bf16;     // [vocab_size] bf16 (valid when compute_logits != 0)
+    const void *tap_bf16;        // [S, tap_count * 2048] bf16 (valid when capture_taps != 0)
+    const void *full_raw_k[16];  // [S, 128] bf16 per FullAttn layer
+    double gpu_ms;
+} Qwen4PrefillOutputs;
+
+// Full-graph Single-CB Native Metal prefill chunk (S in 1..64, total_kv <= 2048).
+// Updates PLE conv_state, all 30 GDN conv/ssm states, and all 10 FullAttn KV caches in-place.
+int qwen4_native_prefill_chunk(
+    Qwen4NativeEngine *eng,
+    const Qwen4PrefillInputs *inp,
+    Qwen4PrefillOutputs *out);
+
 #ifdef __cplusplus
 }
 #endif

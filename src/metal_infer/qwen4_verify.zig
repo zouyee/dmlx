@@ -188,6 +188,35 @@ pub extern "c" fn qwen4_native_sample_lm_head_pair(
     positions_ab: [*]const u32,
     out_tokens_ab: [*]i32,
 ) i32;
+pub const Qwen4PrefillInputs = extern struct {
+    embed_bf16: ?*const anyopaque,
+    ple_emb_bf16: ?*const anyopaque,
+    ple_anc: ?[*]const i32,
+    ple_prep_cb: Qwen4PlePrepFn = null,
+    ple_prep_ctx: ?*anyopaque = null,
+    ple_conv_state_ptr: ?*anyopaque,
+    ple_conv_nbytes: usize,
+    S: i32,
+    start_pos: i32,
+    compute_logits: i32,
+    capture_taps: i32,
+    gdn_states: [*]const Qwen4GdnStateView,
+    full_states: [*]const Qwen4FullStateView,
+};
+
+pub const Qwen4PrefillOutputs = extern struct {
+    logits_bf16: ?*const anyopaque,
+    tap_bf16: ?*const anyopaque,
+    full_raw_k: [16]?*const anyopaque,
+    gpu_ms: f64,
+};
+
+pub extern "c" fn qwen4_native_prefill_chunk(
+    eng: *Qwen4NativeEngine,
+    inp: *const Qwen4PrefillInputs,
+    out: *Qwen4PrefillOutputs,
+) i32;
+
 pub extern "c" fn qwen4_native_commit_tree_pair(
     eng: *Qwen4NativeEngine,
     accepted_path_a: ?[*]const i32,

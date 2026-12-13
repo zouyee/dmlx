@@ -829,6 +829,7 @@ const Qwen4VTableAdapter = struct {
         self.live_tokens.clearRetainingCapacity();
         self.live_tokens.appendSlice(self.allocator, ids) catch {};
 
+        const t_pf_end_fwd = std.c.mach_absolute_time();
         const vocab: i32 = out_logits.shape()[2];
         var flat_bf16 = try ops.reshape(self.model.ctx, out_logits, &[_]i32{vocab});
         out_logits.deinit();
@@ -847,6 +848,10 @@ const Qwen4VTableAdapter = struct {
             }
             try c.check(c.c.mlx_eval(vec));
             self.df2_ring_ready = true;
+        }
+        if (std.c.getenv("DMLX_QWEN4_PREFILL_TRACE") != null) {
+            const dt_eval_ms = @as(f64, @floatFromInt((std.c.mach_absolute_time() - t_pf_end_fwd) * 125 / 3)) / 1e6;
+            std.log.info("[qwen4_prefill_tail] df2_ring_eval_ms={d:.2}", .{dt_eval_ms});
         }
         const dummy_h = try Array.zeros(self.allocator, &[_]i32{ 1, 1 }, .bfloat16);
         return .{ .logits = flat_logits, .hidden = dummy_h };
