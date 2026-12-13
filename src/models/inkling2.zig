@@ -3308,7 +3308,10 @@ fn appendKv(ctx: EagerContext, cache: *VisitCache, keys: Array, values: Array, w
         const end = cache.start + cache.len;
         const keep_from = @max(cache.start, windowStart(end, window));
         const keep = end - keep_from;
-        const target = if (window > 0) keep + rows + 1 + kv_slab_rows else @max(capacity * 2, keep + rows + 1);
+        const target = if (window > 0)
+            keep + rows + 1 + kv_slab_rows
+        else
+            @min(@max(capacity * 2, keep + rows + 1), keep + rows + 1 + 1024);
         const new_capacity = std.mem.alignForward(usize, target, kv_slab_rows);
         var fresh: [6]?Array = .{ null, null, null, null, null, null };
         errdefer for (fresh) |f| if (f) |a| a.deinit();
