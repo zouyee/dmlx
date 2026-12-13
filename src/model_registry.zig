@@ -897,24 +897,46 @@ const Qwen4VTableAdapter = struct {
 
         const t_pf_end_fwd = std.c.mach_absolute_time();
         const vocab: i32 = out_logits.shape()[2];
-        var flat_bf16 = try ops.reshape(self.model.ctx, out_logits, &[_]i32{vocab});
-        out_logits.deinit();
-        defer flat_bf16.deinit();
-        const flat_logits = try ops.astype(self.model.ctx, flat_bf16, .float32);
-        if (self.df2_native != null and !self.df2_ring_ready) {
-            const ring = &self.df2_ctx.?;
-            const vec = c.c.mlx_vector_array_new();
-            defer _ = c.c.mlx_vector_array_free(vec);
-            _ = c.c.mlx_vector_array_append_value(vec, flat_logits.inner);
-            for (0..5) |l| {
-                _ = c.c.mlx_vector_array_append_value(vec, ring.keys[l].inner);
-                _ = c.c.mlx_vector_array_append_value(vec, ring.values[l].inner);
+        const flat_logits: Array = blk_fl: {
+            if (self.df2_native != null and self.df2_ring_ready and out_logits.dtype() == .bfloat16) {
+                if (c.c.mlx_array_data_uint8(out_logits.inner)) |raw_p| {
+                    const v_u: usize = @intCast(vocab);
+                    const src_u16: [*]const u16 = @ptrCast(@alignCast(raw_p));
+                    const f32_buf = try self.allocator.alloc(f32, v_u);
+                    defer self.allocator.free(f32_buf);
+                    for (0..v_u) |i| {
+                        f32_buf[i] = @bitCast(@as(u32, src_u16[i]) << 16);
+                    }
+                    out_logits.deinit();
+                    const f_shape = [_]i32{vocab};
+                    break :blk_fl Array.fromHandle(c.c.mlx_array_new_data(
+                        f32_buf.ptr,
+                        &f_shape,
+                        1,
+                        c.c.MLX_FLOAT32,
+                    ));
+                }
             }
-            try c.check(c.c.mlx_eval(vec));
-            self.df2_ring_ready = true;
-        } else {
-            try flat_logits.eval();
-        }
+            var flat_bf16 = try ops.reshape(self.model.ctx, out_logits, &[_]i32{vocab});
+            out_logits.deinit();
+            defer flat_bf16.deinit();
+            const fl = try ops.astype(self.model.ctx, flat_bf16, .float32);
+            if (self.df2_native != null and !self.df2_ring_ready) {
+                const ring = &self.df2_ctx.?;
+                const vec = c.c.mlx_vector_array_new();
+                defer _ = c.c.mlx_vector_array_free(vec);
+                _ = c.c.mlx_vector_array_append_value(vec, fl.inner);
+                for (0..5) |l| {
+                    _ = c.c.mlx_vector_array_append_value(vec, ring.keys[l].inner);
+                    _ = c.c.mlx_vector_array_append_value(vec, ring.values[l].inner);
+                }
+                try c.check(c.c.mlx_eval(vec));
+                self.df2_ring_ready = true;
+            } else {
+                try fl.eval();
+            }
+            break :blk_fl fl;
+        };
         if (std.c.getenv("DMLX_QWEN4_PREFILL_TRACE") != null) {
             const dt_eval_ms = @as(f64, @floatFromInt((std.c.mach_absolute_time() - t_pf_end_fwd) * 125 / 3)) / 1e6;
             std.log.info("[qwen4_prefill_tail] df2_ring_eval_ms={d:.2}", .{dt_eval_ms});
