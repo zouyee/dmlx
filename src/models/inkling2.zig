@@ -137,6 +137,7 @@ const Ink2AneCtx = struct {
     physical: usize,
     logical: usize,
     next_physical: ?usize,
+    next_messages: ?Array = null,
 };
 
 fn ink2AnePrepare(ctx: EagerContext, eng: *qwen4_ane_mod.Qwen4Ane, layer_idx: c_int, set: c_int) !void {
@@ -4051,9 +4052,13 @@ fn preAttention(ctx: EagerContext, p: *const PreAttentionParts) anyerror!PreAtte
         errdefer k_conv.deinit();
         v_conv = try projectedConv(ctx, attention.v_sconv, v_proj, v_dyn, p.conv_v, @intCast(nkv), p.tree);
         errdefer v_conv.deinit();
-        // Flush lazy K/V projections and convs onto the GPU stream BEFORE encoding the ANE wait event,
-        // so GPU K/V actually overlaps with ANE q_r_gate_sink instead of running after the wait.
-        try eval_mod.asyncEval(ane.allocator, &[_]Array{ k_conv.output, v_conv.output, k_conv.state, v_conv.state });
+        // Flush lazy K/V projections, convs, and next-visit messages onto the GPU stream BEFORE
+        // encoding the ANE wait event so GPU work overlaps with ANE q_r_gate_sink.
+        if (ane.next_messages) |nm| {
+            try eval_mod.asyncEval(ane.allocator, &[_]Array{ k_conv.output, v_conv.output, k_conv.state, v_conv.state, nm });
+        } else {
+            try eval_mod.asyncEval(ane.allocator, &[_]Array{ k_conv.output, v_conv.output, k_conv.state, v_conv.state });
+        }
         if (ane.next_physical) |next_phys| {
             try ink2AnePrepare(ctx, ane.ane_qrg, @intCast(next_phys), @intCast((ane.logical + 1) & 1));
         }
@@ -5832,6 +5837,8 @@ pub const Inkling2ServingModel = struct {
                 defer queries.deinit();
                 pass_messages = try depthAttention(ctx, bank_blocks.items, bank_hidden.?, queries);
             }
+            var prefetched_messages: ?Array = null;
+            defer if (prefetched_messages) |a| a.deinit();
             for (core_start..core_end) |physical| {
                 var messages: ?Array = null;
                 defer if (messages) |a| a.deinit();
@@ -5840,11 +5847,23 @@ pub const Inkling2ServingModel = struct {
                     const row: i32 = @intCast(4 * (physical - core_start));
                     messages = try ops.slice(ctx, all, &.{ 0, 0, row, 0 }, &.{ ms[0], ms[1], row + 4, ms[3] }, &.{ 1, 1, 1, 1 });
                 } else if (pass > 0) {
-                    const query = try ops.slice(ctx, self.weights.message_input_query.?, &.{ @intCast(physical - core_start), 0, 0 }, &.{ @intCast(physical - core_start + 1), 4, @intCast(self.cfg.hidden_size) }, &.{ 1, 1, 1 });
-                    defer query.deinit();
-                    const query4 = try ops.reshape(ctx, query, &.{ 4, @intCast(self.cfg.hidden_size) });
-                    defer query4.deinit();
-                    messages = try depthAttention(ctx, bank_blocks.items, bank_hidden.?, query4);
+                    if (prefetched_messages) |pm| {
+                        messages = pm;
+                        prefetched_messages = null;
+                    } else {
+                        const query = try ops.slice(ctx, self.weights.message_input_query.?, &.{ @intCast(physical - core_start), 0, 0 }, &.{ @intCast(physical - core_start + 1), 4, @intCast(self.cfg.hidden_size) }, &.{ 1, 1, 1 });
+                        defer query.deinit();
+                        const query4 = try ops.reshape(ctx, query, &.{ 4, @intCast(self.cfg.hidden_size) });
+                        defer query4.deinit();
+                        messages = try depthAttention(ctx, bank_blocks.items, bank_hidden.?, query4);
+                    }
+                    if (use_ane and physical + 1 < core_end) {
+                        const nq = try ops.slice(ctx, self.weights.message_input_query.?, &.{ @intCast(physical + 1 - core_start), 0, 0 }, &.{ @intCast(physical + 2 - core_start), 4, @intCast(self.cfg.hidden_size) }, &.{ 1, 1, 1 });
+                        defer nq.deinit();
+                        const nq4 = try ops.reshape(ctx, nq, &.{ 4, @intCast(self.cfg.hidden_size) });
+                        defer nq4.deinit();
+                        prefetched_messages = try depthAttention(ctx, bank_blocks.items, bank_hidden.?, nq4);
+                    }
                 }
                 const next_phys: ?usize = if (logical + 1 < self.cfg.layer_visits.len) self.cfg.layer_visits[logical + 1] else null;
                 const actx: ?Ink2AneCtx = if (use_ane) .{
@@ -5856,6 +5875,7 @@ pub const Inkling2ServingModel = struct {
                     .physical = physical,
                     .logical = logical,
                     .next_physical = next_phys,
+                    .next_messages = prefetched_messages,
                 } else null;
                 const next = try self.decoderVisit(physical, logical, hidden, &blocks, messages, tau, tap, verify_capture, states, if (actx) |*a| a else null);
                 hidden.deinit();

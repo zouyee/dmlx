@@ -4379,6 +4379,7 @@ pub const Qwen4ServingModel = struct {
                 defer mlp_mix_a.deinit();
 
                 if (n <= qwen4_ane_mod.max_rows) {
+                    try eval_mod.asyncEval(self.allocator, &[_]Array{ a.h, mlp_mix_a.mixed });
                     try self.aneWaitOn(o_eng, 1);
                     var attn_out_b = try self.aneUnpackFrom(o_eng, 1, nb_i, 2048);
                     defer attn_out_b.deinit();
@@ -4455,6 +4456,11 @@ pub const Qwen4ServingModel = struct {
                     a.h = nh;
                 }
 
+                if (a.pre_normed) |pn| {
+                    try eval_mod.asyncEval(self.allocator, &[_]Array{ a.h, pn });
+                } else {
+                    try eval_mod.asyncEval(self.allocator, &[_]Array{a.h});
+                }
                 try self.aneWaitOn(o_eng, 1);
                 var attn_out_b = try self.aneUnpackFrom(o_eng, 1, nb_i, 2048);
                 defer attn_out_b.deinit();
