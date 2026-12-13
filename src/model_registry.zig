@@ -3281,6 +3281,9 @@ pub const Qwen38VTableAdapter = struct {
     dspine_vocab_tier: u8 = 0, // 0=98304 fast, 1=148288 std, 2=full vocab
     dspine_native: ?*df2_nv.DFlash2NativeEngine = null,
     dspine_native_keep: std.ArrayList(Array) = .empty,
+    dspine_kv_ids: []u32 = &.{},
+    dspine_kv_k: [5]?Array = .{null} ** 5,
+    dspine_kv_v: [5]?Array = .{null} ** 5,
     df2_native: ?*df2_nv.DFlash2NativeEngine = null,
     df2_native_keep: std.ArrayList(Array) = .empty,
     df2_ring_ready: bool = false,
@@ -3931,7 +3934,27 @@ pub const Qwen38VTableAdapter = struct {
                 const cr = chosen_rows.?;
                 const n_rows: usize = @intCast(cr.shape()[1]);
                 const width: i32 = cr.shape()[2];
-                if (n_rows == usable_prefix) {
+                const kv_hit = self.dspine_kv_ids.len == usable_prefix and
+                    self.dspine_kv_k[0] != null and
+                    std.mem.eql(u32, self.dspine_kv_ids, ids[0..usable_prefix]);
+                if (kv_hit) {
+                    const init_cap: i32 = @intCast(@min(m.cfg.sliding_window, @max(@as(usize, 512), ids.len + 512)));
+                    try self.dspine_ctx.?.ensureCap(init_cap);
+                    const up_i32: i32 = @intCast(usable_prefix);
+                    const nkv: i32 = @intCast(m.cfg.num_key_value_heads);
+                    const hd: i32 = @intCast(m.cfg.head_dim);
+                    for (0..5) |l| {
+                        const nk = try shape_mod.sliceUpdate(ctx, self.dspine_ctx.?.k_ctx[l].?, self.dspine_kv_k[l].?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, nkv, up_i32, hd }, &[_]i32{ 1, 1, 1, 1 });
+                        self.dspine_ctx.?.k_ctx[l].?.deinit();
+                        self.dspine_ctx.?.k_ctx[l] = nk;
+                        const nv = try shape_mod.sliceUpdate(ctx, self.dspine_ctx.?.v_ctx[l].?, self.dspine_kv_v[l].?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, nkv, up_i32, hd }, &[_]i32{ 1, 1, 1, 1 });
+                        self.dspine_ctx.?.v_ctx[l].?.deinit();
+                        self.dspine_ctx.?.v_ctx[l] = nv;
+                    }
+                    self.dspine_ctx.?.len = up_i32;
+                    self.dspine_ctx.?.fed = up_i32;
+                    self.dspine_ctx.?.write_pos = @mod(up_i32, @min(self.dspine_ctx.?.cap, @as(i32, @intCast(max_win))));
+                } else if (n_rows == usable_prefix) {
                     try self.dspine_ctx.?.observe(cr);
                 } else {
                     var sub = try ops.slice(ctx, cr, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, @intCast(usable_prefix), width }, &[_]i32{ 1, 1, 1 });
@@ -3945,10 +3968,64 @@ pub const Qwen38VTableAdapter = struct {
             } else if (try tap.finish(ctx)) |rows| {
                 defer rows.deinit();
                 try self.dspine_ctx.?.observe(rows);
-                // 2-slot LRU tap-row cache + disk persistence (512..4096 tok) so
-                // concurrent pair-batching and cold server restarts hit PrefixCache.
                 const n_rows: usize = @intCast(rows.shape()[1]);
                 if (n_rows == ids.len and ids.len <= @min(max_win, @as(usize, 4096))) {
+                    const kv_cache_len: usize = blk_kvlen: {
+                        if (ids.len >= 128) {
+                            if (std.mem.indexOfScalarPos(u32, ids, 128, 248046)) |sys_idx| {
+                                if (sys_idx + 1 < ids.len) break :blk_kvlen sys_idx + 1;
+                            }
+                        }
+                        break :blk_kvlen ids.len;
+                    };
+                    if (kv_cache_len > 0 and kv_cache_len <= @as(usize, @intCast(self.dspine_ctx.?.len))) {
+                        if (self.dspine_kv_ids.len > 0) self.allocator.free(self.dspine_kv_ids);
+                        for (0..5) |l| {
+                            if (self.dspine_kv_k[l]) |*k| k.deinit();
+                            if (self.dspine_kv_v[l]) |*v| v.deinit();
+                            self.dspine_kv_k[l] = null;
+                            self.dspine_kv_v[l] = null;
+                        }
+                        self.dspine_kv_ids = self.allocator.dupe(u32, ids[0..kv_cache_len]) catch &.{};
+                        if (self.dspine_kv_ids.len == kv_cache_len) {
+                            const nkv: i32 = @intCast(m.cfg.num_key_value_heads);
+                            const hd: i32 = @intCast(m.cfg.head_dim);
+                            const kvl: i32 = @intCast(kv_cache_len);
+                            var kv_ok = true;
+                            for (0..5) |l| {
+                                const ks = ops.slice(ctx, self.dspine_ctx.?.k_ctx[l].?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, nkv, kvl, hd }, &[_]i32{ 1, 1, 1, 1 }) catch {
+                                    kv_ok = false;
+                                    break;
+                                };
+                                defer ks.deinit();
+                                const vs = ops.slice(ctx, self.dspine_ctx.?.v_ctx[l].?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, nkv, kvl, hd }, &[_]i32{ 1, 1, 1, 1 }) catch {
+                                    kv_ok = false;
+                                    break;
+                                };
+                                defer vs.deinit();
+                                self.dspine_kv_k[l] = ops.copy(ctx, ks) catch {
+                                    kv_ok = false;
+                                    break;
+                                };
+                                self.dspine_kv_v[l] = ops.copy(ctx, vs) catch {
+                                    kv_ok = false;
+                                    break;
+                                };
+                            }
+                            if (!kv_ok) {
+                                self.allocator.free(self.dspine_kv_ids);
+                                self.dspine_kv_ids = &.{};
+                                for (0..5) |l| {
+                                    if (self.dspine_kv_k[l]) |*k| k.deinit();
+                                    if (self.dspine_kv_v[l]) |*v| v.deinit();
+                                    self.dspine_kv_k[l] = null;
+                                    self.dspine_kv_v[l] = null;
+                                }
+                            }
+                        }
+                    }
+                    // 2-slot LRU tap-row cache + disk persistence (512..4096 tok) so
+                    // concurrent pair-batching and cold server restarts hit PrefixCache.
                     if (self.df2_sys_cache_ids.len > 0) self.allocator.free(self.df2_sys_cache_ids);
                     if (self.df2_sys_cache_rows) |old_sys| old_sys.deinit();
                     self.df2_sys_cache_ids = self.df2_cache_ids;
@@ -6889,6 +6966,11 @@ pub const Qwen38VTableAdapter = struct {
         if (self.df2_cache_rows) |r| r.deinit();
         if (self.df2_sys_cache_ids.len > 0) allocator.free(self.df2_sys_cache_ids);
         if (self.df2_sys_cache_rows) |r| r.deinit();
+        if (self.dspine_kv_ids.len > 0) allocator.free(self.dspine_kv_ids);
+        for (0..5) |l| {
+            if (self.dspine_kv_k[l]) |*k| k.deinit();
+            if (self.dspine_kv_v[l]) |*v| v.deinit();
+        }
         if (self.df2_block_logits) |l| l.deinit();
         if (self.df2_native) |eng| {
             df2_nv.dflash2_native_destroy(eng);

@@ -644,8 +644,8 @@ pub const Inkling2VTableAdapter = struct {
         (try self.ensureDraftContext()).reset();
     }
 
-    fn ensureDf2RingReady(ring: *qwen38_dflash2.DFlash2Context, ring_ready: *bool, out: *[5]df2_nv.DFlash2RingLayerView) bool {
-        if (ring.fed == 0 or !(ring.isCompact() or ring.isFullWindow())) return false;
+    fn ensureDf2RingReadyEx(ring: *qwen38_dflash2.DFlash2Context, ring_ready: *bool, allow_empty: bool, out: *[5]df2_nv.DFlash2RingLayerView) bool {
+        if ((!allow_empty and ring.fed == 0) or !(ring.isCompact() or ring.isFullWindow())) return false;
         if (!ring_ready.*) {
             for (0..5) |l| {
                 ring.keys[l].eval() catch return false;
@@ -661,12 +661,16 @@ pub const Inkling2VTableAdapter = struct {
         return true;
     }
 
+    fn ensureDf2RingReady(ring: *qwen38_dflash2.DFlash2Context, ring_ready: *bool, out: *[5]df2_nv.DFlash2RingLayerView) bool {
+        return ensureDf2RingReadyEx(ring, ring_ready, false, out);
+    }
+
     fn observeRawTapNative(self: *Inkling2VTableAdapter, tap_ptr: [*]const u16, n_rows: usize) bool {
         const eng = self.df2_native orelse return false;
         if (self.dspark != null) return false;
         const ring = if (self.req.df2_ctx) |*r| r else return false;
         var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
-        if (!ensureDf2RingReady(ring, &self.req.df2_ring_ready, &rings)) return false;
+        if (!ensureDf2RingReadyEx(ring, &self.req.df2_ring_ready, true, &rings)) return false;
         if (n_rows == 0) return true;
         var off: usize = 0;
         while (off < n_rows) {
@@ -1334,22 +1338,17 @@ pub const Inkling2VTableAdapter = struct {
                 defer flat_hidden.deinit();
                 const v_u: usize = @intCast(vocab);
                 const logits: Array = blk_lg: {
-                    if (out.logits.?.dtype() == .bfloat16) {
-                        try out.logits.?.eval();
-                        if (c.c.mlx_array_data_uint8(out.logits.?.inner)) |raw_p| {
-                            const src_u16: [*]const u16 = @ptrCast(@alignCast(raw_p));
-                            const f32_buf = try self.allocator.alloc(f32, v_u);
-                            defer self.allocator.free(f32_buf);
-                            for (0..v_u) |i| f32_buf[i] = @bitCast(@as(u32, src_u16[i]) << 16);
-                            if (rows_keep) |rk| self.storeMtpTapSlot(ids, rk, self.req.df2_ctx.?.fed, f32_buf);
-                            self.prefix.insert(ids, 0, self.model.active) catch {};
-                            const f_shape = [_]i32{vocab};
-                            break :blk_lg Array.fromHandle(c.c.mlx_array_new_data(f32_buf.ptr, &f_shape, 1, c.c.MLX_FLOAT32));
-                        }
-                    }
                     const flat_logits = try ops.reshape(self.model.ctx, out.logits.?, &.{vocab});
                     defer flat_logits.deinit();
-                    break :blk_lg try ops.astype(self.model.ctx, flat_logits, .float32);
+                    const fl = try ops.astype(self.model.ctx, flat_logits, .float32);
+                    try fl.eval();
+                    if (fl.dataSlice(f32)) |f32_slice| {
+                        if (rows_keep) |rk| self.storeMtpTapSlot(ids, rk, self.req.df2_ctx.?.fed, f32_slice[0..v_u]);
+                        self.prefix.insert(ids, 0, self.model.active) catch |err| {
+                            std.log.warn("Inkling MTP short prefix snapshot store failed: {}", .{err});
+                        };
+                    } else |_| {}
+                    break :blk_lg fl;
                 };
                 return .{
                     .logits = logits,
