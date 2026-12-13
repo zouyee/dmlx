@@ -4539,7 +4539,7 @@ pub const Qwen38ServingModel = struct {
             tap_buf = try self.allocator.alloc(u16, ids.len * tap_cols);
         }
 
-        const max_chunk: usize = 8;
+        const max_chunk: usize = 16;
         var pos: usize = 0;
         var last_logits_ptr: ?*const anyopaque = null;
         var last_hidden_ptr: ?*const anyopaque = null;

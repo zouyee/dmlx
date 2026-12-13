@@ -88,6 +88,11 @@ typedef struct {
     id<MTLComputePipelineState> p_qmm_ct1;
     id<MTLComputePipelineState> p_qmm_lmhead;
     id<MTLComputePipelineState> p_qmm_swiglu;
+    id<MTLComputePipelineState> p_qmm_sg16_k5120;
+    id<MTLComputePipelineState> p_qmm_sg16_k6144;
+    id<MTLComputePipelineState> p_qmm_sg16_k17408;
+    id<MTLComputePipelineState> p_qmm_sg16_ct1;
+    id<MTLComputePipelineState> p_qmm_sg16_swiglu;
     id<MTLComputePipelineState> p_gdn_conv_post;
     id<MTLComputePipelineState> p_gdn_dfs_rec;
     id<MTLComputePipelineState> p_gdn_tail;
@@ -456,6 +461,11 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     eng->p_qmm_ct1          = make_pso(dev, lib, "q38_qmm_sg8_ct1");
     eng->p_qmm_lmhead       = make_pso(dev, lib, "q38_qmm_sg8_lmhead");
     eng->p_qmm_swiglu       = make_pso(dev, lib, "q38_qmm_sg8_swiglu");
+    eng->p_qmm_sg16_k5120   = make_pso(dev, lib, "q38_qmm_sg16_ct2_k5120");
+    eng->p_qmm_sg16_k6144   = make_pso(dev, lib, "q38_qmm_sg16_ct2_k6144");
+    eng->p_qmm_sg16_k17408  = make_pso(dev, lib, "q38_qmm_sg16_ct2_k17408");
+    eng->p_qmm_sg16_ct1     = make_pso(dev, lib, "q38_qmm_sg16_ct1");
+    eng->p_qmm_sg16_swiglu  = make_pso(dev, lib, "q38_qmm_sg16_swiglu");
     eng->p_gdn_conv_post    = make_pso(dev, lib, "q38_gdn_tree_conv_post");
     eng->p_gdn_dfs_rec      = make_pso(dev, lib, "q38_gdn_tree_dfs_rec");
     eng->p_gdn_tail         = make_pso(dev, lib, "q38_gdn_verify_tail");
@@ -1615,6 +1625,31 @@ static inline void encode_qmm_prefill(
         encode_qmm(enc, eng, x, 0, qw, y, 0, (int32_t)S, 0);
         return;
     }
+    if (S <= 16u && eng->p_qmm_sg16_k5120) {
+        int32_t dims[3] = { (int32_t)S, qw->k, qw->n };
+        id<MTLComputePipelineState> pso;
+        NSUInteger nsg, ct;
+        if ((qw->n % 32) == 0 && qw->k == 5120) {
+            pso = eng->p_qmm_sg16_k5120; nsg = 8; ct = 4;
+        } else if ((qw->n % 32) == 0 && qw->k == 6144) {
+            pso = eng->p_qmm_sg16_k6144; nsg = 8; ct = 4;
+        } else if ((qw->n % 32) == 0 && qw->k == 17408) {
+            pso = eng->p_qmm_sg16_k17408; nsg = 8; ct = 4;
+        } else {
+            pso = eng->p_qmm_sg16_ct1; nsg = 4; ct = 2;
+        }
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:x offset:0 atIndex:0];
+        [enc setBuffer:qw->w.buf offset:qw->w.offset atIndex:1];
+        [enc setBuffer:qw->scales.buf offset:qw->scales.offset atIndex:2];
+        [enc setBuffer:qw->biases.buf offset:qw->biases.offset atIndex:3];
+        [enc setBuffer:y offset:0 atIndex:4];
+        [enc setBytes:dims length:sizeof(dims) atIndex:5];
+        NSUInteger gx = (NSUInteger)((qw->n + (int32_t)(8 * ct) - 1) / (int32_t)(8 * ct));
+        [enc dispatchThreadgroups:MTLSizeMake(gx, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(nsg * 32, 1, 1)];
+        return;
+    }
     uint32_t params[3] = { S, (uint32_t)qw->k, (uint32_t)qw->n };
     [enc setComputePipelineState:eng->p_qmm_tile32_half];
     [enc setBuffer:x offset:0 atIndex:0];
@@ -1832,9 +1867,9 @@ int qwen38_native_prefill_chunk(
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             PF_BARRIER();
 
-            if (S <= 8) {
+            if (S <= 16 && (S <= 8 || eng->p_qmm_sg16_swiglu)) {
                 int32_t sw_dims[3] = { S, lb->mlp_gate.k, lb->mlp_gate.n };
-                [enc setComputePipelineState:eng->p_qmm_swiglu];
+                [enc setComputePipelineState:(S <= 8 ? eng->p_qmm_swiglu : eng->p_qmm_sg16_swiglu)];
                 [enc setBuffer:eng->pf_normed offset:0 atIndex:0];
                 [enc setBuffer:lb->mlp_gate.w.buf offset:lb->mlp_gate.w.offset atIndex:1];
                 [enc setBuffer:lb->mlp_gate.scales.buf offset:lb->mlp_gate.scales.offset atIndex:2];
