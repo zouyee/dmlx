@@ -9,7 +9,7 @@
 const q38_nv = @import("qwen38_verify.zig");
 const c = @import("mlx").c;
 
-pub const min_rows: i32 = 512;
+pub const min_rows: i32 = 128;
 pub const max_rows: i32 = 1280;
 pub const hidden: i32 = 5120;
 pub const intermediate: i32 = 17408;
