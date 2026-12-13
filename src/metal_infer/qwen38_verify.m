@@ -101,6 +101,7 @@ typedef struct {
     id<MTLComputePipelineState> p_qmm_sg40_k5120;
     id<MTLComputePipelineState> p_qmm_sg40_k6144;
     id<MTLComputePipelineState> p_qmm_sg40_k17408;
+    id<MTLComputePipelineState> p_qmm_sg40_swiglu;
     id<MTLComputePipelineState> p_gdn_conv_post;
     id<MTLComputePipelineState> p_gdn_dfs_rec;
     id<MTLComputePipelineState> p_gdn_tail;
@@ -512,6 +513,7 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     eng->p_qmm_sg40_k5120   = make_pso(dev, lib, "q38_qmm_sg40_k5120");
     eng->p_qmm_sg40_k6144   = make_pso(dev, lib, "q38_qmm_sg40_k6144");
     eng->p_qmm_sg40_k17408  = make_pso(dev, lib, "q38_qmm_sg40_k17408");
+    eng->p_qmm_sg40_swiglu  = make_pso(dev, lib, "q38_qmm_sg40_swiglu");
     eng->p_gdn_conv_post    = make_pso(dev, lib, "q38_gdn_tree_conv_post");
     eng->p_gdn_dfs_rec      = make_pso(dev, lib, "q38_gdn_tree_dfs_rec");
     eng->p_gdn_tail         = make_pso(dev, lib, "q38_gdn_verify_tail");
@@ -1981,12 +1983,16 @@ int qwen38_native_prefill_chunk(
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             PF_BARRIER();
 
-            if (S <= 32 && (S <= 8 || (S <= 16 ? eng->p_qmm_sg16_swiglu != nil : eng->p_qmm_sg32_swiglu != nil))) {
+            if (S <= 40 && (S <= 8 || (S <= 16 ? eng->p_qmm_sg16_swiglu != nil
+                                      : (S <= 32 ? eng->p_qmm_sg32_swiglu != nil
+                                                 : eng->p_qmm_sg40_swiglu != nil)))) {
                 int32_t sw_dims[3] = { S, lb->mlp_gate.k, lb->mlp_gate.n };
                 id<MTLComputePipelineState> pso = (S <= 8) ? eng->p_qmm_swiglu
                                                 : (S <= 16) ? eng->p_qmm_sg16_swiglu
-                                                            : eng->p_qmm_sg32_swiglu;
+                                                : (S <= 32) ? eng->p_qmm_sg32_swiglu
+                                                            : eng->p_qmm_sg40_swiglu;
                 NSUInteger gx = (NSUInteger)(S <= 16 ? (lb->mlp_gate.n / 16) : (lb->mlp_gate.n / 8));
+                NSUInteger tg_threads = (S <= 16) ? 256 : 128;
                 [enc setComputePipelineState:pso];
                 [enc setBuffer:eng->pf_normed offset:0 atIndex:0];
                 [enc setBuffer:lb->mlp_gate.w.buf offset:lb->mlp_gate.w.offset atIndex:1];
@@ -1998,7 +2004,7 @@ int qwen38_native_prefill_chunk(
                 [enc setBuffer:eng->pf_mlp_mid offset:0 atIndex:7];
                 [enc setBytes:sw_dims length:sizeof(sw_dims) atIndex:8];
                 [enc dispatchThreadgroups:MTLSizeMake(gx, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    threadsPerThreadgroup:MTLSizeMake(tg_threads, 1, 1)];
                 PF_BARRIER();
             } else {
                 encode_qmm_prefill(enc, eng, eng->pf_normed, &lb->mlp_gate, eng->pf_mlp_gate, S_u32);

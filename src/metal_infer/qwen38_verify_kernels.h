@@ -1146,7 +1146,7 @@ kernel void q38_qmm_sg16_swiglu(
     }
 }
 
-// Fused gate + up + SwiGLU for M in [17..32]: BN=8, BM=32 (4 M-strips), WK=8, 8 accumulators.
+// Fused gate + up + SwiGLU for M in [17..32]: BN=8, BM=32 (4 M-strips), WK=4 (128 threads, 6 KB TG mem).
 kernel void q38_qmm_sg32_swiglu(
     const device half* x             [[buffer(0)]],
     const device uint* gw_q          [[buffer(1)]],
@@ -1161,7 +1161,7 @@ kernel void q38_qmm_sg32_swiglu(
     uint lane                        [[thread_index_in_simdgroup]],
     uint tgx                         [[threadgroup_position_in_grid]]
 ) {
-    constexpr int K = 5120, WK = 8, BK = 128, GS = 64, TN = 8, BN = 8;
+    constexpr int K = 5120, WK = 4, BK = 128, GS = 64, TN = 8, BN = 8;
     constexpr long ROW_BYTES = long(K) / 2;
     constexpr int GROUPS = K / GS;
     const int M = dims[0], N = dims[2];
@@ -1236,7 +1236,7 @@ kernel void q38_qmm_sg32_swiglu(
             Q38_MMA_STEP(ud, uwq, us, ubi, xa0, xa1, xb0, xb1);
         }
     }
-    threadgroup float2 part[7 * 8 * 32];
+    threadgroup float2 part[(WK - 1) * TN * 32];
     if (sgid > 0) {
         const int base = (int(sgid) - 1) * TN;
         part[(base + 0) * 32 + int(lane)] = float2(ga.thread_elements()[0], ga.thread_elements()[1]);
@@ -1292,6 +1292,181 @@ kernel void q38_qmm_sg32_swiglu(
             const float ux = float(bfloat16_t(utd.x)), uy = float(bfloat16_t(utd.y));
             if (fn_d < M) y[long(fn_d) * N + y_col + long(fm)] = half(bfloat16_t((gx / (1.0f + exp(-gx))) * ux));
             if (fn_d + 1 < M) y[(long(fn_d) + 1) * N + y_col + long(fm)] = half(bfloat16_t((gy / (1.0f + exp(-gy))) * uy));
+        }
+    }
+}
+
+// Fused gate + up + SwiGLU for M in [33..40]: BN=8, BM=40 (5 M-strips), WK=4 (128 threads, 7.5 KB TG mem).
+kernel void q38_qmm_sg40_swiglu(
+    const device half* x             [[buffer(0)]],
+    const device uint* gw_q          [[buffer(1)]],
+    const device bfloat16_t* g_sc    [[buffer(2)]],
+    const device bfloat16_t* g_bi    [[buffer(3)]],
+    const device uint* uw_q          [[buffer(4)]],
+    const device bfloat16_t* u_sc    [[buffer(5)]],
+    const device bfloat16_t* u_bi    [[buffer(6)]],
+    device half* y                   [[buffer(7)]],
+    constant int* dims               [[buffer(8)]],
+    uint sgid                        [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint tgx                         [[threadgroup_position_in_grid]]
+) {
+    constexpr int K = 5120, WK = 4, BK = 128, GS = 64, TN = 10, BN = 8;
+    constexpr long ROW_BYTES = long(K) / 2;
+    constexpr int GROUPS = K / GS;
+    const int M = dims[0], N = dims[2];
+    const uint qid = lane >> 2;
+    const uint fm = (qid & 4) | ((lane >> 1) & 3);
+    const uint fn_ = ((qid & 2) << 1) | ((lane & 1) << 1);
+    const long y_col = long(tgx) * BN;
+    const int fn_a = int(fn_);
+    const int fn_b = int(fn_) + 8;
+    const int fn_c = int(fn_) + 16;
+    const int fn_d = int(fn_) + 24;
+    const int fn_e = int(fn_) + 32;
+    const device uchar* gwl = (const device uchar*)gw_q + (y_col + long(fm)) * ROW_BYTES + 8 * fn_;
+    const device uchar* uwl = (const device uchar*)uw_q + (y_col + long(fm)) * ROW_BYTES + 8 * fn_;
+    const device half* x0a = x + min(fn_a, M - 1) * K + 16 * fm;
+    const device half* x1a = x + min(fn_a + 1, M - 1) * K + 16 * fm;
+    const device half* x0b = x + min(fn_b, M - 1) * K + 16 * fm;
+    const device half* x1b = x + min(fn_b + 1, M - 1) * K + 16 * fm;
+    const device half* x0c = x + min(fn_c, M - 1) * K + 16 * fm;
+    const device half* x1c = x + min(fn_c + 1, M - 1) * K + 16 * fm;
+    const device half* x0d = x + min(fn_d, M - 1) * K + 16 * fm;
+    const device half* x1d = x + min(fn_d + 1, M - 1) * K + 16 * fm;
+    const device half* x0e = x + min(fn_e, M - 1) * K + 16 * fm;
+    const device half* x1e = x + min(fn_e + 1, M - 1) * K + 16 * fm;
+
+    simdgroup_matrix<float, 8, 8> ga = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> ua = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> gb = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> ub = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> gc = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> uc = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> gd = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> ud = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> ge = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> ue = simdgroup_matrix<float, 8, 8>(0.0f);
+    const int g_off = int(fn_) >> 2;
+    const long sb_base = (y_col + long(fm)) * GROUPS + g_off;
+
+    for (int k = int(sgid) * BK; k < K; k += WK * BK) {
+        const int kg = k / GS;
+        const uint4 gwq = *((const device uint4*)(gwl + k / 2));
+        const uint4 uwq = *((const device uint4*)(uwl + k / 2));
+        const half gs = half(g_sc[sb_base + kg]);
+        const half gbi = half(g_bi[sb_base + kg]);
+        const half us = half(u_sc[sb_base + kg]);
+        const half ubi = half(u_bi[sb_base + kg]);
+        {
+            const vec<half, 8> xa0 = *((const device vec<half, 8>*)(x0a + k));
+            const vec<half, 8> xb0 = *((const device vec<half, 8>*)(x0a + k + 8));
+            const vec<half, 8> xa1 = *((const device vec<half, 8>*)(x1a + k));
+            const vec<half, 8> xb1 = *((const device vec<half, 8>*)(x1a + k + 8));
+            Q38_MMA_STEP(ga, gwq, gs, gbi, xa0, xa1, xb0, xb1);
+            Q38_MMA_STEP(ua, uwq, us, ubi, xa0, xa1, xb0, xb1);
+        }
+        {
+            const vec<half, 8> xa0 = *((const device vec<half, 8>*)(x0b + k));
+            const vec<half, 8> xb0 = *((const device vec<half, 8>*)(x0b + k + 8));
+            const vec<half, 8> xa1 = *((const device vec<half, 8>*)(x1b + k));
+            const vec<half, 8> xb1 = *((const device vec<half, 8>*)(x1b + k + 8));
+            Q38_MMA_STEP(gb, gwq, gs, gbi, xa0, xa1, xb0, xb1);
+            Q38_MMA_STEP(ub, uwq, us, ubi, xa0, xa1, xb0, xb1);
+        }
+        {
+            const vec<half, 8> xa0 = *((const device vec<half, 8>*)(x0c + k));
+            const vec<half, 8> xb0 = *((const device vec<half, 8>*)(x0c + k + 8));
+            const vec<half, 8> xa1 = *((const device vec<half, 8>*)(x1c + k));
+            const vec<half, 8> xb1 = *((const device vec<half, 8>*)(x1c + k + 8));
+            Q38_MMA_STEP(gc, gwq, gs, gbi, xa0, xa1, xb0, xb1);
+            Q38_MMA_STEP(uc, uwq, us, ubi, xa0, xa1, xb0, xb1);
+        }
+        {
+            const vec<half, 8> xa0 = *((const device vec<half, 8>*)(x0d + k));
+            const vec<half, 8> xb0 = *((const device vec<half, 8>*)(x0d + k + 8));
+            const vec<half, 8> xa1 = *((const device vec<half, 8>*)(x1d + k));
+            const vec<half, 8> xb1 = *((const device vec<half, 8>*)(x1d + k + 8));
+            Q38_MMA_STEP(gd, gwq, gs, gbi, xa0, xa1, xb0, xb1);
+            Q38_MMA_STEP(ud, uwq, us, ubi, xa0, xa1, xb0, xb1);
+        }
+        {
+            const vec<half, 8> xa0 = *((const device vec<half, 8>*)(x0e + k));
+            const vec<half, 8> xb0 = *((const device vec<half, 8>*)(x0e + k + 8));
+            const vec<half, 8> xa1 = *((const device vec<half, 8>*)(x1e + k));
+            const vec<half, 8> xb1 = *((const device vec<half, 8>*)(x1e + k + 8));
+            Q38_MMA_STEP(ge, gwq, gs, gbi, xa0, xa1, xb0, xb1);
+            Q38_MMA_STEP(ue, uwq, us, ubi, xa0, xa1, xb0, xb1);
+        }
+    }
+    threadgroup float2 part[(WK - 1) * TN * 32];
+    if (sgid > 0) {
+        const int base = (int(sgid) - 1) * TN;
+        part[(base + 0) * 32 + int(lane)] = float2(ga.thread_elements()[0], ga.thread_elements()[1]);
+        part[(base + 1) * 32 + int(lane)] = float2(ua.thread_elements()[0], ua.thread_elements()[1]);
+        part[(base + 2) * 32 + int(lane)] = float2(gb.thread_elements()[0], gb.thread_elements()[1]);
+        part[(base + 3) * 32 + int(lane)] = float2(ub.thread_elements()[0], ub.thread_elements()[1]);
+        part[(base + 4) * 32 + int(lane)] = float2(gc.thread_elements()[0], gc.thread_elements()[1]);
+        part[(base + 5) * 32 + int(lane)] = float2(uc.thread_elements()[0], uc.thread_elements()[1]);
+        part[(base + 6) * 32 + int(lane)] = float2(gd.thread_elements()[0], gd.thread_elements()[1]);
+        part[(base + 7) * 32 + int(lane)] = float2(ud.thread_elements()[0], ud.thread_elements()[1]);
+        part[(base + 8) * 32 + int(lane)] = float2(ge.thread_elements()[0], ge.thread_elements()[1]);
+        part[(base + 9) * 32 + int(lane)] = float2(ue.thread_elements()[0], ue.thread_elements()[1]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgid == 0) {
+        float2 gta = float2(ga.thread_elements()[0], ga.thread_elements()[1]);
+        float2 uta = float2(ua.thread_elements()[0], ua.thread_elements()[1]);
+        float2 gtb = float2(gb.thread_elements()[0], gb.thread_elements()[1]);
+        float2 utb = float2(ub.thread_elements()[0], ub.thread_elements()[1]);
+        float2 gtc = float2(gc.thread_elements()[0], gc.thread_elements()[1]);
+        float2 utc = float2(uc.thread_elements()[0], uc.thread_elements()[1]);
+        float2 gtd = float2(gd.thread_elements()[0], gd.thread_elements()[1]);
+        float2 utd = float2(ud.thread_elements()[0], ud.thread_elements()[1]);
+        float2 gte = float2(ge.thread_elements()[0], ge.thread_elements()[1]);
+        float2 ute = float2(ue.thread_elements()[0], ue.thread_elements()[1]);
+        #pragma unroll
+        for (int wk = 0; wk < WK - 1; ++wk) {
+            gta += part[(wk * TN + 0) * 32 + int(lane)];
+            uta += part[(wk * TN + 1) * 32 + int(lane)];
+            gtb += part[(wk * TN + 2) * 32 + int(lane)];
+            utb += part[(wk * TN + 3) * 32 + int(lane)];
+            gtc += part[(wk * TN + 4) * 32 + int(lane)];
+            utc += part[(wk * TN + 5) * 32 + int(lane)];
+            gtd += part[(wk * TN + 6) * 32 + int(lane)];
+            utd += part[(wk * TN + 7) * 32 + int(lane)];
+            gte += part[(wk * TN + 8) * 32 + int(lane)];
+            ute += part[(wk * TN + 9) * 32 + int(lane)];
+        }
+        {
+            const float gx = float(bfloat16_t(gta.x)), gy = float(bfloat16_t(gta.y));
+            const float ux = float(bfloat16_t(uta.x)), uy = float(bfloat16_t(uta.y));
+            if (fn_a < M) y[long(fn_a) * N + y_col + long(fm)] = half(bfloat16_t((gx / (1.0f + exp(-gx))) * ux));
+            if (fn_a + 1 < M) y[(long(fn_a) + 1) * N + y_col + long(fm)] = half(bfloat16_t((gy / (1.0f + exp(-gy))) * uy));
+        }
+        {
+            const float gx = float(bfloat16_t(gtb.x)), gy = float(bfloat16_t(gtb.y));
+            const float ux = float(bfloat16_t(utb.x)), uy = float(bfloat16_t(utb.y));
+            if (fn_b < M) y[long(fn_b) * N + y_col + long(fm)] = half(bfloat16_t((gx / (1.0f + exp(-gx))) * ux));
+            if (fn_b + 1 < M) y[(long(fn_b) + 1) * N + y_col + long(fm)] = half(bfloat16_t((gy / (1.0f + exp(-gy))) * uy));
+        }
+        {
+            const float gx = float(bfloat16_t(gtc.x)), gy = float(bfloat16_t(gtc.y));
+            const float ux = float(bfloat16_t(utc.x)), uy = float(bfloat16_t(utc.y));
+            if (fn_c < M) y[long(fn_c) * N + y_col + long(fm)] = half(bfloat16_t((gx / (1.0f + exp(-gx))) * ux));
+            if (fn_c + 1 < M) y[(long(fn_c) + 1) * N + y_col + long(fm)] = half(bfloat16_t((gy / (1.0f + exp(-gy))) * uy));
+        }
+        {
+            const float gx = float(bfloat16_t(gtd.x)), gy = float(bfloat16_t(gtd.y));
+            const float ux = float(bfloat16_t(utd.x)), uy = float(bfloat16_t(utd.y));
+            if (fn_d < M) y[long(fn_d) * N + y_col + long(fm)] = half(bfloat16_t((gx / (1.0f + exp(-gx))) * ux));
+            if (fn_d + 1 < M) y[(long(fn_d) + 1) * N + y_col + long(fm)] = half(bfloat16_t((gy / (1.0f + exp(-gy))) * uy));
+        }
+        {
+            const float gx = float(bfloat16_t(gte.x)), gy = float(bfloat16_t(gte.y));
+            const float ux = float(bfloat16_t(ute.x)), uy = float(bfloat16_t(ute.y));
+            if (fn_e < M) y[long(fn_e) * N + y_col + long(fm)] = half(bfloat16_t((gx / (1.0f + exp(-gx))) * ux));
+            if (fn_e + 1 < M) y[(long(fn_e) + 1) * N + y_col + long(fm)] = half(bfloat16_t((gy / (1.0f + exp(-gy))) * uy));
         }
     }
 }
