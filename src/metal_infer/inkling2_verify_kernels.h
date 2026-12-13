@@ -2016,33 +2016,58 @@ static inline void ink2_nvfp4_tile(
         for (int r = 0; r < 4; ++r) acc[v][r] = 0.0f;
 
     for (int k0 = int(lane) * LW; k0 < K; k0 += 32 * LW) {
-        uint q[4][NW];
-        float sc[4];
-        #pragma clang loop unroll(full)
-        for (int r = 0; r < 4; ++r) {
-            #pragma clang loop unroll(full)
-            for (int i = 0; i < NW; ++i) q[r][i] = wr[r * KW + (k0 >> 3) + i];
-            sc[r] = ink2_nv_scale_x(sr[r * KG + (k0 >> 4)]);
-        }
-        #pragma clang loop unroll(full)
-        for (int v = 0; v < V; ++v) {
-            const device vec<TA, 4>* xp = (const device vec<TA, 4>*)(x + ulong(src_rows[v]) * ulong(K) + k0);
+        if constexpr (V == 1) {
+            const device vec<TA, 4>* xp = (const device vec<TA, 4>*)(x + ulong(src_rows[0]) * ulong(K) + k0);
             float4 xv[2 * NW];
             #pragma clang loop unroll(full)
             for (int i = 0; i < 2 * NW; ++i) xv[i] = float4(xp[i]);
             #pragma clang loop unroll(full)
             for (int r = 0; r < 4; ++r) {
+                const float sc = ink2_nv_scale_x(sr[r * KG + (k0 >> 4)]);
                 float d = 0.0f;
                 #pragma clang loop unroll(full)
                 for (int i = 0; i < NW; ++i) {
+                    const uint qi = wr[r * KW + (k0 >> 3) + i];
                     #pragma clang loop unroll(full)
                     for (int j = 0; j < 4; ++j) {
-                        const float2 p = ink2_nv_pair(q[r][i], j);
+                        const float2 p = ink2_nv_pair(qi, j);
                         d = fma(xv[2 * i][j], p.x, d);
                         d = fma(xv[2 * i + 1][j], p.y, d);
                     }
                 }
-                acc[v][r] = fma(sc[r], d, acc[v][r]);
+                acc[0][r] = fma(sc, d, acc[0][r]);
+            }
+        } else {
+            float4 xv[V][2 * NW];
+            #pragma clang loop unroll(full)
+            for (int v = 0; v < V; ++v) {
+                const device vec<TA, 4>* xp = (const device vec<TA, 4>*)(x + ulong(src_rows[v]) * ulong(K) + k0);
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < 2 * NW; ++i) xv[v][i] = float4(xp[i]);
+            }
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < 4; ++r) {
+                const float sc = ink2_nv_scale_x(sr[r * KG + (k0 >> 4)]);
+                float2 wp[NW][4];
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < NW; ++i) {
+                    const uint qi = wr[r * KW + (k0 >> 3) + i];
+                    #pragma clang loop unroll(full)
+                    for (int j = 0; j < 4; ++j) wp[i][j] = ink2_nv_pair(qi, j);
+                }
+                #pragma clang loop unroll(full)
+                for (int v = 0; v < V; ++v) {
+                    float d = 0.0f;
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < NW; ++i) {
+                        #pragma clang loop unroll(full)
+                        for (int j = 0; j < 4; ++j) {
+                            d = fma(xv[v][2 * i][j], wp[i][j].x, d);
+                            d = fma(xv[v][2 * i + 1][j], wp[i][j].y, d);
+                        }
+                    }
+                    acc[v][r] = fma(sc, d, acc[v][r]);
+                }
             }
         }
     }
