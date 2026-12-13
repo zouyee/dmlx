@@ -1393,7 +1393,7 @@ pub const Inkling2VTableAdapter = struct {
                     if (sys_idx + 1 < ids.len) split = sys_idx + 1;
                 }
             }
-            if (split > 0 and ids.len <= inkling2.prefill_chunk_tokens) {
+            if (split > 0 and ids.len <= inkling2.max_prefill_chunk_tokens) {
                 var cp_state = try state_mod.InklingSequenceState.init(self.allocator, self.model.active.caches.len);
                 defer cp_state.deinit();
                 self.model.prefix_checkpoint_pos = split;
@@ -1410,9 +1410,21 @@ pub const Inkling2VTableAdapter = struct {
                 if (try tap.finish(self.model.ctx)) |rows| {
                     tap_consumed = true;
                     defer rows.deinit();
-                    try self.observeDraft(rows);
-                    if (rows.shape()[1] >= @as(i32, @intCast(split))) {
+                    const rs = rows.shape();
+                    const split_i: i32 = @intCast(split);
+                    if (rs[1] > split_i) {
+                        const pre_rows = try ops.slice(self.model.ctx, rows, &.{ 0, 0, 0 }, &.{ rs[0], split_i, rs[2] }, &.{ 1, 1, 1 });
+                        defer pre_rows.deinit();
+                        try self.observeDraft(pre_rows);
                         self.storeMtpTapSlotRange(ids[0..split], rows, split, @intCast(split), null);
+                        const suf_rows = try ops.slice(self.model.ctx, rows, &.{ 0, split_i, 0 }, &.{ rs[0], rs[1], rs[2] }, &.{ 1, 1, 1 });
+                        defer suf_rows.deinit();
+                        try self.observeDraft(suf_rows);
+                    } else {
+                        try self.observeDraft(rows);
+                        if (rs[1] == split_i) {
+                            self.storeMtpTapSlotRange(ids[0..split], rows, split, @intCast(split), null);
+                        }
                     }
                 }
                 self.prefix.insert(ids[0..split], 0, &cp_state) catch |err| {

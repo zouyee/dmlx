@@ -1,5 +1,5 @@
 {
   "strictSafety": true,
-  "maxIterations": 80,
-  "maxExperiments": 100
+  "maxIterations": 120,
+  "maxExperiments": 140
 }

@@ -3311,7 +3311,7 @@ fn appendKv(ctx: EagerContext, cache: *VisitCache, keys: Array, values: Array, w
         const target = if (window > 0)
             keep + rows + 1 + kv_slab_rows
         else
-            @min(@max(capacity * 2, keep + rows + 1), keep + rows + 1 + 1024);
+            @min(@max(capacity * 2, keep + rows + 1 + kv_slab_rows), keep + rows + 1 + 1024);
         const new_capacity = std.mem.alignForward(usize, target, kv_slab_rows);
         var fresh: [6]?Array = .{ null, null, null, null, null, null };
         errdefer for (fresh) |f| if (f) |a| a.deinit();
@@ -5223,9 +5223,11 @@ pub const Inkling2ServingModel = struct {
                 cp_cache.conv[1] = try convPrefixState(ctx, null, pre.v_proj, v_ksize, cp_pos);
                 const ks = pre.kt.shape();
                 const vs = pre.vt.shape();
-                const key_prefix = try ops.slice(ctx, pre.kt, &.{ 0, 0, 0, 0 }, &.{ ks[0], ks[1], @intCast(cp_pos), ks[3] }, &.{ 1, 1, 1, 1 });
+                const cp_start: usize = if (window > 0 and cp_pos > window) cp_pos - window else 0;
+                cp_cache.start = cp_start;
+                const key_prefix = try ops.slice(ctx, pre.kt, &.{ 0, 0, @intCast(cp_start), 0 }, &.{ ks[0], ks[1], @intCast(cp_pos), ks[3] }, &.{ 1, 1, 1, 1 });
                 defer key_prefix.deinit();
-                const value_prefix = try ops.slice(ctx, pre.vt, &.{ 0, 0, 0, 0 }, &.{ vs[0], vs[1], @intCast(cp_pos), vs[3] }, &.{ 1, 1, 1, 1 });
+                const value_prefix = try ops.slice(ctx, pre.vt, &.{ 0, 0, @intCast(cp_start), 0 }, &.{ vs[0], vs[1], @intCast(cp_pos), vs[3] }, &.{ 1, 1, 1, 1 });
                 defer value_prefix.deinit();
                 try appendKv(ctx, cp_cache, key_prefix, value_prefix, window, self.kvBits(window));
             }
