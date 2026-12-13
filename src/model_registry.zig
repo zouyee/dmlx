@@ -3950,6 +3950,49 @@ pub const Qwen38VTableAdapter = struct {
         return self.last_prefill_cached_tokens;
     }
 
+    fn observeDSpineNative(self: *Qwen38VTableAdapter, rows: Array) bool {
+        const eng = self.dspine_native orelse return false;
+        const ring = if (self.dspine_ctx) |*r| r else return false;
+        const n_rows: usize = @intCast(rows.shape()[1]);
+        if (n_rows == 0) return true;
+        const max_win: i32 = @intCast(ring.model.cfg.sliding_window - 1);
+        const need_cap: i32 = @intCast(@min(@as(usize, @intCast(max_win)), @max(@as(usize, 512), @as(usize, @intCast(ring.len)) + n_rows + 512)));
+        ring.ensureCap(need_cap) catch return false;
+        ring.evalSlabs() catch return false;
+        rows.eval() catch return false;
+        const tap_ptr: *const anyopaque = @ptrCast(c.c.mlx_array_data_uint8(rows.inner) orelse return false);
+        var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
+        if (!self.ensureDSpineRings(&rings)) return false;
+        const ring_slots: i32 = @min(ring.cap, max_win);
+        var off: usize = 0;
+        while (off < n_rows) {
+            const step: usize = @min(n_rows - off, 8);
+            var path_i32: [8]i32 = undefined;
+            for (0..step) |j| path_i32[j] = @intCast(off + j);
+            const k_i32: i32 = @intCast(step);
+            const rc = df2_nv.dflash2_native_observe_decode(
+                eng,
+                tap_ptr,
+                @intCast(n_rows),
+                &path_i32,
+                k_i32,
+                ring.fed,
+                ring.write_pos,
+                ring_slots,
+                ring.cap,
+                &rings,
+            );
+            if (rc != 0) return false;
+            ring.len = @min(ring_slots, ring.len + k_i32);
+            ring.fed += k_i32;
+            ring.write_pos = @mod(ring.write_pos + k_i32, ring_slots);
+            off += step;
+            if (off < n_rows) df2_nv.dflash2_native_sync(eng);
+        }
+        df2_nv.dflash2_native_sync(eng);
+        return true;
+    }
+
     fn dspinePrefill(self: *Qwen38VTableAdapter, ids: []const u32) anyerror!generation.MtpStepOut {
         self.last_prefill_cached_tokens = 0;
         const m = self.dspine.?;
@@ -4084,11 +4127,15 @@ pub const Qwen38VTableAdapter = struct {
                 }
                 if (try tap.finish(ctx)) |rows| {
                     defer rows.deinit();
-                    try self.dspine_ctx.?.observe(rows);
+                    if (!(kv_hit and rows.shape()[1] <= 128 and self.observeDSpineNative(rows))) {
+                        try self.dspine_ctx.?.observe(rows);
+                    }
                 }
             } else if (try tap.finish(ctx)) |rows| {
                 defer rows.deinit();
-                try self.dspine_ctx.?.observe(rows);
+                if (!(rows.shape()[1] <= 128 and self.observeDSpineNative(rows))) {
+                    try self.dspine_ctx.?.observe(rows);
+                }
                 const n_rows: usize = @intCast(rows.shape()[1]);
                 if (n_rows == ids.len and ids.len <= @min(max_win, @as(usize, 16384))) {
                     const kv_cache_len: usize = blk_kvlen: {
@@ -4153,8 +4200,9 @@ pub const Qwen38VTableAdapter = struct {
                     self.df2_sys_cache_rows = self.df2_cache_rows;
                     self.df2_cache_ids = try self.allocator.dupe(u32, ids);
                     self.df2_cache_rows = null;
-                    const copy = try ops.copy(ctx, rows);
-                    copy.eval() catch {};
+                    var retain_h = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_array_set(&retain_h, rows.inner));
+                    const copy = Array.fromHandle(retain_h);
                     self.df2_cache_rows = copy;
                     if (ids.len >= 512 and ids.len <= 4096) {
                         if (self.model.snapshotDir()) |dir| {
