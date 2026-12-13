@@ -205,6 +205,8 @@ static int wrap_ple(id<MTLDevice> dev, const Qwen4PleDesc *v, Q4PleBuf *out, NSM
     id<MTLComputePipelineState> p_router_topk8_pack_prefill;
     id<MTLComputePipelineState> p_moe_gu_prefill;
     id<MTLComputePipelineState> p_moe_down_prefill;
+    id<MTLComputePipelineState> p_moe_gu_qmv_prefill;
+    id<MTLComputePipelineState> p_moe_down_qmv_prefill;
     id<MTLComputePipelineState> p_ple_commit_conv_chain;
 
     int32_t num_layers;
@@ -519,6 +521,8 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
         e->p_router_topk8_pack_prefill = make_pso(dev, lib, @"q4_router_topk8_pack_prefill");
         e->p_moe_gu_prefill = make_pso(dev, lib, @"q4_moe_gu_swiglu_prefill");
         e->p_moe_down_prefill = make_pso(dev, lib, @"q4_moe_down_prefill");
+        e->p_moe_gu_qmv_prefill = make_pso(dev, lib, @"q4_moe_gu_qmv_prefill");
+        e->p_moe_down_qmv_prefill = make_pso(dev, lib, @"q4_moe_down_qmv_prefill");
         e->p_ple_commit_conv_chain = make_pso(dev, lib, @"q4_ple_commit_conv_chain");
 
         if (!e->p_tile_embed_rmsnorm || !e->p_ple_gate_c_in || !e->p_ple_conv_add_rmsnorm ||
@@ -537,7 +541,8 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
             !e->p_full_qkv_rope_paged || !e->p_full_sdpa_gate_paged || !e->p_full_qsa_sdpa_split_paged ||
             !e->p_qmm_tile16 || !e->p_qmm_tile32 || !e->p_gdn_wide_chain_inplace || !e->p_gdn_commit_conv_chain ||
             !e->p_full_prefill_sdpa_gate || !e->p_router_topk8_pack_prefill ||
-            !e->p_moe_gu_prefill || !e->p_moe_down_prefill || !e->p_ple_commit_conv_chain) {
+            !e->p_moe_gu_prefill || !e->p_moe_down_prefill ||
+            !e->p_moe_gu_qmv_prefill || !e->p_moe_down_qmv_prefill || !e->p_ple_commit_conv_chain) {
             return NULL;
         }
 
@@ -2633,7 +2638,8 @@ int qwen4_native_prefill_chunk(
             [enc dispatchThreadgroups:MTLSizeMake(2, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             Q4_BARRIER(enc);
 
-            [enc setComputePipelineState:e->p_moe_gu_prefill];
+            const NSUInteger mma_work_off = 256u * sizeof(uint32_t);
+            [enc setComputePipelineState:e->p_moe_gu_qmv_prefill];
             [enc setBuffer:e->b_mixed offset:0 atIndex:0];
             [enc setBuffer:e->b_pf_work_exp offset:0 atIndex:1];
             [enc setBuffer:e->b_pf_work_off offset:0 atIndex:2];
@@ -2643,14 +2649,38 @@ int qwen4_native_prefill_chunk(
             [enc setBuffer:lb->sw_gate_up.scales.buf offset:lb->sw_gate_up.scales.offset atIndex:6];
             [enc setBuffer:lb->sw_gate_up.biases.buf offset:lb->sw_gate_up.biases.offset atIndex:7];
             [enc setBuffer:e->b_moe_mid offset:0 atIndex:8];
+            [enc dispatchThreadgroupsWithIndirectBuffer:e->b_moe_indirect indirectBufferOffset:24 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setComputePipelineState:e->p_moe_gu_prefill];
+            [enc setBuffer:e->b_mixed offset:0 atIndex:0];
+            [enc setBuffer:e->b_pf_work_exp offset:mma_work_off atIndex:1];
+            [enc setBuffer:e->b_pf_work_off offset:mma_work_off atIndex:2];
+            [enc setBuffer:e->b_pf_work_cnt offset:mma_work_off atIndex:3];
+            [enc setBuffer:e->b_pf_pairs offset:0 atIndex:4];
+            [enc setBuffer:lb->sw_gate_up.w.buf offset:lb->sw_gate_up.w.offset atIndex:5];
+            [enc setBuffer:lb->sw_gate_up.scales.buf offset:lb->sw_gate_up.scales.offset atIndex:6];
+            [enc setBuffer:lb->sw_gate_up.biases.buf offset:lb->sw_gate_up.biases.offset atIndex:7];
+            [enc setBuffer:e->b_moe_mid offset:0 atIndex:8];
             [enc dispatchThreadgroupsWithIndirectBuffer:e->b_moe_indirect indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             Q4_BARRIER(enc);
 
-            [enc setComputePipelineState:e->p_moe_down_prefill];
+            [enc setComputePipelineState:e->p_moe_down_qmv_prefill];
             [enc setBuffer:e->b_moe_mid offset:0 atIndex:0];
             [enc setBuffer:e->b_pf_work_exp offset:0 atIndex:1];
             [enc setBuffer:e->b_pf_work_off offset:0 atIndex:2];
             [enc setBuffer:e->b_pf_work_cnt offset:0 atIndex:3];
+            [enc setBuffer:e->b_pf_pairs offset:0 atIndex:4];
+            [enc setBuffer:lb->sw_down.w.buf offset:lb->sw_down.w.offset atIndex:5];
+            [enc setBuffer:lb->sw_down.scales.buf offset:lb->sw_down.scales.offset atIndex:6];
+            [enc setBuffer:lb->sw_down.biases.buf offset:lb->sw_down.biases.offset atIndex:7];
+            [enc setBuffer:e->b_moe_d_out offset:0 atIndex:8];
+            [enc dispatchThreadgroupsWithIndirectBuffer:e->b_moe_indirect indirectBufferOffset:36 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setComputePipelineState:e->p_moe_down_prefill];
+            [enc setBuffer:e->b_moe_mid offset:0 atIndex:0];
+            [enc setBuffer:e->b_pf_work_exp offset:mma_work_off atIndex:1];
+            [enc setBuffer:e->b_pf_work_off offset:mma_work_off atIndex:2];
+            [enc setBuffer:e->b_pf_work_cnt offset:mma_work_off atIndex:3];
             [enc setBuffer:e->b_pf_pairs offset:0 atIndex:4];
             [enc setBuffer:lb->sw_down.w.buf offset:lb->sw_down.w.offset atIndex:5];
             [enc setBuffer:lb->sw_down.scales.buf offset:lb->sw_down.scales.offset atIndex:6];

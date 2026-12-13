@@ -3393,38 +3393,49 @@ kernel void q4_router_topk8_pack_prefill(
     for (uint i = 0u; i < total_pairs; ++i) {
         if (uint(tg_exp[i]) == tid) cnt++;
     }
-    uint n_work = (cnt + 7u) >> 3u;
+    uint n_qmv = (cnt == 1u || cnt == 2u) ? 1u : 0u;
+    uint n_mma = (cnt >= 3u) ? ((cnt + 7u) >> 3u) : 0u;
 
     uint sg_p_pos = simd_prefix_exclusive_sum(cnt);
     uint sg_p_sum = simd_sum(cnt);
-    uint sg_w_pos = simd_prefix_exclusive_sum(n_work);
-    uint sg_w_sum = simd_sum(n_work);
+    uint sg_q_pos = simd_prefix_exclusive_sum(n_qmv);
+    uint sg_q_sum = simd_sum(n_qmv);
+    uint sg_w_pos = simd_prefix_exclusive_sum(n_mma);
+    uint sg_w_sum = simd_sum(n_mma);
 
     threadgroup uint tg_psums[8], tg_poff[8];
+    threadgroup uint tg_qsums[8], tg_qoff[8];
     threadgroup uint tg_wsums[8], tg_woff[8];
-    threadgroup uint tg_tot_work;
+    threadgroup uint tg_tot_qmv, tg_tot_mma;
     if (lane == 0u) {
         tg_psums[sg] = sg_p_sum;
+        tg_qsums[sg] = sg_q_sum;
         tg_wsums[sg] = sg_w_sum;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
         uint pv = (lane < 8u) ? tg_psums[lane] : 0u;
         uint poff = simd_prefix_exclusive_sum(pv);
+        uint qv = (lane < 8u) ? tg_qsums[lane] : 0u;
+        uint qoff = simd_prefix_exclusive_sum(qv);
+        uint qtot = simd_sum(qv);
         uint wv = (lane < 8u) ? tg_wsums[lane] : 0u;
         uint woff = simd_prefix_exclusive_sum(wv);
         uint wtot = simd_sum(wv);
         if (lane < 8u) {
             tg_poff[lane] = poff;
+            tg_qoff[lane] = qoff;
             tg_woff[lane] = woff;
         }
-        if (lane == 0u) tg_tot_work = wtot;
+        if (lane == 0u) {
+            tg_tot_qmv = qtot;
+            tg_tot_mma = wtot;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (cnt > 0u) {
         uint p_base = tg_poff[sg] + sg_p_pos;
-        uint w_base = tg_woff[sg] + sg_w_pos;
         uint written = 0u;
         for (uint i = 0u; i < total_pairs; ++i) {
             if (uint(tg_exp[i]) == tid) {
@@ -3432,15 +3443,239 @@ kernel void q4_router_topk8_pack_prefill(
                 written++;
             }
         }
-        for (uint w = 0u; w < n_work; ++w) {
-            u_work_exp[w_base + w] = tid;
-            u_work_off[w_base + w] = p_base + w * 8u;
-            u_work_cnt[w_base + w] = min(8u, cnt - w * 8u);
+        if (n_qmv > 0u) {
+            uint q_idx = tg_qoff[sg] + sg_q_pos;
+            u_work_exp[q_idx] = tid;
+            u_work_off[q_idx] = p_base;
+            u_work_cnt[q_idx] = cnt;
+        } else {
+            uint w_base = 256u + tg_woff[sg] + sg_w_pos;
+            for (uint w = 0u; w < n_mma; ++w) {
+                u_work_exp[w_base + w] = tid;
+                u_work_off[w_base + w] = p_base + w * 8u;
+                u_work_cnt[w_base + w] = min(8u, cnt - w * 8u);
+            }
         }
     }
     if (tid == 0u) {
-        indirect_args[0] = 16u; indirect_args[1] = tg_tot_work; indirect_args[2] = 1u;
-        indirect_args[3] = 32u; indirect_args[4] = tg_tot_work; indirect_args[5] = 1u;
+        indirect_args[0] = 16u; indirect_args[1] = tg_tot_mma; indirect_args[2] = 1u;
+        indirect_args[3] = 32u; indirect_args[4] = tg_tot_mma; indirect_args[5] = 1u;
+        indirect_args[6] = 64u; indirect_args[7] = tg_tot_qmv; indirect_args[8] = 1u;
+        indirect_args[9] = 256u; indirect_args[10] = tg_tot_qmv; indirect_args[11] = 1u;
+    }
+}
+
+kernel void q4_moe_gu_qmv_prefill(
+    const device bfloat* x [[buffer(0)]],
+    const device uint* u_work_exp [[buffer(1)]],
+    const device uint* u_work_off [[buffer(2)]],
+    const device uint* u_work_cnt [[buffer(3)]],
+    const device ushort* u_pairs [[buffer(4)]],
+    const device uchar* w_gu [[buffer(5)]],
+    const device bfloat* sc_gu [[buffer(6)]],
+    const device bfloat* bs_gu [[buffer(7)]],
+    device bfloat* mid [[buffer(8)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x;
+    const uint u = tgid.y;
+    const uint e = u_work_exp[u];
+    const uint off = u_work_off[u];
+    const uint cnt = u_work_cnt[u];
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint os0 = uint(u_pairs[off]);
+    const uint t0 = os0 >> 3u;
+    const bool has1 = (cnt > 1u);
+    const uint os1 = has1 ? uint(u_pairs[off + 1u]) : os0;
+    const uint t1 = os1 >> 3u;
+
+    const device bfloat* xr0 = x + (size_t)t0 * 2048u;
+    const device bfloat* xr1 = x + (size_t)t1 * 2048u;
+    const long ng_base = (long)tgid.x * 8 + (long)sg * 2;
+    const uint gl = lane >> 2u;
+    const uint sub = lane & 3u;
+    float ag0[2] = {0.0f, 0.0f}, au0[2] = {0.0f, 0.0f};
+    float ag1[2] = {0.0f, 0.0f}, au1[2] = {0.0f, 0.0f};
+    for (uint it = 0u; it < 4u; ++it) {
+        const uint g = it * 8u + gl;
+        const uint k0 = g * 64u + sub * 16u;
+        const bfloat4 a0 = *((const device bfloat4*)(xr0 + k0 + 0u));
+        const bfloat4 a1 = *((const device bfloat4*)(xr0 + k0 + 4u));
+        const bfloat4 a2 = *((const device bfloat4*)(xr0 + k0 + 8u));
+        const bfloat4 a3 = *((const device bfloat4*)(xr0 + k0 + 12u));
+        const float xs0 = (float(a0[0]) + float(a0[1]) + float(a0[2]) + float(a0[3]))
+                        + (float(a1[0]) + float(a1[1]) + float(a1[2]) + float(a1[3]))
+                        + (float(a2[0]) + float(a2[1]) + float(a2[2]) + float(a2[3]))
+                        + (float(a3[0]) + float(a3[1]) + float(a3[2]) + float(a3[3]));
+        bfloat4 b0, b1, b2, b3;
+        float xs1 = 0.0f;
+        if (has1) {
+            b0 = *((const device bfloat4*)(xr1 + k0 + 0u));
+            b1 = *((const device bfloat4*)(xr1 + k0 + 4u));
+            b2 = *((const device bfloat4*)(xr1 + k0 + 8u));
+            b3 = *((const device bfloat4*)(xr1 + k0 + 12u));
+            xs1 = (float(b0[0]) + float(b0[1]) + float(b0[2]) + float(b0[3]))
+                + (float(b1[0]) + float(b1[1]) + float(b1[2]) + float(b1[3]))
+                + (float(b2[0]) + float(b2[1]) + float(b2[2]) + float(b2[3]))
+                + (float(b3[0]) + float(b3[1]) + float(b3[2]) + float(b3[3]));
+        }
+        const long woff = (long)g * 32 + (long)sub * 8;
+        #pragma unroll
+        for (uint r = 0u; r < 2u; ++r) {
+            const long rg = (long)e * 1024 + ng_base + (long)r;
+            const long ru = rg + 512;
+            {
+                const uint2 wd = *((const device uint2*)(w_gu + rg * 1024 + woff));
+                const float sc = float(sc_gu[rg * 32 + g]);
+                const float bi = float(bs_gu[rg * 32 + g]);
+                float d0 = float((wd.x >> 0) & 0xFu) * float(a0[0]) + float((wd.x >> 4) & 0xFu) * float(a0[1])
+                         + float((wd.x >> 8) & 0xFu) * float(a0[2]) + float((wd.x >> 12) & 0xFu) * float(a0[3])
+                         + float((wd.x >> 16) & 0xFu) * float(a1[0]) + float((wd.x >> 20) & 0xFu) * float(a1[1])
+                         + float((wd.x >> 24) & 0xFu) * float(a1[2]) + float((wd.x >> 28) & 0xFu) * float(a1[3])
+                         + float((wd.y >> 0) & 0xFu) * float(a2[0]) + float((wd.y >> 4) & 0xFu) * float(a2[1])
+                         + float((wd.y >> 8) & 0xFu) * float(a2[2]) + float((wd.y >> 12) & 0xFu) * float(a2[3])
+                         + float((wd.y >> 16) & 0xFu) * float(a3[0]) + float((wd.y >> 20) & 0xFu) * float(a3[1])
+                         + float((wd.y >> 24) & 0xFu) * float(a3[2]) + float((wd.y >> 28) & 0xFu) * float(a3[3]);
+                ag0[r] += d0 * sc + xs0 * bi;
+                if (has1) {
+                    float d1 = float((wd.x >> 0) & 0xFu) * float(b0[0]) + float((wd.x >> 4) & 0xFu) * float(b0[1])
+                             + float((wd.x >> 8) & 0xFu) * float(b0[2]) + float((wd.x >> 12) & 0xFu) * float(b0[3])
+                             + float((wd.x >> 16) & 0xFu) * float(b1[0]) + float((wd.x >> 20) & 0xFu) * float(b1[1])
+                             + float((wd.x >> 24) & 0xFu) * float(b1[2]) + float((wd.x >> 28) & 0xFu) * float(b1[3])
+                             + float((wd.y >> 0) & 0xFu) * float(b2[0]) + float((wd.y >> 4) & 0xFu) * float(b2[1])
+                             + float((wd.y >> 8) & 0xFu) * float(b2[2]) + float((wd.y >> 12) & 0xFu) * float(b2[3])
+                             + float((wd.y >> 16) & 0xFu) * float(b3[0]) + float((wd.y >> 20) & 0xFu) * float(b3[1])
+                             + float((wd.y >> 24) & 0xFu) * float(b3[2]) + float((wd.y >> 28) & 0xFu) * float(b3[3]);
+                    ag1[r] += d1 * sc + xs1 * bi;
+                }
+            }
+            {
+                const uint2 wd = *((const device uint2*)(w_gu + ru * 1024 + woff));
+                const float sc = float(sc_gu[ru * 32 + g]);
+                const float bi = float(bs_gu[ru * 32 + g]);
+                float d0 = float((wd.x >> 0) & 0xFu) * float(a0[0]) + float((wd.x >> 4) & 0xFu) * float(a0[1])
+                         + float((wd.x >> 8) & 0xFu) * float(a0[2]) + float((wd.x >> 12) & 0xFu) * float(a0[3])
+                         + float((wd.x >> 16) & 0xFu) * float(a1[0]) + float((wd.x >> 20) & 0xFu) * float(a1[1])
+                         + float((wd.x >> 24) & 0xFu) * float(a1[2]) + float((wd.x >> 28) & 0xFu) * float(a1[3])
+                         + float((wd.y >> 0) & 0xFu) * float(a2[0]) + float((wd.y >> 4) & 0xFu) * float(a2[1])
+                         + float((wd.y >> 8) & 0xFu) * float(a2[2]) + float((wd.y >> 12) & 0xFu) * float(a2[3])
+                         + float((wd.y >> 16) & 0xFu) * float(a3[0]) + float((wd.y >> 20) & 0xFu) * float(a3[1])
+                         + float((wd.y >> 24) & 0xFu) * float(a3[2]) + float((wd.y >> 28) & 0xFu) * float(a3[3]);
+                au0[r] += d0 * sc + xs0 * bi;
+                if (has1) {
+                    float d1 = float((wd.x >> 0) & 0xFu) * float(b0[0]) + float((wd.x >> 4) & 0xFu) * float(b0[1])
+                             + float((wd.x >> 8) & 0xFu) * float(b0[2]) + float((wd.x >> 12) & 0xFu) * float(b0[3])
+                             + float((wd.x >> 16) & 0xFu) * float(b1[0]) + float((wd.x >> 20) & 0xFu) * float(b1[1])
+                             + float((wd.x >> 24) & 0xFu) * float(b1[2]) + float((wd.x >> 28) & 0xFu) * float(b1[3])
+                             + float((wd.y >> 0) & 0xFu) * float(b2[0]) + float((wd.y >> 4) & 0xFu) * float(b2[1])
+                             + float((wd.y >> 8) & 0xFu) * float(b2[2]) + float((wd.y >> 12) & 0xFu) * float(b2[3])
+                             + float((wd.y >> 16) & 0xFu) * float(b3[0]) + float((wd.y >> 20) & 0xFu) * float(b3[1])
+                             + float((wd.y >> 24) & 0xFu) * float(b3[2]) + float((wd.y >> 28) & 0xFu) * float(b3[3]);
+                    au1[r] += d1 * sc + xs1 * bi;
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint r = 0u; r < 2u; ++r) {
+        float sg0 = simd_sum(ag0[r]);
+        float su0 = simd_sum(au0[r]);
+        if (lane == 0u) {
+            bfloat ga = bfloat(sg0 / (1.0f + exp(-sg0)));
+            mid[(size_t)os0 * 512u + (size_t)(ng_base + (long)r)] = bfloat(float(ga) * float(bfloat(su0)));
+        }
+        if (has1) {
+            float sg1 = simd_sum(ag1[r]);
+            float su1 = simd_sum(au1[r]);
+            if (lane == 0u) {
+                bfloat ga = bfloat(sg1 / (1.0f + exp(-sg1)));
+                mid[(size_t)os1 * 512u + (size_t)(ng_base + (long)r)] = bfloat(float(ga) * float(bfloat(su1)));
+            }
+        }
+    }
+}
+
+kernel void q4_moe_down_qmv_prefill(
+    const device bfloat* mid [[buffer(0)]],
+    const device uint* u_work_exp [[buffer(1)]],
+    const device uint* u_work_off [[buffer(2)]],
+    const device uint* u_work_cnt [[buffer(3)]],
+    const device ushort* u_pairs [[buffer(4)]],
+    const device uchar* w_d [[buffer(5)]],
+    const device bfloat* sc_d [[buffer(6)]],
+    const device bfloat* bs_d [[buffer(7)]],
+    device bfloat* d_out [[buffer(8)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x;
+    const uint u = tgid.y;
+    const uint e = u_work_exp[u];
+    const uint off = u_work_off[u];
+    const uint cnt = u_work_cnt[u];
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint os0 = uint(u_pairs[off]);
+    const bool has1 = (cnt > 1u);
+    const uint os1 = has1 ? uint(u_pairs[off + 1u]) : os0;
+
+    const device bfloat* xr0 = mid + (size_t)os0 * 512u;
+    const device bfloat* xr1 = mid + (size_t)os1 * 512u;
+    const uint g = lane >> 2u;
+    const uint sub = lane & 3u;
+    const uint k0 = g * 64u + sub * 16u;
+    const bfloat4 a0 = *((const device bfloat4*)(xr0 + k0 + 0u));
+    const bfloat4 a1 = *((const device bfloat4*)(xr0 + k0 + 4u));
+    const bfloat4 a2 = *((const device bfloat4*)(xr0 + k0 + 8u));
+    const bfloat4 a3 = *((const device bfloat4*)(xr0 + k0 + 12u));
+    const float xs0 = (float(a0[0]) + float(a0[1]) + float(a0[2]) + float(a0[3]))
+                    + (float(a1[0]) + float(a1[1]) + float(a1[2]) + float(a1[3]))
+                    + (float(a2[0]) + float(a2[1]) + float(a2[2]) + float(a2[3]))
+                    + (float(a3[0]) + float(a3[1]) + float(a3[2]) + float(a3[3]));
+    bfloat4 b0, b1, b2, b3;
+    float xs1 = 0.0f;
+    if (has1) {
+        b0 = *((const device bfloat4*)(xr1 + k0 + 0u));
+        b1 = *((const device bfloat4*)(xr1 + k0 + 4u));
+        b2 = *((const device bfloat4*)(xr1 + k0 + 8u));
+        b3 = *((const device bfloat4*)(xr1 + k0 + 12u));
+        xs1 = (float(b0[0]) + float(b0[1]) + float(b0[2]) + float(b0[3]))
+            + (float(b1[0]) + float(b1[1]) + float(b1[2]) + float(b1[3]))
+            + (float(b2[0]) + float(b2[1]) + float(b2[2]) + float(b2[3]))
+            + (float(b3[0]) + float(b3[1]) + float(b3[2]) + float(b3[3]));
+    }
+    const long n_base = (long)tgid.x * 8 + (long)sg * 2;
+    const long woff = (long)lane * 8;
+    #pragma unroll
+    for (uint r = 0u; r < 2u; ++r) {
+        const long row = (long)e * 2048 + n_base + (long)r;
+        const uint2 wd = *((const device uint2*)(w_d + row * 256 + woff));
+        const float sc = float(sc_d[row * 8 + g]);
+        const float bi = float(bs_d[row * 8 + g]);
+        float d0 = float((wd.x >> 0) & 0xFu) * float(a0[0]) + float((wd.x >> 4) & 0xFu) * float(a0[1])
+                 + float((wd.x >> 8) & 0xFu) * float(a0[2]) + float((wd.x >> 12) & 0xFu) * float(a0[3])
+                 + float((wd.x >> 16) & 0xFu) * float(a1[0]) + float((wd.x >> 20) & 0xFu) * float(a1[1])
+                 + float((wd.x >> 24) & 0xFu) * float(a1[2]) + float((wd.x >> 28) & 0xFu) * float(a1[3])
+                 + float((wd.y >> 0) & 0xFu) * float(a2[0]) + float((wd.y >> 4) & 0xFu) * float(a2[1])
+                 + float((wd.y >> 8) & 0xFu) * float(a2[2]) + float((wd.y >> 12) & 0xFu) * float(a2[3])
+                 + float((wd.y >> 16) & 0xFu) * float(a3[0]) + float((wd.y >> 20) & 0xFu) * float(a3[1])
+                 + float((wd.y >> 24) & 0xFu) * float(a3[2]) + float((wd.y >> 28) & 0xFu) * float(a3[3]);
+        float s0 = simd_sum(d0 * sc + xs0 * bi);
+        if (lane == 0u) d_out[(size_t)os0 * 2048u + (size_t)(n_base + (long)r)] = bfloat(s0);
+        if (has1) {
+            float d1 = float((wd.x >> 0) & 0xFu) * float(b0[0]) + float((wd.x >> 4) & 0xFu) * float(b0[1])
+                     + float((wd.x >> 8) & 0xFu) * float(b0[2]) + float((wd.x >> 12) & 0xFu) * float(b0[3])
+                     + float((wd.x >> 16) & 0xFu) * float(b1[0]) + float((wd.x >> 20) & 0xFu) * float(b1[1])
+                     + float((wd.x >> 24) & 0xFu) * float(b1[2]) + float((wd.x >> 28) & 0xFu) * float(b1[3])
+                     + float((wd.y >> 0) & 0xFu) * float(b2[0]) + float((wd.y >> 4) & 0xFu) * float(b2[1])
+                     + float((wd.y >> 8) & 0xFu) * float(b2[2]) + float((wd.y >> 12) & 0xFu) * float(b2[3])
+                     + float((wd.y >> 16) & 0xFu) * float(b3[0]) + float((wd.y >> 20) & 0xFu) * float(b3[1])
+                     + float((wd.y >> 24) & 0xFu) * float(b3[2]) + float((wd.y >> 28) & 0xFu) * float(b3[3]);
+            float s1 = simd_sum(d1 * sc + xs1 * bi);
+            if (lane == 0u) d_out[(size_t)os1 * 2048u + (size_t)(n_base + (long)r)] = bfloat(s1);
+        }
     }
 }
 
