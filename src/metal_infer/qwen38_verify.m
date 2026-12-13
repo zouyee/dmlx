@@ -125,6 +125,7 @@ typedef struct {
     id<MTLComputePipelineState> p_gdn_pf_pipe;
     id<MTLComputePipelineState> p_attn_pf_q_rope;
     id<MTLComputePipelineState> p_attn_pf_sdpa_gate;
+    id<MTLComputePipelineState> p_attn_pf_sdpa_gate_bm2;
     id<MTLComputePipelineState> p_add_rmsnorm_bf16;
     id<MTLComputePipelineState> p_ane_join_add_rmsnorm;
     id<MTLComputePipelineState> p_ane_tap_copy;
@@ -529,6 +530,7 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     eng->p_gdn_pf_pipe      = make_pso(dev, lib, "q38_gdn_prefill_pipe");
     eng->p_attn_pf_q_rope   = make_pso(dev, lib, "q38_prefill_q_norm_rope");
     eng->p_attn_pf_sdpa_gate = make_pso(dev, lib, "q38_prefill_sdpa_gate");
+    eng->p_attn_pf_sdpa_gate_bm2 = make_pso(dev, lib, "q38_prefill_sdpa_gate_bm2");
     eng->p_add_rmsnorm_bf16 = make_pso(dev, lib, "q38_add_rmsnorm_bf16");
     eng->p_ane_join_add_rmsnorm = make_pso(dev, lib, "q38_ane_join_add_rmsnorm");
     eng->p_ane_tap_copy     = make_pso(dev, lib, "q38_ane_tap_copy");
@@ -1844,10 +1846,12 @@ int qwen38_native_prefill_chunk(
                 PF_BARRIER();
 
                 // Update conv_state in-place || run delta-rule recurrence concurrently!
+                uint32_t gdn_cp_p[2] = { S_u32, 0u };
                 [enc setComputePipelineState:eng->p_gdn_pf_update_conv];
                 [enc setBuffer:gdn_conv[gi].buf offset:gdn_conv[gi].offset atIndex:0];
                 [enc setBuffer:eng->pf_gdn_qkv offset:0 atIndex:1];
-                [enc setBytes:&S_u32 length:sizeof(uint32_t) atIndex:2];
+                [enc setBytes:gdn_cp_p length:sizeof(gdn_cp_p) atIndex:2];
+                [enc setBuffer:gdn_conv[gi].buf offset:gdn_conv[gi].offset atIndex:3];
                 [enc dispatchThreads:MTLSizeMake(10240, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
@@ -1860,7 +1864,8 @@ int qwen38_native_prefill_chunk(
                     [enc setBuffer:eng->pf_gdn_beta offset:0 atIndex:4];
                     [enc setBuffer:gdn_ssm[gi].buf offset:gdn_ssm[gi].offset atIndex:5];
                     [enc setBuffer:eng->pf_gdn_y offset:0 atIndex:6];
-                    [enc setBytes:&S_u32 length:sizeof(uint32_t) atIndex:7];
+                    [enc setBytes:gdn_cp_p length:sizeof(gdn_cp_p) atIndex:7];
+                    [enc setBuffer:gdn_ssm[gi].buf offset:gdn_ssm[gi].offset atIndex:8];
                     [enc dispatchThreadgroups:MTLSizeMake(8, 48, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 } else {
@@ -2129,6 +2134,9 @@ static void encode_ane_mixer_half(
     uint32_t kv_cap,
     const BufSlice *gdn_conv,
     const BufSlice *gdn_ssm,
+    const BufSlice *cp_gdn_conv,
+    const BufSlice *cp_gdn_ssm,
+    uint32_t cp_row,
     const BufSlice *attn_k,
     const BufSlice *attn_v,
     uint32_t eps_bits
@@ -2167,10 +2175,14 @@ static void encode_ane_mixer_half(
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
+        uint32_t gdn_cp_p[2] = { rows, cp_row };
+        const BufSlice cp_c = (cp_row >= 3u && cp_gdn_conv) ? cp_gdn_conv[gi] : gdn_conv[gi];
+        const BufSlice cp_s = (cp_row > 0u && cp_gdn_ssm) ? cp_gdn_ssm[gi] : gdn_ssm[gi];
         [enc setComputePipelineState:eng->p_gdn_pf_update_conv];
         [enc setBuffer:gdn_conv[gi].buf offset:gdn_conv[gi].offset atIndex:0];
         [enc setBuffer:eng->ane_gdn_qkv offset:0 atIndex:1];
-        [enc setBytes:&rows length:sizeof(uint32_t) atIndex:2];
+        [enc setBytes:gdn_cp_p length:sizeof(gdn_cp_p) atIndex:2];
+        [enc setBuffer:cp_c.buf offset:cp_c.offset atIndex:3];
         [enc dispatchThreads:MTLSizeMake(10240, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         [enc setComputePipelineState:eng->p_gdn_pf_pipe ? eng->p_gdn_pf_pipe : eng->p_gdn_pf_rec];
@@ -2181,10 +2193,12 @@ static void encode_ane_mixer_half(
         [enc setBuffer:eng->ane_gdn_beta offset:0 atIndex:4];
         [enc setBuffer:gdn_ssm[gi].buf offset:gdn_ssm[gi].offset atIndex:5];
         [enc setBuffer:eng->ane_gdn_y offset:0 atIndex:6];
-        [enc setBytes:&rows length:sizeof(uint32_t) atIndex:7];
         if (eng->p_gdn_pf_pipe) {
+            [enc setBytes:gdn_cp_p length:sizeof(gdn_cp_p) atIndex:7];
+            [enc setBuffer:cp_s.buf offset:cp_s.offset atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(8, 48, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
+            [enc setBytes:&rows length:sizeof(uint32_t) atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(1, 32, 48) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -2230,14 +2244,25 @@ static void encode_ane_mixer_half(
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         uint32_t sd_params[3] = { rows, kv_len, kv_cap };
-        [enc setComputePipelineState:eng->p_attn_pf_sdpa_gate];
-        [enc setBuffer:eng->ane_attn_q offset:0 atIndex:0];
-        [enc setBuffer:attn_k[ai].buf offset:attn_k[ai].offset atIndex:1];
-        [enc setBuffer:attn_v[ai].buf offset:attn_v[ai].offset atIndex:2];
-        [enc setBuffer:eng->ane_attn_q_lin offset:0 atIndex:3];
-        [enc setBuffer:eng->ane_attn_gated offset:0 atIndex:4];
-        [enc setBytes:sd_params length:sizeof(sd_params) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(4, (NSUInteger)rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (eng->p_attn_pf_sdpa_gate_bm2 && rows >= 8u) {
+            [enc setComputePipelineState:eng->p_attn_pf_sdpa_gate_bm2];
+            [enc setBuffer:eng->ane_attn_q offset:0 atIndex:0];
+            [enc setBuffer:attn_k[ai].buf offset:attn_k[ai].offset atIndex:1];
+            [enc setBuffer:attn_v[ai].buf offset:attn_v[ai].offset atIndex:2];
+            [enc setBuffer:eng->ane_attn_q_lin offset:0 atIndex:3];
+            [enc setBuffer:eng->ane_attn_gated offset:0 atIndex:4];
+            [enc setBytes:sd_params length:sizeof(sd_params) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(4, (NSUInteger)((rows + 1u) / 2u), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            [enc setComputePipelineState:eng->p_attn_pf_sdpa_gate];
+            [enc setBuffer:eng->ane_attn_q offset:0 atIndex:0];
+            [enc setBuffer:attn_k[ai].buf offset:attn_k[ai].offset atIndex:1];
+            [enc setBuffer:attn_v[ai].buf offset:attn_v[ai].offset atIndex:2];
+            [enc setBuffer:eng->ane_attn_q_lin offset:0 atIndex:3];
+            [enc setBuffer:eng->ane_attn_gated offset:0 atIndex:4];
+            [enc setBytes:sd_params length:sizeof(sd_params) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(4, (NSUInteger)rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         encode_qmm_mpp(enc, eng, eng->ane_attn_gated, &lb->attn_o, eng->ane_branch, rows);
@@ -2336,6 +2361,9 @@ int qwen38_native_ane_prefill_chunk(
         }
 
         BufSlice gdn_conv[MAX_GDN], gdn_ssm[MAX_GDN];
+        BufSlice cp_gdn_conv[MAX_GDN], cp_gdn_ssm[MAX_GDN];
+        const uint32_t cp_b = (inp->cp_gdn_states != NULL && inp->checkpoint_pos > na + 3 && inp->checkpoint_pos < S)
+            ? (uint32_t)(inp->checkpoint_pos - na) : 0u;
         BufSlice attn_k[MAX_ATTN], attn_v[MAX_ATTN];
         int gdn_map[MAX_LAYERS], attn_map[MAX_LAYERS];
         int g_cnt = 0, a_cnt = 0;
@@ -2346,6 +2374,13 @@ int qwen38_native_ane_prefill_chunk(
                 gdn_conv[g_cnt] = wrap_cached(eng->dev, &eng->gdn_conv_wrap[g_cnt], inp->gdn_states[g_cnt].conv_state_ptr, inp->gdn_states[g_cnt].conv_nbytes);
                 gdn_ssm[g_cnt]  = wrap_cached(eng->dev, &eng->gdn_ssm_wrap[g_cnt],  inp->gdn_states[g_cnt].ssm_state_ptr,  inp->gdn_states[g_cnt].ssm_nbytes);
                 if (!gdn_conv[g_cnt].buf || !gdn_ssm[g_cnt].buf) return -1;
+                if (cp_b > 0u) {
+                    Qwen38TensorView cv = { inp->cp_gdn_states[g_cnt].conv_state_ptr, inp->cp_gdn_states[g_cnt].conv_nbytes };
+                    Qwen38TensorView sv = { inp->cp_gdn_states[g_cnt].ssm_state_ptr,  inp->cp_gdn_states[g_cnt].ssm_nbytes };
+                    cp_gdn_conv[g_cnt] = wrap_tensor(eng->dev, cv);
+                    cp_gdn_ssm[g_cnt]  = wrap_tensor(eng->dev, sv);
+                    if (!cp_gdn_conv[g_cnt].buf || !cp_gdn_ssm[g_cnt].buf) return -1;
+                }
                 g_cnt++;
             } else {
                 gdn_map[l] = -1;
@@ -2393,7 +2428,7 @@ int qwen38_native_ane_prefill_chunk(
             const uint32_t a_kv0 = (ai0 >= 0) ? (uint32_t)inp->attn_states[ai0].old_kv_len : 0u;
             const uint32_t a_cap0 = (ai0 >= 0) ? (uint32_t)inp->attn_states[ai0].kv_cap : 0u;
             encode_ane_mixer_half(enc, eng, 0, 0, (uint32_t)na, 0u, gi0, ai0, a_kv0, a_cap0,
-                                  gdn_conv, gdn_ssm, attn_k, attn_v, eps_bits);
+                                  gdn_conv, gdn_ssm, NULL, NULL, 0u, attn_k, attn_v, eps_bits);
         }
         [enc endEncoding];
         if (ane_split_pack(ane, 0, n2_ptr0, na_bytes, na, (__bridge void *)cb) != 0) return -1;
@@ -2414,7 +2449,8 @@ int qwen38_native_ane_prefill_chunk(
             const uint32_t b_kv0 = (ai0 >= 0) ? (uint32_t)(inp->attn_states[ai0].old_kv_len + na) : 0u;
             const uint32_t b_cap0 = (ai0 >= 0) ? (uint32_t)inp->attn_states[ai0].kv_cap : 0u;
             encode_ane_mixer_half(enc, eng, 0, 1, (uint32_t)nb, (uint32_t)na, gi0, ai0, b_kv0, b_cap0,
-                                  gdn_conv, gdn_ssm, attn_k, attn_v, eps_bits);
+                                  gdn_conv, gdn_ssm, cp_b ? cp_gdn_conv : NULL, cp_b ? cp_gdn_ssm : NULL, cp_b,
+                                  attn_k, attn_v, eps_bits);
         }
         [enc endEncoding];
         if (ane_split_pack(ane, 1, n2_ptr1, nb_bytes, nb, (__bridge void *)cb) != 0) return -1;
@@ -2438,7 +2474,7 @@ int qwen38_native_ane_prefill_chunk(
                 const uint32_t a_kv = (ai_n >= 0) ? (uint32_t)inp->attn_states[ai_n].old_kv_len : 0u;
                 const uint32_t a_cap = (ai_n >= 0) ? (uint32_t)inp->attn_states[ai_n].kv_cap : 0u;
                 encode_ane_mixer_half(enc, eng, l + 1, 0, (uint32_t)na, 0u, gi_n, ai_n, a_kv, a_cap,
-                                      gdn_conv, gdn_ssm, attn_k, attn_v, eps_bits);
+                                      gdn_conv, gdn_ssm, NULL, NULL, 0u, attn_k, attn_v, eps_bits);
                 [enc endEncoding];
                 if (ane_split_pack(ane, 0, n2_ptr0, na_bytes, na, (__bridge void *)cb) != 0) return -1;
                 [cb commit];
@@ -2459,7 +2495,8 @@ int qwen38_native_ane_prefill_chunk(
                 const uint32_t b_kv = (ai_n >= 0) ? (uint32_t)(inp->attn_states[ai_n].old_kv_len + na) : 0u;
                 const uint32_t b_cap = (ai_n >= 0) ? (uint32_t)inp->attn_states[ai_n].kv_cap : 0u;
                 encode_ane_mixer_half(enc, eng, l + 1, 1, (uint32_t)nb, (uint32_t)na, gi_n, ai_n, b_kv, b_cap,
-                                      gdn_conv, gdn_ssm, attn_k, attn_v, eps_bits);
+                                      gdn_conv, gdn_ssm, cp_b ? cp_gdn_conv : NULL, cp_b ? cp_gdn_ssm : NULL, cp_b,
+                                      attn_k, attn_v, eps_bits);
                 [enc endEncoding];
                 if (ane_split_pack(ane, 1, n2_ptr1, nb_bytes, nb, (__bridge void *)cb) != 0) return -1;
                 [cb commit];

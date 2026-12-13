@@ -260,6 +260,14 @@ pub const Qwen38AttnCache = struct {
         return out;
     }
 
+    pub fn deepCloneLazyPrefix(self: *const Qwen38AttnCache, ctx: EagerContext, prefix_len: i32) !Qwen38AttnCache {
+        var out = Qwen38AttnCache{ .len_ = prefix_len };
+        errdefer out.deinit();
+        if (self.keys) |k| out.keys = try cloneValidRows(ctx, k, prefix_len);
+        if (self.values) |v| out.values = try cloneValidRows(ctx, v, prefix_len);
+        return out;
+    }
+
     pub fn deepClone(self: *const Qwen38AttnCache, ctx: EagerContext) !Qwen38AttnCache {
         var out = try self.deepCloneLazy(ctx);
         errdefer out.deinit();

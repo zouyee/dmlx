@@ -225,8 +225,10 @@ typedef struct {
     int32_t start_pos;            // absolute position of row 0
     int32_t compute_logits;       // non-zero => run final_norm + lm_head on row S-1
     int32_t capture_taps;         // non-zero => capture tap_bf16 [S, 5*H]
-    const Qwen38GdnStateView *gdn_states;   // [48] mutable, updated in-place
-    const Qwen38AttnStateView *attn_states; // [16] mutable, updated in-place
+    const Qwen38GdnStateView *gdn_states;    // [48] mutable, updated in-place
+    const Qwen38AttnStateView *attn_states;  // [16] mutable, updated in-place
+    int32_t checkpoint_pos;                  // 0 = disabled; else save GDN state at row checkpoint_pos
+    const Qwen38GdnStateView *cp_gdn_states; // [48] mutable checkpoint outputs (when checkpoint_pos > 0)
 } Qwen38PrefillInputs;
 
 typedef struct {

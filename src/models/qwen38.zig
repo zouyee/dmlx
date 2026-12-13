@@ -2992,6 +2992,7 @@ pub const Qwen38ServingModel = struct {
         /// Measured active-MLX-memory delta when this snapshot was stored or
         /// restored; drives the RAM budget below (0 = unknown, counted as 0).
         nbytes: usize = 0,
+        prefix_only: bool = false,
 
         fn deinit(self: *PrefixSnapshot, allocator: std.mem.Allocator) void {
             allocator.free(self.prompt_tokens);
@@ -3721,6 +3722,69 @@ pub const Qwen38ServingModel = struct {
         self.persistLatestSnapshot();
     }
 
+    fn storeSnapshotFromCaches(self: *Qwen38ServingModel, ids: []const u32, caches_snap: []Qwen38LayerCache) !void {
+        const max = prefixSnapMax();
+        if (max == 0) {
+            for (caches_snap) |*lc| lc.deinit();
+            self.allocator.free(caches_snap);
+            return;
+        }
+        errdefer {
+            for (caches_snap) |*lc| lc.deinit();
+            self.allocator.free(caches_snap);
+        }
+        for (self.prefix_snaps.items, 0..) |*s, i| {
+            if (std.mem.eql(u32, s.prompt_tokens, ids)) {
+                s.deinit(self.allocator);
+                _ = self.prefix_snaps.orderedRemove(i);
+                break;
+            }
+        }
+        if (self.prefix_snaps.items.len >= max) {
+            var oldest: ?usize = null;
+            var largest: usize = 0;
+            for (self.prefix_snaps.items, 0..) |*s, i| {
+                if (s.prompt_tokens.len > self.prefix_snaps.items[largest].prompt_tokens.len) largest = i;
+            }
+            for (self.prefix_snaps.items, 0..) |*s, i| {
+                if (i == largest and self.prefix_snaps.items.len > 1) continue;
+                if (oldest == null or s.last_access < self.prefix_snaps.items[oldest.?].last_access) oldest = i;
+            }
+            const victim = oldest orelse largest;
+            self.prefix_snaps.items[victim].deinit(self.allocator);
+            _ = self.prefix_snaps.orderedRemove(victim);
+        }
+        const active0 = activeMem();
+        const toks = try self.allocator.dupe(u32, ids);
+        errdefer self.allocator.free(toks);
+        // Only eval the 16 newly-sliced FullAttn KV arrays (48 GDN checkpoint arrays are already evaluated).
+        const vec = c.c.mlx_vector_array_new();
+        defer _ = c.c.mlx_vector_array_free(vec);
+        for (caches_snap) |*lc| {
+            if (lc.* == .attn) {
+                if (lc.attn.keys) |k| _ = c.c.mlx_vector_array_append_value(vec, k.inner);
+                if (lc.attn.values) |v| _ = c.c.mlx_vector_array_append_value(vec, v.inner);
+            }
+        }
+        try c.check(c.c.mlx_eval(vec));
+        const dummy_lg = try creation_mod.zeros(self.ctx, &[_]i32{ 1, 1, 1 }, .bfloat16);
+        errdefer dummy_lg.deinit();
+        try dummy_lg.eval();
+        self.snap_access += 1;
+        try self.prefix_snaps.append(self.allocator, .{
+            .prompt_tokens = toks,
+            .caches = caches_snap,
+            .logits = dummy_lg,
+            .hidden_all = null,
+            .rope_delta = self.rope_delta,
+            .last_access = self.snap_access,
+            .nbytes = activeMem() -| active0,
+            .prefix_only = true,
+        });
+        self.enforceSnapshotRamBudget();
+        self.persistLatestSnapshot();
+    }
+
     /// Pre-warm persisted disk snapshot index, resident bf16 embed table, and
     /// hot GDN prefill Metal kernels at server startup to avoid Request 1/2 JIT stalls.
     pub fn warmup(self: *Qwen38ServingModel) void {
@@ -3845,7 +3909,9 @@ pub const Qwen38ServingModel = struct {
         // monolithic prefill below.
         if (prefixSnapMax() > 0) {
             if (self.findPrefixSnapshot(ids)) |idx| {
-                const usable = capture != .all or self.prefix_snaps.items[idx].hidden_all != null;
+                const snap_cand = &self.prefix_snaps.items[idx];
+                const usable = (capture != .all or snap_cand.hidden_all != null) and
+                    !(snap_cand.prefix_only and snap_cand.prompt_tokens.len == ids.len);
                 if (usable) {
                     const snap = &self.prefix_snaps.items[idx];
                     const plen = snap.prompt_tokens.len;
@@ -4220,7 +4286,9 @@ pub const Qwen38ServingModel = struct {
         var restored = false;
         if (last_logits_only and prefixSnapMax() > 0 and !self.suppress_snapshot_restore) {
             if (self.findPrefixSnapshot(ids)) |idx| {
-                const usable = capture != .all or self.prefix_snaps.items[idx].hidden_all != null;
+                const snap_cand = &self.prefix_snaps.items[idx];
+                const usable = (capture != .all or snap_cand.hidden_all != null) and
+                    !(snap_cand.prefix_only and snap_cand.prompt_tokens.len == ids.len);
                 if (usable) {
                     const snap = &self.prefix_snaps.items[idx];
                     const plen = snap.prompt_tokens.len;
@@ -4248,7 +4316,27 @@ pub const Qwen38ServingModel = struct {
                 }
             }
         }
-        if (!restored) try self.reset();
+        if (!restored) {
+            try self.reset();
+            if (last_logits_only and capture != .all and ids.len <= chunk and
+                self.ane_split != null and self.native_verify != null and
+                prefixSnapMax() > 0 and !self.paged_kv_enabled and self.rope_delta == 0)
+            {
+                const max_ane_chunk: usize = 2 * @as(usize, @intCast(ane_split_mod.max_rows));
+                if (ids.len >= 256 and ids.len <= max_ane_chunk) {
+                    if (std.mem.indexOfScalarPos(u32, ids, 128, 248046)) |sys_idx| {
+                        const sys_end = sys_idx + 1;
+                        const na = (ids.len + 1) / 2;
+                        if (sys_end > na + 3 and sys_end < ids.len) {
+                            if (try self.forwardNativeAnePrefillCheckpoint(ids, capture, tap, sys_end)) |res| {
+                                return res;
+                            }
+                            try self.reset();
+                        }
+                    }
+                }
+            }
+        }
         if (std.c.getenv("DMLX_SNAP_DEBUG") != null) {
             var cnt: usize = 0;
             var last: usize = 0;
@@ -4475,6 +4563,159 @@ pub const Qwen38ServingModel = struct {
             3,
             c.c.MLX_BFLOAT16,
         ));
+    }
+
+    fn forwardNativeAnePrefillCheckpoint(
+        self: *Qwen38ServingModel,
+        ids: []const u32,
+        capture: HiddenCapture,
+        tap: ?*HiddenTap,
+        cp_pos: usize,
+    ) !?ForwardCoreOut {
+        if (std.c.getenv("DMLX_NO_QWEN38_NATIVE_ANE_PREFILL") != null) return null;
+        if (std.c.getenv("DMLX_NO_QWEN38_NATIVE") != null) return null;
+        const nv = if (self.native_verify) |*v| v else return null;
+        if (tap) |t| {
+            if (t.ids.len != 5) return null;
+            self.setNativeTapLayers(t.ids[0..5].*);
+        }
+
+        try ensureNativeCachesReady(self, @intCast(ids.len));
+
+        const cp_caches = try self.allocator.alloc(Qwen38LayerCache, self.caches.len);
+        var cp_made: usize = 0;
+        var cp_owned = false;
+        errdefer if (!cp_owned) {
+            for (cp_caches[0..cp_made]) |*lc| lc.deinit();
+            self.allocator.free(cp_caches);
+        };
+        defer if (!cp_owned) {
+            for (cp_caches[0..cp_made]) |*lc| lc.deinit();
+            self.allocator.free(cp_caches);
+        };
+        for (self.layers, 0..) |*lp, layer| {
+            cp_caches[layer] = switch (lp.module) {
+                .gdn => .{ .gdn = .{
+                    .conv_state = try creation_mod.zeros(self.ctx, &[_]i32{ 3, 10240 }, .float32),
+                    .ssm_state = try creation_mod.zeros(self.ctx, &[_]i32{ 48, 128, 128 }, .float32),
+                } },
+                .attn => .{ .attn = .{} },
+            };
+            cp_made += 1;
+        }
+        try evalCacheSlice(cp_caches);
+
+        var gdn_states: [48]qwen38_native.Qwen38GdnStateView = undefined;
+        var cp_gdn_states: [48]qwen38_native.Qwen38GdnStateView = undefined;
+        var attn_states: [16]qwen38_native.Qwen38AttnStateView = undefined;
+        var g_i: usize = 0;
+        var a_i: usize = 0;
+        for (self.layers, 0..) |*lp, layer| {
+            switch (lp.module) {
+                .gdn => {
+                    const gc = &self.caches[layer].gdn;
+                    const cv = qwen38_native.tensorViewMut(gc.conv_state) catch return null;
+                    const sv = qwen38_native.tensorViewMut(gc.ssm_state) catch return null;
+                    gdn_states[g_i] = .{
+                        .conv_state_ptr = cv.ptr,
+                        .conv_nbytes = cv.nbytes,
+                        .ssm_state_ptr = sv.ptr,
+                        .ssm_nbytes = sv.nbytes,
+                    };
+                    const cgc = &cp_caches[layer].gdn;
+                    const ccv = qwen38_native.tensorViewMut(cgc.conv_state) catch return null;
+                    const csv = qwen38_native.tensorViewMut(cgc.ssm_state) catch return null;
+                    cp_gdn_states[g_i] = .{
+                        .conv_state_ptr = ccv.ptr,
+                        .conv_nbytes = ccv.nbytes,
+                        .ssm_state_ptr = csv.ptr,
+                        .ssm_nbytes = csv.nbytes,
+                    };
+                    g_i += 1;
+                },
+                .attn => {
+                    const ac = &self.caches[layer].attn;
+                    if (ac.paged != null or ac.keys == null or ac.values == null) return null;
+                    const kv = qwen38_native.tensorViewMut(ac.keys.?) catch return null;
+                    const vv = qwen38_native.tensorViewMut(ac.values.?) catch return null;
+                    attn_states[a_i] = .{
+                        .k_slab_ptr = kv.ptr,
+                        .v_slab_ptr = vv.ptr,
+                        .slab_nbytes = kv.nbytes,
+                        .old_kv_len = ac.len_,
+                        .kv_cap = ac.keys.?.shape()[2],
+                    };
+                    a_i += 1;
+                },
+            }
+        }
+
+        const H: usize = @intCast(self.cfg.hidden_size);
+        const tap_cols: usize = 5 * H;
+        const tap_keep: usize = if (tap) |t| (if (t.max_rows > 0) @min(ids.len, t.max_rows) else ids.len) else 0;
+        const tap_start: usize = ids.len - tap_keep;
+        const pinp: qwen38_native.Qwen38PrefillInputs = .{
+            .token_ids = ids.ptr,
+            .S = @intCast(ids.len),
+            .start_pos = 0,
+            .compute_logits = 1,
+            .capture_taps = @intFromBool(tap != null and tap_keep > 0),
+            .gdn_states = &gdn_states,
+            .attn_states = &attn_states,
+            .checkpoint_pos = @intCast(cp_pos),
+            .cp_gdn_states = &cp_gdn_states,
+        };
+        var pout: qwen38_native.Qwen38PrefillOutputs = undefined;
+        @memset(std.mem.asBytes(&pout), 0);
+        if (qwen38_native.qwen38_native_ane_prefill_chunk(nv.eng, self.ane_split, &pinp, &pout) != 0) return null;
+
+        for (self.layers, 0..) |*lp, layer| {
+            if (lp.module == .attn) {
+                self.caches[layer].attn.len_ += @intCast(ids.len);
+                cp_caches[layer].attn = try self.caches[layer].attn.deepCloneLazyPrefix(self.ctx, @intCast(cp_pos));
+            }
+        }
+        self.native_caches_synced = true;
+
+        if (tap) |t| {
+            t.dropped_rows += tap_start;
+            if (tap_keep > 0) {
+                const src_u16: [*]const u16 = @ptrCast(@alignCast(pout.tap_bf16 orelse return null));
+                const t_arr = Array.fromHandle(c.c.mlx_array_new_data(
+                    src_u16 + tap_start * tap_cols,
+                    &[_]i32{ 1, @intCast(tap_keep), @intCast(tap_cols) },
+                    3,
+                    c.c.MLX_BFLOAT16,
+                ));
+                try t.appendPreConcat(self.ctx, t_arr);
+            }
+        }
+
+        const v_i32: i32 = @intCast(self.cfg.vocab_size);
+        const h_i32: i32 = @intCast(self.cfg.hidden_size);
+        const logits = Array.fromHandle(c.c.mlx_array_new_data(
+            pout.logits_bf16 orelse return null,
+            &[_]i32{ 1, 1, v_i32 },
+            3,
+            c.c.MLX_BFLOAT16,
+        ));
+        errdefer logits.deinit();
+        const hidden_cap: ?Array = if (capture == .last)
+            Array.fromHandle(c.c.mlx_array_new_data(
+                pout.last_hidden_bf16 orelse return null,
+                &[_]i32{ 1, 1, h_i32 },
+                3,
+                c.c.MLX_BFLOAT16,
+            ))
+        else
+            null;
+        errdefer if (hidden_cap) |hc| hc.deinit();
+
+        cp_owned = true;
+        self.storeSnapshotFromCaches(ids[0..cp_pos], cp_caches) catch |err| {
+            std.log.warn("[qwen38] native single-pass checkpoint snapshot store failed: {}", .{err});
+        };
+        return .{ .logits = logits, .hidden = hidden_cap };
     }
 
     /// Full-graph Single-CB Native Metal prefill for Qwen3.8 (chunks of <= 64 tokens).
@@ -4713,7 +4954,9 @@ pub const Qwen38ServingModel = struct {
             // restored prefix and a full tapped prefill is required).
             if (vision == null and last_logits_only and prefixSnapMax() > 0 and !self.suppress_snapshot_restore) {
                 if (self.findPrefixSnapshot(ids)) |idx| {
-                    const usable = capture != .all or self.prefix_snaps.items[idx].hidden_all != null;
+                    const snap_cand = &self.prefix_snaps.items[idx];
+                    const usable = (capture != .all or snap_cand.hidden_all != null) and
+                        !(snap_cand.prefix_only and snap_cand.prompt_tokens.len == ids.len);
                     if (usable) {
                         const snap = &self.prefix_snaps.items[idx];
                         const plen = snap.prompt_tokens.len;

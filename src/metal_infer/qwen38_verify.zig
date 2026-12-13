@@ -202,6 +202,8 @@ pub const Qwen38PrefillInputs = extern struct {
     capture_taps: i32,
     gdn_states: [*]const Qwen38GdnStateView,
     attn_states: [*]const Qwen38AttnStateView,
+    checkpoint_pos: i32 = 0,
+    cp_gdn_states: ?[*]const Qwen38GdnStateView = null,
 };
 
 pub const Qwen38PrefillOutputs = extern struct {

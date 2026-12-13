@@ -2490,18 +2490,25 @@ kernel void q38_gdn_prefill_conv_post(
 kernel void q38_gdn_prefill_update_conv(
     device float* conv_state        [[buffer(0)]], // [3, 10240]
     const device bfloat16_t* qkv_lin[[buffer(1)]], // [S, 10240]
-    constant uint* S_in             [[buffer(2)]],
+    constant uint* params           [[buffer(2)]], // [S, cp_row]
+    device float* cp_conv_out       [[buffer(3)]], // [3, 10240] (valid when cp_row >= 3)
     uint gid                        [[thread_position_in_grid]])
 {
     constexpr uint QKV = 10240;
     if (gid >= QKV) return;
-    const uint S = S_in[0];
+    const uint S = params[0];
+    const uint cp_row = params[1];
     float nv[3];
     for (uint j = 0u; j < 3u; ++j) {
         const int idx = int(S) - 3 + int(j);
         nv[j] = (idx < 0)
             ? conv_state[uint(idx + 3) * QKV + gid]
             : float(qkv_lin[uint(idx) * QKV + gid]);
+    }
+    if (cp_row >= 3u) {
+        cp_conv_out[0u * QKV + gid] = float(qkv_lin[(cp_row - 3u) * QKV + gid]);
+        cp_conv_out[1u * QKV + gid] = float(qkv_lin[(cp_row - 2u) * QKV + gid]);
+        cp_conv_out[2u * QKV + gid] = float(qkv_lin[(cp_row - 1u) * QKV + gid]);
     }
     conv_state[0u * QKV + gid] = nv[0];
     conv_state[1u * QKV + gid] = nv[1];
@@ -2724,6 +2731,182 @@ kernel void q38_prefill_sdpa_gate(
     }
 }
 
+// 2-row-per-TG tiled causal SDPA + sigmoid gate (halves KV reads & barriers for long prefill).
+// Grid: (4 kv_heads, ceil(S/2), 1), TG: (256, 1, 1).
+kernel void q38_prefill_sdpa_gate_bm2(
+    const device bfloat16_t* q_in     [[buffer(0)]], // [S, 24, 256]
+    const device bfloat16_t* k_slab   [[buffer(1)]], // [4, cap, 256]
+    const device bfloat16_t* v_slab   [[buffer(2)]], // [4, cap, 256]
+    const device bfloat16_t* q_packed [[buffer(3)]], // [S, 24, 512]
+    device half* out                  [[buffer(4)]], // [S, 24, 256]
+    constant uint* params             [[buffer(5)]], // [S, old_kv_len, kv_cap]
+    uint3 tid3                        [[thread_position_in_threadgroup]],
+    uint3 tgid                        [[threadgroup_position_in_grid]])
+{
+    const uint d = tid3.x;
+    const uint sg = d >> 5u;
+    const uint lane = d & 31u;
+    const uint hk = tgid.x;
+    const uint s0 = tgid.y * 2u;
+    const uint S = params[0];
+    const uint old_kv_len = params[1];
+    const uint kv_cap = params[2];
+    if (s0 >= S || hk >= 4u) return;
+    const bool has_s1 = (s0 + 1u < S);
+    const uint s1 = has_s1 ? (s0 + 1u) : s0;
+
+    const uint h0 = hk * 6u;
+    float qd0[6], qd1[6];
+    float acc0[6], acc1[6];
+    #pragma unroll
+    for (uint q = 0u; q < 6u; ++q) {
+        qd0[q] = float(q_in[(s0 * 24u + h0 + q) * 256u + d]) * 0.0625f;
+        qd1[q] = float(q_in[(s1 * 24u + h0 + q) * 256u + d]) * 0.0625f;
+        acc0[q] = 0.0f;
+        acc1[q] = 0.0f;
+    }
+
+    const device bfloat16_t* k_base = k_slab + (size_t)hk * kv_cap * 256u;
+    const device bfloat16_t* v_base = v_slab + (size_t)hk * kv_cap * 256u;
+    const uint clen0 = old_kv_len + s0 + 1u;
+
+    threadgroup float4 sh0[6][8];
+    threadgroup float4 sh1[6][8];
+    threadgroup float4 tg_p0[6], tg_p1[6];
+    threadgroup float tg_a0[6], tg_a1[6];
+    threadgroup float tg_l0[6], tg_l1[6];
+
+    float m0_sg = -1e38f, l0_sg = 0.0f;
+    float m1_sg = -1e38f, l1_sg = 0.0f;
+
+    uint pos = 0u;
+    for (; pos + 4u <= clen0; pos += 4u) {
+        const float k0 = float(k_base[(size_t)(pos + 0u) * 256u + d]);
+        const float k1 = float(k_base[(size_t)(pos + 1u) * 256u + d]);
+        const float k2 = float(k_base[(size_t)(pos + 2u) * 256u + d]);
+        const float k3 = float(k_base[(size_t)(pos + 3u) * 256u + d]);
+        #pragma unroll
+        for (uint q = 0u; q < 6u; ++q) {
+            float4 p0 = float4(simd_sum(qd0[q]*k0), simd_sum(qd0[q]*k1), simd_sum(qd0[q]*k2), simd_sum(qd0[q]*k3));
+            float4 p1 = float4(simd_sum(qd1[q]*k0), simd_sum(qd1[q]*k1), simd_sum(qd1[q]*k2), simd_sum(qd1[q]*k3));
+            if (lane == 0u) { sh0[q][sg] = p0; sh1[q][sg] = p1; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg < 6u) {
+            float4 v0 = (lane < 8u) ? sh0[sg][lane] : float4(0.0f);
+            float4 sc0 = float4(simd_sum(v0.x), simd_sum(v0.y), simd_sum(v0.z), simd_sum(v0.w));
+            float4 v1 = (lane < 8u) ? sh1[sg][lane] : float4(0.0f);
+            float4 sc1 = float4(simd_sum(v1.x), simd_sum(v1.y), simd_sum(v1.z), simd_sum(v1.w));
+            if (lane == 0u) {
+                float mb0 = max(max(sc0.x, sc0.y), max(sc0.z, sc0.w));
+                float mn0 = max(m0_sg, mb0);
+                float a0 = exp(m0_sg - mn0);
+                float4 e0 = exp(sc0 - mn0);
+                m0_sg = mn0;
+                l0_sg = l0_sg * a0 + (e0.x + e0.y + e0.z + e0.w);
+                tg_a0[sg] = a0; tg_p0[sg] = e0;
+
+                float mb1 = max(max(sc1.x, sc1.y), max(sc1.z, sc1.w));
+                float mn1 = max(m1_sg, mb1);
+                float a1 = exp(m1_sg - mn1);
+                float4 e1 = exp(sc1 - mn1);
+                m1_sg = mn1;
+                l1_sg = l1_sg * a1 + (e1.x + e1.y + e1.z + e1.w);
+                tg_a1[sg] = a1; tg_p1[sg] = e1;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float vv0 = float(v_base[(size_t)(pos + 0u) * 256u + d]);
+        const float vv1 = float(v_base[(size_t)(pos + 1u) * 256u + d]);
+        const float vv2 = float(v_base[(size_t)(pos + 2u) * 256u + d]);
+        const float vv3 = float(v_base[(size_t)(pos + 3u) * 256u + d]);
+        #pragma unroll
+        for (uint q = 0u; q < 6u; ++q) {
+            const float4 e0 = tg_p0[q];
+            acc0[q] = acc0[q] * tg_a0[q] + e0.x * vv0 + e0.y * vv1 + e0.z * vv2 + e0.w * vv3;
+            const float4 e1 = tg_p1[q];
+            acc1[q] = acc1[q] * tg_a1[q] + e1.x * vv0 + e1.y * vv1 + e1.z * vv2 + e1.w * vv3;
+        }
+    }
+    // Tail positions up to clen0 (both s0 and s1)
+    for (; pos < clen0; ++pos) {
+        const float k0 = float(k_base[(size_t)pos * 256u + d]);
+        #pragma unroll
+        for (uint q = 0u; q < 6u; ++q) {
+            float p0 = simd_sum(qd0[q] * k0);
+            float p1 = simd_sum(qd1[q] * k0);
+            if (lane == 0u) { sh0[q][sg].x = p0; sh1[q][sg].x = p1; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg < 6u) {
+            float sc0 = simd_sum((lane < 8u) ? sh0[sg][lane].x : 0.0f);
+            float sc1 = simd_sum((lane < 8u) ? sh1[sg][lane].x : 0.0f);
+            if (lane == 0u) {
+                float mn0 = max(m0_sg, sc0);
+                float a0 = exp(m0_sg - mn0);
+                float e0 = exp(sc0 - mn0);
+                m0_sg = mn0; l0_sg = l0_sg * a0 + e0;
+                tg_a0[sg] = a0; tg_p0[sg].x = e0;
+
+                float mn1 = max(m1_sg, sc1);
+                float a1 = exp(m1_sg - mn1);
+                float e1 = exp(sc1 - mn1);
+                m1_sg = mn1; l1_sg = l1_sg * a1 + e1;
+                tg_a1[sg] = a1; tg_p1[sg].x = e1;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float vv0 = float(v_base[(size_t)pos * 256u + d]);
+        #pragma unroll
+        for (uint q = 0u; q < 6u; ++q) {
+            acc0[q] = acc0[q] * tg_a0[q] + tg_p0[q].x * vv0;
+            acc1[q] = acc1[q] * tg_a1[q] + tg_p1[q].x * vv0;
+        }
+    }
+    // Single extra causal position for s1 (pos == clen0)
+    if (has_s1) {
+        const float k0 = float(k_base[(size_t)clen0 * 256u + d]);
+        #pragma unroll
+        for (uint q = 0u; q < 6u; ++q) {
+            float p1 = simd_sum(qd1[q] * k0);
+            if (lane == 0u) sh1[q][sg].x = p1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg < 6u) {
+            float sc1 = simd_sum((lane < 8u) ? sh1[sg][lane].x : 0.0f);
+            if (lane == 0u) {
+                float mn1 = max(m1_sg, sc1);
+                float a1 = exp(m1_sg - mn1);
+                float e1 = exp(sc1 - mn1);
+                m1_sg = mn1; l1_sg = l1_sg * a1 + e1;
+                tg_a1[sg] = a1; tg_p1[sg].x = e1;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float vv0 = float(v_base[(size_t)clen0 * 256u + d]);
+        #pragma unroll
+        for (uint q = 0u; q < 6u; ++q) {
+            acc1[q] = acc1[q] * tg_a1[q] + tg_p1[q].x * vv0;
+        }
+    }
+
+    if (sg < 6u && lane == 0u) { tg_l0[sg] = l0_sg; tg_l1[sg] = l1_sg; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma unroll
+    for (uint q = 0u; q < 6u; ++q) {
+        const uint h = h0 + q;
+        const float av0 = float(bfloat16_t(acc0[q] / tg_l0[q]));
+        const float gv0 = float(q_packed[(s0 * 24u + h) * 512u + 256u + d]);
+        out[(s0 * 24u + h) * 256u + d] = half(bfloat16_t(av0 * (1.0f / (1.0f + exp(-gv0)))));
+        if (has_s1) {
+            const float av1 = float(bfloat16_t(acc1[q] / tg_l1[q]));
+            const float gv1 = float(q_packed[(s1 * 24u + h) * 512u + 256u + d]);
+            out[(s1 * 24u + h) * 256u + d] = half(bfloat16_t(av1 * (1.0f / (1.0f + exp(-gv1)))));
+        }
+    }
+}
+
 // Threadgroup-cached GDN prefill recurrence: DB=16 dv rows/TG, TB=12 token block,
 // 8 lanes per dv row (3 simd_shuffle_xor instead of 32-lane simd_sum, 4x less q/k reads).
 // Grid: (8, 48, 1), TG: (128, 1, 1).
@@ -2735,12 +2918,14 @@ kernel void q38_gdn_prefill_pipe(
     const device float* beta  [[buffer(4)]], // [S, 48]
     device float* s_io        [[buffer(5)]], // [48, 128, 128] (in-place)
     device float* y           [[buffer(6)]], // [S, 48, 128]
-    constant uint* S_in       [[buffer(7)]],
+    constant uint* params     [[buffer(7)]], // [S, cp_row]
+    device float* cp_s_out    [[buffer(8)]], // [48, 128, 128] (valid when cp_row > 0)
     uint tid                  [[thread_index_in_threadgroup]],
     uint2 tgid                [[threadgroup_position_in_grid]] // (dv_blk=0..7, hv=0..47)
 ) {
     constexpr uint TB = 12u, DB = 16u, D = 128u, HK = 16u, HV = 48u;
-    const uint S = S_in[0];
+    const uint S = params[0];
+    const uint cp_row = params[1];
     const uint hv = tgid.y;
     const uint hk = hv / 3u;
     const uint dv0 = tgid.x * DB;
@@ -2819,6 +3004,11 @@ kernel void q38_gdn_prefill_pipe(
             o += simd_shuffle_xor(o, 2u);
             o += simd_shuffle_xor(o, 1u);
             if (seg == 0u) y_base[(size_t)(t0 + t) * vrow + rg] = o;
+            if (cp_row > 0u && t0 + t + 1u == cp_row) {
+                device float4* cp_p = (device float4*)(cp_s_out + (size_t)(hv * D + dv0 + rg) * D);
+                #pragma unroll
+                for (uint i = 0u; i < 4u; ++i) cp_p[seg + 8u * i] = st[i];
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
