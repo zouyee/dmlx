@@ -4078,6 +4078,16 @@ pub const Qwen38ServingModel = struct {
         pub fn finish(self: *HiddenTap, ctx: EagerContext) !?Array {
             if (self.pre_concat) |pc| {
                 self.pre_concat = null;
+                if (self.n > 0) {
+                    var parts: [5]Array = undefined;
+                    for (self.rows[0..self.n], 0..) |r, i| parts[i] = r.?;
+                    const cat = try shape_mod.concatenateAxis(ctx, parts[0..self.n], 2);
+                    defer cat.deinit();
+                    defer pc.deinit();
+                    const merged = try shape_mod.concatenateAxis(ctx, &[_]Array{ cat, pc }, 1);
+                    self.deinit();
+                    return merged;
+                }
                 self.deinit();
                 return pc;
             }
@@ -4473,12 +4483,13 @@ pub const Qwen38ServingModel = struct {
         continuation: bool,
         tap: ?*HiddenTap,
     ) !?ForwardCoreOut {
-        if (ids.len == 0 or capture == .all or self.paged_kv_enabled or self.rope_delta != 0) return null;
+        if (ids.len == 0 or ids.len > 96 or capture == .all or self.paged_kv_enabled or self.rope_delta != 0) return null;
         if (std.c.getenv("DMLX_NO_QWEN38_NATIVE_PREFILL") != null) return null;
         if (std.c.getenv("DMLX_NO_QWEN38_NATIVE") != null) return null;
         const nv = if (self.native_verify) |*v| v else return null;
         if (tap) |t| {
-            if (t.ids.len != 5 or !std.mem.eql(usize, t.ids, &dflash2_tap_layer_ids)) return null;
+            if (t.ids.len != 5) return null;
+            self.setNativeTapLayers(t.ids[0..5].*);
         }
 
         try ensureNativeCachesReady(self, @intCast(ids.len));
@@ -4528,7 +4539,7 @@ pub const Qwen38ServingModel = struct {
             tap_buf = try self.allocator.alloc(u16, ids.len * tap_cols);
         }
 
-        const max_chunk: usize = 64;
+        const max_chunk: usize = 8;
         var pos: usize = 0;
         var last_logits_ptr: ?*const anyopaque = null;
         var last_hidden_ptr: ?*const anyopaque = null;
