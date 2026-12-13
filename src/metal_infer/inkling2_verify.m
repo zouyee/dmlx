@@ -131,6 +131,7 @@ typedef struct {
     id<MTLComputePipelineState> p_rel_tree_sdpa;
     id<MTLComputePipelineState> p_rel_tree_sdpa_gqa3;
     id<MTLComputePipelineState> p_rel_tree_sdpa_gqa3_split;
+    id<MTLComputePipelineState> p_rel_tree_sdpa_gqa3_coop_split;
     id<MTLComputePipelineState> p_rel_tree_sdpa_combine;
     id<MTLComputePipelineState> p_moe_router_gemm;
     id<MTLComputePipelineState> p_moe_router_topk_plan;
@@ -455,6 +456,7 @@ Ink2NativeEngine *inkling2_native_create(const Ink2ModelDesc *desc) {
         eng->p_rel_tree_sdpa = make_pso(dev, lib, @"ink2_rel_tree_sdpa");
         eng->p_rel_tree_sdpa_gqa3 = make_pso(dev, lib, @"ink2_rel_tree_sdpa_gqa3");
         eng->p_rel_tree_sdpa_gqa3_split = make_pso(dev, lib, @"ink2_rel_tree_sdpa_gqa3_split");
+        eng->p_rel_tree_sdpa_gqa3_coop_split = make_pso(dev, lib, @"ink2_rel_tree_sdpa_gqa3_coop_split");
         eng->p_rel_tree_sdpa_combine = make_pso(dev, lib, @"ink2_rel_tree_sdpa_combine");
         eng->p_moe_router_gemm = make_pso(dev, lib, @"ink2_moe_router_gemm");
         eng->p_moe_router_topk_plan = make_pso(dev, lib, @"ink2_moe_router_topk_plan");
@@ -1089,13 +1091,14 @@ static void encode_visit(
             (uint32_t)qrg_rows, (uint32_t)(lb->in_q + lb->in_r), (uint32_t)(lb->in_q + lb->in_r + lb->in_gate),
             f32_bits(scale), local ? 1u : 0u
         };
+        const bool use_coop_split = (L > 1 && L <= 8 && vs->cache_offset >= 512 && vs->cache_offset < 3072 && eng->nh == eng->nkv * 3);
         const bool use_split = (vs->cache_offset >= 3072 && eng->nh == eng->nkv * 3);
-        if (use_split) {
+        if (use_coop_split || use_split) {
             const uint32_t n_splits = 8u;
             uint32_t sprm[16];
             memcpy(sprm, prm, sizeof(prm));
             sprm[15] = n_splits;
-            [enc setComputePipelineState:eng->p_rel_tree_sdpa_gqa3_split];
+            [enc setComputePipelineState:(use_coop_split ? eng->p_rel_tree_sdpa_gqa3_coop_split : eng->p_rel_tree_sdpa_gqa3_split)];
             [enc setBuffer:eng->buf_qt offset:0 atIndex:0];
             [enc setBuffer:eng->buf_rel offset:0 atIndex:1];
             [enc setBuffer:(ck.buf ? ck.buf : tp->tk) offset:(ck.buf ? ck.offset : 0) atIndex:2];
@@ -1109,8 +1112,13 @@ static void encode_visit(
             [enc setBuffer:eng->buf_sdpa_part_l offset:0 atIndex:10];
             [enc setBuffer:eng->buf_sdpa_part_o offset:0 atIndex:11];
             [enc setBytes:sprm length:sizeof(sprm) atIndex:12];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)L, (NSUInteger)eng->nkv, (NSUInteger)n_splits)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (use_coop_split) {
+                [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)eng->nkv, (NSUInteger)n_splits)
+                    threadsPerThreadgroup:MTLSizeMake((NSUInteger)(L * 32), 1, 1)];
+            } else {
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)L, (NSUInteger)eng->nkv, (NSUInteger)n_splits)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
 
             uint32_t cprm[6] = {
                 (uint32_t)eng->nh, (uint32_t)eng->hd, (uint32_t)qrg_rows,

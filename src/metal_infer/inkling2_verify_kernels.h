@@ -1598,6 +1598,200 @@ kernel void ink2_rel_tree_sdpa_gqa3_split(
     }
 }
 
+// Cooperative L-token split-K SDPA (GQA=3, HD=128) for mid-context (512..3071):
+// all L simdgroups (1 token/SG) cooperatively load each BK=8 KV tile into 4KB TG memory once.
+// Grid: (1, nkv, n_splits), TG: (L * 32, 1, 1), L in [2..8].
+kernel void ink2_rel_tree_sdpa_gqa3_coop_split(
+    const device float* Q          [[buffer(0)]],
+    const device float* REL        [[buffer(1)]],
+    const device bfloat16_t* CK    [[buffer(2)]],
+    const device bfloat16_t* CV    [[buffer(3)]],
+    const device bfloat16_t* TK    [[buffer(4)]],
+    const device bfloat16_t* TV    [[buffer(5)]],
+    const device bfloat16_t* RJ    [[buffer(6)]],
+    const device bfloat16_t* QRG   [[buffer(7)]],
+    const device uint* tree_prm    [[buffer(8)]],
+    device float* part_m           [[buffer(9)]],
+    device float* part_l           [[buffer(10)]],
+    device float* part_o           [[buffer(11)]],
+    constant uint* params          [[buffer(12)]], // [0..14 same as gqa3, 15: n_splits]
+    uint sg                        [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]],
+    uint3 tgid                     [[threadgroup_position_in_grid]]
+) {
+    constexpr uint EPT = 4u;
+    constexpr uint GQA = 3u;
+    constexpr uint BK = 8u;
+    const uint NH = params[0];
+    const uint HD = params[2];
+    const uint DREL = params[3];
+    const uint R = params[4];
+    const uint L = params[5];
+    const uint cap = params[6];
+    const uint cache_start = params[7];
+    const uint offset = params[8];
+    const uint window = params[9];
+    const uint qrg_stride = params[10];
+    const uint sink_off = params[12];
+    const float scale = as_type<float>(params[13]);
+    const uint is_local = params[14];
+    const uint n_splits = params[15];
+
+    const uint r = sg;
+    const uint kvh = tgid.y;
+    const uint sp = tgid.z;
+    const uint h0 = kvh * GQA;
+    const uint depth_r = tree_prm[r];
+    const uint anc_mask = tree_prm[MAX_L + r];
+    const uint pos_r = offset + depth_r;
+    const uint key_from_r = (window > 0u && pos_r + 1u > window) ? (pos_r + 1u - window) : 0u;
+
+    const uint min_key_from = (window > 0u && offset + 1u > window) ? (offset + 1u - window) : 0u;
+    const uint max_key_from = (window > 0u && offset + L > window) ? (offset + L - window) : 0u;
+    const uint comm_start = min_key_from < offset ? (min_key_from - cache_start) : 0u;
+    const uint n_union = min_key_from < offset ? (offset - min_key_from) : 0u;
+    const uint n_far_all = (offset > R && offset - R > min_key_from) ? (offset - R - min_key_from) : 0u;
+
+    const uint chunk = (n_union + n_splits - 1u) / n_splits;
+    const uint c_beg = sp * chunk;
+    const uint c_end = min(c_beg + chunk, n_union);
+
+    float q[GQA][EPT];
+    float rel[GQA];
+    float m[GQA];
+    float l[GQA];
+    float o[GQA][EPT];
+    #pragma unroll
+    for (uint g = 0; g < GQA; ++g) {
+        const uint h = h0 + g;
+        const device float* qp = Q + (ulong(h) * ulong(L) + ulong(r)) * ulong(HD) + lane * EPT;
+        #pragma unroll
+        for (uint e = 0; e < EPT; ++e) {
+            q[g][e] = scale * qp[e];
+            o[g][e] = 0.0f;
+        }
+        rel[g] = lane < DREL ? REL[(ulong(r) * ulong(NH) + ulong(h)) * ulong(DREL) + lane] : 0.0f;
+        if (sp == 0u) {
+            m[g] = float(QRG[ulong(r) * ulong(qrg_stride) + ulong(sink_off) + h]);
+            l[g] = 1.0f;
+        } else {
+            m[g] = -FLT_MAX;
+            l[g] = 0.0f;
+        }
+    }
+
+    threadgroup vec<bfloat16_t, 4> K_sm[BK * 32u];
+    threadgroup vec<bfloat16_t, 4> V_sm[BK * 32u];
+    const device bfloat16_t* ckp = CK + (ulong(kvh) * ulong(cap) + ulong(comm_start)) * ulong(HD) + lane * EPT;
+    const device bfloat16_t* cvp = CV + (ulong(kvh) * ulong(cap) + ulong(comm_start)) * ulong(HD) + lane * EPT;
+
+    for (uint t0 = c_beg; t0 < c_end; t0 += BK) {
+        const uint cnt = min(BK, c_end - t0);
+        for (uint u = sg; u < cnt; u += L) {
+            K_sm[u * 32u + lane] = *((const device vec<bfloat16_t, 4>*)(ckp + ulong(t0 + u) * ulong(HD)));
+            V_sm[u * 32u + lane] = *((const device vec<bfloat16_t, 4>*)(cvp + ulong(t0 + u) * ulong(HD)));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const bool tile_all_fast = (min_key_from + t0 >= max_key_from) && (t0 + cnt <= n_far_all);
+        if (tile_all_fast) {
+            for (uint u = 0u; u < cnt; ++u) {
+                const vec<bfloat16_t, 4> kv = K_sm[u * 32u + lane];
+                const vec<bfloat16_t, 4> vv = V_sm[u * 32u + lane];
+                const float k0 = float(kv[0]), k1 = float(kv[1]), k2 = float(kv[2]), k3 = float(kv[3]);
+                const float v0 = float(vv[0]), v1 = float(vv[1]), v2 = float(vv[2]), v3 = float(vv[3]);
+                #pragma unroll
+                for (uint g = 0; g < GQA; ++g) {
+                    const float part = q[g][0] * k0 + q[g][1] * k1 + q[g][2] * k2 + q[g][3] * k3;
+                    const float score = simd_sum(part);
+                    const float nm = metal::max(m[g], score);
+                    const float f = fast::exp(m[g] - nm);
+                    const float es = fast::exp(score - nm);
+                    m[g] = nm;
+                    l[g] = l[g] * f + es;
+                    o[g][0] = o[g][0] * f + es * v0;
+                    o[g][1] = o[g][1] * f + es * v1;
+                    o[g][2] = o[g][2] * f + es * v2;
+                    o[g][3] = o[g][3] * f + es * v3;
+                }
+            }
+        } else {
+            for (uint u = 0u; u < cnt; ++u) {
+                const uint key_pos = min_key_from + t0 + u;
+                if (key_pos < key_from_r) continue;
+                const uint dist = pos_r - key_pos;
+                const vec<bfloat16_t, 4> kv = K_sm[u * 32u + lane];
+                const vec<bfloat16_t, 4> vv = V_sm[u * 32u + lane];
+                const float k0 = float(kv[0]), k1 = float(kv[1]), k2 = float(kv[2]), k3 = float(kv[3]);
+                const float v0 = float(vv[0]), v1 = float(vv[1]), v2 = float(vv[2]), v3 = float(vv[3]);
+                const float b = (lane < DREL && dist < R) ? float(RJ[ulong(lane) * ulong(R) + dist]) : 0.0f;
+                #pragma unroll
+                for (uint g = 0; g < GQA; ++g) {
+                    const float part = q[g][0] * k0 + q[g][1] * k1 + q[g][2] * k2 + q[g][3] * k3;
+                    float bias = (dist < R) ? simd_sum(rel[g] * b) : 0.0f;
+                    if (is_local && dist < R) bias = float(bfloat16_t(bias));
+                    const float score = simd_sum(part) + bias;
+                    const float nm = metal::max(m[g], score);
+                    const float f = fast::exp(m[g] - nm);
+                    const float es = fast::exp(score - nm);
+                    m[g] = nm;
+                    l[g] = l[g] * f + es;
+                    o[g][0] = o[g][0] * f + es * v0;
+                    o[g][1] = o[g][1] * f + es * v1;
+                    o[g][2] = o[g][2] * f + es * v2;
+                    o[g][3] = o[g][3] * f + es * v3;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (sp == 0u) {
+        const device bfloat16_t* tkp = TK + ulong(kvh) * ulong(L) * ulong(HD) + lane * EPT;
+        const device bfloat16_t* tvp = TV + ulong(kvh) * ulong(L) * ulong(HD) + lane * EPT;
+        for (uint k = 0u; k < L; ++k) {
+            if (((anc_mask >> k) & 1u) == 0u) continue;
+            const uint depth_k = tree_prm[k];
+            const uint dist = depth_r - depth_k;
+            if (window > 0u && dist >= window) continue;
+            const vec<bfloat16_t, 4> kv = *((const device vec<bfloat16_t, 4>*)(tkp + ulong(k) * ulong(HD)));
+            const vec<bfloat16_t, 4> vv = *((const device vec<bfloat16_t, 4>*)(tvp + ulong(k) * ulong(HD)));
+            const float k0 = float(kv[0]), k1 = float(kv[1]), k2 = float(kv[2]), k3 = float(kv[3]);
+            const float v0 = float(vv[0]), v1 = float(vv[1]), v2 = float(vv[2]), v3 = float(vv[3]);
+            const float b = (lane < DREL && dist < R) ? float(RJ[ulong(lane) * ulong(R) + dist]) : 0.0f;
+            #pragma unroll
+            for (uint g = 0; g < GQA; ++g) {
+                const float part = q[g][0] * k0 + q[g][1] * k1 + q[g][2] * k2 + q[g][3] * k3;
+                float bias = simd_sum(rel[g] * b);
+                if (is_local) bias = float(bfloat16_t(bias));
+                const float score = simd_sum(part) + bias;
+                const float nm = metal::max(m[g], score);
+                const float f = fast::exp(m[g] - nm);
+                const float es = fast::exp(score - nm);
+                m[g] = nm;
+                l[g] = l[g] * f + es;
+                o[g][0] = o[g][0] * f + es * v0;
+                o[g][1] = o[g][1] * f + es * v1;
+                o[g][2] = o[g][2] * f + es * v2;
+                o[g][3] = o[g][3] * f + es * v3;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint g = 0; g < GQA; ++g) {
+        const uint h = h0 + g;
+        const ulong pidx = (ulong(r) * ulong(NH) + ulong(h)) * ulong(n_splits) + ulong(sp);
+        if (lane == 0u) {
+            part_m[pidx] = (l[g] > 0.0f) ? m[g] : -FLT_MAX;
+            part_l[pidx] = l[g];
+        }
+        device float* po = part_o + pidx * ulong(HD) + lane * EPT;
+        #pragma unroll
+        for (uint e = 0; e < EPT; ++e) po[e] = o[g][e];
+    }
+}
+
 // Grid: (NH, L, 1), TG: (32, 1, 1)
 kernel void ink2_rel_tree_sdpa_combine(
     const device float* part_m     [[buffer(0)]],
