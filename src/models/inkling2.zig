@@ -2054,8 +2054,25 @@ const inkling_moe_combine_src =
     \\
 ;
 
+const inkling_moe_unsort_combine_src =
+    \\    const uint col = thread_position_in_grid.x;
+    \\    const uint row = thread_position_in_grid.y;
+    \\    const uint H = params[0];
+    \\    const uint K = params[1];
+    \\    if (col >= H) return;
+    \\    float acc = 0.0f;
+    \\    const uint base = row * K;
+    \\    for (uint k = 0u; k < K; ++k) {
+    \\        const uint sidx = inverse[base + k];
+    \\        acc += float(down[sidx * H + col]) * weights[base + k];
+    \\    }
+    \\    out[row * H + col] = bfloat16_t(acc);
+    \\
+;
+
 var inkling_swiglu_kernel: ?c.c.mlx_fast_metal_kernel = null;
 var inkling_combine_kernel: ?c.c.mlx_fast_metal_kernel = null;
+var inkling_unsort_combine_kernel: ?c.c.mlx_fast_metal_kernel = null;
 
 fn makeInklingKernel(kname: [*:0]const u8, inputs: []const [*:0]const u8, src: [*:0]const u8) ?c.c.mlx_fast_metal_kernel {
     const in_names = c.c.mlx_vector_string_new();
@@ -2078,8 +2095,18 @@ fn fusedInterleavedSoftcappedSwiglu(ctx: EagerContext, gate_up_s: Array, gate_ca
     }
     const kern = inkling_swiglu_kernel orelse return null;
     const gs = gate_up_s.shape();
-    const half_d: i32 = @divExact(gs[3], 2);
-    const total: usize = @intCast(@as(i64, gs[0]) * gs[1] * gs[2] * half_d);
+    if (gs.len < 2 or gs.len > 4) return null;
+    const last = gs.len - 1;
+    const half_d: i32 = @divExact(gs[last], 2);
+    var out_shape: [4]i32 = undefined;
+    var total_i64: i64 = 1;
+    for (0..last) |i| {
+        out_shape[i] = gs[i];
+        total_i64 *= gs[i];
+    }
+    out_shape[last] = half_d;
+    total_i64 *= half_d;
+    const total: usize = @intCast(total_i64);
     if (total == 0 or total > std.math.maxInt(u32)) return null;
     const params_data = [_]u32{ @intCast(total), @bitCast(gate_cap), @bitCast(up_cap) };
     const params_arr = try Array.fromData(std.heap.page_allocator, u32, &params_data, &.{3});
@@ -2091,11 +2118,62 @@ fn fusedInterleavedSoftcappedSwiglu(ctx: EagerContext, gate_up_s: Array, gate_ca
     const grid_x: c_int = @intCast(((total + 255) / 256) * 256);
     try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, 1, 1));
     try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg, 1, 1));
-    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ gs[0], gs[1], gs[2], half_d }, 4, c.c.MLX_BFLOAT16));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_shape, gs.len, c.c.MLX_BFLOAT16));
 
     const in_v = c.c.mlx_vector_array_new();
     defer _ = c.c.mlx_vector_array_free(in_v);
     try c.check(c.c.mlx_vector_array_append_value(in_v, gate_up_s.inner));
+    try c.check(c.c.mlx_vector_array_append_value(in_v, params_arr.inner));
+    var out_v = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(out_v);
+    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, kern, in_v, cfg, ctx.stream.inner));
+    var h = c.c.mlx_array_new();
+    try c.check(c.c.mlx_vector_array_get(&h, out_v, 0));
+    return Array.fromHandle(h);
+}
+
+fn fusedMoeUnsortCombine(ctx: EagerContext, down_sorted: Array, inverse: Array, weights: Array, b_dim: i32, s_dim: i32, k_dim: i32, h_dim: i32) !?Array {
+    if (down_sorted.dtype() != .bfloat16) return null;
+    if (inkling_unsort_combine_kernel == null) {
+        inkling_unsort_combine_kernel = makeInklingKernel(
+            "inkling_moe_unsort_combine",
+            &.{ "down", "inverse", "weights", "params" },
+            inkling_moe_unsort_combine_src,
+        );
+    }
+    const kern = inkling_unsort_combine_kernel orelse return null;
+    const n_rows: i32 = b_dim * s_dim;
+    if (n_rows <= 0 or k_dim <= 0 or h_dim <= 0) return null;
+
+    var inv_u32_owned: ?Array = null;
+    defer if (inv_u32_owned) |*iu| iu.deinit();
+    const inv_u32 = if (inverse.dtype() == .uint32) inverse else blk: {
+        inv_u32_owned = try ops.astype(ctx, inverse, .uint32);
+        break :blk inv_u32_owned.?;
+    };
+    var w_f32_owned: ?Array = null;
+    defer if (w_f32_owned) |*wf| wf.deinit();
+    const w_f32 = if (weights.dtype() == .float32) weights else blk: {
+        w_f32_owned = try ops.astype(ctx, weights, .float32);
+        break :blk w_f32_owned.?;
+    };
+    const params_data = [_]u32{ @intCast(h_dim), @intCast(k_dim) };
+    const params_arr = try Array.fromData(std.heap.page_allocator, u32, &params_data, &.{2});
+    defer params_arr.deinit();
+
+    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+    const tg: c_int = 256;
+    const grid_x: c_int = @intCast(@divTrunc(h_dim + 255, 256) * 256);
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, n_rows, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg, 1, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ b_dim, s_dim, h_dim }, 3, c.c.MLX_BFLOAT16));
+
+    const in_v = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(in_v);
+    try c.check(c.c.mlx_vector_array_append_value(in_v, down_sorted.inner));
+    try c.check(c.c.mlx_vector_array_append_value(in_v, inv_u32.inner));
+    try c.check(c.c.mlx_vector_array_append_value(in_v, w_f32.inner));
     try c.check(c.c.mlx_vector_array_append_value(in_v, params_arr.inner));
     var out_v = c.c.mlx_vector_array_new();
     defer _ = c.c.mlx_vector_array_free(out_v);
@@ -2268,30 +2346,50 @@ fn routeExpertsSorted(ctx: EagerContext, experts: *const ExpertWeights, x: Array
     const gate_up_started = rowsProfileStart(xs[1]);
     const gate_up = try experts.gate_up_proj.gather(ctx, x_sorted, eids, true);
     defer gate_up.deinit();
-    const gs = gate_up.shape();
-    const gate = try ops.slice(ctx, gate_up, &.{ 0, 0, 0 }, &.{ gs[0], gs[1], gs[2] }, &.{ 1, 1, 2 });
-    defer gate.deinit();
-    const up = try ops.slice(ctx, gate_up, &.{ 0, 0, 1 }, &.{ gs[0], gs[1], gs[2] }, &.{ 1, 1, 2 });
-    defer up.deinit();
-    const hidden = try softcappedSwiglu(ctx, gate, up, cfg.mlp_gate_softcap, cfg.mlp_up_softcap);
+    const hidden = (try fusedInterleavedSoftcappedSwiglu(ctx, gate_up, cfg.mlp_gate_softcap, cfg.mlp_up_softcap)) orelse blk_sw: {
+        const gs = gate_up.shape();
+        const gate = try ops.slice(ctx, gate_up, &.{ 0, 0, 0 }, &.{ gs[0], gs[1], gs[2] }, &.{ 1, 1, 2 });
+        defer gate.deinit();
+        const up = try ops.slice(ctx, gate_up, &.{ 0, 0, 1 }, &.{ gs[0], gs[1], gs[2] }, &.{ 1, 1, 2 });
+        defer up.deinit();
+        break :blk_sw try softcappedSwiglu(ctx, gate, up, cfg.mlp_gate_softcap, cfg.mlp_up_softcap);
+    };
     defer hidden.deinit();
     try rowsProfileBoundary(hidden, .expert_gate_up_activation, gate_up_started);
     const down_started = rowsProfileStart(xs[1]);
     const down = try experts.down_proj.gather(ctx, hidden, eids, true);
     defer down.deinit();
-    const unsorted = try shape_mod.takeAxis(ctx, down, inverse, 0);
-    defer unsorted.deinit();
-    const restored = try ops.reshape(ctx, unsorted, &.{ xs[0], xs[1], top_k, hidden_size });
-    defer restored.deinit();
-    const down_f = try ops.astype(ctx, restored, .float32);
-    defer down_f.deinit();
-    const weights_e = try ops.expandDims(ctx, routed.weights, -1);
-    defer weights_e.deinit();
-    const weighted = try ops.multiply(ctx, down_f, weights_e);
-    defer weighted.deinit();
-    const summed = try reduce_mod.sumAxis(ctx, weighted, 2, false);
-    defer summed.deinit();
-    const output = try ops.astype(ctx, summed, x.dtype());
+    const output = if (x.dtype() == .bfloat16)
+        (try fusedMoeUnsortCombine(ctx, down, inverse, routed.weights, xs[0], xs[1], top_k, hidden_size)) orelse blk_cb: {
+            const unsorted = try shape_mod.takeAxis(ctx, down, inverse, 0);
+            defer unsorted.deinit();
+            const restored = try ops.reshape(ctx, unsorted, &.{ xs[0], xs[1], top_k, hidden_size });
+            defer restored.deinit();
+            const down_f = try ops.astype(ctx, restored, .float32);
+            defer down_f.deinit();
+            const weights_e = try ops.expandDims(ctx, routed.weights, -1);
+            defer weights_e.deinit();
+            const weighted = try ops.multiply(ctx, down_f, weights_e);
+            defer weighted.deinit();
+            const summed = try reduce_mod.sumAxis(ctx, weighted, 2, false);
+            defer summed.deinit();
+            break :blk_cb try ops.astype(ctx, summed, x.dtype());
+        }
+    else blk_cb2: {
+        const unsorted = try shape_mod.takeAxis(ctx, down, inverse, 0);
+        defer unsorted.deinit();
+        const restored = try ops.reshape(ctx, unsorted, &.{ xs[0], xs[1], top_k, hidden_size });
+        defer restored.deinit();
+        const down_f = try ops.astype(ctx, restored, .float32);
+        defer down_f.deinit();
+        const weights_e = try ops.expandDims(ctx, routed.weights, -1);
+        defer weights_e.deinit();
+        const weighted = try ops.multiply(ctx, down_f, weights_e);
+        defer weighted.deinit();
+        const summed = try reduce_mod.sumAxis(ctx, weighted, 2, false);
+        defer summed.deinit();
+        break :blk_cb2 try ops.astype(ctx, summed, x.dtype());
+    };
     errdefer output.deinit();
     try rowsProfileBoundary(output, .expert_down_reduce, down_started);
     return output;
