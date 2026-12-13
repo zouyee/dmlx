@@ -2455,7 +2455,7 @@ pub const Qwen38ServingModel = struct {
         var tail_logits: ?Array = null;
         errdefer if (tail_logits) |tl| tl.deinit();
         var pos: usize = 0;
-        const ane_trigger: usize = 64;
+        const ane_trigger: usize = 256;
         while (pos < ids.len) {
             const end = pos + aneSplitChunkRows(ids.len - pos);
             const part = ids[pos..end];
@@ -4657,7 +4657,7 @@ pub const Qwen38ServingModel = struct {
                 return self.forwardChunkedPrefill(ids, capture, last_logits_only, tap);
             }
         }
-        if (ids.len >= 64 and vision == null and
+        if (ids.len >= 256 and vision == null and
             last_logits_only and self.ane_split != null and
             (continuation or self.suppress_snapshot_restore or self.peekPrefixSnapshotLen(ids) == 0))
         {
