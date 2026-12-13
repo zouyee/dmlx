@@ -732,13 +732,17 @@ pub const Inkling2VTableAdapter = struct {
     }
 
     fn storeMtpTapSlot(self: *Inkling2VTableAdapter, prefix_tokens: []const u32, rows: Array, fed: i64, logits_opt: ?[]const f32) void {
+        self.storeMtpTapSlotRange(prefix_tokens, rows, @intCast(rows.shape()[1]), fed, logits_opt);
+    }
+
+    fn storeMtpTapSlotRange(self: *Inkling2VTableAdapter, prefix_tokens: []const u32, rows: Array, end_row: usize, fed: i64, logits_opt: ?[]const f32) void {
         if (rows.dtype() != .bfloat16) return;
         rows.eval() catch return;
         const raw_ptr = c.c.mlx_array_data_uint8(rows.inner) orelse return;
-        const n_rows: usize = @intCast(rows.shape()[1]);
+        const n_rows: usize = @min(end_row, @as(usize, @intCast(rows.shape()[1])));
         const width: usize = @intCast(rows.shape()[2]);
         if (n_rows == 0 or width == 0) return;
-        const keep_rows: usize = @min(n_rows, 256);
+        const keep_rows: usize = @min(n_rows, 64);
         const start_row: usize = n_rows - keep_rows;
         const src_u16: [*]const u16 = @ptrCast(@alignCast(raw_ptr));
         const tap_copy = self.allocator.alloc(u16, keep_rows * width) catch return;
@@ -1320,14 +1324,10 @@ pub const Inkling2VTableAdapter = struct {
                 if (try tap.finish(self.model.ctx)) |rows| {
                     tap_consumed = true;
                     defer rows.deinit();
-                    const rsh = rows.shape();
-                    if (rsh[1] >= @as(i32, @intCast(split))) {
-                        const prefix_rows = try ops.slice(self.model.ctx, rows, &.{ 0, 0, 0 }, &.{ rsh[0], @intCast(split), rsh[2] }, &.{ 1, 1, 1 });
-                        defer prefix_rows.deinit();
-                        try prefix_rows.eval();
-                        self.storeMtpTapSlot(ids[0..split], prefix_rows, @intCast(split), null);
-                    }
                     try self.observeDraft(rows);
+                    if (rows.shape()[1] >= @as(i32, @intCast(split))) {
+                        self.storeMtpTapSlotRange(ids[0..split], rows, split, @intCast(split), null);
+                    }
                 }
                 self.prefix.insert(ids[0..split], 0, &cp_state) catch |err| {
                     std.log.warn("Inkling MTP single-pass prefix checkpoint store failed: {}", .{err});

@@ -18,7 +18,6 @@ const std = @import("std");
 const c = @import("mlx").c;
 const array_mod = @import("mlx").array;
 const ops = @import("mlx").ops;
-const eval_mod = @import("mlx").eval;
 const inkling2 = @import("inkling2.zig");
 const state_mod = @import("inkling2_state.zig");
 
@@ -226,11 +225,15 @@ pub const PrefixStore = struct {
             for (dst.kv_quant) |q| if (q) |a| try arrays.append(self.allocator, a);
             for (dst.conv) |s| if (s) |a| try arrays.append(self.allocator, a);
         }
-        try eval_mod.asyncEval(self.allocator, arrays.items);
+        if (arrays.items.len > 0) {
+            const vec = c.c.mlx_vector_array_new();
+            defer _ = c.c.mlx_vector_array_free(vec);
+            for (arrays.items) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
+            try c.check(c.c.mlx_eval(vec));
+        }
         var seen = std.AutoArrayHashMapUnmanaged(usize, usize).empty;
         defer seen.deinit(self.allocator);
         for (arrays.items) |a| {
-            try a.eval();
             try seen.put(self.allocator, try dataAddress(a), a.nbytes());
         }
         entry.buffers = try self.allocator.dupe(usize, seen.keys());

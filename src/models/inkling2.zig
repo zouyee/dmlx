@@ -2257,7 +2257,7 @@ fn routeExpertsWide(ctx: EagerContext, experts: *const ExpertWeights, x: Array, 
     return routeExpertsGrouped(ctx, experts, x, cfg, routed, moe_kernel.wideExperts, {});
 }
 /// Route pairs from which `routeExpertsFew` runs every tile on simdgroup matrices.
-pub const min_few_matrix_pairs = 512;
+pub const min_few_matrix_pairs = 128;
 /// Largest batched decode step (one row per sequence) whose shared experts run on
 /// simdgroup matrices; its rows then depend on the other rows of the batch.
 /// Steps of up to 4 rows never fill a matrix tile and run the vector kernel.
