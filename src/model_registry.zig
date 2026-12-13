@@ -199,12 +199,22 @@ fn resolveDrafterDir(
 const Qwen4SysPrefixSlot = struct {
     snap: qwen4.Qwen4StateSnapshot,
     df2_shadow: ?Array = null,
+    df2_ring_k: ?[5][]u8 = null,
+    df2_ring_v: ?[5][]u8 = null,
+    df2_ring_pos: ?[]i64 = null,
     df2_fed: i64 = 0,
     last_used: u64 = 0,
 
-    fn deinit(self: *Qwen4SysPrefixSlot) void {
+    fn deinit(self: *Qwen4SysPrefixSlot, allocator: std.mem.Allocator) void {
         self.snap.deinit();
         if (self.df2_shadow) |sh| sh.deinit();
+        if (self.df2_ring_k) |rk| {
+            for (rk) |b| allocator.free(b);
+        }
+        if (self.df2_ring_v) |rv| {
+            for (rv) |b| allocator.free(b);
+        }
+        if (self.df2_ring_pos) |rp| allocator.free(rp);
     }
 };
 
@@ -510,10 +520,13 @@ const Qwen4VTableAdapter = struct {
         rings_out: *[5]df2_nv.DFlash2RingLayerView,
     ) !void {
         if (!ready.*) {
+            const vec = c.c.mlx_vector_array_new();
+            defer _ = c.c.mlx_vector_array_free(vec);
             for (0..5) |l| {
-                try ring.keys[l].eval();
-                try ring.values[l].eval();
+                _ = c.c.mlx_vector_array_append_value(vec, ring.keys[l].inner);
+                _ = c.c.mlx_vector_array_append_value(vec, ring.values[l].inner);
             }
+            try c.check(c.c.mlx_eval(vec));
             ready.* = true;
         }
         for (0..5) |l| {
@@ -525,6 +538,72 @@ const Qwen4VTableAdapter = struct {
                 .nbytes = kv.nbytes,
             };
         }
+    }
+
+    fn captureSlotDf2Ring(self: *Qwen4VTableAdapter, slot: *Qwen4SysPrefixSlot) void {
+        if (self.df2_native == null or self.df2_ctx == null) return;
+        var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
+        self.ensureDf2RingReady(&rings) catch return;
+        const ring = &self.df2_ctx.?;
+        var rk: [5][]u8 = undefined;
+        var rv: [5][]u8 = undefined;
+        var n_k: usize = 0;
+        var n_v: usize = 0;
+        errdefer {
+            for (0..n_k) |i| self.allocator.free(rk[i]);
+            for (0..n_v) |i| self.allocator.free(rv[i]);
+        }
+        for (0..5) |l| {
+            const kb = self.allocator.alloc(u8, rings[l].nbytes) catch {
+                for (0..n_k) |i| self.allocator.free(rk[i]);
+                for (0..n_v) |i| self.allocator.free(rv[i]);
+                return;
+            };
+            @memcpy(kb, @as([*]const u8, @ptrCast(rings[l].k_ptr))[0..rings[l].nbytes]);
+            rk[l] = kb;
+            n_k += 1;
+            const vb = self.allocator.alloc(u8, rings[l].nbytes) catch {
+                for (0..n_k) |i| self.allocator.free(rk[i]);
+                for (0..n_v) |i| self.allocator.free(rv[i]);
+                return;
+            };
+            @memcpy(vb, @as([*]const u8, @ptrCast(rings[l].v_ptr))[0..rings[l].nbytes]);
+            rv[l] = vb;
+            n_v += 1;
+        }
+        const pos_copy = self.allocator.dupe(i64, ring.pos) catch {
+            for (0..5) |i| {
+                self.allocator.free(rk[i]);
+                self.allocator.free(rv[i]);
+            }
+            return;
+        };
+        if (slot.df2_ring_k) |old_k| for (old_k) |b| self.allocator.free(b);
+        if (slot.df2_ring_v) |old_v| for (old_v) |b| self.allocator.free(b);
+        if (slot.df2_ring_pos) |old_p| self.allocator.free(old_p);
+        slot.df2_ring_k = rk;
+        slot.df2_ring_v = rv;
+        slot.df2_ring_pos = pos_copy;
+    }
+
+    fn restoreSlotDf2Ring(self: *Qwen4VTableAdapter, slot: *const Qwen4SysPrefixSlot) bool {
+        if (self.df2_native == null or self.df2_ctx == null) return false;
+        const rk = slot.df2_ring_k orelse return false;
+        const rv = slot.df2_ring_v orelse return false;
+        const rp = slot.df2_ring_pos orelse return false;
+        var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
+        self.ensureDf2RingReady(&rings) catch return false;
+        const ring = &self.df2_ctx.?;
+        if (rp.len != ring.pos.len) return false;
+        for (0..5) |l| {
+            if (rk[l].len != rings[l].nbytes or rv[l].len != rings[l].nbytes) return false;
+            @memcpy(@as([*]u8, @ptrCast(rings[l].k_ptr))[0..rings[l].nbytes], rk[l]);
+            @memcpy(@as([*]u8, @ptrCast(rings[l].v_ptr))[0..rings[l].nbytes], rv[l]);
+        }
+        @memcpy(ring.pos, rp);
+        ring.fed = slot.df2_fed;
+        self.df2_ring_ready = true;
+        return true;
     }
 
     fn observeRawTapNative(self: *Qwen4VTableAdapter, tap_ptr: [*]const u8, n_rows: usize) bool {
@@ -651,7 +730,7 @@ const Qwen4VTableAdapter = struct {
                 }
             }
         }
-        if (self.sys_prefix_snaps[target_idx]) |*old| old.deinit();
+        if (self.sys_prefix_snaps[target_idx]) |*old| old.deinit(self.allocator);
         self.sys_prefix_snaps[target_idx] = .{
             .snap = snap,
             .df2_shadow = df2_shadow,
@@ -761,10 +840,15 @@ const Qwen4VTableAdapter = struct {
                 self.start_pos = slot.snap.tokens.len;
                 self.last_prefill_cached_tokens = slot.snap.tokens.len;
                 suffix = ids[slot.snap.tokens.len..];
-                if (slot.df2_shadow) |sh| {
+                if (self.restoreSlotDf2Ring(slot)) {
+                    df2_restored_native = true;
+                } else if (slot.df2_shadow) |sh| {
                     const sh_len: i64 = sh.shape()[1];
                     const fed_start: i64 = @max(0, slot.df2_fed - sh_len);
                     try self.df2_ctx.?.seedFromProjectedAt(sh, fed_start);
+                    self.df2_ring_ready = false;
+                    self.captureSlotDf2Ring(slot);
+                    df2_restored_native = (slot.df2_ring_k != null);
                 }
                 std.log.info("[qwen4] mtp sys-prompt prefix cache HIT (slot {d}, {d}/{d} tokens), prefilling {d} suffix tokens", .{
                     idx,
@@ -823,6 +907,8 @@ const Qwen4VTableAdapter = struct {
                     const sh_len: i64 = sh.shape()[1];
                     const fed_start: i64 = @max(0, slot.df2_fed - sh_len);
                     try self.df2_ctx.?.seedFromProjectedAt(sh, fed_start);
+                    self.df2_ring_ready = false;
+                    self.captureSlotDf2Ring(slot);
                 }
                 std.log.info("[qwen4] mtp disk sys-prompt prefix cache HIT ({d}/{d} tokens), prefilling {d} suffix tokens", .{
                     slot.snap.tokens.len,
@@ -844,6 +930,8 @@ const Qwen4VTableAdapter = struct {
                             const sh_len: i64 = sh.shape()[1];
                             const fed_start: i64 = @max(0, slot.df2_fed - sh_len);
                             try self.df2_ctx.?.seedFromProjectedAt(sh, fed_start);
+                            self.df2_ring_ready = false;
+                            self.captureSlotDf2Ring(slot);
                         }
                         std.log.info("[qwen4] mtp disk sys-prompt prefix cache HIT ({d}/{d} tokens), prefilling {d} suffix tokens", .{
                             slot.snap.tokens.len,
@@ -869,6 +957,8 @@ const Qwen4VTableAdapter = struct {
                                 } else |_| {}
                             }
                             const slot = self.putSysPrefixSlot(new_sys, sh_copy_opt, fed);
+                            self.df2_ring_ready = false;
+                            self.captureSlotDf2Ring(slot);
                             self.model.saveSnapshotToDisk(&slot.snap, slot.df2_shadow, slot.df2_fed) catch |err| {
                                 std.log.warn("[qwen4] disk sys-prompt snapshot save failed: {}", .{err});
                             };
@@ -2603,7 +2693,7 @@ const Qwen4VTableAdapter = struct {
         _ = pthread.pthread_mutex_destroy(&self.mu);
         if (self.prefix_snap) |*ps| ps.deinit();
         for (&self.sys_prefix_snaps) |*slot_opt| {
-            if (slot_opt.*) |*slot| slot.deinit();
+            if (slot_opt.*) |*slot| slot.deinit(allocator);
         }
         if (self.df2_prefix_shadow) |sh| sh.deinit();
         if (self.df2_prefix_tap) |tap_buf| allocator.free(tap_buf);
