@@ -697,15 +697,18 @@ int ane_split_pack(AneSplit *s, int half, const void *x, size_t x_bytes, int row
         if (!xb) return -1;
         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)command_buffer;
         barrier(s, cb);
+        int f = 0;
+        while (s->function_rows[f] < (uint32_t)rows) ++f;
+        const uint32_t pack_rows = s->function_rows[f];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        PackParams p = {R, (uint32_t)rows, s->x[half][0].stride, 0};
+        PackParams p = {pack_rows, (uint32_t)rows, s->x[half][0].stride, 0};
         [enc setComputePipelineState:s->pack];
         [enc setBuffer:xb offset:xo atIndex:0];
         [enc setBytes:&p length:sizeof(p) atIndex:1];
         [enc setBuffer:s->x[half][0].buf offset:0 atIndex:2];
         [enc setBuffer:s->x[half][1].buf offset:0 atIndex:3];
         [enc setBuffer:s->tx[half].buf offset:0 atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(R, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(pack_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [enc endEncoding];
         // The MLX command buffer does not retain resources.
         [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {

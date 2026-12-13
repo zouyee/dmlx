@@ -4775,9 +4775,7 @@ pub const Qwen38VTableAdapter = struct {
                 if (self.df2_sys_cache_rows) |r| r.deinit();
                 self.df2_sys_cache_rows = null;
                 if (self.df2_ctx.?.rowsShadow()) |sh| {
-                    const copy = try ops.copy(ctx, sh);
-                    copy.eval() catch {};
-                    self.df2_sys_cache_rows = copy;
+                    self.df2_sys_cache_rows = try ops.copy(ctx, sh);
                 }
                 // Continue directly on the live state for the user suffix.
                 var tail_tap = qwen38.Qwen38ServingModel.HiddenTap.init(&qwen38.Qwen38ServingModel.dflash2_tap_layer_ids);
