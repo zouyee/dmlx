@@ -4251,11 +4251,25 @@ pub const Qwen38ServingModel = struct {
             if (!short_warm_suffix) {
                 var b = end;
                 const lo = if (end > 512) end - 512 else pos + 1;
-                while (b > lo) : (b -= 1) {
-                    if (ids[b - 1] == 248046) { // <|im_end|>
-                        end = b;
-                        aligned = true;
-                        break;
+                // On the first chunk of a prompt with a substantial system message
+                // (>=128 tokens before its <|im_end|>), also snapshot the system-prompt
+                // boundary so different user turns sharing the same system prompt hit!
+                if (pos == 0) {
+                    if (std.mem.indexOfScalarPos(u32, ids[0..end], 128, 248046)) |sys_idx| {
+                        const sys_end = sys_idx + 1;
+                        if (sys_end < end) {
+                            end = sys_end;
+                            aligned = true;
+                        }
+                    }
+                }
+                if (!aligned) {
+                    while (b > lo) : (b -= 1) {
+                        if (ids[b - 1] == 248046) { // <|im_end|>
+                            end = b;
+                            aligned = true;
+                            break;
+                        }
                     }
                 }
                 if (end == pos) { // no progress — never emit an empty chunk
@@ -4484,7 +4498,7 @@ pub const Qwen38ServingModel = struct {
             // snapshots are the only merge-proof cross-turn reuse points
             // (BPE merges at the generation header break exact-prefix reuse
             // otherwise), and they only exist at chunk ends.
-            if (vision == null and chunk == 0 and ids.len >= 2048 and
+            if (vision == null and chunk == 0 and ids.len >= 128 and
                 (capture == .all or last_logits_only) and
                 std.mem.indexOfScalar(u32, ids, 248046) != null)
             {
