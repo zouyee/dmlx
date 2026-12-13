@@ -3356,7 +3356,10 @@ pub const max_prefill_chunk_tokens = prefill_chunk_tokens + prefill_chunk_tokens
 /// when a tail of at most a quarter budget would be left, so a short tail
 /// does not cost one more forward of every visit.
 pub fn prefillChunkLen(remaining: usize, budget: usize) usize {
-    return if (remaining <= budget + budget / 4) remaining else budget;
+    const max_chunk = budget + budget / 4;
+    if (remaining <= max_chunk) return remaining;
+    const n_chunks = (remaining + max_chunk - 1) / max_chunk;
+    return (remaining + n_chunks - 1) / n_chunks;
 }
 const decode_pipeline_visits = 2;
 const tree_pipeline_visits = 6;
