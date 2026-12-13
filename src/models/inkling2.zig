@@ -324,6 +324,10 @@ pub const QuantLinear = struct {
     }
 
     pub fn gather(self: *const QuantLinear, ctx: EagerContext, x: Array, indices: Array, sorted: bool) !Array {
+        return self.gatherWithLhs(ctx, x, null, indices, sorted);
+    }
+
+    pub fn gatherWithLhs(self: *const QuantLinear, ctx: EagerContext, x: Array, lhs_indices: ?Array, rhs_indices: Array, sorted: bool) !Array {
         const mode = switch (self.kind) {
             .affine => quantize_mod.QuantMode.affine,
             .nvfp4 => quantize_mod.QuantMode.nvfp4,
@@ -341,8 +345,8 @@ pub const QuantLinear = struct {
                 self.weight.inner,
                 self.scales.?.inner,
                 if (self.biases) |b| b.inner else null_array,
-                null_array,
-                indices.inner,
+                if (lhs_indices) |li| li.inner else null_array,
+                rhs_indices.inner,
                 true,
                 opt_group,
                 opt_bits,
@@ -359,8 +363,8 @@ pub const QuantLinear = struct {
                 self.weight.inner,
                 self.scales.?.inner,
                 if (self.biases) |b| b.inner else null_array,
-                null_array,
-                indices.inner,
+                if (lhs_indices) |li| li.inner else null_array,
+                rhs_indices.inner,
                 true,
                 opt_group,
                 opt_bits,
@@ -2070,18 +2074,35 @@ const inkling_moe_unsort_combine_src =
     \\
 ;
 
+const inkling_moe_sort_prep_src =
+    \\    const uint i = thread_position_in_grid.x;
+    \\    const uint n = params[0];
+    \\    const uint K = params[1];
+    \\    if (i >= n) return;
+    \\    const uint o = order[i];
+    \\    inverse[o] = i;
+    \\    eids[i] = flat_indices[o];
+    \\    source_rows[i] = o / K;
+    \\
+;
+
 var inkling_swiglu_kernel: ?c.c.mlx_fast_metal_kernel = null;
 var inkling_combine_kernel: ?c.c.mlx_fast_metal_kernel = null;
 var inkling_unsort_combine_kernel: ?c.c.mlx_fast_metal_kernel = null;
+var inkling_sort_prep_kernel: ?c.c.mlx_fast_metal_kernel = null;
 
-fn makeInklingKernel(kname: [*:0]const u8, inputs: []const [*:0]const u8, src: [*:0]const u8) ?c.c.mlx_fast_metal_kernel {
+fn makeInklingKernelMulti(kname: [*:0]const u8, inputs: []const [*:0]const u8, outputs: []const [*:0]const u8, src: [*:0]const u8) ?c.c.mlx_fast_metal_kernel {
     const in_names = c.c.mlx_vector_string_new();
     defer _ = c.c.mlx_vector_string_free(in_names);
     for (inputs) |n| _ = c.c.mlx_vector_string_append_value(in_names, n);
     const out_names = c.c.mlx_vector_string_new();
     defer _ = c.c.mlx_vector_string_free(out_names);
-    _ = c.c.mlx_vector_string_append_value(out_names, "out");
+    for (outputs) |n| _ = c.c.mlx_vector_string_append_value(out_names, n);
     return c.c.mlx_fast_metal_kernel_new(kname, in_names, out_names, src, "", true, false);
+}
+
+fn makeInklingKernel(kname: [*:0]const u8, inputs: []const [*:0]const u8, src: [*:0]const u8) ?c.c.mlx_fast_metal_kernel {
+    return makeInklingKernelMulti(kname, inputs, &.{"out"}, src);
 }
 
 fn fusedInterleavedSoftcappedSwiglu(ctx: EagerContext, gate_up_s: Array, gate_cap: f32, up_cap: f32) !?Array {
@@ -2316,6 +2337,77 @@ fn fusedDecodeMoe(ctx: EagerContext, moe: *const MoeWeights, x: Array, router_lo
 /// gather_qmm path reads each expert's weights once per contiguous run.
 pub const min_sorted_gather_pairs = 64;
 
+const SortPrepOut = struct {
+    inverse: Array,
+    eids: Array,
+    source_rows: Array,
+
+    fn deinit(self: *const SortPrepOut) void {
+        self.inverse.deinit();
+        self.eids.deinit();
+        self.source_rows.deinit();
+    }
+};
+
+fn fusedMoeSortPrep(ctx: EagerContext, flat_indices: Array, order: Array, pairs: i32, top_k: i32) !?SortPrepOut {
+    if (pairs <= 0 or top_k <= 0) return null;
+    if (inkling_sort_prep_kernel == null) {
+        inkling_sort_prep_kernel = makeInklingKernelMulti(
+            "inkling_moe_sort_prep",
+            &.{ "flat_indices", "order", "params" },
+            &.{ "inverse", "eids", "source_rows" },
+            inkling_moe_sort_prep_src,
+        );
+    }
+    const kern = inkling_sort_prep_kernel orelse return null;
+    var fi_owned: ?Array = null;
+    defer if (fi_owned) |*a| a.deinit();
+    const fi_u32 = if (flat_indices.dtype() == .uint32) flat_indices else blk: {
+        fi_owned = try ops.astype(ctx, flat_indices, .uint32);
+        break :blk fi_owned.?;
+    };
+    var ord_owned: ?Array = null;
+    defer if (ord_owned) |*a| a.deinit();
+    const ord_u32 = if (order.dtype() == .uint32) order else blk: {
+        ord_owned = try ops.astype(ctx, order, .uint32);
+        break :blk ord_owned.?;
+    };
+    const params_data = [_]u32{ @intCast(pairs), @intCast(top_k) };
+    const params_arr = try Array.fromData(std.heap.page_allocator, u32, &params_data, &.{2});
+    defer params_arr.deinit();
+
+    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+    const tg: c_int = 256;
+    const grid_x: c_int = @intCast(@divTrunc(pairs + 255, 256) * 256);
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, 1, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg, 1, 1));
+    const shape1 = [_]i32{pairs};
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape1, 1, c.c.MLX_UINT32));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape1, 1, c.c.MLX_UINT32));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape1, 1, c.c.MLX_UINT32));
+
+    const in_v = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(in_v);
+    try c.check(c.c.mlx_vector_array_append_value(in_v, fi_u32.inner));
+    try c.check(c.c.mlx_vector_array_append_value(in_v, ord_u32.inner));
+    try c.check(c.c.mlx_vector_array_append_value(in_v, params_arr.inner));
+    var out_v = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(out_v);
+    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, kern, in_v, cfg, ctx.stream.inner));
+    var h0 = c.c.mlx_array_new();
+    var h1 = c.c.mlx_array_new();
+    var h2 = c.c.mlx_array_new();
+    try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+    try c.check(c.c.mlx_vector_array_get(&h1, out_v, 1));
+    try c.check(c.c.mlx_vector_array_get(&h2, out_v, 2));
+    return .{
+        .inverse = Array.fromHandle(h0),
+        .eids = Array.fromHandle(h1),
+        .source_rows = Array.fromHandle(h2),
+    };
+}
+
 /// Many-row MoE: sorts (row, expert) pairs by expert, runs both projections
 /// with sorted gather_qmm, then restores the pair order before the weighted sum.
 fn routeExpertsSorted(ctx: EagerContext, experts: *const ExpertWeights, x: Array, cfg: *const Inkling2Config, routed: *const RouteResult) !Array {
@@ -2328,23 +2420,38 @@ fn routeExpertsSorted(ctx: EagerContext, experts: *const ExpertWeights, x: Array
     defer flat_indices.deinit();
     const order = try sort_mod.argsortAxis(ctx, flat_indices, 0);
     defer order.deinit();
-    const inverse = try sort_mod.argsortAxis(ctx, order, 0);
-    defer inverse.deinit();
-    const eids = try shape_mod.take(ctx, flat_indices, order);
-    defer eids.deinit();
-    const top_k_scalar = try ops.scalarI32(ctx, top_k);
-    defer top_k_scalar.deinit();
-    const order_i = try ops.astype(ctx, order, .int32);
-    defer order_i.deinit();
-    const source_rows = try math_mod.floorDivide(ctx, order_i, top_k_scalar);
-    defer source_rows.deinit();
     const x_rows = try ops.reshape(ctx, x, &.{ rows, 1, hidden_size });
     defer x_rows.deinit();
-    const x_sorted = try shape_mod.takeAxis(ctx, x_rows, source_rows, 0);
-    defer x_sorted.deinit();
+
+    var prep_opt = try fusedMoeSortPrep(ctx, flat_indices, order, pairs, top_k);
+    defer if (prep_opt) |*p| p.deinit();
+
+    var inverse_fb: ?Array = null;
+    defer if (inverse_fb) |a| a.deinit();
+    var eids_fb: ?Array = null;
+    defer if (eids_fb) |a| a.deinit();
+    var source_rows_fb: ?Array = null;
+    defer if (source_rows_fb) |a| a.deinit();
+
+    const inverse = if (prep_opt) |p| p.inverse else blk: {
+        inverse_fb = try sort_mod.argsortAxis(ctx, order, 0);
+        break :blk inverse_fb.?;
+    };
+    const eids = if (prep_opt) |p| p.eids else blk: {
+        eids_fb = try shape_mod.take(ctx, flat_indices, order);
+        break :blk eids_fb.?;
+    };
+    const source_rows = if (prep_opt) |p| p.source_rows else blk: {
+        const top_k_scalar = try ops.scalarI32(ctx, top_k);
+        defer top_k_scalar.deinit();
+        const order_i = try ops.astype(ctx, order, .int32);
+        defer order_i.deinit();
+        source_rows_fb = try math_mod.floorDivide(ctx, order_i, top_k_scalar);
+        break :blk source_rows_fb.?;
+    };
 
     const gate_up_started = rowsProfileStart(xs[1]);
-    const gate_up = try experts.gate_up_proj.gather(ctx, x_sorted, eids, true);
+    const gate_up = try experts.gate_up_proj.gatherWithLhs(ctx, x_rows, source_rows, eids, true);
     defer gate_up.deinit();
     const hidden = (try fusedInterleavedSoftcappedSwiglu(ctx, gate_up, cfg.mlp_gate_softcap, cfg.mlp_up_softcap)) orelse blk_sw: {
         const gs = gate_up.shape();
