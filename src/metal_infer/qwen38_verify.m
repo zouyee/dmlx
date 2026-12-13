@@ -2326,12 +2326,21 @@ int qwen38_native_ane_prefill_chunk(
     Qwen38NativeEngineImpl *eng = (__bridge Qwen38NativeEngineImpl *)eng_ptr;
     if (!eng->p_qmm_mpp_bm64 || !eng->p_add_rmsnorm_bf16 || !eng->p_ane_join_add_rmsnorm) return -1;
     const int32_t S = inp->S;
-    const int32_t na = (S + 1) / 2;
-    const int32_t nb = S - na;
-    if (na <= 0 || nb <= 0 || na > ANE_SPLIT_MAX_ROWS) return -1;
+    int32_t na = (S + 1) / 2;
+    int32_t nb = S - na;
+    if (((na + 63) / 64) + ((nb + 63) / 64) > (S + 63) / 64) {
+        const int32_t na_aligned = (na / 64) * 64;
+        const int32_t nb_aligned = S - na_aligned;
+        if (na_aligned >= 128 && nb_aligned <= ANE_SPLIT_MAX_ROWS) {
+            na = na_aligned;
+            nb = nb_aligned;
+        }
+    }
+    const int32_t max_half = (na > nb) ? na : nb;
+    if (na <= 0 || nb <= 0 || max_half > ANE_SPLIT_MAX_ROWS) return -1;
 
     @autoreleasepool {
-        if (!ensure_ane_prefill_scratch(eng, (uint32_t)na, inp->capture_taps != 0)) return -1;
+        if (!ensure_ane_prefill_scratch(eng, (uint32_t)max_half, inp->capture_taps != 0)) return -1;
         AneSplit *ane = (AneSplit *)ane_split_ptr;
 
         const size_t H = (size_t)eng->H;
