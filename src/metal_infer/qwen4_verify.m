@@ -18,7 +18,7 @@
 #define Q4_MAX_LAYERS 48
 #define Q4_MAX_GDN 36
 #define Q4_MAX_FULL 16
-#define Q4_MAX_L 16
+#define Q4_MAX_L 32
 #define Q4_MAX_PREFILL 64
 #define Q4_PAGE_SIZE 16384ULL
 

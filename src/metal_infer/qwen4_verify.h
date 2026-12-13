@@ -133,7 +133,7 @@ typedef struct {
     int32_t dfs_len;
     const int32_t *positions;    // [L] i32
     const int32_t *row_parent;   // [L] i32
-    int32_t L;                   // 2..16
+    int32_t L;                   // 2..32
     const Qwen4GdnStateView *gdn_states;   // [30] for layers 0..39 GDN
     const Qwen4FullStateView *full_states; // [10] for layers 0..39 FullAttn
     int32_t skip_argmax;         // non-zero on sampled verify: skip redundant lm_head argmax
@@ -142,7 +142,7 @@ typedef struct {
 } Qwen4VerifyInputs;
 
 typedef struct {
-    int32_t argmax_ids[16];       // [L] argmax token per verified row
+    int32_t argmax_ids[32];       // [L] argmax token per verified row
     const void *tap_bf16;         // [L, tap_count * 2048] bf16 (shared Metal buf)
     const void *final_normed_bf16; // [L, 2048] bf16 post-final-mixer hidden (shared Metal buf)
     const void *full_raw_k[16];   // [L, 128] bf16 per FullAttn layer (for QSA CPU ring)

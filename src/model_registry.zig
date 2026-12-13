@@ -255,7 +255,7 @@ const Qwen4VTableAdapter = struct {
     df2_cand_logits: [7 * 64]f32 = undefined,
     df2_cand_k: usize = 0,
     df2_has_cand_logits: bool = false,
-    df2_tree_positions: [16]u32 = undefined,
+    df2_tree_positions: [32]u32 = undefined,
     df2_tree_len: usize = 0,
     states_b: ?[]qwen4.LayerState = null,
     rope_delta_b: i32 = 0,
@@ -1665,8 +1665,8 @@ const Qwen4VTableAdapter = struct {
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
         const v: *qwen4.Qwen4VerifyOut = @ptrCast(@alignCast(handle));
-        if (v.used_native and v.ids.len <= 16 and self.df2_tree_len == v.ids.len) {
-            var out_ids: [16]i32 = undefined;
+        if (v.used_native and v.ids.len <= 32 and self.df2_tree_len == v.ids.len) {
+            var out_ids: [32]i32 = undefined;
             if (self.model.sampleNativeVerifyLmHead(
                 v.ids.len,
                 temperature,

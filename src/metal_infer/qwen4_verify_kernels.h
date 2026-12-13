@@ -823,7 +823,7 @@ kernel void q4_full_tree_sdpa_gate(
 
     uint anc_mask = 0u;
     int cur = int(s);
-    for (uint step = 0u; step < 16u && cur >= 0; ++step) {
+    for (uint step = 0u; step < 32u && cur >= 0; ++step) {
         anc_mask |= (1u << uint(cur));
         cur = row_parent[cur];
     }
@@ -1242,7 +1242,7 @@ kernel void q4_full_qsa_tree_sdpa_split(
     if (sp == 7u) {
         uint anc_mask = 0u;
         int cur = int(s);
-        for (uint step = 0u; step < 16u && cur >= 0; ++step) {
+        for (uint step = 0u; step < 32u && cur >= 0; ++step) {
             anc_mask |= (1u << uint(cur));
             cur = row_parent[cur];
         }
@@ -1438,7 +1438,7 @@ kernel void q4_full_tree_sdpa_gate_paged(
 
     uint anc_mask = 0u;
     int cur = int(s);
-    for (uint step = 0u; step < 16u && cur >= 0; ++step) {
+    for (uint step = 0u; step < 32u && cur >= 0; ++step) {
         anc_mask |= (1u << uint(cur));
         cur = row_parent[cur];
     }
@@ -1647,7 +1647,7 @@ kernel void q4_full_qsa_tree_sdpa_split_paged(
     if (sp == 7u) {
         uint anc_mask = 0u;
         int cur = int(s);
-        for (uint step = 0u; step < 16u && cur >= 0; ++step) {
+        for (uint step = 0u; step < 32u && cur >= 0; ++step) {
             anc_mask |= (1u << uint(cur));
             cur = row_parent[cur];
         }
@@ -1714,7 +1714,7 @@ kernel void q4_kv_compact(
     const uint d = tid3.x;
     const uint hk = tgid.x;
     const size_t hbase = (size_t)hk * kv_cap * 256u;
-    bfloat rk[16], rv[16];
+    bfloat rk[32], rv[32];
     for (uint j = 0u; j < acc_len; ++j) {
         size_t src = hbase + (size_t)(old_kv_len + (uint)acc_path[j]) * 256u + d;
         rk[j] = k_slab[src];
