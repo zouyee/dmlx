@@ -823,7 +823,7 @@ kernel void q4_full_tree_sdpa_gate(
 
     uint anc_mask = 0u;
     int cur = int(s);
-    for (uint step = 0u; step < 8u && cur >= 0; ++step) {
+    for (uint step = 0u; step < 16u && cur >= 0; ++step) {
         anc_mask |= (1u << uint(cur));
         cur = row_parent[cur];
     }
@@ -1242,7 +1242,7 @@ kernel void q4_full_qsa_tree_sdpa_split(
     if (sp == 7u) {
         uint anc_mask = 0u;
         int cur = int(s);
-        for (uint step = 0u; step < 8u && cur >= 0; ++step) {
+        for (uint step = 0u; step < 16u && cur >= 0; ++step) {
             anc_mask |= (1u << uint(cur));
             cur = row_parent[cur];
         }
@@ -1438,7 +1438,7 @@ kernel void q4_full_tree_sdpa_gate_paged(
 
     uint anc_mask = 0u;
     int cur = int(s);
-    for (uint step = 0u; step < 8u && cur >= 0; ++step) {
+    for (uint step = 0u; step < 16u && cur >= 0; ++step) {
         anc_mask |= (1u << uint(cur));
         cur = row_parent[cur];
     }
@@ -1647,7 +1647,7 @@ kernel void q4_full_qsa_tree_sdpa_split_paged(
     if (sp == 7u) {
         uint anc_mask = 0u;
         int cur = int(s);
-        for (uint step = 0u; step < 8u && cur >= 0; ++step) {
+        for (uint step = 0u; step < 16u && cur >= 0; ++step) {
             anc_mask |= (1u << uint(cur));
             cur = row_parent[cur];
         }
@@ -1714,7 +1714,7 @@ kernel void q4_kv_compact(
     const uint d = tid3.x;
     const uint hk = tgid.x;
     const size_t hbase = (size_t)hk * kv_cap * 256u;
-    bfloat rk[8], rv[8];
+    bfloat rk[16], rv[16];
     for (uint j = 0u; j < acc_len; ++j) {
         size_t src = hbase + (size_t)(old_kv_len + (uint)acc_path[j]) * 256u + d;
         rk[j] = k_slab[src];
@@ -2329,11 +2329,14 @@ kernel void q4_lm_head_argmax_s1(
     const uint qid = lane >> 2u;
     const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
     const uint fn_ = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
-    const bool r0 = fn_ < S;
-    const bool r1 = (fn_ + 1u) < S;
+    const uint m_base = tgid.x * 8u;
+    const uint row0 = m_base + fn_;
+    const uint row1 = row0 + 1u;
+    const bool r0 = row0 < S;
+    const bool r1 = row1 < S;
     const uint kx = (fm >> 1u) * 8u + (fm & 1u) * 4u;
-    const device bfloat* x0 = x + (size_t)min(fn_, S - 1u) * 2048u + kx;
-    const device bfloat* x1 = x + (size_t)min(fn_ + 1u, S - 1u) * 2048u + kx;
+    const device bfloat* x0 = x + (size_t)min(row0, S - 1u) * 2048u + kx;
+    const device bfloat* x1 = x + (size_t)min(row1, S - 1u) * 2048u + kx;
 
     const uint tg_y = tgid.y;
     const long nbase = (long)tg_y * 32;
@@ -2422,8 +2425,8 @@ kernel void q4_lm_head_argmax_s1(
             if (ov1 > bv1 || (ov1 == bv1 && oi1 < bi1)) { bv1 = ov1; bi1 = oi1; }
         }
         if (fm == 0u) {
-            if (r0) { part_val[fn_ * n_blocks + tg_y] = bv0; part_idx[fn_ * n_blocks + tg_y] = bi0; }
-            if (r1) { part_val[(fn_ + 1u) * n_blocks + tg_y] = bv1; part_idx[(fn_ + 1u) * n_blocks + tg_y] = bi1; }
+            if (r0) { part_val[row0 * n_blocks + tg_y] = bv0; part_idx[row0 * n_blocks + tg_y] = bi0; }
+            if (r1) { part_val[row1 * n_blocks + tg_y] = bv1; part_idx[row1 * n_blocks + tg_y] = bi1; }
         }
     }
 }
@@ -2507,11 +2510,14 @@ kernel void q4_lm_head_logits(
     const uint qid = lane >> 2u;
     const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
     const uint fn_ = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
-    const bool r0 = fn_ < S;
-    const bool r1 = (fn_ + 1u) < S;
+    const uint m_base = tgid.x * 8u;
+    const uint row0 = m_base + fn_;
+    const uint row1 = row0 + 1u;
+    const bool r0 = row0 < S;
+    const bool r1 = row1 < S;
     const uint kx = (fm >> 1u) * 8u + (fm & 1u) * 4u;
-    const device bfloat* x0 = x + (size_t)min(fn_, S - 1u) * 2048u + kx;
-    const device bfloat* x1 = x + (size_t)min(fn_ + 1u, S - 1u) * 2048u + kx;
+    const device bfloat* x0 = x + (size_t)min(row0, S - 1u) * 2048u + kx;
+    const device bfloat* x1 = x + (size_t)min(row1, S - 1u) * 2048u + kx;
 
     // Zero-barrier, zero-TG-mem N-split lm_head (4 sg x 16 cols/sg = 64 cols/TG, 3880 TGs).
     // Matches q4_moe_down_sg8 layout (~99% DRAM BW) with half registers & zero barriers.
@@ -2557,11 +2563,11 @@ kernel void q4_lm_head_logits(
         { const float s = float(sc[r0_row * 32 + g]); const float b = float(bs[r0_row * 32 + g]); out0 += s * float2(acc0.thread_elements()[0], acc0.thread_elements()[1]) + (b - 128.0f * s) * xsum; }
         { const float s = float(sc[r1_row * 32 + g]); const float b = float(bs[r1_row * 32 + g]); out1 += s * float2(acc1.thread_elements()[0], acc1.thread_elements()[1]) + (b - 128.0f * s) * xsum; }
     }
-    if (r0) out_logits[(size_t)fn_ * (size_t)V + (size_t)r0_row] = bfloat(out0.x);
-    if (r1) out_logits[(size_t)(fn_ + 1u) * (size_t)V + (size_t)r0_row] = bfloat(out0.y);
+    if (r0) out_logits[(size_t)row0 * (size_t)V + (size_t)r0_row] = bfloat(out0.x);
+    if (r1) out_logits[(size_t)row1 * (size_t)V + (size_t)r0_row] = bfloat(out0.y);
     if (r0_row + 8 < (long)V) {
-        if (r0) out_logits[(size_t)fn_ * (size_t)V + (size_t)(r0_row + 8)] = bfloat(out1.x);
-        if (r1) out_logits[(size_t)(fn_ + 1u) * (size_t)V + (size_t)(r0_row + 8)] = bfloat(out1.y);
+        if (r0) out_logits[(size_t)row0 * (size_t)V + (size_t)(r0_row + 8)] = bfloat(out1.x);
+        if (r1) out_logits[(size_t)row1 * (size_t)V + (size_t)(r0_row + 8)] = bfloat(out1.y);
     }
 }
 

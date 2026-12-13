@@ -1665,8 +1665,8 @@ const Qwen4VTableAdapter = struct {
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
         const v: *qwen4.Qwen4VerifyOut = @ptrCast(@alignCast(handle));
-        if (v.used_native and v.ids.len <= 8 and self.df2_tree_len == v.ids.len) {
-            var out_ids: [8]i32 = undefined;
+        if (v.used_native and v.ids.len <= 16 and self.df2_tree_len == v.ids.len) {
+            var out_ids: [16]i32 = undefined;
             if (self.model.sampleNativeVerifyLmHead(
                 v.ids.len,
                 temperature,
@@ -1717,35 +1717,42 @@ const Qwen4VTableAdapter = struct {
             var observed_native = false;
             if (v.used_native and v.native_tap_ptr != null) {
                 if (self.df2_native) |eng| {
-                    if (accepted <= 8) {
-                        var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
-                        if (self.ensureDf2RingReady(&rings)) {
+                    var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
+                    if (self.ensureDf2RingReady(&rings)) {
+                        var ring = &self.df2_ctx.?;
+                        var off: usize = 0;
+                        var all_ok = true;
+                        while (off < accepted) {
+                            const step: usize = @min(accepted - off, 8);
                             var path_i32: [8]i32 = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
-                            for (accepted_path, 0..) |row, j| path_i32[j] = @intCast(row);
-                            var ring = &self.df2_ctx.?;
+                            for (0..step) |j| path_i32[j] = @intCast(accepted_path[off + j]);
                             const q4_write_start: i32 = @intCast(@mod(ring.fed, ring.ring_slots));
                             const rc = df2_nv.dflash2_native_observe_decode(
                                 eng,
                                 v.native_tap_ptr.?,
                                 @intCast(v.ids.len),
                                 &path_i32,
-                                @intCast(accepted),
+                                @intCast(step),
                                 ring.fed,
                                 q4_write_start,
                                 @intCast(ring.ring_slots),
                                 ring.capacity,
                                 &rings,
                             );
-                            if (rc == 0) {
-                                for (0..accepted) |j| {
-                                    const slot: usize = @intCast(@mod(ring.fed + @as(i64, @intCast(j)), ring.ring_slots));
-                                    ring.pos[slot] = ring.fed + @as(i64, @intCast(j));
-                                }
-                                ring.fed += @intCast(accepted);
-                                observed_native = true;
+                            if (rc != 0) {
+                                all_ok = false;
+                                break;
                             }
-                        } else |_| {}
-                    }
+                            for (0..step) |j| {
+                                const slot: usize = @intCast(@mod(ring.fed + @as(i64, @intCast(j)), ring.ring_slots));
+                                ring.pos[slot] = ring.fed + @as(i64, @intCast(j));
+                            }
+                            ring.fed += @intCast(step);
+                            off += step;
+                            if (off < accepted) df2_nv.dflash2_native_sync(eng);
+                        }
+                        if (all_ok) observed_native = true;
+                    } else |_| {}
                 }
             }
             if (!observed_native) {

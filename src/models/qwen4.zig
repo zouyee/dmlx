@@ -3196,7 +3196,7 @@ pub const Qwen4VerifyOut = struct {
     ids: []u32,
     allocator: std.mem.Allocator,
     used_native: bool = false,
-    native_argmax: [8]i32 = .{0} ** 8,
+    native_argmax: [16]i32 = .{0} ** 16,
     native_tap_ptr: ?*const anyopaque = null,
     native_final_normed_ptr: ?*const anyopaque = null,
     native_full_raw_k: [16]?*const anyopaque = .{null} ** 16,
@@ -3224,7 +3224,7 @@ pub const Qwen4PairVerifyOut = struct {
     ids_b: []u32,
     allocator: std.mem.Allocator,
     used_native: bool = false,
-    native_argmax: [8]i32 = .{0} ** 8,
+    native_argmax: [16]i32 = .{0} ** 16,
     native_tap_ptr: ?*const anyopaque = null,
     native_final_normed_ptr: ?*const anyopaque = null,
 
@@ -5783,7 +5783,7 @@ pub const Qwen4ServingModel = struct {
     ) !?Qwen4VerifyOut {
         const t_len = ids_copy.len;
         const t_i32: i32 = @intCast(t_len);
-        if (t_len < 2 or t_len > 8 or useQ8Kv() or self.layers.len != 40) return null;
+        if (t_len < 2 or t_len > 16 or useQ8Kv() or self.layers.len != 40) return null;
         if (std.c.getenv("DMLX_NO_QWEN4_NATIVE_VERIFY") != null) return null;
 
         var f_chk: usize = 0;
@@ -5809,7 +5809,7 @@ pub const Qwen4ServingModel = struct {
         const eng = self.ensureNativeVerify(tap_ids) orelse return null;
 
         // CPU-side embed gather (PLE gather runs overlapped with Layer 0 GPU via ple_prep_cb!)
-        var embed_bf16: [8 * 2048]u16 = undefined;
+        var embed_bf16: [16 * 2048]u16 = undefined;
         if (!self.dequantizeEmbedRows(ids_copy, &embed_bf16)) return null;
 
         const PlePrepCtx = struct {
@@ -5821,7 +5821,7 @@ pub const Qwen4ServingModel = struct {
                 const s = pctx.self;
                 const t_l = pctx.ids.len;
                 const ple1 = &s.layers[1].ple.?;
-                var ple_rows_buf: [8 * 16]i64 = undefined;
+                var ple_rows_buf: [16 * 16]i64 = undefined;
                 const nh = ple1.table_store.heads.len;
                 const ple_rows = if (t_l * nh <= ple_rows_buf.len) ple_rows_buf[0 .. t_l * nh] else (s.allocator.alloc(i64, t_l * nh) catch return -1);
                 defer if (t_l * nh > ple_rows_buf.len) s.allocator.free(ple_rows);
@@ -6140,7 +6140,7 @@ pub const Qwen4ServingModel = struct {
         out_tokens: []i32,
     ) bool {
         const nv = self.native_verify orelse return false;
-        if (L < 1 or L > 8 or top_k < 1 or top_k > 64 or positions.len != L or out_tokens.len < L) return false;
+        if (L < 1 or L > 16 or top_k < 1 or top_k > 64 or positions.len != L or out_tokens.len < L) return false;
         return qwen4_nv.qwen4_native_sample_lm_head(
             nv,
             @intCast(L),
