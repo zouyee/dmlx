@@ -1091,7 +1091,7 @@ static void encode_visit(
         };
         const bool use_split = (vs->cache_offset >= 3072 && eng->nh == eng->nkv * 3);
         if (use_split) {
-            const uint32_t n_splits = local ? 4u : 8u;
+            const uint32_t n_splits = 8u;
             uint32_t sprm[16];
             memcpy(sprm, prm, sizeof(prm));
             sprm[15] = n_splits;
