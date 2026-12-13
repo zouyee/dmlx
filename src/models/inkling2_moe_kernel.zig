@@ -799,12 +799,12 @@ const wide_up_source =
     \\  const uint tid = thread_position_in_threadgroup.x;
     \\  const uint sg = simdgroup_index_in_threadgroup;
     \\  const uint lane = thread_index_in_simdgroup;
-    \\  const int t = int(threadgroup_position_in_grid.y);
+    \\  const int t = int(threadgroup_position_in_grid.x);
     \\  const int expert = tile[t * 3];
     \\  if (expert < 0) return;
     \\  const int begin = tile[t * 3 + 1];
     \\  const int end = tile[t * 3 + 2];
-    \\  const int n0 = int(threadgroup_position_in_grid.x) * BN;
+    \\  const int n0 = int(threadgroup_position_in_grid.y) * BN;
     \\  threadgroup half As[BM * (BK + 8)];
     \\  threadgroup half Bs[BN * (BK + 8)];
     \\  threadgroup int arow[BM];
@@ -837,12 +837,12 @@ const wide_down_source =
     \\  const uint tid = thread_position_in_threadgroup.x;
     \\  const uint sg = simdgroup_index_in_threadgroup;
     \\  const uint lane = thread_index_in_simdgroup;
-    \\  const int t = int(threadgroup_position_in_grid.y);
+    \\  const int t = int(threadgroup_position_in_grid.x);
     \\  const int expert = tile[t * 3];
     \\  if (expert < 0) return;
     \\  const int begin = tile[t * 3 + 1];
     \\  const int end = tile[t * 3 + 2];
-    \\  const int n0 = int(threadgroup_position_in_grid.x) * BN;
+    \\  const int n0 = int(threadgroup_position_in_grid.y) * BN;
     \\  threadgroup half As[BM * (BK + 8)];
     \\  threadgroup half Bs[BN * (BK + 8)];
     \\  threadgroup int arow[BM];
@@ -910,7 +910,7 @@ pub fn wideExperts(ctx: EagerContext, x: Array, indices: Array, weights: Array, 
     defer plan[0].deinit();
     defer plan[1].deinit();
     var act: [1]Array = undefined;
-    try launchGroups(ctx, wide_up_kernel.?, &.{ x, gate_up.weight, gate_up.scales, gate_up.global_scale, plan[0], plan[1] }, .{ @divExact(N2, wide_cols) * wide_threads, max_tiles, 1 }, .{ wide_threads, 1, 1 }, &.{
+    try launchGroups(ctx, wide_up_kernel.?, &.{ x, gate_up.weight, gate_up.scales, gate_up.global_scale, plan[0], plan[1] }, .{ max_tiles * wide_threads, @divExact(N2, wide_cols), 1 }, .{ wide_threads, 1, 1 }, &.{
         .{ .int = .{ "BM", wide_rows } },
         .{ .int = .{ "BN", wide_cols } },
         .{ .int = .{ "SW", wide_sg_cols } },
@@ -926,7 +926,7 @@ pub fn wideExperts(ctx: EagerContext, x: Array, indices: Array, weights: Array, 
     }, &act);
     defer act[0].deinit();
     var out: [1]Array = undefined;
-    try launchGroups(ctx, wide_down_kernel.?, &.{ act[0], down.weight, down.scales, down.global_scale, plan[0], plan[1], weights }, .{ @divExact(N, wide_cols) * wide_threads, max_tiles, 1 }, .{ wide_threads, 1, 1 }, &.{
+    try launchGroups(ctx, wide_down_kernel.?, &.{ act[0], down.weight, down.scales, down.global_scale, plan[0], plan[1], weights }, .{ max_tiles * wide_threads, @divExact(N, wide_cols), 1 }, .{ wide_threads, 1, 1 }, &.{
         .{ .int = .{ "BM", wide_rows } },
         .{ .int = .{ "BN", wide_cols } },
         .{ .int = .{ "SW", wide_sg_cols } },
@@ -1016,12 +1016,12 @@ const wide_mx_up_source =
     \\  const uint tid = thread_position_in_threadgroup.x;
     \\  const uint sg = simdgroup_index_in_threadgroup;
     \\  const uint lane = thread_index_in_simdgroup;
-    \\  const int t = int(threadgroup_position_in_grid.y);
+    \\  const int t = int(threadgroup_position_in_grid.x);
     \\  const int expert = tile[t * 3];
     \\  if (expert < 0) return;
     \\  const int begin = tile[t * 3 + 1];
     \\  const int end = tile[t * 3 + 2];
-    \\  const int n0 = int(threadgroup_position_in_grid.x) * BN;
+    \\  const int n0 = int(threadgroup_position_in_grid.y) * BN;
     \\  threadgroup bfloat As[BM * (BK + 8)];
     \\  threadgroup bfloat Bs[BN * (BK + 8)];
     \\  threadgroup int arow[BM];
@@ -1052,12 +1052,12 @@ const wide_mx_down_source =
     \\  const uint tid = thread_position_in_threadgroup.x;
     \\  const uint sg = simdgroup_index_in_threadgroup;
     \\  const uint lane = thread_index_in_simdgroup;
-    \\  const int t = int(threadgroup_position_in_grid.y);
+    \\  const int t = int(threadgroup_position_in_grid.x);
     \\  const int expert = tile[t * 3];
     \\  if (expert < 0) return;
     \\  const int begin = tile[t * 3 + 1];
     \\  const int end = tile[t * 3 + 2];
-    \\  const int n0 = int(threadgroup_position_in_grid.x) * BN;
+    \\  const int n0 = int(threadgroup_position_in_grid.y) * BN;
     \\  threadgroup bfloat As[BM * (BK + 8)];
     \\  threadgroup bfloat Bs[BN * (BK + 8)];
     \\  threadgroup int arow[BM];
@@ -1115,7 +1115,7 @@ pub fn wideMxExperts(ctx: EagerContext, x: Array, indices: Array, weights: Array
     defer plan[0].deinit();
     defer plan[1].deinit();
     var act: [1]Array = undefined;
-    try launchGroups(ctx, wide_mx_up_kernel.?, &.{ x, gate_up.weight, gate_up.scales, plan[0], plan[1] }, .{ @divExact(N2, wide_cols) * wide_threads, max_tiles, 1 }, .{ wide_threads, 1, 1 }, &.{
+    try launchGroups(ctx, wide_mx_up_kernel.?, &.{ x, gate_up.weight, gate_up.scales, plan[0], plan[1] }, .{ max_tiles * wide_threads, @divExact(N2, wide_cols), 1 }, .{ wide_threads, 1, 1 }, &.{
         .{ .int = .{ "BM", wide_rows } },
         .{ .int = .{ "BN", wide_cols } },
         .{ .int = .{ "SW", wide_sg_cols } },
@@ -1130,7 +1130,7 @@ pub fn wideMxExperts(ctx: EagerContext, x: Array, indices: Array, weights: Array
     }, &act);
     defer act[0].deinit();
     var out: [1]Array = undefined;
-    try launchGroups(ctx, wide_mx_down_kernel.?, &.{ act[0], down.weight, down.scales, plan[0], plan[1], weights }, .{ @divExact(N, wide_cols) * wide_threads, max_tiles, 1 }, .{ wide_threads, 1, 1 }, &.{
+    try launchGroups(ctx, wide_mx_down_kernel.?, &.{ act[0], down.weight, down.scales, plan[0], plan[1], weights }, .{ max_tiles * wide_threads, @divExact(N, wide_cols), 1 }, .{ wide_threads, 1, 1 }, &.{
         .{ .int = .{ "BM", wide_rows } },
         .{ .int = .{ "BN", wide_cols } },
         .{ .int = .{ "SW", wide_sg_cols } },
