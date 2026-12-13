@@ -2230,7 +2230,7 @@ static void encode_ane_mixer_half(
         [enc setBytes:qr_params length:sizeof(qr_params) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(24, (NSUInteger)rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        uint32_t kv_params[4] = { rows, kv_len, kv_cap, eps_bits };
+        uint32_t kv_params[3] = { kv_len, kv_cap, eps_bits };
         [enc setComputePipelineState:eng->p_attn_kv_rope_write];
         [enc setBuffer:eng->ane_attn_k_lin offset:0 atIndex:0];
         [enc setBuffer:eng->ane_attn_v_lin offset:0 atIndex:1];

@@ -4090,7 +4090,7 @@ pub const Qwen38VTableAdapter = struct {
                 defer rows.deinit();
                 try self.dspine_ctx.?.observe(rows);
                 const n_rows: usize = @intCast(rows.shape()[1]);
-                if (n_rows == ids.len and ids.len <= @min(max_win, @as(usize, 4096))) {
+                if (n_rows == ids.len and ids.len <= @min(max_win, @as(usize, 16384))) {
                     const kv_cache_len: usize = blk_kvlen: {
                         if (ids.len >= 128) {
                             if (std.mem.indexOfScalarPos(u32, ids, 128, 248046)) |sys_idx| {
@@ -4156,7 +4156,7 @@ pub const Qwen38VTableAdapter = struct {
                     const copy = try ops.copy(ctx, rows);
                     copy.eval() catch {};
                     self.df2_cache_rows = copy;
-                    if (ids.len >= 512) {
+                    if (ids.len >= 512 and ids.len <= 4096) {
                         if (self.model.snapshotDir()) |dir| {
                             if (!dspineCacheFileExists(dir, ids)) {
                                 self.persistDspineCache(dir, ids, copy) catch |err| {

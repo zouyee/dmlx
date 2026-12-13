@@ -4357,6 +4357,7 @@ pub const Qwen38ServingModel = struct {
         defer self.in_chunked_prefill = prev_in_chunked;
         const start_pos = pos;
         const short_warm_suffix = restored and (ids.len - start_pos) < 256;
+        var sys_snapped = restored;
         while (pos < ids.len) {
             var end = @min(pos + chunk, ids.len);
             // Align chunk ends to the last <|im_end|> within the trailing
@@ -4373,15 +4374,20 @@ pub const Qwen38ServingModel = struct {
             if (!short_warm_suffix) {
                 var b = end;
                 const lo = if (end > 512) end - 512 else pos + 1;
-                // On the first chunk of a prompt with a substantial system message
-                // (>=128 tokens before its <|im_end|>), also snapshot the system-prompt
-                // boundary so different user turns sharing the same system prompt hit!
-                if (pos == 0) {
-                    if (std.mem.indexOfScalarPos(u32, ids[0..end], 128, 248046)) |sys_idx| {
-                        const sys_end = sys_idx + 1;
-                        if (sys_end < end) {
-                            end = sys_end;
-                            aligned = true;
+                // On the chunk containing the system message's <|im_end|>
+                // (>=128 tokens from prompt start, including long >4K system prompts),
+                // snapshot the system-prompt boundary so different user turns sharing
+                // the same system prompt hit!
+                if (!sys_snapped and end > 128) {
+                    const search_from = @max(pos, @as(usize, 128));
+                    if (search_from < end) {
+                        if (std.mem.indexOfScalarPos(u32, ids[0..end], search_from, 248046)) |sys_idx| {
+                            const sys_end = sys_idx + 1;
+                            sys_snapped = true;
+                            if (sys_end < end) {
+                                end = sys_end;
+                                aligned = true;
+                            }
                         }
                     }
                 }

@@ -5248,6 +5248,7 @@ pub const Qwen4ServingModel = struct {
         tap_ids: []const usize,
     ) !?struct { logits: Array, tap_hidden: Array } {
         if (ids.len == 0) return null;
+        if (self.ane != null and ids.len > 768) return null;
         if (std.c.getenv("DMLX_NO_QWEN4_NATIVE_PREFILL") != null) return null;
         if (std.c.getenv("DMLX_NO_QWEN4_NATIVE_VERIFY") != null) return null;
         if (pagedKvConfig() != null) return null;
@@ -5259,7 +5260,7 @@ pub const Qwen4ServingModel = struct {
             if (layer.mixer == .full) {
                 const fa = &layer.mixer.full;
                 cur_offset = self.states[li].full.offset;
-                if (cur_offset + @as(i32, @intCast(ids.len)) > fa.idx_budget) return null;
+                if (cur_offset + @as(i32, @intCast(ids.len)) > fa.idx_budget and ids.len > 128) return null;
             }
         }
 
@@ -5334,6 +5335,24 @@ pub const Qwen4ServingModel = struct {
                 eval_count += 1;
             }
         }
+        const was_evaled = self.native_states_evaled;
+        if (!was_evaled) {
+            for (self.layers, 0..) |*layer, li| {
+                if (layer.mixer == .full) {
+                    const fa = &layer.mixer.full;
+                    const st = &self.states[li];
+                    if (st.full.offset > 0 and st.full.offset + s_i32 > fa.idx_budget) {
+                        if (st.full.qsa.block_k) |*bk| {
+                            const c_bk = try shape_mod.contiguous(self.ctx, bk.*);
+                            bk.deinit();
+                            bk.* = c_bk;
+                            try c.check(c.c.mlx_vector_array_append_value(eval_vec, bk.inner));
+                            eval_count += 1;
+                        }
+                    }
+                }
+            }
+        }
         if (eval_count > 0) {
             try c.check(c.c.mlx_eval(eval_vec));
         }
@@ -5355,10 +5374,43 @@ pub const Qwen4ServingModel = struct {
                     };
                     gi += 1;
                 },
-                .full => {
+                .full => |*fa| {
                     if (st.full.offset == 0) {
                         self.native_qsa_n_blocks[fi] = 0;
                         self.native_qsa_pending_len[fi] = 0;
+                    } else if (!was_evaled and st.full.offset + s_i32 > fa.idx_budget) {
+                        if (st.full.qsa.block_k) |*bk| {
+                            const nb = bk.shape()[1];
+                            const dst_raw = qwen4_nv.qwen4_native_qsa_block_k_ptr(eng, @intCast(fi)) orelse return null;
+                            const src_raw = c.c.mlx_array_data_uint8(bk.inner) orelse return null;
+                            const copy_bytes: usize = @intCast(@as(usize, @intCast(@min(nb, 16384))) * 128 * 2);
+                            @memcpy(@as([*]u8, @ptrCast(dst_raw))[0..copy_bytes], src_raw[0..copy_bytes]);
+                            self.native_qsa_n_blocks[fi] = @min(nb, 16384);
+                        } else {
+                            self.native_qsa_n_blocks[fi] = 0;
+                        }
+                        self.native_qsa_pending_len[fi] = 0;
+                        if (st.full.qsa.raw_k) |*rk| {
+                            const total_rk = st.full.qsa.totalTokens();
+                            const rem = total_rk - self.native_qsa_n_blocks[fi] * 4;
+                            if (rem > 0 and rem < 4) {
+                                const rel_start = self.native_qsa_n_blocks[fi] * 4 - st.full.qsa.raw_k_base;
+                                const rel_end = total_rk - st.full.qsa.raw_k_base;
+                                var tail = try ops.slice(self.ctx, rk.*, &[_]i32{ 0, rel_start, 0 }, &[_]i32{ 1, rel_end, 128 }, &[_]i32{ 1, 1, 1 });
+                                defer tail.deinit();
+                                const c_tail = try shape_mod.contiguous(self.ctx, tail);
+                                defer c_tail.deinit();
+                                try c_tail.eval();
+                                if (c.c.mlx_array_data_uint8(c_tail.inner)) |tp| {
+                                    const rem_u: usize = @intCast(rem);
+                                    const src_u16: [*]const u16 = @ptrCast(@alignCast(tp));
+                                    for (0..rem_u) |r_i| {
+                                        @memcpy(&self.native_qsa_pending[fi][r_i], src_u16[r_i * 128 .. (r_i + 1) * 128]);
+                                    }
+                                    self.native_qsa_pending_len[fi] = @intCast(rem_u);
+                                }
+                            }
+                        }
                     }
                     full_views[fi] = st.full.toNativeView(0, 0) orelse return null;
                     fi += 1;

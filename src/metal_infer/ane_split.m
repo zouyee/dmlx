@@ -753,8 +753,9 @@ int ane_split_queue(AneSplit *s, int half, int set, int rows) {
             (void)error;
             finish(success);
         }];
-        // Stay below the GPU timeout if the ANE never reports.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2ull * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        // Stay below the GPU timeout if the ANE never reports, while allowing
+        // a full 64-layer long-context chunk (~2560 tokens, ~8-10s) to drain.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20ull * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
             if (event.signaledValue < base + 2) finish(NO);
         });
         NSError *err = nil;

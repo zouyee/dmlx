@@ -742,7 +742,8 @@ pub const Inkling2VTableAdapter = struct {
         const n_rows: usize = @min(end_row, @as(usize, @intCast(rows.shape()[1])));
         const width: usize = @intCast(rows.shape()[2]);
         if (n_rows == 0 or width == 0) return;
-        const keep_rows: usize = @min(n_rows, 64);
+        const ring_cap: usize = if (self.req.df2_ctx) |r| @intCast(r.ring_slots) else 256;
+        const keep_rows: usize = @min(n_rows, ring_cap);
         const start_row: usize = n_rows - keep_rows;
         const src_u16: [*]const u16 = @ptrCast(@alignCast(raw_ptr));
         const tap_copy = self.allocator.alloc(u16, keep_rows * width) catch return;

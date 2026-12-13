@@ -731,10 +731,10 @@ pub const EngineLoop = struct {
         return !mtp_ops.greedy_only or req.temperature == 0;
     }
 
-    /// Longest prompt served by serial MTP. MTP prefill runs in one piece, so
-    /// a longer prompt (~12 s at 4K tokens) prefills in chunks on the batched
-    /// path instead and lets later arrivals in.
-    const mtp_serial_max_prompt: usize = 4096;
+    /// Longest prompt served by serial MTP when no other requests are active/queued.
+    /// Raising from 4096 to 32768 keeps DFlash2 + system-prompt prefix caching active
+    /// on long-context single-user prompts (8K–32K) instead of falling back to plain decode.
+    const mtp_serial_max_prompt: usize = 32768;
 
     /// Serial MTP only for a lone request with no batched work active or
     /// queued; with any other work, MTP requests batch.
@@ -3202,6 +3202,7 @@ pub const EngineLoop = struct {
         var tree_nodes: usize = 0;
         var tree_path_tokens: usize = 0;
         var tree_copy_cooldown: usize = 0;
+        var tree_copy_streak: usize = 0;
 
         // Copy-chain rounds (DMLX_MTP_COPIES=1): an n-gram suffix match over
         // the context proposes a continuation that is verified directly as
@@ -3385,7 +3386,14 @@ pub const EngineLoop = struct {
                             if (std.mem.eql(u32, context.items[start_i .. end_i + 1], suffix)) {
                                 const avail = clen - (end_i + 1);
                                 if (avail >= 3) {
-                                    const copy_max: usize = @max(df2_tree_max_nodes, mtp.max_copy_nodes);
+                                    const max_cap: usize = @max(df2_tree_max_nodes, mtp.max_copy_nodes);
+                                    const ramp_cap: usize = switch (tree_copy_streak) {
+                                        0 => df2_tree_max_nodes,
+                                        1 => 15,
+                                        2 => 31,
+                                        else => max_cap,
+                                    };
+                                    const copy_max: usize = @min(max_cap, ramp_cap);
                                     const take = @min(avail, copy_max);
                                     const anchor_pos_i64: i64 = @intCast(clen - 1);
                                     for (0..take) |j| {
@@ -3533,7 +3541,18 @@ pub const EngineLoop = struct {
                     std.debug.print("],\"draft_ms\":{d:.6},\"verify_ms\":{d:.6}}}\n", .{ trace_draft_ms, trace_verify_ms });
                 }
 
-                if (used_copy_index and path.items.len <= 1) tree_copy_cooldown = 2;
+                if (used_copy_index) {
+                    if (path.items.len <= 1) {
+                        tree_copy_cooldown = 2;
+                        tree_copy_streak = 0;
+                    } else if (path.items.len - 1 >= ttoks.items.len) {
+                        tree_copy_streak += 1;
+                    } else {
+                        tree_copy_streak = 0;
+                    }
+                } else {
+                    tree_copy_streak = 0;
+                }
 
                 // Emit accepted path tokens (capped at max_tokens), then the
                 // bonus token — same order and caps as the chain path.
