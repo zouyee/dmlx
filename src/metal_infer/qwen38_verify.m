@@ -2209,7 +2209,7 @@ static void encode_ane_mixer_half(
         [enc setBuffer:lb->gdn_norm_w.buf offset:lb->gdn_norm_w.offset atIndex:2];
         [enc setBuffer:eng->ane_gdn_gated offset:0 atIndex:3];
         [enc setBytes:&eng->rms_norm_eps length:sizeof(float) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(48, (NSUInteger)rows, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)((rows * 48u + 3u) / 4u), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         encode_qmm_mpp(enc, eng, eng->ane_gdn_gated, &lb->gdn_out, eng->ane_branch, rows);
