@@ -2302,7 +2302,7 @@ pub fn relativeBlockAttention(ctx: EagerContext, q: Array, keys: Array, values: 
     const prm_data = [3]i32{ query_start, key_start, @intCast(window) };
     const prm = try Array.fromData(ctx.allocator, i32, &prm_data, &.{3});
     defer prm.deinit();
-    const rb: i32 = if (L <= 64) 1 else block_attention_row_groups;
+    const rb: i32 = if (L <= 64 and ks[2] <= 4096) 1 else block_attention_row_groups;
     const rows = rb * 8;
     const threads = @divExact(heads, ks[1]) * rb * 32;
     const blocks = @divFloor(L + rows - 1, rows);

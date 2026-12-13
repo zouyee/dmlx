@@ -3611,7 +3611,7 @@ pub const Qwen38ServingModel = struct {
         for (snap.caches, 0..) |*lc, i| {
             fresh[i] = switch (lc.*) {
                 .gdn => |*gc| .{ .gdn = try gc.deepCloneLazy(self.ctx) },
-                .attn => |*ac| .{ .attn = try ac.deepCloneLazy(self.ctx) },
+                .attn => |*ac| .{ .attn = try ac.deepCloneLazyWithHeadroom(self.ctx, 256) },
             };
             made += 1;
         }
@@ -3620,7 +3620,8 @@ pub const Qwen38ServingModel = struct {
         self.allocator.free(self.caches);
         self.caches = fresh;
         try self.attachPagedCachesFor(self.caches);
-        self.native_caches_synced = false;
+        // `evalCacheSlice(fresh)` just materialized every fresh slab contiguously.
+        self.native_caches_synced = true;
         self.setRopeDelta(snap.rope_delta);
     }
 

@@ -1340,7 +1340,7 @@ pub const FullAttnState = struct {
         const tail_off = self.offset - self.prefix_len;
         const tail_need = tail_off + extra_tokens;
         if (self.k_cache != null and tail_need <= self.kv_cap) return false;
-        var new_cap: i32 = if (self.kv_cap == 0) 1024 else self.kv_cap * 2;
+        var new_cap: i32 = if (self.kv_cap == 0) (if (self.prefix_len > 0) @as(i32, 256) else @as(i32, 1024)) else self.kv_cap * 2;
         while (new_cap < tail_need) new_cap *= 2;
         var nk = try Array.zeros(allocator, &[_]i32{ 1, n_kv_heads, new_cap, head_dim }, dt);
         errdefer nk.deinit();
@@ -3409,6 +3409,7 @@ pub const Qwen4ServingModel = struct {
     native_shared_queue: ?*anyopaque = null,
     native_states_evaled: bool = false,
     native_states_evaled_b: bool = false,
+    states_from_snapshot: bool = false,
     native_qsa_n_blocks: [16]i32 = .{0} ** 16,
     native_qsa_pending: [16][4][128]u16 = undefined,
     native_qsa_pending_len: [16]u8 = .{0} ** 16,
@@ -3677,6 +3678,7 @@ pub const Qwen4ServingModel = struct {
         for (self.states) |*st| st.reset();
         self.rope_delta = 0;
         self.native_states_evaled = false;
+        self.states_from_snapshot = false;
     }
 
     /// Flushes all paged FullAttn layers in `states` to cold SSD, releasing 100%
@@ -4796,6 +4798,9 @@ pub const Qwen4ServingModel = struct {
             try self.deepCopyPhysicalStates(states, true);
         }
         self.native_states_evaled = false;
+        if (states.ptr == self.states.ptr) {
+            self.states_from_snapshot = restored_full_snap;
+        }
     }
 
     pub const DiskDf2Ring = struct {
@@ -5267,6 +5272,9 @@ pub const Qwen4ServingModel = struct {
         const eng = self.ensureNativeVerify(tap_ids) orelse return null;
         self.syncNativeVerify();
 
+        const from_snap = self.states_from_snapshot;
+        self.states_from_snapshot = false;
+
         const ple_st = &self.states[1].ple.?;
         const eval_vec = c.c.mlx_vector_array_new();
         defer _ = c.c.mlx_vector_array_free(eval_vec);
@@ -5291,36 +5299,44 @@ pub const Qwen4ServingModel = struct {
                     }
                     if (!self.native_states_evaled) {
                         if (st.gdn.conv_state) |*gcs| {
-                            const cp = try shape_mod.contiguous(self.ctx, gcs.*);
-                            gcs.deinit();
-                            gcs.* = cp;
-                            try c.check(c.c.mlx_vector_array_append_value(eval_vec, gcs.inner));
-                            eval_count += 1;
+                            if (!from_snap or c.c.mlx_array_data_uint8(gcs.inner) == null) {
+                                const cp = try shape_mod.contiguous(self.ctx, gcs.*);
+                                gcs.deinit();
+                                gcs.* = cp;
+                                try c.check(c.c.mlx_vector_array_append_value(eval_vec, gcs.inner));
+                                eval_count += 1;
+                            }
                         }
                         if (st.gdn.ssm_state) |*gss| {
-                            const cp = try shape_mod.contiguous(self.ctx, gss.*);
-                            gss.deinit();
-                            gss.* = cp;
-                            try c.check(c.c.mlx_vector_array_append_value(eval_vec, gss.inner));
-                            eval_count += 1;
+                            if (!from_snap or c.c.mlx_array_data_uint8(gss.inner) == null) {
+                                const cp = try shape_mod.contiguous(self.ctx, gss.*);
+                                gss.deinit();
+                                gss.* = cp;
+                                try c.check(c.c.mlx_vector_array_append_value(eval_vec, gss.inner));
+                                eval_count += 1;
+                            }
                         }
                     }
                 },
                 .full => |*fa| {
                     const grew = try st.full.ensureTailCap(self.allocator, self.ctx, fa.n_kv_heads, fa.head_dim, s_i32, .bfloat16);
-                    if (grew or !self.native_states_evaled) {
+                    if (grew or (!self.native_states_evaled and (!from_snap or c.c.mlx_array_data_uint8(st.full.k_cache.?.inner) == null))) {
                         try c.check(c.c.mlx_vector_array_append_value(eval_vec, st.full.k_cache.?.inner));
                         try c.check(c.c.mlx_vector_array_append_value(eval_vec, st.full.v_cache.?.inner));
                         eval_count += 2;
                     }
                     if (!self.native_states_evaled) {
                         if (st.full.prefix_k) |pk| {
-                            try c.check(c.c.mlx_vector_array_append_value(eval_vec, pk.inner));
-                            eval_count += 1;
+                            if (!from_snap or c.c.mlx_array_data_uint8(pk.inner) == null) {
+                                try c.check(c.c.mlx_vector_array_append_value(eval_vec, pk.inner));
+                                eval_count += 1;
+                            }
                         }
                         if (st.full.prefix_v) |pv| {
-                            try c.check(c.c.mlx_vector_array_append_value(eval_vec, pv.inner));
-                            eval_count += 1;
+                            if (!from_snap or c.c.mlx_array_data_uint8(pv.inner) == null) {
+                                try c.check(c.c.mlx_vector_array_append_value(eval_vec, pv.inner));
+                                eval_count += 1;
+                            }
                         }
                     }
                 },
@@ -5328,11 +5344,13 @@ pub const Qwen4ServingModel = struct {
         }
         if (!self.native_states_evaled) {
             if (ple_st.conv_state) |*pcs| {
-                const cp = try shape_mod.contiguous(self.ctx, pcs.*);
-                pcs.deinit();
-                pcs.* = cp;
-                try c.check(c.c.mlx_vector_array_append_value(eval_vec, pcs.inner));
-                eval_count += 1;
+                if (!from_snap or c.c.mlx_array_data_uint8(pcs.inner) == null) {
+                    const cp = try shape_mod.contiguous(self.ctx, pcs.*);
+                    pcs.deinit();
+                    pcs.* = cp;
+                    try c.check(c.c.mlx_vector_array_append_value(eval_vec, pcs.inner));
+                    eval_count += 1;
+                }
             }
         }
         const was_evaled = self.native_states_evaled;
@@ -5343,11 +5361,13 @@ pub const Qwen4ServingModel = struct {
                     const st = &self.states[li];
                     if (st.full.offset > 0 and st.full.offset + s_i32 > fa.idx_budget) {
                         if (st.full.qsa.block_k) |*bk| {
-                            const c_bk = try shape_mod.contiguous(self.ctx, bk.*);
-                            bk.deinit();
-                            bk.* = c_bk;
-                            try c.check(c.c.mlx_vector_array_append_value(eval_vec, bk.inner));
-                            eval_count += 1;
+                            if (!from_snap or c.c.mlx_array_data_uint8(bk.inner) == null) {
+                                const c_bk = try shape_mod.contiguous(self.ctx, bk.*);
+                                bk.deinit();
+                                bk.* = c_bk;
+                                try c.check(c.c.mlx_vector_array_append_value(eval_vec, bk.inner));
+                                eval_count += 1;
+                            }
                         }
                     }
                 }
@@ -7933,6 +7953,7 @@ pub const Qwen4ServingModel = struct {
         tree: ?*const TreeVerifySpec,
     ) !Array {
         self.native_states_evaled = false;
+        self.states_from_snapshot = false;
         const s: i32 = @intCast(ids.len);
         if (hook) |hk| try hk.onTensor(hk.ctx_ptr, "embed", h0);
 
@@ -8231,6 +8252,7 @@ pub const Qwen4ServingModel = struct {
         tree_b: *const TreeVerifySpec,
     ) !Array {
         self.native_states_evaled = false;
+        self.states_from_snapshot = false;
         const s_a: i32 = @intCast(ids_a.len);
         const s_b: i32 = @intCast(ids_b.len);
         const s_tot: i32 = s_a + s_b;

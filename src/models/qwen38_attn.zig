@@ -244,6 +244,12 @@ pub const Qwen38AttnCache = struct {
     /// growth path already handles.
     /// Lazy deep-copy without per-layer GPU sync; caller batches `mlx_eval`.
     pub fn deepCloneLazy(self: *const Qwen38AttnCache, ctx: EagerContext) !Qwen38AttnCache {
+        return self.deepCloneLazyWithHeadroom(ctx, 0);
+    }
+
+    /// Lazy deep-copy with optional extra zero-padded row headroom along axis 2 so
+    /// subsequent warm-prefix suffix prefill appends in-place without reallocating.
+    pub fn deepCloneLazyWithHeadroom(self: *const Qwen38AttnCache, ctx: EagerContext, extra_rows: i32) !Qwen38AttnCache {
         var out = Qwen38AttnCache{ .len_ = self.len_ };
         errdefer out.deinit();
         if (self.paged) |p| {
@@ -255,8 +261,8 @@ pub const Qwen38AttnCache = struct {
                 return out;
             }
         }
-        if (self.keys) |k| out.keys = try cloneValidRows(ctx, k, self.len_);
-        if (self.values) |v| out.values = try cloneValidRows(ctx, v, self.len_);
+        if (self.keys) |k| out.keys = try cloneValidRowsWithHeadroom(ctx, k, self.len_, extra_rows);
+        if (self.values) |v| out.values = try cloneValidRowsWithHeadroom(ctx, v, self.len_, extra_rows);
         return out;
     }
 
@@ -279,12 +285,28 @@ pub const Qwen38AttnCache = struct {
     /// Contiguous copy of a [1, HKV, cap, D] slab trimmed to the first
     /// `len` rows along axis 2 (whole copy when len >= cap).
     fn cloneValidRows(ctx: EagerContext, a: Array, valid: i32) !Array {
+        return cloneValidRowsWithHeadroom(ctx, a, valid, 0);
+    }
+
+    fn cloneValidRowsWithHeadroom(ctx: EagerContext, a: Array, valid: i32, extra_rows: i32) !Array {
         const cap: i32 = @intCast(a.shape()[2]);
-        if (valid <= 0 or valid >= cap) return qwen38_gdn.ownedCopy(ctx, a);
+        if (extra_rows <= 0) {
+            if (valid <= 0 or valid >= cap) return qwen38_gdn.ownedCopy(ctx, a);
+            const shape = a.shape();
+            const trimmed = try ops.slice(ctx, a, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ shape[0], shape[1], valid, shape[3] }, &[_]i32{ 1, 1, 1, 1 });
+            defer trimmed.deinit();
+            return qwen38_gdn.ownedCopy(ctx, trimmed);
+        }
         const shape = a.shape();
-        const trimmed = try ops.slice(ctx, a, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ shape[0], shape[1], valid, shape[3] }, &[_]i32{ 1, 1, 1, 1 });
-        defer trimmed.deinit();
-        return qwen38_gdn.ownedCopy(ctx, trimmed);
+        const used: i32 = if (valid > 0 and valid < cap) valid else cap;
+        const pad = try Array.zeros(ctx.allocator, &[_]i32{ shape[0], shape[1], extra_rows, shape[3] }, a.dtype());
+        defer pad.deinit();
+        if (used < cap) {
+            const trimmed = try ops.slice(ctx, a, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ shape[0], shape[1], used, shape[3] }, &[_]i32{ 1, 1, 1, 1 });
+            defer trimmed.deinit();
+            return shape_mod.concatenateAxis(ctx, &[_]Array{ trimmed, pad }, 2);
+        }
+        return shape_mod.concatenateAxis(ctx, &[_]Array{ a, pad }, 2);
     }
 
     fn capacity(self: *const Qwen38AttnCache) i32 {
