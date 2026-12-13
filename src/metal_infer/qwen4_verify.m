@@ -200,6 +200,7 @@ static int wrap_ple(id<MTLDevice> dev, const Qwen4PleDesc *v, Q4PleBuf *out, NSM
 
     id<MTLComputePipelineState> p_qmm_tile16;
     id<MTLComputePipelineState> p_qmm_tile32;
+    id<MTLComputePipelineState> p_qmm_tile40;
     id<MTLComputePipelineState> p_gdn_wide_chain_inplace;
     id<MTLComputePipelineState> p_gdn_commit_conv_chain;
     id<MTLComputePipelineState> p_full_prefill_sdpa_gate;
@@ -374,6 +375,20 @@ static void enc_qmm_prefill(
     }
     uint32_t K = (uint32_t)q4->k;
     uint32_t N = (uint32_t)q4->n;
+    if (M > 32u && M <= 40u && e->p_qmm_tile40) {
+        [enc setComputePipelineState:e->p_qmm_tile40];
+        [enc setBuffer:x_buf offset:x_off atIndex:0];
+        [enc setBuffer:q4->w.buf offset:q4->w.offset atIndex:1];
+        [enc setBuffer:q4->scales.buf offset:q4->scales.offset atIndex:2];
+        [enc setBuffer:q4->biases.buf offset:q4->biases.offset atIndex:3];
+        [enc setBuffer:out_buf offset:0 atIndex:4];
+        [enc setBytes:&M length:sizeof(uint32_t) atIndex:5];
+        [enc setBytes:&K length:sizeof(uint32_t) atIndex:6];
+        [enc setBytes:&N length:sizeof(uint32_t) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(1, N / 8u, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
     if (M > 16u) {
         [enc setComputePipelineState:e->p_qmm_tile32];
         [enc setBuffer:x_buf offset:x_off atIndex:0];
@@ -521,6 +536,7 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
         e->p_sample_topk_s2 = make_pso(dev, lib, @"q4_sample_topk_s2_keyed");
         e->p_qmm_tile16 = make_pso(dev, lib, @"q4_qmm_tile16");
         e->p_qmm_tile32 = make_pso(dev, lib, @"q4_qmm_tile32");
+        e->p_qmm_tile40 = make_pso(dev, lib, @"q4_qmm_tile40");
         e->p_gdn_wide_chain_inplace = make_pso(dev, lib, @"q4_gdn_wide_chain_inplace");
         e->p_gdn_commit_conv_chain = make_pso(dev, lib, @"q4_gdn_commit_conv_chain");
         e->p_full_prefill_sdpa_gate = make_pso(dev, lib, @"q4_full_prefill_sdpa_gate");

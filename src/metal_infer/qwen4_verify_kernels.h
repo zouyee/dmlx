@@ -4246,6 +4246,105 @@ kernel void q4_qmm_tile32(
     }
 }
 
+// Single-pass Q4 QMM for M in [33..40]: BN=8, BM=40 (5 M-strips), 4 SGs (128 threads),
+// only 5 accs & 5KB TG mem (37.5% less register pressure than tile32), halving weight reads.
+kernel void q4_qmm_tile40(
+    const device bfloat* x [[buffer(0)]],
+    const device uchar* w [[buffer(1)]],
+    const device bfloat* sc [[buffer(2)]],
+    const device bfloat* bs [[buffer(3)]],
+    device bfloat* out [[buffer(4)]],
+    constant uint& M [[buffer(5)]],
+    constant uint& K [[buffer(6)]],
+    constant uint& N [[buffer(7)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x;
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint qid = lane >> 2u;
+    const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
+    const uint fn_ = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
+    const uint kx = (fm >> 1u) * 8u + (fm & 1u) * 4u;
+    const device bfloat* x_base = x + kx;
+
+    const int groups = int(K >> 6u);
+    const int per = groups >> 2;
+    const long row_bytes = (long)(K >> 1u);
+    const int g_begin = int(sg) * per;
+    const long nbase = (long)tgid.y * 8;
+    const long r0_row = nbase + (long)fm;
+
+    float2 out_m[5];
+    #pragma unroll
+    for (uint m = 0u; m < 5u; ++m) out_m[m] = float2(0.0f);
+
+    for (int g = g_begin; g < g_begin + per; ++g) {
+        simdgroup_matrix<float, 8, 8> acc[5];
+        float2 xsum[5];
+        #pragma unroll
+        for (uint m = 0u; m < 5u; ++m) {
+            acc[m] = simdgroup_matrix<float, 8, 8>(0.0f);
+            xsum[m] = float2(0.0f);
+        }
+        const device uchar* w0 = w + r0_row * row_bytes + (long)g * 32;
+        for (int qd = 0; qd < 2; ++qd) {
+            const int kq = g * 64 + qd * 32;
+            const uint wd0 = ((const device uint*)(w0 + qd * 16))[fn_ >> 1u];
+            simdgroup_matrix<bfloat, 8, 8> ma[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint pr0 = ((wd0 >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
+                ma[j].thread_elements()[0] = as_type<bfloat>(ushort(pr0));
+                ma[j].thread_elements()[1] = as_type<bfloat>(ushort(pr0 >> 16));
+            }
+            #pragma unroll
+            for (uint m = 0u; m < 5u; ++m) {
+                const uint r0 = min(m * 8u + fn_, M - 1u);
+                const uint r1 = min(m * 8u + fn_ + 1u, M - 1u);
+                const bfloat4 va = *((const device bfloat4*)(x_base + (size_t)r0 * K + kq));
+                const bfloat4 vb = *((const device bfloat4*)(x_base + (size_t)r1 * K + kq));
+                xsum[m] += float2(float(va[0]) + float(va[1]) + float(va[2]) + float(va[3]),
+                                  float(vb[0]) + float(vb[1]) + float(vb[2]) + float(vb[3]));
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    simdgroup_matrix<bfloat, 8, 8> mb;
+                    mb.thread_elements()[0] = va[j];
+                    mb.thread_elements()[1] = vb[j];
+                    simdgroup_multiply_accumulate(acc[m], ma[j], mb, acc[m]);
+                }
+            }
+        }
+        const float s = float(sc[r0_row * groups + g]);
+        const float b = float(bs[r0_row * groups + g]);
+        const float c = b - 128.0f * s;
+        #pragma unroll
+        for (uint m = 0u; m < 5u; ++m) {
+            xsum[m] += float2(simd_shuffle_xor(xsum[m].x, 2), simd_shuffle_xor(xsum[m].y, 2));
+            xsum[m] += float2(simd_shuffle_xor(xsum[m].x, 4), simd_shuffle_xor(xsum[m].y, 4));
+            xsum[m] += float2(simd_shuffle_xor(xsum[m].x, 16), simd_shuffle_xor(xsum[m].y, 16));
+            out_m[m] += s * float2(acc[m].thread_elements()[0], acc[m].thread_elements()[1]) + c * xsum[m];
+        }
+    }
+    threadgroup float2 part[5 * 4 * 32];
+    #pragma unroll
+    for (uint m = 0u; m < 5u; ++m) part[(m * 4u + sg) * 32u + lane] = out_m[m];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const long n0 = nbase + (long)fm;
+        #pragma unroll
+        for (uint m = 0u; m < 5u; ++m) {
+            const uint ba = m * 128u + lane;
+            const float2 t = part[ba] + part[ba + 32u] + part[ba + 64u] + part[ba + 96u];
+            const uint r0 = m * 8u + fn_;
+            const uint r1 = r0 + 1u;
+            if (r0 < M) out[(size_t)r0 * N + (size_t)n0] = bfloat(t.x);
+            if (r1 < M) out[(size_t)r1 * N + (size_t)n0] = bfloat(t.y);
+        }
+    }
+}
+
 kernel void q4_ple_commit_conv_chain(
     device bfloat* conv_io [[buffer(0)]],
     const device bfloat* c_in [[buffer(1)]],
