@@ -644,9 +644,54 @@ pub const Inkling2VTableAdapter = struct {
         return true;
     }
 
+    fn observeTapNative(self: *Inkling2VTableAdapter, tap_hidden: Array) bool {
+        const eng = self.df2_native orelse return false;
+        if (self.dspark != null or tap_hidden.dtype() != .bfloat16) return false;
+        const ring = if (self.req.df2_ctx) |*r| r else return false;
+        var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
+        if (!ensureDf2RingReady(ring, &self.req.df2_ring_ready, &rings)) return false;
+        tap_hidden.eval() catch return false;
+        const tap_ptr = c.c.mlx_array_data_uint8(tap_hidden.inner) orelse return false;
+        const n_rows: usize = @intCast(tap_hidden.shape()[1]);
+        if (n_rows == 0) return true;
+        var off: usize = 0;
+        while (off < n_rows) {
+            const step: usize = @min(n_rows - off, 8);
+            var path_i32: [8]i32 = undefined;
+            for (0..step) |j| path_i32[j] = @intCast(off + j);
+            const write_start: i32 = @intCast(@mod(ring.fed, ring.ring_slots));
+            const rc = df2_nv.dflash2_native_observe_decode(
+                eng,
+                @ptrCast(tap_ptr),
+                @intCast(n_rows),
+                &path_i32,
+                @intCast(step),
+                ring.fed,
+                write_start,
+                @intCast(ring.ring_slots),
+                ring.capacity,
+                &rings,
+            );
+            if (rc != 0) {
+                self.req.df2_ring_ready = false;
+                return false;
+            }
+            for (0..step) |j| {
+                const slot: usize = @intCast(@mod(ring.fed + @as(i64, @intCast(j)), ring.ring_slots));
+                ring.pos[slot] = ring.fed + @as(i64, @intCast(j));
+            }
+            ring.fed += @intCast(step);
+            off += step;
+            if (off < n_rows) df2_nv.dflash2_native_sync(eng);
+        }
+        return true;
+    }
+
     /// Feed committed tap rows to the request's drafter context.
     fn observeDraft(self: *Inkling2VTableAdapter, rows: Array) !void {
         if (self.dspark != null) return self.req.dspark_ctx.?.observe(rows);
+        if (self.observeTapNative(rows)) return;
+        self.req.df2_ring_ready = false;
         return self.req.df2_ctx.?.observe(rows);
     }
 
@@ -1056,13 +1101,35 @@ pub const Inkling2VTableAdapter = struct {
         }
         self.req.start_pos = ids.len;
         const vocab: i32 = out.logits.?.shape()[2];
-        const flat_logits = try ops.reshape(self.model.ctx, out.logits.?, &.{vocab});
-        defer flat_logits.deinit();
         const hidden: i32 = out.hidden.?.shape()[2];
         const flat_hidden = try ops.reshape(self.model.ctx, out.hidden.?, &.{ 1, hidden });
         defer flat_hidden.deinit();
+        const logits: Array = blk_lg: {
+            if (self.df2_native != null and self.req.df2_ring_ready and out.logits.?.dtype() == .bfloat16) {
+                try out.logits.?.eval();
+                if (c.c.mlx_array_data_uint8(out.logits.?.inner)) |raw_p| {
+                    const v_u: usize = @intCast(vocab);
+                    const src_u16: [*]const u16 = @ptrCast(@alignCast(raw_p));
+                    const f32_buf = try self.allocator.alloc(f32, v_u);
+                    defer self.allocator.free(f32_buf);
+                    for (0..v_u) |i| {
+                        f32_buf[i] = @bitCast(@as(u32, src_u16[i]) << 16);
+                    }
+                    const f_shape = [_]i32{vocab};
+                    break :blk_lg Array.fromHandle(c.c.mlx_array_new_data(
+                        f32_buf.ptr,
+                        &f_shape,
+                        1,
+                        c.c.MLX_FLOAT32,
+                    ));
+                }
+            }
+            const flat_logits = try ops.reshape(self.model.ctx, out.logits.?, &.{vocab});
+            defer flat_logits.deinit();
+            break :blk_lg try ops.astype(self.model.ctx, flat_logits, .float32);
+        };
         return .{
-            .logits = try ops.astype(self.model.ctx, flat_logits, .float32),
+            .logits = logits,
             .hidden = try ops.copy(self.model.ctx, flat_hidden),
         };
     }
@@ -1533,7 +1600,7 @@ pub const Inkling2VTableAdapter = struct {
         const ctx = self.model.ctx;
         var observed_native = false;
         if (self.df2_native) |eng| {
-            if (self.dspark == null and v.tap_hidden != null and path.len > 0 and path.len <= 8) {
+            if (self.dspark == null and v.tap_hidden != null and path.len > 0) {
                 const tap_rows = v.tap_hidden.?;
                 if (tap_rows.dtype() == .bfloat16) {
                     const ring = &self.req.df2_ctx.?;
@@ -1541,29 +1608,38 @@ pub const Inkling2VTableAdapter = struct {
                     if (ensureDf2RingReady(ring, &self.req.df2_ring_ready, &rings)) {
                         if (tap_rows.eval()) |_| {
                             if (c.c.mlx_array_data_uint8(tap_rows.inner)) |tp| {
-                                var path_i32: [8]i32 = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
-                                for (path, 0..) |row, j| path_i32[j] = @intCast(row);
-                                const write_start: i32 = @intCast(@mod(ring.fed, ring.ring_slots));
-                                const rc = df2_nv.dflash2_native_observe_decode(
-                                    eng,
-                                    tp,
-                                    tap_rows.shape()[1],
-                                    &path_i32,
-                                    @intCast(path.len),
-                                    ring.fed,
-                                    write_start,
-                                    @intCast(ring.ring_slots),
-                                    ring.capacity,
-                                    &rings,
-                                );
-                                if (rc == 0) {
-                                    for (0..path.len) |j| {
+                                var off: usize = 0;
+                                var ok = true;
+                                while (off < path.len) {
+                                    const step: usize = @min(path.len - off, 8);
+                                    var path_i32: [8]i32 = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
+                                    for (0..step) |j| path_i32[j] = @intCast(path[off + j]);
+                                    const write_start: i32 = @intCast(@mod(ring.fed, ring.ring_slots));
+                                    const rc = df2_nv.dflash2_native_observe_decode(
+                                        eng,
+                                        tp,
+                                        tap_rows.shape()[1],
+                                        &path_i32,
+                                        @intCast(step),
+                                        ring.fed,
+                                        write_start,
+                                        @intCast(ring.ring_slots),
+                                        ring.capacity,
+                                        &rings,
+                                    );
+                                    if (rc != 0) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    for (0..step) |j| {
                                         const slot: usize = @intCast(@mod(ring.fed + @as(i64, @intCast(j)), ring.ring_slots));
                                         ring.pos[slot] = ring.fed + @as(i64, @intCast(j));
                                     }
-                                    ring.fed += @intCast(path.len);
-                                    observed_native = true;
+                                    ring.fed += @intCast(step);
+                                    off += step;
+                                    if (off < path.len) df2_nv.dflash2_native_sync(eng);
                                 }
+                                if (ok) observed_native = true;
                             }
                         } else |err| std.log.warn("Inkling native observe tap eval failed ({}); falling back to MLX", .{err});
                     }

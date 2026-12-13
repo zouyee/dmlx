@@ -359,6 +359,9 @@ pub const MtpOps = struct {
     /// engine; the engine clamps the requested depth to this cap (0 = unset,
     /// no cap). `enable`'s num_drafts argument is the requested value.
     num_drafts: usize,
+    /// Maximum CopyIndex continuation tokens supported by `verifyTree` (excluding anchor).
+    /// Default 7 (`L <= 8`); widened native verify engines (sg64) set this to 63.
+    max_copy_nodes: usize = 7,
 };
 
 /// 2-request concurrent DFlash2 tree-batching interface.

@@ -295,6 +295,7 @@ const Qwen4VTableAdapter = struct {
         .rollbackTree = &mtpRollbackTree,
         .freeVerify = &mtpFreeVerify,
         .num_drafts = 0,
+        .max_copy_nodes = 63,
         .greedy_only = false,
     },
 
@@ -4358,6 +4359,46 @@ pub const Qwen38VTableAdapter = struct {
         return ensureDf2RingReadyFor(&self.df2_ctx.?, &self.df2_ring_ready, rings_out);
     }
 
+    fn observeTapNative(self: *Qwen38VTableAdapter, tap_hidden: Array) bool {
+        const eng = self.df2_native orelse return false;
+        if (tap_hidden.dtype() != .bfloat16) return false;
+        var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
+        self.ensureDf2RingReady(&rings) catch return false;
+        tap_hidden.eval() catch return false;
+        const tap_ptr = c.c.mlx_array_data_uint8(tap_hidden.inner) orelse return false;
+        const n_rows: usize = @intCast(tap_hidden.shape()[1]);
+        if (n_rows == 0) return true;
+        var ring = &self.df2_ctx.?;
+        var off: usize = 0;
+        while (off < n_rows) {
+            const step: usize = @min(n_rows - off, 8);
+            var path_i32: [8]i32 = undefined;
+            for (0..step) |j| path_i32[j] = @intCast(off + j);
+            const write_start: i32 = @intCast(@mod(ring.fed, ring.ring_slots));
+            const rc = df2_nv.dflash2_native_observe_decode(
+                eng,
+                @ptrCast(tap_ptr),
+                @intCast(n_rows),
+                &path_i32,
+                @intCast(step),
+                ring.fed,
+                write_start,
+                @intCast(ring.ring_slots),
+                ring.capacity,
+                &rings,
+            );
+            if (rc != 0) return false;
+            for (0..step) |j| {
+                const slot: usize = @intCast(@mod(ring.fed + @as(i64, @intCast(j)), ring.ring_slots));
+                ring.pos[slot] = ring.fed + @as(i64, @intCast(j));
+            }
+            ring.fed += @intCast(step);
+            off += step;
+            if (off < n_rows) df2_nv.dflash2_native_sync(eng);
+        }
+        return true;
+    }
+
     fn df2DraftTreeNative(
         self: *Qwen38VTableAdapter,
         anchor: u32,
@@ -4514,9 +4555,13 @@ pub const Qwen38VTableAdapter = struct {
             if (try live_tap.finish(ctx)) |rows| {
                 defer rows.deinit();
                 if (live_tap.dropped_rows == 0) {
-                    try self.df2_ctx.?.observeDecode(rows);
+                    if (!self.observeTapNative(rows)) {
+                        try self.df2_ctx.?.observeDecode(rows);
+                        self.df2_ring_ready = false;
+                    }
                 } else {
                     try self.df2_ctx.?.observeAt(rows, live_tap.dropped_rows);
+                    self.df2_ring_ready = false;
                 }
             }
             prefilled_res = live_res;
@@ -4653,7 +4698,12 @@ pub const Qwen38VTableAdapter = struct {
             }
             if (try tap.finish(ctx)) |rows| {
                 defer rows.deinit();
-                try self.df2_ctx.?.observeAt(rows, tap.dropped_rows);
+                if (usable_prefix == 0 and tap.dropped_rows == 0 and self.observeTapNative(rows)) {
+                    // Populated native DFlash2 KV ring directly without MLX 5-layer graph eval.
+                } else {
+                    try self.df2_ctx.?.observeAt(rows, tap.dropped_rows);
+                    self.df2_ring_ready = false;
+                }
             }
             break :blk_prefill r;
         };
@@ -4663,20 +4713,43 @@ pub const Qwen38VTableAdapter = struct {
         // sync (matches Qwen4VTableAdapter, avoiding 10 sequential eval stalls).
         const lshape = res.logits.shape();
         const vocab: i32 = lshape[lshape.len - 1];
-        const flat = try ops.reshape(ctx, res.logits, &[_]i32{vocab});
-        defer flat.deinit();
-        const logits = try ops.astype(ctx, flat, .float32);
-        errdefer logits.deinit();
-        {
-            const vec = c.c.mlx_vector_array_new();
-            defer _ = c.c.mlx_vector_array_free(vec);
-            _ = c.c.mlx_vector_array_append_value(vec, logits.inner);
-            for (0..m.cfg.num_hidden_layers) |l| {
-                _ = c.c.mlx_vector_array_append_value(vec, self.df2_ctx.?.keys[l].inner);
-                _ = c.c.mlx_vector_array_append_value(vec, self.df2_ctx.?.values[l].inner);
+        const logits: Array = blk_q38_lg: {
+            if (self.df2_native != null and self.df2_ring_ready and res.logits.dtype() == .bfloat16) {
+                try res.logits.eval();
+                if (c.c.mlx_array_data_uint8(res.logits.inner)) |raw_p| {
+                    const v_u: usize = @intCast(vocab);
+                    const src_u16: [*]const u16 = @ptrCast(@alignCast(raw_p));
+                    const f32_buf = try self.allocator.alloc(f32, v_u);
+                    defer self.allocator.free(f32_buf);
+                    for (0..v_u) |i| {
+                        f32_buf[i] = @bitCast(@as(u32, src_u16[i]) << 16);
+                    }
+                    const f_shape = [_]i32{vocab};
+                    break :blk_q38_lg Array.fromHandle(c.c.mlx_array_new_data(
+                        f32_buf.ptr,
+                        &f_shape,
+                        1,
+                        c.c.MLX_FLOAT32,
+                    ));
+                }
             }
-            try c.check(c.c.mlx_eval(vec));
-        }
+            const flat = try ops.reshape(ctx, res.logits, &[_]i32{vocab});
+            defer flat.deinit();
+            const fl = try ops.astype(ctx, flat, .float32);
+            errdefer fl.deinit();
+            {
+                const vec = c.c.mlx_vector_array_new();
+                defer _ = c.c.mlx_vector_array_free(vec);
+                _ = c.c.mlx_vector_array_append_value(vec, fl.inner);
+                for (0..m.cfg.num_hidden_layers) |l| {
+                    _ = c.c.mlx_vector_array_append_value(vec, self.df2_ctx.?.keys[l].inner);
+                    _ = c.c.mlx_vector_array_append_value(vec, self.df2_ctx.?.values[l].inner);
+                }
+                try c.check(c.c.mlx_eval(vec));
+            }
+            break :blk_q38_lg fl;
+        };
+        errdefer logits.deinit();
         // Refresh the adapter cache to cover THIS prompt (skip on live_hit
         // because native decode does not populate `rows_shadow`, preserving the
         // fallback snapshot cache).
@@ -6482,7 +6555,7 @@ pub const Qwen38VTableAdapter = struct {
             if (v.native_tap_ptr != null or v.tap_hidden != null) {
                 var observed_native = false;
                 if (self.df2_native) |eng| {
-                    if (accepted_path.len <= 8) {
+                    {
                         var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
                         if (self.ensureDf2RingReady(&rings)) {
                             const tap_ptr_opt: ?*const anyopaque = if (v.native_tap_ptr) |p| p else blk_tp2: {
@@ -6499,30 +6572,39 @@ pub const Qwen38VTableAdapter = struct {
                             else
                                 0;
                             if (tap_ptr_opt) |tap_ptr| {
-                                var path_i32: [8]i32 = undefined;
-                                for (accepted_path, 0..) |r, j| path_i32[j] = @intCast(r);
                                 var ring = &self.df2_ctx.?;
-                                const df2_write_start: i32 = @intCast(@mod(ring.fed, ring.ring_slots));
-                                const rc = df2_nv.dflash2_native_observe_decode(
-                                    eng,
-                                    tap_ptr,
-                                    tap_rows,
-                                    &path_i32,
-                                    @intCast(accepted_path.len),
-                                    ring.fed,
-                                    df2_write_start,
-                                    @intCast(ring.ring_slots),
-                                    ring.capacity,
-                                    &rings,
-                                );
-                                if (rc == 0) {
-                                    for (0..accepted_path.len) |j| {
+                                var off: usize = 0;
+                                var all_ok = true;
+                                while (off < accepted_path.len) {
+                                    const step: usize = @min(accepted_path.len - off, 8);
+                                    var path_i32: [8]i32 = undefined;
+                                    for (0..step) |j| path_i32[j] = @intCast(accepted_path[off + j]);
+                                    const df2_write_start: i32 = @intCast(@mod(ring.fed, ring.ring_slots));
+                                    const rc = df2_nv.dflash2_native_observe_decode(
+                                        eng,
+                                        tap_ptr,
+                                        tap_rows,
+                                        &path_i32,
+                                        @intCast(step),
+                                        ring.fed,
+                                        df2_write_start,
+                                        @intCast(ring.ring_slots),
+                                        ring.capacity,
+                                        &rings,
+                                    );
+                                    if (rc != 0) {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                    for (0..step) |j| {
                                         const slot: usize = @intCast(@mod(ring.fed + @as(i64, @intCast(j)), ring.ring_slots));
                                         ring.pos[slot] = ring.fed + @as(i64, @intCast(j));
                                     }
-                                    ring.fed += @intCast(accepted_path.len);
-                                    observed_native = true;
+                                    ring.fed += @intCast(step);
+                                    off += step;
+                                    if (off < accepted_path.len) df2_nv.dflash2_native_sync(eng);
                                 }
+                                if (all_ok) observed_native = true;
                             }
                         } else |_| {}
                     }
