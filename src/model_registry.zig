@@ -527,9 +527,16 @@ const Qwen4VTableAdapter = struct {
     /// Single-CB Native Metal (`dflash2_native_observe_decode`) in <=8-row chunks,
     /// avoiding MLX's ~170ms 5-layer graph eval on prefill. Returns true if handled natively.
     fn observeTapNative(self: *Qwen4VTableAdapter, tap_hidden: Array) bool {
-        const eng = self.df2_native orelse return false;
+        const eng = self.df2_native orelse {
+            if (std.c.getenv("DMLX_QWEN4_PREFILL_TRACE") != null) std.log.info("[df2_obs] fallback: df2_native=null", .{});
+            return false;
+        };
+        const t0 = std.c.mach_absolute_time();
         var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
-        self.ensureDf2RingReady(&rings) catch return false;
+        self.ensureDf2RingReady(&rings) catch |err| {
+            if (std.c.getenv("DMLX_QWEN4_PREFILL_TRACE") != null) std.log.info("[df2_obs] fallback: ensureDf2RingReady={}", .{err});
+            return false;
+        };
         tap_hidden.eval() catch return false;
         const tap_ptr = c.c.mlx_array_data_uint8(tap_hidden.inner) orelse return false;
         const n_rows: usize = @intCast(tap_hidden.shape()[1]);
@@ -553,7 +560,10 @@ const Qwen4VTableAdapter = struct {
                 ring.capacity,
                 &rings,
             );
-            if (rc != 0) return false;
+            if (rc != 0) {
+                if (std.c.getenv("DMLX_QWEN4_PREFILL_TRACE") != null) std.log.info("[df2_obs] fallback: rc={} off={} n_rows={}", .{ rc, off, n_rows });
+                return false;
+            }
             for (0..step) |j| {
                 const slot: usize = @intCast(@mod(ring.fed + @as(i64, @intCast(j)), ring.ring_slots));
                 ring.pos[slot] = ring.fed + @as(i64, @intCast(j));
@@ -562,6 +572,10 @@ const Qwen4VTableAdapter = struct {
             off += step;
             // Sync before next chunk reuses `buf_tap_gather`; leave final chunk pipelined!
             if (off < n_rows) df2_nv.dflash2_native_sync(eng);
+        }
+        if (std.c.getenv("DMLX_QWEN4_PREFILL_TRACE") != null) {
+            const dt_ms = @as(f64, @floatFromInt((std.c.mach_absolute_time() - t0) * 125 / 3)) / 1e6;
+            std.log.info("[df2_obs_native] n_rows={} ms={d:.2}", .{ n_rows, dt_ms });
         }
         return true;
     }

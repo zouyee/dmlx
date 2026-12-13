@@ -3620,6 +3620,179 @@ kernel void q4_moe_down_prefill(
     }
 }
 
+kernel void q4_qmm_tile32(
+    const device bfloat* x [[buffer(0)]],
+    const device uchar* w [[buffer(1)]],
+    const device bfloat* sc [[buffer(2)]],
+    const device bfloat* bs [[buffer(3)]],
+    device bfloat* out [[buffer(4)]],
+    constant uint& M [[buffer(5)]],
+    constant uint& K [[buffer(6)]],
+    constant uint& N [[buffer(7)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x;
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint qid = lane >> 2u;
+    const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
+    const uint fn_ = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
+    const uint m_base = tgid.y * 32u;
+    const uint r0a = m_base + fn_;
+    const uint r1a = m_base + fn_ + 1u;
+    const uint r0b = m_base + 8u + fn_;
+    const uint r1b = m_base + 8u + fn_ + 1u;
+    const uint r0c = m_base + 16u + fn_;
+    const uint r1c = m_base + 16u + fn_ + 1u;
+    const uint r0d = m_base + 24u + fn_;
+    const uint r1d = m_base + 24u + fn_ + 1u;
+    const uint kx = (fm >> 1u) * 8u + (fm & 1u) * 4u;
+    const device bfloat* x0a = x + (size_t)min(r0a, M - 1u) * K + kx;
+    const device bfloat* x1a = x + (size_t)min(r1a, M - 1u) * K + kx;
+    const device bfloat* x0b = x + (size_t)min(r0b, M - 1u) * K + kx;
+    const device bfloat* x1b = x + (size_t)min(r1b, M - 1u) * K + kx;
+    const device bfloat* x0c = x + (size_t)min(r0c, M - 1u) * K + kx;
+    const device bfloat* x1c = x + (size_t)min(r1c, M - 1u) * K + kx;
+    const device bfloat* x0d = x + (size_t)min(r0d, M - 1u) * K + kx;
+    const device bfloat* x1d = x + (size_t)min(r1d, M - 1u) * K + kx;
+
+    const int groups = int(K >> 6u);
+    const int per = groups >> 2;
+    const long row_bytes = (long)(K >> 1u);
+    const int g_begin = int(sg) * per;
+    const long nbase = (long)tgid.x * 16;
+    const long r0_row = nbase + (long)fm;
+
+    float2 out0a = float2(0.0f), out1a = float2(0.0f);
+    float2 out0b = float2(0.0f), out1b = float2(0.0f);
+    float2 out0c = float2(0.0f), out1c = float2(0.0f);
+    float2 out0d = float2(0.0f), out1d = float2(0.0f);
+    for (int g = g_begin; g < g_begin + per; ++g) {
+        simdgroup_matrix<float, 8, 8> acc0a = simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_matrix<float, 8, 8> acc1a = simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_matrix<float, 8, 8> acc0b = simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_matrix<float, 8, 8> acc1b = simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_matrix<float, 8, 8> acc0c = simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_matrix<float, 8, 8> acc1c = simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_matrix<float, 8, 8> acc0d = simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_matrix<float, 8, 8> acc1d = simdgroup_matrix<float, 8, 8>(0.0f);
+        float2 xsuma = float2(0.0f), xsumb = float2(0.0f);
+        float2 xsumc = float2(0.0f), xsumd = float2(0.0f);
+        const device uchar* w0 = w + r0_row * row_bytes + (long)g * 32;
+        const device uchar* w1 = w0 + 8 * row_bytes;
+        for (int qd = 0; qd < 2; ++qd) {
+            const int kq = g * 64 + qd * 32;
+            const bfloat4 vaa = *((const device bfloat4*)(x0a + kq));
+            const bfloat4 vba = *((const device bfloat4*)(x1a + kq));
+            const bfloat4 vab = *((const device bfloat4*)(x0b + kq));
+            const bfloat4 vbb = *((const device bfloat4*)(x1b + kq));
+            const bfloat4 vac = *((const device bfloat4*)(x0c + kq));
+            const bfloat4 vbc = *((const device bfloat4*)(x1c + kq));
+            const bfloat4 vad = *((const device bfloat4*)(x0d + kq));
+            const bfloat4 vbd = *((const device bfloat4*)(x1d + kq));
+            xsuma += float2(float(vaa[0]) + float(vaa[1]) + float(vaa[2]) + float(vaa[3]),
+                            float(vba[0]) + float(vba[1]) + float(vba[2]) + float(vba[3]));
+            xsumb += float2(float(vab[0]) + float(vab[1]) + float(vab[2]) + float(vab[3]),
+                            float(vbb[0]) + float(vbb[1]) + float(vbb[2]) + float(vbb[3]));
+            xsumc += float2(float(vac[0]) + float(vac[1]) + float(vac[2]) + float(vac[3]),
+                            float(vbc[0]) + float(vbc[1]) + float(vbc[2]) + float(vbc[3]));
+            xsumd += float2(float(vad[0]) + float(vad[1]) + float(vad[2]) + float(vad[3]),
+                            float(vbd[0]) + float(vbd[1]) + float(vbd[2]) + float(vbd[3]));
+            const uint wd0 = ((const device uint*)(w0 + qd * 16))[fn_ >> 1u];
+            const uint wd1 = ((const device uint*)(w1 + qd * 16))[fn_ >> 1u];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                simdgroup_matrix<bfloat, 8, 8> ma0, ma1, mb;
+                uint pr0 = ((wd0 >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
+                ma0.thread_elements()[0] = as_type<bfloat>(ushort(pr0));
+                ma0.thread_elements()[1] = as_type<bfloat>(ushort(pr0 >> 16));
+                uint pr1 = ((wd1 >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
+                ma1.thread_elements()[0] = as_type<bfloat>(ushort(pr1));
+                ma1.thread_elements()[1] = as_type<bfloat>(ushort(pr1 >> 16));
+
+                mb.thread_elements()[0] = vaa[j]; mb.thread_elements()[1] = vba[j];
+                simdgroup_multiply_accumulate(acc0a, ma0, mb, acc0a);
+                simdgroup_multiply_accumulate(acc1a, ma1, mb, acc1a);
+
+                mb.thread_elements()[0] = vab[j]; mb.thread_elements()[1] = vbb[j];
+                simdgroup_multiply_accumulate(acc0b, ma0, mb, acc0b);
+                simdgroup_multiply_accumulate(acc1b, ma1, mb, acc1b);
+
+                mb.thread_elements()[0] = vac[j]; mb.thread_elements()[1] = vbc[j];
+                simdgroup_multiply_accumulate(acc0c, ma0, mb, acc0c);
+                simdgroup_multiply_accumulate(acc1c, ma1, mb, acc1c);
+
+                mb.thread_elements()[0] = vad[j]; mb.thread_elements()[1] = vbd[j];
+                simdgroup_multiply_accumulate(acc0d, ma0, mb, acc0d);
+                simdgroup_multiply_accumulate(acc1d, ma1, mb, acc1d);
+            }
+        }
+        xsuma += float2(simd_shuffle_xor(xsuma.x, 2), simd_shuffle_xor(xsuma.y, 2));
+        xsuma += float2(simd_shuffle_xor(xsuma.x, 4), simd_shuffle_xor(xsuma.y, 4));
+        xsuma += float2(simd_shuffle_xor(xsuma.x, 16), simd_shuffle_xor(xsuma.y, 16));
+        xsumb += float2(simd_shuffle_xor(xsumb.x, 2), simd_shuffle_xor(xsumb.y, 2));
+        xsumb += float2(simd_shuffle_xor(xsumb.x, 4), simd_shuffle_xor(xsumb.y, 4));
+        xsumb += float2(simd_shuffle_xor(xsumb.x, 16), simd_shuffle_xor(xsumb.y, 16));
+        xsumc += float2(simd_shuffle_xor(xsumc.x, 2), simd_shuffle_xor(xsumc.y, 2));
+        xsumc += float2(simd_shuffle_xor(xsumc.x, 4), simd_shuffle_xor(xsumc.y, 4));
+        xsumc += float2(simd_shuffle_xor(xsumc.x, 16), simd_shuffle_xor(xsumc.y, 16));
+        xsumd += float2(simd_shuffle_xor(xsumd.x, 2), simd_shuffle_xor(xsumd.y, 2));
+        xsumd += float2(simd_shuffle_xor(xsumd.x, 4), simd_shuffle_xor(xsumd.y, 4));
+        xsumd += float2(simd_shuffle_xor(xsumd.x, 16), simd_shuffle_xor(xsumd.y, 16));
+        {
+            const float s = float(sc[(r0_row + 0) * groups + g]);
+            const float b = float(bs[(r0_row + 0) * groups + g]);
+            const float c = b - 128.0f * s;
+            out0a += s * float2(acc0a.thread_elements()[0], acc0a.thread_elements()[1]) + c * xsuma;
+            out0b += s * float2(acc0b.thread_elements()[0], acc0b.thread_elements()[1]) + c * xsumb;
+            out0c += s * float2(acc0c.thread_elements()[0], acc0c.thread_elements()[1]) + c * xsumc;
+            out0d += s * float2(acc0d.thread_elements()[0], acc0d.thread_elements()[1]) + c * xsumd;
+        }
+        {
+            const float s = float(sc[(r0_row + 8) * groups + g]);
+            const float b = float(bs[(r0_row + 8) * groups + g]);
+            const float c = b - 128.0f * s;
+            out1a += s * float2(acc1a.thread_elements()[0], acc1a.thread_elements()[1]) + c * xsuma;
+            out1b += s * float2(acc1b.thread_elements()[0], acc1b.thread_elements()[1]) + c * xsumb;
+            out1c += s * float2(acc1c.thread_elements()[0], acc1c.thread_elements()[1]) + c * xsumc;
+            out1d += s * float2(acc1d.thread_elements()[0], acc1d.thread_elements()[1]) + c * xsumd;
+        }
+    }
+    threadgroup float2 part[8 * 4 * 32];
+    part[(0u * 4u + sg) * 32u + lane] = out0a;
+    part[(1u * 4u + sg) * 32u + lane] = out1a;
+    part[(2u * 4u + sg) * 32u + lane] = out0b;
+    part[(3u * 4u + sg) * 32u + lane] = out1b;
+    part[(4u * 4u + sg) * 32u + lane] = out0c;
+    part[(5u * 4u + sg) * 32u + lane] = out1c;
+    part[(6u * 4u + sg) * 32u + lane] = out0d;
+    part[(7u * 4u + sg) * 32u + lane] = out1d;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const long n0 = nbase + (long)fm;
+        #pragma unroll
+        for (uint ci = 0u; ci < 2u; ++ci) {
+            const uint ba = ci * 128u + lane;
+            const float2 ta = part[ba] + part[ba + 32u] + part[ba + 64u] + part[ba + 96u];
+            if (r0a < M) out[(size_t)r0a * N + (size_t)(n0 + (long)ci * 8)] = bfloat(ta.x);
+            if (r1a < M) out[(size_t)r1a * N + (size_t)(n0 + (long)ci * 8)] = bfloat(ta.y);
+            const uint bb = (ci + 2u) * 128u + lane;
+            const float2 tb = part[bb] + part[bb + 32u] + part[bb + 64u] + part[bb + 96u];
+            if (r0b < M) out[(size_t)r0b * N + (size_t)(n0 + (long)ci * 8)] = bfloat(tb.x);
+            if (r1b < M) out[(size_t)r1b * N + (size_t)(n0 + (long)ci * 8)] = bfloat(tb.y);
+            const uint bc = (ci + 4u) * 128u + lane;
+            const float2 tc = part[bc] + part[bc + 32u] + part[bc + 64u] + part[bc + 96u];
+            if (r0c < M) out[(size_t)r0c * N + (size_t)(n0 + (long)ci * 8)] = bfloat(tc.x);
+            if (r1c < M) out[(size_t)r1c * N + (size_t)(n0 + (long)ci * 8)] = bfloat(tc.y);
+            const uint bd = (ci + 6u) * 128u + lane;
+            const float2 td = part[bd] + part[bd + 32u] + part[bd + 64u] + part[bd + 96u];
+            if (r0d < M) out[(size_t)r0d * N + (size_t)(n0 + (long)ci * 8)] = bfloat(td.x);
+            if (r1d < M) out[(size_t)r1d * N + (size_t)(n0 + (long)ci * 8)] = bfloat(td.y);
+        }
+    }
+}
+
 kernel void q4_ple_commit_conv_chain(
     device bfloat* conv_io [[buffer(0)]],
     const device bfloat* c_in [[buffer(1)]],

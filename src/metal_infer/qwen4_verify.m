@@ -198,6 +198,7 @@ static int wrap_ple(id<MTLDevice> dev, const Qwen4PleDesc *v, Q4PleBuf *out, NSM
     id<MTLComputePipelineState> p_sample_topk_s2;
 
     id<MTLComputePipelineState> p_qmm_tile16;
+    id<MTLComputePipelineState> p_qmm_tile32;
     id<MTLComputePipelineState> p_gdn_wide_chain_inplace;
     id<MTLComputePipelineState> p_gdn_commit_conv_chain;
     id<MTLComputePipelineState> p_full_prefill_sdpa_gate;
@@ -366,6 +367,20 @@ static void enc_qmm_prefill(
     }
     uint32_t K = (uint32_t)q4->k;
     uint32_t N = (uint32_t)q4->n;
+    if (M > 16u) {
+        [enc setComputePipelineState:e->p_qmm_tile32];
+        [enc setBuffer:x_buf offset:x_off atIndex:0];
+        [enc setBuffer:q4->w.buf offset:q4->w.offset atIndex:1];
+        [enc setBuffer:q4->scales.buf offset:q4->scales.offset atIndex:2];
+        [enc setBuffer:q4->biases.buf offset:q4->biases.offset atIndex:3];
+        [enc setBuffer:out_buf offset:0 atIndex:4];
+        [enc setBytes:&M length:sizeof(uint32_t) atIndex:5];
+        [enc setBytes:&K length:sizeof(uint32_t) atIndex:6];
+        [enc setBytes:&N length:sizeof(uint32_t) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(N / 16u, (M + 31u) >> 5u, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
     [enc setComputePipelineState:e->p_qmm_tile16];
     [enc setBuffer:x_buf offset:x_off atIndex:0];
     [enc setBuffer:q4->w.buf offset:q4->w.offset atIndex:1];
@@ -497,6 +512,7 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
         e->p_sample_topk_s1 = make_pso(dev, lib, @"q4_sample_topk_s1");
         e->p_sample_topk_s2 = make_pso(dev, lib, @"q4_sample_topk_s2_keyed");
         e->p_qmm_tile16 = make_pso(dev, lib, @"q4_qmm_tile16");
+        e->p_qmm_tile32 = make_pso(dev, lib, @"q4_qmm_tile32");
         e->p_gdn_wide_chain_inplace = make_pso(dev, lib, @"q4_gdn_wide_chain_inplace");
         e->p_gdn_commit_conv_chain = make_pso(dev, lib, @"q4_gdn_commit_conv_chain");
         e->p_full_prefill_sdpa_gate = make_pso(dev, lib, @"q4_full_prefill_sdpa_gate");
@@ -519,7 +535,7 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
             !e->p_qsa_norm_rope || !e->p_qsa_block_scores ||
             !e->p_qsa_topk_blocks || !e->p_full_qsa_sdpa_split || !e->p_full_qsa_sdpa_merge ||
             !e->p_full_qkv_rope_paged || !e->p_full_sdpa_gate_paged || !e->p_full_qsa_sdpa_split_paged ||
-            !e->p_qmm_tile16 || !e->p_gdn_wide_chain_inplace || !e->p_gdn_commit_conv_chain ||
+            !e->p_qmm_tile16 || !e->p_qmm_tile32 || !e->p_gdn_wide_chain_inplace || !e->p_gdn_commit_conv_chain ||
             !e->p_full_prefill_sdpa_gate || !e->p_router_topk8_pack_prefill ||
             !e->p_moe_gu_prefill || !e->p_moe_down_prefill || !e->p_ple_commit_conv_chain) {
             return NULL;
