@@ -217,6 +217,13 @@ pub extern "c" fn qwen38_native_prefill_chunk(
     out: *Qwen38PrefillOutputs,
 ) c_int;
 
+pub extern "c" fn qwen38_native_ane_prefill_chunk(
+    eng: *Qwen38NativeEngine,
+    ane_split: ?*anyopaque,
+    inp: *const Qwen38PrefillInputs,
+    out: *Qwen38PrefillOutputs,
+) c_int;
+
 pub fn tensorView(arr: Array) !Qwen38TensorView {
     const ptr = c.c.mlx_array_data_uint8(arr.inner) orelse return error.ArrayNotEvaluated;
     return .{

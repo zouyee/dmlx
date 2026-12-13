@@ -242,6 +242,13 @@ int qwen38_native_prefill_chunk(
     Qwen38PrefillOutputs *out
 );
 
+int qwen38_native_ane_prefill_chunk(
+    Qwen38NativeEngine *eng,
+    void *ane_split,
+    const Qwen38PrefillInputs *inp,
+    Qwen38PrefillOutputs *out
+);
+
 #ifdef __cplusplus
 }
 #endif

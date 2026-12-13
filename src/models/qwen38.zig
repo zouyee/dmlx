@@ -1543,6 +1543,7 @@ pub const Qwen38ServingModel = struct {
     ane_gdn_qkv: ?*ane_ffn_mod.AneProjEngine = null,
     ane_out: ?*ane_ffn_mod.AneProjEngine = null,
     ane_split: ?*ane_split_mod.AneSplit = null,
+    in_chunked_prefill: bool = false,
     /// Optional MFlashKV-style paged/SSD KV-cache tiering for the 16 FullAttn layers.
     paged_kv_enabled: bool = false,
     paged_cold_dir: ?[]u8 = null,
@@ -4263,6 +4264,9 @@ pub const Qwen38ServingModel = struct {
         errdefer if (hidden_all) |*ha| ha.deinit();
         var logits: ?Array = null;
         var last_aligned_end: usize = 0;
+        const prev_in_chunked = self.in_chunked_prefill;
+        self.in_chunked_prefill = true;
+        defer self.in_chunked_prefill = prev_in_chunked;
         const start_pos = pos;
         const short_warm_suffix = restored and (ids.len - start_pos) < 256;
         while (pos < ids.len) {
@@ -4483,7 +4487,8 @@ pub const Qwen38ServingModel = struct {
         continuation: bool,
         tap: ?*HiddenTap,
     ) !?ForwardCoreOut {
-        if (ids.len == 0 or ids.len > 96 or capture == .all or self.paged_kv_enabled or self.rope_delta != 0) return null;
+        const use_ane = (ids.len >= 256 and self.ane_split != null and std.c.getenv("DMLX_NO_QWEN38_NATIVE_ANE_PREFILL") == null);
+        if (ids.len == 0 or (!use_ane and ids.len > 96) or capture == .all or self.paged_kv_enabled or self.rope_delta != 0) return null;
         if (std.c.getenv("DMLX_NO_QWEN38_NATIVE_PREFILL") != null) return null;
         if (std.c.getenv("DMLX_NO_QWEN38_NATIVE") != null) return null;
         const nv = if (self.native_verify) |*v| v else return null;
@@ -4492,6 +4497,7 @@ pub const Qwen38ServingModel = struct {
             self.setNativeTapLayers(t.ids[0..5].*);
         }
 
+        if (use_ane and !continuation) try self.reset();
         try ensureNativeCachesReady(self, @intCast(ids.len));
 
         var gdn_states: [48]qwen38_native.Qwen38GdnStateView = undefined;
@@ -4533,10 +4539,12 @@ pub const Qwen38ServingModel = struct {
 
         const H: usize = @intCast(self.cfg.hidden_size);
         const tap_cols: usize = 5 * H;
+        const tap_keep: usize = if (tap) |t| (if (t.max_rows > 0) @min(ids.len, t.max_rows) else ids.len) else 0;
+        const tap_start: usize = ids.len - tap_keep;
         var tap_buf: ?[]u16 = null;
         defer if (tap_buf) |tb| self.allocator.free(tb);
-        if (tap != null) {
-            tap_buf = try self.allocator.alloc(u16, ids.len * tap_cols);
+        if (tap != null and tap_keep > 0) {
+            tap_buf = try self.allocator.alloc(u16, tap_keep * tap_cols);
         }
 
         const max_chunk: usize = if (ids.len >= 32) 32 else 16;
@@ -4544,24 +4552,37 @@ pub const Qwen38ServingModel = struct {
         var last_logits_ptr: ?*const anyopaque = null;
         var last_hidden_ptr: ?*const anyopaque = null;
         while (pos < ids.len) {
-            const step: usize = @min(ids.len - pos, max_chunk);
+            const step: usize = if (use_ane) aneSplitChunkRows(ids.len - pos) else @min(ids.len - pos, max_chunk);
             const is_last = (pos + step == ids.len);
+            const want_tap = (tap != null and pos + step > tap_start);
             const pinp: qwen38_native.Qwen38PrefillInputs = .{
                 .token_ids = ids[pos..].ptr,
                 .S = @intCast(step),
                 .start_pos = cur_pos + @as(i32, @intCast(pos)),
                 .compute_logits = @intFromBool(is_last),
-                .capture_taps = @intFromBool(tap != null),
+                .capture_taps = @intFromBool(want_tap),
                 .gdn_states = &gdn_states,
                 .attn_states = &attn_states,
             };
             var pout: qwen38_native.Qwen38PrefillOutputs = undefined;
             @memset(std.mem.asBytes(&pout), 0);
-            if (qwen38_native.qwen38_native_prefill_chunk(nv.eng, &pinp, &pout) != 0) return null;
+            const rc = if (use_ane and step >= 256)
+                qwen38_native.qwen38_native_ane_prefill_chunk(nv.eng, self.ane_split, &pinp, &pout)
+            else
+                qwen38_native.qwen38_native_prefill_chunk(nv.eng, &pinp, &pout);
+            if (rc != 0) return null;
 
             if (tap_buf) |tb| {
-                const src_u16: [*]const u16 = @ptrCast(@alignCast(pout.tap_bf16 orelse return null));
-                @memcpy(tb[pos * tap_cols .. (pos + step) * tap_cols], src_u16[0 .. step * tap_cols]);
+                if (want_tap) {
+                    const src_u16: [*]const u16 = @ptrCast(@alignCast(pout.tap_bf16 orelse return null));
+                    const src_from: usize = if (tap_start > pos) tap_start - pos else 0;
+                    const dst_from: usize = (pos + src_from) - tap_start;
+                    const copy_rows: usize = step - src_from;
+                    @memcpy(
+                        tb[dst_from * tap_cols .. (dst_from + copy_rows) * tap_cols],
+                        src_u16[src_from * tap_cols .. (src_from + copy_rows) * tap_cols],
+                    );
+                }
             }
             for (0..a_i) |ai| attn_states[ai].old_kv_len += @intCast(step);
             for (self.layers, 0..) |*lp, layer| {
@@ -4576,14 +4597,16 @@ pub const Qwen38ServingModel = struct {
         self.native_caches_synced = true;
 
         if (tap) |t| {
-            const tb = tap_buf.?;
-            const t_arr = Array.fromHandle(c.c.mlx_array_new_data(
-                tb.ptr,
-                &[_]i32{ 1, @intCast(ids.len), @intCast(tap_cols) },
-                3,
-                c.c.MLX_BFLOAT16,
-            ));
-            try t.appendPreConcat(self.ctx, t_arr);
+            t.dropped_rows += tap_start;
+            if (tap_buf) |tb| {
+                const t_arr = Array.fromHandle(c.c.mlx_array_new_data(
+                    tb.ptr,
+                    &[_]i32{ 1, @intCast(tap_keep), @intCast(tap_cols) },
+                    3,
+                    c.c.MLX_BFLOAT16,
+                ));
+                try t.appendPreConcat(self.ctx, t_arr);
+            }
         }
 
         const v_i32: i32 = @intCast(self.cfg.vocab_size);
@@ -4606,7 +4629,7 @@ pub const Qwen38ServingModel = struct {
             null;
         errdefer if (hidden_cap) |hc| hc.deinit();
 
-        if (ids.len > 1 and !continuation) {
+        if (ids.len > 1 and !continuation and !(use_ane and self.in_chunked_prefill)) {
             self.storeSnapshot(ids, logits, null) catch |err|
                 std.log.warn("[qwen38] prefix snapshot store failed: {}", .{err});
         }
@@ -4672,6 +4695,9 @@ pub const Qwen38ServingModel = struct {
             last_logits_only and self.ane_split != null and
             (continuation or self.suppress_snapshot_restore or self.peekPrefixSnapshotLen(ids) == 0))
         {
+            if (capture != .all) {
+                if (try self.forwardNativePrefill(ids, capture, continuation, tap)) |out| return out;
+            }
             if (self.forwardAneSplitPrefill(ids, capture, last_logits_only, continuation, tap)) |out| return out else |err| {
                 std.log.warn("qwen38: ANE split prefill failed ({}); GPU from now on", .{err});
                 self.deinitAneSplit();
@@ -5717,6 +5743,8 @@ fn ensureNativeCachesReadyFor(self: *Qwen38ServingModel, caches: []Qwen38LayerCa
         }
         _ = c.c.mlx_clear_cache();
     }
+    var new_kv_eval: [32]Array = undefined;
+    var n_new_kv: usize = 0;
     for (caches) |*lc| {
         switch (lc.*) {
             .attn => |*ac| {
@@ -5749,17 +5777,22 @@ fn ensureNativeCachesReadyFor(self: *Qwen38ServingModel, caches: []Qwen38LayerCa
                         nv.deinit();
                         nv = nv2;
                     }
-                    try eval_mod.asyncEval(self.allocator, &[_]Array{ nk, nv });
-                    try nk.eval();
-                    try nv.eval();
                     if (ac.keys) |*ok| ok.deinit();
                     if (ac.values) |*ov| ov.deinit();
                     ac.keys = nk;
                     ac.values = nv;
+                    new_kv_eval[n_new_kv] = nk;
+                    n_new_kv += 1;
+                    new_kv_eval[n_new_kv] = nv;
+                    n_new_kv += 1;
                 }
             },
             .gdn => {},
         }
+    }
+    if (n_new_kv > 0) {
+        try eval_mod.asyncEval(self.allocator, new_kv_eval[0..n_new_kv]);
+        for (new_kv_eval[0..n_new_kv]) |a| try a.eval();
     }
     synced.* = true;
 }
