@@ -1901,9 +1901,9 @@ kernel void ink2_moe_nvfp4_gate_up(
     int pos = beg;
     while (pos < end) {
         const int nv = end - pos;
-        int src[4];
+        int src[5];
         #pragma unroll
-        for (int v = 0; v < 4; ++v) src[v] = rowmap[min(pos + v, end - 1)] / TOPK;
+        for (int v = 0; v < 5; ++v) src[v] = rowmap[min(pos + v, end - 1)] / TOPK;
         if (nv == 1) {
             float acc[1][4];
             ink2_nvfp4_tile<K, 1, 16>(x, src, wr, sr, KW, KG, lane, acc);
@@ -1949,7 +1949,7 @@ kernel void ink2_moe_nvfp4_gate_up(
                 }
             }
             pos += 3;
-        } else {
+        } else if (nv == 4) {
             float acc[4][4];
             ink2_nvfp4_tile<K, 4, 16>(x, src, wr, sr, KW, KG, lane, acc);
             if (lane == 0u) {
@@ -1965,6 +1965,22 @@ kernel void ink2_moe_nvfp4_gate_up(
                 }
             }
             pos += 4;
+        } else {
+            float acc[5][4];
+            ink2_nvfp4_tile<K, 5, 16>(x, src, wr, sr, KW, KG, lane, acc);
+            if (lane == 0u) {
+                #pragma unroll
+                for (int v = 0; v < 5; ++v) {
+                    const float gv0 = float(bfloat16_t(acc[v][0] * inv));
+                    const float uv0 = float(bfloat16_t(acc[v][1] * inv));
+                    const float gv1 = float(bfloat16_t(acc[v][2] * inv));
+                    const float uv1 = float(bfloat16_t(acc[v][3] * inv));
+                    device half* dst = act + ulong(pos + v) * ulong(I) + ulong(row0 >> 1);
+                    dst[0] = half(bfloat16_t((metal::precise::tanh(gv0 / gcap) * gcap * ink2_sigmoid(gv0)) * (metal::precise::tanh(uv0 / ucap) * ucap)));
+                    dst[1] = half(bfloat16_t((metal::precise::tanh(gv1 / gcap) * gcap * ink2_sigmoid(gv1)) * (metal::precise::tanh(uv1 / ucap) * ucap)));
+                }
+            }
+            pos += 5;
         }
     }
 }
@@ -2005,10 +2021,10 @@ kernel void ink2_moe_nvfp4_down(
     int pos = beg;
     while (pos < end) {
         const int nv = end - pos;
-        int src[4];
-        int dst_p[4];
+        int src[5];
+        int dst_p[5];
         #pragma unroll
-        for (int v = 0; v < 4; ++v) {
+        for (int v = 0; v < 5; ++v) {
             const int p = min(pos + v, end - 1);
             src[v] = p;
             dst_p[v] = rowmap[p];
@@ -2052,7 +2068,7 @@ kernel void ink2_moe_nvfp4_down(
                 }
             }
             pos += 3;
-        } else {
+        } else if (nv == 4) {
             float acc[4][4];
             ink2_nvfp4_tile<K, 4, 8>(act, src, wr, sr, KW, KG, lane, acc);
             if (lane == 0u) {
@@ -2066,6 +2082,20 @@ kernel void ink2_moe_nvfp4_down(
                 }
             }
             pos += 4;
+        } else {
+            float acc[5][4];
+            ink2_nvfp4_tile<K, 5, 8>(act, src, wr, sr, KW, KG, lane, acc);
+            if (lane == 0u) {
+                #pragma unroll
+                for (int v = 0; v < 5; ++v) {
+                    device bfloat16_t* dst = pair_out + ulong(dst_p[v]) * ulong(N) + ulong(row0);
+                    dst[0] = bfloat16_t(acc[v][0] * inv);
+                    dst[1] = bfloat16_t(acc[v][1] * inv);
+                    dst[2] = bfloat16_t(acc[v][2] * inv);
+                    dst[3] = bfloat16_t(acc[v][3] * inv);
+                }
+            }
+            pos += 5;
         }
     }
 }
