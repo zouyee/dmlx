@@ -1929,15 +1929,27 @@ int qwen38_native_prefill_chunk(
                 PF_BARRIER();
 
                 uint32_t sdpa_params[3] = { S_u32, (uint32_t)as->old_kv_len, (uint32_t)as->kv_cap };
-                [enc setComputePipelineState:eng->p_attn_pf_sdpa_gate];
-                [enc setBuffer:eng->pf_attn_q offset:0 atIndex:0];
-                [enc setBuffer:attn_k[ai].buf offset:attn_k[ai].offset atIndex:1];
-                [enc setBuffer:attn_v[ai].buf offset:attn_v[ai].offset atIndex:2];
-                [enc setBuffer:eng->pf_attn_q_lin offset:0 atIndex:3];
-                [enc setBuffer:eng->pf_attn_gated offset:0 atIndex:4];
-                [enc setBytes:sdpa_params length:sizeof(sdpa_params) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(4, (NSUInteger)S, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (eng->p_attn_pf_sdpa_gate_bm2 && S_u32 >= 8u) {
+                    [enc setComputePipelineState:eng->p_attn_pf_sdpa_gate_bm2];
+                    [enc setBuffer:eng->pf_attn_q offset:0 atIndex:0];
+                    [enc setBuffer:attn_k[ai].buf offset:attn_k[ai].offset atIndex:1];
+                    [enc setBuffer:attn_v[ai].buf offset:attn_v[ai].offset atIndex:2];
+                    [enc setBuffer:eng->pf_attn_q_lin offset:0 atIndex:3];
+                    [enc setBuffer:eng->pf_attn_gated offset:0 atIndex:4];
+                    [enc setBytes:sdpa_params length:sizeof(sdpa_params) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(4, (NSUInteger)((S_u32 + 1u) / 2u), 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:eng->p_attn_pf_sdpa_gate];
+                    [enc setBuffer:eng->pf_attn_q offset:0 atIndex:0];
+                    [enc setBuffer:attn_k[ai].buf offset:attn_k[ai].offset atIndex:1];
+                    [enc setBuffer:attn_v[ai].buf offset:attn_v[ai].offset atIndex:2];
+                    [enc setBuffer:eng->pf_attn_q_lin offset:0 atIndex:3];
+                    [enc setBuffer:eng->pf_attn_gated offset:0 atIndex:4];
+                    [enc setBytes:sdpa_params length:sizeof(sdpa_params) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(4, (NSUInteger)S, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
                 PF_BARRIER();
 
                 encode_qmm_prefill(enc, eng, eng->pf_attn_gated, &lb->attn_o, eng->pf_branch, S_u32);

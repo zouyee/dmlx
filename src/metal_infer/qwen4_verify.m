@@ -384,7 +384,7 @@ static void enc_qmm_prefill(
         [enc setBytes:&M length:sizeof(uint32_t) atIndex:5];
         [enc setBytes:&K length:sizeof(uint32_t) atIndex:6];
         [enc setBytes:&N length:sizeof(uint32_t) atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(N / 16u, (M + 31u) >> 5u, 1)
+        [enc dispatchThreadgroups:MTLSizeMake((M + 31u) >> 5u, N / 16u, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;
     }

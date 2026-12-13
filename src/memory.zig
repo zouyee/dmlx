@@ -169,8 +169,8 @@ pub fn adaptiveCacheClearThresholdBytes() usize {
     }
     const total = getSystemMemoryBytes();
     if (total == 0 or total >= 60 * gib) return 8 * gib;
-    if (total >= 30 * gib) return 4 * gib;
-    if (total >= 22 * gib) return 3 * gib;
+    if (total >= 30 * gib) return 2 * gib;
+    if (total >= 22 * gib) return 2 * gib;
     return 2 * gib;
 }
 

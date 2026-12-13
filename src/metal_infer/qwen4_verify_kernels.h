@@ -4091,7 +4091,7 @@ kernel void q4_qmm_tile32(
     const uint qid = lane >> 2u;
     const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
     const uint fn_ = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
-    const uint m_base = tgid.y * 32u;
+    const uint m_base = tgid.x * 32u;
     const uint r0a = m_base + fn_;
     const uint r1a = m_base + fn_ + 1u;
     const uint r0b = m_base + 8u + fn_;
@@ -4114,7 +4114,7 @@ kernel void q4_qmm_tile32(
     const int per = groups >> 2;
     const long row_bytes = (long)(K >> 1u);
     const int g_begin = int(sg) * per;
-    const long nbase = (long)tgid.x * 16;
+    const long nbase = (long)tgid.y * 16;
     const long r0_row = nbase + (long)fm;
 
     float2 out0a = float2(0.0f), out1a = float2(0.0f);
