@@ -83,11 +83,72 @@ Coding agents prepend a large static system prompt + tool schema (`pi` ~1.5K, `c
 
 ---
 
-## 5. New-Model Coding-Agent Readiness Checklist
+## 5. First-Principles Apple Silicon Performance Playbook (Roofline-Driven, Model-Agnostic)
+
+Never optimize blindly by chasing competitor numbers. Every model adaptation should be diagnosed and engineered from Apple Silicon hardware rooflines first, using the same model-agnostic architectural patterns across dense, MoE, hybrid GDN/linear-attention, and Loop-Transformer architectures.
+
+### 5.1. Roofline-First Diagnosis (Measure Hardware Bounds Before Coding)
+
+Compute two hardware lower bounds for the target chip (e.g., M4 Pro: `273 GB/s` DRAM BW, `~220 GB/s` real Q4 streaming BW, `6.09 TFLOPS` BF16 peak):
+
+- **Decode / Speculative Verify lower bound**:
+  `T_verify_min = active_weight_bytes / real_dram_bw`
+  - Example: `6.5 GB` active Q4 weights / `220 GB/s` = `29.5 ms`. When measured verify is within `1.0–1.15×` of `T_verify_min`, single-step weight bandwidth is saturated; further gains come from increasing accepted tokens per verify (`E[t]`), weight-shared pair batching (`4 + 4`), or shrinking active bytes (quantization), not micro-tuning inner loops.
+- **Prefill lower bound**:
+  `T_prefill_min = max(2 * active_params * S / bf16_tflops, active_weight_bytes / real_dram_bw)`
+  - When measured prefill is `> 1.5×` above `T_prefill_min`, profile per-stage wall time (`embed / QKV / attn / MoE / norm / ANE / sync / restoreState`) to locate the exact bottleneck: MLX graph fallback, redundant weight reads across small chunks, unfused intermediate DRAM traffic, unaligned tile padding, or serial host/GPU sync stalls.
+
+### 5.2. Prefill Architecture Tiers: Native Metal Single-CB vs. Two-Step Metal 4.0 MPP + ANE
+
+Different prompt lengths sit on opposite sides of the compute/bandwidth knee and require distinct dispatch paths:
+
+1. **Short Cold Prompts & Warm Suffixes (`S <= 512..768` tokens) -> Native Metal Single-CB Chunked Prefill (`chunk <= 64`)**:
+   - Eliminates MLX graph construction, command-buffer submission overhead, and per-layer synchronization.
+   - At `S <= 64`, one command buffer per chunk keeps short cold TTFT (`140–230 ms`) and warm-suffix TTFT (`45–120 ms` on 2K context) close to the weight-read roofline.
+   - **Critical cold-length gate**: Never send multi-thousand-token cold prompts (`S > 768`) through `chunk = 64` native prefill on large MoE/dense models — `2048 / 64 = 32` chunks reads all weights 32× instead of 2×. Switch cold prompts above the crossover (`~768` tokens) to the two-step ANE + GPU large-chunk path (`chunk = 1024..2560`).
+2. **Long Cold Prompts (`S > 768` tokens) -> Metal 4.0 MPP Double-Buffered GEMM + Tile-Aligned ANE Split**:
+   - **Double-buffered Metal 4.0 `mpp::tensor_ops::matmul2d` (`BM = 64, BN = 64`)**: Double-buffer shared-memory tiles `Bs[2][64 * 64]` (16 KB, 1 threadgroup barrier per group) to hit `~6.01 TFLOPS` (`98.7%` of M4 Pro BF16 peak) on dense prefill projections (`S >= 64`).
+   - **Tile-aligned ANE/GPU split**: When splitting a prefill chunk into Half A (GPU) and Half B (ANE), align Half A down to a `BM = 64` tile multiple (`na = (na / 64) * 64`) whenever naive halving wastes an extra 64-row tile (e.g., `320 + 363 = 11` tiles vs. `342 + 341 = 12` tiles, saving `8.3%` FLOPs).
+   - **Apple ANE operational constraints**:
+     - ANE IOSurface row counts must be multiples of 64 (64-byte alignment); pad internally and slice outputs cleanly.
+     - Keep `ane_split_prepare` serial — concurrent weight staging thrashes unified DRAM bandwidth.
+     - Set the ANE split queue watchdog timeout high enough to cover full multi-layer chunk wall time (`>= 20s`, never `2s`): a short watchdog falsely triggers `error.AneSplitQueue` on `> 700`-token dense chunks and permanently disables ANE offload for the rest of the process lifetime.
+   - **Two-step chunking (`forwardAneTwoStepChunk`)**: Overlap ANE dense projections of Half B with GPU attention/MoE of Half A using `MTLSharedEvent` synchronization, keeping ANE engines resident across requests.
+
+### 5.3. MoE Sorted-Dispatch Fusion & Progressive `CopyIndex`
+
+- **Sorted MoE Prefill Fusion**:
+  1. Fuse `sort_prep` into a single pass computing O(N) inverse permutation, `eids`, and `source_rows` (eliminating a second radix `argsort`).
+  2. Pass `lhs_indices` directly into `mlx_gather_qmm` (eliminating the `x_sorted` materialization copy).
+  3. Fuse interleaved SwiGLU (`gate` + `up`) and fuse `unsort + weighted combine` into one reduction kernel to eliminate intermediate `[S * top_k, H]` DRAM round-trips.
+- **Progressive `CopyIndex` Ramp-Up (`7 -> 15 -> 31 -> 63`)**:
+  - Long contexts (`8K–32K+`) contain frequent accidental 6–8 token n-gram collisions. Jumping directly to `sg64` on the first match wastes a `~134 ms` verify pass when the continuation diverges.
+  - Start `CopyIndex` speculative draft length at `7` and ramp `7 -> 15 -> 31 -> 63` only on consecutive full accepts (`src/engine/engine_loop.zig`).
+
+### 5.4. Long-Context (2K–32K+) Scaling Invariants
+
+Every new model must satisfy these five invariants to prevent silent performance collapse or accuracy corruption beyond 2K tokens:
+
+1. **No hidden 4K caps**: Keep `mtp_serial_max_prompt >= 32768`, DSpine/DFlash2 RAM tap/KV caches `>= 16384`, and never cap native warm-suffix prefill at `2048`/`4096` (gate on *suffix length* `ids.len <= 128`, not total context length).
+2. **Multi-chunk system-prompt boundary detection**: Search for `<|im_end|>` / `<|end_message|>` across **all** prefill chunks until `!sys_snapped`, not only on `pos == 0`, so `> 4K` system prompts snapshot cleanly.
+3. **Two-segment zero-copy prefix KV + Native Sparse Attention in BOTH verify AND warm prefill**:
+   - Keep `prefix_k/v` read-only and append `tail_k/v` in-place (`refcount == 1`).
+   - Wire native sparse/QSA attention (e.g., `p_qsa_norm_rope -> p_qsa_block_scores -> p_qsa_topk_blocks -> p_full_qsa_sdpa_split -> p_full_qsa_sdpa_merge` with causal-chain `b_row_parent` and 64-bit `anc_mask` for `S <= 64`) into `native_prefill_chunk` whenever `qsa_n_complete > qsa_block_topk`, not only in `verify_tree`.
+   - Avoid per-layer `raw_k` slice evals during `restoreState` on 8K–16K prefix hits; batch or defer metadata slicing so warm TTFT stays bound by the suffix prefill (`< 150 ms`).
+4. **Full-window drafter KV ring snapshots in prefix slots**:
+   - For multi-layer drafters (e.g., 5-layer DFlash2 with `ring_slots = 256`), snapshot the full `ring_k[L]`, `ring_v[L]`, and `ring_pos` (~2.5 MB) directly inside `MtpTapSlot` and restore via `0.15 ms` `memcpy` (`restoreDf2RingFromSlot`) rather than replaying sequential `observe_decode` CBs or saving truncated tap rows (`64/256` leaves 192 zero-filled slots when `ring.fed > 256` and collapses acceptance from `~57%` to `~20%`).
+5. **Mandatory Long-Context Dual-Needle Recall Gate**:
+   - Short (`<= 512`-token) parity tests do **not** catch half-split KV/RoPE parameter mismatches or recurrent-state grid bugs that only trigger when `seq_len > chunk_half`.
+   - Always test **dual-needle recall** at **2K and 8K+** with `PRIMARY_KEY` near token `~10` (Half A) and `SECONDARY_KEY` near token `N - 20` (Half B), verifying exact recall of both keys on both cold and warm-prefix requests.
+
+---
+
+## 6. New-Model Coding-Agent Readiness Checklist
 
 Before shipping a new model or drafter in `dmlx`:
 
 1. **Drafter discovery**: Document and verify `--speculative-mtp 7` auto-discovery (and explicit override env vars such as `DMLX_QWEN4_DFLASH2_DIR`, `DMLX_QWEN38_DFLASH2_DIR`, `DMLX_QWEN38_MTP_DIR`).
 2. **Verify sampled speculative engagement**: Check server logs on a `temperature > 0` request — confirm **no** `drafter is greedy-only` fallback, `draft` `< 4ms/round`, and no `slower than plain` bailouts.
-3. **Verify multi-turn + cross-session PrefixCache hits**: Confirm `[...] prefix cache HIT` on turns 2..N and `sys-prompt prefix cache HIT` on fresh task starts.
-4. **Run the reproducible E2E harness** (`benchmarks/pi_agent_bench/run_pi_bench.py`) for both `--harness pi` and `--harness codex`, and save `report.json` under `artifacts/`.
+3. **Verify multi-turn + cross-session PrefixCache hits (short & long context)**: Confirm `[...] prefix cache HIT` on turns 2..N, `sys-prompt prefix cache HIT` on fresh task starts, and fast warm-suffix TTFT + full drafter acceptance at **2K and 8K+**.
+4. **Long-context dual-needle recall gate**: Confirm exact recall of both `PRIMARY_KEY` (Half A) and `SECONDARY_KEY` (Half B) at **2K and 8K+** on both cold and warm-suffix requests.
+5. **Run the reproducible E2E harness** (`benchmarks/pi_agent_bench/run_pi_bench.py`) for both `--harness pi` and `--harness codex`, and save `report.json` under `artifacts/`.

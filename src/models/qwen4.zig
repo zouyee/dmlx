@@ -5412,7 +5412,13 @@ pub const Qwen4ServingModel = struct {
                             }
                         }
                     }
-                    full_views[fi] = st.full.toNativeView(0, 0) orelse return null;
+                    var qsa_n_comp: i32 = 0;
+                    var qsa_btopk: i32 = 0;
+                    if (st.full.offset + s_i32 > fa.idx_budget and self.native_qsa_n_blocks[fi] > fa.idx_block_topk) {
+                        qsa_n_comp = self.native_qsa_n_blocks[fi];
+                        qsa_btopk = fa.idx_block_topk;
+                    }
+                    full_views[fi] = st.full.toNativeView(qsa_n_comp, qsa_btopk) orelse return null;
                     fi += 1;
                 },
             }
@@ -5504,6 +5510,10 @@ pub const Qwen4ServingModel = struct {
                     const fa = &layer.mixer.full;
                     self.states[li].full.offset += @intCast(step);
                     full_views[f_idx].old_kv_len = self.states[li].full.offset;
+                    if (self.states[li].full.offset > fa.idx_budget and self.native_qsa_n_blocks[f_idx] > fa.idx_block_topk) {
+                        full_views[f_idx].qsa_n_complete = self.native_qsa_n_blocks[f_idx];
+                        full_views[f_idx].qsa_block_topk = fa.idx_block_topk;
+                    }
                     if (pout.full_raw_k[f_idx]) |rk_ptr| {
                         if (qwen4_nv.qwen4_native_qsa_block_k_ptr(eng, @intCast(f_idx))) |bk_raw| {
                             const src_u16: [*]const u16 = @ptrCast(@alignCast(rk_ptr));

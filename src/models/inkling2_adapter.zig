@@ -83,12 +83,18 @@ const MtpTapSlot = struct {
     tap_rows: usize,
     fed: i64,
     logits_f32: ?[]f32 = null,
+    ring_k: ?[5][]u8 = null,
+    ring_v: ?[5][]u8 = null,
+    ring_pos: ?[]i64 = null,
     last_used: u64,
 
     fn deinit(self: *MtpTapSlot, allocator: std.mem.Allocator) void {
         allocator.free(self.tokens);
         allocator.free(self.tap_bf16);
         if (self.logits_f32) |lg| allocator.free(lg);
+        if (self.ring_k) |rk| for (rk) |b| allocator.free(b);
+        if (self.ring_v) |rv| for (rv) |b| allocator.free(b);
+        if (self.ring_pos) |rp| allocator.free(rp);
     }
 };
 
@@ -731,6 +737,37 @@ pub const Inkling2VTableAdapter = struct {
         return null;
     }
 
+    fn restoreDf2RingFromSlot(self: *Inkling2VTableAdapter, tap_slot: *const MtpTapSlot) bool {
+        const ring = if (self.req.df2_ctx) |*r| r else return false;
+        if (tap_slot.ring_k) |rk| {
+            if (tap_slot.ring_v) |rv| {
+                if (tap_slot.ring_pos) |rp| {
+                    var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
+                    if (ensureDf2RingReadyEx(ring, &self.req.df2_ring_ready, true, &rings) and rp.len == ring.pos.len) {
+                        var ok = true;
+                        for (0..5) |l| {
+                            if (rk[l].len != rings[l].nbytes or rv[l].len != rings[l].nbytes) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok) {
+                            for (0..5) |l| {
+                                @memcpy(@as([*]u8, @ptrCast(rings[l].k_ptr))[0..rings[l].nbytes], rk[l]);
+                                @memcpy(@as([*]u8, @ptrCast(rings[l].v_ptr))[0..rings[l].nbytes], rv[l]);
+                            }
+                            @memcpy(ring.pos, rp);
+                            ring.fed = tap_slot.fed;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        ring.fed = @max(0, tap_slot.fed - @as(i64, @intCast(tap_slot.tap_rows)));
+        return self.observeRawTapNative(tap_slot.tap_bf16.ptr, tap_slot.tap_rows);
+    }
+
     fn storeMtpTapSlot(self: *Inkling2VTableAdapter, prefix_tokens: []const u32, rows: Array, fed: i64, logits_opt: ?[]const f32) void {
         self.storeMtpTapSlotRange(prefix_tokens, rows, @intCast(rows.shape()[1]), fed, logits_opt);
     }
@@ -752,6 +789,55 @@ pub const Inkling2VTableAdapter = struct {
         const tok_copy = self.allocator.dupe(u32, prefix_tokens) catch return;
         errdefer self.allocator.free(tok_copy);
         const lg_copy: ?[]f32 = if (logits_opt) |lg| (self.allocator.dupe(f32, lg) catch null) else null;
+
+        // Snapshot live 5-layer DFlash2 KV ring (~2.5 MB) when it matches `fed`
+        // so warm prefix hits restore in 0.15ms via memcpy instead of 32 observe CBs.
+        var rk_opt: ?[5][]u8 = null;
+        var rv_opt: ?[5][]u8 = null;
+        var rp_opt: ?[]i64 = null;
+        if (self.df2_native) |eng| {
+            if (self.req.df2_ctx) |*ring| {
+                if (ring.fed == fed) {
+                    var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
+                    if (ensureDf2RingReadyEx(ring, &self.req.df2_ring_ready, true, &rings)) {
+                        df2_nv.dflash2_native_sync(eng);
+                        var rk_arr: [5][]u8 = undefined;
+                        var rv_arr: [5][]u8 = undefined;
+                        var built: usize = 0;
+                        var ok = true;
+                        for (0..5) |l| {
+                            rk_arr[l] = self.allocator.alloc(u8, rings[l].nbytes) catch {
+                                ok = false;
+                                break;
+                            };
+                            rv_arr[l] = self.allocator.alloc(u8, rings[l].nbytes) catch {
+                                self.allocator.free(rk_arr[l]);
+                                ok = false;
+                                break;
+                            };
+                            @memcpy(rk_arr[l], @as([*]const u8, @ptrCast(rings[l].k_ptr))[0..rings[l].nbytes]);
+                            @memcpy(rv_arr[l], @as([*]const u8, @ptrCast(rings[l].v_ptr))[0..rings[l].nbytes]);
+                            built += 1;
+                        }
+                        if (ok) {
+                            if (self.allocator.dupe(i64, ring.pos)) |rp| {
+                                rk_opt = rk_arr;
+                                rv_opt = rv_arr;
+                                rp_opt = rp;
+                            } else |_| {
+                                ok = false;
+                            }
+                        }
+                        if (!ok) {
+                            for (0..built) |l| {
+                                self.allocator.free(rk_arr[l]);
+                                self.allocator.free(rv_arr[l]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         self.mtp_tap_clock += 1;
         var target: usize = 0;
@@ -778,6 +864,9 @@ pub const Inkling2VTableAdapter = struct {
             .tap_rows = keep_rows,
             .fed = fed,
             .logits_f32 = lg_copy,
+            .ring_k = rk_opt,
+            .ring_v = rv_opt,
+            .ring_pos = rp_opt,
             .last_used = self.mtp_tap_clock,
         };
     }
@@ -1264,9 +1353,7 @@ pub const Inkling2VTableAdapter = struct {
                                 }
                             }
                         }
-                        var ring = &self.req.df2_ctx.?;
-                        ring.fed = @max(0, tap_slot.fed - @as(i64, @intCast(tap_slot.tap_rows)));
-                        if (self.observeRawTapNative(tap_slot.tap_bf16.ptr, tap_slot.tap_rows)) {
+                        if (self.restoreDf2RingFromSlot(tap_slot)) {
                             self.req.start_pos = ids.len;
                             const f_shape = [_]i32{@intCast(cached_lg.len)};
                             const fl = Array.fromHandle(c.c.mlx_array_new_data(cached_lg.ptr, &f_shape, 1, c.c.MLX_FLOAT32));
@@ -1284,9 +1371,7 @@ pub const Inkling2VTableAdapter = struct {
                 if (self.findMtpTapSlot(entry_tokens)) |tap_slot| {
                     self.model.active.reset();
                     const restored = try self.prefix.restore(idx, self.model.active);
-                    var ring = &self.req.df2_ctx.?;
-                    ring.fed = @max(0, tap_slot.fed - @as(i64, @intCast(tap_slot.tap_rows)));
-                    if (self.observeRawTapNative(tap_slot.tap_bf16.ptr, tap_slot.tap_rows)) {
+                    if (self.restoreDf2RingFromSlot(tap_slot)) {
                         var tap = try inkling2.HiddenTap.init(self.allocator, tap_ids);
                         var tap_consumed = false;
                         errdefer if (!tap_consumed) tap.deinit();

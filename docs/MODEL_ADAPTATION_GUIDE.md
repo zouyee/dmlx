@@ -64,12 +64,14 @@ Every production model + drafter in `dmlx` must follow the **Native Metal + ANE*
    - Share `MTLDevice`, `MTLCommandQueue`, and `lm_head` buffers from the native verify engine via `<arch>_native_get_shared_ctx` to avoid duplicate ~230 MB `lm_head` residency and cross-queue sync stalls.
    - Fuse QKV projections (`df2_qkv_qmm_k2048` / `_m16`), QK norm + RoPE (`df2_qk_norm_rope_fused`), and 3D `gid.z` 2-slot conv prepare/finish dispatches to minimize command-encoder launch count.
    - Keep host tree selection zero-alloc with lazy bf16 codebook reads (`selectTreeBestFirstHostDirect`, SIMD `@Vector(8, f32)` dot product) instead of eagerly gathering all `P * K` candidates per round.
-3. **ANE offload (`src/metal_infer/<arch>_ane.m`) — Prefill only**:
-   - **Scope**: Offload compute-bound dense projections during **prefill** (`seq_len >= ane_min_tokens`, e.g., `in_proj`, `o_proj`, shared expert) to resident CoreML/ANE int8 IOSurface programs with `MTLSharedEvent` GPU↔ANE overlap, verifying relative RMS error (`rel_rms < 0.03`) and prefill TTFT speedup on 2K/8K prompts.
-   - **Why prefill-only**: Decode (`L = 1..8`) is DRAM-bandwidth bound on the same unified memory bus shared by GPU and ANE, and ANE int8 weights are 2× larger than 4-bit GPU weights — never offload small-batch decode to ANE.
-   - **Loop/shared-layer bonus**: For Loop Transformers (e.g., Inkling2 physical layers `4..19` visited 2–3× per prefill), cache/reuse the requantized int8 weights across visits.
-   - Keep ANE engines resident across requests so prefill offload has zero reload latency.
-4. **KV quantization**:
+3. **Prefill Tiering, Metal 4.0 MPP + ANE Offload (`src/metal_infer/<arch>_ane.m`, `ane_split.m`)**:
+   - **Roofline-first**: Compute the chip's decode BW lower bound (`active_weight_bytes / real_dram_bw`) and prefill FLOP/BW lower bound before tuning. See [AGENT_E2E_OPTIMIZATION.md §5](AGENT_E2E_OPTIMIZATION.md#5-first-principles-apple-silicon-performance-playbook-roofline-driven-model-agnostic) for the complete model-agnostic playbook.
+   - **Short & warm-suffix tier (`S <= 512..768`)**: Route short cold prompts and `<= 128`-token warm suffixes (at any context length, including `8K–32K+`) through single-CB native Metal chunked prefill (`chunk <= 64`) with native sparse/QSA attention enabled when `qsa_n_complete > qsa_block_topk`.
+   - **Long cold tier (`S > 768`)**: Route long cold prompts through two-step GPU + ANE large chunks (`1024..2560` tokens) using double-buffered Metal 4.0 `mpp::tensor_ops::matmul2d` (`BM=64, BN=64`), `BM=64` tile-aligned GPU/ANE splits, 64-row ANE alignment, serial `ane_split_prepare`, and a `>= 20s` ANE queue watchdog timeout.
+   - **Why prefill-only for ANE**: Decode (`L = 1..8`) is DRAM-bandwidth bound on the same unified memory bus shared by GPU and ANE, and ANE int8 weights are 2× larger than 4-bit GPU weights — never offload small-batch decode to ANE.
+   - **Loop/shared-layer bonus**: For Loop Transformers (e.g., Inkling2 physical layers `4..19` visited 2–3× per prefill), cache/reuse the requantized int8 weights across visits. Keep ANE engines resident across requests.
+4. **Long-Context (2K–32K+) & Drafter Prefix Snapshots**:
+   - Remove 4K caps (`mtp_serial_max_prompt >= 32768`, drafter tap/KV caches `>= 16384`), scan all prefill chunks for `<|im_end|>`/`<|end_message|>` until `!sys_snapped`, and snapshot the full drafter KV ring (e.g., 5-layer DFlash2 `ring_k/v`) inside prefix slots (`0.15 ms` memcpy restore) rather than truncated tap rows.
    - Support 8-bit or 4-bit KV slabs (`DMLX_QWEN4_KV_BITS=8` / `--kv-bits 4`) so 128K–256K contexts fit cleanly in 32–48 GB unified memory.
 
 ---
@@ -79,4 +81,5 @@ Every production model + drafter in `dmlx` must follow the **Native Metal + ANE*
 1. **Formatting & Unit Tests**: `zig fmt --check` and `zig build test` (all pass, zero regressions).
 2. **Kernel Tests** (if any `.m` / `.metal` file changed): `bash scripts/run_kernel_tests.sh`.
 3. **Greedy Throughput & Prefill Parity**: `make benchmark` (2K/8K prefill + 4-case decode GMean + Peak RSS).
-4. **Coding Agent E2E Matrix**: Run `benchmarks/pi_agent_bench/run_pi_bench.py` on both `--harness pi` and `--harness codex` (`--thinking low`), verify `4/4` pass rate, multi-turn + system-prompt PrefixCache hits, and zero `503` memory-guard rejections.
+4. **Long-Context Dual-Needle Recall & Warm-Suffix Gate**: Verify exact recall of both `PRIMARY_KEY` (token `~10`, Half A) and `SECONDARY_KEY` (token `N - 20`, Half B) at **2K and 8K+** on both cold and warm-suffix prefix-hit requests, confirming full drafter acceptance (no ring truncation or `CopyIndex` `sg64` spikes).
+5. **Coding Agent E2E Matrix**: Run `benchmarks/pi_agent_bench/run_pi_bench.py` on both `--harness pi` and `--harness codex` (`--thinking low`), verify `4/4` pass rate, multi-turn + system-prompt PrefixCache hits, and zero `503` memory-guard rejections.
