@@ -1301,8 +1301,13 @@ fn pagedKvConfig() ?qsa_paged.PagedConfig {
 }
 
 pub const FullAttnState = struct {
-    k_cache: ?Array = null, // [1, Hkv, kv_cap, D] bf16 pre-allocated slab
-    v_cache: ?Array = null, // [1, Hkv, kv_cap, D] bf16 pre-allocated slab
+    k_cache: ?Array = null, // [1, Hkv, kv_cap, D] bf16 private mutable tail slab
+    v_cache: ?Array = null, // [1, Hkv, kv_cap, D] bf16 private mutable tail slab
+    // Optional read-only shared prefix KV segment [0, prefix_len).
+    // Never mutated in place; private writes land in k_cache/v_cache at [0, offset - prefix_len).
+    prefix_k: ?Array = null, // [1, Hkv, prefix_cap, D] bf16 (read-only shared)
+    prefix_v: ?Array = null, // [1, Hkv, prefix_cap, D] bf16 (read-only shared)
+    prefix_len: i32 = 0,
     // Optional 8-bit affine QSA KV slabs (DMLX_QWEN4_KV_BITS=8, group_size=64, -46.88% KV RAM)
     k_q: ?Array = null, // [1, Hkv, kv_cap, D/4] uint32
     k_s: ?Array = null, // [1, Hkv, kv_cap, D/64] bf16
@@ -1317,9 +1322,140 @@ pub const FullAttnState = struct {
     qsa: qsa_mod.QsaIndexerState = .{},
     offset: i32 = 0,
 
+    pub fn tailLen(self: *const FullAttnState) i32 {
+        return self.offset - self.prefix_len;
+    }
+
+    /// Ensures the private mutable tail slabs (`k_cache`/`v_cache`) hold at least
+    /// `tailLen() + extra_tokens` tokens. Returns true if slabs were allocated or grown.
+    pub fn ensureTailCap(
+        self: *FullAttnState,
+        allocator: std.mem.Allocator,
+        ctx: EagerContext,
+        n_kv_heads: i32,
+        head_dim: i32,
+        extra_tokens: i32,
+        dt: array_mod.Dtype,
+    ) !bool {
+        const tail_off = self.offset - self.prefix_len;
+        const tail_need = tail_off + extra_tokens;
+        if (self.k_cache != null and tail_need <= self.kv_cap) return false;
+        var new_cap: i32 = if (self.kv_cap == 0) 1024 else self.kv_cap * 2;
+        while (new_cap < tail_need) new_cap *= 2;
+        var nk = try Array.zeros(allocator, &[_]i32{ 1, n_kv_heads, new_cap, head_dim }, dt);
+        errdefer nk.deinit();
+        var nv = try Array.zeros(allocator, &[_]i32{ 1, n_kv_heads, new_cap, head_dim }, dt);
+        errdefer nv.deinit();
+        if (self.k_cache) |*old_k| {
+            if (tail_off > 0) {
+                var ok_v = try ops.slice(ctx, old_k.*, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, n_kv_heads, tail_off, head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                defer ok_v.deinit();
+                const uk = try shape_mod.sliceUpdate(ctx, nk, ok_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, n_kv_heads, tail_off, head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                nk.deinit();
+                nk = uk;
+                var ov_v = try ops.slice(ctx, self.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, n_kv_heads, tail_off, head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                defer ov_v.deinit();
+                const uv = try shape_mod.sliceUpdate(ctx, nv, ov_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, n_kv_heads, tail_off, head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                nv.deinit();
+                nv = uv;
+            }
+            old_k.deinit();
+            self.v_cache.?.deinit();
+        }
+        self.k_cache = nk;
+        self.v_cache = nv;
+        self.kv_cap = new_cap;
+        return true;
+    }
+
+    pub fn toNativeView(self: *const FullAttnState, qsa_n_comp: i32, qsa_btopk: i32) ?qwen4_nv.Qwen4FullStateView {
+        const kp = c.c.mlx_array_data_uint8(self.k_cache.?.inner) orelse return null;
+        const vp = c.c.mlx_array_data_uint8(self.v_cache.?.inner) orelse return null;
+        var view: qwen4_nv.Qwen4FullStateView = .{
+            .k_slab_ptr = @constCast(kp),
+            .v_slab_ptr = @constCast(vp),
+            .slab_nbytes = c.c.mlx_array_nbytes(self.k_cache.?.inner),
+            .old_kv_len = self.offset,
+            .kv_cap = self.kv_cap,
+            .qsa_n_complete = qsa_n_comp,
+            .qsa_block_topk = qsa_btopk,
+        };
+        if (self.prefix_len > 0) {
+            const pk = self.prefix_k orelse return null;
+            const pv = self.prefix_v orelse return null;
+            view.prefix_k_ptr = c.c.mlx_array_data_uint8(pk.inner) orelse return null;
+            view.prefix_v_ptr = c.c.mlx_array_data_uint8(pv.inner) orelse return null;
+            view.prefix_nbytes = c.c.mlx_array_nbytes(pk.inner);
+            view.prefix_len = self.prefix_len;
+            view.prefix_cap = pk.shape()[2];
+        }
+        return view;
+    }
+
+    /// Promotes active KV tokens [0, offset) into an immutable read-only prefix segment.
+    /// Zero-copy when prefix_len == 0; merges prefix+tail only when extending an existing prefix.
+    /// Returns true if new arrays were constructed and need evaluation.
+    pub fn materializePrefix(self: *FullAttnState, ctx: EagerContext) !bool {
+        if (self.offset <= 0 or self.k_q != null or self.paged != null) return false;
+        if (self.prefix_len == 0) {
+            if (self.k_cache == null or self.v_cache == null) return false;
+            self.prefix_k = self.k_cache;
+            self.prefix_v = self.v_cache;
+            self.prefix_len = self.offset;
+            self.k_cache = null;
+            self.v_cache = null;
+            self.kv_cap = 0;
+            return false;
+        }
+        const tail_len = self.offset - self.prefix_len;
+        if (tail_len <= 0) {
+            if (self.k_cache) |*k| k.deinit();
+            if (self.v_cache) |*v| v.deinit();
+            self.k_cache = null;
+            self.v_cache = null;
+            self.kv_cap = 0;
+            return false;
+        }
+        const pk = self.prefix_k.?;
+        const pv = self.prefix_v.?;
+        const sh = pk.shape();
+        var pk_sl = try ops.slice(ctx, pk, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ sh[0], sh[1], self.prefix_len, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+        defer pk_sl.deinit();
+        var tk_sl = try ops.slice(ctx, self.k_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ sh[0], sh[1], tail_len, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+        defer tk_sl.deinit();
+        var merged_k = try shape_mod.concatenateAxis(ctx, &[_]Array{ pk_sl, tk_sl }, 2);
+        errdefer merged_k.deinit();
+        const ck = try shape_mod.contiguous(ctx, merged_k);
+        merged_k.deinit();
+        errdefer ck.deinit();
+
+        var pv_sl = try ops.slice(ctx, pv, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ sh[0], sh[1], self.prefix_len, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+        defer pv_sl.deinit();
+        var tv_sl = try ops.slice(ctx, self.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ sh[0], sh[1], tail_len, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+        defer tv_sl.deinit();
+        var merged_v = try shape_mod.concatenateAxis(ctx, &[_]Array{ pv_sl, tv_sl }, 2);
+        errdefer merged_v.deinit();
+        const cv = try shape_mod.contiguous(ctx, merged_v);
+        merged_v.deinit();
+
+        self.prefix_k.?.deinit();
+        self.prefix_v.?.deinit();
+        self.k_cache.?.deinit();
+        self.v_cache.?.deinit();
+        self.prefix_k = ck;
+        self.prefix_v = cv;
+        self.prefix_len = self.offset;
+        self.k_cache = null;
+        self.v_cache = null;
+        self.kv_cap = 0;
+        return true;
+    }
+
     pub fn deinit(self: *FullAttnState) void {
         if (self.k_cache) |*k| k.deinit();
         if (self.v_cache) |*v| v.deinit();
+        if (self.prefix_k) |*k| k.deinit();
+        if (self.prefix_v) |*v| v.deinit();
         if (self.k_q) |*a| a.deinit();
         if (self.k_s) |*a| a.deinit();
         if (self.k_b) |*a| a.deinit();
@@ -1333,6 +1469,9 @@ pub const FullAttnState = struct {
         self.qsa.deinit();
         self.k_cache = null;
         self.v_cache = null;
+        self.prefix_k = null;
+        self.prefix_v = null;
+        self.prefix_len = 0;
         self.k_q = null;
         self.k_s = null;
         self.k_b = null;
@@ -1636,11 +1775,24 @@ pub const Qwen4FullAttn = struct {
                 errdefer allocator.destroy(p);
                 p.* = try qsa_paged.Qwen4PagedKV.init(allocator, pcfg);
                 errdefer p.deinit();
-                // If state was restored from a legacy slab prefix snapshot, hydrate `paged` seamlessly.
-                if (state.offset > 0 and state.k_cache != null and state.v_cache != null) {
-                    var k_prev = try ops.slice(ctx, state.k_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.offset, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                // If state was restored from a legacy slab or shared-prefix snapshot, hydrate `paged` seamlessly.
+                if (state.prefix_len > 0 and state.prefix_k != null and state.prefix_v != null) {
+                    var kp_prev = try ops.slice(ctx, state.prefix_k.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.prefix_len, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                    defer kp_prev.deinit();
+                    var vp_prev = try ops.slice(ctx, state.prefix_v.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.prefix_len, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                    defer vp_prev.deinit();
+                    try p.appendTokens(ctx, kp_prev, vp_prev, false);
+                    state.prefix_k.?.deinit();
+                    state.prefix_v.?.deinit();
+                    state.prefix_k = null;
+                    state.prefix_v = null;
+                }
+                const tail_prev = state.offset - state.prefix_len;
+                state.prefix_len = 0;
+                if (tail_prev > 0 and state.k_cache != null and state.v_cache != null) {
+                    var k_prev = try ops.slice(ctx, state.k_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, tail_prev, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
                     defer k_prev.deinit();
-                    var v_prev = try ops.slice(ctx, state.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.offset, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                    var v_prev = try ops.slice(ctx, state.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, tail_prev, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
                     defer v_prev.deinit();
                     try p.appendTokens(ctx, k_prev, v_prev, false);
                     state.k_cache.?.deinit();
@@ -1738,37 +1890,13 @@ pub const Qwen4FullAttn = struct {
                 pair[0].* = up;
             }
         } else {
-            if (state.k_cache == null or need > state.kv_cap) {
-                var new_cap: i32 = if (state.kv_cap == 0) 1024 else state.kv_cap * 2;
-                while (new_cap < need) new_cap *= 2;
-                var nk = try Array.zeros(allocator, &[_]i32{ 1, self.n_kv_heads, new_cap, self.head_dim }, dt);
-                errdefer nk.deinit();
-                var nv = try Array.zeros(allocator, &[_]i32{ 1, self.n_kv_heads, new_cap, self.head_dim }, dt);
-                errdefer nv.deinit();
-                if (state.k_cache) |*old_k| {
-                    if (state.offset > 0) {
-                        var ok_v = try ops.slice(ctx, old_k.*, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.offset, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                        defer ok_v.deinit();
-                        const uk = try shape_mod.sliceUpdate(ctx, nk, ok_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.offset, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                        nk.deinit();
-                        nk = uk;
-                        var ov_v = try ops.slice(ctx, state.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.offset, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                        defer ov_v.deinit();
-                        const uv = try shape_mod.sliceUpdate(ctx, nv, ov_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.offset, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                        nv.deinit();
-                        nv = uv;
-                    }
-                    old_k.deinit();
-                    state.v_cache.?.deinit();
-                }
-                state.k_cache = nk;
-                state.v_cache = nv;
-                state.kv_cap = new_cap;
-            }
-            const up_k = try shape_mod.sliceUpdate(ctx, state.k_cache.?, k_rope, &[_]i32{ 0, 0, state.offset, 0 }, &[_]i32{ 1, self.n_kv_heads, need, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+            _ = try state.ensureTailCap(allocator, ctx, self.n_kv_heads, self.head_dim, s, dt);
+            const tail_off = state.offset - state.prefix_len;
+            const tail_need = tail_off + s;
+            const up_k = try shape_mod.sliceUpdate(ctx, state.k_cache.?, k_rope, &[_]i32{ 0, 0, tail_off, 0 }, &[_]i32{ 1, self.n_kv_heads, tail_need, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
             state.k_cache.?.deinit();
             state.k_cache = up_k;
-            const up_v = try shape_mod.sliceUpdate(ctx, state.v_cache.?, v_t, &[_]i32{ 0, 0, state.offset, 0 }, &[_]i32{ 1, self.n_kv_heads, need, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+            const up_v = try shape_mod.sliceUpdate(ctx, state.v_cache.?, v_t, &[_]i32{ 0, 0, tail_off, 0 }, &[_]i32{ 1, self.n_kv_heads, tail_need, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
             state.v_cache.?.deinit();
             state.v_cache = up_v;
         }
@@ -1909,6 +2037,23 @@ pub const Qwen4FullAttn = struct {
                     defer vd.deinit();
                     break :blk_vd try ops.astype(ctx, vd, dt);
                 };
+            } else if (state.prefix_len > 0) {
+                const tail_len = kv_len - state.prefix_len;
+                var pk_v = try ops.slice(ctx, state.prefix_k.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.prefix_len, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                defer pk_v.deinit();
+                var pv_v = try ops.slice(ctx, state.prefix_v.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.prefix_len, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                defer pv_v.deinit();
+                if (tail_len > 0) {
+                    var tk_v = try ops.slice(ctx, state.k_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, tail_len, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                    defer tk_v.deinit();
+                    var tv_v = try ops.slice(ctx, state.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, tail_len, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                    defer tv_v.deinit();
+                    k_view = try shape_mod.concatenateAxis(ctx, &[_]Array{ pk_v, tk_v }, 2);
+                    v_view = try shape_mod.concatenateAxis(ctx, &[_]Array{ pv_v, tv_v }, 2);
+                } else {
+                    k_view = try ops.copy(ctx, pk_v);
+                    v_view = try ops.copy(ctx, pv_v);
+                }
             } else {
                 k_view = try ops.slice(ctx, state.k_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, kv_len, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
                 v_view = try ops.slice(ctx, state.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, kv_len, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
@@ -3506,6 +3651,11 @@ pub const Qwen4ServingModel = struct {
                             }
                         },
                         .full => {
+                            if (st.full.prefix_k) |*pk| pk.deinit();
+                            if (st.full.prefix_v) |*pv| pv.deinit();
+                            st.full.prefix_k = null;
+                            st.full.prefix_v = null;
+                            st.full.prefix_len = 0;
                             st.full.offset = 0;
                             st.full.qsa.deinit();
                         },
@@ -4402,13 +4552,17 @@ pub const Qwen4ServingModel = struct {
             if (src.full.paged) |paged| {
                 if (src.full.offset > 0) {
                     const dense = try paged.materializeDenseKV(src.full.offset);
-                    dst.full.k_cache = dense.k;
-                    dst.full.v_cache = dense.v;
-                    dst.full.kv_cap = src.full.offset;
+                    dst.full.prefix_k = dense.k;
+                    dst.full.prefix_v = dense.v;
+                    dst.full.prefix_len = src.full.offset;
+                    dst.full.kv_cap = 0;
                 }
             } else {
                 dst.full.k_cache = try cloneOptArray(ctx, src.full.k_cache);
                 dst.full.v_cache = try cloneOptArray(ctx, src.full.v_cache);
+                dst.full.prefix_k = try cloneOptArray(ctx, src.full.prefix_k);
+                dst.full.prefix_v = try cloneOptArray(ctx, src.full.prefix_v);
+                dst.full.prefix_len = src.full.prefix_len;
                 dst.full.k_q = try cloneOptArray(ctx, src.full.k_q);
                 dst.full.k_s = try cloneOptArray(ctx, src.full.k_s);
                 dst.full.k_b = try cloneOptArray(ctx, src.full.k_b);
@@ -4419,6 +4573,7 @@ pub const Qwen4ServingModel = struct {
             }
         } else {
             dst.full.kv_cap = src.full.kv_cap;
+            dst.full.prefix_len = src.full.prefix_len;
         }
         dst.full.qsa.raw_k = try cloneOptArray(ctx, src.full.qsa.raw_k);
         dst.full.qsa.raw_k_base = src.full.qsa.raw_k_base;
@@ -4439,58 +4594,64 @@ pub const Qwen4ServingModel = struct {
     /// bypassing MLX's zero-copy COW alias in `ops.copy` so in-place native Metal
     /// writes never corrupt PrefixCache snapshots.
     fn cloneArrayPhysical(a: Array) !Array {
-        const ptr = c.c.mlx_array_data_uint8(a.inner) orelse return error.NullData;
+        const ptr = c.c.mlx_array_data_uint8(a.inner) orelse blk_ev: {
+            try a.eval();
+            break :blk_ev c.c.mlx_array_data_uint8(a.inner) orelse return error.NullData;
+        };
         const ndim = c.c.mlx_array_ndim(a.inner);
         const shape_ptr = c.c.mlx_array_shape(a.inner);
         const dtype = c.c.mlx_array_dtype(a.inner);
         return Array.fromHandle(c.c.mlx_array_new_data(ptr, shape_ptr, @intCast(ndim), dtype));
     }
 
-    fn deepCopyPhysicalStates(self: *Qwen4ServingModel, layers: []LayerState) !void {
-        // First ensure all source arrays are contiguous & evaluated in ONE batch.
-        const vec = c.c.mlx_vector_array_new();
-        defer _ = c.c.mlx_vector_array_free(vec);
-        var count: usize = 0;
-        for (layers) |*st| {
-            if (st.gdn.conv_state) |*a| {
-                const cp = try shape_mod.contiguous(self.ctx, a.*);
-                a.deinit();
-                a.* = cp;
-                try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
-                count += 1;
-            }
-            if (st.gdn.ssm_state) |*a| {
-                const cp = try shape_mod.contiguous(self.ctx, a.*);
-                a.deinit();
-                a.* = cp;
-                try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
-                count += 1;
-            }
-            if (st.full.k_cache) |*a| {
-                const cp = try shape_mod.contiguous(self.ctx, a.*);
-                a.deinit();
-                a.* = cp;
-                try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
-                count += 1;
-            }
-            if (st.full.v_cache) |*a| {
-                const cp = try shape_mod.contiguous(self.ctx, a.*);
-                a.deinit();
-                a.* = cp;
-                try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
-                count += 1;
-            }
-            if (st.ple) |*p| {
-                if (p.conv_state) |*a| {
+    fn deepCopyPhysicalStates(self: *Qwen4ServingModel, layers: []LayerState, already_contiguous: bool) !void {
+        // Ensure all source arrays are contiguous & evaluated in ONE batch unless the
+        // caller already guarantees row-contiguous buffers (e.g., restoring a snapshot).
+        if (!already_contiguous) {
+            const vec = c.c.mlx_vector_array_new();
+            defer _ = c.c.mlx_vector_array_free(vec);
+            var count: usize = 0;
+            for (layers) |*st| {
+                if (st.gdn.conv_state) |*a| {
                     const cp = try shape_mod.contiguous(self.ctx, a.*);
                     a.deinit();
                     a.* = cp;
                     try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
                     count += 1;
                 }
+                if (st.gdn.ssm_state) |*a| {
+                    const cp = try shape_mod.contiguous(self.ctx, a.*);
+                    a.deinit();
+                    a.* = cp;
+                    try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
+                    count += 1;
+                }
+                if (st.full.k_cache) |*a| {
+                    const cp = try shape_mod.contiguous(self.ctx, a.*);
+                    a.deinit();
+                    a.* = cp;
+                    try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
+                    count += 1;
+                }
+                if (st.full.v_cache) |*a| {
+                    const cp = try shape_mod.contiguous(self.ctx, a.*);
+                    a.deinit();
+                    a.* = cp;
+                    try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
+                    count += 1;
+                }
+                if (st.ple) |*p| {
+                    if (p.conv_state) |*a| {
+                        const cp = try shape_mod.contiguous(self.ctx, a.*);
+                        a.deinit();
+                        a.* = cp;
+                        try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
+                        count += 1;
+                    }
+                }
             }
+            if (count > 0) try c.check(c.c.mlx_eval(vec));
         }
-        if (count > 0) try c.check(c.c.mlx_eval(vec));
 
         // Now physically copy each evaluated buffer into a fresh MLX allocation.
         for (layers) |*st| {
@@ -4527,9 +4688,23 @@ pub const Qwen4ServingModel = struct {
     pub fn snapshotState(self: *Qwen4ServingModel, tokens: []const u32) !Qwen4StateSnapshot {
         self.syncNativeVerify();
         try self.evalStates();
+        // Promote active KV slabs into immutable read-only prefix segments (zero-copy when
+        // prefix_len == 0) so snapshots & warm-prefix hits share KV memory without COW stalls.
+        const merge_vec = c.c.mlx_vector_array_new();
+        defer _ = c.c.mlx_vector_array_free(merge_vec);
+        var merge_count: usize = 0;
+        for (self.states) |*st| {
+            if (try st.full.materializePrefix(self.ctx)) {
+                try c.check(c.c.mlx_vector_array_append_value(merge_vec, st.full.prefix_k.?.inner));
+                try c.check(c.c.mlx_vector_array_append_value(merge_vec, st.full.prefix_v.?.inner));
+                merge_count += 2;
+            }
+        }
+        if (merge_count > 0) try c.check(c.c.mlx_eval(merge_vec));
         var snap = try self.snapshotStateNoEval(tokens);
         errdefer snap.deinit();
-        try self.deepCopyPhysicalStates(snap.layers);
+        // Only physically copy mutable recurrent states (GDN/PLE); read-only prefix_k/prefix_v are shared.
+        try self.deepCopyPhysicalStates(snap.layers, false);
         return snap;
     }
 
@@ -4578,9 +4753,10 @@ pub const Qwen4ServingModel = struct {
 
     pub fn restoreStates(self: *Qwen4ServingModel, states: []LayerState, rope_delta_out: *i32, snap: *const Qwen4StateSnapshot) !void {
         std.debug.assert(snap.layers.len == states.len);
+        var restored_full_snap = false;
         for (states, 0..) |*st, i| {
             const sp = &snap.layers[i];
-            if (sp.full.k_cache == null and sp.full.k_q == null and sp.full.paged == null and (st.full.k_cache != null or st.full.k_q != null or st.full.paged != null)) {
+            if (sp.full.k_cache == null and sp.full.prefix_k == null and sp.full.k_q == null and sp.full.paged == null and (st.full.k_cache != null or st.full.prefix_k != null or st.full.k_q != null or st.full.paged != null)) {
                 const next_gdn_conv = try cloneOptArray(self.ctx, sp.gdn.conv_state);
                 const next_gdn_ssm = try cloneOptArray(self.ctx, sp.gdn.ssm_state);
                 const next_raw_k = try cloneOptArray(self.ctx, sp.full.qsa.raw_k);
@@ -4612,10 +4788,13 @@ pub const Qwen4ServingModel = struct {
                 const next = try cloneLayerState(self.ctx, sp);
                 st.deinit();
                 st.* = next;
+                restored_full_snap = true;
             }
         }
         rope_delta_out.* = snap.rope_delta;
-        try self.deepCopyPhysicalStates(states);
+        if (restored_full_snap) {
+            try self.deepCopyPhysicalStates(states, true);
+        }
         self.native_states_evaled = false;
     }
 
@@ -4714,7 +4893,7 @@ pub const Qwen4ServingModel = struct {
                 try owned_keys.append(self.allocator, k);
                 try weights.put(k, a);
             }
-            if (st.full.k_cache) |a| {
+            if (st.full.prefix_k orelse st.full.k_cache) |a| {
                 const off = st.full.offset;
                 meta[2] = off;
                 meta[3] = off;
@@ -4729,7 +4908,7 @@ pub const Qwen4ServingModel = struct {
                 try owned_keys.append(self.allocator, k);
                 try weights.put(k, trimmed);
             }
-            if (st.full.v_cache) |a| {
+            if (st.full.prefix_v orelse st.full.v_cache) |a| {
                 const off = st.full.offset;
                 const sh = a.shape();
                 const trimmed = if (off > 0 and off < sh[2]) blk_tv: {
@@ -4889,7 +5068,6 @@ pub const Qwen4ServingModel = struct {
         }
         var key_buf: [64]u8 = undefined;
         const off: i32 = @intCast(meta[2]);
-        const kv_cap: i32 = @intCast(meta[3]);
         const pooled: i32 = @intCast(meta[4]);
         for (layers, 0..) |*st, i| {
             if (res.weights.fetchRemove(try std.fmt.bufPrint(&key_buf, "l{d}.gdn.conv", .{i}))) |kv| {
@@ -4902,14 +5080,15 @@ pub const Qwen4ServingModel = struct {
             }
             if (res.weights.fetchRemove(try std.fmt.bufPrint(&key_buf, "l{d}.full.k", .{i}))) |kv| {
                 self.allocator.free(kv.key);
-                st.full.k_cache = kv.value;
+                st.full.prefix_k = kv.value;
+                st.full.prefix_len = off;
                 st.full.offset = off;
-                st.full.kv_cap = kv_cap;
+                st.full.kv_cap = 0;
                 st.full.qsa.pooled_blocks = pooled;
             }
             if (res.weights.fetchRemove(try std.fmt.bufPrint(&key_buf, "l{d}.full.v", .{i}))) |kv| {
                 self.allocator.free(kv.key);
-                st.full.v_cache = kv.value;
+                st.full.prefix_v = kv.value;
             }
             if (res.weights.fetchRemove(try std.fmt.bufPrint(&key_buf, "l{d}.full.raw_k", .{i}))) |kv| {
                 self.allocator.free(kv.key);
@@ -4932,6 +5111,20 @@ pub const Qwen4ServingModel = struct {
                 };
             }
         }
+        const eval_vec = c.c.mlx_vector_array_new();
+        defer _ = c.c.mlx_vector_array_free(eval_vec);
+        for (layers) |*st| {
+            if (st.gdn.conv_state) |a| try c.check(c.c.mlx_vector_array_append_value(eval_vec, a.inner));
+            if (st.gdn.ssm_state) |a| try c.check(c.c.mlx_vector_array_append_value(eval_vec, a.inner));
+            if (st.full.prefix_k) |a| try c.check(c.c.mlx_vector_array_append_value(eval_vec, a.inner));
+            if (st.full.prefix_v) |a| try c.check(c.c.mlx_vector_array_append_value(eval_vec, a.inner));
+            if (st.full.qsa.raw_k) |a| try c.check(c.c.mlx_vector_array_append_value(eval_vec, a.inner));
+            if (st.full.qsa.block_k) |a| try c.check(c.c.mlx_vector_array_append_value(eval_vec, a.inner));
+            if (st.ple) |p| {
+                if (p.conv_state) |a| try c.check(c.c.mlx_vector_array_append_value(eval_vec, a.inner));
+            }
+        }
+        try c.check(c.c.mlx_eval(eval_vec));
         var df2_shadow: ?Array = null;
         if (res.weights.fetchRemove("df2_shadow")) |kv| {
             self.allocator.free(kv.key);
@@ -4987,7 +5180,7 @@ pub const Qwen4ServingModel = struct {
             ple_st.conv_state = try Array.zeros(self.allocator, &[_]i32{ 1, 9, @intCast(self.cfg.hyperWidth()) }, .bfloat16);
             self.native_states_evaled = false;
         }
-        const total_need = cur_offset + @as(i32, @intCast(ids.len));
+        const s_i32: i32 = @intCast(ids.len);
         for (self.layers, 0..) |*layer, li| {
             const st = &self.states[li];
             switch (layer.mixer) {
@@ -5018,39 +5211,21 @@ pub const Qwen4ServingModel = struct {
                     }
                 },
                 .full => |*fa| {
-                    if (st.full.k_cache == null or total_need > st.full.kv_cap) {
-                        var new_cap: i32 = if (st.full.kv_cap == 0) 1024 else st.full.kv_cap * 2;
-                        while (new_cap < total_need) new_cap *= 2;
-                        var nk = try Array.zeros(self.allocator, &[_]i32{ 1, fa.n_kv_heads, new_cap, fa.head_dim }, .bfloat16);
-                        errdefer nk.deinit();
-                        var nv = try Array.zeros(self.allocator, &[_]i32{ 1, fa.n_kv_heads, new_cap, fa.head_dim }, .bfloat16);
-                        errdefer nv.deinit();
-                        if (st.full.k_cache) |*old_k| {
-                            if (st.full.offset > 0) {
-                                var ok_v = try ops.slice(self.ctx, old_k.*, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                                defer ok_v.deinit();
-                                const uk = try shape_mod.sliceUpdate(self.ctx, nk, ok_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                                nk.deinit();
-                                nk = uk;
-                                var ov_v = try ops.slice(self.ctx, st.full.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                                defer ov_v.deinit();
-                                const uv = try shape_mod.sliceUpdate(self.ctx, nv, ov_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                                nv.deinit();
-                                nv = uv;
-                            }
-                            old_k.deinit();
-                            st.full.v_cache.?.deinit();
+                    const grew = try st.full.ensureTailCap(self.allocator, self.ctx, fa.n_kv_heads, fa.head_dim, s_i32, .bfloat16);
+                    if (grew or !self.native_states_evaled) {
+                        try c.check(c.c.mlx_vector_array_append_value(eval_vec, st.full.k_cache.?.inner));
+                        try c.check(c.c.mlx_vector_array_append_value(eval_vec, st.full.v_cache.?.inner));
+                        eval_count += 2;
+                    }
+                    if (!self.native_states_evaled) {
+                        if (st.full.prefix_k) |pk| {
+                            try c.check(c.c.mlx_vector_array_append_value(eval_vec, pk.inner));
+                            eval_count += 1;
                         }
-                        st.full.k_cache = nk;
-                        st.full.v_cache = nv;
-                        st.full.kv_cap = new_cap;
-                        try c.check(c.c.mlx_vector_array_append_value(eval_vec, st.full.k_cache.?.inner));
-                        try c.check(c.c.mlx_vector_array_append_value(eval_vec, st.full.v_cache.?.inner));
-                        eval_count += 2;
-                    } else if (!self.native_states_evaled) {
-                        try c.check(c.c.mlx_vector_array_append_value(eval_vec, st.full.k_cache.?.inner));
-                        try c.check(c.c.mlx_vector_array_append_value(eval_vec, st.full.v_cache.?.inner));
-                        eval_count += 2;
+                        if (st.full.prefix_v) |pv| {
+                            try c.check(c.c.mlx_vector_array_append_value(eval_vec, pv.inner));
+                            eval_count += 1;
+                        }
                     }
                 },
             }
@@ -5090,13 +5265,7 @@ pub const Qwen4ServingModel = struct {
                         self.native_qsa_n_blocks[fi] = 0;
                         self.native_qsa_pending_len[fi] = 0;
                     }
-                    full_views[fi] = .{
-                        .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.k_cache.?.inner) orelse return null),
-                        .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.v_cache.?.inner) orelse return null),
-                        .slab_nbytes = c.c.mlx_array_nbytes(st.full.k_cache.?.inner),
-                        .old_kv_len = st.full.offset,
-                        .kv_cap = st.full.kv_cap,
-                    };
+                    full_views[fi] = st.full.toNativeView(0, 0) orelse return null;
                     fi += 1;
                 },
             }
@@ -5918,7 +6087,6 @@ pub const Qwen4ServingModel = struct {
                     gi += 1;
                 },
                 .full => |*fa| {
-                    const need = st.full.offset + t_i32;
                     const paged_cfg = pagedKvConfig();
                     if (paged_cfg) |pcfg| {
                         any_paged = true;
@@ -5927,10 +6095,23 @@ pub const Qwen4ServingModel = struct {
                             errdefer self.allocator.destroy(p);
                             p.* = try qsa_paged.Qwen4PagedKV.init(self.allocator, pcfg);
                             errdefer p.deinit();
-                            if (st.full.offset > 0 and st.full.k_cache != null and st.full.v_cache != null) {
-                                var k_prev = try ops.slice(self.ctx, st.full.k_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                            if (st.full.prefix_len > 0 and st.full.prefix_k != null and st.full.prefix_v != null) {
+                                var kp_prev = try ops.slice(self.ctx, st.full.prefix_k.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.prefix_len, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                defer kp_prev.deinit();
+                                var vp_prev = try ops.slice(self.ctx, st.full.prefix_v.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.prefix_len, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                defer vp_prev.deinit();
+                                try p.appendTokens(self.ctx, kp_prev, vp_prev, false);
+                                st.full.prefix_k.?.deinit();
+                                st.full.prefix_v.?.deinit();
+                                st.full.prefix_k = null;
+                                st.full.prefix_v = null;
+                            }
+                            const tail_prev = st.full.offset - st.full.prefix_len;
+                            st.full.prefix_len = 0;
+                            if (tail_prev > 0 and st.full.k_cache != null and st.full.v_cache != null) {
+                                var k_prev = try ops.slice(self.ctx, st.full.k_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, tail_prev, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
                                 defer k_prev.deinit();
-                                var v_prev = try ops.slice(self.ctx, st.full.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                                var v_prev = try ops.slice(self.ctx, st.full.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, tail_prev, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
                                 defer v_prev.deinit();
                                 try p.appendTokens(self.ctx, k_prev, v_prev, false);
                                 st.full.k_cache.?.deinit();
@@ -5943,37 +6124,13 @@ pub const Qwen4ServingModel = struct {
                             st.full.paged_allocator = self.allocator;
                         }
                     } else {
-                        if (st.full.k_cache == null or need > st.full.kv_cap) {
-                            var new_cap: i32 = if (st.full.kv_cap == 0) 1024 else st.full.kv_cap * 2;
-                            while (new_cap < need) new_cap *= 2;
-                            var nk = try Array.zeros(self.allocator, &[_]i32{ 1, fa.n_kv_heads, new_cap, fa.head_dim }, .bfloat16);
-                            errdefer nk.deinit();
-                            var nv = try Array.zeros(self.allocator, &[_]i32{ 1, fa.n_kv_heads, new_cap, fa.head_dim }, .bfloat16);
-                            errdefer nv.deinit();
-                            if (st.full.k_cache) |*old_k| {
-                                if (st.full.offset > 0) {
-                                    var ok_v = try ops.slice(self.ctx, old_k.*, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                                    defer ok_v.deinit();
-                                    const uk = try shape_mod.sliceUpdate(self.ctx, nk, ok_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                                    nk.deinit();
-                                    nk = uk;
-                                    var ov_v = try ops.slice(self.ctx, st.full.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                                    defer ov_v.deinit();
-                                    const uv = try shape_mod.sliceUpdate(self.ctx, nv, ov_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                                    nv.deinit();
-                                    nv = uv;
-                                }
-                                old_k.deinit();
-                                st.full.v_cache.?.deinit();
-                            }
-                            st.full.k_cache = nk;
-                            st.full.v_cache = nv;
-                            st.full.kv_cap = new_cap;
-                            self.native_states_evaled = false;
-                        }
+                        const grew = try st.full.ensureTailCap(self.allocator, self.ctx, fa.n_kv_heads, fa.head_dim, t_i32, .bfloat16);
+                        if (grew) self.native_states_evaled = false;
                         if (!self.native_states_evaled) {
                             try st.full.k_cache.?.eval();
                             try st.full.v_cache.?.eval();
+                            if (st.full.prefix_k) |pk| try pk.eval();
+                            if (st.full.prefix_v) |pv| try pv.eval();
                         }
                     }
                     var qsa_n_comp: i32 = 0;
@@ -6048,15 +6205,7 @@ pub const Qwen4ServingModel = struct {
                             .paged_has_cold = if (all_hot) 0 else 1,
                         };
                     } else {
-                        full_views[fi] = .{
-                            .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.k_cache.?.inner) orelse return null),
-                            .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.v_cache.?.inner) orelse return null),
-                            .slab_nbytes = c.c.mlx_array_nbytes(st.full.k_cache.?.inner),
-                            .old_kv_len = st.full.offset,
-                            .kv_cap = st.full.kv_cap,
-                            .qsa_n_complete = qsa_n_comp,
-                            .qsa_block_topk = qsa_btopk,
-                        };
+                        full_views[fi] = st.full.toNativeView(qsa_n_comp, qsa_btopk) orelse return null;
                     }
                     fi += 1;
                 },
@@ -6396,13 +6545,7 @@ pub const Qwen4ServingModel = struct {
                                 try paged.commitTreePath(st.full.offset, accepted_path);
                             }
                         } else {
-                            full_views[fi] = .{
-                                .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.k_cache.?.inner)),
-                                .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.v_cache.?.inner)),
-                                .slab_nbytes = c.c.mlx_array_nbytes(st.full.k_cache.?.inner),
-                                .old_kv_len = st.full.offset,
-                                .kv_cap = st.full.kv_cap,
-                            };
+                            full_views[fi] = st.full.toNativeView(0, 0).?;
                         }
                         // Zero-MLX incremental CPU QSA block_k update (only for >idx_budget contexts).
                         if (st.full.offset + acc_i > fa.idx_budget and self.native_qsa_n_blocks[fi] > 0) {
@@ -6651,19 +6794,21 @@ pub const Qwen4ServingModel = struct {
                                 pair[0].* = up;
                             }
                         } else {
-                            var k_sl = try ops.slice(ctx, st.full.k_cache.?, &[_]i32{ 0, 0, pre_off, 0 }, &[_]i32{ 1, fa.n_kv_heads, pre_off + t_i, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                            const t_pre = pre_off - st.full.prefix_len;
+                            const t_new = new_len - st.full.prefix_len;
+                            var k_sl = try ops.slice(ctx, st.full.k_cache.?, &[_]i32{ 0, 0, t_pre, 0 }, &[_]i32{ 1, fa.n_kv_heads, t_pre + t_i, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
                             defer k_sl.deinit();
                             var k_acc = try shape_mod.takeAxis(ctx, k_sl, path_arr, 2);
                             defer k_acc.deinit();
-                            const up_k = try shape_mod.sliceUpdate(ctx, st.full.k_cache.?, k_acc, &[_]i32{ 0, 0, pre_off, 0 }, &[_]i32{ 1, fa.n_kv_heads, new_len, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                            const up_k = try shape_mod.sliceUpdate(ctx, st.full.k_cache.?, k_acc, &[_]i32{ 0, 0, t_pre, 0 }, &[_]i32{ 1, fa.n_kv_heads, t_new, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
                             st.full.k_cache.?.deinit();
                             st.full.k_cache = up_k;
 
-                            var v_sl = try ops.slice(ctx, st.full.v_cache.?, &[_]i32{ 0, 0, pre_off, 0 }, &[_]i32{ 1, fa.n_kv_heads, pre_off + t_i, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                            var v_sl = try ops.slice(ctx, st.full.v_cache.?, &[_]i32{ 0, 0, t_pre, 0 }, &[_]i32{ 1, fa.n_kv_heads, t_pre + t_i, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
                             defer v_sl.deinit();
                             var v_acc = try shape_mod.takeAxis(ctx, v_sl, path_arr, 2);
                             defer v_acc.deinit();
-                            const up_v = try shape_mod.sliceUpdate(ctx, st.full.v_cache.?, v_acc, &[_]i32{ 0, 0, pre_off, 0 }, &[_]i32{ 1, fa.n_kv_heads, new_len, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                            const up_v = try shape_mod.sliceUpdate(ctx, st.full.v_cache.?, v_acc, &[_]i32{ 0, 0, t_pre, 0 }, &[_]i32{ 1, fa.n_kv_heads, t_new, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
                             st.full.v_cache.?.deinit();
                             st.full.v_cache = up_v;
                         }
@@ -6893,47 +7038,15 @@ pub const Qwen4ServingModel = struct {
                 .full => |*fa| {
                     const need = st.full.offset + t_i32;
                     if (need > fa.idx_budget) return false;
-                    if (st.full.k_cache == null or need > st.full.kv_cap) {
-                        var new_cap: i32 = if (st.full.kv_cap == 0) 1024 else st.full.kv_cap * 2;
-                        while (new_cap < need) new_cap *= 2;
-                        var nk = try Array.zeros(self.allocator, &[_]i32{ 1, fa.n_kv_heads, new_cap, fa.head_dim }, .bfloat16);
-                        errdefer nk.deinit();
-                        var nv = try Array.zeros(self.allocator, &[_]i32{ 1, fa.n_kv_heads, new_cap, fa.head_dim }, .bfloat16);
-                        errdefer nv.deinit();
-                        if (st.full.k_cache) |*old_k| {
-                            if (st.full.offset > 0) {
-                                var ok_v = try ops.slice(self.ctx, old_k.*, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                                defer ok_v.deinit();
-                                const uk = try shape_mod.sliceUpdate(self.ctx, nk, ok_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                                nk.deinit();
-                                nk = uk;
-                                var ov_v = try ops.slice(self.ctx, st.full.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                                defer ov_v.deinit();
-                                const uv = try shape_mod.sliceUpdate(self.ctx, nv, ov_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, fa.n_kv_heads, st.full.offset, fa.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                                nv.deinit();
-                                nv = uv;
-                            }
-                            old_k.deinit();
-                            st.full.v_cache.?.deinit();
-                        }
-                        st.full.k_cache = nk;
-                        st.full.v_cache = nv;
-                        st.full.kv_cap = new_cap;
-                        evaled.* = false;
-                    }
+                    const grew = try st.full.ensureTailCap(self.allocator, self.ctx, fa.n_kv_heads, fa.head_dim, t_i32, .bfloat16);
+                    if (grew) evaled.* = false;
                     if (!evaled.*) {
                         try st.full.k_cache.?.eval();
                         try st.full.v_cache.?.eval();
+                        if (st.full.prefix_k) |pk| try pk.eval();
+                        if (st.full.prefix_v) |pv| try pv.eval();
                     }
-                    full_views[fi] = .{
-                        .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.k_cache.?.inner) orelse return false),
-                        .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st.full.v_cache.?.inner) orelse return false),
-                        .slab_nbytes = c.c.mlx_array_nbytes(st.full.k_cache.?.inner),
-                        .old_kv_len = st.full.offset,
-                        .kv_cap = st.full.kv_cap,
-                        .qsa_n_complete = 0,
-                        .qsa_block_topk = 0,
-                    };
+                    full_views[fi] = st.full.toNativeView(0, 0) orelse return false;
                     fi += 1;
                 },
             }
@@ -7320,23 +7433,11 @@ pub const Qwen4ServingModel = struct {
                     },
                     .full => {
                         if (path_a.len > 0) {
-                            full_a[fi] = .{
-                                .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st_a.full.k_cache.?.inner)),
-                                .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st_a.full.v_cache.?.inner)),
-                                .slab_nbytes = c.c.mlx_array_nbytes(st_a.full.k_cache.?.inner),
-                                .old_kv_len = st_a.full.offset,
-                                .kv_cap = st_a.full.kv_cap,
-                            };
+                            full_a[fi] = st_a.full.toNativeView(0, 0).?;
                             st_a.full.offset += @intCast(path_a.len);
                         }
                         if (path_b.len > 0) {
-                            full_b[fi] = .{
-                                .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st_b.full.k_cache.?.inner)),
-                                .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(st_b.full.v_cache.?.inner)),
-                                .slab_nbytes = c.c.mlx_array_nbytes(st_b.full.k_cache.?.inner),
-                                .old_kv_len = st_b.full.offset,
-                                .kv_cap = st_b.full.kv_cap,
-                            };
+                            full_b[fi] = st_b.full.toNativeView(0, 0).?;
                             st_b.full.offset += @intCast(path_b.len);
                         }
                         fi += 1;
@@ -7413,6 +7514,8 @@ pub const Qwen4ServingModel = struct {
             if (st.gdn.ssm_state) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
             if (st.full.k_cache) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
             if (st.full.v_cache) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
+            if (st.full.prefix_k) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
+            if (st.full.prefix_v) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
             if (st.full.k_q) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
             if (st.full.k_s) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));
             if (st.full.k_b) |a| try c.check(c.c.mlx_vector_array_append_value(vec, a.inner));

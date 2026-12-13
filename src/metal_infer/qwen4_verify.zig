@@ -105,6 +105,11 @@ pub const Qwen4FullStateView = extern struct {
     paged_tail_nbytes: usize = 0,
     paged_block_to_slot: ?[*]const u32 = null,
     paged_has_cold: i32 = 0,
+    prefix_k_ptr: ?*const anyopaque = null,
+    prefix_v_ptr: ?*const anyopaque = null,
+    prefix_nbytes: usize = 0,
+    prefix_len: i32 = 0,
+    prefix_cap: i32 = 0,
 };
 
 pub const Qwen4PlePrepFn = ?*const fn (?*anyopaque, ?*anyopaque, ?[*]i32) callconv(.c) c_int;

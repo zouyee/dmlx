@@ -296,6 +296,8 @@ static int wrap_ple(id<MTLDevice> dev, const Qwen4PleDesc *v, Q4PleBuf *out, NSM
     Q4CachedSlice cache_gdn_ssm[Q4_MAX_GDN];
     Q4CachedSlice cache_full_k[Q4_MAX_FULL];
     Q4CachedSlice cache_full_v[Q4_MAX_FULL];
+    Q4CachedSlice cache_full_pk[Q4_MAX_FULL];
+    Q4CachedSlice cache_full_pv[Q4_MAX_FULL];
     Q4CachedSlice cache_paged_arena[Q4_MAX_FULL];
     Q4CachedSlice cache_paged_tail_k[Q4_MAX_FULL];
     Q4CachedSlice cache_paged_tail_v[Q4_MAX_FULL];
@@ -305,6 +307,8 @@ static int wrap_ple(id<MTLDevice> dev, const Qwen4PleDesc *v, Q4PleBuf *out, NSM
     Q4CachedSlice cache_gdn_ssm_b[Q4_MAX_GDN];
     Q4CachedSlice cache_full_k_b[Q4_MAX_FULL];
     Q4CachedSlice cache_full_v_b[Q4_MAX_FULL];
+    Q4CachedSlice cache_full_pk_b[Q4_MAX_FULL];
+    Q4CachedSlice cache_full_pv_b[Q4_MAX_FULL];
 }
 @end
 
@@ -739,6 +743,7 @@ int qwen4_native_verify_tree(
             if (!gdn_conv[i].buf || !gdn_ssm[i].buf) return -1;
         }
         Q4BufSlice full_k[Q4_MAX_FULL], full_v[Q4_MAX_FULL];
+        Q4BufSlice full_pk[Q4_MAX_FULL], full_pv[Q4_MAX_FULL];
         Q4BufSlice paged_arena[Q4_MAX_FULL], paged_tail_k[Q4_MAX_FULL], paged_tail_v[Q4_MAX_FULL];
         bool full_is_paged[Q4_MAX_FULL];
         for (int i = 0; i < e->num_full; ++i) {
@@ -760,6 +765,14 @@ int qwen4_native_verify_tree(
                 full_k[i] = wrap_cached(e->dev, &e->cache_full_k[i], inp->full_states[i].k_slab_ptr, inp->full_states[i].slab_nbytes);
                 full_v[i] = wrap_cached(e->dev, &e->cache_full_v[i], inp->full_states[i].v_slab_ptr, inp->full_states[i].slab_nbytes);
                 if (!full_k[i].buf || !full_v[i].buf) return -1;
+                if (inp->full_states[i].prefix_len > 0 && inp->full_states[i].prefix_k_ptr != NULL && inp->full_states[i].prefix_v_ptr != NULL) {
+                    full_pk[i] = wrap_cached(e->dev, &e->cache_full_pk[i], inp->full_states[i].prefix_k_ptr, inp->full_states[i].prefix_nbytes);
+                    full_pv[i] = wrap_cached(e->dev, &e->cache_full_pv[i], inp->full_states[i].prefix_v_ptr, inp->full_states[i].prefix_nbytes);
+                    if (!full_pk[i].buf || !full_pv[i].buf) return -1;
+                } else {
+                    full_pk[i] = full_k[i];
+                    full_pv[i] = full_v[i];
+                }
             }
         }
 
@@ -1082,6 +1095,10 @@ int qwen4_native_verify_tree(
                         Q4_BARRIER(enc);
                     }
                 } else {
+                uint32_t pref_len = (uint32_t)inp->full_states[fi].prefix_len;
+                uint32_t pref_cap = (uint32_t)inp->full_states[fi].prefix_cap;
+                uint32_t tail_old_kv = old_kv - pref_len;
+
                 [enc setComputePipelineState:e->p_full_qkv_rope];
                 [enc setBuffer:e->b_full_all offset:0 atIndex:0];
                 [enc setBuffer:lb->full_q_norm.buf offset:lb->full_q_norm.offset atIndex:1];
@@ -1092,7 +1109,7 @@ int qwen4_native_verify_tree(
                 [enc setBuffer:full_v[fi].buf offset:full_v[fi].offset atIndex:6];
                 [enc setBuffer:e->full_raw_k[fi] offset:0 atIndex:7];
                 [enc setBytes:&S length:sizeof(uint32_t) atIndex:8];
-                [enc setBytes:&old_kv length:sizeof(uint32_t) atIndex:9];
+                [enc setBytes:&tail_old_kv length:sizeof(uint32_t) atIndex:9];
                 [enc setBytes:&kv_cap length:sizeof(uint32_t) atIndex:10];
                 [enc setBytes:&apc length:sizeof(uint32_t) atIndex:11];
                 [enc setBytes:&rko length:sizeof(uint32_t) atIndex:12];
@@ -1149,6 +1166,10 @@ int qwen4_native_verify_tree(
                     [enc setBytes:&kv_cap length:sizeof(uint32_t) atIndex:9];
                     [enc setBytes:&ncomp length:sizeof(uint32_t) atIndex:10];
                     [enc setBytes:&btopk length:sizeof(uint32_t) atIndex:11];
+                    [enc setBuffer:full_pk[fi].buf offset:full_pk[fi].offset atIndex:12];
+                    [enc setBuffer:full_pv[fi].buf offset:full_pv[fi].offset atIndex:13];
+                    [enc setBytes:&pref_len length:sizeof(uint32_t) atIndex:14];
+                    [enc setBytes:&pref_cap length:sizeof(uint32_t) atIndex:15];
                     [enc dispatchThreadgroups:MTLSizeMake(2, S, 8) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     Q4_BARRIER(enc);
 
@@ -1174,6 +1195,10 @@ int qwen4_native_verify_tree(
                     [enc setBytes:&old_kv length:sizeof(uint32_t) atIndex:7];
                     [enc setBytes:&kv_cap length:sizeof(uint32_t) atIndex:8];
                     [enc setBytes:&apc length:sizeof(uint32_t) atIndex:9];
+                    [enc setBuffer:full_pk[fi].buf offset:full_pk[fi].offset atIndex:10];
+                    [enc setBuffer:full_pv[fi].buf offset:full_pv[fi].offset atIndex:11];
+                    [enc setBytes:&pref_len length:sizeof(uint32_t) atIndex:12];
+                    [enc setBytes:&pref_cap length:sizeof(uint32_t) atIndex:13];
                     [enc dispatchThreadgroups:MTLSizeMake(2, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     Q4_BARRIER(enc);
                 }
@@ -1571,13 +1596,13 @@ int qwen4_native_commit_tree(
                     Q4BufSlice ks = wrap_cached(e->dev, &e->cache_full_k[fi], full_states[fi].k_slab_ptr, full_states[fi].slab_nbytes);
                     Q4BufSlice vs = wrap_cached(e->dev, &e->cache_full_v[fi], full_states[fi].v_slab_ptr, full_states[fi].slab_nbytes);
                     if (!ks.buf || !vs.buf) { [enc endEncoding]; return -1; }
-                    uint32_t old_kv = (uint32_t)full_states[fi].old_kv_len;
+                    uint32_t tail_old_kv = (uint32_t)(full_states[fi].old_kv_len - full_states[fi].prefix_len);
                     uint32_t kv_cap = (uint32_t)full_states[fi].kv_cap;
                     [enc setComputePipelineState:e->p_kv_compact];
                     [enc setBuffer:ks.buf offset:ks.offset atIndex:0];
                     [enc setBuffer:vs.buf offset:vs.offset atIndex:1];
                     [enc setBuffer:e->b_acc_path offset:0 atIndex:2];
-                    [enc setBytes:&old_kv length:sizeof(uint32_t) atIndex:3];
+                    [enc setBytes:&tail_old_kv length:sizeof(uint32_t) atIndex:3];
                     [enc setBytes:&kv_cap length:sizeof(uint32_t) atIndex:4];
                     [enc setBytes:&al length:sizeof(uint32_t) atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -1652,12 +1677,30 @@ int qwen4_native_verify_tree_pair(
         }
         Q4BufSlice full_k_a[Q4_MAX_FULL], full_v_a[Q4_MAX_FULL];
         Q4BufSlice full_k_b[Q4_MAX_FULL], full_v_b[Q4_MAX_FULL];
+        Q4BufSlice full_pk_a[Q4_MAX_FULL], full_pv_a[Q4_MAX_FULL];
+        Q4BufSlice full_pk_b[Q4_MAX_FULL], full_pv_b[Q4_MAX_FULL];
         for (int i = 0; i < e->num_full; ++i) {
             full_k_a[i] = wrap_cached(e->dev, &e->cache_full_k[i], inp_a->full_states[i].k_slab_ptr, inp_a->full_states[i].slab_nbytes);
             full_v_a[i] = wrap_cached(e->dev, &e->cache_full_v[i], inp_a->full_states[i].v_slab_ptr, inp_a->full_states[i].slab_nbytes);
             full_k_b[i] = wrap_cached(e->dev, &e->cache_full_k_b[i], inp_b->full_states[i].k_slab_ptr, inp_b->full_states[i].slab_nbytes);
             full_v_b[i] = wrap_cached(e->dev, &e->cache_full_v_b[i], inp_b->full_states[i].v_slab_ptr, inp_b->full_states[i].slab_nbytes);
             if (!full_k_a[i].buf || !full_v_a[i].buf || !full_k_b[i].buf || !full_v_b[i].buf) return -1;
+            if (inp_a->full_states[i].prefix_len > 0 && inp_a->full_states[i].prefix_k_ptr != NULL && inp_a->full_states[i].prefix_v_ptr != NULL) {
+                full_pk_a[i] = wrap_cached(e->dev, &e->cache_full_pk[i], inp_a->full_states[i].prefix_k_ptr, inp_a->full_states[i].prefix_nbytes);
+                full_pv_a[i] = wrap_cached(e->dev, &e->cache_full_pv[i], inp_a->full_states[i].prefix_v_ptr, inp_a->full_states[i].prefix_nbytes);
+                if (!full_pk_a[i].buf || !full_pv_a[i].buf) return -1;
+            } else {
+                full_pk_a[i] = full_k_a[i];
+                full_pv_a[i] = full_v_a[i];
+            }
+            if (inp_b->full_states[i].prefix_len > 0 && inp_b->full_states[i].prefix_k_ptr != NULL && inp_b->full_states[i].prefix_v_ptr != NULL) {
+                full_pk_b[i] = wrap_cached(e->dev, &e->cache_full_pk_b[i], inp_b->full_states[i].prefix_k_ptr, inp_b->full_states[i].prefix_nbytes);
+                full_pv_b[i] = wrap_cached(e->dev, &e->cache_full_pv_b[i], inp_b->full_states[i].prefix_v_ptr, inp_b->full_states[i].prefix_nbytes);
+                if (!full_pk_b[i].buf || !full_pv_b[i].buf) return -1;
+            } else {
+                full_pk_b[i] = full_k_b[i];
+                full_pv_b[i] = full_v_b[i];
+            }
         }
 
         bool is_chain_a = (inp_a->dfs_len == (int32_t)S_a);
@@ -1901,8 +1944,14 @@ int qwen4_native_verify_tree_pair(
             } else {
                 uint32_t old_kv_a = (uint32_t)inp_a->full_states[fi].old_kv_len;
                 uint32_t kv_cap_a = (uint32_t)inp_a->full_states[fi].kv_cap;
+                uint32_t pref_len_a = (uint32_t)inp_a->full_states[fi].prefix_len;
+                uint32_t pref_cap_a = (uint32_t)inp_a->full_states[fi].prefix_cap;
+                uint32_t tail_old_kv_a = old_kv_a - pref_len_a;
                 uint32_t old_kv_b = (uint32_t)inp_b->full_states[fi].old_kv_len;
                 uint32_t kv_cap_b = (uint32_t)inp_b->full_states[fi].kv_cap;
+                uint32_t pref_len_b = (uint32_t)inp_b->full_states[fi].prefix_len;
+                uint32_t pref_cap_b = (uint32_t)inp_b->full_states[fi].prefix_cap;
+                uint32_t tail_old_kv_b = old_kv_b - pref_len_b;
                 uint32_t apc = (uint32_t)lb->full_all_proj_cols;
                 uint32_t rko = (uint32_t)lb->full_raw_k_off;
 
@@ -1925,7 +1974,7 @@ int qwen4_native_verify_tree_pair(
                 [enc setBuffer:full_v_a[fi].buf offset:full_v_a[fi].offset atIndex:6];
                 [enc setBuffer:e->full_raw_k[fi] offset:0 atIndex:7];
                 [enc setBytes:&S_a length:sizeof(uint32_t) atIndex:8];
-                [enc setBytes:&old_kv_a length:sizeof(uint32_t) atIndex:9];
+                [enc setBytes:&tail_old_kv_a length:sizeof(uint32_t) atIndex:9];
                 [enc setBytes:&kv_cap_a length:sizeof(uint32_t) atIndex:10];
                 [enc setBytes:&apc length:sizeof(uint32_t) atIndex:11];
                 [enc setBytes:&rko length:sizeof(uint32_t) atIndex:12];
@@ -1939,7 +1988,7 @@ int qwen4_native_verify_tree_pair(
                 [enc setBuffer:full_v_b[fi].buf offset:full_v_b[fi].offset atIndex:6];
                 [enc setBuffer:e->full_raw_k[fi] offset:rk_off_b atIndex:7];
                 [enc setBytes:&S_b length:sizeof(uint32_t) atIndex:8];
-                [enc setBytes:&old_kv_b length:sizeof(uint32_t) atIndex:9];
+                [enc setBytes:&tail_old_kv_b length:sizeof(uint32_t) atIndex:9];
                 [enc setBytes:&kv_cap_b length:sizeof(uint32_t) atIndex:10];
                 [enc dispatchThreadgroups:MTLSizeMake(18, S_b, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 Q4_BARRIER(enc);
@@ -1956,6 +2005,10 @@ int qwen4_native_verify_tree_pair(
                 [enc setBytes:&old_kv_a length:sizeof(uint32_t) atIndex:7];
                 [enc setBytes:&kv_cap_a length:sizeof(uint32_t) atIndex:8];
                 [enc setBytes:&apc length:sizeof(uint32_t) atIndex:9];
+                [enc setBuffer:full_pk_a[fi].buf offset:full_pk_a[fi].offset atIndex:10];
+                [enc setBuffer:full_pv_a[fi].buf offset:full_pv_a[fi].offset atIndex:11];
+                [enc setBytes:&pref_len_a length:sizeof(uint32_t) atIndex:12];
+                [enc setBytes:&pref_cap_a length:sizeof(uint32_t) atIndex:13];
                 [enc dispatchThreadgroups:MTLSizeMake(2, S_a, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
                 [enc setBuffer:e->b_full_q offset:fq_off_b atIndex:0];
@@ -1967,6 +2020,10 @@ int qwen4_native_verify_tree_pair(
                 [enc setBytes:&S_b length:sizeof(uint32_t) atIndex:6];
                 [enc setBytes:&old_kv_b length:sizeof(uint32_t) atIndex:7];
                 [enc setBytes:&kv_cap_b length:sizeof(uint32_t) atIndex:8];
+                [enc setBuffer:full_pk_b[fi].buf offset:full_pk_b[fi].offset atIndex:10];
+                [enc setBuffer:full_pv_b[fi].buf offset:full_pv_b[fi].offset atIndex:11];
+                [enc setBytes:&pref_len_b length:sizeof(uint32_t) atIndex:12];
+                [enc setBytes:&pref_cap_b length:sizeof(uint32_t) atIndex:13];
                 [enc dispatchThreadgroups:MTLSizeMake(2, S_b, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 Q4_BARRIER(enc);
 
@@ -2358,13 +2415,13 @@ int qwen4_native_commit_tree_pair(
                     Q4BufSlice ks = wrap_cached(e->dev, &e->cache_full_k[fi], full_states_a[fi].k_slab_ptr, full_states_a[fi].slab_nbytes);
                     Q4BufSlice vs = wrap_cached(e->dev, &e->cache_full_v[fi], full_states_a[fi].v_slab_ptr, full_states_a[fi].slab_nbytes);
                     if (!ks.buf || !vs.buf) { [enc endEncoding]; return -1; }
-                    uint32_t old_kv = (uint32_t)full_states_a[fi].old_kv_len;
+                    uint32_t tail_old_kv = (uint32_t)(full_states_a[fi].old_kv_len - full_states_a[fi].prefix_len);
                     uint32_t kv_cap = (uint32_t)full_states_a[fi].kv_cap;
                     [enc setComputePipelineState:e->p_kv_compact];
                     [enc setBuffer:ks.buf offset:ks.offset atIndex:0];
                     [enc setBuffer:vs.buf offset:vs.offset atIndex:1];
                     [enc setBuffer:e->b_acc_path offset:0 atIndex:2];
-                    [enc setBytes:&old_kv length:sizeof(uint32_t) atIndex:3];
+                    [enc setBytes:&tail_old_kv length:sizeof(uint32_t) atIndex:3];
                     [enc setBytes:&kv_cap length:sizeof(uint32_t) atIndex:4];
                     [enc setBytes:&al_a length:sizeof(uint32_t) atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -2374,13 +2431,13 @@ int qwen4_native_commit_tree_pair(
                     Q4BufSlice ks = wrap_cached(e->dev, &e->cache_full_k_b[fi], full_states_b[fi].k_slab_ptr, full_states_b[fi].slab_nbytes);
                     Q4BufSlice vs = wrap_cached(e->dev, &e->cache_full_v_b[fi], full_states_b[fi].v_slab_ptr, full_states_b[fi].slab_nbytes);
                     if (!ks.buf || !vs.buf) { [enc endEncoding]; return -1; }
-                    uint32_t old_kv = (uint32_t)full_states_b[fi].old_kv_len;
+                    uint32_t tail_old_kv = (uint32_t)(full_states_b[fi].old_kv_len - full_states_b[fi].prefix_len);
                     uint32_t kv_cap = (uint32_t)full_states_b[fi].kv_cap;
                     [enc setComputePipelineState:e->p_kv_compact];
                     [enc setBuffer:ks.buf offset:ks.offset atIndex:0];
                     [enc setBuffer:vs.buf offset:vs.offset atIndex:1];
                     [enc setBuffer:e->b_acc_path offset:ap_off_b atIndex:2];
-                    [enc setBytes:&old_kv length:sizeof(uint32_t) atIndex:3];
+                    [enc setBytes:&tail_old_kv length:sizeof(uint32_t) atIndex:3];
                     [enc setBytes:&kv_cap length:sizeof(uint32_t) atIndex:4];
                     [enc setBytes:&al_b length:sizeof(uint32_t) atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -2453,11 +2510,20 @@ int qwen4_native_prefill_chunk(
             if (!gdn_conv[i].buf || !gdn_ssm[i].buf) return -1;
         }
         Q4BufSlice full_k[Q4_MAX_FULL], full_v[Q4_MAX_FULL];
+        Q4BufSlice full_pk[Q4_MAX_FULL], full_pv[Q4_MAX_FULL];
         for (int i = 0; i < e->num_full; ++i) {
             if (inp->full_states[i].paged_arena_ptr != NULL) return -1;
             full_k[i] = wrap_cached(e->dev, &e->cache_full_k[i], inp->full_states[i].k_slab_ptr, inp->full_states[i].slab_nbytes);
             full_v[i] = wrap_cached(e->dev, &e->cache_full_v[i], inp->full_states[i].v_slab_ptr, inp->full_states[i].slab_nbytes);
             if (!full_k[i].buf || !full_v[i].buf) return -1;
+            if (inp->full_states[i].prefix_len > 0 && inp->full_states[i].prefix_k_ptr != NULL && inp->full_states[i].prefix_v_ptr != NULL) {
+                full_pk[i] = wrap_cached(e->dev, &e->cache_full_pk[i], inp->full_states[i].prefix_k_ptr, inp->full_states[i].prefix_nbytes);
+                full_pv[i] = wrap_cached(e->dev, &e->cache_full_pv[i], inp->full_states[i].prefix_v_ptr, inp->full_states[i].prefix_nbytes);
+                if (!full_pk[i].buf || !full_pv[i].buf) return -1;
+            } else {
+                full_pk[i] = full_k[i];
+                full_pv[i] = full_v[i];
+            }
         }
 
         dispatch_semaphore_t ple_sem = nil;
@@ -2620,6 +2686,9 @@ int qwen4_native_prefill_chunk(
 
                 uint32_t old_kv = (uint32_t)inp->full_states[fi].old_kv_len;
                 uint32_t kv_cap = (uint32_t)inp->full_states[fi].kv_cap;
+                uint32_t pref_len = (uint32_t)inp->full_states[fi].prefix_len;
+                uint32_t pref_cap = (uint32_t)inp->full_states[fi].prefix_cap;
+                uint32_t tail_old_kv = old_kv - pref_len;
                 uint32_t all_cols = (uint32_t)lb->full_all_proj_cols;
                 uint32_t raw_k_off = (uint32_t)lb->full_raw_k_off;
                 float rtheta = e->rope_theta;
@@ -2634,7 +2703,7 @@ int qwen4_native_prefill_chunk(
                 [enc setBuffer:full_v[fi].buf offset:full_v[fi].offset atIndex:6];
                 [enc setBuffer:e->full_raw_k[fi] offset:0 atIndex:7];
                 [enc setBytes:&S length:sizeof(uint32_t) atIndex:8];
-                [enc setBytes:&old_kv length:sizeof(uint32_t) atIndex:9];
+                [enc setBytes:&tail_old_kv length:sizeof(uint32_t) atIndex:9];
                 [enc setBytes:&kv_cap length:sizeof(uint32_t) atIndex:10];
                 [enc setBytes:&all_cols length:sizeof(uint32_t) atIndex:11];
                 [enc setBytes:&raw_k_off length:sizeof(uint32_t) atIndex:12];
@@ -2652,6 +2721,10 @@ int qwen4_native_prefill_chunk(
                 [enc setBytes:&old_kv length:sizeof(uint32_t) atIndex:6];
                 [enc setBytes:&kv_cap length:sizeof(uint32_t) atIndex:7];
                 [enc setBytes:&all_cols length:sizeof(uint32_t) atIndex:8];
+                [enc setBuffer:full_pk[fi].buf offset:full_pk[fi].offset atIndex:9];
+                [enc setBuffer:full_pv[fi].buf offset:full_pv[fi].offset atIndex:10];
+                [enc setBytes:&pref_len length:sizeof(uint32_t) atIndex:11];
+                [enc setBytes:&pref_cap length:sizeof(uint32_t) atIndex:12];
                 [enc dispatchThreadgroups:MTLSizeMake(2, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 Q4_BARRIER(enc);
 

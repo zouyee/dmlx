@@ -115,6 +115,12 @@ typedef struct {
     size_t paged_tail_nbytes;
     const uint32_t *paged_block_to_slot; // [n_complete] u32 when all blocks resident (single-CB!)
     int32_t paged_has_cold;      // non-zero => invoke qsa_resolve_cb after topk to fault cold SSD blocks
+    // Optional read-only shared prefix KV segment [0, prefix_len); tail writes go to k_slab/v_slab at [0, tail_cap).
+    const void *prefix_k_ptr;    // [1, 2, prefix_cap, 256] bf16 (read-only, NULL when prefix_len == 0)
+    const void *prefix_v_ptr;    // [1, 2, prefix_cap, 256] bf16 (read-only, NULL when prefix_len == 0)
+    size_t prefix_nbytes;
+    int32_t prefix_len;
+    int32_t prefix_cap;
 } Qwen4FullStateView;
 
 typedef int (*Qwen4PlePrepFn)(void *ctx, void *ple_emb_out, int32_t *ple_anc_out);
