@@ -35,10 +35,12 @@ pub const Node = struct {
 /// Multi-producer single-consumer atomic queue.
 pub const RequestQueue = struct {
     head: std.atomic.Value(?*Node),
+    wake_counter: std.atomic.Value(u32),
 
     pub fn init() RequestQueue {
         return .{
             .head = std.atomic.Value(?*Node).init(null),
+            .wake_counter = std.atomic.Value(u32).init(0),
         };
     }
 
@@ -61,10 +63,28 @@ pub const RequestQueue = struct {
                 // CAS failed, retry with the updated head
                 current_head = updated_head;
             } else {
-                // CAS succeeded
+                // Wake idle engine thread immediately via Darwin ulock.
+                _ = self.wake_counter.fetchAdd(1, .release);
+                _ = std.c.__ulock_wake(
+                    @bitCast(@as(u32, 0x00000001)),
+                    @ptrCast(&self.wake_counter),
+                    0,
+                );
                 return;
             }
         }
+    }
+
+    /// Block until a request is pushed or `timeout_us` elapses.
+    pub fn waitForWork(self: *RequestQueue, timeout_us: u32) void {
+        const expected = self.wake_counter.load(.acquire);
+        if (self.head.load(.acquire) != null) return;
+        _ = std.c.__ulock_wait(
+            @bitCast(@as(u32, 0x00000001)),
+            @ptrCast(&self.wake_counter),
+            @as(u64, expected),
+            timeout_us,
+        );
     }
 
     /// Drain all pending requests (called from Engine fiber).

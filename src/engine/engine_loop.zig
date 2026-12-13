@@ -647,9 +647,10 @@ pub const EngineLoop = struct {
                 }
             }
 
-            // If no work was done, sleep briefly.
+            // If no work was done, block on Darwin ulock until a request arrives.
             if (self.active_requests.items.len == 0 and self.prefilling.items.len == 0 and new_requests.len == 0) {
-                threadSleepMs(1);
+                const wait_us: u32 = if (self.embed_queue != null) 1_000 else 10_000;
+                self.request_queue.waitForWork(wait_us);
             }
         }
 
