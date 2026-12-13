@@ -1184,10 +1184,12 @@ pub const Inkling2VTableAdapter = struct {
     }
 
     fn mtpPrefillTail(self: *Inkling2VTableAdapter, ids: []const u32, out: *inkling2.ForwardOut, tap: *inkling2.HiddenTap, tap_consumed: *bool) !generation.MtpStepOut {
-        if (try tap.finish(self.model.ctx)) |rows| {
-            tap_consumed.* = true;
-            defer rows.deinit();
-            try self.observeDraft(rows);
+        if (!tap_consumed.*) {
+            if (try tap.finish(self.model.ctx)) |rows| {
+                tap_consumed.* = true;
+                defer rows.deinit();
+                try self.observeDraft(rows);
+            }
         }
         self.req.start_pos = ids.len;
         const vocab: i32 = out.logits.?.shape()[2];
@@ -1301,7 +1303,37 @@ pub const Inkling2VTableAdapter = struct {
                     if (sys_idx + 1 < ids.len) split = sys_idx + 1;
                 }
             }
-            if (split > 0) {
+            if (split > 0 and ids.len <= inkling2.prefill_chunk_tokens) {
+                var cp_state = try state_mod.InklingSequenceState.init(self.allocator, self.model.active.caches.len);
+                defer cp_state.deinit();
+                self.model.prefix_checkpoint_pos = split;
+                self.model.prefix_checkpoint_state = &cp_state;
+                defer {
+                    self.model.prefix_checkpoint_pos = 0;
+                    self.model.prefix_checkpoint_state = null;
+                }
+                var tap = try inkling2.HiddenTap.init(self.allocator, tap_ids);
+                var tap_consumed = false;
+                errdefer if (!tap_consumed) tap.deinit();
+                var out = try self.model.forwardTokens(ids, false, .last, .last, &tap);
+                defer out.deinit();
+                if (try tap.finish(self.model.ctx)) |rows| {
+                    tap_consumed = true;
+                    defer rows.deinit();
+                    const rsh = rows.shape();
+                    if (rsh[1] >= @as(i32, @intCast(split))) {
+                        const prefix_rows = try ops.slice(self.model.ctx, rows, &.{ 0, 0, 0 }, &.{ rsh[0], @intCast(split), rsh[2] }, &.{ 1, 1, 1 });
+                        defer prefix_rows.deinit();
+                        try prefix_rows.eval();
+                        self.storeMtpTapSlot(ids[0..split], prefix_rows, @intCast(split), null);
+                    }
+                    try self.observeDraft(rows);
+                }
+                self.prefix.insert(ids[0..split], 0, &cp_state) catch |err| {
+                    std.log.warn("Inkling MTP single-pass prefix checkpoint store failed: {}", .{err});
+                };
+                return self.mtpPrefillTail(ids, &out, &tap, &tap_consumed);
+            } else if (split > 0) {
                 var pre_tap = try inkling2.HiddenTap.init(self.allocator, tap_ids);
                 var pre_tap_consumed = false;
                 errdefer if (!pre_tap_consumed) pre_tap.deinit();

@@ -4234,6 +4234,12 @@ pub const Inkling2ServingModel = struct {
     ane_qrg: ?*qwen4_ane_mod.Qwen4Ane = null,
     ane_out: ?*qwen4_ane_mod.Qwen4Ane = null,
     ane_min_tokens: usize = qwen4_ane_mod.min_rows,
+    /// Optional single-pass prefix checkpoint: when `prefix_checkpoint_pos > 0`
+    /// and a cold B=1 prefill covers `[0..L)` with `L > prefix_checkpoint_pos`,
+    /// each visit slices KV + conv states at `prefix_checkpoint_pos` into
+    /// `prefix_checkpoint_state` without splitting prefill into two passes.
+    prefix_checkpoint_pos: usize = 0,
+    prefix_checkpoint_state: ?*state_mod.InklingSequenceState = null,
     /// Optional MFlashKV-style paged/SSD KV-cache tiering for Global Visits (`window == 0`).
     paged_kv_enabled: bool = false,
     paged_cold_dir: ?[]u8 = null,
@@ -4716,6 +4722,17 @@ pub const Inkling2ServingModel = struct {
             capture.visits[logical].conv_inputs[3] = try ops.copy(ctx, post.expert_out);
             capture.visits[logical].conv_kernels[3] = staticConvKernelSize(layer.post_mlp_convolution);
         }
+        if (self.prefix_checkpoint_pos > 0 and states.len == 1 and states[0].caches[logical].offset == 0 and L > @as(i32, @intCast(self.prefix_checkpoint_pos))) {
+            if (self.prefix_checkpoint_state) |cp_state| {
+                const cp_pos = self.prefix_checkpoint_pos;
+                const cp_cache = &cp_state.caches[logical];
+                if (cp_cache.conv[2]) |old| old.deinit();
+                cp_cache.conv[2] = try convPrefixState(ctx, null, post.attention_out, staticConvKernelSize(layer.post_attention_convolution), cp_pos);
+                if (cp_cache.conv[3]) |old| old.deinit();
+                cp_cache.conv[3] = try convPrefixState(ctx, null, post.expert_out, staticConvKernelSize(layer.post_mlp_convolution), cp_pos);
+                cp_cache.offset = cp_pos;
+            }
+        }
         try scatterConvState(ctx, states, logical, 2, post.attention_state);
         try scatterConvState(ctx, states, logical, 3, post.mlp_state);
         const next_cast = post.next;
@@ -4899,6 +4916,31 @@ pub const Inkling2ServingModel = struct {
         if (verify_capture) |capture| {
             capture.visits[logical].keys = try ops.copy(ctx, pre.kt);
             capture.visits[logical].values = try ops.copy(ctx, pre.vt);
+        }
+        if (self.prefix_checkpoint_pos > 0 and states.len == 1 and cache.offset == 0 and L > @as(i32, @intCast(self.prefix_checkpoint_pos))) {
+            if (self.prefix_checkpoint_state) |cp_state| {
+                const cp_pos = self.prefix_checkpoint_pos;
+                const cp_cache = &cp_state.caches[logical];
+                const k_ksize: usize = switch (layer.attention.k_sconv) {
+                    .static => |w| staticConvKernelSize(w),
+                    .dynamic => |w| @intCast(w.static_weight.shape()[0]),
+                };
+                const v_ksize: usize = switch (layer.attention.v_sconv) {
+                    .static => |w| staticConvKernelSize(w),
+                    .dynamic => |w| @intCast(w.static_weight.shape()[0]),
+                };
+                if (cp_cache.conv[0]) |old| old.deinit();
+                cp_cache.conv[0] = try convPrefixState(ctx, null, pre.k_proj, k_ksize, cp_pos);
+                if (cp_cache.conv[1]) |old| old.deinit();
+                cp_cache.conv[1] = try convPrefixState(ctx, null, pre.v_proj, v_ksize, cp_pos);
+                const ks = pre.kt.shape();
+                const vs = pre.vt.shape();
+                const key_prefix = try ops.slice(ctx, pre.kt, &.{ 0, 0, 0, 0 }, &.{ ks[0], ks[1], @intCast(cp_pos), ks[3] }, &.{ 1, 1, 1, 1 });
+                defer key_prefix.deinit();
+                const value_prefix = try ops.slice(ctx, pre.vt, &.{ 0, 0, 0, 0 }, &.{ vs[0], vs[1], @intCast(cp_pos), vs[3] }, &.{ 1, 1, 1, 1 });
+                defer value_prefix.deinit();
+                try appendKv(ctx, cp_cache, key_prefix, value_prefix, window, self.kvBits(window));
+            }
         }
         const attention_started = rowsProfileStart(L);
         const slot_rows = verify_capture != null and states.len == 1 and L > 1 and L <= max_verify_slot_rows and
