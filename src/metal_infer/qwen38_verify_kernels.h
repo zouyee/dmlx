@@ -2956,11 +2956,12 @@ kernel void q38_qmm_mpp_bm64_bn64(
     const uint m0 = tgid.y * BM, n0 = tgid.x * BN, K = p.K;
     const uint G = K / 64u, KW = K / 8u;
 
-    threadgroup half Bs[BN * BK];
+    threadgroup half Bs[2][BN * BK];
 
     auto tA = tensor(const_cast<device half *>(A + (size_t)m0 * K),
                      dextents<int, 2>{int(K), BM}, array<int, 2>{1, int(K)});
-    auto tB = tensor(Bs, dextents<int, 2>{BK, BN}, array<int, 2>{1, BK});
+    auto tB0 = tensor(Bs[0], dextents<int, 2>{BK, BN}, array<int, 2>{1, BK});
+    auto tB1 = tensor(Bs[1], dextents<int, 2>{BK, BN}, array<int, 2>{1, BK});
 
     constexpr auto desc = matmul2d_descriptor(
         BM, BN, BK, false, true, false,
@@ -2968,7 +2969,7 @@ kernel void q38_qmm_mpp_bm64_bn64(
     matmul2d<desc, execution_simdgroups<4>> op;
 
     auto a0 = tA.slice<BK, BM>(0, 0);
-    auto acc = op.get_destination_cooperative_tensor<decltype(a0), decltype(tB), float>();
+    auto acc = op.get_destination_cooperative_tensor<decltype(a0), decltype(tB0), float>();
     #pragma unroll
     for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
 
@@ -2979,29 +2980,55 @@ kernel void q38_qmm_mpp_bm64_bn64(
     device const uint *wr_base = w_q + (size_t)n_row * KW + (c >> 3);
     device const bfloat *sc_base = scales + (size_t)n_row * G;
     device const bfloat *bi_base = biases + (size_t)n_row * G;
-    threadgroup half4 *bd = (threadgroup half4 *)(Bs + r * BK + c);
+    threadgroup half4 *bd0 = (threadgroup half4 *)(Bs[0] + r * BK + c);
+    threadgroup half4 *bd1 = (threadgroup half4 *)(Bs[1] + r * BK + c);
+
+    // Preload g = 0 into Bs[0]
+    if (n_ok) {
+        const uint4 wv = *((device const uint4 *)(wr_base));
+        const half sc = half(sc_base[0]);
+        const half bi = half(bi_base[0]);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint w = wv[i];
+            const half4 lo = half4(half(w & 15u), half((w >> 4) & 15u), half((w >> 8) & 15u), half((w >> 12) & 15u));
+            const half4 hi = half4(half((w >> 16) & 15u), half((w >> 20) & 15u), half((w >> 24) & 15u), half((w >> 28) & 15u));
+            bd0[2 * i + 0] = fma(lo, sc, bi);
+            bd0[2 * i + 1] = fma(hi, sc, bi);
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) bd0[i] = half4(0.0h);
+    }
 
     for (uint g = 0; g < G; ++g) {
-        if (n_ok) {
-            const uint4 wv = *((device const uint4 *)(wr_base + g * 8u));
-            const half sc = half(sc_base[g]);
-            const half bi = half(bi_base[g]);
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const uint w = wv[i];
-                const half4 lo = half4(half(w & 15u), half((w >> 4) & 15u), half((w >> 8) & 15u), half((w >> 12) & 15u));
-                const half4 hi = half4(half((w >> 16) & 15u), half((w >> 20) & 15u), half((w >> 24) & 15u), half((w >> 28) & 15u));
-                bd[2 * i + 0] = fma(lo, sc, bi);
-                bd[2 * i + 1] = fma(hi, sc, bi);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint gn = g + 1u;
+        if (gn < G) {
+            threadgroup half4 *bd_nxt = (gn & 1u) ? bd1 : bd0;
+            if (n_ok) {
+                const uint4 wv = *((device const uint4 *)(wr_base + gn * 8u));
+                const half sc = half(sc_base[gn]);
+                const half bi = half(bi_base[gn]);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint w = wv[i];
+                    const half4 lo = half4(half(w & 15u), half((w >> 4) & 15u), half((w >> 8) & 15u), half((w >> 12) & 15u));
+                    const half4 hi = half4(half((w >> 16) & 15u), half((w >> 20) & 15u), half((w >> 24) & 15u), half((w >> 28) & 15u));
+                    bd_nxt[2 * i + 0] = fma(lo, sc, bi);
+                    bd_nxt[2 * i + 1] = fma(hi, sc, bi);
+                }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) bd_nxt[i] = half4(0.0h);
             }
-        } else {
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) bd[i] = half4(0.0h);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         auto sa = tA.slice<BK, BM>(int(g * 64u), 0);
-        op.run(sa, tB, acc);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (g & 1u) {
+            op.run(sa, tB1, acc);
+        } else {
+            op.run(sa, tB0, acc);
+        }
     }
 
     #pragma unroll
