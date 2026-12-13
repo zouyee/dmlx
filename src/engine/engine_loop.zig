@@ -677,6 +677,7 @@ pub const EngineLoop = struct {
     /// Requests of one client burst reach the queue several ms apart; when
     /// they are drained together they prefill in shared forwards.
     fn awaitBurst(self: *EngineLoop) void {
+        if (self.model.mtp != null or self.dsv4_model != null) return;
         if (self.active_requests.items.len > 0 or self.prefilling.items.len > 0) return;
         var head = self.request_queue.head.load(.acquire) orelse return;
         var quiet: usize = 0;
