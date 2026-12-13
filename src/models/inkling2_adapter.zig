@@ -645,7 +645,11 @@ pub const Inkling2VTableAdapter = struct {
     }
 
     fn ensureDf2RingReadyEx(ring: *qwen38_dflash2.DFlash2Context, ring_ready: *bool, allow_empty: bool, out: *[5]df2_nv.DFlash2RingLayerView) bool {
-        if ((!allow_empty and ring.fed == 0) or !(ring.isCompact() or ring.isFullWindow())) return false;
+        if (allow_empty) {
+            if (ring.tentative_start >= 0) return false;
+        } else if (ring.fed == 0 or !(ring.isCompact() or ring.isFullWindow())) {
+            return false;
+        }
         if (!ring_ready.*) {
             for (0..5) |l| {
                 ring.keys[l].eval() catch return false;
@@ -707,9 +711,10 @@ pub const Inkling2VTableAdapter = struct {
 
     fn observeTapNative(self: *Inkling2VTableAdapter, tap_hidden: Array) bool {
         if (self.df2_native == null or self.dspark != null or tap_hidden.dtype() != .bfloat16) return false;
+        const n_rows: usize = @intCast(tap_hidden.shape()[1]);
+        if (n_rows > 64) return false;
         tap_hidden.eval() catch return false;
         const tap_ptr = c.c.mlx_array_data_uint8(tap_hidden.inner) orelse return false;
-        const n_rows: usize = @intCast(tap_hidden.shape()[1]);
         return self.observeRawTapNative(@ptrCast(@alignCast(tap_ptr)), n_rows);
     }
 
