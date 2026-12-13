@@ -219,6 +219,29 @@ int qwen38_native_commit_tree_pair(
     const Qwen38AttnStateView *attn_states_b
 );
 
+typedef struct {
+    const uint32_t *token_ids;    // [S]
+    int32_t S;                    // 1..64
+    int32_t start_pos;            // absolute position of row 0
+    int32_t compute_logits;       // non-zero => run final_norm + lm_head on row S-1
+    int32_t capture_taps;         // non-zero => capture tap_bf16 [S, 5*H]
+    const Qwen38GdnStateView *gdn_states;   // [48] mutable, updated in-place
+    const Qwen38AttnStateView *attn_states; // [16] mutable, updated in-place
+} Qwen38PrefillInputs;
+
+typedef struct {
+    const void *logits_bf16;      // [V] bf16 (valid when compute_logits != 0)
+    const void *last_hidden_bf16; // [H] bf16 post-final-norm (valid when compute_logits != 0)
+    const void *tap_bf16;         // [S, 5*H] bf16 (valid when capture_taps != 0)
+    double gpu_ms;
+} Qwen38PrefillOutputs;
+
+int qwen38_native_prefill_chunk(
+    Qwen38NativeEngine *eng,
+    const Qwen38PrefillInputs *inp,
+    Qwen38PrefillOutputs *out
+);
+
 #ifdef __cplusplus
 }
 #endif

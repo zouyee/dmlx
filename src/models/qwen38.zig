@@ -4029,6 +4029,7 @@ pub const Qwen38ServingModel = struct {
     pub const HiddenTap = struct {
         ids: []const usize,
         rows: [5]?Array = .{ null, null, null, null, null },
+        pre_concat: ?Array = null,
         n: usize = 0,
         max_rows: usize = 0,
         dropped_rows: usize = 0,
@@ -4036,6 +4037,17 @@ pub const Qwen38ServingModel = struct {
         pub fn init(ids: []const usize) HiddenTap {
             std.debug.assert(ids.len <= 5);
             return .{ .ids = ids };
+        }
+
+        pub fn appendPreConcat(self: *HiddenTap, ctx: EagerContext, chunk: Array) !void {
+            if (self.pre_concat) |prev| {
+                const merged = try shape_mod.concatenateAxis(ctx, &[_]Array{ prev, chunk }, 1);
+                prev.deinit();
+                chunk.deinit();
+                self.pre_concat = merged;
+            } else {
+                self.pre_concat = chunk;
+            }
         }
 
         fn maybeCapture(self: *HiddenTap, ctx: EagerContext, layer: usize, h: Array) !void {
@@ -4063,6 +4075,11 @@ pub const Qwen38ServingModel = struct {
         }
 
         pub fn finish(self: *HiddenTap, ctx: EagerContext) !?Array {
+            if (self.pre_concat) |pc| {
+                self.pre_concat = null;
+                self.deinit();
+                return pc;
+            }
             if (self.n == 0) return null;
             var parts: [5]Array = undefined;
             for (self.rows[0..self.n], 0..) |r, i| parts[i] = r.?;
@@ -4072,6 +4089,8 @@ pub const Qwen38ServingModel = struct {
         }
 
         pub fn deinit(self: *HiddenTap) void {
+            if (self.pre_concat) |pc| pc.deinit();
+            self.pre_concat = null;
             for (&self.rows) |*r| {
                 if (r.*) |x| x.deinit();
                 r.* = null;
@@ -4443,6 +4462,145 @@ pub const Qwen38ServingModel = struct {
         ));
     }
 
+    /// Full-graph Single-CB Native Metal prefill for Qwen3.8 (chunks of <= 64 tokens).
+    /// Updates all 48 GDN conv/ssm states and 16 FullAttn KV slabs in-place so the
+    /// following speculative verify starts with zero MLX graph sync.
+    fn forwardNativePrefill(
+        self: *Qwen38ServingModel,
+        ids: []const u32,
+        capture: HiddenCapture,
+        continuation: bool,
+        tap: ?*HiddenTap,
+    ) !?ForwardCoreOut {
+        if (ids.len == 0 or capture == .all or self.paged_kv_enabled or self.rope_delta != 0) return null;
+        if (std.c.getenv("DMLX_NO_QWEN38_NATIVE_PREFILL") != null) return null;
+        if (std.c.getenv("DMLX_NO_QWEN38_NATIVE") != null) return null;
+        const nv = if (self.native_verify) |*v| v else return null;
+        if (tap) |t| {
+            if (t.ids.len != 5 or !std.mem.eql(usize, t.ids, &dflash2_tap_layer_ids)) return null;
+        }
+
+        try ensureNativeCachesReady(self, @intCast(ids.len));
+
+        var gdn_states: [48]qwen38_native.Qwen38GdnStateView = undefined;
+        var attn_states: [16]qwen38_native.Qwen38AttnStateView = undefined;
+        var g_i: usize = 0;
+        var a_i: usize = 0;
+        var cur_pos: i32 = 0;
+        for (self.layers, 0..) |*lp, layer| {
+            switch (lp.module) {
+                .gdn => {
+                    const gc = &self.caches[layer].gdn;
+                    const cv = qwen38_native.tensorViewMut(gc.conv_state) catch return null;
+                    const sv = qwen38_native.tensorViewMut(gc.ssm_state) catch return null;
+                    gdn_states[g_i] = .{
+                        .conv_state_ptr = cv.ptr,
+                        .conv_nbytes = cv.nbytes,
+                        .ssm_state_ptr = sv.ptr,
+                        .ssm_nbytes = sv.nbytes,
+                    };
+                    g_i += 1;
+                },
+                .attn => {
+                    const ac = &self.caches[layer].attn;
+                    if (ac.paged != null or ac.keys == null or ac.values == null) return null;
+                    if (a_i == 0) cur_pos = ac.len_;
+                    const kv = qwen38_native.tensorViewMut(ac.keys.?) catch return null;
+                    const vv = qwen38_native.tensorViewMut(ac.values.?) catch return null;
+                    attn_states[a_i] = .{
+                        .k_slab_ptr = kv.ptr,
+                        .v_slab_ptr = vv.ptr,
+                        .slab_nbytes = kv.nbytes,
+                        .old_kv_len = ac.len_,
+                        .kv_cap = ac.keys.?.shape()[2],
+                    };
+                    a_i += 1;
+                },
+            }
+        }
+
+        const H: usize = @intCast(self.cfg.hidden_size);
+        const tap_cols: usize = 5 * H;
+        var tap_buf: ?[]u16 = null;
+        defer if (tap_buf) |tb| self.allocator.free(tb);
+        if (tap != null) {
+            tap_buf = try self.allocator.alloc(u16, ids.len * tap_cols);
+        }
+
+        const max_chunk: usize = 64;
+        var pos: usize = 0;
+        var last_logits_ptr: ?*const anyopaque = null;
+        var last_hidden_ptr: ?*const anyopaque = null;
+        while (pos < ids.len) {
+            const step: usize = @min(ids.len - pos, max_chunk);
+            const is_last = (pos + step == ids.len);
+            const pinp: qwen38_native.Qwen38PrefillInputs = .{
+                .token_ids = ids[pos..].ptr,
+                .S = @intCast(step),
+                .start_pos = cur_pos + @as(i32, @intCast(pos)),
+                .compute_logits = @intFromBool(is_last),
+                .capture_taps = @intFromBool(tap != null),
+                .gdn_states = &gdn_states,
+                .attn_states = &attn_states,
+            };
+            var pout: qwen38_native.Qwen38PrefillOutputs = undefined;
+            @memset(std.mem.asBytes(&pout), 0);
+            if (qwen38_native.qwen38_native_prefill_chunk(nv.eng, &pinp, &pout) != 0) return null;
+
+            if (tap_buf) |tb| {
+                const src_u16: [*]const u16 = @ptrCast(@alignCast(pout.tap_bf16 orelse return null));
+                @memcpy(tb[pos * tap_cols .. (pos + step) * tap_cols], src_u16[0 .. step * tap_cols]);
+            }
+            for (0..a_i) |ai| attn_states[ai].old_kv_len += @intCast(step);
+            for (self.layers, 0..) |*lp, layer| {
+                if (lp.module == .attn) self.caches[layer].attn.len_ += @intCast(step);
+            }
+            if (is_last) {
+                last_logits_ptr = pout.logits_bf16;
+                last_hidden_ptr = pout.last_hidden_bf16;
+            }
+            pos += step;
+        }
+        self.native_caches_synced = true;
+
+        if (tap) |t| {
+            const tb = tap_buf.?;
+            const t_arr = Array.fromHandle(c.c.mlx_array_new_data(
+                tb.ptr,
+                &[_]i32{ 1, @intCast(ids.len), @intCast(tap_cols) },
+                3,
+                c.c.MLX_BFLOAT16,
+            ));
+            try t.appendPreConcat(self.ctx, t_arr);
+        }
+
+        const v_i32: i32 = @intCast(self.cfg.vocab_size);
+        const h_i32: i32 = @intCast(self.cfg.hidden_size);
+        const logits = Array.fromHandle(c.c.mlx_array_new_data(
+            last_logits_ptr orelse return null,
+            &[_]i32{ 1, 1, v_i32 },
+            3,
+            c.c.MLX_BFLOAT16,
+        ));
+        errdefer logits.deinit();
+        const hidden_cap: ?Array = if (capture == .last)
+            Array.fromHandle(c.c.mlx_array_new_data(
+                last_hidden_ptr orelse return null,
+                &[_]i32{ 1, 1, h_i32 },
+                3,
+                c.c.MLX_BFLOAT16,
+            ))
+        else
+            null;
+        errdefer if (hidden_cap) |hc| hc.deinit();
+
+        if (ids.len > 1 and !continuation) {
+            self.storeSnapshot(ids, logits, null) catch |err|
+                std.log.warn("[qwen38] prefix snapshot store failed: {}", .{err});
+        }
+        return .{ .logits = logits, .hidden = hidden_cap };
+    }
+
     pub fn forwardTokensCoreCont(
         self: *Qwen38ServingModel,
         ids: []const u32,
@@ -4552,6 +4710,12 @@ pub const Qwen38ServingModel = struct {
                 }
             }
             try self.reset();
+        }
+
+        if (vision == null and last_logits_only and capture != .all) {
+            if (try self.forwardNativePrefill(ids, capture, continuation, tap)) |res| {
+                return res;
+            }
         }
 
         var h: Array = undefined;

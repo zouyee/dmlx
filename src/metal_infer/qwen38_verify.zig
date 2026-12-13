@@ -194,6 +194,29 @@ pub extern "c" fn qwen38_native_sample_logits_pair(
     out_ids: [*]i32,
 ) c_int;
 
+pub const Qwen38PrefillInputs = extern struct {
+    token_ids: [*]const u32,
+    S: i32,
+    start_pos: i32,
+    compute_logits: i32,
+    capture_taps: i32,
+    gdn_states: [*]const Qwen38GdnStateView,
+    attn_states: [*]const Qwen38AttnStateView,
+};
+
+pub const Qwen38PrefillOutputs = extern struct {
+    logits_bf16: ?*const anyopaque,
+    last_hidden_bf16: ?*const anyopaque,
+    tap_bf16: ?*const anyopaque,
+    gpu_ms: f64,
+};
+
+pub extern "c" fn qwen38_native_prefill_chunk(
+    eng: *Qwen38NativeEngine,
+    inp: *const Qwen38PrefillInputs,
+    out: *Qwen38PrefillOutputs,
+) c_int;
+
 pub fn tensorView(arr: Array) !Qwen38TensorView {
     const ptr = c.c.mlx_array_data_uint8(arr.inner) orelse return error.ArrayNotEvaluated;
     return .{
