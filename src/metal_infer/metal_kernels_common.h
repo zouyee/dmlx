@@ -84,6 +84,310 @@ static inline ulong dmlx_splitmix64(ulong x) {
 static inline float dmlx_u01_from_u64(ulong h) {
     return float((h >> 40) & 0xFFFFFFULL) * (1.0f / 16777216.0f);
 }
+
+// Bit-exact coupled keyed Gumbel-Max PRNG matching src/engine/accept_gpu.zig.
+static inline ulong dmlx_mix64(ulong x) {
+    x ^= x >> 30;
+    x *= 0xBF58476D1CE4E5B9UL;
+    x ^= x >> 27;
+    x *= 0x94D049BB133111EBUL;
+    return x ^ (x >> 31);
+}
+
+static inline float dmlx_keyed_gumbel(ulong seed, uint pos, uint id) {
+    ulong x = dmlx_mix64(seed + 0x9E3779B97F4A7C15UL);
+    x = dmlx_mix64(x ^ (ulong(pos) * 0xD1B54A32D192ED03UL));
+    x = dmlx_mix64(x ^ ulong(id));
+    float u = (float(uint(x >> 41)) + 0.5f) * (1.0f / 8388608.0f);
+    return -log(-log(u));
+}
+
+// Shared 2-stage greedy argmax kernels (16 shards, exact smaller-index tie-break).
+template <typename T>
+static inline void dmlx_argmax_part_impl(
+    const device T* logits,
+    device float* part_val,
+    device int* part_idx,
+    uint V,
+    uint tid,
+    uint2 tgid
+) {
+    constexpr uint SHARDS = 16u;
+    const uint shard = tgid.x;
+    const uint row = tgid.y;
+    const uint chunk = (V + SHARDS - 1u) / SHARDS;
+    const uint start = shard * chunk;
+    const uint end = min(start + chunk, V);
+    const device T* lr = logits + ulong(row) * ulong(V);
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    for (uint i = start + tid; i < end; i += 256u) {
+        const float v = float(lr[i]);
+        const int idx = int(i);
+        if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; }
+    }
+    for (uint off = 16u; off > 0u; off >>= 1) {
+        float ov = simd_shuffle_down(bv, off);
+        int oi = simd_shuffle_down(bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    threadgroup float s_v[8];
+    threadgroup int s_i[8];
+    const uint sg = tid >> 5;
+    const uint lane = tid & 31u;
+    if (lane == 0u) { s_v[sg] = bv; s_i[sg] = bi; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float mv = (lane < 8u) ? s_v[lane] : -INFINITY;
+        int mi = (lane < 8u) ? s_i[lane] : 0x7fffffff;
+        for (uint off = 4u; off > 0u; off >>= 1) {
+            float ov = simd_shuffle_down(mv, off);
+            int oi = simd_shuffle_down(mi, off);
+            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+        }
+        if (lane == 0u) {
+            part_val[row * SHARDS + shard] = mv;
+            part_idx[row * SHARDS + shard] = mi;
+        }
+    }
+}
+
+kernel void dmlx_argmax_part_bf16(
+    const device bfloat16_t* logits [[buffer(0)]],
+    device float* part_val          [[buffer(1)]],
+    device int* part_idx            [[buffer(2)]],
+    constant uint* V_in             [[buffer(3)]],
+    uint tid                        [[thread_index_in_threadgroup]],
+    uint2 tgid                      [[threadgroup_position_in_grid]]
+) {
+    dmlx_argmax_part_impl<bfloat16_t>(logits, part_val, part_idx, V_in[0], tid, tgid);
+}
+
+kernel void dmlx_argmax_part_f32(
+    const device float* logits      [[buffer(0)]],
+    device float* part_val          [[buffer(1)]],
+    device int* part_idx            [[buffer(2)]],
+    constant uint* V_in             [[buffer(3)]],
+    uint tid                        [[thread_index_in_threadgroup]],
+    uint2 tgid                      [[threadgroup_position_in_grid]]
+) {
+    dmlx_argmax_part_impl<float>(logits, part_val, part_idx, V_in[0], tid, tgid);
+}
+
+kernel void dmlx_argmax_reduce(
+    const device float* part_val    [[buffer(0)]],
+    const device int* part_idx      [[buffer(1)]],
+    device int* out_ids             [[buffer(2)]],
+    uint lane                       [[thread_index_in_threadgroup]],
+    uint row                        [[threadgroup_position_in_grid]]
+) {
+    constexpr uint SHARDS = 16u;
+    float mv = (lane < SHARDS) ? part_val[row * SHARDS + lane] : -INFINITY;
+    int mi = (lane < SHARDS) ? part_idx[row * SHARDS + lane] : 0x7fffffff;
+    for (uint off = 8u; off > 0u; off >>= 1) {
+        float ov = simd_shuffle_down(mv, off);
+        int oi = simd_shuffle_down(mi, off);
+        if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+    }
+    if (lane == 0u) out_ids[row] = (mi == 0x7fffffff) ? 0 : mi;
+}
+
+// Shared 2-stage top-K keyed Gumbel-Max sampler (32 shards, K <= 32).
+template <typename T>
+static inline void dmlx_sample_topk_part_impl(
+    const device T* logits,
+    device float* part_val,
+    device int* part_idx,
+    uint V,
+    uint K_in,
+    uint tid,
+    uint2 tgid
+) {
+    constexpr uint SHARDS = 32u;
+    const uint K = min(K_in, 32u);
+    const uint shard = tgid.x;
+    const uint row = tgid.y;
+    const uint chunk = (V + SHARDS - 1u) / SHARDS;
+    const uint start = shard * chunk;
+    const uint end = min(start + chunk, V);
+    const device T* lr = logits + ulong(row) * ulong(V);
+    const uint sg = tid >> 5;
+    const uint lane = tid & 31u;
+
+    float v0 = -INFINITY, v1 = -INFINITY, v2 = -INFINITY, v3 = -INFINITY;
+    int i0 = 0x7fffffff, i1 = 0x7fffffff, i2 = 0x7fffffff, i3 = 0x7fffffff;
+    for (uint i = start + tid; i < end; i += 256u) {
+        const float v = float(lr[i]);
+        const int idx = int(i);
+        if (v > v3 || (v == v3 && idx < i3)) {
+            if (v > v0 || (v == v0 && idx < i0)) {
+                v3 = v2; i3 = i2; v2 = v1; i2 = i1; v1 = v0; i1 = i0; v0 = v; i0 = idx;
+            } else if (v > v1 || (v == v1 && idx < i1)) {
+                v3 = v2; i3 = i2; v2 = v1; i2 = i1; v1 = v; i1 = idx;
+            } else if (v > v2 || (v == v2 && idx < i2)) {
+                v3 = v2; i3 = i2; v2 = v; i2 = idx;
+            } else {
+                v3 = v; i3 = idx;
+            }
+        }
+    }
+
+    threadgroup float sm_v[2][8];
+    threadgroup int sm_i[2][8];
+    threadgroup int sm_owner[2][8];
+    device float* ov = part_val + (row * SHARDS + shard) * 32u;
+    device int* oi = part_idx + (row * SHARDS + shard) * 32u;
+
+    for (uint k = 0u; k < K; ++k) {
+        const uint b = k & 1u;
+        float cv = v0;
+        int ci = i0;
+        int co = int(tid);
+        for (uint off = 16u; off > 0u; off >>= 1) {
+            float xv = simd_shuffle_down(cv, off);
+            int xi = simd_shuffle_down(ci, off);
+            int xo = simd_shuffle_down(co, off);
+            if (xv > cv || (xv == cv && xi < ci)) { cv = xv; ci = xi; co = xo; }
+        }
+        if (lane == 0u) { sm_v[b][sg] = cv; sm_i[b][sg] = ci; sm_owner[b][sg] = co; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float bv = sm_v[b][0];
+        int bi = sm_i[b][0];
+        int bo = sm_owner[b][0];
+        #pragma unroll
+        for (int s = 1; s < 8; ++s) {
+            if (sm_v[b][s] > bv || (sm_v[b][s] == bv && sm_i[b][s] < bi)) {
+                bv = sm_v[b][s]; bi = sm_i[b][s]; bo = sm_owner[b][s];
+            }
+        }
+        if (int(tid) == bo) {
+            v0 = v1; i0 = i1; v1 = v2; i1 = i2; v2 = v3; i2 = i3; v3 = -INFINITY; i3 = 0x7fffffff;
+        }
+        if (tid == 0u) {
+            ov[k] = bv;
+            oi[k] = bi;
+        }
+    }
+}
+
+kernel void dmlx_sample_topk_part_bf16(
+    const device bfloat16_t* logits [[buffer(0)]],
+    device float* part_val          [[buffer(1)]],
+    device int* part_idx            [[buffer(2)]],
+    constant uint* params           [[buffer(3)]],
+    uint tid                        [[thread_index_in_threadgroup]],
+    uint2 tgid                      [[threadgroup_position_in_grid]]
+) {
+    dmlx_sample_topk_part_impl<bfloat16_t>(logits, part_val, part_idx, params[0], params[1], tid, tgid);
+}
+
+kernel void dmlx_sample_topk_part_f32(
+    const device float* logits      [[buffer(0)]],
+    device float* part_val          [[buffer(1)]],
+    device int* part_idx            [[buffer(2)]],
+    constant uint* params           [[buffer(3)]],
+    uint tid                        [[thread_index_in_threadgroup]],
+    uint2 tgid                      [[threadgroup_position_in_grid]]
+) {
+    dmlx_sample_topk_part_impl<float>(logits, part_val, part_idx, params[0], params[1], tid, tgid);
+}
+
+static inline void dmlx_sample_topk_reduce_impl(
+    const device float* part_val,
+    const device int* part_idx,
+    const device ulong* key_pos,
+    device int* out_ids,
+    uint K_in,
+    float inv_temp,
+    float top_p,
+    ulong seed,
+    uint row
+) {
+    constexpr uint SHARDS = 32u;
+    const uint K = min(K_in, 32u);
+    const uint pos = uint(key_pos[row]);
+    const device float* pv = part_val + row * SHARDS * 32u;
+    const device int* pi = part_idx + row * SHARDS * 32u;
+
+    uint ptr[32];
+    for (uint s = 0u; s < SHARDS; ++s) ptr[s] = 0u;
+    float top_v[32];
+    int top_i[32];
+    for (uint k = 0u; k < K; ++k) {
+        float bv = -INFINITY;
+        int bi = 0x7fffffff;
+        uint bs = 0u;
+        for (uint s = 0u; s < SHARDS; ++s) {
+            const uint p = ptr[s];
+            if (p < K) {
+                const float v = pv[s * 32u + p];
+                const int idx = pi[s * 32u + p];
+                if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; bs = s; }
+            }
+        }
+        top_v[k] = bv;
+        top_i[k] = bi;
+        ptr[bs]++;
+    }
+    if (top_i[0] == 0x7fffffff) { out_ids[row] = 0; return; }
+
+    float scaled[32];
+    const float mx = top_v[0] * inv_temp;
+    float sum_e = 0.0f;
+    for (uint k = 0u; k < K; ++k) {
+        if (top_i[k] == 0x7fffffff) { scaled[k] = -INFINITY; continue; }
+        scaled[k] = top_v[k] * inv_temp;
+        sum_e += exp(scaled[k] - mx);
+    }
+    const float inv_sum = 1.0f / max(sum_e, 1e-30f);
+    float cum = 0.0f;
+    float best_g = -INFINITY;
+    int best_tok = top_i[0];
+    for (uint k = 0u; k < K; ++k) {
+        if (top_i[k] == 0x7fffffff) break;
+        if (k > 0u && top_p < 1.0f && cum >= top_p) break;
+        const float p = exp(scaled[k] - mx) * inv_sum;
+        cum += p;
+        const float g = scaled[k] + dmlx_keyed_gumbel(seed, pos, uint(top_i[k]));
+        if (g > best_g || (g == best_g && top_i[k] < best_tok)) {
+            best_g = g;
+            best_tok = top_i[k];
+        }
+    }
+    out_ids[row] = best_tok;
+}
+
+kernel void dmlx_sample_topk_reduce_single(
+    const device float* part_val    [[buffer(0)]],
+    const device int* part_idx      [[buffer(1)]],
+    const device ulong* key_pos     [[buffer(2)]],
+    device int* out_ids             [[buffer(3)]],
+    constant uint* params           [[buffer(4)]], // [K, temp_bits, top_p_bits, seed_lo, seed_hi]
+    uint tid                        [[thread_index_in_threadgroup]],
+    uint row                        [[threadgroup_position_in_grid]]
+) {
+    if (tid != 0u) return;
+    const float inv_temp = 1.0f / max(as_type<float>(params[1]), 1e-6f);
+    const ulong seed = ulong(params[3]) | (ulong(params[4]) << 32);
+    dmlx_sample_topk_reduce_impl(part_val, part_idx, key_pos, out_ids, params[0], inv_temp, as_type<float>(params[2]), seed, row);
+}
+
+kernel void dmlx_sample_topk_reduce_dual(
+    const device float* part_val    [[buffer(0)]],
+    const device int* part_idx      [[buffer(1)]],
+    const device ulong* key_pos     [[buffer(2)]],
+    device int* out_ids             [[buffer(3)]],
+    constant uint* params           [[buffer(4)]], // [K, temp_bits, top_p_bits, seed_a_lo, seed_a_hi, split_row, seed_b_lo, seed_b_hi]
+    uint tid                        [[thread_index_in_threadgroup]],
+    uint row                        [[threadgroup_position_in_grid]]
+) {
+    if (tid != 0u) return;
+    const float inv_temp = 1.0f / max(as_type<float>(params[1]), 1e-6f);
+    const ulong seed = (row < params[5])
+        ? (ulong(params[3]) | (ulong(params[4]) << 32))
+        : (ulong(params[6]) | (ulong(params[7]) << 32));
+    dmlx_sample_topk_reduce_impl(part_val, part_idx, key_pos, out_ids, params[0], inv_temp, as_type<float>(params[2]), seed, row);
+}
 )DMLX_COMMON";
 
 #endif // DMLX_METAL_KERNELS_COMMON_H

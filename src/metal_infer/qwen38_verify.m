@@ -474,10 +474,10 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     eng->p_sdpa_combine     = make_pso(dev, lib, "q38_sdpa_verify_combine");
     eng->p_attn_out_gate    = make_pso(dev, lib, "q38_attn_out_gate");
     eng->p_attn_kv_compact  = make_pso(dev, lib, "q38_attn_kv_compact");
-    eng->p_argmax_part      = make_pso(dev, lib, "q38_argmax_part");
-    eng->p_argmax_reduce    = make_pso(dev, lib, "q38_argmax_reduce");
-    eng->p_sample_part      = make_pso(dev, lib, "q38_sample_topk_part");
-    eng->p_sample_reduce    = make_pso(dev, lib, "q38_sample_topk_reduce");
+    eng->p_argmax_part      = make_pso(dev, lib, "dmlx_argmax_part_bf16");
+    eng->p_argmax_reduce    = make_pso(dev, lib, "dmlx_argmax_reduce");
+    eng->p_sample_part      = make_pso(dev, lib, "dmlx_sample_topk_part_bf16");
+    eng->p_sample_reduce    = make_pso(dev, lib, "dmlx_sample_topk_reduce_dual");
     eng->p_qmm_tile32_half  = make_pso(dev, lib, "q38_qmm_tile32_half");
     eng->p_silu_mul_to_half = make_pso(dev, lib, "q38_silu_mul_to_half");
     eng->p_gdn_pf_conv_post = make_pso(dev, lib, "q38_gdn_prefill_conv_post");

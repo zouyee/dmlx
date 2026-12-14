@@ -477,10 +477,10 @@ Ink2NativeEngine *inkling2_native_create(const Ink2ModelDesc *desc) {
         eng->p_post_mlp_conv_res = make_pso(dev, lib, @"ink2_post_mlp_conv_res");
         eng->p_commit_conv = make_pso(dev, lib, @"ink2_commit_conv");
         eng->p_commit_kv = make_pso(dev, lib, @"ink2_commit_kv");
-        eng->p_argmax_part = make_pso(dev, lib, @"ink2_argmax_part");
-        eng->p_argmax_reduce = make_pso(dev, lib, @"ink2_argmax_reduce");
-        eng->p_sample_part = make_pso(dev, lib, @"ink2_sample_topk_part");
-        eng->p_sample_reduce = make_pso(dev, lib, @"ink2_sample_topk_reduce");
+        eng->p_argmax_part = make_pso(dev, lib, @"dmlx_argmax_part_f32");
+        eng->p_argmax_reduce = make_pso(dev, lib, @"dmlx_argmax_reduce");
+        eng->p_sample_part = make_pso(dev, lib, @"dmlx_sample_topk_part_f32");
+        eng->p_sample_reduce = make_pso(dev, lib, @"dmlx_sample_topk_reduce_single");
 
         eng->p_pf_weighted_rmsnorm_f32_qkv = make_pso(dev, lib, @"ink2_pf_weighted_rmsnorm_f32_qkv");
         eng->p_pf_depth_attention = make_pso(dev, lib, @"ink2_pf_depth_attention");
