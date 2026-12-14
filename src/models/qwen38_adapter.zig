@@ -1149,7 +1149,7 @@ pub const Qwen38VTableAdapter = struct {
         if (self.df2_recent_len < self.df2_recent_tokens.len) self.df2_recent_len += 1;
     }
 
-    fn df2NativeVocabSplitForTokens(anchor: u32, recent: []const u32) i32 {
+    pub fn df2NativeVocabSplitForTokens(anchor: u32, recent: []const u32) i32 {
         return spec_common.selectVocabSplit(anchor, recent);
     }
 
