@@ -339,7 +339,9 @@ test "Qwen38GDN fused tail kernel matches eager tail" {
 test "Qwen38GDN fused conv+tail kernel matches eager conv chain + eager tail" {
     c.initErrorHandler();
     const allocator = std.testing.allocator;
-    const ctx = EagerContext.init(allocator);
+    const stream = c.c.mlx_default_gpu_stream_new();
+    defer _ = c.c.mlx_stream_free(stream);
+    const ctx = EagerContext.initWithStream(allocator, .{ .inner = stream });
 
     const Case = struct { hv: i32, hk: i32, d: i32, k: i32, qkv_bf16: bool = false, conv_bf16: bool = false };
     for ([_]Case{

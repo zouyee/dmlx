@@ -7,12 +7,14 @@
 const std = @import("std");
 const c = @import("mlx").c;
 const array_mod = @import("mlx").array;
+const ops = @import("mlx").ops;
 const q38_nv = @import("../metal_infer/qwen38_verify.zig");
 const df2_nv = @import("../metal_infer/dflash2_native.zig");
 const qwen38_dflash2 = @import("qwen38_dflash2.zig");
 const qwen38_dspine = @import("qwen38_dspine.zig");
 
 const Array = array_mod.Array;
+const EagerContext = ops.EagerContext;
 
 /// Vocab-tier boundaries for native DFlash2/DSpine lm_head subsetting.
 /// Special control tokens live at `>= vocab_trail` and are always retained by
@@ -195,6 +197,125 @@ pub fn resolveDrafterDir(
         }
     }
     return null;
+}
+
+pub const DFlash2NativeInitOpts = struct {
+    vocab_size: i32,
+    vocab_split: i32 = 0,
+    vocab_trail: i32 = 0,
+    draft_bits: u8 = 4,
+    embed_bf16: q38_nv.Qwen38TensorView,
+    embed_norm_bf16: q38_nv.Qwen38TensorView = .{ .ptr = null, .nbytes = 0 },
+    lm_head: q38_nv.Qwen38Q4View,
+    shared_verify_eng: ?*q38_nv.Qwen38NativeEngine = null,
+};
+
+/// Builds a 5-layer `DFlash2ModelDesc` from a loaded `DFlash2` drafter and
+/// creates the native single-CB Metal drafter engine. Shared across Qwen4,
+/// Qwen3.8, and Inkling-2-Mini adapters.
+pub fn createDFlash2NativeEngine(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    m: *const qwen38_dflash2.DFlash2,
+    keep: *std.ArrayList(Array),
+    opts: DFlash2NativeInitOpts,
+) !*df2_nv.DFlash2NativeEngine {
+    const cfg = &m.cfg;
+    try m.predecessor_codebook.eval();
+    try m.successor_codebook.eval();
+    if (m.predecessor_codebook.dtype() != .bfloat16 or m.successor_codebook.dtype() != .bfloat16) {
+        return error.UnsupportedDtype;
+    }
+
+    var ldescs: [5]df2_nv.DFlash2LayerDesc = undefined;
+    for (m.layers, 0..) |*l, i| {
+        ldescs[i] = .{
+            .input_ln_f32 = try q38_nv.ensureF32View(ctx, allocator, keep, l.input_layernorm_f32),
+            .post_attn_ln_f32 = try q38_nv.ensureF32View(ctx, allocator, keep, l.post_attention_layernorm_f32),
+            .q_proj = try df2_nv.qViewFromMtpLinear(l.q_proj.w, l.q_proj.scales, l.q_proj.biases, opts.draft_bits),
+            .k_proj = try df2_nv.qViewFromMtpLinear(l.k_proj.w, l.k_proj.scales, l.k_proj.biases, opts.draft_bits),
+            .v_proj = try df2_nv.qViewFromMtpLinear(l.v_proj.w, l.v_proj.scales, l.v_proj.biases, opts.draft_bits),
+            .o_proj = try df2_nv.qViewFromMtpLinear(l.o_proj.w, l.o_proj.scales, l.o_proj.biases, opts.draft_bits),
+            .q_norm_f32 = try q38_nv.ensureF32View(ctx, allocator, keep, l.q_norm),
+            .k_norm_f32 = try q38_nv.ensureF32View(ctx, allocator, keep, l.k_norm),
+            .attn_conv = .{
+                .base_kernel_bf16 = try df2_nv.ensureContigBf16View(ctx, l.attention_conv.base_kernel, keep),
+                .kernel_proj = try df2_nv.qViewFromMtpLinear(l.attention_conv.kernel_projection.w, l.attention_conv.kernel_projection.scales, l.attention_conv.kernel_projection.biases, opts.draft_bits),
+            },
+            .mlp_conv = .{
+                .base_kernel_bf16 = try df2_nv.ensureContigBf16View(ctx, l.mlp_conv.base_kernel, keep),
+                .kernel_proj = try df2_nv.qViewFromMtpLinear(l.mlp_conv.kernel_projection.w, l.mlp_conv.kernel_projection.scales, l.mlp_conv.kernel_projection.biases, opts.draft_bits),
+            },
+            .gate_proj = try df2_nv.qViewFromMtpLinear(l.gate_proj.w, l.gate_proj.scales, l.gate_proj.biases, opts.draft_bits),
+            .up_proj = try df2_nv.qViewFromMtpLinear(l.up_proj.w, l.up_proj.scales, l.up_proj.biases, opts.draft_bits),
+            .down_proj = try df2_nv.qViewFromMtpLinear(l.down_proj.w, l.down_proj.scales, l.down_proj.biases, opts.draft_bits),
+        };
+    }
+
+    const desc: df2_nv.DFlash2ModelDesc = .{
+        .num_layers = @intCast(cfg.num_hidden_layers),
+        .hidden_size = @intCast(cfg.hidden_size),
+        .intermediate_size = @intCast(cfg.intermediate_size),
+        .num_heads = @intCast(cfg.num_attention_heads),
+        .num_kv_heads = @intCast(cfg.num_key_value_heads),
+        .head_dim = @intCast(cfg.head_dim),
+        .vocab_size = opts.vocab_size,
+        .block_size = @intCast(cfg.block_size),
+        .conv_kernel_size = @intCast(cfg.conv_kernel_size),
+        .conv_group_size = @intCast(cfg.conv_group_size),
+        .selector_rank = @intCast(cfg.selector_rank),
+        .selector_top_k = @intCast(cfg.selector_top_k),
+        .vocab_split = opts.vocab_split,
+        .vocab_trail = opts.vocab_trail,
+        .rope_theta = cfg.rope_theta,
+        .rms_norm_eps = cfg.rms_norm_eps,
+        .final_logit_softcap = cfg.final_logit_softcapping,
+        .softcap_after = if (cfg.softcap_after_correction) 1 else 0,
+        .draft_bits = @intCast(opts.draft_bits),
+        .embed_bf16 = opts.embed_bf16,
+        .embed_norm_bf16 = opts.embed_norm_bf16,
+        .fc = try df2_nv.qViewFromMtpLinear(m.fc.w, m.fc.scales, m.fc.biases, opts.draft_bits),
+        .hidden_norm_f32 = try q38_nv.ensureF32View(ctx, allocator, keep, m.hidden_norm_f32),
+        .norm_f32 = try q38_nv.ensureF32View(ctx, allocator, keep, m.norm_f32),
+        .lm_head = opts.lm_head,
+        .selector_hp = try df2_nv.qViewFromMtpLinear(m.selector_hidden_projection.w, m.selector_hidden_projection.scales, m.selector_hidden_projection.biases, opts.draft_bits),
+        .layers = &ldescs,
+        .shared_verify_eng = opts.shared_verify_eng,
+    };
+    return df2_nv.dflash2_native_create(&desc) orelse error.NativeInitFailed;
+}
+
+/// Observes `n_accepted` tap hidden rows into a native DFlash2 KV ring and
+/// advances `ring.pos` / `ring.fed` on success.
+pub fn observeDFlash2Decode(
+    eng: *df2_nv.DFlash2NativeEngine,
+    tap_ptr: ?*const anyopaque,
+    tap_rows: i32,
+    path_i32: [*]const i32,
+    n_accepted: usize,
+    ring: *qwen38_dflash2.DFlash2Context,
+    rings: *[5]df2_nv.DFlash2RingLayerView,
+) bool {
+    const write_start: i32 = @intCast(@mod(ring.fed, ring.ring_slots));
+    const rc = df2_nv.dflash2_native_observe_decode(
+        eng,
+        tap_ptr,
+        tap_rows,
+        path_i32,
+        @intCast(n_accepted),
+        ring.fed,
+        write_start,
+        @intCast(ring.ring_slots),
+        ring.capacity,
+        rings,
+    );
+    if (rc != 0) return false;
+    for (0..n_accepted) |j| {
+        const slot: usize = @intCast(@mod(ring.fed + @as(i64, @intCast(j)), ring.ring_slots));
+        ring.pos[slot] = ring.fed + @as(i64, @intCast(j));
+    }
+    ring.fed += @intCast(n_accepted);
+    return true;
 }
 
 test "speculative_common.selectVocabSplit: tier escalation and trail bypass" {

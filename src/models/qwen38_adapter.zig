@@ -1181,66 +1181,15 @@ pub const Qwen38VTableAdapter = struct {
             return error.UnsupportedShape;
         }
         try emb.eval();
-        try m.predecessor_codebook.eval();
-        try m.successor_codebook.eval();
-        if (m.predecessor_codebook.dtype() != .bfloat16 or m.successor_codebook.dtype() != .bfloat16) {
-            return error.UnsupportedDtype;
-        }
-
-        var ldescs: [5]df2_nv.DFlash2LayerDesc = undefined;
-        for (m.layers, 0..) |*l, i| {
-            ldescs[i] = .{
-                .input_ln_f32 = try q38_nv.ensureF32View(ctx, self.allocator, &self.df2_native_keep, l.input_layernorm_f32),
-                .post_attn_ln_f32 = try q38_nv.ensureF32View(ctx, self.allocator, &self.df2_native_keep, l.post_attention_layernorm_f32),
-                .q_proj = try df2_nv.q4ViewFromMtpLinear(l.q_proj.w, l.q_proj.scales, l.q_proj.biases),
-                .k_proj = try df2_nv.q4ViewFromMtpLinear(l.k_proj.w, l.k_proj.scales, l.k_proj.biases),
-                .v_proj = try df2_nv.q4ViewFromMtpLinear(l.v_proj.w, l.v_proj.scales, l.v_proj.biases),
-                .o_proj = try df2_nv.q4ViewFromMtpLinear(l.o_proj.w, l.o_proj.scales, l.o_proj.biases),
-                .q_norm_f32 = try q38_nv.ensureF32View(ctx, self.allocator, &self.df2_native_keep, l.q_norm),
-                .k_norm_f32 = try q38_nv.ensureF32View(ctx, self.allocator, &self.df2_native_keep, l.k_norm),
-                .attn_conv = .{
-                    .base_kernel_bf16 = try df2_nv.ensureContigBf16View(ctx, l.attention_conv.base_kernel, &self.df2_native_keep),
-                    .kernel_proj = try df2_nv.q4ViewFromMtpLinear(l.attention_conv.kernel_projection.w, l.attention_conv.kernel_projection.scales, l.attention_conv.kernel_projection.biases),
-                },
-                .mlp_conv = .{
-                    .base_kernel_bf16 = try df2_nv.ensureContigBf16View(ctx, l.mlp_conv.base_kernel, &self.df2_native_keep),
-                    .kernel_proj = try df2_nv.q4ViewFromMtpLinear(l.mlp_conv.kernel_projection.w, l.mlp_conv.kernel_projection.scales, l.mlp_conv.kernel_projection.biases),
-                },
-                .gate_proj = try df2_nv.q4ViewFromMtpLinear(l.gate_proj.w, l.gate_proj.scales, l.gate_proj.biases),
-                .up_proj = try df2_nv.q4ViewFromMtpLinear(l.up_proj.w, l.up_proj.scales, l.up_proj.biases),
-                .down_proj = try df2_nv.q4ViewFromMtpLinear(l.down_proj.w, l.down_proj.scales, l.down_proj.biases),
-            };
-        }
-
-        const desc: df2_nv.DFlash2ModelDesc = .{
-            .num_layers = @intCast(cfg.num_hidden_layers),
-            .hidden_size = @intCast(cfg.hidden_size),
-            .intermediate_size = @intCast(cfg.intermediate_size),
-            .num_heads = @intCast(cfg.num_attention_heads),
-            .num_kv_heads = @intCast(cfg.num_key_value_heads),
-            .head_dim = @intCast(cfg.head_dim),
+        const eng = try spec_common.createDFlash2NativeEngine(self.allocator, ctx, m, &self.df2_native_keep, .{
             .vocab_size = @intCast(cfg.vocab_size),
-            .block_size = @intCast(cfg.block_size),
-            .conv_kernel_size = @intCast(cfg.conv_kernel_size),
-            .conv_group_size = @intCast(cfg.conv_group_size),
-            .selector_rank = @intCast(cfg.selector_rank),
-            .selector_top_k = @intCast(cfg.selector_top_k),
             .vocab_split = df2_vocab_split,
             .vocab_trail = df2_vocab_trail,
-            .rope_theta = cfg.rope_theta,
-            .rms_norm_eps = cfg.rms_norm_eps,
-            .final_logit_softcap = cfg.final_logit_softcapping,
-            .softcap_after = if (cfg.softcap_after_correction) 1 else 0,
+            .draft_bits = 4,
             .embed_bf16 = try q38_nv.tensorView(emb),
-            .fc = try df2_nv.q4ViewFromMtpLinear(m.fc.w, m.fc.scales, m.fc.biases),
-            .hidden_norm_f32 = try q38_nv.ensureF32View(ctx, self.allocator, &self.df2_native_keep, m.hidden_norm_f32),
-            .norm_f32 = try q38_nv.ensureF32View(ctx, self.allocator, &self.df2_native_keep, m.norm_f32),
             .lm_head = try df2_nv.q4ViewFromMtpLinear(lm.w, lm.scales, lm.biases),
-            .selector_hp = try df2_nv.q4ViewFromMtpLinear(m.selector_hidden_projection.w, m.selector_hidden_projection.scales, m.selector_hidden_projection.biases),
-            .layers = &ldescs,
             .shared_verify_eng = if (self.model.native_verify) |nv| nv.eng else null,
-        };
-        const eng = df2_nv.dflash2_native_create(&desc) orelse return error.NativeInitFailed;
+        });
         self.df2_native = eng;
         std.log.info("Qwen3.8 DFlash2: native single-CB Metal drafter initialized (zero-copy ring SDPA)", .{});
     }
@@ -1250,23 +1199,7 @@ pub const Qwen38VTableAdapter = struct {
         ready: *bool,
         rings_out: *[5]df2_nv.DFlash2RingLayerView,
     ) !void {
-        if (!ready.*) {
-            for (0..5) |l| {
-                try ring.keys[l].eval();
-                try ring.values[l].eval();
-            }
-            _ = c.c.mlx_clear_cache();
-            ready.* = true;
-        }
-        for (0..5) |l| {
-            const kv = try q38_nv.tensorViewMut(ring.keys[l]);
-            const vv = try q38_nv.tensorViewMut(ring.values[l]);
-            rings_out[l] = .{
-                .k_ptr = kv.ptr,
-                .v_ptr = vv.ptr,
-                .nbytes = kv.nbytes,
-            };
-        }
+        return spec_common.exportDFlash2Rings(ring, ready, rings_out);
     }
 
     fn ensureDf2RingReady(self: *Qwen38VTableAdapter, rings_out: *[5]df2_nv.DFlash2RingLayerView) !void {
