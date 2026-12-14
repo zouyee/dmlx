@@ -188,20 +188,35 @@ pub fn compiledPreCache(allocator: std.mem.Allocator) !Closure {
     return compile_mod.compile(base, false);
 }
 
-/// Slab-allocated KV cache: keys/values are [1, n_kv, capacity, head_dim]
-/// buffers grown in 256-token slabs (capacity doubles when a grow is needed,
-/// so appends are amortized O(1)); `len` tracks the number of valid tokens.
+/// New handle to the same immutable MLX array; no data is copied.
+fn retainArray(value: Array) !Array {
+    var handle = c.c.mlx_array_new();
+    errdefer _ = c.c.mlx_array_free(handle);
+    try c.check(c.c.mlx_array_set(&handle, value.inner));
+    return Array.fromHandle(handle);
+}
+
+/// Slab-allocated KV cache with optional two-segment read-only shared prefix:
+/// - `prefix_keys`/`prefix_values` hold immutable read-only shared rows `[0, prefix_len_)`,
+///   where `prefix_len_` is always a multiple of `prefix_align` (32, matching Metal `BK=32`).
+/// - `keys`/`values` hold the private mutable tail `[prefix_len_, len_)` grown in 256-token slabs.
 pub const Qwen38AttnCache = struct {
     pub const slab: i32 = 256;
+    pub const prefix_align: i32 = 32;
 
-    keys: ?Array = null, // [1, n_kv, capacity, head_dim], len tokens valid
+    keys: ?Array = null, // [1, n_kv, tail_cap, head_dim], tailLen() tokens valid
     values: ?Array = null,
+    prefix_keys: ?Array = null, // [1, n_kv, prefix_cap, head_dim] read-only shared
+    prefix_values: ?Array = null,
+    prefix_len_: i32 = 0,
     len_: i32 = 0,
     paged: ?*qwen38_paged_kv.Qwen38PagedKV = null,
 
     pub fn deinit(self: *Qwen38AttnCache) void {
         if (self.keys) |*k| k.deinit();
         if (self.values) |*v| v.deinit();
+        if (self.prefix_keys) |*pk| pk.deinit();
+        if (self.prefix_values) |*pv| pv.deinit();
         if (self.paged) |p| {
             const alloc = p.allocator;
             p.deinit();
@@ -209,6 +224,9 @@ pub const Qwen38AttnCache = struct {
         }
         self.keys = null;
         self.values = null;
+        self.prefix_keys = null;
+        self.prefix_values = null;
+        self.prefix_len_ = 0;
         self.paged = null;
         self.len_ = 0;
     }
@@ -217,37 +235,215 @@ pub const Qwen38AttnCache = struct {
         return self.len_;
     }
 
-    /// Hydrates `self.paged` from dense `keys`/`values` slabs (e.g. after restoring a
+    pub fn tailLen(self: *const Qwen38AttnCache) i32 {
+        return self.len_ - self.prefix_len_;
+    }
+
+    pub fn hasSharedPrefix(self: *const Qwen38AttnCache) bool {
+        return self.prefix_len_ > 0 and self.prefix_keys != null and self.prefix_values != null;
+    }
+
+    /// Ensures the private mutable tail slab exists and has capacity >= `tailLen() + extra_rows`.
+    pub fn ensureTailSlab(self: *Qwen38AttnCache, ctx: EagerContext, extra_rows: i32, hkv: i32, d: i32) !void {
+        const needed: i32 = self.tailLen() + extra_rows;
+        const cur_cap = self.capacity();
+        if (self.keys != null and self.values != null and needed <= cur_cap) return;
+        var newcap: i32 = if (cur_cap == 0)
+            slab
+        else if (cur_cap >= 4096)
+            cur_cap + 1024
+        else
+            @max(cur_cap * 2, slab);
+        while (newcap < needed) newcap += if (newcap >= 4096) @as(i32, 1024) else slab;
+        if (self.keys == null or self.values == null) {
+            if (self.keys) |*k| k.deinit();
+            if (self.values) |*v| v.deinit();
+            const zk = try creation.zeros(ctx, &[_]i32{ 1, hkv, newcap, d }, .bfloat16);
+            errdefer zk.deinit();
+            const zv = try creation.zeros(ctx, &[_]i32{ 1, hkv, newcap, d }, .bfloat16);
+            errdefer zv.deinit();
+            self.keys = zk;
+            self.values = zv;
+        } else {
+            const grow: i32 = newcap - cur_cap;
+            const zk = try creation.zeros(ctx, &[_]i32{ 1, hkv, grow, d }, self.keys.?.dtype());
+            defer zk.deinit();
+            const zv = try creation.zeros(ctx, &[_]i32{ 1, hkv, grow, d }, self.values.?.dtype());
+            defer zv.deinit();
+            const k_grown = try shape_mod.concatenateAxis(ctx, &[_]Array{ self.keys.?, zk }, 2);
+            errdefer k_grown.deinit();
+            const v_grown = try shape_mod.concatenateAxis(ctx, &[_]Array{ self.values.?, zv }, 2);
+            errdefer v_grown.deinit();
+            self.keys.?.deinit();
+            self.values.?.deinit();
+            self.keys = k_grown;
+            self.values = v_grown;
+        }
+    }
+
+    /// Promotes the 32-row-aligned prefix of active KV rows into an immutable
+    /// read-only shared prefix segment so subsequent snapshots and restores
+    /// share `[0, aligned)` with zero physical copies.
+    pub fn promoteToPrefix(self: *Qwen38AttnCache, ctx: EagerContext) !void {
+        if (self.paged != null) return;
+        const aligned: i32 = @divTrunc(self.len_, prefix_align) * prefix_align;
+        if (aligned <= 0 or aligned <= self.prefix_len_) return;
+        const rem: i32 = self.len_ - aligned;
+
+        if (self.prefix_len_ == 0) {
+            const k = self.keys orelse return;
+            const v = self.values orelse return;
+            if (rem == 0) {
+                self.prefix_keys = k;
+                self.prefix_values = v;
+                self.prefix_len_ = aligned;
+                self.keys = null;
+                self.values = null;
+            } else {
+                const k_sh = k.shape();
+                const rem_k_sl = try ops.slice(ctx, k, &[_]i32{ 0, 0, aligned, 0 }, &[_]i32{ 1, k_sh[1], self.len_, k_sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+                defer rem_k_sl.deinit();
+                const rem_v_sl = try ops.slice(ctx, v, &[_]i32{ 0, 0, aligned, 0 }, &[_]i32{ 1, k_sh[1], self.len_, k_sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+                defer rem_v_sl.deinit();
+                const rem_k = try qwen38_gdn.ownedCopy(ctx, rem_k_sl);
+                errdefer rem_k.deinit();
+                const rem_v = try qwen38_gdn.ownedCopy(ctx, rem_v_sl);
+                errdefer rem_v.deinit();
+                self.prefix_keys = k;
+                self.prefix_values = v;
+                self.prefix_len_ = aligned;
+                self.keys = rem_k;
+                self.values = rem_v;
+            }
+            return;
+        }
+
+        // Extending an existing shared prefix with newly appended tail rows.
+        const pk = self.prefix_keys orelse return;
+        const pv = self.prefix_values orelse return;
+        const tk = self.keys orelse return;
+        const tv = self.values orelse return;
+        const add_from_tail: i32 = aligned - self.prefix_len_;
+        const sh = pk.shape();
+        const pk_sl = try ops.slice(ctx, pk, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, sh[1], self.prefix_len_, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+        defer pk_sl.deinit();
+        const pv_sl = try ops.slice(ctx, pv, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, sh[1], self.prefix_len_, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+        defer pv_sl.deinit();
+        const tk_sl = try ops.slice(ctx, tk, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, sh[1], add_from_tail, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+        defer tk_sl.deinit();
+        const tv_sl = try ops.slice(ctx, tv, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, sh[1], add_from_tail, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+        defer tv_sl.deinit();
+        const merged_k = try shape_mod.concatenateAxis(ctx, &[_]Array{ pk_sl, tk_sl }, 2);
+        errdefer merged_k.deinit();
+        const merged_v = try shape_mod.concatenateAxis(ctx, &[_]Array{ pv_sl, tv_sl }, 2);
+        errdefer merged_v.deinit();
+
+        var next_tk: ?Array = null;
+        var next_tv: ?Array = null;
+        errdefer {
+            if (next_tk) |*a| a.deinit();
+            if (next_tv) |*a| a.deinit();
+        }
+        if (rem > 0) {
+            const rem_k_sl = try ops.slice(ctx, tk, &[_]i32{ 0, 0, add_from_tail, 0 }, &[_]i32{ 1, sh[1], add_from_tail + rem, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+            defer rem_k_sl.deinit();
+            const rem_v_sl = try ops.slice(ctx, tv, &[_]i32{ 0, 0, add_from_tail, 0 }, &[_]i32{ 1, sh[1], add_from_tail + rem, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+            defer rem_v_sl.deinit();
+            next_tk = try qwen38_gdn.ownedCopy(ctx, rem_k_sl);
+            next_tv = try qwen38_gdn.ownedCopy(ctx, rem_v_sl);
+        }
+
+        pk.deinit();
+        pv.deinit();
+        tk.deinit();
+        tv.deinit();
+        self.prefix_keys = merged_k;
+        self.prefix_values = merged_v;
+        self.prefix_len_ = aligned;
+        self.keys = next_tk;
+        self.values = next_tv;
+    }
+
+    /// Returns a contiguous `[1, HKV, len_, D]` view for MLX fallback SDPA paths.
+    /// Zero-copy slice when `prefix_len_ == 0`; concatenates prefix + tail otherwise.
+    pub fn materializeKVView(self: *const Qwen38AttnCache, ctx: EagerContext) !struct { k: Array, v: Array } {
+        const kv_len = self.len_;
+        if (!self.hasSharedPrefix()) {
+            const k = self.keys.?;
+            const v = self.values.?;
+            const sh = k.shape();
+            const kv = try ops.slice(ctx, k, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, sh[1], kv_len, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+            errdefer kv.deinit();
+            const vv = try ops.slice(ctx, v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, sh[1], kv_len, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+            return .{ .k = kv, .v = vv };
+        }
+        const pk = self.prefix_keys.?;
+        const pv = self.prefix_values.?;
+        const sh = pk.shape();
+        const pk_sl = try ops.slice(ctx, pk, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, sh[1], self.prefix_len_, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+        errdefer pk_sl.deinit();
+        const pv_sl = try ops.slice(ctx, pv, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, sh[1], self.prefix_len_, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+        errdefer pv_sl.deinit();
+        const tlen = self.tailLen();
+        if (tlen <= 0 or self.keys == null or self.values == null) {
+            return .{ .k = pk_sl, .v = pv_sl };
+        }
+        defer pk_sl.deinit();
+        defer pv_sl.deinit();
+        const tk_sl = try ops.slice(ctx, self.keys.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, sh[1], tlen, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+        defer tk_sl.deinit();
+        const tv_sl = try ops.slice(ctx, self.values.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, sh[1], tlen, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+        defer tv_sl.deinit();
+        const k_full = try shape_mod.concatenateAxis(ctx, &[_]Array{ pk_sl, tk_sl }, 2);
+        errdefer k_full.deinit();
+        const v_full = try shape_mod.concatenateAxis(ctx, &[_]Array{ pv_sl, tv_sl }, 2);
+        return .{ .k = k_full, .v = v_full };
+    }
+
+    /// Hydrates `self.paged` from dense `prefix_keys`/`keys` slabs (e.g. after restoring a
     /// multi-turn prefix snapshot) and releases the dense slabs so RAM stays bounded.
     pub fn hydratePagedFromSlab(self: *Qwen38AttnCache, ctx: EagerContext) !void {
         const p = self.paged orelse return;
-        if (self.keys == null or self.values == null) return;
         if (self.len_ > 0 and p.total_len == 0) {
-            const k_shape = self.keys.?.shape();
-            const k_slice = try ops.slice(ctx, self.keys.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, k_shape[1], self.len_, k_shape[3] }, &[_]i32{ 1, 1, 1, 1 });
-            defer k_slice.deinit();
-            const v_slice = try ops.slice(ctx, self.values.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, k_shape[1], self.len_, k_shape[3] }, &[_]i32{ 1, 1, 1, 1 });
-            defer v_slice.deinit();
-            try p.appendKV(ctx, k_slice, v_slice);
+            if (self.hasSharedPrefix()) {
+                const pk = self.prefix_keys.?;
+                const pv = self.prefix_values.?;
+                const sh = pk.shape();
+                const pk_sl = try ops.slice(ctx, pk, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, sh[1], self.prefix_len_, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+                defer pk_sl.deinit();
+                const pv_sl = try ops.slice(ctx, pv, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, sh[1], self.prefix_len_, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+                defer pv_sl.deinit();
+                try p.appendKV(ctx, pk_sl, pv_sl);
+            }
+            const tlen = self.tailLen();
+            if (tlen > 0 and self.keys != null and self.values != null) {
+                const k_shape = self.keys.?.shape();
+                const k_slice = try ops.slice(ctx, self.keys.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, k_shape[1], tlen, k_shape[3] }, &[_]i32{ 1, 1, 1, 1 });
+                defer k_slice.deinit();
+                const v_slice = try ops.slice(ctx, self.values.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, k_shape[1], tlen, k_shape[3] }, &[_]i32{ 1, 1, 1, 1 });
+                defer v_slice.deinit();
+                try p.appendKV(ctx, k_slice, v_slice);
+            }
         }
         if (self.keys) |*k| k.deinit();
         if (self.values) |*v| v.deinit();
+        if (self.prefix_keys) |*pk| pk.deinit();
+        if (self.prefix_values) |*pv| pv.deinit();
         self.keys = null;
         self.values = null;
+        self.prefix_keys = null;
+        self.prefix_values = null;
+        self.prefix_len_ = 0;
     }
 
-    /// Independent copy of the KV slabs for prefix-snapshot restore: slab
-    /// appends use in-place writes, so a shallow share would let the next
-    /// request mutate the snapshot. Only the valid [0, len) rows are copied
-    /// (capacity beyond len is unreachable garbage); a restored cache has
-    /// capacity == len and regrows on the next append, which the doubling
-    /// growth path already handles.
-    /// Lazy deep-copy without per-layer GPU sync; caller batches `mlx_eval`.
+    /// Independent copy of mutable KV slabs for prefix-snapshot save/restore.
+    /// When `hasSharedPrefix()` is true, `prefix_keys`/`prefix_values` are shared
+    /// zero-copy via refcount retain and only the small private tail is cloned.
     pub fn deepCloneLazy(self: *const Qwen38AttnCache, ctx: EagerContext) !Qwen38AttnCache {
         return self.deepCloneLazyWithHeadroom(ctx, 0);
     }
 
-    /// Lazy deep-copy with optional extra zero-padded row headroom along axis 2 so
+    /// Lazy clone with optional extra zero-padded tail headroom along axis 2 so
     /// subsequent warm-prefix suffix prefill appends in-place without reallocating.
     pub fn deepCloneLazyWithHeadroom(self: *const Qwen38AttnCache, ctx: EagerContext, extra_rows: i32) !Qwen38AttnCache {
         var out = Qwen38AttnCache{ .len_ = self.len_ };
@@ -261,14 +457,59 @@ pub const Qwen38AttnCache = struct {
                 return out;
             }
         }
+        if (self.hasSharedPrefix()) {
+            out.prefix_keys = try retainArray(self.prefix_keys.?);
+            out.prefix_values = try retainArray(self.prefix_values.?);
+            out.prefix_len_ = self.prefix_len_;
+            const tlen = self.tailLen();
+            if (tlen > 0 and self.keys != null and self.values != null) {
+                out.keys = try cloneValidRowsWithHeadroom(ctx, self.keys.?, tlen, extra_rows);
+                out.values = try cloneValidRowsWithHeadroom(ctx, self.values.?, tlen, extra_rows);
+            } else if (extra_rows > 0) {
+                const sh = self.prefix_keys.?.shape();
+                out.keys = try creation.zeros(ctx, &[_]i32{ 1, sh[1], extra_rows, sh[3] }, self.prefix_keys.?.dtype());
+                out.values = try creation.zeros(ctx, &[_]i32{ 1, sh[1], extra_rows, sh[3] }, self.prefix_values.?.dtype());
+            }
+            return out;
+        }
         if (self.keys) |k| out.keys = try cloneValidRowsWithHeadroom(ctx, k, self.len_, extra_rows);
         if (self.values) |v| out.values = try cloneValidRowsWithHeadroom(ctx, v, self.len_, extra_rows);
         return out;
     }
 
+    /// Snapshot of `[0, prefix_len)` without copying the 32-row-aligned prefix when
+    /// it lives in an immutable region; only the `< 32` remainder rows are copied.
     pub fn deepCloneLazyPrefix(self: *const Qwen38AttnCache, ctx: EagerContext, prefix_len: i32) !Qwen38AttnCache {
         var out = Qwen38AttnCache{ .len_ = prefix_len };
         errdefer out.deinit();
+        const aligned: i32 = @divTrunc(prefix_len, prefix_align) * prefix_align;
+        const rem: i32 = prefix_len - aligned;
+        if (!self.hasSharedPrefix() and aligned > 0 and self.keys != null and self.values != null and self.len_ >= prefix_len) {
+            out.prefix_keys = try retainArray(self.keys.?);
+            out.prefix_values = try retainArray(self.values.?);
+            out.prefix_len_ = aligned;
+            if (rem > 0) {
+                const sh = self.keys.?.shape();
+                const rk = try ops.slice(ctx, self.keys.?, &[_]i32{ 0, 0, aligned, 0 }, &[_]i32{ 1, sh[1], prefix_len, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+                defer rk.deinit();
+                const rv = try ops.slice(ctx, self.values.?, &[_]i32{ 0, 0, aligned, 0 }, &[_]i32{ 1, sh[1], prefix_len, sh[3] }, &[_]i32{ 1, 1, 1, 1 });
+                defer rv.deinit();
+                out.keys = try qwen38_gdn.ownedCopy(ctx, rk);
+                out.values = try qwen38_gdn.ownedCopy(ctx, rv);
+            }
+            return out;
+        }
+        if (self.hasSharedPrefix() and prefix_len >= self.prefix_len_) {
+            out.prefix_keys = try retainArray(self.prefix_keys.?);
+            out.prefix_values = try retainArray(self.prefix_values.?);
+            out.prefix_len_ = self.prefix_len_;
+            const tail_want = prefix_len - self.prefix_len_;
+            if (tail_want > 0 and self.keys != null and self.values != null) {
+                out.keys = try cloneValidRows(ctx, self.keys.?, tail_want);
+                out.values = try cloneValidRows(ctx, self.values.?, tail_want);
+            }
+            return out;
+        }
         if (self.keys) |k| out.keys = try cloneValidRows(ctx, k, prefix_len);
         if (self.values) |v| out.values = try cloneValidRows(ctx, v, prefix_len);
         return out;
@@ -277,6 +518,8 @@ pub const Qwen38AttnCache = struct {
     pub fn deepClone(self: *const Qwen38AttnCache, ctx: EagerContext) !Qwen38AttnCache {
         var out = try self.deepCloneLazy(ctx);
         errdefer out.deinit();
+        if (out.prefix_keys) |pk| try pk.eval();
+        if (out.prefix_values) |pv| try pv.eval();
         if (out.keys) |k| try k.eval();
         if (out.values) |v| try v.eval();
         return out;
@@ -613,8 +856,10 @@ fn kvInplaceWrite(ctx: EagerContext, slab: Array, rows: Array, off: i32, L: i32,
 /// per tensor (functional, copies the whole slab). On failure
 /// the cache stays consistent because `len` only advances at the end.
 fn cacheAppend(ctx: EagerContext, cache: *Qwen38AttnCache, k_t: Array, v_t: Array, L: i32, HKV: i32, D: i32) !void {
-    const needed: i32 = cache.len_ + L;
-    if (needed > cache.capacity()) {
+    const tail_len: i32 = cache.tailLen();
+    const needed_tail: i32 = tail_len + L;
+    const needed_total: i32 = cache.len_ + L;
+    if (needed_tail > cache.capacity()) {
         const cur_cap = cache.capacity();
         var newcap: i32 = if (cur_cap == 0)
             Qwen38AttnCache.slab
@@ -622,7 +867,7 @@ fn cacheAppend(ctx: EagerContext, cache: *Qwen38AttnCache, k_t: Array, v_t: Arra
             cur_cap + 1024
         else
             @max(cur_cap * 2, Qwen38AttnCache.slab);
-        while (newcap < needed) newcap += if (newcap >= 4096) @as(i32, 1024) else Qwen38AttnCache.slab;
+        while (newcap < needed_tail) newcap += if (newcap >= 4096) @as(i32, 1024) else Qwen38AttnCache.slab;
         const grow: i32 = newcap - cache.capacity();
         if (cache.keys == null) {
             const zk = try creation.zeros(ctx, &[_]i32{ 1, HKV, newcap, D }, k_t.dtype());
@@ -646,9 +891,6 @@ fn cacheAppend(ctx: EagerContext, cache: *Qwen38AttnCache, k_t: Array, v_t: Arra
             cache.values = v_grown;
         }
     }
-    // In-place slab write: O(L) instead of the O(cap) slice_update copy.
-    // Rows that are not contiguous get a cheap same-shape copy first
-    // (rope/transposed views; at most [HKV, L, D]).
     var k_owned: ?Array = null;
     defer if (k_owned) |*o| o.deinit();
     var v_owned: ?Array = null;
@@ -661,14 +903,14 @@ fn cacheAppend(ctx: EagerContext, cache: *Qwen38AttnCache, k_t: Array, v_t: Arra
         v_owned = try ops.copy(ctx, v_t);
         break :blk v_owned.?;
     };
-    if (try kvInplaceWrite(ctx, cache.keys.?, k_c, cache.len_, L, HKV, D) and
-        try kvInplaceWrite(ctx, cache.values.?, v_c, cache.len_, L, HKV, D))
+    if (try kvInplaceWrite(ctx, cache.keys.?, k_c, tail_len, L, HKV, D) and
+        try kvInplaceWrite(ctx, cache.values.?, v_c, tail_len, L, HKV, D))
     {
-        cache.len_ = needed;
+        cache.len_ = needed_total;
         return;
     }
-    const start = &[_]i32{ 0, 0, cache.len_, 0 };
-    const stop = &[_]i32{ 1, HKV, needed, D };
+    const start = &[_]i32{ 0, 0, tail_len, 0 };
+    const stop = &[_]i32{ 1, HKV, needed_tail, D };
     const ones = &[_]i32{ 1, 1, 1, 1 };
     const k_new = try shape_mod.sliceUpdate(ctx, cache.keys.?, k_t, start, stop, ones);
     cache.keys.?.deinit();
@@ -676,7 +918,7 @@ fn cacheAppend(ctx: EagerContext, cache: *Qwen38AttnCache, k_t: Array, v_t: Arra
     const v_new = try shape_mod.sliceUpdate(ctx, cache.values.?, v_t, start, stop, ones);
     cache.values.?.deinit();
     cache.values = v_new;
-    cache.len_ = needed;
+    cache.len_ = needed_total;
 }
 
 // ============================================================
@@ -2188,23 +2430,25 @@ pub fn compactAttnCacheBatched(ctx: EagerContext, cache: *Qwen38AttnCache, old_l
         cache.len_ = new_len;
         return null;
     }
+    const tail_old = old_len - cache.prefix_len_;
+    const tail_new = new_len - cache.prefix_len_;
     const HKV = cache.keys.?.shape()[1];
     const D = cache.keys.?.shape()[3];
-    if (try kvCompactInplace(ctx, cache.keys.?, cache.values.?, old_len, path_rows, HKV, D)) |sentinel| {
+    if (try kvCompactInplace(ctx, cache.keys.?, cache.values.?, tail_old, path_rows, HKV, D)) |sentinel| {
         cache.len_ = new_len;
         return sentinel;
     }
     const idx_buf = try ctx.allocator.alloc(i32, k);
     defer ctx.allocator.free(idx_buf);
-    for (path_rows, 0..) |r, i| idx_buf[i] = old_len + @as(i32, @intCast(r));
+    for (path_rows, 0..) |r, i| idx_buf[i] = tail_old + @as(i32, @intCast(r));
     const idx = try Array.fromData(ctx.allocator, i32, idx_buf, &[_]i32{@intCast(k)});
     defer idx.deinit();
     const k_taken = try shape_mod.takeAxis(ctx, cache.keys.?, idx, 2);
     defer k_taken.deinit();
     const v_taken = try shape_mod.takeAxis(ctx, cache.values.?, idx, 2);
     defer v_taken.deinit();
-    const start = &[_]i32{ 0, 0, old_len, 0 };
-    const stop = &[_]i32{ 1, HKV, new_len, D };
+    const start = &[_]i32{ 0, 0, tail_old, 0 };
+    const stop = &[_]i32{ 1, HKV, tail_new, D };
     const ones = &[_]i32{ 1, 1, 1, 1 };
     const k_new = try shape_mod.sliceUpdate(ctx, cache.keys.?, k_taken, start, stop, ones);
     cache.keys.?.deinit();
@@ -2564,26 +2808,23 @@ pub const Qwen38Attn = struct {
                 break :blk_paged a_out;
             }
         } else blk_slab: {
-            // Slab cache write (see postCache).
             try cacheAppend(ctx, cache, k_t, v_t, L, HKV, D);
 
-            // SDPA reads a [1, HKV, len, D] view of the slab — no copy; MLX
-            // scaled_dot_product_attention handles GQA (H % HKV == 0) natively.
             const kv_len: i32 = cache.len();
-            const k_view = try ops.slice(ctx, cache.keys.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, HKV, kv_len, D }, &[_]i32{ 1, 1, 1, 1 });
-            defer k_view.deinit();
-            const v_view = try ops.slice(ctx, cache.values.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, HKV, kv_len, D }, &[_]i32{ 1, 1, 1, 1 });
-            defer v_view.deinit();
+            const kv_view = try cache.materializeKVView(ctx);
+            defer kv_view.k.deinit();
+            defer kv_view.v.deinit();
 
-            // Verify-width split-KV (FlashDecoding-style): one threadgroup per
-            // (q head, key split) holds all rows; stock composed SDPA is the
-            // fallback for shapes the kernel does not cover.
-            break :blk_slab (try sdpaVerifySplit(ctx, q_t, cache.keys.?, cache.values.?, scale, H, HKV, D, L, kv_len, null)) orelse
+            const split_attn = if (!cache.hasSharedPrefix())
+                try sdpaVerifySplit(ctx, q_t, cache.keys.?, cache.values.?, scale, H, HKV, D, L, kv_len, null)
+            else
+                null;
+            break :blk_slab split_attn orelse
                 try fast_mod.scaledDotProductAttention(
                     ctx,
                     q_t,
-                    k_view,
-                    v_view,
+                    kv_view.k,
+                    kv_view.v,
                     scale,
                     "causal",
                     null,
@@ -2834,12 +3075,15 @@ pub const Qwen38Attn = struct {
         // layout is a contiguous [L, kv_len] table when reshaped.
         const mask2d = try ops.reshape(ctx, tree.mask, &[_]i32{ L, kv_len });
         defer mask2d.deinit();
-        const attn = (try sdpaVerifySplitTree(ctx, q_t, cache.keys.?, cache.values.?, scale, H, HKV, D, L, kv_len, mask2d)) orelse blk: {
-            const k_view = try ops.slice(ctx, cache.keys.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, HKV, kv_len, D }, &[_]i32{ 1, 1, 1, 1 });
-            defer k_view.deinit();
-            const v_view = try ops.slice(ctx, cache.values.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, HKV, kv_len, D }, &[_]i32{ 1, 1, 1, 1 });
-            defer v_view.deinit();
-            break :blk try fast_mod.scaledDotProductAttention(ctx, q_t, k_view, v_view, scale, "", tree.mask, null);
+        const split_tree = if (!cache.hasSharedPrefix())
+            try sdpaVerifySplitTree(ctx, q_t, cache.keys.?, cache.values.?, scale, H, HKV, D, L, kv_len, mask2d)
+        else
+            null;
+        const attn = split_tree orelse blk: {
+            const kv_view = try cache.materializeKVView(ctx);
+            defer kv_view.k.deinit();
+            defer kv_view.v.deinit();
+            break :blk try fast_mod.scaledDotProductAttention(ctx, q_t, kv_view.k, kv_view.v, scale, "", tree.mask, null);
         };
         defer attn.deinit(); // [1, H, L, D]
 
@@ -2976,16 +3220,16 @@ pub const Qwen38Attn = struct {
             break :blk_paged try fast_mod.scaledDotProductAttention(ctx, pre.q_t, dense.k, dense.v, scale, "", null, null);
         } else blk_slab: {
             try cacheAppend(ctx, cache, pre.k_t, pre.v_t, 1, HKV, D);
-            // No eval here: the caller (Qwen38ServingModel.forwardTokens) submits
-            // the updated cache states via asyncEval once per token.
             const kv_len: i32 = cache.len();
-            break :blk_slab (try sdpaDecodeFused(ctx, pre.q_t, cache.keys.?, cache.values.?, scale, H, HKV, D, kv_len)) orelse blk: {
-                // Fallback: stock fused SDPA on [1, HKV, len, D] slab views.
-                const k_view = try ops.slice(ctx, cache.keys.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, HKV, kv_len, D }, &[_]i32{ 1, 1, 1, 1 });
-                defer k_view.deinit();
-                const v_view = try ops.slice(ctx, cache.values.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, HKV, kv_len, D }, &[_]i32{ 1, 1, 1, 1 });
-                defer v_view.deinit();
-                break :blk try fast_mod.scaledDotProductAttention(ctx, pre.q_t, k_view, v_view, scale, "", null, null);
+            const fused = if (!cache.hasSharedPrefix())
+                try sdpaDecodeFused(ctx, pre.q_t, cache.keys.?, cache.values.?, scale, H, HKV, D, kv_len)
+            else
+                null;
+            break :blk_slab fused orelse blk: {
+                const kv_view = try cache.materializeKVView(ctx);
+                defer kv_view.k.deinit();
+                defer kv_view.v.deinit();
+                break :blk try fast_mod.scaledDotProductAttention(ctx, pre.q_t, kv_view.k, kv_view.v, scale, "", null, null);
             };
         };
         defer attn.deinit(); // [1, H, 1, D]
@@ -3019,12 +3263,13 @@ pub const Qwen38Attn = struct {
 
         const kv_len: i32 = cache.len();
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
-        if (try sdpaDecodeFused(ctx, q_t, cache.keys.?, cache.values.?, scale, H, HKV, D, kv_len)) |attn| return attn;
-        const k_view = try ops.slice(ctx, cache.keys.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, HKV, kv_len, D }, &[_]i32{ 1, 1, 1, 1 });
-        defer k_view.deinit();
-        const v_view = try ops.slice(ctx, cache.values.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, HKV, kv_len, D }, &[_]i32{ 1, 1, 1, 1 });
-        defer v_view.deinit();
-        return fast_mod.scaledDotProductAttention(ctx, q_t, k_view, v_view, scale, "", null, null);
+        if (!cache.hasSharedPrefix()) {
+            if (try sdpaDecodeFused(ctx, q_t, cache.keys.?, cache.values.?, scale, H, HKV, D, kv_len)) |attn| return attn;
+        }
+        const kv_view = try cache.materializeKVView(ctx);
+        defer kv_view.k.deinit();
+        defer kv_view.v.deinit();
+        return fast_mod.scaledDotProductAttention(ctx, q_t, kv_view.k, kv_view.v, scale, "", null, null);
     }
 
     /// Test-only constructor: toy dims hidden=16, H=2, HKV=1, D=8, rotary=2.
@@ -3827,4 +4072,69 @@ test "sdpaVerifySplitTree: 15-node branching tree matches stock masked SDPA" {
     defer m.deinit();
     try m.eval();
     try std.testing.expect(try m.item(f32) <= 2e-2);
+}
+
+test "Qwen38AttnCache two-segment shared prefix zero-copy clone and private tail append" {
+    c.initErrorHandler();
+    const allocator = std.testing.allocator;
+    const ctx = EagerContext.init(allocator);
+    defer ctx.deinit();
+
+    const HKV: i32 = 2;
+    const D: i32 = 4;
+    const P: i32 = 35; // 32 aligned prefix + 3 remainder tail
+    const buf = try allocator.alloc(f32, @intCast(HKV * P * D));
+    defer allocator.free(buf);
+    for (buf, 0..) |*v, i| v.* = @floatFromInt(i % 127);
+    const kf = try Array.fromData(allocator, f32, buf, &[_]i32{ 1, HKV, P, D });
+    defer kf.deinit();
+    const k_bf16 = try ops.astype(ctx, kf, .bfloat16);
+    const v_bf16 = try ops.astype(ctx, kf, .bfloat16);
+    try k_bf16.eval();
+    try v_bf16.eval();
+
+    var orig = Qwen38AttnCache{ .keys = k_bf16, .values = v_bf16, .len_ = P };
+    defer orig.deinit();
+
+    try orig.promoteToPrefix(ctx);
+    try std.testing.expectEqual(@as(i32, 32), orig.prefix_len_);
+    try std.testing.expectEqual(@as(i32, 3), orig.tailLen());
+    try std.testing.expect(orig.hasSharedPrefix());
+
+    var restored = try orig.deepCloneLazyWithHeadroom(ctx, 16);
+    defer restored.deinit();
+    if (restored.prefix_keys) |pk| try pk.eval();
+    if (restored.prefix_values) |pv| try pv.eval();
+    if (restored.keys) |rk| try rk.eval();
+    if (restored.values) |rv| try rv.eval();
+
+    // Shared prefix pointers must be identical (zero-copy retain).
+    try std.testing.expectEqual(
+        c.c.mlx_array_data_uint8(orig.prefix_keys.?.inner),
+        c.c.mlx_array_data_uint8(restored.prefix_keys.?.inner),
+    );
+    // Append 2 new rows to restored's private tail; orig must stay untouched.
+    var add_buf: [2 * 2 * 4]f32 = undefined;
+    for (&add_buf, 0..) |*v, i| v.* = @floatFromInt(200 + i);
+    const add_f = try Array.fromData(allocator, f32, &add_buf, &[_]i32{ 1, HKV, 2, D });
+    defer add_f.deinit();
+    const add_bf16 = try ops.astype(ctx, add_f, .bfloat16);
+    defer add_bf16.deinit();
+    try cacheAppend(ctx, &restored, add_bf16, add_bf16, 2, HKV, D);
+
+    try std.testing.expectEqual(@as(i32, 35), orig.len_);
+    try std.testing.expectEqual(@as(i32, 37), restored.len_);
+    try std.testing.expectEqual(@as(i32, 5), restored.tailLen());
+
+    const view = try restored.materializeKVView(ctx);
+    defer view.k.deinit();
+    defer view.v.deinit();
+    const vf = try ops.astype(ctx, view.k, .float32);
+    defer vf.deinit();
+    try vf.eval();
+    try std.testing.expectEqualSlices(i32, &[_]i32{ 1, HKV, 37, D }, vf.shape());
+    const data = try vf.dataSlice(f32);
+    // Row 0 from shared prefix, row 34 from copied remainder, row 35 from appended tail.
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), data[0], 1e-2);
+    try std.testing.expectApproxEqAbs(@as(f32, 200.0), data[35 * D], 1.0);
 }

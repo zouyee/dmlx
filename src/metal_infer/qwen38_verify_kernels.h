@@ -1798,10 +1798,12 @@ kernel void q38_sdpa_verify_single(
     const device bfloat16_t* q      [[buffer(0)]],
     const device bfloat16_t* k      [[buffer(1)]],
     const device bfloat16_t* v      [[buffer(2)]],
-    constant uint* params           [[buffer(3)]], // [T, L, chunk, n_splits, scale_bits, use_mask, mask_prefix, cap]
+    constant uint* params           [[buffer(3)]], // [T, L, chunk, n_splits, scale_bits, use_mask, mask_prefix, cap, prefix_len, prefix_cap]
     const device uchar* mask_in     [[buffer(4)]], // [L, T] bool
     device half* out                [[buffer(5)]], // [L, 24, 256] (gated!)
     const device bfloat16_t* q_pack [[buffer(6)]], // [L, 24, 512] (gate in second half)
+    const device bfloat16_t* pk     [[buffer(7)]], // [4, prefix_cap, 256] (read-only shared prefix; aliases k when prefix_len==0)
+    const device bfloat16_t* pv     [[buffer(8)]], // [4, prefix_cap, 256]
     uint tid                        [[thread_index_in_threadgroup]],
     uint2 tgid                      [[threadgroup_position_in_grid]]
 ) {
@@ -1816,8 +1818,12 @@ kernel void q38_sdpa_verify_single(
     const bool use_mask = params[5] != 0;
     const int mask_prefix_len = int(params[6]);
     const int cap = int(params[7]);
+    const int prefix_len = int(params[8]);
+    const int prefix_cap = int(params[9]);
     const int khs = cap * D;
+    const int pkhs = prefix_cap * D;
     const int kss = D;
+    const int tail_T = T - prefix_len;
 
     threadgroup float Sp[4 * 8 * SS];
     threadgroup bfloat16_t P[8 * PS];
@@ -1828,6 +1834,8 @@ kernel void q38_sdpa_verify_single(
     for (int dk = 0; dk < 8; ++dk) simdgroup_load(qa[dk], qp + dk * 8, D);
     const device bfloat16_t* kh = k + h * khs + int(sg) * 64;
     const device bfloat16_t* vh = v + h * khs + int(sg) * 64;
+    const device bfloat16_t* pkh = pk + h * pkhs + int(sg) * 64;
+    const device bfloat16_t* pvh = pv + h * pkhs + int(sg) * 64;
 
     simdgroup_matrix<float, 8, 8> o[8];
     for (int j = 0; j < 8; ++j) o[j] = simdgroup_matrix<float, 8, 8>(0.0f);
@@ -1840,17 +1848,22 @@ kernel void q38_sdpa_verify_single(
 
     for (int t0 = 0; t0 < T; t0 += BK) {
         const bool is_fast = (t0 + BK <= fast_limit);
+        const bool in_prefix = (t0 < prefix_len);
+        const device bfloat16_t* kh_seg = in_prefix ? pkh : kh;
+        const device bfloat16_t* vh_seg = in_prefix ? pvh : vh;
+        const int seg_off = in_prefix ? 0 : prefix_len;
+        const int seg_T = in_prefix ? prefix_len : tail_T;
         #pragma unroll
         for (int c = 0; c < 4; c += 2) {
-            int ts0 = is_fast ? (t0 + c * 8) : min(t0 + c * 8, T - 8);
-            int ts1 = is_fast ? (t0 + (c + 1) * 8) : min(t0 + (c + 1) * 8, T - 8);
+            int ts0 = is_fast ? (t0 - seg_off + c * 8) : max(0, min(t0 - seg_off + c * 8, seg_T - 8));
+            int ts1 = is_fast ? (t0 - seg_off + (c + 1) * 8) : max(0, min(t0 - seg_off + (c + 1) * 8, seg_T - 8));
             simdgroup_matrix<float, 8, 8> s0 = simdgroup_matrix<float, 8, 8>(0.0f);
             simdgroup_matrix<float, 8, 8> s1 = simdgroup_matrix<float, 8, 8>(0.0f);
             #pragma unroll
             for (int dk = 0; dk < 8; ++dk) {
                 simdgroup_matrix<bfloat16_t, 8, 8> kb0, kb1;
-                simdgroup_load(kb0, kh + ts0 * kss + dk * 8, kss, ulong2(0, 0), true);
-                simdgroup_load(kb1, kh + ts1 * kss + dk * 8, kss, ulong2(0, 0), true);
+                simdgroup_load(kb0, kh_seg + ts0 * kss + dk * 8, kss, ulong2(0, 0), true);
+                simdgroup_load(kb1, kh_seg + ts1 * kss + dk * 8, kss, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(s0, qa[dk], kb0, s0);
                 simdgroup_multiply_accumulate(s1, qa[dk], kb1, s1);
             }
@@ -1879,7 +1892,7 @@ kernel void q38_sdpa_verify_single(
                     int col = cp + e;
                     int c = col / 8;
                     int base = t0 + c * 8;
-                    int key = min(base, T - 8) + (col - c * 8);
+                    int key = seg_off + max(0, min(base - seg_off, seg_T - 8)) + (col - c * 8);
                     bool ok = r < L && key >= base && key < T;
                     if (use_mask) {
                         if (ok && key >= mask_prefix_len) ok = mask_in[r * L + (key - mask_prefix_len)] != 0;
@@ -1919,12 +1932,12 @@ kernel void q38_sdpa_verify_single(
         for (int kt = 0; kt < 4; ++kt) {
             simdgroup_matrix<bfloat16_t, 8, 8> pa;
             simdgroup_load(pa, P + kt * 8, PS);
-            int ts = is_fast ? (t0 + kt * 8) : min(t0 + kt * 8, T - 8);
+            int ts = is_fast ? (t0 - seg_off + kt * 8) : max(0, min(t0 - seg_off + kt * 8, seg_T - 8));
             #pragma unroll
             for (int j = 0; j < 8; j += 2) {
                 simdgroup_matrix<bfloat16_t, 8, 8> vb0, vb1;
-                simdgroup_load(vb0, vh + ts * kss + j * 8, kss);
-                simdgroup_load(vb1, vh + ts * kss + (j + 1) * 8, kss);
+                simdgroup_load(vb0, vh_seg + ts * kss + j * 8, kss);
+                simdgroup_load(vb1, vh_seg + ts * kss + (j + 1) * 8, kss);
                 simdgroup_multiply_accumulate(o[j], pa, vb0, o[j]);
                 simdgroup_multiply_accumulate(o[j + 1], pa, vb1, o[j + 1]);
             }
@@ -1952,10 +1965,12 @@ kernel void q38_sdpa_verify_partial(
     const device bfloat16_t* q      [[buffer(0)]],
     const device bfloat16_t* k      [[buffer(1)]],
     const device bfloat16_t* v      [[buffer(2)]],
-    constant uint* params           [[buffer(3)]], // [T, L, chunk, n_splits, scale_bits, use_mask, mask_prefix, cap]
+    constant uint* params           [[buffer(3)]], // [T, L, chunk, n_splits, scale_bits, use_mask, mask_prefix, cap, prefix_len, prefix_cap]
     const device uchar* mask_in     [[buffer(4)]], // [L, L] tree suffix mask
     device float* o_part            [[buffer(5)]],
     device float* ml_part           [[buffer(6)]],
+    const device bfloat16_t* pk     [[buffer(7)]], // [4, prefix_cap, 256] (read-only shared prefix)
+    const device bfloat16_t* pv     [[buffer(8)]], // [4, prefix_cap, 256]
     uint tid                        [[thread_index_in_threadgroup]], // 0..767 (GQA-6: all 6 Q-heads share 1 KV head in L1!)
     uint2 tgid                      [[threadgroup_position_in_grid]] // (h=0..3, split=0..n_splits-1)
 ) {
@@ -1975,9 +1990,13 @@ kernel void q38_sdpa_verify_partial(
     const bool use_mask = params[5] != 0;
     const int mask_prefix_len = int(params[6]);
     const int cap = int(params[7]);
+    const int prefix_len = int(params[8]);
+    const int prefix_cap = int(params[9]);
     const int t_begin = split * chunk;
     const int t_end = min(t_begin + chunk, T);
     const int khs = cap * D;
+    const int pkhs = prefix_cap * D;
+    const int tail_T = T - prefix_len;
     if (t_begin >= t_end) {
         if (ltid < 8u) {
             ml_part[((split * 24 + qh) * 8 + int(ltid)) * 2] = -INFINITY;
@@ -1996,6 +2015,8 @@ kernel void q38_sdpa_verify_partial(
     for (int dk = 0; dk < 8; ++dk) simdgroup_load(qa[dk], qp + dk * 8, D);
     const device bfloat16_t* kh = k + int(h) * khs + int(sg) * 64;
     const device bfloat16_t* vh = v + int(h) * khs + int(sg) * 64;
+    const device bfloat16_t* pkh = pk + int(h) * pkhs + int(sg) * 64;
+    const device bfloat16_t* pvh = pv + int(h) * pkhs + int(sg) * 64;
 
     simdgroup_matrix<float, 8, 8> o[8];
     #pragma unroll
@@ -2007,17 +2028,22 @@ kernel void q38_sdpa_verify_partial(
 
     for (int t0 = t_begin; t0 < t_end; t0 += BK) {
         const bool is_fast = (t0 + BK <= fast_limit);
+        const bool in_prefix = (t0 < prefix_len);
+        const device bfloat16_t* kh_seg = in_prefix ? pkh : kh;
+        const device bfloat16_t* vh_seg = in_prefix ? pvh : vh;
+        const int seg_off = in_prefix ? 0 : prefix_len;
+        const int seg_T = in_prefix ? prefix_len : tail_T;
         #pragma unroll
         for (int c = 0; c < 4; c += 2) {
-            int ts0 = is_fast ? (t0 + c * 8) : min(t0 + c * 8, T - 8);
-            int ts1 = is_fast ? (t0 + (c + 1) * 8) : min(t0 + (c + 1) * 8, T - 8);
+            int ts0 = is_fast ? (t0 - seg_off + c * 8) : max(0, min(t0 - seg_off + c * 8, seg_T - 8));
+            int ts1 = is_fast ? (t0 - seg_off + (c + 1) * 8) : max(0, min(t0 - seg_off + (c + 1) * 8, seg_T - 8));
             simdgroup_matrix<float, 8, 8> s0 = simdgroup_matrix<float, 8, 8>(0.0f);
             simdgroup_matrix<float, 8, 8> s1 = simdgroup_matrix<float, 8, 8>(0.0f);
             #pragma unroll
             for (int dk = 0; dk < 8; ++dk) {
                 simdgroup_matrix<bfloat16_t, 8, 8> kb0, kb1;
-                simdgroup_load(kb0, kh + ts0 * D + dk * 8, D, ulong2(0, 0), true);
-                simdgroup_load(kb1, kh + ts1 * D + dk * 8, D, ulong2(0, 0), true);
+                simdgroup_load(kb0, kh_seg + ts0 * D + dk * 8, D, ulong2(0, 0), true);
+                simdgroup_load(kb1, kh_seg + ts1 * D + dk * 8, D, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(s0, qa[dk], kb0, s0);
                 simdgroup_multiply_accumulate(s1, qa[dk], kb1, s1);
             }
@@ -2047,7 +2073,7 @@ kernel void q38_sdpa_verify_partial(
                     int col = cp + e;
                     int c = col / 8;
                     int base = t0 + c * 8;
-                    int key = min(base, T - 8) + (col - c * 8);
+                    int key = seg_off + max(0, min(base - seg_off, seg_T - 8)) + (col - c * 8);
                     bool ok = r < L && key >= base && key < t_end;
                     if (use_mask) {
                         if (ok && key >= mask_prefix_len) ok = mask_in[r * L + (key - mask_prefix_len)] != 0;
@@ -2087,12 +2113,12 @@ kernel void q38_sdpa_verify_partial(
         for (int kt = 0; kt < 4; ++kt) {
             simdgroup_matrix<bfloat16_t, 8, 8> pa;
             simdgroup_load(pa, P + q_local * (8 * PS) + kt * 8, PS);
-            int ts = is_fast ? (t0 + kt * 8) : min(t0 + kt * 8, T - 8);
+            int ts = is_fast ? (t0 - seg_off + kt * 8) : max(0, min(t0 - seg_off + kt * 8, seg_T - 8));
             #pragma unroll
             for (int j = 0; j < 8; j += 2) {
                 simdgroup_matrix<bfloat16_t, 8, 8> vb0, vb1;
-                simdgroup_load(vb0, vh + ts * D + j * 8, D);
-                simdgroup_load(vb1, vh + ts * D + (j + 1) * 8, D);
+                simdgroup_load(vb0, vh_seg + ts * D + j * 8, D);
+                simdgroup_load(vb1, vh_seg + ts * D + (j + 1) * 8, D);
                 simdgroup_multiply_accumulate(o[j], pa, vb0, o[j]);
                 simdgroup_multiply_accumulate(o[j + 1], pa, vb1, o[j + 1]);
             }
@@ -3038,13 +3064,26 @@ kernel void q38_prefill_q_norm_rope(
 
 // Causal dense SDPA + sigmoid gate for Qwen3.8 prefill (4 KV heads x 6 Q heads/KV head, D=256).
 // Grid: (4, S, 1), TG: (256, 1, 1). Writes half [S, 24, 256] directly for attn_o!
+static inline const device bfloat16_t* q38_kv_row(
+    const device bfloat16_t* pk_base,
+    const device bfloat16_t* tk_base,
+    uint prefix_len,
+    uint pos)
+{
+    return (pos < prefix_len)
+        ? (pk_base + (size_t)pos * 256u)
+        : (tk_base + (size_t)(pos - prefix_len) * 256u);
+}
+
 kernel void q38_prefill_sdpa_gate(
     const device bfloat16_t* q_in     [[buffer(0)]], // [S, 24, 256]
     const device bfloat16_t* k_slab   [[buffer(1)]], // [4, cap, 256]
     const device bfloat16_t* v_slab   [[buffer(2)]], // [4, cap, 256]
     const device bfloat16_t* q_packed [[buffer(3)]], // [S, 24, 512]
     device half* out                  [[buffer(4)]], // [S, 24, 256]
-    constant uint* params             [[buffer(5)]], // [S, old_kv_len, kv_cap]
+    constant uint* params             [[buffer(5)]], // [S, old_kv_len, kv_cap, prefix_len, prefix_cap]
+    const device bfloat16_t* pk_slab  [[buffer(6)]], // [4, prefix_cap, 256]
+    const device bfloat16_t* pv_slab  [[buffer(7)]], // [4, prefix_cap, 256]
     uint3 tid3                        [[thread_position_in_threadgroup]],
     uint3 tgid                        [[threadgroup_position_in_grid]])
 {
@@ -3056,6 +3095,8 @@ kernel void q38_prefill_sdpa_gate(
     const uint S = params[0];
     const uint old_kv_len = params[1];
     const uint kv_cap = params[2];
+    const uint prefix_len = params[3];
+    const uint prefix_cap = params[4];
     if (s >= S || hk >= 4u) return;
 
     const uint h0 = hk * 6u;
@@ -3069,6 +3110,8 @@ kernel void q38_prefill_sdpa_gate(
 
     const device bfloat16_t* k_base = k_slab + (size_t)hk * kv_cap * 256u;
     const device bfloat16_t* v_base = v_slab + (size_t)hk * kv_cap * 256u;
+    const device bfloat16_t* pk_base = pk_slab + (size_t)hk * prefix_cap * 256u;
+    const device bfloat16_t* pv_base = pv_slab + (size_t)hk * prefix_cap * 256u;
     const uint causal_len = old_kv_len + s + 1u;
 
     threadgroup float4 shared4[6][8];
@@ -3081,10 +3124,10 @@ kernel void q38_prefill_sdpa_gate(
 
     uint pos = 0u;
     for (; pos + 4u <= causal_len; pos += 4u) {
-        const float k0 = float(k_base[(size_t)(pos + 0u) * 256u + d]);
-        const float k1 = float(k_base[(size_t)(pos + 1u) * 256u + d]);
-        const float k2 = float(k_base[(size_t)(pos + 2u) * 256u + d]);
-        const float k3 = float(k_base[(size_t)(pos + 3u) * 256u + d]);
+        const float k0 = float(q38_kv_row(pk_base, k_base, prefix_len, pos + 0u)[d]);
+        const float k1 = float(q38_kv_row(pk_base, k_base, prefix_len, pos + 1u)[d]);
+        const float k2 = float(q38_kv_row(pk_base, k_base, prefix_len, pos + 2u)[d]);
+        const float k3 = float(q38_kv_row(pk_base, k_base, prefix_len, pos + 3u)[d]);
         #pragma unroll
         for (uint q = 0u; q < 6u; ++q) {
             float4 p4 = float4(
@@ -3115,10 +3158,10 @@ kernel void q38_prefill_sdpa_gate(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const float v0 = float(v_base[(size_t)(pos + 0u) * 256u + d]);
-        const float v1 = float(v_base[(size_t)(pos + 1u) * 256u + d]);
-        const float v2 = float(v_base[(size_t)(pos + 2u) * 256u + d]);
-        const float v3 = float(v_base[(size_t)(pos + 3u) * 256u + d]);
+        const float v0 = float(q38_kv_row(pv_base, v_base, prefix_len, pos + 0u)[d]);
+        const float v1 = float(q38_kv_row(pv_base, v_base, prefix_len, pos + 1u)[d]);
+        const float v2 = float(q38_kv_row(pv_base, v_base, prefix_len, pos + 2u)[d]);
+        const float v3 = float(q38_kv_row(pv_base, v_base, prefix_len, pos + 3u)[d]);
         #pragma unroll
         for (uint q = 0u; q < 6u; ++q) {
             float alpha = tg_alpha[q];
@@ -3127,7 +3170,7 @@ kernel void q38_prefill_sdpa_gate(
         }
     }
     for (; pos < causal_len; ++pos) {
-        const float k0 = float(k_base[(size_t)pos * 256u + d]);
+        const float k0 = float(q38_kv_row(pk_base, k_base, prefix_len, pos)[d]);
         #pragma unroll
         for (uint q = 0u; q < 6u; ++q) {
             float psum = simd_sum(qd[q] * k0);
@@ -3148,7 +3191,7 @@ kernel void q38_prefill_sdpa_gate(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float v0 = float(v_base[(size_t)pos * 256u + d]);
+        const float v0 = float(q38_kv_row(pv_base, v_base, prefix_len, pos)[d]);
         #pragma unroll
         for (uint q = 0u; q < 6u; ++q) {
             acc[q] = acc[q] * tg_alpha[q] + tg_p4[q].x * v0;
@@ -3175,7 +3218,9 @@ kernel void q38_prefill_sdpa_gate_bm2(
     const device bfloat16_t* v_slab   [[buffer(2)]], // [4, cap, 256]
     const device bfloat16_t* q_packed [[buffer(3)]], // [S, 24, 512]
     device half* out                  [[buffer(4)]], // [S, 24, 256]
-    constant uint* params             [[buffer(5)]], // [S, old_kv_len, kv_cap]
+    constant uint* params             [[buffer(5)]], // [S, old_kv_len, kv_cap, prefix_len, prefix_cap]
+    const device bfloat16_t* pk_slab  [[buffer(6)]], // [4, prefix_cap, 256]
+    const device bfloat16_t* pv_slab  [[buffer(7)]], // [4, prefix_cap, 256]
     uint3 tid3                        [[thread_position_in_threadgroup]],
     uint3 tgid                        [[threadgroup_position_in_grid]])
 {
@@ -3187,6 +3232,8 @@ kernel void q38_prefill_sdpa_gate_bm2(
     const uint S = params[0];
     const uint old_kv_len = params[1];
     const uint kv_cap = params[2];
+    const uint prefix_len = params[3];
+    const uint prefix_cap = params[4];
     if (s0 >= S || hk >= 4u) return;
     const bool has_s1 = (s0 + 1u < S);
     const uint s1 = has_s1 ? (s0 + 1u) : s0;
@@ -3204,6 +3251,8 @@ kernel void q38_prefill_sdpa_gate_bm2(
 
     const device bfloat16_t* k_base = k_slab + (size_t)hk * kv_cap * 256u;
     const device bfloat16_t* v_base = v_slab + (size_t)hk * kv_cap * 256u;
+    const device bfloat16_t* pk_base = pk_slab + (size_t)hk * prefix_cap * 256u;
+    const device bfloat16_t* pv_base = pv_slab + (size_t)hk * prefix_cap * 256u;
     const uint clen0 = old_kv_len + s0 + 1u;
 
     threadgroup float4 sh0[6][8];
@@ -3217,10 +3266,10 @@ kernel void q38_prefill_sdpa_gate_bm2(
 
     uint pos = 0u;
     for (; pos + 4u <= clen0; pos += 4u) {
-        const float k0 = float(k_base[(size_t)(pos + 0u) * 256u + d]);
-        const float k1 = float(k_base[(size_t)(pos + 1u) * 256u + d]);
-        const float k2 = float(k_base[(size_t)(pos + 2u) * 256u + d]);
-        const float k3 = float(k_base[(size_t)(pos + 3u) * 256u + d]);
+        const float k0 = float(q38_kv_row(pk_base, k_base, prefix_len, pos + 0u)[d]);
+        const float k1 = float(q38_kv_row(pk_base, k_base, prefix_len, pos + 1u)[d]);
+        const float k2 = float(q38_kv_row(pk_base, k_base, prefix_len, pos + 2u)[d]);
+        const float k3 = float(q38_kv_row(pk_base, k_base, prefix_len, pos + 3u)[d]);
         #pragma unroll
         for (uint q = 0u; q < 6u; ++q) {
             float4 p0 = float4(simd_sum(qd0[q]*k0), simd_sum(qd0[q]*k1), simd_sum(qd0[q]*k2), simd_sum(qd0[q]*k3));
@@ -3252,10 +3301,10 @@ kernel void q38_prefill_sdpa_gate_bm2(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float vv0 = float(v_base[(size_t)(pos + 0u) * 256u + d]);
-        const float vv1 = float(v_base[(size_t)(pos + 1u) * 256u + d]);
-        const float vv2 = float(v_base[(size_t)(pos + 2u) * 256u + d]);
-        const float vv3 = float(v_base[(size_t)(pos + 3u) * 256u + d]);
+        const float vv0 = float(q38_kv_row(pv_base, v_base, prefix_len, pos + 0u)[d]);
+        const float vv1 = float(q38_kv_row(pv_base, v_base, prefix_len, pos + 1u)[d]);
+        const float vv2 = float(q38_kv_row(pv_base, v_base, prefix_len, pos + 2u)[d]);
+        const float vv3 = float(q38_kv_row(pv_base, v_base, prefix_len, pos + 3u)[d]);
         #pragma unroll
         for (uint q = 0u; q < 6u; ++q) {
             const float4 e0 = tg_p0[q];
@@ -3266,7 +3315,7 @@ kernel void q38_prefill_sdpa_gate_bm2(
     }
     // Tail positions up to clen0 (both s0 and s1)
     for (; pos < clen0; ++pos) {
-        const float k0 = float(k_base[(size_t)pos * 256u + d]);
+        const float k0 = float(q38_kv_row(pk_base, k_base, prefix_len, pos)[d]);
         #pragma unroll
         for (uint q = 0u; q < 6u; ++q) {
             float p0 = simd_sum(qd0[q] * k0);
@@ -3292,7 +3341,7 @@ kernel void q38_prefill_sdpa_gate_bm2(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float vv0 = float(v_base[(size_t)pos * 256u + d]);
+        const float vv0 = float(q38_kv_row(pv_base, v_base, prefix_len, pos)[d]);
         #pragma unroll
         for (uint q = 0u; q < 6u; ++q) {
             acc0[q] = acc0[q] * tg_a0[q] + tg_p0[q].x * vv0;
@@ -3301,7 +3350,7 @@ kernel void q38_prefill_sdpa_gate_bm2(
     }
     // Single extra causal position for s1 (pos == clen0)
     if (has_s1) {
-        const float k0 = float(k_base[(size_t)clen0 * 256u + d]);
+        const float k0 = float(q38_kv_row(pk_base, k_base, prefix_len, clen0)[d]);
         #pragma unroll
         for (uint q = 0u; q < 6u; ++q) {
             float p1 = simd_sum(qd1[q] * k0);
@@ -3319,7 +3368,7 @@ kernel void q38_prefill_sdpa_gate_bm2(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float vv0 = float(v_base[(size_t)clen0 * 256u + d]);
+        const float vv0 = float(q38_kv_row(pv_base, v_base, prefix_len, clen0)[d]);
         #pragma unroll
         for (uint q = 0u; q < 6u; ++q) {
             acc1[q] = acc1[q] * tg_a1[q] + tg_p1[q].x * vv0;
@@ -3339,6 +3388,193 @@ kernel void q38_prefill_sdpa_gate_bm2(
             const float av1 = float(bfloat16_t(acc1[q] / tg_l1[q]));
             const float gv1 = float(q_packed[(s1 * 24u + h) * 512u + 256u + d]);
             out[(s1 * 24u + h) * 256u + d] = half(bfloat16_t(av1 * (1.0f / (1.0f + exp(-gv1)))));
+        }
+    }
+}
+
+// Hardware FP32 MMA BQ=8 x BK=16 two-segment causal FlashAttention + fused sigmoid output gate (GQA=6, HD=256).
+// Streams Q from L1 cache in float so qf uses 0 regs and Q@K^T + P@V run in exact FP32 MMA.
+// Grid: (4, (S+7)/8, 1), TG: (192, 1, 1) (6 simdgroups = 6 Q heads per KV head, ~16.5 KB TG mem).
+kernel void q38_prefill_sdpa_gate_mma(
+    const device bfloat16_t* q_in     [[buffer(0)]], // [S, 24, 256]
+    const device bfloat16_t* k_slab   [[buffer(1)]], // [4, cap, 256]
+    const device bfloat16_t* v_slab   [[buffer(2)]], // [4, cap, 256]
+    const device bfloat16_t* q_packed [[buffer(3)]], // [S, 24, 512]
+    device half* out                  [[buffer(4)]], // [S, 24, 256]
+    constant uint* params             [[buffer(5)]], // [S, old_kv_len, kv_cap, prefix_len, prefix_cap]
+    const device bfloat16_t* pk_slab  [[buffer(6)]], // [4, prefix_cap, 256]
+    const device bfloat16_t* pv_slab  [[buffer(7)]], // [4, prefix_cap, 256]
+    uint tid                          [[thread_index_in_threadgroup]],
+    uint sg                           [[simdgroup_index_in_threadgroup]],
+    uint lane                         [[thread_index_in_simdgroup]],
+    uint2 tgid                        [[threadgroup_position_in_grid]])
+{
+    constexpr uint BQ = 8u;
+    constexpr uint BK = 16u;
+    constexpr uint HD = 256u;
+    constexpr uint DF = HD / 8u;   // 32
+    constexpr uint KT = BK / 8u;   // 2
+    constexpr uint LDK = HD + 8u;  // 264
+    constexpr uint NT = 192u;
+    constexpr uint NV = (BK * (HD / 4u) + NT - 1u) / NT; // 6
+
+    threadgroup bfloat16_t ks[BK * LDK];
+    threadgroup bfloat16_t vs[BK * LDK];
+
+    const uint S = params[0];
+    const uint old_kv_len = params[1];
+    const uint kv_cap = params[2];
+    const uint prefix_len = params[3];
+    const uint prefix_cap = params[4];
+
+    const uint hk = tgid.x;
+    const uint row0 = tgid.y * BQ;
+    if (row0 >= S || hk >= 4u) return;
+
+    const uint h = hk * 6u + sg;
+    const uint qid = lane >> 2u;
+    const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
+    const uint fn = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
+    const uint row = row0 + fm;
+    const bool row_ok = (row < S);
+    const uint r_clamped = min(row, S - 1u);
+    const uint qpos = old_kv_len + row;
+
+    const device bfloat16_t* qrow = q_in + (ulong(r_clamped) * 24u + ulong(h)) * ulong(HD) + fn;
+    simdgroup_matrix<float, 8, 8> of[DF];
+    #pragma clang loop unroll(full)
+    for (uint d = 0u; d < DF; ++d) {
+        of[d] = simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    float m = -INFINITY;
+    float l = 0.0f;
+
+    const device bfloat16_t* k_base = k_slab + ulong(hk) * ulong(kv_cap) * ulong(HD);
+    const device bfloat16_t* v_base = v_slab + ulong(hk) * ulong(kv_cap) * ulong(HD);
+    const device bfloat16_t* pk_base = pk_slab + ulong(hk) * ulong(prefix_cap) * ulong(HD);
+    const device bfloat16_t* pv_base = pv_slab + ulong(hk) * ulong(prefix_cap) * ulong(HD);
+
+    const uint last_row = min(row0 + BQ, S) - 1u;
+    const uint jend = old_kv_len + last_row + 1u;
+    const float scale = 0.0625f * M_LOG2E_F;
+
+    vec<bfloat16_t, 4> kpre[NV];
+    vec<bfloat16_t, 4> vpre[NV];
+    #pragma clang loop unroll(full)
+    for (uint n = 0u; n < NV; ++n) {
+        const uint i = tid + n * NT;
+        const uint j = i / (HD / 4u);
+        const bool ok = (i < BK * (HD / 4u)) && (j < jend);
+        const uint col = i % (HD / 4u);
+        kpre[n] = ok ? ((const device vec<bfloat16_t, 4>*)q38_kv_row(pk_base, k_base, prefix_len, j))[col] : vec<bfloat16_t, 4>(0);
+        vpre[n] = ok ? ((const device vec<bfloat16_t, 4>*)q38_kv_row(pv_base, v_base, prefix_len, j))[col] : vec<bfloat16_t, 4>(0);
+    }
+
+    for (uint j0 = 0u; j0 < jend; j0 += BK) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint n = 0u; n < NV; ++n) {
+            const uint i = tid + n * NT;
+            if (i < BK * (HD / 4u)) {
+                const uint r = i / (HD / 4u);
+                const uint c = (i % (HD / 4u)) * 4u;
+                *((threadgroup vec<bfloat16_t, 4>*)(ks + r * LDK + c)) = kpre[n];
+                *((threadgroup vec<bfloat16_t, 4>*)(vs + r * LDK + c)) = vpre[n];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint n = 0u; n < NV; ++n) {
+            const uint i = tid + n * NT;
+            const uint j = j0 + BK + i / (HD / 4u);
+            const bool ok = (i < BK * (HD / 4u)) && (j < jend);
+            const uint col = i % (HD / 4u);
+            kpre[n] = ok ? ((const device vec<bfloat16_t, 4>*)q38_kv_row(pk_base, k_base, prefix_len, j))[col] : vec<bfloat16_t, 4>(0);
+            vpre[n] = ok ? ((const device vec<bfloat16_t, 4>*)q38_kv_row(pv_base, v_base, prefix_len, j))[col] : vec<bfloat16_t, 4>(0);
+        }
+
+        simdgroup_matrix<float, 8, 8> sf[KT];
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < KT; ++t) sf[t] = simdgroup_matrix<float, 8, 8>(0.0f);
+        #pragma clang loop unroll(full)
+        for (uint d = 0u; d < DF; ++d) {
+            simdgroup_matrix<float, 8, 8> qf;
+            const vec<bfloat16_t, 2> qv = *((const device vec<bfloat16_t, 2>*)(qrow + d * 8u));
+            qf.thread_elements()[0] = row_ok ? float(qv[0]) : 0.0f;
+            qf.thread_elements()[1] = row_ok ? float(qv[1]) : 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint t = 0u; t < KT; ++t) {
+                simdgroup_matrix<float, 8, 8> kf;
+                const threadgroup bfloat16_t* kp = ks + (t * 8u + fn) * LDK + d * 8u + fm;
+                kf.thread_elements()[0] = float(kp[0]);
+                kf.thread_elements()[1] = float(kp[LDK]);
+                simdgroup_multiply_accumulate(sf[t], qf, kf, sf[t]);
+            }
+        }
+
+        const bool full = (j0 + BK - 1u <= old_kv_len + row0);
+        float tmax = -INFINITY;
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < KT; ++t) {
+            #pragma clang loop unroll(full)
+            for (uint e = 0u; e < 2u; ++e) {
+                const uint kpos = j0 + t * 8u + fn + e;
+                const bool vis = full || (row_ok && kpos <= qpos);
+                const float v = vis ? sf[t].thread_elements()[e] * scale : -INFINITY;
+                sf[t].thread_elements()[e] = v;
+                tmax = max(tmax, v);
+            }
+        }
+        tmax = max(tmax, simd_shuffle_xor(tmax, 1));
+        tmax = max(tmax, simd_shuffle_xor(tmax, 8));
+        const float nm = max(m, tmax);
+        const bool valid_m = (nm > -1e30f);
+        const float f = valid_m ? fast::exp2(m - nm) : 0.0f;
+        float psum = 0.0f;
+        simdgroup_matrix<float, 8, 8> pf[KT];
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < KT; ++t) {
+            #pragma clang loop unroll(full)
+            for (uint e = 0u; e < 2u; ++e) {
+                const float p = valid_m ? fast::exp2(sf[t].thread_elements()[e] - nm) : 0.0f;
+                pf[t].thread_elements()[e] = p;
+                psum += p;
+            }
+        }
+        psum += simd_shuffle_xor(psum, 1);
+        psum += simd_shuffle_xor(psum, 8);
+        m = nm;
+        l = l * f + psum;
+        #pragma clang loop unroll(full)
+        for (uint d = 0u; d < DF; ++d) {
+            of[d].thread_elements()[0] *= f;
+            of[d].thread_elements()[1] *= f;
+        }
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < KT; ++t) {
+            #pragma clang loop unroll(full)
+            for (uint d = 0u; d < DF; ++d) {
+                simdgroup_matrix<float, 8, 8> vf;
+                const vec<bfloat16_t, 2> vv = *((const threadgroup vec<bfloat16_t, 2>*)(vs + (t * 8u + fm) * LDK + d * 8u + fn));
+                vf.thread_elements()[0] = float(vv[0]);
+                vf.thread_elements()[1] = float(vv[1]);
+                simdgroup_multiply_accumulate(of[d], pf[t], vf, of[d]);
+            }
+        }
+    }
+
+    if (row_ok) {
+        const float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        const ulong g_base = (ulong(row) * 24u + ulong(h)) * 512u + 256u + ulong(fn);
+        device half* orow = out + (ulong(row) * 24u + ulong(h)) * ulong(HD) + ulong(fn);
+        #pragma clang loop unroll(full)
+        for (uint d = 0u; d < DF; ++d) {
+            const float av0 = float(bfloat16_t(of[d].thread_elements()[0] * inv));
+            const float av1 = float(bfloat16_t(of[d].thread_elements()[1] * inv));
+            const float gv0 = float(q_packed[g_base + d * 8u]);
+            const float gv1 = float(q_packed[g_base + d * 8u + 1u]);
+            orow[d * 8u]      = half(bfloat16_t(av0 * (1.0f / (1.0f + exp(-gv0)))));
+            orow[d * 8u + 1u] = half(bfloat16_t(av1 * (1.0f / (1.0f + exp(-gv1)))));
         }
     }
 }

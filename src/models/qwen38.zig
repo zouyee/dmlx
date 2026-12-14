@@ -1765,7 +1765,7 @@ pub const Qwen38ServingModel = struct {
                         );
                         ac.paged = p;
                     }
-                    if (ac.keys != null and ac.values != null and ac.len_ > 0) {
+                    if (((ac.keys != null and ac.values != null) or ac.hasSharedPrefix()) and ac.len_ > 0) {
                         try ac.hydratePagedFromSlab(self.ctx);
                     }
                 },
@@ -2959,6 +2959,8 @@ pub const Qwen38ServingModel = struct {
                     try states.append(self.allocator, gc.ssm_state);
                 },
                 .attn => |*ac| {
+                    if (ac.prefix_keys) |pk| try states.append(self.allocator, pk);
+                    if (ac.prefix_values) |pv| try states.append(self.allocator, pv);
                     if (ac.keys) |k| try states.append(self.allocator, k);
                     if (ac.values) |v| try states.append(self.allocator, v);
                 },
@@ -3277,6 +3279,11 @@ pub const Qwen38ServingModel = struct {
 
         var weights = std.StringHashMap(Array).init(self.allocator);
         defer weights.deinit();
+        var owned_kv = std.ArrayList(Array).empty;
+        defer {
+            for (owned_kv.items) |*a| a.deinit();
+            owned_kv.deinit(self.allocator);
+        }
         var kinds = std.ArrayList(u8).empty;
         defer kinds.deinit(self.allocator);
         for (snap.caches, 0..) |*lc, i| {
@@ -3288,10 +3295,20 @@ pub const Qwen38ServingModel = struct {
                 },
                 .attn => |*ac| {
                     try kinds.append(self.allocator, 'a');
-                    const k = ac.keys orelse return error.SnapshotAttnEmpty;
-                    const v = ac.values orelse return error.SnapshotAttnNoValues;
-                    try weights.put(try std.fmt.allocPrint(self.allocator, "l{d}.k", .{i}), k);
-                    try weights.put(try std.fmt.allocPrint(self.allocator, "l{d}.v", .{i}), v);
+                    if (ac.hasSharedPrefix()) {
+                        const kv = try ac.materializeKVView(self.ctx);
+                        try kv.k.eval();
+                        try kv.v.eval();
+                        try owned_kv.append(self.allocator, kv.k);
+                        try owned_kv.append(self.allocator, kv.v);
+                        try weights.put(try std.fmt.allocPrint(self.allocator, "l{d}.k", .{i}), kv.k);
+                        try weights.put(try std.fmt.allocPrint(self.allocator, "l{d}.v", .{i}), kv.v);
+                    } else {
+                        const k = ac.keys orelse return error.SnapshotAttnEmpty;
+                        const v = ac.values orelse return error.SnapshotAttnNoValues;
+                        try weights.put(try std.fmt.allocPrint(self.allocator, "l{d}.k", .{i}), k);
+                        try weights.put(try std.fmt.allocPrint(self.allocator, "l{d}.v", .{i}), v);
+                    }
                 },
             }
         }
@@ -3571,6 +3588,8 @@ pub const Qwen38ServingModel = struct {
                     _ = c.c.mlx_vector_array_append_value(vec, gc.ssm_state.inner);
                 },
                 .attn => |*ac| {
+                    if (ac.prefix_keys) |pk| _ = c.c.mlx_vector_array_append_value(vec, pk.inner);
+                    if (ac.prefix_values) |pv| _ = c.c.mlx_vector_array_append_value(vec, pv.inner);
                     if (ac.keys) |k| _ = c.c.mlx_vector_array_append_value(vec, k.inner);
                     if (ac.values) |v| _ = c.c.mlx_vector_array_append_value(vec, v.inner);
                 },
@@ -3579,7 +3598,8 @@ pub const Qwen38ServingModel = struct {
         try c.check(c.c.mlx_eval(vec));
     }
 
-    /// Deep-copy every layer cache (post-prefill state).
+    /// Snapshot every layer cache (post-prefill state), promoting aligned FullAttn
+    /// prefixes to read-only shared segments so neither save nor restore copies them.
     fn snapshotState(self: *Qwen38ServingModel) ![]Qwen38LayerCache {
         const out = try self.allocator.alloc(Qwen38LayerCache, self.caches.len);
         var made: usize = 0;
@@ -3590,11 +3610,15 @@ pub const Qwen38ServingModel = struct {
         for (self.caches, 0..) |*lc, i| {
             out[i] = switch (lc.*) {
                 .gdn => |*gc| .{ .gdn = try gc.deepCloneLazy(self.ctx) },
-                .attn => |*ac| .{ .attn = try ac.deepCloneLazy(self.ctx) },
+                .attn => |*ac| blk: {
+                    try ac.promoteToPrefix(self.ctx);
+                    break :blk .{ .attn = try ac.deepCloneLazy(self.ctx) };
+                },
             };
             made += 1;
         }
         try evalCacheSlice(out);
+        try evalCacheSlice(self.caches);
         return out;
     }
 
@@ -3763,6 +3787,8 @@ pub const Qwen38ServingModel = struct {
         defer _ = c.c.mlx_vector_array_free(vec);
         for (caches_snap) |*lc| {
             if (lc.* == .attn) {
+                if (lc.attn.prefix_keys) |pk| _ = c.c.mlx_vector_array_append_value(vec, pk.inner);
+                if (lc.attn.prefix_values) |pv| _ = c.c.mlx_vector_array_append_value(vec, pv.inner);
                 if (lc.attn.keys) |k| _ = c.c.mlx_vector_array_append_value(vec, k.inner);
                 if (lc.attn.values) |v| _ = c.c.mlx_vector_array_append_value(vec, v.inner);
             }
@@ -4643,15 +4669,7 @@ pub const Qwen38ServingModel = struct {
                 .attn => {
                     const ac = &self.caches[layer].attn;
                     if (ac.paged != null or ac.keys == null or ac.values == null) return null;
-                    const kv = qwen38_native.tensorViewMut(ac.keys.?) catch return null;
-                    const vv = qwen38_native.tensorViewMut(ac.values.?) catch return null;
-                    attn_states[a_i] = .{
-                        .k_slab_ptr = kv.ptr,
-                        .v_slab_ptr = vv.ptr,
-                        .slab_nbytes = kv.nbytes,
-                        .old_kv_len = ac.len_,
-                        .kv_cap = ac.keys.?.shape()[2],
-                    };
+                    attn_states[a_i] = buildAttnStateView(ac, ac.len_) catch return null;
                     a_i += 1;
                 },
             }
@@ -4771,15 +4789,7 @@ pub const Qwen38ServingModel = struct {
                     const ac = &self.caches[layer].attn;
                     if (ac.paged != null or ac.keys == null or ac.values == null) return null;
                     if (a_i == 0) cur_pos = ac.len_;
-                    const kv = qwen38_native.tensorViewMut(ac.keys.?) catch return null;
-                    const vv = qwen38_native.tensorViewMut(ac.values.?) catch return null;
-                    attn_states[a_i] = .{
-                        .k_slab_ptr = kv.ptr,
-                        .v_slab_ptr = vv.ptr,
-                        .slab_nbytes = kv.nbytes,
-                        .old_kv_len = ac.len_,
-                        .kv_cap = ac.keys.?.shape()[2],
-                    };
+                    attn_states[a_i] = buildAttnStateView(ac, ac.len_) catch return null;
                     a_i += 1;
                 },
             }
@@ -4795,7 +4805,7 @@ pub const Qwen38ServingModel = struct {
             tap_buf = try self.allocator.alloc(u16, tap_keep * tap_cols);
         }
 
-        const max_chunk: usize = if (ids.len > 32 and ids.len <= 40) 40 else if (ids.len >= 32) 32 else 16;
+        const max_chunk: usize = if (ids.len > 32 and ids.len <= 80) 40 else if (ids.len >= 32) 32 else 16;
         var pos: usize = 0;
         var last_logits_ptr: ?*const anyopaque = null;
         var last_hidden_ptr: ?*const anyopaque = null;
@@ -5664,15 +5674,7 @@ pub fn forwardVerifyTree(self: *Qwen38ServingModel, tree: qwen38_dflash2.DraftTr
                             };
                             attn_old_buf[a_i] = @intCast(p.total_len);
                         } else {
-                            const kv = try qwen38_native.tensorViewMut(ac.keys.?);
-                            const vv = try qwen38_native.tensorViewMut(ac.values.?);
-                            attn_states[a_i] = .{
-                                .k_slab_ptr = kv.ptr,
-                                .v_slab_ptr = vv.ptr,
-                                .slab_nbytes = kv.nbytes,
-                                .old_kv_len = ac.len_,
-                                .kv_cap = ac.keys.?.shape()[2],
-                            };
+                            attn_states[a_i] = try buildAttnStateView(ac, ac.len_);
                             attn_old_buf[a_i] = ac.len_;
                         }
                         attn_layer_buf[a_i] = layer;
@@ -5962,10 +5964,32 @@ fn ensureNativeCachesReady(self: *Qwen38ServingModel, L: i32) !void {
     return ensureNativeCachesReadyFor(self, self.caches, &self.native_caches_synced, L);
 }
 
+fn buildAttnStateView(ac: *const qwen38_attn.Qwen38AttnCache, old_len: i32) !qwen38_native.Qwen38AttnStateView {
+    const kv = try qwen38_native.tensorViewMut(ac.keys.?);
+    const vv = try qwen38_native.tensorViewMut(ac.values.?);
+    var view: qwen38_native.Qwen38AttnStateView = .{
+        .k_slab_ptr = kv.ptr,
+        .v_slab_ptr = vv.ptr,
+        .slab_nbytes = kv.nbytes,
+        .old_kv_len = old_len,
+        .kv_cap = ac.keys.?.shape()[2],
+    };
+    if (ac.hasSharedPrefix()) {
+        const pkv = try qwen38_native.tensorView(ac.prefix_keys.?);
+        const pvv = try qwen38_native.tensorView(ac.prefix_values.?);
+        view.prefix_k_ptr = pkv.ptr;
+        view.prefix_v_ptr = pvv.ptr;
+        view.prefix_nbytes = pkv.nbytes;
+        view.prefix_len = ac.prefix_len_;
+        view.prefix_cap = ac.prefix_keys.?.shape()[2];
+    }
+    return view;
+}
+
 fn ensureNativeCachesReadyFor(self: *Qwen38ServingModel, caches: []Qwen38LayerCache, synced: *bool, L: i32) !void {
     const ctx = self.ctx;
     if (!synced.*) {
-        var to_eval: [128]Array = undefined;
+        var to_eval: [160]Array = undefined;
         var n_eval: usize = 0;
         for (caches) |*lc| {
             switch (lc.*) {
@@ -5976,6 +6000,14 @@ fn ensureNativeCachesReadyFor(self: *Qwen38ServingModel, caches: []Qwen38LayerCa
                     n_eval += 1;
                 },
                 .attn => |*ac| {
+                    if (ac.prefix_keys) |pk| {
+                        to_eval[n_eval] = pk;
+                        n_eval += 1;
+                    }
+                    if (ac.prefix_values) |pv| {
+                        to_eval[n_eval] = pv;
+                        n_eval += 1;
+                    }
                     if (ac.keys) |k| {
                         to_eval[n_eval] = k;
                         n_eval += 1;
@@ -5999,12 +6031,13 @@ fn ensureNativeCachesReadyFor(self: *Qwen38ServingModel, caches: []Qwen38LayerCa
         switch (lc.*) {
             .attn => |*ac| {
                 if (ac.paged != null) {
-                    if (ac.keys != null and ac.values != null) {
+                    if ((ac.keys != null and ac.values != null) or ac.hasSharedPrefix()) {
                         try ac.hydratePagedFromSlab(ctx);
                     }
                     continue;
                 }
-                const need = ac.len_ + L;
+                const tlen = ac.tailLen();
+                const need = tlen + L;
                 const cur_cap: i32 = if (ac.keys) |k| k.shape()[2] else 0;
                 if (ac.keys == null or ac.values == null or need > cur_cap) {
                     const aligned_need = @divTrunc(need + 255, 256) * 256;
@@ -6015,15 +6048,15 @@ fn ensureNativeCachesReadyFor(self: *Qwen38ServingModel, caches: []Qwen38LayerCa
                     errdefer nk.deinit();
                     var nv = try creation_mod.zeros(ctx, &[_]i32{ 1, hkv, new_cap, hd }, .bfloat16);
                     errdefer nv.deinit();
-                    if (ac.len_ > 0 and ac.keys != null and ac.values != null) {
-                        const old_k = try ops.slice(ctx, ac.keys.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, hkv, ac.len_, hd }, &[_]i32{ 1, 1, 1, 1 });
+                    if (tlen > 0 and ac.keys != null and ac.values != null) {
+                        const old_k = try ops.slice(ctx, ac.keys.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, hkv, tlen, hd }, &[_]i32{ 1, 1, 1, 1 });
                         defer old_k.deinit();
-                        const old_v = try ops.slice(ctx, ac.values.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, hkv, ac.len_, hd }, &[_]i32{ 1, 1, 1, 1 });
+                        const old_v = try ops.slice(ctx, ac.values.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, hkv, tlen, hd }, &[_]i32{ 1, 1, 1, 1 });
                         defer old_v.deinit();
-                        const nk2 = try shape_mod.sliceUpdate(ctx, nk, old_k, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, hkv, ac.len_, hd }, &[_]i32{ 1, 1, 1, 1 });
+                        const nk2 = try shape_mod.sliceUpdate(ctx, nk, old_k, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, hkv, tlen, hd }, &[_]i32{ 1, 1, 1, 1 });
                         nk.deinit();
                         nk = nk2;
-                        const nv2 = try shape_mod.sliceUpdate(ctx, nv, old_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, hkv, ac.len_, hd }, &[_]i32{ 1, 1, 1, 1 });
+                        const nv2 = try shape_mod.sliceUpdate(ctx, nv, old_v, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, hkv, tlen, hd }, &[_]i32{ 1, 1, 1, 1 });
                         nv.deinit();
                         nv = nv2;
                     }
@@ -6104,15 +6137,7 @@ fn collectNativeViews(
             },
             .attn => {
                 const ac = &caches[layer].attn;
-                const kv = try qwen38_native.tensorViewMut(ac.keys.?);
-                const vv = try qwen38_native.tensorViewMut(ac.values.?);
-                attn_out[a_i] = .{
-                    .k_slab_ptr = kv.ptr,
-                    .v_slab_ptr = vv.ptr,
-                    .slab_nbytes = kv.nbytes,
-                    .old_kv_len = ac.len_,
-                    .kv_cap = ac.keys.?.shape()[2],
-                };
+                attn_out[a_i] = try buildAttnStateView(ac, ac.len_);
                 attn_layers_out[a_i] = layer;
                 attn_old_out[a_i] = ac.len_;
                 a_i += 1;
@@ -6258,14 +6283,10 @@ pub fn commitVerifyTreePair(
     for (0..v.attn_count) |i| {
         const layer = v.attn_layers[i];
         const aca = &self.caches[layer].attn;
-        const kva = qwen38_native.tensorViewMut(aca.keys.?) catch return;
-        const vva = qwen38_native.tensorViewMut(aca.values.?) catch return;
-        attn_a[i] = .{ .k_slab_ptr = kva.ptr, .v_slab_ptr = vva.ptr, .slab_nbytes = kva.nbytes, .old_kv_len = v.attn_old_lens_a[i], .kv_cap = aca.keys.?.shape()[2] };
+        attn_a[i] = buildAttnStateView(aca, v.attn_old_lens_a[i]) catch return;
 
         const acb = &caches_b[layer].attn;
-        const kvb = qwen38_native.tensorViewMut(acb.keys.?) catch return;
-        const vvb = qwen38_native.tensorViewMut(acb.values.?) catch return;
-        attn_b[i] = .{ .k_slab_ptr = kvb.ptr, .v_slab_ptr = vvb.ptr, .slab_nbytes = kvb.nbytes, .old_kv_len = v.attn_old_lens_b[i], .kv_cap = acb.keys.?.shape()[2] };
+        attn_b[i] = buildAttnStateView(acb, v.attn_old_lens_b[i]) catch return;
     }
     if (path_a.len > 0 or path_b.len > 0) {
         const rc = qwen38_native.qwen38_native_commit_tree_pair(
@@ -6329,15 +6350,7 @@ pub fn commitVerifyTree(self: *Qwen38ServingModel, v: *Qwen38TreeVerifyOut, acce
                         .paged_arena_nbytes = arena.len,
                     };
                 } else {
-                    const kv = qwen38_native.tensorViewMut(ac.keys.?) catch return;
-                    const vv = qwen38_native.tensorViewMut(ac.values.?) catch return;
-                    attn_states[a_i] = .{
-                        .k_slab_ptr = kv.ptr,
-                        .v_slab_ptr = vv.ptr,
-                        .slab_nbytes = kv.nbytes,
-                        .old_kv_len = old,
-                        .kv_cap = ac.keys.?.shape()[2],
-                    };
+                    attn_states[a_i] = buildAttnStateView(ac, old) catch return;
                 }
             }
             const rc = qwen38_native.qwen38_native_commit_tree(

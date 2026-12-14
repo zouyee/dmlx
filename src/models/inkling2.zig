@@ -3119,15 +3119,32 @@ pub const kv_slab_rows = 256;
 pub const VisitCache = struct {
     keys: ?Array = null,
     values: ?Array = null,
+    /// Optional read-only shared prefix segment [0, prefix_len) for global visits (window == 0).
+    /// When set, `keys`/`values` hold only the private mutable tail [prefix_len, len).
+    prefix_keys: ?Array = null,
+    prefix_values: ?Array = null,
+    prefix_len: usize = 0,
+    is_global: bool = false,
     kv_quant: [4]?Array = .{ null, null, null, null },
     len: usize = 0,
     start: usize = 0,
     conv: [4]?Array = .{ null, null, null, null },
     offset: usize = 0,
     paged: ?*inkling2_paged_kv.Inkling2PagedKV = null,
+
+    pub fn hasSharedPrefix(self: *const VisitCache) bool {
+        return self.prefix_len > 0 and self.prefix_keys != null and self.prefix_values != null;
+    }
+
+    pub fn tailLen(self: *const VisitCache) usize {
+        return self.len - self.prefix_len;
+    }
+
     pub fn deinit(self: *VisitCache) void {
         if (self.keys) |a| a.deinit();
         if (self.values) |a| a.deinit();
+        if (self.prefix_keys) |a| a.deinit();
+        if (self.prefix_values) |a| a.deinit();
         for (&self.kv_quant) |*a| if (a.*) |v| v.deinit();
         for (&self.conv) |*a| if (a.*) |v| v.deinit();
         if (self.paged) |p| {
@@ -3141,6 +3158,10 @@ pub const VisitCache = struct {
 const VisitSnapshot = struct {
     keys: ?Array,
     values: ?Array,
+    prefix_keys: ?Array = null,
+    prefix_values: ?Array = null,
+    prefix_len: usize = 0,
+    is_global: bool = false,
     kv_quant: [4]?Array = .{ null, null, null, null },
     len: usize,
     start: usize,
@@ -3149,6 +3170,8 @@ const VisitSnapshot = struct {
     fn deinit(self: *VisitSnapshot) void {
         if (self.keys) |a| a.deinit();
         if (self.values) |a| a.deinit();
+        if (self.prefix_keys) |a| a.deinit();
+        if (self.prefix_values) |a| a.deinit();
         for (&self.kv_quant) |*a| if (a.*) |v| v.deinit();
         for (&self.conv) |*a| if (a.*) |v| v.deinit();
         self.* = undefined;
@@ -3169,6 +3192,10 @@ fn snapshotVisit(cache: *const VisitCache) !VisitSnapshot {
     var result = VisitSnapshot{
         .keys = try retainOptional(cache.keys),
         .values = try retainOptional(cache.values),
+        .prefix_keys = try retainOptional(cache.prefix_keys),
+        .prefix_values = try retainOptional(cache.prefix_values),
+        .prefix_len = cache.prefix_len,
+        .is_global = cache.is_global,
         .len = cache.len,
         .start = cache.start,
         .conv = .{ null, null, null, null },
@@ -3182,10 +3209,16 @@ fn snapshotVisit(cache: *const VisitCache) !VisitSnapshot {
 fn restoreVisit(cache: *VisitCache, snapshot: *VisitSnapshot) void {
     if (cache.keys) |a| a.deinit();
     if (cache.values) |a| a.deinit();
+    if (cache.prefix_keys) |a| a.deinit();
+    if (cache.prefix_values) |a| a.deinit();
     for (&cache.kv_quant) |*a| if (a.*) |v| v.deinit();
     for (&cache.conv) |*a| if (a.*) |v| v.deinit();
     cache.keys = snapshot.keys;
     cache.values = snapshot.values;
+    cache.prefix_keys = snapshot.prefix_keys;
+    cache.prefix_values = snapshot.prefix_values;
+    cache.prefix_len = snapshot.prefix_len;
+    cache.is_global = snapshot.is_global;
     cache.kv_quant = snapshot.kv_quant;
     cache.len = snapshot.len;
     cache.start = snapshot.start;
@@ -3193,6 +3226,9 @@ fn restoreVisit(cache: *VisitCache, snapshot: *VisitSnapshot) void {
     cache.offset = snapshot.offset;
     snapshot.keys = null;
     snapshot.values = null;
+    snapshot.prefix_keys = null;
+    snapshot.prefix_values = null;
+    snapshot.prefix_len = 0;
     snapshot.kv_quant = .{ null, null, null, null };
     snapshot.conv = .{ null, null, null, null };
 }
@@ -3253,6 +3289,30 @@ fn kvView(ctx: EagerContext, cache: *const VisitCache, from: usize, to: usize) !
     }
     const a = from - cache.start;
     const b = to - cache.start;
+    if (cache.hasSharedPrefix()) {
+        const pl = cache.prefix_len;
+        if (b <= pl) {
+            const keys = try bufferRows(ctx, cache.prefix_keys.?, a, b);
+            errdefer keys.deinit();
+            return .{ .keys = keys, .values = try bufferRows(ctx, cache.prefix_values.?, a, b) };
+        }
+        if (a >= pl) {
+            const keys = try bufferRows(ctx, cache.keys.?, a - pl, b - pl);
+            errdefer keys.deinit();
+            return .{ .keys = keys, .values = try bufferRows(ctx, cache.values.?, a - pl, b - pl) };
+        }
+        const pk = try bufferRows(ctx, cache.prefix_keys.?, a, pl);
+        defer pk.deinit();
+        const pv = try bufferRows(ctx, cache.prefix_values.?, a, pl);
+        defer pv.deinit();
+        const tk = try bufferRows(ctx, cache.keys.?, 0, b - pl);
+        defer tk.deinit();
+        const tv = try bufferRows(ctx, cache.values.?, 0, b - pl);
+        defer tv.deinit();
+        const keys = try shape_mod.concatenateAxis(ctx, &.{ pk, tk }, 2);
+        errdefer keys.deinit();
+        return .{ .keys = keys, .values = try shape_mod.concatenateAxis(ctx, &.{ pv, tv }, 2) };
+    }
     if (cache.kv_quant[0]) |key_scales| {
         const q = cache.kv_quant;
         const keys = try quantizedBufferRows(ctx, cache.keys.?, key_scales, q[1].?, a, b);
@@ -3278,6 +3338,50 @@ fn freshBuffer(ctx: EagerContext, rows: Array, capacity: usize) !Array {
 /// rows; older rows are dropped only when a full buffer is compacted. An
 /// empty cache with `bits` > 0 stores `bits`-bit affine rows from then on.
 fn appendKv(ctx: EagerContext, cache: *VisitCache, keys: Array, values: Array, window: usize, bits: u8) !void {
+    if (cache.hasSharedPrefix()) {
+        // Two-segment global visit: never touch read-only prefix_keys/prefix_values;
+        // allocate/grow/append only in the private tail slab.
+        const rows: usize = @intCast(keys.shape()[2]);
+        const tlen: usize = cache.tailLen();
+        const capacity: usize = if (cache.keys) |k| @intCast(k.shape()[2]) else 0;
+        if (tlen + rows + 1 > capacity) {
+            const target = @min(@max(capacity * 2, tlen + rows + 1 + kv_slab_rows), tlen + rows + 1 + 1024);
+            const new_capacity = std.mem.alignForward(usize, target, kv_slab_rows);
+            const ks = keys.shape();
+            const new_k = if (tlen == 0 or cache.keys == null)
+                try creation.zeros(ctx, &.{ ks[0], ks[1], @intCast(new_capacity), ks[3] }, keys.dtype())
+            else blk: {
+                const kept = try bufferRows(ctx, cache.keys.?, 0, tlen);
+                defer kept.deinit();
+                break :blk try freshBuffer(ctx, kept, new_capacity);
+            };
+            errdefer new_k.deinit();
+            const new_v = if (tlen == 0 or cache.values == null)
+                try creation.zeros(ctx, &.{ ks[0], ks[1], @intCast(new_capacity), ks[3] }, values.dtype())
+            else blk: {
+                const kept = try bufferRows(ctx, cache.values.?, 0, tlen);
+                defer kept.deinit();
+                break :blk try freshBuffer(ctx, kept, new_capacity);
+            };
+            if (cache.keys) |old| old.deinit();
+            if (cache.values) |old| old.deinit();
+            cache.keys = new_k;
+            cache.values = new_v;
+        }
+        const from: i32 = @intCast(tlen);
+        const to: i32 = @intCast(tlen + rows);
+        const ks = keys.shape();
+        const nk = try shape_mod.sliceUpdate(ctx, cache.keys.?, keys, &.{ 0, 0, from, 0 }, &.{ ks[0], ks[1], to, ks[3] }, &.{ 1, 1, 1, 1 });
+        errdefer nk.deinit();
+        const nv = try shape_mod.sliceUpdate(ctx, cache.values.?, values, &.{ 0, 0, from, 0 }, &.{ ks[0], ks[1], to, ks[3] }, &.{ 1, 1, 1, 1 });
+        cache.keys.?.deinit();
+        cache.values.?.deinit();
+        cache.keys = nk;
+        cache.values = nv;
+        cache.len += rows;
+        return;
+    }
+    if (window == 0) cache.is_global = true;
     const quantized = if (cache.keys != null) cache.kv_quant[0] != null else bits > 0;
     var owned: [6]?Array = .{ null, null, null, null, null, null };
     defer for (owned) |o| if (o) |a| a.deinit();
@@ -3653,6 +3757,10 @@ fn reconstructVisitPrefix(
     var cache = VisitCache{
         .keys = try retainOptional(entry.keys),
         .values = try retainOptional(entry.values),
+        .prefix_keys = try retainOptional(entry.prefix_keys),
+        .prefix_values = try retainOptional(entry.prefix_values),
+        .prefix_len = entry.prefix_len,
+        .is_global = entry.is_global,
         .len = entry.len,
         .start = entry.start,
         .offset = entry.offset,
@@ -3663,6 +3771,10 @@ fn reconstructVisitPrefix(
     var result = VisitSnapshot{
         .keys = cache.keys,
         .values = cache.values,
+        .prefix_keys = cache.prefix_keys,
+        .prefix_values = cache.prefix_values,
+        .prefix_len = cache.prefix_len,
+        .is_global = cache.is_global,
         .kv_quant = cache.kv_quant,
         .len = cache.len,
         .start = cache.start,
@@ -3671,6 +3783,9 @@ fn reconstructVisitPrefix(
     };
     cache.keys = null;
     cache.values = null;
+    cache.prefix_keys = null;
+    cache.prefix_values = null;
+    cache.prefix_len = 0;
     cache.kv_quant = .{ null, null, null, null };
     errdefer result.deinit();
     for (0..4) |i| {
@@ -4576,6 +4691,18 @@ pub const Inkling2ServingModel = struct {
             };
         }
         try model.initPagedKvConfig();
+        const hd_f: f32 = @floatFromInt(cfg.head_dim);
+        kernels.warmRelativeBlockAttentionTwoSeg(
+            ctx,
+            @intCast(cfg.num_attention_heads),
+            @intCast(cfg.num_key_value_heads),
+            @intCast(cfg.head_dim),
+            @intCast(cfg.d_rel),
+            @intCast(cfg.rel_extent),
+            1.0 / @sqrt(hd_f),
+        ) catch |err| {
+            std.log.warn("[inkling2] two-segment block attention warmup skipped: {}", .{err});
+        };
         return model;
     }
 
@@ -4802,19 +4929,24 @@ pub const Inkling2ServingModel = struct {
                 self.paged_shared_budget,
                 self.paged_topk_blocks,
             );
-            if (cache.keys != null and cache.len > 0) {
+            if ((cache.keys != null or cache.hasSharedPrefix()) and cache.len > 0) {
                 var old = try kvView(ctx, cache, cache.start, cache.start + cache.len);
                 defer old.deinit();
                 try p.appendKV(ctx, old.keys, old.values);
             }
             if (cache.keys) |a| a.deinit();
             if (cache.values) |a| a.deinit();
+            if (cache.prefix_keys) |a| a.deinit();
+            if (cache.prefix_values) |a| a.deinit();
             for (&cache.kv_quant) |*a| {
                 if (a.*) |v| v.deinit();
                 a.* = null;
             }
             cache.keys = null;
             cache.values = null;
+            cache.prefix_keys = null;
+            cache.prefix_values = null;
+            cache.prefix_len = 0;
             cache.start = 0;
             cache.paged = p;
         }
@@ -5473,8 +5605,27 @@ pub const Inkling2ServingModel = struct {
             return out;
         }
         try self.appendVisitKv(cache, kt, vt, window, 0);
+        // Two-segment zero-copy block attention for restored shared-prefix visits:
+        // read directly from prefix_keys/values and private tail without concatenating.
+        const from = windowStart(old_offset, window);
+        if (B == 1 and !reference_prefill_kernels and rows_l > max_rowwise_attention_len and cache.hasSharedPrefix()) {
+            const a = from - cache.start;
+            const b = end - cache.start;
+            const pl = cache.prefix_len;
+            if (a < pl and b > pl) {
+                const pk = try bufferRows(ctx, cache.prefix_keys.?, a, pl);
+                defer pk.deinit();
+                const pv = try bufferRows(ctx, cache.prefix_values.?, a, pl);
+                defer pv.deinit();
+                const tk = try bufferRows(ctx, cache.keys.?, 0, b - pl);
+                defer tk.deinit();
+                const tv = try bufferRows(ctx, cache.values.?, 0, b - pl);
+                defer tv.deinit();
+                return kernels.relativeBlockAttentionTwoSeg(ctx, qt, pk, pv, tk, tv, rel, rel_proj, sinks, scale, window, @intCast(old_offset), @intCast(from));
+            }
+        }
         // Multi-row blocks read the rows kept before this append plus the new rows.
-        var full_kv = try kvView(ctx, cache, windowStart(old_offset, window), end);
+        var full_kv = try kvView(ctx, cache, from, end);
         defer full_kv.deinit();
         const full_len: usize = @intCast(full_kv.keys.shape()[2]);
         const full_args = RelativeAttentionArgs{
@@ -6073,50 +6224,121 @@ pub const Inkling2ServingModel = struct {
         defer to_eval.deinit(self.allocator);
         for (self.active.caches, 0..) |*cache, logical| {
             if (cache.kv_quant[0] != null) return false;
-            const k = cache.keys orelse return false;
-            const v = cache.values orelse return false;
-            if (k.dtype() != .bfloat16 or v.dtype() != .bfloat16) return false;
             const physical: u16 = @intCast(self.cfg.layer_visits[logical]);
             const window: usize = if (self.cfg.isLocalPhysicalLayer(physical)) self.cfg.sliding_window_size else 0;
             if (self.kvBits(window) != 0) return false;
-            const cap: usize = @intCast(k.shape()[2]);
-            if (cache.len + extra_rows + 1 > cap) {
-                const end = cache.start + cache.len;
-                const keep_from = @max(cache.start, windowStart(end, window));
-                const keep = end - keep_from;
-                const target = if (window > 0) keep + extra_rows + 1 + kv_slab_rows else @max(cap * 2, keep + extra_rows + 1);
-                const new_cap = std.mem.alignForward(usize, target, kv_slab_rows);
-                const new_k = if (keep == 0)
-                    try creation.zeros(ctx, &.{ k.shape()[0], k.shape()[1], @intCast(new_cap), k.shape()[3] }, .bfloat16)
-                else blk: {
-                    const kept = try bufferRows(ctx, k, keep_from - cache.start, end - cache.start);
-                    defer kept.deinit();
-                    break :blk try freshBuffer(ctx, kept, new_cap);
-                };
+
+            if (cache.hasSharedPrefix()) {
+                const pk = cache.prefix_keys.?;
+                const pv = cache.prefix_values.?;
+                if (pk.dtype() != .bfloat16 or pv.dtype() != .bfloat16) return false;
+                const tlen = cache.tailLen();
+                const cap: usize = if (cache.keys) |ck| @intCast(ck.shape()[2]) else 0;
+                if (cache.keys == null or cache.values == null or tlen + extra_rows + 1 > cap) {
+                    const target = @max(cap * 2, tlen + extra_rows + 1);
+                    const new_cap = std.mem.alignForward(usize, target, kv_slab_rows);
+                    const pks = pk.shape();
+                    const new_k = if (tlen == 0 or cache.keys == null)
+                        try creation.zeros(ctx, &.{ pks[0], pks[1], @intCast(new_cap), pks[3] }, .bfloat16)
+                    else blk: {
+                        const kept = try bufferRows(ctx, cache.keys.?, 0, tlen);
+                        defer kept.deinit();
+                        break :blk try freshBuffer(ctx, kept, new_cap);
+                    };
+                    errdefer new_k.deinit();
+                    const new_v = if (tlen == 0 or cache.values == null)
+                        try creation.zeros(ctx, &.{ pks[0], pks[1], @intCast(new_cap), pks[3] }, .bfloat16)
+                    else blk: {
+                        const kept = try bufferRows(ctx, cache.values.?, 0, tlen);
+                        defer kept.deinit();
+                        break :blk try freshBuffer(ctx, kept, new_cap);
+                    };
+                    if (cache.keys) |old| old.deinit();
+                    if (cache.values) |old| old.deinit();
+                    cache.keys = new_k;
+                    cache.values = new_v;
+                    try to_eval.append(self.allocator, new_k);
+                    try to_eval.append(self.allocator, new_v);
+                } else if (force_eval) {
+                    try to_eval.append(self.allocator, cache.keys.?);
+                    try to_eval.append(self.allocator, cache.values.?);
+                }
+                for (&cache.conv) |*cs| {
+                    const a = cs.* orelse return false;
+                    if (a.dtype() != .bfloat16) return false;
+                    if (force_eval) try to_eval.append(self.allocator, a);
+                }
+                continue;
+            }
+
+            if (cache.keys == null or cache.values == null) {
+                const new_cap = std.mem.alignForward(usize, extra_rows + 1, kv_slab_rows);
+                const nkv: i32 = @intCast(self.cfg.num_key_value_heads);
+                const hd: i32 = @intCast(self.cfg.head_dim);
+                const new_k = try creation.zeros(ctx, &.{ 1, nkv, @intCast(new_cap), hd }, .bfloat16);
                 errdefer new_k.deinit();
-                const new_v = if (keep == 0)
-                    try creation.zeros(ctx, &.{ v.shape()[0], v.shape()[1], @intCast(new_cap), v.shape()[3] }, .bfloat16)
-                else blk: {
-                    const kept = try bufferRows(ctx, v, keep_from - cache.start, end - cache.start);
-                    defer kept.deinit();
-                    break :blk try freshBuffer(ctx, kept, new_cap);
-                };
-                k.deinit();
-                v.deinit();
+                const new_v = try creation.zeros(ctx, &.{ 1, nkv, @intCast(new_cap), hd }, .bfloat16);
+                if (cache.keys) |old| old.deinit();
+                if (cache.values) |old| old.deinit();
                 cache.keys = new_k;
                 cache.values = new_v;
-                cache.start = keep_from;
-                cache.len = keep;
+                cache.start = 0;
+                cache.len = 0;
+                cache.offset = 0;
                 try to_eval.append(self.allocator, new_k);
                 try to_eval.append(self.allocator, new_v);
-            } else if (force_eval) {
-                try to_eval.append(self.allocator, k);
-                try to_eval.append(self.allocator, v);
+            } else {
+                const k = cache.keys.?;
+                const v = cache.values.?;
+                if (k.dtype() != .bfloat16 or v.dtype() != .bfloat16) return false;
+                const cap: usize = @intCast(k.shape()[2]);
+                if (cache.len + extra_rows + 1 > cap) {
+                    const end = cache.start + cache.len;
+                    const keep_from = @max(cache.start, windowStart(end, window));
+                    const keep = end - keep_from;
+                    const target = if (window > 0) keep + extra_rows + 1 + kv_slab_rows else @max(cap * 2, keep + extra_rows + 1);
+                    const new_cap = std.mem.alignForward(usize, target, kv_slab_rows);
+                    const new_k = if (keep == 0)
+                        try creation.zeros(ctx, &.{ k.shape()[0], k.shape()[1], @intCast(new_cap), k.shape()[3] }, .bfloat16)
+                    else blk: {
+                        const kept = try bufferRows(ctx, k, keep_from - cache.start, end - cache.start);
+                        defer kept.deinit();
+                        break :blk try freshBuffer(ctx, kept, new_cap);
+                    };
+                    errdefer new_k.deinit();
+                    const new_v = if (keep == 0)
+                        try creation.zeros(ctx, &.{ v.shape()[0], v.shape()[1], @intCast(new_cap), v.shape()[3] }, .bfloat16)
+                    else blk: {
+                        const kept = try bufferRows(ctx, v, keep_from - cache.start, end - cache.start);
+                        defer kept.deinit();
+                        break :blk try freshBuffer(ctx, kept, new_cap);
+                    };
+                    k.deinit();
+                    v.deinit();
+                    cache.keys = new_k;
+                    cache.values = new_v;
+                    cache.start = keep_from;
+                    cache.len = keep;
+                    try to_eval.append(self.allocator, new_k);
+                    try to_eval.append(self.allocator, new_v);
+                } else if (force_eval) {
+                    try to_eval.append(self.allocator, k);
+                    try to_eval.append(self.allocator, v);
+                }
             }
-            for (&cache.conv) |*cs| {
-                const a = cs.* orelse return false;
-                if (a.dtype() != .bfloat16) return false;
-                if (force_eval) try to_eval.append(self.allocator, a);
+            for (&cache.conv, 0..) |*cs, ci| {
+                if (cs.*) |a| {
+                    if (a.dtype() != .bfloat16) return false;
+                    if (force_eval) try to_eval.append(self.allocator, a);
+                } else {
+                    const c_dim: i32 = if (ci < 2)
+                        @intCast(self.cfg.num_key_value_heads * self.cfg.head_dim)
+                    else
+                        @intCast(self.cfg.hidden_size);
+                    const z = try creation.zeros(ctx, &.{ 1, @intCast(self.cfg.sconv_kernel_size - 1), c_dim }, .bfloat16);
+                    cs.* = z;
+                    try to_eval.append(self.allocator, z);
+                }
             }
         }
         if (to_eval.items.len > 0) {

@@ -1320,6 +1320,96 @@ pub const Inkling2VTableAdapter = struct {
         };
     }
 
+    fn cloneActiveConvStates(self: *Inkling2VTableAdapter) void {
+        for (self.model.active.caches) |*vc| {
+            for (0..4) |ci| {
+                if (vc.conv[ci]) |*a| {
+                    if (c.c.mlx_array_data_uint8(a.inner)) |ptr| {
+                        const ndim = c.c.mlx_array_ndim(a.inner);
+                        const sh = c.c.mlx_array_shape(a.inner);
+                        const dt = c.c.mlx_array_dtype(a.inner);
+                        const cp = Array.fromHandle(c.c.mlx_array_new_data(ptr, sh, @intCast(ndim), dt));
+                        a.deinit();
+                        a.* = cp;
+                    }
+                }
+            }
+        }
+    }
+
+    fn tryNativePrefill(
+        self: *Inkling2VTableAdapter,
+        suffix_ids: []const u32,
+        full_ids: []const u32,
+        cloned_from_prefix: bool,
+        store_short_prefix: bool,
+    ) !?generation.MtpStepOut {
+        const eng = self.ink2_native orelse return null;
+        if (self.dspark != null or self.df2_native == null) return null;
+        if (suffix_ids.len == 0 or suffix_ids.len > 64) return null;
+        if (std.c.getenv("DMLX_INKLING2_NO_NATIVE_PREFILL") != null) return null;
+        if (std.c.getenv("DMLX_INKLING2_NO_NATIVE_VERIFY") != null) return null;
+
+        if (cloned_from_prefix) self.cloneActiveConvStates();
+        const ready = try self.model.ensureNativeVerifyReady(suffix_ids.len, true);
+        if (!ready) return null;
+
+        var visits: [48]ink2_nv.Ink2VisitStateView = undefined;
+        if (!self.buildNativeVisitViews(&visits)) return null;
+
+        var pin: ink2_nv.Ink2PrefillInputs = .{
+            .token_ids = suffix_ids.ptr,
+            .S = @intCast(suffix_ids.len),
+            .compute_logits = 1,
+            .capture_taps = 1,
+            .visits = &visits,
+        };
+        var pout: ink2_nv.Ink2PrefillOutputs = undefined;
+        if (ink2_nv.inkling2_native_prefill_chunk(eng, &pin, &pout) != 0) return null;
+
+        for (self.model.active.caches) |*cache| {
+            cache.len += suffix_ids.len;
+            cache.offset += suffix_ids.len;
+        }
+        self.req.native_state_synced = true;
+        self.req.start_pos = full_ids.len;
+
+        if (pout.tap_bf16) |tp| {
+            if (!self.observeRawTapNative(@ptrCast(@alignCast(tp)), suffix_ids.len)) {
+                return null;
+            }
+        }
+
+        const v_u: usize = self.model.cfg.unpadded_vocab_size;
+        const h_u: usize = self.model.cfg.hidden_size;
+        const f_shape = [_]i32{@intCast(v_u)};
+        const lg_ptr: [*]const f32 = @ptrCast(@alignCast(pout.logits_f32.?));
+        const fl = Array.fromHandle(c.c.mlx_array_new_data(lg_ptr, &f_shape, 1, c.c.MLX_FLOAT32));
+        errdefer fl.deinit();
+        const h_shape = [_]i32{ 1, @intCast(h_u) };
+        const fh = Array.fromHandle(c.c.mlx_array_new_data(pout.hidden_bf16.?, &h_shape, 2, c.c.MLX_BFLOAT16));
+        errdefer fh.deinit();
+
+        if (store_short_prefix) {
+            if (pout.tap_bf16) |tp| {
+                const tap_shape = [_]i32{ 1, @intCast(suffix_ids.len), @intCast(4 * h_u) };
+                const tap_arr = Array.fromHandle(c.c.mlx_array_new_data(tp, &tap_shape, 3, c.c.MLX_BFLOAT16));
+                defer tap_arr.deinit();
+                self.storeMtpTapSlot(full_ids, tap_arr, self.req.df2_ctx.?.fed, lg_ptr[0..v_u]);
+            }
+            self.prefix.insert(full_ids, 0, self.model.active) catch |err| {
+                std.log.warn("Inkling MTP short prefix snapshot store failed: {}", .{err});
+            };
+            self.cloneActiveConvStates();
+            self.req.native_state_synced = false;
+        }
+
+        return .{
+            .logits = fl,
+            .hidden = fh,
+        };
+    }
+
     fn mtpPrefill(ctx_ptr: *anyopaque, ids: []const u32) anyerror!generation.MtpStepOut {
         const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
@@ -1339,20 +1429,7 @@ pub const Inkling2VTableAdapter = struct {
                         self.model.active.reset();
                         _ = try self.prefix.restore(idx, self.model.active);
                         // Physically clone conv states so in-place native verify commits never mutate PrefixStore entries.
-                        for (self.model.active.caches) |*vc| {
-                            for (0..4) |ci| {
-                                if (vc.conv[ci]) |*a| {
-                                    if (c.c.mlx_array_data_uint8(a.inner)) |ptr| {
-                                        const ndim = c.c.mlx_array_ndim(a.inner);
-                                        const sh = c.c.mlx_array_shape(a.inner);
-                                        const dt = c.c.mlx_array_dtype(a.inner);
-                                        const cp = Array.fromHandle(c.c.mlx_array_new_data(ptr, sh, @intCast(ndim), dt));
-                                        a.deinit();
-                                        a.* = cp;
-                                    }
-                                }
-                            }
-                        }
+                        self.cloneActiveConvStates();
                         if (self.restoreDf2RingFromSlot(tap_slot)) {
                             self.req.start_pos = ids.len;
                             const f_shape = [_]i32{@intCast(cached_lg.len)};
@@ -1372,6 +1449,9 @@ pub const Inkling2VTableAdapter = struct {
                     self.model.active.reset();
                     const restored = try self.prefix.restore(idx, self.model.active);
                     if (self.restoreDf2RingFromSlot(tap_slot)) {
+                        if (try self.tryNativePrefill(ids[restored..], ids, true, false)) |res| {
+                            return res;
+                        }
                         var tap = try inkling2.HiddenTap.init(self.allocator, tap_ids);
                         var tap_consumed = false;
                         errdefer if (!tap_consumed) tap.deinit();
@@ -1454,6 +1534,12 @@ pub const Inkling2VTableAdapter = struct {
                 defer out.deinit();
                 return self.mtpPrefillTail(ids, &out, &suf_tap, &suf_tap_consumed);
             } else if (ids.len >= self.prefix.limits.min_tokens and ids.len < 256) {
+                if (ids.len <= 64) {
+                    self.model.active.reset();
+                    if (try self.tryNativePrefill(ids, ids, false, true)) |res| {
+                        return res;
+                    }
+                }
                 var tap = try inkling2.HiddenTap.init(self.allocator, tap_ids);
                 var tap_consumed = false;
                 errdefer if (!tap_consumed) tap.deinit();
@@ -1492,6 +1578,12 @@ pub const Inkling2VTableAdapter = struct {
             }
         }
 
+        if (ids.len <= 64) {
+            self.model.active.reset();
+            if (try self.tryNativePrefill(ids, ids, false, false)) |res| {
+                return res;
+            }
+        }
         var tap = try inkling2.HiddenTap.init(self.allocator, tap_ids);
         var tap_consumed = false;
         errdefer if (!tap_consumed) tap.deinit();
@@ -1706,7 +1798,7 @@ pub const Inkling2VTableAdapter = struct {
                 c_ptrs[s] = @ptrCast(@constCast(cp));
                 c_nbytes[s] = c.c.mlx_array_nbytes(cs.inner);
             }
-            out[v] = .{
+            var view: ink2_nv.Ink2VisitStateView = .{
                 .k_slab_ptr = @ptrCast(@constCast(kp)),
                 .v_slab_ptr = @ptrCast(@constCast(vp)),
                 .slab_nbytes = c.c.mlx_array_nbytes(k.inner),
@@ -1717,6 +1809,18 @@ pub const Inkling2VTableAdapter = struct {
                 .conv_ptr = c_ptrs,
                 .conv_nbytes = c_nbytes,
             };
+            if (cache.hasSharedPrefix()) {
+                const pk = cache.prefix_keys.?;
+                const pv = cache.prefix_values.?;
+                const pkp = c.c.mlx_array_data_uint8(pk.inner) orelse return false;
+                const pvp = c.c.mlx_array_data_uint8(pv.inner) orelse return false;
+                view.prefix_k_ptr = @ptrCast(pkp);
+                view.prefix_v_ptr = @ptrCast(pvp);
+                view.prefix_nbytes = c.c.mlx_array_nbytes(pk.inner);
+                view.prefix_len = @intCast(cache.prefix_len);
+                view.prefix_cap = pk.shape()[2];
+            }
+            out[v] = view;
         }
         return true;
     }
@@ -1761,7 +1865,8 @@ pub const Inkling2VTableAdapter = struct {
                 var need_grow = false;
                 for (self.model.active.caches) |*cache| {
                     if (cache.keys) |k| {
-                        if (cache.len + total + 1 > @as(usize, @intCast(k.shape()[2]))) {
+                        const used_rows = if (cache.hasSharedPrefix()) cache.tailLen() else cache.len;
+                        if (used_rows + total + 1 > @as(usize, @intCast(k.shape()[2]))) {
                             need_grow = true;
                             break;
                         }

@@ -10,6 +10,7 @@
 const std = @import("std");
 const c = @import("mlx").c;
 const array_mod = @import("mlx").array;
+const creation = @import("mlx").creation;
 const ops = @import("mlx").ops;
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -2323,6 +2324,340 @@ pub fn relativeBlockAttention(ctx: EagerContext, q: Array, keys: Array, values: 
         .{ .shape = &shape(.{ 1, L, heads, D }), .dtype = q.dtype() },
     }, &out);
     return out[0];
+}
+
+const block_attention_2seg_head =
+    \\    constexpr uint G = NH / NKV;
+    \\    constexpr uint NSG = G * RB;
+    \\    constexpr uint BQ = RB * 8;
+    \\    constexpr uint BK = 16;
+    \\    constexpr uint DF = HD / 8;
+    \\    constexpr uint KT = BK / 8;
+    \\    constexpr uint LDK = HD + 8;
+    \\    constexpr uint NT = NSG * 32;
+    \\    constexpr uint NV = (BK * HD / 4 + NT - 1) / NT;
+    \\    threadgroup T ks[BK * LDK];
+    \\    threadgroup T vs[BK * LDK];
+    \\    constexpr uint PWC = BQ + BK;
+    \\    constexpr uint LDP = PWC;
+    \\    constexpr uint NP = (DREL * PWC + NT - 1) / NT;
+    \\    threadgroup float pws[DREL * LDP];
+    \\    float ppre[NP];
+    \\    constexpr uint LDX = (KT + 1) * 8;
+    \\    threadgroup float xsh[NSG * 8 * LDX];
+    \\    const uint tid = thread_index_in_threadgroup;
+    \\    const uint sg = simdgroup_index_in_threadgroup;
+    \\    const uint lane = thread_index_in_simdgroup;
+    \\    const uint qb = threadgroup_position_in_grid.x;
+    \\    const uint kvh = threadgroup_position_in_grid.y;
+    \\    const uint h = kvh * G + sg / RB;
+    \\    const int L = int(Q_shape[2]);
+    \\    const int SP = int(PK_shape[2]);
+    \\    const int ST = int(TK_shape[2]);
+    \\    const int S = SP + ST;
+    \\    const int R = int(RJ_shape[1]);
+    \\    const int qstart = PRM[0];
+    \\    const int kstart = PRM[1];
+    \\    const int window = PRM[2];
+    \\    const float scale = as_type<float>(SCB) * M_LOG2E_F;
+    \\    const int row0 = int(qb * BQ);
+    \\    const uint qid = lane / 4;
+    \\    const int fm = int((qid & 4) + ((lane / 2) % 4));
+    \\    const int fn = int((qid & 2) * 2 + (lane % 2) * 2);
+    \\    const int row = row0 + int(sg % RB) * 8 + fm;
+    \\    const bool row_ok = row < L;
+    \\    const int qpos = qstart + row;
+    \\    simdgroup_matrix<float, 8, 8> qf[DF];
+    \\    simdgroup_matrix<float, 8, 8> of[DF];
+    \\    {
+    \\        const device TQ* qrow = Q + ((size_t)h * L + min(row, L - 1)) * HD + fn;
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint d = 0; d < DF; ++d) {
+    \\            qf[d].thread_elements()[0] = row_ok ? float(qrow[d * 8]) : 0.0f;
+    \\            qf[d].thread_elements()[1] = row_ok ? float(qrow[d * 8 + 1]) : 0.0f;
+    \\            of[d] = simdgroup_matrix<float, 8, 8>(0.0f);
+    \\        }
+    \\    }
+    \\    float m = row_ok ? M_LOG2E_F * float(SINK[(size_t)row * NH + h]) : 0.0f;
+    \\    float l = 1.0f;
+    \\    const int last_row = min(row0 + int(BQ), L) - 1;
+    \\    const int jend = min(S, qstart + last_row - kstart + 1);
+    \\    int jbeg = window > 0 ? max(0, qstart + row0 - window + 1 - kstart) : 0;
+    \\    jbeg = (jbeg / int(BK)) * int(BK);
+    \\    const device T* pkbase = PK + (size_t)kvh * SP * HD;
+    \\    const device T* pvbase = PV + (size_t)kvh * SP * HD;
+    \\    const device T* tkbase = TK + (size_t)kvh * ST * HD;
+    \\    const device T* tvbase = TV + (size_t)kvh * ST * HD;
+    \\    constexpr uint RF = DREL / 8;
+    \\    simdgroup_matrix<float, 8, 8> rf[RF];
+    \\    {
+    \\        const device TR* rrow = REL + ((size_t)min(row, L - 1) * NH + h) * DREL + fn;
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint d = 0; d < RF; ++d) {
+    \\            rf[d].thread_elements()[0] = float(rrow[d * 8]);
+    \\            rf[d].thread_elements()[1] = float(rrow[d * 8 + 1]);
+    \\        }
+    \\    }
+    \\    const int sg_row0 = row0 + int(sg % RB) * 8;
+    \\    threadgroup float* xs = xsh + sg * 8 * LDX;
+    \\    vec<T, 4> kpre[NV];
+    \\    vec<T, 4> vpre[NV];
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint n = 0; n < NV; ++n) {
+    \\        const uint i = tid + n * NT;
+    \\        const int j = jbeg + int(i / (HD / 4));
+    \\        const bool ok = i < BK * HD / 4 && j < S;
+    \\        const uint col = i % (HD / 4);
+    \\        kpre[n] = ok ? ((const device vec<T, 4>*)(j < SP ? (pkbase + (size_t)j * HD) : (tkbase + (size_t)(j - SP) * HD)))[col] : vec<T, 4>(0);
+    \\        vpre[n] = ok ? ((const device vec<T, 4>*)(j < SP ? (pvbase + (size_t)j * HD) : (tvbase + (size_t)(j - SP) * HD)))[col] : vec<T, 4>(0);
+    \\    }
+    \\    const int far_last = qstart + row0 - kstart - int(BK) + 1 - R;
+    \\    const int jmid = far_last < jbeg ? jbeg : min(jend, jbeg + ((far_last - jbeg) / int(BK) + 1) * int(BK));
+    \\    #define LOADP(JN) { const int cb = qstart + row0 - (kstart + (JN)) - int(BK) + 1; for (uint n = 0; n < NP; ++n) { const uint i = tid + n * NT; const int dd = cb + int(i % PWC); ppre[n] = i < DREL * PWC && dd >= 0 && dd < R ? RJ[(size_t)(i / PWC) * R + dd] : 0.0f; } }
+    \\    LOADP(jmid);
+    \\    for (int j0 = jbeg; j0 < jmid; j0 += int(BK)) {
+    \\        constexpr bool near_tile = false;
+;
+const block_attention_2seg_body =
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint n = 0; n < NV; ++n) {
+    \\            const uint i = tid + n * NT;
+    \\            if (i < BK * HD / 4) {
+    \\                const uint r = i / (HD / 4);
+    \\                const uint c = (i % (HD / 4)) * 4;
+    \\                *((threadgroup vec<T, 4>*)(ks + r * LDK + c)) = kpre[n];
+    \\                *((threadgroup vec<T, 4>*)(vs + r * LDK + c)) = vpre[n];
+    \\            }
+    \\        }
+    \\        if (near_tile) {
+    \\            #pragma clang loop unroll(full)
+    \\            for (uint n = 0; n < NP; ++n) {
+    \\                const uint i = tid + n * NT;
+    \\                if (i < DREL * PWC) pws[(i / PWC) * LDP + i % PWC] = ppre[n];
+    \\            }
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint n = 0; n < NV; ++n) {
+    \\            const uint i = tid + n * NT;
+    \\            const int j = j0 + int(BK) + int(i / (HD / 4));
+    \\            const bool ok = i < BK * HD / 4 && j < jend;
+    \\            const uint col = i % (HD / 4);
+    \\            kpre[n] = ok ? ((const device vec<T, 4>*)(j < SP ? (pkbase + (size_t)j * HD) : (tkbase + (size_t)(j - SP) * HD)))[col] : vec<T, 4>(0);
+    \\            vpre[n] = ok ? ((const device vec<T, 4>*)(j < SP ? (pvbase + (size_t)j * HD) : (tvbase + (size_t)(j - SP) * HD)))[col] : vec<T, 4>(0);
+    \\        }
+    \\        if (near_tile) LOADP(j0 + int(BK));
+    \\        simdgroup_matrix<float, 8, 8> sf[KT];
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint t = 0; t < KT; ++t) sf[t] = simdgroup_matrix<float, 8, 8>(0.0f);
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint d = 0; d < DF; ++d) {
+    \\            #pragma clang loop unroll(full)
+    \\            for (uint t = 0; t < KT; ++t) {
+    \\                simdgroup_matrix<float, 8, 8> kf;
+    \\                const threadgroup T* kp = ks + (t * 8 + fn) * LDK + d * 8 + fm;
+    \\                kf.thread_elements()[0] = float(kp[0]);
+    \\                kf.thread_elements()[1] = float(kp[LDK]);
+    \\                simdgroup_multiply_accumulate(sf[t], qf[d], kf, sf[t]);
+    \\            }
+    \\        }
+    \\        float tmax = -INFINITY;
+    \\        const int dist0 = qpos - (kstart + j0 + fn);
+    \\        const int dbase = qstart + sg_row0 - (kstart + j0) - int(BK) + 1;
+    \\        const bool near = near_tile && dbase < R;
+    \\        simdgroup_matrix<float, 8, 8> xf[KT + 1];
+    \\        if (near) {
+    \\            #pragma clang loop unroll(full)
+    \\            for (uint ct = 0; ct <= KT; ++ct) {
+    \\                xf[ct] = simdgroup_matrix<float, 8, 8>(0.0f);
+    \\                #pragma clang loop unroll(full)
+    \\                for (uint d = 0; d < RF; ++d) {
+    \\                    simdgroup_matrix<float, 8, 8> pw;
+    \\                    simdgroup_load(pw, pws + d * 8 * LDP + (sg % RB) * 8 + ct * 8, LDP);
+    \\                    simdgroup_multiply_accumulate(xf[ct], rf[d], pw, xf[ct]);
+    \\                }
+    \\                xf[ct].thread_elements()[0] = float(TB(xf[ct].thread_elements()[0]));
+    \\                xf[ct].thread_elements()[1] = float(TB(xf[ct].thread_elements()[1]));
+    \\                simdgroup_store(xf[ct], xs + ct * 8, LDX);
+    \\            }
+    \\            simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\        }
+    \\        const bool full = row0 + qstart - (kstart + j0 + int(BK) - 1) >= 0 && (window <= 0 || last_row + qstart - (kstart + j0) < window) && j0 + int(BK) <= S;
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint t = 0; t < KT; ++t) {
+    \\            #pragma clang loop unroll(full)
+    \\            for (uint e = 0; e < 2; ++e) {
+    \\                const int dist = dist0 - int(t * 8 + e);
+    \\                const bool vis = full || (row_ok && dist >= 0 && (window <= 0 || dist < window) && j0 + int(t * 8) + fn + int(e) < S);
+    \\                const float bias = near ? xs[uint(fm) * LDX + uint(fm) + BK - 1 - (t * 8 + uint(fn) + e)] : 0.0f;
+    \\                const float v = vis ? sf[t].thread_elements()[e] * scale + M_LOG2E_F * bias : -INFINITY;
+    \\                sf[t].thread_elements()[e] = v;
+    \\                tmax = max(tmax, v);
+    \\            }
+    \\        }
+    \\        tmax = max(tmax, simd_shuffle_xor(tmax, 1));
+    \\        tmax = max(tmax, simd_shuffle_xor(tmax, 8));
+    \\        const float nm = max(m, tmax);
+    \\        const float f = fast::exp2(m - nm);
+    \\        float psum = 0.0f;
+    \\        simdgroup_matrix<float, 8, 8> pf[KT];
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint t = 0; t < KT; ++t) {
+    \\            #pragma clang loop unroll(full)
+    \\            for (uint e = 0; e < 2; ++e) {
+    \\                const float p = fast::exp2(sf[t].thread_elements()[e] - nm);
+    \\                pf[t].thread_elements()[e] = p;
+    \\                psum += p;
+    \\            }
+    \\        }
+    \\        psum += simd_shuffle_xor(psum, 1);
+    \\        psum += simd_shuffle_xor(psum, 8);
+    \\        m = nm;
+    \\        l = l * f + psum;
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint d = 0; d < DF; ++d) {
+    \\            of[d].thread_elements()[0] *= f;
+    \\            of[d].thread_elements()[1] *= f;
+    \\        }
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint t = 0; t < KT; ++t) {
+    \\            #pragma clang loop unroll(full)
+    \\            for (uint d = 0; d < DF; ++d) {
+    \\                simdgroup_matrix<float, 8, 8> vf;
+    \\                const vec<T, 2> vv = *((const threadgroup vec<T, 2>*)(vs + (t * 8 + fm) * LDK + d * 8 + fn));
+    \\                vf.thread_elements()[0] = float(vv[0]);
+    \\                vf.thread_elements()[1] = float(vv[1]);
+    \\                simdgroup_multiply_accumulate(of[d], pf[t], vf, of[d]);
+    \\            }
+    \\        }
+    \\    }
+;
+const block_attention_2seg_source = block_attention_2seg_head ++ block_attention_2seg_body ++
+    \\    for (int j0 = jmid; j0 < jend; j0 += int(BK)) {
+    \\        constexpr bool near_tile = true;
+    \\
+++ block_attention_2seg_body ++
+    \\    if (row_ok) {
+    \\        const float inv = 1.0f / l;
+    \\        device TO* orow = O + ((size_t)row * NH + h) * HD + fn;
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint d = 0; d < DF; ++d) {
+    \\            orow[d * 8] = TO(of[d].thread_elements()[0] * inv);
+    \\            orow[d * 8 + 1] = TO(of[d].thread_elements()[1] * inv);
+    \\        }
+    \\    }
+    \\
+;
+var block_attention_2seg_kernel: ?c.c.mlx_fast_metal_kernel = null;
+
+/// Two-segment variant of `relativeBlockAttention` reading directly from
+/// read-only shared `prefix_k/v` [1,kv_heads,SP,D] and mutable `tail_k/v`
+/// [1,kv_heads,ST,D] without concatenating them into a temporary KV buffer.
+pub fn relativeBlockAttentionTwoSeg(
+    ctx: EagerContext,
+    q: Array,
+    prefix_k: Array,
+    prefix_v: Array,
+    tail_k: Array,
+    tail_v: Array,
+    rel: Array,
+    rel_proj: Array,
+    sinks: Array,
+    scale: f32,
+    window: usize,
+    query_start: i32,
+    key_start: i32,
+) !Array {
+    const qs = q.shape();
+    const pks = prefix_k.shape();
+    const tks = tail_k.shape();
+    const heads = qs[1];
+    const L = qs[2];
+    const D = qs[3];
+    const drel = rel.shape()[3];
+    if (qs[0] != 1 or pks[0] != 1 or tks[0] != 1 or D != pks[3] or D != tks[3] or
+        pks[1] != tks[1] or @mod(D, 8) != 0 or D > 256 or @mod(heads, pks[1]) != 0 or
+        @divExact(heads, pks[1]) * block_attention_row_groups > 32 or
+        prefix_v.dtype() != prefix_k.dtype() or tail_k.dtype() != prefix_k.dtype() or
+        tail_v.dtype() != prefix_k.dtype() or key_start < 0 or @mod(drel, 8) != 0 or
+        drel > 32 or rel_proj.shape()[0] != drel)
+    {
+        return error.UnsupportedAttentionShape;
+    }
+    if (block_attention_2seg_kernel == null) {
+        block_attention_2seg_kernel = try newKernel(
+            ctx.allocator,
+            "dmlx_inkling_rel_block_attention_2seg",
+            &.{ "Q", "PK", "PV", "TK", "TV", "REL", "RJ", "SINK", "PRM" },
+            &.{"O"},
+            block_attention_2seg_source,
+            "",
+        );
+    }
+    const rj = try ops.astype(ctx, rel_proj, .float32);
+    defer rj.deinit();
+    const prm_data = [3]i32{ query_start, key_start, @intCast(window) };
+    const prm = try Array.fromData(ctx.allocator, i32, &prm_data, &.{3});
+    defer prm.deinit();
+    const total_s = pks[2] + tks[2];
+    const rb: i32 = if (L <= 16 and total_s <= 4096) 1 else block_attention_row_groups;
+    const rows = rb * 8;
+    const threads = @divExact(heads, pks[1]) * rb * 32;
+    const blocks = @divFloor(L + rows - 1, rows);
+    var out: [1]Array = undefined;
+    try apply(ctx, block_attention_2seg_kernel.?, &.{ q, prefix_k, prefix_v, tail_k, tail_v, rel, rj, sinks, prm }, .{ blocks * threads, pks[1], 1 }, .{ threads, 1, 1 }, &.{
+        .{ .int = .{ "NH", heads } },
+        .{ .int = .{ "NKV", pks[1] } },
+        .{ .int = .{ "HD", D } },
+        .{ .int = .{ "DREL", drel } },
+        .{ .int = .{ "RB", rb } },
+        .{ .int = .{ "SCB", @bitCast(scale) } },
+        .{ .dtype = .{ "T", prefix_k.dtype() } },
+        .{ .dtype = .{ "TQ", q.dtype() } },
+        .{ .dtype = .{ "TR", rel.dtype() } },
+        .{ .dtype = .{ "TB", if (rel.dtype() == rel_proj.dtype()) rel.dtype() else .float32 } },
+        .{ .dtype = .{ "TO", q.dtype() } },
+    }, &.{
+        .{ .shape = &shape(.{ 1, L, heads, D }), .dtype = q.dtype() },
+    }, &out);
+    return out[0];
+}
+
+/// Pre-compile the two-segment block attention Metal pipelines at model init
+/// so the first warm-suffix prefill never pays a JIT compilation stall.
+pub fn warmRelativeBlockAttentionTwoSeg(
+    ctx: EagerContext,
+    heads: i32,
+    kv_heads: i32,
+    head_dim: i32,
+    d_rel: i32,
+    rel_extent: i32,
+    scale: f32,
+) !void {
+    const pk = try creation.zeros(ctx, &.{ 1, kv_heads, 16, head_dim }, .bfloat16);
+    defer pk.deinit();
+    const tk = try creation.zeros(ctx, &.{ 1, kv_heads, 16, head_dim }, .bfloat16);
+    defer tk.deinit();
+    const rj_bf = try creation.zeros(ctx, &.{ d_rel, rel_extent }, .bfloat16);
+    defer rj_bf.deinit();
+    const sinks = try creation.zeros(ctx, &.{ 1, 32, heads }, .bfloat16);
+    defer sinks.deinit();
+    const q_f32 = try creation.zeros(ctx, &.{ 1, heads, 32, head_dim }, .float32);
+    defer q_f32.deinit();
+    const rel_f32 = try creation.zeros(ctx, &.{ 1, 32, heads, d_rel }, .float32);
+    defer rel_f32.deinit();
+    const o1 = try relativeBlockAttentionTwoSeg(ctx, q_f32, pk, pk, tk, tk, rel_f32, rj_bf, sinks, scale, 0, 16, 0);
+    defer o1.deinit();
+    try o1.eval();
+
+    const q_bf = try creation.zeros(ctx, &.{ 1, heads, 32, head_dim }, .bfloat16);
+    defer q_bf.deinit();
+    const rel_bf = try creation.zeros(ctx, &.{ 1, 32, heads, d_rel }, .bfloat16);
+    defer rel_bf.deinit();
+    const o2 = try relativeBlockAttentionTwoSeg(ctx, q_bf, pk, pk, tk, tk, rel_bf, rj_bf, sinks, scale, 1024, 16, 0);
+    defer o2.deinit();
+    try o2.eval();
 }
 // ---------------------------------------------------------------------------
 // LM-head epilogue for one row per sequence: f32 cast, tanh softcap and

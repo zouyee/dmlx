@@ -103,6 +103,13 @@ typedef struct {
     int32_t paged_tail_len;        // committed tail tokens (0..7)
     int32_t paged_has_cold;        // 1 if cold SSD blocks exist -> invoke quest_resolve_cb
     int32_t paged_layer_idx;
+    // Optional read-only shared prefix KV segment [0, prefix_len); tail writes go to k_slab/v_slab at [0, kv_cap).
+    // prefix_len is always a multiple of 32 (BK) when > 0.
+    const void *prefix_k_ptr;      // [1, 4, prefix_cap, 256] bf16 (read-only, NULL when prefix_len == 0)
+    const void *prefix_v_ptr;      // [1, 4, prefix_cap, 256] bf16 (read-only, NULL when prefix_len == 0)
+    size_t prefix_nbytes;
+    int32_t prefix_len;
+    int32_t prefix_cap;
 } Qwen38AttnStateView;
 
 // Callback invoked ONLY when `paged_has_cold != 0` at a FullAttn layer:

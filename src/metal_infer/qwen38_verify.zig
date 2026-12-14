@@ -105,6 +105,11 @@ pub const Qwen38AttnStateView = extern struct {
     paged_tail_len: i32 = 0,
     paged_has_cold: i32 = 0,
     paged_layer_idx: i32 = 0,
+    prefix_k_ptr: ?*const anyopaque = null,
+    prefix_v_ptr: ?*const anyopaque = null,
+    prefix_nbytes: usize = 0,
+    prefix_len: i32 = 0,
+    prefix_cap: i32 = 0,
 };
 
 pub const Qwen38QuestResolveFn = *const fn (

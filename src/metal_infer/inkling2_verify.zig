@@ -134,6 +134,11 @@ pub const Ink2VisitStateView = extern struct {
     cache_cap: i32,
     conv_ptr: [4]?*anyopaque,
     conv_nbytes: [4]usize,
+    prefix_k_ptr: ?*const anyopaque = null,
+    prefix_v_ptr: ?*const anyopaque = null,
+    prefix_nbytes: usize = 0,
+    prefix_len: i32 = 0,
+    prefix_cap: i32 = 0,
 };
 
 pub const Ink2VerifyInputs = extern struct {
@@ -193,4 +198,25 @@ pub extern "c" fn inkling2_native_commit_tree(
     path: [*]const i32,
     path_len: i32,
     visits: [*]const Ink2VisitStateView,
+) c_int;
+
+pub const Ink2PrefillInputs = extern struct {
+    token_ids: [*]const u32,
+    S: i32,
+    compute_logits: i32,
+    capture_taps: i32,
+    visits: [*]const Ink2VisitStateView,
+};
+
+pub const Ink2PrefillOutputs = extern struct {
+    logits_f32: ?*anyopaque,
+    hidden_bf16: ?*anyopaque,
+    tap_bf16: ?*anyopaque,
+    gpu_ms: f64,
+};
+
+pub extern "c" fn inkling2_native_prefill_chunk(
+    eng: *Ink2NativeEngine,
+    in: *const Ink2PrefillInputs,
+    out: *Ink2PrefillOutputs,
 ) c_int;

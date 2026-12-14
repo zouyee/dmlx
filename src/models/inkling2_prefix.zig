@@ -143,9 +143,26 @@ pub const PrefixStore = struct {
         std.debug.assert(state.position() == 0);
         errdefer state.reset();
         for (state.caches, entry.caches) |*dst, src| {
-            dst.* = .{ .len = src.len, .start = src.start, .offset = src.offset };
-            dst.keys = try retainOptional(src.keys);
-            dst.values = try retainOptional(src.values);
+            dst.* = .{ .len = src.len, .start = src.start, .offset = src.offset, .is_global = src.is_global };
+            if (src.hasSharedPrefix()) {
+                dst.prefix_keys = try retainOptional(src.prefix_keys);
+                dst.prefix_values = try retainOptional(src.prefix_values);
+                dst.prefix_len = src.prefix_len;
+                dst.keys = try retainOptional(src.keys);
+                dst.values = try retainOptional(src.values);
+            } else if (src.kv_quant[0] == null and src.paged == null and
+                src.len >= inkling2.kv_slab_rows and src.keys != null and src.values != null and
+                src.keys.?.dtype() == .bfloat16 and src.values.?.dtype() == .bfloat16)
+            {
+                // Promote both global and local BF16 visit snapshots to read-only shared
+                // prefix so warm-suffix prefill and verify only allocate a small private tail.
+                dst.prefix_keys = try retainOptional(src.keys);
+                dst.prefix_values = try retainOptional(src.values);
+                dst.prefix_len = src.len;
+            } else {
+                dst.keys = try retainOptional(src.keys);
+                dst.values = try retainOptional(src.values);
+            }
             for (0..4) |i| dst.kv_quant[i] = try retainOptional(src.kv_quant[i]);
             for (0..4) |i| dst.conv[i] = try retainOptional(src.conv[i]);
         }
@@ -202,6 +219,7 @@ pub const PrefixStore = struct {
             dst.len = src.len;
             dst.start = src.start;
             dst.offset = src.offset;
+            dst.is_global = src.is_global;
             if (src.paged) |p| {
                 if (p.total_len > 0) {
                     const mat = try p.materializeRange(0, p.total_len);
@@ -213,6 +231,9 @@ pub const PrefixStore = struct {
             } else {
                 dst.keys = try retainOptional(src.keys);
                 dst.values = try retainOptional(src.values);
+                dst.prefix_keys = try retainOptional(src.prefix_keys);
+                dst.prefix_values = try retainOptional(src.prefix_values);
+                dst.prefix_len = src.prefix_len;
                 for (0..4) |i| dst.kv_quant[i] = try retainOptional(src.kv_quant[i]);
             }
             // A convolution state is a view of the whole convolution window;
@@ -222,6 +243,8 @@ pub const PrefixStore = struct {
             };
             if (dst.keys) |a| try arrays.append(self.allocator, a);
             if (dst.values) |a| try arrays.append(self.allocator, a);
+            if (dst.prefix_keys) |a| try arrays.append(self.allocator, a);
+            if (dst.prefix_values) |a| try arrays.append(self.allocator, a);
             for (dst.kv_quant) |q| if (q) |a| try arrays.append(self.allocator, a);
             for (dst.conv) |s| if (s) |a| try arrays.append(self.allocator, a);
         }
@@ -477,4 +500,32 @@ test "prefix store matches image entries only by their image key" {
     try store.insert(tokens[0..4], 0xb1, &state);
     try std.testing.expectEqual(@as(usize, 2), store.stats().entries);
     try std.testing.expectEqual(@as(?usize, 1), store.find(&tokens, 0xb1));
+}
+
+test "prefix store promotes global bf16 visit to read-only shared prefix on restore" {
+    const ctx = testContext();
+    var store = PrefixStore.init(std.testing.allocator, ctx, .{ .min_tokens = 1 });
+    defer store.deinit();
+    const tokens = seq(260, 1);
+    var source = try state_mod.InklingSequenceState.init(std.testing.allocator, 1);
+    defer source.deinit();
+    source.caches[0].keys = try Array.zeros(ctx.allocator, &.{ 1, 1, 256, 8 }, .bfloat16);
+    source.caches[0].values = try Array.zeros(ctx.allocator, &.{ 1, 1, 256, 8 }, .bfloat16);
+    source.caches[0].len = 256;
+    source.caches[0].offset = 256;
+    source.caches[0].is_global = true;
+    try store.insert(tokens[0..256], 0, &source);
+
+    var target = try state_mod.InklingSequenceState.init(std.testing.allocator, 1);
+    defer target.deinit();
+    const idx = store.find(&tokens, 0).?;
+    try std.testing.expectEqual(@as(usize, 256), try store.restore(idx, &target));
+    try std.testing.expect(target.caches[0].hasSharedPrefix());
+    try std.testing.expectEqual(@as(usize, 256), target.caches[0].prefix_len);
+    try std.testing.expectEqual(@as(usize, 0), target.caches[0].tailLen());
+    try std.testing.expect(target.caches[0].keys == null);
+    try std.testing.expectEqual(
+        try dataAddress(source.caches[0].keys.?),
+        try dataAddress(target.caches[0].prefix_keys.?),
+    );
 }

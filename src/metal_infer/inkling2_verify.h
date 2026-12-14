@@ -142,6 +142,13 @@ typedef struct {
     int32_t cache_cap;
     void *conv_ptr[4];  // [1, 3, C] bf16 (C=1024 for 0,1; C=2304 for 2,3)
     size_t conv_nbytes[4];
+    // Optional read-only shared prefix KV segment [0, prefix_len) for global visits (window == 0).
+    // Private tail writes land in k_slab/v_slab at [0, cache_cap).
+    const void *prefix_k_ptr; // [1, 8, prefix_cap, 128] bf16 (NULL when prefix_len == 0)
+    const void *prefix_v_ptr; // [1, 8, prefix_cap, 128] bf16
+    size_t prefix_nbytes;
+    int32_t prefix_len;
+    int32_t prefix_cap;
 } Ink2VisitStateView;
 
 typedef struct {
@@ -198,6 +205,27 @@ int inkling2_native_commit_tree(
     const int32_t *path,
     int32_t path_len,
     const Ink2VisitStateView *visits
+);
+
+typedef struct {
+    const uint32_t *token_ids;        // [S]
+    int32_t S;                        // 1..64
+    int32_t compute_logits;           // 1 = compute last-token f32 logits + hidden
+    int32_t capture_taps;             // 1 = capture [S, num_taps * H] bf16 taps
+    const Ink2VisitStateView *visits; // [48] in logical visit order (updated in-place!)
+} Ink2PrefillInputs;
+
+typedef struct {
+    void *logits_f32;  // [unpadded_vocab_size] f32 for last token (when compute_logits == 1)
+    void *hidden_bf16; // [H] bf16 for last token (when compute_logits == 1)
+    void *tap_bf16;    // [S, num_taps * H] bf16 (when capture_taps == 1)
+    double gpu_ms;
+} Ink2PrefillOutputs;
+
+int inkling2_native_prefill_chunk(
+    Ink2NativeEngine *eng,
+    const Ink2PrefillInputs *in,
+    Ink2PrefillOutputs *out
 );
 
 #ifdef __cplusplus

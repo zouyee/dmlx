@@ -131,6 +131,7 @@ typedef struct {
     id<MTLComputePipelineState> p_attn_pf_q_rope;
     id<MTLComputePipelineState> p_attn_pf_sdpa_gate;
     id<MTLComputePipelineState> p_attn_pf_sdpa_gate_bm2;
+    id<MTLComputePipelineState> p_attn_pf_sdpa_gate_mma;
     id<MTLComputePipelineState> p_add_rmsnorm_bf16;
     id<MTLComputePipelineState> p_ane_join_add_rmsnorm;
     id<MTLComputePipelineState> p_ane_tap_copy;
@@ -261,10 +262,14 @@ typedef struct {
     CachedBufSlice gdn_ssm_wrap[MAX_GDN];
     CachedBufSlice attn_k_wrap[MAX_ATTN];
     CachedBufSlice attn_v_wrap[MAX_ATTN];
+    CachedBufSlice attn_pk_wrap[MAX_ATTN];
+    CachedBufSlice attn_pv_wrap[MAX_ATTN];
     CachedBufSlice gdn_conv_wrap_b[MAX_GDN];
     CachedBufSlice gdn_ssm_wrap_b[MAX_GDN];
     CachedBufSlice attn_k_wrap_b[MAX_ATTN];
     CachedBufSlice attn_v_wrap_b[MAX_ATTN];
+    CachedBufSlice attn_pk_wrap_b[MAX_ATTN];
+    CachedBufSlice attn_pv_wrap_b[MAX_ATTN];
     CachedBufSlice paged_arena_wrap[MAX_ATTN];
     CachedBufSlice paged_tail_k_wrap[MAX_ATTN];
     CachedBufSlice paged_tail_v_wrap[MAX_ATTN];
@@ -541,6 +546,7 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     eng->p_attn_pf_q_rope   = make_pso(dev, lib, "q38_prefill_q_norm_rope");
     eng->p_attn_pf_sdpa_gate = make_pso(dev, lib, "q38_prefill_sdpa_gate");
     eng->p_attn_pf_sdpa_gate_bm2 = make_pso(dev, lib, "q38_prefill_sdpa_gate_bm2");
+    eng->p_attn_pf_sdpa_gate_mma = make_pso(dev, lib, "q38_prefill_sdpa_gate_mma");
     eng->p_add_rmsnorm_bf16 = make_pso(dev, lib, "q38_add_rmsnorm_bf16");
     eng->p_ane_join_add_rmsnorm = make_pso(dev, lib, "q38_ane_join_add_rmsnorm");
     eng->p_ane_tap_copy     = make_pso(dev, lib, "q38_ane_tap_copy");
@@ -684,6 +690,61 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
         eng->buf_paged_slots[a] = [dev newBufferWithLength:(size_t)eng->paged_slots_cap[a] * sizeof(int32_t) options:sh];
     }
 
+    if (@available(macOS 15.0, *)) {
+        MTLResidencySetDescriptor *rdesc = [[MTLResidencySetDescriptor alloc] init];
+        rdesc.initialCapacity = (NSUInteger)(eng->num_layers * 28 + 32);
+        NSError *rerr = nil;
+        id<MTLResidencySet> rset = [dev newResidencySetWithDescriptor:rdesc error:&rerr];
+        if (rset) {
+            NSMutableSet<id<MTLAllocation>> *seen = [NSMutableSet setWithCapacity:(NSUInteger)(eng->num_layers * 28 + 32)];
+            void (^addBuf)(id<MTLBuffer>) = ^(id<MTLBuffer> b) {
+                if (b && ![seen containsObject:b]) {
+                    [seen addObject:b];
+                    [rset addAllocation:b];
+                }
+            };
+            void (^addQ4)(const Q4Buf *) = ^(const Q4Buf *q) {
+                addBuf(q->w.buf);
+                addBuf(q->scales.buf);
+                addBuf(q->biases.buf);
+            };
+            addBuf(eng->final_norm_f32.buf);
+            addQ4(&eng->lm_head);
+            for (int l = 0; l < eng->num_layers; ++l) {
+                const LayerBufs *lb = &eng->layers[l];
+                addBuf(lb->ln1_f32.buf);
+                addBuf(lb->ln2_f32.buf);
+                addQ4(&lb->mlp_gate);
+                addQ4(&lb->mlp_up);
+                addQ4(&lb->mlp_down);
+                if (!lb->is_attn) {
+                    addQ4(&lb->gdn_qkv);
+                    addQ4(&lb->gdn_z);
+                    addQ4(&lb->gdn_a);
+                    addQ4(&lb->gdn_b);
+                    addQ4(&lb->gdn_out);
+                    addBuf(lb->gdn_conv_w_f32.buf);
+                    addBuf(lb->gdn_dt_bias.buf);
+                    addBuf(lb->gdn_e_a_log.buf);
+                    addBuf(lb->gdn_norm_w.buf);
+                    addBuf(lb->gdn_q_norm_w.buf);
+                    addBuf(lb->gdn_k_norm_w.buf);
+                } else {
+                    addQ4(&lb->attn_q);
+                    addQ4(&lb->attn_k);
+                    addQ4(&lb->attn_v);
+                    addQ4(&lb->attn_o);
+                    addBuf(lb->attn_q_norm.buf);
+                    addBuf(lb->attn_k_norm.buf);
+                }
+            }
+            [rset commit];
+            [rset requestResidency];
+            [eng->queue addResidencySet:rset];
+            eng->residency_set = rset;
+        }
+    }
+
     return (Qwen38NativeEngine *)CFBridgingRetain(eng);
 }
 
@@ -707,6 +768,14 @@ void qwen38_native_set_tap_layers(Qwen38NativeEngine *eng_ptr, const int32_t tap
 void qwen38_native_destroy(Qwen38NativeEngine *eng_ptr) {
     if (!eng_ptr) return;
     qwen38_native_sync(eng_ptr);
+    Qwen38NativeEngineImpl *eng = (__bridge Qwen38NativeEngineImpl *)eng_ptr;
+    if (@available(macOS 15.0, *)) {
+        if (eng->residency_set) {
+            [eng->queue removeResidencySet:eng->residency_set];
+            [eng->residency_set endResidency];
+            eng->residency_set = nil;
+        }
+    }
     CFBridgingRelease(eng_ptr);
 }
 
@@ -1111,7 +1180,7 @@ static int qwen38_verify_tree_impl(
 
                 const int n_slots = in_b ? 2 : 1;
                 const NSUInteger q8_stride = 24 * 8 * 256 * 2;
-                BufSlice ks_arr[2], vs_arr[2];
+                BufSlice ks_arr[2], vs_arr[2], pks_arr[2], pvs_arr[2];
                 int32_t Ls_arr[2], kv_len_arr[2], n_splits_arr[2], chunk_arr[2];
                 NSUInteger row_off_arr[2];
                 id<MTLBuffer> mask_arr[2];
@@ -1124,8 +1193,14 @@ static int qwen38_verify_tree_impl(
                     const Qwen38AttnStateView *as_s = (slot == 0) ? as : &in_b->attn_states[attn_idx];
                     BufSlice ks = (slot == 0) ? k_slab : wrap_cached(eng->dev, &eng->attn_k_wrap_b[attn_idx], as_s->k_slab_ptr, as_s->slab_nbytes);
                     BufSlice vs = (slot == 0) ? v_slab : wrap_cached(eng->dev, &eng->attn_v_wrap_b[attn_idx], as_s->v_slab_ptr, as_s->slab_nbytes);
+                    BufSlice pks = ks;
+                    BufSlice pvs = vs;
+                    if (as_s->prefix_len > 0 && as_s->prefix_k_ptr && as_s->prefix_v_ptr) {
+                        pks = wrap_cached(eng->dev, (slot == 0) ? &eng->attn_pk_wrap[attn_idx] : &eng->attn_pk_wrap_b[attn_idx], as_s->prefix_k_ptr, as_s->prefix_nbytes);
+                        pvs = wrap_cached(eng->dev, (slot == 0) ? &eng->attn_pv_wrap[attn_idx] : &eng->attn_pv_wrap_b[attn_idx], as_s->prefix_v_ptr, as_s->prefix_nbytes);
+                    }
                     id<MTLBuffer> mask_s = (slot == 0) ? eng->buf_attn_mask : eng->buf_attn_mask_b;
-                    ks_arr[slot] = ks; vs_arr[slot] = vs; Ls_arr[slot] = L_s;
+                    ks_arr[slot] = ks; vs_arr[slot] = vs; pks_arr[slot] = pks; pvs_arr[slot] = pvs; Ls_arr[slot] = L_s;
                     row_off_arr[slot] = row_off; mask_arr[slot] = mask_s; as_arr[slot] = as_s;
 
                     int32_t kv_len = as_s->old_kv_len + L_s;
@@ -1151,7 +1226,7 @@ static int qwen38_verify_tree_impl(
                     [enc dispatchThreadgroups:MTLSizeMake(24, 8, 1)
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                    uint32_t kv_params[3] = { (uint32_t)as_s->old_kv_len, (uint32_t)as_s->kv_cap, eps_bits };
+                    uint32_t kv_params[3] = { (uint32_t)(as_s->old_kv_len - as_s->prefix_len), (uint32_t)as_s->kv_cap, eps_bits };
                     [enc setComputePipelineState:eng->p_attn_kv_rope_write];
                     [enc setBuffer:eng->buf_attn_k_lin offset:row_off * 1024 * 2 atIndex:0];
                     [enc setBuffer:eng->buf_attn_v_lin offset:row_off * 1024 * 2 atIndex:1];
@@ -1173,9 +1248,11 @@ static int qwen38_verify_tree_impl(
                     const int32_t L_s = Ls_arr[slot];
                     const NSUInteger row_off = row_off_arr[slot];
                     const Qwen38AttnStateView *as_s = as_arr[slot];
-                    uint32_t sdpa_params[8] = {
+                    const uint32_t p_len_s = (uint32_t)(as_s->prefix_len > 0 ? as_s->prefix_len : 0);
+                    const uint32_t p_cap_s = (uint32_t)(as_s->prefix_len > 0 ? as_s->prefix_cap : as_s->kv_cap);
+                    uint32_t sdpa_params[10] = {
                         (uint32_t)kv_len_arr[slot], (uint32_t)L_s, (uint32_t)chunk_arr[slot], (uint32_t)n_splits_arr[slot],
-                        scale_bits, 1u, (uint32_t)as_s->old_kv_len, (uint32_t)as_s->kv_cap
+                        scale_bits, 1u, (uint32_t)as_s->old_kv_len, (uint32_t)as_s->kv_cap, p_len_s, p_cap_s
                     };
                     if (n_splits_arr[slot] == 1) {
                         [enc setComputePipelineState:eng->p_sdpa_single];
@@ -1186,6 +1263,8 @@ static int qwen38_verify_tree_impl(
                         [enc setBuffer:mask_arr[slot] offset:0 atIndex:4];
                         [enc setBuffer:eng->buf_attn_gated offset:row_off * 6144 * 2 atIndex:5];
                         [enc setBuffer:eng->buf_attn_q_lin offset:row_off * 12288 * 2 atIndex:6];
+                        [enc setBuffer:pks_arr[slot].buf offset:pks_arr[slot].offset atIndex:7];
+                        [enc setBuffer:pvs_arr[slot].buf offset:pvs_arr[slot].offset atIndex:8];
                         [enc dispatchThreadgroups:MTLSizeMake(24, 1, 1)
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     } else {
@@ -1197,6 +1276,8 @@ static int qwen38_verify_tree_impl(
                         [enc setBuffer:mask_arr[slot] offset:0 atIndex:4];
                         [enc setBuffer:eng->buf_sdpa_opart offset:0 atIndex:5];
                         [enc setBuffer:eng->buf_sdpa_mlpart offset:0 atIndex:6];
+                        [enc setBuffer:pks_arr[slot].buf offset:pks_arr[slot].offset atIndex:7];
+                        [enc setBuffer:pvs_arr[slot].buf offset:pvs_arr[slot].offset atIndex:8];
                         [enc dispatchThreadgroups:MTLSizeMake(4, (NSUInteger)n_splits_arr[slot], 1)
                             threadsPerThreadgroup:MTLSizeMake(768, 1, 1)];
                         BARRIER();
@@ -1418,7 +1499,7 @@ int qwen38_native_commit_tree(
                 if (as->paged_arena_ptr != NULL) continue;
                 BufSlice k_slab = wrap_cached(eng->dev, &eng->attn_k_wrap[a], as->k_slab_ptr, as->slab_nbytes);
                 BufSlice v_slab = wrap_cached(eng->dev, &eng->attn_v_wrap[a], as->v_slab_ptr, as->slab_nbytes);
-                uint32_t cp[3] = { (uint32_t)as->old_kv_len, (uint32_t)as->kv_cap, (uint32_t)path_len };
+                uint32_t cp[3] = { (uint32_t)(as->old_kv_len - as->prefix_len), (uint32_t)as->kv_cap, (uint32_t)path_len };
                 [enc setComputePipelineState:eng->p_attn_kv_compact];
                 [enc setBuffer:k_slab.buf offset:k_slab.offset atIndex:0];
                 [enc setBuffer:v_slab.buf offset:v_slab.offset atIndex:1];
@@ -1530,7 +1611,7 @@ int qwen38_native_commit_tree_pair(
                 const Qwen38AttnStateView *as = &attn_states_a[a];
                 BufSlice k_slab = wrap_cached(eng->dev, &eng->attn_k_wrap[a], as->k_slab_ptr, as->slab_nbytes);
                 BufSlice v_slab = wrap_cached(eng->dev, &eng->attn_v_wrap[a], as->v_slab_ptr, as->slab_nbytes);
-                uint32_t cp[3] = { (uint32_t)as->old_kv_len, (uint32_t)as->kv_cap, (uint32_t)path_len_a };
+                uint32_t cp[3] = { (uint32_t)(as->old_kv_len - as->prefix_len), (uint32_t)as->kv_cap, (uint32_t)path_len_a };
                 [enc setComputePipelineState:eng->p_attn_kv_compact];
                 [enc setBuffer:k_slab.buf offset:k_slab.offset atIndex:0];
                 [enc setBuffer:v_slab.buf offset:v_slab.offset atIndex:1];
@@ -1544,7 +1625,7 @@ int qwen38_native_commit_tree_pair(
                 const Qwen38AttnStateView *as = &attn_states_b[a];
                 BufSlice k_slab = wrap_cached(eng->dev, &eng->attn_k_wrap_b[a], as->k_slab_ptr, as->slab_nbytes);
                 BufSlice v_slab = wrap_cached(eng->dev, &eng->attn_v_wrap_b[a], as->v_slab_ptr, as->slab_nbytes);
-                uint32_t cp[3] = { (uint32_t)as->old_kv_len, (uint32_t)as->kv_cap, (uint32_t)path_len_b };
+                uint32_t cp[3] = { (uint32_t)(as->old_kv_len - as->prefix_len), (uint32_t)as->kv_cap, (uint32_t)path_len_b };
                 [enc setComputePipelineState:eng->p_attn_kv_compact];
                 [enc setBuffer:k_slab.buf offset:k_slab.offset atIndex:0];
                 [enc setBuffer:v_slab.buf offset:v_slab.offset atIndex:1];
@@ -1804,6 +1885,7 @@ int qwen38_native_prefill_chunk(
         // 2. Wrap all mutable state buffers up front
         BufSlice gdn_conv[MAX_GDN], gdn_ssm[MAX_GDN];
         BufSlice attn_k[MAX_ATTN], attn_v[MAX_ATTN];
+        BufSlice attn_pk[MAX_ATTN], attn_pv[MAX_ATTN];
         int gdn_cnt = 0, attn_cnt = 0;
         for (int layer = 0; layer < eng->num_layers; ++layer) {
             if (!eng->layers[layer].is_attn) {
@@ -1818,6 +1900,14 @@ int qwen38_native_prefill_chunk(
                 attn_k[attn_cnt] = wrap_cached(eng->dev, &eng->attn_k_wrap[attn_cnt], as->k_slab_ptr, as->slab_nbytes);
                 attn_v[attn_cnt] = wrap_cached(eng->dev, &eng->attn_v_wrap[attn_cnt], as->v_slab_ptr, as->slab_nbytes);
                 if (!attn_k[attn_cnt].buf || !attn_v[attn_cnt].buf) return -1;
+                if (as->prefix_len > 0 && as->prefix_k_ptr && as->prefix_v_ptr) {
+                    attn_pk[attn_cnt] = wrap_cached(eng->dev, &eng->attn_pk_wrap[attn_cnt], as->prefix_k_ptr, as->prefix_nbytes);
+                    attn_pv[attn_cnt] = wrap_cached(eng->dev, &eng->attn_pv_wrap[attn_cnt], as->prefix_v_ptr, as->prefix_nbytes);
+                    if (!attn_pk[attn_cnt].buf || !attn_pv[attn_cnt].buf) return -1;
+                } else {
+                    attn_pk[attn_cnt] = attn_k[attn_cnt];
+                    attn_pv[attn_cnt] = attn_v[attn_cnt];
+                }
                 attn_cnt++;
             }
         }
@@ -1941,7 +2031,7 @@ int qwen38_native_prefill_chunk(
                 [enc dispatchThreadgroups:MTLSizeMake(24, (NSUInteger)S, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                uint32_t kv_params[3] = { (uint32_t)as->old_kv_len, (uint32_t)as->kv_cap, eps_bits };
+                uint32_t kv_params[3] = { (uint32_t)(as->old_kv_len - as->prefix_len), (uint32_t)as->kv_cap, eps_bits };
                 [enc setComputePipelineState:eng->p_attn_kv_rope_write];
                 [enc setBuffer:eng->pf_attn_k_lin offset:0 atIndex:0];
                 [enc setBuffer:eng->pf_attn_v_lin offset:0 atIndex:1];
@@ -1955,8 +2045,22 @@ int qwen38_native_prefill_chunk(
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 PF_BARRIER();
 
-                uint32_t sdpa_params[3] = { S_u32, (uint32_t)as->old_kv_len, (uint32_t)as->kv_cap };
-                if (eng->p_attn_pf_sdpa_gate_bm2 && S_u32 >= 8u) {
+                const uint32_t p_len_u = (uint32_t)(as->prefix_len > 0 ? as->prefix_len : 0);
+                const uint32_t p_cap_u = (uint32_t)(as->prefix_len > 0 ? as->prefix_cap : as->kv_cap);
+                uint32_t sdpa_params[5] = { S_u32, (uint32_t)as->old_kv_len, (uint32_t)as->kv_cap, p_len_u, p_cap_u };
+                if (eng->p_attn_pf_sdpa_gate_mma && S_u32 >= 8u && ((uint32_t)as->old_kv_len + S_u32) >= 128u) {
+                    [enc setComputePipelineState:eng->p_attn_pf_sdpa_gate_mma];
+                    [enc setBuffer:eng->pf_attn_q offset:0 atIndex:0];
+                    [enc setBuffer:attn_k[ai].buf offset:attn_k[ai].offset atIndex:1];
+                    [enc setBuffer:attn_v[ai].buf offset:attn_v[ai].offset atIndex:2];
+                    [enc setBuffer:eng->pf_attn_q_lin offset:0 atIndex:3];
+                    [enc setBuffer:eng->pf_attn_gated offset:0 atIndex:4];
+                    [enc setBytes:sdpa_params length:sizeof(sdpa_params) atIndex:5];
+                    [enc setBuffer:attn_pk[ai].buf offset:attn_pk[ai].offset atIndex:6];
+                    [enc setBuffer:attn_pv[ai].buf offset:attn_pv[ai].offset atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(4, (NSUInteger)((S_u32 + 7u) / 8u), 1)
+                        threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
+                } else if (eng->p_attn_pf_sdpa_gate_bm2 && S_u32 >= 8u) {
                     [enc setComputePipelineState:eng->p_attn_pf_sdpa_gate_bm2];
                     [enc setBuffer:eng->pf_attn_q offset:0 atIndex:0];
                     [enc setBuffer:attn_k[ai].buf offset:attn_k[ai].offset atIndex:1];
@@ -1964,6 +2068,8 @@ int qwen38_native_prefill_chunk(
                     [enc setBuffer:eng->pf_attn_q_lin offset:0 atIndex:3];
                     [enc setBuffer:eng->pf_attn_gated offset:0 atIndex:4];
                     [enc setBytes:sdpa_params length:sizeof(sdpa_params) atIndex:5];
+                    [enc setBuffer:attn_pk[ai].buf offset:attn_pk[ai].offset atIndex:6];
+                    [enc setBuffer:attn_pv[ai].buf offset:attn_pv[ai].offset atIndex:7];
                     [enc dispatchThreadgroups:MTLSizeMake(4, (NSUInteger)((S_u32 + 1u) / 2u), 1)
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 } else {
@@ -1974,6 +2080,8 @@ int qwen38_native_prefill_chunk(
                     [enc setBuffer:eng->pf_attn_q_lin offset:0 atIndex:3];
                     [enc setBuffer:eng->pf_attn_gated offset:0 atIndex:4];
                     [enc setBytes:sdpa_params length:sizeof(sdpa_params) atIndex:5];
+                    [enc setBuffer:attn_pk[ai].buf offset:attn_pk[ai].offset atIndex:6];
+                    [enc setBuffer:attn_pv[ai].buf offset:attn_pv[ai].offset atIndex:7];
                     [enc dispatchThreadgroups:MTLSizeMake(4, (NSUInteger)S, 1)
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
@@ -2179,6 +2287,8 @@ static void encode_ane_mixer_half(
     int ai,
     uint32_t kv_len,
     uint32_t kv_cap,
+    uint32_t prefix_len,
+    uint32_t prefix_cap,
     const BufSlice *gdn_conv,
     const BufSlice *gdn_ssm,
     const BufSlice *cp_gdn_conv,
@@ -2186,6 +2296,8 @@ static void encode_ane_mixer_half(
     uint32_t cp_row,
     const BufSlice *attn_k,
     const BufSlice *attn_v,
+    const BufSlice *attn_pk,
+    const BufSlice *attn_pv,
     uint32_t eps_bits
 ) {
     const LayerBufs *lb = &eng->layers[layer];
@@ -2277,7 +2389,7 @@ static void encode_ane_mixer_half(
         [enc setBytes:qr_params length:sizeof(qr_params) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(24, (NSUInteger)rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        uint32_t kv_params[3] = { kv_len, kv_cap, eps_bits };
+        uint32_t kv_params[3] = { kv_len - prefix_len, kv_cap, eps_bits };
         [enc setComputePipelineState:eng->p_attn_kv_rope_write];
         [enc setBuffer:eng->ane_attn_k_lin offset:0 atIndex:0];
         [enc setBuffer:eng->ane_attn_v_lin offset:0 atIndex:1];
@@ -2290,8 +2402,19 @@ static void encode_ane_mixer_half(
         [enc dispatchThreadgroups:MTLSizeMake(4, (NSUInteger)rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        uint32_t sd_params[3] = { rows, kv_len, kv_cap };
-        if (eng->p_attn_pf_sdpa_gate_bm2 && rows >= 8u) {
+        uint32_t sd_params[5] = { rows, kv_len, kv_cap, prefix_len, prefix_cap };
+        if (eng->p_attn_pf_sdpa_gate_mma && rows >= 8u && (kv_len + rows) >= 128u) {
+            [enc setComputePipelineState:eng->p_attn_pf_sdpa_gate_mma];
+            [enc setBuffer:eng->ane_attn_q offset:0 atIndex:0];
+            [enc setBuffer:attn_k[ai].buf offset:attn_k[ai].offset atIndex:1];
+            [enc setBuffer:attn_v[ai].buf offset:attn_v[ai].offset atIndex:2];
+            [enc setBuffer:eng->ane_attn_q_lin offset:0 atIndex:3];
+            [enc setBuffer:eng->ane_attn_gated offset:0 atIndex:4];
+            [enc setBytes:sd_params length:sizeof(sd_params) atIndex:5];
+            [enc setBuffer:attn_pk[ai].buf offset:attn_pk[ai].offset atIndex:6];
+            [enc setBuffer:attn_pv[ai].buf offset:attn_pv[ai].offset atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(4, (NSUInteger)((rows + 7u) / 8u), 1) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
+        } else if (eng->p_attn_pf_sdpa_gate_bm2 && rows >= 8u) {
             [enc setComputePipelineState:eng->p_attn_pf_sdpa_gate_bm2];
             [enc setBuffer:eng->ane_attn_q offset:0 atIndex:0];
             [enc setBuffer:attn_k[ai].buf offset:attn_k[ai].offset atIndex:1];
@@ -2299,6 +2422,8 @@ static void encode_ane_mixer_half(
             [enc setBuffer:eng->ane_attn_q_lin offset:0 atIndex:3];
             [enc setBuffer:eng->ane_attn_gated offset:0 atIndex:4];
             [enc setBytes:sd_params length:sizeof(sd_params) atIndex:5];
+            [enc setBuffer:attn_pk[ai].buf offset:attn_pk[ai].offset atIndex:6];
+            [enc setBuffer:attn_pv[ai].buf offset:attn_pv[ai].offset atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(4, (NSUInteger)((rows + 1u) / 2u), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
             [enc setComputePipelineState:eng->p_attn_pf_sdpa_gate];
@@ -2308,6 +2433,8 @@ static void encode_ane_mixer_half(
             [enc setBuffer:eng->ane_attn_q_lin offset:0 atIndex:3];
             [enc setBuffer:eng->ane_attn_gated offset:0 atIndex:4];
             [enc setBytes:sd_params length:sizeof(sd_params) atIndex:5];
+            [enc setBuffer:attn_pk[ai].buf offset:attn_pk[ai].offset atIndex:6];
+            [enc setBuffer:attn_pv[ai].buf offset:attn_pv[ai].offset atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(4, (NSUInteger)rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -2424,6 +2551,7 @@ int qwen38_native_ane_prefill_chunk(
         const uint32_t cp_b = (inp->cp_gdn_states != NULL && inp->checkpoint_pos > na + 3 && inp->checkpoint_pos < S)
             ? (uint32_t)(inp->checkpoint_pos - na) : 0u;
         BufSlice attn_k[MAX_ATTN], attn_v[MAX_ATTN];
+        BufSlice attn_pk[MAX_ATTN], attn_pv[MAX_ATTN];
         int gdn_map[MAX_LAYERS], attn_map[MAX_LAYERS];
         int g_cnt = 0, a_cnt = 0;
         for (int l = 0; l < eng->num_layers; ++l) {
@@ -2444,10 +2572,19 @@ int qwen38_native_ane_prefill_chunk(
             } else {
                 gdn_map[l] = -1;
                 attn_map[l] = a_cnt;
-                if (inp->attn_states[a_cnt].paged_arena_ptr != NULL) return -1;
-                attn_k[a_cnt] = wrap_cached(eng->dev, &eng->attn_k_wrap[a_cnt], inp->attn_states[a_cnt].k_slab_ptr, inp->attn_states[a_cnt].slab_nbytes);
-                attn_v[a_cnt] = wrap_cached(eng->dev, &eng->attn_v_wrap[a_cnt], inp->attn_states[a_cnt].v_slab_ptr, inp->attn_states[a_cnt].slab_nbytes);
+                const Qwen38AttnStateView *as = &inp->attn_states[a_cnt];
+                if (as->paged_arena_ptr != NULL) return -1;
+                attn_k[a_cnt] = wrap_cached(eng->dev, &eng->attn_k_wrap[a_cnt], as->k_slab_ptr, as->slab_nbytes);
+                attn_v[a_cnt] = wrap_cached(eng->dev, &eng->attn_v_wrap[a_cnt], as->v_slab_ptr, as->slab_nbytes);
                 if (!attn_k[a_cnt].buf || !attn_v[a_cnt].buf) return -1;
+                if (as->prefix_len > 0 && as->prefix_k_ptr && as->prefix_v_ptr) {
+                    attn_pk[a_cnt] = wrap_cached(eng->dev, &eng->attn_pk_wrap[a_cnt], as->prefix_k_ptr, as->prefix_nbytes);
+                    attn_pv[a_cnt] = wrap_cached(eng->dev, &eng->attn_pv_wrap[a_cnt], as->prefix_v_ptr, as->prefix_nbytes);
+                    if (!attn_pk[a_cnt].buf || !attn_pv[a_cnt].buf) return -1;
+                } else {
+                    attn_pk[a_cnt] = attn_k[a_cnt];
+                    attn_pv[a_cnt] = attn_v[a_cnt];
+                }
                 a_cnt++;
             }
         }
@@ -2486,8 +2623,10 @@ int qwen38_native_ane_prefill_chunk(
             const int gi0 = gdn_map[0], ai0 = attn_map[0];
             const uint32_t a_kv0 = (ai0 >= 0) ? (uint32_t)inp->attn_states[ai0].old_kv_len : 0u;
             const uint32_t a_cap0 = (ai0 >= 0) ? (uint32_t)inp->attn_states[ai0].kv_cap : 0u;
-            encode_ane_mixer_half(enc, eng, 0, 0, (uint32_t)na, 0u, gi0, ai0, a_kv0, a_cap0,
-                                  gdn_conv, gdn_ssm, NULL, NULL, 0u, attn_k, attn_v, eps_bits);
+            const uint32_t a_pl0 = (ai0 >= 0 && inp->attn_states[ai0].prefix_len > 0) ? (uint32_t)inp->attn_states[ai0].prefix_len : 0u;
+            const uint32_t a_pc0 = (ai0 >= 0 && inp->attn_states[ai0].prefix_len > 0) ? (uint32_t)inp->attn_states[ai0].prefix_cap : a_cap0;
+            encode_ane_mixer_half(enc, eng, 0, 0, (uint32_t)na, 0u, gi0, ai0, a_kv0, a_cap0, a_pl0, a_pc0,
+                                  gdn_conv, gdn_ssm, NULL, NULL, 0u, attn_k, attn_v, attn_pk, attn_pv, eps_bits);
         }
         [enc endEncoding];
         if (ane_split_pack(ane, 0, n2_ptr0, na_bytes, na, (__bridge void *)cb) != 0) return -1;
@@ -2507,9 +2646,11 @@ int qwen38_native_ane_prefill_chunk(
             const int gi0 = gdn_map[0], ai0 = attn_map[0];
             const uint32_t b_kv0 = (ai0 >= 0) ? (uint32_t)(inp->attn_states[ai0].old_kv_len + na) : 0u;
             const uint32_t b_cap0 = (ai0 >= 0) ? (uint32_t)inp->attn_states[ai0].kv_cap : 0u;
-            encode_ane_mixer_half(enc, eng, 0, 1, (uint32_t)nb, (uint32_t)na, gi0, ai0, b_kv0, b_cap0,
+            const uint32_t b_pl0 = (ai0 >= 0 && inp->attn_states[ai0].prefix_len > 0) ? (uint32_t)inp->attn_states[ai0].prefix_len : 0u;
+            const uint32_t b_pc0 = (ai0 >= 0 && inp->attn_states[ai0].prefix_len > 0) ? (uint32_t)inp->attn_states[ai0].prefix_cap : b_cap0;
+            encode_ane_mixer_half(enc, eng, 0, 1, (uint32_t)nb, (uint32_t)na, gi0, ai0, b_kv0, b_cap0, b_pl0, b_pc0,
                                   gdn_conv, gdn_ssm, cp_b ? cp_gdn_conv : NULL, cp_b ? cp_gdn_ssm : NULL, cp_b,
-                                  attn_k, attn_v, eps_bits);
+                                  attn_k, attn_v, attn_pk, attn_pv, eps_bits);
         }
         [enc endEncoding];
         if (ane_split_pack(ane, 1, n2_ptr1, nb_bytes, nb, (__bridge void *)cb) != 0) return -1;
@@ -2532,8 +2673,10 @@ int qwen38_native_ane_prefill_chunk(
                 const int gi_n = gdn_map[l + 1], ai_n = attn_map[l + 1];
                 const uint32_t a_kv = (ai_n >= 0) ? (uint32_t)inp->attn_states[ai_n].old_kv_len : 0u;
                 const uint32_t a_cap = (ai_n >= 0) ? (uint32_t)inp->attn_states[ai_n].kv_cap : 0u;
-                encode_ane_mixer_half(enc, eng, l + 1, 0, (uint32_t)na, 0u, gi_n, ai_n, a_kv, a_cap,
-                                      gdn_conv, gdn_ssm, NULL, NULL, 0u, attn_k, attn_v, eps_bits);
+                const uint32_t a_pl = (ai_n >= 0 && inp->attn_states[ai_n].prefix_len > 0) ? (uint32_t)inp->attn_states[ai_n].prefix_len : 0u;
+                const uint32_t a_pc = (ai_n >= 0 && inp->attn_states[ai_n].prefix_len > 0) ? (uint32_t)inp->attn_states[ai_n].prefix_cap : a_cap;
+                encode_ane_mixer_half(enc, eng, l + 1, 0, (uint32_t)na, 0u, gi_n, ai_n, a_kv, a_cap, a_pl, a_pc,
+                                      gdn_conv, gdn_ssm, NULL, NULL, 0u, attn_k, attn_v, attn_pk, attn_pv, eps_bits);
                 [enc endEncoding];
                 if (ane_split_pack(ane, 0, n2_ptr0, na_bytes, na, (__bridge void *)cb) != 0) return -1;
                 [cb commit];
@@ -2553,9 +2696,11 @@ int qwen38_native_ane_prefill_chunk(
                 const int gi_n = gdn_map[l + 1], ai_n = attn_map[l + 1];
                 const uint32_t b_kv = (ai_n >= 0) ? (uint32_t)(inp->attn_states[ai_n].old_kv_len + na) : 0u;
                 const uint32_t b_cap = (ai_n >= 0) ? (uint32_t)inp->attn_states[ai_n].kv_cap : 0u;
-                encode_ane_mixer_half(enc, eng, l + 1, 1, (uint32_t)nb, (uint32_t)na, gi_n, ai_n, b_kv, b_cap,
+                const uint32_t b_pl = (ai_n >= 0 && inp->attn_states[ai_n].prefix_len > 0) ? (uint32_t)inp->attn_states[ai_n].prefix_len : 0u;
+                const uint32_t b_pc = (ai_n >= 0 && inp->attn_states[ai_n].prefix_len > 0) ? (uint32_t)inp->attn_states[ai_n].prefix_cap : b_cap;
+                encode_ane_mixer_half(enc, eng, l + 1, 1, (uint32_t)nb, (uint32_t)na, gi_n, ai_n, b_kv, b_cap, b_pl, b_pc,
                                       gdn_conv, gdn_ssm, cp_b ? cp_gdn_conv : NULL, cp_b ? cp_gdn_ssm : NULL, cp_b,
-                                      attn_k, attn_v, eps_bits);
+                                      attn_k, attn_v, attn_pk, attn_pv, eps_bits);
                 [enc endEncoding];
                 if (ane_split_pack(ane, 1, n2_ptr1, nb_bytes, nb, (__bridge void *)cb) != 0) return -1;
                 [cb commit];
