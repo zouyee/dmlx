@@ -427,23 +427,8 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
             : [dev newCommandQueue];
         if (!queue) return NULL;
 
-        MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-        if (@available(macOS 15.0, *)) {
-            opts.mathMode = MTLMathModeSafe;
-        } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            opts.fastMathEnabled = NO;
-#pragma clang diagnostic pop
-        }
-        NSError *err = nil;
-        NSString *src = [NSString stringWithUTF8String:kQwen4VerifyMetalSource];
-        id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
-        if (!lib) {
-            fprintf(stderr, "[qwen4_verify] Metal compile failed: %s\n",
-                    err ? [[err localizedDescription] UTF8String] : "unknown");
-            return NULL;
-        }
+        id<MTLLibrary> lib = dmlx_compile_library(dev, kQwen4VerifyMetalSource, NO, 0, "qwen4_verify");
+        if (!lib) return NULL;
 
         Qwen4NativeEngineImpl *e = [[Qwen4NativeEngineImpl alloc] init];
         e->dev = dev;

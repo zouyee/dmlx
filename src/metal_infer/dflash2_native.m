@@ -389,24 +389,8 @@ DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
         if (!q) q = [dev newCommandQueue];
         if (!q) return NULL;
 
-        MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-        opts.languageVersion = MTLLanguageVersion3_2;
-        if (@available(macOS 15.0, *)) {
-            opts.mathMode = MTLMathModeFast;
-        } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            opts.fastMathEnabled = YES;
-#pragma clang diagnostic pop
-        }
-        NSError *err = nil;
-        NSString *src = [NSString stringWithUTF8String:kDFlash2NativeMSL];
-        id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
-        if (!lib) {
-            fprintf(stderr, "[dflash2_native] MSL compile failed: %s\n",
-                    err.localizedDescription.UTF8String);
-            return NULL;
-        }
+        id<MTLLibrary> lib = dmlx_compile_library(dev, kDFlash2NativeMSL, YES, MTLLanguageVersion3_2, "dflash2_native");
+        if (!lib) return NULL;
 
         DFlash2NativeEngineImpl *e = [[DFlash2NativeEngineImpl alloc] init];
         e->device = dev;

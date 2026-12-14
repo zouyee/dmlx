@@ -8,8 +8,8 @@
 #define DMLX_QWEN4_VERIFY_KERNELS_H
 
 static const char *const kQwen4VerifyMetalSource = R"METAL(
-#include <metal_stdlib>
-using namespace metal;
+// Preamble (metal_stdlib, dmlx_kv_row, dmlx_sigmoid, dmlx_tg_sum, MMA coords)
+// is prepended by dmlx_compile_library() from metal_kernels_common.h.
 
 // ---------------------------------------------------------------------------
 // 1. HyperConnection RMSNorm / Combine
@@ -794,9 +794,7 @@ static inline const device bfloat* q4_kv_row(
     uint prefix_len,
     uint pos)
 {
-    return (pos < prefix_len)
-        ? (pk_base + (size_t)pos * 256u)
-        : (tk_base + (size_t)(pos - prefix_len) * 256u);
+    return dmlx_kv_row(pk_base, tk_base, prefix_len, pos, 256u);
 }
 
 kernel void q4_full_tree_sdpa_gate(

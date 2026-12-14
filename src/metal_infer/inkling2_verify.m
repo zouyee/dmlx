@@ -396,19 +396,10 @@ Ink2NativeEngine *inkling2_native_create(const Ink2ModelDesc *desc) {
         id<MTLCommandQueue> queue = [dev newCommandQueue];
         if (!queue) return NULL;
 
-        MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-        if (@available(macos 14.0, *)) {
-            opts.languageVersion = MTLLanguageVersion3_1;
-        }
-        opts.mathMode = MTLMathModeFast;
-        NSError *err = nil;
-        NSString *src = [NSString stringWithUTF8String:kInkling2VerifyMSL];
-        id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
-        if (!lib) {
-            fprintf(stderr, "[inkling2_verify] Metal compile failed: %s\n",
-                    err ? [[err localizedDescription] UTF8String] : "unknown");
-            return NULL;
-        }
+        MTLLanguageVersion lv = 0;
+        if (@available(macos 14.0, *)) lv = MTLLanguageVersion3_1;
+        id<MTLLibrary> lib = dmlx_compile_library(dev, kInkling2VerifyMSL, YES, lv, "inkling2_verify");
+        if (!lib) return NULL;
 
         Ink2NativeEngineImpl *eng = [[Ink2NativeEngineImpl alloc] init];
         eng->dev = dev;

@@ -8,9 +8,7 @@
 #define DMLX_QWEN38_VERIFY_KERNELS_H
 
 static const char kQwen38VerifyMSL[] = R"MSL(
-#include <metal_stdlib>
-using namespace metal;
-typedef bfloat bfloat16_t;
+// Preamble is prepended by dmlx_compile_library() from metal_kernels_common.h.
 
 // ============================================================
 // 1. Initial RMSNorm on buf_h (L <= 8, H = 5120, 1024 threads/row)

@@ -17,6 +17,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include "metal_kernels_common.h"
 
 #define DMLX_PAGE_SIZE_16K 16384ULL
 
@@ -85,6 +86,33 @@ static inline DmlxBufSlice dmlx_wrap_cached(
     c->ptr = ptr;
     c->nbytes = nbytes;
     return c->slice;
+}
+
+static inline id<MTLLibrary> dmlx_compile_library(
+    id<MTLDevice> dev,
+    const char *model_msl,
+    BOOL fast_math,
+    MTLLanguageVersion lang_ver,
+    const char *tag
+) {
+    MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+    if (lang_ver != 0) opts.languageVersion = lang_ver;
+    if (@available(macOS 15.0, *)) {
+        opts.mathMode = fast_math ? MTLMathModeFast : MTLMathModeSafe;
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        opts.fastMathEnabled = fast_math;
+#pragma clang diagnostic pop
+    }
+    NSString *full_src = [NSString stringWithFormat:@"%s\n%s", kDmlxCommonMSL, model_msl];
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:full_src options:opts error:&err];
+    if (!lib) {
+        fprintf(stderr, "[%s] Metal compile failed: %s\n",
+                tag, err ? err.localizedDescription.UTF8String : "unknown");
+    }
+    return lib;
 }
 
 static inline id<MTLComputePipelineState> dmlx_make_pso(

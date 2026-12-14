@@ -10,9 +10,7 @@
 // Single-MTLCommandBuffer native Metal kernels for Qwen3.8 DFlash2 5-layer
 // block-parallel speculative drafter (Apple Silicon Metal 3.2).
 static const char kDFlash2NativeMSL[] = R"MSL(
-#include <metal_stdlib>
-using namespace metal;
-typedef bfloat bfloat16_t;
+// Preamble is prepended by dmlx_compile_library() from metal_kernels_common.h.
 
 // ============================================================
 // 1. Standard RMSNorm (no +1 offset! Matches DFlash2 nn.RMSNorm)

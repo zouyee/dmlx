@@ -8,30 +8,13 @@
 #define DMLX_INKLING2_VERIFY_KERNELS_H
 
 static const char kInkling2VerifyMSL[] = R"MSL(
-#include <metal_stdlib>
-using namespace metal;
-typedef bfloat bfloat16_t;
-
+// Preamble is prepended by dmlx_compile_library() from metal_kernels_common.h.
 constant constexpr int MAX_L = 8;
 
-static inline float ink2_sigmoid(float v) {
-    const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(v)));
-    return v < 0.0f ? y : 1.0f - y;
-}
+static inline float ink2_sigmoid(float v) { return dmlx_sigmoid(v); }
 
 static inline float ink2_rms_total(float acc, threadgroup float* red, uint lane, uint sg, uint nsg) {
-    acc = simd_sum(acc);
-    if (lane == 0u) red[sg] = acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float v = (lane < nsg) ? red[lane] : 0.0f;
-        v = simd_sum(v);
-        if (lane == 0u) red[32] = v;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float total = red[32];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    return total;
+    return dmlx_tg_sum(acc, red, lane, sg, nsg);
 }
 
 // ============================================================
@@ -1054,9 +1037,7 @@ static inline const device bfloat16_t* ink2_kv_row(
     uint idx,
     uint HD)
 {
-    return (idx < prefix_len)
-        ? (p_base + ulong(idx) * ulong(HD))
-        : (t_base + ulong(idx - prefix_len) * ulong(HD));
+    return dmlx_kv_row(p_base, t_base, prefix_len, idx, HD);
 }
 
 kernel void ink2_rel_tree_sdpa(

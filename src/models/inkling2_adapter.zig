@@ -28,6 +28,7 @@ const inkling2_preprocess = @import("../vision/inkling2_preprocess.zig");
 const df2_nv = @import("../metal_infer/dflash2_native.zig");
 const ink2_nv = @import("../metal_infer/inkling2_verify.zig");
 const q38_nv = @import("../metal_infer/qwen38_verify.zig");
+const spec_common = @import("speculative_common.zig");
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -656,18 +657,7 @@ pub const Inkling2VTableAdapter = struct {
         } else if (ring.fed == 0 or !(ring.isCompact() or ring.isFullWindow())) {
             return false;
         }
-        if (!ring_ready.*) {
-            for (0..5) |l| {
-                ring.keys[l].eval() catch return false;
-                ring.values[l].eval() catch return false;
-            }
-            ring_ready.* = true;
-        }
-        for (0..5) |l| {
-            const kv = q38_nv.tensorViewMut(ring.keys[l]) catch return false;
-            const vv = q38_nv.tensorViewMut(ring.values[l]) catch return false;
-            out[l] = .{ .k_ptr = kv.ptr, .v_ptr = vv.ptr, .nbytes = kv.nbytes };
-        }
+        spec_common.exportDFlash2Rings(ring, ring_ready, out) catch return false;
         return true;
     }
 

@@ -427,20 +427,10 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     id<MTLCommandQueue> queue = [dev newCommandQueue];
     if (!queue) return NULL;
 
-    NSError *err = nil;
-    MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-    opts.languageVersion = MTLLanguageVersion3_1;
-    if (@available(macOS 15.0, *)) {
-        opts.languageVersion = MTLLanguageVersion3_2;
-        opts.mathMode = MTLMathModeFast;
-    }
-    id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kQwen38VerifyMSL]
-                                           options:opts
-                                             error:&err];
-    if (!lib) {
-        fprintf(stderr, "[qwen38_native] Metal compile error: %s\n", [[err localizedDescription] UTF8String]);
-        return NULL;
-    }
+    MTLLanguageVersion lv = MTLLanguageVersion3_1;
+    if (@available(macOS 15.0, *)) lv = MTLLanguageVersion3_2;
+    id<MTLLibrary> lib = dmlx_compile_library(dev, kQwen38VerifyMSL, YES, lv, "qwen38_native");
+    if (!lib) return NULL;
 
     Qwen38NativeEngineImpl *eng = [[Qwen38NativeEngineImpl alloc] init];
     if (!eng) return NULL;

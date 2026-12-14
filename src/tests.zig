@@ -92,6 +92,7 @@ pub const qwen38_gdn_tests = @import("models/qwen38_gdn.zig");
 pub const ane_requant_tests = @import("metal_infer/ane_requant.zig");
 pub const qwen38_attn_tests = @import("models/qwen38_attn.zig");
 pub const two_seg_kv_tests = @import("models/two_seg_kv.zig");
+pub const speculative_common_tests = @import("models/speculative_common.zig");
 pub const qwen38_mtp_tests = @import("models/qwen38_mtp.zig");
 pub const qwen38_dflash2_tests = @import("models/qwen38_dflash2.zig");
 pub const inkling2_loader_tests = @import("models/inkling2_loader.zig");
@@ -204,6 +205,7 @@ test {
     _ = qwen38_gdn_tests;
     _ = qwen38_attn_tests;
     _ = two_seg_kv_tests;
+    _ = speculative_common_tests;
     _ = qwen38_mtp_tests;
     _ = qwen38_dflash2_tests;
     _ = inkling2_loader_tests;
