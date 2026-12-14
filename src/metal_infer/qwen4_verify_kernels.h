@@ -1538,7 +1538,7 @@ kernel void q4_full_dense_tree_sdpa_split_mma(
 
     const uint hk = tgid.x;
     const uint sp = tgid.y;
-    if (hk >= 2u || sp >= 8u) return;
+    if (hk >= 2u || sp >= 16u) return;
 
     const uint h = hk * 8u + sg;
     const uint qid = lane >> 2u;
@@ -1548,7 +1548,7 @@ kernel void q4_full_dense_tree_sdpa_split_mma(
     const uint r_clamped = min(fm, S - 1u);
 
     uint anc_mask = 0u;
-    if (sp == 7u && row_ok) {
+    if (sp == 15u && row_ok) {
         int cur = int(fm);
         for (uint step = 0u; step < 8u && cur >= 0; ++step) {
             anc_mask |= (1u << uint(cur));
@@ -1570,8 +1570,8 @@ kernel void q4_full_dense_tree_sdpa_split_mma(
     const device bfloat* pk_base = prefix_k_slab + ulong(hk) * ulong(prefix_cap) * ulong(HD);
     const device bfloat* pv_base = prefix_v_slab + ulong(hk) * ulong(prefix_cap) * ulong(HD);
 
-    const uint j_start = (sp * old_kv_len) >> 3u;
-    const uint j_end = (sp == 7u) ? (old_kv_len + S) : (((sp + 1u) * old_kv_len) >> 3u);
+    const uint j_start = (sp * old_kv_len) >> 4u;
+    const uint j_end = (sp == 15u) ? (old_kv_len + S) : (((sp + 1u) * old_kv_len) >> 4u);
     const float scale = 0.0625f * M_LOG2E_F;
 
     bfloat4 kpre[NV];
@@ -1685,7 +1685,7 @@ kernel void q4_full_dense_tree_sdpa_split_mma(
     }
 
     if (row_ok) {
-        const size_t slot = ((size_t)fm * 16u + (size_t)h) * 8u + (size_t)sp;
+        const size_t slot = ((size_t)fm * 16u + (size_t)h) * 16u + (size_t)sp;
         if (fn == 0u) {
             part_ml[slot] = float2((m > -1e30f) ? (m * M_LN2_F) : -1e38f, l);
         }
@@ -1696,6 +1696,43 @@ kernel void q4_full_dense_tree_sdpa_split_mma(
             op[d * 8u + 1u] = of[d].thread_elements()[1];
         }
     }
+}
+
+kernel void q4_full_qsa_tree_sdpa_merge_gate_16(
+    const device float* part_o [[buffer(0)]],
+    const device float2* part_ml [[buffer(1)]],
+    const device bfloat* all_proj [[buffer(2)]],
+    device bfloat* out [[buffer(3)]],
+    constant uint& S [[buffer(4)]],
+    constant uint& all_proj_cols [[buffer(5)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint d = tid3.x;
+    const uint h = tgid.x;
+    const uint s = tgid.y;
+    if (s >= S || h >= 16u) return;
+
+    const size_t base_slot = ((size_t)s * 16u + (size_t)h) * 16u;
+    float m_max = -1e38f;
+    float2 ml[16];
+    #pragma unroll
+    for (uint sp = 0u; sp < 16u; ++sp) {
+        ml[sp] = part_ml[base_slot + sp];
+        if (ml[sp].x > m_max) m_max = ml[sp].x;
+    }
+    float l_tot = 0.0f;
+    float o_tot = 0.0f;
+    #pragma unroll
+    for (uint sp = 0u; sp < 16u; ++sp) {
+        const float w = exp(ml[sp].x - m_max);
+        l_tot += ml[sp].y * w;
+        o_tot += part_o[(base_slot + sp) * 256u + d] * w;
+    }
+    bfloat a_val = bfloat(o_tot / l_tot);
+    float g = float(all_proj[s * all_proj_cols + h * 512u + 256u + d]);
+    bfloat gs = bfloat(1.0f / (1.0f + exp(-g)));
+    out[(s * 16u + h) * 256u + d] = bfloat(float(a_val) * float(gs));
 }
 
 kernel void q4_full_qsa_tree_sdpa_merge_gate(

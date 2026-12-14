@@ -245,7 +245,7 @@ pub fn handleStreamingCompletion(
                     if (think_tail.items.len > keep) {
                         var flush_len = think_tail.items.len - keep;
                         // UTF-8 boundary back-off (continuation bytes 10xxxxxx).
-                        while (flush_len > 0 and (think_tail.items[flush_len] & 0xC0) == 0x80) flush_len -= 1;
+                        while (flush_len > 0 and flush_len < think_tail.items.len and (think_tail.items[flush_len] & 0xC0) == 0x80) flush_len -= 1;
                         if (flush_len > 0) {
                             if (ka_running) {
                                 stop_keepalive.store(true, .release);
@@ -341,7 +341,7 @@ pub fn handleStreamingCompletion(
                                     // across chunks: back off to the start of
                                     // the straddling character (continuation
                                     // bytes are 10xxxxxx).
-                                    while (flush_len > 0 and (holdback.items[flush_len] & 0xC0) == 0x80) flush_len -= 1;
+                                    while (flush_len > 0 and flush_len < holdback.items.len and (holdback.items[flush_len] & 0xC0) == 0x80) flush_len -= 1;
                                     if (flush_len > 0) {
                                         sendContentChunk(&sse, allocator, completion_id, created, req.model, holdback.items[0..flush_len], null) catch {
                                             abortStream(io, req_state, allocator);

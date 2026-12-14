@@ -69,6 +69,7 @@ static inline id<MTLComputePipelineState> df2_make_pso(id<MTLDevice> dev, id<MTL
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLLibrary> lib;
+    id<MTLResidencySet> residency_set API_AVAILABLE(macos(15.0));
 
     id<MTLComputePipelineState> pso_rmsnorm;
     id<MTLComputePipelineState> pso_qmm_k5120;
@@ -390,7 +391,14 @@ DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
 
         MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
         opts.languageVersion = MTLLanguageVersion3_2;
-        opts.fastMathEnabled = YES;
+        if (@available(macOS 15.0, *)) {
+            opts.mathMode = MTLMathModeFast;
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            opts.fastMathEnabled = YES;
+#pragma clang diagnostic pop
+        }
         NSError *err = nil;
         NSString *src = [NSString stringWithUTF8String:kDFlash2NativeMSL];
         id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
@@ -647,6 +655,37 @@ DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
             e->ds_buf_table = [dev newBufferWithLength:36 * 16 * 4 options:opt];
         }
 
+        if (@available(macOS 15.0, *)) {
+            NSMutableArray *rl = [NSMutableArray arrayWithCapacity:160];
+            void (^addB)(id<MTLBuffer>) = ^(id<MTLBuffer> b) { if (b) [rl addObject:b]; };
+            void (^addQ4)(const Df2Q4 *) = ^(const Df2Q4 *q) {
+                addB(q->w.buf); addB(q->scales.buf); addB(q->biases.buf);
+            };
+            addQ4(&e->fc);
+            addB(e->hidden_norm.buf);
+            addB(e->final_norm.buf);
+            addQ4(&e->lm_head);
+            for (int l = 0; l < e->num_layers; ++l) {
+                const Df2Layer *wl = &e->layers[l];
+                addB(wl->input_ln.buf);
+                addB(wl->post_attn_ln.buf);
+                addQ4(&wl->q_proj); addQ4(&wl->k_proj); addQ4(&wl->v_proj); addQ4(&wl->o_proj);
+                addB(wl->q_norm.buf); addB(wl->k_norm.buf);
+                addB(wl->attn_conv.base_kernel.buf); addQ4(&wl->attn_conv.kernel_proj);
+                addB(wl->mlp_conv.base_kernel.buf); addQ4(&wl->mlp_conv.kernel_proj);
+                addQ4(&wl->gate_proj); addQ4(&wl->up_proj); addQ4(&wl->down_proj);
+                addB(e->buf_obs_k[l]); addB(e->buf_obs_v[l]);
+            }
+            addB(e->buf_h); addB(e->buf_xn); addB(e->buf_dyn); addB(e->buf_prep);
+            addB(e->buf_q); addB(e->buf_pk); addB(e->buf_pv); addB(e->buf_attn_out);
+            addB(e->buf_branch); addB(e->buf_mlp_mid);
+            addB(e->buf_partial_o); addB(e->buf_partial_m); addB(e->buf_partial_l);
+            addB(e->buf_logits); addB(e->buf_hp); addB(e->buf_cand_ids); addB(e->buf_unary);
+            addB(e->buf_topk_part_ids); addB(e->buf_topk_part_vals);
+            addB(e->buf_tap_gather); addB(e->buf_ctx_proj); addB(e->buf_ctx_norm);
+            e->residency_set = dmlx_create_residency_set(dev, rl, e->queue, "dflash2_native");
+        }
+
         return (DFlash2NativeEngine *)CFBridgingRetain(e);
     }
 }
@@ -680,6 +719,11 @@ void dflash2_native_destroy(DFlash2NativeEngine *eng) {
     if (!eng) return;
     dflash2_native_sync(eng);
     @autoreleasepool {
+        DFlash2NativeEngineImpl *e = (__bridge DFlash2NativeEngineImpl *)eng;
+        if (@available(macOS 15.0, *)) {
+            dmlx_destroy_residency_set(e->queue, e->residency_set);
+            e->residency_set = nil;
+        }
         CFBridgingRelease(eng);
     }
 }

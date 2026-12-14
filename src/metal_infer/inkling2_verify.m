@@ -589,9 +589,9 @@ Ink2NativeEngine *inkling2_native_create(const Ink2ModelDesc *desc) {
         eng->buf_qt = [dev newBufferWithLength:24 * MAX_L * 128 * 4 options:shared];
         eng->buf_rel = [dev newBufferWithLength:MAX_L * 24 * 16 * 4 options:shared];
         eng->buf_attn_gated_h = [dev newBufferWithLength:MAX_L * 3072 * 2 options:shared];
-        eng->buf_sdpa_part_m = [dev newBufferWithLength:MAX_L * 24 * 8 * 4 options:shared];
-        eng->buf_sdpa_part_l = [dev newBufferWithLength:MAX_L * 24 * 8 * 4 options:shared];
-        eng->buf_sdpa_part_o = [dev newBufferWithLength:MAX_L * 24 * 8 * 128 * 4 options:shared];
+        eng->buf_sdpa_part_m = [dev newBufferWithLength:MAX_L * 24 * 16 * 4 options:shared];
+        eng->buf_sdpa_part_l = [dev newBufferWithLength:MAX_L * 24 * 16 * 4 options:shared];
+        eng->buf_sdpa_part_o = [dev newBufferWithLength:MAX_L * 24 * 16 * 128 * 4 options:shared];
 
         eng->buf_router_logits = [dev newBufferWithLength:MAX_L * 128 * 4 options:shared];
         eng->buf_eids = [dev newBufferWithLength:MAX_L * 8 * 4 options:shared];
@@ -1132,10 +1132,13 @@ static void encode_visit(
             (uint32_t)qrg_rows, (uint32_t)(lb->in_q + lb->in_r), (uint32_t)(lb->in_q + lb->in_r + lb->in_gate),
             f32_bits(scale), local ? 1u : 0u, prefix_len, prefix_cap
         };
-        const bool use_coop_split = (L > 1 && L <= 8 && vs->cache_offset >= 512 && vs->cache_offset < 3072 && eng->nh == eng->nkv * 3);
-        const bool use_split = (vs->cache_offset >= 3072 && eng->nh == eng->nkv * 3);
+        // Cooperative split reads K/V once from DRAM into threadgroup memory for all L
+        // tree nodes; at >= 3K context use 16 splits (128 TGs) to saturate all GPU cores
+        // without the 8x DRAM bandwidth amplification of per-node split.
+        const bool use_coop_split = (L > 1 && L <= 8 && vs->cache_offset >= 512 && eng->nh == eng->nkv * 3);
+        const bool use_split = (!use_coop_split && vs->cache_offset >= 3072 && eng->nh == eng->nkv * 3);
         if (use_coop_split || use_split) {
-            const uint32_t n_splits = 8u;
+            const uint32_t n_splits = (use_coop_split && vs->cache_offset >= 3072) ? 16u : 8u;
             uint32_t sprm[18];
             memcpy(sprm, prm, 15 * sizeof(uint32_t));
             sprm[15] = n_splits;

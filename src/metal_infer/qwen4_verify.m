@@ -150,6 +150,7 @@ static int wrap_ple(id<MTLDevice> dev, const Qwen4PleDesc *v, Q4PleBuf *out, NSM
     id<MTLComputePipelineState> p_qsa_topk_blocks;
     id<MTLComputePipelineState> p_full_qsa_sdpa_split;
     id<MTLComputePipelineState> p_full_qsa_sdpa_merge;
+    id<MTLComputePipelineState> p_full_qsa_sdpa_merge_16;
     id<MTLComputePipelineState> p_full_qkv_rope_paged;
     id<MTLComputePipelineState> p_full_sdpa_gate_paged;
     id<MTLComputePipelineState> p_full_qsa_sdpa_split_paged;
@@ -484,6 +485,7 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
         e->p_qsa_topk_blocks = make_pso(dev, lib, @"q4_qsa_topk_blocks");
         e->p_full_qsa_sdpa_split = make_pso(dev, lib, @"q4_full_qsa_tree_sdpa_split");
         e->p_full_qsa_sdpa_merge = make_pso(dev, lib, @"q4_full_qsa_tree_sdpa_merge_gate");
+        e->p_full_qsa_sdpa_merge_16 = make_pso(dev, lib, @"q4_full_qsa_tree_sdpa_merge_gate_16");
         e->p_full_qkv_rope_paged = make_pso(dev, lib, @"q4_full_qkv_norm_rope_kvwrite_paged");
         e->p_full_sdpa_gate_paged = make_pso(dev, lib, @"q4_full_tree_sdpa_gate_paged");
         e->p_full_qsa_sdpa_split_paged = make_pso(dev, lib, @"q4_full_qsa_tree_sdpa_split_paged");
@@ -1158,7 +1160,8 @@ int qwen4_native_verify_tree(
                     Q4_BARRIER(enc);
                 } else if (old_kv >= 256u) {
                     Q4_BARRIER(enc);
-                    if (S <= 8u && e->p_full_dense_sdpa_split_mma) {
+                    const bool use_mma_16 = (S <= 8u && e->p_full_dense_sdpa_split_mma && e->p_full_qsa_sdpa_merge_16);
+                    if (use_mma_16) {
                         [enc setComputePipelineState:e->p_full_dense_sdpa_split_mma];
                         [enc setBuffer:e->b_full_q offset:0 atIndex:0];
                         [enc setBuffer:full_k[fi].buf offset:full_k[fi].offset atIndex:1];
@@ -1173,7 +1176,7 @@ int qwen4_native_verify_tree(
                         [enc setBuffer:full_pv[fi].buf offset:full_pv[fi].offset atIndex:10];
                         [enc setBytes:&pref_len length:sizeof(uint32_t) atIndex:11];
                         [enc setBytes:&pref_cap length:sizeof(uint32_t) atIndex:12];
-                        [enc dispatchThreadgroups:MTLSizeMake(2, 8, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        [enc dispatchThreadgroups:MTLSizeMake(2, 16, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     } else {
                         [enc setComputePipelineState:e->p_full_dense_sdpa_split];
                         [enc setBuffer:e->b_full_q offset:0 atIndex:0];
@@ -1193,7 +1196,7 @@ int qwen4_native_verify_tree(
                     }
                     Q4_BARRIER(enc);
 
-                    [enc setComputePipelineState:e->p_full_qsa_sdpa_merge];
+                    [enc setComputePipelineState:(use_mma_16 ? e->p_full_qsa_sdpa_merge_16 : e->p_full_qsa_sdpa_merge)];
                     [enc setBuffer:e->b_qsa_part_o offset:0 atIndex:0];
                     [enc setBuffer:e->b_qsa_part_ml offset:0 atIndex:1];
                     [enc setBuffer:e->b_full_all offset:0 atIndex:2];
