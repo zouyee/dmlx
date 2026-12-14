@@ -6533,7 +6533,9 @@ test "Qwen38GDN.step: shape, determinism, state advance" {
 test "Qwen38GDN.step: numpy reference cross-check" {
     c.initErrorHandler();
     const allocator = std.testing.allocator;
-    const ctx = EagerContext.init(allocator);
+    const stream = c.c.mlx_default_gpu_stream_new();
+    defer _ = c.c.mlx_stream_free(stream);
+    const ctx = EagerContext.initWithStream(allocator, .{ .inner = stream });
 
     const dims = TestDims{};
     var g = try makeTestModule(allocator, ctx, dims);
@@ -6620,7 +6622,9 @@ test "Qwen38GDN fused delta-rule kernel matches eager chain" {
 test "Qwen38GDN fused tail kernel matches eager tail" {
     c.initErrorHandler();
     const allocator = std.testing.allocator;
-    const ctx = EagerContext.init(allocator);
+    const stream = c.c.mlx_default_gpu_stream_new();
+    defer _ = c.c.mlx_stream_free(stream);
+    const ctx = EagerContext.initWithStream(allocator, .{ .inner = stream });
 
     const Case = struct { hv: i32, hk: i32, d: i32 };
     for ([_]Case{ .{ .hv = 6, .hk = 2, .d = 4 }, .{ .hv = 48, .hk = 16, .d = 128 } }) |cs| {
@@ -7309,7 +7313,9 @@ test "Qwen38GDN.prefillVerify fused: s_all commit matches prefix prefill" {
 test "Qwen38GDN.prefill: per-token loop equivalence" {
     c.initErrorHandler();
     const allocator = std.testing.allocator;
-    const ctx = EagerContext.init(allocator);
+    const stream = c.c.mlx_default_gpu_stream_new();
+    defer _ = c.c.mlx_stream_free(stream);
+    const ctx = EagerContext.initWithStream(allocator, .{ .inner = stream });
 
     const dims = TestDims{};
     const hidden: i32 = @intCast(dims.hidden);

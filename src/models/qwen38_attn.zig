@@ -803,6 +803,8 @@ var kv_inplace_logged: bool = false;
 /// mismatch (caller falls back to slice_update).
 fn kvInplaceWrite(ctx: EagerContext, slab: Array, rows: Array, off: i32, L: i32, HKV: i32, D: i32) !bool {
     if (kvInplaceDisabled() or kv_inplace_broken) return false;
+    // In-place mutation relies on sharing the default GPU stream with subsequent MLX reads.
+    if (!c.c.mlx_stream_equal(ctx.stream.inner, qwen38_gdn.fusedStream())) return false;
     const dt = dtype_mod.Dtype.bfloat16;
     if (slab.dtype() != dt or rows.dtype() != dt) return false;
     const cap: i32 = @intCast(slab.shape()[2]);

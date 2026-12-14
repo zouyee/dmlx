@@ -6503,7 +6503,11 @@ test "Qwen38Model: module surface compiles" {
 test "fused add+rmsNorm matches eager chain (decode shapes)" {
     c.initErrorHandler();
     const allocator = std.testing.allocator;
-    const ctx = EagerContext.init(allocator);
+    // Metal custom kernel runs on the GPU stream; keep eager ops on the same
+    // stream so MLX_METAL_FAST_SYNCH=1 does not race across CPU/GPU streams.
+    const stream = c.c.mlx_default_gpu_stream_new();
+    defer _ = c.c.mlx_stream_free(stream);
+    const ctx = EagerContext.initWithStream(allocator, .{ .inner = stream });
 
     for ([_]i32{ 5120, 64 }) |n| {
         const hbuf = try allocator.alloc(f32, @intCast(n));
@@ -6563,7 +6567,9 @@ test "fused add+rmsNorm matches eager chain (decode shapes)" {
 test "addRmsNormFused multi-row: each row equals the single-row fused result" {
     c.initErrorHandler();
     const allocator = std.testing.allocator;
-    const ctx = EagerContext.init(allocator);
+    const stream = c.c.mlx_default_gpu_stream_new();
+    defer _ = c.c.mlx_stream_free(stream);
+    const ctx = EagerContext.initWithStream(allocator, .{ .inner = stream });
     const n: i32 = 5120;
     const rows: i32 = 7;
     const total: usize = @intCast(n * rows);
