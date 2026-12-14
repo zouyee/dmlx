@@ -130,31 +130,7 @@ kernel void q38_copy_tap(
     _Pragma("unroll") \
     for (int _ci = 0; _ci < 8; ++_ci) DST[_ci] = half((SRC)[_ci])
 
-#define Q38_MMA_STEP(ACC, WQ, SC, BS, XA0, XA1, XB0, XB1) do { \
-    const half2 _sc = half2(SC); \
-    const half2 _bs = half2(BS); \
-    _Pragma("unroll") \
-    for (int g = 0; g < 4; ++g) { \
-        const int lo = g >> 1; \
-        const int hi = 2 + (g >> 1); \
-        const uint qv = ((g & 1) == 0) \
-            ? ((WQ[lo] & 0xFFFFu) | (WQ[hi] << 16)) \
-            : ((WQ[lo] >> 16) | (WQ[hi] & 0xFFFF0000u)); \
-        _Pragma("unroll") \
-        for (int i = 0; i < 4; ++i) { \
-            const int f = g * 4 + i; \
-            const uint pr = ((qv >> (4 * i)) & 0x000F000Fu) | 0x64006400u; \
-            const half2 hv = as_type<half2>(pr) - half2(1024.0h); \
-            const half2 dv = fma(hv, _sc, _bs); \
-            simdgroup_matrix<half, 8, 8> ma, mb; \
-            ma.thread_elements()[0] = dv.x; \
-            ma.thread_elements()[1] = dv.y; \
-            mb.thread_elements()[0] = (f < 8) ? XA0[f & 7] : XB0[f & 7]; \
-            mb.thread_elements()[1] = (f < 8) ? XA1[f & 7] : XB1[f & 7]; \
-            simdgroup_multiply_accumulate(ACC, ma, mb, ACC); \
-        } \
-    } \
-} while (0)
+#define Q38_MMA_STEP DMLX_Q4_HALF_MMA_STEP
 
 template <int K, int WK>
 inline void q38_mma_bn32_impl(
