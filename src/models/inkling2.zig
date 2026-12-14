@@ -23,18 +23,18 @@ const closure_mod = @import("mlx").closure;
 const compile_mod = @import("mlx").compile;
 const quantize_mod = @import("mlx").quantize;
 const safetensors_reader = @import("mlx").safetensors_reader;
-const loader = @import("inkling2_loader.zig");
-const state_mod = @import("inkling2_state.zig");
+const loader = @import("inkling2/loader.zig");
+const state_mod = @import("inkling2/state.zig");
 const generation = @import("../generation.zig");
-const moe_kernel = @import("inkling2_moe_kernel.zig");
-const kernels = @import("inkling2_kernels.zig");
-const verify_qmm = @import("verify_qmm.zig");
+const moe_kernel = @import("inkling2/moe_kernel.zig");
+const kernels = @import("inkling2/kernels.zig");
+const verify_qmm = @import("common/verify_qmm.zig");
 const qwen4_ane_mod = @import("../metal_infer/qwen4_ane.zig");
 const ane_split_mod = @import("../metal_infer/ane_split.zig");
 const q38_nv = @import("../metal_infer/qwen38_verify.zig");
-const inkling2_paged_kv = @import("inkling2_paged_kv.zig");
+const inkling2_paged_kv = @import("inkling2/paged_kv.zig");
 const paged_store_mod = @import("../kvcache/paged_ssd_store.zig");
-const two_seg_kv = @import("two_seg_kv.zig");
+const two_seg_kv = @import("common/two_seg_kv.zig");
 
 const ink2_ane_qrg_mil = @embedFile("../metal_infer/inkling2_ane_qrg.mil");
 const ink2_ane_out_mil = @embedFile("../metal_infer/inkling2_ane_out.mil");
@@ -1065,7 +1065,7 @@ pub fn onGpu(ctx: EagerContext) bool {
     return kind == c.c.MLX_GPU;
 }
 /// Fused decode kernels that failed once; later calls use the MLX ops.
-const ops_mod = @import("inkling2_ops.zig");
+const ops_mod = @import("inkling2/ops.zig");
 const fusedUsable = ops_mod.fusedUsable;
 const fusedFailed = ops_mod.fusedFailed;
 const staticConvKernelSize = ops_mod.staticConvKernelSize;
@@ -5183,5 +5183,5 @@ pub const Inkling2ServingModel = struct {
 };
 
 comptime {
-    if (@import("builtin").is_test) _ = @import("inkling2_tests.zig");
+    if (@import("builtin").is_test) _ = @import("inkling2/tests.zig");
 }

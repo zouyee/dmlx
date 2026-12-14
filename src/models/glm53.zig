@@ -37,7 +37,7 @@ const glm53_loader = @import("glm53_loader.zig");
 const glm53_kda = @import("glm53_kda.zig");
 const glm53_attn = @import("glm53_attention.zig");
 const dsv4 = @import("deepseek_v4.zig");
-const expert_stream = @import("expert_stream.zig");
+const expert_stream = @import("common/expert_stream.zig");
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;

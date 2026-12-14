@@ -273,7 +273,7 @@ pub fn parseGlm53Config(allocator: std.mem.Allocator, json_text: []const u8) !Gl
     return cfg;
 }
 
-const expert_stream = @import("expert_stream.zig");
+const expert_stream = @import("common/expert_stream.zig");
 const safetensors_reader = @import("mlx").safetensors_reader;
 
 /// Build per-layer expert metadata for ExpertStreamProvider (Task 10).

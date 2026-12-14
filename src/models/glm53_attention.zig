@@ -33,8 +33,8 @@
 /// compress → pool selection against the growing pool cache), mirroring the
 /// oracle's cache!=None branch.
 const std = @import("std");
-const verify_qmm = @import("verify_qmm.zig");
-const qmm_v8 = @import("qwen38_qmm_v8.zig");
+const verify_qmm = @import("common/verify_qmm.zig");
+const qmm_v8 = @import("qwen38/qmm_v8.zig");
 const array_mod = @import("mlx").array;
 const ops = @import("mlx").ops;
 const shape_mod = @import("mlx").shape;

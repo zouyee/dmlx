@@ -20,8 +20,8 @@ const request_state = @import("request_state.zig");
 const completion_signal = @import("completion_signal.zig");
 const content_class = @import("content_class.zig");
 const sampling_mod = @import("../sampling.zig");
-const qwen38_gdn_prof = @import("../models/qwen38_gdn.zig");
-const verify_qmm_mod = @import("../models/verify_qmm.zig");
+const qwen38_gdn_prof = @import("../models/qwen38/gdn.zig");
+const verify_qmm_mod = @import("../models/common/verify_qmm.zig");
 const eval_mod = @import("mlx").eval;
 const engine_loop = @import("engine_loop.zig");
 

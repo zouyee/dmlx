@@ -22,15 +22,15 @@ pub const metal_infer = struct {
 pub const models = struct {
     pub const glm53 = @import("models/glm53.zig");
     pub const glm53_loader = @import("models/glm53_loader.zig");
-    pub const inkling2_loader = @import("models/inkling2_loader.zig");
+    pub const inkling2_loader = @import("models/inkling2/loader.zig");
     pub const qwen38 = @import("models/qwen38.zig");
-    pub const qwen38_gdn = @import("models/qwen38_gdn.zig");
-    pub const qwen38_loader = @import("models/qwen38_loader.zig");
-    pub const qwen38_mrope = @import("models/qwen38_mrope.zig");
-    pub const qwen38_mtp = @import("models/qwen38_mtp.zig");
-    pub const qwen38_qmm_v8 = @import("models/qwen38_qmm_v8.zig");
+    pub const qwen38_gdn = @import("models/qwen38/gdn.zig");
+    pub const qwen38_loader = @import("models/qwen38/loader.zig");
+    pub const qwen38_mrope = @import("models/qwen38/mrope.zig");
+    pub const qwen38_mtp = @import("models/qwen38/mtp.zig");
+    pub const qwen38_qmm_v8 = @import("models/qwen38/qmm_v8.zig");
     pub const qwen4 = @import("models/qwen4.zig");
-    pub const verify_qmm = @import("models/verify_qmm.zig");
+    pub const verify_qmm = @import("models/common/verify_qmm.zig");
 };
 
 pub const native_engine = @import("native_engine.zig");

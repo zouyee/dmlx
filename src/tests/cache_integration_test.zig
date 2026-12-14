@@ -18,7 +18,7 @@ const c = @import("mlx").c;
 const array_mod = @import("mlx").array;
 const ops = @import("mlx").ops;
 const safetensors_reader = @import("mlx").safetensors_reader;
-const expert_cache = @import("../models/expert_cache.zig");
+const expert_cache = @import("../models/common/expert_cache.zig");
 
 const Array = array_mod.Array;
 const TensorIndex = safetensors_reader.TensorIndex;

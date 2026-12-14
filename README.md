@@ -556,14 +556,11 @@ src/
 │   ├── dflash2_native.{m,zig}   shared DFlash2 native Metal speculative drafter
 │   └── engine.c                 DeepSeek V4 native Metal engine
 ├── models/
-│   ├── two_seg_kv.zig           shared read-only prefix + mutable tail KV primitive
-│   ├── paged_kv.zig             generic comptime paged/SSD KV-cache adapter
-│   ├── speculative_common.zig   shared DFlash2 native init, ring export & prefix disk cache
-│   ├── qwen4{,_moe,_gdn,_attn,_adapter}.zig
-│   ├── qwen38{,_verify,_gdn,_gdn_kernels,_attn,_dflash2,_adapter}.zig
-│   ├── inkling2{,_ops,_moe_kernel,_kernels,_adapter}.zig
-│   ├── verify_qmm.zig           verify-shape quantized matmul routing
-│   └── deepseek_v4.zig          DeepSeek V4 model path
+│   ├── common/                  shared KV, paged_kv, speculative, verify_qmm, LoRA & expert streaming primitives
+│   ├── qwen4.zig + qwen4/       Qwen4 serving model & moe/gdn/attn/qsa/ple/hc/adapter/loader modules
+│   ├── qwen38.zig + qwen38/     Qwen3.8 serving model & verify/gdn/attn/dflash2/dspine/mtp/adapter/loader modules
+│   ├── inkling2.zig + inkling2/ Inkling-2-Mini serving model & ops/kernels/moe/prefix/dspark/adapter/loader modules
+│   └── deepseek_v4.zig          DeepSeek V4, GLM-5.3, Llama, MiniMax, Nemotron-H model paths
 ├── kvcache/                     KV-cache strategies & paged SSD tiered store
 ├── tokenizer/                   BPE & streaming detokenizer implementations
 ├── guided.zig                   regex and JSON-constrained decoding

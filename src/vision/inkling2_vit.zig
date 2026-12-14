@@ -12,7 +12,7 @@ const shape_mod = @import("mlx").shape;
 const reduce_mod = @import("mlx").reduce;
 const fast_mod = @import("mlx").fast;
 const math_mod = @import("mlx").math;
-const loader = @import("../models/inkling2_loader.zig");
+const loader = @import("../models/inkling2/loader.zig");
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;

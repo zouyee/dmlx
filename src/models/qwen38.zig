@@ -33,14 +33,14 @@ const eval_mod = @import("mlx").eval;
 const reduce_mod = @import("mlx").reduce;
 const glm53 = @import("glm53.zig");
 const glm53_attn = @import("glm53_attention.zig");
-const qwen38_loader = @import("qwen38_loader.zig");
-const qwen38_gdn = @import("qwen38_gdn.zig");
-const qwen38_attn = @import("qwen38_attn.zig");
-const qwen38_dflash2 = @import("qwen38_dflash2.zig");
-const qwen38_mrope = @import("qwen38_mrope.zig");
-const verify_qmm = @import("verify_qmm.zig");
+const qwen38_loader = @import("qwen38/loader.zig");
+const qwen38_gdn = @import("qwen38/gdn.zig");
+const qwen38_attn = @import("qwen38/attn.zig");
+const qwen38_dflash2 = @import("qwen38/dflash2.zig");
+const qwen38_mrope = @import("qwen38/mrope.zig");
+const verify_qmm = @import("common/verify_qmm.zig");
 const qwen38_native = @import("../metal_infer/qwen38_verify.zig");
-const qwen38_paged_kv = @import("qwen38_paged_kv.zig");
+const qwen38_paged_kv = @import("qwen38/paged_kv.zig");
 const paged_store_mod = @import("../kvcache/paged_ssd_store.zig");
 const ane_ffn_mod = @import("../metal_infer/ane_ffn.zig");
 const ane_split_mod = @import("../metal_infer/ane_split.zig");
@@ -5238,7 +5238,7 @@ pub const Qwen38ServingModel = struct {
     }
 };
 
-const verify_mod = @import("qwen38_verify.zig");
+const verify_mod = @import("qwen38/verify.zig");
 const ensureNativeCachesReady = verify_mod.ensureNativeCachesReady;
 const buildAttnStateView = verify_mod.buildAttnStateView;
 pub const Qwen38VerifyOut = verify_mod.Qwen38VerifyOut;

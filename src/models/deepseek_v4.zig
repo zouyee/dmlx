@@ -27,8 +27,8 @@ const lora_mod = @import("../lora.zig");
 const fast_mod = @import("mlx").fast;
 const array_arena_mod = @import("mlx").array_arena;
 const quantize_mod = @import("mlx").quantize;
-const expert_stream = @import("expert_stream.zig");
-const activation_dump = @import("activation_dump.zig");
+const expert_stream = @import("common/expert_stream.zig");
+const activation_dump = @import("common/activation_dump.zig");
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
