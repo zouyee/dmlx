@@ -449,13 +449,7 @@ inline void dmlx_q4_bf16_qmm_tile_impl(
     const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
     const uint fn_ = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
     const uint kx = (fm >> 1u) * 8u + (fm & 1u) * 4u;
-    const device bfloat* x0_p[NT];
-    const device bfloat* x1_p[NT];
-    #pragma unroll
-    for (int m = 0; m < NT; ++m) {
-        x0_p[m] = x + (size_t)min(m_base + (uint)m * 8u + fn_, M - 1u) * K + kx;
-        x1_p[m] = x + (size_t)min(m_base + (uint)m * 8u + fn_ + 1u, M - 1u) * K + kx;
-    }
+    const device bfloat* x_base = x + kx;
 
     const int groups = int(K >> 6u);
     const int per = groups >> 2;
@@ -482,36 +476,31 @@ inline void dmlx_q4_bf16_qmm_tile_impl(
         const device uchar* w0 = w + r0_row * row_bytes + (long)g * 32;
         for (int qd = 0; qd < 2; ++qd) {
             const int kq = g * 64 + qd * 32;
-            bfloat4 va[NT], vb[NT];
-            #pragma unroll
-            for (int m = 0; m < NT; ++m) {
-                va[m] = *((const device bfloat4*)(x0_p[m] + kq));
-                vb[m] = *((const device bfloat4*)(x1_p[m] + kq));
-                xsum[m] += float2(float(va[m][0]) + float(va[m][1]) + float(va[m][2]) + float(va[m][3]),
-                                  float(vb[m][0]) + float(vb[m][1]) + float(vb[m][2]) + float(vb[m][3]));
-            }
             uint wd[NC];
             #pragma unroll
             for (int c = 0; c < NC; ++c) {
                 wd[c] = ((const device uint*)(w0 + (long)c * 8 * row_bytes + qd * 16))[fn_ >> 1u];
             }
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                simdgroup_matrix<bfloat, 8, 8> mb[NT];
+            for (int m = 0; m < NT; ++m) {
+                const uint r0 = min(m_base + (uint)m * 8u + fn_, M - 1u);
+                const uint r1 = min(m_base + (uint)m * 8u + fn_ + 1u, M - 1u);
+                const bfloat4 va = *((const device bfloat4*)(x_base + (size_t)r0 * K + kq));
+                const bfloat4 vb = *((const device bfloat4*)(x_base + (size_t)r1 * K + kq));
+                xsum[m] += float2(float(va[0]) + float(va[1]) + float(va[2]) + float(va[3]),
+                                  float(vb[0]) + float(vb[1]) + float(vb[2]) + float(vb[3]));
                 #pragma unroll
-                for (int m = 0; m < NT; ++m) {
-                    mb[m].thread_elements()[0] = va[m][j];
-                    mb[m].thread_elements()[1] = vb[m][j];
-                }
-                #pragma unroll
-                for (int c = 0; c < NC; ++c) {
-                    simdgroup_matrix<bfloat, 8, 8> ma;
-                    const uint pr = ((wd[c] >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
-                    ma.thread_elements()[0] = as_type<bfloat>(ushort(pr));
-                    ma.thread_elements()[1] = as_type<bfloat>(ushort(pr >> 16));
+                for (int j = 0; j < 4; ++j) {
+                    simdgroup_matrix<bfloat, 8, 8> mb;
+                    mb.thread_elements()[0] = va[j];
+                    mb.thread_elements()[1] = vb[j];
                     #pragma unroll
-                    for (int m = 0; m < NT; ++m) {
-                        simdgroup_multiply_accumulate(acc[m][c], ma, mb[m], acc[m][c]);
+                    for (int c = 0; c < NC; ++c) {
+                        simdgroup_matrix<bfloat, 8, 8> ma;
+                        const uint pr = ((wd[c] >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
+                        ma.thread_elements()[0] = as_type<bfloat>(ushort(pr));
+                        ma.thread_elements()[1] = as_type<bfloat>(ushort(pr >> 16));
+                        simdgroup_multiply_accumulate(acc[m][c], ma, mb, acc[m][c]);
                     }
                 }
             }
