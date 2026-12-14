@@ -7,7 +7,7 @@
 const std = @import("std");
 const c = @import("mlx").c;
 const ops = @import("mlx").ops;
-const accept_gpu = @import("engine/accept_gpu.zig");
+const accept_gpu = @import("dmlx_internal").engine.accept_gpu;
 
 pub fn main(init: std.process.Init) !void {
     const allocator = std.heap.c_allocator;

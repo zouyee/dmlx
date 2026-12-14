@@ -15,8 +15,8 @@ const activations = @import("mlx").activations;
 const fast = @import("mlx").fast;
 const Array = @import("mlx").array.Array;
 const EagerContext = ops.EagerContext;
-const q38_nv = @import("metal_infer/qwen38_verify.zig");
-const ane = @import("metal_infer/ane_split.zig");
+const q38_nv = @import("dmlx_internal").metal_infer.qwen38_verify;
+const ane = @import("dmlx_internal").metal_infer.ane_split;
 
 fn elapsedMs(start: u64) f64 {
     return @as(f64, @floatFromInt((std.c.mach_absolute_time() - start) * 125 / 3)) / 1e6;

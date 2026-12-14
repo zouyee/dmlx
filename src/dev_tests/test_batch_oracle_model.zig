@@ -5,8 +5,8 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
-const native_engine = @import("native_engine.zig");
-const metal = @import("metal_infer/engine.zig");
+const native_engine = @import("dmlx_internal").native_engine;
+const metal = @import("dmlx_internal").metal_infer.engine;
 
 const DIM = 4096;
 const MHC_MULT = 4;

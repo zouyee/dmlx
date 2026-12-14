@@ -30,7 +30,7 @@ const ops = @import("mlx").ops;
 const random = @import("mlx").random;
 const quantize_mod = @import("mlx").quantize;
 const eval_mod = @import("mlx").eval;
-const qmm_v8 = @import("models/qwen38_qmm_v8.zig");
+const qmm_v8 = @import("dmlx_internal").models.qwen38_qmm_v8;
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;

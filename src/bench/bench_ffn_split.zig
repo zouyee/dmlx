@@ -14,7 +14,7 @@ const quantize_mod = @import("mlx").quantize;
 const activations = @import("mlx").activations;
 const Array = @import("mlx").array.Array;
 const EagerContext = ops.EagerContext;
-const ane_requant = @import("metal_infer/ane_requant.zig");
+const ane_requant = @import("dmlx_internal").metal_infer.ane_requant;
 
 const hidden: i32 = 5120;
 

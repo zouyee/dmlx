@@ -5,7 +5,7 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
-const qwen38 = @import("models/qwen38.zig");
+const qwen38 = @import("dmlx_internal").models.qwen38;
 const mlx = @import("mlx");
 const array_mod = mlx.array;
 const ops = mlx.ops;

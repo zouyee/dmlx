@@ -20,9 +20,9 @@ const array_mod = @import("mlx").array;
 const ops = @import("mlx").ops;
 const shape_mod = @import("mlx").shape;
 const safetensors_reader = @import("mlx").safetensors_reader;
-const qwen38_loader = @import("models/qwen38_loader.zig");
-const qwen38 = @import("models/qwen38.zig");
-const qwen38_mtp = @import("models/qwen38_mtp.zig");
+const qwen38_loader = @import("dmlx_internal").models.qwen38_loader;
+const qwen38 = @import("dmlx_internal").models.qwen38;
+const qwen38_mtp = @import("dmlx_internal").models.qwen38_mtp;
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;

@@ -9,9 +9,9 @@ const c = @import("mlx").c;
 const array_mod = @import("mlx").array;
 const ops = @import("mlx").ops;
 const safetensors_reader = @import("mlx").safetensors_reader;
-const loader = @import("models/inkling2_loader.zig");
-const vit_mod = @import("vision/inkling2_vit.zig");
-const preprocess = @import("vision/inkling2_preprocess.zig");
+const loader = @import("dmlx_internal").models.inkling2_loader;
+const vit_mod = @import("dmlx_internal").vision.inkling2_vit;
+const preprocess = @import("dmlx_internal").vision.inkling2_preprocess;
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;

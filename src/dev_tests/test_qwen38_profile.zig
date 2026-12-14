@@ -49,9 +49,9 @@ const activations = @import("mlx").activations;
 const eval_mod = @import("mlx").eval;
 const memory_mod = @import("mlx").memory;
 const safetensors_reader = @import("mlx").safetensors_reader;
-const qwen38_loader = @import("models/qwen38_loader.zig");
-const qwen38 = @import("models/qwen38.zig");
-const qwen38_gdn = @import("models/qwen38_gdn.zig");
+const qwen38_loader = @import("dmlx_internal").models.qwen38_loader;
+const qwen38 = @import("dmlx_internal").models.qwen38;
+const qwen38_gdn = @import("dmlx_internal").models.qwen38_gdn;
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;

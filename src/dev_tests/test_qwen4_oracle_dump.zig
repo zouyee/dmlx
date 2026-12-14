@@ -20,8 +20,8 @@ const array_mod = @import("mlx").array;
 const ops = @import("mlx").ops;
 const eval_mod = @import("mlx").eval;
 const reduce_mod = @import("mlx").reduce;
-const qwen4 = @import("models/qwen4.zig");
-const bpe_mod = @import("tokenizer/bpe.zig");
+const qwen4 = @import("dmlx_internal").models.qwen4;
+const bpe_mod = @import("dmlx_internal").tokenizer.bpe;
 
 fn nowNs(io: std.Io) i128 {
     return std.Io.Clock.awake.now(io).nanoseconds;

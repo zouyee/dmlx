@@ -78,6 +78,15 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     const mlx_z_module = mlx_z_dep.module("mlx");
+    const dmlx_internal_module = b.createModule(.{
+        .root_source_file = b.path("src/internal.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    dmlx_internal_module.addImport("mlx", mlx_z_module);
+    dmlx_internal_module.addIncludePath(b.path("src/metal_infer"));
+    dmlx_internal_module.addIncludePath(b.path("src/vision"));
 
     // --- native_loader load bench (run standalone) ---
     const load_bench = b.addExecutable(.{
@@ -400,13 +409,14 @@ pub fn build(b: *std.Build) void {
     const batch_model_test = b.addExecutable(.{
         .name = "test-batch-oracle-model",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/test_batch_oracle_model.zig"),
+            .root_source_file = b.path("src/dev_tests/test_batch_oracle_model.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
         }),
     });
     batch_model_test.root_module.addImport("mlx", mlx_z_module);
+    batch_model_test.root_module.addImport("dmlx_internal", dmlx_internal_module);
     batch_model_test.root_module.addImport("regex", zig_regex.module("regex"));
     batch_model_test.root_module.addCSourceFile(.{
         .file = b.path("src/metal_infer/batch_oracle.c"),
@@ -459,13 +469,14 @@ pub fn build(b: *std.Build) void {
     const glm53_oracle_dump = b.addExecutable(.{
         .name = "glm53-oracle-dump",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/test_glm53_oracle_dump.zig"),
+            .root_source_file = b.path("src/dev_tests/test_glm53_oracle_dump.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
         }),
     });
     glm53_oracle_dump.root_module.addImport("mlx", mlx_z_module);
+    glm53_oracle_dump.root_module.addImport("dmlx_internal", dmlx_internal_module);
     // glm53.zig transitively imports expert_stream → metal_moe (moe_metal_forward).
     glm53_oracle_dump.root_module.addCSourceFile(.{
         .file = b.path("src/models/moe_metal_wrapper.c"),
@@ -491,13 +502,14 @@ pub fn build(b: *std.Build) void {
     const qwen38_oracle_dump = b.addExecutable(.{
         .name = "qwen38-oracle-dump",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/test_qwen38_oracle_dump.zig"),
+            .root_source_file = b.path("src/dev_tests/test_qwen38_oracle_dump.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
         }),
     });
     qwen38_oracle_dump.root_module.addImport("mlx", mlx_z_module);
+    qwen38_oracle_dump.root_module.addImport("dmlx_internal", dmlx_internal_module);
     // qwen38.zig imports glm53.zig for WeightSource/QuantParts, which
     // transitively imports expert_stream → metal_moe (moe_metal_forward).
     qwen38_oracle_dump.root_module.addCSourceFile(.{
@@ -521,13 +533,14 @@ pub fn build(b: *std.Build) void {
     const qwen4_oracle_dump = b.addExecutable(.{
         .name = "qwen4-oracle-dump",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/test_qwen4_oracle_dump.zig"),
+            .root_source_file = b.path("src/dev_tests/test_qwen4_oracle_dump.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
         }),
     });
     qwen4_oracle_dump.root_module.addImport("mlx", mlx_z_module);
+    qwen4_oracle_dump.root_module.addImport("dmlx_internal", dmlx_internal_module);
     qwen4_oracle_dump.root_module.addImport("regex", zig_regex.module("regex"));
     qwen4_oracle_dump.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/qwen4_ane.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     qwen4_oracle_dump.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/qwen4_verify.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
@@ -557,13 +570,14 @@ pub fn build(b: *std.Build) void {
     const qwen38_vision_oracle = b.addExecutable(.{
         .name = "qwen38-vision-oracle",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/test_qwen38_vision_oracle.zig"),
+            .root_source_file = b.path("src/dev_tests/test_qwen38_vision_oracle.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
         }),
     });
     qwen38_vision_oracle.root_module.addImport("mlx", mlx_z_module);
+    qwen38_vision_oracle.root_module.addImport("dmlx_internal", dmlx_internal_module);
     qwen38_vision_oracle.root_module.addCSourceFile(.{
         .file = b.path("src/models/moe_metal_wrapper.c"),
         .flags = &.{"-fobjc-arc"},
@@ -596,13 +610,14 @@ pub fn build(b: *std.Build) void {
     const inkling2_vision_oracle = b.addExecutable(.{
         .name = "inkling2-vision-oracle",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/test_inkling2_vision_oracle.zig"),
+            .root_source_file = b.path("src/dev_tests/test_inkling2_vision_oracle.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
         }),
     });
     inkling2_vision_oracle.root_module.addImport("mlx", mlx_z_module);
+    inkling2_vision_oracle.root_module.addImport("dmlx_internal", dmlx_internal_module);
     inkling2_vision_oracle.root_module.addCSourceFile(.{
         .file = b.path("src/vision/stb_image_impl.c"),
         .flags = &.{"-std=c11"},
@@ -629,13 +644,14 @@ pub fn build(b: *std.Build) void {
     const bench_vision_ttft = b.addExecutable(.{
         .name = "bench-vision-ttft",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_vision_ttft.zig"),
+            .root_source_file = b.path("src/bench/bench_vision_ttft.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
         }),
     });
     bench_vision_ttft.root_module.addImport("mlx", mlx_z_module);
+    bench_vision_ttft.root_module.addImport("dmlx_internal", dmlx_internal_module);
     bench_vision_ttft.root_module.addCSourceFile(.{
         .file = b.path("src/models/moe_metal_wrapper.c"),
         .flags = &.{"-fobjc-arc"},
@@ -670,13 +686,14 @@ pub fn build(b: *std.Build) void {
     const qwen38_profile = b.addExecutable(.{
         .name = "qwen38-profile",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/test_qwen38_profile.zig"),
+            .root_source_file = b.path("src/dev_tests/test_qwen38_profile.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
         }),
     });
     qwen38_profile.root_module.addImport("mlx", mlx_z_module);
+    qwen38_profile.root_module.addImport("dmlx_internal", dmlx_internal_module);
     qwen38_profile.root_module.addCSourceFile(.{
         .file = b.path("src/models/moe_metal_wrapper.c"),
         .flags = &.{"-fobjc-arc"},
@@ -717,49 +734,50 @@ pub fn build(b: *std.Build) void {
 
     // --- Micro-benchmarks and debug probes (MLX-only executables) ---
     const mlx_tools = [_]MlxToolSpec{
-        .{ .name = "bench-compiled-gdn", .root = "src/bench_compiled_gdn.zig", .step = "run-bench-compiled-gdn", .desc = "Micro-benchmark compiled GDN step apply cost" },
+        .{ .name = "bench-compiled-gdn", .root = "src/bench/bench_compiled_gdn.zig", .step = "run-bench-compiled-gdn", .desc = "Micro-benchmark compiled GDN step apply cost" },
         .{ .name = "bench-qmm-shapes", .root = "src/bench/bench_qmm_shapes.zig", .step = "run-bench-qmm-shapes", .desc = "Micro-benchmark quantized matmul at real Qwen3.8 decode shapes" },
-        .{ .name = "bench-ffn-split", .root = "src/bench_ffn_split.zig", .step = "run-bench-ffn-split", .desc = "GPU FFN time for the ANE split estimate" },
+        .{ .name = "bench-ffn-split", .root = "src/bench/bench_ffn_split.zig", .step = "run-bench-ffn-split", .desc = "GPU FFN time for the ANE split estimate" },
         .{ .name = "bench-verify-m", .root = "src/bench/bench_verify_m.zig", .step = "run-bench-verify-m", .desc = "Sweep quantized matmul cost vs row count M (MTP verify)" },
         .{ .name = "bench-qk-broadcast", .root = "src/bench/bench_qk_broadcast.zig", .step = "run-bench-qk-broadcast", .desc = "Cost of materializing the q/k head broadcast" },
-        .{ .name = "bench-gemm-ceiling", .root = "src/bench_gemm_ceiling.zig", .step = "run-bench-gemm-ceiling", .desc = "Dense bf16 vs 4-bit qmm ceiling at prefill shapes" },
+        .{ .name = "bench-gemm-ceiling", .root = "src/bench/bench_gemm_ceiling.zig", .step = "run-bench-gemm-ceiling", .desc = "Dense bf16 vs 4-bit qmm ceiling at prefill shapes" },
         .{ .name = "bench-prefill-splitk", .root = "src/bench/bench_prefill_splitk.zig", .step = "run-bench-prefill-splitk", .desc = "split-K vs plain qmm at prefill shapes" },
         .{ .name = "bench-prefill-budget", .root = "src/bench/bench_prefill_budget.zig", .step = "run-bench-prefill-budget", .desc = "Where prefill time goes at L=512/2048" },
-        .{ .name = "bench-gdn-pipe", .root = "src/bench_gdn_pipe.zig", .step = "run-bench-gdn-pipe", .desc = "pipelined GDN recurrence vs serial" },
-        .{ .name = "bench-gdn-chains", .root = "src/bench_gdn_chains.zig", .step = "run-bench-gdn-chains", .desc = "GDN tail/conv chain isolated cost" },
+        .{ .name = "bench-gdn-pipe", .root = "src/bench/bench_gdn_pipe.zig", .step = "run-bench-gdn-pipe", .desc = "pipelined GDN recurrence vs serial" },
+        .{ .name = "bench-gdn-chains", .root = "src/bench/bench_gdn_chains.zig", .step = "run-bench-gdn-chains", .desc = "GDN tail/conv chain isolated cost" },
         .{ .name = "bench-embed", .root = "src/bench/bench_embed.zig", .step = "run-bench-embed", .desc = "embed gather cost" },
-        .{ .name = "bench-prefill-v8", .root = "src/bench_prefill_v8.zig", .step = "run-bench-prefill-v8", .desc = "v8-tile prefill qmm vs stock" },
+        .{ .name = "bench-prefill-v8", .root = "src/bench/bench_prefill_v8.zig", .step = "run-bench-prefill-v8", .desc = "v8-tile prefill qmm vs stock" },
         .{ .name = "bench-prefill-head", .root = "src/bench/bench_prefill_head.zig", .step = "run-bench-prefill-head", .desc = "lm_head cost vs prefill row count" },
         .{ .name = "bench-verify-kernel", .root = "src/bench/bench_verify_kernel.zig", .step = "run-bench-verify-kernel", .desc = "Split-K verify kernel vs stock qmm at M=2..6" },
-        .{ .name = "bench-verify-sg8", .root = "src/bench_verify_sg8.zig", .step = "run-bench-verify-sg8", .desc = "Production verify_qmm per-shape GB/s at M=4..8" },
+        .{ .name = "bench-verify-sg8", .root = "src/bench/bench_verify_sg8.zig", .step = "run-bench-verify-sg8", .desc = "Production verify_qmm per-shape GB/s at M=4..8" },
         .{ .name = "bench-prefill-staged", .root = "src/bench/bench_prefill_staged.zig", .step = "run-bench-prefill-staged", .desc = "Large-M prefill staged QMM probe" },
-        .{ .name = "bench-verify-dense", .root = "src/bench_verify_dense_ceiling.zig", .step = "run-bench-verify-dense", .desc = "Dense bf16 matmul GB/s ceiling at MTP verify shapes" },
+        .{ .name = "bench-verify-dense", .root = "src/bench/bench_verify_dense_ceiling.zig", .step = "run-bench-verify-dense", .desc = "Dense bf16 matmul GB/s ceiling at MTP verify shapes" },
         .{ .name = "bench-stream", .root = "src/bench/bench_stream.zig", .step = "run-bench-stream", .desc = "Pure DRAM sequential-read GB/s (1 GB sum)" },
-        .{ .name = "bench-draft-qmm", .root = "src/bench_draft_qmm.zig", .step = "run-bench-draft-qmm", .desc = "Targeted DF2 draft qmm geometry benchmark" },
+        .{ .name = "bench-draft-qmm", .root = "src/bench/bench_draft_qmm.zig", .step = "run-bench-draft-qmm", .desc = "Targeted DF2 draft qmm geometry benchmark" },
         .{ .name = "bench-coarse-head", .root = "src/bench/bench_coarse_head.zig", .step = "run-bench-coarse-head", .desc = "MTP coarse draft head per-stage ms" },
-        .{ .name = "bench-accept-round", .root = "src/bench_accept_round.zig", .step = "run-bench-accept-round", .desc = "Sampled MTP accept graph stage timings" },
+        .{ .name = "bench-accept-round", .root = "src/bench/bench_accept_round.zig", .step = "run-bench-accept-round", .desc = "Sampled MTP accept graph stage timings" },
         .{ .name = "bench-bits", .root = "src/bench/bench_bits.zig", .step = "run-bench-bits", .desc = "Sweep weight bit width at decode shapes" },
-        .{ .name = "bench-gdn-step-quant", .root = "src/bench_gdn_step_quant.zig", .step = "run-bench-gdn-step-quant", .desc = "Micro-benchmark quantized compiled GDN step" },
-        .{ .name = "bench-misc-kernels", .root = "src/bench_misc_kernels.zig", .step = "run-bench-misc-kernels", .desc = "Micro-benchmark SDPA/rmsNorm/embed/misc decode kernels" },
-        .{ .name = "dbg-addrms", .root = "src/dbg_addrms.zig", .step = "run-dbg-addrms", .desc = "debug scratch" },
-        .{ .name = "dbg-mtp-drift", .root = "src/dbg_mtp_drift.zig", .step = "run-dbg-mtp-drift", .desc = "decode vs verify logits drift probe" },
-        .{ .name = "dbg-mtp-load", .root = "src/dbg_mtp_load.zig", .step = "run-dbg-mtp-load", .desc = "smoke-load MTP drafter checkpoint" },
-        .{ .name = "dbg-mtp-chain", .root = "src/dbg_mtp_chain.zig", .step = "run-dbg-mtp-chain", .desc = "chained-draft probe vs mlx_vlm reference" },
+        .{ .name = "bench-gdn-step-quant", .root = "src/bench/bench_gdn_step_quant.zig", .step = "run-bench-gdn-step-quant", .desc = "Micro-benchmark quantized compiled GDN step" },
+        .{ .name = "bench-misc-kernels", .root = "src/bench/bench_misc_kernels.zig", .step = "run-bench-misc-kernels", .desc = "Micro-benchmark SDPA/rmsNorm/embed/misc decode kernels" },
+        .{ .name = "dbg-addrms", .root = "src/dbg/dbg_addrms.zig", .step = "run-dbg-addrms", .desc = "debug scratch" },
+        .{ .name = "dbg-mtp-drift", .root = "src/dbg/dbg_mtp_drift.zig", .step = "run-dbg-mtp-drift", .desc = "decode vs verify logits drift probe" },
+        .{ .name = "dbg-mtp-load", .root = "src/dbg/dbg_mtp_load.zig", .step = "run-dbg-mtp-load", .desc = "smoke-load MTP drafter checkpoint" },
+        .{ .name = "dbg-mtp-chain", .root = "src/dbg/dbg_mtp_chain.zig", .step = "run-dbg-mtp-chain", .desc = "chained-draft probe vs mlx_vlm reference" },
     };
     for (mlx_tools) |spec| {
-        addMlxToolExe(b, target, optimize, mlx_z_module, spec);
+        addMlxToolExe(b, target, optimize, mlx_z_module, dmlx_internal_module, spec);
     }
 
     const test_ane_split = b.addExecutable(.{
         .name = "test-ane-split",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/test_ane_split.zig"),
+            .root_source_file = b.path("src/dev_tests/test_ane_split.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
         }),
     });
     test_ane_split.root_module.addImport("mlx", mlx_z_module);
+    test_ane_split.root_module.addImport("dmlx_internal", dmlx_internal_module);
     test_ane_split.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/ane_split.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     test_ane_split.root_module.addIncludePath(b.path("src/metal_infer"));
     addMlxGpuStream(b, test_ane_split.root_module);
@@ -1062,6 +1080,7 @@ fn addMlxToolExe(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     mlx_z_module: *std.Build.Module,
+    dmlx_internal_module: *std.Build.Module,
     spec: MlxToolSpec,
 ) void {
     const exe = b.addExecutable(.{
@@ -1074,6 +1093,7 @@ fn addMlxToolExe(
         }),
     });
     exe.root_module.addImport("mlx", mlx_z_module);
+    exe.root_module.addImport("dmlx_internal", dmlx_internal_module);
     const run = b.addRunArtifact(exe);
     if (b.args) |args| run.addArgs(args);
     const step = b.step(spec.step, spec.desc);

@@ -535,7 +535,10 @@ Model-backed commands require the corresponding local checkpoints and enough uni
 src/
 ├── main.zig                     CLI entrypoint & serve argument dispatch
 ├── cli/                         daemon, interactive chat, and offline CLI tools
-├── bench/                       standalone micro-benchmarks
+├── bench/                       micro-benchmarks
+├── dbg/                         diagnostic probes
+├── dev_tests/                   oracle dumps and hardware integration tests
+├── internal.zig                 lazy internal module index for dev tools
 ├── model_registry.zig           architecture detection & VTable registry
 ├── engine/
 │   ├── engine_loop.zig          request admission, continuous batching, lifecycle

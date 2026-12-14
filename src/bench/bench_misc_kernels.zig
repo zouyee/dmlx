@@ -135,7 +135,7 @@ pub fn main() !void {
 
     // --- add+rmsNorm cluster as in forwardTokens: add bf16 -> astype f32 ->
     // rmsNorm -> astype bf16 (two arrays out) vs the fused custom kernel ---
-    const qwen38 = @import("models/qwen38.zig");
+    const qwen38 = @import("dmlx_internal").models.qwen38;
     {
         pending.clearRetainingCapacity();
         const h = try random.normal(ctx, &[_]i32{ 1, 1, 5120 }, .bfloat16, 0.0, 0.02, null);

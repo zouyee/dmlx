@@ -35,7 +35,7 @@ const random = @import("mlx").random;
 const quantize_mod = @import("mlx").quantize;
 const eval_mod = @import("mlx").eval;
 
-const verify_qmm = @import("models/verify_qmm.zig");
+const verify_qmm = @import("dmlx_internal").models.verify_qmm;
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;

@@ -13,7 +13,7 @@ const c = @import("mlx").c;
 const array_mod = @import("mlx").array;
 const ops = @import("mlx").ops;
 const random = @import("mlx").random;
-const gdn = @import("models/qwen38_gdn.zig");
+const gdn = @import("dmlx_internal").models.qwen38_gdn;
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;

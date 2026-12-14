@@ -12,7 +12,7 @@ const array_mod = @import("mlx").array;
 const ops = @import("mlx").ops;
 const random = @import("mlx").random;
 const fast_mod = @import("mlx").fast;
-const gdn = @import("models/qwen38_gdn.zig");
+const gdn = @import("dmlx_internal").models.qwen38_gdn;
 const activations = @import("mlx").activations;
 
 const Array = array_mod.Array;
@@ -154,7 +154,7 @@ pub fn main() !void {
     // Sum of parts vs the serving per-layer cost (DMLX_LAYER_PROF). One
     // layer's weights, L rows, v8 qmm for projections/out_proj/MLP.
     const quantize_mod = @import("mlx").quantize;
-    const qmm_v8 = @import("models/qwen38_qmm_v8.zig");
+    const qmm_v8 = @import("dmlx_internal").models.qwen38_qmm_v8;
     const HID: i32 = 5120;
     const INTER: i32 = 17408;
     const HK: i32 = 16;
