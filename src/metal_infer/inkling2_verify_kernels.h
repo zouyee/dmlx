@@ -1832,6 +1832,349 @@ kernel void ink2_rel_tree_sdpa_gqa3_coop_split(
     }
 }
 
+// Hardware FP32 MMA cooperative split-K tree SDPA for Inkling2 GQA=3, HD=128, L<=8.
+// Grid: (1, NKV, n_splits), TG: (96, 1, 1) — 3 simdgroups (sg=0..2 -> GQA heads h0+sg),
+// each computing all L<=8 tree nodes simultaneously via BQ=8 x BK=16 FP32 MMA.
+kernel void ink2_rel_tree_sdpa_gqa3_coop_split_mma(
+    const device float* Q          [[buffer(0)]],  // [NH, L, HD] f32
+    const device float* REL        [[buffer(1)]],  // [L, NH, DREL] f32
+    const device bfloat16_t* CK    [[buffer(2)]],  // [NKV, cap, HD] bf16
+    const device bfloat16_t* CV    [[buffer(3)]],  // [NKV, cap, HD] bf16
+    const device bfloat16_t* TK    [[buffer(4)]],  // [NKV, L, HD] bf16
+    const device bfloat16_t* TV    [[buffer(5)]],  // [NKV, L, HD] bf16
+    const device bfloat16_t* RJ    [[buffer(6)]],  // [DREL, R] bf16
+    const device bfloat16_t* QRG   [[buffer(7)]],  // [L, qrg_stride] bf16
+    const device uint* tree_prm    [[buffer(8)]],  // [2*MAX_L]: depth[0..7], anc_mask[8..15]
+    device float* part_m           [[buffer(9)]],  // [L, NH, n_splits] f32
+    device float* part_l           [[buffer(10)]], // [L, NH, n_splits] f32
+    device float* part_o           [[buffer(11)]], // [L, NH, n_splits, HD] f32
+    constant uint* params          [[buffer(12)]], // [0..14 same as gqa3, 15: n_splits, 16: prefix_len, 17: prefix_cap]
+    const device bfloat16_t* PK    [[buffer(13)]], // [NKV, prefix_cap, HD] bf16
+    const device bfloat16_t* PV    [[buffer(14)]], // [NKV, prefix_cap, HD] bf16
+    uint tid                       [[thread_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]],
+    uint sg                        [[simdgroup_index_in_threadgroup]],
+    uint3 tgid                     [[threadgroup_position_in_grid]]
+) {
+    constexpr uint MAX_L = 8u;
+    constexpr uint GQA = 3u;
+    constexpr uint HD = 128u;
+    constexpr uint DF = HD / 8u;   // 16
+    constexpr uint BK = 16u;
+    constexpr uint KT = BK / 8u;   // 2
+    constexpr uint LDK = HD + 8u;  // 136
+    constexpr uint NT = 96u;
+    constexpr uint NV = (BK * (HD / 4u) + NT - 1u) / NT; // 6
+
+    const uint NH = params[0];
+    const uint DREL = params[3];
+    const uint R = params[4];
+    const uint L = params[5];
+    const uint cap = params[6];
+    const uint cache_start = params[7];
+    const uint offset = params[8];
+    const uint window = params[9];
+    const uint qrg_stride = params[10];
+    const uint sink_off = params[12];
+    const float scale = as_type<float>(params[13]);
+    const uint is_local = params[14];
+    const uint n_splits = params[15];
+    const uint prefix_len = params[16];
+    const uint prefix_cap = params[17];
+
+    const uint kvh = tgid.y;
+    const uint sp = tgid.z;
+    const uint h = kvh * GQA + sg;
+
+    const uint qid = lane >> 2u;
+    const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
+    const uint fn = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
+    const bool row_ok = (fm < L);
+    const uint r_clamped = min(fm, L - 1u);
+
+    const uint depth_r = tree_prm[r_clamped];
+    const uint anc_mask = tree_prm[MAX_L + r_clamped];
+    const uint pos_r = offset + depth_r;
+    const uint key_from_r = (window > 0u && pos_r + 1u > window) ? (pos_r + 1u - window) : 0u;
+
+    const uint min_key_from = (window > 0u && offset + 1u > window) ? (offset + 1u - window) : 0u;
+    const uint max_key_from = (window > 0u && offset + L > window) ? (offset + L - window) : 0u;
+    const uint comm_start = min_key_from < offset ? (min_key_from - cache_start) : 0u;
+    const uint n_union = min_key_from < offset ? (offset - min_key_from) : 0u;
+    const uint n_far_all = (offset > R && offset - R > min_key_from) ? (offset - R - min_key_from) : 0u;
+
+    const uint chunk = (n_union + n_splits - 1u) / n_splits;
+    const uint c_beg = sp * chunk;
+    const uint c_end = min(c_beg + chunk, n_union);
+
+    const float q_scale = scale * M_LOG2E_F;
+    const device float* qrow = Q + (ulong(h) * ulong(L) + ulong(r_clamped)) * ulong(HD) + fn;
+    simdgroup_matrix<float, 8, 8> qf[DF];
+    simdgroup_matrix<float, 8, 8> of[DF];
+    #pragma clang loop unroll(full)
+    for (uint d = 0u; d < DF; ++d) {
+        qf[d].thread_elements()[0] = q_scale * qrow[d * 8u];
+        qf[d].thread_elements()[1] = q_scale * qrow[d * 8u + 1u];
+        of[d] = simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    float m;
+    float l;
+    if (sp == 0u) {
+        m = float(QRG[ulong(r_clamped) * ulong(qrg_stride) + ulong(sink_off) + h]) * M_LOG2E_F;
+        l = 1.0f;
+    } else {
+        m = -INFINITY;
+        l = 0.0f;
+    }
+
+    threadgroup bfloat16_t K_sm[BK * LDK];
+    threadgroup bfloat16_t V_sm[BK * LDK];
+    const device bfloat16_t* ckp = CK + ulong(kvh) * ulong(cap) * ulong(HD);
+    const device bfloat16_t* cvp = CV + ulong(kvh) * ulong(cap) * ulong(HD);
+    const device bfloat16_t* pkp = PK + ulong(kvh) * ulong(prefix_cap) * ulong(HD);
+    const device bfloat16_t* pvp = PV + ulong(kvh) * ulong(prefix_cap) * ulong(HD);
+
+    // Software-pipelined prefetch of the first BK=16 K/V tile.
+    vec<bfloat16_t, 4> kpre[NV];
+    vec<bfloat16_t, 4> vpre[NV];
+    if (c_beg < c_end) {
+        const uint cnt0 = min(BK, c_end - c_beg);
+        #pragma clang loop unroll(full)
+        for (uint n = 0u; n < NV; ++n) {
+            const uint i = tid + n * NT;
+            const uint row = i >> 5u;
+            const uint col = i & 31u;
+            if (row < cnt0) {
+                const uint idx = comm_start + c_beg + row;
+                kpre[n] = ((const device vec<bfloat16_t, 4>*)ink2_kv_row(pkp, ckp, prefix_len, idx, HD))[col];
+                vpre[n] = ((const device vec<bfloat16_t, 4>*)ink2_kv_row(pvp, cvp, prefix_len, idx, HD))[col];
+            } else {
+                kpre[n] = vec<bfloat16_t, 4>(0);
+                vpre[n] = vec<bfloat16_t, 4>(0);
+            }
+        }
+    }
+
+    for (uint t0 = c_beg; t0 < c_end; t0 += BK) {
+        const uint cnt = min(BK, c_end - t0);
+        const uint next_t0 = t0 + BK;
+        const bool has_next = (next_t0 < c_end);
+        const uint next_cnt = has_next ? min(BK, c_end - next_t0) : 0u;
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint n = 0u; n < NV; ++n) {
+            const uint i = tid + n * NT;
+            const uint row = i >> 5u;
+            const uint col = i & 31u;
+            if (row < BK) {
+                *((threadgroup vec<bfloat16_t, 4>*)(K_sm + row * LDK + col * 4u)) = kpre[n];
+                *((threadgroup vec<bfloat16_t, 4>*)(V_sm + row * LDK + col * 4u)) = vpre[n];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Issue next tile DRAM loads while ALU executes current tile MMA.
+        if (has_next) {
+            #pragma clang loop unroll(full)
+            for (uint n = 0u; n < NV; ++n) {
+                const uint i = tid + n * NT;
+                const uint row = i >> 5u;
+                const uint col = i & 31u;
+                if (row < next_cnt) {
+                    const uint idx = comm_start + next_t0 + row;
+                    kpre[n] = ((const device vec<bfloat16_t, 4>*)ink2_kv_row(pkp, ckp, prefix_len, idx, HD))[col];
+                    vpre[n] = ((const device vec<bfloat16_t, 4>*)ink2_kv_row(pvp, cvp, prefix_len, idx, HD))[col];
+                } else {
+                    kpre[n] = vec<bfloat16_t, 4>(0);
+                    vpre[n] = vec<bfloat16_t, 4>(0);
+                }
+            }
+        }
+
+        simdgroup_matrix<float, 8, 8> sf[KT];
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < KT; ++t) sf[t] = simdgroup_matrix<float, 8, 8>(0.0f);
+
+        #pragma clang loop unroll(full)
+        for (uint d = 0u; d < DF; ++d) {
+            #pragma clang loop unroll(full)
+            for (uint t = 0u; t < KT; ++t) {
+                simdgroup_matrix<float, 8, 8> kf;
+                kf.thread_elements()[0] = float(K_sm[(t * 8u + fn) * LDK + d * 8u + fm]);
+                kf.thread_elements()[1] = float(K_sm[(t * 8u + fn + 1u) * LDK + d * 8u + fm]);
+                simdgroup_multiply_accumulate(sf[t], qf[d], kf, sf[t]);
+            }
+        }
+
+        const bool tile_all_fast = (cnt == BK) && (min_key_from + t0 >= max_key_from) && (t0 + cnt <= n_far_all);
+        if (!tile_all_fast) {
+            const device float* rel_p = REL + (ulong(r_clamped) * ulong(NH) + ulong(h)) * ulong(DREL);
+            #pragma clang loop unroll(full)
+            for (uint t = 0u; t < KT; ++t) {
+                #pragma clang loop unroll(full)
+                for (uint c = 0u; c < 2u; ++c) {
+                    const uint u = t * 8u + fn + c;
+                    if (u >= cnt) {
+                        sf[t].thread_elements()[c] = -INFINITY;
+                    } else {
+                        const uint key_pos = min_key_from + t0 + u;
+                        if (key_pos < key_from_r) {
+                            sf[t].thread_elements()[c] = -INFINITY;
+                        } else {
+                            const uint dist = pos_r - key_pos;
+                            if (dist < R) {
+                                float bias = 0.0f;
+                                for (uint dr = 0u; dr < DREL; ++dr) {
+                                    bias += rel_p[dr] * float(RJ[ulong(dr) * ulong(R) + dist]);
+                                }
+                                if (is_local) bias = float(bfloat16_t(bias));
+                                sf[t].thread_elements()[c] += bias * M_LOG2E_F;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        float tile_m = -INFINITY;
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < KT; ++t) {
+            tile_m = max(tile_m, max(sf[t].thread_elements()[0], sf[t].thread_elements()[1]));
+        }
+        tile_m = max(tile_m, simd_shuffle_xor(tile_m, 1u));
+        tile_m = max(tile_m, simd_shuffle_xor(tile_m, 8u));
+
+        const float nm = max(m, tile_m);
+        const float f = (nm > -1e30f && m > -1e30f) ? exp2(m - nm) : 0.0f;
+        float tile_l = 0.0f;
+        simdgroup_matrix<float, 8, 8> pf[KT];
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < KT; ++t) {
+            const float p0 = (nm > -1e30f) ? exp2(sf[t].thread_elements()[0] - nm) : 0.0f;
+            const float p1 = (nm > -1e30f) ? exp2(sf[t].thread_elements()[1] - nm) : 0.0f;
+            pf[t].thread_elements()[0] = p0;
+            pf[t].thread_elements()[1] = p1;
+            tile_l += p0 + p1;
+        }
+        tile_l += simd_shuffle_xor(tile_l, 1u);
+        tile_l += simd_shuffle_xor(tile_l, 8u);
+        m = nm;
+        l = l * f + tile_l;
+
+        #pragma clang loop unroll(full)
+        for (uint d = 0u; d < DF; ++d) {
+            of[d].thread_elements()[0] *= f;
+            of[d].thread_elements()[1] *= f;
+        }
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < KT; ++t) {
+            #pragma clang loop unroll(full)
+            for (uint d = 0u; d < DF; ++d) {
+                simdgroup_matrix<float, 8, 8> vf;
+                const vec<bfloat16_t, 2> vv = *((const threadgroup vec<bfloat16_t, 2>*)(V_sm + (t * 8u + fm) * LDK + d * 8u + fn));
+                vf.thread_elements()[0] = float(vv[0]);
+                vf.thread_elements()[1] = float(vv[1]);
+                simdgroup_multiply_accumulate(of[d], pf[t], vf, of[d]);
+            }
+        }
+    }
+
+    // Tree self/ancestor tokens (L <= 8) processed on split 0 via single 8x8 MMA tile.
+    if (sp == 0u) {
+        const device bfloat16_t* tkp = TK + ulong(kvh) * ulong(L) * ulong(HD);
+        const device bfloat16_t* tvp = TV + ulong(kvh) * ulong(L) * ulong(HD);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < 8u * (HD / 4u); i += NT) {
+            const uint row = i >> 5u;
+            const uint col = i & 31u;
+            if (row < L) {
+                *((threadgroup vec<bfloat16_t, 4>*)(K_sm + row * LDK + col * 4u)) =
+                    ((const device vec<bfloat16_t, 4>*)(tkp + ulong(row) * ulong(HD)))[col];
+                *((threadgroup vec<bfloat16_t, 4>*)(V_sm + row * LDK + col * 4u)) =
+                    ((const device vec<bfloat16_t, 4>*)(tvp + ulong(row) * ulong(HD)))[col];
+            } else {
+                *((threadgroup vec<bfloat16_t, 4>*)(K_sm + row * LDK + col * 4u)) = vec<bfloat16_t, 4>(0);
+                *((threadgroup vec<bfloat16_t, 4>*)(V_sm + row * LDK + col * 4u)) = vec<bfloat16_t, 4>(0);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_matrix<float, 8, 8> sf = simdgroup_matrix<float, 8, 8>(0.0f);
+        #pragma clang loop unroll(full)
+        for (uint d = 0u; d < DF; ++d) {
+            simdgroup_matrix<float, 8, 8> kf;
+            kf.thread_elements()[0] = float(K_sm[fn * LDK + d * 8u + fm]);
+            kf.thread_elements()[1] = float(K_sm[(fn + 1u) * LDK + d * 8u + fm]);
+            simdgroup_multiply_accumulate(sf, qf[d], kf, sf);
+        }
+
+        const device float* rel_p = REL + (ulong(r_clamped) * ulong(NH) + ulong(h)) * ulong(DREL);
+        #pragma clang loop unroll(full)
+        for (uint c = 0u; c < 2u; ++c) {
+            const uint k = fn + c;
+            if (k >= L || ((anc_mask >> k) & 1u) == 0u) {
+                sf.thread_elements()[c] = -INFINITY;
+            } else {
+                const uint depth_k = tree_prm[k];
+                const uint dist = depth_r - depth_k;
+                if (window > 0u && dist >= window) {
+                    sf.thread_elements()[c] = -INFINITY;
+                } else if (dist < R) {
+                    float bias = 0.0f;
+                    for (uint dr = 0u; dr < DREL; ++dr) {
+                        bias += rel_p[dr] * float(RJ[ulong(dr) * ulong(R) + dist]);
+                    }
+                    if (is_local) bias = float(bfloat16_t(bias));
+                    sf.thread_elements()[c] += bias * M_LOG2E_F;
+                }
+            }
+        }
+
+        float tile_m = max(sf.thread_elements()[0], sf.thread_elements()[1]);
+        tile_m = max(tile_m, simd_shuffle_xor(tile_m, 1u));
+        tile_m = max(tile_m, simd_shuffle_xor(tile_m, 8u));
+        const float nm = max(m, tile_m);
+        const float f = (nm > -1e30f && m > -1e30f) ? exp2(m - nm) : 0.0f;
+        simdgroup_matrix<float, 8, 8> pf;
+        const float p0 = (nm > -1e30f) ? exp2(sf.thread_elements()[0] - nm) : 0.0f;
+        const float p1 = (nm > -1e30f) ? exp2(sf.thread_elements()[1] - nm) : 0.0f;
+        pf.thread_elements()[0] = p0;
+        pf.thread_elements()[1] = p1;
+        float tile_l = p0 + p1;
+        tile_l += simd_shuffle_xor(tile_l, 1u);
+        tile_l += simd_shuffle_xor(tile_l, 8u);
+        m = nm;
+        l = l * f + tile_l;
+
+        #pragma clang loop unroll(full)
+        for (uint d = 0u; d < DF; ++d) {
+            of[d].thread_elements()[0] *= f;
+            of[d].thread_elements()[1] *= f;
+            simdgroup_matrix<float, 8, 8> vf;
+            const vec<bfloat16_t, 2> vv = *((const threadgroup vec<bfloat16_t, 2>*)(V_sm + fm * LDK + d * 8u + fn));
+            vf.thread_elements()[0] = float(vv[0]);
+            vf.thread_elements()[1] = float(vv[1]);
+            simdgroup_multiply_accumulate(of[d], pf, vf, of[d]);
+        }
+    }
+
+    if (row_ok) {
+        const ulong pidx = (ulong(fm) * ulong(NH) + ulong(h)) * ulong(n_splits) + ulong(sp);
+        if (fn == 0u) {
+            part_m[pidx] = (l > 0.0f && m > -1e30f) ? (m * M_LN2_F) : -FLT_MAX;
+            part_l[pidx] = l;
+        }
+        device float* po = part_o + pidx * ulong(HD) + fn;
+        #pragma clang loop unroll(full)
+        for (uint d = 0u; d < DF; ++d) {
+            po[d * 8u]      = of[d].thread_elements()[0];
+            po[d * 8u + 1u] = of[d].thread_elements()[1];
+        }
+    }
+}
+
 // Grid: (NH, L, 1), TG: (32, 1, 1)
 kernel void ink2_rel_tree_sdpa_combine(
     const device float* part_m     [[buffer(0)]],

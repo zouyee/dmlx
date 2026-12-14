@@ -2262,30 +2262,54 @@ kernel void q4_router_topk8_pack(
             slots |= (k << (4u * t));
         }
     }
-    uint active = (mask != 0u) ? 1u : 0u;
-    uint sg_pos = simd_prefix_exclusive_sum(active);
-    uint sg_sum = simd_sum(active);
-    threadgroup uint tg_sums[8], tg_off[8];
-    threadgroup uint tg_tot;
-    if (lane == 0u) tg_sums[sg] = sg_sum;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        uint v = (lane < 8u) ? tg_sums[lane] : 0u;
-        uint off = simd_prefix_exclusive_sum(v);
-        uint tot = simd_sum(v);
-        if (lane < 8u) tg_off[lane] = off;
-        if (lane == 0u) tg_tot = tot;
+    const uint cnt = popcount(mask);
+    const uint is_mma = (cnt >= 3u) ? 1u : 0u;
+    const uint is_qmv = (cnt == 1u || cnt == 2u) ? 1u : 0u;
+    const uint mma_sg_pos = simd_prefix_exclusive_sum(is_mma);
+    const uint mma_sg_sum = simd_sum(is_mma);
+    const uint qmv_sg_pos = simd_prefix_exclusive_sum(is_qmv);
+    const uint qmv_sg_sum = simd_sum(is_qmv);
+    threadgroup uint tg_mma_sums[8], tg_mma_off[8];
+    threadgroup uint tg_qmv_sums[8], tg_qmv_off[8];
+    threadgroup uint tg_mma_tot, tg_qmv_tot;
+    if (lane == 0u) {
+        tg_mma_sums[sg] = mma_sg_sum;
+        tg_qmv_sums[sg] = qmv_sg_sum;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (active) {
-        uint pos = tg_off[sg] + sg_pos;
+    if (sg == 0u) {
+        uint vm = (lane < 8u) ? tg_mma_sums[lane] : 0u;
+        uint om = simd_prefix_exclusive_sum(vm);
+        uint tm = simd_sum(vm);
+        uint vq = (lane < 8u) ? tg_qmv_sums[lane] : 0u;
+        uint oq = simd_prefix_exclusive_sum(vq);
+        uint tq = simd_sum(vq);
+        if (lane < 8u) {
+            tg_mma_off[lane] = om;
+            tg_qmv_off[lane] = oq;
+        }
+        if (lane == 0u) {
+            tg_mma_tot = tm;
+            tg_qmv_tot = tq;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (is_mma) {
+        uint pos = tg_mma_off[sg] + mma_sg_pos;
+        u_experts[pos] = tid;
+        u_masks[pos] = mask;
+        u_slots[pos] = slots;
+    } else if (is_qmv) {
+        uint pos = tg_mma_tot + tg_qmv_off[sg] + qmv_sg_pos;
         u_experts[pos] = tid;
         u_masks[pos] = mask;
         u_slots[pos] = slots;
     }
     if (tid == 0u) {
-        indirect_args[0] = 16u; indirect_args[1] = tg_tot; indirect_args[2] = 1u;
-        indirect_args[3] = 32u; indirect_args[4] = tg_tot; indirect_args[5] = 1u;
+        const uint tot = tg_mma_tot + tg_qmv_tot;
+        indirect_args[0] = 16u; indirect_args[1] = tg_mma_tot; indirect_args[2] = 1u;
+        indirect_args[3] = 32u; indirect_args[4] = tot;        indirect_args[5] = 1u;
+        indirect_args[6] = 64u; indirect_args[7] = tg_qmv_tot; indirect_args[8] = 1u;
     }
 }
 
@@ -2298,11 +2322,12 @@ kernel void q4_moe_gu_qmv(
     const device bfloat* sc_gu [[buffer(5)]],
     const device bfloat* bs_gu [[buffer(6)]],
     device bfloat* mid [[buffer(7)]],
+    const device uint* indirect_args [[buffer(8)]],
     uint3 tid3 [[thread_position_in_threadgroup]],
     uint3 tgid [[threadgroup_position_in_grid]])
 {
     const uint tid = tid3.x;
-    const uint u = tgid.y;
+    const uint u = indirect_args[1] + tgid.y;
     const uint e = u_experts[u];
     const uint sg = tid >> 5u;
     const uint lane = tid & 31u;

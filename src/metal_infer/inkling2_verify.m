@@ -120,6 +120,7 @@ typedef struct {
     id<MTLComputePipelineState> p_rel_tree_sdpa_gqa3;
     id<MTLComputePipelineState> p_rel_tree_sdpa_gqa3_split;
     id<MTLComputePipelineState> p_rel_tree_sdpa_gqa3_coop_split;
+    id<MTLComputePipelineState> p_rel_tree_sdpa_gqa3_coop_split_mma;
     id<MTLComputePipelineState> p_rel_tree_sdpa_combine;
     id<MTLComputePipelineState> p_moe_router_gemm;
     id<MTLComputePipelineState> p_moe_router_topk_plan;
@@ -473,6 +474,7 @@ Ink2NativeEngine *inkling2_native_create(const Ink2ModelDesc *desc) {
         eng->p_rel_tree_sdpa_gqa3 = make_pso(dev, lib, @"ink2_rel_tree_sdpa_gqa3");
         eng->p_rel_tree_sdpa_gqa3_split = make_pso(dev, lib, @"ink2_rel_tree_sdpa_gqa3_split");
         eng->p_rel_tree_sdpa_gqa3_coop_split = make_pso(dev, lib, @"ink2_rel_tree_sdpa_gqa3_coop_split");
+        eng->p_rel_tree_sdpa_gqa3_coop_split_mma = make_pso(dev, lib, @"ink2_rel_tree_sdpa_gqa3_coop_split_mma");
         eng->p_rel_tree_sdpa_combine = make_pso(dev, lib, @"ink2_rel_tree_sdpa_combine");
         eng->p_moe_router_gemm = make_pso(dev, lib, @"ink2_moe_router_gemm");
         eng->p_moe_router_topk_plan = make_pso(dev, lib, @"ink2_moe_router_topk_plan");
@@ -1136,6 +1138,7 @@ static void encode_visit(
         // tree nodes; at >= 3K context use 16 splits (128 TGs) to saturate all GPU cores
         // without the 8x DRAM bandwidth amplification of per-node split.
         const bool use_coop_split = (L > 1 && L <= 8 && vs->cache_offset >= 512 && eng->nh == eng->nkv * 3);
+        const bool use_coop_mma = (use_coop_split && eng->hd == 128 && eng->p_rel_tree_sdpa_gqa3_coop_split_mma != nil);
         const bool use_split = (!use_coop_split && vs->cache_offset >= 3072 && eng->nh == eng->nkv * 3);
         if (use_coop_split || use_split) {
             const uint32_t n_splits = (use_coop_split && vs->cache_offset >= 3072) ? 16u : 8u;
@@ -1144,7 +1147,8 @@ static void encode_visit(
             sprm[15] = n_splits;
             sprm[16] = prefix_len;
             sprm[17] = prefix_cap;
-            [enc setComputePipelineState:(use_coop_split ? eng->p_rel_tree_sdpa_gqa3_coop_split : eng->p_rel_tree_sdpa_gqa3_split)];
+            [enc setComputePipelineState:(use_coop_mma ? eng->p_rel_tree_sdpa_gqa3_coop_split_mma
+                : (use_coop_split ? eng->p_rel_tree_sdpa_gqa3_coop_split : eng->p_rel_tree_sdpa_gqa3_split))];
             [enc setBuffer:eng->buf_qt offset:0 atIndex:0];
             [enc setBuffer:eng->buf_rel offset:0 atIndex:1];
             [enc setBuffer:(ck.buf ? ck.buf : tp->tk) offset:(ck.buf ? ck.offset : 0) atIndex:2];
@@ -1160,7 +1164,10 @@ static void encode_visit(
             [enc setBytes:sprm length:sizeof(sprm) atIndex:12];
             [enc setBuffer:(pk.buf ? pk.buf : tp->tk) offset:(pk.buf ? pk.offset : 0) atIndex:13];
             [enc setBuffer:(pv.buf ? pv.buf : tp->tv) offset:(pv.buf ? pv.offset : 0) atIndex:14];
-            if (use_coop_split) {
+            if (use_coop_mma) {
+                [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)eng->nkv, (NSUInteger)n_splits)
+                    threadsPerThreadgroup:MTLSizeMake(96, 1, 1)];
+            } else if (use_coop_split) {
                 [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)eng->nkv, (NSUInteger)n_splits)
                     threadsPerThreadgroup:MTLSizeMake((NSUInteger)(L * 32), 1, 1)];
             } else {

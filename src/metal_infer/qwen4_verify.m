@@ -1292,6 +1292,18 @@ int qwen4_native_verify_tree(
             PROF_STAGE(p_router);
 
             if (S <= 8u) {
+                [enc setComputePipelineState:e->p_moe_gu_qmv];
+                [enc setBuffer:e->b_mixed offset:0 atIndex:0];
+                [enc setBuffer:e->b_u_experts offset:0 atIndex:1];
+                [enc setBuffer:e->b_u_masks offset:0 atIndex:2];
+                [enc setBuffer:e->b_u_slots offset:0 atIndex:3];
+                [enc setBuffer:lb->sw_gate_up.w.buf offset:lb->sw_gate_up.w.offset atIndex:4];
+                [enc setBuffer:lb->sw_gate_up.scales.buf offset:lb->sw_gate_up.scales.offset atIndex:5];
+                [enc setBuffer:lb->sw_gate_up.biases.buf offset:lb->sw_gate_up.biases.offset atIndex:6];
+                [enc setBuffer:e->b_moe_mid offset:0 atIndex:7];
+                [enc setBuffer:e->b_moe_indirect offset:0 atIndex:8];
+                [enc dispatchThreadgroupsWithIndirectBuffer:e->b_moe_indirect indirectBufferOffset:24 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
                 [enc setComputePipelineState:e->p_moe_gu_sg8];
                 [enc setBuffer:e->b_mixed offset:0 atIndex:0];
                 [enc setBuffer:e->b_u_experts offset:0 atIndex:1];
@@ -2097,6 +2109,18 @@ int qwen4_native_verify_tree_pair(
             [enc setBytes:&S length:sizeof(uint32_t) atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake(2, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             Q4_BARRIER(enc);
+
+            [enc setComputePipelineState:e->p_moe_gu_qmv];
+            [enc setBuffer:e->b_mixed offset:0 atIndex:0];
+            [enc setBuffer:e->b_u_experts offset:0 atIndex:1];
+            [enc setBuffer:e->b_u_masks offset:0 atIndex:2];
+            [enc setBuffer:e->b_u_slots offset:0 atIndex:3];
+            [enc setBuffer:lb->sw_gate_up.w.buf offset:lb->sw_gate_up.w.offset atIndex:4];
+            [enc setBuffer:lb->sw_gate_up.scales.buf offset:lb->sw_gate_up.scales.offset atIndex:5];
+            [enc setBuffer:lb->sw_gate_up.biases.buf offset:lb->sw_gate_up.biases.offset atIndex:6];
+            [enc setBuffer:e->b_moe_mid offset:0 atIndex:7];
+            [enc setBuffer:e->b_moe_indirect offset:0 atIndex:8];
+            [enc dispatchThreadgroupsWithIndirectBuffer:e->b_moe_indirect indirectBufferOffset:24 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
             [enc setComputePipelineState:e->p_moe_gu_sg8];
             [enc setBuffer:e->b_mixed offset:0 atIndex:0];
