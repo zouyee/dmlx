@@ -33,6 +33,7 @@ const safetensors_reader = @import("mlx").safetensors_reader;
 const loader = @import("qwen4_loader.zig");
 const hc_mod = @import("qwen4_hc.zig");
 const ple_mod = @import("qwen4_ple.zig");
+const two_seg_kv = @import("two_seg_kv.zig");
 const qsa_mod = @import("qwen4_qsa.zig");
 const paged_store_mod = @import("../kvcache/paged_ssd_store.zig");
 const qsa_paged = @import("qwen4_qsa_paged.zig");
@@ -2037,26 +2038,18 @@ pub const Qwen4FullAttn = struct {
                     defer vd.deinit();
                     break :blk_vd try ops.astype(ctx, vd, dt);
                 };
-            } else if (state.prefix_len > 0) {
-                const tail_len = kv_len - state.prefix_len;
-                var pk_v = try ops.slice(ctx, state.prefix_k.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.prefix_len, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                defer pk_v.deinit();
-                var pv_v = try ops.slice(ctx, state.prefix_v.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, state.prefix_len, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                defer pv_v.deinit();
-                if (tail_len > 0) {
-                    var tk_v = try ops.slice(ctx, state.k_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, tail_len, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                    defer tk_v.deinit();
-                    var tv_v = try ops.slice(ctx, state.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, tail_len, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                    defer tv_v.deinit();
-                    k_view = try shape_mod.concatenateAxis(ctx, &[_]Array{ pk_v, tk_v }, 2);
-                    v_view = try shape_mod.concatenateAxis(ctx, &[_]Array{ pv_v, tv_v }, 2);
-                } else {
-                    k_view = try ops.copy(ctx, pk_v);
-                    v_view = try ops.copy(ctx, pv_v);
-                }
             } else {
-                k_view = try ops.slice(ctx, state.k_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, kv_len, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
-                v_view = try ops.slice(ctx, state.v_cache.?, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ 1, self.n_kv_heads, kv_len, self.head_dim }, &[_]i32{ 1, 1, 1, 1 });
+                const seg = two_seg_kv.TwoSegKv(2, 1){
+                    .keys = state.k_cache,
+                    .values = state.v_cache,
+                    .prefix_keys = state.prefix_k,
+                    .prefix_values = state.prefix_v,
+                    .prefix_len = state.prefix_len,
+                    .len = kv_len,
+                };
+                const pair = try seg.materializeAll(ctx);
+                k_view = pair.k;
+                v_view = pair.v;
             }
             defer k_view.deinit();
             defer v_view.deinit();

@@ -14,32 +14,18 @@
 
 #include "qwen4_verify.h"
 #include "qwen4_verify_kernels.h"
+#import "metal_common.h"
 
 #define Q4_MAX_LAYERS 48
 #define Q4_MAX_GDN 36
 #define Q4_MAX_FULL 16
 #define Q4_MAX_L 64
 #define Q4_MAX_PREFILL 64
-#define Q4_PAGE_SIZE 16384ULL
+#define Q4_PAGE_SIZE DMLX_PAGE_SIZE_16K
 
-typedef struct {
-    id<MTLBuffer> buf;
-    NSUInteger offset;
-} Q4BufSlice;
-
-typedef struct {
-    const void *ptr;
-    size_t nbytes;
-    Q4BufSlice slice;
-} Q4CachedSlice;
-
-typedef struct {
-    Q4BufSlice w;
-    Q4BufSlice scales;
-    Q4BufSlice biases;
-    int32_t k;
-    int32_t n;
-} Q4Q4Buf;
+typedef DmlxBufSlice Q4BufSlice;
+typedef DmlxCachedBufSlice Q4CachedSlice;
+typedef DmlxQ4Buf Q4Q4Buf;
 
 typedef struct {
     Q4BufSlice hc_norm;
@@ -89,28 +75,12 @@ typedef struct {
     id<MTLBuffer> v;      // [8, 32, 128] f32
 } Q4GdnReplay;
 
-static Q4BufSlice wrap_ptr(id<MTLDevice> dev, const void *ptr, size_t nbytes, NSMutableArray *res_list) {
-    Q4BufSlice s = { nil, 0 };
-    if (!ptr || nbytes == 0) return s;
-    uintptr_t addr = (uintptr_t)ptr;
-    uintptr_t base = addr & ~(uintptr_t)(Q4_PAGE_SIZE - 1ULL);
-    NSUInteger off = (NSUInteger)(addr - base);
-    size_t len = ((off + nbytes) + Q4_PAGE_SIZE - 1ULL) & ~(size_t)(Q4_PAGE_SIZE - 1ULL);
-    s.buf = [dev newBufferWithBytesNoCopy:(void *)base
-                                   length:len
-                                  options:MTLResourceStorageModeShared
-                              deallocator:nil];
-    s.offset = off;
-    if (s.buf && res_list) [res_list addObject:s.buf];
-    return s;
+static inline Q4BufSlice wrap_ptr(id<MTLDevice> dev, const void *ptr, size_t nbytes, NSMutableArray *res_list) {
+    return dmlx_wrap_ptr(dev, ptr, nbytes, res_list);
 }
 
-static Q4BufSlice wrap_cached(id<MTLDevice> dev, Q4CachedSlice *c, const void *ptr, size_t nbytes) {
-    if (c->slice.buf && c->ptr == ptr && c->nbytes == nbytes) return c->slice;
-    c->slice = wrap_ptr(dev, ptr, nbytes, nil);
-    c->ptr = ptr;
-    c->nbytes = nbytes;
-    return c->slice;
+static inline Q4BufSlice wrap_cached(id<MTLDevice> dev, Q4CachedSlice *c, const void *ptr, size_t nbytes) {
+    return dmlx_wrap_cached(dev, c, ptr, nbytes);
 }
 
 static int wrap_q4(id<MTLDevice> dev, const Qwen4Q4View *v, Q4Q4Buf *out, NSMutableArray *rl) {
@@ -318,19 +288,8 @@ static int wrap_ple(id<MTLDevice> dev, const Qwen4PleDesc *v, Q4PleBuf *out, NSM
 @implementation Qwen4NativeEngineImpl
 @end
 
-static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name) {
-    id<MTLFunction> fn = [lib newFunctionWithName:name];
-    if (!fn) {
-        fprintf(stderr, "[qwen4_verify] missing Metal function: %s\n", [name UTF8String]);
-        return nil;
-    }
-    NSError *err = nil;
-    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-    if (!pso) {
-        fprintf(stderr, "[qwen4_verify] pipeline error for %s: %s\n",
-                [name UTF8String], err ? [[err localizedDescription] UTF8String] : "unknown");
-    }
-    return pso;
+static inline id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name) {
+    return dmlx_make_pso(dev, lib, [name UTF8String], "qwen4_verify");
 }
 
 static id<MTLBuffer> alloc_buf(id<MTLDevice> dev, NSUInteger len, MTLResourceOptions opts, NSMutableArray *rl) {
@@ -468,7 +427,14 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
         if (!queue) return NULL;
 
         MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-        opts.fastMathEnabled = NO;
+        if (@available(macOS 15.0, *)) {
+            opts.mathMode = MTLMathModeSafe;
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+        }
         NSError *err = nil;
         NSString *src = [NSString stringWithUTF8String:kQwen4VerifyMetalSource];
         id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
@@ -690,17 +656,7 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
         }
 
         if (@available(macOS 15.0, *)) {
-            MTLResidencySetDescriptor *rdesc = [[MTLResidencySetDescriptor alloc] init];
-            rdesc.initialCapacity = [rl count];
-            NSError *rerr = nil;
-            id<MTLResidencySet> rset = [dev newResidencySetWithDescriptor:rdesc error:&rerr];
-            if (rset) {
-                for (id<MTLAllocation> alloc in rl) [rset addAllocation:alloc];
-                [rset commit];
-                [rset requestResidency];
-                [queue addResidencySet:rset];
-                e->residency_set = rset;
-            }
+            e->residency_set = dmlx_create_residency_set(dev, rl, queue, "qwen4_native");
         }
 
         return (Qwen4NativeEngine *)CFBridgingRetain(e);
@@ -712,11 +668,8 @@ void qwen4_native_destroy(Qwen4NativeEngine *eng) {
     @autoreleasepool {
         Qwen4NativeEngineImpl *e = (__bridge Qwen4NativeEngineImpl *)eng;
         if (@available(macOS 15.0, *)) {
-            if (e->residency_set) {
-                [e->queue removeResidencySet:e->residency_set];
-                [e->residency_set endResidency];
-                e->residency_set = nil;
-            }
+            dmlx_destroy_residency_set(e->queue, e->residency_set);
+            e->residency_set = nil;
         }
         CFRelease(eng);
     }

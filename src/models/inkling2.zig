@@ -34,6 +34,7 @@ const ane_split_mod = @import("../metal_infer/ane_split.zig");
 const q38_nv = @import("../metal_infer/qwen38_verify.zig");
 const inkling2_paged_kv = @import("inkling2_paged_kv.zig");
 const paged_store_mod = @import("../kvcache/paged_ssd_store.zig");
+const two_seg_kv = @import("two_seg_kv.zig");
 
 const ink2_ane_qrg_mil = @embedFile("../metal_infer/inkling2_ane_qrg.mil");
 const ink2_ane_out_mil = @embedFile("../metal_infer/inkling2_ane_out.mil");
@@ -3178,15 +3179,8 @@ const VisitSnapshot = struct {
     }
 };
 /// New handle to the same immutable MLX array; no data is copied.
-pub fn retainArray(value: Array) !Array {
-    var handle = c.c.mlx_array_new();
-    errdefer _ = c.c.mlx_array_free(handle);
-    try c.check(c.c.mlx_array_set(&handle, value.inner));
-    return Array.fromHandle(handle);
-}
-fn retainOptional(value: ?Array) !?Array {
-    return if (value) |v| try retainArray(v) else null;
-}
+pub const retainArray = two_seg_kv.retainArray;
+const retainOptional = two_seg_kv.retainOptional;
 /// Cache arrays are replaced, never mutated, so a snapshot only retains them.
 fn snapshotVisit(cache: *const VisitCache) !VisitSnapshot {
     var result = VisitSnapshot{
@@ -3290,28 +3284,16 @@ fn kvView(ctx: EagerContext, cache: *const VisitCache, from: usize, to: usize) !
     const a = from - cache.start;
     const b = to - cache.start;
     if (cache.hasSharedPrefix()) {
-        const pl = cache.prefix_len;
-        if (b <= pl) {
-            const keys = try bufferRows(ctx, cache.prefix_keys.?, a, b);
-            errdefer keys.deinit();
-            return .{ .keys = keys, .values = try bufferRows(ctx, cache.prefix_values.?, a, b) };
-        }
-        if (a >= pl) {
-            const keys = try bufferRows(ctx, cache.keys.?, a - pl, b - pl);
-            errdefer keys.deinit();
-            return .{ .keys = keys, .values = try bufferRows(ctx, cache.values.?, a - pl, b - pl) };
-        }
-        const pk = try bufferRows(ctx, cache.prefix_keys.?, a, pl);
-        defer pk.deinit();
-        const pv = try bufferRows(ctx, cache.prefix_values.?, a, pl);
-        defer pv.deinit();
-        const tk = try bufferRows(ctx, cache.keys.?, 0, b - pl);
-        defer tk.deinit();
-        const tv = try bufferRows(ctx, cache.values.?, 0, b - pl);
-        defer tv.deinit();
-        const keys = try shape_mod.concatenateAxis(ctx, &.{ pk, tk }, 2);
-        errdefer keys.deinit();
-        return .{ .keys = keys, .values = try shape_mod.concatenateAxis(ctx, &.{ pv, tv }, 2) };
+        const seg = two_seg_kv.TwoSegKv(2, 1){
+            .keys = cache.keys,
+            .values = cache.values,
+            .prefix_keys = cache.prefix_keys,
+            .prefix_values = cache.prefix_values,
+            .prefix_len = @intCast(cache.prefix_len),
+            .len = @intCast(cache.len),
+        };
+        const pair = try seg.materializeRange(ctx, @intCast(a), @intCast(b));
+        return .{ .keys = pair.k, .values = pair.v };
     }
     if (cache.kv_quant[0]) |key_scales| {
         const q = cache.kv_quant;

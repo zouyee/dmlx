@@ -15,32 +15,18 @@
 #include "qwen38_verify.h"
 #include "qwen38_verify_kernels.h"
 #include "ane_split.h"
+#import "metal_common.h"
 
 #define MAX_LAYERS 64
 #define MAX_GDN 48
 #define MAX_ATTN 16
 #define MAX_L 8
 #define MAX_SPLITS 32
-#define PAGE_SIZE_16K 16384ULL
+#define PAGE_SIZE_16K DMLX_PAGE_SIZE_16K
 
-typedef struct {
-    id<MTLBuffer> buf;
-    NSUInteger offset;
-} BufSlice;
-
-typedef struct {
-    const void *ptr;
-    size_t nbytes;
-    BufSlice slice;
-} CachedBufSlice;
-
-typedef struct {
-    BufSlice w;
-    BufSlice scales;
-    BufSlice biases;
-    int32_t k;
-    int32_t n;
-} Q4Buf;
+typedef DmlxBufSlice BufSlice;
+typedef DmlxCachedBufSlice CachedBufSlice;
+typedef DmlxQ4Buf Q4Buf;
 
 typedef struct {
     int32_t is_attn;
@@ -281,37 +267,12 @@ typedef struct {
 @implementation Qwen38NativeEngineImpl
 @end
 
-static BufSlice wrap_tensor(id<MTLDevice> dev, Qwen38TensorView tv) {
-    BufSlice s = { nil, 0 };
-    if (!tv.ptr || tv.nbytes == 0) return s;
-    uintptr_t addr = (uintptr_t)tv.ptr;
-    uintptr_t base = addr & ~(PAGE_SIZE_16K - 1);
-    NSUInteger off = (NSUInteger)(addr - base);
-    NSUInteger len = (NSUInteger)((off + tv.nbytes + PAGE_SIZE_16K - 1) & ~(PAGE_SIZE_16K - 1));
-    id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:(void *)base
-                                             length:len
-                                            options:MTLResourceStorageModeShared
-                                        deallocator:nil];
-    if (b) {
-        s.buf = b;
-        s.offset = off;
-        return s;
-    }
-    // Fallback for tiny stack/heap buffers that cannot be page-wrapped
-    b = [dev newBufferWithBytes:tv.ptr length:tv.nbytes options:MTLResourceStorageModeShared];
-    s.buf = b;
-    s.offset = 0;
-    return s;
+static inline BufSlice wrap_tensor(id<MTLDevice> dev, Qwen38TensorView tv) {
+    return dmlx_wrap_ptr(dev, tv.ptr, tv.nbytes, nil);
 }
 
 static inline BufSlice wrap_cached(id<MTLDevice> dev, CachedBufSlice *c, const void *ptr, size_t nbytes) {
-    if (c->ptr == ptr && c->nbytes == nbytes && c->slice.buf != nil) {
-        return c->slice;
-    }
-    c->slice = wrap_tensor(dev, (Qwen38TensorView){ ptr, nbytes });
-    c->ptr = ptr;
-    c->nbytes = nbytes;
-    return c->slice;
+    return dmlx_wrap_cached(dev, c, ptr, nbytes);
 }
 
 static Q4Buf wrap_q4(id<MTLDevice> dev, Qwen38Q4View q) {
@@ -324,18 +285,8 @@ static Q4Buf wrap_q4(id<MTLDevice> dev, Qwen38Q4View q) {
     return qb;
 }
 
-static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, const char *name) {
-    NSError *err = nil;
-    id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
-    if (!fn) {
-        fprintf(stderr, "[qwen38_native] missing Metal function: %s\n", name);
-        return nil;
-    }
-    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-    if (!pso) {
-        fprintf(stderr, "[qwen38_native] pipeline error (%s): %s\n", name, [[err localizedDescription] UTF8String]);
-    }
-    return pso;
+static inline id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, const char *name) {
+    return dmlx_make_pso(dev, lib, name, "qwen38_native");
 }
 
 static void encode_qmm(

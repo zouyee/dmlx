@@ -14,6 +14,7 @@
 
 #include "inkling2_verify.h"
 #include "inkling2_verify_kernels.h"
+#import "metal_common.h"
 
 #define MAX_PHYS 24
 #define MAX_VISITS 48
@@ -22,26 +23,11 @@
 #define PF_MAX_TILES 192
 #define MAX_BLOCKS 8
 #define MAX_TAPS 4
-#define PAGE_SIZE_16K 16384ULL
+#define PAGE_SIZE_16K DMLX_PAGE_SIZE_16K
 
-typedef struct {
-    id<MTLBuffer> buf;
-    NSUInteger offset;
-} Ink2BufSlice;
-
-typedef struct {
-    const void *ptr;
-    size_t nbytes;
-    Ink2BufSlice slice;
-} Ink2CachedBufSlice;
-
-typedef struct {
-    Ink2BufSlice w;
-    Ink2BufSlice scales;
-    Ink2BufSlice biases;
-    int32_t k;
-    int32_t n;
-} Ink2Q4Buf;
+typedef DmlxBufSlice Ink2BufSlice;
+typedef DmlxCachedBufSlice Ink2CachedBufSlice;
+typedef DmlxQ4Buf Ink2Q4Buf;
 
 typedef struct {
     Ink2BufSlice w;
@@ -325,36 +311,12 @@ typedef struct {
 @implementation Ink2NativeEngineImpl
 @end
 
-static Ink2BufSlice wrap_tensor(id<MTLDevice> dev, Ink2TensorView tv) {
-    Ink2BufSlice s = { nil, 0 };
-    if (!tv.ptr || tv.nbytes == 0) return s;
-    uintptr_t addr = (uintptr_t)tv.ptr;
-    uintptr_t base = addr & ~(PAGE_SIZE_16K - 1);
-    NSUInteger off = (NSUInteger)(addr - base);
-    NSUInteger len = (NSUInteger)((off + tv.nbytes + PAGE_SIZE_16K - 1) & ~(PAGE_SIZE_16K - 1));
-    id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:(void *)base
-                                             length:len
-                                            options:MTLResourceStorageModeShared
-                                        deallocator:nil];
-    if (b) {
-        s.buf = b;
-        s.offset = off;
-        return s;
-    }
-    b = [dev newBufferWithBytes:tv.ptr length:tv.nbytes options:MTLResourceStorageModeShared];
-    s.buf = b;
-    s.offset = 0;
-    return s;
+static inline Ink2BufSlice wrap_tensor(id<MTLDevice> dev, Ink2TensorView tv) {
+    return dmlx_wrap_ptr(dev, tv.ptr, tv.nbytes, nil);
 }
 
 static inline Ink2BufSlice wrap_cached(id<MTLDevice> dev, Ink2CachedBufSlice *c, const void *ptr, size_t nbytes) {
-    if (c->ptr == ptr && c->nbytes == nbytes && c->slice.buf != nil) {
-        return c->slice;
-    }
-    c->slice = wrap_tensor(dev, (Ink2TensorView){ ptr, nbytes });
-    c->ptr = ptr;
-    c->nbytes = nbytes;
-    return c->slice;
+    return dmlx_wrap_cached(dev, c, ptr, nbytes);
 }
 
 static Ink2Q4Buf wrap_q4(id<MTLDevice> dev, Ink2Q4View q) {
@@ -407,19 +369,8 @@ static void add_nvfp4_residency(Ink2NativeEngineImpl *eng, Ink2Nvfp4Buf e) {
     add_buf_residency(eng, e.global_scale.buf);
 }
 
-static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name) {
-    NSError *err = nil;
-    id<MTLFunction> fn = [lib newFunctionWithName:name];
-    if (!fn) {
-        fprintf(stderr, "[inkling2_verify] missing MSL function: %s\n", [name UTF8String]);
-        return nil;
-    }
-    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-    if (!pso) {
-        fprintf(stderr, "[inkling2_verify] PSO error for %s: %s\n", [name UTF8String],
-                err ? [[err localizedDescription] UTF8String] : "unknown");
-    }
-    return pso;
+static inline id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name) {
+    return dmlx_make_pso(dev, lib, [name UTF8String], "inkling2_verify");
 }
 
 static inline uint32_t f32_bits(float v) {

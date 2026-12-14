@@ -15,22 +15,13 @@
 
 #include "dflash2_native.h"
 #include "dflash2_native_kernels.h"
+#import "metal_common.h"
 
 #define DF2_MAX_LAYERS 8
 #define DF2_MAX_SPLITS 32
 
-typedef struct {
-    __strong id<MTLBuffer> buf;
-    NSUInteger offset;
-} Df2BufSlice;
-
-typedef struct {
-    Df2BufSlice w;
-    Df2BufSlice scales;
-    Df2BufSlice biases;
-    int32_t k;
-    int32_t n;
-} Df2Q4;
+typedef DmlxBufSlice Df2BufSlice;
+typedef DmlxQ4Buf Df2Q4;
 
 typedef struct {
     Df2BufSlice base_kernel;
@@ -47,9 +38,7 @@ typedef struct {
 } Df2Layer;
 
 static inline double df2_now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
+    return dmlx_now_ms();
 }
 
 static inline uint32_t df2_f32_bits(float v) {
@@ -58,20 +47,8 @@ static inline uint32_t df2_f32_bits(float v) {
     return u;
 }
 
-static Df2BufSlice df2_wrap_view(id<MTLDevice> dev, Qwen38TensorView v) {
-    Df2BufSlice s = {nil, 0};
-    if (!v.ptr || v.nbytes == 0) return s;
-    const uintptr_t page = (uintptr_t)getpagesize();
-    const uintptr_t addr = (uintptr_t)v.ptr;
-    const uintptr_t aligned = addr & ~(page - 1);
-    const NSUInteger off = (NSUInteger)(addr - aligned);
-    const NSUInteger len = ((off + (NSUInteger)v.nbytes + (NSUInteger)page - 1) & ~((NSUInteger)page - 1));
-    s.buf = [dev newBufferWithBytesNoCopy:(void *)aligned
-                                   length:len
-                                  options:MTLResourceStorageModeShared
-                              deallocator:nil];
-    s.offset = off;
-    return s;
+static inline Df2BufSlice df2_wrap_view(id<MTLDevice> dev, Qwen38TensorView v) {
+    return dmlx_wrap_ptr(dev, v.ptr, v.nbytes, nil);
 }
 
 static BOOL df2_wrap_q4(id<MTLDevice> dev, Qwen38Q4View q, Df2Q4 *out) {
@@ -83,19 +60,8 @@ static BOOL df2_wrap_q4(id<MTLDevice> dev, Qwen38Q4View q, Df2Q4 *out) {
     return (out->w.buf != nil && out->scales.buf != nil && out->biases.buf != nil);
 }
 
-static id<MTLComputePipelineState> df2_make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name) {
-    id<MTLFunction> fn = [lib newFunctionWithName:name];
-    if (!fn) {
-        fprintf(stderr, "[dflash2_native] missing kernel: %s\n", name.UTF8String);
-        return nil;
-    }
-    NSError *err = nil;
-    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-    if (!pso) {
-        fprintf(stderr, "[dflash2_native] PSO failed for %s: %s\n",
-                name.UTF8String, err.localizedDescription.UTF8String);
-    }
-    return pso;
+static inline id<MTLComputePipelineState> df2_make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name) {
+    return dmlx_make_pso(dev, lib, name.UTF8String, "dflash2_native");
 }
 
 @interface DFlash2NativeEngineImpl : NSObject {
