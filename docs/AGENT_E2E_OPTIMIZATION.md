@@ -114,6 +114,13 @@ Different prompt lengths sit on opposite sides of the compute/bandwidth knee and
      - Keep `ane_split_prepare` serial — concurrent weight staging thrashes unified DRAM bandwidth.
      - Set the ANE split queue watchdog timeout high enough to cover full multi-layer chunk wall time (`>= 20s`, never `2s`): a short watchdog falsely triggers `error.AneSplitQueue` on `> 700`-token dense chunks and permanently disables ANE offload for the rest of the process lifetime.
    - **Two-step chunking (`forwardAneTwoStepChunk`)**: Overlap ANE dense projections of Half B with GPU attention/MoE of Half A using `MTLSharedEvent` synchronization, keeping ANE engines resident across requests.
+   - **Exact FP32 MMA SDPA in prefill & dense split-K verify (`simdgroup_matrix<float, 8, 8>`)**:
+     - Use software-pipelined `bfloat16_t` TG tiles (`ks`/`vs`) + streaming L1 `Q` (0 `qf` regs) + register-only `simd_shuffle_xor`/`fast::exp2` online softmax (zero TG score round-trip). On Qwen3.8 `2k_cold` (ANE mixer) this cut `-662 ms` (`6,010 -> 5,348 ms`) and `-25.5 ms` on `2k_warm`; on Qwen4 `2k_warm_decode`, sharing 1 cooperative K/V read across all 8 GQA heads × `S <= 8` verify rows (`q4_full_dense_tree_sdpa_split_mma`, 32× less KV traffic) boosted decode by `+11.9%`.
+     - **Proven Apple M4 anti-patterns**:
+       1. Never use FP16 `simdgroup_matrix<half, 8, 8>` for `P@V` (`half(p)` rounding flips greedy tokens).
+       2. Never add per-block `threadgroup_barrier`s on 4-token sparse/QSA blocks (128 barriers/TG regressed Qwen4 8K decode by `-14%`; keep L1-cached barrier-free reads).
+       3. Never split 128-bit `vec<half, 8>` loads into `half4` or hoist 16-entry dequant buffers in `sg32`/`sg40` QMMs (`+36–50%` regression), and never fuse 18-buffer multi-projection verify QMMs into a single branchy kernel (`-7–15%` verify regression).
+     - Pin static weight buffers with `MTLResidencySet` (macOS 15+) on every native Metal verify/prefill engine, and align short-cold chunk sizes (`40+40` vs `32+32+16` for `S <= 80`) to minimize full weight passes.
 
 ### 5.3. MoE Sorted-Dispatch Fusion & Progressive `CopyIndex`
 
