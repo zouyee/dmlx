@@ -3029,6 +3029,7 @@ kernel void ink2_commit_kv(
 
 // Greedy argmax and top-K keyed Gumbel-Max samplers are provided by metal_kernels_common.h.
 
+#define PF_MAX_L 64
 
 kernel void ink2_pf_weighted_rmsnorm_f32_qkv(
     const device float* x_in       [[buffer(0)]],

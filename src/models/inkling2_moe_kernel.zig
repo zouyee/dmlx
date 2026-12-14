@@ -859,11 +859,11 @@ const wide_down_source =
     \\      if (pos >= end) continue;
     \\      const int pair = rowmap[pos];
     \\      const float scale = gscale * rw[pair];
-    \\      device float* y = out + size_t(pair) * N + n0 + (int(sg) % (BN / SW)) * SW + fn;
+    \\      device bfloat* y = out + size_t(pair) * N + n0 + (int(sg) % (BN / SW)) * SW + fn;
     \\      #pragma clang loop unroll(full)
     \\      for (int j = 0; j < SW / 8; ++j) {
-    \\          y[j * 8] = acc[i * (SW / 8) + j].thread_elements()[0] * scale;
-    \\          y[j * 8 + 1] = acc[i * (SW / 8) + j].thread_elements()[1] * scale;
+    \\          y[j * 8] = bfloat(acc[i * (SW / 8) + j].thread_elements()[0] * scale);
+    \\          y[j * 8 + 1] = bfloat(acc[i * (SW / 8) + j].thread_elements()[1] * scale);
     \\      }
     \\  }
     \\
@@ -893,6 +893,7 @@ pub fn wideExperts(ctx: EagerContext, x: Array, indices: Array, weights: Array, 
         @mod(N2, wide_cols) != 0 or @mod(N, wide_cols) != 0 or (indices.dtype() != .int32 and indices.dtype() != .uint32) or weights.dtype() != .float32 or
         gate_up.global_scale.dtype() != .float32 or down.global_scale.dtype() != .float32 or E > 1024)
         return error.UnsupportedMoeShape;
+    const bk: i32 = wide_bk;
     if (wide_plan_kernel == null) wide_plan_kernel = try newKernelWithHeader(ctx.allocator, "dmlx_inkling_wide_plan", &.{"idx"}, &.{ "rowmap", "tile" }, wide_plan_source, "");
     if (wide_up_kernel == null) wide_up_kernel = try newKernelWithHeader(ctx.allocator, "dmlx_inkling_wide_up", &.{ "x", "w", "s", "g", "rowmap", "tile" }, &.{"act"}, wide_up_source, wide_header);
     if (wide_down_kernel == null) wide_down_kernel = try newKernelWithHeader(ctx.allocator, "dmlx_inkling_wide_down", &.{ "act", "w", "s", "g", "rowmap", "tile", "rw" }, &.{"out"}, wide_down_source, wide_header);
@@ -914,7 +915,7 @@ pub fn wideExperts(ctx: EagerContext, x: Array, indices: Array, weights: Array, 
         .{ .int = .{ "BM", wide_rows } },
         .{ .int = .{ "BN", wide_cols } },
         .{ .int = .{ "SW", wide_sg_cols } },
-        .{ .int = .{ "BK", wide_bk } },
+        .{ .int = .{ "BK", bk } },
         .{ .int = .{ "K", K } },
         .{ .int = .{ "N", N2 } },
         .{ .int = .{ "LW", laneWidth(K) } },
@@ -930,11 +931,11 @@ pub fn wideExperts(ctx: EagerContext, x: Array, indices: Array, weights: Array, 
         .{ .int = .{ "BM", wide_rows } },
         .{ .int = .{ "BN", wide_cols } },
         .{ .int = .{ "SW", wide_sg_cols } },
-        .{ .int = .{ "BK", wide_bk } },
+        .{ .int = .{ "BK", bk } },
         .{ .int = .{ "K", I } },
         .{ .int = .{ "N", N } },
     }, &.{
-        .{ .shape = &.{ P, N }, .dtype = c.c.MLX_FLOAT32 },
+        .{ .shape = &.{ P, N }, .dtype = c.c.MLX_BFLOAT16 },
     }, &out);
     return out[0];
 }
@@ -1881,17 +1882,33 @@ const pick_sum_source =
     \\  *((device bfloat4*)(out + size_t(row) * N + n)) = bfloat4(acc);
     \\
 ;
+const pick_sum_bf16_source =
+    \\  const uint n = thread_position_in_grid.x * 4;
+    \\  const uint row = thread_position_in_grid.y;
+    \\  if (n >= uint(N)) return;
+    \\  float4 acc = float4(0.0f);
+    \\  for (int k = 0; k < TOPK; ++k) acc += float4(*((const device bfloat4*)(picks + (size_t(row) * TOPK + k) * N + n)));
+    \\  *((device bfloat4*)(out + size_t(row) * N + n)) = bfloat4(acc);
+    \\
+;
 var pick_sum_kernel: ?c.c.mlx_fast_metal_kernel = null;
-/// `picks` [rows*top_k,N] f32 from `wideExperts` or `fewExperts`; returns the
+var pick_sum_bf16_kernel: ?c.c.mlx_fast_metal_kernel = null;
+/// `picks` [rows*top_k,N] f32 or bf16 from `wideExperts` or `fewExperts`; returns the
 /// bf16 sum of the top_k picks of each row, shaped `out_shape`.
 pub fn pickSum(ctx: EagerContext, picks: Array, top_k: usize, out_shape: []const c_int) !Array {
     const ps = picks.shape();
     const N: i32 = ps[1];
     const rows: i32 = @divExact(ps[0], @as(i32, @intCast(top_k)));
-    if (picks.dtype() != .float32 or @mod(N, 4) != 0) return error.UnsupportedMoeShape;
-    if (pick_sum_kernel == null) pick_sum_kernel = try newKernelWithHeader(ctx.allocator, "dmlx_inkling_pick_sum", &.{"picks"}, &.{"out"}, pick_sum_source, "");
+    if ((picks.dtype() != .float32 and picks.dtype() != .bfloat16) or @mod(N, 4) != 0) return error.UnsupportedMoeShape;
+    const kernel = if (picks.dtype() == .bfloat16) blk: {
+        if (pick_sum_bf16_kernel == null) pick_sum_bf16_kernel = try newKernelWithHeader(ctx.allocator, "dmlx_inkling_pick_sum_bf16", &.{"picks"}, &.{"out"}, pick_sum_bf16_source, "");
+        break :blk pick_sum_bf16_kernel.?;
+    } else blk: {
+        if (pick_sum_kernel == null) pick_sum_kernel = try newKernelWithHeader(ctx.allocator, "dmlx_inkling_pick_sum", &.{"picks"}, &.{"out"}, pick_sum_source, "");
+        break :blk pick_sum_kernel.?;
+    };
     var out: [1]Array = undefined;
-    try launchGroups(ctx, pick_sum_kernel.?, &.{picks}, .{ @divExact(N, 4), rows, 1 }, .{ @min(@divExact(N, 4), 256), 1, 1 }, &.{
+    try launchGroups(ctx, kernel, &.{picks}, .{ @divExact(N, 4), rows, 1 }, .{ @min(@divExact(N, 4), 256), 1, 1 }, &.{
         .{ .int = .{ "N", N } },
         .{ .int = .{ "TOPK", @intCast(top_k) } },
     }, &.{
