@@ -110,7 +110,9 @@ static inline void dmlx_argmax_part_impl(
     device int* part_idx,
     uint V,
     uint tid,
-    uint2 tgid
+    uint2 tgid,
+    threadgroup float* s_v,
+    threadgroup int* s_i
 ) {
     constexpr uint SHARDS = 16u;
     const uint shard = tgid.x;
@@ -131,8 +133,6 @@ static inline void dmlx_argmax_part_impl(
         int oi = simd_shuffle_down(bi, off);
         if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
     }
-    threadgroup float s_v[8];
-    threadgroup int s_i[8];
     const uint sg = tid >> 5;
     const uint lane = tid & 31u;
     if (lane == 0u) { s_v[sg] = bv; s_i[sg] = bi; }
@@ -160,7 +160,9 @@ kernel void dmlx_argmax_part_bf16(
     uint tid                        [[thread_index_in_threadgroup]],
     uint2 tgid                      [[threadgroup_position_in_grid]]
 ) {
-    dmlx_argmax_part_impl<bfloat16_t>(logits, part_val, part_idx, V_in[0], tid, tgid);
+    threadgroup float s_v[8];
+    threadgroup int s_i[8];
+    dmlx_argmax_part_impl<bfloat16_t>(logits, part_val, part_idx, V_in[0], tid, tgid, s_v, s_i);
 }
 
 kernel void dmlx_argmax_part_f32(
@@ -171,7 +173,9 @@ kernel void dmlx_argmax_part_f32(
     uint tid                        [[thread_index_in_threadgroup]],
     uint2 tgid                      [[threadgroup_position_in_grid]]
 ) {
-    dmlx_argmax_part_impl<float>(logits, part_val, part_idx, V_in[0], tid, tgid);
+    threadgroup float s_v[8];
+    threadgroup int s_i[8];
+    dmlx_argmax_part_impl<float>(logits, part_val, part_idx, V_in[0], tid, tgid, s_v, s_i);
 }
 
 kernel void dmlx_argmax_reduce(
@@ -201,7 +205,10 @@ static inline void dmlx_sample_topk_part_impl(
     uint V,
     uint K_in,
     uint tid,
-    uint2 tgid
+    uint2 tgid,
+    threadgroup float* sm_v,
+    threadgroup int* sm_i,
+    threadgroup int* sm_owner
 ) {
     constexpr uint SHARDS = 32u;
     const uint K = min(K_in, 32u);
@@ -232,14 +239,11 @@ static inline void dmlx_sample_topk_part_impl(
         }
     }
 
-    threadgroup float sm_v[2][8];
-    threadgroup int sm_i[2][8];
-    threadgroup int sm_owner[2][8];
     device float* ov = part_val + (row * SHARDS + shard) * 32u;
     device int* oi = part_idx + (row * SHARDS + shard) * 32u;
 
     for (uint k = 0u; k < K; ++k) {
-        const uint b = k & 1u;
+        const uint b = (k & 1u) * 8u;
         float cv = v0;
         int ci = i0;
         int co = int(tid);
@@ -249,15 +253,15 @@ static inline void dmlx_sample_topk_part_impl(
             int xo = simd_shuffle_down(co, off);
             if (xv > cv || (xv == cv && xi < ci)) { cv = xv; ci = xi; co = xo; }
         }
-        if (lane == 0u) { sm_v[b][sg] = cv; sm_i[b][sg] = ci; sm_owner[b][sg] = co; }
+        if (lane == 0u) { sm_v[b + sg] = cv; sm_i[b + sg] = ci; sm_owner[b + sg] = co; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float bv = sm_v[b][0];
-        int bi = sm_i[b][0];
-        int bo = sm_owner[b][0];
+        float bv = sm_v[b];
+        int bi = sm_i[b];
+        int bo = sm_owner[b];
         #pragma unroll
-        for (int s = 1; s < 8; ++s) {
-            if (sm_v[b][s] > bv || (sm_v[b][s] == bv && sm_i[b][s] < bi)) {
-                bv = sm_v[b][s]; bi = sm_i[b][s]; bo = sm_owner[b][s];
+        for (uint s = 1u; s < 8u; ++s) {
+            if (sm_v[b + s] > bv || (sm_v[b + s] == bv && sm_i[b + s] < bi)) {
+                bv = sm_v[b + s]; bi = sm_i[b + s]; bo = sm_owner[b + s];
             }
         }
         if (int(tid) == bo) {
@@ -278,7 +282,10 @@ kernel void dmlx_sample_topk_part_bf16(
     uint tid                        [[thread_index_in_threadgroup]],
     uint2 tgid                      [[threadgroup_position_in_grid]]
 ) {
-    dmlx_sample_topk_part_impl<bfloat16_t>(logits, part_val, part_idx, params[0], params[1], tid, tgid);
+    threadgroup float sm_v[16];
+    threadgroup int sm_i[16];
+    threadgroup int sm_owner[16];
+    dmlx_sample_topk_part_impl<bfloat16_t>(logits, part_val, part_idx, params[0], params[1], tid, tgid, sm_v, sm_i, sm_owner);
 }
 
 kernel void dmlx_sample_topk_part_f32(
@@ -289,7 +296,10 @@ kernel void dmlx_sample_topk_part_f32(
     uint tid                        [[thread_index_in_threadgroup]],
     uint2 tgid                      [[threadgroup_position_in_grid]]
 ) {
-    dmlx_sample_topk_part_impl<float>(logits, part_val, part_idx, params[0], params[1], tid, tgid);
+    threadgroup float sm_v[16];
+    threadgroup int sm_i[16];
+    threadgroup int sm_owner[16];
+    dmlx_sample_topk_part_impl<float>(logits, part_val, part_idx, params[0], params[1], tid, tgid, sm_v, sm_i, sm_owner);
 }
 
 static inline void dmlx_sample_topk_reduce_impl(
@@ -439,7 +449,13 @@ inline void dmlx_q4_bf16_qmm_tile_impl(
     const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
     const uint fn_ = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
     const uint kx = (fm >> 1u) * 8u + (fm & 1u) * 4u;
-    const device bfloat* x_base = x + kx;
+    const device bfloat* x0_p[NT];
+    const device bfloat* x1_p[NT];
+    #pragma unroll
+    for (int m = 0; m < NT; ++m) {
+        x0_p[m] = x + (size_t)min(m_base + (uint)m * 8u + fn_, M - 1u) * K + kx;
+        x1_p[m] = x + (size_t)min(m_base + (uint)m * 8u + fn_ + 1u, M - 1u) * K + kx;
+    }
 
     const int groups = int(K >> 6u);
     const int per = groups >> 2;
@@ -466,33 +482,36 @@ inline void dmlx_q4_bf16_qmm_tile_impl(
         const device uchar* w0 = w + r0_row * row_bytes + (long)g * 32;
         for (int qd = 0; qd < 2; ++qd) {
             const int kq = g * 64 + qd * 32;
-            simdgroup_matrix<bfloat, 8, 8> ma[NC][4];
-            #pragma unroll
-            for (int c = 0; c < NC; ++c) {
-                const uint wd = ((const device uint*)(w0 + (long)c * 8 * row_bytes + qd * 16))[fn_ >> 1u];
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const uint pr = ((wd >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
-                    ma[c][j].thread_elements()[0] = as_type<bfloat>(ushort(pr));
-                    ma[c][j].thread_elements()[1] = as_type<bfloat>(ushort(pr >> 16));
-                }
-            }
+            bfloat4 va[NT], vb[NT];
             #pragma unroll
             for (int m = 0; m < NT; ++m) {
-                const uint r0 = min(m_base + (uint)m * 8u + fn_, M - 1u);
-                const uint r1 = min(m_base + (uint)m * 8u + fn_ + 1u, M - 1u);
-                const bfloat4 va = *((const device bfloat4*)(x_base + (size_t)r0 * K + kq));
-                const bfloat4 vb = *((const device bfloat4*)(x_base + (size_t)r1 * K + kq));
-                xsum[m] += float2(float(va[0]) + float(va[1]) + float(va[2]) + float(va[3]),
-                                  float(vb[0]) + float(vb[1]) + float(vb[2]) + float(vb[3]));
+                va[m] = *((const device bfloat4*)(x0_p[m] + kq));
+                vb[m] = *((const device bfloat4*)(x1_p[m] + kq));
+                xsum[m] += float2(float(va[m][0]) + float(va[m][1]) + float(va[m][2]) + float(va[m][3]),
+                                  float(vb[m][0]) + float(vb[m][1]) + float(vb[m][2]) + float(vb[m][3]));
+            }
+            uint wd[NC];
+            #pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                wd[c] = ((const device uint*)(w0 + (long)c * 8 * row_bytes + qd * 16))[fn_ >> 1u];
+            }
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                simdgroup_matrix<bfloat, 8, 8> mb[NT];
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    simdgroup_matrix<bfloat, 8, 8> mb;
-                    mb.thread_elements()[0] = va[j];
-                    mb.thread_elements()[1] = vb[j];
+                for (int m = 0; m < NT; ++m) {
+                    mb[m].thread_elements()[0] = va[m][j];
+                    mb[m].thread_elements()[1] = vb[m][j];
+                }
+                #pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    simdgroup_matrix<bfloat, 8, 8> ma;
+                    const uint pr = ((wd[c] >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
+                    ma.thread_elements()[0] = as_type<bfloat>(ushort(pr));
+                    ma.thread_elements()[1] = as_type<bfloat>(ushort(pr >> 16));
                     #pragma unroll
-                    for (int c = 0; c < NC; ++c) {
-                        simdgroup_multiply_accumulate(acc[m][c], ma[c][j], mb, acc[m][c]);
+                    for (int m = 0; m < NT; ++m) {
+                        simdgroup_multiply_accumulate(acc[m][c], ma, mb[m], acc[m][c]);
                     }
                 }
             }
