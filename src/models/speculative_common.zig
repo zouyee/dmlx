@@ -318,6 +318,115 @@ pub fn observeDFlash2Decode(
     return true;
 }
 
+const mkdir_c = @cImport({
+    @cInclude("sys/stat.h");
+});
+
+pub fn tokensHash(ids: []const u32) u64 {
+    var h: u64 = 14695981039346656037;
+    for (ids) |t| {
+        h ^= t;
+        h *%= 1099511628211;
+    }
+    return h;
+}
+
+pub fn ensureDir(allocator: std.mem.Allocator, dir: []const u8) void {
+    var i: usize = 0;
+    while (i <= dir.len) : (i += 1) {
+        if (i != dir.len and dir[i] != '/') continue;
+        if (i == 0) continue;
+        const part_z = allocator.dupeZ(u8, dir[0..i]) catch return;
+        defer allocator.free(part_z);
+        _ = mkdir_c.mkdir(part_z.ptr, 0o755);
+    }
+}
+
+pub fn prefixCacheExists(dir: []const u8, tag: []const u8, ids: []const u32) bool {
+    var buf: [1024]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&buf, "{s}/{s}_{x:0>16}.safetensors", .{ dir, tag, tokensHash(ids) }) catch return false;
+    return std.c.access(path.ptr, 0) == 0;
+}
+
+pub fn savePrefixRows(
+    allocator: std.mem.Allocator,
+    dir: []const u8,
+    tag: []const u8,
+    ids: []const u32,
+    rows: Array,
+    include_tokens: bool,
+    also_write_latest: bool,
+) !void {
+    const mlx_io = @import("mlx").io;
+    ensureDir(allocator, dir);
+
+    var weights = std.StringHashMap(Array).init(allocator);
+    defer weights.deinit();
+    try weights.put("rows", rows);
+
+    var toks_arr: ?Array = null;
+    defer if (toks_arr) |a| a.deinit();
+    if (include_tokens) {
+        const toks_i32 = try allocator.alloc(i32, ids.len);
+        defer allocator.free(toks_i32);
+        for (ids, 0..) |t, j| toks_i32[j] = @intCast(t);
+        const arr = try Array.fromData(allocator, i32, toks_i32, &[_]i32{@intCast(toks_i32.len)});
+        errdefer arr.deinit();
+        try arr.eval();
+        toks_arr = arr;
+        try weights.put("tokens", arr);
+    }
+
+    var metadata = std.StringHashMap([]const u8).init(allocator);
+    defer metadata.deinit();
+
+    var buf: [1024]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&buf, "{s}/{s}_{x:0>16}.safetensors", .{ dir, tag, tokensHash(ids) });
+    try mlx_io.saveSafetensors(allocator, path, weights, metadata);
+
+    if (also_write_latest) {
+        const latest = try std.fmt.bufPrint(&buf, "{s}/{s}_latest.safetensors", .{ dir, tag });
+        mlx_io.saveSafetensors(allocator, latest, weights, metadata) catch |err| {
+            std.log.debug("speculative_common: failed to update {s}: {}", .{ latest, err });
+        };
+    }
+}
+
+pub fn loadPrefixRows(
+    allocator: std.mem.Allocator,
+    dir: []const u8,
+    tag: []const u8,
+    prefix_ids: []const u32,
+    verify_tokens: bool,
+) !Array {
+    const mlx_io = @import("mlx").io;
+    var buf: [1024]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&buf, "{s}/{s}_{x:0>16}.safetensors", .{ dir, tag, tokensHash(prefix_ids) });
+    if (std.c.access(path.ptr, 0) != 0) return error.FileNotFound;
+
+    var res = try mlx_io.loadSafetensors(allocator, path);
+    defer res.deinit(allocator);
+
+    var rows_it = res.weights.fetchRemove("rows") orelse return error.MissingRows;
+    defer allocator.free(rows_it.key);
+    errdefer rows_it.value.deinit();
+
+    if (verify_tokens) {
+        const toks_it = res.weights.fetchRemove("tokens") orelse return error.MissingTokens;
+        defer allocator.free(toks_it.key);
+        var toks = toks_it.value;
+        defer toks.deinit();
+        try toks.eval();
+        const slice = try toks.dataSlice(i32);
+        if (slice.len != prefix_ids.len) return error.PrefixMismatch;
+        for (slice, prefix_ids) |a, b| {
+            if (a < 0 or @as(u32, @intCast(a)) != b) return error.PrefixMismatch;
+        }
+    }
+    try rows_it.value.eval();
+    return rows_it.value;
+}
+
 test "speculative_common.selectVocabSplit: tier escalation and trail bypass" {
     try std.testing.expectEqual(vocab_split_fast, selectVocabSplit(100, &.{ 12, 4096 }));
     try std.testing.expectEqual(vocab_split_64k, selectVocabSplit(50000, &.{12}));

@@ -715,61 +715,41 @@ pub fn build(b: *std.Build) void {
     );
     run_tok_parity_step.dependOn(&run_tok_parity.step);
 
-    // --- Scratch: compiled GDN apply micro-benchmark (uncommitted) ---
-    const bench_compiled_gdn = b.addExecutable(.{
-        .name = "bench-compiled-gdn",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_compiled_gdn.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    bench_compiled_gdn.root_module.addImport("mlx", mlx_z_module);
-    const run_bench_compiled_gdn = b.addRunArtifact(bench_compiled_gdn);
-    if (b.args) |args| {
-        run_bench_compiled_gdn.addArgs(args);
+    // --- Micro-benchmarks and debug probes (MLX-only executables) ---
+    const mlx_tools = [_]MlxToolSpec{
+        .{ .name = "bench-compiled-gdn", .root = "src/bench_compiled_gdn.zig", .step = "run-bench-compiled-gdn", .desc = "Micro-benchmark compiled GDN step apply cost" },
+        .{ .name = "bench-qmm-shapes", .root = "src/bench/bench_qmm_shapes.zig", .step = "run-bench-qmm-shapes", .desc = "Micro-benchmark quantized matmul at real Qwen3.8 decode shapes" },
+        .{ .name = "bench-ffn-split", .root = "src/bench_ffn_split.zig", .step = "run-bench-ffn-split", .desc = "GPU FFN time for the ANE split estimate" },
+        .{ .name = "bench-verify-m", .root = "src/bench/bench_verify_m.zig", .step = "run-bench-verify-m", .desc = "Sweep quantized matmul cost vs row count M (MTP verify)" },
+        .{ .name = "bench-qk-broadcast", .root = "src/bench/bench_qk_broadcast.zig", .step = "run-bench-qk-broadcast", .desc = "Cost of materializing the q/k head broadcast" },
+        .{ .name = "bench-gemm-ceiling", .root = "src/bench_gemm_ceiling.zig", .step = "run-bench-gemm-ceiling", .desc = "Dense bf16 vs 4-bit qmm ceiling at prefill shapes" },
+        .{ .name = "bench-prefill-splitk", .root = "src/bench/bench_prefill_splitk.zig", .step = "run-bench-prefill-splitk", .desc = "split-K vs plain qmm at prefill shapes" },
+        .{ .name = "bench-prefill-budget", .root = "src/bench/bench_prefill_budget.zig", .step = "run-bench-prefill-budget", .desc = "Where prefill time goes at L=512/2048" },
+        .{ .name = "bench-gdn-pipe", .root = "src/bench_gdn_pipe.zig", .step = "run-bench-gdn-pipe", .desc = "pipelined GDN recurrence vs serial" },
+        .{ .name = "bench-gdn-chains", .root = "src/bench_gdn_chains.zig", .step = "run-bench-gdn-chains", .desc = "GDN tail/conv chain isolated cost" },
+        .{ .name = "bench-embed", .root = "src/bench/bench_embed.zig", .step = "run-bench-embed", .desc = "embed gather cost" },
+        .{ .name = "bench-prefill-v8", .root = "src/bench_prefill_v8.zig", .step = "run-bench-prefill-v8", .desc = "v8-tile prefill qmm vs stock" },
+        .{ .name = "bench-prefill-head", .root = "src/bench/bench_prefill_head.zig", .step = "run-bench-prefill-head", .desc = "lm_head cost vs prefill row count" },
+        .{ .name = "bench-verify-kernel", .root = "src/bench/bench_verify_kernel.zig", .step = "run-bench-verify-kernel", .desc = "Split-K verify kernel vs stock qmm at M=2..6" },
+        .{ .name = "bench-verify-sg8", .root = "src/bench_verify_sg8.zig", .step = "run-bench-verify-sg8", .desc = "Production verify_qmm per-shape GB/s at M=4..8" },
+        .{ .name = "bench-prefill-staged", .root = "src/bench/bench_prefill_staged.zig", .step = "run-bench-prefill-staged", .desc = "Large-M prefill staged QMM probe" },
+        .{ .name = "bench-verify-dense", .root = "src/bench_verify_dense_ceiling.zig", .step = "run-bench-verify-dense", .desc = "Dense bf16 matmul GB/s ceiling at MTP verify shapes" },
+        .{ .name = "bench-stream", .root = "src/bench/bench_stream.zig", .step = "run-bench-stream", .desc = "Pure DRAM sequential-read GB/s (1 GB sum)" },
+        .{ .name = "bench-draft-qmm", .root = "src/bench_draft_qmm.zig", .step = "run-bench-draft-qmm", .desc = "Targeted DF2 draft qmm geometry benchmark" },
+        .{ .name = "bench-coarse-head", .root = "src/bench/bench_coarse_head.zig", .step = "run-bench-coarse-head", .desc = "MTP coarse draft head per-stage ms" },
+        .{ .name = "bench-accept-round", .root = "src/bench_accept_round.zig", .step = "run-bench-accept-round", .desc = "Sampled MTP accept graph stage timings" },
+        .{ .name = "bench-bits", .root = "src/bench/bench_bits.zig", .step = "run-bench-bits", .desc = "Sweep weight bit width at decode shapes" },
+        .{ .name = "bench-gdn-step-quant", .root = "src/bench_gdn_step_quant.zig", .step = "run-bench-gdn-step-quant", .desc = "Micro-benchmark quantized compiled GDN step" },
+        .{ .name = "bench-misc-kernels", .root = "src/bench_misc_kernels.zig", .step = "run-bench-misc-kernels", .desc = "Micro-benchmark SDPA/rmsNorm/embed/misc decode kernels" },
+        .{ .name = "dbg-addrms", .root = "src/dbg_addrms.zig", .step = "run-dbg-addrms", .desc = "debug scratch" },
+        .{ .name = "dbg-mtp-drift", .root = "src/dbg_mtp_drift.zig", .step = "run-dbg-mtp-drift", .desc = "decode vs verify logits drift probe" },
+        .{ .name = "dbg-mtp-load", .root = "src/dbg_mtp_load.zig", .step = "run-dbg-mtp-load", .desc = "smoke-load MTP drafter checkpoint" },
+        .{ .name = "dbg-mtp-chain", .root = "src/dbg_mtp_chain.zig", .step = "run-dbg-mtp-chain", .desc = "chained-draft probe vs mlx_vlm reference" },
+    };
+    for (mlx_tools) |spec| {
+        addMlxToolExe(b, target, optimize, mlx_z_module, spec);
     }
-    const run_bench_compiled_gdn_step = b.step(
-        "run-bench-compiled-gdn",
-        "Micro-benchmark compiled GDN step apply cost",
-    );
-    run_bench_compiled_gdn_step.dependOn(&run_bench_compiled_gdn.step);
 
-    // --- Scratch: qmm shape micro-benchmark (uncommitted) ---
-    const bench_qmm_shapes = b.addExecutable(.{
-        .name = "bench-qmm-shapes",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_qmm_shapes.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    bench_qmm_shapes.root_module.addImport("mlx", mlx_z_module);
-    const run_bench_qmm_shapes = b.addRunArtifact(bench_qmm_shapes);
-    if (b.args) |args| {
-        run_bench_qmm_shapes.addArgs(args);
-    }
-    const run_bench_qmm_shapes_step = b.step(
-        "run-bench-qmm-shapes",
-        "Micro-benchmark quantized matmul at real Qwen3.8 decode shapes",
-    );
-    run_bench_qmm_shapes_step.dependOn(&run_bench_qmm_shapes.step);
-    const bench_ffn_split = b.addExecutable(.{
-        .name = "bench-ffn-split",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_ffn_split.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    bench_ffn_split.root_module.addImport("mlx", mlx_z_module);
-    const run_bench_ffn_split = b.addRunArtifact(bench_ffn_split);
-    if (b.args) |args| run_bench_ffn_split.addArgs(args);
-    const run_bench_ffn_split_step = b.step("run-bench-ffn-split", "GPU FFN time for the ANE split estimate");
-    run_bench_ffn_split_step.dependOn(&run_bench_ffn_split.step);
     const test_ane_split = b.addExecutable(.{
         .name = "test-ane-split",
         .root_module = b.createModule(.{
@@ -788,397 +768,6 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| run_test_ane_split.addArgs(args);
     const run_test_ane_split_step = b.step("run-test-ane-split", "ANE FFN split engine gate on real layer-0 weights");
     run_test_ane_split_step.dependOn(&run_test_ane_split.step);
-
-    // --- Scratch: qmm row-count (M) sweep for MTP verify (uncommitted) ---
-    const bench_verify_m = b.addExecutable(.{
-        .name = "bench-verify-m",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_verify_m.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    bench_verify_m.root_module.addImport("mlx", mlx_z_module);
-    const run_bench_verify_m = b.addRunArtifact(bench_verify_m);
-    if (b.args) |args| {
-        run_bench_verify_m.addArgs(args);
-    }
-    const run_bench_verify_m_step = b.step("run-bench-verify-m", "Sweep quantized matmul cost vs row count M (MTP verify)");
-    run_bench_verify_m_step.dependOn(&run_bench_verify_m.step);
-
-    // --- Scratch: q/k head broadcast cost (uncommitted) ---
-    const bench_qk_bc = b.addExecutable(.{
-        .name = "bench-qk-broadcast",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_qk_broadcast.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    bench_qk_bc.root_module.addImport("mlx", mlx_z_module);
-    const run_bench_qk_bc = b.addRunArtifact(bench_qk_bc);
-    const run_bench_qk_bc_step = b.step("run-bench-qk-broadcast", "Cost of materializing the q/k head broadcast");
-    run_bench_qk_bc_step.dependOn(&run_bench_qk_bc.step);
-
-    // --- Scratch: Phase 0/A0 hardware GEMM ceiling (uncommitted) ---
-    const bench_gemm_ceiling = b.addExecutable(.{
-        .name = "bench-gemm-ceiling",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_gemm_ceiling.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    bench_gemm_ceiling.root_module.addImport("mlx", mlx_z_module);
-    const run_bench_gemm_ceiling = b.addRunArtifact(bench_gemm_ceiling);
-    const run_bench_gemm_ceiling_step = b.step("run-bench-gemm-ceiling", "Dense bf16 vs 4-bit qmm ceiling at prefill shapes");
-    run_bench_gemm_ceiling_step.dependOn(&run_bench_gemm_ceiling.step);
-
-    // --- Scratch: split-K vs plain qmm at prefill shapes (uncommitted) ---
-    const bench_prefill_splitk = b.addExecutable(.{
-        .name = "bench-prefill-splitk",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_prefill_splitk.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    bench_prefill_splitk.root_module.addImport("mlx", mlx_z_module);
-    const run_bench_prefill_splitk = b.addRunArtifact(bench_prefill_splitk);
-    const run_bench_prefill_splitk_step = b.step("run-bench-prefill-splitk", "split-K vs plain qmm at prefill shapes");
-    run_bench_prefill_splitk_step.dependOn(&run_bench_prefill_splitk.step);
-
-    // --- Scratch: prefill qmm budget (uncommitted) ---
-    const bench_prefill_budget = b.addExecutable(.{
-        .name = "bench-prefill-budget",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_prefill_budget.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    bench_prefill_budget.root_module.addImport("mlx", mlx_z_module);
-    const run_bench_prefill_budget = b.addRunArtifact(bench_prefill_budget);
-    const run_bench_prefill_budget_step = b.step("run-bench-prefill-budget", "Where prefill time goes at L=512/2048");
-    run_bench_prefill_budget_step.dependOn(&run_bench_prefill_budget.step);
-
-    // --- Scratch: pipelined GDN prefill recurrence vs serial ---
-    const bench_gdn_pipe = b.addExecutable(.{
-        .name = "bench-gdn-pipe",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_gdn_pipe.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    bench_gdn_pipe.root_module.addImport("mlx", mlx_z_module);
-    const run_bench_gdn_pipe = b.addRunArtifact(bench_gdn_pipe);
-    const run_bench_gdn_pipe_step = b.step("run-bench-gdn-pipe", "pipelined GDN recurrence vs serial");
-    run_bench_gdn_pipe_step.dependOn(&run_bench_gdn_pipe.step);
-
-    // --- Scratch: GDN tail/conv chain isolated cost ---
-    const bench_gdn_chains = b.addExecutable(.{
-        .name = "bench-gdn-chains",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_gdn_chains.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    bench_gdn_chains.root_module.addImport("mlx", mlx_z_module);
-    const run_bench_gdn_chains = b.addRunArtifact(bench_gdn_chains);
-    const run_bench_gdn_chains_step = b.step("run-bench-gdn-chains", "GDN tail/conv chain isolated cost");
-    run_bench_gdn_chains_step.dependOn(&run_bench_gdn_chains.step);
-
-    // --- Scratch: embed gather cost ---
-    const bench_embed = b.addExecutable(.{
-        .name = "bench-embed",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_embed.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    bench_embed.root_module.addImport("mlx", mlx_z_module);
-    const run_bench_embed = b.addRunArtifact(bench_embed);
-    const run_bench_embed_step = b.step("run-bench-embed", "embed gather cost");
-    run_bench_embed_step.dependOn(&run_bench_embed.step);
-
-    // --- Scratch: v8-tile prefill qmm correctness/speed ---
-    const bench_prefill_v8 = b.addExecutable(.{
-        .name = "bench-prefill-v8",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_prefill_v8.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    bench_prefill_v8.root_module.addImport("mlx", mlx_z_module);
-    const run_bench_prefill_v8 = b.addRunArtifact(bench_prefill_v8);
-    const run_bench_prefill_v8_step = b.step("run-bench-prefill-v8", "v8-tile prefill qmm vs stock");
-    run_bench_prefill_v8_step.dependOn(&run_bench_prefill_v8.step);
-
-    // --- Scratch: wasted lm_head rows during prefill (uncommitted) ---
-    const bench_prefill_head = b.addExecutable(.{
-        .name = "bench-prefill-head",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_prefill_head.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    bench_prefill_head.root_module.addImport("mlx", mlx_z_module);
-    const run_bench_prefill_head = b.addRunArtifact(bench_prefill_head);
-    const run_bench_prefill_head_step = b.step("run-bench-prefill-head", "lm_head cost vs prefill row count");
-    run_bench_prefill_head_step.dependOn(&run_bench_prefill_head.step);
-
-    // --- Scratch: verify-shape custom kernel feasibility (uncommitted) ---
-    const bench_verify_kernel = b.addExecutable(.{
-        .name = "bench-verify-kernel",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_verify_kernel.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    bench_verify_kernel.root_module.addImport("mlx", mlx_z_module);
-    const run_bench_verify_kernel = b.addRunArtifact(bench_verify_kernel);
-    if (b.args) |args| run_bench_verify_kernel.addArgs(args);
-    const run_bench_verify_kernel_step = b.step("run-bench-verify-kernel", "Split-K verify kernel vs stock qmm at M=2..6");
-    run_bench_verify_kernel_step.dependOn(&run_bench_verify_kernel.step);
-
-    // Per-shape bandwidth bench for the production verify_qmm routing.
-    const bench_verify_sg8 = b.addExecutable(.{
-        .name = "bench-verify-sg8",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_verify_sg8.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    bench_verify_sg8.root_module.addImport("mlx", mlx_z_module);
-    const run_bench_verify_sg8 = b.addRunArtifact(bench_verify_sg8);
-    if (b.args) |args| run_bench_verify_sg8.addArgs(args);
-    const run_bench_verify_sg8_step = b.step("run-bench-verify-sg8", "Production verify_qmm per-shape GB/s at M=4..8");
-    run_bench_verify_sg8_step.dependOn(&run_bench_verify_sg8.step);
-
-    const bench_prefill_staged = b.addExecutable(.{
-        .name = "bench-prefill-staged",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_prefill_staged.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    bench_prefill_staged.root_module.addImport("mlx", mlx_z_module);
-    const run_bench_prefill_staged = b.addRunArtifact(bench_prefill_staged);
-    if (b.args) |args| run_bench_prefill_staged.addArgs(args);
-    const run_bench_prefill_staged_step = b.step("run-bench-prefill-staged", "Large-M prefill staged QMM probe");
-    run_bench_prefill_staged_step.dependOn(&run_bench_prefill_staged.step);
-
-    // Dense-matmul bandwidth ceiling at the verify shapes (headroom sizing).
-    const bench_verify_dense = b.addExecutable(.{
-        .name = "bench-verify-dense",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_verify_dense_ceiling.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    bench_verify_dense.root_module.addImport("mlx", mlx_z_module);
-    const run_bench_verify_dense = b.addRunArtifact(bench_verify_dense);
-    if (b.args) |args| run_bench_verify_dense.addArgs(args);
-    const run_bench_verify_dense_step = b.step("run-bench-verify-dense", "Dense bf16 matmul GB/s ceiling at MTP verify shapes");
-    run_bench_verify_dense_step.dependOn(&run_bench_verify_dense.step);
-
-    // Pure DRAM streaming ceiling probe (1 GB reduction).
-    const bench_stream = b.addExecutable(.{
-        .name = "bench-stream",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_stream.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    bench_stream.root_module.addImport("mlx", mlx_z_module);
-    const run_bench_stream = b.addRunArtifact(bench_stream);
-    const run_bench_stream_step = b.step("run-bench-stream", "Pure DRAM sequential-read GB/s (1 GB sum)");
-    run_bench_stream_step.dependOn(&run_bench_stream.step);
-    const bench_draft_qmm = b.addExecutable(.{
-        .name = "bench-draft-qmm",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_draft_qmm.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    bench_draft_qmm.root_module.addImport("mlx", mlx_z_module);
-    const run_bench_draft_qmm = b.addRunArtifact(bench_draft_qmm);
-    const run_bench_draft_qmm_step = b.step("run-bench-draft-qmm", "Targeted DF2 draft qmm geometry benchmark");
-    run_bench_draft_qmm_step.dependOn(&run_bench_draft_qmm.step);
-
-    // Coarse draft head per-stage bench (same mlx-c as the server).
-    const bench_coarse_head = b.addExecutable(.{
-        .name = "bench-coarse-head",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_coarse_head.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    bench_coarse_head.root_module.addImport("mlx", mlx_z_module);
-    const run_bench_coarse_head = b.addRunArtifact(bench_coarse_head);
-    const run_bench_coarse_head_step = b.step("run-bench-coarse-head", "MTP coarse draft head per-stage ms");
-    run_bench_coarse_head_step.dependOn(&run_bench_coarse_head.step);
-
-    const bench_accept_round = b.addExecutable(.{
-        .name = "bench-accept-round",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_accept_round.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    bench_accept_round.root_module.addImport("mlx", mlx_z_module);
-    const run_bench_accept_round = b.addRunArtifact(bench_accept_round);
-    if (b.args) |args| run_bench_accept_round.addArgs(args);
-    const run_bench_accept_round_step = b.step(
-        "run-bench-accept-round",
-        "Sampled MTP accept graph stage timings",
-    );
-    run_bench_accept_round_step.dependOn(&run_bench_accept_round.step);
-
-    // The weight-buffer-layout question is answered in
-    // scripts/weight_residency_bench.py: the per-tensor copy is NOT the
-    // plain-decode gap (copied 156.1 GB/s vs mmap 135.3 on real checkpoint
-    // tensors). The Zig bench that used to live here reported 0.1 GB/s for
-    // every layout and was removed rather than left as a trap.
-
-    // --- Scratch: weight bit-width sweep at decode shapes (uncommitted) ---
-    const bench_bits = b.addExecutable(.{
-        .name = "bench-bits",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_bits.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    bench_bits.root_module.addImport("mlx", mlx_z_module);
-    const run_bench_bits = b.addRunArtifact(bench_bits);
-    if (b.args) |args| run_bench_bits.addArgs(args);
-    const run_bench_bits_step = b.step("run-bench-bits", "Sweep weight bit width at decode shapes");
-    run_bench_bits_step.dependOn(&run_bench_bits.step);
-
-    // --- Scratch: quantized GDN step + misc kernel micro-benchmarks (uncommitted) ---
-    const bench_gdn_step_quant = b.addExecutable(.{
-        .name = "bench-gdn-step-quant",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_gdn_step_quant.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    bench_gdn_step_quant.root_module.addImport("mlx", mlx_z_module);
-    const run_bench_gdn_step_quant = b.addRunArtifact(bench_gdn_step_quant);
-    if (b.args) |args| {
-        run_bench_gdn_step_quant.addArgs(args);
-    }
-    const run_bench_gdn_step_quant_step = b.step("run-bench-gdn-step-quant", "Micro-benchmark quantized compiled GDN step");
-    run_bench_gdn_step_quant_step.dependOn(&run_bench_gdn_step_quant.step);
-
-    const bench_misc_kernels = b.addExecutable(.{
-        .name = "bench-misc-kernels",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_misc_kernels.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    bench_misc_kernels.root_module.addImport("mlx", mlx_z_module);
-    const run_bench_misc_kernels = b.addRunArtifact(bench_misc_kernels);
-    if (b.args) |args| {
-        run_bench_misc_kernels.addArgs(args);
-    }
-    const run_bench_misc_kernels_step = b.step("run-bench-misc-kernels", "Micro-benchmark SDPA/rmsNorm/embed/misc decode kernels");
-    run_bench_misc_kernels_step.dependOn(&run_bench_misc_kernels.step);
-
-    const dbg_addrms = b.addExecutable(.{
-        .name = "dbg-addrms",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/dbg_addrms.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    dbg_addrms.root_module.addImport("mlx", mlx_z_module);
-    const run_dbg_addrms = b.addRunArtifact(dbg_addrms);
-    const run_dbg_addrms_step = b.step("run-dbg-addrms", "debug scratch");
-    run_dbg_addrms_step.dependOn(&run_dbg_addrms.step);
-
-    // --- Scratch: MTP drafter checkpoint smoke load (uncommitted) ---
-    const dbg_mtp_drift = b.addExecutable(.{
-        .name = "dbg-mtp-drift",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/dbg_mtp_drift.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    dbg_mtp_drift.root_module.addImport("mlx", mlx_z_module);
-    const run_dbg_mtp_drift = b.addRunArtifact(dbg_mtp_drift);
-    const run_dbg_mtp_drift_step = b.step("run-dbg-mtp-drift", "decode vs verify logits drift probe");
-    run_dbg_mtp_drift_step.dependOn(&run_dbg_mtp_drift.step);
-
-    const dbg_mtp_load = b.addExecutable(.{
-        .name = "dbg-mtp-load",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/dbg_mtp_load.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    dbg_mtp_load.root_module.addImport("mlx", mlx_z_module);
-    const run_dbg_mtp_load = b.addRunArtifact(dbg_mtp_load);
-    const run_dbg_mtp_load_step = b.step("run-dbg-mtp-load", "smoke-load MTP drafter checkpoint");
-    run_dbg_mtp_load_step.dependOn(&run_dbg_mtp_load.step);
-
-    const dbg_mtp_chain = b.addExecutable(.{
-        .name = "dbg-mtp-chain",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/dbg_mtp_chain.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    dbg_mtp_chain.root_module.addImport("mlx", mlx_z_module);
-    const run_dbg_mtp_chain = b.addRunArtifact(dbg_mtp_chain);
-    const run_dbg_mtp_chain_step = b.step("run-dbg-mtp-chain", "chained-draft probe vs mlx_vlm reference");
-    run_dbg_mtp_chain_step.dependOn(&run_dbg_mtp_chain.step);
 
     // --- Wave-5 bounded phase-aware chunk planner table tests (pure Zig) ---
     const native_chunk_planner_tests = b.addTest(.{
@@ -1459,4 +1048,34 @@ pub fn build(b: *std.Build) void {
         target_step.root_module.linkFramework("Accelerate", .{});
         target_step.root_module.linkFramework("CoreML", .{});
     }
+}
+
+const MlxToolSpec = struct {
+    name: []const u8,
+    root: []const u8,
+    step: []const u8,
+    desc: []const u8,
+};
+
+fn addMlxToolExe(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    mlx_z_module: *std.Build.Module,
+    spec: MlxToolSpec,
+) void {
+    const exe = b.addExecutable(.{
+        .name = spec.name,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path(spec.root),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    exe.root_module.addImport("mlx", mlx_z_module);
+    const run = b.addRunArtifact(exe);
+    if (b.args) |args| run.addArgs(args);
+    const step = b.step(spec.step, spec.desc);
+    step.dependOn(&run.step);
 }

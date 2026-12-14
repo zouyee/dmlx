@@ -26,7 +26,6 @@ const qwen38_dspine = @import("qwen38_dspine.zig");
 const spec_common = @import("speculative_common.zig");
 const q38_nv = @import("../metal_infer/qwen38_verify.zig");
 const df2_nv = @import("../metal_infer/dflash2_native.zig");
-const mkdir_c = @cImport(@cInclude("sys/stat.h"));
 const lora_merge = @import("lora_merge.zig");
 const qwen38_vit = @import("../vision/qwen38_vit.zig");
 const qwen38_preprocess = @import("../vision/qwen38_preprocess.zig");
@@ -933,54 +932,15 @@ pub const Qwen38VTableAdapter = struct {
     }
 
     fn dspineCacheFileExists(dir: []const u8, ids: []const u32) bool {
-        var buf: [1024]u8 = undefined;
-        const path = std.fmt.bufPrintZ(&buf, "{s}/dspine_{x:0>16}.safetensors", .{ dir, df2TokensHash(ids) }) catch return false;
-        return std.c.access(path.ptr, 0) == 0;
+        return spec_common.prefixCacheExists(dir, "dspine", ids);
     }
 
     fn persistDspineCache(self: *Qwen38VTableAdapter, dir: []const u8, ids: []const u32, rows: Array) !void {
-        const mlx_io = @import("mlx").io;
-        var buf: [1024]u8 = undefined;
-        var i: usize = 0;
-        while (i <= dir.len) : (i += 1) {
-            if (i != dir.len and dir[i] != '/') continue;
-            if (i == 0) continue;
-            const part_z = self.allocator.dupeZ(u8, dir[0..i]) catch return;
-            defer self.allocator.free(part_z);
-            _ = mkdir_c.mkdir(part_z.ptr, 0o755);
-        }
-        var weights = std.StringHashMap(Array).init(self.allocator);
-        defer weights.deinit();
-        try weights.put("rows", rows);
-        var metadata = std.StringHashMap([]const u8).init(self.allocator);
-        defer metadata.deinit();
-        const path = try std.fmt.bufPrintZ(&buf, "{s}/dspine_{x:0>16}.safetensors", .{ dir, df2TokensHash(ids) });
-        try mlx_io.saveSafetensors(self.allocator, path, weights, metadata);
+        try spec_common.savePrefixRows(self.allocator, dir, "dspine", ids, rows, false, false);
     }
 
     fn loadDspineCacheForPrefix(self: *Qwen38VTableAdapter, dir: []const u8, prefix_ids: []const u32) !?Array {
-        const mlx_io = @import("mlx").io;
-        var buf: [1024]u8 = undefined;
-        const path = std.fmt.bufPrintZ(&buf, "{s}/dspine_{x:0>16}.safetensors", .{ dir, df2TokensHash(prefix_ids) }) catch return null;
-        if (std.c.access(path.ptr, 0) != 0) return null;
-        var loaded = mlx_io.loadSafetensors(self.allocator, path) catch return null;
-        defer {
-            var it = loaded.weights.iterator();
-            while (it.next()) |e| {
-                self.allocator.free(e.key_ptr.*);
-                e.value_ptr.deinit();
-            }
-            loaded.weights.deinit();
-            var mit = loaded.metadata.iterator();
-            while (mit.next()) |e| {
-                self.allocator.free(e.key_ptr.*);
-                self.allocator.free(e.value_ptr.*);
-            }
-            loaded.metadata.deinit();
-        }
-        const rows_it = loaded.weights.fetchRemove("rows") orelse return null;
-        self.allocator.free(rows_it.key);
-        return rows_it.value;
+        return spec_common.loadPrefixRows(self.allocator, dir, "dspine", prefix_ids, false) catch null;
     }
 
     fn dspineComputeBlock(self: *Qwen38VTableAdapter, anchor_u32: u32) !void {
@@ -1647,71 +1607,19 @@ pub const Qwen38VTableAdapter = struct {
     }
 
     fn df2TokensHash(ids: []const u32) u64 {
-        var h: u64 = 14695981039346656037;
-        for (ids) |t| {
-            h ^= t;
-            h *%= 1099511628211;
-        }
-        return h;
+        return spec_common.tokensHash(ids);
     }
 
     fn df2CacheFileExists(dir: []const u8, ids: []const u32) bool {
-        var buf: [1024]u8 = undefined;
-        const path = std.fmt.bufPrintZ(&buf, "{s}/df2_{x:0>16}.safetensors", .{ dir, df2TokensHash(ids) }) catch return false;
-        return std.c.access(path.ptr, 0) == 0;
+        return spec_common.prefixCacheExists(dir, "df2", ids);
     }
 
     fn persistDf2Cache(self: *Qwen38VTableAdapter, dir: []const u8, ids: []const u32) !void {
-        const mlx_io = @import("mlx").io;
-        var buf: [1024]u8 = undefined;
-        // mkdir -p
-        var i: usize = 0;
-        while (i <= dir.len) : (i += 1) {
-            if (i != dir.len and dir[i] != '/') continue;
-            if (i == 0) continue;
-            const part_z = self.allocator.dupeZ(u8, dir[0..i]) catch return;
-            defer self.allocator.free(part_z);
-            _ = mkdir_c.mkdir(part_z.ptr, 0o755);
-        }
-        var weights = std.StringHashMap(Array).init(self.allocator);
-        defer weights.deinit();
-        try weights.put("rows", self.df2_cache_rows.?);
-        const toks_i32 = try self.allocator.alloc(i32, ids.len);
-        defer self.allocator.free(toks_i32);
-        for (ids, 0..) |t, j| toks_i32[j] = @intCast(t);
-        const toks_arr = try Array.fromData(self.allocator, i32, toks_i32, &[_]i32{@intCast(toks_i32.len)});
-        defer toks_arr.deinit();
-        try toks_arr.eval();
-        try weights.put("tokens", toks_arr);
-        var metadata = std.StringHashMap([]const u8).init(self.allocator);
-        defer metadata.deinit();
-        const path = try std.fmt.bufPrint(&buf, "{s}/df2_{x:0>16}.safetensors", .{ dir, df2TokensHash(ids) });
-        try mlx_io.saveSafetensors(self.allocator, path, weights, metadata);
-        const latest = try std.fmt.bufPrint(&buf, "{s}/df2_latest.safetensors", .{dir});
-        mlx_io.saveSafetensors(self.allocator, latest, weights, metadata) catch {};
+        try spec_common.savePrefixRows(self.allocator, dir, "df2", ids, self.df2_cache_rows.?, true, true);
     }
 
     fn loadDf2CacheForPrefix(self: *Qwen38VTableAdapter, dir: []const u8, prefix_ids: []const u32) !Array {
-        const mlx_io = @import("mlx").io;
-        var buf: [1024]u8 = undefined;
-        const path = try std.fmt.bufPrint(&buf, "{s}/df2_{x:0>16}.safetensors", .{ dir, df2TokensHash(prefix_ids) });
-        var res = try mlx_io.loadSafetensors(self.allocator, path);
-        defer res.deinit(self.allocator);
-        var rows_it = res.weights.fetchRemove("rows") orelse return error.Df2NoRows;
-        defer self.allocator.free(rows_it.key);
-        errdefer rows_it.value.deinit();
-        const toks_it = res.weights.fetchRemove("tokens") orelse return error.Df2NoTokens;
-        defer self.allocator.free(toks_it.key);
-        var toks = toks_it.value;
-        defer toks.deinit();
-        try toks.eval();
-        const slice = try toks.dataSlice(i32);
-        if (slice.len != prefix_ids.len) return error.Df2PrefixMismatch;
-        for (slice, prefix_ids) |a, b| {
-            if (a < 0 or @as(u32, @intCast(a)) != b) return error.Df2PrefixMismatch;
-        }
-        try rows_it.value.eval();
-        return rows_it.value;
+        return spec_common.loadPrefixRows(self.allocator, dir, "df2", prefix_ids, true);
     }
 
     fn loadDf2Cache(self: *Qwen38VTableAdapter, dir: []const u8) !void {

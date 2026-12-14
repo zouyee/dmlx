@@ -24,6 +24,7 @@ const moe_kernel = @import("inkling2_moe_kernel.zig");
 const kernels = @import("inkling2_kernels.zig");
 const tok_mod = @import("../tokenizer/bpe.zig");
 const inkling2 = @import("inkling2.zig");
+const inkling2_ops = @import("inkling2_ops.zig");
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -1336,9 +1337,9 @@ test "Inkling multi-row depth attention kernel matches the MLX op path" {
         defer queries.deinit();
         const got = try depthAttention(ctx, blocks[0..nb], partial, queries);
         defer got.deinit();
-        inkling2.fused_kernel_broken.insert(.depth_rows);
+        inkling2_ops.fused_kernel_broken.insert(.depth_rows);
         const want = depthAttention(ctx, blocks[0..nb], partial, queries);
-        inkling2.fused_kernel_broken.remove(.depth_rows);
+        inkling2_ops.fused_kernel_broken.remove(.depth_rows);
         const w = try want;
         defer w.deinit();
         try std.testing.expectEqualSlices(i32, w.shape(), got.shape());
@@ -1366,9 +1367,9 @@ test "Inkling multi-row message gates through the mix kernel equal the MLX op pa
         defer message.deinit();
         const got = try applyMessageGates(ctx, gate, hidden, message);
         defer got.deinit();
-        inkling2.fused_kernel_broken.insert(.gate_apply);
+        inkling2_ops.fused_kernel_broken.insert(.gate_apply);
         const want = applyMessageGates(ctx, gate, hidden, message);
-        inkling2.fused_kernel_broken.remove(.gate_apply);
+        inkling2_ops.fused_kernel_broken.remove(.gate_apply);
         const w = try want;
         defer w.deinit();
         try std.testing.expectEqualSlices(i32, w.shape(), got.shape());
@@ -2933,15 +2934,15 @@ fn fusedTestCtx(allocator: std.mem.Allocator) EagerContext {
 }
 /// Runs `run` with the fused kernels and with the MLX ops; returns the max difference of each output.
 fn fusedVsOps(ctx: EagerContext, comptime N: usize, run: anytype) ![N]f32 {
-    const saved = inkling2.fused_kernel_broken;
-    defer inkling2.fused_kernel_broken = saved;
-    inkling2.fused_kernel_broken = std.EnumSet(FusedKernel).initEmpty();
+    const saved = inkling2_ops.fused_kernel_broken;
+    defer inkling2_ops.fused_kernel_broken = saved;
+    inkling2_ops.fused_kernel_broken = std.EnumSet(FusedKernel).initEmpty();
     const fused = try run.call(ctx);
     defer for (fused) |a| a.deinit();
-    inkling2.fused_kernel_broken = std.EnumSet(FusedKernel).initFull();
+    inkling2_ops.fused_kernel_broken = std.EnumSet(FusedKernel).initFull();
     const reference = try run.call(ctx);
     defer for (reference) |a| a.deinit();
-    try std.testing.expect(inkling2.fused_kernel_broken.eql(std.EnumSet(FusedKernel).initFull()));
+    try std.testing.expect(inkling2_ops.fused_kernel_broken.eql(std.EnumSet(FusedKernel).initFull()));
     var out: [N]f32 = undefined;
     for (&out, fused, reference) |*d, a, b| {
         try std.testing.expectEqualSlices(i32, b.shape(), a.shape());

@@ -79,11 +79,10 @@ const quantize_mod = @import("mlx").quantize;
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
 
-/// Routing is armed only around the MTP verify forward, so nothing else in
-/// the process (decode, prefill, the drafter) sees these kernels. The serving
-/// engine runs verify on a single thread, so a plain global is sufficient;
-/// if verify ever moves off-thread this must become thread-local.
-var armed: bool = false;
+/// Thread-local nesting depth for verify QMM routing. Using a thread-local
+/// counter instead of a plain process-global bool allows safe nested scopes
+/// and multi-thread isolation without changing call sites.
+threadlocal var armed_depth: usize = 0;
 var disabled: ?bool = null;
 var route_lm_head: ?bool = null;
 
@@ -176,15 +175,31 @@ pub fn arm() void {
     // index (235) in both. Fidelity-neutral.
     // `DMLX_NO_VERIFY_QMM_LM_HEAD=1` disables it.
     if (route_lm_head == null) route_lm_head = !envTrue("DMLX_NO_VERIFY_QMM_LM_HEAD");
-    armed = !disabled.?;
+    if (!disabled.?) {
+        armed_depth += 1;
+    }
 }
 
 pub fn disarm() void {
-    armed = false;
+    if (armed_depth > 0) armed_depth -= 1;
 }
 
 pub fn isArmed() bool {
-    return armed;
+    return armed_depth > 0;
+}
+
+pub const Scope = struct {
+    active: bool,
+
+    pub fn deinit(self: Scope) void {
+        if (self.active) disarm();
+    }
+};
+
+pub fn scopedArm() Scope {
+    const before = armed_depth;
+    arm();
+    return .{ .active = armed_depth > before };
 }
 
 // ---------------------------------------------------------------------------
@@ -1785,7 +1800,7 @@ fn getSg8Group(allocator: std.mem.Allocator, ns: []const i32) !c.c.mlx_fast_meta
 /// [M, K] or [1, M, K] with 4 <= M <= 8 (M < 4 stays on per-projection
 /// split-K; M > 8 is prefill territory).
 fn groupEligibleX(ctx: EagerContext, x: Array) ?struct { m: i32, k: i32, three_d: bool } {
-    if (!armed) return null;
+    if (!isArmed()) return null;
     if (c.c.mlx_stream_equal(ctx.stream.inner, defaultCpuStream())) return null;
     if (x.dtype() != .bfloat16) return null;
     const xs = x.shape();
@@ -2283,7 +2298,7 @@ fn maybeQmmSg8Chunks(
 /// `x` must be [M, K] or [1, M, K] row-contiguous bf16; the output matches
 /// the input rank.
 pub fn maybeQmm(ctx: EagerContext, x: Array, qw: quantize_mod.QuantizedWeight) !?Array {
-    if (!armed or (compile_broken[0] and compile_broken[1] and compile_broken[2])) return null;
+    if (!isArmed() or (compile_broken[0] and compile_broken[1] and compile_broken[2])) return null;
     // Metal kernels only run on the GPU. On the default CPU stream (unit
     // tests) stay on stock without attempting — a failed apply logs an MLX
     // error, which the Zig test runner counts as a test failure. NOTE:

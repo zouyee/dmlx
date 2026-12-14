@@ -535,10 +535,12 @@ Model-backed commands require the corresponding local checkpoints and enough uni
 src/
 ├── main.zig                     CLI entrypoint & serve argument dispatch
 ├── cli/                         daemon, interactive chat, and offline CLI tools
+├── bench/                       standalone micro-benchmarks
 ├── model_registry.zig           architecture detection & VTable registry
 ├── engine/
 │   ├── engine_loop.zig          request admission, continuous batching, lifecycle
 │   ├── engine_speculative.zig   single-request MTP / DFlash2 chain & tree loop
+│   ├── mtp_depth_controller.zig online adaptive speculative draft-depth controller
 │   ├── engine_pair_batch.zig    dual-request Pair-Batch speculative tree loop
 │   └── prefix_cache.zig         system-prompt prefix cache & snapshots
 ├── server/                      HTTP endpoints (OpenAI / Responses / Anthropic)
@@ -552,10 +554,11 @@ src/
 │   └── engine.c                 DeepSeek V4 native Metal engine
 ├── models/
 │   ├── two_seg_kv.zig           shared read-only prefix + mutable tail KV primitive
-│   ├── speculative_common.zig   shared DFlash2 native init, ring export & prefix boundary
+│   ├── paged_kv.zig             generic comptime paged/SSD KV-cache adapter
+│   ├── speculative_common.zig   shared DFlash2 native init, ring export & prefix disk cache
 │   ├── qwen4{,_moe,_gdn,_attn,_adapter}.zig
-│   ├── qwen38{,_gdn,_gdn_kernels,_attn,_dflash2,_adapter}.zig
-│   ├── inkling2{,_moe_kernel,_kernels,_adapter}.zig
+│   ├── qwen38{,_verify,_gdn,_gdn_kernels,_attn,_dflash2,_adapter}.zig
+│   ├── inkling2{,_ops,_moe_kernel,_kernels,_adapter}.zig
 │   ├── verify_qmm.zig           verify-shape quantized matmul routing
 │   └── deepseek_v4.zig          DeepSeek V4 model path
 ├── kvcache/                     KV-cache strategies & paged SSD tiered store
