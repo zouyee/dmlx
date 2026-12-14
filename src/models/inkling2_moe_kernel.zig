@@ -825,8 +825,8 @@ const wide_up_source =
     \\      for (int j = 0; j < SW / 8; ++j) {
     \\          const float gv = acc[i * (SW / 8) + j].thread_elements()[0] * gscale;
     \\          const float uv = acc[i * (SW / 8) + j].thread_elements()[1] * gscale;
-    \\          const float gc = metal::precise::tanh(gv / gcap) * gcap;
-    \\          const float uc = metal::precise::tanh(uv / ucap) * ucap;
+    \\          const float gc = metal::fast::tanh(gv / gcap) * gcap;
+    \\          const float uc = metal::fast::tanh(uv / ucap) * ucap;
     \\          const int col = n0 + (int(sg) % (BN / SW)) * SW + j * 8 + fn;
     \\          act[size_t(pos) * (N / 2) + col / 2] = half(gc * nv_sigmoid(gv) * uc);
     \\      }
@@ -862,8 +862,10 @@ const wide_down_source =
     \\      device bfloat* y = out + size_t(pair) * N + n0 + (int(sg) % (BN / SW)) * SW + fn;
     \\      #pragma clang loop unroll(full)
     \\      for (int j = 0; j < SW / 8; ++j) {
-    \\          y[j * 8] = bfloat(acc[i * (SW / 8) + j].thread_elements()[0] * scale);
-    \\          y[j * 8 + 1] = bfloat(acc[i * (SW / 8) + j].thread_elements()[1] * scale);
+    \\          *((device bfloat2*)(y + j * 8)) = bfloat2(
+    \\              bfloat(acc[i * (SW / 8) + j].thread_elements()[0] * scale),
+    \\              bfloat(acc[i * (SW / 8) + j].thread_elements()[1] * scale)
+    \\          );
     \\      }
     \\  }
     \\

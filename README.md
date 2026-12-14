@@ -533,26 +533,39 @@ Model-backed commands require the corresponding local checkpoints and enough uni
 
 ```text
 src/
-├── main.zig                 CLI and command dispatch
-├── model_registry.zig       model adapters and MTP integration
-├── engine/                  request loop, scheduling, prefix cache
-├── server/                  HTTP endpoints and request handling
+├── main.zig                     CLI entrypoint & serve argument dispatch
+├── cli/                         daemon, interactive chat, and offline CLI tools
+├── model_registry.zig           architecture detection & VTable registry
+├── engine/
+│   ├── engine_loop.zig          request admission, continuous batching, lifecycle
+│   ├── engine_speculative.zig   single-request MTP / DFlash2 chain & tree loop
+│   ├── engine_pair_batch.zig    dual-request Pair-Batch speculative tree loop
+│   └── prefix_cache.zig         system-prompt prefix cache & snapshots
+├── server/                      HTTP endpoints (OpenAI / Responses / Anthropic)
+├── metal_infer/
+│   ├── metal_common.h           shared Metal device, library compile & queue helpers
+│   ├── metal_kernels_common.h   shared MSL primitives, sampling & affine Q4 QMM templates
+│   ├── qwen4_verify.{m,zig}     Qwen4 40-layer single-CB native Metal verify engine
+│   ├── qwen38_verify.{m,zig}    Qwen3.8 single-CB native Metal verify engine
+│   ├── inkling2_verify.{m,zig}  Inkling-2-Mini single-CB native Metal verify engine
+│   ├── dflash2_native.{m,zig}   shared DFlash2 native Metal speculative drafter
+│   └── engine.c                 DeepSeek V4 native Metal engine
 ├── models/
-│   ├── qwen38.zig           Qwen3.8 target model
-│   ├── qwen38_mtp.zig       Qwen3.8 MTP drafter
-│   ├── qwen38_gdn.zig       GDN implementation and kernels
-│   ├── verify_qmm.zig       verify-shape quantized matmul routing
-│   ├── deepseek_v4.zig      DeepSeek V4 model path
-│   ├── expert_stream.zig    packed expert I/O
-│   └── expert_cache.zig     bounded expert residency
-├── kvcache/                 KV-cache strategies
-├── tokenizer/               tokenizer implementations
-├── guided.zig               regex and JSON-constrained decoding
-└── trainer.zig              local training experiments
+│   ├── two_seg_kv.zig           shared read-only prefix + mutable tail KV primitive
+│   ├── speculative_common.zig   shared DFlash2 native init, ring export & prefix boundary
+│   ├── qwen4{,_moe,_gdn,_attn,_adapter}.zig
+│   ├── qwen38{,_gdn,_gdn_kernels,_attn,_dflash2,_adapter}.zig
+│   ├── inkling2{,_moe_kernel,_kernels,_adapter}.zig
+│   ├── verify_qmm.zig           verify-shape quantized matmul routing
+│   └── deepseek_v4.zig          DeepSeek V4 model path
+├── kvcache/                     KV-cache strategies & paged SSD tiered store
+├── tokenizer/                   BPE & streaming detokenizer implementations
+├── guided.zig                   regex and JSON-constrained decoding
+└── trainer.zig                  local training experiments
 
-scripts/                     conversion, correctness, profiling, benchmarks
-artifacts/                   raw benchmark and diagnostic outputs
-docs/                        design notes and measured reports
+scripts/                         conversion, correctness, profiling, benchmarks
+artifacts/                       raw benchmark and diagnostic outputs
+docs/                            design notes, adaptation guides, and measured reports
 ```
 
 ---

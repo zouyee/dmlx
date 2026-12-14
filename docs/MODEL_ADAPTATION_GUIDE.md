@@ -6,6 +6,21 @@ Read this together with [docs/AGENT_E2E_OPTIMIZATION.md](AGENT_E2E_OPTIMIZATION.
 
 ---
 
+## 0. Shared Primitives (Reuse First)
+
+Before writing new model or Metal code, reuse the shared building blocks already validated across Qwen4, Qwen3.8, and Inkling-2-Mini:
+
+| Layer | File | What It Provides |
+| --- | --- | --- |
+| Adapter shell | `src/models/<arch>_adapter.zig` + `src/model_registry.zig` | Keep `model_registry.zig` as a thin architecture router; put VTable/MTP adapters in a dedicated `<arch>_adapter.zig` |
+| Two-segment KV | `src/models/two_seg_kv.zig` | Zero-copy read-only shared prefix KV + mutable private tail KV (`TwoSegKv`, `retainArray`, `materialize`) |
+| Speculative / DFlash2 | `src/models/speculative_common.zig` | `resolveDrafterDir`, `selectVocabSplit`, `exportDFlash2Rings`, `createDFlash2NativeEngine`, `observeDFlash2Decode`, `resolveAgentPrefixBoundary` |
+| Engine loops | `src/engine/engine_speculative.zig`, `src/engine/engine_pair_batch.zig` | Model-agnostic single-request chain/tree speculation and dual-request Pair-Batch execution |
+| Metal host helpers | `src/metal_infer/metal_common.h` | Unified `dmlx_compile_library` (macOS 15+ `mathMode` / `fastMathEnabled`), device/queue helpers |
+| MSL kernels | `src/metal_infer/metal_kernels_common.h` | Shared two-segment KV addressing, reductions, SplitMix64, Argmax & Top-K keyed Gumbel-Max samplers, `DMLX_Q4_HALF_MMA_STEP`, and `dmlx_q4_bf16_qmm_tile_impl<NT, NC>` |
+
+---
+
 ## 1. End-to-End Bring-Up Sequence (Recommended Order)
 
 Bring up every new model in **4 incremental, verifiable stages** — never jump to custom Metal/ANE kernels before Stage 1 passes token-for-token parity against MLX/PyTorch reference!
