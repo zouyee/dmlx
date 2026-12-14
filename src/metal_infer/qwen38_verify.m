@@ -1157,8 +1157,7 @@ static int qwen38_verify_tree_impl(
                     int32_t kv_len = as_s->old_kv_len + L_s;
                     int32_t target_splits = (kv_len <= 768) ? 1 : (kv_len <= 4096 ? 10 : 15);
                     int32_t chunk = ((kv_len + target_splits - 1) / target_splits + 31) / 32 * 32;
-                    int32_t min_chunk = (kv_len >= 1024) ? 256 : 512;
-                    if (chunk < min_chunk) chunk = min_chunk;
+                    if (chunk < 512) chunk = 512;
                     if (chunk > 2048) chunk = 2048;
                     int32_t n_splits = (kv_len + chunk - 1) / chunk;
                     if (n_splits > MAX_SPLITS) {
