@@ -18,6 +18,7 @@ const safetensors_reader = @import("mlx").safetensors_reader;
 const quantize_mod = @import("mlx").quantize;
 const qwen38_vit = @import("../../vision/qwen38_vit.zig");
 const vision_host = @import("../common/qwen_vision_host.zig");
+const prefix_slot_table = @import("../common/prefix_slot_table.zig");
 const deepseek_v4_loader = @import("../deepseek_v4_loader.zig");
 const qwen38_dflash2 = @import("../qwen38/dflash2.zig");
 const verify_qmm = @import("../common/verify_qmm.zig");
@@ -44,7 +45,11 @@ const Qwen4SysPrefixSlot = struct {
     df2_fed: i64 = 0,
     last_used: u64 = 0,
 
-    fn deinit(self: *Qwen4SysPrefixSlot, allocator: std.mem.Allocator) void {
+    pub fn tokensSlice(self: *const Qwen4SysPrefixSlot) []const u32 {
+        return self.snap.tokens;
+    }
+
+    pub fn deinit(self: *Qwen4SysPrefixSlot, allocator: std.mem.Allocator) void {
         self.snap.deinit();
         if (self.df2_shadow) |sh| sh.deinit();
         if (self.df2_ring_k) |rk| {
@@ -70,8 +75,7 @@ const Qwen4VTableAdapter = struct {
     /// LRU-managed static agent prefixes (e.g. concurrent pi / codex / sub-agent
     /// / compaction prompts) so fresh sessions never evict each other.
     prefix_snap: ?qwen4.Qwen4StateSnapshot = null,
-    sys_prefix_snaps: [max_sys_prefix_slots]?Qwen4SysPrefixSlot = .{ null, null, null, null },
-    sys_prefix_lru_tick: u64 = 0,
+    sys_prefix: prefix_slot_table.PrefixSlotTable(Qwen4SysPrefixSlot, max_sys_prefix_slots) = .{},
     last_prefill_cached_tokens: usize = 0,
     /// P3 lazy-loaded ViT tower (`model.vision_tower.*`).
     vision: vision_host.QwenVisionHost = .{},
@@ -462,32 +466,11 @@ const Qwen4VTableAdapter = struct {
     }
 
     fn findBestSysPrefixSlot(self: *Qwen4VTableAdapter, ids: []const u32) ?usize {
-        var best_idx: ?usize = null;
-        var best_len: usize = 0;
-        for (&self.sys_prefix_snaps, 0..) |*slot_opt, idx| {
-            const slot = &(slot_opt.* orelse continue);
-            const n = slot.snap.tokens.len;
-            if (n > best_len and ids.len > n and std.mem.eql(u32, ids[0..n], slot.snap.tokens)) {
-                best_len = n;
-                best_idx = idx;
-            }
-        }
-        return best_idx;
+        return self.sys_prefix.findBestPrefix(ids);
     }
 
     fn findBestSysPrefixLcpTokens(self: *Qwen4VTableAdapter, ids: []const u32, search_limit: usize) ?[]const u32 {
-        const lim = @min(ids.len, search_limit);
-        var best_tokens: ?[]const u32 = null;
-        var best_lcp: usize = 0;
-        for (&self.sys_prefix_snaps) |*slot_opt| {
-            const slot = &(slot_opt.* orelse continue);
-            const lcp = spec_common.commonPrefixLen(ids[0..lim], slot.snap.tokens);
-            if (lcp >= 512 and lcp < slot.snap.tokens.len and lcp < lim and lcp > best_lcp) {
-                best_lcp = lcp;
-                best_tokens = slot.snap.tokens;
-            }
-        }
-        return best_tokens;
+        return self.sys_prefix.findBestLcpTokens(ids, search_limit, 512);
     }
 
     fn putSysPrefixSlot(
@@ -496,42 +479,11 @@ const Qwen4VTableAdapter = struct {
         df2_shadow: ?Array,
         df2_fed: i64,
     ) *Qwen4SysPrefixSlot {
-        self.sys_prefix_lru_tick += 1;
-        var target_idx: usize = 0;
-        var found_slot = false;
-        for (&self.sys_prefix_snaps, 0..) |*slot_opt, idx| {
-            if (slot_opt.* == null) {
-                target_idx = idx;
-                found_slot = true;
-                break;
-            }
-            const existing = &slot_opt.*.?;
-            if (existing.snap.tokens.len >= snap.tokens.len and
-                std.mem.eql(u32, existing.snap.tokens[0..snap.tokens.len], snap.tokens))
-            {
-                target_idx = idx;
-                found_slot = true;
-                break;
-            }
-        }
-        if (!found_slot) {
-            var oldest_tick: u64 = std.math.maxInt(u64);
-            for (&self.sys_prefix_snaps, 0..) |*slot_opt, idx| {
-                const existing = &slot_opt.*.?;
-                if (existing.last_used < oldest_tick) {
-                    oldest_tick = existing.last_used;
-                    target_idx = idx;
-                }
-            }
-        }
-        if (self.sys_prefix_snaps[target_idx]) |*old| old.deinit(self.allocator);
-        self.sys_prefix_snaps[target_idx] = .{
+        return self.sys_prefix.put(self.allocator, .{
             .snap = snap,
             .df2_shadow = df2_shadow,
             .df2_fed = df2_fed,
-            .last_used = self.sys_prefix_lru_tick,
-        };
-        return &self.sys_prefix_snaps[target_idx].?;
+        });
     }
 
     fn mtpPrefillLocked(self: *Qwen4VTableAdapter, ids: []const u32) anyerror!generation.MtpStepOut {
@@ -572,7 +524,7 @@ const Qwen4VTableAdapter = struct {
             else
                 0;
             const sys_idx = self.findBestSysPrefixSlot(ids);
-            const sys_len: usize = if (sys_idx) |idx| self.sys_prefix_snaps[idx].?.snap.tokens.len else 0;
+            const sys_len: usize = if (sys_idx) |idx| self.sys_prefix.slots[idx].?.snap.tokens.len else 0;
             if (turn_len == 0) was_new_session = true;
             var df2_restored_native = false;
             if (turn_len >= sys_len and turn_len > 0) {
@@ -627,9 +579,8 @@ const Qwen4VTableAdapter = struct {
                     }
                 }
             } else if (sys_idx) |idx| {
-                self.sys_prefix_lru_tick += 1;
-                const slot = &self.sys_prefix_snaps[idx].?;
-                slot.last_used = self.sys_prefix_lru_tick;
+                self.sys_prefix.touch(idx);
+                const slot = &self.sys_prefix.slots[idx].?;
                 try self.model.restoreState(&slot.snap);
                 self.start_pos = slot.snap.tokens.len;
                 self.last_prefill_cached_tokens = slot.snap.tokens.len;
@@ -2433,9 +2384,7 @@ const Qwen4VTableAdapter = struct {
         const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_destroy(&self.mu);
         if (self.prefix_snap) |*ps| ps.deinit();
-        for (&self.sys_prefix_snaps) |*slot_opt| {
-            if (slot_opt.*) |*slot| slot.deinit(allocator);
-        }
+        self.sys_prefix.deinit(allocator);
         if (self.df2_prefix_shadow) |sh| sh.deinit();
         if (self.df2_prefix_tap) |tap_buf| allocator.free(tap_buf);
         if (self.prefix_logits) |cached_l| allocator.free(cached_l);

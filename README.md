@@ -444,9 +444,9 @@ prompt
 
 Important implementation points:
 
-- `src/models/qwen38_mtp.zig` — MTP head, cache, chained draft body, coarse candidate head
-- `src/models/qwen38_gdn.zig` — Gated DeltaNet prefill, verify, decode, and custom kernels
-- `src/models/verify_qmm.zig` — shape-based split-K and simdgroup-matrix routing
+- `src/models/qwen38/mtp.zig` — MTP head, cache, chained draft body, coarse candidate head
+- `src/models/qwen38/gdn.zig` — Gated DeltaNet prefill, verify, decode, and custom kernels
+- `src/models/common/verify_qmm.zig` — shape-based split-K and simdgroup-matrix routing
 - `src/model_registry.zig` — target/drafter adapter, prompt priming, commit, and rollback
 - `src/engine/engine_loop.zig` — speculative request loop and adaptive depth controller
 
@@ -548,18 +548,19 @@ src/
 │   └── prefix_cache.zig         system-prompt prefix cache & snapshots
 ├── server/                      HTTP endpoints (OpenAI / Responses / Anthropic)
 ├── metal_infer/
-│   ├── metal_common.h           shared Metal device, library compile & queue helpers
-│   ├── metal_kernels_common.h   shared MSL primitives, sampling & affine Q4 QMM templates
+│   ├── metal_common.h           shared Metal device, Q4 buffer wrap, library compile & queue helpers
+│   ├── ane_common.h             shared AppleNeuralEngine runtime, IOSurface & MIL loader helpers
+│   ├── metal_kernels_common.h   shared MSL primitives, Top-K/Gumbel samplers & affine Q4 QMM templates
 │   ├── qwen4_verify.{m,zig}     Qwen4 40-layer single-CB native Metal verify engine
 │   ├── qwen38_verify.{m,zig}    Qwen3.8 single-CB native Metal verify engine
 │   ├── inkling2_verify.{m,zig}  Inkling-2-Mini single-CB native Metal verify engine
 │   ├── dflash2_native.{m,zig}   shared DFlash2 native Metal speculative drafter
 │   └── engine.c                 DeepSeek V4 native Metal engine
 ├── models/
-│   ├── common/                  shared KV, paged_kv, speculative, verify_qmm, LoRA & expert streaming primitives
-│   ├── qwen4.zig + qwen4/       Qwen4 serving model & moe/gdn/attn/qsa/ple/hc/adapter/loader modules
-│   ├── qwen38.zig + qwen38/     Qwen3.8 serving model & verify/gdn/attn/dflash2/dspine/mtp/adapter/loader modules
-│   ├── inkling2.zig + inkling2/ Inkling-2-Mini serving model & ops/kernels/moe/prefix/dspark/adapter/loader modules
+│   ├── common/                  shared KV, paged_kv, prefix_slot_table, qwen_vision_host, speculative & verify_qmm
+│   ├── qwen4.zig + qwen4/       Qwen4 serving model & ane/snapshot/moe/gdn/attn/qsa/ple/hc/adapter/loader modules
+│   ├── qwen38.zig + qwen38/     Qwen3.8 serving model & ane/prefix/kernels/verify/gdn/attn/dflash2/dspine/mtp/adapter/loader
+│   ├── inkling2.zig + inkling2/ Inkling-2-Mini serving model & weights/kv/ops/kernels/moe/prefix/dspark/adapter/loader
 │   └── deepseek_v4.zig          DeepSeek V4, GLM-5.3, Llama, MiniMax, Nemotron-H model paths
 ├── kvcache/                     KV-cache strategies & paged SSD tiered store
 ├── tokenizer/                   BPE & streaming detokenizer implementations
