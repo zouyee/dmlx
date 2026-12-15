@@ -148,6 +148,41 @@ pub fn readFileBytes(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     return buf.toOwnedSlice(allocator);
 }
 
+pub const ImageGeometry = struct {
+    grid_thw: [3]i32,
+    n_image_pad: usize,
+};
+
+/// Header-only image inspection: reads dimensions without decoding pixels or
+/// allocating an MLX tensor.
+pub fn inspectImageBytes(bytes: []const u8) !ImageGeometry {
+    var x: c_int = 0;
+    var y: c_int = 0;
+    var channels: c_int = 0;
+    const len: c_int = std.math.cast(c_int, bytes.len) orelse return error.ImageTooLarge;
+    if (stbi_info_from_memory(bytes.ptr, len, &x, &y, &channels) == 0) {
+        if (dmlx_imageio_image_info(bytes.ptr, bytes.len, &x, &y) == 0) {
+            return error.ImageDecodeFailed;
+        }
+    }
+    if (x <= 0 or y <= 0) return error.InvalidImageDimensions;
+    const w: usize = @intCast(x);
+    const h: usize = @intCast(y);
+    const rows = (h + cell_size - 1) / cell_size;
+    const cols = (w + cell_size - 1) / cell_size;
+    const tokens = try validateTokenCount(rows, cols);
+    return .{
+        .grid_thw = .{ 1, @intCast(rows), @intCast(cols) },
+        .n_image_pad = tokens,
+    };
+}
+
+pub fn inspectImageFile(allocator: std.mem.Allocator, path: []const u8) !ImageGeometry {
+    const bytes = try readFileBytes(allocator, path);
+    defer allocator.free(bytes);
+    return inspectImageBytes(bytes);
+}
+
 pub fn preprocessImageFile(allocator: std.mem.Allocator, ctx: EagerContext, path: []const u8) !PreprocessOut {
     const bytes = try readFileBytes(allocator, path);
     defer allocator.free(bytes);
@@ -225,6 +260,10 @@ test "Inkling2 preprocess: bytes and file produce the same grid" {
     try std.testing.expectEqual([3]i32{ 1, 2, 3 }, from_bytes.grid_thw);
     try std.testing.expectEqual(from_bytes.grid_thw, from_file.grid_thw);
     try std.testing.expectEqual(@as(usize, 6), from_bytes.n_image_pad);
+
+    const geom = try inspectImageBytes(bytes);
+    try std.testing.expectEqual(from_bytes.grid_thw, geom.grid_thw);
+    try std.testing.expectEqual(from_bytes.n_image_pad, geom.n_image_pad);
     try std.testing.expectEqual(from_bytes.pixels.shape()[0], from_file.pixels.shape()[0]);
     const bytes_f32 = try ops.astype(ctx, from_bytes.pixels, .float32);
     defer bytes_f32.deinit();

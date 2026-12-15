@@ -3403,12 +3403,27 @@ pub const Qwen4ServingModel = struct {
 
     /// Multimodal prefill (P3): injects ViT features before HC tiling, applies
     /// interleaved 3D MRoPE to full-attention & QSA block keys, and stores
-    /// Current cached sequence length from the first full-attention layer.
+    /// Current cached sequence length and QSA indexer cursor from the first full-attention layer.
     pub fn currentCacheLen(self: *const Qwen4ServingModel) i32 {
         for (self.layers, 0..) |*layer, li| {
             if (layer.mixer == .full) return self.states[li].full.offset;
         }
         return 0;
+    }
+
+    const QsaCursor = struct { total_tokens: usize = 0, pooled_blocks: usize = 0 };
+
+    fn currentQsaCursor(self: *const Qwen4ServingModel) QsaCursor {
+        for (self.layers, 0..) |*layer, li| {
+            if (layer.mixer == .full) {
+                const q = &self.states[li].full.qsa;
+                return .{
+                    .total_tokens = @intCast(q.total_tokens),
+                    .pooled_blocks = @intCast(q.pooled_blocks),
+                };
+            }
+        }
+        return .{};
     }
 
     /// Multimodal prefill (resets KV/GDN/PLE/QSA state), installing 3D MRoPE
@@ -3498,10 +3513,13 @@ pub const Qwen4ServingModel = struct {
         defer mrope_tabs.deinit();
 
         // Block-start 3D MRoPE positions (every `compress_ratio` tokens) for QSA indexer.
+        // Read `total_tokens` and `pooled_blocks` directly from live QSA state so
+        // `n_blocks` matches `updateBlockKeys` exactly even after native verify/prefill.
         const r: usize = @intCast(self.cfg.indexer_compress_ratio);
-        const old_blocks = prev_len / r;
-        const total_blocks = (prev_len + ids.len) / r;
-        const n_blocks = total_blocks - old_blocks;
+        const qsa_cur: QsaCursor = if (continue_cache) self.currentQsaCursor() else .{};
+        const old_blocks = qsa_cur.pooled_blocks;
+        const total_blocks = (qsa_cur.total_tokens + ids.len) / r;
+        const n_blocks = if (total_blocks > old_blocks) total_blocks - old_blocks else 0;
         var block_mrope_opt: ?qsa_mod.MropeCosSin = null;
         defer if (block_mrope_opt) |*bm| bm.deinit();
         if (n_blocks > 0) {

@@ -23,6 +23,7 @@ const EagerContext = ops.EagerContext;
 
 extern fn stbi_info_from_memory(buffer: [*c]const u8, len: c_int, x: *c_int, y: *c_int, comp: *c_int) c_int;
 extern fn stbi_load_from_memory(buffer: [*c]const u8, len: c_int, x: *c_int, y: *c_int, channels_in_file: *c_int, desired_channels: c_int) [*c]u8;
+extern fn dmlx_imageio_image_info(bytes: [*c]const u8, len: usize, out_w: *c_int, out_h: *c_int) c_int;
 extern fn dmlx_imageio_decode_rgb(bytes: [*c]const u8, len: usize, out_w: *c_int, out_h: *c_int) ?[*]u8;
 extern fn stbi_image_free(data: ?*anyopaque) void;
 
@@ -203,6 +204,42 @@ pub fn preprocessImageBytes(allocator: std.mem.Allocator, ctx: EagerContext, byt
     return preprocessRgb(allocator, ctx, rgb[0 .. w * h * 3], h, w);
 }
 
+pub const ImageGeometry = struct {
+    grid_thw: [3]i32,
+    n_image_pad: usize,
+};
+
+/// Header-only image inspection: reads dimensions without decoding pixels,
+/// resizing, or allocating an MLX tensor.
+pub fn inspectImageBytes(bytes: []const u8) !ImageGeometry {
+    var x: c_int = 0;
+    var y: c_int = 0;
+    var ch: c_int = 0;
+    const len: c_int = std.math.cast(c_int, bytes.len) orelse return error.ImageTooLarge;
+    if (stbi_info_from_memory(bytes.ptr, len, &x, &y, &ch) == 0) {
+        if (dmlx_imageio_image_info(bytes.ptr, bytes.len, &x, &y) == 0) {
+            return error.ImageDecodeFailed;
+        }
+    }
+    const w, const h = try validateImageDims(x, y);
+    const factor: i64 = @intCast(PATCH * MERGE);
+    const resized = try smartResize(@intCast(h), @intCast(w), factor, MIN_PIXELS, MAX_PIXELS);
+    const rh: usize = @intCast(resized[0]);
+    const rw: usize = @intCast(resized[1]);
+    const gh = rh / PATCH;
+    const gw = rw / PATCH;
+    return .{
+        .grid_thw = .{ 1, @intCast(gh), @intCast(gw) },
+        .n_image_pad = (gh / MERGE) * (gw / MERGE),
+    };
+}
+
+pub fn inspectImageFile(allocator: std.mem.Allocator, path: []const u8) !ImageGeometry {
+    const bytes = try readFileBytes(allocator, path);
+    defer allocator.free(bytes);
+    return inspectImageBytes(bytes);
+}
+
 pub fn preprocessImageFile(allocator: std.mem.Allocator, ctx: EagerContext, path: []const u8) !PreprocessOut {
     const bytes = try readFileBytes(allocator, path);
     defer allocator.free(bytes);
@@ -268,6 +305,10 @@ test "preprocessImageBytes: same result as file path" {
     defer out.deinit();
     try std.testing.expectEqual([3]i32{ 1, 14, 20 }, out.grid_thw);
     try std.testing.expectEqual(@as(usize, 70), out.n_image_pad);
+
+    const geom = try inspectImageBytes(bytes);
+    try std.testing.expectEqual(out.grid_thw, geom.grid_thw);
+    try std.testing.expectEqual(out.n_image_pad, geom.n_image_pad);
 }
 
 test "patchifyNorm: merge-block row order and (c,t,ky,kx) element order" {

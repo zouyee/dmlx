@@ -12,6 +12,7 @@
 //! compaction, and round-boundary barge-in cancellation.
 
 const std = @import("std");
+const mlx = @import("mlx");
 const root = @import("../root.zig");
 const generation_mod = @import("../generation.zig");
 const vision_prompt = @import("../vision_prompt.zig");
@@ -26,6 +27,158 @@ const default_context_budget: usize = 8192;
 const default_max_output_tokens: usize = 256;
 const max_ws_payload_bytes: usize = 16 * 1024 * 1024;
 const max_recent_actions: usize = 8;
+const vision_cache_capacity: usize = 4;
+
+fn retainArray(src: mlx.array.Array) !mlx.array.Array {
+    var dst = mlx.c.c.mlx_array_new();
+    errdefer _ = mlx.c.c.mlx_array_free(dst);
+    try mlx.c.check(mlx.c.c.mlx_array_set(&dst, src.inner));
+    return .{ .inner = dst };
+}
+
+/// Content-addressed LRU cache of materialized ViT features in Unified Memory.
+/// Decouples Stage-1 vision encoding from Stage-2 LLM prefill (sglang-omni style):
+/// repeated or eagerly pre-encoded frames resolve via zero-copy MLX refcount retain.
+const VisionFeatureCache = struct {
+    const Entry = struct {
+        hash: u64,
+        byte_len: usize,
+        features: mlx.array.Array,
+        blocks: [][3]i32,
+        blocks_text: []u8,
+        n_pads: usize,
+        identity: u64,
+
+        fn deinit(self: *Entry, allocator: std.mem.Allocator) void {
+            self.features.deinit();
+            allocator.free(self.blocks);
+            allocator.free(self.blocks_text);
+        }
+    };
+
+    const LookupOut = struct {
+        data: generation_mod.VisionData,
+        blocks_text: []u8,
+        cached: bool,
+        encode_ms: f64,
+    };
+
+    entries: std.ArrayList(Entry) = .empty,
+
+    fn deinit(self: *VisionFeatureCache, allocator: std.mem.Allocator) void {
+        for (self.entries.items) |*e| e.deinit(allocator);
+        self.entries.deinit(allocator);
+    }
+
+    fn clear(self: *VisionFeatureCache, allocator: std.mem.Allocator) void {
+        for (self.entries.items) |*e| e.deinit(allocator);
+        self.entries.clearRetainingCapacity();
+    }
+
+    fn keyHash(bytes: []const u8) u64 {
+        return std.hash.Wyhash.hash(0, bytes);
+    }
+
+    fn findIndex(self: *const VisionFeatureCache, hash: u64, byte_len: usize) ?usize {
+        for (self.entries.items, 0..) |e, i| {
+            if (e.hash == hash and e.byte_len == byte_len) return i;
+        }
+        return null;
+    }
+
+    fn cloneEntry(allocator: std.mem.Allocator, e: *const Entry) !LookupOut {
+        var feats = try retainArray(e.features);
+        errdefer feats.deinit();
+        const blocks = try allocator.dupe([3]i32, e.blocks);
+        errdefer allocator.free(blocks);
+        const blocks_text = try allocator.dupe(u8, e.blocks_text);
+        return .{
+            .data = .{ .features = feats, .blocks = blocks, .identity = e.identity },
+            .blocks_text = blocks_text,
+            .cached = true,
+            .encode_ms = 0.0,
+        };
+    }
+
+    fn put(self: *VisionFeatureCache, allocator: std.mem.Allocator, hash: u64, byte_len: usize, proc: *const vision_prompt.ProcessedImages) !void {
+        if (self.findIndex(hash, byte_len)) |idx| {
+            const existing = self.entries.orderedRemove(idx);
+            try self.entries.append(allocator, existing);
+            return;
+        }
+        var feats = try retainArray(proc.data.features);
+        errdefer feats.deinit();
+        const blocks = try allocator.dupe([3]i32, proc.data.blocks);
+        errdefer allocator.free(blocks);
+        const blocks_text = try allocator.dupe(u8, proc.blocks_text);
+        errdefer allocator.free(blocks_text);
+        if (self.entries.items.len >= vision_cache_capacity) {
+            var oldest = self.entries.orderedRemove(0);
+            oldest.deinit(allocator);
+        }
+        try self.entries.append(allocator, .{
+            .hash = hash,
+            .byte_len = byte_len,
+            .features = feats,
+            .blocks = blocks,
+            .blocks_text = blocks_text,
+            .n_pads = proc.n_pads,
+            .identity = proc.data.identity,
+        });
+    }
+
+    fn getOrEncode(
+        self: *VisionFeatureCache,
+        allocator: std.mem.Allocator,
+        state: *ServerState,
+        img_bytes: []const u8,
+    ) !LookupOut {
+        const hash = keyHash(img_bytes);
+        if (self.findIndex(hash, img_bytes.len)) |idx| {
+            // Promote to MRU
+            const entry = self.entries.orderedRemove(idx);
+            try self.entries.append(allocator, entry);
+            return cloneEntry(allocator, &self.entries.items[self.entries.items.len - 1]);
+        }
+        const vops = state.vtable.vision orelse return error.VisionNotSupported;
+        const vt0 = monotonicNs();
+        const imgs = [_]generation_mod.VisionImage{.{ .bytes = img_bytes }};
+        var proc = try vision_prompt.processImages(allocator, state.ctx, vops, state.vtable.ptr, &imgs);
+        errdefer proc.deinit(allocator);
+        // Do not call `eval()` on the WebSocket worker thread (MLX's thread-local
+        // stream map rejects cross-thread eval of compiled ViT graphs). Because
+        // `VisionFeatureCache` retains the same MLX ArrayDesc via `mlx_array_set`,
+        // once the engine thread evaluates it, all subsequent cache hits reuse
+        // the already-materialized UMA buffer with zero ViT work.
+        const encode_ms = @as(f64, @floatFromInt(monotonicNs() - vt0)) / 1e6;
+        self.put(allocator, hash, img_bytes.len, &proc) catch |err| {
+            std.log.debug("[Realtime] vision cache put skipped: {}", .{err});
+        };
+        const out_blocks_text = proc.blocks_text;
+        proc.blocks_text = &.{};
+        return .{
+            .data = proc.data,
+            .blocks_text = out_blocks_text,
+            .cached = false,
+            .encode_ms = encode_ms,
+        };
+    }
+
+    fn preEncode(self: *VisionFeatureCache, allocator: std.mem.Allocator, state: *ServerState, img_bytes: []const u8) void {
+        const hash = keyHash(img_bytes);
+        if (self.findIndex(hash, img_bytes.len) != null) return;
+        const vops = state.vtable.vision orelse return;
+        const imgs = [_]generation_mod.VisionImage{.{ .bytes = img_bytes }};
+        var proc = vision_prompt.processImages(allocator, state.ctx, vops, state.vtable.ptr, &imgs) catch |err| {
+            std.log.debug("[Realtime] eager vision pre-encode skipped: {}", .{err});
+            return;
+        };
+        defer proc.deinit(allocator);
+        self.put(allocator, hash, img_bytes.len, &proc) catch |err| {
+            std.log.debug("[Realtime] eager vision cache put skipped: {}", .{err});
+        };
+    }
+};
 
 const ActionRecord = struct {
     text: []u8,
@@ -55,6 +208,7 @@ const RealtimeSession = struct {
     // Rolling context for automatic compaction (latest frame + recent assistant actions)
     latest_frame_bytes: ?[]u8 = null,
     recent_actions: std.ArrayList(ActionRecord) = .empty,
+    vision_cache: VisionFeatureCache = .{},
 
     fn init(allocator: std.mem.Allocator) !RealtimeSession {
         return .{
@@ -72,6 +226,7 @@ const RealtimeSession = struct {
         if (self.latest_frame_bytes) |img| self.allocator.free(img);
         for (self.recent_actions.items) |rec| self.allocator.free(rec.text);
         self.recent_actions.deinit(self.allocator);
+        self.vision_cache.deinit(self.allocator);
     }
 
     fn resetLiveState(self: *RealtimeSession) void {
@@ -90,6 +245,7 @@ const RealtimeSession = struct {
         }
         for (self.recent_actions.items) |rec| self.allocator.free(rec.text);
         self.recent_actions.clearRetainingCapacity();
+        self.vision_cache.clear(self.allocator);
     }
 
     fn recordAction(self: *RealtimeSession, text: []const u8) void {
@@ -347,6 +503,7 @@ const BuiltTurn = struct {
     continue_session: bool,
     compacted: bool,
     vision_ms: f64,
+    vision_cached: bool,
 
     fn deinit(self: *BuiltTurn, allocator: std.mem.Allocator) void {
         allocator.free(self.tokens);
@@ -381,21 +538,18 @@ fn buildTurnPrompt(
     const effective_img_bytes = use_img_bytes orelse if (compacted) session.latest_frame_bytes else null;
 
     var vision_ms: f64 = 0.0;
+    var vision_cached = false;
     var vision_data: ?generation_mod.VisionData = null;
     errdefer if (vision_data) |*v| v.deinit(allocator);
     var image_block: ?[]u8 = null;
     defer if (image_block) |ib| allocator.free(ib);
 
     if (effective_img_bytes) |img_bytes| {
-        const vops = state.vtable.vision orelse return error.VisionNotSupported;
-        const vt0 = monotonicNs();
-        const imgs = [_]generation_mod.VisionImage{.{ .bytes = img_bytes }};
-        var proc = try vision_prompt.processImages(allocator, state.ctx, vops, state.vtable.ptr, &imgs);
-        errdefer proc.deinit(allocator);
-        vision_ms = @as(f64, @floatFromInt(monotonicNs() - vt0)) / 1e6;
-        vision_data = proc.data;
-        image_block = proc.blocks_text;
-        proc.blocks_text = &.{};
+        const res = try session.vision_cache.getOrEncode(allocator, state, img_bytes);
+        vision_ms = res.encode_ms;
+        vision_cached = res.cached;
+        vision_data = res.data;
+        image_block = res.blocks_text;
     }
 
     const want_continue = session.session_active and
@@ -449,6 +603,7 @@ fn buildTurnPrompt(
         .continue_session = want_continue,
         .compacted = compacted,
         .vision_ms = vision_ms,
+        .vision_cached = vision_cached,
     };
 }
 
@@ -648,8 +803,8 @@ fn runRealtimeResponse(
         const status_str = if (cancelled) "cancelled" else "completed";
         const done_ev = try std.fmt.allocPrint(
             allocator,
-            "{{\"type\":\"response.done\",\"response\":{{\"id\":\"resp_{d}\",\"status\":\"{s}\",\"incremental\":{},\"compacted\":{},\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d},\"session_tokens\":{d}}},\"timing\":{{\"vision_ms\":{d:.1},\"ttft_ms\":{d:.1},\"decode_ms\":{d:.1},\"total_ms\":{d:.1},\"tok_s\":{d:.1}}}}}}}",
-            .{ resp_id, status_str, built.continue_session, built.compacted, prompt_tokens_len, gen_toks, session.session_tokens, built.vision_ms, ttft_ms, decode_ms, total_ms, tok_s },
+            "{{\"type\":\"response.done\",\"response\":{{\"id\":\"resp_{d}\",\"status\":\"{s}\",\"incremental\":{},\"compacted\":{},\"vision_cached\":{},\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d},\"session_tokens\":{d}}},\"timing\":{{\"vision_ms\":{d:.1},\"ttft_ms\":{d:.1},\"decode_ms\":{d:.1},\"total_ms\":{d:.1},\"tok_s\":{d:.1}}}}}}}",
+            .{ resp_id, status_str, built.continue_session, built.compacted, built.vision_cached, prompt_tokens_len, gen_toks, session.session_tokens, built.vision_ms, ttft_ms, decode_ms, total_ms, tok_s },
         );
         defer allocator.free(done_ev);
         try ws.writeTextFrame(fd, io, done_ev);
@@ -720,11 +875,19 @@ pub fn handleRealtimeConnection(
                             session.resetLiveState();
                             try sendSessionEvent(fd, io, allocator, state, &session, "session.updated");
                         } else if (std.mem.eql(u8, ev_type, "conversation.item.create")) {
-                            ingestConversationItem(&session, parsed.value.object) catch |err| {
+                            if (ingestConversationItem(&session, parsed.value.object)) {
+                                // Stage-1 eager pre-encode while the GPU is idle between turns
+                                // (sglang-omni disaggregated vision stage).
+                                if (session.pending_image) |img| {
+                                    if (state.vtable.vision != null) {
+                                        session.vision_cache.preEncode(allocator, state, img);
+                                    }
+                                }
+                            } else |err| {
                                 const msg = std.fmt.allocPrint(allocator, "Invalid conversation item: {}", .{err}) catch "invalid_item";
                                 defer if (msg.ptr != "invalid_item".ptr) allocator.free(msg);
                                 sendError(fd, io, allocator, "invalid_item", msg);
-                            };
+                            }
                         } else if (std.mem.eql(u8, ev_type, "response.create")) {
                             try runRealtimeResponse(allocator, io, state, fd, &ws_reader, &session, &peer_closed);
                         } else if (std.mem.eql(u8, ev_type, "response.cancel")) {
@@ -775,4 +938,39 @@ test "decodeBase64Image decodes data URL and raw base64" {
     const b2 = try decodeBase64Image(allocator, "d29ybGQ=");
     defer allocator.free(b2);
     try std.testing.expectEqualStrings("world", b2);
+}
+
+test "VisionFeatureCache retains arrays zero-copy and evicts LRU entries" {
+    mlx.c.initErrorHandler();
+    const allocator = std.testing.allocator;
+    var cache = VisionFeatureCache{};
+    defer cache.deinit(allocator);
+
+    for (0..(vision_cache_capacity + 1)) |i| {
+        var key_buf: [16]u8 = undefined;
+        const key = std.fmt.bufPrint(&key_buf, "frame-{d}", .{i}) catch unreachable;
+        const feats = try mlx.array.Array.zeros(allocator, &.{ 2, 4 }, .float32);
+        const blocks = try allocator.dupe([3]i32, &.{.{ 1, 1, 2 }});
+        const blocks_text = try allocator.dupe(u8, "<|image_pad|>");
+        var proc = vision_prompt.ProcessedImages{
+            .data = .{ .features = feats, .blocks = blocks, .identity = i + 1 },
+            .blocks_text = blocks_text,
+            .n_pads = 1,
+        };
+        defer proc.deinit(allocator);
+        try cache.put(allocator, VisionFeatureCache.keyHash(key), key.len, &proc);
+    }
+
+    try std.testing.expectEqual(vision_cache_capacity, cache.entries.items.len);
+    // Entry 0 was evicted; entry 1..capacity remain.
+    try std.testing.expect(cache.findIndex(VisionFeatureCache.keyHash("frame-0"), "frame-0".len) == null);
+    const idx = cache.findIndex(VisionFeatureCache.keyHash("frame-1"), "frame-1".len).?;
+    var cloned = try VisionFeatureCache.cloneEntry(allocator, &cache.entries.items[idx]);
+    defer {
+        cloned.data.deinit(allocator);
+        allocator.free(cloned.blocks_text);
+    }
+    try std.testing.expect(cloned.cached);
+    try std.testing.expectEqual(@as(u64, 2), cloned.data.identity);
+    try std.testing.expectEqualStrings("<|image_pad|>", cloned.blocks_text);
 }

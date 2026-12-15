@@ -86,14 +86,14 @@ pub const QwenVisionHost = struct {
         merge: i32,
         image: generation.VisionImage,
     ) !generation.VisionImageInfo {
-        var pp = switch (image) {
-            .path => |p| try qwen38_preprocess.preprocessImageFile(allocator, ctx, p),
-            .bytes => |b| try qwen38_preprocess.preprocessImageBytes(allocator, ctx, b),
+        _ = ctx;
+        const geom = switch (image) {
+            .path => |p| try qwen38_preprocess.inspectImageFile(allocator, p),
+            .bytes => |b| try qwen38_preprocess.inspectImageBytes(b),
         };
-        defer pp.deinit();
         return .{
-            .block = .{ pp.grid_thw[0], @divExact(pp.grid_thw[1], merge), @divExact(pp.grid_thw[2], merge) },
-            .n_pads = pp.n_image_pad,
+            .block = .{ geom.grid_thw[0], @divExact(geom.grid_thw[1], merge), @divExact(geom.grid_thw[2], merge) },
+            .n_pads = geom.n_image_pad,
         };
     }
 

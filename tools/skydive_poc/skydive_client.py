@@ -314,7 +314,8 @@ def run_bench_e2e(ws_url: str) -> None:
                     snippet = "".join(deltas).replace("\n", " ")[:100]
                     print(
                         f"[{label}] status={resp['status']} incremental={resp['incremental']} "
-                        f"compacted={resp['compacted']} in={resp['usage']['input_tokens']} "
+                        f"compacted={resp['compacted']} vcached={resp.get('vision_cached', False)} "
+                        f"in={resp['usage']['input_tokens']} "
                         f"out={resp['usage']['output_tokens']} sess={resp['usage']['session_tokens']} "
                         f"vision={resp['timing']['vision_ms']}ms ttft={resp['timing']['ttft_ms']}ms "
                         f"tok/s={resp['timing']['tok_s']} cancel_lat={cancel_ms:.1f}ms | {snippet!r}",
@@ -329,6 +330,7 @@ def run_bench_e2e(ws_url: str) -> None:
         run_turn("Turn3 Incr Vision", "The screen changed. Describe the new center color briefly.", frame2)
         run_turn("Turn4 Barge-In Cancel", "List 20 detailed steps to organize desktop folders.", cancel_after_deltas=4)
         run_turn("Turn5 Post-Cancel Incr", "Stop listing. Just reply OK.")
+        run_turn("Turn6 Cached Vision", "Confirm the center color again in 3 words.", frame2)
     finally:
         ws.close()
 

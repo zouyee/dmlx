@@ -254,14 +254,11 @@ pub const Inkling2VTableAdapter = struct {
 
     pub fn visionInspectImage(ctx_ptr: *anyopaque, image: generation.VisionImage) anyerror!generation.VisionImageInfo {
         const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
-        _ = pthread.pthread_mutex_lock(&self.mu);
-        defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        var pp = switch (image) {
-            .path => |path| try inkling2_preprocess.preprocessImageFile(self.allocator, self.model.ctx, path),
-            .bytes => |bytes| try inkling2_preprocess.preprocessImageBytes(self.allocator, self.model.ctx, bytes),
+        const geom = switch (image) {
+            .path => |path| try inkling2_preprocess.inspectImageFile(self.allocator, path),
+            .bytes => |bytes| try inkling2_preprocess.inspectImageBytes(bytes),
         };
-        defer pp.deinit();
-        return .{ .block = pp.grid_thw, .n_pads = pp.n_image_pad };
+        return .{ .block = geom.grid_thw, .n_pads = geom.n_image_pad };
     }
 
     pub fn visionProcessImage(ctx_ptr: *anyopaque, image: generation.VisionImage) anyerror!generation.VisionImageOut {
