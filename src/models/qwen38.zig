@@ -2032,6 +2032,84 @@ pub const Qwen38ServingModel = struct {
         return self.forwardTokensWithVisionImpl(ids, vision, capture);
     }
 
+    /// Current cached sequence length from the first full-attention layer.
+    pub fn currentCacheLen(self: *const Qwen38ServingModel) i32 {
+        for (self.caches) |*st| {
+            switch (st.*) {
+                .attn => |*a| return a.len(),
+                .gdn => {},
+            }
+        }
+        return 0;
+    }
+
+    /// Incremental text continuation on the live KV/GDN state (no reset),
+    /// returning last-position logits and all hidden rows for MTP priming.
+    pub fn forwardTokensAppendAllHidden(self: *Qwen38ServingModel, ids: []const u32) !ForwardCoreOut {
+        return self.forwardTokensCoreCont(ids, .all, true, true, null, null);
+    }
+
+    /// Incremental vision continuation on the live KV/GDN state (no reset).
+    /// Computes local 3D MRoPE positions for the new turn, shifts them by
+    /// `currentCacheLen() + rope_delta`, and accumulates `rope_delta`.
+    pub fn forwardTokensAppendVisionCapture(
+        self: *Qwen38ServingModel,
+        ids: []const u32,
+        vision: VisionInput,
+        capture: HiddenCapture,
+    ) !ForwardCoreOut {
+        const allocator = self.allocator;
+        const ctx = self.ctx;
+        const cfg = self.cfg;
+        const hidden: i32 = @intCast(cfg.hidden_size);
+
+        if (vision.blocks.len == 0) {
+            return self.forwardTokensCoreCont(ids, capture, true, true, null, null);
+        }
+        if (!cfg.mrope_interleaved) return error.UnsupportedMropeLayout;
+        var n_pads: usize = 0;
+        for (ids) |t| n_pads += @intFromBool(t == cfg.image_token_id);
+        const fshape = vision.features.shape();
+        if (fshape.len != 2 or fshape[0] != @as(i32, @intCast(n_pads)) or fshape[1] != hidden) {
+            return error.ImageBlockMismatch;
+        }
+
+        const base_pos: i32 = self.currentCacheLen() + self.rope_delta;
+        var mres = try qwen38_mrope.computePositionIds(
+            allocator,
+            ids,
+            vision.blocks,
+            cfg.image_token_id,
+            cfg.vision_start_token_id,
+        );
+        defer mres.deinit(allocator);
+        for (&mres.position_ids) |ch| {
+            for (ch) |*p| p.* += base_pos;
+        }
+
+        if (self.embed_table_bf16 == null) {
+            self.embed_table_bf16 = try buildResidentEmbedTable(ctx, self.ws, hidden);
+        }
+        const ids_i32 = try allocator.alloc(i32, ids.len);
+        defer allocator.free(ids_i32);
+        for (ids, 0..) |t, i| ids_i32[i] = @intCast(t);
+        const id_arr = try Array.fromData(allocator, i32, ids_i32, &[_]i32{@intCast(ids_i32.len)});
+        defer id_arr.deinit();
+        const rows = try shape_mod.takeAxis(ctx, self.embed_table_bf16.?, id_arr, 0);
+        defer rows.deinit();
+        const merged = try mergeVisionFeatures(ctx, rows, ids, vision.features, cfg.image_token_id);
+        defer merged.deinit();
+        const emb = try ops.reshape(ctx, merged, &[_]i32{ 1, @intCast(ids.len), hidden });
+        defer emb.deinit();
+
+        var mr = try buildMropeCosSin(allocator, cfg, &mres, ids.len);
+        defer mr.deinit();
+
+        const res = try self.forwardTokensCoreCont(ids, capture, true, true, .{ .emb = emb, .mrope = mr }, null);
+        self.setRopeDelta(self.rope_delta + mres.rope_delta);
+        return res;
+    }
+
     /// forwardTokens + the pre-final-norm hidden at the last position (the
     /// MTP head's chaining input after a prefill or plain decode step).
     pub fn forwardTokensHidden(self: *Qwen38ServingModel, ids: []const u32) !ForwardHiddenOut {

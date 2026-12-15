@@ -292,6 +292,9 @@ fn formatIncrementalTurn(
             if (image_block) |ib| try out.appendSlice(allocator, ib);
             try out.appendSlice(allocator, if (user_text.len > 0) user_text else "Observe the updated screen and output the next action.");
             try out.appendSlice(allocator, "<|im_end|>\n<|im_start|>assistant\n");
+            if (skip_thinking) {
+                try out.appendSlice(allocator, "<think>\n\n</think>\n\n");
+            }
         },
     }
     return out.toOwnedSlice(allocator);
@@ -389,8 +392,8 @@ fn buildTurnPrompt(
     var tokens_list = std.ArrayList(u32).empty;
     errdefer tokens_list.deinit(allocator);
 
-    const skip_thinking = state.chat_template.template_type == .inkling and
-        std.mem.eql(u8, session.reasoning_effort, "none");
+    const skip_thinking = std.mem.eql(u8, session.reasoning_effort, "none");
+    const inkling_skip_thinking = state.chat_template.template_type == .inkling and skip_thinking;
 
     if (want_continue) {
         if (session.last_emitted_token) |lt| {
@@ -415,9 +418,10 @@ fn buildTurnPrompt(
             .{ .role = "system", .content = sys_text },
             .{ .role = "user", .content = user_buf.items, .has_vision = image_block != null },
         };
-        const base_prompt = try state.chat_template.applyWithOptions(&msgs, true, session.reasoning_effort, null);
+        const empty_think_override: ?bool = if (skip_thinking) true else null;
+        const base_prompt = try state.chat_template.applyWithOptions(&msgs, true, session.reasoning_effort, empty_think_override);
         defer allocator.free(base_prompt);
-        const prompt_str = if (skip_thinking)
+        const prompt_str = if (inkling_skip_thinking)
             try std.mem.concat(allocator, u8, &.{ base_prompt, "<|message_model|><|content_text|>" })
         else
             try allocator.dupe(u8, base_prompt);

@@ -161,6 +161,93 @@ def capture_screen_jpeg(max_width: int = 1024) -> bytes:
             os.remove(path)
 
 
+def extract_dirty_roi(prev_jpg: bytes | None, curr_jpg: bytes, pad: int = 32) -> tuple[bytes, str | None]:
+    """Compute dirty bounding box against `prev_jpg` when Pillow is available.
+    Returns `(image_bytes_to_send, roi_note_or_none)`. Falls back to full frame."""
+    if prev_jpg is None:
+        return curr_jpg, None
+    try:
+        import io
+        from PIL import Image, ImageChops  # type: ignore
+
+        im0 = Image.open(io.BytesIO(prev_jpg)).convert("RGB")
+        im1 = Image.open(io.BytesIO(curr_jpg)).convert("RGB")
+        if im0.size != im1.size:
+            return curr_jpg, None
+        diff = ImageChops.difference(im0, im1).point(lambda p: 255 if p > 12 else 0)
+        bbox = diff.getbbox()
+        if bbox is None:
+            return b"", None  # visually identical
+        w, h = im1.size
+        x0 = max(0, bbox[0] - pad)
+        y0 = max(0, bbox[1] - pad)
+        x1 = min(w, bbox[2] + pad)
+        y1 = min(h, bbox[3] + pad)
+        area_ratio = ((x1 - x0) * (y1 - y0)) / float(w * h)
+        if area_ratio >= 0.45 or (x1 - x0) < 64 or (y1 - y0) < 64:
+            return curr_jpg, None
+        buf = io.BytesIO()
+        im1.crop((x0, y0, x1, y1)).save(buf, format="JPEG", quality=85)
+        return buf.getvalue(), f"[Changed ROI ({x0},{y0})-({x1},{y1}) inside {w}x{h}]"
+    except Exception:
+        return curr_jpg, None
+
+
+class HumanOverrideGuard:
+    """Polls physical mouse movement and double-Esc on macOS Quartz so the user
+    can interrupt generation (`response.cancel`) and pause execution anytime."""
+
+    def __init__(self) -> None:
+        self.available = False
+        self._last_pos: tuple[float, float] | None = None
+        self._last_esc_t: float = 0.0
+        self._esc_was_down: bool = False
+        self._ignore_mouse_until: float = 0.0
+        try:
+            import Quartz  # type: ignore
+
+            self._quartz = Quartz
+            self.available = True
+            self._last_pos = self._mouse_pos()
+        except Exception:
+            self._quartz = None
+
+    def _mouse_pos(self) -> tuple[float, float] | None:
+        if not self.available:
+            return None
+        ev = self._quartz.CGEventCreate(None)
+        loc = self._quartz.CGEventGetLocation(ev)
+        return (float(loc.x), float(loc.y))
+
+    def mark_synthetic_motion(self, duration_s: float = 0.25) -> None:
+        self._ignore_mouse_until = time.perf_counter() + duration_s
+        self._last_pos = self._mouse_pos()
+
+    def check_override(self) -> str | None:
+        if not self.available:
+            return None
+        now = time.perf_counter()
+        # Double-Esc detection (macOS virtual keycode 53 = Escape)
+        esc_down = bool(self._quartz.CGEventSourceKeyState(self._quartz.kCGEventSourceStateCombinedSessionState, 53))
+        if esc_down and not self._esc_was_down:
+            if now - self._last_esc_t <= 0.45:
+                self._esc_was_down = esc_down
+                return "double_esc"
+            self._last_esc_t = now
+        self._esc_was_down = esc_down
+
+        # Physical mouse displacement > 24px outside synthetic agent motion
+        pos = self._mouse_pos()
+        if pos is not None and self._last_pos is not None and now >= self._ignore_mouse_until:
+            dx = pos[0] - self._last_pos[0]
+            dy = pos[1] - self._last_pos[1]
+            if dx * dx + dy * dy > 24.0 * 24.0:
+                self._last_pos = pos
+                return "mouse_move"
+        self._last_pos = pos
+        return None
+
+
 def execute_cgevent_action(action: dict) -> None:
     """Execute a structured desktop action via Quartz CGEvent (requires PyObjC)."""
     import Quartz  # type: ignore
@@ -267,41 +354,64 @@ def run_desktop_loop(ws_url: str, instruction: str, fps: float, execute: bool) -
         _ = ws.recv_json()
 
         last_digest = None
+        last_jpg: bytes | None = None
+        guard = HumanOverrideGuard()
         interval = 1.0 / max(fps, 0.2)
-        print(f"[Skydive PoC] mode={'EXECUTE' if execute else 'DRY-RUN'} fps={fps} goal={instruction!r}", flush=True)
+        print(
+            f"[Skydive PoC] mode={'EXECUTE' if execute else 'DRY-RUN'} fps={fps} "
+            f"override_guard={guard.available} goal={instruction!r}",
+            flush=True,
+        )
         while True:
             t0 = time.perf_counter()
+            if (reason := guard.check_override()) is not None:
+                print(f"[Human Override: {reason}] Pausing session.", flush=True)
+                ws.send_json({"type": "response.cancel"})
+                break
             jpg = capture_screen_jpeg()
             digest = hashlib.sha256(jpg).digest()
             if digest != last_digest:
+                payload_jpg, roi_note = extract_dirty_roi(last_jpg, jpg)
                 last_digest = digest
-                b64 = base64.b64encode(jpg).decode("ascii")
+                last_jpg = jpg
+                if not payload_jpg:
+                    continue
+                b64 = base64.b64encode(payload_jpg).decode("ascii")
+                prompt_text = f"{roi_note} Goal: {instruction}" if roi_note else f"Goal: {instruction}"
                 ws.send_json({
                     "type": "conversation.item.create",
                     "item": {
                         "role": "user",
                         "content": [
                             {"type": "input_image", "image_url": f"data:image/jpeg;base64,{b64}"},
-                            {"type": "input_text", "text": f"Goal: {instruction}"},
+                            {"type": "input_text", "text": prompt_text},
                         ],
                     },
                 })
                 ws.send_json({"type": "response.create"})
                 out_chunks = []
+                cancelled_by_user = False
                 while True:
+                    if (reason := guard.check_override()) is not None and not cancelled_by_user:
+                        print(f"[Human Override: {reason}] Sending response.cancel...", flush=True)
+                        ws.send_json({"type": "response.cancel"})
+                        cancelled_by_user = True
                     ev = ws.recv_json()
                     if ev.get("type") == "response.text.delta":
                         out_chunks.append(ev.get("delta", ""))
                     elif ev.get("type") == "response.done":
                         text = "".join(out_chunks).strip()
-                        print(f"[Action] timing={ev['response']['timing']} text={text}", flush=True)
-                        if execute:
+                        print(f"[Action] roi={roi_note is not None} timing={ev['response']['timing']} text={text}", flush=True)
+                        if execute and not cancelled_by_user:
                             try:
                                 act = json.loads(text)
+                                guard.mark_synthetic_motion()
                                 execute_cgevent_action(act)
                             except Exception as exc:
                                 print(f"[Execute skipped] {exc}", flush=True)
                         break
+                if cancelled_by_user:
+                    break
             dt = time.perf_counter() - t0
             if dt < interval:
                 time.sleep(interval - dt)

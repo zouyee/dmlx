@@ -155,6 +155,8 @@ pub const Qwen38VTableAdapter = struct {
         .prefill = &mtpPrefill,
         .lastCachedTokens = &mtpLastCachedTokens,
         .prefillVision = &mtpPrefillVision,
+        .appendText = &mtpAppendText,
+        .appendVision = &mtpAppendVision,
         .draft = &mtpDraft,
         .draftGreedy = &mtpDraftGreedy,
         .verify = &mtpVerify,
@@ -1911,7 +1913,8 @@ pub const Qwen38VTableAdapter = struct {
         const self: *Qwen38VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        const m = self.mtp.?;
+        if (self.dspine != null or self.dflash2 != null) return error.VisionMtpNotSupported;
+        const m = self.mtp orelse return error.MtpNotEnabled;
         m.cache.deinit();
         m.cache = .{};
         self.mtp_round_old_len = null;
@@ -1935,6 +1938,41 @@ pub const Qwen38VTableAdapter = struct {
         else
             true;
         m.attn.rope_extra = if (drafter_delta) self.model.rope_delta else 0;
+        return out;
+    }
+
+    /// Incremental text continuation on the active Qwen3.8 MTP session (no reset).
+    fn mtpAppendText(ctx_ptr: *anyopaque, ids: []const u32) anyerror!generation.MtpStepOut {
+        const self: *Qwen38VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        if (self.dspine != null or self.dflash2 != null) return error.IncrementalNotSupported;
+        const m = self.mtp orelse return error.MtpNotEnabled;
+        self.mtp_round_old_len = null;
+        const res = try self.model.forwardTokensAppendAllHidden(ids);
+        defer res.logits.deinit();
+        defer res.hidden.?.deinit();
+        const out = try self.mtpPrefillTail(ids, res.logits, res.hidden.?);
+        m.attn.rope_extra = self.model.rope_delta;
+        return out;
+    }
+
+    /// Incremental vision continuation on the active Qwen3.8 MTP session (no reset).
+    fn mtpAppendVision(ctx_ptr: *anyopaque, ids: []const u32, vision: generation.VisionData) anyerror!generation.MtpStepOut {
+        const self: *Qwen38VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        if (self.dspine != null or self.dflash2 != null) return error.IncrementalNotSupported;
+        const m = self.mtp orelse return error.MtpNotEnabled;
+        self.mtp_round_old_len = null;
+        const res = try self.model.forwardTokensAppendVisionCapture(ids, .{
+            .features = vision.features,
+            .blocks = vision.blocks,
+        }, .all);
+        defer res.logits.deinit();
+        defer res.hidden.?.deinit();
+        const out = try self.mtpPrefillTail(ids, res.logits, res.hidden.?);
+        m.attn.rope_extra = self.model.rope_delta;
         return out;
     }
 
