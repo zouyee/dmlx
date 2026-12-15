@@ -189,6 +189,24 @@ int inkling2_native_verify_tree(
     Ink2VerifyOutputs *out
 );
 
+typedef struct {
+    const uint32_t *token_ids_a; // [L_a]
+    const int32_t *parents_a;    // [L_a], parents_a[0] == -1
+    int32_t L_a;                 // 1..7
+    const Ink2VisitStateView *visits_a; // [48]
+    const uint32_t *token_ids_b; // [L_b]
+    const int32_t *parents_b;    // [L_b], parents_b[0] == -1
+    int32_t L_b;                 // 1..7 (L_a + L_b <= 8)
+    const Ink2VisitStateView *visits_b; // [48]
+    int32_t compute_argmax;      // 1 = compute greedy argmax[L_a + L_b] inside same CB
+} Ink2PairVerifyInputs;
+
+int inkling2_native_verify_tree_pair(
+    Ink2NativeEngine *eng,
+    const Ink2PairVerifyInputs *in,
+    Ink2VerifyOutputs *out
+);
+
 int inkling2_native_sample_logits(
     Ink2NativeEngine *eng,
     int32_t L,
@@ -205,6 +223,16 @@ int inkling2_native_commit_tree(
     const int32_t *path,
     int32_t path_len,
     const Ink2VisitStateView *visits
+);
+
+int inkling2_native_commit_tree_pair(
+    Ink2NativeEngine *eng,
+    const int32_t *path_a,
+    int32_t path_len_a,
+    const Ink2VisitStateView *visits_a,
+    const int32_t *path_b,
+    int32_t path_len_b,
+    const Ink2VisitStateView *visits_b
 );
 
 typedef struct {

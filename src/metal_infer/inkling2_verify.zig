@@ -176,9 +176,27 @@ pub extern "c" fn inkling2_native_get_shared_ctx(
     out_lm_b_off: *usize,
 ) c_int;
 
+pub const Ink2PairVerifyInputs = extern struct {
+    token_ids_a: [*]const u32,
+    parents_a: [*]const i32,
+    L_a: i32,
+    visits_a: [*]const Ink2VisitStateView,
+    token_ids_b: [*]const u32,
+    parents_b: [*]const i32,
+    L_b: i32,
+    visits_b: [*]const Ink2VisitStateView,
+    compute_argmax: i32,
+};
+
 pub extern "c" fn inkling2_native_verify_tree(
     eng: *Ink2NativeEngine,
     in: *const Ink2VerifyInputs,
+    out: *Ink2VerifyOutputs,
+) c_int;
+
+pub extern "c" fn inkling2_native_verify_tree_pair(
+    eng: *Ink2NativeEngine,
+    in: *const Ink2PairVerifyInputs,
     out: *Ink2VerifyOutputs,
 ) c_int;
 
@@ -198,6 +216,16 @@ pub extern "c" fn inkling2_native_commit_tree(
     path: [*]const i32,
     path_len: i32,
     visits: [*]const Ink2VisitStateView,
+) c_int;
+
+pub extern "c" fn inkling2_native_commit_tree_pair(
+    eng: *Ink2NativeEngine,
+    path_a: [*]const i32,
+    path_len_a: i32,
+    visits_a: [*]const Ink2VisitStateView,
+    path_b: [*]const i32,
+    path_len_b: i32,
+    visits_b: [*]const Ink2VisitStateView,
 ) c_int;
 
 pub const Ink2PrefillInputs = extern struct {

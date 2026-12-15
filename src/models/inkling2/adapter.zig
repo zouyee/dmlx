@@ -108,6 +108,9 @@ pub const Inkling2VTableAdapter = struct {
     model: *inkling2.Inkling2ServingModel,
     allocator: std.mem.Allocator,
     default_request: InklingRequestState = .{},
+    /// Secondary slot state for 2-request concurrent DFlash2 Pair-Batch.
+    pair_state: ?*state_mod.InklingSequenceState = null,
+    pair_req: InklingRequestState = .{},
     /// Request that adapter operations read and mutate.
     req: *InklingRequestState = undefined,
     mu: pthread.pthread_mutex_t,
@@ -975,6 +978,22 @@ pub const Inkling2VTableAdapter = struct {
                 std.log.warn("Inkling DFlash2: native Metal drafter init failed ({}); using MLX path", .{err});
             };
         }
+        if (self.ink2_native != null and self.df2_native != null and self.dspark == null and
+            std.c.getenv("DMLX_NO_DF2_PAIR_BATCH") == null)
+        {
+            self.mtp_ops.pair_batch = .{
+                .prefillSlot = &mtpPairPrefillSlot,
+                .draftTreeSlot = &mtpPairDraftTreeSlot,
+                .draftTreePair = &mtpPairDraftTreePair,
+                .verifyTreePair = &mtpPairVerifyTreePair,
+                .verifyTreeDecidePair = &mtpPairVerifyTreeDecidePair,
+                .commitTreePair = &mtpPairCommitTreePair,
+                .rollbackTreePair = &mtpPairRollbackTreePair,
+                .finishPair = &mtpPairFinishPair,
+            };
+            accept_gpu.precompileKernels(self.allocator);
+            std.log.info("Inkling2: dual-request native Pair-Batch enabled (weight-shared DFlash2 + verify)", .{});
+        }
         return true;
     }
 
@@ -1349,6 +1368,10 @@ pub const Inkling2VTableAdapter = struct {
         const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        return self.mtpPrefillLocked(ids);
+    }
+
+    fn mtpPrefillLocked(self: *Inkling2VTableAdapter, ids: []const u32) anyerror!generation.MtpStepOut {
         self.syncNativeVerify();
         self.req.native_state_synced = false;
         self.clearBlock();
@@ -1718,9 +1741,9 @@ pub const Inkling2VTableAdapter = struct {
         }
     };
 
-    fn buildNativeVisitViews(self: *Inkling2VTableAdapter, out: *[48]ink2_nv.Ink2VisitStateView) bool {
-        if (self.model.active.caches.len != 48) return false;
-        for (self.model.active.caches, 0..) |*cache, v| {
+    fn buildNativeVisitViewsForState(state: *state_mod.InklingSequenceState, out: *[48]ink2_nv.Ink2VisitStateView) bool {
+        if (state.caches.len != 48) return false;
+        for (state.caches, 0..) |*cache, v| {
             const k = cache.keys orelse return false;
             const val = cache.values orelse return false;
             const kp = c.c.mlx_array_data_uint8(k.inner) orelse return false;
@@ -1758,6 +1781,10 @@ pub const Inkling2VTableAdapter = struct {
             out[v] = view;
         }
         return true;
+    }
+
+    fn buildNativeVisitViews(self: *Inkling2VTableAdapter, out: *[48]ink2_nv.Ink2VisitStateView) bool {
+        return buildNativeVisitViewsForState(self.model.active, out);
     }
 
     /// Tree verify over rows [anchor, tokens...]. Node parents index
@@ -2284,9 +2311,641 @@ pub const Inkling2VTableAdapter = struct {
         self.clearBlock();
     }
 
+    const PairVerifyState = struct {
+        s_a: usize,
+        s_b: usize,
+        outputs: ink2_nv.Ink2VerifyOutputs,
+        visits_a: [48]ink2_nv.Ink2VisitStateView,
+        visits_b: [48]ink2_nv.Ink2VisitStateView,
+    };
+
+    fn prepareNativeVerifyState(
+        self: *Inkling2VTableAdapter,
+        eng: *ink2_nv.Ink2NativeEngine,
+        state: *state_mod.InklingSequenceState,
+        req: *InklingRequestState,
+        extra_rows: usize,
+    ) !bool {
+        var need_grow = false;
+        for (state.caches) |*cache| {
+            if (cache.keys) |k| {
+                const used_rows = if (cache.hasSharedPrefix()) cache.tailLen() else cache.len;
+                if (used_rows + extra_rows + 1 > @as(usize, @intCast(k.shape()[2]))) {
+                    need_grow = true;
+                    break;
+                }
+            }
+        }
+        if (need_grow) ink2_nv.inkling2_native_sync(eng);
+        const prev = self.model.active;
+        self.model.bind(state);
+        defer self.model.bind(prev);
+        const ready = try self.model.ensureNativeVerifyReady(extra_rows, !req.native_state_synced);
+        if (ready) req.native_state_synced = true;
+        return ready;
+    }
+
+    fn mtpPairPrefillSlot(ctx_ptr: *anyopaque, slot: usize, ids: []const u32) anyerror!generation.MtpStepOut {
+        const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        if (slot == 0) {
+            return self.mtpPrefillLocked(ids);
+        }
+        if (slot != 1) return error.InvalidPairSlot;
+        if (self.pair_state == null) {
+            const ps = try self.allocator.create(state_mod.InklingSequenceState);
+            errdefer self.allocator.destroy(ps);
+            ps.* = try self.model.newState();
+            self.pair_state = ps;
+        }
+        const prev_state = self.model.active;
+        const prev_req = self.req;
+        self.model.bind(self.pair_state.?);
+        self.req = &self.pair_req;
+        defer {
+            self.model.bind(prev_state);
+            self.req = prev_req;
+        }
+        return self.mtpPrefillLocked(ids);
+    }
+
+    fn mtpDraftTreeLockedForSlot(
+        self: *Inkling2VTableAdapter,
+        slot: usize,
+        anchor: u32,
+        max_nodes: usize,
+        children: usize,
+        temperature: f32,
+        seed: u64,
+    ) !generation.MtpDraftTree {
+        const drafter = self.dflash2 orelse return error.TreeVerifyUnavailable;
+        const req: *InklingRequestState = if (slot == 0) self.req else &self.pair_req;
+        req.clearBlock();
+        const eff_max_nodes: usize = @min(max_nodes, 3);
+        const anchor_pos: i64 = @intCast(req.start_pos);
+
+        if (self.df2_native) |eng| {
+            const ring = if (req.df2_ctx) |*r| r else return error.DFlash2NotLoaded;
+            var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
+            if (ensureDf2RingReady(ring, &req.df2_ring_ready, &rings)) {
+                var block_ids: [8]u32 = .{drafter.cfg.mask_token_id} ** 8;
+                block_ids[0] = anchor;
+                const ctx_len: i32 = if (ring.isCompact()) @intCast(ring.fed) else @intCast(ring.ring_slots);
+                var front: df2_nv.DFlash2DraftFrontOut = undefined;
+                if (df2_nv.dflash2_native_draft_front(eng, &block_ids, @intCast(ring.fed), ctx_len, ring.capacity, 0, &rings, &front) == 0) {
+                    const P: usize = drafter.cfg.block_size - 1;
+                    const K_u: usize = drafter.cfg.selector_top_k;
+                    const R_u: usize = drafter.cfg.selector_rank;
+                    const pcb_ptr: [*]const u16 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(drafter.predecessor_codebook.inner) orelse return error.MissingCodebook));
+                    const scb_ptr: [*]const u16 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(drafter.successor_codebook.inner) orelse return error.MissingCodebook));
+                    const vocab_u: usize = @intCast(drafter.cfg.vocab_size);
+                    if (anchor < vocab_u and R_u <= 256) {
+                        var tree = try qwen38_dflash2.selectTreeBestFirstHostDirect(
+                            self.allocator,
+                            &drafter.cfg,
+                            P,
+                            K_u,
+                            R_u,
+                            vocab_u,
+                            front.cand_ids[0 .. P * K_u],
+                            front.unary[0 .. P * K_u],
+                            front.hp[0 .. P * R_u],
+                            scb_ptr,
+                            pcb_ptr,
+                            anchor,
+                            anchor_pos,
+                            eff_max_nodes,
+                            children,
+                            temperature,
+                            seed,
+                        );
+                        tree.allocator.free(tree.depth);
+                        return .{
+                            .tokens = tree.tokens,
+                            .parents = tree.parents,
+                            .positions = tree.positions,
+                            .anchor_pos = anchor_pos,
+                            .allocator = tree.allocator,
+                        };
+                    }
+                }
+            }
+        }
+
+        const prev_req = self.req;
+        self.req = req;
+        defer self.req = prev_req;
+        verify_qmm.arm();
+        defer verify_qmm.disarm();
+        const anchor_data = [_]i32{@intCast(anchor)};
+        const anchor_array = try Array.fromData(self.allocator, i32, &anchor_data, &.{1});
+        defer anchor_array.deinit();
+        var block = try self.draftBlock(anchor_array);
+        defer block.deinit();
+        var tree = if (temperature > 0.0)
+            try qwen38_dflash2.selectTreeBestFirst(self.model.ctx, drafter, block.hidden, block.logits, 0, 0, anchor, anchor_pos, eff_max_nodes, children, temperature, seed)
+        else
+            try qwen38_dflash2.selectTree(self.model.ctx, drafter, block.hidden, block.logits, anchor, anchor_pos, eff_max_nodes, children);
+        tree.allocator.free(tree.depth);
+        return .{
+            .tokens = tree.tokens,
+            .parents = tree.parents,
+            .positions = tree.positions,
+            .anchor_pos = anchor_pos,
+            .allocator = tree.allocator,
+        };
+    }
+
+    fn mtpPairDraftTreeSlot(
+        ctx_ptr: *anyopaque,
+        slot: usize,
+        anchor: u32,
+        max_nodes: usize,
+        children: usize,
+        temperature: f32,
+        seed: u64,
+    ) anyerror!generation.MtpDraftTree {
+        const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        return self.mtpDraftTreeLockedForSlot(slot, anchor, max_nodes, children, temperature, seed);
+    }
+
+    fn mtpPairDraftTreePair(
+        ctx_ptr: *anyopaque,
+        anchor_a: u32,
+        anchor_b: u32,
+        max_nodes: usize,
+        children: usize,
+        temp_a: f32,
+        seed_a: u64,
+        temp_b: f32,
+        seed_b: u64,
+        out_a: *generation.MtpDraftTree,
+        out_b: *generation.MtpDraftTree,
+    ) anyerror!void {
+        const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const drafter = self.dflash2 orelse return error.TreeVerifyUnavailable;
+        self.req.clearBlock();
+        self.pair_req.clearBlock();
+
+        // Native Inkling2 verify scratch holds MAX_L = 8 rows total:
+        // (1 + N_a) + (1 + N_b) <= 8 => N_a + N_b <= 6.
+        const total_budget: usize = @min(max_nodes * 2, 6);
+        if (self.df2_native) |eng| {
+            if (self.req.df2_ctx != null and self.pair_req.df2_ctx != null) {
+                const ring_a = &self.req.df2_ctx.?;
+                const ring_b = &self.pair_req.df2_ctx.?;
+                var rings_a: [5]df2_nv.DFlash2RingLayerView = undefined;
+                var rings_b: [5]df2_nv.DFlash2RingLayerView = undefined;
+                if (ensureDf2RingReady(ring_a, &self.req.df2_ring_ready, &rings_a) and
+                    ensureDf2RingReady(ring_b, &self.pair_req.df2_ring_ready, &rings_b))
+                {
+                    const P: usize = drafter.cfg.block_size - 1;
+                    const K_u: usize = drafter.cfg.selector_top_k;
+                    const R_u: usize = drafter.cfg.selector_rank;
+                    var block_ids_a: [8]u32 = .{drafter.cfg.mask_token_id} ** 8;
+                    var block_ids_b: [8]u32 = .{drafter.cfg.mask_token_id} ** 8;
+                    block_ids_a[0] = anchor_a;
+                    block_ids_b[0] = anchor_b;
+                    const ctx_len_a: i32 = if (ring_a.isCompact()) @intCast(ring_a.fed) else @intCast(ring_a.ring_slots);
+                    const ctx_len_b: i32 = if (ring_b.isCompact()) @intCast(ring_b.fed) else @intCast(ring_b.ring_slots);
+                    var front_a: df2_nv.DFlash2DraftFrontOut = undefined;
+                    var front_b: df2_nv.DFlash2DraftFrontOut = undefined;
+                    const P_eff: usize = @min(P, @max(@as(usize, 4), max_nodes));
+                    const rc = df2_nv.dflash2_native_draft_front_pair(
+                        eng,
+                        &block_ids_a,
+                        @intCast(ring_a.fed),
+                        ctx_len_a,
+                        ring_a.capacity,
+                        &rings_a,
+                        &front_a,
+                        &block_ids_b,
+                        @intCast(ring_b.fed),
+                        ctx_len_b,
+                        ring_b.capacity,
+                        &rings_b,
+                        &front_b,
+                        0,
+                        @intCast(P_eff),
+                    );
+                    if (rc == 0) {
+                        const pcb_ptr: [*]const u16 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(drafter.predecessor_codebook.inner) orelse return error.MissingCodebook));
+                        const scb_ptr: [*]const u16 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(drafter.successor_codebook.inner) orelse return error.MissingCodebook));
+                        const vocab_u: usize = @intCast(drafter.cfg.vocab_size);
+                        if (anchor_a >= vocab_u or anchor_b >= vocab_u or R_u > 256) return error.InvalidTokenId;
+                        const pos_a: i64 = @intCast(self.req.start_pos);
+                        const pos_b: i64 = @intCast(self.pair_req.start_pos);
+                        const pair_trees = try qwen38_dflash2.selectTreeBestFirstPairDirect(
+                            self.allocator,
+                            &drafter.cfg,
+                            P_eff,
+                            K_u,
+                            R_u,
+                            vocab_u,
+                            front_a.cand_ids[0 .. P_eff * K_u],
+                            front_a.unary[0 .. P_eff * K_u],
+                            front_a.hp[0 .. P_eff * R_u],
+                            anchor_a,
+                            pos_a,
+                            temp_a,
+                            seed_a,
+                            front_b.cand_ids[0 .. P_eff * K_u],
+                            front_b.unary[0 .. P_eff * K_u],
+                            front_b.hp[0 .. P_eff * R_u],
+                            anchor_b,
+                            pos_b,
+                            temp_b,
+                            seed_b,
+                            scb_ptr,
+                            pcb_ptr,
+                            total_budget,
+                            children,
+                        );
+                        var tree_a = pair_trees.a;
+                        var tree_b = pair_trees.b;
+                        tree_a.allocator.free(tree_a.depth);
+                        tree_b.allocator.free(tree_b.depth);
+                        out_a.* = .{
+                            .tokens = tree_a.tokens,
+                            .parents = tree_a.parents,
+                            .positions = tree_a.positions,
+                            .anchor_pos = pos_a,
+                            .allocator = tree_a.allocator,
+                        };
+                        out_b.* = .{
+                            .tokens = tree_b.tokens,
+                            .parents = tree_b.parents,
+                            .positions = tree_b.positions,
+                            .anchor_pos = pos_b,
+                            .allocator = tree_b.allocator,
+                        };
+                        return;
+                    }
+                }
+            }
+        }
+
+        out_a.* = try self.mtpDraftTreeLockedForSlot(0, anchor_a, max_nodes, children, temp_a, seed_a);
+        errdefer out_a.deinit();
+        out_b.* = try self.mtpDraftTreeLockedForSlot(1, anchor_b, max_nodes, children, temp_b, seed_b);
+    }
+
+    fn buildTreeInputs(
+        tokens: []const u32,
+        parents: []const i32,
+        positions: []const i32,
+        anchor: u32,
+        req: *InklingRequestState,
+        ids_out: *[8]u32,
+        rows_out: *[8]i32,
+    ) !usize {
+        const n = tokens.len;
+        const total = n + 1;
+        if (n == 0 or parents.len != n or positions.len != n or total > 8) return error.TreeShapeMismatch;
+        var depths: [8]usize = undefined;
+        ids_out[0] = anchor;
+        rows_out[0] = -1;
+        depths[0] = 0;
+        req.tree_positions[0] = @intCast(req.start_pos);
+        req.tree_len = total;
+        for (tokens, parents, positions, 1..) |token, parent, position, r| {
+            if (parent >= @as(i32, @intCast(r - 1)) or parent < -1) return error.TreeParentOrder;
+            ids_out[r] = token;
+            rows_out[r] = parent + 1;
+            depths[r] = depths[@intCast(parent + 1)] + 1;
+            if (position != @as(i64, @intCast(req.start_pos + depths[r]))) return error.TreePositionMismatch;
+            req.tree_positions[r] = @intCast(position);
+        }
+        return total;
+    }
+
+    fn mtpPairVerifyTreePair(
+        ctx_ptr: *anyopaque,
+        toks_a: []const u32,
+        pars_a: []const i32,
+        poss_a: []const i32,
+        anchor_a: u32,
+        toks_b: []const u32,
+        pars_b: []const i32,
+        poss_b: []const i32,
+        anchor_b: u32,
+    ) anyerror!generation.MtpVerifyHandle {
+        const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const eng = self.ink2_native orelse return error.NativeVerifyUnavailable;
+        const state_b = self.pair_state orelse return error.PairSlotNotInitialized;
+
+        var ids_a: [8]u32 = undefined;
+        var rows_a: [8]i32 = undefined;
+        var ids_b: [8]u32 = undefined;
+        var rows_b: [8]i32 = undefined;
+        const s_a = try buildTreeInputs(toks_a, pars_a, poss_a, anchor_a, self.req, &ids_a, &rows_a);
+        const s_b = try buildTreeInputs(toks_b, pars_b, poss_b, anchor_b, &self.pair_req, &ids_b, &rows_b);
+        if (s_a + s_b > 8) return error.TreeShapeMismatch;
+
+        if (!try self.prepareNativeVerifyState(eng, self.model.active, self.req, s_a)) return error.NativeVerifyUnavailable;
+        if (!try self.prepareNativeVerifyState(eng, state_b, &self.pair_req, s_b)) return error.NativeVerifyUnavailable;
+
+        var visits_a: [48]ink2_nv.Ink2VisitStateView = undefined;
+        var visits_b: [48]ink2_nv.Ink2VisitStateView = undefined;
+        if (!buildNativeVisitViewsForState(self.model.active, &visits_a)) return error.NativeVerifyUnavailable;
+        if (!buildNativeVisitViewsForState(state_b, &visits_b)) return error.NativeVerifyUnavailable;
+
+        var pin: ink2_nv.Ink2PairVerifyInputs = .{
+            .token_ids_a = &ids_a,
+            .parents_a = &rows_a,
+            .L_a = @intCast(s_a),
+            .visits_a = &visits_a,
+            .token_ids_b = &ids_b,
+            .parents_b = &rows_b,
+            .L_b = @intCast(s_b),
+            .visits_b = &visits_b,
+            .compute_argmax = 1,
+        };
+        var vout: ink2_nv.Ink2VerifyOutputs = undefined;
+        if (ink2_nv.inkling2_native_verify_tree_pair(eng, &pin, &vout) != 0) {
+            return error.NativeVerifyFailed;
+        }
+        const h = try self.allocator.create(PairVerifyState);
+        h.* = .{
+            .s_a = s_a,
+            .s_b = s_b,
+            .outputs = vout,
+            .visits_a = visits_a,
+            .visits_b = visits_b,
+        };
+        return @ptrCast(h);
+    }
+
+    fn mtpPairVerifyTreeDecidePair(
+        ctx_ptr: *anyopaque,
+        handle: generation.MtpVerifyHandle,
+        temp_a: f32,
+        top_p_a: f32,
+        top_k_a: usize,
+        seed_a: u64,
+        temp_b: f32,
+        top_p_b: f32,
+        top_k_b: usize,
+        seed_b: u64,
+    ) anyerror!Array {
+        const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const v: *PairVerifyState = @ptrCast(@alignCast(handle));
+        const tot = v.s_a + v.s_b;
+        if (temp_a <= 0.0 and temp_b <= 0.0) {
+            return Array.fromData(self.allocator, i32, v.outputs.argmax_ids[0..tot], &.{@intCast(tot)});
+        }
+        const vocab: usize = self.model.cfg.unpadded_vocab_size;
+        const base: [*]const f32 = @ptrCast(@alignCast(v.outputs.logits_f32 orelse return error.MissingLogits));
+        const logits_arr = try Array.fromData(self.allocator, f32, base[0 .. tot * vocab], &.{ 1, @intCast(tot), @intCast(vocab) });
+        defer logits_arr.deinit();
+
+        const batch_ok = (self.req.tree_len == v.s_a and self.pair_req.tree_len == v.s_b) and
+            (temp_a <= 0.0 or (top_k_a > 0 and top_k_a <= 64 and top_p_a > 0.0 and top_p_a <= 1.0)) and
+            (temp_b <= 0.0 or (top_k_b > 0 and top_k_b <= 64 and top_p_b > 0.0 and top_p_b <= 1.0));
+        if (batch_ok) {
+            return accept_gpu.sampleTargetRowsKeyedBatchGpu(
+                self.allocator,
+                self.model.ctx,
+                logits_arr,
+                &[_]accept_gpu.KeyedRowGroup{
+                    .{
+                        .shape = .{ .temperature = temp_a, .top_p = top_p_a, .top_k = top_k_a },
+                        .seed = seed_a,
+                        .positions = self.req.tree_positions[0..self.req.tree_len],
+                    },
+                    .{
+                        .shape = .{ .temperature = temp_b, .top_p = top_p_b, .top_k = top_k_b },
+                        .seed = seed_b,
+                        .positions = self.pair_req.tree_positions[0..self.pair_req.tree_len],
+                    },
+                },
+            );
+        }
+
+        const s_a_i: i32 = @intCast(v.s_a);
+        const tot_i: i32 = @intCast(tot);
+        const vocab_i: i32 = @intCast(vocab);
+        var lg_a = try ops.slice(self.model.ctx, logits_arr, &.{ 0, 0, 0 }, &.{ 1, s_a_i, vocab_i }, &.{ 1, 1, 1 });
+        defer lg_a.deinit();
+        var lg_b = try ops.slice(self.model.ctx, logits_arr, &.{ 0, s_a_i, 0 }, &.{ 1, tot_i, vocab_i }, &.{ 1, 1, 1 });
+        defer lg_b.deinit();
+
+        var res_a = if (temp_a <= 0.0)
+            try Array.fromData(self.allocator, i32, v.outputs.argmax_ids[0..v.s_a], &.{s_a_i})
+        else
+            try accept_gpu.sampleTargetRowsKeyedGpu(
+                self.allocator,
+                self.model.ctx,
+                lg_a,
+                .{ .temperature = temp_a, .top_p = top_p_a, .top_k = top_k_a },
+                seed_a,
+                self.req.tree_positions[0..self.req.tree_len],
+            );
+        defer res_a.deinit();
+
+        var res_b = if (temp_b <= 0.0)
+            try Array.fromData(self.allocator, i32, v.outputs.argmax_ids[v.s_a..tot], &.{@intCast(v.s_b)})
+        else
+            try accept_gpu.sampleTargetRowsKeyedGpu(
+                self.allocator,
+                self.model.ctx,
+                lg_b,
+                .{ .temperature = temp_b, .top_p = top_p_b, .top_k = top_k_b },
+                seed_b,
+                self.pair_req.tree_positions[0..self.pair_req.tree_len],
+            );
+        defer res_b.deinit();
+
+        return shape_mod.concatenateAxis(self.model.ctx, &.{ res_a, res_b }, 0);
+    }
+
+    fn observePairTapsFallback(
+        self: *Inkling2VTableAdapter,
+        req: *InklingRequestState,
+        tap_bf16: *const anyopaque,
+        row_offset: usize,
+        path: []const usize,
+    ) void {
+        if (path.len == 0) return;
+        const tap_ids = self.targetTapIds() catch return;
+        const tap_w: usize = tap_ids.len * self.model.cfg.hidden_size;
+        const src_u16: [*]const u16 = @ptrCast(@alignCast(tap_bf16));
+        const buf = self.allocator.alloc(u16, path.len * tap_w) catch return;
+        defer self.allocator.free(buf);
+        for (path, 0..) |row, j| {
+            const src_row = row_offset + row;
+            @memcpy(buf[j * tap_w .. (j + 1) * tap_w], src_u16[src_row * tap_w .. (src_row + 1) * tap_w]);
+        }
+        const bf = Array.fromHandle(c.c.mlx_array_new_data(buf.ptr, &[_]i32{ 1, @intCast(path.len), @intCast(tap_w) }, 3, c.c.MLX_BFLOAT16));
+        defer bf.deinit();
+        req.df2_ring_ready = false;
+        const prev_req = self.req;
+        self.req = req;
+        defer self.req = prev_req;
+        self.observeDraft(bf) catch |err| {
+            std.log.warn("Inkling pair fallback observeDraft failed: {}", .{err});
+        };
+    }
+
+    fn mtpPairCommitTreePair(
+        ctx_ptr: *anyopaque,
+        handle: generation.MtpVerifyHandle,
+        path_a: []const usize,
+        path_b: []const usize,
+    ) void {
+        const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const v: *PairVerifyState = @ptrCast(@alignCast(handle));
+        defer {
+            self.allocator.destroy(v);
+            self.req.clearBlock();
+            self.pair_req.clearBlock();
+        }
+        const eng = self.ink2_native orelse return;
+        const state_b = self.pair_state orelse return;
+        if (path_a.len == 0 or path_b.len == 0 or path_a.len > 8 or path_b.len > 8) return;
+
+        var path_a_local: [8]i32 = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
+        var path_b_local: [8]i32 = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
+        var path_b_global: [8]i32 = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
+        for (path_a, 0..) |row, j| path_a_local[j] = @intCast(row);
+        for (path_b, 0..) |row, j| {
+            path_b_local[j] = @intCast(row);
+            path_b_global[j] = @intCast(v.s_a + row);
+        }
+
+        // 1. Observe both slots' accepted taps into their DFlash2 rings in one native CB.
+        var observed_pair = false;
+        if (self.df2_native) |df2_eng| {
+            if (v.outputs.tap_bf16) |tp| {
+                if (self.req.df2_ctx != null and self.pair_req.df2_ctx != null and path_a.len + path_b.len <= 8) {
+                    const ring_a = &self.req.df2_ctx.?;
+                    const ring_b = &self.pair_req.df2_ctx.?;
+                    var rings_a: [5]df2_nv.DFlash2RingLayerView = undefined;
+                    var rings_b: [5]df2_nv.DFlash2RingLayerView = undefined;
+                    if (ensureDf2RingReady(ring_a, &self.req.df2_ring_ready, &rings_a) and
+                        ensureDf2RingReady(ring_b, &self.pair_req.df2_ring_ready, &rings_b))
+                    {
+                        const ws_a: i32 = @intCast(@mod(ring_a.fed, ring_a.ring_slots));
+                        const ws_b: i32 = @intCast(@mod(ring_b.fed, ring_b.ring_slots));
+                        const rc = df2_nv.dflash2_native_observe_decode_pair(
+                            df2_eng,
+                            tp,
+                            @intCast(v.s_a + v.s_b),
+                            &path_a_local,
+                            @intCast(path_a.len),
+                            ring_a.fed,
+                            ws_a,
+                            @intCast(ring_a.ring_slots),
+                            ring_a.capacity,
+                            &rings_a,
+                            &path_b_global,
+                            @intCast(path_b.len),
+                            ring_b.fed,
+                            ws_b,
+                            @intCast(ring_b.ring_slots),
+                            ring_b.capacity,
+                            &rings_b,
+                        );
+                        if (rc == 0) {
+                            for (0..path_a.len) |j| {
+                                const s_idx: usize = @intCast(@mod(ring_a.fed + @as(i64, @intCast(j)), ring_a.ring_slots));
+                                ring_a.pos[s_idx] = ring_a.fed + @as(i64, @intCast(j));
+                            }
+                            ring_a.fed += @intCast(path_a.len);
+                            for (0..path_b.len) |j| {
+                                const s_idx: usize = @intCast(@mod(ring_b.fed + @as(i64, @intCast(j)), ring_b.ring_slots));
+                                ring_b.pos[s_idx] = ring_b.fed + @as(i64, @intCast(j));
+                            }
+                            ring_b.fed += @intCast(path_b.len);
+                            observed_pair = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!observed_pair) {
+            if (v.outputs.tap_bf16) |tp| {
+                self.observePairTapsFallback(self.req, tp, 0, path_a);
+                self.observePairTapsFallback(&self.pair_req, tp, v.s_a, path_b);
+            }
+        }
+
+        // 2. Async single-CB commit of both slots' KV slabs and 4 conv states.
+        const rc = ink2_nv.inkling2_native_commit_tree_pair(
+            eng,
+            &path_a_local,
+            @intCast(path_a.len),
+            &v.visits_a,
+            &path_b_local,
+            @intCast(path_b.len),
+            &v.visits_b,
+        );
+        if (rc != 0) {
+            std.log.err("Inkling native pair tree commit failed (rc={d})", .{rc});
+            return;
+        }
+        for (self.model.active.caches) |*cache| {
+            cache.len += path_a.len;
+            cache.offset += path_a.len;
+        }
+        for (state_b.caches) |*cache| {
+            cache.len += path_b.len;
+            cache.offset += path_b.len;
+        }
+        self.req.start_pos += path_a.len;
+        self.pair_req.start_pos += path_b.len;
+    }
+
+    fn mtpPairRollbackTreePair(ctx_ptr: *anyopaque, handle: generation.MtpVerifyHandle) void {
+        const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const v: *PairVerifyState = @ptrCast(@alignCast(handle));
+        self.allocator.destroy(v);
+        self.req.clearBlock();
+        self.pair_req.clearBlock();
+    }
+
+    fn mtpPairFinishPair(ctx_ptr: *anyopaque, promote_slot1_to_slot0: bool) void {
+        const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        if (self.df2_native) |df2_eng| df2_nv.dflash2_native_sync(df2_eng);
+        self.syncNativeVerify();
+        if (promote_slot1_to_slot0) {
+            if (self.pair_state) |ps| {
+                std.mem.swap(state_mod.InklingSequenceState, self.model.active, ps);
+                std.mem.swap(InklingRequestState, self.req, &self.pair_req);
+            }
+        }
+        self.pair_req.deinit();
+        if (self.pair_state) |ps| {
+            ps.deinit();
+            self.allocator.destroy(ps);
+            self.pair_state = null;
+        }
+    }
+
     fn deinitFn(ctx_ptr: *anyopaque, allocator: std.mem.Allocator) void {
         const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         self.default_request.deinit();
+        self.pair_req.deinit();
+        if (self.pair_state) |ps| {
+            ps.deinit();
+            allocator.destroy(ps);
+            self.pair_state = null;
+        }
         for (&self.mtp_tap_slots) |*slot_opt| {
             if (slot_opt.*) |*slot| slot.deinit(allocator);
             slot_opt.* = null;
