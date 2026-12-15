@@ -241,25 +241,32 @@ pub fn appendKv(ctx: EagerContext, cache: *VisitCache, keys: Array, values: Arra
             const target = @min(@max(capacity * 2, tlen + rows + 1 + kv_slab_rows), tlen + rows + 1 + 1024);
             const new_capacity = std.mem.alignForward(usize, target, kv_slab_rows);
             const ks = keys.shape();
+            const pad_rows: i32 = @intCast(new_capacity - tlen - rows);
+            const pad_k = try creation.zeros(ctx, &.{ ks[0], ks[1], pad_rows, ks[3] }, keys.dtype());
+            defer pad_k.deinit();
             const new_k = if (tlen == 0 or cache.keys == null)
-                try creation.zeros(ctx, &.{ ks[0], ks[1], @intCast(new_capacity), ks[3] }, keys.dtype())
+                try shape_mod.concatenateAxis(ctx, &.{ keys, pad_k }, 2)
             else blk: {
                 const kept = try bufferRows(ctx, cache.keys.?, 0, tlen);
                 defer kept.deinit();
-                break :blk try freshBuffer(ctx, kept, new_capacity);
+                break :blk try shape_mod.concatenateAxis(ctx, &.{ kept, keys, pad_k }, 2);
             };
             errdefer new_k.deinit();
+            const pad_v = try creation.zeros(ctx, &.{ ks[0], ks[1], pad_rows, ks[3] }, values.dtype());
+            defer pad_v.deinit();
             const new_v = if (tlen == 0 or cache.values == null)
-                try creation.zeros(ctx, &.{ ks[0], ks[1], @intCast(new_capacity), ks[3] }, values.dtype())
+                try shape_mod.concatenateAxis(ctx, &.{ values, pad_v }, 2)
             else blk: {
                 const kept = try bufferRows(ctx, cache.values.?, 0, tlen);
                 defer kept.deinit();
-                break :blk try freshBuffer(ctx, kept, new_capacity);
+                break :blk try shape_mod.concatenateAxis(ctx, &.{ kept, values, pad_v }, 2);
             };
             if (cache.keys) |old| old.deinit();
             if (cache.values) |old| old.deinit();
             cache.keys = new_k;
             cache.values = new_v;
+            cache.len += rows;
+            return;
         }
         const from: i32 = @intCast(tlen);
         const to: i32 = @intCast(tlen + rows);
@@ -313,14 +320,17 @@ pub fn appendKv(ctx: EagerContext, cache: *VisitCache, keys: Array, values: Arra
         const new_capacity = std.mem.alignForward(usize, target, kv_slab_rows);
         var fresh: [6]?Array = .{ null, null, null, null, null, null };
         errdefer for (fresh) |f| if (f) |a| a.deinit();
+        const pad_rows: i32 = @intCast(new_capacity - keep - rows);
         for (0..n) |i| {
+            const ps = parts[i].shape();
+            const pad = try creation.zeros(ctx, &.{ ps[0], ps[1], pad_rows, ps[3] }, parts[i].dtype());
+            defer pad.deinit();
             if (keep == 0) {
-                const ps = parts[i].shape();
-                fresh[i] = try creation.zeros(ctx, &.{ ps[0], ps[1], @intCast(new_capacity), ps[3] }, parts[i].dtype());
+                fresh[i] = try shape_mod.concatenateAxis(ctx, &.{ parts[i], pad }, 2);
             } else {
                 const kept = try bufferRows(ctx, slots[i].*.?, keep_from - cache.start, end - cache.start);
                 defer kept.deinit();
-                fresh[i] = try freshBuffer(ctx, kept, new_capacity);
+                fresh[i] = try shape_mod.concatenateAxis(ctx, &.{ kept, parts[i], pad }, 2);
             }
         }
         for (0..n) |i| {
@@ -329,7 +339,8 @@ pub fn appendKv(ctx: EagerContext, cache: *VisitCache, keys: Array, values: Arra
             fresh[i] = null;
         }
         cache.start = keep_from;
-        cache.len = keep;
+        cache.len = keep + rows;
+        return;
     }
     const from: i32 = @intCast(cache.len);
     const to: i32 = @intCast(cache.len + rows);

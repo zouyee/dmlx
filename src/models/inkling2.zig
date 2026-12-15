@@ -42,21 +42,20 @@ const ink2_ane_qrg_out_dim: u32 = 6560;
 const ink2_ane_qrg_valid_rows: i32 = 6552;
 
 var ink2_ane_unpack_kernel: ?c.c.mlx_fast_metal_kernel = null;
+var ink2_ane_unpack_qrg_kernel: ?c.c.mlx_fast_metal_kernel = null;
 var ink2_attn_gate_mul_kernel: ?c.c.mlx_fast_metal_kernel = null;
 
 const ink2_attn_gate_mul_source =
     \\    uint idx = thread_position_in_grid.x;
     \\    uint base = idx * 4u;
-    \\    vec<bfloat16_t, 4> a = *((const device vec<bfloat16_t, 4>*)(attended + base));
-    \\    vec<bfloat16_t, 4> g = *((const device vec<bfloat16_t, 4>*)(gate + base));
-    \\    float4 af = float4(a);
-    \\    float4 gf = float4(g);
+    \\    float4 af = float4(*((const device vec<TA, 4>*)(attended + base)));
+    \\    float4 gf = float4(*((const device vec<bfloat16_t, 4>*)(gate + base)));
     \\    float4 r = af / (float4(1.0f) + exp(-gf));
     \\    *((device vec<bfloat16_t, 4>*)(out + base)) = vec<bfloat16_t, 4>(r);
 ;
 
 fn fusedAttnGateMul(ctx: EagerContext, attended_flat: Array, gate: Array) !?Array {
-    if (attended_flat.dtype() != .bfloat16 or gate.dtype() != .bfloat16) return null;
+    if ((attended_flat.dtype() != .bfloat16 and attended_flat.dtype() != .float32) or gate.dtype() != .bfloat16) return null;
     const total: usize = @intCast(attended_flat.size());
     if (total == 0 or (total & 3) != 0) return null;
     if (ink2_attn_gate_mul_kernel == null) {
@@ -82,6 +81,7 @@ fn fusedAttnGateMul(ctx: EagerContext, attended_flat: Array, gate: Array) !?Arra
     const n4: i32 = @intCast(total >> 2);
     try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, n4, 1, 1));
     try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(n4, 256), 1, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "TA", @intCast(@intFromEnum(attended_flat.dtype()))));
     const sh = gate.shape();
     try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, sh.ptr, sh.len, c.c.MLX_BFLOAT16));
     const in_arr = c.c.mlx_vector_array_new();
@@ -199,6 +199,112 @@ fn ink2AneUnpack(allocator: std.mem.Allocator, ctx: EagerContext, eng: *qwen4_an
     var h = c.c.mlx_array_new();
     try c.check(c.c.mlx_vector_array_get(&h, out_arr, 0));
     return Array.fromHandle(h);
+}
+
+const ink2_ane_unpack_qrg_source =
+    \\    const uint rows = (uint)params[0];
+    \\    const uint q_dim = (uint)params[1];
+    \\    const uint r_dim = (uint)params[2];
+    \\    const uint g_dim = (uint)params[3];
+    \\    const uint s_dim = (uint)params[4];
+    \\    const uint out_dim = q_dim + r_dim + g_dim + s_dim;
+    \\    const uint r_base = threadgroup_position_in_grid.x * 32u;
+    \\    const uint c_base = threadgroup_position_in_grid.y * 32u;
+    \\    const uint lane = thread_position_in_threadgroup.x;
+    \\    const uint sg = thread_position_in_threadgroup.y;
+    \\    threadgroup bfloat16_t tile[32][33];
+    \\    const uint r_in = r_base + lane;
+    \\    if (r_in < rows) {
+    \\        #pragma unroll
+    \\        for (uint k = 0u; k < 4u; ++k) {
+    \\            const uint lc = sg + k * 8u;
+    \\            const uint col_in = c_base + lc;
+    \\            tile[lane][lc] = (col_in < out_dim) ? bfloat16_t(float(y[(size_t)col_in * 2432u + r_in])) : bfloat16_t(0.0f);
+    \\        }
+    \\    }
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    const uint col = c_base + lane;
+    \\    if (col < out_dim) {
+    \\        device bfloat16_t* dst;
+    \\        uint local_c;
+    \\        uint stride;
+    \\        if (c_base < q_dim) {
+    \\            dst = q_out; local_c = col; stride = q_dim;
+    \\        } else if (c_base < q_dim + r_dim) {
+    \\            dst = r_out; local_c = col - q_dim; stride = r_dim;
+    \\        } else if (c_base < q_dim + r_dim + g_dim) {
+    \\            dst = g_out; local_c = col - (q_dim + r_dim); stride = g_dim;
+    \\        } else {
+    \\            dst = s_out; local_c = col - (q_dim + r_dim + g_dim); stride = s_dim;
+    \\        }
+    \\        #pragma unroll
+    \\        for (uint k = 0u; k < 4u; ++k) {
+    \\            const uint lr = sg + k * 8u;
+    \\            const uint r_out = r_base + lr;
+    \\            if (r_out < rows) {
+    \\                dst[(size_t)r_out * (size_t)stride + local_c] = tile[lr][lane];
+    \\            }
+    \\        }
+    \\    }
+;
+
+fn ink2AneUnpackQrgSplit(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    eng: *qwen4_ane_mod.Qwen4Ane,
+    half: c_int,
+    rows: i32,
+    q_dim: i32,
+    r_dim: i32,
+    g_dim: i32,
+    s_dim: i32,
+) ![4]Array {
+    std.debug.assert(@mod(q_dim, 32) == 0 and @mod(r_dim, 32) == 0 and @mod(g_dim, 32) == 0);
+    var y_bytes: usize = 0;
+    const y_ptr = qwen4_ane_mod.qwen4_ane_output(eng, half, &y_bytes);
+    const n: i32 = @intCast(y_bytes / 2);
+    const y = Array.fromHandle(c.c.mlx_array_new_data_managed(y_ptr, &[_]i32{n}, 1, c.c.MLX_FLOAT16, ink2AneNoopDeleter));
+    defer y.deinit();
+    if (ink2_ane_unpack_qrg_kernel == null) {
+        const in_vec = c.c.mlx_vector_string_new();
+        defer _ = c.c.mlx_vector_string_free(in_vec);
+        try c.check(c.c.mlx_vector_string_append_value(in_vec, "y"));
+        try c.check(c.c.mlx_vector_string_append_value(in_vec, "params"));
+        const out_vec = c.c.mlx_vector_string_new();
+        defer _ = c.c.mlx_vector_string_free(out_vec);
+        try c.check(c.c.mlx_vector_string_append_value(out_vec, "q_out"));
+        try c.check(c.c.mlx_vector_string_append_value(out_vec, "r_out"));
+        try c.check(c.c.mlx_vector_string_append_value(out_vec, "g_out"));
+        try c.check(c.c.mlx_vector_string_append_value(out_vec, "s_out"));
+        ink2_ane_unpack_qrg_kernel = c.c.mlx_fast_metal_kernel_new("dmlx_ink2_ane_unpack_qrg", in_vec, out_vec, ink2_ane_unpack_qrg_source, "", true, false);
+    }
+    var params = try Array.fromData(allocator, i32, &[_]i32{ rows, q_dim, r_dim, g_dim, s_dim }, &[_]i32{5});
+    defer params.deinit();
+    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+    const out_dim = q_dim + r_dim + g_dim + s_dim;
+    const rows_pad: i32 = @divTrunc(rows + 31, 32) * 32;
+    const col_grid: i32 = @divTrunc(out_dim + 31, 32) * 8;
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, rows_pad, col_grid, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 8, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, rows, q_dim }, 3, c.c.MLX_BFLOAT16));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, rows, r_dim }, 3, c.c.MLX_BFLOAT16));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, rows, g_dim }, 3, c.c.MLX_BFLOAT16));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, rows, s_dim }, 3, c.c.MLX_BFLOAT16));
+    const in_arr = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(in_arr);
+    try c.check(c.c.mlx_vector_array_append_value(in_arr, y.inner));
+    try c.check(c.c.mlx_vector_array_append_value(in_arr, params.inner));
+    var out_arr = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(out_arr);
+    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_arr, ink2_ane_unpack_qrg_kernel.?, in_arr, cfg, ctx.stream.inner));
+    var res: [4]Array = undefined;
+    for (0..4) |i| {
+        var h = c.c.mlx_array_new();
+        try c.check(c.c.mlx_vector_array_get(&h, out_arr, i));
+        res[i] = Array.fromHandle(h);
+    }
+    return res;
 }
 
 const Array = array_mod.Array;
@@ -387,6 +493,13 @@ pub const RouteResult = struct {
 };
 
 pub fn route(ctx: EagerContext, layer: *const MoeWeights, x: Array, cfg: *const Inkling2Config) !RouteResult {
+    if (!reference_prefill_kernels and x.shape()[1] >= 16 and fusedUsable(ctx, .router)) {
+        if (kernels.routeBf16Fused(ctx, x, layer.router_weight, layer.router_bias, cfg.num_experts_per_tok, cfg.route_scale)) |r| {
+            return .{ .indices = r.indices, .weights = r.weights };
+        } else |err| {
+            if (err != error.UnsupportedRouterShape) fusedFailed(.router, err);
+        }
+    }
     const xf = try ops.astype(ctx, x, .float32);
     defer xf.deinit();
     const logits = try dense(ctx, xf, layer.router_weight);
@@ -1184,30 +1297,48 @@ fn messageGateMatrices(ctx: EagerContext, gate: MessageGateWeights, joined: Arra
     defer gates_t.deinit();
     return ops.matmul(ctx, pf, gates_t);
 }
-/// `applyMessageGates` through the join and mix kernels.
-fn messageGatesFused(ctx: EagerContext, gate: MessageGateWeights, hidden: Array, message: Array) !Array {
-    const joined_g = try kernels.messageGateJoin(ctx, hidden, message, 1e-6);
+/// `applyMessageGates` through the join and mix kernels, reading `msg_off..msg_off+msg_count`
+/// directly from contiguous `message` without slicing copies.
+fn messageGatesFusedRange(ctx: EagerContext, gate: MessageGateWeights, hidden: Array, message: Array, msg_off: i32, msg_count: i32) !Array {
+    const joined_g = try kernels.messageGateJoinRange(ctx, hidden, message, msg_off, msg_count, 1e-6);
     defer joined_g.deinit();
     const pf = try messageGateRank(ctx, gate, joined_g);
     defer pf.deinit();
-    return kernels.messageGateMixRows(ctx, pf, gate.gate_proj, hidden, message);
+    return kernels.messageGateMixRowsRange(ctx, pf, gate.gate_proj, hidden, message, msg_off);
 }
-/// Message gates for `G` streams at once. `hidden` is [B,L,G,H], or [B,L,H]
-/// when every stream reads the same hidden state; `message` is [B,L,G,H].
-pub fn applyMessageGates(ctx: EagerContext, gate: MessageGateWeights, hidden: Array, message: Array) !Array {
+/// Message gates for `msg_count` streams starting at `msg_off` in `message`.
+pub fn applyMessageGatesRange(ctx: EagerContext, gate: MessageGateWeights, hidden: Array, message: Array, msg_off: i32, msg_count: i32) !Array {
     const ms = message.shape();
     const B = ms[0];
     const L = ms[1];
-    const G = ms[2];
     const H = ms[3];
     const started = rowsProfileStart(L);
     if (L > 1 and fusedUsable(ctx, .gate_apply)) {
-        if (messageGatesFused(ctx, gate, hidden, message)) |output| {
+        if (messageGatesFusedRange(ctx, gate, hidden, message, msg_off, msg_count)) |output| {
             errdefer output.deinit();
             try rowsProfileBoundary(output, .message_gates, started);
             return output;
         } else |err| fusedFailed(.gate_apply, err);
     }
+    if (msg_off != 0 or msg_count != ms[2]) {
+        const sliced = try ops.slice(ctx, message, &.{ 0, 0, msg_off, 0 }, &.{ B, L, msg_off + msg_count, H }, &.{ 1, 1, 1, 1 });
+        defer sliced.deinit();
+        return applyMessageGatesFallback(ctx, gate, hidden, sliced, started);
+    }
+    return applyMessageGatesFallback(ctx, gate, hidden, message, started);
+}
+/// Message gates for `G` streams at once. `hidden` is [B,L,G,H], or [B,L,H]
+/// when every stream reads the same hidden state; `message` is [B,L,G,H].
+pub fn applyMessageGates(ctx: EagerContext, gate: MessageGateWeights, hidden: Array, message: Array) !Array {
+    const ms = message.shape();
+    return applyMessageGatesRange(ctx, gate, hidden, message, 0, ms[2]);
+}
+fn applyMessageGatesFallback(ctx: EagerContext, gate: MessageGateWeights, hidden: Array, message: Array, started: ?u64) !Array {
+    const ms = message.shape();
+    const B = ms[0];
+    const L = ms[1];
+    const G = ms[2];
+    const H = ms[3];
     const hn0 = try unweightedRmsNorm(ctx, hidden, 1e-6);
     defer hn0.deinit();
     var hidden_b = hidden;
@@ -1420,6 +1551,8 @@ pub const HiddenTap = struct {
     allocator: std.mem.Allocator,
     ids: []const usize,
     rows: []?Array,
+    keep_tail: usize = 0,
+    skipped: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, ids: []const usize) !HiddenTap {
         const rows = try allocator.alloc(?Array, ids.len);
@@ -1451,9 +1584,34 @@ pub const HiddenTap = struct {
         const allocator = self.allocator;
         const arrays = try allocator.alloc(Array, count);
         defer allocator.free(arrays);
-        for (self.rows, 0..) |row, i| arrays[i] = row.?;
+        var owned = try allocator.alloc(?Array, count);
+        defer {
+            for (owned) |o| if (o) |a| a.deinit();
+            allocator.free(owned);
+        }
+        @memset(owned, null);
+        var min_len: i32 = std.math.maxInt(i32);
+        var max_len: i32 = 0;
+        for (self.rows) |row| {
+            const len = row.?.shape()[1];
+            if (len < min_len) min_len = len;
+            if (len > max_len) max_len = len;
+        }
+        for (self.rows, 0..) |row, i| {
+            const r = row.?;
+            const rs = r.shape();
+            if (rs[1] > min_len) {
+                const sliced = try ops.slice(ctx, r, &.{ 0, rs[1] - min_len, 0 }, &.{ rs[0], rs[1], rs[2] }, &.{ 1, 1, 1 });
+                owned[i] = sliced;
+                arrays[i] = sliced;
+            } else {
+                arrays[i] = r;
+            }
+        }
+        const saved_skipped = self.skipped + @as(usize, @intCast(max_len - min_len));
         const joined = try shape_mod.concatenateAxis(ctx, arrays, 2);
         self.deinit();
+        self.skipped = saved_skipped;
         return joined;
     }
 
@@ -1650,6 +1808,7 @@ const PreAttentionParts = struct {
     debug: bool,
     tree: ?*const VerifyTree,
     ane_ctx: ?*const Ink2AneCtx = null,
+    q_tail_rows: usize = 0,
 };
 
 const PreAttentionOut = struct {
@@ -1767,10 +1926,15 @@ fn attentionInputs(ctx: EagerContext, p: *const PreAttentionParts) !AttentionInp
     var v_state: Array = base_attention;
 
     if (p.messages) |m| {
-        const mqkv = try ops.slice(ctx, m, &.{ 0, 0, 0, 0 }, &.{ B, L, 3, H }, &.{ 1, 1, 1, 1 });
-        defer mqkv.deinit();
-        const gated = try applyMessageGates(ctx, p.qkv_gates.?, base_attention, mqkv);
+        const gated = try applyMessageGatesRange(ctx, p.qkv_gates.?, base_attention, m, 0, 3);
         defer gated.deinit();
+        if (!shared and L >= 16 and onGpu(ctx)) {
+            if (kernels.weightedRmsNormG3ToBf16(ctx, gated, p.q_ln, p.k_ln, p.v_ln, cfg.rms_norm_eps)) |normed3| {
+                return .{ .normed_residual = normed_residual, .q = normed3[0], .k = normed3[1], .v = normed3[2], .shared = false };
+            } else |err| {
+                if (err != error.UnsupportedNormShape) return err;
+            }
+        }
         var states: [3]Array = undefined;
         for (&states, 0..) |*state, i| {
             const row = try ops.slice(ctx, gated, &.{ 0, 0, @intCast(i), 0 }, &.{ B, L, @intCast(i + 1), H }, &.{ 1, 1, 1, 1 });
@@ -1784,6 +1948,13 @@ fn attentionInputs(ctx: EagerContext, p: *const PreAttentionParts) !AttentionInp
         k_state = states[1];
         v_state = states[2];
     } else if (!local and attention_inputs != null) {
+        if (!shared and L >= 16 and onGpu(ctx)) {
+            if (kernels.weightedRmsNormG3ToBf16(ctx, base_attention, p.q_ln, p.k_ln, p.v_ln, cfg.rms_norm_eps)) |normed3| {
+                return .{ .normed_residual = normed_residual, .q = normed3[0], .k = normed3[1], .v = normed3[2], .shared = false };
+            } else |err| {
+                if (err != error.UnsupportedNormShape) return err;
+            }
+        }
         const q_squeezed = try ops.slice(ctx, base_attention, &.{ 0, 0, 0, 0 }, &.{ B, L, 1, H }, &.{ 1, 1, 1, 1 });
         defer q_squeezed.deinit();
         const k_squeezed = try ops.slice(ctx, base_attention, &.{ 0, 0, 1, 0 }, &.{ B, L, 2, H }, &.{ 1, 1, 1, 1 });
@@ -1924,7 +2095,95 @@ fn preAttention(ctx: EagerContext, p: *const PreAttentionParts) anyerror!PreAtte
     var v_proj: Array = undefined;
     var k_conv: ConvResult = undefined;
     var v_conv: ConvResult = undefined;
-    if (p.ane_ctx) |ane| {
+    const q_tail_active = (p.q_tail_rows > 0 and p.q_tail_rows <= 64 and p.q_tail_rows < @as(usize, @intCast(L)) and B == 1 and !p.debug);
+    const q_len: i32 = if (q_tail_active) @intCast(p.q_tail_rows) else L;
+    if (q_tail_active) {
+        // Only the last `q_len` query rows are needed on this visit; compute full K/V on GPU
+        // and slice Q/R/gate/sink inputs to the tail, bypassing ANE qrg/out and full-L Q/R work.
+        const k_in = inputs.k orelse q_normed;
+        const v_in = inputs.v orelse q_normed;
+        const start_k = attention.in_proj.queryRows();
+        const start_v = start_k + attention.in_proj.keyRows();
+        const end_v = start_v + attention.in_proj.valueRows();
+        var k_dyn: ?Array = null;
+        defer if (k_dyn) |a| a.deinit();
+        var v_dyn: ?Array = null;
+        defer if (v_dyn) |a| a.deinit();
+        var k_conv_done = false;
+        var v_conv_done = false;
+        if (inputs.shared and attention.in_proj.k_dyn == 0 and attention.in_proj.v_dyn == 0) {
+            const kv_both = try attention.in_proj.applyRows(ctx, k_in, start_k, end_v);
+            defer kv_both.deinit();
+            k_proj = try lastAxisSlice(ctx, kv_both, 0, attention.in_proj.k);
+            errdefer k_proj.deinit();
+            v_proj = try lastAxisSlice(ctx, kv_both, attention.in_proj.k, attention.in_proj.v);
+            errdefer v_proj.deinit();
+            if (p.tree == null and fusedUsable(ctx, .conv) and attention.k_sconv == .static and attention.v_sconv == .static) {
+                const kr = try kernels.shortConvolutionRowStrided(ctx, kv_both, 0, attention.in_proj.k, p.conv_k, attention.k_sconv.static);
+                k_conv = .{ .output = kr.output, .state = kr.state };
+                k_conv_done = true;
+                errdefer k_conv.deinit();
+                const vr = try kernels.shortConvolutionRowStrided(ctx, kv_both, attention.in_proj.k, attention.in_proj.v, p.conv_v, attention.v_sconv.static);
+                v_conv = .{ .output = vr.output, .state = vr.state };
+                v_conv_done = true;
+            }
+        } else {
+            if (attention.in_proj.k_dyn > 0) {
+                const k_both = try attention.in_proj.applyRows(ctx, k_in, start_k, start_v);
+                defer k_both.deinit();
+                k_proj = try lastAxisSlice(ctx, k_both, 0, attention.in_proj.k);
+                errdefer k_proj.deinit();
+                if (p.tree == null and fusedUsable(ctx, .dynamic_conv) and attention.k_sconv == .dynamic) {
+                    const kr = try kernels.dynamicConvolutionRowStrided(ctx, k_both, 0, attention.in_proj.k, k_both, attention.in_proj.k, p.conv_k, attention.k_sconv.dynamic.static_weight, @intCast(nkv));
+                    k_conv = .{ .output = kr.output, .state = kr.state };
+                    k_conv_done = true;
+                } else {
+                    k_dyn = try lastAxisSlice(ctx, k_both, attention.in_proj.k, attention.in_proj.k_dyn);
+                }
+            } else {
+                k_proj = try attention.in_proj.applyRows(ctx, k_in, start_k, start_k + attention.in_proj.k);
+                errdefer k_proj.deinit();
+            }
+            errdefer if (k_conv_done) k_conv.deinit();
+            if (attention.in_proj.v_dyn > 0) {
+                const v_both = try attention.in_proj.applyRows(ctx, v_in, start_v, end_v);
+                defer v_both.deinit();
+                v_proj = try lastAxisSlice(ctx, v_both, 0, attention.in_proj.v);
+                errdefer v_proj.deinit();
+                if (p.tree == null and fusedUsable(ctx, .dynamic_conv) and attention.v_sconv == .dynamic) {
+                    const vr = try kernels.dynamicConvolutionRowStrided(ctx, v_both, 0, attention.in_proj.v, v_both, attention.in_proj.v, p.conv_v, attention.v_sconv.dynamic.static_weight, @intCast(nkv));
+                    v_conv = .{ .output = vr.output, .state = vr.state };
+                    v_conv_done = true;
+                } else {
+                    v_dyn = try lastAxisSlice(ctx, v_both, attention.in_proj.v, attention.in_proj.v_dyn);
+                }
+            } else {
+                v_proj = try attention.in_proj.applyRows(ctx, v_in, start_v, start_v + attention.in_proj.v);
+                errdefer v_proj.deinit();
+            }
+        }
+        if (!k_conv_done) {
+            k_conv = try projectedConv(ctx, attention.k_sconv, k_proj, k_dyn, p.conv_k, @intCast(nkv), p.tree);
+        }
+        errdefer k_conv.deinit();
+        if (!v_conv_done) {
+            v_conv = try projectedConv(ctx, attention.v_sconv, v_proj, v_dyn, p.conv_v, @intCast(nkv), p.tree);
+        }
+        errdefer v_conv.deinit();
+        const qs_in = q_normed.shape();
+        const q_tail_in = try ops.slice(ctx, q_normed, &.{ 0, L - q_len, 0 }, &.{ qs_in[0], L, qs_in[2] }, &.{ 1, 1, 1 });
+        defer q_tail_in.deinit();
+        const qrg = try attention.in_proj.applyRows(ctx, q_tail_in, 0, start_k);
+        defer qrg.deinit();
+        var off: i32 = 0;
+        q_proj = try lastAxisSlice(ctx, qrg, off, attention.in_proj.q);
+        off += attention.in_proj.q;
+        r_proj = try lastAxisSlice(ctx, qrg, off, attention.in_proj.r);
+        off += attention.in_proj.r;
+        gate_proj = try lastAxisSlice(ctx, qrg, off, attention.in_proj.gate);
+        off += attention.in_proj.gate;
+        sink_proj = try lastAxisSlice(ctx, qrg, off, attention.in_proj.sink);
+    } else if (p.ane_ctx) |ane| {
         // Overlap ANE q_r_gate_sink ([6552, 2304]) with GPU K/V projections, K/V convs, and next-visit weight staging!
         try ink2AneSubmit(ane.allocator, ctx, ane.ane_qrg, 0, @intCast(ane.logical & 1), q_normed, ane.keep);
         const k_in = inputs.k orelse q_normed;
@@ -1936,6 +2195,8 @@ fn preAttention(ctx: EagerContext, p: *const PreAttentionParts) anyerror!PreAtte
         defer if (k_dyn) |a| a.deinit();
         var v_dyn: ?Array = null;
         defer if (v_dyn) |a| a.deinit();
+        var k_conv_done = false;
+        var v_conv_done = false;
         if (inputs.shared and attention.in_proj.k_dyn == 0 and attention.in_proj.v_dyn == 0) {
             const kv_both = try attention.in_proj.applyRows(ctx, k_in, start_k, end_v);
             defer kv_both.deinit();
@@ -1943,31 +2204,57 @@ fn preAttention(ctx: EagerContext, p: *const PreAttentionParts) anyerror!PreAtte
             errdefer k_proj.deinit();
             v_proj = try lastAxisSlice(ctx, kv_both, attention.in_proj.k, attention.in_proj.v);
             errdefer v_proj.deinit();
+            if (p.tree == null and fusedUsable(ctx, .conv) and attention.k_sconv == .static and attention.v_sconv == .static) {
+                const kr = try kernels.shortConvolutionRowStrided(ctx, kv_both, 0, attention.in_proj.k, p.conv_k, attention.k_sconv.static);
+                k_conv = .{ .output = kr.output, .state = kr.state };
+                k_conv_done = true;
+                errdefer k_conv.deinit();
+                const vr = try kernels.shortConvolutionRowStrided(ctx, kv_both, attention.in_proj.k, attention.in_proj.v, p.conv_v, attention.v_sconv.static);
+                v_conv = .{ .output = vr.output, .state = vr.state };
+                v_conv_done = true;
+            }
         } else {
             if (attention.in_proj.k_dyn > 0) {
                 const k_both = try attention.in_proj.applyRows(ctx, k_in, start_k, start_v);
                 defer k_both.deinit();
                 k_proj = try lastAxisSlice(ctx, k_both, 0, attention.in_proj.k);
                 errdefer k_proj.deinit();
-                k_dyn = try lastAxisSlice(ctx, k_both, attention.in_proj.k, attention.in_proj.k_dyn);
+                if (p.tree == null and fusedUsable(ctx, .dynamic_conv) and attention.k_sconv == .dynamic) {
+                    const kr = try kernels.dynamicConvolutionRowStrided(ctx, k_both, 0, attention.in_proj.k, k_both, attention.in_proj.k, p.conv_k, attention.k_sconv.dynamic.static_weight, @intCast(nkv));
+                    k_conv = .{ .output = kr.output, .state = kr.state };
+                    k_conv_done = true;
+                } else {
+                    k_dyn = try lastAxisSlice(ctx, k_both, attention.in_proj.k, attention.in_proj.k_dyn);
+                }
             } else {
                 k_proj = try attention.in_proj.applyRows(ctx, k_in, start_k, start_k + attention.in_proj.k);
                 errdefer k_proj.deinit();
             }
+            errdefer if (k_conv_done) k_conv.deinit();
             if (attention.in_proj.v_dyn > 0) {
                 const v_both = try attention.in_proj.applyRows(ctx, v_in, start_v, end_v);
                 defer v_both.deinit();
                 v_proj = try lastAxisSlice(ctx, v_both, 0, attention.in_proj.v);
                 errdefer v_proj.deinit();
-                v_dyn = try lastAxisSlice(ctx, v_both, attention.in_proj.v, attention.in_proj.v_dyn);
+                if (p.tree == null and fusedUsable(ctx, .dynamic_conv) and attention.v_sconv == .dynamic) {
+                    const vr = try kernels.dynamicConvolutionRowStrided(ctx, v_both, 0, attention.in_proj.v, v_both, attention.in_proj.v, p.conv_v, attention.v_sconv.dynamic.static_weight, @intCast(nkv));
+                    v_conv = .{ .output = vr.output, .state = vr.state };
+                    v_conv_done = true;
+                } else {
+                    v_dyn = try lastAxisSlice(ctx, v_both, attention.in_proj.v, attention.in_proj.v_dyn);
+                }
             } else {
                 v_proj = try attention.in_proj.applyRows(ctx, v_in, start_v, start_v + attention.in_proj.v);
                 errdefer v_proj.deinit();
             }
         }
-        k_conv = try projectedConv(ctx, attention.k_sconv, k_proj, k_dyn, p.conv_k, @intCast(nkv), p.tree);
+        if (!k_conv_done) {
+            k_conv = try projectedConv(ctx, attention.k_sconv, k_proj, k_dyn, p.conv_k, @intCast(nkv), p.tree);
+        }
         errdefer k_conv.deinit();
-        v_conv = try projectedConv(ctx, attention.v_sconv, v_proj, v_dyn, p.conv_v, @intCast(nkv), p.tree);
+        if (!v_conv_done) {
+            v_conv = try projectedConv(ctx, attention.v_sconv, v_proj, v_dyn, p.conv_v, @intCast(nkv), p.tree);
+        }
         errdefer v_conv.deinit();
         // Flush lazy K/V projections, convs, and next-visit messages onto the GPU stream BEFORE
         // encoding the ANE wait event so GPU work overlaps with ANE q_r_gate_sink.
@@ -1983,16 +2270,21 @@ fn preAttention(ctx: EagerContext, p: *const PreAttentionParts) anyerror!PreAtte
             try ink2AnePrepare(ctx, ao, @intCast(ane.physical), @intCast(ane.logical & 1));
         }
         try ink2AneWait(ctx, ane.ane_qrg, 0);
-        const qrg = try ink2AneUnpack(ane.allocator, ctx, ane.ane_qrg, 0, L, start_k);
-        defer qrg.deinit();
-        var off: i32 = 0;
-        q_proj = try lastAxisSlice(ctx, qrg, off, attention.in_proj.q);
-        off += attention.in_proj.q;
-        r_proj = try lastAxisSlice(ctx, qrg, off, attention.in_proj.r);
-        off += attention.in_proj.r;
-        gate_proj = try lastAxisSlice(ctx, qrg, off, attention.in_proj.gate);
-        off += attention.in_proj.gate;
-        sink_proj = try lastAxisSlice(ctx, qrg, off, attention.in_proj.sink);
+        const qrg4 = try ink2AneUnpackQrgSplit(
+            ane.allocator,
+            ctx,
+            ane.ane_qrg,
+            0,
+            L,
+            attention.in_proj.q,
+            attention.in_proj.r,
+            attention.in_proj.gate,
+            attention.in_proj.sink,
+        );
+        q_proj = qrg4[0];
+        r_proj = qrg4[1];
+        gate_proj = qrg4[2];
+        sink_proj = qrg4[3];
     } else {
         var projected = try attention.in_proj.project(ctx, q_normed, inputs.k orelse q_normed, inputs.v orelse q_normed, inputs.shared);
         defer projected.deinit();
@@ -2027,7 +2319,7 @@ fn preAttention(ctx: EagerContext, p: *const PreAttentionParts) anyerror!PreAtte
     var vt: Array = undefined;
     var rel: Array = undefined;
     var used_fused_prep = false;
-    if (B == 1 and !p.debug and fusedUsable(ctx, .prep)) {
+    if (!q_tail_active and B == 1 and !p.debug and fusedUsable(ctx, .prep)) {
         if (kernels.attentionPostConvPrep(
             ctx,
             q_proj,
@@ -2053,9 +2345,14 @@ fn preAttention(ctx: EagerContext, p: *const PreAttentionParts) anyerror!PreAtte
         } else |err| fusedFailed(.prep, err);
     }
     if (!used_fused_prep) {
-        const q4 = try ops.reshape(ctx, q_proj, &.{ B, L, nh, hd });
+        const tau_q: ?Array = if (local) null else if (q_tail_active) blk_tq: {
+            const ts = p.tau.shape();
+            break :blk_tq try ops.slice(ctx, p.tau, &.{ 0, L - q_len, 0, 0 }, &.{ ts[0], L, ts[2], ts[3] }, &.{ 1, 1, 1, 1 });
+        } else p.tau;
+        defer if (!local and q_tail_active) tau_q.?.deinit();
+        const q4 = try ops.reshape(ctx, q_proj, &.{ B, q_len, nh, hd });
         defer q4.deinit();
-        const q_final = try scaledL2ClipTau(ctx, q4, attention.q_l2_clip_scale, cfg.qk_l2_clip_threshold, if (local) null else p.tau);
+        const q_final = try scaledL2ClipTau(ctx, q4, attention.q_l2_clip_scale, cfg.qk_l2_clip_threshold, tau_q);
         defer q_final.deinit();
         const k4 = try ops.reshape(ctx, k_conv.output, &.{ B, L, nkv, hd });
         defer k4.deinit();
@@ -2067,9 +2364,9 @@ fn preAttention(ctx: EagerContext, p: *const PreAttentionParts) anyerror!PreAtte
         defer v_norm.deinit();
         const v_cast = try ops.astype(ctx, v_norm, v4.dtype());
         defer v_cast.deinit();
-        const r4 = try ops.reshape(ctx, r_proj, &.{ B, L, nh, drel });
+        const r4 = try ops.reshape(ctx, r_proj, &.{ B, q_len, nh, drel });
         defer r4.deinit();
-        rel = try scaledL2ClipTau(ctx, r4, attention.rel_l2_clip_scale, cfg.rel_l2_clip_threshold, if (local) null else p.tau);
+        rel = try scaledL2ClipTau(ctx, r4, attention.rel_l2_clip_scale, cfg.rel_l2_clip_threshold, tau_q);
         errdefer rel.deinit();
         qt = try ops.transposeAxes(ctx, q_final, &.{ 0, 2, 1, 3 });
         errdefer qt.deinit();
@@ -2223,9 +2520,7 @@ fn postAttention(ctx: EagerContext, p: *const PostAttentionParts) anyerror!PostA
     var mlp_input = try ops.reshape(ctx, mlp_depth, &.{ B, L, H });
     defer mlp_input.deinit();
     if (p.messages) |m| {
-        const mm = try ops.slice(ctx, m, &.{ 0, 0, 3, 0 }, &.{ B, L, 4, H }, &.{ 1, 1, 1, 1 });
-        defer mm.deinit();
-        const mlp_gated = try applyMessageGates(ctx, p.mlp_gate.?, mlp_input, mm);
+        const mlp_gated = try applyMessageGatesRange(ctx, p.mlp_gate.?, mlp_input, m, 3, 1);
         defer mlp_gated.deinit();
         mlp_input.deinit();
         mlp_input = try ops.reshape(ctx, mlp_gated, &.{ B, L, H });
@@ -2453,6 +2748,8 @@ pub const Inkling2ServingModel = struct {
     /// `prefix_checkpoint_state` without splitting prefill into two passes.
     prefix_checkpoint_pos: usize = 0,
     prefix_checkpoint_state: ?*state_mod.InklingSequenceState = null,
+    skip_final_output: bool = false,
+    allow_final_tail_trim: bool = false,
     /// Optional MFlashKV-style paged/SSD KV-cache tiering for Global Visits (`window == 0`).
     paged_kv_enabled: bool = false,
     paged_cold_dir: ?[]u8 = null,
@@ -2784,7 +3081,7 @@ pub const Inkling2ServingModel = struct {
     }
 
     /// KV bits of a visit with sliding `window` (0 = global).
-    fn kvBits(self: *const Inkling2ServingModel, window: usize) u8 {
+    pub fn kvBits(self: *const Inkling2ServingModel, window: usize) u8 {
         return if (window == 0) self.kv_bits else 0;
     }
 
@@ -2888,6 +3185,27 @@ pub const Inkling2ServingModel = struct {
         const debug = physical == 0 and !compiled;
         const tree: ?*const VerifyTree = if (verify_capture) |capture| capture.tree else null;
 
+        const new_block = physical % cfg.n_layers_per_attn_res_block == 0;
+        const cp_pos_chk = self.prefix_checkpoint_pos;
+        const l_u_chk: usize = @intCast(L);
+        const cache_off_chk = states[0].caches[logical].offset;
+        const cp_in_chunk = (cp_pos_chk > 0 and states.len == 1 and cache_off_chk < cp_pos_chk and cache_off_chk + l_u_chk > cp_pos_chk);
+        const tail_rows: usize = blk_tr: {
+            if (logical + 1 != cfg.layer_visits.len or verify_capture != null or messages != null or new_block or B != 1 or L <= 8)
+                break :blk_tr 0;
+            const k2 = staticConvKernelSize(layer.post_attention_convolution);
+            const k3 = staticConvKernelSize(layer.post_mlp_convolution);
+            if (tap == null and !cp_in_chunk and self.skip_final_output) {
+                break :blk_tr k2 + k3 - 2;
+            }
+            if (self.allow_final_tail_trim and tap != null and tap.?.keep_tail > 0) {
+                const need_tap = tap.?.keep_tail;
+                const need_cp: usize = if (cp_in_chunk) (cache_off_chk + l_u_chk - cp_pos_chk + k2) else 0;
+                const want = @max(need_tap, need_cp) + k2 - 1;
+                if (want + 64 < l_u_chk) break :blk_tr want;
+            }
+            break :blk_tr 0;
+        };
         const pre_parts = PreAttentionParts{
             .hidden = input_hidden,
             .blocks = blocks.items,
@@ -2906,6 +3224,7 @@ pub const Inkling2ServingModel = struct {
             .debug = debug,
             .tree = tree,
             .ane_ctx = ane_ctx,
+            .q_tail_rows = if (tail_rows <= 64) tail_rows else 0,
         };
         const window: usize = if (local) cfg.sliding_window_size else 0;
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
@@ -2913,10 +3232,84 @@ pub const Inkling2ServingModel = struct {
         var stage = if (L == 1 and prep_shapes and tree == null and verify_capture == null and fusedUsable(ctx, .prep))
             try self.preppedAttention(states, logical, physical, &pre_parts, compiled, scale, window)
         else
-            try self.unpreppedAttention(states, logical, physical, &pre_parts, compiled, scale, window, verify_capture);
+            try self.unpreppedAttention(states, logical, physical, &pre_parts, compiled, scale, window, verify_capture, tail_rows);
         defer stage.deinit();
 
-        const new_block = physical % cfg.n_layers_per_attn_res_block == 0;
+        if (tail_rows > 0 and L > @as(i32, @intCast(tail_rows))) {
+            const tail: i32 = @intCast(tail_rows);
+            const t0: i32 = L - tail;
+            const gate_t = if (stage.gate) |g| blk_g: {
+                const gs = g.shape();
+                if (gs[1] == tail) break :blk_g try retainArray(g);
+                break :blk_g try ops.slice(ctx, g, &.{ 0, t0, 0 }, &.{ gs[0], L, gs[2] }, &.{ 1, 1, 1 });
+            } else null;
+            defer if (gate_t) |g| g.deinit();
+            const hid_t = try ops.slice(ctx, input_hidden, &.{ 0, t0, 0 }, &.{ hs[0], L, hs[2] }, &.{ 1, 1, 1 });
+            defer hid_t.deinit();
+            const nr_sh = stage.normed_residual.shape();
+            const nr_t = try ops.slice(ctx, stage.normed_residual, &.{ 0, t0, 0 }, &.{ nr_sh[0], L, nr_sh[2] }, &.{ 1, 1, 1 });
+            defer nr_t.deinit();
+            var tail_blocks = try ctx.allocator.alloc(Array, blocks.items.len);
+            defer ctx.allocator.free(tail_blocks);
+            var tb_n: usize = 0;
+            defer for (tail_blocks[0..tb_n]) |b| b.deinit();
+            for (blocks.items) |b| {
+                const bs = b.shape();
+                tail_blocks[tb_n] = try ops.slice(ctx, b, &.{ 0, t0, 0 }, &.{ bs[0], L, bs[2] }, &.{ 1, 1, 1 });
+                tb_n += 1;
+            }
+            const tail_parts = PostAttentionParts{
+                .attended = stage.attended,
+                .gate = gate_t,
+                .o_proj = layer.attention.o_proj,
+                .post_attention_convolution = layer.post_attention_convolution,
+                .conv_attention = null,
+                .hidden = hid_t,
+                .normed_residual = nr_t,
+                .blocks = tail_blocks,
+                .new_block = false,
+                .mlp_input_query = layer.mlp_input_query,
+                .messages = null,
+                .mlp_gate = null,
+                .post_attention_layernorm = layer.post_attention_layernorm,
+                .moe = .{ .router_weight = layer.router_weight, .router_bias = layer.router_bias, .experts = layer.experts },
+                .post_mlp_convolution = layer.post_mlp_convolution,
+                .conv_mlp = null,
+                .cfg = cfg,
+                .debug = debug,
+                .tree = null,
+                .ane_ctx = null,
+            };
+            var post = try self.runSegment(PostAttentionParts, PostAttentionOut, postAttention, &tail_parts, false);
+            defer post.attention_out.deinit();
+            defer post.expert_out.deinit();
+            defer post.attention_state.deinit();
+            defer post.mlp_state.deinit();
+            errdefer post.next.deinit();
+            if (cp_in_chunk) {
+                if (self.prefix_checkpoint_state) |cp_state| {
+                    const rel_cp_tail = (cp_pos_chk - cache_off_chk) - (l_u_chk - tail_rows);
+                    const cp_cache = &cp_state.caches[logical];
+                    if (cp_cache.conv[2]) |old| old.deinit();
+                    cp_cache.conv[2] = try convPrefixState(ctx, null, post.attention_out, staticConvKernelSize(layer.post_attention_convolution), rel_cp_tail);
+                    if (cp_cache.conv[3]) |old| old.deinit();
+                    const c3 = try convPrefixState(ctx, null, post.expert_out, staticConvKernelSize(layer.post_mlp_convolution), rel_cp_tail);
+                    if (c3.dtype() != input_hidden.dtype()) {
+                        defer c3.deinit();
+                        cp_cache.conv[3] = try ops.astype(ctx, c3, input_hidden.dtype());
+                    } else {
+                        cp_cache.conv[3] = c3;
+                    }
+                    cp_cache.offset = cp_pos_chk;
+                }
+            }
+            try scatterConvState(ctx, states, logical, 2, post.attention_state);
+            try scatterConvState(ctx, states, logical, 3, post.mlp_state);
+            for (states) |state| state.caches[logical].offset += @intCast(L);
+            if (tap) |t| try t.capture(ctx, logical, post.next);
+            try rowsProfileBoundary(post.next, .decoder_visit, visit_started);
+            return post.next;
+        }
         const post_parts = PostAttentionParts{
             .attended = stage.attended,
             .gate = stage.gate,
@@ -2952,15 +3345,26 @@ pub const Inkling2ServingModel = struct {
             capture.visits[logical].conv_inputs[3] = try ops.copy(ctx, post.expert_out);
             capture.visits[logical].conv_kernels[3] = staticConvKernelSize(layer.post_mlp_convolution);
         }
-        if (self.prefix_checkpoint_pos > 0 and states.len == 1 and states[0].caches[logical].offset == 0 and L > @as(i32, @intCast(self.prefix_checkpoint_pos))) {
-            if (self.prefix_checkpoint_state) |cp_state| {
-                const cp_pos = self.prefix_checkpoint_pos;
-                const cp_cache = &cp_state.caches[logical];
-                if (cp_cache.conv[2]) |old| old.deinit();
-                cp_cache.conv[2] = try convPrefixState(ctx, null, post.attention_out, staticConvKernelSize(layer.post_attention_convolution), cp_pos);
-                if (cp_cache.conv[3]) |old| old.deinit();
-                cp_cache.conv[3] = try convPrefixState(ctx, null, post.expert_out, staticConvKernelSize(layer.post_mlp_convolution), cp_pos);
-                cp_cache.offset = cp_pos;
+        {
+            const cp_pos = self.prefix_checkpoint_pos;
+            const l_u: usize = @intCast(L);
+            const cache_off = states[0].caches[logical].offset;
+            if (cp_pos > 0 and states.len == 1 and cache_off < cp_pos and cache_off + l_u > cp_pos) {
+                if (self.prefix_checkpoint_state) |cp_state| {
+                    const rel_cp = cp_pos - cache_off;
+                    const cp_cache = &cp_state.caches[logical];
+                    if (cp_cache.conv[2]) |old| old.deinit();
+                    cp_cache.conv[2] = try convPrefixState(ctx, conv_in[2], post.attention_out, staticConvKernelSize(layer.post_attention_convolution), rel_cp);
+                    if (cp_cache.conv[3]) |old| old.deinit();
+                    const c3 = try convPrefixState(ctx, conv_in[3], post.expert_out, staticConvKernelSize(layer.post_mlp_convolution), rel_cp);
+                    if (c3.dtype() != input_hidden.dtype()) {
+                        defer c3.deinit();
+                        cp_cache.conv[3] = try ops.astype(ctx, c3, input_hidden.dtype());
+                    } else {
+                        cp_cache.conv[3] = c3;
+                    }
+                    cp_cache.offset = cp_pos;
+                }
             }
         }
         try scatterConvState(ctx, states, logical, 2, post.attention_state);
@@ -3115,6 +3519,7 @@ pub const Inkling2ServingModel = struct {
         scale: f32,
         window: usize,
         verify_capture: ?*VerifyCapture,
+        tail_rows: usize,
     ) !VisitAttention {
         const ctx = self.ctx;
         const layer = &self.weights.layers[physical];
@@ -3140,39 +3545,44 @@ pub const Inkling2ServingModel = struct {
                 .dynamic => |w| @intCast(w.static_weight.shape()[0]),
             };
         }
+        const cp_pos = self.prefix_checkpoint_pos;
+        const l_u: usize = @intCast(L);
+        const capture_cp = (cp_pos > 0 and states.len == 1 and self.prefix_checkpoint_state != null and cache.offset < cp_pos and cache.offset + l_u > cp_pos);
+        if (capture_cp) {
+            const cp_state = self.prefix_checkpoint_state.?;
+            const rel_cp = cp_pos - cache.offset;
+            const cp_cache = &cp_state.caches[logical];
+            const k_ksize: usize = switch (layer.attention.k_sconv) {
+                .static => |w| staticConvKernelSize(w),
+                .dynamic => |w| @intCast(w.static_weight.shape()[0]),
+            };
+            const v_ksize: usize = switch (layer.attention.v_sconv) {
+                .static => |w| staticConvKernelSize(w),
+                .dynamic => |w| @intCast(w.static_weight.shape()[0]),
+            };
+            if (cp_cache.conv[0]) |old| old.deinit();
+            cp_cache.conv[0] = try convPrefixState(ctx, pre_parts.conv_k, pre.k_proj, k_ksize, rel_cp);
+            if (cp_cache.conv[1]) |old| old.deinit();
+            cp_cache.conv[1] = try convPrefixState(ctx, pre_parts.conv_v, pre.v_proj, v_ksize, rel_cp);
+            if (window > 0 or cache.offset == 0) {
+                const ks = pre.kt.shape();
+                const vs = pre.vt.shape();
+                const cp_start: usize = if (window > 0 and cp_pos > window) cp_pos - window else 0;
+                const rel_start: usize = cp_start - cache.offset;
+                cp_cache.start = cp_start;
+                const key_prefix = try ops.slice(ctx, pre.kt, &.{ 0, 0, @intCast(rel_start), 0 }, &.{ ks[0], ks[1], @intCast(rel_cp), ks[3] }, &.{ 1, 1, 1, 1 });
+                defer key_prefix.deinit();
+                const value_prefix = try ops.slice(ctx, pre.vt, &.{ 0, 0, @intCast(rel_start), 0 }, &.{ vs[0], vs[1], @intCast(rel_cp), vs[3] }, &.{ 1, 1, 1, 1 });
+                defer value_prefix.deinit();
+                try appendKv(ctx, cp_cache, key_prefix, value_prefix, window, self.kvBits(window));
+            }
+        }
         try scatterConvState(ctx, states, logical, 0, pre.k_state);
         try scatterConvState(ctx, states, logical, 1, pre.v_state);
 
         if (verify_capture) |capture| {
             capture.visits[logical].keys = try ops.copy(ctx, pre.kt);
             capture.visits[logical].values = try ops.copy(ctx, pre.vt);
-        }
-        if (self.prefix_checkpoint_pos > 0 and states.len == 1 and cache.offset == 0 and L > @as(i32, @intCast(self.prefix_checkpoint_pos))) {
-            if (self.prefix_checkpoint_state) |cp_state| {
-                const cp_pos = self.prefix_checkpoint_pos;
-                const cp_cache = &cp_state.caches[logical];
-                const k_ksize: usize = switch (layer.attention.k_sconv) {
-                    .static => |w| staticConvKernelSize(w),
-                    .dynamic => |w| @intCast(w.static_weight.shape()[0]),
-                };
-                const v_ksize: usize = switch (layer.attention.v_sconv) {
-                    .static => |w| staticConvKernelSize(w),
-                    .dynamic => |w| @intCast(w.static_weight.shape()[0]),
-                };
-                if (cp_cache.conv[0]) |old| old.deinit();
-                cp_cache.conv[0] = try convPrefixState(ctx, null, pre.k_proj, k_ksize, cp_pos);
-                if (cp_cache.conv[1]) |old| old.deinit();
-                cp_cache.conv[1] = try convPrefixState(ctx, null, pre.v_proj, v_ksize, cp_pos);
-                const ks = pre.kt.shape();
-                const vs = pre.vt.shape();
-                const cp_start: usize = if (window > 0 and cp_pos > window) cp_pos - window else 0;
-                cp_cache.start = cp_start;
-                const key_prefix = try ops.slice(ctx, pre.kt, &.{ 0, 0, @intCast(cp_start), 0 }, &.{ ks[0], ks[1], @intCast(cp_pos), ks[3] }, &.{ 1, 1, 1, 1 });
-                defer key_prefix.deinit();
-                const value_prefix = try ops.slice(ctx, pre.vt, &.{ 0, 0, @intCast(cp_start), 0 }, &.{ vs[0], vs[1], @intCast(cp_pos), vs[3] }, &.{ 1, 1, 1, 1 });
-                defer value_prefix.deinit();
-                try appendKv(ctx, cp_cache, key_prefix, value_prefix, window, self.kvBits(window));
-            }
         }
         const attention_started = rowsProfileStart(L);
         const slot_rows = verify_capture != null and states.len == 1 and L > 1 and L <= max_verify_slot_rows and
@@ -3217,11 +3627,53 @@ pub const Inkling2ServingModel = struct {
             break :blk_tree try treeAttention(ctx, cache, &pre, layer.attention.rel_logits_proj, scale, window, t);
         } else if (slot_rows)
             try self.slotRowsAttention(cache, &pre, layer.attention.rel_logits_proj, scale, window)
-        else if (L == 1)
+        else if (tail_rows > 0 and states.len == 1 and L > @as(i32, @intCast(tail_rows)) and !reference_prefill_kernels) blk_tail_att: {
+            try self.appendVisitKv(cache, pre.kt, pre.vt, window, 0);
+            const t_i: i32 = @intCast(tail_rows);
+            const t0: i32 = L - t_i;
+            const end = cache.offset + @as(usize, @intCast(L));
+            const q_start_u = end - tail_rows;
+            const from = windowStart(q_start_u, window);
+            var full_kv = try kvView(ctx, cache, from, end);
+            defer full_kv.deinit();
+            const qs = pre.qt.shape();
+            const qt_t = if (qs[2] == t_i) try retainArray(pre.qt) else try ops.slice(ctx, pre.qt, &.{ 0, 0, t0, 0 }, &.{ qs[0], qs[1], L, qs[3] }, &.{ 1, 1, 1, 1 });
+            defer qt_t.deinit();
+            const rs = pre.rel.shape();
+            const rel_t = if (rs[1] == t_i) try retainArray(pre.rel) else try ops.slice(ctx, pre.rel, &.{ 0, t0, 0, 0 }, &.{ rs[0], L, rs[2], rs[3] }, &.{ 1, 1, 1, 1 });
+            defer rel_t.deinit();
+            const ss = pre.sinks.shape();
+            const sinks_t = if (ss[1] == t_i) try retainArray(pre.sinks) else try ops.slice(ctx, pre.sinks, &.{ 0, t0, 0 }, &.{ ss[0], L, ss[2] }, &.{ 1, 1, 1 });
+            defer sinks_t.deinit();
+            const full_len: usize = @intCast(full_kv.keys.shape()[2]);
+            break :blk_tail_att try kernels.relativeBlockAttention(
+                ctx,
+                qt_t,
+                full_kv.keys,
+                full_kv.values,
+                rel_t,
+                layer.attention.rel_logits_proj,
+                sinks_t,
+                scale,
+                window,
+                @intCast(q_start_u),
+                @intCast(end - full_len),
+            );
+        } else if (L == 1)
             try self.decodeAttentionRows(states, logical, &pre, scale, window)
         else
             try self.blockAttentionRows(states, logical, &pre, layer.attention.rel_logits_proj, scale, window);
         errdefer attended.deinit();
+        if (capture_cp and window == 0 and cache.offset > 0) {
+            const cp_cache = &self.prefix_checkpoint_state.?.caches[logical];
+            if (cp_cache.keys) |old| old.deinit();
+            if (cp_cache.values) |old| old.deinit();
+            cp_cache.keys = try retainArray(cache.keys.?);
+            cp_cache.values = try retainArray(cache.values.?);
+            cp_cache.start = cache.start;
+            cp_cache.len = cp_pos - cache.start;
+            cp_cache.is_global = true;
+        }
         try rowsProfileBoundary(attended, .attention, attention_started);
         const normed_residual = try retainArray(pre.normed_residual);
         errdefer normed_residual.deinit();
@@ -3382,28 +3834,49 @@ pub const Inkling2ServingModel = struct {
         const old_offset = cache.offset;
         const rows_l: usize = @intCast(qt.shape()[2]);
         const end = old_offset + rows_l;
-        // Fast path for fresh paged prefill (`old_offset == 0`): attend directly on (kt, vt),
-        // then pack into paged/SSD store without materializing back out.
-        if (self.paged_kv_enabled and window == 0 and old_offset == 0 and B == 1) {
-            const full_args = RelativeAttentionArgs{
-                .query = qt,
-                .key = kt,
-                .value = vt,
-                .position_bias = position_bias,
-                .sinks = sinks,
-                .scale = scale,
-                .window = window,
-                .query_start = 0,
-                .key_start = 0,
-            };
-            const out = if (rows_l <= max_rowwise_attention_len)
-                try rowwiseRelativeAttention(ctx, full_args, rows_l, window)
-            else if (reference_prefill_kernels)
-                try relativeAttentionMasked(ctx, full_args)
-            else
-                try kernels.relativeBlockAttention(ctx, qt, kt, vt, rel, rel_proj, sinks, scale, window, 0, 0);
+        // Fast path for fresh prefill (`old_offset == 0`, B=1): attend directly on (kt, vt)
+        // while hot in L2, then populate the cache (for local layers, only the last `window` rows).
+        if (old_offset == 0 and B == 1 and !reference_prefill_kernels and rows_l > max_rowwise_attention_len and self.kvBits(window) == 0 and !cache.hasSharedPrefix()) {
+            const out = try kernels.relativeBlockAttention(ctx, qt, kt, vt, rel, rel_proj, sinks, scale, window, 0, 0);
             errdefer out.deinit();
-            try self.appendVisitKv(cache, kt, vt, window, 0);
+            if (window > 0 and rows_l > window) {
+                const keep_from = rows_l - window;
+                const tk = try bufferRows(ctx, kt, keep_from, rows_l);
+                defer tk.deinit();
+                const tv = try bufferRows(ctx, vt, keep_from, rows_l);
+                defer tv.deinit();
+                cache.start = keep_from;
+                try self.appendVisitKv(cache, tk, tv, window, 0);
+            } else {
+                try self.appendVisitKv(cache, kt, vt, window, 0);
+            }
+            return out;
+        }
+        // Zero-concat local sliding-window prefill (`old_offset > 0`, `rows_l >= window`):
+        // attend via TwoSeg over [cache_kept, kt/vt] without allocating a (window+rows_l) slab,
+        // then replace cache with only the last `window` rows of kt/vt.
+        if (window > 0 and old_offset > 0 and B == 1 and !reference_prefill_kernels and rows_l > max_rowwise_attention_len and rows_l >= window and
+            self.kvBits(window) == 0 and cache.kv_quant[0] == null and cache.paged == null and !cache.hasSharedPrefix() and cache.keys != null)
+        {
+            const from = windowStart(old_offset, window);
+            const pk = try bufferRows(ctx, cache.keys.?, from - cache.start, old_offset - cache.start);
+            defer pk.deinit();
+            const pv = try bufferRows(ctx, cache.values.?, from - cache.start, old_offset - cache.start);
+            defer pv.deinit();
+            const out = try kernels.relativeBlockAttentionTwoSeg(ctx, qt, pk, pv, kt, vt, rel, rel_proj, sinks, scale, window, @intCast(old_offset), @intCast(from));
+            errdefer out.deinit();
+            const keep_from = rows_l - window;
+            const tk = try bufferRows(ctx, kt, keep_from, rows_l);
+            defer tk.deinit();
+            const tv = try bufferRows(ctx, vt, keep_from, rows_l);
+            defer tv.deinit();
+            if (cache.keys) |old| old.deinit();
+            if (cache.values) |old| old.deinit();
+            cache.keys = null;
+            cache.values = null;
+            cache.start = end - window;
+            cache.len = 0;
+            try self.appendVisitKv(cache, tk, tv, window, 0);
             return out;
         }
         try self.appendVisitKv(cache, kt, vt, window, 0);
@@ -3585,9 +4058,12 @@ pub const Inkling2ServingModel = struct {
         while (true) {
             const end = start + prefillChunkLen(ids.len - start, prefill_chunk_tokens);
             if (end == ids.len) return self.forwardTokensImpl(&.{self.active}, ids[start..end], cont, logits_mode, capture, tap, null, null);
-            var out = try self.forwardTokensImpl(&.{self.active}, ids[start..end], cont, .none, .none, tap, null, null);
+            const skip_tap = if (tap) |t| (t.keep_tail > 0 and end + t.keep_tail <= ids.len) else false;
+            const chunk_tap: ?*HiddenTap = if (skip_tap) null else tap;
+            if (skip_tap) tap.?.skipped = end;
+            var out = try self.forwardTokensImpl(&.{self.active}, ids[start..end], cont, .none, .none, chunk_tap, null, null);
             out.deinit();
-            try self.evalState(self.active, tap);
+            try self.evalState(self.active, chunk_tap);
             if (self.cancel_probe) |probe| if (probe.check()) {
                 self.active.reset();
                 return error.Cancelled;
@@ -3734,6 +4210,12 @@ pub const Inkling2ServingModel = struct {
             ane_keep.deinit(self.allocator);
         }
         if (use_ane) try ink2AnePrepare(ctx, self.ane_qrg.?, 0, 0);
+        self.skip_final_output = (tap == null and logits_mode == .none and capture == .none);
+        self.allow_final_tail_trim = (logits_mode != .all and capture != .all);
+        defer {
+            self.skip_final_output = false;
+            self.allow_final_tail_trim = false;
+        }
         var visits: usize = 0;
         for (0..core_start) |physical| {
             const next_phys: ?usize = if (physical + 1 < self.cfg.layer_visits.len) self.cfg.layer_visits[physical + 1] else null;
@@ -3847,7 +4329,8 @@ pub const Inkling2ServingModel = struct {
             }
         }
         for (core_end..self.cfg.num_hidden_layers) |physical| {
-            const next_phys: ?usize = if (logical + 1 < self.cfg.layer_visits.len) self.cfg.layer_visits[logical + 1] else null;
+            const next_is_tail_only = (logical + 2 == self.cfg.layer_visits.len and self.skip_final_output and tap == null and self.prefix_checkpoint_pos == 0);
+            const next_phys: ?usize = if (logical + 1 < self.cfg.layer_visits.len and !next_is_tail_only) self.cfg.layer_visits[logical + 1] else null;
             const actx: ?Ink2AneCtx = if (use_ane) .{
                 .allocator = self.allocator,
                 .ctx = ctx,
@@ -3865,8 +4348,25 @@ pub const Inkling2ServingModel = struct {
             logical += 1;
         }
         std.debug.assert(logical == states[0].caches.len);
+        if (tap == null and logits_mode == .none and capture == .none) {
+            return .{ .logits = null, .hidden = null };
+        }
 
-        const final_output = try self.finalOutput(hidden, blocks.items);
+        const final_output = if (blocks.items.len > 0 and hidden.shape()[1] < blocks.items[0].shape()[1]) blk_fo: {
+            const hl = hidden.shape()[1];
+            const bl = blocks.items[0].shape()[1];
+            const t0 = bl - hl;
+            var sliced_blocks = try ctx.allocator.alloc(Array, blocks.items.len);
+            defer ctx.allocator.free(sliced_blocks);
+            var sb_n: usize = 0;
+            defer for (sliced_blocks[0..sb_n]) |b| b.deinit();
+            for (blocks.items) |b| {
+                const bs = b.shape();
+                sliced_blocks[sb_n] = try ops.slice(ctx, b, &.{ 0, t0, 0 }, &.{ bs[0], bl, bs[2] }, &.{ 1, 1, 1 });
+                sb_n += 1;
+            }
+            break :blk_fo try self.finalOutput(hidden, sliced_blocks);
+        } else try self.finalOutput(hidden, blocks.items);
         defer final_output.deinit();
         if (tap) |t| try t.capture(ctx, states[0].caches.len, final_output);
         const result_hidden: ?Array = switch (capture) {

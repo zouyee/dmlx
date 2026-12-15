@@ -39,6 +39,13 @@ pub fn fusedFailed(kernel: FusedKernel, err: anyerror) void {
     std.log.warn("Inkling fused {s} kernel unavailable ({}); using MLX ops", .{ @tagName(kernel), err });
 }
 pub fn unweightedRmsNorm(ctx: EagerContext, input: Array, eps: f32) !Array {
+    if (input.dtype() == .bfloat16 and onGpu(ctx)) {
+        if (kernels.unweightedRmsNormBf16ToF32(ctx, input, eps)) |normed| {
+            return normed;
+        } else |err| {
+            if (err != error.UnsupportedNormShape) return err;
+        }
+    }
     const x = try ops.astype(ctx, input, .float32);
     defer x.deinit();
     var res = c.c.mlx_array_new();
@@ -47,6 +54,13 @@ pub fn unweightedRmsNorm(ctx: EagerContext, input: Array, eps: f32) !Array {
 }
 
 pub fn weightedRmsNorm(ctx: EagerContext, input: Array, weight: Array, eps: f32) !Array {
+    if (input.dtype() == .float32 and onGpu(ctx)) {
+        if (kernels.weightedRmsNormToBf16(ctx, input, weight, eps)) |normed| {
+            return normed;
+        } else |err| {
+            if (err != error.UnsupportedNormShape) return err;
+        }
+    }
     var owned_w: ?Array = null;
     defer if (owned_w) |a| a.deinit();
     const w = if (weight.dtype() == input.dtype()) weight else blk: {
@@ -98,6 +112,11 @@ pub fn staticConvKernelSize(weight: Array) usize {
 pub fn convPrefixState(ctx: EagerContext, entry: ?Array, inputs: Array, kernel: usize, accepted: usize) !Array {
     const xs = inputs.shape();
     if (accepted == 0 or accepted > xs[1]) return error.InvalidAcceptCount;
+    const need = kernel - 1;
+    if (need == 0) return ops.slice(ctx, inputs, &.{ 0, 0, 0 }, &.{ xs[0], 0, xs[2] }, &.{ 1, 1, 1 });
+    if (accepted >= need) {
+        return ops.slice(ctx, inputs, &.{ 0, @intCast(accepted - need), 0 }, &.{ xs[0], @intCast(accepted), xs[2] }, &.{ 1, 1, 1 });
+    }
     const prefix = try ops.slice(ctx, inputs, &.{ 0, 0, 0 }, &.{ xs[0], @intCast(accepted), xs[2] }, &.{ 1, 1, 1 });
     defer prefix.deinit();
     const window = try convolutionInput(ctx, prefix, entry, kernel);

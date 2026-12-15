@@ -872,6 +872,13 @@ pub const Inkling2VTableAdapter = struct {
         return self.req.df2_ctx.?.observe(rows);
     }
 
+    fn observeDraftAt(self: *Inkling2VTableAdapter, rows: Array, skipped: usize) !void {
+        if (skipped == 0) return self.observeDraft(rows);
+        if (self.dspark != null) return self.req.dspark_ctx.?.observe(rows);
+        self.req.df2_ring_ready = false;
+        return self.req.df2_ctx.?.observeAt(rows, skipped);
+    }
+
     /// The Inkling drafter consumes four tapped rows: logical visits
     /// 0..num_visits-1 plus the final-norm row at id == num_visits.
     pub fn validateTapIds(ids: []const usize, num_visits: usize) !void {
@@ -1431,7 +1438,23 @@ pub const Inkling2VTableAdapter = struct {
                     if (sys_idx + 1 < ids.len) split = sys_idx + 1;
                 }
             }
-            if (split > 0 and ids.len <= inkling2.max_prefill_chunk_tokens) {
+            var can_single_pass_cp = false;
+            if (split > 0) {
+                if (ids.len <= inkling2.max_prefill_chunk_tokens) {
+                    can_single_pass_cp = true;
+                } else if (!self.model.paged_kv_enabled and self.model.kvBits(0) == 0) {
+                    var c_start: usize = 0;
+                    while (c_start < ids.len) {
+                        const c_end = c_start + inkling2.prefillChunkLen(ids.len - c_start, inkling2.prefill_chunk_tokens);
+                        if (c_start < split and split < c_end) {
+                            can_single_pass_cp = (split - c_start) >= self.model.cfg.sliding_window_size;
+                            break;
+                        }
+                        c_start = c_end;
+                    }
+                }
+            }
+            if (can_single_pass_cp) {
                 var cp_state = try state_mod.InklingSequenceState.init(self.allocator, self.model.active.caches.len);
                 defer cp_state.deinit();
                 self.model.prefix_checkpoint_pos = split;
@@ -1441,6 +1464,11 @@ pub const Inkling2VTableAdapter = struct {
                     self.model.prefix_checkpoint_state = null;
                 }
                 var tap = try inkling2.HiddenTap.init(self.allocator, tap_ids);
+                if (self.dspark == null) {
+                    if (self.req.df2_ctx) |r| {
+                        tap.keep_tail = @as(usize, @intCast(r.ring_slots)) + (ids.len - split);
+                    }
+                }
                 var tap_consumed = false;
                 errdefer if (!tap_consumed) tap.deinit();
                 var out = try self.model.forwardTokens(ids, false, .last, .last, &tap);
@@ -1449,19 +1477,20 @@ pub const Inkling2VTableAdapter = struct {
                     tap_consumed = true;
                     defer rows.deinit();
                     const rs = rows.shape();
-                    const split_i: i32 = @intCast(split);
+                    const local_split: usize = split - tap.skipped;
+                    const split_i: i32 = @intCast(local_split);
                     if (rs[1] > split_i) {
                         const pre_rows = try ops.slice(self.model.ctx, rows, &.{ 0, 0, 0 }, &.{ rs[0], split_i, rs[2] }, &.{ 1, 1, 1 });
                         defer pre_rows.deinit();
-                        try self.observeDraft(pre_rows);
-                        self.storeMtpTapSlotRange(ids[0..split], rows, split, @intCast(split), null);
+                        try self.observeDraftAt(pre_rows, tap.skipped);
+                        self.storeMtpTapSlotRange(ids[0..split], rows, local_split, @intCast(split), null);
                         const suf_rows = try ops.slice(self.model.ctx, rows, &.{ 0, split_i, 0 }, &.{ rs[0], rs[1], rs[2] }, &.{ 1, 1, 1 });
                         defer suf_rows.deinit();
                         try self.observeDraft(suf_rows);
                     } else {
-                        try self.observeDraft(rows);
+                        try self.observeDraftAt(rows, tap.skipped);
                         if (rs[1] == split_i) {
-                            self.storeMtpTapSlotRange(ids[0..split], rows, split, @intCast(split), null);
+                            self.storeMtpTapSlotRange(ids[0..split], rows, local_split, @intCast(split), null);
                         }
                     }
                 }

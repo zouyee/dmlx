@@ -268,10 +268,11 @@ pub fn runQmv(
 // SwiGLU; `moeTail` runs the down rows of all picks, the routing-weighted sum,
 // the post-MLP short convolution and the residual add.
 const decode_header =
+    \\static inline half nv_scale_h(uint8_t b) {
+    \\  return as_type<half>(ushort(ushort(b & 127u) << 7)) * 256.0h;
+    \\}
     \\static inline float nv_scale(uint8_t b) {
-    \\  const uint e = (b >> 3) & 15u;
-    \\  const float m = float(b & 7u);
-    \\  return e == 0 ? m * 0.001953125f : metal::ldexp(1.0f + m * 0.125f, int(e) - 7);
+    \\  return float(nv_scale_h(b));
     \\}
     \\static inline float nv_fp4(uint n) {
     \\  const float mag = float(as_type<half>(ushort((n & 7u) << 9))) * 16384.0f;
@@ -466,23 +467,27 @@ var tail_kernel: ?c.c.mlx_fast_metal_kernel = null;
 fn newKernel(allocator: std.mem.Allocator, kernel_name: [:0]const u8, inputs: []const []const u8, outputs: []const []const u8, body: [:0]const u8) !c.c.mlx_fast_metal_kernel {
     return newKernelWithHeader(allocator, kernel_name, inputs, outputs, body, decode_header);
 }
-fn newKernelWithHeader(allocator: std.mem.Allocator, kernel_name: [:0]const u8, inputs: []const []const u8, outputs: []const []const u8, body: [:0]const u8, kernel_header: [:0]const u8) !c.c.mlx_fast_metal_kernel {
+fn newKernelWithHeaderOpts(allocator: std.mem.Allocator, kernel_name: [:0]const u8, inputs: []const []const u8, outputs: []const []const u8, body: [:0]const u8, kernel_header: [:0]const u8, atomic_outputs: bool) !c.c.mlx_fast_metal_kernel {
     const in_vec = try stringVec(allocator, inputs);
     defer _ = c.c.mlx_vector_string_free(in_vec);
     const out_vec = try stringVec(allocator, outputs);
     defer _ = c.c.mlx_vector_string_free(out_vec);
-    return c.c.mlx_fast_metal_kernel_new(kernel_name.ptr, in_vec, out_vec, body.ptr, kernel_header, true, false);
+    return c.c.mlx_fast_metal_kernel_new(kernel_name.ptr, in_vec, out_vec, body.ptr, kernel_header, true, atomic_outputs);
+}
+fn newKernelWithHeader(allocator: std.mem.Allocator, kernel_name: [:0]const u8, inputs: []const []const u8, outputs: []const []const u8, body: [:0]const u8, kernel_header: [:0]const u8) !c.c.mlx_fast_metal_kernel {
+    return newKernelWithHeaderOpts(allocator, kernel_name, inputs, outputs, body, kernel_header, false);
 }
 const Tmpl = union(enum) { int: struct { [:0]const u8, i32 }, dtype: struct { [:0]const u8, c.c.mlx_dtype } };
 const OutSpec = struct { shape: []const c_int, dtype: c.c.mlx_dtype };
 fn launch(ctx: EagerContext, kernel: c.c.mlx_fast_metal_kernel, inputs: []const Array, grid: [3]c_int, templates: []const Tmpl, outs: []const OutSpec, results: []Array) !void {
     return launchGroups(ctx, kernel, inputs, grid, .{ 32, 2, 1 }, templates, outs, results);
 }
-fn launchGroups(ctx: EagerContext, kernel: c.c.mlx_fast_metal_kernel, inputs: []const Array, grid: [3]c_int, threadgroup: [3]c_int, templates: []const Tmpl, outs: []const OutSpec, results: []Array) !void {
+fn launchGroupsInit(ctx: EagerContext, kernel: c.c.mlx_fast_metal_kernel, inputs: []const Array, grid: [3]c_int, threadgroup: [3]c_int, templates: []const Tmpl, outs: []const OutSpec, init_value: ?f32, results: []Array) !void {
     const config = c.c.mlx_fast_metal_kernel_config_new();
     defer c.c.mlx_fast_metal_kernel_config_free(config);
     try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(config, grid[0], grid[1], grid[2]));
     try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(config, threadgroup[0], threadgroup[1], threadgroup[2]));
+    if (init_value) |v| try c.check(c.c.mlx_fast_metal_kernel_config_set_init_value(config, v));
     for (templates) |t| switch (t) {
         .int => |v| try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(config, v[0].ptr, v[1])),
         .dtype => |v| try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, v[0].ptr, v[1])),
@@ -500,6 +505,9 @@ fn launchGroups(ctx: EagerContext, kernel: c.c.mlx_fast_metal_kernel, inputs: []
         try c.check(c.c.mlx_vector_array_get(&handle, out_vec, i));
         slot.* = Array.fromHandle(handle);
     }
+}
+fn launchGroups(ctx: EagerContext, kernel: c.c.mlx_fast_metal_kernel, inputs: []const Array, grid: [3]c_int, threadgroup: [3]c_int, templates: []const Tmpl, outs: []const OutSpec, results: []Array) !void {
+    return launchGroupsInit(ctx, kernel, inputs, grid, threadgroup, templates, outs, null, results);
 }
 fn mlxDtype(a: Array) c.c.mlx_dtype {
     return @intCast(@intFromEnum(a.dtype()));
@@ -658,19 +666,51 @@ pub fn moeTail(ctx: EagerContext, head: *const HeadOut, down: DecodeExperts, sta
 const wide_header = decode_header ++
     \\  // Eight NVFP4 values of `q` (low nibble first) times `sc`, along k.
     \\  // Both products are exact in half: a value has 2 and a scale 4 significant bits.
-    \\  static inline void nv_fp4x8(uint q, half sc, threadgroup half* dst) {
-    \\    const ushort4 lo = ushort4(ushort(q), ushort(q >> 4), ushort(q >> 8), ushort(q >> 12));
-    \\    const ushort4 hi = ushort4(ushort(q >> 16), ushort(q >> 20), ushort(q >> 24), ushort(q >> 28));
-    \\    *((threadgroup half4*)dst) = as_type<half4>(ushort4(((lo & 7) << 9) | ((lo & 8) << 12))) * 16384.0h * sc;
-    \\    *((threadgroup half4*)(dst + 4)) = as_type<half4>(ushort4(((hi & 7) << 9) | ((hi & 8) << 12))) * 16384.0h * sc;
+    \\  static inline half nv_scale_16k(uint8_t b) {
+    \\    return as_type<half>(ushort((b & 127u) << 7)) * 16384.0h;
+    \\  }
+    \\  static inline void nv_fp4x8(uint q, half sc16k, threadgroup half* dst) {
+    \\    const ushort ql = ushort(q);
+    \\    const ushort qh = ushort(q >> 16);
+    \\    const ushort4 lo = ushort4(
+    \\        ((ql << 9) & 0x0E00u) | ((ql << 12) & 0x8000u),
+    \\        ((ql << 5) & 0x0E00u) | ((ql << 8) & 0x8000u),
+    \\        ((ql << 1) & 0x0E00u) | ((ql << 4) & 0x8000u),
+    \\        ((ql >> 3) & 0x0E00u) | (ql & 0x8000u));
+    \\    const ushort4 hi = ushort4(
+    \\        ((qh << 9) & 0x0E00u) | ((qh << 12) & 0x8000u),
+    \\        ((qh << 5) & 0x0E00u) | ((qh << 8) & 0x8000u),
+    \\        ((qh << 1) & 0x0E00u) | ((qh << 4) & 0x8000u),
+    \\        ((qh >> 3) & 0x0E00u) | (qh & 0x8000u));
+    \\    *((threadgroup half4*)dst) = as_type<half4>(lo) * sc16k;
+    \\    *((threadgroup half4*)(dst + 4)) = as_type<half4>(hi) * sc16k;
+    \\  }
+    \\  static inline half4 to_half4(half4 v) { return v; }
+    \\  static inline half4 to_half4(bfloat4 v) { return half4(float4(v)); }
+    \\  static inline half4 to_half4(float4 v) { return half4(v); }
+    \\  template <int M8, int TN, int BK, int LD, int SW>
+    \\  static inline void wide_mma(const threadgroup half* As, const threadgroup half* Bs, int sm, int sn, thread simdgroup_matrix<float, 8, 8>* acc) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (int kk = 0; kk < BK / 8; ++kk) {
+    \\      simdgroup_matrix<half, 8, 8> bf[TN];
+    \\      #pragma clang loop unroll(full)
+    \\      for (int j = 0; j < TN; ++j) simdgroup_load(bf[j], Bs + (sn * SW + j * 8) * LD + kk * 8, LD, ulong2(0, 0), true);
+    \\      #pragma clang loop unroll(full)
+    \\      for (int i = 0; i < M8; ++i) {
+    \\        simdgroup_matrix<half, 8, 8> af;
+    \\        simdgroup_load(af, As + (sm * 32 + i * 8) * LD + kk * 8, LD);
+    \\        #pragma clang loop unroll(full)
+    \\        for (int j = 0; j < TN; ++j) simdgroup_multiply_accumulate(acc[i * TN + j], af, bf[j], acc[i * TN + j]);
+    \\      }
+    \\    }
     \\  }
     \\  // One BM x BN output tile of rows `arow` (-1 for padding) of `a` times the
     \\  // NVFP4 rows n0.. of `expert`, without the global scale. (BM / 32) x
     \\  // (BN / SW) simdgroups of 32 rows x SW columns. Weights stay k-contiguous in Bs.
-    \\  template <int BM, int BN, int SW, int BK, int K, int N, typename TA>
+    \\  template <int BM, int BN, int SW, int BK, int K, int N, typename TA, bool CONTIG = false, int PAD = 8>
     \\  static inline void wide_tile(const device TA* a, const threadgroup int* arow, const device uint32_t* w, const device uint8_t* s,
-    \\      int expert, int n0, int nrows, threadgroup half* As, threadgroup half* Bs, uint tid, uint sg, thread simdgroup_matrix<float, 8, 8>* acc) {
-    \\    constexpr int LD = BK + 8;
+    \\      int expert, int n0, int nrows, threadgroup half* As, threadgroup half* Bs, uint tid, uint sg, thread simdgroup_matrix<float, 8, 8>* acc, int begin = 0) {
+    \\    constexpr int LD = BK + PAD;
     \\    constexpr int SGN = BN / SW;
     \\    constexpr int TN = SW / 8;
     \\    constexpr int NT = BM / 32 * SGN * 32;
@@ -687,13 +727,15 @@ const wide_header = decode_header ++
     \\    const device uint8_t* srow = s + (size_t(expert) * N + n0 + bc) * (K / 16) + bk / 16;
     \\    const int ar = int(tid) * AV / BK;
     \\    const int ac = (int(tid) * AV) % BK;
-    \\    const int src = arow[ar];
+    \\    const int src = CONTIG ? (ar < nrows ? begin + ar : -1) : arow[ar];
     \\    const device TA* ap = a + size_t(max(src, 0)) * K + ac;
-    \\    half4 av[AV / 4];
+    \\    vec<TA, 4> av[AV / 4];
     \\    uint q[BW];
-    \\    half sc[(BW + 1) / 2];
-    \\    #pragma clang loop unroll(full)
-    \\    for (int i = 0; i < AV / 4; ++i) av[i] = src >= 0 ? half4(float4(((const device vec<TA, 4>*)ap)[i])) : half4(0.0h);
+    \\    uint8_t sb[(BW + 1) / 2];
+    \\    if (src >= 0) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (int i = 0; i < AV / 4; ++i) av[i] = ((const device vec<TA, 4>*)ap)[i];
+    \\    }
     \\    if (BW == 2) {
     \\      const uint2 q2 = *((const device uint2*)wrow);
     \\      q[0] = q2.x; q[1] = q2.y;
@@ -702,19 +744,32 @@ const wide_header = decode_header ++
     \\      for (int i = 0; i < BW; ++i) q[i] = wrow[i];
     \\    }
     \\    #pragma clang loop unroll(full)
-    \\    for (int i = 0; i < (BW + 1) / 2; ++i) sc[i] = half(nv_scale(srow[i]));
+    \\    for (int i = 0; i < (BW + 1) / 2; ++i) sb[i] = srow[i];
+    \\    if (src < 0) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (int i = 0; i < AV / 4; ++i) *((threadgroup half4*)(As + ar * LD + ac + 4 * i)) = half4(0.0h);
+    \\    }
     \\    const int arows = min(nrows - sm * 32, 32);
+    \\    const int n_m8 = (arows + 7) >> 3;
     \\    for (int k0 = 0; k0 < K; k0 += BK) {
     \\      if (k0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\      if (src >= 0) {
+    \\        #pragma clang loop unroll(full)
+    \\        for (int i = 0; i < AV / 4; ++i) *((threadgroup half4*)(As + ar * LD + ac + 4 * i)) = to_half4(av[i]);
+    \\      }
     \\      #pragma clang loop unroll(full)
-    \\      for (int i = 0; i < AV / 4; ++i) *((threadgroup half4*)(As + ar * LD + ac + 4 * i)) = av[i];
-    \\      #pragma clang loop unroll(full)
-    \\      for (int i = 0; i < BW; ++i) nv_fp4x8(q[i], sc[i / 2], Bs + bc * LD + bk + i * 8);
+    \\      for (int i = 0; i < BW; i += 2) {
+    \\        const half sc16k = nv_scale_16k(sb[i / 2]);
+    \\        nv_fp4x8(q[i], sc16k, Bs + bc * LD + bk + i * 8);
+    \\        if (i + 1 < BW) nv_fp4x8(q[i + 1], sc16k, Bs + bc * LD + bk + (i + 1) * 8);
+    \\      }
     \\      threadgroup_barrier(mem_flags::mem_threadgroup);
     \\      const int kn = k0 + BK;
     \\      if (kn < K) {
-    \\        #pragma clang loop unroll(full)
-    \\        for (int i = 0; i < AV / 4; ++i) av[i] = src >= 0 ? half4(float4(((const device vec<TA, 4>*)(ap + kn))[i])) : half4(0.0h);
+    \\        if (src >= 0) {
+    \\          #pragma clang loop unroll(full)
+    \\          for (int i = 0; i < AV / 4; ++i) av[i] = ((const device vec<TA, 4>*)(ap + kn))[i];
+    \\        }
     \\        if (BW == 2) {
     \\          const uint2 q2 = *((const device uint2*)(wrow + kn / 8));
     \\          q[0] = q2.x; q[1] = q2.y;
@@ -723,24 +778,13 @@ const wide_header = decode_header ++
     \\          for (int i = 0; i < BW; ++i) q[i] = wrow[kn / 8 + i];
     \\        }
     \\        #pragma clang loop unroll(full)
-    \\        for (int i = 0; i < (BW + 1) / 2; ++i) sc[i] = half(nv_scale(srow[kn / 16 + i]));
+    \\        for (int i = 0; i < (BW + 1) / 2; ++i) sb[i] = srow[kn / 16 + i];
     \\      }
     \\      if (arows <= 0) continue;
-    \\      #pragma clang loop unroll(full)
-    \\      for (int kk = 0; kk < BK / 8; ++kk) {
-    \\        simdgroup_matrix<half, 8, 8> bf[TN];
-    \\        #pragma clang loop unroll(full)
-    \\        for (int j = 0; j < TN; ++j) simdgroup_load(bf[j], Bs + (sn * SW + j * 8) * LD + kk * 8, LD, ulong2(0, 0), true);
-    \\        #pragma clang loop unroll(full)
-    \\        for (int i = 0; i < 4; ++i) {
-    \\          if (i * 8 < arows) {
-    \\            simdgroup_matrix<half, 8, 8> af;
-    \\            simdgroup_load(af, As + (sm * 32 + i * 8) * LD + kk * 8, LD);
-    \\            #pragma clang loop unroll(full)
-    \\            for (int j = 0; j < TN; ++j) simdgroup_multiply_accumulate(acc[i * TN + j], af, bf[j], acc[i * TN + j]);
-    \\          }
-    \\        }
-    \\      }
+    \\      if (n_m8 >= 4) wide_mma<4, TN, BK, LD, SW>(As, Bs, sm, sn, acc);
+    \\      else if (n_m8 == 3) wide_mma<3, TN, BK, LD, SW>(As, Bs, sm, sn, acc);
+    \\      else if (n_m8 == 2) wide_mma<2, TN, BK, LD, SW>(As, Bs, sm, sn, acc);
+    \\      else wide_mma<1, TN, BK, LD, SW>(As, Bs, sm, sn, acc);
     \\    }
     \\  }
     \\
@@ -810,22 +854,30 @@ const wide_up_source =
     \\  const uint tid = thread_position_in_threadgroup.x;
     \\  const uint sg = simdgroup_index_in_threadgroup;
     \\  const uint lane = thread_index_in_simdgroup;
-    \\  const int t = int(threadgroup_position_in_grid.x);
+    \\  const int n0 = int(threadgroup_position_in_grid.x) * BN;
+    \\  const int t = int(threadgroup_position_in_grid.y);
     \\  const int expert = tile[t * 3];
     \\  if (expert < 0) return;
     \\  const int begin = tile[t * 3 + 1];
     \\  const int end = tile[t * 3 + 2];
-    \\  const int n0 = int(threadgroup_position_in_grid.y) * BN;
-    \\  threadgroup half As[BM * (BK + 8)];
-    \\  threadgroup half Bs[BN * (BK + 8)];
-    \\  threadgroup int arow[BM];
-    \\  if (tid < uint(BM)) arow[tid] = begin + int(tid) < end ? rowmap[begin + int(tid)] / TOPK : -1;
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  simdgroup_matrix<float, 8, 8> acc[SW / 2];
-    \\  wide_tile<BM, BN, SW, BK, K, N>(x, arow, w, s, expert, n0, end - begin, As, Bs, tid, sg, acc);
-    \\  const float gscale = g[expert] / 2688.0f;
+    \\  if constexpr (CONTIG_A != 0) {
+    \\      threadgroup half As[BM * BK];
+    \\      threadgroup half Bs[BN * BK];
+    \\      wide_tile<BM, BN, SW, BK, K, N, half, true, 0>(x, nullptr, w, s, expert, n0, end - begin, As, Bs, tid, sg, acc, begin);
+    \\  } else {
+    \\      threadgroup half As[BM * (BK + 8)];
+    \\      threadgroup half Bs[BN * (BK + 8)];
+    \\      threadgroup int arow[BM];
+    \\      if (tid < uint(BM)) arow[tid] = begin + int(tid) < end ? (rowmap[begin + int(tid)] / TOPK) : -1;
+    \\      threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\      wide_tile<BM, BN, SW, BK, K, N>(x, arow, w, s, expert, n0, end - begin, As, Bs, tid, sg, acc);
+    \\  }
+    \\  const float gscale = g[expert] * (256.0f / 2688.0f);
     \\  const float gcap = as_type<float>(GCAP);
     \\  const float ucap = as_type<float>(UCAP);
+    \\  const float inv_gcap = 1.0f / gcap;
+    \\  const float inv_ucap = 1.0f / ucap;
     \\  const int fm = ((lane / 4) & 4) + (lane / 2) % 4;
     \\  const int fn = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
     \\  #pragma clang loop unroll(full)
@@ -836,8 +888,8 @@ const wide_up_source =
     \\      for (int j = 0; j < SW / 8; ++j) {
     \\          const float gv = acc[i * (SW / 8) + j].thread_elements()[0] * gscale;
     \\          const float uv = acc[i * (SW / 8) + j].thread_elements()[1] * gscale;
-    \\          const float gc = metal::fast::tanh(gv / gcap) * gcap;
-    \\          const float uc = metal::fast::tanh(uv / ucap) * ucap;
+    \\          const float gc = metal::fast::tanh(gv * inv_gcap) * gcap;
+    \\          const float uc = metal::fast::tanh(uv * inv_ucap) * ucap;
     \\          const int col = n0 + (int(sg) % (BN / SW)) * SW + j * 8 + fn;
     \\          act[size_t(pos) * (N / 2) + col / 2] = half(gc * nv_sigmoid(gv) * uc);
     \\      }
@@ -848,20 +900,17 @@ const wide_down_source =
     \\  const uint tid = thread_position_in_threadgroup.x;
     \\  const uint sg = simdgroup_index_in_threadgroup;
     \\  const uint lane = thread_index_in_simdgroup;
-    \\  const int t = int(threadgroup_position_in_grid.x);
+    \\  const int n0 = int(threadgroup_position_in_grid.x) * BN;
+    \\  const int t = int(threadgroup_position_in_grid.y);
     \\  const int expert = tile[t * 3];
     \\  if (expert < 0) return;
     \\  const int begin = tile[t * 3 + 1];
     \\  const int end = tile[t * 3 + 2];
-    \\  const int n0 = int(threadgroup_position_in_grid.y) * BN;
-    \\  threadgroup half As[BM * (BK + 8)];
-    \\  threadgroup half Bs[BN * (BK + 8)];
-    \\  threadgroup int arow[BM];
-    \\  if (tid < uint(BM)) arow[tid] = begin + int(tid) < end ? begin + int(tid) : -1;
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  threadgroup half As[BM * BK];
+    \\  threadgroup half Bs[BN * BK];
     \\  simdgroup_matrix<float, 8, 8> acc[SW / 2];
-    \\  wide_tile<BM, BN, SW, BK, K, N>(act, arow, w, s, expert, n0, end - begin, As, Bs, tid, sg, acc);
-    \\  const float gscale = g[expert] / 2688.0f;
+    \\  wide_tile<BM, BN, SW, BK, K, N, half, true, 0>(act, nullptr, w, s, expert, n0, end - begin, As, Bs, tid, sg, acc, begin);
+    \\  const float gscale = g[expert] * (256.0f / 2688.0f);
     \\  const int fm = ((lane / 4) & 4) + (lane / 2) % 4;
     \\  const int fn = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
     \\  #pragma clang loop unroll(full)
@@ -892,20 +941,17 @@ const wide_down_contig_source =
     \\  const uint tid = thread_position_in_threadgroup.x;
     \\  const uint sg = simdgroup_index_in_threadgroup;
     \\  const uint lane = thread_index_in_simdgroup;
-    \\  const int t = int(threadgroup_position_in_grid.x);
+    \\  const int n0 = int(threadgroup_position_in_grid.x) * BN;
+    \\  const int t = int(threadgroup_position_in_grid.y);
     \\  const int expert = tile[t * 3];
     \\  if (expert < 0) return;
     \\  const int begin = tile[t * 3 + 1];
     \\  const int end = tile[t * 3 + 2];
-    \\  const int n0 = int(threadgroup_position_in_grid.y) * BN;
-    \\  threadgroup half As[BM * (BK + 8)];
-    \\  threadgroup half Bs[BN * (BK + 8)];
-    \\  threadgroup int arow[BM];
-    \\  if (tid < uint(BM)) arow[tid] = begin + int(tid) < end ? begin + int(tid) : -1;
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  threadgroup half As[BM * BK];
+    \\  threadgroup half Bs[BN * BK];
     \\  simdgroup_matrix<float, 8, 8> acc[SW / 2];
-    \\  wide_tile<BM, BN, SW, BK, K, N>(act, arow, w, s, expert, n0, end - begin, As, Bs, tid, sg, acc);
-    \\  const float gscale = g[expert] / 2688.0f;
+    \\  wide_tile<BM, BN, SW, BK, K, N, half, true, 0>(act, nullptr, w, s, expert, n0, end - begin, As, Bs, tid, sg, acc, begin);
+    \\  const float gscale = g[expert] * (256.0f / 2688.0f);
     \\  const int fm = ((lane / 4) & 4) + (lane / 2) % 4;
     \\  const int fn = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
     \\  #pragma clang loop unroll(full)
@@ -924,21 +970,73 @@ const wide_down_contig_source =
     \\
 ;
 const pick_sum_gathered_bf16_source =
-    \\  const uint n = thread_position_in_grid.x * 4;
+    \\  const uint n = thread_position_in_grid.x * 8;
     \\  const uint row = thread_position_in_grid.y;
     \\  if (n >= uint(N)) return;
-    \\  float4 acc = float4(0.0f);
+    \\  float4 acc0 = float4(0.0f);
+    \\  float4 acc1 = float4(0.0f);
     \\  const size_t base = size_t(row) * TOPK;
+    \\  #pragma clang loop unroll(full)
     \\  for (int k = 0; k < TOPK; ++k) {
     \\      const int pos = inv_rowmap[base + k];
     \\      const float w = rw[base + k];
-    \\      acc += float4(*((const device bfloat4*)(picks + size_t(pos) * N + n))) * w;
+    \\      const device bfloat4* p = (const device bfloat4*)(picks + size_t(pos) * N + n);
+    \\      acc0 += float4(p[0]) * w;
+    \\      acc1 += float4(p[1]) * w;
     \\  }
-    \\  *((device bfloat4*)(out + size_t(row) * N + n)) = bfloat4(acc);
+    \\  device bfloat4* o = (device bfloat4*)(out + size_t(row) * N + n);
+    \\  o[0] = bfloat4(acc0);
+    \\  o[1] = bfloat4(acc1);
     \\
 ;
+const wide_gather_x_f16_source =
+    \\  const uint k = thread_position_in_grid.x * 8;
+    \\  const uint pos = thread_position_in_grid.y;
+    \\  if (k >= uint(K)) return;
+    \\  const int row = rowmap[pos] / TOPK;
+    \\  const device bfloat4* src = (const device bfloat4*)(x + size_t(row) * K + k);
+    \\  device half4* dst = (device half4*)(out + size_t(pos) * K + k);
+    \\  dst[0] = half4(float4(src[0]));
+    \\  dst[1] = half4(float4(src[1]));
+    \\
+;
+const wide_down_atomic_source =
+    \\  const uint tid = thread_position_in_threadgroup.x;
+    \\  const uint sg = simdgroup_index_in_threadgroup;
+    \\  const uint lane = thread_index_in_simdgroup;
+    \\  const int n0 = int(threadgroup_position_in_grid.x) * BN;
+    \\  const int t = int(threadgroup_position_in_grid.y);
+    \\  const int expert = tile[t * 3];
+    \\  if (expert < 0) return;
+    \\  const int begin = tile[t * 3 + 1];
+    \\  const int end = tile[t * 3 + 2];
+    \\  threadgroup half As[BM * BK];
+    \\  threadgroup half Bs[BN * BK];
+    \\  simdgroup_matrix<float, 8, 8> acc[SW / 2];
+    \\  wide_tile<BM, BN, SW, BK, K, N, half, true, 0>(act, nullptr, w, s, expert, n0, end - begin, As, Bs, tid, sg, acc, begin);
+    \\  const float gscale = g[expert] * (256.0f / 2688.0f);
+    \\  const int fm = ((lane / 4) & 4) + (lane / 2) % 4;
+    \\  const int fn = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
+    \\  #pragma clang loop unroll(full)
+    \\  for (int i = 0; i < 4; ++i) {
+    \\      const int pos = begin + (int(sg) / (BN / SW)) * 32 + i * 8 + fm;
+    \\      if (pos >= end) continue;
+    \\      const int pair = rowmap[pos];
+    \\      const int row = pair / TOPK;
+    \\      const float w_r = rw[pair] * gscale;
+    \\      device atomic<float>* y = out + size_t(row) * N + n0 + (int(sg) % (BN / SW)) * SW + fn;
+    \\      #pragma clang loop unroll(full)
+    \\      for (int j = 0; j < SW / 8; ++j) {
+    \\          atomic_fetch_add_explicit(y + j * 8,     acc[i * (SW / 8) + j].thread_elements()[0] * w_r, memory_order_relaxed);
+    \\          atomic_fetch_add_explicit(y + j * 8 + 1, acc[i * (SW / 8) + j].thread_elements()[1] * w_r, memory_order_relaxed);
+    \\      }
+    \\  }
+    \\
+;
+var wide_down_atomic_kernel: ?c.c.mlx_fast_metal_kernel = null;
 var wide_plan_kernel: ?c.c.mlx_fast_metal_kernel = null;
 var wide_plan_inv_kernel: ?c.c.mlx_fast_metal_kernel = null;
+var wide_gather_x_f16_kernel: ?c.c.mlx_fast_metal_kernel = null;
 var wide_up_kernel: ?c.c.mlx_fast_metal_kernel = null;
 var wide_down_kernel: ?c.c.mlx_fast_metal_kernel = null;
 var wide_down_contig_kernel: ?c.c.mlx_fast_metal_kernel = null;
@@ -983,7 +1081,7 @@ pub fn wideExperts(ctx: EagerContext, x: Array, indices: Array, weights: Array, 
     defer plan[0].deinit();
     defer plan[1].deinit();
     var act: [1]Array = undefined;
-    try launchGroups(ctx, wide_up_kernel.?, &.{ x, gate_up.weight, gate_up.scales, gate_up.global_scale, plan[0], plan[1] }, .{ max_tiles * wide_threads, @divExact(N2, wide_cols), 1 }, .{ wide_threads, 1, 1 }, &.{
+    try launchGroups(ctx, wide_up_kernel.?, &.{ x, gate_up.weight, gate_up.scales, gate_up.global_scale, plan[0], plan[1] }, .{ @divExact(N2, wide_cols) * wide_threads, max_tiles, 1 }, .{ wide_threads, 1, 1 }, &.{
         .{ .int = .{ "BM", wide_rows } },
         .{ .int = .{ "BN", wide_cols } },
         .{ .int = .{ "SW", wide_sg_cols } },
@@ -992,6 +1090,7 @@ pub fn wideExperts(ctx: EagerContext, x: Array, indices: Array, weights: Array, 
         .{ .int = .{ "N", N2 } },
         .{ .int = .{ "LW", laneWidth(K) } },
         .{ .int = .{ "TOPK", @intCast(top_k) } },
+        .{ .int = .{ "CONTIG_A", 0 } },
         .{ .int = .{ "GCAP", @bitCast(gate_cap) } },
         .{ .int = .{ "UCAP", @bitCast(up_cap) } },
     }, &.{
@@ -999,7 +1098,7 @@ pub fn wideExperts(ctx: EagerContext, x: Array, indices: Array, weights: Array, 
     }, &act);
     defer act[0].deinit();
     var out: [1]Array = undefined;
-    try launchGroups(ctx, wide_down_kernel.?, &.{ act[0], down.weight, down.scales, down.global_scale, plan[0], plan[1], weights }, .{ max_tiles * wide_threads, @divExact(N, wide_cols), 1 }, .{ wide_threads, 1, 1 }, &.{
+    try launchGroups(ctx, wide_down_kernel.?, &.{ act[0], down.weight, down.scales, down.global_scale, plan[0], plan[1], weights }, .{ @divExact(N, wide_cols) * wide_threads, max_tiles, 1 }, .{ wide_threads, 1, 1 }, &.{
         .{ .int = .{ "BM", wide_rows } },
         .{ .int = .{ "BN", wide_cols } },
         .{ .int = .{ "SW", wide_sg_cols } },
@@ -1041,14 +1140,14 @@ pub fn wideExpertsSummed(
         gate_up.global_scale.dtype() != .float32 or down.global_scale.dtype() != .float32 or E > 1024 or @mod(N, 4) != 0)
         return error.UnsupportedMoeShape;
     const bk: i32 = wide_bk;
-    if (wide_plan_inv_kernel == null) wide_plan_inv_kernel = try newKernelWithHeader(ctx.allocator, "dmlx_inkling_wide_plan_inv", &.{"idx"}, &.{ "rowmap", "tile", "inv_rowmap" }, wide_plan_inv_source, "");
+    if (wide_plan_kernel == null) wide_plan_kernel = try newKernelWithHeader(ctx.allocator, "dmlx_inkling_wide_plan", &.{"idx"}, &.{ "rowmap", "tile" }, wide_plan_source, "");
+    if (wide_gather_x_f16_kernel == null) wide_gather_x_f16_kernel = try newKernelWithHeader(ctx.allocator, "dmlx_inkling_wide_gather_x_f16", &.{ "x", "rowmap" }, &.{"out"}, wide_gather_x_f16_source, "");
     if (wide_up_kernel == null) wide_up_kernel = try newKernelWithHeader(ctx.allocator, "dmlx_inkling_wide_up", &.{ "x", "w", "s", "g", "rowmap", "tile" }, &.{"act"}, wide_up_source, wide_header);
-    if (wide_down_contig_kernel == null) wide_down_contig_kernel = try newKernelWithHeader(ctx.allocator, "dmlx_inkling_wide_down_contig", &.{ "act", "w", "s", "g", "tile" }, &.{"out"}, wide_down_contig_source, wide_header);
-    if (pick_sum_gathered_bf16_kernel == null) pick_sum_gathered_bf16_kernel = try newKernelWithHeader(ctx.allocator, "dmlx_inkling_pick_sum_gathered_bf16", &.{ "picks", "inv_rowmap", "rw" }, &.{"out"}, pick_sum_gathered_bf16_source, "");
+    if (wide_down_atomic_kernel == null) wide_down_atomic_kernel = try newKernelWithHeaderOpts(ctx.allocator, "dmlx_inkling_wide_down_atomic", &.{ "act", "w", "s", "g", "rowmap", "tile", "rw" }, &.{"out"}, wide_down_atomic_source, wide_header, true);
 
     const max_tiles: i32 = @min(P, @divFloor(P, wide_rows) + E);
-    var plan: [3]Array = undefined;
-    try launchGroups(ctx, wide_plan_inv_kernel.?, &.{indices}, .{ 1024, 1, 1 }, .{ 1024, 1, 1 }, &.{
+    var plan: [2]Array = undefined;
+    try launchGroups(ctx, wide_plan_kernel.?, &.{indices}, .{ 1024, 1, 1 }, .{ 1024, 1, 1 }, &.{
         .{ .int = .{ "E", E } },
         .{ .int = .{ "BM", wide_rows } },
         .{ .int = .{ "NT", 1024 } },
@@ -1056,14 +1155,21 @@ pub fn wideExpertsSummed(
     }, &.{
         .{ .shape = &.{P}, .dtype = c.c.MLX_INT32 },
         .{ .shape = &.{max_tiles * 3}, .dtype = c.c.MLX_INT32 },
-        .{ .shape = &.{P}, .dtype = c.c.MLX_INT32 },
     }, &plan);
     defer plan[0].deinit();
     defer plan[1].deinit();
-    defer plan[2].deinit();
+
+    var x_sorted: [1]Array = undefined;
+    try launchGroups(ctx, wide_gather_x_f16_kernel.?, &.{ x, plan[0] }, .{ @divExact(K, 8), P, 1 }, .{ @min(@divExact(K, 8), 256), 1, 1 }, &.{
+        .{ .int = .{ "K", K } },
+        .{ .int = .{ "TOPK", @intCast(top_k) } },
+    }, &.{
+        .{ .shape = &.{ P, K }, .dtype = c.c.MLX_FLOAT16 },
+    }, &x_sorted);
+    defer x_sorted[0].deinit();
 
     var act: [1]Array = undefined;
-    try launchGroups(ctx, wide_up_kernel.?, &.{ x, gate_up.weight, gate_up.scales, gate_up.global_scale, plan[0], plan[1] }, .{ max_tiles * wide_threads, @divExact(N2, wide_cols), 1 }, .{ wide_threads, 1, 1 }, &.{
+    try launchGroups(ctx, wide_up_kernel.?, &.{ x_sorted[0], gate_up.weight, gate_up.scales, gate_up.global_scale, plan[0], plan[1] }, .{ @divExact(N2, wide_cols) * wide_threads, max_tiles, 1 }, .{ wide_threads, 1, 1 }, &.{
         .{ .int = .{ "BM", wide_rows } },
         .{ .int = .{ "BN", wide_cols } },
         .{ .int = .{ "SW", wide_sg_cols } },
@@ -1072,6 +1178,7 @@ pub fn wideExpertsSummed(
         .{ .int = .{ "N", N2 } },
         .{ .int = .{ "LW", laneWidth(K) } },
         .{ .int = .{ "TOPK", @intCast(top_k) } },
+        .{ .int = .{ "CONTIG_A", 1 } },
         .{ .int = .{ "GCAP", @bitCast(gate_cap) } },
         .{ .int = .{ "UCAP", @bitCast(up_cap) } },
     }, &.{
@@ -1079,27 +1186,20 @@ pub fn wideExpertsSummed(
     }, &act);
     defer act[0].deinit();
 
-    var picks: [1]Array = undefined;
-    try launchGroups(ctx, wide_down_contig_kernel.?, &.{ act[0], down.weight, down.scales, down.global_scale, plan[1] }, .{ max_tiles * wide_threads, @divExact(N, wide_cols), 1 }, .{ wide_threads, 1, 1 }, &.{
+    var out_f32: [1]Array = undefined;
+    try launchGroupsInit(ctx, wide_down_atomic_kernel.?, &.{ act[0], down.weight, down.scales, down.global_scale, plan[0], plan[1], weights }, .{ @divExact(N, wide_cols) * wide_threads, max_tiles, 1 }, .{ wide_threads, 1, 1 }, &.{
         .{ .int = .{ "BM", wide_rows } },
         .{ .int = .{ "BN", wide_cols } },
         .{ .int = .{ "SW", wide_sg_cols } },
         .{ .int = .{ "BK", bk } },
         .{ .int = .{ "K", I } },
         .{ .int = .{ "N", N } },
-    }, &.{
-        .{ .shape = &.{ P, N }, .dtype = c.c.MLX_BFLOAT16 },
-    }, &picks);
-    defer picks[0].deinit();
-
-    var out: [1]Array = undefined;
-    try launchGroups(ctx, pick_sum_gathered_bf16_kernel.?, &.{ picks[0], plan[2], weights }, .{ @divExact(N, 4), rows, 1 }, .{ @min(@divExact(N, 4), 256), 1, 1 }, &.{
-        .{ .int = .{ "N", N } },
         .{ .int = .{ "TOPK", @intCast(top_k) } },
     }, &.{
-        .{ .shape = out_shape, .dtype = c.c.MLX_BFLOAT16 },
-    }, &out);
-    return out[0];
+        .{ .shape = out_shape, .dtype = c.c.MLX_FLOAT32 },
+    }, 0.0, &out_f32);
+    _ = rows;
+    return out_f32[0];
 }
 // Many-row MXFP8 MoE on the `wide_plan` tiles. Weights times their group
 // scale are exact in bfloat16 (4 significant bits), so the tiles hold bfloat
@@ -1179,16 +1279,16 @@ const wide_mx_up_source =
     \\  const uint tid = thread_position_in_threadgroup.x;
     \\  const uint sg = simdgroup_index_in_threadgroup;
     \\  const uint lane = thread_index_in_simdgroup;
-    \\  const int t = int(threadgroup_position_in_grid.x);
+    \\  const int n0 = int(threadgroup_position_in_grid.x) * BN;
+    \\  const int t = int(threadgroup_position_in_grid.y);
     \\  const int expert = tile[t * 3];
     \\  if (expert < 0) return;
     \\  const int begin = tile[t * 3 + 1];
     \\  const int end = tile[t * 3 + 2];
-    \\  const int n0 = int(threadgroup_position_in_grid.y) * BN;
     \\  threadgroup bfloat As[BM * (BK + 8)];
     \\  threadgroup bfloat Bs[BN * (BK + 8)];
     \\  threadgroup int arow[BM];
-    \\  if (tid < uint(BM)) arow[tid] = begin + int(tid) < end ? rowmap[begin + int(tid)] / TOPK : -1;
+    \\  if (tid < uint(BM)) arow[tid] = begin + int(tid) < end ? (CONTIG_A ? (begin + int(tid)) : (rowmap[begin + int(tid)] / TOPK)) : -1;
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  simdgroup_matrix<float, 8, 8> acc[SW / 2];
     \\  wide_mx_tile<BM, BN, SW, BK, K, N>(x, arow, (const device uint8_t*)w, s, expert, n0, end - begin, As, Bs, tid, sg, acc);
@@ -1215,12 +1315,12 @@ const wide_mx_down_source =
     \\  const uint tid = thread_position_in_threadgroup.x;
     \\  const uint sg = simdgroup_index_in_threadgroup;
     \\  const uint lane = thread_index_in_simdgroup;
-    \\  const int t = int(threadgroup_position_in_grid.x);
+    \\  const int n0 = int(threadgroup_position_in_grid.x) * BN;
+    \\  const int t = int(threadgroup_position_in_grid.y);
     \\  const int expert = tile[t * 3];
     \\  if (expert < 0) return;
     \\  const int begin = tile[t * 3 + 1];
     \\  const int end = tile[t * 3 + 2];
-    \\  const int n0 = int(threadgroup_position_in_grid.y) * BN;
     \\  threadgroup bfloat As[BM * (BK + 8)];
     \\  threadgroup bfloat Bs[BN * (BK + 8)];
     \\  threadgroup int arow[BM];
@@ -1278,7 +1378,7 @@ pub fn wideMxExperts(ctx: EagerContext, x: Array, indices: Array, weights: Array
     defer plan[0].deinit();
     defer plan[1].deinit();
     var act: [1]Array = undefined;
-    try launchGroups(ctx, wide_mx_up_kernel.?, &.{ x, gate_up.weight, gate_up.scales, plan[0], plan[1] }, .{ max_tiles * wide_threads, @divExact(N2, wide_cols), 1 }, .{ wide_threads, 1, 1 }, &.{
+    try launchGroups(ctx, wide_mx_up_kernel.?, &.{ x, gate_up.weight, gate_up.scales, plan[0], plan[1] }, .{ @divExact(N2, wide_cols) * wide_threads, max_tiles, 1 }, .{ wide_threads, 1, 1 }, &.{
         .{ .int = .{ "BM", wide_rows } },
         .{ .int = .{ "BN", wide_cols } },
         .{ .int = .{ "SW", wide_sg_cols } },
@@ -1286,6 +1386,7 @@ pub fn wideMxExperts(ctx: EagerContext, x: Array, indices: Array, weights: Array
         .{ .int = .{ "K", K } },
         .{ .int = .{ "N", N2 } },
         .{ .int = .{ "TOPK", @intCast(top_k) } },
+        .{ .int = .{ "CONTIG_A", 0 } },
         .{ .int = .{ "GCAP", @bitCast(gate_cap) } },
         .{ .int = .{ "UCAP", @bitCast(up_cap) } },
     }, &.{
@@ -1293,7 +1394,7 @@ pub fn wideMxExperts(ctx: EagerContext, x: Array, indices: Array, weights: Array
     }, &act);
     defer act[0].deinit();
     var out: [1]Array = undefined;
-    try launchGroups(ctx, wide_mx_down_kernel.?, &.{ act[0], down.weight, down.scales, plan[0], plan[1], weights }, .{ max_tiles * wide_threads, @divExact(N, wide_cols), 1 }, .{ wide_threads, 1, 1 }, &.{
+    try launchGroups(ctx, wide_mx_down_kernel.?, &.{ act[0], down.weight, down.scales, plan[0], plan[1], weights }, .{ @divExact(N, wide_cols) * wide_threads, max_tiles, 1 }, .{ wide_threads, 1, 1 }, &.{
         .{ .int = .{ "BM", wide_rows } },
         .{ .int = .{ "BN", wide_cols } },
         .{ .int = .{ "SW", wide_sg_cols } },

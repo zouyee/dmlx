@@ -98,6 +98,7 @@ fn shape(dims: anytype) [dims.len]c_int {
 const conv_header =
     \\#define DENOM metal::sqrt(float(DEN))
     \\#define WIN(i) ((i) + 1 < K ? (HAS_STATE ? st[so + (size_t)(i) * C] : TX(0)) : x[xb + (size_t)((i) - (K - 1)) * C])
+    \\#define WIN_S(i, XS) ((i) + 1 < K ? (HAS_STATE ? st[so + (size_t)(i) * C] : TX(0)) : x[xb + (size_t)((i) - (K - 1)) * (XS)])
     \\
 ;
 const static_conv_source =
@@ -106,18 +107,19 @@ const static_conv_source =
     \\    const uint b = thread_position_in_grid.z;
     \\    if (ch >= C) return;
     \\    const uint L = x_shape[1];
-    \\    const size_t xb = (size_t)b * L * C + ch;
+    \\    const size_t ob = (size_t)b * L * C + ch;
+    \\    const size_t xb = (size_t)b * L * X_STRIDE + X_OFF + ch;
     \\    const size_t so = (size_t)b * (K - 1) * C + ch;
-    \\    const TX xv = x[xb + (size_t)l * C];
+    \\    const TX xv = x[xb + (size_t)l * X_STRIDE];
     \\    float acc = 0.0f;
     \\    for (uint k = 0; k < K; ++k) {
-    \\        const TX wv = WIN(l + k);
+    \\        const TX wv = WIN_S(l + k, X_STRIDE);
     \\        acc += float(TW(wv)) * float(w[(size_t)ch * K + k]);
     \\    }
     \\    const float conv = float(TW(acc));
     \\    const float num = conv + float(xv);
-    \\    out[xb + (size_t)l * C] = TX(num / DENOM);
-    \\    for (uint t = l; t + 1 < K; t += L) ns[so + (size_t)t * C] = WIN(L + t);
+    \\    out[ob + (size_t)l * C] = TX(num / DENOM);
+    \\    for (uint t = l; t + 1 < K; t += L) ns[so + (size_t)t * C] = WIN_S(L + t, X_STRIDE);
     \\
 ;
 const dynamic_conv_source =
@@ -126,26 +128,28 @@ const dynamic_conv_source =
     \\    const uint b = thread_position_in_grid.z;
     \\    if (ch >= C) return;
     \\    const uint L = x_shape[1];
-    \\    const size_t xb = (size_t)b * L * C + ch;
+    \\    const size_t ob = (size_t)b * L * C + ch;
+    \\    const size_t xb = (size_t)b * L * X_STRIDE + X_OFF + ch;
     \\    const size_t so = (size_t)b * (K - 1) * C + ch;
+    \\    const size_t db = ((size_t)b * L + l) * D_STRIDE + D_OFF;
     \\    const uint head = ch / (C / HEADS);
-    \\    const TX xv = x[xb + (size_t)l * C];
+    \\    const TX xv = x[xb + (size_t)l * X_STRIDE];
     \\    float sum = 0.0f;
     \\    for (uint lag = 0; lag < K; ++lag) {
     \\        const uint start = K - 1 - lag;
-    \\        const TX wv = WIN(l + start);
-    \\        const float kern = float(sw[(size_t)lag * C + ch]) + float(dyn[(((size_t)b * L + l) * HEADS + head) * K + lag]);
+    \\        const TX wv = WIN_S(l + start, X_STRIDE);
+    \\        const float kern = float(sw[(size_t)lag * C + ch]) + float(dyn[db + (size_t)head * K + lag]);
     \\        const float term = float(wv) * kern;
     \\        sum = sum + term;
     \\    }
     \\    const float num = sum + float(xv);
-    \\    out[xb + (size_t)l * C] = TX(num / DENOM);
-    \\    for (uint t = l; t + 1 < K; t += L) ns[so + (size_t)t * C] = WIN(L + t);
+    \\    out[ob + (size_t)l * C] = TX(num / DENOM);
+    \\    for (uint t = l; t + 1 < K; t += L) ns[so + (size_t)t * C] = WIN_S(L + t, X_STRIDE);
     \\
 ;
 // The static convolution of many rows with the residual add after it: `out`
-// is TO(res + float(TX(conv))) like casting the output to f32 and adding, or
-// float(TX(conv)) without `res`.
+// is TO(res + float(TS(conv))) like casting the output to f32 and adding, or
+// float(TS(conv)) without `res`. Supports TX=float with TS=bfloat16_t directly.
 const static_conv_residual_source =
     \\    const uint ch = thread_position_in_grid.x;
     \\    const uint l = thread_position_in_grid.y;
@@ -154,17 +158,21 @@ const static_conv_residual_source =
     \\    const uint L = x_shape[1];
     \\    const size_t xb = (size_t)b * L * C + ch;
     \\    const size_t so = (size_t)b * (K - 1) * C + ch;
-    \\    const TX xv = x[xb + (size_t)l * C];
+    \\    const TS xv = TS(x[xb + (size_t)l * C]);
     \\    float acc = 0.0f;
     \\    for (uint k = 0; k < K; ++k) {
-    \\        const TX wv = WIN(l + k);
+    \\        const uint idx = l + k;
+    \\        const TS wv = (idx + 1 < K) ? (HAS_STATE ? st[so + (size_t)idx * C] : TS(0)) : TS(x[xb + (size_t)(idx - (K - 1)) * C]);
     \\        acc += float(TW(wv)) * float(w[(size_t)ch * K + k]);
     \\    }
     \\    const float conv = float(TW(acc));
     \\    const float num = conv + float(xv);
-    \\    const float y = float(TX(num / DENOM));
+    \\    const float y = float(TS(num / DENOM));
     \\    out[xb + (size_t)l * C] = TO(HAS_RES ? float(res[xb + (size_t)l * C]) + y : y);
-    \\    for (uint t = l; t + 1 < K; t += L) ns[so + (size_t)t * C] = WIN(L + t);
+    \\    for (uint t = l; t + 1 < K; t += L) {
+    \\        const uint idx = L + t;
+    \\        ns[so + (size_t)t * C] = (idx + 1 < K) ? (HAS_STATE ? st[so + (size_t)idx * C] : TS(0)) : TS(x[xb + (size_t)(idx - (K - 1)) * C]);
+    \\    }
     \\
 ;
 var static_conv_kernel: ?c.c.mlx_fast_metal_kernel = null;
@@ -177,73 +185,114 @@ fn convShapesOk(x: Array, state: ?Array, K: usize) bool {
     const ss = (state orelse return true).shape();
     return ss.len == 3 and ss[0] == xs[0] and ss[1] == @as(i32, @intCast(K - 1)) and ss[2] == xs[2] and state.?.dtype() == x.dtype();
 }
-/// Static taps `weight` [C,K,1] or [C,1,K] over rows `x` [B,L,C] after
-/// `state` [B,K-1,C] (zeros when null).
-pub fn shortConvolutionRow(ctx: EagerContext, x: Array, state: ?Array, weight: Array) !ConvOut {
+/// Static taps `weight` [C,K,1] or [C,1,K] over rows `x` [B,L,X_STRIDE]
+/// reading channels `x_off..x_off+c_dim` after `state` [B,K-1,C] (zeros when null).
+pub fn shortConvolutionRowStrided(ctx: EagerContext, x: Array, x_off: i32, c_dim: i32, state: ?Array, weight: Array) !ConvOut {
     const ws = weight.shape();
     const K: usize = @intCast(if (ws[1] == 1 and ws[2] > 1) ws[2] else ws[1]);
-    if (!convShapesOk(x, state, K)) return error.UnsupportedConvShape;
     const xs = x.shape();
+    if (xs.len != 3 or xs[0] <= 0 or xs[1] <= 0 or c_dim <= 0 or x_off < 0 or x_off + c_dim > xs[2] or K < 2) return error.UnsupportedConvShape;
+    if (state) |s| {
+        const ss = s.shape();
+        if (ss.len != 3 or ss[0] != xs[0] or ss[1] != @as(i32, @intCast(K - 1)) or ss[2] != c_dim or s.dtype() != x.dtype()) return error.UnsupportedConvShape;
+    }
     if (static_conv_kernel == null) static_conv_kernel = try newKernel(ctx.allocator, "dmlx_inkling_short_conv", &.{ "x", "st", "w" }, &.{ "out", "ns" }, static_conv_source, conv_header);
+    const out_shape = shape(.{ xs[0], xs[1], c_dim });
     var out: [2]Array = undefined;
-    try apply(ctx, static_conv_kernel.?, &.{ x, state orelse x, weight }, .{ xs[2], xs[1], xs[0] }, .{ 256, 1, 1 }, &.{
-        .{ .int = .{ "C", xs[2] } },
+    try apply(ctx, static_conv_kernel.?, &.{ x, state orelse x, weight }, .{ c_dim, xs[1], xs[0] }, .{ 256, 1, 1 }, &.{
+        .{ .int = .{ "C", c_dim } },
+        .{ .int = .{ "X_OFF", x_off } },
+        .{ .int = .{ "X_STRIDE", xs[2] } },
         .{ .int = .{ "K", @intCast(K) } },
         .{ .int = .{ "DEN", @intCast(K + 1) } },
         .{ .boolean = .{ "HAS_STATE", state != null } },
         .{ .dtype = .{ "TX", x.dtype() } },
         .{ .dtype = .{ "TW", weight.dtype() } },
     }, &.{
-        .{ .shape = xs, .dtype = x.dtype() },
-        .{ .shape = &shape(.{ xs[0], K - 1, xs[2] }), .dtype = x.dtype() },
+        .{ .shape = &out_shape, .dtype = x.dtype() },
+        .{ .shape = &shape(.{ xs[0], K - 1, c_dim }), .dtype = x.dtype() },
     }, &out);
     return .{ .output = out[0], .state = out[1] };
+}
+pub fn shortConvolutionRow(ctx: EagerContext, x: Array, state: ?Array, weight: Array) !ConvOut {
+    const xs = x.shape();
+    if (xs.len != 3) return error.UnsupportedConvShape;
+    return shortConvolutionRowStrided(ctx, x, 0, xs[2], state, weight);
 }
 /// `shortConvolutionRow` whose output, cast to f32, is added to `residual`
 /// (same shape) and returned as `out_dtype`; without `residual`, the f32 cast output.
 pub fn shortConvolutionResidual(ctx: EagerContext, x: Array, state: ?Array, weight: Array, residual: ?Array, out_dtype: Dtype) !ConvOut {
     const ws = weight.shape();
     const K: usize = @intCast(if (ws[1] == 1 and ws[2] > 1) ws[2] else ws[1]);
-    if (!convShapesOk(x, state, K)) return error.UnsupportedConvShape;
     const xs = x.shape();
+    if (xs.len != 3 or K < 2) return error.UnsupportedConvShape;
+    const state_dtype: Dtype = if (state) |s| s.dtype() else if (x.dtype() == .float32 and out_dtype == .bfloat16) .bfloat16 else x.dtype();
+    if (state) |s| {
+        const ss = s.shape();
+        if (ss.len != 3 or ss[0] != xs[0] or ss[1] != @as(i32, @intCast(K - 1)) or ss[2] != xs[2]) return error.UnsupportedConvShape;
+        if (s.dtype() != x.dtype() and !(x.dtype() == .float32 and s.dtype() == .bfloat16)) return error.UnsupportedConvShape;
+    }
     if (residual) |r| if (!std.mem.eql(@TypeOf(xs[0]), r.shape(), xs)) return error.UnsupportedConvShape;
     if (static_conv_residual_kernel == null) static_conv_residual_kernel = try newKernel(ctx.allocator, "dmlx_inkling_short_conv_residual", &.{ "x", "st", "w", "res" }, &.{ "out", "ns" }, static_conv_residual_source, conv_header);
+    var dummy_st: ?Array = null;
+    defer if (dummy_st) |d| d.deinit();
+    const st_in = state orelse if (x.dtype() == state_dtype) x else blk_ds: {
+        dummy_st = try ops.astype(ctx, weight, state_dtype);
+        break :blk_ds dummy_st.?;
+    };
     var out: [2]Array = undefined;
-    try apply(ctx, static_conv_residual_kernel.?, &.{ x, state orelse x, weight, residual orelse x }, .{ xs[2], xs[1], xs[0] }, .{ 256, 1, 1 }, &.{
+    try apply(ctx, static_conv_residual_kernel.?, &.{ x, st_in, weight, residual orelse x }, .{ xs[2], xs[1], xs[0] }, .{ 256, 1, 1 }, &.{
         .{ .int = .{ "C", xs[2] } },
         .{ .int = .{ "K", @intCast(K) } },
         .{ .int = .{ "DEN", @intCast(K + 1) } },
         .{ .boolean = .{ "HAS_STATE", state != null } },
         .{ .boolean = .{ "HAS_RES", residual != null } },
         .{ .dtype = .{ "TX", x.dtype() } },
+        .{ .dtype = .{ "TS", state_dtype } },
         .{ .dtype = .{ "TW", weight.dtype() } },
         .{ .dtype = .{ "TO", out_dtype } },
     }, &.{
         .{ .shape = xs, .dtype = out_dtype },
-        .{ .shape = &shape(.{ xs[0], K - 1, xs[2] }), .dtype = x.dtype() },
+        .{ .shape = &shape(.{ xs[0], K - 1, xs[2] }), .dtype = state_dtype },
     }, &out);
     return .{ .output = out[0], .state = out[1] };
 }
-/// Dynamic taps: `dynamic` [B,L,heads*K], `static_weight` [K,C].
-pub fn dynamicConvolutionRow(ctx: EagerContext, x: Array, dynamic: Array, state: ?Array, static_weight: Array, heads: usize) !ConvOut {
+/// Dynamic taps reading x[x_off..x_off+c_dim] and dyn[dyn_off..dyn_off+heads*K] directly without slicing copies.
+pub fn dynamicConvolutionRowStrided(ctx: EagerContext, x: Array, x_off: i32, c_dim: i32, dynamic: Array, dyn_off: i32, state: ?Array, static_weight: Array, heads: usize) !ConvOut {
     const K: usize = @intCast(static_weight.shape()[0]);
-    if (!convShapesOk(x, state, K)) return error.UnsupportedConvShape;
     const xs = x.shape();
-    if (@mod(xs[2], @as(i32, @intCast(heads))) != 0 or dynamic.size() != @as(usize, @intCast(xs[0] * xs[1])) * heads * K) return error.UnsupportedConvShape;
+    const ds = dynamic.shape();
+    const dyn_need: i32 = @intCast(heads * K);
+    if (xs.len != 3 or ds.len != 3 or xs[0] <= 0 or xs[1] <= 0 or ds[0] != xs[0] or ds[1] != xs[1] or c_dim <= 0 or x_off < 0 or x_off + c_dim > xs[2] or dyn_off < 0 or dyn_off + dyn_need > ds[2] or K < 2) return error.UnsupportedConvShape;
+    if (@mod(c_dim, @as(i32, @intCast(heads))) != 0) return error.UnsupportedConvShape;
+    if (state) |s| {
+        const ss = s.shape();
+        if (ss.len != 3 or ss[0] != xs[0] or ss[1] != @as(i32, @intCast(K - 1)) or ss[2] != c_dim or s.dtype() != x.dtype()) return error.UnsupportedConvShape;
+    }
     if (dynamic_conv_kernel == null) dynamic_conv_kernel = try newKernel(ctx.allocator, "dmlx_inkling_dynamic_conv", &.{ "x", "dyn", "st", "sw" }, &.{ "out", "ns" }, dynamic_conv_source, conv_header);
+    const out_shape = shape(.{ xs[0], xs[1], c_dim });
     var out: [2]Array = undefined;
-    try apply(ctx, dynamic_conv_kernel.?, &.{ x, dynamic, state orelse x, static_weight }, .{ xs[2], xs[1], xs[0] }, .{ 256, 1, 1 }, &.{
-        .{ .int = .{ "C", xs[2] } },
+    try apply(ctx, dynamic_conv_kernel.?, &.{ x, dynamic, state orelse x, static_weight }, .{ c_dim, xs[1], xs[0] }, .{ 256, 1, 1 }, &.{
+        .{ .int = .{ "C", c_dim } },
+        .{ .int = .{ "X_OFF", x_off } },
+        .{ .int = .{ "X_STRIDE", xs[2] } },
+        .{ .int = .{ "D_OFF", dyn_off } },
+        .{ .int = .{ "D_STRIDE", ds[2] } },
         .{ .int = .{ "K", @intCast(K) } },
         .{ .int = .{ "HEADS", @intCast(heads) } },
         .{ .int = .{ "DEN", @intCast(2 * K + 1) } },
         .{ .boolean = .{ "HAS_STATE", state != null } },
         .{ .dtype = .{ "TX", x.dtype() } },
     }, &.{
-        .{ .shape = xs, .dtype = x.dtype() },
-        .{ .shape = &shape(.{ xs[0], K - 1, xs[2] }), .dtype = x.dtype() },
+        .{ .shape = &out_shape, .dtype = x.dtype() },
+        .{ .shape = &shape(.{ xs[0], K - 1, c_dim }), .dtype = x.dtype() },
     }, &out);
     return .{ .output = out[0], .state = out[1] };
+}
+pub fn dynamicConvolutionRow(ctx: EagerContext, x: Array, dynamic: Array, state: ?Array, static_weight: Array, heads: usize) !ConvOut {
+    const xs = x.shape();
+    if (xs.len != 3) return error.UnsupportedConvShape;
+    return dynamicConvolutionRowStrided(ctx, x, 0, xs[2], dynamic, 0, state, static_weight, heads);
 }
 
 const tree_static_conv_residual_source =
@@ -1109,7 +1158,155 @@ const router_source =
 ;
 var router_kernel: ?c.c.mlx_fast_metal_kernel = null;
 
+// Fused bf16-input FP32-accum router GEMM + top-K selection (E == 128).
+// Eliminates bf16->f32 cast (20.8 MB/visit), logits DRAM round-trip, and per-row barriers.
+const router_bf16_fused_source =
+    \\    const uint tid = thread_position_in_threadgroup.x;
+    \\    const uint lane = thread_index_in_simdgroup;
+    \\    const uint sg = simdgroup_index_in_threadgroup;
+    \\    const uint r0 = threadgroup_position_in_grid.y * 16u;
+    \\    const uint rows = uint(x_shape[0]) * uint(x_shape[1]);
+    \\    if (r0 >= rows) return;
+    \\    threadgroup float As[16 * 16];
+    \\    threadgroup float Bs[128 * 16];
+    \\    simdgroup_matrix<float, 8, 8> acc[2][4];
+    \\    #pragma clang loop unroll(full)
+    \\    for (int mi = 0; mi < 2; ++mi)
+    \\        #pragma clang loop unroll(full)
+    \\        for (int j = 0; j < 4; ++j)
+    \\            acc[mi][j] = simdgroup_matrix<float, 8, 8>(0.0f);
+    \\    const uint am = tid >> 3;
+    \\    const uint ak = (tid & 7u) * 2u;
+    \\    const bool a_valid = (r0 + am) < rows;
+    \\    const device bfloat16_t* x_row = a_valid ? (x + (size_t)(r0 + am) * K + ak) : x;
+    \\    const uint bn0 = tid >> 2;
+    \\    const uint bk4 = (tid & 3u) * 4u;
+    \\    for (uint k0 = 0; k0 < uint(K); k0 += 16u) {
+    \\        if (a_valid) {
+    \\            As[am * 16u + ak] = float(x_row[k0]);
+    \\            As[am * 16u + ak + 1u] = float(x_row[k0 + 1u]);
+    \\        } else {
+    \\            As[am * 16u + ak] = 0.0f;
+    \\            As[am * 16u + ak + 1u] = 0.0f;
+    \\        }
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint i = 0; i < 4u; ++i) {
+    \\            const uint n = bn0 + i * 32u;
+    \\            *(threadgroup float4*)(Bs + n * 16u + bk4) = *(const device float4*)(w + (size_t)n * K + k0 + bk4);
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint ks = 0; ks < 16u; ks += 8u) {
+    \\            simdgroup_matrix<float, 8, 8> A0, A1;
+    \\            simdgroup_load(A0, As + ks, 16, ulong2(0, 0), false);
+    \\            simdgroup_load(A1, As + 8u * 16u + ks, 16, ulong2(0, 0), false);
+    \\            #pragma clang loop unroll(full)
+    \\            for (uint j = 0; j < 4u; ++j) {
+    \\                simdgroup_matrix<float, 8, 8> Bj;
+    \\                simdgroup_load(Bj, Bs + (sg * 32u + j * 8u) * 16u + ks, 16, ulong2(0, 0), true);
+    \\                simdgroup_multiply_accumulate(acc[0][j], A0, Bj, acc[0][j]);
+    \\                simdgroup_multiply_accumulate(acc[1][j], A1, Bj, acc[1][j]);
+    \\            }
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\    #pragma clang loop unroll(full)
+    \\    for (int mi = 0; mi < 2; ++mi)
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint j = 0; j < 4u; ++j)
+    \\            simdgroup_store(acc[mi][j], Bs + (uint(mi) * 8u) * 128u + sg * 32u + j * 8u, 128, ulong2(0, 0), false);
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    float bval[4];
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint p = 0; p < 4u; ++p) bval[p] = float(bias[p * 32u + lane]);
+    \\    const float route_scale = as_type<float>(SCALE);
+    \\    for (uint rm = 0; rm < 4u; ++rm) {
+    \\        const uint lr = sg * 4u + rm;
+    \\        const uint row = r0 + lr;
+    \\        if (row >= rows) break;
+    \\        float score[4];
+    \\        float biased[4];
+    \\        bool taken[4] = { false, false, false, false };
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint p = 0; p < 4u; ++p) {
+    \\            const float l = Bs[lr * 128u + p * 32u + lane];
+    \\            const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(l)));
+    \\            score[p] = l < 0.0f ? y : 1.0f - y;
+    \\            biased[p] = score[p] + bval[p];
+    \\        }
+    \\        uint chosen[TOPK];
+    \\        float wv[TOPK];
+    \\        float sum = 0.0f;
+    \\        for (uint k = 0; k < TOPK; ++k) {
+    \\            float v = -INFINITY;
+    \\            uint i = 128u;
+    \\            #pragma clang loop unroll(full)
+    \\            for (uint p = 0; p < 4u; ++p) {
+    \\                if (!taken[p]) {
+    \\                    const float cand = biased[p];
+    \\                    const uint ci = p * 32u + lane;
+    \\                    if (cand > v || (cand == v && ci < i)) { v = cand; i = ci; }
+    \\                }
+    \\            }
+    \\            for (uint off = 16; off > 0; off /= 2) {
+    \\                const float ov = simd_shuffle_down(v, off);
+    \\                const uint oi = simd_shuffle_down(i, off);
+    \\                if (ov > v || (ov == v && oi < i)) { v = ov; i = oi; }
+    \\            }
+    \\            const uint bi = simd_broadcast(i, 0);
+    \\            const uint bp = bi >> 5;
+    \\            const uint bl = bi & 31u;
+    \\            float sc_pick = 0.0f;
+    \\            if (lane == bl) {
+    \\                taken[bp] = true;
+    \\                sc_pick = score[bp];
+    \\            }
+    \\            const float sc_val = simd_broadcast(sc_pick, bl);
+    \\            if (lane == 0) {
+    \\                chosen[k] = bi;
+    \\                wv[k] = sc_val;
+    \\                sum += sc_val;
+    \\            }
+    \\        }
+    \\        if (lane == 0) {
+    \\            const float denom = sum + 1e-20f;
+    \\            for (uint k = 0; k < TOPK; ++k) {
+    \\                idx[(size_t)row * TOPK + k] = chosen[k];
+    \\                weights[(size_t)row * TOPK + k] = (wv[k] / denom) * route_scale;
+    \\            }
+    \\        }
+    \\    }
+    \\
+;
+var router_bf16_fused_kernel: ?c.c.mlx_fast_metal_kernel = null;
+
 pub const RouteOut = struct { indices: Array, weights: Array };
+
+/// Fused bf16-input FP32-accum router GEMM + top-K for E=128 multi-row prefill.
+pub fn routeBf16Fused(ctx: EagerContext, x: Array, w: Array, bias: Array, top_k: usize, route_scale: f32) !RouteOut {
+    const xs = x.shape();
+    const ws = w.shape();
+    if (xs.len != 3 or ws.len != 2 or x.dtype() != .bfloat16 or w.dtype() != .float32 or bias.dtype() != .float32) return error.UnsupportedRouterShape;
+    const E = ws[0];
+    const K = ws[1];
+    const rows = xs[0] * xs[1];
+    if (E != 128 or K != xs[2] or @mod(K, 16) != 0 or top_k == 0 or top_k > 16 or bias.size() != @as(usize, @intCast(E)) or rows < 16) return error.UnsupportedRouterShape;
+    if (router_bf16_fused_kernel == null) {
+        router_bf16_fused_kernel = try newKernel(ctx.allocator, "dmlx_inkling_router_bf16_fused", &.{ "x", "w", "bias" }, &.{ "idx", "weights" }, router_bf16_fused_source, "");
+    }
+    const out_shape = shape(.{ xs[0], xs[1], top_k });
+    const row_tiles = @divFloor(rows + 15, 16);
+    var out: [2]Array = undefined;
+    try apply(ctx, router_bf16_fused_kernel.?, &.{ x, w, bias }, .{ 128, row_tiles, 1 }, .{ 128, 1, 1 }, &.{
+        .{ .int = .{ "K", K } },
+        .{ .int = .{ "TOPK", @intCast(top_k) } },
+        .{ .int = .{ "SCALE", @bitCast(route_scale) } },
+    }, &.{
+        .{ .shape = &out_shape, .dtype = .uint32 },
+        .{ .shape = &out_shape, .dtype = .float32 },
+    }, &out);
+    return .{ .indices = out[0], .weights = out[1] };
+}
 
 /// `logits` [B,L,E] FP32; returns uint32 indices and FP32 weights [B,L,top_k].
 pub fn routeTopK(ctx: EagerContext, logits: Array, bias: Array, top_k: usize, route_scale: f32) !RouteOut {
@@ -1516,12 +1713,13 @@ const gate_join_source =
     \\  const uint sg = simdgroup_index_in_threadgroup;
     \\  const uint r = threadgroup_position_in_grid.y;
     \\  const uint g = threadgroup_position_in_grid.z;
-    \\  const uint G = msg_shape[2];
+    \\  const uint G = uint(G_OUT);
+    \\  const uint MS = msg_shape[2];
     \\  const uint rows = msg_shape[0] * msg_shape[1];
     \\  threadgroup float red[33];
     \\  const float eps = as_type<float>(EPS);
     \\  const int c0 = int(lid) * 4;
-    \\  const size_t mo = (size_t(r) * G + g) * H + c0;
+    \\  const size_t mo = (size_t(r) * MS + uint(M_OFF) + g) * H + c0;
     \\  const size_t ho = (HB ? (size_t(r) * G + g) * H : size_t(r) * H) + c0;
     \\  float hv[4];
     \\  float mv[4];
@@ -1542,23 +1740,225 @@ const gate_join_source =
     \\  }
 ;
 var gate_join_kernel: ?c.c.mlx_fast_metal_kernel = null;
+
+// Single-pass FP32 -> BF16 weighted RMSNorm (H <= 3072, H % 4 == 0).
+// Eliminates intermediate FP32 normed buffer + separate astype(bf16) + weight cast.
+const weighted_rms_norm_to_bf16_source =
+    \\  const uint tid = thread_position_in_threadgroup.x;
+    \\  const uint lane = thread_index_in_simdgroup;
+    \\  const uint sg = simdgroup_index_in_threadgroup;
+    \\  const uint r = threadgroup_position_in_grid.y;
+    \\  const device float* xrow = x + (size_t)r * H;
+    \\  float4 v[3];
+    \\  float acc = 0.0f;
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint i = 0; i < 3u; ++i) {
+    \\    const uint c = i * 1024u + tid * 4u;
+    \\    if (c < uint(H)) {
+    \\      v[i] = *(const device float4*)(xrow + c);
+    \\      acc += dot(v[i], v[i]);
+    \\    }
+    \\  }
+    \\  acc = simd_sum(acc);
+    \\  threadgroup float red[8];
+    \\  if (lane == 0) red[sg] = acc;
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  if (sg == 0) {
+    \\    float s = (lane < 8u) ? red[lane] : 0.0f;
+    \\    s = simd_sum(s);
+    \\    if (lane == 0) red[0] = metal::precise::rsqrt(s / float(H) + as_type<float>(EPS));
+    \\  }
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  const float inv = red[0];
+    \\  device bfloat16_t* yrow = out + (size_t)r * H;
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint i = 0; i < 3u; ++i) {
+    \\    const uint c = i * 1024u + tid * 4u;
+    \\    if (c < uint(H)) {
+    \\      yrow[c + 0u] = bfloat16_t((v[i].x * inv) * float(w[c + 0u]));
+    \\      yrow[c + 1u] = bfloat16_t((v[i].y * inv) * float(w[c + 1u]));
+    \\      yrow[c + 2u] = bfloat16_t((v[i].z * inv) * float(w[c + 2u]));
+    \\      yrow[c + 3u] = bfloat16_t((v[i].w * inv) * float(w[c + 3u]));
+    \\    }
+    \\  }
+;
+var weighted_rms_norm_to_bf16_kernel: ?c.c.mlx_fast_metal_kernel = null;
+
+// Single-pass BF16 -> FP32 unweighted RMSNorm (H <= 3072, H % 4 == 0).
+// Eliminates intermediate ops.astype(bf16 -> f32) buffer (41.6 MB/call x ~200 = 8.3 GB traffic)
+// while keeping depth blocks in FP32 for vectorized float4 loads in depthAttentionRows.
+const unweighted_rms_norm_bf16_to_f32_source =
+    \\  const uint tid = thread_position_in_threadgroup.x;
+    \\  const uint lane = thread_index_in_simdgroup;
+    \\  const uint sg = simdgroup_index_in_threadgroup;
+    \\  const uint r = threadgroup_position_in_grid.y;
+    \\  const device bfloat16_t* xrow = x + (size_t)r * H;
+    \\  float4 v[3];
+    \\  float acc = 0.0f;
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint i = 0; i < 3u; ++i) {
+    \\    const uint c = i * 1024u + tid * 4u;
+    \\    if (c < uint(H)) {
+    \\      v[i] = float4(*(const device vec<bfloat16_t, 4>*)(xrow + c));
+    \\      acc += dot(v[i], v[i]);
+    \\    }
+    \\  }
+    \\  acc = simd_sum(acc);
+    \\  threadgroup float red[8];
+    \\  if (lane == 0) red[sg] = acc;
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  if (sg == 0) {
+    \\    float s = (lane < 8u) ? red[lane] : 0.0f;
+    \\    s = simd_sum(s);
+    \\    if (lane == 0) red[0] = metal::precise::rsqrt(s / float(H) + as_type<float>(EPS));
+    \\  }
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  const float inv = red[0];
+    \\  device float* yrow = out + (size_t)r * H;
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint i = 0; i < 3u; ++i) {
+    \\    const uint c = i * 1024u + tid * 4u;
+    \\    if (c < uint(H)) {
+    \\      *(device float4*)(yrow + c) = v[i] * inv;
+    \\    }
+    \\  }
+;
+var unweighted_rms_norm_bf16_to_f32_kernel: ?c.c.mlx_fast_metal_kernel = null;
+
+pub fn unweightedRmsNormBf16ToF32(ctx: EagerContext, x: Array, eps: f32) !Array {
+    const xs = x.shape();
+    if (x.dtype() != .bfloat16 or xs.len < 2) return error.UnsupportedNormShape;
+    const H = xs[xs.len - 1];
+    if (H < 128 or H > 3072 or @mod(H, 4) != 0) return error.UnsupportedNormShape;
+    var rows: i32 = 1;
+    for (xs[0 .. xs.len - 1]) |d| rows *= d;
+    if (rows < 16) return error.UnsupportedNormShape;
+    if (unweighted_rms_norm_bf16_to_f32_kernel == null) {
+        unweighted_rms_norm_bf16_to_f32_kernel = try newKernel(ctx.allocator, "dmlx_inkling_urms_bf16_to_f32", &.{"x"}, &.{"out"}, unweighted_rms_norm_bf16_to_f32_source, "");
+    }
+    var out: [1]Array = undefined;
+    try apply(ctx, unweighted_rms_norm_bf16_to_f32_kernel.?, &.{x}, .{ 256, rows, 1 }, .{ 256, 1, 1 }, &.{
+        .{ .int = .{ "H", H } },
+        .{ .int = .{ "EPS", @bitCast(eps) } },
+    }, &.{
+        .{ .shape = xs, .dtype = .float32 },
+    }, &out);
+    return out[0];
+}
+
+pub fn weightedRmsNormToBf16(ctx: EagerContext, x: Array, weight: Array, eps: f32) !Array {
+    const xs = x.shape();
+    if (x.dtype() != .float32 or xs.len < 2 or weight.ndim() != 1) return error.UnsupportedNormShape;
+    const H = xs[xs.len - 1];
+    if (H <= 0 or H > 3072 or @mod(H, 4) != 0 or weight.shape()[0] != H) return error.UnsupportedNormShape;
+    var rows: i32 = 1;
+    for (xs[0 .. xs.len - 1]) |d| rows *= d;
+    if (rows < 16) return error.UnsupportedNormShape;
+    if (weighted_rms_norm_to_bf16_kernel == null) {
+        weighted_rms_norm_to_bf16_kernel = try newKernel(ctx.allocator, "dmlx_inkling_wrms_f32_to_bf16", &.{ "x", "w" }, &.{"out"}, weighted_rms_norm_to_bf16_source, "");
+    }
+    var out: [1]Array = undefined;
+    try apply(ctx, weighted_rms_norm_to_bf16_kernel.?, &.{ x, weight }, .{ 256, rows, 1 }, .{ 256, 1, 1 }, &.{
+        .{ .int = .{ "H", H } },
+        .{ .int = .{ "EPS", @bitCast(eps) } },
+    }, &.{
+        .{ .shape = xs, .dtype = .bfloat16 },
+    }, &out);
+    return out[0];
+}
+
+// Single-pass 3-stream [B,L,3,H] FP32 -> 3x [B,L,H] BF16 weighted RMSNorm (zero slice copies).
+const weighted_rms_norm_g3_to_bf16_source =
+    \\  const uint tid = thread_position_in_threadgroup.x;
+    \\  const uint lane = thread_index_in_simdgroup;
+    \\  const uint sg = simdgroup_index_in_threadgroup;
+    \\  const uint r = threadgroup_position_in_grid.y;
+    \\  const uint g = threadgroup_position_in_grid.z;
+    \\  const device float* xrow = x + ((size_t)r * 3u + g) * H;
+    \\  float4 v[3];
+    \\  float acc = 0.0f;
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint i = 0; i < 3u; ++i) {
+    \\    const uint c = i * 1024u + tid * 4u;
+    \\    if (c < uint(H)) {
+    \\      v[i] = *(const device float4*)(xrow + c);
+    \\      acc += dot(v[i], v[i]);
+    \\    }
+    \\  }
+    \\  acc = simd_sum(acc);
+    \\  threadgroup float red[8];
+    \\  if (lane == 0) red[sg] = acc;
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  if (sg == 0) {
+    \\    float s = (lane < 8u) ? red[lane] : 0.0f;
+    \\    s = simd_sum(s);
+    \\    if (lane == 0) red[0] = metal::precise::rsqrt(s / float(H) + as_type<float>(EPS));
+    \\  }
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  const float inv = red[0];
+    \\  const device TW* wp = (g == 0u) ? w0 : ((g == 1u) ? w1 : w2);
+    \\  device bfloat16_t* yrow = ((g == 0u) ? out0 : ((g == 1u) ? out1 : out2)) + (size_t)r * H;
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint i = 0; i < 3u; ++i) {
+    \\    const uint c = i * 1024u + tid * 4u;
+    \\    if (c < uint(H)) {
+    \\      yrow[c + 0u] = bfloat16_t((v[i].x * inv) * float(wp[c + 0u]));
+    \\      yrow[c + 1u] = bfloat16_t((v[i].y * inv) * float(wp[c + 1u]));
+    \\      yrow[c + 2u] = bfloat16_t((v[i].z * inv) * float(wp[c + 2u]));
+    \\      yrow[c + 3u] = bfloat16_t((v[i].w * inv) * float(wp[c + 3u]));
+    \\    }
+    \\  }
+;
+var weighted_rms_norm_g3_to_bf16_kernel: ?c.c.mlx_fast_metal_kernel = null;
+
+pub fn weightedRmsNormG3ToBf16(ctx: EagerContext, x: Array, w0: Array, w1: Array, w2: Array, eps: f32) ![3]Array {
+    const xs = x.shape();
+    if (x.dtype() != .float32 or xs.len != 4 or xs[2] != 3) return error.UnsupportedNormShape;
+    const H = xs[3];
+    if (H <= 0 or H > 3072 or @mod(H, 4) != 0) return error.UnsupportedNormShape;
+    if (w0.dtype() != w1.dtype() or w0.dtype() != w2.dtype()) return error.UnsupportedNormShape;
+    const rows = xs[0] * xs[1];
+    if (rows < 16) return error.UnsupportedNormShape;
+    if (weighted_rms_norm_g3_to_bf16_kernel == null) {
+        weighted_rms_norm_g3_to_bf16_kernel = try newKernel(ctx.allocator, "dmlx_inkling_wrms_g3_f32_to_bf16", &.{ "x", "w0", "w1", "w2" }, &.{ "out0", "out1", "out2" }, weighted_rms_norm_g3_to_bf16_source, "");
+    }
+    const out_shape = shape(.{ xs[0], xs[1], H });
+    var out: [3]Array = undefined;
+    try apply(ctx, weighted_rms_norm_g3_to_bf16_kernel.?, &.{ x, w0, w1, w2 }, .{ 256, rows, 3 }, .{ 256, 1, 1 }, &.{
+        .{ .int = .{ "H", H } },
+        .{ .int = .{ "EPS", @bitCast(eps) } },
+        .{ .dtype = .{ "TW", w0.dtype() } },
+    }, &.{
+        .{ .shape = &out_shape, .dtype = .bfloat16 },
+        .{ .shape = &out_shape, .dtype = .bfloat16 },
+        .{ .shape = &out_shape, .dtype = .bfloat16 },
+    }, &out);
+    return out;
+}
 /// `hidden` [B,L,H] (shared by the G streams) or [B,L,G,H] and `message`
-/// [B,L,G,H]. Returns the bf16 joined norms [G,B*L,2H].
-pub fn messageGateJoin(ctx: EagerContext, hidden: Array, message: Array, eps: f32) !Array {
+/// [B,L,MS,H] using streams `msg_off..msg_off+msg_count`. Returns bf16 joined norms [G,B*L,2H].
+pub fn messageGateJoinRange(ctx: EagerContext, hidden: Array, message: Array, msg_off: i32, msg_count: i32, eps: f32) !Array {
     const ms = message.shape();
-    if (ms.len != 4 or @mod(ms[3], 128) != 0 or @divExact(ms[3], 4) > 1024) return error.UnsupportedGateShape;
+    if (ms.len != 4 or msg_off < 0 or msg_count <= 0 or msg_off + msg_count > ms[2] or @mod(ms[3], 128) != 0 or @divExact(ms[3], 4) > 1024) return error.UnsupportedGateShape;
     const H = ms[3];
     const rows = ms[0] * ms[1];
     if (gate_join_kernel == null) gate_join_kernel = try newKernel(ctx.allocator, "dmlx_inkling_gate_join", &.{ "hid", "msg" }, &.{"jn"}, gate_join_source, depth_header);
     var out: [1]Array = undefined;
-    try apply(ctx, gate_join_kernel.?, &.{ hidden, message }, .{ @divExact(H, 4), rows, ms[2] }, .{ @divExact(H, 4), 1, 1 }, &.{
+    try apply(ctx, gate_join_kernel.?, &.{ hidden, message }, .{ @divExact(H, 4), rows, msg_count }, .{ @divExact(H, 4), 1, 1 }, &.{
         .{ .int = .{ "H", H } },
+        .{ .int = .{ "G_OUT", msg_count } },
+        .{ .int = .{ "M_OFF", msg_off } },
         .{ .boolean = .{ "HB", hidden.ndim() == 4 } },
         .{ .int = .{ "EPS", @bitCast(eps) } },
     }, &.{
-        .{ .shape = &shape(.{ ms[2], rows, 2 * H }), .dtype = .bfloat16 },
+        .{ .shape = &shape(.{ msg_count, rows, 2 * H }), .dtype = .bfloat16 },
     }, &out);
     return out[0];
+}
+pub fn messageGateJoin(ctx: EagerContext, hidden: Array, message: Array, eps: f32) !Array {
+    const ms = message.shape();
+    if (ms.len != 4) return error.UnsupportedGateShape;
+    return messageGateJoinRange(ctx, hidden, message, 0, ms[2], eps);
 }
 // Gated message mix of many rows: the forget and message projections of the
 // rank-R gate inputs `pf` [G,rows,R] f32 on simdgroup matrices, then
@@ -1571,6 +1971,7 @@ const rows_gate_mix_source =
     \\  const int r0 = int(threadgroup_position_in_grid.y) * 8;
     \\  const int g = int(threadgroup_position_in_grid.z);
     \\  const int G = int(pf_shape[0]);
+    \\  const int MS = int(msg_shape[2]);
     \\  const int rows = int(pf_shape[1]);
     \\  if (c0 >= H) return;
     \\  const int fm = int(((lane / 4) & 4) + (lane / 2) % 4);
@@ -1609,9 +2010,10 @@ const rows_gate_mix_source =
     \\      const float f = metal::precise::tanh(fa[j].thread_elements()[e]);
     \\      const float m = metal::precise::tanh(ma[j].thread_elements()[e]);
     \\      const size_t o = (size_t(r) * G + g) * H + c;
+    \\      const size_t mo = (size_t(r) * MS + M_OFF + g) * H + c;
     \\      const float h = float(hid[HB ? o : size_t(r) * H + c]);
     \\      const float retained = (1.0f - f) * h;
-    \\      const float incoming = m * float(msg[o]);
+    \\      const float incoming = m * float(msg[mo]);
     \\      out[o] = retained + incoming;
     \\    }
     \\  }
@@ -1619,12 +2021,12 @@ const rows_gate_mix_source =
 var rows_gate_mix_kernel: ?c.c.mlx_fast_metal_kernel = null;
 /// `pf` [G,rows,R] f32 rank inputs, `gate_proj` [G,2H,R] forget rows then
 /// message rows, `hidden` [B,L,H] (shared by the G streams) or [B,L,G,H] and
-/// `message` [B,L,G,H]. Returns the gated mix f32 [B,L,G,H].
-pub fn messageGateMixRows(ctx: EagerContext, pf: Array, gate_proj: Array, hidden: Array, message: Array) !Array {
+/// `message` [B,L,MS,H] reading streams `msg_off..msg_off+G`. Returns f32 [B,L,G,H].
+pub fn messageGateMixRowsRange(ctx: EagerContext, pf: Array, gate_proj: Array, hidden: Array, message: Array, msg_off: i32) !Array {
     const ms = message.shape();
     const ps = pf.shape();
     const gs = gate_proj.shape();
-    if (ms.len != 4 or ps.len != 3 or gs.len != 3 or pf.dtype() != .float32 or ps[0] != ms[2] or ps[1] != ms[0] * ms[1] or gs[0] != ps[0] or
+    if (ms.len != 4 or ps.len != 3 or gs.len != 3 or pf.dtype() != .float32 or msg_off < 0 or msg_off + ps[0] > ms[2] or ps[1] != ms[0] * ms[1] or gs[0] != ps[0] or
         gs[1] != 2 * ms[3] or gs[2] != ps[2] or @mod(ps[2], 8) != 0 or @mod(ms[3], 32) != 0) return error.UnsupportedGateShape;
     const H = ms[3];
     if (rows_gate_mix_kernel == null) rows_gate_mix_kernel = try newKernel(ctx.allocator, "dmlx_inkling_rows_gate_mix", &.{ "pf", "gw", "hid", "msg" }, &.{"out"}, rows_gate_mix_source, "");
@@ -1632,12 +2034,16 @@ pub fn messageGateMixRows(ctx: EagerContext, pf: Array, gate_proj: Array, hidden
     try apply(ctx, rows_gate_mix_kernel.?, &.{ pf, gate_proj, hidden, message }, .{ @divFloor(@divExact(H, 32) + 3, 4) * 128, @divFloor(ps[1] + 7, 8), ps[0] }, .{ 128, 1, 1 }, &.{
         .{ .int = .{ "H", H } },
         .{ .int = .{ "R", ps[2] } },
+        .{ .int = .{ "M_OFF", msg_off } },
         .{ .boolean = .{ "HB", hidden.ndim() == 4 } },
         .{ .dtype = .{ "TW", gate_proj.dtype() } },
     }, &.{
-        .{ .shape = ms, .dtype = .float32 },
+        .{ .shape = &shape(.{ ms[0], ms[1], ps[0], H }), .dtype = .float32 },
     }, &out);
     return out[0];
+}
+pub fn messageGateMixRows(ctx: EagerContext, pf: Array, gate_proj: Array, hidden: Array, message: Array) !Array {
+    return messageGateMixRowsRange(ctx, pf, gate_proj, hidden, message, 0);
 }
 // ---------------------------------------------------------------------------
 // Message gates of one decode row after the join: the rank projection, then
