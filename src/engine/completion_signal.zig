@@ -192,7 +192,7 @@ pub const CompletionSignal = struct {
             .token_text = "",
             .is_final = true,
             .finish_reason = finish_reason,
-        }) catch {};
+        }) catch |err| std.log.debug("completion_signal: ignored error: {}", .{err});
         self.done.store(true, .release);
         self.release();
         self.wakeWaiter();

@@ -147,7 +147,7 @@ fn executeFileWrite(allocator: std.mem.Allocator, config: ExecutorConfig, args_j
     // Ensure parent directory exists
     const dir = std.Io.Dir.cwd();
     if (std.fs.path.dirname(resolved)) |parent_dir| {
-        dir.createDirPath(io, parent_dir) catch {};
+        dir.createDirPath(io, parent_dir) catch |err| std.log.debug("tool_executor: ignored error: {}", .{err});
     }
 
     const file = dir.createFile(io, resolved, .{}) catch |err| {

@@ -1657,10 +1657,10 @@ pub const Qwen38GDN = struct {
         errdefer z.deinit();
 
         if (fp) {
-            qkv_lin.eval() catch {};
-            a.eval() catch {};
-            b.eval() catch {};
-            z.eval() catch {};
+            qkv_lin.eval() catch |err| std.log.debug("gdn: ignored error: {}", .{err});
+            a.eval() catch |err| std.log.debug("gdn: ignored error: {}", .{err});
+            b.eval() catch |err| std.log.debug("gdn: ignored error: {}", .{err});
+            z.eval() catch |err| std.log.debug("gdn: ignored error: {}", .{err});
             gdn_kernels.gdn_prof.f_proj_ns += @intCast(nowNs() - ft);
         }
 
@@ -1727,7 +1727,7 @@ pub const Qwen38GDN = struct {
         };
         errdefer qkv.deinit();
         if (fp) {
-            qkv.eval() catch {};
+            qkv.eval() catch |err| std.log.debug("gdn: ignored error: {}", .{err});
             gdn_kernels.gdn_prof.f_conv_ns += @intCast(nowNs() - ft);
             ft = nowNs();
         }
@@ -1901,8 +1901,8 @@ pub const Qwen38GDN = struct {
         errdefer beta.deinit();
 
         if (fp) {
-            g.eval() catch {};
-            beta.eval() catch {};
+            g.eval() catch |err| std.log.debug("gdn: ignored error: {}", .{err});
+            beta.eval() catch |err| std.log.debug("gdn: ignored error: {}", .{err});
             gdn_kernels.gdn_prof.f_gate_ns += @intCast(nowNs() - ft);
             ft = nowNs();
         }
@@ -1933,8 +1933,8 @@ pub const Qwen38GDN = struct {
         };
         errdefer k_full.deinit();
         if (fp) {
-            q_full.eval() catch {};
-            k_full.eval() catch {};
+            q_full.eval() catch |err| std.log.debug("gdn: ignored error: {}", .{err});
+            k_full.eval() catch |err| std.log.debug("gdn: ignored error: {}", .{err});
             gdn_kernels.gdn_prof.f_bcast_ns += @intCast(nowNs() - ft);
         }
 
@@ -2190,8 +2190,8 @@ pub const Qwen38GDN = struct {
             eval_mod.asyncEval(allocator, &[_]Array{
                 front.qkv,  front.q_full, front.k_full, front.v,
                 front.beta, front.g,      front.z,
-            }) catch {};
-            front.z.eval() catch {};
+            }) catch |err| std.log.debug("gdn: ignored error: {}", .{err});
+            front.z.eval() catch |err| std.log.debug("gdn: ignored error: {}", .{err});
             gdn_kernels.gdn_prof.front_ns += @intCast(nowNs() - t0);
             t0 = nowNs();
         }
@@ -2220,7 +2220,7 @@ pub const Qwen38GDN = struct {
         errdefer rec.s_new.deinit();
         defer rec.y.deinit(); // [L, HV, D] f32
         if (prof) {
-            rec.y.eval() catch {};
+            rec.y.eval() catch |err| std.log.debug("gdn: ignored error: {}", .{err});
             gdn_kernels.gdn_prof.rec_ns += @intCast(nowNs() - t0);
             t0 = nowNs();
         }
@@ -2228,7 +2228,7 @@ pub const Qwen38GDN = struct {
         const out = try self.prefillTail(rec.y, front.z, front.qkv.dtype());
         errdefer out.deinit();
         if (prof) {
-            out.eval() catch {};
+            out.eval() catch |err| std.log.debug("gdn: ignored error: {}", .{err});
             gdn_kernels.gdn_prof.tail_ns += @intCast(nowNs() - t0);
             gdn_kernels.gdn_prof.layers += 1;
         }
@@ -2359,8 +2359,8 @@ pub const Qwen38GDN = struct {
             eval_mod.asyncEval(allocator, &[_]Array{
                 front.qkv,  front.q_full, front.k_full, front.v,
                 front.beta, front.g,      front.z,
-            }) catch {};
-            front.z.eval() catch {};
+            }) catch |err| std.log.debug("gdn: ignored error: {}", .{err});
+            front.z.eval() catch |err| std.log.debug("gdn: ignored error: {}", .{err});
             gdn_kernels.gdn_prof.v_front_ns += @intCast(nowNs() - vt);
             vt = nowNs();
         }
@@ -2449,8 +2449,8 @@ pub const Qwen38GDN = struct {
         }
         defer y.deinit();
         if (vp) {
-            y.eval() catch {};
-            if (s_all) |sa| sa.eval() catch {};
+            y.eval() catch |err| std.log.debug("gdn: ignored error: {}", .{err});
+            if (s_all) |sa| sa.eval() catch |err| std.log.debug("gdn: ignored error: {}", .{err});
             gdn_kernels.gdn_prof.v_rec_ns += @intCast(nowNs() - vt);
             vt = nowNs();
         }
@@ -2484,8 +2484,8 @@ pub const Qwen38GDN = struct {
             }
         }
         if (vp and conv_states.len > 0) {
-            eval_mod.asyncEval(allocator, conv_states) catch {};
-            if (made > 0) conv_states[made - 1].eval() catch {};
+            eval_mod.asyncEval(allocator, conv_states) catch |err| std.log.debug("gdn: ignored error: {}", .{err});
+            if (made > 0) conv_states[made - 1].eval() catch |err| std.log.debug("gdn: ignored error: {}", .{err});
             gdn_kernels.gdn_prof.v_states_ns += @intCast(nowNs() - vt);
             vt = nowNs();
         }
@@ -2497,7 +2497,7 @@ pub const Qwen38GDN = struct {
             ht = nowNs();
         }
         if (vp) {
-            out.eval() catch {};
+            out.eval() catch |err| std.log.debug("gdn: ignored error: {}", .{err});
             gdn_kernels.gdn_prof.v_tail_ns += @intCast(nowNs() - vt);
             gdn_kernels.gdn_prof.v_layers += 1;
         }

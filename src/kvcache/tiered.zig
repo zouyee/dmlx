@@ -107,7 +107,7 @@ pub const TieredKVCache = struct {
     /// Touch a page to update its access recency.
     fn touchPage(self: *TieredKVCache, page_idx: usize) void {
         self.access_counter += 1;
-        self.access_recency.put(page_idx, self.access_counter) catch {};
+        self.access_recency.put(page_idx, self.access_counter) catch |err| std.log.debug("tiered: ignored error: {}", .{err});
     }
 
     /// Find the least recently accessed used page in the hot tier.

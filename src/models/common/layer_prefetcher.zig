@@ -116,7 +116,7 @@ pub const LayerPrefetcher = struct {
 
         // Wait for completion with yield (avoids busy-wait CPU usage)
         while (self.state.load(.acquire) == STATE_PENDING) {
-            std.Thread.yield() catch {};
+            std.Thread.yield() catch |err| std.log.debug("layer_prefetcher: ignored error: {}", .{err});
         }
         // Reset to idle for next request
         if (self.state.load(.acquire) == STATE_DONE) {
@@ -129,7 +129,7 @@ pub const LayerPrefetcher = struct {
         while (self.state.load(.acquire) != STATE_STOPPED) {
             // Wait for a pending request with yield
             if (self.state.load(.acquire) != STATE_PENDING) {
-                std.Thread.yield() catch {};
+                std.Thread.yield() catch |err| std.log.debug("layer_prefetcher: ignored error: {}", .{err});
                 continue;
             }
 

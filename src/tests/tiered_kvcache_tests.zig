@@ -387,8 +387,8 @@ test "TieredKVCache: LRU eviction selects oldest accessed page" {
     defer r2.values.deinit();
 
     // Manually set access times: page 0 is older than page 1
-    t.cache.access_recency.put(0, 1) catch {};
-    t.cache.access_recency.put(1, 100) catch {};
+    try t.cache.access_recency.put(0, 1);
+    try t.cache.access_recency.put(1, 100);
 
     // findLRUPage should return page 0 (oldest)
     const lru = t.cache.findLRUPage();

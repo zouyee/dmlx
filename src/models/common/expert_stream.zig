@@ -852,7 +852,7 @@ pub const ExpertStreamProvider = struct {
             const dbg_fx = ops.copy(self.ctx, flat_x) catch null;
             if (dbg_fx) |fx| {
                 defer fx.deinit();
-                fx.eval() catch {};
+                fx.eval() catch |err| std.log.debug("expert_stream: ignored error: {}", .{err});
                 const d = fx.dataSlice(f32) catch &[_]f32{};
                 if (d.len >= 5) std.log.info("[MLX L0] input first5=[{d:.3},{d:.3},{d:.3},{d:.3},{d:.3}]", .{ d[0], d[1], d[2], d[3], d[4] });
             }
@@ -865,7 +865,7 @@ pub const ExpertStreamProvider = struct {
                 if (layer_idx == 0) {
                     std.log.info("[Metal L0] expert_ids={any}", .{actual_load_ids});
                     const rcopy = ops.copy(self.ctx, result) catch return result;
-                    rcopy.eval() catch {};
+                    rcopy.eval() catch |err| std.log.debug("expert_stream: ignored error: {}", .{err});
                     const d = rcopy.dataSlice(f32) catch &[_]f32{};
                     if (d.len >= 5) std.log.info("[Metal L0] output first5=[{d:.3},{d:.3},{d:.3},{d:.3},{d:.3}]", .{ d[0], d[1], d[2], d[3], d[4] });
                     rcopy.deinit();

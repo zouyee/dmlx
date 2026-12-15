@@ -661,7 +661,7 @@ pub const PagedKVCache = struct {
                     hasher.update(std.mem.asBytes(&pt.physical));
                     hasher.update(std.mem.asBytes(&page_idx));
                     const page_hash = hasher.final();
-                    self.page_hashes.put(page_hash, pt.physical) catch {};
+                    self.page_hashes.put(page_hash, pt.physical) catch |err| std.log.debug("paged: ignored error: {}", .{err});
                     self.seq_prev_hashes.items[b] = page_hash;
                 }
             }
@@ -817,10 +817,10 @@ pub const PagedKVCache = struct {
             // Update cached arrays — store copies so caller can independently free the returned arrays.
             self.freeCached(b);
             var ck = c.c.mlx_array_new();
-            c.check(c.c.mlx_array_set(&ck, out_keys[b].inner)) catch {};
+            c.check(c.c.mlx_array_set(&ck, out_keys[b].inner)) catch |err| std.log.debug("paged: ignored error: {}", .{err});
             self.cached_keys.items[b] = Array.fromHandle(ck);
             var cv = c.c.mlx_array_new();
-            c.check(c.c.mlx_array_set(&cv, out_values[b].inner)) catch {};
+            c.check(c.c.mlx_array_set(&cv, out_values[b].inner)) catch |err| std.log.debug("paged: ignored error: {}", .{err});
             self.cached_values.items[b] = Array.fromHandle(cv);
         }
 

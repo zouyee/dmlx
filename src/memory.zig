@@ -270,7 +270,7 @@ pub fn enforceMemoryLimit(
         if (tiered_cache) |tc| {
             if (tc.hotUsedCount() > 0) {
                 if (tc.findLRUPage()) |lru_idx| {
-                    tc.evictToSSD(lru_idx) catch {};
+                    tc.evictToSSD(lru_idx) catch |err| std.log.debug("memory: ignored error: {}", .{err});
                     continue; // re-check after eviction
                 }
             }
@@ -279,7 +279,7 @@ pub fn enforceMemoryLimit(
         // Strategy 2: evict LRU model from the pool (more expensive).
         if (pool) |p| {
             if (p.count() > 0) {
-                p.evictLRU() catch {};
+                p.evictLRU() catch |err| std.log.debug("memory: ignored error: {}", .{err});
                 continue; // re-check after eviction
             }
         }

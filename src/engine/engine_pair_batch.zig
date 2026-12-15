@@ -235,7 +235,7 @@ pub fn runMtpPairSession(
     if (mtp.lastCachedTokens) |get_cached| {
         req_b.cached_prompt_tokens = get_cached(self.model.ptr);
     }
-    c.synchronize(self.stream) catch {};
+    c.synchronize(self.stream) catch |err| std.log.debug("engine_pair_batch: ignored error: {}", .{err});
     maybeClearMlxPool("after pair prefill");
     req_b.first_token_ticks = std.c.mach_absolute_time();
 
@@ -399,7 +399,7 @@ pub fn runMtpPairSession(
             a.finish.* = .stop;
         } else if (a.total_generated.* < a.gen_config.max_tokens) {
             a.t_next.* = sampling_mod.SampleResult{ .token = @intCast(ams_a[walk_a.cur]), .logprob = 0.0 };
-            a.context.append(allocator, a.t_next.token) catch {};
+            a.context.append(allocator, a.t_next.token) catch |err| std.log.debug("engine_pair_batch: ignored error: {}", .{err});
             if (a.streamer.*) |*sa| sa.emit(a.t_next.token);
             a.total_generated.* += 1;
             if (generation_mod.isStopToken(a.t_next.token, a.gen_config.stop_tokens)) {
@@ -421,7 +421,7 @@ pub fn runMtpPairSession(
             finish_b = .stop;
         } else if (total_generated_b < gen_config_b.max_tokens) {
             t_next_b = sampling_mod.SampleResult{ .token = @intCast(ams_b[walk_b.cur]), .logprob = 0.0 };
-            context_b.append(allocator, t_next_b.token) catch {};
+            context_b.append(allocator, t_next_b.token) catch |err| std.log.debug("engine_pair_batch: ignored error: {}", .{err});
             if (streamer_b) |*sb| sb.emit(t_next_b.token);
             total_generated_b += 1;
             if (generation_mod.isStopToken(t_next_b.token, gen_config_b.stop_tokens)) {

@@ -601,7 +601,7 @@ const Qwen4VTableAdapter = struct {
                 if (suffix.len == 0) {
                     if (self.prefix_logits) |cached_l| {
                         self.live_tokens.clearRetainingCapacity();
-                        self.live_tokens.appendSlice(self.allocator, ids) catch {};
+                        self.live_tokens.appendSlice(self.allocator, ids) catch |err| std.log.debug("adapter: ignored error: {}", .{err});
                         self.df2_subset_oob_cnt = 0;
                         self.df2_use_subset = (self.df2_native != null or self.df2_subset_lm_head != null);
                         if (self.df2_use_subset) {
@@ -751,7 +751,7 @@ const Qwen4VTableAdapter = struct {
                             const fed = self.df2_ctx.?.fed;
                             if (self.df2_ctx.?.rowsShadow()) |sh| {
                                 if (ops.copy(self.model.ctx, sh)) |sh_copy| {
-                                    sh_copy.eval() catch {};
+                                    sh_copy.eval() catch |err| std.log.debug("adapter: ignored error: {}", .{err});
                                     sh_copy_opt = sh_copy;
                                 } else |_| {}
                             }
@@ -807,7 +807,7 @@ const Qwen4VTableAdapter = struct {
                     save_full_logits = true;
                 } else if (self.df2_ctx.?.rowsShadow()) |sh| {
                     if (ops.copy(self.model.ctx, sh)) |sh_copy| {
-                        sh_copy.eval() catch {};
+                        sh_copy.eval() catch |err| std.log.debug("adapter: ignored error: {}", .{err});
                         self.df2_prefix_shadow = sh_copy;
                     } else |_| {}
                 }
@@ -850,7 +850,7 @@ const Qwen4VTableAdapter = struct {
                     }
                 } else if (self.df2_ctx.?.rowsShadow()) |sh| {
                     if (ops.copy(self.model.ctx, sh)) |sh_copy| {
-                        sh_copy.eval() catch {};
+                        sh_copy.eval() catch |err| std.log.debug("adapter: ignored error: {}", .{err});
                         self.df2_prefix_shadow = sh_copy;
                     } else |_| {}
                 }
@@ -887,7 +887,7 @@ const Qwen4VTableAdapter = struct {
         }
 
         self.live_tokens.clearRetainingCapacity();
-        self.live_tokens.appendSlice(self.allocator, ids) catch {};
+        self.live_tokens.appendSlice(self.allocator, ids) catch |err| std.log.debug("adapter: ignored error: {}", .{err});
 
         const t_pf_end_fwd = std.c.mach_absolute_time();
         const vocab: i32 = out_logits.shape()[2];
@@ -1388,7 +1388,7 @@ const Qwen4VTableAdapter = struct {
                         defer s_arr.deinit();
                         verify_qmm.arm();
                         defer verify_qmm.disarm();
-                        self.df2_ctx.?.observeDecode(s_arr.*) catch {};
+                        self.df2_ctx.?.observeDecode(s_arr.*) catch |err| std.log.debug("adapter: ignored error: {}", .{err});
                         self.df2_ring_ready = false;
                     }
                 }
@@ -1691,7 +1691,7 @@ const Qwen4VTableAdapter = struct {
                                 defer s_arr.deinit();
                                 verify_qmm.arm();
                                 defer verify_qmm.disarm();
-                                self.df2_ctx.?.observeDecode(s_arr) catch {};
+                                self.df2_ctx.?.observeDecode(s_arr) catch |err| std.log.debug("adapter: ignored error: {}", .{err});
                                 self.df2_ring_ready = false;
                             } else |_| {}
                         } else |_| {}
@@ -2111,7 +2111,7 @@ const Qwen4VTableAdapter = struct {
                     defer s_arr.deinit();
                     verify_qmm.arm();
                     defer verify_qmm.disarm();
-                    ring.observeDecode(s_arr) catch {};
+                    ring.observeDecode(s_arr) catch |err| std.log.debug("adapter: ignored error: {}", .{err});
                     ring_ready.* = false;
                 } else |_| {}
             } else |_| {}

@@ -3150,7 +3150,7 @@ pub const Qwen38ServingModel = struct {
                     const parsed = std.json.parseFromSlice([]SnapIndexEntry, self.allocator, buf[0..n], .{}) catch null;
                     if (parsed) |p| {
                         defer p.deinit();
-                        for (p.value) |e| list.append(self.allocator, e) catch {};
+                        for (p.value) |e| list.append(self.allocator, e) catch |err| std.log.debug("qwen38: ignored error: {}", .{err});
                     }
                 }
             }
@@ -3375,7 +3375,7 @@ pub const Qwen38ServingModel = struct {
                             .tokens = snap.prompt_tokens.len,
                             .bytes = fileBytes(newpath),
                             .last_access = nowUnix(),
-                        }) catch {};
+                        }) catch |err| std.log.debug("qwen38: ignored error: {}", .{err});
                         self.saveSnapIndex(dir);
                         std.log.info("[qwen38] legacy snapshot migrated to multi-slot index ({d} tokens)", .{snap.prompt_tokens.len});
                     }
@@ -5163,7 +5163,7 @@ pub const Qwen38ServingModel = struct {
                 h = next;
             }
             if (lp_on) {
-                h.eval() catch {};
+                h.eval() catch |err| std.log.debug("qwen38: ignored error: {}", .{err});
                 const now = layerProfNow();
                 const dt: u64 = @intCast(now - lp_t);
                 lp_t = now;

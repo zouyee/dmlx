@@ -85,7 +85,7 @@ pub fn main(init: std.process.Init) !void {
         const feats = try vit.forward(pp.pixels, pp.grid_thw[0], pp.grid_thw[1], pp.grid_thw[2]);
         defer feats.deinit();
         try feats.eval();
-        model.reset() catch {};
+        model.reset() catch |err| std.log.debug("bench_vision_ttft: ignored error: {}", .{err});
     }
 
     for (0..2) |round| {

@@ -1594,7 +1594,7 @@ pub const EngineLoop = struct {
             var new_active = std.ArrayList(*RequestState).empty;
             for (self.active_requests.items, 0..) |req, i| {
                 if (keep[i]) {
-                    new_active.append(self.allocator, req) catch {};
+                    new_active.append(self.allocator, req) catch |err| std.log.debug("engine_loop: ignored error: {}", .{err});
                 } else {
                     req.phase = .done;
                     self.releaseSequence(req);
@@ -1701,7 +1701,7 @@ pub const EngineLoop = struct {
         var new_active = std.ArrayList(*RequestState).empty;
         for (self.active_requests.items, 0..) |r, i| {
             if (i != failed_req_index) {
-                new_active.append(self.allocator, r) catch {};
+                new_active.append(self.allocator, r) catch |err| std.log.debug("engine_loop: ignored error: {}", .{err});
             }
         }
         self.active_requests.deinit(self.allocator);

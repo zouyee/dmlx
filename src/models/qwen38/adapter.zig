@@ -906,7 +906,7 @@ pub const Qwen38VTableAdapter = struct {
         }
 
         self.live_tokens.clearRetainingCapacity();
-        self.live_tokens.appendSlice(self.allocator, ids) catch {};
+        self.live_tokens.appendSlice(self.allocator, ids) catch |err| std.log.debug("adapter: ignored error: {}", .{err});
 
         const vocab: i32 = res.logits.shape()[2];
         const logits: Array = blk_dsp_lg: {
@@ -1563,7 +1563,7 @@ pub const Qwen38VTableAdapter = struct {
                 std.log.warn("DFlash2 context cache update failed: {}", .{err});
         }
         self.live_tokens.clearRetainingCapacity();
-        self.live_tokens.appendSlice(self.allocator, ids) catch {};
+        self.live_tokens.appendSlice(self.allocator, ids) catch |err| std.log.debug("adapter: ignored error: {}", .{err});
         const hidden = if (res.hidden) |rh| blk_h: {
             const hshape = rh.shape();
             if (hshape.len == 2) break :blk_h try ops.copy(ctx, rh);
@@ -1697,7 +1697,7 @@ pub const Qwen38VTableAdapter = struct {
         defer hidden_full.deinit();
         var t1: i128 = 0;
         if (prof) {
-            hidden_full.eval() catch {};
+            hidden_full.eval() catch |err| std.log.debug("adapter: ignored error: {}", .{err});
             t1 = df2Now();
             std.debug.print("DF2 block fwd {d:.1}ms\n", .{@as(f64, @floatFromInt(t1 - t0)) / 1e6});
         }
@@ -1710,7 +1710,7 @@ pub const Qwen38VTableAdapter = struct {
 
         var t2: i128 = 0;
         if (prof) {
-            logits.eval() catch {};
+            logits.eval() catch |err| std.log.debug("adapter: ignored error: {}", .{err});
             t2 = df2Now();
             std.debug.print("DF2 block lm_head {d:.1}ms\n", .{@as(f64, @floatFromInt(t2 - t1)) / 1e6});
         }
@@ -1835,7 +1835,7 @@ pub const Qwen38VTableAdapter = struct {
         const hidden_full = try qwen38_dflash2.blockHiddenRingOpt(ctx, m, ring, self.model.embed_table_bf16.?, block_ids, mask);
         defer hidden_full.deinit();
         if (prof) {
-            hidden_full.eval() catch {};
+            hidden_full.eval() catch |err| std.log.debug("adapter: ignored error: {}", .{err});
             std.debug.print("DF2 sample block fwd {d:.1}ms\n", .{@as(f64, @floatFromInt(df2Now() - t0)) / 1e6});
         }
         const t1 = df2Now();
@@ -2862,8 +2862,8 @@ pub const Qwen38VTableAdapter = struct {
             if (self.dspine_native) |eng| {
                 const max_win: i32 = @intCast(ring.model.cfg.sliding_window - 1);
                 if (ring.len + k_i32 > ring.cap and ring.cap < max_win) {
-                    ring.ensureCap(@min(max_win, ring.len + k_i32 + 512)) catch {};
-                    ring.evalSlabs() catch {};
+                    ring.ensureCap(@min(max_win, ring.len + k_i32 + 512)) catch |err| std.log.debug("adapter: ignored error: {}", .{err});
+                    ring.evalSlabs() catch |err| std.log.debug("adapter: ignored error: {}", .{err});
                 }
                 var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
                 var ok = true;
@@ -2987,7 +2987,7 @@ pub const Qwen38VTableAdapter = struct {
                     defer idx_arr.deinit();
                     if (shape_mod.takeAxis(self.model.ctx, th, idx_arr, 1)) |gathered| {
                         defer gathered.deinit();
-                        ring.observeDecode(gathered) catch {};
+                        ring.observeDecode(gathered) catch |err| std.log.debug("adapter: ignored error: {}", .{err});
                         ready.* = false;
                     } else |_| {}
                 } else |_| {}
@@ -3257,8 +3257,8 @@ pub const Qwen38VTableAdapter = struct {
                                 const k_i32: i32 = @intCast(accepted_path.len);
                                 const max_win: i32 = @intCast(ring.model.cfg.sliding_window - 1);
                                 if (ring.len + k_i32 > ring.cap and ring.cap < max_win) {
-                                    ring.ensureCap(@min(max_win, ring.len + k_i32 + 512)) catch {};
-                                    ring.evalSlabs() catch {};
+                                    ring.ensureCap(@min(max_win, ring.len + k_i32 + 512)) catch |err| std.log.debug("adapter: ignored error: {}", .{err});
+                                    ring.evalSlabs() catch |err| std.log.debug("adapter: ignored error: {}", .{err});
                                     _ = self.ensureDSpineRings(&rings);
                                 }
                                 const ring_slots: i32 = @min(ring.cap, max_win);

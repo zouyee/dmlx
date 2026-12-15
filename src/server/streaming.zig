@@ -595,7 +595,7 @@ pub fn abortStream(io: std.Io, req_state: *engine.RequestState, allocator: std.m
         while (req_state.completion.tryGetToken(io)) |e| {
             if (e.token_text.len > 0) allocator.free(e.token_text);
         }
-        io.sleep(.fromMilliseconds(1), .awake) catch {};
+        io.sleep(.fromMilliseconds(1), .awake) catch |err| std.log.debug("streaming: ignored error: {}", .{err});
     }
     // Final drain of anything queued between the last poll and engine_done.
     while (req_state.completion.tryGetToken(io)) |e| {

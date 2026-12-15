@@ -1062,7 +1062,7 @@ pub const NativeEngine = struct {
             if (output_fd < 0) return error.ExactQ4OutputOpenFailed;
             errdefer _ = std.c.close(output_fd);
             try metal.exactQ4Configure(engine, @intCast(stage_capacity), @intCast(read_capacity));
-            errdefer metal.exactQ4Deconfigure(engine) catch {};
+            errdefer metal.exactQ4Deconfigure(engine) catch |err| std.log.debug("native_engine: ignored error: {}", .{err});
             try metal.exactQ4Enable(engine, true);
             exact_q4_capture = .{
                 .output_fd = output_fd,
@@ -1095,7 +1095,7 @@ pub const NativeEngine = struct {
             if (output_fd < 0) return error.DecodeTimelineOutputOpenFailed;
             errdefer _ = std.c.close(output_fd);
             try metal.decodeTimelineConfigure(engine, @intCast(capacity));
-            errdefer metal.decodeTimelineDeconfigure(engine) catch {};
+            errdefer metal.decodeTimelineDeconfigure(engine) catch |err| std.log.debug("native_engine: ignored error: {}", .{err});
             try metal.decodeTimelineEnable(engine, true);
             decode_timeline_capture = .{ .output_fd = output_fd, .events = events };
         }
@@ -1130,8 +1130,8 @@ pub const NativeEngine = struct {
             metal.dsparkDeinit(de);
         }
         if (self.decode_timeline_capture) |*capture| {
-            metal.decodeTimelineEnable(self.engine, false) catch {};
-            metal.decodeTimelineDeconfigure(self.engine) catch {};
+            metal.decodeTimelineEnable(self.engine, false) catch |err| std.log.debug("native_engine: ignored error: {}", .{err});
+            metal.decodeTimelineDeconfigure(self.engine) catch |err| std.log.debug("native_engine: ignored error: {}", .{err});
             capture.deinit(self.allocator);
         }
         if (self.exact_q4_capture) |*capture| {
@@ -1334,7 +1334,7 @@ pub const NativeEngine = struct {
         fn finalize(self: *ExactQ4Request, owner: *NativeEngine) void {
             self.finalizeCapture(owner) catch |err| {
                 std.log.err("native_engine: exact-Q4 capture failed closed; token result preserved: {any}", .{err});
-                metal.exactQ4Reset(owner.engine) catch {};
+                metal.exactQ4Reset(owner.engine) catch |cleanup_err| std.log.debug("native_engine: ignored error: {}", .{cleanup_err});
                 metal.exactQ4Enable(owner.engine, false) catch |disable_err|
                     std.log.err("native_engine: exact-Q4 disable after capture failure failed: {any}", .{disable_err});
             };
@@ -1403,8 +1403,8 @@ pub const NativeEngine = struct {
             if (self.next_token == 0) return self.resetEmpty(owner);
             self.finalizeCapture(owner) catch |err| {
                 std.log.err("native_engine: decode timeline failed closed: {any}", .{err});
-                metal.decodeTimelineReset(owner.engine) catch {};
-                metal.decodeTimelineEnable(owner.engine, false) catch {};
+                metal.decodeTimelineReset(owner.engine) catch |cleanup_err| std.log.debug("native_engine: ignored error: {}", .{cleanup_err});
+                metal.decodeTimelineEnable(owner.engine, false) catch |cleanup_err| std.log.debug("native_engine: ignored error: {}", .{cleanup_err});
                 return err;
             };
         }
@@ -1417,7 +1417,7 @@ pub const NativeEngine = struct {
             var capture = &(owner.decode_timeline_capture orelse
                 return error.InvalidDecodeTimelineCaptureState);
             try metal.decodeTimelineFinalize(owner.engine);
-            errdefer metal.decodeTimelineReset(owner.engine) catch {};
+            errdefer metal.decodeTimelineReset(owner.engine) catch |err| std.log.debug("native_engine: ignored error: {}", .{err});
             const snapshot = try metal.decodeTimelineSnapshot(owner.engine, capture.events);
             if (snapshot.valid != 1 or snapshot.finalized != 1 or
                 snapshot.dropped != 0 or snapshot.incomplete != 0 or
@@ -1698,10 +1698,10 @@ pub const NativeEngine = struct {
         metal.initKvTransaction(&native_transaction);
         errdefer {
             if (request_transaction.active) {
-                request_transaction.abort(&request_state, sampler) catch {};
+                request_transaction.abort(&request_state, sampler) catch |err| std.log.debug("native_engine: ignored error: {}", .{err});
             }
             if (native_transaction.active == 1) {
-                metal.abortVerifyBatch(self.engine, &native_transaction) catch {};
+                metal.abortVerifyBatch(self.engine, &native_transaction) catch |err| std.log.debug("native_engine: ignored error: {}", .{err});
             }
             self.resetKv();
         }
@@ -1911,7 +1911,7 @@ pub const NativeEngine = struct {
         var exact_q4 = try ExactQ4Request.begin(self);
         errdefer exact_q4.abortBeforeReset(self);
         var decode_timeline = try DecodeTimelineRequest.begin(self);
-        errdefer if (decode_timeline.enabled) metal.decodeTimelineReset(self.engine) catch {};
+        errdefer if (decode_timeline.enabled) metal.decodeTimelineReset(self.engine) catch |err| std.log.debug("native_engine: ignored error: {}", .{err});
         if (max_new_tokens == 0) {
             const result = try allocator.alloc(u32, 0);
             try decode_timeline.resetEmpty(self);
@@ -2220,7 +2220,7 @@ pub const NativeEngine = struct {
         var exact_q4 = try ExactQ4Request.begin(self);
         errdefer exact_q4.abortBeforeReset(self);
         var decode_timeline = try DecodeTimelineRequest.begin(self);
-        errdefer if (decode_timeline.enabled) metal.decodeTimelineReset(self.engine) catch {};
+        errdefer if (decode_timeline.enabled) metal.decodeTimelineReset(self.engine) catch |err| std.log.debug("native_engine: ignored error: {}", .{err});
         if (max_new_tokens == 0) {
             const result = try allocator.alloc(u32, 0);
             try decode_timeline.resetEmpty(self);

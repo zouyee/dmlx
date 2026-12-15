@@ -81,7 +81,7 @@ pub fn engineEmbedRunner(ctx_ptr: *anyopaque, allocator: std.mem.Allocator, ids:
     var task = engine.EmbedTask{ .ids = ids, .allocator = allocator };
     state.embed_queue.push(&task);
     while (!task.done.load(.acquire)) {
-        state.io.sleep(.fromMilliseconds(1), .awake) catch {};
+        state.io.sleep(.fromMilliseconds(1), .awake) catch |err| std.log.debug("embeddings: ignored error: {}", .{err});
     }
     if (task.err) |err| return err;
     return task.result.?;

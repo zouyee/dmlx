@@ -253,7 +253,7 @@ pub const RequestState = struct {
     /// bookkeeping, and freeing early races with it.
     pub fn waitEngineDone(self: *RequestState, io: std.Io) void {
         while (!self.engine_done.load(.acquire)) {
-            io.sleep(.fromMilliseconds(1), .awake) catch {};
+            io.sleep(.fromMilliseconds(1), .awake) catch |err| std.log.debug("request_state: ignored error: {}", .{err});
         }
     }
 

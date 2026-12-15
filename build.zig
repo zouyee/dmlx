@@ -462,73 +462,6 @@ pub fn build(b: *std.Build) void {
     batch_oracle_test_step.dependOn(&run_batch_capture_test.step);
     batch_oracle_test_step.dependOn(&run_batch_model_test.step);
 
-    // --- GLM-5.3 oracle alignment harness (pure Zig + mlx-c, no Metal C) ---
-    // Dumps embed / per-layer branch outputs / hidden_final / logits segments
-    // of the 7-token fixture to artifacts/glm53_oracle/*.bin for
-    // scripts/compare_glm53_oracle.py.
-    const glm53_oracle_dump = b.addExecutable(.{
-        .name = "glm53-oracle-dump",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/dev_tests/test_glm53_oracle_dump.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    glm53_oracle_dump.root_module.addImport("mlx", mlx_z_module);
-    glm53_oracle_dump.root_module.addImport("dmlx_internal", dmlx_internal_module);
-    // glm53.zig transitively imports expert_stream → metal_moe (moe_metal_forward).
-    glm53_oracle_dump.root_module.addCSourceFile(.{
-        .file = b.path("src/models/moe_metal_wrapper.c"),
-        .flags = &.{"-fobjc-arc"},
-        .language = .objective_c,
-    });
-    glm53_oracle_dump.root_module.linkFramework("Metal", .{});
-    glm53_oracle_dump.root_module.linkFramework("Foundation", .{});
-    const run_glm53_oracle_dump = b.addRunArtifact(glm53_oracle_dump);
-    if (b.args) |args| {
-        run_glm53_oracle_dump.addArgs(args);
-    }
-    const run_glm53_oracle_dump_step = b.step(
-        "run-glm53-oracle-dump",
-        "Dump GLM-5.3 oracle segments (embed, per-layer kda/mla/moe outs, indexer topk, hidden_final, logits) to artifacts/glm53_oracle",
-    );
-    run_glm53_oracle_dump_step.dependOn(&run_glm53_oracle_dump.step);
-
-    // --- Qwen3.8 oracle alignment harness (pure Zig + mlx-c, no Metal C) ---
-    // Dumps embed / per-layer gdn/attn/mlp outs / hidden_final / logits
-    // segments for the fixed prompt to artifacts/qwen38_oracle_zig/*.bin for
-    // scripts/compare_qwen38_oracle.py.
-    const qwen38_oracle_dump = b.addExecutable(.{
-        .name = "qwen38-oracle-dump",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/dev_tests/test_qwen38_oracle_dump.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    qwen38_oracle_dump.root_module.addImport("mlx", mlx_z_module);
-    qwen38_oracle_dump.root_module.addImport("dmlx_internal", dmlx_internal_module);
-    // qwen38.zig imports glm53.zig for WeightSource/QuantParts, which
-    // transitively imports expert_stream → metal_moe (moe_metal_forward).
-    qwen38_oracle_dump.root_module.addCSourceFile(.{
-        .file = b.path("src/models/moe_metal_wrapper.c"),
-        .flags = &.{"-fobjc-arc"},
-        .language = .objective_c,
-    });
-    qwen38_oracle_dump.root_module.linkFramework("Metal", .{});
-    qwen38_oracle_dump.root_module.linkFramework("Foundation", .{});
-    const run_qwen38_oracle_dump = b.addRunArtifact(qwen38_oracle_dump);
-    if (b.args) |args| {
-        run_qwen38_oracle_dump.addArgs(args);
-    }
-    const run_qwen38_oracle_dump_step = b.step(
-        "run-qwen38-oracle",
-        "Dump Qwen3.8 oracle segments (embed, per-layer gdn/attn/mlp outs, hidden_final, logits) to artifacts/qwen38_oracle_zig",
-    );
-    run_qwen38_oracle_dump_step.dependOn(&run_qwen38_oracle_dump.step);
-
     // --- Qwen4-35B-A3B oracle alignment + tokenizer parity harness ---
     const qwen4_oracle_dump = b.addExecutable(.{
         .name = "qwen4-oracle-dump",
@@ -560,157 +493,6 @@ pub fn build(b: *std.Build) void {
     );
     run_qwen4_oracle_dump_step.dependOn(&run_qwen4_oracle_dump.step);
 
-    // --- Qwen3.8 VISION oracle parity harness (pure Zig + mlx-c) ---
-    // Reads artifacts/qwen38_vision_oracle/*.npy from
-    // scripts/qwen38_vision_oracle_dump.py and gates tower features,
-    // position_ids, cos/sin, merged embeddings, and last-position logits.
-    // Standalone executable (not a zig test): the 27B load perturbs later
-    // GPU unit tests when they share a process. Exits 0 with SKIP when the
-    // artifacts or the local checkpoint are absent.
-    const qwen38_vision_oracle = b.addExecutable(.{
-        .name = "qwen38-vision-oracle",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/dev_tests/test_qwen38_vision_oracle.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    qwen38_vision_oracle.root_module.addImport("mlx", mlx_z_module);
-    qwen38_vision_oracle.root_module.addImport("dmlx_internal", dmlx_internal_module);
-    qwen38_vision_oracle.root_module.addCSourceFile(.{
-        .file = b.path("src/models/moe_metal_wrapper.c"),
-        .flags = &.{"-fobjc-arc"},
-        .language = .objective_c,
-    });
-    qwen38_vision_oracle.root_module.addCSourceFile(.{
-        .file = b.path("src/vision/stb_image_impl.c"),
-        .flags = &.{"-std=c11"},
-        .language = .c,
-    });
-    qwen38_vision_oracle.root_module.addCSourceFile(.{
-        .file = b.path("src/vision/imageio_decode.m"),
-        .flags = &.{"-fobjc-arc"},
-        .language = .objective_c,
-    });
-    qwen38_vision_oracle.root_module.linkFramework("Metal", .{});
-    qwen38_vision_oracle.root_module.linkFramework("Foundation", .{});
-    qwen38_vision_oracle.root_module.linkFramework("ImageIO", .{});
-    qwen38_vision_oracle.root_module.linkFramework("CoreGraphics", .{});
-    const run_qwen38_vision_oracle = b.addRunArtifact(qwen38_vision_oracle);
-    if (b.args) |args| {
-        run_qwen38_vision_oracle.addArgs(args);
-    }
-    const run_qwen38_vision_oracle_step = b.step(
-        "test-qwen38-vision-oracle",
-        "Run the Qwen3.8 vision oracle parity gates against artifacts/qwen38_vision_oracle",
-    );
-    run_qwen38_vision_oracle_step.dependOn(&run_qwen38_vision_oracle.step);
-
-    const inkling2_vision_oracle = b.addExecutable(.{
-        .name = "inkling2-vision-oracle",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/dev_tests/test_inkling2_vision_oracle.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    inkling2_vision_oracle.root_module.addImport("mlx", mlx_z_module);
-    inkling2_vision_oracle.root_module.addImport("dmlx_internal", dmlx_internal_module);
-    inkling2_vision_oracle.root_module.addCSourceFile(.{
-        .file = b.path("src/vision/stb_image_impl.c"),
-        .flags = &.{"-std=c11"},
-        .language = .c,
-    });
-    inkling2_vision_oracle.root_module.addCSourceFile(.{
-        .file = b.path("src/vision/imageio_decode.m"),
-        .flags = &.{"-fobjc-arc"},
-        .language = .objective_c,
-    });
-    inkling2_vision_oracle.root_module.linkFramework("Metal", .{});
-    inkling2_vision_oracle.root_module.linkFramework("Foundation", .{});
-    inkling2_vision_oracle.root_module.linkFramework("ImageIO", .{});
-    inkling2_vision_oracle.root_module.linkFramework("CoreGraphics", .{});
-    const run_inkling2_vision_oracle = b.addRunArtifact(inkling2_vision_oracle);
-    if (b.args) |args| run_inkling2_vision_oracle.addArgs(args);
-    const run_inkling2_vision_oracle_step = b.step(
-        "test-inkling2-vision-oracle",
-        "Compare Inkling vision features with the official MLX oracle",
-    );
-    run_inkling2_vision_oracle_step.dependOn(&run_inkling2_vision_oracle.step);
-
-    // --- Scratch: vision TTFT stage breakdown (preprocess/tower/prefill) ---
-    const bench_vision_ttft = b.addExecutable(.{
-        .name = "bench-vision-ttft",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench/bench_vision_ttft.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    bench_vision_ttft.root_module.addImport("mlx", mlx_z_module);
-    bench_vision_ttft.root_module.addImport("dmlx_internal", dmlx_internal_module);
-    bench_vision_ttft.root_module.addCSourceFile(.{
-        .file = b.path("src/models/moe_metal_wrapper.c"),
-        .flags = &.{"-fobjc-arc"},
-        .language = .objective_c,
-    });
-    bench_vision_ttft.root_module.addCSourceFile(.{
-        .file = b.path("src/vision/stb_image_impl.c"),
-        .flags = &.{"-std=c11"},
-        .language = .c,
-    });
-    bench_vision_ttft.root_module.addCSourceFile(.{
-        .file = b.path("src/vision/imageio_decode.m"),
-        .flags = &.{"-fobjc-arc"},
-        .language = .objective_c,
-    });
-    bench_vision_ttft.root_module.linkFramework("Metal", .{});
-    bench_vision_ttft.root_module.linkFramework("Foundation", .{});
-    bench_vision_ttft.root_module.linkFramework("ImageIO", .{});
-    bench_vision_ttft.root_module.linkFramework("CoreGraphics", .{});
-    const run_bench_vision_ttft = b.addRunArtifact(bench_vision_ttft);
-    if (b.args) |args| {
-        run_bench_vision_ttft.addArgs(args);
-    }
-    const run_bench_vision_ttft_step = b.step(
-        "run-bench-vision-ttft",
-        "Vision TTFT stage breakdown: preprocess / tower / vision prefill vs text prefill",
-    );
-    run_bench_vision_ttft_step.dependOn(&run_bench_vision_ttft.step);
-
-    // --- Qwen3.8 decode profiler (TEMPORARY, uncommitted) ---
-    // Section-level wall-clock breakdown of the serving decode path.
-    const qwen38_profile = b.addExecutable(.{
-        .name = "qwen38-profile",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/dev_tests/test_qwen38_profile.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    qwen38_profile.root_module.addImport("mlx", mlx_z_module);
-    qwen38_profile.root_module.addImport("dmlx_internal", dmlx_internal_module);
-    qwen38_profile.root_module.addCSourceFile(.{
-        .file = b.path("src/models/moe_metal_wrapper.c"),
-        .flags = &.{"-fobjc-arc"},
-        .language = .objective_c,
-    });
-    qwen38_profile.root_module.linkFramework("Metal", .{});
-    qwen38_profile.root_module.linkFramework("Foundation", .{});
-    const run_qwen38_profile = b.addRunArtifact(qwen38_profile);
-    if (b.args) |args| {
-        run_qwen38_profile.addArgs(args);
-    }
-    const run_qwen38_profile_step = b.step(
-        "run-qwen38-profile",
-        "Profile Qwen3.8 decode: baseline ms/token + per-section breakdown",
-    );
-    run_qwen38_profile_step.dependOn(&run_qwen38_profile.step);
-
     // --- Tokenizer parity harness (real tokenizer.json vs HF golden) ---
     const tok_parity = b.addExecutable(.{
         .name = "tokenizer-parity",
@@ -732,8 +514,14 @@ pub fn build(b: *std.Build) void {
     );
     run_tok_parity_step.dependOn(&run_tok_parity.step);
 
-    // --- Micro-benchmarks and debug probes (MLX-only executables) ---
+    // --- Micro-benchmarks, oracles, and debug probes ---
     const mlx_tools = [_]MlxToolSpec{
+        .{ .name = "glm53-oracle-dump", .root = "src/dev_tests/test_glm53_oracle_dump.zig", .step = "run-glm53-oracle-dump", .desc = "Dump GLM-5.3 oracle segments to artifacts/glm53_oracle", .link_moe = true },
+        .{ .name = "qwen38-oracle-dump", .root = "src/dev_tests/test_qwen38_oracle_dump.zig", .step = "run-qwen38-oracle", .desc = "Dump Qwen3.8 oracle segments to artifacts/qwen38_oracle_zig", .link_moe = true },
+        .{ .name = "qwen38-vision-oracle", .root = "src/dev_tests/test_qwen38_vision_oracle.zig", .step = "test-qwen38-vision-oracle", .desc = "Run Qwen3.8 vision oracle parity gates", .link_moe = true, .link_vision = true },
+        .{ .name = "inkling2-vision-oracle", .root = "src/dev_tests/test_inkling2_vision_oracle.zig", .step = "test-inkling2-vision-oracle", .desc = "Compare Inkling vision features with official MLX oracle", .link_vision = true },
+        .{ .name = "bench-vision-ttft", .root = "src/bench/bench_vision_ttft.zig", .step = "run-bench-vision-ttft", .desc = "Vision TTFT stage breakdown: preprocess / tower / prefill", .link_moe = true, .link_vision = true },
+        .{ .name = "qwen38-profile", .root = "src/dev_tests/test_qwen38_profile.zig", .step = "run-qwen38-profile", .desc = "Profile Qwen3.8 decode: baseline ms/token + per-section breakdown", .link_moe = true },
         .{ .name = "bench-compiled-gdn", .root = "src/bench/bench_compiled_gdn.zig", .step = "run-bench-compiled-gdn", .desc = "Micro-benchmark compiled GDN step apply cost" },
         .{ .name = "bench-qmm-shapes", .root = "src/bench/bench_qmm_shapes.zig", .step = "run-bench-qmm-shapes", .desc = "Micro-benchmark quantized matmul at real Qwen3.8 decode shapes" },
         .{ .name = "bench-ffn-split", .root = "src/bench/bench_ffn_split.zig", .step = "run-bench-ffn-split", .desc = "GPU FFN time for the ANE split estimate" },
@@ -1073,6 +861,8 @@ const MlxToolSpec = struct {
     root: []const u8,
     step: []const u8,
     desc: []const u8,
+    link_moe: bool = false,
+    link_vision: bool = false,
 };
 
 fn addMlxToolExe(
@@ -1094,6 +884,33 @@ fn addMlxToolExe(
     });
     exe.root_module.addImport("mlx", mlx_z_module);
     exe.root_module.addImport("dmlx_internal", dmlx_internal_module);
+    if (spec.link_moe) {
+        exe.root_module.addCSourceFile(.{
+            .file = b.path("src/models/moe_metal_wrapper.c"),
+            .flags = &.{"-fobjc-arc"},
+            .language = .objective_c,
+        });
+    }
+    if (spec.link_vision) {
+        exe.root_module.addCSourceFile(.{
+            .file = b.path("src/vision/stb_image_impl.c"),
+            .flags = &.{"-std=c11"},
+            .language = .c,
+        });
+        exe.root_module.addCSourceFile(.{
+            .file = b.path("src/vision/imageio_decode.m"),
+            .flags = &.{"-fobjc-arc"},
+            .language = .objective_c,
+        });
+    }
+    if (spec.link_moe or spec.link_vision) {
+        exe.root_module.linkFramework("Metal", .{});
+        exe.root_module.linkFramework("Foundation", .{});
+    }
+    if (spec.link_vision) {
+        exe.root_module.linkFramework("ImageIO", .{});
+        exe.root_module.linkFramework("CoreGraphics", .{});
+    }
     const run = b.addRunArtifact(exe);
     if (b.args) |args| run.addArgs(args);
     const step = b.step(spec.step, spec.desc);

@@ -767,7 +767,7 @@ pub fn maybeDumpPromptBody(io: std.Io, body: []const u8, n_tokens: usize) void {
         prev = std.fmt.parseInt(usize, std.mem.trim(u8, t, " \n"), 10) catch 0;
     } else |_| {}
     if (n_tokens <= prev) return;
-    if (std.fs.path.dirname(path)) |d| std.Io.Dir.cwd().createDirPath(io, d) catch {};
+    if (std.fs.path.dirname(path)) |d| std.Io.Dir.cwd().createDirPath(io, d) catch |err| std.log.debug("http: ignored error: {}", .{err});
     if (std.Io.Dir.cwd().createFile(io, path, .{}) catch null) |f| {
         defer f.close(io);
         f.writeStreamingAll(io, body) catch return;
@@ -776,7 +776,7 @@ pub fn maybeDumpPromptBody(io: std.Io, body: []const u8, n_tokens: usize) void {
     defer std.heap.page_allocator.free(count);
     if (std.Io.Dir.cwd().createFile(io, sidecar, .{}) catch null) |f| {
         defer f.close(io);
-        f.writeStreamingAll(io, count) catch {};
+        f.writeStreamingAll(io, count) catch |err| std.log.debug("http: ignored error: {}", .{err});
     }
 }
 

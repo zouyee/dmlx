@@ -160,7 +160,7 @@ pub fn processMtpRequest(
     // (measured: round 1 spikes to ~3s at 15.6k context while steady
     // rounds are ~132ms, which also distorts the depth controller's
     // early cost estimates).
-    c.synchronize(self.stream) catch {};
+    c.synchronize(self.stream) catch |err| std.log.debug("engine_speculative: ignored error: {}", .{err});
     maybeClearMlxPool("after prefill");
     req.first_token_ticks = std.c.mach_absolute_time();
     if (pf_t0 != 0) {
@@ -1147,7 +1147,7 @@ pub fn processMtpRequest(
                 defer joint.deinit(allocator);
                 if (joint.appendSlice(allocator, verify_rows.items)) |_| {
                     if (joint.appendSlice(allocator, draft_logits.items)) |_| {
-                        eval_mod.asyncEval(allocator, joint.items) catch {};
+                        eval_mod.asyncEval(allocator, joint.items) catch |err| std.log.debug("engine_speculative: ignored error: {}", .{err});
                     } else |_| {}
                 } else |_| {}
             }

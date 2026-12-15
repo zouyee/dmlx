@@ -2733,7 +2733,7 @@ pub const Qwen4ServingModel = struct {
         if (ids.len == 0) return error.EmptyInput;
         var pre_snap = try self.snapshotVerifyPreState();
         errdefer {
-            self.restoreState(&pre_snap) catch {};
+            self.restoreState(&pre_snap) catch |err| std.log.debug("qwen4: ignored error: {}", .{err});
             pre_snap.deinit();
         }
 
@@ -3078,7 +3078,7 @@ pub const Qwen4ServingModel = struct {
                         var kn_f32 = ops.astype(self.ctx, fa.indexer_k_norm, .float32) catch null;
                         if (kn_f32) |*ka| {
                             defer ka.deinit();
-                            ka.eval() catch {};
+                            ka.eval() catch |err| std.log.debug("qwen4: ignored error: {}", .{err});
                             if (ka.dataSlice(f32)) |sl| {
                                 if (sl.len == 128) @memcpy(&self.native_qsa_knorm[fi_k], sl);
                             } else |_| {}
@@ -3579,7 +3579,7 @@ pub const Qwen4ServingModel = struct {
 
         var pre_snap = try self.snapshotVerifyPreState();
         errdefer {
-            self.restoreState(&pre_snap) catch {};
+            self.restoreState(&pre_snap) catch |err| std.log.debug("qwen4: ignored error: {}", .{err});
             pre_snap.deinit();
         }
 
@@ -4508,13 +4508,13 @@ pub const Qwen4ServingModel = struct {
 
         var pre_snap_a = try self.snapshotVerifyPreStates(self.states, self.rope_delta);
         errdefer {
-            self.restoreStates(self.states, &self.rope_delta, &pre_snap_a) catch {};
+            self.restoreStates(self.states, &self.rope_delta, &pre_snap_a) catch |err| std.log.debug("qwen4: ignored error: {}", .{err});
             pre_snap_a.deinit();
         }
         var rd_b = rope_delta_b;
         var pre_snap_b = try self.snapshotVerifyPreStates(states_b, rope_delta_b);
         errdefer {
-            self.restoreStates(states_b, &rd_b, &pre_snap_b) catch {};
+            self.restoreStates(states_b, &rd_b, &pre_snap_b) catch |err| std.log.debug("qwen4: ignored error: {}", .{err});
             pre_snap_b.deinit();
         }
 

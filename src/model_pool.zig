@@ -149,7 +149,7 @@ pub const ModelPool = struct {
 
     /// Pin a model so it cannot be evicted.
     pub fn pin(self: *ModelPool, name: []const u8) void {
-        self.pinned.put(name, {}) catch {};
+        self.pinned.put(name, {}) catch |err| std.log.debug("model_pool: ignored error: {}", .{err});
     }
 
     /// Unpin a model, allowing it to be evicted again.
@@ -194,7 +194,7 @@ pub const ModelPool = struct {
         while (idx < self.lru_order.items.len) {
             if (std.mem.eql(u8, self.lru_order.items[idx], name)) {
                 const entry = self.lru_order.orderedRemove(idx);
-                self.lru_order.append(self.allocator, entry) catch {};
+                self.lru_order.append(self.allocator, entry) catch |err| std.log.debug("model_pool: ignored error: {}", .{err});
                 return;
             }
             idx += 1;
