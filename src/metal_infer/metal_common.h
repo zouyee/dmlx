@@ -88,6 +88,43 @@ static inline DmlxBufSlice dmlx_wrap_cached(
     return c->slice;
 }
 
+static inline DmlxQ4Buf dmlx_wrap_q4(
+    id<MTLDevice> dev,
+    const void *w_ptr, size_t w_nbytes,
+    const void *s_ptr, size_t s_nbytes,
+    const void *b_ptr, size_t b_nbytes,
+    int32_t k, int32_t n,
+    NSMutableArray *res_list
+) {
+    DmlxQ4Buf out;
+    out.w = dmlx_wrap_ptr(dev, w_ptr, w_nbytes, res_list);
+    out.scales = dmlx_wrap_ptr(dev, s_ptr, s_nbytes, res_list);
+    out.biases = dmlx_wrap_ptr(dev, b_ptr, b_nbytes, res_list);
+    out.k = k;
+    out.n = n;
+    return out;
+}
+
+static inline id<MTLBuffer> dmlx_alloc_shared_buf(
+    id<MTLDevice> dev,
+    size_t nbytes,
+    NSMutableArray *res_list
+) {
+    id<MTLBuffer> buf = [dev newBufferWithLength:nbytes options:MTLResourceStorageModeShared];
+    if (buf && res_list) [res_list addObject:buf];
+    return buf;
+}
+
+static inline void dmlx_set_q4_buffers(
+    id<MTLComputeCommandEncoder> enc,
+    DmlxQ4Buf q4,
+    NSUInteger base_idx
+) {
+    [enc setBuffer:q4.w.buf offset:q4.w.offset atIndex:base_idx];
+    [enc setBuffer:q4.scales.buf offset:q4.scales.offset atIndex:base_idx + 1];
+    [enc setBuffer:q4.biases.buf offset:q4.biases.offset atIndex:base_idx + 2];
+}
+
 static inline id<MTLLibrary> dmlx_compile_library(
     id<MTLDevice> dev,
     const char *model_msl,

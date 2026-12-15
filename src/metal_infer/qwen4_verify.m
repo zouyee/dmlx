@@ -84,11 +84,7 @@ static inline Q4BufSlice wrap_cached(id<MTLDevice> dev, Q4CachedSlice *c, const 
 }
 
 static int wrap_q4(id<MTLDevice> dev, const Qwen4Q4View *v, Q4Q4Buf *out, NSMutableArray *rl) {
-    out->w = wrap_ptr(dev, v->w.ptr, v->w.nbytes, rl);
-    out->scales = wrap_ptr(dev, v->scales.ptr, v->scales.nbytes, rl);
-    out->biases = wrap_ptr(dev, v->biases.ptr, v->biases.nbytes, rl);
-    out->k = v->k;
-    out->n = v->n;
+    *out = dmlx_wrap_q4(dev, v->w.ptr, v->w.nbytes, v->scales.ptr, v->scales.nbytes, v->biases.ptr, v->biases.nbytes, v->k, v->n, rl);
     return (out->w.buf && out->scales.buf && out->biases.buf) ? 0 : -1;
 }
 

@@ -275,14 +275,8 @@ static inline BufSlice wrap_cached(id<MTLDevice> dev, CachedBufSlice *c, const v
     return dmlx_wrap_cached(dev, c, ptr, nbytes);
 }
 
-static Q4Buf wrap_q4(id<MTLDevice> dev, Qwen38Q4View q) {
-    Q4Buf qb;
-    qb.w = wrap_tensor(dev, q.w);
-    qb.scales = wrap_tensor(dev, q.scales);
-    qb.biases = wrap_tensor(dev, q.biases);
-    qb.k = q.k;
-    qb.n = q.n;
-    return qb;
+static inline Q4Buf wrap_q4(id<MTLDevice> dev, Qwen38Q4View q) {
+    return dmlx_wrap_q4(dev, q.w.ptr, q.w.nbytes, q.scales.ptr, q.scales.nbytes, q.biases.ptr, q.biases.nbytes, q.k, q.n, nil);
 }
 
 static inline id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, const char *name) {

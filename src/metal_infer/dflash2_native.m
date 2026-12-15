@@ -52,11 +52,7 @@ static inline Df2BufSlice df2_wrap_view(id<MTLDevice> dev, Qwen38TensorView v) {
 }
 
 static BOOL df2_wrap_q4(id<MTLDevice> dev, Qwen38Q4View q, Df2Q4 *out) {
-    out->w = df2_wrap_view(dev, q.w);
-    out->scales = df2_wrap_view(dev, q.scales);
-    out->biases = df2_wrap_view(dev, q.biases);
-    out->k = q.k;
-    out->n = q.n;
+    *out = dmlx_wrap_q4(dev, q.w.ptr, q.w.nbytes, q.scales.ptr, q.scales.nbytes, q.biases.ptr, q.biases.nbytes, q.k, q.n, nil);
     return (out->w.buf != nil && out->scales.buf != nil && out->biases.buf != nil);
 }
 

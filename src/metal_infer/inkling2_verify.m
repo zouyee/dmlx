@@ -320,14 +320,8 @@ static inline Ink2BufSlice wrap_cached(id<MTLDevice> dev, Ink2CachedBufSlice *c,
     return dmlx_wrap_cached(dev, c, ptr, nbytes);
 }
 
-static Ink2Q4Buf wrap_q4(id<MTLDevice> dev, Ink2Q4View q) {
-    Ink2Q4Buf b;
-    b.w = wrap_tensor(dev, q.w);
-    b.scales = wrap_tensor(dev, q.scales);
-    b.biases = wrap_tensor(dev, q.biases);
-    b.k = q.k;
-    b.n = q.n;
-    return b;
+static inline Ink2Q4Buf wrap_q4(id<MTLDevice> dev, Ink2Q4View q) {
+    return dmlx_wrap_q4(dev, q.w.ptr, q.w.nbytes, q.scales.ptr, q.scales.nbytes, q.biases.ptr, q.biases.nbytes, q.k, q.n, nil);
 }
 
 static Ink2Nvfp4Buf wrap_nvfp4(id<MTLDevice> dev, Ink2Nvfp4ExpertsView e) {
