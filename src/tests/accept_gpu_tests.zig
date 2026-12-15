@@ -1403,3 +1403,228 @@ test "benchmark summary sorts a copy and preserves raw samples" {
     try std.testing.expectEqual(@as(f64, 4.0), summary.max);
     try std.testing.expectEqualSlices(f64, &[_]f64{ 4.0, 1.0, 3.0, 2.0 }, &samples);
 }
+
+test "computeBatchRounds sparse heterogeneous shapes and variable draft lengths match single computeRound" {
+    const allocator = std.testing.allocator;
+    const ctx = EagerContext.init(allocator);
+    const v = 16;
+
+    // Request 0: L=3, reject at pos 1, temp=0.7, top_k=4, top_p=0.9
+    var t0_data = [_][v]f32{undefined} ** 4;
+    var d0_data = [_][v]f32{undefined} ** 3;
+    for (0..4) |r| {
+        for (0..v) |c| t0_data[r][c] = -10.0;
+        t0_data[r][(r * 3) % v] = 5.0;
+        t0_data[r][(r * 3 + 1) % v] = 4.0;
+        t0_data[r][(r * 3 + 2) % v] = 1.0;
+    }
+    for (0..3) |r| {
+        for (0..v) |c| d0_data[r][c] = -10.0;
+        d0_data[r][(r * 3) % v] = 5.0;
+        d0_data[r][(r * 3 + 1) % v] = 4.0;
+    }
+    // Force rejection at pos 1 for req 0: draft token 14 has high q, very low p
+    t0_data[1][14] = -20.0;
+    d0_data[1][14] = 8.0;
+
+    var t0: [4]Array = undefined;
+    var d0: [3]Array = undefined;
+    for (0..4) |r| t0[r] = try Array.fromData(allocator, f32, &t0_data[r], &[_]i32{v});
+    defer for (&t0) |*a| a.deinit();
+    for (0..3) |r| d0[r] = try Array.fromData(allocator, f32, &d0_data[r], &[_]i32{v});
+    defer for (&d0) |*a| a.deinit();
+
+    // Request 1: L=2, accept all (bonus row), temp=1.1, top_k=6, top_p=1.0
+    var t1_data = [_][v]f32{undefined} ** 3;
+    var d1_data = [_][v]f32{undefined} ** 2;
+    for (0..3) |r| {
+        for (0..v) |c| t1_data[r][c] = -10.0;
+        t1_data[r][(r + 2) % v] = 6.0;
+        t1_data[r][(r + 5) % v] = 0.0;
+    }
+    for (0..2) |r| {
+        for (0..v) |c| d1_data[r][c] = -10.0;
+        d1_data[r][(r + 2) % v] = 6.0;
+    }
+    var t1: [3]Array = undefined;
+    var d1: [2]Array = undefined;
+    for (0..3) |r| t1[r] = try Array.fromData(allocator, f32, &t1_data[r], &[_]i32{v});
+    defer for (&t1) |*a| a.deinit();
+    for (0..2) |r| d1[r] = try Array.fromData(allocator, f32, &d1_data[r], &[_]i32{v});
+    defer for (&d1) |*a| a.deinit();
+
+    // Request 2: L=1, reject at pos 0, temp=0.5, top_k=2, top_p=0.8
+    var t2_data = [_][v]f32{undefined} ** 2;
+    var d2_data = [_][v]f32{undefined} ** 1;
+    for (0..2) |r| {
+        for (0..v) |c| t2_data[r][c] = -10.0;
+        t2_data[r][7] = 9.0;
+    }
+    for (0..v) |c| d2_data[0][c] = -10.0;
+    d2_data[0][1] = 9.0;
+    var t2 = [_]Array{
+        try Array.fromData(allocator, f32, &t2_data[0], &[_]i32{v}),
+        try Array.fromData(allocator, f32, &t2_data[1], &[_]i32{v}),
+    };
+    defer for (&t2) |*a| a.deinit();
+    var d2 = [_]Array{
+        try Array.fromData(allocator, f32, &d2_data[0], &[_]i32{v}),
+    };
+    defer for (&d2) |*a| a.deinit();
+
+    const reqs = [_]accept_gpu.BatchRoundRequest{
+        .{
+            .target_rows = &t0,
+            .draft_rows = &d0,
+            .drafts = &[_]u32{ 0, 14, 6 },
+            .uniforms = &[_]f32{ 0.1, 0.5, 0.1 },
+            .shape = .{ .temperature = 0.7, .top_k = 4, .top_p = 0.9 },
+        },
+        .{
+            .target_rows = &t1,
+            .draft_rows = &d1,
+            .drafts = &[_]u32{ 2, 3 },
+            .uniforms = &[_]f32{ 0.1, 0.1 },
+            .shape = .{ .temperature = 1.1, .top_k = 6, .top_p = 1.0 },
+        },
+        .{
+            .target_rows = &t2,
+            .draft_rows = &d2,
+            .drafts = &[_]u32{1},
+            .uniforms = &[_]f32{0.5},
+            .shape = .{ .temperature = 0.5, .top_k = 2, .top_p = 0.8 },
+        },
+    };
+
+    const next_key = try random.key(0xba7c41);
+    defer next_key.deinit();
+    var out: [3]RoundResult = undefined;
+    try accept_gpu.computeBatchRounds(allocator, ctx, &reqs, next_key, &out);
+
+    for (reqs, 0..) |req, b| {
+        const ref = try computeRound(allocator, ctx, req.target_rows, req.draft_rows, req.drafts, req.uniforms, req.shape, next_key);
+        try std.testing.expect(out[b].used);
+        try std.testing.expect(ref.used);
+        try std.testing.expectEqual(ref.k, out[b].k);
+    }
+    try std.testing.expectEqual(@as(usize, 1), out[0].k);
+    try std.testing.expectEqual(@as(usize, 2), out[1].k);
+    try std.testing.expectEqual(@as(u32, 4), out[1].next_token);
+    try std.testing.expectEqual(@as(usize, 0), out[2].k);
+    try std.testing.expectEqual(@as(u32, 7), out[2].next_token);
+}
+
+test "computeBatchRounds dense heterogeneous shapes match single computeRound" {
+    const allocator = std.testing.allocator;
+    const ctx = EagerContext.init(allocator);
+    const v = 80;
+    var logits_a = [_]f32{-10.0} ** v;
+    logits_a[10] = 8.0;
+    var logits_b = [_]f32{-10.0} ** v;
+    logits_b[20] = 8.0;
+    var logits_c = [_]f32{-10.0} ** v;
+    logits_c[30] = 8.0;
+
+    var t0 = [_]Array{
+        try Array.fromData(allocator, f32, &logits_a, &[_]i32{v}),
+        try Array.fromData(allocator, f32, &logits_b, &[_]i32{v}),
+    };
+    defer for (&t0) |*a| a.deinit();
+    var d0 = [_]Array{try Array.fromData(allocator, f32, &logits_a, &[_]i32{v})};
+    defer for (&d0) |*a| a.deinit();
+
+    var t1 = [_]Array{
+        try Array.fromData(allocator, f32, &logits_c, &[_]i32{v}),
+        try Array.fromData(allocator, f32, &logits_a, &[_]i32{v}),
+    };
+    defer for (&t1) |*a| a.deinit();
+    var d1 = [_]Array{try Array.fromData(allocator, f32, &logits_b, &[_]i32{v})};
+    defer for (&d1) |*a| a.deinit();
+
+    const reqs = [_]accept_gpu.BatchRoundRequest{
+        .{
+            .target_rows = &t0,
+            .draft_rows = &d0,
+            .drafts = &[_]u32{10},
+            .uniforms = &[_]f32{0.1},
+            .shape = .{ .temperature = 0.8, .top_k = 70, .top_p = 0.95 },
+        },
+        .{
+            .target_rows = &t1,
+            .draft_rows = &d1,
+            .drafts = &[_]u32{20},
+            .uniforms = &[_]f32{0.5},
+            .shape = .{ .temperature = 1.0, .top_k = 65, .top_p = 0.9 },
+        },
+    };
+    const next_key = try random.key(0xde115e2);
+    defer next_key.deinit();
+    var out: [2]RoundResult = undefined;
+    try accept_gpu.computeBatchRounds(allocator, ctx, &reqs, next_key, &out);
+
+    try std.testing.expect(out[0].used);
+    try std.testing.expect(out[1].used);
+    try std.testing.expectEqual(@as(usize, 1), out[0].k);
+    try std.testing.expectEqual(@as(u32, 20), out[0].next_token);
+    try std.testing.expectEqual(@as(usize, 0), out[1].k);
+    try std.testing.expectEqual(@as(u32, 30), out[1].next_token);
+}
+
+test "sampleTargetRowsKeyedBatchGpu heterogeneous and mixed greedy matches per-slot sampling" {
+    const allocator = std.testing.allocator;
+    const ctx = EagerContext.init(allocator);
+    const v = 32;
+    const rows_a = 3;
+    const rows_b = 2;
+    const rows_c = 2;
+    const total_rows = rows_a + rows_b + rows_c;
+
+    var raw = [_]f32{0.0} ** (total_rows * v);
+    var rng: u32 = 0x12345678;
+    for (&raw) |*x| {
+        rng = rng *% 1664525 +% 1013904223;
+        x.* = (@as(f32, @floatFromInt(rng >> 8)) / 8388608.0 - 1.0) * 3.0;
+    }
+
+    const lg_all = try Array.fromData(allocator, f32, &raw, &[_]i32{ 1, total_rows, v });
+    defer lg_all.deinit();
+    const lg_a = try Array.fromData(allocator, f32, raw[0 .. rows_a * v], &[_]i32{ 1, rows_a, v });
+    defer lg_a.deinit();
+    const lg_b = try Array.fromData(allocator, f32, raw[rows_a * v .. (rows_a + rows_b) * v], &[_]i32{ 1, rows_b, v });
+    defer lg_b.deinit();
+
+    const shape_a = SamplingShape{ .temperature = 0.7, .top_k = 8, .top_p = 0.9 };
+    const shape_b = SamplingShape{ .temperature = 1.2, .top_k = 16, .top_p = 0.85 };
+    const shape_c = SamplingShape{ .temperature = 0.0, .top_k = 1, .top_p = 1.0 }; // greedy!
+    const pos_a = [_]u32{ 10, 11, 12 };
+    const pos_b = [_]u32{ 40, 41 };
+    const pos_c = [_]u32{ 90, 91 };
+    const seed_a: u64 = 0xaaaa_1111;
+    const seed_b: u64 = 0xbbbb_2222;
+    const seed_c: u64 = 0xcccc_3333;
+
+    const batch_out = try accept_gpu.sampleTargetRowsKeyedBatchGpu(allocator, ctx, lg_all, &[_]accept_gpu.KeyedRowGroup{
+        .{ .shape = shape_a, .seed = seed_a, .positions = &pos_a },
+        .{ .shape = shape_b, .seed = seed_b, .positions = &pos_b },
+        .{ .shape = shape_c, .seed = seed_c, .positions = &pos_c },
+    });
+    defer batch_out.deinit();
+    const got = try batch_out.dataSlice(i32);
+
+    const ref_a = try accept_gpu.sampleTargetRowsKeyedGpu(allocator, ctx, lg_a, shape_a, seed_a, &pos_a);
+    defer ref_a.deinit();
+    const ref_b = try accept_gpu.sampleTargetRowsKeyedGpu(allocator, ctx, lg_b, shape_b, seed_b, &pos_b);
+    defer ref_b.deinit();
+    try std.testing.expectEqualSlices(i32, try ref_a.dataSlice(i32), got[0..rows_a]);
+    try std.testing.expectEqualSlices(i32, try ref_b.dataSlice(i32), got[rows_a .. rows_a + rows_b]);
+
+    // Verify greedy group C matches exact argmax of each row
+    for (0..rows_c) |r| {
+        const row_slice = raw[(rows_a + rows_b + r) * v .. (rows_a + rows_b + r + 1) * v];
+        var best_idx: usize = 0;
+        for (row_slice, 0..) |val, idx| {
+            if (val > row_slice[best_idx]) best_idx = idx;
+        }
+        try std.testing.expectEqual(@as(i32, @intCast(best_idx)), got[rows_a + rows_b + r]);
+    }
+}

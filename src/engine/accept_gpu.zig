@@ -476,6 +476,181 @@ const TargetSupport = struct {
     logp: Array,
 };
 
+pub fn selectTargetSupportPerRow(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    target: Array,
+    shapes: []const SamplingShape,
+) !TargetSupport {
+    const row_count: usize = @intCast(target.shape()[0]);
+    const v = target.shape()[1];
+    std.debug.assert(shapes.len == row_count);
+    var k_max: usize = 1;
+    var any_top_p = false;
+    var any_var_k = false;
+    for (shapes) |s| {
+        const rk: usize = if (s.temperature <= 0.0) 1 else @min(s.top_k, @as(usize, @intCast(v)));
+        k_max = @max(k_max, rk);
+        if (s.temperature > 0.0 and s.top_p < 1.0) any_top_p = true;
+    }
+    for (shapes) |s| {
+        const rk: usize = if (s.temperature <= 0.0) 1 else @min(s.top_k, @as(usize, @intCast(v)));
+        if (rk < k_max) {
+            any_var_k = true;
+            break;
+        }
+    }
+    const k: i32 = @intCast(k_max);
+    const selected_ids = try deterministicTopKIds(allocator, ctx, target, k);
+    defer selected_ids.deinit();
+    const selected_target = try shape_mod.takeAlongAxis(ctx, target, selected_ids, -1);
+    defer selected_target.deinit();
+    const selected_f32 = try ops.astype(ctx, selected_target, .float32);
+    defer selected_f32.deinit();
+
+    const inv_temps = try allocator.alloc(f32, row_count);
+    defer allocator.free(inv_temps);
+    for (shapes, 0..) |s, i| {
+        inv_temps[i] = if (s.temperature <= 0.0) 1.0 else 1.0 / s.temperature;
+    }
+    const inv_temp_arr = try Array.fromData(allocator, f32, inv_temps, &[_]i32{ @intCast(row_count), 1 });
+    defer inv_temp_arr.deinit();
+    const selected_scores = try ops.multiply(ctx, selected_f32, inv_temp_arr);
+    defer selected_scores.deinit();
+
+    const negative_scores = try ops.negative(ctx, selected_scores);
+    defer negative_scores.deinit();
+    const order = try sort.argsortAxis(ctx, negative_scores, -1);
+    defer order.deinit();
+    const order_i32 = try ops.astype(ctx, order, .int32);
+    defer order_i32.deinit();
+    const sorted_ids = try shape_mod.takeAlongAxis(ctx, selected_ids, order_i32, -1);
+    errdefer sorted_ids.deinit();
+    const sorted_scores = try shape_mod.takeAlongAxis(ctx, selected_scores, order_i32, -1);
+    defer sorted_scores.deinit();
+
+    const neg_inf = try ops.scalarF32(ctx, -std.math.inf(f32));
+    defer neg_inf.deinit();
+
+    const in_topk = if (any_var_k) blk_k: {
+        const row_ks = try allocator.alloc(i32, row_count);
+        defer allocator.free(row_ks);
+        for (shapes, 0..) |s, i| {
+            row_ks[i] = if (s.temperature <= 0.0) 1 else @intCast(@min(s.top_k, k_max));
+        }
+        const row_k_arr = try Array.fromData(allocator, i32, row_ks, &[_]i32{ @intCast(row_count), 1 });
+        defer row_k_arr.deinit();
+        const col_ids = try ops.arange(ctx, 0, k, 1, .int32);
+        defer col_ids.deinit();
+        const col_ids_2d = try ops.reshape(ctx, col_ids, &[_]i32{ 1, k });
+        defer col_ids_2d.deinit();
+        break :blk_k try comparison.less(ctx, col_ids_2d, row_k_arr);
+    } else try comparison.greaterEqual(ctx, sorted_scores, neg_inf);
+    defer in_topk.deinit();
+
+    const topk_scores = if (any_var_k)
+        try ops.where(ctx, in_topk, sorted_scores, neg_inf)
+    else
+        try ops.copy(ctx, sorted_scores);
+    defer topk_scores.deinit();
+
+    const top_lse = try reduce.logsumexpAxis(ctx, topk_scores, -1, true);
+    defer top_lse.deinit();
+    const raw_lp = try ops.subtract(ctx, topk_scores, top_lse);
+    defer raw_lp.deinit();
+    const sorted_lp = if (any_var_k)
+        try ops.where(ctx, in_topk, raw_lp, neg_inf)
+    else
+        try ops.copy(ctx, raw_lp);
+    defer sorted_lp.deinit();
+
+    const keep = if (any_top_p) blk_p: {
+        const row_ps = try allocator.alloc(f32, row_count);
+        defer allocator.free(row_ps);
+        for (shapes, 0..) |s, i| {
+            row_ps[i] = if (s.temperature <= 0.0) 1.0 else s.top_p;
+        }
+        const row_p_arr = try Array.fromData(allocator, f32, row_ps, &[_]i32{ @intCast(row_count), 1 });
+        defer row_p_arr.deinit();
+        const sorted_probs = try ops.exp(ctx, sorted_lp);
+        defer sorted_probs.deinit();
+        const previous_cumulative = try reduce.cumsum(ctx, sorted_probs, -1, false, false);
+        defer previous_cumulative.deinit();
+        const in_topp = try comparison.lessEqual(ctx, previous_cumulative, row_p_arr);
+        defer in_topp.deinit();
+        break :blk_p try comparison.logicalAnd(ctx, in_topk, in_topp);
+    } else try ops.copy(ctx, in_topk);
+    defer keep.deinit();
+
+    const nucleus_lp = try ops.where(ctx, keep, sorted_lp, neg_inf);
+    defer nucleus_lp.deinit();
+    const nucleus_lse = try reduce.logsumexpAxis(ctx, nucleus_lp, -1, true);
+    defer nucleus_lse.deinit();
+    const normalized_lp = try ops.subtract(ctx, sorted_lp, nucleus_lse);
+    defer normalized_lp.deinit();
+    const logp = try ops.where(ctx, keep, normalized_lp, neg_inf);
+    errdefer logp.deinit();
+    if (any_var_k) {
+        const neg_one = try ops.scalarI32(ctx, -1);
+        defer neg_one.deinit();
+        const masked_ids = try ops.where(ctx, in_topk, sorted_ids, neg_one);
+        sorted_ids.deinit();
+        return .{ .ids = masked_ids, .logp = logp };
+    }
+    return .{ .ids = sorted_ids, .logp = logp };
+}
+
+fn scatterSupportToDense(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    support: TargetSupport,
+    v: i32,
+) !Array {
+    const row_count = support.ids.shape()[0];
+    const k = support.ids.shape()[1];
+    const zero = try ops.scalarF32(ctx, 0.0);
+    defer zero.deinit();
+    const neg_inf = try ops.scalarF32(ctx, -std.math.inf(f32));
+    defer neg_inf.deinit();
+    const keep = try comparison.greater(ctx, support.logp, neg_inf);
+    defer keep.deinit();
+    const selected_values = try ops.where(ctx, keep, support.logp, zero);
+    defer selected_values.deinit();
+    const selected_mask = try ops.astype(ctx, keep, .float32);
+    defer selected_mask.deinit();
+
+    const row_ids = try ops.arange(ctx, 0, row_count, 1, .int32);
+    defer row_ids.deinit();
+    const row_ids_2d = try ops.reshape(ctx, row_ids, &[_]i32{ row_count, 1 });
+    defer row_ids_2d.deinit();
+    const v_scalar = try ops.scalarI32(ctx, v);
+    defer v_scalar.deinit();
+    const row_offsets = try ops.multiply(ctx, row_ids_2d, v_scalar);
+    defer row_offsets.deinit();
+    const flat_ids_2d = try ops.add(ctx, support.ids, row_offsets);
+    defer flat_ids_2d.deinit();
+    const flat_ids = try ops.reshape(ctx, flat_ids_2d, &[_]i32{row_count * k});
+    defer flat_ids.deinit();
+    const mask_updates = try ops.reshape(ctx, selected_mask, &[_]i32{ row_count * k, 1 });
+    defer mask_updates.deinit();
+    const value_updates = try ops.reshape(ctx, selected_values, &[_]i32{ row_count * k, 1 });
+    defer value_updates.deinit();
+
+    const zeros = try array_mod.zeros(allocator, &[_]i32{row_count * v}, .float32);
+    defer zeros.deinit();
+    const flat_mask = try shape_mod.scatterAdd(ctx, zeros, flat_ids, mask_updates, 0);
+    defer flat_mask.deinit();
+    const flat_values = try shape_mod.scatterAdd(ctx, zeros, flat_ids, value_updates, 0);
+    defer flat_values.deinit();
+    const dense_mask = try ops.reshape(ctx, flat_mask, &[_]i32{ row_count, v });
+    defer dense_mask.deinit();
+    const dense_values = try ops.reshape(ctx, flat_values, &[_]i32{ row_count, v });
+    defer dense_values.deinit();
+    const mask = try comparison.greater(ctx, dense_mask, zero);
+    defer mask.deinit();
+    return ops.where(ctx, mask, dense_values, neg_inf);
+}
+
 pub fn selectTargetSupport(
     allocator: std.mem.Allocator,
     ctx: EagerContext,
@@ -671,7 +846,8 @@ const keyed_gumbel_header =
 const keyed_gumbel_source =
     \\const uint tid = thread_position_in_threadgroup.x;
     \\const uint row = threadgroup_position_in_grid.y;
-    \\const ulong seed = ulong(seed_u32[0]) | (ulong(seed_u32[1]) << 32);
+    \\const uint seed_off = PER_ROW_SEED ? (row * 2u) : 0u;
+    \\const ulong seed = ulong(seed_u32[seed_off]) | (ulong(seed_u32[seed_off + 1u]) << 32);
     \\const uint pos = positions[row];
     \\float best_s = -INFINITY;
     \\int best_tok = ids[row * K];
@@ -768,6 +944,7 @@ pub fn sampleTargetRowsKeyedGpu(
     try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 32, l, 1));
     try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
     try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", k));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "PER_ROW_SEED", false));
     try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{l}, 1, c.c.MLX_INT32));
 
     const in_vec = c.c.mlx_vector_array_new();
@@ -783,10 +960,82 @@ pub fn sampleTargetRowsKeyedGpu(
     return Array.fromHandle(h);
 }
 
-/// Fused 2-slot keyed Gumbel-Max sampler: runs the expensive vocab-wide
-/// `selectTargetSupport` top-k/top-p filter ONCE over `[s_a + s_b, V]` when
-/// both slots share the same `(temperature, top_p, top_k)`, then applies each
-/// slot's independent `(seed, positions)` on the tiny `[s_i, K]` support slice.
+pub const KeyedRowGroup = struct {
+    shape: SamplingShape,
+    seed: u64,
+    positions: []const u32,
+};
+
+/// Batched keyed Gumbel-Max sampler across an arbitrary number of concurrent
+/// tree requests with heterogeneous `(temperature, top_p, top_k, seed)` (and
+/// greedy `temperature <= 0` rows). Runs ONE vocab-wide `deterministicTopKIds`
+/// over `[sum(rows_b), V]` and ONE `dmlx_keyed_gumbel_pick` dispatch.
+pub fn sampleTargetRowsKeyedBatchGpu(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    logits: Array,
+    groups: []const KeyedRowGroup,
+) !Array {
+    const sh = logits.shape();
+    const l_tot: i32 = if (sh.len == 3) sh[1] else sh[0];
+    const v: i32 = sh[sh.len - 1];
+    const l_tot_u: usize = @intCast(l_tot);
+
+    const row_shapes = try allocator.alloc(SamplingShape, l_tot_u);
+    defer allocator.free(row_shapes);
+    const all_pos = try allocator.alloc(u32, l_tot_u);
+    defer allocator.free(all_pos);
+    const all_seeds = try allocator.alloc(u32, l_tot_u * 2);
+    defer allocator.free(all_seeds);
+
+    var off: usize = 0;
+    for (groups) |g| {
+        for (g.positions) |pos| {
+            row_shapes[off] = g.shape;
+            all_pos[off] = pos;
+            all_seeds[off * 2] = @truncate(g.seed);
+            all_seeds[off * 2 + 1] = @truncate(g.seed >> 32);
+            off += 1;
+        }
+    }
+    std.debug.assert(off == l_tot_u);
+
+    const flat = try ops.reshape(ctx, logits, &[_]i32{ l_tot, v });
+    defer flat.deinit();
+    const support = try selectTargetSupportPerRow(allocator, ctx, flat, row_shapes);
+    defer support.ids.deinit();
+    defer support.logp.deinit();
+    const k: i32 = support.ids.shape()[1];
+
+    const pos_arr = try Array.fromData(allocator, u32, all_pos, &[_]i32{l_tot});
+    defer pos_arr.deinit();
+    const seed_arr = try Array.fromData(allocator, u32, all_seeds, &[_]i32{l_tot * 2});
+    defer seed_arr.deinit();
+
+    const kernel = try getKeyedGumbelKernel(allocator);
+    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 32, l_tot, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", k));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "PER_ROW_SEED", true));
+    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{l_tot}, 1, c.c.MLX_INT32));
+
+    const in_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(in_vec);
+    for ([_]Array{ support.ids, support.logp, pos_arr, seed_arr }) |inp| {
+        try c.check(c.c.mlx_vector_array_append_value(in_vec, inp.inner));
+    }
+    var out_vec = c.c.mlx_vector_array_new();
+    defer _ = c.c.mlx_vector_array_free(out_vec);
+    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_vec, kernel, in_vec, cfg, keyedGumbelStream()));
+    var h = c.c.mlx_array_new();
+    try c.check(c.c.mlx_vector_array_get(&h, out_vec, 0));
+    return Array.fromHandle(h);
+}
+
+/// Fused 2-slot keyed Gumbel-Max sampler: delegates to
+/// `sampleTargetRowsKeyedBatchGpu` over `[s_a + s_b, V]` in one dispatch.
 pub fn sampleTargetRowsKeyedPairGpu(
     allocator: std.mem.Allocator,
     ctx: EagerContext,
@@ -797,70 +1046,10 @@ pub fn sampleTargetRowsKeyedPairGpu(
     seed_b: u64,
     pos_b: []const u32,
 ) !Array {
-    const sh = logits.shape();
-    const l_tot: i32 = if (sh.len == 3) sh[1] else sh[0];
-    const v: i32 = sh[sh.len - 1];
-    const s_a: i32 = @intCast(pos_a.len);
-    const s_b: i32 = @intCast(pos_b.len);
-    std.debug.assert(s_a + s_b == l_tot);
-
-    const flat = try ops.reshape(ctx, logits, &[_]i32{ l_tot, v });
-    defer flat.deinit();
-    const support = try selectTargetSupport(allocator, ctx, flat, shape);
-    defer support.ids.deinit();
-    defer support.logp.deinit();
-    const k: i32 = support.ids.shape()[1];
-
-    const kernel = try getKeyedGumbelKernel(allocator);
-    const runSlice = struct {
-        fn f(
-            alloc: std.mem.Allocator,
-            ectx: EagerContext,
-            kern: c.c.mlx_fast_metal_kernel,
-            ids_all: Array,
-            logp_all: Array,
-            row0: i32,
-            row1: i32,
-            kk: i32,
-            seed: u64,
-            positions: []const u32,
-        ) !Array {
-            const rows: i32 = row1 - row0;
-            var ids_sl = try ops.slice(ectx, ids_all, &[_]i32{ row0, 0 }, &[_]i32{ row1, kk }, &[_]i32{ 1, 1 });
-            defer ids_sl.deinit();
-            var logp_sl = try ops.slice(ectx, logp_all, &[_]i32{ row0, 0 }, &[_]i32{ row1, kk }, &[_]i32{ 1, 1 });
-            defer logp_sl.deinit();
-            const pos_arr = try Array.fromData(alloc, u32, positions, &[_]i32{rows});
-            defer pos_arr.deinit();
-            const seed_arr = try Array.fromData(alloc, u32, &[_]u32{ @truncate(seed), @truncate(seed >> 32) }, &[_]i32{2});
-            defer seed_arr.deinit();
-
-            const cfg = c.c.mlx_fast_metal_kernel_config_new();
-            defer c.c.mlx_fast_metal_kernel_config_free(cfg);
-            try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 32, rows, 1));
-            try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
-            try c.check(c.c.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", kk));
-            try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{rows}, 1, c.c.MLX_INT32));
-
-            const in_vec = c.c.mlx_vector_array_new();
-            defer _ = c.c.mlx_vector_array_free(in_vec);
-            for ([_]Array{ ids_sl, logp_sl, pos_arr, seed_arr }) |inp| {
-                try c.check(c.c.mlx_vector_array_append_value(in_vec, inp.inner));
-            }
-            var out_vec = c.c.mlx_vector_array_new();
-            defer _ = c.c.mlx_vector_array_free(out_vec);
-            try c.check(c.c.mlx_fast_metal_kernel_apply(&out_vec, kern, in_vec, cfg, keyedGumbelStream()));
-            var h = c.c.mlx_array_new();
-            try c.check(c.c.mlx_vector_array_get(&h, out_vec, 0));
-            return Array.fromHandle(h);
-        }
-    }.f;
-
-    var res_a = try runSlice(allocator, ctx, kernel, support.ids, support.logp, 0, s_a, k, seed_a, pos_a);
-    defer res_a.deinit();
-    var res_b = try runSlice(allocator, ctx, kernel, support.ids, support.logp, s_a, l_tot, k, seed_b, pos_b);
-    defer res_b.deinit();
-    return shape_mod.concatenateAxis(ctx, &[_]Array{ res_a, res_b }, 0);
+    return sampleTargetRowsKeyedBatchGpu(allocator, ctx, logits, &[_]KeyedRowGroup{
+        .{ .shape = shape, .seed = seed_a, .positions = pos_a },
+        .{ .shape = shape, .seed = seed_b, .positions = pos_b },
+    });
 }
 
 pub fn sampleTargetRowsGpu(
@@ -1281,6 +1470,570 @@ fn computeRoundSparseSupport(
     defer result.deinit();
     const data = result.dataSlice(i32) catch return .{ .k = 0, .next_token = 0, .used = false };
     return decodeRoundData(data, l);
+}
+
+pub const BatchRoundRequest = struct {
+    target_rows: []const Array,
+    draft_rows: []const Array = &.{},
+    drafts: []const u32,
+    uniforms: []const f32,
+    shape: SamplingShape,
+    draft_support_ids: ?[]const u32 = null,
+    draft_support_logq: ?[]const f32 = null,
+};
+
+fn gatherBatchRows(ctx: EagerContext, rows_3d: Array, index_1d: Array, width: i32) !Array {
+    const b = rows_3d.shape()[0];
+    const idx_3d = try ops.reshape(ctx, index_1d, &[_]i32{ b, 1, 1 });
+    defer idx_3d.deinit();
+    const indices = try ops.broadcastTo(ctx, idx_3d, &[_]i32{ b, 1, width });
+    defer indices.deinit();
+    const gathered = try shape_mod.takeAlongAxis(ctx, rows_3d, indices, 1);
+    defer gathered.deinit();
+    return ops.reshape(ctx, gathered, &[_]i32{ b, width });
+}
+
+/// Vectorizes sampled speculative draft verification across a batch of `B`
+/// concurrent requests in a single MLX tensor pass and one `[B, 2] i32` GPU
+/// readback. Supports heterogeneous per-request `(temperature, top_k, top_p)`,
+/// variable draft lengths `L_b`, optional host-provided draft support, and
+/// both sparse (`max_top_k <= 64`) and dense (`max_top_k > 64`) paths.
+pub fn computeBatchRounds(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    requests: []const BatchRoundRequest,
+    next_key: Array,
+    out_results: []RoundResult,
+) !void {
+    const b_u = requests.len;
+    std.debug.assert(out_results.len == b_u);
+    if (b_u == 0) return;
+    for (out_results) |*r| r.* = .{ .k = 0, .next_token = 0, .used = false };
+
+    if (b_u == 1) {
+        const req = requests[0];
+        out_results[0] = try computeRoundInternal(
+            allocator,
+            ctx,
+            req.target_rows,
+            req.draft_rows,
+            req.drafts,
+            req.uniforms,
+            req.shape,
+            req.draft_support_ids,
+            req.draft_support_logq,
+            next_key,
+        );
+        return;
+    }
+
+    const first = requests[0];
+    if (first.target_rows.len == 0 or first.target_rows[0].ndim() != 1) return;
+    const target_dtype = first.target_rows[0].dtype();
+    if (target_dtype != .float32 and target_dtype != .bfloat16) return;
+    const v: i32 = first.target_rows[0].shape()[0];
+    if (v <= 0) return;
+
+    var l_max: usize = 0;
+    var max_top_k: usize = 0;
+    var all_have_valid_support = true;
+    var all_have_draft_rows = true;
+
+    for (requests) |req| {
+        const l = req.drafts.len;
+        if (l == 0 or req.target_rows.len != l + 1 or req.uniforms.len != l or
+            !std.math.isFinite(req.shape.temperature) or req.shape.temperature <= 0 or req.shape.top_k == 0 or
+            !std.math.isFinite(req.shape.top_p) or req.shape.top_p <= 0 or req.shape.top_p > 1)
+        {
+            return;
+        }
+        for (req.uniforms) |u| {
+            if (!std.math.isFinite(u) or u < 0 or u > 1) return;
+        }
+        for (req.drafts) |d| {
+            if (d >= @as(u32, @intCast(v))) return;
+        }
+        for (req.target_rows) |row| {
+            if (row.ndim() != 1 or row.shape()[0] != v or row.dtype() != target_dtype) return;
+        }
+        const valid_sup = req.shape.top_k <= 64 and req.draft_support_ids != null and req.draft_support_logq != null and
+            validDraftSupport(req.draft_support_ids.?, req.draft_support_logq.?, l, v, req.shape.top_k);
+        if (!valid_sup) all_have_valid_support = false;
+        if (req.draft_rows.len != l) {
+            all_have_draft_rows = false;
+        } else {
+            for (req.draft_rows) |row| {
+                if (row.ndim() != 1 or row.shape()[0] != v or row.dtype() != .float32) {
+                    all_have_draft_rows = false;
+                    break;
+                }
+            }
+        }
+        if (!valid_sup and !all_have_draft_rows) return;
+        l_max = @max(l_max, l);
+        max_top_k = @max(max_top_k, req.shape.top_k);
+    }
+
+    if (max_top_k <= 64) {
+        if (!all_have_valid_support and !all_have_draft_rows) return;
+        return computeBatchRoundsSparse(allocator, ctx, requests, l_max, v, all_have_valid_support, next_key, out_results);
+    }
+    if (!all_have_draft_rows) return;
+    return computeBatchRoundsDense(allocator, ctx, requests, l_max, v, next_key, out_results);
+}
+
+fn computeBatchRoundsSparse(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    requests: []const BatchRoundRequest,
+    l_max: usize,
+    v: i32,
+    use_host_draft_support: bool,
+    next_key: Array,
+    out_results: []RoundResult,
+) !void {
+    const b_u = requests.len;
+    const bi: i32 = @intCast(b_u);
+    const lmi: i32 = @intCast(l_max);
+    const t_rows_total = b_u * (l_max + 1);
+
+    const flat_target_rows = try allocator.alloc(Array, t_rows_total);
+    defer allocator.free(flat_target_rows);
+    const flat_target_shapes = try allocator.alloc(SamplingShape, t_rows_total);
+    defer allocator.free(flat_target_shapes);
+    for (requests, 0..) |req, b| {
+        const base = b * (l_max + 1);
+        const l = req.drafts.len;
+        for (0..l) |j| {
+            flat_target_rows[base + j] = req.target_rows[j];
+            flat_target_shapes[base + j] = req.shape;
+        }
+        for (l..l_max) |j| {
+            flat_target_rows[base + j] = req.target_rows[l];
+            flat_target_shapes[base + j] = req.shape;
+        }
+        flat_target_rows[base + l_max] = req.target_rows[l];
+        flat_target_shapes[base + l_max] = req.shape;
+    }
+
+    const t_cat = try shape_mod.concatenateAxis(ctx, flat_target_rows, 0);
+    defer t_cat.deinit();
+    const t_mat = try ops.reshape(ctx, t_cat, &[_]i32{ @intCast(t_rows_total), v });
+    defer t_mat.deinit();
+    const target_sup = try selectTargetSupportPerRow(allocator, ctx, t_mat, flat_target_shapes);
+    defer target_sup.ids.deinit();
+    defer target_sup.logp.deinit();
+    const k_max: i32 = target_sup.ids.shape()[1];
+    const k_max_u: usize = @intCast(k_max);
+
+    const draft_sup: TargetSupport = if (use_host_draft_support) blk_sup: {
+        const total_elems = b_u * l_max * k_max_u;
+        const ids_buf = try allocator.alloc(i32, total_elems);
+        defer allocator.free(ids_buf);
+        const logq_buf = try allocator.alloc(f32, total_elems);
+        defer allocator.free(logq_buf);
+        @memset(ids_buf, -1);
+        @memset(logq_buf, -std.math.inf(f32));
+        for (requests, 0..) |req, b| {
+            const l = req.drafts.len;
+            const k_b = @min(req.shape.top_k, @as(usize, @intCast(v)));
+            const src_ids = req.draft_support_ids.?;
+            const src_logq = req.draft_support_logq.?;
+            for (0..l) |j| {
+                const dst_off = (b * l_max + j) * k_max_u;
+                const src_off = j * k_b;
+                for (0..k_b) |c_idx| {
+                    ids_buf[dst_off + c_idx] = @intCast(src_ids[src_off + c_idx]);
+                    logq_buf[dst_off + c_idx] = src_logq[src_off + c_idx];
+                }
+            }
+        }
+        const d_ids = try Array.fromData(allocator, i32, ids_buf, &[_]i32{ bi, lmi, k_max });
+        errdefer d_ids.deinit();
+        const d_logq = try Array.fromData(allocator, f32, logq_buf, &[_]i32{ bi, lmi, k_max });
+        break :blk_sup .{ .ids = d_ids, .logp = d_logq };
+    } else blk_rows: {
+        const d_rows_total = b_u * l_max;
+        const flat_draft_rows = try allocator.alloc(Array, d_rows_total);
+        defer allocator.free(flat_draft_rows);
+        const flat_draft_shapes = try allocator.alloc(SamplingShape, d_rows_total);
+        defer allocator.free(flat_draft_shapes);
+        for (requests, 0..) |req, b| {
+            const base = b * l_max;
+            const l = req.drafts.len;
+            for (0..l) |j| {
+                flat_draft_rows[base + j] = req.draft_rows[j];
+                flat_draft_shapes[base + j] = req.shape;
+            }
+            for (l..l_max) |j| {
+                flat_draft_rows[base + j] = req.draft_rows[0];
+                flat_draft_shapes[base + j] = req.shape;
+            }
+        }
+        const d_cat = try shape_mod.concatenateAxis(ctx, flat_draft_rows, 0);
+        defer d_cat.deinit();
+        const d_mat = try ops.reshape(ctx, d_cat, &[_]i32{ @intCast(d_rows_total), v });
+        defer d_mat.deinit();
+        const raw_sup = try selectTargetSupportPerRow(allocator, ctx, d_mat, flat_draft_shapes);
+        defer raw_sup.ids.deinit();
+        defer raw_sup.logp.deinit();
+        const d_ids = try ops.reshape(ctx, raw_sup.ids, &[_]i32{ bi, lmi, k_max });
+        errdefer d_ids.deinit();
+        const d_logq = try ops.reshape(ctx, raw_sup.logp, &[_]i32{ bi, lmi, k_max });
+        break :blk_rows .{ .ids = d_ids, .logp = d_logq };
+    };
+    defer draft_sup.ids.deinit();
+    defer draft_sup.logp.deinit();
+
+    const t_ids_3d = try ops.reshape(ctx, target_sup.ids, &[_]i32{ bi, lmi + 1, k_max });
+    defer t_ids_3d.deinit();
+    const t_logp_3d = try ops.reshape(ctx, target_sup.logp, &[_]i32{ bi, lmi + 1, k_max });
+    defer t_logp_3d.deinit();
+
+    const p_head = try ops.slice(ctx, t_logp_3d, &[_]i32{ 0, 0, 0 }, &[_]i32{ bi, lmi, k_max }, &[_]i32{ 1, 1, 1 });
+    defer p_head.deinit();
+    const ids_head = try ops.slice(ctx, t_ids_3d, &[_]i32{ 0, 0, 0 }, &[_]i32{ bi, lmi, k_max }, &[_]i32{ 1, 1, 1 });
+    defer ids_head.deinit();
+
+    const drafts_host = try allocator.alloc(i32, b_u * l_max);
+    defer allocator.free(drafts_host);
+    const uniforms_host = try allocator.alloc(f32, b_u * l_max);
+    defer allocator.free(uniforms_host);
+    const lens_host = try allocator.alloc(i32, b_u);
+    defer allocator.free(lens_host);
+    @memset(drafts_host, 0);
+    @memset(uniforms_host, 1.0);
+    for (requests, 0..) |req, b| {
+        const l = req.drafts.len;
+        lens_host[b] = @intCast(l);
+        for (0..l) |j| {
+            drafts_host[b * l_max + j] = @intCast(req.drafts[j]);
+            uniforms_host[b * l_max + j] = req.uniforms[j];
+        }
+    }
+
+    const drafts_3d = try Array.fromData(allocator, i32, drafts_host, &[_]i32{ bi, lmi, 1 });
+    defer drafts_3d.deinit();
+    const uniforms_2d = try Array.fromData(allocator, f32, uniforms_host, &[_]i32{ bi, lmi });
+    defer uniforms_2d.deinit();
+    const lens_1d = try Array.fromData(allocator, i32, lens_host, &[_]i32{bi});
+    defer lens_1d.deinit();
+    const lens_2d = try ops.reshape(ctx, lens_1d, &[_]i32{ bi, 1 });
+    defer lens_2d.deinit();
+
+    const zero = try ops.scalarF32(ctx, 0.0);
+    defer zero.deinit();
+    const neg_inf = try ops.scalarF32(ctx, -std.math.inf(f32));
+    defer neg_inf.deinit();
+
+    const p_hit = try comparison.equal(ctx, ids_head, drafts_3d);
+    defer p_hit.deinit();
+    const p_any_hit = try comparison.anyAxis(ctx, p_hit, -1, false);
+    defer p_any_hit.deinit();
+    const q_hit = try comparison.equal(ctx, draft_sup.ids, drafts_3d);
+    defer q_hit.deinit();
+    const q_any_hit = try comparison.anyAxis(ctx, q_hit, -1, false);
+    defer q_any_hit.deinit();
+
+    const p_matching_lp = try ops.where(ctx, p_hit, p_head, zero);
+    defer p_matching_lp.deinit();
+    const p_matched_sum = try reduce.sumAxis(ctx, p_matching_lp, -1, false);
+    defer p_matched_sum.deinit();
+    const p_at = try ops.where(ctx, p_any_hit, p_matched_sum, neg_inf);
+    defer p_at.deinit();
+
+    const q_matching_lp = try ops.where(ctx, q_hit, draft_sup.logp, zero);
+    defer q_matching_lp.deinit();
+    const q_matched_sum = try reduce.sumAxis(ctx, q_matching_lp, -1, false);
+    defer q_matched_sum.deinit();
+    const q_at = try ops.where(ctx, q_any_hit, q_matched_sum, neg_inf);
+    defer q_at.deinit();
+
+    const ratio = try ops.subtract(ctx, p_at, q_at);
+    defer ratio.deinit();
+    const log_uniforms = try ops.log(ctx, uniforms_2d);
+    defer log_uniforms.deinit();
+    const ratio_nonnegative = try comparison.greaterEqual(ctx, ratio, zero);
+    defer ratio_nonnegative.deinit();
+    const stochastic_accept = try comparison.less(ctx, log_uniforms, ratio);
+    defer stochastic_accept.deinit();
+    const ratio_accept = try comparison.logicalOr(ctx, ratio_nonnegative, stochastic_accept);
+    defer ratio_accept.deinit();
+    const either_hit = try comparison.logicalOr(ctx, p_any_hit, q_any_hit);
+    defer either_hit.deinit();
+    const accepted_raw = try comparison.logicalAnd(ctx, ratio_accept, either_hit);
+    defer accepted_raw.deinit();
+
+    const pos_ids = try ops.arange(ctx, 0, lmi, 1, .int32);
+    defer pos_ids.deinit();
+    const pos_ids_2d = try ops.reshape(ctx, pos_ids, &[_]i32{ 1, lmi });
+    defer pos_ids_2d.deinit();
+    const pos_valid = try comparison.less(ctx, pos_ids_2d, lens_2d);
+    defer pos_valid.deinit();
+    const accepted = try comparison.logicalAnd(ctx, accepted_raw, pos_valid);
+    defer accepted.deinit();
+
+    const accepted_i32 = try ops.astype(ctx, accepted, .int32);
+    defer accepted_i32.deinit();
+    const accepted_prefix = try reduce.cumprod(ctx, accepted_i32, 1, false, true);
+    defer accepted_prefix.deinit();
+    const k_1d = try reduce.sumAxis(ctx, accepted_prefix, 1, false);
+    defer k_1d.deinit();
+
+    const one_i32 = try ops.scalarI32(ctx, 1);
+    defer one_i32.deinit();
+    const last_res_idx = try ops.subtract(ctx, lens_1d, one_i32);
+    defer last_res_idx.deinit();
+    const res_k = try math.minimum(ctx, k_1d, last_res_idx);
+    defer res_k.deinit();
+
+    const sel_t_logp = try gatherBatchRows(ctx, p_head, res_k, k_max);
+    defer sel_t_logp.deinit();
+    const sel_t_ids = try gatherBatchRows(ctx, ids_head, res_k, k_max);
+    defer sel_t_ids.deinit();
+    const sel_d_logp = try gatherBatchRows(ctx, draft_sup.logp, res_k, k_max);
+    defer sel_d_logp.deinit();
+    const sel_d_ids = try gatherBatchRows(ctx, draft_sup.ids, res_k, k_max);
+    defer sel_d_ids.deinit();
+
+    const sel_t_ids_3d = try ops.reshape(ctx, sel_t_ids, &[_]i32{ bi, k_max, 1 });
+    defer sel_t_ids_3d.deinit();
+    const sel_d_ids_3d = try ops.reshape(ctx, sel_d_ids, &[_]i32{ bi, 1, k_max });
+    defer sel_d_ids_3d.deinit();
+    const sup_hit = try comparison.equal(ctx, sel_t_ids_3d, sel_d_ids_3d);
+    defer sup_hit.deinit();
+    const sup_any_hit = try comparison.anyAxis(ctx, sup_hit, -1, false);
+    defer sup_any_hit.deinit();
+    const sel_d_logp_3d = try ops.reshape(ctx, sel_d_logp, &[_]i32{ bi, 1, k_max });
+    defer sel_d_logp_3d.deinit();
+    const sup_matching_lp = try ops.where(ctx, sup_hit, sel_d_logp_3d, zero);
+    defer sup_matching_lp.deinit();
+    const sup_matched_sum = try reduce.sumAxis(ctx, sup_matching_lp, -1, false);
+    defer sup_matched_sum.deinit();
+    const q_at_sup = try ops.where(ctx, sup_any_hit, sup_matched_sum, neg_inf);
+    defer q_at_sup.deinit();
+    const res_dist = try residualDistribution(ctx, sel_t_logp, q_at_sup);
+    defer res_dist.deinit();
+    const res_log = try ops.log(ctx, res_dist);
+    defer res_log.deinit();
+
+    const bonus_logp_3d = try ops.slice(ctx, t_logp_3d, &[_]i32{ 0, lmi, 0 }, &[_]i32{ bi, lmi + 1, k_max }, &[_]i32{ 1, 1, 1 });
+    defer bonus_logp_3d.deinit();
+    const bonus_logp = try ops.reshape(ctx, bonus_logp_3d, &[_]i32{ bi, k_max });
+    defer bonus_logp.deinit();
+    const bonus_ids_3d = try ops.slice(ctx, t_ids_3d, &[_]i32{ 0, lmi, 0 }, &[_]i32{ bi, lmi + 1, k_max }, &[_]i32{ 1, 1, 1 });
+    defer bonus_ids_3d.deinit();
+    const bonus_ids = try ops.reshape(ctx, bonus_ids_3d, &[_]i32{ bi, k_max });
+    defer bonus_ids.deinit();
+
+    const has_res_1d = try comparison.less(ctx, k_1d, lens_1d);
+    defer has_res_1d.deinit();
+    const has_res_2d = try ops.reshape(ctx, has_res_1d, &[_]i32{ bi, 1 });
+    defer has_res_2d.deinit();
+    const final_logp = try ops.where(ctx, has_res_2d, res_log, bonus_logp);
+    defer final_logp.deinit();
+    const final_ids = try ops.where(ctx, has_res_2d, sel_t_ids, bonus_ids);
+    defer final_ids.deinit();
+
+    const next_pos = try random.categorical(ctx, final_logp, -1, next_key);
+    defer next_pos.deinit();
+    const next_pos_i32 = try ops.astype(ctx, next_pos, .int32);
+    defer next_pos_i32.deinit();
+    const next_pos_2d = try ops.reshape(ctx, next_pos_i32, &[_]i32{ bi, 1 });
+    defer next_pos_2d.deinit();
+    const next_tok_2d = try shape_mod.takeAlongAxis(ctx, final_ids, next_pos_2d, -1);
+    defer next_tok_2d.deinit();
+    const k_2d = try ops.reshape(ctx, k_1d, &[_]i32{ bi, 1 });
+    defer k_2d.deinit();
+
+    const packed_out = try shape_mod.concatenateAxis(ctx, &[_]Array{ k_2d, next_tok_2d }, 1);
+    defer packed_out.deinit();
+    const data = packed_out.dataSlice(i32) catch return;
+    if (data.len != b_u * 2) return;
+    for (0..b_u) |b| {
+        out_results[b] = decodeRoundData(data[b * 2 .. b * 2 + 2], requests[b].drafts.len);
+    }
+}
+
+fn computeBatchRoundsDense(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    requests: []const BatchRoundRequest,
+    l_max: usize,
+    v: i32,
+    next_key: Array,
+    out_results: []RoundResult,
+) !void {
+    const b_u = requests.len;
+    const bi: i32 = @intCast(b_u);
+    const lmi: i32 = @intCast(l_max);
+    const t_rows_total = b_u * (l_max + 1);
+    const d_rows_total = b_u * l_max;
+
+    const flat_target_rows = try allocator.alloc(Array, t_rows_total);
+    defer allocator.free(flat_target_rows);
+    const flat_target_shapes = try allocator.alloc(SamplingShape, t_rows_total);
+    defer allocator.free(flat_target_shapes);
+    const flat_draft_rows = try allocator.alloc(Array, d_rows_total);
+    defer allocator.free(flat_draft_rows);
+    const flat_draft_shapes = try allocator.alloc(SamplingShape, d_rows_total);
+    defer allocator.free(flat_draft_shapes);
+
+    for (requests, 0..) |req, b| {
+        const t_base = b * (l_max + 1);
+        const d_base = b * l_max;
+        const l = req.drafts.len;
+        for (0..l) |j| {
+            flat_target_rows[t_base + j] = req.target_rows[j];
+            flat_target_shapes[t_base + j] = req.shape;
+            flat_draft_rows[d_base + j] = req.draft_rows[j];
+            flat_draft_shapes[d_base + j] = req.shape;
+        }
+        for (l..l_max) |j| {
+            flat_target_rows[t_base + j] = req.target_rows[l];
+            flat_target_shapes[t_base + j] = req.shape;
+            flat_draft_rows[d_base + j] = req.draft_rows[0];
+            flat_draft_shapes[d_base + j] = req.shape;
+        }
+        flat_target_rows[t_base + l_max] = req.target_rows[l];
+        flat_target_shapes[t_base + l_max] = req.shape;
+    }
+
+    const t_cat = try shape_mod.concatenateAxis(ctx, flat_target_rows, 0);
+    defer t_cat.deinit();
+    const t_mat = try ops.reshape(ctx, t_cat, &[_]i32{ @intCast(t_rows_total), v });
+    defer t_mat.deinit();
+    const t_sup = try selectTargetSupportPerRow(allocator, ctx, t_mat, flat_target_shapes);
+    defer t_sup.ids.deinit();
+    defer t_sup.logp.deinit();
+    const p_lp_2d = try scatterSupportToDense(allocator, ctx, t_sup, v);
+    defer p_lp_2d.deinit();
+    const p_lp_3d = try ops.reshape(ctx, p_lp_2d, &[_]i32{ bi, lmi + 1, v });
+    defer p_lp_3d.deinit();
+
+    const d_cat = try shape_mod.concatenateAxis(ctx, flat_draft_rows, 0);
+    defer d_cat.deinit();
+    const d_mat = try ops.reshape(ctx, d_cat, &[_]i32{ @intCast(d_rows_total), v });
+    defer d_mat.deinit();
+    const d_sup = try selectTargetSupportPerRow(allocator, ctx, d_mat, flat_draft_shapes);
+    defer d_sup.ids.deinit();
+    defer d_sup.logp.deinit();
+    const q_lp_2d = try scatterSupportToDense(allocator, ctx, d_sup, v);
+    defer q_lp_2d.deinit();
+    const q_lp_3d = try ops.reshape(ctx, q_lp_2d, &[_]i32{ bi, lmi, v });
+    defer q_lp_3d.deinit();
+
+    const p_head = try ops.slice(ctx, p_lp_3d, &[_]i32{ 0, 0, 0 }, &[_]i32{ bi, lmi, v }, &[_]i32{ 1, 1, 1 });
+    defer p_head.deinit();
+
+    const drafts_host = try allocator.alloc(i32, b_u * l_max);
+    defer allocator.free(drafts_host);
+    const uniforms_host = try allocator.alloc(f32, b_u * l_max);
+    defer allocator.free(uniforms_host);
+    const lens_host = try allocator.alloc(i32, b_u);
+    defer allocator.free(lens_host);
+    @memset(drafts_host, 0);
+    @memset(uniforms_host, 1.0);
+    for (requests, 0..) |req, b| {
+        const l = req.drafts.len;
+        lens_host[b] = @intCast(l);
+        for (0..l) |j| {
+            drafts_host[b * l_max + j] = @intCast(req.drafts[j]);
+            uniforms_host[b * l_max + j] = req.uniforms[j];
+        }
+    }
+
+    const drafts_3d = try Array.fromData(allocator, i32, drafts_host, &[_]i32{ bi, lmi, 1 });
+    defer drafts_3d.deinit();
+    const uniforms_2d = try Array.fromData(allocator, f32, uniforms_host, &[_]i32{ bi, lmi });
+    defer uniforms_2d.deinit();
+    const lens_1d = try Array.fromData(allocator, i32, lens_host, &[_]i32{bi});
+    defer lens_1d.deinit();
+    const lens_2d = try ops.reshape(ctx, lens_1d, &[_]i32{ bi, 1 });
+    defer lens_2d.deinit();
+
+    const p_at_3d = try shape_mod.takeAlongAxis(ctx, p_head, drafts_3d, -1);
+    defer p_at_3d.deinit();
+    const p_at = try ops.reshape(ctx, p_at_3d, &[_]i32{ bi, lmi });
+    defer p_at.deinit();
+    const q_at_3d = try shape_mod.takeAlongAxis(ctx, q_lp_3d, drafts_3d, -1);
+    defer q_at_3d.deinit();
+    const q_at = try ops.reshape(ctx, q_at_3d, &[_]i32{ bi, lmi });
+    defer q_at.deinit();
+
+    const zero = try ops.scalarF32(ctx, 0.0);
+    defer zero.deinit();
+    const ratio = try ops.subtract(ctx, p_at, q_at);
+    defer ratio.deinit();
+    const log_uniforms = try ops.log(ctx, uniforms_2d);
+    defer log_uniforms.deinit();
+    const ratio_nonnegative = try comparison.greaterEqual(ctx, ratio, zero);
+    defer ratio_nonnegative.deinit();
+    const stochastic_accept = try comparison.less(ctx, log_uniforms, ratio);
+    defer stochastic_accept.deinit();
+    const accepted_raw = try comparison.logicalOr(ctx, ratio_nonnegative, stochastic_accept);
+    defer accepted_raw.deinit();
+
+    const pos_ids = try ops.arange(ctx, 0, lmi, 1, .int32);
+    defer pos_ids.deinit();
+    const pos_ids_2d = try ops.reshape(ctx, pos_ids, &[_]i32{ 1, lmi });
+    defer pos_ids_2d.deinit();
+    const pos_valid = try comparison.less(ctx, pos_ids_2d, lens_2d);
+    defer pos_valid.deinit();
+    const accepted = try comparison.logicalAnd(ctx, accepted_raw, pos_valid);
+    defer accepted.deinit();
+
+    const accepted_i32 = try ops.astype(ctx, accepted, .int32);
+    defer accepted_i32.deinit();
+    const accepted_prefix = try reduce.cumprod(ctx, accepted_i32, 1, false, true);
+    defer accepted_prefix.deinit();
+    const k_1d = try reduce.sumAxis(ctx, accepted_prefix, 1, false);
+    defer k_1d.deinit();
+
+    const one_i32 = try ops.scalarI32(ctx, 1);
+    defer one_i32.deinit();
+    const last_res_idx = try ops.subtract(ctx, lens_1d, one_i32);
+    defer last_res_idx.deinit();
+    const res_k = try math.minimum(ctx, k_1d, last_res_idx);
+    defer res_k.deinit();
+
+    const sel_p = try gatherBatchRows(ctx, p_head, res_k, v);
+    defer sel_p.deinit();
+    const sel_q = try gatherBatchRows(ctx, q_lp_3d, res_k, v);
+    defer sel_q.deinit();
+    const res_dist = try residualDistribution(ctx, sel_p, sel_q);
+    defer res_dist.deinit();
+    const res_log = try ops.log(ctx, res_dist);
+    defer res_log.deinit();
+
+    const bonus_3d = try ops.slice(ctx, p_lp_3d, &[_]i32{ 0, lmi, 0 }, &[_]i32{ bi, lmi + 1, v }, &[_]i32{ 1, 1, 1 });
+    defer bonus_3d.deinit();
+    const bonus_2d = try ops.reshape(ctx, bonus_3d, &[_]i32{ bi, v });
+    defer bonus_2d.deinit();
+
+    const has_res_1d = try comparison.less(ctx, k_1d, lens_1d);
+    defer has_res_1d.deinit();
+    const has_res_2d = try ops.reshape(ctx, has_res_1d, &[_]i32{ bi, 1 });
+    defer has_res_2d.deinit();
+    const final_logp = try ops.where(ctx, has_res_2d, res_log, bonus_2d);
+    defer final_logp.deinit();
+
+    const sampled_tok = try random.categorical(ctx, final_logp, -1, next_key);
+    defer sampled_tok.deinit();
+    const next_tok_i32 = try ops.astype(ctx, sampled_tok, .int32);
+    defer next_tok_i32.deinit();
+    const next_tok_2d = try ops.reshape(ctx, next_tok_i32, &[_]i32{ bi, 1 });
+    defer next_tok_2d.deinit();
+    const k_2d = try ops.reshape(ctx, k_1d, &[_]i32{ bi, 1 });
+    defer k_2d.deinit();
+
+    const packed_out = try shape_mod.concatenateAxis(ctx, &[_]Array{ k_2d, next_tok_2d }, 1);
+    defer packed_out.deinit();
+    const data = packed_out.dataSlice(i32) catch return;
+    if (data.len != b_u * 2) return;
+    for (0..b_u) |b| {
+        out_results[b] = decodeRoundData(data[b * 2 .. b * 2 + 2], requests[b].drafts.len);
+    }
 }
 
 const benchmark_l = 7;
@@ -1787,5 +2540,53 @@ pub fn runBenchmark(
     try printBenchmarkSamples(allocator, writer, "complete new round: joint sparse selected-row computeRound", &complete_samples);
     try timeCompleteRound(&complete_samples, ReusedRoundCall{ .fixture = &fixture, .ctx = ctx });
     try printBenchmarkSamples(allocator, writer, "complete reused round: computeRoundWithDraftSupport (host-slice upload included; sampler excluded)", &complete_samples);
+
+    // Multi-request batch benchmark: serial B * computeRoundWithDraftSupport vs
+    // single-pass vectorized computeBatchRounds (B=2, 4, 8) with one [B, 2] readback.
+    for ([_]usize{ 2, 4, 8 }) |batch_b| {
+        const reqs = try allocator.alloc(BatchRoundRequest, batch_b);
+        defer allocator.free(reqs);
+        const out_res = try allocator.alloc(RoundResult, batch_b);
+        defer allocator.free(out_res);
+        for (reqs) |*r| {
+            r.* = .{
+                .target_rows = &target_storage,
+                .draft_rows = &draft_storage,
+                .drafts = &drafts,
+                .uniforms = &uniforms,
+                .shape = shape,
+                .draft_support_ids = draft_support_ids,
+                .draft_support_logq = draft_support_logq,
+            };
+        }
+        // Warmup
+        for (reqs) |r| {
+            _ = try computeRoundWithDraftSupport(allocator, ctx, r.target_rows, r.draft_rows, r.drafts, r.uniforms, r.shape, r.draft_support_ids.?, r.draft_support_logq.?, next_key);
+        }
+        try computeBatchRounds(allocator, ctx, reqs, next_key, out_res);
+
+        var serial_samples = [_]f64{0.0} ** benchmark_samples;
+        var batch_samples = [_]f64{0.0} ** benchmark_samples;
+        for (0..benchmark_samples) |s_idx| {
+            const t0 = monotonicNs();
+            for (reqs) |r| {
+                const rr = try computeRoundWithDraftSupport(allocator, ctx, r.target_rows, r.draft_rows, r.drafts, r.uniforms, r.shape, r.draft_support_ids.?, r.draft_support_logq.?, next_key);
+                if (!rr.used or rr.k != benchmark_l) return error.UnexpectedBenchmarkVerdict;
+            }
+            const t1 = monotonicNs();
+            serial_samples[s_idx] = @as(f64, @floatFromInt(t1 - t0)) / 1e6;
+
+            const t2 = monotonicNs();
+            try computeBatchRounds(allocator, ctx, reqs, next_key, out_res);
+            const t3 = monotonicNs();
+            for (out_res) |rr| {
+                if (!rr.used or rr.k != benchmark_l) return error.UnexpectedBenchmarkVerdict;
+            }
+            batch_samples[s_idx] = @as(f64, @floatFromInt(t3 - t2)) / 1e6;
+        }
+        var label_buf: [96]u8 = undefined;
+        try printBenchmarkSamples(allocator, writer, try std.fmt.bufPrint(&label_buf, "B={d} serial loop ({d}x computeRoundWithDraftSupport)", .{ batch_b, batch_b }), &serial_samples);
+        try printBenchmarkSamples(allocator, writer, try std.fmt.bufPrint(&label_buf, "B={d} vectorized computeBatchRounds (1 pass, 1 readback)", .{batch_b}), &batch_samples);
+    }
     try writer.flush();
 }

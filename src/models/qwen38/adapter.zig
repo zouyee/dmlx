@@ -2746,6 +2746,28 @@ pub const Qwen38VTableAdapter = struct {
             );
         }
         const lg = v.ensureLogits();
+        const pair_batch_ok = (self.pair_len_a == v.s_a and self.pair_len_b == v.s_b) and
+            (temp_a <= 0.0 or (top_k_a > 0 and top_k_a <= 64 and top_p_a > 0.0 and top_p_a <= 1.0)) and
+            (temp_b <= 0.0 or (top_k_b > 0 and top_k_b <= 64 and top_p_b > 0.0 and top_p_b <= 1.0));
+        if (pair_batch_ok) {
+            return accept_gpu.sampleTargetRowsKeyedBatchGpu(
+                self.allocator,
+                self.model.ctx,
+                lg,
+                &[_]accept_gpu.KeyedRowGroup{
+                    .{
+                        .shape = .{ .temperature = temp_a, .top_p = top_p_a, .top_k = top_k_a },
+                        .seed = seed_a,
+                        .positions = self.pair_positions_a[0..self.pair_len_a],
+                    },
+                    .{
+                        .shape = .{ .temperature = temp_b, .top_p = top_p_b, .top_k = top_k_b },
+                        .seed = seed_b,
+                        .positions = self.pair_positions_b[0..self.pair_len_b],
+                    },
+                },
+            );
+        }
         const s_a: i32 = @intCast(v.s_a);
         const vocab: i32 = lg.shape()[2];
         var lg_a = try ops.slice(self.model.ctx, lg, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, s_a, vocab }, &[_]i32{ 1, 1, 1 });

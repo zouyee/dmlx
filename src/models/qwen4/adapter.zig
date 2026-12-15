@@ -1970,26 +1970,37 @@ const Qwen4VTableAdapter = struct {
             v.logits = try self.model.lm_head.apply(self.model.ctx, h_arr);
         }
         const lg = v.logits orelse return error.MissingLogits;
-        // Fast path: when both slots share (temperature, top_p, top_k), run ONE
-        // vocab-wide top-k/top-p filter over [s_a + s_b, V] (saves ~4 ms/round!).
-        if (temp_a > 0.0 and temp_a == temp_b and top_p_a == top_p_b and top_k_a == top_k_b) {
-            return accept_gpu.sampleTargetRowsKeyedPairGpu(
-                self.allocator,
-                self.model.ctx,
-                lg,
-                .{ .temperature = temp_a, .top_p = top_p_a, .top_k = top_k_a },
-                seed_a,
-                self.df2_tree_positions[0..self.df2_tree_len],
-                seed_b,
-                self.df2_tree_positions_b[0..self.df2_tree_len_b],
-            );
-        }
         if (temp_a <= 0.0 and temp_b <= 0.0) {
             var ids = try reduce_mod.argmaxAxis(self.model.ctx, lg, 2, false);
             defer ids.deinit();
             var flat = try ops.reshape(self.model.ctx, ids, &[_]i32{lg.shape()[1]});
             defer flat.deinit();
             return ops.astype(self.model.ctx, flat, .int32);
+        }
+        // Unified single-pass vocab-wide top-k/top-p filter over [s_a + s_b, V]
+        // for both homogeneous and heterogeneous (temperature, top_p, top_k) pairs
+        // (including mixed greedy + sampled slots).
+        const pair_batch_ok = (self.df2_tree_len == v.s_a and self.df2_tree_len_b == v.s_b) and
+            (temp_a <= 0.0 or (top_k_a > 0 and top_k_a <= 64 and top_p_a > 0.0 and top_p_a <= 1.0)) and
+            (temp_b <= 0.0 or (top_k_b > 0 and top_k_b <= 64 and top_p_b > 0.0 and top_p_b <= 1.0));
+        if (pair_batch_ok) {
+            return accept_gpu.sampleTargetRowsKeyedBatchGpu(
+                self.allocator,
+                self.model.ctx,
+                lg,
+                &[_]accept_gpu.KeyedRowGroup{
+                    .{
+                        .shape = .{ .temperature = temp_a, .top_p = top_p_a, .top_k = top_k_a },
+                        .seed = seed_a,
+                        .positions = self.df2_tree_positions[0..self.df2_tree_len],
+                    },
+                    .{
+                        .shape = .{ .temperature = temp_b, .top_p = top_p_b, .top_k = top_k_b },
+                        .seed = seed_b,
+                        .positions = self.df2_tree_positions_b[0..self.df2_tree_len_b],
+                    },
+                },
+            );
         }
         const s_a: i32 = @intCast(v.s_a);
         const s_tot: i32 = @intCast(v.s_a + v.s_b);
