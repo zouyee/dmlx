@@ -261,6 +261,7 @@ fn formatIncrementalTurn(
     close_prev_assistant: bool,
     image_block: ?[]const u8,
     user_text: []const u8,
+    skip_thinking: bool,
 ) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
@@ -279,6 +280,9 @@ fn formatIncrementalTurn(
                 try out.appendSlice(allocator, if (user_text.len > 0) user_text else "Observe the updated screen and output the next action.");
                 try out.appendSlice(allocator, "<|end_message|>");
             }
+            if (skip_thinking) {
+                try out.appendSlice(allocator, "<|message_model|><|content_text|>");
+            }
         },
         else => {
             if (close_prev_assistant) {
@@ -289,6 +293,35 @@ fn formatIncrementalTurn(
             try out.appendSlice(allocator, if (user_text.len > 0) user_text else "Observe the updated screen and output the next action.");
             try out.appendSlice(allocator, "<|im_end|>\n<|im_start|>assistant\n");
         },
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Strip Inkling internal message/content control tokens from streamed text deltas
+/// so clients receive clean action text/JSON directly.
+fn stripControlTokens(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    const markers = [_][]const u8{
+        "<|message_model|>",
+        "<|content_text|>",
+        "<|end_message|>",
+        "<|content_model_end_sampling|>",
+    };
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < input.len) {
+        var matched = false;
+        for (markers) |m| {
+            if (std.mem.startsWith(u8, input[i..], m)) {
+                i += m.len;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            try out.append(allocator, input[i]);
+            i += 1;
+        }
     }
     return out.toOwnedSlice(allocator);
 }
@@ -356,12 +389,15 @@ fn buildTurnPrompt(
     var tokens_list = std.ArrayList(u32).empty;
     errdefer tokens_list.deinit(allocator);
 
+    const skip_thinking = state.chat_template.template_type == .inkling and
+        std.mem.eql(u8, session.reasoning_effort, "none");
+
     if (want_continue) {
         if (session.last_emitted_token) |lt| {
             try tokens_list.append(allocator, lt);
         }
         const close_prev = !session.last_was_stopped;
-        const turn_str = try formatIncrementalTurn(allocator, state.chat_template.template_type, close_prev, image_block, user_text);
+        const turn_str = try formatIncrementalTurn(allocator, state.chat_template.template_type, close_prev, image_block, user_text, skip_thinking);
         defer allocator.free(turn_str);
         const enc = try state.tokenizer_strategy.encode(turn_str, false, allocator);
         defer allocator.free(enc);
@@ -379,7 +415,12 @@ fn buildTurnPrompt(
             .{ .role = "system", .content = sys_text },
             .{ .role = "user", .content = user_buf.items, .has_vision = image_block != null },
         };
-        const prompt_str = try state.chat_template.applyWithOptions(&msgs, true, session.reasoning_effort, null);
+        const base_prompt = try state.chat_template.applyWithOptions(&msgs, true, session.reasoning_effort, null);
+        defer allocator.free(base_prompt);
+        const prompt_str = if (skip_thinking)
+            try std.mem.concat(allocator, u8, &.{ base_prompt, "<|message_model|><|content_text|>" })
+        else
+            try allocator.dupe(u8, base_prompt);
         defer allocator.free(prompt_str);
         const enc = try state.tokenizer_strategy.encode(prompt_str, false, allocator);
         defer allocator.free(enc);
@@ -475,22 +516,26 @@ fn runRealtimeResponse(
     while (true) {
         if (req.completion.tryGetToken(io)) |ev| {
             if (ev.token_text.len > 0) {
-                if (first_token_ns == 0) first_token_ns = monotonicNs();
-                try generated_text.appendSlice(allocator, ev.token_text);
-                var esc = std.ArrayList(u8).empty;
-                defer esc.deinit(allocator);
-                try utils_mod.jsonEscapeInto(&esc, allocator, ev.token_text);
-                const delta_ev = try std.fmt.allocPrint(
-                    allocator,
-                    "{{\"type\":\"response.text.delta\",\"response_id\":\"resp_{d}\",\"delta\":\"{s}\"}}",
-                    .{ resp_id, esc.items },
-                );
-                defer allocator.free(delta_ev);
-                ws.writeTextFrame(fd, io, delta_ev) catch {
-                    peer_closed.* = true;
-                    req.requestCancel();
-                    break;
-                };
+                const clean = try stripControlTokens(allocator, ev.token_text);
+                defer allocator.free(clean);
+                if (clean.len > 0) {
+                    if (first_token_ns == 0) first_token_ns = monotonicNs();
+                    try generated_text.appendSlice(allocator, clean);
+                    var esc = std.ArrayList(u8).empty;
+                    defer esc.deinit(allocator);
+                    try utils_mod.jsonEscapeInto(&esc, allocator, clean);
+                    const delta_ev = try std.fmt.allocPrint(
+                        allocator,
+                        "{{\"type\":\"response.text.delta\",\"response_id\":\"resp_{d}\",\"delta\":\"{s}\"}}",
+                        .{ resp_id, esc.items },
+                    );
+                    defer allocator.free(delta_ev);
+                    ws.writeTextFrame(fd, io, delta_ev) catch {
+                        peer_closed.* = true;
+                        req.requestCancel();
+                        break;
+                    };
+                }
             }
             if (ev.is_final) {
                 if (ev.finish_reason) |fr| finish_reason = fr;
@@ -686,19 +731,23 @@ pub fn handleRealtimeConnection(
 
 test "formatIncrementalTurn produces exact Inkling continuation markup" {
     const allocator = std.testing.allocator;
-    const t1 = try formatIncrementalTurn(allocator, .inkling, true, "<|content_image|><|unused_200054|>", "click Save");
+    const t1 = try formatIncrementalTurn(allocator, .inkling, true, "<|content_image|><|unused_200054|>", "click Save", true);
     defer allocator.free(t1);
     try std.testing.expectEqualStrings(
-        "<|end_message|><|content_model_end_sampling|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_text|>click Save<|end_message|>",
+        "<|end_message|><|content_model_end_sampling|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_text|>click Save<|end_message|><|message_model|><|content_text|>",
         t1,
     );
 
-    const t2 = try formatIncrementalTurn(allocator, .inkling, false, null, "next step");
+    const t2 = try formatIncrementalTurn(allocator, .inkling, false, null, "next step", false);
     defer allocator.free(t2);
     try std.testing.expectEqualStrings(
         "<|message_user|><|content_text|>next step<|end_message|>",
         t2,
     );
+
+    const cleaned = try stripControlTokens(allocator, "<|message_model|><|content_text|>{\"action\":\"click\"}<|end_message|>");
+    defer allocator.free(cleaned);
+    try std.testing.expectEqualStrings("{\"action\":\"click\"}", cleaned);
 }
 
 test "decodeBase64Image decodes data URL and raw base64" {

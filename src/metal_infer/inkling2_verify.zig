@@ -234,6 +234,9 @@ pub const Ink2PrefillInputs = extern struct {
     compute_logits: i32,
     capture_taps: i32,
     visits: [*]const Ink2VisitStateView,
+    vision_features_bf16: ?*const anyopaque = null,
+    vision_count: i32 = 0,
+    image_token_id: u32 = 0,
 };
 
 pub const Ink2PrefillOutputs = extern struct {

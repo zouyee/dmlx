@@ -276,6 +276,7 @@ typedef struct {
     // Lazy scratch buffers for linear prefill (S <= PF_MAX_L)
     int32_t pf_alloc;
     id<MTLBuffer> pf_emb_raw;
+    id<MTLBuffer> pf_vis_stage;
     id<MTLBuffer> pf_h;
     id<MTLBuffer> pf_prelude_h;
     id<MTLBuffer> pf_normed_res;
@@ -1941,6 +1942,7 @@ static void ensure_pf_scratch(Ink2NativeEngineImpl *eng) {
     id<MTLDevice> dev = eng->dev;
 
     eng->pf_emb_raw = [dev newBufferWithLength:PF_MAX_L * H * 2 options:shared];
+    eng->pf_vis_stage = [dev newBufferWithLength:PF_MAX_L * H * 2 options:shared];
     eng->pf_h = [dev newBufferWithLength:PF_MAX_L * H * 2 options:shared];
     eng->pf_prelude_h = [dev newBufferWithLength:PF_MAX_L * H * 2 options:shared];
     eng->pf_normed_res = [dev newBufferWithLength:PF_MAX_L * H * 4 options:shared];
@@ -2638,6 +2640,36 @@ int inkling2_native_prefill_chunk(
             [enc setBytes:prm length:sizeof(prm) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)S, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(norm_tg, 1, 1)];
+        }
+
+        // 1b. Optional vision feature splice: replace image_token_id rows in pf_h
+        // with pre-computed ViT bf16 features via a single-CB GPU blit pass.
+        if (in->vision_features_bf16 != NULL && in->vision_count > 0) {
+            const int32_t vc = (in->vision_count <= S) ? in->vision_count : S;
+            memcpy([eng->pf_vis_stage contents], in->vision_features_bf16, (size_t)vc * (size_t)H * sizeof(uint16_t));
+            [enc endEncoding];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            int32_t vis_used = 0;
+            int32_t r = 0;
+            while (r < S && vis_used < vc) {
+                if (in->token_ids[r] != in->image_token_id) {
+                    r++;
+                    continue;
+                }
+                int32_t r0 = r;
+                while (r < S && in->token_ids[r] == in->image_token_id && (vis_used + (r - r0)) < vc) {
+                    r++;
+                }
+                const int32_t span = r - r0;
+                [blit copyFromBuffer:eng->pf_vis_stage
+                        sourceOffset:(NSUInteger)vis_used * (NSUInteger)H * 2
+                            toBuffer:eng->pf_h
+                   destinationOffset:(NSUInteger)r0 * (NSUInteger)H * 2
+                                size:(NSUInteger)span * (NSUInteger)H * 2];
+                vis_used += span;
+            }
+            [blit endEncoding];
+            enc = [cb computeCommandEncoder];
         }
 
         Ink2Prof prof;

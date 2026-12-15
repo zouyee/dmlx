@@ -1585,13 +1585,107 @@ pub const Inkling2VTableAdapter = struct {
         return self.mtpPrefillTail(ids, &out, &tap, &tap_consumed);
     }
 
+    fn tryNativePrefillChunked(
+        self: *Inkling2VTableAdapter,
+        ids: []const u32,
+        vision_opt: ?generation.VisionData,
+        reset_state: bool,
+    ) !?generation.MtpStepOut {
+        const eng = self.ink2_native orelse return null;
+        const df2_eng = self.df2_native orelse return null;
+        if (self.dspark != null or ids.len == 0 or ids.len > 512) return null;
+        if (std.c.getenv("DMLX_INKLING2_NO_NATIVE_PREFILL") != null) return null;
+        if (std.c.getenv("DMLX_INKLING2_NO_NATIVE_VERIFY") != null) return null;
+
+        const h_u: usize = self.model.cfg.hidden_size;
+        const image_tok: u32 = self.vision_ops.image_token_id;
+        var vis_contig: ?Array = null;
+        defer if (vis_contig) |a| a.deinit();
+        var vis_ptr: ?[*]const u16 = null;
+        var vis_total: usize = 0;
+        if (vision_opt) |vis| {
+            if (vis.features.dtype() != .bfloat16) return null;
+            const vc = try shape_mod.contiguous(self.model.ctx, vis.features);
+            vis_contig = vc;
+            try vc.eval();
+            const raw = c.c.mlx_array_data_uint8(vc.inner) orelse return null;
+            vis_ptr = @ptrCast(@alignCast(raw));
+            vis_total = @intCast(vc.shape()[0]);
+        }
+
+        if (reset_state) {
+            self.model.active.reset();
+            try self.resetDraftContext();
+            self.req.start_pos = 0;
+            self.req.native_state_synced = false;
+        }
+
+        var off: usize = 0;
+        var vis_consumed: usize = 0;
+        var last_out: ink2_nv.Ink2PrefillOutputs = undefined;
+        while (off < ids.len) {
+            const step: usize = @min(ids.len - off, 64);
+            const is_last = (off + step == ids.len);
+            var chunk_vis: usize = 0;
+            if (vis_ptr != null) {
+                for (ids[off .. off + step]) |id| {
+                    if (id == image_tok) chunk_vis += 1;
+                }
+                if (vis_consumed + chunk_vis > vis_total) return null;
+            }
+            const ready = try self.model.ensureNativeVerifyReady(step, !self.req.native_state_synced);
+            if (!ready) return null;
+            var visits: [48]ink2_nv.Ink2VisitStateView = undefined;
+            if (!self.buildNativeVisitViews(&visits)) return null;
+            const chunk_vis_ptr: ?*const anyopaque = if (chunk_vis > 0)
+                @ptrCast(vis_ptr.? + vis_consumed * h_u)
+            else
+                null;
+            var pin: ink2_nv.Ink2PrefillInputs = .{
+                .token_ids = ids[off..].ptr,
+                .S = @intCast(step),
+                .compute_logits = if (is_last) 1 else 0,
+                .capture_taps = 1,
+                .visits = &visits,
+                .vision_features_bf16 = chunk_vis_ptr,
+                .vision_count = @intCast(chunk_vis),
+                .image_token_id = image_tok,
+            };
+            if (ink2_nv.inkling2_native_prefill_chunk(eng, &pin, &last_out) != 0) return null;
+            for (self.model.active.caches) |*cache| {
+                cache.len += step;
+                cache.offset += step;
+            }
+            self.req.native_state_synced = true;
+            self.req.start_pos += step;
+            vis_consumed += chunk_vis;
+            if (last_out.tap_bf16) |tp| {
+                if (!self.observeRawTapNative(@ptrCast(@alignCast(tp)), step)) return null;
+                if (!is_last) df2_nv.dflash2_native_sync(df2_eng);
+            }
+            off += step;
+        }
+
+        const v_u: usize = self.model.cfg.unpadded_vocab_size;
+        const f_shape = [_]i32{@intCast(v_u)};
+        const lg_ptr: [*]const f32 = @ptrCast(@alignCast(last_out.logits_f32.?));
+        const fl = Array.fromHandle(c.c.mlx_array_new_data(lg_ptr, &f_shape, 1, c.c.MLX_FLOAT32));
+        errdefer fl.deinit();
+        const h_shape = [_]i32{ 1, @intCast(h_u) };
+        const fh = Array.fromHandle(c.c.mlx_array_new_data(last_out.hidden_bf16.?, &h_shape, 2, c.c.MLX_BFLOAT16));
+        return .{ .logits = fl, .hidden = fh };
+    }
+
     pub fn mtpPrefillVision(ctx_ptr: *anyopaque, ids: []const u32, vision: generation.VisionData) anyerror!generation.MtpStepOut {
         const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
         self.syncNativeVerify();
-        self.req.native_state_synced = false;
         self.clearBlock();
+        if (try self.tryNativePrefillChunked(ids, vision, true)) |res| {
+            return res;
+        }
+        self.req.native_state_synced = false;
         try self.resetDraftContext();
         var tap = try inkling2.HiddenTap.init(self.allocator, try self.targetTapIds());
         var tap_consumed = false;
@@ -1610,49 +1704,9 @@ pub const Inkling2VTableAdapter = struct {
         if (ids.len == 0) return error.EmptyPrompt;
         self.syncNativeVerify();
         self.clearBlock();
-
-        // Fast path: single-CB native Metal incremental prefill for short text appends (<= 64 tok).
-        if (ids.len <= 64 and self.ink2_native != null and self.df2_native != null and self.dspark == null and
-            std.c.getenv("DMLX_INKLING2_NO_NATIVE_PREFILL") == null and
-            std.c.getenv("DMLX_INKLING2_NO_NATIVE_VERIFY") == null)
-        {
-            const eng = self.ink2_native.?;
-            const ready = try self.model.ensureNativeVerifyReady(ids.len, !self.req.native_state_synced);
-            if (ready) {
-                var visits: [48]ink2_nv.Ink2VisitStateView = undefined;
-                if (self.buildNativeVisitViews(&visits)) {
-                    var pin: ink2_nv.Ink2PrefillInputs = .{
-                        .token_ids = ids.ptr,
-                        .S = @intCast(ids.len),
-                        .compute_logits = 1,
-                        .capture_taps = 1,
-                        .visits = &visits,
-                    };
-                    var pout: ink2_nv.Ink2PrefillOutputs = undefined;
-                    if (ink2_nv.inkling2_native_prefill_chunk(eng, &pin, &pout) == 0) {
-                        for (self.model.active.caches) |*cache| {
-                            cache.len += ids.len;
-                            cache.offset += ids.len;
-                        }
-                        self.req.native_state_synced = true;
-                        self.req.start_pos += ids.len;
-                        if (pout.tap_bf16) |tp| {
-                            _ = self.observeRawTapNative(@ptrCast(@alignCast(tp)), ids.len);
-                        }
-                        const v_u: usize = self.model.cfg.unpadded_vocab_size;
-                        const h_u: usize = self.model.cfg.hidden_size;
-                        const f_shape = [_]i32{@intCast(v_u)};
-                        const lg_ptr: [*]const f32 = @ptrCast(@alignCast(pout.logits_f32.?));
-                        const fl = Array.fromHandle(c.c.mlx_array_new_data(lg_ptr, &f_shape, 1, c.c.MLX_FLOAT32));
-                        errdefer fl.deinit();
-                        const h_shape = [_]i32{ 1, @intCast(h_u) };
-                        const fh = Array.fromHandle(c.c.mlx_array_new_data(pout.hidden_bf16.?, &h_shape, 2, c.c.MLX_BFLOAT16));
-                        return .{ .logits = fl, .hidden = fh };
-                    }
-                }
-            }
+        if (try self.tryNativePrefillChunked(ids, null, false)) |res| {
+            return res;
         }
-
         self.req.native_state_synced = false;
         var tap = try inkling2.HiddenTap.init(self.allocator, try self.targetTapIds());
         var tap_consumed = false;
@@ -1670,8 +1724,11 @@ pub const Inkling2VTableAdapter = struct {
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
         if (ids.len == 0) return error.EmptyPrompt;
         self.syncNativeVerify();
-        self.req.native_state_synced = false;
         self.clearBlock();
+        if (try self.tryNativePrefillChunked(ids, vision, false)) |res| {
+            return res;
+        }
+        self.req.native_state_synced = false;
         var tap = try inkling2.HiddenTap.init(self.allocator, try self.targetTapIds());
         var tap_consumed = false;
         errdefer if (!tap_consumed) tap.deinit();

@@ -241,6 +241,9 @@ typedef struct {
     int32_t compute_logits;           // 1 = compute last-token f32 logits + hidden
     int32_t capture_taps;             // 1 = capture [S, num_taps * H] bf16 taps
     const Ink2VisitStateView *visits; // [48] in logical visit order (updated in-place!)
+    const void *vision_features_bf16; // optional [vision_count, H] bf16 spliced into image_token_id rows after embed_norm
+    int32_t vision_count;             // number of vision rows in this chunk
+    uint32_t image_token_id;          // token id replaced by vision_features_bf16
 } Ink2PrefillInputs;
 
 typedef struct {
