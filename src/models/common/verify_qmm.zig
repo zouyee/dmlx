@@ -2661,8 +2661,9 @@ test "verify_qmm: single-load sg16 group and swiglu match stock at M=12 and M=16
         defer ref1.deinit();
         const ref2 = try quantize_mod.quantizedMatmul(ctx, x, qw2, true);
         defer ref2.deinit();
-        try std.testing.expect((try relDiff(ctx, ref1, gout.outs[0])) < 5e-3);
-        try std.testing.expect((try relDiff(ctx, ref2, gout.outs[1])) < 5e-3);
+        // bf16 1 ULP is 2^-7 (~7.8e-3); allow 1e-2 to prevent unseeded rounding flakes.
+        try std.testing.expect((try relDiff(ctx, ref1, gout.outs[0])) < 1e-2);
+        try std.testing.expect((try relDiff(ctx, ref2, gout.outs[1])) < 1e-2);
 
         const r1_f32 = try ops.astype(ctx, ref1, .float32);
         defer r1_f32.deinit();
