@@ -17,7 +17,7 @@ const sampling = @import("../../sampling.zig");
 const safetensors_reader = @import("mlx").safetensors_reader;
 const quantize_mod = @import("mlx").quantize;
 const qwen38_vit = @import("../../vision/qwen38_vit.zig");
-const qwen38_preprocess = @import("../../vision/qwen38_preprocess.zig");
+const vision_host = @import("../common/qwen_vision_host.zig");
 const deepseek_v4_loader = @import("../deepseek_v4_loader.zig");
 const qwen38_dflash2 = @import("../qwen38/dflash2.zig");
 const verify_qmm = @import("../common/verify_qmm.zig");
@@ -74,8 +74,7 @@ const Qwen4VTableAdapter = struct {
     sys_prefix_lru_tick: u64 = 0,
     last_prefill_cached_tokens: usize = 0,
     /// P3 lazy-loaded ViT tower (`model.vision_tower.*`).
-    vit: ?*qwen38_vit.Qwen38Vit = null,
-    vit_weights: ?std.StringHashMap(Array) = null,
+    vision: vision_host.QwenVisionHost = .{},
     vision_ops: generation.VisionOps = .{
         .image_token_id = 248056,
         .inspectImage = &visionInspectImage,
@@ -2318,36 +2317,9 @@ const Qwen4VTableAdapter = struct {
         self.allocator.destroy(v);
     }
 
-    fn ensureVit(self: *Qwen4VTableAdapter) !*qwen38_vit.Qwen38Vit {
-        if (self.vit) |v| return v;
-        if (self.model.cfg.vision.depth == 0) return error.VisionNotSupported;
-        var index = try safetensors_reader.loadOrBuildIndex(self.allocator, self.model_path);
-        defer index.deinit();
-        var map = std.StringHashMap(Array).init(self.allocator);
-        errdefer {
-            var it0 = map.iterator();
-            while (it0.next()) |e| {
-                self.allocator.free(e.key_ptr.*);
-                e.value_ptr.deinit();
-            }
-            map.deinit();
-        }
-        var it = index.entries.iterator();
-        var n_tensors: usize = 0;
-        while (it.next()) |entry| {
-            const name = entry.key_ptr.*;
-            const stripped: []const u8 = if (std.mem.startsWith(u8, name, "model.vision_tower."))
-                name["model.".len..]
-            else if (std.mem.startsWith(u8, name, "vision_tower."))
-                name
-            else
-                continue;
-            try map.put(try self.allocator.dupe(u8, stripped), try index.loadTensor(name));
-            n_tensors += 1;
-        }
-        if (n_tensors == 0) return error.VisionNotSupported;
+    fn vitConfig(self: *const Qwen4VTableAdapter) qwen38_vit.Qwen38VitConfig {
         const cv = self.model.cfg.vision;
-        const vcfg = qwen38_vit.Qwen38VitConfig{
+        return .{
             .depth = cv.depth,
             .hidden = @intCast(cv.hidden),
             .heads = @intCast(cv.heads),
@@ -2359,50 +2331,20 @@ const Qwen4VTableAdapter = struct {
             .num_pos = @intCast(cv.num_pos),
             .in_ch = @intCast(cv.in_ch),
         };
-        const v = try self.allocator.create(qwen38_vit.Qwen38Vit);
-        errdefer self.allocator.destroy(v);
-        v.* = try qwen38_vit.Qwen38Vit.init(self.allocator, self.model.ctx, vcfg, &map);
-        self.vit = v;
-        self.vit_weights = map;
-        std.log.info("[qwen4] vision tower loaded: {d} tensors", .{n_tensors});
-        return v;
     }
 
     fn visionInspectImage(ctx_ptr: *anyopaque, image: generation.VisionImage) anyerror!generation.VisionImageInfo {
         const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        var pp = switch (image) {
-            .path => |p| try qwen38_preprocess.preprocessImageFile(self.allocator, self.model.ctx, p),
-            .bytes => |b| try qwen38_preprocess.preprocessImageBytes(self.allocator, self.model.ctx, b),
-        };
-        defer pp.deinit();
-        const merge: i32 = @intCast(self.model.cfg.vision.merge);
-        return .{
-            .block = .{ pp.grid_thw[0], @divExact(pp.grid_thw[1], merge), @divExact(pp.grid_thw[2], merge) },
-            .n_pads = pp.n_image_pad,
-        };
+        return vision_host.QwenVisionHost.inspectImage(self.allocator, self.model.ctx, @intCast(self.model.cfg.vision.merge), image);
     }
 
     fn visionProcessImage(ctx_ptr: *anyopaque, image: generation.VisionImage) anyerror!generation.VisionImageOut {
         const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        const vit = try self.ensureVit();
-        _ = c.c.mlx_set_default_stream(self.model.ctx.stream.inner);
-        var pp = switch (image) {
-            .path => |p| try qwen38_preprocess.preprocessImageFile(self.allocator, self.model.ctx, p),
-            .bytes => |b| try qwen38_preprocess.preprocessImageBytes(self.allocator, self.model.ctx, b),
-        };
-        defer pp.deinit();
-        const feats = try vit.forward(pp.pixels, pp.grid_thw[0], pp.grid_thw[1], pp.grid_thw[2]);
-        errdefer feats.deinit();
-        const merge: i32 = @intCast(self.model.cfg.vision.merge);
-        return .{
-            .features = feats,
-            .block = .{ pp.grid_thw[0], @divExact(pp.grid_thw[1], merge), @divExact(pp.grid_thw[2], merge) },
-            .n_pads = pp.n_image_pad,
-        };
+        return self.vision.processImage(self.allocator, self.model.ctx, self.model_path, self.vitConfig(), "qwen4", image);
     }
 
     fn visionPrefill(ctx_ptr: *anyopaque, ids: []const u32, vision: generation.VisionData) anyerror!Array {
@@ -2513,18 +2455,7 @@ const Qwen4VTableAdapter = struct {
             m.deinit();
             allocator.destroy(m);
         }
-        if (self.vit) |v| {
-            v.deinit();
-            allocator.destroy(v);
-        }
-        if (self.vit_weights) |*vw| {
-            var it = vw.iterator();
-            while (it.next()) |e| {
-                allocator.free(e.key_ptr.*);
-                e.value_ptr.deinit();
-            }
-            vw.deinit();
-        }
+        self.vision.deinit(allocator);
         allocator.free(self.model_path);
         self.model.deinit();
         allocator.destroy(self.model);

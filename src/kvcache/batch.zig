@@ -92,6 +92,7 @@ pub const BatchKVCache = struct {
         var num_kv_heads: usize = 0;
         var head_dim: usize = 0;
         var dtype: @import("mlx").dtype.Dtype = .float32;
+        var have_dtype = false;
 
         // Collect states and validate
         var states = try allocator.alloc(?iface.CacheState, caches.len);
@@ -108,8 +109,10 @@ pub const BatchKVCache = struct {
                 const shape = s.keys.shape();
                 num_kv_heads = @max(num_kv_heads, @as(usize, @intCast(shape[1])));
                 head_dim = @max(head_dim, @as(usize, @intCast(shape[3])));
-                // Use dtype from first valid cache
-                if (i == 0) dtype = .float32; // TODO: extract actual dtype
+                if (!have_dtype) {
+                    dtype = s.keys.dtype();
+                    have_dtype = true;
+                }
             }
         }
 

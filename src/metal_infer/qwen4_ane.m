@@ -6,50 +6,12 @@
 
 // Qwen4 GDN dense in_proj_all ([12352, 2048]) on resident ANE program over int8 IOSurfaces.
 // Reuses the AppleNeuralEngine + MTLSharedEvent stream-inline handoff from ane_split.m.
-#import <Foundation/Foundation.h>
-#import <IOSurface/IOSurface.h>
-#import <Metal/Metal.h>
-#import <objc/message.h>
-#import <objc/runtime.h>
-#include <CommonCrypto/CommonDigest.h>
-#include <dlfcn.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+#include "ane_common.h"
 #include "qwen4_ane.h"
-
-@protocol Q4AneModel
-+ (id)modelAtURL:(NSURL *)url key:(NSString *)key;
-- (NSDictionary *)modelAttributes;
-@end
-@protocol Q4AneClient
-+ (id)sharedConnection;
-- (BOOL)compileModel:(id)model options:(NSDictionary *)options qos:(unsigned)qos error:(NSError **)error;
-- (BOOL)compiledModelExistsFor:(id)model;
-- (BOOL)loadModel:(id)model options:(NSDictionary *)options qos:(unsigned)qos error:(NSError **)error;
-- (BOOL)unloadModel:(id)model options:(NSDictionary *)options qos:(unsigned)qos error:(NSError **)error;
-- (BOOL)evaluateWithModel:(id)model options:(NSDictionary *)options request:(id)request qos:(unsigned)qos error:(NSError **)error;
-@end
-@protocol Q4AneSurface
-+ (id)objectWithIOSurface:(IOSurfaceRef)surface;
-@end
-@protocol Q4AneRequest
-+ (id)requestWithInputs:(NSArray *)inputs inputIndices:(NSArray *)inputIndices outputs:(NSArray *)outputs
-          outputIndices:(NSArray *)outputIndices weightsBuffer:(id)weights perfStats:(id)stats
-         procedureIndex:(NSNumber *)procedure sharedEvents:(id)events transactionHandle:(NSNumber *)transaction;
-- (void)setCompletionHandler:(void (^)(BOOL success, NSError *error))handler;
-@end
-@protocol Q4AneSharedEvents
-+ (id)sharedEventsWithSignalEvents:(NSArray *)signals waitEvents:(NSArray *)waits;
-@end
-@protocol Q4AneSignalEvent
-+ (id)signalEventWithValue:(uint64_t)value symbolIndex:(unsigned)symbol eventType:(int64_t)type sharedEvent:(id)event;
-@end
-@protocol Q4AneWaitEvent
-+ (id)waitEventWithValue:(uint64_t)value sharedEvent:(id)event eventType:(uint64_t)type;
-@end
 
 #define H Q4_ANE_HIDDEN
 #define OUT Q4_ANE_OUT
@@ -57,11 +19,7 @@
 #define FUNCS Q4_ANE_FUNCTIONS
 #define NAMES 4
 
-typedef struct {
-    IOSurfaceRef ref;
-    id<MTLBuffer> buf;
-    uint32_t stride;
-} Q4Surf;
+typedef DmlxAneSurf Q4Surf;
 
 typedef struct {
     uint32_t wq_stride, sb_stride, out_stride, scale_stride, valid_rows, pad;
@@ -280,74 +238,17 @@ static const char *q4_ane_msl =
     "    }\n"
     "}\n";
 
-static uint32_t q4_row_bytes(uint32_t width, BOOL is_int8) { return ((is_int8 ? width : width * 2) + 63) / 64 * 64; }
-
-static Q4Surf q4_make_surf(id<MTLDevice> dev, uint32_t rows, uint32_t width, BOOL is_int8) {
-    Q4Surf s = {0};
-    const uint32_t stride = q4_row_bytes(width, is_int8);
-    const size_t size = (size_t)stride * rows;
-    NSDictionary *props = @{
-        (id)kIOSurfaceWidth: @(width), (id)kIOSurfaceHeight: @(rows),
-        (id)kIOSurfaceBytesPerElement: @(is_int8 ? 1 : 2), (id)kIOSurfaceBytesPerRow: @(stride),
-        (id)kIOSurfaceAllocSize: @(size), (id)kIOSurfacePixelFormat: @(is_int8 ? 0x4c303038 : 0x4c303068),
-    };
-    s.ref = IOSurfaceCreate((__bridge CFDictionaryRef)props);
-    if (!s.ref || IOSurfaceGetBytesPerRow(s.ref) != stride) {
-        if (s.ref) CFRelease(s.ref);
-        return (Q4Surf){0};
-    }
-    const size_t page = (size_t)getpagesize();
-    const size_t len = (IOSurfaceGetAllocSize(s.ref) + page - 1) / page * page;
-    s.buf = [dev newBufferWithBytesNoCopy:IOSurfaceGetBaseAddress(s.ref) length:len
-                                  options:MTLResourceStorageModeShared deallocator:nil];
-    s.stride = stride;
-    return s;
+static inline Q4Surf q4_make_surf(id<MTLDevice> dev, uint32_t rows, uint32_t width, BOOL is_int8) {
+    return dmlx_ane_make_surf(dev, rows, width, is_int8);
 }
 
-static void q4_free_surf(Q4Surf *s) {
-    s->buf = nil;
-    if (s->ref) CFRelease(s->ref);
-    s->ref = NULL;
+static inline void q4_free_surf(Q4Surf *s) { dmlx_ane_free_surf(s); }
+
+static inline id<MTLBuffer> q4_wrap(id<MTLDevice> dev, Qwen38TensorView v, NSUInteger *offset) {
+    return dmlx_ane_wrap_ptr(dev, v.ptr, v.nbytes, offset);
 }
 
-static id<MTLBuffer> q4_wrap(id<MTLDevice> dev, Qwen38TensorView v, NSUInteger *offset) {
-    const uintptr_t page = (uintptr_t)getpagesize();
-    const uintptr_t addr = (uintptr_t)v.ptr, aligned = addr & ~(page - 1);
-    *offset = (NSUInteger)(addr - aligned);
-    const NSUInteger len = (*offset + v.nbytes + page - 1) & ~(page - 1);
-    return [dev newBufferWithBytesNoCopy:(void *)aligned length:len options:MTLResourceStorageModeShared deallocator:nil];
-}
-
-static BOOL q4_check_sel(Class cls, BOOL class_method, SEL sel, const char *want) {
-    Method m = class_method ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel);
-    if (!m) return NO;
-    NSMutableString *got = [NSMutableString string];
-    for (const char *p = method_getTypeEncoding(m); *p; ++p) if (*p < '0' || *p > '9') [got appendFormat:@"%c", *p];
-    return [got isEqualToString:@(want)];
-}
-
-static BOOL q4_check_api(void) {
-    if (!dlopen("/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/AppleNeuralEngine", RTLD_NOW)) return NO;
-    Class model = NSClassFromString(@"_ANEModel"), client = NSClassFromString(@"_ANEClient");
-    Class surface = NSClassFromString(@"_ANEIOSurfaceObject"), request = NSClassFromString(@"_ANERequest");
-    Class events = NSClassFromString(@"_ANESharedEvents"), signal = NSClassFromString(@"_ANESharedSignalEvent");
-    Class wait = NSClassFromString(@"_ANESharedWaitEvent");
-    if (!model || !client || !surface || !request || !events || !signal || !wait) return NO;
-    return q4_check_sel(model, YES, @selector(modelAtURL:key:), "@@:@@") &&
-           q4_check_sel(model, NO, @selector(modelAttributes), "@@:") &&
-           q4_check_sel(client, YES, @selector(sharedConnection), "@@:") &&
-           q4_check_sel(client, NO, @selector(compileModel:options:qos:error:), "B@:@@I^@") &&
-           q4_check_sel(client, NO, @selector(compiledModelExistsFor:), "B@:@") &&
-           q4_check_sel(client, NO, @selector(loadModel:options:qos:error:), "B@:@@I^@") &&
-           q4_check_sel(client, NO, @selector(unloadModel:options:qos:error:), "B@:@@I^@") &&
-           q4_check_sel(client, NO, @selector(evaluateWithModel:options:request:qos:error:), "B@:@@@I^@") &&
-           q4_check_sel(surface, YES, @selector(objectWithIOSurface:), "@@:^{__IOSurface=}") &&
-           q4_check_sel(request, YES, @selector(requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:sharedEvents:transactionHandle:), "@@:@@@@@@@@@") &&
-           q4_check_sel(request, NO, @selector(setCompletionHandler:), "v@:@?") &&
-           q4_check_sel(events, YES, @selector(sharedEventsWithSignalEvents:waitEvents:), "@@:@@") &&
-           q4_check_sel(signal, YES, @selector(signalEventWithValue:symbolIndex:eventType:sharedEvent:), "@@:QIq@") &&
-           q4_check_sel(wait, YES, @selector(waitEventWithValue:sharedEvent:eventType:), "@@:Q@Q");
-}
+static inline BOOL q4_check_api(void) { return dmlx_ane_check_api(); }
 
 static const char *const kQ4Names[NAMES] = {"x", "tx", "w", "sw"};
 
@@ -359,29 +260,8 @@ static Q4Surf q4_surf_for(Qwen4Ane *s, int half, int set, uint32_t i) {
 }
 
 static BOOL q4_load_program(Qwen4Ane *s, const char *proc_prefix, const char *mil, size_t mil_len) {
-    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256(mil, (CC_LONG)mil_len, digest);
-    NSMutableString *hex = [NSMutableString string];
-    for (int i = 0; i < 8; ++i) [hex appendFormat:@"%02x", digest[i]];
-    NSString *dir = [[NSTemporaryDirectory() stringByAppendingPathComponent:@"dmlx-q4-ane"] stringByAppendingPathComponent:hex];
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSError *err = nil;
-    if (![fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"model.mil"]]) {
-        if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&err]) return NO;
-        NSData *text = [NSData dataWithBytes:mil length:mil_len];
-        if (![text writeToFile:[dir stringByAppendingPathComponent:@"model.mil"] atomically:YES]) return NO;
-    }
-    s->model = [NSClassFromString(@"_ANEModel") modelAtURL:[NSURL fileURLWithPath:dir isDirectory:YES] key:hex];
-    s->client = [NSClassFromString(@"_ANEClient") sharedConnection];
-    if (!s->model || !s->client) return NO;
-    if (![s->client compiledModelExistsFor:s->model] &&
-        ![s->client compileModel:s->model options:@{@"kANEFModelType": @"kANEFModelMIL", @"kANEFNetPlistFilenameKey": @"model.mil"}
-                             qos:QOS_CLASS_USER_INITIATED error:&err]) {
-        fprintf(stderr, "[qwen4_ane] compile failed: %s\n", err.description.UTF8String);
-        return NO;
-    }
-    if (![s->client loadModel:s->model options:@{} qos:QOS_CLASS_USER_INITIATED error:&err]) {
-        fprintf(stderr, "[qwen4_ane] load failed: %s\n", err.description.UTF8String);
+    if (!dmlx_ane_compile_and_load(@"dmlx-q4-ane", "qwen4_ane", mil, mil_len, nil,
+                                   QOS_CLASS_USER_INITIATED, &s->client, &s->model)) {
         return NO;
     }
     NSDictionary *desc = [s->model modelAttributes][@"ANEFModelDescription"];
@@ -738,29 +618,8 @@ static void q4_sh_barrier(Qwen4AneSh *s, id<MTLCommandBuffer> cb) {
 }
 
 static BOOL q4_sh_load_program(Qwen4AneSh *s, const char *mil, size_t mil_len) {
-    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256(mil, (CC_LONG)mil_len, digest);
-    NSMutableString *hex = [NSMutableString string];
-    for (int i = 0; i < 8; ++i) [hex appendFormat:@"%02x", digest[i]];
-    NSString *dir = [[NSTemporaryDirectory() stringByAppendingPathComponent:@"dmlx-q4-ane-sh"] stringByAppendingPathComponent:hex];
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSError *err = nil;
-    if (![fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"model.mil"]]) {
-        if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&err]) return NO;
-        NSData *text = [NSData dataWithBytes:mil length:mil_len];
-        if (![text writeToFile:[dir stringByAppendingPathComponent:@"model.mil"] atomically:YES]) return NO;
-    }
-    s->model = [NSClassFromString(@"_ANEModel") modelAtURL:[NSURL fileURLWithPath:dir isDirectory:YES] key:hex];
-    s->client = [NSClassFromString(@"_ANEClient") sharedConnection];
-    if (!s->model || !s->client) return NO;
-    if (![s->client compiledModelExistsFor:s->model] &&
-        ![s->client compileModel:s->model options:@{@"kANEFModelType": @"kANEFModelMIL", @"kANEFNetPlistFilenameKey": @"model.mil"}
-                             qos:QOS_CLASS_USER_INITIATED error:&err]) {
-        fprintf(stderr, "[qwen4_ane_sh] compile failed: %s\n", err.description.UTF8String);
-        return NO;
-    }
-    if (![s->client loadModel:s->model options:@{} qos:QOS_CLASS_USER_INITIATED error:&err]) {
-        fprintf(stderr, "[qwen4_ane_sh] load failed: %s\n", err.description.UTF8String);
+    if (!dmlx_ane_compile_and_load(@"dmlx-q4-ane-sh", "qwen4_ane_sh", mil, mil_len, nil,
+                                   QOS_CLASS_USER_INITIATED, &s->client, &s->model)) {
         return NO;
     }
     NSDictionary *desc = [s->model modelAttributes][@"ANEFModelDescription"];
@@ -922,7 +781,7 @@ int qwen4_ane_sh_prepare(Qwen4AneSh *s, int layer, int set, void *command_buffer
         const NSUInteger sc_off = (NSUInteger)layer * SH_SCALES_PER_LAYER * 2;
         [enc setComputePipelineState:s->pso_stage];
         // Stage gu [1056, 2048]
-        Q4StageParams pgu = {H / 8, H / 64, s->wgu[set].stride, s->sgu[set].stride / 2};
+        Q4StageParams pgu = {H / 8, H / 64, s->wgu[set].stride, s->sgu[set].stride / 2, SH_GU, H};
         uint32_t n_gu = SH_GU;
         [enc setBuffer:s->weights[base] offset:s->offsets[base] atIndex:0];
         [enc setBuffer:s->weights[base + 1] offset:s->offsets[base + 1] atIndex:1];
@@ -934,7 +793,7 @@ int qwen4_ane_sh_prepare(Qwen4AneSh *s, int layer, int set, void *command_buffer
         [enc setBytes:&n_gu length:sizeof(n_gu) atIndex:7];
         [enc dispatchThreadgroups:MTLSizeMake((SH_GU + 7) / 8, H / 512, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         // Stage down [2048, 512]
-        Q4StageParams pd = {SH_I / 8, SH_I / 64, s->wd[set].stride, s->sd[set].stride / 2};
+        Q4StageParams pd = {SH_I / 8, SH_I / 64, s->wd[set].stride, s->sd[set].stride / 2, H, SH_I};
         uint32_t n_d = H;
         [enc setBuffer:s->weights[base + 3] offset:s->offsets[base + 3] atIndex:0];
         [enc setBuffer:s->weights[base + 4] offset:s->offsets[base + 4] atIndex:1];

@@ -400,6 +400,262 @@ kernel void dmlx_sample_topk_reduce_dual(
 }
 
 // ---------------------------------------------------------------------------
+// Two-stage Top-K (K <= 64) + Top-P + Keyed Gumbel-Max sampler (used by Qwen4)
+// ---------------------------------------------------------------------------
+inline bool dmlx_topk_better(float va, int ia, float vb, int ib) {
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+kernel void dmlx_sample_topk64_s1(
+    const device bfloat* logits [[buffer(0)]],
+    device float* cand_val [[buffer(1)]],
+    device int* cand_id [[buffer(2)]],
+    constant uint& V [[buffer(3)]],
+    constant uint& K [[buffer(4)]],
+    constant uint& B [[buffer(5)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x;
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5u;
+    const uint blk = tgid.x;
+    const uint row = tgid.y;
+
+    float vals[16];
+    int ids[16];
+    float my_val = -INFINITY;
+    int my_id = 0x7fffffff;
+    int my_slot = -1;
+
+    const uint block_base = blk * 4096u;
+    const size_t row_base = (size_t)row * (size_t)V;
+    for (int i = 0; i < 4; ++i) {
+        const uint col4 = block_base + ((uint)i * 256u + tid) * 4u;
+        if (col4 + 3u < V) {
+            const bfloat4 bv = *((const device bfloat4*)(logits + row_base + (size_t)col4));
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int slot = i * 4 + j;
+                const float v = float(bv[j]);
+                const int cid = (int)(col4 + (uint)j);
+                vals[slot] = v;
+                ids[slot] = cid;
+                if (dmlx_topk_better(v, cid, my_val, my_id)) {
+                    my_val = v;
+                    my_id = cid;
+                    my_slot = slot;
+                }
+            }
+        } else {
+            for (int j = 0; j < 4; ++j) {
+                const int slot = i * 4 + j;
+                const uint col = col4 + (uint)j;
+                if (col < V) {
+                    const float v = float(logits[row_base + (size_t)col]);
+                    vals[slot] = v;
+                    ids[slot] = (int)col;
+                    if (dmlx_topk_better(v, (int)col, my_val, my_id)) {
+                        my_val = v;
+                        my_id = (int)col;
+                        my_slot = slot;
+                    }
+                } else {
+                    vals[slot] = -INFINITY;
+                    ids[slot] = 0x7fffffff;
+                }
+            }
+        }
+    }
+
+    threadgroup float sg_val[8];
+    threadgroup int sg_id[8];
+    threadgroup int win_id_tg;
+
+    const size_t out_base = ((size_t)row * (size_t)B + (size_t)blk) * (size_t)K;
+    for (uint step = 0u; step < K; ++step) {
+        float v = my_val;
+        int id = my_id;
+        for (ushort off = 16; off > 0; off >>= 1) {
+            const float ov = simd_shuffle_down(v, off);
+            const int oi = simd_shuffle_down(id, off);
+            if (dmlx_topk_better(ov, oi, v, id)) { v = ov; id = oi; }
+        }
+        if (lane == 0u) { sg_val[sg] = v; sg_id[sg] = id; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float bv = (lane < 8u) ? sg_val[lane] : -INFINITY;
+            int bi = (lane < 8u) ? sg_id[lane] : 0x7fffffff;
+            for (ushort off = 4; off > 0; off >>= 1) {
+                const float ov = simd_shuffle_down(bv, off);
+                const int oi = simd_shuffle_down(bi, off);
+                if (dmlx_topk_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == 0u) {
+                win_id_tg = bi;
+                cand_val[out_base + step] = bv;
+                cand_id[out_base + step] = bi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (my_id == win_id_tg && my_slot >= 0) {
+            vals[my_slot] = -INFINITY;
+            ids[my_slot] = 0x7fffffff;
+            my_val = -INFINITY;
+            my_id = 0x7fffffff;
+            my_slot = -1;
+            for (int i = 0; i < 16; ++i) {
+                if (dmlx_topk_better(vals[i], ids[i], my_val, my_id)) {
+                    my_val = vals[i];
+                    my_id = ids[i];
+                    my_slot = i;
+                }
+            }
+        }
+    }
+}
+
+kernel void dmlx_sample_topk64_s2_keyed(
+    const device float* cand_val [[buffer(0)]],
+    const device int* cand_id [[buffer(1)]],
+    const device uint* positions [[buffer(2)]],
+    device int* out_ids [[buffer(3)]],
+    constant uint& N [[buffer(4)]],
+    constant uint& K [[buffer(5)]],
+    constant float& inv_temp [[buffer(6)]],
+    constant float& top_p [[buffer(7)]],
+    constant ulong& seed [[buffer(8)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x;
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5u;
+    const uint row = tgid.y;
+
+    float vals[16];
+    int ids[16];
+    float my_val = -INFINITY;
+    int my_id = 0x7fffffff;
+    int my_slot = -1;
+
+    const size_t in_base = (size_t)row * (size_t)N;
+    for (int i = 0; i < 16; ++i) {
+        const uint col = (uint)i * 256u + tid;
+        if (col < N) {
+            const float v = cand_val[in_base + col];
+            const int id = cand_id[in_base + col];
+            vals[i] = v;
+            ids[i] = id;
+            if (dmlx_topk_better(v, id, my_val, my_id)) {
+                my_val = v;
+                my_id = id;
+                my_slot = i;
+            }
+        } else {
+            vals[i] = -INFINITY;
+            ids[i] = 0x7fffffff;
+        }
+    }
+
+    threadgroup float sg_val[8];
+    threadgroup int sg_id[8];
+    threadgroup int win_id_tg;
+    threadgroup float top_val[64];
+    threadgroup int top_id[64];
+
+    for (uint step = 0u; step < K; ++step) {
+        float v = my_val;
+        int id = my_id;
+        for (ushort off = 16; off > 0; off >>= 1) {
+            const float ov = simd_shuffle_down(v, off);
+            const int oi = simd_shuffle_down(id, off);
+            if (dmlx_topk_better(ov, oi, v, id)) { v = ov; id = oi; }
+        }
+        if (lane == 0u) { sg_val[sg] = v; sg_id[sg] = id; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float bv = (lane < 8u) ? sg_val[lane] : -INFINITY;
+            int bi = (lane < 8u) ? sg_id[lane] : 0x7fffffff;
+            for (ushort off = 4; off > 0; off >>= 1) {
+                const float ov = simd_shuffle_down(bv, off);
+                const int oi = simd_shuffle_down(bi, off);
+                if (dmlx_topk_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == 0u) {
+                win_id_tg = bi;
+                top_val[step] = bv;
+                top_id[step] = bi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (my_id == win_id_tg && my_slot >= 0) {
+            vals[my_slot] = -INFINITY;
+            ids[my_slot] = 0x7fffffff;
+            my_val = -INFINITY;
+            my_id = 0x7fffffff;
+            my_slot = -1;
+            for (int i = 0; i < 16; ++i) {
+                if (dmlx_topk_better(vals[i], ids[i], my_val, my_id)) {
+                    my_val = vals[i];
+                    my_id = ids[i];
+                    my_slot = i;
+                }
+            }
+        }
+    }
+
+    if (tid == 0u) {
+        float scaled[64];
+        float lp[64];
+        bool keep[64];
+        float max_s = -INFINITY;
+        for (uint j = 0u; j < K; ++j) {
+            const float s = top_val[j] * inv_temp;
+            scaled[j] = s;
+            if (s > max_s) max_s = s;
+        }
+        float sum_e = 0.0f;
+        for (uint j = 0u; j < K; ++j) {
+            sum_e += exp(scaled[j] - max_s);
+        }
+        const float lse = max_s + log(sum_e);
+        float prev_cum = 0.0f;
+        float nuc_max = -INFINITY;
+        for (uint j = 0u; j < K; ++j) {
+            lp[j] = scaled[j] - lse;
+            const float p = exp(lp[j]);
+            const bool k_flag = (top_p < 1.0f) ? (prev_cum <= top_p) : true;
+            keep[j] = k_flag;
+            if (k_flag && lp[j] > nuc_max) nuc_max = lp[j];
+            prev_cum += p;
+        }
+        float nuc_sum = 0.0f;
+        for (uint j = 0u; j < K; ++j) {
+            if (keep[j]) nuc_sum += exp(lp[j] - nuc_max);
+        }
+        const float nuc_lse = nuc_max + log(nuc_sum);
+        const uint pos = positions[row];
+        float best_s = -INFINITY;
+        int best_tok = top_id[0];
+        for (uint j = 0u; j < K; ++j) {
+            if (keep[j]) {
+                const float nlp = lp[j] - nuc_lse;
+                if (nlp > -1e30f) {
+                    const int tok = top_id[j];
+                    const float g = nlp + dmlx_keyed_gumbel(seed, pos, uint(tok));
+                    if (g > best_s) {
+                        best_s = g;
+                        best_tok = tok;
+                    }
+                }
+            }
+        }
+        out_ids[row] = best_tok;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Shared affine Q4 (group_size=64) MMA building blocks & tiled QMM template
 // ---------------------------------------------------------------------------
 // FP16 affine Q4 MMA step (half2 bias-trick dequant: nibble | 0x6400 - 1024.0h).

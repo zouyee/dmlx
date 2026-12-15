@@ -28,7 +28,7 @@ const q38_nv = @import("../../metal_infer/qwen38_verify.zig");
 const df2_nv = @import("../../metal_infer/dflash2_native.zig");
 const lora_merge = @import("../common/lora_merge.zig");
 const qwen38_vit = @import("../../vision/qwen38_vit.zig");
-const qwen38_preprocess = @import("../../vision/qwen38_preprocess.zig");
+const vision_host = @import("../common/qwen_vision_host.zig");
 const accept_gpu = @import("../../engine/accept_gpu.zig");
 const pthread = @cImport(@cInclude("pthread.h"));
 
@@ -62,8 +62,7 @@ pub const Qwen38VTableAdapter = struct {
     mu: pthread.pthread_mutex_t,
     /// Lazily-initialized vision tower + its resident weight map. Guarded by
     /// mu (two concurrent first-image requests must not double-load).
-    vit: ?*qwen38_vit.Qwen38Vit = null,
-    vit_weights: ?std.StringHashMap(Array) = null,
+    vision: vision_host.QwenVisionHost = .{},
     /// Set by qwen38Loader (image_token_id comes from the model config).
     vision_ops: generation.VisionOps,
     /// MTP drafter state (lazily loaded on first enable()).
@@ -188,33 +187,9 @@ pub const Qwen38VTableAdapter = struct {
         return logits;
     }
 
-    /// Lazy-load the ViT tower weights (vision_tower.* tensors) and build
-    /// the tower on first use. CALL WITH self.mu HELD.
-    fn ensureVit(self: *Qwen38VTableAdapter) !*qwen38_vit.Qwen38Vit {
-        if (self.vit) |v| return v;
-        if (self.cfg.vision.depth == 0) return error.VisionNotSupported;
-        var index = try safetensors_reader.loadOrBuildIndex(self.allocator, self.model_path);
-        defer index.deinit();
-        var map = std.StringHashMap(Array).init(self.allocator);
-        errdefer {
-            var it0 = map.iterator();
-            while (it0.next()) |e| {
-                self.allocator.free(e.key_ptr.*);
-                e.value_ptr.deinit();
-            }
-            map.deinit();
-        }
-        var it = index.entries.iterator();
-        var n_tensors: usize = 0;
-        while (it.next()) |entry| {
-            const name = entry.key_ptr.*;
-            if (!std.mem.startsWith(u8, name, "vision_tower.")) continue;
-            try map.put(try self.allocator.dupe(u8, name), try index.loadTensor(name));
-            n_tensors += 1;
-        }
-        if (n_tensors == 0) return error.VisionNotSupported;
+    fn vitConfig(self: *const Qwen38VTableAdapter) qwen38_vit.Qwen38VitConfig {
         const cv = self.cfg.vision;
-        const vcfg = qwen38_vit.Qwen38VitConfig{
+        return .{
             .depth = cv.depth,
             .hidden = @intCast(cv.hidden),
             .heads = @intCast(cv.heads),
@@ -226,57 +201,20 @@ pub const Qwen38VTableAdapter = struct {
             .num_pos = @intCast(cv.num_pos),
             .in_ch = @intCast(cv.in_ch),
         };
-        const v = try self.allocator.create(qwen38_vit.Qwen38Vit);
-        errdefer self.allocator.destroy(v);
-        v.* = try qwen38_vit.Qwen38Vit.init(self.allocator, self.model.ctx, vcfg, &map);
-        self.vit = v;
-        self.vit_weights = map;
-        std.log.info("Qwen3.8 vision tower loaded: {d} tensors", .{n_tensors});
-        return v;
     }
 
     fn visionInspectImage(ctx_ptr: *anyopaque, image: generation.VisionImage) anyerror!generation.VisionImageInfo {
         const self: *Qwen38VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        var pp = switch (image) {
-            .path => |p| try qwen38_preprocess.preprocessImageFile(self.allocator, self.model.ctx, p),
-            .bytes => |b| try qwen38_preprocess.preprocessImageBytes(self.allocator, self.model.ctx, b),
-        };
-        defer pp.deinit();
-        const merge: i32 = @intCast(self.cfg.vision.merge);
-        return .{
-            .block = .{ pp.grid_thw[0], @divExact(pp.grid_thw[1], merge), @divExact(pp.grid_thw[2], merge) },
-            .n_pads = pp.n_image_pad,
-        };
+        return vision_host.QwenVisionHost.inspectImage(self.allocator, self.model.ctx, @intCast(self.cfg.vision.merge), image);
     }
 
     fn visionProcessImage(ctx_ptr: *anyopaque, image: generation.VisionImage) anyerror!generation.VisionImageOut {
         const self: *Qwen38VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        const vit = try self.ensureVit();
-        // mx.compile's tracer/eval uses the CURRENT thread's default stream
-        // (transforms.cpp), unlike eager ops which take ctx explicitly. This
-        // op runs on an HTTP worker fiber with no default stream set, so
-        // point it at the model's GPU stream before the tower forward —
-        // otherwise the compiled ViT block fails with
-        // "no Stream(gpu, N) in current thread". Per-thread, harmless to the
-        // eager path (all its ops take ctx explicitly).
-        _ = c.c.mlx_set_default_stream(self.model.ctx.stream.inner);
-        var pp = switch (image) {
-            .path => |p| try qwen38_preprocess.preprocessImageFile(self.allocator, self.model.ctx, p),
-            .bytes => |b| try qwen38_preprocess.preprocessImageBytes(self.allocator, self.model.ctx, b),
-        };
-        defer pp.deinit();
-        const feats = try vit.forward(pp.pixels, pp.grid_thw[0], pp.grid_thw[1], pp.grid_thw[2]);
-        errdefer feats.deinit();
-        const merge: i32 = @intCast(self.cfg.vision.merge);
-        return .{
-            .features = feats,
-            .block = .{ pp.grid_thw[0], @divExact(pp.grid_thw[1], merge), @divExact(pp.grid_thw[2], merge) },
-            .n_pads = pp.n_image_pad,
-        };
+        return self.vision.processImage(self.allocator, self.model.ctx, self.model_path, self.vitConfig(), "qwen38", image);
     }
 
     fn visionPrefill(ctx_ptr: *anyopaque, ids: []const u32, vision: generation.VisionData) anyerror!Array {
@@ -3669,18 +3607,7 @@ pub const Qwen38VTableAdapter = struct {
             m.deinit();
             allocator.destroy(m);
         }
-        if (self.vit) |v| {
-            v.deinit();
-            allocator.destroy(v);
-        }
-        if (self.vit_weights) |*vw| {
-            var vit0 = vw.iterator();
-            while (vit0.next()) |e| {
-                allocator.free(e.key_ptr.*);
-                e.value_ptr.deinit();
-            }
-            vw.deinit();
-        }
+        self.vision.deinit(allocator);
         if (self.model_path.len > 0) allocator.free(self.model_path);
         _ = pthread.pthread_mutex_destroy(&self.mu);
         self.model.deinit();

@@ -483,8 +483,8 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
         e->p_lm_s1 = make_pso(dev, lib, @"q4_lm_head_argmax_s1");
         e->p_lm_s2 = make_pso(dev, lib, @"q4_lm_head_argmax_s2");
         e->p_lm_logits = make_pso(dev, lib, @"q4_lm_head_logits");
-        e->p_sample_topk_s1 = make_pso(dev, lib, @"q4_sample_topk_s1");
-        e->p_sample_topk_s2 = make_pso(dev, lib, @"q4_sample_topk_s2_keyed");
+        e->p_sample_topk_s1 = make_pso(dev, lib, @"dmlx_sample_topk64_s1");
+        e->p_sample_topk_s2 = make_pso(dev, lib, @"dmlx_sample_topk64_s2_keyed");
         e->p_qmm_tile16 = make_pso(dev, lib, @"q4_qmm_tile16");
         e->p_qmm_tile32 = make_pso(dev, lib, @"q4_qmm_tile32");
         e->p_qmm_tile40 = make_pso(dev, lib, @"q4_qmm_tile40");

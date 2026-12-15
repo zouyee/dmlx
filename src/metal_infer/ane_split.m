@@ -7,49 +7,9 @@
 // Qwen3.8 FFN split: resident ANE program over int8 IOSurfaces, filled by
 // GPU requant/pack kernels. See docs/superpowers/specs/
 // 2026-12-06-ane-two-step-prefill-serving-design.md.
-#import <Foundation/Foundation.h>
-#import <IOSurface/IOSurface.h>
-#import <Metal/Metal.h>
-#import <objc/message.h>
-#import <objc/runtime.h>
-#include <CommonCrypto/CommonDigest.h>
-#include <dlfcn.h>
 #include <stdatomic.h>
-#include <unistd.h>
+#include "ane_common.h"
 #include "ane_split.h"
-
-@protocol AneSplitAneModel
-+ (id)modelAtURL:(NSURL *)url key:(NSString *)key;
-- (NSDictionary *)modelAttributes;
-@end
-@protocol AneSplitAneClient
-+ (id)sharedConnection;
-- (BOOL)compileModel:(id)model options:(NSDictionary *)options qos:(unsigned)qos error:(NSError **)error;
-- (BOOL)compiledModelExistsFor:(id)model;
-- (void)purgeCompiledModel:(id)model;
-- (BOOL)loadModel:(id)model options:(NSDictionary *)options qos:(unsigned)qos error:(NSError **)error;
-- (BOOL)unloadModel:(id)model options:(NSDictionary *)options qos:(unsigned)qos error:(NSError **)error;
-- (BOOL)evaluateWithModel:(id)model options:(NSDictionary *)options request:(id)request qos:(unsigned)qos error:(NSError **)error;
-@end
-@protocol AneSplitAneSurface
-+ (id)objectWithIOSurface:(IOSurfaceRef)surface;
-@end
-@protocol AneSplitAneRequest
-+ (id)requestWithInputs:(NSArray *)inputs inputIndices:(NSArray *)inputIndices outputs:(NSArray *)outputs
-          outputIndices:(NSArray *)outputIndices weightsBuffer:(id)weights perfStats:(id)stats
-         procedureIndex:(NSNumber *)procedure sharedEvents:(id)events transactionHandle:(NSNumber *)transaction;
-- (void)setCompletionHandler:(void (^)(BOOL success, NSError *error))handler;
-@end
-@protocol AneSplitSharedEvents
-+ (id)sharedEventsWithSignalEvents:(NSArray *)signals waitEvents:(NSArray *)waits;
-@end
-@protocol AneSplitSignalEvent
-+ (id)signalEventWithValue:(uint64_t)value symbolIndex:(unsigned)symbol eventType:(int64_t)type sharedEvent:(id)event;
-@end
-@protocol AneSplitWaitEvent
-+ (id)waitEventWithValue:(uint64_t)value sharedEvent:(id)event eventType:(uint64_t)type;
-@end
-
 
 #define HIDDEN 5120
 #define INTER 17408
@@ -63,11 +23,7 @@
 _Static_assert(DOWN_SEGS == 7, "stage kernel assumes 7 down segments");
 #define SCALES_PER_LAYER (2 * ANE_CH + HIDDEN)
 
-typedef struct {
-    IOSurfaceRef ref;
-    id<MTLBuffer> buf;
-    uint32_t stride;
-} Surf;
+typedef DmlxAneSurf Surf;
 
 typedef struct {
     uint32_t wq_stride, sb_stride, row_off, col_off, cols, rotate, seg, scale_stride;
@@ -238,70 +194,17 @@ static const char *kernels =
     "    if (tid == 0) tx[t] = half(peak * (128.0f / 127.0f));\n"
     "}\n";
 
-static uint32_t row_bytes(uint32_t width, BOOL int8) { return ((int8 ? width : width * 2) + 63) / 64 * 64; }
-
-static Surf make_surf(id<MTLDevice> dev, uint32_t rows, uint32_t width, BOOL int8) {
-    Surf s = {0};
-    const uint32_t stride = row_bytes(width, int8);
-    const size_t size = (size_t)stride * rows;
-    NSDictionary *props = @{
-        (id)kIOSurfaceWidth: @(width), (id)kIOSurfaceHeight: @(rows),
-        (id)kIOSurfaceBytesPerElement: @(int8 ? 1 : 2), (id)kIOSurfaceBytesPerRow: @(stride),
-        (id)kIOSurfaceAllocSize: @(size), (id)kIOSurfacePixelFormat: @(int8 ? 0x4c303038 : 0x4c303068),
-    };
-    s.ref = IOSurfaceCreate((__bridge CFDictionaryRef)props);
-    if (!s.ref || IOSurfaceGetBytesPerRow(s.ref) != stride) return (Surf){0};
-    const size_t page = (size_t)getpagesize();
-    const size_t len = (IOSurfaceGetAllocSize(s.ref) + page - 1) / page * page;
-    s.buf = [dev newBufferWithBytesNoCopy:IOSurfaceGetBaseAddress(s.ref) length:len
-                                  options:MTLResourceStorageModeShared deallocator:nil];
-    s.stride = stride;
-    return s;
+static inline Surf make_surf(id<MTLDevice> dev, uint32_t rows, uint32_t width, BOOL int8) {
+    return dmlx_ane_make_surf(dev, rows, width, int8);
 }
 
-static void free_surf(Surf *s) {
-    s->buf = nil;
-    if (s->ref) CFRelease(s->ref);
-    s->ref = NULL;
+static inline void free_surf(Surf *s) { dmlx_ane_free_surf(s); }
+
+static inline id<MTLBuffer> wrap(id<MTLDevice> dev, Qwen38TensorView v, NSUInteger *offset) {
+    return dmlx_ane_wrap_ptr(dev, v.ptr, v.nbytes, offset);
 }
 
-static id<MTLBuffer> wrap(id<MTLDevice> dev, Qwen38TensorView v, NSUInteger *offset) {
-    const uintptr_t page = (uintptr_t)getpagesize();
-    const uintptr_t addr = (uintptr_t)v.ptr, aligned = addr & ~(page - 1);
-    *offset = (NSUInteger)(addr - aligned);
-    const NSUInteger len = (*offset + v.nbytes + page - 1) & ~(page - 1);
-    return [dev newBufferWithBytesNoCopy:(void *)aligned length:len options:MTLResourceStorageModeShared deallocator:nil];
-}
-
-static BOOL check(Class cls, BOOL class_method, SEL sel, const char *want) {
-    Method m = class_method ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel);
-    if (!m) return NO;
-    NSMutableString *got = [NSMutableString string];
-    for (const char *p = method_getTypeEncoding(m); *p; ++p) if (*p < '0' || *p > '9') [got appendFormat:@"%c", *p];
-    return [got isEqualToString:@(want)];
-}
-
-static BOOL check_api(void) {
-    if (!dlopen("/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/AppleNeuralEngine", RTLD_NOW)) return NO;
-    Class model = NSClassFromString(@"_ANEModel"), client = NSClassFromString(@"_ANEClient");
-    Class surface = NSClassFromString(@"_ANEIOSurfaceObject"), request = NSClassFromString(@"_ANERequest");
-    Class events = NSClassFromString(@"_ANESharedEvents"), signal = NSClassFromString(@"_ANESharedSignalEvent");
-    Class wait = NSClassFromString(@"_ANESharedWaitEvent");
-    if (!model || !client || !surface || !request || !events || !signal || !wait) return NO;
-    return check(model, YES, @selector(modelAtURL:key:), "@@:@@") && check(model, NO, @selector(modelAttributes), "@@:") &&
-           check(client, YES, @selector(sharedConnection), "@@:") &&
-           check(client, NO, @selector(compileModel:options:qos:error:), "B@:@@I^@") &&
-           check(client, NO, @selector(compiledModelExistsFor:), "B@:@") &&
-           check(client, NO, @selector(loadModel:options:qos:error:), "B@:@@I^@") &&
-           check(client, NO, @selector(unloadModel:options:qos:error:), "B@:@@I^@") &&
-           check(client, NO, @selector(evaluateWithModel:options:request:qos:error:), "B@:@@@I^@") &&
-           check(surface, YES, @selector(objectWithIOSurface:), "@@:^{__IOSurface=}") &&
-           check(request, YES, @selector(requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:sharedEvents:transactionHandle:), "@@:@@@@@@@@@") &&
-           check(request, NO, @selector(setCompletionHandler:), "v@:@?") &&
-           check(events, YES, @selector(sharedEventsWithSignalEvents:waitEvents:), "@@:@@") &&
-           check(signal, YES, @selector(signalEventWithValue:symbolIndex:eventType:sharedEvent:), "@@:QIq@") &&
-           check(wait, YES, @selector(waitEventWithValue:sharedEvent:eventType:), "@@:Q@Q");
-}
+static inline BOOL check_api(void) { return dmlx_ane_check_api(); }
 
 static uint16_t f32_to_fp16(float v) {
     __fp16 h = (__fp16)v;
@@ -349,30 +252,8 @@ static Surf surf_for(AneSplit *s, int half, int set, uint32_t i) {
 static NSString *name_at(uint32_t i) { return i == 9 + DOWN_SEGS ? @"sd" : @(kNames[i]); }
 
 static BOOL load_program(AneSplit *s, const char *mil, size_t mil_len) {
-    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256(mil, (CC_LONG)mil_len, digest);
-    NSMutableString *hex = [NSMutableString string];
-    for (int i = 0; i < 8; ++i) [hex appendFormat:@"%02x", digest[i]];
-    NSString *dir = [[NSTemporaryDirectory() stringByAppendingPathComponent:@"dmlx-ane"] stringByAppendingPathComponent:hex];
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSError *err = nil;
-    if (![fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"weights.bin"]]) {
-        if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&err]) return NO;
-        NSData *text = [NSData dataWithBytes:mil length:mil_len];
-        if (![text writeToFile:[dir stringByAppendingPathComponent:@"model.mil"] atomically:YES]) return NO;
-        if (![rotation_blob() writeToFile:[dir stringByAppendingPathComponent:@"weights.bin"] atomically:YES]) return NO;
-    }
-    s->model = [NSClassFromString(@"_ANEModel") modelAtURL:[NSURL fileURLWithPath:dir isDirectory:YES] key:hex];
-    s->client = [NSClassFromString(@"_ANEClient") sharedConnection];
-    if (!s->model || !s->client) return NO;
-    if (![s->client compiledModelExistsFor:s->model] &&
-        ![s->client compileModel:s->model options:@{@"kANEFModelType": @"kANEFModelMIL", @"kANEFNetPlistFilenameKey": @"model.mil"}
-                             qos:QOS_CLASS_USER_INTERACTIVE error:&err]) {
-        fprintf(stderr, "[ane_split] compile failed: %s\n", err.description.UTF8String);
-        return NO;
-    }
-    if (![s->client loadModel:s->model options:@{} qos:QOS_CLASS_USER_INTERACTIVE error:&err]) {
-        fprintf(stderr, "[ane_split] load failed: %s\n", err.description.UTF8String);
+    if (!dmlx_ane_compile_and_load(@"dmlx-ane", "ane_split", mil, mil_len, rotation_blob(),
+                                   QOS_CLASS_USER_INTERACTIVE, &s->client, &s->model)) {
         return NO;
     }
     NSDictionary *desc = [s->model modelAttributes][@"ANEFModelDescription"];
