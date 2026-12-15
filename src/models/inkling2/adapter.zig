@@ -153,6 +153,8 @@ pub const Inkling2VTableAdapter = struct {
         .prefill = &mtpPrefill,
         .setCancelProbe = &setCancelProbe,
         .prefillVision = &mtpPrefillVision,
+        .appendText = &mtpAppendText,
+        .appendVision = &mtpAppendVision,
         .draft = &mtpDraft,
         .draftGreedy = &mtpDraftGreedy,
         .verify = &mtpVerify,
@@ -1239,6 +1241,10 @@ pub const Inkling2VTableAdapter = struct {
     }
 
     fn mtpPrefillTail(self: *Inkling2VTableAdapter, ids: []const u32, out: *inkling2.ForwardOut, tap: *inkling2.HiddenTap, tap_consumed: *bool) !generation.MtpStepOut {
+        return self.mtpStepTail(ids.len, out, tap, tap_consumed);
+    }
+
+    fn mtpStepTail(self: *Inkling2VTableAdapter, new_start_pos: usize, out: *inkling2.ForwardOut, tap: *inkling2.HiddenTap, tap_consumed: *bool) !generation.MtpStepOut {
         if (!tap_consumed.*) {
             if (try tap.finish(self.model.ctx)) |rows| {
                 tap_consumed.* = true;
@@ -1246,7 +1252,7 @@ pub const Inkling2VTableAdapter = struct {
                 try self.observeDraft(rows);
             }
         }
-        self.req.start_pos = ids.len;
+        self.req.start_pos = new_start_pos;
         const vocab: i32 = out.logits.?.shape()[2];
         const hidden: i32 = out.hidden.?.shape()[2];
         const flat_hidden = try ops.reshape(self.model.ctx, out.hidden.?, &.{ 1, hidden });
@@ -1593,6 +1599,85 @@ pub const Inkling2VTableAdapter = struct {
         var out = try self.model.forwardTokensWithVision(ids, false, .last, .last, &tap, vision.features);
         defer out.deinit();
         return self.mtpPrefillTail(ids, &out, &tap, &tap_consumed);
+    }
+
+    /// Incremental continuation prefill on the active MTP session (text-only).
+    /// Preserves live KV/conv and DFlash2 ring states without resetting.
+    pub fn mtpAppendText(ctx_ptr: *anyopaque, ids: []const u32) anyerror!generation.MtpStepOut {
+        const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        if (ids.len == 0) return error.EmptyPrompt;
+        self.syncNativeVerify();
+        self.clearBlock();
+
+        // Fast path: single-CB native Metal incremental prefill for short text appends (<= 64 tok).
+        if (ids.len <= 64 and self.ink2_native != null and self.df2_native != null and self.dspark == null and
+            std.c.getenv("DMLX_INKLING2_NO_NATIVE_PREFILL") == null and
+            std.c.getenv("DMLX_INKLING2_NO_NATIVE_VERIFY") == null)
+        {
+            const eng = self.ink2_native.?;
+            const ready = try self.model.ensureNativeVerifyReady(ids.len, !self.req.native_state_synced);
+            if (ready) {
+                var visits: [48]ink2_nv.Ink2VisitStateView = undefined;
+                if (self.buildNativeVisitViews(&visits)) {
+                    var pin: ink2_nv.Ink2PrefillInputs = .{
+                        .token_ids = ids.ptr,
+                        .S = @intCast(ids.len),
+                        .compute_logits = 1,
+                        .capture_taps = 1,
+                        .visits = &visits,
+                    };
+                    var pout: ink2_nv.Ink2PrefillOutputs = undefined;
+                    if (ink2_nv.inkling2_native_prefill_chunk(eng, &pin, &pout) == 0) {
+                        for (self.model.active.caches) |*cache| {
+                            cache.len += ids.len;
+                            cache.offset += ids.len;
+                        }
+                        self.req.native_state_synced = true;
+                        self.req.start_pos += ids.len;
+                        if (pout.tap_bf16) |tp| {
+                            _ = self.observeRawTapNative(@ptrCast(@alignCast(tp)), ids.len);
+                        }
+                        const v_u: usize = self.model.cfg.unpadded_vocab_size;
+                        const h_u: usize = self.model.cfg.hidden_size;
+                        const f_shape = [_]i32{@intCast(v_u)};
+                        const lg_ptr: [*]const f32 = @ptrCast(@alignCast(pout.logits_f32.?));
+                        const fl = Array.fromHandle(c.c.mlx_array_new_data(lg_ptr, &f_shape, 1, c.c.MLX_FLOAT32));
+                        errdefer fl.deinit();
+                        const h_shape = [_]i32{ 1, @intCast(h_u) };
+                        const fh = Array.fromHandle(c.c.mlx_array_new_data(pout.hidden_bf16.?, &h_shape, 2, c.c.MLX_BFLOAT16));
+                        return .{ .logits = fl, .hidden = fh };
+                    }
+                }
+            }
+        }
+
+        self.req.native_state_synced = false;
+        var tap = try inkling2.HiddenTap.init(self.allocator, try self.targetTapIds());
+        var tap_consumed = false;
+        errdefer if (!tap_consumed) tap.deinit();
+        var out = try self.model.forwardTokens(ids, true, .last, .last, &tap);
+        defer out.deinit();
+        return self.mtpStepTail(self.req.start_pos + ids.len, &out, &tap, &tap_consumed);
+    }
+
+    /// Incremental continuation prefill on the active MTP session (with vision features).
+    /// Preserves live KV/conv and DFlash2 ring states without resetting.
+    pub fn mtpAppendVision(ctx_ptr: *anyopaque, ids: []const u32, vision: generation.VisionData) anyerror!generation.MtpStepOut {
+        const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        if (ids.len == 0) return error.EmptyPrompt;
+        self.syncNativeVerify();
+        self.req.native_state_synced = false;
+        self.clearBlock();
+        var tap = try inkling2.HiddenTap.init(self.allocator, try self.targetTapIds());
+        var tap_consumed = false;
+        errdefer if (!tap_consumed) tap.deinit();
+        var out = try self.model.forwardTokensWithVision(ids, true, .last, .last, &tap, vision.features);
+        defer out.deinit();
+        return self.mtpStepTail(self.req.start_pos + ids.len, &out, &tap, &tap_consumed);
     }
 
     fn computeBlock(self: *Inkling2VTableAdapter, anchor: Array) !void {

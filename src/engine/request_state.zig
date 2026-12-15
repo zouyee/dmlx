@@ -65,6 +65,10 @@ pub const RequestConfig = struct {
     /// the vision prefill. Null for text-only requests. Ownership transfers
     /// to the RequestState.
     vision: ?generation_mod.VisionData = null,
+    /// When true, append `prompt_tokens` (and optional `vision`) onto the
+    /// active MTP session via `MtpOps.appendText`/`appendVision` instead of
+    /// resetting backbone + drafter state.
+    continue_mtp_session: bool = false,
     /// Sequence index in the shared PagedKVCache (assigned by EngineLoop).
     seq_index: usize = 0,
 };
@@ -105,6 +109,12 @@ pub const RequestState = struct {
     guided: ?grammar.Constraint,
     /// Vision payload for the prefill (owned; null for text-only requests).
     vision: ?generation_mod.VisionData,
+    /// Continue active MTP session without resetting KV/drafter state.
+    continue_mtp_session: bool,
+    /// Last emitted token from an MTP run (not yet ingested into KV cache);
+    /// populated by `processMtpRequest` so stateful sessions can prepend it
+    /// to the next incremental append.
+    last_emitted_token: ?u32,
 
     // --- Mutable state (written by Engine via signal, read by HTTP after signal) ---
     /// Accumulated generated tokens.
@@ -185,6 +195,8 @@ pub const RequestState = struct {
             .guided_frame = config.guided_frame,
             .guided = null,
             .vision = config.vision,
+            .continue_mtp_session = config.continue_mtp_session,
+            .last_emitted_token = null,
             .phase = .waiting,
             .seq_index = config.seq_index,
             .sampler = SamplerConfig.init(config.seed),

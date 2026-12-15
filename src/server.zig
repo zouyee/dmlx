@@ -35,6 +35,8 @@ pub const response_store = @import("server/response_store.zig");
 pub const tokenize = @import("server/tokenize.zig");
 pub const utils = @import("server/utils.zig");
 pub const tooling = @import("server/tooling.zig");
+pub const websocket = @import("server/websocket.zig");
+pub const realtime = @import("server/realtime.zig");
 
 pub const ServerConfig = config.ServerConfig;
 pub const KvStrategy = config.KvStrategy;

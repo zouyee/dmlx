@@ -130,9 +130,34 @@ pub fn processMtpRequest(
         return;
     };
 
-    // Prefill (resets backbone + drafter) → first token.
+    // Prefill (or incremental append on a live stateful session) → first token.
     const pf_t0: i128 = if (std.c.getenv("DMLX_PREFILL_TRACE") != null) monotonicNs() else 0;
-    const pf = if (req.vision) |vis| blk: {
+    const pf = if (req.continue_mtp_session) blk_cont: {
+        if (req.vision) |vis| {
+            const av = mtp.appendVision orelse {
+                req.completion.deliverError(self.io, "MTP: incremental vision append not supported by this model");
+                return;
+            };
+            break :blk_cont av(self.model.ptr, req.prompt_tokens, vis) catch |err| {
+                std.log.err("EngineLoop: MTP incremental vision append failed: {}", .{err});
+                req.completion.deliverError(self.io, "MTP: incremental vision append failed");
+                return;
+            };
+        }
+        const at = mtp.appendText orelse {
+            req.completion.deliverError(self.io, "MTP: incremental text append not supported by this model");
+            return;
+        };
+        break :blk_cont at(self.model.ptr, req.prompt_tokens) catch |err| {
+            if (err == error.Cancelled) {
+                req.completion.deliverError(self.io, "Request cancelled");
+                return;
+            }
+            std.log.err("EngineLoop: MTP incremental text append failed: {}", .{err});
+            req.completion.deliverError(self.io, "MTP: incremental text append failed");
+            return;
+        };
+    } else if (req.vision) |vis| blk: {
         const pv = mtp.prefillVision orelse {
             req.completion.deliverError(self.io, "MTP: vision prompts not supported by this drafter");
             return;
@@ -355,7 +380,8 @@ pub fn processMtpRequest(
         if (req.isCancelled()) break;
         // New arrivals: prefer weight-shared 2-request Pair-Batch when eligible;
         // otherwise yield to plain batched sequences so arrivals are not blocked.
-        if (self.mtpShouldYield() and !(tree_mode and mtp.pair_batch != null and self.mtpPairEligible(req))) {
+        // Never yield a stateful incremental session (its live KV/conv stays bound).
+        if (!req.continue_mtp_session and self.mtpShouldYield() and !(tree_mode and mtp.pair_batch != null and self.mtpPairEligible(req))) {
             handoff = true;
             break;
         }
@@ -1541,6 +1567,7 @@ pub fn processMtpRequest(
     }
 
     req.token_count = total_generated;
+    req.last_emitted_token = if (total_generated > 0) context.items[context.items.len - 1] else null;
     if (a_already_finalized) return;
     if (handoff and self.adoptMtpRequest(req, context.items, &stream_cb, &streamer)) {
         std.log.info("[Engine] MTP request {d} continues batched after {d} tokens", .{ req.id, total_generated });

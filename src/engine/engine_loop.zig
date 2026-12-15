@@ -732,7 +732,7 @@ pub const EngineLoop = struct {
     /// Vision and non-streaming n-gram requests stay serial.
     fn batchEligible(self: *const EngineLoop, req: *const RequestState) bool {
         if (self.model.sequences == null) return false;
-        if (req.vision != null) return false;
+        if (req.vision != null or req.continue_mtp_session) return false;
         if (!req.streaming and self.speculative_ngram != null) return false;
         return true;
     }

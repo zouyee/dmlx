@@ -25,6 +25,7 @@ const response_store_mod = @import("response_store.zig");
 const tokenize_mod = @import("tokenize.zig");
 const embeddings_mod = @import("embeddings.zig");
 const metrics_mod = @import("metrics.zig");
+const realtime_mod = @import("realtime.zig");
 const ChatCompletionRequest = openai_mod.ChatCompletionRequest;
 const handleStreamingCompletion = streaming_mod.handleStreamingCompletion;
 const generateChatCompletion = openai_mod.generateChatCompletion;
@@ -599,6 +600,21 @@ fn handleRequest(
         } else {
             status_code = 400;
             try writeJsonResponse(connection, io, 400, "{\"error\":{\"message\":\"Bad request\",\"type\":\"invalid_request_error\",\"code\":\"bad_request\"}}");
+        }
+    } else if (std.mem.startsWith(u8, request, "GET /v1/realtime")) {
+        if (std.mem.find(u8, request, "\r\n\r\n")) |header_end| {
+            const hdr_block = request[0..header_end];
+            const ws_key = findHeaderValue(hdr_block, "Sec-WebSocket-Key") orelse {
+                status_code = 426;
+                try writeJsonResponse(connection, io, 426, "{\"error\":{\"message\":\"WebSocket upgrade required (missing Sec-WebSocket-Key)\",\"type\":\"invalid_request_error\",\"code\":\"upgrade_required\"}}");
+                return;
+            };
+            status_code = 101;
+            const leftover = request[header_end + 4 ..];
+            try realtime_mod.handleRealtimeConnection(allocator, io, state, connection, ws_key, leftover);
+        } else {
+            status_code = 400;
+            try writeJsonResponse(connection, io, 400, "{\"error\":{\"message\":\"Malformed WebSocket upgrade request\",\"type\":\"invalid_request_error\",\"code\":\"bad_request\"}}");
         }
     } else {
         status_code = 404;

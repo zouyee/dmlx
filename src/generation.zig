@@ -268,6 +268,12 @@ pub const MtpOps = struct {
     /// priming, including any model-specific position-state adjustment.
     /// Null → MTP cannot serve vision prompts.
     prefillVision: ?*const fn (ctx: *anyopaque, ids: []const u32, vision: VisionData) anyerror!MtpStepOut = null,
+    /// Optional incremental continuation prefill on the active MTP session
+    /// (does NOT reset backbone KV/conv or drafter state). Used by stateful
+    /// `/v1/realtime` sessions to append new turns without recomputing history.
+    appendText: ?*const fn (ctx: *anyopaque, ids: []const u32) anyerror!MtpStepOut = null,
+    /// Optional incremental continuation vision prefill on the active MTP session.
+    appendVision: ?*const fn (ctx: *anyopaque, ids: []const u32, vision: VisionData) anyerror!MtpStepOut = null,
     /// One drafter step: (hidden, token) → draft logits + chained hidden.
     draft: *const fn (ctx: *anyopaque, hidden: Array, token: u32) anyerror!MtpStepOut,
     /// Greedy-only GPU-chained drafter step: (hidden, tok_gpu [1] i32) →
