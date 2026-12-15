@@ -353,9 +353,9 @@ pub fn processMtpRequest(
         // Client disconnect: truncate at the next round boundary instead
         // of generating to max_tokens.
         if (req.isCancelled()) break;
-        // New arrivals: continue as a batched sequence so they are not
-        // blocked for the rest of this request.
-        if (self.mtpShouldYield()) {
+        // New arrivals: prefer weight-shared 2-request Pair-Batch when eligible;
+        // otherwise yield to plain batched sequences so arrivals are not blocked.
+        if (self.mtpShouldYield() and !(tree_mode and mtp.pair_batch != null and self.mtpPairEligible(req))) {
             handoff = true;
             break;
         }

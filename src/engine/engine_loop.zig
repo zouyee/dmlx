@@ -603,14 +603,25 @@ pub const EngineLoop = struct {
             // joins the batch. Requests queued behind a running MTP request
             // are admitted together on the next drain, so they batch.
             var mtp_candidates: usize = 0;
+            var pair_candidates: usize = 0;
             var other_batched: usize = 0;
             if (self.dsv4_model == null and self.vtable_serial) {
                 for (new_requests) |req| {
                     if (req.isCancelled() or !self.batchEligible(req)) continue;
-                    if (self.mtpEligible(req)) mtp_candidates += 1 else other_batched += 1;
+                    if (self.mtpEligible(req)) {
+                        mtp_candidates += 1;
+                        if (self.mtpPairEligible(req)) pair_candidates += 1;
+                    } else {
+                        other_batched += 1;
+                    }
                 }
             }
-            const allow_mtp = admitMtpSerial(mtp_candidates, other_batched, self.active_requests.items.len + self.prefilling.items.len);
+            const allow_mtp = admitMtpSerialForBatch(
+                mtp_candidates,
+                pair_candidates,
+                other_batched,
+                self.active_requests.items.len + self.prefilling.items.len,
+            );
 
             const split = self.partitionNewRequests(new_requests, allow_mtp);
             const non_dsv4 = split.batched;
@@ -745,6 +756,14 @@ pub const EngineLoop = struct {
     /// queued; with any other work, MTP requests batch.
     fn admitMtpSerial(mtp_candidates: usize, other_batched: usize, active: usize) bool {
         return mtp_candidates == 1 and other_batched == 0 and active == 0;
+    }
+
+    /// Extends `admitMtpSerial` to admit 2 Pair-Batch-eligible requests when
+    /// the model supports weight-shared dual-slot speculative decoding.
+    fn admitMtpSerialForBatch(mtp_candidates: usize, pair_candidates: usize, other_batched: usize, active: usize) bool {
+        if (other_batched != 0 or active != 0) return false;
+        if (mtp_candidates == 1) return true;
+        return mtp_candidates == 2 and pair_candidates == 2;
     }
 
     fn useSequenceBatch(self: *const EngineLoop, req: *const RequestState, allow_mtp: bool) bool {
@@ -2476,6 +2495,15 @@ test "admitMtpSerial: serial MTP only for a lone request with no batched work" {
     try std.testing.expect(!EngineLoop.admitMtpSerial(2, 0, 0));
     try std.testing.expect(!EngineLoop.admitMtpSerial(1, 1, 0));
     try std.testing.expect(!EngineLoop.admitMtpSerial(1, 0, 3));
+}
+
+test "admitMtpSerialForBatch: admits 2 pair-eligible requests, batches 3+" {
+    try std.testing.expect(EngineLoop.admitMtpSerialForBatch(1, 0, 0, 0));
+    try std.testing.expect(EngineLoop.admitMtpSerialForBatch(2, 2, 0, 0));
+    try std.testing.expect(!EngineLoop.admitMtpSerialForBatch(2, 1, 0, 0));
+    try std.testing.expect(!EngineLoop.admitMtpSerialForBatch(3, 3, 0, 0));
+    try std.testing.expect(!EngineLoop.admitMtpSerialForBatch(2, 2, 1, 0));
+    try std.testing.expect(!EngineLoop.admitMtpSerialForBatch(2, 2, 0, 1));
 }
 
 test "streamFinalReason: stop token vs max_tokens vs internal EOS" {
