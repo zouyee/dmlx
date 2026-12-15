@@ -284,6 +284,18 @@ fn formatIncrementalTurn(
                 try out.appendSlice(allocator, "<|message_model|><|content_text|>");
             }
         },
+        .qwen4 => {
+            if (close_prev_assistant) {
+                try out.appendSlice(allocator, "<|im_end|>\n");
+            }
+            try out.appendSlice(allocator, "<|im_start|>user\n");
+            if (image_block) |ib| try out.appendSlice(allocator, ib);
+            try out.appendSlice(allocator, if (user_text.len > 0) user_text else "Observe the updated screen and output the next action.");
+            try out.appendSlice(allocator, "<|im_end|>\n<|im_start|>assistant\n<think>");
+            if (skip_thinking) {
+                try out.appendSlice(allocator, "</think>");
+            }
+        },
         else => {
             if (close_prev_assistant) {
                 try out.appendSlice(allocator, "<|im_end|>\n");

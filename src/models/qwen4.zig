@@ -3403,6 +3403,15 @@ pub const Qwen4ServingModel = struct {
 
     /// Multimodal prefill (P3): injects ViT features before HC tiling, applies
     /// interleaved 3D MRoPE to full-attention & QSA block keys, and stores
+    /// Current cached sequence length from the first full-attention layer.
+    pub fn currentCacheLen(self: *const Qwen4ServingModel) i32 {
+        for (self.layers, 0..) |*layer, li| {
+            if (layer.mixer == .full) return self.states[li].full.offset;
+        }
+        return 0;
+    }
+
+    /// Multimodal prefill (resets KV/GDN/PLE/QSA state), installing 3D MRoPE
     /// `rope_delta` for subsequent decode steps.
     pub fn forwardVisionPrefill(
         self: *Qwen4ServingModel,
@@ -3410,7 +3419,7 @@ pub const Qwen4ServingModel = struct {
         image_features: []const Array,
         image_blocks: []const [3]i32,
     ) !Array {
-        return self.forwardVisionPrefillInner(ids, image_features, image_blocks, null);
+        return self.forwardVisionPrefillInner(ids, image_features, image_blocks, null, false);
     }
 
     /// Multimodal prefill with DFlash2 tapped hidden capture.
@@ -3423,7 +3432,24 @@ pub const Qwen4ServingModel = struct {
     ) !struct { logits: Array, tap_hidden: Array } {
         var tap = HiddenTap.init(tap_ids);
         defer tap.deinit();
-        var logits = try self.forwardVisionPrefillInner(ids, image_features, image_blocks, &tap);
+        var logits = try self.forwardVisionPrefillInner(ids, image_features, image_blocks, &tap, false);
+        errdefer logits.deinit();
+        const th = try tap.finish(self.ctx);
+        return .{ .logits = logits, .tap_hidden = th };
+    }
+
+    /// Incremental multimodal continuation on the live KV/GDN/PLE/QSA state
+    /// (no reset), preserving 3D MRoPE continuity and QSA block alignment.
+    pub fn forwardVisionAppendTapped(
+        self: *Qwen4ServingModel,
+        ids: []const u32,
+        image_features: []const Array,
+        image_blocks: []const [3]i32,
+        tap_ids: []const usize,
+    ) !struct { logits: Array, tap_hidden: Array } {
+        var tap = HiddenTap.init(tap_ids);
+        defer tap.deinit();
+        var logits = try self.forwardVisionPrefillInner(ids, image_features, image_blocks, &tap, true);
         errdefer logits.deinit();
         const th = try tap.finish(self.ctx);
         return .{ .logits = logits, .tap_hidden = th };
@@ -3435,8 +3461,11 @@ pub const Qwen4ServingModel = struct {
         image_features: []const Array,
         image_blocks: []const [3]i32,
         tap: ?*HiddenTap,
+        continue_cache: bool,
     ) !Array {
-        self.reset();
+        const prev_len: usize = if (continue_cache) @intCast(self.currentCacheLen()) else 0;
+        const old_rope_delta: i32 = if (continue_cache) self.rope_delta else 0;
+        if (!continue_cache) self.reset();
 
         var mrope_res = try qwen38_mrope.computePositionIds(
             self.allocator,
@@ -3446,6 +3475,13 @@ pub const Qwen4ServingModel = struct {
             self.cfg.vision_start_token_id,
         );
         defer mrope_res.deinit(self.allocator);
+
+        if (continue_cache) {
+            const base_pos: i32 = @as(i32, @intCast(prev_len)) + old_rope_delta;
+            for (&mrope_res.position_ids) |ch| {
+                for (ch) |*p| p.* += base_pos;
+            }
+        }
 
         const pos_const = [3][]const i32{
             mrope_res.position_ids[0],
@@ -3463,7 +3499,9 @@ pub const Qwen4ServingModel = struct {
 
         // Block-start 3D MRoPE positions (every `compress_ratio` tokens) for QSA indexer.
         const r: usize = @intCast(self.cfg.indexer_compress_ratio);
-        const n_blocks = ids.len / r;
+        const old_blocks = prev_len / r;
+        const total_blocks = (prev_len + ids.len) / r;
+        const n_blocks = total_blocks - old_blocks;
         var block_mrope_opt: ?qsa_mod.MropeCosSin = null;
         defer if (block_mrope_opt) |*bm| bm.deinit();
         if (n_blocks > 0) {
@@ -3474,7 +3512,11 @@ pub const Qwen4ServingModel = struct {
                 bpos[ch] = try self.allocator.alloc(i32, n_blocks);
                 alloc_ch += 1;
                 for (0..n_blocks) |bi| {
-                    bpos[ch][bi] = mrope_res.position_ids[ch][bi * r];
+                    const global_tok = (old_blocks + bi) * r;
+                    bpos[ch][bi] = if (global_tok < prev_len)
+                        @as(i32, @intCast(global_tok)) + old_rope_delta
+                    else
+                        mrope_res.position_ids[ch][global_tok - prev_len];
                 }
             }
             defer for (bpos) |ch| self.allocator.free(ch);
@@ -3492,7 +3534,7 @@ pub const Qwen4ServingModel = struct {
         var h0 = try self.mergeVisionEmbeddings(h0_text, ids, image_features);
         defer h0.deinit();
 
-        self.rope_delta = mrope_res.rope_delta;
+        self.rope_delta = old_rope_delta + mrope_res.rope_delta;
         return self.forwardFromEmbed(h0, ids, true, null, true, mrope_tabs, block_mrope_opt, tap, null, null);
     }
 
