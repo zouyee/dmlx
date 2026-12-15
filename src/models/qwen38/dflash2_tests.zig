@@ -82,7 +82,7 @@ test "DFlash2.loadFromSource: golden weights load with expected shapes" {
     const allocator = std.testing.allocator;
     const ctx = EagerContext.init(allocator);
 
-    const cfg_raw = @embedFile("testdata/dflash2/meta.json");
+    const cfg_raw = @embedFile("../testdata/dflash2/meta.json");
     var meta = try std.json.parseFromSlice(std.json.Value, allocator, cfg_raw, .{});
     defer meta.deinit();
     // The golden meta config is flat (no dflash_config nesting) — wrap it the
@@ -197,7 +197,7 @@ test "DFlash2 conv: prepare/finish match golden trace (layer 0 attention)" {
     const allocator = std.testing.allocator;
     const ctx = EagerContext.init(allocator);
 
-    const cfg_raw = @embedFile("testdata/dflash2/meta.json");
+    const cfg_raw = @embedFile("../testdata/dflash2/meta.json");
     var meta = try std.json.parseFromSlice(std.json.Value, allocator, cfg_raw, .{});
     defer meta.deinit();
     const KS: i32 = @intCast(cfgValue(meta, "conv_kernel_size"));
@@ -251,7 +251,7 @@ test "DFlash2 layer 0: full forward matches golden trace" {
     const allocator = std.testing.allocator;
     const ctx = EagerContext.init(allocator);
 
-    const cfg_raw = @embedFile("testdata/dflash2/meta.json");
+    const cfg_raw = @embedFile("../testdata/dflash2/meta.json");
     var meta = try std.json.parseFromSlice(std.json.Value, allocator, cfg_raw, .{});
     defer meta.deinit();
     const cfg = try testCfgFromMeta(meta);
@@ -297,7 +297,7 @@ test "DFlash2 full block draft + greedy selector match golden trace" {
     const allocator = std.testing.allocator;
     const ctx = EagerContext.init(allocator);
 
-    const cfg_raw = @embedFile("testdata/dflash2/meta.json");
+    const cfg_raw = @embedFile("../testdata/dflash2/meta.json");
     var meta = try std.json.parseFromSlice(std.json.Value, allocator, cfg_raw, .{});
     defer meta.deinit();
     const cfg = try testCfgFromMeta(meta);
@@ -395,7 +395,7 @@ test "DFlash2 selectTree: greedy chain is a lossless sub-path, parents closed, b
     const allocator = std.testing.allocator;
     const ctx = EagerContext.init(allocator);
 
-    const cfg_raw = @embedFile("testdata/dflash2/meta.json");
+    const cfg_raw = @embedFile("../testdata/dflash2/meta.json");
     var meta = try std.json.parseFromSlice(std.json.Value, allocator, cfg_raw, .{});
     defer meta.deinit();
     const cfg = try testCfgFromMeta(meta);
@@ -474,7 +474,7 @@ test "DFlash2 selectTree: offline E[t] simulation vs greedy chain" {
     const allocator = std.testing.allocator;
     const ctx = EagerContext.init(allocator);
 
-    const cfg_raw = @embedFile("testdata/dflash2/meta.json");
+    const cfg_raw = @embedFile("../testdata/dflash2/meta.json");
     var meta = try std.json.parseFromSlice(std.json.Value, allocator, cfg_raw, .{});
     defer meta.deinit();
     const cfg = try testCfgFromMeta(meta);
@@ -611,7 +611,7 @@ test "DFlash2Context ring: observe + masked draft matches dense golden path" {
     const allocator = std.testing.allocator;
     const ctx = EagerContext.init(allocator);
 
-    const cfg_raw = @embedFile("testdata/dflash2/meta.json");
+    const cfg_raw = @embedFile("../testdata/dflash2/meta.json");
     var meta = try std.json.parseFromSlice(std.json.Value, allocator, cfg_raw, .{});
     defer meta.deinit();
     const cfg = try testCfgFromMeta(meta);
