@@ -1668,6 +1668,35 @@ pub var reference_prefill_kernels = false;
 /// Many-row NVFP4 or MXFP8 MoE through `moe_kernel.wideExperts` or
 /// `moe_kernel.wideMxExperts`, then the sum of the routing-weighted picks of every row.
 pub fn routeExpertsWide(ctx: EagerContext, experts: *const ExpertWeights, x: Array, cfg: *const Inkling2Config, routed: *const RouteResult) !Array {
+    if (experts.gate_up_proj.kind == .nvfp4 and x.dtype() == .bfloat16) {
+        const xs = x.shape();
+        const top_k = routed.indices.shape()[2];
+        const rows = xs[0] * xs[1];
+        const x_flat = try ops.reshape(ctx, x, &.{ rows, xs[2] });
+        defer x_flat.deinit();
+        const idx_flat = try ops.reshape(ctx, routed.indices, &.{rows * top_k});
+        defer idx_flat.deinit();
+        const idx = if (idx_flat.dtype() == .uint32) try retainArray(idx_flat) else try ops.astype(ctx, idx_flat, .int32);
+        defer idx.deinit();
+        const w_flat = try ops.reshape(ctx, routed.weights, &.{rows * top_k});
+        defer w_flat.deinit();
+        const w = if (w_flat.dtype() == .float32) try retainArray(w_flat) else try ops.astype(ctx, w_flat, .float32);
+        defer w.deinit();
+        const gu = experts.gate_up_proj;
+        const dn = experts.down_proj;
+        return moe_kernel.wideExpertsSummed(
+            ctx,
+            x_flat,
+            idx,
+            w,
+            .{ .weight = gu.weight, .scales = gu.scales.?, .global_scale = gu.global_scale.? },
+            .{ .weight = dn.weight, .scales = dn.scales.?, .global_scale = dn.global_scale.? },
+            @intCast(top_k),
+            cfg.mlp_gate_softcap,
+            cfg.mlp_up_softcap,
+            xs,
+        );
+    }
     return routeExpertsGrouped(ctx, experts, x, cfg, routed, moe_kernel.wideExperts, {});
 }
 /// Route pairs from which `routeExpertsFew` runs every tile on simdgroup matrices.
