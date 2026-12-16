@@ -207,6 +207,13 @@ pub fn sttModel() ?[]const u8 {
     return envStr("DMLX_STT_MODEL");
 }
 
+/// Optional Python executable used by the persistent `mlx-audio` neural worker
+/// (`DMLX_MLX_AUDIO_PYTHON`). When unset, auto-resolved from the shebang of
+/// `mlx_audio.tts.generate` / `mlx_audio.stt.generate` or `python3`.
+pub fn mlxAudioPython() ?[]const u8 {
+    return envStr("DMLX_MLX_AUDIO_PYTHON");
+}
+
 pub fn whisperModel() ?[]const u8 {
     return envStr("DMLX_WHISPER_MODEL");
 }

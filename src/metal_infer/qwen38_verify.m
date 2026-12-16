@@ -1324,8 +1324,7 @@ static int qwen38_verify_tree_impl(
         }
 
         [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
+        if (dmlx_commit_and_wait(cb, "qwen38_verify_tree") != 0) return -1;
         uint64_t t1 = mach_absolute_time();
         if (do_prof) {
             p_lmhead += (double)(t1 - _tp) * (double)ptb.numer / (double)ptb.denom / 1e6;
@@ -1627,8 +1626,7 @@ int qwen38_native_sample_logits_pair(
             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
         [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
+        if (dmlx_commit_and_wait(cb, "qwen38_sample_logits") != 0) return -1;
     }
     memcpy(out_ids, [eng->buf_sample_out contents], (size_t)L_tot * sizeof(int32_t));
     return 0;
@@ -2129,8 +2127,7 @@ int qwen38_native_prefill_chunk(
         }
 
         [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
+        if (dmlx_commit_and_wait(cb, "qwen38_prefill") != 0) return -1;
         uint64_t t1 = mach_absolute_time();
         static mach_timebase_info_data_t tb = {0, 0};
         if (tb.denom == 0) mach_timebase_info(&tb);

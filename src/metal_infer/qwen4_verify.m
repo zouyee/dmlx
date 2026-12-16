@@ -1448,8 +1448,7 @@ int qwen4_native_verify_tree(
             e->pending_enc = enc;
         } else {
             [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
+            if (dmlx_commit_and_wait(cb, "qwen4_verify_tree") != 0) return -1;
         }
         if (do_prof) {
             p_lm += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
@@ -3153,13 +3152,7 @@ int qwen4_native_prefill_chunk(
         }
 
         [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status == MTLCommandBufferStatusError) {
-            fprintf(stderr, "[qwen4_verify] prefill Metal CB error: %s\n",
-                    cb.error ? [[cb.error localizedDescription] UTF8String] : "unknown");
-            return -1;
-        }
+        if (dmlx_commit_and_wait(cb, "qwen4_prefill") != 0) return -1;
 
         static mach_timebase_info_data_t tb = {0, 0};
         if (tb.denom == 0) mach_timebase_info(&tb);

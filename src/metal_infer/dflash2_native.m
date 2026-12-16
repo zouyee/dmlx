@@ -1322,9 +1322,7 @@ int dflash2_native_draft_front(
         PROF_FLUSH(p_topk);
 
         [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) return -3;
+        if (dmlx_commit_and_wait(cb, "dflash2_draft_front") != 0) return -3;
 
         const size_t pk_count = (size_t)P * (size_t)e->sel_topk;
         const size_t pr_count = (size_t)P * (size_t)e->sel_rank;
@@ -1710,9 +1708,7 @@ int dflash2_native_draft_front_pair(
         }
 
         [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) return -3;
+        if (dmlx_commit_and_wait(cb, "dflash2_draft_front_b2") != 0) return -3;
 
         const size_t pk_count = (size_t)P_eff * (size_t)e->sel_topk;
         const size_t pr_count = (size_t)P_eff * (size_t)e->sel_rank;
@@ -2943,9 +2939,7 @@ int dflash2_native_dspine_draft_front_pair(
         }
 
         [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) return -3;
+        if (dmlx_commit_and_wait(cb, "dspine_draft_front_b2") != 0) return -3;
 
         const int32_t *cand_ptr = (const int32_t *)[e->buf_cand_ids contents];
         const float *unary_ptr = (const float *)[e->buf_unary contents];

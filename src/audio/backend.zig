@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const runtime_config = @import("../runtime_config.zig");
+const mlx_audio_worker = @import("mlx_audio_worker.zig");
 const pthread = @cImport(@cInclude("pthread.h"));
 
 extern "c" fn dmlx_macos_tts_synthesize_pcm24k(
@@ -408,7 +409,8 @@ pub fn synthesize(allocator: std.mem.Allocator, io: std.Io, req: SpeechRequest) 
         return .{ .bytes = bytes, .content_type = req.format.contentType() };
     }
 
-    // Built-in Apple Silicon neural TTS via `mlx_audio.tts.generate` when `DMLX_TTS_MODEL` is set.
+    // Built-in Apple Silicon neural TTS via persistent `mlx-audio` worker
+    // (falls back to one-shot `mlx_audio.tts.generate` CLI if worker fails).
     if (tts_model) |model_id| {
         const seq = tmp_counter.fetchAdd(1, .monotonic);
         const pid = std.c.getpid();
@@ -418,6 +420,17 @@ pub fn synthesize(allocator: std.mem.Allocator, io: std.Io, req: SpeechRequest) 
         defer {
             deleteFileQuiet(wav_path);
             allocator.free(wav_path);
+        }
+        if (mlx_audio_worker.synthesizeToWav(
+            allocator,
+            io,
+            model_id,
+            req.input,
+            req.voice,
+            clamped_speed,
+            wav_path,
+        ) catch false) {
+            return convertWavFileToFormat(allocator, io, wav_path, req.format, cache_key);
         }
         var spd_buf: [16]u8 = undefined;
         const spd_s = try std.fmt.bufPrint(&spd_buf, "{d:.2}", .{clamped_speed});
@@ -600,8 +613,23 @@ pub fn transcribe(allocator: std.mem.Allocator, io: std.Io, req: TranscribeReque
         };
     }
 
-    // Built-in Apple Silicon neural STT via `mlx_audio.stt.generate` when `DMLX_STT_MODEL` is set.
+    // Built-in Apple Silicon neural STT via persistent `mlx-audio` worker
+    // (falls back to one-shot `mlx_audio.stt.generate` CLI if worker fails).
     if (runtime_config.sttModel()) |model_id| {
+        if (mlx_audio_worker.transcribeFromFile(
+            allocator,
+            io,
+            model_id,
+            in_path,
+            req.language,
+            req.prompt,
+        ) catch null) |text| {
+            return .{
+                .text = text,
+                .language = try allocator.dupe(u8, lang_in),
+                .duration_sec = dur_sec,
+            };
+        }
         const seq = tmp_counter.fetchAdd(1, .monotonic);
         const pid = std.c.getpid();
         const out_prefix = try std.fmt.allocPrint(allocator, "/tmp/dmlx_mlxstt_{d}_{d}", .{ pid, seq });
@@ -686,6 +714,7 @@ test "encodeWavPcm16 and parseWav round-trip accurately" {
 }
 
 test "AudioFormat.parse maps standard OpenAI formats and content types" {
+    _ = mlx_audio_worker;
     try std.testing.expectEqual(AudioFormat.mp3, AudioFormat.parse("mp3").?);
     try std.testing.expectEqual(AudioFormat.pcm, AudioFormat.parse("pcm16").?);
     try std.testing.expectEqualStrings("audio/wav", AudioFormat.wav.contentType());

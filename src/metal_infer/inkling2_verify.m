@@ -1692,8 +1692,7 @@ static int inkling2_native_verify_tree_impl(
 
         [enc endEncoding];
         uint64_t t_end0 = mach_absolute_time();
-        [cb commit];
-        [cb waitUntilCompleted];
+        if (dmlx_commit_and_wait(cb, "inkling2_verify_tree") != 0) return -1;
 
         uint64_t t1 = mach_absolute_time();
         double ms = (double)(t1 - t0) * (double)tb.numer / (double)tb.denom / 1e6;
@@ -1787,8 +1786,7 @@ int inkling2_native_sample_logits(
             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
         [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
+        if (dmlx_commit_and_wait(cb, "inkling2_sample_logits") != 0) return -1;
 
         memcpy(out_ids, [eng->buf_sample_out contents], (size_t)L * sizeof(int32_t));
         return 0;
@@ -2782,8 +2780,7 @@ int inkling2_native_prefill_chunk(
 
         [enc endEncoding];
         uint64_t t_end0 = mach_absolute_time();
-        [cb commit];
-        [cb waitUntilCompleted];
+        if (dmlx_commit_and_wait(cb, "inkling2_prefill") != 0) return -1;
 
         uint64_t t1 = mach_absolute_time();
         double ms = (double)(t1 - t0) * (double)tb.numer / (double)tb.denom / 1e6;
