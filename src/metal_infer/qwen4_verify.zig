@@ -205,6 +205,7 @@ pub const Qwen4PrefillInputs = extern struct {
     start_pos: i32,
     compute_logits: i32,
     capture_taps: i32,
+    mrope_cos_sin: ?[*]const f32 = null,
     gdn_states: [*]const Qwen4GdnStateView,
     full_states: [*]const Qwen4FullStateView,
 };

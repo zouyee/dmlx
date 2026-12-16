@@ -718,6 +718,68 @@ kernel void q4_full_qkv_norm_rope_kvwrite(
     }
 }
 
+kernel void q4_full_qkv_norm_mrope_kvwrite(
+    const device bfloat* all_proj [[buffer(0)]],
+    const device bfloat* q_norm_w [[buffer(1)]],
+    const device bfloat* k_norm_w [[buffer(2)]],
+    const device float* mrope_cs [[buffer(3)]],
+    device bfloat* q_out [[buffer(4)]],
+    device bfloat* k_slab [[buffer(5)]],
+    device bfloat* v_slab [[buffer(6)]],
+    device bfloat* raw_k_out [[buffer(7)]],
+    constant uint& S [[buffer(8)]],
+    constant uint& old_kv_len [[buffer(9)]],
+    constant uint& kv_cap [[buffer(10)]],
+    constant uint& all_proj_cols [[buffer(11)]],
+    constant uint& raw_k_off [[buffer(12)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint d = tid3.x;
+    const uint blk = tgid.x;
+    const uint s = tgid.y;
+    if (s >= S) return;
+    const uint row_base = s * all_proj_cols;
+    const bool is_q = (blk < 16u);
+    const uint h = is_q ? blk : (blk - 16u);
+    const uint src_off = is_q ? (row_base + h * 512u + d) : (row_base + 8192u + h * 256u + d);
+    float val = float(all_proj[src_off]);
+
+    float ssq = simd_sum(val * val);
+    threadgroup float shared[8];
+    threadgroup float rbuf[64];
+    if ((d & 31u) == 0u) shared[d >> 5u] = ssq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (d < 32u) {
+        float v = (d < 8u) ? shared[d] : 0.0f;
+        v = simd_sum(v);
+        if (d == 0u) shared[0] = rsqrt(v / 256.0f + 1e-6f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float nw = is_q ? float(q_norm_w[d]) : float(k_norm_w[d]);
+    float nv = float(bfloat(val * shared[0] * nw));
+    if (d < 64u) rbuf[d] = nv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (d < 64u) {
+        uint pair = d & 31u;
+        float cs = mrope_cs[s * 64u + pair];
+        float sn = mrope_cs[s * 64u + 32u + pair];
+        float x0 = rbuf[pair];
+        float x1 = rbuf[pair + 32u];
+        nv = (d < 32u) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
+    }
+    if (is_q) {
+        q_out[(s * 16u + h) * 256u + d] = bfloat(nv);
+    } else {
+        const size_t dst = ((size_t)h * kv_cap + (size_t)(old_kv_len + s)) * 256u + d;
+        k_slab[dst] = bfloat(nv);
+        v_slab[dst] = all_proj[row_base + 8704u + h * 256u + d];
+        if (h == 0u && d < 128u) {
+            raw_k_out[s * 128u + d] = all_proj[row_base + raw_k_off + d];
+        }
+    }
+}
+
 static inline const device bfloat* q4_kv_row(
     const device bfloat* pk_base,
     const device bfloat* tk_base,
@@ -914,6 +976,47 @@ kernel void q4_qsa_norm_rope(
         const float ang = float(old_kv_len + s) * freq;
         const float cs = cos(ang);
         const float sn = sin(ang);
+        const float x0 = rbuf[pair];
+        const float x1 = rbuf[pair + 32u];
+        nv = (d < 32u) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
+    }
+    q_idx_out[(s * 4u + h) * 128u + d] = float(bfloat(nv));
+}
+
+kernel void q4_qsa_norm_mrope(
+    const device bfloat* all_proj [[buffer(0)]],
+    const device bfloat* q_norm_w [[buffer(1)]],
+    const device float* mrope_cs [[buffer(2)]],
+    device float* q_idx_out [[buffer(3)]],
+    constant uint& S [[buffer(4)]],
+    constant uint& all_proj_cols [[buffer(5)]],
+    constant uint& idx_q_off [[buffer(6)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint d = tid3.x; // 0..127
+    const uint h = tgid.x; // 0..3
+    const uint s = tgid.y; // 0..S-1
+    if (s >= S || h >= 4u) return;
+    const float val = float(all_proj[s * all_proj_cols + idx_q_off + h * 128u + d]);
+    float ssq = simd_sum(val * val);
+    threadgroup float shared[4];
+    threadgroup float rbuf[64];
+    if ((d & 31u) == 0u) shared[d >> 5u] = ssq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (d < 32u) {
+        float v = (d < 4u) ? shared[d] : 0.0f;
+        v = simd_sum(v);
+        if (d == 0u) shared[0] = rsqrt(v / 128.0f + 1e-6f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float nv = float(bfloat(val * shared[0] * float(q_norm_w[d])));
+    if (d < 64u) rbuf[d] = nv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (d < 64u) {
+        const uint pair = d & 31u;
+        const float cs = mrope_cs[s * 64u + pair];
+        const float sn = mrope_cs[s * 64u + 32u + pair];
         const float x0 = rbuf[pair];
         const float x1 = rbuf[pair + 32u];
         nv = (d < 32u) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);

@@ -816,13 +816,32 @@ pub const Qwen4ServingModel = struct {
         return qwen4_snapshot.loadSnapshotFromDisk(self, prefix_ids);
     }
 
+    pub const TappedOut = struct { logits: Array, tap_hidden: Array };
+
+    const VisionNativeCtx = struct {
+        vision_bf16: [*]const u16,
+        n_vis_rows: usize,
+        mrope_cs: [*]const f32, // [ids.len * 64] ([cos[32], sin[32]] per token)
+        prev_len: usize,
+        old_rope_delta: i32,
+    };
+
     fn forwardNativePrefill(
         self: *Qwen4ServingModel,
         ids: []const u32,
         tap_ids: []const usize,
-    ) !?struct { logits: Array, tap_hidden: Array } {
+    ) !?TappedOut {
+        return self.forwardNativePrefillImpl(ids, tap_ids, null);
+    }
+
+    fn forwardNativePrefillImpl(
+        self: *Qwen4ServingModel,
+        ids: []const u32,
+        tap_ids: []const usize,
+        vision_ctx: ?VisionNativeCtx,
+    ) !?TappedOut {
         if (ids.len == 0) return null;
-        if (self.ane != null and ids.len > 768) return null;
+        if (vision_ctx == null and self.ane != null and ids.len > 768) return null;
         if (std.c.getenv("DMLX_NO_QWEN4_NATIVE_PREFILL") != null) return null;
         if (std.c.getenv("DMLX_NO_QWEN4_NATIVE_VERIFY") != null) return null;
         if (pagedKvConfig() != null) return null;
@@ -1024,6 +1043,7 @@ pub const Qwen4ServingModel = struct {
         defer self.allocator.free(tap_buf);
 
         var embed_bf16: [max_chunk * 2048]u16 = undefined;
+        var vis_cursor: usize = 0;
         var pos: usize = 0;
         var total_gpu_ms: f64 = 0.0;
         var n_chunks: usize = 0;
@@ -1066,6 +1086,18 @@ pub const Qwen4ServingModel = struct {
             const step: usize = @min(ids.len - pos, max_chunk);
             const chunk_ids = ids[pos .. pos + step];
             if (!self.dequantizeEmbedRows(chunk_ids, embed_bf16[0 .. step * 2048])) return null;
+            if (vision_ctx) |vctx| {
+                for (chunk_ids, 0..) |tid, r| {
+                    if (tid == self.cfg.image_token_id) {
+                        if (vis_cursor >= vctx.n_vis_rows) return null;
+                        @memcpy(
+                            embed_bf16[r * 2048 .. (r + 1) * 2048],
+                            vctx.vision_bf16[vis_cursor * 2048 .. (vis_cursor + 1) * 2048],
+                        );
+                        vis_cursor += 1;
+                    }
+                }
+            }
 
             const is_last_chunk = (pos + step == ids.len);
             const need_taps = (tap_ids.len > 0) and (pos + step > tap_start);
@@ -1083,6 +1115,7 @@ pub const Qwen4ServingModel = struct {
                 .start_pos = cur_offset + self.rope_delta,
                 .compute_logits = @intFromBool(is_last_chunk),
                 .capture_taps = @intFromBool(need_taps),
+                .mrope_cos_sin = if (vision_ctx) |vctx| vctx.mrope_cs + pos * 64 else null,
                 .gdn_states = &gdn_views,
                 .full_states = &full_views,
             };
@@ -1135,17 +1168,45 @@ pub const Qwen4ServingModel = struct {
                                             const n_bits: u32 = (@as(u32, @bitCast(nf)) + 0x7FFF) & 0xFFFF0000;
                                             normed_v[d] = @bitCast(n_bits);
                                         }
-                                        const pos_f: f32 = @floatFromInt(nb * 4 + self.rope_delta);
-                                        for (0..32) |pair| {
-                                            const exp_arg = -2.0 * @as(f32, @floatFromInt(pair)) / 64.0;
-                                            const freq = std.math.pow(f32, fa.rope_theta, exp_arg);
-                                            const ang = pos_f * freq;
-                                            const cs = @cos(ang);
-                                            const sn = @sin(ang);
-                                            const x0 = normed_v[pair];
-                                            const x1 = normed_v[pair + 32];
-                                            normed_v[pair] = x0 * cs - x1 * sn;
-                                            normed_v[pair + 32] = x1 * cs + x0 * sn;
+                                        if (vision_ctx) |vctx| {
+                                            const global_tok: usize = @as(usize, @intCast(nb)) * 4;
+                                            if (global_tok >= vctx.prev_len and global_tok - vctx.prev_len < ids.len) {
+                                                const loc = global_tok - vctx.prev_len;
+                                                for (0..32) |pair| {
+                                                    const cs = vctx.mrope_cs[loc * 64 + pair];
+                                                    const sn = vctx.mrope_cs[loc * 64 + 32 + pair];
+                                                    const x0 = normed_v[pair];
+                                                    const x1 = normed_v[pair + 32];
+                                                    normed_v[pair] = x0 * cs - x1 * sn;
+                                                    normed_v[pair + 32] = x1 * cs + x0 * sn;
+                                                }
+                                            } else {
+                                                const pos_f: f32 = @floatFromInt(nb * 4 + vctx.old_rope_delta);
+                                                for (0..32) |pair| {
+                                                    const exp_arg = -2.0 * @as(f32, @floatFromInt(pair)) / 64.0;
+                                                    const freq = std.math.pow(f32, fa.rope_theta, exp_arg);
+                                                    const ang = pos_f * freq;
+                                                    const cs = @cos(ang);
+                                                    const sn = @sin(ang);
+                                                    const x0 = normed_v[pair];
+                                                    const x1 = normed_v[pair + 32];
+                                                    normed_v[pair] = x0 * cs - x1 * sn;
+                                                    normed_v[pair + 32] = x1 * cs + x0 * sn;
+                                                }
+                                            }
+                                        } else {
+                                            const pos_f: f32 = @floatFromInt(nb * 4 + self.rope_delta);
+                                            for (0..32) |pair| {
+                                                const exp_arg = -2.0 * @as(f32, @floatFromInt(pair)) / 64.0;
+                                                const freq = std.math.pow(f32, fa.rope_theta, exp_arg);
+                                                const ang = pos_f * freq;
+                                                const cs = @cos(ang);
+                                                const sn = @sin(ang);
+                                                const x0 = normed_v[pair];
+                                                const x1 = normed_v[pair + 32];
+                                                normed_v[pair] = x0 * cs - x1 * sn;
+                                                normed_v[pair + 32] = x1 * cs + x0 * sn;
+                                            }
                                         }
                                         const out_row = dst_u16[@as(usize, @intCast(nb)) * 128 .. (@as(usize, @intCast(nb)) + 1) * 128];
                                         for (0..128) |d| {
@@ -3437,6 +3498,89 @@ pub const Qwen4ServingModel = struct {
         return self.forwardVisionPrefillInner(ids, image_features, image_blocks, null, false);
     }
 
+    fn tryForwardNativeVisionTapped(
+        self: *Qwen4ServingModel,
+        ids: []const u32,
+        image_features: []const Array,
+        image_blocks: []const [3]i32,
+        tap_ids: []const usize,
+        continue_cache: bool,
+    ) !?TappedOut {
+        // Native Metal prefill chunks at 64 tokens, re-reading MoE expert weights
+        // per chunk; for single-chunk ROI vision turns (<= 64 tokens) native Metal
+        // avoids MLX graph overhead, while larger multi-chunk frames stay faster on
+        // single-shot MLX prefill.
+        if (ids.len == 0 or ids.len > 64 or image_features.len != 1 or self.cfg.rotaryDims() != 64) return null;
+        if (std.c.getenv("DMLX_NO_QWEN4_NATIVE_PREFILL") != null) return null;
+        if (std.c.getenv("DMLX_NO_QWEN4_NATIVE_VERIFY") != null) return null;
+        if (pagedKvConfig() != null) return null;
+        const fshape = image_features[0].shape();
+        if (fshape.len != 2 or fshape[1] != 2048) return null;
+        var n_pads: usize = 0;
+        for (ids) |t| n_pads += @intFromBool(t == self.cfg.image_token_id);
+        if (n_pads != @as(usize, @intCast(fshape[0]))) return null;
+
+        const prev_len: usize = if (continue_cache) @intCast(self.currentCacheLen()) else 0;
+        const old_rope_delta: i32 = if (continue_cache) self.rope_delta else 0;
+
+        var mrope_res = try qwen38_mrope.computePositionIds(
+            self.allocator,
+            ids,
+            image_blocks,
+            self.cfg.image_token_id,
+            self.cfg.vision_start_token_id,
+        );
+        defer mrope_res.deinit(self.allocator);
+        if (continue_cache) {
+            const base_pos: i32 = @as(i32, @intCast(prev_len)) + old_rope_delta;
+            for (&mrope_res.position_ids) |ch| {
+                for (ch) |*p| p.* += base_pos;
+            }
+        }
+
+        // Build [ids.len, 64] f32 interleaved cos/sin table for native Metal MRoPE.
+        var selector: [32]u2 = undefined;
+        qwen38_mrope.interleavedPositionSelectorRuntime(self.cfg.mrope_section, &selector);
+        var inv_freq: [32]f64 = undefined;
+        const theta: f64 = @floatCast(self.cfg.rope_theta);
+        for (0..32) |i| {
+            inv_freq[i] = 1.0 / std.math.pow(f64, theta, @as(f64, @floatFromInt(2 * i)) / 64.0);
+        }
+        const mrope_cs = try self.allocator.alloc(f32, ids.len * 64);
+        defer self.allocator.free(mrope_cs);
+        for (0..ids.len) |t| {
+            const row = mrope_cs[t * 64 .. (t + 1) * 64];
+            for (0..32) |pair| {
+                const ch = selector[pair];
+                const ang = @as(f64, @floatFromInt(mrope_res.position_ids[ch][t])) * inv_freq[pair];
+                row[pair] = @floatCast(@cos(ang));
+                row[32 + pair] = @floatCast(@sin(ang));
+            }
+        }
+
+        var vis_bf16 = if (image_features[0].dtype() == .bfloat16)
+            try shape_mod.contiguous(self.ctx, image_features[0])
+        else blk_cast: {
+            var cast_a = try ops.astype(self.ctx, image_features[0], .bfloat16);
+            defer cast_a.deinit();
+            break :blk_cast try shape_mod.contiguous(self.ctx, cast_a);
+        };
+        defer vis_bf16.deinit();
+        try vis_bf16.eval();
+        const vis_ptr: [*]const u16 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(vis_bf16.inner) orelse return null));
+
+        if (!continue_cache) self.reset();
+        const out = try self.forwardNativePrefillImpl(ids, tap_ids, .{
+            .vision_bf16 = vis_ptr,
+            .n_vis_rows = n_pads,
+            .mrope_cs = mrope_cs.ptr,
+            .prev_len = prev_len,
+            .old_rope_delta = old_rope_delta,
+        }) orelse return null;
+        self.rope_delta = old_rope_delta + mrope_res.rope_delta;
+        return out;
+    }
+
     /// Multimodal prefill with DFlash2 tapped hidden capture.
     pub fn forwardVisionPrefillTapped(
         self: *Qwen4ServingModel,
@@ -3444,7 +3588,10 @@ pub const Qwen4ServingModel = struct {
         image_features: []const Array,
         image_blocks: []const [3]i32,
         tap_ids: []const usize,
-    ) !struct { logits: Array, tap_hidden: Array } {
+    ) !TappedOut {
+        if (try self.tryForwardNativeVisionTapped(ids, image_features, image_blocks, tap_ids, false)) |nv_out| {
+            return nv_out;
+        }
         var tap = HiddenTap.init(tap_ids);
         defer tap.deinit();
         var logits = try self.forwardVisionPrefillInner(ids, image_features, image_blocks, &tap, false);
@@ -3461,7 +3608,10 @@ pub const Qwen4ServingModel = struct {
         image_features: []const Array,
         image_blocks: []const [3]i32,
         tap_ids: []const usize,
-    ) !struct { logits: Array, tap_hidden: Array } {
+    ) !TappedOut {
+        if (try self.tryForwardNativeVisionTapped(ids, image_features, image_blocks, tap_ids, true)) |nv_out| {
+            return nv_out;
+        }
         var tap = HiddenTap.init(tap_ids);
         defer tap.deinit();
         var logits = try self.forwardVisionPrefillInner(ids, image_features, image_blocks, &tap, true);

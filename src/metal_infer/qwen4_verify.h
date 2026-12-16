@@ -251,6 +251,7 @@ typedef struct {
     int32_t start_pos;           // absolute position of row 0
     int32_t compute_logits;      // non-zero => run final_mixer + lm_head on row S-1
     int32_t capture_taps;        // non-zero => capture tap_bf16 [S, tap_count * 2048]
+    const float *mrope_cos_sin;  // optional [S, 64] f32 ([cos[32], sin[32]] per row) for 3D MRoPE vision prefill
     const Qwen4GdnStateView *gdn_states;   // [30] mutable, updated in-place
     const Qwen4FullStateView *full_states; // [10] mutable, updated in-place
 } Qwen4PrefillInputs;

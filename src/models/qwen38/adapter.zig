@@ -1906,6 +1906,114 @@ pub const Qwen38VTableAdapter = struct {
         return self.mtpPrefillTail(ids, out.logits, out.hidden_all);
     }
 
+    fn dspineVisionOrAppend(self: *Qwen38VTableAdapter, ids: []const u32, vision: ?generation.VisionData, is_append: bool) anyerror!generation.MtpStepOut {
+        const m = self.dspine.?;
+        const ctx = self.model.ctx;
+        self.dspine_block_len = 0;
+        self.dspine_block_idx = 0;
+        self.live_tokens.clearRetainingCapacity();
+        if (is_append) {
+            df2_nv.dflash2_native_sync(self.dspine_native);
+            self.model.syncNativeVerify();
+        } else {
+            self.dspine_ctx.?.reset();
+            self.df2_recent_len = 0;
+            self.df2_recent_pos = 0;
+            self.dspine_vocab_tier = 0;
+        }
+        const tail_start = ids.len -| self.df2_recent_tokens.len;
+        for (ids[tail_start..]) |t| self.df2RecordToken(t);
+        for (ids[tail_start..]) |id| self.dspineUpdateVocabTier(id);
+        self.dspine_use_subset = (self.df2_subset_lm_head != null and self.dspine_vocab_tier == 0);
+
+        var tap = qwen38.Qwen38ServingModel.HiddenTap.init(&m.cfg.target_layer_ids);
+        errdefer tap.deinit();
+        const res = if (vision) |v| (if (is_append)
+            try self.model.forwardTokensAppendVisionTap(ids, .{ .features = v.features, .blocks = v.blocks }, .last, &tap)
+        else
+            try self.model.forwardTokensWithVisionTap(ids, .{ .features = v.features, .blocks = v.blocks }, .last, &tap)) else try self.model.forwardTokensCoreCont(ids, .last, true, true, null, &tap);
+        defer res.logits.deinit();
+        defer if (res.hidden) |rh| rh.deinit();
+
+        if (try tap.finish(ctx)) |rows| {
+            defer rows.deinit();
+            try self.dspine_ctx.?.observe(rows);
+        }
+        if (self.dspine_native != null) {
+            const total_len: usize = @intCast(self.dspine_ctx.?.fed);
+            const init_cap: i32 = @intCast(@min(m.cfg.sliding_window, @max(@as(usize, 512), total_len + 512)));
+            try self.dspine_ctx.?.ensureCap(init_cap);
+            try self.dspine_ctx.?.evalSlabs();
+        }
+        const vocab: i32 = res.logits.shape()[2];
+        const flat_bf16 = try ops.reshape(ctx, res.logits, &[_]i32{vocab});
+        defer flat_bf16.deinit();
+        const logits = try ops.astype(ctx, flat_bf16, .float32);
+        errdefer logits.deinit();
+        const dummy_h = try Array.zeros(self.allocator, &[_]i32{ 1, 1 }, .bfloat16);
+        return .{ .logits = logits, .hidden = dummy_h };
+    }
+
+    fn dflash2VisionOrAppend(self: *Qwen38VTableAdapter, ids: []const u32, vision: ?generation.VisionData, is_append: bool) anyerror!generation.MtpStepOut {
+        const m = self.dflash2.?;
+        const ctx = self.model.ctx;
+        const window: usize = @intCast(m.cfg.sliding_window - 1);
+        self.dflash2ClearBlock();
+        self.dflash2ClearPending();
+        self.df2_ring_ready = false;
+        self.live_tokens.clearRetainingCapacity();
+        if (is_append) {
+            df2_nv.dflash2_native_sync(self.df2_native);
+            self.model.syncNativeVerify();
+        } else {
+            self.df2_ctx.?.reset();
+            self.df2_recent_len = 0;
+            self.df2_recent_pos = 0;
+        }
+        const tail_start = ids.len -| self.df2_recent_tokens.len;
+        for (ids[tail_start..]) |t| self.df2RecordToken(t);
+
+        var tap = qwen38.Qwen38ServingModel.HiddenTap.init(&qwen38.Qwen38ServingModel.dflash2_tap_layer_ids);
+        tap.max_rows = window;
+        errdefer tap.deinit();
+        const res = if (vision) |v| (if (is_append)
+            try self.model.forwardTokensAppendVisionTap(ids, .{ .features = v.features, .blocks = v.blocks }, .last, &tap)
+        else
+            try self.model.forwardTokensWithVisionTap(ids, .{ .features = v.features, .blocks = v.blocks }, .last, &tap)) else try self.model.forwardTokensCoreCont(ids, .last, true, true, null, &tap);
+        defer res.logits.deinit();
+        defer if (res.hidden) |rh| rh.deinit();
+
+        if (try tap.finish(ctx)) |rows| {
+            defer rows.deinit();
+            if (is_append and tap.dropped_rows == 0) {
+                if (!self.observeTapNative(rows)) {
+                    try self.df2_ctx.?.observeDecode(rows);
+                    self.df2_ring_ready = false;
+                }
+            } else {
+                try self.df2_ctx.?.observeAt(rows, tap.dropped_rows);
+                self.df2_ring_ready = false;
+            }
+        }
+        const vocab: i32 = res.logits.shape()[2];
+        const flat = try ops.reshape(ctx, res.logits, &[_]i32{vocab});
+        defer flat.deinit();
+        const logits = try ops.astype(ctx, flat, .float32);
+        errdefer logits.deinit();
+        {
+            const vec = c.c.mlx_vector_array_new();
+            defer _ = c.c.mlx_vector_array_free(vec);
+            _ = c.c.mlx_vector_array_append_value(vec, logits.inner);
+            for (0..m.cfg.num_hidden_layers) |l| {
+                _ = c.c.mlx_vector_array_append_value(vec, self.df2_ctx.?.keys[l].inner);
+                _ = c.c.mlx_vector_array_append_value(vec, self.df2_ctx.?.values[l].inner);
+            }
+            try c.check(c.c.mlx_eval(vec));
+        }
+        const dummy_h = try Array.zeros(self.allocator, &[_]i32{ 1, @intCast(self.model.cfg.hidden_size) }, .bfloat16);
+        return .{ .logits = logits, .hidden = dummy_h };
+    }
+
     /// Vision MTP prefill: backbone MRoPE prefill (resets state, installs
     /// rope_delta) + drafter priming, with the drafter's rope offset shifted
     /// by the same rope_delta the backbone decode steps use.
@@ -1913,7 +2021,8 @@ pub const Qwen38VTableAdapter = struct {
         const self: *Qwen38VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        if (self.dspine != null or self.dflash2 != null) return error.VisionMtpNotSupported;
+        if (self.dspine != null) return self.dspineVisionOrAppend(ids, vision, false);
+        if (self.dflash2 != null) return self.dflash2VisionOrAppend(ids, vision, false);
         const m = self.mtp orelse return error.MtpNotEnabled;
         m.cache.deinit();
         m.cache = .{};
@@ -1941,12 +2050,13 @@ pub const Qwen38VTableAdapter = struct {
         return out;
     }
 
-    /// Incremental text continuation on the active Qwen3.8 MTP session (no reset).
+    /// Incremental text continuation on the active Qwen3.8 MTP/DSpine/DFlash2 session (no reset).
     fn mtpAppendText(ctx_ptr: *anyopaque, ids: []const u32) anyerror!generation.MtpStepOut {
         const self: *Qwen38VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        if (self.dspine != null or self.dflash2 != null) return error.IncrementalNotSupported;
+        if (self.dspine != null) return self.dspineVisionOrAppend(ids, null, true);
+        if (self.dflash2 != null) return self.dflash2VisionOrAppend(ids, null, true);
         const m = self.mtp orelse return error.MtpNotEnabled;
         self.mtp_round_old_len = null;
         const res = try self.model.forwardTokensAppendAllHidden(ids);
@@ -1957,12 +2067,13 @@ pub const Qwen38VTableAdapter = struct {
         return out;
     }
 
-    /// Incremental vision continuation on the active Qwen3.8 MTP session (no reset).
+    /// Incremental vision continuation on the active Qwen3.8 MTP/DSpine/DFlash2 session (no reset).
     fn mtpAppendVision(ctx_ptr: *anyopaque, ids: []const u32, vision: generation.VisionData) anyerror!generation.MtpStepOut {
         const self: *Qwen38VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        if (self.dspine != null or self.dflash2 != null) return error.IncrementalNotSupported;
+        if (self.dspine != null) return self.dspineVisionOrAppend(ids, vision, true);
+        if (self.dflash2 != null) return self.dflash2VisionOrAppend(ids, vision, true);
         const m = self.mtp orelse return error.MtpNotEnabled;
         self.mtp_round_old_len = null;
         const res = try self.model.forwardTokensAppendVisionCapture(ids, .{

@@ -1820,11 +1820,11 @@ pub const Qwen38ServingModel = struct {
     /// cache.len() + delta. Returns last-position logits, same contract as
     /// forwardTokensLast. Always a fresh prefill (resets state).
     pub fn forwardTokensWithVision(self: *Qwen38ServingModel, ids: []const u32, vision: VisionInput) !Array {
-        const res = try self.forwardTokensWithVisionImpl(ids, vision, .none);
+        const res = try self.forwardTokensWithVisionImpl(ids, vision, .none, null);
         return res.logits;
     }
 
-    fn forwardTokensWithVisionImpl(self: *Qwen38ServingModel, ids: []const u32, vision: VisionInput, capture: HiddenCapture) !ForwardCoreOut {
+    fn forwardTokensWithVisionImpl(self: *Qwen38ServingModel, ids: []const u32, vision: VisionInput, capture: HiddenCapture, tap: ?*HiddenTap) !ForwardCoreOut {
         const allocator = self.allocator;
         const ctx = self.ctx;
         const cfg = self.cfg;
@@ -1960,7 +1960,7 @@ pub const Qwen38ServingModel = struct {
         var mr = try buildMropeCosSin(allocator, cfg, &mres, ids.len);
         defer mr.deinit();
 
-        const res = try self.forwardTokensCoreCont(ids, capture, true, false, .{ .emb = emb, .mrope = mr }, null);
+        const res = try self.forwardTokensCoreCont(ids, capture, true, false, .{ .emb = emb, .mrope = mr }, tap);
         // Only after the reset inside the prefill: decode/verify offsets
         // shift by the delta from here on.
         self.setRopeDelta(mres.rope_delta);
@@ -2029,7 +2029,14 @@ pub const Qwen38ServingModel = struct {
     /// identical dataflow; `capture` .all returns the pre-final-norm hidden
     /// [1, L, hidden] bf16, .last the last position only.
     pub fn forwardTokensWithVisionCapture(self: *Qwen38ServingModel, ids: []const u32, vision: VisionInput, capture: HiddenCapture) !ForwardCoreOut {
-        return self.forwardTokensWithVisionImpl(ids, vision, capture);
+        return self.forwardTokensWithVisionImpl(ids, vision, capture, null);
+    }
+
+    pub fn forwardTokensWithVisionTap(self: *Qwen38ServingModel, ids: []const u32, vision: VisionInput, capture: HiddenCapture, tap: ?*HiddenTap) !ForwardCoreOut {
+        const prev_suppress = self.suppress_snapshot_restore;
+        self.suppress_snapshot_restore = true;
+        defer self.suppress_snapshot_restore = prev_suppress;
+        return self.forwardTokensWithVisionImpl(ids, vision, capture, tap);
     }
 
     /// Current cached sequence length from the first full-attention layer.
@@ -2058,13 +2065,23 @@ pub const Qwen38ServingModel = struct {
         vision: VisionInput,
         capture: HiddenCapture,
     ) !ForwardCoreOut {
+        return self.forwardTokensAppendVisionTap(ids, vision, capture, null);
+    }
+
+    pub fn forwardTokensAppendVisionTap(
+        self: *Qwen38ServingModel,
+        ids: []const u32,
+        vision: VisionInput,
+        capture: HiddenCapture,
+        tap: ?*HiddenTap,
+    ) !ForwardCoreOut {
         const allocator = self.allocator;
         const ctx = self.ctx;
         const cfg = self.cfg;
         const hidden: i32 = @intCast(cfg.hidden_size);
 
         if (vision.blocks.len == 0) {
-            return self.forwardTokensCoreCont(ids, capture, true, true, null, null);
+            return self.forwardTokensCoreCont(ids, capture, true, true, null, tap);
         }
         if (!cfg.mrope_interleaved) return error.UnsupportedMropeLayout;
         var n_pads: usize = 0;
@@ -2105,7 +2122,7 @@ pub const Qwen38ServingModel = struct {
         var mr = try buildMropeCosSin(allocator, cfg, &mres, ids.len);
         defer mr.deinit();
 
-        const res = try self.forwardTokensCoreCont(ids, capture, true, true, .{ .emb = emb, .mrope = mr }, null);
+        const res = try self.forwardTokensCoreCont(ids, capture, true, true, .{ .emb = emb, .mrope = mr }, tap);
         self.setRopeDelta(self.rope_delta + mres.rope_delta);
         return res;
     }
