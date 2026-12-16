@@ -368,6 +368,10 @@ pub const MtpOps = struct {
     /// Maximum CopyIndex continuation tokens supported by `verifyTree` (excluding anchor).
     /// Default 7 (`L <= 8`); widened native verify engines (sg64) set this to 63.
     max_copy_nodes: usize = 7,
+    /// Optional domain-specialist drafter selector (`domain` matches `DrafterDomain` enum).
+    /// Invoked once per request before speculative decode begins; adapters without a
+    /// specialist pool leave this null.
+    selectDrafterDomain: ?*const fn (ctx: *anyopaque, domain: u8) void = null,
 };
 
 /// 2-request concurrent DFlash2 tree-batching interface.

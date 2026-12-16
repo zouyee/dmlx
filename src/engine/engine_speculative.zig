@@ -20,6 +20,7 @@ const request_state = @import("request_state.zig");
 const completion_signal = @import("completion_signal.zig");
 const content_class = @import("content_class.zig");
 const dual_sam_mod = @import("dual_sam.zig");
+const drafter_router = @import("drafter_router.zig");
 const sampling_mod = @import("../sampling.zig");
 const qwen38_gdn_prof = @import("../models/qwen38/gdn.zig");
 const verify_qmm_mod = @import("../models/common/verify_qmm.zig");
@@ -312,12 +313,24 @@ pub fn processMtpRequest(
     var tree_rounds: usize = 0;
     var tree_nodes: usize = 0;
     var tree_path_tokens: usize = 0;
+    const drafter_domain: drafter_router.DrafterDomain = blk: {
+        if (std.c.getenv("DMLX_NO_DRAFTER_ROUTER") != null or req.prompt_tokens.len < 8) break :blk .general;
+        const sample_len = @min(req.prompt_tokens.len, 2048);
+        const prompt_text = self.tokenizer.decode(req.prompt_tokens[0..sample_len], allocator) catch break :blk .general;
+        defer allocator.free(prompt_text);
+        break :blk drafter_router.classifyText(prompt_text);
+    };
+    if (mtp.selectDrafterDomain) |sel| {
+        sel(self.model.ptr, @intFromEnum(drafter_domain));
+    }
+    const domain_sam_policy = drafter_router.samPolicy(drafter_domain);
     const tree_copy_enabled = std.c.getenv("DMLX_NO_TREE_COPY_INDEX") == null;
     const sam_prompt_min: usize = blk: {
-        const s = std.c.getenv("DMLX_DF2_COPY_MIN") orelse break :blk 6;
-        break :blk std.fmt.parseInt(usize, std.mem.span(s), 10) catch 6;
+        const s = std.c.getenv("DMLX_DF2_COPY_MIN") orelse break :blk domain_sam_policy.prompt_min_match;
+        break :blk std.fmt.parseInt(usize, std.mem.span(s), 10) catch domain_sam_policy.prompt_min_match;
     };
-    const sam_intra_min: usize = @max(sam_prompt_min, 8);
+    const sam_intra_min: usize = @max(sam_prompt_min, domain_sam_policy.intra_min_match);
+    const sam_graft_cap: usize = domain_sam_policy.graft_budget;
     const sam_disagree_cap = std.c.getenv("DMLX_NO_SAM_DISAGREE_CAP") == null;
     const sam_draft_probe = std.c.getenv("DMLX_NO_SAM_DRAFT_PROBE") == null;
     var dual_sam = dual_sam_mod.DualSam.init(req.prompt_tokens.len);
@@ -548,7 +561,7 @@ pub fn processMtpRequest(
                         cur_parent = @intCast(ci);
                     }
                     const max_cap: usize = @max(df2_tree_max_nodes, mtp.max_copy_nodes);
-                    const graft_budget = @min(max_cap -| ttoks.items.len, 8);
+                    const graft_budget = @min(max_cap -| ttoks.items.len, sam_graft_cap);
                     if (chain_len >= 2 and graft_budget >= 2) {
                         if (dual_sam.probeDraftPrefix(context.items, chain_toks[0..chain_len], graft_budget, 5)) |hit| {
                             var parent_idx: i32 = @intCast(chain_idx[hit.prefix_len - 1]);
