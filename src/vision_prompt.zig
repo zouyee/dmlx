@@ -30,6 +30,165 @@ pub const ProcessedImages = struct {
     }
 };
 
+fn retainArray(src: Array) !Array {
+    var dst = c.c.mlx_array_new();
+    errdefer _ = c.c.mlx_array_free(dst);
+    try c.check(c.c.mlx_array_set(&dst, src.inner));
+    return .{ .inner = dst };
+}
+
+/// Content-addressed LRU cache of single-image ViT outputs in Unified Memory.
+/// Retains the same MLX ArrayDesc via `mlx_array_set`, so once the engine thread
+/// materializes the feature tensor, subsequent cache hits reuse the UMA buffer
+/// with zero copy and zero ViT compute.
+pub const VisionFeatureCache = struct {
+    pub const default_capacity: usize = 4;
+
+    const Entry = struct {
+        hash: u64,
+        byte_len: usize,
+        features: Array,
+        blocks: [][3]i32,
+        blocks_text: []u8,
+        n_pads: usize,
+        identity: u64,
+
+        fn deinit(self: *Entry, allocator: std.mem.Allocator) void {
+            self.features.deinit();
+            allocator.free(self.blocks);
+            allocator.free(self.blocks_text);
+        }
+    };
+
+    pub const LookupOut = struct {
+        data: generation.VisionData,
+        blocks_text: []u8,
+        n_pads: usize,
+        cached: bool,
+        encode_ms: f64,
+    };
+
+    entries: std.ArrayList(Entry) = .empty,
+    capacity: usize = default_capacity,
+
+    pub fn deinit(self: *VisionFeatureCache, allocator: std.mem.Allocator) void {
+        for (self.entries.items) |*e| e.deinit(allocator);
+        self.entries.deinit(allocator);
+    }
+
+    pub fn clear(self: *VisionFeatureCache, allocator: std.mem.Allocator) void {
+        for (self.entries.items) |*e| e.deinit(allocator);
+        self.entries.clearRetainingCapacity();
+    }
+
+    pub fn keyHash(bytes: []const u8) u64 {
+        return std.hash.Wyhash.hash(0, bytes);
+    }
+
+    fn findIndex(self: *const VisionFeatureCache, hash: u64, byte_len: usize) ?usize {
+        for (self.entries.items, 0..) |e, i| {
+            if (e.hash == hash and e.byte_len == byte_len) return i;
+        }
+        return null;
+    }
+
+    fn cloneEntry(allocator: std.mem.Allocator, e: *const Entry) !LookupOut {
+        var feats = try retainArray(e.features);
+        errdefer feats.deinit();
+        const blocks = try allocator.dupe([3]i32, e.blocks);
+        errdefer allocator.free(blocks);
+        const blocks_text = try allocator.dupe(u8, e.blocks_text);
+        return .{
+            .data = .{ .features = feats, .blocks = blocks, .identity = e.identity },
+            .blocks_text = blocks_text,
+            .n_pads = e.n_pads,
+            .cached = true,
+            .encode_ms = 0.0,
+        };
+    }
+
+    pub fn put(self: *VisionFeatureCache, allocator: std.mem.Allocator, hash: u64, byte_len: usize, proc: *const ProcessedImages) !void {
+        if (self.findIndex(hash, byte_len)) |idx| {
+            const existing = self.entries.orderedRemove(idx);
+            try self.entries.append(allocator, existing);
+            return;
+        }
+        var feats = try retainArray(proc.data.features);
+        errdefer feats.deinit();
+        const blocks = try allocator.dupe([3]i32, proc.data.blocks);
+        errdefer allocator.free(blocks);
+        const blocks_text = try allocator.dupe(u8, proc.blocks_text);
+        errdefer allocator.free(blocks_text);
+        if (self.entries.items.len >= self.capacity) {
+            var oldest = self.entries.orderedRemove(0);
+            oldest.deinit(allocator);
+        }
+        try self.entries.append(allocator, .{
+            .hash = hash,
+            .byte_len = byte_len,
+            .features = feats,
+            .blocks = blocks,
+            .blocks_text = blocks_text,
+            .n_pads = proc.n_pads,
+            .identity = proc.data.identity,
+        });
+    }
+
+    pub fn getOrEncode(
+        self: *VisionFeatureCache,
+        allocator: std.mem.Allocator,
+        ctx: ops.EagerContext,
+        vops: *const generation.VisionOps,
+        vops_ctx: *anyopaque,
+        img_bytes: []const u8,
+    ) !LookupOut {
+        const hash = keyHash(img_bytes);
+        if (self.findIndex(hash, img_bytes.len)) |idx| {
+            const entry = self.entries.orderedRemove(idx);
+            try self.entries.append(allocator, entry);
+            return cloneEntry(allocator, &self.entries.items[self.entries.items.len - 1]);
+        }
+        const vt0 = std.c.mach_absolute_time() * 125 / 3;
+        const imgs = [_]generation.VisionImage{.{ .bytes = img_bytes }};
+        var proc = try processImages(allocator, ctx, vops, vops_ctx, &imgs);
+        errdefer proc.deinit(allocator);
+        const encode_ms = @as(f64, @floatFromInt((std.c.mach_absolute_time() * 125 / 3) - vt0)) / 1e6;
+        self.put(allocator, hash, img_bytes.len, &proc) catch |err| {
+            std.log.debug("[VisionFeatureCache] cache put skipped: {}", .{err});
+        };
+        const out_blocks_text = proc.blocks_text;
+        proc.blocks_text = &.{};
+        return .{
+            .data = proc.data,
+            .blocks_text = out_blocks_text,
+            .n_pads = proc.n_pads,
+            .cached = false,
+            .encode_ms = encode_ms,
+        };
+    }
+
+    pub fn preEncode(
+        self: *VisionFeatureCache,
+        allocator: std.mem.Allocator,
+        ctx: ops.EagerContext,
+        vops: *const generation.VisionOps,
+        vops_ctx: *anyopaque,
+        img_bytes: []const u8,
+    ) void {
+        const hash = keyHash(img_bytes);
+        if (self.findIndex(hash, img_bytes.len) != null) return;
+        const imgs = [_]generation.VisionImage{.{ .bytes = img_bytes }};
+        var proc = processImages(allocator, ctx, vops, vops_ctx, &imgs) catch |err| {
+            std.log.debug("[VisionFeatureCache] eager pre-encode skipped: {}", .{err});
+            return;
+        };
+        defer proc.deinit(allocator);
+        self.put(allocator, hash, img_bytes.len, &proc) catch |err| {
+            std.log.debug("[VisionFeatureCache] eager cache put skipped: {}", .{err});
+        };
+    }
+};
+
 pub fn appendImageBlock(
     buf: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
@@ -304,4 +463,38 @@ test "validatePadCount: matches and mismatch" {
     try validatePadCount(&ids, image_token, 2);
     try std.testing.expectError(error.ImageBlockMismatch, validatePadCount(&ids, image_token, 1));
     try std.testing.expectError(error.ImageBlockMismatch, validatePadCount(&ids, image_token, 3));
+}
+
+test "VisionFeatureCache retains arrays zero-copy and evicts LRU entries" {
+    c.initErrorHandler();
+    const allocator = std.testing.allocator;
+    var cache = VisionFeatureCache{};
+    defer cache.deinit(allocator);
+
+    for (0..(VisionFeatureCache.default_capacity + 1)) |i| {
+        var key_buf: [16]u8 = undefined;
+        const key = std.fmt.bufPrint(&key_buf, "frame-{d}", .{i}) catch unreachable;
+        const feats = try Array.zeros(allocator, &.{ 2, 4 }, .float32);
+        const blocks = try allocator.dupe([3]i32, &.{.{ 1, 1, 2 }});
+        const blocks_text = try allocator.dupe(u8, "<|image_pad|>");
+        var proc = ProcessedImages{
+            .data = .{ .features = feats, .blocks = blocks, .identity = i + 1 },
+            .blocks_text = blocks_text,
+            .n_pads = 1,
+        };
+        defer proc.deinit(allocator);
+        try cache.put(allocator, VisionFeatureCache.keyHash(key), key.len, &proc);
+    }
+
+    try std.testing.expectEqual(VisionFeatureCache.default_capacity, cache.entries.items.len);
+    try std.testing.expect(cache.findIndex(VisionFeatureCache.keyHash("frame-0"), "frame-0".len) == null);
+    const idx = cache.findIndex(VisionFeatureCache.keyHash("frame-1"), "frame-1".len).?;
+    var cloned = try VisionFeatureCache.cloneEntry(allocator, &cache.entries.items[idx]);
+    defer {
+        cloned.data.deinit(allocator);
+        allocator.free(cloned.blocks_text);
+    }
+    try std.testing.expect(cloned.cached);
+    try std.testing.expectEqual(@as(u64, 2), cloned.data.identity);
+    try std.testing.expectEqualStrings("<|image_pad|>", cloned.blocks_text);
 }

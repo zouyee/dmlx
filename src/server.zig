@@ -36,6 +36,7 @@ pub const tokenize = @import("server/tokenize.zig");
 pub const utils = @import("server/utils.zig");
 pub const tooling = @import("server/tooling.zig");
 pub const websocket = @import("server/websocket.zig");
+pub const realtime_protocol = @import("server/realtime_protocol.zig");
 pub const realtime = @import("server/realtime.zig");
 
 pub const ServerConfig = config.ServerConfig;

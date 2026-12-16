@@ -680,3 +680,123 @@ test "applyQwen4: thinking on/off, multi-turn reasoning, and native tool role" {
     defer allocator.free(et_str);
     try std.testing.expectEqualStrings(off_str, et_str);
 }
+
+/// Format an incremental user turn (for live KV continuation without re-emitting
+/// the system prompt) matching `template_type`.
+pub fn formatIncrementalTurn(
+    allocator: std.mem.Allocator,
+    template_type: ChatTemplateType,
+    close_prev_assistant: bool,
+    image_block: ?[]const u8,
+    user_text: []const u8,
+    skip_thinking: bool,
+) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    const default_prompt = "Observe the updated screen and output the next action.";
+    switch (template_type) {
+        .inkling => {
+            if (close_prev_assistant) {
+                try out.appendSlice(allocator, "<|end_message|><|content_model_end_sampling|>");
+            }
+            if (image_block) |ib| {
+                try out.appendSlice(allocator, "<|message_user|>");
+                try out.appendSlice(allocator, ib);
+                try out.appendSlice(allocator, "<|end_message|>");
+            }
+            if (user_text.len > 0 or image_block == null) {
+                try out.appendSlice(allocator, "<|message_user|><|content_text|>");
+                try out.appendSlice(allocator, if (user_text.len > 0) user_text else default_prompt);
+                try out.appendSlice(allocator, "<|end_message|>");
+            }
+            if (skip_thinking) {
+                try out.appendSlice(allocator, "<|message_model|><|content_text|>");
+            }
+        },
+        .qwen4 => {
+            if (close_prev_assistant) {
+                try out.appendSlice(allocator, "<|im_end|>\n");
+            }
+            try out.appendSlice(allocator, "<|im_start|>user\n");
+            if (image_block) |ib| try out.appendSlice(allocator, ib);
+            try out.appendSlice(allocator, if (user_text.len > 0) user_text else default_prompt);
+            try out.appendSlice(allocator, "<|im_end|>\n<|im_start|>assistant\n<think>");
+            if (skip_thinking) {
+                try out.appendSlice(allocator, "</think>");
+            }
+        },
+        else => {
+            if (close_prev_assistant) {
+                try out.appendSlice(allocator, "<|im_end|>\n");
+            }
+            try out.appendSlice(allocator, "<|im_start|>user\n");
+            if (image_block) |ib| try out.appendSlice(allocator, ib);
+            try out.appendSlice(allocator, if (user_text.len > 0) user_text else default_prompt);
+            try out.appendSlice(allocator, "<|im_end|>\n<|im_start|>assistant\n");
+            if (skip_thinking) {
+                try out.appendSlice(allocator, "<think>\n\n</think>\n\n");
+            }
+        },
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Optional direct-answer prefix appended after `applyWithOptions` when
+/// `reasoning_effort == "none"` for templates whose cold generation prompt
+/// does not open the text content channel automatically.
+pub fn directAnswerSuffix(template_type: ChatTemplateType, skip_thinking: bool) []const u8 {
+    if (template_type == .inkling and skip_thinking) return "<|message_model|><|content_text|>";
+    return "";
+}
+
+/// Strip model-internal message/content control tokens from streamed output
+/// text deltas so clients receive clean text/JSON directly.
+pub fn stripOutputControlTokens(allocator: std.mem.Allocator, template_type: ChatTemplateType, input: []const u8) ![]u8 {
+    if (template_type != .inkling) return allocator.dupe(u8, input);
+    const markers = [_][]const u8{
+        "<|message_model|>",
+        "<|content_text|>",
+        "<|end_message|>",
+        "<|content_model_end_sampling|>",
+    };
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < input.len) {
+        var matched = false;
+        for (markers) |m| {
+            if (std.mem.startsWith(u8, input[i..], m)) {
+                i += m.len;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            try out.append(allocator, input[i]);
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+test "formatIncrementalTurn and stripOutputControlTokens handle Inkling, Qwen4, and ChatML" {
+    const allocator = std.testing.allocator;
+    const t_ink = try formatIncrementalTurn(allocator, .inkling, true, "<|content_image|><|unused_200054|>", "click Save", true);
+    defer allocator.free(t_ink);
+    try std.testing.expectEqualStrings(
+        "<|end_message|><|content_model_end_sampling|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_text|>click Save<|end_message|><|message_model|><|content_text|>",
+        t_ink,
+    );
+
+    const t_q4 = try formatIncrementalTurn(allocator, .qwen4, false, null, "ping", true);
+    defer allocator.free(t_q4);
+    try std.testing.expectEqualStrings("<|im_start|>user\nping<|im_end|>\n<|im_start|>assistant\n<think></think>", t_q4);
+
+    const t_cml = try formatIncrementalTurn(allocator, .chatml, true, null, "ping", true);
+    defer allocator.free(t_cml);
+    try std.testing.expectEqualStrings("<|im_end|>\n<|im_start|>user\nping<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", t_cml);
+
+    const cleaned = try stripOutputControlTokens(allocator, .inkling, "<|message_model|><|content_text|>{\"action\":\"click\"}<|end_message|>");
+    defer allocator.free(cleaned);
+    try std.testing.expectEqualStrings("{\"action\":\"click\"}", cleaned);
+}
