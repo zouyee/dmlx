@@ -187,6 +187,7 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
             .vtable_serial = server_state.vtable_serial,
             .speculative_ngram = server_state.speculative_ngram,
             .speculative_mtp = server_state.speculative_mtp,
+            .spec_max_batch = server_state.spec_max_batch,
             .prefix_cache_max_entries = server_config.prefix_cache_entries,
             .prefix_cache_max_bytes = server_config.prefix_cache_mb << 20,
             .system_pressure = &server_state.system_pressure,

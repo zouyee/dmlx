@@ -157,21 +157,10 @@ pub fn getSystemFreeMemoryBytes() usize {
     return @intCast(pages * @as(u64, page_size));
 }
 
-/// Adaptive MLX buffer-pool clear threshold scaled by physical RAM so smaller
-/// unified-memory Macs (16/24/32 GB) don't accumulate an 8 GiB pool on top of
-/// model weights and trigger swap thrashing.
+/// Adaptive MLX buffer-pool clear threshold scaled by physical RAM.
+/// Delegates to `runtime_config.cacheClearThreshold()` (single source of truth).
 pub fn adaptiveCacheClearThresholdBytes() usize {
-    const gib: usize = 1024 * 1024 * 1024;
-    if (std.c.getenv("DMLX_ENGINE_CACHE_CLEAR_GB")) |s| {
-        if (std.fmt.parseInt(usize, std.mem.span(s), 10)) |gb| {
-            return if (gb == 0) std.math.maxInt(usize) else gb * gib;
-        } else |_| {}
-    }
-    const total = getSystemMemoryBytes();
-    if (total == 0 or total >= 60 * gib) return 8 * gib;
-    if (total >= 30 * gib) return 2 * gib;
-    if (total >= 22 * gib) return 2 * gib;
-    return 2 * gib;
+    return @import("runtime_config.zig").cacheClearThreshold().bytes;
 }
 
 /// Swap usage in bytes (used = total - free) via sysctl vm.swapusage.

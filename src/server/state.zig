@@ -121,6 +121,7 @@ pub const ServerState = struct {
     scheduler: ?scheduler_mod.Scheduler,
     speculative_ngram: ?usize,
     speculative_mtp: ?usize,
+    spec_max_batch: ?usize,
     prompt_cache_file: ?[]const u8,
     prefix_disk_cache: ?prefix_disk_mod.PrefixDiskCache,
     running: bool,
@@ -362,6 +363,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
             .scheduler = null,
             .speculative_ngram = config.speculative_ngram,
             .speculative_mtp = config.speculative_mtp,
+            .spec_max_batch = config.spec_max_batch,
             .prompt_cache_file = null,
             .prefix_disk_cache = null,
             .native_engine = ne,
@@ -384,17 +386,15 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         std.log.info("Using MLX + custom Metal engine for {s}", .{arch_name});
     }
 
-    // Configure MLX GPU wired memory limit (75% of system RAM) before loading
-    // weights so model weights + long-context KV slabs stay wired and resident
-    // in GPU memory instead of being paged out by macOS at 8K+ context.
-    if (std.c.getenv("DMLX_NO_WIRED_LIMIT") == null) {
+    // Configure MLX GPU wired memory limit (default 75% of system RAM, unified
+    // in `runtime_config.wiredLimit`) before loading weights so model
+    // weights + long-context KV slabs stay wired and resident in GPU memory.
+    const wired_lim = @import("../runtime_config.zig").wiredLimit();
+    if (wired_lim.bytes) |wired_cap| {
         const sys_mem = memory_mod.getSystemMemoryBytes();
-        if (sys_mem > 0) {
-            const wired_cap: usize = @intCast(sys_mem * 3 / 4);
-            var old_wired: usize = 0;
-            _ = c.c.mlx_set_wired_limit(&old_wired, wired_cap);
-            std.log.info("MLX wired limit: {d} MiB (was {d} MiB, system={d} MiB)", .{ wired_cap >> 20, old_wired >> 20, sys_mem >> 20 });
-        }
+        var old_wired: usize = 0;
+        _ = c.c.mlx_set_wired_limit(&old_wired, wired_cap);
+        std.log.info("MLX wired limit: {d} MiB [{s}] (was {d} MiB, system={d} MiB)", .{ wired_cap >> 20, wired_lim.source, old_wired >> 20, sys_mem >> 20 });
     }
 
     // ------------------------------------------------------------------
@@ -645,6 +645,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         .scheduler = null,
         .speculative_ngram = config.speculative_ngram,
         .speculative_mtp = config.speculative_mtp,
+        .spec_max_batch = config.spec_max_batch,
         .prompt_cache_file = config.prompt_cache_file,
         .prefix_disk_cache = if (config.kv_cold_dir) |cold_dir|
             prefix_disk_mod.PrefixDiskCache.init(allocator, cold_dir, kvcache.default_page_size) catch null

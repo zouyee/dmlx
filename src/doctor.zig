@@ -11,6 +11,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const catalog = @import("catalog.zig");
+const runtime_config = @import("runtime_config.zig");
 // Not re-exported by the mlx-zig bindings; declared against libmlxc directly.
 extern "c" fn mlx_metal_is_available(res: *bool) c_int;
 extern "c" fn _NSGetExecutablePath(buf: [*]u8, bufsize: *u32) c_int;
@@ -176,6 +177,57 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io) !u8 {
             report(.info, "development layout (system mlx-c via pkg-config)", .{});
         }
     }
+
+    std.debug.print("\n== speculative & memory guard ==\n", .{});
+    const spec_lim = runtime_config.specMaxBatchSlots(null, 32);
+    if (spec_lim.explicit) {
+        report(.info, "speculative max batch slots: {d} (explicit via {s}; CLI --spec-max-batch overrides)", .{ spec_lim.max_slots, spec_lim.source });
+    } else {
+        report(.pass, "speculative max batch slots: {d} (auto from {d} GB RAM; override via --spec-max-batch or DMLX_SPEC_MAX_BATCH)", .{ spec_lim.max_slots, total_ram_gb });
+    }
+    const batch_nodes = runtime_config.specBatchNodes(spec_lim.max_slots, 64);
+    if (batch_nodes.explicit) {
+        report(.info, "speculative batch draft nodes: {d} (explicit via {s})", .{ batch_nodes.nodes, batch_nodes.source });
+    } else {
+        report(.pass, "speculative batch draft nodes: adaptive (B=2->5, B=4->3, B=8->5; override via DMLX_SPEC_BATCH_NODES)", .{});
+    }
+    const wired_lim = runtime_config.wiredLimit();
+    if (wired_lim.bytes) |wb| {
+        if (wired_lim.explicit) {
+            report(.info, "MLX wired limit: {d} MiB (explicit via {s}; shared with concurrent slot admission guard)", .{ wb >> 20, wired_lim.source });
+        } else {
+            report(.pass, "MLX wired limit: {d} GB (auto 75% of {d} GB RAM; override via DMLX_WIRED_LIMIT_MB or DMLX_NO_WIRED_LIMIT)", .{ wb >> 30, total_ram_gb });
+        }
+    } else if (wired_lim.explicit) {
+        report(.warn, "MLX wired limit: disabled ({s})", .{wired_lim.source});
+    }
+    const cache_clear = runtime_config.cacheClearThreshold();
+    if (cache_clear.explicit) {
+        report(.info, "MLX buffer pool clear threshold: {d} GB (explicit via {s})", .{ cache_clear.bytes / (1 << 30), cache_clear.source });
+    } else {
+        report(.pass, "MLX buffer pool clear threshold: {d} GB (auto)", .{cache_clear.bytes / (1 << 30)});
+    }
+    report(.pass, "system memory guard: default warn at 92% RAM, shed at 95% (--system-mem-guard)", .{});
+
+    std.debug.print("\n== audio & realtime ==\n", .{});
+    if (runtime_config.ttsCmd()) |cmd| {
+        report(.pass, "TTS backend: custom command via DMLX_TTS_CMD ({s})", .{cmd});
+    } else {
+        report(.pass, "TTS backend: macOS in-process SpeechSynthesis + ExtAudioFile (24kHz PCM16; fallback /usr/bin/say; override via DMLX_TTS_CMD)", .{});
+    }
+    if (runtime_config.sttCmd()) |cmd| {
+        report(.pass, "STT backend: custom command via DMLX_STT_CMD ({s})", .{cmd});
+    } else if (runtime_config.whisperModel()) |wm| {
+        report(.pass, "STT backend: whisper-cli with DMLX_WHISPER_MODEL ({s})", .{wm});
+    } else {
+        report(.info, "STT backend: not configured (set DMLX_STT_CMD or DMLX_WHISPER_MODEL to enable /v1/audio/transcriptions)", .{});
+    }
+    const rt_stream_tts = runtime_config.realtimeSentenceTtsEnabled();
+    report(.pass, "Realtime audio: sentence-streaming TTS={s}, chunk={d} B (~{d} ms @ 24kHz PCM16)", .{
+        if (rt_stream_tts) "on" else "off",
+        runtime_config.realtimeAudioChunkBytes(),
+        runtime_config.realtimeAudioChunkBytes() * 1000 / 48000,
+    });
 
     std.debug.print("\n== models ==\n", .{});
     var installed_count: usize = 0;

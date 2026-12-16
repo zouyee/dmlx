@@ -77,6 +77,7 @@ pub const qlora = @import("qlora.zig");
 pub const moe_router = @import("moe_router.zig");
 pub const model_pool = @import("model_pool.zig");
 pub const memory = @import("memory.zig");
+pub const runtime_config = @import("runtime_config.zig");
 pub const benchmark = @import("benchmark.zig");
 pub const evaluate = @import("evaluate.zig");
 pub const distributed = @import("distributed.zig");

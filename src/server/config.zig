@@ -52,7 +52,8 @@ pub const ServerConfig = struct {
     inkling_kv_bits: u8 = 0,
     prompt_cache_file: ?[]const u8 = null,
     speculative_ngram: ?usize = null,
-    speculative_mtp: ?usize = null, // MTP speculative decoding (Qwen3.8 drafter)
+    speculative_mtp: ?usize = null, // Speculative decoding depth (DFlash2/DSpine/MTP)
+    spec_max_batch: ?usize = null, // Explicit max concurrent slots for speculative batching (null = auto by RAM)
 
     kv_tier: KvTier = .ram,
     kv_cold_dir: ?[]const u8 = null,

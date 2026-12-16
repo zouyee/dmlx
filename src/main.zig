@@ -86,6 +86,7 @@ const ServerCommand = struct {
     prompt_cache_file: ?[]const u8 = null,
     speculative_ngram: ?usize = null,
     speculative_mtp: ?usize = null, // MTP/DFlash2/DSpine speculative decoding (auto-enabled at 7 when drafter is installed)
+    spec_max_batch: ?usize = null, // Explicit max concurrent slots for speculative batching (null = auto by RAM)
     speculative_explicit_off: bool = false,
     daemon: bool = false,
     smelt: bool = false,
@@ -220,6 +221,7 @@ pub fn main(init: std.process.Init) !void {
             .prompt_cache_file = cmd.prompt_cache_file,
             .speculative_ngram = cmd.speculative_ngram,
             .speculative_mtp = effective_spec_mtp,
+            .spec_max_batch = cmd.spec_max_batch,
             .smelt = cmd.smelt,
             .smelt_experts = cmd.smelt_experts,
             .smelt_strategy = cmd.smelt_strategy,
@@ -336,6 +338,7 @@ fn printUsage() void {
         \\    -d, --daemon                Run server in background (logs at ~/.cache/dmlx/server.log)
         \\    --port <n>                  HTTP port (default: 8080)
         \\    --speculative-mtp <n>       Max draft depth (default: auto 7 when drafter installed; 0 disables)
+        \\    --spec-max-batch <n>        Max concurrent slots for speculative batching (default: auto by RAM; 1 disables)
         \\    --no-speculative            Disable speculative decoding explicitly
         \\    --max-tokens <n>            Maximum tokens per request (default: 16384)
         \\    --temperature <t>           Sampling temperature (default: 0.8)
@@ -451,6 +454,8 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
         } else if (std.mem.eql(u8, flag, "--speculative-mtp")) {
             cmd.speculative_mtp = try std.fmt.parseInt(usize, value, 10);
             if (cmd.speculative_mtp == 0) cmd.speculative_explicit_off = true;
+        } else if (std.mem.eql(u8, flag, "--spec-max-batch")) {
+            cmd.spec_max_batch = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, flag, "--no-speculative")) {
             cmd.speculative_explicit_off = true;
             cmd.speculative_mtp = null;
