@@ -20,7 +20,7 @@
 #define Q4_MAX_GDN 36
 #define Q4_MAX_FULL 16
 #define Q4_MAX_L 64
-#define Q4_MAX_PREFILL 64
+#define Q4_MAX_PREFILL 256
 #define Q4_PAGE_SIZE DMLX_PAGE_SIZE_16K
 
 typedef DmlxBufSlice Q4BufSlice;
@@ -619,17 +619,19 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
         e->b_dfs_tape = alloc_buf(dev, 256 * 4, shared, rl);
         e->b_positions = alloc_buf(dev, Q4_MAX_PREFILL * 4, shared, rl);
         e->b_mrope_cs = alloc_buf(dev, Q4_MAX_PREFILL * 64 * 4, shared, rl);
-        e->b_row_parent = alloc_buf(dev, Q4_MAX_L * 4, shared, rl);
+        e->b_row_parent = alloc_buf(dev, Q4_MAX_PREFILL * 4, shared, rl);
         e->b_acc_path = alloc_buf(dev, 2 * Q4_MAX_L * 4, shared, rl);
 
         e->b_pf_gdn_in_all = alloc_buf(dev, Q4_MAX_PREFILL * 12352 * 2, priv, rl);
         e->b_pf_gdn_q = alloc_buf(dev, Q4_MAX_PREFILL * 2048 * 4, priv, rl);
         e->b_pf_gdn_k = alloc_buf(dev, Q4_MAX_PREFILL * 2048 * 4, priv, rl);
         e->b_pf_gdn_v = alloc_buf(dev, Q4_MAX_PREFILL * 4096 * 4, priv, rl);
-        e->b_pf_work_exp = alloc_buf(dev, 512 * 4, priv, rl);
-        e->b_pf_work_off = alloc_buf(dev, 512 * 4, priv, rl);
-        e->b_pf_work_cnt = alloc_buf(dev, 512 * 4, priv, rl);
-        e->b_pf_pairs = alloc_buf(dev, 512 * 2, priv, rl);
+        // QMV work occupies [0..255]; MMA work occupies [256..256 + 256 + Q4_MAX_PREFILL].
+        const size_t pf_work_cap = 256u + 256u + Q4_MAX_PREFILL;
+        e->b_pf_work_exp = alloc_buf(dev, pf_work_cap * 4, priv, rl);
+        e->b_pf_work_off = alloc_buf(dev, pf_work_cap * 4, priv, rl);
+        e->b_pf_work_cnt = alloc_buf(dev, pf_work_cap * 4, priv, rl);
+        e->b_pf_pairs = alloc_buf(dev, Q4_MAX_PREFILL * 8 * 2, priv, rl);
         e->b_pf_logits = alloc_buf(dev, (size_t)e->vocab_size * 2, shared, rl);
 
         for (int i = 0; i < ng; ++i) {
@@ -1079,7 +1081,8 @@ int qwen4_native_verify_tree(
                 [enc setBytes:&e->rope_theta length:sizeof(float) atIndex:13];
                 [enc dispatchThreadgroups:MTLSizeMake(18, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                if (inp->full_states[fi].qsa_n_complete > inp->full_states[fi].qsa_block_topk &&
+                if (S <= Q4_MAX_L &&
+                    inp->full_states[fi].qsa_n_complete > inp->full_states[fi].qsa_block_topk &&
                     inp->full_states[fi].qsa_n_complete <= 16384 &&
                     inp->full_states[fi].qsa_block_topk > 0 &&
                     inp->full_states[fi].qsa_block_topk <= 512) {
@@ -1145,7 +1148,7 @@ int qwen4_native_verify_tree(
                     [enc setBytes:&apc length:sizeof(uint32_t) atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake(16, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     Q4_BARRIER(enc);
-                } else if (old_kv >= 256u) {
+                } else if (old_kv >= 256u && S <= Q4_MAX_L) {
                     Q4_BARRIER(enc);
                     const bool use_mma_16 = (S <= 8u && e->p_full_dense_sdpa_split_mma && e->p_full_qsa_sdpa_merge_16);
                     if (use_mma_16) {
@@ -2769,7 +2772,8 @@ int qwen4_native_prefill_chunk(
                 }
                 Q4_BARRIER(enc);
 
-                if (inp->full_states[fi].qsa_n_complete > inp->full_states[fi].qsa_block_topk &&
+                if (S <= Q4_MAX_L &&
+                    inp->full_states[fi].qsa_n_complete > inp->full_states[fi].qsa_block_topk &&
                     inp->full_states[fi].qsa_n_complete <= 16384 &&
                     inp->full_states[fi].qsa_block_topk > 0 &&
                     inp->full_states[fi].qsa_block_topk <= 512) {
@@ -2848,7 +2852,7 @@ int qwen4_native_prefill_chunk(
                     [enc setBytes:&all_cols length:sizeof(uint32_t) atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake(16, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     Q4_BARRIER(enc);
-                } else if (old_kv >= 256u) {
+                } else if (old_kv >= 256u && S <= Q4_MAX_L) {
                     [enc setComputePipelineState:e->p_full_dense_sdpa_split];
                     [enc setBuffer:e->b_full_q offset:0 atIndex:0];
                     [enc setBuffer:full_k[fi].buf offset:full_k[fi].offset atIndex:1];

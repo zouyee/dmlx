@@ -1035,14 +1035,19 @@ pub const Qwen4ServingModel = struct {
         const ple_conv_ptr = @constCast(c.c.mlx_array_data_uint8(ple_st.conv_state.?.inner) orelse return null);
         const ple_conv_nbytes = c.c.mlx_array_nbytes(ple_st.conv_state.?.inner);
 
-        const max_chunk: usize = 64;
+        const max_chunk: usize = blk: {
+            const s = std.c.getenv("DMLX_Q4_PREFILL_CHUNK") orelse break :blk 256;
+            const v = std.fmt.parseInt(usize, std.mem.span(s), 10) catch 256;
+            break :blk @max(@as(usize, 1), @min(v, 256));
+        };
         const keep_taps: usize = @min(ids.len, 256);
         const tap_start: usize = ids.len - keep_taps;
         const tap_cols: usize = tap_ids.len * 2048;
         const tap_buf = try self.allocator.alloc(u16, keep_taps * tap_cols);
         defer self.allocator.free(tap_buf);
 
-        var embed_bf16: [max_chunk * 2048]u16 = undefined;
+        const embed_bf16 = try self.allocator.alloc(u16, max_chunk * 2048);
+        defer self.allocator.free(embed_bf16);
         var vis_cursor: usize = 0;
         var pos: usize = 0;
         var total_gpu_ms: f64 = 0.0;
@@ -1083,7 +1088,9 @@ pub const Qwen4ServingModel = struct {
         };
 
         while (pos < ids.len) {
-            const step: usize = @min(ids.len - pos, max_chunk);
+            const qsa_active = (fi > 0 and full_views[0].qsa_n_complete > full_views[0].qsa_block_topk and full_views[0].qsa_block_topk > 0);
+            const chunk_cap: usize = if (qsa_active) @min(max_chunk, 64) else max_chunk;
+            const step: usize = @min(ids.len - pos, chunk_cap);
             const chunk_ids = ids[pos .. pos + step];
             if (!self.dequantizeEmbedRows(chunk_ids, embed_bf16[0 .. step * 2048])) return null;
             if (vision_ctx) |vctx| {
@@ -1104,7 +1111,7 @@ pub const Qwen4ServingModel = struct {
 
             var ple_ctx: PlePrefillCtx = .{ .self = self, .chunk_ids = chunk_ids };
             const pinp: qwen4_nv.Qwen4PrefillInputs = .{
-                .embed_bf16 = &embed_bf16,
+                .embed_bf16 = embed_bf16.ptr,
                 .ple_emb_bf16 = null,
                 .ple_anc = null,
                 .ple_prep_cb = &PlePrefillCtx.run,

@@ -3490,7 +3490,7 @@ kernel void q4_router_topk8_pack_prefill(
     const uint sg = tid >> 5u;
     const uint lane = tid & 31u;
     const uint total_pairs = S * 8u;
-    threadgroup ushort tg_exp[512];
+    threadgroup ushort tg_exp[2048];
 
     for (uint s = sg; s < S; s += 8u) {
         float vals[8];
