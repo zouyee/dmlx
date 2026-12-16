@@ -401,6 +401,21 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         var old_wired: usize = 0;
         _ = c.c.mlx_set_wired_limit(&old_wired, wired_cap);
         std.log.info("MLX wired limit: {d} MiB [{s}] (was {d} MiB, system={d} MiB)", .{ wired_cap >> 20, wired_lim.source, old_wired >> 20, sys_mem >> 20 });
+        // Cap MLX's reusable buffer pool (default 2 GiB, override via
+        // DMLX_MLX_CACHE_LIMIT_MB) so Whisper/Kokoro/ViT/prefill do not hoard
+        // 7+ GiB of dead buffers and trigger mid-turn pool teardowns.
+        const cache_cap: usize = blk_cl: {
+            if (std.c.getenv("DMLX_MLX_CACHE_LIMIT_MB")) |raw| {
+                if (std.fmt.parseInt(usize, std.mem.span(raw), 10) catch null) |mb| {
+                    break :blk_cl mb << 20;
+                }
+            }
+            break :blk_cl @min(wired_cap / 4, @as(usize, 1024) << 20);
+        };
+        if (cache_cap > 0) {
+            var old_cache: usize = 0;
+            _ = c.c.mlx_set_cache_limit(&old_cache, cache_cap);
+        }
     }
 
     // ------------------------------------------------------------------
