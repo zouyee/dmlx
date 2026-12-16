@@ -3875,6 +3875,11 @@ pub fn load(
         .mu = undefined,
     };
     _ = pthread.pthread_mutex_init(&adapter.mu, null);
+    if (cfg_ptr.vision.depth > 0 and std.c.getenv("DMLX_LAZY_VISION") == null) {
+        _ = adapter.vision.ensureVit(allocator, ctx, model_path, adapter.vitConfig(), "qwen38") catch |err| {
+            std.log.warn("[qwen38] eager vision tower load failed ({}); falling back to lazy load", .{err});
+        };
+    }
 
     return ModelVTable{
         .forward = &Qwen38VTableAdapter.forward,

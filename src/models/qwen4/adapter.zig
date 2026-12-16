@@ -2535,6 +2535,11 @@ pub fn load(
     };
     adapter.vision_ops.image_token_id = model_ptr.cfg.image_token_id;
     _ = pthread.pthread_mutex_init(&adapter.mu, null);
+    if (model_ptr.cfg.vision.depth > 0 and std.c.getenv("DMLX_LAZY_VISION") == null) {
+        _ = adapter.vision.ensureVit(allocator, ctx, model_path, adapter.vitConfig(), "qwen4") catch |err| {
+            std.log.warn("[qwen4] eager vision tower load failed ({}); falling back to lazy load", .{err});
+        };
+    }
 
     return .{
         .forward = &Qwen4VTableAdapter.forward,

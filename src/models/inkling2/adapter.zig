@@ -243,6 +243,11 @@ pub const Inkling2VTableAdapter = struct {
             count += 1;
         }
         if (count == 0) return error.VisionNotSupported;
+        const eval_vec = c.c.mlx_vector_array_new();
+        defer _ = c.c.mlx_vector_array_free(eval_vec);
+        var vit_it = map.valueIterator();
+        while (vit_it.next()) |arr| _ = c.c.mlx_vector_array_append_value(eval_vec, arr.inner);
+        try c.check(c.c.mlx_eval(eval_vec));
         const vit = try self.allocator.create(inkling2_vit.Inkling2Vit);
         errdefer self.allocator.destroy(vit);
         vit.* = try inkling2_vit.Inkling2Vit.init(self.allocator, self.model.ctx, self.model.cfg.vision, &map);
@@ -3214,6 +3219,11 @@ pub fn load(
     errdefer allocator.free(adapter.model_path);
     adapter.req = &adapter.default_request;
     _ = pthread.pthread_mutex_init(&adapter.mu, null);
+    if (vision_available and std.c.getenv("DMLX_LAZY_VISION") == null) {
+        _ = adapter.ensureVit() catch |err| {
+            std.log.warn("Inkling2 eager vision tower load failed ({}); falling back to lazy load", .{err});
+        };
+    }
     std.log.info("Inkling2 weights resident: {d} tensors, {d} logical visits", .{ model.weights.map.count(), model.numVisits() });
     return .{
         .forward = &Inkling2VTableAdapter.forward,

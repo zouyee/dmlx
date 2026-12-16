@@ -71,6 +71,11 @@ pub const QwenVisionHost = struct {
             n_tensors += 1;
         }
         if (n_tensors == 0) return error.VisionNotSupported;
+        const eval_vec = c.c.mlx_vector_array_new();
+        defer _ = c.c.mlx_vector_array_free(eval_vec);
+        var vit_it = map.valueIterator();
+        while (vit_it.next()) |arr| _ = c.c.mlx_vector_array_append_value(eval_vec, arr.inner);
+        try c.check(c.c.mlx_eval(eval_vec));
         const v = try allocator.create(qwen38_vit.Qwen38Vit);
         errdefer allocator.destroy(v);
         v.* = try qwen38_vit.Qwen38Vit.init(allocator, ctx, vcfg, &map);
