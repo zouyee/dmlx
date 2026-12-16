@@ -234,6 +234,44 @@ int qwen4_native_commit_tree_pair(
     const Qwen4GdnStateView *gdn_states_b,
     const Qwen4FullStateView *full_states_b);
 
+// N-slot speculative tree verify (1 <= batch_size <= 32, sum(inputs[b].L) <= 64)
+// in ONE weight-shared Metal CB. Shares every dense/HC/MoE/LM-head weight read
+// across all B slots while isolating PLE conv, GDN conv/SSM, and FullAttn KV per slot.
+int qwen4_native_verify_tree_batch(
+    Qwen4NativeEngine *eng,
+    const Qwen4VerifyInputs *inputs,
+    int32_t batch_size,
+    Qwen4VerifyOutputs *out);
+
+// Fused lm_head + per-slot argmax or top-k/top-p keyed Gumbel-Max sampling for
+// an N-slot verified batch in ONE Metal CB (supports mixed greedy & sampled slots).
+int qwen4_native_sample_lm_head_batch(
+    Qwen4NativeEngine *eng,
+    const int32_t *L_per_slot,
+    int32_t batch_size,
+    const float *temperatures,
+    const float *top_ps,
+    const int32_t *top_ks,
+    const uint64_t *seeds,
+    const uint32_t *positions_all,
+    int32_t *out_tokens_all);
+
+typedef struct {
+    const int32_t *accepted_path;
+    int32_t acc_len;
+    int32_t L;
+    void *ple_conv_state_ptr;
+    size_t ple_conv_nbytes;
+    const Qwen4GdnStateView *gdn_states;
+    const Qwen4FullStateView *full_states;
+} Qwen4CommitSlot;
+
+// Commits accepted paths for all B slots in ONE async concurrent Metal CB.
+int qwen4_native_commit_tree_batch(
+    Qwen4NativeEngine *eng,
+    const Qwen4CommitSlot *slots,
+    int32_t batch_size);
+
 void qwen4_native_sync(Qwen4NativeEngine *eng);
 
 // Returns CPU-writable shared pointer to QSA block_k slab [16384, 128] bf16 for FullAttn layer fi.

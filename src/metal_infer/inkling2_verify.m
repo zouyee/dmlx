@@ -1808,7 +1808,8 @@ int inkling2_native_commit_tree(
         if (L <= 0 || L > MAX_L) return -1;
         memcpy([eng->buf_path contents], path, (size_t)path_len * sizeof(int32_t));
 
-        id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
+        // Retained CB: dynamic wrap_cached MTLBuffers may be rotated before async commit completes.
+        id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
         for (int v = 0; v < eng->num_visits; ++v) {
@@ -1876,7 +1877,8 @@ int inkling2_native_commit_tree_pair(
         memcpy([eng->buf_path contents], path_a, (size_t)path_len_a * sizeof(int32_t));
         memcpy([eng->buf_path_b contents], path_b, (size_t)path_len_b * sizeof(int32_t));
 
-        id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
+        // Retained CB: dynamic wrap_cached MTLBuffers may be rotated before async commit completes.
+        id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
         const uint32_t dims[4] = { 1024u, 1024u, (uint32_t)eng->H, (uint32_t)eng->H };

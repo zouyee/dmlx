@@ -133,6 +133,24 @@ pub extern "c" fn dflash2_native_observe_decode_pair(
     capacity_b: i32,
     rings_b: [*]const DFlash2RingLayerView,
 ) c_int;
+pub const DFlash2ObserveSlot = extern struct {
+    accepted_path: [*]const i32,
+    k: i32,
+    fed_start: i64,
+    write_start: i32,
+    ring_slots: i32,
+    capacity: i32,
+    rings: [*]const DFlash2RingLayerView,
+};
+
+pub extern "c" fn dflash2_native_observe_decode_batch(
+    eng: *DFlash2NativeEngine,
+    tap_bf16: *const anyopaque,
+    tap_rows_total: i32,
+    slots: [*]const DFlash2ObserveSlot,
+    batch_size: i32,
+) c_int;
+
 pub extern "c" fn dflash2_native_draft_front(
     eng: *DFlash2NativeEngine,
     block_ids: [*]const u32,
@@ -158,6 +176,23 @@ pub extern "c" fn dflash2_native_draft_front_pair(
     capacity_b: i32,
     rings_b: [*]const DFlash2RingLayerView,
     out_b: *DFlash2DraftFrontOut,
+    vocab_split: i32,
+    max_nodes: i32,
+) c_int;
+
+pub const DFlash2DraftSlot = extern struct {
+    block_ids: [*]const u32,
+    q_off: i32,
+    ctx_len: i32,
+    capacity: i32,
+    rings: [*]const DFlash2RingLayerView,
+    out: *DFlash2DraftFrontOut,
+};
+
+pub extern "c" fn dflash2_native_draft_front_batch(
+    eng: *DFlash2NativeEngine,
+    slots: [*]const DFlash2DraftSlot,
+    batch_size: i32,
     vocab_split: i32,
     max_nodes: i32,
 ) c_int;

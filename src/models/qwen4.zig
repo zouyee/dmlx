@@ -413,6 +413,37 @@ pub const Qwen4PairVerifyOut = struct {
     }
 };
 
+pub const max_batch_verify_slots: usize = 32;
+
+pub const Qwen4BatchVerifySlotInput = struct {
+    states: []LayerState,
+    evaled: *bool,
+    rope_delta: i32,
+    anchor: u32,
+    toks: []const u32,
+    pars: []const i32,
+};
+
+pub const Qwen4BatchVerifyOut = struct {
+    logits: ?Array = null, // [1, total_rows, V] (lazily materialized if needed)
+    slot_count: usize,
+    total_rows: usize,
+    slot_s: [max_batch_verify_slots]usize = .{0} ** max_batch_verify_slots,
+    slot_ids: [max_batch_verify_slots][]u32 = .{&.{}} ** max_batch_verify_slots,
+    allocator: std.mem.Allocator,
+    used_native: bool = true,
+    native_argmax: [64]i32 = .{0} ** 64,
+    native_tap_ptr: ?*const anyopaque = null,
+    native_final_normed_ptr: ?*const anyopaque = null,
+
+    pub fn deinit(self: *Qwen4BatchVerifyOut) void {
+        if (self.logits) |*lg| lg.deinit();
+        for (0..self.slot_count) |b| {
+            if (self.slot_ids[b].len > 0) self.allocator.free(self.slot_ids[b]);
+        }
+    }
+};
+
 pub const Qwen4ServingModel = struct {
     allocator: std.mem.Allocator,
     ctx: EagerContext,
@@ -3282,6 +3313,306 @@ pub const Qwen4ServingModel = struct {
         }
         try self.commitVerifyTreeOnStates(self.states, &self.rope_delta, &v.pre_snap_a.?, v.replay_cache_a, v.ids_a, path_a);
         try self.commitVerifyTreeOnStates(states_b, rope_delta_b_out, &v.pre_snap_b.?, v.replay_cache_b, v.ids_b, path_b);
+    }
+
+    pub fn sampleNativeVerifyLmHeadBatch(
+        self: *Qwen4ServingModel,
+        L_per_slot: []const i32,
+        temperatures: []const f32,
+        top_ps: []const f32,
+        top_ks: []const i32,
+        seeds: []const u64,
+        positions_all: []const u32,
+        out_tokens_all: []i32,
+    ) bool {
+        const nv = self.native_verify orelse return false;
+        const n = L_per_slot.len;
+        if (n < 1 or n > max_batch_verify_slots) return false;
+        if (temperatures.len != n or top_ps.len != n or top_ks.len != n or seeds.len != n) return false;
+        var tot: usize = 0;
+        for (0..n) |b| {
+            if (L_per_slot[b] < 1 or temperatures[b] <= 0.0 or top_ks[b] < 1 or top_ks[b] > 64) return false;
+            tot += @intCast(L_per_slot[b]);
+        }
+        if (tot < 1 or tot > 64 or positions_all.len != tot or out_tokens_all.len < tot) return false;
+        return qwen4_nv.qwen4_native_sample_lm_head_batch(
+            nv,
+            L_per_slot.ptr,
+            @intCast(n),
+            temperatures.ptr,
+            top_ps.ptr,
+            top_ks.ptr,
+            seeds.ptr,
+            positions_all.ptr,
+            out_tokens_all.ptr,
+        ) == 0;
+    }
+
+    pub fn forwardVerifyTreeBatch(
+        self: *Qwen4ServingModel,
+        slots: []const Qwen4BatchVerifySlotInput,
+        tap_ids: ?[]const usize,
+    ) !Qwen4BatchVerifyOut {
+        const n = slots.len;
+        if (n < 1 or n > max_batch_verify_slots or useQ8Kv() or self.layers.len != 40) return error.UnsupportedBatchVerify;
+        if (std.c.getenv("DMLX_NO_QWEN4_NATIVE_VERIFY") != null) return error.UnsupportedBatchVerify;
+
+        var total_rows: usize = 0;
+        for (slots) |sl| {
+            if (sl.pars.len != sl.toks.len) return error.InvalidTreeShape;
+            const sb = sl.toks.len + 1;
+            if (sb < 1 or sb > 64) return error.InvalidTreeShape;
+            total_rows += sb;
+        }
+        if (total_rows < 1 or total_rows > 64) return error.InvalidTreeShape;
+
+        for (self.layers, 0..) |*layer, li| {
+            if (layer.mixer == .full) {
+                const fa = &layer.mixer.full;
+                for (slots) |sl| {
+                    const sb: i32 = @intCast(sl.toks.len + 1);
+                    if (sl.states[li].full.offset + sb > fa.idx_budget) return error.ContextOverflow;
+                }
+            }
+        }
+        const eng = self.ensureNativeVerify(tap_ids) orelse return error.NativeVerifyUnavailable;
+
+        var out = Qwen4BatchVerifyOut{
+            .slot_count = n,
+            .total_rows = total_rows,
+            .allocator = self.allocator,
+            .used_native = true,
+        };
+        errdefer out.deinit();
+
+        const embed_all = try self.allocator.alloc(u16, total_rows * 2048);
+        defer self.allocator.free(embed_all);
+        const rp_all = try self.allocator.alloc(i32, total_rows);
+        defer self.allocator.free(rp_all);
+        const conv_anc_all = try self.allocator.alloc(i32, total_rows * 4);
+        defer self.allocator.free(conv_anc_all);
+        const pos_all = try self.allocator.alloc(i32, total_rows);
+        defer self.allocator.free(pos_all);
+        const tape_all = try self.allocator.alloc(i32, n * 64);
+        defer self.allocator.free(tape_all);
+        const gdn_views = try self.allocator.alloc([36]qwen4_nv.Qwen4GdnStateView, n);
+        defer self.allocator.free(gdn_views);
+        const full_views = try self.allocator.alloc([16]qwen4_nv.Qwen4FullStateView, n);
+        defer self.allocator.free(full_views);
+
+        const BatchPlePrepCtx = struct {
+            self: *Qwen4ServingModel,
+            ple_state: *PleState,
+            ids: []const u32,
+            row_parent: []const i32,
+            fn run(raw_ctx: ?*anyopaque, ple_emb_out: ?*anyopaque, ple_anc_out: ?[*]i32) callconv(.c) c_int {
+                const pctx: *@This() = @ptrCast(@alignCast(raw_ctx orelse return -1));
+                const s = pctx.self;
+                const t_l = pctx.ids.len;
+                const ple1 = &s.layers[1].ple.?;
+                var ple_rows_buf: [64 * 16]i64 = undefined;
+                const nh = ple1.table_store.heads.len;
+                const ple_rows = if (t_l * nh <= ple_rows_buf.len) ple_rows_buf[0 .. t_l * nh] else (s.allocator.alloc(i64, t_l * nh) catch return -1);
+                defer if (t_l * nh > ple_rows_buf.len) s.allocator.free(ple_rows);
+                pctx.ple_state.history.hashTokensTree(
+                    pctx.ids,
+                    pctx.row_parent,
+                    &ple1.table_store.mults,
+                    ple1.table_store.primes,
+                    ple1.table_store.heads_per_ngram,
+                    ple_rows,
+                );
+                const emb_dst: [*]u16 = @ptrCast(@alignCast(ple_emb_out orelse return -1));
+                if (!ple1.table_store.preadAndDequantizeHostBf16(ple_rows, t_l, emb_dst[0 .. t_l * 2048])) return -1;
+                const anc_dst = ple_anc_out orelse return -1;
+                for (0..t_l) |r| {
+                    for (0..4) |j| {
+                        const dist: usize = (3 - j) * 3;
+                        var cur: i32 = @intCast(r);
+                        var steps: usize = dist;
+                        while (cur >= 0 and steps > 0) : (steps -= 1) cur = pctx.row_parent[@intCast(cur)];
+                        anc_dst[r * 4 + j] = if (cur >= 0)
+                            9 + cur
+                        else
+                            @max(@as(i32, 0), 8 - @as(i32, @intCast(steps)));
+                    }
+                }
+                return 0;
+            }
+        };
+
+        var ple_ctxs: [max_batch_verify_slots]BatchPlePrepCtx = undefined;
+        var vinps: [max_batch_verify_slots]qwen4_nv.Qwen4VerifyInputs = undefined;
+
+        var row_cursor: usize = 0;
+        for (slots, 0..) |sl, b| {
+            const sb = sl.toks.len + 1;
+            out.slot_s[b] = sb;
+            const ids = try self.allocator.alloc(u32, sb);
+            ids[0] = sl.anchor;
+            @memcpy(ids[1..], sl.toks);
+            out.slot_ids[b] = ids;
+
+            const rp = rp_all[row_cursor .. row_cursor + sb];
+            var rd_buf: [64]i32 = undefined;
+            rp[0] = -1;
+            rd_buf[0] = 0;
+            for (sl.pars, 0..) |p, i| {
+                const parent_row: i32 = if (p < 0) 0 else p + 1;
+                rp[i + 1] = parent_row;
+                rd_buf[i + 1] = rd_buf[@intCast(parent_row)] + 1;
+            }
+
+            const conv_anc = conv_anc_all[row_cursor * 4 .. (row_cursor + sb) * 4];
+            for (0..sb) |r| {
+                for (0..4) |j| {
+                    var cur: i32 = @intCast(r);
+                    var steps: usize = 3 - j;
+                    while (cur >= 0 and steps > 0) : (steps -= 1) cur = rp[@intCast(cur)];
+                    conv_anc[r * 4 + j] = if (cur >= 0) cur else -1 - @as(i32, @intCast(steps));
+                }
+            }
+
+            const tape = tape_all[b * 64 .. (b + 1) * 64];
+            const tape_len = buildHeavyLightDfsTape(rp, tape[0..64]);
+
+            var pre_off: i32 = 0;
+            for (self.layers, 0..) |*layer, li| {
+                if (layer.mixer == .full) {
+                    pre_off = sl.states[li].full.offset;
+                    break;
+                }
+            }
+            const pos = pos_all[row_cursor .. row_cursor + sb];
+            for (0..sb) |r| pos[r] = pre_off + sl.rope_delta + rd_buf[r];
+
+            const emb_slice = embed_all[row_cursor * 2048 .. (row_cursor + sb) * 2048];
+            if (!self.dequantizeEmbedRows(ids, emb_slice)) return error.EmbedLookupFailed;
+
+            if (!try self.prepareNativeStatesForSlot(sl.states, sl.evaled, @intCast(sb), &gdn_views[b], &full_views[b])) {
+                return error.NativeStatesUnavailable;
+            }
+
+            const ple_st = &sl.states[1].ple.?;
+            ple_ctxs[b] = .{ .self = self, .ple_state = ple_st, .ids = ids, .row_parent = rp };
+            vinps[b] = .{
+                .embed_bf16 = emb_slice.ptr,
+                .ple_emb_bf16 = null,
+                .ple_anc = null,
+                .ple_prep_cb = &BatchPlePrepCtx.run,
+                .ple_prep_ctx = &ple_ctxs[b],
+                .ple_conv_state_ptr = @constCast(c.c.mlx_array_data_uint8(ple_st.conv_state.?.inner) orelse return error.MissingPleState),
+                .ple_conv_nbytes = c.c.mlx_array_nbytes(ple_st.conv_state.?.inner),
+                .conv_anc = conv_anc.ptr,
+                .dfs_tape = tape.ptr,
+                .dfs_len = @intCast(tape_len),
+                .positions = pos.ptr,
+                .row_parent = rp.ptr,
+                .L = @intCast(sb),
+                .gdn_states = &gdn_views[b],
+                .full_states = &full_views[b],
+                .skip_argmax = @intFromBool(self.native_verify_skip_argmax),
+            };
+            row_cursor += sb;
+        }
+
+        var vout: qwen4_nv.Qwen4VerifyOutputs = std.mem.zeroes(qwen4_nv.Qwen4VerifyOutputs);
+        if (qwen4_nv.qwen4_native_verify_tree_batch(eng, &vinps, @intCast(n), &vout) != 0) {
+            return error.NativeVerifyFailed;
+        }
+        out.native_argmax = vout.argmax_ids;
+        out.native_tap_ptr = vout.tap_bf16;
+        out.native_final_normed_ptr = vout.final_normed_bf16;
+        return out;
+    }
+
+    pub fn commitVerifyTreeBatch(
+        self: *Qwen4ServingModel,
+        v: *Qwen4BatchVerifyOut,
+        slot_states: []const []LayerState,
+        paths: []const []const usize,
+    ) !void {
+        const n = v.slot_count;
+        if (slot_states.len != n or paths.len != n) return error.InvalidBatchCommit;
+        var any_acc = false;
+        for (paths) |p| {
+            if (p.len > 0) {
+                any_acc = true;
+                break;
+            }
+        }
+        if (!any_acc) {
+            self.syncNativeVerify();
+            return;
+        }
+
+        var path_i32: [max_batch_verify_slots][64]i32 = undefined;
+        var acc_ids_buf: [64]u32 = undefined;
+        const gdn_all = try self.allocator.alloc([36]qwen4_nv.Qwen4GdnStateView, n);
+        defer self.allocator.free(gdn_all);
+        const full_all = try self.allocator.alloc([16]qwen4_nv.Qwen4FullStateView, n);
+        defer self.allocator.free(full_all);
+        var commit_slots: [max_batch_verify_slots]qwen4_nv.Qwen4CommitSlot = undefined;
+
+        for (0..n) |b| {
+            const p = paths[b];
+            const states = slot_states[b];
+            if (p.len > 0) {
+                for (p, 0..) |row, j| {
+                    path_i32[b][j] = @intCast(row);
+                    acc_ids_buf[j] = v.slot_ids[b][row];
+                }
+                states[1].ple.?.history.advance(acc_ids_buf[0..p.len]);
+                var gi: usize = 0;
+                var fi: usize = 0;
+                for (self.layers, 0..) |*layer, li| {
+                    const st = &states[li];
+                    switch (layer.mixer) {
+                        .linear => {
+                            gdn_all[b][gi] = .{
+                                .conv_state_ptr = @constCast(c.c.mlx_array_data_uint8(st.gdn.conv_state.?.inner)),
+                                .conv_nbytes = c.c.mlx_array_nbytes(st.gdn.conv_state.?.inner),
+                                .ssm_state_ptr = @constCast(c.c.mlx_array_data_uint8(st.gdn.ssm_state.?.inner)),
+                                .ssm_nbytes = c.c.mlx_array_nbytes(st.gdn.ssm_state.?.inner),
+                            };
+                            gi += 1;
+                        },
+                        .full => {
+                            full_all[b][fi] = st.full.toNativeView(0, 0).?;
+                            st.full.offset += @intCast(p.len);
+                            fi += 1;
+                        },
+                    }
+                }
+                const ple = &states[1].ple.?;
+                commit_slots[b] = .{
+                    .accepted_path = &path_i32[b],
+                    .acc_len = @intCast(p.len),
+                    .L = @intCast(v.slot_s[b]),
+                    .ple_conv_state_ptr = @constCast(c.c.mlx_array_data_uint8(ple.conv_state.?.inner)),
+                    .ple_conv_nbytes = c.c.mlx_array_nbytes(ple.conv_state.?.inner),
+                    .gdn_states = &gdn_all[b],
+                    .full_states = &full_all[b],
+                };
+            } else {
+                commit_slots[b] = .{
+                    .accepted_path = null,
+                    .acc_len = 0,
+                    .L = @intCast(v.slot_s[b]),
+                    .ple_conv_state_ptr = null,
+                    .ple_conv_nbytes = 0,
+                    .gdn_states = null,
+                    .full_states = null,
+                };
+            }
+        }
+
+        const rc = qwen4_nv.qwen4_native_commit_tree_batch(
+            self.native_verify.?,
+            &commit_slots,
+            @intCast(n),
+        );
+        if (rc != 0) return error.NativeCommitFailed;
     }
 
     pub fn embedLookup(self: *const Qwen4ServingModel, ids: []const u32) !Array {

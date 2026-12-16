@@ -240,3 +240,38 @@ pub extern "c" fn qwen4_native_commit_tree_pair(
     gdn_states_b: ?[*]const Qwen4GdnStateView,
     full_states_b: ?[*]const Qwen4FullStateView,
 ) i32;
+
+pub const Qwen4CommitSlot = extern struct {
+    accepted_path: ?[*]const i32,
+    acc_len: i32,
+    L: i32,
+    ple_conv_state_ptr: ?*anyopaque,
+    ple_conv_nbytes: usize,
+    gdn_states: ?[*]const Qwen4GdnStateView,
+    full_states: ?[*]const Qwen4FullStateView,
+};
+
+pub extern "c" fn qwen4_native_verify_tree_batch(
+    eng: *Qwen4NativeEngine,
+    inputs: [*]const Qwen4VerifyInputs,
+    batch_size: i32,
+    out: *Qwen4VerifyOutputs,
+) i32;
+
+pub extern "c" fn qwen4_native_sample_lm_head_batch(
+    eng: *Qwen4NativeEngine,
+    L_per_slot: [*]const i32,
+    batch_size: i32,
+    temperatures: [*]const f32,
+    top_ps: [*]const f32,
+    top_ks: [*]const i32,
+    seeds: [*]const u64,
+    positions_all: [*]const u32,
+    out_tokens_all: [*]i32,
+) i32;
+
+pub extern "c" fn qwen4_native_commit_tree_batch(
+    eng: *Qwen4NativeEngine,
+    slots: [*]const Qwen4CommitSlot,
+    batch_size: i32,
+) i32;

@@ -1391,7 +1391,8 @@ int qwen38_native_commit_tree(
 
     @autoreleasepool {
         memcpy([eng->buf_path contents], path, (size_t)path_len * sizeof(int32_t));
-        id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
+        // Retained CB: dynamic wrap_cached MTLBuffers may be rotated before async commit completes.
+        id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
         int gdn_cnt = 0, attn_cnt = 0;
@@ -1485,7 +1486,8 @@ int qwen38_native_commit_tree_pair(
     @autoreleasepool {
         if (path_len_a > 0) memcpy([eng->buf_path contents], path_a, (size_t)path_len_a * sizeof(int32_t));
         if (path_len_b > 0) memcpy([eng->buf_path_b contents], path_b, (size_t)path_len_b * sizeof(int32_t));
-        id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
+        // Retained CB: dynamic wrap_cached MTLBuffers may be rotated before async commit completes.
+        id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
         int gdn_cnt = 0, attn_cnt = 0;

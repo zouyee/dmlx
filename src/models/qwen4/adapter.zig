@@ -13,6 +13,7 @@ const fast_mod = @import("mlx").fast;
 const kvcache = @import("../../kvcache.zig");
 const array_mod = @import("mlx").array;
 const generation = @import("../../generation.zig");
+const runtime_config = @import("../../runtime_config.zig");
 const sampling = @import("../../sampling.zig");
 const safetensors_reader = @import("mlx").safetensors_reader;
 const quantize_mod = @import("mlx").quantize;
@@ -60,6 +61,19 @@ const Qwen4SysPrefixSlot = struct {
         }
         if (self.df2_ring_pos) |rp| allocator.free(rp);
     }
+};
+
+const BatchSlotState = struct {
+    states: []qwen4.LayerState,
+    native_states_evaled: bool = false,
+    rope_delta: i32 = 0,
+    start_pos: usize = 0,
+    df2_ctx: qwen38_dflash2.DFlash2Context,
+    df2_ring_ready: bool = false,
+    df2_use_subset: bool = true,
+    df2_subset_oob_cnt: u32 = 0,
+    df2_tree_positions: [64]u32 = undefined,
+    df2_tree_len: usize = 0,
 };
 
 const Qwen4VTableAdapter = struct {
@@ -118,6 +132,12 @@ const Qwen4VTableAdapter = struct {
     df2_subset_oob_cnt_b: u32 = 0,
     df2_tree_positions_b: [16]u32 = undefined,
     df2_tree_len_b: usize = 0,
+    /// Secondary slots 1..31 for N-slot continuous speculative batching.
+    /// Slot 0 lives directly in `self.model.states` / `self.df2_ctx`.
+    batch_slots: [qwen4.max_batch_verify_slots]?BatchSlotState = .{null} ** qwen4.max_batch_verify_slots,
+    /// Set during secondary batch-slot prefill so `mtpPrefillLocked` skips
+    /// redundant `snapshotState` deep-copies and preserves slot 0's `prefix_snap`.
+    in_batch_slot_prefill: bool = false,
     /// Exact tokens currently materialized in the live model KV/GDN/PLE states
     /// and `df2_ctx` ring (prompt + committed decode tokens), enabling zero-copy
     /// multi-turn continuation without re-prefilling the model's own reply.
@@ -267,6 +287,25 @@ const Qwen4VTableAdapter = struct {
                 .rollbackTreePair = &mtpRollbackTreePair,
                 .finishPair = &mtpFinishPair,
             };
+            if (self.df2_native != null and std.c.getenv("DMLX_NO_DF2_BATCH") == null) {
+                const resolved = runtime_config.specMaxBatchSlots(null, qwen4.max_batch_verify_slots);
+                self.mtp_ops.batch = .{
+                    .max_slots = qwen4.max_batch_verify_slots,
+                    .max_total_rows = 64,
+                    .prefillSlot = &mtpPrefillBatchSlot,
+                    .draftTreeBatch = &mtpDraftTreeBatch,
+                    .verifyTreeBatch = &mtpVerifyTreeBatch,
+                    .verifyTreeDecideBatch = &mtpVerifyTreeDecideBatch,
+                    .commitTreeBatch = &mtpCommitTreeBatch,
+                    .rollbackTreeBatch = &mtpRollbackTreeBatch,
+                    .releaseSlot = &mtpReleaseSlot,
+                    .promoteSlotToZero = &mtpPromoteSlotToZero,
+                };
+                std.log.info(
+                    "[qwen4] N-slot speculative batching enabled (default_max_slots={d} [{s}], engine_cap={d}, max_total_rows=64)",
+                    .{ resolved.max_slots, resolved.source, qwen4.max_batch_verify_slots },
+                );
+            }
         }
         accept_gpu.precompileKernels(self.allocator);
         return true;
@@ -732,40 +771,42 @@ const Qwen4VTableAdapter = struct {
                 self.df2_ring_ready = false;
             }
             self.start_pos += suffix.len;
-            if (self.model.snapshotState(ids)) |new_snap| {
-                if (self.prefix_snap) |*old| old.deinit();
-                self.prefix_snap = new_snap;
-                if (self.df2_prefix_shadow) |old_sh| old_sh.deinit();
-                self.df2_prefix_shadow = null;
-                if (self.df2_prefix_tap) |old_tap| self.allocator.free(old_tap);
-                self.df2_prefix_tap = null;
-                self.df2_prefix_tap_rows = 0;
-                if (self.prefix_logits) |old_l| self.allocator.free(old_l);
-                self.prefix_logits = null;
-                self.df2_prefix_fed = self.df2_ctx.?.fed;
-                if (pre_native) {
-                    if (c.c.mlx_array_data_uint8(out.tap_hidden.inner)) |tap_p| {
-                        const n_rows: usize = @intCast(out.tap_hidden.shape()[1]);
-                        const keep_rows: usize = @min(n_rows, 256);
-                        const row_bytes: usize = @as(usize, @intCast(out.tap_hidden.shape()[2])) * 2;
-                        const skip_bytes: usize = (n_rows - keep_rows) * row_bytes;
-                        const copy_bytes: usize = keep_rows * row_bytes;
-                        if (self.allocator.alloc(u8, copy_bytes)) |buf| {
-                            @memcpy(buf, tap_p[skip_bytes .. skip_bytes + copy_bytes]);
-                            self.df2_prefix_tap = buf;
-                            self.df2_prefix_tap_rows = keep_rows;
+            if (!self.in_batch_slot_prefill) {
+                if (self.model.snapshotState(ids)) |new_snap| {
+                    if (self.prefix_snap) |*old| old.deinit();
+                    self.prefix_snap = new_snap;
+                    if (self.df2_prefix_shadow) |old_sh| old_sh.deinit();
+                    self.df2_prefix_shadow = null;
+                    if (self.df2_prefix_tap) |old_tap| self.allocator.free(old_tap);
+                    self.df2_prefix_tap = null;
+                    self.df2_prefix_tap_rows = 0;
+                    if (self.prefix_logits) |old_l| self.allocator.free(old_l);
+                    self.prefix_logits = null;
+                    self.df2_prefix_fed = self.df2_ctx.?.fed;
+                    if (pre_native) {
+                        if (c.c.mlx_array_data_uint8(out.tap_hidden.inner)) |tap_p| {
+                            const n_rows: usize = @intCast(out.tap_hidden.shape()[1]);
+                            const keep_rows: usize = @min(n_rows, 256);
+                            const row_bytes: usize = @as(usize, @intCast(out.tap_hidden.shape()[2])) * 2;
+                            const skip_bytes: usize = (n_rows - keep_rows) * row_bytes;
+                            const copy_bytes: usize = keep_rows * row_bytes;
+                            if (self.allocator.alloc(u8, copy_bytes)) |buf| {
+                                @memcpy(buf, tap_p[skip_bytes .. skip_bytes + copy_bytes]);
+                                self.df2_prefix_tap = buf;
+                                self.df2_prefix_tap_rows = keep_rows;
+                            } else |_| {}
+                        }
+                        save_full_logits = true;
+                    } else if (self.df2_ctx.?.rowsShadow()) |sh| {
+                        if (ops.copy(self.model.ctx, sh)) |sh_copy| {
+                            sh_copy.eval() catch |err| std.log.debug("adapter: ignored error: {}", .{err});
+                            self.df2_prefix_shadow = sh_copy;
                         } else |_| {}
                     }
-                    save_full_logits = true;
-                } else if (self.df2_ctx.?.rowsShadow()) |sh| {
-                    if (ops.copy(self.model.ctx, sh)) |sh_copy| {
-                        sh_copy.eval() catch |err| std.log.debug("adapter: ignored error: {}", .{err});
-                        self.df2_prefix_shadow = sh_copy;
-                    } else |_| {}
-                }
-            } else |_| {}
+                } else |_| {}
+            }
             out_logits = out.logits;
-        } else if (!live_hit and ids.len >= 256 and (suffix.len >= 256 or (self.start_pos == 0 and was_new_session and suffix.len >= 32)) and suffix.len > tail_keep) {
+        } else if (!live_hit and !self.in_batch_slot_prefill and ids.len >= 256 and (suffix.len >= 256 or (self.start_pos == 0 and was_new_session and suffix.len >= 32)) and suffix.len > tail_keep) {
             const split = suffix.len - tail_keep;
             var pre = try self.model.forwardTokensTapped(suffix[0..split], true, tap_ids);
             pre.logits.deinit();
@@ -2357,6 +2398,598 @@ const Qwen4VTableAdapter = struct {
         self.start_pos_b = 0;
     }
 
+    const BatchSlotRefs = struct {
+        states: []qwen4.LayerState,
+        evaled: *bool,
+        rope_delta: *i32,
+        start_pos: *usize,
+        ring: *qwen38_dflash2.DFlash2Context,
+        ring_ready: *bool,
+        use_subset: *bool,
+        oob_cnt: *u32,
+        tree_positions: *[64]u32,
+        tree_len: *usize,
+    };
+
+    fn batchSlotRefs(self: *Qwen4VTableAdapter, slot: usize) !BatchSlotRefs {
+        if (slot == 0) {
+            return .{
+                .states = self.model.states,
+                .evaled = &self.model.native_states_evaled,
+                .rope_delta = &self.model.rope_delta,
+                .start_pos = &self.start_pos,
+                .ring = &(self.df2_ctx orelse return error.DFlash2NotEnabled),
+                .ring_ready = &self.df2_ring_ready,
+                .use_subset = &self.df2_use_subset,
+                .oob_cnt = &self.df2_subset_oob_cnt,
+                .tree_positions = &self.df2_tree_positions,
+                .tree_len = &self.df2_tree_len,
+            };
+        }
+        if (slot >= self.batch_slots.len) return error.InvalidBatchSlot;
+        const bs = &(self.batch_slots[slot] orelse return error.BatchSlotNotInitialized);
+        return .{
+            .states = bs.states,
+            .evaled = &bs.native_states_evaled,
+            .rope_delta = &bs.rope_delta,
+            .start_pos = &bs.start_pos,
+            .ring = &bs.df2_ctx,
+            .ring_ready = &bs.df2_ring_ready,
+            .use_subset = &bs.df2_use_subset,
+            .oob_cnt = &bs.df2_subset_oob_cnt,
+            .tree_positions = &bs.df2_tree_positions,
+            .tree_len = &bs.df2_tree_len,
+        };
+    }
+
+    fn swapBatchSlotWithZero(self: *Qwen4VTableAdapter, slot: usize) void {
+        var bs = &(self.batch_slots[slot].?);
+        std.mem.swap([]qwen4.LayerState, &self.model.states, &bs.states);
+        std.mem.swap(bool, &self.model.native_states_evaled, &bs.native_states_evaled);
+        std.mem.swap(i32, &self.model.rope_delta, &bs.rope_delta);
+        std.mem.swap(qwen38_dflash2.DFlash2Context, &self.df2_ctx.?, &bs.df2_ctx);
+        std.mem.swap(bool, &self.df2_ring_ready, &bs.df2_ring_ready);
+        std.mem.swap(usize, &self.start_pos, &bs.start_pos);
+        std.mem.swap(bool, &self.df2_use_subset, &bs.df2_use_subset);
+        std.mem.swap(u32, &self.df2_subset_oob_cnt, &bs.df2_subset_oob_cnt);
+    }
+
+    fn mtpPrefillBatchSlot(ctx_ptr: *anyopaque, slot: usize, ids: []const u32) anyerror!generation.MtpStepOut {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        if (slot == 0) return self.mtpPrefillLocked(ids);
+        if (slot >= self.batch_slots.len) return error.InvalidBatchSlot;
+        self.model.syncNativeVerify();
+        df2_nv.dflash2_native_sync(self.df2_native);
+        const m = self.dflash2 orelse return error.DFlash2NotEnabled;
+        if (self.batch_slots[slot] == null) {
+            const st = try self.model.allocEmptyStates();
+            errdefer self.model.freeStates(st);
+            const dc = try qwen38_dflash2.DFlash2Context.init(self.allocator, self.model.ctx, m);
+            self.batch_slots[slot] = .{
+                .states = st,
+                .df2_ctx = dc,
+            };
+        }
+        self.live_tokens.clearRetainingCapacity();
+        self.swapBatchSlotWithZero(slot);
+        self.in_batch_slot_prefill = true;
+        defer {
+            self.in_batch_slot_prefill = false;
+            self.swapBatchSlotWithZero(slot);
+            self.live_tokens.clearRetainingCapacity();
+        }
+        return self.mtpPrefillLocked(ids);
+    }
+
+    fn draftSingleBatchSlotLocked(
+        self: *Qwen4VTableAdapter,
+        slot: usize,
+        anchor: u32,
+        max_nodes: usize,
+        children: usize,
+        temperature: f32,
+        seed: u64,
+    ) !generation.MtpDraftTree {
+        const m = self.dflash2 orelse return error.DFlash2NotEnabled;
+        const P: usize = m.cfg.block_size - 1;
+        const K_u: usize = m.cfg.selector_top_k;
+        const R_u: usize = m.cfg.selector_rank;
+        const refs = try self.batchSlotRefs(slot);
+        const ring = refs.ring;
+        const anchor_pos: i32 = @intCast(ring.fed);
+        if (anchor >= 98304 and anchor < 248000) {
+            refs.oob_cnt.* += 1;
+            if (refs.oob_cnt.* >= 3) refs.use_subset.* = false;
+        }
+        const eng = self.df2_native orelse return error.DFlash2NativeRequired;
+        var rings: [5]df2_nv.DFlash2RingLayerView = undefined;
+        try ensureDf2RingReadyFor(ring, refs.ring_ready, &rings);
+        var block_ids: [8]u32 = .{m.cfg.mask_token_id} ** 8;
+        block_ids[0] = anchor;
+        const ctx_len: i32 = if (ring.isCompact()) @intCast(ring.fed) else @intCast(ring.ring_slots);
+        const v_split: i32 = if (refs.use_subset.*) 98304 else 0;
+        var front: df2_nv.DFlash2DraftFrontOut = undefined;
+        if (df2_nv.dflash2_native_draft_front(
+            eng,
+            &block_ids,
+            @intCast(ring.fed),
+            ctx_len,
+            ring.capacity,
+            v_split,
+            &rings,
+            &front,
+        ) != 0) return error.DFlash2DraftFailed;
+        const pcb_ptr: [*]const u16 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(m.predecessor_codebook.inner) orelse return error.MissingCodebook));
+        const scb_ptr: [*]const u16 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(m.successor_codebook.inner) orelse return error.MissingCodebook));
+        const vocab_u: usize = @intCast(m.cfg.vocab_size);
+        if (anchor >= vocab_u or R_u > 256) return error.InvalidTokenId;
+        var tree = try qwen38_dflash2.selectTreeBestFirstHostDirect(
+            self.allocator,
+            &m.cfg,
+            P,
+            K_u,
+            R_u,
+            vocab_u,
+            front.cand_ids[0 .. P * K_u],
+            front.unary[0 .. P * K_u],
+            front.hp[0 .. P * R_u],
+            scb_ptr,
+            pcb_ptr,
+            anchor,
+            ring.fed,
+            max_nodes,
+            children,
+            temperature,
+            seed,
+        );
+        tree.allocator.free(tree.depth);
+        return .{
+            .tokens = tree.tokens,
+            .parents = tree.parents,
+            .positions = tree.positions,
+            .anchor_pos = anchor_pos,
+            .allocator = tree.allocator,
+        };
+    }
+
+    fn mtpDraftTreeBatch(
+        ctx_ptr: *anyopaque,
+        slots: []const usize,
+        anchors: []const u32,
+        max_nodes: usize,
+        children: usize,
+        temps: []const f32,
+        seeds: []const u64,
+        out_trees: []generation.MtpDraftTree,
+    ) anyerror!void {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const n = slots.len;
+        if (n == 0 or anchors.len != n or temps.len != n or seeds.len != n or out_trees.len != n) {
+            return error.InvalidBatchDraft;
+        }
+        var all_sampled = true;
+        for (temps) |t| {
+            if (t <= 0.0) {
+                all_sampled = false;
+                break;
+            }
+        }
+        self.model.native_verify_skip_argmax = all_sampled;
+
+        const m = self.dflash2 orelse return error.DFlash2NotEnabled;
+        const P: usize = m.cfg.block_size - 1;
+        const K_u: usize = m.cfg.selector_top_k;
+        const R_u: usize = m.cfg.selector_rank;
+        const pcb_ptr: [*]const u16 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(m.predecessor_codebook.inner) orelse return error.MissingCodebook));
+        const scb_ptr: [*]const u16 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(m.successor_codebook.inner) orelse return error.MissingCodebook));
+        const vocab_u: usize = @intCast(m.cfg.vocab_size);
+        if (R_u > 256) return error.InvalidTokenId;
+
+        var built: usize = 0;
+        errdefer {
+            for (0..built) |j| out_trees[j].deinit();
+        }
+
+        if (self.df2_native) |eng| {
+            var refs_arr: [qwen4.max_batch_verify_slots]BatchSlotRefs = undefined;
+            var rings_arr: [qwen4.max_batch_verify_slots][5]df2_nv.DFlash2RingLayerView = undefined;
+            var block_ids_arr: [qwen4.max_batch_verify_slots][8]u32 = undefined;
+            var fronts_arr: [qwen4.max_batch_verify_slots]df2_nv.DFlash2DraftFrontOut = undefined;
+            var draft_slots: [qwen4.max_batch_verify_slots]df2_nv.DFlash2DraftSlot = undefined;
+            var all_subset = true;
+            var all_ready = (n <= qwen4.max_batch_verify_slots);
+
+            if (all_ready) {
+                for (0..n) |i| {
+                    refs_arr[i] = try self.batchSlotRefs(slots[i]);
+                    const anc = anchors[i];
+                    if (anc >= vocab_u) return error.InvalidTokenId;
+                    if (anc >= 98304 and anc < 248000) {
+                        refs_arr[i].oob_cnt.* += 1;
+                        if (refs_arr[i].oob_cnt.* >= 3) refs_arr[i].use_subset.* = false;
+                    }
+                    if (!refs_arr[i].use_subset.*) all_subset = false;
+                    const ring = refs_arr[i].ring;
+                    if (!(ring.isCompact() or ring.isFullWindow())) {
+                        all_ready = false;
+                        break;
+                    }
+                    ensureDf2RingReadyFor(ring, refs_arr[i].ring_ready, &rings_arr[i]) catch {
+                        all_ready = false;
+                        break;
+                    };
+                    block_ids_arr[i] = .{m.cfg.mask_token_id} ** 8;
+                    block_ids_arr[i][0] = anc;
+                    const ctx_len: i32 = if (ring.isCompact()) @intCast(ring.fed) else @intCast(ring.ring_slots);
+                    draft_slots[i] = .{
+                        .block_ids = &block_ids_arr[i],
+                        .q_off = @intCast(ring.fed),
+                        .ctx_len = ctx_len,
+                        .capacity = ring.capacity,
+                        .rings = &rings_arr[i],
+                        .out = &fronts_arr[i],
+                    };
+                }
+            }
+
+            if (all_ready) {
+                const P_eff: usize = @min(P, @max(@as(usize, 4), max_nodes));
+                const v_split: i32 = if (all_subset) 98304 else 0;
+                if (df2_nv.dflash2_native_draft_front_batch(eng, &draft_slots, @intCast(n), v_split, @intCast(P_eff)) == 0) {
+                    var idx: usize = 0;
+                    while (idx + 1 < n) : (idx += 2) {
+                        const pair_trees = try qwen38_dflash2.selectTreeBestFirstPairDirect(
+                            self.allocator,
+                            &m.cfg,
+                            P_eff,
+                            K_u,
+                            R_u,
+                            vocab_u,
+                            fronts_arr[idx].cand_ids[0 .. P_eff * K_u],
+                            fronts_arr[idx].unary[0 .. P_eff * K_u],
+                            fronts_arr[idx].hp[0 .. P_eff * R_u],
+                            anchors[idx],
+                            refs_arr[idx].ring.fed,
+                            temps[idx],
+                            seeds[idx],
+                            fronts_arr[idx + 1].cand_ids[0 .. P_eff * K_u],
+                            fronts_arr[idx + 1].unary[0 .. P_eff * K_u],
+                            fronts_arr[idx + 1].hp[0 .. P_eff * R_u],
+                            anchors[idx + 1],
+                            refs_arr[idx + 1].ring.fed,
+                            temps[idx + 1],
+                            seeds[idx + 1],
+                            scb_ptr,
+                            pcb_ptr,
+                            max_nodes * 2,
+                            children,
+                        );
+                        var ta = pair_trees.a;
+                        var tb = pair_trees.b;
+                        ta.allocator.free(ta.depth);
+                        tb.allocator.free(tb.depth);
+                        out_trees[idx] = .{
+                            .tokens = ta.tokens,
+                            .parents = ta.parents,
+                            .positions = ta.positions,
+                            .anchor_pos = @intCast(refs_arr[idx].ring.fed),
+                            .allocator = ta.allocator,
+                        };
+                        out_trees[idx + 1] = .{
+                            .tokens = tb.tokens,
+                            .parents = tb.parents,
+                            .positions = tb.positions,
+                            .anchor_pos = @intCast(refs_arr[idx + 1].ring.fed),
+                            .allocator = tb.allocator,
+                        };
+                        built += 2;
+                    }
+                    if (idx < n) {
+                        var t = try qwen38_dflash2.selectTreeBestFirstHostDirect(
+                            self.allocator,
+                            &m.cfg,
+                            P_eff,
+                            K_u,
+                            R_u,
+                            vocab_u,
+                            fronts_arr[idx].cand_ids[0 .. P_eff * K_u],
+                            fronts_arr[idx].unary[0 .. P_eff * K_u],
+                            fronts_arr[idx].hp[0 .. P_eff * R_u],
+                            scb_ptr,
+                            pcb_ptr,
+                            anchors[idx],
+                            refs_arr[idx].ring.fed,
+                            max_nodes,
+                            children,
+                            temps[idx],
+                            seeds[idx],
+                        );
+                        t.allocator.free(t.depth);
+                        out_trees[idx] = .{
+                            .tokens = t.tokens,
+                            .parents = t.parents,
+                            .positions = t.positions,
+                            .anchor_pos = @intCast(refs_arr[idx].ring.fed),
+                            .allocator = t.allocator,
+                        };
+                        built += 1;
+                    }
+                    return;
+                }
+            }
+        }
+
+        for (0..n) |i| {
+            out_trees[i] = try self.draftSingleBatchSlotLocked(slots[i], anchors[i], max_nodes, children, temps[i], seeds[i]);
+            built += 1;
+        }
+    }
+
+    fn mtpVerifyTreeBatch(
+        ctx_ptr: *anyopaque,
+        inputs: []const generation.MtpBatchTreeInput,
+    ) anyerror!generation.MtpVerifyHandle {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const m = self.dflash2 orelse return error.DFlash2NotEnabled;
+        const tap_ids = m.cfg.target_layer_ids[0..m.cfg.target_layer_count];
+        const n = inputs.len;
+        if (n < 1 or n > qwen4.max_batch_verify_slots) return error.InvalidBatchVerify;
+
+        var slot_inputs: [qwen4.max_batch_verify_slots]qwen4.Qwen4BatchVerifySlotInput = undefined;
+        for (inputs, 0..) |inp, b| {
+            const refs = try self.batchSlotRefs(inp.slot);
+            const tot = inp.tokens.len + 1;
+            if (tot <= refs.tree_positions.len) {
+                refs.tree_positions[0] = @intCast(refs.ring.fed);
+                for (inp.positions, 0..) |p, i| refs.tree_positions[i + 1] = @intCast(p);
+                refs.tree_len.* = tot;
+            } else {
+                refs.tree_len.* = 0;
+            }
+            slot_inputs[b] = .{
+                .states = refs.states,
+                .evaled = refs.evaled,
+                .rope_delta = refs.rope_delta.*,
+                .anchor = inp.anchor,
+                .toks = inp.tokens,
+                .pars = inp.parents,
+            };
+        }
+
+        const v = try self.allocator.create(qwen4.Qwen4BatchVerifyOut);
+        errdefer self.allocator.destroy(v);
+        v.* = try self.model.forwardVerifyTreeBatch(slot_inputs[0..n], tap_ids);
+        return @ptrCast(v);
+    }
+
+    fn mtpVerifyTreeDecideBatch(
+        ctx_ptr: *anyopaque,
+        handle: generation.MtpVerifyHandle,
+        samplers: []const generation.MtpBatchSlotSampler,
+    ) anyerror!Array {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const v: *qwen4.Qwen4BatchVerifyOut = @ptrCast(@alignCast(handle));
+        const n = v.slot_count;
+        if (samplers.len != n) return error.InvalidBatchDecide;
+
+        var all_greedy = true;
+        var all_native_sampled = true;
+        var Ls: [qwen4.max_batch_verify_slots]i32 = undefined;
+        var temps: [qwen4.max_batch_verify_slots]f32 = undefined;
+        var top_ps: [qwen4.max_batch_verify_slots]f32 = undefined;
+        var top_ks: [qwen4.max_batch_verify_slots]i32 = undefined;
+        var seeds: [qwen4.max_batch_verify_slots]u64 = undefined;
+        var pos_all: [64]u32 = undefined;
+        var pos_cursor: usize = 0;
+
+        for (samplers, 0..) |smp, b| {
+            const refs = try self.batchSlotRefs(smp.slot);
+            const sb = v.slot_s[b];
+            Ls[b] = @intCast(sb);
+            temps[b] = smp.temperature;
+            top_ps[b] = smp.top_p;
+            top_ks[b] = @intCast(smp.top_k);
+            seeds[b] = smp.seed;
+            if (smp.temperature > 0.0) all_greedy = false;
+            if (smp.temperature <= 0.0 or smp.top_k < 1 or smp.top_k > 64 or refs.tree_len.* != sb) {
+                all_native_sampled = false;
+            }
+            if (refs.tree_len.* == sb and pos_cursor + sb <= pos_all.len) {
+                @memcpy(pos_all[pos_cursor .. pos_cursor + sb], refs.tree_positions[0..sb]);
+            }
+            pos_cursor += sb;
+        }
+
+        if (all_greedy and !self.model.native_verify_skip_argmax) {
+            return Array.fromData(self.allocator, i32, v.native_argmax[0..v.total_rows], &[_]i32{@intCast(v.total_rows)});
+        }
+        if (all_native_sampled and pos_cursor == v.total_rows) {
+            var out_toks: [64]i32 = undefined;
+            if (self.model.sampleNativeVerifyLmHeadBatch(
+                Ls[0..n],
+                temps[0..n],
+                top_ps[0..n],
+                top_ks[0..n],
+                seeds[0..n],
+                pos_all[0..v.total_rows],
+                out_toks[0..v.total_rows],
+            )) {
+                return Array.fromData(self.allocator, i32, out_toks[0..v.total_rows], &[_]i32{@intCast(v.total_rows)});
+            }
+        }
+
+        // Mixed greedy + sampled fallback: project b_mixed through lm_head once and
+        // run single-pass batched GPU keyed sampling over all B slots.
+        self.model.syncNativeVerify();
+        const raw_ptr = v.native_final_normed_ptr orelse return error.MissingLogits;
+        const h_arr = Array.fromHandle(c.c.mlx_array_new_data(raw_ptr, &[_]i32{ 1, @intCast(v.total_rows), @intCast(self.model.cfg.hidden_size) }, 3, c.c.MLX_BFLOAT16));
+        defer h_arr.deinit();
+        verify_qmm.arm();
+        defer verify_qmm.disarm();
+        v.logits = try self.model.lm_head.apply(self.model.ctx, h_arr);
+        const lg = v.logits.?;
+
+        var groups: [qwen4.max_batch_verify_slots]accept_gpu.KeyedRowGroup = undefined;
+        for (samplers, 0..) |smp, b| {
+            const refs = try self.batchSlotRefs(smp.slot);
+            groups[b] = .{
+                .shape = .{ .temperature = smp.temperature, .top_p = smp.top_p, .top_k = smp.top_k },
+                .seed = smp.seed,
+                .positions = refs.tree_positions[0..refs.tree_len.*],
+            };
+        }
+        return accept_gpu.sampleTargetRowsKeyedBatchGpu(self.allocator, self.model.ctx, lg, groups[0..n]);
+    }
+
+    fn mtpCommitTreeBatch(
+        ctx_ptr: *anyopaque,
+        handle: generation.MtpVerifyHandle,
+        commits: []const generation.MtpBatchCommitSlot,
+    ) void {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const v: *qwen4.Qwen4BatchVerifyOut = @ptrCast(@alignCast(handle));
+        defer {
+            v.deinit();
+            self.allocator.destroy(v);
+        }
+        const n = v.slot_count;
+        if (commits.len != n) {
+            self.model.syncNativeVerify();
+            return;
+        }
+
+        var slot_states: [qwen4.max_batch_verify_slots][]qwen4.LayerState = undefined;
+        var paths: [qwen4.max_batch_verify_slots][]const usize = undefined;
+        var row_offsets: [qwen4.max_batch_verify_slots]usize = undefined;
+        var row_cursor: usize = 0;
+        for (commits, 0..) |cm, b| {
+            const refs = self.batchSlotRefs(cm.slot) catch {
+                self.model.syncNativeVerify();
+                return;
+            };
+            slot_states[b] = refs.states;
+            paths[b] = cm.path;
+            row_offsets[b] = row_cursor;
+            row_cursor += v.slot_s[b];
+        }
+
+        self.model.commitVerifyTreeBatch(v, slot_states[0..n], paths[0..n]) catch |err| {
+            std.log.err("[qwen4] DFlash2 commitVerifyTreeBatch failed: {}", .{err});
+        };
+
+        if (v.used_native and v.native_tap_ptr != null and self.df2_native != null) {
+            const eng = self.df2_native.?;
+            const tp = v.native_tap_ptr.?;
+            const total_rows: i32 = @intCast(v.total_rows);
+            var obs_slots: [qwen4.max_batch_verify_slots]df2_nv.DFlash2ObserveSlot = undefined;
+            var obs_rings: [qwen4.max_batch_verify_slots][5]df2_nv.DFlash2RingLayerView = undefined;
+            var obs_paths: [qwen4.max_batch_verify_slots][64]i32 = undefined;
+            var obs_refs: [qwen4.max_batch_verify_slots]BatchSlotRefs = undefined;
+            var obs_lens: [qwen4.max_batch_verify_slots]usize = undefined;
+            var obs_cnt: usize = 0;
+
+            for (commits, 0..) |cm, idx| {
+                if (cm.path.len == 0 or cm.path.len > 64) continue;
+                const refs = self.batchSlotRefs(cm.slot) catch continue;
+                ensureDf2RingReadyFor(refs.ring, refs.ring_ready, &obs_rings[obs_cnt]) catch continue;
+                for (cm.path, 0..) |row, j| obs_paths[obs_cnt][j] = @intCast(row_offsets[idx] + row);
+                const ws: i32 = @intCast(@mod(refs.ring.fed, refs.ring.ring_slots));
+                obs_slots[obs_cnt] = .{
+                    .accepted_path = &obs_paths[obs_cnt],
+                    .k = @intCast(cm.path.len),
+                    .fed_start = refs.ring.fed,
+                    .write_start = ws,
+                    .ring_slots = @intCast(refs.ring.ring_slots),
+                    .capacity = refs.ring.capacity,
+                    .rings = &obs_rings[obs_cnt],
+                };
+                obs_refs[obs_cnt] = refs;
+                obs_lens[obs_cnt] = cm.path.len;
+                obs_cnt += 1;
+            }
+            if (obs_cnt > 0) {
+                const rc = df2_nv.dflash2_native_observe_decode_batch(
+                    eng,
+                    tp,
+                    total_rows,
+                    &obs_slots,
+                    @intCast(obs_cnt),
+                );
+                if (rc == 0) {
+                    for (0..obs_cnt) |j| {
+                        const ring = obs_refs[j].ring;
+                        const k_len = obs_lens[j];
+                        for (0..k_len) |t| {
+                            const sl: usize = @intCast(@mod(ring.fed + @as(i64, @intCast(t)), ring.ring_slots));
+                            ring.pos[sl] = ring.fed + @as(i64, @intCast(t));
+                        }
+                        ring.fed += @intCast(k_len);
+                    }
+                }
+            }
+        }
+
+        for (commits) |cm| {
+            if (self.batchSlotRefs(cm.slot)) |refs| {
+                refs.start_pos.* += cm.path.len;
+            } else |_| {}
+        }
+        self.df2_block_len = 0;
+        self.df2_block_idx = 0;
+    }
+
+    fn mtpRollbackTreeBatch(ctx_ptr: *anyopaque, handle: generation.MtpVerifyHandle) void {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const v: *qwen4.Qwen4BatchVerifyOut = @ptrCast(@alignCast(handle));
+        self.model.syncNativeVerify();
+        v.deinit();
+        self.allocator.destroy(v);
+    }
+
+    fn mtpReleaseSlot(ctx_ptr: *anyopaque, slot: usize) void {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        if (slot == 0 or slot >= self.batch_slots.len) return;
+        df2_nv.dflash2_native_sync(self.df2_native);
+        self.model.syncNativeVerify();
+        if (self.batch_slots[slot]) |*bs| {
+            self.model.freeStates(bs.states);
+            bs.df2_ctx.deinit();
+            self.batch_slots[slot] = null;
+        }
+    }
+
+    fn mtpPromoteSlotToZero(ctx_ptr: *anyopaque, src_slot: usize) void {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        if (src_slot == 0 or src_slot >= self.batch_slots.len) return;
+        df2_nv.dflash2_native_sync(self.df2_native);
+        self.model.syncNativeVerify();
+        self.live_tokens.clearRetainingCapacity();
+        if (self.batch_slots[src_slot] != null and self.df2_ctx != null) {
+            self.swapBatchSlotWithZero(src_slot);
+            if (self.batch_slots[src_slot]) |*old0| {
+                self.model.freeStates(old0.states);
+                old0.df2_ctx.deinit();
+                self.batch_slots[src_slot] = null;
+            }
+        }
+    }
+
     fn mtpFreeVerify(ctx_ptr: *anyopaque, handle: generation.MtpVerifyHandle) void {
         const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
         const v: *qwen4.Qwen4VerifyOut = @ptrCast(@alignCast(handle));
@@ -2495,6 +3128,13 @@ const Qwen4VTableAdapter = struct {
         if (self.df2_ctx) |*dc| dc.deinit();
         if (self.df2_ctx_b) |*dc| dc.deinit();
         if (self.states_b) |sb| self.model.freeStates(sb);
+        for (&self.batch_slots) |*slot_opt| {
+            if (slot_opt.*) |*bs| {
+                self.model.freeStates(bs.states);
+                bs.df2_ctx.deinit();
+                slot_opt.* = null;
+            }
+        }
         self.live_tokens.deinit(allocator);
         if (self.dflash2) |m| {
             m.deinit();

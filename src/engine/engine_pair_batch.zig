@@ -101,7 +101,7 @@ pub fn mtpPairEligible(self: *const EngineLoop, req: *const RequestState) bool {
     if (self.dsv4_model != null or !self.vtable_serial) return false;
     if (self.speculative_mtp == null) return false;
     const mtp_ops = self.model.mtp orelse return false;
-    if (mtp_ops.pair_batch == null) return false;
+    if (mtp_ops.batch == null and mtp_ops.pair_batch == null) return false;
     if (std.c.getenv("DMLX_NO_DF2_TREE") != null or std.c.getenv("DMLX_NO_DF2_PAIR_BATCH") != null) return false;
     if (req.vision != null or req.guided_json_schema != null or req.prompt_tokens.len == 0) return false;
     const greedy = req.temperature <= 0.0;

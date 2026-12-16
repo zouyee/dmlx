@@ -400,7 +400,7 @@ pub fn processMtpRequest(
         // New arrivals: prefer weight-shared 2-request Pair-Batch when eligible;
         // otherwise yield to plain batched sequences so arrivals are not blocked.
         // Never yield a stateful incremental session (its live KV/conv stays bound).
-        if (!req.continue_mtp_session and self.mtpShouldYield() and !(tree_mode and mtp.pair_batch != null and self.mtpPairEligible(req))) {
+        if (!req.continue_mtp_session and self.mtpShouldYield() and !(tree_mode and (mtp.batch != null or mtp.pair_batch != null) and self.mtpPairEligible(req))) {
             handoff = true;
             break;
         }
@@ -457,7 +457,9 @@ pub fn processMtpRequest(
 
         // ---- DFlash2/DSpine tree verify round ----
         if (tree_mode) tree_blk: {
-            if (mtp.pair_batch) |pair| {
+            const batch_cap: usize = if (mtp.batch) |b| b.max_slots else if (mtp.pair_batch != null) 2 else 1;
+            const batch_lim = self.effectiveSpecMaxBatch(batch_cap);
+            if ((mtp.batch != null or mtp.pair_batch != null) and batch_lim.max_slots > 1 and self.canAdmitConcurrentSlot()) {
                 if (self.tryPopPairCandidate()) |req_b| {
                     var slot_a = MtpPairSlotA{
                         .req = req,
@@ -477,7 +479,11 @@ pub fn processMtpRequest(
                         .tree_path_tokens = &tree_path_tokens,
                         .already_finalized = &a_already_finalized,
                     };
-                    self.runMtpPairSession(mtp, &pair, &slot_a, req_b, df2_tree_max_nodes, df2_tree_children);
+                    if (mtp.batch) |batch_ops| {
+                        self.runMtpBatchSession(mtp, &batch_ops, &slot_a, req_b, df2_tree_max_nodes, df2_tree_children);
+                    } else if (mtp.pair_batch) |pair| {
+                        self.runMtpPairSession(mtp, &pair, &slot_a, req_b, df2_tree_max_nodes, df2_tree_children);
+                    }
                     prof_last = prof_now();
                     continue;
                 }

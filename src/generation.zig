@@ -361,6 +361,9 @@ pub const MtpOps = struct {
     /// two concurrent text requests share every backbone weight read (`M = S_A + S_B`)
     /// while maintaining independent KV/GDN/PLE caches and DFlash2 context rings.
     pair_batch: ?MtpPairOps = null,
+    /// Optional N-slot concurrent speculative tree-batching hooks (B = 2..32).
+    /// When non-null, the engine prefers continuous N-slot batching over pair_batch.
+    batch: ?MtpBatchOps = null,
     /// Maximum number of drafts the model/adapter supports and exposes to the
     /// engine; the engine clamps the requested depth to this cap (0 = unset,
     /// no cap). `enable`'s num_drafts argument is the requested value.
@@ -428,6 +431,60 @@ pub const MtpPairOps = struct {
     /// moves slot 1's live state into slot 0 so slot 1's request can finish on
     /// the standard single-request tree path.
     finishPair: *const fn (ctx: *anyopaque, promote_slot1_to_slot0: bool) void,
+};
+
+pub const MtpBatchTreeInput = struct {
+    slot: usize,
+    anchor: u32,
+    tokens: []const u32,
+    parents: []const i32,
+    positions: []const i32,
+};
+
+pub const MtpBatchSlotSampler = struct {
+    slot: usize,
+    temperature: f32,
+    top_p: f32,
+    top_k: usize,
+    seed: u64,
+};
+
+pub const MtpBatchCommitSlot = struct {
+    slot: usize,
+    path: []const usize,
+};
+
+/// N-slot concurrent speculative tree-batching interface (B = 2..32).
+pub const MtpBatchOps = struct {
+    /// Maximum concurrent slots supported by this model adapter (<= 32).
+    max_slots: usize,
+    /// Maximum total verified rows `sum(1 + tokens_i.len)` in one Metal CB (e.g. 64).
+    max_total_rows: usize,
+    /// Prefill `ids` into `slot` (0..max_slots-1), lazily allocating per-slot state.
+    prefillSlot: *const fn (ctx: *anyopaque, slot: usize, ids: []const u32) anyerror!MtpStepOut,
+    /// Draft trees for all active `slots` (paired weight-shared drafting under the hood).
+    draftTreeBatch: *const fn (
+        ctx: *anyopaque,
+        slots: []const usize,
+        anchors: []const u32,
+        max_nodes: usize,
+        children: usize,
+        temps: []const f32,
+        seeds: []const u64,
+        out_trees: []MtpDraftTree,
+    ) anyerror!void,
+    /// Verify `inputs.len` independent draft trees in ONE weight-shared Metal CB.
+    verifyTreeBatch: *const fn (ctx: *anyopaque, inputs: []const MtpBatchTreeInput) anyerror!MtpVerifyHandle,
+    /// Decide target tokens for all verified rows in one GPU array `[sum(S_i)]` i32.
+    verifyTreeDecideBatch: *const fn (ctx: *anyopaque, handle: MtpVerifyHandle, samplers: []const MtpBatchSlotSampler) anyerror!Array,
+    /// Commit accepted paths for all active slots in ONE async Metal CB and free `handle`.
+    commitTreeBatch: *const fn (ctx: *anyopaque, handle: MtpVerifyHandle, commits: []const MtpBatchCommitSlot) void,
+    /// Discard a batched verify pass and free `handle`.
+    rollbackTreeBatch: *const fn (ctx: *anyopaque, handle: MtpVerifyHandle) void,
+    /// Release secondary slot (`slot > 0`) state when its request finishes or cancels.
+    releaseSlot: *const fn (ctx: *anyopaque, slot: usize) void,
+    /// Move surviving slot `src_slot > 0` into slot 0 and release the old slot 0 state.
+    promoteSlotToZero: *const fn (ctx: *anyopaque, src_slot: usize) void,
 };
 
 /// Draft depth the engine may actually use: the CLI request clamped to the

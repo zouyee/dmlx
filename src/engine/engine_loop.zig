@@ -38,10 +38,12 @@ const speculative_mod = @import("../speculative.zig");
 const grammar = @import("../grammar/mod.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
 const memory_mod = @import("../memory.zig");
+const runtime_config = @import("../runtime_config.zig");
 const content_class = @import("content_class.zig");
 const metrics_mod = @import("../server/metrics.zig");
 const engine_speculative = @import("engine_speculative.zig");
 const engine_pair_batch = @import("engine_pair_batch.zig");
+const engine_batch_speculative = @import("engine_batch_speculative.zig");
 const MtpDepthController = engine_speculative.MtpDepthController;
 
 const Array = array_mod.Array;
@@ -379,6 +381,7 @@ pub const EngineConfig = struct {
     /// MTP speculative decoding: number of draft tokens per round (null =
     /// disabled). Requires a model with `ModelVTable.mtp` (Qwen3.8).
     speculative_mtp: ?usize = null,
+    spec_max_batch: ?usize = null,
     /// Prefix cache: max number of prompts to cache KV state for (0 = disabled).
     prefix_cache_max_entries: usize = 16,
     /// Budget for model-owned prefix state snapshots (`SequenceOps.configurePrefix`).
@@ -425,6 +428,7 @@ pub const EngineLoop = struct {
     /// MTP speculative decoding: UPPER BOUND on draft tokens per round
     /// (null = disabled); the per-round depth is chosen by `mtp_depth`.
     speculative_mtp: ?usize,
+    spec_max_batch: ?usize,
     /// Online MTP draft-depth controller. Lives on the engine rather than
     /// per request so its (content-independent) cost estimates survive
     /// across requests; see `MtpDepthController.resetForRequest`.
@@ -477,6 +481,7 @@ pub const EngineLoop = struct {
             .prefilling = .empty,
             .speculative_ngram = config.speculative_ngram,
             .speculative_mtp = config.speculative_mtp,
+            .spec_max_batch = config.spec_max_batch,
             .mtp_depth = null,
             .mtp_copy_proposed_total = 0,
             .mtp_copy_accepted_total = 0,
@@ -576,6 +581,29 @@ pub const EngineLoop = struct {
         const seq_ops = self.model.sequences orelse return;
         const release = seq_ops.releasePrefix orelse return;
         release(self.model.ptr);
+    }
+
+    pub fn effectiveSpecMaxBatch(self: *const EngineLoop, cap: usize) runtime_config.SpecBatchLimit {
+        return runtime_config.specMaxBatchSlots(self.spec_max_batch, cap);
+    }
+
+    /// Unified concurrency admission guard for all speculative batching paths
+    /// (DFlash2/DSpine Pair-Batch and N-slot Batch). Reuses the server's
+    /// `system_pressure` monitor (`ServerConfig.system_mem_guard_pct`) and
+    /// `runtime_config.wiredLimit()`.
+    pub fn canAdmitConcurrentSlot(self: *const EngineLoop) bool {
+        if (self.system_pressure) |p| {
+            if (p.load(.acquire) >= @intFromEnum(memory_mod.PressureLevel.warn)) {
+                return false;
+            }
+        }
+        const wired_cap = runtime_config.wiredLimit().bytes orelse return true;
+        var active: usize = 0;
+        if (c.c.mlx_get_active_memory(&active) != 0) return true;
+        if (active < wired_cap) return true;
+        _ = c.c.mlx_clear_cache();
+        if (c.c.mlx_get_active_memory(&active) != 0) return true;
+        return active < wired_cap;
     }
 
     pub fn stop(self: *EngineLoop) void {
@@ -2084,6 +2112,18 @@ pub const EngineLoop = struct {
         single_children: usize,
     ) void {
         engine_pair_batch.runMtpPairSession(self, mtp, pair, a, req_b, single_max_nodes, single_children);
+    }
+
+    pub fn runMtpBatchSession(
+        self: *EngineLoop,
+        mtp: *const generation_mod.MtpOps,
+        batch: *const generation_mod.MtpBatchOps,
+        a: *engine_pair_batch.MtpPairSlotA,
+        req_b: *RequestState,
+        single_max_nodes: usize,
+        single_children: usize,
+    ) void {
+        engine_batch_speculative.runMtpBatchSession(self, mtp, batch, a, req_b, single_max_nodes, single_children);
     }
 
     pub fn mtpShouldYield(self: *const EngineLoop) bool {

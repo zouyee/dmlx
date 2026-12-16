@@ -141,6 +141,27 @@ int dflash2_native_observe_decode_pair(
     const DFlash2RingLayerView *rings_b
 );
 
+typedef struct {
+    const int32_t *accepted_path;
+    int32_t k;
+    int64_t fed_start;
+    int32_t write_start;
+    int32_t ring_slots;
+    int32_t capacity;
+    const DFlash2RingLayerView *rings;
+} DFlash2ObserveSlot;
+
+// Weight-shared single-CB N-slot observe_decode (1 <= batch_size <= 32,
+// sum(slots[b].k) <= 64). Runs fc + hidden_norm + 5L k_proj/v_proj + circular
+// ring scatter for all slots in ONE async retained Metal CB with zero sync.
+int dflash2_native_observe_decode_batch(
+    DFlash2NativeEngine *eng,
+    const void *tap_bf16,
+    int32_t tap_rows_total,
+    const DFlash2ObserveSlot *slots,
+    int32_t batch_size
+);
+
 // Run full 5-layer DFlash2 block forward (zero-copy ring SDPA) + final norm +
 // lm_head (subset or full) + top-K + selector_hidden_projection in ONE
 // MTLCommandBuffer. Returns host-readable cand_ids, unary, and hp for
@@ -172,6 +193,25 @@ int dflash2_native_draft_front_pair(
     int32_t capacity_b,
     const DFlash2RingLayerView *rings_b,
     DFlash2DraftFrontOut *out_b,
+    int32_t vocab_split,
+    int32_t max_nodes
+);
+
+typedef struct {
+    const uint32_t *block_ids;
+    int32_t q_off;
+    int32_t ctx_len;
+    int32_t capacity;
+    const DFlash2RingLayerView *rings;
+    DFlash2DraftFrontOut *out;
+} DFlash2DraftSlot;
+
+// Single-CB N-slot DFlash2 draft front (1 <= batch_size <= 32). Encodes up to
+// 8 slots per CB with concurrent M=16 pair tiles sharing L2/SLC layer weights.
+int dflash2_native_draft_front_batch(
+    DFlash2NativeEngine *eng,
+    const DFlash2DraftSlot *slots,
+    int32_t batch_size,
     int32_t vocab_split,
     int32_t max_nodes
 );

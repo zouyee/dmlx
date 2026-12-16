@@ -19,9 +19,20 @@
 
 #define DF2_MAX_LAYERS 8
 #define DF2_MAX_SPLITS 32
+#define DF2_RING_CACHE_SLOTS 32
+#define DF2_MAX_OBS_ROWS 64
+#define DF2_MAX_DRAFT_SLOTS 8
 
 typedef DmlxBufSlice Df2BufSlice;
 typedef DmlxQ4Buf Df2Q4;
+
+typedef struct {
+    void *k_ptr[DF2_MAX_LAYERS];
+    void *v_ptr[DF2_MAX_LAYERS];
+    size_t nbytes[DF2_MAX_LAYERS];
+    Df2BufSlice k[DF2_MAX_LAYERS];
+    Df2BufSlice v[DF2_MAX_LAYERS];
+} Df2RingCacheEntry;
 
 typedef struct {
     Df2BufSlice base_kernel;
@@ -135,15 +146,11 @@ static inline id<MTLComputePipelineState> df2_make_pso(id<MTLDevice> dev, id<MTL
     Df2BufSlice ds_pg_pv_w;
     Df2BufSlice ds_gate_bias;
 
-    // Cached ring buffer wrappers (keyed by pointer + nbytes)
-    void *cached_ring_k_ptr[DF2_MAX_LAYERS];
-    void *cached_ring_v_ptr[DF2_MAX_LAYERS];
-    size_t cached_ring_nbytes[DF2_MAX_LAYERS];
+    // Cached ring buffer wrappers (32-slot pointer-keyed cache for N-slot batching)
+    Df2RingCacheEntry ring_cache[DF2_RING_CACHE_SLOTS];
+    int32_t ring_cache_next;
     Df2BufSlice cached_ring_k[DF2_MAX_LAYERS];
     Df2BufSlice cached_ring_v[DF2_MAX_LAYERS];
-    void *cached_ring_k_ptr_b[DF2_MAX_LAYERS];
-    void *cached_ring_v_ptr_b[DF2_MAX_LAYERS];
-    size_t cached_ring_nbytes_b[DF2_MAX_LAYERS];
     Df2BufSlice cached_ring_k_b[DF2_MAX_LAYERS];
     Df2BufSlice cached_ring_v_b[DF2_MAX_LAYERS];
 
@@ -170,6 +177,7 @@ static inline id<MTLComputePipelineState> df2_make_pso(id<MTLDevice> dev, id<MTL
 
     // Observe scratch
     id<MTLBuffer> buf_tap_gather; // [8, 25600] bf16 (400 KB)
+    id<MTLCommandBuffer> pending_observe_cb;
 
     // DSpine tiny bridge + table scratch (< 1.5 MB)
     id<MTLBuffer> ds_buf_raw;      // [8, 5120] bf16
@@ -196,42 +204,56 @@ static inline id<MTLComputePipelineState> df2_make_pso(id<MTLDevice> dev, id<MTL
 @implementation DFlash2NativeEngineImpl
 @end
 
+static inline void df2_resolve_ring(
+    DFlash2NativeEngineImpl *e,
+    const DFlash2RingLayerView *rings,
+    Df2BufSlice *out_k,
+    Df2BufSlice *out_v
+) {
+    int hit = -1;
+    for (int s = 0; s < DF2_RING_CACHE_SLOTS; ++s) {
+        if (e->ring_cache[s].k_ptr[0] == rings[0].k_ptr &&
+            e->ring_cache[s].v_ptr[0] == rings[0].v_ptr &&
+            e->ring_cache[s].nbytes[0] == rings[0].nbytes &&
+            e->ring_cache[s].k[0].buf != nil) {
+            hit = s;
+            break;
+        }
+    }
+    if (hit < 0) {
+        hit = e->ring_cache_next;
+        e->ring_cache_next = (e->ring_cache_next + 1) & (DF2_RING_CACHE_SLOTS - 1);
+    }
+    Df2RingCacheEntry *ent = &e->ring_cache[hit];
+    for (int l = 0; l < e->num_layers; ++l) {
+        if (ent->k_ptr[l] != rings[l].k_ptr || ent->nbytes[l] != rings[l].nbytes || !ent->k[l].buf) {
+            Qwen38TensorView kv = {rings[l].k_ptr, rings[l].nbytes};
+            ent->k[l] = df2_wrap_view(e->device, kv);
+            ent->k_ptr[l] = rings[l].k_ptr;
+        }
+        if (ent->v_ptr[l] != rings[l].v_ptr || ent->nbytes[l] != rings[l].nbytes || !ent->v[l].buf) {
+            Qwen38TensorView vv = {rings[l].v_ptr, rings[l].nbytes};
+            ent->v[l] = df2_wrap_view(e->device, vv);
+            ent->v_ptr[l] = rings[l].v_ptr;
+            ent->nbytes[l] = rings[l].nbytes;
+        }
+        out_k[l] = ent->k[l];
+        out_v[l] = ent->v[l];
+    }
+}
+
 static inline void df2_refresh_ring_cache(
     DFlash2NativeEngineImpl *e,
     const DFlash2RingLayerView *rings
 ) {
-    for (int l = 0; l < e->num_layers; ++l) {
-        if (e->cached_ring_k_ptr[l] != rings[l].k_ptr || e->cached_ring_nbytes[l] != rings[l].nbytes) {
-            Qwen38TensorView kv = {rings[l].k_ptr, rings[l].nbytes};
-            e->cached_ring_k[l] = df2_wrap_view(e->device, kv);
-            e->cached_ring_k_ptr[l] = rings[l].k_ptr;
-        }
-        if (e->cached_ring_v_ptr[l] != rings[l].v_ptr || e->cached_ring_nbytes[l] != rings[l].nbytes) {
-            Qwen38TensorView vv = {rings[l].v_ptr, rings[l].nbytes};
-            e->cached_ring_v[l] = df2_wrap_view(e->device, vv);
-            e->cached_ring_v_ptr[l] = rings[l].v_ptr;
-            e->cached_ring_nbytes[l] = rings[l].nbytes;
-        }
-    }
+    df2_resolve_ring(e, rings, e->cached_ring_k, e->cached_ring_v);
 }
 
 static inline void df2_refresh_ring_cache_b(
     DFlash2NativeEngineImpl *e,
     const DFlash2RingLayerView *rings
 ) {
-    for (int l = 0; l < e->num_layers; ++l) {
-        if (e->cached_ring_k_ptr_b[l] != rings[l].k_ptr || e->cached_ring_nbytes_b[l] != rings[l].nbytes) {
-            Qwen38TensorView kv = {rings[l].k_ptr, rings[l].nbytes};
-            e->cached_ring_k_b[l] = df2_wrap_view(e->device, kv);
-            e->cached_ring_k_ptr_b[l] = rings[l].k_ptr;
-        }
-        if (e->cached_ring_v_ptr_b[l] != rings[l].v_ptr || e->cached_ring_nbytes_b[l] != rings[l].nbytes) {
-            Qwen38TensorView vv = {rings[l].v_ptr, rings[l].nbytes};
-            e->cached_ring_v_b[l] = df2_wrap_view(e->device, vv);
-            e->cached_ring_v_ptr_b[l] = rings[l].v_ptr;
-            e->cached_ring_nbytes_b[l] = rings[l].nbytes;
-        }
-    }
+    df2_resolve_ring(e, rings, e->cached_ring_k_b, e->cached_ring_v_b);
 }
 
 static inline void df2_enc_qmm_m16(
@@ -586,34 +608,35 @@ DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
         }
 
         const MTLResourceOptions opt = MTLResourceStorageModeShared;
-        const NSUInteger pair_rows = (e->pso_qmm_k2048_m16 != nil) ? 16 : 8;
+        const NSUInteger batch_rows = (e->pso_qmm_k2048_m16 != nil) ? (DF2_MAX_DRAFT_SLOTS * 8) : 8;
         const NSUInteger pair_p = (e->pso_qmm_k2048_m16 != nil) ? 16 : 7;
-        e->buf_h = [dev newBufferWithLength:pair_rows * 5120 * 2 options:opt];
-        e->buf_xn = [dev newBufferWithLength:pair_rows * 5120 * 2 options:opt];
-        e->buf_dyn = [dev newBufferWithLength:pair_rows * 1280 * 2 options:opt];
-        e->buf_prep = [dev newBufferWithLength:pair_rows * 5120 * 2 options:opt];
-        e->buf_q = [dev newBufferWithLength:pair_rows * 4096 * 2 options:opt];
-        e->buf_pk = [dev newBufferWithLength:pair_rows * 1024 * 2 options:opt];
-        e->buf_pv = [dev newBufferWithLength:pair_rows * 1024 * 2 options:opt];
-        e->buf_attn_out = [dev newBufferWithLength:pair_rows * 4096 * 2 options:opt];
-        e->buf_branch = [dev newBufferWithLength:pair_rows * 5120 * 2 options:opt];
-        e->buf_mlp_mid = [dev newBufferWithLength:pair_rows * 17408 * 2 options:opt];
+        const NSUInteger batch_p = (e->pso_qmm_k2048_m16 != nil) ? (DF2_MAX_DRAFT_SLOTS * 8) : 7;
+        e->buf_h = [dev newBufferWithLength:batch_rows * 5120 * 2 options:opt];
+        e->buf_xn = [dev newBufferWithLength:batch_rows * 5120 * 2 options:opt];
+        e->buf_dyn = [dev newBufferWithLength:batch_rows * 1280 * 2 options:opt];
+        e->buf_prep = [dev newBufferWithLength:batch_rows * 5120 * 2 options:opt];
+        e->buf_q = [dev newBufferWithLength:batch_rows * 4096 * 2 options:opt];
+        e->buf_pk = [dev newBufferWithLength:batch_rows * 1024 * 2 options:opt];
+        e->buf_pv = [dev newBufferWithLength:batch_rows * 1024 * 2 options:opt];
+        e->buf_attn_out = [dev newBufferWithLength:batch_rows * 4096 * 2 options:opt];
+        e->buf_branch = [dev newBufferWithLength:batch_rows * 5120 * 2 options:opt];
+        e->buf_mlp_mid = [dev newBufferWithLength:batch_rows * 17408 * 2 options:opt];
         e->buf_partial_o = [dev newBufferWithLength:2 * 8 * 32 * DF2_MAX_SPLITS * 128 * 4 options:opt];
         e->buf_partial_m = [dev newBufferWithLength:2 * 8 * 32 * DF2_MAX_SPLITS * 4 options:opt];
         e->buf_partial_l = [dev newBufferWithLength:2 * 8 * 32 * DF2_MAX_SPLITS * 4 options:opt];
         e->buf_logits = [dev newBufferWithLength:pair_p * (NSUInteger)e->vocab * 2 options:opt];
-        e->buf_hp = [dev newBufferWithLength:pair_p * 256 * 4 options:opt];
-        e->buf_cand_ids = [dev newBufferWithLength:pair_p * 64 * 4 options:opt];
-        e->buf_unary = [dev newBufferWithLength:pair_p * 64 * 4 options:opt];
+        e->buf_hp = [dev newBufferWithLength:batch_p * 256 * 4 options:opt];
+        e->buf_cand_ids = [dev newBufferWithLength:batch_p * 64 * 4 options:opt];
+        e->buf_unary = [dev newBufferWithLength:batch_p * 64 * 4 options:opt];
         e->buf_topk_part_ids = [dev newBufferWithLength:pair_p * 32 * 64 * 4 options:opt];
         e->buf_topk_part_vals = [dev newBufferWithLength:pair_p * 32 * 64 * 4 options:opt];
 
-        e->buf_tap_gather = [dev newBufferWithLength:8 * 25600 * 2 options:opt];
-        e->buf_ctx_proj = [dev newBufferWithLength:8 * 5120 * 2 options:opt];
-        e->buf_ctx_norm = [dev newBufferWithLength:8 * 5120 * 2 options:opt];
+        e->buf_tap_gather = [dev newBufferWithLength:DF2_MAX_OBS_ROWS * 25600 * 2 options:opt];
+        e->buf_ctx_proj = [dev newBufferWithLength:DF2_MAX_OBS_ROWS * 5120 * 2 options:opt];
+        e->buf_ctx_norm = [dev newBufferWithLength:DF2_MAX_OBS_ROWS * 5120 * 2 options:opt];
         for (int l = 0; l < e->num_layers; ++l) {
-            e->buf_obs_k[l] = [dev newBufferWithLength:8 * 1024 * 2 options:opt];
-            e->buf_obs_v[l] = [dev newBufferWithLength:8 * 1024 * 2 options:opt];
+            e->buf_obs_k[l] = [dev newBufferWithLength:DF2_MAX_OBS_ROWS * 1024 * 2 options:opt];
+            e->buf_obs_v[l] = [dev newBufferWithLength:DF2_MAX_OBS_ROWS * 1024 * 2 options:opt];
         }
         if (desc->is_dspine) {
             const NSUInteger C = (NSUInteger)e->ds_C;
@@ -685,6 +708,10 @@ void dflash2_native_sync(DFlash2NativeEngine *eng) {
     if (!eng) return;
     @autoreleasepool {
         DFlash2NativeEngineImpl *e = (__bridge DFlash2NativeEngineImpl *)eng;
+        if (e->pending_observe_cb) {
+            [e->pending_observe_cb waitUntilCompleted];
+            e->pending_observe_cb = nil;
+        }
         if (e->queue) {
             id<MTLCommandBuffer> cb = [e->queue commandBuffer];
             if (cb) {
@@ -723,6 +750,10 @@ int dflash2_native_observe_decode(
     @autoreleasepool {
         if (!eng || !tap_bf16 || !accepted_path || k <= 0 || k > 8 || !rings) return -1;
         DFlash2NativeEngineImpl *e = (__bridge DFlash2NativeEngineImpl *)eng;
+        if (e->pending_observe_cb && e->pending_observe_cb.status < MTLCommandBufferStatusCompleted) {
+            [e->pending_observe_cb waitUntilCompleted];
+        }
+        e->pending_observe_cb = nil;
         df2_refresh_ring_cache(e, rings);
 
         // CPU-gather accepted tap rows [k, fc.k] bf16 (<= 400 KB, ~10 us)
@@ -735,7 +766,8 @@ int dflash2_native_observe_decode(
             memcpy(dst + (size_t)i * row_bytes, src + (size_t)r * row_bytes, row_bytes);
         }
 
-        id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
+        // Retained CB: ring MTLBuffers may be rotated by the next slot's draft before this async CB finishes.
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
         // 1. fc: [k, 25600] -> [k, 5120]
@@ -780,6 +812,7 @@ int dflash2_native_observe_decode(
 
         [enc endEncoding];
         [cb commit];
+        e->pending_observe_cb = cb;
         // Pipelined on shared MTLCommandQueue: draft_front executes in-order
         // after observe_decode with zero CPU sync stall.
         return 0;
@@ -809,6 +842,10 @@ int dflash2_native_observe_decode_pair(
         if (!eng || !tap_bf16 || !accepted_path_a || !accepted_path_b || !rings_a || !rings_b) return -1;
         if (k_a <= 0 || k_b <= 0 || (k_a + k_b) > 8) return -1;
         DFlash2NativeEngineImpl *e = (__bridge DFlash2NativeEngineImpl *)eng;
+        if (e->pending_observe_cb && e->pending_observe_cb.status < MTLCommandBufferStatusCompleted) {
+            [e->pending_observe_cb waitUntilCompleted];
+        }
+        e->pending_observe_cb = nil;
         df2_refresh_ring_cache(e, rings_a);
         df2_refresh_ring_cache_b(e, rings_b);
 
@@ -827,7 +864,8 @@ int dflash2_native_observe_decode_pair(
             memcpy(dst + (size_t)(k_a + i) * row_bytes, src + (size_t)r * row_bytes, row_bytes);
         }
 
-        id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
+        // Retained CB: ring MTLBuffers may be rotated by the next slot's draft before this async CB finishes.
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
         // 1. fc: [k_tot, fc.k] -> [k_tot, H] (shared weights for A + B)
@@ -890,6 +928,114 @@ int dflash2_native_observe_decode_pair(
 
         [enc endEncoding];
         [cb commit];
+        e->pending_observe_cb = cb;
+        return 0;
+    }
+}
+
+int dflash2_native_observe_decode_batch(
+    DFlash2NativeEngine *eng,
+    const void *tap_bf16,
+    int32_t tap_rows_total,
+    const DFlash2ObserveSlot *slots,
+    int32_t batch_size
+) {
+    @autoreleasepool {
+        if (!eng || !tap_bf16 || !slots || batch_size <= 0 || batch_size > DF2_RING_CACHE_SLOTS) return -1;
+        DFlash2NativeEngineImpl *e = (__bridge DFlash2NativeEngineImpl *)eng;
+        if (e->pending_observe_cb && e->pending_observe_cb.status < MTLCommandBufferStatusCompleted) {
+            [e->pending_observe_cb waitUntilCompleted];
+        }
+        e->pending_observe_cb = nil;
+
+        int32_t row_off[DF2_RING_CACHE_SLOTS];
+        int32_t k_tot = 0;
+        for (int32_t b = 0; b < batch_size; ++b) {
+            if (!slots[b].accepted_path || !slots[b].rings || slots[b].k < 0) return -1;
+            row_off[b] = k_tot;
+            k_tot += slots[b].k;
+        }
+        if (k_tot == 0) return 0;
+        if (k_tot > DF2_MAX_OBS_ROWS) return -1;
+
+        Df2BufSlice ring_k[DF2_RING_CACHE_SLOTS][DF2_MAX_LAYERS];
+        Df2BufSlice ring_v[DF2_RING_CACHE_SLOTS][DF2_MAX_LAYERS];
+        const size_t row_bytes = (size_t)e->fc.k * 2;
+        uint8_t *dst = (uint8_t *)[e->buf_tap_gather contents];
+        const uint8_t *src = (const uint8_t *)tap_bf16;
+        for (int32_t b = 0; b < batch_size; ++b) {
+            if (slots[b].k == 0) continue;
+            df2_resolve_ring(e, slots[b].rings, ring_k[b], ring_v[b]);
+            for (int l = 0; l < e->num_layers; ++l) {
+                if (!ring_k[b][l].buf || !ring_v[b][l].buf) return -2;
+            }
+            for (int32_t i = 0; i < slots[b].k; ++i) {
+                int32_t r = slots[b].accepted_path[i];
+                if (r < 0 || r >= tap_rows_total) return -2;
+                memcpy(dst + (size_t)(row_off[b] + i) * row_bytes, src + (size_t)r * row_bytes, row_bytes);
+            }
+        }
+
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+
+        // 1. fc: [k_tot, fc.k] -> [k_tot, H] in concurrent 8-row tiles (shared weights in L2/SLC)
+        for (int32_t r0 = 0; r0 < k_tot; r0 += 8) {
+            int32_t m_cur = (k_tot - r0 > 8) ? 8 : (k_tot - r0);
+            NSUInteger in_off = (NSUInteger)r0 * (NSUInteger)e->fc.k * 2u;
+            NSUInteger out_off = (NSUInteger)r0 * (NSUInteger)e->H * 2u;
+            df2_enc_qmm_bn32(enc, e->pso_qmm_k25600, e->buf_tap_gather, in_off, &e->fc, e->buf_ctx_proj, out_off, m_cur, e->H, e->H, 0, 0, e->wk_fc);
+        }
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        // 2. hidden_norm: [k_tot, H] -> [k_tot, H] in one dispatch
+        df2_enc_rmsnorm(enc, e->pso_rmsnorm, e->buf_ctx_proj, e->hidden_norm, e->buf_ctx_norm, (uint32_t)e->H, e->rms_eps, 0, (uint32_t)k_tot);
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        // 3. ALL layers' k_proj & v_proj concurrently across 8-row tiles
+        const int32_t kv_dim = e->nkv * e->hd;
+        for (int l = 0; l < e->num_layers; ++l) {
+            Df2Layer *wl = &e->layers[l];
+            for (int32_t r0 = 0; r0 < k_tot; r0 += 8) {
+                int32_t m_cur = (k_tot - r0 > 8) ? 8 : (k_tot - r0);
+                NSUInteger in_off = (NSUInteger)r0 * (NSUInteger)e->H * 2u;
+                NSUInteger out_off = (NSUInteger)r0 * (NSUInteger)kv_dim * 2u;
+                df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_ctx_norm, in_off, &wl->k_proj, e->buf_obs_k[l], out_off, m_cur, kv_dim, kv_dim, 0, 0, e->wk_H);
+                df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_ctx_norm, in_off, &wl->v_proj, e->buf_obs_v[l], out_off, m_cur, kv_dim, kv_dim, 0, 0, e->wk_H);
+            }
+        }
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        // 4. ALL layers & ALL slots k_norm + NeoX RoPE + circular ring write concurrently
+        for (int l = 0; l < e->num_layers; ++l) {
+            Df2Layer *wl = &e->layers[l];
+            [enc setComputePipelineState:e->pso_observe_kv_write];
+            [enc setBuffer:wl->k_norm.buf offset:wl->k_norm.offset atIndex:2];
+            for (int32_t b = 0; b < batch_size; ++b) {
+                if (slots[b].k == 0) continue;
+                const NSUInteger kv_off = (NSUInteger)row_off[b] * (NSUInteger)kv_dim * 2u;
+                [enc setBuffer:e->buf_obs_k[l] offset:kv_off atIndex:0];
+                [enc setBuffer:e->buf_obs_v[l] offset:kv_off atIndex:1];
+                [enc setBuffer:ring_k[b][l].buf offset:ring_k[b][l].offset atIndex:3];
+                [enc setBuffer:ring_v[b][l].buf offset:ring_v[b][l].offset atIndex:4];
+                uint32_t params[7] = {
+                    (uint32_t)e->nkv,
+                    (uint32_t)slots[b].fed_start,
+                    (uint32_t)slots[b].ring_slots,
+                    (uint32_t)slots[b].capacity,
+                    df2_f32_bits(e->rms_eps),
+                    df2_f32_bits(e->rope_theta),
+                    (uint32_t)slots[b].write_start,
+                };
+                [enc setBytes:params length:sizeof(params) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)e->nkv, (NSUInteger)slots[b].k, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+        }
+
+        [enc endEncoding];
+        [cb commit];
+        e->pending_observe_cb = cb;
         return 0;
     }
 }
@@ -937,7 +1083,7 @@ int dflash2_native_draft_front(
             memcpy(h_dst + (size_t)i * row_bytes, emb_src + (size_t)tid * row_bytes, row_bytes);
         }
 
-        id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
         if (e->embed_norm.buf) {
@@ -1233,7 +1379,7 @@ int dflash2_native_draft_front_pair(
             memcpy(h_dst + (size_t)(L + i) * row_bytes, emb_src + (size_t)tid_b * row_bytes, row_bytes);
         }
 
-        id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
         const uint32_t conv_params[5] = {
@@ -1578,6 +1724,410 @@ int dflash2_native_draft_front_pair(
     }
 }
 
+static int df2_draft_front_chunk(
+    DFlash2NativeEngineImpl *e,
+    const DFlash2DraftSlot *slots,
+    int32_t B,
+    int32_t vocab_split,
+    int32_t max_nodes
+) {
+    @autoreleasepool {
+        const double t0 = df2_now_ms();
+        const int32_t L = 8;
+        const int32_t P = 7;
+        const int32_t M_all = B * L;
+
+        Df2BufSlice ring_k[DF2_MAX_DRAFT_SLOTS][DF2_MAX_LAYERS];
+        Df2BufSlice ring_v[DF2_MAX_DRAFT_SLOTS][DF2_MAX_LAYERS];
+        for (int32_t b = 0; b < B; ++b) {
+            if (!slots[b].block_ids || !slots[b].rings || !slots[b].out) return -1;
+            df2_resolve_ring(e, slots[b].rings, ring_k[b], ring_v[b]);
+            for (int l = 0; l < e->num_layers; ++l) {
+                if (!ring_k[b][l].buf || !ring_v[b][l].buf) return -2;
+            }
+        }
+
+        const size_t row_bytes = (size_t)e->H * 2;
+        uint8_t *h_dst = (uint8_t *)[e->buf_h contents];
+        const uint8_t *emb_src = (const uint8_t *)e->embed_host_ptr;
+        for (int32_t b = 0; b < B; ++b) {
+            for (int32_t i = 0; i < L; ++i) {
+                uint32_t tid = slots[b].block_ids[i];
+                if ((int32_t)tid >= e->vocab) tid = 0;
+                memcpy(h_dst + (size_t)(b * L + i) * row_bytes, emb_src + (size_t)tid * row_bytes, row_bytes);
+            }
+        }
+
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+
+        const uint32_t conv_params[5] = {
+            (uint32_t)L, (uint32_t)e->H, (uint32_t)e->conv_ks, (uint32_t)e->conv_gs, (uint32_t)e->conv_g
+        };
+        const float sdpa_scale = 1.0f / sqrtf((float)e->hd);
+        const int32_t q_dim = e->nh * e->hd;
+        const int32_t kv_dim = e->nkv * e->hd;
+        const int32_t dyn_dim = 2 * e->conv_ks * e->conv_g;
+
+        const NSUInteger stride_h = (NSUInteger)L * (NSUInteger)e->H * 2u;
+        const NSUInteger stride_dyn = (NSUInteger)L * (NSUInteger)dyn_dim * 2u;
+        const NSUInteger stride_q = (NSUInteger)L * (NSUInteger)q_dim * 2u;
+        const NSUInteger stride_kv = (NSUInteger)L * (NSUInteger)kv_dim * 2u;
+        const NSUInteger stride_mlp = (NSUInteger)L * (NSUInteger)e->I * 2u;
+        const NSUInteger off_po_b = 8 * 32 * DF2_MAX_SPLITS * 128 * 4;
+        const NSUInteger off_pm_b = 8 * 32 * DF2_MAX_SPLITS * 4;
+
+        uint32_t n_splits[DF2_MAX_DRAFT_SLOTS];
+        int32_t multi_split_slots[DF2_MAX_DRAFT_SLOTS];
+        int32_t multi_cnt = 0;
+        for (int32_t b = 0; b < B; ++b) {
+            uint32_t total_kv = (uint32_t)(slots[b].ctx_len + L);
+            n_splits[b] = (total_kv <= 512u) ? 1u : ((total_kv <= 1024u) ? 8u : ((total_kv <= 2048u) ? 16u : 32u));
+            if (n_splits[b] > 1u) multi_split_slots[multi_cnt++] = b;
+        }
+
+        for (int l = 0; l < e->num_layers; ++l) {
+            Df2Layer *wl = &e->layers[l];
+
+            // --- Attention sublayer: all pairs concurrent in ONE encoder ---
+            df2_enc_rmsnorm(enc, e->pso_rmsnorm, e->buf_h, wl->input_ln, e->buf_xn, (uint32_t)e->H, e->rms_eps, 0, (uint32_t)M_all);
+            DF2_BARRIER(enc);
+
+            for (int32_t b0 = 0; b0 < B; b0 += 2) {
+                int32_t b_cnt = (B - b0 >= 2) ? 2 : 1;
+                int32_t m_cur = b_cnt * L;
+                df2_enc_qmm_m16(enc, e->pso_qmm_k2048_m16, e->buf_xn, (NSUInteger)b0 * stride_h, &wl->attn_conv.kernel_proj, e->buf_dyn, (NSUInteger)b0 * stride_dyn, m_cur, dyn_dim, dyn_dim, 0, 0, e->wk_H);
+            }
+            DF2_BARRIER(enc);
+
+            [enc setComputePipelineState:e->pso_conv_prepare];
+            [enc setBuffer:wl->attn_conv.base_kernel.buf offset:wl->attn_conv.base_kernel.offset atIndex:2];
+            [enc setBytes:conv_params length:sizeof(conv_params) atIndex:4];
+            for (int32_t b0 = 0; b0 < B; b0 += 2) {
+                int32_t b_cnt = (B - b0 >= 2) ? 2 : 1;
+                [enc setBuffer:e->buf_xn offset:(NSUInteger)b0 * stride_h atIndex:0];
+                [enc setBuffer:e->buf_dyn offset:(NSUInteger)b0 * stride_dyn atIndex:1];
+                [enc setBuffer:e->buf_prep offset:(NSUInteger)b0 * stride_h atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(e->H / 256), (NSUInteger)L, (NSUInteger)b_cnt)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            DF2_BARRIER(enc);
+
+            [enc setComputePipelineState:e->pso_qkv_k2048_m16];
+            [enc setBuffer:wl->q_proj.w.buf offset:wl->q_proj.w.offset atIndex:1];
+            [enc setBuffer:wl->q_proj.scales.buf offset:wl->q_proj.scales.offset atIndex:2];
+            [enc setBuffer:wl->q_proj.biases.buf offset:wl->q_proj.biases.offset atIndex:3];
+            [enc setBuffer:wl->k_proj.w.buf offset:wl->k_proj.w.offset atIndex:4];
+            [enc setBuffer:wl->k_proj.scales.buf offset:wl->k_proj.scales.offset atIndex:5];
+            [enc setBuffer:wl->k_proj.biases.buf offset:wl->k_proj.biases.offset atIndex:6];
+            [enc setBuffer:wl->v_proj.w.buf offset:wl->v_proj.w.offset atIndex:7];
+            [enc setBuffer:wl->v_proj.scales.buf offset:wl->v_proj.scales.offset atIndex:8];
+            [enc setBuffer:wl->v_proj.biases.buf offset:wl->v_proj.biases.offset atIndex:9];
+            for (int32_t b0 = 0; b0 < B; b0 += 2) {
+                int32_t b_cnt = (B - b0 >= 2) ? 2 : 1;
+                int32_t qkv_dims[3] = {b_cnt * L, q_dim, kv_dim};
+                [enc setBuffer:e->buf_prep offset:(NSUInteger)b0 * stride_h atIndex:0];
+                [enc setBuffer:e->buf_q offset:(NSUInteger)b0 * stride_q atIndex:10];
+                [enc setBuffer:e->buf_pk offset:(NSUInteger)b0 * stride_kv atIndex:11];
+                [enc setBuffer:e->buf_pv offset:(NSUInteger)b0 * stride_kv atIndex:12];
+                [enc setBytes:qkv_dims length:sizeof(qkv_dims) atIndex:13];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((q_dim + 2 * kv_dim) / 16), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake((NSUInteger)(e->wk_H * 32), 1, 1)];
+            }
+            DF2_BARRIER(enc);
+
+            [enc setComputePipelineState:e->pso_qk_norm_rope_fused];
+            [enc setBuffer:wl->q_norm.buf offset:wl->q_norm.offset atIndex:2];
+            [enc setBuffer:wl->k_norm.buf offset:wl->k_norm.offset atIndex:3];
+            for (int32_t b0 = 0; b0 < B; b0 += 2) {
+                int32_t b_cnt = (B - b0 >= 2) ? 2 : 1;
+                uint32_t qkp[7] = {
+                    (uint32_t)e->nh, (uint32_t)e->nkv, (uint32_t)L,
+                    (uint32_t)slots[b0].q_off,
+                    (b_cnt == 2) ? (uint32_t)slots[b0 + 1].q_off : 0u,
+                    df2_f32_bits(e->rms_eps), df2_f32_bits(e->rope_theta)
+                };
+                [enc setBuffer:e->buf_q offset:(NSUInteger)b0 * stride_q atIndex:0];
+                [enc setBuffer:e->buf_pk offset:(NSUInteger)b0 * stride_kv atIndex:1];
+                [enc setBytes:qkp length:sizeof(qkp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(e->nh + e->nkv), (NSUInteger)L, (NSUInteger)b_cnt)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+            DF2_BARRIER(enc);
+
+            // Ring SDPA: all single-split slots run concurrently (write direct_O directly).
+            {
+                bool any_single = false;
+                [enc setComputePipelineState:e->pso_ring_sdpa_partial];
+                for (int32_t b = 0; b < B; ++b) {
+                    if (n_splits[b] != 1u) continue;
+                    any_single = true;
+                    uint32_t sp[8] = {(uint32_t)L, (uint32_t)slots[b].ctx_len, (uint32_t)slots[b].capacity, 1u, df2_f32_bits(sdpa_scale), (uint32_t)e->nh, (uint32_t)e->nkv, 0u};
+                    [enc setBuffer:e->buf_q offset:(NSUInteger)b * stride_q atIndex:0];
+                    [enc setBuffer:ring_k[b][l].buf offset:ring_k[b][l].offset atIndex:1];
+                    [enc setBuffer:ring_v[b][l].buf offset:ring_v[b][l].offset atIndex:2];
+                    [enc setBuffer:e->buf_pk offset:(NSUInteger)b * stride_kv atIndex:3];
+                    [enc setBuffer:e->buf_pv offset:(NSUInteger)b * stride_kv atIndex:4];
+                    [enc setBuffer:e->buf_partial_o offset:0 atIndex:5];
+                    [enc setBuffer:e->buf_partial_m offset:0 atIndex:6];
+                    [enc setBuffer:e->buf_partial_l offset:0 atIndex:7];
+                    [enc setBuffer:e->buf_attn_out offset:(NSUInteger)b * stride_q atIndex:8];
+                    [enc setBytes:sp length:sizeof(sp) atIndex:9];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)(e->nh / 4), 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                if (any_single) DF2_BARRIER(enc);
+
+                // Multi-split slots share the 2-slot partial buffer in pairs.
+                for (int32_t mi = 0; mi < multi_cnt; mi += 2) {
+                    int32_t m_cnt = (multi_cnt - mi >= 2) ? 2 : 1;
+                    [enc setComputePipelineState:e->pso_ring_sdpa_partial];
+                    for (int32_t j = 0; j < m_cnt; ++j) {
+                        int32_t b = multi_split_slots[mi + j];
+                        uint32_t sp[8] = {(uint32_t)L, (uint32_t)slots[b].ctx_len, (uint32_t)slots[b].capacity, n_splits[b], df2_f32_bits(sdpa_scale), (uint32_t)e->nh, (uint32_t)e->nkv, 0u};
+                        [enc setBuffer:e->buf_q offset:(NSUInteger)b * stride_q atIndex:0];
+                        [enc setBuffer:ring_k[b][l].buf offset:ring_k[b][l].offset atIndex:1];
+                        [enc setBuffer:ring_v[b][l].buf offset:ring_v[b][l].offset atIndex:2];
+                        [enc setBuffer:e->buf_pk offset:(NSUInteger)b * stride_kv atIndex:3];
+                        [enc setBuffer:e->buf_pv offset:(NSUInteger)b * stride_kv atIndex:4];
+                        [enc setBuffer:e->buf_partial_o offset:(j == 0 ? 0 : off_po_b) atIndex:5];
+                        [enc setBuffer:e->buf_partial_m offset:(j == 0 ? 0 : off_pm_b) atIndex:6];
+                        [enc setBuffer:e->buf_partial_l offset:(j == 0 ? 0 : off_pm_b) atIndex:7];
+                        [enc setBuffer:e->buf_attn_out offset:(NSUInteger)b * stride_q atIndex:8];
+                        [enc setBytes:sp length:sizeof(sp) atIndex:9];
+                        [enc dispatchThreadgroups:MTLSizeMake(n_splits[b], (NSUInteger)(e->nh / 4), 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    DF2_BARRIER(enc);
+                    [enc setComputePipelineState:e->pso_ring_sdpa_reduce];
+                    for (int32_t j = 0; j < m_cnt; ++j) {
+                        int32_t b = multi_split_slots[mi + j];
+                        uint32_t rp[2] = {n_splits[b], (uint32_t)e->nh};
+                        [enc setBuffer:e->buf_partial_o offset:(j == 0 ? 0 : off_po_b) atIndex:0];
+                        [enc setBuffer:e->buf_partial_m offset:(j == 0 ? 0 : off_pm_b) atIndex:1];
+                        [enc setBuffer:e->buf_partial_l offset:(j == 0 ? 0 : off_pm_b) atIndex:2];
+                        [enc setBuffer:e->buf_attn_out offset:(NSUInteger)b * stride_q atIndex:3];
+                        [enc setBytes:rp length:sizeof(rp) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)e->nh, (NSUInteger)L, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                    DF2_BARRIER(enc);
+                }
+            }
+
+            // O projection concurrent across pairs
+            for (int32_t b0 = 0; b0 < B; b0 += 2) {
+                int32_t b_cnt = (B - b0 >= 2) ? 2 : 1;
+                df2_enc_qmm_m16(enc, e->pso_qmm_o_m16, e->buf_attn_out, (NSUInteger)b0 * stride_q, &wl->o_proj, e->buf_branch, (NSUInteger)b0 * stride_h, b_cnt * L, e->H, e->H, 0, 0, e->wk_H);
+            }
+            DF2_BARRIER(enc);
+
+            [enc setComputePipelineState:e->pso_conv_finish_add];
+            [enc setBuffer:wl->attn_conv.base_kernel.buf offset:wl->attn_conv.base_kernel.offset atIndex:2];
+            [enc setBytes:conv_params length:sizeof(conv_params) atIndex:4];
+            for (int32_t b0 = 0; b0 < B; b0 += 2) {
+                int32_t b_cnt = (B - b0 >= 2) ? 2 : 1;
+                [enc setBuffer:e->buf_branch offset:(NSUInteger)b0 * stride_h atIndex:0];
+                [enc setBuffer:e->buf_dyn offset:(NSUInteger)b0 * stride_dyn atIndex:1];
+                [enc setBuffer:e->buf_h offset:(NSUInteger)b0 * stride_h atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(e->H / 256), (NSUInteger)L, (NSUInteger)b_cnt)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            DF2_BARRIER(enc);
+
+            // --- MLP sublayer ---
+            df2_enc_rmsnorm(enc, e->pso_rmsnorm, e->buf_h, wl->post_attn_ln, e->buf_xn, (uint32_t)e->H, e->rms_eps, 0, (uint32_t)M_all);
+            DF2_BARRIER(enc);
+
+            for (int32_t b0 = 0; b0 < B; b0 += 2) {
+                int32_t b_cnt = (B - b0 >= 2) ? 2 : 1;
+                df2_enc_qmm_m16(enc, e->pso_qmm_k2048_m16, e->buf_xn, (NSUInteger)b0 * stride_h, &wl->mlp_conv.kernel_proj, e->buf_dyn, (NSUInteger)b0 * stride_dyn, b_cnt * L, dyn_dim, dyn_dim, 0, 0, e->wk_H);
+            }
+            DF2_BARRIER(enc);
+
+            [enc setComputePipelineState:e->pso_conv_prepare];
+            [enc setBuffer:wl->mlp_conv.base_kernel.buf offset:wl->mlp_conv.base_kernel.offset atIndex:2];
+            [enc setBytes:conv_params length:sizeof(conv_params) atIndex:4];
+            for (int32_t b0 = 0; b0 < B; b0 += 2) {
+                int32_t b_cnt = (B - b0 >= 2) ? 2 : 1;
+                [enc setBuffer:e->buf_xn offset:(NSUInteger)b0 * stride_h atIndex:0];
+                [enc setBuffer:e->buf_dyn offset:(NSUInteger)b0 * stride_dyn atIndex:1];
+                [enc setBuffer:e->buf_prep offset:(NSUInteger)b0 * stride_h atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(e->H / 256), (NSUInteger)L, (NSUInteger)b_cnt)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            DF2_BARRIER(enc);
+
+            [enc setComputePipelineState:e->pso_swiglu_k2048_m16];
+            [enc setBuffer:wl->gate_proj.w.buf offset:wl->gate_proj.w.offset atIndex:1];
+            [enc setBuffer:wl->gate_proj.scales.buf offset:wl->gate_proj.scales.offset atIndex:2];
+            [enc setBuffer:wl->gate_proj.biases.buf offset:wl->gate_proj.biases.offset atIndex:3];
+            [enc setBuffer:wl->up_proj.w.buf offset:wl->up_proj.w.offset atIndex:4];
+            [enc setBuffer:wl->up_proj.scales.buf offset:wl->up_proj.scales.offset atIndex:5];
+            [enc setBuffer:wl->up_proj.biases.buf offset:wl->up_proj.biases.offset atIndex:6];
+            for (int32_t b0 = 0; b0 < B; b0 += 2) {
+                int32_t b_cnt = (B - b0 >= 2) ? 2 : 1;
+                int32_t sdims[2] = {b_cnt * L, e->I};
+                [enc setBuffer:e->buf_prep offset:(NSUInteger)b0 * stride_h atIndex:0];
+                [enc setBuffer:e->buf_mlp_mid offset:(NSUInteger)b0 * stride_mlp atIndex:7];
+                [enc setBytes:sdims length:sizeof(sdims) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(e->I / 8), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake((NSUInteger)(e->swiglu_wk * 32), 1, 1)];
+            }
+            DF2_BARRIER(enc);
+
+            for (int32_t b0 = 0; b0 < B; b0 += 2) {
+                int32_t b_cnt = (B - b0 >= 2) ? 2 : 1;
+                df2_enc_qmm_m16(enc, e->pso_qmm_k6144_m16, e->buf_mlp_mid, (NSUInteger)b0 * stride_mlp, &wl->down_proj, e->buf_branch, (NSUInteger)b0 * stride_h, b_cnt * L, e->H, e->H, 0, 0, e->wk_I);
+            }
+            DF2_BARRIER(enc);
+
+            [enc setComputePipelineState:e->pso_conv_finish_add];
+            [enc setBuffer:wl->mlp_conv.base_kernel.buf offset:wl->mlp_conv.base_kernel.offset atIndex:2];
+            [enc setBytes:conv_params length:sizeof(conv_params) atIndex:4];
+            for (int32_t b0 = 0; b0 < B; b0 += 2) {
+                int32_t b_cnt = (B - b0 >= 2) ? 2 : 1;
+                [enc setBuffer:e->buf_branch offset:(NSUInteger)b0 * stride_h atIndex:0];
+                [enc setBuffer:e->buf_dyn offset:(NSUInteger)b0 * stride_dyn atIndex:1];
+                [enc setBuffer:e->buf_h offset:(NSUInteger)b0 * stride_h atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(e->H / 256), (NSUInteger)L, (NSUInteger)b_cnt)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            DF2_BARRIER(enc);
+        }
+
+        // --- Final norm + lm_head + selector_hp + topk (one CB, pairs reuse buf_logits) ---
+        const int32_t P_eff = (max_nodes > 0 && max_nodes < P) ? max_nodes : P;
+        int32_t v_cur = e->vocab;
+        int32_t v_split = 0;
+        int32_t v_gap = 0;
+        if (vocab_split > 0 && vocab_split <= e->vocab_split && e->vocab_trail > vocab_split && e->vocab_trail < e->vocab) {
+            int32_t tail_n = e->vocab - e->vocab_trail;
+            v_cur = vocab_split + tail_n;
+            v_split = vocab_split;
+            v_gap = e->vocab_trail - vocab_split;
+        }
+        uint32_t tp[6] = {
+            (uint32_t)v_cur, (uint32_t)e->sel_topk,
+            (uint32_t)v_split, (uint32_t)v_gap,
+            df2_f32_bits(e->softcap), (uint32_t)e->softcap_after
+        };
+
+        // Compact final_norm for all B slots into buf_xn[0 .. B*P_eff-1]
+        for (int32_t b = 0; b < B; ++b) {
+            NSUInteger dst_off = (NSUInteger)(b * P_eff) * (NSUInteger)e->H * 2u;
+            df2_enc_rmsnorm_off(enc, e->pso_rmsnorm, e->buf_h, (NSUInteger)b * stride_h, e->final_norm, e->buf_xn, dst_off, (uint32_t)e->H, e->rms_eps, 1, (uint32_t)P_eff);
+        }
+        DF2_BARRIER(enc);
+
+        // Selector hp for all B slots concurrently (chunks of <= 8 rows)
+        const int32_t total_p_rows = B * P_eff;
+        for (int32_t r0 = 0; r0 < total_p_rows; r0 += 8) {
+            int32_t m_cur = (total_p_rows - r0 > 8) ? 8 : (total_p_rows - r0);
+            NSUInteger xn_off = (NSUInteger)r0 * (NSUInteger)e->H * 2u;
+            NSUInteger hp_off = (NSUInteger)r0 * (NSUInteger)e->sel_rank * 4u;
+            df2_enc_qmm_bn32(enc, e->pso_qmm_k5120_f32, e->buf_xn, xn_off, &e->selector_hp, e->buf_hp, hp_off, m_cur, e->sel_rank, e->sel_rank, 0, 0, e->wk_sel);
+        }
+
+        // lm_head + topk in chunks of up to 16 rows (reusing buf_logits [16, V])
+        for (int32_t r0 = 0; r0 < total_p_rows; r0 += 16) {
+            int32_t m_cur = (total_p_rows - r0 > 16) ? 16 : (total_p_rows - r0);
+            NSUInteger xn_off = (NSUInteger)r0 * (NSUInteger)e->H * 2u;
+            NSUInteger cand_off = (NSUInteger)r0 * (NSUInteger)e->sel_topk * 4u;
+            if (m_cur <= 8) {
+                if (v_split > 0) {
+                    int32_t tail_n = e->vocab - e->vocab_trail;
+                    df2_enc_lm_head(e, enc, e->buf_xn, xn_off, &e->lm_head, e->buf_logits, 0, m_cur, vocab_split, v_cur, 0, 0);
+                    df2_enc_lm_head(e, enc, e->buf_xn, xn_off, &e->lm_head, e->buf_logits, 0, m_cur, tail_n, v_cur, e->vocab_trail, v_split);
+                } else {
+                    df2_enc_lm_head(e, enc, e->buf_xn, xn_off, &e->lm_head, e->buf_logits, 0, m_cur, e->vocab, e->vocab, 0, 0);
+                }
+            } else {
+                if (v_split > 0) {
+                    int32_t tail_n = e->vocab - e->vocab_trail;
+                    df2_enc_qmm_m16(enc, e->pso_qmm_k2048_m16, e->buf_xn, xn_off, &e->lm_head, e->buf_logits, 0, m_cur, vocab_split, v_cur, 0, 0, e->wk_H);
+                    df2_enc_qmm_m16(enc, e->pso_qmm_k2048_m16, e->buf_xn, xn_off, &e->lm_head, e->buf_logits, 0, m_cur, tail_n, v_cur, e->vocab_trail, v_split, e->wk_H);
+                } else {
+                    df2_enc_qmm_m16(enc, e->pso_qmm_k2048_m16, e->buf_xn, xn_off, &e->lm_head, e->buf_logits, 0, m_cur, e->vocab, e->vocab, 0, 0, e->wk_H);
+                }
+            }
+            DF2_BARRIER(enc);
+
+            [enc setComputePipelineState:e->pso_topk_shard];
+            [enc setBuffer:e->buf_logits offset:0 atIndex:0];
+            [enc setBuffer:e->buf_topk_part_ids offset:0 atIndex:1];
+            [enc setBuffer:e->buf_topk_part_vals offset:0 atIndex:2];
+            [enc setBytes:tp length:sizeof(tp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(32, (NSUInteger)m_cur, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            DF2_BARRIER(enc);
+
+            [enc setComputePipelineState:e->pso_topk_merge];
+            [enc setBuffer:e->buf_topk_part_ids offset:0 atIndex:0];
+            [enc setBuffer:e->buf_topk_part_vals offset:0 atIndex:1];
+            [enc setBuffer:e->buf_cand_ids offset:cand_off atIndex:2];
+            [enc setBuffer:e->buf_unary offset:cand_off atIndex:3];
+            [enc setBytes:tp length:sizeof(tp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)m_cur, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            if (r0 + 16 < total_p_rows) DF2_BARRIER(enc);
+        }
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return -3;
+
+        const size_t pk_count = (size_t)P_eff * (size_t)e->sel_topk;
+        const size_t pr_count = (size_t)P_eff * (size_t)e->sel_rank;
+        const int32_t *cand_ptr = (const int32_t *)[e->buf_cand_ids contents];
+        const float *unary_ptr = (const float *)[e->buf_unary contents];
+        const float *hp_ptr = (const float *)[e->buf_hp contents];
+        const double per_slot_ms = (df2_now_ms() - t0) / (double)B;
+        for (int32_t b = 0; b < B; ++b) {
+            memcpy(slots[b].out->cand_ids, cand_ptr + (size_t)b * pk_count, pk_count * sizeof(int32_t));
+            memcpy(slots[b].out->unary, unary_ptr + (size_t)b * pk_count, pk_count * sizeof(float));
+            memcpy(slots[b].out->hp, hp_ptr + (size_t)b * pr_count, pr_count * sizeof(float));
+            slots[b].out->gpu_ms = per_slot_ms;
+        }
+        return 0;
+    }
+}
+
+int dflash2_native_draft_front_batch(
+    DFlash2NativeEngine *eng,
+    const DFlash2DraftSlot *slots,
+    int32_t batch_size,
+    int32_t vocab_split,
+    int32_t max_nodes
+) {
+    if (!eng || !slots || batch_size <= 0) return -1;
+    DFlash2NativeEngineImpl *e = (__bridge DFlash2NativeEngineImpl *)eng;
+    if (!e->pso_qmm_k2048_m16 || !e->pso_qmm_k6144_m16 || !e->pso_swiglu_k2048_m16 || e->block_size != 8) {
+        for (int32_t b = 0; b < batch_size; ++b) {
+            int rc = dflash2_native_draft_front(eng, slots[b].block_ids, slots[b].q_off, slots[b].ctx_len, slots[b].capacity, vocab_split, slots[b].rings, slots[b].out);
+            if (rc != 0) return rc;
+        }
+        return 0;
+    }
+    if (batch_size == 1) {
+        return dflash2_native_draft_front(eng, slots[0].block_ids, slots[0].q_off, slots[0].ctx_len, slots[0].capacity, vocab_split, slots[0].rings, slots[0].out);
+    }
+    if (batch_size == 2) {
+        return dflash2_native_draft_front_pair(
+            eng,
+            slots[0].block_ids, slots[0].q_off, slots[0].ctx_len, slots[0].capacity, slots[0].rings, slots[0].out,
+            slots[1].block_ids, slots[1].q_off, slots[1].ctx_len, slots[1].capacity, slots[1].rings, slots[1].out,
+            vocab_split, max_nodes);
+    }
+    for (int32_t off = 0; off < batch_size; off += DF2_MAX_DRAFT_SLOTS) {
+        int32_t chunk = (batch_size - off > DF2_MAX_DRAFT_SLOTS) ? DF2_MAX_DRAFT_SLOTS : (batch_size - off);
+        int rc = df2_draft_front_chunk(e, slots + off, chunk, vocab_split, max_nodes);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
 static inline void dspine_enc_bf16_gemm(
     id<MTLComputeCommandEncoder> enc,
     id<MTLComputePipelineState> pso,
@@ -1635,7 +2185,7 @@ int dflash2_native_dspine_draft_front(
             memcpy(h_dst + (size_t)i * row_bytes, emb_src + (size_t)tid * row_bytes, row_bytes);
         }
 
-        id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
         const uint32_t total_kv = (uint32_t)(ctx_len + L);
@@ -1962,7 +2512,7 @@ int dflash2_native_dspine_draft_front_pair(
             memcpy(h_dst + (size_t)(L + i) * row_bytes, emb_src + (size_t)tid_b * row_bytes, row_bytes);
         }
 
-        id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
         const uint32_t total_kv_a = (uint32_t)(ctx_len_a + L);
