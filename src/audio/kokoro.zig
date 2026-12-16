@@ -18,6 +18,16 @@ const pthread = @cImport(@cInclude("pthread.h"));
 
 const Array = mlx.Array;
 const EagerContext = mlx.ops.EagerContext;
+
+fn gpuCtx(allocator: std.mem.Allocator) EagerContext {
+    const dev = mlx.c.c.mlx_device_new_type(mlx.c.c.MLX_GPU, 0);
+    defer _ = mlx.c.c.mlx_device_free(dev);
+    return EagerContext.initWithStream(allocator, .{ .inner = mlx.c.c.mlx_stream_new_thread_unsafe(dev) });
+}
+
+fn freeCtx(ctx: EagerContext) void {
+    _ = mlx.c.c.mlx_stream_free(ctx.stream.inner);
+}
 const TensorIndex = mlx.safetensors_reader.TensorIndex;
 
 pub const sample_rate: u32 = 24000;
@@ -1231,13 +1241,25 @@ pub const KokoroModel = struct {
     }
 
     pub fn load(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8) !KokoroModel {
-        const ctx = EagerContext.init(allocator);
+        const ctx = gpuCtx(allocator);
+        defer freeCtx(ctx);
         var cfg = KokoroConfig{};
         var vocab = std.AutoHashMap(u21, u32).init(allocator);
         errdefer vocab.deinit();
         try parseConfigAndVocab(allocator, io, model_dir, &cfg, &vocab);
 
-        var idx = try mlx.safetensors_reader.loadOrBuildIndex(allocator, model_dir);
+        var idx = mlx.safetensors_reader.TensorIndex.init(allocator);
+        errdefer idx.deinit();
+        const kokoro_weights = try std.fs.path.join(allocator, &.{ model_dir, "kokoro-v1_0.safetensors" });
+        defer allocator.free(kokoro_weights);
+        idx.addShard(kokoro_weights) catch {
+            const model_weights = try std.fs.path.join(allocator, &.{ model_dir, "model.safetensors" });
+            defer allocator.free(model_weights);
+            idx.addShard(model_weights) catch {
+                idx.deinit();
+                idx = try mlx.safetensors_reader.loadOrBuildIndex(allocator, model_dir);
+            };
+        };
         defer idx.deinit();
 
         var bert = try AlbertModel.load(allocator, ctx, &idx, cfg);
@@ -1422,7 +1444,8 @@ pub const KokoroModel = struct {
         defer allocator.free(input_ids);
         if (input_ids.len <= 2) return try allocator.alloc(f32, 0);
 
-        const ctx = self.ctx;
+        const ctx = gpuCtx(allocator);
+        defer freeCtx(ctx);
         const t_len: i32 = @intCast(input_ids.len);
 
         // Split ref_s [1, 256] -> s_dec [1, 128], s_pred [1, 128]
@@ -1682,9 +1705,11 @@ pub const KokoroModel = struct {
         }
         var s_arr = try Array.fromData(allocator, f32, sines, &.{ @intCast(total), @intCast(harmonics) });
         defer s_arr.deinit();
-        var merged = try self.src_linear.forward(self.ctx, s_arr);
+        const s_ctx = gpuCtx(allocator);
+        defer freeCtx(s_ctx);
+        var merged = try self.src_linear.forward(s_ctx, s_arr);
         defer merged.deinit();
-        var th = try mlx.ops.tanh(self.ctx, merged);
+        var th = try mlx.ops.tanh(s_ctx, merged);
         defer th.deinit();
         try th.eval();
         const slice = try th.dataSlice(f32);
@@ -1832,7 +1857,9 @@ pub fn synthesizePcm24kCached(
     }
 
     const model = &cached_kokoro.?;
-    var ref_s = try loadVoiceStyle(allocator, model.ctx, model_dir, voice, phonemes.len);
+    const v_ctx = gpuCtx(allocator);
+    defer freeCtx(v_ctx);
+    var ref_s = try loadVoiceStyle(allocator, v_ctx, model_dir, voice, phonemes.len);
     defer ref_s.deinit();
 
     const wav_f32 = try model.forwardWaveform(allocator, phonemes, ref_s, speed);

@@ -1931,14 +1931,20 @@ pub const EngineLoop = struct {
         gen_config: GenerateConfig,
         ngram_n: usize,
     ) void {
-        const drafter = speculative_mod.NgramDrafter{ .n = ngram_n };
-        const max_draft_tokens: usize = 5; // Number of tokens to propose per step
+        var suffix_drafter = speculative_mod.suffix_drafter.SuffixDrafter.init(self.allocator);
+        defer suffix_drafter.deinit();
+        suffix_drafter.min_order = @max(@as(usize, 2), @min(ngram_n, 8));
+        const max_draft_tokens: usize = 5;
 
         // Build context: prompt + generated tokens
         var context = std.ArrayList(u32).empty;
         defer context.deinit(self.allocator);
         context.appendSlice(self.allocator, req.prompt_tokens) catch {
             req.completion.deliverError(self.io, "Speculative: context allocation failed");
+            return;
+        };
+        suffix_drafter.ingest(req.prompt_tokens) catch {
+            req.completion.deliverError(self.io, "Speculative: suffix index failed");
             return;
         };
 
@@ -1967,6 +1973,9 @@ pub const EngineLoop = struct {
             req.completion.deliverError(self.io, "Speculative: token append failed");
             return;
         };
+        suffix_drafter.push(first_result.token) catch |err| {
+            std.log.debug("EngineLoop: suffix_drafter push failed: {}", .{err});
+        };
         var total_generated: usize = 1;
 
         // Check if first token is a stop token
@@ -1981,14 +1990,15 @@ pub const EngineLoop = struct {
             return;
         }
 
-        // Main speculative decoding loop
+        // Main speculative decoding loop (O(1) multi-order suffix draft + verify)
+        var draft_buf: [max_draft_tokens]u32 = undefined;
         while (total_generated < gen_config.max_tokens) {
             if (req.isCancelled()) break;
-            // Try to propose draft tokens from context
-            const draft_tokens = drafter.propose(context.items, max_draft_tokens, self.allocator);
+            const remaining = gen_config.max_tokens - total_generated;
+            const n_draft = suffix_drafter.propose(draft_buf[0..@min(max_draft_tokens, remaining)]);
 
-            if (draft_tokens) |draft| {
-                defer self.allocator.free(draft);
+            if (n_draft > 0) {
+                const draft = draft_buf[0..n_draft];
 
                 // Verify draft tokens against the target model
                 const verify_result = speculative_mod.verifyDraft(
@@ -2014,6 +2024,7 @@ pub const EngineLoop = struct {
                     ) catch break;
 
                     context.append(self.allocator, step_result.token) catch break;
+                    suffix_drafter.push(step_result.token) catch break;
                     total_generated += 1;
 
                     if (generation_mod.isStopToken(step_result.token, gen_config.stop_tokens)) break;
@@ -2029,6 +2040,7 @@ pub const EngineLoop = struct {
                         break;
                     }
                     context.append(self.allocator, token) catch break;
+                    suffix_drafter.push(token) catch break;
                     total_generated += 1;
                     if (total_generated >= gen_config.max_tokens) break;
                 }
@@ -2051,6 +2063,7 @@ pub const EngineLoop = struct {
                 ) catch break;
 
                 context.append(self.allocator, step_result.token) catch break;
+                suffix_drafter.push(step_result.token) catch break;
                 total_generated += 1;
 
                 if (generation_mod.isStopToken(step_result.token, gen_config.stop_tokens)) break;

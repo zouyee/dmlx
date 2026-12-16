@@ -87,9 +87,12 @@ pub fn handleSpeech(allocator: std.mem.Allocator, io: std.Io, body: []const u8) 
         .voice = voice,
         .format = format,
         .speed = speed,
-    }) catch |err| switch (err) {
-        error.TtsConvertFailed => return errorResult(allocator, 500, "server_error", "tts_convert_failed", "Audio format conversion failed (ensure ffmpeg is installed for mp3/opus)"),
-        else => return errorResult(allocator, 500, "server_error", "tts_failed", "Speech synthesis failed"),
+    }) catch |err| {
+        std.log.err("[Audio] TTS synthesis failed: {}", .{err});
+        return switch (err) {
+            error.TtsConvertFailed => errorResult(allocator, 500, "server_error", "tts_convert_failed", "Audio format conversion failed (ensure ffmpeg is installed for mp3/opus)"),
+            else => errorResult(allocator, 500, "server_error", "tts_failed", "Speech synthesis failed"),
+        };
     };
 
     return .{
@@ -272,15 +275,20 @@ pub fn handleTranscription(
         .language = form.language,
         .prompt = form.prompt,
         .translate = translate,
-    }) catch |err| switch (err) {
-        error.SttBackendUnavailable => return errorResult(
-            allocator,
-            501,
-            "not_implemented",
-            "stt_backend_unavailable",
-            "No local STT backend configured. Set DMLX_STT_CMD or install whisper-cli with DMLX_WHISPER_MODEL.",
-        ),
-        else => return errorResult(allocator, 500, "server_error", "stt_failed", "Audio transcription failed"),
+    }) catch |err| {
+        if (err != error.SttBackendUnavailable) {
+            std.log.err("[Audio] STT transcription failed: {}", .{err});
+        }
+        return switch (err) {
+            error.SttBackendUnavailable => errorResult(
+                allocator,
+                501,
+                "not_implemented",
+                "stt_backend_unavailable",
+                "No local STT backend configured. Run `dmlx pull whisper-large-v3-turbo`, set DMLX_STT_CMD, or install whisper-cli.",
+            ),
+            else => errorResult(allocator, 500, "server_error", "stt_failed", "Audio transcription failed"),
+        };
     };
     defer res.deinit(allocator);
 

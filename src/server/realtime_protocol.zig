@@ -59,6 +59,7 @@ pub const ClientEvent = union(enum) {
     session_update: SessionUpdate,
     session_reset,
     item_create: ItemCreate,
+    item_delete,
     input_audio_append: []u8,
     input_audio_commit,
     input_audio_clear,
@@ -188,6 +189,7 @@ pub fn parseClientJson(allocator: std.mem.Allocator, payload: []const u8) Client
         };
         return .{ .item_create = item };
     }
+    if (std.mem.eql(u8, ev_type, "conversation.item.delete")) return .item_delete;
     if (std.mem.eql(u8, ev_type, "input_image.append")) {
         const item = parseImageAppend(allocator, root_obj) catch {
             return .{ .invalid = .{ .code = "invalid_image", .message = "Invalid input_image.append payload" } };
@@ -261,7 +263,7 @@ fn parseSessionUpdate(allocator: std.mem.Allocator, root_obj: std.json.ObjectMap
     if (obj.get("voice")) |v| {
         if (v == .string and v.string.len > 0) out.voice = try allocator.dupe(u8, v.string);
     }
-    if (obj.get("modalities")) |v| {
+    if (obj.get("modalities") orelse obj.get("output_modalities")) |v| {
         if (v == .array) {
             var want_audio = false;
             for (v.array.items) |m| {
@@ -287,7 +289,7 @@ fn parseSessionUpdate(allocator: std.mem.Allocator, root_obj: std.json.ObjectMap
     if (obj.get("top_k")) |v| {
         if (v == .integer and v.integer >= 0) out.top_k = @intCast(v.integer);
     }
-    if (obj.get("max_response_output_tokens")) |v| {
+    if (obj.get("max_response_output_tokens") orelse obj.get("max_output_tokens")) |v| {
         if (v == .integer and v.integer > 0) out.max_output_tokens = @intCast(@min(v.integer, 4096));
     }
     if (obj.get("context_budget")) |v| {

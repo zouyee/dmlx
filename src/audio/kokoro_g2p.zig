@@ -131,6 +131,7 @@ const en_lexicon = [_]LexEntry{
     .{ .word = "to", .ipa = "tuː" },
     .{ .word = "today", .ipa = "tədˈeɪ" },
     .{ .word = "two", .ipa = "tˈuː" },
+    .{ .word = "type", .ipa = "tˈaɪp" },
     .{ .word = "up", .ipa = "ʌp" },
     .{ .word = "use", .ipa = "jˈuːz" },
     .{ .word = "very", .ipa = "vˈɛɹi" },

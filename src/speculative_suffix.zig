@@ -20,6 +20,7 @@ pub const SuffixDrafter = struct {
     /// Maps (n_len, rolling hash) -> most recent end index (exclusive) in `tokens`.
     table: std.AutoHashMap(u64, u32),
     max_history: usize = 65536,
+    min_order: usize = 2,
 
     const orders = [_]usize{ 8, 6, 4, 3, 2 };
 
@@ -96,7 +97,7 @@ pub const SuffixDrafter = struct {
         if (out.len == 0 or len < 2) return 0;
 
         for (orders) |ord| {
-            if (len < ord) continue;
+            if (ord < self.min_order or len < ord) continue;
             const tail = self.tokens.items[len - ord .. len];
             const key = hashGram(tail, ord);
             if (self.table.get(key)) |match_end_u32| {

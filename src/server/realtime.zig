@@ -522,6 +522,7 @@ fn runRealtimeResponse(
             .item_create => |*it| session.ingestItem(it) catch |err| {
                 std.log.warn("[Realtime] mid-stream item ingest failed: {}", .{err});
             },
+            .item_delete => continue,
             .input_audio_append => |pcm| {
                 if (session.input_audio_buf.items.len + pcm.len <= max_ws_payload_bytes) {
                     session.input_audio_buf.appendSlice(allocator, pcm) catch |err| {
@@ -685,6 +686,7 @@ pub fn handleRealtimeConnection(
                     proto.writeError(fd, io, allocator, "invalid_item", msg);
                 }
             },
+            .item_delete => continue,
             .input_audio_append => |pcm| {
                 if (session.input_audio_buf.items.len + pcm.len <= max_ws_payload_bytes) {
                     try session.input_audio_buf.appendSlice(allocator, pcm);

@@ -19,6 +19,16 @@ const pthread = @cImport(@cInclude("pthread.h"));
 
 const Array = mlx.Array;
 const EagerContext = mlx.ops.EagerContext;
+
+fn gpuCtx(allocator: std.mem.Allocator) EagerContext {
+    const dev = mlx.c.c.mlx_device_new_type(mlx.c.c.MLX_GPU, 0);
+    defer _ = mlx.c.c.mlx_device_free(dev);
+    return EagerContext.initWithStream(allocator, .{ .inner = mlx.c.c.mlx_stream_new_thread_unsafe(dev) });
+}
+
+fn freeCtx(ctx: EagerContext) void {
+    _ = mlx.c.c.mlx_stream_free(ctx.stream.inner);
+}
 const TensorIndex = mlx.safetensors_reader.TensorIndex;
 const QuantConfig = mlx.quantize.QuantConfig;
 const QuantizedWeight = mlx.quantize.QuantizedWeight;
@@ -494,7 +504,8 @@ pub const WhisperModel = struct {
 
     pub fn load(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8) !WhisperModel {
         const cfg = try parseConfig(allocator, io, model_dir);
-        const ctx = EagerContext.init(allocator);
+        const ctx = gpuCtx(allocator);
+        defer freeCtx(ctx);
         const qcfg = QuantConfig{ .bits = cfg.quant_bits, .group_size = cfg.quant_group_size, .mode = .affine };
 
         var idx = try mlx.safetensors_reader.loadOrBuildIndex(allocator, model_dir);
@@ -810,6 +821,14 @@ pub const WhisperModel = struct {
         translate: bool,
     ) ![]u8 {
         if (samples_16k.len == 0) return try allocator.dupe(u8, "");
+
+        const prev_ctx = self.ctx;
+        const run_ctx = gpuCtx(allocator);
+        self.ctx = run_ctx;
+        defer {
+            self.ctx = prev_ctx;
+            freeCtx(run_ctx);
+        }
 
         var out_text: std.ArrayList(u8) = .empty;
         errdefer out_text.deinit(allocator);
