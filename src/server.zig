@@ -127,6 +127,9 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
 
     // Start the accept loop in an async fiber.
     _ = io.async(acceptLoop, .{ allocator, io, &server_state, server_config });
+    if (server_config.unix_socket) |uds_path| {
+        _ = io.async(acceptUnixLoop, .{ allocator, io, &server_state, server_config, uds_path });
+    }
 
     // System-wide memory guard: watch total machine memory so dmlx sheds load
     // before macOS runs out and OOM-reboots. 0 disables.
@@ -261,14 +264,14 @@ fn acceptLoop(allocator: std.mem.Allocator, io: std.Io, server_state: *ServerSta
     std.log.info("DMLX server listening on http://{s}:{d}", .{ server_config.host, server_config.port });
 
     while (!engine.isShutdownRequested()) {
-        const t_accept_start = std.c.mach_absolute_time();
+        const t_accept_start = memory_mod.awakeNowNs();
         const connection = listener.accept(io) catch |err| {
             if (engine.isShutdownRequested()) break;
             std.log.err("Failed to accept connection: {}", .{err});
             continue;
         };
-        const t_accept_done = std.c.mach_absolute_time();
-        const accept_ms = @as(f64, @floatFromInt(t_accept_done - t_accept_start)) * 125.0 / 3_000_000.0;
+        const t_accept_done = memory_mod.awakeNowNs();
+        const accept_ms = @as(f64, @floatFromInt(t_accept_done -| t_accept_start)) / 1_000_000.0;
         std.log.info("[ACCEPT] Connection accepted (accept took {d:.1}ms)", .{accept_ms});
         // Set socket to non-blocking mode for async fiber I/O.
         const fc = @cImport(@cInclude("fcntl.h"));
@@ -284,6 +287,54 @@ fn acceptLoop(allocator: std.mem.Allocator, io: std.Io, server_state: *ServerSta
     }
 
     std.log.info("Accept loop stopped, no longer accepting new connections.", .{});
+}
+
+fn unlinkSocketQuiet(path: []const u8) void {
+    var zbuf: [256]u8 = undefined;
+    if (path.len >= zbuf.len) return;
+    @memcpy(zbuf[0..path.len], path);
+    zbuf[path.len] = 0;
+    _ = std.c.unlink(@ptrCast(&zbuf));
+}
+
+fn acceptUnixLoop(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    server_state: *ServerState,
+    server_config: ServerConfig,
+    uds_path: []const u8,
+) void {
+    unlinkSocketQuiet(uds_path);
+    const addr = std.Io.net.UnixAddress.init(uds_path) catch |err| {
+        std.log.err("Invalid unix socket path '{s}': {}", .{ uds_path, err });
+        return;
+    };
+    var listener = addr.listen(io, .{}) catch |err| {
+        std.log.err("Failed to listen on unix socket '{s}': {}", .{ uds_path, err });
+        return;
+    };
+    defer {
+        listener.deinit(io);
+        unlinkSocketQuiet(uds_path);
+    }
+
+    std.log.info("DMLX server also listening on unix://{s}", .{uds_path});
+
+    while (!engine.isShutdownRequested()) {
+        const connection = listener.accept(io) catch |err| {
+            if (engine.isShutdownRequested()) break;
+            std.log.err("Failed to accept UDS connection: {}", .{err});
+            continue;
+        };
+        const fc = @cImport(@cInclude("fcntl.h"));
+        const flags = fc.fcntl(connection.socket.handle, fc.F_GETFL, @as(c_int, 0));
+        _ = fc.fcntl(connection.socket.handle, fc.F_SETFL, @as(c_int, flags | fc.O_NONBLOCK));
+        _ = io.concurrent(http.handleConnection, .{ allocator, io, server_state, connection, server_config }) catch |err| {
+            std.log.err("Failed to start UDS connection handler: {}", .{err});
+            connection.close(io);
+            continue;
+        };
+    }
 }
 
 /// System-wide memory guard fiber. Polls machine memory every 2s and

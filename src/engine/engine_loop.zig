@@ -601,11 +601,13 @@ pub const EngineLoop = struct {
         const wired_cap = runtime_config.wiredLimit().bytes orelse return true;
         const est_add = runtime_config.estimateConcurrentSlotBytes(prompt_tokens);
         var active: usize = 0;
-        if (c.c.mlx_get_active_memory(&active) != 0) return true;
-        if (active +| est_add < wired_cap) return true;
+        if (c.c.mlx_get_active_memory(&active) != 0) active = 0;
+        const used = @max(active, memory_mod.getProcessFootprintBytes());
+        if (used +| est_add < wired_cap) return true;
         _ = c.c.mlx_clear_cache();
-        if (c.c.mlx_get_active_memory(&active) != 0) return true;
-        return active +| est_add < wired_cap;
+        if (c.c.mlx_get_active_memory(&active) != 0) active = 0;
+        const used_after = @max(active, memory_mod.getProcessFootprintBytes());
+        return used_after +| est_add < wired_cap;
     }
 
     pub fn canAdmitConcurrentSlot(self: *const EngineLoop) bool {

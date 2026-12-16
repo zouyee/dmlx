@@ -87,6 +87,7 @@ const ServerCommand = struct {
     speculative_ngram: ?usize = null,
     speculative_mtp: ?usize = null, // MTP/DFlash2/DSpine speculative decoding (auto-enabled at 7 when drafter is installed)
     spec_max_batch: ?usize = null, // Explicit max concurrent slots for speculative batching (null = auto by RAM)
+    unix_socket: ?[]const u8 = null, // Optional Unix Domain Socket path (--unix-socket /tmp/dmlx.sock)
     speculative_explicit_off: bool = false,
     daemon: bool = false,
     smelt: bool = false,
@@ -222,6 +223,7 @@ pub fn main(init: std.process.Init) !void {
             .speculative_ngram = cmd.speculative_ngram,
             .speculative_mtp = effective_spec_mtp,
             .spec_max_batch = cmd.spec_max_batch,
+            .unix_socket = cmd.unix_socket,
             .smelt = cmd.smelt,
             .smelt_experts = cmd.smelt_experts,
             .smelt_strategy = cmd.smelt_strategy,
@@ -456,6 +458,8 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
             if (cmd.speculative_mtp == 0) cmd.speculative_explicit_off = true;
         } else if (std.mem.eql(u8, flag, "--spec-max-batch")) {
             cmd.spec_max_batch = try std.fmt.parseInt(usize, value, 10);
+        } else if (std.mem.eql(u8, flag, "--unix-socket")) {
+            cmd.unix_socket = value;
         } else if (std.mem.eql(u8, flag, "--no-speculative")) {
             cmd.speculative_explicit_off = true;
             cmd.speculative_mtp = null;

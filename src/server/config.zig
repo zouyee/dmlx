@@ -54,6 +54,7 @@ pub const ServerConfig = struct {
     speculative_ngram: ?usize = null,
     speculative_mtp: ?usize = null, // Speculative decoding depth (DFlash2/DSpine/MTP)
     spec_max_batch: ?usize = null, // Explicit max concurrent slots for speculative batching (null = auto by RAM)
+    unix_socket: ?[]const u8 = null, // Optional Unix Domain Socket path for zero-TCP local agent access
 
     kv_tier: KvTier = .ram,
     kv_cold_dir: ?[]const u8 = null,

@@ -24,6 +24,8 @@ const kvcache = @import("kvcache.zig");
 const shape_mod = @import("mlx").shape;
 const array_arena_mod = @import("mlx").array_arena;
 
+pub const suffix_drafter = @import("speculative_suffix.zig");
+
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
 const KVCacheStrategy = kvcache.KVCacheStrategy;
@@ -1406,6 +1408,7 @@ test "EagleDrafter: propose with weights returns draft tokens" {
 }
 
 test "EagleDrafter: deinit is safe on unloaded drafter" {
+    _ = suffix_drafter;
     var drafter = EagleDrafter.init(4096, 32000);
     drafter.deinit(); // Should not crash
     try std.testing.expect(!drafter.isReady());

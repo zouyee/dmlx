@@ -180,6 +180,21 @@ pub fn getSwapUsageBytes() usize {
     return @intCast(usage.xsu_used);
 }
 
+extern fn dmlx_awake_now_ns() u64;
+
+/// Current process physical memory footprint (`phys_footprint`, matching
+/// macOS Activity Monitor and jetsam OOM accounting) in bytes. Returns 0 on error.
+pub fn getProcessFootprintBytes() usize {
+    return @intCast(dmlx_get_phys_footprint_bytes());
+}
+
+/// Awake-only monotonic clock in nanoseconds (`CLOCK_UPTIME_RAW`).
+/// Excludes macOS system sleep intervals so TTFT/ITL and idle watchdog metrics
+/// never suffer artificial spikes after lid close / wake.
+pub fn awakeNowNs() u64 {
+    return dmlx_awake_now_ns();
+}
+
 /// Pure classification of machine memory pressure.
 ///
 /// `used_pct` is the fraction of total RAM not reclaimable (0.0–1.0).
@@ -632,4 +647,13 @@ test "resolveMaxKvSize: auto delegates to autoMaxKvSize" {
     // Should match autoMaxKvSize with same params
     const expected = autoMaxKvSize(1 * 1024 * 1024 * 1024, 32, 8, 128, 16);
     try std.testing.expectEqual(expected, result);
+}
+
+test "getProcessFootprintBytes and awakeNowNs return valid positive telemetry" {
+    const fp = getProcessFootprintBytes();
+    try std.testing.expect(fp > 0);
+    const t0 = awakeNowNs();
+    const t1 = awakeNowNs();
+    try std.testing.expect(t0 > 0);
+    try std.testing.expect(t1 >= t0);
 }

@@ -9,6 +9,7 @@
 #include <mach/mach.h>
 #include <mach/task.h>
 #include <stdint.h>
+#include <time.h>
 
 // Returns current process RSS in bytes, or 0 on failure.
 uint64_t dmlx_get_rss_bytes(void) {
@@ -38,4 +39,9 @@ uint64_t dmlx_get_phys_footprint_bytes(void) {
                                   (task_info_t)&info, &count);
     if (kr != KERN_SUCCESS) return 0;
     return (uint64_t)info.phys_footprint;
+}
+
+// Returns awake-only monotonic nanoseconds (CLOCK_UPTIME_RAW), excluding sleep.
+uint64_t dmlx_awake_now_ns(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 }

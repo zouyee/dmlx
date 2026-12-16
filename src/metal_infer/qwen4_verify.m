@@ -165,6 +165,7 @@ static int wrap_ple(id<MTLDevice> dev, const Qwen4PleDesc *v, Q4PleBuf *out, NSM
     id<MTLComputePipelineState> p_moe_combine;
     id<MTLComputePipelineState> p_copy_tap;
     id<MTLComputePipelineState> p_lm_s1;
+    id<MTLComputePipelineState> p_lm_s1_m16;
     id<MTLComputePipelineState> p_lm_s2;
     id<MTLComputePipelineState> p_lm_logits;
     id<MTLComputePipelineState> p_sample_topk_s1;
@@ -488,6 +489,7 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
         e->p_moe_combine = make_pso(dev, lib, @"q4_moe_combine");
         e->p_copy_tap = make_pso(dev, lib, @"q4_copy_tap");
         e->p_lm_s1 = make_pso(dev, lib, @"q4_lm_head_argmax_s1");
+        e->p_lm_s1_m16 = make_pso(dev, lib, @"q4_lm_head_argmax_s1_m16");
         e->p_lm_s2 = make_pso(dev, lib, @"q4_lm_head_argmax_s2");
         e->p_lm_logits = make_pso(dev, lib, @"q4_lm_head_logits");
         e->p_sample_topk_s1 = make_pso(dev, lib, @"dmlx_sample_topk64_s1");
@@ -2211,7 +2213,8 @@ int qwen4_native_verify_tree_batch(
 
         if (!skip_argmax) {
             uint32_t nb = (uint32_t)e->n_lm_blocks;
-            [enc setComputePipelineState:e->p_lm_s1];
+            const BOOL use_m16 = (S > 8u && e->p_lm_s1_m16 != nil);
+            [enc setComputePipelineState:(use_m16 ? e->p_lm_s1_m16 : e->p_lm_s1)];
             [enc setBuffer:e->b_mixed offset:0 atIndex:0];
             [enc setBuffer:e->lm_head.w.buf offset:e->lm_head.w.offset atIndex:1];
             [enc setBuffer:e->lm_head.scales.buf offset:e->lm_head.scales.offset atIndex:2];
@@ -2220,7 +2223,8 @@ int qwen4_native_verify_tree_batch(
             [enc setBuffer:e->b_lm_idx offset:0 atIndex:5];
             [enc setBytes:&S length:sizeof(uint32_t) atIndex:6];
             [enc setBytes:&nb length:sizeof(uint32_t) atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake((S + 7u) >> 3u, nb, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            const NSUInteger m_tiles = use_m16 ? ((S + 15u) >> 4u) : ((S + 7u) >> 3u);
+            [enc dispatchThreadgroups:MTLSizeMake(m_tiles, nb, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             Q4_BARRIER(enc);
 
             [enc setComputePipelineState:e->p_lm_s2];
