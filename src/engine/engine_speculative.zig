@@ -557,6 +557,7 @@ pub fn processMtpRequest(
                 break :tree_blk;
             }
             prof_lap(prof_now, &prof_last, &prof_draft_ns);
+            if (req.isCancelled()) break;
             prof_rounds +|= 1;
 
             const vh = mtp.verifyTree.?(self.model.ptr, ttoks.items, tpars.items, tposs.items, anchor) catch |err| {
@@ -565,6 +566,10 @@ pub fn processMtpRequest(
                 break :tree_blk;
             };
             prof_lap(prof_now, &prof_last, &prof_verify_ns);
+            if (req.isCancelled()) {
+                mtp.rollbackTree.?(self.model.ptr, vh);
+                break;
+            }
             // The tree handle is freed by commitTree/rollbackTree below —
             // there is NO freeVerify on this path.
             const am = if (greedy)

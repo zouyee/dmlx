@@ -398,9 +398,8 @@ fn runRealtimeResponse(
             continue;
         }
         if (req.completion.isDone(io) or req.engine_done.load(.acquire)) break;
-        io.sleep(.fromMilliseconds(1), .awake) catch break;
 
-        var client_ev = proto.pollClientEvent(allocator, io, fd, ws_reader, 0);
+        var client_ev = proto.pollClientEvent(allocator, io, fd, ws_reader, 1);
         defer client_ev.deinit(allocator);
         switch (client_ev) {
             .would_block, .pong, .invalid, .response_create, .session_reset => {},
