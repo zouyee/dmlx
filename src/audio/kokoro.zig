@@ -1238,11 +1238,12 @@ pub const KokoroModel = struct {
         }
         for (0..6) |i| self.gen_resblocks[i].deinit();
         self.gen_conv_post.deinit();
+        freeCtx(self.ctx);
     }
 
     pub fn load(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8) !KokoroModel {
         const ctx = gpuCtx(allocator);
-        defer freeCtx(ctx);
+        errdefer freeCtx(ctx);
         var cfg = KokoroConfig{};
         var vocab = std.AutoHashMap(u21, u32).init(allocator);
         errdefer vocab.deinit();
@@ -1444,8 +1445,7 @@ pub const KokoroModel = struct {
         defer allocator.free(input_ids);
         if (input_ids.len <= 2) return try allocator.alloc(f32, 0);
 
-        const ctx = gpuCtx(allocator);
-        defer freeCtx(ctx);
+        const ctx = self.ctx;
         const t_len: i32 = @intCast(input_ids.len);
 
         // Split ref_s [1, 256] -> s_dec [1, 128], s_pred [1, 128]
@@ -1705,11 +1705,9 @@ pub const KokoroModel = struct {
         }
         var s_arr = try Array.fromData(allocator, f32, sines, &.{ @intCast(total), @intCast(harmonics) });
         defer s_arr.deinit();
-        const s_ctx = gpuCtx(allocator);
-        defer freeCtx(s_ctx);
-        var merged = try self.src_linear.forward(s_ctx, s_arr);
+        var merged = try self.src_linear.forward(self.ctx, s_arr);
         defer merged.deinit();
-        var th = try mlx.ops.tanh(s_ctx, merged);
+        var th = try mlx.ops.tanh(self.ctx, merged);
         defer th.deinit();
         try th.eval();
         const slice = try th.dataSlice(f32);
@@ -1857,9 +1855,7 @@ pub fn synthesizePcm24kCached(
     }
 
     const model = &cached_kokoro.?;
-    const v_ctx = gpuCtx(allocator);
-    defer freeCtx(v_ctx);
-    var ref_s = try loadVoiceStyle(allocator, v_ctx, model_dir, voice, phonemes.len);
+    var ref_s = try loadVoiceStyle(allocator, model.ctx, model_dir, voice, phonemes.len);
     defer ref_s.deinit();
 
     const wav_f32 = try model.forwardWaveform(allocator, phonemes, ref_s, speed);

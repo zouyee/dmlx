@@ -18,17 +18,23 @@ pub const SessionUpdate = struct {
     instructions: ?[]u8 = null,
     reasoning_effort: ?[]u8 = null,
     voice: ?[]u8 = null,
+    tools_prompt: ?[]u8 = null,
     audio_output: ?bool = null,
     temperature: ?f32 = null,
     top_p: ?f32 = null,
     top_k: ?usize = null,
     max_output_tokens: ?usize = null,
     context_budget: ?usize = null,
+    vad_enabled: ?bool = null,
+    vad_silence_ms: ?u32 = null,
+    vad_create_response: ?bool = null,
+    vad_interrupt_response: ?bool = null,
 
     pub fn deinit(self: *SessionUpdate, allocator: std.mem.Allocator) void {
         if (self.instructions) |s| allocator.free(s);
         if (self.reasoning_effort) |s| allocator.free(s);
         if (self.voice) |s| allocator.free(s);
+        if (self.tools_prompt) |s| allocator.free(s);
     }
 };
 
@@ -295,12 +301,89 @@ fn parseSessionUpdate(allocator: std.mem.Allocator, root_obj: std.json.ObjectMap
     if (obj.get("context_budget")) |v| {
         if (v == .integer and v.integer >= 1024) out.context_budget = @intCast(v.integer);
     }
+
+    // Parse server_vad turn_detection from either `session.turn_detection` (beta)
+    // or `session.audio.input.turn_detection` (OpenAI Realtime GA).
+    var td_val: ?std.json.Value = obj.get("turn_detection");
+    if (td_val == null) {
+        if (obj.get("audio")) |av| {
+            if (av == .object) {
+                if (av.object.get("input")) |iv| {
+                    if (iv == .object) td_val = iv.object.get("turn_detection");
+                }
+            }
+        }
+    }
+    if (td_val) |td| {
+        switch (td) {
+            .null => out.vad_enabled = false,
+            .object => |tdo| {
+                const td_type = if (tdo.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
+                out.vad_enabled = std.mem.eql(u8, td_type, "server_vad") or std.mem.eql(u8, td_type, "semantic_vad");
+                if (tdo.get("silence_duration_ms")) |sv| {
+                    if (sv == .integer and sv.integer >= 100) out.vad_silence_ms = @intCast(@min(sv.integer, 5000));
+                }
+                if (tdo.get("create_response")) |cv| {
+                    if (cv == .bool) out.vad_create_response = cv.bool;
+                }
+                if (tdo.get("interrupt_response")) |iv| {
+                    if (iv == .bool) out.vad_interrupt_response = iv.bool;
+                }
+            },
+            else => {},
+        }
+    }
+
+    // Parse OpenAI Realtime `tools` array into a Qwen `<tool_call>` prompt block
+    // so local models emit tool invocations parsed by `tool_calling.parseToolCalls`.
+    if (obj.get("tools")) |tv| {
+        if (tv == .array) {
+            out.tools_prompt = try buildRealtimeToolsPrompt(allocator, tv.array.items);
+        }
+    }
     return out;
+}
+
+fn buildRealtimeToolsPrompt(allocator: std.mem.Allocator, tools: []const std.json.Value) !?[]u8 {
+    if (tools.len == 0) return null;
+    var buf = std.ArrayList(u8).empty;
+    errdefer buf.deinit(allocator);
+    try buf.appendSlice(allocator, "\n\n# Tools\nYou may call tools by emitting one or more blocks in this exact format:\n<tool_call>\n{\"name\": \"<tool_name>\", \"arguments\": {<json_args>}}\n</tool_call>\nAvailable tools:\n");
+    var count: usize = 0;
+    for (tools) |tool| {
+        if (tool != .object) continue;
+        const name_v = tool.object.get("name") orelse continue;
+        if (name_v != .string or name_v.string.len == 0) continue;
+        count += 1;
+        const desc = if (tool.object.get("description")) |dv| (if (dv == .string) dv.string else "") else "";
+        try buf.print(allocator, "- {s}: {s}", .{ name_v.string, desc });
+        if (tool.object.get("parameters")) |pv| {
+            const params_json = std.json.Stringify.valueAlloc(allocator, pv, .{}) catch null;
+            if (params_json) |pj| {
+                defer allocator.free(pj);
+                try buf.print(allocator, " Parameters: {s}", .{pj});
+            }
+        }
+        try buf.append(allocator, '\n');
+    }
+    if (count == 0) {
+        buf.deinit(allocator);
+        return null;
+    }
+    return try buf.toOwnedSlice(allocator);
 }
 
 fn parseItemCreate(allocator: std.mem.Allocator, root_obj: std.json.ObjectMap) !ItemCreate {
     const item_val = root_obj.get("item") orelse return error.MissingItem;
     if (item_val != .object) return error.InvalidItem;
+    if (item_val.object.get("type")) |tv| {
+        if (tv == .string and std.mem.eql(u8, tv.string, "function_call_output")) {
+            const call_id = if (item_val.object.get("call_id")) |cv| (if (cv == .string) cv.string else "call") else "call";
+            const output = if (item_val.object.get("output")) |ov| (if (ov == .string) ov.string else "{}") else "{}";
+            const txt = try std.fmt.allocPrint(allocator, "[Tool result ({s})]: {s}", .{ call_id, output });
+            return .{ .text = txt };
+        }
+    }
     const content_val = item_val.object.get("content") orelse return .{};
     if (content_val != .array) return error.InvalidContent;
 
@@ -425,6 +508,53 @@ pub fn writeAudioBufferCommitted(fd: std.posix.fd_t, io: std.Io, allocator: std.
 
 pub fn writeAudioBufferCleared(fd: std.posix.fd_t, io: std.Io) !void {
     try ws.writeTextFrame(fd, io, "{\"type\":\"input_audio_buffer.cleared\"}");
+}
+
+pub fn writeSpeechStarted(fd: std.posix.fd_t, io: std.Io, allocator: std.mem.Allocator, item_id: u64) !void {
+    const payload = try std.fmt.allocPrint(
+        allocator,
+        "{{\"type\":\"input_audio_buffer.speech_started\",\"item_id\":\"audio_{d}\"}}",
+        .{item_id},
+    );
+    defer allocator.free(payload);
+    try ws.writeTextFrame(fd, io, payload);
+}
+
+pub fn writeSpeechStopped(fd: std.posix.fd_t, io: std.Io, allocator: std.mem.Allocator, item_id: u64) !void {
+    const payload = try std.fmt.allocPrint(
+        allocator,
+        "{{\"type\":\"input_audio_buffer.speech_stopped\",\"item_id\":\"audio_{d}\"}}",
+        .{item_id},
+    );
+    defer allocator.free(payload);
+    try ws.writeTextFrame(fd, io, payload);
+}
+
+pub fn writeFunctionCallDone(
+    fd: std.posix.fd_t,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    resp_id: u64,
+    call_id: []const u8,
+    name: []const u8,
+    arguments_json: []const u8,
+) !void {
+    var esc_cid = std.ArrayList(u8).empty;
+    defer esc_cid.deinit(allocator);
+    try utils_mod.jsonEscapeInto(&esc_cid, allocator, call_id);
+    var esc_name = std.ArrayList(u8).empty;
+    defer esc_name.deinit(allocator);
+    try utils_mod.jsonEscapeInto(&esc_name, allocator, name);
+    var esc_args = std.ArrayList(u8).empty;
+    defer esc_args.deinit(allocator);
+    try utils_mod.jsonEscapeInto(&esc_args, allocator, arguments_json);
+    const payload = try std.fmt.allocPrint(
+        allocator,
+        "{{\"type\":\"response.function_call_arguments.done\",\"response_id\":\"resp_{d}\",\"call_id\":\"{s}\",\"name\":\"{s}\",\"arguments\":\"{s}\"}}",
+        .{ resp_id, esc_cid.items, esc_name.items, esc_args.items },
+    );
+    defer allocator.free(payload);
+    try ws.writeTextFrame(fd, io, payload);
 }
 
 pub fn writeInputAudioTranscriptCompleted(fd: std.posix.fd_t, io: std.Io, allocator: std.mem.Allocator, item_id: u64, transcript: []const u8) !void {

@@ -159,9 +159,17 @@ fn parseQwenFormat(allocator: std.mem.Allocator, text: []const u8) !?ParseResult
     while (search_start < text.len) {
         const open_idx = std.mem.indexOfPos(u8, text, search_start, open_tag) orelse break;
         const content_start = open_idx + open_tag.len;
-        const close_idx = std.mem.indexOfPos(u8, text, content_start, close_tag) orelse break;
+        const close_idx_opt = std.mem.indexOfPos(u8, text, content_start, close_tag);
+        const raw_end = close_idx_opt orelse text.len;
 
-        const content = std.mem.trim(u8, text[content_start..close_idx], " \t\n\r");
+        var content = std.mem.trim(u8, text[content_start..raw_end], " \t\n\r`");
+        if (close_idx_opt == null) {
+            if (std.mem.indexOfScalar(u8, content, '{')) |lb| {
+                if (std.mem.lastIndexOfScalar(u8, content, '}')) |rb| {
+                    if (rb >= lb) content = content[lb .. rb + 1];
+                }
+            }
+        }
         if (content.len > 0) {
             const call = if (std.mem.startsWith(u8, content, "<function="))
                 try parseQwenFunctionBlock(allocator, content)
@@ -169,7 +177,7 @@ fn parseQwenFormat(allocator: std.mem.Allocator, text: []const u8) !?ParseResult
                 try parseToolCallObject(allocator, content);
             if (call) |c| try calls.append(allocator, c);
         }
-        search_start = close_idx + close_tag.len;
+        search_start = if (close_idx_opt) |ci| ci + close_tag.len else text.len;
     }
 
     if (calls.items.len == 0) {

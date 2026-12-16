@@ -24,6 +24,7 @@ const ws = @import("websocket.zig");
 const proto = @import("realtime_protocol.zig");
 const audio_backend = @import("../audio/backend.zig");
 const runtime_config = @import("../runtime_config.zig");
+const tool_calling = @import("../tool_calling.zig");
 
 const ServerState = state_mod.ServerState;
 
@@ -46,12 +47,22 @@ const RealtimeSession = struct {
     instructions: []u8,
     reasoning_effort: []u8,
     voice: []u8,
+    tools_prompt: ?[]u8 = null,
     audio_output: bool = false,
     temperature: f32 = 0.0,
     top_p: f32 = 1.0,
     top_k: usize = 50,
     max_output_tokens: usize = default_max_output_tokens,
     context_budget: usize = default_context_budget,
+
+    // Server-side energy VAD (`turn_detection: {type: "server_vad"}`)
+    vad_enabled: bool = false,
+    vad_silence_ms: u32 = 300,
+    vad_create_response: bool = true,
+    vad_interrupt_response: bool = true,
+    vad_in_speech: bool = false,
+    vad_speech_samples: usize = 0,
+    vad_silence_samples: usize = 0,
 
     // Live incremental session tracking + KV ownership guard (`last_req_id`)
     session_active: bool = false,
@@ -86,6 +97,7 @@ const RealtimeSession = struct {
         self.allocator.free(self.instructions);
         self.allocator.free(self.reasoning_effort);
         self.allocator.free(self.voice);
+        if (self.tools_prompt) |tp| self.allocator.free(tp);
         self.pending_text.deinit(self.allocator);
         self.input_audio_buf.deinit(self.allocator);
         if (self.pending_image) |img| self.allocator.free(img);
@@ -131,12 +143,29 @@ const RealtimeSession = struct {
             self.voice = s;
             upd.voice = null;
         }
+        if (upd.tools_prompt) |tp| {
+            if (self.tools_prompt) |old| self.allocator.free(old);
+            self.tools_prompt = tp;
+            upd.tools_prompt = null;
+            self.session_active = false;
+        }
         if (upd.audio_output) |ao| self.audio_output = ao;
         if (upd.temperature) |v| self.temperature = v;
         if (upd.top_p) |v| self.top_p = v;
         if (upd.top_k) |v| self.top_k = v;
         if (upd.max_output_tokens) |v| self.max_output_tokens = v;
         if (upd.context_budget) |v| self.context_budget = v;
+        if (upd.vad_enabled) |ve| {
+            self.vad_enabled = ve;
+            if (!ve) {
+                self.vad_in_speech = false;
+                self.vad_speech_samples = 0;
+                self.vad_silence_samples = 0;
+            }
+        }
+        if (upd.vad_silence_ms) |ms| self.vad_silence_ms = ms;
+        if (upd.vad_create_response) |cr| self.vad_create_response = cr;
+        if (upd.vad_interrupt_response) |ir| self.vad_interrupt_response = ir;
     }
 
     fn ingestItem(self: *RealtimeSession, item: *proto.ItemCreate) !void {
@@ -288,10 +317,15 @@ fn buildTurnPrompt(
         defer allocator.free(enc);
         try tokens_list.appendSlice(allocator, enc);
     } else {
-        const sys_text = if (rebuild_with_history)
+        const base_sys = if (rebuild_with_history)
             try session.buildCompactedSystem(allocator, base_instructions)
         else
             try allocator.dupe(u8, base_instructions);
+        defer allocator.free(base_sys);
+        const sys_text = if (session.tools_prompt) |tp|
+            try std.mem.concat(allocator, u8, &.{ base_sys, tp })
+        else
+            try allocator.dupe(u8, base_sys);
         defer allocator.free(sys_text);
 
         var user_buf = std.ArrayList(u8).empty;
@@ -467,9 +501,11 @@ fn runRealtimeResponse(
     var cancelled = false;
     var finish_reason: engine.TokenEvent.FinishReason = .stop;
     const tpl_type = state.chat_template.template_type;
-    const stream_tts = session.audio_output and runtime_config.realtimeSentenceTtsEnabled();
+    const has_tools = session.tools_prompt != null;
+    const stream_tts = session.audio_output and runtime_config.realtimeSentenceTtsEnabled() and !has_tools;
     var tts_cursor: usize = 0;
     var audio_emitted = false;
+    var saw_tool_open = false;
 
     while (true) {
         if (req.completion.tryGetToken(io)) |ev| {
@@ -479,11 +515,16 @@ fn runRealtimeResponse(
                 if (clean.len > 0) {
                     if (first_token_ns == 0) first_token_ns = monotonicNs();
                     try generated_text.appendSlice(allocator, clean);
-                    proto.writeTextDelta(fd, io, allocator, resp_id, clean) catch {
-                        peer_closed.* = true;
-                        req.requestCancel();
-                        break;
-                    };
+                    if (has_tools and std.mem.indexOf(u8, generated_text.items, "<tool_call>") != null) {
+                        saw_tool_open = true;
+                    }
+                    if (!saw_tool_open and (!has_tools or std.mem.indexOf(u8, clean, "<") == null)) {
+                        proto.writeTextDelta(fd, io, allocator, resp_id, clean) catch {
+                            peer_closed.* = true;
+                            req.requestCancel();
+                            break;
+                        };
+                    }
                     if (stream_tts and !cancelled and !peer_closed.*) {
                         while (findSentenceBoundary(generated_text.items[tts_cursor..], 12)) |rel_end| {
                             const seg = generated_text.items[tts_cursor .. tts_cursor + rel_end];
@@ -529,6 +570,18 @@ fn runRealtimeResponse(
                         std.log.warn("[Realtime] mid-stream audio append failed: {}", .{err});
                     };
                 }
+                if (session.vad_enabled and session.vad_interrupt_response and computePcm16Rms(pcm) >= 0.02) {
+                    if (!session.vad_in_speech) {
+                        session.vad_in_speech = true;
+                        session.vad_speech_samples = pcm.len / 2;
+                        session.vad_silence_samples = 0;
+                        proto.writeSpeechStarted(fd, io, allocator, session.audio_item_seq + 1) catch {
+                            peer_closed.* = true;
+                        };
+                    }
+                    cancelled = true;
+                    req.requestCancel();
+                }
             },
             .input_audio_clear => session.input_audio_buf.clearRetainingCapacity(),
             .session_update => |*upd| session.applyUpdate(upd),
@@ -561,8 +614,30 @@ fn runRealtimeResponse(
     if (built.vision_cached) session.stats.vision_cache_hits += 1;
     if (built.compacted) session.stats.compactions += 1;
 
-    if (!cancelled and !peer_closed.* and session.audio_output and generated_text.items.len > 0) {
-        if (tts_cursor < generated_text.items.len) {
+    var emitted_tool_calls: usize = 0;
+    if (!cancelled and !peer_closed.* and has_tools and generated_text.items.len > 0) {
+        const fam = tool_calling.detectFamily(state.model_name);
+        if (tool_calling.parse(allocator, generated_text.items, fam) catch null) |parsed_calls| {
+            defer parsed_calls.deinit();
+            for (parsed_calls.calls) |tc| {
+                proto.writeFunctionCallDone(fd, io, allocator, resp_id, tc.id, tc.function.name, tc.function.arguments) catch {
+                    peer_closed.* = true;
+                    break;
+                };
+                emitted_tool_calls += 1;
+            }
+        }
+    }
+
+    const spoken_text = if (emitted_tool_calls > 0)
+        try stripToolCallBlocks(allocator, generated_text.items)
+    else
+        try allocator.dupe(u8, generated_text.items);
+    defer allocator.free(spoken_text);
+
+    if (!cancelled and !peer_closed.* and session.audio_output and spoken_text.len > 0) {
+        const tail_start = if (emitted_tool_calls > 0) 0 else @min(tts_cursor, spoken_text.len);
+        if (tail_start < spoken_text.len) {
             emitSpeechSegment(
                 allocator,
                 io,
@@ -570,13 +645,13 @@ fn runRealtimeResponse(
                 ws_reader,
                 resp_id,
                 session.voice,
-                generated_text.items[tts_cursor..],
+                spoken_text[tail_start..],
                 &cancelled,
                 peer_closed,
                 &audio_emitted,
             );
         }
-        const trimmed_speech = std.mem.trim(u8, generated_text.items, " \t\r\n");
+        const trimmed_speech = std.mem.trim(u8, spoken_text, " \t\r\n");
         if (audio_emitted and !peer_closed.*) {
             proto.writeAudioDone(fd, io, allocator, resp_id) catch {
                 peer_closed.* = true;
@@ -693,42 +768,60 @@ pub fn handleRealtimeConnection(
                 } else {
                     proto.writeError(fd, io, allocator, "audio_buffer_full", "Input audio buffer exceeds 16 MiB limit");
                 }
+                if (session.vad_enabled) {
+                    const rms = computePcm16Rms(pcm);
+                    const n_samples = pcm.len / 2;
+                    if (rms >= 0.015) {
+                        if (!session.vad_in_speech) {
+                            session.vad_in_speech = true;
+                            session.vad_speech_samples = 0;
+                            session.vad_silence_samples = 0;
+                            try proto.writeSpeechStarted(fd, io, allocator, session.audio_item_seq + 1);
+                        }
+                        session.vad_speech_samples += n_samples;
+                        session.vad_silence_samples = 0;
+                    } else if (session.vad_in_speech) {
+                        session.vad_silence_samples += n_samples;
+                        const silence_target = @as(usize, session.vad_silence_ms) * 24;
+                        if (session.vad_silence_samples >= silence_target) {
+                            const had_speech = session.vad_speech_samples >= 24 * 120;
+                            session.vad_in_speech = false;
+                            session.vad_speech_samples = 0;
+                            session.vad_silence_samples = 0;
+                            try proto.writeSpeechStopped(fd, io, allocator, session.audio_item_seq + 1);
+                            if (had_speech) {
+                                const has_tx = try commitInputAudioAndTranscribe(allocator, io, fd, &session);
+                                if (has_tx and session.vad_create_response) {
+                                    var empty_ov = proto.ResponseCreateOverrides{};
+                                    try runRealtimeResponse(allocator, io, state, fd, &ws_reader, &session, &empty_ov, &peer_closed);
+                                    last_rx_ns = monotonicNs();
+                                    ping_sent_ns = 0;
+                                }
+                            } else {
+                                session.input_audio_buf.clearRetainingCapacity();
+                            }
+                        }
+                    } else if (session.input_audio_buf.items.len > 24000 * 2) {
+                        // Keep at most 1 s of pre-speech silence ring so buffer stays bounded while idle.
+                        const keep = 24000;
+                        const start = session.input_audio_buf.items.len - keep;
+                        std.mem.copyForwards(u8, session.input_audio_buf.items[0..keep], session.input_audio_buf.items[start..]);
+                        session.input_audio_buf.items.len = keep;
+                    }
+                }
             },
             .input_audio_clear => {
                 session.input_audio_buf.clearRetainingCapacity();
+                session.vad_in_speech = false;
+                session.vad_speech_samples = 0;
+                session.vad_silence_samples = 0;
                 try proto.writeAudioBufferCleared(fd, io);
             },
             .input_audio_commit => {
                 if (session.input_audio_buf.items.len == 0) {
                     proto.writeError(fd, io, allocator, "empty_audio_buffer", "Cannot commit an empty input audio buffer");
                 } else {
-                    session.audio_item_seq += 1;
-                    const item_id = session.audio_item_seq;
-                    const wav = try audio_backend.encodeWavPcm16(allocator, session.input_audio_buf.items, 24000, 1);
-                    defer allocator.free(wav);
-                    session.input_audio_buf.clearRetainingCapacity();
-                    try proto.writeAudioBufferCommitted(fd, io, allocator, item_id);
-                    if (audio_backend.transcribe(allocator, io, .{
-                        .audio_bytes = wav,
-                        .filename = "realtime_input.wav",
-                    })) |tr_init| {
-                        var tr = tr_init;
-                        defer tr.deinit(allocator);
-                        if (tr.text.len > 0) {
-                            if (session.pending_text.items.len > 0) try session.pending_text.append(allocator, '\n');
-                            try session.pending_text.appendSlice(allocator, tr.text);
-                        }
-                        try proto.writeInputAudioTranscriptCompleted(fd, io, allocator, item_id, tr.text);
-                    } else |err| switch (err) {
-                        error.SttBackendUnavailable => proto.writeError(
-                            fd,
-                            io,
-                            allocator,
-                            "stt_backend_unavailable",
-                            "No local STT backend configured (set DMLX_STT_CMD or DMLX_WHISPER_MODEL)",
-                        ),
-                        else => proto.writeError(fd, io, allocator, "stt_failed", "Input audio transcription failed"),
-                    }
+                    _ = try commitInputAudioAndTranscribe(allocator, io, fd, &session);
                 }
             },
             .response_create => |*ov| {
@@ -741,6 +834,82 @@ pub fn handleRealtimeConnection(
     }
 }
 
+fn computePcm16Rms(pcm: []const u8) f32 {
+    const n = pcm.len / 2;
+    if (n == 0) return 0.0;
+    var sum_sq: f64 = 0.0;
+    var i: usize = 0;
+    while (i + 1 < pcm.len) : (i += 2) {
+        const s = std.mem.readInt(i16, pcm[i..][0..2], .little);
+        const f = @as(f64, @floatFromInt(s)) / 32768.0;
+        sum_sq += f * f;
+    }
+    return @floatCast(@sqrt(sum_sq / @as(f64, @floatFromInt(n))));
+}
+
+fn stripToolCallBlocks(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    var pos: usize = 0;
+    while (pos < text.len) {
+        if (std.mem.indexOfPos(u8, text, pos, "<tool_call>")) |open_idx| {
+            try out.appendSlice(allocator, text[pos..open_idx]);
+            if (std.mem.indexOfPos(u8, text, open_idx + 11, "</tool_call>")) |close_idx| {
+                pos = close_idx + 12;
+            } else {
+                break;
+            }
+        } else {
+            try out.appendSlice(allocator, text[pos..]);
+            break;
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn commitInputAudioAndTranscribe(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    fd: std.posix.fd_t,
+    session: *RealtimeSession,
+) !bool {
+    if (session.input_audio_buf.items.len == 0) return false;
+    session.audio_item_seq += 1;
+    const item_id = session.audio_item_seq;
+    const wav = try audio_backend.encodeWavPcm16(allocator, session.input_audio_buf.items, 24000, 1);
+    defer allocator.free(wav);
+    session.input_audio_buf.clearRetainingCapacity();
+    try proto.writeAudioBufferCommitted(fd, io, allocator, item_id);
+    if (audio_backend.transcribe(allocator, io, .{
+        .audio_bytes = wav,
+        .filename = "realtime_input.wav",
+    })) |tr_init| {
+        var tr = tr_init;
+        defer tr.deinit(allocator);
+        if (tr.text.len > 0) {
+            if (session.pending_text.items.len > 0) try session.pending_text.append(allocator, '\n');
+            try session.pending_text.appendSlice(allocator, tr.text);
+        }
+        try proto.writeInputAudioTranscriptCompleted(fd, io, allocator, item_id, tr.text);
+        return tr.text.len > 0;
+    } else |err| {
+        switch (err) {
+            error.SttBackendUnavailable => proto.writeError(
+                fd,
+                io,
+                allocator,
+                "stt_backend_unavailable",
+                "No local STT backend configured (run `dmlx pull whisper-large-v3-turbo` or set DMLX_STT_CMD)",
+            ),
+            else => {
+                std.log.err("[Realtime] input audio transcription failed: {}", .{err});
+                proto.writeError(fd, io, allocator, "stt_failed", "Input audio transcription failed");
+            },
+        }
+        return false;
+    }
+}
+
 test "findSentenceBoundary splits English/CJK sentences and skips decimals" {
     try std.testing.expectEqual(@as(?usize, null), findSentenceBoundary("Hello world", 12));
     try std.testing.expectEqual(@as(?usize, 18), findSentenceBoundary("Pi is approx 3.14.", 8));
@@ -748,4 +917,17 @@ test "findSentenceBoundary splits English/CJK sentences and skips decimals" {
     const zh = "你好，这是第一句话。第二句";
     const cut = findSentenceBoundary(zh, 6).?;
     try std.testing.expectEqualStrings("你好，这是第一句话。", zh[0..cut]);
+}
+
+test "computePcm16Rms and stripToolCallBlocks" {
+    var silence = [_]u8{0} ** 64;
+    try std.testing.expectEqual(@as(f32, 0.0), computePcm16Rms(&silence));
+    var loud: [64]u8 = undefined;
+    var i: usize = 0;
+    while (i < loud.len) : (i += 2) std.mem.writeInt(i16, loud[i..][0..2], 16384, .little);
+    try std.testing.expect(computePcm16Rms(&loud) > 0.49);
+
+    const stripped = try stripToolCallBlocks(std.testing.allocator, "Clicking now.<tool_call>{\"name\":\"act\",\"arguments\":{\"lines\":[\"click @search\"]}}</tool_call> Done.");
+    defer std.testing.allocator.free(stripped);
+    try std.testing.expectEqualStrings("Clicking now. Done.", stripped);
 }
