@@ -19,6 +19,7 @@ const kvcache = @import("../kvcache.zig");
 const request_state = @import("request_state.zig");
 const completion_signal = @import("completion_signal.zig");
 const content_class = @import("content_class.zig");
+const dual_sam_mod = @import("dual_sam.zig");
 const sampling_mod = @import("../sampling.zig");
 const qwen38_gdn_prof = @import("../models/qwen38/gdn.zig");
 const verify_qmm_mod = @import("../models/common/verify_qmm.zig");
@@ -311,8 +312,16 @@ pub fn processMtpRequest(
     var tree_rounds: usize = 0;
     var tree_nodes: usize = 0;
     var tree_path_tokens: usize = 0;
-    var tree_copy_cooldown: usize = 0;
-    var tree_copy_streak: usize = 0;
+    const tree_copy_enabled = std.c.getenv("DMLX_NO_TREE_COPY_INDEX") == null;
+    const sam_prompt_min: usize = blk: {
+        const s = std.c.getenv("DMLX_DF2_COPY_MIN") orelse break :blk 6;
+        break :blk std.fmt.parseInt(usize, std.mem.span(s), 10) catch 6;
+    };
+    const sam_intra_min: usize = @max(sam_prompt_min, 8);
+    const sam_disagree_cap = std.c.getenv("DMLX_NO_SAM_DISAGREE_CAP") == null;
+    const sam_draft_probe = std.c.getenv("DMLX_NO_SAM_DRAFT_PROBE") == null;
+    var dual_sam = dual_sam_mod.DualSam.init(req.prompt_tokens.len);
+    defer dual_sam.deinit(allocator);
 
     // Copy-chain rounds (DMLX_MTP_COPIES=1): an n-gram suffix match over
     // the context proposes a continuation that is verified directly as
@@ -473,50 +482,29 @@ pub fn processMtpRequest(
             var tposs = std.ArrayList(i32).empty;
             defer tposs.deinit(allocator);
 
-            // Lossless CopyIndex (default copy_min=8, min_avail=3, copy_max=df2_tree_max_nodes):
-            // When the latest copy_min tokens occurred earlier in context (prompt + generated),
-            // propose the exact continuation chain and skip the drafter GPU pass completely.
-            // 100% lossless in both greedy and sampled modes; a 0-accept miss cools down
-            // for 2 rounds so repetitive false matches never stall the drafter.
+            // O(1) incremental Dual-SAM v2.1 (prompt vs intra-gen separation,
+            // multi-match disagreement cap, and draft-prefix tail grafting).
+            // 100% lossless (0-TV) in both greedy and sampled modes.
             var used_copy_index = false;
-            if (tree_copy_cooldown > 0) {
-                tree_copy_cooldown -= 1;
-            } else if (std.c.getenv("DMLX_NO_TREE_COPY_INDEX") == null and context.items.len >= 10) {
-                const copy_min: usize = blk: {
-                    const s = std.c.getenv("DMLX_DF2_COPY_MIN") orelse break :blk 8;
-                    break :blk std.fmt.parseInt(usize, std.mem.span(s), 10) catch 8;
-                };
-                const clen = context.items.len;
-                const suffix = context.items[clen - copy_min .. clen];
-                const last_tok = suffix[copy_min - 1];
-                var end_i: usize = clen - 1;
-                while (end_i >= copy_min) {
-                    end_i -= 1;
-                    if (context.items[end_i] == last_tok) {
-                        const start_i = end_i + 1 - copy_min;
-                        if (std.mem.eql(u32, context.items[start_i .. end_i + 1], suffix)) {
-                            const avail = clen - (end_i + 1);
-                            if (avail >= 3) {
-                                const max_cap: usize = @max(df2_tree_max_nodes, mtp.max_copy_nodes);
-                                const ramp_cap: usize = switch (tree_copy_streak) {
-                                    0 => df2_tree_max_nodes,
-                                    1 => 15,
-                                    2 => 31,
-                                    else => max_cap,
-                                };
-                                const copy_max: usize = @min(max_cap, ramp_cap);
-                                const take = @min(avail, copy_max);
-                                const anchor_pos_i64: i64 = @intCast(clen - 1);
-                                for (0..take) |j| {
-                                    ttoks.append(allocator, context.items[end_i + 1 + j]) catch break;
-                                    tpars.append(allocator, if (j == 0) -1 else @as(i32, @intCast(j - 1))) catch break;
-                                    tposs.append(allocator, @intCast(anchor_pos_i64 + 1 + @as(i64, @intCast(j)))) catch break;
-                                }
-                                used_copy_index = (ttoks.items.len > 0);
-                            }
-                            break;
-                        }
+            var copy_source: dual_sam_mod.MatchSource = .prompt;
+            if (tree_copy_enabled) {
+                dual_sam.ingest(allocator, context.items);
+                if (dual_sam.queryBypass(
+                    context.items,
+                    df2_tree_max_nodes,
+                    mtp.max_copy_nodes,
+                    sam_prompt_min,
+                    sam_intra_min,
+                    sam_disagree_cap,
+                )) |prop| {
+                    const anchor_pos_i64: i64 = @intCast(context.items.len - 1);
+                    for (0..prop.len) |j| {
+                        ttoks.append(allocator, context.items[prop.start_pos + j]) catch break;
+                        tpars.append(allocator, if (j == 0) -1 else @as(i32, @intCast(j - 1))) catch break;
+                        tposs.append(allocator, @intCast(anchor_pos_i64 + 1 + @as(i64, @intCast(j)))) catch break;
                     }
+                    used_copy_index = (ttoks.items.len > 0);
+                    copy_source = prop.source;
                 }
             }
 
@@ -537,6 +525,60 @@ pub fn processMtpRequest(
                 ttoks.appendSlice(allocator, dt.tokens) catch break;
                 tpars.appendSlice(allocator, dt.parents) catch break;
                 tposs.appendSlice(allocator, dt.positions) catch break;
+                // Draft-prefix probe: if the drafter's primary chain lands on a
+                // homologous committed occurrence, graft the continuation tail onto
+                // the chain node within the verify node budget.
+                if (tree_copy_enabled and sam_draft_probe and ttoks.items.len > 0) {
+                    var chain_toks: [16]u32 = undefined;
+                    var chain_idx: [16]usize = undefined;
+                    var chain_len: usize = 0;
+                    var cur_parent: i32 = -1;
+                    while (chain_len < chain_toks.len) {
+                        var found_child: ?usize = null;
+                        for (tpars.items, 0..) |p, idx| {
+                            if (p == cur_parent) {
+                                found_child = idx;
+                                break;
+                            }
+                        }
+                        const ci = found_child orelse break;
+                        chain_toks[chain_len] = ttoks.items[ci];
+                        chain_idx[chain_len] = ci;
+                        chain_len += 1;
+                        cur_parent = @intCast(ci);
+                    }
+                    const max_cap: usize = @max(df2_tree_max_nodes, mtp.max_copy_nodes);
+                    const graft_budget = @min(max_cap -| ttoks.items.len, 8);
+                    if (chain_len >= 2 and graft_budget >= 2) {
+                        if (dual_sam.probeDraftPrefix(context.items, chain_toks[0..chain_len], graft_budget, 5)) |hit| {
+                            var parent_idx: i32 = @intCast(chain_idx[hit.prefix_len - 1]);
+                            var next_pos: i32 = tposs.items[@intCast(parent_idx)] + 1;
+                            for (0..hit.cont_len) |j| {
+                                if (ttoks.items.len >= max_cap) break;
+                                const tok = context.items[hit.cont_start + j];
+                                // Reuse an existing identical child if already in the drafter tree.
+                                var existing: ?i32 = null;
+                                for (ttoks.items, 0..) |etok, eidx| {
+                                    if (tpars.items[eidx] == parent_idx and etok == tok) {
+                                        existing = @intCast(eidx);
+                                        break;
+                                    }
+                                }
+                                if (existing) |ei| {
+                                    parent_idx = ei;
+                                    next_pos = tposs.items[@intCast(ei)] + 1;
+                                    continue;
+                                }
+                                const new_idx: i32 = @intCast(ttoks.items.len);
+                                ttoks.append(allocator, tok) catch break;
+                                tpars.append(allocator, parent_idx) catch break;
+                                tposs.append(allocator, next_pos) catch break;
+                                parent_idx = new_idx;
+                                next_pos += 1;
+                            }
+                        }
+                    }
+                }
                 if (tree_copies) {
                     const ng = speculative_mod.NgramDrafter{ .n = 3 };
                     if (ng.propose(context.items, 8, allocator)) |copy| {
@@ -657,18 +699,7 @@ pub fn processMtpRequest(
                 std.debug.print("],\"draft_ms\":{d:.6},\"verify_ms\":{d:.6}}}\n", .{ trace_draft_ms, trace_verify_ms });
             }
 
-            if (used_copy_index) {
-                if (path.items.len <= 1) {
-                    tree_copy_cooldown = 2;
-                    tree_copy_streak = 0;
-                } else if (path.items.len - 1 >= ttoks.items.len) {
-                    tree_copy_streak += 1;
-                } else {
-                    tree_copy_streak = 0;
-                }
-            } else {
-                tree_copy_streak = 0;
-            }
+            dual_sam.recordOutcome(used_copy_index, copy_source, ttoks.items.len, path.items.len - 1);
 
             // Emit accepted path tokens (capped at max_tokens), then the
             // bonus token — same order and caps as the chain path.

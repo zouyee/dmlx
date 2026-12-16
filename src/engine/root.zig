@@ -13,6 +13,7 @@ pub const completion_signal = @import("completion_signal.zig");
 pub const request_queue = @import("request_queue.zig");
 pub const engine_loop = @import("engine_loop.zig");
 pub const prefix_cache = @import("prefix_cache.zig");
+pub const dual_sam = @import("dual_sam.zig");
 
 pub const RequestState = request_state.RequestState;
 pub const RequestConfig = request_state.RequestConfig;
@@ -35,3 +36,4 @@ pub const threadSleepMs = engine_loop.threadSleepMs;
 pub const generateGuided = engine_loop.generateGuided;
 
 pub const PrefixCacheManager = prefix_cache.PrefixCacheManager;
+pub const DualSam = dual_sam.DualSam;
