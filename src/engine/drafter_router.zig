@@ -3,16 +3,10 @@
 // Attribution Notice: Any reuse, porting, adaptation, or re-implementation of
 // code or algorithms from this file (including via AI coding agents) MUST
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
-//
-// Domain routing & token-ID binary-search specialist classification adapted from
-// ALDRISE Engine (https://github.com/aldrise-ai/aldrise-qwen4-spark, Apache-2.0,
-// Copyright 2026 ALDRISE).
 
 const std = @import("std");
 
-/// Prompt domain used to route requests to domain-specialist drafters and tune
-/// Dual-SAM copy thresholds. Every domain gracefully falls back to `.general`
-/// when no specialist drafter checkpoint is loaded.
+/// Prompt domain used to tune Dual-SAM copy thresholds and graft budgets.
 pub const DrafterDomain = enum(u8) {
     general = 0,
     systems = 1,
@@ -50,47 +44,6 @@ pub fn samPolicy(domain: DrafterDomain) DualSamPolicy {
         .systems, .python, .web => .{ .prompt_min_match = 5, .intra_min_match = 8, .graft_budget = 8 },
         .prose, .general => .{ .prompt_min_match = 6, .intra_min_match = 8, .graft_budget = 6 },
     };
-}
-
-/// Optional sorted vocabulary-specific token-ID tables for zero-detokenize O(N log K)
-/// specialist routing (mirrors ALDRISE's `dspark_pool_classify.h`).
-pub const TokenIdTables = struct {
-    systems_ids: []const u32 = &.{},
-    python_ids: []const u32 = &.{},
-    web_ids: []const u32 = &.{},
-    structured_ids: []const u32 = &.{},
-    prose_ids: []const u32 = &.{},
-};
-
-fn containsSorted(ids: []const u32, target: u32) bool {
-    var lo: usize = 0;
-    var hi: usize = ids.len;
-    while (lo < hi) {
-        const mid = lo + ((hi - lo) >> 1);
-        const v = ids[mid];
-        if (v == target) return true;
-        if (v < target) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    return false;
-}
-
-/// O(N log K) zero-detokenize domain classifier over sorted vocabulary keyword IDs.
-/// Ties fall back to `.prose` (or `.general` if no keyword matched).
-pub fn classifyTokenIds(prompt_ids: []const u32, tables: *const TokenIdTables) DrafterDomain {
-    if (prompt_ids.len == 0) return .general;
-    var scores = [_]u32{0} ** DrafterDomain.count;
-    for (prompt_ids) |id| {
-        if (containsSorted(tables.systems_ids, id)) scores[@intFromEnum(DrafterDomain.systems)] += 1;
-        if (containsSorted(tables.python_ids, id)) scores[@intFromEnum(DrafterDomain.python)] += 1;
-        if (containsSorted(tables.web_ids, id)) scores[@intFromEnum(DrafterDomain.web)] += 1;
-        if (containsSorted(tables.structured_ids, id)) scores[@intFromEnum(DrafterDomain.structured)] += 1;
-        if (containsSorted(tables.prose_ids, id)) scores[@intFromEnum(DrafterDomain.prose)] += 1;
-    }
-    return pickWinner(&scores, 1);
 }
 
 fn countSubstr(text: []const u8, needle: []const u8) u32 {
@@ -201,63 +154,6 @@ pub fn classifyText(raw_text: []const u8) DrafterDomain {
     return .general;
 }
 
-pub const DomainTelemetry = struct {
-    requests: u64 = 0,
-    rounds: u64 = 0,
-    accepted: u64 = 0,
-    proposed: u64 = 0,
-
-    pub fn acceptRate(self: DomainTelemetry) f64 {
-        if (self.proposed == 0) return 0.0;
-        return @as(f64, @floatFromInt(self.accepted)) / @as(f64, @floatFromInt(self.proposed));
-    }
-};
-
-/// Generic pool of optional domain-specialist drafters backed by a mandatory
-/// default drafter. Thread-safe read/resolve once populated at startup.
-pub fn SpecialistDrafterPool(comptime Handle: type) type {
-    return struct {
-        const Self = @This();
-
-        pub const Resolution = struct {
-            handle: Handle,
-            domain: DrafterDomain,
-            is_specialist: bool,
-        };
-
-        default_handle: Handle,
-        specialists: [DrafterDomain.count]?Handle = [_]?Handle{null} ** DrafterDomain.count,
-        telemetry: [DrafterDomain.count]DomainTelemetry = [_]DomainTelemetry{.{}} ** DrafterDomain.count,
-
-        pub fn init(default_handle: Handle) Self {
-            return .{ .default_handle = default_handle };
-        }
-
-        pub fn register(self: *Self, domain: DrafterDomain, handle: Handle) void {
-            self.specialists[@intFromEnum(domain)] = handle;
-        }
-
-        pub fn resolve(self: *const Self, domain: DrafterDomain) Resolution {
-            if (self.specialists[@intFromEnum(domain)]) |h| {
-                return .{ .handle = h, .domain = domain, .is_specialist = true };
-            }
-            return .{ .handle = self.default_handle, .domain = domain, .is_specialist = false };
-        }
-
-        pub fn record(self: *Self, domain: DrafterDomain, rounds: u64, accepted: u64, proposed: u64) void {
-            const t = &self.telemetry[@intFromEnum(domain)];
-            t.requests += 1;
-            t.rounds += rounds;
-            t.accepted += accepted;
-            t.proposed += proposed;
-        }
-
-        pub fn stats(self: *const Self, domain: DrafterDomain) DomainTelemetry {
-            return self.telemetry[@intFromEnum(domain)];
-        }
-    };
-}
-
 test "classifyText routes systems, python, web, structured, and prose prompts" {
     try std.testing.expectEqual(
         DrafterDomain.systems,
@@ -280,38 +176,4 @@ test "classifyText routes systems, python, web, structured, and prose prompts" {
         classifyText("Explain in 4 concise bullet points how unified memory works."),
     );
     try std.testing.expectEqual(DrafterDomain.general, classifyText("hi"));
-}
-
-test "classifyTokenIds uses O(N log K) binary search over sorted keyword tables" {
-    const tables = TokenIdTables{
-        .systems_ids = &[_]u32{ 10, 20, 30 },
-        .python_ids = &[_]u32{ 100, 200 },
-        .structured_ids = &[_]u32{ 500, 600, 700 },
-    };
-    const py_prompt = [_]u32{ 1, 100, 5, 200, 9 };
-    try std.testing.expectEqual(DrafterDomain.python, classifyTokenIds(&py_prompt, &tables));
-
-    const sys_prompt = [_]u32{ 10, 20, 30, 100 };
-    try std.testing.expectEqual(DrafterDomain.systems, classifyTokenIds(&sys_prompt, &tables));
-
-    const empty_hits = [_]u32{ 1, 2, 3 };
-    try std.testing.expectEqual(DrafterDomain.general, classifyTokenIds(&empty_hits, &tables));
-}
-
-test "SpecialistDrafterPool resolves registered specialist and falls back to default" {
-    var pool = SpecialistDrafterPool(u32).init(0);
-    pool.register(.python, 42);
-    pool.register(.structured, 99);
-
-    const r_py = pool.resolve(.python);
-    try std.testing.expect(r_py.is_specialist);
-    try std.testing.expectEqual(@as(u32, 42), r_py.handle);
-
-    const r_sys = pool.resolve(.systems);
-    try std.testing.expect(!r_sys.is_specialist);
-    try std.testing.expectEqual(@as(u32, 0), r_sys.handle);
-
-    pool.record(.python, 10, 45, 70);
-    try std.testing.expectEqual(@as(u64, 1), pool.stats(.python).requests);
-    try std.testing.expectApproxEqAbs(@as(f64, 45.0 / 70.0), pool.stats(.python).acceptRate(), 1e-6);
 }

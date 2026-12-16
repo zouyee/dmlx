@@ -39,4 +39,3 @@ pub const generateGuided = engine_loop.generateGuided;
 pub const PrefixCacheManager = prefix_cache.PrefixCacheManager;
 pub const DualSam = dual_sam.DualSam;
 pub const DrafterDomain = drafter_router.DrafterDomain;
-pub const SpecialistDrafterPool = drafter_router.SpecialistDrafterPool;

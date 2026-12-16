@@ -320,9 +320,6 @@ pub fn processMtpRequest(
         defer allocator.free(prompt_text);
         break :blk drafter_router.classifyText(prompt_text);
     };
-    if (mtp.selectDrafterDomain) |sel| {
-        sel(self.model.ptr, @intFromEnum(drafter_domain));
-    }
     const domain_sam_policy = drafter_router.samPolicy(drafter_domain);
     const tree_copy_enabled = std.c.getenv("DMLX_NO_TREE_COPY_INDEX") == null;
     const sam_prompt_min: usize = blk: {
