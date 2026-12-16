@@ -47,6 +47,18 @@ pub const TEMPORAL_PATCH: usize = 2;
 pub const MERGE: usize = 2;
 pub const MIN_PIXELS: i64 = 65536;
 pub const MAX_PIXELS: i64 = 16777216;
+pub const REALTIME_MAX_PIXELS: i64 = 98304; // ~96 vision tokens (matches OpenAI Realtime low-detail ~85-token budget)
+
+threadlocal var tls_max_pixels_override: ?i64 = null;
+
+pub fn setMaxPixelsOverride(limit: ?i64) void {
+    tls_max_pixels_override = limit;
+}
+
+fn effectiveMaxPixels() i64 {
+    if (tls_max_pixels_override) |v| return @max(MIN_PIXELS, v);
+    return MAX_PIXELS;
+}
 
 pub const PreprocessOut = struct {
     pixels: Array, // [grid_h*grid_w, 3*2*16*16] bf16 (t duplicated)
@@ -155,7 +167,7 @@ fn patchifyNorm(img: []const f32, rh: usize, rw: usize, out: []f32) void {
 }
 
 fn preprocessRgb(allocator: std.mem.Allocator, ctx: EagerContext, rgb: []const u8, h: usize, w: usize) !PreprocessOut {
-    const size = try smartResize(@intCast(h), @intCast(w), @intCast(PATCH * MERGE), MIN_PIXELS, MAX_PIXELS);
+    const size = try smartResize(@intCast(h), @intCast(w), @intCast(PATCH * MERGE), MIN_PIXELS, effectiveMaxPixels());
     const rh: usize = @intCast(size[0]);
     const rw: usize = @intCast(size[1]);
 
@@ -223,7 +235,7 @@ pub fn inspectImageBytes(bytes: []const u8) !ImageGeometry {
     }
     const w, const h = try validateImageDims(x, y);
     const factor: i64 = @intCast(PATCH * MERGE);
-    const resized = try smartResize(@intCast(h), @intCast(w), factor, MIN_PIXELS, MAX_PIXELS);
+    const resized = try smartResize(@intCast(h), @intCast(w), factor, MIN_PIXELS, effectiveMaxPixels());
     const rh: usize = @intCast(resized[0]);
     const rw: usize = @intCast(resized[1]);
     const gh = rh / PATCH;

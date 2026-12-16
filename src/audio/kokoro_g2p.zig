@@ -12,6 +12,106 @@
 //! rule engine so Kokoro works completely standalone without external tools.
 
 const std = @import("std");
+const pthread = @cImport(@cInclude("pthread.h"));
+
+const EspeakInitFn = *const fn (c_int, c_int, ?[*:0]const u8, c_int) callconv(.c) c_int;
+const EspeakSetVoiceFn = *const fn ([*:0]const u8) callconv(.c) c_int;
+const EspeakTextToPhonemesFn = *const fn (*?*const anyopaque, c_int, c_int) callconv(.c) ?[*:0]const u8;
+
+const EspeakLib = struct {
+    lib: std.DynLib,
+    text_to_phonemes: EspeakTextToPhonemesFn,
+};
+
+var espeak_mu: pthread.pthread_mutex_t = .{};
+var espeak_checked: bool = false;
+var espeak_lib: ?EspeakLib = null;
+
+fn initEspeakLocked() ?*const EspeakLib {
+    if (espeak_checked) {
+        return if (espeak_lib) |*l| l else null;
+    }
+    espeak_checked = true;
+    const candidates = [_][]const u8{
+        "/opt/homebrew/opt/espeak-ng/lib/libespeak-ng.dylib",
+        "/usr/local/opt/espeak-ng/lib/libespeak-ng.dylib",
+        "libespeak-ng.dylib",
+        "libespeak-ng.so.1",
+        "libespeak-ng.so",
+    };
+    for (candidates) |path| {
+        var lib = std.DynLib.open(path) catch continue;
+        const init_fn = lib.lookup(EspeakInitFn, "espeak_Initialize") orelse {
+            lib.close();
+            continue;
+        };
+        const voice_fn = lib.lookup(EspeakSetVoiceFn, "espeak_SetVoiceByName") orelse {
+            lib.close();
+            continue;
+        };
+        const t2p_fn = lib.lookup(EspeakTextToPhonemesFn, "espeak_TextToPhonemes") orelse {
+            lib.close();
+            continue;
+        };
+        // AUDIO_OUTPUT_SYNCHRONOUS (2) | espeakINITIALIZE_DONT_EXIT (0x8000)
+        if (init_fn(2, 0, null, 0x8000) < 0) {
+            lib.close();
+            continue;
+        }
+        if (voice_fn("en-us") != 0) {
+            lib.close();
+            continue;
+        }
+        espeak_lib = .{ .lib = lib, .text_to_phonemes = t2p_fn };
+        return &espeak_lib.?;
+    }
+    return null;
+}
+
+/// Eagerly load `libespeak-ng` into memory so the first TTS utterance avoids
+/// library open + voice dictionary initialization latency.
+pub fn warmup() void {
+    _ = pthread.pthread_mutex_lock(&espeak_mu);
+    defer _ = pthread.pthread_mutex_unlock(&espeak_mu);
+    _ = initEspeakLocked();
+}
+
+fn textToPhonemesInProcess(allocator: std.mem.Allocator, text: []const u8) !?[]u8 {
+    _ = pthread.pthread_mutex_lock(&espeak_mu);
+    defer _ = pthread.pthread_mutex_unlock(&espeak_mu);
+    const lib = initEspeakLocked() orelse return null;
+
+    const text_z = try allocator.dupeZ(u8, text);
+    defer allocator.free(text_z);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var cursor: ?*const anyopaque = @ptrCast(text_z.ptr);
+    // espeakCHARS_UTF8 = 1, espeakPHONEMES_IPA = 0x02
+    while (cursor != null) {
+        const ph_z = lib.text_to_phonemes(&cursor, 1, 0x02) orelse break;
+        const ph = std.mem.span(ph_z);
+        if (ph.len > 0) {
+            if (out.items.len > 0 and out.items[out.items.len - 1] != ' ') {
+                try out.append(allocator, ' ');
+            }
+            for (ph) |ch| {
+                if (ch == '_' or ch == '\r') continue;
+                try out.append(allocator, if (ch == '\n') ' ' else ch);
+            }
+        }
+    }
+
+    const trimmed = std.mem.trim(u8, out.items, " \t");
+    if (trimmed.len == 0) {
+        out.deinit(allocator);
+        return null;
+    }
+    const owned = try allocator.dupe(u8, trimmed);
+    out.deinit(allocator);
+    return owned;
+}
 
 const LexEntry = struct { word: []const u8, ipa: []const u8 };
 
@@ -280,7 +380,12 @@ fn appendRuleIpa(out: *std.ArrayList(u8), allocator: std.mem.Allocator, lower: [
 /// Prefers `espeak-ng` if installed in PATH; falls back to the built-in
 /// zero-dependency English G2P engine.
 pub fn textToPhonemes(allocator: std.mem.Allocator, io: std.Io, text: []const u8) ![]u8 {
-    // Try `espeak-ng` if available (supports 100+ languages including zh/ja/en).
+    // Fast path: in-process libespeak-ng (< 0.1 ms, avoids fork/exec per utterance).
+    if (textToPhonemesInProcess(allocator, text) catch null) |ipa| {
+        return ipa;
+    }
+
+    // Fallback: spawn `espeak-ng` CLI if installed in PATH.
     const espeak = std.process.run(allocator, io, .{
         .argv = &.{ "espeak-ng", "-q", "--ipa=3", "-v", "en-us", "--", text },
         .stdout_limit = .limited(256 * 1024),

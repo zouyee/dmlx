@@ -276,6 +276,9 @@ const Qwen4VTableAdapter = struct {
             self.df2_native != null,
             m.cfg.target_layer_ids[0..m.cfg.target_layer_count],
         });
+        // Eagerly initialize the 40-layer native Metal verify engine at startup
+        // so the first realtime turn avoids ~255ms of lazy Metal buffer/pipeline init.
+        _ = self.model.ensureNativeVerify(m.cfg.target_layer_ids[0..m.cfg.target_layer_count]);
         if (std.c.getenv("DMLX_NO_DF2_PAIR_BATCH") == null) {
             self.mtp_ops.pair_batch = .{
                 .prefillSlot = &mtpPrefillSlot,

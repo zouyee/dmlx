@@ -18,6 +18,146 @@ const pthread = @cImport(@cInclude("pthread.h"));
 
 const Array = mlx.Array;
 const EagerContext = mlx.ops.EagerContext;
+const Closure = mlx.closure.Closure;
+
+var kokoro_compile_stream: ?mlx.c.c.mlx_stream = null;
+var norm_snake_closure: ?Closure = null;
+var norm_snake_failed: bool = false;
+var norm_leaky_closure: ?Closure = null;
+var norm_leaky_failed: bool = false;
+
+/// Shape-polymorphic fused InstanceNorm + AdaIN affine + LeakyReLU(0.2)
+/// (`[x, scale, beta]` -> `out`), collapsing 11 unfused kernels across 22
+/// AdainResBlk1d calls in F0/N/Decoder.
+fn normLeakyClosureBody(inputs: []const Array, allocator: std.mem.Allocator) error{MlxError}![]Array {
+    if (inputs.len != 3) return error.MlxError;
+    const stream = kokoro_compile_stream orelse return error.MlxError;
+    const ctx = EagerContext.initWithStream(allocator, .{ .inner = stream });
+
+    const x = inputs[0];
+    const scale = inputs[1];
+    const beta = inputs[2];
+
+    var mean = mlx.reduce.meanAxis(ctx, x, 1, true) catch return error.MlxError;
+    defer mean.deinit();
+    var diff = mlx.ops.subtract(ctx, x, mean) catch return error.MlxError;
+    defer diff.deinit();
+    var sq = mlx.ops.multiply(ctx, diff, diff) catch return error.MlxError;
+    defer sq.deinit();
+    var variance = mlx.reduce.meanAxis(ctx, sq, 1, true) catch return error.MlxError;
+    defer variance.deinit();
+    var eps_f32 = Array.scalar(allocator, f32, 1e-5) catch return error.MlxError;
+    defer eps_f32.deinit();
+    var eps = mlx.ops.astype(ctx, eps_f32, x.dtype()) catch return error.MlxError;
+    defer eps.deinit();
+    var denom_in = mlx.ops.add(ctx, variance, eps) catch return error.MlxError;
+    defer denom_in.deinit();
+    var denom = mlx.ops.sqrt(ctx, denom_in) catch return error.MlxError;
+    defer denom.deinit();
+    var normed = mlx.ops.divide(ctx, diff, denom) catch return error.MlxError;
+    defer normed.deinit();
+    var scaled = mlx.ops.multiply(ctx, scale, normed) catch return error.MlxError;
+    defer scaled.deinit();
+    var adain = mlx.ops.add(ctx, scaled, beta) catch return error.MlxError;
+    defer adain.deinit();
+    const out_arr = mlx.activations.leakyRelu(ctx, adain, 0.2) catch return error.MlxError;
+
+    const out = allocator.alloc(Array, 1) catch {
+        out_arr.deinit();
+        return error.MlxError;
+    };
+    out[0] = out_arr;
+    return out;
+}
+
+fn ensureNormLeakyClosure(allocator: std.mem.Allocator, stream: mlx.c.c.mlx_stream) ?Closure {
+    if (norm_leaky_closure) |cl| return cl;
+    if (norm_leaky_failed) return null;
+    kokoro_compile_stream = stream;
+    const base = Closure.init(&normLeakyClosureBody, allocator) catch {
+        norm_leaky_failed = true;
+        return null;
+    };
+    defer base.deinit();
+    const compiled = mlx.compile.compile(base, true) catch {
+        norm_leaky_failed = true;
+        return null;
+    };
+    norm_leaky_closure = compiled;
+    return compiled;
+}
+
+/// Shape-polymorphic fused InstanceNorm + AdaIN affine + Snake1d activation
+/// (`[x, scale, beta, alpha, inv_alpha]` -> `out`), collapsing 13 unfused
+/// elementwise kernels on `[1, T, C]` vocoder tensors into fused Metal kernels.
+fn normSnakeClosureBody(inputs: []const Array, allocator: std.mem.Allocator) error{MlxError}![]Array {
+    if (inputs.len != 5) return error.MlxError;
+    const stream = kokoro_compile_stream orelse return error.MlxError;
+    const ctx = EagerContext.initWithStream(allocator, .{ .inner = stream });
+
+    const x = inputs[0];
+    const scale = inputs[1];
+    const beta = inputs[2];
+    const alpha = inputs[3];
+    const inv_alpha = inputs[4];
+
+    var mean = mlx.reduce.meanAxis(ctx, x, 1, true) catch return error.MlxError;
+    defer mean.deinit();
+    var diff = mlx.ops.subtract(ctx, x, mean) catch return error.MlxError;
+    defer diff.deinit();
+    var sq = mlx.ops.multiply(ctx, diff, diff) catch return error.MlxError;
+    defer sq.deinit();
+    var variance = mlx.reduce.meanAxis(ctx, sq, 1, true) catch return error.MlxError;
+    defer variance.deinit();
+    var eps_f32 = Array.scalar(allocator, f32, 1e-5) catch return error.MlxError;
+    defer eps_f32.deinit();
+    var eps = mlx.ops.astype(ctx, eps_f32, x.dtype()) catch return error.MlxError;
+    defer eps.deinit();
+    var denom_in = mlx.ops.add(ctx, variance, eps) catch return error.MlxError;
+    defer denom_in.deinit();
+    var denom = mlx.ops.sqrt(ctx, denom_in) catch return error.MlxError;
+    defer denom.deinit();
+    var normed = mlx.ops.divide(ctx, diff, denom) catch return error.MlxError;
+    defer normed.deinit();
+    var scaled = mlx.ops.multiply(ctx, scale, normed) catch return error.MlxError;
+    defer scaled.deinit();
+    var adain = mlx.ops.add(ctx, scaled, beta) catch return error.MlxError;
+    defer adain.deinit();
+
+    var ax = mlx.ops.multiply(ctx, alpha, adain) catch return error.MlxError;
+    defer ax.deinit();
+    var s = mlx.ops.sin(ctx, ax) catch return error.MlxError;
+    defer s.deinit();
+    var s2 = mlx.ops.multiply(ctx, s, s) catch return error.MlxError;
+    defer s2.deinit();
+    var term = mlx.ops.multiply(ctx, inv_alpha, s2) catch return error.MlxError;
+    defer term.deinit();
+    const out_arr = mlx.ops.add(ctx, adain, term) catch return error.MlxError;
+
+    const out = allocator.alloc(Array, 1) catch {
+        out_arr.deinit();
+        return error.MlxError;
+    };
+    out[0] = out_arr;
+    return out;
+}
+
+fn ensureNormSnakeClosure(allocator: std.mem.Allocator, stream: mlx.c.c.mlx_stream) ?Closure {
+    if (norm_snake_closure) |cl| return cl;
+    if (norm_snake_failed) return null;
+    kokoro_compile_stream = stream;
+    const base = Closure.init(&normSnakeClosureBody, allocator) catch {
+        norm_snake_failed = true;
+        return null;
+    };
+    defer base.deinit();
+    const compiled = mlx.compile.compile(base, true) catch {
+        norm_snake_failed = true;
+        return null;
+    };
+    norm_snake_closure = compiled;
+    return compiled;
+}
 
 fn gpuCtx(allocator: std.mem.Allocator) EagerContext {
     const dev = mlx.c.c.mlx_device_new_type(mlx.c.c.MLX_GPU, 0);
@@ -89,21 +229,25 @@ const Linear = struct {
     }
 
     fn load(allocator: std.mem.Allocator, ctx: EagerContext, idx: *TensorIndex, prefix: []const u8) !Linear {
+        return loadDtype(allocator, ctx, idx, prefix, .float32);
+    }
+
+    fn loadDtype(allocator: std.mem.Allocator, ctx: EagerContext, idx: *TensorIndex, prefix: []const u8, dtype: mlx.Dtype) !Linear {
         const w_name = try std.fmt.allocPrint(allocator, "{s}.weight", .{prefix});
         defer allocator.free(w_name);
         const b_name = try std.fmt.allocPrint(allocator, "{s}.bias", .{prefix});
         defer allocator.free(b_name);
         var w_raw = try idx.loadTensor(w_name);
         defer w_raw.deinit();
-        var w_f32 = try mlx.ops.astype(ctx, w_raw, .float32);
-        defer w_f32.deinit();
-        var wt = try mlx.ops.transposeAxes(ctx, w_f32, &.{ 1, 0 });
+        var w_cast = try mlx.ops.astype(ctx, w_raw, dtype);
+        defer w_cast.deinit();
+        var wt = try mlx.ops.transposeAxes(ctx, w_cast, &.{ 1, 0 });
         errdefer wt.deinit();
         var bias: ?Array = null;
         if (idx.contains(b_name)) {
             var b_raw = try idx.loadTensor(b_name);
             defer b_raw.deinit();
-            bias = try mlx.ops.astype(ctx, b_raw, .float32);
+            bias = try mlx.ops.astype(ctx, b_raw, dtype);
         }
         return .{ .weight_t = wt, .bias = bias };
     }
@@ -203,6 +347,22 @@ const Conv1d = struct {
         groups: i32,
         transposed: bool,
     ) !Conv1d {
+        return loadDtype(allocator, ctx, idx, prefix, kernel_size, stride, padding, dilation, groups, transposed, .float32);
+    }
+
+    fn loadDtype(
+        allocator: std.mem.Allocator,
+        ctx: EagerContext,
+        idx: *TensorIndex,
+        prefix: []const u8,
+        kernel_size: i32,
+        stride: i32,
+        padding: i32,
+        dilation: i32,
+        groups: i32,
+        transposed: bool,
+        dtype: mlx.Dtype,
+    ) !Conv1d {
         const wv_name = try std.fmt.allocPrint(allocator, "{s}.weight_v", .{prefix});
         defer allocator.free(wv_name);
         const wg_name = try std.fmt.allocPrint(allocator, "{s}.weight_g", .{prefix});
@@ -242,14 +402,19 @@ const Conv1d = struct {
             w_nlc.deinit();
             w_nlc = w_tr;
         }
+        if (dtype != .float32) {
+            const w_cast = try mlx.ops.astype(ctx, w_nlc, dtype);
+            w_nlc.deinit();
+            w_nlc = w_cast;
+        }
 
         var bias: ?Array = null;
         if (idx.contains(b_name)) {
             var b_raw = try idx.loadTensor(b_name);
             defer b_raw.deinit();
-            var b_f32 = try mlx.ops.astype(ctx, b_raw, .float32);
-            defer b_f32.deinit();
-            bias = try mlx.ops.reshape(ctx, b_f32, &.{ 1, 1, b_f32.shape()[0] });
+            var b_cast = try mlx.ops.astype(ctx, b_raw, dtype);
+            defer b_cast.deinit();
+            bias = try mlx.ops.reshape(ctx, b_cast, &.{ 1, 1, b_cast.shape()[0] });
         }
 
         return .{
@@ -309,6 +474,28 @@ pub fn instanceNorm1dNcl(allocator: std.mem.Allocator, ctx: EagerContext, x: Arr
     return try mlx.ops.divide(ctx, diff, denom);
 }
 
+/// Parameter-free 1D InstanceNorm over the time axis (`axis = 1` of NLC `[B, T, C]`),
+/// preserving input dtype (e.g. bfloat16) without promoting to float32.
+fn instanceNorm1dNlc(allocator: std.mem.Allocator, ctx: EagerContext, x: Array, eps_val: f32) !Array {
+    var mean = try mlx.reduce.meanAxis(ctx, x, 1, true);
+    defer mean.deinit();
+    var diff = try mlx.ops.subtract(ctx, x, mean);
+    defer diff.deinit();
+    var sq = try mlx.ops.multiply(ctx, diff, diff);
+    defer sq.deinit();
+    var variance = try mlx.reduce.meanAxis(ctx, sq, 1, true);
+    defer variance.deinit();
+    var eps_f32 = try Array.scalar(allocator, f32, eps_val);
+    defer eps_f32.deinit();
+    var eps = try mlx.ops.astype(ctx, eps_f32, x.dtype());
+    defer eps.deinit();
+    var denom_in = try mlx.ops.add(ctx, variance, eps);
+    defer denom_in.deinit();
+    var denom = try mlx.ops.sqrt(ctx, denom_in);
+    defer denom.deinit();
+    return try mlx.ops.divide(ctx, diff, denom);
+}
+
 const AdaIN1d = struct {
     fc: Linear,
     channels: i32,
@@ -320,30 +507,112 @@ const AdaIN1d = struct {
     fn load(allocator: std.mem.Allocator, ctx: EagerContext, idx: *TensorIndex, prefix: []const u8, channels: usize) !AdaIN1d {
         const fc_p = try std.fmt.allocPrint(allocator, "{s}.fc", .{prefix});
         defer allocator.free(fc_p);
-        return .{ .fc = try Linear.load(allocator, ctx, idx, fc_p), .channels = @intCast(channels) };
+        return .{ .fc = try Linear.loadDtype(allocator, ctx, idx, fc_p, .bfloat16), .channels = @intCast(channels) };
     }
 
-    /// `x`: `[B, C, T]`, `s`: `[B, style_dim]`.
-    fn forward(self: *const AdaIN1d, allocator: std.mem.Allocator, ctx: EagerContext, x: Array, s: Array) !Array {
+    /// `x`: NLC `[B, T, C]` (bfloat16), `s`: `[B, style_dim]` (bfloat16).
+    fn forwardNlc(self: *const AdaIN1d, allocator: std.mem.Allocator, ctx: EagerContext, x: Array, s: Array) !Array {
         var h = try self.fc.forward(ctx, s);
         defer h.deinit();
         const b = h.shape()[0];
-        var h3 = try mlx.ops.reshape(ctx, h, &.{ b, self.channels * 2, 1 });
+        var h3 = try mlx.ops.reshape(ctx, h, &.{ b, 1, self.channels * 2 });
         defer h3.deinit();
-        var gamma = try mlx.ops.slice(ctx, h3, &.{ 0, 0, 0 }, &.{ b, self.channels, 1 }, &.{ 1, 1, 1 });
+        var gamma = try mlx.ops.slice(ctx, h3, &.{ 0, 0, 0 }, &.{ b, 1, self.channels }, &.{ 1, 1, 1 });
         defer gamma.deinit();
-        var beta = try mlx.ops.slice(ctx, h3, &.{ 0, self.channels, 0 }, &.{ b, self.channels * 2, 1 }, &.{ 1, 1, 1 });
+        var beta = try mlx.ops.slice(ctx, h3, &.{ 0, 0, self.channels }, &.{ b, 1, self.channels * 2 }, &.{ 1, 1, 1 });
         defer beta.deinit();
 
-        var one = try Array.scalar(allocator, f32, 1.0);
+        var one_f32 = try Array.scalar(allocator, f32, 1.0);
+        defer one_f32.deinit();
+        var one = try mlx.ops.astype(ctx, one_f32, x.dtype());
         defer one.deinit();
         var scale = try mlx.ops.add(ctx, one, gamma);
         defer scale.deinit();
-        var normed = try instanceNorm1dNcl(allocator, ctx, x, 1e-5);
+        var normed = try instanceNorm1dNlc(allocator, ctx, x, 1e-5);
         defer normed.deinit();
         var scaled = try mlx.ops.multiply(ctx, scale, normed);
         defer scaled.deinit();
         return try mlx.ops.add(ctx, scaled, beta);
+    }
+
+    /// Fused AdaIN1d + Snake1d via shapeless `mlx.compile` (13 ops -> fused GPU kernels).
+    fn forwardNlcSnake(
+        self: *const AdaIN1d,
+        allocator: std.mem.Allocator,
+        ctx: EagerContext,
+        x: Array,
+        s: Array,
+        alpha: Array,
+        inv_alpha: Array,
+    ) !Array {
+        var h = try self.fc.forward(ctx, s);
+        defer h.deinit();
+        const b = h.shape()[0];
+        var h3 = try mlx.ops.reshape(ctx, h, &.{ b, 1, self.channels * 2 });
+        defer h3.deinit();
+        var gamma = try mlx.ops.slice(ctx, h3, &.{ 0, 0, 0 }, &.{ b, 1, self.channels }, &.{ 1, 1, 1 });
+        defer gamma.deinit();
+        var beta = try mlx.ops.slice(ctx, h3, &.{ 0, 0, self.channels }, &.{ b, 1, self.channels * 2 }, &.{ 1, 1, 1 });
+        defer beta.deinit();
+
+        var one_f32 = try Array.scalar(allocator, f32, 1.0);
+        defer one_f32.deinit();
+        var one = try mlx.ops.astype(ctx, one_f32, x.dtype());
+        defer one.deinit();
+        var scale = try mlx.ops.add(ctx, one, gamma);
+        defer scale.deinit();
+
+        if (ensureNormSnakeClosure(std.heap.c_allocator, ctx.stream.inner)) |cl| {
+            const ins = [_]Array{ x, scale, beta, alpha, inv_alpha };
+            if (cl.apply(&ins, allocator) catch null) |outs| {
+                defer allocator.free(outs);
+                if (outs.len == 1) return outs[0];
+                for (outs) |o| o.deinit();
+            }
+        }
+        var normed = try instanceNorm1dNlc(allocator, ctx, x, 1e-5);
+        defer normed.deinit();
+        var scaled = try mlx.ops.multiply(ctx, scale, normed);
+        defer scaled.deinit();
+        var adain = try mlx.ops.add(ctx, scaled, beta);
+        defer adain.deinit();
+        return try AdaINResBlock1.snake1d(ctx, adain, alpha, inv_alpha);
+    }
+
+    /// Fused AdaIN1d + LeakyReLU(0.2) via shapeless `mlx.compile`.
+    fn forwardNlcLeaky(self: *const AdaIN1d, allocator: std.mem.Allocator, ctx: EagerContext, x: Array, s: Array) !Array {
+        var h = try self.fc.forward(ctx, s);
+        defer h.deinit();
+        const b = h.shape()[0];
+        var h3 = try mlx.ops.reshape(ctx, h, &.{ b, 1, self.channels * 2 });
+        defer h3.deinit();
+        var gamma = try mlx.ops.slice(ctx, h3, &.{ 0, 0, 0 }, &.{ b, 1, self.channels }, &.{ 1, 1, 1 });
+        defer gamma.deinit();
+        var beta = try mlx.ops.slice(ctx, h3, &.{ 0, 0, self.channels }, &.{ b, 1, self.channels * 2 }, &.{ 1, 1, 1 });
+        defer beta.deinit();
+
+        var one_f32 = try Array.scalar(allocator, f32, 1.0);
+        defer one_f32.deinit();
+        var one = try mlx.ops.astype(ctx, one_f32, x.dtype());
+        defer one.deinit();
+        var scale = try mlx.ops.add(ctx, one, gamma);
+        defer scale.deinit();
+
+        if (ensureNormLeakyClosure(std.heap.c_allocator, ctx.stream.inner)) |cl| {
+            const ins = [_]Array{ x, scale, beta };
+            if (cl.apply(&ins, allocator) catch null) |outs| {
+                defer allocator.free(outs);
+                if (outs.len == 1) return outs[0];
+                for (outs) |o| o.deinit();
+            }
+        }
+        var normed = try instanceNorm1dNlc(allocator, ctx, x, 1e-5);
+        defer normed.deinit();
+        var scaled = try mlx.ops.multiply(ctx, scale, normed);
+        defer scaled.deinit();
+        var adain = try mlx.ops.add(ctx, scaled, beta);
+        defer adain.deinit();
+        return try mlx.activations.leakyRelu(ctx, adain, 0.2);
     }
 };
 
@@ -832,9 +1101,9 @@ const AdainResBlk1d = struct {
         const n2p = try std.fmt.allocPrint(allocator, "{s}.norm2", .{prefix});
         defer allocator.free(n2p);
 
-        var conv1 = try Conv1d.load(allocator, ctx, idx, c1p, 3, 1, 1, 1, 1, false);
+        var conv1 = try Conv1d.loadDtype(allocator, ctx, idx, c1p, 3, 1, 1, 1, 1, false, .bfloat16);
         errdefer conv1.deinit();
-        var conv2 = try Conv1d.load(allocator, ctx, idx, c2p, 3, 1, 1, 1, 1, false);
+        var conv2 = try Conv1d.loadDtype(allocator, ctx, idx, c2p, 3, 1, 1, 1, 1, false, .bfloat16);
         errdefer conv2.deinit();
         var norm1 = try AdaIN1d.load(allocator, ctx, idx, n1p, dim_in);
         errdefer norm1.deinit();
@@ -846,7 +1115,7 @@ const AdainResBlk1d = struct {
         if (dim_in != dim_out) {
             const sc_p = try std.fmt.allocPrint(allocator, "{s}.conv1x1", .{prefix});
             defer allocator.free(sc_p);
-            conv1x1 = try Conv1d.load(allocator, ctx, idx, sc_p, 1, 1, 0, 1, 1, false);
+            conv1x1 = try Conv1d.loadDtype(allocator, ctx, idx, sc_p, 1, 1, 0, 1, 1, false, .bfloat16);
         }
 
         var pool: ?Conv1d = null;
@@ -854,7 +1123,7 @@ const AdainResBlk1d = struct {
         if (upsample) {
             const pp = try std.fmt.allocPrint(allocator, "{s}.pool", .{prefix});
             defer allocator.free(pp);
-            pool = try Conv1d.load(allocator, ctx, idx, pp, 3, 2, 1, 1, @intCast(dim_in), true);
+            pool = try Conv1d.loadDtype(allocator, ctx, idx, pp, 3, 2, 1, 1, @intCast(dim_in), true, .bfloat16);
         }
 
         return .{
@@ -868,49 +1137,50 @@ const AdainResBlk1d = struct {
         };
     }
 
-    fn nearestUpsample2xNcl(ctx: EagerContext, x: Array) !Array {
+    fn nearestUpsample2xNlc(ctx: EagerContext, x: Array) !Array {
         const s = x.shape();
-        var x4 = try mlx.ops.reshape(ctx, x, &.{ s[0], s[1], s[2], 1 });
+        var x4 = try mlx.ops.reshape(ctx, x, &.{ s[0], s[1], 1, s[2] });
         defer x4.deinit();
-        var dup = try mlx.shape.concatenateAxis(ctx, &.{ x4, x4 }, 3);
+        var dup = try mlx.shape.concatenateAxis(ctx, &.{ x4, x4 }, 2);
         defer dup.deinit();
-        return try mlx.ops.reshape(ctx, dup, &.{ s[0], s[1], s[2] * 2 });
+        return try mlx.ops.reshape(ctx, dup, &.{ s[0], s[1] * 2, s[2] });
     }
 
-    fn forward(self: *const AdainResBlk1d, allocator: std.mem.Allocator, ctx: EagerContext, x_ncl: Array, s: Array) !Array {
+    /// Native NLC `[B, T, C]` (bfloat16) forward pass — zero layout transposes.
+    fn forwardNlc(self: *const AdainResBlk1d, allocator: std.mem.Allocator, ctx: EagerContext, x_nlc: Array, s: Array) !Array {
         // Shortcut branch
-        var sc = if (self.upsample) try nearestUpsample2xNcl(ctx, x_ncl) else try mlx.ops.copy(ctx, x_ncl);
+        var sc = if (self.upsample) try nearestUpsample2xNlc(ctx, x_nlc) else try mlx.ops.copy(ctx, x_nlc);
         defer sc.deinit();
-        var sc_out = if (self.conv1x1) |*c| try c.forwardNcl(ctx, sc) else try mlx.ops.copy(ctx, sc);
+        var sc_out = if (self.conv1x1) |*c| try c.forwardNlc(ctx, sc) else try mlx.ops.copy(ctx, sc);
         defer sc_out.deinit();
 
         // Residual branch
-        var h1 = try self.norm1.forward(allocator, ctx, x_ncl, s);
-        defer h1.deinit();
-        var a1 = try mlx.activations.leakyRelu(ctx, h1, 0.2);
+        var a1 = try self.norm1.forwardNlcLeaky(allocator, ctx, x_nlc, s);
         defer a1.deinit();
 
         var up = if (self.pool) |*p| blk: {
-            var up_raw = try p.forwardNcl(ctx, a1);
+            var up_raw = try p.forwardNlc(ctx, a1);
             defer up_raw.deinit();
-            var zero = try Array.scalar(allocator, f32, 0.0);
+            var zero_f32 = try Array.scalar(allocator, f32, 0.0);
+            defer zero_f32.deinit();
+            var zero = try mlx.ops.astype(ctx, zero_f32, up_raw.dtype());
             defer zero.deinit();
-            break :blk try mlx.shape.pad(ctx, up_raw, &.{2}, &.{1}, &.{0}, zero, "constant");
+            break :blk try mlx.shape.pad(ctx, up_raw, &.{1}, &.{1}, &.{0}, zero, "constant");
         } else try mlx.ops.copy(ctx, a1);
         defer up.deinit();
 
-        var c1 = try self.conv1.forwardNcl(ctx, up);
+        var c1 = try self.conv1.forwardNlc(ctx, up);
         defer c1.deinit();
-        var h2 = try self.norm2.forward(allocator, ctx, c1, s);
-        defer h2.deinit();
-        var a2 = try mlx.activations.leakyRelu(ctx, h2, 0.2);
+        var a2 = try self.norm2.forwardNlcLeaky(allocator, ctx, c1, s);
         defer a2.deinit();
-        var c2 = try self.conv2.forwardNcl(ctx, a2);
+        var c2 = try self.conv2.forwardNlc(ctx, a2);
         defer c2.deinit();
 
         var sum = try mlx.ops.add(ctx, c2, sc_out);
         defer sum.deinit();
-        var inv_sqrt2 = try Array.scalar(allocator, f32, 1.0 / @sqrt(@as(f32, 2.0)));
+        var inv_f32 = try Array.scalar(allocator, f32, 1.0 / @sqrt(@as(f32, 2.0)));
+        defer inv_f32.deinit();
+        var inv_sqrt2 = try mlx.ops.astype(ctx, inv_f32, sum.dtype());
         defer inv_sqrt2.deinit();
         return try mlx.ops.multiply(ctx, sum, inv_sqrt2);
     }
@@ -923,6 +1193,8 @@ const AdaINResBlock1 = struct {
     adain2: [3]AdaIN1d,
     alpha1: [3]Array,
     alpha2: [3]Array,
+    inv_alpha1: [3]Array,
+    inv_alpha2: [3]Array,
 
     fn deinit(self: *AdaINResBlock1) void {
         for (0..3) |i| {
@@ -932,6 +1204,8 @@ const AdaINResBlock1 = struct {
             self.adain2[i].deinit();
             self.alpha1[i].deinit();
             self.alpha2[i].deinit();
+            self.inv_alpha1[i].deinit();
+            self.inv_alpha2[i].deinit();
         }
     }
 
@@ -954,9 +1228,13 @@ const AdaINResBlock1 = struct {
                 blk.adain2[i].deinit();
                 blk.alpha1[i].deinit();
                 blk.alpha2[i].deinit();
+                blk.inv_alpha1[i].deinit();
+                blk.inv_alpha2[i].deinit();
             }
         }
         const k: i32 = @intCast(kernel_size);
+        var one = try Array.scalar(allocator, f32, 1.0);
+        defer one.deinit();
         for (0..3) |i| {
             const d: i32 = @intCast(dilations[i]);
             const pad1: i32 = @divTrunc(k * d - d, 2);
@@ -974,52 +1252,63 @@ const AdaINResBlock1 = struct {
             const a2p = try std.fmt.allocPrint(allocator, "{s}.alpha2.{d}", .{ prefix, i });
             defer allocator.free(a2p);
 
-            blk.convs1[i] = try Conv1d.load(allocator, ctx, idx, c1p, k, 1, pad1, d, 1, false);
-            blk.convs2[i] = try Conv1d.load(allocator, ctx, idx, c2p, k, 1, pad2, 1, 1, false);
+            blk.convs1[i] = try Conv1d.loadDtype(allocator, ctx, idx, c1p, k, 1, pad1, d, 1, false, .bfloat16);
+            blk.convs2[i] = try Conv1d.loadDtype(allocator, ctx, idx, c2p, k, 1, pad2, 1, 1, false, .bfloat16);
             blk.adain1[i] = try AdaIN1d.load(allocator, ctx, idx, n1p, channels);
             blk.adain2[i] = try AdaIN1d.load(allocator, ctx, idx, n2p, channels);
+
+            // Reshape `[1, C, 1]` -> `[1, 1, C]` for NLC layout and precompute `1 / alpha`.
             var a1_raw = try idx.loadTensor(a1p);
             defer a1_raw.deinit();
-            blk.alpha1[i] = try mlx.ops.astype(ctx, a1_raw, .float32);
+            var a1_f32 = try mlx.ops.astype(ctx, a1_raw, .float32);
+            defer a1_f32.deinit();
+            var a1_nlc = try mlx.ops.reshape(ctx, a1_f32, &.{ 1, 1, @intCast(channels) });
+            defer a1_nlc.deinit();
+            blk.alpha1[i] = try mlx.ops.astype(ctx, a1_nlc, .bfloat16);
+            var ia1_f32 = try mlx.ops.divide(ctx, one, a1_nlc);
+            defer ia1_f32.deinit();
+            blk.inv_alpha1[i] = try mlx.ops.astype(ctx, ia1_f32, .bfloat16);
+
             var a2_raw = try idx.loadTensor(a2p);
             defer a2_raw.deinit();
-            blk.alpha2[i] = try mlx.ops.astype(ctx, a2_raw, .float32);
+            var a2_f32 = try mlx.ops.astype(ctx, a2_raw, .float32);
+            defer a2_f32.deinit();
+            var a2_nlc = try mlx.ops.reshape(ctx, a2_f32, &.{ 1, 1, @intCast(channels) });
+            defer a2_nlc.deinit();
+            blk.alpha2[i] = try mlx.ops.astype(ctx, a2_nlc, .bfloat16);
+            var ia2_f32 = try mlx.ops.divide(ctx, one, a2_nlc);
+            defer ia2_f32.deinit();
+            blk.inv_alpha2[i] = try mlx.ops.astype(ctx, ia2_f32, .bfloat16);
+
             loaded += 1;
         }
         return blk;
     }
 
-    fn snake1d(allocator: std.mem.Allocator, ctx: EagerContext, x: Array, alpha: Array) !Array {
+    fn snake1d(ctx: EagerContext, x: Array, alpha: Array, inv_alpha: Array) !Array {
         var ax = try mlx.ops.multiply(ctx, alpha, x);
         defer ax.deinit();
         var s = try mlx.ops.sin(ctx, ax);
         defer s.deinit();
         var s2 = try mlx.ops.multiply(ctx, s, s);
         defer s2.deinit();
-        var one = try Array.scalar(allocator, f32, 1.0);
-        defer one.deinit();
-        var inv_a = try mlx.ops.divide(ctx, one, alpha);
-        defer inv_a.deinit();
-        var term = try mlx.ops.multiply(ctx, inv_a, s2);
+        var term = try mlx.ops.multiply(ctx, inv_alpha, s2);
         defer term.deinit();
         return try mlx.ops.add(ctx, x, term);
     }
 
-    fn forward(self: *const AdaINResBlock1, allocator: std.mem.Allocator, ctx: EagerContext, x_in: Array, s: Array) !Array {
+    /// Native NLC `[B, T, C]` (bfloat16) forward pass — eliminates 12 transposes per block.
+    fn forwardNlc(self: *const AdaINResBlock1, allocator: std.mem.Allocator, ctx: EagerContext, x_in: Array, s: Array) !Array {
         var x = try mlx.ops.copy(ctx, x_in);
         errdefer x.deinit();
         for (0..3) |i| {
-            var n1 = try self.adain1[i].forward(allocator, ctx, x, s);
-            defer n1.deinit();
-            var sn1 = try snake1d(allocator, ctx, n1, self.alpha1[i]);
+            var sn1 = try self.adain1[i].forwardNlcSnake(allocator, ctx, x, s, self.alpha1[i], self.inv_alpha1[i]);
             defer sn1.deinit();
-            var c1 = try self.convs1[i].forwardNcl(ctx, sn1);
+            var c1 = try self.convs1[i].forwardNlc(ctx, sn1);
             defer c1.deinit();
-            var n2 = try self.adain2[i].forward(allocator, ctx, c1, s);
-            defer n2.deinit();
-            var sn2 = try snake1d(allocator, ctx, n2, self.alpha2[i]);
+            var sn2 = try self.adain2[i].forwardNlcSnake(allocator, ctx, c1, s, self.alpha2[i], self.inv_alpha2[i]);
             defer sn2.deinit();
-            var c2 = try self.convs2[i].forwardNcl(ctx, sn2);
+            var c2 = try self.convs2[i].forwardNlc(ctx, sn2);
             defer c2.deinit();
             const next = try mlx.ops.add(ctx, x, c2);
             x.deinit();
@@ -1129,26 +1418,49 @@ pub fn istftOverlapAdd(
     @memset(out, 0.0);
     @memset(win_sum, 0.0);
 
-    // Precompute inverse real DFT cosine/sine tables for tiny n_fft = 20 (11 bins x 20 samples).
     const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(n_fft));
+    // Precompute scaled inverse real DFT basis `scale * inv_n * hann[n] * cos/sin(2*pi*k*n/n_fft)`
+    // and hoist `re[k]/im[k]` out of the `n` loop (80x fewer trig calls on CPU).
+    var cos_tab = try allocator.alloc(f32, n_fft * n_bins);
+    defer allocator.free(cos_tab);
+    var sin_tab = try allocator.alloc(f32, n_fft * n_bins);
+    defer allocator.free(sin_tab);
+    for (0..n_fft) |n| {
+        const w_scale = @as(f64, hann[n]) * inv_n;
+        for (0..n_bins) |k| {
+            const angle = 2.0 * std.math.pi * @as(f64, @floatFromInt(k * n)) * inv_n;
+            const scale: f64 = if (k == 0 or k == n_bins - 1) 1.0 else 2.0;
+            const s = scale * w_scale;
+            cos_tab[n * n_bins + k] = @floatCast(s * @cos(angle));
+            sin_tab[n * n_bins + k] = @floatCast(s * @sin(angle));
+        }
+    }
+
+    var re_buf = try allocator.alloc(f32, n_bins);
+    defer allocator.free(re_buf);
+    var im_buf = try allocator.alloc(f32, n_bins);
+    defer allocator.free(im_buf);
+    var win_sq = try allocator.alloc(f32, n_fft);
+    defer allocator.free(win_sq);
+    for (0..n_fft) |n| win_sq[n] = hann[n] * hann[n];
+
     for (0..n_frames) |t| {
         const base = t * hop;
+        for (0..n_bins) |k| {
+            const idx = k * n_frames + t;
+            const m = mag[idx];
+            const p = ph[idx];
+            re_buf[k] = m * @cos(p);
+            im_buf[k] = m * @sin(p);
+        }
         for (0..n_fft) |n| {
-            var acc: f64 = 0.0;
+            const row = n * n_bins;
+            var acc: f32 = 0.0;
             for (0..n_bins) |k| {
-                const idx = k * n_frames + t;
-                const m: f64 = mag[idx];
-                const p: f64 = ph[idx];
-                const re = m * @cos(p);
-                const im = m * @sin(p);
-                const angle = 2.0 * std.math.pi * @as(f64, @floatFromInt(k * n)) * inv_n;
-                const scale: f64 = if (k == 0 or k == n_bins - 1) 1.0 else 2.0;
-                acc += scale * (re * @cos(angle) - im * @sin(angle));
+                acc += re_buf[k] * cos_tab[row + k] - im_buf[k] * sin_tab[row + k];
             }
-            const sample: f32 = @floatCast(acc * inv_n);
-            const w = hann[n];
-            out[base + n] += sample * w;
-            win_sum[base + n] += w * w;
+            out[base + n] += acc;
+            win_sum[base + n] += win_sq[n];
         }
     }
 
@@ -1200,6 +1512,8 @@ pub const KokoroModel = struct {
     dec_asr_res: Conv1d,
     dec_blocks: [4]AdainResBlk1d,
     src_linear: Linear,
+    src_w: [9]f32,
+    src_b: f32,
     gen_ups: [2]Conv1d,
     gen_noise_convs: [2]Conv1d,
     gen_noise_res: [2]AdaINResBlock1,
@@ -1316,16 +1630,16 @@ pub const KokoroModel = struct {
             try AdainResBlk1d.load(allocator, ctx, &idx, "predictor.N.1", cfg.hidden_dim, cfg.hidden_dim / 2, true),
             try AdainResBlk1d.load(allocator, ctx, &idx, "predictor.N.2", cfg.hidden_dim / 2, cfg.hidden_dim / 2, false),
         };
-        var f0_proj = try Conv1d.load(allocator, ctx, &idx, "predictor.F0_proj", 1, 1, 0, 1, 1, false);
+        var f0_proj = try Conv1d.loadDtype(allocator, ctx, &idx, "predictor.F0_proj", 1, 1, 0, 1, 1, false, .bfloat16);
         errdefer f0_proj.deinit();
-        var n_proj = try Conv1d.load(allocator, ctx, &idx, "predictor.N_proj", 1, 1, 0, 1, 1, false);
+        var n_proj = try Conv1d.loadDtype(allocator, ctx, &idx, "predictor.N_proj", 1, 1, 0, 1, 1, false, .bfloat16);
         errdefer n_proj.deinit();
 
         // Decoder + iSTFTNet Generator
         const dec_encode = try AdainResBlk1d.load(allocator, ctx, &idx, "decoder.encode", cfg.hidden_dim + 2, 1024, false);
-        const dec_f0_conv = try Conv1d.load(allocator, ctx, &idx, "decoder.F0_conv", 3, 2, 1, 1, 1, false);
-        const dec_n_conv = try Conv1d.load(allocator, ctx, &idx, "decoder.N_conv", 3, 2, 1, 1, 1, false);
-        const dec_asr_res = try Conv1d.load(allocator, ctx, &idx, "decoder.asr_res.0", 1, 1, 0, 1, 1, false);
+        const dec_f0_conv = try Conv1d.loadDtype(allocator, ctx, &idx, "decoder.F0_conv", 3, 2, 1, 1, 1, false, .bfloat16);
+        const dec_n_conv = try Conv1d.loadDtype(allocator, ctx, &idx, "decoder.N_conv", 3, 2, 1, 1, 1, false, .bfloat16);
+        const dec_asr_res = try Conv1d.loadDtype(allocator, ctx, &idx, "decoder.asr_res.0", 1, 1, 0, 1, 1, false, .bfloat16);
         const dec_blocks = [4]AdainResBlk1d{
             try AdainResBlk1d.load(allocator, ctx, &idx, "decoder.decode.0", 1024 + 2 + 64, 1024, false),
             try AdainResBlk1d.load(allocator, ctx, &idx, "decoder.decode.1", 1024 + 2 + 64, 1024, false),
@@ -1335,7 +1649,7 @@ pub const KokoroModel = struct {
 
         const src_linear = try Linear.load(allocator, ctx, &idx, "decoder.generator.m_source.l_linear");
         const gen_ups = [2]Conv1d{
-            try Conv1d.load(
+            try Conv1d.loadDtype(
                 allocator,
                 ctx,
                 &idx,
@@ -1346,8 +1660,9 @@ pub const KokoroModel = struct {
                 1,
                 1,
                 true,
+                .bfloat16,
             ),
-            try Conv1d.load(
+            try Conv1d.loadDtype(
                 allocator,
                 ctx,
                 &idx,
@@ -1358,12 +1673,13 @@ pub const KokoroModel = struct {
                 1,
                 1,
                 true,
+                .bfloat16,
             ),
         };
         const stride_f0_0: i32 = @intCast(cfg.upsample_rates[1]);
         const gen_noise_convs = [2]Conv1d{
-            try Conv1d.load(allocator, ctx, &idx, "decoder.generator.noise_convs.0", stride_f0_0 * 2, stride_f0_0, @divTrunc(stride_f0_0 + 1, 2), 1, 1, false),
-            try Conv1d.load(allocator, ctx, &idx, "decoder.generator.noise_convs.1", 1, 1, 0, 1, 1, false),
+            try Conv1d.loadDtype(allocator, ctx, &idx, "decoder.generator.noise_convs.0", stride_f0_0 * 2, stride_f0_0, @divTrunc(stride_f0_0 + 1, 2), 1, 1, false, .bfloat16),
+            try Conv1d.loadDtype(allocator, ctx, &idx, "decoder.generator.noise_convs.1", 1, 1, 0, 1, 1, false, .bfloat16),
         };
         const ch0 = cfg.upsample_initial_channel / 2;
         const ch1 = cfg.upsample_initial_channel / 4;
@@ -1381,7 +1697,24 @@ pub const KokoroModel = struct {
                 gen_resblocks[ri] = try AdaINResBlock1.load(allocator, ctx, &idx, rp, ch, cfg.resblock_kernel_sizes[ki], cfg.resblock_dilations[ki]);
             }
         }
-        const gen_conv_post = try Conv1d.load(allocator, ctx, &idx, "decoder.generator.conv_post", 7, 1, 3, 1, 1, false);
+        const gen_conv_post = try Conv1d.loadDtype(allocator, ctx, &idx, "decoder.generator.conv_post", 7, 1, 3, 1, 1, false, .bfloat16);
+
+        // Cache 9-element SineGen linear combiner weights on CPU so harmonic
+        // excitation runs in one pass without a mid-pipeline GPU roundtrip.
+        var src_w_cont = try mlx.shape.contiguous(ctx, src_linear.weight_t);
+        defer src_w_cont.deinit();
+        try src_w_cont.eval();
+        var src_w = [_]f32{0.0} ** 9;
+        const sw_slice = try src_w_cont.dataSlice(f32);
+        const sw_n = @min(sw_slice.len, src_w.len);
+        @memcpy(src_w[0..sw_n], sw_slice[0..sw_n]);
+        var src_b: f32 = 0.0;
+        if (src_linear.bias) |b_arr| {
+            try b_arr.eval();
+            const sb_slice = try b_arr.dataSlice(f32);
+            if (sb_slice.len > 0) src_b = sb_slice[0];
+        }
+        g2p.warmup();
 
         return .{
             .allocator = allocator,
@@ -1409,6 +1742,8 @@ pub const KokoroModel = struct {
             .dec_asr_res = dec_asr_res,
             .dec_blocks = dec_blocks,
             .src_linear = src_linear,
+            .src_w = src_w,
+            .src_b = src_b,
             .gen_ups = gen_ups,
             .gen_noise_convs = gen_noise_convs,
             .gen_noise_res = gen_noise_res,
@@ -1515,39 +1850,42 @@ pub const KokoroModel = struct {
         var pred_aln = try Array.fromData(allocator, f32, aln_buf, &.{ 1, t_len, @intCast(total_frames) });
         defer pred_aln.deinit();
 
-        // 4. F0 & N prediction
-        var d_ncl = try mlx.ops.transposeAxes(ctx, d, &.{ 0, 2, 1 });
-        defer d_ncl.deinit();
-        var en = try mlx.ops.matmul(ctx, d_ncl, pred_aln);
-        defer en.deinit();
-        var en_nlc = try mlx.ops.transposeAxes(ctx, en, &.{ 0, 2, 1 });
+        // 4. F0 & N prediction (native NLC + bfloat16, zero NCL/NLC transposes)
+        var s_pred_bf16 = try mlx.ops.astype(ctx, s_pred, .bfloat16);
+        defer s_pred_bf16.deinit();
+        var s_dec_bf16 = try mlx.ops.astype(ctx, s_dec, .bfloat16);
+        defer s_dec_bf16.deinit();
+
+        var pred_aln_t = try mlx.ops.transposeAxes(ctx, pred_aln, &.{ 0, 2, 1 });
+        defer pred_aln_t.deinit();
+        var en_nlc = try mlx.ops.matmul(ctx, pred_aln_t, d);
         defer en_nlc.deinit();
         var shared_nlc = try self.pred_shared.forward(allocator, ctx, en_nlc);
         defer shared_nlc.deinit();
-        var shared_ncl = try mlx.ops.transposeAxes(ctx, shared_nlc, &.{ 0, 2, 1 });
-        defer shared_ncl.deinit();
+        var shared_bf16 = try mlx.ops.astype(ctx, shared_nlc, .bfloat16);
+        defer shared_bf16.deinit();
 
-        var f0 = try mlx.ops.copy(ctx, shared_ncl);
+        var f0 = try mlx.ops.copy(ctx, shared_bf16);
         defer f0.deinit();
         for (0..3) |i| {
-            const next = try self.f0_blocks[i].forward(allocator, ctx, f0, s_pred);
+            const next = try self.f0_blocks[i].forwardNlc(allocator, ctx, f0, s_pred_bf16);
             f0.deinit();
             f0 = next;
         }
-        var f0_curve_3d = try self.f0_proj.forwardNcl(ctx, f0);
-        defer f0_curve_3d.deinit();
+        var f0_curve_nlc = try self.f0_proj.forwardNlc(ctx, f0);
+        defer f0_curve_nlc.deinit();
 
-        var n_feat = try mlx.ops.copy(ctx, shared_ncl);
+        var n_feat = try mlx.ops.copy(ctx, shared_bf16);
         defer n_feat.deinit();
         for (0..3) |i| {
-            const next = try self.n_blocks[i].forward(allocator, ctx, n_feat, s_pred);
+            const next = try self.n_blocks[i].forwardNlc(allocator, ctx, n_feat, s_pred_bf16);
             n_feat.deinit();
             n_feat = next;
         }
-        var n_curve_3d = try self.n_proj.forwardNcl(ctx, n_feat);
-        defer n_curve_3d.deinit();
+        var n_curve_nlc = try self.n_proj.forwardNlc(ctx, n_feat);
+        defer n_curve_nlc.deinit();
 
-        // 5. TextEncoder -> asr [1, hidden_dim, F]
+        // 5. TextEncoder -> asr_nlc [1, F, hidden_dim]
         var ids_arr = try Array.fromData(allocator, u32, input_ids, &.{t_len});
         defer ids_arr.deinit();
         var te_e = try mlx.shape.takeAxis(ctx, self.te_emb, ids_arr, 0);
@@ -1565,41 +1903,43 @@ pub const KokoroModel = struct {
         }
         var te_lstm_out = try self.te_lstm.forward(allocator, ctx, te_h);
         defer te_lstm_out.deinit();
-        var t_en = try mlx.ops.transposeAxes(ctx, te_lstm_out, &.{ 0, 2, 1 });
-        defer t_en.deinit();
-        var asr = try mlx.ops.matmul(ctx, t_en, pred_aln);
-        defer asr.deinit();
+        var asr_f32 = try mlx.ops.matmul(ctx, pred_aln_t, te_lstm_out);
+        defer asr_f32.deinit();
+        var asr_nlc = try mlx.ops.astype(ctx, asr_f32, .bfloat16);
+        defer asr_nlc.deinit();
 
-        // 6. Decoder blocks
-        var f0_down = try self.dec_f0_conv.forwardNcl(ctx, f0_curve_3d);
+        // 6. Decoder blocks (native NLC + bfloat16)
+        var f0_down = try self.dec_f0_conv.forwardNlc(ctx, f0_curve_nlc);
         defer f0_down.deinit();
-        var n_down = try self.dec_n_conv.forwardNcl(ctx, n_curve_3d);
+        var n_down = try self.dec_n_conv.forwardNlc(ctx, n_curve_nlc);
         defer n_down.deinit();
 
-        var dec_in = try mlx.shape.concatenateAxis(ctx, &.{ asr, f0_down, n_down }, 1);
+        var dec_in = try mlx.shape.concatenateAxis(ctx, &.{ asr_nlc, f0_down, n_down }, 2);
         defer dec_in.deinit();
-        var x = try self.dec_encode.forward(allocator, ctx, dec_in, s_dec);
+        var x = try self.dec_encode.forwardNlc(allocator, ctx, dec_in, s_dec_bf16);
         defer x.deinit();
-        var asr_res = try self.dec_asr_res.forwardNcl(ctx, asr);
+        var asr_res = try self.dec_asr_res.forwardNlc(ctx, asr_nlc);
         defer asr_res.deinit();
 
         var concat_res = true;
         for (0..4) |i| {
             var blk_in = if (concat_res)
-                try mlx.shape.concatenateAxis(ctx, &.{ x, asr_res, f0_down, n_down }, 1)
+                try mlx.shape.concatenateAxis(ctx, &.{ x, asr_res, f0_down, n_down }, 2)
             else
                 try mlx.ops.copy(ctx, x);
             defer blk_in.deinit();
-            const next_x = try self.dec_blocks[i].forward(allocator, ctx, blk_in, s_dec);
+            const next_x = try self.dec_blocks[i].forwardNlc(allocator, ctx, blk_in, s_dec_bf16);
             x.deinit();
             x = next_x;
             if (self.dec_blocks[i].upsample) concat_res = false;
         }
 
-        // 7. iSTFTNet Generator: SineGen excitation + upsample/resblocks + iSTFT
+        // 7. iSTFTNet Generator: SineGen excitation + NLC bfloat16 upsample/resblocks + iSTFT
         const up_scale = self.cfg.upsample_rates[0] * self.cfg.upsample_rates[1] * self.cfg.gen_istft_hop_size;
-        try f0_curve_3d.eval();
-        const f0_slice = try f0_curve_3d.dataSlice(f32);
+        var f0_curve_f32 = try mlx.ops.astype(ctx, f0_curve_nlc, .float32);
+        defer f0_curve_f32.deinit();
+        try f0_curve_f32.eval();
+        const f0_slice = try f0_curve_f32.dataSlice(f32);
         const har_sig = try self.generateHarmonicExcitation(allocator, f0_slice, up_scale);
         defer allocator.free(har_sig);
 
@@ -1610,54 +1950,68 @@ pub const KokoroModel = struct {
         }
         var har_ncl = try mlx.shape.concatenateAxis(ctx, &.{ stft_har.mag, stft_har.phase }, 1);
         defer har_ncl.deinit();
+        var har_nlc_f32 = try mlx.ops.transposeAxes(ctx, har_ncl, &.{ 0, 2, 1 });
+        defer har_nlc_f32.deinit();
+        var har_nlc = try mlx.ops.astype(ctx, har_nlc_f32, .bfloat16);
+        defer har_nlc.deinit();
+
+        var inv3_f32 = try Array.scalar(allocator, f32, 1.0 / 3.0);
+        defer inv3_f32.deinit();
+        var inv3_bf16 = try mlx.ops.astype(ctx, inv3_f32, .bfloat16);
+        defer inv3_bf16.deinit();
+        var zero_f32 = try Array.scalar(allocator, f32, 0.0);
+        defer zero_f32.deinit();
+        var zero_bf16 = try mlx.ops.astype(ctx, zero_f32, .bfloat16);
+        defer zero_bf16.deinit();
 
         for (0..2) |ui| {
             var xl = try mlx.activations.leakyRelu(ctx, x, 0.1);
             defer xl.deinit();
-            var x_src0 = try self.gen_noise_convs[ui].forwardNcl(ctx, har_ncl);
+            var x_src0 = try self.gen_noise_convs[ui].forwardNlc(ctx, har_nlc);
             defer x_src0.deinit();
-            var x_src = try self.gen_noise_res[ui].forward(allocator, ctx, x_src0, s_dec);
+            var x_src = try self.gen_noise_res[ui].forwardNlc(allocator, ctx, x_src0, s_dec_bf16);
             defer x_src.deinit();
 
-            var x_up = try self.gen_ups[ui].forwardNcl(ctx, xl);
+            var x_up = try self.gen_ups[ui].forwardNlc(ctx, xl);
             defer x_up.deinit();
-            var x_up_pad = if (ui == 1) blk: {
-                var zero = try Array.scalar(allocator, f32, 0.0);
-                defer zero.deinit();
-                break :blk try mlx.shape.pad(ctx, x_up, &.{2}, &.{1}, &.{0}, zero, "constant");
-            } else try mlx.ops.copy(ctx, x_up);
+            var x_up_pad = if (ui == 1)
+                try mlx.shape.pad(ctx, x_up, &.{1}, &.{1}, &.{0}, zero_bf16, "constant")
+            else
+                try mlx.ops.copy(ctx, x_up);
             defer x_up_pad.deinit();
 
             // Align time length if reflection/upsample differs by 1 frame.
-            const t_min = @min(x_up_pad.shape()[2], x_src.shape()[2]);
-            var xu_crop = try mlx.ops.slice(ctx, x_up_pad, &.{ 0, 0, 0 }, &.{ 1, x_up_pad.shape()[1], t_min }, &.{ 1, 1, 1 });
+            const t_min = @min(x_up_pad.shape()[1], x_src.shape()[1]);
+            var xu_crop = try mlx.ops.slice(ctx, x_up_pad, &.{ 0, 0, 0 }, &.{ 1, t_min, x_up_pad.shape()[2] }, &.{ 1, 1, 1 });
             defer xu_crop.deinit();
-            var xs_crop = try mlx.ops.slice(ctx, x_src, &.{ 0, 0, 0 }, &.{ 1, x_src.shape()[1], t_min }, &.{ 1, 1, 1 });
+            var xs_crop = try mlx.ops.slice(ctx, x_src, &.{ 0, 0, 0 }, &.{ 1, t_min, x_src.shape()[2] }, &.{ 1, 1, 1 });
             defer xs_crop.deinit();
 
             var x_sum = try mlx.ops.add(ctx, xu_crop, xs_crop);
             defer x_sum.deinit();
 
-            var r0 = try self.gen_resblocks[ui * 3 + 0].forward(allocator, ctx, x_sum, s_dec);
+            var r0 = try self.gen_resblocks[ui * 3 + 0].forwardNlc(allocator, ctx, x_sum, s_dec_bf16);
             defer r0.deinit();
-            var r1 = try self.gen_resblocks[ui * 3 + 1].forward(allocator, ctx, x_sum, s_dec);
+            var r1 = try self.gen_resblocks[ui * 3 + 1].forwardNlc(allocator, ctx, x_sum, s_dec_bf16);
             defer r1.deinit();
-            var r2 = try self.gen_resblocks[ui * 3 + 2].forward(allocator, ctx, x_sum, s_dec);
+            var r2 = try self.gen_resblocks[ui * 3 + 2].forwardNlc(allocator, ctx, x_sum, s_dec_bf16);
             defer r2.deinit();
             var r01 = try mlx.ops.add(ctx, r0, r1);
             defer r01.deinit();
             var r_all = try mlx.ops.add(ctx, r01, r2);
             defer r_all.deinit();
-            var inv3 = try Array.scalar(allocator, f32, 1.0 / 3.0);
-            defer inv3.deinit();
-            const next_x = try mlx.ops.multiply(ctx, r_all, inv3);
+            const next_x = try mlx.ops.multiply(ctx, r_all, inv3_bf16);
             x.deinit();
             x = next_x;
         }
 
         var x_post_act = try mlx.activations.leakyRelu(ctx, x, 0.01);
         defer x_post_act.deinit();
-        var post = try self.gen_conv_post.forwardNcl(ctx, x_post_act);
+        var post_nlc = try self.gen_conv_post.forwardNlc(ctx, x_post_act);
+        defer post_nlc.deinit();
+        var post_ncl_bf16 = try mlx.ops.transposeAxes(ctx, post_nlc, &.{ 0, 2, 1 });
+        defer post_ncl_bf16.deinit();
+        var post = try mlx.ops.astype(ctx, post_ncl_bf16, .float32);
         defer post.deinit();
 
         const n_bins: i32 = @intCast(self.cfg.gen_istft_n_fft / 2 + 1);
@@ -1682,36 +2036,52 @@ pub const KokoroModel = struct {
     ) ![]f32 {
         const harmonics: usize = 9; // fundamental + 8 overtones
         const total = f0_frames.len * upsample_scale;
-        var sines = try allocator.alloc(f32, total * harmonics);
-        defer allocator.free(sines);
+        const out = try allocator.alloc(f32, total);
+        errdefer allocator.free(out);
 
         var phases = [_]f64{0.0} ** harmonics;
-        const sr: f64 = @floatFromInt(sample_rate);
+        var scaled_w: [harmonics]f64 = undefined;
+        for (0..harmonics) |h| scaled_w[h] = @as(f64, self.src_w[h]) * 0.1;
+        const bias: f64 = self.src_b;
+        const unvoiced_val: f32 = @floatCast(std.math.tanh(bias));
+        const two_pi_over_sr: f64 = (2.0 * std.math.pi) / @as(f64, @floatFromInt(sample_rate));
+
         for (0..f0_frames.len) |fi| {
             const f0_val: f64 = f0_frames[fi];
-            const voiced = f0_val > 10.0;
+            const base = fi * upsample_scale;
+            if (f0_val <= 10.0) {
+                @memset(out[base .. base + upsample_scale], unvoiced_val);
+                continue;
+            }
+            // Use complex phasor recurrence per frame (1 cos/sin per harmonic
+            // per frame instead of 300x per-sample @sin calls) and fuse
+            // `src_linear` + `tanh` inline without a GPU roundtrip.
+            var re: [harmonics]f64 = undefined;
+            var im: [harmonics]f64 = undefined;
+            var dc: [harmonics]f64 = undefined;
+            var ds: [harmonics]f64 = undefined;
+            for (0..harmonics) |h| {
+                const step = f0_val * @as(f64, @floatFromInt(h + 1)) * two_pi_over_sr;
+                const p0 = 2.0 * std.math.pi * phases[h];
+                re[h] = @cos(p0);
+                im[h] = @sin(p0);
+                dc[h] = @cos(step);
+                ds[h] = @sin(step);
+                phases[h] = @mod(phases[h] + f0_val * @as(f64, @floatFromInt(h + 1)) * @as(f64, @floatFromInt(upsample_scale)) / @as(f64, @floatFromInt(sample_rate)), 1.0);
+            }
             for (0..upsample_scale) |u| {
-                const t = fi * upsample_scale + u;
-                for (0..harmonics) |h| {
-                    if (voiced) {
-                        const freq = f0_val * @as(f64, @floatFromInt(h + 1));
-                        phases[h] = @mod(phases[h] + freq / sr, 1.0);
-                        sines[t * harmonics + h] = @floatCast(@sin(2.0 * std.math.pi * phases[h]) * 0.1);
-                    } else {
-                        sines[t * harmonics + h] = 0.0;
-                    }
+                var acc: f64 = bias;
+                inline for (0..harmonics) |h| {
+                    const next_re = re[h] * dc[h] - im[h] * ds[h];
+                    const next_im = im[h] * dc[h] + re[h] * ds[h];
+                    re[h] = next_re;
+                    im[h] = next_im;
+                    acc += next_im * scaled_w[h];
                 }
+                out[base + u] = @floatCast(std.math.tanh(acc));
             }
         }
-        var s_arr = try Array.fromData(allocator, f32, sines, &.{ @intCast(total), @intCast(harmonics) });
-        defer s_arr.deinit();
-        var merged = try self.src_linear.forward(self.ctx, s_arr);
-        defer merged.deinit();
-        var th = try mlx.ops.tanh(self.ctx, merged);
-        defer th.deinit();
-        try th.eval();
-        const slice = try th.dataSlice(f32);
-        return try allocator.dupe(f32, slice);
+        return out;
     }
 };
 
@@ -1781,6 +2151,10 @@ fn parseConfigAndVocab(
     }
 }
 
+var cached_voice_pack: ?Array = null;
+var cached_voice_key: [640]u8 = undefined;
+var cached_voice_key_len: usize = 0;
+
 fn loadVoiceStyle(
     allocator: std.mem.Allocator,
     ctx: EagerContext,
@@ -1789,25 +2163,42 @@ fn loadVoiceStyle(
     phoneme_len: usize,
 ) !Array {
     const mapped = mapOpenAiToKokoroVoice(voice_name);
-    const voice_file = try std.fmt.allocPrint(allocator, "{s}/voices/{s}.safetensors", .{ model_dir, mapped });
-    defer allocator.free(voice_file);
+    var key_buf: [640]u8 = undefined;
+    const key_s = std.fmt.bufPrint(&key_buf, "{s}|{s}", .{ model_dir, mapped }) catch "";
+    const hit = cached_voice_pack != null and key_s.len > 0 and
+        cached_voice_key_len == key_s.len and
+        std.mem.eql(u8, cached_voice_key[0..cached_voice_key_len], key_s);
+    if (!hit) {
+        const voice_file = try std.fmt.allocPrint(allocator, "{s}/voices/{s}.safetensors", .{ model_dir, mapped });
+        defer allocator.free(voice_file);
 
-    var idx = mlx.safetensors_reader.TensorIndex.init(allocator);
-    defer idx.deinit();
-    idx.addShard(voice_file) catch {
-        const fallback = try std.fmt.allocPrint(allocator, "{s}/voices/af_heart.safetensors", .{model_dir});
-        defer allocator.free(fallback);
-        try idx.addShard(fallback);
-    };
+        var idx = mlx.safetensors_reader.TensorIndex.init(allocator);
+        defer idx.deinit();
+        idx.addShard(voice_file) catch {
+            const fallback = try std.fmt.allocPrint(allocator, "{s}/voices/af_heart.safetensors", .{model_dir});
+            defer allocator.free(fallback);
+            try idx.addShard(fallback);
+        };
 
-    // Voice safetensors contain a single tensor of shape `[510, 1, 256]` (key "voice" or first key).
-    var key_it = idx.entries.keyIterator();
-    const key = key_it.next() orelse return error.VoiceTensorMissing;
-    var pack_raw = try idx.loadTensor(key.*);
-    defer pack_raw.deinit();
-    var pack = try mlx.ops.astype(ctx, pack_raw, .float32);
-    defer pack.deinit();
+        var key_it = idx.entries.keyIterator();
+        const key = key_it.next() orelse return error.VoiceTensorMissing;
+        var pack_raw = try idx.loadTensor(key.*);
+        defer pack_raw.deinit();
+        var pack = try mlx.ops.astype(ctx, pack_raw, .float32);
+        errdefer pack.deinit();
+        try pack.eval();
 
+        if (cached_voice_pack) |*old| old.deinit();
+        cached_voice_pack = pack;
+        if (key_s.len > 0 and key_s.len <= cached_voice_key.len) {
+            @memcpy(cached_voice_key[0..key_s.len], key_s);
+            cached_voice_key_len = key_s.len;
+        } else {
+            cached_voice_key_len = 0;
+        }
+    }
+
+    const pack = cached_voice_pack.?;
     const max_row: usize = @intCast(@max(@as(i32, 1), pack.shape()[0]) - 1);
     const row_idx: i32 = @intCast(@min(phoneme_len, max_row));
     var sliced = try mlx.ops.slice(ctx, pack, &.{ row_idx, 0, 0 }, &.{ row_idx + 1, 1, 256 }, &.{ 1, 1, 1 });

@@ -653,6 +653,36 @@ fn decodeAudioToMono16k(
 pub fn transcribe(allocator: std.mem.Allocator, io: std.Io, req: TranscribeRequest) !TranscribeResult {
     if (req.audio_bytes.len == 0) return error.EmptyInput;
 
+    const dur_sec: f64 = if (parseWav(req.audio_bytes)) |info| info.duration_sec else 0.0;
+    const lang_in = req.language orelse "en";
+
+    // Zero-disk fast path: native mlx-c Whisper handles 16-bit WAV directly from RAM.
+    if (runtime_config.sttCmd() == null) {
+        if (parseWav(req.audio_bytes)) |info| {
+            if (info.bits_per_sample == 16) {
+                if (resolveNativeSttDir(allocator, io)) |model_dir| {
+                    defer allocator.free(model_dir);
+                    const samples_16k = try mel_mod.pcm16ToMono16k(allocator, info.pcm, info.sample_rate, info.channels);
+                    defer allocator.free(samples_16k);
+                    const text = try whisper_mod.transcribeSamplesCached(
+                        allocator,
+                        io,
+                        model_dir,
+                        samples_16k,
+                        req.language,
+                        req.translate,
+                    );
+                    const eff_dur = if (dur_sec > 0.0) dur_sec else @as(f64, @floatFromInt(samples_16k.len)) / 16000.0;
+                    return .{
+                        .text = text,
+                        .language = try allocator.dupe(u8, lang_in),
+                        .duration_sec = eff_dur,
+                    };
+                }
+            }
+        }
+    }
+
     const ext_s = inferExt(req.filename);
     const in_path = try makeTmpPath(allocator, "stt_in", ext_s);
     defer {
@@ -660,9 +690,6 @@ pub fn transcribe(allocator: std.mem.Allocator, io: std.Io, req: TranscribeReque
         allocator.free(in_path);
     }
     try writeFileAll(in_path, req.audio_bytes);
-
-    const dur_sec: f64 = if (parseWav(req.audio_bytes)) |info| info.duration_sec else 0.0;
-    const lang_in = req.language orelse "en";
 
     if (runtime_config.sttCmd()) |cmd| {
         const task_s: []const u8 = if (req.translate) "translate" else "transcribe";

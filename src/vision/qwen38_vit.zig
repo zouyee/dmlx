@@ -221,11 +221,14 @@ fn blockCore(ctx: EagerContext, cfg: Qwen38VitConfig, blk: *const VitBlock, x: A
 // Closure.init, mirroring COMPILED_RMS_EPS in qwen38.zig). All 14 arrays
 // (x, rope freqs, 12 weights) are passed as INPUTS — nothing is captured.
 var compiled_block_cfg: Qwen38VitConfig = undefined;
+var compiled_block_stream: ?c.c.mlx_stream = null;
 
 fn vitBlockClosure(inputs: []const Array, allocator: std.mem.Allocator) error{MlxError}![]Array {
     if (inputs.len != 14) return error.MlxError;
-    const ctx = EagerContext.initWithStream(allocator, .{ .inner = c.c.mlx_default_gpu_stream_new() });
-    defer ctx.deinit();
+    const owns_stream = (compiled_block_stream == null);
+    const stream = compiled_block_stream orelse c.c.mlx_default_gpu_stream_new();
+    const ctx = EagerContext.initWithStream(allocator, .{ .inner = stream });
+    defer if (owns_stream) ctx.deinit();
     const blk = VitBlock{
         .norm1_w = inputs[2],
         .norm1_b = inputs[3],
@@ -249,8 +252,9 @@ fn vitBlockClosure(inputs: []const Array, allocator: std.mem.Allocator) error{Ml
 /// Build the mx.compile'd block. Shapeful (shapeless=false): the q/k/v
 /// ops.slice workaround derives its bounds from the input shape, which
 /// shapeless tracing cannot infer — one trace is cached per patch count N.
-fn compiledVitBlock(allocator: std.mem.Allocator, cfg: Qwen38VitConfig) !Closure {
+fn compiledVitBlock(allocator: std.mem.Allocator, cfg: Qwen38VitConfig, stream: c.c.mlx_stream) !Closure {
     compiled_block_cfg = cfg;
+    compiled_block_stream = stream;
     const base = try Closure.init(&vitBlockClosure, allocator);
     defer base.deinit();
     return compile_mod.compile(base, false);
@@ -577,7 +581,7 @@ pub const Qwen38Vit = struct {
     fn blockForwardMaybeCompiled(self: *Qwen38Vit, blk: *const VitBlock, x: Array, rope: Array) !Array {
         if (!self.compile_enabled or self.compile_failed) return self.blockForward(blk, x, rope);
         if (self.compiled_block == null) {
-            self.compiled_block = compiledVitBlock(self.allocator, self.cfg) catch |e| blk2: {
+            self.compiled_block = compiledVitBlock(self.allocator, self.cfg, self.ctx.stream.inner) catch |e| blk2: {
                 std.log.warn("qwen38_vit: mx.compile block build failed ({s}); using eager blocks", .{@errorName(e)});
                 self.compile_failed = true;
                 break :blk2 null;

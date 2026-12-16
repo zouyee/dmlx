@@ -18,6 +18,7 @@ const root = @import("../root.zig");
 const chat_template = root.tokenizer.chat_template;
 const generation_mod = @import("../generation.zig");
 const vision_prompt = @import("../vision_prompt.zig");
+const qwen38_preprocess = @import("../vision/qwen38_preprocess.zig");
 const engine = @import("../engine/root.zig");
 const state_mod = @import("state.zig");
 const ws = @import("websocket.zig");
@@ -225,6 +226,16 @@ const RealtimeSession = struct {
     }
 };
 
+fn realtimeMaxPixels() i64 {
+    if (std.c.getenv("DMLX_REALTIME_MAX_PIXELS")) |raw| {
+        const s = std.mem.span(raw);
+        if (std.fmt.parseInt(i64, s, 10)) |v| {
+            if (v >= qwen38_preprocess.MIN_PIXELS) return v;
+        } else |_| {}
+    }
+    return qwen38_preprocess.REALTIME_MAX_PIXELS;
+}
+
 fn monotonicNs() u64 {
     return std.c.mach_absolute_time() * 125 / 3;
 }
@@ -268,6 +279,8 @@ fn buildTurnPrompt(
 
     if (use_img_bytes) |img_bytes| {
         const vops = state.vtable.vision orelse return error.VisionNotSupported;
+        qwen38_preprocess.setMaxPixelsOverride(realtimeMaxPixels());
+        defer qwen38_preprocess.setMaxPixelsOverride(null);
         const res = try session.vision_cache.getOrEncode(allocator, state.ctx, vops, state.vtable.ptr, img_bytes);
         vision_ms = res.encode_ms;
         vision_cached = res.cached;
@@ -527,7 +540,11 @@ fn emitSpeechSegment(
         };
         audio_emitted.* = true;
         off += step;
-        var cev = proto.pollClientEvent(allocator, io, fd, ws_reader, 0);
+        // Pace chunk writes slightly (~18ms per ~85ms audio chunk -> ~4.7x realtime)
+        // when server_vad barge-in is active so client voice interruptions cancel
+        // playback mid-utterance instead of arriving after all chunks have drained.
+        const poll_ms: u64 = if (session.vad_enabled and session.vad_interrupt_response and off < sp.bytes.len) 18 else 0;
+        var cev = proto.pollClientEvent(allocator, io, fd, ws_reader, poll_ms);
         defer cev.deinit(allocator);
         handleMidStreamClientEvent(allocator, io, fd, session, &cev, cancelled, peer_closed, req);
     }
@@ -711,8 +728,13 @@ fn runRealtimeResponse(
     defer allocator.free(spoken_text);
 
     if (!cancelled and !peer_closed.* and session.audio_output and spoken_text.len > 0) {
-        const tail_start = if (emitted_tool_calls > 0) 0 else @min(tts_cursor, spoken_text.len);
-        if (tail_start < spoken_text.len) {
+        var seg_pos = if (emitted_tool_calls > 0) 0 else @min(tts_cursor, spoken_text.len);
+        // Synthesize and stream one sentence at a time after LLM decode finishes:
+        // zero GPU contention with Qwen4 Metal verify, ~2-3x lower first_audio_ms
+        // on multi-sentence replies, and trailing sentences are skipped on barge-in.
+        while (seg_pos < spoken_text.len and !cancelled and !peer_closed.*) {
+            const rem = spoken_text[seg_pos..];
+            const step_len = findSentenceBoundary(rem, 12) orelse rem.len;
             emitSpeechSegment(
                 allocator,
                 io,
@@ -720,12 +742,13 @@ fn runRealtimeResponse(
                 ws_reader,
                 session,
                 resp_id,
-                spoken_text[tail_start..],
+                rem[0..step_len],
                 &cancelled,
                 peer_closed,
                 &audio_emitted,
                 null,
             );
+            seg_pos += step_len;
         }
         const trimmed_speech = std.mem.trim(u8, spoken_text, " \t\r\n");
         if (audio_emitted and !peer_closed.*) {
@@ -828,6 +851,8 @@ pub fn handleRealtimeConnection(
                 if (session.ingestItem(it)) {
                     if (session.pending_image) |img| {
                         if (state.vtable.vision) |vops| {
+                            qwen38_preprocess.setMaxPixelsOverride(realtimeMaxPixels());
+                            defer qwen38_preprocess.setMaxPixelsOverride(null);
                             session.vision_cache.preEncode(allocator, state.ctx, vops, state.vtable.ptr, img);
                         }
                     }

@@ -183,6 +183,9 @@ pub const VisionFeatureCache = struct {
             return;
         };
         defer proc.deinit(allocator);
+        proc.data.features.eval() catch |err| {
+            std.log.debug("[VisionFeatureCache] eager ViT eval skipped: {}", .{err});
+        };
         self.put(allocator, hash, img_bytes.len, &proc) catch |err| {
             std.log.debug("[VisionFeatureCache] eager cache put skipped: {}", .{err});
         };
