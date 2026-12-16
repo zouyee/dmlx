@@ -1585,7 +1585,7 @@ pub const Qwen4ServingModel = struct {
         return true;
     }
 
-    fn ensureNativeVerify(self: *Qwen4ServingModel, tap_ids: ?[]const usize) ?*qwen4_nv.Qwen4NativeEngine {
+    pub fn ensureNativeVerify(self: *Qwen4ServingModel, tap_ids: ?[]const usize) ?*qwen4_nv.Qwen4NativeEngine {
         if (self.native_verify_broken) return null;
         if (self.native_verify) |nv| return nv;
         if (comptime builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) {
@@ -1897,30 +1897,78 @@ pub const Qwen4ServingModel = struct {
         var any_paged = false;
         var gi: usize = 0;
         var fi: usize = 0;
+        if (!self.native_states_evaled) {
+            const eval_vec = c.c.mlx_vector_array_new();
+            defer _ = c.c.mlx_vector_array_free(eval_vec);
+            var eval_count: usize = 0;
+            if (ple_st.conv_state) |*pcs| {
+                const cp = try shape_mod.contiguous(self.ctx, pcs.*);
+                pcs.deinit();
+                pcs.* = cp;
+                _ = c.c.mlx_vector_array_append_value(eval_vec, pcs.inner);
+                eval_count += 1;
+            }
+            for (self.layers, 0..) |*layer, li| {
+                const st = &self.states[li];
+                switch (layer.mixer) {
+                    .linear => |*lin| {
+                        if (st.gdn.conv_state == null) {
+                            st.gdn.conv_state = try Array.zeros(self.allocator, &[_]i32{ 1, 3, lin.qkv_dim }, .bfloat16);
+                        }
+                        if (st.gdn.ssm_state == null) {
+                            st.gdn.ssm_state = try Array.zeros(self.allocator, &[_]i32{ 1, lin.hv, lin.dv, lin.dk }, .float32);
+                        }
+                        if (st.gdn.conv_state) |*gcs| {
+                            const cp = try shape_mod.contiguous(self.ctx, gcs.*);
+                            gcs.deinit();
+                            gcs.* = cp;
+                            _ = c.c.mlx_vector_array_append_value(eval_vec, gcs.inner);
+                            eval_count += 1;
+                        }
+                        if (st.gdn.ssm_state) |*gss| {
+                            const cp = try shape_mod.contiguous(self.ctx, gss.*);
+                            gss.deinit();
+                            gss.* = cp;
+                            _ = c.c.mlx_vector_array_append_value(eval_vec, gss.inner);
+                            eval_count += 1;
+                        }
+                    },
+                    .full => |*fa| {
+                        if (pagedKvConfig() == null) {
+                            _ = try st.full.ensureTailCap(self.allocator, self.ctx, fa.n_kv_heads, fa.head_dim, t_i32, .bfloat16);
+                            if (st.full.k_cache) |kc| {
+                                _ = c.c.mlx_vector_array_append_value(eval_vec, kc.inner);
+                                eval_count += 1;
+                            }
+                            if (st.full.v_cache) |vc| {
+                                _ = c.c.mlx_vector_array_append_value(eval_vec, vc.inner);
+                                eval_count += 1;
+                            }
+                            if (st.full.prefix_k) |pk| {
+                                _ = c.c.mlx_vector_array_append_value(eval_vec, pk.inner);
+                                eval_count += 1;
+                            }
+                            if (st.full.prefix_v) |pv| {
+                                _ = c.c.mlx_vector_array_append_value(eval_vec, pv.inner);
+                                eval_count += 1;
+                            }
+                        }
+                    },
+                }
+            }
+            if (eval_count > 0) try c.check(c.c.mlx_eval(eval_vec));
+        }
+
         for (self.layers, 0..) |*layer, li| {
             const st = &self.states[li];
             switch (layer.mixer) {
                 .linear => |*lin| {
                     if (st.gdn.conv_state == null) {
                         st.gdn.conv_state = try Array.zeros(self.allocator, &[_]i32{ 1, 3, lin.qkv_dim }, .bfloat16);
-                        self.native_states_evaled = false;
+                        try st.gdn.conv_state.?.eval();
                     }
                     if (st.gdn.ssm_state == null) {
                         st.gdn.ssm_state = try Array.zeros(self.allocator, &[_]i32{ 1, lin.hv, lin.dv, lin.dk }, .float32);
-                        self.native_states_evaled = false;
-                    }
-                    if (!self.native_states_evaled) {
-                        if (st.gdn.conv_state) |*gcs| {
-                            const cp = try shape_mod.contiguous(self.ctx, gcs.*);
-                            gcs.deinit();
-                            gcs.* = cp;
-                        }
-                        if (st.gdn.ssm_state) |*gss| {
-                            const cp = try shape_mod.contiguous(self.ctx, gss.*);
-                            gss.deinit();
-                            gss.* = cp;
-                        }
-                        try st.gdn.conv_state.?.eval();
                         try st.gdn.ssm_state.?.eval();
                     }
                     gdn_views[gi] = .{
@@ -1970,12 +2018,9 @@ pub const Qwen4ServingModel = struct {
                         }
                     } else {
                         const grew = try st.full.ensureTailCap(self.allocator, self.ctx, fa.n_kv_heads, fa.head_dim, t_i32, .bfloat16);
-                        if (grew) self.native_states_evaled = false;
-                        if (!self.native_states_evaled) {
+                        if (grew) {
                             try st.full.k_cache.?.eval();
                             try st.full.v_cache.?.eval();
-                            if (st.full.prefix_k) |pk| try pk.eval();
-                            if (st.full.prefix_v) |pv| try pv.eval();
                         }
                     }
                     var qsa_n_comp: i32 = 0;
@@ -2056,15 +2101,7 @@ pub const Qwen4ServingModel = struct {
                 },
             }
         }
-        if (!self.native_states_evaled) {
-            if (ple_st.conv_state) |*pcs| {
-                const cp = try shape_mod.contiguous(self.ctx, pcs.*);
-                pcs.deinit();
-                pcs.* = cp;
-            }
-            try ple_st.conv_state.?.eval();
-            self.native_states_evaled = true;
-        }
+        self.native_states_evaled = true;
 
         const vinp: qwen4_nv.Qwen4VerifyInputs = .{
             .embed_bf16 = &embed_bf16,

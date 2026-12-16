@@ -421,12 +421,112 @@ pub const ResidualAttentionBlock = struct {
     }
 };
 
+const Closure = mlx.closure.Closure;
+
+var whisper_enc_stream: ?mlx.c.c.mlx_stream = null;
+
+/// Compiled single Whisper encoder block (`batch = 1`, `head_dim = 64`,
+/// unquantized weights) bound to `WhisperModel.ctx`'s dedicated GPU stream.
+/// Uses 2D `[T, D]` activations for fused `ops.addmm` and lets `mlx.compile`
+/// fuse GELU + residual adds across all 32 layers.
+fn encBlockClosureBody(inputs: []const Array, allocator: std.mem.Allocator) error{MlxError}![]Array {
+    if (inputs.len != 16) return error.MlxError;
+    const stream = whisper_enc_stream orelse return error.MlxError;
+    const ctx = EagerContext.initWithStream(allocator, .{ .inner = stream });
+
+    const x_in = inputs[0];
+    const ln1_w = inputs[1];
+    const ln1_b = inputs[2];
+    const q_w = inputs[3];
+    const q_b = inputs[4];
+    const k_w = inputs[5];
+    const v_w = inputs[6];
+    const v_b = inputs[7];
+    const o_w = inputs[8];
+    const o_b = inputs[9];
+    const ln2_w = inputs[10];
+    const ln2_b = inputs[11];
+    const m1_w = inputs[12];
+    const m1_b = inputs[13];
+    const m2_w = inputs[14];
+    const m2_b = inputs[15];
+
+    const xs = x_in.shape();
+    const b = xs[0];
+    const t = xs[1];
+    const d = xs[2];
+    if (b != 1) return error.MlxError;
+    const hd: i32 = 64;
+    const nh: i32 = @divExact(d, hd);
+
+    var x_2d = mlx.ops.reshape(ctx, x_in, &.{ t, d }) catch return error.MlxError;
+    defer x_2d.deinit();
+
+    var ln1 = mlx.fast.layerNorm(ctx, x_2d, ln1_w, ln1_b, 1e-5) catch return error.MlxError;
+    defer ln1.deinit();
+
+    var q_lin = mlx.ops.addmm(ctx, q_b, ln1, q_w, 1.0, 1.0) catch return error.MlxError;
+    defer q_lin.deinit();
+    var k_lin = mlx.ops.matmul(ctx, ln1, k_w) catch return error.MlxError;
+    defer k_lin.deinit();
+    var v_lin = mlx.ops.addmm(ctx, v_b, ln1, v_w, 1.0, 1.0) catch return error.MlxError;
+    defer v_lin.deinit();
+
+    var q_r = mlx.ops.reshape(ctx, q_lin, &.{ 1, t, nh, hd }) catch return error.MlxError;
+    defer q_r.deinit();
+    var q = mlx.ops.transposeAxes(ctx, q_r, &.{ 0, 2, 1, 3 }) catch return error.MlxError;
+    defer q.deinit();
+
+    var k_r = mlx.ops.reshape(ctx, k_lin, &.{ 1, t, nh, hd }) catch return error.MlxError;
+    defer k_r.deinit();
+    var k = mlx.ops.transposeAxes(ctx, k_r, &.{ 0, 2, 1, 3 }) catch return error.MlxError;
+    defer k.deinit();
+
+    var v_r = mlx.ops.reshape(ctx, v_lin, &.{ 1, t, nh, hd }) catch return error.MlxError;
+    defer v_r.deinit();
+    var v = mlx.ops.transposeAxes(ctx, v_r, &.{ 0, 2, 1, 3 }) catch return error.MlxError;
+    defer v.deinit();
+
+    const scale: f32 = 1.0 / @sqrt(@as(f32, 64.0));
+    var attn = mlx.fast.scaledDotProductAttention(ctx, q, k, v, scale, "", null, null) catch return error.MlxError;
+    defer attn.deinit();
+    var attn_t = mlx.ops.transposeAxes(ctx, attn, &.{ 0, 2, 1, 3 }) catch return error.MlxError;
+    defer attn_t.deinit();
+    var merged = mlx.ops.reshape(ctx, attn_t, &.{ t, d }) catch return error.MlxError;
+    defer merged.deinit();
+    var sa = mlx.ops.addmm(ctx, o_b, merged, o_w, 1.0, 1.0) catch return error.MlxError;
+    defer sa.deinit();
+
+    var h = mlx.ops.add(ctx, x_2d, sa) catch return error.MlxError;
+    defer h.deinit();
+
+    var ln2 = mlx.fast.layerNorm(ctx, h, ln2_w, ln2_b, 1e-5) catch return error.MlxError;
+    defer ln2.deinit();
+    var m1 = mlx.ops.addmm(ctx, m1_b, ln2, m1_w, 1.0, 1.0) catch return error.MlxError;
+    defer m1.deinit();
+    var act = mlx.activations.gelu(ctx, m1) catch return error.MlxError;
+    defer act.deinit();
+    var m2 = mlx.ops.addmm(ctx, m2_b, act, m2_w, 1.0, 1.0) catch return error.MlxError;
+    defer m2.deinit();
+    var out_2d = mlx.ops.add(ctx, h, m2) catch return error.MlxError;
+    defer out_2d.deinit();
+    const out_arr = mlx.ops.reshape(ctx, out_2d, &.{ 1, t, d }) catch return error.MlxError;
+
+    const out = allocator.alloc(Array, 1) catch {
+        out_arr.deinit();
+        return error.MlxError;
+    };
+    out[0] = out_arr;
+    return out;
+}
+
 pub const WhisperModel = struct {
     allocator: std.mem.Allocator,
     cfg: WhisperConfig,
     ctx: EagerContext,
     dtype: mlx.Dtype,
     owns_ctx: bool = false,
+    enc_block_closure: ?Closure = null,
 
     // Audio encoder
     conv1_w: Array,
@@ -475,6 +575,7 @@ pub const WhisperModel = struct {
         var it = self.lang_tokens.keyIterator();
         while (it.next()) |k| self.allocator.free(k.*);
         self.lang_tokens.deinit();
+        if (self.enc_block_closure) |*cl| cl.deinit();
         if (self.owns_ctx) freeCtx(self.ctx);
     }
 
@@ -605,6 +706,13 @@ pub const WhisperModel = struct {
         } else |_| {
             bpe.deinit();
         }
+        if (cfg.n_audio_state == cfg.n_audio_head * 64) {
+            whisper_enc_stream = ctx.stream.inner;
+            if (Closure.init(&encBlockClosureBody, allocator) catch null) |base| {
+                defer base.deinit();
+                model.enc_block_closure = mlx.compile.compile(base, false) catch null;
+            }
+        }
         return model;
     }
 
@@ -674,10 +782,55 @@ pub const WhisperModel = struct {
         var g2 = try mlx.activations.gelu(self.ctx, c2b);
         defer g2.deinit();
 
-        var h = try mlx.ops.add(self.ctx, g2, self.enc_pos_emb);
+        const seq_len = g2.shape()[1];
+        var pos_slice = if (seq_len < self.enc_pos_emb.shape()[0])
+            try mlx.ops.slice(self.ctx, self.enc_pos_emb, &.{ 0, 0 }, &.{ seq_len, @intCast(self.cfg.n_audio_state) }, &.{ 1, 1 })
+        else
+            null;
+        defer if (pos_slice) |*ps| ps.deinit();
+        const pos_use = pos_slice orelse self.enc_pos_emb;
+
+        var h = try mlx.ops.add(self.ctx, g2, pos_use);
         errdefer h.deinit();
 
         for (self.enc_blocks) |*blk| {
+            const can_compile = self.enc_block_closure != null and
+                blk.attn.query.quant == null and
+                blk.attn.query.bias != null and
+                blk.attn.key.bias == null and
+                blk.attn.value.bias != null and
+                blk.attn.out.bias != null and
+                blk.mlp1.bias != null and
+                blk.mlp2.bias != null;
+            if (can_compile) {
+                const ins = [_]Array{
+                    h,
+                    blk.attn_ln.weight,
+                    blk.attn_ln.bias,
+                    blk.attn.query.weight_t.?,
+                    blk.attn.query.bias.?,
+                    blk.attn.key.weight_t.?,
+                    blk.attn.value.weight_t.?,
+                    blk.attn.value.bias.?,
+                    blk.attn.out.weight_t.?,
+                    blk.attn.out.bias.?,
+                    blk.mlp_ln.weight,
+                    blk.mlp_ln.bias,
+                    blk.mlp1.weight_t.?,
+                    blk.mlp1.bias.?,
+                    blk.mlp2.weight_t.?,
+                    blk.mlp2.bias.?,
+                };
+                if (self.enc_block_closure.?.apply(&ins, self.allocator) catch null) |outs| {
+                    defer self.allocator.free(outs);
+                    if (outs.len == 1) {
+                        h.deinit();
+                        h = outs[0];
+                        continue;
+                    }
+                    for (outs) |o| o.deinit();
+                }
+            }
             const next = try blk.forward(self.ctx, h, false, null, null, null, null);
             h.deinit();
             h = next;
@@ -834,7 +987,13 @@ pub const WhisperModel = struct {
             const chunk = samples_16k[chunk_start..chunk_end];
             chunk_start = chunk_end;
 
-            var mel = try mel_mod.computeLogMelSpectrogram(allocator, self.ctx, chunk, self.cfg.n_mels);
+            const target_frames: usize = if (chunk.len <= 4 * mel_mod.sample_rate)
+                768
+            else if (chunk.len <= 10 * mel_mod.sample_rate)
+                1536
+            else
+                mel_mod.n_frames;
+            var mel = try mel_mod.computeLogMelSpectrogramFrames(allocator, self.ctx, chunk, self.cfg.n_mels, target_frames);
             defer mel.deinit();
             var audio_feats = try self.encode(mel);
             defer audio_feats.deinit();

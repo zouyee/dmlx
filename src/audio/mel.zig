@@ -57,12 +57,91 @@ pub fn pcm16ToMono16k(
     const out = try allocator.alloc(f32, dst_frames);
     errdefer allocator.free(out);
 
-    for (0..dst_frames) |i| {
-        const src_pos = @as(f64, @floatFromInt(i)) * ratio;
-        const idx0: usize = @min(src_frames - 1, @as(usize, @intFromFloat(@floor(src_pos))));
-        const idx1: usize = @min(src_frames - 1, idx0 + 1);
-        const frac: f32 = @floatCast(src_pos - @floor(src_pos));
-        out[i] = mono[idx0] * (1.0 - frac) + mono[idx1] * frac;
+    if (src_sample_rate == 24000 and sample_rate == 16000) {
+        // Exact 3:2 downsampling with precomputed 2-phase 17-tap Hann-windowed sinc
+        // (0 runtime trig calls; eliminates 8-12 kHz aliasing into Whisper's sibilant band).
+        const half_taps: i64 = 8;
+        const cutoff: f64 = 2.0 / 3.0;
+        const win_radius: f64 = 8.0;
+        const tables = comptime blk: {
+            var t: [2][17]f32 = undefined;
+            const fracs = [2]f64{ 0.0, 0.5 };
+            for (0..2) |p| {
+                var w_sum: f64 = 0.0;
+                var raw: [17]f64 = undefined;
+                for (0..17) |idx| {
+                    const k: i64 = @as(i64, @intCast(idx)) - half_taps;
+                    const d = fracs[p] - @as(f64, @floatFromInt(k));
+                    if (@abs(d) >= win_radius) {
+                        raw[idx] = 0.0;
+                    } else {
+                        const x = d * cutoff;
+                        const sinc = if (@abs(x) < 1e-8) 1.0 else @sin(std.math.pi * x) / (std.math.pi * x);
+                        const hann = 0.5 * (1.0 + @cos(std.math.pi * d / win_radius));
+                        raw[idx] = sinc * hann;
+                    }
+                    w_sum += raw[idx];
+                }
+                for (0..17) |idx| t[p][idx] = @floatCast(raw[idx] / w_sum);
+            }
+            break :blk t;
+        };
+        const src_len_i: i64 = @intCast(src_frames);
+        for (0..dst_frames) |i| {
+            const c_idx: i64 = @intCast((i * 3) / 2);
+            const phase: usize = i & 1;
+            const coeffs = &tables[phase];
+            var sum: f32 = 0.0;
+            if (c_idx >= half_taps and c_idx + half_taps < src_len_i) {
+                const base: usize = @intCast(c_idx - half_taps);
+                for (0..17) |idx| sum += mono[base + idx] * coeffs[idx];
+                out[i] = sum;
+            } else {
+                var w_sum: f32 = 0.0;
+                for (0..17) |idx| {
+                    const s_idx = c_idx + @as(i64, @intCast(idx)) - half_taps;
+                    if (s_idx < 0 or s_idx >= src_len_i) continue;
+                    sum += mono[@intCast(s_idx)] * coeffs[idx];
+                    w_sum += coeffs[idx];
+                }
+                out[i] = if (w_sum > 1e-6) sum / w_sum else 0.0;
+            }
+        }
+    } else if (src_sample_rate > sample_rate) {
+        // Windowed-sinc anti-aliasing resampler (17 taps) prevents high-frequency
+        // fold-back into Whisper's 4-8 kHz sibilant band when downsampling.
+        const half_taps: i64 = 8;
+        const cutoff: f64 = 1.0 / ratio;
+        const win_radius: f64 = @as(f64, @floatFromInt(half_taps));
+        const src_len_i: i64 = @intCast(src_frames);
+        for (0..dst_frames) |i| {
+            const center = @as(f64, @floatFromInt(i)) * ratio;
+            const c_idx: i64 = @intFromFloat(@floor(center));
+            var sum: f64 = 0.0;
+            var w_sum: f64 = 0.0;
+            var k: i64 = -half_taps;
+            while (k <= half_taps) : (k += 1) {
+                const s_idx = c_idx + k;
+                if (s_idx < 0 or s_idx >= src_len_i) continue;
+                const d = center - @as(f64, @floatFromInt(s_idx));
+                if (@abs(d) >= win_radius) continue;
+                const x = d * cutoff;
+                const sinc = if (@abs(x) < 1e-8) 1.0 else @sin(std.math.pi * x) / (std.math.pi * x);
+                const hann = 0.5 * (1.0 + @cos(std.math.pi * d / win_radius));
+                const w = sinc * hann;
+                sum += @as(f64, mono[@intCast(s_idx)]) * w;
+                w_sum += w;
+            }
+            out[i] = if (w_sum > 1e-9) @floatCast(sum / w_sum) else 0.0;
+        }
+    } else {
+        for (0..dst_frames) |i| {
+            const src_pos = @as(f64, @floatFromInt(i)) * ratio;
+            const idx0: usize = @min(src_frames - 1, @as(usize, @intFromFloat(@floor(src_pos))));
+            const idx1: usize = @min(src_frames - 1, idx0 + 1);
+            const frac: f32 = @floatCast(src_pos - @floor(src_pos));
+            out[i] = mono[idx0] * (1.0 - frac) + mono[idx1] * frac;
+        }
     }
     return out;
 }
@@ -141,34 +220,57 @@ pub fn computeLogMelSpectrogram(
     samples_16k: []const f32,
     n_mels: usize,
 ) !Array {
+    return computeLogMelSpectrogramFrames(allocator, ctx, samples_16k, n_mels, n_frames);
+}
+
+/// Compute Whisper log-Mel spectrogram padded to `target_frames` (must be even, <= 3000).
+pub fn computeLogMelSpectrogramFrames(
+    allocator: std.mem.Allocator,
+    ctx: EagerContext,
+    samples_16k: []const f32,
+    n_mels: usize,
+    target_frames: usize,
+) !Array {
+    const out_frames = @min(n_frames, @max(@as(usize, 2), target_frames));
     const pad: usize = n_fft / 2; // 200
-    const padded_len: usize = chunk_samples + 2 * pad;
-    var padded = try allocator.alloc(f32, padded_len);
+    const copy_n = @min(samples_16k.len, chunk_samples);
+    // Compute STFT + Mel only over active frames (plus 2 boundary frames for
+    // the 200-sample Hann tail), then pad the remaining silent frames with the
+    // exact clipped floor value — mathematically identical to full STFT while
+    // skipping ~90% of CPU framing and GPU FFT/matmul on short utterances.
+    const active_frames: usize = @min(out_frames, @max(@as(usize, 1), (copy_n + n_fft) / hop_length + 2));
+    const active_padded_len: usize = (active_frames - 1) * hop_length + n_fft;
+    const alloc_padded_len: usize = @max(active_padded_len, pad + copy_n);
+    var padded = try allocator.alloc(f32, alloc_padded_len);
     defer allocator.free(padded);
     @memset(padded, 0.0);
-
-    const copy_n = @min(samples_16k.len, chunk_samples);
     @memcpy(padded[pad .. pad + copy_n], samples_16k[0..copy_n]);
 
-    // Reflect padding on both ends (matches torch.stft(center=True, pad_mode="reflect")).
+    // Reflect padding on left end (and right end only if audio fills full 30s).
     for (0..pad) |i| {
-        const src_l = @min(pad + pad - i, padded_len - 1);
+        const src_l = @min(pad + pad - i, alloc_padded_len - 1);
         padded[i] = padded[src_l];
-        const src_r = pad + chunk_samples - 2 - i;
-        padded[pad + chunk_samples + i] = padded[src_r];
+    }
+    if (copy_n == chunk_samples and active_padded_len >= pad + chunk_samples + pad) {
+        for (0..pad) |i| {
+            const src_r = pad + chunk_samples - 2 - i;
+            padded[pad + chunk_samples + i] = padded[src_r];
+        }
     }
 
-    // Periodic Hann window of length n_fft = 400.
-    var hann: [n_fft]f32 = undefined;
-    for (0..n_fft) |k| {
-        const phase = 2.0 * std.math.pi * @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(n_fft));
-        hann[k] = @floatCast(0.5 * (1.0 - @cos(phase)));
-    }
+    // Periodic Hann window of length n_fft = 400 (comptime constant).
+    const hann = comptime blk: {
+        var h: [n_fft]f32 = undefined;
+        for (0..n_fft) |k| {
+            const phase = 2.0 * std.math.pi * @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(n_fft));
+            h[k] = @floatCast(0.5 * (1.0 - @cos(phase)));
+        }
+        break :blk h;
+    };
 
-    // Frame into [n_frames, n_fft] windowed matrix (3000 x 400 = 4.8 MB).
-    var frames = try allocator.alloc(f32, n_frames * n_fft);
+    var frames = try allocator.alloc(f32, active_frames * n_fft);
     defer allocator.free(frames);
-    for (0..n_frames) |t| {
+    for (0..active_frames) |t| {
         const start = t * hop_length;
         const dst = frames[t * n_fft .. (t + 1) * n_fft];
         for (0..n_fft) |k| {
@@ -176,7 +278,7 @@ pub fn computeLogMelSpectrogram(
         }
     }
 
-    var frames_arr = try Array.fromData(allocator, f32, frames, &.{ @intCast(n_frames), @intCast(n_fft) });
+    var frames_arr = try Array.fromData(allocator, f32, frames, &.{ @intCast(active_frames), @intCast(n_fft) });
     defer frames_arr.deinit();
 
     var spec_c = try mlx.fft.rfft(ctx, frames_arr, @intCast(n_fft), -1);
@@ -191,7 +293,7 @@ pub fn computeLogMelSpectrogram(
     var fb_arr = try Array.fromData(allocator, f32, fb_slice, &.{ @intCast(n_freqs), @intCast(n_mels) });
     defer fb_arr.deinit();
 
-    // [n_frames, n_freqs] @ [n_freqs, n_mels] -> [n_frames, n_mels]
+    // [active_frames, n_freqs] @ [n_freqs, n_mels] -> [active_frames, n_mels]
     var mel_spec = try mlx.ops.matmul(ctx, power, fb_arr);
     defer mel_spec.deinit();
 
@@ -221,11 +323,22 @@ pub fn computeLogMelSpectrogram(
     defer four.deinit();
     var shifted = try mlx.ops.add(ctx, clipped, four);
     defer shifted.deinit();
-    var norm = try mlx.ops.divide(ctx, shifted, four);
-    defer norm.deinit();
+    var norm_active = try mlx.ops.divide(ctx, shifted, four);
+    defer norm_active.deinit();
 
-    const reshaped = try mlx.ops.reshape(ctx, norm, &.{ 1, @intCast(n_frames), @intCast(n_mels) });
-    return reshaped;
+    if (active_frames < out_frames) {
+        const rem: i32 = @intCast(out_frames - active_frames);
+        var floor_shifted = try mlx.ops.add(ctx, floor_val, four);
+        defer floor_shifted.deinit();
+        var floor_norm = try mlx.ops.divide(ctx, floor_shifted, four);
+        defer floor_norm.deinit();
+        var pad_tail = try mlx.ops.full(ctx, &.{ rem, @intCast(n_mels) }, floor_norm, .float32);
+        defer pad_tail.deinit();
+        var full_mel = try mlx.shape.concatenateAxis(ctx, &.{ norm_active, pad_tail }, 0);
+        defer full_mel.deinit();
+        return try mlx.ops.reshape(ctx, full_mel, &.{ 1, @intCast(out_frames), @intCast(n_mels) });
+    }
+    return try mlx.ops.reshape(ctx, norm_active, &.{ 1, @intCast(out_frames), @intCast(n_mels) });
 }
 
 test "pcm16ToMono16k resamples 24kHz stereo to 16kHz mono accurately" {
