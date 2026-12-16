@@ -114,6 +114,10 @@ pub fn writeTextFrame(fd: std.posix.fd_t, io: std.Io, text: []const u8) !void {
     return writeFrame(fd, io, .text, text);
 }
 
+pub fn writePingFrame(fd: std.posix.fd_t, io: std.Io, payload: []const u8) !void {
+    return writeFrame(fd, io, .ping, payload);
+}
+
 pub fn writePongFrame(fd: std.posix.fd_t, io: std.Io, payload: []const u8) !void {
     return writeFrame(fd, io, .pong, payload);
 }

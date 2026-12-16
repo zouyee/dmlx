@@ -29,6 +29,15 @@ const default_context_budget: usize = 8192;
 const default_max_output_tokens: usize = 256;
 const max_ws_payload_bytes: usize = 16 * 1024 * 1024;
 const max_recent_actions: usize = 8;
+const idle_ping_interval_ns: u64 = 30 * std.time.ns_per_s;
+const pong_timeout_ns: u64 = 15 * std.time.ns_per_s;
+
+const SessionStats = struct {
+    turns: u64 = 0,
+    cancelled: u64 = 0,
+    vision_cache_hits: u64 = 0,
+    compactions: u64 = 0,
+};
 
 const RealtimeSession = struct {
     allocator: std.mem.Allocator,
@@ -56,6 +65,7 @@ const RealtimeSession = struct {
     latest_frame_bytes: ?[]u8 = null,
     recent_actions: std.ArrayList([]u8) = .empty,
     vision_cache: vision_prompt.VisionFeatureCache = .{},
+    stats: SessionStats = .{},
 
     fn init(allocator: std.mem.Allocator) !RealtimeSession {
         return .{
@@ -138,11 +148,11 @@ const RealtimeSession = struct {
         self.recent_actions.append(self.allocator, copy) catch self.allocator.free(copy);
     }
 
-    fn buildCompactedSystem(self: *const RealtimeSession, allocator: std.mem.Allocator) ![]u8 {
-        if (self.recent_actions.items.len == 0) return allocator.dupe(u8, self.instructions);
+    fn buildCompactedSystem(self: *const RealtimeSession, allocator: std.mem.Allocator, base_instructions: []const u8) ![]u8 {
+        if (self.recent_actions.items.len == 0) return allocator.dupe(u8, base_instructions);
         var out = std.ArrayList(u8).empty;
         errdefer out.deinit(allocator);
-        try out.appendSlice(allocator, self.instructions);
+        try out.appendSlice(allocator, base_instructions);
         try out.appendSlice(allocator, "\n\nRecent actions summary:\n");
         for (self.recent_actions.items, 0..) |rec, i| {
             try out.print(allocator, "- Step {d}: {s}\n", .{ i + 1, rec });
@@ -192,10 +202,13 @@ fn buildTurnPrompt(
     session: *RealtimeSession,
     use_img_bytes: ?[]const u8,
     user_text: []const u8,
+    overrides: *const proto.ResponseCreateOverrides,
 ) !BuiltTurn {
     const can_append_text = if (state.vtable.mtp) |m| m.appendText != null else false;
     const can_append_vision = if (state.vtable.mtp) |m| m.appendVision != null else false;
     const kv_live = session.kvOwnedBySession(state);
+    const turn_max_out = overrides.max_output_tokens orelse session.max_output_tokens;
+    const base_instructions = overrides.instructions orelse session.instructions;
 
     // Encode/cache the turn's image first so budget checks use exact `n_pads`.
     var vision_ms: f64 = 0.0;
@@ -218,7 +231,10 @@ fn buildTurnPrompt(
 
     const est_text_tokens: usize = (user_text.len / 3) + 32;
     const compacted = kv_live and
-        (session.session_tokens + img_tokens + est_text_tokens + session.max_output_tokens > session.context_budget);
+        (session.session_tokens + img_tokens + est_text_tokens + turn_max_out > session.context_budget);
+    // If another request evicted our live KV, rebuild with recent action history
+    // and latest frame so the session never loses working memory.
+    const rebuild_with_history = compacted or (!kv_live and session.recent_actions.items.len > 0);
     if (compacted or !kv_live) {
         session.session_active = false;
         session.session_tokens = 0;
@@ -226,8 +242,7 @@ fn buildTurnPrompt(
         session.last_was_stopped = true;
     }
 
-    // On compaction without a new image, re-attach the newest known frame.
-    if (compacted and vision_data == null) {
+    if (rebuild_with_history and vision_data == null) {
         if (session.latest_frame_bytes) |latest_bytes| {
             const vops = state.vtable.vision orelse return error.VisionNotSupported;
             const res = try session.vision_cache.getOrEncode(allocator, state.ctx, vops, state.vtable.ptr, latest_bytes);
@@ -239,6 +254,7 @@ fn buildTurnPrompt(
     }
 
     const want_continue = session.session_active and
+        overrides.instructions == null and
         (if (vision_data != null) can_append_vision else can_append_text);
     const skip_thinking = std.mem.eql(u8, session.reasoning_effort, "none");
     const tpl_type = state.chat_template.template_type;
@@ -254,7 +270,10 @@ fn buildTurnPrompt(
         defer allocator.free(enc);
         try tokens_list.appendSlice(allocator, enc);
     } else {
-        const sys_text = if (compacted) try session.buildCompactedSystem(allocator) else try allocator.dupe(u8, session.instructions);
+        const sys_text = if (rebuild_with_history)
+            try session.buildCompactedSystem(allocator, base_instructions)
+        else
+            try allocator.dupe(u8, base_instructions);
         defer allocator.free(sys_text);
 
         var user_buf = std.ArrayList(u8).empty;
@@ -297,6 +316,7 @@ fn runRealtimeResponse(
     fd: std.posix.fd_t,
     ws_reader: *ws.Reader,
     session: *RealtimeSession,
+    overrides: *const proto.ResponseCreateOverrides,
     peer_closed: *bool,
 ) !void {
     const turn_t0 = monotonicNs();
@@ -307,7 +327,7 @@ fn runRealtimeResponse(
     session.pending_image = null;
     defer if (turn_img) |img| allocator.free(img);
 
-    var built = buildTurnPrompt(allocator, state, session, turn_img, user_text) catch |err| {
+    var built = buildTurnPrompt(allocator, state, session, turn_img, user_text, overrides) catch |err| {
         const msg = std.fmt.allocPrint(allocator, "Failed to prepare realtime turn: {}", .{err}) catch "prepare_failed";
         defer if (msg.ptr != "prepare_failed".ptr) allocator.free(msg);
         proto.writeError(fd, io, allocator, "prepare_failed", msg);
@@ -321,8 +341,8 @@ fn runRealtimeResponse(
     built.vision = null;
     const req = try engine.RequestState.init(allocator, req_id, .{
         .prompt_tokens = built.tokens,
-        .max_tokens = session.max_output_tokens,
-        .temperature = session.temperature,
+        .max_tokens = overrides.max_output_tokens orelse session.max_output_tokens,
+        .temperature = overrides.temperature orelse session.temperature,
         .top_k = session.top_k,
         .top_p = session.top_p,
         .stop_tokens = state.stop_tokens,
@@ -383,7 +403,7 @@ fn runRealtimeResponse(
         var client_ev = proto.pollClientEvent(allocator, io, fd, ws_reader, 0);
         defer client_ev.deinit(allocator);
         switch (client_ev) {
-            .would_block, .invalid, .response_create, .session_reset => {},
+            .would_block, .pong, .invalid, .response_create, .session_reset => {},
             .closed => {
                 peer_closed.* = true;
                 req.requestCancel();
@@ -421,6 +441,10 @@ fn runRealtimeResponse(
     session.last_emitted_token = req.last_emitted_token;
     session.last_was_stopped = (finish_reason == .stop and !cancelled);
     session.recordAction(generated_text.items);
+    session.stats.turns += 1;
+    if (cancelled) session.stats.cancelled += 1;
+    if (built.vision_cached) session.stats.vision_cache_hits += 1;
+    if (built.compacted) session.stats.compactions += 1;
 
     if (!peer_closed.*) {
         try proto.writeResponseDone(fd, io, allocator, .{
@@ -460,16 +484,42 @@ pub fn handleRealtimeConnection(
     try ws_reader.seed(initial_bytes);
 
     var session = try RealtimeSession.init(allocator);
-    defer session.deinit();
+    defer {
+        std.log.info(
+            "[Realtime] session summary: turns={d} cancelled={d} vision_cache_hits={d} compactions={d} session_tokens={d}",
+            .{ session.stats.turns, session.stats.cancelled, session.stats.vision_cache_hits, session.stats.compactions, session.session_tokens },
+        );
+        session.deinit();
+    }
 
     try proto.writeSessionEvent(fd, io, allocator, session.snapshot(state), "session.created");
 
     var peer_closed = false;
+    var last_rx_ns = monotonicNs();
+    var ping_sent_ns: u64 = 0;
     while (!peer_closed and state.running) {
         var ev = proto.pollClientEvent(allocator, io, fd, &ws_reader, 100);
         defer ev.deinit(allocator);
+        if (ev != .would_block) {
+            last_rx_ns = monotonicNs();
+            ping_sent_ns = 0;
+        }
         switch (ev) {
-            .would_block => continue,
+            .would_block => {
+                const now = monotonicNs();
+                if (ping_sent_ns == 0 and now - last_rx_ns >= idle_ping_interval_ns) {
+                    ws.writePingFrame(fd, io, "dmlx") catch break;
+                    ping_sent_ns = now;
+                } else if (ping_sent_ns != 0 and now - ping_sent_ns >= pong_timeout_ns) {
+                    std.log.warn("[Realtime] closing unresponsive WebSocket peer (pong timeout)", .{});
+                    ws.writeCloseFrame(fd, io, 1001) catch |err| {
+                        std.log.debug("[Realtime] close 1001 write failed: {}", .{err});
+                    };
+                    break;
+                }
+                continue;
+            },
+            .pong => continue,
             .closed => break,
             .invalid => |inv| proto.writeError(fd, io, allocator, inv.code, inv.message),
             .session_update => |*upd| {
@@ -493,7 +543,11 @@ pub fn handleRealtimeConnection(
                     proto.writeError(fd, io, allocator, "invalid_item", msg);
                 }
             },
-            .response_create => try runRealtimeResponse(allocator, io, state, fd, &ws_reader, &session, &peer_closed),
+            .response_create => |*ov| {
+                try runRealtimeResponse(allocator, io, state, fd, &ws_reader, &session, ov, &peer_closed);
+                last_rx_ns = monotonicNs();
+                ping_sent_ns = 0;
+            },
             .response_cancel => try proto.writeCancelledAck(fd, io),
         }
     }

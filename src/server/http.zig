@@ -326,7 +326,7 @@ fn handleRequest(
         try utils_mod.jsonEscapeInto(&escaped_model, allocator, std.fs.path.basename(server_config.model_path));
         const root_json = try std.fmt.allocPrint(
             allocator,
-            "{{\"service\":\"dmlx\",\"status\":\"ok\",\"model\":\"{s}\",\"endpoints\":[\"/v1/chat/completions\",\"/v1/responses\",\"/v1/responses/compact\",\"/v1/messages\",\"/v1/models\",\"/health\"]}}",
+            "{{\"service\":\"dmlx\",\"status\":\"ok\",\"model\":\"{s}\",\"endpoints\":[\"/v1/chat/completions\",\"/v1/responses\",\"/v1/responses/compact\",\"/v1/messages\",\"/v1/realtime\",\"/v1/models\",\"/health\"]}}",
             .{escaped_model.items},
         );
         defer allocator.free(root_json);

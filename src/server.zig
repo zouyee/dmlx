@@ -115,7 +115,7 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
         \\dmlx ready  http://{s}:{d}
         \\  model       : {s}
         \\  speculative : {s}
-        \\  APIs        : /v1/chat/completions · /v1/responses · /v1/messages
+        \\  APIs        : /v1/chat/completions · /v1/responses · /v1/messages · /v1/realtime
         \\  agents      : dmlx connect --all --apply
         \\
     , .{

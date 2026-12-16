@@ -39,13 +39,24 @@ pub const ItemCreate = struct {
     }
 };
 
+pub const ResponseCreateOverrides = struct {
+    instructions: ?[]u8 = null,
+    max_output_tokens: ?usize = null,
+    temperature: ?f32 = null,
+
+    pub fn deinit(self: *ResponseCreateOverrides, allocator: std.mem.Allocator) void {
+        if (self.instructions) |s| allocator.free(s);
+    }
+};
+
 pub const ClientEvent = union(enum) {
     would_block,
+    pong,
     closed,
     session_update: SessionUpdate,
     session_reset,
     item_create: ItemCreate,
-    response_create,
+    response_create: ResponseCreateOverrides,
     response_cancel,
     invalid: struct { code: []const u8, message: []const u8 },
 
@@ -53,6 +64,7 @@ pub const ClientEvent = union(enum) {
         switch (self.*) {
             .session_update => |*u| u.deinit(allocator),
             .item_create => |*it| it.deinit(allocator),
+            .response_create => |*rc| rc.deinit(allocator),
             else => {},
         }
     }
@@ -107,7 +119,15 @@ pub fn pollClientEvent(
     ws_reader: *ws.Reader,
     timeout_ms: u64,
 ) ClientEvent {
-    const res = ws_reader.readMessage(io, timeout_ms) catch return .closed;
+    const res = ws_reader.readMessage(io, timeout_ms) catch |err| {
+        if (err == error.PayloadTooLarge) {
+            writeError(fd, io, allocator, "payload_too_large", "WebSocket message exceeds maximum allowed size");
+            ws.writeCloseFrame(fd, io, 1009) catch |cerr| {
+                std.log.debug("[Realtime] close 1009 write failed: {}", .{cerr});
+            };
+        }
+        return .closed;
+    };
     switch (res) {
         .would_block => return .would_block,
         .closed => return .closed,
@@ -119,9 +139,9 @@ pub fn pollClientEvent(
                     ws.writePongFrame(fd, io, frame.payload) catch |err| {
                         std.log.debug("[Realtime] pong write failed: {}", .{err});
                     };
-                    return .would_block;
+                    return .pong;
                 },
-                .pong => return .would_block,
+                .pong => return .pong,
                 .close => {
                     ws.writeCloseFrame(fd, io, 1000) catch |err| {
                         std.log.debug("[Realtime] close write failed: {}", .{err});
@@ -159,9 +179,51 @@ pub fn parseClientJson(allocator: std.mem.Allocator, payload: []const u8) Client
         };
         return .{ .item_create = item };
     }
-    if (std.mem.eql(u8, ev_type, "response.create")) return .response_create;
+    if (std.mem.eql(u8, ev_type, "input_image.append")) {
+        const item = parseImageAppend(allocator, root_obj) catch {
+            return .{ .invalid = .{ .code = "invalid_image", .message = "Invalid input_image.append payload" } };
+        };
+        return .{ .item_create = item };
+    }
+    if (std.mem.eql(u8, ev_type, "response.create")) {
+        const ov = parseResponseOverrides(allocator, root_obj) catch {
+            return .{ .invalid = .{ .code = "invalid_response_create", .message = "Invalid response.create overrides" } };
+        };
+        return .{ .response_create = ov };
+    }
     if (std.mem.eql(u8, ev_type, "response.cancel")) return .response_cancel;
     return .{ .invalid = .{ .code = "unsupported_event", .message = "Unsupported realtime event type" } };
+}
+
+fn parseImageAppend(allocator: std.mem.Allocator, root_obj: std.json.ObjectMap) !ItemCreate {
+    const raw = if (root_obj.get("image")) |v| (if (v == .string) v.string else null) else if (root_obj.get("image_url")) |v| (if (v == .string) v.string else null) else null;
+    const img_str = raw orelse return error.MissingImage;
+    const decoded = try decodeBase64Image(allocator, img_str);
+    return .{ .image_bytes = decoded };
+}
+
+fn parseResponseOverrides(allocator: std.mem.Allocator, root_obj: std.json.ObjectMap) !ResponseCreateOverrides {
+    var out = ResponseCreateOverrides{};
+    errdefer out.deinit(allocator);
+    const rv = root_obj.get("response") orelse return out;
+    if (rv != .object) return out;
+    const obj = rv.object;
+    if (obj.get("instructions")) |v| {
+        if (v == .string) out.instructions = try allocator.dupe(u8, v.string);
+    }
+    if (obj.get("max_output_tokens")) |v| {
+        if (v == .integer and v.integer > 0) out.max_output_tokens = @intCast(@min(v.integer, 4096));
+    } else if (obj.get("max_response_output_tokens")) |v| {
+        if (v == .integer and v.integer > 0) out.max_output_tokens = @intCast(@min(v.integer, 4096));
+    }
+    if (obj.get("temperature")) |v| {
+        switch (v) {
+            .float => |f| out.temperature = @floatCast(@max(0.0, f)),
+            .integer => |n| out.temperature = @floatFromInt(@max(0, n)),
+            else => {},
+        }
+    }
+    return out;
 }
 
 fn parseSessionUpdate(allocator: std.mem.Allocator, root_obj: std.json.ObjectMap) !SessionUpdate {
@@ -333,4 +395,14 @@ test "decodeBase64Image and parseClientJson handle data URLs and events" {
     var bad = parseClientJson(allocator, "not-json");
     defer bad.deinit(allocator);
     try std.testing.expect(bad == .invalid);
+
+    var app = parseClientJson(allocator, "{\"type\":\"input_image.append\",\"image\":\"d29ybGQ=\"}");
+    defer app.deinit(allocator);
+    try std.testing.expect(app == .item_create);
+    try std.testing.expectEqualStrings("world", app.item_create.image_bytes.?);
+
+    var rc = parseClientJson(allocator, "{\"type\":\"response.create\",\"response\":{\"max_output_tokens\":48,\"temperature\":0.2}}");
+    defer rc.deinit(allocator);
+    try std.testing.expect(rc == .response_create);
+    try std.testing.expectEqual(@as(?usize, 48), rc.response_create.max_output_tokens);
 }
