@@ -2799,7 +2799,7 @@ pub const Qwen38ServingModel = struct {
         tap: ?*HiddenTap,
     ) !?ForwardCoreOut {
         const use_ane = (ids.len >= 256 and self.ane_split != null and std.c.getenv("DMLX_NO_QWEN38_NATIVE_ANE_PREFILL") == null);
-        if (ids.len == 0 or (!use_ane and ids.len > 96) or capture == .all or self.paged_kv_enabled or self.rope_delta != 0) return null;
+        if (ids.len == 0 or (!use_ane and ids.len > 96) or capture == .all or self.paged_kv_enabled) return null;
         if (std.c.getenv("DMLX_NO_QWEN38_NATIVE_PREFILL") != null) return null;
         if (std.c.getenv("DMLX_NO_QWEN38_NATIVE") != null) return null;
         const nv = if (self.native_verify) |*v| v else return null;
@@ -2861,7 +2861,7 @@ pub const Qwen38ServingModel = struct {
             const pinp: qwen38_native.Qwen38PrefillInputs = .{
                 .token_ids = ids[pos..].ptr,
                 .S = @intCast(step),
-                .start_pos = cur_pos + @as(i32, @intCast(pos)),
+                .start_pos = cur_pos + self.rope_delta + @as(i32, @intCast(pos)),
                 .compute_logits = @intFromBool(is_last),
                 .capture_taps = @intFromBool(want_tap),
                 .gdn_states = &gdn_states,

@@ -420,7 +420,7 @@ pub fn forwardVerifyTree(self: *Qwen38ServingModel, tree: qwen38_dflash2.DraftTr
     var oracle_logits_sample: [64]f32 = .{0} ** 64;
     var oracle_hidden_sample: [64]f32 = .{0} ** 64;
     if (self.native_verify) |*nv| {
-        if (L <= 8 and self.rope_delta == 0 and std.c.getenv("DMLX_NO_QWEN38_NATIVE") == null) {
+        if (L <= 8 and std.c.getenv("DMLX_NO_QWEN38_NATIVE") == null) {
             try ensureNativeCachesReady(self, @intCast(L));
             var gdn_states: [48]qwen38_native.Qwen38GdnStateView = undefined;
             var attn_states: [16]qwen38_native.Qwen38AttnStateView = undefined;
@@ -479,10 +479,12 @@ pub fn forwardVerifyTree(self: *Qwen38ServingModel, tree: qwen38_dflash2.DraftTr
                     },
                 }
             }
+            var native_positions: [8]i32 = undefined;
+            for (0..L) |pi| native_positions[pi] = positions_full[pi] + self.rope_delta;
             const nin = qwen38_native.Qwen38VerifyInputs{
                 .token_ids = ids.ptr,
                 .parents = parents_full.ptr,
-                .positions = positions_full.ptr,
+                .positions = &native_positions,
                 .L = @intCast(L),
                 .compute_argmax = 1,
                 .gdn_states = &gdn_states,
