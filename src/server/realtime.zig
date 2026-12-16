@@ -389,23 +389,125 @@ pub fn findSentenceBoundary(text: []const u8, min_bytes: usize) ?usize {
     return null;
 }
 
+/// Stateful prefix filter that withholds potential `<tool_call>` opening tags
+/// across arbitrary token chunk boundaries without leaking partial tag fragments
+/// or dropping normal `<` text (e.g. `x < 5`).
+const ToolCallStreamFilter = struct {
+    const tag = "<tool_call>";
+    hold: [tag.len]u8 = undefined,
+    hold_len: usize = 0,
+    suppressed: bool = false,
+
+    fn feed(self: *ToolCallStreamFilter, allocator: std.mem.Allocator, chunk: []const u8) ![]u8 {
+        if (self.suppressed or chunk.len == 0) return allocator.alloc(u8, 0);
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        for (chunk) |ch| {
+            if (self.suppressed) break;
+            if (self.hold_len > 0 or ch == '<') {
+                if (ch == tag[self.hold_len]) {
+                    self.hold[self.hold_len] = ch;
+                    self.hold_len += 1;
+                    if (self.hold_len == tag.len) {
+                        self.hold_len = 0;
+                        self.suppressed = true;
+                        break;
+                    }
+                    continue;
+                }
+                if (self.hold_len > 0) {
+                    try out.appendSlice(allocator, self.hold[0..self.hold_len]);
+                    self.hold_len = 0;
+                }
+                if (ch == '<') {
+                    self.hold[0] = '<';
+                    self.hold_len = 1;
+                } else {
+                    try out.append(allocator, ch);
+                }
+            } else {
+                try out.append(allocator, ch);
+            }
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    fn flush(self: *ToolCallStreamFilter, allocator: std.mem.Allocator) ![]u8 {
+        if (self.suppressed or self.hold_len == 0) {
+            self.hold_len = 0;
+            return allocator.alloc(u8, 0);
+        }
+        const rem = try allocator.dupe(u8, self.hold[0..self.hold_len]);
+        self.hold_len = 0;
+        return rem;
+    }
+};
+
+fn handleMidStreamClientEvent(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    fd: std.posix.fd_t,
+    session: *RealtimeSession,
+    client_ev: *proto.ClientEvent,
+    cancelled: *bool,
+    peer_closed: *bool,
+    req: ?*engine.RequestState,
+) void {
+    switch (client_ev.*) {
+        .would_block, .pong, .invalid, .response_create, .session_reset, .input_audio_commit, .item_delete => {},
+        .closed => {
+            peer_closed.* = true;
+            if (req) |r| r.requestCancel();
+        },
+        .response_cancel => {
+            cancelled.* = true;
+            if (req) |r| r.requestCancel();
+        },
+        .item_create => |*it| session.ingestItem(it) catch |err| {
+            std.log.warn("[Realtime] mid-stream item ingest failed: {}", .{err});
+        },
+        .input_audio_append => |pcm| {
+            if (session.input_audio_buf.items.len + pcm.len <= max_ws_payload_bytes) {
+                session.input_audio_buf.appendSlice(allocator, pcm) catch |err| {
+                    std.log.warn("[Realtime] mid-stream audio append failed: {}", .{err});
+                };
+            }
+            if (session.vad_enabled and session.vad_interrupt_response and computePcm16Rms(pcm) >= 0.02) {
+                if (!session.vad_in_speech) {
+                    session.vad_in_speech = true;
+                    session.vad_speech_samples = pcm.len / 2;
+                    session.vad_silence_samples = 0;
+                    proto.writeSpeechStarted(fd, io, allocator, session.audio_item_seq + 1) catch {
+                        peer_closed.* = true;
+                    };
+                }
+                cancelled.* = true;
+                if (req) |r| r.requestCancel();
+            }
+        },
+        .input_audio_clear => session.input_audio_buf.clearRetainingCapacity(),
+        .session_update => |*upd| session.applyUpdate(upd),
+    }
+}
+
 fn emitSpeechSegment(
     allocator: std.mem.Allocator,
     io: std.Io,
     fd: std.posix.fd_t,
     ws_reader: *ws.Reader,
+    session: *RealtimeSession,
     resp_id: u64,
-    voice: []const u8,
     segment: []const u8,
     cancelled: *bool,
     peer_closed: *bool,
     audio_emitted: *bool,
+    req: ?*engine.RequestState,
 ) void {
     const trimmed = std.mem.trim(u8, segment, " \t\r\n");
     if (trimmed.len == 0 or cancelled.* or peer_closed.*) return;
     var sp = audio_backend.synthesize(allocator, io, .{
         .input = trimmed,
-        .voice = voice,
+        .voice = session.voice,
         .format = .pcm,
         .speed = 1.0,
     }) catch |err| {
@@ -427,11 +529,7 @@ fn emitSpeechSegment(
         off += step;
         var cev = proto.pollClientEvent(allocator, io, fd, ws_reader, 0);
         defer cev.deinit(allocator);
-        switch (cev) {
-            .closed => peer_closed.* = true,
-            .response_cancel => cancelled.* = true,
-            else => {},
-        }
+        handleMidStreamClientEvent(allocator, io, fd, session, &cev, cancelled, peer_closed, req);
     }
 }
 
@@ -505,7 +603,7 @@ fn runRealtimeResponse(
     const stream_tts = session.audio_output and runtime_config.realtimeSentenceTtsEnabled() and !has_tools;
     var tts_cursor: usize = 0;
     var audio_emitted = false;
-    var saw_tool_open = false;
+    var tool_filter = ToolCallStreamFilter{};
 
     while (true) {
         if (req.completion.tryGetToken(io)) |ev| {
@@ -515,11 +613,13 @@ fn runRealtimeResponse(
                 if (clean.len > 0) {
                     if (first_token_ns == 0) first_token_ns = monotonicNs();
                     try generated_text.appendSlice(allocator, clean);
-                    if (has_tools and std.mem.indexOf(u8, generated_text.items, "<tool_call>") != null) {
-                        saw_tool_open = true;
-                    }
-                    if (!saw_tool_open and (!has_tools or std.mem.indexOf(u8, clean, "<") == null)) {
-                        proto.writeTextDelta(fd, io, allocator, resp_id, clean) catch {
+                    const visible = if (has_tools)
+                        try tool_filter.feed(allocator, clean)
+                    else
+                        try allocator.dupe(u8, clean);
+                    defer allocator.free(visible);
+                    if (visible.len > 0) {
+                        proto.writeTextDelta(fd, io, allocator, resp_id, visible) catch {
                             peer_closed.* = true;
                             req.requestCancel();
                             break;
@@ -529,7 +629,7 @@ fn runRealtimeResponse(
                         while (findSentenceBoundary(generated_text.items[tts_cursor..], 12)) |rel_end| {
                             const seg = generated_text.items[tts_cursor .. tts_cursor + rel_end];
                             tts_cursor += rel_end;
-                            emitSpeechSegment(allocator, io, fd, ws_reader, resp_id, session.voice, seg, &cancelled, peer_closed, &audio_emitted);
+                            emitSpeechSegment(allocator, io, fd, ws_reader, session, resp_id, seg, &cancelled, peer_closed, &audio_emitted, req);
                             if (cancelled or peer_closed.*) {
                                 req.requestCancel();
                                 break;
@@ -549,42 +649,17 @@ fn runRealtimeResponse(
 
         var client_ev = proto.pollClientEvent(allocator, io, fd, ws_reader, 1);
         defer client_ev.deinit(allocator);
-        switch (client_ev) {
-            .would_block, .pong, .invalid, .response_create, .session_reset, .input_audio_commit => {},
-            .closed => {
+        handleMidStreamClientEvent(allocator, io, fd, session, &client_ev, &cancelled, peer_closed, req);
+        if (peer_closed.*) break;
+    }
+
+    if (has_tools and !cancelled and !peer_closed.*) {
+        const tail_visible = try tool_filter.flush(allocator);
+        defer allocator.free(tail_visible);
+        if (tail_visible.len > 0) {
+            proto.writeTextDelta(fd, io, allocator, resp_id, tail_visible) catch {
                 peer_closed.* = true;
-                req.requestCancel();
-                break;
-            },
-            .response_cancel => {
-                cancelled = true;
-                req.requestCancel();
-            },
-            .item_create => |*it| session.ingestItem(it) catch |err| {
-                std.log.warn("[Realtime] mid-stream item ingest failed: {}", .{err});
-            },
-            .item_delete => continue,
-            .input_audio_append => |pcm| {
-                if (session.input_audio_buf.items.len + pcm.len <= max_ws_payload_bytes) {
-                    session.input_audio_buf.appendSlice(allocator, pcm) catch |err| {
-                        std.log.warn("[Realtime] mid-stream audio append failed: {}", .{err});
-                    };
-                }
-                if (session.vad_enabled and session.vad_interrupt_response and computePcm16Rms(pcm) >= 0.02) {
-                    if (!session.vad_in_speech) {
-                        session.vad_in_speech = true;
-                        session.vad_speech_samples = pcm.len / 2;
-                        session.vad_silence_samples = 0;
-                        proto.writeSpeechStarted(fd, io, allocator, session.audio_item_seq + 1) catch {
-                            peer_closed.* = true;
-                        };
-                    }
-                    cancelled = true;
-                    req.requestCancel();
-                }
-            },
-            .input_audio_clear => session.input_audio_buf.clearRetainingCapacity(),
-            .session_update => |*upd| session.applyUpdate(upd),
+            };
         }
     }
 
@@ -643,12 +718,13 @@ fn runRealtimeResponse(
                 io,
                 fd,
                 ws_reader,
+                session,
                 resp_id,
-                session.voice,
                 spoken_text[tail_start..],
                 &cancelled,
                 peer_closed,
                 &audio_emitted,
+                null,
             );
         }
         const trimmed_speech = std.mem.trim(u8, spoken_text, " \t\r\n");
@@ -930,4 +1006,18 @@ test "computePcm16Rms and stripToolCallBlocks" {
     const stripped = try stripToolCallBlocks(std.testing.allocator, "Clicking now.<tool_call>{\"name\":\"act\",\"arguments\":{\"lines\":[\"click @search\"]}}</tool_call> Done.");
     defer std.testing.allocator.free(stripped);
     try std.testing.expectEqualStrings("Clicking now. Done.", stripped);
+
+    var flt = ToolCallStreamFilter{};
+    var acc: std.ArrayList(u8) = .empty;
+    defer acc.deinit(std.testing.allocator);
+    for ([_][]const u8{ "x < 5 and ", "<tool", "_call>", "{\"name\":\"act\"}", "</tool_call>" }) |part| {
+        const vis = try flt.feed(std.testing.allocator, part);
+        defer std.testing.allocator.free(vis);
+        try acc.appendSlice(std.testing.allocator, vis);
+    }
+    const flt_tail = try flt.flush(std.testing.allocator);
+    defer std.testing.allocator.free(flt_tail);
+    try acc.appendSlice(std.testing.allocator, flt_tail);
+    try std.testing.expectEqualStrings("x < 5 and ", acc.items);
+    try std.testing.expect(flt.suppressed);
 }

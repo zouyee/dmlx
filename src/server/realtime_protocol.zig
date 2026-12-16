@@ -268,6 +268,16 @@ fn parseSessionUpdate(allocator: std.mem.Allocator, root_obj: std.json.ObjectMap
     }
     if (obj.get("voice")) |v| {
         if (v == .string and v.string.len > 0) out.voice = try allocator.dupe(u8, v.string);
+    } else if (obj.get("audio")) |av| {
+        if (av == .object) {
+            if (av.object.get("output")) |ov| {
+                if (ov == .object) {
+                    if (ov.object.get("voice")) |vv| {
+                        if (vv == .string and vv.string.len > 0) out.voice = try allocator.dupe(u8, vv.string);
+                    }
+                }
+            }
+        }
     }
     if (obj.get("modalities") orelse obj.get("output_modalities")) |v| {
         if (v == .array) {
@@ -395,7 +405,7 @@ fn parseItemCreate(allocator: std.mem.Allocator, root_obj: std.json.ObjectMap) !
     for (content_val.array.items) |part| {
         if (part != .object) continue;
         const ptype = if (part.object.get("type")) |t| (if (t == .string) t.string else "") else "";
-        if (std.mem.eql(u8, ptype, "input_text") or std.mem.eql(u8, ptype, "text")) {
+        if (std.mem.eql(u8, ptype, "input_text") or std.mem.eql(u8, ptype, "output_text") or std.mem.eql(u8, ptype, "text")) {
             if (part.object.get("text")) |tv| {
                 if (tv == .string and tv.string.len > 0) {
                     if (text_buf.items.len > 0) try text_buf.append(allocator, '\n');
@@ -548,13 +558,23 @@ pub fn writeFunctionCallDone(
     var esc_args = std.ArrayList(u8).empty;
     defer esc_args.deinit(allocator);
     try utils_mod.jsonEscapeInto(&esc_args, allocator, arguments_json);
-    const payload = try std.fmt.allocPrint(
+    const args_payload = try std.fmt.allocPrint(
         allocator,
         "{{\"type\":\"response.function_call_arguments.done\",\"response_id\":\"resp_{d}\",\"call_id\":\"{s}\",\"name\":\"{s}\",\"arguments\":\"{s}\"}}",
         .{ resp_id, esc_cid.items, esc_name.items, esc_args.items },
     );
-    defer allocator.free(payload);
-    try ws.writeTextFrame(fd, io, payload);
+    defer allocator.free(args_payload);
+    try ws.writeTextFrame(fd, io, args_payload);
+
+    // Also emit GA `response.output_item.done` so OpenAI Realtime GA clients
+    // (e.g. Freefall's OpenAIRealtimeBackend) dispatch the completed tool call.
+    const item_payload = try std.fmt.allocPrint(
+        allocator,
+        "{{\"type\":\"response.output_item.done\",\"response_id\":\"resp_{d}\",\"item\":{{\"id\":\"fc_{s}\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"{s}\",\"name\":\"{s}\",\"arguments\":\"{s}\"}}}}",
+        .{ resp_id, esc_cid.items, esc_cid.items, esc_name.items, esc_args.items },
+    );
+    defer allocator.free(item_payload);
+    try ws.writeTextFrame(fd, io, item_payload);
 }
 
 pub fn writeInputAudioTranscriptCompleted(fd: std.posix.fd_t, io: std.Io, allocator: std.mem.Allocator, item_id: u64, transcript: []const u8) !void {
@@ -655,4 +675,17 @@ test "decodeBase64Image and parseClientJson handle data URLs and events" {
     var acl = parseClientJson(allocator, "{\"type\":\"input_audio_buffer.clear\"}");
     defer acl.deinit(allocator);
     try std.testing.expect(acl == .input_audio_clear);
+
+    var ga = parseClientJson(allocator, "{\"type\":\"session.update\",\"session\":{\"output_modalities\":[\"audio\"],\"audio\":{\"input\":{\"turn_detection\":{\"type\":\"server_vad\",\"silence_duration_ms\":400}},\"output\":{\"voice\":\"coral\"}}}}");
+    defer ga.deinit(allocator);
+    try std.testing.expect(ga == .session_update);
+    try std.testing.expectEqual(@as(?bool, true), ga.session_update.audio_output);
+    try std.testing.expectEqualStrings("coral", ga.session_update.voice.?);
+    try std.testing.expectEqual(@as(?bool, true), ga.session_update.vad_enabled);
+    try std.testing.expectEqual(@as(?u32, 400), ga.session_update.vad_silence_ms);
+
+    var asst = parseClientJson(allocator, "{\"type\":\"conversation.item.create\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done.\"}]}}");
+    defer asst.deinit(allocator);
+    try std.testing.expect(asst == .item_create);
+    try std.testing.expectEqualStrings("Done.", asst.item_create.text.?);
 }

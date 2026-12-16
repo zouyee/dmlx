@@ -545,41 +545,7 @@ pub fn synthesize(allocator: std.mem.Allocator, io: std.Io, req: SpeechRequest) 
     ) == 0 and raw_pcm_ptr != null and raw_pcm_len > 0) {
         const raw_ptr = raw_pcm_ptr.?;
         defer dmlx_macos_tts_free(raw_ptr);
-        const pcm_slice = raw_ptr[0..raw_pcm_len];
-
-        if (req.format == .pcm) {
-            const pcm = try allocator.dupe(u8, pcm_slice);
-            ttsCachePut(cache_key, req.format, req.format.contentType(), pcm);
-            return .{ .bytes = pcm, .content_type = req.format.contentType() };
-        }
-        const wav_bytes = try encodeWavPcm16(allocator, pcm_slice, 24000, 1);
-        if (req.format == .wav) {
-            ttsCachePut(cache_key, req.format, req.format.contentType(), wav_bytes);
-            return .{ .bytes = wav_bytes, .content_type = req.format.contentType() };
-        }
-        defer allocator.free(wav_bytes);
-        const wav_path_inproc = try makeTmpPath(allocator, "tts_enc_in", "wav");
-        defer {
-            deleteFileQuiet(wav_path_inproc);
-            allocator.free(wav_path_inproc);
-        }
-        try writeFileAll(wav_path_inproc, wav_bytes);
-        const out_path = try makeTmpPath(allocator, "tts_enc", req.format.ext());
-        defer {
-            deleteFileQuiet(out_path);
-            allocator.free(out_path);
-        }
-        const enc_ok: bool = switch (req.format) {
-            .aac => try runOk(allocator, io, &.{ "/usr/bin/afconvert", "-f", "adts", "-d", "aac", wav_path_inproc, out_path }),
-            .flac => try runOk(allocator, io, &.{ "/usr/bin/afconvert", "-f", "flac", "-d", "flac", wav_path_inproc, out_path }),
-            .mp3 => try runOk(allocator, io, &.{ "ffmpeg", "-y", "-v", "error", "-i", wav_path_inproc, "-f", "mp3", out_path }),
-            .opus => try runOk(allocator, io, &.{ "ffmpeg", "-y", "-v", "error", "-i", wav_path_inproc, "-c:a", "libopus", "-f", "opus", out_path }),
-            .wav, .pcm => unreachable,
-        };
-        if (!enc_ok) return error.TtsConvertFailed;
-        const bytes = try readFileAll(allocator, out_path, 32 * 1024 * 1024);
-        ttsCachePut(cache_key, req.format, req.format.contentType(), bytes);
-        return .{ .bytes = bytes, .content_type = req.format.contentType() };
+        return encodePcm24kToFormat(allocator, io, raw_ptr[0..raw_pcm_len], req.format, cache_key);
     }
 
     // Fallback: 1-step `/usr/bin/say` directly to 24 kHz 16-bit mono WAV.
