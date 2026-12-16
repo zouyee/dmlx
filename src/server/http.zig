@@ -26,6 +26,7 @@ const tokenize_mod = @import("tokenize.zig");
 const embeddings_mod = @import("embeddings.zig");
 const metrics_mod = @import("metrics.zig");
 const realtime_mod = @import("realtime.zig");
+const audio_mod = @import("audio.zig");
 const ChatCompletionRequest = openai_mod.ChatCompletionRequest;
 const handleStreamingCompletion = streaming_mod.handleStreamingCompletion;
 const generateChatCompletion = openai_mod.generateChatCompletion;
@@ -326,7 +327,7 @@ fn handleRequest(
         try utils_mod.jsonEscapeInto(&escaped_model, allocator, std.fs.path.basename(server_config.model_path));
         const root_json = try std.fmt.allocPrint(
             allocator,
-            "{{\"service\":\"dmlx\",\"status\":\"ok\",\"model\":\"{s}\",\"endpoints\":[\"/v1/chat/completions\",\"/v1/responses\",\"/v1/responses/compact\",\"/v1/messages\",\"/v1/realtime\",\"/v1/models\",\"/health\"]}}",
+            "{{\"service\":\"dmlx\",\"status\":\"ok\",\"model\":\"{s}\",\"endpoints\":[\"/v1/chat/completions\",\"/v1/responses\",\"/v1/responses/compact\",\"/v1/messages\",\"/v1/realtime\",\"/v1/audio/speech\",\"/v1/audio/transcriptions\",\"/v1/audio/translations\",\"/v1/models\",\"/health\"]}}",
             .{escaped_model.items},
         );
         defer allocator.free(root_json);
@@ -597,6 +598,33 @@ fn handleRequest(
         if (std.mem.find(u8, request, "\r\n\r\n")) |header_end| {
             const body = request[header_end + 4 ..];
             try handleAnthropicMessages(allocator, io, state, connection, server_config, body, &status_code);
+        } else {
+            status_code = 400;
+            try writeJsonResponse(connection, io, 400, "{\"error\":{\"message\":\"Bad request\",\"type\":\"invalid_request_error\",\"code\":\"bad_request\"}}");
+        }
+    } else if (std.mem.startsWith(u8, request, "POST /v1/audio/speech")) {
+        if (std.mem.find(u8, request, "\r\n\r\n")) |header_end| {
+            const body = request[header_end + 4 ..];
+            var res = try audio_mod.handleSpeech(allocator, io, body);
+            defer res.deinit(allocator);
+            status_code = res.status;
+            try writeResponseAlloc(connection, res.status, res.content_type, res.body);
+        } else {
+            status_code = 400;
+            try writeJsonResponse(connection, io, 400, "{\"error\":{\"message\":\"Bad request\",\"type\":\"invalid_request_error\",\"code\":\"bad_request\"}}");
+        }
+    } else if (std.mem.startsWith(u8, request, "POST /v1/audio/transcriptions") or
+        std.mem.startsWith(u8, request, "POST /v1/audio/translations"))
+    {
+        if (std.mem.find(u8, request, "\r\n\r\n")) |header_end| {
+            const hdr_block = request[0..header_end];
+            const ct = findHeaderValue(hdr_block, "Content-Type");
+            const body = request[header_end + 4 ..];
+            const translate = std.mem.startsWith(u8, request, "POST /v1/audio/translations");
+            var res = try audio_mod.handleTranscription(allocator, io, ct, body, translate);
+            defer res.deinit(allocator);
+            status_code = res.status;
+            try writeResponseAlloc(connection, res.status, res.content_type, res.body);
         } else {
             status_code = 400;
             try writeJsonResponse(connection, io, 400, "{\"error\":{\"message\":\"Bad request\",\"type\":\"invalid_request_error\",\"code\":\"bad_request\"}}");
