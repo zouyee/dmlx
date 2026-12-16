@@ -64,6 +64,107 @@ fn findFreeSecondarySlot(slots: []const ?SecondarySlot, max_slots: usize) ?usize
     return null;
 }
 
+/// Compute the longest common prefix across `prompts` (leaving at least 1
+/// suffix token on the shortest prompt so every slot still produces logits).
+/// Returns 0 when fewer than 2 prompts are provided or LCP < `min_prefix`.
+pub fn computeSharedPromptPrefix(prompts: []const []const u32, min_prefix: usize) usize {
+    if (prompts.len < 2) return 0;
+    var min_len: usize = prompts[0].len;
+    for (prompts[1..]) |p| {
+        if (p.len < min_len) min_len = p.len;
+    }
+    if (min_len <= min_prefix) return 0;
+    const max_lcp = min_len - 1;
+    var lcp: usize = 0;
+    while (lcp < max_lcp) : (lcp += 1) {
+        const tok = prompts[0][lcp];
+        for (prompts[1..]) |p| {
+            if (p[lcp] != tok) return if (lcp >= min_prefix) lcp else 0;
+        }
+    }
+    return if (lcp >= min_prefix) lcp else 0;
+}
+
+fn admitBurstWithSharedPrefix(
+    self: *EngineLoop,
+    mtp: *const generation_mod.MtpOps,
+    batch: *const generation_mod.MtpBatchOps,
+    primary_id: u64,
+    first_req: ?*RequestState,
+    slots: *[max_batch_slots]?SecondarySlot,
+    max_slots: usize,
+    prof_admit_ns: *u64,
+) usize {
+    var pending: [max_batch_slots]*RequestState = undefined;
+    var pending_slots: [max_batch_slots]usize = undefined;
+    var pending_prompts: [max_batch_slots][]const u32 = undefined;
+    var pending_cnt: usize = 0;
+
+    // Collect free slot indices without mutating `slots` yet.
+    var free_slots: [max_batch_slots]usize = undefined;
+    var free_cnt: usize = 0;
+    const limit = @min(max_slots, slots.len);
+    for (1..limit) |s| {
+        if (slots[s] == null) {
+            free_slots[free_cnt] = s;
+            free_cnt += 1;
+        }
+    }
+    if (free_cnt == 0) return 0;
+
+    if (first_req) |r0| {
+        pending[0] = r0;
+        pending_slots[0] = free_slots[0];
+        pending_prompts[0] = r0.prompt_tokens;
+        pending_cnt = 1;
+    }
+    while (pending_cnt < free_cnt) {
+        if (!self.canAdmitConcurrentSlot()) {
+            std.log.warn("[Engine] N-slot admission paused by unified memory guard (slot={d})", .{free_slots[pending_cnt]});
+            break;
+        }
+        const next_req = self.tryPopPairCandidate() orelse break;
+        pending[pending_cnt] = next_req;
+        pending_slots[pending_cnt] = free_slots[pending_cnt];
+        pending_prompts[pending_cnt] = next_req.prompt_tokens;
+        pending_cnt += 1;
+    }
+    if (pending_cnt == 0) return 0;
+
+    const t_adm0 = std.c.mach_absolute_time();
+    if (pending_cnt >= 2) {
+        if (batch.pinSharedPrefix) |pin_fn| {
+            const lcp = computeSharedPromptPrefix(pending_prompts[0..pending_cnt], 64);
+            if (lcp >= 64) {
+                _ = pin_fn(self.model.ptr, pending_prompts[0][0..lcp]) catch |err| {
+                    std.log.warn("[Engine] shared prefix pin skipped ({})", .{err});
+                };
+            }
+        }
+    }
+    var admitted: usize = 0;
+    for (0..pending_cnt) |i| {
+        if (i > 0 and !self.canAdmitConcurrentSlotForTokens(pending[i].prompt_tokens.len)) {
+            std.log.warn("[Engine] N-slot admission priced out by memory guard (slot={d}, prompt_toks={d})", .{
+                pending_slots[i],
+                pending[i].prompt_tokens.len,
+            });
+            // Re-queue un-admitted request at head of pending_serial so it is not dropped.
+            self.pending_serial.insert(self.allocator, 0, pending[i]) catch {
+                pending[i].completion.deliverError(self.io, "MTP batch: memory limit reached");
+                pending[i].markEngineDone();
+            };
+            continue;
+        }
+        if (admitSecondarySlot(self, mtp, batch, pending_slots[i], pending[i], primary_id, slots)) {
+            admitted += 1;
+        }
+    }
+    if (admitted > 0) maybeClearMlxPool("after batch slot admission burst");
+    prof_admit_ns.* += ticksToNs(std.c.mach_absolute_time() - t_adm0);
+    return admitted;
+}
+
 fn admitSecondarySlot(
     self: *EngineLoop,
     mtp: *const generation_mod.MtpOps,
@@ -288,7 +389,8 @@ pub fn runMtpBatchSession(
     var secondary: [max_batch_slots]?SecondarySlot = .{null} ** max_batch_slots;
     var slot0_active = true;
 
-    if (!admitSecondarySlot(self, mtp, batch, 1, first_new_req, a.req.id, &secondary)) {
+    var prof_admit_ns: u64 = 0;
+    if (admitBurstWithSharedPrefix(self, mtp, batch, a.req.id, first_new_req, &secondary, max_slots, &prof_admit_ns) == 0) {
         return;
     }
 
@@ -297,7 +399,6 @@ pub fn runMtpBatchSession(
 
     var batch_rounds: usize = 0;
     var peak_concurrency: usize = 2;
-    var prof_admit_ns: u64 = 0;
     var prof_draft_ns: u64 = 0;
     var prof_verify_ns: u64 = 0;
     var prof_decide_ns: u64 = 0;
@@ -306,21 +407,8 @@ pub fn runMtpBatchSession(
 
     while (true) {
         // 1. Dynamically admit waiting eligible requests into any free slot up to max_slots,
-        //    bounded by the unified EngineLoop memory admission guard.
-        var admitted_any = false;
-        while (findFreeSecondarySlot(&secondary, max_slots)) |free_s| {
-            if (!self.canAdmitConcurrentSlot()) {
-                std.log.warn("[Engine] N-slot admission paused by unified memory guard (slot={d})", .{free_s});
-                break;
-            }
-            const next_req = self.tryPopPairCandidate() orelse break;
-            const t_adm0 = std.c.mach_absolute_time();
-            if (admitSecondarySlot(self, mtp, batch, free_s, next_req, a.req.id, &secondary)) {
-                admitted_any = true;
-            }
-            prof_admit_ns += ticksToNs(std.c.mach_absolute_time() - t_adm0);
-        }
-        if (admitted_any) maybeClearMlxPool("after batch slot admission burst");
+        //    pinning any long shared prompt prefix once before prefilling suffixes.
+        _ = admitBurstWithSharedPrefix(self, mtp, batch, a.req.id, null, &secondary, max_slots, &prof_admit_ns);
 
         // 2. Retire any slots that have already finished, stopped, or been cancelled.
         if (slot0_active) {
@@ -625,4 +713,20 @@ test "findFreeSecondarySlot allocates lowest free slot and reuses retired slots"
     slots[1] = null;
     try std.testing.expectEqual(@as(?usize, 1), findFreeSecondarySlot(&slots, 8));
     try std.testing.expectEqual(@as(?usize, null), findFreeSecondarySlot(&slots, 1));
+}
+
+test "computeSharedPromptPrefix finds LCP and preserves at least 1 suffix token" {
+    var p1: [80]u32 = undefined;
+    var p2: [85]u32 = undefined;
+    for (0..70) |i| {
+        p1[i] = @intCast(i + 1);
+        p2[i] = @intCast(i + 1);
+    }
+    for (70..80) |i| p1[i] = 1000 + @as(u32, @intCast(i));
+    for (70..85) |i| p2[i] = 2000 + @as(u32, @intCast(i));
+    try std.testing.expectEqual(@as(usize, 70), computeSharedPromptPrefix(&.{ &p1, &p2 }, 64));
+    // Identical prompts keep at least 1 suffix token
+    try std.testing.expectEqual(@as(usize, 79), computeSharedPromptPrefix(&.{ &p1, &p1 }, 64));
+    // Too short LCP returns 0
+    try std.testing.expectEqual(@as(usize, 0), computeSharedPromptPrefix(&.{ p1[0..32], p2[0..32] }, 64));
 }

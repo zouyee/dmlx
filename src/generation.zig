@@ -485,6 +485,9 @@ pub const MtpBatchOps = struct {
     releaseSlot: *const fn (ctx: *anyopaque, slot: usize) void,
     /// Move surviving slot `src_slot > 0` into slot 0 and release the old slot 0 state.
     promoteSlotToZero: *const fn (ctx: *anyopaque, src_slot: usize) void,
+    /// Optional: prefill and pin a shared prompt prefix into the model's prefix
+    /// cache once before admitting a burst of concurrent requests sharing it.
+    pinSharedPrefix: ?*const fn (ctx: *anyopaque, prefix_ids: []const u32) anyerror!bool = null,
 };
 
 /// Draft depth the engine may actually use: the CLI request clamped to the

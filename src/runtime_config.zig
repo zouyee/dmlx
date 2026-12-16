@@ -166,6 +166,22 @@ pub fn specBatchNodes(active_count: usize, max_total_rows: usize) BatchNodesConf
     };
 }
 
+/// Estimate additional unified memory needed to admit one concurrent
+/// speculative slot (GDN/PLE/DFlash2 base state + KV slab for `prompt_tokens`).
+/// Used to price cached prefix restoration and burst admission before allocation.
+pub fn estimateConcurrentSlotBytes(prompt_tokens: usize) usize {
+    const base_state_bytes: usize = 96 * 1024 * 1024; // ~96 MiB GDN + DFlash2 ring + PLE
+    const kv_bytes_per_tok: usize = 32 * 1024; // conservative 32 KiB/tok BF16 KV budget
+    return base_state_bytes +| (prompt_tokens *| kv_bytes_per_tok);
+}
+
+/// Metal command buffer watchdog timeout in milliseconds (`DMLX_METAL_TIMEOUT_MS`,
+/// default 30000 ms, clamped to [1000, 300000]).
+pub fn metalTimeoutMs() u32 {
+    const raw = envUsize("DMLX_METAL_TIMEOUT_MS") orelse 30000;
+    return @intCast(@max(@as(usize, 1000), @min(raw, 300000)));
+}
+
 // ------------------------------------------------------------------
 // Audio & Realtime policies
 // ------------------------------------------------------------------
@@ -174,8 +190,21 @@ pub fn ttsCmd() ?[]const u8 {
     return envStr("DMLX_TTS_CMD");
 }
 
+/// Optional neural TTS model ID/path executed via `mlx_audio.tts.generate`
+/// (e.g. `mlx-community/Kokoro-82M-bf16`). Takes effect when `DMLX_TTS_CMD` is unset.
+pub fn ttsModel() ?[]const u8 {
+    return envStr("DMLX_TTS_MODEL");
+}
+
 pub fn sttCmd() ?[]const u8 {
     return envStr("DMLX_STT_CMD");
+}
+
+/// Optional neural STT model ID/path executed via `mlx_audio.stt.generate`
+/// (e.g. `mlx-community/whisper-large-v3-turbo-asr-fp16`). Takes effect when
+/// `DMLX_STT_CMD` is unset.
+pub fn sttModel() ?[]const u8 {
+    return envStr("DMLX_STT_MODEL");
 }
 
 pub fn whisperModel() ?[]const u8 {

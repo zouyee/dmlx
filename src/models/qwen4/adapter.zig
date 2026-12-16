@@ -300,6 +300,7 @@ const Qwen4VTableAdapter = struct {
                     .rollbackTreeBatch = &mtpRollbackTreeBatch,
                     .releaseSlot = &mtpReleaseSlot,
                     .promoteSlotToZero = &mtpPromoteSlotToZero,
+                    .pinSharedPrefix = &mtpPinSharedPrefix,
                 };
                 std.log.info(
                     "[qwen4] N-slot speculative batching enabled (default_max_slots={d} [{s}], engine_cap={d}, max_total_rows=64)",
@@ -2988,6 +2989,70 @@ const Qwen4VTableAdapter = struct {
                 self.batch_slots[src_slot] = null;
             }
         }
+    }
+
+    fn mtpPinSharedPrefix(ctx_ptr: *anyopaque, prefix_ids: []const u32) anyerror!bool {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        if (prefix_ids.len < 64) return false;
+        const m = self.dflash2 orelse return false;
+        if (self.findBestSysPrefixSlot(prefix_ids)) |idx| {
+            if (self.sys_prefix.slots[idx].?.snap.tokens.len >= prefix_ids.len) return false;
+        }
+        // Drain any async GPU work before borrowing slot 0's pointers temporarily.
+        df2_nv.dflash2_native_sync(self.df2_native);
+        self.model.syncNativeVerify();
+
+        const tmp_states = try self.model.allocEmptyStates();
+        defer self.model.freeStates(tmp_states);
+        var tmp_df2 = try qwen38_dflash2.DFlash2Context.init(self.allocator, self.model.ctx, m);
+        defer tmp_df2.deinit();
+
+        const orig_states = self.model.states;
+        const orig_evaled = self.model.native_states_evaled;
+        const orig_rope = self.model.rope_delta;
+        const orig_df2 = self.df2_ctx;
+        const orig_ring_ready = self.df2_ring_ready;
+
+        self.model.states = tmp_states;
+        self.model.native_states_evaled = false;
+        self.model.rope_delta = 0;
+        self.df2_ctx = tmp_df2;
+        self.df2_ring_ready = false;
+        defer {
+            tmp_df2 = self.df2_ctx.?;
+            self.model.states = orig_states;
+            self.model.native_states_evaled = orig_evaled;
+            self.model.rope_delta = orig_rope;
+            self.df2_ctx = orig_df2;
+            self.df2_ring_ready = orig_ring_ready;
+        }
+
+        const tap_ids = m.cfg.target_layer_ids[0..m.cfg.target_layer_count];
+        var pre = try self.model.forwardTokensTapped(prefix_ids, true, tap_ids);
+        pre.logits.deinit();
+        defer pre.tap_hidden.deinit();
+        const pre_native = self.observeTapNative(pre.tap_hidden);
+        if (!pre_native) {
+            try self.df2_ctx.?.observe(pre.tap_hidden);
+            self.df2_ring_ready = false;
+        }
+        const snap = try self.model.snapshotState(prefix_ids);
+        var sh_copy_opt: ?Array = null;
+        const fed = self.df2_ctx.?.fed;
+        if (!pre_native) {
+            if (self.df2_ctx.?.rowsShadow()) |sh| {
+                if (ops.copy(self.model.ctx, sh)) |sh_copy| {
+                    sh_copy.eval() catch |err| std.log.debug("adapter: ignored error: {}", .{err});
+                    sh_copy_opt = sh_copy;
+                } else |_| {}
+            }
+        }
+        const slot = self.putSysPrefixSlot(snap, sh_copy_opt, fed);
+        self.captureSlotDf2Ring(slot);
+        std.log.info("[qwen4] pinned concurrent shared prefix ({d} tokens) into sys_prefix cache", .{prefix_ids.len});
+        return true;
     }
 
     fn mtpFreeVerify(ctx_ptr: *anyopaque, handle: generation.MtpVerifyHandle) void {

@@ -201,6 +201,31 @@ def main():
         assert t2_txt[:40] == baseline_texts[2][:40] and len(t2_txt) >= 100, f"Survivor 2 corrupted: {t2_txt[:80]!r}"
         print("Mid-batch cancel: 2 cancelled cleanly, 2 survivors completed with intact outputs!")
 
+        # 5. Concurrent B=4 sharing a ~600-token system prefix (exercises P0-1 pinSharedPrefix)
+        print("\n=== Phase 5: Concurrent B=4 shared long prefix (pinSharedPrefix) ===")
+        shared_sys = (
+            "You are a precise systems engineering assistant working on Apple Silicon Metal inference. "
+            "Follow all rules carefully: be concise, accurate, and deterministic. "
+        ) * 28
+        sp_questions = [
+            "Name the three main Metal storage modes in one line.",
+            "State the page size on Apple Silicon in bytes.",
+            "Define speculative decoding in one short sentence.",
+            "What does KV cache stand for?",
+        ]
+        t_sp0 = time.perf_counter()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            futs = [
+                ex.submit(chat_completion, shared_sys + "\nQuestion: " + q, 32, 0.0, 1.0, 40, 42)
+                for q in sp_questions
+            ]
+            sp_results = [f.result() for f in futs]
+        sp_wall = time.perf_counter() - t_sp0
+        sp_toks = sum(r[1] for r in sp_results)
+        for idx, (txt, toks, _) in enumerate(sp_results):
+            assert len(txt.strip()) > 0 and toks > 0, f"Empty shared-prefix response {idx}"
+        print(f"B=4 shared-prefix: total_toks={sp_toks}, wall={sp_wall:.2f}s, agg={sp_toks / sp_wall:.1f} tok/s")
+
         print("\n=== SUMMARY ===")
         for label, toks, wall, tps, sp, ex_str in summary:
             print(f"  {label:12s} | toks={toks:4d} | wall={wall:5.2f}s | agg={tps:6.1f} tok/s | {sp:.2f}x | exact={ex_str}")

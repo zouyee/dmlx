@@ -590,20 +590,26 @@ pub const EngineLoop = struct {
     /// Unified concurrency admission guard for all speculative batching paths
     /// (DFlash2/DSpine Pair-Batch and N-slot Batch). Reuses the server's
     /// `system_pressure` monitor (`ServerConfig.system_mem_guard_pct`) and
-    /// `runtime_config.wiredLimit()`.
-    pub fn canAdmitConcurrentSlot(self: *const EngineLoop) bool {
+    /// `runtime_config.wiredLimit()`, pricing the incremental state+KV footprint
+    /// of `prompt_tokens` before admitting the slot or restoring a cached prefix.
+    pub fn canAdmitConcurrentSlotForTokens(self: *const EngineLoop, prompt_tokens: usize) bool {
         if (self.system_pressure) |p| {
             if (p.load(.acquire) >= @intFromEnum(memory_mod.PressureLevel.warn)) {
                 return false;
             }
         }
         const wired_cap = runtime_config.wiredLimit().bytes orelse return true;
+        const est_add = runtime_config.estimateConcurrentSlotBytes(prompt_tokens);
         var active: usize = 0;
         if (c.c.mlx_get_active_memory(&active) != 0) return true;
-        if (active < wired_cap) return true;
+        if (active +| est_add < wired_cap) return true;
         _ = c.c.mlx_clear_cache();
         if (c.c.mlx_get_active_memory(&active) != 0) return true;
-        return active < wired_cap;
+        return active +| est_add < wired_cap;
+    }
+
+    pub fn canAdmitConcurrentSlot(self: *const EngineLoop) bool {
+        return self.canAdmitConcurrentSlotForTokens(0);
     }
 
     pub fn stop(self: *EngineLoop) void {

@@ -177,6 +177,12 @@ pub const ServerState = struct {
         }
         const fresh = memory_mod.samplePressureLevel(0.92, 0.95);
         self.system_pressure.store(@intFromEnum(fresh), .release);
+        // Anti-livelock: if nothing is running, allow a lone request through
+        // (downgraded to `.warn`, which still blocks concurrent slot expansion)
+        // so the server never deadlocks returning 503 forever on idle pressure.
+        if (fresh == .critical and self.active_requests.load(.acquire) == 0) {
+            return .warn;
+        }
         return fresh;
     }
     /// Message for the 400 sent when a prompt plus its generation budget

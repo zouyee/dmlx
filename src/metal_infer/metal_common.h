@@ -125,6 +125,60 @@ static inline void dmlx_set_q4_buffers(
     [enc setBuffer:q4.biases.buf offset:q4.biases.offset atIndex:base_idx + 2];
 }
 
+// Zero-allocation per-encoder state deduplication cache.
+// Eliminates redundant Objective-C `setComputePipelineState:` and
+// `setBuffer:offset:atIndex:` calls inside multi-slot / multi-dispatch loops
+// within a single MTLComputeCommandEncoder scope.
+typedef struct {
+    __unsafe_unretained id<MTLComputePipelineState> last_pso;
+    __unsafe_unretained id<MTLBuffer> last_buf[32];
+    NSUInteger last_off[32];
+    uint32_t valid_mask;
+} DmlxEncoderCache;
+
+static inline void dmlx_enc_cache_reset(DmlxEncoderCache *c) {
+    c->last_pso = nil;
+    c->valid_mask = 0;
+}
+
+static inline void dmlx_enc_set_pso(
+    id<MTLComputeCommandEncoder> enc,
+    DmlxEncoderCache *c,
+    id<MTLComputePipelineState> pso
+) {
+    if (c && c->last_pso == pso) return;
+    [enc setComputePipelineState:pso];
+    if (c) c->last_pso = pso;
+}
+
+static inline void dmlx_enc_set_buf(
+    id<MTLComputeCommandEncoder> enc,
+    DmlxEncoderCache *c,
+    id<MTLBuffer> buf,
+    NSUInteger off,
+    NSUInteger idx
+) {
+    if (c && idx < 32) {
+        const uint32_t bit = 1u << idx;
+        if ((c->valid_mask & bit) && c->last_buf[idx] == buf && c->last_off[idx] == off) return;
+        c->last_buf[idx] = buf;
+        c->last_off[idx] = off;
+        c->valid_mask |= bit;
+    }
+    [enc setBuffer:buf offset:off atIndex:idx];
+}
+
+static inline void dmlx_enc_set_bytes(
+    id<MTLComputeCommandEncoder> enc,
+    DmlxEncoderCache *c,
+    const void *bytes,
+    NSUInteger len,
+    NSUInteger idx
+) {
+    if (c && idx < 32) c->valid_mask &= ~(1u << idx);
+    [enc setBytes:bytes length:len atIndex:idx];
+}
+
 static inline id<MTLLibrary> dmlx_compile_library(
     id<MTLDevice> dev,
     const char *model_msl,
@@ -209,6 +263,48 @@ static inline void dmlx_destroy_residency_set(
     if (!rset) return;
     if (queue) [queue removeResidencySet:rset];
     [rset endResidency];
+}
+
+// Reads `DMLX_METAL_TIMEOUT_MS` once (default 30000 ms, clamped to [1000, 300000]).
+static inline uint64_t dmlx_metal_timeout_ms(void) {
+    static int64_t cached = -1;
+    if (cached < 0) {
+        int64_t val = 30000;
+        const char *env = getenv("DMLX_METAL_TIMEOUT_MS");
+        if (env && env[0] != '\0') {
+            long parsed = strtol(env, NULL, 10);
+            if (parsed >= 1000 && parsed <= 300000) val = parsed;
+        }
+        cached = val;
+    }
+    return (uint64_t)cached;
+}
+
+// Commits `cb` and waits with a bounded watchdog timeout so a hung Metal shader
+// never deadlocks the engine thread silently. Returns 0 on MTLCommandBufferStatusCompleted.
+static inline int dmlx_commit_and_wait(id<MTLCommandBuffer> cb, const char *tag) {
+    if (!cb) return -1;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completed) {
+        (void)completed;
+        dispatch_semaphore_signal(sem);
+    }];
+    const double t0 = dmlx_now_ms();
+    [cb commit];
+    const uint64_t timeout_ms = dmlx_metal_timeout_ms();
+    long w = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * 1000000LL));
+    if (w != 0) {
+        fprintf(stderr, "[metal-watchdog] %s timed out after %llu ms (status=%lu)\n",
+                tag ? tag : "cb", (unsigned long long)timeout_ms, (unsigned long)cb.status);
+        return -10;
+    }
+    if (cb.status != MTLCommandBufferStatusCompleted) {
+        fprintf(stderr, "[metal-watchdog] %s failed after %.1f ms (status=%lu, err=%s)\n",
+                tag ? tag : "cb", dmlx_now_ms() - t0, (unsigned long)cb.status,
+                cb.error ? cb.error.localizedDescription.UTF8String : "unknown");
+        return -11;
+    }
+    return 0;
 }
 
 #endif // DMLX_METAL_COMMON_H

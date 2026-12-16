@@ -208,19 +208,43 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io) !u8 {
         report(.pass, "MLX buffer pool clear threshold: {d} GB (auto)", .{cache_clear.bytes / (1 << 30)});
     }
     report(.pass, "system memory guard: default warn at 92% RAM, shed at 95% (--system-mem-guard)", .{});
+    report(.pass, "Metal command watchdog: {d} ms timeout (override via DMLX_METAL_TIMEOUT_MS)", .{runtime_config.metalTimeoutMs()});
 
     std.debug.print("\n== audio & realtime ==\n", .{});
+    const mlx_tts_bin = try capture(allocator, io, &.{ "which", "mlx_audio.tts.generate" });
+    defer if (mlx_tts_bin) |b| allocator.free(b);
+    const mlx_stt_bin = try capture(allocator, io, &.{ "which", "mlx_audio.stt.generate" });
+    defer if (mlx_stt_bin) |b| allocator.free(b);
+
     if (runtime_config.ttsCmd()) |cmd| {
         report(.pass, "TTS backend: custom command via DMLX_TTS_CMD ({s})", .{cmd});
+    } else if (runtime_config.ttsModel()) |model_id| {
+        if (mlx_tts_bin != null) {
+            report(.pass, "TTS backend: mlx-audio neural TTS via DMLX_TTS_MODEL ({s})", .{model_id});
+        } else {
+            report(.warn, "TTS backend: DMLX_TTS_MODEL={s} set, but mlx_audio.tts.generate not found in PATH", .{model_id});
+        }
     } else {
-        report(.pass, "TTS backend: macOS in-process SpeechSynthesis + ExtAudioFile (24kHz PCM16; fallback /usr/bin/say; override via DMLX_TTS_CMD)", .{});
+        if (mlx_tts_bin != null) {
+            report(.pass, "TTS backend: macOS in-process SpeechSynthesis (24kHz PCM16; mlx-audio CLI installed — set DMLX_TTS_MODEL to enable neural TTS)", .{});
+        } else {
+            report(.pass, "TTS backend: macOS in-process SpeechSynthesis + ExtAudioFile (24kHz PCM16; fallback /usr/bin/say; override via DMLX_TTS_MODEL or DMLX_TTS_CMD)", .{});
+        }
     }
     if (runtime_config.sttCmd()) |cmd| {
         report(.pass, "STT backend: custom command via DMLX_STT_CMD ({s})", .{cmd});
+    } else if (runtime_config.sttModel()) |model_id| {
+        if (mlx_stt_bin != null) {
+            report(.pass, "STT backend: mlx-audio neural STT via DMLX_STT_MODEL ({s})", .{model_id});
+        } else {
+            report(.warn, "STT backend: DMLX_STT_MODEL={s} set, but mlx_audio.stt.generate not found in PATH", .{model_id});
+        }
     } else if (runtime_config.whisperModel()) |wm| {
         report(.pass, "STT backend: whisper-cli with DMLX_WHISPER_MODEL ({s})", .{wm});
+    } else if (mlx_stt_bin != null) {
+        report(.info, "STT backend: not configured (mlx-audio CLI installed — set DMLX_STT_MODEL, DMLX_WHISPER_MODEL, or DMLX_STT_CMD)", .{});
     } else {
-        report(.info, "STT backend: not configured (set DMLX_STT_CMD or DMLX_WHISPER_MODEL to enable /v1/audio/transcriptions)", .{});
+        report(.info, "STT backend: not configured (set DMLX_STT_MODEL, DMLX_WHISPER_MODEL, or DMLX_STT_CMD to enable /v1/audio/transcriptions)", .{});
     }
     const rt_stream_tts = runtime_config.realtimeSentenceTtsEnabled();
     report(.pass, "Realtime audio: sentence-streaming TTS={s}, chunk={d} B (~{d} ms @ 24kHz PCM16)", .{

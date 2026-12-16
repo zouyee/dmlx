@@ -36,8 +36,10 @@ var tts_cache_mu: pthread.pthread_mutex_t = .{};
 var tts_cache_entries: [32]TtsCacheEntry = .{TtsCacheEntry{}} ** 32;
 var tts_cache_next: usize = 0;
 
-fn ttsCacheKey(req: SpeechRequest, speed_bucket: u32) u64 {
+fn ttsCacheKey(req: SpeechRequest, speed_bucket: u32, model_tag: ?[]const u8) u64 {
     var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
+    if (model_tag) |m| h.update(m);
+    h.update(&[_]u8{0});
     h.update(req.input);
     h.update(&[_]u8{0});
     h.update(req.voice);
@@ -317,16 +319,58 @@ fn runOk(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8) !bo
     };
 }
 
-/// Synthesize speech audio using `DMLX_TTS_CMD` if configured, otherwise macOS
-/// native 1-step `/usr/bin/say --file-format=WAVE --data-format=LEI16@24000`
-/// (with `afconvert` for aac/flac and `ffmpeg` for mp3/opus).
+fn convertWavFileToFormat(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    wav_path: []const u8,
+    format: AudioFormat,
+    cache_key: u64,
+) !SpeechResult {
+    if (format == .wav) {
+        const bytes = try readFileAll(allocator, wav_path, 32 * 1024 * 1024);
+        ttsCachePut(cache_key, format, format.contentType(), bytes);
+        return .{ .bytes = bytes, .content_type = format.contentType() };
+    }
+    if (format == .pcm) {
+        const wav_bytes = try readFileAll(allocator, wav_path, 32 * 1024 * 1024);
+        defer allocator.free(wav_bytes);
+        const info = parseWav(wav_bytes) orelse return error.TtsConvertFailed;
+        const pcm = try allocator.dupe(u8, info.pcm);
+        ttsCachePut(cache_key, format, format.contentType(), pcm);
+        return .{ .bytes = pcm, .content_type = format.contentType() };
+    }
+
+    const out_path = try makeTmpPath(allocator, "tts_enc", format.ext());
+    defer {
+        deleteFileQuiet(out_path);
+        allocator.free(out_path);
+    }
+    const enc_ok: bool = switch (format) {
+        .aac => try runOk(allocator, io, &.{ "/usr/bin/afconvert", "-f", "adts", "-d", "aac", wav_path, out_path }),
+        .flac => try runOk(allocator, io, &.{ "/usr/bin/afconvert", "-f", "flac", "-d", "flac", wav_path, out_path }),
+        .mp3 => try runOk(allocator, io, &.{ "ffmpeg", "-y", "-v", "error", "-i", wav_path, "-f", "mp3", out_path }),
+        .opus => try runOk(allocator, io, &.{ "ffmpeg", "-y", "-v", "error", "-i", wav_path, "-c:a", "libopus", "-f", "opus", out_path }),
+        .wav, .pcm => unreachable,
+    };
+    if (!enc_ok) return error.TtsConvertFailed;
+    const bytes = try readFileAll(allocator, out_path, 32 * 1024 * 1024);
+    ttsCachePut(cache_key, format, format.contentType(), bytes);
+    return .{ .bytes = bytes, .content_type = format.contentType() };
+}
+
+/// Synthesize speech audio using:
+///   1. `DMLX_TTS_CMD` (custom external shell command),
+///   2. `DMLX_TTS_MODEL` (built-in `mlx_audio.tts.generate` neural TTS),
+///   3. macOS in-process `SpeechChannel` + `ExtAudioFile` (zero fork, 24kHz PCM16),
+///   4. `/usr/bin/say` fallback.
 pub fn synthesize(allocator: std.mem.Allocator, io: std.Io, req: SpeechRequest) !SpeechResult {
     if (req.input.len == 0) return error.EmptyInput;
     const clamped_speed = std.math.clamp(req.speed, 0.25, 4.0);
     const speed_bucket: u32 = @intFromFloat(@round(clamped_speed * 100.0));
-    const cache_key = ttsCacheKey(req, speed_bucket);
+    const tts_model = runtime_config.ttsModel();
+    const cache_key = ttsCacheKey(req, speed_bucket, tts_model);
 
-    // Fast path for repeated phrases when using the default native TTS backend.
+    // Fast path for repeated phrases when using built-in backends.
     if (runtime_config.ttsCmd() == null) {
         if (ttsCacheGet(allocator, cache_key, req.format)) |hit| return hit;
     }
@@ -362,6 +406,46 @@ pub fn synthesize(allocator: std.mem.Allocator, io: std.Io, req: SpeechRequest) 
         if (!ok) return error.TtsBackendFailed;
         const bytes = try readFileAll(allocator, out_path, 32 * 1024 * 1024);
         return .{ .bytes = bytes, .content_type = req.format.contentType() };
+    }
+
+    // Built-in Apple Silicon neural TTS via `mlx_audio.tts.generate` when `DMLX_TTS_MODEL` is set.
+    if (tts_model) |model_id| {
+        const seq = tmp_counter.fetchAdd(1, .monotonic);
+        const pid = std.c.getpid();
+        const file_prefix = try std.fmt.allocPrint(allocator, "dmlx_mlxtts_{d}_{d}", .{ pid, seq });
+        defer allocator.free(file_prefix);
+        const wav_path = try std.fmt.allocPrint(allocator, "/tmp/{s}.wav", .{file_prefix});
+        defer {
+            deleteFileQuiet(wav_path);
+            allocator.free(wav_path);
+        }
+        var spd_buf: [16]u8 = undefined;
+        const spd_s = try std.fmt.bufPrint(&spd_buf, "{d:.2}", .{clamped_speed});
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(allocator);
+        try argv.appendSlice(allocator, &.{
+            "mlx_audio.tts.generate",
+            "--model",
+            model_id,
+            "--text",
+            req.input,
+            "--speed",
+            spd_s,
+            "--output_path",
+            "/tmp",
+            "--file_prefix",
+            file_prefix,
+            "--audio_format",
+            "wav",
+            "--join_audio",
+        });
+        if (req.voice.len > 0) {
+            try argv.appendSlice(allocator, &.{ "--voice", req.voice });
+        }
+        if (try runOk(allocator, io, argv.items)) {
+            return convertWavFileToFormat(allocator, io, wav_path, req.format, cache_key);
+        }
+        return error.TtsBackendFailed;
     }
 
     // Primary macOS native path: in-process reusable SpeechChannel + ExtAudioFile
@@ -461,37 +545,7 @@ pub fn synthesize(allocator: std.mem.Allocator, io: std.Io, req: SpeechRequest) 
     }
     if (!say_ok) return error.TtsBackendFailed;
 
-    if (req.format == .wav) {
-        const bytes = try readFileAll(allocator, wav_path, 32 * 1024 * 1024);
-        ttsCachePut(cache_key, req.format, req.format.contentType(), bytes);
-        return .{ .bytes = bytes, .content_type = req.format.contentType() };
-    }
-    if (req.format == .pcm) {
-        const wav_bytes = try readFileAll(allocator, wav_path, 32 * 1024 * 1024);
-        defer allocator.free(wav_bytes);
-        const info = parseWav(wav_bytes) orelse return error.TtsConvertFailed;
-        const pcm = try allocator.dupe(u8, info.pcm);
-        ttsCachePut(cache_key, req.format, req.format.contentType(), pcm);
-        return .{ .bytes = pcm, .content_type = req.format.contentType() };
-    }
-
-    // Compressed formats: use afconvert for AAC/FLAC, ffmpeg for MP3/Opus.
-    const out_path = try makeTmpPath(allocator, "tts_enc", req.format.ext());
-    defer {
-        deleteFileQuiet(out_path);
-        allocator.free(out_path);
-    }
-    const enc_ok: bool = switch (req.format) {
-        .aac => try runOk(allocator, io, &.{ "/usr/bin/afconvert", "-f", "adts", "-d", "aac", wav_path, out_path }),
-        .flac => try runOk(allocator, io, &.{ "/usr/bin/afconvert", "-f", "flac", "-d", "flac", wav_path, out_path }),
-        .mp3 => try runOk(allocator, io, &.{ "ffmpeg", "-y", "-v", "error", "-i", wav_path, "-f", "mp3", out_path }),
-        .opus => try runOk(allocator, io, &.{ "ffmpeg", "-y", "-v", "error", "-i", wav_path, "-c:a", "libopus", "-f", "opus", out_path }),
-        .wav, .pcm => unreachable,
-    };
-    if (!enc_ok) return error.TtsConvertFailed;
-    const bytes = try readFileAll(allocator, out_path, 32 * 1024 * 1024);
-    ttsCachePut(cache_key, req.format, req.format.contentType(), bytes);
-    return .{ .bytes = bytes, .content_type = req.format.contentType() };
+    return convertWavFileToFormat(allocator, io, wav_path, req.format, cache_key);
 }
 
 fn inferExt(filename: []const u8) []const u8 {
@@ -541,6 +595,43 @@ pub fn transcribe(allocator: std.mem.Allocator, io: std.Io, req: TranscribeReque
         allocator.free(res.stdout);
         return .{
             .text = text,
+            .language = try allocator.dupe(u8, lang_in),
+            .duration_sec = dur_sec,
+        };
+    }
+
+    // Built-in Apple Silicon neural STT via `mlx_audio.stt.generate` when `DMLX_STT_MODEL` is set.
+    if (runtime_config.sttModel()) |model_id| {
+        const seq = tmp_counter.fetchAdd(1, .monotonic);
+        const pid = std.c.getpid();
+        const out_prefix = try std.fmt.allocPrint(allocator, "/tmp/dmlx_mlxstt_{d}_{d}", .{ pid, seq });
+        defer allocator.free(out_prefix);
+        const out_txt = try std.fmt.allocPrint(allocator, "{s}.txt", .{out_prefix});
+        defer {
+            deleteFileQuiet(out_txt);
+            allocator.free(out_txt);
+        }
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(allocator);
+        try argv.appendSlice(allocator, &.{
+            "mlx_audio.stt.generate",
+            "--model",
+            model_id,
+            "--audio",
+            in_path,
+            "--output-path",
+            out_prefix,
+            "--format",
+            "txt",
+        });
+        if (req.language) |l| try argv.appendSlice(allocator, &.{ "--language", l });
+        if (req.prompt) |p| try argv.appendSlice(allocator, &.{ "--prompt", p });
+        if (!(try runOk(allocator, io, argv.items))) return error.SttBackendFailed;
+        const raw = try readFileAll(allocator, out_txt, 2 * 1024 * 1024);
+        defer allocator.free(raw);
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        return .{
+            .text = try allocator.dupe(u8, trimmed),
             .language = try allocator.dupe(u8, lang_in),
             .duration_sec = dur_sec,
         };

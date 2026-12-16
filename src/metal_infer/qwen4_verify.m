@@ -2054,40 +2054,44 @@ int qwen4_native_verify_tree_batch(
                 [enc dispatchThreadgroups:MTLSizeMake(2, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 Q4_BARRIER(enc);
 
-                [enc setComputePipelineState:e->p_moe_gu_qmv];
-                [enc setBuffer:e->b_mixed offset:0 atIndex:0];
-                [enc setBuffer:e->b_u_experts offset:0 atIndex:1];
-                [enc setBuffer:e->b_u_masks offset:0 atIndex:2];
-                [enc setBuffer:e->b_u_slots offset:0 atIndex:3];
-                [enc setBuffer:lb->sw_gate_up.w.buf offset:lb->sw_gate_up.w.offset atIndex:4];
-                [enc setBuffer:lb->sw_gate_up.scales.buf offset:lb->sw_gate_up.scales.offset atIndex:5];
-                [enc setBuffer:lb->sw_gate_up.biases.buf offset:lb->sw_gate_up.biases.offset atIndex:6];
-                [enc setBuffer:e->b_moe_mid offset:0 atIndex:7];
-                [enc setBuffer:e->b_moe_indirect offset:0 atIndex:8];
-                [enc dispatchThreadgroupsWithIndirectBuffer:e->b_moe_indirect indirectBufferOffset:24 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                {
+                    DmlxEncoderCache moe_ec;
+                    dmlx_enc_cache_reset(&moe_ec);
+                    dmlx_enc_set_pso(enc, &moe_ec, e->p_moe_gu_qmv);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_mixed, 0, 0);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_u_experts, 0, 1);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_u_masks, 0, 2);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_u_slots, 0, 3);
+                    dmlx_enc_set_buf(enc, &moe_ec, lb->sw_gate_up.w.buf, lb->sw_gate_up.w.offset, 4);
+                    dmlx_enc_set_buf(enc, &moe_ec, lb->sw_gate_up.scales.buf, lb->sw_gate_up.scales.offset, 5);
+                    dmlx_enc_set_buf(enc, &moe_ec, lb->sw_gate_up.biases.buf, lb->sw_gate_up.biases.offset, 6);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_moe_mid, 0, 7);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_moe_indirect, 0, 8);
+                    [enc dispatchThreadgroupsWithIndirectBuffer:e->b_moe_indirect indirectBufferOffset:24 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                [enc setComputePipelineState:e->p_moe_gu_sg8];
-                [enc setBuffer:e->b_mixed offset:0 atIndex:0];
-                [enc setBuffer:e->b_u_experts offset:0 atIndex:1];
-                [enc setBuffer:e->b_u_masks offset:0 atIndex:2];
-                [enc setBuffer:e->b_u_slots offset:0 atIndex:3];
-                [enc setBuffer:lb->sw_gate_up.w.buf offset:lb->sw_gate_up.w.offset atIndex:4];
-                [enc setBuffer:lb->sw_gate_up.scales.buf offset:lb->sw_gate_up.scales.offset atIndex:5];
-                [enc setBuffer:lb->sw_gate_up.biases.buf offset:lb->sw_gate_up.biases.offset atIndex:6];
-                [enc setBuffer:e->b_moe_mid offset:0 atIndex:7];
-                [enc dispatchThreadgroupsWithIndirectBuffer:e->b_moe_indirect indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                Q4_BARRIER(enc);
+                    dmlx_enc_set_pso(enc, &moe_ec, e->p_moe_gu_sg8);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_mixed, 0, 0);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_u_experts, 0, 1);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_u_masks, 0, 2);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_u_slots, 0, 3);
+                    dmlx_enc_set_buf(enc, &moe_ec, lb->sw_gate_up.w.buf, lb->sw_gate_up.w.offset, 4);
+                    dmlx_enc_set_buf(enc, &moe_ec, lb->sw_gate_up.scales.buf, lb->sw_gate_up.scales.offset, 5);
+                    dmlx_enc_set_buf(enc, &moe_ec, lb->sw_gate_up.biases.buf, lb->sw_gate_up.biases.offset, 6);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_moe_mid, 0, 7);
+                    [enc dispatchThreadgroupsWithIndirectBuffer:e->b_moe_indirect indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    Q4_BARRIER(enc);
 
-                [enc setComputePipelineState:e->p_moe_down_sg8];
-                [enc setBuffer:e->b_moe_mid offset:0 atIndex:0];
-                [enc setBuffer:e->b_u_experts offset:0 atIndex:1];
-                [enc setBuffer:e->b_u_masks offset:0 atIndex:2];
-                [enc setBuffer:e->b_u_slots offset:0 atIndex:3];
-                [enc setBuffer:lb->sw_down.w.buf offset:lb->sw_down.w.offset atIndex:4];
-                [enc setBuffer:lb->sw_down.scales.buf offset:lb->sw_down.scales.offset atIndex:5];
-                [enc setBuffer:lb->sw_down.biases.buf offset:lb->sw_down.biases.offset atIndex:6];
-                [enc setBuffer:e->b_moe_d_out offset:0 atIndex:7];
-                [enc dispatchThreadgroupsWithIndirectBuffer:e->b_moe_indirect indirectBufferOffset:12 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    dmlx_enc_set_pso(enc, &moe_ec, e->p_moe_down_sg8);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_moe_mid, 0, 0);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_u_experts, 0, 1);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_u_masks, 0, 2);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_u_slots, 0, 3);
+                    dmlx_enc_set_buf(enc, &moe_ec, lb->sw_down.w.buf, lb->sw_down.w.offset, 4);
+                    dmlx_enc_set_buf(enc, &moe_ec, lb->sw_down.scales.buf, lb->sw_down.scales.offset, 5);
+                    dmlx_enc_set_buf(enc, &moe_ec, lb->sw_down.biases.buf, lb->sw_down.biases.offset, 6);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_moe_d_out, 0, 7);
+                    [enc dispatchThreadgroupsWithIndirectBuffer:e->b_moe_indirect indirectBufferOffset:12 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
 
                 enc_sg8(enc, e->p_sg8_qmm, e->b_sh_mid, 0, &lb->sh_down, e->b_sh_out, S);
                 Q4_BARRIER(enc);
@@ -2113,55 +2117,59 @@ int qwen4_native_verify_tree_batch(
                 [enc dispatchThreadgroups:MTLSizeMake(2, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 Q4_BARRIER(enc);
 
-                const NSUInteger mma_work_off = 256u * sizeof(uint32_t);
-                [enc setComputePipelineState:e->p_moe_gu_qmv_prefill];
-                [enc setBuffer:e->b_mixed offset:0 atIndex:0];
-                [enc setBuffer:e->b_pf_work_exp offset:0 atIndex:1];
-                [enc setBuffer:e->b_pf_work_off offset:0 atIndex:2];
-                [enc setBuffer:e->b_pf_work_cnt offset:0 atIndex:3];
-                [enc setBuffer:e->b_pf_pairs offset:0 atIndex:4];
-                [enc setBuffer:lb->sw_gate_up.w.buf offset:lb->sw_gate_up.w.offset atIndex:5];
-                [enc setBuffer:lb->sw_gate_up.scales.buf offset:lb->sw_gate_up.scales.offset atIndex:6];
-                [enc setBuffer:lb->sw_gate_up.biases.buf offset:lb->sw_gate_up.biases.offset atIndex:7];
-                [enc setBuffer:e->b_moe_mid offset:0 atIndex:8];
-                [enc dispatchThreadgroupsWithIndirectBuffer:e->b_moe_indirect indirectBufferOffset:24 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                {
+                    const NSUInteger mma_work_off = 256u * sizeof(uint32_t);
+                    DmlxEncoderCache moe_ec;
+                    dmlx_enc_cache_reset(&moe_ec);
+                    dmlx_enc_set_pso(enc, &moe_ec, e->p_moe_gu_qmv_prefill);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_mixed, 0, 0);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_pf_work_exp, 0, 1);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_pf_work_off, 0, 2);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_pf_work_cnt, 0, 3);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_pf_pairs, 0, 4);
+                    dmlx_enc_set_buf(enc, &moe_ec, lb->sw_gate_up.w.buf, lb->sw_gate_up.w.offset, 5);
+                    dmlx_enc_set_buf(enc, &moe_ec, lb->sw_gate_up.scales.buf, lb->sw_gate_up.scales.offset, 6);
+                    dmlx_enc_set_buf(enc, &moe_ec, lb->sw_gate_up.biases.buf, lb->sw_gate_up.biases.offset, 7);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_moe_mid, 0, 8);
+                    [enc dispatchThreadgroupsWithIndirectBuffer:e->b_moe_indirect indirectBufferOffset:24 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                [enc setComputePipelineState:e->p_moe_gu_prefill];
-                [enc setBuffer:e->b_mixed offset:0 atIndex:0];
-                [enc setBuffer:e->b_pf_work_exp offset:mma_work_off atIndex:1];
-                [enc setBuffer:e->b_pf_work_off offset:mma_work_off atIndex:2];
-                [enc setBuffer:e->b_pf_work_cnt offset:mma_work_off atIndex:3];
-                [enc setBuffer:e->b_pf_pairs offset:0 atIndex:4];
-                [enc setBuffer:lb->sw_gate_up.w.buf offset:lb->sw_gate_up.w.offset atIndex:5];
-                [enc setBuffer:lb->sw_gate_up.scales.buf offset:lb->sw_gate_up.scales.offset atIndex:6];
-                [enc setBuffer:lb->sw_gate_up.biases.buf offset:lb->sw_gate_up.biases.offset atIndex:7];
-                [enc setBuffer:e->b_moe_mid offset:0 atIndex:8];
-                [enc dispatchThreadgroupsWithIndirectBuffer:e->b_moe_indirect indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                Q4_BARRIER(enc);
+                    dmlx_enc_set_pso(enc, &moe_ec, e->p_moe_gu_prefill);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_mixed, 0, 0);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_pf_work_exp, mma_work_off, 1);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_pf_work_off, mma_work_off, 2);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_pf_work_cnt, mma_work_off, 3);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_pf_pairs, 0, 4);
+                    dmlx_enc_set_buf(enc, &moe_ec, lb->sw_gate_up.w.buf, lb->sw_gate_up.w.offset, 5);
+                    dmlx_enc_set_buf(enc, &moe_ec, lb->sw_gate_up.scales.buf, lb->sw_gate_up.scales.offset, 6);
+                    dmlx_enc_set_buf(enc, &moe_ec, lb->sw_gate_up.biases.buf, lb->sw_gate_up.biases.offset, 7);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_moe_mid, 0, 8);
+                    [enc dispatchThreadgroupsWithIndirectBuffer:e->b_moe_indirect indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    Q4_BARRIER(enc);
 
-                [enc setComputePipelineState:e->p_moe_down_qmv_prefill];
-                [enc setBuffer:e->b_moe_mid offset:0 atIndex:0];
-                [enc setBuffer:e->b_pf_work_exp offset:0 atIndex:1];
-                [enc setBuffer:e->b_pf_work_off offset:0 atIndex:2];
-                [enc setBuffer:e->b_pf_work_cnt offset:0 atIndex:3];
-                [enc setBuffer:e->b_pf_pairs offset:0 atIndex:4];
-                [enc setBuffer:lb->sw_down.w.buf offset:lb->sw_down.w.offset atIndex:5];
-                [enc setBuffer:lb->sw_down.scales.buf offset:lb->sw_down.scales.offset atIndex:6];
-                [enc setBuffer:lb->sw_down.biases.buf offset:lb->sw_down.biases.offset atIndex:7];
-                [enc setBuffer:e->b_moe_d_out offset:0 atIndex:8];
-                [enc dispatchThreadgroupsWithIndirectBuffer:e->b_moe_indirect indirectBufferOffset:36 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    dmlx_enc_set_pso(enc, &moe_ec, e->p_moe_down_qmv_prefill);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_moe_mid, 0, 0);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_pf_work_exp, 0, 1);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_pf_work_off, 0, 2);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_pf_work_cnt, 0, 3);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_pf_pairs, 0, 4);
+                    dmlx_enc_set_buf(enc, &moe_ec, lb->sw_down.w.buf, lb->sw_down.w.offset, 5);
+                    dmlx_enc_set_buf(enc, &moe_ec, lb->sw_down.scales.buf, lb->sw_down.scales.offset, 6);
+                    dmlx_enc_set_buf(enc, &moe_ec, lb->sw_down.biases.buf, lb->sw_down.biases.offset, 7);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_moe_d_out, 0, 8);
+                    [enc dispatchThreadgroupsWithIndirectBuffer:e->b_moe_indirect indirectBufferOffset:36 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                [enc setComputePipelineState:e->p_moe_down_prefill];
-                [enc setBuffer:e->b_moe_mid offset:0 atIndex:0];
-                [enc setBuffer:e->b_pf_work_exp offset:mma_work_off atIndex:1];
-                [enc setBuffer:e->b_pf_work_off offset:mma_work_off atIndex:2];
-                [enc setBuffer:e->b_pf_work_cnt offset:mma_work_off atIndex:3];
-                [enc setBuffer:e->b_pf_pairs offset:0 atIndex:4];
-                [enc setBuffer:lb->sw_down.w.buf offset:lb->sw_down.w.offset atIndex:5];
-                [enc setBuffer:lb->sw_down.scales.buf offset:lb->sw_down.scales.offset atIndex:6];
-                [enc setBuffer:lb->sw_down.biases.buf offset:lb->sw_down.biases.offset atIndex:7];
-                [enc setBuffer:e->b_moe_d_out offset:0 atIndex:8];
-                [enc dispatchThreadgroupsWithIndirectBuffer:e->b_moe_indirect indirectBufferOffset:12 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    dmlx_enc_set_pso(enc, &moe_ec, e->p_moe_down_prefill);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_moe_mid, 0, 0);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_pf_work_exp, mma_work_off, 1);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_pf_work_off, mma_work_off, 2);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_pf_work_cnt, mma_work_off, 3);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_pf_pairs, 0, 4);
+                    dmlx_enc_set_buf(enc, &moe_ec, lb->sw_down.w.buf, lb->sw_down.w.offset, 5);
+                    dmlx_enc_set_buf(enc, &moe_ec, lb->sw_down.scales.buf, lb->sw_down.scales.offset, 6);
+                    dmlx_enc_set_buf(enc, &moe_ec, lb->sw_down.biases.buf, lb->sw_down.biases.offset, 7);
+                    dmlx_enc_set_buf(enc, &moe_ec, e->b_moe_d_out, 0, 8);
+                    [enc dispatchThreadgroupsWithIndirectBuffer:e->b_moe_indirect indirectBufferOffset:12 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
 
                 enc_qmm_prefill(e, enc, e->b_sh_mid, 0, &lb->sh_down, e->b_sh_out, S);
                 Q4_BARRIER(enc);
@@ -2237,9 +2245,7 @@ int qwen4_native_verify_tree_batch(
             e->pending_enc = enc;
         } else {
             [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-            if (cb.status != MTLCommandBufferStatusCompleted) return -1;
+            if (dmlx_commit_and_wait(cb, "qwen4_verify_tree_batch") != 0) return -1;
         }
 
         uint64_t t1 = mach_absolute_time();

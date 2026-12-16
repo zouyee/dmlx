@@ -256,6 +256,29 @@ static inline void df2_refresh_ring_cache_b(
     df2_resolve_ring(e, rings, e->cached_ring_k_b, e->cached_ring_v_b);
 }
 
+static inline void df2_enc_qmm_m16_cached(
+    id<MTLComputeCommandEncoder> enc,
+    DmlxEncoderCache *ec,
+    id<MTLComputePipelineState> pso,
+    id<MTLBuffer> x, NSUInteger x_off,
+    const Df2Q4 *q,
+    id<MTLBuffer> y, NSUInteger y_off,
+    int32_t M, int32_t N_cur, int32_t out_stride,
+    int32_t n_off, int32_t out_off,
+    int32_t wk
+) {
+    dmlx_enc_set_pso(enc, ec, pso);
+    dmlx_enc_set_buf(enc, ec, x, x_off, 0);
+    dmlx_enc_set_buf(enc, ec, q->w.buf, q->w.offset, 1);
+    dmlx_enc_set_buf(enc, ec, q->scales.buf, q->scales.offset, 2);
+    dmlx_enc_set_buf(enc, ec, q->biases.buf, q->biases.offset, 3);
+    dmlx_enc_set_buf(enc, ec, y, y_off, 4);
+    int32_t dims[4] = {M, out_stride, n_off, out_off};
+    dmlx_enc_set_bytes(enc, ec, dims, sizeof(dims), 5);
+    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(N_cur / 16), 1, 1)
+        threadsPerThreadgroup:MTLSizeMake((NSUInteger)(wk * 32), 1, 1)];
+}
+
 static inline void df2_enc_qmm_m16(
     id<MTLComputeCommandEncoder> enc,
     id<MTLComputePipelineState> pso,
@@ -266,16 +289,7 @@ static inline void df2_enc_qmm_m16(
     int32_t n_off, int32_t out_off,
     int32_t wk
 ) {
-    [enc setComputePipelineState:pso];
-    [enc setBuffer:x offset:x_off atIndex:0];
-    [enc setBuffer:q->w.buf offset:q->w.offset atIndex:1];
-    [enc setBuffer:q->scales.buf offset:q->scales.offset atIndex:2];
-    [enc setBuffer:q->biases.buf offset:q->biases.offset atIndex:3];
-    [enc setBuffer:y offset:y_off atIndex:4];
-    int32_t dims[4] = {M, out_stride, n_off, out_off};
-    [enc setBytes:dims length:sizeof(dims) atIndex:5];
-    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(N_cur / 16), 1, 1)
-        threadsPerThreadgroup:MTLSizeMake((NSUInteger)(wk * 32), 1, 1)];
+    df2_enc_qmm_m16_cached(enc, NULL, pso, x, x_off, q, y, y_off, M, N_cur, out_stride, n_off, out_off, wk);
 }
 
 static inline void df2_enc_rmsnorm_off(
@@ -1793,10 +1807,14 @@ static int df2_draft_front_chunk(
             df2_enc_rmsnorm(enc, e->pso_rmsnorm, e->buf_h, wl->input_ln, e->buf_xn, (uint32_t)e->H, e->rms_eps, 0, (uint32_t)M_all);
             DF2_BARRIER(enc);
 
-            for (int32_t b0 = 0; b0 < B; b0 += 2) {
-                int32_t b_cnt = (B - b0 >= 2) ? 2 : 1;
-                int32_t m_cur = b_cnt * L;
-                df2_enc_qmm_m16(enc, e->pso_qmm_k2048_m16, e->buf_xn, (NSUInteger)b0 * stride_h, &wl->attn_conv.kernel_proj, e->buf_dyn, (NSUInteger)b0 * stride_dyn, m_cur, dyn_dim, dyn_dim, 0, 0, e->wk_H);
+            {
+                DmlxEncoderCache ec;
+                dmlx_enc_cache_reset(&ec);
+                for (int32_t b0 = 0; b0 < B; b0 += 2) {
+                    int32_t b_cnt = (B - b0 >= 2) ? 2 : 1;
+                    int32_t m_cur = b_cnt * L;
+                    df2_enc_qmm_m16_cached(enc, &ec, e->pso_qmm_k2048_m16, e->buf_xn, (NSUInteger)b0 * stride_h, &wl->attn_conv.kernel_proj, e->buf_dyn, (NSUInteger)b0 * stride_dyn, m_cur, dyn_dim, dyn_dim, 0, 0, e->wk_H);
+                }
             }
             DF2_BARRIER(enc);
 
@@ -1858,21 +1876,23 @@ static int df2_draft_front_chunk(
             // Ring SDPA: all single-split slots run concurrently (write direct_O directly).
             {
                 bool any_single = false;
-                [enc setComputePipelineState:e->pso_ring_sdpa_partial];
+                DmlxEncoderCache sdpa_ec;
+                dmlx_enc_cache_reset(&sdpa_ec);
+                dmlx_enc_set_pso(enc, &sdpa_ec, e->pso_ring_sdpa_partial);
                 for (int32_t b = 0; b < B; ++b) {
                     if (n_splits[b] != 1u) continue;
                     any_single = true;
                     uint32_t sp[8] = {(uint32_t)L, (uint32_t)slots[b].ctx_len, (uint32_t)slots[b].capacity, 1u, df2_f32_bits(sdpa_scale), (uint32_t)e->nh, (uint32_t)e->nkv, 0u};
-                    [enc setBuffer:e->buf_q offset:(NSUInteger)b * stride_q atIndex:0];
-                    [enc setBuffer:ring_k[b][l].buf offset:ring_k[b][l].offset atIndex:1];
-                    [enc setBuffer:ring_v[b][l].buf offset:ring_v[b][l].offset atIndex:2];
-                    [enc setBuffer:e->buf_pk offset:(NSUInteger)b * stride_kv atIndex:3];
-                    [enc setBuffer:e->buf_pv offset:(NSUInteger)b * stride_kv atIndex:4];
-                    [enc setBuffer:e->buf_partial_o offset:0 atIndex:5];
-                    [enc setBuffer:e->buf_partial_m offset:0 atIndex:6];
-                    [enc setBuffer:e->buf_partial_l offset:0 atIndex:7];
-                    [enc setBuffer:e->buf_attn_out offset:(NSUInteger)b * stride_q atIndex:8];
-                    [enc setBytes:sp length:sizeof(sp) atIndex:9];
+                    dmlx_enc_set_buf(enc, &sdpa_ec, e->buf_q, (NSUInteger)b * stride_q, 0);
+                    dmlx_enc_set_buf(enc, &sdpa_ec, ring_k[b][l].buf, ring_k[b][l].offset, 1);
+                    dmlx_enc_set_buf(enc, &sdpa_ec, ring_v[b][l].buf, ring_v[b][l].offset, 2);
+                    dmlx_enc_set_buf(enc, &sdpa_ec, e->buf_pk, (NSUInteger)b * stride_kv, 3);
+                    dmlx_enc_set_buf(enc, &sdpa_ec, e->buf_pv, (NSUInteger)b * stride_kv, 4);
+                    dmlx_enc_set_buf(enc, &sdpa_ec, e->buf_partial_o, 0, 5);
+                    dmlx_enc_set_buf(enc, &sdpa_ec, e->buf_partial_m, 0, 6);
+                    dmlx_enc_set_buf(enc, &sdpa_ec, e->buf_partial_l, 0, 7);
+                    dmlx_enc_set_buf(enc, &sdpa_ec, e->buf_attn_out, (NSUInteger)b * stride_q, 8);
+                    dmlx_enc_set_bytes(enc, &sdpa_ec, sp, sizeof(sp), 9);
                     [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)(e->nh / 4), 1)
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
@@ -1916,9 +1936,13 @@ static int df2_draft_front_chunk(
             }
 
             // O projection concurrent across pairs
-            for (int32_t b0 = 0; b0 < B; b0 += 2) {
-                int32_t b_cnt = (B - b0 >= 2) ? 2 : 1;
-                df2_enc_qmm_m16(enc, e->pso_qmm_o_m16, e->buf_attn_out, (NSUInteger)b0 * stride_q, &wl->o_proj, e->buf_branch, (NSUInteger)b0 * stride_h, b_cnt * L, e->H, e->H, 0, 0, e->wk_H);
+            {
+                DmlxEncoderCache ec;
+                dmlx_enc_cache_reset(&ec);
+                for (int32_t b0 = 0; b0 < B; b0 += 2) {
+                    int32_t b_cnt = (B - b0 >= 2) ? 2 : 1;
+                    df2_enc_qmm_m16_cached(enc, &ec, e->pso_qmm_o_m16, e->buf_attn_out, (NSUInteger)b0 * stride_q, &wl->o_proj, e->buf_branch, (NSUInteger)b0 * stride_h, b_cnt * L, e->H, e->H, 0, 0, e->wk_H);
+                }
             }
             DF2_BARRIER(enc);
 
@@ -1939,9 +1963,13 @@ static int df2_draft_front_chunk(
             df2_enc_rmsnorm(enc, e->pso_rmsnorm, e->buf_h, wl->post_attn_ln, e->buf_xn, (uint32_t)e->H, e->rms_eps, 0, (uint32_t)M_all);
             DF2_BARRIER(enc);
 
-            for (int32_t b0 = 0; b0 < B; b0 += 2) {
-                int32_t b_cnt = (B - b0 >= 2) ? 2 : 1;
-                df2_enc_qmm_m16(enc, e->pso_qmm_k2048_m16, e->buf_xn, (NSUInteger)b0 * stride_h, &wl->mlp_conv.kernel_proj, e->buf_dyn, (NSUInteger)b0 * stride_dyn, b_cnt * L, dyn_dim, dyn_dim, 0, 0, e->wk_H);
+            {
+                DmlxEncoderCache ec;
+                dmlx_enc_cache_reset(&ec);
+                for (int32_t b0 = 0; b0 < B; b0 += 2) {
+                    int32_t b_cnt = (B - b0 >= 2) ? 2 : 1;
+                    df2_enc_qmm_m16_cached(enc, &ec, e->pso_qmm_k2048_m16, e->buf_xn, (NSUInteger)b0 * stride_h, &wl->mlp_conv.kernel_proj, e->buf_dyn, (NSUInteger)b0 * stride_dyn, b_cnt * L, dyn_dim, dyn_dim, 0, 0, e->wk_H);
+                }
             }
             DF2_BARRIER(enc);
 
@@ -1976,9 +2004,13 @@ static int df2_draft_front_chunk(
             }
             DF2_BARRIER(enc);
 
-            for (int32_t b0 = 0; b0 < B; b0 += 2) {
-                int32_t b_cnt = (B - b0 >= 2) ? 2 : 1;
-                df2_enc_qmm_m16(enc, e->pso_qmm_k6144_m16, e->buf_mlp_mid, (NSUInteger)b0 * stride_mlp, &wl->down_proj, e->buf_branch, (NSUInteger)b0 * stride_h, b_cnt * L, e->H, e->H, 0, 0, e->wk_I);
+            {
+                DmlxEncoderCache ec;
+                dmlx_enc_cache_reset(&ec);
+                for (int32_t b0 = 0; b0 < B; b0 += 2) {
+                    int32_t b_cnt = (B - b0 >= 2) ? 2 : 1;
+                    df2_enc_qmm_m16_cached(enc, &ec, e->pso_qmm_k6144_m16, e->buf_mlp_mid, (NSUInteger)b0 * stride_mlp, &wl->down_proj, e->buf_branch, (NSUInteger)b0 * stride_h, b_cnt * L, e->H, e->H, 0, 0, e->wk_I);
+                }
             }
             DF2_BARRIER(enc);
 
@@ -2074,9 +2106,7 @@ static int df2_draft_front_chunk(
         }
 
         [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) return -3;
+        if (dmlx_commit_and_wait(cb, "dflash2_draft_front_chunk") != 0) return -3;
 
         const size_t pk_count = (size_t)P_eff * (size_t)e->sel_topk;
         const size_t pr_count = (size_t)P_eff * (size_t)e->sel_rank;
