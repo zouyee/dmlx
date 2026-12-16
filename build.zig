@@ -681,12 +681,19 @@ pub fn build(b: *std.Build) void {
         .flags = &.{"-fobjc-arc"},
         .language = .objective_c,
     });
+    lib_tests.root_module.addCSourceFile(.{
+        .file = b.path("src/audio/macos_tts.m"),
+        .flags = &.{ "-fobjc-arc", "-Wno-deprecated-declarations" },
+        .language = .objective_c,
+    });
     lib_tests.root_module.linkFramework("Metal", .{});
     lib_tests.root_module.linkFramework("Foundation", .{});
     lib_tests.root_module.linkFramework("ImageIO", .{});
     lib_tests.root_module.linkFramework("CoreGraphics", .{});
     lib_tests.root_module.linkFramework("Accelerate", .{});
     lib_tests.root_module.linkFramework("CoreML", .{});
+    lib_tests.root_module.linkFramework("ApplicationServices", .{});
+    lib_tests.root_module.linkFramework("AudioToolbox", .{});
     const run_lib_tests = b.addRunArtifact(lib_tests);
     if (b.args) |args| {
         run_lib_tests.addArgs(args);
@@ -847,12 +854,19 @@ pub fn build(b: *std.Build) void {
             .flags = &.{"-fobjc-arc"},
             .language = .objective_c,
         });
+        target_step.root_module.addCSourceFile(.{
+            .file = b.path("src/audio/macos_tts.m"),
+            .flags = &.{ "-fobjc-arc", "-Wno-deprecated-declarations" },
+            .language = .objective_c,
+        });
         target_step.root_module.linkFramework("Metal", .{});
         target_step.root_module.linkFramework("Foundation", .{});
         target_step.root_module.linkFramework("ImageIO", .{});
         target_step.root_module.linkFramework("CoreGraphics", .{});
         target_step.root_module.linkFramework("Accelerate", .{});
         target_step.root_module.linkFramework("CoreML", .{});
+        target_step.root_module.linkFramework("ApplicationServices", .{});
+        target_step.root_module.linkFramework("AudioToolbox", .{});
     }
 }
 

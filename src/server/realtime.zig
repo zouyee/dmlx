@@ -23,6 +23,7 @@ const state_mod = @import("state.zig");
 const ws = @import("websocket.zig");
 const proto = @import("realtime_protocol.zig");
 const audio_backend = @import("../audio/backend.zig");
+const runtime_config = @import("../runtime_config.zig");
 
 const ServerState = state_mod.ServerState;
 
@@ -326,6 +327,80 @@ fn buildTurnPrompt(
     };
 }
 
+/// Find the first sentence boundary at or after `min_bytes` for low-latency
+/// streaming TTS in `/v1/realtime`. Supports ASCII `.!?\n` and UTF-8 `。！？`.
+pub fn findSentenceBoundary(text: []const u8, min_bytes: usize) ?usize {
+    if (text.len < min_bytes) return null;
+    var i: usize = min_bytes;
+    while (i < text.len) {
+        const b = text[i];
+        if (b == '\n' or b == '!' or b == '?') {
+            return i + 1;
+        }
+        if (b == '.') {
+            const next_is_digit = (i + 1 < text.len and text[i + 1] >= '0' and text[i + 1] <= '9');
+            const prev_is_digit = (i > 0 and text[i - 1] >= '0' and text[i - 1] <= '9');
+            if (!(prev_is_digit and next_is_digit)) {
+                return i + 1;
+            }
+        }
+        if (i + 3 <= text.len) {
+            const tri = text[i .. i + 3];
+            if (std.mem.eql(u8, tri, "。") or std.mem.eql(u8, tri, "！") or std.mem.eql(u8, tri, "？")) {
+                return i + 3;
+            }
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn emitSpeechSegment(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    fd: std.posix.fd_t,
+    ws_reader: *ws.Reader,
+    resp_id: u64,
+    voice: []const u8,
+    segment: []const u8,
+    cancelled: *bool,
+    peer_closed: *bool,
+    audio_emitted: *bool,
+) void {
+    const trimmed = std.mem.trim(u8, segment, " \t\r\n");
+    if (trimmed.len == 0 or cancelled.* or peer_closed.*) return;
+    var sp = audio_backend.synthesize(allocator, io, .{
+        .input = trimmed,
+        .voice = voice,
+        .format = .pcm,
+        .speed = 1.0,
+    }) catch |err| {
+        std.log.warn("[Realtime] audio output synthesis failed: {}", .{err});
+        proto.writeError(fd, io, allocator, "audio_synthesis_failed", "Failed to synthesize response audio");
+        return;
+    };
+    defer sp.deinit(allocator);
+
+    const chunk_bytes = runtime_config.realtimeAudioChunkBytes();
+    var off: usize = 0;
+    while (off < sp.bytes.len and !cancelled.* and !peer_closed.*) {
+        const step = @min(sp.bytes.len - off, chunk_bytes);
+        proto.writeAudioDelta(fd, io, allocator, resp_id, sp.bytes[off .. off + step]) catch {
+            peer_closed.* = true;
+            return;
+        };
+        audio_emitted.* = true;
+        off += step;
+        var cev = proto.pollClientEvent(allocator, io, fd, ws_reader, 0);
+        defer cev.deinit(allocator);
+        switch (cev) {
+            .closed => peer_closed.* = true,
+            .response_cancel => cancelled.* = true,
+            else => {},
+        }
+    }
+}
+
 fn runRealtimeResponse(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -392,6 +467,9 @@ fn runRealtimeResponse(
     var cancelled = false;
     var finish_reason: engine.TokenEvent.FinishReason = .stop;
     const tpl_type = state.chat_template.template_type;
+    const stream_tts = session.audio_output and runtime_config.realtimeSentenceTtsEnabled();
+    var tts_cursor: usize = 0;
+    var audio_emitted = false;
 
     while (true) {
         if (req.completion.tryGetToken(io)) |ev| {
@@ -406,6 +484,18 @@ fn runRealtimeResponse(
                         req.requestCancel();
                         break;
                     };
+                    if (stream_tts and !cancelled and !peer_closed.*) {
+                        while (findSentenceBoundary(generated_text.items[tts_cursor..], 12)) |rel_end| {
+                            const seg = generated_text.items[tts_cursor .. tts_cursor + rel_end];
+                            tts_cursor += rel_end;
+                            emitSpeechSegment(allocator, io, fd, ws_reader, resp_id, session.voice, seg, &cancelled, peer_closed, &audio_emitted);
+                            if (cancelled or peer_closed.*) {
+                                req.requestCancel();
+                                break;
+                            }
+                        }
+                        if (peer_closed.*) break;
+                    }
                 }
             }
             if (ev.is_final) {
@@ -471,47 +561,29 @@ fn runRealtimeResponse(
     if (built.compacted) session.stats.compactions += 1;
 
     if (!cancelled and !peer_closed.* and session.audio_output and generated_text.items.len > 0) {
+        if (tts_cursor < generated_text.items.len) {
+            emitSpeechSegment(
+                allocator,
+                io,
+                fd,
+                ws_reader,
+                resp_id,
+                session.voice,
+                generated_text.items[tts_cursor..],
+                &cancelled,
+                peer_closed,
+                &audio_emitted,
+            );
+        }
         const trimmed_speech = std.mem.trim(u8, generated_text.items, " \t\r\n");
-        if (trimmed_speech.len > 0) {
-            if (audio_backend.synthesize(allocator, io, .{
-                .input = trimmed_speech,
-                .voice = session.voice,
-                .format = .pcm,
-                .speed = 1.0,
-            })) |sp_init| {
-                var sp = sp_init;
-                defer sp.deinit(allocator);
-                const chunk_bytes: usize = 16384; // ~340 ms of 24kHz mono PCM16 per WS frame
-                var off: usize = 0;
-                while (off < sp.bytes.len and !cancelled and !peer_closed.*) {
-                    const step = @min(sp.bytes.len - off, chunk_bytes);
-                    proto.writeAudioDelta(fd, io, allocator, resp_id, sp.bytes[off .. off + step]) catch {
-                        peer_closed.* = true;
-                        break;
-                    };
-                    off += step;
-                    // Check for barge-in cancel between audio chunks.
-                    var cev = proto.pollClientEvent(allocator, io, fd, ws_reader, 0);
-                    defer cev.deinit(allocator);
-                    switch (cev) {
-                        .closed => peer_closed.* = true,
-                        .response_cancel => cancelled = true,
-                        else => {},
-                    }
-                }
-                if (!peer_closed.*) {
-                    proto.writeAudioDone(fd, io, allocator, resp_id) catch {
-                        peer_closed.* = true;
-                    };
-                    if (!peer_closed.*) {
-                        proto.writeAudioTranscriptDone(fd, io, allocator, resp_id, trimmed_speech) catch {
-                            peer_closed.* = true;
-                        };
-                    }
-                }
-            } else |err| {
-                std.log.warn("[Realtime] audio output synthesis failed: {}", .{err});
-                proto.writeError(fd, io, allocator, "audio_synthesis_failed", "Failed to synthesize response audio");
+        if (audio_emitted and !peer_closed.*) {
+            proto.writeAudioDone(fd, io, allocator, resp_id) catch {
+                peer_closed.* = true;
+            };
+            if (!peer_closed.*) {
+                proto.writeAudioTranscriptDone(fd, io, allocator, resp_id, trimmed_speech) catch {
+                    peer_closed.* = true;
+                };
             }
         }
     }
@@ -665,4 +737,13 @@ pub fn handleRealtimeConnection(
             .response_cancel => try proto.writeCancelledAck(fd, io),
         }
     }
+}
+
+test "findSentenceBoundary splits English/CJK sentences and skips decimals" {
+    try std.testing.expectEqual(@as(?usize, null), findSentenceBoundary("Hello world", 12));
+    try std.testing.expectEqual(@as(?usize, 18), findSentenceBoundary("Pi is approx 3.14.", 8));
+    try std.testing.expectEqual(@as(?usize, 15), findSentenceBoundary("First sentence. Second.", 8));
+    const zh = "你好，这是第一句话。第二句";
+    const cut = findSentenceBoundary(zh, 6).?;
+    try std.testing.expectEqualStrings("你好，这是第一句话。", zh[0..cut]);
 }
