@@ -17,6 +17,10 @@ pub const Role = enum {
     mtp_drafter,
     /// Large MoE served through the native SSD-streaming path.
     moe_native,
+    /// Native `mlx-c` speech-to-text model (Whisper).
+    audio_stt,
+    /// Native `mlx-c` text-to-speech model (Kokoro).
+    audio_tts,
 };
 
 pub const Entry = struct {
@@ -151,6 +155,26 @@ pub const entries = [_]Entry{
         .dir_name = "DeepSeek-V4-Flash-4bit",
         .required_files = &.{ "config.json", "tokenizer.json" },
         .needs_packed_experts = true,
+    },
+    .{
+        .alias = "whisper-large-v3-turbo",
+        .hf_repo = "mlx-community/whisper-large-v3-turbo-asr-fp16",
+        .blurb = "Native mlx-c Whisper Large v3 Turbo STT (zero-Python, 128-mel, multilingual)",
+        .approx_size_gb = 1.6,
+        .min_ram_gb = 8,
+        .role = .audio_stt,
+        .dir_name = "Whisper-Large-v3-Turbo-fp16",
+        .required_files = &.{ "config.json", "tokenizer.json", "model.safetensors" },
+    },
+    .{
+        .alias = "kokoro-82m",
+        .hf_repo = "mlx-community/Kokoro-82M-bf16",
+        .blurb = "Native mlx-c Kokoro 82M neural TTS (zero-Python, 24kHz multilingual)",
+        .approx_size_gb = 0.35,
+        .min_ram_gb = 8,
+        .role = .audio_tts,
+        .dir_name = "Kokoro-82M-bf16",
+        .required_files = &.{ "config.json", "kokoro-v1_0.safetensors" },
     },
 };
 
@@ -514,7 +538,7 @@ pub fn printList(allocator: std.mem.Allocator, io: std.Io) !void {
             (if (isCompleteInstall(io, p, e)) "installed" else "incomplete")
         else
             "available";
-        if (std.mem.eql(u8, status, "installed")) installed_chat += 1;
+        if (e.role == .chat_model and std.mem.eql(u8, status, "installed")) installed_chat += 1;
 
         const is_default = if (saved_default) |d| std.ascii.eqlIgnoreCase(d, e.alias) else false;
         var model_buf: [40]u8 = undefined;

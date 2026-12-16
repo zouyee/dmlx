@@ -13,6 +13,10 @@
 
 const std = @import("std");
 const runtime_config = @import("../runtime_config.zig");
+const catalog = @import("../catalog.zig");
+const mel_mod = @import("mel.zig");
+const whisper_mod = @import("whisper.zig");
+const kokoro_mod = @import("kokoro.zig");
 const mlx_audio_worker = @import("mlx_audio_worker.zig");
 const pthread = @cImport(@cInclude("pthread.h"));
 
@@ -359,17 +363,61 @@ fn convertWavFileToFormat(
     return .{ .bytes = bytes, .content_type = format.contentType() };
 }
 
+fn resolveNativeTtsDir(allocator: std.mem.Allocator, io: std.Io) ?[]u8 {
+    if (runtime_config.nativeTtsModel()) |p| {
+        return allocator.dupe(u8, p) catch null;
+    }
+    if (catalog.find("kokoro-82m")) |entry| {
+        if (catalog.installedPath(allocator, io, entry) catch null) |p| {
+            if (catalog.isCompleteInstall(io, p, entry)) return p;
+            allocator.free(p);
+        }
+    }
+    return null;
+}
+
+fn encodePcm24kToFormat(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    pcm_slice: []const u8,
+    format: AudioFormat,
+    cache_key: u64,
+) !SpeechResult {
+    if (format == .pcm) {
+        const pcm = try allocator.dupe(u8, pcm_slice);
+        ttsCachePut(cache_key, format, format.contentType(), pcm);
+        return .{ .bytes = pcm, .content_type = format.contentType() };
+    }
+    const wav_bytes = try encodeWavPcm16(allocator, pcm_slice, 24000, 1);
+    if (format == .wav) {
+        ttsCachePut(cache_key, format, format.contentType(), wav_bytes);
+        return .{ .bytes = wav_bytes, .content_type = format.contentType() };
+    }
+    defer allocator.free(wav_bytes);
+    const wav_path_inproc = try makeTmpPath(allocator, "tts_enc_in", "wav");
+    defer {
+        deleteFileQuiet(wav_path_inproc);
+        allocator.free(wav_path_inproc);
+    }
+    try writeFileAll(wav_path_inproc, wav_bytes);
+    return convertWavFileToFormat(allocator, io, wav_path_inproc, format, cache_key);
+}
+
 /// Synthesize speech audio using:
 ///   1. `DMLX_TTS_CMD` (custom external shell command),
-///   2. `DMLX_TTS_MODEL` (built-in `mlx_audio.tts.generate` neural TTS),
-///   3. macOS in-process `SpeechChannel` + `ExtAudioFile` (zero fork, 24kHz PCM16),
-///   4. `/usr/bin/say` fallback.
+///   2. Native `mlx-zig` Kokoro-82M (`DMLX_NATIVE_TTS_MODEL` or installed `kokoro-82m`),
+///   3. `DMLX_TTS_MODEL` (persistent `mlx-audio` neural TTS worker),
+///   4. macOS in-process `SpeechChannel` + `ExtAudioFile` (zero fork, 24kHz PCM16),
+///   5. `/usr/bin/say` fallback.
 pub fn synthesize(allocator: std.mem.Allocator, io: std.Io, req: SpeechRequest) !SpeechResult {
     if (req.input.len == 0) return error.EmptyInput;
     const clamped_speed = std.math.clamp(req.speed, 0.25, 4.0);
     const speed_bucket: u32 = @intFromFloat(@round(clamped_speed * 100.0));
+    const native_tts_dir = if (runtime_config.ttsCmd() == null) resolveNativeTtsDir(allocator, io) else null;
+    defer if (native_tts_dir) |d| allocator.free(d);
     const tts_model = runtime_config.ttsModel();
-    const cache_key = ttsCacheKey(req, speed_bucket, tts_model);
+    const cache_tag: ?[]const u8 = native_tts_dir orelse tts_model;
+    const cache_key = ttsCacheKey(req, speed_bucket, cache_tag);
 
     // Fast path for repeated phrases when using built-in backends.
     if (runtime_config.ttsCmd() == null) {
@@ -407,6 +455,22 @@ pub fn synthesize(allocator: std.mem.Allocator, io: std.Io, req: SpeechRequest) 
         if (!ok) return error.TtsBackendFailed;
         const bytes = try readFileAll(allocator, out_path, 32 * 1024 * 1024);
         return .{ .bytes = bytes, .content_type = req.format.contentType() };
+    }
+
+    // Native zero-Python `mlx-zig` Kokoro-82M neural TTS (`DMLX_NATIVE_TTS_MODEL` or catalog install).
+    if (native_tts_dir) |model_dir| {
+        const pcm = try kokoro_mod.synthesizePcm24kCached(
+            allocator,
+            io,
+            model_dir,
+            req.input,
+            req.voice,
+            clamped_speed,
+        );
+        defer allocator.free(pcm);
+        if (pcm.len > 0) {
+            return encodePcm24kToFormat(allocator, io, pcm, req.format, cache_key);
+        }
     }
 
     // Built-in Apple Silicon neural TTS via persistent `mlx-audio` worker
@@ -569,9 +633,57 @@ fn inferExt(filename: []const u8) []const u8 {
     return "wav";
 }
 
-/// Transcribe or translate audio bytes using `DMLX_STT_CMD` or an auto-discovered
-/// local STT binary (`whisper-cli` / `mlx_whisper`). Returns `error.SttBackendUnavailable`
-/// when no local STT backend is configured or installed.
+fn resolveNativeSttDir(allocator: std.mem.Allocator, io: std.Io) ?[]u8 {
+    if (runtime_config.nativeSttModel()) |p| {
+        return allocator.dupe(u8, p) catch null;
+    }
+    if (catalog.find("whisper-large-v3-turbo")) |entry| {
+        if (catalog.installedPath(allocator, io, entry) catch null) |p| {
+            if (catalog.isCompleteInstall(io, p, entry)) return p;
+            allocator.free(p);
+        }
+    }
+    return null;
+}
+
+/// Decode arbitrary audio bytes (WAV directly, or MP3/M4A/FLAC/OGG via
+/// `afconvert`/`ffmpeg` fallback) into 16 kHz mono float32 samples for Whisper.
+fn decodeAudioToMono16k(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    audio_bytes: []const u8,
+    in_path: []const u8,
+) ![]f32 {
+    if (parseWav(audio_bytes)) |info| {
+        if (info.bits_per_sample == 16) {
+            return mel_mod.pcm16ToMono16k(allocator, info.pcm, info.sample_rate, info.channels);
+        }
+    }
+    const wav16_path = try makeTmpPath(allocator, "stt_16k", "wav");
+    defer {
+        deleteFileQuiet(wav16_path);
+        allocator.free(wav16_path);
+    }
+    var conv_ok = try runOk(allocator, io, &.{
+        "/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", in_path, wav16_path,
+    });
+    if (!conv_ok) {
+        conv_ok = try runOk(allocator, io, &.{
+            "ffmpeg", "-y", "-v", "error", "-i", in_path, "-ar", "16000", "-ac", "1", "-f", "wav", wav16_path,
+        });
+    }
+    if (!conv_ok) return error.SttBackendFailed;
+    const wav_bytes = try readFileAll(allocator, wav16_path, 64 * 1024 * 1024);
+    defer allocator.free(wav_bytes);
+    const info = parseWav(wav_bytes) orelse return error.SttBackendFailed;
+    return mel_mod.pcm16ToMono16k(allocator, info.pcm, info.sample_rate, info.channels);
+}
+
+/// Transcribe or translate audio bytes using:
+///   1. `DMLX_STT_CMD` (custom external shell command),
+///   2. Native `mlx-c` Whisper (`DMLX_NATIVE_STT_MODEL` or installed `whisper-large-v3-turbo`),
+///   3. Persistent `mlx-audio` neural STT worker (`DMLX_STT_MODEL`),
+///   4. `whisper-cli` (`DMLX_WHISPER_MODEL`).
 pub fn transcribe(allocator: std.mem.Allocator, io: std.Io, req: TranscribeRequest) !TranscribeResult {
     if (req.audio_bytes.len == 0) return error.EmptyInput;
 
@@ -610,6 +722,27 @@ pub fn transcribe(allocator: std.mem.Allocator, io: std.Io, req: TranscribeReque
             .text = text,
             .language = try allocator.dupe(u8, lang_in),
             .duration_sec = dur_sec,
+        };
+    }
+
+    // Native zero-Python `mlx-c` Whisper STT (`DMLX_NATIVE_STT_MODEL` or catalog install).
+    if (resolveNativeSttDir(allocator, io)) |model_dir| {
+        defer allocator.free(model_dir);
+        const samples_16k = try decodeAudioToMono16k(allocator, io, req.audio_bytes, in_path);
+        defer allocator.free(samples_16k);
+        const text = try whisper_mod.transcribeSamplesCached(
+            allocator,
+            io,
+            model_dir,
+            samples_16k,
+            req.language,
+            req.translate,
+        );
+        const eff_dur = if (dur_sec > 0.0) dur_sec else @as(f64, @floatFromInt(samples_16k.len)) / 16000.0;
+        return .{
+            .text = text,
+            .language = try allocator.dupe(u8, lang_in),
+            .duration_sec = eff_dur,
         };
     }
 
@@ -715,6 +848,9 @@ test "encodeWavPcm16 and parseWav round-trip accurately" {
 
 test "AudioFormat.parse maps standard OpenAI formats and content types" {
     _ = mlx_audio_worker;
+    _ = mel_mod;
+    _ = whisper_mod;
+    _ = kokoro_mod;
     try std.testing.expectEqual(AudioFormat.mp3, AudioFormat.parse("mp3").?);
     try std.testing.expectEqual(AudioFormat.pcm, AudioFormat.parse("pcm16").?);
     try std.testing.expectEqualStrings("audio/wav", AudioFormat.wav.contentType());

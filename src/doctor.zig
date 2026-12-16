@@ -216,8 +216,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io) !u8 {
     const mlx_stt_bin = try capture(allocator, io, &.{ "which", "mlx_audio.stt.generate" });
     defer if (mlx_stt_bin) |b| allocator.free(b);
 
+    const native_tts_dir: ?[]u8 = blk: {
+        if (runtime_config.nativeTtsModel()) |p| break :blk try allocator.dupe(u8, p);
+        if (catalog.find("kokoro-82m")) |ke| {
+            if (try catalog.installedPath(allocator, io, ke)) |p| {
+                if (catalog.isCompleteInstall(io, p, ke)) break :blk p;
+                allocator.free(p);
+            }
+        }
+        break :blk null;
+    };
+    defer if (native_tts_dir) |p| allocator.free(p);
+
     if (runtime_config.ttsCmd()) |cmd| {
         report(.pass, "TTS backend: custom command via DMLX_TTS_CMD ({s})", .{cmd});
+    } else if (native_tts_dir) |ndir| {
+        report(.pass, "TTS backend: native mlx-zig Kokoro-82M ({s}; zero-Python, 24kHz)", .{ndir});
     } else if (runtime_config.ttsModel()) |model_id| {
         if (mlx_tts_bin != null) {
             report(.pass, "TTS backend: mlx-audio neural TTS via DMLX_TTS_MODEL ({s})", .{model_id});
@@ -225,14 +239,24 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io) !u8 {
             report(.warn, "TTS backend: DMLX_TTS_MODEL={s} set, but mlx_audio.tts.generate not found in PATH", .{model_id});
         }
     } else {
-        if (mlx_tts_bin != null) {
-            report(.pass, "TTS backend: macOS in-process SpeechSynthesis (24kHz PCM16; mlx-audio CLI installed — set DMLX_TTS_MODEL to enable neural TTS)", .{});
-        } else {
-            report(.pass, "TTS backend: macOS in-process SpeechSynthesis + ExtAudioFile (24kHz PCM16; fallback /usr/bin/say; override via DMLX_TTS_MODEL or DMLX_TTS_CMD)", .{});
-        }
+        report(.pass, "TTS backend: macOS in-process SpeechSynthesis (24kHz PCM16; run `dmlx pull kokoro-82m` for native neural TTS)", .{});
     }
+    const native_stt_dir: ?[]u8 = blk: {
+        if (runtime_config.nativeSttModel()) |p| break :blk try allocator.dupe(u8, p);
+        if (catalog.find("whisper-large-v3-turbo")) |we| {
+            if (try catalog.installedPath(allocator, io, we)) |p| {
+                if (catalog.isCompleteInstall(io, p, we)) break :blk p;
+                allocator.free(p);
+            }
+        }
+        break :blk null;
+    };
+    defer if (native_stt_dir) |p| allocator.free(p);
+
     if (runtime_config.sttCmd()) |cmd| {
         report(.pass, "STT backend: custom command via DMLX_STT_CMD ({s})", .{cmd});
+    } else if (native_stt_dir) |ndir| {
+        report(.pass, "STT backend: native mlx-c Whisper ({s}; zero-Python)", .{ndir});
     } else if (runtime_config.sttModel()) |model_id| {
         if (mlx_stt_bin != null) {
             report(.pass, "STT backend: mlx-audio neural STT via DMLX_STT_MODEL ({s})", .{model_id});
@@ -241,10 +265,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io) !u8 {
         }
     } else if (runtime_config.whisperModel()) |wm| {
         report(.pass, "STT backend: whisper-cli with DMLX_WHISPER_MODEL ({s})", .{wm});
-    } else if (mlx_stt_bin != null) {
-        report(.info, "STT backend: not configured (mlx-audio CLI installed — set DMLX_STT_MODEL, DMLX_WHISPER_MODEL, or DMLX_STT_CMD)", .{});
     } else {
-        report(.info, "STT backend: not configured (set DMLX_STT_MODEL, DMLX_WHISPER_MODEL, or DMLX_STT_CMD to enable /v1/audio/transcriptions)", .{});
+        report(.info, "STT backend: not installed (run: dmlx pull whisper-large-v3-turbo, or set DMLX_STT_CMD / DMLX_WHISPER_MODEL)", .{});
     }
     const rt_stream_tts = runtime_config.realtimeSentenceTtsEnabled();
     report(.pass, "Realtime audio: sentence-streaming TTS={s}, chunk={d} B (~{d} ms @ 24kHz PCM16)", .{

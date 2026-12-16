@@ -186,6 +186,20 @@ pub fn metalTimeoutMs() u32 {
 // Audio & Realtime policies
 // ------------------------------------------------------------------
 
+/// Optional local directory path for the native `mlx-c` Whisper STT model
+/// (`DMLX_NATIVE_STT_MODEL`). When unset, auto-discovers installed
+/// `whisper-large-v3-turbo` from the dmlx model catalog.
+pub fn nativeSttModel() ?[]const u8 {
+    return envStr("DMLX_NATIVE_STT_MODEL");
+}
+
+/// Optional local directory path for the native `mlx-c` Kokoro TTS model
+/// (`DMLX_NATIVE_TTS_MODEL`). When unset, auto-discovers installed
+/// `kokoro-82m` from the dmlx model catalog.
+pub fn nativeTtsModel() ?[]const u8 {
+    return envStr("DMLX_NATIVE_TTS_MODEL");
+}
+
 pub fn ttsCmd() ?[]const u8 {
     return envStr("DMLX_TTS_CMD");
 }
