@@ -209,6 +209,11 @@ pub const Qwen38PrefillInputs = extern struct {
     attn_states: [*]const Qwen38AttnStateView,
     checkpoint_pos: i32 = 0,
     cp_gdn_states: ?[*]const Qwen38GdnStateView = null,
+    vision_features_bf16: ?*const anyopaque = null,
+    vision_count: i32 = 0,
+    image_token_id: u32 = 0,
+    mrope_cos: ?[*]const f32 = null,
+    mrope_sin: ?[*]const f32 = null,
 };
 
 pub const Qwen38PrefillOutputs = extern struct {

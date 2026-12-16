@@ -1942,6 +1942,11 @@ pub const Qwen38ServingModel = struct {
             }
         }
 
+        if (try self.tryForwardNativeVision(ids, vision, capture, false, &mres, tap)) |nv_res| {
+            self.setRopeDelta(mres.rope_delta);
+            return nv_res;
+        }
+
         if (self.embed_table_bf16 == null) {
             self.embed_table_bf16 = try buildResidentEmbedTable(ctx, self.ws, @intCast(cfg.hidden_size));
         }
@@ -2102,6 +2107,11 @@ pub const Qwen38ServingModel = struct {
         defer mres.deinit(allocator);
         for (&mres.position_ids) |ch| {
             for (ch) |*p| p.* += base_pos;
+        }
+
+        if (try self.tryForwardNativeVision(ids, vision, capture, true, &mres, tap)) |nv_res| {
+            self.setRopeDelta(self.rope_delta + mres.rope_delta);
+            return nv_res;
         }
 
         if (self.embed_table_bf16 == null) {
@@ -2791,6 +2801,77 @@ pub const Qwen38ServingModel = struct {
     /// Full-graph Single-CB Native Metal prefill for Qwen3.8 (chunks of <= 64 tokens).
     /// Updates all 48 GDN conv/ssm states and 16 FullAttn KV slabs in-place so the
     /// following speculative verify starts with zero MLX graph sync.
+    const NativeVisionCtx = struct {
+        vis_bf16: [*]const u16,
+        vis_total: usize,
+        mrope_cos: [*]const f32,
+        mrope_sin: [*]const f32,
+        rotary_dims: usize,
+    };
+
+    fn tryForwardNativeVision(
+        self: *Qwen38ServingModel,
+        ids: []const u32,
+        vision: VisionInput,
+        capture: HiddenCapture,
+        continuation: bool,
+        mres: *const qwen38_mrope.MropeResult,
+        tap: ?*HiddenTap,
+    ) !?ForwardCoreOut {
+        if (ids.len == 0 or ids.len > 160 or capture == .all or self.paged_kv_enabled) return null;
+        if (std.c.getenv("DMLX_NO_QWEN38_NATIVE_PREFILL") != null) return null;
+        if (std.c.getenv("DMLX_NO_QWEN38_NATIVE") != null) return null;
+        if (self.native_verify == null) return null;
+        if (tap) |t| {
+            if (t.ids.len != 5) return null;
+        }
+
+        const rd: usize = self.cfg.rotaryDims();
+        const half = rd / 2;
+        const selector = try self.allocator.alloc(u2, half);
+        defer self.allocator.free(selector);
+        qwen38_mrope.interleavedPositionSelectorRuntime(self.cfg.mrope_section, selector);
+
+        const cos_buf = try self.allocator.alloc(f32, ids.len * rd);
+        defer self.allocator.free(cos_buf);
+        const sin_buf = try self.allocator.alloc(f32, ids.len * rd);
+        defer self.allocator.free(sin_buf);
+        const theta = self.cfg.rope_theta;
+        for (0..ids.len) |t| {
+            for (0..half) |j| {
+                const jf: f32 = @floatFromInt(j);
+                const inv_freq = std.math.pow(f32, theta, -2.0 * jf / @as(f32, @floatFromInt(rd)));
+                const angle = @as(f32, @floatFromInt(mres.position_ids[selector[j]][t])) * inv_freq;
+                const cv = @cos(angle);
+                const sv = @sin(angle);
+                cos_buf[t * rd + j] = cv;
+                cos_buf[t * rd + j + half] = cv;
+                sin_buf[t * rd + j] = sv;
+                sin_buf[t * rd + j + half] = sv;
+            }
+        }
+
+        var vis_c = if (vision.features.dtype() == .bfloat16)
+            try shape_mod.contiguous(self.ctx, vision.features)
+        else blk_vc: {
+            var cast_a = try ops.astype(self.ctx, vision.features, .bfloat16);
+            defer cast_a.deinit();
+            break :blk_vc try shape_mod.contiguous(self.ctx, cast_a);
+        };
+        defer vis_c.deinit();
+        try vis_c.eval();
+        const vis_ptr: [*]const u16 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(vis_c.inner) orelse return null));
+
+        if (!continuation) try self.reset();
+        return self.forwardNativePrefillImpl(ids, capture, continuation, tap, .{
+            .vis_bf16 = vis_ptr,
+            .vis_total = @intCast(vision.features.shape()[0]),
+            .mrope_cos = cos_buf.ptr,
+            .mrope_sin = sin_buf.ptr,
+            .rotary_dims = rd,
+        });
+    }
+
     fn forwardNativePrefill(
         self: *Qwen38ServingModel,
         ids: []const u32,
@@ -2798,8 +2879,20 @@ pub const Qwen38ServingModel = struct {
         continuation: bool,
         tap: ?*HiddenTap,
     ) !?ForwardCoreOut {
-        const use_ane = (ids.len >= 256 and self.ane_split != null and std.c.getenv("DMLX_NO_QWEN38_NATIVE_ANE_PREFILL") == null);
-        if (ids.len == 0 or (!use_ane and ids.len > 96) or capture == .all or self.paged_kv_enabled) return null;
+        return self.forwardNativePrefillImpl(ids, capture, continuation, tap, null);
+    }
+
+    fn forwardNativePrefillImpl(
+        self: *Qwen38ServingModel,
+        ids: []const u32,
+        capture: HiddenCapture,
+        continuation: bool,
+        tap: ?*HiddenTap,
+        vision_nv: ?NativeVisionCtx,
+    ) !?ForwardCoreOut {
+        const use_ane = (vision_nv == null and ids.len >= 256 and self.ane_split != null and std.c.getenv("DMLX_NO_QWEN38_NATIVE_ANE_PREFILL") == null);
+        const max_native_len: usize = if (vision_nv != null) 160 else 96;
+        if (ids.len == 0 or (!use_ane and ids.len > max_native_len) or capture == .all or self.paged_kv_enabled) return null;
         if (std.c.getenv("DMLX_NO_QWEN38_NATIVE_PREFILL") != null) return null;
         if (std.c.getenv("DMLX_NO_QWEN38_NATIVE") != null) return null;
         const nv = if (self.native_verify) |*v| v else return null;
@@ -2850,7 +2943,8 @@ pub const Qwen38ServingModel = struct {
             tap_buf = try self.allocator.alloc(u16, tap_keep * tap_cols);
         }
 
-        const max_chunk: usize = if (ids.len > 32 and ids.len <= 80) 40 else if (ids.len >= 32) 32 else 16;
+        const max_chunk: usize = if (vision_nv != null) 40 else if (ids.len > 32 and ids.len <= 80) 40 else if (ids.len >= 32) 32 else 16;
+        var vis_cursor: usize = 0;
         var pos: usize = 0;
         var last_logits_ptr: ?*const anyopaque = null;
         var last_hidden_ptr: ?*const anyopaque = null;
@@ -2858,6 +2952,10 @@ pub const Qwen38ServingModel = struct {
             const step: usize = if (use_ane) aneSplitChunkRows(ids.len - pos) else @min(ids.len - pos, max_chunk);
             const is_last = (pos + step == ids.len);
             const want_tap = (tap != null and pos + step > tap_start);
+            var chunk_vis_cnt: usize = 0;
+            if (vision_nv != null) {
+                for (ids[pos .. pos + step]) |tid| chunk_vis_cnt += @intFromBool(tid == self.cfg.image_token_id);
+            }
             const pinp: qwen38_native.Qwen38PrefillInputs = .{
                 .token_ids = ids[pos..].ptr,
                 .S = @intCast(step),
@@ -2866,7 +2964,13 @@ pub const Qwen38ServingModel = struct {
                 .capture_taps = @intFromBool(want_tap),
                 .gdn_states = &gdn_states,
                 .attn_states = &attn_states,
+                .vision_features_bf16 = if (vision_nv) |vn| (if (chunk_vis_cnt > 0) @ptrCast(vn.vis_bf16 + vis_cursor * H) else null) else null,
+                .vision_count = @intCast(chunk_vis_cnt),
+                .image_token_id = self.cfg.image_token_id,
+                .mrope_cos = if (vision_nv) |vn| vn.mrope_cos + pos * vn.rotary_dims else null,
+                .mrope_sin = if (vision_nv) |vn| vn.mrope_sin + pos * vn.rotary_dims else null,
             };
+            vis_cursor += chunk_vis_cnt;
             var pout: qwen38_native.Qwen38PrefillOutputs = undefined;
             @memset(std.mem.asBytes(&pout), 0);
             const rc = if (use_ane and step >= 256)

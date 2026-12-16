@@ -236,6 +236,11 @@ typedef struct {
     const Qwen38AttnStateView *attn_states;  // [16] mutable, updated in-place
     int32_t checkpoint_pos;                  // 0 = disabled; else save GDN state at row checkpoint_pos
     const Qwen38GdnStateView *cp_gdn_states; // [48] mutable checkpoint outputs (when checkpoint_pos > 0)
+    const void *vision_features_bf16;        // optional [vision_count, H] bf16 spliced at image_token_id
+    int32_t vision_count;
+    uint32_t image_token_id;
+    const float *mrope_cos;                  // optional [S, attn_rotary_dims] f32 for 3D MRoPE
+    const float *mrope_sin;                  // optional [S, attn_rotary_dims] f32 for 3D MRoPE
 } Qwen38PrefillInputs;
 
 typedef struct {

@@ -1792,28 +1792,43 @@ int qwen38_native_prefill_chunk(
     @autoreleasepool {
         if (!ensure_prefill_scratch(eng)) return -1;
 
-        // 1. CPU-gather embeddings directly into pf_h + precompute RoPE cos/sin
+        // 1. CPU-gather embeddings directly into pf_h (splicing vision rows when
+        //    present) + precompute or copy 3D MRoPE cos/sin
         uint16_t *h_dst = (uint16_t *)[eng->pf_h contents];
+        const uint16_t *vis_src = (const uint16_t *)inp->vision_features_bf16;
+        int32_t vis_idx = 0;
         const size_t H = (size_t)eng->H;
         for (int32_t s = 0; s < S; ++s) {
             uint32_t tid = inp->token_ids[s];
-            if ((int32_t)tid >= eng->V) return -1;
-            memcpy(h_dst + (size_t)s * H, eng->embed_bf16_ptr + (size_t)tid * H, H * sizeof(uint16_t));
+            if (vis_src && tid == inp->image_token_id) {
+                if (vis_idx >= inp->vision_count) return -1;
+                memcpy(h_dst + (size_t)s * H, vis_src + (size_t)vis_idx * H, H * sizeof(uint16_t));
+                vis_idx++;
+            } else {
+                if ((int32_t)tid >= eng->V) return -1;
+                memcpy(h_dst + (size_t)s * H, eng->embed_bf16_ptr + (size_t)tid * H, H * sizeof(uint16_t));
+            }
         }
         float *cos_p = (float *)[eng->pf_attn_cos contents];
         float *sin_p = (float *)[eng->pf_attn_sin contents];
         const int32_t half_rd = eng->attn_rotary_dims / 2;
-        for (int32_t s = 0; s < S; ++s) {
-            double pos = (double)(inp->start_pos + s);
-            for (int32_t i = 0; i < half_rd; ++i) {
-                double freq = 1.0 / pow((double)eng->rope_theta, (2.0 * (double)i) / (double)eng->attn_rotary_dims);
-                double ang = pos * freq;
-                float cv = (float)cos(ang);
-                float sv = (float)sin(ang);
-                cos_p[s * eng->attn_rotary_dims + i] = cv;
-                cos_p[s * eng->attn_rotary_dims + half_rd + i] = cv;
-                sin_p[s * eng->attn_rotary_dims + i] = sv;
-                sin_p[s * eng->attn_rotary_dims + half_rd + i] = sv;
+        if (inp->mrope_cos && inp->mrope_sin) {
+            const size_t cs_bytes = (size_t)S * (size_t)eng->attn_rotary_dims * sizeof(float);
+            memcpy(cos_p, inp->mrope_cos, cs_bytes);
+            memcpy(sin_p, inp->mrope_sin, cs_bytes);
+        } else {
+            for (int32_t s = 0; s < S; ++s) {
+                double pos = (double)(inp->start_pos + s);
+                for (int32_t i = 0; i < half_rd; ++i) {
+                    double freq = 1.0 / pow((double)eng->rope_theta, (2.0 * (double)i) / (double)eng->attn_rotary_dims);
+                    double ang = pos * freq;
+                    float cv = (float)cos(ang);
+                    float sv = (float)sin(ang);
+                    cos_p[s * eng->attn_rotary_dims + i] = cv;
+                    cos_p[s * eng->attn_rotary_dims + half_rd + i] = cv;
+                    sin_p[s * eng->attn_rotary_dims + i] = sv;
+                    sin_p[s * eng->attn_rotary_dims + half_rd + i] = sv;
+                }
             }
         }
 
