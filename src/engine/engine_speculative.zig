@@ -186,7 +186,6 @@ pub fn processMtpRequest(
     // rounds are ~132ms, which also distorts the depth controller's
     // early cost estimates).
     c.synchronize(self.stream) catch |err| std.log.debug("engine_speculative: ignored error: {}", .{err});
-    maybeClearMlxPool("after prefill");
     req.first_token_ticks = std.c.mach_absolute_time();
     if (pf_t0 != 0) {
         std.log.info("[PREFILL_TRACE] mtp req={d} prompt={d} prefill_ms={d:.1}", .{ req.id, req.prompt_tokens.len, @as(f64, @floatFromInt(monotonicNs() - pf_t0)) / 1e6 });
@@ -214,6 +213,7 @@ pub fn processMtpRequest(
         else
             st.emit(t_next.token);
     }
+    maybeClearMlxPool("after prefill");
     var total_generated: usize = 1;
     var drafts_proposed: usize = 0;
     var drafts_accepted: usize = 0;

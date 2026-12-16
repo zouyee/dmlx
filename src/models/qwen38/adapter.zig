@@ -456,7 +456,7 @@ pub const Qwen38VTableAdapter = struct {
         const cfg = &m.cfg;
         if (cfg.num_hidden_layers != 5 or cfg.hidden_size != 5120 or cfg.intermediate_size != 17408 or
             cfg.num_attention_heads != 32 or cfg.num_key_value_heads != 8 or cfg.head_dim != 128 or
-            self.dspine_served_block != 8)
+            self.dspine_served_block < 2 or self.dspine_served_block > 8)
         {
             return error.UnsupportedShape;
         }
@@ -2279,7 +2279,7 @@ pub const Qwen38VTableAdapter = struct {
                     if (self.ensureDSpineRings(&rings)) {
                         var block_ids: [8]u32 = .{m.cfg.mask_token_id} ** 8;
                         block_ids[0] = anchor;
-                        const p_eff: usize = @min(@as(usize, 7), @max(@as(usize, 1), max_nodes));
+                        const p_eff: usize = @min(self.dspine_served_block - 1, @min(@as(usize, 7), @max(@as(usize, 1), max_nodes)));
                         var nout: df2_nv.DSpineDraftFrontOut = undefined;
                         const rc = df2_nv.dflash2_native_dspine_draft_front(
                             eng,
