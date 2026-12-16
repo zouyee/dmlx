@@ -19,8 +19,8 @@
 #define MAX_PHYS 24
 #define MAX_VISITS 48
 #define MAX_L 8
-#define PF_MAX_L 64
-#define PF_MAX_TILES 192
+#define PF_MAX_L 256
+#define PF_MAX_TILES 512
 #define MAX_BLOCKS 8
 #define MAX_TAPS 4
 #define PAGE_SIZE_16K DMLX_PAGE_SIZE_16K

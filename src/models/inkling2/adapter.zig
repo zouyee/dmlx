@@ -1306,6 +1306,12 @@ pub const Inkling2VTableAdapter = struct {
         }
     }
 
+    fn nativePrefillChunkCap() usize {
+        const s = std.c.getenv("DMLX_INK2_PREFILL_CHUNK") orelse return 256;
+        const v = std.fmt.parseInt(usize, std.mem.span(s), 10) catch 256;
+        return @max(@as(usize, 1), @min(v, 256));
+    }
+
     fn tryNativePrefill(
         self: *Inkling2VTableAdapter,
         suffix_ids: []const u32,
@@ -1314,40 +1320,50 @@ pub const Inkling2VTableAdapter = struct {
         store_short_prefix: bool,
     ) !?generation.MtpStepOut {
         const eng = self.ink2_native orelse return null;
-        if (self.dspark != null or self.df2_native == null) return null;
-        if (suffix_ids.len == 0 or suffix_ids.len > 64) return null;
+        const df2_eng = self.df2_native orelse return null;
+        if (self.dspark != null) return null;
+        const max_chunk = nativePrefillChunkCap();
+        if (suffix_ids.len == 0 or suffix_ids.len > max_chunk) return null;
         if (std.c.getenv("DMLX_INKLING2_NO_NATIVE_PREFILL") != null) return null;
         if (std.c.getenv("DMLX_INKLING2_NO_NATIVE_VERIFY") != null) return null;
 
         if (cloned_from_prefix) self.cloneActiveConvStates();
-        const ready = try self.model.ensureNativeVerifyReady(suffix_ids.len, true);
-        if (!ready) return null;
-
-        var visits: [48]ink2_nv.Ink2VisitStateView = undefined;
-        if (!self.buildNativeVisitViews(&visits)) return null;
-
-        var pin: ink2_nv.Ink2PrefillInputs = .{
-            .token_ids = suffix_ids.ptr,
-            .S = @intCast(suffix_ids.len),
-            .compute_logits = 1,
-            .capture_taps = 1,
-            .visits = &visits,
-        };
+        const single_chunk = suffix_ids.len <= max_chunk;
+        var off: usize = 0;
         var pout: ink2_nv.Ink2PrefillOutputs = undefined;
-        if (ink2_nv.inkling2_native_prefill_chunk(eng, &pin, &pout) != 0) return null;
+        while (off < suffix_ids.len) {
+            const step: usize = @min(suffix_ids.len - off, max_chunk);
+            const is_last = (off + step == suffix_ids.len);
+            const ready = try self.model.ensureNativeVerifyReady(step, off == 0 or !self.req.native_state_synced);
+            if (!ready) return null;
 
-        for (self.model.active.caches) |*cache| {
-            cache.len += suffix_ids.len;
-            cache.offset += suffix_ids.len;
-        }
-        self.req.native_state_synced = true;
-        self.req.start_pos = full_ids.len;
+            var visits: [48]ink2_nv.Ink2VisitStateView = undefined;
+            if (!self.buildNativeVisitViews(&visits)) return null;
 
-        if (pout.tap_bf16) |tp| {
-            if (!self.observeRawTapNative(@ptrCast(@alignCast(tp)), suffix_ids.len)) {
-                return null;
+            var pin: ink2_nv.Ink2PrefillInputs = .{
+                .token_ids = suffix_ids[off..].ptr,
+                .S = @intCast(step),
+                .compute_logits = if (is_last) 1 else 0,
+                .capture_taps = 1,
+                .visits = &visits,
+            };
+            if (ink2_nv.inkling2_native_prefill_chunk(eng, &pin, &pout) != 0) return null;
+
+            for (self.model.active.caches) |*cache| {
+                cache.len += step;
+                cache.offset += step;
             }
+            self.req.native_state_synced = true;
+
+            if (pout.tap_bf16) |tp| {
+                if (!self.observeRawTapNative(@ptrCast(@alignCast(tp)), step)) {
+                    return null;
+                }
+                if (!is_last) df2_nv.dflash2_native_sync(df2_eng);
+            }
+            off += step;
         }
+        self.req.start_pos = full_ids.len;
 
         const v_u: usize = self.model.cfg.unpadded_vocab_size;
         const h_u: usize = self.model.cfg.hidden_size;
@@ -1359,7 +1375,7 @@ pub const Inkling2VTableAdapter = struct {
         const fh = Array.fromHandle(c.c.mlx_array_new_data(pout.hidden_bf16.?, &h_shape, 2, c.c.MLX_BFLOAT16));
         errdefer fh.deinit();
 
-        if (store_short_prefix) {
+        if (store_short_prefix and single_chunk) {
             if (pout.tap_bf16) |tp| {
                 const tap_shape = [_]i32{ 1, @intCast(suffix_ids.len), @intCast(4 * h_u) };
                 const tap_arr = Array.fromHandle(c.c.mlx_array_new_data(tp, &tap_shape, 3, c.c.MLX_BFLOAT16));
@@ -1529,7 +1545,7 @@ pub const Inkling2VTableAdapter = struct {
                 defer out.deinit();
                 return self.mtpPrefillTail(ids, &out, &suf_tap, &suf_tap_consumed);
             } else if (ids.len >= self.prefix.limits.min_tokens and ids.len < 256) {
-                if (ids.len <= 64) {
+                if (ids.len <= nativePrefillChunkCap()) {
                     self.model.active.reset();
                     if (try self.tryNativePrefill(ids, ids, false, true)) |res| {
                         return res;
@@ -1573,7 +1589,7 @@ pub const Inkling2VTableAdapter = struct {
             }
         }
 
-        if (ids.len <= 64) {
+        if (ids.len <= nativePrefillChunkCap()) {
             self.model.active.reset();
             if (try self.tryNativePrefill(ids, ids, false, false)) |res| {
                 return res;
@@ -1625,8 +1641,9 @@ pub const Inkling2VTableAdapter = struct {
         var off: usize = 0;
         var vis_consumed: usize = 0;
         var last_out: ink2_nv.Ink2PrefillOutputs = undefined;
+        const max_chunk = nativePrefillChunkCap();
         while (off < ids.len) {
-            const step: usize = @min(ids.len - off, 64);
+            const step: usize = @min(ids.len - off, max_chunk);
             const is_last = (off + step == ids.len);
             var chunk_vis: usize = 0;
             if (vis_ptr != null) {
