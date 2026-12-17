@@ -488,7 +488,8 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
 
     if (@available(macOS 26.0, *)) {
         MTLCompileOptions *mpp_opts = [[MTLCompileOptions alloc] init];
-        mpp_opts.languageVersion = MTLLanguageVersion4_0;
+        // MTLLanguageVersion4_0 == (4 << 16); numeric cast keeps macOS 15 SDKs (CI) compiling cleanly.
+        mpp_opts.languageVersion = (MTLLanguageVersion)(4u << 16);
         NSError *mpp_err = nil;
         id<MTLLibrary> mpp_lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:QWEN38_MPP_MSL]
                                                    options:mpp_opts
