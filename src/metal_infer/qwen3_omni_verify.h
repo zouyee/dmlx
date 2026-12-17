@@ -76,6 +76,7 @@ int qwen3_omni_native_decode_step(
     Qwen3OmniNativeEngine *eng,
     uint32_t token_id,
     int32_t pos,
+    int32_t rope_pos,
     const Qwen3OmniKvView *kv_views,
     void *out_logits_bf16
 );

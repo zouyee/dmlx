@@ -16,6 +16,7 @@ const activations = @import("mlx").activations;
 const quantize_mod = @import("mlx").quantize;
 const safetensors_reader = @import("mlx").safetensors_reader;
 const kvcache = @import("../../kvcache.zig");
+const qwen4_moe = @import("../qwen4/moe.zig");
 const config_mod = @import("config.zig");
 const thinker_mod = @import("thinker.zig");
 
@@ -405,40 +406,47 @@ pub const CodePredictor = struct {
     }
 };
 
+fn appendQL(v: c.c.mlx_vector_array, ql: *const QuantLinear) void {
+    _ = c.c.mlx_vector_array_append_value(v, ql.weight.inner);
+    if (ql.scales) |s| _ = c.c.mlx_vector_array_append_value(v, s.inner);
+    if (ql.biases) |b| _ = c.c.mlx_vector_array_append_value(v, b.inner);
+}
+
 const TalkerLayer = struct {
     input_ln: Array,
     post_ln: Array,
-    q_proj: QuantLinear,
-    k_proj: QuantLinear,
-    v_proj: QuantLinear,
+    qkv_proj: QuantLinear,
     o_proj: QuantLinear,
     q_norm: Array,
     k_norm: Array,
     gate: QuantLinear,
-    switch_gate: QuantLinear,
-    switch_up: QuantLinear,
+    switch_gate_up: QuantLinear,
     switch_down: QuantLinear,
-    shared_gate: QuantLinear,
-    shared_up: QuantLinear,
+    shared_gate_up: QuantLinear,
     shared_down: QuantLinear,
     shared_expert_gate: QuantLinear,
     num_heads: i32,
     num_kv_heads: i32,
     head_dim: i32,
     top_k: i32,
+    moe_inter: i32,
+    shared_inter: i32,
 
-    fn load(index: *safetensors_reader.TensorIndex, idx: usize, cfg: TalkerConfig, gs: i32, bits: i32) !TalkerLayer {
+    fn load(ctx: EagerContext, index: *safetensors_reader.TensorIndex, idx: usize, cfg: TalkerConfig, gs: i32, bits: i32) !TalkerLayer {
         var buf: [320]u8 = undefined;
         var input_ln = try loadRequired(index, try std.fmt.bufPrint(&buf, "talker.model.layers.{d}.input_layernorm.weight", .{idx}));
         errdefer input_ln.deinit();
         var post_ln = try loadRequired(index, try std.fmt.bufPrint(&buf, "talker.model.layers.{d}.post_attention_layernorm.weight", .{idx}));
         errdefer post_ln.deinit();
         var q_proj = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "talker.model.layers.{d}.self_attn.q_proj", .{idx}), gs, bits);
-        errdefer q_proj.deinit();
+        defer q_proj.deinit();
         var k_proj = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "talker.model.layers.{d}.self_attn.k_proj", .{idx}), gs, bits);
-        errdefer k_proj.deinit();
+        defer k_proj.deinit();
         var v_proj = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "talker.model.layers.{d}.self_attn.v_proj", .{idx}), gs, bits);
-        errdefer v_proj.deinit();
+        defer v_proj.deinit();
+        var qkv_proj = try qwen4_moe.concatQuantLinearMany(ctx, &[_]QuantLinear{ q_proj, k_proj, v_proj }, 0);
+        errdefer qkv_proj.deinit();
+
         var o_proj = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "talker.model.layers.{d}.self_attn.o_proj", .{idx}), gs, bits);
         errdefer o_proj.deinit();
         var q_norm = try loadRequired(index, try std.fmt.bufPrint(&buf, "talker.model.layers.{d}.self_attn.q_norm.weight", .{idx}));
@@ -447,16 +455,26 @@ const TalkerLayer = struct {
         errdefer k_norm.deinit();
         var gate = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "talker.model.layers.{d}.mlp.gate", .{idx}), gs, bits);
         errdefer gate.deinit();
+
         var switch_gate = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "talker.model.layers.{d}.mlp.switch_mlp.gate_proj", .{idx}), gs, bits);
-        errdefer switch_gate.deinit();
+        defer switch_gate.deinit();
+        const moe_inter: i32 = @intCast(switch_gate.weight.shape()[1]);
         var switch_up = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "talker.model.layers.{d}.mlp.switch_mlp.up_proj", .{idx}), gs, bits);
-        errdefer switch_up.deinit();
+        defer switch_up.deinit();
+        var switch_gate_up = try qwen4_moe.concatQuantLinearMany(ctx, &[_]QuantLinear{ switch_gate, switch_up }, 1);
+        errdefer switch_gate_up.deinit();
+
         var switch_down = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "talker.model.layers.{d}.mlp.switch_mlp.down_proj", .{idx}), gs, bits);
         errdefer switch_down.deinit();
+
         var shared_gate = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "talker.model.layers.{d}.mlp.shared_expert.gate_proj", .{idx}), gs, bits);
-        errdefer shared_gate.deinit();
+        defer shared_gate.deinit();
+        const shared_inter: i32 = @intCast(shared_gate.weight.shape()[0]);
         var shared_up = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "talker.model.layers.{d}.mlp.shared_expert.up_proj", .{idx}), gs, bits);
-        errdefer shared_up.deinit();
+        defer shared_up.deinit();
+        var shared_gate_up = try qwen4_moe.concatQuantLinearMany(ctx, &[_]QuantLinear{ shared_gate, shared_up }, 0);
+        errdefer shared_gate_up.deinit();
+
         var shared_down = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "talker.model.layers.{d}.mlp.shared_expert.down_proj", .{idx}), gs, bits);
         errdefer shared_down.deinit();
         const shared_expert_gate = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "talker.model.layers.{d}.mlp.shared_expert_gate", .{idx}), gs, bits);
@@ -464,42 +482,36 @@ const TalkerLayer = struct {
         return .{
             .input_ln = input_ln,
             .post_ln = post_ln,
-            .q_proj = q_proj,
-            .k_proj = k_proj,
-            .v_proj = v_proj,
+            .qkv_proj = qkv_proj,
             .o_proj = o_proj,
             .q_norm = q_norm,
             .k_norm = k_norm,
             .gate = gate,
-            .switch_gate = switch_gate,
-            .switch_up = switch_up,
+            .switch_gate_up = switch_gate_up,
             .switch_down = switch_down,
-            .shared_gate = shared_gate,
-            .shared_up = shared_up,
+            .shared_gate_up = shared_gate_up,
             .shared_down = shared_down,
             .shared_expert_gate = shared_expert_gate,
             .num_heads = @intCast(cfg.num_attention_heads),
             .num_kv_heads = @intCast(cfg.num_key_value_heads),
             .head_dim = @intCast(cfg.head_dim),
             .top_k = @intCast(cfg.num_experts_per_tok),
+            .moe_inter = moe_inter,
+            .shared_inter = shared_inter,
         };
     }
 
     fn deinit(self: *TalkerLayer) void {
         self.input_ln.deinit();
         self.post_ln.deinit();
-        self.q_proj.deinit();
-        self.k_proj.deinit();
-        self.v_proj.deinit();
+        self.qkv_proj.deinit();
         self.o_proj.deinit();
         self.q_norm.deinit();
         self.k_norm.deinit();
         self.gate.deinit();
-        self.switch_gate.deinit();
-        self.switch_up.deinit();
+        self.switch_gate_up.deinit();
         self.switch_down.deinit();
-        self.shared_gate.deinit();
-        self.shared_up.deinit();
+        self.shared_gate_up.deinit();
         self.shared_down.deinit();
         self.shared_expert_gate.deinit();
     }
@@ -511,15 +523,19 @@ const TalkerLayer = struct {
         const h = s[2];
         const n = b * l;
         const orig_dt = x.dtype();
+        const q_dim = self.num_heads * self.head_dim;
+        const kv_dim = self.num_kv_heads * self.head_dim;
 
         var n1 = try fast_mod.rmsNorm(ctx, x, self.input_ln, 1e-6);
         defer n1.deinit();
 
-        var q_lin = try self.q_proj.apply(ctx, n1);
+        var qkv = try self.qkv_proj.apply(ctx, n1);
+        defer qkv.deinit();
+        var q_lin = try shape_mod.slice(ctx, qkv, &[_]i32{ 0, 0, 0 }, &[_]i32{ b, l, q_dim }, &[_]i32{ 1, 1, 1 });
         defer q_lin.deinit();
-        var k_lin = try self.k_proj.apply(ctx, n1);
+        var k_lin = try shape_mod.slice(ctx, qkv, &[_]i32{ 0, 0, q_dim }, &[_]i32{ b, l, q_dim + kv_dim }, &[_]i32{ 1, 1, 1 });
         defer k_lin.deinit();
-        var v_lin = try self.v_proj.apply(ctx, n1);
+        var v_lin = try shape_mod.slice(ctx, qkv, &[_]i32{ 0, 0, q_dim + kv_dim }, &[_]i32{ b, l, q_dim + 2 * kv_dim }, &[_]i32{ 1, 1, 1 });
         defer v_lin.deinit();
 
         var q_4d = try ops.reshape(ctx, q_lin, &[_]i32{ b, l, self.num_heads, self.head_dim });
@@ -597,9 +613,11 @@ const TalkerLayer = struct {
         var inds_flat = try ops.reshape(ctx, topk_inds, &[_]i32{ n, self.top_k });
         defer inds_flat.deinit();
 
-        var sw_g = try self.switch_gate.gather(ctx, x_exp, inds_flat, false);
+        var sw_gu = try self.switch_gate_up.gather(ctx, x_exp, inds_flat, false);
+        defer sw_gu.deinit();
+        var sw_g = try shape_mod.slice(ctx, sw_gu, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ n, self.top_k, 1, self.moe_inter }, &[_]i32{ 1, 1, 1, 1 });
         defer sw_g.deinit();
-        var sw_u = try self.switch_up.gather(ctx, x_exp, inds_flat, false);
+        var sw_u = try shape_mod.slice(ctx, sw_gu, &[_]i32{ 0, 0, 0, self.moe_inter }, &[_]i32{ n, self.top_k, 1, 2 * self.moe_inter }, &[_]i32{ 1, 1, 1, 1 });
         defer sw_u.deinit();
         var sw_act = try activations.silu(ctx, sw_g);
         defer sw_act.deinit();
@@ -617,10 +635,12 @@ const TalkerLayer = struct {
         var routed_out = try ops.reshape(ctx, summed, &[_]i32{ b, l, h });
         defer routed_out.deinit();
 
-        // Shared expert with sigmoid gate
-        var sh_g = try self.shared_gate.apply(ctx, n2);
+        // Shared expert with sigmoid gate (fused gate+up)
+        var sh_gu = try self.shared_gate_up.apply(ctx, n2);
+        defer sh_gu.deinit();
+        var sh_g = try shape_mod.slice(ctx, sh_gu, &[_]i32{ 0, 0, 0 }, &[_]i32{ b, l, self.shared_inter }, &[_]i32{ 1, 1, 1 });
         defer sh_g.deinit();
-        var sh_u = try self.shared_up.apply(ctx, n2);
+        var sh_u = try shape_mod.slice(ctx, sh_gu, &[_]i32{ 0, 0, self.shared_inter }, &[_]i32{ b, l, 2 * self.shared_inter }, &[_]i32{ 1, 1, 1 });
         defer sh_u.deinit();
         var sh_act = try activations.silu(ctx, sh_g);
         defer sh_act.deinit();
@@ -684,8 +704,23 @@ pub const TalkerModel = struct {
             allocator.free(layers);
         }
         for (0..cfg.num_hidden_layers) |i| {
-            layers[i] = try TalkerLayer.load(index, i, cfg, gs, bits);
+            layers[i] = try TalkerLayer.load(ctx, index, i, cfg, gs, bits);
             built += 1;
+            const v = c.c.mlx_vector_array_new();
+            defer _ = c.c.mlx_vector_array_free(v);
+            appendQL(v, &layers[i].qkv_proj);
+            appendQL(v, &layers[i].o_proj);
+            appendQL(v, &layers[i].gate);
+            appendQL(v, &layers[i].switch_gate_up);
+            appendQL(v, &layers[i].switch_down);
+            appendQL(v, &layers[i].shared_gate_up);
+            appendQL(v, &layers[i].shared_down);
+            appendQL(v, &layers[i].shared_expert_gate);
+            _ = c.c.mlx_vector_array_append_value(v, layers[i].input_ln.inner);
+            _ = c.c.mlx_vector_array_append_value(v, layers[i].post_ln.inner);
+            _ = c.c.mlx_vector_array_append_value(v, layers[i].q_norm.inner);
+            _ = c.c.mlx_vector_array_append_value(v, layers[i].k_norm.inner);
+            try c.check(c.c.mlx_eval(v));
         }
 
         return .{

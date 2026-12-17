@@ -164,6 +164,7 @@ kernel void omni_qk_norm_rope_kvwrite(
     constant uint& kv_cap [[buffer(7)]],
     constant float& rope_theta [[buffer(8)]],
     constant float& eps [[buffer(9)]],
+    constant int& rope_pos [[buffer(10)]],
     uint3 tid3 [[thread_position_in_threadgroup]],
     uint3 tgid [[threadgroup_position_in_grid]])
 {
@@ -187,7 +188,7 @@ kernel void omni_qk_norm_rope_kvwrite(
 
     const uint pair_idx = tid & 63u;
     const float inv_freq = metal::precise::pow(rope_theta, -2.0f * float(pair_idx) / 128.0f);
-    const float angle = float(pos) * inv_freq;
+    const float angle = float(rope_pos) * inv_freq;
     const float c = metal::precise::cos(angle);
     const float s = metal::precise::sin(angle);
     const float x0 = buf[pair_idx];

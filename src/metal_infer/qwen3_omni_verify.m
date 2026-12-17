@@ -211,6 +211,7 @@ int qwen3_omni_native_decode_step(
     Qwen3OmniNativeEngine *eng,
     uint32_t token_id,
     int32_t pos,
+    int32_t rope_pos,
     const Qwen3OmniKvView *kv_views,
     void *out_logits_bf16
 ) {
@@ -280,6 +281,7 @@ int qwen3_omni_native_decode_step(
             dmlx_enc_set_bytes(enc, &ec, &kv_cap, sizeof(uint32_t), 7);
             dmlx_enc_set_bytes(enc, &ec, &rope_theta, sizeof(float), 8);
             dmlx_enc_set_bytes(enc, &ec, &eps, sizeof(float), 9);
+            dmlx_enc_set_bytes(enc, &ec, &rope_pos, sizeof(int32_t), 10);
             [enc dispatchThreadgroups:MTLSizeMake(36, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
             dmlx_enc_set_pso(enc, &ec, eng->p_gqa_decode_attn);

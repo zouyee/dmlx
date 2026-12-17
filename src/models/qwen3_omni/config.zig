@@ -96,6 +96,7 @@ pub const Qwen3OmniConfig = struct {
     audio_start_token_id: u32 = 151669,
     audio_end_token_id: u32 = 151670,
     audio_token_id: u32 = 151675,
+    vision_start_token_id: u32 = 151652,
     image_token_id: u32 = 151655,
     video_token_id: u32 = 151656,
     im_start_token_id: u32 = 151644,

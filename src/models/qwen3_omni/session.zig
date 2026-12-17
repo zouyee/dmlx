@@ -12,6 +12,8 @@ const shape_mod = @import("mlx").shape;
 const kvcache = @import("../../kvcache.zig");
 const mel_mod = @import("../../audio/mel.zig");
 const tokenizer_mod = @import("../../tokenizer.zig");
+const qwen38_mrope = @import("../qwen38/mrope.zig");
+const qwen4_qsa = @import("../qwen4/qsa.zig");
 const adapter_mod = @import("adapter.zig");
 const thinker_mod = @import("thinker.zig");
 const audio_tower_mod = @import("audio_tower.zig");
@@ -137,6 +139,8 @@ pub const OmniVoiceSession = struct {
 
     pub fn resetConversation(self: *OmniVoiceSession) void {
         for (self.thinker_caches) |ch| ch.reset();
+        self.adapter.thinker.rope_delta = 0;
+        self.adapter.thinker.kv_synced_offset = std.math.maxInt(usize);
     }
 
     /// Encode raw PCM16 mono audio (e.g. 24 kHz from Realtime WS) directly via AudioTower.
@@ -223,14 +227,48 @@ pub const OmniVoiceSession = struct {
             }
         }
 
-        // 2. Prefill Thinker and tap layer-24 hidden states for Talker conditioning.
+        // 2. Build 3D MRoPE cos/sin when an image block is present (mrope_section=[24,20,20]).
+        var mrope_cos_sin: ?qwen4_qsa.MropeCosSin = null;
+        defer if (mrope_cos_sin) |*mr| mr.deinit();
+        var delta_add: i32 = 0;
+        if (encoded_image) |img| {
+            const blocks = [_][3]i32{img.grid_thw_merge};
+            var mres = try qwen38_mrope.computePositionIds(
+                self.allocator,
+                prompt_ids,
+                &blocks,
+                cfg.image_token_id,
+                cfg.vision_start_token_id,
+            );
+            defer mres.deinit(self.allocator);
+            const base_pos: i32 = @as(i32, @intCast(self.thinker_caches[0].currentLen())) + self.adapter.thinker.rope_delta;
+            if (base_pos != 0) {
+                for (mres.position_ids) |ch| {
+                    for (ch) |*p| p.* += base_pos;
+                }
+            }
+            const pos_const = [3][]const i32{ mres.position_ids[0], mres.position_ids[1], mres.position_ids[2] };
+            mrope_cos_sin = try qwen4_qsa.buildMropeCosSin(
+                self.allocator,
+                pos_const,
+                .{ 24, 20, 20 },
+                cfg.thinker.head_dim,
+                cfg.thinker.rope_theta,
+            );
+            delta_add = mres.rope_delta;
+        }
+
+        // 3. Prefill Thinker and tap layer-24 hidden states for Talker conditioning.
         var prefill_res = try self.adapter.thinker.forwardEmbeddingsWithTap(
             cur_embeds,
             null,
             self.thinker_caches,
             cfg.talker.accept_hidden_layer,
             deepstack_inj,
+            mrope_cos_sin,
         );
+        self.adapter.thinker.rope_delta += delta_add;
+        self.adapter.thinker.kv_synced_offset = std.math.maxInt(usize);
         defer {
             prefill_res.logits.deinit();
             prefill_res.hidden.deinit();

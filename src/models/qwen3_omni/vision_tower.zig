@@ -22,6 +22,7 @@ pub const EncodedImage = struct {
     embeds: Array, // [n_image_pad, out_hidden_size]
     deepstack: [3]Array, // 3 x [n_image_pad, out_hidden_size]
     n_image_pad: usize,
+    grid_thw_merge: [3]i32,
 
     pub fn deinit(self: *EncodedImage) void {
         self.embeds.deinit();
@@ -163,6 +164,11 @@ pub const VisionTower = struct {
             .embeds = out.merged,
             .deepstack = out.deepstack,
             .n_image_pad = prep.n_image_pad,
+            .grid_thw_merge = .{
+                prep.grid_thw[0],
+                @divExact(prep.grid_thw[1], 2),
+                @divExact(prep.grid_thw[2], 2),
+            },
         };
     }
 };

@@ -64,6 +64,7 @@ pub extern fn qwen3_omni_native_decode_step(
     eng: *Qwen3OmniNativeEngine,
     token_id: u32,
     pos: i32,
+    rope_pos: i32,
     kv_views: [*]const Qwen3OmniKvView,
     out_logits_bf16: *anyopaque,
 ) c_int;

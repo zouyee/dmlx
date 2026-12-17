@@ -19,6 +19,7 @@ const kvcache = @import("../../kvcache.zig");
 const qwen4_hc = @import("../qwen4/hc.zig");
 const qwen4_moe = @import("../qwen4/moe.zig");
 const qwen4_gdn = @import("../qwen4/gdn.zig");
+const qwen4_qsa = @import("../qwen4/qsa.zig");
 const omni_metal = @import("../../metal_infer/qwen3_omni_verify.zig");
 const config_mod = @import("config.zig");
 
@@ -234,6 +235,8 @@ pub const ThinkerAttention = struct {
         x: Array,
         mask: ?Array,
         cache: ?*KVCacheStrategy,
+        mrope: ?qwen4_qsa.MropeCosSin,
+        rope_delta: i32,
     ) !Array {
         const x_shape = x.shape();
         const b = x_shape[0];
@@ -270,10 +273,16 @@ pub const ThinkerAttention = struct {
         var v_t = try shape_mod.transposeAxes(ctx, v_4d, &[_]i32{ 0, 2, 1, 3 });
         defer v_t.deinit();
 
-        const offset: i32 = if (cache) |c_ptr| @intCast(c_ptr.currentLen()) else 0;
-        var q_rope = try fast_mod.rope(ctx, q_t, self.head_dim, false, self.rope_theta, 1.0, offset, null);
+        const offset: i32 = (if (cache) |c_ptr| @as(i32, @intCast(c_ptr.currentLen())) else 0) + rope_delta;
+        var q_rope = if (mrope) |mr|
+            try qwen4_qsa.applyMropeCosSin(ctx, q_t, mr)
+        else
+            try fast_mod.rope(ctx, q_t, self.head_dim, false, self.rope_theta, 1.0, offset, null);
         defer q_rope.deinit();
-        var k_rope = try fast_mod.rope(ctx, k_t, self.head_dim, false, self.rope_theta, 1.0, offset, null);
+        var k_rope = if (mrope) |mr|
+            try qwen4_qsa.applyMropeCosSin(ctx, k_t, mr)
+        else
+            try fast_mod.rope(ctx, k_t, self.head_dim, false, self.rope_theta, 1.0, offset, null);
         defer k_rope.deinit();
 
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
@@ -572,11 +581,13 @@ pub const ThinkerLayer = struct {
         x: Array,
         mask: ?Array,
         cache: ?*KVCacheStrategy,
+        mrope: ?qwen4_qsa.MropeCosSin,
+        rope_delta: i32,
     ) !Array {
         var h_norm = try fast_mod.rmsNorm(ctx, x, self.input_layernorm, self.rms_norm_eps);
         defer h_norm.deinit();
 
-        var attn = try self.self_attn.forward(ctx, h_norm, mask, cache);
+        var attn = try self.self_attn.forward(ctx, h_norm, mask, cache, mrope, rope_delta);
         defer attn.deinit();
 
         var h_post_attn = try ops.add(ctx, x, attn);
@@ -620,6 +631,7 @@ pub const ThinkerModel = struct {
     native_engine: ?*omni_metal.Qwen3OmniNativeEngine = null,
     native_logits_buf: ?[]u16 = null,
     kv_synced_offset: usize = 0,
+    rope_delta: i32 = 0,
 
     pub fn load(
         allocator: std.mem.Allocator,
@@ -823,7 +835,7 @@ pub const ThinkerModel = struct {
         mask: ?Array,
         caches: ?[]KVCacheStrategy,
     ) !ForwardResult {
-        return self.forwardEmbeddingsWithTap(embeddings, mask, caches, null, null);
+        return self.forwardEmbeddingsWithTap(embeddings, mask, caches, null, null, null);
     }
 
     pub fn forwardEmbeddingsWithTap(
@@ -833,6 +845,7 @@ pub const ThinkerModel = struct {
         caches: ?[]KVCacheStrategy,
         tap_after_layer: ?usize,
         deepstack: ?DeepstackInjection,
+        mrope: ?qwen4_qsa.MropeCosSin,
     ) !ForwardResult {
         var h = embeddings;
         var owns_h = false;
@@ -843,7 +856,7 @@ pub const ThinkerModel = struct {
 
         for (self.layers, 0..) |*layer, idx| {
             const cache_ptr: ?*KVCacheStrategy = if (caches) |cs| &cs[idx] else null;
-            const next_h = try layer.forward(self.ctx, h, mask, cache_ptr);
+            const next_h = try layer.forward(self.ctx, h, mask, cache_ptr, mrope, self.rope_delta);
             if (owns_h) h.deinit();
             h = next_h;
             owns_h = true;
@@ -937,10 +950,12 @@ pub const ThinkerModel = struct {
                         }
 
                         const logits_buf = self.native_logits_buf.?;
+                        const rope_pos: i32 = @as(i32, @intCast(pos)) + self.rope_delta;
                         const rc = omni_metal.qwen3_omni_native_decode_step(
                             eng,
                             token_id,
                             @intCast(pos),
+                            rope_pos,
                             &kv_views,
                             logits_buf.ptr,
                         );

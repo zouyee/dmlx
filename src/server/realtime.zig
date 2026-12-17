@@ -23,6 +23,7 @@ const engine = @import("../engine/root.zig");
 const state_mod = @import("state.zig");
 const ws = @import("websocket.zig");
 const proto = @import("realtime_protocol.zig");
+const session_mod = @import("realtime_session.zig");
 const audio_backend = @import("../audio/backend.zig");
 const gpu_lock = @import("../gpu_lock.zig");
 const qwen3_omni_session = @import("../models/qwen3_omni/session.zig");
@@ -30,225 +31,15 @@ const runtime_config = @import("../runtime_config.zig");
 const tool_calling = @import("../tool_calling.zig");
 
 const ServerState = state_mod.ServerState;
+const SessionStats = session_mod.SessionStats;
+const RealtimeSession = session_mod.RealtimeSession;
 
-const default_context_budget: usize = 3584;
-const default_max_output_tokens: usize = 256;
+const default_context_budget: usize = session_mod.default_context_budget;
+const default_max_output_tokens: usize = session_mod.default_max_output_tokens;
 const max_ws_payload_bytes: usize = 16 * 1024 * 1024;
-const max_recent_actions: usize = 8;
+const max_recent_actions: usize = session_mod.max_recent_actions;
 const idle_ping_interval_ns: u64 = 30 * std.time.ns_per_s;
 const pong_timeout_ns: u64 = 15 * std.time.ns_per_s;
-
-const SessionStats = struct {
-    turns: u64 = 0,
-    cancelled: u64 = 0,
-    vision_cache_hits: u64 = 0,
-    compactions: u64 = 0,
-};
-
-const RealtimeSession = struct {
-    allocator: std.mem.Allocator,
-    instructions: []u8,
-    reasoning_effort: []u8,
-    voice: []u8,
-    tools_prompt: ?[]u8 = null,
-    audio_output: bool = false,
-    temperature: f32 = 0.0,
-    top_p: f32 = 1.0,
-    top_k: usize = 50,
-    max_output_tokens: usize = default_max_output_tokens,
-    context_budget: usize = default_context_budget,
-
-    // Server-side energy VAD (`turn_detection: {type: "server_vad"}`)
-    vad_enabled: bool = false,
-    vad_silence_ms: u32 = 300,
-    vad_create_response: bool = true,
-    vad_interrupt_response: bool = true,
-    vad_in_speech: bool = false,
-    vad_speech_samples: usize = 0,
-    vad_silence_samples: usize = 0,
-    vad_barge_samples: usize = 0,
-
-    // Live incremental session tracking + KV ownership guard (`session_id` / `last_req_id`)
-    session_id: u64 = 0,
-    session_active: bool = false,
-    session_tokens: usize = 0,
-    last_req_id: u64 = 0,
-    last_emitted_token: ?u32 = null,
-    last_was_stopped: bool = true,
-    response_seq: u64 = 0,
-    audio_item_seq: u64 = 0,
-
-    // Pending user turn accumulated from `conversation.item.create` / `input_audio_buffer`
-    pending_text: std.ArrayList(u8) = .empty,
-    pending_image: ?[]u8 = null,
-    pending_audio_pcm16: ?[]u8 = null,
-    input_audio_buf: std.ArrayList(u8) = .empty,
-    omni_session: ?qwen3_omni_session.OmniVoiceSession = null,
-    omni_system_sent: bool = false,
-
-    // Rolling context for automatic compaction + zero-copy UMA vision cache
-    latest_frame_bytes: ?[]u8 = null,
-    recent_actions: std.ArrayList([]u8) = .empty,
-    vision_cache: vision_prompt.VisionFeatureCache = .{},
-    stats: SessionStats = .{},
-
-    fn init(allocator: std.mem.Allocator) !RealtimeSession {
-        return .{
-            .allocator = allocator,
-            .instructions = try allocator.dupe(u8, "You are a real-time macOS desktop assistant. Respond concisely with structured JSON actions."),
-            .reasoning_effort = try allocator.dupe(u8, "none"),
-            .voice = try allocator.dupe(u8, "alloy"),
-        };
-    }
-
-    fn deinit(self: *RealtimeSession) void {
-        self.allocator.free(self.instructions);
-        self.allocator.free(self.reasoning_effort);
-        self.allocator.free(self.voice);
-        if (self.tools_prompt) |tp| self.allocator.free(tp);
-        self.pending_text.deinit(self.allocator);
-        self.input_audio_buf.deinit(self.allocator);
-        if (self.pending_image) |img| self.allocator.free(img);
-        if (self.pending_audio_pcm16) |pcm| self.allocator.free(pcm);
-        if (self.omni_session) |*os| os.deinit();
-        if (self.latest_frame_bytes) |img| self.allocator.free(img);
-        for (self.recent_actions.items) |rec| self.allocator.free(rec);
-        self.recent_actions.deinit(self.allocator);
-        self.vision_cache.deinit(self.allocator);
-    }
-
-    fn resetLiveState(self: *RealtimeSession) void {
-        self.session_active = false;
-        self.session_tokens = 0;
-        self.last_emitted_token = null;
-        self.last_was_stopped = true;
-        self.pending_text.clearRetainingCapacity();
-        self.input_audio_buf.clearRetainingCapacity();
-        if (self.pending_audio_pcm16) |pcm| {
-            self.allocator.free(pcm);
-            self.pending_audio_pcm16 = null;
-        }
-        if (self.omni_session) |*os| os.resetConversation();
-        self.omni_system_sent = false;
-        if (self.pending_image) |img| {
-            self.allocator.free(img);
-            self.pending_image = null;
-        }
-        if (self.latest_frame_bytes) |img| {
-            self.allocator.free(img);
-            self.latest_frame_bytes = null;
-        }
-        for (self.recent_actions.items) |rec| self.allocator.free(rec);
-        self.recent_actions.clearRetainingCapacity();
-        self.vision_cache.clear(self.allocator);
-    }
-
-    fn applyUpdate(self: *RealtimeSession, upd: *proto.SessionUpdate) void {
-        if (upd.instructions) |s| {
-            self.allocator.free(self.instructions);
-            self.instructions = s;
-            upd.instructions = null;
-        }
-        if (upd.reasoning_effort) |s| {
-            self.allocator.free(self.reasoning_effort);
-            self.reasoning_effort = s;
-            upd.reasoning_effort = null;
-        }
-        if (upd.voice) |s| {
-            self.allocator.free(self.voice);
-            self.voice = s;
-            upd.voice = null;
-        }
-        if (upd.tools_prompt) |tp| {
-            if (self.tools_prompt) |old| self.allocator.free(old);
-            self.tools_prompt = tp;
-            upd.tools_prompt = null;
-            self.session_active = false;
-        }
-        if (upd.audio_output) |ao| self.audio_output = ao;
-        if (upd.temperature) |v| self.temperature = v;
-        if (upd.top_p) |v| self.top_p = v;
-        if (upd.top_k) |v| self.top_k = v;
-        if (upd.max_output_tokens) |v| self.max_output_tokens = v;
-        if (upd.context_budget) |v| self.context_budget = v;
-        if (upd.vad_enabled) |ve| {
-            self.vad_enabled = ve;
-            if (!ve) {
-                self.vad_in_speech = false;
-                self.vad_speech_samples = 0;
-                self.vad_silence_samples = 0;
-                self.vad_barge_samples = 0;
-            }
-        }
-        if (upd.vad_silence_ms) |ms| self.vad_silence_ms = ms;
-        if (upd.vad_create_response) |cr| self.vad_create_response = cr;
-        if (upd.vad_interrupt_response) |ir| self.vad_interrupt_response = ir;
-    }
-
-    fn ingestItem(self: *RealtimeSession, item: *proto.ItemCreate) !void {
-        if (item.text) |txt| {
-            if (self.pending_text.items.len > 0) try self.pending_text.append(self.allocator, '\n');
-            try self.pending_text.appendSlice(self.allocator, txt);
-        }
-        if (item.image_bytes) |img| {
-            if (self.pending_image) |old| self.allocator.free(old);
-            self.pending_image = img;
-            item.image_bytes = null;
-            const latest_copy = try self.allocator.dupe(u8, img);
-            if (self.latest_frame_bytes) |old| self.allocator.free(old);
-            self.latest_frame_bytes = latest_copy;
-        }
-    }
-
-    fn recordAction(self: *RealtimeSession, text: []const u8) void {
-        const trimmed = std.mem.trim(u8, text, " \t\r\n");
-        if (trimmed.len == 0) return;
-        const copy = self.allocator.dupe(u8, trimmed[0..@min(trimmed.len, 240)]) catch return;
-        if (self.recent_actions.items.len >= max_recent_actions) {
-            self.allocator.free(self.recent_actions.orderedRemove(0));
-        }
-        self.recent_actions.append(self.allocator, copy) catch self.allocator.free(copy);
-    }
-
-    fn buildCompactedSystem(self: *const RealtimeSession, allocator: std.mem.Allocator, base_instructions: []const u8) ![]u8 {
-        if (self.recent_actions.items.len == 0) return allocator.dupe(u8, base_instructions);
-        var out = std.ArrayList(u8).empty;
-        errdefer out.deinit(allocator);
-        try out.appendSlice(allocator, base_instructions);
-        try out.appendSlice(allocator, "\n\nRecent actions summary:\n");
-        for (self.recent_actions.items, 0..) |rec, i| {
-            try out.print(allocator, "- Step {d}: {s}\n", .{ i + 1, rec });
-        }
-        return out.toOwnedSlice(allocator);
-    }
-
-    fn snapshot(self: *const RealtimeSession, state: *const ServerState) proto.SessionSnapshot {
-        return .{
-            .model_name = state.model_name,
-            .has_vision = state.vtable.vision != null,
-            .has_incremental = if (state.vtable.mtp) |m| m.appendText != null else false,
-            .audio_output = self.audio_output,
-            .voice = self.voice,
-            .context_budget = self.context_budget,
-            .max_output_tokens = self.max_output_tokens,
-            .temperature = self.temperature,
-        };
-    }
-
-    /// True only if our last turn is still the most recent request executed by
-    /// the shared engine (no interleaved HTTP or second realtime connection).
-    fn hasIsolatedSlot(state: *const ServerState) bool {
-        return if (state.vtable.mtp) |m| m.selectSessionSlot != null else false;
-    }
-
-    fn kvOwnedBySession(self: *const RealtimeSession, state: *const ServerState) bool {
-        if (!self.session_active) return false;
-        if (hasIsolatedSlot(state)) {
-            return self.session_id != 0 and state.active_realtime_session_id.load(.acquire) == self.session_id;
-        }
-        return state.next_request_id.load(.acquire) == self.last_req_id + 1;
-    }
-};
 
 fn realtimeMaxPixels() i64 {
     if (std.c.getenv("DMLX_REALTIME_MAX_PIXELS")) |raw| {
