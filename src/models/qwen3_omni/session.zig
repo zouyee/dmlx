@@ -53,6 +53,8 @@ pub const OmniVoiceSession = struct {
     tts_bos: Array,
     tts_eos: Array,
     tts_pad: Array,
+    tts_eos_bf16: [1024]u16 = [_]u16{0} ** 1024,
+    tts_pad_bf16: [1024]u16 = [_]u16{0} ** 1024,
     speaker_codec_id: u32 = 2301, // "chelsie" default
     tool_call_token_id: u32 = 151657, // "<tool_call>"
     max_reply_tokens: usize = 512,
@@ -110,6 +112,13 @@ pub const OmniVoiceSession = struct {
         try tts_eos.eval();
         try tts_pad.eval();
 
+        var tts_eos_bf16: [1024]u16 = [_]u16{0} ** 1024;
+        var tts_pad_bf16: [1024]u16 = [_]u16{0} ** 1024;
+        if (cfg.talker.hidden_size == 1024) {
+            try extractBf16Vec1024(ctx, tts_eos, &tts_eos_bf16);
+            try extractBf16Vec1024(ctx, tts_pad, &tts_pad_bf16);
+        }
+
         return .{
             .allocator = allocator,
             .adapter = adapter,
@@ -117,6 +126,8 @@ pub const OmniVoiceSession = struct {
             .tts_bos = tts_bos,
             .tts_eos = tts_eos,
             .tts_pad = tts_pad,
+            .tts_eos_bf16 = tts_eos_bf16,
+            .tts_pad_bf16 = tts_pad_bf16,
             .rng_state = std.Random.DefaultPrng.init(seed),
         };
     }
@@ -293,6 +304,17 @@ pub const OmniVoiceSession = struct {
         defer if (talker_prev_hidden) |*h| h.deinit();
         var talker_next_in: ?Array = null;
         defer if (talker_next_in) |*i| i.deinit();
+        var talker_prev_hidden_raw: [1024]u16 = undefined;
+        var talker_next_in_raw: [1024]u16 = undefined;
+        var has_talker_next_in_raw = false;
+        const can_use_raw_talker = cfg.talker.hidden_size == 1024 and
+            tv.talker.native_engine != null and
+            tv.talker.code_predictor.native_engine != null;
+        const talker_logits_f32: ?[]f32 = if (talker_active)
+            try self.allocator.alloc(f32, cfg.talker.vocab_size)
+        else
+            null;
+        defer if (talker_logits_f32) |buf| self.allocator.free(buf);
         var c0_history = std.ArrayList(u32).empty;
         defer c0_history.deinit(self.allocator);
         var pending_text_tokens = std.ArrayList(u32).empty;
@@ -354,12 +376,8 @@ pub const OmniVoiceSession = struct {
                         try pending_text_tokens.append(self.allocator, next_tok);
                     }
 
-                    // Advance Thinker by 1 token.
-                    var tok_arr = try Array.fromData(self.allocator, u32, &[_]u32{next_tok}, &[_]i32{ 1, 1 });
-                    defer tok_arr.deinit();
-                    var step_logits = try self.adapter.thinker.forward(tok_arr, null, self.thinker_caches);
-                    defer step_logits.deinit();
-                    next_tok = try argmaxLast(ctx, step_logits);
+                    // Advance Thinker by 1 token (on-GPU argmax when native Metal is active).
+                    next_tok = try self.adapter.thinker.forwardDecodeGreedy(next_tok, self.thinker_caches);
                 }
             }
 
@@ -436,12 +454,10 @@ pub const OmniVoiceSession = struct {
                     defer t_res.logits.deinit();
                     talker_prefilled = true;
 
-                    var logits_f32 = try ops.astype(ctx, t_res.logits, .float32);
-                    defer logits_f32.deinit();
-                    try logits_f32.eval();
+                    const logits_slice = try extractLogitsF32(ctx, t_res.logits, talker_logits_f32.?);
                     const c0 = try talker_mod.sampleCodec0(
                         self.allocator,
-                        try logits_f32.dataSlice(f32),
+                        logits_slice,
                         c0_history.items,
                         cfg.talker.codec_eos_token_id,
                         self.rng_state.random(),
@@ -452,7 +468,6 @@ pub const OmniVoiceSession = struct {
                         continue;
                     }
                     try c0_history.append(self.allocator, c0);
-                    talker_prev_hidden = t_res.last_hidden;
                     var feed_tok: ?u32 = null;
                     var feed_eos = false;
                     if (pending_text_idx < pending_text_tokens.items.len) {
@@ -462,15 +477,82 @@ pub const OmniVoiceSession = struct {
                         feed_eos = true;
                         talker_eos_fed = true;
                     }
-                    talker_next_in = try self.emitTalkerFrame(
+                    if (can_use_raw_talker) {
+                        try extractBf16Vec1024(ctx, t_res.last_hidden, &talker_prev_hidden_raw);
+                        t_res.last_hidden.deinit();
+                        if (try self.emitTalkerFrameRaw(
+                            tv.talker,
+                            &speech_stream,
+                            c0,
+                            &talker_prev_hidden_raw,
+                            feed_tok,
+                            feed_eos,
+                            callbacks,
+                            &talker_next_in_raw,
+                        )) {
+                            has_talker_next_in_raw = true;
+                        } else {
+                            talker_active = false;
+                        }
+                    } else {
+                        talker_prev_hidden = t_res.last_hidden;
+                        talker_next_in = try self.emitTalkerFrame(
+                            tv.talker,
+                            &speech_stream,
+                            c0,
+                            talker_prev_hidden.?,
+                            feed_tok,
+                            feed_eos,
+                            callbacks,
+                        );
+                    }
+                    audio_frames += 1;
+                } else if (has_talker_next_in_raw) {
+                    const logits_buf = talker_logits_f32.?;
+                    if (!try tv.talker.forwardDecodeRaw(&talker_next_in_raw, tcs, &talker_prev_hidden_raw, logits_buf)) {
+                        // KV cache reached alloc_seq_len or native fallback needed: convert raw input to MLX once.
+                        has_talker_next_in_raw = false;
+                        var in_f32: [1024]f32 = undefined;
+                        for (0..1024) |i| in_f32[i] = bf16ToF32(talker_next_in_raw[i]);
+                        var in_arr = try Array.fromData(self.allocator, f32, &in_f32, &[_]i32{ 1, 1, 1024 });
+                        defer in_arr.deinit();
+                        talker_next_in = try ops.astype(ctx, in_arr, .bfloat16);
+                        continue;
+                    }
+                    const c0 = try talker_mod.sampleCodec0(
+                        self.allocator,
+                        logits_buf,
+                        c0_history.items,
+                        cfg.talker.codec_eos_token_id,
+                        self.rng_state.random(),
+                    );
+                    if (c0 == cfg.talker.codec_eos_token_id) {
+                        talker_active = false;
+                        continue;
+                    }
+                    try c0_history.append(self.allocator, c0);
+                    var feed_tok: ?u32 = null;
+                    var feed_eos = false;
+                    if (pending_text_idx < pending_text_tokens.items.len) {
+                        feed_tok = pending_text_tokens.items[pending_text_idx];
+                        pending_text_idx += 1;
+                    } else if (thinker_done and !talker_eos_fed) {
+                        feed_eos = true;
+                        talker_eos_fed = true;
+                    }
+                    if (!try self.emitTalkerFrameRaw(
                         tv.talker,
                         &speech_stream,
                         c0,
-                        talker_prev_hidden.?,
+                        &talker_prev_hidden_raw,
                         feed_tok,
                         feed_eos,
                         callbacks,
-                    );
+                        &talker_next_in_raw,
+                    )) {
+                        talker_active = false;
+                        continue;
+                    }
                     audio_frames += 1;
                 } else if (talker_next_in) |*in_emb| {
                     var t_res = try tv.talker.forwardStep(in_emb.*, tcs);
@@ -478,12 +560,10 @@ pub const OmniVoiceSession = struct {
                     talker_next_in = null;
                     defer t_res.logits.deinit();
 
-                    var logits_f32 = try ops.astype(ctx, t_res.logits, .float32);
-                    defer logits_f32.deinit();
-                    try logits_f32.eval();
+                    const logits_slice = try extractLogitsF32(ctx, t_res.logits, talker_logits_f32.?);
                     const c0 = try talker_mod.sampleCodec0(
                         self.allocator,
-                        try logits_f32.dataSlice(f32),
+                        logits_slice,
                         c0_history.items,
                         cfg.talker.codec_eos_token_id,
                         self.rng_state.random(),
@@ -578,7 +658,93 @@ pub const OmniVoiceSession = struct {
         pred.sum_embed.deinit();
         return next_in;
     }
+
+    fn emitTalkerFrameRaw(
+        self: *OmniVoiceSession,
+        talker: *const talker_mod.TalkerModel,
+        speech_stream: *code2wav_mod.SpeechStream,
+        c0: u32,
+        past_hidden_bf16: *const [1024]u16,
+        next_text_token: ?u32,
+        feed_tts_eos: bool,
+        callbacks: TurnCallbacks,
+        out_next_in_bf16: *[1024]u16,
+    ) !bool {
+        var frame: [16]u32 = undefined;
+        var sum_embed_bf16: [1024]u16 = undefined;
+        if (!talker.code_predictor.predictFrameRaw(past_hidden_bf16, c0, &frame, &sum_embed_bf16)) {
+            return false;
+        }
+
+        if (try speech_stream.pushFrame(frame)) |pcm_f32| {
+            defer self.allocator.free(pcm_f32);
+            try emitPcm16(self.allocator, pcm_f32, callbacks);
+        }
+
+        var text_add_bf16: *const [1024]u16 = &self.tts_pad_bf16;
+        var tok_proj_bf16: [1024]u16 = undefined;
+        if (next_text_token) |tid| {
+            const ctx = self.adapter.thinker.ctx;
+            var t_arr = try Array.fromData(self.allocator, u32, &[_]u32{tid}, &[_]i32{ 1, 1 });
+            defer t_arr.deinit();
+            var t_emb = try self.adapter.thinker.embedTokenIds(t_arr);
+            defer t_emb.deinit();
+            var t_proj = try talker.text_projection.forward(ctx, t_emb);
+            defer t_proj.deinit();
+            try extractBf16Vec1024(ctx, t_proj, &tok_proj_bf16);
+            text_add_bf16 = &tok_proj_bf16;
+        } else if (feed_tts_eos) {
+            text_add_bf16 = &self.tts_eos_bf16;
+        }
+
+        for (0..1024) |i| {
+            out_next_in_bf16[i] = f32ToBf16(bf16ToF32(sum_embed_bf16[i]) + bf16ToF32(text_add_bf16[i]));
+        }
+        return true;
+    }
 };
+
+inline fn bf16ToF32(b: u16) f32 {
+    return @bitCast(@as(u32, b) << 16);
+}
+
+inline fn f32ToBf16(x: f32) u16 {
+    const bits: u32 = @bitCast(x);
+    const lsb = (bits >> 16) & 1;
+    return @truncate((bits +% (0x7FFF +% lsb)) >> 16);
+}
+
+fn extractBf16Vec1024(ctx: EagerContext, arr: Array, dst: *[1024]u16) !void {
+    if (arr.dtype() == .bfloat16) {
+        try arr.eval();
+        const bytes = c.c.mlx_array_data_uint8(arr.inner);
+        @memcpy(std.mem.sliceAsBytes(dst), bytes[0 .. 1024 * 2]);
+        return;
+    }
+    var bf = try ops.astype(ctx, arr, .bfloat16);
+    defer bf.deinit();
+    try bf.eval();
+    const bytes = c.c.mlx_array_data_uint8(bf.inner);
+    @memcpy(std.mem.sliceAsBytes(dst), bytes[0 .. 1024 * 2]);
+}
+
+fn extractLogitsF32(ctx: EagerContext, logits: Array, dst: []f32) ![]const f32 {
+    if (logits.dtype() == .bfloat16) {
+        try logits.eval();
+        const raw_bytes = c.c.mlx_array_data_uint8(logits.inner);
+        const raw_u16: [*]const u16 = @ptrCast(@alignCast(raw_bytes));
+        for (dst, 0..) |*o, i| {
+            o.* = bf16ToF32(raw_u16[i]);
+        }
+        return dst;
+    }
+    var logits_f32 = try ops.astype(ctx, logits, .float32);
+    defer logits_f32.deinit();
+    try logits_f32.eval();
+    const src = try logits_f32.dataSlice(f32);
+    @memcpy(dst[0..src.len], src);
+    return dst[0..src.len];
+}
 
 fn splicePadSpan(
     allocator: std.mem.Allocator,

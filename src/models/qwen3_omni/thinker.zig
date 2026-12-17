@@ -1280,6 +1280,88 @@ pub const ThinkerModel = struct {
         return res.logits;
     }
 
+    /// Zero-MLX greedy single-token decode for Realtime voice loops: runs the
+    /// 48-layer Native Metal engine + on-GPU argmax in one CommandBuffer and
+    /// returns the winning token ID directly (no 304 KB logits copy or MLX graph).
+    pub fn forwardDecodeGreedy(
+        self: *ThinkerModel,
+        token_id: u32,
+        caches: []KVCacheStrategy,
+    ) !u32 {
+        if (self.native_engine) |eng| {
+            if (caches.len == self.layers.len and caches.len <= 64 and
+                caches[0].vtable == &kvcache.StandardKVCache.vtable)
+            {
+                const sc0: *kvcache.StandardKVCache = @ptrCast(@alignCast(caches[0].ptr));
+                const pos = sc0.offset;
+                if (pos < sc0.max_seq_len) {
+                    var grew_backing = false;
+                    if (pos >= sc0.alloc_seq_len) {
+                        const target_alloc = @min(sc0.max_seq_len, @max(sc0.alloc_seq_len * 2, ((pos + 256) / 256) * 256));
+                        for (caches) |*layer_c| {
+                            const sc: *kvcache.StandardKVCache = @ptrCast(@alignCast(layer_c.ptr));
+                            try sc.growBacking(target_alloc, self.ctx.stream.inner);
+                        }
+                        grew_backing = true;
+                    }
+                    const need_sync = grew_backing or (pos != self.kv_synced_offset);
+                    if (need_sync) {
+                        const v = c.c.mlx_vector_array_new();
+                        defer _ = c.c.mlx_vector_array_free(v);
+                        for (caches) |*layer_c| {
+                            const sc: *kvcache.StandardKVCache = @ptrCast(@alignCast(layer_c.ptr));
+                            _ = c.c.mlx_vector_array_append_value(v, sc.keys.inner);
+                            _ = c.c.mlx_vector_array_append_value(v, sc.values.inner);
+                        }
+                        try c.check(c.c.mlx_eval(v));
+                    }
+
+                    var kv_views: [64]omni_metal.Qwen3OmniKvView = undefined;
+                    for (caches, 0..) |*layer_c, i| {
+                        const sc: *kvcache.StandardKVCache = @ptrCast(@alignCast(layer_c.ptr));
+                        kv_views[i] = .{
+                            .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(sc.keys.inner)),
+                            .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(sc.values.inner)),
+                            .slab_nbytes = c.c.mlx_array_nbytes(sc.keys.inner),
+                            .kv_cap = @intCast(sc.alloc_seq_len),
+                        };
+                    }
+
+                    var out_tok: u32 = 0;
+                    const rope_pos: i32 = @as(i32, @intCast(pos)) + self.rope_delta;
+                    const rc = omni_metal.qwen3_omni_native_decode_step_argmax(
+                        eng,
+                        token_id,
+                        @intCast(pos),
+                        rope_pos,
+                        if (need_sync) 1 else 0,
+                        &kv_views,
+                        &out_tok,
+                    );
+                    if (rc == 0) {
+                        for (caches) |*layer_c| {
+                            const sc: *kvcache.StandardKVCache = @ptrCast(@alignCast(layer_c.ptr));
+                            sc.offset = pos + 1;
+                        }
+                        self.kv_synced_offset = pos + 1;
+                        return out_tok;
+                    }
+                }
+            }
+        }
+
+        var tok_arr = try Array.fromData(self.allocator, u32, &[_]u32{token_id}, &[_]i32{ 1, 1 });
+        defer tok_arr.deinit();
+        var logits = try self.forward(tok_arr, null, caches);
+        defer logits.deinit();
+        var idx_raw = c.c.mlx_array_new();
+        try c.check(c.c.mlx_argmax_axis(&idx_raw, logits.inner, -1, false, self.ctx.stream.inner));
+        var idx_arr = Array.fromHandle(idx_raw);
+        defer idx_arr.deinit();
+        try idx_arr.eval();
+        return (try idx_arr.dataSlice(u32))[0];
+    }
+
     pub fn forwardWithHidden(
         self: *ThinkerModel,
         input_ids: Array,

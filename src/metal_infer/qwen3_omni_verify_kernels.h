@@ -2245,6 +2245,71 @@ kernel void cp_argmax_embed_accum(
     nh4[tid] = ev;
     se4[tid] = bfloat4(float4(se4[tid]) + float4(ev));
 }
+
+// A1. Greedy argmax over BF16 logits[vocab_size] -> out_tok[0].
+// Grid: (1, 1, 1), TG: (256, 1, 1).
+kernel void omni_argmax_bf16(
+    const device bfloat* logits [[buffer(0)]],
+    device uint* out_tok [[buffer(1)]],
+    constant uint& vocab_size [[buffer(2)]],
+    uint3 tid3 [[thread_position_in_threadgroup]])
+{
+    const uint tid = tid3.x;
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+
+    float best_v = -1e38f;
+    uint best_i = 0u;
+    for (uint i = tid; i < vocab_size; i += 256u) {
+        const float v = float(logits[i]);
+        if (v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        const float ov = simd_shuffle_down(best_v, off);
+        const uint oi = simd_shuffle_down(best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    threadgroup float sm_v[8];
+    threadgroup uint sm_i[8];
+    if (lane == 0u) { sm_v[sg] = best_v; sm_i[sg] = best_i; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float gv = sm_v[0];
+        uint gi = sm_i[0];
+        for (uint s = 1u; s < 8u; ++s) {
+            if (sm_v[s] > gv || (sm_v[s] == gv && sm_i[s] < gi)) { gv = sm_v[s]; gi = sm_i[s]; }
+        }
+        out_tok[0] = gi;
+    }
+}
+
+// CP0. Q4 codec_embedding[c0] lookup (H=1024, gs=64 -> 16 groups, 128 u32 words) -> writes both b_h and b_sum_embed.
+// Grid: (1, 1, 1), TG: (128, 1, 1).
+kernel void cp_embed_c0_q4(
+    const device uint* w [[buffer(0)]],
+    const device bfloat* scales [[buffer(1)]],
+    const device bfloat* biases [[buffer(2)]],
+    device bfloat* out_h [[buffer(3)]],
+    device bfloat* out_sum [[buffer(4)]],
+    constant uint& c0 [[buffer(5)]],
+    uint3 tid3 [[thread_position_in_threadgroup]])
+{
+    const uint tid = tid3.x; // 0..127 (each thread unpacks 8 nibbles = 8 bf16)
+    const uint g = tid >> 3u; // 0..15
+    const uint word = w[(size_t)c0 * 128u + tid];
+    const float sc = float(scales[(size_t)c0 * 16u + g]);
+    const float bi = float(biases[(size_t)c0 * 16u + g]);
+    const uint base = tid * 8u;
+    #pragma unroll
+    for (uint k = 0u; k < 8u; ++k) {
+        const bfloat v = bfloat(float((word >> (k * 4u)) & 0xFu) * sc + bi);
+        out_h[base + k] = v;
+        out_sum[base + k] = v;
+    }
+}
 )METAL";
 
 #endif // DMLX_QWEN3_OMNI_VERIFY_KERNELS_H

@@ -84,6 +84,18 @@ int qwen3_omni_native_decode_step(
     void *out_logits_bf16
 );
 
+// Same as `qwen3_omni_native_decode_step` but computes greedy argmax on GPU
+// inside the same CommandBuffer, returning only the 4-byte winning token ID.
+int qwen3_omni_native_decode_step_argmax(
+    Qwen3OmniNativeEngine *eng,
+    uint32_t token_id,
+    int32_t pos,
+    int32_t rope_pos,
+    int32_t sync_prefill_kv,
+    const Qwen3OmniKvView *kv_views,
+    uint32_t *out_token_id
+);
+
 // Executes a concurrent batched decode step (B in 1..8, S=1 per sequence) across
 // all 48 Thinker layers + lm_head in ONE Metal command buffer with shared Q4 weight loads.
 // Each kv_views[layer] points to contiguous [B, 4, kv_cap, 128] bf16 BatchKVCache slabs.
@@ -176,6 +188,7 @@ typedef struct {
     Qwen3OmniTensorView final_norm;          // [1024] bf16
     Qwen3OmniTensorView codec_embeddings[15];// [2048, 1024] bf16
     Qwen3OmniTensorView lm_heads[15];        // [2048, 1024] bf16
+    Qwen3OmniQ4View talker_codec_emb;        // [vocab_size, 1024] 4-bit (for fused c0 lookup)
     float rope_theta;
     float rms_norm_eps;
 } Qwen3OmniCodePredDesc;
@@ -191,6 +204,16 @@ int qwen3_omni_codepred_native_frame(
     Qwen3OmniCodePredNativeEngine *eng,
     const void *past_hidden_bf16,
     const void *c0_embed_bf16,
+    uint32_t *out_codes,
+    void *out_sum_embed_bf16
+);
+
+// Same as `qwen3_omni_codepred_native_frame`, but looks up `c0_embed` from
+// `talker_codec_emb[c0]` directly on GPU inside the same CommandBuffer (zero MLX).
+int qwen3_omni_codepred_native_frame_c0(
+    Qwen3OmniCodePredNativeEngine *eng,
+    const void *past_hidden_bf16,
+    uint32_t c0,
     uint32_t *out_codes,
     void *out_sum_embed_bf16
 );

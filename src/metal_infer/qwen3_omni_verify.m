@@ -54,6 +54,7 @@ struct Qwen3OmniNativeEngine {
     id<MTLComputePipelineState> p_rmsnorm_router_q4_topk8_batch;
     id<MTLComputePipelineState> p_moe_gu_swiglu_q4_batch;
     id<MTLComputePipelineState> p_moe_down_combine_q4_batch;
+    id<MTLComputePipelineState> p_argmax_bf16;
 
     int32_t num_layers;
     int32_t vocab_size;
@@ -78,6 +79,7 @@ struct Qwen3OmniNativeEngine {
     id<MTLBuffer> b_batch_pos;
     id<MTLBuffer> b_batch_kv_start;
     id<MTLBuffer> b_batch_rope;
+    id<MTLBuffer> b_argmax_tok;
 
     DmlxCachedBufSlice kv_k_cache[OMNI_MAX_LAYERS];
     DmlxCachedBufSlice kv_v_cache[OMNI_MAX_LAYERS];
@@ -152,6 +154,7 @@ Qwen3OmniNativeEngine *qwen3_omni_native_create(const Qwen3OmniModelDesc *desc) 
         eng->p_rmsnorm_router_q4_topk8_batch = dmlx_make_pso(dev, lib, "omni_rmsnorm_router_q4_topk8_batch", "qwen3_omni");
         eng->p_moe_gu_swiglu_q4_batch        = dmlx_make_pso(dev, lib, "omni_moe_gu_swiglu_q4_batch", "qwen3_omni");
         eng->p_moe_down_combine_q4_batch     = dmlx_make_pso(dev, lib, "omni_moe_down_combine_q4_batch", "qwen3_omni");
+        eng->p_argmax_bf16                   = dmlx_make_pso(dev, lib, "omni_argmax_bf16", "qwen3_omni");
 
         if (!eng->p_embed_q4 || !eng->p_rmsnorm || !eng->p_q4_gemv ||
             !eng->p_qk_norm_rope_kvwrite || !eng->p_gqa_decode_attn ||
@@ -198,6 +201,7 @@ Qwen3OmniNativeEngine *qwen3_omni_native_create(const Qwen3OmniModelDesc *desc) 
         eng->b_batch_pos      = dmlx_alloc_shared_buf(dev, OMNI_MAX_BATCH * sizeof(int32_t), res);
         eng->b_batch_kv_start = dmlx_alloc_shared_buf(dev, OMNI_MAX_BATCH * sizeof(int32_t), res);
         eng->b_batch_rope     = dmlx_alloc_shared_buf(dev, OMNI_MAX_BATCH * sizeof(int32_t), res);
+        eng->b_argmax_tok     = dmlx_alloc_shared_buf(dev, sizeof(uint32_t), res);
 
         if (desc->kv_compress_q8 != 0) {
             if (dmlx_kv_q8_bank_init(&eng->kv_q8, dev, lib, res,
@@ -247,6 +251,7 @@ void qwen3_omni_native_destroy(Qwen3OmniNativeEngine *eng) {
         eng->p_rmsnorm_router_q4_topk8_batch = nil;
         eng->p_moe_gu_swiglu_q4_batch = nil;
         eng->p_moe_down_combine_q4_batch = nil;
+        eng->p_argmax_bf16 = nil;
         dmlx_kv_q8_bank_destroy(&eng->kv_q8);
         for (int i = 0; i < eng->num_layers; ++i) {
             eng->kv_q8_bk[i] = nil;
@@ -267,6 +272,7 @@ void qwen3_omni_native_destroy(Qwen3OmniNativeEngine *eng) {
         eng->b_batch_pos = nil;
         eng->b_batch_kv_start = nil;
         eng->b_batch_rope = nil;
+        eng->b_argmax_tok = nil;
         eng->embed_tokens.w.buf = nil;
         eng->embed_tokens.scales.buf = nil;
         eng->embed_tokens.biases.buf = nil;
@@ -292,16 +298,17 @@ void qwen3_omni_native_destroy(Qwen3OmniNativeEngine *eng) {
     }
 }
 
-int qwen3_omni_native_decode_step(
+static int omni_decode_step_impl(
     Qwen3OmniNativeEngine *eng,
     uint32_t token_id,
     int32_t pos,
     int32_t rope_pos,
     int32_t sync_prefill_kv,
     const Qwen3OmniKvView *kv_views,
-    void *out_logits_bf16
+    void *out_logits_bf16,
+    uint32_t *out_token_id
 ) {
-    if (!eng || !kv_views || !out_logits_bf16 || pos < 0) return -1;
+    if (!eng || !kv_views || (!out_logits_bf16 && !out_token_id) || pos < 0) return -1;
 
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
@@ -479,14 +486,51 @@ int qwen3_omni_native_decode_step(
         dmlx_enc_set_bytes(enc, &ec, &add0, sizeof(uint32_t), 7);
         [enc dispatchThreadgroups:MTLSizeMake(vocab_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
+        if (out_token_id && eng->p_argmax_bf16) {
+            dmlx_enc_set_pso(enc, &ec, eng->p_argmax_bf16);
+            dmlx_enc_set_buf(enc, &ec, eng->b_logits, 0, 0);
+            dmlx_enc_set_buf(enc, &ec, eng->b_argmax_tok, 0, 1);
+            dmlx_enc_set_bytes(enc, &ec, &n_vocab, sizeof(uint32_t), 2);
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+
         [enc endEncoding];
 
         const int rc = dmlx_commit_and_wait(cb, "qwen3_omni_decode");
         if (rc != 0) return rc;
 
-        memcpy(out_logits_bf16, [eng->b_logits contents], (size_t)eng->vocab_size * 2u);
+        if (out_logits_bf16) {
+            memcpy(out_logits_bf16, [eng->b_logits contents], (size_t)eng->vocab_size * 2u);
+        }
+        if (out_token_id) {
+            *out_token_id = *((const uint32_t *)[eng->b_argmax_tok contents]);
+        }
         return 0;
     }
+}
+
+int qwen3_omni_native_decode_step(
+    Qwen3OmniNativeEngine *eng,
+    uint32_t token_id,
+    int32_t pos,
+    int32_t rope_pos,
+    int32_t sync_prefill_kv,
+    const Qwen3OmniKvView *kv_views,
+    void *out_logits_bf16
+) {
+    return omni_decode_step_impl(eng, token_id, pos, rope_pos, sync_prefill_kv, kv_views, out_logits_bf16, NULL);
+}
+
+int qwen3_omni_native_decode_step_argmax(
+    Qwen3OmniNativeEngine *eng,
+    uint32_t token_id,
+    int32_t pos,
+    int32_t rope_pos,
+    int32_t sync_prefill_kv,
+    const Qwen3OmniKvView *kv_views,
+    uint32_t *out_token_id
+) {
+    return omni_decode_step_impl(eng, token_id, pos, rope_pos, sync_prefill_kv, kv_views, NULL, out_token_id);
 }
 
 static int ensure_omni_batch_q8(Qwen3OmniNativeEngine *eng, uint32_t B, uint32_t needed_cap) {
@@ -1134,6 +1178,7 @@ struct Qwen3OmniCodePredNativeEngine {
     id<MTLComputePipelineState> p_gqa2_attn;
     id<MTLComputePipelineState> p_swiglu;
     id<MTLComputePipelineState> p_argmax_embed_accum;
+    id<MTLComputePipelineState> p_embed_c0_q4;
 
     float rope_theta;
     float rms_norm_eps;
@@ -1142,6 +1187,8 @@ struct Qwen3OmniCodePredNativeEngine {
     DmlxBufSlice final_norm;
     DmlxBufSlice codec_embeddings[15];
     DmlxBufSlice lm_heads[15];
+    DmlxQ4Buf talker_codec_emb;
+    int has_talker_codec_emb;
 
     id<MTLBuffer> kv_k[5]; // [8, 32, 128] bf16 = 65536 bytes each
     id<MTLBuffer> kv_v[5];
@@ -1189,8 +1236,9 @@ Qwen3OmniCodePredNativeEngine *qwen3_omni_codepred_native_create(const Qwen3Omni
         eng->p_gqa2_attn           = dmlx_make_pso(dev, lib, "cp_gqa2_attn", "qwen3_omni_codepred");
         eng->p_swiglu              = dmlx_make_pso(dev, lib, "cp_swiglu", "qwen3_omni_codepred");
         eng->p_argmax_embed_accum  = dmlx_make_pso(dev, lib, "cp_argmax_embed_accum", "qwen3_omni_codepred");
+        eng->p_embed_c0_q4         = dmlx_make_pso(dev, lib, "cp_embed_c0_q4", "qwen3_omni_codepred");
         if (!eng->p_rmsnorm || !eng->p_bf16_gemv || !eng->p_qk_norm_rope_kvwrite ||
-            !eng->p_gqa2_attn || !eng->p_swiglu || !eng->p_argmax_embed_accum) {
+            !eng->p_gqa2_attn || !eng->p_swiglu || !eng->p_argmax_embed_accum || !eng->p_embed_c0_q4) {
             qwen3_omni_codepred_native_destroy(eng);
             return NULL;
         }
@@ -1218,6 +1266,10 @@ Qwen3OmniCodePredNativeEngine *qwen3_omni_codepred_native_create(const Qwen3Omni
         for (int g = 0; g < 15; ++g) {
             eng->codec_embeddings[g] = dmlx_wrap_ptr(dev, desc->codec_embeddings[g].ptr, desc->codec_embeddings[g].nbytes, res);
             eng->lm_heads[g]         = dmlx_wrap_ptr(dev, desc->lm_heads[g].ptr, desc->lm_heads[g].nbytes, res);
+        }
+        if (desc->talker_codec_emb.w.ptr && desc->talker_codec_emb.scales.ptr && desc->talker_codec_emb.biases.ptr) {
+            eng->talker_codec_emb = wrap_omni_q4(dev, desc->talker_codec_emb, res);
+            eng->has_talker_codec_emb = 1;
         }
 
         eng->b_past      = dmlx_alloc_shared_buf(dev, 1024u * 2u, res);
@@ -1258,7 +1310,11 @@ void qwen3_omni_codepred_native_destroy(Qwen3OmniCodePredNativeEngine *eng) {
         eng->p_gqa2_attn = nil;
         eng->p_swiglu = nil;
         eng->p_argmax_embed_accum = nil;
+        eng->p_embed_c0_q4 = nil;
         eng->final_norm.buf = nil;
+        eng->talker_codec_emb.w.buf = nil;
+        eng->talker_codec_emb.scales.buf = nil;
+        eng->talker_codec_emb.biases.buf = nil;
         for (int i = 0; i < 5; ++i) {
             CodePredLayerMetal *ml = &eng->layers[i];
             ml->input_ln.buf = nil; ml->post_ln.buf = nil;
@@ -1396,19 +1452,25 @@ static void encode_codepred_layers(
     }
 }
 
-int qwen3_omni_codepred_native_frame(
+static int codepred_frame_impl(
     Qwen3OmniCodePredNativeEngine *eng,
     const void *past_hidden_bf16,
     const void *c0_embed_bf16,
+    uint32_t c0,
+    int use_c0_q4,
     uint32_t *out_codes,
     void *out_sum_embed_bf16
 ) {
-    if (!eng || !past_hidden_bf16 || !c0_embed_bf16 || !out_codes || !out_sum_embed_bf16) return -1;
+    if (!eng || !past_hidden_bf16 || !out_codes || !out_sum_embed_bf16) return -1;
+    if (!use_c0_q4 && !c0_embed_bf16) return -1;
+    if (use_c0_q4 && !eng->has_talker_codec_emb) return -1;
 
     @autoreleasepool {
         memcpy([eng->b_past contents], past_hidden_bf16, 1024u * 2u);
-        memcpy([eng->b_h contents], c0_embed_bf16, 1024u * 2u);
-        memcpy([eng->b_sum_embed contents], c0_embed_bf16, 1024u * 2u);
+        if (!use_c0_q4) {
+            memcpy([eng->b_h contents], c0_embed_bf16, 1024u * 2u);
+            memcpy([eng->b_sum_embed contents], c0_embed_bf16, 1024u * 2u);
+        }
 
         id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
         if (!cb) return -2;
@@ -1417,6 +1479,17 @@ int qwen3_omni_codepred_native_frame(
 
         DmlxEncoderCache ec;
         dmlx_enc_cache_reset(&ec);
+
+        if (use_c0_q4) {
+            dmlx_enc_set_pso(enc, &ec, eng->p_embed_c0_q4);
+            dmlx_enc_set_buf(enc, &ec, eng->talker_codec_emb.w.buf, eng->talker_codec_emb.w.offset, 0);
+            dmlx_enc_set_buf(enc, &ec, eng->talker_codec_emb.scales.buf, eng->talker_codec_emb.scales.offset, 1);
+            dmlx_enc_set_buf(enc, &ec, eng->talker_codec_emb.biases.buf, eng->talker_codec_emb.biases.offset, 2);
+            dmlx_enc_set_buf(enc, &ec, eng->b_h, 0, 3);
+            dmlx_enc_set_buf(enc, &ec, eng->b_sum_embed, 0, 4);
+            dmlx_enc_set_bytes(enc, &ec, &c0, sizeof(uint32_t), 5);
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
 
         // Pos 0: prefill past_hidden into the 5-layer KV cache (no head).
         encode_codepred_layers(enc, &ec, eng, eng->b_past, 0u);
@@ -1461,4 +1534,24 @@ int qwen3_omni_codepred_native_frame(
         memcpy(out_sum_embed_bf16, [eng->b_sum_embed contents], 1024u * 2u);
         return 0;
     }
+}
+
+int qwen3_omni_codepred_native_frame(
+    Qwen3OmniCodePredNativeEngine *eng,
+    const void *past_hidden_bf16,
+    const void *c0_embed_bf16,
+    uint32_t *out_codes,
+    void *out_sum_embed_bf16
+) {
+    return codepred_frame_impl(eng, past_hidden_bf16, c0_embed_bf16, 0u, 0, out_codes, out_sum_embed_bf16);
+}
+
+int qwen3_omni_codepred_native_frame_c0(
+    Qwen3OmniCodePredNativeEngine *eng,
+    const void *past_hidden_bf16,
+    uint32_t c0,
+    uint32_t *out_codes,
+    void *out_sum_embed_bf16
+) {
+    return codepred_frame_impl(eng, past_hidden_bf16, NULL, c0, 1, out_codes, out_sum_embed_bf16);
 }

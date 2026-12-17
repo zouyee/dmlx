@@ -71,6 +71,16 @@ pub extern fn qwen3_omni_native_decode_step(
     kv_views: [*]const Qwen3OmniKvView,
     out_logits_bf16: *anyopaque,
 ) c_int;
+
+pub extern fn qwen3_omni_native_decode_step_argmax(
+    eng: *Qwen3OmniNativeEngine,
+    token_id: u32,
+    pos: i32,
+    rope_pos: i32,
+    sync_prefill_kv: i32,
+    kv_views: [*]const Qwen3OmniKvView,
+    out_token_id: *u32,
+) c_int;
 pub extern fn qwen3_omni_native_decode_batch(
     eng: *Qwen3OmniNativeEngine,
     batch_size: i32,
@@ -148,6 +158,7 @@ pub const Qwen3OmniCodePredDesc = extern struct {
     final_norm: Qwen3OmniTensorView,
     codec_embeddings: [15]Qwen3OmniTensorView,
     lm_heads: [15]Qwen3OmniTensorView,
+    talker_codec_emb: Qwen3OmniQ4View,
     rope_theta: f32,
     rms_norm_eps: f32,
 };
@@ -160,6 +171,13 @@ pub extern fn qwen3_omni_codepred_native_frame(
     eng: *Qwen3OmniCodePredNativeEngine,
     past_hidden_bf16: *const anyopaque,
     c0_embed_bf16: *const anyopaque,
+    out_codes: [*]u32,
+    out_sum_embed_bf16: *anyopaque,
+) c_int;
+pub extern fn qwen3_omni_codepred_native_frame_c0(
+    eng: *Qwen3OmniCodePredNativeEngine,
+    past_hidden_bf16: *const anyopaque,
+    c0: u32,
     out_codes: [*]u32,
     out_sum_embed_bf16: *anyopaque,
 ) c_int;

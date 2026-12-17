@@ -255,7 +255,7 @@ pub const CodePredictor = struct {
     lm_heads: [15]DenseLinear,
     native_engine: ?*omni_metal.Qwen3OmniCodePredNativeEngine = null,
 
-    pub fn load(index: *safetensors_reader.TensorIndex) !CodePredictor {
+    pub fn load(index: *safetensors_reader.TensorIndex, talker_codec_emb: ?*const QuantLinear) !CodePredictor {
         var buf: [320]u8 = undefined;
         var layers: [5]CodePredictorLayer = undefined;
         var built_l: usize = 0;
@@ -337,6 +337,15 @@ pub const CodePredictor = struct {
                 desc.codec_embeddings[g] = arrayView(embeds[g]);
                 desc.lm_heads[g] = arrayView(heads[g].weight);
             }
+            if (talker_codec_emb) |ce| {
+                if (ce.bits == 4 and ce.group_size == 64 and ce.scales != null and ce.biases != null) {
+                    desc.talker_codec_emb = q4View(ce, 1024, @intCast(ce.weight.shape()[0]));
+                } else {
+                    desc.talker_codec_emb = std.mem.zeroes(omni_metal.Qwen3OmniQ4View);
+                }
+            } else {
+                desc.talker_codec_emb = std.mem.zeroes(omni_metal.Qwen3OmniQ4View);
+            }
             desc.rope_theta = 1_000_000.0;
             desc.rms_norm_eps = 1e-6;
             if (omni_metal.qwen3_omni_codepred_native_create(&desc)) |eng| {
@@ -371,6 +380,30 @@ pub const CodePredictor = struct {
         var row = try shape_mod.takeAxis(ctx, self.codec_embeddings[group_idx], idx, 0);
         defer row.deinit();
         return ops.reshape(ctx, row, &[_]i32{ 1, 1, row.shape()[1] });
+    }
+
+    /// Zero-MLX single-CB frame prediction: looks up `codec_embedding[c0]` on GPU,
+    /// runs all 16 autoregressive steps + argmax + residual sum, and writes
+    /// `out_frame[0..16]` and `out_sum_embed_bf16[0..1024]`. Returns true on success.
+    pub fn predictFrameRaw(
+        self: *const CodePredictor,
+        past_hidden_bf16: *const [1024]u16,
+        c0: u32,
+        out_frame: *[16]u32,
+        out_sum_embed_bf16: *[1024]u16,
+    ) bool {
+        const eng = self.native_engine orelse return false;
+        var out_codes: [15]u32 = undefined;
+        if (omni_metal.qwen3_omni_codepred_native_frame_c0(
+            eng,
+            past_hidden_bf16,
+            c0,
+            &out_codes,
+            out_sum_embed_bf16,
+        ) != 0) return false;
+        out_frame[0] = c0;
+        @memcpy(out_frame[1..16], &out_codes);
+        return true;
     }
 
     /// Predict codebooks 1..15 greedily given `past_hidden` [1, 1, 1024] and `c0_embed` [1, 1, 1024].
@@ -818,6 +851,12 @@ pub const TalkerModel = struct {
     ) !TalkerModel {
         var codec_embedding = try loadQuantLinear(index, "talker.model.codec_embedding", gs, bits);
         errdefer codec_embedding.deinit();
+        {
+            const v_ce = c.c.mlx_vector_array_new();
+            defer _ = c.c.mlx_vector_array_free(v_ce);
+            appendQL(v_ce, &codec_embedding);
+            try c.check(c.c.mlx_eval(v_ce));
+        }
         var norm = try loadRequired(index, "talker.model.norm.weight");
         errdefer norm.deinit();
         var codec_head = try loadQuantLinear(index, "talker.codec_head", gs, bits);
@@ -826,7 +865,7 @@ pub const TalkerModel = struct {
         errdefer text_projection.deinit();
         var hidden_projection = try TalkerResizeMlp.load(index, "talker.hidden_projection", gs, bits);
         errdefer hidden_projection.deinit();
-        var code_predictor = try CodePredictor.load(index);
+        var code_predictor = try CodePredictor.load(index, &codec_embedding);
         errdefer code_predictor.deinit();
 
         const layers = try allocator.alloc(TalkerLayer, cfg.num_hidden_layers);
@@ -990,6 +1029,72 @@ pub const TalkerModel = struct {
         var deq = try quantize_mod.dequantize(self.ctx, qw);
         defer deq.deinit();
         return ops.reshape(self.ctx, deq, &[_]i32{ 1, l, h });
+    }
+
+    /// Zero-MLX single-token Talker decode: runs the 20-layer Native Metal engine
+    /// directly on `in_embed_bf16[1024]`, writes `out_hidden_bf16[1024]`, and
+    /// converts the 3072 BF16 logits to `out_logits_f32` directly on CPU (~3 us).
+    pub fn forwardDecodeRaw(
+        self: *TalkerModel,
+        in_embed_bf16: *const [1024]u16,
+        caches: []KVCacheStrategy,
+        out_hidden_bf16: *[1024]u16,
+        out_logits_f32: []f32,
+    ) !bool {
+        const eng = self.native_engine orelse return false;
+        if (caches.len != self.layers.len or caches.len > 32 or
+            caches[0].vtable != &kvcache.StandardKVCache.vtable or
+            out_logits_f32.len < self.cfg.vocab_size)
+        {
+            return false;
+        }
+        const sc0: *kvcache.StandardKVCache = @ptrCast(@alignCast(caches[0].ptr));
+        const pos = sc0.offset;
+        if (pos >= sc0.alloc_seq_len) return false;
+
+        if (pos != self.kv_synced_offset) {
+            const v = c.c.mlx_vector_array_new();
+            defer _ = c.c.mlx_vector_array_free(v);
+            for (caches) |*layer_c| {
+                const sc: *kvcache.StandardKVCache = @ptrCast(@alignCast(layer_c.ptr));
+                _ = c.c.mlx_vector_array_append_value(v, sc.keys.inner);
+                _ = c.c.mlx_vector_array_append_value(v, sc.values.inner);
+            }
+            try c.check(c.c.mlx_eval(v));
+        }
+
+        var kv_views: [32]omni_metal.Qwen3OmniKvView = undefined;
+        for (caches, 0..) |*layer_c, i| {
+            const sc: *kvcache.StandardKVCache = @ptrCast(@alignCast(layer_c.ptr));
+            kv_views[i] = .{
+                .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(sc.keys.inner)),
+                .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(sc.values.inner)),
+                .slab_nbytes = c.c.mlx_array_nbytes(sc.keys.inner),
+                .kv_cap = @intCast(sc.alloc_seq_len),
+            };
+        }
+
+        const l_buf = self.native_logits_buf.?;
+        const rc = omni_metal.qwen3_omni_talker_native_decode_step(
+            eng,
+            in_embed_bf16,
+            @intCast(pos),
+            &kv_views,
+            out_hidden_bf16,
+            l_buf.ptr,
+        );
+        if (rc != 0) return false;
+
+        for (caches) |*layer_c| {
+            const sc: *kvcache.StandardKVCache = @ptrCast(@alignCast(layer_c.ptr));
+            sc.offset = pos + 1;
+        }
+        self.kv_synced_offset = pos + 1;
+
+        for (0..self.cfg.vocab_size) |i| {
+            out_logits_f32[i] = @bitCast(@as(u32, l_buf[i]) << 16);
+        }
+        return true;
     }
 
     pub fn forwardStep(
