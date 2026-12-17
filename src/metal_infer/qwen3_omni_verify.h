@@ -100,6 +100,101 @@ int qwen3_omni_native_decode_batch(
     void *out_logits_bf16
 );
 
+// ---------------------------------------------------------------------------
+// Talker 20-layer Single-CB Native Metal Decode Engine (H=1024, 16Q/2KV, Top-6 MoE + Shared)
+// ---------------------------------------------------------------------------
+typedef struct {
+    Qwen3OmniTensorView input_ln;      // [1024] bf16
+    Qwen3OmniTensorView post_ln;       // [1024] bf16
+    Qwen3OmniTensorView q_norm;        // [128] bf16
+    Qwen3OmniTensorView k_norm;        // [128] bf16
+    Qwen3OmniQ4View qkv_proj;          // [2560, 1024] Q4
+    Qwen3OmniQ4View o_proj;            // [1024, 2048] Q4
+    Qwen3OmniQ4View router;            // [128, 1024] Q4
+    Qwen3OmniQ4View sw_gate_up;        // [128, 768, 1024] Q4
+    Qwen3OmniQ4View sw_down;           // [128, 1024, 384] Q4
+    Qwen3OmniQ4View sh_gate_up;        // [1536, 1024] Q4
+    Qwen3OmniQ4View sh_down;           // [1024, 768] Q4
+    Qwen3OmniQ4View sh_expert_gate;    // [1, 1024] Q4
+} Qwen3OmniTalkerLayerDesc;
+
+typedef struct {
+    int32_t num_layers;    // 20
+    int32_t hidden_size;   // 1024
+    int32_t num_heads;     // 16
+    int32_t num_kv_heads;  // 2
+    int32_t head_dim;      // 128
+    int32_t num_experts;   // 128
+    int32_t top_k;         // 6
+    int32_t moe_inter;     // 384
+    int32_t shared_inter;  // 768
+    int32_t vocab_size;    // 3072
+    float rope_theta;      // 1e6
+    float rms_norm_eps;    // 1e-6
+    Qwen3OmniTensorView final_norm;    // [1024] bf16
+    Qwen3OmniQ4View codec_head;        // [3072, 1024] Q4
+    const Qwen3OmniTalkerLayerDesc *layers;
+} Qwen3OmniTalkerDesc;
+
+typedef struct Qwen3OmniTalkerNativeEngine Qwen3OmniTalkerNativeEngine;
+
+Qwen3OmniTalkerNativeEngine *qwen3_omni_talker_native_create(const Qwen3OmniTalkerDesc *desc);
+void qwen3_omni_talker_native_destroy(Qwen3OmniTalkerNativeEngine *eng);
+
+// Single-step (S=1) Talker decode across all 20 layers + final_norm + codec_head in ONE CB.
+// Reads `in_embed_bf16` [1024] bf16; writes `out_hidden_bf16` [1024] bf16 and `out_logits_bf16` [3072] bf16.
+int qwen3_omni_talker_native_decode_step(
+    Qwen3OmniTalkerNativeEngine *eng,
+    const void *in_embed_bf16,
+    int32_t pos,
+    const Qwen3OmniKvView *kv_views,
+    void *out_hidden_bf16,
+    void *out_logits_bf16
+);
+
+// ---------------------------------------------------------------------------
+// CodePredictor 5-layer Dense BF16 Single-CB Native Metal Engine
+// Runs all 16 autoregressive steps (pos 0..15) + 15 argmax + residual embedding
+// sum for ONE complete 16-codebook audio frame in ONE Metal Command Buffer!
+// ---------------------------------------------------------------------------
+typedef struct {
+    Qwen3OmniTensorView input_ln;   // [1024] bf16
+    Qwen3OmniTensorView post_ln;    // [1024] bf16
+    Qwen3OmniTensorView q_norm;     // [128] bf16
+    Qwen3OmniTensorView k_norm;     // [128] bf16
+    Qwen3OmniTensorView q_proj;     // [2048, 1024] bf16
+    Qwen3OmniTensorView k_proj;     // [1024, 1024] bf16
+    Qwen3OmniTensorView v_proj;     // [1024, 1024] bf16
+    Qwen3OmniTensorView o_proj;     // [1024, 2048] bf16
+    Qwen3OmniTensorView gate_proj;  // [3072, 1024] bf16
+    Qwen3OmniTensorView up_proj;    // [3072, 1024] bf16
+    Qwen3OmniTensorView down_proj;  // [1024, 3072] bf16
+} Qwen3OmniCodePredLayerDesc;
+
+typedef struct {
+    Qwen3OmniCodePredLayerDesc layers[5];
+    Qwen3OmniTensorView final_norm;          // [1024] bf16
+    Qwen3OmniTensorView codec_embeddings[15];// [2048, 1024] bf16
+    Qwen3OmniTensorView lm_heads[15];        // [2048, 1024] bf16
+    float rope_theta;
+    float rms_norm_eps;
+} Qwen3OmniCodePredDesc;
+
+typedef struct Qwen3OmniCodePredNativeEngine Qwen3OmniCodePredNativeEngine;
+
+Qwen3OmniCodePredNativeEngine *qwen3_omni_codepred_native_create(const Qwen3OmniCodePredDesc *desc);
+void qwen3_omni_codepred_native_destroy(Qwen3OmniCodePredNativeEngine *eng);
+
+// Predicts codebooks 1..15 greedily and accumulates `sum_embed = c0_embed + sum_{g=0..14} emb[g][c_{g+1}]`.
+// Writes `out_codes[15]` (codebooks 1..15) and `out_sum_embed_bf16[1024]`. Returns 0 on success.
+int qwen3_omni_codepred_native_frame(
+    Qwen3OmniCodePredNativeEngine *eng,
+    const void *past_hidden_bf16,
+    const void *c0_embed_bf16,
+    uint32_t *out_codes,
+    void *out_sum_embed_bf16
+);
+
 #ifdef __cplusplus
 }
 #endif

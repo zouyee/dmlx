@@ -121,6 +121,61 @@ pub const Qwen3OmniAdapter = struct {
         return .{ .talker = &self.talker.?, .code2wav = &self.code2wav.? };
     }
 
+    /// Preload AudioTower, VisionTower, Talker (with native Metal), and Code2Wav
+    /// once on server startup using a single safetensors index so the first
+    /// `/v1/realtime` turn incurs zero lazy-load cold-start latency.
+    pub fn preloadMultimodal(self: *Qwen3OmniAdapter) void {
+        var index = safetensors_reader.loadOrBuildIndex(self.allocator, self.model_path) catch |err| {
+            std.log.warn("[qwen3_omni] preload index failed ({s}); falling back to lazy tower load", .{@errorName(err)});
+            return;
+        };
+        defer index.deinit();
+
+        const gs = self.thinker.cfg.quant_group_size;
+        const bits: i32 = @intCast(self.thinker.cfg.quant_bits);
+
+        if (self.audio_tower == null) {
+            if (audio_tower_mod.AudioTower.load(self.allocator, self.thinker.ctx, &index, self.thinker.cfg.audio)) |at| {
+                self.audio_tower = at;
+                std.log.info("[qwen3_omni] preloaded AudioTower ({d} layers, d_model={d})", .{
+                    self.thinker.cfg.audio.encoder_layers,
+                    self.thinker.cfg.audio.d_model,
+                });
+            } else |err| {
+                std.log.warn("[qwen3_omni] preload AudioTower skipped ({s})", .{@errorName(err)});
+            }
+        }
+        if (self.vision_tower == null) {
+            if (vision_tower_mod.VisionTower.load(self.allocator, self.thinker.ctx, &index, self.thinker.cfg.vision)) |vt| {
+                self.vision_tower = vt;
+                std.log.info("[qwen3_omni] preloaded VisionTower ({d} blocks + 3 DeepStack mergers)", .{
+                    self.thinker.cfg.vision.depth,
+                });
+            } else |err| {
+                std.log.warn("[qwen3_omni] preload VisionTower skipped ({s})", .{@errorName(err)});
+            }
+        }
+        if (self.talker == null) {
+            if (talker_mod.TalkerModel.load(self.allocator, self.thinker.ctx, &index, self.thinker.cfg.talker, gs, bits)) |tk| {
+                self.talker = tk;
+                std.log.info("[qwen3_omni] preloaded Talker MoE ({d} layers, 16 codebooks)", .{
+                    self.thinker.cfg.talker.num_hidden_layers,
+                });
+            } else |err| {
+                std.log.warn("[qwen3_omni] preload Talker skipped ({s})", .{@errorName(err)});
+            }
+        }
+        if (self.code2wav == null) {
+            if (code2wav_mod.Code2WavModel.load(self.allocator, self.thinker.ctx, &index, self.thinker.cfg.code2wav, gs, bits)) |cw| {
+                self.code2wav = cw;
+                std.log.info("[qwen3_omni] preloaded Code2Wav vocoder (24 kHz, 1920 samples/frame)", .{});
+            } else |err| {
+                std.log.warn("[qwen3_omni] preload Code2Wav skipped ({s})", .{@errorName(err)});
+            }
+        }
+        _ = @import("mlx").c.c.mlx_clear_cache();
+    }
+
     fn forward(
         ptr: *anyopaque,
         input: Array,

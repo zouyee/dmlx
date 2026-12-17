@@ -82,3 +82,84 @@ pub extern fn qwen3_omni_native_decode_batch(
     kv_views: [*]const Qwen3OmniKvView,
     out_logits_bf16: *anyopaque,
 ) c_int;
+
+pub const Qwen3OmniTalkerLayerDesc = extern struct {
+    input_ln: Qwen3OmniTensorView,
+    post_ln: Qwen3OmniTensorView,
+    q_norm: Qwen3OmniTensorView,
+    k_norm: Qwen3OmniTensorView,
+    qkv_proj: Qwen3OmniQ4View,
+    o_proj: Qwen3OmniQ4View,
+    router: Qwen3OmniQ4View,
+    sw_gate_up: Qwen3OmniQ4View,
+    sw_down: Qwen3OmniQ4View,
+    sh_gate_up: Qwen3OmniQ4View,
+    sh_down: Qwen3OmniQ4View,
+    sh_expert_gate: Qwen3OmniQ4View,
+};
+
+pub const Qwen3OmniTalkerDesc = extern struct {
+    num_layers: i32,
+    hidden_size: i32,
+    num_heads: i32,
+    num_kv_heads: i32,
+    head_dim: i32,
+    num_experts: i32,
+    top_k: i32,
+    moe_inter: i32,
+    shared_inter: i32,
+    vocab_size: i32,
+    rope_theta: f32,
+    rms_norm_eps: f32,
+    final_norm: Qwen3OmniTensorView,
+    codec_head: Qwen3OmniQ4View,
+    layers: [*]const Qwen3OmniTalkerLayerDesc,
+};
+
+pub const Qwen3OmniTalkerNativeEngine = opaque {};
+
+pub extern fn qwen3_omni_talker_native_create(desc: *const Qwen3OmniTalkerDesc) ?*Qwen3OmniTalkerNativeEngine;
+pub extern fn qwen3_omni_talker_native_destroy(eng: ?*Qwen3OmniTalkerNativeEngine) void;
+pub extern fn qwen3_omni_talker_native_decode_step(
+    eng: *Qwen3OmniTalkerNativeEngine,
+    in_embed_bf16: *const anyopaque,
+    pos: i32,
+    kv_views: [*]const Qwen3OmniKvView,
+    out_hidden_bf16: *anyopaque,
+    out_logits_bf16: *anyopaque,
+) c_int;
+
+pub const Qwen3OmniCodePredLayerDesc = extern struct {
+    input_ln: Qwen3OmniTensorView,
+    post_ln: Qwen3OmniTensorView,
+    q_norm: Qwen3OmniTensorView,
+    k_norm: Qwen3OmniTensorView,
+    q_proj: Qwen3OmniTensorView,
+    k_proj: Qwen3OmniTensorView,
+    v_proj: Qwen3OmniTensorView,
+    o_proj: Qwen3OmniTensorView,
+    gate_proj: Qwen3OmniTensorView,
+    up_proj: Qwen3OmniTensorView,
+    down_proj: Qwen3OmniTensorView,
+};
+
+pub const Qwen3OmniCodePredDesc = extern struct {
+    layers: [5]Qwen3OmniCodePredLayerDesc,
+    final_norm: Qwen3OmniTensorView,
+    codec_embeddings: [15]Qwen3OmniTensorView,
+    lm_heads: [15]Qwen3OmniTensorView,
+    rope_theta: f32,
+    rms_norm_eps: f32,
+};
+
+pub const Qwen3OmniCodePredNativeEngine = opaque {};
+
+pub extern fn qwen3_omni_codepred_native_create(desc: *const Qwen3OmniCodePredDesc) ?*Qwen3OmniCodePredNativeEngine;
+pub extern fn qwen3_omni_codepred_native_destroy(eng: ?*Qwen3OmniCodePredNativeEngine) void;
+pub extern fn qwen3_omni_codepred_native_frame(
+    eng: *Qwen3OmniCodePredNativeEngine,
+    past_hidden_bf16: *const anyopaque,
+    c0_embed_bf16: *const anyopaque,
+    out_codes: [*]u32,
+    out_sum_embed_bf16: *anyopaque,
+) c_int;

@@ -272,18 +272,17 @@ pub const StandardKVCache = struct {
     }
 
     fn cloneImpl(ctx: *anyopaque, allocator: std.mem.Allocator, stream: c.c.mlx_stream) anyerror!?KVCacheStrategy {
-        _ = stream;
         const self: *StandardKVCache = @ptrCast(@alignCast(ctx));
 
         const new_cache = try allocator.create(StandardKVCache);
         errdefer allocator.destroy(new_cache);
 
-        // Deep copy keys and values via mlx_array_set.
+        // Deep copy keys and values so in-place native Metal writes never alias cached prefixes.
         var new_keys = c.c.mlx_array_new();
-        try c.check(c.c.mlx_array_set(&new_keys, self.keys.inner));
+        try c.check(c.c.mlx_copy(&new_keys, self.keys.inner, stream));
 
         var new_values = c.c.mlx_array_new();
-        try c.check(c.c.mlx_array_set(&new_values, self.values.inner));
+        try c.check(c.c.mlx_copy(&new_values, self.values.inner, stream));
 
         new_cache.* = .{
             .allocator = allocator,

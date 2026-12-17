@@ -127,6 +127,94 @@ pub const PrefixCacheManager = struct {
         return cloned;
     }
 
+    pub const PrefixMatch = struct {
+        caches: []KVCacheStrategy,
+        matched_len: usize,
+    };
+
+    /// Find the longest cached entry that is a prefix of `prompt_tokens`.
+    /// Leaves at least 1 suffix token un-cached so the caller can run a final
+    /// forward pass to obtain next-token logits cleanly.
+    pub fn lookupLongestPrefix(self: *PrefixCacheManager, prompt_tokens: []const u32) !?PrefixMatch {
+        if (prompt_tokens.len <= 1 or self.entries.count() == 0) {
+            self.misses += 1;
+            return null;
+        }
+        var best_entry: ?*CacheEntry = null;
+        var best_len: usize = 0;
+
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry| {
+            const n = entry.prompt_tokens.len;
+            if (n == 0 or n > prompt_tokens.len) continue;
+            if (n <= best_len) continue;
+            if (std.mem.eql(u32, prompt_tokens[0..n], entry.prompt_tokens)) {
+                best_len = n;
+                best_entry = entry;
+            }
+        }
+
+        const entry_ptr = best_entry orelse {
+            self.misses += 1;
+            return null;
+        };
+
+        const usable_len = if (best_len == prompt_tokens.len) best_len - 1 else best_len;
+        if (usable_len == 0) {
+            self.misses += 1;
+            return null;
+        }
+
+        const cloned = try self.cloneCaches(entry_ptr.caches) orelse {
+            self.misses += 1;
+            return null;
+        };
+        if (usable_len < best_len) {
+            for (cloned) |cache| cache.rollback(usable_len);
+        }
+
+        self.access_counter += 1;
+        entry_ptr.last_access = self.access_counter;
+        self.hits += 1;
+        return .{ .caches = cloned, .matched_len = usable_len };
+    }
+
+    /// Store a cloned snapshot of `caches` for `prompt_tokens` without taking ownership.
+    pub fn storeClone(self: *PrefixCacheManager, prompt_tokens: []const u32, caches: []const KVCacheStrategy) !void {
+        if (prompt_tokens.len == 0 or self.max_entries == 0) return;
+        const key = hashTokens(prompt_tokens);
+        if (self.entries.contains(key)) return;
+        const cloned = try self.cloneCaches(caches) orelse return;
+        errdefer {
+            for (cloned) |cache| cache.deinit(self.allocator);
+            self.allocator.free(cloned);
+        }
+        try self.store(prompt_tokens, cloned);
+    }
+
+    fn cloneCaches(self: *PrefixCacheManager, src: []const KVCacheStrategy) !?[]KVCacheStrategy {
+        const cloned = try self.allocator.alloc(KVCacheStrategy, src.len);
+        errdefer self.allocator.free(cloned);
+
+        for (src, 0..) |cache, i| {
+            if (cache.vtable.clone) |cloneFn| {
+                const c = try cloneFn(cache.ptr, self.allocator, self.stream);
+                if (c) |cloned_cache| {
+                    cloned[i] = cloned_cache;
+                } else {
+                    for (0..i) |j| cloned[j].deinit(self.allocator);
+                    self.allocator.free(cloned);
+                    return null;
+                }
+            } else {
+                for (0..i) |j| cloned[j].deinit(self.allocator);
+                self.allocator.free(cloned);
+                return null;
+            }
+        }
+        return cloned;
+    }
+
     /// Store a completed request's caches into the prefix cache.
     /// The caches are moved into the cache (caller must not deinit them).
     pub fn store(self: *PrefixCacheManager, prompt_tokens: []const u32, caches: []KVCacheStrategy) !void {

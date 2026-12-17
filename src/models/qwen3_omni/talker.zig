@@ -17,6 +17,7 @@ const quantize_mod = @import("mlx").quantize;
 const safetensors_reader = @import("mlx").safetensors_reader;
 const kvcache = @import("../../kvcache.zig");
 const qwen4_moe = @import("../qwen4/moe.zig");
+const omni_metal = @import("../../metal_infer/qwen3_omni_verify.zig");
 const config_mod = @import("config.zig");
 const thinker_mod = @import("thinker.zig");
 
@@ -252,6 +253,7 @@ pub const CodePredictor = struct {
     norm: Array,
     codec_embeddings: [15]Array,
     lm_heads: [15]DenseLinear,
+    native_engine: ?*omni_metal.Qwen3OmniCodePredNativeEngine = null,
 
     pub fn load(index: *safetensors_reader.TensorIndex) !CodePredictor {
         var buf: [320]u8 = undefined;
@@ -282,15 +284,81 @@ pub const CodePredictor = struct {
             built_h += 1;
         }
 
+        // Evaluate all CodePredictor weights up front so native Metal can zero-copy wrap them.
+        {
+            const v = c.c.mlx_vector_array_new();
+            defer _ = c.c.mlx_vector_array_free(v);
+            _ = c.c.mlx_vector_array_append_value(v, norm.inner);
+            for (0..5) |i| {
+                _ = c.c.mlx_vector_array_append_value(v, layers[i].input_ln.inner);
+                _ = c.c.mlx_vector_array_append_value(v, layers[i].post_ln.inner);
+                _ = c.c.mlx_vector_array_append_value(v, layers[i].q_norm.inner);
+                _ = c.c.mlx_vector_array_append_value(v, layers[i].k_norm.inner);
+                _ = c.c.mlx_vector_array_append_value(v, layers[i].q_proj.weight.inner);
+                _ = c.c.mlx_vector_array_append_value(v, layers[i].k_proj.weight.inner);
+                _ = c.c.mlx_vector_array_append_value(v, layers[i].v_proj.weight.inner);
+                _ = c.c.mlx_vector_array_append_value(v, layers[i].o_proj.weight.inner);
+                _ = c.c.mlx_vector_array_append_value(v, layers[i].gate_proj.weight.inner);
+                _ = c.c.mlx_vector_array_append_value(v, layers[i].up_proj.weight.inner);
+                _ = c.c.mlx_vector_array_append_value(v, layers[i].down_proj.weight.inner);
+            }
+            for (0..15) |g| {
+                _ = c.c.mlx_vector_array_append_value(v, embeds[g].inner);
+                _ = c.c.mlx_vector_array_append_value(v, heads[g].weight.inner);
+            }
+            try c.check(c.c.mlx_eval(v));
+        }
+
+        var native_engine: ?*omni_metal.Qwen3OmniCodePredNativeEngine = null;
+        if (std.c.getenv("DMLX_OMNI_NO_NATIVE") == null and
+            norm.dtype() == .bfloat16 and
+            layers[0].q_proj.weight.dtype() == .bfloat16 and
+            embeds[0].dtype() == .bfloat16 and
+            heads[0].weight.dtype() == .bfloat16)
+        {
+            var desc: omni_metal.Qwen3OmniCodePredDesc = undefined;
+            for (0..5) |i| {
+                desc.layers[i] = .{
+                    .input_ln = arrayView(layers[i].input_ln),
+                    .post_ln = arrayView(layers[i].post_ln),
+                    .q_norm = arrayView(layers[i].q_norm),
+                    .k_norm = arrayView(layers[i].k_norm),
+                    .q_proj = arrayView(layers[i].q_proj.weight),
+                    .k_proj = arrayView(layers[i].k_proj.weight),
+                    .v_proj = arrayView(layers[i].v_proj.weight),
+                    .o_proj = arrayView(layers[i].o_proj.weight),
+                    .gate_proj = arrayView(layers[i].gate_proj.weight),
+                    .up_proj = arrayView(layers[i].up_proj.weight),
+                    .down_proj = arrayView(layers[i].down_proj.weight),
+                };
+            }
+            desc.final_norm = arrayView(norm);
+            for (0..15) |g| {
+                desc.codec_embeddings[g] = arrayView(embeds[g]);
+                desc.lm_heads[g] = arrayView(heads[g].weight);
+            }
+            desc.rope_theta = 1_000_000.0;
+            desc.rms_norm_eps = 1e-6;
+            if (omni_metal.qwen3_omni_codepred_native_create(&desc)) |eng| {
+                native_engine = eng;
+                std.log.info("[qwen3_omni] CodePredictor native single-CB Metal engine active (5 layers x 15 codebooks, MTLResidencySet)", .{});
+            }
+        }
+
         return .{
             .layers = layers,
             .norm = norm,
             .codec_embeddings = embeds,
             .lm_heads = heads,
+            .native_engine = native_engine,
         };
     }
 
     pub fn deinit(self: *CodePredictor) void {
+        if (self.native_engine) |eng| {
+            omni_metal.qwen3_omni_codepred_native_destroy(eng);
+            self.native_engine = null;
+        }
         for (&self.layers) |*l| l.deinit();
         self.norm.deinit();
         for (&self.codec_embeddings) |*e| e.deinit();
@@ -315,6 +383,49 @@ pub const CodePredictor = struct {
         past_hidden: Array,
         c0_embed: Array,
     ) !struct { frame: [16]u32, sum_embed: Array } {
+        if (self.native_engine) |eng| {
+            var past_bf = if (past_hidden.dtype() == .bfloat16)
+                try ops.reshape(ctx, past_hidden, &[_]i32{1024})
+            else blk: {
+                var cast = try ops.astype(ctx, past_hidden, .bfloat16);
+                defer cast.deinit();
+                break :blk try ops.reshape(ctx, cast, &[_]i32{1024});
+            };
+            defer past_bf.deinit();
+
+            var c0_bf = if (c0_embed.dtype() == .bfloat16)
+                try ops.reshape(ctx, c0_embed, &[_]i32{1024})
+            else blk: {
+                var cast = try ops.astype(ctx, c0_embed, .bfloat16);
+                defer cast.deinit();
+                break :blk try ops.reshape(ctx, cast, &[_]i32{1024});
+            };
+            defer c0_bf.deinit();
+
+            const v_in = c.c.mlx_vector_array_new();
+            defer _ = c.c.mlx_vector_array_free(v_in);
+            _ = c.c.mlx_vector_array_append_value(v_in, past_bf.inner);
+            _ = c.c.mlx_vector_array_append_value(v_in, c0_bf.inner);
+            try c.check(c.c.mlx_eval(v_in));
+
+            var out_codes: [15]u32 = undefined;
+            var sum_buf: [1024]u16 = undefined;
+            if (omni_metal.qwen3_omni_codepred_native_frame(
+                eng,
+                c.c.mlx_array_data_uint8(past_bf.inner),
+                c.c.mlx_array_data_uint8(c0_bf.inner),
+                &out_codes,
+                &sum_buf,
+            ) == 0) {
+                var frame: [16]u32 = undefined;
+                frame[0] = c0;
+                @memcpy(frame[1..16], &out_codes);
+                const out_shape = [_]c_int{ 1, 1, 1024 };
+                const sum_arr = Array.fromHandle(c.c.mlx_array_new_data(&sum_buf, &out_shape, 3, c.c.MLX_BFLOAT16));
+                return .{ .frame = frame, .sum_embed = sum_arr };
+            }
+        }
+
         const layer_cfg = kvcache.LayerConfig{
             .batch_size = 1,
             .num_heads = 8,
@@ -664,6 +775,23 @@ const TalkerLayer = struct {
     }
 };
 
+fn arrayView(arr: Array) omni_metal.Qwen3OmniTensorView {
+    return .{
+        .ptr = c.c.mlx_array_data_uint8(arr.inner),
+        .nbytes = c.c.mlx_array_nbytes(arr.inner),
+    };
+}
+
+fn q4View(ql: *const QuantLinear, k: i32, n: i32) omni_metal.Qwen3OmniQ4View {
+    return .{
+        .w = arrayView(ql.weight),
+        .scales = arrayView(ql.scales.?),
+        .biases = arrayView(ql.biases.?),
+        .k = k,
+        .n = n,
+    };
+}
+
 pub const TalkerModel = struct {
     allocator: std.mem.Allocator,
     ctx: EagerContext,
@@ -675,6 +803,9 @@ pub const TalkerModel = struct {
     text_projection: TalkerResizeMlp,
     hidden_projection: TalkerResizeMlp,
     code_predictor: CodePredictor,
+    native_engine: ?*omni_metal.Qwen3OmniTalkerNativeEngine = null,
+    native_hidden_buf: ?[]u16 = null,
+    native_logits_buf: ?[]u16 = null,
 
     pub fn load(
         allocator: std.mem.Allocator,
@@ -723,6 +854,69 @@ pub const TalkerModel = struct {
             try c.check(c.c.mlx_eval(v));
         }
 
+        {
+            const v_top = c.c.mlx_vector_array_new();
+            defer _ = c.c.mlx_vector_array_free(v_top);
+            _ = c.c.mlx_vector_array_append_value(v_top, norm.inner);
+            appendQL(v_top, &codec_head);
+            try c.check(c.c.mlx_eval(v_top));
+        }
+        _ = c.c.mlx_clear_cache();
+
+        var native_engine: ?*omni_metal.Qwen3OmniTalkerNativeEngine = null;
+        var native_hidden_buf: ?[]u16 = null;
+        var native_logits_buf: ?[]u16 = null;
+        if (std.c.getenv("DMLX_OMNI_NO_NATIVE") == null and
+            bits == 4 and gs == 64 and
+            cfg.hidden_size == 1024 and cfg.num_attention_heads == 16 and
+            cfg.num_key_value_heads == 2 and cfg.head_dim == 128 and
+            cfg.num_experts == 128 and cfg.num_experts_per_tok == 6 and
+            codec_head.scales != null and layers.len > 0 and layers.len <= 32 and
+            layers[0].moe_inter == 384 and layers[0].shared_inter == 768)
+        {
+            const layer_descs = try allocator.alloc(omni_metal.Qwen3OmniTalkerLayerDesc, layers.len);
+            defer allocator.free(layer_descs);
+            for (layers, 0..) |*l, i| {
+                layer_descs[i] = .{
+                    .input_ln = arrayView(l.input_ln),
+                    .post_ln = arrayView(l.post_ln),
+                    .q_norm = arrayView(l.q_norm),
+                    .k_norm = arrayView(l.k_norm),
+                    .qkv_proj = q4View(&l.qkv_proj, 1024, 2560),
+                    .o_proj = q4View(&l.o_proj, 2048, 1024),
+                    .router = q4View(&l.gate, 1024, 128),
+                    .sw_gate_up = q4View(&l.switch_gate_up, 1024, 768),
+                    .sw_down = q4View(&l.switch_down, 384, 1024),
+                    .sh_gate_up = q4View(&l.shared_gate_up, 1024, 1536),
+                    .sh_down = q4View(&l.shared_down, 768, 1024),
+                    .sh_expert_gate = q4View(&l.shared_expert_gate, 1024, 1),
+                };
+            }
+            const tdesc = omni_metal.Qwen3OmniTalkerDesc{
+                .num_layers = @intCast(layers.len),
+                .hidden_size = 1024,
+                .num_heads = 16,
+                .num_kv_heads = 2,
+                .head_dim = 128,
+                .num_experts = 128,
+                .top_k = 6,
+                .moe_inter = 384,
+                .shared_inter = 768,
+                .vocab_size = @intCast(cfg.vocab_size),
+                .rope_theta = 1_000_000.0,
+                .rms_norm_eps = 1e-6,
+                .final_norm = arrayView(norm),
+                .codec_head = q4View(&codec_head, 1024, @intCast(cfg.vocab_size)),
+                .layers = layer_descs.ptr,
+            };
+            if (omni_metal.qwen3_omni_talker_native_create(&tdesc)) |eng| {
+                native_engine = eng;
+                native_hidden_buf = try allocator.alloc(u16, 1024);
+                native_logits_buf = try allocator.alloc(u16, cfg.vocab_size);
+                std.log.info("[qwen3_omni] Talker native single-CB Metal decode engine active ({d} layers, MTLResidencySet)", .{layers.len});
+            }
+        }
+
         return .{
             .allocator = allocator,
             .ctx = ctx,
@@ -734,10 +928,25 @@ pub const TalkerModel = struct {
             .text_projection = text_projection,
             .hidden_projection = hidden_projection,
             .code_predictor = code_predictor,
+            .native_engine = native_engine,
+            .native_hidden_buf = native_hidden_buf,
+            .native_logits_buf = native_logits_buf,
         };
     }
 
     pub fn deinit(self: *TalkerModel) void {
+        if (self.native_engine) |eng| {
+            omni_metal.qwen3_omni_talker_native_destroy(eng);
+            self.native_engine = null;
+        }
+        if (self.native_hidden_buf) |b| {
+            self.allocator.free(b);
+            self.native_hidden_buf = null;
+        }
+        if (self.native_logits_buf) |b| {
+            self.allocator.free(b);
+            self.native_logits_buf = null;
+        }
         self.codec_embedding.deinit();
         for (self.layers) |*l| l.deinit();
         self.allocator.free(self.layers);
@@ -787,6 +996,69 @@ pub const TalkerModel = struct {
         inputs_embeds: Array,
         caches: []KVCacheStrategy,
     ) !struct { logits: Array, last_hidden: Array } {
+        const ishape = inputs_embeds.shape();
+        if (self.native_engine) |eng| {
+            if (ishape.len == 3 and ishape[0] == 1 and ishape[1] == 1 and ishape[2] == 1024 and
+                caches.len == self.layers.len and caches.len <= 32 and
+                caches[0].vtable == &kvcache.StandardKVCache.vtable)
+            {
+                const sc0: *kvcache.StandardKVCache = @ptrCast(@alignCast(caches[0].ptr));
+                const pos = sc0.offset;
+                if (pos < sc0.max_seq_len) {
+                    var in_bf16 = if (inputs_embeds.dtype() == .bfloat16)
+                        inputs_embeds
+                    else
+                        try ops.astype(self.ctx, inputs_embeds, .bfloat16);
+                    const owns_in = (inputs_embeds.dtype() != .bfloat16);
+                    defer if (owns_in) in_bf16.deinit();
+
+                    const v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(v);
+                    _ = c.c.mlx_vector_array_append_value(v, in_bf16.inner);
+                    for (caches) |*layer_c| {
+                        const sc: *kvcache.StandardKVCache = @ptrCast(@alignCast(layer_c.ptr));
+                        _ = c.c.mlx_vector_array_append_value(v, sc.keys.inner);
+                        _ = c.c.mlx_vector_array_append_value(v, sc.values.inner);
+                    }
+                    try c.check(c.c.mlx_eval(v));
+
+                    var kv_views: [32]omni_metal.Qwen3OmniKvView = undefined;
+                    for (caches, 0..) |*layer_c, i| {
+                        const sc: *kvcache.StandardKVCache = @ptrCast(@alignCast(layer_c.ptr));
+                        kv_views[i] = .{
+                            .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(sc.keys.inner)),
+                            .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(sc.values.inner)),
+                            .slab_nbytes = c.c.mlx_array_nbytes(sc.keys.inner),
+                            .kv_cap = @intCast(sc.max_seq_len),
+                        };
+                    }
+
+                    const h_buf = self.native_hidden_buf.?;
+                    const l_buf = self.native_logits_buf.?;
+                    const rc = omni_metal.qwen3_omni_talker_native_decode_step(
+                        eng,
+                        c.c.mlx_array_data_uint8(in_bf16.inner),
+                        @intCast(pos),
+                        &kv_views,
+                        h_buf.ptr,
+                        l_buf.ptr,
+                    );
+                    if (rc == 0) {
+                        for (caches) |*layer_c| {
+                            const sc: *kvcache.StandardKVCache = @ptrCast(@alignCast(layer_c.ptr));
+                            sc.offset = pos + 1;
+                        }
+                        const h_shape = [_]c_int{ 1, 1, 1024 };
+                        const l_shape = [_]c_int{ 1, 1, @intCast(self.cfg.vocab_size) };
+                        const h_arr = Array.fromHandle(c.c.mlx_array_new_data(h_buf.ptr, &h_shape, 3, c.c.MLX_BFLOAT16));
+                        errdefer h_arr.deinit();
+                        const l_arr = Array.fromHandle(c.c.mlx_array_new_data(l_buf.ptr, &l_shape, 3, c.c.MLX_BFLOAT16));
+                        return .{ .logits = l_arr, .last_hidden = h_arr };
+                    }
+                }
+            }
+        }
+
         var h = inputs_embeds;
         var owns_h = false;
         errdefer if (owns_h) h.deinit();

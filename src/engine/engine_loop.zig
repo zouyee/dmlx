@@ -1045,23 +1045,40 @@ pub const EngineLoop = struct {
                 req.markEngineDone();
                 continue;
             }
-            req_caches[i] = self.createCaches() catch {
-                std.log.err("[Engine] failed to create caches for request {d}", .{req.id});
-                req.completion.deliverError(self.io, "Failed to create KV caches");
-                req.phase = .done;
-                req.markEngineDone();
-                continue;
-            };
+            var matched_prefix_len: usize = 0;
+            if (!self.vtable_serial) {
+                if (self.prefix_cache) |*pc| {
+                    if (pc.lookupLongestPrefix(req.prompt_tokens)) |maybe_match| {
+                        if (maybe_match) |m| {
+                            req_caches[i] = m.caches;
+                            matched_prefix_len = m.matched_len;
+                            req.cached_prompt_tokens = m.matched_len;
+                        }
+                    } else |err| {
+                        std.log.warn("[Engine] Batch prefix cache lookup failed: {}", .{err});
+                    }
+                }
+            }
+            if (matched_prefix_len == 0) {
+                req_caches[i] = self.createCaches() catch {
+                    std.log.err("[Engine] failed to create caches for request {d}", .{req.id});
+                    req.completion.deliverError(self.io, "Failed to create KV caches");
+                    req.phase = .done;
+                    req.markEngineDone();
+                    continue;
+                };
+            }
             success_mask[i] = true;
 
             initSampler(req);
 
-            // Prefill using private caches.
+            // Prefill only the uncached suffix using private caches.
+            const suffix_tokens = req.prompt_tokens[matched_prefix_len..];
             const prompt_arr = Array.fromData(
                 self.allocator,
                 u32,
-                req.prompt_tokens,
-                &[_]i32{ 1, @intCast(req.prompt_tokens.len) },
+                suffix_tokens,
+                &[_]i32{ 1, @intCast(suffix_tokens.len) },
             ) catch {
                 req.completion.deliverError(self.io, "Failed to create prompt array");
                 req.phase = .done;
@@ -1080,7 +1097,15 @@ pub const EngineLoop = struct {
                 continue;
             };
             if (pf_t0 != 0) {
-                std.log.info("[PREFILL_TRACE] plain req={d} prompt={d} prefill_ms={d:.1}", .{ req.id, req.prompt_tokens.len, @as(f64, @floatFromInt(monotonicNs() - pf_t0)) / 1e6 });
+                std.log.info("[PREFILL_TRACE] plain req={d} prompt={d} cached={d} prefill_ms={d:.1}", .{ req.id, req.prompt_tokens.len, matched_prefix_len, @as(f64, @floatFromInt(monotonicNs() - pf_t0)) / 1e6 });
+            }
+
+            if (!self.vtable_serial and req.prompt_tokens.len >= 16) {
+                if (self.prefix_cache) |*pc| {
+                    pc.storeClone(req.prompt_tokens, req_caches[i]) catch |err| {
+                        std.log.warn("[Engine] Batch prefix cache store failed: {}", .{err});
+                    };
+                }
             }
 
             if (!self.acceptFirstToken(req, result.token, result.guided_done)) success_mask[i] = false;

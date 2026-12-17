@@ -89,10 +89,44 @@ const omni_moe_combine_src =
     \\
 ;
 
+const omni_moe_prep_perm_src =
+    \\    const uint i = thread_position_in_grid.x;
+    \\    const uint ord = order[i];
+    \\    eids[i] = flat_idx[ord];
+    \\    src_rows[i] = ord >> 3u;
+    \\    inv_order[ord] = i;
+    \\
+;
+
+const omni_moe_gather_x_src =
+    \\    const uint d4 = thread_position_in_grid.x;
+    \\    const uint p = thread_position_in_grid.y;
+    \\    const uint row = src_rows[p];
+    \\    ((device bfloat4*)x_sorted)[(size_t)p * 512u + d4] = ((const device bfloat4*)x)[(size_t)row * 512u + d4];
+    \\
+;
+
+const omni_moe_combine_sorted_src =
+    \\    const uint d4 = thread_position_in_grid.x;
+    \\    const uint s = thread_position_in_grid.y;
+    \\    const device bfloat4* d_vec = (const device bfloat4*)d_sorted;
+    \\    float4 acc = float4(0.0f);
+    \\    #pragma unroll
+    \\    for (uint k = 0; k < 8; ++k) {
+    \\        const uint row = inv_order[s * 8u + k];
+    \\        acc += float4(d_vec[(size_t)row * 512u + d4]) * weights_f32[s * 8u + k];
+    \\    }
+    \\    ((device bfloat4*)out)[(size_t)s * 512u + d4] = bfloat4(acc);
+    \\
+;
+
 const OmniMoeKernels = struct {
     router_topk8: c.c.mlx_fast_metal_kernel,
     swiglu_split: c.c.mlx_fast_metal_kernel,
     moe_combine: c.c.mlx_fast_metal_kernel,
+    prep_perm: c.c.mlx_fast_metal_kernel,
+    gather_x: c.c.mlx_fast_metal_kernel,
+    moe_combine_sorted: c.c.mlx_fast_metal_kernel,
 };
 
 var omni_moe_kernels: ?OmniMoeKernels = null;
@@ -113,10 +147,25 @@ fn getOmniMoeKernels() ?OmniMoeKernels {
         omni_moe_kernels_broken = true;
         return null;
     };
+    const k3 = qwen4_gdn.buildMlxKernel("omni_moe_prep_perm", &.{ "flat_idx", "order" }, &.{ "eids", "src_rows", "inv_order" }, omni_moe_prep_perm_src) catch {
+        omni_moe_kernels_broken = true;
+        return null;
+    };
+    const k4 = qwen4_gdn.buildMlxKernel("omni_moe_gather_x", &.{ "x", "src_rows" }, &.{"x_sorted"}, omni_moe_gather_x_src) catch {
+        omni_moe_kernels_broken = true;
+        return null;
+    };
+    const k5 = qwen4_gdn.buildMlxKernel("omni_moe_combine_sorted", &.{ "d_sorted", "inv_order", "weights_f32" }, &.{"out"}, omni_moe_combine_sorted_src) catch {
+        omni_moe_kernels_broken = true;
+        return null;
+    };
     omni_moe_kernels = .{
         .router_topk8 = k0,
         .swiglu_split = k1,
         .moe_combine = k2,
+        .prep_perm = k3,
+        .gather_x = k4,
+        .moe_combine_sorted = k5,
     };
     return omni_moe_kernels.?;
 }
@@ -415,6 +464,117 @@ pub const ThinkerMoE = struct {
                 defer idx_flat.deinit();
                 defer weights_f32.deinit();
 
+                if (n > 8) {
+                    // Sorted gather_qmm path for prefill: keeps x_sorted contiguous so MLX uses
+                    // its tiled gather_qmm_rhs kernel (loading each expert weight matrix once per
+                    // tile instead of scattered per-token), then gathers directly in combine_sorted.
+                    const pairs = n * 8;
+                    var flat_idx = try ops.reshape(ctx, idx_flat, &[_]i32{pairs});
+                    defer flat_idx.deinit();
+                    var order = try sort_mod.argsortAxis(ctx, flat_idx, 0);
+                    defer order.deinit();
+
+                    var eids: Array = undefined;
+                    var src_rows: Array = undefined;
+                    var inv_order: Array = undefined;
+                    {
+                        const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                        defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                        try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, pairs, 1, 1));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(pairs, 256), 1, 1));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{pairs}, 1, c.c.MLX_UINT32));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{pairs}, 1, c.c.MLX_UINT32));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{pairs}, 1, c.c.MLX_UINT32));
+                        const in_v = c.c.mlx_vector_array_new();
+                        defer _ = c.c.mlx_vector_array_free(in_v);
+                        try c.check(c.c.mlx_vector_array_append_value(in_v, flat_idx.inner));
+                        try c.check(c.c.mlx_vector_array_append_value(in_v, order.inner));
+                        var out_v = c.c.mlx_vector_array_new();
+                        defer _ = c.c.mlx_vector_array_free(out_v);
+                        try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.prep_perm, in_v, cfg, ctx.stream.inner));
+                        var h0 = c.c.mlx_array_new();
+                        try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                        errdefer _ = c.c.mlx_array_free(h0);
+                        var h1 = c.c.mlx_array_new();
+                        try c.check(c.c.mlx_vector_array_get(&h1, out_v, 1));
+                        errdefer _ = c.c.mlx_array_free(h1);
+                        var h2 = c.c.mlx_array_new();
+                        try c.check(c.c.mlx_vector_array_get(&h2, out_v, 2));
+                        eids = Array.fromHandle(h0);
+                        src_rows = Array.fromHandle(h1);
+                        inv_order = Array.fromHandle(h2);
+                    }
+                    defer eids.deinit();
+                    defer src_rows.deinit();
+                    defer inv_order.deinit();
+
+                    var x_sorted: Array = undefined;
+                    {
+                        const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                        defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                        try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 512, pairs, 1));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ pairs, 1, 2048 }, 3, c.c.MLX_BFLOAT16));
+                        const in_v = c.c.mlx_vector_array_new();
+                        defer _ = c.c.mlx_vector_array_free(in_v);
+                        try c.check(c.c.mlx_vector_array_append_value(in_v, x.inner));
+                        try c.check(c.c.mlx_vector_array_append_value(in_v, src_rows.inner));
+                        var out_v = c.c.mlx_vector_array_new();
+                        defer _ = c.c.mlx_vector_array_free(out_v);
+                        try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.gather_x, in_v, cfg, ctx.stream.inner));
+                        var h0 = c.c.mlx_array_new();
+                        try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                        x_sorted = Array.fromHandle(h0);
+                    }
+                    defer x_sorted.deinit();
+
+                    var gu_sorted = try self.switch_gate_up.gather(ctx, x_sorted, eids, true);
+                    defer gu_sorted.deinit();
+
+                    var mid_sorted: Array = undefined;
+                    {
+                        const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                        defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                        try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 192, pairs, 1));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 192, 1, 1));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ pairs, 1, 768 }, 3, c.c.MLX_BFLOAT16));
+                        const in_v = c.c.mlx_vector_array_new();
+                        defer _ = c.c.mlx_vector_array_free(in_v);
+                        try c.check(c.c.mlx_vector_array_append_value(in_v, gu_sorted.inner));
+                        var out_v = c.c.mlx_vector_array_new();
+                        defer _ = c.c.mlx_vector_array_free(out_v);
+                        try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.swiglu_split, in_v, cfg, ctx.stream.inner));
+                        var h0 = c.c.mlx_array_new();
+                        try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                        mid_sorted = Array.fromHandle(h0);
+                    }
+                    defer mid_sorted.deinit();
+
+                    var d_sorted = try self.switch_down.gather(ctx, mid_sorted, eids, true);
+                    defer d_sorted.deinit();
+
+                    var combined: Array = undefined;
+                    {
+                        const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                        defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                        try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 512, n, 1));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ b, s, 2048 }, 3, c.c.MLX_BFLOAT16));
+                        const in_v = c.c.mlx_vector_array_new();
+                        defer _ = c.c.mlx_vector_array_free(in_v);
+                        try c.check(c.c.mlx_vector_array_append_value(in_v, d_sorted.inner));
+                        try c.check(c.c.mlx_vector_array_append_value(in_v, inv_order.inner));
+                        try c.check(c.c.mlx_vector_array_append_value(in_v, weights_f32.inner));
+                        var out_v = c.c.mlx_vector_array_new();
+                        defer _ = c.c.mlx_vector_array_free(out_v);
+                        try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.moe_combine_sorted, in_v, cfg, ctx.stream.inner));
+                        var h0 = c.c.mlx_array_new();
+                        try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                        combined = Array.fromHandle(h0);
+                    }
+                    return combined;
+                }
+
                 var x_exp = try ops.reshape(ctx, x, &[_]i32{ n, 1, 1, h });
                 defer x_exp.deinit();
 
@@ -631,6 +791,7 @@ pub const ThinkerModel = struct {
     native_engine: ?*omni_metal.Qwen3OmniNativeEngine = null,
     native_logits_buf: ?[]u16 = null,
     kv_synced_offset: usize = 0,
+    kv_synced_batch: usize = 0,
     rope_delta: i32 = 0,
 
     pub fn load(
@@ -677,6 +838,7 @@ pub const ThinkerModel = struct {
             _ = c.c.mlx_vector_array_append_value(v, layers[i].input_layernorm.inner);
             _ = c.c.mlx_vector_array_append_value(v, layers[i].post_attention_layernorm.inner);
             try c.check(c.c.mlx_eval(v));
+            if ((i + 1) % 8 == 0) _ = c.c.mlx_clear_cache();
         }
 
         {
@@ -687,6 +849,7 @@ pub const ThinkerModel = struct {
             appendQuantLinear(v, &lm_head);
             try c.check(c.c.mlx_eval(v));
         }
+        _ = c.c.mlx_clear_cache();
 
         var native_engine: ?*omni_metal.Qwen3OmniNativeEngine = null;
         var native_logits_buf: ?[]u16 = null;
@@ -923,9 +1086,9 @@ pub const ThinkerModel = struct {
     ) !Array {
         const shape = input_ids.shape();
         if (self.native_engine) |eng| {
-            if (mask == null and caches != null and shape.len == 2 and shape[1] == 1) {
+            if (caches != null and shape.len == 2 and shape[1] == 1) {
                 const cs = caches.?;
-                if (shape[0] == 1 and cs.len == self.layers.len and cs.len <= 64 and cs[0].vtable == &kvcache.StandardKVCache.vtable) {
+                if (mask == null and shape[0] == 1 and cs.len == self.layers.len and cs.len <= 64 and cs[0].vtable == &kvcache.StandardKVCache.vtable) {
                     const sc0: *kvcache.StandardKVCache = @ptrCast(@alignCast(cs[0].ptr));
                     const pos = sc0.offset;
                     if (pos < sc0.max_seq_len) {
@@ -1009,7 +1172,7 @@ pub const ThinkerModel = struct {
                             rope_positions[bi] = @as(i32, @intCast(bc0.offsets[bi])) + self.rope_delta;
                         }
 
-                        const need_sync = need_grow or (batch_size > 1) or (bc0.max_offset != self.kv_synced_offset);
+                        const need_sync = need_grow or (bc0.max_offset != self.kv_synced_offset) or (batch_size != self.kv_synced_batch);
                         if (need_sync) {
                             const v = c.c.mlx_vector_array_new();
                             defer _ = c.c.mlx_vector_array_free(v);
@@ -1050,7 +1213,8 @@ pub const ThinkerModel = struct {
                                 for (bc.offsets) |*off| off.* += 1;
                                 bc.max_offset += 1;
                             }
-                            self.kv_synced_offset = if (batch_size == 1 and kv_starts[0] == 0) bc0.max_offset else std.math.maxInt(usize);
+                            self.kv_synced_offset = bc0.max_offset;
+                            self.kv_synced_batch = batch_size;
 
                             const out_shape = [_]c_int{ @intCast(batch_size), 1, @intCast(self.cfg.thinker.vocab_size) };
                             const out_arr = c.c.mlx_array_new_data(
