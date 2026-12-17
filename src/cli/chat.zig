@@ -180,6 +180,8 @@ pub fn runChat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand) !void
         try runQwen38Chat(allocator, io, cmd, ctx, stream, config_content);
     } else if (std.mem.eql(u8, model_type, "qwen4_moe")) {
         try runQwen4Chat(allocator, io, cmd, ctx, stream, config_content);
+    } else if (std.mem.eql(u8, model_type, "qwen3_omni_moe")) {
+        try runVTableChat(allocator, io, cmd, ctx, stream, config_content, "Qwen3OmniMoeForConditionalGeneration", 151645);
     } else if (std.mem.eql(u8, model_type, "inkling2_loop")) {
         try runInklingChat(allocator, io, cmd, ctx, stream, config_content);
     } else {
@@ -188,6 +190,11 @@ pub fn runChat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand) !void
 }
 
 pub fn detectModelType(config_json: []const u8) []const u8 {
+    if (std.mem.indexOf(u8, config_json, "\"Qwen3OmniMoeForConditionalGeneration\"") != null or
+        std.mem.indexOf(u8, config_json, "\"qwen3_omni_moe\"") != null)
+    {
+        return "qwen3_omni_moe";
+    }
     const model_type_key = "\"model_type\":";
     if (std.mem.indexOf(u8, config_json, model_type_key)) |idx| {
         const start = idx + model_type_key.len;
@@ -491,6 +498,97 @@ fn runGlm53Chat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand, ctx:
     const output_text = try tokenizer.decode(new_tokens, allocator);
     defer allocator.free(output_text);
     std.debug.print("\n{s}\n", .{output_text});
+}
+
+fn runVTableChat(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cmd: ChatCommand,
+    ctx: EagerContext,
+    stream: c.c.mlx_stream,
+    config_content: []const u8,
+    arch_name: []const u8,
+    eos_token_id: u32,
+) !void {
+    const tokenizer_path = try std.fs.path.join(allocator, &[_][]const u8{ cmd.model_path, "tokenizer.json" });
+    defer allocator.free(tokenizer_path);
+    var tokenizer_backend = root.tokenizer.BpeTokenizer.init(allocator);
+    defer tokenizer_backend.deinit();
+    try tokenizer_backend.loadFromFile(io, tokenizer_path);
+    const tokenizer = tokenizer_backend.asStrategy();
+
+    const loader = try root.model_registry.getLoader(arch_name);
+    var vtable = try loader(allocator, config_content, cmd.model_path, ctx, stream, io, .{});
+    defer vtable.deinit(vtable.ptr, allocator);
+
+    const layer_config = root.kvcache.LayerConfig{
+        .batch_size = 1,
+        .num_heads = vtable.config.num_kv_heads,
+        .num_kv_heads = vtable.config.num_kv_heads,
+        .head_dim = vtable.config.head_dim,
+        .max_seq_len = 8192,
+        .dtype = .bfloat16,
+    };
+    var caches = try allocator.alloc(root.kvcache.KVCacheStrategy, vtable.config.num_layers);
+    defer {
+        for (caches) |cache| cache.deinit(allocator);
+        allocator.free(caches);
+    }
+    for (0..vtable.config.num_layers) |i| {
+        caches[i] = try root.kvcache.createStandard(allocator, layer_config, stream);
+    }
+
+    var prompt_tokens: []u32 = undefined;
+    if (cmd.raw) {
+        prompt_tokens = try tokenizer.encode(cmd.prompt, false, allocator);
+    } else {
+        var prompt_buf = std.ArrayList(u8).empty;
+        defer prompt_buf.deinit(allocator);
+        if (cmd.system_prompt.len > 0) {
+            try prompt_buf.appendSlice(allocator, "<|im_start|>system\n");
+            try prompt_buf.appendSlice(allocator, cmd.system_prompt);
+            try prompt_buf.appendSlice(allocator, "<|im_end|>\n");
+        }
+        try prompt_buf.appendSlice(allocator, "<|im_start|>user\n");
+        try prompt_buf.appendSlice(allocator, cmd.prompt);
+        try prompt_buf.appendSlice(allocator, "<|im_end|>\n<|im_start|>assistant\n");
+        prompt_tokens = try tokenizer.encode(prompt_buf.items, false, allocator);
+    }
+    defer allocator.free(prompt_tokens);
+
+    const seed = cmd.seed orelse @as(u64, @intCast(std.Io.Timestamp.now(io, .real).toMilliseconds()));
+    const stop_tokens = [_]u32{eos_token_id};
+    const gen_config = root.generation.GenerateConfig{
+        .max_tokens = cmd.max_tokens,
+        .temperature = cmd.temperature orelse 0.8,
+        .top_k = cmd.top_k,
+        .top_p = cmd.top_p,
+        .stop_tokens = &stop_tokens,
+        .seed = seed,
+    };
+
+    const t0 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
+    const new_tokens = try root.generation.generate(
+        vtable,
+        prompt_tokens,
+        gen_config,
+        caches,
+        ctx,
+    );
+    defer allocator.free(new_tokens);
+    const elapsed_ms = @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t0)) / 1e6;
+
+    const output_text = try tokenizer.decode(new_tokens, allocator);
+    defer allocator.free(output_text);
+    const tps = if (elapsed_ms > 0) @as(f64, @floatFromInt(new_tokens.len)) / (elapsed_ms / 1000.0) else 0;
+    std.debug.print("\n{s}\n\n[prompt={d} tok, gen={d} tok, {d:.1} ms ({d:.1} tok/s), ids={any}]\n", .{
+        output_text,
+        prompt_tokens.len,
+        new_tokens.len,
+        elapsed_ms,
+        tps,
+        new_tokens[0..@min(new_tokens.len, 16)],
+    });
 }
 
 /// Qwen3.8 (qwen3_5) chat via the registry loader + generation API.

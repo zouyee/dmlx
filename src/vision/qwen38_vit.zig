@@ -599,6 +599,99 @@ pub const Qwen38Vit = struct {
         return self.blockForward(blk, x, rope);
     }
 
+    pub const DeepstackMerger = struct {
+        norm_w: Array,
+        norm_b: Array,
+        fc1_w: Array,
+        fc1_b: Array,
+        fc2_w: Array,
+        fc2_b: Array,
+
+        pub fn applyPostShuffle(self: *const DeepstackMerger, ctx: EagerContext, hidden: Array, n_merged: i32, merged_dim: i32) !Array {
+            const resh = try ops.reshape(ctx, hidden, &[_]i32{ n_merged, merged_dim });
+            defer resh.deinit();
+            const normed = try fast_mod.layerNorm(ctx, resh, self.norm_w, self.norm_b, LN_EPS);
+            defer normed.deinit();
+            const f1 = try linear(ctx, normed, self.fc1_w, self.fc1_b);
+            defer f1.deinit();
+            const act = try geluExact(ctx, f1);
+            defer act.deinit();
+            return linear(ctx, act, self.fc2_w, self.fc2_b);
+        }
+    };
+
+    pub const DeepstackOutput = struct {
+        merged: Array,
+        deepstack: [3]Array,
+
+        pub fn deinit(self: *DeepstackOutput) void {
+            self.merged.deinit();
+            for (&self.deepstack) |*d| d.deinit();
+        }
+    };
+
+    /// Forward pass returning both the final merged visual tokens and the 3 DeepStack
+    /// intermediate residual tensors (e.g. Qwen3-Omni layers 8, 16, 24).
+    pub fn forwardWithDeepstack(
+        self: *Qwen38Vit,
+        pixels: Array,
+        grid_t: i32,
+        grid_h: i32,
+        grid_w: i32,
+        ds_indexes: [3]usize,
+        ds_mergers: [3]DeepstackMerger,
+    ) !DeepstackOutput {
+        const ctx = self.ctx;
+        const m: i32 = self.cfg.merge;
+        const n: i32 = grid_t * grid_h * grid_w;
+        const n_merged: i32 = grid_t * @divExact(grid_h, m) * @divExact(grid_w, m);
+        const merged_dim: i32 = self.cfg.hidden * m * m;
+
+        var hidden = try self.patchEmbed(pixels, n);
+        var hidden_consumed = false;
+        errdefer if (!hidden_consumed) hidden.deinit();
+
+        const pos = try self.posEmbedInterpolate(grid_t, grid_h, grid_w);
+        defer pos.deinit();
+        const hidden_pos = try ops.add(ctx, hidden, pos);
+        hidden.deinit();
+        hidden = hidden_pos;
+
+        const rope = try self.rotPosEmb(grid_t, grid_h, grid_w);
+        defer rope.deinit();
+
+        var ds_outs: [3]Array = undefined;
+        var ds_built: usize = 0;
+        errdefer for (ds_outs[0..ds_built]) |*d| d.deinit();
+
+        for (self.blocks, 0..) |*blk, bi| {
+            const out = try self.blockForwardMaybeCompiled(blk, hidden, rope);
+            hidden.deinit();
+            hidden = out;
+            for (ds_indexes, 0..) |target_bi, di| {
+                if (bi == target_bi) {
+                    ds_outs[di] = try ds_mergers[di].applyPostShuffle(ctx, hidden, n_merged, merged_dim);
+                    ds_built += 1;
+                }
+            }
+        }
+        if (ds_built != 3) return error.InvalidDeepstackIndex;
+
+        const normed = try fast_mod.layerNorm(ctx, hidden, self.merger_norm_w, self.merger_norm_b, LN_EPS);
+        hidden.deinit();
+        hidden_consumed = true;
+        defer normed.deinit();
+        const resh = try ops.reshape(ctx, normed, &[_]i32{ n_merged, merged_dim });
+        defer resh.deinit();
+        const f1 = try linear(ctx, resh, self.merger_fc1_w, self.merger_fc1_b);
+        defer f1.deinit();
+        const act = try geluExact(ctx, f1);
+        defer act.deinit();
+        const merged = try linear(ctx, act, self.merger_fc2_w, self.merger_fc2_b);
+
+        return .{ .merged = merged, .deepstack = ds_outs };
+    }
+
     /// Optional per-stage trace hook for oracle bisection (Task 6).
     pub const TraceHook = struct {
         ctx: *anyopaque,

@@ -53,6 +53,7 @@ const df2_nv = @import("metal_infer/dflash2_native.zig");
 const inkling2_adapter = @import("models/inkling2/adapter.zig");
 const qwen4_adapter = @import("models/qwen4/adapter.zig");
 const qwen38_adapter = @import("models/qwen38/adapter.zig");
+const qwen3_omni_adapter = @import("models/qwen3_omni/adapter.zig");
 const mkdir_c = @cImport(@cInclude("sys/stat.h"));
 const lora_merge = @import("models/common/lora_merge.zig");
 const qwen38_vit = @import("vision/qwen38_vit.zig");
@@ -120,6 +121,19 @@ fn qwen4Loader(
     return qwen4_adapter.load(allocator, config_json, model_path, ctx, stream, io, smelt);
 }
 
+fn qwen3OmniLoader(
+    allocator: std.mem.Allocator,
+    config_json: []const u8,
+    model_path: []const u8,
+    ctx: EagerContext,
+    stream: c.c.mlx_stream,
+    io: std.Io,
+    smelt: deepseek_v4_loader.SmeltConfig,
+) anyerror!ModelVTable {
+    _ = smelt;
+    return qwen3_omni_adapter.load(allocator, config_json, model_path, ctx, stream, io);
+}
+
 // ============================================================
 // Compile-time architecture → loader registry
 // ============================================================
@@ -138,6 +152,7 @@ pub const model_registry = std.StaticStringMap(ModelLoader).initComptime(.{
     .{ "Glm5NextForConditionalGeneration", glm53Loader },
     .{ "Qwen3_5ForConditionalGeneration", qwen38Loader },
     .{ "Qwen4MoeForConditionalGeneration", qwen4Loader },
+    .{ "Qwen3OmniMoeForConditionalGeneration", qwen3OmniLoader },
     .{ "Inkling2LoopForConditionalGeneration", inkling2Loader },
 });
 
@@ -156,6 +171,7 @@ pub const supported_architectures = [_][]const u8{
     "Glm5NextForConditionalGeneration",
     "Qwen3_5ForConditionalGeneration",
     "Qwen4MoeForConditionalGeneration",
+    "Qwen3OmniMoeForConditionalGeneration",
     "Inkling2LoopForConditionalGeneration",
 };
 

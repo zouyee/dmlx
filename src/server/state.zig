@@ -22,6 +22,7 @@ const dsv4_loader = @import("../models/deepseek_v4_loader.zig");
 const inkling2_mod = @import("../models/inkling2.zig");
 const inkling2_loader = @import("../models/inkling2/loader.zig");
 const inkling2_adapter = @import("../models/inkling2/adapter.zig");
+const qwen3_omni_adapter = @import("../models/qwen3_omni/adapter.zig");
 const mlx_memory = @import("mlx").memory;
 const engine = @import("../engine/root.zig");
 const native_engine_mod = @import("../native_engine.zig");
@@ -144,6 +145,8 @@ pub const ServerState = struct {
     context_limit: usize = 0,
     /// Inkling adapter behind `vtable`, for status reporting.
     inkling: ?*inkling2_adapter.Inkling2VTableAdapter = null,
+    /// Qwen3-Omni adapter behind `vtable`, for native single-model Audio-in/out Realtime.
+    qwen3_omni: ?*qwen3_omni_adapter.Qwen3OmniAdapter = null,
     /// In-memory Responses API object store (GET/DELETE /v1/responses/{id}).
     response_store: response_store_mod.ResponseStore,
 
@@ -298,14 +301,18 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         root.tokenizer.ChatTemplate.initGlm(allocator)
     else if (std.mem.eql(u8, arch_name, "Qwen4MoeForConditionalGeneration"))
         root.tokenizer.ChatTemplate.initQwen4(allocator)
+    else if (std.mem.eql(u8, arch_name, "Qwen3OmniMoeForConditionalGeneration"))
+        root.tokenizer.ChatTemplate.initChatML(allocator)
     else if (std.mem.indexOf(u8, config_content, "\"qwen3_5\"") != null)
         root.tokenizer.ChatTemplate.initChatML(allocator)
     else if (std.mem.eql(u8, arch_name, "Inkling2LoopForConditionalGeneration"))
         root.tokenizer.ChatTemplate.initInkling(allocator)
     else
         root.tokenizer.ChatTemplate.initDeepSeek(allocator);
-    // Opt-in empty-think generation prompt (HF enable_thinking=false parity).
-    if (std.c.getenv("DMLX_CHAT_EMPTY_THINK") != null) {
+    // Qwen3-Omni Instruct is non-thinking by default; also honor DMLX_CHAT_EMPTY_THINK.
+    if (std.mem.eql(u8, arch_name, "Qwen3OmniMoeForConditionalGeneration") or
+        std.c.getenv("DMLX_CHAT_EMPTY_THINK") != null)
+    {
         chat_template.empty_think = true;
     }
     // Qwen ChatML / Qwen4 reasoning effort override (xhigh / high / medium / low / off / none).
@@ -648,6 +655,8 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         std.mem.eql(u8, arch_name, "Qwen4MoeForConditionalGeneration"))
     {
         stop_tokens = try parseEosTokenIds(allocator, config_content);
+    } else if (std.mem.eql(u8, arch_name, "Qwen3OmniMoeForConditionalGeneration")) {
+        stop_tokens = try allocator.dupe(u32, &[_]u32{151645});
     }
 
     var server_state = ServerState{
@@ -663,6 +672,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         .max_model_len = if (context_limit > 0) context_limit else parseMaxPositionEmbeddings(config_content),
         .context_limit = context_limit,
         .inkling = if (is_inkling) @ptrCast(@alignCast(vtable.ptr)) else null,
+        .qwen3_omni = if (std.mem.eql(u8, arch_name, "Qwen3OmniMoeForConditionalGeneration")) @ptrCast(@alignCast(vtable.ptr)) else null,
         .chat_template = chat_template,
         .caches = caches,
         .model_pool = model_pool,

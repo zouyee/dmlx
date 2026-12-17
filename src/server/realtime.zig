@@ -24,6 +24,8 @@ const state_mod = @import("state.zig");
 const ws = @import("websocket.zig");
 const proto = @import("realtime_protocol.zig");
 const audio_backend = @import("../audio/backend.zig");
+const gpu_lock = @import("../gpu_lock.zig");
+const qwen3_omni_session = @import("../models/qwen3_omni/session.zig");
 const runtime_config = @import("../runtime_config.zig");
 const tool_calling = @import("../tool_calling.zig");
 
@@ -79,7 +81,10 @@ const RealtimeSession = struct {
     // Pending user turn accumulated from `conversation.item.create` / `input_audio_buffer`
     pending_text: std.ArrayList(u8) = .empty,
     pending_image: ?[]u8 = null,
+    pending_audio_pcm16: ?[]u8 = null,
     input_audio_buf: std.ArrayList(u8) = .empty,
+    omni_session: ?qwen3_omni_session.OmniVoiceSession = null,
+    omni_system_sent: bool = false,
 
     // Rolling context for automatic compaction + zero-copy UMA vision cache
     latest_frame_bytes: ?[]u8 = null,
@@ -104,6 +109,8 @@ const RealtimeSession = struct {
         self.pending_text.deinit(self.allocator);
         self.input_audio_buf.deinit(self.allocator);
         if (self.pending_image) |img| self.allocator.free(img);
+        if (self.pending_audio_pcm16) |pcm| self.allocator.free(pcm);
+        if (self.omni_session) |*os| os.deinit();
         if (self.latest_frame_bytes) |img| self.allocator.free(img);
         for (self.recent_actions.items) |rec| self.allocator.free(rec);
         self.recent_actions.deinit(self.allocator);
@@ -117,6 +124,12 @@ const RealtimeSession = struct {
         self.last_was_stopped = true;
         self.pending_text.clearRetainingCapacity();
         self.input_audio_buf.clearRetainingCapacity();
+        if (self.pending_audio_pcm16) |pcm| {
+            self.allocator.free(pcm);
+            self.pending_audio_pcm16 = null;
+        }
+        if (self.omni_session) |*os| os.resetConversation();
+        self.omni_system_sent = false;
         if (self.pending_image) |img| {
             self.allocator.free(img);
             self.pending_image = null;
@@ -582,6 +595,268 @@ fn emitSpeechSegment(
     }
 }
 
+fn runOmniRealtimeResponse(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    state: *ServerState,
+    fd: std.posix.fd_t,
+    ws_reader: *ws.Reader,
+    session: *RealtimeSession,
+    overrides: *const proto.ResponseCreateOverrides,
+    peer_closed: *bool,
+) !void {
+    const omni_adapter = state.qwen3_omni.?;
+    const turn_t0 = monotonicNs();
+    session.vad_barge_samples = 0;
+
+    const user_text = try session.pending_text.toOwnedSlice(allocator);
+    defer allocator.free(user_text);
+    const turn_audio = session.pending_audio_pcm16;
+    session.pending_audio_pcm16 = null;
+    defer if (turn_audio) |pcm| allocator.free(pcm);
+    const turn_img = session.pending_image;
+    session.pending_image = null;
+    defer if (turn_img) |img| allocator.free(img);
+
+    gpu_lock.lock();
+    defer gpu_lock.unlock();
+
+    // Create a thread-local GPU stream for this WebSocket worker thread and bind all Omni submodels.
+    const mlx_c = @import("mlx").c.c;
+    const gpu_dev = mlx_c.mlx_device_new_type(mlx_c.MLX_GPU, 0);
+    defer _ = mlx_c.mlx_device_free(gpu_dev);
+    const ws_gpu_stream = mlx_c.mlx_stream_new_thread_unsafe(gpu_dev);
+    defer _ = mlx_c.mlx_stream_free(ws_gpu_stream);
+    _ = mlx_c.mlx_set_default_stream(ws_gpu_stream);
+    const saved_stream = omni_adapter.bindStream(ws_gpu_stream);
+    defer _ = omni_adapter.bindStream(saved_stream);
+
+    if (session.omni_session == null) {
+        const seed: u64 = @intCast(std.Io.Timestamp.now(io, .real).toMilliseconds());
+        session.omni_session = try qwen3_omni_session.OmniVoiceSession.init(allocator, omni_adapter, seed);
+    }
+    const os = &session.omni_session.?;
+
+    // Encode optional screen image via Qwen3-Omni VisionTower (~96 tokens for low-latency 1fps).
+    var encoded_image: ?@import("../models/qwen3_omni/vision_tower.zig").EncodedImage = null;
+    defer if (encoded_image) |*ei| ei.deinit();
+    var vision_ms: f64 = 0.0;
+    if (turn_img) |img| {
+        if (img.len > 0) {
+            const vt0 = monotonicNs();
+            encoded_image = try os.encodeImageBytes(img, qwen38_preprocess.REALTIME_MAX_PIXELS);
+            vision_ms = @as(f64, @floatFromInt(monotonicNs() - vt0)) / 1e6;
+        }
+    }
+
+    // Encode user audio directly via Qwen3-Omni AudioTower (no Whisper).
+    var audio_embeds: ?@import("mlx").array.Array = null;
+    defer if (audio_embeds) |*ae| ae.deinit();
+    var n_audio_tokens: usize = 0;
+    if (turn_audio) |pcm| {
+        if (pcm.len > 0) {
+            audio_embeds = try os.encodeAudioPcm16(pcm, 24000);
+            n_audio_tokens = @intCast(audio_embeds.?.shape()[0]);
+        }
+    }
+
+    // Build prompt token IDs with `<|vision_start|><|image_pad|>...<|vision_end|>` and `<|audio_start|><|audio_pad|>...<|audio_end|>`.
+    var prompt_ids = std.ArrayList(u32).empty;
+    defer prompt_ids.deinit(allocator);
+    const tokenizer = state.tokenizer_backend.asStrategy();
+
+    if (!session.omni_system_sent) {
+        var sys_buf = std.ArrayList(u8).empty;
+        defer sys_buf.deinit(allocator);
+        try sys_buf.appendSlice(allocator, "<|im_start|>system\n");
+        try sys_buf.appendSlice(allocator, overrides.instructions orelse session.instructions);
+        if (session.tools_prompt) |tp| {
+            try sys_buf.appendSlice(allocator, "\n");
+            try sys_buf.appendSlice(allocator, tp);
+        }
+        try sys_buf.appendSlice(allocator, "<|im_end|>\n");
+        const sys_toks = try tokenizer.encode(sys_buf.items, false, allocator);
+        defer allocator.free(sys_toks);
+        try prompt_ids.appendSlice(allocator, sys_toks);
+        session.omni_system_sent = true;
+    }
+
+    const user_open = try tokenizer.encode("<|im_start|>user\n", false, allocator);
+    defer allocator.free(user_open);
+    try prompt_ids.appendSlice(allocator, user_open);
+
+    if (encoded_image) |ei| {
+        try prompt_ids.append(allocator, 151652); // <|vision_start|>
+        for (0..ei.n_image_pad) |_| {
+            try prompt_ids.append(allocator, omni_adapter.thinker.cfg.image_token_id);
+        }
+        try prompt_ids.append(allocator, 151653); // <|vision_end|>
+    }
+
+    if (n_audio_tokens > 0) {
+        try prompt_ids.append(allocator, omni_adapter.thinker.cfg.audio_start_token_id);
+        for (0..n_audio_tokens) |_| {
+            try prompt_ids.append(allocator, omni_adapter.thinker.cfg.audio_token_id);
+        }
+        try prompt_ids.append(allocator, omni_adapter.thinker.cfg.audio_end_token_id);
+    }
+
+    if (user_text.len > 0) {
+        const txt_toks = try tokenizer.encode(user_text, false, allocator);
+        defer allocator.free(txt_toks);
+        try prompt_ids.appendSlice(allocator, txt_toks);
+    }
+
+    const asst_open = try tokenizer.encode("<|im_end|>\n<|im_start|>assistant\n", false, allocator);
+    defer allocator.free(asst_open);
+    try prompt_ids.appendSlice(allocator, asst_open);
+
+    session.response_seq += 1;
+    const resp_id = session.response_seq;
+    try proto.writeResponseCreated(fd, io, allocator, resp_id, session.session_active, false);
+    session.session_active = true;
+
+    const CbCtx = struct {
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        fd: std.posix.fd_t,
+        ws_reader: *ws.Reader,
+        session: *RealtimeSession,
+        omni_session: *qwen3_omni_session.OmniVoiceSession,
+        tokenizer: root.tokenizer.TokenizerStrategy,
+        resp_id: u64,
+        want_audio: bool,
+        has_tools: bool,
+        tool_filter: ToolCallStreamFilter = .{},
+        generated: std.ArrayList(u8) = .empty,
+        audio_emitted: bool = false,
+        cancelled: bool = false,
+        peer_closed: *bool,
+        first_token_ns: u64 = 0,
+
+        fn onText(ptr: *anyopaque, tok_id: u32) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.peer_closed.* or self.cancelled) return;
+            if (self.first_token_ns == 0) self.first_token_ns = monotonicNs();
+            const piece = try self.tokenizer.decode(&[_]u32{tok_id}, self.allocator);
+            defer self.allocator.free(piece);
+            if (piece.len == 0) return;
+            try self.generated.appendSlice(self.allocator, piece);
+            const visible = if (self.has_tools)
+                try self.tool_filter.feed(self.allocator, piece)
+            else
+                try self.allocator.dupe(u8, piece);
+            defer self.allocator.free(visible);
+            if (visible.len > 0) {
+                proto.writeTextDelta(self.fd, self.io, self.allocator, self.resp_id, visible) catch {
+                    self.peer_closed.* = true;
+                    self.omni_session.requestCancel();
+                };
+            }
+        }
+
+        fn onAudio(ptr: *anyopaque, pcm16_24k: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.peer_closed.* or self.cancelled or pcm16_24k.len == 0) return;
+            const chunk_bytes = runtime_config.realtimeAudioChunkBytes();
+            var off: usize = 0;
+            while (off < pcm16_24k.len and !self.cancelled and !self.peer_closed.*) {
+                const step = @min(pcm16_24k.len - off, chunk_bytes);
+                proto.writeAudioDelta(self.fd, self.io, self.allocator, self.resp_id, pcm16_24k[off .. off + step]) catch {
+                    self.peer_closed.* = true;
+                    self.omni_session.requestCancel();
+                    return;
+                };
+                self.audio_emitted = true;
+                off += step;
+                var cev = proto.pollClientEvent(self.allocator, self.io, self.fd, self.ws_reader, 0);
+                defer cev.deinit(self.allocator);
+                handleMidStreamClientEvent(self.allocator, self.io, self.fd, self.session, &cev, &self.cancelled, self.peer_closed, null);
+                if (self.cancelled or self.peer_closed.*) {
+                    self.omni_session.requestCancel();
+                }
+            }
+        }
+    };
+
+    const want_audio = session.audio_output;
+    var cb_ctx = CbCtx{
+        .allocator = allocator,
+        .io = io,
+        .fd = fd,
+        .ws_reader = ws_reader,
+        .session = session,
+        .omni_session = os,
+        .tokenizer = tokenizer,
+        .resp_id = resp_id,
+        .want_audio = want_audio,
+        .has_tools = session.tools_prompt != null,
+        .peer_closed = peer_closed,
+    };
+    defer cb_ctx.generated.deinit(allocator);
+
+    var turn_res = try os.runTurn(prompt_ids.items, audio_embeds, encoded_image, want_audio, .{
+        .ctx = &cb_ctx,
+        .on_text_token = &CbCtx.onText,
+        .on_audio_pcm16 = &CbCtx.onAudio,
+    });
+    defer turn_res.deinit(allocator);
+
+    const total_ms = @as(f64, @floatFromInt(monotonicNs() - turn_t0)) / 1e6;
+    const ttft_ms = if (cb_ctx.first_token_ns > turn_t0) @as(f64, @floatFromInt(cb_ctx.first_token_ns - turn_t0)) / 1e6 else total_ms;
+    const decode_ms = @max(0.0, total_ms - ttft_ms);
+    const gen_toks = turn_res.text_tokens.len;
+    const tok_s = if (decode_ms > 0.1 and gen_toks > 1)
+        @as(f64, @floatFromInt(gen_toks - 1)) / (decode_ms / 1000.0)
+    else
+        0.0;
+
+    if (cb_ctx.audio_emitted and !peer_closed.*) {
+        proto.writeAudioDone(fd, io, allocator, resp_id) catch {
+            peer_closed.* = true;
+        };
+        if (!peer_closed.*) {
+            const spoken = stripToolCallBlocks(allocator, cb_ctx.generated.items) catch try allocator.dupe(u8, "");
+            defer allocator.free(spoken);
+            proto.writeAudioTranscriptDone(fd, io, allocator, resp_id, std.mem.trim(u8, spoken, " \t\r\n")) catch {
+                peer_closed.* = true;
+            };
+        }
+    }
+
+    if (!cb_ctx.cancelled and !peer_closed.* and cb_ctx.has_tools) {
+        if (tool_calling.parse(allocator, cb_ctx.generated.items, tool_calling.detectFamily(state.model_name)) catch null) |parsed_init| {
+            var parsed_calls = parsed_init;
+            defer parsed_calls.deinit();
+            for (parsed_calls.calls) |tc| {
+                proto.writeFunctionCallDone(fd, io, allocator, resp_id, tc.id, tc.function.name, tc.function.arguments) catch {
+                    peer_closed.* = true;
+                    break;
+                };
+            }
+        }
+    }
+
+    if (!peer_closed.*) {
+        try proto.writeResponseDone(fd, io, allocator, .{
+            .resp_id = resp_id,
+            .cancelled = cb_ctx.cancelled or turn_res.cancelled,
+            .incremental = true,
+            .compacted = false,
+            .vision_cached = false,
+            .input_tokens = prompt_ids.items.len,
+            .output_tokens = gen_toks,
+            .session_tokens = session.session_tokens + prompt_ids.items.len + gen_toks,
+            .vision_ms = vision_ms,
+            .ttft_ms = ttft_ms,
+            .decode_ms = decode_ms,
+            .total_ms = total_ms,
+            .tok_s = tok_s,
+        });
+    }
+    session.session_tokens += prompt_ids.items.len + gen_toks;
+}
+
 fn runRealtimeResponse(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -592,6 +867,9 @@ fn runRealtimeResponse(
     overrides: *const proto.ResponseCreateOverrides,
     peer_closed: *bool,
 ) !void {
+    if (state.qwen3_omni != null) {
+        return runOmniRealtimeResponse(allocator, io, state, fd, ws_reader, session, overrides, peer_closed);
+    }
     const turn_t0 = monotonicNs();
     session.vad_barge_samples = 0;
 
@@ -933,7 +1211,7 @@ pub fn handleRealtimeConnection(
                             session.vad_silence_samples = 0;
                             try proto.writeSpeechStopped(fd, io, allocator, session.audio_item_seq + 1);
                             if (had_speech) {
-                                const has_tx = try commitInputAudioAndTranscribe(allocator, io, fd, &session);
+                                const has_tx = try commitInputAudioAndTranscribe(allocator, io, fd, state, &session);
                                 if (has_tx and session.vad_create_response) {
                                     var empty_ov = proto.ResponseCreateOverrides{};
                                     try runRealtimeResponse(allocator, io, state, fd, &ws_reader, &session, &empty_ov, &peer_closed);
@@ -964,7 +1242,7 @@ pub fn handleRealtimeConnection(
                 if (session.input_audio_buf.items.len == 0) {
                     proto.writeError(fd, io, allocator, "empty_audio_buffer", "Cannot commit an empty input audio buffer");
                 } else {
-                    _ = try commitInputAudioAndTranscribe(allocator, io, fd, &session);
+                    _ = try commitInputAudioAndTranscribe(allocator, io, fd, state, &session);
                 }
             },
             .response_create => |*ov| {
@@ -1111,11 +1389,22 @@ fn commitInputAudioAndTranscribe(
     allocator: std.mem.Allocator,
     io: std.Io,
     fd: std.posix.fd_t,
+    state: *ServerState,
     session: *RealtimeSession,
 ) !bool {
     if (session.input_audio_buf.items.len == 0) return false;
     session.audio_item_seq += 1;
     const item_id = session.audio_item_seq;
+
+    // Native Omni models (Qwen3-Omni) consume raw PCM directly via AudioTower — skip Whisper.
+    if (state.qwen3_omni != null) {
+        const pcm = try session.input_audio_buf.toOwnedSlice(allocator);
+        if (session.pending_audio_pcm16) |old| allocator.free(old);
+        session.pending_audio_pcm16 = pcm;
+        try proto.writeAudioBufferCommitted(fd, io, allocator, item_id);
+        try proto.writeInputAudioTranscriptCompleted(fd, io, allocator, item_id, "");
+        return true;
+    }
     const raw_pcm_bytes = session.input_audio_buf.items.len;
     const wav = try audio_backend.encodeWavPcm16(allocator, session.input_audio_buf.items, 24000, 1);
     defer allocator.free(wav);

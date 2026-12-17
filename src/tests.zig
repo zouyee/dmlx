@@ -115,6 +115,12 @@ pub const quest_indexer_tests = @import("kvcache/quest_indexer.zig");
 pub const engine_loop_tests = @import("engine/engine_loop.zig");
 pub const stop_matcher_tests = @import("engine/stop_matcher.zig");
 pub const accept_gpu_tests = @import("tests/accept_gpu_tests.zig");
+pub const qwen3_omni_config_tests = @import("models/qwen3_omni/config.zig");
+pub const qwen3_omni_audio_tests = @import("models/qwen3_omni/audio_tower.zig");
+pub const qwen3_omni_talker_tests = @import("models/qwen3_omni/talker.zig");
+pub const qwen3_omni_code2wav_tests = @import("models/qwen3_omni/code2wav.zig");
+pub const qwen3_omni_session_tests = @import("models/qwen3_omni/session.zig");
+pub const audio_vad_tests = @import("audio/vad.zig");
 
 test "init mlx error handler" {
     c.initErrorHandler();
