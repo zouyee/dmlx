@@ -4,234 +4,80 @@
 // code or algorithms from this file (including via AI coding agents) MUST
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
-//! OpenAI `/v1/realtime` stateful vision/text session controller.
+//! OpenAI `/v1/realtime` Omni-only full-duplex multimodal session controller.
 //!
-//! Coordinates per-connection session state, automatic context compaction,
-//! live KV ownership validation (`last_req_id`), and full-duplex streaming with
-//! round-boundary barge-in cancellation. Wire framing and JSON codecs live in
-//! `realtime_protocol.zig`; incremental chat templates live in
-//! `tokenizer/chat_template.zig`; zero-copy UMA vision caching lives in
-//! `vision_prompt.zig`.
+//! Drives native end-to-end Audio-in + Vision-in -> Thinker -> Talker -> Code2Wav
+//! (24 kHz PCM) through `Qwen3OmniAdapter` and `OmniVoiceSession` with Silero/RMS
+//! VAD and mid-stream barge-in cancellation. Non-Omni models return an explicit
+//! protocol error on `/v1/realtime`.
 
 const std = @import("std");
 const root = @import("../root.zig");
-const chat_template = root.tokenizer.chat_template;
-const generation_mod = @import("../generation.zig");
-const vision_prompt = @import("../vision_prompt.zig");
 const qwen38_preprocess = @import("../vision/qwen38_preprocess.zig");
-const engine = @import("../engine/root.zig");
 const state_mod = @import("state.zig");
 const ws = @import("websocket.zig");
 const proto = @import("realtime_protocol.zig");
 const session_mod = @import("realtime_session.zig");
-const legacy = @import("realtime_legacy.zig");
-
-const computePcm16Rms = legacy.computePcm16Rms;
-const stripThinkingBlocks = legacy.stripThinkingBlocks;
-const stripToolCallBlocks = legacy.stripToolCallBlocks;
-const isLikelyWhisperHallucination = legacy.isLikelyWhisperHallucination;
-const commitInputAudioAndTranscribe = legacy.commitInputAudioAndTranscribe;
-const audio_backend = @import("../audio/backend.zig");
+const vad_mod = @import("../audio/vad.zig");
 const gpu_lock = @import("../gpu_lock.zig");
 const qwen3_omni_session = @import("../models/qwen3_omni/session.zig");
 const runtime_config = @import("../runtime_config.zig");
 const tool_calling = @import("../tool_calling.zig");
 
 const ServerState = state_mod.ServerState;
-const SessionStats = session_mod.SessionStats;
 const RealtimeSession = session_mod.RealtimeSession;
 
-const default_context_budget: usize = session_mod.default_context_budget;
-const default_max_output_tokens: usize = session_mod.default_max_output_tokens;
 const max_ws_payload_bytes: usize = 16 * 1024 * 1024;
-const max_recent_actions: usize = session_mod.max_recent_actions;
 const idle_ping_interval_ns: u64 = 30 * std.time.ns_per_s;
 const pong_timeout_ns: u64 = 15 * std.time.ns_per_s;
-
-fn realtimeMaxPixels() i64 {
-    if (std.c.getenv("DMLX_REALTIME_MAX_PIXELS")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.fmt.parseInt(i64, s, 10)) |v| {
-            if (v >= qwen38_preprocess.MIN_PIXELS) return v;
-        } else |_| {}
-    }
-    return qwen38_preprocess.REALTIME_MAX_PIXELS;
-}
 
 fn monotonicNs() u64 {
     return std.c.mach_absolute_time() * 125 / 3;
 }
 
-const BuiltTurn = struct {
-    tokens: []u32,
-    vision: ?generation_mod.VisionData,
-    continue_session: bool,
-    compacted: bool,
-    vision_ms: f64,
-    vision_cached: bool,
-
-    fn deinit(self: *BuiltTurn, allocator: std.mem.Allocator) void {
-        allocator.free(self.tokens);
-        if (self.vision) |*v| v.deinit(allocator);
-    }
-};
-
-fn buildTurnPrompt(
-    allocator: std.mem.Allocator,
-    state: *ServerState,
-    session: *RealtimeSession,
-    use_img_bytes: ?[]const u8,
-    user_text: []const u8,
-    overrides: *const proto.ResponseCreateOverrides,
-) !BuiltTurn {
-    const can_append_text = if (state.vtable.mtp) |m| m.appendText != null else false;
-    const can_append_vision = if (state.vtable.mtp) |m| m.appendVision != null else false;
-    const kv_live = session.kvOwnedBySession(state);
-    const turn_max_out = overrides.max_output_tokens orelse session.max_output_tokens;
-    const base_instructions = overrides.instructions orelse session.instructions;
-
-    // Encode/cache the turn's image first so budget checks use exact `n_pads`.
-    var vision_ms: f64 = 0.0;
-    var vision_cached = false;
-    var vision_data: ?generation_mod.VisionData = null;
-    errdefer if (vision_data) |*v| v.deinit(allocator);
-    var image_block: ?[]u8 = null;
-    defer if (image_block) |ib| allocator.free(ib);
-    var img_tokens: usize = 0;
-
-    if (use_img_bytes) |img_bytes| {
-        const vops = state.vtable.vision orelse return error.VisionNotSupported;
-        qwen38_preprocess.setMaxPixelsOverride(realtimeMaxPixels());
-        defer qwen38_preprocess.setMaxPixelsOverride(null);
-        const res = try session.vision_cache.getOrEncode(allocator, state.ctx, vops, state.vtable.ptr, img_bytes);
-        vision_ms = res.encode_ms;
-        vision_cached = res.cached;
-        vision_data = res.data;
-        image_block = res.blocks_text;
-        img_tokens = res.n_pads;
-    }
-
-    const est_text_tokens: usize = (user_text.len / 3) + 32;
-    const compacted = kv_live and
-        (session.session_tokens + img_tokens + est_text_tokens + turn_max_out > session.context_budget);
-    // If another request evicted our live KV, rebuild with recent action history
-    // and latest frame so the session never loses working memory.
-    const rebuild_with_history = compacted or (!kv_live and session.recent_actions.items.len > 0);
-    if (compacted or !kv_live) {
-        session.session_active = false;
-        session.session_tokens = 0;
-        session.last_emitted_token = null;
-        session.last_was_stopped = true;
-    }
-
-    if (rebuild_with_history and vision_data == null) {
-        if (session.latest_frame_bytes) |latest_bytes| {
-            const vops = state.vtable.vision orelse return error.VisionNotSupported;
-            const res = try session.vision_cache.getOrEncode(allocator, state.ctx, vops, state.vtable.ptr, latest_bytes);
-            vision_ms = res.encode_ms;
-            vision_cached = res.cached;
-            vision_data = res.data;
-            image_block = res.blocks_text;
-        }
-    }
-
-    const want_continue = session.session_active and
-        overrides.instructions == null and
-        (if (vision_data != null) can_append_vision else can_append_text);
-    const skip_thinking = std.mem.eql(u8, session.reasoning_effort, "none");
-    const tpl_type = state.chat_template.template_type;
-
-    var tokens_list = std.ArrayList(u32).empty;
-    errdefer tokens_list.deinit(allocator);
-
-    if (want_continue) {
-        if (session.last_emitted_token) |lt| try tokens_list.append(allocator, lt);
-        const turn_str = try chat_template.formatIncrementalTurn(allocator, tpl_type, !session.last_was_stopped, image_block, user_text, skip_thinking);
-        defer allocator.free(turn_str);
-        const enc = try state.tokenizer_strategy.encode(turn_str, false, allocator);
-        defer allocator.free(enc);
-        try tokens_list.appendSlice(allocator, enc);
-    } else {
-        const base_sys = if (rebuild_with_history)
-            try session.buildCompactedSystem(allocator, base_instructions)
-        else
-            try allocator.dupe(u8, base_instructions);
-        defer allocator.free(base_sys);
-        const sys_text = if (session.tools_prompt) |tp|
-            try std.mem.concat(allocator, u8, &.{ base_sys, tp })
-        else
-            try allocator.dupe(u8, base_sys);
-        defer allocator.free(sys_text);
-
-        var user_buf = std.ArrayList(u8).empty;
-        defer user_buf.deinit(allocator);
-        if (image_block) |ib| try user_buf.appendSlice(allocator, ib);
-        try user_buf.appendSlice(allocator, if (user_text.len > 0) user_text else "Observe the screen and output the next action.");
-
-        const msgs = [_]root.tokenizer.ChatMessage{
-            .{ .role = "system", .content = sys_text },
-            .{ .role = "user", .content = user_buf.items, .has_vision = image_block != null },
+fn stripToolCallBlocks(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const start = std.mem.indexOfPos(u8, text, pos, "<tool_call>") orelse {
+            try out.appendSlice(allocator, text[pos..]);
+            break;
         };
-        const empty_think_override: ?bool = if (skip_thinking) true else null;
-        const base_prompt = try state.chat_template.applyWithOptions(&msgs, true, session.reasoning_effort, empty_think_override);
-        defer allocator.free(base_prompt);
-        const suffix = chat_template.directAnswerSuffix(tpl_type, skip_thinking);
-        const prompt_str = if (suffix.len > 0)
-            try std.mem.concat(allocator, u8, &.{ base_prompt, suffix })
-        else
-            try allocator.dupe(u8, base_prompt);
-        defer allocator.free(prompt_str);
-        const enc = try state.tokenizer_strategy.encode(prompt_str, false, allocator);
-        defer allocator.free(enc);
-        try tokens_list.appendSlice(allocator, enc);
+        try out.appendSlice(allocator, text[pos..start]);
+        const close = std.mem.indexOfPos(u8, text, start + "<tool_call>".len, "</tool_call>") orelse break;
+        pos = close + "</tool_call>".len;
     }
-
-    return .{
-        .tokens = try tokens_list.toOwnedSlice(allocator),
-        .vision = vision_data,
-        .continue_session = want_continue,
-        .compacted = compacted,
-        .vision_ms = vision_ms,
-        .vision_cached = vision_cached,
-    };
+    return out.toOwnedSlice(allocator);
 }
 
-/// Find the first sentence boundary at or after `min_bytes` for low-latency
-/// streaming TTS in `/v1/realtime`. Supports ASCII `.!?\n` and UTF-8 `。！？`.
-pub fn findSentenceBoundary(text: []const u8, min_bytes: usize) ?usize {
-    if (text.len < min_bytes) return null;
-    var i: usize = min_bytes;
-    while (i < text.len) {
-        const b = text[i];
-        if (b == '\n' or b == '!' or b == '?') {
-            return i + 1;
-        }
-        if (b == '.') {
-            const next_is_digit = (i + 1 < text.len and text[i + 1] >= '0' and text[i + 1] <= '9');
-            const prev_is_digit = (i > 0 and text[i - 1] >= '0' and text[i - 1] <= '9');
-            if (!(prev_is_digit and next_is_digit)) {
-                return i + 1;
-            }
-        }
-        if (i + 3 <= text.len) {
-            const tri = text[i .. i + 3];
-            if (std.mem.eql(u8, tri, "。") or std.mem.eql(u8, tri, "！") or std.mem.eql(u8, tri, "？")) {
-                return i + 3;
-            }
-        }
-        i += 1;
+fn commitOmniInputAudio(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    fd: std.posix.fd_t,
+    session: *RealtimeSession,
+) !bool {
+    const pcm = try session.input_audio_buf.toOwnedSlice(allocator);
+    if (pcm.len == 0) {
+        allocator.free(pcm);
+        return false;
     }
-    return null;
+    if (session.pending_audio_pcm16) |old| allocator.free(old);
+    session.pending_audio_pcm16 = pcm;
+    session.audio_item_seq += 1;
+    try proto.writeAudioBufferCommitted(fd, io, allocator, session.audio_item_seq);
+    return true;
 }
 
-/// Stateful prefix filter that withholds potential `<tool_call>` opening tags
-/// across arbitrary token chunk boundaries without leaking partial tag fragments
-/// or dropping normal `<` text (e.g. `x < 5`).
+/// Suppresses `<tool_call>...` from streamed `response.text.delta` events so UI
+/// captions never flash raw tool JSON; tool calls are emitted via
+/// `response.function_call_arguments.done`.
 const ToolCallStreamFilter = struct {
-    const tag = "<tool_call>";
-    hold: [tag.len]u8 = undefined,
+    hold: [11]u8 = undefined,
     hold_len: usize = 0,
     suppressed: bool = false,
+
+    const tag = "<tool_call>";
 
     fn feed(self: *ToolCallStreamFilter, allocator: std.mem.Allocator, chunk: []const u8) ![]u8 {
         if (self.suppressed or chunk.len == 0) return allocator.alloc(u8, 0);
@@ -286,18 +132,11 @@ fn handleMidStreamClientEvent(
     client_ev: *proto.ClientEvent,
     cancelled: *bool,
     peer_closed: *bool,
-    req: ?*engine.RequestState,
 ) void {
     switch (client_ev.*) {
         .would_block, .pong, .invalid, .response_create, .session_reset, .input_audio_commit, .item_delete => {},
-        .closed => {
-            peer_closed.* = true;
-            if (req) |r| r.requestCancel();
-        },
-        .response_cancel => {
-            cancelled.* = true;
-            if (req) |r| r.requestCancel();
-        },
+        .closed => peer_closed.* = true,
+        .response_cancel => cancelled.* = true,
         .item_create => |*it| session.ingestItem(it) catch |err| {
             std.log.warn("[Realtime] mid-stream item ingest failed: {}", .{err});
         },
@@ -308,7 +147,7 @@ fn handleMidStreamClientEvent(
                 };
             }
             if (session.vad_enabled and session.vad_interrupt_response) {
-                const rms = computePcm16Rms(pcm);
+                const rms = vad_mod.EnergyVad.computeRmsPcm16(pcm);
                 const n_samples = pcm.len / 2;
                 // Require sustained speech (>=100 ms at RMS >= 0.035) during playback/decode
                 // so keyboard clicks or brief speaker echo do not self-cancel the reply.
@@ -324,11 +163,9 @@ fn handleMidStreamClientEvent(
                             };
                         }
                         cancelled.* = true;
-                        if (req) |r| r.requestCancel();
                     }
                 } else if (!session.vad_in_speech) {
                     session.vad_barge_samples = 0;
-                    // Keep at most 0.5 s of pre-speech ring so barge-in audio stays clean.
                     const keep: usize = 24000;
                     if (session.input_audio_buf.items.len > keep * 2) {
                         const start = session.input_audio_buf.items.len - keep;
@@ -346,53 +183,6 @@ fn handleMidStreamClientEvent(
     }
 }
 
-fn emitSpeechSegment(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    fd: std.posix.fd_t,
-    ws_reader: *ws.Reader,
-    session: *RealtimeSession,
-    resp_id: u64,
-    segment: []const u8,
-    cancelled: *bool,
-    peer_closed: *bool,
-    audio_emitted: *bool,
-    req: ?*engine.RequestState,
-) void {
-    const trimmed = std.mem.trim(u8, segment, " \t\r\n");
-    if (trimmed.len == 0 or cancelled.* or peer_closed.*) return;
-    var sp = audio_backend.synthesize(allocator, io, .{
-        .input = trimmed,
-        .voice = session.voice,
-        .format = .pcm,
-        .speed = 1.0,
-    }) catch |err| {
-        std.log.warn("[Realtime] audio output synthesis failed: {}", .{err});
-        proto.writeError(fd, io, allocator, "audio_synthesis_failed", "Failed to synthesize response audio");
-        return;
-    };
-    defer sp.deinit(allocator);
-
-    const chunk_bytes = runtime_config.realtimeAudioChunkBytes();
-    var off: usize = 0;
-    while (off < sp.bytes.len and !cancelled.* and !peer_closed.*) {
-        const step = @min(sp.bytes.len - off, chunk_bytes);
-        proto.writeAudioDelta(fd, io, allocator, resp_id, sp.bytes[off .. off + step]) catch {
-            peer_closed.* = true;
-            return;
-        };
-        audio_emitted.* = true;
-        off += step;
-        // Pace chunk writes slightly (~18ms per ~85ms audio chunk -> ~4.7x realtime)
-        // when server_vad barge-in is active so client voice interruptions cancel
-        // playback mid-utterance instead of arriving after all chunks have drained.
-        const poll_ms: u64 = if (session.vad_enabled and session.vad_interrupt_response and off < sp.bytes.len) 18 else 0;
-        var cev = proto.pollClientEvent(allocator, io, fd, ws_reader, poll_ms);
-        defer cev.deinit(allocator);
-        handleMidStreamClientEvent(allocator, io, fd, session, &cev, cancelled, peer_closed, req);
-    }
-}
-
 fn runOmniRealtimeResponse(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -403,7 +193,10 @@ fn runOmniRealtimeResponse(
     overrides: *const proto.ResponseCreateOverrides,
     peer_closed: *bool,
 ) !void {
-    const omni_adapter = state.qwen3_omni.?;
+    const omni_adapter = state.qwen3_omni orelse {
+        proto.writeError(fd, io, allocator, "omni_model_required", "/v1/realtime requires an Omni model (e.g. Qwen3-Omni-30B-A3B-Instruct-4bit)");
+        return;
+    };
     const turn_t0 = monotonicNs();
     session.vad_barge_samples = 0;
 
@@ -447,7 +240,7 @@ fn runOmniRealtimeResponse(
         }
     }
 
-    // Encode user audio directly via Qwen3-Omni AudioTower (no Whisper).
+    // Encode user audio directly via Qwen3-Omni AudioTower.
     var audio_embeds: ?@import("mlx").array.Array = null;
     defer if (audio_embeds) |*ae| ae.deinit();
     var n_audio_tokens: usize = 0;
@@ -458,7 +251,6 @@ fn runOmniRealtimeResponse(
         }
     }
 
-    // Build prompt token IDs with `<|vision_start|><|image_pad|>...<|vision_end|>` and `<|audio_start|><|audio_pad|>...<|audio_end|>`.
     var prompt_ids = std.ArrayList(u32).empty;
     defer prompt_ids.deinit(allocator);
     const tokenizer = state.tokenizer_backend.asStrategy();
@@ -569,7 +361,7 @@ fn runOmniRealtimeResponse(
                 off += step;
                 var cev = proto.pollClientEvent(self.allocator, self.io, self.fd, self.ws_reader, 0);
                 defer cev.deinit(self.allocator);
-                handleMidStreamClientEvent(self.allocator, self.io, self.fd, self.session, &cev, &self.cancelled, self.peer_closed, null);
+                handleMidStreamClientEvent(self.allocator, self.io, self.fd, self.session, &cev, &self.cancelled, self.peer_closed);
                 if (self.cancelled or self.peer_closed.*) {
                     self.omni_session.requestCancel();
                 }
@@ -652,253 +444,9 @@ fn runOmniRealtimeResponse(
             .tok_s = tok_s,
         });
     }
-    session.session_tokens += prompt_ids.items.len + gen_toks;
-}
-
-fn runRealtimeResponse(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    state: *ServerState,
-    fd: std.posix.fd_t,
-    ws_reader: *ws.Reader,
-    session: *RealtimeSession,
-    overrides: *const proto.ResponseCreateOverrides,
-    peer_closed: *bool,
-) !void {
-    if (state.qwen3_omni != null) {
-        return runOmniRealtimeResponse(allocator, io, state, fd, ws_reader, session, overrides, peer_closed);
-    }
-    const turn_t0 = monotonicNs();
-    session.vad_barge_samples = 0;
-
-    const user_text = try session.pending_text.toOwnedSlice(allocator);
-    defer allocator.free(user_text);
-    const turn_img = session.pending_image;
-    session.pending_image = null;
-    defer if (turn_img) |img| allocator.free(img);
-
-    var built = buildTurnPrompt(allocator, state, session, turn_img, user_text, overrides) catch |err| {
-        const msg = std.fmt.allocPrint(allocator, "Failed to prepare realtime turn: {}", .{err}) catch "prepare_failed";
-        defer if (msg.ptr != "prepare_failed".ptr) allocator.free(msg);
-        proto.writeError(fd, io, allocator, "prepare_failed", msg);
-        return;
-    };
-    errdefer built.deinit(allocator);
-
-    const prompt_tokens_len = built.tokens.len;
-    const req_id = state.next_request_id.fetchAdd(1, .monotonic);
-    const vis_moved = built.vision;
-    built.vision = null;
-    const isolated_slot = RealtimeSession.hasIsolatedSlot(state);
-    const req = try engine.RequestState.init(allocator, req_id, .{
-        .prompt_tokens = built.tokens,
-        .max_tokens = overrides.max_output_tokens orelse session.max_output_tokens,
-        .temperature = overrides.temperature orelse session.temperature,
-        .top_k = session.top_k,
-        .top_p = session.top_p,
-        .stop_tokens = state.stop_tokens,
-        .streaming = true,
-        .model_name = state.model_name,
-        .vision = vis_moved,
-        .continue_mtp_session = built.continue_session,
-        .session_slot = if (isolated_slot) 1 else 0,
-    });
-    if (isolated_slot) {
-        state.active_realtime_session_id.store(session.session_id, .release);
-    }
-    allocator.free(built.tokens);
-    built.tokens = &.{};
-
-    defer {
-        if (!req.engine_done.load(.acquire)) {
-            req.requestCancel();
-            req.waitEngineDone(io);
-        }
-        req.deinit();
-    }
-
-    var queue_node = engine.QueueNode.init(req);
-    state.request_queue.push(&queue_node);
-
-    session.response_seq += 1;
-    const resp_id = session.response_seq;
-    try proto.writeResponseCreated(fd, io, allocator, resp_id, built.continue_session, built.compacted);
-
-    var generated_text = std.ArrayList(u8).empty;
-    defer generated_text.deinit(allocator);
-    var first_token_ns: u64 = 0;
-    var cancelled = false;
-    var finish_reason: engine.TokenEvent.FinishReason = .stop;
-    const tpl_type = state.chat_template.template_type;
-    const has_tools = session.tools_prompt != null;
-    // Run sentence-chunked TTS strictly after `req.waitEngineDone(io)` so Kokoro
-    // never contends with EngineLoop on `gpu_lock` or Metal memory.
-    const stream_tts = false;
-    var tts_cursor: usize = 0;
-    var audio_emitted = false;
-    var tool_filter = ToolCallStreamFilter{};
-
-    while (true) {
-        if (req.completion.tryGetToken(io)) |ev| {
-            if (ev.token_text.len > 0) {
-                const clean = try chat_template.stripOutputControlTokens(allocator, tpl_type, ev.token_text);
-                defer allocator.free(clean);
-                if (clean.len > 0) {
-                    if (first_token_ns == 0) first_token_ns = monotonicNs();
-                    try generated_text.appendSlice(allocator, clean);
-                    const visible = if (has_tools)
-                        try tool_filter.feed(allocator, clean)
-                    else
-                        try allocator.dupe(u8, clean);
-                    defer allocator.free(visible);
-                    if (visible.len > 0) {
-                        proto.writeTextDelta(fd, io, allocator, resp_id, visible) catch {
-                            peer_closed.* = true;
-                            req.requestCancel();
-                            break;
-                        };
-                    }
-                    if (stream_tts and !cancelled and !peer_closed.*) {
-                        while (findSentenceBoundary(generated_text.items[tts_cursor..], 12)) |rel_end| {
-                            const seg = generated_text.items[tts_cursor .. tts_cursor + rel_end];
-                            tts_cursor += rel_end;
-                            emitSpeechSegment(allocator, io, fd, ws_reader, session, resp_id, seg, &cancelled, peer_closed, &audio_emitted, req);
-                            if (cancelled or peer_closed.*) {
-                                req.requestCancel();
-                                break;
-                            }
-                        }
-                        if (peer_closed.*) break;
-                    }
-                }
-            }
-            if (ev.is_final) {
-                if (ev.finish_reason) |fr| finish_reason = fr;
-                break;
-            }
-            continue;
-        }
-        if (req.completion.isDone(io) or req.engine_done.load(.acquire)) break;
-
-        var client_ev = proto.pollClientEvent(allocator, io, fd, ws_reader, 1);
-        defer client_ev.deinit(allocator);
-        handleMidStreamClientEvent(allocator, io, fd, session, &client_ev, &cancelled, peer_closed, req);
-        if (peer_closed.*) break;
-    }
-
-    if (has_tools and !cancelled and !peer_closed.*) {
-        const tail_visible = try tool_filter.flush(allocator);
-        defer allocator.free(tail_visible);
-        if (tail_visible.len > 0) {
-            proto.writeTextDelta(fd, io, allocator, resp_id, tail_visible) catch {
-                peer_closed.* = true;
-            };
-        }
-    }
-
-    req.waitEngineDone(io);
-
-    const total_ms = @as(f64, @floatFromInt(monotonicNs() - turn_t0)) / 1e6;
-    const ttft_ms = if (first_token_ns > turn_t0) @as(f64, @floatFromInt(first_token_ns - turn_t0)) / 1e6 else total_ms;
-    const gen_toks = req.token_count;
-    const decode_ms = @max(0.0, total_ms - ttft_ms);
-    const tok_s = if (gen_toks > 1 and decode_ms > 0.0) @as(f64, @floatFromInt(gen_toks - 1)) * 1000.0 / decode_ms else 0.0;
-
-    if (req.completion.hasError(io)) {
-        const err_msg = req.completion.getError(io) orelse "generation_error";
-        if (!peer_closed.*) proto.writeError(fd, io, allocator, "generation_error", err_msg);
-        session.session_active = false;
-        return;
-    }
-
-    session.session_active = true;
-    session.last_req_id = req_id;
-    session.session_tokens += prompt_tokens_len + gen_toks;
-    session.last_emitted_token = req.last_emitted_token;
-    session.last_was_stopped = (finish_reason == .stop and !cancelled);
-    session.recordAction(generated_text.items);
     session.stats.turns += 1;
-    if (cancelled) session.stats.cancelled += 1;
-    if (built.vision_cached) session.stats.vision_cache_hits += 1;
-    if (built.compacted) session.stats.compactions += 1;
-
-    var parsed_opt = if (!cancelled and !peer_closed.* and has_tools and generated_text.items.len > 0)
-        tool_calling.parse(allocator, generated_text.items, tool_calling.detectFamily(state.model_name)) catch null
-    else
-        null;
-    defer if (parsed_opt) |*p| p.deinit();
-
-    const has_parsed_calls = if (parsed_opt) |p| p.calls.len > 0 else false;
-    // Never speak internal `<think>...</think>` blocks or pre-`<tool_call>` narration.
-    const spoken_text = if (has_parsed_calls or std.mem.indexOf(u8, generated_text.items, "<tool_call>") != null)
-        try allocator.dupe(u8, "")
-    else
-        try stripThinkingBlocks(allocator, generated_text.items);
-    defer allocator.free(spoken_text);
-
-    // Emit Kokoro TTS before `function_call` so local TTS finishes on GPU
-    // before clients (e.g. Freefall) fire concurrent HTTP grounder requests.
-    if (!cancelled and !peer_closed.* and session.audio_output and spoken_text.len > 0) {
-        var seg_pos = if (has_parsed_calls) 0 else @min(tts_cursor, spoken_text.len);
-        while (seg_pos < spoken_text.len and !cancelled and !peer_closed.*) {
-            const rem = spoken_text[seg_pos..];
-            const step_len = findSentenceBoundary(rem, 12) orelse rem.len;
-            emitSpeechSegment(
-                allocator,
-                io,
-                fd,
-                ws_reader,
-                session,
-                resp_id,
-                rem[0..step_len],
-                &cancelled,
-                peer_closed,
-                &audio_emitted,
-                null,
-            );
-            seg_pos += step_len;
-        }
-        const trimmed_speech = std.mem.trim(u8, spoken_text, " \t\r\n");
-        if (audio_emitted and !peer_closed.*) {
-            proto.writeAudioDone(fd, io, allocator, resp_id) catch {
-                peer_closed.* = true;
-            };
-            if (!peer_closed.*) {
-                proto.writeAudioTranscriptDone(fd, io, allocator, resp_id, trimmed_speech) catch {
-                    peer_closed.* = true;
-                };
-            }
-        }
-    }
-
-    if (!cancelled and !peer_closed.*) {
-        if (parsed_opt) |parsed_calls| {
-            for (parsed_calls.calls) |tc| {
-                proto.writeFunctionCallDone(fd, io, allocator, resp_id, tc.id, tc.function.name, tc.function.arguments) catch {
-                    peer_closed.* = true;
-                    break;
-                };
-            }
-        }
-    }
-
-    if (!peer_closed.*) {
-        try proto.writeResponseDone(fd, io, allocator, .{
-            .resp_id = resp_id,
-            .cancelled = cancelled,
-            .incremental = built.continue_session,
-            .compacted = built.compacted,
-            .vision_cached = built.vision_cached,
-            .input_tokens = prompt_tokens_len,
-            .output_tokens = gen_toks,
-            .session_tokens = session.session_tokens,
-            .vision_ms = built.vision_ms,
-            .ttft_ms = ttft_ms,
-            .decode_ms = decode_ms,
-            .total_ms = total_ms,
-            .tok_s = tok_s,
-        });
-    }
+    if (cb_ctx.cancelled or turn_res.cancelled) session.stats.cancelled += 1;
+    session.session_tokens += prompt_ids.items.len + gen_toks;
 }
 
 /// Handle a `/v1/realtime` WebSocket connection after HTTP upgrade headers are verified.
@@ -915,17 +463,24 @@ pub fn handleRealtimeConnection(
     std.log.info("[Realtime] WebSocket session opened", .{});
     defer std.log.info("[Realtime] WebSocket session closed", .{});
 
+    if (state.qwen3_omni == null) {
+        proto.writeError(fd, io, allocator, "omni_model_required", "/v1/realtime requires an Omni model (e.g. Qwen3-Omni-30B-A3B-Instruct-4bit)");
+        ws.writeCloseFrame(fd, io, 1008) catch |err| {
+            std.log.debug("[Realtime] close 1008 write failed: {}", .{err});
+        };
+        return;
+    }
+
     var ws_reader = ws.Reader.init(allocator, fd, max_ws_payload_bytes);
     defer ws_reader.deinit();
     try ws_reader.seed(initial_bytes);
 
     var session = try RealtimeSession.init(allocator);
-    session.vad = @import("../audio/vad.zig").VoiceActivityDetector.init(allocator, state.ctx, .{}, null);
-    session.session_id = state.realtime_session_seq.fetchAdd(1, .acq_rel) + 1;
+    session.vad = vad_mod.VoiceActivityDetector.init(allocator, state.ctx, .{}, null);
     defer {
         std.log.info(
-            "[Realtime] session summary: turns={d} cancelled={d} vision_cache_hits={d} compactions={d} session_tokens={d}",
-            .{ session.stats.turns, session.stats.cancelled, session.stats.vision_cache_hits, session.stats.compactions, session.session_tokens },
+            "[Realtime] session summary: turns={d} cancelled={d} session_tokens={d}",
+            .{ session.stats.turns, session.stats.cancelled, session.session_tokens },
         );
         session.deinit();
     }
@@ -969,9 +524,6 @@ pub fn handleRealtimeConnection(
                 try proto.writeSessionEvent(fd, io, allocator, session.snapshot(state), "session.updated");
             },
             .item_create => |*it| {
-                // Ingest the latest screen frame without running ViT on the WS thread
-                // (avoids cross-thread MLX/Obj-C races with EngineLoop; buildTurnPrompt
-                // encodes only the active frame when a turn fires).
                 session.ingestItem(it) catch |err| {
                     const msg = std.fmt.allocPrint(allocator, "Invalid conversation item: {}", .{err}) catch "invalid_item";
                     defer if (msg.ptr != "invalid_item".ptr) allocator.free(msg);
@@ -986,10 +538,8 @@ pub fn handleRealtimeConnection(
                     proto.writeError(fd, io, allocator, "audio_buffer_full", "Input audio buffer exceeds 16 MiB limit");
                 }
                 if (session.vad_enabled) {
-                    const rms = computePcm16Rms(pcm);
+                    const rms = vad_mod.EnergyVad.computeRmsPcm16(pcm);
                     const n_samples = pcm.len / 2;
-                    // Hysteresis VAD: require RMS >= 0.022 to start speech, but keep
-                    // tracking down to RMS >= 0.008 so unstressed syllables do not chop sentences.
                     const speech_thresh: f32 = if (session.vad_in_speech) 0.008 else 0.022;
                     if (rms >= speech_thresh) {
                         if (!session.vad_in_speech) {
@@ -1010,10 +560,10 @@ pub fn handleRealtimeConnection(
                             session.vad_silence_samples = 0;
                             try proto.writeSpeechStopped(fd, io, allocator, session.audio_item_seq + 1);
                             if (had_speech) {
-                                const has_tx = try commitInputAudioAndTranscribe(allocator, io, fd, state, &session);
-                                if (has_tx and session.vad_create_response) {
+                                const has_audio = try commitOmniInputAudio(allocator, io, fd, &session);
+                                if (has_audio and session.vad_create_response) {
                                     var empty_ov = proto.ResponseCreateOverrides{};
-                                    try runRealtimeResponse(allocator, io, state, fd, &ws_reader, &session, &empty_ov, &peer_closed);
+                                    try runOmniRealtimeResponse(allocator, io, state, fd, &ws_reader, &session, &empty_ov, &peer_closed);
                                     last_rx_ns = monotonicNs();
                                     ping_sent_ns = 0;
                                 }
@@ -1022,7 +572,6 @@ pub fn handleRealtimeConnection(
                             }
                         }
                     } else if (session.input_audio_buf.items.len > 24000 * 2) {
-                        // Keep at most 1 s of pre-speech silence ring so buffer stays bounded while idle.
                         const keep = 24000;
                         const start = session.input_audio_buf.items.len - keep;
                         std.mem.copyForwards(u8, session.input_audio_buf.items[0..keep], session.input_audio_buf.items[start..]);
@@ -1041,11 +590,11 @@ pub fn handleRealtimeConnection(
                 if (session.input_audio_buf.items.len == 0) {
                     proto.writeError(fd, io, allocator, "empty_audio_buffer", "Cannot commit an empty input audio buffer");
                 } else {
-                    _ = try commitInputAudioAndTranscribe(allocator, io, fd, state, &session);
+                    _ = try commitOmniInputAudio(allocator, io, fd, &session);
                 }
             },
             .response_create => |*ov| {
-                try runRealtimeResponse(allocator, io, state, fd, &ws_reader, &session, ov, &peer_closed);
+                try runOmniRealtimeResponse(allocator, io, state, fd, &ws_reader, &session, ov, &peer_closed);
                 last_rx_ns = monotonicNs();
                 ping_sent_ns = 0;
             },
@@ -1054,23 +603,7 @@ pub fn handleRealtimeConnection(
     }
 }
 
-test "findSentenceBoundary splits English/CJK sentences and skips decimals" {
-    try std.testing.expectEqual(@as(?usize, null), findSentenceBoundary("Hello world", 12));
-    try std.testing.expectEqual(@as(?usize, 18), findSentenceBoundary("Pi is approx 3.14.", 8));
-    try std.testing.expectEqual(@as(?usize, 15), findSentenceBoundary("First sentence. Second.", 8));
-    const zh = "你好，这是第一句话。第二句";
-    const cut = findSentenceBoundary(zh, 6).?;
-    try std.testing.expectEqualStrings("你好，这是第一句话。", zh[0..cut]);
-}
-
-test "computePcm16Rms and stripToolCallBlocks" {
-    var silence = [_]u8{0} ** 64;
-    try std.testing.expectEqual(@as(f32, 0.0), computePcm16Rms(&silence));
-    var loud: [64]u8 = undefined;
-    var i: usize = 0;
-    while (i < loud.len) : (i += 2) std.mem.writeInt(i16, loud[i..][0..2], 16384, .little);
-    try std.testing.expect(computePcm16Rms(&loud) > 0.49);
-
+test "ToolCallStreamFilter and stripToolCallBlocks" {
     const stripped = try stripToolCallBlocks(std.testing.allocator, "Clicking now.<tool_call>{\"name\":\"act\",\"arguments\":{\"lines\":[\"click @search\"]}}</tool_call> Done.");
     defer std.testing.allocator.free(stripped);
     try std.testing.expectEqualStrings("Clicking now. Done.", stripped);
@@ -1088,19 +621,4 @@ test "computePcm16Rms and stripToolCallBlocks" {
     try acc.appendSlice(std.testing.allocator, flt_tail);
     try std.testing.expectEqualStrings("x < 5 and ", acc.items);
     try std.testing.expect(flt.suppressed);
-
-    try std.testing.expect(isLikelyWhisperHallucination("...", 48000));
-    try std.testing.expect(isLikelyWhisperHallucination("[BLANK_AUDIO]", 48000));
-    try std.testing.expect(isLikelyWhisperHallucination("请不吝点赞 订阅 转发", 96000));
-    try std.testing.expect(isLikelyWhisperHallucination("Thank you.", 24000));
-    try std.testing.expect(!isLikelyWhisperHallucination("Open Safari", 24000));
-    try std.testing.expect(!isLikelyWhisperHallucination("帮我打开浏览器", 24000));
-
-    const clean_think = try stripThinkingBlocks(std.testing.allocator, "<think>internal plan</think>Opening Safari.");
-    defer std.testing.allocator.free(clean_think);
-    try std.testing.expectEqualStrings("Opening Safari.", clean_think);
-
-    const clean_tail = try stripThinkingBlocks(std.testing.allocator, "prompt-seeded thought</think>Done.");
-    defer std.testing.allocator.free(clean_tail);
-    try std.testing.expectEqualStrings("Done.", clean_tail);
 }

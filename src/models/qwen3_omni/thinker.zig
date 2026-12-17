@@ -21,6 +21,7 @@ const qwen4_moe = @import("../qwen4/moe.zig");
 const qwen4_gdn = @import("../qwen4/gdn.zig");
 const qwen4_qsa = @import("../qwen4/qsa.zig");
 const omni_metal = @import("../../metal_infer/qwen3_omni_verify.zig");
+const omni_ane = @import("ane.zig");
 const config_mod = @import("config.zig");
 
 const Array = array_mod.Array;
@@ -286,6 +287,8 @@ pub const ThinkerAttention = struct {
         cache: ?*KVCacheStrategy,
         mrope: ?qwen4_qsa.MropeCosSin,
         rope_delta: i32,
+        ane_out: ?*omni_ane.OmniAneOut,
+        layer_idx: usize,
     ) !Array {
         const x_shape = x.shape();
         const b = x_shape[0];
@@ -369,6 +372,14 @@ pub const ThinkerAttention = struct {
         var attn_flat = try ops.reshape(ctx, attn_t, &[_]i32{ b, s, self.num_heads * self.head_dim });
         defer attn_flat.deinit();
 
+        if (ane_out) |ane| {
+            if (b == 1 and s >= omni_ane.min_rows and s <= omni_ane.max_rows and attn_flat.dtype() == .bfloat16) {
+                ane.ctx = ctx;
+                if (ane.runLayer(layer_idx, attn_flat)) |out| {
+                    return out;
+                } else |_| {}
+            }
+        }
         return self.o_proj.apply(ctx, attn_flat);
     }
 };
@@ -743,11 +754,13 @@ pub const ThinkerLayer = struct {
         cache: ?*KVCacheStrategy,
         mrope: ?qwen4_qsa.MropeCosSin,
         rope_delta: i32,
+        ane_out: ?*omni_ane.OmniAneOut,
+        layer_idx: usize,
     ) !Array {
         var h_norm = try fast_mod.rmsNorm(ctx, x, self.input_layernorm, self.rms_norm_eps);
         defer h_norm.deinit();
 
-        var attn = try self.self_attn.forward(ctx, h_norm, mask, cache, mrope, rope_delta);
+        var attn = try self.self_attn.forward(ctx, h_norm, mask, cache, mrope, rope_delta, ane_out, layer_idx);
         defer attn.deinit();
 
         var h_post_attn = try ops.add(ctx, x, attn);
@@ -790,6 +803,7 @@ pub const ThinkerModel = struct {
     lm_head: QuantLinear,
     native_engine: ?*omni_metal.Qwen3OmniNativeEngine = null,
     native_logits_buf: ?[]u16 = null,
+    ane_out: ?omni_ane.OmniAneOut = null,
     kv_synced_offset: usize = 0,
     kv_synced_batch: usize = 0,
     rope_delta: i32 = 0,
@@ -911,6 +925,19 @@ pub const ThinkerModel = struct {
             }
         }
 
+        var ane_out: ?omni_ane.OmniAneOut = null;
+        const enable_ane = if (std.c.getenv("DMLX_OMNI_ANE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        if (enable_ane and
+            cfg.quant_bits == 4 and cfg.quant_group_size == 64 and
+            cfg.thinker.hidden_size == 2048 and
+            cfg.thinker.num_attention_heads == 32 and cfg.thinker.head_dim == 128)
+        {
+            ane_out = omni_ane.OmniAneOut.init(allocator, ctx, layers) catch |err| blk: {
+                std.log.debug("[qwen3_omni] ANE o_proj offload skipped ({s}); using GPU", .{@errorName(err)});
+                break :blk null;
+            };
+        }
+
         std.log.info("[qwen3_omni] loaded Thinker MoE: {d} layers, {d} experts (top-{d}), {d}-bit", .{
             n_layers,
             cfg.thinker.num_experts,
@@ -928,11 +955,16 @@ pub const ThinkerModel = struct {
             .lm_head = lm_head,
             .native_engine = native_engine,
             .native_logits_buf = native_logits_buf,
+            .ane_out = ane_out,
             .kv_synced_offset = 0,
         };
     }
 
     pub fn deinit(self: *ThinkerModel) void {
+        if (self.ane_out) |*a| {
+            a.deinit();
+            self.ane_out = null;
+        }
         if (self.native_engine) |eng| {
             omni_metal.qwen3_omni_native_destroy(eng);
             self.native_engine = null;
@@ -1023,9 +1055,10 @@ pub const ThinkerModel = struct {
         var tapped: ?Array = null;
         errdefer if (tapped) |*t| t.deinit();
 
+        const ane_ptr: ?*omni_ane.OmniAneOut = if (self.ane_out != null) &self.ane_out.? else null;
         for (self.layers, 0..) |*layer, idx| {
             const cache_ptr: ?*KVCacheStrategy = if (caches) |cs| &cs[idx] else null;
-            const next_h = try layer.forward(self.ctx, h, mask, cache_ptr, mrope, self.rope_delta);
+            const next_h = try layer.forward(self.ctx, h, mask, cache_ptr, mrope, self.rope_delta, ane_ptr, idx);
             if (owns_h) h.deinit();
             h = next_h;
             owns_h = true;
@@ -1092,11 +1125,20 @@ pub const ThinkerModel = struct {
                     const sc0: *kvcache.StandardKVCache = @ptrCast(@alignCast(cs[0].ptr));
                     const pos = sc0.offset;
                     if (pos < sc0.max_seq_len) {
+                        var grew_backing = false;
+                        if (pos >= sc0.alloc_seq_len) {
+                            const target_alloc = @min(sc0.max_seq_len, @max(sc0.alloc_seq_len * 2, ((pos + 256) / 256) * 256));
+                            for (cs) |*layer_c| {
+                                const sc: *kvcache.StandardKVCache = @ptrCast(@alignCast(layer_c.ptr));
+                                try sc.growBacking(target_alloc, self.ctx.stream.inner);
+                            }
+                            grew_backing = true;
+                        }
                         try c.check(c.c.mlx_array_eval(input_ids.inner));
                         const tok_ptr: *const u32 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(input_ids.inner)));
                         const token_id = tok_ptr.*;
 
-                        const need_sync = (pos != self.kv_synced_offset);
+                        const need_sync = grew_backing or (pos != self.kv_synced_offset);
                         if (need_sync) {
                             const v = c.c.mlx_vector_array_new();
                             defer _ = c.c.mlx_vector_array_free(v);
@@ -1115,7 +1157,7 @@ pub const ThinkerModel = struct {
                                 .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(sc.keys.inner)),
                                 .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(sc.values.inner)),
                                 .slab_nbytes = c.c.mlx_array_nbytes(sc.keys.inner),
-                                .kv_cap = @intCast(sc.max_seq_len),
+                                .kv_cap = @intCast(sc.alloc_seq_len),
                             };
                         }
 

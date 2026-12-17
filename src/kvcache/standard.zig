@@ -38,6 +38,10 @@ pub const StandardKVCache = struct {
     num_kv_heads: usize,
     head_dim: usize,
     max_seq_len: usize,
+    /// Allocated sequence capacity of `keys`/`values`. Equals `max_seq_len`
+    /// on fresh caches, or `offset` on compact `cloneImpl` snapshots (grows on
+    /// demand up to `max_seq_len` on the next `updateAndFetchImpl`).
+    alloc_seq_len: usize,
 
     // VTable singleton — all instances share the same function pointers.
     pub const vtable: iface.VTable = .{
@@ -58,11 +62,14 @@ pub const StandardKVCache = struct {
         config: LayerConfig,
         stream: c.c.mlx_stream,
     ) !StandardKVCache {
-        // Build shape arrays for mlx_zeros
+        // Start with a compact backing slab (<= 512 tokens) and grow on demand up
+        // to `max_seq_len` so short prompts and concurrent prefills never waste
+        // hundreds of megabytes of unified memory.
+        const init_alloc = @min(config.max_seq_len, @as(usize, 512));
         const shape = &[_]i32{
             @intCast(config.batch_size),
             @intCast(config.num_kv_heads),
-            @intCast(config.max_seq_len),
+            @intCast(init_alloc),
             @intCast(config.head_dim),
         };
 
@@ -93,6 +100,7 @@ pub const StandardKVCache = struct {
             .num_kv_heads = config.num_kv_heads,
             .head_dim = config.head_dim,
             .max_seq_len = config.max_seq_len,
+            .alloc_seq_len = init_alloc,
         };
     }
 
@@ -120,6 +128,11 @@ pub const StandardKVCache = struct {
 
         if (new_offset > self.max_seq_len) {
             return error.CacheOverflow;
+        }
+
+        if (new_offset > self.alloc_seq_len) {
+            const target_alloc = @min(self.max_seq_len, @max(self.alloc_seq_len * 2, ((new_offset + 255) / 256) * 256));
+            try self.growBacking(target_alloc, stream);
         }
 
         // Write new keys into the pre-allocated buffer at [offset:offset+seq_len]
@@ -277,25 +290,82 @@ pub const StandardKVCache = struct {
         const new_cache = try allocator.create(StandardKVCache);
         errdefer allocator.destroy(new_cache);
 
-        // Deep copy keys and values so in-place native Metal writes never alias cached prefixes.
-        var new_keys = c.c.mlx_array_new();
-        try c.check(c.c.mlx_copy(&new_keys, self.keys.inner, stream));
-
-        var new_values = c.c.mlx_array_new();
-        try c.check(c.c.mlx_copy(&new_values, self.values.inner, stream));
+        // Compact snapshot: slice and copy only [0..offset] so PrefixCache entries
+        // occupy O(offset) rather than O(max_seq_len) memory (e.g. 36 MB vs 805 MB).
+        var new_keys: Array = undefined;
+        var new_values: Array = undefined;
+        var alloc_len: usize = self.alloc_seq_len;
+        if (self.offset > 0 and self.offset < self.alloc_seq_len) {
+            var k_sl = try sliceFetch(self.keys, self.offset, stream);
+            defer k_sl.deinit();
+            var v_sl = try sliceFetch(self.values, self.offset, stream);
+            defer v_sl.deinit();
+            var k_cp = c.c.mlx_array_new();
+            try c.check(c.c.mlx_copy(&k_cp, k_sl.inner, stream));
+            errdefer _ = c.c.mlx_array_free(k_cp);
+            var v_cp = c.c.mlx_array_new();
+            try c.check(c.c.mlx_copy(&v_cp, v_sl.inner, stream));
+            new_keys = Array.fromHandle(k_cp);
+            new_values = Array.fromHandle(v_cp);
+            alloc_len = self.offset;
+        } else {
+            var k_cp = c.c.mlx_array_new();
+            try c.check(c.c.mlx_copy(&k_cp, self.keys.inner, stream));
+            errdefer _ = c.c.mlx_array_free(k_cp);
+            var v_cp = c.c.mlx_array_new();
+            try c.check(c.c.mlx_copy(&v_cp, self.values.inner, stream));
+            new_keys = Array.fromHandle(k_cp);
+            new_values = Array.fromHandle(v_cp);
+        }
 
         new_cache.* = .{
             .allocator = allocator,
-            .keys = Array.fromHandle(new_keys),
-            .values = Array.fromHandle(new_values),
+            .keys = new_keys,
+            .values = new_values,
             .offset = self.offset,
             .batch_size = self.batch_size,
             .num_kv_heads = self.num_kv_heads,
             .head_dim = self.head_dim,
             .max_seq_len = self.max_seq_len,
+            .alloc_seq_len = alloc_len,
         };
 
         return new_cache.asStrategy();
+    }
+
+    pub fn growBacking(self: *StandardKVCache, new_alloc: usize, stream: c.c.mlx_stream) !void {
+        const shape = &[_]i32{
+            @intCast(self.batch_size),
+            @intCast(self.num_kv_heads),
+            @intCast(new_alloc),
+            @intCast(self.head_dim),
+        };
+        const dt: c.c.mlx_dtype = @intCast(@intFromEnum(self.keys.dtype()));
+        var new_k_raw = c.c.mlx_array_new();
+        var new_v_raw = c.c.mlx_array_new();
+        try c.check(c.c.mlx_zeros(&new_k_raw, shape.ptr, shape.len, dt, stream));
+        errdefer _ = c.c.mlx_array_free(new_k_raw);
+        try c.check(c.c.mlx_zeros(&new_v_raw, shape.ptr, shape.len, dt, stream));
+
+        var new_k = Array.fromHandle(new_k_raw);
+        errdefer new_k.deinit();
+        var new_v = Array.fromHandle(new_v_raw);
+        errdefer new_v.deinit();
+
+        if (self.offset > 0) {
+            var old_k = try sliceFetch(self.keys, self.offset, stream);
+            defer old_k.deinit();
+            var old_v = try sliceFetch(self.values, self.offset, stream);
+            defer old_v.deinit();
+            try sliceUpdateKV(&new_k, old_k, 0, self.offset, stream);
+            try sliceUpdateKV(&new_v, old_v, 0, self.offset, stream);
+        }
+
+        self.keys.deinit();
+        self.values.deinit();
+        self.keys = new_k;
+        self.values = new_v;
+        self.alloc_seq_len = new_alloc;
     }
 
     pub fn deinit(self: *StandardKVCache, allocator: std.mem.Allocator) void {

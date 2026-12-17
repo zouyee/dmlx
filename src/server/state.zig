@@ -701,10 +701,8 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
     };
     server_state.tokenizer_strategy = server_state.tokenizer_backend.asStrategy();
     if (server_state.qwen3_omni) |omni| {
-        if (std.c.getenv("DMLX_OMNI_PRELOAD")) |v| {
-            if (std.mem.eql(u8, std.mem.span(v), "1")) {
-                omni.preloadMultimodal();
-            }
+        if (std.c.getenv("DMLX_OMNI_LAZY_LOAD") == null) {
+            omni.preloadMultimodal();
         }
     }
     return server_state;
