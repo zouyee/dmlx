@@ -294,7 +294,7 @@ pub const OmniVoiceSession = struct {
             for (tcs) |ch| ch.deinit(self.allocator);
             self.allocator.free(tcs);
         };
-        var speech_stream = code2wav_mod.SpeechStream.init(self.allocator, tv.code2wav);
+        var speech_stream = code2wav_mod.AsyncSpeechStream.init(self.allocator, tv.code2wav);
         defer speech_stream.deinit();
 
         var talker_active = enable_voice_out;
@@ -305,8 +305,8 @@ pub const OmniVoiceSession = struct {
         var talker_next_in: ?Array = null;
         defer if (talker_next_in) |*i| i.deinit();
         var talker_prev_hidden_raw: [1024]u16 = undefined;
-        var talker_next_in_raw: [1024]u16 = undefined;
-        var has_talker_next_in_raw = false;
+        var talker_sum_embed_raw: [1024]u16 = undefined;
+        var has_talker_sum_embed_raw = false;
         const can_use_raw_talker = cfg.talker.hidden_size == 1024 and
             tv.talker.native_engine != null and
             tv.talker.code_predictor.native_engine != null;
@@ -349,6 +349,14 @@ pub const OmniVoiceSession = struct {
         var audio_frames: usize = 0;
         var stopped_for_tool_call = false;
         var thinker_done = false;
+        var need_thinker_step = false;
+        const prof = std.c.getenv("DMLX_OMNI_PROFILE") != null;
+        var t_turn_start: std.Io.Timestamp = undefined;
+        var prof_io: std.Io.Threaded = undefined;
+        if (prof) {
+            prof_io = std.Io.Threaded.init_single_threaded;
+            t_turn_start = std.Io.Timestamp.now(prof_io.io(), .awake);
+        }
 
         while (!thinker_done or (talker_active and audio_frames < self.max_audio_frames)) {
             if (self.cancel.load(.acquire)) {
@@ -360,8 +368,9 @@ pub const OmniVoiceSession = struct {
                 };
             }
 
-            // Step Thinker if not finished.
-            if (!thinker_done) {
+            // Emit the already-computed Thinker token before stepping Talker so
+            // Talker never waits for an extra Thinker decode before first_audio.
+            if (!thinker_done and !need_thinker_step) {
                 if (next_tok == cfg.im_end_token_id or out_tokens.items.len >= self.max_reply_tokens) {
                     thinker_done = true;
                 } else {
@@ -375,9 +384,7 @@ pub const OmniVoiceSession = struct {
                     } else if (talker_active) {
                         try pending_text_tokens.append(self.allocator, next_tok);
                     }
-
-                    // Advance Thinker by 1 token (on-GPU argmax when native Metal is active).
-                    next_tok = try self.adapter.thinker.forwardDecodeGreedy(next_tok, self.thinker_caches);
+                    need_thinker_step = true;
                 }
             }
 
@@ -453,6 +460,10 @@ pub const OmniVoiceSession = struct {
                     var t_res = try tv.talker.forwardStep(talker_prefill_emb, tcs);
                     defer t_res.logits.deinit();
                     talker_prefilled = true;
+                    if (prof) {
+                        const ms = @as(f64, @floatFromInt(t_turn_start.durationTo(std.Io.Timestamp.now(prof_io.io(), .awake)).toNanoseconds())) / 1e6;
+                        std.log.info("[omni_prof] talker_prefill_done +{d:.1}ms (prefill_len={d})", .{ ms, talker_prefill_emb.shape()[1] });
+                    }
 
                     const logits_slice = try extractLogitsF32(ctx, t_res.logits, talker_logits_f32.?);
                     const c0 = try talker_mod.sampleCodec0(
@@ -468,33 +479,31 @@ pub const OmniVoiceSession = struct {
                         continue;
                     }
                     try c0_history.append(self.allocator, c0);
-                    var feed_tok: ?u32 = null;
-                    var feed_eos = false;
-                    if (pending_text_idx < pending_text_tokens.items.len) {
-                        feed_tok = pending_text_tokens.items[pending_text_idx];
-                        pending_text_idx += 1;
-                    } else if (thinker_done and !talker_eos_fed) {
-                        feed_eos = true;
-                        talker_eos_fed = true;
-                    }
                     if (can_use_raw_talker) {
                         try extractBf16Vec1024(ctx, t_res.last_hidden, &talker_prev_hidden_raw);
                         t_res.last_hidden.deinit();
-                        if (try self.emitTalkerFrameRaw(
+                        if (try self.predictAndEmitAudioRaw(
                             tv.talker,
                             &speech_stream,
                             c0,
                             &talker_prev_hidden_raw,
-                            feed_tok,
-                            feed_eos,
                             callbacks,
-                            &talker_next_in_raw,
+                            &talker_sum_embed_raw,
                         )) {
-                            has_talker_next_in_raw = true;
+                            has_talker_sum_embed_raw = true;
                         } else {
                             talker_active = false;
                         }
                     } else {
+                        var feed_tok: ?u32 = null;
+                        var feed_eos = false;
+                        if (pending_text_idx < pending_text_tokens.items.len) {
+                            feed_tok = pending_text_tokens.items[pending_text_idx];
+                            pending_text_idx += 1;
+                        } else if (thinker_done and !talker_eos_fed) {
+                            feed_eos = true;
+                            talker_eos_fed = true;
+                        }
                         talker_prev_hidden = t_res.last_hidden;
                         talker_next_in = try self.emitTalkerFrame(
                             tv.talker,
@@ -507,13 +516,31 @@ pub const OmniVoiceSession = struct {
                         );
                     }
                     audio_frames += 1;
-                } else if (has_talker_next_in_raw) {
+                } else if (has_talker_sum_embed_raw) {
+                    var feed_tok: ?u32 = null;
+                    var feed_eos = false;
+                    if (pending_text_idx < pending_text_tokens.items.len) {
+                        feed_tok = pending_text_tokens.items[pending_text_idx];
+                        pending_text_idx += 1;
+                    } else if (thinker_done and !talker_eos_fed) {
+                        feed_eos = true;
+                        talker_eos_fed = true;
+                    }
+                    var talker_in_raw: [1024]u16 = undefined;
+                    if (feed_tok != null) {
+                        if (try speech_stream.waitIdle()) |ready_pcm| {
+                            defer self.allocator.free(ready_pcm);
+                            try emitPcm16(self.allocator, ready_pcm, callbacks);
+                        }
+                    }
+                    try self.buildTalkerInputRaw(tv.talker, &talker_sum_embed_raw, feed_tok, feed_eos, &talker_in_raw);
+
                     const logits_buf = talker_logits_f32.?;
-                    if (!try tv.talker.forwardDecodeRaw(&talker_next_in_raw, tcs, &talker_prev_hidden_raw, logits_buf)) {
+                    if (!try tv.talker.forwardDecodeRaw(&talker_in_raw, tcs, &talker_prev_hidden_raw, logits_buf)) {
                         // KV cache reached alloc_seq_len or native fallback needed: convert raw input to MLX once.
-                        has_talker_next_in_raw = false;
+                        has_talker_sum_embed_raw = false;
                         var in_f32: [1024]f32 = undefined;
-                        for (0..1024) |i| in_f32[i] = bf16ToF32(talker_next_in_raw[i]);
+                        for (0..1024) |i| in_f32[i] = bf16ToF32(talker_in_raw[i]);
                         var in_arr = try Array.fromData(self.allocator, f32, &in_f32, &[_]i32{ 1, 1, 1024 });
                         defer in_arr.deinit();
                         talker_next_in = try ops.astype(ctx, in_arr, .bfloat16);
@@ -531,30 +558,23 @@ pub const OmniVoiceSession = struct {
                         continue;
                     }
                     try c0_history.append(self.allocator, c0);
-                    var feed_tok: ?u32 = null;
-                    var feed_eos = false;
-                    if (pending_text_idx < pending_text_tokens.items.len) {
-                        feed_tok = pending_text_tokens.items[pending_text_idx];
-                        pending_text_idx += 1;
-                    } else if (thinker_done and !talker_eos_fed) {
-                        feed_eos = true;
-                        talker_eos_fed = true;
-                    }
-                    if (!try self.emitTalkerFrameRaw(
+                    if (!try self.predictAndEmitAudioRaw(
                         tv.talker,
                         &speech_stream,
                         c0,
                         &talker_prev_hidden_raw,
-                        feed_tok,
-                        feed_eos,
                         callbacks,
-                        &talker_next_in_raw,
+                        &talker_sum_embed_raw,
                     )) {
                         talker_active = false;
                         continue;
                     }
                     audio_frames += 1;
                 } else if (talker_next_in) |*in_emb| {
+                    if (try speech_stream.waitIdle()) |ready_pcm| {
+                        defer self.allocator.free(ready_pcm);
+                        try emitPcm16(self.allocator, ready_pcm, callbacks);
+                    }
                     var t_res = try tv.talker.forwardStep(in_emb.*, tcs);
                     in_emb.deinit();
                     talker_next_in = null;
@@ -597,15 +617,32 @@ pub const OmniVoiceSession = struct {
                     audio_frames += 1;
                 }
             }
+
+            // Drain any completed async Code2Wav steady-state chunk on the main thread.
+            if (try speech_stream.pollReady()) |ready_pcm| {
+                defer self.allocator.free(ready_pcm);
+                try emitPcm16(self.allocator, ready_pcm, callbacks);
+            }
+
+            // Advance Thinker by 1 token after Talker so first_audio is never delayed by an extra Thinker step.
+            if (!thinker_done and need_thinker_step) {
+                next_tok = try self.adapter.thinker.forwardDecodeGreedy(next_tok, self.thinker_caches);
+                need_thinker_step = false;
+            }
         }
 
-        // 5. Flush remaining audio frames from SpeechStream.
+        // 5. Flush in-flight async chunk and remaining audio frames from AsyncSpeechStream.
         if (enable_voice_out and !stopped_for_tool_call) {
-            if (try speech_stream.flush()) |pcm_f32| {
+            if (try speech_stream.waitIdle()) |ready_pcm| {
+                defer self.allocator.free(ready_pcm);
+                try emitPcm16(self.allocator, ready_pcm, callbacks);
+            }
+            if (try speech_stream.flushTail()) |pcm_f32| {
                 defer self.allocator.free(pcm_f32);
                 try emitPcm16(self.allocator, pcm_f32, callbacks);
             }
         }
+        _ = c.c.mlx_clear_cache();
 
         return .{
             .text_tokens = try out_tokens.toOwnedSlice(self.allocator),
@@ -618,7 +655,7 @@ pub const OmniVoiceSession = struct {
     fn emitTalkerFrame(
         self: *OmniVoiceSession,
         talker: *const talker_mod.TalkerModel,
-        speech_stream: *code2wav_mod.SpeechStream,
+        speech_stream: *code2wav_mod.AsyncSpeechStream,
         c0: u32,
         past_hidden: Array,
         next_text_token: ?u32,
@@ -659,28 +696,51 @@ pub const OmniVoiceSession = struct {
         return next_in;
     }
 
-    fn emitTalkerFrameRaw(
+    fn predictAndEmitAudioRaw(
         self: *OmniVoiceSession,
         talker: *const talker_mod.TalkerModel,
-        speech_stream: *code2wav_mod.SpeechStream,
+        speech_stream: *code2wav_mod.AsyncSpeechStream,
         c0: u32,
         past_hidden_bf16: *const [1024]u16,
-        next_text_token: ?u32,
-        feed_tts_eos: bool,
         callbacks: TurnCallbacks,
-        out_next_in_bf16: *[1024]u16,
+        out_sum_embed_bf16: *[1024]u16,
     ) !bool {
         var frame: [16]u32 = undefined;
-        var sum_embed_bf16: [1024]u16 = undefined;
-        if (!talker.code_predictor.predictFrameRaw(past_hidden_bf16, c0, &frame, &sum_embed_bf16)) {
+        const prof = std.c.getenv("DMLX_OMNI_PROFILE") != null;
+        var prof_io = std.Io.Threaded.init_single_threaded;
+        const t0 = if (prof) std.Io.Timestamp.now(prof_io.io(), .awake) else undefined;
+        if (!talker.code_predictor.predictFrameRaw(past_hidden_bf16, c0, &frame, out_sum_embed_bf16)) {
             return false;
         }
-
+        const t1 = if (prof) std.Io.Timestamp.now(prof_io.io(), .awake) else undefined;
         if (try speech_stream.pushFrame(frame)) |pcm_f32| {
             defer self.allocator.free(pcm_f32);
+            const t2 = if (prof) std.Io.Timestamp.now(prof_io.io(), .awake) else undefined;
+            if (prof) {
+                const cp_ms = @as(f64, @floatFromInt(t0.durationTo(t1).toNanoseconds())) / 1e6;
+                const c2w_ms = @as(f64, @floatFromInt(t1.durationTo(t2).toNanoseconds())) / 1e6;
+                var active_b: usize = 0;
+                var cache_b: usize = 0;
+                _ = c.c.mlx_get_active_memory(&active_b);
+                _ = c.c.mlx_get_cache_memory(&cache_b);
+                std.log.info("[omni_prof] cp={d:.1}ms code2wav={d:.1}ms samples={d} active={d}MB cache={d}MB", .{ cp_ms, c2w_ms, pcm_f32.len, active_b / (1024 * 1024), cache_b / (1024 * 1024) });
+            }
             try emitPcm16(self.allocator, pcm_f32, callbacks);
+        } else if (prof) {
+            const cp_ms = @as(f64, @floatFromInt(t0.durationTo(t1).toNanoseconds())) / 1e6;
+            std.log.info("[omni_prof] cp={d:.1}ms (buffered)", .{cp_ms});
         }
+        return true;
+    }
 
+    fn buildTalkerInputRaw(
+        self: *OmniVoiceSession,
+        talker: *const talker_mod.TalkerModel,
+        sum_embed_bf16: *const [1024]u16,
+        next_text_token: ?u32,
+        feed_tts_eos: bool,
+        out_next_in_bf16: *[1024]u16,
+    ) !void {
         var text_add_bf16: *const [1024]u16 = &self.tts_pad_bf16;
         var tok_proj_bf16: [1024]u16 = undefined;
         if (next_text_token) |tid| {
@@ -700,7 +760,6 @@ pub const OmniVoiceSession = struct {
         for (0..1024) |i| {
             out_next_in_bf16[i] = f32ToBf16(bf16ToF32(sum_embed_bf16[i]) + bf16ToF32(text_add_bf16[i]));
         }
-        return true;
     }
 };
 

@@ -56,41 +56,58 @@ const BiasQuantLinear = struct {
 };
 
 const SnakeBeta = struct {
-    alpha: Array,
-    beta: Array,
+    exp_alpha: Array, // [1, 1, C] precomputed exp(alpha)
+    inv_exp_beta: Array, // [1, 1, C] precomputed 1 / (exp(beta) + 1e-9)
 
-    fn load(index: *safetensors_reader.TensorIndex, prefix: []const u8) !SnakeBeta {
+    fn load(ctx: EagerContext, index: *safetensors_reader.TensorIndex, prefix: []const u8) !SnakeBeta {
         var buf: [320]u8 = undefined;
         var a = try loadRequired(index, try std.fmt.bufPrint(&buf, "{s}.alpha", .{prefix}));
-        errdefer a.deinit();
-        const b = try loadRequired(index, try std.fmt.bufPrint(&buf, "{s}.beta", .{prefix}));
-        return .{ .alpha = a, .beta = b };
-    }
+        defer a.deinit();
+        var b = try loadRequired(index, try std.fmt.bufPrint(&buf, "{s}.beta", .{prefix}));
+        defer b.deinit();
 
-    fn deinit(self: *SnakeBeta) void {
-        self.alpha.deinit();
-        self.beta.deinit();
-    }
-
-    /// Input shape: [B, C, L] (channels-first).
-    fn forward(self: *const SnakeBeta, ctx: EagerContext, x: Array) !Array {
-        const ch = self.alpha.shape()[0];
-        var a_3d = try ops.reshape(ctx, self.alpha, &[_]i32{ 1, ch, 1 });
+        const ch = a.shape()[0];
+        var a_3d = try ops.reshape(ctx, a, &[_]i32{ 1, 1, ch });
         defer a_3d.deinit();
-        var b_3d = try ops.reshape(ctx, self.beta, &[_]i32{ 1, ch, 1 });
+        var b_3d = try ops.reshape(ctx, b, &[_]i32{ 1, 1, ch });
         defer b_3d.deinit();
 
         var exp_a_raw = c.c.mlx_array_new();
         try c.check(c.c.mlx_exp(&exp_a_raw, a_3d.inner, ctx.stream.inner));
-        var exp_a = Array.fromHandle(exp_a_raw);
-        defer exp_a.deinit();
+        var exp_alpha = Array.fromHandle(exp_a_raw);
+        errdefer exp_alpha.deinit();
 
         var exp_b_raw = c.c.mlx_array_new();
         try c.check(c.c.mlx_exp(&exp_b_raw, b_3d.inner, ctx.stream.inner));
         var exp_b = Array.fromHandle(exp_b_raw);
         defer exp_b.deinit();
 
-        var xa = try ops.multiply(ctx, x, exp_a);
+        var eps = Array.fromHandle(c.c.mlx_array_new_float(1e-9));
+        defer eps.deinit();
+        var eps_cast = try ops.astype(ctx, eps, exp_b.dtype());
+        defer eps_cast.deinit();
+        var denom = try ops.add(ctx, exp_b, eps_cast);
+        defer denom.deinit();
+        var one = Array.fromHandle(c.c.mlx_array_new_float(1.0));
+        defer one.deinit();
+        var one_cast = try ops.astype(ctx, one, exp_b.dtype());
+        defer one_cast.deinit();
+        var inv_exp_beta = try ops.divide(ctx, one_cast, denom);
+        errdefer inv_exp_beta.deinit();
+
+        try exp_alpha.eval();
+        try inv_exp_beta.eval();
+        return .{ .exp_alpha = exp_alpha, .inv_exp_beta = inv_exp_beta };
+    }
+
+    fn deinit(self: *SnakeBeta) void {
+        self.exp_alpha.deinit();
+        self.inv_exp_beta.deinit();
+    }
+
+    /// Input/output shape: [B, L, C] (channels-last NLC).
+    fn forward(self: *const SnakeBeta, ctx: EagerContext, x: Array) !Array {
+        var xa = try ops.multiply(ctx, x, self.exp_alpha);
         defer xa.deinit();
         var sin_raw = c.c.mlx_array_new();
         try c.check(c.c.mlx_sin(&sin_raw, xa.inner, ctx.stream.inner));
@@ -99,17 +116,8 @@ const SnakeBeta = struct {
 
         var sin2 = try ops.multiply(ctx, sin_xa, sin_xa);
         defer sin2.deinit();
-
-        var eps = Array.fromHandle(c.c.mlx_array_new_float(1e-9));
-        defer eps.deinit();
-        var eps_cast = try ops.astype(ctx, eps, exp_b.dtype());
-        defer eps_cast.deinit();
-
-        var denom = try ops.add(ctx, exp_b, eps_cast);
-        defer denom.deinit();
-        var scaled = try ops.divide(ctx, sin2, denom);
+        var scaled = try ops.multiply(ctx, sin2, self.inv_exp_beta);
         defer scaled.deinit();
-
         return ops.add(ctx, x, scaled);
     }
 };
@@ -142,16 +150,14 @@ const CausalConv1d = struct {
         self.bias.deinit();
     }
 
-    /// Input/output shape: [B, C, L].
-    fn forward(self: *const CausalConv1d, ctx: EagerContext, x: Array) !Array {
+    /// Input/output shape: [B, L, C] (channels-last NLC).
+    fn forward(self: *const CausalConv1d, ctx: EagerContext, x_nlc: Array) !Array {
         const eff_k = (self.kernel_sz - 1) * self.dilation + 1;
         const left_pad = eff_k - self.stride;
 
-        var x_nlc = try shape_mod.transposeAxes(ctx, x, &[_]i32{ 0, 2, 1 });
-        defer x_nlc.deinit();
-
-        var padded: Array = undefined;
-        if (left_pad > 0) {
+        var padded: ?Array = null;
+        defer if (padded) |*p| p.deinit();
+        const conv_in = if (left_pad > 0) blk: {
             var zero_val = Array.fromHandle(c.c.mlx_array_new_float(0.0));
             defer zero_val.deinit();
             var zero_cast = try ops.astype(ctx, zero_val, x_nlc.dtype());
@@ -162,19 +168,15 @@ const CausalConv1d = struct {
             var pad_raw = c.c.mlx_array_new();
             try c.check(c.c.mlx_pad(&pad_raw, x_nlc.inner, &axes, 1, &low, 1, &high, 1, zero_cast.inner, "constant", ctx.stream.inner));
             padded = Array.fromHandle(pad_raw);
-        } else {
-            padded = try ops.reshape(ctx, x_nlc, x_nlc.shape());
-        }
-        defer padded.deinit();
+            break :blk padded.?;
+        } else x_nlc;
 
         var conv_raw = c.c.mlx_array_new();
-        try c.check(c.c.mlx_conv1d(&conv_raw, padded.inner, self.weight.inner, self.stride, 0, self.dilation, self.groups, ctx.stream.inner));
+        try c.check(c.c.mlx_conv1d(&conv_raw, conv_in.inner, self.weight.inner, self.stride, 0, self.dilation, self.groups, ctx.stream.inner));
         var conv_out = Array.fromHandle(conv_raw);
         defer conv_out.deinit();
 
-        var with_bias = try ops.add(ctx, conv_out, self.bias);
-        defer with_bias.deinit();
-        return shape_mod.transposeAxes(ctx, with_bias, &[_]i32{ 0, 2, 1 });
+        return ops.add(ctx, conv_out, self.bias);
     }
 };
 
@@ -197,33 +199,28 @@ const CausalTransConv1d = struct {
         self.bias.deinit();
     }
 
-    /// Input/output shape: [B, C, L].
-    fn forward(self: *const CausalTransConv1d, ctx: EagerContext, x: Array) !Array {
-        var x_nlc = try shape_mod.transposeAxes(ctx, x, &[_]i32{ 0, 2, 1 });
-        defer x_nlc.deinit();
-
+    /// Input/output shape: [B, L, C] (channels-last NLC).
+    fn forward(self: *const CausalTransConv1d, ctx: EagerContext, x_nlc: Array) !Array {
         var out_raw = c.c.mlx_array_new();
         try c.check(c.c.mlx_conv_transpose1d(&out_raw, x_nlc.inner, self.weight.inner, self.stride, 0, 1, 0, 1, ctx.stream.inner));
         var conv_out = Array.fromHandle(out_raw);
         defer conv_out.deinit();
 
         var with_bias = try ops.add(ctx, conv_out, self.bias);
-        defer with_bias.deinit();
 
         const right_pad = self.kernel_sz - self.stride;
-        const s = with_bias.shape();
         if (right_pad > 0) {
-            var trimmed = try shape_mod.slice(
+            defer with_bias.deinit();
+            const s = with_bias.shape();
+            return shape_mod.slice(
                 ctx,
                 with_bias,
                 &[_]i32{ 0, 0, 0 },
                 &[_]i32{ s[0], s[1] - right_pad, s[2] },
                 &[_]i32{ 1, 1, 1 },
             );
-            defer trimmed.deinit();
-            return shape_mod.transposeAxes(ctx, trimmed, &[_]i32{ 0, 2, 1 });
         }
-        return shape_mod.transposeAxes(ctx, with_bias, &[_]i32{ 0, 2, 1 });
+        return with_bias;
     }
 };
 
@@ -260,12 +257,11 @@ const ConvNeXtBlock = struct {
         self.gamma.deinit();
     }
 
-    fn forward(self: *const ConvNeXtBlock, ctx: EagerContext, x: Array) !Array {
-        var h = try self.dwconv.forward(ctx, x);
+    /// Input/output shape: [B, L, C] (channels-last NLC).
+    fn forward(self: *const ConvNeXtBlock, ctx: EagerContext, x_nlc: Array) !Array {
+        var h = try self.dwconv.forward(ctx, x_nlc);
         defer h.deinit();
-        var ht = try shape_mod.transposeAxes(ctx, h, &[_]i32{ 0, 2, 1 });
-        defer ht.deinit();
-        var n = try fast_mod.layerNorm(ctx, ht, self.norm_w, self.norm_b, 1e-6);
+        var n = try fast_mod.layerNorm(ctx, h, self.norm_w, self.norm_b, 1e-6);
         defer n.deinit();
         var p1 = try self.pwconv1.apply(ctx, n);
         defer p1.deinit();
@@ -275,9 +271,7 @@ const ConvNeXtBlock = struct {
         defer p2.deinit();
         var scaled = try ops.multiply(ctx, p2, self.gamma);
         defer scaled.deinit();
-        var back = try shape_mod.transposeAxes(ctx, scaled, &[_]i32{ 0, 2, 1 });
-        defer back.deinit();
-        return ops.add(ctx, x, back);
+        return ops.add(ctx, x_nlc, scaled);
     }
 };
 
@@ -287,13 +281,13 @@ const DecoderResUnit = struct {
     act2: SnakeBeta,
     conv2: CausalConv1d,
 
-    fn load(index: *safetensors_reader.TensorIndex, prefix: []const u8, dilation: i32) !DecoderResUnit {
+    fn load(ctx: EagerContext, index: *safetensors_reader.TensorIndex, prefix: []const u8, dilation: i32) !DecoderResUnit {
         var buf: [320]u8 = undefined;
-        var act1 = try SnakeBeta.load(index, try std.fmt.bufPrint(&buf, "{s}.act1", .{prefix}));
+        var act1 = try SnakeBeta.load(ctx, index, try std.fmt.bufPrint(&buf, "{s}.act1", .{prefix}));
         errdefer act1.deinit();
         var conv1 = try CausalConv1d.load(index, try std.fmt.bufPrint(&buf, "{s}.conv1", .{prefix}), 7, dilation, 1, 1);
         errdefer conv1.deinit();
-        var act2 = try SnakeBeta.load(index, try std.fmt.bufPrint(&buf, "{s}.act2", .{prefix}));
+        var act2 = try SnakeBeta.load(ctx, index, try std.fmt.bufPrint(&buf, "{s}.act2", .{prefix}));
         errdefer act2.deinit();
         const conv2 = try CausalConv1d.load(index, try std.fmt.bufPrint(&buf, "{s}.conv2", .{prefix}), 1, 1, 1, 1);
         return .{ .act1 = act1, .conv1 = conv1, .act2 = act2, .conv2 = conv2 };
@@ -324,9 +318,9 @@ const DecoderBlock = struct {
     up_conv: CausalTransConv1d,
     res_units: [3]DecoderResUnit,
 
-    fn load(index: *safetensors_reader.TensorIndex, decoder_idx: usize, upsample_rate: i32) !DecoderBlock {
+    fn load(ctx: EagerContext, index: *safetensors_reader.TensorIndex, decoder_idx: usize, upsample_rate: i32) !DecoderBlock {
         var buf: [320]u8 = undefined;
-        var snake = try SnakeBeta.load(index, try std.fmt.bufPrint(&buf, "code2wav.decoder.{d}.block.0", .{decoder_idx}));
+        var snake = try SnakeBeta.load(ctx, index, try std.fmt.bufPrint(&buf, "code2wav.decoder.{d}.block.0", .{decoder_idx}));
         errdefer snake.deinit();
         var up_conv = try CausalTransConv1d.load(index, try std.fmt.bufPrint(&buf, "code2wav.decoder.{d}.block.1", .{decoder_idx}), 2 * upsample_rate, upsample_rate);
         errdefer up_conv.deinit();
@@ -335,7 +329,7 @@ const DecoderBlock = struct {
         var built: usize = 0;
         errdefer for (res_units[0..built]) |*r| r.deinit();
         for (0..3) |ri| {
-            res_units[ri] = try DecoderResUnit.load(index, try std.fmt.bufPrint(&buf, "code2wav.decoder.{d}.block.{d}", .{ decoder_idx, ri + 2 }), dilations[ri]);
+            res_units[ri] = try DecoderResUnit.load(ctx, index, try std.fmt.bufPrint(&buf, "code2wav.decoder.{d}.block.{d}", .{ decoder_idx, ri + 2 }), dilations[ri]);
             built += 1;
         }
         return .{ .snake = snake, .up_conv = up_conv, .res_units = res_units };
@@ -570,11 +564,11 @@ pub const Code2WavModel = struct {
         var built_dec: usize = 0;
         errdefer for (dec_blocks[0..built_dec]) |*b| b.deinit();
         for (0..4) |i| {
-            dec_blocks[i] = try DecoderBlock.load(index, i + 1, rates[i]);
+            dec_blocks[i] = try DecoderBlock.load(ctx, index, i + 1, rates[i]);
             built_dec += 1;
         }
 
-        var dec_snake = try SnakeBeta.load(index, "code2wav.decoder.5");
+        var dec_snake = try SnakeBeta.load(ctx, index, "code2wav.decoder.5");
         errdefer dec_snake.deinit();
         const dec_out = try CausalConv1d.load(index, "code2wav.decoder.6", 7, 1, 1, 1);
 
@@ -667,11 +661,8 @@ pub const Code2WavModel = struct {
             h = next;
         }
 
-        var pre_out = try fast_mod.rmsNorm(self.ctx, h, self.pre_norm, self.cfg.rms_norm_eps);
+        var cur = try fast_mod.rmsNorm(self.ctx, h, self.pre_norm, self.cfg.rms_norm_eps); // [1, L, H] NLC
         h.deinit();
-        defer pre_out.deinit();
-
-        var cur = try shape_mod.transposeAxes(self.ctx, pre_out, &[_]i32{ 0, 2, 1 }); // [1, H, L]
         errdefer cur.deinit();
 
         for (0..2) |i| {
@@ -760,5 +751,167 @@ pub const SpeechStream = struct {
         const out = try self.allocator.dupe(f32, valid);
         self.emitted_frames = end_frame;
         return out;
+    }
+};
+
+const AsyncWorkerState = struct {
+    allocator: std.mem.Allocator,
+    model: *const Code2WavModel,
+    thread: ?std.Thread = null,
+    // 0 = idle, 1 = pending, 2 = done, 3 = stop
+    state: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    job_frames: ?[][16]u32 = null,
+    job_skip_samples: usize = 0,
+    result_pcm: ?[]f32 = null,
+    result_err: ?anyerror = null,
+
+    const IDLE: u32 = 0;
+    const PENDING: u32 = 1;
+    const DONE: u32 = 2;
+    const STOP: u32 = 3;
+
+    fn workerLoop(self: *AsyncWorkerState) void {
+        while (true) {
+            const st = self.state.load(.acquire);
+            if (st == STOP) return;
+            if (st != PENDING) {
+                std.Thread.yield() catch {};
+                continue;
+            }
+            const frames = self.job_frames.?;
+            const skip = self.job_skip_samples;
+            const res = self.model.decodeFrames(frames);
+            self.allocator.free(frames);
+            self.job_frames = null;
+
+            if (res) |full_pcm| {
+                defer self.allocator.free(full_pcm);
+                const valid = if (skip < full_pcm.len) full_pcm[skip..] else &[_]f32{};
+                if (self.allocator.dupe(f32, valid)) |out| {
+                    self.result_pcm = out;
+                    self.result_err = null;
+                } else |err| {
+                    self.result_pcm = null;
+                    self.result_err = err;
+                }
+            } else |err| {
+                self.result_pcm = null;
+                self.result_err = err;
+            }
+            self.state.store(DONE, .release);
+        }
+    }
+};
+
+/// Overlapped Code2Wav vocoder stream: decodes the 2-frame first chunk synchronously
+/// for minimal `first_audio` latency, then dispatches 25-frame steady-state chunks to a
+/// background worker thread so Native Metal Talker/CodePredictor decode never stalls.
+pub const AsyncSpeechStream = struct {
+    stream: SpeechStream,
+    worker: ?*AsyncWorkerState = null,
+
+    pub fn init(allocator: std.mem.Allocator, model: *const Code2WavModel) AsyncSpeechStream {
+        return .{ .stream = SpeechStream.init(allocator, model) };
+    }
+
+    pub fn deinit(self: *AsyncSpeechStream) void {
+        if (self.worker) |w| {
+            w.state.store(AsyncWorkerState.STOP, .release);
+            if (w.thread) |th| th.join();
+            if (w.job_frames) |jf| w.allocator.free(jf);
+            if (w.result_pcm) |pcm| w.allocator.free(pcm);
+            self.stream.allocator.destroy(w);
+            self.worker = null;
+        }
+        self.stream.deinit();
+    }
+
+    fn ensureWorker(self: *AsyncSpeechStream) !*AsyncWorkerState {
+        if (self.worker) |w| return w;
+        const w = try self.stream.allocator.create(AsyncWorkerState);
+        errdefer self.stream.allocator.destroy(w);
+        w.* = .{
+            .allocator = self.stream.allocator,
+            .model = self.stream.model,
+        };
+        w.thread = try std.Thread.spawn(.{}, AsyncWorkerState.workerLoop, .{w});
+        self.worker = w;
+        return w;
+    }
+
+    /// Non-blocking poll for a completed steady-state chunk.
+    pub fn pollReady(self: *AsyncSpeechStream) !?[]f32 {
+        const w = self.worker orelse return null;
+        if (w.state.load(.acquire) != AsyncWorkerState.DONE) return null;
+        return self.takeDone(w);
+    }
+
+    /// Wait until any in-flight Code2Wav job finishes and return its PCM (if any).
+    /// Must be called before main-thread MLX ops so MLX is never accessed concurrently.
+    pub fn waitIdle(self: *AsyncSpeechStream) !?[]f32 {
+        const w = self.worker orelse return null;
+        while (true) {
+            const st = w.state.load(.acquire);
+            if (st == AsyncWorkerState.IDLE) return null;
+            if (st == AsyncWorkerState.DONE) return self.takeDone(w);
+            std.Thread.yield() catch {};
+        }
+    }
+
+    fn takeDone(self: *AsyncSpeechStream, w: *AsyncWorkerState) !?[]f32 {
+        _ = self;
+        const pcm = w.result_pcm;
+        const err = w.result_err;
+        w.result_pcm = null;
+        w.result_err = null;
+        w.state.store(AsyncWorkerState.IDLE, .release);
+        if (err) |e| {
+            if (pcm) |p| w.allocator.free(p);
+            return e;
+        }
+        return pcm;
+    }
+
+    /// Push one codec frame. First chunk (2 frames) runs synchronously; subsequent
+    /// 25-frame chunks run asynchronously on the background worker thread.
+    pub fn pushFrame(self: *AsyncSpeechStream, frame: [16]u32) !?[]f32 {
+        try self.stream.frames.append(self.stream.allocator, frame);
+        const is_first = self.stream.emitted_frames == 0;
+        const target = if (is_first) self.stream.first_chunk_frames else self.stream.steady_chunk_frames;
+        if (self.stream.frames.items.len - self.stream.emitted_frames < target) {
+            return try self.pollReady();
+        }
+        if (is_first) {
+            return try self.stream.decodeUpTo(self.stream.frames.items.len);
+        }
+
+        // Steady-state chunk: drain any previous in-flight chunk first, then launch async.
+        const prev_pcm = try self.waitIdle();
+        const start = self.stream.emitted_frames;
+        const end_frame = self.stream.frames.items.len;
+        const ctx_start = start -| self.stream.left_context_frames;
+        const ctx_frames = start - ctx_start;
+        self.stream.emitted_frames = end_frame;
+
+        const w = self.ensureWorker() catch {
+            // Fallback to synchronous decode if thread spawn fails.
+            const full_pcm = try self.stream.model.decodeFrames(self.stream.frames.items[ctx_start..end_frame]);
+            defer self.stream.allocator.free(full_pcm);
+            const skip = ctx_frames * samples_per_frame;
+            const valid = if (skip < full_pcm.len) full_pcm[skip..] else &[_]f32{};
+            const cur_pcm = try self.stream.allocator.dupe(f32, valid);
+            if (prev_pcm) |pp| self.stream.allocator.free(pp);
+            return cur_pcm;
+        };
+
+        const owned = try self.stream.allocator.dupe([16]u32, self.stream.frames.items[ctx_start..end_frame]);
+        w.job_frames = owned;
+        w.job_skip_samples = ctx_frames * samples_per_frame;
+        w.state.store(AsyncWorkerState.PENDING, .release);
+        return prev_pcm;
+    }
+
+    pub fn flushTail(self: *AsyncSpeechStream) !?[]f32 {
+        return try self.stream.flush();
     }
 };
