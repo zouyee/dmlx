@@ -145,16 +145,8 @@ pub const Qwen3OmniAdapter = struct {
                 std.log.warn("[qwen3_omni] preload AudioTower skipped ({s})", .{@errorName(err)});
             }
         }
-        if (self.vision_tower == null) {
-            if (vision_tower_mod.VisionTower.load(self.allocator, self.thinker.ctx, &index, self.thinker.cfg.vision)) |vt| {
-                self.vision_tower = vt;
-                std.log.info("[qwen3_omni] preloaded VisionTower ({d} blocks + 3 DeepStack mergers)", .{
-                    self.thinker.cfg.vision.depth,
-                });
-            } else |err| {
-                std.log.warn("[qwen3_omni] preload VisionTower skipped ({s})", .{@errorName(err)});
-            }
-        }
+        // Keep VisionTower (~1.3 GB) lazy-loaded on first image frame so voice-only
+        // sessions stay comfortably inside Metal working set on 48 GB Macs.
         if (self.talker == null) {
             if (talker_mod.TalkerModel.load(self.allocator, self.thinker.ctx, &index, self.thinker.cfg.talker, gs, bits)) |tk| {
                 self.talker = tk;

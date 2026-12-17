@@ -722,7 +722,7 @@ pub const Code2WavModel = struct {
 pub const SpeechStream = struct {
     allocator: std.mem.Allocator,
     model: *const Code2WavModel,
-    first_chunk_frames: usize = 5,
+    first_chunk_frames: usize = 3,
     steady_chunk_frames: usize = 25,
     left_context_frames: usize = 25,
     frames: std.ArrayList([16]u32) = .empty,

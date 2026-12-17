@@ -806,6 +806,7 @@ pub const TalkerModel = struct {
     native_engine: ?*omni_metal.Qwen3OmniTalkerNativeEngine = null,
     native_hidden_buf: ?[]u16 = null,
     native_logits_buf: ?[]u16 = null,
+    kv_synced_offset: usize = std.math.maxInt(usize),
 
     pub fn load(
         allocator: std.mem.Allocator,
@@ -992,7 +993,7 @@ pub const TalkerModel = struct {
     }
 
     pub fn forwardStep(
-        self: *const TalkerModel,
+        self: *TalkerModel,
         inputs_embeds: Array,
         caches: []KVCacheStrategy,
     ) !struct { logits: Array, last_hidden: Array } {
@@ -1004,7 +1005,7 @@ pub const TalkerModel = struct {
             {
                 const sc0: *kvcache.StandardKVCache = @ptrCast(@alignCast(caches[0].ptr));
                 const pos = sc0.offset;
-                if (pos < sc0.max_seq_len) {
+                if (pos < sc0.alloc_seq_len) {
                     var in_bf16 = if (inputs_embeds.dtype() == .bfloat16)
                         inputs_embeds
                     else
@@ -1012,15 +1013,20 @@ pub const TalkerModel = struct {
                     const owns_in = (inputs_embeds.dtype() != .bfloat16);
                     defer if (owns_in) in_bf16.deinit();
 
-                    const v = c.c.mlx_vector_array_new();
-                    defer _ = c.c.mlx_vector_array_free(v);
-                    _ = c.c.mlx_vector_array_append_value(v, in_bf16.inner);
-                    for (caches) |*layer_c| {
-                        const sc: *kvcache.StandardKVCache = @ptrCast(@alignCast(layer_c.ptr));
-                        _ = c.c.mlx_vector_array_append_value(v, sc.keys.inner);
-                        _ = c.c.mlx_vector_array_append_value(v, sc.values.inner);
+                    const need_kv_sync = (pos != self.kv_synced_offset);
+                    if (need_kv_sync) {
+                        const v = c.c.mlx_vector_array_new();
+                        defer _ = c.c.mlx_vector_array_free(v);
+                        _ = c.c.mlx_vector_array_append_value(v, in_bf16.inner);
+                        for (caches) |*layer_c| {
+                            const sc: *kvcache.StandardKVCache = @ptrCast(@alignCast(layer_c.ptr));
+                            _ = c.c.mlx_vector_array_append_value(v, sc.keys.inner);
+                            _ = c.c.mlx_vector_array_append_value(v, sc.values.inner);
+                        }
+                        try c.check(c.c.mlx_eval(v));
+                    } else {
+                        try c.check(c.c.mlx_array_eval(in_bf16.inner));
                     }
-                    try c.check(c.c.mlx_eval(v));
 
                     var kv_views: [32]omni_metal.Qwen3OmniKvView = undefined;
                     for (caches, 0..) |*layer_c, i| {
@@ -1029,7 +1035,7 @@ pub const TalkerModel = struct {
                             .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(sc.keys.inner)),
                             .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(sc.values.inner)),
                             .slab_nbytes = c.c.mlx_array_nbytes(sc.keys.inner),
-                            .kv_cap = @intCast(sc.max_seq_len),
+                            .kv_cap = @intCast(sc.alloc_seq_len),
                         };
                     }
 
@@ -1048,6 +1054,7 @@ pub const TalkerModel = struct {
                             const sc: *kvcache.StandardKVCache = @ptrCast(@alignCast(layer_c.ptr));
                             sc.offset = pos + 1;
                         }
+                        self.kv_synced_offset = pos + 1;
                         const h_shape = [_]c_int{ 1, 1, 1024 };
                         const l_shape = [_]c_int{ 1, 1, @intCast(self.cfg.vocab_size) };
                         const h_arr = Array.fromHandle(c.c.mlx_array_new_data(h_buf.ptr, &h_shape, 3, c.c.MLX_BFLOAT16));
@@ -1058,6 +1065,8 @@ pub const TalkerModel = struct {
                 }
             }
         }
+
+        self.kv_synced_offset = std.math.maxInt(usize);
 
         var h = inputs_embeds;
         var owns_h = false;
