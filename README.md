@@ -12,10 +12,11 @@ A Zig inference runtime for Apple Silicon, built for model-specific speculative 
 
 `dmlx` runs local language models through a Zig-controlled serving and inference stack backed by Apple MLX, custom Metal kernels, and a separate native path for SSD-streamed MoE models.
 
-Its three flagship paths are:
+Its four flagship paths are:
 
-- **Qwen4-35B-A3B-4bit + DFlash2 + ANE** *(v0.0.11)* — 40-layer hybrid GDN / FullAttn+QSA / 256-expert top-8 MoE with 11.5 GB PLE tables streamed off-GPU via 12-thread CPU `pread` (7.59–8.55 GB peak RSS), native Metal verify + fused single-CB DFlash2 speculative decoding (**159.13 tok/s** GMean), and 3-engine resident ANE + QSA long-context prefill (**1,165.94 tok/s** 2K / 1.95 s · **1,207.02 tok/s** 8K / 7.57 s, +38.6% over baseline).
-- **Qwen3.8-27B-4bit + DFlash2 / MTP + ANE** *(v0.0.11)* — model-specific speculative decoding (**44.80 tok/s** 4-case DFlash2 GMean: 2K greedy 50.30 · short greedy 46.99 · short sampled 41.80 · 8K sampled 40.76) with WK=8 / BN=32 native Metal verify (`76.12 ms/round`) and 48K auto-widening drafter vocab tier, plus two-step ANE split prefill (**339.85 tok/s** 2K/8K GMean: 2K 351.69 tok/s / 6.70 s · 8K 328.41 tok/s / 27.04 s at 17.10 GB RSS), LoRA load-time merge, and end-to-end bf16 vision with MRoPE.
+- **Qwen3-Omni-30B-A3B-4bit Native Realtime** *(v0.0.14)* — single-model full-duplex Audio-in + Vision-in + 24 kHz Voice-out + `<tool_call>` engine over OpenAI `/v1/realtime` (48L MoE Thinker + 32L AudioTower + 27L DeepStack/3D-MRoPE VisionTower + 20L MoE Talker + Q4 CodePredictor + NLC zero-transpose Code2Wav in native Metal): **90.4 ms** median first-audio latency (`89.3 ms` mean), **41.1 ms** barge-in cancellation, and flat **21.5–22.5 GiB** footprint across 100+ multi-modal turns (+0.0 MB drift, 0 OOM).
+- **Qwen4-35B-A3B-4bit + DFlash2 + ANE + MFlashKV** *(v0.0.11–v0.0.14)* — 40-layer hybrid GDN / FullAttn+QSA / 256-expert top-8 MoE with 11.5 GB PLE tables streamed off-GPU via 12-thread CPU `pread` (7.59–8.55 GB peak RSS), native Metal verify + fused single-CB DFlash2 (**159.13 tok/s** GMean; **138.7 tok/s** 2-req pair-batch), Macro-Chunk-256 + 3-engine ANE prefill (**1,165.9 / 1,207.0 tok/s** 2K/8K, `-16.5%` cold prefill), Hadamard+INT8 KV, and Apple-MFlashKV SSD-tiered 16K context.
+- **Qwen3.8-27B-4bit + DSpine / DFlash2 / MTP + ANE + MFlashKV** *(v0.0.11–v0.0.14)* — model-specific speculative decoding (**56.35 tok/s** lossless single-CB Metal; **62.49 tok/s** 2-req DSpine pair-batch), two-step ANE split prefill (**339.85 tok/s** 2K/8K GMean at 17.10 GB RSS), Hadamard+INT8 KV, Apple-MFlashKV SSD-tiered 16K context, LoRA load-time merge, and bf16 vision with MRoPE.
 - **DeepSeek V4 Flash + native expert streaming** — a 284B-parameter MoE checkpoint running within a 48GB unified-memory budget by keeping a bounded expert hot set in RAM and reading cold experts from SSD.
 
 > **Project status:** experimental. The flagship configurations below are benchmarked and exercised regularly. Other registered model architectures are compatibility paths, not equivalent claims of production readiness.
@@ -68,8 +69,10 @@ The MLX-backed path still depends on `mlx-c`; “Zig-controlled” does not mean
 
 | Path | Execution | Best for | Status |
 |---|---|---|---|
-| Qwen4-35B-A3B-4bit + DFlash2 + ANE | Zig runtime + `mlx-c` + Metal + 3-engine ANE + CPU `pread` PLE | High-speed local MoE decode (159.13 tok/s GMean), low-RSS (7.6–8.6 GB), 3-engine ANE+QSA long prefill (1,186 tok/s) | **Flagship / benchmarked (v0.0.11)** |
-| Qwen3.8-27B-4bit + DFlash2 / MTP + ANE | Zig runtime + `mlx-c` + custom Metal kernels + ANE split | Agent-harness serving, fast local 27B dense decode (44.80 tok/s) & 2K/8K ANE prefill (339.85 tok/s) | **Flagship / benchmarked (v0.0.11)** |
+| Qwen3-Omni-30B-A3B-4bit | Zig runtime + single-CB Native Metal (Thinker + Talker + CodePredictor + NLC Code2Wav) | Local full-duplex Realtime voice + vision + desktop tool calling (`90.4 ms` first-audio, `41.1 ms` barge-in) | **Flagship / benchmarked (v0.0.14)** |
+| Qwen4-35B-A3B-4bit + DFlash2 + ANE + MFlashKV | Zig runtime + `mlx-c` + Metal + 3-engine ANE + CPU `pread` PLE + SSD KV | High-speed local MoE decode (`159.13 tok/s` GMean), low-RSS (`7.6–8.6 GB`), Macro-Chunk-256 + ANE prefill | **Flagship / benchmarked (v0.0.14)** |
+| Qwen3.8-27B-4bit + DSpine / DFlash2 / MTP + ANE + MFlashKV | Zig runtime + `mlx-c` + custom Metal kernels + ANE split + SSD KV | Agent-harness serving, fast local 27B dense decode (`56.35 tok/s` single / `62.49 tok/s` pair) & 16K SSD KV | **Flagship / benchmarked (v0.0.14)** |
+| Inkling-2-Mini-4bit + DFlash2 + ANE + MFlashKV | Zig runtime + single-CB Native Metal + resident ANE + SSD KV | Fast local MoE decode (`60.64 tok/s` lossless single / `72.63 tok/s` pair) & Macro-Chunk-256 prefill | **Flagship / benchmarked (v0.0.14)** |
 | DeepSeek V4 Flash | Native engine + packed SSD-streamed experts | Running a 284B MoE model under a 48GB memory budget | **Flagship / benchmarked** |
 | Llama-like, Mistral, Qwen2/3, Gemma, GLM-4, Phi/Phi-3, LLaVA, GLM-5 Next | MLX-backed registry adapters | Compatibility and development | **Implemented / model-dependent** |
 | n-gram speculation, PLD, EAGLE, DSpark and alternate Metal paths | Mixed | Kernel and decoding experiments | **Experimental** |
@@ -96,8 +99,10 @@ Measured on an Apple M4 Pro with 48GB unified memory; see
 
 | Model | Memory needed | Measured speed | Notes |
 |---|---:|---:|---|
-| Qwen4-35B-A3B-4bit + DFlash2 + ANE | ~7.59–8.55 GB server RSS (11.5 GB PLE via CPU `pread`) | **159.13 tok/s** decode GMean · **1,165.9 / 1,207.0 tok/s** 2K/8K prefill | v0.0.11 (`qwen4_verify` + 3-engine ANE + QSA prefill) |
-| Qwen3.8-27B-4bit + DFlash2 / MTP + ANE | ~17.10 GB RSS (fits in 48GB) | **44.80 tok/s** 4-case decode GMean (2K greedy 50.30) · **351.7 / 328.4 tok/s** 2K/8K prefill | v0.0.11 (`qwen38_verify` WK=8/BN=32 + 48K vocab tier + ANE split) |
+| Qwen3-Omni-30B-A3B-4bit (Native Realtime) | ~21.5–22.5 GiB unified memory | **90.4 ms** median first-audio · **41.1 ms** barge-in | v0.0.14 (single-model Audio+Vision+Voice over `/v1/realtime`; 100+ turn zero-leak soak) |
+| Qwen4-35B-A3B-4bit + DFlash2 + ANE | ~7.59–8.55 GB server RSS (11.5 GB PLE via CPU `pread`) | **159.13 tok/s** decode GMean · **138.7 tok/s** 2-req pair · **1,165.9 / 1,207.0 tok/s** 2K/8K prefill | v0.0.14 (`qwen4_verify` + Macro-Chunk-256 + Hadamard INT8 KV + MFlashKV 16K) |
+| Qwen3.8-27B-4bit + DSpine / DFlash2 + ANE | ~17.10–19.35 GB RSS (fits in 48GB) | **56.35 tok/s** lossless single · **62.49 tok/s** 2-req DSpine · **351.7 / 328.4 tok/s** 2K/8K prefill | v0.0.14 (`qwen38_verify` + Hadamard INT8 KV + MFlashKV 16K) |
+| Inkling-2-Mini-4bit + DFlash2 + ANE | ~17.98 GB RSS | **60.64 tok/s** lossless single · **72.63 tok/s** 2-req pair | v0.0.14 (`inkling2_verify` + Macro-Chunk-256 + MFlashKV 16K) |
 | DeepSeek V4 Flash 4bit (284B MoE) | ~20.3GiB RSS + SSD for cold experts | **1.24 tok/s** effective completion | 284B model under a 48GB budget via expert streaming |
 | Llama / Mistral / Qwen2/3 / Gemma / GLM / Phi registry models | model-dependent | compatibility paths | see [Choose a path](#choose-a-path) |
 
@@ -176,6 +181,18 @@ zig build -Doptimize=ReleaseFast
 ```
 
 The binary is written to `zig-out/bin/dmlx`.
+
+### Serve Qwen3-Omni-30B-A3B (Realtime Audio + Vision + Voice) *(new in v0.0.14)*
+
+```bash
+./zig-out/bin/dmlx serve \
+  --model ~/models/Qwen3-Omni-30B-A3B-Instruct-4bit \
+  --port 8080
+```
+
+- **One model, full-duplex**: serves OpenAI `WS /v1/realtime` (GA protocol) plus `POST /v1/chat/completions` and `POST /v1/responses` from a single resident 4-bit checkpoint — no separate Whisper STT or external TTS daemon required.
+- **Sub-100ms native Metal pipeline**: zero-MLX Metal Thinker + Talker + Q4 CodePredictor + NLC zero-transpose Code2Wav (`90.4 ms` median first-audio latency, `41.1 ms` barge-in cancellation on Apple M4 Pro 48 GB).
+- **Soak-tested for desktop agents**: persistent `OmniGpuWorker` & `SharedCode2WavWorker` eliminate Apple Silicon 32-`MTLCommandQueue` exhaustion and KV slice leaks (`21.5–22.5 GiB` flat across 100+ multi-modal turns, `8192`-token KV window, 1fps screen-frame note deduplication, native Qwen3 JSON `<tool_call>`).
 
 ### Serve Qwen4-35B-A3B with DFlash2 + ANE *(new in v0.0.9)*
 
@@ -341,6 +358,27 @@ reasoning/encrypted-content fields.
 
 Benchmark claims in this README are deliberately narrow. Each result names its model, hardware, content mode, and raw artifact. Do not compare results across different prompt templates, thinking modes, sampling settings, cache states, or metric definitions.
 
+### Qwen3-Omni-30B-A3B Native Realtime (v0.0.14, Apple M4 Pro 48GB)
+
+Single-machine measurements on Apple M4 Pro (48 GB unified memory, 273 GB/s), `Qwen3-Omni-30B-A3B-Instruct-4bit`, OpenAI `WS /v1/realtime` GA protocol:
+
+| Metric | Before | v0.0.14 | Delta / Notes |
+|---|---:|---:|---|
+| Realtime `first_audio_ms` (median / mean) | `331.7 ms` | **`90.4 ms` / `89.3 ms`** | **3.67× faster** (`331.7 -> 175.1 -> 168.9 -> 90.4 ms`, commits `903eda3`, `4ff6f02`, `7718f90`, `db4cec0`) |
+| Barge-in `response.cancel` latency | `2,851.9 ms` | **`41.1 ms`** | **69× faster** via per-step `TurnCallbacks.on_poll` (`1c21161`) |
+| 100+ multi-modal turn soak memory | OOM at turn ~28 | **`21.5–22.5 GiB` (+0.0 MB drift)** | 0 OOM across 100+ turns, 13 WS sessions, 16 HTTP requests (`95de3ee`) |
+| Live desktop agent E2E (Freefall 1fps + voice) | — | **6/6 steps PASS** | `first_text ~68–82 ms`, `first_audio ~94–114 ms`, live barge-in `82.6 ms` (`ee4ce92`) |
+
+### Apple-MFlashKV 16K Paged & NVMe SSD Tiered KV (v0.0.13, Apple M4 Pro 48GB)
+
+Cold-start 16K context (`T=0.0`, `DMLX_*_PAGED_KV=1`), 6/6 Needle recall PASS, and Rex `pi` Coding Agent E2E (`refactor_csv_pipeline`):
+
+| Model | Baseline Native | Paged RAM (`0 SSD`) | Forced-Cold SSD | `pi` Agent E2E |
+|---|---:|---:|---:|---|
+| **Qwen4-35B-A3B-4bit** | `61.12 tok/s` | **`61.02 tok/s` (99.8%)** | **`41.84 tok/s`** *(259 MB SSD)* | PASS 1/1 in `27.87 s` (`9.62 GB` RSS) |
+| **Qwen3.8-27B-4bit** | `55.65 tok/s` | **`54.34 tok/s` (97.6%)** | **`39.14 tok/s`** *(928 MB SSD)* | PASS 1/1 in `109.23 s` (`19.35 GB` RSS) |
+| **Inkling-2-Mini-4bit** | `44.08 tok/s` | **`44.11 tok/s` (100.1%)** | **`25.49 tok/s`** *(~450 MB SSD)* | PASS 1/1 in `26.93 s` (`17.98 GB` RSS) |
+
 ### Sampled Speculative Decoding & 2-Request Pair-Batching (v0.0.12, Apple M4 Pro 48GB)
 
 Single-machine measurements on Apple M4 Pro (48 GB unified memory, 273 GB/s), `T=1.0, top_p=0.95, top_k=20, 512 output tokens`, `--speculative-mtp 7`, `DMLX_CHAT_REASONING_EFFORT=low`:
@@ -484,10 +522,12 @@ Approximate memory budget for the tested 48GB machine:
 
 Currently exposed routes:
 
+- `WS /v1/realtime` (OpenAI Realtime GA protocol: full-duplex Audio-in + Vision-in + 24 kHz Voice-out + `<tool_call>` + barge-in, Qwen3-Omni path)
 - `POST /v1/chat/completions`
 - `POST /v1/completions` (legacy raw-text completion)
-- `POST /v1/responses` (+ `GET`/`DELETE /v1/responses/{id}`)
+- `POST /v1/responses` (+ `GET`/`DELETE /v1/responses/{id}`, `/v1/responses/compact`)
 - `POST /v1/messages` (+ `POST /v1/messages/count_tokens`)
+- `POST /v1/audio/transcriptions` / `POST /v1/audio/speech` (native zero-Python Whisper STT & Kokoro-82M TTS)
 - `POST /v1/tokenize` / `POST /v1/detokenize` (aliases `/tokenize`, `/detokenize`)
 - `POST /v1/embeddings` (last-hidden pooling, Qwen3.8 path)
 - `GET /v1/models`
@@ -546,18 +586,21 @@ src/
 │   ├── mtp_depth_controller.zig online adaptive speculative draft-depth controller
 │   ├── engine_pair_batch.zig    dual-request Pair-Batch speculative tree loop
 │   └── prefix_cache.zig         system-prompt prefix cache & snapshots
-├── server/                      HTTP endpoints (OpenAI / Responses / Anthropic)
+├── server/                      HTTP & WebSocket endpoints (OpenAI / Responses / Anthropic / Realtime / Audio)
+├── audio/                       native Mel spectrogram, Silero VAD v6 / RMS VAD, Whisper STT & Kokoro-82M TTS
 ├── metal_infer/
 │   ├── metal_common.h           shared Metal device, Q4 buffer wrap, library compile & queue helpers
 │   ├── ane_common.h             shared AppleNeuralEngine runtime, IOSurface & MIL loader helpers
-│   ├── metal_kernels_common.h   shared MSL primitives, Top-K/Gumbel samplers & affine Q4 QMM templates
-│   ├── qwen4_verify.{m,zig}     Qwen4 40-layer single-CB native Metal verify engine
+│   ├── metal_kernels_common.h   shared MSL primitives, Hadamard+INT8 KV, Top-K/Gumbel samplers & Q4 QMM templates
+│   ├── qwen3_omni_verify.{m,zig} Qwen3-Omni single-CB native Metal Thinker + Talker + CodePredictor engine
+│   ├── qwen4_verify.{m,zig}     Qwen4 40-layer single-CB native Metal verify & Macro-Chunk-256 prefill engine
 │   ├── qwen38_verify.{m,zig}    Qwen3.8 single-CB native Metal verify engine
-│   ├── inkling2_verify.{m,zig}  Inkling-2-Mini single-CB native Metal verify engine
+│   ├── inkling2_verify.{m,zig}  Inkling-2-Mini single-CB native Metal verify & Macro-Chunk-256 prefill engine
 │   ├── dflash2_native.{m,zig}   shared DFlash2 native Metal speculative drafter
 │   └── engine.c                 DeepSeek V4 native Metal engine
 ├── models/
 │   ├── common/                  shared KV, paged_kv, prefix_slot_table, qwen_vision_host, speculative & verify_qmm
+│   ├── qwen3_omni/              Qwen3-Omni Thinker, AudioTower, VisionTower (DeepStack/3D-MRoPE), Talker, NLC Code2Wav & session
 │   ├── qwen4.zig + qwen4/       Qwen4 serving model & ane/snapshot/moe/gdn/attn/qsa/ple/hc/adapter/loader modules
 │   ├── qwen38.zig + qwen38/     Qwen3.8 serving model & ane/prefix/kernels/verify/gdn/attn/dflash2/dspine/mtp/adapter/loader
 │   ├── inkling2.zig + inkling2/ Inkling-2-Mini serving model & weights/kv/ops/kernels/moe/prefix/dspark/adapter/loader

@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.14] - 2026-12-17
+
+### Highlights
+- **Native Qwen3-Omni-30B-A3B Full-Duplex Multimodal & Realtime Engine** (`61f1a34`..`ee4ce92`):
+  - End-to-end Zig + single-CB Native Metal pipeline in one resident model: 48-layer 128-expert Top-8 MoE Thinker (`qwen3_omni_verify.m`), 32-layer AudioTower (`16 kHz -> 128-mel`), 27-layer VisionTower with DeepStack + 3D MRoPE, 20-layer 128-expert Top-6 MoE Talker, 5-layer Q4 CodePredictor, and NLC zero-transpose fused-SnakeBeta Code2Wav with persistent `AsyncSpeechStream`.
+  - **Sub-100ms Local Realtime Voice Latency** (Apple M4 Pro 48 GB): `first_audio_ms` reduced **`331.7 ms -> 175.1 ms -> 168.9 ms -> 90.4 ms`** median (`89.3 ms` mean) across zero-MLX Metal decode (`4ff6f02`), NLC zero-transpose Code2Wav + `AsyncSpeechStream` (`7718f90`), and `agy-autoresearch` kernel tuning (`db4cec0`).
+  - **41.1 ms Barge-In Cancellation** (`1c21161`): per-step `TurnCallbacks.on_poll` cut `response.cancel` latency from `2,851.9 ms -> 41.1 ms` (~69× faster).
+  - **100+ Turn Zero-Leak Stability & OOM Hardening** (`95de3ee`, `ee4ce92`): eliminated ~235 MB/turn GPU KV slice leak, resolved Apple Silicon 32-`MTLCommandQueue` IOGPU exhaustion (`kIOGPUCommandBufferCallbackErrorOutOfMemory`) via persistent `OmniGpuWorker` and `SharedCode2WavWorker`, added periodic `eval()` in prefill, isolated per-turn `rope_delta`, deduplicated 1fps screen-frame notes, raised Omni KV cap to `8192`, and hardened VAD. Verified flat **`21.5–22.5 GiB` footprint (+0.0 MB drift, 0 OOM)** across 100+ multi-modal turns, 13 WebSocket sessions, and 16 HTTP requests.
+  - **OpenAI `/v1/realtime` GA Protocol & Desktop Control**: Omni-only `/v1/realtime` WebSocket session with `server_vad` (Silero VAD v6 / RMS fallback), Qwen3 native JSON `<tool_call>` dispatch, and end-to-end live voice + screen-vision + barge-in desktop automation verified with Freefall.
+- **Unified Native Metal Engine, KV Compression & Prefill Advances** (`56bda82`, `e663f61`, `e6cebec`, `1a74617`, `a45e5cc`, `d75499a`):
+  - Unified **Hadamard + INT8 KV compression** across all 4 native Metal engines (`qwen4_verify`, `qwen38_verify`, `inkling2_verify`, `qwen3_omni_verify`), plus `B=1..8` batched native Metal decode for Qwen3-Omni.
+  - **Macro-Chunk-256 native Metal prefill** for Qwen4-35B-A3B (`-16.5%` cold prefill latency) and Inkling-2-Mini (`1.17×` vs MLX, `1.24×` vs chunk-64).
+  - **Speculative Decoding**: `AdaptiveDraftController` for DFlash2, `Dual-SAM v2.1` + draft-prefix probe, `SuffixDrafter`, and N-slot speculative batching (`70a6b92`).
+- **Native Audio Stack & Serving Fixes** (`511c5af`, `8a2841c`, `1c21161`):
+  - OpenAI `/v1/audio/transcriptions` and `/v1/audio/speech` endpoints backed by native zero-Python MLX-Zig Whisper STT & Kokoro-82M TTS.
+  - Fixed HTTP batched stop-token leaks in `engine_loop.zig`, added `plain_chatml` template for non-thinking ChatML models, and fixed Realtime streaming spaces via `StreamingDetokenizer`.
+
 ## [0.0.13] - 2026-12-11
 
 ### Highlights
