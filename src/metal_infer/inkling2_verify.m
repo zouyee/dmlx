@@ -153,6 +153,8 @@ typedef struct {
     id<MTLComputePipelineState> p_pf_moe_nvfp4_down;
     id<MTLComputePipelineState> p_pf_commit_conv;
     id<MTLComputePipelineState> p_pf_commit_kv;
+    id<MTLComputePipelineState> p_rel_tree_sdpa_q8;
+    DmlxKvQ8Bank kv_q8[2];
 
     // Model dims & hyperparams
     int32_t num_physical_layers;
@@ -472,6 +474,7 @@ Ink2NativeEngine *inkling2_native_create(const Ink2ModelDesc *desc) {
         eng->p_rel_tree_sdpa_gqa3_coop_split = make_pso(dev, lib, @"ink2_rel_tree_sdpa_gqa3_coop_split");
         eng->p_rel_tree_sdpa_gqa3_coop_split_mma = make_pso(dev, lib, @"ink2_rel_tree_sdpa_gqa3_coop_split_mma");
         eng->p_rel_tree_sdpa_combine = make_pso(dev, lib, @"ink2_rel_tree_sdpa_combine");
+        eng->p_rel_tree_sdpa_q8 = make_pso(dev, lib, @"ink2_rel_tree_sdpa_q8");
         eng->p_moe_router_gemm = make_pso(dev, lib, @"ink2_moe_router_gemm");
         eng->p_moe_router_topk_plan = make_pso(dev, lib, @"ink2_moe_router_topk_plan");
         eng->p_moe_nvfp4_gate_up = make_pso(dev, lib, @"ink2_moe_nvfp4_gate_up");
@@ -673,6 +676,12 @@ Ink2NativeEngine *inkling2_native_create(const Ink2ModelDesc *desc) {
             }
         }
 
+        if (dmlx_kv_q8_env_enabled(0) && eng->hd == 128 && eng->p_rel_tree_sdpa_q8) {
+            for (int s = 0; s < 2; ++s) {
+                dmlx_kv_q8_bank_init(&eng->kv_q8[s], dev, lib, nil, eng->num_visits, eng->nkv, 128, 8192, 1, "inkling2");
+            }
+        }
+
         return (Ink2NativeEngine *)CFBridgingRetain(eng);
     }
 }
@@ -695,6 +704,8 @@ void inkling2_native_destroy(Ink2NativeEngine *eng_ptr) {
         if (@available(macos 15.0, *)) {
             if (eng->residency_set) [eng->queue removeResidencySet:eng->residency_set];
         }
+        dmlx_kv_q8_bank_destroy(&eng->kv_q8[0]);
+        dmlx_kv_q8_bank_destroy(&eng->kv_q8[1]);
         (void)eng;
     }
 }
@@ -1162,6 +1173,43 @@ static void encode_visit(
         }
         const uint32_t window = local ? (uint32_t)eng->sliding_window : 0u;
         const float scale = 1.0f / sqrtf((float)eng->hd);
+        const bool use_q8 = eng->kv_q8[slot].enabled &&
+                            vs->cache_start == 0 &&
+                            vs->cache_offset > 0 &&
+                            vs->cache_offset <= eng->kv_q8[slot].max_seq &&
+                            ck.buf != nil && cv.buf != nil;
+        if (use_q8) {
+            dmlx_kv_q8_bank_sync_layer(&eng->kv_q8[slot], enc, NULL, logical,
+                                       ck, cv, pk, pv,
+                                       vs->k_slab_ptr, vs->prefix_k_ptr,
+                                       (uint32_t)vs->cache_cap, prefix_len, prefix_cap,
+                                       vs->cache_offset, 0);
+            DmlxKvQ8Layer *q8l = &eng->kv_q8[slot].layers[logical];
+            uint32_t q8_prm[15] = {
+                (uint32_t)eng->nh, (uint32_t)eng->nkv, (uint32_t)eng->hd, (uint32_t)eng->d_rel,
+                (uint32_t)eng->rel_extent, (uint32_t)sL, (uint32_t)eng->kv_q8[slot].max_seq,
+                (uint32_t)vs->cache_start, (uint32_t)vs->cache_offset, window,
+                (uint32_t)qrg_rows, (uint32_t)(lb->in_q + lb->in_r), (uint32_t)(lb->in_q + lb->in_r + lb->in_gate),
+                f32_bits(scale), local ? 1u : 0u
+            };
+            [enc setComputePipelineState:eng->p_rel_tree_sdpa_q8];
+            [enc setBuffer:eng->buf_qt offset:qt_off atIndex:0];
+            [enc setBuffer:eng->buf_rel offset:rel_off atIndex:1];
+            [enc setBuffer:q8l->k_q8 offset:0 atIndex:2];
+            [enc setBuffer:q8l->k_sc offset:0 atIndex:3];
+            [enc setBuffer:q8l->v_q8 offset:0 atIndex:4];
+            [enc setBuffer:q8l->v_sc offset:0 atIndex:5];
+            [enc setBuffer:tp->tk offset:tk_off atIndex:6];
+            [enc setBuffer:tp->tv offset:tk_off atIndex:7];
+            [enc setBuffer:lb->rel_logits_proj_bf16.buf offset:lb->rel_logits_proj_bf16.offset atIndex:8];
+            [enc setBuffer:eng->buf_qrg offset:qrg_off atIndex:9];
+            [enc setBuffer:tprm_buf offset:0 atIndex:10];
+            [enc setBuffer:eng->buf_attn_gated_h offset:gated_off atIndex:11];
+            [enc setBytes:q8_prm length:sizeof(q8_prm) atIndex:12];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)eng->nh, (NSUInteger)sL, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            continue;
+        }
         uint32_t prm[17] = {
             (uint32_t)eng->nh, (uint32_t)eng->nkv, (uint32_t)eng->hd, (uint32_t)eng->d_rel,
             (uint32_t)eng->rel_extent, (uint32_t)sL, (uint32_t)vs->cache_cap,

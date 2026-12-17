@@ -299,6 +299,12 @@ pub const StandardKVCache = struct {
         return new_cache.asStrategy();
     }
 
+    pub fn deinit(self: *StandardKVCache, allocator: std.mem.Allocator) void {
+        _ = allocator;
+        self.keys.deinit();
+        self.values.deinit();
+    }
+
     fn deinitImpl(ctx: *anyopaque, allocator: std.mem.Allocator) void {
         const self: *StandardKVCache = @ptrCast(@alignCast(ctx));
         self.keys.deinit();

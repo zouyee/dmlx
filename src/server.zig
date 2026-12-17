@@ -183,7 +183,7 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
                 .num_kv_heads = mc.num_kv_heads,
                 .head_dim = mc.head_dim,
                 .max_seq_len = clamped_max_seq,
-                .dtype = .float32,
+                .dtype = if (server_state.qwen3_omni != null) .bfloat16 else .float32,
             } else null,
             .num_layers = mc.num_layers,
             .dsv4_model = server_state.dsv4_model,

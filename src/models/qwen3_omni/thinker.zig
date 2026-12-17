@@ -743,8 +743,8 @@ pub const ThinkerModel = struct {
             };
             if (omni_metal.qwen3_omni_native_create(&model_desc)) |eng| {
                 native_engine = eng;
-                native_logits_buf = try allocator.alloc(u16, cfg.thinker.vocab_size);
-                std.log.info("[qwen3_omni] native single-CB Metal decode engine active ({d} layers, MTLResidencySet, kv_hadamard_q8={d})", .{ n_layers, kv_q8_flag });
+                native_logits_buf = try allocator.alloc(u16, 8 * cfg.thinker.vocab_size);
+                std.log.info("[qwen3_omni] native single-CB Metal decode engine active ({d} layers, MTLResidencySet, kv_hadamard_q8={d}, max_batch=8)", .{ n_layers, kv_q8_flag });
             }
         }
 
@@ -923,9 +923,9 @@ pub const ThinkerModel = struct {
     ) !Array {
         const shape = input_ids.shape();
         if (self.native_engine) |eng| {
-            if (mask == null and caches != null and shape.len == 2 and shape[0] == 1 and shape[1] == 1) {
+            if (mask == null and caches != null and shape.len == 2 and shape[1] == 1) {
                 const cs = caches.?;
-                if (cs.len == self.layers.len and cs.len <= 64 and cs[0].vtable == &kvcache.StandardKVCache.vtable) {
+                if (shape[0] == 1 and cs.len == self.layers.len and cs.len <= 64 and cs[0].vtable == &kvcache.StandardKVCache.vtable) {
                     const sc0: *kvcache.StandardKVCache = @ptrCast(@alignCast(cs[0].ptr));
                     const pos = sc0.offset;
                     if (pos < sc0.max_seq_len) {
@@ -975,6 +975,84 @@ pub const ThinkerModel = struct {
                             self.kv_synced_offset = pos + 1;
 
                             const out_shape = [_]c_int{ 1, 1, @intCast(self.cfg.thinker.vocab_size) };
+                            const out_arr = c.c.mlx_array_new_data(
+                                logits_buf.ptr,
+                                &out_shape,
+                                3,
+                                c.c.MLX_BFLOAT16,
+                            );
+                            return Array.fromHandle(out_arr);
+                        }
+                    }
+                } else if (shape[0] >= 1 and shape[0] <= 8 and cs.len == self.layers.len and cs.len <= 64 and cs[0].vtable == &kvcache.batch.BatchKVCache.vtable) {
+                    const batch_size: usize = @intCast(shape[0]);
+                    const bc0: *kvcache.batch.BatchKVCache = @ptrCast(@alignCast(cs[0].ptr));
+                    if (bc0.offsets.len == batch_size and bc0.dtype == .bfloat16) {
+                        const need_grow = (bc0.keys == null or bc0.max_offset + 1 > bc0.capacity);
+                        if (need_grow) {
+                            for (cs) |*layer_c| {
+                                const bc: *kvcache.batch.BatchKVCache = @ptrCast(@alignCast(layer_c.ptr));
+                                try bc.growCapacity(bc.max_offset + 1, batch_size, self.ctx.stream.inner);
+                            }
+                        }
+
+                        try c.check(c.c.mlx_array_eval(input_ids.inner));
+                        const tok_slice: [*]const u32 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(input_ids.inner)));
+                        var token_ids: [8]u32 = undefined;
+                        var write_positions: [8]i32 = undefined;
+                        var kv_starts: [8]i32 = undefined;
+                        var rope_positions: [8]i32 = undefined;
+                        for (0..batch_size) |bi| {
+                            token_ids[bi] = tok_slice[bi];
+                            write_positions[bi] = @intCast(bc0.max_offset);
+                            kv_starts[bi] = @intCast(bc0.max_offset - bc0.offsets[bi]);
+                            rope_positions[bi] = @as(i32, @intCast(bc0.offsets[bi])) + self.rope_delta;
+                        }
+
+                        const need_sync = need_grow or (batch_size > 1) or (bc0.max_offset != self.kv_synced_offset);
+                        if (need_sync) {
+                            const v = c.c.mlx_vector_array_new();
+                            defer _ = c.c.mlx_vector_array_free(v);
+                            for (cs) |*layer_c| {
+                                const bc: *kvcache.batch.BatchKVCache = @ptrCast(@alignCast(layer_c.ptr));
+                                _ = c.c.mlx_vector_array_append_value(v, bc.keys.?.inner);
+                                _ = c.c.mlx_vector_array_append_value(v, bc.values.?.inner);
+                            }
+                            try c.check(c.c.mlx_eval(v));
+                        }
+
+                        var kv_views: [64]omni_metal.Qwen3OmniKvView = undefined;
+                        for (cs, 0..) |*layer_c, i| {
+                            const bc: *kvcache.batch.BatchKVCache = @ptrCast(@alignCast(layer_c.ptr));
+                            kv_views[i] = .{
+                                .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(bc.keys.?.inner)),
+                                .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(bc.values.?.inner)),
+                                .slab_nbytes = c.c.mlx_array_nbytes(bc.keys.?.inner),
+                                .kv_cap = @intCast(bc.capacity),
+                            };
+                        }
+
+                        const logits_buf = self.native_logits_buf.?;
+                        const rc = omni_metal.qwen3_omni_native_decode_batch(
+                            eng,
+                            @intCast(batch_size),
+                            &token_ids,
+                            &write_positions,
+                            &kv_starts,
+                            &rope_positions,
+                            if (need_sync) 1 else 0,
+                            &kv_views,
+                            logits_buf.ptr,
+                        );
+                        if (rc == 0) {
+                            for (cs) |*layer_c| {
+                                const bc: *kvcache.batch.BatchKVCache = @ptrCast(@alignCast(layer_c.ptr));
+                                for (bc.offsets) |*off| off.* += 1;
+                                bc.max_offset += 1;
+                            }
+                            self.kv_synced_offset = if (batch_size == 1 and kv_starts[0] == 0) bc0.max_offset else std.math.maxInt(usize);
+
+                            const out_shape = [_]c_int{ @intCast(batch_size), 1, @intCast(self.cfg.thinker.vocab_size) };
                             const out_arr = c.c.mlx_array_new_data(
                                 logits_buf.ptr,
                                 &out_shape,

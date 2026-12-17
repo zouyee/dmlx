@@ -4138,6 +4138,178 @@ kernel void ink2_pf_commit_kv(
         v_slab[dst_off] = tv[src_off];
     }
 }
+
+// ---------------------------------------------------------------------------
+// Orthogonal 128-pt Walsh-Hadamard + INT8 KV Cache Compression (DMLX_KV_Q8=1)
+// Reuses dmlx_wht128_tg and dmlx_kv_bf16_to_hadamard_q8_128 from
+// metal_kernels_common.h. Preserves exact relative position bias + sink logit.
+// Grid: (NH, L, 1), TG: (128, 1, 1) = 4 simdgroups cooperating over n_comm.
+// ---------------------------------------------------------------------------
+kernel void ink2_rel_tree_sdpa_q8(
+    const device float* Q          [[buffer(0)]], // [NH, L, 128] f32
+    const device float* REL        [[buffer(1)]], // [L, NH, DREL] f32
+    const device char* CK_Q8       [[buffer(2)]], // [NKV, q8_cap, 128] int8
+    const device half* CK_SC       [[buffer(3)]], // [NKV, q8_cap] f16
+    const device char* CV_Q8       [[buffer(4)]], // [NKV, q8_cap, 128] int8
+    const device half* CV_SC       [[buffer(5)]], // [NKV, q8_cap] f16
+    const device bfloat16_t* TK    [[buffer(6)]], // [NKV, L, 128] bf16 (tree tokens)
+    const device bfloat16_t* TV    [[buffer(7)]], // [NKV, L, 128] bf16
+    const device bfloat16_t* RJ    [[buffer(8)]], // [DREL, R] bf16
+    const device bfloat16_t* QRG   [[buffer(9)]], // [L, qrg_stride]
+    const device uint* tree_prm    [[buffer(10)]],// [depths[8], anc_masks[8]]
+    device half* O_half            [[buffer(11)]],// [L, NH*128] half
+    constant uint* params          [[buffer(12)]],// [NH, NKV, HD, DREL, R, L, q8_cap, cache_start, offset, window, qrg_stride, gate_off, sink_off, scb, is_local]
+    uint3 tid3                     [[thread_position_in_threadgroup]],
+    uint3 tgid                     [[threadgroup_position_in_grid]]
+) {
+    const uint tid = tid3.x;
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint NH = params[0];
+    const uint NKV = params[1];
+    const uint DREL = params[3];
+    const uint R = params[4];
+    const uint L = params[5];
+    const uint q8_cap = params[6];
+    const uint cache_start = params[7];
+    const uint offset = params[8];
+    const uint window = params[9];
+    const uint qrg_stride = params[10];
+    const uint gate_off = params[11];
+    const uint sink_off = params[12];
+    const float scale = as_type<float>(params[13]);
+    const uint is_local = params[14];
+
+    const uint h = tgid.x;
+    const uint r = tgid.y;
+    const uint kvh = h / (NH / NKV);
+    const uint depth_r = tree_prm[r];
+    const uint anc_mask = tree_prm[MAX_L + r];
+    const uint pos_r = offset + depth_r;
+    const uint key_from = (window > 0u && pos_r + 1u > window) ? (pos_r + 1u - window) : 0u;
+    const uint comm_start = key_from < offset ? (key_from - cache_start) : 0u;
+    const uint n_comm = key_from < offset ? (offset - key_from) : 0u;
+
+    const device float* qp = Q + (ulong(h) * ulong(L) + ulong(r)) * 128ul;
+    threadgroup float q_wht[128];
+    q_wht[tid] = qp[tid] * scale;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    dmlx_wht128_tg(q_wht, tid);
+
+    const float4 qw = float4(q_wht[lane * 4u + 0u], q_wht[lane * 4u + 1u],
+                             q_wht[lane * 4u + 2u], q_wht[lane * 4u + 3u]);
+    const float4 qs = float4(qp[lane * 4u + 0u], qp[lane * 4u + 1u],
+                             qp[lane * 4u + 2u], qp[lane * 4u + 3u]) * scale;
+    const float rel = (lane < DREL) ? REL[(ulong(r) * ulong(NH) + ulong(h)) * ulong(DREL) + lane] : 0.0f;
+
+    // Part A: Committed KV [comm_start .. comm_start + n_comm) in Hadamard+INT8 space
+    float m_c = -FLT_MAX;
+    float l_c = 0.0f;
+    float4 o_c = float4(0.0f);
+    const device char4* ck4 = (const device char4*)(CK_Q8 + (ulong(kvh) * ulong(q8_cap)) * 128ul);
+    const device char4* cv4 = (const device char4*)(CV_Q8 + (ulong(kvh) * ulong(q8_cap)) * 128ul);
+    const device half* cks = CK_SC + ulong(kvh) * ulong(q8_cap);
+    const device half* cvs = CV_SC + ulong(kvh) * ulong(q8_cap);
+
+    for (uint i = sg; i < n_comm; i += 4u) {
+        const uint idx = comm_start + i;
+        const uint dist = pos_r - (key_from + i);
+        const ulong off = ulong(idx) * 32ul + lane;
+        const float ks = float(cks[idx]);
+        const float vs = float(cvs[idx]);
+        const float d = dot(qw, float4(ck4[off])) * ks;
+        const float b = (lane < DREL && dist < R) ? float(RJ[ulong(lane) * ulong(R) + dist]) : 0.0f;
+        float bias = simd_sum(rel * b);
+        if (is_local) bias = float(bfloat16_t(bias));
+        const float score = simd_sum(d) + bias;
+        const float nm = metal::max(m_c, score);
+        const float f = fast::exp(m_c - nm);
+        const float es = fast::exp(score - nm);
+        m_c = nm;
+        l_c = l_c * f + es;
+        o_c = o_c * f + (es * vs) * float4(cv4[off]);
+    }
+
+    threadgroup float tm[4], tl[4];
+    threadgroup float4 to[4][32];
+    if (lane == 0u) { tm[sg] = m_c; tl[sg] = l_c; }
+    to[sg][lane] = o_c;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup float comm_out[128];
+    threadgroup float g_mc, g_lc;
+    if (sg == 0u) {
+        float gm = max(max(tm[0], tm[1]), max(tm[2], tm[3]));
+        float w0 = (tl[0] > 0.0f) ? fast::exp(tm[0] - gm) : 0.0f;
+        float w1 = (tl[1] > 0.0f) ? fast::exp(tm[1] - gm) : 0.0f;
+        float w2 = (tl[2] > 0.0f) ? fast::exp(tm[2] - gm) : 0.0f;
+        float w3 = (tl[3] > 0.0f) ? fast::exp(tm[3] - gm) : 0.0f;
+        float gl = tl[0] * w0 + tl[1] * w1 + tl[2] * w2 + tl[3] * w3;
+        float4 go = to[0][lane] * w0 + to[1][lane] * w1 + to[2][lane] * w2 + to[3][lane] * w3;
+        comm_out[lane * 4u + 0u] = go.x;
+        comm_out[lane * 4u + 1u] = go.y;
+        comm_out[lane * 4u + 2u] = go.z;
+        comm_out[lane * 4u + 3u] = go.w;
+        if (lane == 0u) { g_mc = gm; g_lc = gl; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Single inverse WHT brings committed output back to standard space.
+    dmlx_wht128_tg(comm_out, tid);
+
+    // Part B: Sink logit + L <= 8 draft tree tokens in standard space (sg == 0)
+    if (sg == 0u) {
+        float m = float(QRG[ulong(r) * ulong(qrg_stride) + ulong(sink_off) + h]);
+        float l = 1.0f;
+        float4 o = float4(0.0f);
+
+        // Merge committed output
+        if (g_lc > 0.0f) {
+            const float nm = metal::max(m, g_mc);
+            const float f0 = fast::exp(m - nm);
+            const float f1 = fast::exp(g_mc - nm);
+            m = nm;
+            l = l * f0 + g_lc * f1;
+            const float4 co = float4(comm_out[lane * 4u + 0u], comm_out[lane * 4u + 1u],
+                                     comm_out[lane * 4u + 2u], comm_out[lane * 4u + 3u]);
+            o = o * f0 + co * f1;
+        }
+
+        const device bfloat16_t* tkp = TK + ulong(kvh) * ulong(L) * 128ul + lane * 4u;
+        const device bfloat16_t* tvp = TV + ulong(kvh) * ulong(L) * 128ul + lane * 4u;
+        for (uint k = 0u; k < L; ++k) {
+            if (((anc_mask >> k) & 1u) == 0u) continue;
+            const uint depth_k = tree_prm[k];
+            const uint dist = depth_r - depth_k;
+            if (window > 0u && dist >= window) continue;
+            const vec<bfloat16_t, 4> kv = *((const device vec<bfloat16_t, 4>*)(tkp + ulong(k) * 128ul));
+            const vec<bfloat16_t, 4> vv = *((const device vec<bfloat16_t, 4>*)(tvp + ulong(k) * 128ul));
+            const float part = dot(qs, float4(float(kv[0]), float(kv[1]), float(kv[2]), float(kv[3])));
+            const float b = (lane < DREL && dist < R) ? float(RJ[ulong(lane) * ulong(R) + dist]) : 0.0f;
+            float bias = simd_sum(rel * b);
+            if (is_local) bias = float(bfloat16_t(bias));
+            const float score = simd_sum(part) + bias;
+            const float nm = metal::max(m, score);
+            const float f = fast::exp(m - nm);
+            const float es = fast::exp(score - nm);
+            m = nm;
+            l = l * f + es;
+            o = o * f + es * float4(float(vv[0]), float(vv[1]), float(vv[2]), float(vv[3]));
+        }
+
+        const ulong o_base = (ulong(r) * ulong(NH) + ulong(h)) * 128ul + lane * 4u;
+        const ulong g_base = ulong(r) * ulong(qrg_stride) + ulong(gate_off) + ulong(h) * 128ul + lane * 4u;
+        const float4 val4 = (l == 0.0f) ? o : (o / l);
+        float vals[4] = { val4.x, val4.y, val4.z, val4.w };
+        #pragma unroll
+        for (uint e = 0u; e < 4u; ++e) {
+            float val = vals[e];
+            if (is_local) val = float(bfloat16_t(val));
+            const float gv = float(QRG[g_base + e]);
+            O_half[o_base + e] = half(bfloat16_t(val * ink2_sigmoid(gv)));
+        }
+    }
+}
 )MSL";
 
 #endif // DMLX_INKLING2_VERIFY_KERNELS_H

@@ -84,6 +84,22 @@ int qwen3_omni_native_decode_step(
     void *out_logits_bf16
 );
 
+// Executes a concurrent batched decode step (B in 1..8, S=1 per sequence) across
+// all 48 Thinker layers + lm_head in ONE Metal command buffer with shared Q4 weight loads.
+// Each kv_views[layer] points to contiguous [B, 4, kv_cap, 128] bf16 BatchKVCache slabs.
+// Writes [B, vocab_size] bfloat16 logits into `out_logits_bf16`. Returns 0 on success.
+int qwen3_omni_native_decode_batch(
+    Qwen3OmniNativeEngine *eng,
+    int32_t batch_size,
+    const uint32_t *token_ids,
+    const int32_t *write_positions,
+    const int32_t *kv_starts,
+    const int32_t *rope_positions,
+    int32_t sync_prefill_kv,
+    const Qwen3OmniKvView *kv_views,
+    void *out_logits_bf16
+);
+
 #ifdef __cplusplus
 }
 #endif

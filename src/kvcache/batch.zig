@@ -83,7 +83,7 @@ pub const BatchKVCache = struct {
     /// Each source cache must support `getState` (e.g. StandardKVCache).
     pub fn merge(
         allocator: std.mem.Allocator,
-        caches: []KVCacheStrategy,
+        caches: []const KVCacheStrategy,
         stream: c.c.mlx_stream,
     ) !BatchKVCache {
         if (caches.len == 0) return error.EmptyMerge;
@@ -142,30 +142,16 @@ pub const BatchKVCache = struct {
                 const src_dim = @as(usize, @intCast(src_shape[3]));
                 const pad_left = max_len - offset;
 
-                // Copy keys: keys[i:i+1, 0:src_heads, pad_left:pad_left+offset, 0:src_dim]
+                // Copy keys: keys[i:i+1, 0:src_heads, pad_left:pad_left+offset, 0:src_dim] = s.keys[0:1, 0:src_heads, 0:offset, 0:src_dim]
                 const k_start = &[_]i32{ @intCast(i), 0, @intCast(pad_left), 0 };
                 const k_stop = &[_]i32{ @intCast(i + 1), @intCast(src_heads), @intCast(pad_left + offset), @intCast(src_dim) };
                 const k_strides = &[_]i32{ 1, 1, 1, 1 };
-
-                var k_slice = c.c.mlx_array_new();
-                try c.check(c.c.mlx_slice(
-                    &k_slice,
-                    keys_arr,
-                    k_start.ptr,
-                    k_start.len,
-                    k_stop.ptr,
-                    k_stop.len,
-                    k_strides.ptr,
-                    k_strides.len,
-                    stream,
-                ));
-                defer _ = c.c.mlx_array_free(k_slice);
-
                 const src_k_start = &[_]i32{ 0, 0, 0, 0 };
                 const src_k_stop = &[_]i32{ 1, @intCast(src_heads), @intCast(offset), @intCast(src_dim) };
-                try c.check(c.c.mlx_slice_update(
-                    &keys_arr,
-                    k_slice,
+
+                var src_k_slice = c.c.mlx_array_new();
+                try c.check(c.c.mlx_slice(
+                    &src_k_slice,
                     s.keys.inner,
                     src_k_start.ptr,
                     src_k_start.len,
@@ -175,12 +161,12 @@ pub const BatchKVCache = struct {
                     k_strides.len,
                     stream,
                 ));
+                defer _ = c.c.mlx_array_free(src_k_slice);
 
-                // Copy values
-                var v_slice = c.c.mlx_array_new();
-                try c.check(c.c.mlx_slice(
-                    &v_slice,
-                    values_arr,
+                try c.check(c.c.mlx_slice_update(
+                    &keys_arr,
+                    keys_arr,
+                    src_k_slice,
                     k_start.ptr,
                     k_start.len,
                     k_stop.ptr,
@@ -189,16 +175,30 @@ pub const BatchKVCache = struct {
                     k_strides.len,
                     stream,
                 ));
-                defer _ = c.c.mlx_array_free(v_slice);
 
-                try c.check(c.c.mlx_slice_update(
-                    &values_arr,
-                    v_slice,
+                // Copy values
+                var src_v_slice = c.c.mlx_array_new();
+                try c.check(c.c.mlx_slice(
+                    &src_v_slice,
                     s.values.inner,
                     src_k_start.ptr,
                     src_k_start.len,
                     src_k_stop.ptr,
                     src_k_stop.len,
+                    k_strides.ptr,
+                    k_strides.len,
+                    stream,
+                ));
+                defer _ = c.c.mlx_array_free(src_v_slice);
+
+                try c.check(c.c.mlx_slice_update(
+                    &values_arr,
+                    values_arr,
+                    src_v_slice,
+                    k_start.ptr,
+                    k_start.len,
+                    k_stop.ptr,
+                    k_stop.len,
                     k_strides.ptr,
                     k_strides.len,
                     stream,
@@ -512,38 +512,50 @@ pub const BatchKVCache = struct {
 
         // Append self (if exists)
         if (self.keys) |keys| {
+            const k_shape = keys.shape();
+            const self_start = [_]i32{ 0, 0, 0, 0 };
+            const self_stop = [_]i32{ k_shape[0], k_shape[1], @intCast(self.max_offset), k_shape[3] };
+            const self_strides = [_]i32{ 1, 1, 1, 1 };
+            var self_k = c.c.mlx_array_new();
+            defer _ = c.c.mlx_array_free(self_k);
+            try c.check(c.c.mlx_slice(&self_k, keys.inner, &self_start, 4, &self_stop, 4, &self_strides, 4, stream));
+
             if (self.max_offset < max_len) {
-                const pad_right = max_len - self.max_offset;
+                const pad_left = max_len - self.max_offset;
                 const pad_arr = c.c.mlx_array_new_float32(0.0);
                 defer _ = c.c.mlx_array_free(pad_arr);
                 const axes = &[_]i32{2};
-                const low = &[_]i32{0};
-                const high = &[_]i32{@intCast(pad_right)};
+                const low = &[_]i32{@intCast(pad_left)};
+                const high = &[_]i32{0};
                 var padded = c.c.mlx_array_new();
-                try c.check(c.c.mlx_pad(&padded, keys.inner, axes.ptr, 1, low.ptr, 1, high.ptr, 1, pad_arr, "constant", stream));
+                try c.check(c.c.mlx_pad(&padded, self_k, axes.ptr, 1, low.ptr, 1, high.ptr, 1, pad_arr, "constant", stream));
                 keys.deinit();
                 self_keys_deinited = true;
                 try c.check(c.c.mlx_vector_array_append_data(k_vec, &padded, 1));
                 _ = c.c.mlx_array_free(padded);
             } else {
-                try c.check(c.c.mlx_vector_array_append_data(k_vec, &keys.inner, 1));
+                try c.check(c.c.mlx_vector_array_append_data(k_vec, &self_k, 1));
             }
             if (self.values) |values| {
+                var self_v = c.c.mlx_array_new();
+                defer _ = c.c.mlx_array_free(self_v);
+                try c.check(c.c.mlx_slice(&self_v, values.inner, &self_start, 4, &self_stop, 4, &self_strides, 4, stream));
+
                 if (self.max_offset < max_len) {
-                    const pad_right = max_len - self.max_offset;
+                    const pad_left = max_len - self.max_offset;
                     const pad_arr = c.c.mlx_array_new_float32(0.0);
                     defer _ = c.c.mlx_array_free(pad_arr);
                     const axes = &[_]i32{2};
-                    const low = &[_]i32{0};
-                    const high = &[_]i32{@intCast(pad_right)};
+                    const low = &[_]i32{@intCast(pad_left)};
+                    const high = &[_]i32{0};
                     var padded = c.c.mlx_array_new();
-                    try c.check(c.c.mlx_pad(&padded, values.inner, axes.ptr, 1, low.ptr, 1, high.ptr, 1, pad_arr, "constant", stream));
+                    try c.check(c.c.mlx_pad(&padded, self_v, axes.ptr, 1, low.ptr, 1, high.ptr, 1, pad_arr, "constant", stream));
                     values.deinit();
                     self_values_deinited = true;
                     try c.check(c.c.mlx_vector_array_append_data(v_vec, &padded, 1));
                     _ = c.c.mlx_array_free(padded);
                 } else {
-                    try c.check(c.c.mlx_vector_array_append_data(v_vec, &values.inner, 1));
+                    try c.check(c.c.mlx_vector_array_append_data(v_vec, &self_v, 1));
                 }
             }
         }
@@ -554,25 +566,36 @@ pub const BatchKVCache = struct {
                 const state = getStateFn(src.ptr);
                 if (state) |s| {
                     const src_len = s.offset;
+                    const src_shape = s.keys.shape();
+                    const s_start = [_]i32{ 0, 0, 0, 0 };
+                    const s_stop = [_]i32{ src_shape[0], src_shape[1], @intCast(src_len), src_shape[3] };
+                    const s_strides = [_]i32{ 1, 1, 1, 1 };
+                    var sk = c.c.mlx_array_new();
+                    defer _ = c.c.mlx_array_free(sk);
+                    try c.check(c.c.mlx_slice(&sk, s.keys.inner, &s_start, 4, &s_stop, 4, &s_strides, 4, stream));
+                    var sv = c.c.mlx_array_new();
+                    defer _ = c.c.mlx_array_free(sv);
+                    try c.check(c.c.mlx_slice(&sv, s.values.inner, &s_start, 4, &s_stop, 4, &s_strides, 4, stream));
+
                     if (src_len < max_len) {
-                        const pad_right = max_len - src_len;
+                        const pad_left = max_len - src_len;
                         const pad_arr = c.c.mlx_array_new_float32(0.0);
                         defer _ = c.c.mlx_array_free(pad_arr);
                         const axes = &[_]i32{2};
-                        const low = &[_]i32{0};
-                        const high = &[_]i32{@intCast(pad_right)};
+                        const low = &[_]i32{@intCast(pad_left)};
+                        const high = &[_]i32{0};
                         var padded_k = c.c.mlx_array_new();
-                        try c.check(c.c.mlx_pad(&padded_k, s.keys.inner, axes.ptr, 1, low.ptr, 1, high.ptr, 1, pad_arr, "constant", stream));
+                        try c.check(c.c.mlx_pad(&padded_k, sk, axes.ptr, 1, low.ptr, 1, high.ptr, 1, pad_arr, "constant", stream));
                         try c.check(c.c.mlx_vector_array_append_data(k_vec, &padded_k, 1));
                         _ = c.c.mlx_array_free(padded_k);
 
                         var padded_v = c.c.mlx_array_new();
-                        try c.check(c.c.mlx_pad(&padded_v, s.values.inner, axes.ptr, 1, low.ptr, 1, high.ptr, 1, pad_arr, "constant", stream));
+                        try c.check(c.c.mlx_pad(&padded_v, sv, axes.ptr, 1, low.ptr, 1, high.ptr, 1, pad_arr, "constant", stream));
                         try c.check(c.c.mlx_vector_array_append_data(v_vec, &padded_v, 1));
                         _ = c.c.mlx_array_free(padded_v);
                     } else {
-                        try c.check(c.c.mlx_vector_array_append_data(k_vec, &s.keys.inner, 1));
-                        try c.check(c.c.mlx_vector_array_append_data(v_vec, &s.values.inner, 1));
+                        try c.check(c.c.mlx_vector_array_append_data(k_vec, &sk, 1));
+                        try c.check(c.c.mlx_vector_array_append_data(v_vec, &sv, 1));
                     }
                 } else {
                     std.log.err("[BatchKVCache.extend] source {d}: getState returned null", .{src_idx});
@@ -634,7 +657,7 @@ pub const BatchKVCache = struct {
     // Helpers
     // ------------------------------------------------------------------
 
-    fn growCapacity(self: *BatchKVCache, min_len: usize, batch: usize, stream: c.c.mlx_stream) !void {
+    pub fn growCapacity(self: *BatchKVCache, min_len: usize, batch: usize, stream: c.c.mlx_stream) !void {
         if (self.keys == null) {
             const new_cap = (min_len + self.step - 1) / self.step * self.step;
             const shape = &[_]i32{
@@ -800,11 +823,6 @@ test "BatchKVCache.updateAndFetch appends tokens" {
 
     const caches = [_]KVCacheStrategy{cache1.asStrategy()};
     const batch = try BatchKVCache.merge(allocator, &caches, stream);
-    defer {
-        if (batch.keys) |k| k.deinit();
-        if (batch.values) |v| v.deinit();
-        if (batch.offsets.len > 0) allocator.free(batch.offsets);
-    }
 
     try std.testing.expectEqual(@as(usize, 2), batch.max_offset);
 
@@ -812,6 +830,7 @@ test "BatchKVCache.updateAndFetch appends tokens" {
     var batch_ptr = try allocator.create(BatchKVCache);
     batch_ptr.* = batch;
     const strategy = batch_ptr.asStrategy();
+    defer strategy.deinit(allocator);
 
     const new_shape = &[_]i32{ 1, 2, 3, 32 };
     var new_keys = c.c.mlx_array_new();
@@ -873,11 +892,6 @@ test "BatchKVCache.filter shrinks batch to selected indices" {
     // Merge into batch of 3
     const caches = [_]KVCacheStrategy{ cache1.asStrategy(), cache2.asStrategy(), cache3.asStrategy() };
     const batch = try BatchKVCache.merge(allocator, &caches, stream);
-    defer {
-        if (batch.keys) |k| k.deinit();
-        if (batch.values) |v| v.deinit();
-        if (batch.offsets.len > 0) allocator.free(batch.offsets);
-    }
 
     try std.testing.expectEqual(@as(usize, 3), batch.offsets.len);
 
@@ -885,6 +899,7 @@ test "BatchKVCache.filter shrinks batch to selected indices" {
     var batch_ptr = try allocator.create(BatchKVCache);
     batch_ptr.* = batch;
     const strategy = batch_ptr.asStrategy();
+    defer strategy.deinit(allocator);
 
     const indices = [_]usize{ 0, 2 };
     try strategy.filter(&indices, allocator);
@@ -926,11 +941,6 @@ test "BatchKVCache.extend grows batch by appending caches" {
 
     const caches = [_]KVCacheStrategy{cache1.asStrategy()};
     const batch = try BatchKVCache.merge(allocator, &caches, stream);
-    defer {
-        if (batch.keys) |k| k.deinit();
-        if (batch.values) |v| v.deinit();
-        if (batch.offsets.len > 0) allocator.free(batch.offsets);
-    }
 
     try std.testing.expectEqual(@as(usize, 1), batch.offsets.len);
 
@@ -952,8 +962,9 @@ test "BatchKVCache.extend grows batch by appending caches" {
     var batch_ptr = try allocator.create(BatchKVCache);
     batch_ptr.* = batch;
     const strategy = batch_ptr.asStrategy();
+    defer strategy.deinit(allocator);
 
-    const sources = [_]KVCacheStrategy{ cache2.asStrategy(), cache3.asStrategy() };
+    var sources = [_]KVCacheStrategy{ cache2.asStrategy(), cache3.asStrategy() };
     try strategy.extend(&sources, allocator);
 
     // Verify batch size = 3
@@ -1010,6 +1021,6 @@ test "BatchKVCache.reset clears all data" {
     allocator.destroy(batch_ptr);
 }
 
-fn check(result: c.c.mlx_error) !void {
+fn check(result: c_int) !void {
     return c.check(result);
 }

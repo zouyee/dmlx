@@ -802,6 +802,222 @@ inline void dmlx_q4_bf16_qmm_tile_impl(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Orthogonal Walsh-Hadamard Transform + INT8 KV Cache Compression Primitives
+// Shared across all Native Metal FullAttn engines (head_dim = 128 and 256).
+// Because H is symmetric orthogonal (H^T H = I), <H q, H k> = <q, k> and
+// sum_t p_t (H v_t) = H (sum_t p_t v_t), requiring only one inverse WHT per
+// attention output head while cutting KV memory and bandwidth by ~49.2%.
+// ---------------------------------------------------------------------------
+static inline void dmlx_wht128_tg(threadgroup float* buf, uint tid) {
+    #pragma unroll
+    for (uint stride = 1u; stride < 128u; stride <<= 1u) {
+        const uint partner = tid ^ stride;
+        const float a = buf[tid];
+        const float b = buf[partner];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        buf[tid] = ((tid & stride) == 0u) ? (a + b) : (b - a);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    buf[tid] *= 0.08838834764831845f; // 1 / sqrt(128)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+static inline void dmlx_wht256_tg(threadgroup float* buf, uint tid) {
+    #pragma unroll
+    for (uint stride = 1u; stride < 256u; stride <<= 1u) {
+        const uint partner = tid ^ stride;
+        const float a = buf[tid];
+        const float b = buf[partner];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        buf[tid] = ((tid & stride) == 0u) ? (a + b) : (b - a);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    buf[tid] *= 0.0625f; // 1 / sqrt(256)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+static inline float dmlx_tg_absmax128(float v, threadgroup float* red, uint tid) {
+    const float m = simd_max(abs(v));
+    if ((tid & 31u) == 0u) red[tid >> 5u] = m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return max(max(red[0], red[1]), max(red[2], red[3]));
+}
+
+static inline float dmlx_tg_absmax256(float v, threadgroup float* red, uint tid) {
+    const float m = simd_max(abs(v));
+    if ((tid & 31u) == 0u) red[tid >> 5u] = m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float m0 = max(max(red[0], red[1]), max(red[2], red[3]));
+    const float m1 = max(max(red[4], red[5]), max(red[6], red[7]));
+    return max(m0, m1);
+}
+
+// Convert BF16 KV [start_pos .. start_pos + grid.y) -> Hadamard+INT8 KV slabs.
+// Supports both contiguous (prefix_len == 0) and two-segment (prefix + active) layouts.
+// Grid: (num_kv_heads, n_tokens, 1), TG: (128, 1, 1).
+kernel void dmlx_kv_bf16_to_hadamard_q8_128(
+    const device bfloat* k_bf16 [[buffer(0)]],
+    const device bfloat* v_bf16 [[buffer(1)]],
+    const device bfloat* pk_bf16 [[buffer(2)]],
+    const device bfloat* pv_bf16 [[buffer(3)]],
+    device char* k_q8 [[buffer(4)]],
+    device half* k_sc [[buffer(5)]],
+    device char* v_q8 [[buffer(6)]],
+    device half* v_sc [[buffer(7)]],
+    constant uint* params [[buffer(8)]], // [bf16_cap, q8_cap, prefix_len, prefix_cap, start_pos]
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x;
+    const uint kh = tgid.x;
+    const uint bf16_cap = params[0];
+    const uint q8_cap = params[1];
+    const uint prefix_len = params[2];
+    const uint prefix_cap = params[3];
+    const uint t = params[4] + tgid.y;
+
+    const bool in_prefix = (t < prefix_len);
+    const uint src_t = in_prefix ? t : (t - prefix_len);
+    const uint src_cap = in_prefix ? prefix_cap : bf16_cap;
+    const size_t src_off = ((size_t)kh * (size_t)src_cap + (size_t)src_t) * 128u + (size_t)tid;
+    const size_t dst_off = ((size_t)kh * (size_t)q8_cap + (size_t)t) * 128u + (size_t)tid;
+    const size_t sc_off  = (size_t)kh * (size_t)q8_cap + (size_t)t;
+
+    threadgroup float buf[128];
+    threadgroup float red[4];
+
+    buf[tid] = float(in_prefix ? pk_bf16[src_off] : k_bf16[src_off]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    dmlx_wht128_tg(buf, tid);
+    const float k_scale = max(dmlx_tg_absmax128(buf[tid], red, tid) / 127.0f, 1e-6f);
+    k_q8[dst_off] = char(clamp(rint(buf[tid] / k_scale), -127.0f, 127.0f));
+    if (tid == 0u) k_sc[sc_off] = half(k_scale);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    buf[tid] = float(in_prefix ? pv_bf16[src_off] : v_bf16[src_off]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    dmlx_wht128_tg(buf, tid);
+    const float v_scale = max(dmlx_tg_absmax128(buf[tid], red, tid) / 127.0f, 1e-6f);
+    v_q8[dst_off] = char(clamp(rint(buf[tid] / v_scale), -127.0f, 127.0f));
+    if (tid == 0u) v_sc[sc_off] = half(v_scale);
+}
+
+// Convert BF16 KV [start_pos .. start_pos + grid.y) -> Hadamard+INT8 KV slabs (head_dim=256).
+// Grid: (num_kv_heads, n_tokens, 1), TG: (256, 1, 1).
+kernel void dmlx_kv_bf16_to_hadamard_q8_256(
+    const device bfloat* k_bf16 [[buffer(0)]],
+    const device bfloat* v_bf16 [[buffer(1)]],
+    const device bfloat* pk_bf16 [[buffer(2)]],
+    const device bfloat* pv_bf16 [[buffer(3)]],
+    device char* k_q8 [[buffer(4)]],
+    device half* k_sc [[buffer(5)]],
+    device char* v_q8 [[buffer(6)]],
+    device half* v_sc [[buffer(7)]],
+    constant uint* params [[buffer(8)]], // [bf16_cap, q8_cap, prefix_len, prefix_cap, start_pos]
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x;
+    const uint kh = tgid.x;
+    const uint bf16_cap = params[0];
+    const uint q8_cap = params[1];
+    const uint prefix_len = params[2];
+    const uint prefix_cap = params[3];
+    const uint t = params[4] + tgid.y;
+
+    const bool in_prefix = (t < prefix_len);
+    const uint src_t = in_prefix ? t : (t - prefix_len);
+    const uint src_cap = in_prefix ? prefix_cap : bf16_cap;
+    const size_t src_off = ((size_t)kh * (size_t)src_cap + (size_t)src_t) * 256u + (size_t)tid;
+    const size_t dst_off = ((size_t)kh * (size_t)q8_cap + (size_t)t) * 256u + (size_t)tid;
+    const size_t sc_off  = (size_t)kh * (size_t)q8_cap + (size_t)t;
+
+    threadgroup float buf[256];
+    threadgroup float red[8];
+
+    buf[tid] = float(in_prefix ? pk_bf16[src_off] : k_bf16[src_off]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    dmlx_wht256_tg(buf, tid);
+    const float k_scale = max(dmlx_tg_absmax256(buf[tid], red, tid) / 127.0f, 1e-6f);
+    k_q8[dst_off] = char(clamp(rint(buf[tid] / k_scale), -127.0f, 127.0f));
+    if (tid == 0u) k_sc[sc_off] = half(k_scale);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    buf[tid] = float(in_prefix ? pv_bf16[src_off] : v_bf16[src_off]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    dmlx_wht256_tg(buf, tid);
+    const float v_scale = max(dmlx_tg_absmax256(buf[tid], red, tid) / 127.0f, 1e-6f);
+    v_q8[dst_off] = char(clamp(rint(buf[tid] / v_scale), -127.0f, 127.0f));
+    if (tid == 0u) v_sc[sc_off] = half(v_scale);
+}
+
+// Race-free in-place tree-commit compaction for INT8 KV slabs (keep_idx[i] >= i).
+// Grid: (num_kv_heads, 1, 1), TG: (128, 1, 1).
+kernel void dmlx_kv_q8_compact_128(
+    device char* k_q8 [[buffer(0)]],
+    device half* k_sc [[buffer(1)]],
+    device char* v_q8 [[buffer(2)]],
+    device half* v_sc [[buffer(3)]],
+    const device int* keep_idx [[buffer(4)]],
+    constant uint* params [[buffer(5)]], // [old_kv_len, q8_cap, n_keep]
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x;
+    const uint kh = tgid.x;
+    const uint old_len = params[0];
+    const uint q8_cap = params[1];
+    const uint n_keep = params[2];
+    const size_t head_base = (size_t)kh * (size_t)q8_cap;
+    for (uint i = 0u; i < n_keep; ++i) {
+        const uint src = old_len + (uint)keep_idx[i];
+        const uint dst = old_len + i;
+        if (src != dst) {
+            k_q8[(head_base + dst) * 128u + tid] = k_q8[(head_base + src) * 128u + tid];
+            v_q8[(head_base + dst) * 128u + tid] = v_q8[(head_base + src) * 128u + tid];
+            if (tid == 0u) {
+                k_sc[head_base + dst] = k_sc[head_base + src];
+                v_sc[head_base + dst] = v_sc[head_base + src];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+    }
+}
+
+// Race-free in-place tree-commit compaction for INT8 KV slabs (head_dim=256).
+// Grid: (num_kv_heads, 1, 1), TG: (256, 1, 1).
+kernel void dmlx_kv_q8_compact_256(
+    device char* k_q8 [[buffer(0)]],
+    device half* k_sc [[buffer(1)]],
+    device char* v_q8 [[buffer(2)]],
+    device half* v_sc [[buffer(3)]],
+    const device int* keep_idx [[buffer(4)]],
+    constant uint* params [[buffer(5)]], // [old_kv_len, q8_cap, n_keep]
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x;
+    const uint kh = tgid.x;
+    const uint old_len = params[0];
+    const uint q8_cap = params[1];
+    const uint n_keep = params[2];
+    const size_t head_base = (size_t)kh * (size_t)q8_cap;
+    for (uint i = 0u; i < n_keep; ++i) {
+        const uint src = old_len + (uint)keep_idx[i];
+        const uint dst = old_len + i;
+        if (src != dst) {
+            k_q8[(head_base + dst) * 256u + tid] = k_q8[(head_base + src) * 256u + tid];
+            v_q8[(head_base + dst) * 256u + tid] = v_q8[(head_base + src) * 256u + tid];
+            if (tid == 0u) {
+                k_sc[head_base + dst] = k_sc[head_base + src];
+                v_sc[head_base + dst] = v_sc[head_base + src];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+    }
+}
 )DMLX_COMMON";
 
 #endif // DMLX_METAL_KERNELS_COMMON_H

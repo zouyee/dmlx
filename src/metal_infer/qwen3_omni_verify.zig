@@ -71,3 +71,14 @@ pub extern fn qwen3_omni_native_decode_step(
     kv_views: [*]const Qwen3OmniKvView,
     out_logits_bf16: *anyopaque,
 ) c_int;
+pub extern fn qwen3_omni_native_decode_batch(
+    eng: *Qwen3OmniNativeEngine,
+    batch_size: i32,
+    token_ids: [*]const u32,
+    write_positions: [*]const i32,
+    kv_starts: [*]const i32,
+    rope_positions: [*]const i32,
+    sync_prefill_kv: i32,
+    kv_views: [*]const Qwen3OmniKvView,
+    out_logits_bf16: *anyopaque,
+) c_int;
