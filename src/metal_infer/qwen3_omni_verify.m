@@ -37,7 +37,7 @@ struct Qwen3OmniNativeEngine {
     id<MTLComputePipelineState> p_q4_gemv;
     id<MTLComputePipelineState> p_qk_norm_rope_kvwrite;
     id<MTLComputePipelineState> p_gqa_decode_attn;
-    id<MTLComputePipelineState> p_router_q4_topk8;
+    id<MTLComputePipelineState> p_rmsnorm_router_q4_topk8;
     id<MTLComputePipelineState> p_moe_gu_swiglu_q4;
     id<MTLComputePipelineState> p_moe_down_combine_q4;
 
@@ -105,14 +105,14 @@ Qwen3OmniNativeEngine *qwen3_omni_native_create(const Qwen3OmniModelDesc *desc) 
         eng->p_rmsnorm              = dmlx_make_pso(dev, lib, "omni_rmsnorm", "qwen3_omni");
         eng->p_q4_gemv              = dmlx_make_pso(dev, lib, "omni_q4_gemv", "qwen3_omni");
         eng->p_qk_norm_rope_kvwrite = dmlx_make_pso(dev, lib, "omni_qk_norm_rope_kvwrite", "qwen3_omni");
-        eng->p_gqa_decode_attn      = dmlx_make_pso(dev, lib, "omni_gqa_decode_attn", "qwen3_omni");
-        eng->p_router_q4_topk8      = dmlx_make_pso(dev, lib, "omni_router_q4_topk8", "qwen3_omni");
-        eng->p_moe_gu_swiglu_q4     = dmlx_make_pso(dev, lib, "omni_moe_gu_swiglu_q4", "qwen3_omni");
-        eng->p_moe_down_combine_q4  = dmlx_make_pso(dev, lib, "omni_moe_down_combine_q4", "qwen3_omni");
+        eng->p_gqa_decode_attn       = dmlx_make_pso(dev, lib, "omni_gqa_decode_attn", "qwen3_omni");
+        eng->p_rmsnorm_router_q4_topk8 = dmlx_make_pso(dev, lib, "omni_rmsnorm_router_q4_topk8", "qwen3_omni");
+        eng->p_moe_gu_swiglu_q4      = dmlx_make_pso(dev, lib, "omni_moe_gu_swiglu_q4", "qwen3_omni");
+        eng->p_moe_down_combine_q4   = dmlx_make_pso(dev, lib, "omni_moe_down_combine_q4", "qwen3_omni");
 
         if (!eng->p_embed_q4 || !eng->p_rmsnorm || !eng->p_q4_gemv ||
             !eng->p_qk_norm_rope_kvwrite || !eng->p_gqa_decode_attn ||
-            !eng->p_router_q4_topk8 || !eng->p_moe_gu_swiglu_q4 ||
+            !eng->p_rmsnorm_router_q4_topk8 || !eng->p_moe_gu_swiglu_q4 ||
             !eng->p_moe_down_combine_q4) {
             qwen3_omni_native_destroy(eng);
             return NULL;
@@ -170,7 +170,7 @@ void qwen3_omni_native_destroy(Qwen3OmniNativeEngine *eng) {
         eng->p_q4_gemv = nil;
         eng->p_qk_norm_rope_kvwrite = nil;
         eng->p_gqa_decode_attn = nil;
-        eng->p_router_q4_topk8 = nil;
+        eng->p_rmsnorm_router_q4_topk8 = nil;
         eng->p_moe_gu_swiglu_q4 = nil;
         eng->p_moe_down_combine_q4 = nil;
         eng->b_h = nil;
@@ -302,21 +302,17 @@ int qwen3_omni_native_decode_step(
             dmlx_enc_set_bytes(enc, &ec, &add1, sizeof(uint32_t), 7);
             [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-            dmlx_enc_set_pso(enc, &ec, eng->p_rmsnorm);
+            dmlx_enc_set_pso(enc, &ec, eng->p_rmsnorm_router_q4_topk8);
             dmlx_enc_set_buf(enc, &ec, eng->b_h, 0, 0);
             dmlx_enc_set_buf(enc, &ec, ml->post_ln.buf, ml->post_ln.offset, 1);
             dmlx_enc_set_buf(enc, &ec, eng->b_normed, 0, 2);
-            dmlx_enc_set_bytes(enc, &ec, &eps, sizeof(float), 3);
+            dmlx_enc_set_buf(enc, &ec, ml->router.w.buf, ml->router.w.offset, 3);
+            dmlx_enc_set_buf(enc, &ec, ml->router.scales.buf, ml->router.scales.offset, 4);
+            dmlx_enc_set_buf(enc, &ec, ml->router.biases.buf, ml->router.biases.offset, 5);
+            dmlx_enc_set_buf(enc, &ec, eng->b_top_idx, 0, 6);
+            dmlx_enc_set_buf(enc, &ec, eng->b_top_w, 0, 7);
+            dmlx_enc_set_bytes(enc, &ec, &eps, sizeof(float), 8);
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            dmlx_enc_set_pso(enc, &ec, eng->p_router_q4_topk8);
-            dmlx_enc_set_buf(enc, &ec, eng->b_normed, 0, 0);
-            dmlx_enc_set_buf(enc, &ec, ml->router.w.buf, ml->router.w.offset, 1);
-            dmlx_enc_set_buf(enc, &ec, ml->router.scales.buf, ml->router.scales.offset, 2);
-            dmlx_enc_set_buf(enc, &ec, ml->router.biases.buf, ml->router.biases.offset, 3);
-            dmlx_enc_set_buf(enc, &ec, eng->b_top_idx, 0, 4);
-            dmlx_enc_set_buf(enc, &ec, eng->b_top_w, 0, 5);
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
             dmlx_enc_set_pso(enc, &ec, eng->p_moe_gu_swiglu_q4);
             dmlx_enc_set_buf(enc, &ec, eng->b_normed, 0, 0);

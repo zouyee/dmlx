@@ -266,32 +266,62 @@ kernel void omni_gqa_decode_attn(
     }
 }
 
-// 6. Fused Q4 Router GEMV [128, 2048] + Top-8 + Softmax in ONE single TG.
-// Grid: (1, 1, 1), TG: (128, 1, 1).
-kernel void omni_router_q4_topk8(
-    const device bfloat* x [[buffer(0)]],
-    const device uchar* w [[buffer(1)]],
-    const device bfloat* scales [[buffer(2)]],
-    const device bfloat* biases [[buffer(3)]],
-    device uint* top_idx [[buffer(4)]],
-    device float* top_w [[buffer(5)]],
+// 6. Fused post_attention_layernorm (H=2048) + Q4 Router GEMV [128, 2048] + Top-8 + Softmax.
+// Grid: (1, 1, 1), TG: (256, 1, 1) (8 simdgroups x 16 experts = 128 experts).
+kernel void omni_rmsnorm_router_q4_topk8(
+    const device bfloat* h [[buffer(0)]],
+    const device bfloat* ln_w [[buffer(1)]],
+    device bfloat* normed_out [[buffer(2)]],
+    const device uchar* w [[buffer(3)]],
+    const device bfloat* scales [[buffer(4)]],
+    const device bfloat* biases [[buffer(5)]],
+    device uint* top_idx [[buffer(6)]],
+    device float* top_w [[buffer(7)]],
+    constant float& eps [[buffer(8)]],
     uint3 tid3 [[thread_position_in_threadgroup]])
 {
     const uint tid = tid3.x;
     const uint sg = tid >> 5u;
     const uint lane = tid & 31u;
+
+    const device bfloat4* h4 = (const device bfloat4*)h;
+    const device bfloat4* w4 = (const device bfloat4*)ln_w;
+    device bfloat4* o4 = (device bfloat4*)normed_out;
+    const float4 f0 = float4(h4[tid]);
+    const float4 f1 = float4(h4[tid + 256u]);
+    float sum_sq = simd_sum(dot(f0, f0) + dot(f1, f1));
+    threadgroup float shared[8];
+    if (lane == 0u) shared[sg] = sum_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float v = (tid < 8u) ? shared[tid] : 0.0f;
+        v = simd_sum(v);
+        if (tid == 0u) shared[0] = rsqrt(v / 2048.0f + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_rms = shared[0];
+
+    threadgroup bfloat tg_x[2048];
+    threadgroup bfloat4* tgx4 = (threadgroup bfloat4*)tg_x;
+    const bfloat4 n0 = bfloat4(float4(bfloat4(f0 * inv_rms)) * float4(w4[tid]));
+    const bfloat4 n1 = bfloat4(float4(bfloat4(f1 * inv_rms)) * float4(w4[tid + 256u]));
+    o4[tid]        = n0;
+    o4[tid + 256u] = n1;
+    tgx4[tid]        = n0;
+    tgx4[tid + 256u] = n1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     const uint gl = lane >> 2u;
     const uint sub = lane & 3u;
-
     bfloat4 xa0[4], xa1[4], xa2[4], xa3[4];
     float xsum[4];
     #pragma unroll
     for (uint it = 0u; it < 4u; ++it) {
         const uint k0 = (it * 8u + gl) * 64u + sub * 16u;
-        xa0[it] = *((const device bfloat4*)(x + k0 + 0u));
-        xa1[it] = *((const device bfloat4*)(x + k0 + 4u));
-        xa2[it] = *((const device bfloat4*)(x + k0 + 8u));
-        xa3[it] = *((const device bfloat4*)(x + k0 + 12u));
+        xa0[it] = *((const threadgroup bfloat4*)(tg_x + k0 + 0u));
+        xa1[it] = *((const threadgroup bfloat4*)(tg_x + k0 + 4u));
+        xa2[it] = *((const threadgroup bfloat4*)(tg_x + k0 + 8u));
+        xa3[it] = *((const threadgroup bfloat4*)(tg_x + k0 + 12u));
         xsum[it] = (float(xa0[it][0]) + float(xa0[it][1]) + float(xa0[it][2]) + float(xa0[it][3]))
                  + (float(xa1[it][0]) + float(xa1[it][1]) + float(xa1[it][2]) + float(xa1[it][3]))
                  + (float(xa2[it][0]) + float(xa2[it][1]) + float(xa2[it][2]) + float(xa2[it][3]))
@@ -299,7 +329,7 @@ kernel void omni_router_q4_topk8(
     }
 
     threadgroup float tg_logits[128];
-    for (uint r = sg; r < 128u; r += 4u) {
+    for (uint r = sg; r < 128u; r += 8u) {
         float acc = 0.0f;
         #pragma unroll
         for (uint it = 0u; it < 4u; ++it) {
