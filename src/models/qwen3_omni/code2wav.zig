@@ -14,6 +14,7 @@ const fast_mod = @import("mlx").fast;
 const activations = @import("mlx").activations;
 const quantize_mod = @import("mlx").quantize;
 const safetensors_reader = @import("mlx").safetensors_reader;
+const qwen4_gdn = @import("../qwen4/gdn.zig");
 const config_mod = @import("config.zig");
 const thinker_mod = @import("thinker.zig");
 
@@ -26,6 +27,35 @@ const loadQuantLinear = thinker_mod.loadQuantLinear;
 
 pub const samples_per_frame: usize = 1920; // 2*2 * 8*5*4*3 = 1920 -> 12.5 Hz to 24 kHz
 pub const sample_rate: usize = 24000;
+
+const snake_beta_bf16_src =
+    \\    const uint c = thread_position_in_grid.x;
+    \\    const uint t = thread_position_in_grid.y;
+    \\    const uint C = (uint)x_shape[2];
+    \\    const size_t idx = (size_t)t * C + c;
+    \\    const float xv = float(x[idx]);
+    \\    const float s = metal::sin(xv * float(exp_alpha[c]));
+    \\    out[idx] = bfloat(xv + (s * s) * float(inv_exp_beta[c]));
+    \\
+;
+
+var snake_beta_kernel: ?c.c.mlx_fast_metal_kernel = null;
+var snake_beta_kernel_broken: bool = false;
+
+fn getSnakeBetaKernel() ?c.c.mlx_fast_metal_kernel {
+    if (snake_beta_kernel) |k| return k;
+    if (snake_beta_kernel_broken) return null;
+    snake_beta_kernel = qwen4_gdn.buildMlxKernel(
+        "omni_snake_beta_bf16",
+        &.{ "x", "exp_alpha", "inv_exp_beta" },
+        &.{"out"},
+        snake_beta_bf16_src,
+    ) catch {
+        snake_beta_kernel_broken = true;
+        return null;
+    };
+    return snake_beta_kernel.?;
+}
 
 const BiasQuantLinear = struct {
     lin: QuantLinear,
@@ -107,6 +137,31 @@ const SnakeBeta = struct {
 
     /// Input/output shape: [B, L, C] (channels-last NLC).
     fn forward(self: *const SnakeBeta, ctx: EagerContext, x: Array) !Array {
+        const xs = x.shape();
+        if (xs.len == 3 and xs[0] == 1 and x.dtype() == .bfloat16 and
+            self.exp_alpha.dtype() == .bfloat16 and self.inv_exp_beta.dtype() == .bfloat16)
+        {
+            if (getSnakeBetaKernel()) |kern| {
+                const l = xs[1];
+                const ch = xs[2];
+                const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, ch, l, 1));
+                try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(ch, 256), 1, 1));
+                try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, l, ch }, 3, c.c.MLX_BFLOAT16));
+                const in_v = c.c.mlx_vector_array_new();
+                defer _ = c.c.mlx_vector_array_free(in_v);
+                try c.check(c.c.mlx_vector_array_append_value(in_v, x.inner));
+                try c.check(c.c.mlx_vector_array_append_value(in_v, self.exp_alpha.inner));
+                try c.check(c.c.mlx_vector_array_append_value(in_v, self.inv_exp_beta.inner));
+                var out_v = c.c.mlx_vector_array_new();
+                defer _ = c.c.mlx_vector_array_free(out_v);
+                try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, kern, in_v, cfg, ctx.stream.inner));
+                var o0 = c.c.mlx_array_new();
+                try c.check(c.c.mlx_vector_array_get(&o0, out_v, 0));
+                return Array.fromHandle(o0);
+            }
+        }
         var xa = try ops.multiply(ctx, x, self.exp_alpha);
         defer xa.deinit();
         var sin_raw = c.c.mlx_array_new();
@@ -124,20 +179,46 @@ const SnakeBeta = struct {
 
 const CausalConv1d = struct {
     weight: Array, // MLX layout: [out_c, kernel_sz, in_c / groups]
+    w_t_1x1: ?Array = null, // [in_c, out_c] pre-transposed for kernel_sz == 1 fused addmm
     bias: Array,
+    zero_bf16: ?Array = null, // pre-evaluated scalar 0.0 bf16 for left padding
     kernel_sz: i32,
     dilation: i32,
     stride: i32,
     groups: i32,
 
-    fn load(index: *safetensors_reader.TensorIndex, prefix: []const u8, kernel_sz: i32, dilation: i32, stride: i32, groups: i32) !CausalConv1d {
+    fn load(ctx: EagerContext, index: *safetensors_reader.TensorIndex, prefix: []const u8, kernel_sz: i32, dilation: i32, stride: i32, groups: i32) !CausalConv1d {
         var buf: [320]u8 = undefined;
         var w = try loadRequired(index, try std.fmt.bufPrint(&buf, "{s}.conv.weight", .{prefix}));
         errdefer w.deinit();
-        const b = try loadRequired(index, try std.fmt.bufPrint(&buf, "{s}.conv.bias", .{prefix}));
+        var b = try loadRequired(index, try std.fmt.bufPrint(&buf, "{s}.conv.bias", .{prefix}));
+        errdefer b.deinit();
+
+        var w_t_1x1: ?Array = null;
+        if (kernel_sz == 1 and stride == 1 and groups == 1) {
+            const ws = w.shape();
+            var w_2d = try ops.reshape(ctx, w, &[_]i32{ ws[0], ws[2] });
+            defer w_2d.deinit();
+            var wt = try ops.transpose(ctx, w_2d);
+            try wt.eval();
+            w_t_1x1 = wt;
+        }
+        errdefer if (w_t_1x1) |*wt| wt.deinit();
+
+        var zero_bf16: ?Array = null;
+        if ((kernel_sz - 1) * dilation + 1 - stride > 0) {
+            var z0 = Array.fromHandle(c.c.mlx_array_new_float(0.0));
+            defer z0.deinit();
+            var z_bf = try ops.astype(ctx, z0, .bfloat16);
+            try z_bf.eval();
+            zero_bf16 = z_bf;
+        }
+
         return .{
             .weight = w,
+            .w_t_1x1 = w_t_1x1,
             .bias = b,
+            .zero_bf16 = zero_bf16,
             .kernel_sz = kernel_sz,
             .dilation = dilation,
             .stride = stride,
@@ -147,26 +228,36 @@ const CausalConv1d = struct {
 
     fn deinit(self: *CausalConv1d) void {
         self.weight.deinit();
+        if (self.w_t_1x1) |*wt| wt.deinit();
         self.bias.deinit();
+        if (self.zero_bf16) |*z| z.deinit();
     }
 
     /// Input/output shape: [B, L, C] (channels-last NLC).
     fn forward(self: *const CausalConv1d, ctx: EagerContext, x_nlc: Array) !Array {
+        if (self.w_t_1x1) |wt| {
+            return ops.addmm(ctx, self.bias, x_nlc, wt, 1.0, 1.0);
+        }
+
         const eff_k = (self.kernel_sz - 1) * self.dilation + 1;
         const left_pad = eff_k - self.stride;
 
         var padded: ?Array = null;
         defer if (padded) |*p| p.deinit();
         const conv_in = if (left_pad > 0) blk: {
-            var zero_val = Array.fromHandle(c.c.mlx_array_new_float(0.0));
-            defer zero_val.deinit();
-            var zero_cast = try ops.astype(ctx, zero_val, x_nlc.dtype());
-            defer zero_cast.deinit();
             const axes = [_]c_int{1};
             const low = [_]c_int{@intCast(left_pad)};
             const high = [_]c_int{0};
             var pad_raw = c.c.mlx_array_new();
-            try c.check(c.c.mlx_pad(&pad_raw, x_nlc.inner, &axes, 1, &low, 1, &high, 1, zero_cast.inner, "constant", ctx.stream.inner));
+            if (x_nlc.dtype() == .bfloat16 and self.zero_bf16 != null) {
+                try c.check(c.c.mlx_pad(&pad_raw, x_nlc.inner, &axes, 1, &low, 1, &high, 1, self.zero_bf16.?.inner, "constant", ctx.stream.inner));
+            } else {
+                var zero_val = Array.fromHandle(c.c.mlx_array_new_float(0.0));
+                defer zero_val.deinit();
+                var zero_cast = try ops.astype(ctx, zero_val, x_nlc.dtype());
+                defer zero_cast.deinit();
+                try c.check(c.c.mlx_pad(&pad_raw, x_nlc.inner, &axes, 1, &low, 1, &high, 1, zero_cast.inner, "constant", ctx.stream.inner));
+            }
             padded = Array.fromHandle(pad_raw);
             break :blk padded.?;
         } else x_nlc;
@@ -232,9 +323,9 @@ const ConvNeXtBlock = struct {
     pwconv2: BiasQuantLinear,
     gamma: Array,
 
-    fn load(index: *safetensors_reader.TensorIndex, prefix: []const u8, dim: i32, gs: i32, bits: i32) !ConvNeXtBlock {
+    fn load(ctx: EagerContext, index: *safetensors_reader.TensorIndex, prefix: []const u8, dim: i32, gs: i32, bits: i32) !ConvNeXtBlock {
         var buf: [320]u8 = undefined;
-        var dwconv = try CausalConv1d.load(index, try std.fmt.bufPrint(&buf, "{s}.dwconv", .{prefix}), 7, 1, 1, dim);
+        var dwconv = try CausalConv1d.load(ctx, index, try std.fmt.bufPrint(&buf, "{s}.dwconv", .{prefix}), 7, 1, 1, dim);
         errdefer dwconv.deinit();
         var norm_w = try loadRequired(index, try std.fmt.bufPrint(&buf, "{s}.norm.weight", .{prefix}));
         errdefer norm_w.deinit();
@@ -285,11 +376,11 @@ const DecoderResUnit = struct {
         var buf: [320]u8 = undefined;
         var act1 = try SnakeBeta.load(ctx, index, try std.fmt.bufPrint(&buf, "{s}.act1", .{prefix}));
         errdefer act1.deinit();
-        var conv1 = try CausalConv1d.load(index, try std.fmt.bufPrint(&buf, "{s}.conv1", .{prefix}), 7, dilation, 1, 1);
+        var conv1 = try CausalConv1d.load(ctx, index, try std.fmt.bufPrint(&buf, "{s}.conv1", .{prefix}), 7, dilation, 1, 1);
         errdefer conv1.deinit();
         var act2 = try SnakeBeta.load(ctx, index, try std.fmt.bufPrint(&buf, "{s}.act2", .{prefix}));
         errdefer act2.deinit();
-        const conv2 = try CausalConv1d.load(index, try std.fmt.bufPrint(&buf, "{s}.conv2", .{prefix}), 1, 1, 1, 1);
+        const conv2 = try CausalConv1d.load(ctx, index, try std.fmt.bufPrint(&buf, "{s}.conv2", .{prefix}), 1, 1, 1, 1);
         return .{ .act1 = act1, .conv1 = conv1, .act2 = act2, .conv2 = conv2 };
     }
 
@@ -437,40 +528,46 @@ const PreTransformerLayer = struct {
         var n1 = try fast_mod.rmsNorm(ctx, x, self.input_ln, self.rms_norm_eps);
         defer n1.deinit();
 
-        var q_lin = try self.q_proj.apply(ctx, n1);
-        defer q_lin.deinit();
-        var k_lin = try self.k_proj.apply(ctx, n1);
-        defer k_lin.deinit();
-        var v_lin = try self.v_proj.apply(ctx, n1);
-        defer v_lin.deinit();
+        var attn_flat: Array = undefined;
+        if (l == 1) {
+            // For a single frame (l == 1), softmax of a 1x1 score is identically 1.0,
+            // so SDPA(Q, K, V) == V exactly; skip Q/K projections, RoPE, transposes, and SDPA.
+            attn_flat = try self.v_proj.apply(ctx, n1);
+        } else {
+            var q_lin = try self.q_proj.apply(ctx, n1);
+            defer q_lin.deinit();
+            var k_lin = try self.k_proj.apply(ctx, n1);
+            defer k_lin.deinit();
+            var v_lin = try self.v_proj.apply(ctx, n1);
+            defer v_lin.deinit();
 
-        var q_4d = try ops.reshape(ctx, q_lin, &[_]i32{ b, l, self.num_heads, self.head_dim });
-        defer q_4d.deinit();
-        var k_4d = try ops.reshape(ctx, k_lin, &[_]i32{ b, l, self.num_heads, self.head_dim });
-        defer k_4d.deinit();
-        var v_4d = try ops.reshape(ctx, v_lin, &[_]i32{ b, l, self.num_heads, self.head_dim });
-        defer v_4d.deinit();
+            var q_4d = try ops.reshape(ctx, q_lin, &[_]i32{ b, l, self.num_heads, self.head_dim });
+            defer q_4d.deinit();
+            var k_4d = try ops.reshape(ctx, k_lin, &[_]i32{ b, l, self.num_heads, self.head_dim });
+            defer k_4d.deinit();
+            var v_4d = try ops.reshape(ctx, v_lin, &[_]i32{ b, l, self.num_heads, self.head_dim });
+            defer v_4d.deinit();
 
-        var q_t = try shape_mod.transposeAxes(ctx, q_4d, &[_]i32{ 0, 2, 1, 3 });
-        defer q_t.deinit();
-        var k_t = try shape_mod.transposeAxes(ctx, k_4d, &[_]i32{ 0, 2, 1, 3 });
-        defer k_t.deinit();
-        var v_t = try shape_mod.transposeAxes(ctx, v_4d, &[_]i32{ 0, 2, 1, 3 });
-        defer v_t.deinit();
+            var q_t = try shape_mod.transposeAxes(ctx, q_4d, &[_]i32{ 0, 2, 1, 3 });
+            defer q_t.deinit();
+            var k_t = try shape_mod.transposeAxes(ctx, k_4d, &[_]i32{ 0, 2, 1, 3 });
+            defer k_t.deinit();
+            var v_t = try shape_mod.transposeAxes(ctx, v_4d, &[_]i32{ 0, 2, 1, 3 });
+            defer v_t.deinit();
 
-        var q_rope = try fast_mod.rope(ctx, q_t, self.head_dim, false, self.rope_theta, 1.0, 0, null);
-        defer q_rope.deinit();
-        var k_rope = try fast_mod.rope(ctx, k_t, self.head_dim, false, self.rope_theta, 1.0, 0, null);
-        defer k_rope.deinit();
+            var q_rope = try fast_mod.rope(ctx, q_t, self.head_dim, false, self.rope_theta, 1.0, 0, null);
+            defer q_rope.deinit();
+            var k_rope = try fast_mod.rope(ctx, k_t, self.head_dim, false, self.rope_theta, 1.0, 0, null);
+            defer k_rope.deinit();
 
-        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
-        const mask_mode: []const u8 = if (l > 1) "causal" else "";
-        var attn = try fast_mod.scaledDotProductAttention(ctx, q_rope, k_rope, v_t, scale, mask_mode, null, null);
-        defer attn.deinit();
+            const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
+            var attn = try fast_mod.scaledDotProductAttention(ctx, q_rope, k_rope, v_t, scale, "causal", null, null);
+            defer attn.deinit();
 
-        var attn_t = try shape_mod.transposeAxes(ctx, attn, &[_]i32{ 0, 2, 1, 3 });
-        defer attn_t.deinit();
-        var attn_flat = try ops.reshape(ctx, attn_t, &[_]i32{ b, l, self.num_heads * self.head_dim });
+            var attn_t = try shape_mod.transposeAxes(ctx, attn, &[_]i32{ 0, 2, 1, 3 });
+            defer attn_t.deinit();
+            attn_flat = try ops.reshape(ctx, attn_t, &[_]i32{ b, l, self.num_heads * self.head_dim });
+        }
         defer attn_flat.deinit();
 
         var o = try self.o_proj.apply(ctx, attn_flat);
@@ -552,11 +649,11 @@ pub const Code2WavModel = struct {
         for (0..2) |i| {
             upsample_conv[i] = try CausalTransConv1d.load(index, try std.fmt.bufPrint(&buf, "code2wav.upsample.{d}.0", .{i}), 2, 2);
             errdefer upsample_conv[i].deinit();
-            upsample_next[i] = try ConvNeXtBlock.load(index, try std.fmt.bufPrint(&buf, "code2wav.upsample.{d}.1", .{i}), @intCast(cfg.hidden_size), gs, bits);
+            upsample_next[i] = try ConvNeXtBlock.load(ctx, index, try std.fmt.bufPrint(&buf, "code2wav.upsample.{d}.1", .{i}), @intCast(cfg.hidden_size), gs, bits);
             built_up += 1;
         }
 
-        var dec_in = try CausalConv1d.load(index, "code2wav.decoder.0", 7, 1, 1, 1);
+        var dec_in = try CausalConv1d.load(ctx, index, "code2wav.decoder.0", 7, 1, 1, 1);
         errdefer dec_in.deinit();
 
         const rates = [_]i32{ 8, 5, 4, 3 };
@@ -570,7 +667,8 @@ pub const Code2WavModel = struct {
 
         var dec_snake = try SnakeBeta.load(ctx, index, "code2wav.decoder.5");
         errdefer dec_snake.deinit();
-        const dec_out = try CausalConv1d.load(index, "code2wav.decoder.6", 7, 1, 1, 1);
+        const dec_out = try CausalConv1d.load(ctx, index, "code2wav.decoder.6", 7, 1, 1, 1);
+        _ = getSnakeBetaKernel();
 
         return .{
             .allocator = allocator,
@@ -601,6 +699,15 @@ pub const Code2WavModel = struct {
         for (&self.dec_blocks) |*b| b.deinit();
         self.dec_snake.deinit();
         self.dec_out.deinit();
+    }
+
+    /// Warm up the 1-frame vocoder kernels (addmm / conv1d / SnakeBeta) at load time
+    /// so Turn 1 first-audio incurs zero Metal shader JIT stall.
+    pub fn warmup1Frame(self: *const Code2WavModel) void {
+        const dummy = [_][16]u32{[_]u32{0} ** 16};
+        if (self.decodeFrames(&dummy)) |pcm| {
+            self.allocator.free(pcm);
+        } else |_| {}
     }
 
     /// Decode `num_frames` codec frames (row-major `[num_frames][16]` u32) into float32 PCM [-1, 1].
@@ -692,11 +799,25 @@ pub const Code2WavModel = struct {
         cur.deinit();
         defer wav.deinit();
 
+        const n_samples = n_frames * samples_per_frame;
+        if (wav.dtype() == .bfloat16) {
+            try wav.eval();
+            const total_elems = c.c.mlx_array_size(wav.inner);
+            const out_len = @min(n_samples, total_elems);
+            const raw_bytes = c.c.mlx_array_data_uint8(wav.inner);
+            const raw_u16: [*]const u16 = @ptrCast(@alignCast(raw_bytes));
+            const pcm = try self.allocator.alloc(f32, out_len);
+            for (0..out_len) |i| {
+                const v: f32 = @bitCast(@as(u32, raw_u16[i]) << 16);
+                pcm[i] = std.math.clamp(v, -1.0, 1.0);
+            }
+            return pcm;
+        }
+
         var wav_f32 = try ops.astype(self.ctx, wav, .float32);
         defer wav_f32.deinit();
         try wav_f32.eval();
 
-        const n_samples = n_frames * samples_per_frame;
         const src = try wav_f32.dataSlice(f32);
         const out_len = @min(n_samples, src.len);
         const pcm = try self.allocator.alloc(f32, out_len);
@@ -713,7 +834,7 @@ pub const Code2WavModel = struct {
 pub const SpeechStream = struct {
     allocator: std.mem.Allocator,
     model: *const Code2WavModel,
-    first_chunk_frames: usize = 2,
+    first_chunk_frames: usize = 1,
     steady_chunk_frames: usize = 25,
     left_context_frames: usize = 25,
     frames: std.ArrayList([16]u32) = .empty,

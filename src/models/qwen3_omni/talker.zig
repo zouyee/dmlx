@@ -17,6 +17,7 @@ const quantize_mod = @import("mlx").quantize;
 const safetensors_reader = @import("mlx").safetensors_reader;
 const kvcache = @import("../../kvcache.zig");
 const qwen4_moe = @import("../qwen4/moe.zig");
+const qwen4_gdn = @import("../qwen4/gdn.zig");
 const omni_metal = @import("../../metal_infer/qwen3_omni_verify.zig");
 const config_mod = @import("config.zig");
 const thinker_mod = @import("thinker.zig");
@@ -31,6 +32,127 @@ const loadQuantLinear = thinker_mod.loadQuantLinear;
 
 pub const codec_special_start: usize = 2048;
 pub const codec_special_end: usize = 3072;
+
+const talker_router_topk6_src =
+    \\    const uint lane = thread_position_in_threadgroup.x;
+    \\    const uint s = threadgroup_position_in_grid.y;
+    \\    float vals[4];
+    \\    uint idxs[4];
+    \\    for (uint i = 0; i < 4; ++i) {
+    \\        uint idx = lane + i * 32;
+    \\        vals[i] = float(logits[s * 128 + idx]);
+    \\        idxs[i] = idx;
+    \\    }
+    \\    float top_v[6];
+    \\    uint top_i[6];
+    \\    for (uint k = 0; k < 6; ++k) {
+    \\        float lmax = -1e38f;
+    \\        uint lpos = 0;
+    \\        for (uint i = 0; i < 4; ++i) {
+    \\            if (vals[i] > lmax) { lmax = vals[i]; lpos = i; }
+    \\        }
+    \\        float gmax = metal::simd_max(lmax);
+    \\        uint cand = (lmax == gmax) ? idxs[lpos] : 0xFFFFFFFFu;
+    \\        uint winner = metal::simd_min(cand);
+    \\        top_v[k] = gmax;
+    \\        top_i[k] = winner;
+    \\        if (idxs[lpos] == winner) {
+    \\            vals[lpos] = -1e38f;
+    \\        }
+    \\    }
+    \\    float e = (lane < 6) ? metal::exp(top_v[lane] - top_v[0]) : 0.0f;
+    \\    float denom = metal::simd_sum(e);
+    \\    if (lane < 6) {
+    \\        top_idx[s * 6 + lane] = top_i[lane];
+    \\        top_w[s * 6 + lane] = e / denom;
+    \\    }
+    \\
+;
+
+const talker_swiglu_split_src =
+    \\    const uint d4 = thread_position_in_grid.x;
+    \\    const uint n = thread_position_in_grid.y;
+    \\    const device bfloat4* gu4 = (const device bfloat4*)gu;
+    \\    float4 g = float4(gu4[(size_t)n * 192u + d4]);
+    \\    bfloat4 ga = bfloat4(g / (1.0f + metal::exp(-g)));
+    \\    ((device bfloat4*)out)[(size_t)n * 96u + d4] = bfloat4(float4(ga) * float4(gu4[(size_t)n * 192u + 96u + d4]));
+    \\
+;
+
+const talker_moe_prep_perm_src =
+    \\    const uint i = thread_position_in_grid.x;
+    \\    const uint ord = order[i];
+    \\    eids[i] = flat_idx[ord];
+    \\    src_rows[i] = ord / 6u;
+    \\    inv_order[ord] = i;
+    \\
+;
+
+const talker_moe_gather_x_src =
+    \\    const uint d4 = thread_position_in_grid.x;
+    \\    const uint p = thread_position_in_grid.y;
+    \\    const uint row = src_rows[p];
+    \\    ((device bfloat4*)x_sorted)[(size_t)p * 256u + d4] = ((const device bfloat4*)x)[(size_t)row * 256u + d4];
+    \\
+;
+
+const talker_moe_combine_sorted_src =
+    \\    const uint d4 = thread_position_in_grid.x;
+    \\    const uint s = thread_position_in_grid.y;
+    \\    const device bfloat4* d_vec = (const device bfloat4*)d_sorted;
+    \\    float4 acc = float4(0.0f);
+    \\    #pragma unroll
+    \\    for (uint k = 0; k < 6; ++k) {
+    \\        const uint row = inv_order[s * 6u + k];
+    \\        acc += float4(d_vec[(size_t)row * 256u + d4]) * weights_f32[s * 6u + k];
+    \\    }
+    \\    ((device bfloat4*)out)[(size_t)s * 256u + d4] = bfloat4(acc);
+    \\
+;
+
+const TalkerMoeKernels = struct {
+    router_topk6: c.c.mlx_fast_metal_kernel,
+    swiglu_split: c.c.mlx_fast_metal_kernel,
+    prep_perm: c.c.mlx_fast_metal_kernel,
+    gather_x: c.c.mlx_fast_metal_kernel,
+    moe_combine_sorted: c.c.mlx_fast_metal_kernel,
+};
+
+var talker_moe_kernels: ?TalkerMoeKernels = null;
+var talker_moe_kernels_broken: bool = false;
+
+fn getTalkerMoeKernels() ?TalkerMoeKernels {
+    if (talker_moe_kernels) |k| return k;
+    if (talker_moe_kernels_broken) return null;
+    const k0 = qwen4_gdn.buildMlxKernel("talker_router_topk6", &.{"logits"}, &.{ "top_idx", "top_w" }, talker_router_topk6_src) catch {
+        talker_moe_kernels_broken = true;
+        return null;
+    };
+    const k1 = qwen4_gdn.buildMlxKernel("talker_swiglu_split", &.{"gu"}, &.{"out"}, talker_swiglu_split_src) catch {
+        talker_moe_kernels_broken = true;
+        return null;
+    };
+    const k2 = qwen4_gdn.buildMlxKernel("talker_moe_prep_perm", &.{ "flat_idx", "order" }, &.{ "eids", "src_rows", "inv_order" }, talker_moe_prep_perm_src) catch {
+        talker_moe_kernels_broken = true;
+        return null;
+    };
+    const k3 = qwen4_gdn.buildMlxKernel("talker_moe_gather_x", &.{ "x", "src_rows" }, &.{"x_sorted"}, talker_moe_gather_x_src) catch {
+        talker_moe_kernels_broken = true;
+        return null;
+    };
+    const k4 = qwen4_gdn.buildMlxKernel("talker_moe_combine_sorted", &.{ "d_sorted", "inv_order", "weights_f32" }, &.{"out"}, talker_moe_combine_sorted_src) catch {
+        talker_moe_kernels_broken = true;
+        return null;
+    };
+    talker_moe_kernels = .{
+        .router_topk6 = k0,
+        .swiglu_split = k1,
+        .prep_perm = k2,
+        .gather_x = k3,
+        .moe_combine_sorted = k4,
+    };
+    return talker_moe_kernels.?;
+}
 
 pub const TalkerResizeMlp = struct {
     fc1: QuantLinear,
@@ -729,54 +851,189 @@ const TalkerLayer = struct {
         // Routed MoE (top-6 of 128)
         var r_raw = try self.gate.apply(ctx, n2);
         defer r_raw.deinit();
-        var r_f32 = try ops.astype(ctx, r_raw, .float32);
-        defer r_f32.deinit();
 
-        var probs_raw = c.c.mlx_array_new();
-        try c.check(c.c.mlx_softmax_axis(&probs_raw, r_f32.inner, -1, true, ctx.stream.inner));
-        var probs = Array.fromHandle(probs_raw);
-        defer probs.deinit();
+        var routed_out: Array = blk_routed: {
+            if (r_raw.shape()[2] == 128 and self.top_k == 6 and h == 1024 and self.moe_inter == 384 and orig_dt == .bfloat16 and n > 4) {
+                if (getTalkerMoeKernels()) |mk| {
+                    var idx_flat: Array = undefined;
+                    var weights_f32: Array = undefined;
+                    {
+                        const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                        defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                        try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 32, n, 1));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ n, 6 }, 2, c.c.MLX_UINT32));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ n, 6 }, 2, c.c.MLX_FLOAT32));
+                        const in_v = c.c.mlx_vector_array_new();
+                        defer _ = c.c.mlx_vector_array_free(in_v);
+                        try c.check(c.c.mlx_vector_array_append_value(in_v, r_raw.inner));
+                        var out_v = c.c.mlx_vector_array_new();
+                        defer _ = c.c.mlx_vector_array_free(out_v);
+                        try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.router_topk6, in_v, cfg, ctx.stream.inner));
+                        var out0 = c.c.mlx_array_new();
+                        try c.check(c.c.mlx_vector_array_get(&out0, out_v, 0));
+                        errdefer _ = c.c.mlx_array_free(out0);
+                        var out1 = c.c.mlx_array_new();
+                        try c.check(c.c.mlx_vector_array_get(&out1, out_v, 1));
+                        idx_flat = Array.fromHandle(out0);
+                        weights_f32 = Array.fromHandle(out1);
+                    }
+                    defer idx_flat.deinit();
+                    defer weights_f32.deinit();
 
-        var neg_probs = try ops.negative(ctx, probs);
-        defer neg_probs.deinit();
-        var part = try sort_mod.argpartitionAxis(ctx, neg_probs, self.top_k - 1, -1);
-        defer part.deinit();
-        var topk_inds = try shape_mod.slice(ctx, part, &[_]i32{ 0, 0, 0 }, &[_]i32{ b, l, self.top_k }, &[_]i32{ 1, 1, 1 });
-        defer topk_inds.deinit();
-        var topk_scores = try shape_mod.takeAlongAxis(ctx, probs, topk_inds, -1);
-        defer topk_scores.deinit();
-        var score_sum = try reduce_mod.sumAxis(ctx, topk_scores, -1, true);
-        defer score_sum.deinit();
-        var norm_scores = try ops.divide(ctx, topk_scores, score_sum);
-        defer norm_scores.deinit();
-        var scores_cast = try ops.astype(ctx, norm_scores, orig_dt);
-        defer scores_cast.deinit();
+                    const pairs = n * 6;
+                    var flat_idx = try ops.reshape(ctx, idx_flat, &[_]i32{pairs});
+                    defer flat_idx.deinit();
+                    var order = try sort_mod.argsortAxis(ctx, flat_idx, 0);
+                    defer order.deinit();
 
-        var x_exp = try ops.reshape(ctx, n2, &[_]i32{ n, 1, 1, h });
-        defer x_exp.deinit();
-        var inds_flat = try ops.reshape(ctx, topk_inds, &[_]i32{ n, self.top_k });
-        defer inds_flat.deinit();
+                    var eids: Array = undefined;
+                    var src_rows: Array = undefined;
+                    var inv_order: Array = undefined;
+                    {
+                        const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                        defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                        try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, pairs, 1, 1));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(pairs, 256), 1, 1));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{pairs}, 1, c.c.MLX_UINT32));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{pairs}, 1, c.c.MLX_UINT32));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{pairs}, 1, c.c.MLX_UINT32));
+                        const in_v = c.c.mlx_vector_array_new();
+                        defer _ = c.c.mlx_vector_array_free(in_v);
+                        try c.check(c.c.mlx_vector_array_append_value(in_v, flat_idx.inner));
+                        try c.check(c.c.mlx_vector_array_append_value(in_v, order.inner));
+                        var out_v = c.c.mlx_vector_array_new();
+                        defer _ = c.c.mlx_vector_array_free(out_v);
+                        try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.prep_perm, in_v, cfg, ctx.stream.inner));
+                        var out0 = c.c.mlx_array_new();
+                        try c.check(c.c.mlx_vector_array_get(&out0, out_v, 0));
+                        errdefer _ = c.c.mlx_array_free(out0);
+                        var out1 = c.c.mlx_array_new();
+                        try c.check(c.c.mlx_vector_array_get(&out1, out_v, 1));
+                        errdefer _ = c.c.mlx_array_free(out1);
+                        var out2 = c.c.mlx_array_new();
+                        try c.check(c.c.mlx_vector_array_get(&out2, out_v, 2));
+                        eids = Array.fromHandle(out0);
+                        src_rows = Array.fromHandle(out1);
+                        inv_order = Array.fromHandle(out2);
+                    }
+                    defer eids.deinit();
+                    defer src_rows.deinit();
+                    defer inv_order.deinit();
 
-        var sw_gu = try self.switch_gate_up.gather(ctx, x_exp, inds_flat, false);
-        defer sw_gu.deinit();
-        var sw_g = try shape_mod.slice(ctx, sw_gu, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ n, self.top_k, 1, self.moe_inter }, &[_]i32{ 1, 1, 1, 1 });
-        defer sw_g.deinit();
-        var sw_u = try shape_mod.slice(ctx, sw_gu, &[_]i32{ 0, 0, 0, self.moe_inter }, &[_]i32{ n, self.top_k, 1, 2 * self.moe_inter }, &[_]i32{ 1, 1, 1, 1 });
-        defer sw_u.deinit();
-        var sw_act = try activations.silu(ctx, sw_g);
-        defer sw_act.deinit();
-        var sw_mid = try ops.multiply(ctx, sw_act, sw_u);
-        defer sw_mid.deinit();
-        var sw_d = try self.switch_down.gather(ctx, sw_mid, inds_flat, false);
-        defer sw_d.deinit();
+                    var x_sorted: Array = undefined;
+                    {
+                        const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                        defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                        try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 256, pairs, 1));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ pairs, 1, 1024 }, 3, c.c.MLX_BFLOAT16));
+                        const in_v = c.c.mlx_vector_array_new();
+                        defer _ = c.c.mlx_vector_array_free(in_v);
+                        try c.check(c.c.mlx_vector_array_append_value(in_v, n2.inner));
+                        try c.check(c.c.mlx_vector_array_append_value(in_v, src_rows.inner));
+                        var out_v = c.c.mlx_vector_array_new();
+                        defer _ = c.c.mlx_vector_array_free(out_v);
+                        try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.gather_x, in_v, cfg, ctx.stream.inner));
+                        var out0 = c.c.mlx_array_new();
+                        try c.check(c.c.mlx_vector_array_get(&out0, out_v, 0));
+                        x_sorted = Array.fromHandle(out0);
+                    }
+                    defer x_sorted.deinit();
 
-        var scores_4d = try ops.reshape(ctx, scores_cast, &[_]i32{ n, self.top_k, 1, 1 });
-        defer scores_4d.deinit();
-        var weighted = try ops.multiply(ctx, sw_d, scores_4d);
-        defer weighted.deinit();
-        var summed = try reduce_mod.sumAxis(ctx, weighted, 1, false);
-        defer summed.deinit();
-        var routed_out = try ops.reshape(ctx, summed, &[_]i32{ b, l, h });
+                    var gu_sorted = try self.switch_gate_up.gather(ctx, x_sorted, eids, true);
+                    defer gu_sorted.deinit();
+
+                    var mid_sorted: Array = undefined;
+                    {
+                        const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                        defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                        try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 96, pairs, 1));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 96, 1, 1));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ pairs, 1, 384 }, 3, c.c.MLX_BFLOAT16));
+                        const in_v = c.c.mlx_vector_array_new();
+                        defer _ = c.c.mlx_vector_array_free(in_v);
+                        try c.check(c.c.mlx_vector_array_append_value(in_v, gu_sorted.inner));
+                        var out_v = c.c.mlx_vector_array_new();
+                        defer _ = c.c.mlx_vector_array_free(out_v);
+                        try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.swiglu_split, in_v, cfg, ctx.stream.inner));
+                        var out0 = c.c.mlx_array_new();
+                        try c.check(c.c.mlx_vector_array_get(&out0, out_v, 0));
+                        mid_sorted = Array.fromHandle(out0);
+                    }
+                    defer mid_sorted.deinit();
+
+                    var d_sorted = try self.switch_down.gather(ctx, mid_sorted, eids, true);
+                    defer d_sorted.deinit();
+
+                    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 256, n, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ b, l, 1024 }, 3, c.c.MLX_BFLOAT16));
+                    const in_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(in_v);
+                    try c.check(c.c.mlx_vector_array_append_value(in_v, d_sorted.inner));
+                    try c.check(c.c.mlx_vector_array_append_value(in_v, inv_order.inner));
+                    try c.check(c.c.mlx_vector_array_append_value(in_v, weights_f32.inner));
+                    var out_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(out_v);
+                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.moe_combine_sorted, in_v, cfg, ctx.stream.inner));
+                    var out0 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&out0, out_v, 0));
+                    break :blk_routed Array.fromHandle(out0);
+                }
+            }
+
+            var r_f32 = try ops.astype(ctx, r_raw, .float32);
+            defer r_f32.deinit();
+
+            var probs_raw = c.c.mlx_array_new();
+            try c.check(c.c.mlx_softmax_axis(&probs_raw, r_f32.inner, -1, true, ctx.stream.inner));
+            var probs = Array.fromHandle(probs_raw);
+            defer probs.deinit();
+
+            var neg_probs = try ops.negative(ctx, probs);
+            defer neg_probs.deinit();
+            var part = try sort_mod.argpartitionAxis(ctx, neg_probs, self.top_k - 1, -1);
+            defer part.deinit();
+            var topk_inds = try shape_mod.slice(ctx, part, &[_]i32{ 0, 0, 0 }, &[_]i32{ b, l, self.top_k }, &[_]i32{ 1, 1, 1 });
+            defer topk_inds.deinit();
+            var topk_scores = try shape_mod.takeAlongAxis(ctx, probs, topk_inds, -1);
+            defer topk_scores.deinit();
+            var score_sum = try reduce_mod.sumAxis(ctx, topk_scores, -1, true);
+            defer score_sum.deinit();
+            var norm_scores = try ops.divide(ctx, topk_scores, score_sum);
+            defer norm_scores.deinit();
+            var scores_cast = try ops.astype(ctx, norm_scores, orig_dt);
+            defer scores_cast.deinit();
+
+            var x_exp = try ops.reshape(ctx, n2, &[_]i32{ n, 1, 1, h });
+            defer x_exp.deinit();
+            var inds_flat = try ops.reshape(ctx, topk_inds, &[_]i32{ n, self.top_k });
+            defer inds_flat.deinit();
+
+            var sw_gu = try self.switch_gate_up.gather(ctx, x_exp, inds_flat, false);
+            defer sw_gu.deinit();
+            var sw_g = try shape_mod.slice(ctx, sw_gu, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ n, self.top_k, 1, self.moe_inter }, &[_]i32{ 1, 1, 1, 1 });
+            defer sw_g.deinit();
+            var sw_u = try shape_mod.slice(ctx, sw_gu, &[_]i32{ 0, 0, 0, self.moe_inter }, &[_]i32{ n, self.top_k, 1, 2 * self.moe_inter }, &[_]i32{ 1, 1, 1, 1 });
+            defer sw_u.deinit();
+            var sw_act = try activations.silu(ctx, sw_g);
+            defer sw_act.deinit();
+            var sw_mid = try ops.multiply(ctx, sw_act, sw_u);
+            defer sw_mid.deinit();
+            var sw_d = try self.switch_down.gather(ctx, sw_mid, inds_flat, false);
+            defer sw_d.deinit();
+
+            var scores_4d = try ops.reshape(ctx, scores_cast, &[_]i32{ n, self.top_k, 1, 1 });
+            defer scores_4d.deinit();
+            var weighted = try ops.multiply(ctx, sw_d, scores_4d);
+            defer weighted.deinit();
+            var summed = try reduce_mod.sumAxis(ctx, weighted, 1, false);
+            defer summed.deinit();
+            break :blk_routed try ops.reshape(ctx, summed, &[_]i32{ b, l, h });
+        };
         defer routed_out.deinit();
 
         // Shared expert with sigmoid gate (fused gate+up)
@@ -956,6 +1213,8 @@ pub const TalkerModel = struct {
                 std.log.info("[qwen3_omni] Talker native single-CB Metal decode engine active ({d} layers, MTLResidencySet)", .{layers.len});
             }
         }
+        // Pre-compile fused Talker MoE prefill shaders at load time to avoid Turn 1 JIT stall.
+        _ = getTalkerMoeKernels();
 
         return .{
             .allocator = allocator,
@@ -1184,13 +1443,16 @@ pub const TalkerModel = struct {
             owns_h = true;
         }
 
-        var normed = try fast_mod.rmsNorm(self.ctx, h, self.norm, 1e-6);
-        if (owns_h) h.deinit();
-        defer normed.deinit();
+        const l = h.shape()[1];
+        const d = h.shape()[2];
+        var last_raw = if (l > 1)
+            try shape_mod.slice(self.ctx, h, &[_]i32{ 0, l - 1, 0 }, &[_]i32{ 1, l, d }, &[_]i32{ 1, 1, 1 })
+        else
+            h;
+        if (l > 1 and owns_h) h.deinit();
+        defer if (l > 1 or owns_h) last_raw.deinit();
 
-        const l = normed.shape()[1];
-        const d = normed.shape()[2];
-        var last_hidden = try shape_mod.slice(self.ctx, normed, &[_]i32{ 0, l - 1, 0 }, &[_]i32{ 1, l, d }, &[_]i32{ 1, 1, 1 });
+        var last_hidden = try fast_mod.rmsNorm(self.ctx, last_raw, self.norm, 1e-6);
         errdefer last_hidden.deinit();
 
         var logits = try self.codec_head.apply(self.ctx, last_hidden);

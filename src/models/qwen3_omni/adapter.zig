@@ -115,6 +115,7 @@ pub const Qwen3OmniAdapter = struct {
                     gs,
                     bits,
                 );
+                self.code2wav.?.warmup1Frame();
                 std.log.info("[qwen3_omni] loaded Code2Wav vocoder (24 kHz, 1920 samples/frame)", .{});
             }
         }
@@ -160,6 +161,7 @@ pub const Qwen3OmniAdapter = struct {
         if (self.code2wav == null) {
             if (code2wav_mod.Code2WavModel.load(self.allocator, self.thinker.ctx, &index, self.thinker.cfg.code2wav, gs, bits)) |cw| {
                 self.code2wav = cw;
+                self.code2wav.?.warmup1Frame();
                 std.log.info("[qwen3_omni] preloaded Code2Wav vocoder (24 kHz, 1920 samples/frame)", .{});
             } else |err| {
                 std.log.warn("[qwen3_omni] preload Code2Wav skipped ({s})", .{@errorName(err)});

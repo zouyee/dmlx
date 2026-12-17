@@ -6,6 +6,8 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <dispatch/dispatch.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include "metal_common.h"
@@ -1155,17 +1157,84 @@ int qwen3_omni_talker_native_decode_step(
 // ---------------------------------------------------------------------------
 
 typedef struct {
+    id<MTLBuffer> w;      // [N, K/8] uint32 (packed 4-bit nibbles)
+    id<MTLBuffer> scales; // [N, K/64] bfloat16
+    id<MTLBuffer> biases; // [N, K/64] bfloat16
+} CodePredQ4Mat;
+
+static inline uint16_t cp_f32_to_bf16(float v) {
+    uint32_t bits;
+    memcpy(&bits, &v, sizeof(uint32_t));
+    uint32_t lsb = (bits >> 16) & 1u;
+    return (uint16_t)((bits + (0x7FFFu + lsb)) >> 16);
+}
+
+static CodePredQ4Mat quantize_cp_bf16_to_q4(
+    id<MTLDevice> dev,
+    const void *src_bf16,
+    uint32_t N,
+    uint32_t K,
+    NSMutableArray *res
+) {
+    const uint32_t num_groups = K >> 6u;
+    const uint32_t row_u32 = K >> 3u;
+    CodePredQ4Mat m = { nil, nil, nil };
+    m.w = dmlx_alloc_shared_buf(dev, (size_t)N * row_u32 * sizeof(uint32_t), res);
+    m.scales = dmlx_alloc_shared_buf(dev, (size_t)N * num_groups * sizeof(uint16_t), res);
+    m.biases = dmlx_alloc_shared_buf(dev, (size_t)N * num_groups * sizeof(uint16_t), res);
+    const uint16_t *src = (const uint16_t *)src_bf16;
+    uint32_t *dst_w = (uint32_t *)[m.w contents];
+    uint16_t *dst_s = (uint16_t *)[m.scales contents];
+    uint16_t *dst_b = (uint16_t *)[m.biases contents];
+    dispatch_apply((size_t)N, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t r) {
+        const uint16_t *row_in = src + r * K;
+        uint32_t *row_w = dst_w + r * row_u32;
+        uint16_t *row_s = dst_s + r * num_groups;
+        uint16_t *row_b = dst_b + r * num_groups;
+        for (uint32_t g = 0; g < num_groups; ++g) {
+            const uint16_t *grp = row_in + g * 64u;
+            float vmin = 1e38f, vmax = -1e38f;
+            float vals[64];
+            for (uint32_t i = 0; i < 64u; ++i) {
+                uint32_t bits = ((uint32_t)grp[i]) << 16;
+                float v;
+                memcpy(&v, &bits, sizeof(float));
+                vals[i] = v;
+                if (v < vmin) vmin = v;
+                if (v > vmax) vmax = v;
+            }
+            float span = vmax - vmin;
+            float scale = (span > 0.0f) ? (span / 15.0f) : 1.0f;
+            float inv_scale = (span > 0.0f) ? (15.0f / span) : 0.0f;
+            row_s[g] = cp_f32_to_bf16(scale);
+            row_b[g] = cp_f32_to_bf16(vmin);
+            for (uint32_t w_i = 0; w_i < 8u; ++w_i) {
+                uint32_t packed = 0u;
+                for (uint32_t j = 0; j < 8u; ++j) {
+                    int q = (int)lrintf((vals[w_i * 8u + j] - vmin) * inv_scale);
+                    if (q < 0) q = 0;
+                    else if (q > 15) q = 15;
+                    packed |= ((uint32_t)q) << (j * 4u);
+                }
+                row_w[g * 8u + w_i] = packed;
+            }
+        }
+    });
+    return m;
+}
+
+typedef struct {
     DmlxBufSlice input_ln;
     DmlxBufSlice post_ln;
     DmlxBufSlice q_norm;
     DmlxBufSlice k_norm;
-    DmlxBufSlice q_proj;
-    DmlxBufSlice k_proj;
-    DmlxBufSlice v_proj;
-    DmlxBufSlice o_proj;
-    DmlxBufSlice gate_proj;
-    DmlxBufSlice up_proj;
-    DmlxBufSlice down_proj;
+    CodePredQ4Mat q_proj;
+    CodePredQ4Mat k_proj;
+    CodePredQ4Mat v_proj;
+    CodePredQ4Mat o_proj;
+    CodePredQ4Mat gate_proj;
+    CodePredQ4Mat up_proj;
+    CodePredQ4Mat down_proj;
 } CodePredLayerMetal;
 
 struct Qwen3OmniCodePredNativeEngine {
@@ -1173,10 +1242,11 @@ struct Qwen3OmniCodePredNativeEngine {
     id<MTLCommandQueue> queue;
     id<MTLLibrary> lib;
     id<MTLComputePipelineState> p_rmsnorm;
-    id<MTLComputePipelineState> p_bf16_gemv;
+    id<MTLComputePipelineState> p_q4_gemv;
+    id<MTLComputePipelineState> p_q4_qkv_gemv;
+    id<MTLComputePipelineState> p_q4_gate_up_swiglu;
     id<MTLComputePipelineState> p_qk_norm_rope_kvwrite;
     id<MTLComputePipelineState> p_gqa2_attn;
-    id<MTLComputePipelineState> p_swiglu;
     id<MTLComputePipelineState> p_argmax_embed_accum;
     id<MTLComputePipelineState> p_embed_c0_q4;
 
@@ -1186,7 +1256,7 @@ struct Qwen3OmniCodePredNativeEngine {
     CodePredLayerMetal layers[5];
     DmlxBufSlice final_norm;
     DmlxBufSlice codec_embeddings[15];
-    DmlxBufSlice lm_heads[15];
+    CodePredQ4Mat lm_heads[15];
     DmlxQ4Buf talker_codec_emb;
     int has_talker_codec_emb;
 
@@ -1231,19 +1301,21 @@ Qwen3OmniCodePredNativeEngine *qwen3_omni_codepred_native_create(const Qwen3Omni
         eng->rms_norm_eps = desc->rms_norm_eps;
 
         eng->p_rmsnorm             = dmlx_make_pso(dev, lib, "talker_rmsnorm", "qwen3_omni_codepred");
-        eng->p_bf16_gemv           = dmlx_make_pso(dev, lib, "cp_bf16_gemv", "qwen3_omni_codepred");
+        eng->p_q4_gemv             = dmlx_make_pso(dev, lib, "cp_q4_gemv", "qwen3_omni_codepred");
+        eng->p_q4_qkv_gemv         = dmlx_make_pso(dev, lib, "cp_q4_qkv_gemv", "qwen3_omni_codepred");
+        eng->p_q4_gate_up_swiglu   = dmlx_make_pso(dev, lib, "cp_q4_gate_up_swiglu", "qwen3_omni_codepred");
         eng->p_qk_norm_rope_kvwrite = dmlx_make_pso(dev, lib, "cp_qk_norm_rope_kvwrite", "qwen3_omni_codepred");
         eng->p_gqa2_attn           = dmlx_make_pso(dev, lib, "cp_gqa2_attn", "qwen3_omni_codepred");
-        eng->p_swiglu              = dmlx_make_pso(dev, lib, "cp_swiglu", "qwen3_omni_codepred");
         eng->p_argmax_embed_accum  = dmlx_make_pso(dev, lib, "cp_argmax_embed_accum", "qwen3_omni_codepred");
         eng->p_embed_c0_q4         = dmlx_make_pso(dev, lib, "cp_embed_c0_q4", "qwen3_omni_codepred");
-        if (!eng->p_rmsnorm || !eng->p_bf16_gemv || !eng->p_qk_norm_rope_kvwrite ||
-            !eng->p_gqa2_attn || !eng->p_swiglu || !eng->p_argmax_embed_accum || !eng->p_embed_c0_q4) {
+        if (!eng->p_rmsnorm || !eng->p_q4_gemv || !eng->p_q4_qkv_gemv || !eng->p_q4_gate_up_swiglu ||
+            !eng->p_qk_norm_rope_kvwrite || !eng->p_gqa2_attn ||
+            !eng->p_argmax_embed_accum || !eng->p_embed_c0_q4) {
             qwen3_omni_codepred_native_destroy(eng);
             return NULL;
         }
 
-        NSMutableArray *res = [NSMutableArray arrayWithCapacity:128];
+        NSMutableArray *res = [NSMutableArray arrayWithCapacity:256];
         for (int i = 0; i < 5; ++i) {
             const Qwen3OmniCodePredLayerDesc *ld = &desc->layers[i];
             CodePredLayerMetal *ml = &eng->layers[i];
@@ -1251,13 +1323,13 @@ Qwen3OmniCodePredNativeEngine *qwen3_omni_codepred_native_create(const Qwen3Omni
             ml->post_ln   = dmlx_wrap_ptr(dev, ld->post_ln.ptr, ld->post_ln.nbytes, res);
             ml->q_norm    = dmlx_wrap_ptr(dev, ld->q_norm.ptr, ld->q_norm.nbytes, res);
             ml->k_norm    = dmlx_wrap_ptr(dev, ld->k_norm.ptr, ld->k_norm.nbytes, res);
-            ml->q_proj    = dmlx_wrap_ptr(dev, ld->q_proj.ptr, ld->q_proj.nbytes, res);
-            ml->k_proj    = dmlx_wrap_ptr(dev, ld->k_proj.ptr, ld->k_proj.nbytes, res);
-            ml->v_proj    = dmlx_wrap_ptr(dev, ld->v_proj.ptr, ld->v_proj.nbytes, res);
-            ml->o_proj    = dmlx_wrap_ptr(dev, ld->o_proj.ptr, ld->o_proj.nbytes, res);
-            ml->gate_proj = dmlx_wrap_ptr(dev, ld->gate_proj.ptr, ld->gate_proj.nbytes, res);
-            ml->up_proj   = dmlx_wrap_ptr(dev, ld->up_proj.ptr, ld->up_proj.nbytes, res);
-            ml->down_proj = dmlx_wrap_ptr(dev, ld->down_proj.ptr, ld->down_proj.nbytes, res);
+            ml->q_proj    = quantize_cp_bf16_to_q4(dev, ld->q_proj.ptr, 2048u, 1024u, res);
+            ml->k_proj    = quantize_cp_bf16_to_q4(dev, ld->k_proj.ptr, 1024u, 1024u, res);
+            ml->v_proj    = quantize_cp_bf16_to_q4(dev, ld->v_proj.ptr, 1024u, 1024u, res);
+            ml->o_proj    = quantize_cp_bf16_to_q4(dev, ld->o_proj.ptr, 1024u, 2048u, res);
+            ml->gate_proj = quantize_cp_bf16_to_q4(dev, ld->gate_proj.ptr, 3072u, 1024u, res);
+            ml->up_proj   = quantize_cp_bf16_to_q4(dev, ld->up_proj.ptr, 3072u, 1024u, res);
+            ml->down_proj = quantize_cp_bf16_to_q4(dev, ld->down_proj.ptr, 1024u, 3072u, res);
             eng->kv_k[i] = dmlx_alloc_shared_buf(dev, 8u * 32u * 128u * 2u, res);
             eng->kv_v[i] = dmlx_alloc_shared_buf(dev, 8u * 32u * 128u * 2u, res);
         }
@@ -1265,7 +1337,7 @@ Qwen3OmniCodePredNativeEngine *qwen3_omni_codepred_native_create(const Qwen3Omni
         eng->final_norm = dmlx_wrap_ptr(dev, desc->final_norm.ptr, desc->final_norm.nbytes, res);
         for (int g = 0; g < 15; ++g) {
             eng->codec_embeddings[g] = dmlx_wrap_ptr(dev, desc->codec_embeddings[g].ptr, desc->codec_embeddings[g].nbytes, res);
-            eng->lm_heads[g]         = dmlx_wrap_ptr(dev, desc->lm_heads[g].ptr, desc->lm_heads[g].nbytes, res);
+            eng->lm_heads[g]         = quantize_cp_bf16_to_q4(dev, desc->lm_heads[g].ptr, 2048u, 1024u, res);
         }
         if (desc->talker_codec_emb.w.ptr && desc->talker_codec_emb.scales.ptr && desc->talker_codec_emb.biases.ptr) {
             eng->talker_codec_emb = wrap_omni_q4(dev, desc->talker_codec_emb, res);
@@ -1305,10 +1377,11 @@ void qwen3_omni_codepred_native_destroy(Qwen3OmniCodePredNativeEngine *eng) {
         eng->queue = nil;
         eng->lib = nil;
         eng->p_rmsnorm = nil;
-        eng->p_bf16_gemv = nil;
+        eng->p_q4_gemv = nil;
+        eng->p_q4_qkv_gemv = nil;
+        eng->p_q4_gate_up_swiglu = nil;
         eng->p_qk_norm_rope_kvwrite = nil;
         eng->p_gqa2_attn = nil;
-        eng->p_swiglu = nil;
         eng->p_argmax_embed_accum = nil;
         eng->p_embed_c0_q4 = nil;
         eng->final_norm.buf = nil;
@@ -1319,14 +1392,21 @@ void qwen3_omni_codepred_native_destroy(Qwen3OmniCodePredNativeEngine *eng) {
             CodePredLayerMetal *ml = &eng->layers[i];
             ml->input_ln.buf = nil; ml->post_ln.buf = nil;
             ml->q_norm.buf = nil; ml->k_norm.buf = nil;
-            ml->q_proj.buf = nil; ml->k_proj.buf = nil; ml->v_proj.buf = nil; ml->o_proj.buf = nil;
-            ml->gate_proj.buf = nil; ml->up_proj.buf = nil; ml->down_proj.buf = nil;
+            ml->q_proj.w = nil; ml->q_proj.scales = nil; ml->q_proj.biases = nil;
+            ml->k_proj.w = nil; ml->k_proj.scales = nil; ml->k_proj.biases = nil;
+            ml->v_proj.w = nil; ml->v_proj.scales = nil; ml->v_proj.biases = nil;
+            ml->o_proj.w = nil; ml->o_proj.scales = nil; ml->o_proj.biases = nil;
+            ml->gate_proj.w = nil; ml->gate_proj.scales = nil; ml->gate_proj.biases = nil;
+            ml->up_proj.w = nil; ml->up_proj.scales = nil; ml->up_proj.biases = nil;
+            ml->down_proj.w = nil; ml->down_proj.scales = nil; ml->down_proj.biases = nil;
             eng->kv_k[i] = nil;
             eng->kv_v[i] = nil;
         }
         for (int g = 0; g < 15; ++g) {
             eng->codec_embeddings[g].buf = nil;
-            eng->lm_heads[g].buf = nil;
+            eng->lm_heads[g].w = nil;
+            eng->lm_heads[g].scales = nil;
+            eng->lm_heads[g].biases = nil;
         }
         eng->b_past = nil;
         eng->b_h = nil;
@@ -1356,10 +1436,7 @@ static void encode_codepred_layers(
     const float eps = eng->rms_norm_eps;
     const float rope_theta = eng->rope_theta;
     const uint32_t kv_len = pos + 1u;
-    const uint32_t p_q[3]    = { 1024u, 2048u, 0u };
-    const uint32_t p_kv[3]   = { 1024u, 1024u, 0u };
     const uint32_t p_o[3]    = { 2048u, 1024u, 1u };
-    const uint32_t p_gu[3]   = { 1024u, 3072u, 0u };
     const uint32_t p_down[3] = { 3072u, 1024u, 1u };
 
     for (int i = 0; i < 5; ++i) {
@@ -1372,22 +1449,21 @@ static void encode_codepred_layers(
         dmlx_enc_set_bytes(enc, ec, &eps, sizeof(float), 3);
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        dmlx_enc_set_pso(enc, ec, eng->p_bf16_gemv);
+        dmlx_enc_set_pso(enc, ec, eng->p_q4_qkv_gemv);
         dmlx_enc_set_buf(enc, ec, eng->b_normed, 0, 0);
-        dmlx_enc_set_buf(enc, ec, ml->q_proj.buf, ml->q_proj.offset, 1);
-        dmlx_enc_set_buf(enc, ec, eng->b_q, 0, 2);
-        dmlx_enc_set_bytes(enc, ec, p_q, sizeof(p_q), 3);
-        [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-        dmlx_enc_set_buf(enc, ec, ml->k_proj.buf, ml->k_proj.offset, 1);
-        dmlx_enc_set_buf(enc, ec, eng->b_k, 0, 2);
-        dmlx_enc_set_bytes(enc, ec, p_kv, sizeof(p_kv), 3);
-        [enc dispatchThreadgroups:MTLSizeMake(128, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-        dmlx_enc_set_buf(enc, ec, ml->v_proj.buf, ml->v_proj.offset, 1);
-        dmlx_enc_set_buf(enc, ec, eng->b_v, 0, 2);
-        dmlx_enc_set_bytes(enc, ec, p_kv, sizeof(p_kv), 3);
-        [enc dispatchThreadgroups:MTLSizeMake(128, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        dmlx_enc_set_buf(enc, ec, ml->q_proj.w, 0, 1);
+        dmlx_enc_set_buf(enc, ec, ml->q_proj.scales, 0, 2);
+        dmlx_enc_set_buf(enc, ec, ml->q_proj.biases, 0, 3);
+        dmlx_enc_set_buf(enc, ec, ml->k_proj.w, 0, 4);
+        dmlx_enc_set_buf(enc, ec, ml->k_proj.scales, 0, 5);
+        dmlx_enc_set_buf(enc, ec, ml->k_proj.biases, 0, 6);
+        dmlx_enc_set_buf(enc, ec, ml->v_proj.w, 0, 7);
+        dmlx_enc_set_buf(enc, ec, ml->v_proj.scales, 0, 8);
+        dmlx_enc_set_buf(enc, ec, ml->v_proj.biases, 0, 9);
+        dmlx_enc_set_buf(enc, ec, eng->b_q, 0, 10);
+        dmlx_enc_set_buf(enc, ec, eng->b_k, 0, 11);
+        dmlx_enc_set_buf(enc, ec, eng->b_v, 0, 12);
+        [enc dispatchThreadgroups:MTLSizeMake(512, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         dmlx_enc_set_pso(enc, ec, eng->p_qk_norm_rope_kvwrite);
         dmlx_enc_set_buf(enc, ec, eng->b_q, 0, 0);
@@ -1411,11 +1487,13 @@ static void encode_codepred_layers(
         dmlx_enc_set_bytes(enc, ec, &kv_len, sizeof(uint32_t), 4);
         [enc dispatchThreadgroups:MTLSizeMake(16, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        dmlx_enc_set_pso(enc, ec, eng->p_bf16_gemv);
+        dmlx_enc_set_pso(enc, ec, eng->p_q4_gemv);
         dmlx_enc_set_buf(enc, ec, eng->b_attn_out, 0, 0);
-        dmlx_enc_set_buf(enc, ec, ml->o_proj.buf, ml->o_proj.offset, 1);
-        dmlx_enc_set_buf(enc, ec, cur_h, 0, 2);
-        dmlx_enc_set_bytes(enc, ec, p_o, sizeof(p_o), 3);
+        dmlx_enc_set_buf(enc, ec, ml->o_proj.w, 0, 1);
+        dmlx_enc_set_buf(enc, ec, ml->o_proj.scales, 0, 2);
+        dmlx_enc_set_buf(enc, ec, ml->o_proj.biases, 0, 3);
+        dmlx_enc_set_buf(enc, ec, cur_h, 0, 4);
+        dmlx_enc_set_bytes(enc, ec, p_o, sizeof(p_o), 5);
         [enc dispatchThreadgroups:MTLSizeMake(128, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         dmlx_enc_set_pso(enc, ec, eng->p_rmsnorm);
@@ -1425,29 +1503,24 @@ static void encode_codepred_layers(
         dmlx_enc_set_bytes(enc, ec, &eps, sizeof(float), 3);
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        dmlx_enc_set_pso(enc, ec, eng->p_bf16_gemv);
+        dmlx_enc_set_pso(enc, ec, eng->p_q4_gate_up_swiglu);
         dmlx_enc_set_buf(enc, ec, eng->b_normed, 0, 0);
-        dmlx_enc_set_buf(enc, ec, ml->gate_proj.buf, ml->gate_proj.offset, 1);
-        dmlx_enc_set_buf(enc, ec, eng->b_gate, 0, 2);
-        dmlx_enc_set_bytes(enc, ec, p_gu, sizeof(p_gu), 3);
+        dmlx_enc_set_buf(enc, ec, ml->gate_proj.w, 0, 1);
+        dmlx_enc_set_buf(enc, ec, ml->gate_proj.scales, 0, 2);
+        dmlx_enc_set_buf(enc, ec, ml->gate_proj.biases, 0, 3);
+        dmlx_enc_set_buf(enc, ec, ml->up_proj.w, 0, 4);
+        dmlx_enc_set_buf(enc, ec, ml->up_proj.scales, 0, 5);
+        dmlx_enc_set_buf(enc, ec, ml->up_proj.biases, 0, 6);
+        dmlx_enc_set_buf(enc, ec, eng->b_mid, 0, 7);
         [enc dispatchThreadgroups:MTLSizeMake(384, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        dmlx_enc_set_buf(enc, ec, ml->up_proj.buf, ml->up_proj.offset, 1);
-        dmlx_enc_set_buf(enc, ec, eng->b_up, 0, 2);
-        dmlx_enc_set_bytes(enc, ec, p_gu, sizeof(p_gu), 3);
-        [enc dispatchThreadgroups:MTLSizeMake(384, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-        dmlx_enc_set_pso(enc, ec, eng->p_swiglu);
-        dmlx_enc_set_buf(enc, ec, eng->b_gate, 0, 0);
-        dmlx_enc_set_buf(enc, ec, eng->b_up, 0, 1);
-        dmlx_enc_set_buf(enc, ec, eng->b_mid, 0, 2);
-        [enc dispatchThreadgroups:MTLSizeMake(12, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-        dmlx_enc_set_pso(enc, ec, eng->p_bf16_gemv);
+        dmlx_enc_set_pso(enc, ec, eng->p_q4_gemv);
         dmlx_enc_set_buf(enc, ec, eng->b_mid, 0, 0);
-        dmlx_enc_set_buf(enc, ec, ml->down_proj.buf, ml->down_proj.offset, 1);
-        dmlx_enc_set_buf(enc, ec, cur_h, 0, 2);
-        dmlx_enc_set_bytes(enc, ec, p_down, sizeof(p_down), 3);
+        dmlx_enc_set_buf(enc, ec, ml->down_proj.w, 0, 1);
+        dmlx_enc_set_buf(enc, ec, ml->down_proj.scales, 0, 2);
+        dmlx_enc_set_buf(enc, ec, ml->down_proj.biases, 0, 3);
+        dmlx_enc_set_buf(enc, ec, cur_h, 0, 4);
+        dmlx_enc_set_bytes(enc, ec, p_down, sizeof(p_down), 5);
         [enc dispatchThreadgroups:MTLSizeMake(128, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 }
@@ -1508,11 +1581,13 @@ static int codepred_frame_impl(
             dmlx_enc_set_bytes(enc, &ec, &eps, sizeof(float), 3);
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            dmlx_enc_set_pso(enc, &ec, eng->p_bf16_gemv);
+            dmlx_enc_set_pso(enc, &ec, eng->p_q4_gemv);
             dmlx_enc_set_buf(enc, &ec, eng->b_normed, 0, 0);
-            dmlx_enc_set_buf(enc, &ec, eng->lm_heads[g].buf, eng->lm_heads[g].offset, 1);
-            dmlx_enc_set_buf(enc, &ec, eng->b_logits, 0, 2);
-            dmlx_enc_set_bytes(enc, &ec, p_head, sizeof(p_head), 3);
+            dmlx_enc_set_buf(enc, &ec, eng->lm_heads[g].w, 0, 1);
+            dmlx_enc_set_buf(enc, &ec, eng->lm_heads[g].scales, 0, 2);
+            dmlx_enc_set_buf(enc, &ec, eng->lm_heads[g].biases, 0, 3);
+            dmlx_enc_set_buf(enc, &ec, eng->b_logits, 0, 4);
+            dmlx_enc_set_bytes(enc, &ec, p_head, sizeof(p_head), 5);
             [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
             dmlx_enc_set_pso(enc, &ec, eng->p_argmax_embed_accum);

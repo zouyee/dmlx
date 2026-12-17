@@ -50,9 +50,13 @@ pub const OmniVoiceSession = struct {
     allocator: std.mem.Allocator,
     adapter: *Qwen3OmniAdapter,
     thinker_caches: []KVCacheStrategy,
+    talker_caches: []KVCacheStrategy,
     tts_bos: Array,
     tts_eos: Array,
     tts_pad: Array,
+    talker_asst_prefix_8: Array,
+    talker_codec_bos: Array,
+    cached_speaker_codec_id: u32 = 2301,
     tts_eos_bf16: [1024]u16 = [_]u16{0} ** 1024,
     tts_pad_bf16: [1024]u16 = [_]u16{0} ** 1024,
     speaker_codec_id: u32 = 2301, // "chelsie" default
@@ -92,9 +96,30 @@ pub const OmniVoiceSession = struct {
             built += 1;
         }
 
-        // Pre-compute projected tts_bos (151672), tts_eos (151673), tts_pad (151671).
-        const special_ids = [_]u32{ 151672, 151673, 151671 };
-        var sp_arr = try Array.fromData(allocator, u32, &special_ids, &[_]i32{ 1, 3 });
+        // Pre-allocate reusable Talker KV cache (reset per reply, avoids 40-array alloc/free per turn).
+        const t_layer_cfg = kvcache.LayerConfig{
+            .batch_size = 1,
+            .num_heads = cfg.talker.num_key_value_heads,
+            .num_kv_heads = cfg.talker.num_key_value_heads,
+            .head_dim = cfg.talker.head_dim,
+            .max_seq_len = 2048,
+            .dtype = .bfloat16,
+        };
+        const t_caches = try allocator.alloc(KVCacheStrategy, cfg.talker.num_hidden_layers);
+        var built_t: usize = 0;
+        errdefer {
+            for (t_caches[0..built_t]) |ch| ch.deinit(allocator);
+            allocator.free(t_caches);
+        }
+        for (0..cfg.talker.num_hidden_layers) |i| {
+            t_caches[i] = try kvcache.createStandard(allocator, t_layer_cfg, ctx.stream.inner);
+            built_t += 1;
+        }
+
+        // Pre-compute projected tts_bos (151672), tts_eos (151673), tts_pad (151671)
+        // and the constant 8-token Talker assistant prefix + codec_bos embedding.
+        const special_ids = [_]u32{ 151672, 151673, 151671, cfg.im_start_token_id, 77091, 198 };
+        var sp_arr = try Array.fromData(allocator, u32, &special_ids, &[_]i32{ 1, 6 });
         defer sp_arr.deinit();
         var sp_emb = try adapter.thinker.embedTokenIds(sp_arr);
         defer sp_emb.deinit();
@@ -108,9 +133,44 @@ pub const OmniVoiceSession = struct {
         errdefer tts_eos.deinit();
         var tts_pad = try shape_mod.slice(ctx, sp_proj, &[_]i32{ 0, 2, 0 }, &[_]i32{ 1, 3, th }, &[_]i32{ 1, 1, 1 });
         errdefer tts_pad.deinit();
+        var asst_head = try shape_mod.slice(ctx, sp_proj, &[_]i32{ 0, 3, 0 }, &[_]i32{ 1, 6, th }, &[_]i32{ 1, 1, 1 });
+        defer asst_head.deinit();
+
+        var asst_text_8 = try shape_mod.concatenateAxis(ctx, &[_]Array{
+            asst_head,
+            tts_pad,
+            tts_pad,
+            tts_pad,
+            tts_pad,
+            tts_bos,
+        }, 1);
+        defer asst_text_8.deinit();
+
+        var zero3 = try array_mod.zeros(allocator, &[_]i32{ 1, 3, th }, asst_text_8.dtype());
+        defer zero3.deinit();
+        const default_speaker_id: u32 = 2301;
+        const codec_special_5 = [_]u32{
+            cfg.talker.codec_nothink_id,
+            cfg.talker.codec_think_bos_id,
+            cfg.talker.codec_think_eos_id,
+            default_speaker_id,
+            cfg.talker.codec_pad_id,
+        };
+        var codec_sp_5 = try tv.talker.embedCodecIds(&codec_special_5);
+        defer codec_sp_5.deinit();
+        var asst_codec_8 = try shape_mod.concatenateAxis(ctx, &[_]Array{ zero3, codec_sp_5 }, 1);
+        defer asst_codec_8.deinit();
+
+        var talker_asst_prefix_8 = try ops.add(ctx, asst_text_8, asst_codec_8);
+        errdefer talker_asst_prefix_8.deinit();
+        var talker_codec_bos = try tv.talker.embedCodecIds(&[_]u32{cfg.talker.codec_bos_id});
+        errdefer talker_codec_bos.deinit();
+
         try tts_bos.eval();
         try tts_eos.eval();
         try tts_pad.eval();
+        try talker_asst_prefix_8.eval();
+        try talker_codec_bos.eval();
 
         var tts_eos_bf16: [1024]u16 = [_]u16{0} ** 1024;
         var tts_pad_bf16: [1024]u16 = [_]u16{0} ** 1024;
@@ -123,9 +183,13 @@ pub const OmniVoiceSession = struct {
             .allocator = allocator,
             .adapter = adapter,
             .thinker_caches = caches,
+            .talker_caches = t_caches,
             .tts_bos = tts_bos,
             .tts_eos = tts_eos,
             .tts_pad = tts_pad,
+            .talker_asst_prefix_8 = talker_asst_prefix_8,
+            .talker_codec_bos = talker_codec_bos,
+            .cached_speaker_codec_id = default_speaker_id,
             .tts_eos_bf16 = tts_eos_bf16,
             .tts_pad_bf16 = tts_pad_bf16,
             .rng_state = std.Random.DefaultPrng.init(seed),
@@ -136,6 +200,10 @@ pub const OmniVoiceSession = struct {
         self.tts_bos.deinit();
         self.tts_eos.deinit();
         self.tts_pad.deinit();
+        self.talker_asst_prefix_8.deinit();
+        self.talker_codec_bos.deinit();
+        for (self.talker_caches) |ch| ch.deinit(self.allocator);
+        self.allocator.free(self.talker_caches);
         for (self.thinker_caches) |ch| ch.deinit(self.allocator);
         self.allocator.free(self.thinker_caches);
     }
@@ -269,7 +337,7 @@ pub const OmniVoiceSession = struct {
             delta_add = mres.rope_delta;
         }
 
-        // 3. Prefill Thinker and tap layer-24 hidden states for Talker conditioning.
+        // 3. Prefill Thinker (last-token-only lm_head) and tap layer-24 hidden states for Talker conditioning.
         var prefill_res = try self.adapter.thinker.forwardEmbeddingsWithTap(
             cur_embeds,
             null,
@@ -277,6 +345,7 @@ pub const OmniVoiceSession = struct {
             cfg.talker.accept_hidden_layer,
             deepstack_inj,
             mrope_cos_sin,
+            true,
         );
         self.adapter.thinker.rope_delta += delta_add;
         self.adapter.thinker.kv_synced_offset = std.math.maxInt(usize);
@@ -288,12 +357,12 @@ pub const OmniVoiceSession = struct {
 
         var next_tok = try argmaxLast(ctx, prefill_res.logits);
 
-        // 3. Allocate fresh per-reply Talker KV caches + SpeechStream (omlx: reset per reply).
-        var talker_caches: ?[]KVCacheStrategy = null;
-        defer if (talker_caches) |tcs| {
-            for (tcs) |ch| ch.deinit(self.allocator);
-            self.allocator.free(tcs);
-        };
+        // 3. Reset reusable per-reply Talker KV caches + AsyncSpeechStream (omlx: reset per reply).
+        const talker_caches: ?[]KVCacheStrategy = if (enable_voice_out) blk: {
+            for (self.talker_caches) |ch| ch.reset();
+            tv.talker.kv_synced_offset = std.math.maxInt(usize);
+            break :blk self.talker_caches;
+        } else null;
         var speech_stream = code2wav_mod.AsyncSpeechStream.init(self.allocator, tv.code2wav);
         defer speech_stream.deinit();
 
@@ -320,28 +389,6 @@ pub const OmniVoiceSession = struct {
         var pending_text_tokens = std.ArrayList(u32).empty;
         defer pending_text_tokens.deinit(self.allocator);
         var pending_text_idx: usize = 0;
-
-        if (talker_active) {
-            const t_layer_cfg = kvcache.LayerConfig{
-                .batch_size = 1,
-                .num_heads = cfg.talker.num_key_value_heads,
-                .num_kv_heads = cfg.talker.num_key_value_heads,
-                .head_dim = cfg.talker.head_dim,
-                .max_seq_len = 2048,
-                .dtype = .bfloat16,
-            };
-            const tcs = try self.allocator.alloc(KVCacheStrategy, cfg.talker.num_hidden_layers);
-            var built: usize = 0;
-            errdefer {
-                for (tcs[0..built]) |ch| ch.deinit(self.allocator);
-                self.allocator.free(tcs);
-            }
-            for (0..cfg.talker.num_hidden_layers) |i| {
-                tcs[i] = try kvcache.createStandard(self.allocator, t_layer_cfg, ctx.stream.inner);
-                built += 1;
-            }
-            talker_caches = tcs;
-        }
 
         // 4. Synchronous streaming Thinker + Talker + Code2Wav loop.
         var out_tokens = std.ArrayList(u32).empty;
@@ -404,47 +451,60 @@ pub const OmniVoiceSession = struct {
                     const first_tok = pending_text_tokens.items[0];
                     pending_text_idx = 1;
 
-                    const asst_prefix_ids = [_]u32{ cfg.im_start_token_id, 77091, 198, first_tok };
-                    var asst_arr = try Array.fromData(self.allocator, u32, &asst_prefix_ids, &[_]i32{ 1, 4 });
-                    defer asst_arr.deinit();
-                    var asst_emb = try self.adapter.thinker.embedTokenIds(asst_arr);
-                    defer asst_emb.deinit();
-                    var asst_proj = try tv.talker.text_projection.forward(ctx, asst_emb);
-                    defer asst_proj.deinit();
+                    var asst_combined: Array = undefined;
+                    if (self.speaker_codec_id == self.cached_speaker_codec_id) {
+                        var ft_arr = try Array.fromData(self.allocator, u32, &[_]u32{first_tok}, &[_]i32{ 1, 1 });
+                        defer ft_arr.deinit();
+                        var ft_emb = try self.adapter.thinker.embedTokenIds(ft_arr);
+                        defer ft_emb.deinit();
+                        var ft_proj = try tv.talker.text_projection.forward(ctx, ft_emb);
+                        defer ft_proj.deinit();
+                        var ft_combined = try ops.add(ctx, ft_proj, self.talker_codec_bos);
+                        defer ft_combined.deinit();
+                        asst_combined = try shape_mod.concatenateAxis(ctx, &[_]Array{ self.talker_asst_prefix_8, ft_combined }, 1);
+                    } else {
+                        const asst_prefix_ids = [_]u32{ cfg.im_start_token_id, 77091, 198, first_tok };
+                        var asst_arr = try Array.fromData(self.allocator, u32, &asst_prefix_ids, &[_]i32{ 1, 4 });
+                        defer asst_arr.deinit();
+                        var asst_emb = try self.adapter.thinker.embedTokenIds(asst_arr);
+                        defer asst_emb.deinit();
+                        var asst_proj = try tv.talker.text_projection.forward(ctx, asst_emb);
+                        defer asst_proj.deinit();
 
-                    const th_dim: i32 = @intCast(cfg.talker.hidden_size);
-                    var asst_head = try shape_mod.slice(ctx, asst_proj, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, 3, th_dim }, &[_]i32{ 1, 1, 1 });
-                    defer asst_head.deinit();
-                    var asst_first = try shape_mod.slice(ctx, asst_proj, &[_]i32{ 0, 3, 0 }, &[_]i32{ 1, 4, th_dim }, &[_]i32{ 1, 1, 1 });
-                    defer asst_first.deinit();
+                        const th_dim: i32 = @intCast(cfg.talker.hidden_size);
+                        var asst_head = try shape_mod.slice(ctx, asst_proj, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, 3, th_dim }, &[_]i32{ 1, 1, 1 });
+                        defer asst_head.deinit();
+                        var asst_first = try shape_mod.slice(ctx, asst_proj, &[_]i32{ 0, 3, 0 }, &[_]i32{ 1, 4, th_dim }, &[_]i32{ 1, 1, 1 });
+                        defer asst_first.deinit();
 
-                    var asst_text_h = try shape_mod.concatenateAxis(ctx, &[_]Array{
-                        asst_head,
-                        self.tts_pad,
-                        self.tts_pad,
-                        self.tts_pad,
-                        self.tts_pad,
-                        self.tts_bos,
-                        asst_first,
-                    }, 1);
-                    defer asst_text_h.deinit();
+                        var asst_text_h = try shape_mod.concatenateAxis(ctx, &[_]Array{
+                            asst_head,
+                            self.tts_pad,
+                            self.tts_pad,
+                            self.tts_pad,
+                            self.tts_pad,
+                            self.tts_bos,
+                            asst_first,
+                        }, 1);
+                        defer asst_text_h.deinit();
 
-                    var zero3 = try array_mod.zeros(self.allocator, &[_]i32{ 1, 3, th_dim }, asst_text_h.dtype());
-                    defer zero3.deinit();
-                    const codec_special = [_]u32{
-                        cfg.talker.codec_nothink_id,
-                        cfg.talker.codec_think_bos_id,
-                        cfg.talker.codec_think_eos_id,
-                        self.speaker_codec_id,
-                        cfg.talker.codec_pad_id,
-                        cfg.talker.codec_bos_id,
-                    };
-                    var codec_sp_emb = try tv.talker.embedCodecIds(&codec_special);
-                    defer codec_sp_emb.deinit();
-                    var asst_codec_h = try shape_mod.concatenateAxis(ctx, &[_]Array{ zero3, codec_sp_emb }, 1);
-                    defer asst_codec_h.deinit();
+                        var zero3 = try array_mod.zeros(self.allocator, &[_]i32{ 1, 3, th_dim }, asst_text_h.dtype());
+                        defer zero3.deinit();
+                        const codec_special = [_]u32{
+                            cfg.talker.codec_nothink_id,
+                            cfg.talker.codec_think_bos_id,
+                            cfg.talker.codec_think_eos_id,
+                            self.speaker_codec_id,
+                            cfg.talker.codec_pad_id,
+                            cfg.talker.codec_bos_id,
+                        };
+                        var codec_sp_emb = try tv.talker.embedCodecIds(&codec_special);
+                        defer codec_sp_emb.deinit();
+                        var asst_codec_h = try shape_mod.concatenateAxis(ctx, &[_]Array{ zero3, codec_sp_emb }, 1);
+                        defer asst_codec_h.deinit();
 
-                    var asst_combined = try ops.add(ctx, asst_text_h, asst_codec_h);
+                        asst_combined = try ops.add(ctx, asst_text_h, asst_codec_h);
+                    }
                     defer asst_combined.deinit();
 
                     var talker_prefill_emb: Array = undefined;
@@ -642,7 +702,6 @@ pub const OmniVoiceSession = struct {
                 try emitPcm16(self.allocator, pcm_f32, callbacks);
             }
         }
-        _ = c.c.mlx_clear_cache();
 
         return .{
             .text_tokens = try out_tokens.toOwnedSlice(self.allocator),

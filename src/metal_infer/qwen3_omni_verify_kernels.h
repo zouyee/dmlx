@@ -2072,6 +2072,361 @@ kernel void cp_bf16_gemv(
     }
 }
 
+// CP1b. Fused Q+K+V BF16 GEMV for CodePredictor (K=1024, Q=2048, K=1024, V=1024).
+// Grid: (512, 1, 1), TG: (128, 1, 1). Eliminates 2 barriers per layer (160/frame).
+kernel void cp_bf16_qkv_gemv(
+    const device bfloat* x [[buffer(0)]],
+    const device bfloat* wq [[buffer(1)]],
+    const device bfloat* wk [[buffer(2)]],
+    const device bfloat* wv [[buffer(3)]],
+    device bfloat* out_q [[buffer(4)]],
+    device bfloat* out_k [[buffer(5)]],
+    device bfloat* out_v [[buffer(6)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x;
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const device bfloat* w;
+    device bfloat* out;
+    uint row0;
+    if (tgid.x < 256u) {
+        w = wq;
+        out = out_q;
+        row0 = tgid.x * 8u + sg * 2u;
+    } else if (tgid.x < 384u) {
+        w = wk;
+        out = out_k;
+        row0 = (tgid.x - 256u) * 8u + sg * 2u;
+    } else {
+        w = wv;
+        out = out_v;
+        row0 = (tgid.x - 384u) * 8u + sg * 2u;
+    }
+
+    const device bfloat4* x4 = (const device bfloat4*)x;
+    const device bfloat4* w0 = (const device bfloat4*)(w + (size_t)row0 * 1024u);
+    const device bfloat4* w1 = (const device bfloat4*)(w + (size_t)(row0 + 1u) * 1024u);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    #pragma unroll
+    for (uint i = lane; i < 256u; i += 32u) {
+        const float4 xv = float4(x4[i]);
+        acc0 += dot(xv, float4(w0[i]));
+        acc1 += dot(xv, float4(w1[i]));
+    }
+    const float s0 = simd_sum(acc0);
+    const float s1 = simd_sum(acc1);
+    if (lane == 0u) {
+        out[row0]      = bfloat(s0);
+        out[row0 + 1u] = bfloat(s1);
+    }
+}
+
+// CP1c. Fused Gate+Up+SwiGLU BF16 GEMV for CodePredictor (K=1024, N=3072).
+// Grid: (384, 1, 1), TG: (128, 1, 1). Reads x once, eliminates 2 barriers + b_gate/b_up DRAM traffic.
+kernel void cp_bf16_gate_up_swiglu(
+    const device bfloat* x [[buffer(0)]],
+    const device bfloat* w_gate [[buffer(1)]],
+    const device bfloat* w_up [[buffer(2)]],
+    device bfloat* out_mid [[buffer(3)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x;
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint row0 = tgid.x * 8u + sg * 2u;
+
+    const device bfloat4* x4 = (const device bfloat4*)x;
+    const device bfloat4* g0 = (const device bfloat4*)(w_gate + (size_t)row0 * 1024u);
+    const device bfloat4* g1 = (const device bfloat4*)(w_gate + (size_t)(row0 + 1u) * 1024u);
+    const device bfloat4* u0 = (const device bfloat4*)(w_up + (size_t)row0 * 1024u);
+    const device bfloat4* u1 = (const device bfloat4*)(w_up + (size_t)(row0 + 1u) * 1024u);
+
+    float ag0 = 0.0f, ag1 = 0.0f;
+    float au0 = 0.0f, au1 = 0.0f;
+    #pragma unroll
+    for (uint i = lane; i < 256u; i += 32u) {
+        const float4 xv = float4(x4[i]);
+        ag0 += dot(xv, float4(g0[i]));
+        ag1 += dot(xv, float4(g1[i]));
+        au0 += dot(xv, float4(u0[i]));
+        au1 += dot(xv, float4(u1[i]));
+    }
+    const float sg0 = simd_sum(ag0);
+    const float sg1 = simd_sum(ag1);
+    const float su0 = simd_sum(au0);
+    const float su1 = simd_sum(au1);
+    if (lane == 0u) {
+        const bfloat ga0 = bfloat(sg0 / (1.0f + metal::precise::exp(-sg0)));
+        const bfloat ga1 = bfloat(sg1 / (1.0f + metal::precise::exp(-sg1)));
+        out_mid[row0]      = bfloat(float(ga0) * float(bfloat(su0)));
+        out_mid[row0 + 1u] = bfloat(float(ga1) * float(bfloat(su1)));
+    }
+}
+
+// CP1d. Group-64 affine Q4 GEMV for CodePredictor with 128-bit uint4 coalesced loads.
+// Halves CodePredictor DRAM traffic again: 1.23 GB -> 0.63 GB/frame (M4 Pro roof 2.3ms).
+// Each lane processes 32 elements (1 half-group = 1 uint4 = 16 bytes).
+// K multiple of 1024 (1024=1 iter, 2048=2 iters, 3072=3 iters), N multiple of 8.
+// Grid: (N/8, 1, 1), TG: (128, 1, 1).
+kernel void cp_q4_gemv(
+    const device bfloat* x [[buffer(0)]],
+    const device uint* w [[buffer(1)]],
+    const device bfloat* scales [[buffer(2)]],
+    const device bfloat* biases [[buffer(3)]],
+    device bfloat* out [[buffer(4)]],
+    constant uint* params [[buffer(5)]], // [K, N, add_res]
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x;
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint K = params[0];
+    const uint N = params[1];
+    const uint add_res = params[2];
+    const uint row0 = tgid.x * 8u + sg * 2u;
+    if (row0 >= N) return;
+
+    const uint num_groups = K >> 6u;
+    const uint row_u32 = K >> 3u;
+    const uint n_iters = K >> 10u; // 1 for 1024, 2 for 2048, 3 for 3072
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (uint it = 0u; it < n_iters; ++it) {
+        const uint hg = it * 32u + lane;
+        const uint g = hg >> 1u;
+        const uint h = hg & 1u;
+        const uint k0 = hg * 32u;
+        const size_t woff = (size_t)hg * 4u;
+
+        const device bfloat4* x4 = (const device bfloat4*)(x + k0);
+        const float4 a0 = float4(x4[0]); const float4 a1 = float4(x4[1]);
+        const float4 a2 = float4(x4[2]); const float4 a3 = float4(x4[3]);
+        const float4 a4 = float4(x4[4]); const float4 a5 = float4(x4[5]);
+        const float4 a6 = float4(x4[6]); const float4 a7 = float4(x4[7]);
+        const float4 s4 = (a0 + a1) + (a2 + a3) + (a4 + a5) + (a6 + a7);
+        const float xs = (s4[0] + s4[1]) + (s4[2] + s4[3]);
+
+        #pragma unroll
+        for (uint r = 0u; r < 2u; ++r) {
+            const size_t row = (size_t)(row0 + r);
+            const uint4 wd = *((const device uint4*)(w + row * row_u32 + woff));
+            const float sc = float(scales[row * num_groups + g]);
+            const float bi = float(biases[row * num_groups + g]);
+            const float d =
+                  float((wd.x >> 0) & 0xFu) * a0[0] + float((wd.x >> 4) & 0xFu) * a0[1]
+                + float((wd.x >> 8) & 0xFu) * a0[2] + float((wd.x >> 12) & 0xFu) * a0[3]
+                + float((wd.x >> 16) & 0xFu) * a1[0] + float((wd.x >> 20) & 0xFu) * a1[1]
+                + float((wd.x >> 24) & 0xFu) * a1[2] + float((wd.x >> 28) & 0xFu) * a1[3]
+                + float((wd.y >> 0) & 0xFu) * a2[0] + float((wd.y >> 4) & 0xFu) * a2[1]
+                + float((wd.y >> 8) & 0xFu) * a2[2] + float((wd.y >> 12) & 0xFu) * a2[3]
+                + float((wd.y >> 16) & 0xFu) * a3[0] + float((wd.y >> 20) & 0xFu) * a3[1]
+                + float((wd.y >> 24) & 0xFu) * a3[2] + float((wd.y >> 28) & 0xFu) * a3[3]
+                + float((wd.z >> 0) & 0xFu) * a4[0] + float((wd.z >> 4) & 0xFu) * a4[1]
+                + float((wd.z >> 8) & 0xFu) * a4[2] + float((wd.z >> 12) & 0xFu) * a4[3]
+                + float((wd.z >> 16) & 0xFu) * a5[0] + float((wd.z >> 20) & 0xFu) * a5[1]
+                + float((wd.z >> 24) & 0xFu) * a5[2] + float((wd.z >> 28) & 0xFu) * a5[3]
+                + float((wd.w >> 0) & 0xFu) * a6[0] + float((wd.w >> 4) & 0xFu) * a6[1]
+                + float((wd.w >> 8) & 0xFu) * a6[2] + float((wd.w >> 12) & 0xFu) * a6[3]
+                + float((wd.w >> 16) & 0xFu) * a7[0] + float((wd.w >> 20) & 0xFu) * a7[1]
+                + float((wd.w >> 24) & 0xFu) * a7[2] + float((wd.w >> 28) & 0xFu) * a7[3];
+            if (r == 0u) acc0 += d * sc + xs * bi;
+            else         acc1 += d * sc + xs * bi;
+        }
+    }
+    const float s0 = simd_sum(acc0);
+    const float s1 = simd_sum(acc1);
+    if (lane == 0u) {
+        if (add_res != 0u) {
+            out[row0]      = bfloat(float(out[row0]) + s0);
+            out[row0 + 1u] = bfloat(float(out[row0 + 1u]) + s1);
+        } else {
+            out[row0]      = bfloat(s0);
+            out[row0 + 1u] = bfloat(s1);
+        }
+    }
+}
+
+// CP1e. Fused Q+K+V group-64 affine Q4 GEMV (K=1024 -> 1 single uint4 load per lane, zero loop!).
+// Grid: (512, 1, 1), TG: (128, 1, 1).
+kernel void cp_q4_qkv_gemv(
+    const device bfloat* x [[buffer(0)]],
+    const device uint* wq [[buffer(1)]],
+    const device bfloat* sq [[buffer(2)]],
+    const device bfloat* bq [[buffer(3)]],
+    const device uint* wk [[buffer(4)]],
+    const device bfloat* sk [[buffer(5)]],
+    const device bfloat* bk [[buffer(6)]],
+    const device uint* wv [[buffer(7)]],
+    const device bfloat* sv [[buffer(8)]],
+    const device bfloat* bv [[buffer(9)]],
+    device bfloat* out_q [[buffer(10)]],
+    device bfloat* out_k [[buffer(11)]],
+    device bfloat* out_v [[buffer(12)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x;
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const device uint* w;
+    const device bfloat* sc_tbl;
+    const device bfloat* bs_tbl;
+    device bfloat* out;
+    uint row0;
+    if (tgid.x < 256u) {
+        w = wq; sc_tbl = sq; bs_tbl = bq; out = out_q;
+        row0 = tgid.x * 8u + sg * 2u;
+    } else if (tgid.x < 384u) {
+        w = wk; sc_tbl = sk; bs_tbl = bk; out = out_k;
+        row0 = (tgid.x - 256u) * 8u + sg * 2u;
+    } else {
+        w = wv; sc_tbl = sv; bs_tbl = bv; out = out_v;
+        row0 = (tgid.x - 384u) * 8u + sg * 2u;
+    }
+
+    const uint g = lane >> 1u;
+    const size_t woff = (size_t)lane * 4u;
+    const device bfloat4* x4 = (const device bfloat4*)(x + lane * 32u);
+    const float4 a0 = float4(x4[0]); const float4 a1 = float4(x4[1]);
+    const float4 a2 = float4(x4[2]); const float4 a3 = float4(x4[3]);
+    const float4 a4 = float4(x4[4]); const float4 a5 = float4(x4[5]);
+    const float4 a6 = float4(x4[6]); const float4 a7 = float4(x4[7]);
+    const float4 s4 = (a0 + a1) + (a2 + a3) + (a4 + a5) + (a6 + a7);
+    const float xs = (s4[0] + s4[1]) + (s4[2] + s4[3]);
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    #pragma unroll
+    for (uint r = 0u; r < 2u; ++r) {
+        const size_t row = (size_t)(row0 + r);
+        const uint4 wd = *((const device uint4*)(w + row * 128u + woff));
+        const float sc = float(sc_tbl[row * 16u + g]);
+        const float bi = float(bs_tbl[row * 16u + g]);
+        const float d =
+              float((wd.x >> 0) & 0xFu) * a0[0] + float((wd.x >> 4) & 0xFu) * a0[1]
+            + float((wd.x >> 8) & 0xFu) * a0[2] + float((wd.x >> 12) & 0xFu) * a0[3]
+            + float((wd.x >> 16) & 0xFu) * a1[0] + float((wd.x >> 20) & 0xFu) * a1[1]
+            + float((wd.x >> 24) & 0xFu) * a1[2] + float((wd.x >> 28) & 0xFu) * a1[3]
+            + float((wd.y >> 0) & 0xFu) * a2[0] + float((wd.y >> 4) & 0xFu) * a2[1]
+            + float((wd.y >> 8) & 0xFu) * a2[2] + float((wd.y >> 12) & 0xFu) * a2[3]
+            + float((wd.y >> 16) & 0xFu) * a3[0] + float((wd.y >> 20) & 0xFu) * a3[1]
+            + float((wd.y >> 24) & 0xFu) * a3[2] + float((wd.y >> 28) & 0xFu) * a3[3]
+            + float((wd.z >> 0) & 0xFu) * a4[0] + float((wd.z >> 4) & 0xFu) * a4[1]
+            + float((wd.z >> 8) & 0xFu) * a4[2] + float((wd.z >> 12) & 0xFu) * a4[3]
+            + float((wd.z >> 16) & 0xFu) * a5[0] + float((wd.z >> 20) & 0xFu) * a5[1]
+            + float((wd.z >> 24) & 0xFu) * a5[2] + float((wd.z >> 28) & 0xFu) * a5[3]
+            + float((wd.w >> 0) & 0xFu) * a6[0] + float((wd.w >> 4) & 0xFu) * a6[1]
+            + float((wd.w >> 8) & 0xFu) * a6[2] + float((wd.w >> 12) & 0xFu) * a6[3]
+            + float((wd.w >> 16) & 0xFu) * a7[0] + float((wd.w >> 20) & 0xFu) * a7[1]
+            + float((wd.w >> 24) & 0xFu) * a7[2] + float((wd.w >> 28) & 0xFu) * a7[3];
+        if (r == 0u) acc0 = d * sc + xs * bi;
+        else         acc1 = d * sc + xs * bi;
+    }
+    const float s0 = simd_sum(acc0);
+    const float s1 = simd_sum(acc1);
+    if (lane == 0u) {
+        out[row0]      = bfloat(s0);
+        out[row0 + 1u] = bfloat(s1);
+    }
+}
+
+// CP1f. Fused Gate+Up+SwiGLU group-64 affine Q4 GEMV (K=1024 -> zero loop!).
+// Grid: (384, 1, 1), TG: (128, 1, 1).
+kernel void cp_q4_gate_up_swiglu(
+    const device bfloat* x [[buffer(0)]],
+    const device uint* w_gate [[buffer(1)]],
+    const device bfloat* s_gate [[buffer(2)]],
+    const device bfloat* b_gate [[buffer(3)]],
+    const device uint* w_up [[buffer(4)]],
+    const device bfloat* s_up [[buffer(5)]],
+    const device bfloat* b_up [[buffer(6)]],
+    device bfloat* out_mid [[buffer(7)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x;
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint row0 = tgid.x * 8u + sg * 2u;
+
+    const uint g = lane >> 1u;
+    const size_t woff = (size_t)lane * 4u;
+    const device bfloat4* x4 = (const device bfloat4*)(x + lane * 32u);
+    const float4 a0 = float4(x4[0]); const float4 a1 = float4(x4[1]);
+    const float4 a2 = float4(x4[2]); const float4 a3 = float4(x4[3]);
+    const float4 a4 = float4(x4[4]); const float4 a5 = float4(x4[5]);
+    const float4 a6 = float4(x4[6]); const float4 a7 = float4(x4[7]);
+    const float4 s4 = (a0 + a1) + (a2 + a3) + (a4 + a5) + (a6 + a7);
+    const float xs = (s4[0] + s4[1]) + (s4[2] + s4[3]);
+
+    float ag0 = 0.0f, ag1 = 0.0f;
+    float au0 = 0.0f, au1 = 0.0f;
+    #pragma unroll
+    for (uint r = 0u; r < 2u; ++r) {
+        const size_t row = (size_t)(row0 + r);
+        const uint4 wg = *((const device uint4*)(w_gate + row * 128u + woff));
+        const float scg = float(s_gate[row * 16u + g]);
+        const float big = float(b_gate[row * 16u + g]);
+        const float dg =
+              float((wg.x >> 0) & 0xFu) * a0[0] + float((wg.x >> 4) & 0xFu) * a0[1]
+            + float((wg.x >> 8) & 0xFu) * a0[2] + float((wg.x >> 12) & 0xFu) * a0[3]
+            + float((wg.x >> 16) & 0xFu) * a1[0] + float((wg.x >> 20) & 0xFu) * a1[1]
+            + float((wg.x >> 24) & 0xFu) * a1[2] + float((wg.x >> 28) & 0xFu) * a1[3]
+            + float((wg.y >> 0) & 0xFu) * a2[0] + float((wg.y >> 4) & 0xFu) * a2[1]
+            + float((wg.y >> 8) & 0xFu) * a2[2] + float((wg.y >> 12) & 0xFu) * a2[3]
+            + float((wg.y >> 16) & 0xFu) * a3[0] + float((wg.y >> 20) & 0xFu) * a3[1]
+            + float((wg.y >> 24) & 0xFu) * a3[2] + float((wg.y >> 28) & 0xFu) * a3[3]
+            + float((wg.z >> 0) & 0xFu) * a4[0] + float((wg.z >> 4) & 0xFu) * a4[1]
+            + float((wg.z >> 8) & 0xFu) * a4[2] + float((wg.z >> 12) & 0xFu) * a4[3]
+            + float((wg.z >> 16) & 0xFu) * a5[0] + float((wg.z >> 20) & 0xFu) * a5[1]
+            + float((wg.z >> 24) & 0xFu) * a5[2] + float((wg.z >> 28) & 0xFu) * a5[3]
+            + float((wg.w >> 0) & 0xFu) * a6[0] + float((wg.w >> 4) & 0xFu) * a6[1]
+            + float((wg.w >> 8) & 0xFu) * a6[2] + float((wg.w >> 12) & 0xFu) * a6[3]
+            + float((wg.w >> 16) & 0xFu) * a7[0] + float((wg.w >> 20) & 0xFu) * a7[1]
+            + float((wg.w >> 24) & 0xFu) * a7[2] + float((wg.w >> 28) & 0xFu) * a7[3];
+
+        const uint4 wu = *((const device uint4*)(w_up + row * 128u + woff));
+        const float scu = float(s_up[row * 16u + g]);
+        const float biu = float(b_up[row * 16u + g]);
+        const float du =
+              float((wu.x >> 0) & 0xFu) * a0[0] + float((wu.x >> 4) & 0xFu) * a0[1]
+            + float((wu.x >> 8) & 0xFu) * a0[2] + float((wu.x >> 12) & 0xFu) * a0[3]
+            + float((wu.x >> 16) & 0xFu) * a1[0] + float((wu.x >> 20) & 0xFu) * a1[1]
+            + float((wu.x >> 24) & 0xFu) * a1[2] + float((wu.x >> 28) & 0xFu) * a1[3]
+            + float((wu.y >> 0) & 0xFu) * a2[0] + float((wu.y >> 4) & 0xFu) * a2[1]
+            + float((wu.y >> 8) & 0xFu) * a2[2] + float((wu.y >> 12) & 0xFu) * a2[3]
+            + float((wu.y >> 16) & 0xFu) * a3[0] + float((wu.y >> 20) & 0xFu) * a3[1]
+            + float((wu.y >> 24) & 0xFu) * a3[2] + float((wu.y >> 28) & 0xFu) * a3[3]
+            + float((wu.z >> 0) & 0xFu) * a4[0] + float((wu.z >> 4) & 0xFu) * a4[1]
+            + float((wu.z >> 8) & 0xFu) * a4[2] + float((wu.z >> 12) & 0xFu) * a4[3]
+            + float((wu.z >> 16) & 0xFu) * a5[0] + float((wu.z >> 20) & 0xFu) * a5[1]
+            + float((wu.z >> 24) & 0xFu) * a5[2] + float((wu.z >> 28) & 0xFu) * a5[3]
+            + float((wu.w >> 0) & 0xFu) * a6[0] + float((wu.w >> 4) & 0xFu) * a6[1]
+            + float((wu.w >> 8) & 0xFu) * a6[2] + float((wu.w >> 12) & 0xFu) * a6[3]
+            + float((wu.w >> 16) & 0xFu) * a7[0] + float((wu.w >> 20) & 0xFu) * a7[1]
+            + float((wu.w >> 24) & 0xFu) * a7[2] + float((wu.w >> 28) & 0xFu) * a7[3];
+
+        if (r == 0u) { ag0 = dg * scg + xs * big; au0 = du * scu + xs * biu; }
+        else         { ag1 = dg * scg + xs * big; au1 = du * scu + xs * biu; }
+    }
+    const float sg0 = simd_sum(ag0);
+    const float sg1 = simd_sum(ag1);
+    const float su0 = simd_sum(au0);
+    const float su1 = simd_sum(au1);
+    if (lane == 0u) {
+        const bfloat ga0 = bfloat(sg0 / (1.0f + metal::precise::exp(-sg0)));
+        const bfloat ga1 = bfloat(sg1 / (1.0f + metal::precise::exp(-sg1)));
+        out_mid[row0]      = bfloat(float(ga0) * float(bfloat(su0)));
+        out_mid[row0 + 1u] = bfloat(float(ga1) * float(bfloat(su1)));
+    }
+}
+
 // CP2. CodePredictor QK-Norm + RoPE + KV write (16 Q heads, 8 KV heads, head_dim=128, kv_cap=32).
 // Grid: (24, 1, 1), TG: (128, 1, 1).
 kernel void cp_qk_norm_rope_kvwrite(

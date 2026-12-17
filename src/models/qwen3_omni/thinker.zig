@@ -1036,7 +1036,7 @@ pub const ThinkerModel = struct {
         mask: ?Array,
         caches: ?[]KVCacheStrategy,
     ) !ForwardResult {
-        return self.forwardEmbeddingsWithTap(embeddings, mask, caches, null, null, null);
+        return self.forwardEmbeddingsWithTap(embeddings, mask, caches, null, null, null, false);
     }
 
     pub fn forwardEmbeddingsWithTap(
@@ -1047,6 +1047,7 @@ pub const ThinkerModel = struct {
         tap_after_layer: ?usize,
         deepstack: ?DeepstackInjection,
         mrope: ?qwen4_qsa.MropeCosSin,
+        last_token_only: bool,
     ) !ForwardResult {
         var h = embeddings;
         var owns_h = false;
@@ -1101,8 +1102,25 @@ pub const ThinkerModel = struct {
             }
         }
 
-        var normed = try fast_mod.rmsNorm(self.ctx, h, self.norm, self.cfg.thinker.rms_norm_eps);
-        if (owns_h) h.deinit();
+        var h_final = h;
+        var owns_final = owns_h;
+        if (last_token_only and h.shape()[1] > 1) {
+            const hs = h.shape();
+            const sliced = try shape_mod.slice(
+                self.ctx,
+                h,
+                &[_]i32{ 0, hs[1] - 1, 0 },
+                &[_]i32{ hs[0], hs[1], hs[2] },
+                &[_]i32{ 1, 1, 1 },
+            );
+            if (owns_h) h.deinit();
+            h_final = sliced;
+            owns_final = true;
+        }
+        errdefer if (owns_final) h_final.deinit();
+
+        var normed = try fast_mod.rmsNorm(self.ctx, h_final, self.norm, self.cfg.thinker.rms_norm_eps);
+        if (owns_final) h_final.deinit();
         errdefer normed.deinit();
 
         var logits = try self.lm_head.apply(self.ctx, normed);
