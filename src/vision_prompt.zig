@@ -9,6 +9,7 @@
 /// produce concatenated tower features/blocks plus model-native prompt blocks,
 /// and (for the CLI) assemble + tokenize the chat-template prompt.
 const std = @import("std");
+const gpu_lock = @import("gpu_lock.zig");
 const generation = @import("generation.zig");
 const c = @import("mlx").c;
 const tokenizer_mod = @import("tokenizer.zig");
@@ -230,6 +231,8 @@ pub fn processImages(
 ) !ProcessedImages {
     if (images.len == 0) return error.NoImages;
     try validateImageBudget(images.len, 0);
+    gpu_lock.lock();
+    defer gpu_lock.unlock();
     const infos = try allocator.alloc(generation.VisionImageInfo, images.len);
     defer allocator.free(infos);
     var total_pads: usize = 0;

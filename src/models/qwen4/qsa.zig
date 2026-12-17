@@ -1195,7 +1195,7 @@ pub fn sparseAttention(
 
                 var m_params = try Array.fromData(allocator, i32, &[_]i32{ nb_chunk, q_start_offset + q0, compress_ratio, idx_n_heads, qc }, &[_]i32{5});
                 defer m_params.deinit();
-                var neg_masked: Array = undefined;
+                var neg_masked_opt: ?Array = null;
                 {
                     const cfg = c.c.mlx_fast_metal_kernel_config_new();
                     defer c.c.mlx_fast_metal_kernel_config_free(cfg);
@@ -1208,52 +1208,59 @@ pub fn sparseAttention(
                     try c.check(c.c.mlx_vector_array_append_value(in_v, m_params.inner));
                     var out_v = c.c.mlx_vector_array_new();
                     defer _ = c.c.mlx_vector_array_free(out_v);
-                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.relu_sum_mask, in_v, cfg, ctx.stream.inner));
-                    var h0 = c.c.mlx_array_new();
-                    try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
-                    neg_masked = Array.fromHandle(h0);
+                    if (c.c.mlx_fast_metal_kernel_apply(&out_v, mk.relu_sum_mask, in_v, cfg, ctx.stream.inner) == 0) {
+                        var h0 = c.c.mlx_array_new();
+                        if (c.c.mlx_vector_array_get(&h0, out_v, 0) == 0) {
+                            neg_masked_opt = Array.fromHandle(h0);
+                        }
+                    }
                 }
-                defer neg_masked.deinit();
+                if (neg_masked_opt) |*neg_masked| {
+                    defer neg_masked.deinit();
 
-                var part = try sort_mod.argpartitionAxis(ctx, neg_masked, block_topk - 1, -1);
-                defer part.deinit();
-                var top_b = try ops.slice(ctx, part, &[_]i32{ 0, 0 }, &[_]i32{ qc, block_topk }, &[_]i32{ 1, 1 });
-                defer top_b.deinit();
+                    var part = try sort_mod.argpartitionAxis(ctx, neg_masked.*, block_topk - 1, -1);
+                    defer part.deinit();
+                    var top_b = try ops.slice(ctx, part, &[_]i32{ 0, 0 }, &[_]i32{ qc, block_topk }, &[_]i32{ 1, 1 });
+                    defer top_b.deinit();
 
-                var b_params = try Array.fromData(allocator, i32, &[_]i32{ nb_chunk, q_max_kv, q_start_offset + q0, compress_ratio, block_topk }, &[_]i32{5});
-                defer b_params.deinit();
-                var mask_arr: Array = undefined;
-                {
-                    const cfg = c.c.mlx_fast_metal_kernel_config_new();
-                    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
-                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 256, qc, 1));
-                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, 1, qc, q_max_kv }, 4, c.c.MLX_BOOL));
-                    const in_v = c.c.mlx_vector_array_new();
-                    defer _ = c.c.mlx_vector_array_free(in_v);
-                    try c.check(c.c.mlx_vector_array_append_value(in_v, top_b.inner));
-                    try c.check(c.c.mlx_vector_array_append_value(in_v, b_params.inner));
-                    var out_v = c.c.mlx_vector_array_new();
-                    defer _ = c.c.mlx_vector_array_free(out_v);
-                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.build_bool_mask, in_v, cfg, ctx.stream.inner));
-                    var h0 = c.c.mlx_array_new();
-                    try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
-                    mask_arr = Array.fromHandle(h0);
+                    var b_params = try Array.fromData(allocator, i32, &[_]i32{ nb_chunk, q_max_kv, q_start_offset + q0, compress_ratio, block_topk }, &[_]i32{5});
+                    defer b_params.deinit();
+                    var mask_opt: ?Array = null;
+                    {
+                        const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                        defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                        try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 256, qc, 1));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+                        try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ 1, 1, qc, q_max_kv }, 4, c.c.MLX_BOOL));
+                        const in_v = c.c.mlx_vector_array_new();
+                        defer _ = c.c.mlx_vector_array_free(in_v);
+                        try c.check(c.c.mlx_vector_array_append_value(in_v, top_b.inner));
+                        try c.check(c.c.mlx_vector_array_append_value(in_v, b_params.inner));
+                        var out_v = c.c.mlx_vector_array_new();
+                        defer _ = c.c.mlx_vector_array_free(out_v);
+                        if (c.c.mlx_fast_metal_kernel_apply(&out_v, mk.build_bool_mask, in_v, cfg, ctx.stream.inner) == 0) {
+                            var h0 = c.c.mlx_array_new();
+                            if (c.c.mlx_vector_array_get(&h0, out_v, 0) == 0) {
+                                mask_opt = Array.fromHandle(h0);
+                            }
+                        }
+                    }
+                    if (mask_opt) |*mask_arr| {
+                        defer mask_arr.deinit();
+                        chunk_outs[ci] = try fast_mod.scaledDotProductAttention(
+                            ctx,
+                            q_sub,
+                            k_sub,
+                            v_sub,
+                            attn_scale,
+                            "",
+                            mask_arr.*,
+                            null,
+                        );
+                        built += 1;
+                        continue;
+                    }
                 }
-                defer mask_arr.deinit();
-
-                chunk_outs[ci] = try fast_mod.scaledDotProductAttention(
-                    ctx,
-                    q_sub,
-                    k_sub,
-                    v_sub,
-                    attn_scale,
-                    "",
-                    mask_arr,
-                    null,
-                );
-                built += 1;
-                continue;
             }
         }
 

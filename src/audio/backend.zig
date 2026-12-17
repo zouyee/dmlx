@@ -17,6 +17,7 @@ const catalog = @import("../catalog.zig");
 const mel_mod = @import("mel.zig");
 const whisper_mod = @import("whisper.zig");
 const kokoro_mod = @import("kokoro.zig");
+const kokoro_g2p = @import("kokoro_g2p.zig");
 const mlx_audio_worker = @import("mlx_audio_worker.zig");
 const pthread = @cImport(@cInclude("pthread.h"));
 
@@ -458,18 +459,23 @@ pub fn synthesize(allocator: std.mem.Allocator, io: std.Io, req: SpeechRequest) 
     }
 
     // Native zero-Python `mlx-zig` Kokoro-82M neural TTS (`DMLX_NATIVE_TTS_MODEL` or catalog install).
-    if (native_tts_dir) |model_dir| {
-        const pcm = try kokoro_mod.synthesizePcm24kCached(
-            allocator,
-            io,
-            model_dir,
-            req.input,
-            req.voice,
-            clamped_speed,
-        );
-        defer allocator.free(pcm);
-        if (pcm.len > 0) {
-            return encodePcm24kToFormat(allocator, io, pcm, req.format, cache_key);
+    // Route CJK text to macOS native Mandarin TTS (`Tingting`) for natural Chinese pronunciation
+    // without espeak-ng cmn IPA distortion or GPU memory contention.
+    const is_cjk = kokoro_g2p.containsCjk(req.input);
+    if (!is_cjk) {
+        if (native_tts_dir) |model_dir| {
+            const pcm = try kokoro_mod.synthesizePcm24kCached(
+                allocator,
+                io,
+                model_dir,
+                req.input,
+                req.voice,
+                clamped_speed,
+            );
+            defer allocator.free(pcm);
+            if (pcm.len > 0) {
+                return encodePcm24kToFormat(allocator, io, pcm, req.format, cache_key);
+            }
         }
     }
 
@@ -527,7 +533,7 @@ pub fn synthesize(allocator: std.mem.Allocator, io: std.Io, req: SpeechRequest) 
 
     // Primary macOS native path: in-process reusable SpeechChannel + ExtAudioFile
     // (0 process forks, ~2.2x lower latency than spawning `/usr/bin/say`).
-    const mac_voice = mapOpenAiVoice(req.voice);
+    const mac_voice = if (is_cjk) "Tingting" else mapOpenAiVoice(req.voice);
     var voice_z: [64]u8 = undefined;
     const voice_len = @min(mac_voice.len, voice_z.len - 1);
     @memcpy(voice_z[0..voice_len], mac_voice[0..voice_len]);

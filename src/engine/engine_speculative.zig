@@ -7,6 +7,7 @@
 //! Single-request speculative MTP / DFlash2 tree & chain execution loop.
 
 const std = @import("std");
+const gpu_lock = @import("../gpu_lock.zig");
 const c = @import("mlx").c;
 const ops = @import("mlx").ops;
 const random = @import("mlx").random;
@@ -131,6 +132,18 @@ pub fn processMtpRequest(
         req.completion.deliverError(self.io, "MTP: context allocation failed");
         return;
     };
+
+    gpu_lock.lock();
+    defer gpu_lock.unlock();
+
+    // Isolate dedicated Realtime KV bank (`session_slot = 1`) from general HTTP requests (`0`).
+    if (mtp.selectSessionSlot) |select_slot| {
+        select_slot(self.model.ptr, req.session_slot) catch |err| {
+            std.log.err("EngineLoop: MTP session slot switch ({d}) failed: {}", .{ req.session_slot, err });
+            req.completion.deliverError(self.io, "MTP: session slot switch failed");
+            return;
+        };
+    }
 
     // Prefill (or incremental append on a live stateful session) → first token.
     const pf_t0: i128 = if (std.c.getenv("DMLX_PREFILL_TRACE") != null) monotonicNs() else 0;

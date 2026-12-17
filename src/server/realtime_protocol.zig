@@ -358,7 +358,16 @@ fn buildRealtimeToolsPrompt(allocator: std.mem.Allocator, tools: []const std.jso
     if (tools.len == 0) return null;
     var buf = std.ArrayList(u8).empty;
     errdefer buf.deinit(allocator);
-    try buf.appendSlice(allocator, "\n\n# Tools\nYou may call tools by emitting one or more blocks in this exact format:\n<tool_call>\n{\"name\": \"<tool_name>\", \"arguments\": {<json_args>}}\n</tool_call>\nAvailable tools:\n");
+    try buf.appendSlice(allocator,
+        \\
+        \\
+        \\# Tools
+        \\
+        \\You have access to the following functions:
+        \\
+        \\<tools>
+        \\
+    );
     var count: usize = 0;
     for (tools) |tool| {
         if (tool != .object) continue;
@@ -366,20 +375,35 @@ fn buildRealtimeToolsPrompt(allocator: std.mem.Allocator, tools: []const std.jso
         if (name_v != .string or name_v.string.len == 0) continue;
         count += 1;
         const desc = if (tool.object.get("description")) |dv| (if (dv == .string) dv.string else "") else "";
-        try buf.print(allocator, "- {s}: {s}", .{ name_v.string, desc });
+        try buf.print(allocator, "<function>\n<name>{s}</name>\n<description>{s}</description>\n", .{ name_v.string, desc });
         if (tool.object.get("parameters")) |pv| {
             const params_json = std.json.Stringify.valueAlloc(allocator, pv, .{}) catch null;
             if (params_json) |pj| {
                 defer allocator.free(pj);
-                try buf.print(allocator, " Parameters: {s}", .{pj});
+                try buf.print(allocator, "<parameters>{s}</parameters>\n", .{pj});
             }
         }
-        try buf.append(allocator, '\n');
+        try buf.appendSlice(allocator, "</function>\n");
     }
     if (count == 0) {
         buf.deinit(allocator);
         return null;
     }
+    try buf.appendSlice(allocator,
+        \\</tools>
+        \\
+        \\To call a function, emit a single block in this exact XML format:
+        \\<tool_call>
+        \\<function=example_function_name>
+        \\<parameter=example_param>
+        \\value
+        \\</parameter>
+        \\</function>
+        \\</tool_call>
+        \\- Array or object parameter values MUST be valid JSON (e.g. ["open \"Safari\""]).
+        \\- Never narrate internal reasoning before <tool_call>.
+        \\
+    );
     return try buf.toOwnedSlice(allocator);
 }
 

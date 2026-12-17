@@ -29,7 +29,7 @@ const tool_calling = @import("../tool_calling.zig");
 
 const ServerState = state_mod.ServerState;
 
-const default_context_budget: usize = 8192;
+const default_context_budget: usize = 3584;
 const default_max_output_tokens: usize = 256;
 const max_ws_payload_bytes: usize = 16 * 1024 * 1024;
 const max_recent_actions: usize = 8;
@@ -64,8 +64,10 @@ const RealtimeSession = struct {
     vad_in_speech: bool = false,
     vad_speech_samples: usize = 0,
     vad_silence_samples: usize = 0,
+    vad_barge_samples: usize = 0,
 
-    // Live incremental session tracking + KV ownership guard (`last_req_id`)
+    // Live incremental session tracking + KV ownership guard (`session_id` / `last_req_id`)
+    session_id: u64 = 0,
     session_active: bool = false,
     session_tokens: usize = 0,
     last_req_id: u64 = 0,
@@ -162,6 +164,7 @@ const RealtimeSession = struct {
                 self.vad_in_speech = false;
                 self.vad_speech_samples = 0;
                 self.vad_silence_samples = 0;
+                self.vad_barge_samples = 0;
             }
         }
         if (upd.vad_silence_ms) |ms| self.vad_silence_ms = ms;
@@ -221,8 +224,16 @@ const RealtimeSession = struct {
 
     /// True only if our last turn is still the most recent request executed by
     /// the shared engine (no interleaved HTTP or second realtime connection).
+    fn hasIsolatedSlot(state: *const ServerState) bool {
+        return if (state.vtable.mtp) |m| m.selectSessionSlot != null else false;
+    }
+
     fn kvOwnedBySession(self: *const RealtimeSession, state: *const ServerState) bool {
-        return self.session_active and (state.next_request_id.load(.acquire) == self.last_req_id + 1);
+        if (!self.session_active) return false;
+        if (hasIsolatedSlot(state)) {
+            return self.session_id != 0 and state.active_realtime_session_id.load(.acquire) == self.session_id;
+        }
+        return state.next_request_id.load(.acquire) == self.last_req_id + 1;
     }
 };
 
@@ -485,20 +496,41 @@ fn handleMidStreamClientEvent(
                     std.log.warn("[Realtime] mid-stream audio append failed: {}", .{err});
                 };
             }
-            if (session.vad_enabled and session.vad_interrupt_response and computePcm16Rms(pcm) >= 0.02) {
-                if (!session.vad_in_speech) {
-                    session.vad_in_speech = true;
-                    session.vad_speech_samples = pcm.len / 2;
-                    session.vad_silence_samples = 0;
-                    proto.writeSpeechStarted(fd, io, allocator, session.audio_item_seq + 1) catch {
-                        peer_closed.* = true;
-                    };
+            if (session.vad_enabled and session.vad_interrupt_response) {
+                const rms = computePcm16Rms(pcm);
+                const n_samples = pcm.len / 2;
+                // Require sustained speech (>=100 ms at RMS >= 0.035) during playback/decode
+                // so keyboard clicks or brief speaker echo do not self-cancel the reply.
+                if (rms >= 0.035) {
+                    session.vad_barge_samples += n_samples;
+                    if (session.vad_barge_samples >= 24 * 100) {
+                        if (!session.vad_in_speech) {
+                            session.vad_in_speech = true;
+                            session.vad_speech_samples = session.vad_barge_samples;
+                            session.vad_silence_samples = 0;
+                            proto.writeSpeechStarted(fd, io, allocator, session.audio_item_seq + 1) catch {
+                                peer_closed.* = true;
+                            };
+                        }
+                        cancelled.* = true;
+                        if (req) |r| r.requestCancel();
+                    }
+                } else if (!session.vad_in_speech) {
+                    session.vad_barge_samples = 0;
+                    // Keep at most 0.5 s of pre-speech ring so barge-in audio stays clean.
+                    const keep: usize = 24000;
+                    if (session.input_audio_buf.items.len > keep * 2) {
+                        const start = session.input_audio_buf.items.len - keep;
+                        std.mem.copyForwards(u8, session.input_audio_buf.items[0..keep], session.input_audio_buf.items[start..]);
+                        session.input_audio_buf.items.len = keep;
+                    }
                 }
-                cancelled.* = true;
-                if (req) |r| r.requestCancel();
             }
         },
-        .input_audio_clear => session.input_audio_buf.clearRetainingCapacity(),
+        .input_audio_clear => {
+            session.input_audio_buf.clearRetainingCapacity();
+            session.vad_barge_samples = 0;
+        },
         .session_update => |*upd| session.applyUpdate(upd),
     }
 }
@@ -561,6 +593,7 @@ fn runRealtimeResponse(
     peer_closed: *bool,
 ) !void {
     const turn_t0 = monotonicNs();
+    session.vad_barge_samples = 0;
 
     const user_text = try session.pending_text.toOwnedSlice(allocator);
     defer allocator.free(user_text);
@@ -580,6 +613,7 @@ fn runRealtimeResponse(
     const req_id = state.next_request_id.fetchAdd(1, .monotonic);
     const vis_moved = built.vision;
     built.vision = null;
+    const isolated_slot = RealtimeSession.hasIsolatedSlot(state);
     const req = try engine.RequestState.init(allocator, req_id, .{
         .prompt_tokens = built.tokens,
         .max_tokens = overrides.max_output_tokens orelse session.max_output_tokens,
@@ -591,7 +625,11 @@ fn runRealtimeResponse(
         .model_name = state.model_name,
         .vision = vis_moved,
         .continue_mtp_session = built.continue_session,
+        .session_slot = if (isolated_slot) 1 else 0,
     });
+    if (isolated_slot) {
+        state.active_realtime_session_id.store(session.session_id, .release);
+    }
     allocator.free(built.tokens);
     built.tokens = &.{};
 
@@ -617,7 +655,9 @@ fn runRealtimeResponse(
     var finish_reason: engine.TokenEvent.FinishReason = .stop;
     const tpl_type = state.chat_template.template_type;
     const has_tools = session.tools_prompt != null;
-    const stream_tts = session.audio_output and runtime_config.realtimeSentenceTtsEnabled() and !has_tools;
+    // Run sentence-chunked TTS strictly after `req.waitEngineDone(io)` so Kokoro
+    // never contends with EngineLoop on `gpu_lock` or Metal memory.
+    const stream_tts = false;
     var tts_cursor: usize = 0;
     var audio_emitted = false;
     var tool_filter = ToolCallStreamFilter{};
@@ -706,32 +746,24 @@ fn runRealtimeResponse(
     if (built.vision_cached) session.stats.vision_cache_hits += 1;
     if (built.compacted) session.stats.compactions += 1;
 
-    var emitted_tool_calls: usize = 0;
-    if (!cancelled and !peer_closed.* and has_tools and generated_text.items.len > 0) {
-        const fam = tool_calling.detectFamily(state.model_name);
-        if (tool_calling.parse(allocator, generated_text.items, fam) catch null) |parsed_calls| {
-            defer parsed_calls.deinit();
-            for (parsed_calls.calls) |tc| {
-                proto.writeFunctionCallDone(fd, io, allocator, resp_id, tc.id, tc.function.name, tc.function.arguments) catch {
-                    peer_closed.* = true;
-                    break;
-                };
-                emitted_tool_calls += 1;
-            }
-        }
-    }
-
-    const spoken_text = if (emitted_tool_calls > 0)
-        try stripToolCallBlocks(allocator, generated_text.items)
+    var parsed_opt = if (!cancelled and !peer_closed.* and has_tools and generated_text.items.len > 0)
+        tool_calling.parse(allocator, generated_text.items, tool_calling.detectFamily(state.model_name)) catch null
     else
-        try allocator.dupe(u8, generated_text.items);
+        null;
+    defer if (parsed_opt) |*p| p.deinit();
+
+    const has_parsed_calls = if (parsed_opt) |p| p.calls.len > 0 else false;
+    // Never speak internal `<think>...</think>` blocks or pre-`<tool_call>` narration.
+    const spoken_text = if (has_parsed_calls or std.mem.indexOf(u8, generated_text.items, "<tool_call>") != null)
+        try allocator.dupe(u8, "")
+    else
+        try stripThinkingBlocks(allocator, generated_text.items);
     defer allocator.free(spoken_text);
 
+    // Emit Kokoro TTS before `function_call` so local TTS finishes on GPU
+    // before clients (e.g. Freefall) fire concurrent HTTP grounder requests.
     if (!cancelled and !peer_closed.* and session.audio_output and spoken_text.len > 0) {
-        var seg_pos = if (emitted_tool_calls > 0) 0 else @min(tts_cursor, spoken_text.len);
-        // Synthesize and stream one sentence at a time after LLM decode finishes:
-        // zero GPU contention with Qwen4 Metal verify, ~2-3x lower first_audio_ms
-        // on multi-sentence replies, and trailing sentences are skipped on barge-in.
+        var seg_pos = if (has_parsed_calls) 0 else @min(tts_cursor, spoken_text.len);
         while (seg_pos < spoken_text.len and !cancelled and !peer_closed.*) {
             const rem = spoken_text[seg_pos..];
             const step_len = findSentenceBoundary(rem, 12) orelse rem.len;
@@ -758,6 +790,17 @@ fn runRealtimeResponse(
             if (!peer_closed.*) {
                 proto.writeAudioTranscriptDone(fd, io, allocator, resp_id, trimmed_speech) catch {
                     peer_closed.* = true;
+                };
+            }
+        }
+    }
+
+    if (!cancelled and !peer_closed.*) {
+        if (parsed_opt) |parsed_calls| {
+            for (parsed_calls.calls) |tc| {
+                proto.writeFunctionCallDone(fd, io, allocator, resp_id, tc.id, tc.function.name, tc.function.arguments) catch {
+                    peer_closed.* = true;
+                    break;
                 };
             }
         }
@@ -801,6 +844,7 @@ pub fn handleRealtimeConnection(
     try ws_reader.seed(initial_bytes);
 
     var session = try RealtimeSession.init(allocator);
+    session.session_id = state.realtime_session_seq.fetchAdd(1, .acq_rel) + 1;
     defer {
         std.log.info(
             "[Realtime] session summary: turns={d} cancelled={d} vision_cache_hits={d} compactions={d} session_tokens={d}",
@@ -848,19 +892,14 @@ pub fn handleRealtimeConnection(
                 try proto.writeSessionEvent(fd, io, allocator, session.snapshot(state), "session.updated");
             },
             .item_create => |*it| {
-                if (session.ingestItem(it)) {
-                    if (session.pending_image) |img| {
-                        if (state.vtable.vision) |vops| {
-                            qwen38_preprocess.setMaxPixelsOverride(realtimeMaxPixels());
-                            defer qwen38_preprocess.setMaxPixelsOverride(null);
-                            session.vision_cache.preEncode(allocator, state.ctx, vops, state.vtable.ptr, img);
-                        }
-                    }
-                } else |err| {
+                // Ingest the latest screen frame without running ViT on the WS thread
+                // (avoids cross-thread MLX/Obj-C races with EngineLoop; buildTurnPrompt
+                // encodes only the active frame when a turn fires).
+                session.ingestItem(it) catch |err| {
                     const msg = std.fmt.allocPrint(allocator, "Invalid conversation item: {}", .{err}) catch "invalid_item";
                     defer if (msg.ptr != "invalid_item".ptr) allocator.free(msg);
                     proto.writeError(fd, io, allocator, "invalid_item", msg);
-                }
+                };
             },
             .item_delete => continue,
             .input_audio_append => |pcm| {
@@ -872,7 +911,10 @@ pub fn handleRealtimeConnection(
                 if (session.vad_enabled) {
                     const rms = computePcm16Rms(pcm);
                     const n_samples = pcm.len / 2;
-                    if (rms >= 0.015) {
+                    // Hysteresis VAD: require RMS >= 0.022 to start speech, but keep
+                    // tracking down to RMS >= 0.008 so unstressed syllables do not chop sentences.
+                    const speech_thresh: f32 = if (session.vad_in_speech) 0.008 else 0.022;
+                    if (rms >= speech_thresh) {
                         if (!session.vad_in_speech) {
                             session.vad_in_speech = true;
                             session.vad_speech_samples = 0;
@@ -883,9 +925,9 @@ pub fn handleRealtimeConnection(
                         session.vad_silence_samples = 0;
                     } else if (session.vad_in_speech) {
                         session.vad_silence_samples += n_samples;
-                        const silence_target = @as(usize, session.vad_silence_ms) * 24;
+                        const silence_target = @as(usize, @max(session.vad_silence_ms, 650)) * 24;
                         if (session.vad_silence_samples >= silence_target) {
-                            const had_speech = session.vad_speech_samples >= 24 * 120;
+                            const had_speech = session.vad_speech_samples >= 24 * 220;
                             session.vad_in_speech = false;
                             session.vad_speech_samples = 0;
                             session.vad_silence_samples = 0;
@@ -948,6 +990,32 @@ fn computePcm16Rms(pcm: []const u8) f32 {
     return @floatCast(@sqrt(sum_sq / @as(f64, @floatFromInt(n))));
 }
 
+fn stripThinkingBlocks(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    var pos: usize = 0;
+    // Handle models that emit a closing `</think>` after prompt-seeded `<think>`.
+    if (std.mem.indexOf(u8, text, "</think>")) |first_close| {
+        if (std.mem.indexOf(u8, text[0..first_close], "<think>") == null) {
+            pos = first_close + 8;
+        }
+    }
+    while (pos < text.len) {
+        if (std.mem.indexOfPos(u8, text, pos, "<think>")) |open_idx| {
+            try out.appendSlice(allocator, text[pos..open_idx]);
+            if (std.mem.indexOfPos(u8, text, open_idx + 7, "</think>")) |close_idx| {
+                pos = close_idx + 8;
+            } else {
+                break;
+            }
+        } else {
+            try out.appendSlice(allocator, text[pos..]);
+            break;
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 fn stripToolCallBlocks(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
@@ -968,6 +1036,77 @@ fn stripToolCallBlocks(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
+fn trimSilencePunct(text: []const u8) []const u8 {
+    var s = std.mem.trim(u8, text, " \t\r\n.,!?;:-'\"`~()[]");
+    while (s.len >= 3) {
+        const prefix_punct = std.mem.startsWith(u8, s, "。") or
+            std.mem.startsWith(u8, s, "，") or
+            std.mem.startsWith(u8, s, "！") or
+            std.mem.startsWith(u8, s, "？") or
+            std.mem.startsWith(u8, s, "、") or
+            std.mem.startsWith(u8, s, "…");
+        if (prefix_punct) {
+            s = std.mem.trim(u8, s[3..], " \t\r\n.,!?;:-'\"`~()[]");
+            continue;
+        }
+        const suffix_punct = std.mem.endsWith(u8, s, "。") or
+            std.mem.endsWith(u8, s, "，") or
+            std.mem.endsWith(u8, s, "！") or
+            std.mem.endsWith(u8, s, "？") or
+            std.mem.endsWith(u8, s, "、") or
+            std.mem.endsWith(u8, s, "…");
+        if (suffix_punct) {
+            s = std.mem.trim(u8, s[0 .. s.len - 3], " \t\r\n.,!?;:-'\"`~()[]");
+            continue;
+        }
+        break;
+    }
+    return s;
+}
+
+/// Detect common Whisper silence/noise hallucinations so ambient room noise does
+/// not trigger phantom Realtime VLM+TTS turns.
+fn isLikelyWhisperHallucination(text: []const u8, audio_bytes: usize) bool {
+    const raw = std.mem.trim(u8, text, " \t\r\n");
+    if (raw.len == 0) return true;
+    // Bracketed or asterisk-wrapped non-speech tags emitted by Whisper on noise/silence.
+    if ((raw[0] == '[' and raw[raw.len - 1] == ']') or
+        (raw[0] == '(' and raw[raw.len - 1] == ')') or
+        (raw.len >= 2 and raw[0] == '*' and raw[raw.len - 1] == '*') or
+        std.mem.indexOf(u8, raw, "♪") != null)
+    {
+        return true;
+    }
+    const core = trimSilencePunct(raw);
+    if (core.len == 0) return true;
+
+    const always_phantom = [_][]const u8{
+        "subtitles by",
+        "amara.org",
+        "thank you for watching",
+        "thanks for watching",
+        "please subscribe",
+        "请不吝点赞",
+        "优优独播剧场",
+        "字幕由",
+        "谢谢观看",
+        "感谢观看",
+        "明镜与点点",
+    };
+    for (always_phantom) |pat| {
+        if (std.ascii.indexOfIgnoreCase(core, pat) != null) return true;
+    }
+
+    // On very short clips (<= 1.2 s of 24 kHz PCM16), reject bare Whisper filler tokens.
+    if (audio_bytes <= 24000 * 2 * 12 / 10) {
+        const short_phantom = [_][]const u8{ "thank you", "thanks", "you", "bye", "嗯", "啊" };
+        for (short_phantom) |pat| {
+            if (std.ascii.eqlIgnoreCase(core, pat)) return true;
+        }
+    }
+    return false;
+}
+
 fn commitInputAudioAndTranscribe(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -977,22 +1116,32 @@ fn commitInputAudioAndTranscribe(
     if (session.input_audio_buf.items.len == 0) return false;
     session.audio_item_seq += 1;
     const item_id = session.audio_item_seq;
+    const raw_pcm_bytes = session.input_audio_buf.items.len;
     const wav = try audio_backend.encodeWavPcm16(allocator, session.input_audio_buf.items, 24000, 1);
     defer allocator.free(wav);
     session.input_audio_buf.clearRetainingCapacity();
     try proto.writeAudioBufferCommitted(fd, io, allocator, item_id);
+    const env_lang: ?[]const u8 = if (std.c.getenv("DMLX_STT_LANGUAGE")) |v| blk: {
+        const s = std.mem.span(v);
+        break :blk if (s.len > 0) s else null;
+    } else null;
     if (audio_backend.transcribe(allocator, io, .{
         .audio_bytes = wav,
         .filename = "realtime_input.wav",
+        .language = env_lang,
     })) |tr_init| {
         var tr = tr_init;
         defer tr.deinit(allocator);
-        if (tr.text.len > 0) {
+        const filtered = isLikelyWhisperHallucination(tr.text, raw_pcm_bytes);
+        const audio_ms = raw_pcm_bytes / 48;
+        std.log.info("[Realtime] STT ({d}ms, filtered={}): \"{s}\"", .{ audio_ms, filtered, tr.text });
+        const effective_text: []const u8 = if (filtered) "" else tr.text;
+        if (effective_text.len > 0) {
             if (session.pending_text.items.len > 0) try session.pending_text.append(allocator, '\n');
-            try session.pending_text.appendSlice(allocator, tr.text);
+            try session.pending_text.appendSlice(allocator, effective_text);
         }
-        try proto.writeInputAudioTranscriptCompleted(fd, io, allocator, item_id, tr.text);
-        return tr.text.len > 0;
+        try proto.writeInputAudioTranscriptCompleted(fd, io, allocator, item_id, effective_text);
+        return effective_text.len > 0;
     } else |err| {
         switch (err) {
             error.SttBackendUnavailable => proto.writeError(
@@ -1045,4 +1194,19 @@ test "computePcm16Rms and stripToolCallBlocks" {
     try acc.appendSlice(std.testing.allocator, flt_tail);
     try std.testing.expectEqualStrings("x < 5 and ", acc.items);
     try std.testing.expect(flt.suppressed);
+
+    try std.testing.expect(isLikelyWhisperHallucination("...", 48000));
+    try std.testing.expect(isLikelyWhisperHallucination("[BLANK_AUDIO]", 48000));
+    try std.testing.expect(isLikelyWhisperHallucination("请不吝点赞 订阅 转发", 96000));
+    try std.testing.expect(isLikelyWhisperHallucination("Thank you.", 24000));
+    try std.testing.expect(!isLikelyWhisperHallucination("Open Safari", 24000));
+    try std.testing.expect(!isLikelyWhisperHallucination("帮我打开浏览器", 24000));
+
+    const clean_think = try stripThinkingBlocks(std.testing.allocator, "<think>internal plan</think>Opening Safari.");
+    defer std.testing.allocator.free(clean_think);
+    try std.testing.expectEqualStrings("Opening Safari.", clean_think);
+
+    const clean_tail = try stripThinkingBlocks(std.testing.allocator, "prompt-seeded thought</think>Done.");
+    defer std.testing.allocator.free(clean_tail);
+    try std.testing.expectEqualStrings("Done.", clean_tail);
 }

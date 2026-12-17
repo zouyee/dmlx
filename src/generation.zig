@@ -274,6 +274,10 @@ pub const MtpOps = struct {
     appendText: ?*const fn (ctx: *anyopaque, ids: []const u32) anyerror!MtpStepOut = null,
     /// Optional incremental continuation vision prefill on the active MTP session.
     appendVision: ?*const fn (ctx: *anyopaque, ids: []const u32, vision: VisionData) anyerror!MtpStepOut = null,
+    /// Optional O(1) session KV bank selector (`0` = default HTTP/general slot,
+    /// `1` = dedicated `/v1/realtime` slot) so interleaved HTTP requests never
+    /// evict an active Realtime session's KV/GDN/PLE/drafter state.
+    selectSessionSlot: ?*const fn (ctx: *anyopaque, slot: u8) anyerror!void = null,
     /// One drafter step: (hidden, token) → draft logits + chained hidden.
     draft: *const fn (ctx: *anyopaque, hidden: Array, token: u32) anyerror!MtpStepOut,
     /// Greedy-only GPU-chained drafter step: (hidden, tok_gpu [1] i32) →

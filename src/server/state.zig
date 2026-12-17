@@ -156,6 +156,10 @@ pub const ServerState = struct {
     engine_running: std.atomic.Value(bool),
     active_requests: std.atomic.Value(u32),
     next_request_id: std.atomic.Value(u64),
+    /// Monotonic `/v1/realtime` session ID counter and current owner of the
+    /// isolated Realtime KV slot (`session_slot = 1`), independent of HTTP requests.
+    realtime_session_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    active_realtime_session_id: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// System-wide memory pressure, published by the monitor fiber
     /// (memory.PressureLevel ordinal). Read by the HTTP admission gate.
     system_pressure: std.atomic.Value(u8),

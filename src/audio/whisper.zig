@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const mlx = @import("mlx");
+const gpu_lock = @import("../gpu_lock.zig");
 const mel_mod = @import("mel.zig");
 const tokenizer_mod = @import("../tokenizer.zig");
 const pthread = @cImport(@cInclude("pthread.h"));
@@ -1003,14 +1004,41 @@ pub const WhisperModel = struct {
             defer cache.deinit();
 
             // Build initial SOT prompt: [<|startoftranscript|>, <|lang|>, <|transcribe|translate|>, <|notimestamps|>]
+            // When language is null/"auto", run a 1-token SOT step on the live KV cache
+            // to auto-detect the spoken language (e.g. <|zh|>, <|en|>, <|ja|>) instead of forcing English.
             var prompt_buf: [4]u32 = undefined;
             var prompt_len: usize = 0;
-            prompt_buf[prompt_len] = self.id_sot;
-            prompt_len += 1;
 
-            const lang_key = language orelse "en";
-            if (self.lang_tokens.get(lang_key)) |lid| {
-                prompt_buf[prompt_len] = lid;
+            const explicit_lang = if (language) |l| (l.len > 0 and !std.ascii.eqlIgnoreCase(l, "auto")) else false;
+            if (explicit_lang) {
+                prompt_buf[prompt_len] = self.id_sot;
+                prompt_len += 1;
+                if (self.lang_tokens.get(language.?)) |lid| {
+                    prompt_buf[prompt_len] = lid;
+                    prompt_len += 1;
+                }
+            } else if (self.lang_tokens.count() > 0) {
+                const sot_only = [_]u32{self.id_sot};
+                var lang_logits = try self.decodeStep(&sot_only, &cache);
+                defer lang_logits.deinit();
+                try lang_logits.eval();
+                const lvals = try lang_logits.dataSlice(f32);
+                var best_lid: ?u32 = self.lang_tokens.get("en");
+                var best_lval: f32 = -std.math.inf(f32);
+                var it = self.lang_tokens.valueIterator();
+                while (it.next()) |lid_ptr| {
+                    const lid = lid_ptr.*;
+                    if (lid < lvals.len and lvals[lid] > best_lval) {
+                        best_lval = lvals[lid];
+                        best_lid = lid;
+                    }
+                }
+                if (best_lid) |lid| {
+                    prompt_buf[prompt_len] = lid;
+                    prompt_len += 1;
+                }
+            } else {
+                prompt_buf[prompt_len] = self.id_sot;
                 prompt_len += 1;
             }
             prompt_buf[prompt_len] = if (translate) self.id_translate else self.id_transcribe;
@@ -1057,6 +1085,10 @@ pub const WhisperModel = struct {
                 }
 
                 try generated.append(allocator, best_id);
+                if (detectNgramLoop(generated.items)) |trimmed_len| {
+                    generated.shrinkRetainingCapacity(trimmed_len);
+                    break;
+                }
                 next_tok_buf[0] = best_id;
                 step_tokens = &next_tok_buf;
             }
@@ -1077,6 +1109,24 @@ pub const WhisperModel = struct {
         return out_text.toOwnedSlice(allocator);
     }
 };
+
+/// Detect a phrase-level hallucination loop where an n-gram (`2 <= n <= 16`)
+/// repeats 3 consecutive times at the tail of `tokens`. Returns the trimmed
+/// length keeping only the first occurrence, or `null` if no loop is present.
+fn detectNgramLoop(tokens: []const u32) ?usize {
+    const len = tokens.len;
+    const max_n = @min(@as(usize, 16), len / 3);
+    var n: usize = 2;
+    while (n <= max_n) : (n += 1) {
+        const a = tokens[len - 3 * n .. len - 2 * n];
+        const b = tokens[len - 2 * n .. len - n];
+        const c = tokens[len - n .. len];
+        if (std.mem.eql(u32, a, b) and std.mem.eql(u32, b, c)) {
+            return len - 2 * n;
+        }
+    }
+    return null;
+}
 
 fn readSmallFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, max_bytes: usize) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(max_bytes));
@@ -1144,6 +1194,8 @@ pub fn transcribeSamplesCached(
 ) ![]u8 {
     _ = pthread.pthread_mutex_lock(&whisper_mu);
     defer _ = pthread.pthread_mutex_unlock(&whisper_mu);
+    gpu_lock.lock();
+    defer gpu_lock.unlock();
 
     const same_dir = cached_model != null and
         cached_dir_len == model_dir.len and
@@ -1158,7 +1210,12 @@ pub fn transcribeSamplesCached(
             cached_dir_len = model_dir.len;
         }
     }
-    return cached_model.?.transcribeSamples(allocator, samples_16k, language, translate);
+    const text = cached_model.?.transcribeSamples(allocator, samples_16k, language, translate) catch |err| blk: {
+        _ = mlx.c.c.mlx_clear_cache();
+        break :blk cached_model.?.transcribeSamples(allocator, samples_16k, language, translate) catch return err;
+    };
+    _ = mlx.c.c.mlx_clear_cache();
+    return text;
 }
 
 // ------------------------------------------------------------------
@@ -1302,4 +1359,10 @@ test "WhisperModel encode and incremental KV-cache decode match full-sequence de
     for (a, b) |va, vb| {
         try std.testing.expectApproxEqAbs(va, vb, 1e-4);
     }
+}
+
+test "detectNgramLoop breaks 3x phrase repetition and trims hallucinated copies" {
+    try std.testing.expectEqual(@as(?usize, null), detectNgramLoop(&.{ 1, 2, 3, 4, 2, 3, 4 }));
+    try std.testing.expectEqual(@as(?usize, 4), detectNgramLoop(&.{ 10, 2, 3, 4, 2, 3, 4, 2, 3, 4 }));
+    try std.testing.expectEqual(@as(?usize, 2), detectNgramLoop(&.{ 5, 6, 5, 6, 5, 6 }));
 }

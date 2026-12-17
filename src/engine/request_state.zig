@@ -69,6 +69,8 @@ pub const RequestConfig = struct {
     /// active MTP session via `MtpOps.appendText`/`appendVision` instead of
     /// resetting backbone + drafter state.
     continue_mtp_session: bool = false,
+    /// Isolated MTP session KV slot (`0` = default HTTP/general, `1` = dedicated Realtime).
+    session_slot: u8 = 0,
     /// Sequence index in the shared PagedKVCache (assigned by EngineLoop).
     seq_index: usize = 0,
 };
@@ -111,6 +113,8 @@ pub const RequestState = struct {
     vision: ?generation_mod.VisionData,
     /// Continue active MTP session without resetting KV/drafter state.
     continue_mtp_session: bool,
+    /// Isolated MTP session KV slot (`0` = default HTTP/general, `1` = dedicated Realtime).
+    session_slot: u8,
     /// Last emitted token from an MTP run (not yet ingested into KV cache);
     /// populated by `processMtpRequest` so stateful sessions can prepend it
     /// to the next incremental append.
@@ -196,6 +200,7 @@ pub const RequestState = struct {
             .guided = null,
             .vision = config.vision,
             .continue_mtp_session = config.continue_mtp_session,
+            .session_slot = config.session_slot,
             .last_emitted_token = null,
             .phase = .waiting,
             .seq_index = config.seq_index,

@@ -20,14 +20,84 @@ const EspeakTextToPhonemesFn = *const fn (*?*const anyopaque, c_int, c_int) call
 
 const EspeakLib = struct {
     lib: std.DynLib,
+    set_voice: EspeakSetVoiceFn,
     text_to_phonemes: EspeakTextToPhonemesFn,
+    current_voice_zh: bool = false,
 };
 
 var espeak_mu: pthread.pthread_mutex_t = .{};
 var espeak_checked: bool = false;
 var espeak_lib: ?EspeakLib = null;
 
-fn initEspeakLocked() ?*const EspeakLib {
+/// Return true if `text` contains any CJK Unified Ideograph codepoint.
+pub fn containsCjk(text: []const u8) bool {
+    var i: usize = 0;
+    while (i < text.len) {
+        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch {
+            i += 1;
+            continue;
+        };
+        if (i + len > text.len) break;
+        const cp = std.unicode.utf8Decode(text[i .. i + len]) catch {
+            i += 1;
+            continue;
+        };
+        if ((cp >= 0x4E00 and cp <= 0x9FFF) or (cp >= 0x3400 and cp <= 0x4DBF)) {
+            return true;
+        }
+        i += len;
+    }
+    return false;
+}
+
+fn appendNormalizedEspeakIpa(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    raw: []const u8,
+    is_zh: bool,
+) !void {
+    var i: usize = 0;
+    while (i < raw.len) {
+        // Strip UTF-8 ZWJ (U+200D = E2 80 8D) emitted by espeak-ng cmn between affricates/diphthongs.
+        if (i + 2 < raw.len and raw[i] == 0xE2 and raw[i + 1] == 0x80 and raw[i + 2] == 0x8D) {
+            i += 3;
+            continue;
+        }
+        const ch = raw[i];
+        i += 1;
+        if (ch == '_' or ch == '\r') continue;
+        if (ch == '\n') {
+            try out.append(allocator, ' ');
+            continue;
+        }
+        if (is_zh) {
+            // Map espeak-ng Mandarin tone digits to Kokoro v1.0 IPA tone arrows.
+            switch (ch) {
+                '5' => {
+                    try out.appendSlice(allocator, "→");
+                    continue;
+                },
+                '3' => {
+                    try out.appendSlice(allocator, "↗");
+                    continue;
+                },
+                '2' => {
+                    try out.appendSlice(allocator, "↓");
+                    continue;
+                },
+                '4' => {
+                    try out.appendSlice(allocator, "↘");
+                    continue;
+                },
+                '1' => continue,
+                else => {},
+            }
+        }
+        try out.append(allocator, ch);
+    }
+}
+
+fn initEspeakLocked() ?*EspeakLib {
     if (espeak_checked) {
         return if (espeak_lib) |*l| l else null;
     }
@@ -62,7 +132,12 @@ fn initEspeakLocked() ?*const EspeakLib {
             lib.close();
             continue;
         }
-        espeak_lib = .{ .lib = lib, .text_to_phonemes = t2p_fn };
+        espeak_lib = .{
+            .lib = lib,
+            .set_voice = voice_fn,
+            .text_to_phonemes = t2p_fn,
+            .current_voice_zh = false,
+        };
         return &espeak_lib.?;
     }
     return null;
@@ -76,10 +151,17 @@ pub fn warmup() void {
     _ = initEspeakLocked();
 }
 
-fn textToPhonemesInProcess(allocator: std.mem.Allocator, text: []const u8) !?[]u8 {
+fn textToPhonemesInProcess(allocator: std.mem.Allocator, text: []const u8, is_zh: bool) !?[]u8 {
     _ = pthread.pthread_mutex_lock(&espeak_mu);
     defer _ = pthread.pthread_mutex_unlock(&espeak_mu);
     const lib = initEspeakLocked() orelse return null;
+
+    if (lib.current_voice_zh != is_zh) {
+        const target: [*:0]const u8 = if (is_zh) "cmn" else "en-us";
+        if (lib.set_voice(target) == 0) {
+            lib.current_voice_zh = is_zh;
+        }
+    }
 
     const text_z = try allocator.dupeZ(u8, text);
     defer allocator.free(text_z);
@@ -96,10 +178,7 @@ fn textToPhonemesInProcess(allocator: std.mem.Allocator, text: []const u8) !?[]u
             if (out.items.len > 0 and out.items[out.items.len - 1] != ' ') {
                 try out.append(allocator, ' ');
             }
-            for (ph) |ch| {
-                if (ch == '_' or ch == '\r') continue;
-                try out.append(allocator, if (ch == '\n') ' ' else ch);
-            }
+            try appendNormalizedEspeakIpa(&out, allocator, ph, lib.current_voice_zh);
         }
     }
 
@@ -380,14 +459,16 @@ fn appendRuleIpa(out: *std.ArrayList(u8), allocator: std.mem.Allocator, lower: [
 /// Prefers `espeak-ng` if installed in PATH; falls back to the built-in
 /// zero-dependency English G2P engine.
 pub fn textToPhonemes(allocator: std.mem.Allocator, io: std.Io, text: []const u8) ![]u8 {
+    const is_zh = containsCjk(text);
+
     // Fast path: in-process libespeak-ng (< 0.1 ms, avoids fork/exec per utterance).
-    if (textToPhonemesInProcess(allocator, text) catch null) |ipa| {
+    if (textToPhonemesInProcess(allocator, text, is_zh) catch null) |ipa| {
         return ipa;
     }
 
     // Fallback: spawn `espeak-ng` CLI if installed in PATH.
     const espeak = std.process.run(allocator, io, .{
-        .argv = &.{ "espeak-ng", "-q", "--ipa=3", "-v", "en-us", "--", text },
+        .argv = &.{ "espeak-ng", "-q", "--ipa=3", "-v", if (is_zh) "cmn" else "en-us", "--", text },
         .stdout_limit = .limited(256 * 1024),
         .stderr_limit = .limited(16 * 1024),
     }) catch null;
@@ -398,18 +479,10 @@ pub fn textToPhonemes(allocator: std.mem.Allocator, io: std.Io, text: []const u8
             else => false,
         };
         if (ok) {
-            // Strip espeak tie bars/underscores and normalize newlines to spaces.
             var cleaned: std.ArrayList(u8) = .empty;
             defer allocator.free(res.stdout);
             errdefer cleaned.deinit(allocator);
-            for (res.stdout) |ch| {
-                if (ch == '_' or ch == '\r') continue;
-                if (ch == '\n') {
-                    try cleaned.append(allocator, ' ');
-                } else {
-                    try cleaned.append(allocator, ch);
-                }
-            }
+            try appendNormalizedEspeakIpa(&cleaned, allocator, res.stdout, is_zh);
             const trimmed = std.mem.trim(u8, cleaned.items, " \t");
             if (trimmed.len > 0) {
                 const owned = try allocator.dupe(u8, trimmed);
@@ -481,4 +554,15 @@ test "textToPhonemesBuiltin converts English words, digits, and punctuation" {
     try std.testing.expect(std.mem.indexOf(u8, ipa, "həlˈoʊ") != null);
     try std.testing.expect(std.mem.indexOf(u8, ipa, "wˈɜːld") != null);
     try std.testing.expect(ipa[ipa.len - 1] == '!');
+}
+
+test "containsCjk and Mandarin espeak IPA tone normalization" {
+    try std.testing.expect(!containsCjk("Hello world 123!"));
+    try std.testing.expect(containsCjk("好的，打开 Safari"));
+
+    const allocator = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    try appendNormalizedEspeakIpa(&out, allocator, "k\xE2\x80\x8Dhˈa5 tˈə4 mɑ1", true);
+    try std.testing.expectEqualStrings("khˈa→ tˈə↘ mɑ", out.items);
 }

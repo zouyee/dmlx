@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const mlx = @import("mlx");
+const gpu_lock = @import("../gpu_lock.zig");
 const g2p = @import("kokoro_g2p.zig");
 const pthread = @cImport(@cInclude("pthread.h"));
 
@@ -201,6 +202,32 @@ pub const KokoroConfig = struct {
 
 /// Map standard OpenAI TTS voice names to Kokoro-82M voice files.
 pub fn mapOpenAiToKokoroVoice(voice: []const u8) []const u8 {
+    return mapVoiceForLanguage(voice, false);
+}
+
+/// Map voice name to Kokoro-82M voice file, selecting Mandarin voices when
+/// synthesizing CJK text with a generic OpenAI alias or empty voice.
+pub fn mapVoiceForLanguage(voice: []const u8, is_zh: bool) []const u8 {
+    if (is_zh) {
+        if (voice.len == 0 or
+            std.ascii.eqlIgnoreCase(voice, "alloy") or
+            std.ascii.eqlIgnoreCase(voice, "coral") or
+            std.ascii.eqlIgnoreCase(voice, "nova") or
+            std.ascii.eqlIgnoreCase(voice, "sage") or
+            std.ascii.eqlIgnoreCase(voice, "shimmer"))
+        {
+            return "zf_xiaoxiao";
+        }
+        if (std.ascii.eqlIgnoreCase(voice, "ash") or
+            std.ascii.eqlIgnoreCase(voice, "echo") or
+            std.ascii.eqlIgnoreCase(voice, "fable") or
+            std.ascii.eqlIgnoreCase(voice, "onyx") or
+            std.ascii.eqlIgnoreCase(voice, "verse"))
+        {
+            return "zm_yunxi";
+        }
+        return voice;
+    }
     if (std.ascii.eqlIgnoreCase(voice, "alloy")) return "af_alloy";
     if (std.ascii.eqlIgnoreCase(voice, "ash")) return "am_adam";
     if (std.ascii.eqlIgnoreCase(voice, "coral")) return "af_bella";
@@ -2230,6 +2257,8 @@ pub fn synthesizePcm24kCached(
 
     _ = pthread.pthread_mutex_lock(&kokoro_mu);
     defer _ = pthread.pthread_mutex_unlock(&kokoro_mu);
+    gpu_lock.lock();
+    defer gpu_lock.unlock();
 
     const same_dir = cached_kokoro != null and
         cached_kokoro_len == model_dir.len and
@@ -2246,10 +2275,15 @@ pub fn synthesizePcm24kCached(
     }
 
     const model = &cached_kokoro.?;
-    var ref_s = try loadVoiceStyle(allocator, model.ctx, model_dir, voice, phonemes.len);
+    const resolved_voice = mapVoiceForLanguage(voice, g2p.containsCjk(text));
+    var ref_s = try loadVoiceStyle(allocator, model.ctx, model_dir, resolved_voice, phonemes.len);
     defer ref_s.deinit();
 
-    const wav_f32 = try model.forwardWaveform(allocator, phonemes, ref_s, speed);
+    const wav_f32 = model.forwardWaveform(allocator, phonemes, ref_s, speed) catch |err| blk: {
+        // Reclaim cached Metal buffers and retry once on transient GPU memory pressure.
+        _ = mlx.c.c.mlx_clear_cache();
+        break :blk model.forwardWaveform(allocator, phonemes, ref_s, speed) catch return err;
+    };
     defer allocator.free(wav_f32);
 
     const pcm = try allocator.alloc(u8, wav_f32.len * 2);

@@ -135,6 +135,11 @@ const Qwen4VTableAdapter = struct {
     /// Secondary slots 1..31 for N-slot continuous speculative batching.
     /// Slot 0 lives directly in `self.model.states` / `self.df2_ctx`.
     batch_slots: [qwen4.max_batch_verify_slots]?BatchSlotState = .{null} ** qwen4.max_batch_verify_slots,
+    /// Isolated KV/GDN/PLE/DFlash2 bank for `/v1/realtime` (`session_slot = 1`),
+    /// swapped O(1) with Slot 0 so interleaved HTTP requests never evict Realtime KV.
+    active_session_slot: u8 = 0,
+    realtime_slot: ?BatchSlotState = null,
+    realtime_live_tokens: std.ArrayList(u32) = .empty,
     /// Set during secondary batch-slot prefill so `mtpPrefillLocked` skips
     /// redundant `snapshotState` deep-copies and preserves slot 0's `prefix_snap`.
     in_batch_slot_prefill: bool = false,
@@ -149,6 +154,7 @@ const Qwen4VTableAdapter = struct {
         .prefillVision = &mtpPrefillVision,
         .appendText = &mtpAppendText,
         .appendVision = &mtpAppendVision,
+        .selectSessionSlot = &mtpSelectSessionSlot,
         .draft = &mtpDraft,
         .draftGreedy = &mtpDraftGreedy,
         .draftSparseBlock = &mtpDraftSparseBlock,
@@ -1024,6 +1030,39 @@ const Qwen4VTableAdapter = struct {
         try self.df2_ctx.?.observe(out.tap_hidden);
         self.start_pos += ids.len;
         return self.finalizeDflash2StepOut(&out.logits);
+    }
+
+    fn mtpSelectSessionSlot(ctx_ptr: *anyopaque, slot: u8) anyerror!void {
+        const self: *Qwen4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        if (slot > 1) return error.InvalidSessionSlot;
+        if (slot == self.active_session_slot) return;
+        const m = self.dflash2 orelse return error.DFlash2NotEnabled;
+        self.model.syncNativeVerify();
+        df2_nv.dflash2_native_sync(self.df2_native);
+        if (self.realtime_slot == null) {
+            const st = try self.model.allocEmptyStates();
+            errdefer self.model.freeStates(st);
+            const dc = try qwen38_dflash2.DFlash2Context.init(self.allocator, self.model.ctx, m);
+            self.realtime_slot = .{
+                .states = st,
+                .df2_ctx = dc,
+            };
+        }
+        var rs = &(self.realtime_slot.?);
+        std.mem.swap([]qwen4.LayerState, &self.model.states, &rs.states);
+        std.mem.swap(bool, &self.model.native_states_evaled, &rs.native_states_evaled);
+        std.mem.swap(i32, &self.model.rope_delta, &rs.rope_delta);
+        std.mem.swap(qwen38_dflash2.DFlash2Context, &self.df2_ctx.?, &rs.df2_ctx);
+        std.mem.swap(bool, &self.df2_ring_ready, &rs.df2_ring_ready);
+        std.mem.swap(usize, &self.start_pos, &rs.start_pos);
+        std.mem.swap(bool, &self.df2_use_subset, &rs.df2_use_subset);
+        std.mem.swap(u32, &self.df2_subset_oob_cnt, &rs.df2_subset_oob_cnt);
+        std.mem.swap(std.ArrayList(u32), &self.live_tokens, &self.realtime_live_tokens);
+        self.df2_block_len = 0;
+        self.df2_block_idx = 0;
+        self.active_session_slot = slot;
     }
 
     fn mtpAppendVision(ctx_ptr: *anyopaque, ids: []const u32, vision: generation.VisionData) anyerror!generation.MtpStepOut {
@@ -3203,6 +3242,12 @@ const Qwen4VTableAdapter = struct {
                 slot_opt.* = null;
             }
         }
+        if (self.realtime_slot) |*rs| {
+            self.model.freeStates(rs.states);
+            rs.df2_ctx.deinit();
+            self.realtime_slot = null;
+        }
+        self.realtime_live_tokens.deinit(allocator);
         self.live_tokens.deinit(allocator);
         if (self.dflash2) |m| {
             m.deinit();
