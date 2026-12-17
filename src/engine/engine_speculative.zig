@@ -313,6 +313,8 @@ pub fn processMtpRequest(
         break :blk std.fmt.parseInt(usize, std.mem.span(s), 10) catch null;
     };
     const df2_tree_max_nodes: usize = tree_nodes_override orelse 7;
+    const adaptive_df2_enabled = (tree_nodes_override == null) and (std.c.getenv("DMLX_NO_ADAPTIVE_DRAFT") == null);
+    var adaptive_df2 = @import("mtp_depth_controller.zig").AdaptiveDraftController.init(df2_tree_max_nodes);
     const df2_tree_children: usize = blk: {
         const s = std.c.getenv("DMLX_DF2_TREE_CHILDREN") orelse break :blk 7;
         break :blk std.fmt.parseInt(usize, std.mem.span(s), 10) catch 7;
@@ -538,14 +540,15 @@ pub fn processMtpRequest(
             }
 
             if (!used_copy_index) {
+                const round_nodes = if (adaptive_df2_enabled) adaptive_df2.pick() else df2_tree_max_nodes;
                 var dt = if (!greedy and mtp.draftTreeSampled != null)
-                    mtp.draftTreeSampled.?(self.model.ptr, anchor, df2_tree_max_nodes, df2_tree_children, req.sampler.temperature, tree_sample_seed) catch |err| {
+                    mtp.draftTreeSampled.?(self.model.ptr, anchor, round_nodes, df2_tree_children, req.sampler.temperature, tree_sample_seed) catch |err| {
                         std.log.warn("EngineLoop: DF2 sampled tree draft failed ({}); falling back to chain rounds", .{err});
                         tree_mode = false;
                         break :tree_blk;
                     }
                 else
-                    mtp.draftTree.?(self.model.ptr, anchor, df2_tree_max_nodes, df2_tree_children) catch |err| {
+                    mtp.draftTree.?(self.model.ptr, anchor, round_nodes, df2_tree_children) catch |err| {
                         std.log.warn("EngineLoop: DF2 tree draft failed ({}); falling back to chain rounds", .{err});
                         tree_mode = false;
                         break :tree_blk;
@@ -729,6 +732,9 @@ pub fn processMtpRequest(
             }
 
             dual_sam.recordOutcome(used_copy_index, copy_source, ttoks.items.len, path.items.len - 1);
+            if (!used_copy_index and adaptive_df2_enabled) {
+                adaptive_df2.observe(ttoks.items.len, path.items.len - 1);
+            }
 
             // Emit accepted path tokens (capped at max_tokens), then the
             // bonus token — same order and caps as the chain path.

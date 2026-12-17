@@ -58,6 +58,7 @@ Bring up every new model in **4 incremental, verifiable stages** — never jump 
    - For sparse-attention models (`kv_len > idx_budget`), implement exact per-row GPU `sparseTreeAttention` (avoiding dense O(`kv_len`) SDPA and unused dense masks during tree verify).
    - Wire `draftGreedy` (greedy GPU-chained) **and** `draftSparseBlock` (sampled sparse top-K via `sampling.sampleSparseCandidates` -> `SparseDraftSupport`, avoiding `[vocab]` CPU allocations) for chain fallback.
    - Wire `verifyLogitsNative` returning native `bfloat16` target logits and pass a sticky `skip_argmax` flag to native verify kernels on sampled rounds (reset in `mtpPrefill`, never in `mtpVerifyTree` defer) so `lm_head` is never computed twice and `CopyIndex` rounds never fall out of `tree_mode`.
+   - **Adaptive draft length**: MTP chain drafting automatically uses `MtpDepthController`, and DFlash2 tree drafting automatically uses `AdaptiveDraftController` in `src/engine/engine_speculative.zig` (EMA of accepted tokens + `+2` headroom + periodic `max_nodes` probes, opt-out via `DMLX_NO_ADAPTIVE_DRAFT=1` or explicit `DMLX_DF2_TREE_NODES`) so low-acceptance prose shrinks MoE verify width while high-acceptance code stays at full depth.
    - Ensure `src/server.zig` preloads `ops_mtp.enable()` and `accept_gpu.precompileKernels()` before `acceptLoop` so Request 1 has zero drafter-init `queue_ms`.
 
 ### Stage 4: Apple Silicon Performance Engineering (Mandatory Native Metal + ANE)
@@ -89,7 +90,8 @@ Every production model + drafter in `dmlx` must follow the **Native Metal + ANE*
    - **Loop/shared-layer bonus**: For Loop Transformers (e.g., Inkling2 physical layers `4..19` visited 2–3× per prefill), cache/reuse the requantized int8 weights across visits. Keep ANE engines resident across requests.
 4. **Long-Context (2K–32K+) & Drafter Prefix Snapshots**:
    - Remove 4K caps (`mtp_serial_max_prompt >= 32768`, drafter tap/KV caches `>= 16384`), scan all prefill chunks for `<|im_end|>`/`<|end_message|>` until `!sys_snapped`, and snapshot the full drafter KV ring (e.g., 5-layer DFlash2 `ring_k/v`) inside prefix slots (`0.15 ms` memcpy restore) rather than truncated tap rows.
-   - Support 8-bit or 4-bit KV slabs (`DMLX_QWEN4_KV_BITS=8` / `--kv-bits 4`) so 128K–256K contexts fit cleanly in 32–48 GB unified memory.
+   - **Native Metal Hadamard + INT8 KV Compression**: Do not leave KV quantization only in the MLX graph layer (`src/kvcache/turboquant.zig`). For power-of-2 `head_dim` (`128` or `256`), implement orthogonal in-TG Walsh-Hadamard rotation (`wht128_tg` / `wht256_tg`, self-inverse $H^T = H$) + per-head-token `int8` + `half` scale inside the native Metal `qk_norm_rope_kvwrite_q8` and `gqa_decode_attn_q8` kernels (reference: `src/metal_infer/qwen3_omni_verify_kernels.h`), cutting KV memory and attention DRAM traffic by **49.2%** (`512 -> 260 B/tok/head` at `head_dim=128`) while preserving greedy parity via a single inverse WHT on the merged attention output. Toggle via `DMLX_KV_Q8=1/0`.
+   - Support 8-bit or 4-bit KV slabs (`DMLX_KV_Q8=1` / `DMLX_QWEN4_KV_BITS=8` / `--kv-bits 4`) so 128K–256K contexts fit cleanly in 32–48 GB unified memory.
 
 ---
 

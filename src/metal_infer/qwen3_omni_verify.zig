@@ -43,6 +43,8 @@ pub const Qwen3OmniModelDesc = extern struct {
     vocab_size: i32,
     rope_theta: f32,
     rms_norm_eps: f32,
+    kv_compress_q8: i32,
+    kv_max_seq: i32,
     embed_tokens: Qwen3OmniQ4View,
     final_norm: Qwen3OmniTensorView,
     lm_head: Qwen3OmniQ4View,
@@ -65,6 +67,7 @@ pub extern fn qwen3_omni_native_decode_step(
     token_id: u32,
     pos: i32,
     rope_pos: i32,
+    sync_prefill_kv: i32,
     kv_views: [*]const Qwen3OmniKvView,
     out_logits_bf16: *anyopaque,
 ) c_int;

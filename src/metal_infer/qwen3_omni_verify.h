@@ -51,6 +51,8 @@ typedef struct {
     int32_t vocab_size;    // 152064
     float rope_theta;      // 1e6
     float rms_norm_eps;    // 1e-6
+    int32_t kv_compress_q8; // non-zero => enable Hadamard + INT8 KV compression (49.2% smaller)
+    int32_t kv_max_seq;     // max sequence length for compressed KV slabs (e.g. 8192)
     Qwen3OmniQ4View embed_tokens; // [vocab_size, 2048] Q4
     Qwen3OmniTensorView final_norm; // [2048] bf16
     Qwen3OmniQ4View lm_head;      // [vocab_size, 2048] Q4
@@ -77,6 +79,7 @@ int qwen3_omni_native_decode_step(
     uint32_t token_id,
     int32_t pos,
     int32_t rope_pos,
+    int32_t sync_prefill_kv,
     const Qwen3OmniKvView *kv_views,
     void *out_logits_bf16
 );

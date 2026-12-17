@@ -718,6 +718,10 @@ pub const ThinkerModel = struct {
                     .sw_down = q4View(&l.mlp.switch_down, 768, 2048),
                 };
             }
+            const kv_q8_flag: i32 = if (std.c.getenv("DMLX_KV_Q8")) |raw| blk_q8: {
+                const s = std.mem.span(raw);
+                break :blk_q8 if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) 0 else 1;
+            } else 1;
             const model_desc = omni_metal.Qwen3OmniModelDesc{
                 .num_layers = @intCast(n_layers),
                 .hidden_size = @intCast(cfg.thinker.hidden_size),
@@ -730,6 +734,8 @@ pub const ThinkerModel = struct {
                 .vocab_size = @intCast(cfg.thinker.vocab_size),
                 .rope_theta = cfg.thinker.rope_theta,
                 .rms_norm_eps = cfg.thinker.rms_norm_eps,
+                .kv_compress_q8 = kv_q8_flag,
+                .kv_max_seq = 8192,
                 .embed_tokens = q4View(&embed_tokens, 2048, @intCast(cfg.thinker.vocab_size)),
                 .final_norm = arrayView(norm),
                 .lm_head = q4View(&lm_head, 2048, @intCast(cfg.thinker.vocab_size)),
@@ -738,7 +744,7 @@ pub const ThinkerModel = struct {
             if (omni_metal.qwen3_omni_native_create(&model_desc)) |eng| {
                 native_engine = eng;
                 native_logits_buf = try allocator.alloc(u16, cfg.thinker.vocab_size);
-                std.log.info("[qwen3_omni] native single-CB Metal decode engine active ({d} layers, MTLResidencySet)", .{n_layers});
+                std.log.info("[qwen3_omni] native single-CB Metal decode engine active ({d} layers, MTLResidencySet, kv_hadamard_q8={d})", .{ n_layers, kv_q8_flag });
             }
         }
 
@@ -927,7 +933,8 @@ pub const ThinkerModel = struct {
                         const tok_ptr: *const u32 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(input_ids.inner)));
                         const token_id = tok_ptr.*;
 
-                        if (pos != self.kv_synced_offset) {
+                        const need_sync = (pos != self.kv_synced_offset);
+                        if (need_sync) {
                             const v = c.c.mlx_vector_array_new();
                             defer _ = c.c.mlx_vector_array_free(v);
                             for (cs) |*layer_c| {
@@ -956,6 +963,7 @@ pub const ThinkerModel = struct {
                             token_id,
                             @intCast(pos),
                             rope_pos,
+                            if (need_sync) 1 else 0,
                             &kv_views,
                             logits_buf.ptr,
                         );

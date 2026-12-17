@@ -40,9 +40,14 @@ struct Qwen3OmniNativeEngine {
     id<MTLComputePipelineState> p_rmsnorm_router_q4_topk8;
     id<MTLComputePipelineState> p_moe_gu_swiglu_q4;
     id<MTLComputePipelineState> p_moe_down_combine_q4;
+    id<MTLComputePipelineState> p_kv_bf16_to_hadamard_q8;
+    id<MTLComputePipelineState> p_qk_norm_rope_kvwrite_q8;
+    id<MTLComputePipelineState> p_gqa_decode_attn_q8;
 
     int32_t num_layers;
     int32_t vocab_size;
+    int32_t kv_compress_q8;
+    int32_t kv_max_seq;
     float rope_theta;
     float rms_norm_eps;
 
@@ -63,6 +68,12 @@ struct Qwen3OmniNativeEngine {
 
     DmlxCachedBufSlice kv_k_cache[OMNI_MAX_LAYERS];
     DmlxCachedBufSlice kv_v_cache[OMNI_MAX_LAYERS];
+
+    // Compressed Hadamard + INT8 KV slabs (allocated when kv_compress_q8 != 0)
+    id<MTLBuffer> b_k_q8[OMNI_MAX_LAYERS];
+    id<MTLBuffer> b_v_q8[OMNI_MAX_LAYERS];
+    id<MTLBuffer> b_k_sc[OMNI_MAX_LAYERS];
+    id<MTLBuffer> b_v_sc[OMNI_MAX_LAYERS];
 };
 
 static inline DmlxQ4Buf wrap_omni_q4(id<MTLDevice> dev, Qwen3OmniQ4View v, NSMutableArray *res) {
@@ -98,22 +109,28 @@ Qwen3OmniNativeEngine *qwen3_omni_native_create(const Qwen3OmniModelDesc *desc) 
         eng->lib = lib;
         eng->num_layers = desc->num_layers;
         eng->vocab_size = desc->vocab_size;
+        eng->kv_compress_q8 = desc->kv_compress_q8;
+        eng->kv_max_seq = (desc->kv_max_seq > 0) ? desc->kv_max_seq : 8192;
         eng->rope_theta = desc->rope_theta;
         eng->rms_norm_eps = desc->rms_norm_eps;
 
-        eng->p_embed_q4             = dmlx_make_pso(dev, lib, "omni_embed_q4", "qwen3_omni");
-        eng->p_rmsnorm              = dmlx_make_pso(dev, lib, "omni_rmsnorm", "qwen3_omni");
-        eng->p_q4_gemv              = dmlx_make_pso(dev, lib, "omni_q4_gemv", "qwen3_omni");
-        eng->p_qk_norm_rope_kvwrite = dmlx_make_pso(dev, lib, "omni_qk_norm_rope_kvwrite", "qwen3_omni");
-        eng->p_gqa_decode_attn       = dmlx_make_pso(dev, lib, "omni_gqa_decode_attn", "qwen3_omni");
+        eng->p_embed_q4                = dmlx_make_pso(dev, lib, "omni_embed_q4", "qwen3_omni");
+        eng->p_rmsnorm                 = dmlx_make_pso(dev, lib, "omni_rmsnorm", "qwen3_omni");
+        eng->p_q4_gemv                 = dmlx_make_pso(dev, lib, "omni_q4_gemv", "qwen3_omni");
+        eng->p_qk_norm_rope_kvwrite    = dmlx_make_pso(dev, lib, "omni_qk_norm_rope_kvwrite", "qwen3_omni");
+        eng->p_gqa_decode_attn         = dmlx_make_pso(dev, lib, "omni_gqa_decode_attn", "qwen3_omni");
         eng->p_rmsnorm_router_q4_topk8 = dmlx_make_pso(dev, lib, "omni_rmsnorm_router_q4_topk8", "qwen3_omni");
-        eng->p_moe_gu_swiglu_q4      = dmlx_make_pso(dev, lib, "omni_moe_gu_swiglu_q4", "qwen3_omni");
-        eng->p_moe_down_combine_q4   = dmlx_make_pso(dev, lib, "omni_moe_down_combine_q4", "qwen3_omni");
+        eng->p_moe_gu_swiglu_q4        = dmlx_make_pso(dev, lib, "omni_moe_gu_swiglu_q4", "qwen3_omni");
+        eng->p_moe_down_combine_q4     = dmlx_make_pso(dev, lib, "omni_moe_down_combine_q4", "qwen3_omni");
+        eng->p_kv_bf16_to_hadamard_q8  = dmlx_make_pso(dev, lib, "omni_kv_bf16_to_hadamard_q8", "qwen3_omni");
+        eng->p_qk_norm_rope_kvwrite_q8 = dmlx_make_pso(dev, lib, "omni_qk_norm_rope_kvwrite_q8", "qwen3_omni");
+        eng->p_gqa_decode_attn_q8      = dmlx_make_pso(dev, lib, "omni_gqa_decode_attn_q8", "qwen3_omni");
 
         if (!eng->p_embed_q4 || !eng->p_rmsnorm || !eng->p_q4_gemv ||
             !eng->p_qk_norm_rope_kvwrite || !eng->p_gqa_decode_attn ||
             !eng->p_rmsnorm_router_q4_topk8 || !eng->p_moe_gu_swiglu_q4 ||
-            !eng->p_moe_down_combine_q4) {
+            !eng->p_moe_down_combine_q4 || !eng->p_kv_bf16_to_hadamard_q8 ||
+            !eng->p_qk_norm_rope_kvwrite_q8 || !eng->p_gqa_decode_attn_q8) {
             qwen3_omni_native_destroy(eng);
             return NULL;
         }
@@ -147,6 +164,17 @@ Qwen3OmniNativeEngine *qwen3_omni_native_create(const Qwen3OmniModelDesc *desc) 
         eng->b_moe_mid  = dmlx_alloc_shared_buf(dev, 8 * 768 * 2, res);
         eng->b_logits   = dmlx_alloc_shared_buf(dev, (size_t)desc->vocab_size * 2, res);
 
+        if (eng->kv_compress_q8 != 0) {
+            const size_t q8_bytes = (size_t)4 * (size_t)eng->kv_max_seq * 128u;
+            const size_t sc_bytes = (size_t)4 * (size_t)eng->kv_max_seq * 2u;
+            for (int i = 0; i < desc->num_layers; ++i) {
+                eng->b_k_q8[i] = dmlx_alloc_shared_buf(dev, q8_bytes, res);
+                eng->b_v_q8[i] = dmlx_alloc_shared_buf(dev, q8_bytes, res);
+                eng->b_k_sc[i] = dmlx_alloc_shared_buf(dev, sc_bytes, res);
+                eng->b_v_sc[i] = dmlx_alloc_shared_buf(dev, sc_bytes, res);
+            }
+        }
+
         if (@available(macOS 15.0, *)) {
             eng->rset = dmlx_create_residency_set(dev, res, queue, "qwen3_omni");
         }
@@ -173,6 +201,9 @@ void qwen3_omni_native_destroy(Qwen3OmniNativeEngine *eng) {
         eng->p_rmsnorm_router_q4_topk8 = nil;
         eng->p_moe_gu_swiglu_q4 = nil;
         eng->p_moe_down_combine_q4 = nil;
+        eng->p_kv_bf16_to_hadamard_q8 = nil;
+        eng->p_qk_norm_rope_kvwrite_q8 = nil;
+        eng->p_gqa_decode_attn_q8 = nil;
         eng->b_h = nil;
         eng->b_normed = nil;
         eng->b_qkv = nil;
@@ -202,6 +233,10 @@ void qwen3_omni_native_destroy(Qwen3OmniNativeEngine *eng) {
             ml->sw_down.w.buf = nil; ml->sw_down.scales.buf = nil; ml->sw_down.biases.buf = nil;
             eng->kv_k_cache[i].slice.buf = nil;
             eng->kv_v_cache[i].slice.buf = nil;
+            eng->b_k_q8[i] = nil;
+            eng->b_v_q8[i] = nil;
+            eng->b_k_sc[i] = nil;
+            eng->b_v_sc[i] = nil;
         }
         free(eng);
     }
@@ -212,6 +247,7 @@ int qwen3_omni_native_decode_step(
     uint32_t token_id,
     int32_t pos,
     int32_t rope_pos,
+    int32_t sync_prefill_kv,
     const Qwen3OmniKvView *kv_views,
     void *out_logits_bf16
 ) {
@@ -270,28 +306,71 @@ int qwen3_omni_native_decode_step(
             dmlx_enc_set_bytes(enc, &ec, &add0, sizeof(uint32_t), 7);
             [enc dispatchThreadgroups:MTLSizeMake(640, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-            dmlx_enc_set_pso(enc, &ec, eng->p_qk_norm_rope_kvwrite);
-            dmlx_enc_set_buf(enc, &ec, eng->b_qkv, 0, 0);
-            dmlx_enc_set_buf(enc, &ec, ml->q_norm.buf, ml->q_norm.offset, 1);
-            dmlx_enc_set_buf(enc, &ec, ml->k_norm.buf, ml->k_norm.offset, 2);
-            dmlx_enc_set_buf(enc, &ec, eng->b_q_rope, 0, 3);
-            dmlx_enc_set_buf(enc, &ec, k_sl.buf, k_sl.offset, 4);
-            dmlx_enc_set_buf(enc, &ec, v_sl.buf, v_sl.offset, 5);
-            dmlx_enc_set_bytes(enc, &ec, &u_pos, sizeof(uint32_t), 6);
-            dmlx_enc_set_bytes(enc, &ec, &kv_cap, sizeof(uint32_t), 7);
-            dmlx_enc_set_bytes(enc, &ec, &rope_theta, sizeof(float), 8);
-            dmlx_enc_set_bytes(enc, &ec, &eps, sizeof(float), 9);
-            dmlx_enc_set_bytes(enc, &ec, &rope_pos, sizeof(int32_t), 10);
-            [enc dispatchThreadgroups:MTLSizeMake(36, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (eng->kv_compress_q8 != 0 && pos < eng->kv_max_seq) {
+                const uint32_t q8_cap = (uint32_t)eng->kv_max_seq;
+                if (sync_prefill_kv != 0 && pos > 0) {
+                    dmlx_enc_set_pso(enc, &ec, eng->p_kv_bf16_to_hadamard_q8);
+                    dmlx_enc_set_buf(enc, &ec, k_sl.buf, k_sl.offset, 0);
+                    dmlx_enc_set_buf(enc, &ec, v_sl.buf, v_sl.offset, 1);
+                    dmlx_enc_set_buf(enc, &ec, eng->b_k_q8[i], 0, 2);
+                    dmlx_enc_set_buf(enc, &ec, eng->b_k_sc[i], 0, 3);
+                    dmlx_enc_set_buf(enc, &ec, eng->b_v_q8[i], 0, 4);
+                    dmlx_enc_set_buf(enc, &ec, eng->b_v_sc[i], 0, 5);
+                    dmlx_enc_set_bytes(enc, &ec, &kv_cap, sizeof(uint32_t), 6);
+                    dmlx_enc_set_bytes(enc, &ec, &q8_cap, sizeof(uint32_t), 7);
+                    [enc dispatchThreadgroups:MTLSizeMake(4, (NSUInteger)pos, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
 
-            dmlx_enc_set_pso(enc, &ec, eng->p_gqa_decode_attn);
-            dmlx_enc_set_buf(enc, &ec, eng->b_q_rope, 0, 0);
-            dmlx_enc_set_buf(enc, &ec, k_sl.buf, k_sl.offset, 1);
-            dmlx_enc_set_buf(enc, &ec, v_sl.buf, v_sl.offset, 2);
-            dmlx_enc_set_buf(enc, &ec, eng->b_attn_out, 0, 3);
-            dmlx_enc_set_bytes(enc, &ec, &kv_len, sizeof(uint32_t), 4);
-            dmlx_enc_set_bytes(enc, &ec, &kv_cap, sizeof(uint32_t), 5);
-            [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                dmlx_enc_set_pso(enc, &ec, eng->p_qk_norm_rope_kvwrite_q8);
+                dmlx_enc_set_buf(enc, &ec, eng->b_qkv, 0, 0);
+                dmlx_enc_set_buf(enc, &ec, ml->q_norm.buf, ml->q_norm.offset, 1);
+                dmlx_enc_set_buf(enc, &ec, ml->k_norm.buf, ml->k_norm.offset, 2);
+                dmlx_enc_set_buf(enc, &ec, eng->b_q_rope, 0, 3);
+                dmlx_enc_set_buf(enc, &ec, eng->b_k_q8[i], 0, 4);
+                dmlx_enc_set_buf(enc, &ec, eng->b_k_sc[i], 0, 5);
+                dmlx_enc_set_buf(enc, &ec, eng->b_v_q8[i], 0, 6);
+                dmlx_enc_set_buf(enc, &ec, eng->b_v_sc[i], 0, 7);
+                dmlx_enc_set_bytes(enc, &ec, &u_pos, sizeof(uint32_t), 8);
+                dmlx_enc_set_bytes(enc, &ec, &q8_cap, sizeof(uint32_t), 9);
+                dmlx_enc_set_bytes(enc, &ec, &rope_theta, sizeof(float), 10);
+                dmlx_enc_set_bytes(enc, &ec, &eps, sizeof(float), 11);
+                dmlx_enc_set_bytes(enc, &ec, &rope_pos, sizeof(int32_t), 12);
+                [enc dispatchThreadgroups:MTLSizeMake(36, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                dmlx_enc_set_pso(enc, &ec, eng->p_gqa_decode_attn_q8);
+                dmlx_enc_set_buf(enc, &ec, eng->b_q_rope, 0, 0);
+                dmlx_enc_set_buf(enc, &ec, eng->b_k_q8[i], 0, 1);
+                dmlx_enc_set_buf(enc, &ec, eng->b_k_sc[i], 0, 2);
+                dmlx_enc_set_buf(enc, &ec, eng->b_v_q8[i], 0, 3);
+                dmlx_enc_set_buf(enc, &ec, eng->b_v_sc[i], 0, 4);
+                dmlx_enc_set_buf(enc, &ec, eng->b_attn_out, 0, 5);
+                dmlx_enc_set_bytes(enc, &ec, &kv_len, sizeof(uint32_t), 6);
+                dmlx_enc_set_bytes(enc, &ec, &q8_cap, sizeof(uint32_t), 7);
+                [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                dmlx_enc_set_pso(enc, &ec, eng->p_qk_norm_rope_kvwrite);
+                dmlx_enc_set_buf(enc, &ec, eng->b_qkv, 0, 0);
+                dmlx_enc_set_buf(enc, &ec, ml->q_norm.buf, ml->q_norm.offset, 1);
+                dmlx_enc_set_buf(enc, &ec, ml->k_norm.buf, ml->k_norm.offset, 2);
+                dmlx_enc_set_buf(enc, &ec, eng->b_q_rope, 0, 3);
+                dmlx_enc_set_buf(enc, &ec, k_sl.buf, k_sl.offset, 4);
+                dmlx_enc_set_buf(enc, &ec, v_sl.buf, v_sl.offset, 5);
+                dmlx_enc_set_bytes(enc, &ec, &u_pos, sizeof(uint32_t), 6);
+                dmlx_enc_set_bytes(enc, &ec, &kv_cap, sizeof(uint32_t), 7);
+                dmlx_enc_set_bytes(enc, &ec, &rope_theta, sizeof(float), 8);
+                dmlx_enc_set_bytes(enc, &ec, &eps, sizeof(float), 9);
+                dmlx_enc_set_bytes(enc, &ec, &rope_pos, sizeof(int32_t), 10);
+                [enc dispatchThreadgroups:MTLSizeMake(36, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                dmlx_enc_set_pso(enc, &ec, eng->p_gqa_decode_attn);
+                dmlx_enc_set_buf(enc, &ec, eng->b_q_rope, 0, 0);
+                dmlx_enc_set_buf(enc, &ec, k_sl.buf, k_sl.offset, 1);
+                dmlx_enc_set_buf(enc, &ec, v_sl.buf, v_sl.offset, 2);
+                dmlx_enc_set_buf(enc, &ec, eng->b_attn_out, 0, 3);
+                dmlx_enc_set_bytes(enc, &ec, &kv_len, sizeof(uint32_t), 4);
+                dmlx_enc_set_bytes(enc, &ec, &kv_cap, sizeof(uint32_t), 5);
+                [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
 
             dmlx_enc_set_pso(enc, &ec, eng->p_q4_gemv);
             dmlx_enc_set_buf(enc, &ec, eng->b_attn_out, 0, 0);
