@@ -19,6 +19,7 @@ const kvcache = @import("../../kvcache.zig");
 const qwen4_hc = @import("../qwen4/hc.zig");
 const qwen4_moe = @import("../qwen4/moe.zig");
 const qwen4_gdn = @import("../qwen4/gdn.zig");
+const omni_metal = @import("../../metal_infer/qwen3_omni_verify.zig");
 const config_mod = @import("config.zig");
 
 const Array = array_mod.Array;
@@ -591,6 +592,23 @@ pub const ThinkerLayer = struct {
     }
 };
 
+fn arrayView(arr: Array) omni_metal.Qwen3OmniTensorView {
+    return .{
+        .ptr = c.c.mlx_array_data_uint8(arr.inner),
+        .nbytes = c.c.mlx_array_nbytes(arr.inner),
+    };
+}
+
+fn q4View(ql: *const QuantLinear, k: i32, n: i32) omni_metal.Qwen3OmniQ4View {
+    return .{
+        .w = arrayView(ql.weight),
+        .scales = arrayView(ql.scales.?),
+        .biases = arrayView(ql.biases.?),
+        .k = k,
+        .n = n,
+    };
+}
+
 pub const ThinkerModel = struct {
     allocator: std.mem.Allocator,
     ctx: EagerContext,
@@ -599,6 +617,9 @@ pub const ThinkerModel = struct {
     layers: []ThinkerLayer,
     norm: Array,
     lm_head: QuantLinear,
+    native_engine: ?*omni_metal.Qwen3OmniNativeEngine = null,
+    native_logits_buf: ?[]u16 = null,
+    kv_synced_offset: usize = 0,
 
     pub fn load(
         allocator: std.mem.Allocator,
@@ -655,6 +676,60 @@ pub const ThinkerModel = struct {
             try c.check(c.c.mlx_eval(v));
         }
 
+        var native_engine: ?*omni_metal.Qwen3OmniNativeEngine = null;
+        var native_logits_buf: ?[]u16 = null;
+        if (cfg.quant_bits == 4 and cfg.quant_group_size == 64 and
+            cfg.thinker.hidden_size == 2048 and
+            cfg.thinker.num_attention_heads == 32 and
+            cfg.thinker.num_key_value_heads == 4 and
+            cfg.thinker.head_dim == 128 and
+            cfg.thinker.num_experts == 128 and
+            cfg.thinker.num_experts_per_tok == 8 and
+            cfg.thinker.moe_intermediate_size == 768 and
+            cfg.thinker.norm_topk_prob and
+            embed_tokens.scales != null and embed_tokens.biases != null and
+            lm_head.scales != null and lm_head.biases != null and
+            layers[0].mlp.gate.scales != null and layers[0].mlp.gate.biases != null)
+        {
+            const layer_descs = try allocator.alloc(omni_metal.Qwen3OmniLayerDesc, n_layers);
+            defer allocator.free(layer_descs);
+            for (layers, 0..) |*l, i| {
+                layer_descs[i] = .{
+                    .input_ln = arrayView(l.input_layernorm),
+                    .post_ln = arrayView(l.post_attention_layernorm),
+                    .q_norm = arrayView(l.self_attn.q_norm),
+                    .k_norm = arrayView(l.self_attn.k_norm),
+                    .qkv_proj = q4View(&l.self_attn.qkv_proj, 2048, 5120),
+                    .o_proj = q4View(&l.self_attn.o_proj, 4096, 2048),
+                    .router = q4View(&l.mlp.gate, 2048, 128),
+                    .sw_gate_up = q4View(&l.mlp.switch_gate_up, 2048, 1536),
+                    .sw_down = q4View(&l.mlp.switch_down, 768, 2048),
+                };
+            }
+            const model_desc = omni_metal.Qwen3OmniModelDesc{
+                .num_layers = @intCast(n_layers),
+                .hidden_size = @intCast(cfg.thinker.hidden_size),
+                .num_heads = @intCast(cfg.thinker.num_attention_heads),
+                .num_kv_heads = @intCast(cfg.thinker.num_key_value_heads),
+                .head_dim = @intCast(cfg.thinker.head_dim),
+                .num_experts = @intCast(cfg.thinker.num_experts),
+                .top_k = @intCast(cfg.thinker.num_experts_per_tok),
+                .moe_inter = @intCast(cfg.thinker.moe_intermediate_size),
+                .vocab_size = @intCast(cfg.thinker.vocab_size),
+                .rope_theta = cfg.thinker.rope_theta,
+                .rms_norm_eps = cfg.thinker.rms_norm_eps,
+                .embed_tokens = q4View(&embed_tokens, 2048, @intCast(cfg.thinker.vocab_size)),
+                .final_norm = arrayView(norm),
+                .lm_head = q4View(&lm_head, 2048, @intCast(cfg.thinker.vocab_size)),
+                .layers = layer_descs.ptr,
+            };
+            if (omni_metal.qwen3_omni_native_create(&model_desc)) |eng| {
+                native_engine = eng;
+                native_logits_buf = try allocator.alloc(u16, cfg.thinker.vocab_size);
+                std.log.info("[qwen3_omni] native single-CB Metal decode engine active ({d} layers, MTLResidencySet)", .{n_layers});
+            }
+        }
+
         std.log.info("[qwen3_omni] loaded Thinker MoE: {d} layers, {d} experts (top-{d}), {d}-bit", .{
             n_layers,
             cfg.thinker.num_experts,
@@ -670,10 +745,21 @@ pub const ThinkerModel = struct {
             .layers = layers,
             .norm = norm,
             .lm_head = lm_head,
+            .native_engine = native_engine,
+            .native_logits_buf = native_logits_buf,
+            .kv_synced_offset = 0,
         };
     }
 
     pub fn deinit(self: *ThinkerModel) void {
+        if (self.native_engine) |eng| {
+            omni_metal.qwen3_omni_native_destroy(eng);
+            self.native_engine = null;
+        }
+        if (self.native_logits_buf) |buf| {
+            self.allocator.free(buf);
+            self.native_logits_buf = null;
+        }
         self.embed_tokens.deinit();
         for (self.layers) |*l| l.deinit();
         self.allocator.free(self.layers);
@@ -816,6 +902,70 @@ pub const ThinkerModel = struct {
         mask: ?Array,
         caches: ?[]KVCacheStrategy,
     ) !Array {
+        const shape = input_ids.shape();
+        if (self.native_engine) |eng| {
+            if (mask == null and caches != null and shape.len == 2 and shape[0] == 1 and shape[1] == 1) {
+                const cs = caches.?;
+                if (cs.len == self.layers.len and cs.len <= 64 and cs[0].vtable == &kvcache.StandardKVCache.vtable) {
+                    const sc0: *kvcache.StandardKVCache = @ptrCast(@alignCast(cs[0].ptr));
+                    const pos = sc0.offset;
+                    if (pos < sc0.max_seq_len) {
+                        try c.check(c.c.mlx_array_eval(input_ids.inner));
+                        const tok_ptr: *const u32 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(input_ids.inner)));
+                        const token_id = tok_ptr.*;
+
+                        if (pos != self.kv_synced_offset) {
+                            const v = c.c.mlx_vector_array_new();
+                            defer _ = c.c.mlx_vector_array_free(v);
+                            for (cs) |*layer_c| {
+                                const sc: *kvcache.StandardKVCache = @ptrCast(@alignCast(layer_c.ptr));
+                                _ = c.c.mlx_vector_array_append_value(v, sc.keys.inner);
+                                _ = c.c.mlx_vector_array_append_value(v, sc.values.inner);
+                            }
+                            try c.check(c.c.mlx_eval(v));
+                        }
+
+                        var kv_views: [64]omni_metal.Qwen3OmniKvView = undefined;
+                        for (cs, 0..) |*layer_c, i| {
+                            const sc: *kvcache.StandardKVCache = @ptrCast(@alignCast(layer_c.ptr));
+                            kv_views[i] = .{
+                                .k_slab_ptr = @constCast(c.c.mlx_array_data_uint8(sc.keys.inner)),
+                                .v_slab_ptr = @constCast(c.c.mlx_array_data_uint8(sc.values.inner)),
+                                .slab_nbytes = c.c.mlx_array_nbytes(sc.keys.inner),
+                                .kv_cap = @intCast(sc.max_seq_len),
+                            };
+                        }
+
+                        const logits_buf = self.native_logits_buf.?;
+                        const rc = omni_metal.qwen3_omni_native_decode_step(
+                            eng,
+                            token_id,
+                            @intCast(pos),
+                            &kv_views,
+                            logits_buf.ptr,
+                        );
+                        if (rc == 0) {
+                            for (cs) |*layer_c| {
+                                const sc: *kvcache.StandardKVCache = @ptrCast(@alignCast(layer_c.ptr));
+                                sc.offset = pos + 1;
+                            }
+                            self.kv_synced_offset = pos + 1;
+
+                            const out_shape = [_]c_int{ 1, 1, @intCast(self.cfg.thinker.vocab_size) };
+                            const out_arr = c.c.mlx_array_new_data(
+                                logits_buf.ptr,
+                                &out_shape,
+                                3,
+                                c.c.MLX_BFLOAT16,
+                            );
+                            return Array.fromHandle(out_arr);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.kv_synced_offset = std.math.maxInt(usize);
         var embeds = try self.embedTokenIds(input_ids);
         defer embeds.deinit();
         var res = try self.forwardEmbeddings(embeds, mask, caches);
