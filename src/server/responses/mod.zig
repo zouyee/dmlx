@@ -342,7 +342,7 @@ fn handleResponsesStream(
 
     // Qwen / Qwen4: strip `<think>...</think>` prefix when thinking is enabled
     // so raw reasoning never leaks into Responses `output_text`.
-    const qwen_thinking_off = state.chat_template.empty_think or
+    const qwen_thinking_off = state.chat_template.plain_chatml or state.chat_template.empty_think or
         (state.chat_template.template_type == .qwen4 and
             std.mem.eql(u8, @import("../../tokenizer/chat_template.zig").ChatTemplate.qwen4EffortLevel(req.reasoning_effort orelse state.chat_template.reasoning_effort, state.chat_template.empty_think), "off"));
     var qwen_in_think = (family == .qwen) and !qwen_thinking_off;

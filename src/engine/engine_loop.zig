@@ -1297,7 +1297,11 @@ pub const EngineLoop = struct {
     /// Final text event for a non-streaming batched request, cut at the
     /// first stop string like the serial path.
     fn deliverBatchedText(self: *EngineLoop, req: *RequestState, reason: TokenFinishReason) void {
-        const full_text = self.tokenizer.decode(req.generated_tokens.items, self.allocator) catch "";
+        var tokens = req.generated_tokens.items;
+        if (tokens.len > 0 and generation_mod.isStopToken(tokens[tokens.len - 1], req.stop_tokens)) {
+            tokens = tokens[0 .. tokens.len - 1];
+        }
+        const full_text = self.tokenizer.decode(tokens, self.allocator) catch "";
         defer self.allocator.free(full_text);
         const cut = if (req.stop_strings) |strings| stop_matcher_mod.firstStopIndex(full_text, strings) else null;
         req.completion.deliverToken(self.io, 0, full_text[0 .. cut orelse full_text.len], true, reason);
@@ -1803,7 +1807,8 @@ pub const EngineLoop = struct {
             req.stream_detok = streaming_mod.StreamingDetokenizer.init(self.allocator, self.tokenizer);
         }
         const detok = &req.stream_detok.?;
-        const delta: ?[]u8 = detok.addToken(token) catch null;
+        const is_stop = generation_mod.isStopToken(token, req.stop_tokens);
+        const delta: ?[]u8 = if (is_stop) null else detok.addToken(token) catch null;
         defer if (delta) |d| self.allocator.free(d);
         var tail: ?[]u8 = null;
         defer if (tail) |t| self.allocator.free(t);

@@ -721,6 +721,7 @@ pub fn emptyThinkFor(state: *const ServerState, req: ChatCompletionRequest) bool
 /// (`<think></think>`), so the model output starts directly in `content`
 /// rather than inside `reasoning_content`.
 pub fn isThinkingDisabled(state: *const ServerState, req: ChatCompletionRequest) bool {
+    if (state.chat_template.plain_chatml) return true;
     const empty_think = emptyThinkFor(state, req);
     if (empty_think) return true;
     if (state.chat_template.template_type == .qwen4) {

@@ -707,7 +707,7 @@ pub fn handleAnthropicMessages(
     _ = state.active_requests.fetchAdd(1, .monotonic);
     defer _ = state.active_requests.fetchSub(1, .monotonic);
 
-    const eff_empty = empty_think_override orelse state.chat_template.empty_think;
+    const eff_empty = state.chat_template.plain_chatml or (empty_think_override orelse state.chat_template.empty_think);
     const qwen_thinking_off = eff_empty or (state.chat_template.template_type == .qwen4 and
         std.mem.eql(u8, root.tokenizer.ChatTemplate.qwen4EffortLevel(state.chat_template.reasoning_effort, eff_empty), "off"));
 

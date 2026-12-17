@@ -313,7 +313,7 @@ fn runOmniRealtimeResponse(
         ws_reader: *ws.Reader,
         session: *RealtimeSession,
         omni_session: *qwen3_omni_session.OmniVoiceSession,
-        tokenizer: root.tokenizer.TokenizerStrategy,
+        detok: root.tokenizer.StreamingDetokenizer,
         resp_id: u64,
         want_audio: bool,
         has_tools: bool,
@@ -324,13 +324,8 @@ fn runOmniRealtimeResponse(
         peer_closed: *bool,
         first_token_ns: u64 = 0,
 
-        fn onText(ptr: *anyopaque, tok_id: u32) anyerror!void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (self.peer_closed.* or self.cancelled) return;
-            if (self.first_token_ns == 0) self.first_token_ns = monotonicNs();
-            const piece = try self.tokenizer.decode(&[_]u32{tok_id}, self.allocator);
-            defer self.allocator.free(piece);
-            if (piece.len == 0) return;
+        fn emitPiece(self: *@This(), piece: []const u8) anyerror!void {
+            if (piece.len == 0 or self.peer_closed.* or self.cancelled) return;
             try self.generated.appendSlice(self.allocator, piece);
             const visible = if (self.has_tools)
                 try self.tool_filter.feed(self.allocator, piece)
@@ -342,6 +337,38 @@ fn runOmniRealtimeResponse(
                     self.peer_closed.* = true;
                     self.omni_session.requestCancel();
                 };
+            }
+        }
+
+        fn flushText(self: *@This()) void {
+            if (self.peer_closed.* or self.cancelled) return;
+            const tail = (self.detok.flush() catch return) orelse return;
+            defer self.allocator.free(tail);
+            self.emitPiece(tail) catch |err| {
+                std.log.warn("[realtime] flushText failed: {}", .{err});
+            };
+        }
+
+        fn onText(ptr: *anyopaque, tok_id: u32) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.peer_closed.* or self.cancelled) return;
+            if (self.first_token_ns == 0) self.first_token_ns = monotonicNs();
+            const piece = (try self.detok.addToken(tok_id)) orelse return;
+            defer self.allocator.free(piece);
+            try self.emitPiece(piece);
+        }
+
+        fn onPoll(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            while (!self.cancelled and !self.peer_closed.*) {
+                var cev = proto.pollClientEvent(self.allocator, self.io, self.fd, self.ws_reader, 0);
+                defer cev.deinit(self.allocator);
+                if (cev == .would_block) break;
+                handleMidStreamClientEvent(self.allocator, self.io, self.fd, self.session, &cev, &self.cancelled, self.peer_closed);
+                if (self.cancelled or self.peer_closed.*) {
+                    self.omni_session.requestCancel();
+                    break;
+                }
             }
         }
 
@@ -359,12 +386,7 @@ fn runOmniRealtimeResponse(
                 };
                 self.audio_emitted = true;
                 off += step;
-                var cev = proto.pollClientEvent(self.allocator, self.io, self.fd, self.ws_reader, 0);
-                defer cev.deinit(self.allocator);
-                handleMidStreamClientEvent(self.allocator, self.io, self.fd, self.session, &cev, &self.cancelled, self.peer_closed);
-                if (self.cancelled or self.peer_closed.*) {
-                    self.omni_session.requestCancel();
-                }
+                onPoll(ptr);
             }
         }
     };
@@ -377,20 +399,23 @@ fn runOmniRealtimeResponse(
         .ws_reader = ws_reader,
         .session = session,
         .omni_session = os,
-        .tokenizer = tokenizer,
+        .detok = root.tokenizer.StreamingDetokenizer.init(allocator, tokenizer),
         .resp_id = resp_id,
         .want_audio = want_audio,
         .has_tools = session.tools_prompt != null,
         .peer_closed = peer_closed,
     };
+    defer cb_ctx.detok.deinit();
     defer cb_ctx.generated.deinit(allocator);
 
     var turn_res = try os.runTurn(prompt_ids.items, audio_embeds, encoded_image, want_audio, .{
         .ctx = &cb_ctx,
         .on_text_token = &CbCtx.onText,
         .on_audio_pcm16 = &CbCtx.onAudio,
+        .on_poll = &CbCtx.onPoll,
     });
     defer turn_res.deinit(allocator);
+    cb_ctx.flushText();
 
     const total_ms = @as(f64, @floatFromInt(monotonicNs() - turn_t0)) / 1e6;
     const ttft_ms = if (cb_ctx.first_token_ns > turn_t0) @as(f64, @floatFromInt(cb_ctx.first_token_ns - turn_t0)) / 1e6 else total_ms;

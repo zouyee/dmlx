@@ -59,6 +59,9 @@ pub const ChatTemplate = struct {
     /// generates different (longer) content than engines that honor
     /// enable_thinking=false and confounds decode-rate comparisons.
     empty_think: bool = false,
+    /// Non-thinking ChatML models (e.g. Qwen3-Omni-Instruct): omit `<think>`
+    /// tags and reasoning system prompts altogether.
+    plain_chatml: bool = false,
     /// Qwen ChatML reasoning effort: "xhigh" (default), "medium", or "low",
     /// mirroring chat_template.jinja:47-56. Only xhigh and low emit the
     /// system-block instructions; medium emits none. Ignored when
@@ -305,7 +308,7 @@ pub const ChatTemplate = struct {
         // (and silently benching different content — see the close-decode-gap
         // plan's 2026-11-02 content-mismatch entry).
         var start: usize = 0;
-        if (!empty_think) {
+        if (!self.plain_chatml and !empty_think) {
             const instructions: ?[]const u8 = if (std.mem.eql(u8, self.reasoning_effort, "xhigh"))
                 chatml_reasoning_xhigh
             else if (std.mem.eql(u8, self.reasoning_effort, "low"))
@@ -338,7 +341,7 @@ pub const ChatTemplate = struct {
             // type has no reasoning_content field) think block before the
             // content — jinja lines 116-117, preserve_thinking default true,
             // independent of enable_thinking.
-            if (std.mem.eql(u8, msg.role, "assistant")) {
+            if (!self.plain_chatml and std.mem.eql(u8, msg.role, "assistant")) {
                 try result.appendSlice(self.allocator, "<think>\n\n</think>\n\n");
             }
             try result.appendSlice(self.allocator, msg.content);
@@ -347,10 +350,12 @@ pub const ChatTemplate = struct {
 
         if (add_generation_prompt) {
             try result.appendSlice(self.allocator, "<|im_start|>assistant\n");
-            if (empty_think) {
-                try result.appendSlice(self.allocator, "<think>\n\n</think>\n\n");
-            } else {
-                try result.appendSlice(self.allocator, "<think>\n");
+            if (!self.plain_chatml) {
+                if (empty_think) {
+                    try result.appendSlice(self.allocator, "<think>\n\n</think>\n\n");
+                } else {
+                    try result.appendSlice(self.allocator, "<think>\n");
+                }
             }
         }
     }
@@ -528,6 +533,23 @@ test "applyChatML: per-request enable_thinking override" {
     try std.testing.expectEqualStrings(dflt, on);
     try std.testing.expect(std.mem.endsWith(u8, on, "<|im_start|>assistant\n<think>\n"));
     try std.testing.expect(!tpl.empty_think); // override never mutates the template
+}
+
+test "applyChatML: plain_chatml omits think tags and reasoning system prompt" {
+    const allocator = std.testing.allocator;
+    var tpl = ChatTemplate.initChatML(allocator);
+    tpl.plain_chatml = true;
+    const msgs = [_]ChatMessage{
+        .{ .role = "user", .content = "Hi" },
+        .{ .role = "assistant", .content = "Hello!" },
+        .{ .role = "user", .content = "Say OK." },
+    };
+    const out = try tpl.apply(&msgs, true);
+    defer allocator.free(out);
+    try std.testing.expectEqualStrings(
+        "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello!<|im_end|>\n<|im_start|>user\nSay OK.<|im_end|>\n<|im_start|>assistant\n",
+        out,
+    );
 }
 
 test "applyGlm: system+user+generation prompt" {

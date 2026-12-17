@@ -301,18 +301,18 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         root.tokenizer.ChatTemplate.initGlm(allocator)
     else if (std.mem.eql(u8, arch_name, "Qwen4MoeForConditionalGeneration"))
         root.tokenizer.ChatTemplate.initQwen4(allocator)
-    else if (std.mem.eql(u8, arch_name, "Qwen3OmniMoeForConditionalGeneration"))
-        root.tokenizer.ChatTemplate.initChatML(allocator)
-    else if (std.mem.indexOf(u8, config_content, "\"qwen3_5\"") != null)
+    else if (std.mem.eql(u8, arch_name, "Qwen3OmniMoeForConditionalGeneration")) blk: {
+        var tpl = root.tokenizer.ChatTemplate.initChatML(allocator);
+        tpl.plain_chatml = true;
+        break :blk tpl;
+    } else if (std.mem.indexOf(u8, config_content, "\"qwen3_5\"") != null)
         root.tokenizer.ChatTemplate.initChatML(allocator)
     else if (std.mem.eql(u8, arch_name, "Inkling2LoopForConditionalGeneration"))
         root.tokenizer.ChatTemplate.initInkling(allocator)
     else
         root.tokenizer.ChatTemplate.initDeepSeek(allocator);
-    // Qwen3-Omni Instruct is non-thinking by default; also honor DMLX_CHAT_EMPTY_THINK.
-    if (std.mem.eql(u8, arch_name, "Qwen3OmniMoeForConditionalGeneration") or
-        std.c.getenv("DMLX_CHAT_EMPTY_THINK") != null)
-    {
+    // Honor DMLX_CHAT_EMPTY_THINK for thinking-capable ChatML models.
+    if (std.c.getenv("DMLX_CHAT_EMPTY_THINK") != null) {
         chat_template.empty_think = true;
     }
     // Qwen ChatML / Qwen4 reasoning effort override (xhigh / high / medium / low / off / none).

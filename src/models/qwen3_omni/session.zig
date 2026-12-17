@@ -30,6 +30,7 @@ pub const TurnCallbacks = struct {
     ctx: *anyopaque,
     on_text_token: ?*const fn (ctx: *anyopaque, token_id: u32) anyerror!void = null,
     on_audio_pcm16: ?*const fn (ctx: *anyopaque, pcm16_24k_le: []const u8) anyerror!void = null,
+    on_poll: ?*const fn (ctx: *anyopaque) void = null,
 };
 
 pub const TurnResult = struct {
@@ -406,6 +407,7 @@ pub const OmniVoiceSession = struct {
         }
 
         while (!thinker_done or (talker_active and audio_frames < self.max_audio_frames)) {
+            if (callbacks.on_poll) |poll_cb| poll_cb(callbacks.ctx);
             if (self.cancel.load(.acquire)) {
                 return .{
                     .text_tokens = try out_tokens.toOwnedSlice(self.allocator),
