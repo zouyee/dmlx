@@ -1,37 +1,37 @@
-# Autoresearch: Optimize `/v1/realtime` Multi-Model E2E Latency
+# Autoresearch: Qwen3-Omni-30B-A3B-Instruct-4bit Decode Throughput Optimization
 
 ## Objective
-Minimize end-to-end `/v1/realtime` desktop-agent latency across all three local vision-language model families on Apple M4 Pro (48 GB, 273 GB/s):
-- **Inkling-2-Mini-4bit** (+ DFlash2)
-- **Qwen4-35B-A3B-4bit** (+ DFlash2)
-- **Qwen3.8-27B-4bit** (+ default DSpine)
+Maximize `Qwen3-Omni-30B-A3B-Instruct-4bit` (`thinker` 48-layer 128-expert Top-8 MoE, `hidden=2048`, `moe_inter=768`, 4-bit affine `group_size=64`) decode throughput (`decode_tok_s`, higher is better) on Apple M4 Pro (48 GB Unified Memory, ~273 GB/s DRAM bandwidth) while preserving **exact greedy text parity**.
 
-Workload per model: 6-turn stateful `/v1/realtime` session (Cold Vision -> Incr Text -> Incr Vision via `input_image.append` -> Barge-In Cancel -> Post-Cancel Incr -> Cached Vision Hit).
+## Hardware Roofline
+- Active weights per decode token: 48 layers × (QKV + O + 8/128 MoE gate/up/down) ≈ **1.7 GB/token** (4-bit quantized).
+- Theoretical M4 Pro memory-bandwidth ceiling: `273 GB/s / 1.7 GB ≈ 160 tok/s` (realistic Native Metal single-CB target: **110–145 tok/s**).
+- Stage 1 baseline (pure eager MLX C-API): **~26.5 tok/s** (~5–6× headroom).
 
 ## Metrics
-- **Primary**: `realtime_score_ms` (ms, lower is better) — equal-weighted mean of `ink2_rt_ms`, `q4_rt_ms`, `q38_rt_ms`, where each model score is:
-  `0.20 * cold_vis_ttft + 0.30 * incr_vis_ttft + 0.25 * cached_vis_ttft + 0.15 * incr_text_ttft + 0.10 * cancel_lat`
-- **Secondary**: per-model `cold_vis_ms`, `incr_vis_ms`, `cached_vis_ms`, `incr_text_ms`, `cancel_ms`, `tps`.
+- **Primary**: `decode_tok_s` (`tok/s`, higher is better) — median of 2 consecutive runs of `dmlx chat --max-tokens 64 --temperature 0` on `/Users/zouyee/models/Qwen3-Omni-30B-A3B-Instruct-4bit`.
+- **Secondary**: `total_ms`, `run1_tok_s`, `run2_tok_s`, `gen_tokens`.
 
 ## How to Run
-`./.auto/measure.sh` — builds `ReleaseFast` and runs `.auto/bench_realtime_all_models.py`.
+`./.auto/measure.sh` — builds `zig build -Doptimize=ReleaseFast` and runs `.auto/bench_qwen3_omni_decode.py`.
 
 ## Files in Scope
-- `src/server/realtime.zig`, `src/server/realtime_protocol.zig`, `src/server/websocket.zig`
-- `src/vision_prompt.zig`, `src/vision/{qwen38_preprocess,inkling2_preprocess,qwen38_vit,inkling2_vit}.zig`
-- `src/models/common/qwen_vision_host.zig`
-- `src/models/inkling2/{adapter.zig}` & `src/models/inkling2.zig` & `src/metal_infer/inkling2_verify.{h,m,zig}`
-- `src/models/qwen4/{adapter.zig}` & `src/models/qwen4.zig` & `src/metal_infer/qwen4_verify.{h,m,zig}` & `src/metal_infer/qwen4_verify_kernels.h`
-- `src/models/qwen38/{adapter.zig}` & `src/models/qwen38.zig` & `src/metal_infer/qwen38_verify.{h,m,zig}` & `src/metal_infer/qwen38_verify_kernels.h`
-- `src/engine/{engine_loop,engine_speculative,request_state}.zig`
+- `src/models/qwen3_omni/{config,thinker,adapter,session,audio_tower,vision_tower,talker,code2wav}.zig`
+- `src/metal_infer/` (new `qwen3_omni_verify.{h,m,zig}` + `qwen3_omni_verify_kernels.h` reusing `metal_kernels_common.h`)
+- `build.zig` (if registering new Objective-C/Metal inference files)
+- `src/generation.zig`, `src/kvcache.zig`, `src/cli/chat.zig` (only if needed for decode pipelining / KV cache efficiency)
 
-## High-Leverage Ideas Backlog
-1. **Qwen3.8 Native Metal 3D MRoPE Vision Prefill**: Qwen3.8 currently runs vision prefill on MLX (`cold_vis ~1115ms`, `incr_vis ~835ms`, `cached_vis ~774ms`) — by far the largest contributor to `realtime_score_ms`! Adding `mrope_cos_sin` + vision embedding splice to `qwen38_native_prefill_chunk` (just like Inkling-2 & Qwen4) can cut Qwen3.8 vision TTFT by 30-50%!
-2. **Qwen3.8 Native Metal Text Append (`forwardTokensAppendAllHidden` / `dspineVisionOrAppend`)**: Check if `dspineVisionOrAppend` (when `vision == null`, `is_append == true`) hits `qwen38_native_prefill_chunk` or falls back to MLX! If it falls back to MLX (`515ms` for 40 tokens!), routing it through `qwen38_native_prefill_chunk` will cut Qwen3.8 `incr_text_ms` by 2x+!
-3. **Qwen4 Native Metal Vision Prefill at `S <= 128` (single-CB 96/128-row chunk or avoiding 2x MoE weight read)**: Currently Qwen4 `tryForwardNativeVisionTapped` is gated at `ids.len <= 64` because 2x 64-token chunks read MoE weights twice. Expanding `Q4_MAX_PREFILL` or optimizing single-CB 96-token chunking could drop Qwen4 `incr_vis` from `~360ms` to `<200ms`.
-4. **Qwen3.8/Qwen4 ViT Pre-warm & Eager Evaluation on Engine Idle**: Eliminate cold 250ms ViT safetensors load & lazy ViT eval on Turn 1/3 by pre-loading ViT weights on session open or running ViT `eval()` on the engine thread between turns!
-5. **Barge-In Cancel Latency**: Check `engine_speculative.zig` round-boundary cancel check frequency and WebSocket 1ms sleep in `realtime.zig` (`runRealtimeResponse` currently sleeps 1ms only when no token, and polls WS after sleep; polling WS before sleep reduces cancel jitter).
+## Optimization Roadmap (Ordered by Expected Impact)
+1. **Wave 1 — MLX Graph Fusion (Quick Wins, 26.5 → ~55–70 tok/s)**:
+   - Fuse `switch_gate` + `switch_up` into single `switch_gate_up` `QuantLinear` per layer (halves `gather_qmm` launches from 3 → 2 per layer, shares input tensor read, mirrors `src/models/qwen4/moe.zig`).
+   - Fuse `q_proj` + `k_proj` + `v_proj` into single `qkv_proj` `QuantLinear` per layer (3 launches → 1 launch per layer).
+   - Fuse 7-op MLX router (`astype` + `softmax` + `negative` + `argpartition` + `slice` + `takeAlongAxis` + `sum` + `divide`) into a single 1-warp Metal kernel (`router_topk8` for 128 experts, mirroring `qwen4/moe.zig`).
+   - Eliminate per-step allocations & `mx.compile` / `StandardKVCache` doubling slabs + async token pipelining.
+2. **Wave 2 — Native Metal Single-CB Decode Engine (~70 → ~115–145 tok/s)**:
+   - Implement `src/metal_infer/qwen3_omni_verify.{h,m,zig}` reusing `metal_kernels_common.h` (`DMLX_Q4_HALF_MMA_STEP`, `MTLResidencySet`, fused QKV + QK-Norm + RoPE + GQA Flash Decode + fused 128-expert Top-8 router + `q4_moe_gu_swiglu_sg8` + `q4_moe_down_sg8` + `lm_head` argmax), executing all 48 layers in a single Metal command buffer with zero MLX dispatch overhead.
+3. **Wave 3 — Talker & Realtime Path**:
+   - Apply the same fused QKV / fused `switch_gate_up` / fused router optimizations to `TalkerModel` (20-layer 128-expert Top-6 MoE) so Realtime audio TTFA drops in lockstep.
 
 ## Constraints
-- All 6-turn assertions (including visual accuracy, `incremental=True`, `status=cancelled`, `vcached=True`) must pass on all 3 models.
-- `zig fmt --check` and syntax checks in `.auto/checks.sh` must pass.
+- **Exact greedy parity**: output text prefix on the deterministic benchmark prompt must match baseline character-for-character (zero silent accuracy drift).
+- `.auto/checks.sh` (`zig fmt --check src/models/qwen3_omni` + `zig build test -Dtest-filter=qwen3_omni`) must pass.

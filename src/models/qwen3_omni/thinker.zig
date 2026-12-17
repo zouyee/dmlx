@@ -17,6 +17,8 @@ const quantize_mod = @import("mlx").quantize;
 const safetensors_reader = @import("mlx").safetensors_reader;
 const kvcache = @import("../../kvcache.zig");
 const qwen4_hc = @import("../qwen4/hc.zig");
+const qwen4_moe = @import("../qwen4/moe.zig");
+const qwen4_gdn = @import("../qwen4/gdn.zig");
 const config_mod = @import("config.zig");
 
 const Array = array_mod.Array;
@@ -26,12 +28,109 @@ pub const QuantLinear = qwen4_hc.QuantLinear;
 pub const Qwen3OmniConfig = config_mod.Qwen3OmniConfig;
 pub const ThinkerTextConfig = config_mod.ThinkerTextConfig;
 
+const omni_router_topk8_src =
+    \\    const uint lane = thread_position_in_threadgroup.x;
+    \\    const uint s = threadgroup_position_in_grid.y;
+    \\    float vals[4];
+    \\    uint idxs[4];
+    \\    for (uint i = 0; i < 4; ++i) {
+    \\        uint idx = lane + i * 32;
+    \\        vals[i] = float(logits[s * 128 + idx]);
+    \\        idxs[i] = idx;
+    \\    }
+    \\    float top_v[8];
+    \\    uint top_i[8];
+    \\    for (uint k = 0; k < 8; ++k) {
+    \\        float lmax = -1e38f;
+    \\        uint lpos = 0;
+    \\        for (uint i = 0; i < 4; ++i) {
+    \\            if (vals[i] > lmax) { lmax = vals[i]; lpos = i; }
+    \\        }
+    \\        float gmax = metal::simd_max(lmax);
+    \\        uint cand = (lmax == gmax) ? idxs[lpos] : 0xFFFFFFFFu;
+    \\        uint winner = metal::simd_min(cand);
+    \\        top_v[k] = gmax;
+    \\        top_i[k] = winner;
+    \\        if (idxs[lpos] == winner) {
+    \\            vals[lpos] = -1e38f;
+    \\        }
+    \\    }
+    \\    float e = (lane < 8) ? metal::exp(top_v[lane] - top_v[0]) : 0.0f;
+    \\    float denom = metal::simd_sum(e);
+    \\    if (lane < 8) {
+    \\        top_idx[s * 8 + lane] = top_i[lane];
+    \\        top_w[s * 8 + lane] = e / denom;
+    \\    }
+    \\
+;
+
+const omni_swiglu_split_src =
+    \\    const uint d4 = thread_position_in_grid.x;
+    \\    const uint n = thread_position_in_grid.y;
+    \\    const device bfloat4* gu4 = (const device bfloat4*)gu;
+    \\    float4 g = float4(gu4[(size_t)n * 384u + d4]);
+    \\    bfloat4 ga = bfloat4(g / (1.0f + metal::exp(-g)));
+    \\    ((device bfloat4*)out)[(size_t)n * 192u + d4] = bfloat4(float4(ga) * float4(gu4[(size_t)n * 384u + 192u + d4]));
+    \\
+;
+
+const omni_moe_combine_src =
+    \\    const uint d4 = thread_position_in_grid.x;
+    \\    const uint s = thread_position_in_grid.y;
+    \\    const device bfloat4* d_vec = (const device bfloat4*)d_out;
+    \\    float4 acc = float4(0.0f);
+    \\    #pragma unroll
+    \\    for (uint k = 0; k < 8; ++k) {
+    \\        acc += float4(d_vec[(size_t)(s * 8u + k) * 512u + d4]) * weights_f32[s * 8u + k];
+    \\    }
+    \\    ((device bfloat4*)out)[(size_t)s * 512u + d4] = bfloat4(acc);
+    \\
+;
+
+const OmniMoeKernels = struct {
+    router_topk8: c.c.mlx_fast_metal_kernel,
+    swiglu_split: c.c.mlx_fast_metal_kernel,
+    moe_combine: c.c.mlx_fast_metal_kernel,
+};
+
+var omni_moe_kernels: ?OmniMoeKernels = null;
+var omni_moe_kernels_broken: bool = false;
+
+fn getOmniMoeKernels() ?OmniMoeKernels {
+    if (omni_moe_kernels) |k| return k;
+    if (omni_moe_kernels_broken) return null;
+    const k0 = qwen4_gdn.buildMlxKernel("omni_router_topk8", &.{"logits"}, &.{ "top_idx", "top_w" }, omni_router_topk8_src) catch {
+        omni_moe_kernels_broken = true;
+        return null;
+    };
+    const k1 = qwen4_gdn.buildMlxKernel("omni_swiglu_split", &.{"gu"}, &.{"out"}, omni_swiglu_split_src) catch {
+        omni_moe_kernels_broken = true;
+        return null;
+    };
+    const k2 = qwen4_gdn.buildMlxKernel("omni_moe_combine", &.{ "d_out", "weights_f32" }, &.{"out"}, omni_moe_combine_src) catch {
+        omni_moe_kernels_broken = true;
+        return null;
+    };
+    omni_moe_kernels = .{
+        .router_topk8 = k0,
+        .swiglu_split = k1,
+        .moe_combine = k2,
+    };
+    return omni_moe_kernels.?;
+}
+
 pub fn loadRequired(index: *safetensors_reader.TensorIndex, name: []const u8) !Array {
     if (!index.contains(name)) {
         std.log.err("[qwen3_omni] missing required tensor: {s}", .{name});
         return error.MissingTensor;
     }
     return index.loadTensor(name);
+}
+
+fn appendQuantLinear(v: c.c.mlx_vector_array, ql: *const QuantLinear) void {
+    _ = c.c.mlx_vector_array_append_value(v, ql.weight.inner);
+    if (ql.scales) |s| _ = c.c.mlx_vector_array_append_value(v, s.inner);
+    if (ql.biases) |b| _ = c.c.mlx_vector_array_append_value(v, b.inner);
 }
 
 pub fn loadQuantLinear(
@@ -70,9 +169,7 @@ pub fn loadQuantLinear(
 }
 
 pub const ThinkerAttention = struct {
-    q_proj: QuantLinear,
-    k_proj: QuantLinear,
-    v_proj: QuantLinear,
+    qkv_proj: QuantLinear,
     o_proj: QuantLinear,
     q_norm: Array,
     k_norm: Array,
@@ -83,6 +180,7 @@ pub const ThinkerAttention = struct {
     rope_theta: f32,
 
     pub fn load(
+        ctx: EagerContext,
         index: *safetensors_reader.TensorIndex,
         layer_idx: usize,
         cfg: *const Qwen3OmniConfig,
@@ -92,11 +190,15 @@ pub const ThinkerAttention = struct {
         var buf: [256]u8 = undefined;
 
         var q_proj = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "thinker.language_model.model.layers.{d}.self_attn.q_proj", .{layer_idx}), gs, bits);
-        errdefer q_proj.deinit();
+        defer q_proj.deinit();
         var k_proj = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "thinker.language_model.model.layers.{d}.self_attn.k_proj", .{layer_idx}), gs, bits);
-        errdefer k_proj.deinit();
+        defer k_proj.deinit();
         var v_proj = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "thinker.language_model.model.layers.{d}.self_attn.v_proj", .{layer_idx}), gs, bits);
-        errdefer v_proj.deinit();
+        defer v_proj.deinit();
+
+        var qkv_proj = try qwen4_moe.concatQuantLinearMany(ctx, &[_]QuantLinear{ q_proj, k_proj, v_proj }, 0);
+        errdefer qkv_proj.deinit();
+
         var o_proj = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "thinker.language_model.model.layers.{d}.self_attn.o_proj", .{layer_idx}), gs, bits);
         errdefer o_proj.deinit();
 
@@ -106,9 +208,7 @@ pub const ThinkerAttention = struct {
         errdefer k_norm.deinit();
 
         return .{
-            .q_proj = q_proj,
-            .k_proj = k_proj,
-            .v_proj = v_proj,
+            .qkv_proj = qkv_proj,
             .o_proj = o_proj,
             .q_norm = q_norm,
             .k_norm = k_norm,
@@ -121,9 +221,7 @@ pub const ThinkerAttention = struct {
     }
 
     pub fn deinit(self: *ThinkerAttention) void {
-        self.q_proj.deinit();
-        self.k_proj.deinit();
-        self.v_proj.deinit();
+        self.qkv_proj.deinit();
         self.o_proj.deinit();
         self.q_norm.deinit();
         self.k_norm.deinit();
@@ -139,12 +237,17 @@ pub const ThinkerAttention = struct {
         const x_shape = x.shape();
         const b = x_shape[0];
         const s = x_shape[1];
+        const q_dim = self.num_heads * self.head_dim;
+        const kv_dim = self.num_kv_heads * self.head_dim;
 
-        var q_lin = try self.q_proj.apply(ctx, x);
+        var qkv = try self.qkv_proj.apply(ctx, x);
+        defer qkv.deinit();
+
+        var q_lin = try shape_mod.slice(ctx, qkv, &[_]i32{ 0, 0, 0 }, &[_]i32{ b, s, q_dim }, &[_]i32{ 1, 1, 1 });
         defer q_lin.deinit();
-        var k_lin = try self.k_proj.apply(ctx, x);
+        var k_lin = try shape_mod.slice(ctx, qkv, &[_]i32{ 0, 0, q_dim }, &[_]i32{ b, s, q_dim + kv_dim }, &[_]i32{ 1, 1, 1 });
         defer k_lin.deinit();
-        var v_lin = try self.v_proj.apply(ctx, x);
+        var v_lin = try shape_mod.slice(ctx, qkv, &[_]i32{ 0, 0, q_dim + kv_dim }, &[_]i32{ b, s, q_dim + 2 * kv_dim }, &[_]i32{ 1, 1, 1 });
         defer v_lin.deinit();
 
         var q_4d = try ops.reshape(ctx, q_lin, &[_]i32{ b, s, self.num_heads, self.head_dim });
@@ -213,14 +316,15 @@ pub const ThinkerAttention = struct {
 
 pub const ThinkerMoE = struct {
     gate: QuantLinear,
-    switch_gate: QuantLinear,
-    switch_up: QuantLinear,
+    switch_gate_up: QuantLinear,
     switch_down: QuantLinear,
     num_experts: i32,
     top_k: i32,
+    moe_inter: i32,
     norm_topk_prob: bool,
 
     pub fn load(
+        ctx: EagerContext,
         index: *safetensors_reader.TensorIndex,
         layer_idx: usize,
         cfg: *const Qwen3OmniConfig,
@@ -232,27 +336,30 @@ pub const ThinkerMoE = struct {
         var gate = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "thinker.language_model.model.layers.{d}.mlp.gate", .{layer_idx}), gs, bits);
         errdefer gate.deinit();
         var switch_gate = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "thinker.language_model.model.layers.{d}.mlp.switch_mlp.gate_proj", .{layer_idx}), gs, bits);
-        errdefer switch_gate.deinit();
+        defer switch_gate.deinit();
         var switch_up = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "thinker.language_model.model.layers.{d}.mlp.switch_mlp.up_proj", .{layer_idx}), gs, bits);
-        errdefer switch_up.deinit();
+        defer switch_up.deinit();
+
+        var switch_gate_up = try qwen4_moe.concatQuantLinearMany(ctx, &[_]QuantLinear{ switch_gate, switch_up }, 1);
+        errdefer switch_gate_up.deinit();
+
         var switch_down = try loadQuantLinear(index, try std.fmt.bufPrint(&buf, "thinker.language_model.model.layers.{d}.mlp.switch_mlp.down_proj", .{layer_idx}), gs, bits);
         errdefer switch_down.deinit();
 
         return .{
             .gate = gate,
-            .switch_gate = switch_gate,
-            .switch_up = switch_up,
+            .switch_gate_up = switch_gate_up,
             .switch_down = switch_down,
             .num_experts = @intCast(cfg.thinker.num_experts),
             .top_k = @intCast(cfg.thinker.num_experts_per_tok),
+            .moe_inter = @intCast(cfg.thinker.moe_intermediate_size),
             .norm_topk_prob = cfg.thinker.norm_topk_prob,
         };
     }
 
     pub fn deinit(self: *ThinkerMoE) void {
         self.gate.deinit();
-        self.switch_gate.deinit();
-        self.switch_up.deinit();
+        self.switch_gate_up.deinit();
         self.switch_down.deinit();
     }
 
@@ -267,6 +374,86 @@ pub const ThinkerMoE = struct {
 
         var logits_raw = try self.gate.apply(ctx, x);
         defer logits_raw.deinit();
+
+        // Fast fused Metal path for canonical Qwen3-Omni-30B-A3B geometry
+        // (128 experts, top-8, norm_topk_prob, hidden=2048, moe_inter=768, bf16).
+        if (self.num_experts == 128 and k == 8 and self.norm_topk_prob and h == 2048 and self.moe_inter == 768 and orig_dt == .bfloat16) {
+            if (getOmniMoeKernels()) |mk| {
+                var idx_flat: Array = undefined;
+                var weights_f32: Array = undefined;
+                {
+                    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 32, n, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ n, 8 }, 2, c.c.MLX_UINT32));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ n, 8 }, 2, c.c.MLX_FLOAT32));
+                    const in_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(in_v);
+                    try c.check(c.c.mlx_vector_array_append_value(in_v, logits_raw.inner));
+                    var out_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(out_v);
+                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.router_topk8, in_v, cfg, ctx.stream.inner));
+                    var h0 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                    errdefer _ = c.c.mlx_array_free(h0);
+                    var h1 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h1, out_v, 1));
+                    idx_flat = Array.fromHandle(h0);
+                    weights_f32 = Array.fromHandle(h1);
+                }
+                defer idx_flat.deinit();
+                defer weights_f32.deinit();
+
+                var x_exp = try ops.reshape(ctx, x, &[_]i32{ n, 1, 1, h });
+                defer x_exp.deinit();
+
+                var gu_out = try self.switch_gate_up.gather(ctx, x_exp, idx_flat, false);
+                defer gu_out.deinit();
+
+                var mid: Array = undefined;
+                {
+                    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 192, n * 8, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 192, 1, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ n, 8, 1, 768 }, 4, c.c.MLX_BFLOAT16));
+                    const in_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(in_v);
+                    try c.check(c.c.mlx_vector_array_append_value(in_v, gu_out.inner));
+                    var out_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(out_v);
+                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.swiglu_split, in_v, cfg, ctx.stream.inner));
+                    var h0 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                    mid = Array.fromHandle(h0);
+                }
+                defer mid.deinit();
+
+                var down_out = try self.switch_down.gather(ctx, mid, idx_flat, false);
+                defer down_out.deinit();
+
+                var combined: Array = undefined;
+                {
+                    const cfg = c.c.mlx_fast_metal_kernel_config_new();
+                    defer c.c.mlx_fast_metal_kernel_config_free(cfg);
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_grid(cfg, 512, n, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+                    try c.check(c.c.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]i32{ b, s, 2048 }, 3, c.c.MLX_BFLOAT16));
+                    const in_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(in_v);
+                    try c.check(c.c.mlx_vector_array_append_value(in_v, down_out.inner));
+                    try c.check(c.c.mlx_vector_array_append_value(in_v, weights_f32.inner));
+                    var out_v = c.c.mlx_vector_array_new();
+                    defer _ = c.c.mlx_vector_array_free(out_v);
+                    try c.check(c.c.mlx_fast_metal_kernel_apply(&out_v, mk.moe_combine, in_v, cfg, ctx.stream.inner));
+                    var h0 = c.c.mlx_array_new();
+                    try c.check(c.c.mlx_vector_array_get(&h0, out_v, 0));
+                    combined = Array.fromHandle(h0);
+                }
+                return combined;
+            }
+        }
 
         var logits_f32 = try ops.astype(ctx, logits_raw, .float32);
         defer logits_f32.deinit();
@@ -311,9 +498,12 @@ pub const ThinkerMoE = struct {
         var inds_flat = try ops.reshape(ctx, topk_inds, &[_]i32{ n, k });
         defer inds_flat.deinit();
 
-        var gate_out = try self.switch_gate.gather(ctx, x_exp, inds_flat, false);
+        var gu_out = try self.switch_gate_up.gather(ctx, x_exp, inds_flat, false);
+        defer gu_out.deinit();
+
+        var gate_out = try shape_mod.slice(ctx, gu_out, &[_]i32{ 0, 0, 0, 0 }, &[_]i32{ n, k, 1, self.moe_inter }, &[_]i32{ 1, 1, 1, 1 });
         defer gate_out.deinit();
-        var up_out = try self.switch_up.gather(ctx, x_exp, inds_flat, false);
+        var up_out = try shape_mod.slice(ctx, gu_out, &[_]i32{ 0, 0, 0, self.moe_inter }, &[_]i32{ n, k, 1, 2 * self.moe_inter }, &[_]i32{ 1, 1, 1, 1 });
         defer up_out.deinit();
 
         var gate_act = try activations.silu(ctx, gate_out);
@@ -344,6 +534,7 @@ pub const ThinkerLayer = struct {
     rms_norm_eps: f32,
 
     pub fn load(
+        ctx: EagerContext,
         index: *safetensors_reader.TensorIndex,
         layer_idx: usize,
         cfg: *const Qwen3OmniConfig,
@@ -353,9 +544,9 @@ pub const ThinkerLayer = struct {
         errdefer input_ln.deinit();
         var post_ln = try loadRequired(index, try std.fmt.bufPrint(&buf, "thinker.language_model.model.layers.{d}.post_attention_layernorm.weight", .{layer_idx}));
         errdefer post_ln.deinit();
-        var self_attn = try ThinkerAttention.load(index, layer_idx, cfg);
+        var self_attn = try ThinkerAttention.load(ctx, index, layer_idx, cfg);
         errdefer self_attn.deinit();
-        var mlp = try ThinkerMoE.load(index, layer_idx, cfg);
+        var mlp = try ThinkerMoE.load(ctx, index, layer_idx, cfg);
         errdefer mlp.deinit();
 
         return .{
@@ -437,8 +628,31 @@ pub const ThinkerModel = struct {
         }
 
         for (0..n_layers) |i| {
-            layers[i] = try ThinkerLayer.load(&index, i, &cfg);
+            layers[i] = try ThinkerLayer.load(ctx, &index, i, &cfg);
             built += 1;
+            // Materialize fused qkv_proj and switch_gate_up per layer so intermediate
+            // unfused tensors are freed immediately and never stall timed generation.
+            const v = c.c.mlx_vector_array_new();
+            defer _ = c.c.mlx_vector_array_free(v);
+            appendQuantLinear(v, &layers[i].self_attn.qkv_proj);
+            appendQuantLinear(v, &layers[i].self_attn.o_proj);
+            _ = c.c.mlx_vector_array_append_value(v, layers[i].self_attn.q_norm.inner);
+            _ = c.c.mlx_vector_array_append_value(v, layers[i].self_attn.k_norm.inner);
+            appendQuantLinear(v, &layers[i].mlp.gate);
+            appendQuantLinear(v, &layers[i].mlp.switch_gate_up);
+            appendQuantLinear(v, &layers[i].mlp.switch_down);
+            _ = c.c.mlx_vector_array_append_value(v, layers[i].input_layernorm.inner);
+            _ = c.c.mlx_vector_array_append_value(v, layers[i].post_attention_layernorm.inner);
+            try c.check(c.c.mlx_eval(v));
+        }
+
+        {
+            const v = c.c.mlx_vector_array_new();
+            defer _ = c.c.mlx_vector_array_free(v);
+            appendQuantLinear(v, &embed_tokens);
+            _ = c.c.mlx_vector_array_append_value(v, norm.inner);
+            appendQuantLinear(v, &lm_head);
+            try c.check(c.c.mlx_eval(v));
         }
 
         std.log.info("[qwen3_omni] loaded Thinker MoE: {d} layers, {d} experts (top-{d}), {d}-bit", .{

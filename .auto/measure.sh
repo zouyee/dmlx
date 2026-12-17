@@ -1,10 +1,11 @@
 #!/bin/bash
 set -euo pipefail
+cd /Users/zouyee/work/code/dmlx
 
-echo "TIMING start build $(python3 -c 'import time; print(int(time.time()*1000))')"
+echo "TIMING start build"
 zig build -Doptimize=ReleaseFast
-echo "TIMING end build $(python3 -c 'import time; print(int(time.time()*1000))')"
+echo "TIMING end build"
 
-echo "TIMING start benchmark $(python3 -c 'import time; print(int(time.time()*1000))')"
-python3 .auto/bench_realtime_all_models.py
-echo "TIMING end benchmark $(python3 -c 'import time; print(int(time.time()*1000))')"
+echo "TIMING start bench"
+python3 .auto/bench_qwen3_omni_decode.py
+echo "TIMING end bench"
