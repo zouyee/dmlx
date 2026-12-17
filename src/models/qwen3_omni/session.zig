@@ -84,7 +84,7 @@ pub const OmniVoiceSession = struct {
             .num_heads = cfg.thinker.num_key_value_heads,
             .num_kv_heads = cfg.thinker.num_key_value_heads,
             .head_dim = cfg.thinker.head_dim,
-            .max_seq_len = 4096,
+            .max_seq_len = 8192,
             .dtype = .bfloat16,
         };
         const caches = try allocator.alloc(KVCacheStrategy, cfg.thinker.num_hidden_layers);

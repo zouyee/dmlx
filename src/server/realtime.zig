@@ -325,6 +325,9 @@ fn runOmniRealtimeResponseOnWorker(
 
     const user_text = try session.pending_text.toOwnedSlice(allocator);
     defer allocator.free(user_text);
+    const frame_note = session.pending_frame_note;
+    session.pending_frame_note = null;
+    defer if (frame_note) |n| allocator.free(n);
     const turn_audio = session.pending_audio_pcm16;
     session.pending_audio_pcm16 = null;
     defer if (turn_audio) |pcm| allocator.free(pcm);
@@ -368,10 +371,10 @@ fn runOmniRealtimeResponseOnWorker(
     defer prompt_ids.deinit(allocator);
     const tokenizer = state.tokenizer_backend.asStrategy();
 
-    // Auto-reset isolated Thinker KV cache before approaching its 4096-token cap
+    // Auto-reset isolated Thinker KV cache before approaching its 8192-token cap
     // so long multi-turn Realtime sessions never overflow KV or OOM.
     const cur_kv_len = if (os.thinker_caches.len > 0) os.thinker_caches[0].currentLen() else 0;
-    if (cur_kv_len >= 3072) {
+    if (cur_kv_len >= 7168) {
         std.log.info("[Realtime] auto-resetting Thinker KV cache at {d} tokens to prevent overflow/OOM", .{cur_kv_len});
         os.resetConversation();
         _ = @import("mlx").c.c.mlx_clear_cache();
@@ -412,6 +415,15 @@ fn runOmniRealtimeResponseOnWorker(
             try prompt_ids.append(allocator, omni_adapter.thinker.cfg.audio_token_id);
         }
         try prompt_ids.append(allocator, omni_adapter.thinker.cfg.audio_end_token_id);
+    }
+
+    if (frame_note) |note| {
+        if (note.len > 0) {
+            const note_toks = try tokenizer.encode(note, false, allocator);
+            defer allocator.free(note_toks);
+            try prompt_ids.appendSlice(allocator, note_toks);
+            try prompt_ids.append(allocator, 198); // '\n'
+        }
     }
 
     if (user_text.len > 0) {
@@ -562,11 +574,13 @@ fn runOmniRealtimeResponseOnWorker(
         }
     }
 
+    var tool_calls_emitted: usize = 0;
     if (!cb_ctx.cancelled and !peer_closed.* and cb_ctx.has_tools) {
         if (tool_calling.parse(allocator, cb_ctx.generated.items, tool_calling.detectFamily(state.model_name)) catch null) |parsed_init| {
             var parsed_calls = parsed_init;
             defer parsed_calls.deinit();
             for (parsed_calls.calls) |tc| {
+                tool_calls_emitted += 1;
                 proto.writeFunctionCallDone(fd, io, allocator, resp_id, tc.id, tc.function.name, tc.function.arguments) catch {
                     peer_closed.* = true;
                     break;
@@ -574,6 +588,15 @@ fn runOmniRealtimeResponseOnWorker(
             }
         }
     }
+    std.log.info("[Realtime] turn={d} in={d} out={d} kv={d} tools={d} ttft={d:.0}ms total={d:.0}ms", .{
+        session.stats.turns + 1,
+        prompt_ids.items.len,
+        gen_toks,
+        if (os.thinker_caches.len > 0) os.thinker_caches[0].currentLen() else 0,
+        tool_calls_emitted,
+        ttft_ms,
+        total_ms,
+    });
 
     if (!peer_closed.*) {
         try proto.writeResponseDone(fd, io, allocator, .{
@@ -688,7 +711,7 @@ pub fn handleRealtimeConnection(
                 if (session.vad_enabled) {
                     const rms = vad_mod.EnergyVad.computeRmsPcm16(pcm);
                     const n_samples = pcm.len / 2;
-                    const speech_thresh: f32 = if (session.vad_in_speech) 0.008 else 0.022;
+                    const speech_thresh: f32 = if (session.vad_in_speech) 0.012 else 0.032;
                     if (rms >= speech_thresh) {
                         if (!session.vad_in_speech) {
                             session.vad_in_speech = true;
@@ -702,7 +725,7 @@ pub fn handleRealtimeConnection(
                         session.vad_silence_samples += n_samples;
                         const silence_target = @as(usize, @max(session.vad_silence_ms, 650)) * 24;
                         if (session.vad_silence_samples >= silence_target) {
-                            const had_speech = session.vad_speech_samples >= 24 * 220;
+                            const had_speech = session.vad_speech_samples >= 24 * 320;
                             session.vad_in_speech = false;
                             session.vad_speech_samples = 0;
                             session.vad_silence_samples = 0;
@@ -712,6 +735,12 @@ pub fn handleRealtimeConnection(
                                 if (has_audio and session.vad_create_response) {
                                     var empty_ov = proto.ResponseCreateOverrides{};
                                     try runOmniRealtimeResponse(allocator, io, state, fd, &ws_reader, &session, &empty_ov, &peer_closed);
+                                    // Clear any residual mic audio captured during playback so it cannot
+                                    // immediately re-trigger a phantom follow-up VAD turn.
+                                    session.input_audio_buf.clearRetainingCapacity();
+                                    session.vad_in_speech = false;
+                                    session.vad_speech_samples = 0;
+                                    session.vad_silence_samples = 0;
                                     last_rx_ns = monotonicNs();
                                     ping_sent_ns = 0;
                                 }

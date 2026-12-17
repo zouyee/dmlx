@@ -392,15 +392,11 @@ fn buildRealtimeToolsPrompt(allocator: std.mem.Allocator, tools: []const std.jso
     try buf.appendSlice(allocator,
         \\</tools>
         \\
-        \\To call a function, emit a single block in this exact XML format:
+        \\For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
         \\<tool_call>
-        \\<function=example_function_name>
-        \\<parameter=example_param>
-        \\value
-        \\</parameter>
-        \\</function>
+        \\{"name": "<function-name>", "arguments": <args-json-object>}
         \\</tool_call>
-        \\- Array or object parameter values MUST be valid JSON (e.g. ["open \"Safari\""]).
+        \\- When the user asks you to perform a desktop action (open an app, click, type, scroll, etc.), you MUST call the appropriate tool immediately.
         \\- Never narrate internal reasoning before <tool_call>.
         \\
     );

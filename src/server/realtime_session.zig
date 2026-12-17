@@ -91,6 +91,7 @@ pub const RealtimeSession = struct {
 
     // Pending user turn accumulated from `conversation.item.create` / `input_audio_buffer`
     pending_text: std.ArrayList(u8) = .empty,
+    pending_frame_note: ?[]u8 = null,
     pending_image: ?[]u8 = null,
     pending_audio_pcm16: ?[]u8 = null,
     input_audio_buf: std.ArrayList(u8) = .empty,
@@ -119,6 +120,7 @@ pub const RealtimeSession = struct {
         if (self.tools_prompt) |tp| self.allocator.free(tp);
         self.vad.deinit();
         self.pending_text.deinit(self.allocator);
+        if (self.pending_frame_note) |note| self.allocator.free(note);
         self.input_audio_buf.deinit(self.allocator);
         if (self.pending_image) |img| self.allocator.free(img);
         if (self.pending_audio_pcm16) |pcm| self.allocator.free(pcm);
@@ -142,6 +144,10 @@ pub const RealtimeSession = struct {
         self.last_emitted_token = null;
         self.last_was_stopped = true;
         self.pending_text.clearRetainingCapacity();
+        if (self.pending_frame_note) |note| {
+            self.allocator.free(note);
+            self.pending_frame_note = null;
+        }
         self.input_audio_buf.clearRetainingCapacity();
         if (self.pending_audio_pcm16) |pcm| {
             self.allocator.free(pcm);
@@ -209,10 +215,6 @@ pub const RealtimeSession = struct {
     }
 
     pub fn ingestItem(self: *RealtimeSession, item: *proto.ItemCreate) !void {
-        if (item.text) |txt| {
-            if (self.pending_text.items.len > 0) try self.pending_text.append(self.allocator, '\n');
-            try self.pending_text.appendSlice(self.allocator, txt);
-        }
         if (item.image_bytes) |img| {
             if (self.pending_image) |old| self.allocator.free(old);
             self.pending_image = img;
@@ -220,6 +222,19 @@ pub const RealtimeSession = struct {
             const latest_copy = try self.allocator.dupe(u8, img);
             if (self.latest_frame_bytes) |old| self.allocator.free(old);
             self.latest_frame_bytes = latest_copy;
+            // Screen frames (e.g. Freefall 1fps capture) attach a rolling screen-context
+            // note to each image item; replace the latest note instead of appending it on
+            // every frame so idle screen updates never bloat the next turn's prompt.
+            if (item.text) |txt| {
+                const note_copy = try self.allocator.dupe(u8, txt);
+                if (self.pending_frame_note) |old| self.allocator.free(old);
+                self.pending_frame_note = note_copy;
+            }
+            return;
+        }
+        if (item.text) |txt| {
+            if (self.pending_text.items.len > 0) try self.pending_text.append(self.allocator, '\n');
+            try self.pending_text.appendSlice(self.allocator, txt);
         }
     }
 
