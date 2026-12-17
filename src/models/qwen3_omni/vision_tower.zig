@@ -122,7 +122,10 @@ pub const VisionTower = struct {
             .num_pos = pos_w.shape()[0],
             .in_ch = 3,
         };
-        const vit = try qwen38_vit.Qwen38Vit.init(allocator, ctx, vit_cfg, &weights);
+        var vit = try qwen38_vit.Qwen38Vit.init(allocator, ctx, vit_cfg, &weights);
+        // Disable mx.compile on Omni VisionTower: Realtime binds a per-turn/per-session
+        // GPU stream via bindStream(), whereas mx.compile bakes the initial stream handle.
+        vit.compile_enabled = false;
 
         return .{
             .allocator = allocator,
@@ -160,6 +163,10 @@ pub const VisionTower = struct {
             self.cfg.deepstack_visual_indexes,
             self.deepstack_mergers,
         );
+        // Materialize ViT outputs before Thinker prefill so 27-layer ViT intermediates
+        // are released instead of overlapping with 48-layer Thinker prefill buffers.
+        try out.merged.eval();
+        for (out.deepstack) |ds| try ds.eval();
         return .{
             .embeds = out.merged,
             .deepstack = out.deepstack,

@@ -336,6 +336,8 @@ const CodePredictorLayer = struct {
         defer k_rope.deinit();
 
         const kv = try cache.updateAndFetch(k_rope, v_t, ctx.stream.inner);
+        defer kv.keys.deinit();
+        defer kv.values.deinit();
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
         const mask_mode: []const u8 = if (l > 1) "causal" else "";
         var attn = try fast_mod.scaledDotProductAttention(ctx, q_rope, kv.keys, kv.values, scale, mask_mode, null, null);
@@ -830,6 +832,8 @@ const TalkerLayer = struct {
         defer k_rope.deinit();
 
         const kv = try cache.updateAndFetch(k_rope, v_t, ctx.stream.inner);
+        defer kv.keys.deinit();
+        defer kv.values.deinit();
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
         const mask_mode: []const u8 = if (l > 1) "causal" else "";
         var attn = try fast_mod.scaledDotProductAttention(ctx, q_rope, kv.keys, kv.values, scale, mask_mode, null, null);
@@ -1436,21 +1440,28 @@ pub const TalkerModel = struct {
         var owns_h = false;
         errdefer if (owns_h) h.deinit();
 
+        const is_prefill = ishape.len >= 2 and ishape[1] > 1;
         for (self.layers, 0..) |*layer, li| {
             const next = try layer.forward(self.ctx, h, &caches[li]);
             if (owns_h) h.deinit();
             h = next;
             owns_h = true;
+            // Materialize prefill activations every 5 layers to bound Metal scratch memory.
+            if (is_prefill and (li + 1) % 5 == 0) {
+                try h.eval();
+            }
         }
 
         const l = h.shape()[1];
         const d = h.shape()[2];
+        const owns_before_slice = owns_h;
         var last_raw = if (l > 1)
             try shape_mod.slice(self.ctx, h, &[_]i32{ 0, l - 1, 0 }, &[_]i32{ 1, l, d }, &[_]i32{ 1, 1, 1 })
         else
             h;
-        if (l > 1 and owns_h) h.deinit();
-        defer if (l > 1 or owns_h) last_raw.deinit();
+        owns_h = false;
+        if (l > 1 and owns_before_slice) h.deinit();
+        defer if (l > 1 or owns_before_slice) last_raw.deinit();
 
         var last_hidden = try fast_mod.rmsNorm(self.ctx, last_raw, self.norm, 1e-6);
         errdefer last_hidden.deinit();

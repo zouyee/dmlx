@@ -343,6 +343,8 @@ pub const ThinkerAttention = struct {
         var attn_out: Array = undefined;
         if (cache) |c_ptr| {
             const kv = try c_ptr.updateAndFetch(k_rope, v_t, ctx.stream.inner);
+            defer kv.keys.deinit();
+            defer kv.values.deinit();
             attn_out = try fast_mod.scaledDotProductAttention(
                 ctx,
                 q_rope,
@@ -1056,6 +1058,7 @@ pub const ThinkerModel = struct {
         var tapped: ?Array = null;
         errdefer if (tapped) |*t| t.deinit();
 
+        const is_prefill = embeddings.shape().len >= 2 and embeddings.shape()[1] > 1;
         const ane_ptr: ?*omni_ane.OmniAneOut = if (self.ane_out != null) &self.ane_out.? else null;
         for (self.layers, 0..) |*layer, idx| {
             const cache_ptr: ?*KVCacheStrategy = if (caches) |cs| &cs[idx] else null;
@@ -1100,10 +1103,17 @@ pub const ThinkerModel = struct {
                     tapped = try ops.reshape(self.ctx, h, h.shape());
                 }
             }
+
+            // Materialize prefill activations every 8 layers so MLX does not build
+            // a single 48-layer MoE command buffer that exhausts Metal memory.
+            if (is_prefill and (idx + 1) % 8 == 0) {
+                try h.eval();
+            }
         }
 
         var h_final = h;
         var owns_final = owns_h;
+        owns_h = false;
         if (last_token_only and h.shape()[1] > 1) {
             const hs = h.shape();
             const sliced = try shape_mod.slice(
@@ -1113,14 +1123,17 @@ pub const ThinkerModel = struct {
                 &[_]i32{ hs[0], hs[1], hs[2] },
                 &[_]i32{ 1, 1, 1 },
             );
-            if (owns_h) h.deinit();
+            if (owns_final) h_final.deinit();
             h_final = sliced;
             owns_final = true;
         }
         errdefer if (owns_final) h_final.deinit();
 
         var normed = try fast_mod.rmsNorm(self.ctx, h_final, self.norm, self.cfg.thinker.rms_norm_eps);
-        if (owns_final) h_final.deinit();
+        if (owns_final) {
+            h_final.deinit();
+            owns_final = false;
+        }
         errdefer normed.deinit();
 
         var logits = try self.lm_head.apply(self.ctx, normed);

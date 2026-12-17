@@ -62,6 +62,7 @@ pub const OmniVoiceSession = struct {
     tts_pad_bf16: [1024]u16 = [_]u16{0} ** 1024,
     speaker_codec_id: u32 = 2301, // "chelsie" default
     tool_call_token_id: u32 = 151657, // "<tool_call>"
+    rope_delta: i32 = 0,
     max_reply_tokens: usize = 512,
     max_audio_frames: usize = 1500,
     cancel: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -83,7 +84,7 @@ pub const OmniVoiceSession = struct {
             .num_heads = cfg.thinker.num_key_value_heads,
             .num_kv_heads = cfg.thinker.num_key_value_heads,
             .head_dim = cfg.thinker.head_dim,
-            .max_seq_len = 2048,
+            .max_seq_len = 4096,
             .dtype = .bfloat16,
         };
         const caches = try allocator.alloc(KVCacheStrategy, cfg.thinker.num_hidden_layers);
@@ -180,6 +181,10 @@ pub const OmniVoiceSession = struct {
             try extractBf16Vec1024(ctx, tts_pad, &tts_pad_bf16);
         }
 
+        // Reset shared Thinker positional/KV-sync state for the new isolated session.
+        adapter.thinker.rope_delta = 0;
+        adapter.thinker.kv_synced_offset = std.math.maxInt(usize);
+
         return .{
             .allocator = allocator,
             .adapter = adapter,
@@ -207,6 +212,7 @@ pub const OmniVoiceSession = struct {
         self.allocator.free(self.talker_caches);
         for (self.thinker_caches) |ch| ch.deinit(self.allocator);
         self.allocator.free(self.thinker_caches);
+        _ = c.c.mlx_clear_cache();
     }
 
     pub fn requestCancel(self: *OmniVoiceSession) void {
@@ -219,6 +225,7 @@ pub const OmniVoiceSession = struct {
 
     pub fn resetConversation(self: *OmniVoiceSession) void {
         for (self.thinker_caches) |ch| ch.reset();
+        self.rope_delta = 0;
         self.adapter.thinker.rope_delta = 0;
         self.adapter.thinker.kv_synced_offset = std.math.maxInt(usize);
     }
@@ -280,6 +287,14 @@ pub const OmniVoiceSession = struct {
         callbacks: TurnCallbacks,
     ) !TurnResult {
         self.clearCancel();
+        self.adapter.thinker.rope_delta = self.rope_delta;
+        self.adapter.thinker.kv_synced_offset = std.math.maxInt(usize);
+        defer {
+            self.rope_delta = self.adapter.thinker.rope_delta;
+            self.adapter.thinker.rope_delta = 0;
+            self.adapter.thinker.kv_synced_offset = std.math.maxInt(usize);
+            _ = c.c.mlx_clear_cache();
+        }
         const cfg = self.adapter.thinker.cfg;
         const ctx = self.adapter.thinker.ctx;
         const tv = try self.adapter.ensureTalkerAndVocoder();

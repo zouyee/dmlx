@@ -875,126 +875,149 @@ pub const SpeechStream = struct {
     }
 };
 
-const AsyncWorkerState = struct {
-    allocator: std.mem.Allocator,
-    model: *const Code2WavModel,
-    thread: ?std.Thread = null,
-    // 0 = idle, 1 = pending, 2 = done, 3 = stop
-    state: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    job_frames: ?[][16]u32 = null,
-    job_skip_samples: usize = 0,
-    result_pcm: ?[]f32 = null,
-    result_err: ?anyerror = null,
+const pthread = @cImport(@cInclude("pthread.h"));
+
+/// Single persistent background worker thread for overlapped Code2Wav steady-state
+/// chunks. Keeping one thread for the lifetime of the process avoids per-turn
+/// `std.Thread.spawn` overhead and prevents MLX from leaking a new `MTLCommandQueue`
+/// per worker thread (which otherwise exhausts Apple Silicon's ~32-queue IOGPU limit).
+const SharedCode2WavWorker = struct {
+    var mu: pthread.pthread_mutex_t = .{};
+    var cond: pthread.pthread_cond_t = .{};
+    var started: bool = false;
+    // 0 = idle, 1 = pending, 2 = done
+    var state: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+    var job_allocator: std.mem.Allocator = undefined;
+    var job_model: ?*const Code2WavModel = null;
+    var job_frames: ?[][16]u32 = null;
+    var job_skip_samples: usize = 0;
+    var result_pcm: ?[]f32 = null;
+    var result_err: ?anyerror = null;
 
     const IDLE: u32 = 0;
     const PENDING: u32 = 1;
     const DONE: u32 = 2;
-    const STOP: u32 = 3;
 
-    fn workerLoop(self: *AsyncWorkerState) void {
+    fn workerLoop() void {
+        const gpu_dev = c.c.mlx_device_new_type(c.c.MLX_GPU, 0);
+        const worker_stream = c.c.mlx_stream_new_thread_unsafe(gpu_dev);
+        _ = c.c.mlx_device_free(gpu_dev);
+        _ = c.c.mlx_set_default_stream(worker_stream);
         while (true) {
-            const st = self.state.load(.acquire);
-            if (st == STOP) return;
-            if (st != PENDING) {
-                std.Thread.yield() catch {};
-                continue;
+            _ = pthread.pthread_mutex_lock(&mu);
+            while (state.load(.acquire) != PENDING) {
+                _ = pthread.pthread_cond_wait(&cond, &mu);
             }
-            const frames = self.job_frames.?;
-            const skip = self.job_skip_samples;
-            const res = self.model.decodeFrames(frames);
-            self.allocator.free(frames);
-            self.job_frames = null;
+            const alloc = job_allocator;
+            const model_ptr = job_model.?;
+            const frames = job_frames.?;
+            const skip = job_skip_samples;
+            job_frames = null;
+            _ = pthread.pthread_mutex_unlock(&mu);
 
+            var local_model = model_ptr.*;
+            local_model.ctx.stream.inner = worker_stream;
+            const res = local_model.decodeFrames(frames);
+            if (frames.len > 1) {
+                _ = c.c.mlx_clear_cache();
+            }
+            alloc.free(frames);
+
+            var out_pcm: ?[]f32 = null;
+            var out_err: ?anyerror = null;
             if (res) |full_pcm| {
-                defer self.allocator.free(full_pcm);
+                defer alloc.free(full_pcm);
                 const valid = if (skip < full_pcm.len) full_pcm[skip..] else &[_]f32{};
-                if (self.allocator.dupe(f32, valid)) |out| {
-                    self.result_pcm = out;
-                    self.result_err = null;
+                if (alloc.dupe(f32, valid)) |out| {
+                    out_pcm = out;
                 } else |err| {
-                    self.result_pcm = null;
-                    self.result_err = err;
+                    out_err = err;
                 }
             } else |err| {
-                self.result_pcm = null;
-                self.result_err = err;
+                out_err = err;
             }
-            self.state.store(DONE, .release);
+
+            _ = pthread.pthread_mutex_lock(&mu);
+            result_pcm = out_pcm;
+            result_err = out_err;
+            state.store(DONE, .release);
+            _ = pthread.pthread_cond_broadcast(&cond);
+            _ = pthread.pthread_mutex_unlock(&mu);
+        }
+    }
+
+    fn ensureStarted() !void {
+        _ = pthread.pthread_mutex_lock(&mu);
+        defer _ = pthread.pthread_mutex_unlock(&mu);
+        if (!started) {
+            const th = try std.Thread.spawn(.{}, workerLoop, .{});
+            th.detach();
+            started = true;
         }
     }
 };
 
-/// Overlapped Code2Wav vocoder stream: decodes the 2-frame first chunk synchronously
+/// Overlapped Code2Wav vocoder stream: decodes the 1-frame first chunk synchronously
 /// for minimal `first_audio` latency, then dispatches 25-frame steady-state chunks to a
-/// background worker thread so Native Metal Talker/CodePredictor decode never stalls.
+/// persistent background worker thread so Native Metal Talker/CodePredictor decode never stalls.
 pub const AsyncSpeechStream = struct {
     stream: SpeechStream,
-    worker: ?*AsyncWorkerState = null,
+    has_dispatched: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, model: *const Code2WavModel) AsyncSpeechStream {
         return .{ .stream = SpeechStream.init(allocator, model) };
     }
 
     pub fn deinit(self: *AsyncSpeechStream) void {
-        if (self.worker) |w| {
-            w.state.store(AsyncWorkerState.STOP, .release);
-            if (w.thread) |th| th.join();
-            if (w.job_frames) |jf| w.allocator.free(jf);
-            if (w.result_pcm) |pcm| w.allocator.free(pcm);
-            self.stream.allocator.destroy(w);
-            self.worker = null;
+        if (self.has_dispatched) {
+            if (self.waitIdle() catch null) |pcm| {
+                self.stream.allocator.free(pcm);
+            }
+            self.has_dispatched = false;
         }
         self.stream.deinit();
     }
 
-    fn ensureWorker(self: *AsyncSpeechStream) !*AsyncWorkerState {
-        if (self.worker) |w| return w;
-        const w = try self.stream.allocator.create(AsyncWorkerState);
-        errdefer self.stream.allocator.destroy(w);
-        w.* = .{
-            .allocator = self.stream.allocator,
-            .model = self.stream.model,
-        };
-        w.thread = try std.Thread.spawn(.{}, AsyncWorkerState.workerLoop, .{w});
-        self.worker = w;
-        return w;
-    }
-
     /// Non-blocking poll for a completed steady-state chunk.
     pub fn pollReady(self: *AsyncSpeechStream) !?[]f32 {
-        const w = self.worker orelse return null;
-        if (w.state.load(.acquire) != AsyncWorkerState.DONE) return null;
-        return self.takeDone(w);
+        if (!self.has_dispatched) return null;
+        if (SharedCode2WavWorker.state.load(.acquire) != SharedCode2WavWorker.DONE) return null;
+        return self.takeDone();
     }
 
     /// Wait until any in-flight Code2Wav job finishes and return its PCM (if any).
     /// Must be called before main-thread MLX ops so MLX is never accessed concurrently.
     pub fn waitIdle(self: *AsyncSpeechStream) !?[]f32 {
-        const w = self.worker orelse return null;
-        while (true) {
-            const st = w.state.load(.acquire);
-            if (st == AsyncWorkerState.IDLE) return null;
-            if (st == AsyncWorkerState.DONE) return self.takeDone(w);
-            std.Thread.yield() catch {};
+        if (!self.has_dispatched) return null;
+        _ = pthread.pthread_mutex_lock(&SharedCode2WavWorker.mu);
+        while (SharedCode2WavWorker.state.load(.acquire) == SharedCode2WavWorker.PENDING) {
+            _ = pthread.pthread_cond_wait(&SharedCode2WavWorker.cond, &SharedCode2WavWorker.mu);
         }
+        const st = SharedCode2WavWorker.state.load(.acquire);
+        _ = pthread.pthread_mutex_unlock(&SharedCode2WavWorker.mu);
+        if (st == SharedCode2WavWorker.DONE) return self.takeDone();
+        self.has_dispatched = false;
+        return null;
     }
 
-    fn takeDone(self: *AsyncSpeechStream, w: *AsyncWorkerState) !?[]f32 {
-        _ = self;
-        const pcm = w.result_pcm;
-        const err = w.result_err;
-        w.result_pcm = null;
-        w.result_err = null;
-        w.state.store(AsyncWorkerState.IDLE, .release);
+    fn takeDone(self: *AsyncSpeechStream) !?[]f32 {
+        _ = pthread.pthread_mutex_lock(&SharedCode2WavWorker.mu);
+        const pcm = SharedCode2WavWorker.result_pcm;
+        const err = SharedCode2WavWorker.result_err;
+        SharedCode2WavWorker.result_pcm = null;
+        SharedCode2WavWorker.result_err = null;
+        SharedCode2WavWorker.state.store(SharedCode2WavWorker.IDLE, .release);
+        _ = pthread.pthread_mutex_unlock(&SharedCode2WavWorker.mu);
+        self.has_dispatched = false;
         if (err) |e| {
-            if (pcm) |p| w.allocator.free(p);
+            if (pcm) |p| self.stream.allocator.free(p);
             return e;
         }
         return pcm;
     }
 
-    /// Push one codec frame. First chunk (2 frames) runs synchronously; subsequent
-    /// 25-frame chunks run asynchronously on the background worker thread.
+    /// Push one codec frame. First chunk (1 frame) runs synchronously; subsequent
+    /// 25-frame chunks run asynchronously on the persistent background worker thread.
     pub fn pushFrame(self: *AsyncSpeechStream, frame: [16]u32) !?[]f32 {
         try self.stream.frames.append(self.stream.allocator, frame);
         const is_first = self.stream.emitted_frames == 0;
@@ -1014,7 +1037,7 @@ pub const AsyncSpeechStream = struct {
         const ctx_frames = start - ctx_start;
         self.stream.emitted_frames = end_frame;
 
-        const w = self.ensureWorker() catch {
+        SharedCode2WavWorker.ensureStarted() catch {
             // Fallback to synchronous decode if thread spawn fails.
             const full_pcm = try self.stream.model.decodeFrames(self.stream.frames.items[ctx_start..end_frame]);
             defer self.stream.allocator.free(full_pcm);
@@ -1026,9 +1049,15 @@ pub const AsyncSpeechStream = struct {
         };
 
         const owned = try self.stream.allocator.dupe([16]u32, self.stream.frames.items[ctx_start..end_frame]);
-        w.job_frames = owned;
-        w.job_skip_samples = ctx_frames * samples_per_frame;
-        w.state.store(AsyncWorkerState.PENDING, .release);
+        _ = pthread.pthread_mutex_lock(&SharedCode2WavWorker.mu);
+        SharedCode2WavWorker.job_allocator = self.stream.allocator;
+        SharedCode2WavWorker.job_model = self.stream.model;
+        SharedCode2WavWorker.job_frames = owned;
+        SharedCode2WavWorker.job_skip_samples = ctx_frames * samples_per_frame;
+        SharedCode2WavWorker.state.store(SharedCode2WavWorker.PENDING, .release);
+        _ = pthread.pthread_cond_broadcast(&SharedCode2WavWorker.cond);
+        _ = pthread.pthread_mutex_unlock(&SharedCode2WavWorker.mu);
+        self.has_dispatched = true;
         return prev_pcm;
     }
 

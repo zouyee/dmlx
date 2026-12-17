@@ -23,9 +23,83 @@ const gpu_lock = @import("../gpu_lock.zig");
 const qwen3_omni_session = @import("../models/qwen3_omni/session.zig");
 const runtime_config = @import("../runtime_config.zig");
 const tool_calling = @import("../tool_calling.zig");
+const pthread = @cImport(@cInclude("pthread.h"));
 
 const ServerState = state_mod.ServerState;
 const RealtimeSession = session_mod.RealtimeSession;
+
+/// Dedicated persistent GPU worker thread for all `/v1/realtime` MLX turns.
+/// MLX maintains a thread-local Stream registry and never frees the underlying
+/// MTLCommandQueue on `mlx_stream_free`, so creating a stream per turn or per WS
+/// connection thread exhausts Apple Silicon's ~32-queue IOGPU limit. Pinning all
+/// Realtime turns to one persistent worker thread allocates exactly one MLX GPU
+/// stream for the lifetime of the server process.
+const OmniGpuWorker = struct {
+    const Job = struct {
+        fn_ptr: *const fn (*anyopaque, @import("mlx").c.c.mlx_stream) anyerror!void,
+        ctx: *anyopaque,
+        err: ?anyerror = null,
+        done: bool = false,
+    };
+
+    var mu: pthread.pthread_mutex_t = .{};
+    var cond: pthread.pthread_cond_t = .{};
+    var started: bool = false;
+    var active_job: ?*Job = null;
+
+    fn workerMain() void {
+        const mlx_c = @import("mlx").c.c;
+        const gpu_dev = mlx_c.mlx_device_new_type(mlx_c.MLX_GPU, 0);
+        const gpu_stream = mlx_c.mlx_stream_new_thread_unsafe(gpu_dev);
+        _ = mlx_c.mlx_device_free(gpu_dev);
+        _ = mlx_c.mlx_set_default_stream(gpu_stream);
+        while (true) {
+            _ = pthread.pthread_mutex_lock(&mu);
+            while (active_job == null) {
+                _ = pthread.pthread_cond_wait(&cond, &mu);
+            }
+            const job = active_job.?;
+            _ = pthread.pthread_mutex_unlock(&mu);
+
+            gpu_lock.lock();
+            const res = job.fn_ptr(job.ctx, gpu_stream);
+            gpu_lock.unlock();
+
+            _ = pthread.pthread_mutex_lock(&mu);
+            job.err = if (res) |_| null else |e| e;
+            job.done = true;
+            active_job = null;
+            _ = pthread.pthread_cond_broadcast(&cond);
+            _ = pthread.pthread_mutex_unlock(&mu);
+        }
+    }
+
+    fn run(
+        fn_ptr: *const fn (*anyopaque, @import("mlx").c.c.mlx_stream) anyerror!void,
+        ctx: *anyopaque,
+    ) !void {
+        var job = Job{ .fn_ptr = fn_ptr, .ctx = ctx };
+        _ = pthread.pthread_mutex_lock(&mu);
+        if (!started) {
+            const th = std.Thread.spawn(.{}, workerMain, .{}) catch |err| {
+                _ = pthread.pthread_mutex_unlock(&mu);
+                return err;
+            };
+            th.detach();
+            started = true;
+        }
+        while (active_job != null) {
+            _ = pthread.pthread_cond_wait(&cond, &mu);
+        }
+        active_job = &job;
+        _ = pthread.pthread_cond_broadcast(&cond);
+        while (!job.done) {
+            _ = pthread.pthread_cond_wait(&cond, &mu);
+        }
+        _ = pthread.pthread_mutex_unlock(&mu);
+        if (job.err) |e| return e;
+    }
+};
 
 const max_ws_payload_bytes: usize = 16 * 1024 * 1024;
 const idle_ping_interval_ns: u64 = 30 * std.time.ns_per_s;
@@ -193,6 +267,55 @@ fn runOmniRealtimeResponse(
     overrides: *const proto.ResponseCreateOverrides,
     peer_closed: *bool,
 ) !void {
+    const Args = struct {
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        state: *ServerState,
+        fd: std.posix.fd_t,
+        ws_reader: *ws.Reader,
+        session: *RealtimeSession,
+        overrides: *const proto.ResponseCreateOverrides,
+        peer_closed: *bool,
+
+        fn exec(ptr: *anyopaque, ws_gpu_stream: @import("mlx").c.c.mlx_stream) anyerror!void {
+            const a: *@This() = @ptrCast(@alignCast(ptr));
+            try runOmniRealtimeResponseOnWorker(
+                a.allocator,
+                a.io,
+                a.state,
+                a.fd,
+                a.ws_reader,
+                a.session,
+                a.overrides,
+                a.peer_closed,
+                ws_gpu_stream,
+            );
+        }
+    };
+    var args = Args{
+        .allocator = allocator,
+        .io = io,
+        .state = state,
+        .fd = fd,
+        .ws_reader = ws_reader,
+        .session = session,
+        .overrides = overrides,
+        .peer_closed = peer_closed,
+    };
+    try OmniGpuWorker.run(&Args.exec, &args);
+}
+
+fn runOmniRealtimeResponseOnWorker(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    state: *ServerState,
+    fd: std.posix.fd_t,
+    ws_reader: *ws.Reader,
+    session: *RealtimeSession,
+    overrides: *const proto.ResponseCreateOverrides,
+    peer_closed: *bool,
+    ws_gpu_stream: @import("mlx").c.c.mlx_stream,
+) !void {
     const omni_adapter = state.qwen3_omni orelse {
         proto.writeError(fd, io, allocator, "omni_model_required", "/v1/realtime requires an Omni model (e.g. Qwen3-Omni-30B-A3B-Instruct-4bit)");
         return;
@@ -209,16 +332,6 @@ fn runOmniRealtimeResponse(
     session.pending_image = null;
     defer if (turn_img) |img| allocator.free(img);
 
-    gpu_lock.lock();
-    defer gpu_lock.unlock();
-
-    // Create a thread-local GPU stream for this WebSocket worker thread and bind all Omni submodels.
-    const mlx_c = @import("mlx").c.c;
-    const gpu_dev = mlx_c.mlx_device_new_type(mlx_c.MLX_GPU, 0);
-    defer _ = mlx_c.mlx_device_free(gpu_dev);
-    const ws_gpu_stream = mlx_c.mlx_stream_new_thread_unsafe(gpu_dev);
-    defer _ = mlx_c.mlx_stream_free(ws_gpu_stream);
-    _ = mlx_c.mlx_set_default_stream(ws_gpu_stream);
     const saved_stream = omni_adapter.bindStream(ws_gpu_stream);
     defer _ = omni_adapter.bindStream(saved_stream);
 
@@ -254,6 +367,16 @@ fn runOmniRealtimeResponse(
     var prompt_ids = std.ArrayList(u32).empty;
     defer prompt_ids.deinit(allocator);
     const tokenizer = state.tokenizer_backend.asStrategy();
+
+    // Auto-reset isolated Thinker KV cache before approaching its 4096-token cap
+    // so long multi-turn Realtime sessions never overflow KV or OOM.
+    const cur_kv_len = if (os.thinker_caches.len > 0) os.thinker_caches[0].currentLen() else 0;
+    if (cur_kv_len >= 3072) {
+        std.log.info("[Realtime] auto-resetting Thinker KV cache at {d} tokens to prevent overflow/OOM", .{cur_kv_len});
+        os.resetConversation();
+        _ = @import("mlx").c.c.mlx_clear_cache();
+        session.omni_system_sent = false;
+    }
 
     if (!session.omni_system_sent) {
         var sys_buf = std.ArrayList(u8).empty;
