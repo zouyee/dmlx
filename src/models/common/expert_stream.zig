@@ -22,6 +22,7 @@
 /// - With preload (50%): ~70GB (attention + shared + 128 experts)
 /// - With stream: ~10GB (attention + shared expert + 8 active experts per step)
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("mlx").c;
 const array_mod = @import("mlx").array;
 const ops = @import("mlx").ops;
@@ -32,8 +33,51 @@ const expert_preload = @import("expert_preload.zig");
 const expert_pread = @import("expert_pread.zig");
 const lrfu_cache_mod = @import("lrfu_expert_cache.zig");
 // NOTE: expert_cache.zig and layer_prefetcher.zig kept as reference code.
-// Trust OS (no custom cache) is the default; LrfuExpertCache is enabled when
-// cache_budget_mb > 0 or DMLX_MOE_CACHE_MB > 0 for 16-24GB Macs.
+// On >=32 GB Macs, Trust OS (no custom cache) is the default unless
+// cache_budget_mb > 0 or DMLX_MOE_CACHE_MB > 0. On <=24 GB Macs,
+// `resolveAutoLrfuBudgetMb` automatically enables a bounded LrfuExpertCache
+// (overridable via DMLX_MOE_LRFU_AUTO=0 or DMLX_MOE_CACHE_MB).
+
+extern "c" fn sysctlbyname(
+    name: [*:0]const u8,
+    oldp: ?*anyopaque,
+    oldlenp: *usize,
+    newp: ?*const anyopaque,
+    newlen: usize,
+) c_int;
+
+fn detectTotalRamBytes() u64 {
+    if (builtin.os.tag != .macos) return 0;
+    var mem_bytes: u64 = 0;
+    var mem_len: usize = @sizeOf(u64);
+    if (sysctlbyname("hw.memsize", &mem_bytes, &mem_len, null, 0) != 0) return 0;
+    return mem_bytes;
+}
+
+/// Compute automatic fixed-slot LRFU expert cache budget (MB) for streaming MoE.
+/// Purely additive: returns 0 (unchanged Trust OS) on >=32 GB Macs unless explicitly set.
+/// On <=24 GB Macs, allocates ~15% of host RAM (clamped to [512, 4096] MB and >=8 slots)
+/// so Prefill->Decode `trimPhasePages` prevents macOS swap storms.
+pub fn resolveAutoLrfuBudgetMb(
+    total_ram_bytes: u64,
+    explicit_budget_mb: usize,
+    expert_size_bytes: usize,
+    auto_enabled: bool,
+) usize {
+    if (explicit_budget_mb > 0) return explicit_budget_mb;
+    if (!auto_enabled) return 0;
+    const low_ram_threshold: u64 = 24 * 1024 * 1024 * 1024;
+    if (total_ram_bytes == 0 or total_ram_bytes > low_ram_threshold) return 0;
+
+    const total_ram_mb: usize = @intCast(total_ram_bytes / (1024 * 1024));
+    const max_mb: usize = @min(@as(usize, 4096), total_ram_mb / 4);
+    const min_slots_mb: usize = if (expert_size_bytes > 0)
+        (8 * expert_size_bytes + (1024 * 1024 - 1)) / (1024 * 1024)
+    else
+        512;
+    const target_mb: usize = @max(@as(usize, 512), @max(min_slots_mb, (total_ram_mb * 15) / 100));
+    return @min(target_mb, max_mb);
+}
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -317,16 +361,30 @@ pub const ExpertStreamProvider = struct {
                     try loader.startPool(); // persistent I/O threads (flash-moe pattern)
                     std.log.info("Expert streaming: parallel pread loader initialized ({s}, {d} threads)", .{ dir, max_parallel });
 
-                    if (effective_cache_mb > 0 and loader.expert_size > 0) {
-                        const budget_bytes = effective_cache_mb * 1024 * 1024;
+                    const auto_lrfu = blk_auto: {
+                        if (std.c.getenv("DMLX_MOE_LRFU_AUTO")) |raw| {
+                            const s = std.mem.span(raw);
+                            if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) break :blk_auto false;
+                        }
+                        break :blk_auto true;
+                    };
+                    const resolved_cache_mb = resolveAutoLrfuBudgetMb(
+                        detectTotalRamBytes(),
+                        effective_cache_mb,
+                        loader.expert_size,
+                        auto_lrfu,
+                    );
+                    if (resolved_cache_mb > 0 and loader.expert_size > 0) {
+                        const budget_bytes = resolved_cache_mb * 1024 * 1024;
                         const n_slots = @max(@as(usize, 8), budget_bytes / loader.expert_size);
                         const cache = try allocator.create(lrfu_cache_mod.LrfuExpertCache);
                         errdefer allocator.destroy(cache);
                         cache.* = try lrfu_cache_mod.LrfuExpertCache.init(allocator, n_slots, loader.expert_size);
                         provider.lrfu_cache = cache;
-                        std.log.info("Expert streaming: fixed-slot LRFU protected cache enabled ({d} slots, {d}MB)", .{
+                        std.log.info("Expert streaming: fixed-slot LRFU protected cache enabled ({d} slots, {d}MB, auto={})", .{
                             n_slots,
                             (n_slots * loader.expert_size) / (1024 * 1024),
+                            effective_cache_mb == 0,
                         });
                     }
                 }
@@ -1222,6 +1280,26 @@ test "LayerExpertMeta: biases 名字与字节数" {
     };
     try std.testing.expectEqual(@as(usize, 288), meta.n_experts);
     try std.testing.expect(meta.gate_biases_name != null);
+}
+
+test "resolveAutoLrfuBudgetMb: additive low-RAM auto budget preserves >=32GB default" {
+    const gib: u64 = 1024 * 1024 * 1024;
+    const expert_sz: usize = 6 * 1024 * 1024; // 6 MB/expert
+
+    // 48 GB host (M4 Pro): unchanged Trust OS (0) unless explicitly requested.
+    try std.testing.expectEqual(@as(usize, 0), resolveAutoLrfuBudgetMb(48 * gib, 0, expert_sz, true));
+    try std.testing.expectEqual(@as(usize, 2048), resolveAutoLrfuBudgetMb(48 * gib, 2048, expert_sz, true));
+
+    // 16 GB host: auto-enables bounded LRFU cache (~2457 MB, within [512, 4096]).
+    const b16 = resolveAutoLrfuBudgetMb(16 * gib, 0, expert_sz, true);
+    try std.testing.expect(b16 >= 512 and b16 <= 4096);
+
+    // 24 GB host: auto-enables larger bounded LRFU cache (~3686 MB, <= 4096).
+    const b24 = resolveAutoLrfuBudgetMb(24 * gib, 0, expert_sz, true);
+    try std.testing.expect(b24 >= b16 and b24 <= 4096);
+
+    // Explicit opt-out via DMLX_MOE_LRFU_AUTO=0.
+    try std.testing.expectEqual(@as(usize, 0), resolveAutoLrfuBudgetMb(16 * gib, 0, expert_sz, false));
 }
 
 // ExpertCache test moved to expert_cache.zig (P2.1: cache removed from stream provider)
