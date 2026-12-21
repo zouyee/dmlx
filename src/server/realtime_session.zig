@@ -315,8 +315,19 @@ pub const RealtimeSession = struct {
                 _ = self.cancel_flag.trigger();
                 self.actions_frozen_by_speech = true;
             }
+            const max_pending_text_bytes: usize = 256 * 1024;
+            if (self.pending_text.items.len + txt.len > max_pending_text_bytes) {
+                const keep_limit = max_pending_text_bytes / 2;
+                if (self.pending_text.items.len > keep_limit) {
+                    const drop = self.pending_text.items.len - keep_limit;
+                    const rem = self.pending_text.items.len - drop;
+                    std.mem.copyForwards(u8, self.pending_text.items[0..rem], self.pending_text.items[drop..]);
+                    self.pending_text.shrinkRetainingCapacity(rem);
+                }
+            }
             if (self.pending_text.items.len > 0) try self.pending_text.append(self.allocator, '\n');
-            try self.pending_text.appendSlice(self.allocator, txt);
+            const append_slice = if (txt.len > max_pending_text_bytes) txt[txt.len - max_pending_text_bytes ..] else txt;
+            try self.pending_text.appendSlice(self.allocator, append_slice);
             if (controls_mod.normalizeChineseCommand(txt)) |canon| {
                 try self.pending_text.appendSlice(self.allocator, " [action_hint: ");
                 try self.pending_text.appendSlice(self.allocator, canon);

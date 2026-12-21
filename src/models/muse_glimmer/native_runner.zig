@@ -222,14 +222,8 @@ pub const MuseGlimmerNativeRunner = struct {
         }
         if (lctx.first_err.load(.acquire) != 0) return error.MuseNativeWeightLoadFailed;
 
-        const kv_bits: u8 = blk_bits: {
-            if (std.c.getenv("DMLX_KV_Q4")) |raw| {
-                const s = std.mem.span(raw);
-                if (!std.mem.eql(u8, s, "0") and !std.mem.eql(u8, s, "false")) break :blk_bits 4;
-            }
-            const pol_bits = runtime_config.defaultKvQuantBits();
-            break :blk_bits if (pol_bits == 16) 0 else pol_bits;
-        };
+        const pol_bits = runtime_config.defaultKvQuantBits();
+        const kv_bits: u8 = if (pol_bits == 16) 0 else pol_bits;
 
         const eng = try buildEngine(allocator, &cfg, &embed_tokens, &final_norm, if (lm_head) |*lh| lh else null, layers, kv_bits);
         errdefer muse_nv.muse_glimmer_native_destroy(eng);
@@ -264,7 +258,8 @@ pub const MuseGlimmerNativeRunner = struct {
     }
 
     pub fn configureKvQuant(self: *MuseGlimmerNativeRunner, bits: u8) void {
-        if (bits == self.full_attn_kv_bits) return;
+        const eff_bits: u8 = if (bits == 16) 0 else bits;
+        if (eff_bits == self.full_attn_kv_bits) return;
         const next_eng = buildEngine(
             self.allocator,
             &self.cfg,
@@ -272,11 +267,11 @@ pub const MuseGlimmerNativeRunner = struct {
             &self.final_norm,
             if (self.lm_head) |*lh| lh else null,
             self.layers,
-            bits,
+            eff_bits,
         ) catch return;
         muse_nv.muse_glimmer_native_destroy(self.eng);
         self.eng = next_eng;
-        self.full_attn_kv_bits = bits;
+        self.full_attn_kv_bits = eff_bits;
         self.pos = 0;
     }
 

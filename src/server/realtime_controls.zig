@@ -324,6 +324,10 @@ pub const BoundedFrameQueue = struct {
     }
 
     pub fn push(self: *BoundedFrameQueue, data: []const u8, droppable: bool) !bool {
+        if (droppable and data.len > self.max_bytes) {
+            self.dropped_frames += 1;
+            return false;
+        }
         while (self.count >= self.max_frames or self.total_bytes + data.len > self.max_bytes) {
             // Evict oldest droppable frame first; if none and incoming is droppable, drop incoming.
             var evicted = false;
@@ -340,6 +344,10 @@ pub const BoundedFrameQueue = struct {
                 if (droppable) {
                     self.dropped_frames += 1;
                     return false;
+                }
+                // Hard safety ceiling for non-droppable control/text frames under stalled clients.
+                if (self.count >= self.max_frames * 4 or self.total_bytes + data.len > self.max_bytes * 4) {
+                    return error.QueueOverflow;
                 }
                 break;
             }
@@ -540,4 +548,20 @@ test "realtime_controls: 7 SGLive safety & protocol regression cases" {
     const n_draft = proposePromptNgramDraft(&hist, 3, 5, &draft);
     try std.testing.expectEqual(@as(usize, 3), n_draft);
     try std.testing.expectEqualSlices(u32, &.{ 50, 60, 70 }, draft[0..n_draft]);
+
+    // 9. Oversized droppable frame drops itself without evicting existing valid frames,
+    //    and non-droppable overflow hits hard safety ceiling.
+    var q3 = BoundedFrameQueue.init(allocator, 2, 16);
+    defer q3.deinit();
+    try std.testing.expect(try q3.push("good_aud", true));
+    try std.testing.expect(!(try q3.push("0123456789abcdef_oversized", true)));
+    try std.testing.expectEqual(@as(usize, 1), q3.len());
+    const kept = q3.pop().?;
+    defer allocator.free(kept);
+    try std.testing.expectEqualStrings("good_aud", kept);
+
+    for (0..8) |_| {
+        _ = try q3.push("c", false);
+    }
+    try std.testing.expectError(error.QueueOverflow, q3.push("c", false));
 }

@@ -268,6 +268,7 @@ typedef struct {
     id<MTLBuffer> buf_tree_prm[MAX_BATCH_SLOTS]; // [2 * MAX_L] u32 (depths[8], anc_masks[8])
     id<MTLBuffer> buf_tau;                       // [MAX_L] f32
     id<MTLBuffer> buf_path[MAX_BATCH_SLOTS];     // [MAX_L] i32
+    id<MTLCommandBuffer> pending_commit_cb;
     int32_t last_n_slots;
     int32_t last_slot_L[MAX_BATCH_SLOTS];
     int32_t last_slot_row_off[MAX_BATCH_SLOTS];
@@ -740,9 +741,38 @@ void inkling2_native_sync(Ink2NativeEngine *eng_ptr) {
     if (!eng_ptr) return;
     @autoreleasepool {
         Ink2NativeEngineImpl *eng = (__bridge Ink2NativeEngineImpl *)eng_ptr;
+        if (eng->pending_commit_cb) {
+            [eng->pending_commit_cb waitUntilCompleted];
+            eng->pending_commit_cb = nil;
+        }
         id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
         [cb commit];
         [cb waitUntilCompleted];
+    }
+}
+
+int inkling2_native_configure_kv_quant(Ink2NativeEngine *eng_ptr, int32_t bits, int32_t max_seq) {
+    if (!eng_ptr) return -1;
+    inkling2_native_sync(eng_ptr);
+    @autoreleasepool {
+        Ink2NativeEngineImpl *eng = (__bridge Ink2NativeEngineImpl *)eng_ptr;
+        if (bits == 8) {
+            if (eng->hd != 128 || !eng->p_rel_tree_sdpa_q8) return -1;
+            const int32_t max_cap = (max_seq > 0) ? max_seq : 131072;
+            if (eng->kv_q8[0].enabled && eng->kv_q8[0].max_cap >= max_cap) return 0;
+            for (int s = 0; s < MAX_BATCH_SLOTS; ++s) {
+                dmlx_kv_hadamard_bank_destroy_res(&eng->kv_q8[s], eng->residency_set);
+                if (dmlx_kv_hadamard_bank_init(&eng->kv_q8[s], eng->dev, eng->lib, nil, eng->num_visits, eng->nkv, 128, max_cap, 1, "inkling2") != 0) {
+                    return -1;
+                }
+                dmlx_kv_hadamard_bank_add_residency(&eng->kv_q8[s], eng->residency_set);
+            }
+            return 0;
+        }
+        for (int s = 0; s < MAX_BATCH_SLOTS; ++s) {
+            dmlx_kv_hadamard_bank_destroy_res(&eng->kv_q8[s], eng->residency_set);
+        }
+        return 0;
     }
 }
 
@@ -2124,6 +2154,10 @@ int inkling2_native_commit_tree_batch(
     if (!eng_ptr || !slots || num_slots <= 0 || num_slots > MAX_BATCH_SLOTS) return -1;
     @autoreleasepool {
         Ink2NativeEngineImpl *eng = (__bridge Ink2NativeEngineImpl *)eng_ptr;
+        if (eng->pending_commit_cb) {
+            [eng->pending_commit_cb waitUntilCompleted];
+            eng->pending_commit_cb = nil;
+        }
         if (eng->last_n_slots != num_slots) return -1;
         for (int slot = 0; slot < num_slots; ++slot) {
             if (!slots[slot].path || !slots[slot].visits ||
@@ -2215,6 +2249,7 @@ int inkling2_native_commit_tree_batch(
 
         [enc endEncoding];
         [cb commit];
+        eng->pending_commit_cb = cb;
         return 0;
     }
 }

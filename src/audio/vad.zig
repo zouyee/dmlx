@@ -11,6 +11,7 @@ const ops = @import("mlx").ops;
 const shape_mod = @import("mlx").shape;
 const reduce_mod = @import("mlx").reduce;
 const safetensors_reader = @import("mlx").safetensors_reader;
+const gpu_lock = @import("../gpu_lock.zig");
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -647,19 +648,29 @@ pub const VoiceActivityDetector = struct {
             resamplePcm16To16kF32(s.allocator, pcm16_le, self.energy.cfg.sample_rate, &s.pending_16k) catch
                 return self.energy.feedPcm16(pcm16_le);
 
-            var last_ev: VadEvent = .none;
-            while (s.pending_16k.items.len >= SileroVad.chunk_samples) {
-                const prob = s.predictChunk16k(s.pending_16k.items[0..SileroVad.chunk_samples]) catch {
-                    return self.energy.feedPcm16(pcm16_le);
-                };
-                const rem = s.pending_16k.items.len - SileroVad.chunk_samples;
+            var best_ev: VadEvent = .none;
+            var consumed: usize = 0;
+            defer if (consumed > 0) {
+                const rem = s.pending_16k.items.len - consumed;
                 if (rem > 0) {
-                    std.mem.copyForwards(f32, s.pending_16k.items[0..rem], s.pending_16k.items[SileroVad.chunk_samples..]);
+                    std.mem.copyForwards(f32, s.pending_16k.items[0..rem], s.pending_16k.items[consumed..]);
                 }
                 s.pending_16k.shrinkRetainingCapacity(rem);
+            };
+            while (s.pending_16k.items.len - consumed >= SileroVad.chunk_samples) {
+                const chunk: *const [SileroVad.chunk_samples]f32 = s.pending_16k.items[consumed..][0..SileroVad.chunk_samples];
+                const prob = blk: {
+                    gpu_lock.lock();
+                    defer gpu_lock.unlock();
+                    break :blk s.predictChunk16k(chunk) catch {
+                        return self.energy.feedPcm16(pcm16_le);
+                    };
+                };
+                consumed += SileroVad.chunk_samples;
 
                 const chunk_samples: u64 = self.energy.msToSamples(32); // 512 / 16000 = 32 ms
                 const is_speech = prob >= self.energy.cfg.silero_threshold;
+                var ev: VadEvent = .none;
                 if (!self.energy.speaking) {
                     if (is_speech) {
                         self.energy.speaking = true;
@@ -667,7 +678,7 @@ pub const VoiceActivityDetector = struct {
                         self.energy.silence_samples = 0;
                         self.energy.prefetch_fired = false;
                         self.energy.utterance_peak_rms = rms;
-                        last_ev = .speech_started;
+                        ev = .speech_started;
                     }
                 } else if (is_speech) {
                     self.energy.speech_samples += chunk_samples;
@@ -690,7 +701,7 @@ pub const VoiceActivityDetector = struct {
                                 peak
                             else
                                 0.7 * self.energy.last_utterance_peak_rms + 0.3 * peak;
-                            last_ev = .speech_stopped;
+                            ev = .speech_stopped;
                         }
                     } else if (!self.energy.prefetch_fired and
                         self.energy.speech_samples >= self.energy.msToSamples(self.energy.cfg.min_speech_ms) and
@@ -698,11 +709,20 @@ pub const VoiceActivityDetector = struct {
                         !self.energy.isBackgroundSpeech())
                     {
                         self.energy.prefetch_fired = true;
-                        last_ev = .pause_prefetch;
+                        ev = .pause_prefetch;
                     }
                 }
+                // Preserve highest-priority transition across multi-chunk calls:
+                // speech_stopped > speech_started > pause_prefetch > none.
+                if (ev == .speech_stopped) {
+                    best_ev = .speech_stopped;
+                } else if (ev == .speech_started and best_ev != .speech_stopped) {
+                    best_ev = .speech_started;
+                } else if (ev == .pause_prefetch and best_ev == .none) {
+                    best_ev = .pause_prefetch;
+                }
             }
-            return last_ev;
+            return best_ev;
         }
         return self.energy.feedPcm16(pcm16_le);
     }

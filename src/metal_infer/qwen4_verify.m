@@ -833,6 +833,25 @@ void qwen4_native_destroy(Qwen4NativeEngine *eng) {
     if (!eng) return;
     @autoreleasepool {
         Qwen4NativeEngineImpl *e = (__bridge Qwen4NativeEngineImpl *)eng;
+        // Drain any in-flight async verify/commit CBs before releasing buffers or residency sets.
+        if (e->pending_enc) {
+            [e->pending_enc endEncoding];
+            e->pending_enc = nil;
+        }
+        if (e->pending_cb) {
+            [e->pending_cb commit];
+            [e->pending_cb waitUntilCompleted];
+            e->pending_cb = nil;
+        }
+        if (e->pending_commit_cb) {
+            [e->pending_commit_cb waitUntilCompleted];
+            e->pending_commit_cb = nil;
+        }
+        if (e->queue) {
+            id<MTLCommandBuffer> barrier = [e->queue commandBufferWithUnretainedReferences];
+            [barrier commit];
+            [barrier waitUntilCompleted];
+        }
         if (e->prefill_gemm) {
             dmlx_prefill_gemm_destroy(e->prefill_gemm);
             e->prefill_gemm = NULL;
@@ -865,6 +884,8 @@ static inline void flush_pending_verify(Qwen4NativeEngineImpl *e) {
     }
     if (e->pending_cb) {
         [e->pending_cb commit];
+        // Callers immediately overwrite shared input MTLBuffers via CPU memcpy.
+        [e->pending_cb waitUntilCompleted];
         e->pending_cb = nil;
     }
 }

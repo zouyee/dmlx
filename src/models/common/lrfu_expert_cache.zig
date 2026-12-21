@@ -152,7 +152,10 @@ pub const LrfuExpertCache = struct {
             .layer_idx = @intCast(layer_idx),
             .total_count = expert_ids.len,
         };
-        errdefer self.unpinPlan(&plan);
+        errdefer {
+            self.completeMissing(&plan, false);
+            self.unpinPlan(&plan);
+        }
 
         // Pass 1: lock in all resident hits first so they can never be chosen as
         // eviction victims for missing experts in the same layer.
@@ -381,4 +384,28 @@ test "LrfuExpertCache: resident/missing partition, pin protection, LRFU eviction
     try std.testing.expectEqual(@as(usize, 2), cache.stats().occupied_slots);
     // Hottest expert (1) must survive trim
     try std.testing.expect(cache.map.get(.{ .layer_idx = 0, .expert_id = 1 }) != null);
+}
+
+test "LrfuExpertCache rolls back unready map entries on partitionAndPin error" {
+    const allocator = std.testing.allocator;
+    const expert_size: usize = 4096;
+    // 2 slots total: hold 1 slot pinned, then request 2 missing experts -> fails with NoUnpinnedSlot
+    // after inserting the first missing expert into `map`.
+    var cache = try LrfuExpertCache.init(allocator, 2, expert_size);
+    defer cache.deinit();
+
+    var plan_hold = try cache.partitionAndPin(0, &[_]u32{10});
+    cache.completeMissing(&plan_hold, true);
+    // Keep expert 10 pinned so only 1 unpinned slot remains.
+    try std.testing.expectError(error.NoUnpinnedSlot, cache.partitionAndPin(0, &[_]u32{ 20, 21 }));
+    // Unready entry for 20 must have been rolled back from `map` and unpinned.
+    try std.testing.expect(cache.map.get(.{ .layer_idx = 0, .expert_id = 20 }) == null);
+    try std.testing.expectEqual(@as(usize, 1), cache.stats().pinned_slots);
+
+    cache.unpinPlan(&plan_hold);
+    // Subsequent request for 20 must treat it as a clean miss (not skipped).
+    var plan_retry = try cache.partitionAndPin(0, &[_]u32{20});
+    try std.testing.expectEqual(@as(usize, 1), plan_retry.missing_count);
+    cache.completeMissing(&plan_retry, true);
+    cache.unpinPlan(&plan_retry);
 }

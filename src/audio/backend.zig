@@ -19,7 +19,7 @@ const whisper_mod = @import("whisper.zig");
 const kokoro_mod = @import("kokoro.zig");
 const kokoro_g2p = @import("kokoro_g2p.zig");
 const mlx_audio_worker = @import("mlx_audio_worker.zig");
-const pthread = @cImport(@cInclude("pthread.h"));
+const pthread = std.c;
 
 extern "c" fn dmlx_macos_tts_synthesize_pcm24k(
     text: [*]const u8,
@@ -38,7 +38,7 @@ const TtsCacheEntry = struct {
     format: AudioFormat = .pcm,
 };
 
-var tts_cache_mu: pthread.pthread_mutex_t = .{};
+var tts_cache_mu: pthread.pthread_mutex_t = pthread.PTHREAD_MUTEX_INITIALIZER;
 var tts_cache_entries: [32]TtsCacheEntry = .{TtsCacheEntry{}} ** 32;
 var tts_cache_next: usize = 0;
 

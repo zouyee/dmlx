@@ -15,7 +15,7 @@ const std = @import("std");
 const mlx = @import("mlx");
 const gpu_lock = @import("../gpu_lock.zig");
 const g2p = @import("kokoro_g2p.zig");
-const pthread = @cImport(@cInclude("pthread.h"));
+const pthread = std.c;
 
 const Array = mlx.Array;
 const EagerContext = mlx.ops.EagerContext;
@@ -2237,7 +2237,7 @@ fn loadVoiceStyle(
 // Global lazy-loaded resident model cache (0ms warm startup)
 // ------------------------------------------------------------------
 
-var kokoro_mu: pthread.pthread_mutex_t = .{};
+var kokoro_mu: pthread.pthread_mutex_t = pthread.PTHREAD_MUTEX_INITIALIZER;
 var cached_kokoro: ?KokoroModel = null;
 var cached_kokoro_dir: [512]u8 = undefined;
 var cached_kokoro_len: usize = 0;

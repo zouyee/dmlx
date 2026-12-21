@@ -535,8 +535,9 @@ pub const Inkling2NativeRunner = struct {
             if (std.c.getenv("DMLX_INKLING2_NATIVE_Q8")) |raw| {
                 const s = std.mem.span(raw);
                 if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) break :blk_q8 false;
+                if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) break :blk_q8 true;
             }
-            break :blk_q8 true;
+            break :blk_q8 runtime_config.defaultKvQuantBits() == 8;
         };
 
         var visits: [MAX_VISITS]NativeVisitState = @splat(.{});
@@ -763,6 +764,11 @@ pub const Inkling2NativeRunner = struct {
         ink2_nv.inkling2_native_sync(self.eng);
         const want_q8 = (bits == 8);
         self.use_q8 = want_q8;
+        _ = ink2_nv.inkling2_native_configure_kv_quant(
+            self.eng,
+            if (want_q8) 8 else 16,
+            131072,
+        );
         for (&self.visits, 0..) |*v, vi| {
             v.setAffine8(&self.rt, want_q8) catch |err| {
                 std.log.warn("inkling2_native: setAffine8(visit={d}, q8={}) failed: {}", .{ vi, want_q8, err });

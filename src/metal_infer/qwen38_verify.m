@@ -235,6 +235,7 @@ typedef struct {
     id<MTLBuffer> buf_dfs_load_b;  // [8] i32
     id<MTLBuffer> buf_dfs_save_b;  // [8] i32
     id<MTLBuffer> buf_path_b;      // [8] i32
+    id<MTLCommandBuffer> pending_commit_cb;
     GdnTapeSlot gdn_tape[MAX_GDN];
 
     // Attn scratch
@@ -722,6 +723,10 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
 void qwen38_native_sync(Qwen38NativeEngine *eng_ptr) {
     if (!eng_ptr) return;
     Qwen38NativeEngineImpl *eng = (__bridge Qwen38NativeEngineImpl *)eng_ptr;
+    if (eng->pending_commit_cb) {
+        [eng->pending_commit_cb waitUntilCompleted];
+        eng->pending_commit_cb = nil;
+    }
     if (!eng->queue) return;
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
@@ -1521,6 +1526,10 @@ int qwen38_native_commit_tree(
     }
 
     @autoreleasepool {
+        if (eng->pending_commit_cb) {
+            [eng->pending_commit_cb waitUntilCompleted];
+            eng->pending_commit_cb = nil;
+        }
         memcpy([eng->buf_path contents], path, (size_t)path_len * sizeof(int32_t));
         // Retained CB: dynamic wrap_cached MTLBuffers may be rotated before async commit completes.
         id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
@@ -1590,6 +1599,7 @@ int qwen38_native_commit_tree(
 
         [enc endEncoding];
         [cb commit];
+        eng->pending_commit_cb = cb;
         // Pipelined on shared MTLCommandQueue: next verify_tree or draft_front
         // executes in-order after commit_tree with zero CPU sync stall.
     }
@@ -1626,6 +1636,10 @@ int qwen38_native_commit_tree_pair(
     }
 
     @autoreleasepool {
+        if (eng->pending_commit_cb) {
+            [eng->pending_commit_cb waitUntilCompleted];
+            eng->pending_commit_cb = nil;
+        }
         if (path_len_a > 0) memcpy([eng->buf_path contents], path_a, (size_t)path_len_a * sizeof(int32_t));
         if (path_len_b > 0) memcpy([eng->buf_path_b contents], path_b, (size_t)path_len_b * sizeof(int32_t));
         // Retained CB: dynamic wrap_cached MTLBuffers may be rotated before async commit completes.
@@ -1736,6 +1750,7 @@ int qwen38_native_commit_tree_pair(
 
         [enc endEncoding];
         [cb commit];
+        eng->pending_commit_cb = cb;
     }
     return 0;
 }

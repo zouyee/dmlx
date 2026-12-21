@@ -12,14 +12,23 @@
 //! calls; serializing GPU entry points eliminates heap corruption (`SIGTRAP`)
 //! and transient Metal OOM collisions.
 
-const pthread = @cImport(@cInclude("pthread.h"));
+const std = @import("std");
 
-var mu: pthread.pthread_mutex_t = .{};
+var mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 
 pub fn lock() void {
-    _ = pthread.pthread_mutex_lock(&mu);
+    const rc = std.c.pthread_mutex_lock(&mu);
+    std.debug.assert(rc == .SUCCESS);
 }
 
 pub fn unlock() void {
-    _ = pthread.pthread_mutex_unlock(&mu);
+    const rc = std.c.pthread_mutex_unlock(&mu);
+    std.debug.assert(rc == .SUCCESS);
+}
+
+test "gpu_lock mutual exclusion works on Darwin" {
+    lock();
+    defer unlock();
+    // Recursive trylock on a default mutex must report BUSY, never EINVAL or SUCCESS.
+    try std.testing.expectEqual(std.c.E.BUSY, std.c.pthread_mutex_trylock(&mu));
 }

@@ -25,7 +25,7 @@ const gpu_lock = @import("../gpu_lock.zig");
 const generation = @import("../generation.zig");
 const runtime_config = @import("../runtime_config.zig");
 const tool_calling = @import("../tool_calling.zig");
-const pthread = @cImport(@cInclude("pthread.h"));
+const pthread = std.c;
 
 const ServerState = state_mod.ServerState;
 const RealtimeSession = session_mod.RealtimeSession;
@@ -44,8 +44,8 @@ const OmniGpuWorker = struct {
         done: bool = false,
     };
 
-    var mu: pthread.pthread_mutex_t = .{};
-    var cond: pthread.pthread_cond_t = .{};
+    var mu: pthread.pthread_mutex_t = pthread.PTHREAD_MUTEX_INITIALIZER;
+    var cond: pthread.pthread_cond_t = pthread.PTHREAD_COND_INITIALIZER;
     var started: bool = false;
     var active_job: ?*Job = null;
 
@@ -756,9 +756,16 @@ fn runOmniRealtimeResponseOnWorker(
                     if (now_ns - self.barge_pause_start_ns >= max_barge_pause_ns) {
                         self.session.barge_in_paused = false;
                         self.session.actions_frozen_by_speech = false;
+                        self.session.vad.energy.barge_in_paused = false;
+                        self.session.vad.energy.barge_in_samples = 0;
+                        self.session.vad.energy.barge_in_quiet_samples = 0;
                         self.barge_pause_start_ns = 0;
                     } else {
+                        // Release process-wide GPU lock across pure network poll so HTTP/STT
+                        // requests are not blocked during tentative barge-in hold.
+                        gpu_lock.unlock();
                         var cev = proto.pollClientEvent(self.allocator, self.io, self.sink, self.ws_reader, 20);
+                        gpu_lock.lock();
                         defer cev.deinit(self.allocator);
                         if (cev != .would_block) {
                             handleMidStreamClientEvent(self.allocator, self.sink, self.session, &cev, &self.cancelled, self.peer_closed);

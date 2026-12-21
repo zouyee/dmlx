@@ -12,7 +12,7 @@
 //! rule engine so Kokoro works completely standalone without external tools.
 
 const std = @import("std");
-const pthread = @cImport(@cInclude("pthread.h"));
+const pthread = std.c;
 
 const EspeakInitFn = *const fn (c_int, c_int, ?[*:0]const u8, c_int) callconv(.c) c_int;
 const EspeakSetVoiceFn = *const fn ([*:0]const u8) callconv(.c) c_int;
@@ -25,7 +25,7 @@ const EspeakLib = struct {
     current_voice_zh: bool = false,
 };
 
-var espeak_mu: pthread.pthread_mutex_t = .{};
+var espeak_mu: pthread.pthread_mutex_t = pthread.PTHREAD_MUTEX_INITIALIZER;
 var espeak_checked: bool = false;
 var espeak_lib: ?EspeakLib = null;
 

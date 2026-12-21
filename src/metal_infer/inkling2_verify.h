@@ -300,6 +300,7 @@ int inkling2_native_prefill_chunk(
 );
 
 void inkling2_native_attach_ane(Ink2NativeEngine *eng, void *ane_qrg, void *ane_out);
+int inkling2_native_configure_kv_quant(Ink2NativeEngine *eng, int32_t bits, int32_t max_seq);
 
 #ifdef __cplusplus
 }

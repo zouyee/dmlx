@@ -10,7 +10,7 @@
 
 const std = @import("std");
 const runtime_config = @import("../runtime_config.zig");
-const pthread = @cImport(@cInclude("pthread.h"));
+const pthread = std.c;
 const posix = std.c;
 
 extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
@@ -218,10 +218,10 @@ pub const PersistentWorker = struct {
     }
 };
 
-var tts_mu: pthread.pthread_mutex_t = .{};
+var tts_mu: pthread.pthread_mutex_t = pthread.PTHREAD_MUTEX_INITIALIZER;
 var tts_worker: PersistentWorker = .{};
 
-var stt_mu: pthread.pthread_mutex_t = .{};
+var stt_mu: pthread.pthread_mutex_t = pthread.PTHREAD_MUTEX_INITIALIZER;
 var stt_worker: PersistentWorker = .{};
 
 fn readShebangPython(allocator: std.mem.Allocator, bin_path: []const u8) ?[]u8 {

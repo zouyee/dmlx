@@ -295,3 +295,9 @@ pub extern "c" fn inkling2_native_attach_ane(
     ane_qrg: ?*anyopaque,
     ane_out: ?*anyopaque,
 ) void;
+
+pub extern "c" fn inkling2_native_configure_kv_quant(
+    eng: *Ink2NativeEngine,
+    bits: i32,
+    max_seq: i32,
+) c_int;

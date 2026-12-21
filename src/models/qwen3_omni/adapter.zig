@@ -370,6 +370,18 @@ const Qwen3OmniNativeOnlyAdapter = struct {
         allocator.destroy(self);
     }
 
+    fn configureSpeculativeFn(ptr: *anyopaque, speculative_mtp: ?usize, max_seq_len: usize, io: std.Io) bool {
+        _ = max_seq_len;
+        _ = io;
+        const self: *Qwen3OmniNativeOnlyAdapter = @ptrCast(@alignCast(ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const depth = speculative_mtp orelse 7;
+        if (depth == 0) return false;
+        self.runner.spec.setMaxNodes(depth);
+        return true;
+    }
+
     fn configureKvQuantFn(ptr: *anyopaque, bits: u8, group_size: usize) void {
         _ = group_size;
         const self: *Qwen3OmniNativeOnlyAdapter = @ptrCast(@alignCast(ptr));
@@ -424,6 +436,7 @@ const qwen3_omni_native_only_lifecycle = generation.LifecycleOps{
     .internal_cache = true,
     .mlx_free = true,
     .stop_tokens = &Qwen3OmniAdapter.omni_stop_tokens,
+    .configureSpeculative = &Qwen3OmniNativeOnlyAdapter.configureSpeculativeFn,
     .configureKvQuant = &Qwen3OmniNativeOnlyAdapter.configureKvQuantFn,
 };
 

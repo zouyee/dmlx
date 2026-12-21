@@ -141,6 +141,21 @@ pub const ExpertPreadLoader = struct {
             self.n_layers += 1;
         }
 
+        errdefer {
+            for (0..self.n_layers) |i| {
+                if (self.layer_fds[i] != -1) {
+                    _ = std.c.close(self.layer_fds[i]);
+                    self.layer_fds[i] = -1;
+                }
+            }
+            for (0..self.max_parallel) |i| {
+                if (self.buffers[i].len > 0) {
+                    std.c.free(@ptrCast(self.buffers[i].ptr));
+                    self.buffers[i] = &.{};
+                }
+            }
+        }
+
         // flash-moe: 2MB-aligned buffers for optimal DMA (3.6x faster).
         // posix_memalign ensures SSD DMA controller transfers at full speed.
         const ALIGN_2MB = 2 * 1024 * 1024;
@@ -167,8 +182,22 @@ pub const ExpertPreadLoader = struct {
         self.pool.tasks_done = 0;
         self.pool.generation = 0;
         self.pool.shutdown = false;
+        var spawned: usize = 0;
+        errdefer {
+            _ = pthread.pthread_mutex_lock(&self.pool.mutex);
+            self.pool.shutdown = true;
+            _ = pthread.pthread_cond_broadcast(&self.pool.work_ready);
+            _ = pthread.pthread_mutex_unlock(&self.pool.mutex);
+            for (0..spawned) |j| {
+                self.pool.threads[j].join();
+            }
+            _ = pthread.pthread_cond_destroy(&self.pool.work_done);
+            _ = pthread.pthread_cond_destroy(&self.pool.work_ready);
+            _ = pthread.pthread_mutex_destroy(&self.pool.mutex);
+        }
         for (0..self.max_parallel) |i| {
             self.pool.threads[i] = try std.Thread.spawn(.{}, ioPoolWorker, .{ self, i });
+            spawned += 1;
         }
         self.pool_started = true;
         std.log.info("[ExpertPreadLoader] I/O pool started: {d} threads", .{self.max_parallel});
@@ -183,6 +212,9 @@ pub const ExpertPreadLoader = struct {
             for (0..self.max_parallel) |i| {
                 self.pool.threads[i].join();
             }
+            _ = pthread.pthread_cond_destroy(&self.pool.work_done);
+            _ = pthread.pthread_cond_destroy(&self.pool.work_ready);
+            _ = pthread.pthread_mutex_destroy(&self.pool.mutex);
             self.pool_started = false;
         }
 
@@ -293,10 +325,15 @@ pub const ExpertPreadLoader = struct {
     ) !struct { gate: Array, up: Array, down: Array, gs: ?Array, us: ?Array, ds: ?Array } {
         if (ptrs.len == 0) return error.EmptyBatch;
         const gate = try self.assembleComponentFromPtrs(ctx, 0, ptrs);
+        errdefer gate.deinit();
         const up = try self.assembleComponentFromPtrs(ctx, 2, ptrs);
+        errdefer up.deinit();
         const down = try self.assembleComponentFromPtrs(ctx, 4, ptrs);
+        errdefer down.deinit();
         const gs: ?Array = if (self.component_sizes[1] > 0) try self.assembleComponentFromPtrs(ctx, 1, ptrs) else null;
+        errdefer if (gs) |a| a.deinit();
         const us: ?Array = if (self.component_sizes[3] > 0) try self.assembleComponentFromPtrs(ctx, 3, ptrs) else null;
+        errdefer if (us) |a| a.deinit();
         const ds: ?Array = if (self.component_sizes[5] > 0) try self.assembleComponentFromPtrs(ctx, 5, ptrs) else null;
         return .{ .gate = gate, .up = up, .down = down, .gs = gs, .us = us, .ds = ds };
     }
@@ -354,10 +391,15 @@ pub const ExpertPreadLoader = struct {
         }
         const n = expert_ids.len;
         const gate = try self.assembleComponent(ctx, 0, n);
+        errdefer gate.deinit();
         const up = try self.assembleComponent(ctx, 2, n);
+        errdefer up.deinit();
         const down = try self.assembleComponent(ctx, 4, n);
+        errdefer down.deinit();
         const gs: ?Array = if (self.component_sizes[1] > 0) try self.assembleComponent(ctx, 1, n) else null;
+        errdefer if (gs) |a| a.deinit();
         const us: ?Array = if (self.component_sizes[3] > 0) try self.assembleComponent(ctx, 3, n) else null;
+        errdefer if (us) |a| a.deinit();
         const ds: ?Array = if (self.component_sizes[5] > 0) try self.assembleComponent(ctx, 5, n) else null;
         return .{ .gate = gate, .up = up, .down = down, .gs = gs, .us = us, .ds = ds };
     }

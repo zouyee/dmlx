@@ -17,7 +17,7 @@ const quantize_mod = @import("mlx").quantize;
 const qwen4_ane = @import("../../metal_infer/qwen4_ane.zig");
 const ane_split = @import("../../metal_infer/ane_split.zig");
 const q38_nv = @import("../../metal_infer/qwen38_verify.zig");
-const pthread = @cImport(@cInclude("pthread.h"));
+const pthread = std.c;
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -27,7 +27,7 @@ const max_rows: u32 = 2432;
 
 fn aneNoopDeleter(_: ?*anyopaque) callconv(.c) void {}
 
-var unpack_kernel_mu: pthread.pthread_mutex_t = .{};
+var unpack_kernel_mu: pthread.pthread_mutex_t = pthread.PTHREAD_MUTEX_INITIALIZER;
 var unpack_kernel: ?c.c.mlx_fast_metal_kernel = null;
 
 const unpack_msl =
@@ -133,7 +133,7 @@ pub const MuseAneProj = struct {
     in_dim: u32,
     out_dim: u32,
     n_layers: usize,
-    mu: pthread.pthread_mutex_t = .{},
+    mu: pthread.pthread_mutex_t = pthread.PTHREAD_MUTEX_INITIALIZER,
 
     pub fn init(
         allocator: std.mem.Allocator,

@@ -137,7 +137,7 @@ pub const NativeCalibration = struct {
 
         self.total_updates += 1;
         self.dirty = true;
-        if (self.persist_enabled and (self.total_updates % 32 == 0)) {
+        if (self.persist_enabled and (self.total_updates % 128 == 0)) {
             if (self.cache_path) |p| self.saveToFile(p);
         }
     }
@@ -354,10 +354,26 @@ pub const NativeCalibration = struct {
         }) catch return;
         defer res.deinit();
         if (res.value.version != 1) return;
-        self.prior_samples = res.value.prior_samples;
-        self.prior_p = res.value.prior_p;
-        self.cost_ms = res.value.cost_ms;
-        self.cost_samples = res.value.cost_samples;
+        self.prior_samples = @min(res.value.prior_samples, 10_000);
+        for (0..MAX_DRAFT + 1) |i| {
+            const p = res.value.prior_p[i];
+            if (std.math.isFinite(p) and p >= 0.05 and p <= 0.99) {
+                self.prior_p[i] = p;
+            }
+        }
+        for (0..MAX_BATCH) |bi| {
+            for (0..MAX_DRAFT + 1) |n| {
+                const ms = res.value.cost_ms[bi][n];
+                const cnt = res.value.cost_samples[bi][n];
+                if (cnt > 0 and std.math.isFinite(ms) and ms > 0.0 and ms <= 60_000.0) {
+                    self.cost_ms[bi][n] = ms;
+                    self.cost_samples[bi][n] = @min(cnt, 10_000);
+                } else {
+                    self.cost_ms[bi][n] = 0.0;
+                    self.cost_samples[bi][n] = 0;
+                }
+            }
+        }
     }
 };
 
@@ -481,4 +497,25 @@ test "NativeCalibration fits linear verify cost, picks throughput-optimal depth,
         const fit2 = cal2.fitLinearCost();
         try std.testing.expectEqual(@as(usize, 3), fit2.n_points);
     }
+}
+
+test "NativeCalibration parseJson rejects non-positive or out-of-range cached values" {
+    const allocator = std.testing.allocator;
+    var cal = NativeCalibration{ .allocator = allocator, .persist_enabled = false };
+    defer cal.deinit();
+
+    const poisoned =
+        \\{"version":1,"prior_samples":999999,"prior_p":[1.0,2.5,-1.0,0.6,0.5,0.4,0.3,0.2],
+        \\"cost_ms":[[-5.0,0.0,1e9,30.0,0,0,0,0],[0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0]],
+        \\"cost_samples":[[5,5,5,5,0,0,0,0],[0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0]]}
+    ;
+    cal.parseJson(poisoned);
+    // Out-of-range entries (indices 0,1,2) must be rejected and zeroed; valid entry (index 3) preserved.
+    try std.testing.expectEqual(@as(u32, 0), cal.cost_samples[0][0]);
+    try std.testing.expectEqual(@as(u32, 0), cal.cost_samples[0][1]);
+    try std.testing.expectEqual(@as(u32, 0), cal.cost_samples[0][2]);
+    try std.testing.expectEqual(@as(u32, 5), cal.cost_samples[0][3]);
+    try std.testing.expectApproxEqAbs(@as(f64, 30.0), cal.cost_ms[0][3], 1e-6);
+    try std.testing.expect(cal.prior_p[1] >= 0.05 and cal.prior_p[1] <= 0.99);
+    try std.testing.expect(cal.prior_p[2] >= 0.05 and cal.prior_p[2] <= 0.99);
 }

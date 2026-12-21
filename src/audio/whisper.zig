@@ -16,7 +16,7 @@ const mlx = @import("mlx");
 const gpu_lock = @import("../gpu_lock.zig");
 const mel_mod = @import("mel.zig");
 const tokenizer_mod = @import("../tokenizer.zig");
-const pthread = @cImport(@cInclude("pthread.h"));
+const pthread = std.c;
 
 const Array = mlx.Array;
 const EagerContext = mlx.ops.EagerContext;
@@ -1177,7 +1177,7 @@ fn parseConfig(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8) 
 // Global lazy-loaded resident model cache (0ms warm startup)
 // ------------------------------------------------------------------
 
-var whisper_mu: pthread.pthread_mutex_t = .{};
+var whisper_mu: pthread.pthread_mutex_t = pthread.PTHREAD_MUTEX_INITIALIZER;
 var cached_model: ?WhisperModel = null;
 var cached_dir_buf: [512]u8 = undefined;
 var cached_dir_len: usize = 0;

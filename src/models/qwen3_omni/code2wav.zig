@@ -1329,15 +1329,15 @@ pub const SpeechStream = struct {
     }
 };
 
-const pthread = @cImport(@cInclude("pthread.h"));
+const pthread = std.c;
 
 /// Single persistent background worker thread for overlapped Code2Wav steady-state
 /// chunks. Keeping one thread for the lifetime of the process avoids per-turn
 /// `std.Thread.spawn` overhead and prevents MLX from leaking a new `MTLCommandQueue`
 /// per worker thread (which otherwise exhausts Apple Silicon's ~32-queue IOGPU limit).
 const SharedCode2WavWorker = struct {
-    var mu: pthread.pthread_mutex_t = .{};
-    var cond: pthread.pthread_cond_t = .{};
+    var mu: pthread.pthread_mutex_t = pthread.PTHREAD_MUTEX_INITIALIZER;
+    var cond: pthread.pthread_cond_t = pthread.PTHREAD_COND_INITIALIZER;
     var started: bool = false;
     // 0 = idle, 1 = pending, 2 = done
     var state: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);

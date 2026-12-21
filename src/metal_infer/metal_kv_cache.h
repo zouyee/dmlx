@@ -111,44 +111,60 @@ static inline BOOL dmlx_kv_alloc_layer(
     out_layer->k_meta = nil;
     out_layer->v_meta = nil;
 
+    id<MTLBuffer> kd = nil, vd = nil, km = nil, vm = nil;
     switch (format) {
         case DMLX_KV_Q4_GS32: {
             size_t n_groups = (size_t)(head_dim >> 5);
             size_t q4_bytes = (size_t)n_kv_heads * (size_t)kv_cap * n_groups * 4u * sizeof(uint32_t);
             size_t sb_bytes = (size_t)n_kv_heads * (size_t)kv_cap * n_groups * 2u * sizeof(uint16_t);
-            out_layer->k_data = dmlx_alloc_shared_buf(dev, q4_bytes, res_list);
-            out_layer->v_data = dmlx_alloc_shared_buf(dev, q4_bytes, res_list);
-            out_layer->k_meta = dmlx_alloc_shared_buf(dev, sb_bytes, res_list);
-            out_layer->v_meta = dmlx_alloc_shared_buf(dev, sb_bytes, res_list);
-            return out_layer->k_data && out_layer->v_data && out_layer->k_meta && out_layer->v_meta;
+            kd = dmlx_alloc_shared_buf(dev, q4_bytes, nil);
+            vd = dmlx_alloc_shared_buf(dev, q4_bytes, nil);
+            km = dmlx_alloc_shared_buf(dev, sb_bytes, nil);
+            vm = dmlx_alloc_shared_buf(dev, sb_bytes, nil);
+            if (!kd || !vd || !km || !vm) return NO;
+            break;
         }
         case DMLX_KV_Q8_GS32: {
             size_t n_groups = (size_t)(head_dim >> 5);
             size_t q8_bytes = (size_t)n_kv_heads * (size_t)kv_cap * (size_t)head_dim * sizeof(uint8_t);
             size_t sb_bytes = (size_t)n_kv_heads * (size_t)kv_cap * n_groups * 2u * sizeof(uint16_t);
-            out_layer->k_data = dmlx_alloc_shared_buf(dev, q8_bytes, res_list);
-            out_layer->v_data = dmlx_alloc_shared_buf(dev, q8_bytes, res_list);
-            out_layer->k_meta = dmlx_alloc_shared_buf(dev, sb_bytes, res_list);
-            out_layer->v_meta = dmlx_alloc_shared_buf(dev, sb_bytes, res_list);
-            return out_layer->k_data && out_layer->v_data && out_layer->k_meta && out_layer->v_meta;
+            kd = dmlx_alloc_shared_buf(dev, q8_bytes, nil);
+            vd = dmlx_alloc_shared_buf(dev, q8_bytes, nil);
+            km = dmlx_alloc_shared_buf(dev, sb_bytes, nil);
+            vm = dmlx_alloc_shared_buf(dev, sb_bytes, nil);
+            if (!kd || !vd || !km || !vm) return NO;
+            break;
         }
         case DMLX_KV_HADAMARD_Q8: {
             size_t q8_bytes = (size_t)n_kv_heads * (size_t)kv_cap * (size_t)head_dim * sizeof(uint8_t);
             size_t sc_bytes = (size_t)n_kv_heads * (size_t)kv_cap * sizeof(uint16_t);
-            out_layer->k_data = dmlx_alloc_shared_buf(dev, q8_bytes, res_list);
-            out_layer->v_data = dmlx_alloc_shared_buf(dev, q8_bytes, res_list);
-            out_layer->k_meta = dmlx_alloc_shared_buf(dev, sc_bytes, res_list);
-            out_layer->v_meta = dmlx_alloc_shared_buf(dev, sc_bytes, res_list);
-            return out_layer->k_data && out_layer->v_data && out_layer->k_meta && out_layer->v_meta;
+            kd = dmlx_alloc_shared_buf(dev, q8_bytes, nil);
+            vd = dmlx_alloc_shared_buf(dev, q8_bytes, nil);
+            km = dmlx_alloc_shared_buf(dev, sc_bytes, nil);
+            vm = dmlx_alloc_shared_buf(dev, sc_bytes, nil);
+            if (!kd || !vd || !km || !vm) return NO;
+            break;
         }
         case DMLX_KV_BF16:
         default: {
             size_t kv_bytes = (size_t)n_kv_heads * (size_t)kv_cap * (size_t)head_dim * sizeof(uint16_t);
-            out_layer->k_data = dmlx_alloc_shared_buf(dev, kv_bytes, res_list);
-            out_layer->v_data = dmlx_alloc_shared_buf(dev, kv_bytes, res_list);
-            return out_layer->k_data && out_layer->v_data;
+            kd = dmlx_alloc_shared_buf(dev, kv_bytes, nil);
+            vd = dmlx_alloc_shared_buf(dev, kv_bytes, nil);
+            if (!kd || !vd) return NO;
+            break;
         }
     }
+    out_layer->k_data = kd;
+    out_layer->v_data = vd;
+    out_layer->k_meta = km;
+    out_layer->v_meta = vm;
+    if (res_list) {
+        if (kd) [res_list addObject:kd];
+        if (vd) [res_list addObject:vd];
+        if (km) [res_list addObject:km];
+        if (vm) [res_list addObject:vm];
+    }
+    return YES;
 }
 
 static inline void dmlx_kv_reset_layer(DmlxKvLayer *layer) {
@@ -480,15 +496,29 @@ static inline int dmlx_kv_hadamard_bank_init(
         return -1;
     }
     bank->layers = (DmlxKvHadamardLayer *)calloc((size_t)num_layers, sizeof(DmlxKvHadamardLayer));
-    if (!bank->layers) return -2;
+    if (!bank->layers) {
+        bank->p_bf16_to_q8 = nil;
+        bank->p_q8_compact = nil;
+        return -2;
+    }
 
     const int32_t eff_max = (max_cap > 0) ? max_cap : 131072;
     const int32_t init_cap = (eff_max < DMLX_KV_HADAMARD_INITIAL_CAP) ? eff_max : DMLX_KV_HADAMARD_INITIAL_CAP;
     for (int32_t i = 0; i < num_layers; ++i) {
         if (!dmlx_kv_alloc_layer(dev, DMLX_KV_HADAMARD_Q8, num_kv_heads, init_cap, head_dim, 0, res_list, &bank->layers[i].kv)) {
-            for (int32_t j = 0; j <= i; ++j) dmlx_kv_destroy_layer(&bank->layers[j].kv);
+            for (int32_t j = 0; j < i; ++j) {
+                if (res_list) {
+                    if (bank->layers[j].kv.k_data) [res_list removeObjectIdenticalTo:bank->layers[j].kv.k_data];
+                    if (bank->layers[j].kv.v_data) [res_list removeObjectIdenticalTo:bank->layers[j].kv.v_data];
+                    if (bank->layers[j].kv.k_meta) [res_list removeObjectIdenticalTo:bank->layers[j].kv.k_meta];
+                    if (bank->layers[j].kv.v_meta) [res_list removeObjectIdenticalTo:bank->layers[j].kv.v_meta];
+                }
+                dmlx_kv_destroy_layer(&bank->layers[j].kv);
+            }
             free(bank->layers);
             bank->layers = NULL;
+            bank->p_bf16_to_q8 = nil;
+            bank->p_q8_compact = nil;
             return -3;
         }
     }
