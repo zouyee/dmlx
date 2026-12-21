@@ -15,6 +15,7 @@ const ink2_loader = @import("loader.zig");
 const runtime_config = @import("../../runtime_config.zig");
 const native_df2 = @import("../qwen4/native_dflash2.zig");
 const native_spec = @import("../common/native_speculative.zig");
+const expert_residency = @import("../common/expert_residency.zig");
 const q38_nv = @import("../../metal_infer/qwen38_verify.zig");
 const qwen4_ane_mod = @import("../../metal_infer/qwen4_ane.zig");
 
@@ -587,6 +588,20 @@ pub const Inkling2NativeRunner = struct {
             };
         }
 
+        var routed_bytes: u64 = 0;
+        for (ldescs[0..MAX_PHYS]) |ld| {
+            routed_bytes += ld.gate_up_experts.w.nbytes + ld.gate_up_experts.scales.nbytes + ld.gate_up_experts.global_scale.nbytes;
+            routed_bytes += ld.down_experts.w.nbytes + ld.down_experts.scales.nbytes + ld.down_experts.global_scale.nbytes;
+        }
+        const res_plan = expert_residency.resolveForHost(rt.allocatedBytes(), routed_bytes, 0, 0);
+        if (!res_plan.pin_routed_experts) {
+            std.log.info("[inkling2_native] low-memory residency active (model={d}MB, routed={d}MB, ram={d}GB): routed experts unpinned from MTLResidencySet", .{
+                res_plan.model_bytes / (1024 * 1024),
+                res_plan.routed_expert_bytes / (1024 * 1024),
+                res_plan.total_ram_bytes / (1024 * 1024 * 1024),
+            });
+        }
+
         const desc: ink2_nv.Ink2ModelDesc = .{
             .num_physical_layers = @intCast(cfg.num_hidden_layers),
             .num_visits = @intCast(cfg.layer_visits.len),
@@ -626,6 +641,7 @@ pub const Inkling2NativeRunner = struct {
             .lm_head = lm_head.toView(),
             .layers = &ldescs,
             .runtime = @ptrCast(rt.handle),
+            .unpin_routed_experts = if (res_plan.pin_routed_experts) 0 else 1,
         };
         const eng = ink2_nv.inkling2_native_create(&desc) orelse return error.Inkling2NativeEngineCreateFailed;
 

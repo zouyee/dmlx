@@ -123,6 +123,7 @@ pub const Ink2ModelDesc = extern struct {
     lm_head: Ink2Q4View,
     layers: [*]const Ink2LayerDesc,
     runtime: ?*anyopaque = null,
+    unpin_routed_experts: i32 = 0,
 };
 
 pub const Ink2VisitStateView = extern struct {

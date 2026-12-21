@@ -91,6 +91,7 @@ typedef struct {
     Qwen4HcView final_mixer;
     Qwen4Q4View lm_head;   // [vocab_size, 2048] Q4
     const Qwen4LayerDesc *layers; // [num_layers]
+    int32_t unpin_routed_experts; // non-zero => omit routed MoE experts from MTLResidencySet (low-memory mode)
 } Qwen4ModelDesc;
 
 typedef struct {

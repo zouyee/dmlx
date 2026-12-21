@@ -711,8 +711,10 @@ Ink2NativeEngine *inkling2_native_create(const Ink2ModelDesc *desc) {
                     add_buf_residency(eng, lb->post_mlp_conv_w_bf16.buf);
                     add_buf_residency(eng, lb->router_w_f32.buf);
                     add_buf_residency(eng, lb->router_bias_f32.buf);
-                    add_nvfp4_residency(eng, lb->gate_up_experts);
-                    add_nvfp4_residency(eng, lb->down_experts);
+                    if (!desc->unpin_routed_experts) {
+                        add_nvfp4_residency(eng, lb->gate_up_experts);
+                        add_nvfp4_residency(eng, lb->down_experts);
+                    }
                     if (lb->has_msg_gates) {
                         add_buf_residency(eng, lb->qkv_msg_gates.down_proj.buf);
                         add_buf_residency(eng, lb->qkv_msg_gates.gate_proj.buf);

@@ -21,6 +21,7 @@ const state_mod = @import("native_state.zig");
 const ple_mod = @import("ple.zig");
 const df2_mod = @import("native_dflash2.zig");
 const native_spec = @import("../common/native_speculative.zig");
+const expert_residency = @import("../common/expert_residency.zig");
 const prefix_mod = @import("native_prefix.zig");
 
 const MetalRuntime = rt_mod.MetalRuntime;
@@ -165,6 +166,20 @@ pub const Qwen4NativeRunner = struct {
         var layer_descs: [40]qwen4_nv.Qwen4LayerDesc = undefined;
         var model_desc: qwen4_nv.Qwen4ModelDesc = undefined;
         self.weights.fillModelDesc(tap_ids, &layer_descs, &model_desc);
+        var routed_bytes: u64 = 0;
+        for (layer_descs[0..@intCast(model_desc.num_layers)]) |ld| {
+            routed_bytes += ld.sw_gate_up.w.nbytes + ld.sw_gate_up.scales.nbytes + ld.sw_gate_up.biases.nbytes;
+            routed_bytes += ld.sw_down.w.nbytes + ld.sw_down.scales.nbytes + ld.sw_down.biases.nbytes;
+        }
+        const res_plan = expert_residency.resolveForHost(self.rt.allocatedBytes(), routed_bytes, 0, 0);
+        model_desc.unpin_routed_experts = if (res_plan.pin_routed_experts) 0 else 1;
+        if (!res_plan.pin_routed_experts) {
+            std.log.info("[qwen4_native] low-memory residency active (model={d}MB, routed={d}MB, ram={d}GB): routed experts unpinned from MTLResidencySet", .{
+                res_plan.model_bytes / (1024 * 1024),
+                res_plan.routed_expert_bytes / (1024 * 1024),
+                res_plan.total_ram_bytes / (1024 * 1024 * 1024),
+            });
+        }
 
         self.eng = qwen4_nv.qwen4_native_create(&model_desc) orelse return error.Qwen4NativeEngineCreateFailed;
         errdefer qwen4_nv.qwen4_native_destroy(self.eng);
@@ -205,6 +220,13 @@ pub const Qwen4NativeRunner = struct {
         var layer_descs: [40]qwen4_nv.Qwen4LayerDesc = undefined;
         var model_desc: qwen4_nv.Qwen4ModelDesc = undefined;
         self.weights.fillModelDesc(df2.cfg.target_layer_ids[0..df2.cfg.target_layer_count], &layer_descs, &model_desc);
+        var routed_bytes: u64 = 0;
+        for (layer_descs[0..@intCast(model_desc.num_layers)]) |ld| {
+            routed_bytes += ld.sw_gate_up.w.nbytes + ld.sw_gate_up.scales.nbytes + ld.sw_gate_up.biases.nbytes;
+            routed_bytes += ld.sw_down.w.nbytes + ld.sw_down.scales.nbytes + ld.sw_down.biases.nbytes;
+        }
+        const res_plan = expert_residency.resolveForHost(self.rt.allocatedBytes(), routed_bytes, 0, 0);
+        model_desc.unpin_routed_experts = if (res_plan.pin_routed_experts) 0 else 1;
         self.eng = qwen4_nv.qwen4_native_create(&model_desc) orelse return error.Qwen4NativeEngineCreateFailed;
         self.configureKvQuant(self.kv_quant_bits);
         if (self.ane_inited) {

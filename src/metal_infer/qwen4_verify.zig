@@ -82,6 +82,7 @@ pub const Qwen4ModelDesc = extern struct {
     final_mixer: Qwen4HcView,
     lm_head: Qwen4Q4View,
     layers: [*]const Qwen4LayerDesc,
+    unpin_routed_experts: i32 = 0,
 };
 
 pub const Qwen4GdnStateView = extern struct {

@@ -131,6 +131,7 @@ typedef struct {
     Ink2Q4View lm_head;                  // [vocab_size, H] affine 4-bit GS=64
     const Ink2LayerDesc *layers;         // [num_physical_layers]
     void *runtime;                       // optional DmlxMetalRuntime*: reuse device/queue
+    int32_t unpin_routed_experts;        // non-zero => omit routed MoE experts from MTLResidencySet (low-memory mode)
 } Ink2ModelDesc;
 
 typedef struct {

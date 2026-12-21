@@ -676,8 +676,9 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
             }
             lb->router_w_t = wrap_ptr(dev, ld->router_w_t.ptr, ld->router_w_t.nbytes, w_rl);
             if (!lb->router_w_t.buf) return NULL;
-            if (wrap_q4(dev, &ld->sw_gate_up, &lb->sw_gate_up, w_rl) != 0) return NULL;
-            if (wrap_q4(dev, &ld->sw_down, &lb->sw_down, w_rl) != 0) return NULL;
+            NSMutableArray *exp_rl = desc->unpin_routed_experts ? nil : w_rl;
+            if (wrap_q4(dev, &ld->sw_gate_up, &lb->sw_gate_up, exp_rl) != 0) return NULL;
+            if (wrap_q4(dev, &ld->sw_down, &lb->sw_down, exp_rl) != 0) return NULL;
             if (wrap_q4(dev, &ld->sh_gate_up, &lb->sh_gate_up, w_rl) != 0) return NULL;
             if (wrap_q4(dev, &ld->sh_down, &lb->sh_down, w_rl) != 0) return NULL;
         }
