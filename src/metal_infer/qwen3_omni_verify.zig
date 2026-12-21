@@ -62,6 +62,7 @@ pub const Qwen3OmniNativeEngine = opaque {};
 
 pub extern fn qwen3_omni_native_create(desc: *const Qwen3OmniModelDesc) ?*Qwen3OmniNativeEngine;
 pub extern fn qwen3_omni_native_destroy(eng: ?*Qwen3OmniNativeEngine) void;
+pub extern fn qwen3_omni_native_configure_kv_quant(eng: ?*Qwen3OmniNativeEngine, bits: i32, max_seq: i32) c_int;
 pub extern fn qwen3_omni_native_decode_step(
     eng: *Qwen3OmniNativeEngine,
     token_id: u32,
@@ -91,6 +92,16 @@ pub extern fn qwen3_omni_native_decode_batch(
     sync_prefill_kv: i32,
     kv_views: [*]const Qwen3OmniKvView,
     out_logits_bf16: *anyopaque,
+) c_int;
+pub extern fn qwen3_omni_native_prefill_chunk(
+    eng: *Qwen3OmniNativeEngine,
+    S: i32,
+    token_ids: [*]const u32,
+    start_pos: i32,
+    compute_last_logits: i32,
+    kv_views: [*]const Qwen3OmniKvView,
+    out_last_token_id: ?*u32,
+    out_last_logits_bf16: ?*anyopaque,
 ) c_int;
 
 pub const Qwen3OmniTalkerLayerDesc = extern struct {

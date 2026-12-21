@@ -21,7 +21,7 @@ const metrics_mod = @import("metrics.zig");
 const sse_mod = @import("sse.zig");
 const tool_calling_mod = @import("../tool_calling.zig");
 const openai_mod = @import("openai.zig");
-const inkling_output = @import("inkling_output.zig");
+const structured_output = @import("structured_output.zig");
 const streaming_mod = @import("streaming.zig");
 
 const ServerConfig = config_mod.ServerConfig;
@@ -719,7 +719,7 @@ pub fn handleAnthropicMessages(
             .qwen => "<tool_call>",
             .llama => "<|python_tag|>",
             .deepseek => "<|tool|>",
-            .inkling, .unknown => null,
+            .muse_glimmer, .inkling, .unknown => null,
         } else null;
         var emitter = AnthropicStreamEmitter.init(allocator, &sse, tool_marker);
         defer emitter.deinit();
@@ -747,8 +747,8 @@ pub fn handleAnthropicMessages(
         var qwen_think_hold = std.ArrayList(u8).empty;
         defer qwen_think_hold.deinit(allocator);
         var qwen_strip_nl = false;
-        var inkling = inkling_output.Splitter.init(allocator);
-        defer inkling.deinit();
+        var structured = structured_output.StructuredSplitter.initForFamily(allocator, family);
+        defer if (structured) |*sp| sp.deinit();
 
         while (true) {
             const event = req_state.completion.waitForToken(io) catch {
@@ -763,19 +763,21 @@ pub fn handleAnthropicMessages(
                         ping_future.cancel(io);
                         ping_running = false;
                     }
-                    if (family == .inkling) {
-                        const r0 = inkling.reasoning.items.len;
-                        const c0 = inkling.content.items.len;
-                        try inkling.feed(e.token_text);
-                        if (e.is_final) try inkling.finish();
-                        if (inkling.reasoning.items.len > r0) {
-                            emitter.emitThinkingDelta(inkling.reasoning.items[r0..]) catch {
+                    if (structured) |*sp| {
+                        const r0 = sp.reasoning().len;
+                        const c0 = sp.content().len;
+                        try sp.feed(e.token_text);
+                        if (e.is_final) try sp.finish();
+                        const r = sp.reasoning();
+                        const cont = sp.content();
+                        if (r.len > r0) {
+                            emitter.emitThinkingDelta(r[r0..]) catch {
                                 streaming_mod.abortStream(io, req_state, allocator);
                                 return;
                             };
                         }
-                        if (inkling.content.items.len > c0) {
-                            emitter.feedContent(inkling.content.items[c0..]) catch {
+                        if (cont.len > c0) {
+                            emitter.feedContent(cont[c0..]) catch {
                                 streaming_mod.abortStream(io, req_state, allocator);
                                 return;
                             };
@@ -836,21 +838,25 @@ pub fn handleAnthropicMessages(
                             };
                         }
                     }
-                } else if (e.is_final and family == .inkling) {
-                    const r0 = inkling.reasoning.items.len;
-                    const c0 = inkling.content.items.len;
-                    try inkling.finish();
-                    if (inkling.reasoning.items.len > r0) {
-                        emitter.emitThinkingDelta(inkling.reasoning.items[r0..]) catch {
-                            streaming_mod.abortStream(io, req_state, allocator);
-                            return;
-                        };
-                    }
-                    if (inkling.content.items.len > c0) {
-                        emitter.feedContent(inkling.content.items[c0..]) catch {
-                            streaming_mod.abortStream(io, req_state, allocator);
-                            return;
-                        };
+                } else if (e.is_final) {
+                    if (structured) |*sp| {
+                        const r0 = sp.reasoning().len;
+                        const c0 = sp.content().len;
+                        try sp.finish();
+                        const r = sp.reasoning();
+                        const cont = sp.content();
+                        if (r.len > r0) {
+                            emitter.emitThinkingDelta(r[r0..]) catch {
+                                streaming_mod.abortStream(io, req_state, allocator);
+                                return;
+                            };
+                        }
+                        if (cont.len > c0) {
+                            emitter.feedContent(cont[c0..]) catch {
+                                streaming_mod.abortStream(io, req_state, allocator);
+                                return;
+                            };
+                        }
                     }
                 }
                 if (e.is_final) {
@@ -885,7 +891,7 @@ pub fn handleAnthropicMessages(
         }
         emitter.finish(
             family,
-            if (family == .inkling) inkling.tool.items else null,
+            if (structured) |*sp| sp.tool() else null,
             stop_reason,
             prompt_tokens.len,
             req_state.cached_prompt_tokens,
@@ -937,14 +943,15 @@ pub fn handleAnthropicMessages(
     defer blocks.deinit(allocator);
     // Inkling: thinking blocks are dropped from the text block; invoke
     // blocks feed the tool parser.
-    var inkling = openai_mod.InklingSplit.init(allocator);
-    defer inkling.deinit();
+    var structured_ns = structured_output.StructuredSplitter.initForFamily(allocator, family);
+    defer if (structured_ns) |*sp| sp.deinit();
     var text_out: []const u8 = all_text.items;
     var tool_text: []const u8 = all_text.items;
-    if (family == .inkling) {
-        try inkling.run(all_text.items, true);
-        text_out = inkling.content.items;
-        tool_text = inkling.splitter.tool.items;
+    if (structured_ns) |*sp| {
+        try sp.feed(all_text.items);
+        try sp.finish();
+        text_out = sp.content();
+        tool_text = sp.tool();
     } else if (family == .qwen) {
         if (!qwen_thinking_off) {
             if (std.mem.indexOf(u8, all_text.items, "</think>")) |p| {
@@ -980,7 +987,7 @@ pub fn handleAnthropicMessages(
     }
     if (blocks.items.len == 0) {
         try blocks.append(allocator, .{ .text = text_out });
-    } else if (family == .inkling and text_out.len > 0) {
+    } else if ((family == .inkling or family == .muse_glimmer) and text_out.len > 0) {
         try blocks.insert(allocator, 0, .{ .text = text_out });
     }
 

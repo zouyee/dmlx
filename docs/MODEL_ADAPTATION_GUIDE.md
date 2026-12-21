@@ -6,42 +6,53 @@ Read this together with [docs/AGENT_E2E_OPTIMIZATION.md](AGENT_E2E_OPTIMIZATION.
 
 ---
 
-## 0. Shared Primitives (Reuse First)
+## 0. Shared Zero-MLX Primitives (Reuse First)
 
-Before writing new model or Metal code, reuse the shared building blocks already validated across Qwen4, Qwen3.8, and Inkling-2-Mini:
+`dmlx` uses **Scheme A (thin `.m`/`.metal` shared runtime + Zig high-level orchestration)** with **zero MLX dependency** on all flagship text, MoE, and multimodal paths. Before writing new model or Metal code, reuse the shared building blocks:
 
 | Layer | File | What It Provides |
 | --- | --- | --- |
-| Adapter shell | `src/models/<arch>_adapter.zig` + `src/model_registry.zig` | Keep `model_registry.zig` as a thin architecture router; put VTable/MTP adapters in a dedicated `<arch>_adapter.zig` |
-| Two-segment KV | `src/models/two_seg_kv.zig` | Zero-copy read-only shared prefix KV + mutable private tail KV (`TwoSegKv`, `retainArray`, `materialize`) |
-| Speculative / DFlash2 | `src/models/speculative_common.zig` | `resolveDrafterDir`, `selectVocabSplit`, `exportDFlash2Rings`, `createDFlash2NativeEngine`, `observeDFlash2Decode`, `resolveAgentPrefixBoundary` |
-| Engine loops | `src/engine/engine_speculative.zig`, `src/engine/engine_pair_batch.zig` | Model-agnostic single-request chain/tree speculation and dual-request Pair-Batch execution |
-| Metal host helpers | `src/metal_infer/metal_common.h` | Unified `dmlx_compile_library` (macOS 15+ `mathMode` / `fastMathEnabled`), device/queue helpers |
-| MSL kernels | `src/metal_infer/metal_kernels_common.h` | Shared two-segment KV addressing, reductions, SplitMix64, Argmax & Top-K keyed Gumbel-Max samplers, `DMLX_Q4_HALF_MMA_STEP`, and `dmlx_q4_bf16_qmm_tile_impl<NT, NC>` |
+| Metal runtime | `src/metal_infer/metal_runtime.{h,m,zig}` | Single shared `DmlxMetalRuntime` (`MTLDevice`, `MTLCommandQueue`, `MTLResidencySet`, RAM budget guard, 16 KiB aligned `DmlxBuf`, async blit clear, `DMLX_PREFILL_MAX_CHUNK=256`, `DMLX_MOE_PREFILL_MAX_CHUNK=2432`, `dmlx_rt_prefill_gemm64_enabled`) |
+| Adaptive config | `src/runtime_config.zig` | Single source of truth for hardware-adaptive Mac unified-RAM policies: `prefillChunkSizeForMoe` (`<=18 GB -> 512`, `<44 GB -> 1152`, `>=44 GB -> 2304` symmetric `1152+1152` ANE buckets; dense `<=18 GB -> 128`, `>=24 GB -> 256`), `anePrefillEnabled` (`DMLX_ANE=0` opt-out), `specMaxBatchSlots`, `specBatchNodes`, `wiredLimit`, `metalTimeoutMs` |
+| Shared prefill GEMM & ANE | `src/metal_infer/metal_prefill_gemm.{h,m}`, `src/metal_infer/qwen4_ane.{h,m}` | Shared FP16 `simdgroup_matrix<half, 8, 8>` `BM=64×BN=64` prefill GEMM (`dmlx_prefill_gemm_encode_q4_g64`, `_q4_g64_f16`, `_bf16`) with branchless `0x64006400u` `half2` magic-bias Q4 dequant; zero-MLX resident ANE offload (`qwen4_ane_pack_buf`, `_pack_buf_f16`, `_output_buf`, `_output_stride` in fp16 elements) |
+| Weight loader | `src/native_loader/safetensors.zig` | Zero-MLX `TensorIndex` + thread-safe `FdPool` (`F_NOCACHE`) + 4-thread parallel `preadInto` / `loadConcatAxis0Into` / `loadAsF32Into` supporting Q4 / BF16 / F32 weights |
+| VTable contract | `src/generation.zig` + `src/models/<arch>/adapter.zig` + `src/model_registry.zig` | Thin router in `model_registry.zig`; every model exposes `NativeDecodeOps` (`reset`, `forward`, optional `stepSpeculative`) + `LifecycleOps` (`internal_cache = true`, `mlx_free = true`, `configureKvQuant`, `stop_tokens`) + optional `VisionOps` / `RealtimeOps` |
+| Multimodal encoder | `src/metal_infer/multimodal_native.{h,m,zig}` | Shared single-CB Metal encoder (`MmContext` on `DmlxMetalRuntime`) for Vision & Audio towers: 32×32 `simdgroup_matrix` GEMM, LayerNorm/RMSNorm, overflow-safe GELU/SiLU/SwiGLU, half-split & interleaved 2D RoPE, block/`cu_seqlens` non-causal MHA, Conv2d s2p1 GELU |
+| Pluggable Metal KV | `src/metal_infer/metal_kv_cache.h`, `src/metal_infer/metal_kv_kernels.h` | Format-agnostic Native Metal KV interface (`DmlxKvLayer`, `DmlxKvPipelines`, `DMLX_KV_BF16`, `DMLX_KV_Q4_GS32` 3.2× smaller, `DMLX_KV_Q8_GS32` 1.78× smaller) with fused FlashDecoding Stage 1 and dynamic capacity doubling (`dmlx_kv_ensure_capacity`) |
+| Native PrefixCache | `src/models/qwen4/native_prefix.zig` (pattern) | 2-slot host-memory LRU prefix store (latest turn + system prompt pinned via `findAgentPrefixBoundary`), zero IOGPU wired budget |
+| Structured output | `src/server/structured_output.zig` | Unified streaming/non-streaming `StructuredSplitter` across `/v1/chat/completions`, `/v1/responses`, and `/v1/messages` |
+| Speculative / DFlash2 | `src/models/common/native_speculative.zig`, `src/metal_infer/dflash2_native.{h,m,zig}`, `src/models/qwen4/native_dflash2.zig` | Model-agnostic `NativeSpecPlanner` (`DualSam` zero-weight bypass/tree grafting + `AdaptiveDraftController` + pluggable `stepTree` interface) and zero-MLX DFlash2 drafter (`initWithTargetSpec`, independent `MTLCommandQueue` overlap) |
+| Metal host & MSL helpers | `src/metal_infer/metal_common.h`, `src/metal_infer/metal_kernels_common.h` | `dmlx_compile_library`, `dmlx_wrap_ptr`, `MTLResidencySet`, reductions, SplitMix64, Argmax & keyed Gumbel-Max samplers, `DMLX_Q4_HALF_MMA_STEP`, `dmlx_q4_bf16_qmm_tile_impl<NT, NC>` |
 
 ---
 
-## 1. End-to-End Bring-Up Sequence (Recommended Order)
+## 1. End-to-End Bring-Up Sequence (Zero-MLX Scheme A)
 
-Bring up every new model in **4 incremental, verifiable stages** — never jump to custom Metal/ANE kernels before Stage 1 passes token-for-token parity against MLX/PyTorch reference!
+Bring up every new model in **4 incremental, verifiable stages** directly on `DmlxMetalRuntime` — do not introduce MLX dependencies on new models:
 
-### Stage 1: Correctness-First MLX Reference Path
+### Stage 1: Zero-MLX Runner & Toy-Tensor Correctness
 1. **Architecture detection & registry (`src/model_registry.zig`)**:
    - Inspect `config.json` (`architectures`, `model_type`, `text_config`, `quantization`, `tie_word_embeddings`).
-   - Add a loader entry in `detectArchitecture` / `loadModelVTable` producing a `generation.ModelVTable`.
-2. **Weight loader (`src/models/<arch>_loader.zig`)**:
-   - Use `safetensors_reader` + index caching (`Loaded index from cache`).
-   - Handle MLX 4-bit/8-bit affine quantized weights (`weight`, `scales`, `biases`, `group_size`, `bits`) and optional unquantized norms/biases/embeddings.
-   - For huge embedding/PLE tables (e.g., Qwen4 11.5 GB PLE), prefer `pread` streaming over loading the full table into wired GPU RAM to keep RSS `< 10 GB`.
-3. **Forward pass & KV cache (`src/models/<arch>.zig`)**:
-   - Implement pre-allocated KV slabs (doubling capacity, in-place slice update — zero `concatenateAxis` copies in decode).
-   - For hybrid linear-attention + full-attention models (e.g., Qwen3.8 / Qwen4 GDN + FullAttn), keep fixed-size recurrent/conv states for linear layers and dynamic slabs only for full-attention layers.
-   - Verify **bitwise/top-1 parity** against `mlx-lm` on a 32-token greedy prompt before optimizing.
+   - Register the architecture in `model_registry` and `supported_architectures`, delegating to `src/models/<arch>/adapter.zig`.
+2. **Parallel zero-MLX weight loader (`src/models/<arch>/native_runner.zig`)**:
+   - Open shards via `native_loader/safetensors.zig` (`buildIndex` + `FdPool`), allocate weight buffers via `DmlxMetalRuntime.allocBuf`, and load transformer layers with **4-thread parallelism** (`std.Thread.spawn`).
+   - Support Q4 (`weight`/`scales`/`biases`) and, when applicable (e.g., dense norms, BF16/F32 checkpoints, toy-tensor CI), BF16/F32 weight views.
+   - For huge embedding/PLE tables (e.g., Qwen4 11.5 GB PLE), stream via `pread` to keep idle RSS `< 12 GB`.
+3. **Single-CB Native Metal engine (`src/metal_infer/<arch>_verify.{h,m,zig}`)**:
+   - Reuse the caller's `DmlxMetalRuntime` (`dmlx_rt_device` / `dmlx_rt_queue`) instead of calling `MTLCreateSystemDefaultDevice()`.
+   - Embed `DmlxKvLayer` + `DmlxKvPipelines` (`metal_kv_cache.h`) for full-attention layers (default `Q8_GS32`, supporting `Q4_GS32` and `BF16` via `LifecycleOps.configureKvQuant`); keep sliding-window and linear/GDN recurrent states fixed-size.
+   - Expose `ModelVTable.native_decode` (`NativeDecodeOps`) + `LifecycleOps{ .internal_cache = true, .mlx_free = true, .configureKvQuant = ..., .stop_tokens = ... }`.
+   - Add a self-contained **toy-safetensors unit test** in `native_runner.zig` (register in `src/tests.zig`) verifying deterministic forward + reset with zero external weights, then verify greedy parity against upstream reference on real weights when available.
+4. **Multimodal towers (`src/vision/<arch>_vit_native.zig` / `audio_tower_native.zig`)**:
+   - Build Vision / Audio encoders on `multimodal_native.zig` (`MmContext`) sharing the same `DmlxMetalRuntime`, executing the full encoder stack in one `MTLCommandBuffer`.
 
 ### Stage 2: Serving Protocol, Chat Template & Tool-Call Wiring
-1. **Chat template & thinking parser (`src/server/chat_template.zig`, `src/server/openai.zig`)**:
-   - Verify exact special token IDs (`<|im_start|>`, `<|im_end|>`, `<think>`, `</think>`, `<tool_call>`, `</tool_call>`, EOS/stop IDs) from `tokenizer_config.json`.
-   - Support `DMLX_CHAT_REASONING_EFFORT=low` (and avoid forcing empty thinking by default on coding agents).
+1. **Chat template, structured output & VTable lifecycle (`src/tokenizer/chat_template.zig`, `src/server/structured_output.zig`, `src/server/openai.zig`)**:
+   - Register the template in `ChatTemplate.fromModelConfig` and declare EOS/EOT IDs on `LifecycleOps.stop_tokens` instead of adding `arch_name` branches to `src/server/state.zig`.
+   - For multi-recipient or control-token outputs (e.g., Inkling2, Muse Glimmer `to=self`/`to=commentary`/`to=user`/`to=<tool>`), add a variant to `StructuredSplitter` so `/v1/chat/completions`, `/v1/responses`, and `/v1/messages` share one parser.
+   - For multimodal vision models, add a `VisionBlockFormat` variant in `src/vision_prompt.zig`, enforce the model's patch budget (e.g., `MAX_VISION_PATCHES = 4096` for Muse Glimmer), and ensure template escaping preserves trusted media placeholder tokens.
+   - Support unified reasoning controls (`reasoning_effort`, OpenRouter `reasoning.effort`, `chat_template_kwargs.reasoning_effort`/`reasoning_strength` via `openai.resolveReasoningEffort`) and pass `reasoning_content` through multi-turn history.
+   - For full-duplex `/v1/realtime` models, implement `ModelVTable.realtime` (`RealtimeOps`) instead of adding concrete model pointers to `ServerState` or `RealtimeSession`.
 2. **Prefix caching (`src/model_registry.zig`)**:
    - Implement `snapshotState` / `restoreState` covering **all** mutable layer states (KV slabs + conv/SSM recurrent states + QSA/indexer states) using lazy cloning + a single batched `mlx_eval(vec)`.
    - Wire the **hash-keyed disk-backed 2-slot PrefixCache** (`prefix_snap` for latest turn + `sys_prefix_snap` pinned via shared `findAgentPrefixBoundary` at the 2nd-to-last `<|im_end|>` capturing system + developer prompts) plus `live_tokens` tracking for zero-copy live-state multi-turn continuation.
@@ -62,7 +73,7 @@ Bring up every new model in **4 incremental, verifiable stages** — never jump 
    - Ensure `src/server.zig` preloads `ops_mtp.enable()` and `accept_gpu.precompileKernels()` before `acceptLoop` so Request 1 has zero drafter-init `queue_ms`.
 
 ### Stage 4: Apple Silicon Performance Engineering (Mandatory Native Metal + ANE)
-Every production model + drafter in `dmlx` must follow the **Native Metal + ANE** architecture (MLX is used only for Stage 1 correctness bring-up, weight loading, and cold-path fallback — never on the steady-state decode/verify/draft hot path):
+Every production model, multimodal tower, and drafter in `dmlx` runs end-to-end on the **Zero-MLX Native Metal (`DmlxMetalRuntime`) + ANE** stack:
 
 1. **Native Metal single-CB target verify & pair verify (`src/metal_infer/<arch>_verify.m`)**:
    - Fuse the entire verify pass (`L = 2..8` solo and `4 + 4 = 8` weight-shared pair) into a **single `MTLCommandBuffer`**, eliminating MLX graph/dispatch overhead.
@@ -76,7 +87,9 @@ Every production model + drafter in `dmlx` must follow the **Native Metal + ANE*
    - **Sparse/QSA attention**: Reuse `block_k` across 8 heads/rows and register-cache top-k indices (`NSPLIT=8`, not `16`). Keep fine-grained 4-token sparse block reads L1-cached and barrier-free (adding per-block `threadgroup_barrier`s on 4-token blocks regresses 8K decode by `-14%`).
    - Expose `final_normed_bf16` (shared Metal buffer) so sampled rounds can lazily run `lm_head` without re-running the backbone, and gate `p_lm_s1/s2` behind `!inp->skip_argmax`.
    - Overlap async host/pread PLE prep (`ple_prep_cb`) with Layer 0 GPU execution when PLE/disk-backed tables are present.
-   - **Build-cache note**: When modifying embedded MSL headers (`src/metal_infer/*_kernels.h`), `touch` the including `.m` file so Zig's build cache reliably recompiles the kernel string.
+   - **Shared GQA Decode FlashDecoding (`src/metal_infer/metal_gqa_decode.h` / `.m`)**: Do not hand-write per-model GQA decode attention kernels without KV head sharing or Split-K. Call `dmlx_gqa_decode_encode_bf16` (supports `head_dim ∈ {128, 256}`, `gqa_group ∈ 1..8`) or `dmlx_gqa_decode_encode_q8` (`head_dim = 128`, Hadamard+INT8 with fused inverse WHT128) so all Q heads in a GQA group share 1 cooperative KV load and saturate GPU cores at 2K–64K contexts.
+   - **Deterministic small-batch MoE routing**: When a prefill MoE kernel branches between MMA and scalar/vector paths by tile size (e.g., `cnt >= 5` vs `cnt <= 4`), never scatter `rowmap` with non-deterministic `atomic_fetch_add` on small batches (`S < 64`); use deterministic ascending scatter so greedy `SELF=True` holds across runs.
+   - **Build-cache note**: When modifying embedded MSL headers (`src/metal_infer/*_kernels.h`), edit/update the including `.m` file (Zig 0.16 content-hash cache ignores timestamp-only `touch`) and verify the new symbol with `strings ./zig-out/bin/dmlx | grep <symbol>`.
 2. **Native Metal single-CB drafter (`src/metal_infer/dflash2_native.m`)**:
    - Run `observe_decode`, `observe_decode_pair` (weight-shared single-CB), `draft_front`, and `draft_front_pair` (`M = 16` weight-shared across Slot A + Slot B, compact `M_lm <= 8` head) entirely in Native Metal with zero-copy ring SDPA.
    - Share `MTLDevice`, `MTLCommandQueue`, and `lm_head` buffers from the native verify engine via `<arch>_native_get_shared_ctx` to avoid duplicate ~230 MB `lm_head` residency and cross-queue sync stalls.
@@ -84,14 +97,28 @@ Every production model + drafter in `dmlx` must follow the **Native Metal + ANE*
    - Keep host tree selection zero-alloc with lazy bf16 codebook reads (`selectTreeBestFirstHostDirect`, SIMD `@Vector(8, f32)` dot product) instead of eagerly gathering all `P * K` candidates per round.
 3. **Prefill Tiering, Metal 4.0 MPP + ANE Offload (`src/metal_infer/<arch>_ane.m`, `ane_split.m`)**:
    - **Roofline-first**: Compute the chip's decode BW lower bound (`active_weight_bytes / real_dram_bw`) and prefill FLOP/BW lower bound before tuning. See [AGENT_E2E_OPTIMIZATION.md §5](AGENT_E2E_OPTIMIZATION.md#5-first-principles-apple-silicon-performance-playbook-roofline-driven-model-agnostic) for the complete model-agnostic playbook.
-   - **Short & warm-suffix tier (`S <= 512..768`)**: Route short cold prompts and `<= 128`-token warm suffixes (at any context length, including `8K–32K+`) through single-CB native Metal chunked prefill (`chunk <= 64`, e.g., `40+40` instead of `32+32+16` for `S <= 80` to eliminate an extra full weight pass) with native sparse/QSA attention enabled when `qsa_n_complete > qsa_block_topk` and exact FP32 MMA two-segment SDPA (`kv >= 128`).
-   - **Long cold tier (`S > 768`)**: Route long cold prompts through two-step GPU + ANE large chunks (`1024..2560` tokens) using double-buffered Metal 4.0 `mpp::tensor_ops::matmul2d` (`BM=64, BN=64`), `BM=64` tile-aligned GPU/ANE splits, 64-row ANE alignment, serial `ane_split_prepare`, and a `>= 20s` ANE queue watchdog timeout.
+   - **Centralized hardware-adaptive chunking (`src/runtime_config.zig` + `src/metal_infer/metal_runtime.h`)**: Never hardcode per-model `PREFILL_CHUNK` or `PREFILL_GEMM64` knobs in individual runners. Call `runtime_config.prefillChunkSize()` (dense: `128` on `<=18 GB`, `256` on `>=24 GB`) or `runtime_config.prefillChunkSizeForMoe(num_experts)` (sparse MoE `num_experts >= 64`: `512` on `<=18 GB`, `1152` on `24–32 GB`, `2304` on `>=44 GB` matching symmetric `1152+1152` ANE buckets, clamped to `DMLX_MOE_PREFILL_MAX_CHUNK=2432`; override via `DMLX_PREFILL_CHUNK`), and query `dmlx_rt_prefill_gemm64_enabled()` + `runtime_config.anePrefillEnabled()`.
+   - **Shared FP16 MMA prefill GEMM & mixed-quant MoE**: Route dense prefill projections (`B >= 16..48`) through `metal_prefill_gemm` (`dmlx_prefill_gemm_encode_q4_g64` / `_q4_g64_f16` / `_bf16`, `MTLMathModeFast`, `0x64006400u` `half2` dequant). For sparse MoE models with mixed quantization (e.g., Inkling-2 20 NVFP4 + 4 MXFP8 layers), provide `BM=64×BN=64, PAD=0` wide MMA kernels for **every** expert quantization format so no layer falls back to scalar decode kernels during prefill.
+   - **Zero-MLX resident ANE prefill offload (`qwen4_ane.m`)**: Lazily initialize resident ANE programs on the first long chunk (`S >= 512`), gated by `runtime_config.anePrefillEnabled()`. Overlap ANE projections with GPU work (2-half `1152+1152` GDN overlap on Qwen4, shared-expert ANE overlapped with GPU MoE, `ane_qrg` overlapped with concurrent GPU `k/v_proj + sconv + next_messages`, `ane_out` overlapped with `commit_kv + block_append`), and always convert `DmlxAneSurf.stride` (bytes) to fp16 elements (`stride / 2`).
+   - **Short & warm-suffix tier (`S <= 512..768`)**: Route short cold prompts and `<= 128`-token warm suffixes (at any context length, including `8K–32K+`) through single-CB native Metal chunked prefill with exact FP32 MMA FlashAttention (`p_full_prefill_sdpa_gate_mma` up to `16K` KV before switching to scalar QSA split, `q38_prefill_sdpa_gate_mma`, `ink2_pf_rel_block_sdpa`).
    - **Why prefill-only for ANE**: Decode (`L = 1..8`) is DRAM-bandwidth bound on the same unified memory bus shared by GPU and ANE, and ANE int8 weights are 2× larger than 4-bit GPU weights — never offload small-batch decode to ANE.
    - **Loop/shared-layer bonus**: For Loop Transformers (e.g., Inkling2 physical layers `4..19` visited 2–3× per prefill), cache/reuse the requantized int8 weights across visits. Keep ANE engines resident across requests.
+   - **Use default OS Metal language version**: Pass `lang_ver = 0` to `dmlx_compile_library` (never pin older `MTLLanguageVersion3_1` on macOS 26) and allocate GPU-only prefill scratch buffers with `MTLResourceStorageModePrivate`.
 4. **Long-Context (2K–32K+) & Drafter Prefix Snapshots**:
    - Remove 4K caps (`mtp_serial_max_prompt >= 32768`, drafter tap/KV caches `>= 16384`), scan all prefill chunks for `<|im_end|>`/`<|end_message|>` until `!sys_snapped`, and snapshot the full drafter KV ring (e.g., 5-layer DFlash2 `ring_k/v`) inside prefix slots (`0.15 ms` memcpy restore) rather than truncated tap rows.
-   - **Native Metal Hadamard + INT8 KV Compression**: Do not leave KV quantization only in the MLX graph layer (`src/kvcache/turboquant.zig`). For power-of-2 `head_dim` (`128` or `256`), implement orthogonal in-TG Walsh-Hadamard rotation (`wht128_tg` / `wht256_tg`, self-inverse $H^T = H$) + per-head-token `int8` + `half` scale inside the native Metal `qk_norm_rope_kvwrite_q8` and `gqa_decode_attn_q8` kernels (reference: `src/metal_infer/qwen3_omni_verify_kernels.h`), cutting KV memory and attention DRAM traffic by **49.2%** (`512 -> 260 B/tok/head` at `head_dim=128`) while preserving greedy parity via a single inverse WHT on the merged attention output. Toggle via `DMLX_KV_Q8=1/0`.
-   - Support 8-bit or 4-bit KV slabs (`DMLX_KV_Q8=1` / `DMLX_QWEN4_KV_BITS=8` / `--kv-bits 4`) so 128K–256K contexts fit cleanly in 32–48 GB unified memory.
+   - **Pluggable Native Metal KV Compression & Dynamic Growth (`metal_kv_cache.h` + `metal_kv_kernels.h`)**: Do not leave KV quantization only in the MLX graph layer (`src/kvcache/turboquant.zig` has no bit-packed fused kernel) or duplicate fixed-size shadow KV banks. All native engines must use `metal_kv_cache.h` (`DmlxKvLayer` for `BF16` / `Q8_GS32` / `Q4_GS32` and `DmlxKvHadamardBank` for `DMLX_KV_HADAMARD_Q8`) starting at compact capacity (`2K–4K`) and calling `dmlx_kv_ensure_capacity` / `dmlx_kv_hadamard_bank_ensure_capacity` on demand to double up to `max_position_embeddings` (updating `MTLResidencySet` on macOS 15+). Resolve default KV bits via `runtime_config.defaultKvQuantBits()` (`--kv-quant` > `DMLX_KV_QUANT` > `DMLX_KV_Q8` > `q8`) and wire `LifecycleOps.configureKvQuant` so `dmlx serve` and standalone native runners share one policy source of truth.
+   - **Post-Norm + Residual + Next-Norm Fusion**: For architectures with both pre- and post-sublayer RMSNorms (e.g., Muse Glimmer 1.5), fuse `post_norm + residual_add + next_sublayer_norm` (and `final_norm` on the last layer) into one dispatch (`muse_post_norm_add_next_norm`), halving norm dispatches and intermediate residual HBM traffic.
+   - **Native Metal Hadamard + INT8 KV Compression**: For models using per-head-token INT8 with Walsh-Hadamard rotation (`wht128_tg` / `wht256_tg`, self-inverse $H^T = H$), see `src/metal_infer/qwen3_omni_verify_kernels.h` (`49.2%` KV reduction at `head_dim=128`, toggle via `DMLX_KV_Q8=1/0`).
+   - Support 8-bit or 4-bit KV slabs (`--kv-quant q4_gs32` / `--kv-quant q8` / `DMLX_MUSE_KV_STORAGE=q4_gs32_zpf16`) so 128K–1M contexts fit cleanly in 32–48 GB unified memory.
+5. **Zero-MLX Continuous Batching (`NativeBatchOps`) & Cross-Model Rollout**:
+   - Wire `NativeDecodeOps.batch` (`prefillSlot`, weight-shared `prefillBatch`, `stepBatchSpeculative`, `releaseSlot`) on **every** Zero-MLX native model adapter (`Qwen4`, `Qwen3.8`, `Inkling-2`, `Qwen3-Omni`, and all future native engines) — never leave concurrent requests serialized on solo `forward`/`stepSpeculative`.
+   - Share all dense/HC/MoE/LM-head weight reads across `2..4` concurrent slots in both short-prompt `prefill_batch` (contiguous last-row blit into single `lm_head`) and `verify_tree_batch` (keep `B=2` on `S<=8` `sg8`, `B=3` on `S<=15`, `B=4` on `S<=16`), and pre-warm extra batch slots at startup.
+   - Any reusable kernel fusion or scheduling win validated on one model (e.g., `df2_conv_finish_add_rmsnorm`, `round_nodes=7` full `sg8` tile fill, early async `observeTap` overlap) must be propagated across all applicable Zero-MLX models in the same campaign.
+6. **Shared Adaptive Calibration, Tri-Engine Offload & Low-Memory SSD MoE**:
+   - **Cost-aware calibration (`NativeSpecPlanner.initWithCalibration` in `src/models/common/native_speculative.zig`)**: Embeds `NativeCalibration` directly inside `NativeSpecPlanner` so any model using `stepTree()` (Muse Glimmer 1.5, Qwen3-Omni, and future runners) automatically persists per-(hardware, model) verify cost (`c0 + c1*L` OLS fit) and acceptance priors to `~/.cache/dmlx/calibration/<hw>__<model>.json` with 2-round anti-lock probing (also wired into Qwen4, Inkling-2, and Qwen3.8).
+   - **CPU Accelerate SME/AMX helper (`src/metal_infer/cpu_sme.h`)**: Shared Q4_G64 dequant + `cblas_sgemm` helper for tri-engine prefill offload (e.g., opt-in `DMLX_CPU_SME_PLE=1` on Qwen4).
+   - **Low-memory (16–24 GB) SSD Streaming MoE (`src/models/common/lrfu_expert_cache.zig`, `expert_pread.zig`, `expert_stream.zig`)**: Enable fixed-slot 2 MB-aligned LRFU protected cache via `DMLX_MOE_CACHE_MB` (or `cache_budget_mb`), overlapping asynchronous `submitReads`/`waitReads` for `missing` experts with Metal compute on `resident` experts in the same layer, and trimming cold prefill pages via `madvise(MADV_DONTNEED)` on Prefill -> Decode transition (`DMLX_MOE_DECODE_KEEP_SLOTS`).
+   - **Vision Encoder CoreAI ANE Offload (`VitAneBackend.applyMlp` in `src/vision/vit_ane.zig`, `src/metal_infer/vit_ane.{h,m}`)**: Auto-detects Apple Silicon generation (`M1/M2 -> Mode 0`, `M3–M5 -> Mode 1`, `M6+ -> Mode 2`) via `machdep.cpu.brand_string` and provides a single `applyMlp(...)` helper shared across `QwenVitNative` and `MuseGlimmerVisionNative` (`DMLX_VIT_ANE=1`), with transparent fallback to Metal GPU (`MmContext`).
 
 ---
 
@@ -99,6 +126,7 @@ Every production model + drafter in `dmlx` must follow the **Native Metal + ANE*
 
 1. **Formatting & Unit Tests**: `zig fmt --check` and `zig build test` (all pass, zero regressions).
 2. **Kernel Tests** (if any `.m` / `.metal` file changed): `bash scripts/run_kernel_tests.sh`.
-3. **Greedy Throughput & Prefill Parity**: `make benchmark` (2K/8K prefill + 4-case decode GMean + Peak RSS).
-4. **Long-Context Dual-Needle Recall & Warm-Suffix Gate**: Verify exact recall of both `PRIMARY_KEY` (token `~10`, Half A) and `SECONDARY_KEY` (token `N - 20`, Half B) at **2K and 8K+** on both cold and warm-suffix prefix-hit requests, confirming full drafter acceptance (no ring truncation or `CopyIndex` `sg64` spikes).
-5. **Coding Agent E2E Matrix**: Run `benchmarks/pi_agent_bench/run_pi_bench.py` on both `--harness pi` and `--harness codex` (`--thinking low`), verify `4/4` pass rate, multi-turn + system-prompt PrefixCache hits, and zero `503` memory-guard rejections.
+3. **Unified Zero-MLX Regression Gate**: Run `caffeinate -i python3 scripts/verify_native_matrix.py` across all local flagship models; enforces 3-round greedy determinism (`SELF=True`), 2K/8K Prefill & Decode throughput, and 8K-vs-short decode retention (`>= 0.45`).
+4. **Greedy Throughput & Prefill Parity**: `make benchmark` (2K/8K prefill + 4-case decode GMean + Peak RSS).
+5. **Long-Context Dual-Needle Recall & Warm-Suffix Gate**: Verify exact recall of both `PRIMARY_KEY` (token `~10`, Half A) and `SECONDARY_KEY` (token `N - 20`, Half B) at **2K and 8K+** on both cold and warm-suffix prefix-hit requests, confirming full drafter acceptance (no ring truncation or `CopyIndex` `sg64` spikes).
+6. **Coding Agent E2E Matrix**: Run `benchmarks/pi_agent_bench/run_pi_bench.py` on both `--harness pi` and `--harness codex` (`--thinking low`), verify `4/4` pass rate, multi-turn + system-prompt PrefixCache hits, and zero `503` memory-guard rejections.

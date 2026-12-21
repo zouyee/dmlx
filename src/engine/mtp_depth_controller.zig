@@ -28,6 +28,7 @@ pub const AdaptiveDraftController = struct {
     ema_accepted: f32 = 5.0,
     rounds: usize = 0,
     rounds_below_max: usize = 0,
+    probe_remaining: usize = 0,
 
     pub fn init(max_nodes: usize) AdaptiveDraftController {
         const clamped_max = @max(max_nodes, 2);
@@ -40,7 +41,8 @@ pub const AdaptiveDraftController = struct {
 
     pub fn pick(self: *const AdaptiveDraftController) usize {
         if (self.rounds < 2) return self.max_nodes;
-        if (self.rounds_below_max >= self.probe_period) return self.max_nodes;
+        // Two-round probe window prevents self-locking at low depth after a single noisy miss.
+        if (self.probe_remaining > 0 or self.rounds_below_max >= self.probe_period) return self.max_nodes;
         const ceil_ema: usize = @intFromFloat(@ceil(@max(self.ema_accepted, 0.0)));
         return std.math.clamp(ceil_ema + self.headroom, self.min_nodes, self.max_nodes);
     }
@@ -52,8 +54,16 @@ pub const AdaptiveDraftController = struct {
         self.rounds += 1;
         if (drafted < self.max_nodes) {
             self.rounds_below_max += 1;
+            if (self.rounds_below_max >= self.probe_period) {
+                self.probe_remaining = 2;
+            }
         } else {
-            self.rounds_below_max = 0;
+            if (self.probe_remaining > 0) {
+                self.probe_remaining -= 1;
+            }
+            if (self.probe_remaining == 0) {
+                self.rounds_below_max = 0;
+            }
         }
     }
 };

@@ -17,6 +17,7 @@ const safetensors_reader = @import("mlx").safetensors_reader;
 const qwen4_gdn = @import("../qwen4/gdn.zig");
 const config_mod = @import("config.zig");
 const thinker_mod = @import("thinker.zig");
+const native = @import("../../metal_infer/code2wav_native.zig");
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -177,6 +178,15 @@ const SnakeBeta = struct {
     }
 };
 
+const ConvHistory = struct {
+    value: ?Array = null,
+
+    fn deinit(self: *ConvHistory) void {
+        if (self.value) |*value| value.deinit();
+        self.value = null;
+    }
+};
+
 const CausalConv1d = struct {
     weight: Array, // MLX layout: [out_c, kernel_sz, in_c / groups]
     w_t_1x1: ?Array = null, // [in_c, out_c] pre-transposed for kernel_sz == 1 fused addmm
@@ -269,6 +279,46 @@ const CausalConv1d = struct {
 
         return ops.add(ctx, conv_out, self.bias);
     }
+
+    fn forwardIncremental(self: *const CausalConv1d, ctx: EagerContext, x_nlc: Array, history: *ConvHistory) !Array {
+        if (self.w_t_1x1 != null) return self.forward(ctx, x_nlc);
+
+        const shape = x_nlc.shape();
+        const left_pad: usize = @intCast((self.kernel_sz - 1) * self.dilation + 1 - self.stride);
+        var zero_history: ?Array = null;
+        defer if (zero_history) |*zeros| zeros.deinit();
+        const old_history = if (history.value) |old| old else blk: {
+            zero_history = try Array.zeros(ctx.allocator, &.{ shape[0], @intCast(left_pad), shape[2] }, x_nlc.dtype());
+            break :blk zero_history.?;
+        };
+        var conv_input = try shape_mod.concatenateAxis(ctx, &.{ old_history, x_nlc }, 1);
+        defer conv_input.deinit();
+
+        const total: i32 = @intCast(conv_input.shape()[1]);
+        const first: i32 = @intCast(total - @as(i32, @intCast(left_pad)));
+        const next_history = try shape_mod.slice(ctx, conv_input, &.{ 0, first, 0 }, &.{ shape[0], total, shape[2] }, &.{});
+        errdefer next_history.deinit();
+
+        var conv_raw = c.c.mlx_array_new();
+        try c.check(c.c.mlx_conv1d(&conv_raw, conv_input.inner, self.weight.inner, self.stride, 0, self.dilation, self.groups, ctx.stream.inner));
+        var conv_out = Array.fromHandle(conv_raw);
+        defer conv_out.deinit();
+        const output = try ops.add(ctx, conv_out, self.bias);
+        errdefer output.deinit();
+
+        history.deinit();
+        history.value = next_history;
+        return output;
+    }
+};
+
+const TransConvOverlap = struct {
+    value: ?Array = null,
+
+    fn deinit(self: *TransConvOverlap) void {
+        if (self.value) |*value| value.deinit();
+        self.value = null;
+    }
 };
 
 const CausalTransConv1d = struct {
@@ -313,6 +363,38 @@ const CausalTransConv1d = struct {
         }
         return with_bias;
     }
+
+    fn forwardIncremental(self: *const CausalTransConv1d, ctx: EagerContext, x_nlc: Array, overlap: *TransConvOverlap) !Array {
+        var raw_handle = c.c.mlx_array_new();
+        try c.check(c.c.mlx_conv_transpose1d(&raw_handle, x_nlc.inner, self.weight.inner, self.stride, 0, 1, 0, 1, ctx.stream.inner));
+        var raw = Array.fromHandle(raw_handle);
+        defer raw.deinit();
+
+        const shape = raw.shape();
+        const emitted: i32 = @intCast(x_nlc.shape()[1] * self.stride);
+        const overlap_samples: i32 = self.kernel_sz - self.stride;
+        var joined: ?Array = null;
+        defer if (joined) |*value| value.deinit();
+        const combined = if (overlap.value) |previous| blk: {
+            var head = try shape_mod.slice(ctx, raw, &.{ 0, 0, 0 }, &.{ shape[0], overlap_samples, shape[2] }, &.{});
+            defer head.deinit();
+            var head_sum = try ops.add(ctx, head, previous);
+            defer head_sum.deinit();
+            joined = try shape_mod.sliceUpdate(ctx, raw, head_sum, &.{ 0, 0, 0 }, &.{ shape[0], overlap_samples, shape[2] }, &.{});
+            break :blk joined.?;
+        } else raw;
+
+        const next_overlap = try shape_mod.slice(ctx, raw, &.{ 0, emitted, 0 }, shape, &.{});
+        errdefer next_overlap.deinit();
+        var current = try shape_mod.slice(ctx, combined, &.{ 0, 0, 0 }, &.{ shape[0], emitted, shape[2] }, &.{});
+        defer current.deinit();
+        const output = try ops.add(ctx, current, self.bias);
+        errdefer output.deinit();
+
+        overlap.deinit();
+        overlap.value = next_overlap;
+        return output;
+    }
 };
 
 const ConvNeXtBlock = struct {
@@ -350,7 +432,18 @@ const ConvNeXtBlock = struct {
 
     /// Input/output shape: [B, L, C] (channels-last NLC).
     fn forward(self: *const ConvNeXtBlock, ctx: EagerContext, x_nlc: Array) !Array {
-        var h = try self.dwconv.forward(ctx, x_nlc);
+        return self.forwardInternal(ctx, x_nlc, null);
+    }
+
+    fn forwardIncremental(self: *const ConvNeXtBlock, ctx: EagerContext, x_nlc: Array, history: *ConvHistory) !Array {
+        return self.forwardInternal(ctx, x_nlc, history);
+    }
+
+    fn forwardInternal(self: *const ConvNeXtBlock, ctx: EagerContext, x_nlc: Array, history: ?*ConvHistory) !Array {
+        var h = if (history) |value|
+            try self.dwconv.forwardIncremental(ctx, x_nlc, value)
+        else
+            try self.dwconv.forward(ctx, x_nlc);
         defer h.deinit();
         var n = try fast_mod.layerNorm(ctx, h, self.norm_w, self.norm_b, 1e-6);
         defer n.deinit();
@@ -402,6 +495,18 @@ const DecoderResUnit = struct {
         defer c2.deinit();
         return ops.add(ctx, x, c2);
     }
+
+    fn forwardIncremental(self: *const DecoderResUnit, ctx: EagerContext, x: Array, history: *ConvHistory) !Array {
+        var a1 = try self.act1.forward(ctx, x);
+        defer a1.deinit();
+        var c1 = try self.conv1.forwardIncremental(ctx, a1, history);
+        defer c1.deinit();
+        var a2 = try self.act2.forward(ctx, c1);
+        defer a2.deinit();
+        var c2 = try self.conv2.forward(ctx, a2);
+        defer c2.deinit();
+        return ops.add(ctx, x, c2);
+    }
 };
 
 const DecoderBlock = struct {
@@ -443,6 +548,101 @@ const DecoderBlock = struct {
             up = next;
         }
         return up;
+    }
+
+    fn forwardIncremental(
+        self: *const DecoderBlock,
+        ctx: EagerContext,
+        x: Array,
+        overlap: *TransConvOverlap,
+        histories: []ConvHistory,
+    ) !Array {
+        std.debug.assert(histories.len == self.res_units.len);
+        var h = try self.snake.forward(ctx, x);
+        defer h.deinit();
+        var up = try self.up_conv.forwardIncremental(ctx, h, overlap);
+        errdefer up.deinit();
+        for (&self.res_units, histories) |*r, *history| {
+            const next = try r.forwardIncremental(ctx, up, history);
+            up.deinit();
+            up = next;
+        }
+        return up;
+    }
+};
+
+fn retainedHistoryLength(total_frames: usize, sliding_window: usize) usize {
+    std.debug.assert(sliding_window > 0);
+    return @min(total_frames, sliding_window - 1);
+}
+
+fn makeAttentionMask(
+    allocator: std.mem.Allocator,
+    start_position: usize,
+    new_frames: usize,
+    sliding_window: usize,
+) ![]bool {
+    std.debug.assert(sliding_window > 0);
+    const history = retainedHistoryLength(start_position, sliding_window);
+    const key_frames = history + new_frames;
+    const mask = try allocator.alloc(bool, new_frames * key_frames);
+    for (0..new_frames) |query_index| {
+        const query_position = start_position + query_index;
+        for (0..key_frames) |key_index| {
+            const key_position = start_position - history + key_index;
+            mask[query_index * key_frames + key_index] = key_position <= query_position and
+                query_position - key_position < sliding_window;
+        }
+    }
+    return mask;
+}
+
+fn makeFullAttentionMask(allocator: std.mem.Allocator, frames: usize, sliding_window: usize) ![]bool {
+    std.debug.assert(sliding_window > 0);
+    const mask = try allocator.alloc(bool, frames * frames);
+    for (0..frames) |query| {
+        for (0..frames) |key| {
+            mask[query * frames + key] = key <= query and query - key < sliding_window;
+        }
+    }
+    return mask;
+}
+
+const PreTransformerState = struct {
+    keys: ?Array = null,
+    values: ?Array = null,
+
+    fn deinit(self: *PreTransformerState) void {
+        if (self.keys) |*keys| keys.deinit();
+        if (self.values) |*values| values.deinit();
+        self.* = .{};
+    }
+};
+
+const Code2WavStreamState = struct {
+    transformer: []PreTransformerState,
+    conv_histories: [16]ConvHistory,
+    transconv_overlaps: [6]TransConvOverlap,
+    position: usize = 0,
+
+    fn init(allocator: std.mem.Allocator, layers: usize) !Code2WavStreamState {
+        const transformer = try allocator.alloc(PreTransformerState, layers);
+        errdefer allocator.free(transformer);
+        @memset(transformer, .{});
+        return .{
+            .transformer = transformer,
+            .conv_histories = [_]ConvHistory{.{}} ** 16,
+            .transconv_overlaps = [_]TransConvOverlap{.{}} ** 6,
+        };
+    }
+
+    fn deinit(self: *Code2WavStreamState, allocator: std.mem.Allocator) void {
+        for (self.transformer) |*state| state.deinit();
+        allocator.free(self.transformer);
+        self.transformer = &.{};
+        for (&self.conv_histories) |*history| history.deinit();
+        for (&self.transconv_overlaps) |*overlap| overlap.deinit();
+        self.position = 0;
     }
 };
 
@@ -520,7 +720,29 @@ const PreTransformerLayer = struct {
         self.mlp_scale.deinit();
     }
 
-    fn forward(self: *const PreTransformerLayer, ctx: EagerContext, x: Array) !Array {
+    fn forward(self: *const PreTransformerLayer, ctx: EagerContext, x: Array, sliding_window: usize) !Array {
+        return self.forwardInternal(ctx, x, null, 0, sliding_window);
+    }
+
+    fn forwardIncremental(
+        self: *const PreTransformerLayer,
+        ctx: EagerContext,
+        x: Array,
+        state: *PreTransformerState,
+        start_position: usize,
+        sliding_window: usize,
+    ) !Array {
+        return self.forwardInternal(ctx, x, state, start_position, sliding_window);
+    }
+
+    fn forwardInternal(
+        self: *const PreTransformerLayer,
+        ctx: EagerContext,
+        x: Array,
+        state: ?*PreTransformerState,
+        start_position: usize,
+        sliding_window: usize,
+    ) !Array {
         const s = x.shape();
         const b = s[0];
         const l = s[1];
@@ -529,9 +751,8 @@ const PreTransformerLayer = struct {
         defer n1.deinit();
 
         var attn_flat: Array = undefined;
-        if (l == 1) {
-            // For a single frame (l == 1), softmax of a 1x1 score is identically 1.0,
-            // so SDPA(Q, K, V) == V exactly; skip Q/K projections, RoPE, transposes, and SDPA.
+        if (l == 1 and state == null) {
+            // A single cold frame attends only to itself, so attention is exactly V.
             attn_flat = try self.v_proj.apply(ctx, n1);
         } else {
             var q_lin = try self.q_proj.apply(ctx, n1);
@@ -555,18 +776,70 @@ const PreTransformerLayer = struct {
             var v_t = try shape_mod.transposeAxes(ctx, v_4d, &[_]i32{ 0, 2, 1, 3 });
             defer v_t.deinit();
 
-            var q_rope = try fast_mod.rope(ctx, q_t, self.head_dim, false, self.rope_theta, 1.0, 0, null);
+            const rope_offset: i32 = @intCast(start_position);
+            var q_rope = try fast_mod.rope(ctx, q_t, self.head_dim, false, self.rope_theta, 1.0, rope_offset, null);
             defer q_rope.deinit();
-            var k_rope = try fast_mod.rope(ctx, k_t, self.head_dim, false, self.rope_theta, 1.0, 0, null);
+            var k_rope = try fast_mod.rope(ctx, k_t, self.head_dim, false, self.rope_theta, 1.0, rope_offset, null);
             defer k_rope.deinit();
 
-            const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
-            var attn = try fast_mod.scaledDotProductAttention(ctx, q_rope, k_rope, v_t, scale, "causal", null, null);
-            defer attn.deinit();
+            var joined_keys: ?Array = null;
+            defer if (joined_keys) |*keys| keys.deinit();
+            var joined_values: ?Array = null;
+            defer if (joined_values) |*values| values.deinit();
+            const all_keys = if (state) |st| blk: {
+                if (st.keys) |old_keys| {
+                    joined_keys = try shape_mod.concatenateAxis(ctx, &.{ old_keys, k_rope }, 2);
+                    break :blk joined_keys.?;
+                }
+                break :blk k_rope;
+            } else k_rope;
+            const all_values = if (state) |st| blk: {
+                if (st.values) |old_values| {
+                    joined_values = try shape_mod.concatenateAxis(ctx, &.{ old_values, v_t }, 2);
+                    break :blk joined_values.?;
+                }
+                break :blk v_t;
+            } else v_t;
 
-            var attn_t = try shape_mod.transposeAxes(ctx, attn, &[_]i32{ 0, 2, 1, 3 });
-            defer attn_t.deinit();
-            attn_flat = try ops.reshape(ctx, attn_t, &[_]i32{ b, l, self.num_heads * self.head_dim });
+            if (l == 1 and start_position == 0) {
+                attn_flat = try ops.reshape(ctx, v_lin, &[_]i32{ b, l, self.num_heads * self.head_dim });
+            } else {
+                var mask_array: ?Array = null;
+                defer if (mask_array) |*mask| mask.deinit();
+                const mask_mode: []const u8 = if (state != null or l > sliding_window) "" else "causal";
+                if (state != null and l > 1) {
+                    const mask_data = try makeAttentionMask(ctx.allocator, start_position, @intCast(l), sliding_window);
+                    defer ctx.allocator.free(mask_data);
+                    const key_frames: i32 = @intCast(all_keys.shape()[2]);
+                    mask_array = try Array.fromData(ctx.allocator, bool, mask_data, &.{ 1, 1, l, key_frames });
+                } else if (state == null and l > sliding_window) {
+                    const mask_data = try makeFullAttentionMask(ctx.allocator, @intCast(l), sliding_window);
+                    defer ctx.allocator.free(mask_data);
+                    mask_array = try Array.fromData(ctx.allocator, bool, mask_data, &.{ 1, 1, l, l });
+                }
+                const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
+                var attn = try fast_mod.scaledDotProductAttention(ctx, q_rope, all_keys, all_values, scale, mask_mode, mask_array, null);
+                defer attn.deinit();
+
+                var attn_t = try shape_mod.transposeAxes(ctx, attn, &[_]i32{ 0, 2, 1, 3 });
+                defer attn_t.deinit();
+                attn_flat = try ops.reshape(ctx, attn_t, &[_]i32{ b, l, self.num_heads * self.head_dim });
+            }
+
+            if (state) |st| {
+                const total_frames: usize = @intCast(all_keys.shape()[2]);
+                const keep = retainedHistoryLength(total_frames, sliding_window);
+                const first: i32 = @intCast(total_frames - keep);
+                const last: i32 = @intCast(total_frames);
+                const dims = [_]i32{ b, self.num_heads, last, self.head_dim };
+                const next_keys = try shape_mod.slice(ctx, all_keys, &.{ 0, 0, first, 0 }, &dims, &.{});
+                errdefer next_keys.deinit();
+                const next_values = try shape_mod.slice(ctx, all_values, &.{ 0, 0, first, 0 }, &dims, &.{});
+                errdefer next_values.deinit();
+                st.deinit();
+                st.keys = next_keys;
+                st.values = next_values;
+            }
         }
         defer attn_flat.deinit();
 
@@ -598,6 +871,57 @@ const PreTransformerLayer = struct {
     }
 };
 
+fn nativeTensorView(array: Array) native.TensorView {
+    return .{
+        .ptr = c.c.mlx_array_data_uint8(array.inner),
+        .nbytes = c.c.mlx_array_nbytes(array.inner),
+    };
+}
+
+fn nativeQ4View(linear: QuantLinear) native.Q4View {
+    if (linear.scales == null or linear.biases == null or linear.bits != 4 or linear.group_size != 64) {
+        return std.mem.zeroes(native.Q4View);
+    }
+    return .{
+        .w = nativeTensorView(linear.weight),
+        .scales = nativeTensorView(linear.scales.?),
+        .biases = nativeTensorView(linear.biases.?),
+        .k = @intCast(linear.weight.shape()[1] * 8),
+        .n = @intCast(linear.weight.shape()[0]),
+    };
+}
+
+fn nativeLinearView(linear: BiasQuantLinear) native.LinearView {
+    return .{
+        .projection = nativeQ4View(linear.lin),
+        .bias = if (linear.bias) |bias| nativeTensorView(bias) else std.mem.zeroes(native.TensorView),
+    };
+}
+
+fn nativeSnakeView(snake: SnakeBeta) native.SnakeView {
+    return .{ .exp_alpha = nativeTensorView(snake.exp_alpha), .inv_exp_beta = nativeTensorView(snake.inv_exp_beta) };
+}
+
+fn nativeConvView(conv: CausalConv1d) native.ConvView {
+    return .{
+        .weight = nativeTensorView(conv.weight),
+        .bias = nativeTensorView(conv.bias),
+        .kernel = conv.kernel_sz,
+        .dilation = conv.dilation,
+        .stride = conv.stride,
+        .groups = conv.groups,
+    };
+}
+
+fn nativeTransConvView(conv: CausalTransConv1d) native.TransConvView {
+    return .{
+        .weight = nativeTensorView(conv.weight),
+        .bias = nativeTensorView(conv.bias),
+        .kernel = conv.kernel_sz,
+        .stride = conv.stride,
+    };
+}
+
 pub const Code2WavModel = struct {
     allocator: std.mem.Allocator,
     ctx: EagerContext,
@@ -611,6 +935,7 @@ pub const Code2WavModel = struct {
     dec_blocks: [4]DecoderBlock,
     dec_snake: SnakeBeta,
     dec_out: CausalConv1d,
+    native_engine: ?*native.NativeEngine = null,
 
     pub fn load(
         allocator: std.mem.Allocator,
@@ -670,7 +995,7 @@ pub const Code2WavModel = struct {
         const dec_out = try CausalConv1d.load(ctx, index, "code2wav.decoder.6", 7, 1, 1, 1);
         _ = getSnakeBetaKernel();
 
-        return .{
+        var model = Code2WavModel{
             .allocator = allocator,
             .ctx = ctx,
             .cfg = cfg,
@@ -684,9 +1009,75 @@ pub const Code2WavModel = struct {
             .dec_snake = dec_snake,
             .dec_out = dec_out,
         };
+        var view = model.makeNativeView();
+        model.native_engine = native.c2w_native_create(&view);
+        if (model.native_engine == null) {
+            std.log.warn("[qwen3_omni] native Code2Wav unavailable; using MLX incremental decode", .{});
+        } else {
+            std.log.info("[qwen3_omni] native incremental Code2Wav active (8-layer Q4 transformer + streaming conv)", .{});
+        }
+        return model;
+    }
+
+    fn makeNativeView(self: *const Code2WavModel) native.ModelView {
+        var view = std.mem.zeroes(native.ModelView);
+        view.num_layers = @intCast(self.pre_layers.len);
+        view.hidden_size = @intCast(self.cfg.hidden_size);
+        view.num_heads = @intCast(self.cfg.num_attention_heads);
+        view.head_dim = @intCast(self.cfg.hidden_size / self.cfg.num_attention_heads);
+        view.intermediate_size = @intCast(self.cfg.intermediate_size);
+        view.sliding_window = @intCast(self.cfg.sliding_window);
+        view.rope_theta = self.cfg.rope_theta;
+        view.rms_norm_eps = self.cfg.rms_norm_eps;
+        view.code_embedding = nativeQ4View(self.code_embedding);
+        view.pre_norm = nativeTensorView(self.pre_norm);
+        for (self.pre_layers, 0..) |layer, i| {
+            view.layers[i] = .{
+                .input_ln = nativeTensorView(layer.input_ln),
+                .post_ln = nativeTensorView(layer.post_ln),
+                .q_proj = nativeQ4View(layer.q_proj),
+                .k_proj = nativeQ4View(layer.k_proj),
+                .v_proj = nativeQ4View(layer.v_proj),
+                .o_proj = nativeQ4View(layer.o_proj),
+                .attn_scale = nativeTensorView(layer.attn_scale),
+                .gate_proj = nativeQ4View(layer.gate_proj),
+                .up_proj = nativeQ4View(layer.up_proj),
+                .down_proj = nativeQ4View(layer.down_proj),
+                .mlp_scale = nativeTensorView(layer.mlp_scale),
+            };
+        }
+        for (0..2) |i| {
+            view.upsample[i] = .{
+                .transconv = nativeTransConvView(self.upsample_conv[i]),
+                .dwconv = nativeConvView(self.upsample_next[i].dwconv),
+                .norm_w = nativeTensorView(self.upsample_next[i].norm_w),
+                .norm_b = nativeTensorView(self.upsample_next[i].norm_b),
+                .pwconv1 = nativeLinearView(self.upsample_next[i].pwconv1),
+                .pwconv2 = nativeLinearView(self.upsample_next[i].pwconv2),
+                .gamma = nativeTensorView(self.upsample_next[i].gamma),
+            };
+        }
+        view.dec_in = nativeConvView(self.dec_in);
+        for (self.dec_blocks, 0..) |block, i| {
+            view.dec_blocks[i].snake = nativeSnakeView(block.snake);
+            view.dec_blocks[i].transconv = nativeTransConvView(block.up_conv);
+            for (block.res_units, 0..) |unit, j| {
+                view.dec_blocks[i].residual[j] = .{
+                    .act1 = nativeSnakeView(unit.act1),
+                    .conv1 = nativeConvView(unit.conv1),
+                    .act2 = nativeSnakeView(unit.act2),
+                    .conv2 = nativeConvView(unit.conv2),
+                };
+            }
+        }
+        view.dec_snake = nativeSnakeView(self.dec_snake);
+        view.dec_out = nativeConvView(self.dec_out);
+        return view;
     }
 
     pub fn deinit(self: *Code2WavModel) void {
+        native.c2w_native_destroy(self.native_engine);
+        self.native_engine = null;
         self.code_embedding.deinit();
         for (self.pre_layers) |*l| l.deinit();
         self.allocator.free(self.pre_layers);
@@ -712,8 +1103,27 @@ pub const Code2WavModel = struct {
 
     /// Decode `num_frames` codec frames (row-major `[num_frames][16]` u32) into float32 PCM [-1, 1].
     pub fn decodeFrames(self: *const Code2WavModel, frames: []const [16]u32) ![]f32 {
+        return self.decodeInternal(frames, null);
+    }
+
+    fn decodeIncremental(self: *const Code2WavModel, frames: []const [16]u32, state: *Code2WavStreamState) ![]f32 {
+        return self.decodeInternal(frames, state);
+    }
+
+    fn decodeInternal(self: *const Code2WavModel, frames: []const [16]u32, state: ?*Code2WavStreamState) ![]f32 {
         const n_frames = frames.len;
         if (n_frames == 0) return try self.allocator.alloc(f32, 0);
+        if (state) |stream| {
+            if (self.native_engine) |engine| {
+                if (stream.position == 0) native.c2w_native_reset(engine);
+                const pcm = try self.allocator.alloc(f32, n_frames * samples_per_frame);
+                errdefer self.allocator.free(pcm);
+                const rc = native.c2w_native_decode(engine, @ptrCast(frames.ptr), @intCast(n_frames), pcm.ptr);
+                if (rc != 0) return error.NativeCode2WavFailed;
+                stream.position += n_frames;
+                return pcm;
+            }
+        }
 
         const q = self.cfg.num_quantizers;
         const cb_size: u32 = @intCast(self.cfg.codebook_size);
@@ -762,8 +1172,12 @@ pub const Code2WavModel = struct {
         var h = try reduce_mod.meanAxis(self.ctx, emb_4d, 1, false); // [1, L, H]
         errdefer h.deinit();
 
-        for (self.pre_layers) |*layer| {
-            const next = try layer.forward(self.ctx, h);
+        const start_position = if (state) |stream| stream.position else 0;
+        for (self.pre_layers, 0..) |*layer, layer_index| {
+            const next = if (state) |stream|
+                try layer.forwardIncremental(self.ctx, h, &stream.transformer[layer_index], start_position, self.cfg.sliding_window)
+            else
+                try layer.forward(self.ctx, h, self.cfg.sliding_window);
             h.deinit();
             h = next;
         }
@@ -773,20 +1187,39 @@ pub const Code2WavModel = struct {
         errdefer cur.deinit();
 
         for (0..2) |i| {
-            const up0 = try self.upsample_conv[i].forward(self.ctx, cur);
+            const up0 = if (state) |stream|
+                try self.upsample_conv[i].forwardIncremental(self.ctx, cur, &stream.transconv_overlaps[i])
+            else
+                try self.upsample_conv[i].forward(self.ctx, cur);
             cur.deinit();
             cur = up0;
-            const up1 = try self.upsample_next[i].forward(self.ctx, cur);
+            const up1 = if (state) |stream|
+                try self.upsample_next[i].forwardIncremental(self.ctx, cur, &stream.conv_histories[i])
+            else
+                try self.upsample_next[i].forward(self.ctx, cur);
             cur.deinit();
             cur = up1;
         }
 
-        const d0 = try self.dec_in.forward(self.ctx, cur);
+        const d0 = if (state) |stream|
+            try self.dec_in.forwardIncremental(self.ctx, cur, &stream.conv_histories[2])
+        else
+            try self.dec_in.forward(self.ctx, cur);
         cur.deinit();
         cur = d0;
 
-        for (&self.dec_blocks) |*blk| {
-            const dn = try blk.forward(self.ctx, cur);
+        var history_index: usize = 3;
+        for (&self.dec_blocks, 0..) |*blk, block_index| {
+            const dn = if (state) |stream| blk_state: {
+                const dn_state = try blk.forwardIncremental(
+                    self.ctx,
+                    cur,
+                    &stream.transconv_overlaps[block_index + 2],
+                    stream.conv_histories[history_index..][0..3],
+                );
+                history_index += 3;
+                break :blk_state dn_state;
+            } else try blk.forward(self.ctx, cur);
             cur.deinit();
             cur = dn;
         }
@@ -795,7 +1228,10 @@ pub const Code2WavModel = struct {
         cur.deinit();
         cur = ds;
 
-        const wav = try self.dec_out.forward(self.ctx, cur);
+        const wav = if (state) |stream|
+            try self.dec_out.forwardIncremental(self.ctx, cur, &stream.conv_histories[15])
+        else
+            try self.dec_out.forward(self.ctx, cur);
         cur.deinit();
         defer wav.deinit();
 
@@ -811,6 +1247,7 @@ pub const Code2WavModel = struct {
                 const v: f32 = @bitCast(@as(u32, raw_u16[i]) << 16);
                 pcm[i] = std.math.clamp(v, -1.0, 1.0);
             }
+            if (state) |stream| stream.position += n_frames;
             return pcm;
         }
 
@@ -824,28 +1261,48 @@ pub const Code2WavModel = struct {
         for (0..out_len) |i| {
             pcm[i] = std.math.clamp(src[i], -1.0, 1.0);
         }
+        if (state) |stream| stream.position += n_frames;
         return pcm;
     }
 };
 
-/// Streaming chunked vocoder scheduler (matches sglang-omni & omlx):
-/// emits a 5-frame (~400 ms) first chunk early, then 25-frame steady chunks
-/// with 25 frames of left context (<= 50 frames, well inside sliding_window=72).
+fn joinPcm(allocator: std.mem.Allocator, previous: ?[]f32, tail: ?[]f32) !?[]f32 {
+    if (previous) |prev| {
+        if (tail) |last| {
+            defer allocator.free(prev);
+            defer allocator.free(last);
+            const joined = try allocator.alloc(f32, prev.len + last.len);
+            @memcpy(joined[0..prev.len], prev);
+            @memcpy(joined[prev.len..], last);
+            return joined;
+        }
+        return prev;
+    }
+    return tail;
+}
+
+/// Streaming chunked vocoder scheduler: one frame first, then 25 new frames per
+/// steady chunk, with all temporal dependencies held in the stream's codec state.
 pub const SpeechStream = struct {
     allocator: std.mem.Allocator,
     model: *const Code2WavModel,
+    codec_state: Code2WavStreamState,
     first_chunk_frames: usize = 1,
     steady_chunk_frames: usize = 25,
-    left_context_frames: usize = 25,
     frames: std.ArrayList([16]u32) = .empty,
     emitted_frames: usize = 0,
 
-    pub fn init(allocator: std.mem.Allocator, model: *const Code2WavModel) SpeechStream {
-        return .{ .allocator = allocator, .model = model };
+    pub fn init(allocator: std.mem.Allocator, model: *const Code2WavModel) !SpeechStream {
+        return .{
+            .allocator = allocator,
+            .model = model,
+            .codec_state = try Code2WavStreamState.init(allocator, model.pre_layers.len),
+        };
     }
 
     pub fn deinit(self: *SpeechStream) void {
         self.frames.deinit(self.allocator);
+        self.codec_state.deinit(self.allocator);
     }
 
     pub fn pushFrame(self: *SpeechStream, frame: [16]u32) !?[]f32 {
@@ -860,16 +1317,13 @@ pub const SpeechStream = struct {
         return try self.decodeUpTo(self.frames.items.len);
     }
 
-    fn decodeUpTo(self: *SpeechStream, end_frame: usize) ![]f32 {
-        const start = self.emitted_frames;
-        const ctx_start = start -| self.left_context_frames;
-        const ctx_frames = start - ctx_start;
-        const full_pcm = try self.model.decodeFrames(self.frames.items[ctx_start..end_frame]);
-        defer self.allocator.free(full_pcm);
+    fn newFrames(self: *const SpeechStream, end_frame: usize) []const [16]u32 {
+        std.debug.assert(end_frame >= self.emitted_frames and end_frame <= self.frames.items.len);
+        return self.frames.items[self.emitted_frames..end_frame];
+    }
 
-        const skip = ctx_frames * samples_per_frame;
-        const valid = if (skip < full_pcm.len) full_pcm[skip..] else &[_]f32{};
-        const out = try self.allocator.dupe(f32, valid);
+    fn decodeUpTo(self: *SpeechStream, end_frame: usize) ![]f32 {
+        const out = try self.model.decodeIncremental(self.newFrames(end_frame), &self.codec_state);
         self.emitted_frames = end_frame;
         return out;
     }
@@ -890,7 +1344,7 @@ const SharedCode2WavWorker = struct {
     var job_allocator: std.mem.Allocator = undefined;
     var job_model: ?*const Code2WavModel = null;
     var job_frames: ?[][16]u32 = null;
-    var job_skip_samples: usize = 0;
+    var job_state: ?*Code2WavStreamState = null;
     var result_pcm: ?[]f32 = null;
     var result_err: ?anyerror = null;
 
@@ -911,28 +1365,20 @@ const SharedCode2WavWorker = struct {
             const alloc = job_allocator;
             const model_ptr = job_model.?;
             const frames = job_frames.?;
-            const skip = job_skip_samples;
+            const codec_state = job_state.?;
             job_frames = null;
+            job_state = null;
             _ = pthread.pthread_mutex_unlock(&mu);
 
             var local_model = model_ptr.*;
             local_model.ctx.stream.inner = worker_stream;
-            const res = local_model.decodeFrames(frames);
-            if (frames.len > 1) {
-                _ = c.c.mlx_clear_cache();
-            }
+            const res = local_model.decodeIncremental(frames, codec_state);
             alloc.free(frames);
 
             var out_pcm: ?[]f32 = null;
             var out_err: ?anyerror = null;
-            if (res) |full_pcm| {
-                defer alloc.free(full_pcm);
-                const valid = if (skip < full_pcm.len) full_pcm[skip..] else &[_]f32{};
-                if (alloc.dupe(f32, valid)) |out| {
-                    out_pcm = out;
-                } else |err| {
-                    out_err = err;
-                }
+            if (res) |pcm| {
+                out_pcm = pcm;
             } else |err| {
                 out_err = err;
             }
@@ -957,15 +1403,14 @@ const SharedCode2WavWorker = struct {
     }
 };
 
-/// Overlapped Code2Wav vocoder stream: decodes the 1-frame first chunk synchronously
-/// for minimal `first_audio` latency, then dispatches 25-frame steady-state chunks to a
-/// persistent background worker thread so Native Metal Talker/CodePredictor decode never stalls.
+/// Incremental Code2Wav vocoder stream. Stable decode runs on the Realtime worker; explicit
+/// DMLX_C2W_ASYNC=1 enables the overlapped worker for performance diagnostics.
 pub const AsyncSpeechStream = struct {
     stream: SpeechStream,
     has_dispatched: bool = false,
 
-    pub fn init(allocator: std.mem.Allocator, model: *const Code2WavModel) AsyncSpeechStream {
-        return .{ .stream = SpeechStream.init(allocator, model) };
+    pub fn init(allocator: std.mem.Allocator, model: *const Code2WavModel) !AsyncSpeechStream {
+        return .{ .stream = try SpeechStream.init(allocator, model) };
     }
 
     pub fn deinit(self: *AsyncSpeechStream) void {
@@ -976,6 +1421,7 @@ pub const AsyncSpeechStream = struct {
             self.has_dispatched = false;
         }
         self.stream.deinit();
+        _ = c.c.mlx_clear_cache();
     }
 
     /// Non-blocking poll for a completed steady-state chunk.
@@ -1016,8 +1462,8 @@ pub const AsyncSpeechStream = struct {
         return pcm;
     }
 
-    /// Push one codec frame. First chunk (1 frame) runs synchronously; subsequent
-    /// 25-frame chunks run asynchronously on the persistent background worker thread.
+    /// Push one codec frame. Stable mode decodes immediately; opt-in async mode dispatches
+    /// one-frame and 25-frame chunks to the persistent background worker.
     pub fn pushFrame(self: *AsyncSpeechStream, frame: [16]u32) !?[]f32 {
         try self.stream.frames.append(self.stream.allocator, frame);
         const is_first = self.stream.emitted_frames == 0;
@@ -1025,43 +1471,380 @@ pub const AsyncSpeechStream = struct {
         if (self.stream.frames.items.len - self.stream.emitted_frames < target) {
             return try self.pollReady();
         }
-        if (is_first) {
-            return try self.stream.decodeUpTo(self.stream.frames.items.len);
-        }
-
         // Steady-state chunk: drain any previous in-flight chunk first, then launch async.
         const prev_pcm = try self.waitIdle();
-        const start = self.stream.emitted_frames;
         const end_frame = self.stream.frames.items.len;
-        const ctx_start = start -| self.stream.left_context_frames;
-        const ctx_frames = start - ctx_start;
+        if (std.c.getenv("DMLX_C2W_ASYNC") == null) {
+            const current = self.stream.decodeUpTo(end_frame) catch |err| {
+                if (prev_pcm) |pcm| self.stream.allocator.free(pcm);
+                return err;
+            };
+            return try joinPcm(self.stream.allocator, prev_pcm, current);
+        }
+        const new_frames = self.stream.newFrames(end_frame);
         self.stream.emitted_frames = end_frame;
 
         SharedCode2WavWorker.ensureStarted() catch {
-            // Fallback to synchronous decode if thread spawn fails.
-            const full_pcm = try self.stream.model.decodeFrames(self.stream.frames.items[ctx_start..end_frame]);
-            defer self.stream.allocator.free(full_pcm);
-            const skip = ctx_frames * samples_per_frame;
-            const valid = if (skip < full_pcm.len) full_pcm[skip..] else &[_]f32{};
-            const cur_pcm = try self.stream.allocator.dupe(f32, valid);
-            if (prev_pcm) |pp| self.stream.allocator.free(pp);
-            return cur_pcm;
+            const cur_pcm = self.stream.model.decodeIncremental(
+                new_frames,
+                &self.stream.codec_state,
+            ) catch |err| {
+                if (prev_pcm) |pcm| self.stream.allocator.free(pcm);
+                return err;
+            };
+            return try joinPcm(self.stream.allocator, prev_pcm, cur_pcm);
         };
 
-        const owned = try self.stream.allocator.dupe([16]u32, self.stream.frames.items[ctx_start..end_frame]);
+        const owned = self.stream.allocator.dupe([16]u32, new_frames) catch |err| {
+            if (prev_pcm) |pcm| self.stream.allocator.free(pcm);
+            return err;
+        };
         _ = pthread.pthread_mutex_lock(&SharedCode2WavWorker.mu);
         SharedCode2WavWorker.job_allocator = self.stream.allocator;
         SharedCode2WavWorker.job_model = self.stream.model;
         SharedCode2WavWorker.job_frames = owned;
-        SharedCode2WavWorker.job_skip_samples = ctx_frames * samples_per_frame;
+        SharedCode2WavWorker.job_state = &self.stream.codec_state;
         SharedCode2WavWorker.state.store(SharedCode2WavWorker.PENDING, .release);
         _ = pthread.pthread_cond_broadcast(&SharedCode2WavWorker.cond);
         _ = pthread.pthread_mutex_unlock(&SharedCode2WavWorker.mu);
         self.has_dispatched = true;
+        if (is_first) return try self.waitIdle();
         return prev_pcm;
     }
 
     pub fn flushTail(self: *AsyncSpeechStream) !?[]f32 {
-        return try self.stream.flush();
+        const previous = try self.waitIdle();
+        const tail = self.stream.flush() catch |err| {
+            if (previous) |pcm| self.stream.allocator.free(pcm);
+            return err;
+        };
+        return try joinPcm(self.stream.allocator, previous, tail);
     }
 };
+
+const ParityMetrics = struct {
+    max_error: f32,
+    equal_bits: usize,
+    failed_samples: usize,
+};
+
+fn reportPcmDifference(label: []const u8, expected: []const f32, actual: []const f32) !ParityMetrics {
+    try std.testing.expectEqual(expected.len, actual.len);
+    var metrics = ParityMetrics{ .max_error = 0, .equal_bits = 0, .failed_samples = 0 };
+    for (expected, actual) |a, b| {
+        try std.testing.expect(std.math.isFinite(b));
+        try std.testing.expect(b >= -1.0 and b <= 1.0);
+        metrics.max_error = @max(metrics.max_error, @abs(a - b));
+        if (@as(u32, @bitCast(a)) == @as(u32, @bitCast(b))) metrics.equal_bits += 1;
+        if (@abs(a - b) > 2e-3 + 2e-2 * @abs(a)) metrics.failed_samples += 1;
+    }
+    std.debug.print("code2wav {s}: bitwise={d}/{d} max_abs={d:.8} outside_reference_tolerance={d}\n", .{
+        label,
+        metrics.equal_bits,
+        expected.len,
+        metrics.max_error,
+        metrics.failed_samples,
+    });
+    return metrics;
+}
+
+fn measureLegacyWindowParity(
+    model: *const Code2WavModel,
+    frames: []const [16]u32,
+    expected: []const f32,
+    splits: []const usize,
+) !ParityMetrics {
+    var actual: std.ArrayList(f32) = .empty;
+    defer actual.deinit(model.allocator);
+    var start: usize = 0;
+    for (splits) |count| {
+        const end = start + count;
+        const context_start = start -| @as(usize, 25);
+        const whole_window = try model.decodeFrames(frames[context_start..end]);
+        defer model.allocator.free(whole_window);
+        const skip = (start - context_start) * samples_per_frame;
+        try actual.appendSlice(model.allocator, whole_window[skip..]);
+        start = end;
+    }
+    try std.testing.expectEqual(frames.len, start);
+    return reportPcmDifference("legacy 25-frame left context", expected, actual.items);
+}
+
+fn measureIncrementalParity(
+    model: *const Code2WavModel,
+    frames: []const [16]u32,
+    expected: []const f32,
+    splits: []const usize,
+) !ParityMetrics {
+    var state = try Code2WavStreamState.init(model.allocator, model.pre_layers.len);
+    defer state.deinit(model.allocator);
+    var actual: std.ArrayList(f32) = .empty;
+    defer actual.deinit(model.allocator);
+    var start: usize = 0;
+    for (splits) |count| {
+        const pcm = try model.decodeIncremental(frames[start..][0..count], &state);
+        defer model.allocator.free(pcm);
+        try actual.appendSlice(model.allocator, pcm);
+        start += count;
+    }
+    try std.testing.expectEqual(frames.len, start);
+    return reportPcmDifference("incremental new frames", expected, actual.items);
+}
+
+test "code2wav real checkpoint incremental parity" {
+    c.initErrorHandler();
+    const path_z = std.c.getenv("DMLX_QWEN3_OMNI_MODEL") orelse return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const model_path = std.mem.span(path_z);
+    const config_path = try std.fs.path.join(allocator, &.{ model_path, "config.json" });
+    defer allocator.free(config_path);
+    var io_state = std.Io.Threaded.init_single_threaded;
+    const config_json = try std.Io.Dir.cwd().readFileAlloc(io_state.io(), config_path, allocator, .limited(16 * 1024 * 1024));
+    defer allocator.free(config_json);
+    const cfg = try config_mod.Qwen3OmniConfig.parse(allocator, config_json);
+    const gpu_device = c.c.mlx_device_new_type(c.c.MLX_GPU, 0);
+    const gpu_stream = c.c.mlx_stream_new_thread_unsafe(gpu_device);
+    _ = c.c.mlx_device_free(gpu_device);
+    const previous_stream = c.c.mlx_default_gpu_stream_new();
+    defer _ = c.c.mlx_stream_free(previous_stream);
+    _ = c.c.mlx_set_default_stream(gpu_stream);
+    defer _ = c.c.mlx_set_default_stream(previous_stream);
+    var ctx = EagerContext.initWithStream(allocator, .{ .inner = gpu_stream });
+    defer ctx.deinit();
+    var index = try safetensors_reader.loadOrBuildIndex(allocator, model_path);
+    defer index.deinit();
+    var model = try Code2WavModel.load(allocator, ctx, &index, cfg.code2wav, cfg.quant_group_size, cfg.quant_bits);
+    defer model.deinit();
+    try std.testing.expect(model.native_engine != null);
+
+    const frame_count = 77;
+    const frames = try allocator.alloc([16]u32, frame_count);
+    defer allocator.free(frames);
+    for (frames, 0..) |*frame, frame_index| {
+        for (frame, 0..) |*code, quantizer| {
+            code.* = @intCast((frame_index * 31 + quantizer * 197) % cfg.code2wav.codebook_size);
+        }
+    }
+    const first_whole = try model.decodeFrames(frames[0..1]);
+    defer allocator.free(first_whole);
+    const first = try measureIncrementalParity(&model, frames[0..1], first_whole, &.{1});
+    try std.testing.expectEqual(first_whole.len, first.equal_bits);
+    const whole = try model.decodeFrames(frames);
+    defer allocator.free(whole);
+    try std.testing.expectEqual(frame_count * samples_per_frame, whole.len);
+    const cold = try measureIncrementalParity(&model, frames, whole, &.{77});
+    try std.testing.expectEqual(whole.len, cold.equal_bits);
+
+    const standard_splits = [_]usize{ 1, 25, 25, 25, 1 };
+    var legacy_standard: ParityMetrics = undefined;
+    var incremental_standard: ParityMetrics = undefined;
+    for (0..3) |run_index| {
+        const t0 = std.Io.Timestamp.now(io_state.io(), .awake);
+        legacy_standard = try measureLegacyWindowParity(&model, frames, whole, &standard_splits);
+        const t1 = std.Io.Timestamp.now(io_state.io(), .awake);
+        incremental_standard = try measureIncrementalParity(&model, frames, whole, &standard_splits);
+        const t2 = std.Io.Timestamp.now(io_state.io(), .awake);
+        std.debug.print("code2wav interleaved run={d} legacy_ms={d:.3} incremental_ms={d:.3}\n", .{
+            run_index,
+            @as(f64, @floatFromInt(t0.durationTo(t1).toNanoseconds())) / 1e6,
+            @as(f64, @floatFromInt(t1.durationTo(t2).toNanoseconds())) / 1e6,
+        });
+        try std.testing.expect(incremental_standard.max_error <= legacy_standard.max_error);
+        try std.testing.expect(incremental_standard.failed_samples <= legacy_standard.failed_samples);
+    }
+    const one_frame_splits = [_]usize{1} ** frame_count;
+    const incremental_by_frame = try measureIncrementalParity(&model, frames, whole, &one_frame_splits);
+    try std.testing.expect(incremental_by_frame.max_error <= legacy_standard.max_error);
+    try std.testing.expect(incremental_by_frame.failed_samples <= legacy_standard.failed_samples);
+
+    const irregular_splits = [_]usize{ 7, 1, 31, 2, 36 };
+    const legacy_irregular = try measureLegacyWindowParity(&model, frames, whole, &irregular_splits);
+    const incremental_irregular = try measureIncrementalParity(&model, frames, whole, &irregular_splits);
+    try std.testing.expect(incremental_irregular.max_error <= legacy_irregular.max_error);
+    try std.testing.expect(incremental_irregular.failed_samples <= legacy_irregular.failed_samples);
+
+    var async_stream = try AsyncSpeechStream.init(allocator, &model);
+    defer async_stream.deinit();
+    var async_pcm: std.ArrayList(f32) = .empty;
+    defer async_pcm.deinit(allocator);
+    for (frames[0..52]) |frame| {
+        if (try async_stream.pushFrame(frame)) |pcm| {
+            defer allocator.free(pcm);
+            try async_pcm.appendSlice(allocator, pcm);
+        }
+    }
+    if (try async_stream.waitIdle()) |pcm| {
+        defer allocator.free(pcm);
+        try async_pcm.appendSlice(allocator, pcm);
+    }
+    if (try async_stream.flushTail()) |pcm| {
+        defer allocator.free(pcm);
+        try async_pcm.appendSlice(allocator, pcm);
+    }
+    try std.testing.expectEqual(52 * samples_per_frame, async_pcm.items.len);
+    for (async_pcm.items) |sample| {
+        try std.testing.expect(std.math.isFinite(sample));
+        try std.testing.expect(sample >= -1.0 and sample <= 1.0);
+    }
+    std.debug.print("code2wav async 1+25+25+1: samples={d}\n", .{async_pcm.items.len});
+}
+
+test "code2wav attention window retains causal sliding positions" {
+    const allocator = std.testing.allocator;
+    const mask = try makeAttentionMask(allocator, 4, 4, 3);
+    defer allocator.free(mask);
+    try std.testing.expectEqualSlices(bool, &.{
+        true,  true,  true,  false, false, false,
+        false, true,  true,  true,  false, false,
+        false, false, true,  true,  true,  false,
+        false, false, false, true,  true,  true,
+    }, mask);
+}
+
+test "code2wav history length is bounded by sliding window" {
+    try std.testing.expectEqual(@as(usize, 0), retainedHistoryLength(0, 72));
+    try std.testing.expectEqual(@as(usize, 71), retainedHistoryLength(96, 72));
+    try std.testing.expectEqual(@as(usize, 71), retainedHistoryLength(1000, 72));
+}
+
+test "code2wav whole attention applies the sliding window" {
+    const allocator = std.testing.allocator;
+    const mask = try makeFullAttentionMask(allocator, 4, 3);
+    defer allocator.free(mask);
+    try std.testing.expectEqualSlices(bool, &.{
+        true,  false, false, false,
+        true,  true,  false, false,
+        true,  true,  true,  false,
+        false, true,  true,  true,
+    }, mask);
+}
+
+fn expectArrayClose(expected: Array, actual: []const f32) !void {
+    const whole = try expected.dataSlice(f32);
+    try std.testing.expectEqual(whole.len, actual.len);
+    for (whole, actual) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-5);
+}
+
+test "code2wav causal convolution matches whole decode across chunks" {
+    const allocator = std.testing.allocator;
+    var ctx = EagerContext.init(allocator);
+    defer ctx.deinit();
+    var weight = try Array.fromData(allocator, f32, &.{
+        0.25, -0.5, 0.75,  1.0,  -0.25, 0.5,
+        1.0,  0.5,  -0.25, 0.75, -0.5,  0.25,
+    }, &.{ 2, 3, 2 });
+    defer weight.deinit();
+    var bias = try Array.fromData(allocator, f32, &.{ 0.125, -0.375 }, &.{2});
+    defer bias.deinit();
+    const conv = CausalConv1d{
+        .weight = weight,
+        .bias = bias,
+        .kernel_sz = 3,
+        .dilation = 2,
+        .stride = 1,
+        .groups = 1,
+    };
+    var input = try Array.fromData(allocator, f32, &.{
+        1, 2, 3, 4,  5,  6,
+        7, 8, 9, 10, 11, 12,
+    }, &.{ 1, 6, 2 });
+    defer input.deinit();
+    var whole = try conv.forward(ctx, input);
+    defer whole.deinit();
+
+    var history = ConvHistory{};
+    defer history.deinit();
+    var actual: std.ArrayList(f32) = .empty;
+    defer actual.deinit(allocator);
+    const splits = [_]usize{ 1, 2, 3 };
+    var start: i32 = 0;
+    for (splits) |count| {
+        const end = start + @as(i32, @intCast(count));
+        var chunk = try shape_mod.slice(ctx, input, &.{ 0, start, 0 }, &.{ 1, end, 2 }, &.{});
+        defer chunk.deinit();
+        var output = try conv.forwardIncremental(ctx, chunk, &history);
+        defer output.deinit();
+        try actual.appendSlice(allocator, try output.dataSlice(f32));
+        start = end;
+    }
+    try expectArrayClose(whole, actual.items);
+    try std.testing.expectEqual(@as(i32, 4), history.value.?.shape()[1]);
+}
+
+test "code2wav flush joins previous and tail pcm in order" {
+    const allocator = std.testing.allocator;
+    const previous = try allocator.dupe(f32, &.{ 1, 2 });
+    const tail = try allocator.dupe(f32, &.{3});
+    const joined = try joinPcm(allocator, previous, tail);
+    defer allocator.free(joined.?);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3 }, joined.?);
+}
+
+test "code2wav speech stream selects only unemitted frames" {
+    const allocator = std.testing.allocator;
+    var layers: [8]PreTransformerLayer = undefined;
+    var model: Code2WavModel = undefined;
+    model.pre_layers = &layers;
+    var stream = try SpeechStream.init(allocator, &model);
+    defer stream.deinit();
+    for (0..52) |index| {
+        var frame = [_]u32{0} ** 16;
+        frame[0] = @intCast(index);
+        try stream.frames.append(allocator, frame);
+    }
+    stream.emitted_frames = 26;
+    const fresh = stream.newFrames(51);
+    try std.testing.expectEqual(@as(usize, 25), fresh.len);
+    try std.testing.expectEqual(@as(u32, 26), fresh[0][0]);
+    try std.testing.expectEqual(@as(u32, 50), fresh[24][0]);
+}
+
+test "code2wav stream state initializes and releases every owner" {
+    const allocator = std.testing.allocator;
+    var state = try Code2WavStreamState.init(allocator, 8);
+    try std.testing.expectEqual(@as(usize, 0), state.position);
+    try std.testing.expectEqual(@as(usize, 8), state.transformer.len);
+    state.transformer[0].keys = try Array.zeros(allocator, &.{ 1, 2, 3, 4 }, .float32);
+    state.conv_histories[0].value = try Array.zeros(allocator, &.{ 1, 6, 8 }, .float32);
+    state.transconv_overlaps[0].value = try Array.zeros(allocator, &.{ 1, 2, 8 }, .float32);
+    state.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), state.position);
+}
+
+test "code2wav transposed convolution matches whole decode across overlaps" {
+    const allocator = std.testing.allocator;
+    var ctx = EagerContext.init(allocator);
+    defer ctx.deinit();
+    var weight = try Array.fromData(allocator, f32, &.{ 0.25, -0.5, 0.75, 1.0 }, &.{ 1, 4, 1 });
+    defer weight.deinit();
+    var bias = try Array.fromData(allocator, f32, &.{0.125}, &.{1});
+    defer bias.deinit();
+    const conv = CausalTransConv1d{
+        .weight = weight,
+        .bias = bias,
+        .kernel_sz = 4,
+        .stride = 2,
+    };
+    var input = try Array.fromData(allocator, f32, &.{ 1, 2, 3, 4, 5, 6 }, &.{ 1, 6, 1 });
+    defer input.deinit();
+    var whole = try conv.forward(ctx, input);
+    defer whole.deinit();
+
+    var overlap = TransConvOverlap{};
+    defer overlap.deinit();
+    var actual: std.ArrayList(f32) = .empty;
+    defer actual.deinit(allocator);
+    const splits = [_]usize{ 1, 2, 3 };
+    var start: i32 = 0;
+    for (splits) |count| {
+        const end = start + @as(i32, @intCast(count));
+        var chunk = try shape_mod.slice(ctx, input, &.{ 0, start, 0 }, &.{ 1, end, 1 }, &.{});
+        defer chunk.deinit();
+        var output = try conv.forwardIncremental(ctx, chunk, &overlap);
+        defer output.deinit();
+        try actual.appendSlice(allocator, try output.dataSlice(f32));
+        start = end;
+    }
+    try expectArrayClose(whole, actual.items);
+    try std.testing.expectEqual(@as(i32, 2), overlap.value.?.shape()[1]);
+}

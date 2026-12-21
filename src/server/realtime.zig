@@ -19,8 +19,10 @@ const ws = @import("websocket.zig");
 const proto = @import("realtime_protocol.zig");
 const session_mod = @import("realtime_session.zig");
 const vad_mod = @import("../audio/vad.zig");
+const controls_mod = @import("realtime_controls.zig");
+const audio_backend = @import("../audio/backend.zig");
 const gpu_lock = @import("../gpu_lock.zig");
-const qwen3_omni_session = @import("../models/qwen3_omni/session.zig");
+const generation = @import("../generation.zig");
 const runtime_config = @import("../runtime_config.zig");
 const tool_calling = @import("../tool_calling.zig");
 const pthread = @cImport(@cInclude("pthread.h"));
@@ -104,6 +106,10 @@ const OmniGpuWorker = struct {
 const max_ws_payload_bytes: usize = 16 * 1024 * 1024;
 const idle_ping_interval_ns: u64 = 30 * std.time.ns_per_s;
 const pong_timeout_ns: u64 = 15 * std.time.ns_per_s;
+const idle_session_timeout_ns: u64 = 300 * std.time.ns_per_s;
+const max_barge_pause_ns: u64 = 600 * std.time.ns_per_ms;
+const max_concurrent_realtime_sessions: usize = 4;
+var active_realtime_sessions = std.atomic.Value(usize).init(0);
 
 fn monotonicNs() u64 {
     return std.c.mach_absolute_time() * 125 / 3;
@@ -125,10 +131,45 @@ fn stripToolCallBlocks(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
+const AsyncSttJob = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    sink: proto.OutSink,
+    pcm: []u8,
+    item_seq: u64,
+
+    fn run(self: *AsyncSttJob) void {
+        defer {
+            self.allocator.free(self.pcm);
+            self.allocator.destroy(self);
+        }
+        if (self.sink.hasFailed()) return;
+        const wav = audio_backend.encodeWavPcm16(self.allocator, self.pcm, 24000, 1) catch |err| {
+            std.log.warn("[Realtime] async STT WAV encode failed: {}", .{err});
+            return;
+        };
+        defer self.allocator.free(wav);
+        var transcript = audio_backend.transcribe(self.allocator, self.io, .{ .audio_bytes = wav, .filename = "realtime-input.wav" }) catch |err| {
+            if (err == error.SttBackendUnavailable) {
+                std.log.debug("[Realtime] input transcription skipped: no STT backend", .{});
+                return;
+            }
+            std.log.warn("[Realtime] input transcription failed: {}", .{err});
+            proto.writeError(self.sink, self.allocator, "stt_failed", "Audio transcription failed");
+            return;
+        };
+        defer transcript.deinit(self.allocator);
+        if (self.sink.hasFailed()) return;
+        proto.writeInputAudioTranscriptCompleted(self.sink, self.allocator, self.item_seq, transcript.text) catch |err| {
+            std.log.debug("[Realtime] async STT transcript write skipped: {}", .{err});
+        };
+    }
+};
+
 fn commitOmniInputAudio(
     allocator: std.mem.Allocator,
     io: std.Io,
-    fd: std.posix.fd_t,
+    sink: proto.OutSink,
     session: *RealtimeSession,
 ) !bool {
     const pcm = try session.input_audio_buf.toOwnedSlice(allocator);
@@ -139,7 +180,34 @@ fn commitOmniInputAudio(
     if (session.pending_audio_pcm16) |old| allocator.free(old);
     session.pending_audio_pcm16 = pcm;
     session.audio_item_seq += 1;
-    try proto.writeAudioBufferCommitted(fd, io, allocator, session.audio_item_seq);
+    try proto.writeAudioBufferCommitted(sink, allocator, session.audio_item_seq);
+
+    // Offload optional UI transcription off the voice-turn hot path so Qwen3-Omni
+    // native audio-in starts immediately (saves 150-400 ms TTFT). The thread is
+    // joined before the next commit and before `sender.deinit()`.
+    session.joinStt();
+    const pcm_copy = allocator.dupe(u8, pcm) catch |err| {
+        std.log.warn("[Realtime] async STT dupe failed: {}", .{err});
+        return true;
+    };
+    const job = allocator.create(AsyncSttJob) catch |err| {
+        allocator.free(pcm_copy);
+        std.log.warn("[Realtime] async STT job alloc failed: {}", .{err});
+        return true;
+    };
+    job.* = .{
+        .allocator = allocator,
+        .io = io,
+        .sink = sink,
+        .pcm = pcm_copy,
+        .item_seq = session.audio_item_seq,
+    };
+    session.stt_thread = std.Thread.spawn(.{}, AsyncSttJob.run, .{job}) catch |err| {
+        allocator.free(pcm_copy);
+        allocator.destroy(job);
+        std.log.warn("[Realtime] async STT spawn failed: {}", .{err});
+        return true;
+    };
     return true;
 }
 
@@ -200,8 +268,7 @@ const ToolCallStreamFilter = struct {
 
 fn handleMidStreamClientEvent(
     allocator: std.mem.Allocator,
-    io: std.Io,
-    fd: std.posix.fd_t,
+    sink: proto.OutSink,
     session: *RealtimeSession,
     client_ev: *proto.ClientEvent,
     cancelled: *bool,
@@ -210,42 +277,75 @@ fn handleMidStreamClientEvent(
     switch (client_ev.*) {
         .would_block, .pong, .invalid, .response_create, .session_reset, .input_audio_commit, .item_delete => {},
         .closed => peer_closed.* = true,
-        .response_cancel => cancelled.* = true,
-        .item_create => |*it| session.ingestItem(it) catch |err| {
-            std.log.warn("[Realtime] mid-stream item ingest failed: {}", .{err});
+        .response_cancel => {
+            _ = sink.purgeAudio();
+            cancelled.* = true;
+        },
+        .item_create => |*it| {
+            if (it.text) |txt| {
+                if (controls_mod.isEmergencyStopPhrase(txt)) {
+                    session.actions_frozen_by_speech = true;
+                    _ = sink.purgeAudio();
+                    cancelled.* = true;
+                }
+            }
+            session.ingestItem(it) catch |err| {
+                std.log.warn("[Realtime] mid-stream item ingest failed: {}", .{err});
+            };
         },
         .input_audio_append => |pcm| {
-            if (session.input_audio_buf.items.len + pcm.len <= max_ws_payload_bytes) {
-                session.input_audio_buf.appendSlice(allocator, pcm) catch |err| {
-                    std.log.warn("[Realtime] mid-stream audio append failed: {}", .{err});
+            if (session.barge_audio_buf.items.len + pcm.len <= max_ws_payload_bytes) {
+                session.barge_audio_buf.appendSlice(allocator, pcm) catch |err| {
+                    std.log.warn("[Realtime] mid-stream barge audio append failed: {}", .{err});
                 };
             }
             if (session.vad_enabled and session.vad_interrupt_response) {
-                const rms = vad_mod.EnergyVad.computeRmsPcm16(pcm);
-                const n_samples = pcm.len / 2;
-                // Require sustained speech (>=100 ms at RMS >= 0.035) during playback/decode
-                // so keyboard clicks or brief speaker echo do not self-cancel the reply.
-                if (rms >= 0.035) {
-                    session.vad_barge_samples += n_samples;
-                    if (session.vad_barge_samples >= 24 * 100) {
+                switch (session.vad.checkBargeInVerdict(pcm)) {
+                    .none => {
+                        if (!session.barge_in_paused and !session.vad_in_speech) {
+                            // Keep a 2-second pre-roll window for barge-in speech.
+                            const keep: usize = 24000 * 2 * 2;
+                            if (session.barge_audio_buf.items.len > keep * 2) {
+                                const start = session.barge_audio_buf.items.len - keep;
+                                std.mem.copyForwards(u8, session.barge_audio_buf.items[0..keep], session.barge_audio_buf.items[start..]);
+                                session.barge_audio_buf.items.len = keep;
+                            }
+                        }
+                    },
+                    .pause => {
+                        // Tentative barge-in (#10): pause outgoing audio & freeze tool actions
+                        // without cancelling yet so brief coughs/backchannels can resume.
+                        session.barge_in_paused = true;
+                        session.actions_frozen_by_speech = true;
+                    },
+                    .resume_playback => {
+                        // False barge-in recovered: resume playback and unfreeze actions.
+                        session.barge_in_paused = false;
+                        session.actions_frozen_by_speech = false;
+                        session.barge_audio_buf.clearRetainingCapacity();
+                    },
+                    .confirm_cancel => {
+                        // Confirmed barge-in: purge stale queued audio immediately so
+                        // client playback cuts off within one frame, then promote captured
+                        // user audio into `input_audio_buf`.
+                        _ = sink.purgeAudio();
+                        session.barge_in_paused = false;
+                        session.actions_frozen_by_speech = true;
                         if (!session.vad_in_speech) {
                             session.vad_in_speech = true;
-                            session.vad_speech_samples = session.vad_barge_samples;
-                            session.vad_silence_samples = 0;
-                            proto.writeSpeechStarted(fd, io, allocator, session.audio_item_seq + 1) catch {
+                            proto.writeSpeechStarted(sink, allocator, session.audio_item_seq + 1) catch {
                                 peer_closed.* = true;
                             };
                         }
+                        if (session.barge_audio_buf.items.len > 0) {
+                            session.input_audio_buf.clearRetainingCapacity();
+                            session.input_audio_buf.appendSlice(allocator, session.barge_audio_buf.items) catch |err| {
+                                std.log.warn("[Realtime] barge audio promotion failed: {}", .{err});
+                            };
+                            session.barge_audio_buf.clearRetainingCapacity();
+                        }
                         cancelled.* = true;
-                    }
-                } else if (!session.vad_in_speech) {
-                    session.vad_barge_samples = 0;
-                    const keep: usize = 24000;
-                    if (session.input_audio_buf.items.len > keep * 2) {
-                        const start = session.input_audio_buf.items.len - keep;
-                        std.mem.copyForwards(u8, session.input_audio_buf.items[0..keep], session.input_audio_buf.items[start..]);
-                        session.input_audio_buf.items.len = keep;
-                    }
+                    },
                 }
             }
         },
@@ -261,7 +361,7 @@ fn runOmniRealtimeResponse(
     allocator: std.mem.Allocator,
     io: std.Io,
     state: *ServerState,
-    fd: std.posix.fd_t,
+    sink: proto.OutSink,
     ws_reader: *ws.Reader,
     session: *RealtimeSession,
     overrides: *const proto.ResponseCreateOverrides,
@@ -271,7 +371,7 @@ fn runOmniRealtimeResponse(
         allocator: std.mem.Allocator,
         io: std.Io,
         state: *ServerState,
-        fd: std.posix.fd_t,
+        sink: proto.OutSink,
         ws_reader: *ws.Reader,
         session: *RealtimeSession,
         overrides: *const proto.ResponseCreateOverrides,
@@ -283,7 +383,7 @@ fn runOmniRealtimeResponse(
                 a.allocator,
                 a.io,
                 a.state,
-                a.fd,
+                a.sink,
                 a.ws_reader,
                 a.session,
                 a.overrides,
@@ -296,28 +396,50 @@ fn runOmniRealtimeResponse(
         .allocator = allocator,
         .io = io,
         .state = state,
-        .fd = fd,
+        .sink = sink,
         .ws_reader = ws_reader,
         .session = session,
         .overrides = overrides,
         .peer_closed = peer_closed,
     };
-    try OmniGpuWorker.run(&Args.exec, &args);
+    const seq_before = session.response_seq;
+    OmniGpuWorker.run(&Args.exec, &args) catch |err| {
+        if (isTransportError(err) or peer_closed.* or sink.hasFailed()) return err;
+        // A model-side failure leaves the isolated Thinker KV mid-write; drop it so the
+        // next turn re-prefills from a clean system prompt instead of killing the socket.
+        std.log.err("[Realtime] turn failed: {}; resetting Omni conversation", .{err});
+        if (session.rt_session) |rt_sess| {
+            if (session.rt_ops) |rt_ops| rt_ops.resetConversation(rt_sess);
+        }
+        session.omni_system_sent = false;
+        session.session_active = false;
+        if (session.response_seq == seq_before) session.response_seq += 1;
+        proto.writeError(sink, allocator, "turn_failed", @errorName(err));
+        try proto.writeResponseFailed(sink, allocator, session.response_seq, @errorName(err));
+    };
+}
+
+fn isTransportError(err: anyerror) bool {
+    return switch (err) {
+        error.BrokenPipe, error.WriteTimeout, error.ConnectionResetByPeer, error.ProtocolError => true,
+        else => false,
+    };
 }
 
 fn runOmniRealtimeResponseOnWorker(
     allocator: std.mem.Allocator,
     io: std.Io,
     state: *ServerState,
-    fd: std.posix.fd_t,
+    sink: proto.OutSink,
     ws_reader: *ws.Reader,
     session: *RealtimeSession,
     overrides: *const proto.ResponseCreateOverrides,
     peer_closed: *bool,
     ws_gpu_stream: @import("mlx").c.c.mlx_stream,
 ) !void {
-    const omni_adapter = state.qwen3_omni orelse {
-        proto.writeError(fd, io, allocator, "omni_model_required", "/v1/realtime requires an Omni model (e.g. Qwen3-Omni-30B-A3B-Instruct-4bit)");
+    if (peer_closed.* or sink.hasFailed()) return;
+    const rt_ops = state.vtable.realtime orelse {
+        proto.writeError(sink, allocator, "omni_model_required", "/v1/realtime requires a model exposing RealtimeOps (e.g. Qwen3-Omni-30B-A3B-Instruct-4bit)");
         return;
     };
     const turn_t0 = monotonicNs();
@@ -334,35 +456,73 @@ fn runOmniRealtimeResponseOnWorker(
     const turn_img = session.pending_image;
     session.pending_image = null;
     defer if (turn_img) |img| allocator.free(img);
+    const turn_crop_img = session.pending_crop_image;
+    session.pending_crop_image = null;
+    defer if (turn_crop_img) |img| allocator.free(img);
 
-    const saved_stream = omni_adapter.bindStream(ws_gpu_stream);
-    defer _ = omni_adapter.bindStream(saved_stream);
-
-    if (session.omni_session == null) {
-        const seed: u64 = @intCast(std.Io.Timestamp.now(io, .real).toMilliseconds());
-        session.omni_session = try qwen3_omni_session.OmniVoiceSession.init(allocator, omni_adapter, seed);
-    }
-    const os = &session.omni_session.?;
-
-    // Encode optional screen image via Qwen3-Omni VisionTower (~96 tokens for low-latency 1fps).
-    var encoded_image: ?@import("../models/qwen3_omni/vision_tower.zig").EncodedImage = null;
-    defer if (encoded_image) |*ei| ei.deinit();
-    var vision_ms: f64 = 0.0;
+    // Evaluate full-screen action-effect stuck breaker (#3) before visual encoding.
+    var stuck_tripped = false;
     if (turn_img) |img| {
         if (img.len > 0) {
-            const vt0 = monotonicNs();
-            encoded_image = try os.encodeImageBytes(img, qwen38_preprocess.REALTIME_MAX_PIXELS);
-            vision_ms = @as(f64, @floatFromInt(monotonicNs() - vt0)) / 1e6;
+            if (session.observeScreenFrame(img)) |verdict| {
+                if (verdict == .tripped_stuck) {
+                    stuck_tripped = true;
+                    session.stuck_breaker.consecutive_no_change = 0;
+                    std.log.warn("[Realtime] ActionStuckBreaker tripped after {d} unchanged frames", .{session.stuck_breaker.max_no_change});
+                }
+            }
         }
     }
 
-    // Encode user audio directly via Qwen3-Omni AudioTower.
+    const saved_stream = rt_ops.bindStream(state.vtable.ptr, ws_gpu_stream);
+    defer _ = rt_ops.bindStream(state.vtable.ptr, saved_stream);
+
+    if (session.rt_session == null) {
+        const seed: u64 = @intCast(std.Io.Timestamp.now(io, .real).toMilliseconds());
+        session.rt_ops = rt_ops;
+        session.rt_session = try rt_ops.createSession(state.vtable.ptr, allocator, seed);
+    }
+    const rt_sess = session.rt_session.?;
+
+    // Encode full-screen and/or ROI crop images via ModelVTable.realtime (#5).
+    // When both arrive in the same turn, splice BOTH so the model sees global screen
+    // context AND the high-detail cropped region simultaneously.
+    var encoded_images_buf: [2]generation.RealtimeImageHandle = undefined;
+    var n_encoded_images: usize = 0;
+    defer for (encoded_images_buf[0..n_encoded_images]) |img_h| rt_ops.freeImage(img_h, allocator);
+    var vision_ms: f64 = 0.0;
+    var vision_cached = false;
+
+    const raw_imgs = [_]?[]u8{ turn_img, turn_crop_img };
+    for (raw_imgs, 0..) |maybe_img, img_idx| {
+        const img = maybe_img orelse continue;
+        if (img.len == 0) continue;
+        const vt0 = monotonicNs();
+        if (img_idx == 0) {
+            if (try session.cachedRealtimeImage(rt_ops, img)) |cached| {
+                encoded_images_buf[n_encoded_images] = cached;
+                n_encoded_images += 1;
+                vision_cached = true;
+                vision_ms += @as(f64, @floatFromInt(monotonicNs() - vt0)) / 1e6;
+                continue;
+            }
+        }
+        const enc_img = try rt_ops.encodeImageBytes(rt_sess, allocator, img, qwen38_preprocess.REALTIME_MAX_PIXELS);
+        if (img_idx == 0) {
+            try session.cacheRealtimeImage(rt_ops, img, enc_img);
+        }
+        encoded_images_buf[n_encoded_images] = enc_img;
+        n_encoded_images += 1;
+        vision_ms += @as(f64, @floatFromInt(monotonicNs() - vt0)) / 1e6;
+    }
+
+    // Encode user audio directly via ModelVTable.realtime.
     var audio_embeds: ?@import("mlx").array.Array = null;
     defer if (audio_embeds) |*ae| ae.deinit();
     var n_audio_tokens: usize = 0;
     if (turn_audio) |pcm| {
         if (pcm.len > 0) {
-            audio_embeds = try os.encodeAudioPcm16(pcm, 24000);
+            audio_embeds = try rt_ops.encodeAudioPcm16(rt_sess, pcm, 24000);
             n_audio_tokens = @intCast(audio_embeds.?.shape()[0]);
         }
     }
@@ -371,16 +531,8 @@ fn runOmniRealtimeResponseOnWorker(
     defer prompt_ids.deinit(allocator);
     const tokenizer = state.tokenizer_backend.asStrategy();
 
-    // Auto-reset isolated Thinker KV cache before approaching its 8192-token cap
-    // so long multi-turn Realtime sessions never overflow KV or OOM.
-    const cur_kv_len = if (os.thinker_caches.len > 0) os.thinker_caches[0].currentLen() else 0;
-    if (cur_kv_len >= 7168) {
-        std.log.info("[Realtime] auto-resetting Thinker KV cache at {d} tokens to prevent overflow/OOM", .{cur_kv_len});
-        os.resetConversation();
-        _ = @import("mlx").c.c.mlx_clear_cache();
-        session.omni_system_sent = false;
-    }
-
+    const cur_kv_len = rt_ops.kvLen(rt_sess);
+    var system_prompt_len: usize = 0;
     if (!session.omni_system_sent) {
         var sys_buf = std.ArrayList(u8).empty;
         defer sys_buf.deinit(allocator);
@@ -395,26 +547,37 @@ fn runOmniRealtimeResponseOnWorker(
         defer allocator.free(sys_toks);
         try prompt_ids.appendSlice(allocator, sys_toks);
         session.omni_system_sent = true;
+        system_prompt_len = prompt_ids.items.len;
     }
 
-    const user_open = try tokenizer.encode("<|im_start|>user\n", false, allocator);
-    defer allocator.free(user_open);
+    const user_open = session.cached_user_open_toks orelse blk: {
+        const toks = try tokenizer.encode("<|im_start|>user\n", false, allocator);
+        session.cached_user_open_toks = toks;
+        break :blk toks;
+    };
     try prompt_ids.appendSlice(allocator, user_open);
 
-    if (encoded_image) |ei| {
-        try prompt_ids.append(allocator, 151652); // <|vision_start|>
-        for (0..ei.n_image_pad) |_| {
-            try prompt_ids.append(allocator, omni_adapter.thinker.cfg.image_token_id);
+    for (encoded_images_buf[0..n_encoded_images]) |ei| {
+        try prompt_ids.append(allocator, rt_ops.vision_start_token_id);
+        for (0..rt_ops.imageNumTokens(ei)) |_| {
+            try prompt_ids.append(allocator, rt_ops.image_token_id);
         }
-        try prompt_ids.append(allocator, 151653); // <|vision_end|>
+        try prompt_ids.append(allocator, rt_ops.vision_end_token_id);
     }
 
     if (n_audio_tokens > 0) {
-        try prompt_ids.append(allocator, omni_adapter.thinker.cfg.audio_start_token_id);
+        try prompt_ids.append(allocator, rt_ops.audio_start_token_id);
         for (0..n_audio_tokens) |_| {
-            try prompt_ids.append(allocator, omni_adapter.thinker.cfg.audio_token_id);
+            try prompt_ids.append(allocator, rt_ops.audio_token_id);
         }
-        try prompt_ids.append(allocator, omni_adapter.thinker.cfg.audio_end_token_id);
+        try prompt_ids.append(allocator, rt_ops.audio_end_token_id);
+    }
+
+    if (stuck_tripped) {
+        const stuck_alert = "[System Alert: The last 3 desktop actions produced no visible screen change. Stop repeating the same action; re-examine the screen, try a different approach, or ask the user.]\n";
+        const alert_toks = try tokenizer.encode(stuck_alert, false, allocator);
+        defer allocator.free(alert_toks);
+        try prompt_ids.appendSlice(allocator, alert_toks);
     }
 
     if (frame_note) |note| {
@@ -432,46 +595,110 @@ fn runOmniRealtimeResponseOnWorker(
         try prompt_ids.appendSlice(allocator, txt_toks);
     }
 
-    const asst_open = try tokenizer.encode("<|im_end|>\n<|im_start|>assistant\n", false, allocator);
-    defer allocator.free(asst_open);
+    const asst_open = session.cached_asst_open_toks orelse blk: {
+        const toks = try tokenizer.encode("<|im_end|>\n<|im_start|>assistant\n", false, allocator);
+        session.cached_asst_open_toks = toks;
+        break :blk toks;
+    };
     try prompt_ids.appendSlice(allocator, asst_open);
+
+    const turn_plan = session.planTurn(cur_kv_len, prompt_ids.items.len);
+    if (turn_plan.compacted) {
+        const current_turn = try allocator.dupe(u32, prompt_ids.items[system_prompt_len..]);
+        defer allocator.free(current_turn);
+        const compacted_system = try session.buildCompactedSystem(allocator, overrides.instructions orelse session.instructions);
+        defer allocator.free(compacted_system);
+        var system_text: std.ArrayList(u8) = .empty;
+        defer system_text.deinit(allocator);
+        try system_text.appendSlice(allocator, "<|im_start|>system\n");
+        try system_text.appendSlice(allocator, compacted_system);
+        try system_text.append(allocator, '\n');
+        if (session.tools_prompt) |tp| {
+            try system_text.appendSlice(allocator, tp);
+            try system_text.append(allocator, '\n');
+        }
+        try system_text.appendSlice(allocator, "<|im_end|>\n");
+        const system_tokens = try tokenizer.encode(system_text.items, false, allocator);
+        defer allocator.free(system_tokens);
+        prompt_ids.clearRetainingCapacity();
+        try prompt_ids.appendSlice(allocator, system_tokens);
+        try prompt_ids.appendSlice(allocator, current_turn);
+        rt_ops.resetConversation(rt_sess);
+        session.omni_system_sent = true;
+        session.stats.compactions += 1;
+        std.log.info("[Realtime] compacted Thinker KV at {d} tokens into recent-actions summary", .{cur_kv_len});
+    }
 
     session.response_seq += 1;
     const resp_id = session.response_seq;
-    try proto.writeResponseCreated(fd, io, allocator, resp_id, session.session_active, false);
+    try proto.writeResponseCreated(sink, allocator, resp_id, turn_plan.incremental, turn_plan.compacted);
     session.session_active = true;
 
     const CbCtx = struct {
         allocator: std.mem.Allocator,
         io: std.Io,
-        fd: std.posix.fd_t,
+        sink: proto.OutSink,
         ws_reader: *ws.Reader,
         session: *RealtimeSession,
-        omni_session: *qwen3_omni_session.OmniVoiceSession,
+        rt_ops: *const generation.RealtimeOps,
+        rt_sess: generation.RealtimeSessionHandle,
         detok: root.tokenizer.StreamingDetokenizer,
         resp_id: u64,
         want_audio: bool,
         has_tools: bool,
+        model_family: tool_calling.ModelFamily,
         tool_filter: ToolCallStreamFilter = .{},
         generated: std.ArrayList(u8) = .empty,
+        emitted_tool_cursor: usize = 0,
+        streamed_tool_calls: usize = 0,
+        played_text_bytes: usize = 0,
         audio_emitted: bool = false,
+        barge_pause_start_ns: u64 = 0,
         cancelled: bool = false,
         peer_closed: *bool,
         first_token_ns: u64 = 0,
 
+        fn emitCompletedToolCalls(self: *@This()) void {
+            // Stream function_call events immediately when Thinker emits `</tool_call>`
+            // (#1), unless user speech froze actions (#2).
+            if (!self.has_tools or self.cancelled or self.peer_closed.* or self.session.actions_frozen_by_speech) return;
+            while (true) {
+                const tail = self.generated.items[self.emitted_tool_cursor..];
+                const close_rel = std.mem.indexOf(u8, tail, "</tool_call>") orelse break;
+                const block_end = self.emitted_tool_cursor + close_rel + "</tool_call>".len;
+                const block = self.generated.items[self.emitted_tool_cursor..block_end];
+                self.emitted_tool_cursor = block_end;
+                if (tool_calling.parse(self.allocator, block, self.model_family) catch null) |parsed_init| {
+                    var parsed = parsed_init;
+                    defer parsed.deinit();
+                    for (parsed.calls) |call| {
+                        proto.writeFunctionCallDone(self.sink, self.allocator, self.resp_id, call.id, call.function.name, call.function.arguments) catch {
+                            self.peer_closed.* = true;
+                            self.rt_ops.requestCancel(self.rt_sess);
+                            return;
+                        };
+                        self.streamed_tool_calls += 1;
+                    }
+                }
+            }
+        }
+
         fn emitPiece(self: *@This(), piece: []const u8) anyerror!void {
             if (piece.len == 0 or self.peer_closed.* or self.cancelled) return;
             try self.generated.appendSlice(self.allocator, piece);
+            self.emitCompletedToolCalls();
             const visible = if (self.has_tools)
                 try self.tool_filter.feed(self.allocator, piece)
             else
                 try self.allocator.dupe(u8, piece);
             defer self.allocator.free(visible);
             if (visible.len > 0) {
-                proto.writeTextDelta(self.fd, self.io, self.allocator, self.resp_id, visible) catch {
+                proto.writeTextDelta(self.sink, self.allocator, self.resp_id, visible) catch {
                     self.peer_closed.* = true;
-                    self.omni_session.requestCancel();
+                    self.rt_ops.requestCancel(self.rt_sess);
+                    return;
                 };
+                self.played_text_bytes = self.generated.items.len;
             }
         }
 
@@ -495,13 +722,18 @@ fn runOmniRealtimeResponseOnWorker(
 
         fn onPoll(ptr: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.sink.hasFailed()) {
+                self.peer_closed.* = true;
+                self.rt_ops.requestCancel(self.rt_sess);
+                return;
+            }
             while (!self.cancelled and !self.peer_closed.*) {
-                var cev = proto.pollClientEvent(self.allocator, self.io, self.fd, self.ws_reader, 0);
+                var cev = proto.pollClientEvent(self.allocator, self.io, self.sink, self.ws_reader, 0);
                 defer cev.deinit(self.allocator);
                 if (cev == .would_block) break;
-                handleMidStreamClientEvent(self.allocator, self.io, self.fd, self.session, &cev, &self.cancelled, self.peer_closed);
+                handleMidStreamClientEvent(self.allocator, self.sink, self.session, &cev, &self.cancelled, self.peer_closed);
                 if (self.cancelled or self.peer_closed.*) {
-                    self.omni_session.requestCancel();
+                    self.rt_ops.requestCancel(self.rt_sess);
                     break;
                 }
             }
@@ -513,10 +745,37 @@ fn runOmniRealtimeResponseOnWorker(
             const chunk_bytes = runtime_config.realtimeAudioChunkBytes();
             var off: usize = 0;
             while (off < pcm16_24k.len and !self.cancelled and !self.peer_closed.*) {
+                onPoll(ptr);
+                if (self.cancelled or self.peer_closed.*) return;
+                if (self.session.barge_in_paused) {
+                    // Tentative barge-in pause (#10): hold audio briefly without cancelling,
+                    // bounded by `max_barge_pause_ns` so a muted mic or dropped packet can
+                    // never wedge the GPU worker indefinitely.
+                    const now_ns = monotonicNs();
+                    if (self.barge_pause_start_ns == 0) self.barge_pause_start_ns = now_ns;
+                    if (now_ns - self.barge_pause_start_ns >= max_barge_pause_ns) {
+                        self.session.barge_in_paused = false;
+                        self.session.actions_frozen_by_speech = false;
+                        self.barge_pause_start_ns = 0;
+                    } else {
+                        var cev = proto.pollClientEvent(self.allocator, self.io, self.sink, self.ws_reader, 20);
+                        defer cev.deinit(self.allocator);
+                        if (cev != .would_block) {
+                            handleMidStreamClientEvent(self.allocator, self.sink, self.session, &cev, &self.cancelled, self.peer_closed);
+                            if (self.cancelled or self.peer_closed.*) {
+                                self.rt_ops.requestCancel(self.rt_sess);
+                                return;
+                            }
+                        }
+                        continue;
+                    }
+                } else {
+                    self.barge_pause_start_ns = 0;
+                }
                 const step = @min(pcm16_24k.len - off, chunk_bytes);
-                proto.writeAudioDelta(self.fd, self.io, self.allocator, self.resp_id, pcm16_24k[off .. off + step]) catch {
+                proto.writeAudioDelta(self.sink, self.allocator, self.resp_id, pcm16_24k[off .. off + step]) catch {
                     self.peer_closed.* = true;
-                    self.omni_session.requestCancel();
+                    self.rt_ops.requestCancel(self.rt_sess);
                     return;
                 };
                 self.audio_emitted = true;
@@ -530,20 +789,23 @@ fn runOmniRealtimeResponseOnWorker(
     var cb_ctx = CbCtx{
         .allocator = allocator,
         .io = io,
-        .fd = fd,
+        .sink = sink,
         .ws_reader = ws_reader,
         .session = session,
-        .omni_session = os,
+        .rt_ops = rt_ops,
+        .rt_sess = rt_sess,
         .detok = root.tokenizer.StreamingDetokenizer.init(allocator, tokenizer),
         .resp_id = resp_id,
         .want_audio = want_audio,
         .has_tools = session.tools_prompt != null,
+        .model_family = tool_calling.detectFamily(state.model_name),
         .peer_closed = peer_closed,
     };
     defer cb_ctx.detok.deinit();
     defer cb_ctx.generated.deinit(allocator);
 
-    var turn_res = try os.runTurn(prompt_ids.items, audio_embeds, encoded_image, want_audio, .{
+    rt_ops.setMaxReplyTokens(rt_sess, overrides.max_output_tokens orelse session.max_output_tokens);
+    var turn_res = try rt_ops.runTurn(rt_sess, prompt_ids.items, audio_embeds, encoded_images_buf[0..n_encoded_images], want_audio, .{
         .ctx = &cb_ctx,
         .on_text_token = &CbCtx.onText,
         .on_audio_pcm16 = &CbCtx.onAudio,
@@ -562,49 +824,72 @@ fn runOmniRealtimeResponseOnWorker(
         0.0;
 
     if (cb_ctx.audio_emitted and !peer_closed.*) {
-        proto.writeAudioDone(fd, io, allocator, resp_id) catch {
+        proto.writeAudioDone(sink, allocator, resp_id) catch {
             peer_closed.* = true;
         };
         if (!peer_closed.*) {
             const spoken = stripToolCallBlocks(allocator, cb_ctx.generated.items) catch try allocator.dupe(u8, "");
             defer allocator.free(spoken);
-            proto.writeAudioTranscriptDone(fd, io, allocator, resp_id, std.mem.trim(u8, spoken, " \t\r\n")) catch {
+            proto.writeAudioTranscriptDone(sink, allocator, resp_id, std.mem.trim(u8, spoken, " \t\r\n")) catch {
                 peer_closed.* = true;
             };
         }
     }
 
-    var tool_calls_emitted: usize = 0;
-    if (!cb_ctx.cancelled and !peer_closed.* and cb_ctx.has_tools) {
-        if (tool_calling.parse(allocator, cb_ctx.generated.items, tool_calling.detectFamily(state.model_name)) catch null) |parsed_init| {
+    var tool_calls_emitted: usize = cb_ctx.streamed_tool_calls;
+    if (!cb_ctx.cancelled and !peer_closed.* and cb_ctx.has_tools and !session.actions_frozen_by_speech and cb_ctx.emitted_tool_cursor < cb_ctx.generated.items.len) {
+        const unparsed_tail = cb_ctx.generated.items[cb_ctx.emitted_tool_cursor..];
+        if (tool_calling.parse(allocator, unparsed_tail, cb_ctx.model_family) catch null) |parsed_init| {
             var parsed_calls = parsed_init;
             defer parsed_calls.deinit();
             for (parsed_calls.calls) |tc| {
                 tool_calls_emitted += 1;
-                proto.writeFunctionCallDone(fd, io, allocator, resp_id, tc.id, tc.function.name, tc.function.arguments) catch {
+                proto.writeFunctionCallDone(sink, allocator, resp_id, tc.id, tc.function.name, tc.function.arguments) catch {
                     peer_closed.* = true;
                     break;
                 };
             }
         }
     }
-    std.log.info("[Realtime] turn={d} in={d} out={d} kv={d} tools={d} ttft={d:.0}ms total={d:.0}ms", .{
+    session.last_turn_had_action = (tool_calls_emitted > 0);
+    var active_memory: usize = 0;
+    var cache_memory: usize = 0;
+    var peak_memory: usize = 0;
+    const mlx_c = @import("mlx").c.c;
+    _ = mlx_c.mlx_get_active_memory(&active_memory);
+    _ = mlx_c.mlx_get_cache_memory(&cache_memory);
+    _ = mlx_c.mlx_get_peak_memory(&peak_memory);
+    std.log.info("[Realtime] turn={d} in={d} out={d} kv={d} tools={d} ttft={d:.0}ms total={d:.0}ms active={d}MB cache={d}MB peak={d}MB", .{
         session.stats.turns + 1,
         prompt_ids.items.len,
         gen_toks,
-        if (os.thinker_caches.len > 0) os.thinker_caches[0].currentLen() else 0,
+        rt_ops.kvLen(rt_sess),
         tool_calls_emitted,
         ttft_ms,
         total_ms,
+        active_memory / (1024 * 1024),
+        cache_memory / (1024 * 1024),
+        peak_memory / (1024 * 1024),
     });
 
+    if (!cb_ctx.cancelled and !turn_res.cancelled) {
+        session.recordAction(cb_ctx.generated.items);
+    } else if (cb_ctx.played_text_bytes > 0) {
+        // Record only the played sentence prefix on barge-in (#11).
+        if (controls_mod.truncateToPlayedSentence(allocator, cb_ctx.generated.items, cb_ctx.played_text_bytes)) |trunc| {
+            defer allocator.free(trunc);
+            session.recordAction(trunc);
+        } else |err| {
+            std.log.debug("[Realtime] truncateToPlayedSentence skipped: {}", .{err});
+        }
+    }
     if (!peer_closed.*) {
-        try proto.writeResponseDone(fd, io, allocator, .{
+        try proto.writeResponseDone(sink, allocator, .{
             .resp_id = resp_id,
             .cancelled = cb_ctx.cancelled or turn_res.cancelled,
-            .incremental = true,
-            .compacted = false,
-            .vision_cached = false,
+            .incremental = turn_plan.incremental,
+            .compacted = turn_plan.compacted,
+            .vision_cached = vision_cached,
             .input_tokens = prompt_ids.items.len,
             .output_tokens = gen_toks,
             .session_tokens = session.session_tokens + prompt_ids.items.len + gen_toks,
@@ -634,13 +919,33 @@ pub fn handleRealtimeConnection(
     std.log.info("[Realtime] WebSocket session opened", .{});
     defer std.log.info("[Realtime] WebSocket session closed", .{});
 
-    if (state.qwen3_omni == null) {
-        proto.writeError(fd, io, allocator, "omni_model_required", "/v1/realtime requires an Omni model (e.g. Qwen3-Omni-30B-A3B-Instruct-4bit)");
+    const direct_sink = proto.OutSink{ .direct = .{ .fd = fd, .io = io } };
+    if (state.vtable.realtime == null) {
+        proto.writeError(direct_sink, allocator, "omni_model_required", "/v1/realtime requires a model exposing RealtimeOps (e.g. Qwen3-Omni-30B-A3B-Instruct-4bit)");
         ws.writeCloseFrame(fd, io, 1008) catch |err| {
             std.log.debug("[Realtime] close 1008 write failed: {}", .{err});
         };
         return;
     }
+
+    // Session concurrency cap (#13): reject excess peers with RFC 6455 code 1013.
+    const prev_active = active_realtime_sessions.fetchAdd(1, .acq_rel);
+    if (prev_active >= max_concurrent_realtime_sessions) {
+        _ = active_realtime_sessions.fetchSub(1, .acq_rel);
+        proto.writeError(direct_sink, allocator, "max_sessions_reached", "Maximum concurrent /v1/realtime sessions reached");
+        ws.writeCloseFrame(fd, io, 1013) catch |err| {
+            std.log.debug("[Realtime] close 1013 write failed: {}", .{err});
+        };
+        return;
+    }
+    defer _ = active_realtime_sessions.fetchSub(1, .acq_rel);
+
+    const sender = try proto.RealtimeSender.init(allocator, io, fd);
+    defer {
+        sender.flush();
+        sender.deinit();
+    }
+    const sink = proto.OutSink{ .queued = sender };
 
     var ws_reader = ws.Reader.init(allocator, fd, max_ws_payload_bytes);
     defer ws_reader.deinit();
@@ -649,20 +954,23 @@ pub fn handleRealtimeConnection(
     var session = try RealtimeSession.init(allocator);
     session.vad = vad_mod.VoiceActivityDetector.init(allocator, state.ctx, .{}, null);
     defer {
+        // Join any in-flight async STT thread BEFORE `sender.deinit()` runs
+        // (outer defer) so `sink` remains valid throughout its lifetime.
+        session.joinStt();
         std.log.info(
-            "[Realtime] session summary: turns={d} cancelled={d} session_tokens={d}",
-            .{ session.stats.turns, session.stats.cancelled, session.session_tokens },
+            "[Realtime] session summary: turns={d} cancelled={d} session_tokens={d} dropped_audio_frames={d}",
+            .{ session.stats.turns, session.stats.cancelled, session.session_tokens, sender.droppedFrames() },
         );
         session.deinit();
     }
 
-    try proto.writeSessionEvent(fd, io, allocator, session.snapshot(state), "session.created");
+    try proto.writeSessionEvent(sink, allocator, session.snapshot(state), "session.created");
 
     var peer_closed = false;
     var last_rx_ns = monotonicNs();
     var ping_sent_ns: u64 = 0;
-    while (!peer_closed and state.running) {
-        var ev = proto.pollClientEvent(allocator, io, fd, &ws_reader, 100);
+    while (!peer_closed and !sender.hasFailed() and state.running) {
+        var ev = proto.pollClientEvent(allocator, io, sink, &ws_reader, 100);
         defer ev.deinit(allocator);
         if (ev != .would_block) {
             last_rx_ns = monotonicNs();
@@ -671,12 +979,19 @@ pub fn handleRealtimeConnection(
         switch (ev) {
             .would_block => {
                 const now = monotonicNs();
+                if (now - last_rx_ns >= idle_session_timeout_ns) {
+                    std.log.info("[Realtime] closing idle WebSocket session after 300s", .{});
+                    sink.sendClose(1000) catch |err| {
+                        std.log.debug("[Realtime] close 1000 write failed: {}", .{err});
+                    };
+                    break;
+                }
                 if (ping_sent_ns == 0 and now - last_rx_ns >= idle_ping_interval_ns) {
-                    ws.writePingFrame(fd, io, "dmlx") catch break;
+                    sink.sendPing("dmlx") catch break;
                     ping_sent_ns = now;
                 } else if (ping_sent_ns != 0 and now - ping_sent_ns >= pong_timeout_ns) {
                     std.log.warn("[Realtime] closing unresponsive WebSocket peer (pong timeout)", .{});
-                    ws.writeCloseFrame(fd, io, 1001) catch |err| {
+                    sink.sendClose(1001) catch |err| {
                         std.log.debug("[Realtime] close 1001 write failed: {}", .{err});
                     };
                     break;
@@ -685,20 +1000,20 @@ pub fn handleRealtimeConnection(
             },
             .pong => continue,
             .closed => break,
-            .invalid => |inv| proto.writeError(fd, io, allocator, inv.code, inv.message),
+            .invalid => |inv| proto.writeError(sink, allocator, inv.code, inv.message),
             .session_update => |*upd| {
                 session.applyUpdate(upd);
-                try proto.writeSessionEvent(fd, io, allocator, session.snapshot(state), "session.updated");
+                try proto.writeSessionEvent(sink, allocator, session.snapshot(state), "session.updated");
             },
             .session_reset => {
                 session.resetLiveState();
-                try proto.writeSessionEvent(fd, io, allocator, session.snapshot(state), "session.updated");
+                try proto.writeSessionEvent(sink, allocator, session.snapshot(state), "session.updated");
             },
             .item_create => |*it| {
                 session.ingestItem(it) catch |err| {
                     const msg = std.fmt.allocPrint(allocator, "Invalid conversation item: {}", .{err}) catch "invalid_item";
                     defer if (msg.ptr != "invalid_item".ptr) allocator.free(msg);
-                    proto.writeError(fd, io, allocator, "invalid_item", msg);
+                    proto.writeError(sink, allocator, "invalid_item", msg);
                 };
             },
             .item_delete => continue,
@@ -706,76 +1021,79 @@ pub fn handleRealtimeConnection(
                 if (session.input_audio_buf.items.len + pcm.len <= max_ws_payload_bytes) {
                     try session.input_audio_buf.appendSlice(allocator, pcm);
                 } else {
-                    proto.writeError(fd, io, allocator, "audio_buffer_full", "Input audio buffer exceeds 16 MiB limit");
+                    proto.writeError(sink, allocator, "audio_buffer_full", "Input audio buffer exceeds 16 MiB limit");
                 }
                 if (session.vad_enabled) {
-                    const rms = vad_mod.EnergyVad.computeRmsPcm16(pcm);
-                    const n_samples = pcm.len / 2;
-                    const speech_thresh: f32 = if (session.vad_in_speech) 0.012 else 0.032;
-                    if (rms >= speech_thresh) {
-                        if (!session.vad_in_speech) {
-                            session.vad_in_speech = true;
-                            session.vad_speech_samples = 0;
-                            session.vad_silence_samples = 0;
-                            try proto.writeSpeechStarted(fd, io, allocator, session.audio_item_seq + 1);
-                        }
-                        session.vad_speech_samples += n_samples;
-                        session.vad_silence_samples = 0;
-                    } else if (session.vad_in_speech) {
-                        session.vad_silence_samples += n_samples;
-                        const silence_target = @as(usize, @max(session.vad_silence_ms, 650)) * 24;
-                        if (session.vad_silence_samples >= silence_target) {
-                            const had_speech = session.vad_speech_samples >= 24 * 320;
-                            session.vad_in_speech = false;
-                            session.vad_speech_samples = 0;
-                            session.vad_silence_samples = 0;
-                            try proto.writeSpeechStopped(fd, io, allocator, session.audio_item_seq + 1);
-                            if (had_speech) {
-                                const has_audio = try commitOmniInputAudio(allocator, io, fd, &session);
-                                if (has_audio and session.vad_create_response) {
-                                    var empty_ov = proto.ResponseCreateOverrides{};
-                                    try runOmniRealtimeResponse(allocator, io, state, fd, &ws_reader, &session, &empty_ov, &peer_closed);
-                                    // Clear any residual mic audio captured during playback so it cannot
-                                    // immediately re-trigger a phantom follow-up VAD turn.
-                                    session.input_audio_buf.clearRetainingCapacity();
-                                    session.vad_in_speech = false;
-                                    session.vad_speech_samples = 0;
-                                    session.vad_silence_samples = 0;
-                                    last_rx_ns = monotonicNs();
-                                    ping_sent_ns = 0;
+                    // Use unified Silero VAD v6 (anti-aliased 24k->16k + -6 dB background
+                    // filter + 300 ms pause_prefetch) with automatic EnergyVad fallback (#9, #14).
+                    switch (session.vad.feedPcm16(pcm)) {
+                        .none => {
+                            if (!session.vad_in_speech) {
+                                // Keep a 2-second pre-speech lookback ring buffer (#9).
+                                const lookback_bytes: usize = 24000 * 2 * 2;
+                                if (session.input_audio_buf.items.len > lookback_bytes * 2) {
+                                    const start = session.input_audio_buf.items.len - lookback_bytes;
+                                    std.mem.copyForwards(u8, session.input_audio_buf.items[0..lookback_bytes], session.input_audio_buf.items[start..]);
+                                    session.input_audio_buf.items.len = lookback_bytes;
                                 }
-                            } else {
-                                session.input_audio_buf.clearRetainingCapacity();
                             }
-                        }
-                    } else if (session.input_audio_buf.items.len > 24000 * 2) {
-                        const keep = 24000;
-                        const start = session.input_audio_buf.items.len - keep;
-                        std.mem.copyForwards(u8, session.input_audio_buf.items[0..keep], session.input_audio_buf.items[start..]);
-                        session.input_audio_buf.items.len = keep;
+                        },
+                        .speech_started => {
+                            session.vad_in_speech = true;
+                            session.actions_frozen_by_speech = true;
+                            try proto.writeSpeechStarted(sink, allocator, session.audio_item_seq + 1);
+                        },
+                        .pause_prefetch => {
+                            // 300 ms pause reached (#14): speech may resume or stop shortly.
+                        },
+                        .speech_stopped => {
+                            session.vad_in_speech = false;
+                            session.actions_frozen_by_speech = false;
+                            try proto.writeSpeechStopped(sink, allocator, session.audio_item_seq + 1);
+                            const has_audio = try commitOmniInputAudio(allocator, io, sink, &session);
+                            if (has_audio and session.vad_create_response) {
+                                var empty_ov = proto.ResponseCreateOverrides{};
+                                try runOmniRealtimeResponse(allocator, io, state, sink, &ws_reader, &session, &empty_ov, &peer_closed);
+                                // Preserve any user barge-in audio promoted during cancellation (#10);
+                                // only clear residual mic buffer when the turn finished normally.
+                                if (!session.vad_in_speech) {
+                                    session.input_audio_buf.clearRetainingCapacity();
+                                    session.barge_audio_buf.clearRetainingCapacity();
+                                    session.barge_in_paused = false;
+                                    session.vad.reset();
+                                }
+                                session.actions_frozen_by_speech = false;
+                                last_rx_ns = monotonicNs();
+                                ping_sent_ns = 0;
+                            }
+                        },
                     }
                 }
             },
             .input_audio_clear => {
                 session.input_audio_buf.clearRetainingCapacity();
+                session.barge_audio_buf.clearRetainingCapacity();
                 session.vad_in_speech = false;
+                session.barge_in_paused = false;
+                session.actions_frozen_by_speech = false;
                 session.vad_speech_samples = 0;
                 session.vad_silence_samples = 0;
-                try proto.writeAudioBufferCleared(fd, io);
+                session.vad.reset();
+                try proto.writeAudioBufferCleared(sink);
             },
             .input_audio_commit => {
                 if (session.input_audio_buf.items.len == 0) {
-                    proto.writeError(fd, io, allocator, "empty_audio_buffer", "Cannot commit an empty input audio buffer");
+                    proto.writeError(sink, allocator, "empty_audio_buffer", "Cannot commit an empty input audio buffer");
                 } else {
-                    _ = try commitOmniInputAudio(allocator, io, fd, &session);
+                    _ = try commitOmniInputAudio(allocator, io, sink, &session);
                 }
             },
             .response_create => |*ov| {
-                try runOmniRealtimeResponse(allocator, io, state, fd, &ws_reader, &session, ov, &peer_closed);
+                try runOmniRealtimeResponse(allocator, io, state, sink, &ws_reader, &session, ov, &peer_closed);
                 last_rx_ns = monotonicNs();
                 ping_sent_ns = 0;
             },
-            .response_cancel => try proto.writeCancelledAck(fd, io),
+            .response_cancel => try proto.writeCancelledAck(sink),
         }
     }
 }

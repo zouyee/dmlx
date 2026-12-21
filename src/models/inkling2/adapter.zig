@@ -29,6 +29,7 @@ const df2_nv = @import("../../metal_infer/dflash2_native.zig");
 const ink2_nv = @import("../../metal_infer/inkling2_verify.zig");
 const q38_nv = @import("../../metal_infer/qwen38_verify.zig");
 const spec_common = @import("../common/speculative_common.zig");
+const native_runner_mod = @import("native_runner.zig");
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -1289,18 +1290,29 @@ pub const Inkling2VTableAdapter = struct {
         };
     }
 
+    fn cloneArrayPhysicalInPlace(a: *Array) void {
+        if (c.c.mlx_array_data_uint8(a.inner)) |ptr| {
+            const ndim = c.c.mlx_array_ndim(a.inner);
+            const sh = c.c.mlx_array_shape(a.inner);
+            const dt = c.c.mlx_array_dtype(a.inner);
+            const cp = Array.fromHandle(c.c.mlx_array_new_data(ptr, sh, @intCast(ndim), dt));
+            a.deinit();
+            a.* = cp;
+        }
+    }
+
+    /// Physically clones mutable states (conv + affine8_g64 KV slabs) so in-place
+    /// native Metal verify commits after `PrefixStore.findExact()` never mutate cached snapshots.
     fn cloneActiveConvStates(self: *Inkling2VTableAdapter) void {
         for (self.model.active.caches) |*vc| {
             for (0..4) |ci| {
-                if (vc.conv[ci]) |*a| {
-                    if (c.c.mlx_array_data_uint8(a.inner)) |ptr| {
-                        const ndim = c.c.mlx_array_ndim(a.inner);
-                        const sh = c.c.mlx_array_shape(a.inner);
-                        const dt = c.c.mlx_array_dtype(a.inner);
-                        const cp = Array.fromHandle(c.c.mlx_array_new_data(ptr, sh, @intCast(ndim), dt));
-                        a.deinit();
-                        a.* = cp;
-                    }
+                if (vc.conv[ci]) |*a| cloneArrayPhysicalInPlace(a);
+            }
+            if (vc.kv_quant[0] != null) {
+                if (vc.keys) |*a| cloneArrayPhysicalInPlace(a);
+                if (vc.values) |*a| cloneArrayPhysicalInPlace(a);
+                for (0..4) |qi| {
+                    if (vc.kv_quant[qi]) |*a| cloneArrayPhysicalInPlace(a);
                 }
             }
         }
@@ -1324,6 +1336,7 @@ pub const Inkling2VTableAdapter = struct {
         if (self.dspark != null) return null;
         const max_chunk = nativePrefillChunkCap();
         if (suffix_ids.len == 0 or suffix_ids.len > max_chunk) return null;
+        if (self.model.kv_bits != 0) return null;
         if (std.c.getenv("DMLX_INKLING2_NO_NATIVE_PREFILL") != null) return null;
         if (std.c.getenv("DMLX_INKLING2_NO_NATIVE_VERIFY") != null) return null;
 
@@ -1643,6 +1656,7 @@ pub const Inkling2VTableAdapter = struct {
         var last_out: ink2_nv.Ink2PrefillOutputs = undefined;
         const max_chunk = nativePrefillChunkCap();
         while (off < ids.len) {
+            if (self.model.kv_bits != 0) return null;
             const step: usize = @min(ids.len - off, max_chunk);
             const is_last = (off + step == ids.len);
             var chunk_vis: usize = 0;
@@ -1934,6 +1948,7 @@ pub const Inkling2VTableAdapter = struct {
     fn buildNativeVisitViewsForState(state: *state_mod.InklingSequenceState, out: *[48]ink2_nv.Ink2VisitStateView) bool {
         if (state.caches.len != 48) return false;
         for (state.caches, 0..) |*cache, v| {
+            if (cache.paged != null) return false;
             const k = cache.keys orelse return false;
             const val = cache.values orelse return false;
             const kp = c.c.mlx_array_data_uint8(k.inner) orelse return false;
@@ -1957,7 +1972,22 @@ pub const Inkling2VTableAdapter = struct {
                 .conv_ptr = c_ptrs,
                 .conv_nbytes = c_nbytes,
             };
-            if (cache.hasSharedPrefix()) {
+            if (cache.kv_quant[0]) |ks| {
+                if (k.shape()[3] != 32 or val.shape()[3] != 32) return false;
+                const kb = cache.kv_quant[1] orelse return false;
+                const vs = cache.kv_quant[2] orelse return false;
+                const vb = cache.kv_quant[3] orelse return false;
+                const ksp = c.c.mlx_array_data_uint8(ks.inner) orelse return false;
+                const kbp = c.c.mlx_array_data_uint8(kb.inner) orelse return false;
+                const vsp = c.c.mlx_array_data_uint8(vs.inner) orelse return false;
+                const vbp = c.c.mlx_array_data_uint8(vb.inner) orelse return false;
+                view.is_affine8 = 1;
+                view.k_scales_ptr = @ptrCast(@constCast(ksp));
+                view.k_biases_ptr = @ptrCast(@constCast(kbp));
+                view.v_scales_ptr = @ptrCast(@constCast(vsp));
+                view.v_biases_ptr = @ptrCast(@constCast(vbp));
+                view.sb_nbytes = c.c.mlx_array_nbytes(ks.inner);
+            } else if (cache.hasSharedPrefix()) {
                 const pk = cache.prefix_keys.?;
                 const pv = cache.prefix_values.?;
                 const pkp = c.c.mlx_array_data_uint8(pk.inner) orelse return false;
@@ -3205,12 +3235,183 @@ fn hasVisionTower(allocator: std.mem.Allocator, model_path: []const u8) !bool {
     }
     return false;
 }
+const inkling2_native_batch_ops = generation.NativeBatchOps{
+    .max_slots = 4,
+    .prefillSlot = &Inkling2NativeOnlyAdapter.prefillSlotNative,
+    .stepBatchSpeculative = &Inkling2NativeOnlyAdapter.stepBatchSpeculativeNative,
+    .releaseSlot = &Inkling2NativeOnlyAdapter.releaseSlotNative,
+};
+
+const inkling2_native_decode_ops = generation.NativeDecodeOps{
+    .reset = &Inkling2NativeOnlyAdapter.resetNative,
+    .forward = &Inkling2NativeOnlyAdapter.forwardNative,
+    .stepSpeculative = &Inkling2NativeOnlyAdapter.stepSpeculativeNative,
+    .batch = &inkling2_native_batch_ops,
+};
+
+const inkling2_native_only_lifecycle = generation.LifecycleOps{
+    .internal_cache = true,
+    .mlx_free = true,
+    .configureKvQuant = &Inkling2NativeOnlyAdapter.configureKvQuantFn,
+    .configureSpeculative = &Inkling2NativeOnlyAdapter.configureSpeculativeNative,
+};
+
+const Inkling2NativeOnlyAdapter = struct {
+    runner: *native_runner_mod.Inkling2NativeRunner,
+    model_path: []const u8,
+    allocator: std.mem.Allocator,
+    mu: pthread.pthread_mutex_t,
+
+    fn configureKvQuantFn(raw: *anyopaque, bits: u8, group_size: usize) void {
+        _ = group_size;
+        const self: *Inkling2NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        self.runner.configureKvQuant(bits);
+    }
+
+    fn resetNative(raw: *anyopaque) anyerror!void {
+        const self: *Inkling2NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        return self.runner.reset();
+    }
+
+    fn forwardNative(raw: *anyopaque, tokens: []const u32, out_logits_f32: ?[]f32) anyerror!u32 {
+        const self: *Inkling2NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        return self.runner.forwardTokens(tokens, out_logits_f32);
+    }
+
+    fn stepSpeculativeNative(raw: *anyopaque, anchor_tok: u32, out_tokens: []u32) anyerror!usize {
+        const self: *Inkling2NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        return self.runner.stepSpeculative(anchor_tok, out_tokens);
+    }
+
+    fn prefillSlotNative(raw: *anyopaque, slot: usize, tokens: []const u32) anyerror!u32 {
+        const self: *Inkling2NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        return self.runner.prefillSlot(slot, tokens);
+    }
+
+    fn stepBatchSpeculativeNative(
+        raw: *anyopaque,
+        active_slots: []const usize,
+        anchors: []const u32,
+        out_tokens: [][8]u32,
+        out_counts: []usize,
+    ) anyerror!void {
+        const self: *Inkling2NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        return self.runner.stepBatchSpeculative(active_slots, anchors, out_tokens, out_counts);
+    }
+
+    fn releaseSlotNative(raw: *anyopaque, slot: usize) void {
+        const self: *Inkling2NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        self.runner.releaseSlot(slot);
+    }
+
+    fn configureSpeculativeNative(raw: *anyopaque, speculative_mtp: ?usize, max_seq_len: usize, io: std.Io) bool {
+        _ = max_seq_len;
+        _ = io;
+        const self: *Inkling2NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const depth = speculative_mtp orelse 7;
+        if (depth == 0) return false;
+        const parent = std.fs.path.dirname(self.model_path) orelse ".";
+        const candidates = [_][]const u8{
+            std.fs.path.join(self.allocator, &.{ self.model_path, "drafter" }) catch return false,
+            std.fs.path.join(self.allocator, &.{ parent, drafter_companion_dir }) catch return false,
+        };
+        defer for (candidates) |p| self.allocator.free(p);
+        const found: ?[]const u8 = blk: {
+            for (candidates) |dir| {
+                if (isDrafterDir(self.allocator, dir)) break :blk dir;
+            }
+            break :blk null;
+        };
+        const dir = found orelse return false;
+        self.runner.enableDFlash2(dir, depth) catch |err| {
+            std.log.warn("[inkling2] Zero-MLX native DFlash2 init failed ({}); staying in plain decode", .{err});
+            return false;
+        };
+        return true;
+    }
+
+    fn forwardCompat(_: *anyopaque, _: Array, _: ?Array, _: ?[]KVCacheStrategy) anyerror!Array {
+        return error.NativeDecodeOnly;
+    }
+
+    fn deinitFn(raw: *anyopaque, allocator: std.mem.Allocator) void {
+        const self: *Inkling2NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_destroy(&self.mu);
+        self.runner.deinit();
+        allocator.free(self.model_path);
+        allocator.destroy(self);
+    }
+};
+
 pub fn load(
     allocator: std.mem.Allocator,
     model_path: []const u8,
     ctx: EagerContext,
     io: std.Io,
 ) !generation.ModelVTable {
+    const force_legacy = blk: {
+        if (std.c.getenv("DMLX_INKLING2_LEGACY_MLX")) |v| {
+            if (!std.mem.eql(u8, std.mem.span(v), "0")) break :blk true;
+        }
+        if (std.c.getenv("DMLX_INKLING2_NATIVE_ONLY")) |v| {
+            if (std.mem.eql(u8, std.mem.span(v), "0")) break :blk true;
+        }
+        break :blk false;
+    };
+    if (!force_legacy) {
+        const cfg_path = try std.fs.path.join(allocator, &.{ model_path, "config.json" });
+        defer allocator.free(cfg_path);
+        const cfg_bytes = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, allocator, .limited(8 * 1024 * 1024));
+        defer allocator.free(cfg_bytes);
+        const runner = try native_runner_mod.Inkling2NativeRunner.init(allocator, cfg_bytes, model_path);
+        errdefer runner.deinit();
+        const na = try allocator.create(Inkling2NativeOnlyAdapter);
+        errdefer allocator.destroy(na);
+        const owned_path = try allocator.dupe(u8, model_path);
+        errdefer allocator.free(owned_path);
+        na.* = .{
+            .runner = runner,
+            .model_path = owned_path,
+            .allocator = allocator,
+            .mu = undefined,
+        };
+        _ = pthread.pthread_mutex_init(&na.mu, null);
+        std.log.info("[inkling2] Zero-MLX native Metal mode loaded (allocated={d} MiB, budget={d} MiB)", .{
+            runner.rt.allocatedBytes() >> 20,
+            runner.rt.budgetBytes() >> 20,
+        });
+        return .{
+            .forward = &Inkling2NativeOnlyAdapter.forwardCompat,
+            .native_decode = &inkling2_native_decode_ops,
+            .lifecycle = &inkling2_native_only_lifecycle,
+            .deinit = &Inkling2NativeOnlyAdapter.deinitFn,
+            .config = .{
+                .num_layers = runner.cfg.num_hidden_layers,
+                .num_kv_heads = runner.cfg.num_key_value_heads,
+                .head_dim = runner.cfg.head_dim,
+                .vocab_size = runner.cfg.unpadded_vocab_size,
+                .hidden_size = runner.cfg.hidden_size,
+                .compress_ratios = &.{},
+            },
+            .ptr = na,
+        };
+    }
     const model = try allocator.create(inkling2.Inkling2ServingModel);
     errdefer allocator.destroy(model);
     model.* = try inkling2.Inkling2ServingModel.init(allocator, ctx, model_path, io);
@@ -3242,11 +3443,22 @@ pub fn load(
         };
     }
     std.log.info("Inkling2 weights resident: {d} tensors, {d} logical visits", .{ model.weights.map.count(), model.numVisits() });
+    const inkling_lifecycle = generation.LifecycleOps{
+        .internal_cache = true,
+        .configureKvQuant = &struct {
+            fn call(ptr: *anyopaque, bits: u8, _: usize) void {
+                const self: *Inkling2VTableAdapter = @ptrCast(@alignCast(ptr));
+                self.model.kv_bits = if (bits == 8) 8 else 0;
+            }
+        }.call,
+    };
+
     return .{
         .forward = &Inkling2VTableAdapter.forward,
         .mtp = &adapter.mtp_ops,
         .vision = &adapter.vision_ops,
         .sequences = &adapter.sequence_ops,
+        .lifecycle = &inkling_lifecycle,
         .deinit = &Inkling2VTableAdapter.deinitFn,
         .config = .{
             .num_layers = model.numVisits(),

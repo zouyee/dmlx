@@ -22,7 +22,6 @@ const dsv4_loader = @import("../models/deepseek_v4_loader.zig");
 const inkling2_mod = @import("../models/inkling2.zig");
 const inkling2_loader = @import("../models/inkling2/loader.zig");
 const inkling2_adapter = @import("../models/inkling2/adapter.zig");
-const qwen3_omni_adapter = @import("../models/qwen3_omni/adapter.zig");
 const mlx_memory = @import("mlx").memory;
 const engine = @import("../engine/root.zig");
 const native_engine_mod = @import("../native_engine.zig");
@@ -122,6 +121,7 @@ pub const ServerState = struct {
     scheduler: ?scheduler_mod.Scheduler,
     speculative_ngram: ?usize,
     speculative_mtp: ?usize,
+    speculative_active: bool = false,
     spec_max_batch: ?usize,
     prompt_cache_file: ?[]const u8,
     prefix_disk_cache: ?prefix_disk_mod.PrefixDiskCache,
@@ -145,8 +145,6 @@ pub const ServerState = struct {
     context_limit: usize = 0,
     /// Inkling adapter behind `vtable`, for status reporting.
     inkling: ?*inkling2_adapter.Inkling2VTableAdapter = null,
-    /// Qwen3-Omni adapter behind `vtable`, for native single-model Audio-in/out Realtime.
-    qwen3_omni: ?*qwen3_omni_adapter.Qwen3OmniAdapter = null,
     /// In-memory Responses API object store (GET/DELETE /v1/responses/{id}).
     response_store: response_store_mod.ResponseStore,
 
@@ -295,22 +293,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
     };
 
     // 4. Chat template
-    var chat_template = if (std.mem.eql(u8, arch_name, "DeepseekV4ForCausalLM"))
-        root.tokenizer.ChatTemplate.initDeepSeek(allocator)
-    else if (std.mem.indexOf(u8, config_content, "\"glm5_next\"") != null)
-        root.tokenizer.ChatTemplate.initGlm(allocator)
-    else if (std.mem.eql(u8, arch_name, "Qwen4MoeForConditionalGeneration"))
-        root.tokenizer.ChatTemplate.initQwen4(allocator)
-    else if (std.mem.eql(u8, arch_name, "Qwen3OmniMoeForConditionalGeneration")) blk: {
-        var tpl = root.tokenizer.ChatTemplate.initChatML(allocator);
-        tpl.plain_chatml = true;
-        break :blk tpl;
-    } else if (std.mem.indexOf(u8, config_content, "\"qwen3_5\"") != null)
-        root.tokenizer.ChatTemplate.initChatML(allocator)
-    else if (std.mem.eql(u8, arch_name, "Inkling2LoopForConditionalGeneration"))
-        root.tokenizer.ChatTemplate.initInkling(allocator)
-    else
-        root.tokenizer.ChatTemplate.initDeepSeek(allocator);
+    var chat_template = root.tokenizer.ChatTemplate.fromModelConfig(allocator, arch_name, config_content);
     // Honor DMLX_CHAT_EMPTY_THINK for thinking-capable ChatML models.
     if (std.c.getenv("DMLX_CHAT_EMPTY_THINK") != null) {
         chat_template.empty_think = true;
@@ -341,22 +324,9 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         errdefer allocator.destroy(ne);
         ne.* = try native_engine_mod.NativeEngine.initWithDSpark(allocator, config.model_path, packed_dir, config.dspark_dir);
 
-        // Dummy vtable for API compatibility (server.zig reads vtable.config)
-        const dummy_ptr = try allocator.create(u8);
-        dummy_ptr.* = 0;
-        const vtable = ModelVTable{
-            .forward = dummyForward,
-            .forwardWithHidden = null,
-            .deinit = dummyDeinit,
-            .config = .{
-                .num_layers = ne.config.num_hidden_layers,
-                .num_kv_heads = 1,
-                .head_dim = 512,
-                .vocab_size = ne.config.vocab_size,
-                .hidden_size = ne.config.hidden_size,
-            },
-            .ptr = dummy_ptr,
-        };
+        // Expose DeepSeek-V4 through the unified zero-MLX ModelVTable contract
+        // (`native_decode` + `lifecycle.mlx_free = true`).
+        const vtable = ne.toModelVTable();
 
         // Dummy ctx/stream — never used in native mode (deinit skips them)
         const dummy_stream = c.c.mlx_stream{ .ctx = null };
@@ -421,7 +391,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
                     break :blk_cl mb << 20;
                 }
             }
-            break :blk_cl @min(wired_cap / 4, @as(usize, 1024) << 20);
+            break :blk_cl @min(wired_cap / 4, @as(usize, 512) << 20);
         };
         if (cache_cap > 0) {
             var old_cache: usize = 0;
@@ -495,22 +465,48 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         }
     }
 
-    // GLM-5.3 / Qwen3.8 keep their caches internal (KDA/MLA / GDN+attn state
-    // in the serving model); skip the engine KV-cache array entirely.
-    const is_glm53 = std.mem.eql(u8, arch_name, "Glm5NextForConditionalGeneration");
-    const is_internal_cache = is_glm53 or std.mem.eql(u8, arch_name, "Qwen3_5ForConditionalGeneration") or
-        std.mem.eql(u8, arch_name, "Qwen4MoeForConditionalGeneration") or
-        std.mem.eql(u8, arch_name, "Inkling2LoopForConditionalGeneration");
+    // Models with internal KV/recurrent state (GLM-5.3, Qwen3.8, Qwen4, Inkling2)
+    // declare `lifecycle.internal_cache = true` on their ModelVTable.
+    const is_internal_cache = if (vtable.lifecycle) |lc| lc.internal_cache else false;
 
     // 5. Create KV caches using model config + auto max_kv_size
     const mc = vtable.config;
-    _ = memory_mod.autoMaxKvSize;
-    const effective_max_seq = 8192;
+    const eff_kv_bits_for_budget: u8 = if (config.kv_quant != .simple) config.kv_quant.bits() else config.kv_bits;
+    const model_max_pos: usize = if (mc.max_position_embeddings > 0) mc.max_position_embeddings else 131_072;
+    const effective_max_seq: usize = switch (config.max_kv_size) {
+        .explicit => |n| @min(n, model_max_pos),
+        .auto => blk: {
+            if (is_internal_cache or (if (vtable.lifecycle) |lc| lc.makeCaches != null else false)) {
+                break :blk model_max_pos;
+            }
+            const weight_bytes_est: usize = @intCast(mlx_memory.getActiveMemory() catch 0);
+            const auto_cap = memory_mod.autoMaxKvSize(
+                weight_bytes_est,
+                mc.num_layers,
+                mc.num_kv_heads,
+                mc.head_dim,
+                if (eff_kv_bits_for_budget == 0) 16 else eff_kv_bits_for_budget,
+            );
+            break :blk @min(model_max_pos, @max(auto_cap, 8192));
+        },
+    };
 
     var caches: []kvcache.KVCacheStrategy = undefined;
+    var lifecycle_speculative_active = false;
+
+    if (vtable.lifecycle) |lc| {
+        if (lc.configureKvQuant) |cfg_kv| {
+            cfg_kv(vtable.ptr, config.kv_quant.bits(), config.kv_quant.groupSize());
+        }
+        if (lc.configureSpeculative) |cfg_spec| {
+            lifecycle_speculative_active = cfg_spec(vtable.ptr, config.speculative_mtp, effective_max_seq, io);
+        }
+    }
 
     if (is_internal_cache) {
         caches = &[_]kvcache.KVCacheStrategy{};
+    } else if (if (vtable.lifecycle) |lc| lc.makeCaches else null) |mk_caches| {
+        caches = try mk_caches(vtable.ptr, allocator, effective_max_seq);
     } else if (std.mem.eql(u8, arch_name, "DeepseekV4ForCausalLM")) {
         var dsv4_config = try dsv4_loader.parseDSV4Config(allocator, config_content);
         defer {
@@ -542,11 +538,13 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
                 .dtype = .float32,
             };
 
-            const base_cache = if (config.kv_strategy == .paged_quantized)
-                try kvcache.createPagedQuantized(allocator, layer_config, config.kv_bits, 64, stream)
-            else if (config.kv_bits < 16 and config.kv_strategy == .quantized)
-                try kvcache.createQuantized(allocator, layer_config, config.kv_bits, 64, stream)
-            else if (config.kv_strategy == .paged)
+            const eff_kv_bits: u8 = if (config.kv_quant != .simple) config.kv_quant.bits() else config.kv_bits;
+            const eff_kv_gs: i32 = @intCast(config.kv_quant.groupSize());
+            const base_cache = if (config.kv_strategy == .paged_quantized and eff_kv_bits < 16)
+                try kvcache.createPagedQuantized(allocator, layer_config, eff_kv_bits, eff_kv_gs, stream)
+            else if (eff_kv_bits < 16 and (config.kv_strategy == .quantized or config.kv_quant != .simple))
+                try kvcache.createQuantized(allocator, layer_config, eff_kv_bits, eff_kv_gs, stream)
+            else if (config.kv_strategy == .paged or config.kv_strategy == .paged_quantized)
                 try kvcache.createPaged(allocator, layer_config, stream)
             else
                 try kvcache.createStandard(allocator, layer_config, stream);
@@ -596,15 +594,20 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         }
     }
 
+    const is_mlx_free = if (vtable.lifecycle) |lc| lc.mlx_free else false;
     const is_inkling = std.mem.eql(u8, arch_name, "Inkling2LoopForConditionalGeneration");
     const total_memory = memory_mod.getSystemMemoryBytes();
-    const cache_limit: ?u64 = if (config.mlx_cache_limit_mb) |mb|
+    const cache_limit: ?u64 = if (is_mlx_free)
+        null
+    else if (config.mlx_cache_limit_mb) |mb|
         @as(u64, mb) << 20
-    else if (is_inkling)
+    else if (total_memory > 0)
         inklingDefaultCacheLimit(total_memory)
     else
         null;
-    if (cache_limit) |limit| {
+    if (is_mlx_free) {
+        std.log.info("[Server] MLX-free native Metal mode active (MLX pool disabled)", .{});
+    } else if (cache_limit) |limit| {
         _ = try mlx_memory.setCacheLimit(@intCast(limit));
         std.log.info("MLX cache limit: {d} MiB", .{limit >> 20});
     }
@@ -645,18 +648,21 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
     // Qwen3.5: multi-EOS stop tokens from the model config (engine stops on
     // any of them).
     var stop_tokens: []const u32 = &.{};
-    if (std.mem.eql(u8, arch_name, "Qwen3_5ForConditionalGeneration")) {
-        var qwen_cfg = try model_registry_mod.Qwen38ConfigFromJson(allocator, config_content);
-        defer qwen_cfg.deinit();
-        if (qwen_cfg.eos_token_ids.len > 0) {
-            stop_tokens = try allocator.dupe(u32, qwen_cfg.eos_token_ids);
+    if (vtable.lifecycle) |lc| {
+        if (lc.stop_tokens.len > 0) {
+            stop_tokens = try allocator.dupe(u32, lc.stop_tokens);
         }
-    } else if (std.mem.eql(u8, arch_name, "Inkling2LoopForConditionalGeneration") or
-        std.mem.eql(u8, arch_name, "Qwen4MoeForConditionalGeneration"))
-    {
-        stop_tokens = try parseEosTokenIds(allocator, config_content);
-    } else if (std.mem.eql(u8, arch_name, "Qwen3OmniMoeForConditionalGeneration")) {
-        stop_tokens = try allocator.dupe(u32, &[_]u32{151645});
+    }
+    if (stop_tokens.len == 0) {
+        if (std.mem.eql(u8, arch_name, "Qwen3_5ForConditionalGeneration")) {
+            var qwen_cfg = try model_registry_mod.Qwen38ConfigFromJson(allocator, config_content);
+            defer qwen_cfg.deinit();
+            if (qwen_cfg.eos_token_ids.len > 0) {
+                stop_tokens = try allocator.dupe(u32, qwen_cfg.eos_token_ids);
+            }
+        } else {
+            stop_tokens = try parseEosTokenIds(allocator, config_content);
+        }
     }
 
     var server_state = ServerState{
@@ -672,7 +678,6 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         .max_model_len = if (context_limit > 0) context_limit else parseMaxPositionEmbeddings(config_content),
         .context_limit = context_limit,
         .inkling = if (is_inkling) @ptrCast(@alignCast(vtable.ptr)) else null,
-        .qwen3_omni = if (std.mem.eql(u8, arch_name, "Qwen3OmniMoeForConditionalGeneration")) @ptrCast(@alignCast(vtable.ptr)) else null,
         .chat_template = chat_template,
         .caches = caches,
         .model_pool = model_pool,
@@ -680,6 +685,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         .scheduler = null,
         .speculative_ngram = config.speculative_ngram,
         .speculative_mtp = config.speculative_mtp,
+        .speculative_active = lifecycle_speculative_active,
         .spec_max_batch = config.spec_max_batch,
         .prompt_cache_file = config.prompt_cache_file,
         .prefix_disk_cache = if (config.kv_cold_dir) |cold_dir|
@@ -700,9 +706,11 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         .system_pressure = std.atomic.Value(u8).init(0),
     };
     server_state.tokenizer_strategy = server_state.tokenizer_backend.asStrategy();
-    if (server_state.qwen3_omni) |omni| {
-        if (std.c.getenv("DMLX_OMNI_LAZY_LOAD") == null) {
-            omni.preloadMultimodal();
+    if (server_state.vtable.realtime) |rt| {
+        if (rt.preloadMultimodal) |preload| {
+            if (std.c.getenv("DMLX_OMNI_LAZY_LOAD") == null) {
+                preload(server_state.vtable.ptr);
+            }
         }
     }
     return server_state;

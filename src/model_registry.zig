@@ -54,6 +54,7 @@ const inkling2_adapter = @import("models/inkling2/adapter.zig");
 const qwen4_adapter = @import("models/qwen4/adapter.zig");
 const qwen38_adapter = @import("models/qwen38/adapter.zig");
 const qwen3_omni_adapter = @import("models/qwen3_omni/adapter.zig");
+const muse_glimmer_adapter = @import("models/muse_glimmer/adapter.zig");
 const mkdir_c = @cImport(@cInclude("sys/stat.h"));
 const lora_merge = @import("models/common/lora_merge.zig");
 const qwen38_vit = @import("vision/qwen38_vit.zig");
@@ -134,45 +135,44 @@ fn qwen3OmniLoader(
     return qwen3_omni_adapter.load(allocator, config_json, model_path, ctx, stream, io);
 }
 
+fn museGlimmerLoader(
+    allocator: std.mem.Allocator,
+    config_json: []const u8,
+    model_path: []const u8,
+    ctx: EagerContext,
+    stream: c.c.mlx_stream,
+    io: std.Io,
+    smelt: deepseek_v4_loader.SmeltConfig,
+) anyerror!ModelVTable {
+    _ = smelt;
+    return muse_glimmer_adapter.load(allocator, config_json, model_path, ctx, stream, io);
+}
+
 // ============================================================
 // Compile-time architecture → loader registry
 // ============================================================
 
 pub const model_registry = std.StaticStringMap(ModelLoader).initComptime(.{
-    .{ "LlamaForCausalLM", llamaLoader },
     .{ "DeepseekV4ForCausalLM", deepseekV4Loader },
-    .{ "MistralForCausalLM", llamaLoader }, // Mistral uses LLaMA arch
-    .{ "Qwen2ForCausalLM", llamaLoader }, // Qwen2 uses LLaMA arch with q/k norms
-    .{ "Qwen3ForCausalLM", llamaLoader }, // Qwen3 uses LLaMA arch with q/k norms
-    .{ "GemmaForCausalLM", gemmaLoader },
-    .{ "Glm4ForCausalLM", glm4Loader }, // GLM-4 uses LLaMA arch with attention bias
-    .{ "PhiForCausalLM", llamaLoader }, // Phi uses LLaMA-like arch
-    .{ "Phi3ForCausalLM", llamaLoader }, // Phi-3 uses LLaMA-like arch
     .{ "LlavaForConditionalGeneration", llavaLoader },
-    .{ "Glm5NextForConditionalGeneration", glm53Loader },
     .{ "Qwen3_5ForConditionalGeneration", qwen38Loader },
     .{ "Qwen4MoeForConditionalGeneration", qwen4Loader },
     .{ "Qwen3OmniMoeForConditionalGeneration", qwen3OmniLoader },
     .{ "Inkling2LoopForConditionalGeneration", inkling2Loader },
+    .{ "MuseGlimmerForConditionalGeneration", museGlimmerLoader },
+    .{ "MuseGlimmerForCausalLM", museGlimmerLoader },
 });
 
 /// All architecture names known to the registry.
 pub const supported_architectures = [_][]const u8{
-    "LlamaForCausalLM",
     "DeepseekV4ForCausalLM",
-    "MistralForCausalLM",
-    "Qwen2ForCausalLM",
-    "Qwen3ForCausalLM",
-    "GemmaForCausalLM",
-    "Glm4ForCausalLM",
-    "PhiForCausalLM",
-    "Phi3ForCausalLM",
     "LlavaForConditionalGeneration",
-    "Glm5NextForConditionalGeneration",
     "Qwen3_5ForConditionalGeneration",
     "Qwen4MoeForConditionalGeneration",
     "Qwen3OmniMoeForConditionalGeneration",
     "Inkling2LoopForConditionalGeneration",
+    "MuseGlimmerForConditionalGeneration",
+    "MuseGlimmerForCausalLM",
 };
 
 // ============================================================
@@ -655,6 +655,7 @@ fn glm53Loader(
 
     return ModelVTable{
         .forward = &Glm53VTableAdapter.forward,
+        .lifecycle = &generation.internal_cache_lifecycle,
         .deinit = &Glm53VTableAdapter.deinitFn,
         .config = ModelConfig{
             .num_layers = cfg_ptr.num_hidden_layers,
@@ -840,8 +841,16 @@ test "registry lookup fails for unknown architecture" {
 }
 
 test "getLoader returns loader for registered architectures" {
-    const loader = try getLoader("LlamaForCausalLM");
-    try std.testing.expect(@intFromPtr(loader) != 0);
+    const q4 = try getLoader("Qwen4MoeForConditionalGeneration");
+    try std.testing.expect(@intFromPtr(q4) != 0);
+    const q38 = try getLoader("Qwen3_5ForConditionalGeneration");
+    try std.testing.expect(@intFromPtr(q38) != 0);
+    const ink = try getLoader("Inkling2LoopForConditionalGeneration");
+    try std.testing.expect(@intFromPtr(ink) != 0);
+    const omni = try getLoader("Qwen3OmniMoeForConditionalGeneration");
+    try std.testing.expect(@intFromPtr(omni) != 0);
+    const muse = try getLoader("MuseGlimmerForConditionalGeneration");
+    try std.testing.expect(@intFromPtr(muse) != 0);
 }
 
 test "registry contains LlavaForConditionalGeneration" {
@@ -850,18 +859,10 @@ test "registry contains LlavaForConditionalGeneration" {
     try std.testing.expect(@intFromPtr(loader) != 0);
 }
 
-test "Mistral, Qwen2, Qwen3, Phi map to same loader as LLaMA" {
-    const llama_fn = model_registry.get("LlamaForCausalLM").?;
-    const mistral_fn = model_registry.get("MistralForCausalLM").?;
-    const qwen2_fn = model_registry.get("Qwen2ForCausalLM").?;
-    const qwen3_fn = model_registry.get("Qwen3ForCausalLM").?;
-    const phi_fn = model_registry.get("PhiForCausalLM").?;
-    const phi3_fn = model_registry.get("Phi3ForCausalLM").?;
-    try std.testing.expectEqual(llama_fn, mistral_fn);
-    try std.testing.expectEqual(llama_fn, qwen2_fn);
-    try std.testing.expectEqual(llama_fn, qwen3_fn);
-    try std.testing.expectEqual(llama_fn, phi_fn);
-    try std.testing.expectEqual(llama_fn, phi3_fn);
+test "MuseGlimmer CausalLM and ConditionalGeneration share loader" {
+    const cg = model_registry.get("MuseGlimmerForConditionalGeneration").?;
+    const clm = model_registry.get("MuseGlimmerForCausalLM").?;
+    try std.testing.expectEqual(cg, clm);
 }
 
 // ============================================================

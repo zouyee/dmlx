@@ -70,6 +70,7 @@ typedef struct Qwen3OmniNativeEngine Qwen3OmniNativeEngine;
 
 Qwen3OmniNativeEngine *qwen3_omni_native_create(const Qwen3OmniModelDesc *desc);
 void qwen3_omni_native_destroy(Qwen3OmniNativeEngine *eng);
+int qwen3_omni_native_configure_kv_quant(Qwen3OmniNativeEngine *eng, int32_t bits, int32_t max_seq);
 
 // Executes a single-token (S=1) decode step across all 48 Thinker layers + lm_head
 // in ONE Metal command buffer. Writes [vocab_size] bfloat16 logits into `out_logits_bf16`.
@@ -110,6 +111,20 @@ int qwen3_omni_native_decode_batch(
     int32_t sync_prefill_kv,
     const Qwen3OmniKvView *kv_views,
     void *out_logits_bf16
+);
+
+// Single-sequence causal prefill chunk (S in 1..8) sharing Q4 weight loads across S tokens.
+// Writes KV into seq-0 [4, kv_cap, 128] bf16 slabs. When `compute_last_logits != 0`, computes
+// final_norm + lm_head for token S-1 only (and GPU argmax if `out_last_token_id != NULL`).
+int qwen3_omni_native_prefill_chunk(
+    Qwen3OmniNativeEngine *eng,
+    int32_t S,
+    const uint32_t *token_ids,
+    int32_t start_pos,
+    int32_t compute_last_logits,
+    const Qwen3OmniKvView *kv_views,
+    uint32_t *out_last_token_id,
+    void *out_last_logits_bf16
 );
 
 // ---------------------------------------------------------------------------

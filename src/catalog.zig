@@ -135,6 +135,28 @@ pub const entries = [_]Entry{
         .required_files = &.{ "config.json", "model.safetensors" },
     },
     .{
+        .alias = "muse-glimmer-1.5-30b-4bit",
+        .hf_repo = "mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit",
+        .blurb = "Meta Muse Glimmer 1.5 30B (3:1 sliding+NoPE, 1M context, ViT-G/14 vision+video, ATEM tools, DFlash2-capable)",
+        .approx_size_gb = 25.0,
+        .min_ram_gb = 36,
+        .role = .chat_model,
+        .companion = "muse-glimmer-1.5-30b-dflash2",
+        .dir_name = "Muse-Glimmer-1.5-30B-MLX-4bit",
+        .required_files = &.{ "config.json", "tokenizer.json", "model.safetensors.index.json" },
+    },
+    .{
+        .alias = "muse-glimmer-1.5-30b-dflash2",
+        .hf_repo = "meta-models/Muse-Glimmer-1.5-30B-assistant",
+        .blurb = "Official Meta DFlash2 block-parallel assistant drafter for Muse Glimmer 1.5 30B",
+        .approx_size_gb = 1.6,
+        .min_ram_gb = 36,
+        .role = .mtp_drafter,
+        .companion = "muse-glimmer-1.5-30b-4bit",
+        .dir_name = "Muse-Glimmer-1.5-30B-assistant",
+        .required_files = &.{ "config.json", "model.safetensors" },
+    },
+    .{
         .alias = "qwen3.8-27b-super-adapter-4bit",
         .hf_repo = "netprojects/Qwen3.8-27B-super-adapter-MLX-4bit",
         .blurb = "Qwen3.8 27B + super-adapter (pi/OpenCode/Hermes tool formats merged); recommended for agent workloads",
@@ -610,6 +632,8 @@ pub fn isSupportedArch(arch: []const u8) bool {
         "DeepseekV4ForCausalLM",
         "Inkling2ForCausalLM",
         "Inkling2ForConditionalGeneration",
+        "MuseGlimmerForCausalLM",
+        "MuseGlimmerForConditionalGeneration",
         "LlamaForCausalLM",
         "MistralForCausalLM",
         "Gemma2ForCausalLM",
@@ -635,4 +659,13 @@ test "catalog registers Qwen3.8 DSpine and DFlash2 drafters" {
 
     const q38 = find("qwen3.8-27b-4bit") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("qwen3.8-27b-dspine", q38.companion.?);
+
+    const muse = find("muse-glimmer-1.5-30b-4bit") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Role.chat_model, muse.role);
+    try std.testing.expectEqualStrings("mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit", muse.hf_repo);
+    try std.testing.expectEqualStrings("muse-glimmer-1.5-30b-dflash2", muse.companion.?);
+
+    const muse_df2 = find("muse-glimmer-1.5-30b-dflash2") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Role.mtp_drafter, muse_df2.role);
+    try std.testing.expectEqualStrings("meta-models/Muse-Glimmer-1.5-30B-assistant", muse_df2.hf_repo);
 }

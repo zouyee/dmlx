@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import faulthandler
 import json
 import os
 import struct
@@ -181,6 +182,7 @@ def run_suite(port: int) -> None:
 
 
 def main() -> None:
+    faulthandler.dump_traceback_later(60, repeat=True)
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default=os.path.expanduser("~/models/Inkling-2-Mini-4bit"))
     ap.add_argument("--port", type=int, default=18925)

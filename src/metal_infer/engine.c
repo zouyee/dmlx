@@ -12,6 +12,7 @@
 // See docs/analysis/flash-moe-alignment-plan.md for architecture details.
 #include "engine.h"
 #include "dspark_engine.h"
+#include "metal_runtime.h"
 #include "mla_attention.h"
 #include "mhc.h"
 #include "routing_trace.h"
@@ -2793,12 +2794,16 @@ static void release_shared_expert_weight_buffers(MoEInferEngine *eng) {
     }
 }
 
-static int init_metal(MoEInferEngine *eng, const char *kernel_src, unsigned long kernel_src_len) {
+static int init_metal(MoEInferEngine *eng, const char *kernel_src, unsigned long kernel_src_len, void *dmlx_runtime) {
     setvbuf(stderr, NULL, _IONBF, 0); // unbuffered so crash diagnostics are not lost
-    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    id<MTLDevice> dev = dmlx_runtime
+        ? (id<MTLDevice>)dmlx_rt_device((const DmlxMetalRuntime *)dmlx_runtime)
+        : MTLCreateSystemDefaultDevice();
     if (!dev) { fprintf(stderr, "Metal: no device\n"); return -1; }
     eng->device = (void *)dev;
-    eng->queue = (void *)[dev newCommandQueue];
+    eng->queue = dmlx_runtime
+        ? dmlx_rt_queue((const DmlxMetalRuntime *)dmlx_runtime)
+        : (void *)[dev newCommandQueue];
 
     NSString *src_str = [[NSString alloc]
         initWithBytes:kernel_src
@@ -7099,10 +7104,16 @@ int moe_infer_forward_batch(MoEInferEngine *eng, float *hidden_batch, int n_toke
 
 MoEInferEngine *moe_infer_init(const char *packed_dir,
                                 const char *kernel_src, unsigned long kernel_src_len) {
+    return moe_infer_init_with_runtime(packed_dir, kernel_src, kernel_src_len, NULL);
+}
+
+MoEInferEngine *moe_infer_init_with_runtime(const char *packed_dir,
+                                             const char *kernel_src, unsigned long kernel_src_len,
+                                             void *dmlx_runtime) {
     MoEInferEngine *eng = (MoEInferEngine *)calloc(1, sizeof(MoEInferEngine));
     if (!eng) return NULL;
 
-    if (init_metal(eng, kernel_src, kernel_src_len) != 0) {
+    if (init_metal(eng, kernel_src, kernel_src_len, dmlx_runtime) != 0) {
         release_wave4_bucket_pipelines(eng);
         free(eng);
         return NULL;

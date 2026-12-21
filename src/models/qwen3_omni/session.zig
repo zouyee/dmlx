@@ -26,6 +26,21 @@ const EagerContext = ops.EagerContext;
 const KVCacheStrategy = kvcache.KVCacheStrategy;
 const Qwen3OmniAdapter = adapter_mod.Qwen3OmniAdapter;
 
+/// Talker KV holds [user conditioning rows] + [9-token assistant prefix] + one row per
+/// audio frame (+ the tts_eos feed). Long system prompts, compacted summaries and
+/// audio/image inputs all land in the conditioning rows, so they must be bounded
+/// against this capacity instead of trusting the turn to stay short.
+pub const talker_kv_capacity: usize = 4096;
+const talker_prefix_rows: usize = 9;
+const talker_tail_margin: usize = 16;
+
+/// Number of trailing user-conditioning rows the Talker prefill may keep so that the
+/// prefix plus a full `max_audio_frames` reply always fits `talker_kv_capacity`.
+pub fn talkerUserRowBudget(max_audio_frames: usize) usize {
+    const reserved = talker_prefix_rows + max_audio_frames + talker_tail_margin;
+    return if (reserved >= talker_kv_capacity) 0 else talker_kv_capacity - reserved;
+}
+
 pub const TurnCallbacks = struct {
     ctx: *anyopaque,
     on_text_token: ?*const fn (ctx: *anyopaque, token_id: u32) anyerror!void = null,
@@ -104,7 +119,7 @@ pub const OmniVoiceSession = struct {
             .num_heads = cfg.talker.num_key_value_heads,
             .num_kv_heads = cfg.talker.num_key_value_heads,
             .head_dim = cfg.talker.head_dim,
-            .max_seq_len = 2048,
+            .max_seq_len = talker_kv_capacity,
             .dtype = .bfloat16,
         };
         const t_caches = try allocator.alloc(KVCacheStrategy, cfg.talker.num_hidden_layers);
@@ -282,7 +297,7 @@ pub const OmniVoiceSession = struct {
         self: *OmniVoiceSession,
         prompt_ids: []const u32,
         audio_embeds: ?Array,
-        encoded_image: ?vision_tower_mod.EncodedImage,
+        encoded_images: []const vision_tower_mod.EncodedImage,
         enable_voice_out: bool,
         callbacks: TurnCallbacks,
     ) !TurnResult {
@@ -299,7 +314,7 @@ pub const OmniVoiceSession = struct {
         const ctx = self.adapter.thinker.ctx;
         const tv = try self.adapter.ensureTalkerAndVocoder();
 
-        // 1. Build Thinker input embeddings (with optional VisionTower + AudioTower splice).
+        // 1. Build Thinker input embeddings (with optional multi-image VisionTower + AudioTower splice).
         var prompt_arr = try Array.fromData(self.allocator, u32, prompt_ids, &[_]i32{ 1, @intCast(prompt_ids.len) });
         defer prompt_arr.deinit();
         var cur_embeds = try self.adapter.thinker.embedTokenIds(prompt_arr);
@@ -308,30 +323,36 @@ pub const OmniVoiceSession = struct {
         var deepstack_inj: ?thinker_mod.ThinkerModel.DeepstackInjection = null;
         const h_dim: i32 = @intCast(cfg.thinker.hidden_size);
 
-        if (encoded_image) |img| {
-            if (try splicePadSpan(self.allocator, ctx, cur_embeds, prompt_ids, cfg.image_token_id, img.embeds, h_dim)) |sp| {
+        var img_search_from: usize = 0;
+        for (encoded_images) |img| {
+            if (try splicePadSpanFrom(self.allocator, ctx, cur_embeds, prompt_ids, cfg.image_token_id, img.embeds, h_dim, img_search_from)) |sp| {
                 cur_embeds.deinit();
                 cur_embeds = sp.embeds;
-                deepstack_inj = .{ .start = sp.start, .len = sp.len, .embeds = img.deepstack };
+                img_search_from = sp.start + sp.len;
+                if (deepstack_inj == null) {
+                    deepstack_inj = .{ .start = sp.start, .len = sp.len, .embeds = img.deepstack };
+                }
             }
         }
         if (audio_embeds) |a_emb| {
-            if (try splicePadSpan(self.allocator, ctx, cur_embeds, prompt_ids, cfg.audio_token_id, a_emb, h_dim)) |sp| {
+            if (try splicePadSpanFrom(self.allocator, ctx, cur_embeds, prompt_ids, cfg.audio_token_id, a_emb, h_dim, 0)) |sp| {
                 cur_embeds.deinit();
                 cur_embeds = sp.embeds;
             }
         }
 
-        // 2. Build 3D MRoPE cos/sin when an image block is present (mrope_section=[24,20,20]).
+        // 2. Build 3D MRoPE cos/sin when one or more image blocks are present (mrope_section=[24,20,20]).
         var mrope_cos_sin: ?qwen4_qsa.MropeCosSin = null;
         defer if (mrope_cos_sin) |*mr| mr.deinit();
         var delta_add: i32 = 0;
-        if (encoded_image) |img| {
-            const blocks = [_][3]i32{img.grid_thw_merge};
+        if (encoded_images.len > 0) {
+            const blocks = try self.allocator.alloc([3]i32, encoded_images.len);
+            defer self.allocator.free(blocks);
+            for (encoded_images, 0..) |img, bi| blocks[bi] = img.grid_thw_merge;
             var mres = try qwen38_mrope.computePositionIds(
                 self.allocator,
                 prompt_ids,
-                &blocks,
+                blocks,
                 cfg.image_token_id,
                 cfg.vision_start_token_id,
             );
@@ -379,7 +400,7 @@ pub const OmniVoiceSession = struct {
             tv.talker.kv_synced_offset = std.math.maxInt(usize);
             break :blk self.talker_caches;
         } else null;
-        var speech_stream = code2wav_mod.AsyncSpeechStream.init(self.allocator, tv.code2wav);
+        var speech_stream = try code2wav_mod.AsyncSpeechStream.init(self.allocator, tv.code2wav);
         defer speech_stream.deinit();
 
         var talker_active = enable_voice_out;
@@ -526,7 +547,20 @@ pub const OmniVoiceSession = struct {
 
                     var talker_prefill_emb: Array = undefined;
                     if (prefill_res.tapped_hidden) |th| {
-                        var user_part = try tv.talker.hidden_projection.forward(ctx, th);
+                        const user_rows: usize = @intCast(th.shape()[1]);
+                        const keep_rows = @min(user_rows, talkerUserRowBudget(self.max_audio_frames));
+                        var user_hidden = if (keep_rows < user_rows) blk: {
+                            const ts = th.shape();
+                            break :blk try shape_mod.slice(
+                                ctx,
+                                th,
+                                &[_]i32{ 0, @intCast(user_rows - keep_rows), 0 },
+                                &[_]i32{ ts[0], ts[1], ts[2] },
+                                &[_]i32{ 1, 1, 1 },
+                            );
+                        } else try ops.reshape(ctx, th, th.shape());
+                        defer user_hidden.deinit();
+                        var user_part = try tv.talker.hidden_projection.forward(ctx, user_hidden);
                         defer user_part.deinit();
                         talker_prefill_emb = try shape_mod.concatenateAxis(ctx, &[_]Array{ user_part, asst_combined }, 1);
                     } else {
@@ -881,7 +915,7 @@ fn extractLogitsF32(ctx: EagerContext, logits: Array, dst: []f32) ![]const f32 {
     return dst[0..src.len];
 }
 
-fn splicePadSpan(
+fn splicePadSpanFrom(
     allocator: std.mem.Allocator,
     ctx: EagerContext,
     base_embeds: Array,
@@ -889,13 +923,17 @@ fn splicePadSpan(
     pad_token_id: u32,
     modal_embeds: Array,
     h_dim: i32,
+    search_from: usize,
 ) !?struct { embeds: Array, start: usize, len: usize } {
     var first_pad: ?usize = null;
     var pad_count: usize = 0;
-    for (prompt_ids, 0..) |tid, idx| {
-        if (tid == pad_token_id) {
+    var idx: usize = search_from;
+    while (idx < prompt_ids.len) : (idx += 1) {
+        if (prompt_ids[idx] == pad_token_id) {
             if (first_pad == null) first_pad = idx;
             pad_count += 1;
+        } else if (first_pad != null) {
+            break;
         }
     }
     const fp = first_pad orelse return null;
@@ -948,4 +986,11 @@ fn argmaxLast(ctx: EagerContext, logits: Array) !u32 {
     defer idx_arr.deinit();
     try idx_arr.eval();
     return (try idx_arr.dataSlice(u32))[0];
+}
+
+test "talker user row budget keeps prefix plus full reply inside talker KV" {
+    const budget = talkerUserRowBudget(1500);
+    try std.testing.expectEqual(talker_kv_capacity - 9 - 1500 - 16, budget);
+    try std.testing.expect(budget + talker_prefix_rows + 1500 + talker_tail_margin <= talker_kv_capacity);
+    try std.testing.expectEqual(@as(usize, 0), talkerUserRowBudget(talker_kv_capacity));
 }

@@ -80,6 +80,7 @@ pub const Qwen38ModelDesc = extern struct {
     final_norm_f32: Qwen38TensorView,
     lm_head: Qwen38Q4View,
     layers: [*]const Qwen38LayerDesc,
+    runtime: ?*anyopaque = null,
 };
 
 pub const Qwen38GdnStateView = extern struct {
@@ -145,6 +146,7 @@ pub const Qwen38NativeEngine = opaque {};
 pub extern "c" fn qwen38_native_create(desc: *const Qwen38ModelDesc) ?*Qwen38NativeEngine;
 pub extern "c" fn qwen38_native_sync(eng: ?*Qwen38NativeEngine) void;
 pub extern "c" fn qwen38_native_destroy(eng: ?*Qwen38NativeEngine) void;
+pub extern "c" fn qwen38_native_configure_kv_quant(eng: ?*Qwen38NativeEngine, bits: i32, max_seq: i32) c_int;
 pub extern "c" fn qwen38_native_set_tap_layers(eng: ?*Qwen38NativeEngine, tap_layers: *const [5]i32) void;
 pub extern "c" fn qwen38_native_verify_tree(
     eng: *Qwen38NativeEngine,

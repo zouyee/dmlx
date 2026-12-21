@@ -18,8 +18,12 @@ const std = @import("std");
 const native_loader = @import("native_loader/loader.zig");
 const chunk_planner = @import("native_chunk_planner.zig");
 const metal = @import("metal_infer/engine.zig");
+const metal_runtime = @import("metal_infer/metal_runtime.zig");
 const sampling_mod = @import("sampling.zig");
 const dspark_mod = @import("dspark.zig");
+const generation = @import("generation.zig");
+const kvcache = @import("kvcache.zig");
+const Array = @import("mlx").array.Array;
 
 const DIM = 4096;
 const MHC_MULT = 4;
@@ -681,6 +685,7 @@ pub fn finalizeDSparkVerification(
 
 pub const NativeEngine = struct {
     allocator: std.mem.Allocator,
+    rt: metal_runtime.MetalRuntime,
     engine: *metal.Engine,
     weight_store: native_loader.NativeWeightStore,
     config: native_loader.DSV4NativeConfig,
@@ -696,6 +701,7 @@ pub const NativeEngine = struct {
     exact_q4_next_request_ordinal: u32 = 0,
     exact_q4_capture: ?ExactQ4Capture = null,
     decode_timeline_capture: ?DecodeTimelineCapture = null,
+    native_pos: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, model_path: []const u8, packed_dir: []const u8) !NativeEngine {
         return initWithDSpark(allocator, model_path, packed_dir, null);
@@ -715,8 +721,11 @@ pub const NativeEngine = struct {
         var store = try loader.loadWeights(cfg, 0);
         errdefer store.deinit();
 
-        // 3. Init metal engine
-        const engine = try metal.init(packed_dir);
+        // 3. Init shared Metal runtime and MoE inference engine
+        var rt = try metal_runtime.MetalRuntime.init(0.70);
+        errdefer rt.deinit();
+
+        const engine = try metal.initWithRuntime(packed_dir, rt.handle);
         errdefer metal.deinit(engine);
 
         // 4. Set weights
@@ -1102,6 +1111,7 @@ pub const NativeEngine = struct {
 
         return .{
             .allocator = allocator,
+            .rt = rt,
             .engine = engine,
             .weight_store = store,
             .config = cfg,
@@ -1142,12 +1152,107 @@ pub const NativeEngine = struct {
             capture.deinit(self.allocator);
         }
         metal.deinit(self.engine);
+        self.rt.deinit();
         self.weight_store.deinit();
     }
 
     pub fn resetKv(self: *NativeEngine) void {
         metal.resetKv(self.engine);
         if (self.dspark_engine) |de| metal.dsparkReset(de);
+        self.native_pos = 0;
+    }
+
+    /// Unified zero-MLX `ModelVTable.native_decode` forward entry: advances KV/mHC
+    /// state across `tokens`, compresses the 4-stream hidden state via hyper-head,
+    /// and returns greedy argmax (or copies full FP32 logits when `out_logits_f32 != null`).
+    pub fn forwardTokens(self: *NativeEngine, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
+        if (tokens.len == 0) return error.EmptyTokens;
+        const vocab = self.config.vocab_size;
+        if (out_logits_f32) |dst| {
+            if (dst.len < vocab) return error.OutputBufferTooSmall;
+        }
+        var hidden: [MHC_MULT * DIM]f32 = undefined;
+        for (tokens) |tok| {
+            metal.setTokenId(self.engine, @intCast(tok));
+            metal.embed(self.engine, @intCast(tok), &hidden);
+            try metal.forward(self.engine, hidden[0..], @intCast(self.native_pos));
+            self.native_pos += 1;
+        }
+        var compressed: [DIM]f32 = undefined;
+        metal.hyperHeadCompress(
+            self.weight_store.weights.hc_head_fn.ptr,
+            self.weight_store.weights.hc_head_base.ptr,
+            self.weight_store.weights.hc_head_scale.ptr,
+            &hidden,
+            &compressed,
+        );
+        if (out_logits_f32 == null) {
+            var idx: u32 = 0;
+            var val: f32 = 0;
+            if (metal.getArgmax(self.engine, &compressed, &idx, &val)) {
+                return idx;
+            } else |_| {}
+        }
+        try metal.getLogits(self.engine, &compressed, self.logits_buffer.ptr);
+        if (out_logits_f32) |dst| {
+            @memcpy(dst[0..vocab], self.logits_buffer[0..vocab]);
+        }
+        var best_idx: usize = 0;
+        var best_val: f32 = self.logits_buffer[0];
+        for (1..vocab) |i| {
+            if (self.logits_buffer[i] > best_val) {
+                best_val = self.logits_buffer[i];
+                best_idx = i;
+            }
+        }
+        return @intCast(best_idx);
+    }
+
+    fn vtableForwardCompat(_: *anyopaque, _: Array, _: ?Array, _: ?[]kvcache.KVCacheStrategy) anyerror!Array {
+        return error.NativeDecodeOnly;
+    }
+
+    fn vtableResetNative(raw: *anyopaque) anyerror!void {
+        const self: *NativeEngine = @ptrCast(@alignCast(raw));
+        self.resetKv();
+    }
+
+    fn vtableForwardNative(raw: *anyopaque, tokens: []const u32, out_logits_f32: ?[]f32) anyerror!u32 {
+        const self: *NativeEngine = @ptrCast(@alignCast(raw));
+        return self.forwardTokens(tokens, out_logits_f32);
+    }
+
+    fn vtableNoopDeinit(_: *anyopaque, _: std.mem.Allocator) void {}
+
+    const native_decode_ops = generation.NativeDecodeOps{
+        .reset = &NativeEngine.vtableResetNative,
+        .forward = &NativeEngine.vtableForwardNative,
+    };
+
+    const native_lifecycle_ops = generation.LifecycleOps{
+        .internal_cache = true,
+        .mlx_free = true,
+    };
+
+    /// Exposes this zero-MLX DeepSeek-V4 engine through the unified `ModelVTable`
+    /// contract (`native_decode` + `lifecycle.mlx_free = true`). Lifetime remains
+    /// owned by the caller (`ServerState.native_engine`).
+    pub fn toModelVTable(self: *NativeEngine) generation.ModelVTable {
+        return .{
+            .forward = &NativeEngine.vtableForwardCompat,
+            .forwardWithHidden = null,
+            .native_decode = &NativeEngine.native_decode_ops,
+            .lifecycle = &NativeEngine.native_lifecycle_ops,
+            .deinit = &NativeEngine.vtableNoopDeinit,
+            .config = .{
+                .num_layers = self.config.num_hidden_layers,
+                .num_kv_heads = 1,
+                .head_dim = 512,
+                .vocab_size = self.config.vocab_size,
+                .hidden_size = self.config.hidden_size,
+            },
+            .ptr = self,
+        };
     }
 
     fn setObservabilityPhase(self: *NativeEngine, phase: metal.TelemetryPhase) void {

@@ -19,6 +19,13 @@ extern fn moe_infer_init(
     kernel_src_len: usize,
 ) ?*Engine;
 
+extern fn moe_infer_init_with_runtime(
+    packed_dir: [*c]const u8,
+    kernel_src: [*c]const u8,
+    kernel_src_len: usize,
+    dmlx_runtime: ?*anyopaque,
+) ?*Engine;
+
 extern fn moe_infer_set_weights(
     engine: *Engine,
     embed: [*c]const f32,
@@ -1091,7 +1098,11 @@ pub fn getArgmax(engine: *Engine, hidden: [*c]const f32, idx_out: *u32, val_out:
 }
 
 pub fn init(packed_dir: []const u8) !*Engine {
-    const engine = moe_infer_init(packed_dir.ptr, moe_metal_source, moe_metal_source.len);
+    return initWithRuntime(packed_dir, null);
+}
+
+pub fn initWithRuntime(packed_dir: []const u8, dmlx_runtime: ?*anyopaque) !*Engine {
+    const engine = moe_infer_init_with_runtime(packed_dir.ptr, moe_metal_source, moe_metal_source.len, dmlx_runtime);
     if (engine == null) return error.InitFailed;
     return engine.?;
 }

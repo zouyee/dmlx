@@ -75,8 +75,9 @@ pub const Qwen4ModelDesc = extern struct {
     rms_norm_eps: f32,
     tap_layers: [5]i32,
     tap_count: i32,
-    shared_dev: ?*anyopaque,
-    shared_queue: ?*anyopaque,
+    shared_dev: ?*anyopaque = null,
+    shared_queue: ?*anyopaque = null,
+    runtime: ?*anyopaque = null,
     ple: Qwen4PleDesc,
     final_mixer: Qwen4HcView,
     lm_head: Qwen4Q4View,
@@ -148,6 +149,7 @@ pub const Qwen4NativeEngine = opaque {};
 
 pub extern "c" fn qwen4_native_create(desc: *const Qwen4ModelDesc) ?*Qwen4NativeEngine;
 pub extern "c" fn qwen4_native_destroy(eng: ?*Qwen4NativeEngine) void;
+pub extern "c" fn qwen4_native_configure_kv_quant(eng: ?*Qwen4NativeEngine, bits: i32, max_seq: i32) c_int;
 pub extern "c" fn qwen4_native_sync(eng: ?*Qwen4NativeEngine) void;
 pub extern "c" fn qwen4_native_qsa_block_k_ptr(eng: *Qwen4NativeEngine, fi: i32) ?*anyopaque;
 pub extern "c" fn qwen4_native_verify_tree(
@@ -214,6 +216,14 @@ pub const Qwen4PrefillOutputs = extern struct {
     logits_bf16: ?*const anyopaque,
     tap_bf16: ?*const anyopaque,
     full_raw_k: [16]?*const anyopaque,
+    argmax_id: i32,
+    gpu_ms: f64,
+};
+
+pub const Qwen4PrefillBatchOutputs = extern struct {
+    argmax_ids: [32]i32,
+    tap_bf16: ?*const anyopaque,
+    full_raw_k: [16]?*const anyopaque,
     gpu_ms: f64,
 };
 
@@ -221,6 +231,13 @@ pub extern "c" fn qwen4_native_prefill_chunk(
     eng: *Qwen4NativeEngine,
     inp: *const Qwen4PrefillInputs,
     out: *Qwen4PrefillOutputs,
+) i32;
+
+pub extern "c" fn qwen4_native_prefill_batch(
+    eng: *Qwen4NativeEngine,
+    inputs: [*]const Qwen4PrefillInputs,
+    batch_size: i32,
+    out: *Qwen4PrefillBatchOutputs,
 ) i32;
 
 pub extern "c" fn qwen4_native_commit_tree_pair(
@@ -275,3 +292,10 @@ pub extern "c" fn qwen4_native_commit_tree_batch(
     slots: [*]const Qwen4CommitSlot,
     batch_size: i32,
 ) i32;
+
+pub extern "c" fn qwen4_native_attach_ane(
+    eng: *Qwen4NativeEngine,
+    ane_qkvz: ?*anyopaque,
+    ane_out: ?*anyopaque,
+    ane_sh: ?*anyopaque,
+) void;

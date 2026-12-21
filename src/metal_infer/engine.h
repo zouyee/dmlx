@@ -1510,6 +1510,9 @@ int moe_infer_kv_transaction_abort(
 // Returns engine pointer on success, NULL on error.
 MoEInferEngine *moe_infer_init(const char *packed_dir,
                                 const char *kernel_src, unsigned long kernel_src_len);
+MoEInferEngine *moe_infer_init_with_runtime(const char *packed_dir,
+                                             const char *kernel_src, unsigned long kernel_src_len,
+                                             void *dmlx_runtime);
 
 // Set global backbone weights (embed, lm_head, final_norm, per-layer norms, gate).
 // Pointers must remain valid for the engine's lifetime (eval'd, not freed).

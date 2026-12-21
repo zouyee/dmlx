@@ -29,7 +29,7 @@ const sse_mod = @import("../sse.zig");
 const streaming_mod = @import("../streaming.zig");
 const metrics_mod = @import("../metrics.zig");
 const openai_mod = @import("../openai.zig");
-const inkling_output = @import("../inkling_output.zig");
+const structured_output = @import("../structured_output.zig");
 
 pub const translate = @import("translate.zig");
 pub const format = @import("format.zig");
@@ -335,10 +335,11 @@ fn handleResponsesStream(
     defer all_text.deinit(allocator);
     var finish_reason: []const u8 = "stop";
     const family = openai_mod.toolFamily(state, req.model);
-    // Inkling: only text blocks reach output_text; thinking is dropped and
-    // invoke blocks are parsed at end of stream.
-    var inkling: ?inkling_output.Splitter = if (family == .inkling) inkling_output.Splitter.init(allocator) else null;
-    defer if (inkling) |*sp| sp.deinit();
+    // Structured multi-channel models (Inkling / Muse Glimmer): only content
+    // blocks reach output_text; reasoning is dropped and tool blocks are parsed
+    // at end of stream.
+    var structured = structured_output.StructuredSplitter.initForFamily(allocator, family);
+    defer if (structured) |*sp| sp.deinit();
 
     // Qwen / Qwen4: strip `<think>...</think>` prefix when thinking is enabled
     // so raw reasoning never leaks into Responses `output_text`.
@@ -367,11 +368,11 @@ fn handleResponsesStream(
                 ka_running = false;
             }
             var delta: []const u8 = e.token_text;
-            if (inkling) |*sp| {
-                const c0 = sp.content.items.len;
+            if (structured) |*sp| {
+                const c0 = sp.content().len;
                 try sp.feed(e.token_text);
                 if (e.is_final) try sp.finish();
-                delta = sp.content.items[c0..];
+                delta = sp.content()[c0..];
             } else if (qwen_in_think) {
                 try qwen_think_buf.appendSlice(allocator, delta);
                 if (std.mem.indexOf(u8, qwen_think_buf.items, "</think>")) |p| {
@@ -448,7 +449,7 @@ fn handleResponsesStream(
     // function_call items, otherwise fall through to the plain-text path
     // (the deltas were withheld, so emit the full text in one delta first).
     if (has_tools) {
-        const tool_text = if (inkling) |sp| sp.tool.items else all_text.items;
+        const tool_text = if (structured) |*sp| sp.tool() else all_text.items;
         if (try tool_calling_mod.parse(allocator, tool_text, family)) |parse_result| {
             defer parse_result.deinit();
             if (parse_result.calls.len > 0) {
@@ -463,11 +464,26 @@ fn handleResponsesStream(
                 }
                 try output.append(allocator, ']');
 
-                // Codex ignores function_call_arguments.delta; a single
-                // output_item.done per call carries the complete arguments.
                 var item_buf = std.ArrayList(u8).empty;
                 defer item_buf.deinit(allocator);
                 for (parse_result.calls, 0..) |call, i| {
+                    item_buf.clearRetainingCapacity();
+                    try format.appendFunctionCallItem(&item_buf, allocator, call.id, call.id, call.function.name, "");
+                    const added_payload = try format.itemAddedPayload(allocator, resp_id, item_buf.items, i);
+                    defer allocator.free(added_payload);
+                    try sendResponsesEvent(&sse, allocator, "response.output_item.added", added_payload);
+
+                    const args_done_payload = try format.functionCallArgumentsDonePayload(
+                        allocator,
+                        resp_id,
+                        call.id,
+                        i,
+                        call.function.name,
+                        call.function.arguments,
+                    );
+                    defer allocator.free(args_done_payload);
+                    try sendResponsesEvent(&sse, allocator, "response.function_call_arguments.done", args_done_payload);
+
                     item_buf.clearRetainingCapacity();
                     try format.appendFunctionCallItem(&item_buf, allocator, call.id, call.id, call.function.name, call.function.arguments);
                     const payload = try format.itemDonePayload(allocator, resp_id, item_buf.items, i);
@@ -494,7 +510,7 @@ fn handleResponsesStream(
                 return;
             }
         }
-        if (inkling) |sp| try all_text.appendSlice(allocator, sp.tool.items);
+        if (structured) |*sp| try all_text.appendSlice(allocator, sp.tool());
         // No tool call detected: deliver the withheld text, wrapped in a
         // message item so clients that track items by id (Codex errors on
         // "OutputTextDelta without active item") stay consistent.

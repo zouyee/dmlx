@@ -77,6 +77,7 @@ typedef struct {
     Qwen38TensorView final_norm_f32; // [H] f32
     Qwen38Q4View lm_head;            // [vocab, H]
     const Qwen38LayerDesc *layers;   // [num_layers]
+    void *runtime;                   // optional DmlxMetalRuntime*: reuse device/queue
 } Qwen38ModelDesc;
 
 typedef struct {
@@ -150,6 +151,7 @@ typedef struct Qwen38NativeEngine Qwen38NativeEngine;
 Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc);
 void qwen38_native_sync(Qwen38NativeEngine *eng);
 void qwen38_native_destroy(Qwen38NativeEngine *eng);
+int qwen38_native_configure_kv_quant(Qwen38NativeEngine *eng, int32_t bits, int32_t max_seq);
 void qwen38_native_set_tap_layers(Qwen38NativeEngine *eng, const int32_t tap_layers[5]);
 
 // Borrow device, command queue, and wrapped lm_head MTLBuffers for DFlash2

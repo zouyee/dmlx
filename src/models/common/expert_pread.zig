@@ -58,6 +58,8 @@ pub const ExpertPreadLoader = struct {
     buffers: [MAX_PARALLEL][]u8,
     max_parallel: usize,
     pool: IOPool,
+    pool_started: bool = false,
+    inflight_count: usize = 0,
     component_offsets: [6]usize,
     component_sizes: [6]usize,
     layer_idx_to_packed: [MAX_LAYERS]?usize,
@@ -168,16 +170,20 @@ pub const ExpertPreadLoader = struct {
         for (0..self.max_parallel) |i| {
             self.pool.threads[i] = try std.Thread.spawn(.{}, ioPoolWorker, .{ self, i });
         }
+        self.pool_started = true;
         std.log.info("[ExpertPreadLoader] I/O pool started: {d} threads", .{self.max_parallel});
     }
 
     pub fn deinit(self: *ExpertPreadLoader) void {
-        _ = pthread.pthread_mutex_lock(&self.pool.mutex);
-        self.pool.shutdown = true;
-        _ = pthread.pthread_cond_broadcast(&self.pool.work_ready);
-        _ = pthread.pthread_mutex_unlock(&self.pool.mutex);
-        for (0..self.max_parallel) |i| {
-            self.pool.threads[i].join();
+        if (self.pool_started) {
+            _ = pthread.pthread_mutex_lock(&self.pool.mutex);
+            self.pool.shutdown = true;
+            _ = pthread.pthread_cond_broadcast(&self.pool.work_ready);
+            _ = pthread.pthread_mutex_unlock(&self.pool.mutex);
+            for (0..self.max_parallel) |i| {
+                self.pool.threads[i].join();
+            }
+            self.pool_started = false;
         }
 
         for (0..self.n_layers) |i| {
@@ -192,29 +198,137 @@ pub const ExpertPreadLoader = struct {
         return layer_idx < MAX_LAYERS and self.layer_idx_to_packed[layer_idx] != null;
     }
 
-    /// Read experts via persistent I/O thread pool (flash-moe pattern).
-    /// Eliminates pthread_create/join per expert per layer (200+/token).
-    fn readExperts(self: *ExpertPreadLoader, layer_idx: usize, expert_ids: []const u32) !usize {
+    /// Submit asynchronous pread tasks into caller-owned destination buffers
+    /// (e.g. pinned LRFU cache slots) using the persistent I/O thread pool.
+    /// Caller MUST call `waitReads()` before reading from `dst_ptrs` or calling
+    /// `submitReads()` again. Enables Resident/Missing same-layer overlap.
+    pub fn submitReads(
+        self: *ExpertPreadLoader,
+        layer_idx: usize,
+        expert_ids: []const u32,
+        dst_ptrs: []const [*]u8,
+    ) !usize {
+        if (expert_ids.len == 0) {
+            self.inflight_count = 0;
+            return 0;
+        }
+        if (expert_ids.len > self.max_parallel or dst_ptrs.len < expert_ids.len) return error.TooManyExperts;
         const packed_idx = self.layer_idx_to_packed[layer_idx] orelse return error.LayerNotFound;
         const fd = self.layer_fds[packed_idx];
-        const n = @min(expert_ids.len, self.max_parallel);
+        const n = expert_ids.len;
 
-        // std.Thread.spawn — stable, no race. Pool kept for future optimization.
-        var threads: [MAX_PARALLEL]?std.Thread = .{null} ** MAX_PARALLEL;
-        var results: [MAX_PARALLEL]isize = .{0} ** MAX_PARALLEL;
+        if (!self.pool_started) {
+            // Synchronous fallback when pool was not started.
+            var success: usize = 0;
+            for (0..n) |i| {
+                const offset: i64 = @intCast(@as(u64, expert_ids[i]) * self.expert_size);
+                var res: isize = 0;
+                preadWorker(fd, dst_ptrs[i], self.expert_size, offset, &res);
+                self.pool.tasks[i].result = res;
+                if (res == @as(isize, @intCast(self.expert_size))) success += 1;
+            }
+            self.inflight_count = n;
+            return success;
+        }
+
+        _ = pthread.pthread_mutex_lock(&self.pool.mutex);
         for (0..n) |i| {
             const offset: i64 = @intCast(@as(u64, expert_ids[i]) * self.expert_size);
-            threads[i] = std.Thread.spawn(.{}, preadWorker, .{ fd, self.buffers[i].ptr, self.expert_size, offset, &results[i] }) catch {
-                results[i] = unistd.pread(fd, self.buffers[i].ptr, self.buffers[i].len, offset);
-                continue;
+            self.pool.tasks[i] = .{
+                .fd = fd,
+                .buf = dst_ptrs[i],
+                .size = self.expert_size,
+                .offset = offset,
+                .result = 0,
             };
         }
-        for (0..n) |i| if (threads[i]) |t| t.join();
+        self.pool.num_tasks = n;
+        self.pool.tasks_done = 0;
+        self.pool.generation += 1;
+        self.inflight_count = n;
+        _ = pthread.pthread_cond_broadcast(&self.pool.work_ready);
+        _ = pthread.pthread_mutex_unlock(&self.pool.mutex);
+        return n;
+    }
+
+    /// Wait for the in-flight batch submitted via `submitReads()` to complete.
+    /// Returns the number of experts read with exact expected byte count.
+    pub fn waitReads(self: *ExpertPreadLoader) usize {
+        const n = self.inflight_count;
+        if (n == 0) return 0;
+
+        if (self.pool_started) {
+            _ = pthread.pthread_mutex_lock(&self.pool.mutex);
+            while (self.pool.tasks_done < n) {
+                _ = pthread.pthread_cond_wait(&self.pool.work_done, &self.pool.mutex);
+            }
+            _ = pthread.pthread_mutex_unlock(&self.pool.mutex);
+        }
+
         var success: usize = 0;
         for (0..n) |i| {
-            if (results[i] == @as(isize, @intCast(self.expert_size))) success += 1;
+            if (self.pool.tasks[i].result == @as(isize, @intCast(self.expert_size))) {
+                success += 1;
+            }
         }
+        self.inflight_count = 0;
         return success;
+    }
+
+    /// Read experts into internal DMA buffers via persistent I/O thread pool.
+    fn readExperts(self: *ExpertPreadLoader, layer_idx: usize, expert_ids: []const u32) !usize {
+        const n = @min(expert_ids.len, self.max_parallel);
+        var dsts: [MAX_PARALLEL][*]u8 = undefined;
+        for (0..n) |i| dsts[i] = self.buffers[i].ptr;
+        _ = try self.submitReads(layer_idx, expert_ids[0..n], dsts[0..n]);
+        return self.waitReads();
+    }
+
+    /// Assemble all 6 MLX weight components from arbitrary expert blob pointers
+    /// (e.g. a mix of resident LRFU cache slots and newly read missing slots).
+    pub fn assembleAllFromPtrs(
+        self: *ExpertPreadLoader,
+        ctx: EagerContext,
+        ptrs: []const [*]const u8,
+    ) !struct { gate: Array, up: Array, down: Array, gs: ?Array, us: ?Array, ds: ?Array } {
+        if (ptrs.len == 0) return error.EmptyBatch;
+        const gate = try self.assembleComponentFromPtrs(ctx, 0, ptrs);
+        const up = try self.assembleComponentFromPtrs(ctx, 2, ptrs);
+        const down = try self.assembleComponentFromPtrs(ctx, 4, ptrs);
+        const gs: ?Array = if (self.component_sizes[1] > 0) try self.assembleComponentFromPtrs(ctx, 1, ptrs) else null;
+        const us: ?Array = if (self.component_sizes[3] > 0) try self.assembleComponentFromPtrs(ctx, 3, ptrs) else null;
+        const ds: ?Array = if (self.component_sizes[5] > 0) try self.assembleComponentFromPtrs(ctx, 5, ptrs) else null;
+        return .{ .gate = gate, .up = up, .down = down, .gs = gs, .us = us, .ds = ds };
+    }
+
+    fn assembleComponentFromPtrs(
+        self: *ExpertPreadLoader,
+        ctx: EagerContext,
+        component_idx: usize,
+        ptrs: []const [*]const u8,
+    ) !Array {
+        const comp_off = self.component_offsets[component_idx];
+        const comp_sz = self.component_sizes[component_idx];
+        if (ptrs.len == 0 or comp_sz == 0) return error.EmptyBatch;
+
+        const sd = getComponentShapeDtype(component_idx, @intCast(ptrs.len));
+        const shape = sd.shape[0..sd.shape_len];
+
+        if (ptrs.len == 1) {
+            const data = ptrs[0][comp_off..][0..comp_sz];
+            return Array.fromHandle(c.c.mlx_array_new_data(data.ptr, shape.ptr, @intCast(shape.len), sd.dtype));
+        }
+
+        var arrs = try self.allocator.alloc(Array, ptrs.len);
+        defer self.allocator.free(arrs);
+        for (ptrs, 0..) |base_ptr, i| {
+            const data = base_ptr[comp_off..][0..comp_sz];
+            const ssd = getComponentShapeDtype(component_idx, 1);
+            const sshape = ssd.shape[0..ssd.shape_len];
+            arrs[i] = Array.fromHandle(c.c.mlx_array_new_data(data.ptr, sshape.ptr, @intCast(sshape.len), ssd.dtype));
+        }
+        defer for (arrs) |a| a.deinit();
+        return try shape_mod.concatenateAxis(ctx, arrs, 0);
     }
 
     /// Read experts once, return all 6 weight components.
@@ -346,4 +460,87 @@ fn preadWorker(fd: c_int, buf: [*]u8, size: usize, offset: i64, result: *isize) 
         off += @intCast(n);
     }
     result.* = if (total == size) @intCast(total) else -1;
+}
+
+test "ExpertPreadLoader: async submitReads/waitReads overlapped with LrfuExpertCache" {
+    const alloc = std.testing.allocator;
+    const lrfu_mod = @import("lrfu_expert_cache.zig");
+
+    var tmp_dir_buf: [256]u8 = undefined;
+    const tmp_dir = try std.fmt.bufPrintZ(&tmp_dir_buf, "/tmp/dmlx_pread_lrfu_test_{d}", .{std.c.getpid()});
+    const c_stat = @cImport({
+        @cInclude("sys/stat.h");
+        @cInclude("stdio.h");
+    });
+    _ = c_stat.mkdir(tmp_dir.ptr, 0o755);
+    defer {
+        var p1: [300]u8 = undefined;
+        var p2: [300]u8 = undefined;
+        const z1 = std.fmt.bufPrintZ(&p1, "{s}/manifest.json", .{tmp_dir}) catch unreachable;
+        _ = c_stat.remove(z1.ptr);
+        const z2 = std.fmt.bufPrintZ(&p2, "{s}/layer_00.bin", .{tmp_dir}) catch unreachable;
+        _ = c_stat.remove(z2.ptr);
+        _ = unistd.rmdir(@ptrCast(tmp_dir.ptr));
+    }
+
+    const expert_size: usize = 16384;
+    const n_experts: usize = 6;
+    {
+        var bin_path_buf: [300]u8 = undefined;
+        const bin_path = try std.fmt.bufPrintZ(&bin_path_buf, "{s}/layer_00.bin", .{tmp_dir});
+        const fp = c_stat.fopen(bin_path.ptr, "wb") orelse return error.OpenFailed;
+        defer _ = c_stat.fclose(fp);
+        const blob = try alloc.alloc(u8, expert_size);
+        defer alloc.free(blob);
+        for (0..n_experts) |eid| {
+            @memset(blob, @intCast(0x40 + eid));
+            _ = c_stat.fwrite(blob.ptr, 1, expert_size, fp);
+        }
+    }
+    {
+        var man_path_buf: [300]u8 = undefined;
+        const man_path = try std.fmt.bufPrintZ(&man_path_buf, "{s}/manifest.json", .{tmp_dir});
+        const fp = c_stat.fopen(man_path.ptr, "wb") orelse return error.OpenFailed;
+        defer _ = c_stat.fclose(fp);
+        const manifest =
+            \\{"n_experts": 6, "layers": {"0": {"expert_size": 16384, "file": "layer_00.bin"}}}
+        ;
+        _ = c_stat.fwrite(manifest.ptr, 1, manifest.len, fp);
+    }
+
+    var loader = try alloc.create(ExpertPreadLoader);
+    defer alloc.destroy(loader);
+    loader.* = try ExpertPreadLoader.init(alloc, tmp_dir, 4);
+    defer loader.deinit();
+    try loader.startPool();
+
+    var cache = try lrfu_mod.LrfuExpertCache.init(alloc, 4, expert_size);
+    defer cache.deinit();
+
+    // First layer call: cold misses for {0, 2, 4}
+    var plan1 = try cache.partitionAndPin(0, &[_]u32{ 0, 2, 4 });
+    try std.testing.expectEqual(@as(usize, 0), plan1.resident_count);
+    try std.testing.expectEqual(@as(usize, 3), plan1.missing_count);
+    _ = try loader.submitReads(0, plan1.missing_expert_ids[0..plan1.missing_count], plan1.missing_dst_ptrs[0..plan1.missing_count]);
+    const ok1 = loader.waitReads();
+    try std.testing.expectEqual(@as(usize, 3), ok1);
+    cache.completeMissing(&plan1, ok1 == plan1.missing_count);
+    try std.testing.expectEqual(@as(u8, 0x40), cache.slotSlice(plan1.slot_for_expert[0])[0]);
+    try std.testing.expectEqual(@as(u8, 0x42), cache.slotSlice(plan1.slot_for_expert[1])[0]);
+    try std.testing.expectEqual(@as(u8, 0x44), cache.slotSlice(plan1.slot_for_expert[2])[0]);
+    cache.unpinPlan(&plan1);
+
+    // Second layer call: {2, 4} are resident, {5} is missing -> submit missing async while verifying resident!
+    var plan2 = try cache.partitionAndPin(0, &[_]u32{ 2, 4, 5 });
+    try std.testing.expectEqual(@as(usize, 2), plan2.resident_count);
+    try std.testing.expectEqual(@as(usize, 1), plan2.missing_count);
+    _ = try loader.submitReads(0, plan2.missing_expert_ids[0..plan2.missing_count], plan2.missing_dst_ptrs[0..plan2.missing_count]);
+    // Resident compute overlaps with in-flight SSD pread for expert 5:
+    try std.testing.expectEqual(@as(u8, 0x42), cache.slotSlice(plan2.resident_slots[0])[0]);
+    try std.testing.expectEqual(@as(u8, 0x44), cache.slotSlice(plan2.resident_slots[1])[0]);
+    const ok2 = loader.waitReads();
+    try std.testing.expectEqual(@as(usize, 1), ok2);
+    cache.completeMissing(&plan2, true);
+    try std.testing.expectEqual(@as(u8, 0x45), cache.slotSlice(plan2.missing_slots[0])[0]);
+    cache.unpinPlan(&plan2);
 }

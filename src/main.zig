@@ -11,9 +11,7 @@
 ///   dmlx serve --model <path> --port 8080
 ///   dmlx server --model <path> --port 8080  (alias for serve)
 ///   dmlx benchmark --model <path>
-///   dmlx quantize --model <path> --output <path> --bits 4
 ///   dmlx convert --from gguf --to safetensors --input model.gguf --output model.safetensors
-///   dmlx lora-train --model <path> --data dataset.jsonl --output adapter.safetensors
 const std = @import("std");
 const root = @import("root.zig");
 const c = @import("mlx").c;
@@ -50,16 +48,10 @@ const runChat = cli_chat.runChat;
 
 const parseBenchmarkArgs = cli_tools.parseBenchmarkArgs;
 const runBenchmark = cli_tools.runBenchmark;
-const parseQuantizeArgs = cli_tools.parseQuantizeArgs;
-const runQuantize = cli_tools.runQuantize;
 const parseEvaluateArgs = cli_tools.parseEvaluateArgs;
 const runEvaluate = cli_tools.runEvaluate;
 const parseConvertArgs = cli_tools.parseConvertArgs;
 const runConvert = cli_tools.runConvert;
-const parseLoraTrainArgs = cli_tools.parseLoraTrainArgs;
-const runLoraTrain = cli_tools.runLoraTrain;
-const parseJangConvertArgs = cli_tools.parseJangConvertArgs;
-const runJangConvert = cli_tools.runJangConvert;
 const parseImageGenArgs = cli_tools.parseImageGenArgs;
 const runImageGen = cli_tools.runImageGen;
 
@@ -77,10 +69,11 @@ const ServerCommand = struct {
     /// System-wide memory guard threshold (fraction of RAM used); 0 disables.
     system_mem_guard_pct: f32 = 0.92,
     // -- Production server config parameters (wired from ServerConfig) --
-    kv_bits: u8 = 4,
+    kv_bits: u8 = 8,
     kv_strategy: root.server.KvStrategy = .paged_quantized,
-    kv_quant: root.server.KvQuant = .simple,
-    inkling_kv_bits: u8 = 0, // Inkling global-visit KV: 8 = 8-bit affine, 0 = BF16
+    kv_quant: root.server.KvQuant = .q8,
+    kv_quant_explicit: bool = false,
+    inkling_kv_bits: u8 = 8, // Inkling global-visit KV: 8 = 8-bit affine, 0 = BF16
     kv_tier: root.server.KvTier = .ram,
     kv_cold_dir: ?[]const u8 = null,
     prompt_cache_file: ?[]const u8 = null,
@@ -159,14 +152,6 @@ pub fn main(init: std.process.Init) !void {
             allocator.free(cmd.to_format);
         }
         try runConvert(allocator, init.io, cmd);
-    } else if (std.mem.eql(u8, command, "lora-train")) {
-        const cmd = try parseLoraTrainArgs(allocator, args[2..]);
-        defer {
-            allocator.free(cmd.model_path);
-            allocator.free(cmd.data_path);
-            allocator.free(cmd.output_path);
-        }
-        try runLoraTrain(allocator, init.io, cmd);
     } else if (std.mem.eql(u8, command, "server") or std.mem.eql(u8, command, "serve")) {
         const cmd = try parseServerArgs(allocator, args[2..]);
         defer {
@@ -203,6 +188,25 @@ pub fn main(init: std.process.Init) !void {
         else
             7;
 
+        const kv_pol = if (cmd.kv_quant_explicit)
+            root.runtime_config.kvQuantPolicy(cmd.kv_bits, null)
+        else
+            root.runtime_config.kvQuantPolicy(null, null);
+        const eff_kv_bits: u8 = if (cmd.kv_quant_explicit) cmd.kv_bits else kv_pol.bits;
+        const eff_kv_quant: root.server.KvQuant = if (cmd.kv_quant_explicit)
+            cmd.kv_quant
+        else switch (kv_pol.bits) {
+            16 => .simple,
+            4 => .q4_gs32,
+            else => .q8,
+        };
+        const eff_inkling_kv_bits: u8 = if (cmd.kv_quant_explicit)
+            cmd.inkling_kv_bits
+        else if (kv_pol.bits == 16)
+            0
+        else
+            8;
+
         const server_config = root.server.ServerConfig{
             .model_path = resolved_model_path,
             .host = cmd.host,
@@ -213,10 +217,10 @@ pub fn main(init: std.process.Init) !void {
             .top_p = cmd.top_p,
             .max_kv_size = cmd.max_kv_size,
             .system_mem_guard_pct = cmd.system_mem_guard_pct,
-            .kv_bits = cmd.kv_bits,
+            .kv_bits = eff_kv_bits,
             .kv_strategy = cmd.kv_strategy,
-            .kv_quant = cmd.kv_quant,
-            .inkling_kv_bits = cmd.inkling_kv_bits,
+            .kv_quant = eff_kv_quant,
+            .inkling_kv_bits = eff_inkling_kv_bits,
             .kv_tier = cmd.kv_tier,
             .kv_cold_dir = cmd.kv_cold_dir,
             .prompt_cache_file = cmd.prompt_cache_file,
@@ -247,13 +251,6 @@ pub fn main(init: std.process.Init) !void {
         allocator.free(cmd.model_path);
         cmd.model_path = resolved;
         try runBenchmark(allocator, init.io, cmd);
-    } else if (std.mem.eql(u8, command, "quantize")) {
-        const cmd = try parseQuantizeArgs(allocator, args[2..]);
-        defer {
-            allocator.free(cmd.model_path);
-            allocator.free(cmd.output_path);
-        }
-        try runQuantize(allocator, init.io, cmd);
     } else if (std.mem.eql(u8, command, "evaluate")) {
         var cmd = try parseEvaluateArgs(allocator, args[2..]);
         defer {
@@ -264,14 +261,6 @@ pub fn main(init: std.process.Init) !void {
         allocator.free(cmd.model_path);
         cmd.model_path = resolved;
         try runEvaluate(allocator, init.io, cmd);
-    } else if (std.mem.eql(u8, command, "jang-convert")) {
-        const cmd = try parseJangConvertArgs(allocator, args[2..]);
-        defer {
-            allocator.free(cmd.model_path);
-            allocator.free(cmd.output_path);
-            allocator.free(cmd.profile);
-        }
-        try runJangConvert(allocator, init.io, cmd);
     } else if (std.mem.eql(u8, command, "image-gen")) {
         const cmd = try parseImageGenArgs(allocator, args[2..]);
         defer {
@@ -346,9 +335,9 @@ fn printUsage() void {
         \\    --temperature <t>           Sampling temperature (default: 0.8)
         \\    --top-k <k> / --top-p <p>   Sampling filters (default: 50 / 1.0)
         \\    --max-kv-size <v>           KV cache size: "auto" (default) or integer
-        \\    --kv-bits <n>               KV cache quantization: 4, 8, or 16 (default: 4)
+        \\    --kv-bits <n>               KV cache quantization: 4, 8, or 16 (default: 8)
         \\    --kv-strategy <s>           standard|paged|quantized|paged_quantized (default: paged_quantized)
-        \\    --kv-quant <q>              simple|turbo (default: simple); Inkling: 8|off
+        \\    --kv-quant <q>              off|q8|q4|q4_gs32 (default: q8); Inkling: 8|off
         \\    --kv-tier <t>               ram|ssd (default: ram; ssd requires --kv-cold-dir <path>)
         \\    --system-mem-guard <f>      Shed load when RAM used >= fraction (default: 0.92, 0 disables)
         \\    --prefix-cache-entries <n>  Prefix cache slots, 0 disables (default: 16)
@@ -359,10 +348,7 @@ fn printUsage() void {
         \\
         \\Model tools:
         \\  dmlx benchmark --model <path> [--input-tokens <n>] [--output-tokens <n>]
-        \\  dmlx quantize --model <path> --output <path> [--bits 4|8] [--group-size 64]
         \\  dmlx evaluate --model <path> --data <path>
-        \\  dmlx lora-train --model <path> --data <path> --output <path>
-        \\  dmlx jang-convert --model <path> --output <path> --profile 2M|2L|3M|4M|6M
         \\  dmlx image-gen --model <path> --prompt <text> --output <path>
         \\
     , .{});
@@ -414,6 +400,18 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
             if (cmd.system_mem_guard_pct < 0 or cmd.system_mem_guard_pct > 1.0) return error.InvalidArgument;
         } else if (std.mem.eql(u8, flag, "--kv-bits")) {
             cmd.kv_bits = try std.fmt.parseInt(u8, value, 10);
+            if (cmd.kv_bits == 16) {
+                cmd.kv_quant = .simple;
+                cmd.inkling_kv_bits = 0;
+            } else if (cmd.kv_bits == 8) {
+                cmd.kv_quant = .q8;
+                cmd.inkling_kv_bits = 8;
+            } else if (cmd.kv_bits == 4) {
+                cmd.kv_quant = .q4;
+                cmd.inkling_kv_bits = 8;
+            } else {
+                return error.InvalidArgument;
+            }
         } else if (std.mem.eql(u8, flag, "--kv-strategy")) {
             // Integration point: full validation of strategy names would go here
             if (std.mem.eql(u8, value, "standard")) {
@@ -428,14 +426,26 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
                 return error.InvalidArgument;
             }
         } else if (std.mem.eql(u8, flag, "--kv-quant")) {
-            if (std.mem.eql(u8, value, "simple")) {
+            cmd.kv_quant_explicit = true;
+            if (std.mem.eql(u8, value, "simple") or std.mem.eql(u8, value, "off") or std.mem.eql(u8, value, "none")) {
                 cmd.kv_quant = .simple;
-            } else if (std.mem.eql(u8, value, "turbo")) {
-                cmd.kv_quant = .turbo;
-            } else if (std.mem.eql(u8, value, "8")) {
-                cmd.inkling_kv_bits = 8;
-            } else if (std.mem.eql(u8, value, "off")) {
+                cmd.kv_bits = 16;
                 cmd.inkling_kv_bits = 0;
+            } else if (std.mem.eql(u8, value, "8") or std.mem.eql(u8, value, "q8")) {
+                cmd.kv_quant = .q8;
+                cmd.kv_bits = 8;
+                cmd.inkling_kv_bits = 8;
+            } else if (std.mem.eql(u8, value, "4") or std.mem.eql(u8, value, "q4")) {
+                cmd.kv_quant = .q4;
+                cmd.kv_bits = 4;
+                cmd.inkling_kv_bits = 8;
+            } else if (std.mem.eql(u8, value, "q4_gs32") or std.mem.eql(u8, value, "q4_gs32_zpf16")) {
+                cmd.kv_quant = .q4_gs32;
+                cmd.kv_bits = 4;
+                cmd.inkling_kv_bits = 8;
+            } else if (std.mem.eql(u8, value, "turbo")) {
+                std.log.err("--kv-quant turbo is not supported (no bit-packed fused attention kernel); use --kv-quant q4_gs32 or --kv-quant q8 instead", .{});
+                return error.InvalidArgument;
             } else {
                 return error.InvalidArgument;
             }

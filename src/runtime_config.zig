@@ -42,6 +42,15 @@ pub const BatchNodesConfig = struct {
     source: []const u8,
 };
 
+pub const PREFILL_MAX_CHUNK: usize = 256;
+pub const MOE_PREFILL_MAX_CHUNK: usize = 2432;
+
+pub const PrefillChunkConfig = struct {
+    chunk_tokens: usize,
+    explicit: bool,
+    source: []const u8,
+};
+
 pub fn envStr(name: [*:0]const u8) ?[]const u8 {
     const raw = std.c.getenv(name) orelse return null;
     const s = std.mem.span(raw);
@@ -183,6 +192,53 @@ pub fn metalTimeoutMs() u32 {
 }
 
 // ------------------------------------------------------------------
+// KV Cache Quantization policy (single source of truth for serve & native)
+// ------------------------------------------------------------------
+
+pub const KvQuantConfig = struct {
+    bits: u8, // 16 = off (BF16), 8 = Q8, 4 = Q4
+    group_size: usize,
+    explicit: bool,
+    source: []const u8,
+};
+
+/// Resolve effective KV cache quantization policy.
+/// Priority: explicit CLI `--kv-quant` > `DMLX_KV_QUANT` > legacy `DMLX_KV_Q8` > default (`q8`).
+/// Both `dmlx serve` and standalone native runners query this function so there is
+/// no default split between server mode and direct native execution.
+pub fn kvQuantPolicy(explicit_cli_bits: ?u8, explicit_cli_gs: ?usize) KvQuantConfig {
+    if (explicit_cli_bits) |bits| {
+        const gs = explicit_cli_gs orelse @as(usize, if (bits == 4) 32 else 64);
+        return .{ .bits = bits, .group_size = gs, .explicit = true, .source = "--kv-quant" };
+    }
+    if (envStr("DMLX_KV_QUANT")) |s| {
+        if (std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "bf16") or std.mem.eql(u8, s, "16") or std.mem.eql(u8, s, "0")) {
+            return .{ .bits = 16, .group_size = 64, .explicit = true, .source = "DMLX_KV_QUANT" };
+        }
+        if (std.mem.eql(u8, s, "q4") or std.mem.eql(u8, s, "q4_gs32") or std.mem.eql(u8, s, "4")) {
+            return .{ .bits = 4, .group_size = 32, .explicit = true, .source = "DMLX_KV_QUANT" };
+        }
+        if (std.mem.eql(u8, s, "q8") or std.mem.eql(u8, s, "8")) {
+            return .{ .bits = 8, .group_size = 64, .explicit = true, .source = "DMLX_KV_QUANT" };
+        }
+    }
+    if (envStr("DMLX_KV_Q8")) |s| {
+        const off = s[0] == '0' or s[0] == 'f' or s[0] == 'F' or s[0] == 'n' or s[0] == 'N';
+        return .{
+            .bits = if (off) 16 else 8,
+            .group_size = 64,
+            .explicit = true,
+            .source = "DMLX_KV_Q8",
+        };
+    }
+    return .{ .bits = 8, .group_size = 64, .explicit = false, .source = "default(q8)" };
+}
+
+pub fn defaultKvQuantBits() u8 {
+    return kvQuantPolicy(null, null).bits;
+}
+
+// ------------------------------------------------------------------
 // Audio & Realtime policies
 // ------------------------------------------------------------------
 
@@ -258,8 +314,97 @@ pub fn warmupMaxTokens() ?usize {
 }
 
 // ------------------------------------------------------------------
+// Native Prefill policies (shared by Qwen4 / Inkling-2 / Qwen3.8)
+// ------------------------------------------------------------------
+
+/// Adaptive default prefill chunk size scaled by Mac unified memory and MoE
+/// sparsity: sparse MoE models (num_experts >= 64) need larger chunks so each
+/// routed expert receives enough tokens to amortize expert weight bandwidth.
+pub fn adaptivePrefillChunkSizeForMoe(total_ram_bytes: usize, num_experts: usize) usize {
+    const gib: usize = 1024 * 1024 * 1024;
+    if (num_experts >= 64) {
+        // Align to ANE procedure buckets: 512, 1152, and 2304 (1152 + 1152 symmetric 2-half ANE, 1-chunk 2K, 4-chunk 8K).
+        if (total_ram_bytes > 0 and total_ram_bytes <= 18 * gib) return 512;
+        if (total_ram_bytes > 0 and total_ram_bytes < 44 * gib) return 1152;
+        return 2304;
+    }
+    if (total_ram_bytes > 0 and total_ram_bytes <= 18 * gib) return 128;
+    return PREFILL_MAX_CHUNK;
+}
+
+/// Adaptive default prefill chunk size for sparse MoE models whose ANE offload
+/// runs a single full-chunk call (not 2-half split), matching the largest ANE
+/// procedure bucket (`MOE_PREFILL_MAX_CHUNK = 2432`) with zero bucket padding.
+pub fn adaptivePrefillChunkSizeForMoeSingleHalf(total_ram_bytes: usize, num_experts: usize) usize {
+    const gib: usize = 1024 * 1024 * 1024;
+    if (num_experts >= 64) {
+        if (total_ram_bytes > 0 and total_ram_bytes <= 18 * gib) return 512;
+        if (total_ram_bytes > 0 and total_ram_bytes < 44 * gib) return 1152;
+        return MOE_PREFILL_MAX_CHUNK;
+    }
+    return adaptivePrefillChunkSizeForMoe(total_ram_bytes, num_experts);
+}
+
+pub fn adaptivePrefillChunkSize(total_ram_bytes: usize) usize {
+    return adaptivePrefillChunkSizeForMoe(total_ram_bytes, 1);
+}
+
+/// Resolve effective native prefill chunk size for a model with `num_experts`.
+/// Priority: `DMLX_PREFILL_CHUNK` > adaptive RAM+MoE tier.
+pub fn prefillChunkSizeForMoe(num_experts: usize) PrefillChunkConfig {
+    const cap: usize = if (num_experts >= 64) MOE_PREFILL_MAX_CHUNK else PREFILL_MAX_CHUNK;
+    if (envUsize("DMLX_PREFILL_CHUNK")) |n| {
+        return .{
+            .chunk_tokens = @max(@as(usize, 32), @min(n, cap)),
+            .explicit = true,
+            .source = "DMLX_PREFILL_CHUNK",
+        };
+    }
+    const auto = adaptivePrefillChunkSizeForMoe(memory_mod.getSystemMemoryBytes(), num_experts);
+    return .{ .chunk_tokens = auto, .explicit = false, .source = "auto" };
+}
+
+/// Resolve effective native prefill chunk size for single-half ANE sparse MoE models.
+pub fn prefillChunkSizeForMoeSingleHalf(num_experts: usize) PrefillChunkConfig {
+    const cap: usize = if (num_experts >= 64) MOE_PREFILL_MAX_CHUNK else PREFILL_MAX_CHUNK;
+    if (envUsize("DMLX_PREFILL_CHUNK")) |n| {
+        return .{
+            .chunk_tokens = @max(@as(usize, 32), @min(n, cap)),
+            .explicit = true,
+            .source = "DMLX_PREFILL_CHUNK",
+        };
+    }
+    const auto = adaptivePrefillChunkSizeForMoeSingleHalf(memory_mod.getSystemMemoryBytes(), num_experts);
+    return .{ .chunk_tokens = auto, .explicit = false, .source = "auto" };
+}
+
+/// Resolve effective native prefill chunk size for dense models.
+pub fn prefillChunkSize() PrefillChunkConfig {
+    return prefillChunkSizeForMoe(1);
+}
+
+/// Whether ANE heterogeneous prefill offload is enabled (default true; disable with `DMLX_ANE=0`).
+pub fn anePrefillEnabled() bool {
+    if (envStr("DMLX_ANE")) |v| {
+        return !std.mem.eql(u8, v, "0");
+    }
+    return true;
+}
+
+// ------------------------------------------------------------------
 // Tests
 // ------------------------------------------------------------------
+
+test "adaptivePrefillChunkSize scales with Mac unified RAM" {
+    const gib: usize = 1024 * 1024 * 1024;
+    try std.testing.expectEqual(@as(usize, 128), adaptivePrefillChunkSize(16 * gib));
+    try std.testing.expectEqual(@as(usize, 256), adaptivePrefillChunkSize(24 * gib));
+    try std.testing.expectEqual(@as(usize, 256), adaptivePrefillChunkSize(48 * gib));
+    try std.testing.expectEqual(@as(usize, 512), adaptivePrefillChunkSizeForMoe(16 * gib, 128));
+    try std.testing.expectEqual(@as(usize, 1152), adaptivePrefillChunkSizeForMoe(32 * gib, 128));
+    try std.testing.expectEqual(@as(usize, 2304), adaptivePrefillChunkSizeForMoe(48 * gib, 256));
+    try std.testing.expectEqual(@as(usize, 2432), adaptivePrefillChunkSizeForMoeSingleHalf(48 * gib, 128));
+}
 
 test "adaptiveSpecMaxBatchSlots scales with Mac unified RAM" {
     const gib: usize = 1024 * 1024 * 1024;
@@ -284,4 +429,18 @@ test "adaptiveSpecBatchNodes targets MoE sweet spots and respects row budget" {
     try std.testing.expectEqual(@as(usize, 5), adaptiveSpecBatchNodes(8, 64));
     try std.testing.expectEqual(@as(usize, 3), adaptiveSpecBatchNodes(16, 64));
     try std.testing.expectEqual(@as(usize, 1), adaptiveSpecBatchNodes(32, 64));
+}
+
+test "kvQuantPolicy: explicit CLI wins and default is unified q8" {
+    const cli_off = kvQuantPolicy(16, 64);
+    try std.testing.expectEqual(@as(u8, 16), cli_off.bits);
+    try std.testing.expect(cli_off.explicit);
+    try std.testing.expectEqualStrings("--kv-quant", cli_off.source);
+
+    const cli_q4 = kvQuantPolicy(4, null);
+    try std.testing.expectEqual(@as(u8, 4), cli_q4.bits);
+    try std.testing.expectEqual(@as(usize, 32), cli_q4.group_size);
+
+    const def = kvQuantPolicy(null, null);
+    try std.testing.expect(def.bits == 8 or def.explicit);
 }

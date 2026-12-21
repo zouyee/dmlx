@@ -86,6 +86,7 @@ typedef struct {
     int32_t tap_count;     // 0..5
     void *shared_dev;      // optional id<MTLDevice> from dflash2_native
     void *shared_queue;    // optional id<MTLCommandQueue> from dflash2_native
+    void *runtime;         // optional DmlxMetalRuntime * (reuses device/queue/single heartbeat residency set)
     Qwen4PleDesc ple;
     Qwen4HcView final_mixer;
     Qwen4Q4View lm_head;   // [vocab_size, 2048] Q4
@@ -159,6 +160,7 @@ typedef struct Qwen4NativeEngine Qwen4NativeEngine;
 
 Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc);
 void qwen4_native_destroy(Qwen4NativeEngine *eng);
+int qwen4_native_configure_kv_quant(Qwen4NativeEngine *eng, int32_t bits, int32_t max_seq);
 
 // Runs layers start_layer..num_layers-1 + PLE1 + final_mixer + fused lm_head + argmax
 // in ONE MTLCommandBuffer + ONE MTLComputeCommandEncoder.
@@ -273,6 +275,7 @@ int qwen4_native_commit_tree_batch(
     int32_t batch_size);
 
 void qwen4_native_sync(Qwen4NativeEngine *eng);
+void qwen4_native_attach_ane(Qwen4NativeEngine *eng, void *ane_qkvz, void *ane_out, void *ane_sh);
 
 // Returns CPU-writable shared pointer to QSA block_k slab [16384, 128] bf16 for FullAttn layer fi.
 void *qwen4_native_qsa_block_k_ptr(Qwen4NativeEngine *eng, int32_t fi);
@@ -287,7 +290,7 @@ typedef struct {
     size_t ple_conv_nbytes;
     int32_t S;                   // 1..64
     int32_t start_pos;           // absolute position of row 0
-    int32_t compute_logits;      // non-zero => run final_mixer + lm_head on row S-1
+    int32_t compute_logits;      // 1 => full bf16 logits on row S-1; 2 => GPU 2-stage argmax only (out->argmax_id)
     int32_t capture_taps;        // non-zero => capture tap_bf16 [S, tap_count * 2048]
     const float *mrope_cos_sin;  // optional [S, 64] f32 ([cos[32], sin[32]] per row) for 3D MRoPE vision prefill
     const Qwen4GdnStateView *gdn_states;   // [30] mutable, updated in-place
@@ -295,11 +298,19 @@ typedef struct {
 } Qwen4PrefillInputs;
 
 typedef struct {
-    const void *logits_bf16;     // [vocab_size] bf16 (valid when compute_logits != 0)
+    const void *logits_bf16;     // [vocab_size] bf16 (valid when compute_logits == 1)
     const void *tap_bf16;        // [S, tap_count * 2048] bf16 (valid when capture_taps != 0)
     const void *full_raw_k[16];  // [S, 128] bf16 per FullAttn layer
+    int32_t argmax_id;           // valid when compute_logits == 2
     double gpu_ms;
 } Qwen4PrefillOutputs;
+
+typedef struct {
+    int32_t argmax_ids[32];        // [batch_size] greedy argmax token for each slot's last row
+    const void *tap_bf16;          // [sum(S_b), tap_count * 2048] bf16 (valid when capture_taps != 0)
+    const void *full_raw_k[16];    // [sum(S_b), 128] bf16 per FullAttn layer
+    double gpu_ms;
+} Qwen4PrefillBatchOutputs;
 
 // Full-graph Single-CB Native Metal prefill chunk (S in 1..64, total_kv <= 2048).
 // Updates PLE conv_state, all 30 GDN conv/ssm states, and all 10 FullAttn KV caches in-place.
@@ -307,6 +318,15 @@ int qwen4_native_prefill_chunk(
     Qwen4NativeEngine *eng,
     const Qwen4PrefillInputs *inp,
     Qwen4PrefillOutputs *out);
+
+// Weight-shared batched short prefill for 1..Q4_MAX_SLOTS prompts (sum(S_b) <= Q4_MAX_PREFILL).
+// Shares all dense/HC/MoE/LM-head weight reads across all B slots while isolating
+// PLE conv, GDN conv/SSM, and FullAttn KV caches per slot.
+int qwen4_native_prefill_batch(
+    Qwen4NativeEngine *eng,
+    const Qwen4PrefillInputs *inputs,
+    int32_t batch_size,
+    Qwen4PrefillBatchOutputs *out);
 
 #ifdef __cplusplus
 }

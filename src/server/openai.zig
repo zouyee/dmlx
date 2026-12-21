@@ -19,6 +19,7 @@ const state_mod = @import("state.zig");
 const vision_prompt = @import("../vision_prompt.zig");
 const metrics_mod = @import("metrics.zig");
 const inkling_output = @import("inkling_output.zig");
+const structured_output = @import("structured_output.zig");
 const streaming_mod = @import("streaming.zig");
 const grammar = @import("../grammar/mod.zig");
 const jsonEscapeInto = utils_mod.jsonEscapeInto;
@@ -60,18 +61,22 @@ pub const ChatCompletionRequest = struct {
     /// usage chunk (empty choices) before [DONE], per the OpenAI streaming
     /// contract. Agent harnesses (pi-ai/dsh) read it for token accounting.
     stream_options: ?StreamOptions = null,
-    /// OpenAI reasoning_effort; Inkling & Qwen4 map it through their templates.
+    /// OpenAI reasoning_effort; Inkling, Qwen4 & Muse Glimmer map it through their templates.
     reasoning_effort: ?[]const u8 = null,
+    /// OpenRouter-compatible nested reasoning control (`{"effort":"low"|"medium"|"high"|"xhigh"}`).
+    reasoning: ?ReasoningConfig = null,
     /// Optional top-level thinking toggle (OpenAI-compat clients).
     enable_thinking: ?bool = null,
     /// Optional Anthropic/OpenAI-compat thinking object (`{"type":"enabled"|"disabled"}`).
     thinking: ?ThinkingConfig = null,
     /// Optional repetition penalty (> 1.0 penalizes repeated tokens).
     repetition_penalty: ?f32 = null,
-    /// HF/vLLM-style template kwargs. Only `enable_thinking` is honored
-    /// (Qwen ChatML / Qwen4): false renders the empty think block, true the
-    /// thinking generation prompt; absent keeps the server default.
+    /// HF/vLLM-style template kwargs (`enable_thinking`, `reasoning_effort`, `reasoning_strength`).
     chat_template_kwargs: ?ChatTemplateKwargs = null,
+
+    pub const ReasoningConfig = struct {
+        effort: ?[]const u8 = null,
+    };
 
     pub const ThinkingConfig = struct {
         type: ?[]const u8 = null,
@@ -79,6 +84,8 @@ pub const ChatCompletionRequest = struct {
 
     pub const ChatTemplateKwargs = struct {
         enable_thinking: ?bool = null,
+        reasoning_effort: ?[]const u8 = null,
+        reasoning_strength: ?[]const u8 = null,
     };
 
     pub const StreamOptions = struct {
@@ -347,8 +354,31 @@ pub fn promptPreparationErrorMessage(err: anyerror) ?[]const u8 {
         error.InklingImageRoleNotSupported => "image content is only supported for user messages",
         error.ImageBlockMismatch => "image placeholders do not match the encoded image features",
         error.InvalidReasoningEffort => "reasoning_effort must be one of none, minimal, low, medium, high, xhigh, max",
+        error.ConflictingReasoningControls => "conflicting reasoning effort controls (reasoning_effort, reasoning.effort, chat_template_kwargs)",
         else => null,
     };
+}
+
+/// Normalize OpenAI (`reasoning_effort`), OpenRouter (`reasoning.effort`), and
+/// template-kwarg (`chat_template_kwargs.reasoning_effort` / `reasoning_strength`)
+/// controls, rejecting conflicting values (`muse-inference/_glimmer_chat.py`).
+pub fn resolveReasoningEffort(req: *const ChatCompletionRequest) !?[]const u8 {
+    const candidates = [_]?[]const u8{
+        req.reasoning_effort,
+        if (req.reasoning) |r| r.effort else null,
+        if (req.chat_template_kwargs) |kw| kw.reasoning_effort else null,
+        if (req.chat_template_kwargs) |kw| kw.reasoning_strength else null,
+    };
+    var chosen: ?[]const u8 = null;
+    for (candidates) |cand| {
+        const val = cand orelse continue;
+        if (chosen) |prev| {
+            if (!std.mem.eql(u8, prev, val)) return error.ConflictingReasoningControls;
+        } else {
+            chosen = val;
+        }
+    }
+    return chosen;
 }
 
 /// Build the chat-template prompt from OpenAI messages, handling both
@@ -383,8 +413,9 @@ pub fn preparePrompt(
         n_texts += 1;
     }
 
+    const effective_effort = try resolveReasoningEffort(&req);
     if (images.items.len == 0) {
-        const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, null, req.reasoning_effort, emptyThinkOverride(req));
+        const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, null, effective_effort, emptyThinkOverride(req));
         return .{ .tokens = tokens, .vision = null };
     }
 
@@ -400,7 +431,7 @@ pub fn preparePrompt(
     const inserts = try buildVisionInserts(allocator, req.messages.len, img_counts, proc.data.blocks, vops.block_format);
     defer freeVisionInserts(allocator, inserts);
 
-    const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, inserts, req.reasoning_effort, emptyThinkOverride(req));
+    const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, inserts, effective_effort, emptyThinkOverride(req));
     errdefer allocator.free(tokens);
     try vision_prompt.validatePadCount(tokens, vops.image_token_id, proc.n_pads);
     return .{ .tokens = tokens, .vision = proc.data };
@@ -493,8 +524,9 @@ pub fn countPromptTokens(
         n_texts += 1;
     }
 
+    const effective_effort = try resolveReasoningEffort(&req);
     if (images.items.len == 0) {
-        const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, null, req.reasoning_effort, emptyThinkOverride(req));
+        const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, null, effective_effort, emptyThinkOverride(req));
         defer allocator.free(tokens);
         return tokens.len;
     }
@@ -532,7 +564,7 @@ pub fn countPromptTokens(
         n_inserts += 1;
     }
 
-    const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, inserts, req.reasoning_effort, emptyThinkOverride(req));
+    const tokens = try tokenizeMessages(allocator, state, req.messages, texts, extra_system, inserts, effective_effort, emptyThinkOverride(req));
     defer allocator.free(tokens);
     return tokens.len;
 }
@@ -666,7 +698,7 @@ fn tokenizeMessages(
             .content = content,
             .has_vision = if (vision) |v| v[i].len > 0 else false,
             .name = name,
-            .reasoning_content = if (family == .inkling or state.chat_template.template_type == .qwen4) req_messages[i].reasoning_content orelse "" else "",
+            .reasoning_content = if (family == .inkling or family == .muse_glimmer or state.chat_template.template_type == .qwen4) req_messages[i].reasoning_content orelse "" else "",
             .tool_calls = call_blocks,
         });
     }
@@ -725,8 +757,9 @@ pub fn isThinkingDisabled(state: *const ServerState, req: ChatCompletionRequest)
     const empty_think = emptyThinkFor(state, req);
     if (empty_think) return true;
     if (state.chat_template.template_type == .qwen4) {
+        const req_effort = resolveReasoningEffort(&req) catch req.reasoning_effort;
         const effort = root.tokenizer.ChatTemplate.qwen4EffortLevel(
-            req.reasoning_effort orelse state.chat_template.reasoning_effort,
+            req_effort orelse state.chat_template.reasoning_effort,
             empty_think,
         );
         return std.mem.eql(u8, effort, "off");
@@ -736,6 +769,7 @@ pub fn isThinkingDisabled(state: *const ServerState, req: ChatCompletionRequest)
 
 pub fn toolFamily(state: *const ServerState, model: []const u8) tool_calling_mod.ModelFamily {
     if (state.chat_template.template_type == .inkling) return .inkling;
+    if (state.chat_template.template_type == .muse_glimmer) return .muse_glimmer;
     if (state.chat_template.template_type == .qwen4 or state.chat_template.template_type == .chatml) return .qwen;
     return tool_calling_mod.detectFamily(model);
 }
@@ -1062,16 +1096,24 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
     // thinking instead of mixing it into the answer. Tool detection runs on
     // the post-think content only.
     const family = toolFamily(state, req.model);
-    var content_text = final_text;
+    var content_text: []const u8 = final_text;
     var reasoning: []const u8 = "";
-    var tool_text = final_text;
+    var tool_text: []const u8 = final_text;
     var inkling = InklingSplit.init(allocator);
     defer inkling.deinit();
+    var structured = structured_output.StructuredSplitter.initForFamily(allocator, family);
+    defer if (structured) |*sp| sp.deinit();
     if (family == .inkling) {
         try inkling.run(final_text, tool_system != null);
         content_text = inkling.content.items;
         reasoning = inkling.splitter.reasoning.items;
         tool_text = inkling.splitter.tool.items;
+    } else if (structured) |*sp| {
+        try sp.feed(final_text);
+        try sp.finish();
+        content_text = sp.content();
+        reasoning = sp.reasoning();
+        tool_text = sp.tool();
     } else if (!isThinkingDisabled(state, req) and family == .qwen) {
         if (std.mem.indexOf(u8, final_text, "</think>")) |p| {
             reasoning = final_text[0..p];
@@ -1488,4 +1530,26 @@ test "ignore_eos request field parses and defaults to absent" {
     var default_parsed = try parseToolChoiceReq(allocator, "\"auto\"");
     defer default_parsed.deinit();
     try std.testing.expect(default_parsed.value.ignore_eos == null);
+}
+
+test "resolveReasoningEffort normalizes OpenAI, OpenRouter, and template kwargs with conflict detection" {
+    const allocator = std.testing.allocator;
+    {
+        const body = "{\"model\":\"m\",\"messages\":[],\"reasoning\":{\"effort\":\"high\"}}";
+        var parsed = try std.json.parseFromSlice(ChatCompletionRequest, allocator, body, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("high", (try resolveReasoningEffort(&parsed.value)).?);
+    }
+    {
+        const body = "{\"model\":\"m\",\"messages\":[],\"reasoning_effort\":\"medium\",\"reasoning\":{\"effort\":\"medium\"}}";
+        var parsed = try std.json.parseFromSlice(ChatCompletionRequest, allocator, body, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("medium", (try resolveReasoningEffort(&parsed.value)).?);
+    }
+    {
+        const body = "{\"model\":\"m\",\"messages\":[],\"reasoning_effort\":\"low\",\"chat_template_kwargs\":{\"reasoning_strength\":\"high\"}}";
+        var parsed = try std.json.parseFromSlice(ChatCompletionRequest, allocator, body, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try std.testing.expectError(error.ConflictingReasoningControls, resolveReasoningEffort(&parsed.value));
+    }
 }

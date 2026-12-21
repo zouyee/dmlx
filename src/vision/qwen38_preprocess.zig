@@ -105,7 +105,7 @@ pub fn smartResize(height: i64, width: i64, factor: i64, min_pixels: i64, max_pi
 /// Bilinear resize (half-pixel mapping, like PIL/torch align_corners=false)
 /// of an interleaved RGB u8 image into a normalized f32 HWC buffer:
 /// out[dy][dx][c] = (bilinear(rgb)/255 - 0.5) / 0.5.
-fn resizeBilinearNormalized(rgb: []const u8, h: usize, w: usize, out: []f32, rh: usize, rw: usize) void {
+pub fn resizeBilinearNormalized(rgb: []const u8, h: usize, w: usize, out: []f32, rh: usize, rw: usize) void {
     const scale_h = @as(f64, @floatFromInt(h)) / @as(f64, @floatFromInt(rh));
     const scale_w = @as(f64, @floatFromInt(w)) / @as(f64, @floatFromInt(rw));
     for (0..rh) |dy| {
@@ -193,7 +193,23 @@ fn preprocessRgb(allocator: std.mem.Allocator, ctx: EagerContext, rgb: []const u
     };
 }
 
-pub fn preprocessImageBytes(allocator: std.mem.Allocator, ctx: EagerContext, bytes: []const u8) !PreprocessOut {
+pub const DecodedRgb = struct {
+    pixels: []u8,
+    width: usize,
+    height: usize,
+    from_imageio: bool,
+
+    pub fn deinit(self: *DecodedRgb) void {
+        if (self.from_imageio) {
+            std.c.free(self.pixels.ptr);
+        } else {
+            stbi_image_free(self.pixels.ptr);
+        }
+    }
+};
+
+/// Decode encoded image bytes (PNG/JPEG/WebP/HEIC) into packed RGB24 pixels.
+pub fn decodeRgbBytes(bytes: []const u8) !DecodedRgb {
     var x: c_int = 0;
     var y: c_int = 0;
     var ch: c_int = 0;
@@ -202,18 +218,34 @@ pub fn preprocessImageBytes(allocator: std.mem.Allocator, ctx: EagerContext, byt
         _ = try validateImageDims(x, y);
         const data = stbi_load_from_memory(bytes.ptr, len, &x, &y, &ch, 3);
         if (data != null) {
-            defer stbi_image_free(data);
+            errdefer stbi_image_free(data);
             const w, const h = try validateImageDims(x, y);
-            return preprocessRgb(allocator, ctx, data[0 .. w * h * 3], h, w);
+            return .{
+                .pixels = data[0 .. w * h * 3],
+                .width = w,
+                .height = h,
+                .from_imageio = false,
+            };
         }
     }
     // stb_image has no WebP/HEIC support; fall back to macOS ImageIO, which
     // covers every format a browser client can send (dsh re-encodes uploads
     // to WebP).
     const rgb = dmlx_imageio_decode_rgb(bytes.ptr, bytes.len, &x, &y) orelse return error.ImageDecodeFailed;
-    defer std.c.free(rgb);
+    errdefer std.c.free(rgb);
     const w, const h = try validateImageDims(x, y);
-    return preprocessRgb(allocator, ctx, rgb[0 .. w * h * 3], h, w);
+    return .{
+        .pixels = rgb[0 .. w * h * 3],
+        .width = w,
+        .height = h,
+        .from_imageio = true,
+    };
+}
+
+pub fn preprocessImageBytes(allocator: std.mem.Allocator, ctx: EagerContext, bytes: []const u8) !PreprocessOut {
+    var decoded = try decodeRgbBytes(bytes);
+    defer decoded.deinit();
+    return preprocessRgb(allocator, ctx, decoded.pixels, decoded.height, decoded.width);
 }
 
 pub const ImageGeometry = struct {
@@ -221,9 +253,7 @@ pub const ImageGeometry = struct {
     n_image_pad: usize,
 };
 
-/// Header-only image inspection: reads dimensions without decoding pixels,
-/// resizing, or allocating an MLX tensor.
-pub fn inspectImageBytes(bytes: []const u8) !ImageGeometry {
+pub fn readImageDimensions(bytes: []const u8) !struct { width: usize, height: usize } {
     var x: c_int = 0;
     var y: c_int = 0;
     var ch: c_int = 0;
@@ -234,6 +264,15 @@ pub fn inspectImageBytes(bytes: []const u8) !ImageGeometry {
         }
     }
     const w, const h = try validateImageDims(x, y);
+    return .{ .width = w, .height = h };
+}
+
+/// Header-only image inspection: reads dimensions without decoding pixels,
+/// resizing, or allocating an MLX tensor.
+pub fn inspectImageBytes(bytes: []const u8) !ImageGeometry {
+    const dims = try readImageDimensions(bytes);
+    const w = dims.width;
+    const h = dims.height;
     const factor: i64 = @intCast(PATCH * MERGE);
     const resized = try smartResize(@intCast(h), @intCast(w), factor, MIN_PIXELS, effectiveMaxPixels());
     const rh: usize = @intCast(resized[0]);
@@ -388,7 +427,7 @@ test "readFileBytes: ENOENT maps to FileNotFound" {
     try std.testing.expectError(error.FileNotFound, readFileBytes(std.testing.allocator, "tests/fixtures/definitely_missing_9f3a.png"));
 }
 
-fn readFileBytes(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+pub fn readFileBytes(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const path_z = try allocator.dupeZ(u8, path);
     defer allocator.free(path_z);
     const fd = std.c.open(path_z.ptr, .{});

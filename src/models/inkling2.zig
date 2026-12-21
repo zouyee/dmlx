@@ -3586,10 +3586,10 @@ pub const Inkling2ServingModel = struct {
         }
         const attention_started = rowsProfileStart(L);
         const slot_rows = verify_capture != null and states.len == 1 and L > 1 and L <= max_verify_slot_rows and
-            cache.kv_quant[0] == null and self.kvBits(window) == 0 and !reference_prefill_kernels;
+            cache.kv_quant[0] == null and cache.paged == null and !cache.hasSharedPrefix() and self.kvBits(window) == 0 and !reference_prefill_kernels;
         var tree_fused_gate = false;
         const attended = if (tree) |t| blk_tree: {
-            if (cache.kv_quant[0] == null and !reference_prefill_kernels and fusedUsable(ctx, .tree_attn) and t.parents.len <= 16) {
+            if (cache.kv_quant[0] == null and cache.paged == null and !cache.hasSharedPrefix() and !reference_prefill_kernels and fusedUsable(ctx, .tree_attn) and t.parents.len <= 16) {
                 var anc_masks: [16]u32 = .{0} ** 16;
                 for (0..t.parents.len) |r| {
                     var mask: u32 = 0;
@@ -4525,10 +4525,71 @@ pub const Inkling2ServingModel = struct {
         var to_eval = std.ArrayList(Array).empty;
         defer to_eval.deinit(self.allocator);
         for (self.active.caches, 0..) |*cache, logical| {
-            if (cache.kv_quant[0] != null) return false;
+            if (cache.paged != null) return false;
             const physical: u16 = @intCast(self.cfg.layer_visits[logical]);
             const window: usize = if (self.cfg.isLocalPhysicalLayer(physical)) self.cfg.sliding_window_size else 0;
-            if (self.kvBits(window) != 0) return false;
+            const want_bits = self.kvBits(window);
+            if (want_bits != 0 and want_bits != 8) return false;
+
+            if (cache.kv_quant[0] != null) {
+                if (want_bits != 8 or self.cfg.head_dim != 128) return false;
+                const k = cache.keys orelse return false;
+                const v = cache.values orelse return false;
+                const ks = cache.kv_quant[0] orelse return false;
+                const kb = cache.kv_quant[1] orelse return false;
+                const vs = cache.kv_quant[2] orelse return false;
+                const vb = cache.kv_quant[3] orelse return false;
+                if (k.shape()[3] != 32 or v.shape()[3] != 32) return false;
+                if (ks.dtype() != .bfloat16 or kb.dtype() != .bfloat16 or vs.dtype() != .bfloat16 or vb.dtype() != .bfloat16) return false;
+                const cap: usize = @intCast(k.shape()[2]);
+                if (cache.len + extra_rows + 1 > cap) {
+                    const end = cache.start + cache.len;
+                    const keep_from = @max(cache.start, windowStart(end, window));
+                    const keep = end - keep_from;
+                    const target = @max(cap * 2, keep + extra_rows + 1);
+                    const new_cap = std.mem.alignForward(usize, target, kv_slab_rows);
+                    const slots: [6]*?Array = .{
+                        &cache.keys,        &cache.values,
+                        &cache.kv_quant[0], &cache.kv_quant[1],
+                        &cache.kv_quant[2], &cache.kv_quant[3],
+                    };
+                    var fresh: [6]?Array = .{ null, null, null, null, null, null };
+                    errdefer for (fresh) |f| if (f) |a| a.deinit();
+                    for (0..6) |si| {
+                        const src = slots[si].*.?;
+                        const sh = src.shape();
+                        fresh[si] = if (keep == 0)
+                            try creation.zeros(ctx, &.{ sh[0], sh[1], @intCast(new_cap), sh[3] }, src.dtype())
+                        else blk: {
+                            const kept = try bufferRows(ctx, src, keep_from - cache.start, end - cache.start);
+                            defer kept.deinit();
+                            break :blk try freshBuffer(ctx, kept, new_cap);
+                        };
+                    }
+                    for (0..6) |si| {
+                        slots[si].*.?.deinit();
+                        slots[si].* = fresh[si];
+                        fresh[si] = null;
+                        try to_eval.append(self.allocator, slots[si].*.?);
+                    }
+                    cache.start = keep_from;
+                    cache.len = keep;
+                } else if (force_eval) {
+                    try to_eval.append(self.allocator, k);
+                    try to_eval.append(self.allocator, v);
+                    try to_eval.append(self.allocator, ks);
+                    try to_eval.append(self.allocator, kb);
+                    try to_eval.append(self.allocator, vs);
+                    try to_eval.append(self.allocator, vb);
+                }
+                for (&cache.conv) |*cs| {
+                    const a = cs.* orelse return false;
+                    if (a.dtype() != .bfloat16) return false;
+                    if (force_eval) try to_eval.append(self.allocator, a);
+                }
+                continue;
+            }
+            if (want_bits != 0) return false;
 
             if (cache.hasSharedPrefix()) {
                 const pk = cache.prefix_keys.?;

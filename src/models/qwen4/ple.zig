@@ -22,6 +22,7 @@ const reduce_mod = @import("mlx").reduce;
 const math_mod = @import("mlx").math;
 const activations = @import("mlx").activations;
 const safetensors_reader = @import("mlx").safetensors_reader;
+const native_st = @import("../../native_loader/safetensors.zig");
 const hc_mod = @import("hc.zig");
 const unistd = @cImport({
     @cInclude("unistd.h");
@@ -398,6 +399,7 @@ fn preadExact(fd: c_int, buf: []u8, offset: u64) !void {
 pub const PleTableStore = struct {
     allocator: std.mem.Allocator,
     fd_pool: safetensors_reader.FdPool,
+    native_fd_pool: ?native_st.FdPool = null,
     heads: []HeadTableMeta,
     primes: []i64,
     mults: [3]i64,
@@ -540,6 +542,146 @@ pub const PleTableStore = struct {
         self.allocator.free(self.heads);
         self.allocator.free(self.primes);
         self.fd_pool.deinit();
+        if (self.native_fd_pool) |*np| np.deinit();
+    }
+
+    /// Zero-MLX constructor backed by `native_loader/safetensors.zig`.
+    pub fn initFromNativeIndex(
+        allocator: std.mem.Allocator,
+        index: *const native_st.TensorIndex,
+        pfx: []const u8,
+        layer_idx: u32,
+        ple_layer_index: usize,
+        vocab_size: u64,
+        ngram_vocab_base: u64,
+        seed: u64,
+        heads_per_ngram: usize,
+        head_dim: i32,
+        group_size: i32,
+        bits: i32,
+    ) !PleTableStore {
+        const num_heads = heads_per_ngram * 2;
+        var native_pool = native_st.FdPool.init(allocator);
+        errdefer native_pool.deinit();
+
+        const heads = try allocator.alloc(HeadTableMeta, num_heads);
+        var built_heads: usize = 0;
+        errdefer {
+            for (heads[0..built_heads]) |hm| {
+                if (hm.scales_host) |sb| allocator.free(sb);
+                if (hm.biases_host) |bb| allocator.free(bb);
+                if (hm.w_cache_tags) |t| allocator.free(t);
+                if (hm.w_cache_data) |d| allocator.free(d);
+            }
+            allocator.free(heads);
+        }
+        const primes = try allocator.alloc(i64, num_heads);
+        errdefer allocator.free(primes);
+
+        var mults: [3]i64 = undefined;
+        computeMultipliers(seed, ple_layer_index, vocab_size, &mults);
+        computeHeadPrimes(ngram_vocab_base, ple_layer_index, num_heads, primes);
+
+        const packed_cols: i32 = @divExact(head_dim * bits, 32);
+        const scale_cols: i32 = @divExact(head_dim, group_size);
+        const weight_row_bytes: usize = @intCast(packed_cols * 4);
+        const scales_row_bytes: usize = @intCast(scale_cols * 2);
+
+        var w_buf: [256]u8 = undefined;
+        var s_buf: [256]u8 = undefined;
+        var b_buf: [256]u8 = undefined;
+        for (0..num_heads) |h| {
+            const w_name = try std.fmt.bufPrint(&w_buf, "{s}model.layers.{d}.ple.ple_embedding.ngram_embedding.{d}.weight", .{ pfx, layer_idx, h });
+            const w_info = index.get(w_name) orelse return error.MissingPleTable;
+            const s_name = try std.fmt.bufPrint(&s_buf, "{s}model.layers.{d}.ple.ple_embedding.ngram_embedding.{d}.scales", .{ pfx, layer_idx, h });
+            const s_info = index.get(s_name) orelse return error.MissingPleTable;
+            const b_name = try std.fmt.bufPrint(&b_buf, "{s}model.layers.{d}.ple.ple_embedding.ngram_embedding.{d}.biases", .{ pfx, layer_idx, h });
+            const b_info = index.get(b_name) orelse return error.MissingPleTable;
+
+            if (w_info.shape.len != 2 or @as(i64, @intCast(w_info.shape[1])) != packed_cols) return error.InvalidPleShape;
+            if (s_info.shape.len != 2 or @as(i64, @intCast(s_info.shape[1])) != scale_cols) return error.InvalidPleShape;
+            if (b_info.shape.len != 2 or @as(i64, @intCast(b_info.shape[1])) != scale_cols) return error.InvalidPleShape;
+            if (@as(i64, @intCast(w_info.shape[0])) != primes[h]) return error.PlePrimeMismatch;
+
+            const fd_w = try native_pool.get(w_info.shard_path);
+            const fd_s = try native_pool.get(s_info.shard_path);
+            const fd_b = try native_pool.get(b_info.shard_path);
+            if (fd_w != fd_s or fd_w != fd_b) return error.PleCrossShardUnsupported;
+
+            const num_rows_u: u64 = w_info.shape[0];
+            const sb_bytes: usize = @intCast(num_rows_u * scales_row_bytes);
+            var scales_host: ?[]u8 = null;
+            var biases_host: ?[]u8 = null;
+            if (sb_bytes <= 128 * 1024 * 1024) {
+                if (allocator.alloc(u8, sb_bytes)) |sb| {
+                    if (preadExact(fd_w, sb, s_info.data_offset)) {
+                        scales_host = sb;
+                    } else |err| {
+                        std.log.warn("[qwen4/ple] failed to preload scales for head {}: {}", .{ h, err });
+                        allocator.free(sb);
+                    }
+                } else |err| {
+                    std.log.warn("[qwen4/ple] OOM preloading scales for head {}: {}", .{ h, err });
+                }
+                if (allocator.alloc(u8, sb_bytes)) |bb| {
+                    if (preadExact(fd_w, bb, b_info.data_offset)) {
+                        biases_host = bb;
+                    } else |err| {
+                        std.log.warn("[qwen4/ple] failed to preload biases for head {}: {}", .{ h, err });
+                        allocator.free(bb);
+                    }
+                } else |err| {
+                    std.log.warn("[qwen4/ple] OOM preloading biases for head {}: {}", .{ h, err });
+                }
+            }
+            _ = unistd.fcntl(fd_w, unistd.F_RDAHEAD, @as(c_int, 0));
+
+            var w_cache_tags: ?[]u64 = null;
+            var w_cache_data: ?[]u8 = null;
+            if (allocator.alloc(u64, HeadTableMeta.CACHE_SLOTS)) |tags| {
+                if (allocator.alloc(u8, HeadTableMeta.CACHE_SLOTS * weight_row_bytes)) |data| {
+                    @memset(tags, std.math.maxInt(u64));
+                    w_cache_tags = tags;
+                    w_cache_data = data;
+                } else |err| {
+                    std.log.warn("[qwen4/ple] OOM allocating weight cache data for head {}: {}", .{ h, err });
+                    allocator.free(tags);
+                }
+            } else |err| {
+                std.log.warn("[qwen4/ple] OOM allocating weight cache tags for head {}: {}", .{ h, err });
+            }
+
+            heads[h] = .{
+                .fd = fd_w,
+                .weight_off = w_info.data_offset,
+                .weight_row_bytes = weight_row_bytes,
+                .scales_off = s_info.data_offset,
+                .scales_row_bytes = scales_row_bytes,
+                .biases_off = b_info.data_offset,
+                .biases_row_bytes = scales_row_bytes,
+                .num_rows = num_rows_u,
+                .scales_host = scales_host,
+                .biases_host = biases_host,
+                .w_cache_tags = w_cache_tags,
+                .w_cache_data = w_cache_data,
+            };
+            built_heads += 1;
+        }
+
+        return .{
+            .allocator = allocator,
+            .fd_pool = safetensors_reader.FdPool.init(allocator),
+            .native_fd_pool = native_pool,
+            .heads = heads,
+            .primes = primes,
+            .mults = mults,
+            .heads_per_ngram = heads_per_ngram,
+            .head_dim = head_dim,
+            .packed_cols = packed_cols,
+            .scale_cols = scale_cols,
+            .group_size = group_size,
+            .bits = bits,
+        };
     }
 
     pub const RawBuffers = struct {

@@ -5,6 +5,7 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
+const c = @import("mlx").c;
 const array_mod = @import("mlx").array;
 const ops = @import("mlx").ops;
 const safetensors_reader = @import("mlx").safetensors_reader;
@@ -27,6 +28,28 @@ pub const EncodedImage = struct {
     pub fn deinit(self: *EncodedImage) void {
         self.embeds.deinit();
         for (&self.deepstack) |*d| d.deinit();
+    }
+
+    pub fn clone(self: *const EncodedImage) !EncodedImage {
+        var embeds_handle = c.c.mlx_array_new();
+        errdefer _ = c.c.mlx_array_free(embeds_handle);
+        try c.check(c.c.mlx_array_set(&embeds_handle, self.embeds.inner));
+        var deepstack: [3]Array = undefined;
+        var built: usize = 0;
+        errdefer for (deepstack[0..built]) |array| array.deinit();
+        for (self.deepstack, 0..) |array, index| {
+            var handle = c.c.mlx_array_new();
+            errdefer _ = c.c.mlx_array_free(handle);
+            try c.check(c.c.mlx_array_set(&handle, array.inner));
+            deepstack[index] = Array.fromHandle(handle);
+            built += 1;
+        }
+        return .{
+            .embeds = Array.fromHandle(embeds_handle),
+            .deepstack = deepstack,
+            .n_image_pad = self.n_image_pad,
+            .grid_thw_merge = self.grid_thw_merge,
+        };
     }
 };
 

@@ -14,8 +14,11 @@
 
 #include "qwen38_verify.h"
 #include "qwen38_verify_kernels.h"
+#include "metal_runtime.h"
+#include "metal_prefill_gemm.h"
 #include "ane_split.h"
 #import "metal_common.h"
+#import "metal_kv_cache.h"
 
 #define MAX_LAYERS 64
 #define MAX_GDN 48
@@ -105,12 +108,13 @@ typedef struct {
     id<MTLComputePipelineState> p_attn_q_rope_wht;
     id<MTLComputePipelineState> p_attn_kv_rope_write_q8;
     id<MTLComputePipelineState> p_sdpa_verify_q8;
-    DmlxKvQ8Bank kv_q8[2];
+    DmlxKvHadamardBank kv_q8[2];
     id<MTLComputePipelineState> p_argmax_part;
     id<MTLComputePipelineState> p_argmax_reduce;
     id<MTLComputePipelineState> p_sample_part;
     id<MTLComputePipelineState> p_sample_reduce;
     // Prefill pipelines
+    DmlxPrefillGemm *prefill_gemm;
     id<MTLComputePipelineState> p_qmm_tile32_half;
     id<MTLComputePipelineState> p_qmm_mpp_bm64;
     id<MTLComputePipelineState> p_silu_mul_to_half;
@@ -420,9 +424,18 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     if (!desc || desc->num_layers <= 0 || desc->num_layers > MAX_LAYERS) return NULL;
     if (desc->hidden_size != 5120 || desc->attn_head_dim != 256 || desc->gdn_d != 128) return NULL;
 
-    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    id<MTLDevice> dev = nil;
+    id<MTLCommandQueue> queue = nil;
+    if (desc->runtime) {
+        DmlxMetalRuntime *rt = (DmlxMetalRuntime *)desc->runtime;
+        void *r_dev = dmlx_rt_device(rt);
+        void *r_q = dmlx_rt_queue(rt);
+        if (r_dev) dev = (__bridge id<MTLDevice>)r_dev;
+        if (r_q) queue = (__bridge id<MTLCommandQueue>)r_q;
+    }
+    if (!dev) dev = MTLCreateSystemDefaultDevice();
     if (!dev) return NULL;
-    id<MTLCommandQueue> queue = [dev newCommandQueue];
+    if (!queue) queue = [dev newCommandQueue];
     if (!queue) return NULL;
 
     MTLLanguageVersion lv = MTLLanguageVersion3_1;
@@ -503,8 +516,12 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
                                                      error:&mpp_err];
         if (mpp_lib) {
             eng->p_qmm_mpp_bm64 = make_pso(dev, mpp_lib, "q38_qmm_mpp_bm64_bn64");
+        } else {
+            fprintf(stderr, "[qwen38_native] Metal 4 MPP unavailable (falling back to metal_prefill_gemm): %s\n",
+                    mpp_err ? [[mpp_err localizedDescription] UTF8String] : "unknown");
         }
     }
+    eng->prefill_gemm = dmlx_prefill_gemm_create_with_device((__bridge void *)dev, (__bridge void *)eng->queue);
 
     if (!eng->p_embed_rmsnorm || !eng->p_add_rmsnorm || !eng->p_copy_tap ||
         !eng->p_qmm_ct2_k5120 || !eng->p_qmm_ct2_k6144 || !eng->p_qmm_ct2_k17408 ||
@@ -637,7 +654,7 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
         int n_attn = 0;
         for (int l = 0; l < eng->num_layers; ++l) if (eng->layers[l].is_attn) n_attn++;
         for (int s = 0; s < 2; ++s) {
-            dmlx_kv_q8_bank_init(&eng->kv_q8[s], dev, lib, nil, n_attn, 4, 256, 8192, 1, "qwen38");
+            dmlx_kv_hadamard_bank_init(&eng->kv_q8[s], dev, lib, nil, n_attn, 4, 256, 131072, 1, "qwen38");
         }
     }
 
@@ -693,6 +710,9 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
             [rset requestResidency];
             [eng->queue addResidencySet:rset];
             eng->residency_set = rset;
+            for (int s = 0; s < 2; ++s) {
+                if (eng->kv_q8[s].enabled) dmlx_kv_hadamard_bank_add_residency(&eng->kv_q8[s], eng->residency_set);
+            }
         }
     }
 
@@ -716,6 +736,31 @@ void qwen38_native_set_tap_layers(Qwen38NativeEngine *eng_ptr, const int32_t tap
     memcpy(eng->tap_layers, tap_layers, sizeof(eng->tap_layers));
 }
 
+int qwen38_native_configure_kv_quant(Qwen38NativeEngine *eng_ptr, int32_t bits, int32_t max_seq) {
+    if (!eng_ptr) return -1;
+    qwen38_native_sync(eng_ptr);
+    @autoreleasepool {
+        Qwen38NativeEngineImpl *eng = (__bridge Qwen38NativeEngineImpl *)eng_ptr;
+        if (bits == 8) {
+            if (!eng->p_attn_q_rope_wht || !eng->p_attn_kv_rope_write_q8 || !eng->p_sdpa_verify_q8) return -1;
+            const int32_t max_cap = (max_seq > 0) ? max_seq : 131072;
+            if (eng->kv_q8[0].enabled && eng->kv_q8[0].max_cap >= max_cap) return 0;
+            int n_attn = 0;
+            for (int l = 0; l < eng->num_layers; ++l) if (eng->layers[l].is_attn) n_attn++;
+            for (int s = 0; s < 2; ++s) {
+                dmlx_kv_hadamard_bank_destroy_res(&eng->kv_q8[s], eng->residency_set);
+                if (dmlx_kv_hadamard_bank_init(&eng->kv_q8[s], eng->dev, eng->lib, nil, n_attn, 4, 256, max_cap, 1, "qwen38") != 0) {
+                    return -1;
+                }
+                dmlx_kv_hadamard_bank_add_residency(&eng->kv_q8[s], eng->residency_set);
+            }
+            return 0;
+        }
+        for (int s = 0; s < 2; ++s) dmlx_kv_hadamard_bank_destroy_res(&eng->kv_q8[s], eng->residency_set);
+        return 0;
+    }
+}
+
 void qwen38_native_destroy(Qwen38NativeEngine *eng_ptr) {
     if (!eng_ptr) return;
     qwen38_native_sync(eng_ptr);
@@ -727,8 +772,12 @@ void qwen38_native_destroy(Qwen38NativeEngine *eng_ptr) {
             eng->residency_set = nil;
         }
     }
-    dmlx_kv_q8_bank_destroy(&eng->kv_q8[0]);
-    dmlx_kv_q8_bank_destroy(&eng->kv_q8[1]);
+    dmlx_kv_hadamard_bank_destroy(&eng->kv_q8[0]);
+    dmlx_kv_hadamard_bank_destroy(&eng->kv_q8[1]);
+    if (eng->prefill_gemm) {
+        dmlx_prefill_gemm_destroy(eng->prefill_gemm);
+        eng->prefill_gemm = NULL;
+    }
     CFBridgingRelease(eng_ptr);
 }
 
@@ -781,6 +830,13 @@ static int qwen38_verify_tree_impl(
     const int32_t L = L_a + L_b;
 
     @autoreleasepool {
+        const bool grow_a = eng->kv_q8[0].enabled && (in->attn_states[0].old_kv_len + L_a > eng->kv_q8[0].kv_cap);
+        const bool grow_b = in_b && eng->kv_q8[1].enabled && (in_b->attn_states[0].old_kv_len + L_b > eng->kv_q8[1].kv_cap);
+        if (grow_a || grow_b) {
+            qwen38_native_sync(eng_ptr);
+            if (grow_a) dmlx_kv_hadamard_bank_ensure_capacity(&eng->kv_q8[0], eng->dev, in->attn_states[0].old_kv_len + L_a, eng->residency_set);
+            if (grow_b) dmlx_kv_hadamard_bank_ensure_capacity(&eng->kv_q8[1], eng->dev, in_b->attn_states[0].old_kv_len + L_b, eng->residency_set);
+        }
         uint16_t *h_dst = (uint16_t *)[eng->buf_h contents];
         for (int32_t l = 0; l < L_a; ++l) {
             uint32_t tid = in->token_ids[l];
@@ -1169,7 +1225,7 @@ static int qwen38_verify_tree_impl(
                     }
                     kv_len_arr[slot] = kv_len; n_splits_arr[slot] = n_splits; chunk_arr[slot] = chunk;
 
-                    const bool use_q8 = eng->kv_q8[slot].enabled && (kv_len <= eng->kv_q8[slot].max_seq);
+                    const bool use_q8 = eng->kv_q8[slot].enabled && (kv_len <= eng->kv_q8[slot].kv_cap);
                     use_q8_arr[slot] = use_q8;
 
                     uint32_t q_params[2] = { (uint32_t)L_s, eps_bits };
@@ -1186,18 +1242,18 @@ static int qwen38_verify_tree_impl(
                     if (use_q8) {
                         const uint32_t p_len_s = (uint32_t)(as_s->prefix_len > 0 ? as_s->prefix_len : 0);
                         const uint32_t p_cap_s = (uint32_t)(as_s->prefix_len > 0 ? as_s->prefix_cap : as_s->kv_cap);
-                        dmlx_kv_q8_bank_sync_layer(&eng->kv_q8[slot], enc, NULL, attn_idx,
-                                                   ks, vs, pks, pvs,
-                                                   as_s->k_slab_ptr, as_s->prefix_k_ptr,
-                                                   (uint32_t)as_s->kv_cap, p_len_s, p_cap_s,
-                                                   as_s->old_kv_len, 0);
-                        DmlxKvQ8Layer *q8l = &eng->kv_q8[slot].layers[attn_idx];
+                        dmlx_kv_hadamard_bank_sync_layer(&eng->kv_q8[slot], enc, NULL, attn_idx,
+                                                         ks, vs, pks, pvs,
+                                                         as_s->k_slab_ptr, as_s->prefix_k_ptr,
+                                                         (uint32_t)as_s->kv_cap, p_len_s, p_cap_s,
+                                                         as_s->old_kv_len, 0);
+                        DmlxKvHadamardLayer *q8l = &eng->kv_q8[slot].layers[attn_idx];
                         uint32_t kv_params_q8[5] = {
                             (uint32_t)(as_s->old_kv_len - as_s->prefix_len),
                             (uint32_t)as_s->kv_cap,
                             eps_bits,
                             (uint32_t)as_s->old_kv_len,
-                            (uint32_t)eng->kv_q8[slot].max_seq
+                            (uint32_t)eng->kv_q8[slot].kv_cap
                         };
                         [enc setComputePipelineState:eng->p_attn_kv_rope_write_q8];
                         [enc setBuffer:eng->buf_attn_k_lin offset:row_off * 1024 * 2 atIndex:0];
@@ -1207,10 +1263,10 @@ static int qwen38_verify_tree_impl(
                         [enc setBuffer:eng->buf_attn_sin offset:row_off * 64 * 4 atIndex:4];
                         [enc setBuffer:ks.buf offset:ks.offset atIndex:5];
                         [enc setBuffer:vs.buf offset:vs.offset atIndex:6];
-                        [enc setBuffer:q8l->k_q8 offset:0 atIndex:7];
-                        [enc setBuffer:q8l->k_sc offset:0 atIndex:8];
-                        [enc setBuffer:q8l->v_q8 offset:0 atIndex:9];
-                        [enc setBuffer:q8l->v_sc offset:0 atIndex:10];
+                        [enc setBuffer:q8l->kv.k_data offset:0 atIndex:7];
+                        [enc setBuffer:q8l->kv.k_meta offset:0 atIndex:8];
+                        [enc setBuffer:q8l->kv.v_data offset:0 atIndex:9];
+                        [enc setBuffer:q8l->kv.v_meta offset:0 atIndex:10];
                         [enc setBytes:kv_params_q8 length:sizeof(kv_params_q8) atIndex:11];
                         [enc dispatchThreadgroups:MTLSizeMake(4, (NSUInteger)L_s, 1)
                             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -1239,18 +1295,18 @@ static int qwen38_verify_tree_impl(
                     const NSUInteger row_off = row_off_arr[slot];
                     const Qwen38AttnStateView *as_s = as_arr[slot];
                     if (use_q8_arr[slot]) {
-                        DmlxKvQ8Layer *q8l = &eng->kv_q8[slot].layers[attn_idx];
+                        DmlxKvHadamardLayer *q8l = &eng->kv_q8[slot].layers[attn_idx];
                         uint32_t q8_sdpa_params[5] = {
                             (uint32_t)kv_len_arr[slot], (uint32_t)L_s,
-                            (uint32_t)as_s->old_kv_len, (uint32_t)eng->kv_q8[slot].max_seq,
+                            (uint32_t)as_s->old_kv_len, (uint32_t)eng->kv_q8[slot].kv_cap,
                             scale_bits
                         };
                         [enc setComputePipelineState:eng->p_sdpa_verify_q8];
                         [enc setBuffer:eng->buf_attn_q8 offset:(NSUInteger)slot * q8_stride atIndex:0];
-                        [enc setBuffer:q8l->k_q8 offset:0 atIndex:1];
-                        [enc setBuffer:q8l->k_sc offset:0 atIndex:2];
-                        [enc setBuffer:q8l->v_q8 offset:0 atIndex:3];
-                        [enc setBuffer:q8l->v_sc offset:0 atIndex:4];
+                        [enc setBuffer:q8l->kv.k_data offset:0 atIndex:1];
+                        [enc setBuffer:q8l->kv.k_meta offset:0 atIndex:2];
+                        [enc setBuffer:q8l->kv.v_data offset:0 atIndex:3];
+                        [enc setBuffer:q8l->kv.v_meta offset:0 atIndex:4];
                         [enc setBytes:q8_sdpa_params length:sizeof(q8_sdpa_params) atIndex:5];
                         [enc setBuffer:mask_arr[slot] offset:0 atIndex:6];
                         [enc setBuffer:eng->buf_attn_gated offset:row_off * 6144 * 2 atIndex:7];
@@ -1518,15 +1574,15 @@ int qwen38_native_commit_tree(
                 [enc setBytes:cp length:sizeof(cp) atIndex:3];
                 [enc dispatchThreads:MTLSizeMake(256, 4, 1)
                     threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                if (eng->kv_q8[0].enabled && as->old_kv_len + path_len <= eng->kv_q8[0].max_seq) {
-                    dmlx_kv_q8_bank_compact_layer(&eng->kv_q8[0], enc, NULL, a, as->old_kv_len, eng->buf_path, path_len);
+                if (eng->kv_q8[0].enabled && as->old_kv_len + path_len <= eng->kv_q8[0].kv_cap) {
+                    dmlx_kv_hadamard_bank_compact_layer(&eng->kv_q8[0], enc, NULL, a, as->old_kv_len, eng->buf_path, path_len);
                 }
             }
         } else if (eng->kv_q8[0].enabled) {
             for (int a = 0; a < attn_cnt; ++a) {
                 const Qwen38AttnStateView *as = &attn_states[a];
                 if (as->paged_arena_ptr != NULL) continue;
-                if (as->old_kv_len + path_len <= eng->kv_q8[0].max_seq) {
+                if (as->old_kv_len + path_len <= eng->kv_q8[0].kv_cap) {
                     eng->kv_q8[0].layers[a].synced_len = as->old_kv_len + path_len;
                 }
             }
@@ -1641,14 +1697,14 @@ int qwen38_native_commit_tree_pair(
                 [enc setBuffer:eng->buf_path offset:0 atIndex:2];
                 [enc setBytes:cp length:sizeof(cp) atIndex:3];
                 [enc dispatchThreads:MTLSizeMake(256, 4, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                if (eng->kv_q8[0].enabled && as->old_kv_len + path_len_a <= eng->kv_q8[0].max_seq) {
-                    dmlx_kv_q8_bank_compact_layer(&eng->kv_q8[0], enc, NULL, a, as->old_kv_len, eng->buf_path, path_len_a);
+                if (eng->kv_q8[0].enabled && as->old_kv_len + path_len_a <= eng->kv_q8[0].kv_cap) {
+                    dmlx_kv_hadamard_bank_compact_layer(&eng->kv_q8[0], enc, NULL, a, as->old_kv_len, eng->buf_path, path_len_a);
                 }
             }
         } else if (path_len_a > 0 && eng->kv_q8[0].enabled) {
             for (int a = 0; a < attn_cnt; ++a) {
                 const Qwen38AttnStateView *as = &attn_states_a[a];
-                if (as->old_kv_len + path_len_a <= eng->kv_q8[0].max_seq) {
+                if (as->old_kv_len + path_len_a <= eng->kv_q8[0].kv_cap) {
                     eng->kv_q8[0].layers[a].synced_len = as->old_kv_len + path_len_a;
                 }
             }
@@ -1665,14 +1721,14 @@ int qwen38_native_commit_tree_pair(
                 [enc setBuffer:eng->buf_path_b offset:0 atIndex:2];
                 [enc setBytes:cp length:sizeof(cp) atIndex:3];
                 [enc dispatchThreads:MTLSizeMake(256, 4, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                if (eng->kv_q8[1].enabled && as->old_kv_len + path_len_b <= eng->kv_q8[1].max_seq) {
-                    dmlx_kv_q8_bank_compact_layer(&eng->kv_q8[1], enc, NULL, a, as->old_kv_len, eng->buf_path_b, path_len_b);
+                if (eng->kv_q8[1].enabled && as->old_kv_len + path_len_b <= eng->kv_q8[1].kv_cap) {
+                    dmlx_kv_hadamard_bank_compact_layer(&eng->kv_q8[1], enc, NULL, a, as->old_kv_len, eng->buf_path_b, path_len_b);
                 }
             }
         } else if (path_len_b > 0 && eng->kv_q8[1].enabled) {
             for (int a = 0; a < attn_cnt; ++a) {
                 const Qwen38AttnStateView *as = &attn_states_b[a];
-                if (as->old_kv_len + path_len_b <= eng->kv_q8[1].max_seq) {
+                if (as->old_kv_len + path_len_b <= eng->kv_q8[1].kv_cap) {
                     eng->kv_q8[1].layers[a].synced_len = as->old_kv_len + path_len_b;
                 }
             }
@@ -1754,7 +1810,7 @@ int qwen38_native_sample_logits(
     );
 }
 
-#define PREFILL_MAX_S 64
+#define PREFILL_MAX_S DMLX_PREFILL_MAX_CHUNK
 
 static bool ensure_prefill_scratch(Qwen38NativeEngineImpl *eng) {
     if (eng->pf_ready) return true;
@@ -1870,6 +1926,34 @@ static inline void encode_qmm_prefill(
         [enc setBytes:dims length:sizeof(dims) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(qw->n / 8), 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return;
+    }
+    if (eng->p_qmm_mpp_bm64 && S >= 64u) {
+        uint32_t params[3] = { S, (uint32_t)qw->k, (uint32_t)qw->n };
+        [enc setComputePipelineState:eng->p_qmm_mpp_bm64];
+        [enc setBuffer:x offset:0 atIndex:0];
+        [enc setBuffer:qw->w.buf offset:qw->w.offset atIndex:1];
+        [enc setBuffer:qw->scales.buf offset:qw->scales.offset atIndex:2];
+        [enc setBuffer:qw->biases.buf offset:qw->biases.offset atIndex:3];
+        [enc setBuffer:y offset:0 atIndex:4];
+        [enc setBytes:params length:sizeof(params) atIndex:5];
+        NSUInteger gx = (NSUInteger)((qw->n + 63) / 64);
+        NSUInteger gy = (NSUInteger)((S + 63u) / 64u);
+        [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
+    if (dmlx_rt_prefill_gemm64_enabled() && eng->prefill_gemm && S >= 48u && (qw->k & 63) == 0) {
+        dmlx_prefill_gemm_encode_q4_g64_f16(
+            eng->prefill_gemm,
+            (__bridge void *)enc,
+            (__bridge void *)x, 0,
+            (__bridge void *)qw->w.buf, (size_t)qw->w.offset,
+            (__bridge void *)qw->scales.buf, (size_t)qw->scales.offset,
+            (__bridge void *)qw->biases.buf, (size_t)qw->biases.offset,
+            (__bridge void *)y, 0,
+            S, (uint32_t)qw->n, (uint32_t)qw->k, 0
+        );
         return;
     }
     uint32_t params[3] = { S, (uint32_t)qw->k, (uint32_t)qw->n };
@@ -2554,7 +2638,7 @@ int qwen38_native_ane_prefill_chunk(
 ) {
     if (!eng_ptr || !ane_split_ptr || !inp || !out) return -1;
     Qwen38NativeEngineImpl *eng = (__bridge Qwen38NativeEngineImpl *)eng_ptr;
-    if (!eng->p_qmm_mpp_bm64 || !eng->p_add_rmsnorm_bf16 || !eng->p_ane_join_add_rmsnorm) return -1;
+    if (!(eng->p_qmm_mpp_bm64 || eng->prefill_gemm) || !eng->p_add_rmsnorm_bf16 || !eng->p_ane_join_add_rmsnorm) return -1;
     const int32_t S = inp->S;
     int32_t na = (S + 1) / 2;
     int32_t nb = S - na;

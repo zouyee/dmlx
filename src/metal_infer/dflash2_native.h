@@ -79,6 +79,7 @@ typedef struct {
     const DFlash2LayerDesc *layers;    // [num_layers]
     Qwen38NativeEngine *shared_verify_eng; // optional: reuse device/queue/lm_head MTLBuffers
     DSpineBridgeDesc dspine_bridge;
+    void *runtime; // optional DmlxMetalRuntime*: reuse shared MTLDevice + MTLCommandQueue
 } DFlash2ModelDesc;
 
 typedef struct {
@@ -162,6 +163,22 @@ int dflash2_native_observe_decode_batch(
     int32_t batch_size
 );
 
+// Bulk contiguous prefill tap observation: observes rows [start_row, start_row + count)
+// directly from `tap_bf16` via zero-copy Metal wrap in ONE async MTLCommandBuffer
+// (processed in 64-row concurrent tiles), eliminating per-8-token CPU sync stalls.
+int dflash2_native_observe_prefill(
+    DFlash2NativeEngine *eng,
+    const void *tap_bf16,
+    int32_t tap_rows_total,
+    int32_t start_row,
+    int32_t count,
+    int64_t fed_start,
+    int32_t write_start,
+    int32_t ring_slots,
+    int32_t capacity,
+    const DFlash2RingLayerView *rings
+);
+
 // Run full 5-layer DFlash2 block forward (zero-copy ring SDPA) + final norm +
 // lm_head (subset or full) + top-K + selector_hidden_projection in ONE
 // MTLCommandBuffer. Returns host-readable cand_ids, unary, and hp for
@@ -173,6 +190,18 @@ int dflash2_native_draft_front(
     int32_t ctx_len,           // ring.fed (compact) or ring_slots (full window)
     int32_t capacity,
     int32_t vocab_split,       // 0 = full; 98304 or 148288 = active subset rows
+    const DFlash2RingLayerView *rings,
+    DFlash2DraftFrontOut *out
+);
+
+int dflash2_native_draft_front_n(
+    DFlash2NativeEngine *eng,
+    const uint32_t *block_ids,
+    int32_t q_off,
+    int32_t ctx_len,
+    int32_t capacity,
+    int32_t vocab_split,
+    int32_t max_nodes,         // 0 = all (block_size-1); 1..(block_size-1) = cap lm_head/topk rows
     const DFlash2RingLayerView *rings,
     DFlash2DraftFrontOut *out
 );

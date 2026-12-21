@@ -20,13 +20,31 @@ pub const KvTier = enum {
     ssd,
 };
 
-/// KV cache quantization algorithm.
+/// KV cache quantization preset.
 pub const KvQuant = enum {
-    /// Standard affine quantization (per-group scale+bias via mlx_quantize).
+    /// Model default (BF16 / unquantized unless overridden by kv_bits).
     simple,
-    /// TurboQuant: near-optimal online quantization with Lloyd-Max codebooks.
-    /// Provides unbiased inner product estimation when QJL is enabled.
-    turbo,
+    /// 8-bit affine quantization (group_size=64).
+    q8,
+    /// 4-bit affine quantization (group_size=64).
+    q4,
+    /// 4-bit group_size=32 quantization (`q4_gs32_zpf16`, fused Metal FlashDecoding on Muse Glimmer).
+    q4_gs32,
+
+    pub fn bits(self: KvQuant) u8 {
+        return switch (self) {
+            .simple => 0,
+            .q8 => 8,
+            .q4, .q4_gs32 => 4,
+        };
+    }
+
+    pub fn groupSize(self: KvQuant) usize {
+        return switch (self) {
+            .q4_gs32 => 32,
+            else => 64,
+        };
+    }
 };
 
 pub const ServerConfig = struct {
@@ -45,11 +63,11 @@ pub const ServerConfig = struct {
     /// fraction; critical at min(pct + 0.03, 0.99). 0 disables the guard.
     system_mem_guard_pct: f32 = 0.92,
     max_kv_size: memory_mod.MaxKvSize = .auto,
-    kv_bits: u8 = 4,
+    kv_bits: u8 = 8,
     kv_strategy: KvStrategy = .paged_quantized,
-    kv_quant: KvQuant = .simple,
+    kv_quant: KvQuant = .q8,
     /// Inkling global-visit KV bits: 8 stores 8-bit affine rows, 0 keeps BF16.
-    inkling_kv_bits: u8 = 0,
+    inkling_kv_bits: u8 = 8,
     prompt_cache_file: ?[]const u8 = null,
     speculative_ngram: ?usize = null,
     speculative_mtp: ?usize = null, // Speculative decoding depth (DFlash2/DSpine/MTP)

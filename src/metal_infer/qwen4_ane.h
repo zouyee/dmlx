@@ -28,10 +28,14 @@ Qwen4Ane *qwen4_ane_create_dims(const Qwen38Q4View *projs, int n_layers, uint32_
 void qwen4_ane_destroy(Qwen4Ane *s);
 int qwen4_ane_prepare(Qwen4Ane *s, int gdn_idx, int set, void *command_buffer);
 int qwen4_ane_pack(Qwen4Ane *s, int half, const void *x, size_t x_bytes, int rows, void *command_buffer);
+int qwen4_ane_pack_buf(Qwen4Ane *s, int half, void *x_mtl_buf, size_t x_off, int rows, void *command_buffer);
+int qwen4_ane_pack_buf_f16(Qwen4Ane *s, int half, void *x_mtl_buf, size_t x_off, int rows, void *command_buffer);
 int qwen4_ane_queue(Qwen4Ane *s, int half, int set, int rows);
 int qwen4_ane_encode_wait(Qwen4Ane *s, int half, void *command_buffer);
 int qwen4_ane_failed(Qwen4Ane *s);
 void *qwen4_ane_output(Qwen4Ane *s, int half, size_t *bytes);
+void *qwen4_ane_output_buf(Qwen4Ane *s, int half);
+uint32_t qwen4_ane_output_stride(Qwen4Ane *s, int half);
 
 // Shared Expert ([1056, 2048] SwiGLU+gate + [2048, 512] down) resident ANE engine (40 layers).
 typedef struct Qwen4AneSh Qwen4AneSh;
@@ -40,7 +44,10 @@ Qwen4AneSh *qwen4_ane_sh_create(const Qwen38Q4View *gu, const Qwen38Q4View *down
 void qwen4_ane_sh_destroy(Qwen4AneSh *s);
 int qwen4_ane_sh_prepare(Qwen4AneSh *s, int layer, int set, void *command_buffer);
 int qwen4_ane_sh_pack(Qwen4AneSh *s, int half, const void *x, size_t x_bytes, int rows, void *command_buffer);
+int qwen4_ane_sh_pack_buf(Qwen4AneSh *s, int half, void *x_mtl_buf, size_t x_off, int rows, void *command_buffer);
 int qwen4_ane_sh_queue(Qwen4AneSh *s, int half, int set, int rows);
 int qwen4_ane_sh_encode_wait(Qwen4AneSh *s, int half, void *command_buffer);
 int qwen4_ane_sh_failed(Qwen4AneSh *s);
 void *qwen4_ane_sh_output(Qwen4AneSh *s, int half, size_t *bytes);
+void *qwen4_ane_sh_output_buf(Qwen4AneSh *s, int half);
+uint32_t qwen4_ane_sh_output_stride(Qwen4AneSh *s, int half);

@@ -897,10 +897,9 @@ pub const ThinkerModel = struct {
                     .sw_down = q4View(&l.mlp.switch_down, 768, 2048),
                 };
             }
-            const kv_q8_flag: i32 = if (std.c.getenv("DMLX_KV_Q8")) |raw| blk_q8: {
-                const s = std.mem.span(raw);
-                break :blk_q8 if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) 0 else 1;
-            } else 1;
+            const runtime_config = @import("../../runtime_config.zig");
+            const kv_q8_flag: i32 = if (runtime_config.defaultKvQuantBits() == 8) 1 else 0;
+            const max_kv_seq: i32 = @intCast(@min(cfg.thinker.max_position_embeddings, 262144));
             const model_desc = omni_metal.Qwen3OmniModelDesc{
                 .num_layers = @intCast(n_layers),
                 .hidden_size = @intCast(cfg.thinker.hidden_size),
@@ -914,7 +913,7 @@ pub const ThinkerModel = struct {
                 .rope_theta = cfg.thinker.rope_theta,
                 .rms_norm_eps = cfg.thinker.rms_norm_eps,
                 .kv_compress_q8 = kv_q8_flag,
-                .kv_max_seq = 8192,
+                .kv_max_seq = max_kv_seq,
                 .embed_tokens = q4View(&embed_tokens, 2048, @intCast(cfg.thinker.vocab_size)),
                 .final_norm = arrayView(norm),
                 .lm_head = q4View(&lm_head, 2048, @intCast(cfg.thinker.vocab_size)),

@@ -209,6 +209,11 @@ pub fn appendImageBlock(
             try buf.appendSlice(allocator, "<|content_image|>");
             for (0..n_pads) |_| try buf.appendSlice(allocator, "<|unused_200054|>");
         },
+        .muse_glimmer => {
+            try buf.appendSlice(allocator, "<|image_start|>");
+            for (0..n_pads) |_| try buf.appendSlice(allocator, "<|patch|>");
+            try buf.appendSlice(allocator, "<|image_end|>");
+        },
     }
 }
 
@@ -369,6 +374,11 @@ test "vision prompt: model-specific image block formats" {
     defer inkling.deinit(allocator);
     try appendImageBlock(&inkling, allocator, .inkling2, 2);
     try std.testing.expectEqualStrings("<|content_image|><|unused_200054|><|unused_200054|>", inkling.items);
+
+    var muse = std.ArrayList(u8).empty;
+    defer muse.deinit(allocator);
+    try appendImageBlock(&muse, allocator, .muse_glimmer, 2);
+    try std.testing.expectEqualStrings("<|image_start|><|patch|><|patch|><|image_end|>", muse.items);
 }
 
 test "vision prompt: over-budget request is inspected before any tower forward" {

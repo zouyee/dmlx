@@ -230,7 +230,173 @@ pub const TensorIndex = struct {
     pub fn loadBF16AsF32(self: *const TensorIndex, name: []const u8, allocator: std.mem.Allocator) ![]f32 {
         return self.loadF32(name, allocator);
     }
+
+    /// Read raw tensor bytes directly into caller-owned buffer `dst` (e.g. DmlxBuf.host_ptr),
+    /// reusing cached F_NOCACHE file descriptors in `pool` when provided.
+    pub fn preadInto(self: *const TensorIndex, pool: ?*FdPool, name: []const u8, dst: []u8) !void {
+        const info = self.entries.get(name) orelse return error.TensorNotFound;
+        if (dst.len != info.data_len) return error.UnexpectedTensorSize;
+        if (pool) |p| {
+            const fd = try p.get(info.shard_path);
+            try preadFullFd(fd, dst, info.data_offset);
+        } else {
+            try preadFull(info.shard_path, dst, info.data_offset);
+        }
+    }
+
+    /// Concatenate multiple tensors along axis 0 directly into `dst` without intermediate copies.
+    pub fn loadConcatAxis0Into(
+        self: *const TensorIndex,
+        pool: ?*FdPool,
+        names: []const []const u8,
+        dst: []u8,
+    ) !void {
+        var off: usize = 0;
+        for (names) |name| {
+            const info = self.entries.get(name) orelse return error.TensorNotFound;
+            const len: usize = @intCast(info.data_len);
+            if (off + len > dst.len) return error.UnexpectedTensorSize;
+            try self.preadInto(pool, name, dst[off .. off + len]);
+            off += len;
+        }
+        if (off != dst.len) return error.UnexpectedTensorSize;
+    }
+
+    /// Read a tensor into the leading `src_len` bytes of `dst` and zero-fill the remainder
+    /// (used for 32-row aligned padding such as hc.down 260->288 and shared_gate_up 1025->1056).
+    pub fn loadPaddedRowsInto(
+        self: *const TensorIndex,
+        pool: ?*FdPool,
+        name: []const u8,
+        dst: []u8,
+    ) !void {
+        const info = self.entries.get(name) orelse return error.TensorNotFound;
+        const src_len: usize = @intCast(info.data_len);
+        if (src_len > dst.len) return error.UnexpectedTensorSize;
+        try self.preadInto(pool, name, dst[0..src_len]);
+        if (src_len < dst.len) {
+            @memset(dst[src_len..], 0);
+        }
+    }
+
+    /// Load F32 or BF16 tensor directly into caller-owned `dst_f32`.
+    pub fn loadAsF32Into(
+        self: *const TensorIndex,
+        pool: ?*FdPool,
+        name: []const u8,
+        dst_f32: []f32,
+        scratch_alloc: std.mem.Allocator,
+    ) !void {
+        const info = self.entries.get(name) orelse return error.TensorNotFound;
+        if (dst_f32.len != info.n_elems) return error.UnexpectedTensorSize;
+        switch (info.dtype) {
+            .F32 => try self.preadInto(pool, name, std.mem.sliceAsBytes(dst_f32)),
+            .BF16 => {
+                const raw = try scratch_alloc.alloc(u16, @intCast(info.n_elems));
+                defer scratch_alloc.free(raw);
+                try self.preadInto(pool, name, std.mem.sliceAsBytes(raw));
+                bf16SliceToF32(raw, dst_f32);
+            },
+            else => return error.UnsupportedDTypeForF32,
+        }
+    }
+
+    /// Load a 2D [rows, cols] BF16/F32 tensor and store its transpose [cols, rows] in `dst_f32`.
+    pub fn loadTransposedToF32Into(
+        self: *const TensorIndex,
+        pool: ?*FdPool,
+        name: []const u8,
+        rows: usize,
+        cols: usize,
+        dst_f32: []f32,
+        scratch_alloc: std.mem.Allocator,
+    ) !void {
+        const info = self.entries.get(name) orelse return error.TensorNotFound;
+        if (rows * cols != info.n_elems or dst_f32.len != rows * cols) return error.UnexpectedTensorSize;
+        switch (info.dtype) {
+            .F32 => {
+                const raw = try scratch_alloc.alloc(f32, rows * cols);
+                defer scratch_alloc.free(raw);
+                try self.preadInto(pool, name, std.mem.sliceAsBytes(raw));
+                for (0..rows) |r| {
+                    for (0..cols) |c_idx| {
+                        dst_f32[c_idx * rows + r] = raw[r * cols + c_idx];
+                    }
+                }
+            },
+            .BF16 => {
+                const raw = try scratch_alloc.alloc(u16, rows * cols);
+                defer scratch_alloc.free(raw);
+                try self.preadInto(pool, name, std.mem.sliceAsBytes(raw));
+                for (0..rows) |r| {
+                    for (0..cols) |c_idx| {
+                        dst_f32[c_idx * rows + r] = @bitCast(@as(u32, raw[r * cols + c_idx]) << 16);
+                    }
+                }
+            },
+            else => return error.UnsupportedDTypeForF32,
+        }
+    }
 };
+
+/// Thread-safe shard file-descriptor cache with macOS F_NOCACHE enabled so bulk
+/// weight reads do not double-buffer inside the unified-memory page cache.
+pub const FdPool = struct {
+    allocator: std.mem.Allocator,
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    fds: std.StringHashMap(std.c.fd_t),
+
+    pub fn init(allocator: std.mem.Allocator) FdPool {
+        return .{
+            .allocator = allocator,
+            .fds = std.StringHashMap(std.c.fd_t).init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *FdPool) void {
+        var it = self.fds.iterator();
+        while (it.next()) |entry| {
+            _ = std.c.close(entry.value_ptr.*);
+            self.allocator.free(entry.key_ptr.*);
+        }
+        self.fds.deinit();
+    }
+
+    pub fn get(self: *FdPool, shard_path: []const u8) !std.c.fd_t {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.fds.get(shard_path)) |fd| return fd;
+
+        const path_z = try self.allocator.dupeZ(u8, shard_path);
+        defer self.allocator.free(path_z);
+        const fd = std.c.open(path_z.ptr, .{});
+        if (fd < 0) return error.FileOpenFailed;
+        if (@import("builtin").os.tag == .macos) {
+            // F_NOCACHE = 48 on macOS; ignore failure on non-caching filesystems.
+            _ = std.c.fcntl(fd, 48, @as(c_int, 1));
+        }
+        const key = try self.allocator.dupe(u8, shard_path);
+        errdefer {
+            self.allocator.free(key);
+            _ = std.c.close(fd);
+        }
+        try self.fds.put(key, fd);
+        return fd;
+    }
+};
+
+fn preadFullFd(fd: std.c.fd_t, buf: []u8, offset: u64) !void {
+    var total_read: usize = 0;
+    while (total_read < buf.len) {
+        const n = std.c.pread(fd, buf.ptr + total_read, buf.len - total_read, @intCast(offset + total_read));
+        if (n < 0) {
+            if (std.c.errno(n) == .INTR) continue;
+            return error.PreadFailed;
+        }
+        if (n == 0) return error.UnexpectedEof;
+        total_read += @intCast(n);
+    }
+}
 
 /// BF16 (brain float, upper 16 bits of f32) → f32 conversion.
 pub fn bf16SliceToF32(src: []const u16, dst: []f32) void {
@@ -331,4 +497,57 @@ pub fn buildIndex(allocator: std.mem.Allocator, model_dir: []const u8) !TensorIn
     defer allocator.free(single_path);
     try idx.addShard(single_path);
     return idx;
+}
+
+test "FdPool preadInto, concat, pad, and transpose on real safetensors file" {
+    const allocator = std.testing.allocator;
+    const tmp_path = "/tmp/dmlx_test_native_st_pool.safetensors";
+    defer _ = std.c.unlink(tmp_path);
+
+    // Tensor a: [2, 2] BF16 (8 bytes), Tensor b: [1, 2] BF16 (4 bytes)
+    const header =
+        \\{"a":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]},"b":{"dtype":"BF16","shape":[1,2],"data_offsets":[8,12]}}
+    ;
+    const a_vals = [_]u16{ 0x3F80, 0x4000, 0x4040, 0x4080 }; // 1.0, 2.0, 3.0, 4.0
+    const b_vals = [_]u16{ 0x40A0, 0x40C0 }; // 5.0, 6.0
+
+    {
+        const fd = std.c.open(tmp_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        try std.testing.expect(fd >= 0);
+        defer _ = std.c.close(fd);
+        var len_buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len_buf, header.len, .little);
+        _ = std.c.write(fd, &len_buf, 8);
+        _ = std.c.write(fd, header.ptr, header.len);
+        _ = std.c.write(fd, std.mem.sliceAsBytes(&a_vals).ptr, 8);
+        _ = std.c.write(fd, std.mem.sliceAsBytes(&b_vals).ptr, 4);
+    }
+
+    var idx = TensorIndex.init(allocator);
+    defer idx.deinit();
+    try idx.addShard(tmp_path);
+
+    var pool = FdPool.init(allocator);
+    defer pool.deinit();
+
+    // Concat axis 0
+    var cat: [6]u16 = undefined;
+    try idx.loadConcatAxis0Into(&pool, &.{ "a", "b" }, std.mem.sliceAsBytes(&cat));
+    try std.testing.expectEqual(@as(u16, 0x3F80), cat[0]);
+    try std.testing.expectEqual(@as(u16, 0x40C0), cat[5]);
+
+    // Pad rows
+    var padded: [6]u16 = .{0xFFFF} ** 6;
+    try idx.loadPaddedRowsInto(&pool, "a", std.mem.sliceAsBytes(&padded));
+    try std.testing.expectEqual(@as(u16, 0x4080), padded[3]);
+    try std.testing.expectEqual(@as(u16, 0), padded[4]);
+    try std.testing.expectEqual(@as(u16, 0), padded[5]);
+
+    // Transpose [2, 2] -> [2, 2] F32: [[1, 3], [2, 4]]
+    var tr: [4]f32 = undefined;
+    try idx.loadTransposedToF32Into(&pool, "a", 2, 2, &tr, allocator);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), tr[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.0), tr[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), tr[2], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), tr[3], 1e-6);
 }

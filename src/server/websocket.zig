@@ -293,9 +293,10 @@ test "RFC 6455 Sec-WebSocket-Accept vector" {
 
 test "WebSocket Reader decodes masked, extended-length, and fragmented frames" {
     const allocator = std.testing.allocator;
-    const fds = try std.posix.pipe();
-    defer std.posix.close(fds[0]);
-    defer std.posix.close(fds[1]);
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
 
     // Frame 1: masked text "hello"
     const mask = [4]u8{ 0x37, 0xFA, 0x21, 0x3D };

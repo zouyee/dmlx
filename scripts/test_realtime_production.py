@@ -133,6 +133,7 @@ def run_suite(port: int) -> None:
 
         r2, _ = do_turn("1b Incr Text + Inline Override", "Reply with just: READY", overrides={"max_output_tokens": 16})
         assert r2["status"] == "completed" and r2["incremental"] is True
+        assert r2["usage"]["output_tokens"] <= 16, r2
 
         r3, _ = do_turn("1c input_image.append Incr Vision", "Describe the new center color briefly.", frame2, use_append_event=True)
         assert r3["status"] == "completed" and r3["incremental"] is True
@@ -151,9 +152,9 @@ def run_suite(port: int) -> None:
         http_reply = http_chat_completion(port, "Reply with the word HTTP_OK.")
         print(f"  PASS [3a Interleaved HTTP] reply={http_reply.strip()[:40]!r}", flush=True)
 
-        r7, _ = do_turn("3b Post-HTTP Safe Fallback", "Reply with RESUMED.")
-        assert r7["status"] == "completed" and r7["incremental"] is False, (
-            f"Expected safe full prefill after interleaved HTTP, got {r7}"
+        r7, _ = do_turn("3b Post-HTTP Isolated KV", "Reply with RESUMED.")
+        assert r7["status"] == "completed" and r7["incremental"] is True, (
+            f"Expected the isolated Realtime KV to survive interleaved HTTP, got {r7}"
         )
 
         r8, _ = do_turn("3c Re-acquired Incr Session", "Reply with OK.")

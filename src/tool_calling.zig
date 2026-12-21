@@ -55,6 +55,9 @@ pub const ModelFamily = enum {
     /// Inkling 2 structural markup:
     ///   <|message_model|>NAME<|content_invoke_tool_json|>{"name":..,"args":{..}}<|end_message|>
     inkling,
+    /// Muse Glimmer ATEM markup:
+    ///   <atem:function_calls><atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke></atem:function_calls>
+    muse_glimmer,
     unknown,
 };
 
@@ -82,7 +85,9 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, family: ModelFamily
             if (try parseGenericJsonFormat(allocator, text)) |result| return result;
         },
         .inkling => return try parseInklingFormat(allocator, text),
+        .muse_glimmer => return try parseAtemFormat(allocator, text),
         .unknown => {
+            if (try parseAtemFormat(allocator, text)) |result| return result;
             if (try parseLlamaFormat(allocator, text)) |result| return result;
             if (try parseQwenFormat(allocator, text)) |result| return result;
             if (try parseDeepSeekFormat(allocator, text)) |result| return result;
@@ -120,6 +125,9 @@ pub fn detectFamily(model_name: []const u8) ModelFamily {
         return .deepseek;
     if (Check.containsIgnoreCase(model_name, "inkling"))
         return .inkling;
+    if (Check.containsIgnoreCase(model_name, "glimmer") or
+        Check.containsIgnoreCase(model_name, "muse"))
+        return .muse_glimmer;
     return .unknown;
 }
 
@@ -439,6 +447,7 @@ pub fn buildToolSystemPrompt(
         .qwen => return try buildQwenToolPrompt(allocator, tools),
         .deepseek => return try buildDeepSeekToolPrompt(allocator, tools),
         .inkling => return try buildInklingToolDeclare(allocator, tools),
+        .muse_glimmer => return try buildAtemToolPrompt(allocator, tools),
         .unknown => return try buildGenericToolPrompt(allocator, tools),
     }
 }
@@ -561,6 +570,220 @@ fn buildDeepSeekToolPrompt(allocator: std.mem.Allocator, tools: []const ToolDefi
 
 fn buildGenericToolPrompt(allocator: std.mem.Allocator, tools: []const ToolDefinition) ![]u8 {
     return try buildLlamaToolPrompt(allocator, tools);
+}
+
+fn buildAtemToolPrompt(allocator: std.mem.Allocator, tools: []const ToolDefinition) ![]u8 {
+    var buf = std.ArrayList(u8).empty;
+    errdefer buf.deinit(allocator);
+    try buf.appendSlice(allocator,
+        \\In this environment you have access to a set of tools you can use to answer the user's question.
+        \\
+        \\You can invoke a function by writing a "<atem:function_calls>" block like the following:
+        \\<atem:function_calls>
+        \\<atem:invoke name="$FUNCTION_NAME">
+        \\<atem:parameter name="$PARAMETER_NAME">$PARAMETER_VALUE</atem:parameter>
+        \\...
+        \\</atem:invoke>
+        \\</atem:function_calls>
+        \\
+        \\String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.
+        \\Here are the functions available in JSONSchema format:
+        \\// Tool metadata
+        \\{"name": "", "description": ""}
+        \\// Function schemas
+    );
+    for (tools) |tool| {
+        try buf.appendSlice(allocator, "\n{\"name\": ");
+        try appendJsonString(&buf, allocator, tool.name);
+        try buf.appendSlice(allocator, ", \"description\": ");
+        try appendJsonString(&buf, allocator, tool.description orelse "");
+        try buf.appendSlice(allocator, ", \"parameters\": ");
+        const raw_params = std.mem.trim(u8, tool.parameters orelse "", " \t\r\n");
+        if (raw_params.len == 0 or std.mem.eql(u8, raw_params, "{}")) {
+            try buf.appendSlice(allocator, "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}");
+        } else if (raw_params[raw_params.len - 1] == '}' and std.mem.indexOf(u8, raw_params, "\"additionalProperties\"") == null) {
+            try buf.appendSlice(allocator, raw_params[0 .. raw_params.len - 1]);
+            try buf.appendSlice(allocator, ", \"additionalProperties\": false}");
+        } else {
+            try buf.appendSlice(allocator, raw_params);
+        }
+        try buf.append(allocator, '}');
+    }
+    try buf.appendSlice(allocator,
+        \\
+        \\
+        \\Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:
+        \\(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)
+        \\
+        \\to=example_tool_name_1.example_function_name_1
+        \\
+        \\<atem:function_calls>
+        \\<atem:invoke name="example_tool_name_1.example_function_name_1">
+        \\<atem:parameter name="example_parameter_1">value_1</atem:parameter>
+        \\</atem:invoke>
+        \\</atem:function_calls>
+        \\
+        \\to=example_tool_name_2.example_function_name_2
+        \\
+        \\<atem:function_calls>
+        \\<atem:invoke name="example_tool_name_2.example_function_name_2">
+        \\<atem:parameter name="example_parameter_2">This is the value for the second parameter
+        \\that can span
+        \\"multiple" lines
+        \\</atem:parameter>
+        \\<atem:parameter name="example_parameter_3">value_3</atem:parameter>
+        \\</atem:invoke>
+        \\</atem:function_calls>
+        \\
+        \\Tool Use Constraints:
+        \\You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.
+    );
+    return buf.toOwnedSlice(allocator);
+}
+
+fn unescapeXmlAttr(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
+    if (std.mem.indexOfScalar(u8, s, '&') == null) return allocator.dupe(u8, s);
+    const escapes = [_][2][]const u8{
+        .{ "&amp;", "&" },
+        .{ "&quot;", "\"" },
+        .{ "&#39;", "'" },
+        .{ "&lt;", "<" },
+        .{ "&gt;", ">" },
+    };
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    outer: while (i < s.len) {
+        for (escapes) |e| {
+            if (std.mem.startsWith(u8, s[i..], e[0])) {
+                try out.appendSlice(allocator, e[1]);
+                i += e[0].len;
+                continue :outer;
+            }
+        }
+        try out.append(allocator, s[i]);
+        i += 1;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Parse Muse Glimmer ATEM `<atem:function_calls>` / `<atem:invoke>` blocks.
+/// Preserves raw unquoted strings while keeping valid JSON scalars/arrays/objects typed.
+fn parseAtemFormat(allocator: std.mem.Allocator, text: []const u8) !?ParseResult {
+    const invoke_open = "<atem:invoke name=\"";
+    const invoke_close = "</atem:invoke>";
+    const param_open = "<atem:parameter name=\"";
+    const param_close = "</atem:parameter>";
+
+    if (std.mem.indexOf(u8, text, invoke_open) == null) return null;
+
+    var calls = std.ArrayList(ToolCall).empty;
+    errdefer {
+        for (calls.items) |*call| {
+            allocator.free(call.id);
+            allocator.free(call.type);
+            allocator.free(call.function.name);
+            allocator.free(call.function.arguments);
+        }
+        calls.deinit(allocator);
+    }
+
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, text, pos, invoke_open)) |inv_start| {
+        const name_start = inv_start + invoke_open.len;
+        const name_end = std.mem.indexOfPos(u8, text, name_start, "\">") orelse break;
+        const raw_name = text[name_start..name_end];
+        const body_start = name_end + 2;
+        const body_end = std.mem.indexOfPos(u8, text, body_start, invoke_close) orelse text.len;
+        const body = text[body_start..body_end];
+
+        var args_json = std.ArrayList(u8).empty;
+        errdefer args_json.deinit(allocator);
+        try args_json.append(allocator, '{');
+
+        var p_pos: usize = 0;
+        var param_count: usize = 0;
+        while (std.mem.indexOfPos(u8, body, p_pos, param_open)) |ps| {
+            const pk_start = ps + param_open.len;
+            const pk_end = std.mem.indexOfPos(u8, body, pk_start, "\">") orelse break;
+            const pv_start = pk_end + 2;
+            const pv_end = std.mem.indexOfPos(u8, body, pv_start, param_close) orelse body.len;
+            const key = try unescapeXmlAttr(allocator, body[pk_start..pk_end]);
+            defer allocator.free(key);
+            const val_raw = body[pv_start..pv_end];
+
+            if (param_count > 0) try args_json.append(allocator, ',');
+            try appendJsonString(&args_json, allocator, key);
+            try args_json.append(allocator, ':');
+
+            const trimmed = std.mem.trim(u8, val_raw, " \t\r\n");
+            if (trimmed.len > 0 and isValidJsonScalarOrContainer(allocator, trimmed)) {
+                try args_json.appendSlice(allocator, trimmed);
+            } else {
+                try appendJsonString(&args_json, allocator, val_raw);
+            }
+            param_count += 1;
+            p_pos = if (pv_end < body.len) pv_end + param_close.len else body.len;
+        }
+        try args_json.append(allocator, '}');
+
+        const call_id = try newCallId(allocator);
+        errdefer allocator.free(call_id);
+        const call_type = try allocator.dupe(u8, "function");
+        errdefer allocator.free(call_type);
+        const fn_name = try unescapeXmlAttr(allocator, raw_name);
+        errdefer allocator.free(fn_name);
+        const fn_args = try args_json.toOwnedSlice(allocator);
+        errdefer allocator.free(fn_args);
+
+        try calls.append(allocator, .{
+            .id = call_id,
+            .type = call_type,
+            .function = .{ .name = fn_name, .arguments = fn_args },
+        });
+        pos = if (body_end < text.len) body_end + invoke_close.len else text.len;
+    }
+
+    if (calls.items.len == 0) return null;
+    return ParseResult{
+        .calls = try calls.toOwnedSlice(allocator),
+        .allocator = allocator,
+    };
+}
+
+fn isValidJsonScalarOrContainer(allocator: std.mem.Allocator, trimmed: []const u8) bool {
+    const first = trimmed[0];
+    const looks_typed = first == '{' or first == '[' or first == '"' or
+        first == '-' or std.ascii.isDigit(first) or
+        std.mem.eql(u8, trimmed, "true") or
+        std.mem.eql(u8, trimmed, "false") or
+        std.mem.eql(u8, trimmed, "null");
+    if (!looks_typed) return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return false;
+    parsed.deinit();
+    return true;
+}
+
+test "parseAtemFormat: parses typed JSON and unquoted string parameters" {
+    const allocator = std.testing.allocator;
+    const raw =
+        \\<atem:function_calls>
+        \\<atem:invoke name="search_flights">
+        \\<atem:parameter name="city">Sanya</atem:parameter>
+        \\<atem:parameter name="limit">5</atem:parameter>
+        \\<atem:parameter name="direct">true</atem:parameter>
+        \\<atem:parameter name="tags">["beach","direct"]</atem:parameter>
+        \\</atem:invoke>
+        \\</atem:function_calls>
+    ;
+    const res = (try parse(allocator, raw, .muse_glimmer)) orelse return error.TestExpectedEqual;
+    defer res.deinit();
+    try std.testing.expectEqual(@as(usize, 1), res.calls.len);
+    try std.testing.expectEqualStrings("search_flights", res.calls[0].function.name);
+    try std.testing.expectEqualStrings(
+        "{\"city\":\"Sanya\",\"limit\":5,\"direct\":true,\"tags\":[\"beach\",\"direct\"]}",
+        res.calls[0].function.arguments,
+    );
 }
 
 /// Render a tool call in the native Qwen chat-template form:

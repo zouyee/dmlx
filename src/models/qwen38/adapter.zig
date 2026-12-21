@@ -29,6 +29,7 @@ const df2_nv = @import("../../metal_infer/dflash2_native.zig");
 const lora_merge = @import("../common/lora_merge.zig");
 const qwen38_vit = @import("../../vision/qwen38_vit.zig");
 const vision_host = @import("../common/qwen_vision_host.zig");
+const native_runner_mod = @import("native_runner.zig");
 const accept_gpu = @import("../../engine/accept_gpu.zig");
 const pthread = @cImport(@cInclude("pthread.h"));
 
@@ -3795,6 +3796,118 @@ pub const Qwen38VTableAdapter = struct {
     }
 };
 
+const qwen38_native_batch_ops = generation.NativeBatchOps{
+    .max_slots = 2,
+    .prefillSlot = &Qwen38NativeOnlyAdapter.prefillSlotNative,
+    .stepBatchSpeculative = &Qwen38NativeOnlyAdapter.stepBatchSpeculativeNative,
+    .releaseSlot = &Qwen38NativeOnlyAdapter.releaseSlotNative,
+};
+
+const qwen38_native_decode_ops = generation.NativeDecodeOps{
+    .reset = &Qwen38NativeOnlyAdapter.resetNative,
+    .forward = &Qwen38NativeOnlyAdapter.forwardNative,
+    .stepSpeculative = &Qwen38NativeOnlyAdapter.stepSpeculativeNative,
+    .batch = &qwen38_native_batch_ops,
+};
+
+const qwen38_native_only_lifecycle = generation.LifecycleOps{
+    .internal_cache = true,
+    .mlx_free = true,
+    .configureKvQuant = &Qwen38NativeOnlyAdapter.configureKvQuantFn,
+    .configureSpeculative = &Qwen38NativeOnlyAdapter.configureSpeculativeNative,
+};
+
+const Qwen38NativeOnlyAdapter = struct {
+    runner: *native_runner_mod.Qwen38NativeRunner,
+    allocator: std.mem.Allocator,
+    mu: pthread.pthread_mutex_t,
+
+    fn resetNative(raw: *anyopaque) anyerror!void {
+        const self: *Qwen38NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        return self.runner.reset();
+    }
+
+    fn forwardNative(raw: *anyopaque, tokens: []const u32, out_logits_f32: ?[]f32) anyerror!u32 {
+        const self: *Qwen38NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        return self.runner.forwardTokens(tokens, out_logits_f32);
+    }
+
+    fn stepSpeculativeNative(raw: *anyopaque, anchor_tok: u32, out_tokens: []u32) anyerror!usize {
+        const self: *Qwen38NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        return self.runner.stepSpeculative(anchor_tok, out_tokens);
+    }
+
+    fn prefillSlotNative(raw: *anyopaque, slot: usize, tokens: []const u32) anyerror!u32 {
+        const self: *Qwen38NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        return self.runner.prefillSlot(slot, tokens);
+    }
+
+    fn stepBatchSpeculativeNative(
+        raw: *anyopaque,
+        active_slots: []const usize,
+        anchors: []const u32,
+        out_tokens: [][8]u32,
+        out_counts: []usize,
+    ) anyerror!void {
+        const self: *Qwen38NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        return self.runner.stepBatchSpeculative(active_slots, anchors, out_tokens, out_counts);
+    }
+
+    fn releaseSlotNative(raw: *anyopaque, slot: usize) void {
+        const self: *Qwen38NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        self.runner.releaseSlot(slot);
+    }
+
+    fn configureSpeculativeNative(raw: *anyopaque, speculative_mtp: ?usize, max_seq_len: usize, io: std.Io) bool {
+        _ = max_seq_len;
+        _ = io;
+        const self: *Qwen38NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const depth = speculative_mtp orelse 7;
+        if (depth == 0) return false;
+        self.runner.spec.setMaxNodes(depth);
+        if (spec_common.resolveDrafterDir(self.allocator, "DMLX_QWEN38_DSPINE_DIR", "qwen3.8-27b-dspine", "Qwen3.8-27B-DSpine-b16") catch null) |dir_owned| {
+            defer self.allocator.free(dir_owned);
+            self.runner.enableDSpine(dir_owned, depth) catch |err| {
+                std.log.warn("[qwen38_native] DSpine drafter load failed at {s}: {}", .{ dir_owned, err });
+            };
+        }
+        return true;
+    }
+
+    fn configureKvQuantFn(raw: *anyopaque, bits: u8, group_size: usize) void {
+        _ = group_size;
+        const self: *Qwen38NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        self.runner.configureKvQuant(bits);
+    }
+
+    fn forwardCompat(_: *anyopaque, _: Array, _: ?Array, _: ?[]KVCacheStrategy) anyerror!Array {
+        return error.NativeDecodeOnly;
+    }
+
+    fn deinitFn(raw: *anyopaque, allocator: std.mem.Allocator) void {
+        const self: *Qwen38NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_destroy(&self.mu);
+        self.runner.deinit();
+        allocator.destroy(self);
+    }
+};
+
 pub fn load(
     allocator: std.mem.Allocator,
     config_json: []const u8,
@@ -3806,6 +3919,45 @@ pub fn load(
 ) anyerror!ModelVTable {
     _ = io;
     _ = smelt; // dense model — no expert streaming
+    const force_legacy = blk: {
+        if (std.c.getenv("DMLX_QWEN38_LEGACY_MLX")) |v| {
+            if (!std.mem.eql(u8, std.mem.span(v), "0")) break :blk true;
+        }
+        if (std.c.getenv("DMLX_QWEN38_NATIVE_ONLY")) |v| {
+            if (std.mem.eql(u8, std.mem.span(v), "0")) break :blk true;
+        }
+        break :blk false;
+    };
+    if (!force_legacy) {
+        const runner = try native_runner_mod.Qwen38NativeRunner.init(allocator, config_json, model_path);
+        errdefer runner.deinit();
+        const na = try allocator.create(Qwen38NativeOnlyAdapter);
+        na.* = .{
+            .runner = runner,
+            .allocator = allocator,
+            .mu = undefined,
+        };
+        _ = pthread.pthread_mutex_init(&na.mu, null);
+        std.log.info("[qwen38] Zero-MLX native Metal mode loaded (allocated={d} MiB, budget={d} MiB)", .{
+            runner.rt.allocatedBytes() >> 20,
+            runner.rt.budgetBytes() >> 20,
+        });
+        return ModelVTable{
+            .forward = &Qwen38NativeOnlyAdapter.forwardCompat,
+            .native_decode = &qwen38_native_decode_ops,
+            .lifecycle = &qwen38_native_only_lifecycle,
+            .deinit = &Qwen38NativeOnlyAdapter.deinitFn,
+            .config = ModelConfig{
+                .num_layers = runner.cfg.num_hidden_layers,
+                .num_kv_heads = runner.cfg.num_key_value_heads,
+                .head_dim = runner.cfg.head_dim,
+                .vocab_size = runner.cfg.vocab_size,
+                .hidden_size = runner.cfg.hidden_size,
+                .compress_ratios = &.{},
+            },
+            .ptr = na,
+        };
+    }
     const cfg_ptr = try allocator.create(qwen38_loader.Qwen38Config);
     errdefer allocator.destroy(cfg_ptr);
     cfg_ptr.* = try qwen38_loader.parseQwen38Config(allocator, config_json);
@@ -3886,6 +4038,7 @@ pub fn load(
         .embed = &Qwen38VTableAdapter.embedTokens,
         .mtp = &adapter.mtp_ops,
         .vision = &adapter.vision_ops,
+        .lifecycle = &generation.internal_cache_lifecycle,
         .deinit = &Qwen38VTableAdapter.deinitFn,
         .config = ModelConfig{
             .num_layers = cfg_ptr.num_hidden_layers,

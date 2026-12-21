@@ -18,40 +18,148 @@ const EagerContext = ops.EagerContext;
 pub const VadEvent = enum {
     none,
     speech_started,
+    /// Silence crossed `pause_prefetch_ms` (default 300 ms) while waiting for
+    /// final endpointing: caller may precompute AudioTower / prefill speculatively.
+    pause_prefetch,
     speech_stopped,
+};
+
+pub const BargeInVerdict = enum {
+    none,
+    /// Initial energy/speech burst (>= 100 ms): pause outgoing audio without
+    /// cancelling the turn yet so brief coughs/backchannels can resume cleanly.
+    pause,
+    /// Sustained user speech (>= 280 ms): confirm true barge-in and cancel turn.
+    confirm_cancel,
+    /// Burst subsided before confirmation: resume paused audio playback.
+    resume_playback,
 };
 
 pub const VadConfig = struct {
     sample_rate: u32 = 24000,
     start_rms: f32 = 0.022,
     hold_rms: f32 = 0.008,
+    pause_prefetch_ms: u32 = 300,
     min_silence_ms: u32 = 650,
     min_speech_ms: u32 = 250,
     barge_in_rms: f32 = 0.035,
-    barge_in_min_ms: u32 = 100,
+    barge_in_pause_ms: u32 = 100,
+    barge_in_confirm_ms: u32 = 280,
+    barge_in_resume_silence_ms: u32 = 160,
     silero_threshold: f32 = 0.5,
+    /// Reject utterances whose peak RMS is more than 6 dB (0.5x) below the
+    /// previous accepted user utterance (background conversation suppression).
+    background_reject_ratio: f32 = 0.5,
 };
 
-/// Hysteresis energy VAD + sustained barge-in detector.
+/// 7-tap Hamming-windowed sinc low-pass FIR (fc = 7.5 kHz @ 24 kHz, normalized
+/// sum = 1.0) applied before 24 kHz -> 16 kHz decimation to prevent aliasing.
+pub const fir_24k_to_16k = [7]f32{
+    -0.015641,
+    0.056213,
+    0.268128,
+    0.382600,
+    0.268128,
+    0.056213,
+    -0.015641,
+};
+
+/// Anti-aliased 24 kHz -> 16 kHz (or passthrough 16 kHz) PCM16-LE -> f32 converter.
+pub fn resamplePcm16To16kF32(
+    allocator: std.mem.Allocator,
+    pcm16_le: []const u8,
+    input_sample_rate: u32,
+    out: *std.ArrayList(f32),
+) !void {
+    const n_in = pcm16_le.len / 2;
+    if (n_in == 0) return;
+
+    if (input_sample_rate == 16000) {
+        try out.ensureUnusedCapacity(allocator, n_in);
+        for (0..n_in) |i| {
+            const smp = std.mem.readInt(i16, pcm16_le[i * 2 ..][0..2], .little);
+            out.appendAssumeCapacity(@as(f32, @floatFromInt(smp)) / 32768.0);
+        }
+        return;
+    }
+
+    // Apply 7-tap low-pass FIR at input rate (24 kHz), then linear 3:2 decimation.
+    const n_out = (n_in * 2) / 3;
+    try out.ensureUnusedCapacity(allocator, n_out);
+    for (0..n_out) |i| {
+        const pos_f = @as(f32, @floatFromInt(i)) * 1.5;
+        const idx0: usize = @intFromFloat(@floor(pos_f));
+        const frac = pos_f - @as(f32, @floatFromInt(idx0));
+        const idx1 = @min(idx0 + 1, n_in - 1);
+        const s0 = firAt(pcm16_le, n_in, idx0);
+        const s1 = firAt(pcm16_le, n_in, idx1);
+        out.appendAssumeCapacity(s0 + (s1 - s0) * frac);
+    }
+}
+
+fn firAt(pcm16_le: []const u8, n_in: usize, center: usize) f32 {
+    var acc: f32 = 0.0;
+    inline for (fir_24k_to_16k, 0..) |coeff, tap| {
+        const signed_idx: isize = @as(isize, @intCast(center)) + @as(isize, @intCast(tap)) - 3;
+        const clamped: usize = @intCast(std.math.clamp(signed_idx, 0, @as(isize, @intCast(n_in - 1))));
+        const smp = std.mem.readInt(i16, pcm16_le[clamped * 2 ..][0..2], .little);
+        acc += coeff * (@as(f32, @floatFromInt(smp)) / 32768.0);
+    }
+    return acc;
+}
+
+/// Hysteresis energy VAD + two-stage false-barge-in recovery + -6 dB background filter.
+/// Uses sample-exact accumulators so sub-millisecond chunks never truncate to 0 ms.
 pub const EnergyVad = struct {
     cfg: VadConfig = .{},
     speaking: bool = false,
-    speech_ms: u32 = 0,
-    silence_ms: u32 = 0,
-    barge_in_ms: u32 = 0,
+    speech_samples: u64 = 0,
+    silence_samples: u64 = 0,
+    prefetch_fired: bool = false,
+    utterance_peak_rms: f32 = 0.0,
+    last_utterance_peak_rms: f32 = 0.0,
+    barge_in_samples: u64 = 0,
+    barge_in_paused: bool = false,
+    barge_in_quiet_samples: u64 = 0,
+
+    fn effectiveSampleRate(self: *const EnergyVad) u64 {
+        return if (self.cfg.sample_rate > 0) @as(u64, self.cfg.sample_rate) else 24000;
+    }
+
+    fn msToSamples(self: *const EnergyVad, ms: u32) u64 {
+        return (@as(u64, ms) * self.effectiveSampleRate()) / 1000;
+    }
 
     pub fn reset(self: *EnergyVad) void {
         self.speaking = false;
-        self.speech_ms = 0;
-        self.silence_ms = 0;
-        self.barge_in_ms = 0;
+        self.speech_samples = 0;
+        self.silence_samples = 0;
+        self.prefetch_fired = false;
+        self.utterance_peak_rms = 0.0;
+        self.barge_in_samples = 0;
+        self.barge_in_paused = false;
+        self.barge_in_quiet_samples = 0;
     }
 
     pub fn computeRmsPcm16(pcm16_le: []const u8) f32 {
         const n_samples = pcm16_le.len / 2;
         if (n_samples == 0) return 0.0;
-        var sum_sq: f64 = 0.0;
-        for (0..n_samples) |i| {
+        const Vec8 = @Vector(8, f32);
+        const inv_scale: Vec8 = @splat(1.0 / 32768.0);
+        var acc_v: Vec8 = @splat(0.0);
+        var i: usize = 0;
+        while (i + 8 <= n_samples) : (i += 8) {
+            var tmp: [8]f32 = undefined;
+            inline for (0..8) |k| {
+                const s = std.mem.readInt(i16, pcm16_le[(i + k) * 2 ..][0..2], .little);
+                tmp[k] = @floatFromInt(s);
+            }
+            const v: Vec8 = tmp;
+            const scaled = v * inv_scale;
+            acc_v += scaled * scaled;
+        }
+        var sum_sq: f64 = @reduce(.Add, acc_v);
+        while (i < n_samples) : (i += 1) {
             const s = std.mem.readInt(i16, pcm16_le[i * 2 ..][0..2], .little);
             const f = @as(f64, @floatFromInt(s)) / 32768.0;
             sum_sq += f * f;
@@ -59,56 +167,106 @@ pub const EnergyVad = struct {
         return @floatCast(@sqrt(sum_sq / @as(f64, @floatFromInt(n_samples))));
     }
 
-    /// Feed one PCM16 chunk and return whether speech started or stopped.
+    fn isBackgroundSpeech(self: *const EnergyVad) bool {
+        if (self.last_utterance_peak_rms <= 0.0 or self.cfg.background_reject_ratio <= 0.0) return false;
+        return self.utterance_peak_rms < self.last_utterance_peak_rms * self.cfg.background_reject_ratio;
+    }
+
+    /// Feed one PCM16 chunk and return speech_started / pause_prefetch / speech_stopped.
     pub fn feedPcm16(self: *EnergyVad, pcm16_le: []const u8) VadEvent {
-        const n_samples = pcm16_le.len / 2;
+        const n_samples: u64 = pcm16_le.len / 2;
         if (n_samples == 0) return .none;
-        const chunk_ms: u32 = @intCast((n_samples * 1000) / self.cfg.sample_rate);
         const rms = computeRmsPcm16(pcm16_le);
 
         if (!self.speaking) {
             if (rms >= self.cfg.start_rms) {
                 self.speaking = true;
-                self.speech_ms = chunk_ms;
-                self.silence_ms = 0;
+                self.speech_samples = n_samples;
+                self.silence_samples = 0;
+                self.prefetch_fired = false;
+                self.utterance_peak_rms = rms;
                 return .speech_started;
             }
             return .none;
         }
 
         if (rms >= self.cfg.hold_rms) {
-            self.speech_ms += chunk_ms;
-            self.silence_ms = 0;
+            self.speech_samples += n_samples;
+            self.silence_samples = 0;
+            self.prefetch_fired = false;
+            if (rms > self.utterance_peak_rms) self.utterance_peak_rms = rms;
             return .none;
         }
 
-        self.silence_ms += chunk_ms;
-        if (self.silence_ms >= self.cfg.min_silence_ms) {
+        self.silence_samples += n_samples;
+        if (self.silence_samples >= self.msToSamples(self.cfg.min_silence_ms)) {
             self.speaking = false;
-            self.silence_ms = 0;
-            const had_enough = self.speech_ms >= self.cfg.min_speech_ms;
-            self.speech_ms = 0;
-            return if (had_enough) .speech_stopped else .none;
+            self.silence_samples = 0;
+            self.prefetch_fired = false;
+            const had_enough = self.speech_samples >= self.msToSamples(self.cfg.min_speech_ms);
+            const bg_rejected = self.isBackgroundSpeech();
+            const peak = self.utterance_peak_rms;
+            self.speech_samples = 0;
+            self.utterance_peak_rms = 0.0;
+            if (had_enough and !bg_rejected) {
+                self.last_utterance_peak_rms = if (self.last_utterance_peak_rms == 0.0)
+                    peak
+                else
+                    0.7 * self.last_utterance_peak_rms + 0.3 * peak;
+                return .speech_stopped;
+            }
+            return .none;
+        }
+
+        if (!self.prefetch_fired and
+            self.speech_samples >= self.msToSamples(self.cfg.min_speech_ms) and
+            self.silence_samples >= self.msToSamples(self.cfg.pause_prefetch_ms) and
+            !self.isBackgroundSpeech())
+        {
+            self.prefetch_fired = true;
+            return .pause_prefetch;
         }
         return .none;
     }
 
-    /// Detect sustained user speech during assistant playback (hardware AEC active).
-    pub fn checkBargeIn(self: *EnergyVad, pcm16_le: []const u8) bool {
-        const n_samples = pcm16_le.len / 2;
-        if (n_samples == 0) return false;
-        const chunk_ms: u32 = @intCast((n_samples * 1000) / self.cfg.sample_rate);
+    /// Two-stage barge-in detector: pauses audio on initial burst (>= 100 ms),
+    /// confirms cancel on sustained speech (>= 280 ms), or resumes playback if
+    /// the burst subsides before confirmation (false barge-in recovery).
+    pub fn checkBargeInVerdict(self: *EnergyVad, pcm16_le: []const u8) BargeInVerdict {
+        const n_samples: u64 = pcm16_le.len / 2;
+        if (n_samples == 0) return .none;
         const rms = computeRmsPcm16(pcm16_le);
         if (rms >= self.cfg.barge_in_rms) {
-            self.barge_in_ms += chunk_ms;
-            if (self.barge_in_ms >= self.cfg.barge_in_min_ms) {
-                self.barge_in_ms = 0;
-                return true;
+            self.barge_in_samples += n_samples;
+            self.barge_in_quiet_samples = 0;
+            if (self.barge_in_samples >= self.msToSamples(self.cfg.barge_in_confirm_ms)) {
+                self.barge_in_samples = 0;
+                self.barge_in_paused = false;
+                return .confirm_cancel;
             }
-        } else {
-            self.barge_in_ms = 0;
+            if (!self.barge_in_paused and self.barge_in_samples >= self.msToSamples(self.cfg.barge_in_pause_ms)) {
+                self.barge_in_paused = true;
+                return .pause;
+            }
+            return .none;
         }
-        return false;
+
+        if (self.barge_in_paused) {
+            self.barge_in_quiet_samples += n_samples;
+            if (self.barge_in_quiet_samples >= self.msToSamples(self.cfg.barge_in_resume_silence_ms)) {
+                self.barge_in_samples = 0;
+                self.barge_in_paused = false;
+                self.barge_in_quiet_samples = 0;
+                return .resume_playback;
+            }
+            return .none;
+        }
+        self.barge_in_samples = 0;
+        return .none;
+    }
+
+    pub fn checkBargeIn(self: *EnergyVad, pcm16_le: []const u8) bool {
+        return self.checkBargeInVerdict(pcm16_le) == .confirm_cancel;
     }
 };
 
@@ -254,7 +412,7 @@ pub const SileroVad = struct {
         var added = try ops.add(ctx, conv, b);
         if (!apply_relu) return added;
         defer added.deinit();
-        var zero = try Array.fromScalar(f32, 0.0);
+        var zero = try Array.scalar(ctx.allocator, f32, 0.0);
         defer zero.deinit();
         var out_raw = c.c.mlx_array_new();
         try c.check(c.c.mlx_maximum(&out_raw, added.inner, zero.inner, ctx.stream.inner));
@@ -397,7 +555,7 @@ pub const SileroVad = struct {
 
         var h_cat = try shape_mod.concatenateAxis(ctx, h_steps, 0);
         defer h_cat.deinit();
-        var zero = try Array.fromScalar(f32, 0.0);
+        var zero = try Array.scalar(ctx.allocator, f32, 0.0);
         defer zero.deinit();
         var h_relu_raw = c.c.mlx_array_new();
         try c.check(c.c.mlx_maximum(&h_relu_raw, h_cat.inner, zero.inner, ctx.stream.inner));
@@ -485,15 +643,10 @@ pub const VoiceActivityDetector = struct {
 
     pub fn feedPcm16(self: *VoiceActivityDetector, pcm16_le: []const u8) VadEvent {
         if (self.silero) |*s| {
-            // Linearly downsample 24 kHz -> 16 kHz (3:2) and run 512-sample Silero chunks.
-            const n_in = pcm16_le.len / 2;
-            if (n_in == 0) return .none;
-            const n_out = (n_in * 2) / 3;
-            for (0..n_out) |i| {
-                const src_idx = @min((i * 3) / 2, n_in - 1);
-                const smp = std.mem.readInt(i16, pcm16_le[src_idx * 2 ..][0..2], .little);
-                s.pending_16k.append(s.allocator, @as(f32, @floatFromInt(smp)) / 32768.0) catch return self.energy.feedPcm16(pcm16_le);
-            }
+            const rms = EnergyVad.computeRmsPcm16(pcm16_le);
+            resamplePcm16To16kF32(s.allocator, pcm16_le, self.energy.cfg.sample_rate, &s.pending_16k) catch
+                return self.energy.feedPcm16(pcm16_le);
+
             var last_ev: VadEvent = .none;
             while (s.pending_16k.items.len >= SileroVad.chunk_samples) {
                 const prob = s.predictChunk16k(s.pending_16k.items[0..SileroVad.chunk_samples]) catch {
@@ -505,26 +658,47 @@ pub const VoiceActivityDetector = struct {
                 }
                 s.pending_16k.shrinkRetainingCapacity(rem);
 
-                const chunk_ms: u32 = 32; // 512 / 16000 = 32 ms
+                const chunk_samples: u64 = self.energy.msToSamples(32); // 512 / 16000 = 32 ms
                 const is_speech = prob >= self.energy.cfg.silero_threshold;
                 if (!self.energy.speaking) {
                     if (is_speech) {
                         self.energy.speaking = true;
-                        self.energy.speech_ms = chunk_ms;
-                        self.energy.silence_ms = 0;
+                        self.energy.speech_samples = chunk_samples;
+                        self.energy.silence_samples = 0;
+                        self.energy.prefetch_fired = false;
+                        self.energy.utterance_peak_rms = rms;
                         last_ev = .speech_started;
                     }
                 } else if (is_speech) {
-                    self.energy.speech_ms += chunk_ms;
-                    self.energy.silence_ms = 0;
+                    self.energy.speech_samples += chunk_samples;
+                    self.energy.silence_samples = 0;
+                    self.energy.prefetch_fired = false;
+                    if (rms > self.energy.utterance_peak_rms) self.energy.utterance_peak_rms = rms;
                 } else {
-                    self.energy.silence_ms += chunk_ms;
-                    if (self.energy.silence_ms >= self.energy.cfg.min_silence_ms) {
+                    self.energy.silence_samples += chunk_samples;
+                    if (self.energy.silence_samples >= self.energy.msToSamples(self.energy.cfg.min_silence_ms)) {
                         self.energy.speaking = false;
-                        self.energy.silence_ms = 0;
-                        const had_enough = self.energy.speech_ms >= self.energy.cfg.min_speech_ms;
-                        self.energy.speech_ms = 0;
-                        if (had_enough) last_ev = .speech_stopped;
+                        self.energy.silence_samples = 0;
+                        self.energy.prefetch_fired = false;
+                        const had_enough = self.energy.speech_samples >= self.energy.msToSamples(self.energy.cfg.min_speech_ms);
+                        const bg_rejected = self.energy.isBackgroundSpeech();
+                        const peak = self.energy.utterance_peak_rms;
+                        self.energy.speech_samples = 0;
+                        self.energy.utterance_peak_rms = 0.0;
+                        if (had_enough and !bg_rejected) {
+                            self.energy.last_utterance_peak_rms = if (self.energy.last_utterance_peak_rms == 0.0)
+                                peak
+                            else
+                                0.7 * self.energy.last_utterance_peak_rms + 0.3 * peak;
+                            last_ev = .speech_stopped;
+                        }
+                    } else if (!self.energy.prefetch_fired and
+                        self.energy.speech_samples >= self.energy.msToSamples(self.energy.cfg.min_speech_ms) and
+                        self.energy.silence_samples >= self.energy.msToSamples(self.energy.cfg.pause_prefetch_ms) and
+                        !self.energy.isBackgroundSpeech())
+                    {
+                        self.energy.prefetch_fired = true;
+                        last_ev = .pause_prefetch;
                     }
                 }
             }
@@ -533,21 +707,99 @@ pub const VoiceActivityDetector = struct {
         return self.energy.feedPcm16(pcm16_le);
     }
 
+    pub fn checkBargeInVerdict(self: *VoiceActivityDetector, pcm16_le: []const u8) BargeInVerdict {
+        return self.energy.checkBargeInVerdict(pcm16_le);
+    }
+
     pub fn checkBargeIn(self: *VoiceActivityDetector, pcm16_le: []const u8) bool {
         return self.energy.checkBargeIn(pcm16_le);
     }
 };
 
-test "EnergyVad hysteresis start, hold, and silence stop" {
-    var vad = EnergyVad{ .cfg = .{ .sample_rate = 1000, .min_silence_ms = 200, .min_speech_ms = 100 } };
-    var loud: [200]u8 = undefined; // 100 samples = 100 ms
-    var quiet: [200]u8 = .{0} ** 200;
+test "EnergyVad hysteresis, pause_prefetch, -6 dB background rejection, and false barge-in recovery" {
+    var vad = EnergyVad{ .cfg = .{
+        .sample_rate = 1000,
+        .pause_prefetch_ms = 100,
+        .min_silence_ms = 200,
+        .min_speech_ms = 100,
+    } };
+    var loud: [200]u8 = undefined; // 100 ms @ 1 kHz
+    var bg_quiet: [200]u8 = undefined; // >6 dB quieter than `loud` (but still above start_rms)
+    var silence: [200]u8 = .{0} ** 200;
     for (0..100) |i| {
-        std.mem.writeInt(i16, loud[i * 2 ..][0..2], 2000, .little);
+        std.mem.writeInt(i16, loud[i * 2 ..][0..2], 4000, .little);
+        std.mem.writeInt(i16, bg_quiet[i * 2 ..][0..2], 1200, .little);
     }
 
-    try std.testing.expectEqual(VadEvent.none, vad.feedPcm16(&quiet));
+    // 1. Normal utterance: speech_started -> pause_prefetch (100 ms) -> speech_stopped (200 ms).
+    try std.testing.expectEqual(VadEvent.none, vad.feedPcm16(&silence));
     try std.testing.expectEqual(VadEvent.speech_started, vad.feedPcm16(&loud));
-    try std.testing.expectEqual(VadEvent.none, vad.feedPcm16(&quiet));
-    try std.testing.expectEqual(VadEvent.speech_stopped, vad.feedPcm16(&quiet));
+    try std.testing.expectEqual(VadEvent.pause_prefetch, vad.feedPcm16(&silence));
+    try std.testing.expectEqual(VadEvent.speech_stopped, vad.feedPcm16(&silence));
+
+    // 2. Background speech >6 dB quieter than previous user utterance is suppressed.
+    try std.testing.expectEqual(VadEvent.speech_started, vad.feedPcm16(&bg_quiet));
+    try std.testing.expectEqual(VadEvent.none, vad.feedPcm16(&silence));
+    try std.testing.expectEqual(VadEvent.none, vad.feedPcm16(&silence));
+
+    // 3. False barge-in recovery: brief 100 ms burst pauses, silence resumes; sustained 300 ms confirms cancel.
+    try std.testing.expectEqual(BargeInVerdict.pause, vad.checkBargeInVerdict(&loud));
+    try std.testing.expectEqual(BargeInVerdict.none, vad.checkBargeInVerdict(&silence));
+    try std.testing.expectEqual(BargeInVerdict.resume_playback, vad.checkBargeInVerdict(&silence));
+
+    try std.testing.expectEqual(BargeInVerdict.pause, vad.checkBargeInVerdict(&loud));
+    try std.testing.expectEqual(BargeInVerdict.none, vad.checkBargeInVerdict(&loud));
+    try std.testing.expectEqual(BargeInVerdict.confirm_cancel, vad.checkBargeInVerdict(&loud));
+}
+
+test "resamplePcm16To16kF32 anti-aliases 24kHz and passes through 16kHz" {
+    const allocator = std.testing.allocator;
+    var pcm24: [240 * 2]u8 = undefined; // 240 samples @ 24 kHz -> 160 samples @ 16 kHz
+    for (0..240) |i| {
+        // Nyquist alternating tone (+1/-1 at 12 kHz) should be strongly attenuated by low-pass FIR.
+        const s: i16 = if (i % 2 == 0) 16000 else -16000;
+        std.mem.writeInt(i16, pcm24[i * 2 ..][0..2], s, .little);
+    }
+    var out = std.ArrayList(f32).empty;
+    defer out.deinit(allocator);
+    try resamplePcm16To16kF32(allocator, &pcm24, 24000, &out);
+    try std.testing.expectEqual(@as(usize, 160), out.items.len);
+    var max_abs: f32 = 0.0;
+    for (out.items[8..152]) |v| max_abs = @max(max_abs, @abs(v));
+    try std.testing.expect(max_abs < 0.08); // >15 dB attenuation of 12 kHz alias tone
+
+    // 16 kHz passthrough keeps exact length.
+    out.clearRetainingCapacity();
+    try resamplePcm16To16kF32(allocator, &pcm24, 16000, &out);
+    try std.testing.expectEqual(@as(usize, 240), out.items.len);
+}
+
+test "EnergyVad handles sub-ms chunks without truncation and guards sample_rate=0" {
+    var vad = EnergyVad{
+        .cfg = .{
+            .sample_rate = 0, // malformed client input must safely fall back to 24 kHz
+            .min_speech_ms = 20,
+            .min_silence_ms = 20,
+            .pause_prefetch_ms = 10,
+        },
+    };
+    // 16 samples @ 24 kHz = 0.67 ms (would truncate to 0 ms under integer ms division).
+    var tiny_loud: [16 * 2]u8 = undefined;
+    var tiny_quiet: [16 * 2]u8 = [_]u8{0} ** (16 * 2);
+    for (0..16) |i| std.mem.writeInt(i16, tiny_loud[i * 2 ..][0..2], 8000, .little);
+
+    var started = false;
+    for (0..40) |_| {
+        if (vad.feedPcm16(&tiny_loud) == .speech_started) started = true;
+    }
+    try std.testing.expect(started);
+
+    var stopped = false;
+    for (0..40) |_| {
+        if (vad.feedPcm16(&tiny_quiet) == .speech_stopped) {
+            stopped = true;
+            break;
+        }
+    }
+    try std.testing.expect(stopped);
 }

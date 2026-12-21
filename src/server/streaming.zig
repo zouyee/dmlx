@@ -18,7 +18,7 @@ const openai_mod = @import("openai.zig");
 const tool_calling_mod = @import("../tool_calling.zig");
 const metrics_mod = @import("metrics.zig");
 const sse_mod = @import("sse.zig");
-const inkling_output = @import("inkling_output.zig");
+const structured_output = @import("structured_output.zig");
 const ChatCompletionRequest = openai_mod.ChatCompletionRequest;
 const SSEWriter = sse_mod.SSEWriter;
 const writeSSEHeaders = sse_mod.writeSSEHeaders;
@@ -154,6 +154,7 @@ pub fn handleStreamingCompletion(
         .qwen => "<tool_call>",
         .llama => "<|python_tag|>",
         .deepseek => "<|tool|>",
+        .muse_glimmer => "<atem:function_calls>",
         .inkling, .unknown => null,
     } else null;
     const buffer_for_tools = tool_system != null;
@@ -176,11 +177,11 @@ pub fn handleStreamingCompletion(
     var think_tail = std.ArrayList(u8).empty;
     defer think_tail.deinit(allocator);
 
-    // Inkling: structural markers delimit thinking, text and tool blocks,
-    // so reasoning and content stream live in every mode and only the
-    // invoke blocks are held for tool_calls.
-    var inkling: ?inkling_output.Splitter = if (tool_family == .inkling) inkling_output.Splitter.init(allocator) else null;
-    defer if (inkling) |*sp| sp.deinit();
+    // Structured multi-channel models (Inkling / Muse Glimmer): markers delimit
+    // thinking, text, and tool blocks so reasoning and content stream live and
+    // only tool blocks are held for tool_calls.
+    var structured = structured_output.StructuredSplitter.initForFamily(allocator, tool_family);
+    defer if (structured) |*sp| sp.deinit();
 
     while (true) {
         const event = req_state.completion.waitForToken(io) catch {
@@ -194,13 +195,13 @@ pub fn handleStreamingCompletion(
         if (event) |e| {
             defer if (e.token_text.len > 0) allocator.free(e.token_text);
             var text: []const u8 = e.token_text;
-            if (inkling) |*sp| {
+            if (structured) |*sp| {
                 if (ka_running) {
                     stop_keepalive.store(true, .release);
                     ka_future.cancel(io);
                     ka_running = false;
                 }
-                streamInklingEvent(allocator, &sse, sp, e, completion_id, created, req.model, tool_system != null, include_usage, prompt_tokens.len, if (e.is_final) req_state.finalTokenCount(io) else 0, if (e.is_final) req_state.cached_prompt_tokens else 0) catch {
+                streamStructuredEvent(allocator, &sse, sp, e, completion_id, created, req.model, tool_system != null, include_usage, prompt_tokens.len, if (e.is_final) req_state.finalTokenCount(io) else 0, if (e.is_final) req_state.cached_prompt_tokens else 0) catch {
                     abortStream(io, req_state, allocator);
                     return;
                 };
@@ -506,13 +507,13 @@ fn sendContentChunk(
     try sse.sendEvent(chunk);
 }
 
-/// Feed one engine event through the Inkling splitter and send the new
-/// reasoning/content deltas; on the final event also send tool_calls (or the
-/// unparsed invoke text), the finish chunk, usage and [DONE].
-fn streamInklingEvent(
+/// Feed one engine event through a structured multi-channel splitter (Inkling
+/// or Muse Glimmer) and stream reasoning/content deltas; on the final event
+/// also emit parsed `tool_calls`, the finish chunk, usage, and `[DONE]`.
+fn streamStructuredEvent(
     allocator: std.mem.Allocator,
     sse: *sse_mod.SSEWriter,
-    sp: *inkling_output.Splitter,
+    sp: *structured_output.StructuredSplitter,
     e: engine.TokenEvent,
     completion_id: u64,
     created: u64,
@@ -523,20 +524,23 @@ fn streamInklingEvent(
     completion_tokens: usize,
     cached_tokens: usize,
 ) !void {
-    const r0 = sp.reasoning.items.len;
-    const c0 = sp.content.items.len;
+    const r0 = sp.reasoning().len;
+    const c0 = sp.content().len;
     try sp.feed(e.token_text);
     if (e.is_final) try sp.finish();
-    if (sp.reasoning.items.len > r0) try sendReasoningChunk(sse, allocator, completion_id, created, model, sp.reasoning.items[r0..]);
-    if (sp.content.items.len > c0) try sendContentChunk(sse, allocator, completion_id, created, model, sp.content.items[c0..], null);
+    const r = sp.reasoning();
+    const cont = sp.content();
+    if (r.len > r0) try sendReasoningChunk(sse, allocator, completion_id, created, model, r[r0..]);
+    if (cont.len > c0) try sendContentChunk(sse, allocator, completion_id, created, model, cont[c0..], null);
     if (!e.is_final) return;
     const finish: []const u8 = if (e.finish_reason) |fr| switch (fr) {
         .stop, .error_ => "stop",
         .length => "length",
     } else "stop";
     var sent_calls = false;
-    if (tool_mode and sp.tool.items.len > 0) {
-        if (try tool_calling_mod.parse(allocator, sp.tool.items, .inkling)) |pr| {
+    const tool_items = sp.tool();
+    if (tool_mode and tool_items.len > 0) {
+        if (try tool_calling_mod.parse(allocator, tool_items, sp.family())) |pr| {
             defer pr.deinit();
             const calls_json = try openai_mod.formatToolCallsDeltaJson(allocator, pr.calls);
             defer allocator.free(calls_json);
@@ -549,7 +553,7 @@ fn streamInklingEvent(
         }
     }
     if (!sent_calls) {
-        if (sp.tool.items.len > 0) try sendContentChunk(sse, allocator, completion_id, created, model, sp.tool.items, null);
+        if (tool_items.len > 0) try sendContentChunk(sse, allocator, completion_id, created, model, tool_items, null);
         try sendContentChunk(sse, allocator, completion_id, created, model, "", finish);
     }
     if (include_usage) try sendUsageChunk(sse, allocator, completion_id, created, model, prompt_tokens, completion_tokens, cached_tokens);

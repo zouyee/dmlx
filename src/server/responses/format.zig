@@ -332,6 +332,27 @@ pub fn textDonePayload(allocator: std.mem.Allocator, resp_id: []const u8, msg_id
     , .{ resp_id, msg_id, escaped_full.items });
 }
 
+/// `response.function_call_arguments.done` signaling completion of a tool
+/// call's serialized JSON arguments before `response.output_item.done`.
+pub fn functionCallArgumentsDonePayload(
+    allocator: std.mem.Allocator,
+    resp_id: []const u8,
+    item_id: []const u8,
+    output_index: usize,
+    name: []const u8,
+    arguments: []const u8,
+) ![]u8 {
+    var esc_name = std.ArrayList(u8).empty;
+    defer esc_name.deinit(allocator);
+    try jsonEscapeInto(&esc_name, allocator, name);
+    var esc_args = std.ArrayList(u8).empty;
+    defer esc_args.deinit(allocator);
+    try jsonEscapeInto(&esc_args, allocator, arguments);
+    return std.fmt.allocPrint(allocator,
+        \\{{"type":"response.function_call_arguments.done","response_id":"{s}","item_id":"{s}","output_index":{d},"name":"{s}","arguments":"{s}"}}
+    , .{ resp_id, item_id, output_index, esc_name.items, esc_args.items });
+}
+
 /// `response.output_item.done` carrying a complete output item JSON object
 /// (built by appendMessageItem / appendFunctionCallItem).
 pub fn itemDonePayload(allocator: std.mem.Allocator, resp_id: []const u8, item_json: []const u8, output_index: usize) ![]u8 {

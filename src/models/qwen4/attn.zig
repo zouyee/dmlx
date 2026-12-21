@@ -44,6 +44,9 @@ const getS1Arr = @import("gdn.zig").getS1Arr;
 // ---------------------------------------------------------------------------
 
 var qwen4_kv_bits_cached: i8 = -1;
+pub fn setKvBits(bits: u8) void {
+    qwen4_kv_bits_cached = if (bits == 8) 1 else 0;
+}
 pub fn useQ8Kv() bool {
     if (qwen4_kv_bits_cached < 0) {
         qwen4_kv_bits_cached = if (std.c.getenv("DMLX_QWEN4_KV_BITS")) |v|
@@ -612,8 +615,9 @@ pub const Qwen4FullAttn = struct {
             }
             const q_d = @divExact(self.head_dim, 4);
             const g_d = @divExact(self.head_dim, 64);
-            if (state.k_q == null or need > state.kv_cap) {
-                var new_cap: i32 = if (state.kv_cap == 0) 1024 else state.kv_cap * 2;
+            const actual_cap: i32 = if (state.k_q) |kq_arr| kq_arr.shape()[2] else 0;
+            if (state.k_q == null or need > actual_cap) {
+                var new_cap: i32 = if (actual_cap == 0) 1024 else actual_cap * 2;
                 while (new_cap < need) new_cap *= 2;
                 var nkq = try Array.zeros(allocator, &[_]i32{ 1, self.n_kv_heads, new_cap, q_d }, kq.data.dtype());
                 errdefer nkq.deinit();

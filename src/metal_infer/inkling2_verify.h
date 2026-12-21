@@ -130,6 +130,7 @@ typedef struct {
     Ink2TensorView message_input_query_f32; // [12, 4, H] f32
     Ink2Q4View lm_head;                  // [vocab_size, H] affine 4-bit GS=64
     const Ink2LayerDesc *layers;         // [num_physical_layers]
+    void *runtime;                       // optional DmlxMetalRuntime*: reuse device/queue
 } Ink2ModelDesc;
 
 typedef struct {
@@ -149,6 +150,14 @@ typedef struct {
     size_t prefix_nbytes;
     int32_t prefix_len;
     int32_t prefix_cap;
+    // Optional MLX affine8_g64 global KV layout: k_slab/v_slab hold uchar[NKV, cap, 128]
+    // and scales/biases hold bf16[NKV, cap, 2] (head_dim=128, group_size=64).
+    int32_t is_affine8;
+    void *k_scales_ptr;
+    void *k_biases_ptr;
+    void *v_scales_ptr;
+    void *v_biases_ptr;
+    size_t sb_nbytes;
 } Ink2VisitStateView;
 
 typedef struct {
@@ -163,7 +172,7 @@ typedef struct {
     void *logits_f32;      // [L, unpadded_vocab_size] f32 (host-readable shared MTLBuffer)
     void *hidden_bf16;     // [L, H] bf16 (final_output)
     void *tap_bf16;        // [L, num_taps * H] bf16 (concatenated on last dim)
-    int32_t argmax_ids[8]; // valid when compute_argmax == 1
+    int32_t argmax_ids[16]; // valid when compute_argmax == 1
     double gpu_ms;
 } Ink2VerifyOutputs;
 
@@ -207,6 +216,25 @@ int inkling2_native_verify_tree_pair(
     Ink2VerifyOutputs *out
 );
 
+typedef struct {
+    const uint32_t *token_ids;         // [L]
+    const int32_t *parents;            // [L], parents[0] == -1
+    int32_t L;                         // 1..8
+    const Ink2VisitStateView *visits;  // [48]
+} Ink2BatchSlotInput;
+
+typedef struct {
+    const Ink2BatchSlotInput *slots;   // [num_slots]
+    int32_t num_slots;                 // 1..4 (sum(L) <= 8)
+    int32_t compute_argmax;            // 1 = compute greedy argmax[sum(L)] inside same CB
+} Ink2BatchVerifyInputs;
+
+int inkling2_native_verify_tree_batch(
+    Ink2NativeEngine *eng,
+    const Ink2BatchVerifyInputs *in,
+    Ink2VerifyOutputs *out
+);
+
 int inkling2_native_sample_logits(
     Ink2NativeEngine *eng,
     int32_t L,
@@ -236,6 +264,18 @@ int inkling2_native_commit_tree_pair(
 );
 
 typedef struct {
+    const int32_t *path;               // [path_len] local to this slot (0..L_s-1)
+    int32_t path_len;                  // 1..L_s
+    const Ink2VisitStateView *visits;  // [48]
+} Ink2BatchCommitSlot;
+
+int inkling2_native_commit_tree_batch(
+    Ink2NativeEngine *eng,
+    const Ink2BatchCommitSlot *slots,
+    int32_t num_slots
+);
+
+typedef struct {
     const uint32_t *token_ids;        // [S]
     int32_t S;                        // 1..64
     int32_t compute_logits;           // 1 = compute last-token f32 logits + hidden
@@ -258,6 +298,8 @@ int inkling2_native_prefill_chunk(
     const Ink2PrefillInputs *in,
     Ink2PrefillOutputs *out
 );
+
+void inkling2_native_attach_ane(Ink2NativeEngine *eng, void *ane_qrg, void *ane_out);
 
 #ifdef __cplusplus
 }

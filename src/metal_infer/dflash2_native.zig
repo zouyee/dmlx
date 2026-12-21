@@ -81,6 +81,7 @@ pub const DFlash2ModelDesc = extern struct {
     layers: [*]const DFlash2LayerDesc,
     shared_verify_eng: ?*q38_nv.Qwen38NativeEngine,
     dspine_bridge: DSpineBridgeDesc = .{},
+    runtime: ?*anyopaque = null,
 };
 
 pub const DFlash2RingLayerView = extern struct {
@@ -151,6 +152,19 @@ pub extern "c" fn dflash2_native_observe_decode_batch(
     batch_size: i32,
 ) c_int;
 
+pub extern "c" fn dflash2_native_observe_prefill(
+    eng: *DFlash2NativeEngine,
+    tap_bf16: *const anyopaque,
+    tap_rows_total: i32,
+    start_row: i32,
+    count: i32,
+    fed_start: i64,
+    write_start: i32,
+    ring_slots: i32,
+    capacity: i32,
+    rings: [*]const DFlash2RingLayerView,
+) c_int;
+
 pub extern "c" fn dflash2_native_draft_front(
     eng: *DFlash2NativeEngine,
     block_ids: [*]const u32,
@@ -158,6 +172,18 @@ pub extern "c" fn dflash2_native_draft_front(
     ctx_len: i32,
     capacity: i32,
     vocab_split: i32,
+    rings: [*]const DFlash2RingLayerView,
+    out: *DFlash2DraftFrontOut,
+) c_int;
+
+pub extern "c" fn dflash2_native_draft_front_n(
+    eng: *DFlash2NativeEngine,
+    block_ids: [*]const u32,
+    q_off: i32,
+    ctx_len: i32,
+    capacity: i32,
+    vocab_split: i32,
+    max_nodes: i32,
     rings: [*]const DFlash2RingLayerView,
     out: *DFlash2DraftFrontOut,
 ) c_int;

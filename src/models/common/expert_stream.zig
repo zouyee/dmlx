@@ -30,8 +30,10 @@ const quantize_mod = @import("mlx").quantize;
 const shape_mod = @import("mlx").shape;
 const expert_preload = @import("expert_preload.zig");
 const expert_pread = @import("expert_pread.zig");
+const lrfu_cache_mod = @import("lrfu_expert_cache.zig");
 // NOTE: expert_cache.zig and layer_prefetcher.zig kept as reference code.
-// Trust OS (no custom cache) is the recommended configuration. See P2.1.
+// Trust OS (no custom cache) is the default; LrfuExpertCache is enabled when
+// cache_budget_mb > 0 or DMLX_MOE_CACHE_MB > 0 for 16-24GB Macs.
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -101,6 +103,8 @@ pub const ExpertStreamProvider = struct {
     fd_pool: ?*safetensors_reader.FdPool = null,
     partial_reader: ?*safetensors_reader.PartialTensorReader = null,
     pread_loader: ?*expert_pread.ExpertPreadLoader = null,
+    lrfu_cache: ?*lrfu_cache_mod.LrfuExpertCache = null,
+    last_batch_tokens: usize = 0,
 
     // DyMoE: warmup-learned static skip mask (no scores, no variance).
     // During warmup, track which experts ever appear in top-5 positions.
@@ -175,6 +179,10 @@ pub const ExpertStreamProvider = struct {
             p.deinit();
             self.allocator.destroy(p);
         }
+        if (self.lrfu_cache) |cache| {
+            cache.deinit();
+            self.allocator.destroy(cache);
+        }
         if (self.pread_loader) |loader| {
             loader.deinit();
             self.allocator.destroy(loader);
@@ -208,11 +216,17 @@ pub const ExpertStreamProvider = struct {
         quant_bits: u8,
         quant_mode: []const u8,
         swiglu_limit: f32,
-        cache_budget_mb: usize, // Deprecated: kept for API compatibility (P2.1)
+        cache_budget_mb: usize,
         packed_dir: ?[]const u8,
         max_parallel: usize,
     ) !ExpertStreamProvider {
-        _ = cache_budget_mb; // Deprecated parameter, retained for API compatibility (P2.1)
+        const effective_cache_mb: usize = blk: {
+            if (std.c.getenv("DMLX_MOE_CACHE_MB")) |env_z| {
+                const parsed = std.fmt.parseInt(usize, std.mem.span(env_z), 10) catch 0;
+                if (parsed > 0) break :blk parsed;
+            }
+            break :blk cache_budget_mb;
+        };
         var provider = ExpertStreamProvider{
             .allocator = allocator,
             .index = index,
@@ -302,6 +316,19 @@ pub const ExpertStreamProvider = struct {
                     provider.pread_loader = loader;
                     try loader.startPool(); // persistent I/O threads (flash-moe pattern)
                     std.log.info("Expert streaming: parallel pread loader initialized ({s}, {d} threads)", .{ dir, max_parallel });
+
+                    if (effective_cache_mb > 0 and loader.expert_size > 0) {
+                        const budget_bytes = effective_cache_mb * 1024 * 1024;
+                        const n_slots = @max(@as(usize, 8), budget_bytes / loader.expert_size);
+                        const cache = try allocator.create(lrfu_cache_mod.LrfuExpertCache);
+                        errdefer allocator.destroy(cache);
+                        cache.* = try lrfu_cache_mod.LrfuExpertCache.init(allocator, n_slots, loader.expert_size);
+                        provider.lrfu_cache = cache;
+                        std.log.info("Expert streaming: fixed-slot LRFU protected cache enabled ({d} slots, {d}MB)", .{
+                            n_slots,
+                            (n_slots * loader.expert_size) / (1024 * 1024),
+                        });
+                    }
                 }
             },
         }
@@ -547,6 +574,103 @@ pub const ExpertStreamProvider = struct {
     /// With deduplication: ~24-34 unique experts per layer (30-50% reduction)
     /// This optimization unions routing results across all tokens before loading,
     /// significantly reducing I/O during cold start prefill.
+    /// Resident/Missing same-layer overlapped Metal MoE forward path:
+    /// 1. Partitions active experts into cache-hit (`resident`) and cache-miss (`missing`).
+    /// 2. Submits asynchronous SSD `pread` for `missing` directly into pinned LRFU slots.
+    /// 3. Immediately computes `resident` experts on Metal while NVMe DMA runs in parallel.
+    /// 4. Waits for `missing` reads, computes `missing` experts on Metal, and accumulates.
+    fn tryMetalOverlappedPath(
+        self: *ExpertStreamProvider,
+        layer_idx: usize,
+        flat_x: Array,
+        scores: Array,
+        indices_data: []const u32,
+        expert_ids: []const u32,
+    ) ?Array {
+        const loader = self.pread_loader orelse return null;
+        const cache = self.lrfu_cache orelse return null;
+        if (expert_ids.len == 0 or expert_ids.len > 6) return null;
+
+        const fx = ops.copy(self.ctx, flat_x) catch return null;
+        defer fx.deinit();
+        fx.eval() catch return null;
+        const hidden = fx.dataSlice(f32) catch return null;
+        const sc = ops.copy(self.ctx, scores) catch return null;
+        defer sc.deinit();
+        sc.eval() catch return null;
+        const sc_data = sc.dataSlice(f32) catch return null;
+
+        var remapped_scores: [6]f32 = [_]f32{0.0} ** 6;
+        for (indices_data, sc_data) |eid, score| {
+            for (expert_ids, 0..) |load_id, j| {
+                if (eid == load_id) {
+                    remapped_scores[j] += score;
+                    break;
+                }
+            }
+        }
+
+        var plan = cache.partitionAndPin(layer_idx, expert_ids) catch return null;
+        defer cache.unpinPlan(&plan);
+
+        const io_t0 = std.c.mach_absolute_time();
+        if (plan.missing_count > 0) {
+            _ = loader.submitReads(
+                layer_idx,
+                plan.missing_expert_ids[0..plan.missing_count],
+                plan.missing_dst_ptrs[0..plan.missing_count],
+            ) catch {
+                cache.completeMissing(&plan, false);
+                return null;
+            };
+        }
+
+        const metal = @import("../metal_moe.zig");
+        var out_total: [4096]f32 = [_]f32{0.0} ** 4096;
+
+        // Overlap: compute resident experts on Metal while missing experts read from SSD.
+        if (plan.resident_count > 0) {
+            var res_ptrs: [6][*]const u8 = undefined;
+            var res_scores: [6]f32 = [_]f32{0.0} ** 6;
+            for (0..plan.resident_count) |i| {
+                res_ptrs[i] = cache.slotPtr(plan.resident_slots[i]);
+                res_scores[i] = remapped_scores[plan.resident_expert_pos[i]];
+            }
+            const m_t0 = std.c.mach_absolute_time();
+            metal.forward(res_ptrs[0..plan.resident_count], hidden, res_scores[0..plan.resident_count], &out_total) catch {
+                if (plan.missing_count > 0) {
+                    _ = loader.waitReads();
+                    cache.completeMissing(&plan, false);
+                }
+                return null;
+            };
+            self.step_metal_ticks += std.c.mach_absolute_time() - m_t0;
+        }
+
+        if (plan.missing_count > 0) {
+            const n_ok = loader.waitReads();
+            self.step_io_ticks += std.c.mach_absolute_time() - io_t0;
+            const ok = (n_ok == plan.missing_count);
+            cache.completeMissing(&plan, ok);
+            if (!ok) return null;
+
+            var miss_ptrs: [6][*]const u8 = undefined;
+            var miss_scores: [6]f32 = [_]f32{0.0} ** 6;
+            for (0..plan.missing_count) |i| {
+                miss_ptrs[i] = cache.slotPtr(plan.missing_slots[i]);
+                miss_scores[i] = remapped_scores[plan.missing_expert_pos[i]];
+            }
+            var out_miss: [4096]f32 = [_]f32{0.0} ** 4096;
+            const m_t0 = std.c.mach_absolute_time();
+            metal.forward(miss_ptrs[0..plan.missing_count], hidden, miss_scores[0..plan.missing_count], &out_miss) catch return null;
+            self.step_metal_ticks += std.c.mach_absolute_time() - m_t0;
+            for (0..4096) |j| out_total[j] += out_miss[j];
+        }
+
+        const arr = Array.fromData(self.allocator, f32, &out_total, &[_]i32{4096}) catch return null;
+        return shape_mod.reshape(self.ctx, arr, &[_]i32{ 1, 1, 4096 }) catch return null;
+    }
+
     /// Try Metal MoE path. Uses SIMD-optimized Metal kernels with correct MXFP4 formula.
     fn tryMetalPath(self: *ExpertStreamProvider, flat_x: Array, scores: Array, indices_data: []const u32, expert_ids: []const u32) ?Array {
         const loader = self.pread_loader orelse return null;
@@ -589,7 +713,6 @@ pub const ExpertStreamProvider = struct {
     ) !Array {
         const meta = self.layer_meta[layer_idx];
 
-        // Wait for any in-flight prefetch to complete (prefetched data is now in cache)
         // Track token steps for diagnostics (increment once per first layer of each token)
         if (layer_idx == 0) {
             self.token_step_count += 1;
@@ -597,6 +720,29 @@ pub const ExpertStreamProvider = struct {
             self.step_bytes_read = 0;
             self.step_io_ticks = 0;
             self.step_metal_ticks = 0;
+
+            // Prefill -> Decode phase transition: release cold prefill pages via
+            // MADV_DONTNEED so 16-24 GB Macs reclaim physical RAM immediately.
+            const cur_tokens: usize = if (flat_x.ndim() >= 1) @intCast(flat_x.shape()[0]) else 1;
+            if (self.last_batch_tokens > 1 and cur_tokens == 1) {
+                if (self.lrfu_cache) |cache| {
+                    const keep_slots = blk: {
+                        if (std.c.getenv("DMLX_MOE_DECODE_KEEP_SLOTS")) |env_z| {
+                            const parsed = std.fmt.parseInt(usize, std.mem.span(env_z), 10) catch 0;
+                            if (parsed > 0) break :blk parsed;
+                        }
+                        break :blk cache.slots.len / 2;
+                    };
+                    const reclaimed = cache.trimPhasePages(keep_slots);
+                    if (reclaimed > 0) {
+                        std.log.info("[LrfuCache] Prefill->Decode trim reclaimed {d}MB (kept {d} hot slots)", .{
+                            reclaimed / (1024 * 1024),
+                            keep_slots,
+                        });
+                    }
+                }
+            }
+            self.last_batch_tokens = cur_tokens;
         }
 
         // 1. Ensure indices are contiguous and uint32 before any dataSlice reads.
@@ -747,24 +893,82 @@ pub const ExpertStreamProvider = struct {
         // models must take the PartialTensorReader path below.
         const use_pread = self.pread_loader != null and
             preadAllowed(self.pread_loader.?.hasLayer(layer_idx), meta.gate_biases_name);
+
+        // Fast overlapped Metal MoE path: skips MLX array assembly and overlaps
+        // resident expert Metal compute with asynchronous missing expert SSD pread.
+        const metal_mod_early = @import("../metal_moe.zig");
+        if (metal_mod_early.isEnabled() and use_pread and self.lrfu_cache != null and actual_load_ids.len <= 6) {
+            if (self.tryMetalOverlappedPath(layer_idx, flat_x, scores, indices_data, actual_load_ids)) |result| {
+                if (layer_idx == self.layer_meta.len - 1 and self.token_step_start_ticks != 0) {
+                    const e_ticks = std.c.mach_absolute_time() - self.token_step_start_ticks;
+                    const e_ms = @as(f64, @floatFromInt(e_ticks * 125 / 3)) / 1_000_000.0;
+                    const io_ms = @as(f64, @floatFromInt(self.step_io_ticks * 125 / 3)) / 1_000_000.0;
+                    const m_ms = @as(f64, @floatFromInt(self.step_metal_ticks * 125 / 3)) / 1_000_000.0;
+                    std.log.info("Token step {d} (metal+lrfu-overlap): {d:.1}ms (io={d:.1}ms metal={d:.1}ms other={d:.1}ms)", .{ self.token_step_count, e_ms, io_ms, m_ms, e_ms - io_ms - m_ms });
+                    if (!self.pred_valid) self.pred_valid = true;
+                }
+                return result;
+            }
+        }
+
         var pread_ok = false;
         if (use_pread) {
             const loader = self.pread_loader.?;
-            // readAndAssembleAll: one set of pread calls, extract all 6 components.
-            // Avoids reading the same expert blob 3x (once per projection).
             const io_t0 = std.c.mach_absolute_time();
-            const all = loader.readAndAssembleAll(self.ctx, layer_idx, actual_load_ids) catch null;
-            self.step_io_ticks += std.c.mach_absolute_time() - io_t0;
-            if (all) |a| {
-                gate_w = a.gate;
-                up_w = a.up;
-                down_w = a.down;
-                gate_s = a.gs;
-                up_s = a.us;
-                down_s = a.ds;
-                pread_ok = true;
-            } else {
-                std.log.warn("[Pread] readAndAssembleAll failed for layer {d}", .{layer_idx});
+            if (self.lrfu_cache) |cache| {
+                if (cache.partitionAndPin(layer_idx, actual_load_ids)) |plan_val| {
+                    var plan = plan_val;
+                    defer cache.unpinPlan(&plan);
+                    var io_ok = true;
+                    if (plan.missing_count > 0) {
+                        const sub = loader.submitReads(
+                            layer_idx,
+                            plan.missing_expert_ids[0..plan.missing_count],
+                            plan.missing_dst_ptrs[0..plan.missing_count],
+                        );
+                        if (sub) |_| {
+                            io_ok = (loader.waitReads() == plan.missing_count);
+                        } else |_| {
+                            io_ok = false;
+                        }
+                        cache.completeMissing(&plan, io_ok);
+                    }
+                    self.step_io_ticks += std.c.mach_absolute_time() - io_t0;
+                    if (io_ok) {
+                        var ptrs: [lrfu_cache_mod.MAX_ACTIVE_EXPERTS][*]const u8 = undefined;
+                        for (0..actual_load_ids.len) |i| {
+                            ptrs[i] = cache.slotPtr(plan.slot_for_expert[i]);
+                        }
+                        if (loader.assembleAllFromPtrs(self.ctx, ptrs[0..actual_load_ids.len]) catch null) |a| {
+                            gate_w = a.gate;
+                            up_w = a.up;
+                            down_w = a.down;
+                            gate_s = a.gs;
+                            up_s = a.us;
+                            down_s = a.ds;
+                            pread_ok = true;
+                        }
+                    }
+                } else |err| {
+                    std.log.debug("[LrfuCache] partitionAndPin fallback layer {d}: {}", .{ layer_idx, err });
+                }
+            }
+            if (!pread_ok) {
+                // readAndAssembleAll: one set of pread calls, extract all 6 components.
+                // Avoids reading the same expert blob 3x (once per projection).
+                const all = loader.readAndAssembleAll(self.ctx, layer_idx, actual_load_ids) catch null;
+                self.step_io_ticks += std.c.mach_absolute_time() - io_t0;
+                if (all) |a| {
+                    gate_w = a.gate;
+                    up_w = a.up;
+                    down_w = a.down;
+                    gate_s = a.gs;
+                    up_s = a.us;
+                    down_s = a.ds;
+                    pread_ok = true;
+                } else {
+                    std.log.warn("[Pread] readAndAssembleAll failed for layer {d}", .{layer_idx});
+                }
             }
         }
 

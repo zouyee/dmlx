@@ -943,6 +943,8 @@ pub const EngineLoop = struct {
         } else {
             if (req.guided_json_schema != null) {
                 self.processGuidedRequest(req, caches);
+            } else if (self.model.native_decode != null and req.vision == null) {
+                self.processNativeDecodeRequest(req, gen_config);
             } else if (req.streaming) {
                 // Streaming requests can also use MTP speculative decoding:
                 // processMtpRequest delivers each emitted token through the
@@ -2185,6 +2187,415 @@ pub const EngineLoop = struct {
         return engine_pair_batch.adoptMtpRequest(self, req, context, stream_cb, streamer);
     }
 
+    fn processNativeDecodeRequest(self: *EngineLoop, req: *RequestState, gen_config: GenerateConfig) void {
+        self.runNativeDecode(req, gen_config) catch |err| {
+            std.log.err("EngineLoop: zero-MLX native decode failed: {}", .{err});
+            req.completion.deliverError(self.io, "Native decode failed");
+        };
+    }
+
+    fn tryPopNativeBatchCandidate(self: *EngineLoop) ?*RequestState {
+        if (!self.request_queue.isEmpty()) {
+            const drained = self.request_queue.drainAll(self.allocator) catch null;
+            if (drained) |reqs| {
+                defer self.allocator.free(reqs);
+                for (reqs) |r| {
+                    if (r.isCancelled()) {
+                        r.completion.deliverError(self.io, "Request cancelled");
+                        r.markEngineDone();
+                        continue;
+                    }
+                    self.pending_serial.append(self.allocator, r) catch {
+                        r.completion.deliverError(self.io, "Engine queue OOM");
+                        r.markEngineDone();
+                    };
+                }
+            }
+        }
+        var i: usize = 0;
+        while (i < self.pending_serial.items.len) {
+            const cand = self.pending_serial.items[i];
+            if (cand.isCancelled()) {
+                _ = self.pending_serial.orderedRemove(i);
+                cand.completion.deliverError(self.io, "Request cancelled");
+                cand.markEngineDone();
+                continue;
+            }
+            if (cand.temperature <= 0.0 and cand.vision == null and cand.guided_json_schema == null and cand.prompt_tokens.len > 0) {
+                return self.pending_serial.orderedRemove(i);
+            }
+            i += 1;
+        }
+        return null;
+    }
+
+    fn emitNativeToken(self: *EngineLoop, req: *RequestState, tok: u32) !bool {
+        if (req.token_count == 0) req.first_token_ticks = std.c.mach_absolute_time();
+        req.token_count += 1;
+
+        const is_stop = generation_mod.isStopToken(tok, req.stop_tokens);
+        var is_done = is_stop or req.isCancelled() or req.token_count >= req.max_tokens;
+        try req.generated_tokens.append(self.allocator, tok);
+
+        var stop_hit = false;
+        if (req.streaming or req.stop_matcher != null) {
+            const row = self.rowTokenText(req, tok, is_done);
+            defer if (row.text.len > 0) self.allocator.free(row.text);
+            stop_hit = row.stopped;
+            if (stop_hit) is_done = true;
+            const reason: ?TokenFinishReason = if (is_done) (if (is_stop or stop_hit or req.isCancelled()) .stop else .length) else null;
+            if (req.streaming) req.completion.deliverToken(self.io, tok, row.text, is_done, reason);
+        }
+        if (is_done) {
+            if (!req.streaming) {
+                self.deliverBatchedText(req, if (is_stop or stop_hit or req.isCancelled()) .stop else .length);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    fn runNativeBatchSession(self: *EngineLoop, initial_req: *RequestState, batch: *const generation_mod.NativeBatchOps) !void {
+        const max_slots: usize = @min(batch.max_slots, 4);
+        var slot_reqs: [4]?*RequestState = .{ null, null, null, null };
+        var slot_owned: [4]bool = .{ false, false, false, false };
+        var slot_anchors: [4]u32 = .{ 0, 0, 0, 0 };
+
+        defer {
+            for (0..max_slots) |s| {
+                if (slot_reqs[s]) |r| {
+                    batch.releaseSlot(self.model.ptr, s);
+                    if (slot_owned[s]) {
+                        if (!r.completion.isDone(self.io)) {
+                            r.completion.deliverError(self.io, "Native batch decode failed");
+                        }
+                        r.markEngineDone();
+                    }
+                    slot_reqs[s] = null;
+                }
+            }
+        }
+
+        // Admit initial request (plus any already-queued candidates) in one batch if short.
+        {
+            var admit_slots: [4]usize = undefined;
+            var admit_reqs: [4]*RequestState = undefined;
+            var admit_prompts: [4][]const u32 = undefined;
+            var admit_owned: [4]bool = undefined;
+            admit_slots[0] = 0;
+            admit_reqs[0] = initial_req;
+            admit_prompts[0] = initial_req.prompt_tokens;
+            admit_owned[0] = false;
+            var n_admit: usize = 1;
+            if (batch.prefillBatch != null and initial_req.prompt_tokens.len > 0 and initial_req.prompt_tokens.len <= 64) {
+                while (n_admit < max_slots) {
+                    const cand = self.tryPopNativeBatchCandidate() orelse break;
+                    admit_slots[n_admit] = n_admit;
+                    admit_reqs[n_admit] = cand;
+                    admit_prompts[n_admit] = cand.prompt_tokens;
+                    admit_owned[n_admit] = true;
+                    n_admit += 1;
+                }
+            }
+            var first_toks: [4]u32 = undefined;
+            var ok_mask: [4]bool = .{ false, false, false, false };
+            var can_batch = (n_admit >= 2 and batch.prefillBatch != null);
+            var total_pf: usize = 0;
+            if (can_batch) {
+                for (admit_prompts[0..n_admit]) |p| {
+                    if (p.len == 0 or p.len > 64) {
+                        can_batch = false;
+                        break;
+                    }
+                    total_pf += p.len;
+                }
+                if (total_pf > 256) can_batch = false;
+            }
+            if (can_batch) {
+                batch.prefillBatch.?(self.model.ptr, admit_slots[0..n_admit], admit_prompts[0..n_admit], first_toks[0..n_admit]) catch |err| {
+                    std.log.warn("EngineLoop: native batch initial prefillBatch failed ({}), falling back", .{err});
+                    can_batch = false;
+                };
+                if (can_batch) {
+                    for (0..n_admit) |i| ok_mask[i] = true;
+                }
+            }
+            if (!can_batch) {
+                first_toks[0] = try batch.prefillSlot(self.model.ptr, 0, initial_req.prompt_tokens);
+                ok_mask[0] = true;
+                for (1..n_admit) |i| {
+                    first_toks[i] = batch.prefillSlot(self.model.ptr, admit_slots[i], admit_prompts[i]) catch |err| {
+                        std.log.warn("EngineLoop: native batch slot {d} prefill failed: {}", .{ admit_slots[i], err });
+                        admit_reqs[i].completion.deliverError(self.io, "Native batch prefill failed");
+                        admit_reqs[i].markEngineDone();
+                        continue;
+                    };
+                    ok_mask[i] = true;
+                }
+            }
+            for (0..n_admit) |i| {
+                if (!ok_mask[i]) continue;
+                const s = admit_slots[i];
+                const r = admit_reqs[i];
+                slot_reqs[s] = r;
+                slot_owned[s] = admit_owned[i];
+                slot_anchors[s] = first_toks[i];
+                const done = if (s == 0) try self.emitNativeToken(r, first_toks[i]) else (self.emitNativeToken(r, first_toks[i]) catch true);
+                if (done) {
+                    batch.releaseSlot(self.model.ptr, s);
+                    if (slot_owned[s]) r.markEngineDone();
+                    slot_reqs[s] = null;
+                }
+            }
+        }
+
+        while (true) {
+            // Fill any free slots with queued greedy requests before the next GPU batch step.
+            var admit_slots: [4]usize = undefined;
+            var admit_reqs: [4]*RequestState = undefined;
+            var admit_prompts: [4][]const u32 = undefined;
+            var n_admit: usize = 0;
+            for (0..max_slots) |s| {
+                if (slot_reqs[s] != null) continue;
+                const cand = self.tryPopNativeBatchCandidate() orelse break;
+                admit_slots[n_admit] = s;
+                admit_reqs[n_admit] = cand;
+                admit_prompts[n_admit] = cand.prompt_tokens;
+                n_admit += 1;
+            }
+            if (n_admit > 0) {
+                var first_toks: [4]u32 = undefined;
+                var ok_mask: [4]bool = .{ false, false, false, false };
+                var can_batch = (n_admit >= 2 and batch.prefillBatch != null);
+                var total_pf: usize = 0;
+                if (can_batch) {
+                    for (admit_prompts[0..n_admit]) |p| {
+                        if (p.len == 0 or p.len > 64) {
+                            can_batch = false;
+                            break;
+                        }
+                        total_pf += p.len;
+                    }
+                    if (total_pf > 256) can_batch = false;
+                }
+                if (can_batch) {
+                    batch.prefillBatch.?(self.model.ptr, admit_slots[0..n_admit], admit_prompts[0..n_admit], first_toks[0..n_admit]) catch |err| {
+                        std.log.warn("EngineLoop: native batch prefillBatch failed ({}), falling back", .{err});
+                        can_batch = false;
+                    };
+                    if (can_batch) {
+                        for (0..n_admit) |i| ok_mask[i] = true;
+                    }
+                }
+                if (!can_batch) {
+                    for (0..n_admit) |i| {
+                        const s = admit_slots[i];
+                        const cand = admit_reqs[i];
+                        first_toks[i] = batch.prefillSlot(self.model.ptr, s, cand.prompt_tokens) catch |err| {
+                            std.log.warn("EngineLoop: native batch slot {d} prefill failed: {}", .{ s, err });
+                            cand.completion.deliverError(self.io, "Native batch prefill failed");
+                            cand.markEngineDone();
+                            continue;
+                        };
+                        ok_mask[i] = true;
+                    }
+                }
+                for (0..n_admit) |i| {
+                    if (!ok_mask[i]) continue;
+                    const s = admit_slots[i];
+                    const cand = admit_reqs[i];
+                    slot_reqs[s] = cand;
+                    slot_owned[s] = true;
+                    slot_anchors[s] = first_toks[i];
+                    const done = self.emitNativeToken(cand, first_toks[i]) catch true;
+                    if (done) {
+                        batch.releaseSlot(self.model.ptr, s);
+                        cand.markEngineDone();
+                        slot_reqs[s] = null;
+                    }
+                }
+            }
+
+            var active_slots: [4]usize = undefined;
+            var anchors: [4]u32 = undefined;
+            var n_act: usize = 0;
+            for (0..max_slots) |s| {
+                if (slot_reqs[s] != null) {
+                    active_slots[n_act] = s;
+                    anchors[n_act] = slot_anchors[s];
+                    n_act += 1;
+                }
+            }
+            if (n_act == 0) return;
+
+            var out_tokens: [4][8]u32 = undefined;
+            var out_counts: [4]usize = .{ 0, 0, 0, 0 };
+            try batch.stepBatchSpeculative(
+                self.model.ptr,
+                active_slots[0..n_act],
+                anchors[0..n_act],
+                out_tokens[0..n_act],
+                out_counts[0..n_act],
+            );
+
+            for (0..n_act) |i| {
+                const s = active_slots[i];
+                const r = slot_reqs[s].?;
+                const cnt = out_counts[i];
+                if (cnt == 0) return error.NativeSpeculativeEmpty;
+                var finished = false;
+                for (out_tokens[i][0..cnt]) |tok| {
+                    if (try self.emitNativeToken(r, tok)) {
+                        finished = true;
+                        break;
+                    }
+                    slot_anchors[s] = tok;
+                }
+                if (finished) {
+                    batch.releaseSlot(self.model.ptr, s);
+                    if (slot_owned[s]) r.markEngineDone();
+                    slot_reqs[s] = null;
+                }
+            }
+        }
+    }
+
+    fn runNativeDecode(self: *EngineLoop, req: *RequestState, gen_config: GenerateConfig) !void {
+        const nd = self.model.native_decode orelse return error.NativeDecodeUnavailable;
+        const greedy = gen_config.temperature <= 0.0;
+        const use_spec = greedy and self.speculative_mtp != null and nd.stepSpeculative != null;
+        if (greedy) {
+            if (nd.batch) |batch| {
+                return self.runNativeBatchSession(req, batch);
+            }
+        }
+        try nd.reset(self.model.ptr);
+        const vocab = self.model.config.vocab_size;
+        const logits_buf: ?[]f32 = if (!greedy) try self.allocator.alloc(f32, vocab) else null;
+        defer if (logits_buf) |lb| self.allocator.free(lb);
+        var prng = std.Random.DefaultPrng.init(gen_config.seed);
+
+        var next_tok = try nd.forward(self.model.ptr, req.prompt_tokens, logits_buf);
+        if (!greedy) {
+            next_tok = sampleNativeF32(logits_buf.?, gen_config.temperature, gen_config.top_k, gen_config.top_p, prng.random());
+        }
+
+        var emit_buf: [8]u32 = undefined;
+        emit_buf[0] = next_tok;
+        var emit_count: usize = 1;
+
+        while (true) {
+            for (emit_buf[0..emit_count]) |tok| {
+                if (req.token_count == 0) req.first_token_ticks = std.c.mach_absolute_time();
+                req.token_count += 1;
+
+                const is_stop = generation_mod.isStopToken(tok, req.stop_tokens);
+                var is_done = is_stop or req.isCancelled() or req.token_count >= req.max_tokens;
+                try req.generated_tokens.append(self.allocator, tok);
+
+                var stop_hit = false;
+                if (req.streaming or req.stop_matcher != null) {
+                    const row = self.rowTokenText(req, tok, is_done);
+                    defer if (row.text.len > 0) self.allocator.free(row.text);
+                    stop_hit = row.stopped;
+                    if (stop_hit) is_done = true;
+                    const reason: ?TokenFinishReason = if (is_done) (if (is_stop or stop_hit or req.isCancelled()) .stop else .length) else null;
+                    if (req.streaming) req.completion.deliverToken(self.io, tok, row.text, is_done, reason);
+                }
+                if (is_done) {
+                    if (!req.streaming) {
+                        self.deliverBatchedText(req, if (is_stop or stop_hit or req.isCancelled()) .stop else .length);
+                    }
+                    return;
+                }
+                next_tok = tok;
+            }
+
+            if (use_spec) {
+                emit_count = try nd.stepSpeculative.?(self.model.ptr, next_tok, &emit_buf);
+                if (emit_count == 0) return error.NativeSpeculativeEmpty;
+            } else {
+                const one = [_]u32{next_tok};
+                var tok = try nd.forward(self.model.ptr, &one, logits_buf);
+                if (!greedy) {
+                    tok = sampleNativeF32(logits_buf.?, gen_config.temperature, gen_config.top_k, gen_config.top_p, prng.random());
+                }
+                emit_buf[0] = tok;
+                emit_count = 1;
+            }
+        }
+    }
+
+    /// Pure Zig zero-MLX CPU sampler over FP32 logits (temperature + top-k + top-p).
+    fn sampleNativeF32(logits: []const f32, temperature: f32, top_k_raw: usize, top_p: f32, rand: std.Random) u32 {
+        const inv_t: f32 = 1.0 / @max(temperature, 1e-6);
+        const k_lim: usize = if (top_k_raw > 0 and top_k_raw <= 256) top_k_raw else 64;
+
+        var top_vals: [256]f32 = .{-std.math.inf(f32)} ** 256;
+        var top_ids: [256]u32 = .{0} ** 256;
+        var min_val: f32 = -std.math.inf(f32);
+        var min_idx: usize = 0;
+
+        for (logits, 0..) |v, idx| {
+            if (v > min_val) {
+                top_vals[min_idx] = v;
+                top_ids[min_idx] = @intCast(idx);
+                min_val = top_vals[0];
+                min_idx = 0;
+                for (1..k_lim) |j| {
+                    if (top_vals[j] < min_val) {
+                        min_val = top_vals[j];
+                        min_idx = j;
+                    }
+                }
+            }
+        }
+
+        // Insertion sort top_vals descending (k_lim <= 256)
+        for (1..k_lim) |i| {
+            const key_v = top_vals[i];
+            const key_id = top_ids[i];
+            var j = i;
+            while (j > 0 and top_vals[j - 1] < key_v) : (j -= 1) {
+                top_vals[j] = top_vals[j - 1];
+                top_ids[j] = top_ids[j - 1];
+            }
+            top_vals[j] = key_v;
+            top_ids[j] = key_id;
+        }
+
+        const max_v = top_vals[0];
+        var probs: [256]f32 = undefined;
+        var sum: f32 = 0.0;
+        for (0..k_lim) |i| {
+            const p = @exp((top_vals[i] - max_v) * inv_t);
+            probs[i] = p;
+            sum += p;
+        }
+        if (sum <= 0.0 or !std.math.isFinite(sum)) return top_ids[0];
+
+        var eff_len: usize = k_lim;
+        if (top_p > 0.0 and top_p < 1.0) {
+            var cum: f32 = 0.0;
+            for (0..k_lim) |i| {
+                cum += probs[i] / sum;
+                if (cum >= top_p) {
+                    eff_len = i + 1;
+                    break;
+                }
+            }
+        }
+
+        var eff_sum: f32 = 0.0;
+        for (0..eff_len) |i| eff_sum += probs[i];
+        var r = rand.float(f32) * eff_sum;
+        for (0..eff_len) |i| {
+            r -= probs[i];
+            if (r <= 0.0) return top_ids[i];
+        }
+        return top_ids[eff_len - 1];
+    }
+
     /// Serial guided decoding through the VTable forward: masks every
     /// sample with the request's constraint; streams or returns the text.
     fn processGuidedRequest(self: *EngineLoop, req: *RequestState, caches: []KVCacheStrategy) void {
@@ -2473,6 +2884,13 @@ pub const EngineLoop = struct {
     fn createCaches(self: *EngineLoop) ![]KVCacheStrategy {
         const allocator = self.allocator;
         const stream = self.stream;
+
+        if (self.model.lifecycle) |lc| {
+            if (lc.makeCaches) |mk_caches| {
+                const max_seq = if (self.layer_config) |lcfg| lcfg.max_seq_len else 8192;
+                return try mk_caches(self.model.ptr, allocator, max_seq);
+            }
+        }
 
         if (self.config_content) |content| {
             if (self.dsv4_model != null) {

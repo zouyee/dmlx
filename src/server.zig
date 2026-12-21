@@ -86,8 +86,8 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
     // Eagerly initialize speculative drafter BEFORE accepting HTTP connections
     // so `/health` only reports ready once the drafter is loaded and Request 1
     // does not stall in the request queue waiting on drafter init / Metal JIT.
-    var speculative_active = false;
-    if (!server_state.is_native) {
+    var speculative_active = server_state.speculative_active;
+    if (!server_state.is_native and !speculative_active) {
         if (server_state.speculative_mtp) |n_drafts| {
             if (n_drafts > 0) {
                 if (server_state.vtable.mtp) |ops_mtp| {
@@ -97,6 +97,7 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
                     };
                     if (enabled) {
                         speculative_active = true;
+                        server_state.speculative_active = true;
                     } else {
                         // Clear auto-enabled depth so subsequent requests do not
                         // repeatedly re-probe a missing drafter.
@@ -183,7 +184,7 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
                 .num_kv_heads = mc.num_kv_heads,
                 .head_dim = mc.head_dim,
                 .max_seq_len = clamped_max_seq,
-                .dtype = if (server_state.qwen3_omni != null) .bfloat16 else .float32,
+                .dtype = if (server_state.vtable.realtime != null) .bfloat16 else .float32,
             } else null,
             .num_layers = mc.num_layers,
             .dsv4_model = server_state.dsv4_model,

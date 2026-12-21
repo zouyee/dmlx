@@ -122,6 +122,7 @@ pub const Ink2ModelDesc = extern struct {
     message_input_query_f32: Ink2TensorView,
     lm_head: Ink2Q4View,
     layers: [*]const Ink2LayerDesc,
+    runtime: ?*anyopaque = null,
 };
 
 pub const Ink2VisitStateView = extern struct {
@@ -139,6 +140,12 @@ pub const Ink2VisitStateView = extern struct {
     prefix_nbytes: usize = 0,
     prefix_len: i32 = 0,
     prefix_cap: i32 = 0,
+    is_affine8: i32 = 0,
+    k_scales_ptr: ?*anyopaque = null,
+    k_biases_ptr: ?*anyopaque = null,
+    v_scales_ptr: ?*anyopaque = null,
+    v_biases_ptr: ?*anyopaque = null,
+    sb_nbytes: usize = 0,
 };
 
 pub const Ink2VerifyInputs = extern struct {
@@ -153,7 +160,7 @@ pub const Ink2VerifyOutputs = extern struct {
     logits_f32: ?*anyopaque,
     hidden_bf16: ?*anyopaque,
     tap_bf16: ?*anyopaque,
-    argmax_ids: [8]i32,
+    argmax_ids: [16]i32,
     gpu_ms: f64,
 };
 
@@ -200,6 +207,25 @@ pub extern "c" fn inkling2_native_verify_tree_pair(
     out: *Ink2VerifyOutputs,
 ) c_int;
 
+pub const Ink2BatchSlotInput = extern struct {
+    token_ids: [*]const u32,
+    parents: [*]const i32,
+    L: i32,
+    visits: [*]const Ink2VisitStateView,
+};
+
+pub const Ink2BatchVerifyInputs = extern struct {
+    slots: [*]const Ink2BatchSlotInput,
+    num_slots: i32,
+    compute_argmax: i32,
+};
+
+pub extern "c" fn inkling2_native_verify_tree_batch(
+    eng: *Ink2NativeEngine,
+    in: *const Ink2BatchVerifyInputs,
+    out: *Ink2VerifyOutputs,
+) c_int;
+
 pub extern "c" fn inkling2_native_sample_logits(
     eng: *Ink2NativeEngine,
     L: i32,
@@ -228,6 +254,18 @@ pub extern "c" fn inkling2_native_commit_tree_pair(
     visits_b: [*]const Ink2VisitStateView,
 ) c_int;
 
+pub const Ink2BatchCommitSlot = extern struct {
+    path: [*]const i32,
+    path_len: i32,
+    visits: [*]const Ink2VisitStateView,
+};
+
+pub extern "c" fn inkling2_native_commit_tree_batch(
+    eng: *Ink2NativeEngine,
+    slots: [*]const Ink2BatchCommitSlot,
+    num_slots: i32,
+) c_int;
+
 pub const Ink2PrefillInputs = extern struct {
     token_ids: [*]const u32,
     S: i32,
@@ -251,3 +289,9 @@ pub extern "c" fn inkling2_native_prefill_chunk(
     in: *const Ink2PrefillInputs,
     out: *Ink2PrefillOutputs,
 ) c_int;
+
+pub extern "c" fn inkling2_native_attach_ane(
+    eng: *Ink2NativeEngine,
+    ane_qrg: ?*anyopaque,
+    ane_out: ?*anyopaque,
+) void;

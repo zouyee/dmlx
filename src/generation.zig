@@ -41,6 +41,8 @@ pub const ModelConfig = struct {
     head_dim: usize,
     vocab_size: usize,
     hidden_size: usize,
+    /// Native context window reported by model config (0 = infer from config.json / default).
+    max_position_embeddings: usize = 0,
     /// Per-layer compression ratios for heterogeneous KV cache sizing (DeepSeek V4).
     /// Empty for models without compressed attention (e.g. LLaMA).
     /// Values: 0 or 1 = sliding-window-only, ~4 = CSA, ~128 = HCA.
@@ -84,10 +86,136 @@ pub const ModelVTable = struct {
     /// Null for models without hidden-state access — the server maps that to
     /// a 501 embedding_not_supported error.
     embed: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator, ids: []const u32) anyerror![]f32 = null,
+    /// Optional full-duplex multimodal Realtime capability (`/v1/realtime`).
+    realtime: ?*const RealtimeOps = null,
+    /// Optional zero-MLX native decode/prefill capability (e.g. Qwen4 native-only mode).
+    native_decode: ?*const NativeDecodeOps = null,
+    /// Optional model-owned lifecycle & cache hooks (hybrid KV cache construction,
+    /// internal cache ownership, and speculative/native-Metal startup).
+    lifecycle: ?*const LifecycleOps = null,
     deinit: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator) void,
     config: ModelConfig,
     ptr: *anyopaque,
 };
+
+pub const RealtimeSessionHandle = *anyopaque;
+pub const RealtimeImageHandle = *anyopaque;
+
+pub const RealtimeTurnCallbacks = struct {
+    ctx: *anyopaque,
+    on_text_token: ?*const fn (ctx: *anyopaque, token_id: u32) anyerror!void = null,
+    on_audio_pcm16: ?*const fn (ctx: *anyopaque, pcm16_24k_le: []const u8) anyerror!void = null,
+    on_poll: ?*const fn (ctx: *anyopaque) void = null,
+};
+
+pub const RealtimeTurnResult = struct {
+    text_tokens: []u32,
+    audio_frames: usize,
+    cancelled: bool,
+    stopped_for_tool_call: bool,
+
+    pub fn deinit(self: *RealtimeTurnResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.text_tokens);
+    }
+};
+
+/// Full-duplex multimodal `/v1/realtime` vtable exposed through `ModelVTable.realtime`.
+/// Decouples the WebSocket router and `RealtimeSession` from concrete model types.
+pub const RealtimeOps = struct {
+    backend_name: []const u8,
+    supports_audio: bool = true,
+    supports_vision: bool = true,
+    vision_start_token_id: u32 = 151652,
+    image_token_id: u32 = 151655,
+    vision_end_token_id: u32 = 151653,
+    audio_start_token_id: u32 = 151647,
+    audio_token_id: u32 = 151646,
+    audio_end_token_id: u32 = 151648,
+    preloadMultimodal: ?*const fn (model_ptr: *anyopaque) void = null,
+    bindStream: *const fn (model_ptr: *anyopaque, stream: c.c.mlx_stream) c.c.mlx_stream,
+    createSession: *const fn (model_ptr: *anyopaque, allocator: std.mem.Allocator, seed: u64) anyerror!RealtimeSessionHandle,
+    destroySession: *const fn (sess: RealtimeSessionHandle, allocator: std.mem.Allocator) void,
+    resetConversation: *const fn (sess: RealtimeSessionHandle) void,
+    requestCancel: *const fn (sess: RealtimeSessionHandle) void,
+    kvLen: *const fn (sess: RealtimeSessionHandle) usize,
+    setMaxReplyTokens: *const fn (sess: RealtimeSessionHandle, max_tokens: usize) void,
+    encodeImageBytes: *const fn (sess: RealtimeSessionHandle, allocator: std.mem.Allocator, bytes: []const u8, max_pixels: i64) anyerror!RealtimeImageHandle,
+    cloneImage: *const fn (img: RealtimeImageHandle, allocator: std.mem.Allocator) anyerror!RealtimeImageHandle,
+    imageNumTokens: *const fn (img: RealtimeImageHandle) usize,
+    freeImage: *const fn (img: RealtimeImageHandle, allocator: std.mem.Allocator) void,
+    encodeAudioPcm16: *const fn (sess: RealtimeSessionHandle, pcm: []const u8, sample_rate: u32) anyerror!Array,
+    runTurn: *const fn (
+        sess: RealtimeSessionHandle,
+        prompt_ids: []const u32,
+        audio_embeds: ?Array,
+        encoded_images: []const RealtimeImageHandle,
+        emit_audio: bool,
+        cbs: RealtimeTurnCallbacks,
+    ) anyerror!RealtimeTurnResult,
+};
+
+/// Zero-MLX native prefill/decode vtable (`ModelVTable.native_decode`).
+/// Multi-slot continuous batching interface for zero-MLX native engines.
+/// Allows `EngineLoop` to run up to `max_slots` concurrent greedy requests
+/// in a single weight-shared Metal verify/commit/draft batch.
+pub const NativeBatchOps = struct {
+    max_slots: usize,
+    /// Reset and prefill `slot` (`0..max_slots-1`) with `tokens`. Returns first greedy token ID.
+    prefillSlot: *const fn (ctx: *anyopaque, slot: usize, tokens: []const u32) anyerror!u32,
+    /// Optional weight-shared batched short prefill for 2..max_slots prompts in one Metal CB.
+    prefillBatch: ?*const fn (
+        ctx: *anyopaque,
+        slots: []const usize,
+        prompts: []const []const u32,
+        out_tokens: []u32,
+    ) anyerror!void = null,
+    /// Verify & advance `active_slots` in ONE weight-shared GPU batch.
+    stepBatchSpeculative: *const fn (
+        ctx: *anyopaque,
+        active_slots: []const usize,
+        anchors: []const u32,
+        out_tokens: [][8]u32,
+        out_counts: []usize,
+    ) anyerror!void,
+    /// Reset/release `slot` when a request completes.
+    releaseSlot: *const fn (ctx: *anyopaque, slot: usize) void,
+};
+
+pub const NativeDecodeOps = struct {
+    reset: *const fn (ctx: *anyopaque) anyerror!void,
+    /// Runs prefill or decode for `tokens`. When `out_logits_f32` is non-null,
+    /// writes last-token FP32 logits into it. Always returns greedy argmax token ID.
+    forward: *const fn (ctx: *anyopaque, tokens: []const u32, out_logits_f32: ?[]f32) anyerror!u32,
+    /// Optional zero-MLX speculative verify step (e.g. Qwen4 native DFlash2).
+    /// Accepts `anchor_tok`, writes 1..N greedy-verified tokens into `out_tokens`,
+    /// and returns the count written (last emitted token becomes the next anchor).
+    stepSpeculative: ?*const fn (ctx: *anyopaque, anchor_tok: u32, out_tokens: []u32) anyerror!usize = null,
+    /// Optional multi-slot continuous batching hooks (up to `max_slots` concurrent requests).
+    batch: ?*const NativeBatchOps = null,
+};
+
+/// Cohesive model lifecycle & cache hooks exposed through `ModelVTable.lifecycle`.
+pub const LifecycleOps = struct {
+    /// True when the model owns its KV/recurrent state internally and does not
+    /// require engine-managed `KVCacheStrategy` arrays.
+    internal_cache: bool = false,
+    /// True when the model executes end-to-end without MLX (pure Metal + ANE).
+    mlx_free: bool = false,
+    /// Optional model-specific hybrid KV cache constructor (e.g. sliding + full NoPE).
+    /// When null, ServerState / EngineLoop allocate uniform KV caches from `config`.
+    makeCaches: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator, max_seq_len: usize) anyerror![]KVCacheStrategy = null,
+    /// Optional speculative/native-Metal startup hook invoked by ServerState at startup.
+    /// Returns true when speculative decoding is active on this model.
+    configureSpeculative: ?*const fn (ctx: *anyopaque, speculative_mtp: ?usize, max_seq_len: usize, io: std.Io) bool = null,
+    /// Optional KV cache quantization configuration hook invoked before `makeCaches`
+    /// and `configureSpeculative` when `--kv-quant` is set (e.g. `q4_gs32` -> bits=4, gs=32).
+    configureKvQuant: ?*const fn (ctx: *anyopaque, bits: u8, group_size: usize) void = null,
+    /// Optional model-declared EOS/EOT stop token IDs (e.g. Muse Glimmer {200001, 200008}).
+    stop_tokens: []const u32 = &.{},
+};
+
+/// Shared `LifecycleOps` descriptor for models that own all KV/recurrent state internally.
+pub const internal_cache_lifecycle = LifecycleOps{ .internal_cache = true };
 
 /// Opaque model-owned sequence state.
 pub const SequenceHandle = *anyopaque;
@@ -175,7 +303,7 @@ pub const VisionImage = union(enum) {
     bytes: []const u8,
 };
 
-pub const VisionBlockFormat = enum { qwen38, inkling2 };
+pub const VisionBlockFormat = enum { qwen38, inkling2, muse_glimmer };
 
 pub const VisionImageInfo = struct {
     block: [3]i32,

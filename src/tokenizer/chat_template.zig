@@ -31,6 +31,7 @@ pub const ChatTemplateType = enum {
     llama3,
     glm,
     inkling,
+    muse_glimmer,
     raw, // No formatting, just concatenate messages
 
     pub fn fromString(name: []const u8) ChatTemplateType {
@@ -40,6 +41,7 @@ pub const ChatTemplateType = enum {
         if (std.mem.eql(u8, name, "llama3")) return .llama3;
         if (std.mem.eql(u8, name, "glm")) return .glm;
         if (std.mem.eql(u8, name, "inkling")) return .inkling;
+        if (std.mem.eql(u8, name, "muse_glimmer")) return .muse_glimmer;
         return .raw;
     }
 };
@@ -134,6 +136,36 @@ pub const ChatTemplate = struct {
         };
     }
 
+    pub fn initMuseGlimmer(allocator: std.mem.Allocator) ChatTemplate {
+        return .{
+            .allocator = allocator,
+            .template_type = .muse_glimmer,
+            .bos_token = "<|begin_of_text|>",
+            .eos_token = "<|eot|>",
+            .reasoning_effort = "xhigh",
+        };
+    }
+
+    /// Resolve the default `ChatTemplate` for a model's architecture name and `config.json`.
+    pub fn fromModelConfig(allocator: std.mem.Allocator, arch_name: []const u8, config_content: []const u8) ChatTemplate {
+        if (std.mem.eql(u8, arch_name, "DeepseekV4ForCausalLM")) return initDeepSeek(allocator);
+        if (std.mem.indexOf(u8, config_content, "\"glm5_next\"") != null) return initGlm(allocator);
+        if (std.mem.eql(u8, arch_name, "Qwen4MoeForConditionalGeneration")) return initQwen4(allocator);
+        if (std.mem.eql(u8, arch_name, "Qwen3OmniMoeForConditionalGeneration")) {
+            var tpl = initChatML(allocator);
+            tpl.plain_chatml = true;
+            return tpl;
+        }
+        if (std.mem.indexOf(u8, config_content, "\"qwen3_5\"") != null) return initChatML(allocator);
+        if (std.mem.eql(u8, arch_name, "Inkling2LoopForConditionalGeneration")) return initInkling(allocator);
+        if (std.mem.eql(u8, arch_name, "MuseGlimmerForConditionalGeneration") or
+            std.mem.eql(u8, arch_name, "MuseGlimmerForCausalLM"))
+        {
+            return initMuseGlimmer(allocator);
+        }
+        return initDeepSeek(allocator);
+    }
+
     /// Apply chat template to a list of messages.
     /// Returns allocated string that caller must free.
     pub fn apply(self: *ChatTemplate, messages: []const ChatMessage, add_generation_prompt: bool) ![]const u8 {
@@ -160,6 +192,7 @@ pub const ChatTemplate = struct {
             .llama3 => try self.applyLlama3(messages, add_generation_prompt, &result),
             .glm => try self.applyGlm(messages, add_generation_prompt, &result),
             .inkling => try self.applyInkling(messages, add_generation_prompt, reasoning_effort, &result),
+            .muse_glimmer => try self.applyMuseGlimmer(messages, add_generation_prompt, reasoning_effort, &result),
             .raw => try self.applyRaw(messages, add_generation_prompt, &result),
         }
 
@@ -508,6 +541,253 @@ pub const ChatTemplate = struct {
         try result.appendSlice(allocator, "<|end_message|>");
     }
 
+    /// Map OpenAI reasoning_effort (`low|medium|high|xhigh`) to Muse Glimmer 1.5's
+    /// numeric `Reasoning strength: N.` (`low=8`, `medium=32`, `high=256`, `xhigh=512`).
+    pub fn museGlimmerStrength(raw: ?[]const u8) []const u8 {
+        const s = raw orelse return "512";
+        if (std.mem.eql(u8, s, "low") or std.mem.eql(u8, s, "minimal")) return "8";
+        if (std.mem.eql(u8, s, "medium")) return "32";
+        if (std.mem.eql(u8, s, "high")) return "256";
+        if (std.mem.eql(u8, s, "xhigh") or std.mem.eql(u8, s, "max")) return "512";
+        return "512";
+    }
+
+    /// Trusted media-block special tokens inserted by `vision_prompt.appendImageBlock(.muse_glimmer)`.
+    const muse_media_tokens = [_][]const u8{
+        "<|image_start|>",
+        "<|image_end|>",
+        "<|patch|>",
+        "<|vid_start|>",
+        "<|vid_end|>",
+        "<|video|>",
+    };
+
+    /// Escape control markers in user text matching `glimmer_1_5/chat_template.jinja`,
+    /// while preserving trusted media-block placeholders so vision prompts stay aligned.
+    fn appendMuseEscaped(allocator: std.mem.Allocator, result: *std.ArrayList(u8), text: []const u8) !void {
+        var i: usize = 0;
+        while (i < text.len) {
+            if (std.mem.startsWith(u8, text[i..], "<|")) {
+                var matched_media: ?[]const u8 = null;
+                for (muse_media_tokens) |tok| {
+                    if (std.mem.startsWith(u8, text[i..], tok)) {
+                        matched_media = tok;
+                        break;
+                    }
+                }
+                if (matched_media) |tok| {
+                    try result.appendSlice(allocator, tok);
+                    i += tok.len;
+                } else {
+                    try result.appendSlice(allocator, "< |");
+                    i += 2;
+                }
+            } else if (std.mem.startsWith(u8, text[i..], "<image>")) {
+                try result.appendSlice(allocator, "< image>");
+                i += "<image>".len;
+            } else if (std.mem.startsWith(u8, text[i..], "<video>")) {
+                try result.appendSlice(allocator, "< video>");
+                i += "<video>".len;
+            } else {
+                try result.append(allocator, text[i]);
+                i += 1;
+            }
+        }
+    }
+
+    /// Extract the first function name from `// Function schemas\n{"name": "<name>"...}`
+    /// to render `[func_name] (e.g., <name>)` matching `glimmer_1_5/chat_template.jinja`.
+    fn extractFirstMuseToolName(sys_text: []const u8) ?[]const u8 {
+        const marker = "// Function schemas";
+        const base = std.mem.indexOf(u8, sys_text, marker) orelse return null;
+        const tail = sys_text[base + marker.len ..];
+        const name_key = "\"name\": \"";
+        const k = std.mem.indexOf(u8, tail, name_key) orelse return null;
+        const start = k + name_key.len;
+        const end = std.mem.indexOfScalarPos(u8, tail, start, '"') orelse return null;
+        if (end == start) return null;
+        return tail[start..end];
+    }
+
+    /// Escape control markers in header fields (also flattening CR/LF to spaces).
+    fn appendMuseHeaderEscaped(allocator: std.mem.Allocator, result: *std.ArrayList(u8), text: []const u8) !void {
+        var tmp = std.ArrayList(u8).empty;
+        defer tmp.deinit(allocator);
+        try appendMuseEscaped(allocator, &tmp, text);
+        for (tmp.items) |ch| {
+            try result.append(allocator, if (ch == '\r' or ch == '\n') ' ' else ch);
+        }
+    }
+
+    /// Escape control markers + XML attribute entities for `<tool_output name="...">`.
+    fn appendMuseAttrEscaped(allocator: std.mem.Allocator, result: *std.ArrayList(u8), text: []const u8) !void {
+        var tmp = std.ArrayList(u8).empty;
+        defer tmp.deinit(allocator);
+        try appendMuseHeaderEscaped(allocator, &tmp, text);
+        for (tmp.items) |ch| {
+            switch (ch) {
+                '&' => try result.appendSlice(allocator, "&amp;"),
+                '"' => try result.appendSlice(allocator, "&quot;"),
+                '\'' => try result.appendSlice(allocator, "&#39;"),
+                '<' => try result.appendSlice(allocator, "&lt;"),
+                '>' => try result.appendSlice(allocator, "&gt;"),
+                else => try result.append(allocator, ch),
+            }
+        }
+    }
+
+    /// Normalize "reasoning effort" case variants to "reasoning strength" matching
+    /// `glimmer_1_5/chat_template.jinja`.
+    fn appendMuseSystemNormalized(allocator: std.mem.Allocator, result: *std.ArrayList(u8), text: []const u8) !void {
+        var escaped = std.ArrayList(u8).empty;
+        defer escaped.deinit(allocator);
+        try appendMuseEscaped(allocator, &escaped, text);
+
+        const replacements = [_][2][]const u8{
+            .{ "Reasoning effort", "Reasoning strength" },
+            .{ "Reasoning Effort", "Reasoning Strength" },
+            .{ "reasoning effort", "reasoning strength" },
+            .{ "REASONING EFFORT", "REASONING STRENGTH" },
+        };
+        const s = escaped.items;
+        var i: usize = 0;
+        outer: while (i < s.len) {
+            for (replacements) |pair| {
+                if (std.mem.startsWith(u8, s[i..], pair[0])) {
+                    try result.appendSlice(allocator, pair[1]);
+                    i += pair[0].len;
+                    continue :outer;
+                }
+            }
+            try result.append(allocator, s[i]);
+            i += 1;
+        }
+    }
+
+    fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+        if (needle.len == 0 or haystack.len < needle.len) return false;
+        var i: usize = 0;
+        while (i + needle.len <= haystack.len) : (i += 1) {
+            if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+        }
+        return false;
+    }
+
+    /// Muse Glimmer 1.5 chat template (`tokenizers/glimmer_1_5/chat_template.jinja`):
+    /// - `<|begin_of_text|><|start|>system<|message|>...Knowledge cutoff...Reasoning strength: N...# Valid recipients...<|eot|>`
+    /// - `<|start|>user<|message|>...<|eot|>`
+    /// - `<|start|>tool NAME<|message|><tool_output name="NAME">\n...\n</tool_output><|eot|>`
+    /// - `<|start|>assistant to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>...<|eot|>`
+    /// - Generation prompt: `<|start|>assistant`
+    fn applyMuseGlimmer(
+        self: *ChatTemplate,
+        messages: []const ChatMessage,
+        add_generation_prompt: bool,
+        reasoning_effort: ?[]const u8,
+        result: *std.ArrayList(u8),
+    ) !void {
+        const strength = museGlimmerStrength(reasoning_effort orelse self.reasoning_effort);
+        try result.appendSlice(self.allocator, self.bos_token);
+        try result.appendSlice(
+            self.allocator,
+            "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.",
+        );
+
+        var start_idx: usize = 0;
+        var has_custom_strength = false;
+        var has_tool_defs = false;
+        var first_tool_name: ?[]const u8 = null;
+        if (messages.len > 0 and (std.mem.eql(u8, messages[0].role, "system") or std.mem.eql(u8, messages[0].role, "developer"))) {
+            if (messages[0].content.len > 0) {
+                var norm_sys = std.ArrayList(u8).empty;
+                defer norm_sys.deinit(self.allocator);
+                try appendMuseSystemNormalized(self.allocator, &norm_sys, messages[0].content);
+                has_custom_strength = containsAsciiIgnoreCase(norm_sys.items, "reasoning strength:");
+                has_tool_defs = std.mem.indexOf(u8, norm_sys.items, "// Function schemas") != null;
+                first_tool_name = extractFirstMuseToolName(messages[0].content);
+                try result.appendSlice(self.allocator, "\n\n");
+                try result.appendSlice(self.allocator, norm_sys.items);
+            }
+            start_idx = 1;
+        }
+        if (!has_custom_strength) {
+            try result.appendSlice(self.allocator, "\n\nReasoning strength: ");
+            try result.appendSlice(self.allocator, strength);
+            try result.append(self.allocator, '.');
+        }
+        if (has_tool_defs) {
+            try result.appendSlice(
+                self.allocator,
+                "\n\nUse the appropriate recipient for each message:\n\n" ++
+                    "- \"self\": private reasoning and tool planning.\n" ++
+                    "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n" ++
+                    "- \"tool\" or \"[tool name]\": the name of the tool to call.\n" ++
+                    "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n" ++
+                    "# Valid recipients: \"self\", \"commentary\", \"[func_name]",
+            );
+            if (first_tool_name) |fname| {
+                try result.appendSlice(self.allocator, " (e.g., ");
+                try appendMuseHeaderEscaped(self.allocator, result, fname);
+                try result.append(self.allocator, ')');
+            }
+            try result.appendSlice(self.allocator, "\", \"user\".<|eot|>");
+        } else {
+            try result.appendSlice(
+                self.allocator,
+                "\n\nUse the appropriate recipient for each message:\n\n" ++
+                    "- \"self\": private reasoning and tool planning.\n" ++
+                    "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n" ++
+                    "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n" ++
+                    "# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>",
+            );
+        }
+
+        for (messages[start_idx..]) |msg| {
+            if (std.mem.eql(u8, msg.role, "system") or std.mem.eql(u8, msg.role, "developer")) {
+                try result.appendSlice(self.allocator, "<|start|>");
+                try result.appendSlice(self.allocator, msg.role);
+                try result.appendSlice(self.allocator, "<|message|>");
+                try appendMuseEscaped(self.allocator, result, msg.content);
+                try result.appendSlice(self.allocator, "<|eot|>");
+            } else if (std.mem.eql(u8, msg.role, "user")) {
+                try result.appendSlice(self.allocator, "<|start|>user<|message|>");
+                try appendMuseEscaped(self.allocator, result, msg.content);
+                try result.appendSlice(self.allocator, "<|eot|>");
+            } else if (std.mem.eql(u8, msg.role, "tool")) {
+                const tname = if (msg.name.len > 0) msg.name else "tool";
+                try result.appendSlice(self.allocator, "<|start|>tool ");
+                try appendMuseHeaderEscaped(self.allocator, result, tname);
+                try result.appendSlice(self.allocator, "<|message|><tool_output name=\"");
+                try appendMuseAttrEscaped(self.allocator, result, tname);
+                try result.appendSlice(self.allocator, "\">\n");
+                try appendMuseEscaped(self.allocator, result, msg.content);
+                try result.appendSlice(self.allocator, "\n</tool_output><|eot|>");
+            } else if (std.mem.eql(u8, msg.role, "assistant")) {
+                if (msg.reasoning_content.len > 0) {
+                    try result.appendSlice(self.allocator, "<|start|>assistant to=self<|message|>");
+                    try appendMuseEscaped(self.allocator, result, msg.reasoning_content);
+                    try result.appendSlice(self.allocator, "<|eom|>");
+                }
+                if (msg.tool_calls.len > 0) {
+                    if (msg.content.len > 0) {
+                        try result.appendSlice(self.allocator, "<|start|>assistant to=commentary<|message|>");
+                        try appendMuseEscaped(self.allocator, result, msg.content);
+                        try result.appendSlice(self.allocator, "<|eom|>");
+                    }
+                    try result.appendSlice(self.allocator, msg.tool_calls);
+                } else if (msg.content.len > 0 or msg.reasoning_content.len == 0) {
+                    try result.appendSlice(self.allocator, "<|start|>assistant to=user<|message|>");
+                    try appendMuseEscaped(self.allocator, result, msg.content);
+                    try result.appendSlice(self.allocator, "<|eot|>");
+                }
+            }
+        }
+
+        if (add_generation_prompt) {
+            try result.appendSlice(self.allocator, "<|start|>assistant");
+        }
+    }
+
     fn applyRaw(self: *ChatTemplate, messages: []const ChatMessage, add_generation_prompt: bool, result: *std.ArrayList(u8)) !void {
         for (messages) |msg| {
             try result.appendSlice(self.allocator, msg.content);
@@ -821,4 +1101,49 @@ test "formatIncrementalTurn and stripOutputControlTokens handle Inkling, Qwen4, 
     const cleaned = try stripOutputControlTokens(allocator, .inkling, "<|message_model|><|content_text|>{\"action\":\"click\"}<|end_message|>");
     defer allocator.free(cleaned);
     try std.testing.expectEqualStrings("{\"action\":\"click\"}", cleaned);
+}
+
+test "Muse Glimmer chat template renders strength, escaping, recipients, and tool outputs" {
+    const allocator = std.testing.allocator;
+    var tpl = ChatTemplate.initMuseGlimmer(allocator);
+    const msgs = [_]ChatMessage{
+        .{ .role = "system", .content = "Be concise." },
+        .{ .role = "user", .content = "Check <|tag|> in <image>" },
+        .{ .role = "assistant", .reasoning_content = "Need search.", .content = "OK" },
+        .{ .role = "tool", .name = "search", .content = "done" },
+    };
+    const rendered = try tpl.applyWithEffort(&msgs, true, "medium");
+    defer allocator.free(rendered);
+
+    try std.testing.expect(std.mem.startsWith(u8, rendered, "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28."));
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "\n\nReasoning strength: 32.\n\nUse the appropriate recipient") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "Check < |tag|> in < image>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "<|start|>assistant to=self<|message|>Need search.<|eom|>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "<|start|>assistant to=user<|message|>OK<|eot|>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "<|start|>tool search<|message|><tool_output name=\"search\">\ndone\n</tool_output><|eot|>") != null);
+    try std.testing.expect(std.mem.endsWith(u8, rendered, "<|start|>assistant"));
+
+    // Default effort is xhigh (512), and custom "Reasoning effort:" suppresses duplicate strength line.
+    const custom_msgs = [_]ChatMessage{
+        .{ .role = "system", .content = "Reasoning effort: 16." },
+        .{ .role = "user", .content = "hi" },
+        .{ .role = "assistant", .reasoning_content = "thinking only", .content = "" },
+    };
+    const custom_rendered = try tpl.applyWithEffort(&custom_msgs, true, null);
+    defer allocator.free(custom_rendered);
+    try std.testing.expect(std.mem.indexOf(u8, custom_rendered, "Reasoning strength: 16.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, custom_rendered, "Reasoning strength: 512.") == null);
+    try std.testing.expect(std.mem.indexOf(u8, custom_rendered, "<|start|>assistant to=user<|message|>") == null);
+
+    // Media block placeholders survive escaping while control tokens are neutralized,
+    // and tool schemas surface the first tool name in `# Valid recipients:`.
+    const tool_vision_msgs = [_]ChatMessage{
+        .{ .role = "system", .content = "// Function schemas\n{\"name\": \"lookup\", \"description\": \"Find\"}" },
+        .{ .role = "user", .content = "<|image_start|><|patch|><|patch|><|image_end|>Describe <|eot|>" },
+    };
+    const tv_rendered = try tpl.applyWithEffort(&tool_vision_msgs, true, "high");
+    defer allocator.free(tv_rendered);
+    try std.testing.expect(std.mem.indexOf(u8, tv_rendered, "# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., lookup)\", \"user\".<|eot|>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tv_rendered, "<|image_start|><|patch|><|patch|><|image_end|>Describe < |eot|>") != null);
 }

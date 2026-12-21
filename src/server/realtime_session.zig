@@ -11,9 +11,12 @@
 const std = @import("std");
 const proto = @import("realtime_protocol.zig");
 const state_mod = @import("state.zig");
+const generation = @import("../generation.zig");
 const vision_prompt = @import("../vision_prompt.zig");
 const vad_mod = @import("../audio/vad.zig");
-const qwen3_omni_session = @import("../models/qwen3_omni/session.zig");
+const controls_mod = @import("realtime_controls.zig");
+const qwen38_preprocess = @import("../vision/qwen38_preprocess.zig");
+const Array = @import("mlx").array.Array;
 
 const ServerState = state_mod.ServerState;
 
@@ -78,6 +81,16 @@ pub const RealtimeSession = struct {
     vad_speech_samples: usize = 0,
     vad_silence_samples: usize = 0,
     vad_barge_samples: usize = 0,
+    /// True while user is actively speaking or tentative barge-in is paused (#2, #10).
+    actions_frozen_by_speech: bool = false,
+    barge_in_paused: bool = false,
+    barge_audio_buf: std.ArrayList(u8) = .empty,
+    /// Optional ROI crop image kept separate from full-screen `latest_frame_bytes` (#5).
+    pending_crop_image: ?[]u8 = null,
+    /// Stuck-loop action-effect circuit breaker (#3).
+    stuck_breaker: controls_mod.ActionStuckBreaker = .{},
+    /// True when the preceding turn emitted at least one desktop tool call.
+    last_turn_had_action: bool = false,
 
     // Live incremental session tracking + KV ownership guard (`session_id` / `last_req_id`)
     session_id: u64 = 0,
@@ -95,8 +108,15 @@ pub const RealtimeSession = struct {
     pending_image: ?[]u8 = null,
     pending_audio_pcm16: ?[]u8 = null,
     input_audio_buf: std.ArrayList(u8) = .empty,
-    omni_session: ?qwen3_omni_session.OmniVoiceSession = null,
+    rt_ops: ?*const generation.RealtimeOps = null,
+    rt_session: ?generation.RealtimeSessionHandle = null,
     omni_system_sent: bool = false,
+    omni_cached_frame: ?[]u8 = null,
+    omni_cached_frame_hash: u64 = 0,
+    rt_cached_image: ?generation.RealtimeImageHandle = null,
+    cached_user_open_toks: ?[]u32 = null,
+    cached_asst_open_toks: ?[]u32 = null,
+    stt_thread: ?std.Thread = null,
 
     // Rolling context for automatic compaction + zero-copy UMA vision cache
     latest_frame_bytes: ?[]u8 = null,
@@ -113,18 +133,38 @@ pub const RealtimeSession = struct {
         };
     }
 
+    pub fn joinStt(self: *RealtimeSession) void {
+        if (self.stt_thread) |th| {
+            th.join();
+            self.stt_thread = null;
+        }
+    }
+
     pub fn deinit(self: *RealtimeSession) void {
+        self.joinStt();
         self.allocator.free(self.instructions);
         self.allocator.free(self.reasoning_effort);
         self.allocator.free(self.voice);
         if (self.tools_prompt) |tp| self.allocator.free(tp);
+        if (self.cached_user_open_toks) |t| self.allocator.free(t);
+        if (self.cached_asst_open_toks) |t| self.allocator.free(t);
         self.vad.deinit();
         self.pending_text.deinit(self.allocator);
         if (self.pending_frame_note) |note| self.allocator.free(note);
         self.input_audio_buf.deinit(self.allocator);
+        self.barge_audio_buf.deinit(self.allocator);
+        if (self.pending_crop_image) |img| self.allocator.free(img);
         if (self.pending_image) |img| self.allocator.free(img);
         if (self.pending_audio_pcm16) |pcm| self.allocator.free(pcm);
-        if (self.omni_session) |*os| os.deinit();
+        if (self.rt_session) |sess| {
+            if (self.rt_ops) |ops| ops.destroySession(sess, self.allocator);
+            self.rt_session = null;
+        }
+        if (self.omni_cached_frame) |frame| self.allocator.free(frame);
+        if (self.rt_cached_image) |img| {
+            if (self.rt_ops) |ops| ops.freeImage(img, self.allocator);
+            self.rt_cached_image = null;
+        }
         if (self.latest_frame_bytes) |img| self.allocator.free(img);
         for (self.recent_actions.items) |rec| self.allocator.free(rec);
         self.recent_actions.deinit(self.allocator);
@@ -133,7 +173,9 @@ pub const RealtimeSession = struct {
 
     pub fn requestBargeIn(self: *RealtimeSession) void {
         _ = self.cancel_flag.trigger();
-        if (self.omni_session) |*os| os.requestCancel();
+        if (self.rt_session) |sess| {
+            if (self.rt_ops) |ops| ops.requestCancel(sess);
+        }
     }
 
     pub fn resetLiveState(self: *RealtimeSession) void {
@@ -149,12 +191,32 @@ pub const RealtimeSession = struct {
             self.pending_frame_note = null;
         }
         self.input_audio_buf.clearRetainingCapacity();
+        self.barge_audio_buf.clearRetainingCapacity();
+        self.barge_in_paused = false;
+        self.actions_frozen_by_speech = false;
+        self.stuck_breaker.reset();
+        self.last_turn_had_action = false;
+        if (self.pending_crop_image) |img| {
+            self.allocator.free(img);
+            self.pending_crop_image = null;
+        }
         if (self.pending_audio_pcm16) |pcm| {
             self.allocator.free(pcm);
             self.pending_audio_pcm16 = null;
         }
-        if (self.omni_session) |*os| os.resetConversation();
+        if (self.rt_session) |sess| {
+            if (self.rt_ops) |ops| ops.resetConversation(sess);
+        }
         self.omni_system_sent = false;
+        if (self.omni_cached_frame) |frame| {
+            self.allocator.free(frame);
+            self.omni_cached_frame = null;
+            self.omni_cached_frame_hash = 0;
+        }
+        if (self.rt_cached_image) |img| {
+            if (self.rt_ops) |ops| ops.freeImage(img, self.allocator);
+            self.rt_cached_image = null;
+        }
         if (self.pending_image) |img| {
             self.allocator.free(img);
             self.pending_image = null;
@@ -194,8 +256,8 @@ pub const RealtimeSession = struct {
         if (upd.temperature) |v| self.temperature = v;
         if (upd.top_p) |v| self.top_p = v;
         if (upd.top_k) |v| self.top_k = v;
-        if (upd.max_output_tokens) |v| self.max_output_tokens = v;
-        if (upd.context_budget) |v| self.context_budget = v;
+        if (upd.max_output_tokens) |v| self.max_output_tokens = @max(@as(usize, 1), @min(v, 4096));
+        if (upd.context_budget) |v| self.context_budget = @max(@as(usize, 512), @min(v, 131072));
         if (upd.vad_enabled) |ve| {
             self.vad_enabled = ve;
             if (!ve) {
@@ -207,15 +269,31 @@ pub const RealtimeSession = struct {
             }
         }
         if (upd.vad_silence_ms) |ms| {
-            self.vad_silence_ms = ms;
-            self.vad.energy.cfg.min_silence_ms = ms;
+            const clamped = @max(@as(u32, 100), @min(ms, 5000));
+            self.vad_silence_ms = clamped;
+            self.vad.energy.cfg.min_silence_ms = clamped;
         }
         if (upd.vad_create_response) |cr| self.vad_create_response = cr;
         if (upd.vad_interrupt_response) |ir| self.vad_interrupt_response = ir;
+        if (upd.input_sample_rate) |sr| {
+            if (sr >= 8000 and sr <= 96000) self.vad.energy.cfg.sample_rate = sr;
+        }
     }
 
     pub fn ingestItem(self: *RealtimeSession, item: *proto.ItemCreate) !void {
         if (item.image_bytes) |img| {
+            // Preserve full-screen reference when an ROI/crop frame arrives (#5).
+            if (controls_mod.isCropFrameNote(item.text)) {
+                if (self.pending_crop_image) |old| self.allocator.free(old);
+                self.pending_crop_image = img;
+                item.image_bytes = null;
+                if (item.text) |txt| {
+                    const tagged = try std.fmt.allocPrint(self.allocator, "[Region crop — full screen preserved] {s}", .{txt});
+                    if (self.pending_frame_note) |old| self.allocator.free(old);
+                    self.pending_frame_note = tagged;
+                }
+                return;
+            }
             if (self.pending_image) |old| self.allocator.free(old);
             self.pending_image = img;
             item.image_bytes = null;
@@ -233,9 +311,62 @@ pub const RealtimeSession = struct {
             return;
         }
         if (item.text) |txt| {
+            if (controls_mod.isEmergencyStopPhrase(txt)) {
+                _ = self.cancel_flag.trigger();
+                self.actions_frozen_by_speech = true;
+            }
             if (self.pending_text.items.len > 0) try self.pending_text.append(self.allocator, '\n');
             try self.pending_text.appendSlice(self.allocator, txt);
+            if (controls_mod.normalizeChineseCommand(txt)) |canon| {
+                try self.pending_text.appendSlice(self.allocator, " [action_hint: ");
+                try self.pending_text.appendSlice(self.allocator, canon);
+                try self.pending_text.append(self.allocator, ']');
+            }
         }
+    }
+
+    pub fn planTurn(self: *const RealtimeSession, kv_frames: usize, incoming_tokens: usize) struct {
+        incremental: bool,
+        compacted: bool,
+    } {
+        const over_budget = kv_frames > 0 and
+            kv_frames + incoming_tokens + self.max_output_tokens > self.context_budget;
+        const compacted = self.session_active and (kv_frames >= 7168 or over_budget);
+        return .{ .incremental = self.session_active and !compacted, .compacted = compacted };
+    }
+
+    pub fn cacheRealtimeImage(
+        self: *RealtimeSession,
+        ops: *const generation.RealtimeOps,
+        frame: []const u8,
+        image: generation.RealtimeImageHandle,
+    ) !void {
+        const frame_copy = try self.allocator.dupe(u8, frame);
+        errdefer self.allocator.free(frame_copy);
+        const image_copy = try ops.cloneImage(image, self.allocator);
+        errdefer ops.freeImage(image_copy, self.allocator);
+        if (self.omni_cached_frame) |old| self.allocator.free(old);
+        if (self.rt_cached_image) |old| {
+            if (self.rt_ops) |old_ops| old_ops.freeImage(old, self.allocator);
+        }
+        self.rt_ops = ops;
+        self.omni_cached_frame = frame_copy;
+        self.omni_cached_frame_hash = std.hash.Wyhash.hash(0, frame_copy);
+        self.rt_cached_image = image_copy;
+    }
+
+    pub fn cachedRealtimeImage(
+        self: *RealtimeSession,
+        ops: *const generation.RealtimeOps,
+        frame: []const u8,
+    ) !?generation.RealtimeImageHandle {
+        const cached_frame = self.omni_cached_frame orelse return null;
+        const cached_img = self.rt_cached_image orelse return null;
+        if (cached_frame.len != frame.len) return null;
+        if (std.hash.Wyhash.hash(0, frame) != self.omni_cached_frame_hash) return null;
+        if (!std.mem.eql(u8, cached_frame, frame)) return null;
+        self.stats.vision_cache_hits += 1;
+        return try ops.cloneImage(cached_img, self.allocator);
     }
 
     pub fn recordAction(self: *RealtimeSession, text: []const u8) void {
@@ -246,6 +377,21 @@ pub const RealtimeSession = struct {
             self.allocator.free(self.recent_actions.orderedRemove(0));
         }
         self.recent_actions.append(self.allocator, copy) catch self.allocator.free(copy);
+    }
+
+    /// Observe a full-screen frame against `stuck_breaker` (#3).
+    /// Only counts consecutive no-change strikes when the preceding turn emitted
+    /// a desktop action; idle passive frames update the baseline thumbnail only.
+    pub fn observeScreenFrame(self: *RealtimeSession, image_bytes: []const u8) ?controls_mod.ActionStuckBreaker.StepVerdict {
+        var rgb = qwen38_preprocess.decodeRgbBytes(image_bytes) catch return null;
+        defer rgb.deinit();
+        const thumb = controls_mod.ActionStuckBreaker.makeThumbFromRgb(rgb.pixels, rgb.width, rgb.height) catch return null;
+        if (!self.last_turn_had_action) {
+            self.stuck_breaker.last_thumb = thumb;
+            self.stuck_breaker.consecutive_no_change = 0;
+            return .changed;
+        }
+        return self.stuck_breaker.observePostAction(thumb);
     }
 
     pub fn buildCompactedSystem(self: *const RealtimeSession, allocator: std.mem.Allocator, base_instructions: []const u8) ![]u8 {
@@ -261,10 +407,11 @@ pub const RealtimeSession = struct {
     }
 
     pub fn snapshot(self: *const RealtimeSession, state: *const ServerState) proto.SessionSnapshot {
+        const has_rt = state.vtable.realtime != null;
         return .{
             .model_name = state.model_name,
-            .has_vision = state.vtable.vision != null or state.qwen3_omni != null,
-            .has_incremental = if (state.vtable.mtp) |m| m.appendText != null else (state.qwen3_omni != null),
+            .has_vision = state.vtable.vision != null or (if (state.vtable.realtime) |r| r.supports_vision else false),
+            .has_incremental = if (state.vtable.mtp) |m| m.appendText != null else has_rt,
             .audio_output = self.audio_output,
             .voice = self.voice,
             .context_budget = self.context_budget,
@@ -274,7 +421,7 @@ pub const RealtimeSession = struct {
     }
 
     pub fn hasIsolatedSlot(state: *const ServerState) bool {
-        if (state.qwen3_omni != null) return true;
+        if (state.vtable.realtime != null) return true;
         return if (state.vtable.mtp) |m| m.selectSessionSlot != null else false;
     }
 
@@ -295,4 +442,135 @@ test "CancelFlag atomic trigger and reset" {
     try std.testing.expect(flag.isCancelled());
     flag.reset();
     try std.testing.expect(!flag.isCancelled());
+}
+
+test "realtime turn plan reports cold incremental and compacted states" {
+    var session = try RealtimeSession.init(std.testing.allocator);
+    defer session.deinit();
+    var plan = session.planTurn(0, 100);
+    try std.testing.expect(!plan.incremental and !plan.compacted);
+    session.session_active = true;
+    plan = session.planTurn(100, 100);
+    try std.testing.expect(plan.incremental and !plan.compacted);
+    session.context_budget = 1024;
+    plan = session.planTurn(900, 200);
+    try std.testing.expect(!plan.incremental and plan.compacted);
+}
+
+test "realtime vision cache retains encoded image handle and resets" {
+    const allocator = std.testing.allocator;
+    const TestImg = struct { n_pads: usize };
+    const TestOps = struct {
+        fn dummyBind(_: *anyopaque, s: @import("mlx").c.c.mlx_stream) @import("mlx").c.c.mlx_stream {
+            return s;
+        }
+        fn dummyCreate(_: *anyopaque, _: std.mem.Allocator, _: u64) anyerror!generation.RealtimeSessionHandle {
+            return error.NotImplemented;
+        }
+        fn dummyDestroy(_: generation.RealtimeSessionHandle, _: std.mem.Allocator) void {}
+        fn dummyReset(_: generation.RealtimeSessionHandle) void {}
+        fn dummyCancel(_: generation.RealtimeSessionHandle) void {}
+        fn dummyKvLen(_: generation.RealtimeSessionHandle) usize {
+            return 0;
+        }
+        fn dummySetMax(_: generation.RealtimeSessionHandle, _: usize) void {}
+        fn dummyEncodeImg(_: generation.RealtimeSessionHandle, _: std.mem.Allocator, _: []const u8, _: i64) anyerror!generation.RealtimeImageHandle {
+            return error.NotImplemented;
+        }
+        fn cloneImg(h: generation.RealtimeImageHandle, alloc: std.mem.Allocator) anyerror!generation.RealtimeImageHandle {
+            const src: *const TestImg = @ptrCast(@alignCast(h));
+            const dst = try alloc.create(TestImg);
+            dst.* = src.*;
+            return @ptrCast(dst);
+        }
+        fn numToks(h: generation.RealtimeImageHandle) usize {
+            const img: *const TestImg = @ptrCast(@alignCast(h));
+            return img.n_pads;
+        }
+        fn freeImg(h: generation.RealtimeImageHandle, alloc: std.mem.Allocator) void {
+            const img: *TestImg = @ptrCast(@alignCast(h));
+            alloc.destroy(img);
+        }
+        fn dummyEncodeAudio(_: generation.RealtimeSessionHandle, _: []const u8, _: u32) anyerror!Array {
+            return error.NotImplemented;
+        }
+        fn dummyRunTurn(
+            _: generation.RealtimeSessionHandle,
+            _: []const u32,
+            _: ?Array,
+            _: []const generation.RealtimeImageHandle,
+            _: bool,
+            _: generation.RealtimeTurnCallbacks,
+        ) anyerror!generation.RealtimeTurnResult {
+            return error.NotImplemented;
+        }
+    };
+    const ops = generation.RealtimeOps{
+        .backend_name = "test",
+        .bindStream = &TestOps.dummyBind,
+        .createSession = &TestOps.dummyCreate,
+        .destroySession = &TestOps.dummyDestroy,
+        .resetConversation = &TestOps.dummyReset,
+        .requestCancel = &TestOps.dummyCancel,
+        .kvLen = &TestOps.dummyKvLen,
+        .setMaxReplyTokens = &TestOps.dummySetMax,
+        .encodeImageBytes = &TestOps.dummyEncodeImg,
+        .cloneImage = &TestOps.cloneImg,
+        .imageNumTokens = &TestOps.numToks,
+        .freeImage = &TestOps.freeImg,
+        .encodeAudioPcm16 = &TestOps.dummyEncodeAudio,
+        .runTurn = &TestOps.dummyRunTurn,
+    };
+
+    var session = try RealtimeSession.init(allocator);
+    defer session.deinit();
+    var image = TestImg{ .n_pads = 2 };
+    try session.cacheRealtimeImage(&ops, "frame-a", @ptrCast(&image));
+    const cached = (try session.cachedRealtimeImage(&ops, "frame-a")).?;
+    defer ops.freeImage(cached, allocator);
+    try std.testing.expectEqual(@as(usize, 2), ops.imageNumTokens(cached));
+    try std.testing.expectEqual(@as(u64, 1), session.stats.vision_cache_hits);
+    try std.testing.expect((try session.cachedRealtimeImage(&ops, "frame-b")) == null);
+    session.resetLiveState();
+    try std.testing.expect((try session.cachedRealtimeImage(&ops, "frame-a")) == null);
+}
+
+test "realtime session routes crop image separately and trips stuck_breaker after actions" {
+    const allocator = std.testing.allocator;
+    var session = try RealtimeSession.init(allocator);
+    defer session.deinit();
+
+    // 1. Full screen followed by ROI crop preserves latest_frame_bytes and populates pending_crop_image.
+    var full_item = proto.ItemCreate{
+        .text = try allocator.dupe(u8, "Frontmost app: Safari (1440x900)"),
+        .image_bytes = try allocator.dupe(u8, "full-screen-bytes"),
+    };
+    defer full_item.deinit(allocator);
+    try session.ingestItem(&full_item);
+    try std.testing.expectEqualStrings("full-screen-bytes", session.latest_frame_bytes.?);
+    try std.testing.expect(session.pending_crop_image == null);
+
+    var crop_item = proto.ItemCreate{
+        .text = try allocator.dupe(u8, "[region_crop 200x120]"),
+        .image_bytes = try allocator.dupe(u8, "crop-bytes"),
+    };
+    defer crop_item.deinit(allocator);
+    try session.ingestItem(&crop_item);
+    try std.testing.expectEqualStrings("full-screen-bytes", session.latest_frame_bytes.?);
+    try std.testing.expectEqualStrings("crop-bytes", session.pending_crop_image.?);
+
+    // 2. Real PNG fixture: passive frames never trip breaker; 3 identical post-action frames trip it.
+    var threaded = std.Io.Threaded.init(allocator, .{ .environ = .empty });
+    defer threaded.deinit();
+    const png_bytes = try std.Io.Dir.cwd().readFileAlloc(threaded.io(), "tests/fixtures/qwen38_test_64x96.png", allocator, .limited(1024 * 1024));
+    defer allocator.free(png_bytes);
+
+    session.last_turn_had_action = false;
+    try std.testing.expectEqual(controls_mod.ActionStuckBreaker.StepVerdict.changed, session.observeScreenFrame(png_bytes).?);
+    try std.testing.expectEqual(controls_mod.ActionStuckBreaker.StepVerdict.changed, session.observeScreenFrame(png_bytes).?);
+
+    session.last_turn_had_action = true;
+    try std.testing.expectEqual(controls_mod.ActionStuckBreaker.StepVerdict.unchanged, session.observeScreenFrame(png_bytes).?);
+    try std.testing.expectEqual(controls_mod.ActionStuckBreaker.StepVerdict.unchanged, session.observeScreenFrame(png_bytes).?);
+    try std.testing.expectEqual(controls_mod.ActionStuckBreaker.StepVerdict.tripped_stuck, session.observeScreenFrame(png_bytes).?);
 }
