@@ -328,7 +328,7 @@ pub const BoundedFrameQueue = struct {
             self.dropped_frames += 1;
             return false;
         }
-        while (self.count >= self.max_frames or self.total_bytes + data.len > self.max_bytes) {
+        while (self.count >= self.max_frames or (self.total_bytes +| data.len) > self.max_bytes) {
             // Evict oldest droppable frame first; if none and incoming is droppable, drop incoming.
             var evicted = false;
             for (0..self.count) |i| {
@@ -346,7 +346,7 @@ pub const BoundedFrameQueue = struct {
                     return false;
                 }
                 // Hard safety ceiling for non-droppable control/text frames under stalled clients.
-                if (self.count >= self.max_frames * 4 or self.total_bytes + data.len > self.max_bytes * 4) {
+                if (self.count >= (self.max_frames *| 4) or (self.total_bytes +| data.len) > (self.max_bytes *| 4)) {
                     return error.QueueOverflow;
                 }
                 break;

@@ -3324,7 +3324,7 @@ const Inkling2NativeOnlyAdapter = struct {
         const self: *Inkling2NativeOnlyAdapter = @ptrCast(@alignCast(raw));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        const depth = speculative_mtp orelse 7;
+        const depth = speculative_mtp orelse return false;
         if (depth == 0) return false;
         const parent = std.fs.path.dirname(self.model_path) orelse ".";
         const candidates = [_][]const u8{

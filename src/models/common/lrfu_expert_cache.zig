@@ -193,6 +193,8 @@ pub const LrfuExpertCache = struct {
 
             if (slot.key) |old_key| {
                 _ = self.map.remove(old_key);
+                slot.key = null;
+                slot.ready = false;
                 self.evictions += 1;
             }
 

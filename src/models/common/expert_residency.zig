@@ -89,7 +89,7 @@ pub fn resolve(
         if (model_bytes > 0) {
             // Reserve max(4 GiB, 25% RAM) for macOS, KV cache, and Metal scratch.
             const reserve = @max(4 * gib, total_ram_bytes / 4);
-            break :blk (model_bytes + reserve > total_ram_bytes);
+            break :blk ((model_bytes +| reserve) > total_ram_bytes);
         }
         break :blk (total_ram_bytes <= low_ram_threshold);
     };
@@ -105,7 +105,7 @@ pub fn resolve(
         const total_ram_mb: usize = @intCast(total_ram_bytes / (1024 * 1024));
         const max_mb: usize = @min(@as(usize, 4096), total_ram_mb / 4);
         const min_slots_mb: usize = if (expert_size_bytes > 0)
-            (8 * expert_size_bytes + (1024 * 1024 - 1)) / (1024 * 1024)
+            ((expert_size_bytes *| 8) +| (1024 * 1024 - 1)) / (1024 * 1024)
         else
             512;
         const target_mb: usize = @max(@as(usize, 512), @max(min_slots_mb, (total_ram_mb * 15) / 100));

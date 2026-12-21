@@ -18,6 +18,7 @@ const qwen4_gdn = @import("../qwen4/gdn.zig");
 const config_mod = @import("config.zig");
 const thinker_mod = @import("thinker.zig");
 const native = @import("../../metal_infer/code2wav_native.zig");
+const gpu_lock = @import("../../gpu_lock.zig");
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -1372,7 +1373,11 @@ const SharedCode2WavWorker = struct {
 
             var local_model = model_ptr.*;
             local_model.ctx.stream.inner = worker_stream;
-            const res = local_model.decodeIncremental(frames, codec_state);
+            const res = blk_dec: {
+                gpu_lock.lock();
+                defer gpu_lock.unlock();
+                break :blk_dec local_model.decodeIncremental(frames, codec_state);
+            };
             alloc.free(frames);
 
             var out_pcm: ?[]f32 = null;
@@ -1500,6 +1505,9 @@ pub const AsyncSpeechStream = struct {
             return err;
         };
         _ = pthread.pthread_mutex_lock(&SharedCode2WavWorker.mu);
+        while (SharedCode2WavWorker.state.load(.acquire) != SharedCode2WavWorker.IDLE) {
+            _ = pthread.pthread_cond_wait(&SharedCode2WavWorker.cond, &SharedCode2WavWorker.mu);
+        }
         SharedCode2WavWorker.job_allocator = self.stream.allocator;
         SharedCode2WavWorker.job_model = self.stream.model;
         SharedCode2WavWorker.job_frames = owned;

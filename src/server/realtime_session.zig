@@ -316,17 +316,26 @@ pub const RealtimeSession = struct {
                 self.actions_frozen_by_speech = true;
             }
             const max_pending_text_bytes: usize = 256 * 1024;
-            if (self.pending_text.items.len + txt.len > max_pending_text_bytes) {
-                const keep_limit = max_pending_text_bytes / 2;
-                if (self.pending_text.items.len > keep_limit) {
-                    const drop = self.pending_text.items.len - keep_limit;
+            const append_slice = blk_trim: {
+                if (txt.len <= max_pending_text_bytes) break :blk_trim txt;
+                var start = txt.len - max_pending_text_bytes;
+                while (start < txt.len and (txt[start] & 0xC0) == 0x80) : (start += 1) {}
+                break :blk_trim txt[start..];
+            };
+            const sep_len: usize = if (self.pending_text.items.len > 0) 1 else 0;
+            if (self.pending_text.items.len + sep_len + append_slice.len > max_pending_text_bytes) {
+                const max_keep = max_pending_text_bytes -| (sep_len + append_slice.len);
+                if (self.pending_text.items.len > max_keep) {
+                    var drop = self.pending_text.items.len - max_keep;
+                    while (drop < self.pending_text.items.len and (self.pending_text.items[drop] & 0xC0) == 0x80) : (drop += 1) {}
                     const rem = self.pending_text.items.len - drop;
-                    std.mem.copyForwards(u8, self.pending_text.items[0..rem], self.pending_text.items[drop..]);
+                    if (rem > 0) {
+                        std.mem.copyForwards(u8, self.pending_text.items[0..rem], self.pending_text.items[drop..]);
+                    }
                     self.pending_text.shrinkRetainingCapacity(rem);
                 }
             }
             if (self.pending_text.items.len > 0) try self.pending_text.append(self.allocator, '\n');
-            const append_slice = if (txt.len > max_pending_text_bytes) txt[txt.len - max_pending_text_bytes ..] else txt;
             try self.pending_text.appendSlice(self.allocator, append_slice);
             if (controls_mod.normalizeChineseCommand(txt)) |canon| {
                 try self.pending_text.appendSlice(self.allocator, " [action_hint: ");

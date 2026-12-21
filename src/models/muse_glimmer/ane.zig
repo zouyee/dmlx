@@ -238,7 +238,11 @@ pub const MuseAneProj = struct {
         if (qwen4_ane.qwen4_ane_failed(self.eng) != 0) return error.AneFailed;
 
         if (total_rows <= max_r) {
-            return self.projectChunkLocked(allocator, ctx, layer_idx, x_bf16);
+            var y = try self.projectChunkLocked(allocator, ctx, layer_idx, x_bf16);
+            errdefer y.deinit();
+            // Materialize unpack before unlocking so another caller cannot overwrite IOSurface slot 0.
+            try y.eval();
+            return y;
         }
 
         var parts: std.ArrayList(Array) = .empty;

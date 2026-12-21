@@ -749,12 +749,14 @@ int qwen38_native_configure_kv_quant(Qwen38NativeEngine *eng_ptr, int32_t bits, 
         if (bits == 8) {
             if (!eng->p_attn_q_rope_wht || !eng->p_attn_kv_rope_write_q8 || !eng->p_sdpa_verify_q8) return -1;
             const int32_t max_cap = (max_seq > 0) ? max_seq : 131072;
-            if (eng->kv_q8[0].enabled && eng->kv_q8[0].max_cap >= max_cap) return 0;
+            if (eng->kv_q8[0].enabled && eng->kv_q8[0].max_cap >= max_cap &&
+                eng->kv_q8[1].enabled && eng->kv_q8[1].max_cap >= max_cap) return 0;
             int n_attn = 0;
             for (int l = 0; l < eng->num_layers; ++l) if (eng->layers[l].is_attn) n_attn++;
+            for (int s = 0; s < 2; ++s) dmlx_kv_hadamard_bank_destroy_res(&eng->kv_q8[s], eng->residency_set);
             for (int s = 0; s < 2; ++s) {
-                dmlx_kv_hadamard_bank_destroy_res(&eng->kv_q8[s], eng->residency_set);
                 if (dmlx_kv_hadamard_bank_init(&eng->kv_q8[s], eng->dev, eng->lib, nil, n_attn, 4, 256, max_cap, 1, "qwen38") != 0) {
+                    for (int j = 0; j <= s; ++j) dmlx_kv_hadamard_bank_destroy_res(&eng->kv_q8[j], eng->residency_set);
                     return -1;
                 }
                 dmlx_kv_hadamard_bank_add_residency(&eng->kv_q8[s], eng->residency_set);

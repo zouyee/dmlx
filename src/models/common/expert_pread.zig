@@ -71,7 +71,7 @@ pub const ExpertPreadLoader = struct {
             .n_layers = 0,
             .expert_size = 0,
             .n_experts = 256,
-            .buffers = undefined,
+            .buffers = [_][]u8{&.{}} ** MAX_PARALLEL,
             .max_parallel = @min(max_parallel, MAX_PARALLEL),
             .pool = undefined,
             .component_offsets = [_]usize{0} ** 6,
@@ -100,6 +100,20 @@ pub const ExpertPreadLoader = struct {
         self.n_experts = @intCast(root.get("n_experts").?.integer);
 
         const layers_obj = root.get("layers").?.object;
+        errdefer {
+            for (0..self.n_layers) |i| {
+                if (self.layer_fds[i] != -1) {
+                    _ = std.c.close(self.layer_fds[i]);
+                    self.layer_fds[i] = -1;
+                }
+            }
+            for (0..self.max_parallel) |i| {
+                if (self.buffers[i].len > 0) {
+                    std.c.free(@ptrCast(self.buffers[i].ptr));
+                    self.buffers[i] = &.{};
+                }
+            }
+        }
         var layers_it = layers_obj.iterator();
         while (layers_it.next()) |entry| {
             const layer_idx = std.fmt.parseInt(usize, entry.key_ptr.*, 10) catch continue;
@@ -139,21 +153,6 @@ pub const ExpertPreadLoader = struct {
             self.layer_fds[self.n_layers] = fd;
             self.layer_idx_to_packed[layer_idx] = self.n_layers;
             self.n_layers += 1;
-        }
-
-        errdefer {
-            for (0..self.n_layers) |i| {
-                if (self.layer_fds[i] != -1) {
-                    _ = std.c.close(self.layer_fds[i]);
-                    self.layer_fds[i] = -1;
-                }
-            }
-            for (0..self.max_parallel) |i| {
-                if (self.buffers[i].len > 0) {
-                    std.c.free(@ptrCast(self.buffers[i].ptr));
-                    self.buffers[i] = &.{};
-                }
-            }
         }
 
         // flash-moe: 2MB-aligned buffers for optimal DMA (3.6x faster).

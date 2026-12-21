@@ -612,7 +612,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         std.log.info("MLX cache limit: {d} MiB", .{limit >> 20});
     }
     var context_limit: usize = 0;
-    if (is_inkling) {
+    if (is_inkling and !is_mlx_free) {
         var inkling_cfg = try inkling2_loader.parseInkling2Config(allocator, config_content);
         defer inkling_cfg.deinit();
         const weight_bytes = try mlx_memory.getActiveMemory();
@@ -677,7 +677,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         .start_time_unix = start_time_unix,
         .max_model_len = if (context_limit > 0) context_limit else parseMaxPositionEmbeddings(config_content),
         .context_limit = context_limit,
-        .inkling = if (is_inkling) @ptrCast(@alignCast(vtable.ptr)) else null,
+        .inkling = if (is_inkling and !is_mlx_free) @ptrCast(@alignCast(vtable.ptr)) else null,
         .chat_template = chat_template,
         .caches = caches,
         .model_pool = model_pool,

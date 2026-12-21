@@ -123,7 +123,7 @@ pub const NativeCalibration = struct {
         }
         self.cost_samples[bi][draft_nodes] = @min(cnt + 1, 10_000);
 
-        if (draft_nodes > 0) {
+        if (draft_nodes > 0 and std.math.isFinite(accepted_drafts_avg) and accepted_drafts_avg >= 0.0) {
             const p_est = std.math.clamp(accepted_drafts_avg / @as(f32, @floatFromInt(draft_nodes)), 0.05, 0.98);
             const p_alpha: f32 = if (self.prior_samples < 8) 0.25 else 0.08;
             var i: usize = 1;
@@ -166,7 +166,7 @@ pub const NativeCalibration = struct {
         if (n_pts < 2) return .{ .n_points = n_pts };
         const nf: f64 = @floatFromInt(n_pts);
         const denom = nf * sum_xx - sum_x * sum_x;
-        if (@abs(denom) < 1e-9) return .{ .n_points = n_pts };
+        if (@abs(denom) < 1e-9) return .{ .n_points = 0 };
         const c1 = @max(0.0, (nf * sum_xy - sum_x * sum_y) / denom);
         const c0 = @max(0.1, (sum_y - c1 * sum_x) / nf);
         return .{
@@ -184,7 +184,7 @@ pub const NativeCalibration = struct {
         const bi = batch_size - 1;
         if (self.cost_samples[bi][draft_nodes] > 0) return self.cost_ms[bi][draft_nodes];
         const fit = self.fitLinearCost();
-        if (fit.n_points < 2) return null;
+        if (fit.n_points < 2 or fit.c0_ms <= 0.0) return null;
         const L: f64 = @floatFromInt(batch_size * (draft_nodes + 1));
         return fit.c0_ms + fit.c1_ms * L;
     }
@@ -518,4 +518,13 @@ test "NativeCalibration parseJson rejects non-positive or out-of-range cached va
     try std.testing.expectApproxEqAbs(@as(f64, 30.0), cal.cost_ms[0][3], 1e-6);
     try std.testing.expect(cal.prior_p[1] >= 0.05 and cal.prior_p[1] <= 0.99);
     try std.testing.expect(cal.prior_p[2] >= 0.05 and cal.prior_p[2] <= 0.99);
+
+    // Collinear observations (same L = b * (n + 1) = 4 for (B=1,n=3) and (B=2,n=1))
+    // must not produce a degenerate 0.0 ms linear fit.
+    var cal_col = NativeCalibration{ .allocator = allocator, .persist_enabled = false };
+    defer cal_col.deinit();
+    cal_col.observe(1, 3, 25.0, 2.0);
+    cal_col.observe(2, 1, 28.0, 1.0);
+    try std.testing.expectEqual(@as(usize, 0), cal_col.fitLinearCost().n_points);
+    try std.testing.expect(cal_col.estimateCostMs(1, 5) == null);
 }

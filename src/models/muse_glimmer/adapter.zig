@@ -673,7 +673,7 @@ const MuseGlimmerNativeOnlyAdapter = struct {
         const self: *MuseGlimmerNativeOnlyAdapter = @ptrCast(@alignCast(ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        const depth = speculative_mtp orelse 7;
+        const depth = speculative_mtp orelse return false;
         if (depth == 0) return false;
         self.runner.spec.setMaxNodes(depth);
         return true;

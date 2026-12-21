@@ -255,6 +255,7 @@ pub const ExpertStreamProvider = struct {
             .swiglu_limit = swiglu_limit,
             .layer_meta = layer_meta,
         };
+        errdefer provider.deinit();
 
         switch (strategy) {
             .preload => {
@@ -692,6 +693,7 @@ pub const ExpertStreamProvider = struct {
         }
 
         const arr = Array.fromData(self.allocator, f32, &out_total, &[_]i32{4096}) catch return null;
+        defer arr.deinit();
         return shape_mod.reshape(self.ctx, arr, &[_]i32{ 1, 1, 4096 }) catch return null;
     }
 
@@ -724,6 +726,7 @@ pub const ExpertStreamProvider = struct {
         const metal = @import("../metal_moe.zig");
         metal.forward(ptrs[0..@min(expert_ids.len, 6)], hidden, &remapped_scores, &out) catch return null;
         const arr = Array.fromData(self.allocator, f32, &out, &[_]i32{4096}) catch return null;
+        defer arr.deinit();
         const result = shape_mod.reshape(self.ctx, arr, &[_]i32{ 1, 1, 4096 }) catch return null;
         return result;
     }

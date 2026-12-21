@@ -761,10 +761,17 @@ int inkling2_native_configure_kv_quant(Ink2NativeEngine *eng_ptr, int32_t bits, 
         if (bits == 8) {
             if (eng->hd != 128 || !eng->p_rel_tree_sdpa_q8) return -1;
             const int32_t max_cap = (max_seq > 0) ? max_seq : 131072;
-            if (eng->kv_q8[0].enabled && eng->kv_q8[0].max_cap >= max_cap) return 0;
+            bool all_ready = true;
+            for (int s = 0; s < MAX_BATCH_SLOTS; ++s) {
+                if (!eng->kv_q8[s].enabled || eng->kv_q8[s].max_cap < max_cap) { all_ready = false; break; }
+            }
+            if (all_ready) return 0;
             for (int s = 0; s < MAX_BATCH_SLOTS; ++s) {
                 dmlx_kv_hadamard_bank_destroy_res(&eng->kv_q8[s], eng->residency_set);
+            }
+            for (int s = 0; s < MAX_BATCH_SLOTS; ++s) {
                 if (dmlx_kv_hadamard_bank_init(&eng->kv_q8[s], eng->dev, eng->lib, nil, eng->num_visits, eng->nkv, 128, max_cap, 1, "inkling2") != 0) {
+                    for (int j = 0; j <= s; ++j) dmlx_kv_hadamard_bank_destroy_res(&eng->kv_q8[j], eng->residency_set);
                     return -1;
                 }
                 dmlx_kv_hadamard_bank_add_residency(&eng->kv_q8[s], eng->residency_set);
@@ -788,7 +795,11 @@ void inkling2_native_destroy(Ink2NativeEngine *eng_ptr) {
             eng->prefill_gemm = NULL;
         }
         if (@available(macos 15.0, *)) {
-            if (eng->residency_set) [eng->queue removeResidencySet:eng->residency_set];
+            if (eng->residency_set) {
+                [eng->queue removeResidencySet:eng->residency_set];
+                [eng->residency_set endResidency];
+                eng->residency_set = nil;
+            }
         }
         for (int s = 0; s < MAX_BATCH_SLOTS; ++s) {
             dmlx_kv_hadamard_bank_destroy(&eng->kv_q8[s]);

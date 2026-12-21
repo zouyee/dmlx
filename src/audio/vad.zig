@@ -612,7 +612,9 @@ pub const VoiceActivityDetector = struct {
                     const home = std.mem.span(home_z);
                     if (std.fmt.bufPrint(&resolved_buf, "{s}/.cache/dmlx/silero_vad_v6", .{home})) |p| {
                         break :blk p;
-                    } else |_| {}
+                    } else |err| {
+                        std.log.debug("[VAD] HOME path too long for Silero cache lookup: {}", .{err});
+                    }
                 }
                 break :blk null;
             };
@@ -663,6 +665,10 @@ pub const VoiceActivityDetector = struct {
                     gpu_lock.lock();
                     defer gpu_lock.unlock();
                     break :blk s.predictChunk16k(chunk) catch {
+                        // Drop buffered 16 kHz samples on GPU fallback so persistent errors
+                        // cannot accumulate unboundedly in `pending_16k`.
+                        s.pending_16k.clearRetainingCapacity();
+                        consumed = 0;
                         return self.energy.feedPcm16(pcm16_le);
                     };
                 };

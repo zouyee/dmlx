@@ -662,6 +662,7 @@ pub const Inkling2NativeRunner = struct {
             .use_q8 = use_q8,
         };
         for (&self.visits) |*v| v.reset();
+        self.configureKvQuant(if (use_q8) 8 else 16);
         return self;
     }
 

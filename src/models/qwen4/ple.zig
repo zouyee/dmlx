@@ -229,11 +229,13 @@ pub const HeadTableMeta = struct {
 
 const PlePool = struct {
     const N_WORKERS: usize = 63; // + main thread = 64 total (max 2 preads/thread for S=8, 16 heads)
+    var init_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
     var mu: unistd.pthread_mutex_t = std.mem.zeroes(unistd.pthread_mutex_t);
     var cv_start: unistd.pthread_cond_t = std.mem.zeroes(unistd.pthread_cond_t);
     var cv_done: unistd.pthread_cond_t = std.mem.zeroes(unistd.pthread_cond_t);
     var head_mus: [16]unistd.pthread_mutex_t = [_]unistd.pthread_mutex_t{std.mem.zeroes(unistd.pthread_mutex_t)} ** 16;
-    var initialized: bool = false;
+    var initialized: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+    var active_workers: usize = 0;
     var epoch: u32 = 0;
     var done_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
     var job_heads: []const HeadTableMeta = &.{};
@@ -246,6 +248,12 @@ const PlePool = struct {
     var job_total: usize = 0;
     var job_err: ?anyerror = null;
 
+    fn recordErr(e: anyerror) void {
+        _ = unistd.pthread_mutex_lock(&mu);
+        if (job_err == null) job_err = e;
+        _ = unistd.pthread_mutex_unlock(&mu);
+    }
+
     fn processItem(idx: usize) bool {
         const nh = job_heads.len;
         const w_row_b = job_w_row_b;
@@ -254,7 +262,7 @@ const PlePool = struct {
         const r = job_rows[idx];
         const hm = job_heads[h];
         if (r < 0 or @as(u64, @intCast(r)) >= hm.num_rows) {
-            job_err = error.InvalidPleRow;
+            recordErr(error.InvalidPleRow);
             return false;
         }
         const row: u64 = @intCast(r);
@@ -270,7 +278,7 @@ const PlePool = struct {
             _ = unistd.pthread_mutex_unlock(&head_mus[h]);
             if (!hit) {
                 preadExact(hm.fd, w_dst, hm.weight_off + row * w_row_b) catch |e| {
-                    job_err = e;
+                    recordErr(e);
                     return false;
                 };
                 _ = unistd.pthread_mutex_lock(&head_mus[h]);
@@ -280,7 +288,7 @@ const PlePool = struct {
             }
         } else {
             preadExact(hm.fd, w_dst, hm.weight_off + row * w_row_b) catch |e| {
-                job_err = e;
+                recordErr(e);
                 return false;
             };
         }
@@ -289,7 +297,7 @@ const PlePool = struct {
             @memcpy(job_s_buf[idx * s_row_b .. (idx + 1) * s_row_b], sh[off .. off + s_row_b]);
         } else {
             preadExact(hm.fd, job_s_buf[idx * s_row_b .. (idx + 1) * s_row_b], hm.scales_off + row * s_row_b) catch |e| {
-                job_err = e;
+                recordErr(e);
                 return false;
             };
         }
@@ -298,7 +306,7 @@ const PlePool = struct {
             @memcpy(job_b_buf[idx * s_row_b .. (idx + 1) * s_row_b], bh[off .. off + s_row_b]);
         } else {
             preadExact(hm.fd, job_b_buf[idx * s_row_b .. (idx + 1) * s_row_b], hm.biases_off + row * s_row_b) catch |e| {
-                job_err = e;
+                recordErr(e);
                 return false;
             };
         }
@@ -322,8 +330,8 @@ const PlePool = struct {
             }
             my_epoch = epoch;
             _ = unistd.pthread_mutex_unlock(&mu);
-            runSlice(ti, N_WORKERS + 1);
-            if (done_count.fetchAdd(1, .acq_rel) + 1 == N_WORKERS) {
+            runSlice(ti, active_workers + 1);
+            if (done_count.fetchAdd(1, .acq_rel) + 1 == @as(u32, @intCast(active_workers))) {
                 _ = unistd.pthread_mutex_lock(&mu);
                 _ = unistd.pthread_cond_signal(&cv_done);
                 _ = unistd.pthread_mutex_unlock(&mu);
@@ -332,17 +340,23 @@ const PlePool = struct {
     }
 
     fn ensureInit() void {
-        if (initialized) return;
+        if (initialized.load(.acquire)) return;
+        _ = std.c.pthread_mutex_lock(&init_mu);
+        defer _ = std.c.pthread_mutex_unlock(&init_mu);
+        if (initialized.load(.acquire)) return;
         _ = unistd.pthread_mutex_init(&mu, null);
         _ = unistd.pthread_cond_init(&cv_start, null);
         _ = unistd.pthread_cond_init(&cv_done, null);
         for (&head_mus) |*m| _ = unistd.pthread_mutex_init(m, null);
-        initialized = true;
-        for (0..N_WORKERS) |ti| {
-            if (std.Thread.spawn(.{}, workerLoop, .{ti})) |th| {
+        var spawned: usize = 0;
+        for (0..N_WORKERS) |_| {
+            if (std.Thread.spawn(.{}, workerLoop, .{spawned})) |th| {
                 th.detach();
-            } else |_| {}
+                spawned += 1;
+            } else |_| break;
         }
+        active_workers = spawned;
+        initialized.store(true, .release);
     }
 
     fn dispatch(
@@ -356,6 +370,7 @@ const PlePool = struct {
         total_rows: usize,
     ) !void {
         ensureInit();
+        const nw = active_workers;
         _ = unistd.pthread_mutex_lock(&mu);
         job_heads = heads;
         job_rows = rows;
@@ -368,12 +383,12 @@ const PlePool = struct {
         job_err = null;
         done_count.store(0, .release);
         epoch +%= 1;
-        _ = unistd.pthread_cond_broadcast(&cv_start);
+        if (nw > 0) _ = unistd.pthread_cond_broadcast(&cv_start);
         _ = unistd.pthread_mutex_unlock(&mu);
-        runSlice(N_WORKERS, N_WORKERS + 1);
-        if (done_count.load(.acquire) < N_WORKERS) {
+        runSlice(nw, nw + 1);
+        if (nw > 0 and done_count.load(.acquire) < @as(u32, @intCast(nw))) {
             _ = unistd.pthread_mutex_lock(&mu);
-            while (done_count.load(.acquire) < N_WORKERS) {
+            while (done_count.load(.acquire) < @as(u32, @intCast(nw))) {
                 _ = unistd.pthread_cond_wait(&cv_done, &mu);
             }
             _ = unistd.pthread_mutex_unlock(&mu);

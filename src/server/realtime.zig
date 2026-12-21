@@ -107,7 +107,7 @@ const max_ws_payload_bytes: usize = 16 * 1024 * 1024;
 const idle_ping_interval_ns: u64 = 30 * std.time.ns_per_s;
 const pong_timeout_ns: u64 = 15 * std.time.ns_per_s;
 const idle_session_timeout_ns: u64 = 300 * std.time.ns_per_s;
-const max_barge_pause_ns: u64 = 600 * std.time.ns_per_ms;
+const max_barge_pause_ns: u64 = 250 * std.time.ns_per_ms;
 const max_concurrent_realtime_sessions: usize = 4;
 var active_realtime_sessions = std.atomic.Value(usize).init(0);
 
@@ -409,7 +409,11 @@ fn runOmniRealtimeResponse(
         // next turn re-prefills from a clean system prompt instead of killing the socket.
         std.log.err("[Realtime] turn failed: {}; resetting Omni conversation", .{err});
         if (session.rt_session) |rt_sess| {
-            if (session.rt_ops) |rt_ops| rt_ops.resetConversation(rt_sess);
+            if (session.rt_ops) |rt_ops| {
+                gpu_lock.lock();
+                defer gpu_lock.unlock();
+                rt_ops.resetConversation(rt_sess);
+            }
         }
         session.omni_system_sent = false;
         session.session_active = false;
@@ -761,11 +765,9 @@ fn runOmniRealtimeResponseOnWorker(
                         self.session.vad.energy.barge_in_quiet_samples = 0;
                         self.barge_pause_start_ns = 0;
                     } else {
-                        // Release process-wide GPU lock across pure network poll so HTTP/STT
-                        // requests are not blocked during tentative barge-in hold.
-                        gpu_lock.unlock();
+                        // Keep `gpu_lock` held while `OmniGpuWorker` has `ws_gpu_stream` bound;
+                        // pause window is strictly capped by `max_barge_pause_ns` (250 ms).
                         var cev = proto.pollClientEvent(self.allocator, self.io, self.sink, self.ws_reader, 20);
-                        gpu_lock.lock();
                         defer cev.deinit(self.allocator);
                         if (cev != .would_block) {
                             handleMidStreamClientEvent(self.allocator, self.sink, self.session, &cev, &self.cancelled, self.peer_closed);
@@ -959,7 +961,11 @@ pub fn handleRealtimeConnection(
     try ws_reader.seed(initial_bytes);
 
     var session = try RealtimeSession.init(allocator);
-    session.vad = vad_mod.VoiceActivityDetector.init(allocator, state.ctx, .{}, null);
+    {
+        gpu_lock.lock();
+        defer gpu_lock.unlock();
+        session.vad = vad_mod.VoiceActivityDetector.init(allocator, state.ctx, .{}, null);
+    }
     defer {
         // Join any in-flight async STT thread BEFORE `sender.deinit()` runs
         // (outer defer) so `sink` remains valid throughout its lifetime.
@@ -968,6 +974,8 @@ pub fn handleRealtimeConnection(
             "[Realtime] session summary: turns={d} cancelled={d} session_tokens={d} dropped_audio_frames={d}",
             .{ session.stats.turns, session.stats.cancelled, session.session_tokens, sender.droppedFrames() },
         );
+        gpu_lock.lock();
+        defer gpu_lock.unlock();
         session.deinit();
     }
 
@@ -1013,7 +1021,11 @@ pub fn handleRealtimeConnection(
                 try proto.writeSessionEvent(sink, allocator, session.snapshot(state), "session.updated");
             },
             .session_reset => {
-                session.resetLiveState();
+                {
+                    gpu_lock.lock();
+                    defer gpu_lock.unlock();
+                    session.resetLiveState();
+                }
                 try proto.writeSessionEvent(sink, allocator, session.snapshot(state), "session.updated");
             },
             .item_create => |*it| {
