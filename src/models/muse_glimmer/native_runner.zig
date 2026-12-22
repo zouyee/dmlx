@@ -447,7 +447,7 @@ pub const MuseGlimmerNativeRunner = struct {
             };
         }
 
-        // 4 buckets (128, 256, 384, 512) -> 2-half max chunk 1024 tokens, fast first-time compile.
+        // 8 buckets (64, 128, ..., 512) -> 2-half chunks 128..1024 tokens, eliminating GPU-only 128..255 tails.
         self.ane_ffn = ane_split_mod.ane_split_create_dims(
             gv.ptr,
             uv.ptr,
@@ -455,14 +455,14 @@ pub const MuseGlimmerNativeRunner = struct {
             @intCast(n),
             h,
             inter,
-            128,
-            128,
-            4,
+            64,
+            64,
+            8,
             null,
             0,
         );
         if (self.ane_ffn != null) {
-            std.log.info("[muse_glimmer] 2-half shared ANE FFN prefill enabled (H={d}, I={d}, max_chunk=1024)", .{ h, inter });
+            std.log.info("[muse_glimmer] 2-half shared ANE FFN prefill enabled (H={d}, I={d}, range=128..1024)", .{ h, inter });
         }
         return self.ane_ffn;
     }
@@ -476,7 +476,7 @@ pub const MuseGlimmerNativeRunner = struct {
 
         var argmax_id: i32 = 0;
         const prefill_chunk = effectivePrefillChunk();
-        const ane_opt = if (tokens.len >= 256) self.ensureAneFfn() else null;
+        const ane_opt = if (tokens.len >= 128) self.ensureAneFfn() else null;
         const tail_window_start: usize = if (tokens.len > native_df2.Qwen4NativeDFlash2.ring_capacity)
             tokens.len - native_df2.Qwen4NativeDFlash2.ring_capacity
         else
@@ -488,7 +488,7 @@ pub const MuseGlimmerNativeRunner = struct {
                 if (tokens.len > 1) df2.sync();
             }
             if (ane_opt) |ane| {
-                if (rem >= 256 and ane_split_mod.ane_split_failed(ane) == 0) {
+                if (rem >= 128 and ane_split_mod.ane_split_failed(ane) == 0) {
                     const ane_chunk = @min(@as(usize, 1024), rem);
                     const is_last = (offset + ane_chunk == tokens.len);
                     const out_logits_ptr: ?[*]f32 = if (is_last and out_logits_f32 != null) out_logits_f32.?.ptr else null;

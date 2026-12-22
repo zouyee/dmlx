@@ -2781,6 +2781,7 @@ static int encode_muse_ane_attn_sublayer(
     } else {
         encode_linear(enc, ec, eng, eng->b_norm_f32, eng->b_norm_bf16, &lb->gate_proj, eng->b_gate, n_tokens, use_f16_prefill);
     }
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
     if (lb->kv.format == DMLX_KV_BF16) {
         dmlx_enc_set_pso(enc, ec, eng->pso_qk_rope_kv_bf16);
@@ -2834,8 +2835,10 @@ static int encode_muse_ane_attn_sublayer(
         dmlx_enc_set_bytes(enc, ec, &eng->qk_scale_factor, sizeof(float), 8);
         [enc dispatchThreads:MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n_tokens, 1)
             threadsPerThreadgroup:MTLSizeMake((NSUInteger)(nh + nkv), 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         dmlx_kv_encode_write(enc, ec, &eng->kv_psos, &lb->kv, eng->b_k, eng->b_v, nkv, hd, start_pos, n_tokens);
     }
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
     if (use_prefill_attn_mma) {
         DmlxPrefillAttnDesc ad;
@@ -2862,6 +2865,7 @@ static int encode_muse_ane_attn_sublayer(
         dmlx_kv_encode_flash_split(enc, ec, &eng->kv_psos, &lb->kv,
             eng->b_q, eng->b_fd_o, eng->b_fd_ml,
             nh, nkv, hd, start_pos, eng->sliding_window, attn_scale, n_tokens);
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         dmlx_enc_set_pso(enc, ec, eng->pso_flash_merge_gate);
         dmlx_enc_set_buf(enc, ec, eng->b_fd_o, 0, 0);
         dmlx_enc_set_buf(enc, ec, eng->b_fd_ml, 0, 1);
@@ -2875,7 +2879,9 @@ static int encode_muse_ane_attn_sublayer(
             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
 
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     encode_linear(enc, ec, eng, eng->b_attn_f32, eng->b_attn_bf16, &lb->o_proj, eng->b_proj_out, n_tokens, use_f16_prefill);
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     int32_t next_cent_1 = 1;
     int32_t out_bf16_for_ane = 0;
     dmlx_enc_set_pso(enc, ec, eng->pso_post_add_next_norm);
@@ -2939,6 +2945,7 @@ static void encode_muse_embed_and_ln0(
     }
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_tokens, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(norm_tg, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
     dmlx_enc_set_pso(enc, ec, eng->pso_centered_rms);
     dmlx_enc_set_buf(enc, ec, h_dst, 0, 0);
@@ -2950,6 +2957,7 @@ static void encode_muse_embed_and_ln0(
     dmlx_enc_set_bytes(enc, ec, &use_f16_prefill, sizeof(use_f16_prefill), 6);
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_tokens, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(norm_tg, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 int muse_glimmer_native_prefill_ane(
@@ -3010,7 +3018,7 @@ int muse_glimmer_native_prefill_ane(
         // Layer 0 Half 0: Embed + Attn + prepare(L0, set0) + pack(half0) -> ANE queue
         {
             id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             DmlxEncoderCache ec;
             dmlx_enc_cache_reset(&ec);
             encode_muse_embed_and_ln0(enc, &ec, eng, 0, eng->b_ane_h[0], na, norm_tg, use_f16_prefill);
@@ -3028,7 +3036,7 @@ int muse_glimmer_native_prefill_ane(
         // Layer 0 Half 1: Embed + Attn + pack(half1) -> ANE queue (overlaps with Half 0 ANE FFN)
         {
             id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             DmlxEncoderCache ec;
             dmlx_enc_cache_reset(&ec);
             encode_muse_embed_and_ln0(enc, &ec, eng, (size_t)na * sizeof(uint32_t), eng->b_ane_h[1], nb, norm_tg, use_f16_prefill);
@@ -3054,7 +3062,7 @@ int muse_glimmer_native_prefill_ane(
             {
                 id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
                 if (ane_split_encode_wait(ane, 0, (__bridge void *)cb) != 0) return -1;
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 DmlxEncoderCache ec;
                 dmlx_enc_cache_reset(&ec);
                 dmlx_enc_set_pso(enc, &ec, eng->pso_ane_join_post_next);
@@ -3074,6 +3082,7 @@ int muse_glimmer_native_prefill_ane(
                 dmlx_enc_set_bytes(enc, &ec, &next_f16, sizeof(next_f16), 13);
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)na, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(norm_tg, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 if (eng->tap_count > 0 && eng->b_taps_bf16) {
                     for (int ti = 0; ti < eng->tap_count; ++ti) {
                         if (eng->tap_layers[ti] == li) {
@@ -3110,7 +3119,7 @@ int muse_glimmer_native_prefill_ane(
             {
                 id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
                 if (ane_split_encode_wait(ane, 1, (__bridge void *)cb) != 0) return -1;
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 DmlxEncoderCache ec;
                 dmlx_enc_cache_reset(&ec);
                 dmlx_enc_set_pso(enc, &ec, eng->pso_ane_join_post_next);
@@ -3130,6 +3139,7 @@ int muse_glimmer_native_prefill_ane(
                 dmlx_enc_set_bytes(enc, &ec, &next_f16, sizeof(next_f16), 13);
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nb, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(norm_tg, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 if (eng->tap_count > 0 && eng->b_taps_bf16) {
                     for (int ti = 0; ti < eng->tap_count; ++ti) {
                         if (eng->tap_layers[ti] == li) {
@@ -3162,6 +3172,7 @@ int muse_glimmer_native_prefill_ane(
                                           eng->b_norm_f32, last_row * (size_t)H * sizeof(float),
                                           eng->b_norm_bf16, last_row * (size_t)H * sizeof(uint16_t),
                                           &eng->lm_head, eng->b_logits, 1, 0);
+                        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                         int32_t logit_total = V;
                         if (eng->final_logit_softcap > 0.0f && out_logits_f32) {
                             float folded_mult = 1.0f;
@@ -3172,6 +3183,7 @@ int muse_glimmer_native_prefill_ane(
                             dmlx_enc_set_bytes(enc, &ec, &eng->final_logit_softcap, sizeof(float), 3);
                             [enc dispatchThreads:MTLSizeMake((NSUInteger)logit_total, 1, 1)
                                 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                             applied_softcap = YES;
                         }
                         if (out_argmax_ids) {
@@ -3183,6 +3195,7 @@ int muse_glimmer_native_prefill_ane(
                             dmlx_enc_set_bytes(enc, &ec, &v_u32, sizeof(v_u32), 3);
                             [enc dispatchThreadgroups:MTLSizeMake(MUSE_ARGMAX_SHARDS, 1, 1)
                                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
                             dmlx_enc_set_pso(enc, &ec, eng->pso_argmax_reduce);
                             dmlx_enc_set_buf(enc, &ec, eng->b_argmax_val, 0, 0);
