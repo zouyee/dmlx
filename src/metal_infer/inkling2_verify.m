@@ -124,6 +124,8 @@ typedef struct {
     id<MTLComputePipelineState> p_qmm_k3072_m16;
     id<MTLComputePipelineState> p_qmm_lmhead_softcap;
     id<MTLComputePipelineState> p_qmm_lmhead_softcap_m16;
+    id<MTLComputePipelineState> p_qmm_lmhead_argmax;
+    id<MTLComputePipelineState> p_argmax_reduce_n;
     id<MTLComputePipelineState> p_tree_sconv_static;
     id<MTLComputePipelineState> p_tree_sconv_dynamic;
     id<MTLComputePipelineState> p_post_attn_conv_res;
@@ -499,6 +501,8 @@ Ink2NativeEngine *inkling2_native_create(const Ink2ModelDesc *desc) {
         eng->p_qmm_k3072_m16 = make_pso(dev, lib, @"ink2_qmm_bn16_k3072_m16");
         eng->p_qmm_lmhead_softcap = make_pso(dev, lib, @"ink2_qmm_lmhead_softcap");
         eng->p_qmm_lmhead_softcap_m16 = make_pso(dev, lib, @"ink2_qmm_lmhead_softcap_m16");
+        eng->p_qmm_lmhead_argmax = make_pso(dev, lib, @"ink2_qmm_lmhead_argmax");
+        eng->p_argmax_reduce_n = make_pso(dev, lib, @"ink2_argmax_reduce_n");
         eng->p_tree_sconv_static = make_pso(dev, lib, @"ink2_tree_sconv_static");
         eng->p_tree_sconv_dynamic = make_pso(dev, lib, @"ink2_tree_sconv_dynamic");
         eng->p_post_attn_conv_res = make_pso(dev, lib, @"ink2_post_attn_conv_res");
@@ -663,9 +667,11 @@ Ink2NativeEngine *inkling2_native_create(const Ink2ModelDesc *desc) {
         eng->buf_final_bf16 = [dev newBufferWithLength:MAX_L * H * 2 options:shared];
         eng->buf_tap = [dev newBufferWithLength:MAX_L * MAX_TAPS * H * 2 options:shared];
         eng->buf_logits_f32 = [dev newBufferWithLength:MAX_L * (size_t)eng->V_unpadded * 4 options:shared];
+        const size_t lmhead_tgs = (size_t)((eng->V_unpadded + 31) / 32);
+        const size_t argmax_parts = lmhead_tgs > 16 ? lmhead_tgs : 16;
         eng->buf_argmax = [dev newBufferWithLength:MAX_L * 4 options:shared];
-        eng->buf_argmax_pv = [dev newBufferWithLength:MAX_L * 16 * 4 options:shared];
-        eng->buf_argmax_pi = [dev newBufferWithLength:MAX_L * 16 * 4 options:shared];
+        eng->buf_argmax_pv = [dev newBufferWithLength:MAX_L * argmax_parts * 4 options:MTLResourceStorageModePrivate];
+        eng->buf_argmax_pi = [dev newBufferWithLength:MAX_L * argmax_parts * 4 options:MTLResourceStorageModePrivate];
         eng->buf_sample_pv = [dev newBufferWithLength:MAX_L * 32 * 32 * 4 options:shared];
         eng->buf_sample_pi = [dev newBufferWithLength:MAX_L * 32 * 32 * 4 options:shared];
         eng->buf_sample_kpos = [dev newBufferWithLength:MAX_L * 8 options:shared];
@@ -782,6 +788,18 @@ int inkling2_native_configure_kv_quant(Ink2NativeEngine *eng_ptr, int32_t bits, 
             dmlx_kv_hadamard_bank_destroy_res(&eng->kv_q8[s], eng->residency_set);
         }
         return 0;
+    }
+}
+
+void inkling2_native_reset_kv_q8(Ink2NativeEngine *eng_ptr, int32_t slot) {
+    if (!eng_ptr) return;
+    Ink2NativeEngineImpl *eng = (__bridge Ink2NativeEngineImpl *)eng_ptr;
+    if (slot < 0) {
+        for (int s = 0; s < MAX_BATCH_SLOTS; ++s) {
+            dmlx_kv_hadamard_bank_reset(&eng->kv_q8[s]);
+        }
+    } else if (slot < MAX_BATCH_SLOTS) {
+        dmlx_kv_hadamard_bank_reset(&eng->kv_q8[slot]);
     }
 }
 
@@ -2015,8 +2033,30 @@ static int inkling2_native_verify_tree_batch_impl(
         VT_BARRIER(enc);
         maybe_encode_tap(enc, eng, eng->buf_final_bf16, eng->num_visits, L);
 
-        // 7. Fused LM Head + Softcap -> buf_logits_f32 [L, V_unpadded] (concurrent with final tap!)
-        {
+        // 7 & 8. LM Head: fused per-TG argmax on greedy verify skips full FP32 logit write+read.
+        if (compute_argmax && eng->p_qmm_lmhead_argmax && eng->p_argmax_reduce_n) {
+            const uint32_t n_tgs = (uint32_t)((eng->V_unpadded + 31) / 32);
+            uint32_t prm[3] = { (uint32_t)L, (uint32_t)eng->V_unpadded, n_tgs };
+            [enc setComputePipelineState:eng->p_qmm_lmhead_argmax];
+            [enc setBuffer:eng->buf_final_half offset:0 atIndex:0];
+            [enc setBuffer:eng->lm_head.w.buf offset:eng->lm_head.w.offset atIndex:1];
+            [enc setBuffer:eng->lm_head.scales.buf offset:eng->lm_head.scales.offset atIndex:2];
+            [enc setBuffer:eng->lm_head.biases.buf offset:eng->lm_head.biases.offset atIndex:3];
+            [enc setBuffer:eng->buf_argmax_pv offset:0 atIndex:4];
+            [enc setBuffer:eng->buf_argmax_pi offset:0 atIndex:5];
+            [enc setBytes:prm length:sizeof(prm) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_tgs, (NSUInteger)((L + 7) / 8), 1)
+                threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
+            VT_BARRIER(enc);
+
+            [enc setComputePipelineState:eng->p_argmax_reduce_n];
+            [enc setBuffer:eng->buf_argmax_pv offset:0 atIndex:0];
+            [enc setBuffer:eng->buf_argmax_pi offset:0 atIndex:1];
+            [enc setBuffer:eng->buf_argmax offset:0 atIndex:2];
+            [enc setBytes:&n_tgs length:sizeof(n_tgs) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)L, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
             const bool use_m16 = (L > 8 && eng->p_qmm_lmhead_softcap_m16 != nil);
             uint32_t prm[3] = { (uint32_t)L, (uint32_t)eng->V_unpadded, f32_bits(eng->final_logit_softcap) };
             [enc setComputePipelineState:(use_m16 ? eng->p_qmm_lmhead_softcap_m16 : eng->p_qmm_lmhead_softcap)];
@@ -2028,27 +2068,26 @@ static int inkling2_native_verify_tree_batch_impl(
             [enc setBytes:prm length:sizeof(prm) atIndex:5];
             NSUInteger tgs = (NSUInteger)((eng->V_unpadded + (use_m16 ? 15 : 31)) / (use_m16 ? 16 : 32));
             [enc dispatchThreadgroups:MTLSizeMake(tgs, use_m16 ? 1 : (NSUInteger)((L + 7) / 8), 1) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
-        }
 
-        // 8. Optional Greedy Argmax inside same CB
-        if (compute_argmax) {
-            VT_BARRIER(enc);
-            uint32_t V = (uint32_t)eng->V_unpadded;
-            [enc setComputePipelineState:eng->p_argmax_part];
-            [enc setBuffer:eng->buf_logits_f32 offset:0 atIndex:0];
-            [enc setBuffer:eng->buf_argmax_pv offset:0 atIndex:1];
-            [enc setBuffer:eng->buf_argmax_pi offset:0 atIndex:2];
-            [enc setBytes:&V length:sizeof(V) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(16, (NSUInteger)L, 1)
-                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            VT_BARRIER(enc);
+            if (compute_argmax) {
+                VT_BARRIER(enc);
+                uint32_t V = (uint32_t)eng->V_unpadded;
+                [enc setComputePipelineState:eng->p_argmax_part];
+                [enc setBuffer:eng->buf_logits_f32 offset:0 atIndex:0];
+                [enc setBuffer:eng->buf_argmax_pv offset:0 atIndex:1];
+                [enc setBuffer:eng->buf_argmax_pi offset:0 atIndex:2];
+                [enc setBytes:&V length:sizeof(V) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(16, (NSUInteger)L, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                VT_BARRIER(enc);
 
-            [enc setComputePipelineState:eng->p_argmax_reduce];
-            [enc setBuffer:eng->buf_argmax_pv offset:0 atIndex:0];
-            [enc setBuffer:eng->buf_argmax_pi offset:0 atIndex:1];
-            [enc setBuffer:eng->buf_argmax offset:0 atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)L, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc setComputePipelineState:eng->p_argmax_reduce];
+                [enc setBuffer:eng->buf_argmax_pv offset:0 atIndex:0];
+                [enc setBuffer:eng->buf_argmax_pi offset:0 atIndex:1];
+                [enc setBuffer:eng->buf_argmax offset:0 atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)L, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
         }
         #undef VT_BARRIER
 

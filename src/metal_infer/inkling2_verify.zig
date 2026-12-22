@@ -302,3 +302,8 @@ pub extern "c" fn inkling2_native_configure_kv_quant(
     bits: i32,
     max_seq: i32,
 ) c_int;
+
+pub extern "c" fn inkling2_native_reset_kv_q8(
+    eng: *Ink2NativeEngine,
+    slot: i32,
+) void;

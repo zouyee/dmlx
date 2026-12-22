@@ -162,6 +162,7 @@ typedef struct Qwen4NativeEngine Qwen4NativeEngine;
 Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc);
 void qwen4_native_destroy(Qwen4NativeEngine *eng);
 int qwen4_native_configure_kv_quant(Qwen4NativeEngine *eng, int32_t bits, int32_t max_seq);
+void qwen4_native_reset_kv_q8(Qwen4NativeEngine *eng);
 
 // Runs layers start_layer..num_layers-1 + PLE1 + final_mixer + fused lm_head + argmax
 // in ONE MTLCommandBuffer + ONE MTLComputeCommandEncoder.

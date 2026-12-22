@@ -663,6 +663,7 @@ pub const Inkling2NativeRunner = struct {
         };
         for (&self.visits) |*v| v.reset();
         self.configureKvQuant(if (use_q8) 8 else 16);
+        self.ensureAne();
         return self;
     }
 
@@ -699,6 +700,7 @@ pub const Inkling2NativeRunner = struct {
         if (self.df2) |d| d.reset();
         self.spec.reset();
         for (&self.visits) |*v| v.reset();
+        ink2_nv.inkling2_native_reset_kv_q8(self.eng, 0);
     }
 
     fn ensureAne(self: *Inkling2NativeRunner) void {
@@ -1111,9 +1113,11 @@ pub const Inkling2NativeRunner = struct {
             if (self.df2) |df2| df2.reset();
             self.spec.reset();
             for (&self.visits) |*v| v.reset();
+            ink2_nv.inkling2_native_reset_kv_q8(self.eng, 0);
         } else if (slot <= 3) {
             if (self.df2) |df2| df2.resetSlot(slot) catch {};
             if (self.extra_slots[slot - 1]) |es| es.reset();
+            ink2_nv.inkling2_native_reset_kv_q8(self.eng, @intCast(slot));
         }
     }
 
@@ -1128,6 +1132,7 @@ pub const Inkling2NativeRunner = struct {
         ink2_nv.inkling2_native_sync(self.eng);
         const es = try self.ensureExtraSlot(slot);
         es.reset();
+        ink2_nv.inkling2_native_reset_kv_q8(self.eng, @intCast(slot));
         if (self.df2) |df2| try df2.resetSlot(slot);
 
         for (&es.visits) |*v| try v.ensureCap(&self.rt, @intCast(tokens.len));

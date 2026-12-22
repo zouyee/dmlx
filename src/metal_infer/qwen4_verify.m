@@ -2932,6 +2932,12 @@ void qwen4_native_sync(Qwen4NativeEngine *eng) {
     }
 }
 
+void qwen4_native_reset_kv_q8(Qwen4NativeEngine *eng) {
+    if (!eng) return;
+    Qwen4NativeEngineImpl *e = (__bridge Qwen4NativeEngineImpl *)eng;
+    dmlx_kv_hadamard_bank_reset(&e->kv_q8);
+}
+
 void qwen4_native_attach_ane(Qwen4NativeEngine *eng, void *ane_qkvz, void *ane_out, void *ane_sh) {
     if (!eng) return;
     Qwen4NativeEngineImpl *e = (__bridge Qwen4NativeEngineImpl *)eng;

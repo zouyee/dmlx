@@ -1054,6 +1054,7 @@ pub const Qwen38NativeRunner = struct {
             self.reset() catch {};
         } else if (self.extra_slot) |es| {
             es.clear();
+            q38_nv.qwen38_native_reset_kv_q8(self.eng, 1);
         }
     }
 
@@ -1067,6 +1068,7 @@ pub const Qwen38NativeRunner = struct {
         if (self.dspine) |ds| try ds.resetSlot(1);
         const es = try self.ensureExtraSlot();
         es.clear();
+        q38_nv.qwen38_native_reset_kv_q8(self.eng, 1);
 
         var gdn_views: [MAX_GDN]q38_nv.Qwen38GdnStateView = undefined;
         var attn_views: [MAX_ATTN]q38_nv.Qwen38AttnStateView = undefined;
