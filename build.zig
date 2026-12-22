@@ -549,6 +549,7 @@ pub fn build(b: *std.Build) void {
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/vit_ane.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/gpu_keepalive.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_prefill_gemm.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
+    lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_prefill_attn.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_gqa_decode.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.linkFramework("IOSurface", .{});
     addMlxGpuStream(b, lib_tests.root_module);
@@ -687,6 +688,7 @@ pub fn build(b: *std.Build) void {
             "src/metal_infer/vit_ane.m",
             "src/metal_infer/gpu_keepalive.m",
             "src/metal_infer/metal_prefill_gemm.m",
+            "src/metal_infer/metal_prefill_attn.m",
             "src/metal_infer/metal_gqa_decode.m",
             "src/vision/imageio_decode.m",
         };
@@ -810,6 +812,11 @@ pub fn build(b: *std.Build) void {
         });
         target_step.root_module.addCSourceFile(.{
             .file = b.path("src/metal_infer/metal_prefill_gemm.m"),
+            .flags = &.{"-fobjc-arc"},
+            .language = .objective_c,
+        });
+        target_step.root_module.addCSourceFile(.{
+            .file = b.path("src/metal_infer/metal_prefill_attn.m"),
             .flags = &.{"-fobjc-arc"},
             .language = .objective_c,
         });

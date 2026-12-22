@@ -21,6 +21,7 @@
 #import "metal_kv_cache.h"
 #include "metal_runtime.h"
 #include "metal_prefill_gemm.h"
+#include "metal_prefill_attn.h"
 
 #define Q4_MAX_LAYERS 48
 #define Q4_MAX_GDN 36
@@ -122,6 +123,7 @@ static int wrap_ple(id<MTLDevice> dev, const Qwen4PleDesc *v, Q4PleBuf *out, NSM
 @public
     DmlxMetalRuntime *runtime;
     DmlxPrefillGemm *prefill_gemm;
+    DmlxPrefillAttn *prefill_attn;
     Qwen4Ane *ane_qkvz;
     Qwen4Ane *ane_out;
     Qwen4AneSh *ane_sh;
@@ -195,7 +197,6 @@ static int wrap_ple(id<MTLDevice> dev, const Qwen4PleDesc *v, Q4PleBuf *out, NSM
     id<MTLComputePipelineState> p_gdn_wide_chain_inplace;
     id<MTLComputePipelineState> p_gdn_commit_conv_chain;
     id<MTLComputePipelineState> p_full_prefill_sdpa_gate;
-    id<MTLComputePipelineState> p_full_prefill_sdpa_gate_mma;
     id<MTLComputePipelineState> p_router_topk8_pack_prefill;
     id<MTLComputePipelineState> p_moe_gu_prefill;
     id<MTLComputePipelineState> p_moe_down_prefill;
@@ -533,6 +534,7 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
         Qwen4NativeEngineImpl *e = [[Qwen4NativeEngineImpl alloc] init];
         e->runtime = rt;
         e->prefill_gemm = rt ? dmlx_prefill_gemm_create(rt) : NULL;
+        e->prefill_attn = rt ? dmlx_prefill_attn_create(rt) : NULL;
         e->dev = dev;
         e->queue = queue;
         e->lib = lib;
@@ -617,7 +619,6 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
         e->p_gdn_wide_chain_inplace = make_pso(dev, lib, @"q4_gdn_wide_chain_inplace");
         e->p_gdn_commit_conv_chain = make_pso(dev, lib, @"q4_gdn_commit_conv_chain");
         e->p_full_prefill_sdpa_gate = make_pso(dev, lib, @"q4_full_prefill_sdpa_gate");
-        e->p_full_prefill_sdpa_gate_mma = make_pso(dev, lib, @"q4_full_prefill_sdpa_gate_mma");
         e->p_ane_unpack_bf16 = make_pso(dev, lib, @"q4_ane_unpack_bf16");
         e->p_router_topk8_pack_prefill = make_pso(dev, lib, @"q4_router_topk8_pack_prefill");
         e->p_moe_gu_prefill = make_pso(dev, lib, @"q4_moe_gu_swiglu_prefill");
@@ -887,6 +888,10 @@ void qwen4_native_destroy(Qwen4NativeEngine *eng) {
         if (e->prefill_gemm) {
             dmlx_prefill_gemm_destroy(e->prefill_gemm);
             e->prefill_gemm = NULL;
+        }
+        if (e->prefill_attn) {
+            dmlx_prefill_attn_destroy(e->prefill_attn);
+            e->prefill_attn = NULL;
         }
         free(e->sme_tile_w_f32); e->sme_tile_w_f32 = NULL;
         free(e->sme_ple_x_f32); e->sme_ple_x_f32 = NULL;
@@ -3559,22 +3564,31 @@ int qwen4_native_prefill_chunk(
                     [enc setBytes:&all_cols length:sizeof(uint32_t) atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake(16, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     Q4_BARRIER(enc);
-                } else if (S >= 8u && e->p_full_prefill_sdpa_gate_mma != nil) {
-                    [enc setComputePipelineState:e->p_full_prefill_sdpa_gate_mma];
-                    [enc setBuffer:e->b_full_q offset:0 atIndex:0];
-                    [enc setBuffer:full_k[fi].buf offset:full_k[fi].offset atIndex:1];
-                    [enc setBuffer:full_v[fi].buf offset:full_v[fi].offset atIndex:2];
-                    [enc setBuffer:e->b_full_all offset:0 atIndex:3];
-                    [enc setBuffer:e->b_full_gated offset:0 atIndex:4];
-                    [enc setBytes:&S length:sizeof(uint32_t) atIndex:5];
-                    [enc setBytes:&old_kv length:sizeof(uint32_t) atIndex:6];
-                    [enc setBytes:&kv_cap length:sizeof(uint32_t) atIndex:7];
-                    [enc setBytes:&all_cols length:sizeof(uint32_t) atIndex:8];
-                    [enc setBuffer:full_pk[fi].buf offset:full_pk[fi].offset atIndex:9];
-                    [enc setBuffer:full_pv[fi].buf offset:full_pv[fi].offset atIndex:10];
-                    [enc setBytes:&pref_len length:sizeof(uint32_t) atIndex:11];
-                    [enc setBytes:&pref_cap length:sizeof(uint32_t) atIndex:12];
-                    [enc dispatchThreadgroups:MTLSizeMake(2, (S + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else if (S >= 8u && e->prefill_attn != NULL) {
+                    DmlxPrefillAttnDesc ad = {0};
+                    ad.q_buf = (__bridge void *)e->b_full_q;
+                    ad.k_slab = (__bridge void *)full_k[fi].buf;
+                    ad.k_off = full_k[fi].offset;
+                    ad.v_slab = (__bridge void *)full_v[fi].buf;
+                    ad.v_off = full_v[fi].offset;
+                    ad.out_buf = (__bridge void *)e->b_full_gated;
+                    ad.prefix_k_slab = (__bridge void *)full_pk[fi].buf;
+                    ad.prefix_k_off = full_pk[fi].offset;
+                    ad.prefix_v_slab = (__bridge void *)full_pv[fi].buf;
+                    ad.prefix_v_off = full_pv[fi].offset;
+                    ad.prefix_len = pref_len;
+                    ad.prefix_cap = pref_cap;
+                    ad.gate_buf = (__bridge void *)e->b_full_all;
+                    ad.gate_row_stride = all_cols;
+                    ad.gate_head_stride = 512u;
+                    ad.gate_head_offset = 256u;
+                    ad.S = S;
+                    ad.old_kv_len = old_kv;
+                    ad.kv_cap = kv_cap;
+                    ad.n_heads = 16u;
+                    ad.n_kv_heads = 2u;
+                    ad.head_dim = 256u;
+                    dmlx_prefill_attn_encode(e->prefill_attn, (__bridge void *)enc, &ad);
                     Q4_BARRIER(enc);
                 } else if (old_kv >= 256u && S <= Q4_MAX_PREFILL) {
                     [enc setComputePipelineState:e->p_full_dense_sdpa_split];
@@ -4229,22 +4243,34 @@ int qwen4_native_prefill_batch(
                     uint32_t kv_cap = (uint32_t)fs->kv_cap;
                     uint32_t pref_len = (uint32_t)fs->prefix_len;
                     uint32_t pref_cap = (uint32_t)fs->prefix_cap;
-                    if (sb >= 8u && e->p_full_prefill_sdpa_gate_mma != nil) {
-                        [enc setComputePipelineState:e->p_full_prefill_sdpa_gate_mma];
-                        [enc setBuffer:e->b_full_q offset:(NSUInteger)off * 4096u * 2u atIndex:0];
-                        [enc setBuffer:full_k[b][fi].buf offset:full_k[b][fi].offset atIndex:1];
-                        [enc setBuffer:full_v[b][fi].buf offset:full_v[b][fi].offset atIndex:2];
-                        [enc setBuffer:e->b_full_all offset:(NSUInteger)off * (NSUInteger)all_cols * 2u atIndex:3];
-                        [enc setBuffer:e->b_full_gated offset:(NSUInteger)off * 4096u * 2u atIndex:4];
-                        [enc setBytes:&sb length:sizeof(uint32_t) atIndex:5];
-                        [enc setBytes:&old_kv length:sizeof(uint32_t) atIndex:6];
-                        [enc setBytes:&kv_cap length:sizeof(uint32_t) atIndex:7];
-                        [enc setBytes:&all_cols length:sizeof(uint32_t) atIndex:8];
-                        [enc setBuffer:full_pk[b][fi].buf offset:full_pk[b][fi].offset atIndex:9];
-                        [enc setBuffer:full_pv[b][fi].buf offset:full_pv[b][fi].offset atIndex:10];
-                        [enc setBytes:&pref_len length:sizeof(uint32_t) atIndex:11];
-                        [enc setBytes:&pref_cap length:sizeof(uint32_t) atIndex:12];
-                        [enc dispatchThreadgroups:MTLSizeMake(2, (sb + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    if (sb >= 8u && e->prefill_attn != NULL) {
+                        DmlxPrefillAttnDesc ad = {0};
+                        ad.q_buf = (__bridge void *)e->b_full_q;
+                        ad.q_off = (NSUInteger)off * 4096u * 2u;
+                        ad.k_slab = (__bridge void *)full_k[b][fi].buf;
+                        ad.k_off = full_k[b][fi].offset;
+                        ad.v_slab = (__bridge void *)full_v[b][fi].buf;
+                        ad.v_off = full_v[b][fi].offset;
+                        ad.out_buf = (__bridge void *)e->b_full_gated;
+                        ad.out_off = (NSUInteger)off * 4096u * 2u;
+                        ad.prefix_k_slab = (__bridge void *)full_pk[b][fi].buf;
+                        ad.prefix_k_off = full_pk[b][fi].offset;
+                        ad.prefix_v_slab = (__bridge void *)full_pv[b][fi].buf;
+                        ad.prefix_v_off = full_pv[b][fi].offset;
+                        ad.prefix_len = pref_len;
+                        ad.prefix_cap = pref_cap;
+                        ad.gate_buf = (__bridge void *)e->b_full_all;
+                        ad.gate_off = (NSUInteger)off * (NSUInteger)all_cols * 2u;
+                        ad.gate_row_stride = all_cols;
+                        ad.gate_head_stride = 512u;
+                        ad.gate_head_offset = 256u;
+                        ad.S = sb;
+                        ad.old_kv_len = old_kv;
+                        ad.kv_cap = kv_cap;
+                        ad.n_heads = 16u;
+                        ad.n_kv_heads = 2u;
+                        ad.head_dim = 256u;
+                        dmlx_prefill_attn_encode(e->prefill_attn, (__bridge void *)enc, &ad);
                     } else {
                         [enc setComputePipelineState:e->p_full_prefill_sdpa_gate];
                         [enc setBuffer:e->b_full_q offset:(NSUInteger)off * 4096u * 2u atIndex:0];

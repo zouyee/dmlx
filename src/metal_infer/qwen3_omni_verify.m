@@ -13,6 +13,7 @@
 #include "metal_common.h"
 #include "metal_gqa_decode.h"
 #include "metal_kv_cache.h"
+#include "metal_prefill_attn.h"
 #include "metal_prefill_gemm.h"
 #include "metal_runtime.h"
 #include "qwen3_omni_verify.h"
@@ -41,6 +42,7 @@ struct Qwen3OmniNativeEngine {
     id<MTLLibrary> lib;
     id<MTLResidencySet> rset API_AVAILABLE(macos(15.0));
     DmlxPrefillGemm *prefill_gemm;
+    DmlxPrefillAttn *prefill_attn;
     DmlxGqaDecode *gqa_decode;
 
     id<MTLComputePipelineState> p_embed_q4;
@@ -66,7 +68,6 @@ struct Qwen3OmniNativeEngine {
     id<MTLComputePipelineState> p_rmsnorm_router_q4_topk8_batch;
     id<MTLComputePipelineState> p_moe_gu_swiglu_q4_batch;
     id<MTLComputePipelineState> p_moe_down_combine_q4_batch;
-    id<MTLComputePipelineState> p_gqa_causal_attn_mma;
     id<MTLComputePipelineState> p_moe_pack_prefill;
     id<MTLComputePipelineState> p_moe_gu_swiglu_prefill;
     id<MTLComputePipelineState> p_moe_down_prefill;
@@ -194,7 +195,6 @@ Qwen3OmniNativeEngine *qwen3_omni_native_create(const Qwen3OmniModelDesc *desc) 
         eng->p_rmsnorm_router_q4_topk8_batch = dmlx_make_pso(dev, lib, "omni_rmsnorm_router_q4_topk8_batch", "qwen3_omni");
         eng->p_moe_gu_swiglu_q4_batch        = dmlx_make_pso(dev, lib, "omni_moe_gu_swiglu_q4_batch", "qwen3_omni");
         eng->p_moe_down_combine_q4_batch     = dmlx_make_pso(dev, lib, "omni_moe_down_combine_q4_batch", "qwen3_omni");
-        eng->p_gqa_causal_attn_mma           = dmlx_make_pso(dev, lib, "omni_gqa_causal_attn_mma", "qwen3_omni");
         eng->p_moe_pack_prefill              = dmlx_make_pso(dev, lib, "omni_moe_pack_prefill", "qwen3_omni");
         eng->p_moe_gu_swiglu_prefill         = dmlx_make_pso(dev, lib, "omni_moe_gu_swiglu_prefill", "qwen3_omni");
         eng->p_moe_down_prefill              = dmlx_make_pso(dev, lib, "omni_moe_down_prefill", "qwen3_omni");
@@ -259,6 +259,7 @@ Qwen3OmniNativeEngine *qwen3_omni_native_create(const Qwen3OmniModelDesc *desc) 
         }
 
         eng->prefill_gemm = dmlx_prefill_gemm_create_with_device((__bridge void *)dev, (__bridge void *)queue);
+        eng->prefill_attn = dmlx_prefill_attn_create_with_device((__bridge void *)dev, (__bridge void *)queue);
         eng->gqa_decode   = dmlx_gqa_decode_create_with_device((__bridge void *)dev, (__bridge void *)queue);
 
         if (@available(macOS 15.0, *)) {
@@ -308,6 +309,10 @@ void qwen3_omni_native_destroy(Qwen3OmniNativeEngine *eng) {
             dmlx_prefill_gemm_destroy(eng->prefill_gemm);
             eng->prefill_gemm = NULL;
         }
+        if (eng->prefill_attn) {
+            dmlx_prefill_attn_destroy(eng->prefill_attn);
+            eng->prefill_attn = NULL;
+        }
         if (eng->gqa_decode) {
             dmlx_gqa_decode_destroy(eng->gqa_decode);
             eng->gqa_decode = NULL;
@@ -342,7 +347,6 @@ void qwen3_omni_native_destroy(Qwen3OmniNativeEngine *eng) {
         eng->p_rmsnorm_router_q4_topk8_batch = nil;
         eng->p_moe_gu_swiglu_q4_batch = nil;
         eng->p_moe_down_combine_q4_batch = nil;
-        eng->p_gqa_causal_attn_mma = nil;
         eng->p_moe_pack_prefill = nil;
         eng->p_moe_gu_swiglu_prefill = nil;
         eng->p_moe_down_prefill = nil;
@@ -1028,7 +1032,7 @@ int qwen3_omni_native_prefill_chunk(
         const uint32_t qkv_prm[4] = { 2048u, 5120u, 0u, B };
         const uint32_t o_prm[4]   = { 4096u, 2048u, 1u, B };
         const bool use_gemm64 = (B >= 16u && eng->prefill_gemm && dmlx_rt_prefill_gemm64_enabled());
-        const bool use_attn_mma = (B >= 16u && eng->p_gqa_causal_attn_mma != nil);
+        const bool use_attn_mma = (B >= 16u && eng->prefill_attn != NULL);
         const bool use_moe_mma = (B >= 16u && eng->p_moe_pack_prefill != nil &&
                                   eng->p_moe_gu_swiglu_prefill != nil &&
                                   eng->p_moe_down_prefill != nil &&
@@ -1088,15 +1092,17 @@ int qwen3_omni_native_prefill_chunk(
             }
 
             if (use_attn_mma) {
-                const uint32_t aprm[3] = { B, (uint32_t)start_pos, kv_cap };
-                dmlx_enc_set_pso(enc, &ec, eng->p_gqa_causal_attn_mma);
-                dmlx_enc_set_buf(enc, &ec, eng->pf_q_rope, 0, 0);
-                dmlx_enc_set_buf(enc, &ec, k_sl.buf, k_sl.offset, 1);
-                dmlx_enc_set_buf(enc, &ec, v_sl.buf, v_sl.offset, 2);
-                dmlx_enc_set_buf(enc, &ec, eng->pf_attn_out, 0, 3);
-                dmlx_enc_set_bytes(enc, &ec, aprm, sizeof(aprm), 4);
-                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((B + 7u) / 8u), 4, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                const DmlxPrefillAttnDesc ad = {
+                    .q_buf = (__bridge void *)eng->pf_q_rope, .q_off = 0,
+                    .k_slab = (__bridge void *)k_sl.buf, .k_off = k_sl.offset,
+                    .v_slab = (__bridge void *)v_sl.buf, .v_off = v_sl.offset,
+                    .out_buf = (__bridge void *)eng->pf_attn_out, .out_off = 0,
+                    .S = B, .old_kv_len = (uint32_t)start_pos, .kv_cap = kv_cap,
+                    .n_heads = 32u, .n_kv_heads = 4u, .head_dim = 128u,
+                    .sliding_window = 0u, .out_is_f16 = 0,
+                };
+                dmlx_prefill_attn_encode(eng->prefill_attn, (__bridge void *)enc, &ad);
+                dmlx_enc_cache_reset(&ec);
             } else {
                 dmlx_enc_set_pso(enc, &ec, eng->p_gqa_causal_attn);
                 dmlx_enc_set_buf(enc, &ec, eng->pf_q_rope, 0, 0);

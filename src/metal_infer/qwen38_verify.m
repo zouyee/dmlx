@@ -16,6 +16,7 @@
 #include "qwen38_verify_kernels.h"
 #include "metal_runtime.h"
 #include "metal_prefill_gemm.h"
+#include "metal_prefill_attn.h"
 #include "ane_split.h"
 #import "metal_common.h"
 #import "metal_kv_cache.h"
@@ -115,6 +116,7 @@ typedef struct {
     id<MTLComputePipelineState> p_sample_reduce;
     // Prefill pipelines
     DmlxPrefillGemm *prefill_gemm;
+    DmlxPrefillAttn *prefill_attn;
     id<MTLComputePipelineState> p_qmm_tile32_half;
     id<MTLComputePipelineState> p_qmm_mpp_bm64;
     id<MTLComputePipelineState> p_silu_mul_to_half;
@@ -125,7 +127,6 @@ typedef struct {
     id<MTLComputePipelineState> p_attn_pf_q_rope;
     id<MTLComputePipelineState> p_attn_pf_sdpa_gate;
     id<MTLComputePipelineState> p_attn_pf_sdpa_gate_bm2;
-    id<MTLComputePipelineState> p_attn_pf_sdpa_gate_mma;
     id<MTLComputePipelineState> p_add_rmsnorm_bf16;
     id<MTLComputePipelineState> p_ane_join_add_rmsnorm;
     id<MTLComputePipelineState> p_ane_tap_copy;
@@ -502,7 +503,6 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     eng->p_attn_pf_q_rope   = make_pso(dev, lib, "q38_prefill_q_norm_rope");
     eng->p_attn_pf_sdpa_gate = make_pso(dev, lib, "q38_prefill_sdpa_gate");
     eng->p_attn_pf_sdpa_gate_bm2 = make_pso(dev, lib, "q38_prefill_sdpa_gate_bm2");
-    eng->p_attn_pf_sdpa_gate_mma = make_pso(dev, lib, "q38_prefill_sdpa_gate_mma");
     eng->p_add_rmsnorm_bf16 = make_pso(dev, lib, "q38_add_rmsnorm_bf16");
     eng->p_ane_join_add_rmsnorm = make_pso(dev, lib, "q38_ane_join_add_rmsnorm");
     eng->p_ane_tap_copy     = make_pso(dev, lib, "q38_ane_tap_copy");
@@ -523,6 +523,7 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
         }
     }
     eng->prefill_gemm = dmlx_prefill_gemm_create_with_device((__bridge void *)dev, (__bridge void *)eng->queue);
+    eng->prefill_attn = dmlx_prefill_attn_create_with_device((__bridge void *)dev, (__bridge void *)eng->queue);
 
     if (!eng->p_embed_rmsnorm || !eng->p_add_rmsnorm || !eng->p_copy_tap ||
         !eng->p_qmm_ct2_k5120 || !eng->p_qmm_ct2_k6144 || !eng->p_qmm_ct2_k17408 ||
@@ -784,6 +785,10 @@ void qwen38_native_destroy(Qwen38NativeEngine *eng_ptr) {
     if (eng->prefill_gemm) {
         dmlx_prefill_gemm_destroy(eng->prefill_gemm);
         eng->prefill_gemm = NULL;
+    }
+    if (eng->prefill_attn) {
+        dmlx_prefill_attn_destroy(eng->prefill_attn);
+        eng->prefill_attn = NULL;
     }
     CFBridgingRelease(eng_ptr);
 }
@@ -2206,18 +2211,32 @@ int qwen38_native_prefill_chunk(
                 const uint32_t p_len_u = (uint32_t)(as->prefix_len > 0 ? as->prefix_len : 0);
                 const uint32_t p_cap_u = (uint32_t)(as->prefix_len > 0 ? as->prefix_cap : as->kv_cap);
                 uint32_t sdpa_params[5] = { S_u32, (uint32_t)as->old_kv_len, (uint32_t)as->kv_cap, p_len_u, p_cap_u };
-                if (eng->p_attn_pf_sdpa_gate_mma && S_u32 >= 8u && ((uint32_t)as->old_kv_len + S_u32) >= 128u) {
-                    [enc setComputePipelineState:eng->p_attn_pf_sdpa_gate_mma];
-                    [enc setBuffer:eng->pf_attn_q offset:0 atIndex:0];
-                    [enc setBuffer:attn_k[ai].buf offset:attn_k[ai].offset atIndex:1];
-                    [enc setBuffer:attn_v[ai].buf offset:attn_v[ai].offset atIndex:2];
-                    [enc setBuffer:eng->pf_attn_q_lin offset:0 atIndex:3];
-                    [enc setBuffer:eng->pf_attn_gated offset:0 atIndex:4];
-                    [enc setBytes:sdpa_params length:sizeof(sdpa_params) atIndex:5];
-                    [enc setBuffer:attn_pk[ai].buf offset:attn_pk[ai].offset atIndex:6];
-                    [enc setBuffer:attn_pv[ai].buf offset:attn_pv[ai].offset atIndex:7];
-                    [enc dispatchThreadgroups:MTLSizeMake(4, (NSUInteger)((S_u32 + 7u) / 8u), 1)
-                        threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
+                if (eng->prefill_attn && S_u32 >= 8u && ((uint32_t)as->old_kv_len + S_u32) >= 128u) {
+                    DmlxPrefillAttnDesc ad = {0};
+                    ad.q_buf = (__bridge void *)eng->pf_attn_q;
+                    ad.k_slab = (__bridge void *)attn_k[ai].buf;
+                    ad.k_off = attn_k[ai].offset;
+                    ad.v_slab = (__bridge void *)attn_v[ai].buf;
+                    ad.v_off = attn_v[ai].offset;
+                    ad.out_buf = (__bridge void *)eng->pf_attn_gated;
+                    ad.prefix_k_slab = (__bridge void *)attn_pk[ai].buf;
+                    ad.prefix_k_off = attn_pk[ai].offset;
+                    ad.prefix_v_slab = (__bridge void *)attn_pv[ai].buf;
+                    ad.prefix_v_off = attn_pv[ai].offset;
+                    ad.prefix_len = p_len_u;
+                    ad.prefix_cap = p_cap_u;
+                    ad.gate_buf = (__bridge void *)eng->pf_attn_q_lin;
+                    ad.gate_row_stride = 24u * 512u;
+                    ad.gate_head_stride = 512u;
+                    ad.gate_head_offset = 256u;
+                    ad.S = S_u32;
+                    ad.old_kv_len = (uint32_t)as->old_kv_len;
+                    ad.kv_cap = (uint32_t)as->kv_cap;
+                    ad.n_heads = 24u;
+                    ad.n_kv_heads = 4u;
+                    ad.head_dim = 256u;
+                    ad.out_is_f16 = 1;
+                    dmlx_prefill_attn_encode(eng->prefill_attn, (__bridge void *)enc, &ad);
                 } else if (eng->p_attn_pf_sdpa_gate_bm2 && S_u32 >= 8u) {
                     [enc setComputePipelineState:eng->p_attn_pf_sdpa_gate_bm2];
                     [enc setBuffer:eng->pf_attn_q offset:0 atIndex:0];
@@ -2560,17 +2579,32 @@ static void encode_ane_mixer_half(
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         uint32_t sd_params[5] = { rows, kv_len, kv_cap, prefix_len, prefix_cap };
-        if (eng->p_attn_pf_sdpa_gate_mma && rows >= 8u && (kv_len + rows) >= 128u) {
-            [enc setComputePipelineState:eng->p_attn_pf_sdpa_gate_mma];
-            [enc setBuffer:eng->ane_attn_q offset:0 atIndex:0];
-            [enc setBuffer:attn_k[ai].buf offset:attn_k[ai].offset atIndex:1];
-            [enc setBuffer:attn_v[ai].buf offset:attn_v[ai].offset atIndex:2];
-            [enc setBuffer:eng->ane_attn_q_lin offset:0 atIndex:3];
-            [enc setBuffer:eng->ane_attn_gated offset:0 atIndex:4];
-            [enc setBytes:sd_params length:sizeof(sd_params) atIndex:5];
-            [enc setBuffer:attn_pk[ai].buf offset:attn_pk[ai].offset atIndex:6];
-            [enc setBuffer:attn_pv[ai].buf offset:attn_pv[ai].offset atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake(4, (NSUInteger)((rows + 7u) / 8u), 1) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
+        if (eng->prefill_attn && rows >= 8u && (kv_len + rows) >= 128u) {
+            DmlxPrefillAttnDesc ad = {0};
+            ad.q_buf = (__bridge void *)eng->ane_attn_q;
+            ad.k_slab = (__bridge void *)attn_k[ai].buf;
+            ad.k_off = attn_k[ai].offset;
+            ad.v_slab = (__bridge void *)attn_v[ai].buf;
+            ad.v_off = attn_v[ai].offset;
+            ad.out_buf = (__bridge void *)eng->ane_attn_gated;
+            ad.prefix_k_slab = (__bridge void *)attn_pk[ai].buf;
+            ad.prefix_k_off = attn_pk[ai].offset;
+            ad.prefix_v_slab = (__bridge void *)attn_pv[ai].buf;
+            ad.prefix_v_off = attn_pv[ai].offset;
+            ad.prefix_len = prefix_len;
+            ad.prefix_cap = prefix_cap;
+            ad.gate_buf = (__bridge void *)eng->ane_attn_q_lin;
+            ad.gate_row_stride = 24u * 512u;
+            ad.gate_head_stride = 512u;
+            ad.gate_head_offset = 256u;
+            ad.S = rows;
+            ad.old_kv_len = kv_len;
+            ad.kv_cap = kv_cap;
+            ad.n_heads = 24u;
+            ad.n_kv_heads = 4u;
+            ad.head_dim = 256u;
+            ad.out_is_f16 = 1;
+            dmlx_prefill_attn_encode(eng->prefill_attn, (__bridge void *)enc, &ad);
         } else if (eng->p_attn_pf_sdpa_gate_bm2 && rows >= 8u) {
             [enc setComputePipelineState:eng->p_attn_pf_sdpa_gate_bm2];
             [enc setBuffer:eng->ane_attn_q offset:0 atIndex:0];
