@@ -19,9 +19,6 @@ const scheduler_mod = @import("../scheduler.zig");
 const prompt_cache_mod = @import("../prompt_cache.zig");
 const prefix_disk_mod = @import("../kvcache/prefix_disk.zig");
 const smelt_config = @import("../models/common/smelt_config.zig");
-const inkling2_mod = @import("../models/inkling2.zig");
-const inkling2_loader = @import("../models/inkling2/loader.zig");
-const inkling2_adapter = @import("../models/inkling2/adapter.zig");
 const mlx_memory = @import("mlx").memory;
 const engine = @import("../engine/root.zig");
 const native_engine_mod = @import("../native_engine.zig");
@@ -141,8 +138,6 @@ pub const ServerState = struct {
     /// Enforced limit on prompt plus generation tokens; 0 = not enforced.
     /// When set, max_model_len reports it.
     context_limit: usize = 0,
-    /// Inkling adapter behind `vtable`, for status reporting.
-    inkling: if (build_options.enable_mlx) ?*inkling2_adapter.Inkling2VTableAdapter else ?*anyopaque = null,
     /// In-memory Responses API object store (GET/DELETE /v1/responses/{id}).
     response_store: response_store_mod.ResponseStore,
 
@@ -549,7 +544,6 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
     }
 
     const is_mlx_free = if (vtable.lifecycle) |lc| lc.mlx_free else false;
-    const is_inkling = std.mem.eql(u8, arch_name, "Inkling2LoopForConditionalGeneration");
     const total_memory = memory_mod.getSystemMemoryBytes();
     const cache_limit: ?u64 = if (is_mlx_free)
         null
@@ -565,26 +559,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         _ = try mlx_memory.setCacheLimit(@intCast(limit));
         std.log.info("MLX cache limit: {d} MiB", .{limit >> 20});
     }
-    var context_limit: usize = 0;
-    if (build_options.enable_mlx and is_inkling and !is_mlx_free) {
-        var inkling_cfg = try inkling2_loader.parseInkling2Config(allocator, config_content);
-        defer inkling_cfg.deinit();
-        const weight_bytes = try mlx_memory.getActiveMemory();
-        const prefix_bytes: u64 = if (config.prefix_cache_entries > 0) @as(u64, config.prefix_cache_mb) << 20 else 0;
-        const inkling: *inkling2_adapter.Inkling2VTableAdapter = @ptrCast(@alignCast(vtable.ptr));
-        inkling.model.kv_bits = config.inkling_kv_bits;
-        context_limit = inkling2_mod.contextTokenLimit(&inkling_cfg, total_memory, weight_bytes, cache_limit.?, prefix_bytes, config.inkling_kv_bits);
-        std.log.info("Inkling context limit: {d} tokens ({s} KV, model_max_length {d}, {d:.1} GiB memory, {d:.1} GiB weights, {d:.1} GiB MLX cache, {d:.1} GiB prefix snapshots, 4 GiB reserved)", .{
-            context_limit,
-            inkling2_loader.kvDtypeName(config.inkling_kv_bits),
-            inkling_cfg.model_max_length,
-            @as(f64, @floatFromInt(total_memory)) / (1 << 30),
-            @as(f64, @floatFromInt(weight_bytes)) / (1 << 30),
-            @as(f64, @floatFromInt(cache_limit.?)) / (1 << 30),
-            @as(f64, @floatFromInt(prefix_bytes)) / (1 << 30),
-        });
-        if (context_limit == 0) return error.InsufficientMemoryForContext;
-    }
+    const context_limit: usize = 0;
     // 7. Initialize ModelPool
     const system_mem = memory_mod.getSystemMemoryBytes();
     const pool_budget = if (system_mem > 0) system_mem / 2 else 16 * 1024 * 1024 * 1024;
@@ -631,7 +606,6 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         .start_time_unix = start_time_unix,
         .max_model_len = if (context_limit > 0) context_limit else parseMaxPositionEmbeddings(config_content),
         .context_limit = context_limit,
-        .inkling = if (build_options.enable_mlx and is_inkling and !is_mlx_free) @ptrCast(@alignCast(vtable.ptr)) else null,
         .chat_template = chat_template,
         .caches = caches,
         .model_pool = model_pool,

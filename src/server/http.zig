@@ -14,7 +14,6 @@ const dynamic_buffer_mod = @import("../engine/dynamic_buffer.zig");
 const config_mod = @import("config.zig");
 const utils_mod = @import("utils.zig");
 const state_mod = @import("state.zig");
-const inkling2_adapter = @import("../models/inkling2/adapter.zig");
 const openai_mod = @import("openai.zig");
 const streaming_mod = @import("streaming.zig");
 const anthropic_mod = @import("anthropic.zig");
@@ -306,12 +305,7 @@ fn handleRequest(
         // should echo back in the `model` field), `created` is the server
         // start time. `state.model_name` holds the config.json architecture
         // name, which is not a useful client-facing id.
-        const status_json = if (@import("build_options").enable_mlx) blk_st: {
-            break :blk_st if (state.inkling) |adapter|
-                try formatInklingStatus(allocator, adapter.status(), state.context_limit, state.speculative_mtp)
-            else
-                try allocator.dupe(u8, "");
-        } else try allocator.dupe(u8, "");
+        const status_json = try allocator.dupe(u8, "");
         defer allocator.free(status_json);
         const models_json = try formatModelsJson(
             allocator,
@@ -673,23 +667,6 @@ pub fn formatModelsJson(allocator: std.mem.Allocator, model_id: []const u8, crea
         .{ escaped_id.items, created_unix, len_part, extra },
     );
 }
-/// `,"inkling":{...}` member of the /v1/models entry.
-pub fn formatInklingStatus(
-    allocator: std.mem.Allocator,
-    status: inkling2_adapter.Inkling2VTableAdapter.Status,
-    context_limit: usize,
-    speculative_mtp: ?usize,
-) ![]u8 {
-    const reason: ?[]const u8 = if (status.drafter != .none) null else if (speculative_mtp == null) "speculative_mtp_off" else status.drafter_disabled_reason;
-    var reason_buf: [64]u8 = undefined;
-    const reason_json = if (reason) |r| try std.fmt.bufPrint(&reason_buf, "\"{s}\"", .{r}) else "null";
-    const p = status.prefix;
-    return std.fmt.allocPrint(
-        allocator,
-        ",\"inkling\":{{\"context_limit\":{d},\"vision\":{},\"drafter\":\"{s}\",\"drafter_disabled_reason\":{s},\"speculative_mtp\":{d},\"batched_decode\":{},\"kv_dtype\":\"{s}\",\"prefix_cache\":{{\"entries\":{d},\"bytes\":{d},\"hits\":{d},\"misses\":{d},\"evictions\":{d},\"restored_tokens\":{d}}}}}",
-        .{ context_limit, status.vision_available, @tagName(status.drafter), reason_json, speculative_mtp orelse 0, status.batched_decode, status.kv_dtype, p.entries, p.bytes, p.hits, p.misses, p.evictions, p.restored_tokens },
-    );
-}
 
 test "formatModelsJson shape" {
     const allocator = std.testing.allocator;
@@ -709,36 +686,6 @@ test "formatModelsJson shape" {
     try std.testing.expectEqualStrings("dmlx", entry.get("owned_by").?.string);
 }
 
-test "formatInklingStatus reports drafter, prefix counters and context limit" {
-    const allocator = std.testing.allocator;
-    const status: inkling2_adapter.Inkling2VTableAdapter.Status = .{
-        .drafter = .none,
-        .drafter_disabled_reason = "no_weights",
-        .vision_available = true,
-        .batched_decode = true,
-        .prefix = .{ .hits = 3, .misses = 2, .evictions = 1, .bytes = 4096, .entries = 2, .restored_tokens = 9 },
-        .kv_dtype = "bfloat16",
-    };
-    const extra = try formatInklingStatus(allocator, status, 95232, 7);
-    defer allocator.free(extra);
-    const body = try formatModelsJson(allocator, "Inkling-2-Mini-4bit", 0, 95232, extra);
-    defer allocator.free(body);
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
-    defer parsed.deinit();
-    const ink = parsed.value.object.get("data").?.array.items[0].object.get("inkling").?.object;
-    try std.testing.expectEqual(@as(i64, 95232), ink.get("context_limit").?.integer);
-    try std.testing.expect(ink.get("vision").?.bool);
-    try std.testing.expectEqualStrings("none", ink.get("drafter").?.string);
-    try std.testing.expectEqualStrings("no_weights", ink.get("drafter_disabled_reason").?.string);
-    try std.testing.expectEqualStrings("bfloat16", ink.get("kv_dtype").?.string);
-    const prefix = ink.get("prefix_cache").?.object;
-    try std.testing.expectEqual(@as(i64, 3), prefix.get("hits").?.integer);
-    try std.testing.expectEqual(@as(i64, 1), prefix.get("evictions").?.integer);
-    try std.testing.expectEqual(@as(i64, 4096), prefix.get("bytes").?.integer);
-    const off = try formatInklingStatus(allocator, status, 95232, null);
-    defer allocator.free(off);
-    try std.testing.expect(std.mem.indexOf(u8, off, "\"drafter_disabled_reason\":\"speculative_mtp_off\"") != null);
-}
 test "formatModelsJson escapes quotes and backslashes in the id" {
     const allocator = std.testing.allocator;
     const body = try formatModelsJson(allocator, "evil\"id\\name", 0, 0, "");

@@ -92,15 +92,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    const dmlx_internal_module = b.createModule(.{
-        .root_source_file = b.path("src/internal.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    dmlx_internal_module.addImport("mlx", mlx_z_module);
-    dmlx_internal_module.addIncludePath(b.path("src/metal_infer"));
-    dmlx_internal_module.addIncludePath(b.path("src/vision"));
 
     // --- native_loader load bench (run standalone) ---
     const load_bench = b.addExecutable(.{
@@ -901,65 +892,4 @@ pub fn build(b: *std.Build) void {
         target_step.root_module.linkFramework("ApplicationServices", .{});
         target_step.root_module.linkFramework("AudioToolbox", .{});
     }
-}
-
-const MlxToolSpec = struct {
-    name: []const u8,
-    root: []const u8,
-    step: []const u8,
-    desc: []const u8,
-    link_moe: bool = false,
-    link_vision: bool = false,
-};
-
-fn addMlxToolExe(
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    mlx_z_module: *std.Build.Module,
-    dmlx_internal_module: *std.Build.Module,
-    spec: MlxToolSpec,
-) void {
-    const exe = b.addExecutable(.{
-        .name = spec.name,
-        .root_module = b.createModule(.{
-            .root_source_file = b.path(spec.root),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    exe.root_module.addImport("mlx", mlx_z_module);
-    exe.root_module.addImport("dmlx_internal", dmlx_internal_module);
-    if (spec.link_moe) {
-        exe.root_module.addCSourceFile(.{
-            .file = b.path("src/models/moe_metal_wrapper.c"),
-            .flags = &.{"-fobjc-arc"},
-            .language = .objective_c,
-        });
-    }
-    if (spec.link_vision) {
-        exe.root_module.addCSourceFile(.{
-            .file = b.path("src/vision/stb_image_impl.c"),
-            .flags = &.{"-std=c11"},
-            .language = .c,
-        });
-        exe.root_module.addCSourceFile(.{
-            .file = b.path("src/vision/imageio_decode.m"),
-            .flags = &.{"-fobjc-arc"},
-            .language = .objective_c,
-        });
-    }
-    if (spec.link_moe or spec.link_vision) {
-        exe.root_module.linkFramework("Metal", .{});
-        exe.root_module.linkFramework("Foundation", .{});
-    }
-    if (spec.link_vision) {
-        exe.root_module.linkFramework("ImageIO", .{});
-        exe.root_module.linkFramework("CoreGraphics", .{});
-    }
-    const run = b.addRunArtifact(exe);
-    if (b.args) |args| run.addArgs(args);
-    const step = b.step(spec.step, spec.desc);
-    step.dependOn(&run.step);
 }
