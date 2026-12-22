@@ -716,27 +716,6 @@ pub fn build(b: *std.Build) void {
     const native_test_step = b.step("test-native-only", "Run Zero-MLX native unit tests (no libmlx/libmlxc)");
     native_test_step.dependOn(&run_native_tests.step);
 
-    // Optional isolated `dmlx-audio` sidecar plugin binary (Whisper STT + Kokoro TTS).
-    const audio_plugin = b.addExecutable(.{
-        .name = "dmlx-audio",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/audio_plugin_main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    audio_plugin.root_module.addImport("mlx", mlx_z_module);
-    audio_plugin.root_module.addImport("regex", zig_regex.module("regex"));
-    audio_plugin.root_module.addImport("build_options", mlx_enabled_options.createModule());
-    audio_plugin.root_module.linkFramework("Metal", .{});
-    audio_plugin.root_module.linkFramework("Foundation", .{});
-    audio_plugin.root_module.linkFramework("Accelerate", .{});
-    audio_plugin.headerpad_max_install_names = true;
-    const install_audio_plugin = b.addInstallArtifact(audio_plugin, .{});
-    const audio_plugin_step = b.step("audio-plugin", "Build standalone dmlx-audio sidecar plugin (Whisper STT + Kokoro TTS)");
-    audio_plugin_step.dependOn(&install_audio_plugin.step);
-
     // Metal MoE + Metal inference engine
     inline for (.{ lib, example, cli }) |target_step| {
         target_step.root_module.addCSourceFile(.{
