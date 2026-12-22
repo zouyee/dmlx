@@ -13,9 +13,11 @@
 
 #include "metal_common.h"
 #include "metal_kv_cache.h"
+#include "metal_prefill_gemm.h"
 #include "muse_glimmer_verify.h"
 
-#define MUSE_MAX_VERIFY_TOKENS 16
+#define MUSE_MAX_PREFILL_TOKENS 256
+#define MUSE_MAX_LOGITS_TOKENS 16
 #define MUSE_FLASH_NSPLIT 8
 #define MUSE_ARGMAX_SHARDS 16
 
@@ -1109,6 +1111,7 @@ typedef struct {
 struct MuseGlimmerNativeEngine {
     id<MTLDevice> dev;
     id<MTLCommandQueue> queue;
+    DmlxPrefillGemm *prefill_gemm;
     id<MTLComputePipelineState> pso_embed_f32;
     id<MTLComputePipelineState> pso_embed_bf16;
     id<MTLComputePipelineState> pso_embed_q4;
@@ -1238,7 +1241,18 @@ static void encode_linear_off(
     int32_t K = lin->k;
     int32_t N = lin->n;
     if (lin->weight_kind == MUSE_WEIGHT_Q4) {
-        if (n_tokens >= 2 && (K & 63) == 0 && lin->group_size == 64) {
+        if (n_tokens >= 16 && (K & 63) == 0 && lin->group_size == 64 &&
+            eng->prefill_gemm && dmlx_rt_prefill_gemm64_enabled()) {
+            dmlx_prefill_gemm_encode_q4_g64(
+                eng->prefill_gemm, (__bridge void *)enc,
+                (__bridge void *)x_bf16, x_bf16_off,
+                (__bridge void *)lin->w.buf, lin->w.offset,
+                (__bridge void *)lin->scales.buf, lin->scales.offset,
+                (__bridge void *)lin->biases.buf, lin->biases.offset,
+                (__bridge void *)out, 0,
+                (uint32_t)n_tokens, (uint32_t)N, (uint32_t)K, 1);
+            dmlx_enc_cache_reset(ec);
+        } else if (n_tokens >= 2 && (K & 63) == 0 && lin->group_size == 64) {
             dmlx_enc_set_pso(enc, ec, eng->pso_q4_mma_sg4);
             dmlx_enc_set_buf(enc, ec, x_bf16, x_bf16_off, 0);
             dmlx_enc_set_buf(enc, ec, lin->w.buf, lin->w.offset, 1);
@@ -1267,7 +1281,15 @@ static void encode_linear_off(
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
     } else if (lin->weight_kind == MUSE_WEIGHT_BF16) {
-        if (n_tokens >= 2 && (K & 31) == 0) {
+        if (n_tokens >= 16 && eng->prefill_gemm) {
+            dmlx_prefill_gemm_encode_bf16(
+                eng->prefill_gemm, (__bridge void *)enc,
+                (__bridge void *)x_bf16, x_bf16_off,
+                (__bridge void *)lin->w.buf, lin->w.offset,
+                (__bridge void *)out, 0,
+                (uint32_t)n_tokens, (uint32_t)N, (uint32_t)K, 1);
+            dmlx_enc_cache_reset(ec);
+        } else if (n_tokens >= 2 && (K & 31) == 0) {
             dmlx_enc_set_pso(enc, ec, eng->pso_bf16_mma_sg4);
             dmlx_enc_set_buf(enc, ec, x_bf16, x_bf16_off, 0);
             dmlx_enc_set_buf(enc, ec, lin->w.buf, lin->w.offset, 1);
@@ -1422,9 +1444,9 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
             lb->mlp_up_proj = wrap_linear(dev, ld->mlp_up_proj, res_list);
             lb->mlp_down_proj = wrap_linear(dev, ld->mlp_down_proj, res_list);
             // Single-step speculative rollback invariant: ring buffer capacity must
-            // exceed `sliding_window` by at least `MUSE_MAX_VERIFY_TOKENS` so a
+            // exceed `sliding_window` by at least `MUSE_MAX_LOGITS_TOKENS` so a
             // rejected verify batch never overwrites live slots inside the window.
-            const int32_t min_sliding_cap = desc->sliding_window + MUSE_MAX_VERIFY_TOKENS;
+            const int32_t min_sliding_cap = desc->sliding_window + MUSE_MAX_LOGITS_TOKENS;
             const int32_t kv_cap = ld->is_sliding ? min_sliding_cap : desc->kv_capacity;
             if (ld->is_sliding && kv_cap < min_sliding_cap) {
                 muse_glimmer_native_destroy(eng);
@@ -1439,7 +1461,8 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
             }
         }
 
-        size_t T = MUSE_MAX_VERIFY_TOKENS;
+        size_t T = MUSE_MAX_PREFILL_TOKENS;
+        size_t TL = MUSE_MAX_LOGITS_TOKENS;
         size_t H = (size_t)desc->hidden_size;
         size_t I = (size_t)desc->intermediate_size;
         size_t nh = (size_t)desc->num_heads;
@@ -1451,28 +1474,30 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
         eng->b_token_ids = dmlx_alloc_shared_buf(dev, T * sizeof(uint32_t), res_list);
         eng->b_h0 = dmlx_alloc_shared_buf(dev, T * H * sizeof(float), res_list);
         eng->b_h1 = dmlx_alloc_shared_buf(dev, T * H * sizeof(float), res_list);
-        eng->b_norm_f32 = dmlx_alloc_shared_buf(dev, T * H * sizeof(float), res_list);
-        eng->b_norm_bf16 = dmlx_alloc_shared_buf(dev, T * H * sizeof(uint16_t), res_list);
-        eng->b_q = dmlx_alloc_shared_buf(dev, T * Q * sizeof(float), res_list);
-        eng->b_k = dmlx_alloc_shared_buf(dev, T * KV * sizeof(float), res_list);
-        eng->b_v = dmlx_alloc_shared_buf(dev, T * KV * sizeof(float), res_list);
-        eng->b_gate = dmlx_alloc_shared_buf(dev, T * Q * sizeof(float), res_list);
-        eng->b_fd_o = dmlx_alloc_shared_buf(dev, T * nh * MUSE_FLASH_NSPLIT * hd * sizeof(float), res_list);
-        eng->b_fd_ml = dmlx_alloc_shared_buf(dev, T * nh * MUSE_FLASH_NSPLIT * 2 * sizeof(float), res_list);
-        eng->b_attn_f32 = dmlx_alloc_shared_buf(dev, T * Q * sizeof(float), res_list);
-        eng->b_attn_bf16 = dmlx_alloc_shared_buf(dev, T * Q * sizeof(uint16_t), res_list);
-        eng->b_proj_out = dmlx_alloc_shared_buf(dev, T * H * sizeof(float), res_list);
-        eng->b_mlp_gate = dmlx_alloc_shared_buf(dev, T * I * sizeof(float), res_list);
-        eng->b_mlp_up = dmlx_alloc_shared_buf(dev, T * I * sizeof(float), res_list);
-        eng->b_mlp_act_f32 = dmlx_alloc_shared_buf(dev, T * I * sizeof(float), res_list);
-        eng->b_mlp_act_bf16 = dmlx_alloc_shared_buf(dev, T * I * sizeof(uint16_t), res_list);
-        eng->b_logits = dmlx_alloc_shared_buf(dev, T * V * sizeof(float), res_list);
-        eng->b_argmax_val = dmlx_alloc_shared_buf(dev, T * MUSE_ARGMAX_SHARDS * sizeof(float), res_list);
-        eng->b_argmax_idx = dmlx_alloc_shared_buf(dev, T * MUSE_ARGMAX_SHARDS * sizeof(int32_t), res_list);
-        eng->b_argmax_out = dmlx_alloc_shared_buf(dev, T * sizeof(int32_t), res_list);
+        eng->b_norm_f32 = [dev newBufferWithLength:T * H * sizeof(float) options:MTLResourceStorageModePrivate];
+        eng->b_norm_bf16 = [dev newBufferWithLength:T * H * sizeof(uint16_t) options:MTLResourceStorageModePrivate];
+        eng->b_q = [dev newBufferWithLength:T * Q * sizeof(float) options:MTLResourceStorageModePrivate];
+        eng->b_k = [dev newBufferWithLength:T * KV * sizeof(float) options:MTLResourceStorageModePrivate];
+        eng->b_v = [dev newBufferWithLength:T * KV * sizeof(float) options:MTLResourceStorageModePrivate];
+        eng->b_gate = [dev newBufferWithLength:T * Q * sizeof(float) options:MTLResourceStorageModePrivate];
+        eng->b_fd_o = [dev newBufferWithLength:T * nh * MUSE_FLASH_NSPLIT * hd * sizeof(float) options:MTLResourceStorageModePrivate];
+        eng->b_fd_ml = [dev newBufferWithLength:T * nh * MUSE_FLASH_NSPLIT * 2 * sizeof(float) options:MTLResourceStorageModePrivate];
+        eng->b_attn_f32 = [dev newBufferWithLength:T * Q * sizeof(float) options:MTLResourceStorageModePrivate];
+        eng->b_attn_bf16 = [dev newBufferWithLength:T * Q * sizeof(uint16_t) options:MTLResourceStorageModePrivate];
+        eng->b_proj_out = [dev newBufferWithLength:T * H * sizeof(float) options:MTLResourceStorageModePrivate];
+        eng->b_mlp_gate = [dev newBufferWithLength:T * I * sizeof(float) options:MTLResourceStorageModePrivate];
+        eng->b_mlp_up = [dev newBufferWithLength:T * I * sizeof(float) options:MTLResourceStorageModePrivate];
+        eng->b_mlp_act_f32 = [dev newBufferWithLength:T * I * sizeof(float) options:MTLResourceStorageModePrivate];
+        eng->b_mlp_act_bf16 = [dev newBufferWithLength:T * I * sizeof(uint16_t) options:MTLResourceStorageModePrivate];
+        eng->b_logits = dmlx_alloc_shared_buf(dev, TL * V * sizeof(float), res_list);
+        eng->b_argmax_val = [dev newBufferWithLength:TL * MUSE_ARGMAX_SHARDS * sizeof(float) options:MTLResourceStorageModePrivate];
+        eng->b_argmax_idx = [dev newBufferWithLength:TL * MUSE_ARGMAX_SHARDS * sizeof(int32_t) options:MTLResourceStorageModePrivate];
+        eng->b_argmax_out = dmlx_alloc_shared_buf(dev, TL * sizeof(int32_t), res_list);
         if (eng->tap_count > 0) {
             eng->b_taps = dmlx_alloc_shared_buf(dev, T * (size_t)eng->tap_count * H * sizeof(float), res_list);
         }
+
+        eng->prefill_gemm = dmlx_prefill_gemm_create_with_device((__bridge void *)dev, (__bridge void *)eng->queue);
 
         if (@available(macOS 15.0, *)) {
             eng->residency_set = dmlx_create_residency_set(dev, res_list, eng->queue, "muse_glimmer_native");
@@ -1484,6 +1509,10 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
 void muse_glimmer_native_destroy(MuseGlimmerNativeEngine *eng) {
     if (!eng) return;
     @autoreleasepool {
+        if (eng->prefill_gemm) {
+            dmlx_prefill_gemm_destroy(eng->prefill_gemm);
+            eng->prefill_gemm = NULL;
+        }
         if (@available(macOS 15.0, *)) {
             if (eng->residency_set) {
                 dmlx_destroy_residency_set(eng->queue, (id<MTLResidencySet>)eng->residency_set);
@@ -1586,7 +1615,10 @@ static int run_forward_impl(
     float *out_hidden_f32,
     float *out_taps_f32)
 {
-    if (!eng || (!token_ids && !inputs_f32) || n_tokens <= 0 || n_tokens > MUSE_MAX_VERIFY_TOKENS) {
+    if (!eng || (!token_ids && !inputs_f32) || n_tokens <= 0 || n_tokens > MUSE_MAX_PREFILL_TOKENS) {
+        return -1;
+    }
+    if (!logits_last_only && n_tokens > MUSE_MAX_LOGITS_TOKENS) {
         return -1;
     }
     const int32_t needed_cap = start_pos + n_tokens;

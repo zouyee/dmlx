@@ -21,8 +21,8 @@ const Buf = rt_mod.Buf;
 const FdPool = st_mod.FdPool;
 const MuseGlimmerConfig = config_mod.MuseGlimmerConfig;
 
-// Clamp global adaptive prefill chunk to muse_glimmer_verify.m's MUSE_MAX_VERIFY_TOKENS (16).
-const MAX_ENGINE_PREFILL_CHUNK: usize = 16;
+// Clamp global adaptive prefill chunk to muse_glimmer_verify.m's MUSE_MAX_PREFILL_TOKENS (256).
+const MAX_ENGINE_PREFILL_CHUNK: usize = 256;
 
 fn effectivePrefillChunk() usize {
     return @min(runtime_config.prefillChunkSize().chunk_tokens, MAX_ENGINE_PREFILL_CHUNK);
