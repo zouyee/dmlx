@@ -4,8 +4,8 @@
 #   curl -fsSL https://raw.githubusercontent.com/zouyee/dmlx/main/scripts/install.sh | bash
 #
 # Installs the latest release into ~/.local/share/dmlx and symlinks the CLI
-# into ~/.local/bin/dmlx. No sudo, no Zig, no other dependencies: the release
-# tarball bundles libmlxc, libmlx, and mlx.metallib.
+# into ~/.local/bin/dmlx. No sudo, no Zig, no MLX or external dylibs: the
+# release tarball ships a self-contained Zero-MLX Apple Silicon binary.
 set -euo pipefail
 
 REPO="zouyee/dmlx"
@@ -47,6 +47,7 @@ fi
 
 echo "==> Installing to $DEST"
 mkdir -p "$DEST" "$BIN_DIR"
+rm -rf "$DEST/lib"
 tar -xzf "$TMP/$NAME.tar.gz" -C "$DEST" --strip-components 1
 
 # The binary is ad-hoc signed; clear quarantine so Gatekeeper does not block it.

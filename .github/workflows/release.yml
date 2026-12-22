@@ -29,13 +29,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-zig-
 
-      - name: Install mlx-c
-        run: |
-          brew install --formula mlx-c
-          brew link mlx-c 2>/dev/null || true
-          brew link mlx 2>/dev/null || true
-
-      - name: Build
+      - name: Build (Zero-MLX)
         run: zig build -Doptimize=ReleaseFast
 
       - name: Bundle self-contained tarball
@@ -45,16 +39,18 @@ jobs:
         run: |
           set -euo pipefail
           BIN=dist/dmlx/bin/dmlx
-          # No absolute Homebrew/Cellar references anywhere in the bundle.
-          for f in "$BIN" dist/dmlx/lib/*.dylib; do
-            if otool -L "$f" | grep -E '/opt/homebrew|/Cellar'; then
-              echo "bundle still references Homebrew paths: $f" >&2
-              exit 1
-            fi
-          done
-          # Codesign must be valid after install_name rewriting.
-          codesign --verify "$BIN" dist/dmlx/lib/*.dylib
-          # Binary must launch from the tarball, loading bundled dylibs.
+          # Release artifact must be pure Zero-MLX (no bundled lib/ or MLX dylibs).
+          if [[ -e dist/dmlx/lib ]]; then
+            echo "unexpected lib/ directory in Zero-MLX release bundle" >&2
+            exit 1
+          fi
+          if otool -L "$BIN" | grep -E '/opt/homebrew|/Cellar|libmlx'; then
+            echo "bundle references Homebrew or MLX libraries: $BIN" >&2
+            exit 1
+          fi
+          # Codesign must be valid.
+          codesign --verify "$BIN"
+          # Binary must launch cleanly from the extracted tarball.
           rm -rf /tmp/dmlx-release-check
           mkdir -p /tmp/dmlx-release-check
           tar -xzf dist/dmlx-*-macos-arm64.tar.gz -C /tmp/dmlx-release-check

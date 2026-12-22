@@ -59,8 +59,16 @@ jobs:
             ls -la /opt/homebrew/lib/libmlxc.dylib 2>/dev/null || \
             { echo "ERROR: libmlxc.dylib not found"; exit 1; }
 
-      - name: Build
-        run: zig build -Doptimize=ReleaseFast
+      - name: Build (Zero-MLX default)
+        run: |
+          zig build -Doptimize=ReleaseFast
+          if otool -L zig-out/bin/dmlx | grep -E 'libmlx'; then
+            echo "ERROR: default dmlx binary unexpectedly links libmlx" >&2
+            exit 1
+          fi
+
+      - name: Run native-only unit tests
+        run: zig build test-native-only
 
       - name: Run unit tests
         run: |

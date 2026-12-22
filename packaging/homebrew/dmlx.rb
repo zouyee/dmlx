@@ -5,9 +5,10 @@
 # Users then install with:
 #   brew install zouyee/tap/dmlx
 #
-# The release tarball already bundles libmlxc/libmlx/mlx.metallib, so there
-# is no mlx-c dependency. Update `url` and `sha256` per release (the release
-# workflow emits dmlx-<tag>-macos-arm64.tar.gz{,.sha256}).
+# The release tarball ships a self-contained Zero-MLX Apple Silicon binary
+# (only Apple system frameworks; no mlx-c or external dylib dependency).
+# Update `url` and `sha256` per release (the release workflow emits
+# dmlx-<tag>-macos-arm64.tar.gz{,.sha256}).
 class Dmlx < Formula
   desc "Zig inference runtime for Apple Silicon with speculative decoding"
   homepage "https://github.com/zouyee/dmlx"
@@ -20,12 +21,9 @@ class Dmlx < Formula
 
   def install
     # Homebrew strips the tarball's top-level dmlx/ directory, so the build
-    # cwd already contains bin/ and lib/. Install both trees verbatim so
-    # @executable_path/../lib keeps resolving inside libexec.
+    # cwd contains bin/ (and optional lib/ for legacy MLX-compat bundles).
     libexec.install "bin"
-    libexec.install "lib"
-    # Wrapper keeps the real binary path stable so @executable_path/../lib
-    # resolves to the bundled dylibs inside libexec.
+    libexec.install "lib" if File.directory?("lib")
     (bin/"dmlx").write <<~EOS
       #!/bin/bash
       exec "#{libexec}/bin/dmlx" "$@"
