@@ -62,8 +62,6 @@ const sampling_mod = @import("../sampling.zig");
 const streaming_mod = @import("../tokenizer/streaming.zig");
 const stop_matcher_mod = @import("stop_matcher.zig");
 const StopMatcher = stop_matcher_mod.StopMatcher;
-const qwen38_gdn_prof = @import("../models/qwen38/gdn.zig");
-const verify_qmm_mod = @import("../models/common/verify_qmm.zig");
 const eval_mod = @import("mlx").eval;
 const SamplerConfig = sampling_mod.SamplerConfig;
 

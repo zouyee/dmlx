@@ -180,8 +180,6 @@ pub fn getLoader(arch_name: []const u8) RegistryError!ModelLoader {
     };
 }
 
-pub const Qwen38VTableAdapter = qwen38_adapter.Qwen38VTableAdapter;
-
 fn qwen38Loader(
     allocator: std.mem.Allocator,
     config_json: []const u8,
@@ -199,7 +197,7 @@ fn qwen38Loader(
 // ============================================================
 
 test "DFlash2 vocab tiers fall back from 48K to 148K to full" {
-    const select = Qwen38VTableAdapter.df2NativeVocabSplitForTokens;
+    const select = spec_common.selectVocabSplit;
     try std.testing.expectEqual(@as(i32, 49152), select(42, &.{ 100, 200 }));
     try std.testing.expectEqual(@as(i32, 49152), select(248000, &.{42}));
     try std.testing.expectEqual(@as(i32, 148288), select(100000, &.{42}));

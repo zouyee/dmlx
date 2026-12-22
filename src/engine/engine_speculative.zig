@@ -23,8 +23,6 @@ const content_class = @import("content_class.zig");
 const dual_sam_mod = @import("dual_sam.zig");
 const drafter_router = @import("drafter_router.zig");
 const sampling_mod = @import("../sampling.zig");
-const qwen38_gdn_prof = @import("../models/qwen38/gdn.zig");
-const verify_qmm_mod = @import("../models/common/verify_qmm.zig");
 const eval_mod = @import("mlx").eval;
 const engine_loop = @import("engine_loop.zig");
 
@@ -1563,9 +1561,6 @@ pub fn processMtpRequest(
                 @as(f64, @floatFromInt(tree_path_tokens + tree_rounds)) / @as(f64, @floatFromInt(tree_rounds)),
             });
         }
-        qwen38_gdn_prof.gdnVerifyProfReport();
-        qwen38_gdn_prof.gdnPrefillProfReport(); // front sub-splits during verify (DMLX_GDN_PREFILL_PROF)
-        verify_qmm_mod.tallyReport();
         if (topk_total[0] > 0) {
             // Drafter top-k hit rate per depth: how often the target's
             // own token was in the drafter's top-k. top1 == p_i; the

@@ -16,7 +16,7 @@ const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const df2_nv = @import("../../metal_infer/dflash2_native.zig");
 const q38_nv = @import("../../metal_infer/qwen38_verify.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
-const qwen38_dflash2 = @import("../qwen38/dflash2.zig");
+const draft_tree = @import("../common/draft_tree.zig");
 const weights_mod = @import("native_weights.zig");
 
 const Buf = rt_mod.Buf;
@@ -121,7 +121,7 @@ pub const Qwen4NativeDFlash2 = struct {
     pub const ring_capacity: usize = RING_CAPACITY;
     allocator: std.mem.Allocator,
     rt: *MetalRuntime,
-    cfg: qwen38_dflash2.DFlash2Config,
+    cfg: draft_tree.DFlash2Config,
     eng: *df2_nv.DFlash2NativeEngine,
 
     // Weight storage (zero MLX)
@@ -265,7 +265,7 @@ pub const Qwen4NativeDFlash2 = struct {
         const cfg_bytes = try readFileAll(allocator, cfg_path);
         defer allocator.free(cfg_bytes);
 
-        const cfg = try qwen38_dflash2.DFlash2Config.parse(allocator, cfg_bytes);
+        const cfg = try draft_tree.DFlash2Config.parse(allocator, cfg_bytes);
 
         if (cfg.num_hidden_layers != 5 or cfg.head_dim != 128 or cfg.block_size != 8) {
             return error.UnsupportedDFlash2Shape;
@@ -526,11 +526,11 @@ pub const Qwen4NativeDFlash2 = struct {
 
     /// Runs 5-layer native DFlash2 block forward + best-first binary branching tree selector.
     /// Returns a `DraftTree` (up to `max_nodes` <= 7 draft nodes, caller owns and must deinit).
-    pub fn draftTree(self: *Qwen4NativeDFlash2, anchor: u32, max_nodes: usize) !qwen38_dflash2.DraftTree {
+    pub fn draftTree(self: *Qwen4NativeDFlash2, anchor: u32, max_nodes: usize) !draft_tree.DraftTree {
         return self.draftTreeWithBranching(anchor, max_nodes, 2);
     }
 
-    pub fn draftTreeWithBranching(self: *Qwen4NativeDFlash2, anchor: u32, max_nodes: usize, max_children: usize) !qwen38_dflash2.DraftTree {
+    pub fn draftTreeWithBranching(self: *Qwen4NativeDFlash2, anchor: u32, max_nodes: usize, max_children: usize) !draft_tree.DraftTree {
         if (self.subset_split > 0 and anchor >= @as(u32, @intCast(self.subset_split)) and anchor < @as(u32, @intCast(self.vocab_trail))) {
             self.subset_oob_cnt += 1;
             if (self.subset_oob_cnt >= 3) self.use_subset = false;
@@ -562,7 +562,7 @@ pub const Qwen4NativeDFlash2 = struct {
         const pcb_ptr: [*]const u16 = @ptrCast(@alignCast(self.predecessor_cb.constPtr().?));
         const scb_ptr: [*]const u16 = @ptrCast(@alignCast(self.successor_cb.constPtr().?));
 
-        return qwen38_dflash2.selectTreeBestFirstHostDirect(
+        return draft_tree.selectTreeBestFirstHostDirect(
             self.allocator,
             &self.cfg,
             eff_max_nodes,
@@ -739,7 +739,7 @@ pub const Qwen4NativeDFlash2 = struct {
             const fed: i64 = if (active_slots[i] == 0) self.ring_fed else self.extra_rings[active_slots[i] - 1].?.ring_fed;
             const pair_ch: usize = if (max_children_override > 0) max_children_override else if (fed < 2048) 4 else 2;
             const sel_p: usize = if (B == 1) eff_max_nodes else p_u;
-            var tree = try qwen38_dflash2.selectTreeBestFirstHostDirect(
+            var tree = try draft_tree.selectTreeBestFirstHostDirect(
                 self.allocator,
                 &self.cfg,
                 sel_p,

@@ -16,8 +16,7 @@ const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const df2_nv = @import("../../metal_infer/dflash2_native.zig");
 const q38_nv = @import("../../metal_infer/qwen38_verify.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
-const qwen38_dspine = @import("dspine.zig");
-const qwen38_dflash2 = @import("dflash2.zig");
+const draft_tree = @import("../common/draft_tree.zig");
 const spec_common = @import("../common/speculative_common.zig");
 
 const Buf = rt_mod.Buf;
@@ -105,7 +104,7 @@ pub const Qwen38NativeDSpine = struct {
 
     allocator: std.mem.Allocator,
     rt: *MetalRuntime,
-    cfg: qwen38_dspine.DSpineConfig,
+    cfg: draft_tree.DSpineConfig,
     eng: *df2_nv.DFlash2NativeEngine,
 
     fc: NativeQ4,
@@ -176,10 +175,10 @@ pub const Qwen38NativeDSpine = struct {
     ) !*Qwen38NativeDSpine {
         const cfg_path = try std.fs.path.join(allocator, &.{ drafter_dir, "config.json" });
         defer allocator.free(cfg_path);
-        const cfg_bytes = try qwen38_dspine.readSmallFile(allocator, cfg_path);
+        const cfg_bytes = try draft_tree.readSmallFile(allocator, cfg_path);
         defer allocator.free(cfg_bytes);
-        if (!qwen38_dspine.isDSpineConfig(allocator, cfg_bytes)) return error.NotDSpineConfig;
-        const cfg = try qwen38_dspine.DSpineConfig.parse(allocator, cfg_bytes);
+        if (!draft_tree.isDSpineConfig(allocator, cfg_bytes)) return error.NotDSpineConfig;
+        const cfg = try draft_tree.DSpineConfig.parse(allocator, cfg_bytes);
         if (cfg.num_hidden_layers != 5 or cfg.hidden_size != 5120 or cfg.intermediate_size != 17408 or
             cfg.num_attention_heads != 32 or cfg.num_key_value_heads != 8 or cfg.head_dim != 128)
         {
@@ -476,7 +475,7 @@ pub const Qwen38NativeDSpine = struct {
         };
     }
 
-    pub fn draftTree(self: *Qwen38NativeDSpine, anchor: u32, max_nodes: usize) !qwen38_dflash2.DraftTree {
+    pub fn draftTree(self: *Qwen38NativeDSpine, anchor: u32, max_nodes: usize) !draft_tree.DraftTree {
         self.updateVocabTier(anchor);
         var block_ids: [8]u32 = .{self.cfg.mask_token_id} ** 8;
         block_ids[0] = anchor;
@@ -496,7 +495,7 @@ pub const Qwen38NativeDSpine = struct {
             &nout,
         );
         if (rc != 0) return error.DSpineDraftFailed;
-        return qwen38_dspine.selectTreeFromTableHost(
+        return draft_tree.selectTreeFromTableHost(
             self.allocator,
             p_eff,
             16,
@@ -663,7 +662,7 @@ pub const Qwen38NativeDSpine = struct {
         es.ring_write = @mod(es.ring_write + kb, RING_CAPACITY);
     }
 
-    pub fn draftSlot(self: *Qwen38NativeDSpine, slot: usize, anchor: u32, max_nodes: usize) !qwen38_dflash2.DraftTree {
+    pub fn draftSlot(self: *Qwen38NativeDSpine, slot: usize, anchor: u32, max_nodes: usize) !draft_tree.DraftTree {
         if (slot == 0) return self.draftTree(anchor, max_nodes);
         const es = try self.ensureExtraSlot();
         if (anchor < @as(u32, @intCast(spec_common.vocab_trail))) {
@@ -696,7 +695,7 @@ pub const Qwen38NativeDSpine = struct {
             &nout,
         );
         if (rc != 0) return error.DSpineDraftFailed;
-        return qwen38_dspine.selectTreeFromTableHost(
+        return draft_tree.selectTreeFromTableHost(
             self.allocator,
             p_eff,
             16,
@@ -717,7 +716,7 @@ pub const Qwen38NativeDSpine = struct {
         anchor_a: u32,
         anchor_b: u32,
         max_nodes: usize,
-    ) !struct { a: qwen38_dflash2.DraftTree, b: qwen38_dflash2.DraftTree } {
+    ) !struct { a: draft_tree.DraftTree, b: draft_tree.DraftTree } {
         const es = try self.ensureExtraSlot();
         self.updateVocabTier(anchor_a);
         if (anchor_b < @as(u32, @intCast(spec_common.vocab_trail))) {
@@ -762,7 +761,7 @@ pub const Qwen38NativeDSpine = struct {
             @intCast(p_eff),
         );
         if (rc != 0) return error.DSpineDraftFailed;
-        var ta = try qwen38_dspine.selectTreeFromTableHost(
+        var ta = try draft_tree.selectTreeFromTableHost(
             self.allocator,
             p_eff,
             16,
@@ -777,7 +776,7 @@ pub const Qwen38NativeDSpine = struct {
             0,
         );
         errdefer ta.deinit();
-        const tb = try qwen38_dspine.selectTreeFromTableHost(
+        const tb = try draft_tree.selectTreeFromTableHost(
             self.allocator,
             p_eff,
             16,
