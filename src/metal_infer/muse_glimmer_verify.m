@@ -17,7 +17,7 @@
 #include "metal_prefill_gemm.h"
 #include "muse_glimmer_verify.h"
 
-#define MUSE_MAX_PREFILL_TOKENS 256
+#define MUSE_MAX_PREFILL_TOKENS 512
 #define MUSE_MAX_LOGITS_TOKENS 16
 #define MUSE_FLASH_NSPLIT 8
 #define MUSE_ARGMAX_SHARDS 16

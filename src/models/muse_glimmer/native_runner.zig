@@ -21,11 +21,13 @@ const Buf = rt_mod.Buf;
 const FdPool = st_mod.FdPool;
 const MuseGlimmerConfig = config_mod.MuseGlimmerConfig;
 
-// Clamp global adaptive prefill chunk to muse_glimmer_verify.m's MUSE_MAX_PREFILL_TOKENS (256).
-const MAX_ENGINE_PREFILL_CHUNK: usize = 256;
+// Clamp global adaptive prefill chunk to muse_glimmer_verify.m's MUSE_MAX_PREFILL_TOKENS (512).
+const MAX_ENGINE_PREFILL_CHUNK: usize = 512;
 
 fn effectivePrefillChunk() usize {
-    return @min(runtime_config.prefillChunkSize().chunk_tokens, MAX_ENGINE_PREFILL_CHUNK);
+    const base = runtime_config.prefillChunkSize();
+    const target: usize = if (base.explicit) base.chunk_tokens else if (base.chunk_tokens >= 256) 512 else base.chunk_tokens;
+    return @min(target, MAX_ENGINE_PREFILL_CHUNK);
 }
 
 const NativeLinear = struct {
