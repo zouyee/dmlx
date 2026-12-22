@@ -508,6 +508,7 @@ pub const Qwen38NativeRunner = struct {
         };
         try self.clearStates();
         self.configureKvQuant(runtime_config.defaultKvQuantBits());
+        _ = self.ensureAneSplit();
         return self;
     }
 
@@ -539,6 +540,7 @@ pub const Qwen38NativeRunner = struct {
             if (s.ssm_state.ptr()) |p| @memset(@as([*]u8, @ptrCast(p))[0..s.ssm_state.nbytes()], 0);
         }
         for (&self.attn_states) |*s| s.offset = 0;
+        q38_nv.qwen38_native_reset_kv_q8(self.eng, 0);
         self.active_tokens.clearRetainingCapacity();
         self.rope_delta = 0;
         self.has_vision_prompt = false;
@@ -1506,6 +1508,7 @@ pub const Qwen38NativeRunner = struct {
     }
 
     fn restorePrefixSnapshot(self: *Qwen38NativeRunner, snap: *const PrefixSnap) !void {
+        q38_nv.qwen38_native_reset_kv_q8(self.eng, 0);
         for (&self.attn_states) |*s| try s.ensureCap(&self.rt, snap.offset);
         for (0..MAX_GDN) |gi| {
             @memcpy(@as([*]u8, @ptrCast(self.gdn_states[gi].conv_state.ptr().?))[0..snap.gdn_conv[gi].len], snap.gdn_conv[gi]);

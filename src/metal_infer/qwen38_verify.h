@@ -252,6 +252,8 @@ typedef struct {
     double gpu_ms;
 } Qwen38PrefillOutputs;
 
+void qwen38_native_reset_kv_q8(Qwen38NativeEngine *eng, int32_t slot);
+
 int qwen38_native_prefill_chunk(
     Qwen38NativeEngine *eng,
     const Qwen38PrefillInputs *inp,

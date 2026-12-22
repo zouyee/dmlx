@@ -225,6 +225,8 @@ pub const Qwen38PrefillOutputs = extern struct {
     gpu_ms: f64,
 };
 
+pub extern "c" fn qwen38_native_reset_kv_q8(eng: *Qwen38NativeEngine, slot: i32) void;
+
 pub extern "c" fn qwen38_native_prefill_chunk(
     eng: *Qwen38NativeEngine,
     inp: *const Qwen38PrefillInputs,
