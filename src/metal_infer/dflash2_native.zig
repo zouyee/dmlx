@@ -91,9 +91,9 @@ pub const DFlash2RingLayerView = extern struct {
 };
 
 pub const DFlash2DraftFrontOut = extern struct {
-    cand_ids: [7 * 64]i32,
-    unary: [7 * 64]f32,
-    hp: [7 * 256]f32,
+    cand_ids: [15 * 64]i32,
+    unary: [15 * 64]f32,
+    hp: [15 * 256]f32,
     gpu_ms: f64,
 };
 

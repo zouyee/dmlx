@@ -15,6 +15,7 @@ pub const config_mod = @import("config.zig");
 pub const native_runner_mod = @import("native_runner.zig");
 pub const vision_native_mod = @import("vision_native.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
+const spec_common = @import("../common/speculative_common.zig");
 const gpu_lock = @import("../../gpu_lock.zig");
 const pthread = @cImport(@cInclude("pthread.h"));
 
@@ -122,7 +123,22 @@ const MuseGlimmerNativeOnlyAdapter = struct {
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
         const depth = speculative_mtp orelse return false;
         if (depth == 0) return false;
-        self.runner.spec.setMaxNodes(depth);
+        self.runner.spec.setMaxNodes(@min(depth, 7));
+        const dir_opt = spec_common.resolveDrafterDir(
+            self.allocator,
+            "DMLX_MUSE_DFLASH2_DIR",
+            "muse-glimmer-1.5-30b-dflash2",
+            "Muse-Glimmer-1.5-30B-assistant",
+        ) catch |err| {
+            std.log.warn("[MuseGlimmer] DFlash2 dir resolution failed ({}); using Dual-SAM only", .{err});
+            return true;
+        };
+        if (dir_opt) |dir| {
+            defer self.allocator.free(dir);
+            self.runner.enableDFlash2(dir, depth) catch |err| {
+                std.log.warn("[MuseGlimmer] Zero-MLX native DFlash2 init failed ({}); using Dual-SAM only", .{err});
+            };
+        }
         return true;
     }
 

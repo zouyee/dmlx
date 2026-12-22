@@ -89,9 +89,9 @@ typedef struct {
 } DFlash2RingLayerView;
 
 typedef struct {
-    int32_t cand_ids[7 * 64]; // [P * K] remapped token ids
-    float unary[7 * 64];      // [P * K] f32 (after transformUnary)
-    float hp[7 * 256];        // [P * R] f32
+    int32_t cand_ids[15 * 64]; // [P * K] remapped token ids (supports block_size <= 16)
+    float unary[15 * 64];      // [P * K] f32 (after transformUnary)
+    float hp[15 * 256];        // [P * R] f32
     double gpu_ms;
 } DFlash2DraftFrontOut;
 

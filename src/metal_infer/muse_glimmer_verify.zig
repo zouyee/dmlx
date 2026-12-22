@@ -119,6 +119,16 @@ pub const c_api = struct {
         out_logits_f32: ?[*]f32,
         out_argmax_ids: ?[*]i32,
     ) i32;
+    pub extern "c" fn muse_glimmer_native_set_tap_layers(
+        eng: *OpaqueHandle,
+        tap_layers: [*]const i32,
+        tap_count: i32,
+    ) c_int;
+
+    pub extern "c" fn muse_glimmer_native_taps_bf16(
+        eng: *OpaqueHandle,
+    ) ?*const anyopaque;
+
     pub extern "c" fn muse_glimmer_native_read_logits_row(
         eng: *OpaqueHandle,
         row_idx: i32,

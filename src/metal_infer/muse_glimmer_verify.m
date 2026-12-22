@@ -1263,6 +1263,22 @@ kernel void muse_copy_tap(
     dst[((size_t)t_idx * (size_t)tap_count + (size_t)tap_slot) * (size_t)H + (size_t)d] =
         src[(size_t)t_idx * (size_t)H + (size_t)d];
 }
+
+kernel void muse_copy_tap_bf16(
+    device const float *src [[buffer(0)]],
+    device bfloat16_t *dst  [[buffer(1)]],
+    constant int &H         [[buffer(2)]],
+    constant int &tap_count [[buffer(3)]],
+    constant int &tap_slot  [[buffer(4)]],
+    constant int &row_off   [[buffer(5)]],
+    uint2 gid               [[thread_position_in_grid]])
+{
+    int d = int(gid.x);
+    int t_idx = int(gid.y);
+    if (d >= H) return;
+    dst[((size_t)(row_off + t_idx) * (size_t)tap_count + (size_t)tap_slot) * (size_t)H + (size_t)d] =
+        bfloat16_t(src[(size_t)t_idx * (size_t)H + (size_t)d]);
+}
 )MSL";
 
 typedef struct {
@@ -1321,6 +1337,7 @@ struct MuseGlimmerNativeEngine {
     id<MTLComputePipelineState> pso_swiglu;
     id<MTLComputePipelineState> pso_logit_tail;
     id<MTLComputePipelineState> pso_copy_tap;
+    id<MTLComputePipelineState> pso_copy_tap_bf16;
     id<MTLComputePipelineState> pso_argmax_part;
     id<MTLComputePipelineState> pso_argmax_reduce;
 
@@ -1374,6 +1391,7 @@ struct MuseGlimmerNativeEngine {
     id<MTLBuffer> b_argmax_idx;
     id<MTLBuffer> b_argmax_out;
     id<MTLBuffer> b_taps;
+    id<MTLBuffer> b_taps_bf16;
     id residency_set; // MTLResidencySet on macOS 15+
     int32_t last_logits_rows;
     int32_t last_logits_softcapped;
@@ -1580,6 +1598,7 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
         eng->pso_swiglu = dmlx_make_pso(dev, lib, "muse_swiglu", "muse_glimmer_native");
         eng->pso_logit_tail = dmlx_make_pso(dev, lib, "muse_logit_tail", "muse_glimmer_native");
         eng->pso_copy_tap = dmlx_make_pso(dev, lib, "muse_copy_tap", "muse_glimmer_native");
+        eng->pso_copy_tap_bf16 = dmlx_make_pso(dev, lib, "muse_copy_tap_bf16", "muse_glimmer_native");
         eng->pso_argmax_part = dmlx_make_pso(dev, lib, "dmlx_argmax_part_f32", "muse_glimmer_native");
         eng->pso_argmax_reduce = dmlx_make_pso(dev, lib, "dmlx_argmax_reduce", "muse_glimmer_native");
         if (!eng->pso_embed_f32 || !eng->pso_embed_bf16 || !eng->pso_embed_q4 ||
@@ -1589,7 +1608,7 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
             !eng->pso_q4_gemv_bf16 || !eng->pso_q4_qkvg_gemv || !eng->pso_q4_gate_up_swiglu || !eng->pso_q4_mma_sg4 ||
             !eng->pso_qk_rope_kv_bf16 || !eng->pso_qk_rope_kv_q4 || !eng->pso_qk_rope_only || !kv_psos_ok ||
             !eng->pso_flash_merge_gate || !eng->pso_swiglu || !eng->pso_logit_tail ||
-            !eng->pso_copy_tap || !eng->pso_argmax_part || !eng->pso_argmax_reduce) {
+            !eng->pso_copy_tap || !eng->pso_copy_tap_bf16 || !eng->pso_argmax_part || !eng->pso_argmax_reduce) {
             muse_glimmer_native_destroy(eng);
             return NULL;
         }
@@ -1763,6 +1782,7 @@ void muse_glimmer_native_destroy(MuseGlimmerNativeEngine *eng) {
         eng->b_logits = nil;
         eng->b_argmax_val = nil; eng->b_argmax_idx = nil; eng->b_argmax_out = nil;
         eng->b_taps = nil;
+        eng->b_taps_bf16 = nil;
         eng->pso_embed_f32 = nil; eng->pso_embed_bf16 = nil; eng->pso_embed_q4 = nil;
         eng->pso_centered_rms = nil;
         eng->pso_post_add_next_norm = nil;
@@ -1784,6 +1804,7 @@ void muse_glimmer_native_destroy(MuseGlimmerNativeEngine *eng) {
         eng->pso_swiglu = nil;
         eng->pso_logit_tail = nil;
         eng->pso_copy_tap = nil;
+        eng->pso_copy_tap_bf16 = nil;
         eng->pso_argmax_part = nil;
         eng->pso_argmax_reduce = nil;
         eng->queue = nil;
@@ -2239,18 +2260,32 @@ static int run_forward_impl(
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_tokens, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(norm_tg, 1, 1)];
 
-            // 8. Optional DFlash-2 hidden-state tap capture
-            if (out_taps_f32 && eng->b_taps) {
+            // 8. Optional DFlash-2 hidden-state tap capture (F32 and/or zero-copy BF16)
+            if (eng->tap_count > 0 && ((out_taps_f32 && eng->b_taps) || eng->b_taps_bf16)) {
                 for (int ti = 0; ti < eng->tap_count; ++ti) {
                     if (eng->tap_layers[ti] == li) {
-                        dmlx_enc_set_pso(enc, &ec, eng->pso_copy_tap);
-                        dmlx_enc_set_buf(enc, &ec, h_cur, 0, 0);
-                        dmlx_enc_set_buf(enc, &ec, eng->b_taps, 0, 1);
-                        dmlx_enc_set_bytes(enc, &ec, &H, sizeof(H), 2);
-                        dmlx_enc_set_bytes(enc, &ec, &eng->tap_count, sizeof(eng->tap_count), 3);
-                        dmlx_enc_set_bytes(enc, &ec, &ti, sizeof(ti), 4);
-                        [enc dispatchThreads:MTLSizeMake((NSUInteger)H, (NSUInteger)n_tokens, 1)
-                            threadsPerThreadgroup:MTLSizeMake((NSUInteger)(H < 64 ? H : 64), 1, 1)];
+                        if (out_taps_f32 && eng->b_taps) {
+                            dmlx_enc_set_pso(enc, &ec, eng->pso_copy_tap);
+                            dmlx_enc_set_buf(enc, &ec, h_cur, 0, 0);
+                            dmlx_enc_set_buf(enc, &ec, eng->b_taps, 0, 1);
+                            dmlx_enc_set_bytes(enc, &ec, &H, sizeof(H), 2);
+                            dmlx_enc_set_bytes(enc, &ec, &eng->tap_count, sizeof(eng->tap_count), 3);
+                            dmlx_enc_set_bytes(enc, &ec, &ti, sizeof(ti), 4);
+                            [enc dispatchThreads:MTLSizeMake((NSUInteger)H, (NSUInteger)n_tokens, 1)
+                                threadsPerThreadgroup:MTLSizeMake((NSUInteger)(H < 64 ? H : 64), 1, 1)];
+                        }
+                        if (eng->b_taps_bf16) {
+                            int32_t row_off = 0;
+                            dmlx_enc_set_pso(enc, &ec, eng->pso_copy_tap_bf16);
+                            dmlx_enc_set_buf(enc, &ec, h_cur, 0, 0);
+                            dmlx_enc_set_buf(enc, &ec, eng->b_taps_bf16, 0, 1);
+                            dmlx_enc_set_bytes(enc, &ec, &H, sizeof(H), 2);
+                            dmlx_enc_set_bytes(enc, &ec, &eng->tap_count, sizeof(eng->tap_count), 3);
+                            dmlx_enc_set_bytes(enc, &ec, &ti, sizeof(ti), 4);
+                            dmlx_enc_set_bytes(enc, &ec, &row_off, sizeof(row_off), 5);
+                            [enc dispatchThreads:MTLSizeMake((NSUInteger)H, (NSUInteger)n_tokens, 1)
+                                threadsPerThreadgroup:MTLSizeMake((NSUInteger)(H < 64 ? H : 64), 1, 1)];
+                        }
                     }
                 }
             }
@@ -2738,6 +2773,22 @@ int muse_glimmer_native_prefill_ane(
                 dmlx_enc_set_bytes(enc, &ec, &next_f16, sizeof(next_f16), 13);
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)na, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(norm_tg, 1, 1)];
+                if (eng->tap_count > 0 && eng->b_taps_bf16) {
+                    for (int ti = 0; ti < eng->tap_count; ++ti) {
+                        if (eng->tap_layers[ti] == li) {
+                            int32_t row_off = 0;
+                            dmlx_enc_set_pso(enc, &ec, eng->pso_copy_tap_bf16);
+                            dmlx_enc_set_buf(enc, &ec, eng->b_ane_h[0], 0, 0);
+                            dmlx_enc_set_buf(enc, &ec, eng->b_taps_bf16, 0, 1);
+                            dmlx_enc_set_bytes(enc, &ec, &H, sizeof(H), 2);
+                            dmlx_enc_set_bytes(enc, &ec, &eng->tap_count, sizeof(eng->tap_count), 3);
+                            dmlx_enc_set_bytes(enc, &ec, &ti, sizeof(ti), 4);
+                            dmlx_enc_set_bytes(enc, &ec, &row_off, sizeof(row_off), 5);
+                            [enc dispatchThreads:MTLSizeMake((NSUInteger)H, (NSUInteger)na, 1)
+                                threadsPerThreadgroup:MTLSizeMake((NSUInteger)(H < 64 ? H : 64), 1, 1)];
+                        }
+                    }
+                }
                 if (has_next) {
                     if (encode_muse_ane_attn_sublayer(enc, &ec, eng, li + 1, eng->b_ane_h[0], na, start_pos, norm_tg, use_f16_prefill) != 0) {
                         [enc endEncoding];
@@ -2778,6 +2829,22 @@ int muse_glimmer_native_prefill_ane(
                 dmlx_enc_set_bytes(enc, &ec, &next_f16, sizeof(next_f16), 13);
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nb, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(norm_tg, 1, 1)];
+                if (eng->tap_count > 0 && eng->b_taps_bf16) {
+                    for (int ti = 0; ti < eng->tap_count; ++ti) {
+                        if (eng->tap_layers[ti] == li) {
+                            int32_t row_off = na;
+                            dmlx_enc_set_pso(enc, &ec, eng->pso_copy_tap_bf16);
+                            dmlx_enc_set_buf(enc, &ec, eng->b_ane_h[1], 0, 0);
+                            dmlx_enc_set_buf(enc, &ec, eng->b_taps_bf16, 0, 1);
+                            dmlx_enc_set_bytes(enc, &ec, &H, sizeof(H), 2);
+                            dmlx_enc_set_bytes(enc, &ec, &eng->tap_count, sizeof(eng->tap_count), 3);
+                            dmlx_enc_set_bytes(enc, &ec, &ti, sizeof(ti), 4);
+                            dmlx_enc_set_bytes(enc, &ec, &row_off, sizeof(row_off), 5);
+                            [enc dispatchThreads:MTLSizeMake((NSUInteger)H, (NSUInteger)nb, 1)
+                                threadsPerThreadgroup:MTLSizeMake((NSUInteger)(H < 64 ? H : 64), 1, 1)];
+                        }
+                    }
+                }
                 if (has_next) {
                     if (encode_muse_ane_attn_sublayer(enc, &ec, eng, li + 1, eng->b_ane_h[1], nb, start_pos + na, norm_tg, use_f16_prefill) != 0) {
                         [enc endEncoding];
@@ -2846,6 +2913,42 @@ int muse_glimmer_native_prefill_ane(
         }
         return 0;
     }
+}
+
+int muse_glimmer_native_set_tap_layers(
+    MuseGlimmerNativeEngine *eng,
+    const int32_t *tap_layers,
+    int32_t tap_count)
+{
+    @autoreleasepool {
+        if (!eng || tap_count < 0 || tap_count > 5) return -1;
+        if (tap_count > 0 && !tap_layers) return -1;
+        eng->tap_count = tap_count;
+        for (int i = 0; i < tap_count; ++i) eng->tap_layers[i] = tap_layers[i];
+        if (tap_count == 0) {
+            eng->b_taps_bf16 = nil;
+            return 0;
+        }
+        const size_t max_rows = (size_t)(MUSE_MAX_PREFILL_TOKENS * 2);
+        const size_t need_bytes = max_rows * (size_t)tap_count * (size_t)eng->hidden_size * sizeof(uint16_t);
+        if (!eng->b_taps_bf16 || eng->b_taps_bf16.length < need_bytes) {
+            eng->b_taps_bf16 = [eng->dev newBufferWithLength:need_bytes options:MTLResourceStorageModeShared];
+            if (!eng->b_taps_bf16) return -2;
+            if (@available(macOS 15.0, *)) {
+                if (eng->residency_set) {
+                    [eng->residency_set addAllocation:eng->b_taps_bf16];
+                    [eng->residency_set commit];
+                }
+            }
+        }
+        return 0;
+    }
+}
+
+const void *muse_glimmer_native_taps_bf16(MuseGlimmerNativeEngine *eng)
+{
+    if (!eng || eng->tap_count <= 0 || !eng->b_taps_bf16) return NULL;
+    return eng->b_taps_bf16.contents;
 }
 
 int muse_glimmer_native_read_logits_row(
