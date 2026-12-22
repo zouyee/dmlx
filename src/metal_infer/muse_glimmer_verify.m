@@ -945,7 +945,7 @@ kernel void muse_q4_mma_sg4(
 } while (0)
 
 kernel void muse_q4_mma_bn32_sg8(
-    device const bfloat *x       [[buffer(0)]],
+    device const half *x         [[buffer(0)]],
     device const uchar *w_bytes  [[buffer(1)]],
     device const bfloat *scales  [[buffer(2)]],
     device const bfloat *biases  [[buffer(3)]],
@@ -967,8 +967,8 @@ kernel void muse_q4_mma_bn32_sg8(
     const int r0 = int(tgid.y) * 8 + int(fn_);
     const int r1 = r0 + 1;
     const device uchar *wl = w_bytes + (col + long(fm)) * row_bytes + 8 * fn_;
-    const device bfloat *x0 = x + long(min(r0, T - 1)) * long(K) + 16 * fm;
-    const device bfloat *x1 = x + long(min(r1, T - 1)) * long(K) + 16 * fm;
+    const device half *x0 = x + long(min(r0, T - 1)) * long(K) + 16 * fm;
+    const device half *x1 = x + long(min(r1, T - 1)) * long(K) + 16 * fm;
 
     simdgroup_matrix<float, 8, 8> acc0 = simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_matrix<float, 8, 8> acc1 = simdgroup_matrix<float, 8, 8>(0.0f);
@@ -978,10 +978,10 @@ kernel void muse_q4_mma_bn32_sg8(
     const long sb_base = (col + long(fm)) * long(groups) + long(g_off);
 
     for (int k = int(sgid) * BK; k < K; k += WK * BK) {
-        const vec<bfloat, 8> xa0_bf = *((const device vec<bfloat, 8> *)(x0 + k));
-        const vec<bfloat, 8> xb0_bf = *((const device vec<bfloat, 8> *)(x0 + k + 8));
-        const vec<bfloat, 8> xa1_bf = *((const device vec<bfloat, 8> *)(x1 + k));
-        const vec<bfloat, 8> xb1_bf = *((const device vec<bfloat, 8> *)(x1 + k + 8));
+        const vec<half, 8> xa0 = *((const device vec<half, 8> *)(x0 + k));
+        const vec<half, 8> xb0 = *((const device vec<half, 8> *)(x0 + k + 8));
+        const vec<half, 8> xa1 = *((const device vec<half, 8> *)(x1 + k));
+        const vec<half, 8> xb1 = *((const device vec<half, 8> *)(x1 + k + 8));
         const int kg = k >> 6;
         const uint4 wq0 = *((const device uint4 *)(wl + 0 * row_bytes + (k >> 1)));
         const uint4 wq1 = *((const device uint4 *)(wl + 8 * row_bytes + (k >> 1)));
@@ -995,14 +995,6 @@ kernel void muse_q4_mma_bn32_sg8(
         const float bs2 = float(biases[sb_base + 16 * long(groups) + kg]);
         const float sc3 = float(scales[sb_base + 24 * long(groups) + kg]);
         const float bs3 = float(biases[sb_base + 24 * long(groups) + kg]);
-        half xa0[8], xb0[8], xa1[8], xb1[8];
-        #pragma unroll
-        for (int ci = 0; ci < 8; ++ci) {
-            xa0[ci] = half(xa0_bf[ci]);
-            xb0[ci] = half(xb0_bf[ci]);
-            xa1[ci] = half(xa1_bf[ci]);
-            xb1[ci] = half(xb1_bf[ci]);
-        }
         MUSE_MMA_STEP_H(acc0, wq0, sc0, bs0, xa0, xa1, xb0, xb1);
         MUSE_MMA_STEP_H(acc1, wq1, sc1, bs1, xa0, xa1, xb0, xb1);
         MUSE_MMA_STEP_H(acc2, wq2, sc2, bs2, xa0, xa1, xb0, xb1);
@@ -1603,7 +1595,7 @@ static void encode_linear_off(
                     (uint32_t)n_tokens, (uint32_t)N, (uint32_t)K, 1);
             }
             dmlx_enc_cache_reset(ec);
-        } else if (n_tokens >= 2 && (K & 127) == 0 && (N & 31) == 0 && lin->group_size == 64) {
+        } else if (n_tokens >= 2 && x_is_f16 && (K & 127) == 0 && (N & 31) == 0 && lin->group_size == 64) {
             dmlx_enc_set_pso(enc, ec, eng->pso_q4_mma_bn32_sg8);
             dmlx_enc_set_buf(enc, ec, x_bf16, x_bf16_off, 0);
             dmlx_enc_set_buf(enc, ec, lin->w.buf, lin->w.offset, 1);
@@ -2085,7 +2077,8 @@ static int run_forward_impl(
         // post_norm + residual add (`muse_post_norm_add_next_norm`), cutting 52-layer
         // norm dispatches from 209 -> 105.
         const int32_t use_f16_prefill =
-            (n_tokens >= 16 && eng->prefill_gemm != NULL && dmlx_rt_prefill_gemm64_enabled() &&
+            (((n_tokens >= 16 && eng->prefill_gemm != NULL && dmlx_rt_prefill_gemm64_enabled()) ||
+              (n_tokens >= 2 && n_tokens < 16 && (H & 127) == 0 && (I & 127) == 0 && ((nh * hd) & 127) == 0 && ((nkv * hd) & 31) == 0)) &&
              (H & 63) == 0 && (I & 63) == 0 && ((nh * hd) & 63) == 0 &&
              eng->num_layers > 0 && eng->layers[0].q_proj.weight_kind == MUSE_WEIGHT_Q4 &&
              eng->layers[0].q_proj.group_size == 64) ? 1 : 0;
@@ -2389,7 +2382,7 @@ static int run_forward_impl(
             const BOOL has_next = (li + 1 < eng->num_layers);
             id<MTLBuffer> next_w = has_next ? eng->layers[li + 1].input_ln : eng->final_norm;
             int32_t next_cent = has_next ? 1 : 0;
-            int32_t next_f16 = has_next ? use_f16_prefill : 0;
+            int32_t next_f16 = (has_next || (n_tokens >= 2 && n_tokens < 16 && eng->lm_head.weight_kind == MUSE_WEIGHT_Q4 && eng->lm_head.group_size == 64 && (V & 31) == 0)) ? use_f16_prefill : 0;
             dmlx_enc_set_pso(enc, &ec, eng->pso_post_add_next_norm);
             dmlx_enc_set_buf(enc, &ec, h_alt, 0, 0);
             dmlx_enc_set_buf(enc, &ec, eng->b_proj_out, 0, 1);
@@ -2443,8 +2436,9 @@ static int run_forward_impl(
         const size_t lm_row_start = (logits_last_only && n_tokens > 1) ? (size_t)(n_tokens - 1) : 0;
         const size_t lm_x_f32_off = lm_row_start * (size_t)H * sizeof(float);
         const size_t lm_x_bf16_off = lm_row_start * (size_t)H * sizeof(uint16_t);
+        const int32_t lm_f16 = (lm_rows >= 2 && lm_rows < 16 && eng->lm_head.weight_kind == MUSE_WEIGHT_Q4 && eng->lm_head.group_size == 64 && (V & 31) == 0) ? use_f16_prefill : 0;
         encode_linear_off(enc, &ec, eng, eng->b_norm_f32, lm_x_f32_off,
-                          eng->b_norm_bf16, lm_x_bf16_off, &eng->lm_head, eng->b_logits, lm_rows, 0);
+                          eng->b_norm_bf16, lm_x_bf16_off, &eng->lm_head, eng->b_logits, lm_rows, lm_f16);
 
         int32_t logit_total = lm_rows * V;
         BOOL applied_softcap = NO;
@@ -2893,7 +2887,7 @@ int muse_glimmer_native_prefill_ane(
             const int nxt_set = (li + 1) & 1;
             id<MTLBuffer> next_w = has_next ? eng->layers[li + 1].input_ln : eng->final_norm;
             int32_t next_cent = has_next ? 1 : 0;
-            int32_t next_f16 = has_next ? use_f16_prefill : 0;
+            int32_t next_f16 = (has_next || (n_tokens >= 2 && n_tokens < 16 && eng->lm_head.weight_kind == MUSE_WEIGHT_Q4 && eng->lm_head.group_size == 64 && (V & 31) == 0)) ? use_f16_prefill : 0;
 
             // Half 0 join + Layer li+1 Half 0 Attn + prepare(li+1, nxt_set) + pack(half0)
             {
