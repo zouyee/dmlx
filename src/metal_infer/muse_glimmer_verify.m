@@ -460,9 +460,33 @@ kernel void muse_bf16_mma_sg4(
     }
 }
 
+// Fast 16-nibble (uint2) Q4 dot product within a single 64-elem group:
+// 1x scale/bias load per 16 weights + branchless half2 0x64006400u dequant.
+static inline float muse_q4_dot16(
+    const uint2 w2,
+    device const bfloat4 *x4,
+    const float sc,
+    const float bi
+) {
+    const float4 x0 = float4(x4[0]);
+    const float4 x1 = float4(x4[1]);
+    const float4 x2 = float4(x4[2]);
+    const float4 x3 = float4(x4[3]);
+    const uint w0 = w2.x;
+    const uint w1 = w2.y;
+    const float4 q0 = float4(float(w0 & 0xFu), float((w0 >> 4) & 0xFu), float((w0 >> 8) & 0xFu), float((w0 >> 12) & 0xFu));
+    const float4 q1 = float4(float((w0 >> 16) & 0xFu), float((w0 >> 20) & 0xFu), float((w0 >> 24) & 0xFu), float((w0 >> 28) & 0xFu));
+    const float4 q2 = float4(float(w1 & 0xFu), float((w1 >> 4) & 0xFu), float((w1 >> 8) & 0xFu), float((w1 >> 12) & 0xFu));
+    const float4 q3 = float4(float((w1 >> 16) & 0xFu), float((w1 >> 20) & 0xFu), float((w1 >> 24) & 0xFu), float((w1 >> 28) & 0xFu));
+    const float dp = dot(x0, q0) + dot(x1, q1) + dot(x2, q2) + dot(x3, q3);
+    const float4 xs = x0 + x1 + x2 + x3;
+    const float xsum = xs.x + xs.y + xs.z + xs.w;
+    return dp * sc + xsum * bi;
+}
+
 // ---------------------------------------------------------------------------
 // Q4 Affine GEMV (T == 1 or general group_size): 4 simdgroups = 4 rows/TG,
-// coalesced uint32 nibble loads + bfloat4 activation loads.
+// 64-bit uint2 coalesced nibble loads (1x scale/bias per 16 weights for gs=64).
 // ---------------------------------------------------------------------------
 kernel void muse_q4_gemv_bf16(
     device const bfloat *x       [[buffer(0)]],
@@ -491,25 +515,34 @@ kernel void muse_q4_gemv_bf16(
     device const bfloat *br = biases + (size_t)row * (size_t)groups_k;
 
     float acc = 0.0f;
-    for (int pk = int(lane); pk < packed_k; pk += 32) {
-        const uint word = wr[pk];
-        const int k_base = pk << 3;
-        const int g = (group_shift >= 0) ? (k_base >> group_shift) : (k_base / group_size);
-        const float sc = float(sr[g]);
-        const float bi = float(br[g]);
-        const float4 xa = float4(x4[pk * 2]);
-        const float4 xb = float4(x4[pk * 2 + 1]);
-        const float4 qa = float4(
-            float((word)       & 0xFu),
-            float((word >> 4)  & 0xFu),
-            float((word >> 8)  & 0xFu),
-            float((word >> 12) & 0xFu));
-        const float4 qb = float4(
-            float((word >> 16) & 0xFu),
-            float((word >> 20) & 0xFu),
-            float((word >> 24) & 0xFu),
-            float((word >> 28) & 0xFu));
-        acc += (dot(xa, qa) + dot(xb, qb)) * sc + (xa.x + xa.y + xa.z + xa.w + xb.x + xb.y + xb.z + xb.w) * bi;
+    if (group_shift >= 4 && (packed_k & 1) == 0) {
+        const int packed2 = packed_k >> 1;
+        device const uint2 *wr2 = (device const uint2 *)wr;
+        for (int pk2 = int(lane); pk2 < packed2; pk2 += 32) {
+            const int g = (pk2 << 4) >> group_shift;
+            acc += muse_q4_dot16(wr2[pk2], x4 + pk2 * 4, float(sr[g]), float(br[g]));
+        }
+    } else {
+        for (int pk = int(lane); pk < packed_k; pk += 32) {
+            const uint word = wr[pk];
+            const int k_base = pk << 3;
+            const int g = (group_shift >= 0) ? (k_base >> group_shift) : (k_base / group_size);
+            const float sc = float(sr[g]);
+            const float bi = float(br[g]);
+            const float4 xa = float4(x4[pk * 2]);
+            const float4 xb = float4(x4[pk * 2 + 1]);
+            const float4 qa = float4(
+                float((word)       & 0xFu),
+                float((word >> 4)  & 0xFu),
+                float((word >> 8)  & 0xFu),
+                float((word >> 12) & 0xFu));
+            const float4 qb = float4(
+                float((word >> 16) & 0xFu),
+                float((word >> 20) & 0xFu),
+                float((word >> 24) & 0xFu),
+                float((word >> 28) & 0xFu));
+            acc += (dot(xa, qa) + dot(xb, qb)) * sc + (xa.x + xa.y + xa.z + xa.w + xb.x + xb.y + xb.z + xb.w) * bi;
+        }
     }
     float total = simd_sum(acc);
     if (lane == 0u) {
@@ -588,25 +621,34 @@ kernel void muse_q4_qkvg_gemv(
 
     device const bfloat4 *x4 = (device const bfloat4 *)x;
     float acc = 0.0f;
-    for (int pk = int(lane); pk < packed_k; pk += 32) {
-        const uint word = wr[pk];
-        const int k_base = pk << 3;
-        const int g = (group_shift >= 0) ? (k_base >> group_shift) : (k_base / group_size);
-        const float sc = float(sr[g]);
-        const float bi = float(br[g]);
-        const float4 xa = float4(x4[pk * 2]);
-        const float4 xb = float4(x4[pk * 2 + 1]);
-        const float4 qa = float4(
-            float((word)       & 0xFu),
-            float((word >> 4)  & 0xFu),
-            float((word >> 8)  & 0xFu),
-            float((word >> 12) & 0xFu));
-        const float4 qb = float4(
-            float((word >> 16) & 0xFu),
-            float((word >> 20) & 0xFu),
-            float((word >> 24) & 0xFu),
-            float((word >> 28) & 0xFu));
-        acc += (dot(xa, qa) + dot(xb, qb)) * sc + (xa.x + xa.y + xa.z + xa.w + xb.x + xb.y + xb.z + xb.w) * bi;
+    if (group_shift >= 4 && (packed_k & 1) == 0) {
+        const int packed2 = packed_k >> 1;
+        device const uint2 *wr2 = (device const uint2 *)wr;
+        for (int pk2 = int(lane); pk2 < packed2; pk2 += 32) {
+            const int g = (pk2 << 4) >> group_shift;
+            acc += muse_q4_dot16(wr2[pk2], x4 + pk2 * 4, float(sr[g]), float(br[g]));
+        }
+    } else {
+        for (int pk = int(lane); pk < packed_k; pk += 32) {
+            const uint word = wr[pk];
+            const int k_base = pk << 3;
+            const int g = (group_shift >= 0) ? (k_base >> group_shift) : (k_base / group_size);
+            const float sc = float(sr[g]);
+            const float bi = float(br[g]);
+            const float4 xa = float4(x4[pk * 2]);
+            const float4 xb = float4(x4[pk * 2 + 1]);
+            const float4 qa = float4(
+                float((word)       & 0xFu),
+                float((word >> 4)  & 0xFu),
+                float((word >> 8)  & 0xFu),
+                float((word >> 12) & 0xFu));
+            const float4 qb = float4(
+                float((word >> 16) & 0xFu),
+                float((word >> 20) & 0xFu),
+                float((word >> 24) & 0xFu),
+                float((word >> 28) & 0xFu));
+            acc += (dot(xa, qa) + dot(xb, qb)) * sc + (xa.x + xa.y + xa.z + xa.w + xb.x + xb.y + xb.z + xb.w) * bi;
+        }
     }
     float total = simd_sum(acc);
     if (lane == 0u) dst[local_row] = total;
@@ -649,22 +691,53 @@ kernel void muse_q4_gate_up_swiglu_gemv(
 
     float acc_g = 0.0f;
     float acc_u = 0.0f;
-    for (int pk = int(lane); pk < packed_k; pk += 32) {
-        const int k_base = pk << 3;
-        const int g = (group_shift >= 0) ? (k_base >> group_shift) : (k_base / group_size);
-        const float4 xa = float4(x4[pk * 2]);
-        const float4 xb = float4(x4[pk * 2 + 1]);
-        const float xsum = xa.x + xa.y + xa.z + xa.w + xb.x + xb.y + xb.z + xb.w;
+    if (group_shift >= 4 && (packed_k & 1) == 0) {
+        const int packed2 = packed_k >> 1;
+        device const uint2 *wgr2 = (device const uint2 *)wgr;
+        device const uint2 *wur2 = (device const uint2 *)wur;
+        for (int pk2 = int(lane); pk2 < packed2; pk2 += 32) {
+            const int g = (pk2 << 4) >> group_shift;
+            const float4 x0 = float4(x4[pk2 * 4 + 0]);
+            const float4 x1 = float4(x4[pk2 * 4 + 1]);
+            const float4 x2 = float4(x4[pk2 * 4 + 2]);
+            const float4 x3 = float4(x4[pk2 * 4 + 3]);
+            const float4 xs = x0 + x1 + x2 + x3;
+            const float xsum = xs.x + xs.y + xs.z + xs.w;
 
-        const uint wg = wgr[pk];
-        const float4 qga = float4(float(wg & 0xFu), float((wg >> 4) & 0xFu), float((wg >> 8) & 0xFu), float((wg >> 12) & 0xFu));
-        const float4 qgb = float4(float((wg >> 16) & 0xFu), float((wg >> 20) & 0xFu), float((wg >> 24) & 0xFu), float((wg >> 28) & 0xFu));
-        acc_g += (dot(xa, qga) + dot(xb, qgb)) * float(sgr[g]) + xsum * float(bgr[g]);
+            const uint2 wg2 = wgr2[pk2];
+            const float dpg =
+                dot(x0, float4(float(wg2.x & 0xFu), float((wg2.x >> 4) & 0xFu), float((wg2.x >> 8) & 0xFu), float((wg2.x >> 12) & 0xFu))) +
+                dot(x1, float4(float((wg2.x >> 16) & 0xFu), float((wg2.x >> 20) & 0xFu), float((wg2.x >> 24) & 0xFu), float((wg2.x >> 28) & 0xFu))) +
+                dot(x2, float4(float(wg2.y & 0xFu), float((wg2.y >> 4) & 0xFu), float((wg2.y >> 8) & 0xFu), float((wg2.y >> 12) & 0xFu))) +
+                dot(x3, float4(float((wg2.y >> 16) & 0xFu), float((wg2.y >> 20) & 0xFu), float((wg2.y >> 24) & 0xFu), float((wg2.y >> 28) & 0xFu)));
+            acc_g += dpg * float(sgr[g]) + xsum * float(bgr[g]);
 
-        const uint wu = wur[pk];
-        const float4 qua = float4(float(wu & 0xFu), float((wu >> 4) & 0xFu), float((wu >> 8) & 0xFu), float((wu >> 12) & 0xFu));
-        const float4 qub = float4(float((wu >> 16) & 0xFu), float((wu >> 20) & 0xFu), float((wu >> 24) & 0xFu), float((wu >> 28) & 0xFu));
-        acc_u += (dot(xa, qua) + dot(xb, qub)) * float(sur[g]) + xsum * float(bur[g]);
+            const uint2 wu2 = wur2[pk2];
+            const float dpu =
+                dot(x0, float4(float(wu2.x & 0xFu), float((wu2.x >> 4) & 0xFu), float((wu2.x >> 8) & 0xFu), float((wu2.x >> 12) & 0xFu))) +
+                dot(x1, float4(float((wu2.x >> 16) & 0xFu), float((wu2.x >> 20) & 0xFu), float((wu2.x >> 24) & 0xFu), float((wu2.x >> 28) & 0xFu))) +
+                dot(x2, float4(float(wu2.y & 0xFu), float((wu2.y >> 4) & 0xFu), float((wu2.y >> 8) & 0xFu), float((wu2.y >> 12) & 0xFu))) +
+                dot(x3, float4(float((wu2.y >> 16) & 0xFu), float((wu2.y >> 20) & 0xFu), float((wu2.y >> 24) & 0xFu), float((wu2.y >> 28) & 0xFu)));
+            acc_u += dpu * float(sur[g]) + xsum * float(bur[g]);
+        }
+    } else {
+        for (int pk = int(lane); pk < packed_k; pk += 32) {
+            const int k_base = pk << 3;
+            const int g = (group_shift >= 0) ? (k_base >> group_shift) : (k_base / group_size);
+            const float4 xa = float4(x4[pk * 2]);
+            const float4 xb = float4(x4[pk * 2 + 1]);
+            const float xsum = xa.x + xa.y + xa.z + xa.w + xb.x + xb.y + xb.z + xb.w;
+
+            const uint wg = wgr[pk];
+            const float4 qga = float4(float(wg & 0xFu), float((wg >> 4) & 0xFu), float((wg >> 8) & 0xFu), float((wg >> 12) & 0xFu));
+            const float4 qgb = float4(float((wg >> 16) & 0xFu), float((wg >> 20) & 0xFu), float((wg >> 24) & 0xFu), float((wg >> 28) & 0xFu));
+            acc_g += (dot(xa, qga) + dot(xb, qgb)) * float(sgr[g]) + xsum * float(bgr[g]);
+
+            const uint wu = wur[pk];
+            const float4 qua = float4(float(wu & 0xFu), float((wu >> 4) & 0xFu), float((wu >> 8) & 0xFu), float((wu >> 12) & 0xFu));
+            const float4 qub = float4(float((wu >> 16) & 0xFu), float((wu >> 20) & 0xFu), float((wu >> 24) & 0xFu), float((wu >> 28) & 0xFu));
+            acc_u += (dot(xa, qua) + dot(xb, qub)) * float(sur[g]) + xsum * float(bur[g]);
+        }
     }
     float gv = simd_sum(acc_g);
     float uv = simd_sum(acc_u);
