@@ -562,6 +562,15 @@ static inline int dmlx_kv_hadamard_bank_init(
     return 0;
 }
 
+static inline void dmlx_kv_hadamard_bank_reset(DmlxKvHadamardBank *bank) {
+    if (!bank || !bank->enabled || !bank->layers) return;
+    for (int32_t i = 0; i < bank->num_layers; ++i) {
+        bank->layers[i].synced_len = 0;
+        bank->layers[i].last_bf16_k_ptr = NULL;
+        bank->layers[i].last_prefix_k_ptr = NULL;
+    }
+}
+
 static inline void dmlx_kv_hadamard_bank_destroy_res(DmlxKvHadamardBank *bank, id residency_set) {
     if (!bank) return;
     if (bank->layers) {

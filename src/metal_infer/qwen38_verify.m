@@ -760,13 +760,7 @@ void qwen38_native_sync(Qwen38NativeEngine *eng_ptr) {
 void qwen38_native_reset_kv_q8(Qwen38NativeEngine *eng_ptr, int32_t slot) {
     if (!eng_ptr || slot < 0 || slot >= 2) return;
     Qwen38NativeEngineImpl *eng = (__bridge Qwen38NativeEngineImpl *)eng_ptr;
-    DmlxKvHadamardBank *bank = &eng->kv_q8[slot];
-    if (!bank->enabled || !bank->layers) return;
-    for (int32_t i = 0; i < bank->num_layers; ++i) {
-        bank->layers[i].synced_len = 0;
-        bank->layers[i].last_bf16_k_ptr = NULL;
-        bank->layers[i].last_prefix_k_ptr = NULL;
-    }
+    dmlx_kv_hadamard_bank_reset(&eng->kv_q8[slot]);
 }
 
 void qwen38_native_set_tap_layers(Qwen38NativeEngine *eng_ptr, const int32_t tap_layers[5]) {

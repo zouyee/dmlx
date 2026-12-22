@@ -998,6 +998,9 @@ int qwen3_omni_native_prefill_chunk(
     if (!eng->p_qk_norm_rope_kvwrite_causal || !eng->p_gqa_causal_attn) return -2;
 
     @autoreleasepool {
+        if (start_pos == 0) {
+            dmlx_kv_hadamard_bank_reset(&eng->kv_q8);
+        }
         const uint32_t B = (uint32_t)S;
         if (ensure_omni_prefill_scratch(eng, B) != 0) return -4;
 

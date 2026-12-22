@@ -3285,6 +3285,9 @@ int inkling2_native_prefill_chunk(
     if (!eng_ptr || !in || !out || in->S <= 0 || in->S > PF_MAX_L || !in->token_ids || !in->visits) return -1;
     @autoreleasepool {
         Ink2NativeEngineImpl *eng = (__bridge Ink2NativeEngineImpl *)eng_ptr;
+        if (eng->num_visits > 0 && in->visits[0].cache_offset == 0) {
+            dmlx_kv_hadamard_bank_reset(&eng->kv_q8[0]);
+        }
         for (int v = 0; v < eng->num_visits; ++v) {
             if (in->visits[v].is_affine8 && in->visits[v].prefix_len > 0) return -1;
         }

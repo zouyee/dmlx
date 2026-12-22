@@ -2977,6 +2977,9 @@ int qwen4_native_prefill_chunk(
     @autoreleasepool {
         Qwen4NativeEngineImpl *e = (__bridge Qwen4NativeEngineImpl *)eng;
         flush_pending_verify(e);
+        if (inp->full_states && e->num_full > 0 && inp->full_states[0].old_kv_len == 0) {
+            dmlx_kv_hadamard_bank_reset(&e->kv_q8);
+        }
 
         const uint32_t S = (uint32_t)inp->S;
         const uint32_t m_tiles8 = (S + 7u) >> 3u;
