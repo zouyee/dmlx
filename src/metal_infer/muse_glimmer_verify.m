@@ -210,26 +210,69 @@ kernel void muse_post_norm_add_next_norm(
     device bfloat *nb = norm_bf16 + row_off;
     device half *nh = (device half *)nb;
 
+    const int H4 = H >> 2;
+    device const float4 *rr4 = (device const float4 *)rr;
+    device const float4 *xr4 = (device const float4 *)xr;
+    device const float4 *wp4 = (device const float4 *)w_post;
+    device const float4 *wn4 = (device const float4 *)w_next;
+    device float4 *ho4 = (device float4 *)ho;
+    device float4 *nf4 = (device float4 *)nf;
+    device half4 *nh4 = (device half4 *)nh;
+
     float sum_post = 0.0f;
-    for (int i = int(tid); i < H; i += int(tg_size)) {
-        float v = xr[i];
-        sum_post += v * v;
+    if ((H & 3) == 0) {
+        for (int i = int(tid); i < H4; i += int(tg_size)) {
+            float4 v = xr4[i];
+            sum_post += dot(v, v);
+        }
+    } else {
+        for (int i = int(tid); i < H; i += int(tg_size)) {
+            float v = xr[i];
+            sum_post += v * v;
+        }
     }
     float inv_post = rsqrt(dmlx_tg_sum(sum_post, red, lane, sg, nsg) / float(H) + post_eps);
 
     float sum_next = 0.0f;
-    for (int i = int(tid); i < H; i += int(tg_size)) {
-        float hn = rr[i] + xr[i] * inv_post * (1.0f + w_post[i]);
-        ho[i] = hn;
-        sum_next += hn * hn;
+    if ((H & 3) == 0) {
+        for (int i = int(tid); i < H4; i += int(tg_size)) {
+            float4 hn = rr4[i] + xr4[i] * inv_post * (float4(1.0f) + wp4[i]);
+            ho4[i] = hn;
+            sum_next += dot(hn, hn);
+        }
+    } else {
+        for (int i = int(tid); i < H; i += int(tg_size)) {
+            float hn = rr[i] + xr[i] * inv_post * (1.0f + w_post[i]);
+            ho[i] = hn;
+            sum_next += hn * hn;
+        }
     }
     float inv_next = rsqrt(dmlx_tg_sum(sum_next, red, lane, sg, nsg) / float(H) + next_eps);
 
     if (out_f16 != 0) {
-        for (int i = int(tid); i < H; i += int(tg_size)) {
-            float scale = next_cent ? (1.0f + w_next[i]) : w_next[i];
-            float val = ho[i] * inv_next * scale;
-            nh[i] = half(val);
+        if ((H & 3) == 0) {
+            const float c_add = next_cent ? 1.0f : 0.0f;
+            for (int i = int(tid); i < H4; i += int(tg_size)) {
+                float4 val = ho4[i] * inv_next * (float4(c_add) + wn4[i]);
+                nh4[i] = half4(val);
+            }
+        } else {
+            for (int i = int(tid); i < H; i += int(tg_size)) {
+                float scale = next_cent ? (1.0f + w_next[i]) : w_next[i];
+                float val = ho[i] * inv_next * scale;
+                nh[i] = half(val);
+            }
+        }
+    } else if ((H & 3) == 0) {
+        const float c_add = next_cent ? 1.0f : 0.0f;
+        for (int i = int(tid); i < H4; i += int(tg_size)) {
+            float4 val = ho4[i] * inv_next * (float4(c_add) + wn4[i]);
+            nf4[i] = val;
+            int base = i << 2;
+            nb[base + 0] = bfloat(val.x);
+            nb[base + 1] = bfloat(val.y);
+            nb[base + 2] = bfloat(val.z);
+            nb[base + 3] = bfloat(val.w);
         }
     } else {
         for (int i = int(tid); i < H; i += int(tg_size)) {
@@ -1170,6 +1213,7 @@ kernel void muse_q4_mma_bn32_sg8(
 
 // ---------------------------------------------------------------------------
 // Scaleless FP32 QK-Norm + Q * qk_scale_factor + optional NeoX RoPE + BF16 KV write.
+// Parallelized: 1 simdgroup (32 threads) per (head, token) with exp2 RoPE frequencies.
 // ---------------------------------------------------------------------------
 kernel void muse_qk_norm_rope_kv_bf16(
     device float *q_buf          [[buffer(0)]],
@@ -1188,31 +1232,35 @@ kernel void muse_qk_norm_rope_kv_bf16(
     constant float &eps          [[buffer(13)]],
     constant float &qk_scale     [[buffer(14)]],
     device bfloat *q_bf16        [[buffer(15)]],
-    uint2 gid                    [[thread_position_in_grid]])
+    uint2 tgid                   [[threadgroup_position_in_grid]],
+    uint lane                    [[thread_index_in_simdgroup]])
 {
-    int h = int(gid.x);
-    int t_idx = int(gid.y);
-    int total_h = n_heads + n_kv_heads;
+    const int h = int(tgid.x);
+    const int t_idx = int(tgid.y);
+    const int total_h = n_heads + n_kv_heads;
     if (h >= total_h) return;
 
-    int half_d = head_dim >> 1;
-    int pos = start_pos + t_idx;
+    const int half_d = head_dim >> 1;
+    const int pos = start_pos + t_idx;
+    const float inv_log_theta = (rope_theta > 0.0f) ? (-log2(rope_theta) / float(head_dim)) : 0.0f;
 
     if (h < n_heads) {
         const size_t q_off = ((size_t)t_idx * (size_t)n_heads + (size_t)h) * (size_t)head_dim;
         device float *qh = q_buf + q_off;
         device bfloat *qb = q_bf16 + q_off;
         float sum_sq = 0.0f;
-        for (int d = 0; d < head_dim; ++d) sum_sq += qh[d] * qh[d];
-        float inv_rms = rsqrt(sum_sq / float(head_dim) + eps) * qk_scale;
-        for (int d = 0; d < head_dim; ++d) qh[d] *= inv_rms;
+        for (int d = int(lane); d < head_dim; d += 32) {
+            float v = qh[d];
+            sum_sq += v * v;
+        }
+        float inv_rms = rsqrt(simd_sum(sum_sq) / float(head_dim) + eps) * qk_scale;
         if (rope_theta > 0.0f) {
-            for (int d = 0; d < half_d; ++d) {
-                float freq = float(pos) / pow(rope_theta, float(2 * d) / float(head_dim));
+            for (int d = int(lane); d < half_d; d += 32) {
+                float freq = float(pos) * exp2(float(2 * d) * inv_log_theta);
                 float c = cos(freq);
                 float s = sin(freq);
-                float x0 = qh[d];
-                float x1 = qh[d + half_d];
+                float x0 = qh[d] * inv_rms;
+                float x1 = qh[d + half_d] * inv_rms;
                 float r0 = x0 * c - x1 * s;
                 float r1 = x1 * c + x0 * s;
                 qh[d] = r0;
@@ -1221,33 +1269,48 @@ kernel void muse_qk_norm_rope_kv_bf16(
                 qb[d + half_d] = bfloat(r1);
             }
         } else {
-            for (int d = 0; d < head_dim; ++d) qb[d] = bfloat(qh[d]);
+            for (int d = int(lane); d < head_dim; d += 32) {
+                float r = qh[d] * inv_rms;
+                qh[d] = r;
+                qb[d] = bfloat(r);
+            }
         }
     } else {
-        int kvh = h - n_heads;
+        const int kvh = h - n_heads;
         device float *kh = k_buf + ((size_t)t_idx * (size_t)n_kv_heads + (size_t)kvh) * (size_t)head_dim;
         device const float *vh = v_buf + ((size_t)t_idx * (size_t)n_kv_heads + (size_t)kvh) * (size_t)head_dim;
         float sum_sq = 0.0f;
-        for (int d = 0; d < head_dim; ++d) sum_sq += kh[d] * kh[d];
-        float inv_rms = rsqrt(sum_sq / float(head_dim) + eps);
-        for (int d = 0; d < head_dim; ++d) kh[d] *= inv_rms;
-        if (rope_theta > 0.0f) {
-            for (int d = 0; d < half_d; ++d) {
-                float freq = float(pos) / pow(rope_theta, float(2 * d) / float(head_dim));
-                float c = cos(freq);
-                float s = sin(freq);
-                float x0 = kh[d];
-                float x1 = kh[d + half_d];
-                kh[d] = x0 * c - x1 * s;
-                kh[d + half_d] = x1 * c + x0 * s;
-            }
+        for (int d = int(lane); d < head_dim; d += 32) {
+            float v = kh[d];
+            sum_sq += v * v;
         }
-        int slot = is_sliding ? (pos % kv_cap) : pos;
+        float inv_rms = rsqrt(simd_sum(sum_sq) / float(head_dim) + eps);
+        const int slot = is_sliding ? (pos % kv_cap) : pos;
         device bfloat *kc = k_cache + ((size_t)kvh * (size_t)kv_cap + (size_t)slot) * (size_t)head_dim;
         device bfloat *vc = v_cache + ((size_t)kvh * (size_t)kv_cap + (size_t)slot) * (size_t)head_dim;
-        for (int d = 0; d < head_dim; ++d) {
-            kc[d] = bfloat(kh[d]);
-            vc[d] = bfloat(vh[d]);
+        if (rope_theta > 0.0f) {
+            for (int d = int(lane); d < half_d; d += 32) {
+                float freq = float(pos) * exp2(float(2 * d) * inv_log_theta);
+                float c = cos(freq);
+                float s = sin(freq);
+                float x0 = kh[d] * inv_rms;
+                float x1 = kh[d + half_d] * inv_rms;
+                float r0 = x0 * c - x1 * s;
+                float r1 = x1 * c + x0 * s;
+                kh[d] = r0;
+                kh[d + half_d] = r1;
+                kc[d] = bfloat(r0);
+                kc[d + half_d] = bfloat(r1);
+                vc[d] = bfloat(vh[d]);
+                vc[d + half_d] = bfloat(vh[d + half_d]);
+            }
+        } else {
+            for (int d = int(lane); d < head_dim; d += 32) {
+                float r = kh[d] * inv_rms;
+                kh[d] = r;
+                kc[d] = bfloat(r);
+                vc[d] = bfloat(vh[d]);
+            }
         }
     }
 }
@@ -1380,29 +1443,33 @@ kernel void muse_qk_norm_rope_only(
     constant float &eps          [[buffer(7)]],
     constant float &qk_scale     [[buffer(8)]],
     device bfloat *q_bf16        [[buffer(9)]],
-    uint2 gid                    [[thread_position_in_grid]])
+    uint2 tgid                   [[threadgroup_position_in_grid]],
+    uint lane                    [[thread_index_in_simdgroup]])
 {
-    int h = int(gid.x);
-    int t_idx = int(gid.y);
-    int total_h = n_heads + n_kv_heads;
+    const int h = int(tgid.x);
+    const int t_idx = int(tgid.y);
+    const int total_h = n_heads + n_kv_heads;
     if (h >= total_h) return;
-    int half_d = head_dim >> 1;
-    int pos = start_pos + t_idx;
+    const int half_d = head_dim >> 1;
+    const int pos = start_pos + t_idx;
+    const float inv_log_theta = (rope_theta > 0.0f) ? (-log2(rope_theta) / float(head_dim)) : 0.0f;
     if (h < n_heads) {
         const size_t q_off = ((size_t)t_idx * (size_t)n_heads + (size_t)h) * (size_t)head_dim;
         device float *vec = q_buf + q_off;
         device bfloat *qb = q_bf16 + q_off;
         float sum_sq = 0.0f;
-        for (int d = 0; d < head_dim; ++d) sum_sq += vec[d] * vec[d];
-        float inv_rms = rsqrt(sum_sq / float(head_dim) + eps) * qk_scale;
-        for (int d = 0; d < head_dim; ++d) vec[d] *= inv_rms;
+        for (int d = int(lane); d < head_dim; d += 32) {
+            float v = vec[d];
+            sum_sq += v * v;
+        }
+        float inv_rms = rsqrt(simd_sum(sum_sq) / float(head_dim) + eps) * qk_scale;
         if (rope_theta > 0.0f) {
-            for (int d = 0; d < half_d; ++d) {
-                float freq = float(pos) / pow(rope_theta, float(2 * d) / float(head_dim));
+            for (int d = int(lane); d < half_d; d += 32) {
+                float freq = float(pos) * exp2(float(2 * d) * inv_log_theta);
                 float c = cos(freq);
                 float s = sin(freq);
-                float x0 = vec[d];
-                float x1 = vec[d + half_d];
+                float x0 = vec[d] * inv_rms;
+                float x1 = vec[d + half_d] * inv_rms;
                 float r0 = x0 * c - x1 * s;
                 float r1 = x1 * c + x0 * s;
                 vec[d] = r0;
@@ -1411,24 +1478,133 @@ kernel void muse_qk_norm_rope_only(
                 qb[d + half_d] = bfloat(r1);
             }
         } else {
-            for (int d = 0; d < head_dim; ++d) qb[d] = bfloat(vec[d]);
+            for (int d = int(lane); d < head_dim; d += 32) {
+                float r = vec[d] * inv_rms;
+                vec[d] = r;
+                qb[d] = bfloat(r);
+            }
         }
     } else {
         device float *vec = k_buf + ((size_t)t_idx * (size_t)n_kv_heads + (size_t)(h - n_heads)) * (size_t)head_dim;
         float sum_sq = 0.0f;
-        for (int d = 0; d < head_dim; ++d) sum_sq += vec[d] * vec[d];
-        float inv_rms = rsqrt(sum_sq / float(head_dim) + eps);
-        for (int d = 0; d < head_dim; ++d) vec[d] *= inv_rms;
+        for (int d = int(lane); d < head_dim; d += 32) {
+            float v = vec[d];
+            sum_sq += v * v;
+        }
+        float inv_rms = rsqrt(simd_sum(sum_sq) / float(head_dim) + eps);
         if (rope_theta > 0.0f) {
-            for (int d = 0; d < half_d; ++d) {
-                float freq = float(pos) / pow(rope_theta, float(2 * d) / float(head_dim));
+            for (int d = int(lane); d < half_d; d += 32) {
+                float freq = float(pos) * exp2(float(2 * d) * inv_log_theta);
                 float c = cos(freq);
                 float s = sin(freq);
-                float x0 = vec[d];
-                float x1 = vec[d + half_d];
+                float x0 = vec[d] * inv_rms;
+                float x1 = vec[d + half_d] * inv_rms;
                 vec[d] = x0 * c - x1 * s;
                 vec[d + half_d] = x1 * c + x0 * s;
             }
+        } else {
+            for (int d = int(lane); d < head_dim; d += 32) {
+                vec[d] *= inv_rms;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single-pass fused BF16 SDPA + sigmoid attention gate for head_dim == 128
+// (4 simdgroups = 128 threads per (head, token)): eliminates b_fd_o global
+// staging (104 MB), split-merge barriers, and separate merge dispatches.
+// ---------------------------------------------------------------------------
+kernel void muse_sdpa_single_gate_bf16_hd128(
+    device const float *q_buf    [[buffer(0)]],
+    device const bfloat *k_cache [[buffer(1)]],
+    device const bfloat *v_cache [[buffer(2)]],
+    device const float *gate_buf [[buffer(3)]],
+    device float *out_f32        [[buffer(4)]],
+    device bfloat *out_bf16      [[buffer(5)]],
+    constant int &n_heads        [[buffer(6)]],
+    constant int &n_kv_heads     [[buffer(7)]],
+    constant int &kv_cap         [[buffer(8)]],
+    constant int &start_pos      [[buffer(9)]],
+    constant int &is_sliding     [[buffer(10)]],
+    constant int &sliding_window [[buffer(11)]],
+    constant float &attn_scale   [[buffer(12)]],
+    constant int &out_f16        [[buffer(13)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]])
+{
+    const int h = int(tgid.x);
+    const int t_idx = int(tgid.y);
+    if (h >= n_heads) return;
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+
+    const int q_pos = start_pos + t_idx;
+    const int kv_start = is_sliding ? max(0, q_pos - sliding_window + 1) : 0;
+    const int kv_end = q_pos + 1;
+    const int kvh = (h * n_kv_heads) / n_heads;
+
+    const size_t q_off = ((size_t)t_idx * (size_t)n_heads + (size_t)h) * 128u;
+    const float4 qv = ((device const float4 *)(q_buf + q_off))[lane];
+    const size_t kv_head_base = (size_t)kvh * (size_t)kv_cap * 128u;
+
+    float m_sg = -1e38f;
+    float l_sg = 0.0f;
+    float4 o_sg = float4(0.0f);
+
+    for (int kp = kv_start + int(sg); kp < kv_end; kp += 4) {
+        const int slot = is_sliding ? (kp % kv_cap) : kp;
+        const size_t kv_off = kv_head_base + (size_t)slot * 128u;
+        const float4 kv = float4(((device const bfloat4 *)(k_cache + kv_off))[lane]);
+        const float score = simd_sum(dot(qv, kv)) * attn_scale;
+        const float m_new = max(m_sg, score);
+        const float alpha = exp(m_sg - m_new);
+        const float p = exp(score - m_new);
+        m_sg = m_new;
+        l_sg = l_sg * alpha + p;
+        const float4 vv = float4(((device const bfloat4 *)(v_cache + kv_off))[lane]);
+        o_sg = o_sg * alpha + vv * p;
+    }
+
+    threadgroup float sh_m[4];
+    threadgroup float sh_l[4];
+    threadgroup float4 sh_o[4 * 32];
+    if (lane == 0u) {
+        sh_m[sg] = m_sg;
+        sh_l[sg] = l_sg;
+    }
+    sh_o[sg * 32u + lane] = o_sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        float m_max = -1e38f;
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            if (sh_l[s] > 0.0f && sh_m[s] > m_max) m_max = sh_m[s];
+        }
+        float l_tot = 0.0f;
+        float4 o_tot = float4(0.0f);
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            if (sh_l[s] > 0.0f) {
+                float w = exp(sh_m[s] - m_max);
+                l_tot += sh_l[s] * w;
+                o_tot += sh_o[(uint)s * 32u + lane] * w;
+            }
+        }
+        const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+        const float4 gv = ((device const float4 *)(gate_buf + q_off))[lane];
+        const float4 gate_s = float4(dmlx_sigmoid(gv.x), dmlx_sigmoid(gv.y), dmlx_sigmoid(gv.z), dmlx_sigmoid(gv.w));
+        const float4 val = (o_tot * inv_l) * gate_s;
+        if (out_f16 != 0) {
+            ((device half4 *)(out_bf16 + q_off))[lane] = half4(val);
+        } else {
+            ((device float4 *)(out_f32 + q_off))[lane] = val;
+            device bfloat *ob = out_bf16 + q_off + lane * 4u;
+            ob[0] = bfloat(val.x);
+            ob[1] = bfloat(val.y);
+            ob[2] = bfloat(val.z);
+            ob[3] = bfloat(val.w);
         }
     }
 }
@@ -1618,6 +1794,7 @@ struct MuseGlimmerNativeEngine {
     id<MTLComputePipelineState> pso_qk_rope_kv_q4;
     id<MTLComputePipelineState> pso_qk_rope_only;
     DmlxKvPipelines kv_psos;
+    id<MTLComputePipelineState> pso_sdpa_single_gate_bf16_hd128;
     id<MTLComputePipelineState> pso_flash_merge_gate;
     id<MTLComputePipelineState> pso_swiglu;
     id<MTLComputePipelineState> pso_logit_tail;
@@ -1903,6 +2080,7 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
         eng->pso_qk_rope_kv_q4 = dmlx_make_pso(dev, lib, "muse_qk_norm_rope_kv_q4_gs32", "muse_glimmer_native");
         eng->pso_qk_rope_only = dmlx_make_pso(dev, lib, "muse_qk_norm_rope_only", "muse_glimmer_native");
         const BOOL kv_psos_ok = dmlx_kv_init_pipelines(dev, lib, &eng->kv_psos, "muse_glimmer_native");
+        eng->pso_sdpa_single_gate_bf16_hd128 = dmlx_make_pso(dev, lib, "muse_sdpa_single_gate_bf16_hd128", "muse_glimmer_native");
         eng->pso_flash_merge_gate = dmlx_make_pso(dev, lib, "muse_flash_decode_merge_gate", "muse_glimmer_native");
         eng->pso_swiglu = dmlx_make_pso(dev, lib, "muse_swiglu", "muse_glimmer_native");
         eng->pso_logit_tail = dmlx_make_pso(dev, lib, "muse_logit_tail", "muse_glimmer_native");
@@ -1917,6 +2095,7 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
             !eng->pso_q4_gemv_bf16 || !eng->pso_q4_qkvg_gemv || !eng->pso_q4_gate_up_swiglu || !eng->pso_q4_mma_sg4 || !eng->pso_q4_mma_bn32_sg8 ||
             !eng->pso_q4_mma_bn32_sg8_k6656 || !eng->pso_q4_mma_bn32_sg8_k19968 || !eng->pso_q4_mma_bn32_sg8_k4096 ||
             !eng->pso_qk_rope_kv_bf16 || !eng->pso_qk_rope_kv_q4 || !eng->pso_qk_rope_only || !kv_psos_ok ||
+            !eng->pso_sdpa_single_gate_bf16_hd128 ||
             !eng->pso_flash_merge_gate || !eng->pso_swiglu || !eng->pso_logit_tail ||
             !eng->pso_copy_tap || !eng->pso_copy_tap_bf16 || !eng->pso_argmax_part || !eng->pso_argmax_reduce) {
             muse_glimmer_native_destroy(eng);
@@ -2125,6 +2304,7 @@ void muse_glimmer_native_destroy(MuseGlimmerNativeEngine *eng) {
         eng->pso_qk_rope_kv_q4 = nil;
         eng->pso_qk_rope_only = nil;
         dmlx_kv_destroy_pipelines(&eng->kv_psos);
+        eng->pso_sdpa_single_gate_bf16_hd128 = nil;
         eng->pso_flash_merge_gate = nil;
         eng->pso_swiglu = nil;
         eng->pso_logit_tail = nil;
@@ -2419,8 +2599,8 @@ static int run_forward_impl(
                 dmlx_enc_set_bytes(enc, &ec, &eng->rms_norm_eps, sizeof(float), 13);
                 dmlx_enc_set_bytes(enc, &ec, &eng->qk_scale_factor, sizeof(float), 14);
                 dmlx_enc_set_buf(enc, &ec, eng->b_q_bf16, 0, 15);
-                [enc dispatchThreads:MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n_tokens, 1)
-                    threadsPerThreadgroup:MTLSizeMake((NSUInteger)(nh + nkv), 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n_tokens, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             } else if (lb->kv.format == DMLX_KV_Q4_GS32 && !lb->is_sliding) {
                 dmlx_enc_set_pso(enc, &ec, eng->pso_qk_rope_kv_q4);
                 dmlx_enc_set_buf(enc, &ec, eng->b_q, 0, 0);
@@ -2452,8 +2632,8 @@ static int run_forward_impl(
                 dmlx_enc_set_bytes(enc, &ec, &eng->rms_norm_eps, sizeof(float), 7);
                 dmlx_enc_set_bytes(enc, &ec, &eng->qk_scale_factor, sizeof(float), 8);
                 dmlx_enc_set_buf(enc, &ec, eng->b_q_bf16, 0, 9);
-                [enc dispatchThreads:MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n_tokens, 1)
-                    threadsPerThreadgroup:MTLSizeMake((NSUInteger)(nh + nkv), 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n_tokens, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 dmlx_kv_encode_write(enc, &ec, &eng->kv_psos, &lb->kv, eng->b_k, eng->b_v, nkv, hd, start_pos, n_tokens);
                 if (use_prefill_attn_mma && q8_stage_ok) {
@@ -2490,6 +2670,25 @@ static int run_forward_impl(
                     return -1;
                 }
                 dmlx_enc_cache_reset(&ec);
+            } else if (lb->kv.format == DMLX_KV_BF16 && hd == 128 &&
+                       (lb->is_sliding || (start_pos + n_tokens) <= 2048)) {
+                dmlx_enc_set_pso(enc, &ec, eng->pso_sdpa_single_gate_bf16_hd128);
+                dmlx_enc_set_buf(enc, &ec, eng->b_q, 0, 0);
+                dmlx_enc_set_buf(enc, &ec, lb->kv.k_data, 0, 1);
+                dmlx_enc_set_buf(enc, &ec, lb->kv.v_data, 0, 2);
+                dmlx_enc_set_buf(enc, &ec, eng->b_gate, 0, 3);
+                dmlx_enc_set_buf(enc, &ec, eng->b_attn_f32, 0, 4);
+                dmlx_enc_set_buf(enc, &ec, eng->b_attn_bf16, 0, 5);
+                dmlx_enc_set_bytes(enc, &ec, &nh, sizeof(nh), 6);
+                dmlx_enc_set_bytes(enc, &ec, &nkv, sizeof(nkv), 7);
+                dmlx_enc_set_bytes(enc, &ec, &lb->kv.kv_cap, sizeof(lb->kv.kv_cap), 8);
+                dmlx_enc_set_bytes(enc, &ec, &start_pos, sizeof(start_pos), 9);
+                dmlx_enc_set_bytes(enc, &ec, &lb->is_sliding, sizeof(lb->is_sliding), 10);
+                dmlx_enc_set_bytes(enc, &ec, &eng->sliding_window, sizeof(eng->sliding_window), 11);
+                dmlx_enc_set_bytes(enc, &ec, &attn_scale, sizeof(attn_scale), 12);
+                dmlx_enc_set_bytes(enc, &ec, &use_f16_prefill, sizeof(use_f16_prefill), 13);
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nh, (NSUInteger)n_tokens, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 // 4a. Pluggable FlashDecoding Stage 1 (BF16 / Q4_GS32 / Q8_GS32)
                 dmlx_kv_encode_flash_split(enc, &ec, &eng->kv_psos, &lb->kv,
@@ -2863,8 +3062,8 @@ static int encode_muse_ane_attn_sublayer(
         dmlx_enc_set_bytes(enc, ec, &eng->rms_norm_eps, sizeof(float), 13);
         dmlx_enc_set_bytes(enc, ec, &eng->qk_scale_factor, sizeof(float), 14);
         dmlx_enc_set_buf(enc, ec, eng->b_q_bf16, 0, 15);
-        [enc dispatchThreads:MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n_tokens, 1)
-            threadsPerThreadgroup:MTLSizeMake((NSUInteger)(nh + nkv), 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n_tokens, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     } else if (lb->kv.format == DMLX_KV_Q4_GS32 && !lb->is_sliding) {
         dmlx_enc_set_pso(enc, ec, eng->pso_qk_rope_kv_q4);
         dmlx_enc_set_buf(enc, ec, eng->b_q, 0, 0);
@@ -2896,8 +3095,8 @@ static int encode_muse_ane_attn_sublayer(
         dmlx_enc_set_bytes(enc, ec, &eng->rms_norm_eps, sizeof(float), 7);
         dmlx_enc_set_bytes(enc, ec, &eng->qk_scale_factor, sizeof(float), 8);
         dmlx_enc_set_buf(enc, ec, eng->b_q_bf16, 0, 9);
-        [enc dispatchThreads:MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n_tokens, 1)
-            threadsPerThreadgroup:MTLSizeMake((NSUInteger)(nh + nkv), 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n_tokens, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         dmlx_kv_encode_write(enc, ec, &eng->kv_psos, &lb->kv, eng->b_k, eng->b_v, nkv, hd, start_pos, n_tokens);
         if (use_prefill_attn_mma && q8_stage_ok) {
