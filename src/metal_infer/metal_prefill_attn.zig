@@ -255,6 +255,111 @@ test "PrefillAttn matches CPU FP32 reference across HD=128/256, GQA, prefix, gat
     try runCaseAndCheck(allocator, &rt, &attn, 1, 0, 0, 2, 2, 128, 0, true, true, 505);
     // Combined prefix KV + sliding window crossing prefix boundary (HD=128, GQA 2:1)
     try runCaseAndCheck(allocator, &rt, &attn, 15, 20, 12, 4, 2, 128, 14, false, false, 606);
+    // Muse Glimmer style: HD=128, GQA 16:1 (2 TGs/KV head), sliding window, sigmoid gate, f16 out
+    try runCaseAndCheck(allocator, &rt, &attn, 19, 13, 0, 32, 2, 128, 16, true, true, 707);
+}
+
+test "PrefillAttn GQA 16:1 ring sliding window wrap-around matches CPU FP32 reference" {
+    const allocator = std.testing.allocator;
+    var rt = try rt_mod.MetalRuntime.init(0.70);
+    defer rt.deinit();
+    var attn = try PrefillAttn.init(&rt);
+    defer attn.deinit();
+
+    const s: u32 = 17;
+    const old_kv: u32 = 14;
+    const kv_cap: u32 = 20; // old_kv + s = 31 > kv_cap = 20 -> exercises ring wrap-around
+    const win: u32 = 16;
+    const n_heads: u32 = 32;
+    const n_kv_heads: u32 = 2;
+    const hd: u32 = 128;
+
+    var bq = try rt.allocBuf(s * n_heads * hd * 2, false);
+    defer rt.freeBuf(&bq);
+    var bk = try rt.allocBuf(n_kv_heads * kv_cap * hd * 2, false);
+    defer rt.freeBuf(&bk);
+    var bv = try rt.allocBuf(n_kv_heads * kv_cap * hd * 2, false);
+    defer rt.freeBuf(&bv);
+    var bo = try rt.allocBuf(s * n_heads * hd * 2, false);
+    defer rt.freeBuf(&bo);
+
+    var prng = std.Random.DefaultPrng.init(808);
+    const rand = prng.random();
+    const q_s = bq.asSlice(u16);
+    const k_s = bk.asSlice(u16);
+    const v_s = bv.asSlice(u16);
+    for (q_s) |*v| v.* = f32ToBf16((rand.float(f32) - 0.5) * 0.5);
+    for (k_s) |*v| v.* = f32ToBf16((rand.float(f32) - 0.5) * 0.5);
+    for (v_s) |*v| v.* = f32ToBf16((rand.float(f32) - 0.5) * 0.5);
+
+    var desc = std.mem.zeroes(c_api.DmlxPrefillAttnDesc);
+    desc.q_buf = bq.raw.mtl_buf;
+    desc.k_slab = bk.raw.mtl_buf;
+    desc.v_slab = bv.raw.mtl_buf;
+    desc.out_buf = bo.raw.mtl_buf;
+    desc.S = s;
+    desc.old_kv_len = old_kv;
+    desc.kv_cap = kv_cap;
+    desc.n_heads = n_heads;
+    desc.n_kv_heads = n_kv_heads;
+    desc.head_dim = hd;
+    desc.sliding_window = win;
+    desc.out_is_f16 = 1;
+    try attn.run(&desc);
+
+    const total_kv = old_kv + s;
+    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+    const scores = try allocator.alloc(f32, total_kv);
+    defer allocator.free(scores);
+    const out_f16 = bo.asConstSlice(f16);
+
+    var max_diff: f32 = 0.0;
+    const gqa_ratio = n_heads / n_kv_heads;
+    for (0..s) |r_us| {
+        const r: u32 = @intCast(r_us);
+        const qpos = old_kv + r;
+        for (0..n_heads) |h_us| {
+            const h: u32 = @intCast(h_us);
+            const hk = h / gqa_ratio;
+            var smax: f32 = -std.math.inf(f32);
+            for (0..total_kv) |kp_us| {
+                const kp: u32 = @intCast(kp_us);
+                if (kp > qpos or kp + win <= qpos) {
+                    scores[kp_us] = -std.math.inf(f32);
+                    continue;
+                }
+                const slot = kp % kv_cap;
+                const qbase = (r * n_heads + h) * hd;
+                const kbase = (hk * kv_cap + slot) * hd;
+                var dot: f32 = 0.0;
+                for (0..hd) |d| dot += bf16ToF32(q_s[qbase + d]) * bf16ToF32(k_s[kbase + d]);
+                const sc = dot * scale;
+                scores[kp_us] = sc;
+                if (sc > smax) smax = sc;
+            }
+            var lsum: f32 = 0.0;
+            for (0..total_kv) |kp_us| {
+                if (std.math.isFinite(scores[kp_us])) {
+                    scores[kp_us] = @exp(scores[kp_us] - smax);
+                    lsum += scores[kp_us];
+                } else {
+                    scores[kp_us] = 0.0;
+                }
+            }
+            for (0..hd) |d| {
+                var acc: f32 = 0.0;
+                for (0..total_kv) |kp_us| {
+                    if (scores[kp_us] == 0.0) continue;
+                    const slot: u32 = @as(u32, @intCast(kp_us)) % kv_cap;
+                    const vbase = (hk * kv_cap + slot) * hd;
+                    acc += (scores[kp_us] / lsum) * bf16ToF32(v_s[vbase + d]);
+                }
+                const gpu_val: f32 = @floatCast(out_f16[(r * n_heads + h) * hd + d]);
+                max_diff = @max(max_diff, @abs(gpu_val - acc));
+            }
+        }
+    }
+    try std.testing.expect(max_diff < 5e-3);
 }
 
 test "PrefillAttn rejects invalid descriptors and capacity overflows" {
