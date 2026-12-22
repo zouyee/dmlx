@@ -985,6 +985,30 @@ kernel void df2_qmm_k19968_m16(
     } \
 } while (0)
 
+// Dequantizes Q8 weights ONCE in bfloat16_t and reuses across both row-blocks (A: 0..7, B: 8..15).
+#define DF2_MMA_STEP_Q8_PAIR(ACCA, ACCB, WLO, WHI, SC, BS, XA0, XA1, XB0, XB1, YA0, YA1, YB0, YB1) do { \
+    _Pragma("unroll") \
+    for (int g = 0; g < 4; ++g) { \
+        const uint ql = WLO[g]; \
+        const uint qh = WHI[g]; \
+        _Pragma("unroll") \
+        for (int i = 0; i < 4; ++i) { \
+            const int f = g * 4 + i; \
+            const float vx = float((ql >> (8 * i)) & 0xFFu); \
+            const float vy = float((qh >> (8 * i)) & 0xFFu); \
+            simdgroup_matrix<bfloat16_t, 8, 8> ma, mba, mbb; \
+            ma.thread_elements()[0] = bfloat16_t(fma(vx, SC, BS)); \
+            ma.thread_elements()[1] = bfloat16_t(fma(vy, SC, BS)); \
+            mba.thread_elements()[0] = (f < 8) ? XA0[f & 7] : XB0[f & 7]; \
+            mba.thread_elements()[1] = (f < 8) ? XA1[f & 7] : XB1[f & 7]; \
+            simdgroup_multiply_accumulate(ACCA, ma, mba, ACCA); \
+            mbb.thread_elements()[0] = (f < 8) ? YA0[f & 7] : YB0[f & 7]; \
+            mbb.thread_elements()[1] = (f < 8) ? YA1[f & 7] : YB1[f & 7]; \
+            simdgroup_multiply_accumulate(ACCB, ma, mbb, ACCB); \
+        } \
+    } \
+} while (0)
+
 template <int K, int WK, typename OutT>
 inline void df2_mma_bn32_q8_impl(
     const device bfloat16_t* x,
@@ -1336,10 +1360,8 @@ inline void df2_mma_bn16_q8_m16_impl(
         const float bs0 = float(biases[sb_base + 0 * GROUPS + kg]);
         const float sc1 = float(scales[sb_base + 8 * GROUPS + kg]);
         const float bs1 = float(biases[sb_base + 8 * GROUPS + kg]);
-        DF2_MMA_STEP_Q8(acc0a, w0l, w0h, sc0, bs0, xa0, xa1, xb0, xb1);
-        DF2_MMA_STEP_Q8(acc0b, w0l, w0h, sc0, bs0, ya0, ya1, yb0, yb1);
-        DF2_MMA_STEP_Q8(acc1a, w1l, w1h, sc1, bs1, xa0, xa1, xb0, xb1);
-        DF2_MMA_STEP_Q8(acc1b, w1l, w1h, sc1, bs1, ya0, ya1, yb0, yb1);
+        DF2_MMA_STEP_Q8_PAIR(acc0a, acc0b, w0l, w0h, sc0, bs0, xa0, xa1, xb0, xb1, ya0, ya1, yb0, yb1);
+        DF2_MMA_STEP_Q8_PAIR(acc1a, acc1b, w1l, w1h, sc1, bs1, xa0, xa1, xb0, xb1, ya0, ya1, yb0, yb1);
     }
     if (sgid > 0) {
         part[((int(sgid) - 1) * 4 + 0) * 32 + int(lane)] = float2(acc0a.thread_elements()[0], acc0a.thread_elements()[1]);
@@ -1573,10 +1595,8 @@ inline void df2_swiglu_q8_m16_impl(
         const float gbs = float(gb[sb_base + kg]);
         const float usc = float(us[sb_base + kg]);
         const float ubs = float(ub[sb_base + kg]);
-        DF2_MMA_STEP_Q8(ga, gwl0, gwh0, gsc, gbs, xa0, xa1, xb0, xb1);
-        DF2_MMA_STEP_Q8(gb_, gwl0, gwh0, gsc, gbs, ya0, ya1, yb0, yb1);
-        DF2_MMA_STEP_Q8(ua, uwl0, uwh0, usc, ubs, xa0, xa1, xb0, xb1);
-        DF2_MMA_STEP_Q8(ub_, uwl0, uwh0, usc, ubs, ya0, ya1, yb0, yb1);
+        DF2_MMA_STEP_Q8_PAIR(ga, gb_, gwl0, gwh0, gsc, gbs, xa0, xa1, xb0, xb1, ya0, ya1, yb0, yb1);
+        DF2_MMA_STEP_Q8_PAIR(ua, ub_, uwl0, uwh0, usc, ubs, xa0, xa1, xb0, xb1, ya0, ya1, yb0, yb1);
     }
     if (sgid > 0) {
         gpart[((int(sgid) - 1) * 2 + 0) * 32 + int(lane)] = float2(ga.thread_elements()[0], ga.thread_elements()[1]);
@@ -1670,10 +1690,8 @@ kernel void df2_swiglu_q8_k2304_m16(
         const float gbs = float(gb[sb_base + kg]);
         const float usc = float(us[sb_base + kg]);
         const float ubs = float(ub[sb_base + kg]);
-        DF2_MMA_STEP_Q8(ga, gwl0, gwh0, gsc, gbs, xa0, xa1, xb0, xb1);
-        DF2_MMA_STEP_Q8(gb_, gwl0, gwh0, gsc, gbs, ya0, ya1, yb0, yb1);
-        DF2_MMA_STEP_Q8(ua, uwl0, uwh0, usc, ubs, xa0, xa1, xb0, xb1);
-        DF2_MMA_STEP_Q8(ub_, uwl0, uwh0, usc, ubs, ya0, ya1, yb0, yb1);
+        DF2_MMA_STEP_Q8_PAIR(ga, gb_, gwl0, gwh0, gsc, gbs, xa0, xa1, xb0, xb1, ya0, ya1, yb0, yb1);
+        DF2_MMA_STEP_Q8_PAIR(ua, ub_, uwl0, uwh0, usc, ubs, xa0, xa1, xb0, xb1, ya0, ya1, yb0, yb1);
     }
     threadgroup float2 gpart[(WK - 1) * 2 * 32];
     threadgroup float2 upart[(WK - 1) * 2 * 32];
