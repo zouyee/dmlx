@@ -16,7 +16,7 @@
 //! behavior.
 
 const std = @import("std");
-const memory_mod = @import("memory.zig");
+const expert_residency = @import("models/common/expert_residency.zig");
 
 pub const SpecBatchLimit = struct {
     max_slots: usize,
@@ -82,7 +82,7 @@ pub fn wiredLimit() WiredLimit {
         if (mb == 0) return .{ .bytes = null, .explicit = true, .source = "DMLX_WIRED_LIMIT_MB=0" };
         return .{ .bytes = mb * 1024 * 1024, .explicit = true, .source = "DMLX_WIRED_LIMIT_MB" };
     }
-    const sys_mem = memory_mod.getSystemMemoryBytes();
+    const sys_mem = expert_residency.detectTotalRamBytes();
     if (sys_mem == 0) return .{ .bytes = null, .explicit = false, .source = "unknown" };
     return .{ .bytes = (sys_mem / 4) * 3, .explicit = false, .source = "auto" };
 }
@@ -94,7 +94,7 @@ pub fn cacheClearThreshold() CacheClearLimit {
         const val = if (gb == 0) std.math.maxInt(usize) else gb * gib;
         return .{ .bytes = val, .explicit = true, .source = "DMLX_ENGINE_CACHE_CLEAR_GB" };
     }
-    const total = memory_mod.getSystemMemoryBytes();
+    const total = expert_residency.detectTotalRamBytes();
     const bytes: usize = if (total == 0 or total >= 60 * gib) 8 * gib else 2 * gib;
     return .{ .bytes = bytes, .explicit = false, .source = "auto" };
 }
@@ -129,7 +129,7 @@ pub fn specMaxBatchSlots(explicit_cli: ?usize, cap: usize) SpecBatchLimit {
     if (envUsize("DMLX_MTP_MAX_BATCH")) |n| {
         return .{ .max_slots = @max(@as(usize, 1), @min(n, hi)), .explicit = true, .source = "DMLX_MTP_MAX_BATCH" };
     }
-    const auto_n = adaptiveSpecMaxBatchSlots(memory_mod.getSystemMemoryBytes());
+    const auto_n = adaptiveSpecMaxBatchSlots(expert_residency.detectTotalRamBytes());
     return .{ .max_slots = @max(@as(usize, 1), @min(auto_n, hi)), .explicit = false, .source = "auto" };
 }
 
@@ -380,7 +380,7 @@ pub fn prefillChunkSizeForMoe(num_experts: usize) PrefillChunkConfig {
             .source = "DMLX_PREFILL_CHUNK",
         };
     }
-    const auto = adaptivePrefillChunkSizeForMoe(memory_mod.getSystemMemoryBytes(), num_experts);
+    const auto = adaptivePrefillChunkSizeForMoe(expert_residency.detectTotalRamBytes(), num_experts);
     return .{ .chunk_tokens = auto, .explicit = false, .source = "auto" };
 }
 
@@ -394,7 +394,7 @@ pub fn prefillChunkSizeForMoeSingleHalf(num_experts: usize) PrefillChunkConfig {
             .source = "DMLX_PREFILL_CHUNK",
         };
     }
-    const auto = adaptivePrefillChunkSizeForMoeSingleHalf(memory_mod.getSystemMemoryBytes(), num_experts);
+    const auto = adaptivePrefillChunkSizeForMoeSingleHalf(expert_residency.detectTotalRamBytes(), num_experts);
     return .{ .chunk_tokens = auto, .explicit = false, .source = "auto" };
 }
 

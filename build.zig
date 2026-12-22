@@ -64,8 +64,14 @@ pub fn build(b: *std.Build) void {
         ) catch break :blk "0.4.0-dev";
         break :blk std.mem.trim(u8, out, " \n\r\t");
     };
+    const enable_mlx = b.option(
+        bool,
+        "enable_mlx",
+        "Enable MLX runtime integration (default: true; set false for pure Zero-MLX native binary)",
+    ) orelse true;
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", version_string);
+    build_options.addOption(bool, "enable_mlx", enable_mlx);
 
     const zig_regex = b.dependency("zig_regex", .{
         .target = target,
@@ -628,7 +634,7 @@ pub fn build(b: *std.Build) void {
     lib.root_module.addImport("mlx", mlx_z_module);
     lib.root_module.addImport("build_options", build_options.createModule());
     lib.root_module.addImport("regex", zig_regex.module("regex"));
-    b.installArtifact(lib);
+    if (enable_mlx) b.installArtifact(lib);
 
     // --- Tests ---
     const test_filter = b.option([]const u8, "test-filter", "Filter library unit tests by name substring");
@@ -728,7 +734,7 @@ pub fn build(b: *std.Build) void {
     example.root_module.addImport("mlx", mlx_z_module);
     example.root_module.addImport("build_options", build_options.createModule());
     example.root_module.addImport("regex", zig_regex.module("regex"));
-    b.installArtifact(example);
+    if (enable_mlx) b.installArtifact(example);
 
     // --- CLI ---
     const cli = b.addExecutable(.{
@@ -746,7 +752,7 @@ pub fn build(b: *std.Build) void {
     // and add an @rpath entry when packaging the self-contained bundle
     // (scripts/make_bundle.sh).
     cli.headerpad_max_install_names = true;
-    b.installArtifact(cli);
+    if (enable_mlx) b.installArtifact(cli);
 
     const cli_args_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -758,6 +764,76 @@ pub fn build(b: *std.Build) void {
     const run_cli_args_tests = b.addRunArtifact(cli_args_tests);
     const cli_args_test_step = b.step("test-cli-args", "Run focused CLI argument parser tests");
     cli_args_test_step.dependOn(&run_cli_args_tests.step);
+
+    // --- Zero-MLX Pure Native CLI (`zig build native-only` or `-Denable_mlx=false`) ---
+    const native_cli = b.addExecutable(.{
+        .name = "dmlx-native",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/native_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    native_cli.root_module.addImport("build_options", build_options.createModule());
+    native_cli.root_module.addImport("regex", zig_regex.module("regex"));
+
+    const native_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/native_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+        .filters = if (test_filter) |f| &.{f} else &.{},
+    });
+    native_tests.root_module.addImport("build_options", build_options.createModule());
+    native_tests.root_module.addImport("regex", zig_regex.module("regex"));
+
+    inline for (.{ native_cli, native_tests }) |nt| {
+        const objc_files = [_][]const u8{
+            "src/metal_infer/qwen38_verify.m",
+            "src/metal_infer/inkling2_verify.m",
+            "src/metal_infer/dflash2_native.m",
+            "src/metal_infer/ane_ffn.m",
+            "src/metal_infer/ane_split.m",
+            "src/metal_infer/qwen4_ane.m",
+            "src/metal_infer/qwen3_omni_verify.m",
+            "src/metal_infer/muse_glimmer_verify.m",
+            "src/metal_infer/metal_runtime.m",
+            "src/metal_infer/multimodal_native.m",
+            "src/metal_infer/vit_ane.m",
+            "src/metal_infer/metal_prefill_gemm.m",
+            "src/metal_infer/metal_gqa_decode.m",
+            "src/vision/imageio_decode.m",
+        };
+        for (objc_files) |f| {
+            nt.root_module.addCSourceFile(.{
+                .file = b.path(f),
+                .flags = &.{"-fobjc-arc"},
+                .language = .objective_c,
+            });
+        }
+        nt.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mach_compat.c"), .flags = &.{}, .language = .c });
+        nt.root_module.addCSourceFile(.{ .file = b.path("src/vision/stb_image_impl.c"), .flags = &.{"-std=c11"}, .language = .c });
+        nt.root_module.linkFramework("Metal", .{});
+        nt.root_module.linkFramework("Foundation", .{});
+        nt.root_module.linkFramework("Accelerate", .{});
+        nt.root_module.linkFramework("IOSurface", .{});
+        nt.root_module.linkFramework("ImageIO", .{});
+        nt.root_module.linkFramework("CoreGraphics", .{});
+        nt.root_module.linkFramework("CoreML", .{});
+    }
+    const install_native_cli = b.addInstallArtifact(native_cli, .{});
+    const native_only_step = b.step("native-only", "Build pure Zero-MLX dmlx-native binary (no libmlx/libmlxc)");
+    native_only_step.dependOn(&install_native_cli.step);
+    if (!enable_mlx) {
+        b.getInstallStep().dependOn(&install_native_cli.step);
+    }
+
+    const run_native_tests = b.addRunArtifact(native_tests);
+    const native_test_step = b.step("test-native-only", "Run Zero-MLX native unit tests (no libmlx/libmlxc)");
+    native_test_step.dependOn(&run_native_tests.step);
 
     // Metal MoE + Metal inference engine
     inline for (.{ lib, example, cli }) |target_step| {

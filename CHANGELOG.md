@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Highlights
+- **Pure Zero-MLX Native CLI & Build Decoupling (`-Denable_mlx=false`)**:
+  - Added `zig build native-only` (`zig build -Denable_mlx=false`) producing a standalone `2.3 MB` `dmlx-native` binary linked exclusively against Apple system frameworks (`Metal`, `Foundation`, `Accelerate`, `IOSurface`, `ImageIO`, `CoreGraphics`, `CoreML`) with zero `libmlx`/`libmlxc` dependency, plus `zig build test-native-only` (`23/23` Zero-MLX unit tests) as a compile-time anti-regression firewall.
+  - Decoupled `runtime_config.zig` from MLX-dependent `memory.zig` via `expert_residency.detectTotalRamBytes()`.
+- **Unified Native Capabilities Across All 5 Flagship Models (`qwen4`, `qwen38`, `qwen3_omni`, `inkling2`, `muse_glimmer`)**:
+  - **Dynamic In-Place Hadamard Q8 KV Cache**: consolidated into `metal_kv_cache.h` (initial cap `2048`, power-of-2 growth up to `max_position_embeddings`, `MTLResidencySet` hygiene, partial-OOM rollback) with `runtime_config.kvQuantPolicy` as the single policy source (`--kv-quant` > `DMLX_KV_QUANT` > default `q8`).
+  - **Unified Cost-Aware Speculative Calibration**: embedded `NativeCalibration` inside `NativeSpecPlanner.initWithCalibration()` across all 5 native runners, with per-hardware/model JSON persistence, OLS `c0 + c1 * L` verify cost fitting, and strict bypass/neural separation.
+  - **Unified MoE Residency & Low-Memory Budgeting (`expert_residency.zig`)**: shared across `deepseek_v4`, `glm53`, `qwen4`, and `inkling2` — zero-overhead `.resident` mode on high-RAM hosts (e.g. 48 GB M4 Pro running 14–20 GB MoE), automatic `.low_memory_stream` on `<= 24 GB` or constrained hosts (bounded 2 MB-aligned `LrfuExpertCache` + async 18-thread `ExpertPreadLoader` + Prefill→Decode `madvise(MADV_DONTNEED)` trim for streaming MoE; unpinned routed experts in `MTLResidencySet` for native Metal MoE).
+  - **Native ViT + CoreAI ANE Offload (`--vit-ane` / `--no-vit-ane`)**: wired `Inkling2VitNative` into `Inkling2NativeOnlyAdapter` and `QwenVitNative` (with 3D MRoPE + `rope_delta`) into `Qwen38NativeOnlyAdapter`, with chip-adaptive `VitAneBackend` (`M1/M2 Mode 0`, `M3–M5 Mode 1`, `M6+ Mode 2`) across all 3 native ViTs.
+  - **`dmlx chat` Parity**: added `muse_glimmer` routing, unified `LifecycleOps` invocation across all VTable chat paths, and skipped unused MLX `StandardKVCache` allocation when `internal_cache = true`.
+- **Production Hardening (Multi-Round 4-Dimension Review)**:
+  - Fixed Darwin `pthread_mutex_t`/`pthread_cond_t` zero-init `EINVAL(22)` across 9 modules (`gpu_lock`, `realtime`, `code2wav`, `muse_glimmer/ane`, and audio workers) using `std.c.PTHREAD_*_INITIALIZER`.
+  - Fixed `dmlx serve` Inkling-2 Zero-MLX startup cast/null-deref, Metal async CB/destroy sync (`qwen4`/`qwen38`/`inkling2`), `ExpertPreadLoader` partial-OOM `errdefer` UB, `LrfuExpertCache` rollback, `expert_stream` per-layer `mlx_array` leak, `MuseAneProj` IOSurface `eval()` before unlock, `BoundedFrameQueue` O(1) ring buffer + barge-in purge, `realtime` WS-thread `gpu_lock` coverage + UTF-8 boundary-safe text cap, and Silero VAD O(N) cursor + `gpu_lock`.
+
 ## [0.0.14] - 2026-12-17
 
 ### Highlights
