@@ -25,6 +25,7 @@ struct DmlxPrefillGemm {
     id<MTLComputePipelineState> pso_bf16;
     id<MTLComputePipelineState> pso_bf16_mpp_f32;
     id<MTLComputePipelineState> pso_bf16_mpp_bf16;
+    id<MTLComputePipelineState> pso_q4_g64_f16_mpp;
     id<MTLComputePipelineState> pso_gather_q4_g64;
 };
 
@@ -78,9 +79,10 @@ static DmlxPrefillGemm *dmlx_prefill_gemm_create_impl(DmlxMetalRuntime *rt, id<M
         id<MTLComputePipelineState> pso_gather = [dev newComputePipelineStateWithFunction:fn_gather error:&err];
         if (!pso_gather) return NULL;
 
-        // Optional Metal 4 MPP BF16 GEMM (macOS 26+, policy controlled by runtime_config.zig).
+        // Optional Metal 4 MPP BF16 + Q4_G64_F16 GEMM (macOS 26+, policy controlled by runtime_config.zig).
         id<MTLComputePipelineState> pso_bf16_mpp_f32 = nil;
         id<MTLComputePipelineState> pso_bf16_mpp_bf16 = nil;
+        id<MTLComputePipelineState> pso_q4_g64_f16_mpp = nil;
         const int mpp_allowed = dmlx_runtime_metal_mpp_enabled ? dmlx_runtime_metal_mpp_enabled() : 1;
         if (mpp_allowed) {
             if (@available(macOS 26.0, *)) {
@@ -93,6 +95,7 @@ static DmlxPrefillGemm *dmlx_prefill_gemm_create_impl(DmlxMetalRuntime *rt, id<M
                 if (mpp_lib) {
                     id<MTLFunction> fn_mpp_f32 = [mpp_lib newFunctionWithName:@"dmlx_prefill_gemm_bf16_mpp_f32"];
                     id<MTLFunction> fn_mpp_bf16 = [mpp_lib newFunctionWithName:@"dmlx_prefill_gemm_bf16_mpp_bf16"];
+                    id<MTLFunction> fn_mpp_q4_f16 = [mpp_lib newFunctionWithName:@"dmlx_prefill_gemm_q4_g64_f16_mpp"];
                     if (fn_mpp_f32 && fn_mpp_bf16) {
                         id<MTLComputePipelineState> p_f32 = [dev newComputePipelineStateWithFunction:fn_mpp_f32 error:&mpp_err];
                         id<MTLComputePipelineState> p_bf16 = [dev newComputePipelineStateWithFunction:fn_mpp_bf16 error:&mpp_err];
@@ -101,6 +104,13 @@ static DmlxPrefillGemm *dmlx_prefill_gemm_create_impl(DmlxMetalRuntime *rt, id<M
                             pso_bf16_mpp_bf16 = p_bf16;
                         }
                     }
+                    if (fn_mpp_q4_f16) {
+                        id<MTLComputePipelineState> p_q4 = [dev newComputePipelineStateWithFunction:fn_mpp_q4_f16 error:&mpp_err];
+                        if (p_q4) pso_q4_g64_f16_mpp = p_q4;
+                    }
+                } else if (mpp_err) {
+                    fprintf(stderr, "[metal_prefill_gemm] Metal 4 MPP compile failed: %s\n",
+                            [[mpp_err localizedDescription] UTF8String]);
                 }
             }
         }
@@ -115,6 +125,7 @@ static DmlxPrefillGemm *dmlx_prefill_gemm_create_impl(DmlxMetalRuntime *rt, id<M
         g->pso_bf16 = pso_bf16;
         g->pso_bf16_mpp_f32 = pso_bf16_mpp_f32;
         g->pso_bf16_mpp_bf16 = pso_bf16_mpp_bf16;
+        g->pso_q4_g64_f16_mpp = pso_q4_g64_f16_mpp;
         g->pso_gather_q4_g64 = pso_gather;
         return g;
     }
@@ -142,6 +153,7 @@ void dmlx_prefill_gemm_destroy(DmlxPrefillGemm *g) {
     if (!g) return;
     @autoreleasepool {
         g->pso_gather_q4_g64 = nil;
+        g->pso_q4_g64_f16_mpp = nil;
         g->pso_bf16_mpp_bf16 = nil;
         g->pso_bf16_mpp_f32 = nil;
         g->pso_bf16 = nil;
@@ -206,7 +218,12 @@ int dmlx_prefill_gemm_encode_q4_g64_f16(
     uint32_t M, uint32_t N, uint32_t K,
     int32_t out_is_f32
 ) {
-    return g ? encode_q4_g64_pso(g->pso_q4_g64_f16, mtl_compute_enc, x_buf, x_off, w_buf, w_off, s_buf, s_off, b_buf, b_off, y_buf, y_off, M, N, K, out_is_f32) : -1;
+    if (!g) return -1;
+    const int mpp_ok = (g->pso_q4_g64_f16_mpp != nil) &&
+        ((uint64_t)M * (uint64_t)K <= (uint64_t)INT32_MAX) &&
+        ((uint64_t)M * (uint64_t)N <= (uint64_t)INT32_MAX);
+    id<MTLComputePipelineState> pso = mpp_ok ? g->pso_q4_g64_f16_mpp : g->pso_q4_g64_f16;
+    return encode_q4_g64_pso(pso, mtl_compute_enc, x_buf, x_off, w_buf, w_off, s_buf, s_off, b_buf, b_off, y_buf, y_off, M, N, K, out_is_f32);
 }
 
 int dmlx_prefill_gemm_encode_bf16(

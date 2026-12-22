@@ -139,6 +139,7 @@ kernel void muse_centered_rms_norm(
     device bfloat *out_bf16 [[buffer(3)]],
     constant int &H         [[buffer(4)]],
     constant float &eps     [[buffer(5)]],
+    constant int &out_f16   [[buffer(6)]],
     uint tid                [[thread_index_in_threadgroup]],
     uint tg_size            [[threads_per_threadgroup]],
     uint t_idx              [[threadgroup_position_in_grid]])
@@ -150,6 +151,7 @@ kernel void muse_centered_rms_norm(
     device const float *xr = x + (size_t)t_idx * (size_t)H;
     device float *of = out_f32 + (size_t)t_idx * (size_t)H;
     device bfloat *ob = out_bf16 + (size_t)t_idx * (size_t)H;
+    device half *oh = (device half *)ob;
 
     float sum_sq = 0.0f;
     for (int i = int(tid); i < H; i += int(tg_size)) {
@@ -158,10 +160,18 @@ kernel void muse_centered_rms_norm(
     }
     float total = dmlx_tg_sum(sum_sq, red, lane, sg, nsg);
     float inv_rms = rsqrt(total / float(H) + eps);
-    for (int i = int(tid); i < H; i += int(tg_size)) {
-        float val = xr[i] * inv_rms * (1.0f + w[i]);
-        of[i] = val;
-        ob[i] = bfloat(val);
+    if (out_f16 != 0) {
+        for (int i = int(tid); i < H; i += int(tg_size)) {
+            float val = xr[i] * inv_rms * (1.0f + w[i]);
+            of[i] = val;
+            oh[i] = half(val);
+        }
+    } else {
+        for (int i = int(tid); i < H; i += int(tg_size)) {
+            float val = xr[i] * inv_rms * (1.0f + w[i]);
+            of[i] = val;
+            ob[i] = bfloat(val);
+        }
     }
 }
 
@@ -182,6 +192,7 @@ kernel void muse_post_norm_add_next_norm(
     constant float &post_eps   [[buffer(8)]],
     constant float &next_eps   [[buffer(9)]],
     constant int &next_cent    [[buffer(10)]],
+    constant int &out_f16      [[buffer(11)]],
     uint tid                   [[thread_index_in_threadgroup]],
     uint tg_size               [[threads_per_threadgroup]],
     uint t_idx                 [[threadgroup_position_in_grid]])
@@ -196,6 +207,7 @@ kernel void muse_post_norm_add_next_norm(
     device float *ho = h_out + row_off;
     device float *nf = norm_f32 + row_off;
     device bfloat *nb = norm_bf16 + row_off;
+    device half *nh = (device half *)nb;
 
     float sum_post = 0.0f;
     for (int i = int(tid); i < H; i += int(tg_size)) {
@@ -212,11 +224,20 @@ kernel void muse_post_norm_add_next_norm(
     }
     float inv_next = rsqrt(dmlx_tg_sum(sum_next, red, lane, sg, nsg) / float(H) + next_eps);
 
-    for (int i = int(tid); i < H; i += int(tg_size)) {
-        float scale = next_cent ? (1.0f + w_next[i]) : w_next[i];
-        float val = ho[i] * inv_next * scale;
-        nf[i] = val;
-        nb[i] = bfloat(val);
+    if (out_f16 != 0) {
+        for (int i = int(tid); i < H; i += int(tg_size)) {
+            float scale = next_cent ? (1.0f + w_next[i]) : w_next[i];
+            float val = ho[i] * inv_next * scale;
+            nf[i] = val;
+            nh[i] = half(val);
+        }
+    } else {
+        for (int i = int(tid); i < H; i += int(tg_size)) {
+            float scale = next_cent ? (1.0f + w_next[i]) : w_next[i];
+            float val = ho[i] * inv_next * scale;
+            nf[i] = val;
+            nb[i] = bfloat(val);
+        }
     }
 }
 
@@ -1079,6 +1100,7 @@ kernel void muse_flash_decode_merge_gate(
     device bfloat *out_bf16      [[buffer(4)]],
     constant int &n_heads        [[buffer(5)]],
     constant int &head_dim       [[buffer(6)]],
+    constant int &out_f16        [[buffer(7)]],
     uint2 tgid                   [[threadgroup_position_in_grid]],
     uint lane                    [[thread_index_in_simdgroup]])
 {
@@ -1110,6 +1132,7 @@ kernel void muse_flash_decode_merge_gate(
     device const float *gh = gate_buf + out_off;
     device float *of = out_f32 + out_off;
     device bfloat *ob = out_bf16 + out_off;
+    device half *oh = (device half *)ob;
 
     for (int d = int(lane); d < head_dim; d += 32) {
         float acc = 0.0f;
@@ -1121,7 +1144,8 @@ kernel void muse_flash_decode_merge_gate(
         }
         const float val = (acc * inv_l) * dmlx_sigmoid(gh[d]);
         of[d] = val;
-        ob[d] = bfloat(val);
+        if (out_f16 != 0) oh[d] = half(val);
+        else ob[d] = bfloat(val);
     }
 }
 
@@ -1131,13 +1155,15 @@ kernel void muse_swiglu(
     device float *out_f32    [[buffer(2)]],
     device bfloat *out_bf16  [[buffer(3)]],
     constant int &total      [[buffer(4)]],
+    constant int &out_f16    [[buffer(5)]],
     uint gid                 [[thread_position_in_grid]])
 {
     int idx = int(gid);
     if (idx >= total) return;
     float val = dmlx_silu(gate[idx]) * up[idx];
     out_f32[idx] = val;
-    out_bf16[idx] = bfloat(val);
+    if (out_f16 != 0) ((device half *)out_bf16)[idx] = half(val);
+    else out_bf16[idx] = bfloat(val);
 }
 
 kernel void muse_logit_tail(
@@ -1330,21 +1356,33 @@ static void encode_linear_off(
     size_t x_bf16_off,
     const MuseLinearBuf *lin,
     id<MTLBuffer> out,
-    int32_t n_tokens)
+    int32_t n_tokens,
+    int32_t x_is_f16)
 {
     int32_t K = lin->k;
     int32_t N = lin->n;
     if (lin->weight_kind == MUSE_WEIGHT_Q4) {
         if (n_tokens >= 16 && (K & 63) == 0 && lin->group_size == 64 &&
             eng->prefill_gemm && dmlx_rt_prefill_gemm64_enabled()) {
-            dmlx_prefill_gemm_encode_q4_g64(
-                eng->prefill_gemm, (__bridge void *)enc,
-                (__bridge void *)x_bf16, x_bf16_off,
-                (__bridge void *)lin->w.buf, lin->w.offset,
-                (__bridge void *)lin->scales.buf, lin->scales.offset,
-                (__bridge void *)lin->biases.buf, lin->biases.offset,
-                (__bridge void *)out, 0,
-                (uint32_t)n_tokens, (uint32_t)N, (uint32_t)K, 1);
+            if (x_is_f16) {
+                dmlx_prefill_gemm_encode_q4_g64_f16(
+                    eng->prefill_gemm, (__bridge void *)enc,
+                    (__bridge void *)x_bf16, x_bf16_off,
+                    (__bridge void *)lin->w.buf, lin->w.offset,
+                    (__bridge void *)lin->scales.buf, lin->scales.offset,
+                    (__bridge void *)lin->biases.buf, lin->biases.offset,
+                    (__bridge void *)out, 0,
+                    (uint32_t)n_tokens, (uint32_t)N, (uint32_t)K, 1);
+            } else {
+                dmlx_prefill_gemm_encode_q4_g64(
+                    eng->prefill_gemm, (__bridge void *)enc,
+                    (__bridge void *)x_bf16, x_bf16_off,
+                    (__bridge void *)lin->w.buf, lin->w.offset,
+                    (__bridge void *)lin->scales.buf, lin->scales.offset,
+                    (__bridge void *)lin->biases.buf, lin->biases.offset,
+                    (__bridge void *)out, 0,
+                    (uint32_t)n_tokens, (uint32_t)N, (uint32_t)K, 1);
+            }
             dmlx_enc_cache_reset(ec);
         } else if (n_tokens >= 2 && (K & 63) == 0 && lin->group_size == 64) {
             dmlx_enc_set_pso(enc, ec, eng->pso_q4_mma_sg4);
@@ -1423,9 +1461,10 @@ static inline void encode_linear(
     id<MTLBuffer> x_bf16,
     const MuseLinearBuf *lin,
     id<MTLBuffer> out,
-    int32_t n_tokens)
+    int32_t n_tokens,
+    int32_t x_is_f16)
 {
-    encode_linear_off(enc, ec, eng, x_f32, 0, x_bf16, 0, lin, out, n_tokens);
+    encode_linear_off(enc, ec, eng, x_f32, 0, x_bf16, 0, lin, out, n_tokens, x_is_f16);
 }
 
 MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
@@ -1806,6 +1845,12 @@ static int run_forward_impl(
         // (pre_ffn_ln, next layer's input_ln, and final_norm) is fused with the preceding
         // post_norm + residual add (`muse_post_norm_add_next_norm`), cutting 52-layer
         // norm dispatches from 209 -> 105.
+        const int32_t use_f16_prefill =
+            (n_tokens >= 16 && eng->prefill_gemm != NULL && dmlx_rt_prefill_gemm64_enabled() &&
+             (H & 63) == 0 && (I & 63) == 0 && ((nh * hd) & 63) == 0 &&
+             eng->num_layers > 0 && eng->layers[0].q_proj.weight_kind == MUSE_WEIGHT_Q4 &&
+             eng->layers[0].q_proj.group_size == 64) ? 1 : 0;
+
         dmlx_enc_set_pso(enc, &ec, eng->pso_centered_rms);
         dmlx_enc_set_buf(enc, &ec, h_cur, 0, 0);
         dmlx_enc_set_buf(enc, &ec, eng->layers[0].input_ln, 0, 1);
@@ -1813,6 +1858,7 @@ static int run_forward_impl(
         dmlx_enc_set_buf(enc, &ec, eng->b_norm_bf16, 0, 3);
         dmlx_enc_set_bytes(enc, &ec, &H, sizeof(H), 4);
         dmlx_enc_set_bytes(enc, &ec, &eng->rms_norm_eps, sizeof(float), 5);
+        dmlx_enc_set_bytes(enc, &ec, &use_f16_prefill, sizeof(use_f16_prefill), 6);
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_tokens, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(norm_tg, 1, 1)];
 
@@ -1895,21 +1941,32 @@ static int run_forward_impl(
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((total_rows + 3) / 4), 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
-                encode_linear(enc, &ec, eng, eng->b_norm_f32, eng->b_norm_bf16, &lb->q_proj, eng->b_q, n_tokens);
-                encode_linear(enc, &ec, eng, eng->b_norm_f32, eng->b_norm_bf16, &lb->k_proj, eng->b_k, n_tokens);
-                encode_linear(enc, &ec, eng, eng->b_norm_f32, eng->b_norm_bf16, &lb->v_proj, eng->b_v, n_tokens);
+                encode_linear(enc, &ec, eng, eng->b_norm_f32, eng->b_norm_bf16, &lb->q_proj, eng->b_q, n_tokens, use_f16_prefill);
+                encode_linear(enc, &ec, eng, eng->b_norm_f32, eng->b_norm_bf16, &lb->k_proj, eng->b_k, n_tokens, use_f16_prefill);
+                encode_linear(enc, &ec, eng, eng->b_norm_f32, eng->b_norm_bf16, &lb->v_proj, eng->b_v, n_tokens, use_f16_prefill);
                 if (use_prefill_attn_mma) {
-                    dmlx_prefill_gemm_encode_q4_g64(
-                        eng->prefill_gemm, (__bridge void *)enc,
-                        (__bridge void *)eng->b_norm_bf16, 0,
-                        (__bridge void *)lb->gate_proj.w.buf, lb->gate_proj.w.offset,
-                        (__bridge void *)lb->gate_proj.scales.buf, lb->gate_proj.scales.offset,
-                        (__bridge void *)lb->gate_proj.biases.buf, lb->gate_proj.biases.offset,
-                        (__bridge void *)eng->b_gate, 0,
-                        (uint32_t)n_tokens, (uint32_t)lb->gate_proj.n, (uint32_t)lb->gate_proj.k, 0);
+                    if (use_f16_prefill) {
+                        dmlx_prefill_gemm_encode_q4_g64_f16(
+                            eng->prefill_gemm, (__bridge void *)enc,
+                            (__bridge void *)eng->b_norm_bf16, 0,
+                            (__bridge void *)lb->gate_proj.w.buf, lb->gate_proj.w.offset,
+                            (__bridge void *)lb->gate_proj.scales.buf, lb->gate_proj.scales.offset,
+                            (__bridge void *)lb->gate_proj.biases.buf, lb->gate_proj.biases.offset,
+                            (__bridge void *)eng->b_gate, 0,
+                            (uint32_t)n_tokens, (uint32_t)lb->gate_proj.n, (uint32_t)lb->gate_proj.k, 0);
+                    } else {
+                        dmlx_prefill_gemm_encode_q4_g64(
+                            eng->prefill_gemm, (__bridge void *)enc,
+                            (__bridge void *)eng->b_norm_bf16, 0,
+                            (__bridge void *)lb->gate_proj.w.buf, lb->gate_proj.w.offset,
+                            (__bridge void *)lb->gate_proj.scales.buf, lb->gate_proj.scales.offset,
+                            (__bridge void *)lb->gate_proj.biases.buf, lb->gate_proj.biases.offset,
+                            (__bridge void *)eng->b_gate, 0,
+                            (uint32_t)n_tokens, (uint32_t)lb->gate_proj.n, (uint32_t)lb->gate_proj.k, 0);
+                    }
                     dmlx_enc_cache_reset(&ec);
                 } else {
-                    encode_linear(enc, &ec, eng, eng->b_norm_f32, eng->b_norm_bf16, &lb->gate_proj, eng->b_gate, n_tokens);
+                    encode_linear(enc, &ec, eng, eng->b_norm_f32, eng->b_norm_bf16, &lb->gate_proj, eng->b_gate, n_tokens, use_f16_prefill);
                 }
             }
 
@@ -1989,7 +2046,7 @@ static int run_forward_impl(
                 ad.n_kv_heads = (uint32_t)nkv;
                 ad.head_dim = (uint32_t)hd;
                 ad.sliding_window = lb->is_sliding ? (uint32_t)eng->sliding_window : 0u;
-                ad.out_is_f16 = 0;
+                ad.out_is_f16 = use_f16_prefill;
                 if (dmlx_prefill_attn_encode(eng->prefill_attn, (__bridge void *)enc, &ad) != 0) {
                     [enc endEncoding];
                     return -1;
@@ -2001,7 +2058,7 @@ static int run_forward_impl(
                     eng->b_q, eng->b_fd_o, eng->b_fd_ml,
                     nh, nkv, hd, start_pos, eng->sliding_window, attn_scale, n_tokens);
 
-                // 4b. FlashDecoding Merge + fused sigmoid gate (emits f32 + bf16)
+                // 4b. FlashDecoding Merge + fused sigmoid gate (emits f32 + bf16/f16)
                 dmlx_enc_set_pso(enc, &ec, eng->pso_flash_merge_gate);
                 dmlx_enc_set_buf(enc, &ec, eng->b_fd_o, 0, 0);
                 dmlx_enc_set_buf(enc, &ec, eng->b_fd_ml, 0, 1);
@@ -2010,12 +2067,13 @@ static int run_forward_impl(
                 dmlx_enc_set_buf(enc, &ec, eng->b_attn_bf16, 0, 4);
                 dmlx_enc_set_bytes(enc, &ec, &nh, sizeof(nh), 5);
                 dmlx_enc_set_bytes(enc, &ec, &hd, sizeof(hd), 6);
+                dmlx_enc_set_bytes(enc, &ec, &use_f16_prefill, sizeof(use_f16_prefill), 7);
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nh, (NSUInteger)n_tokens, 1)
                     threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             }
 
             // 5. O projection + fused (post_attention_layernorm + residual add + pre_feedforward_layernorm)
-            encode_linear(enc, &ec, eng, eng->b_attn_f32, eng->b_attn_bf16, &lb->o_proj, eng->b_proj_out, n_tokens);
+            encode_linear(enc, &ec, eng, eng->b_attn_f32, eng->b_attn_bf16, &lb->o_proj, eng->b_proj_out, n_tokens, use_f16_prefill);
             int32_t next_cent_1 = 1;
             dmlx_enc_set_pso(enc, &ec, eng->pso_post_add_next_norm);
             dmlx_enc_set_buf(enc, &ec, h_cur, 0, 0);
@@ -2029,6 +2087,7 @@ static int run_forward_impl(
             dmlx_enc_set_bytes(enc, &ec, &eng->post_norm_eps, sizeof(float), 8);
             dmlx_enc_set_bytes(enc, &ec, &eng->rms_norm_eps, sizeof(float), 9);
             dmlx_enc_set_bytes(enc, &ec, &next_cent_1, sizeof(next_cent_1), 10);
+            dmlx_enc_set_bytes(enc, &ec, &use_f16_prefill, sizeof(use_f16_prefill), 11);
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_tokens, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(norm_tg, 1, 1)];
 
@@ -2070,8 +2129,8 @@ static int run_forward_impl(
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((I + 3) / 4), 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
-                encode_linear(enc, &ec, eng, eng->b_norm_f32, eng->b_norm_bf16, &lb->mlp_gate_proj, eng->b_mlp_gate, n_tokens);
-                encode_linear(enc, &ec, eng, eng->b_norm_f32, eng->b_norm_bf16, &lb->mlp_up_proj, eng->b_mlp_up, n_tokens);
+                encode_linear(enc, &ec, eng, eng->b_norm_f32, eng->b_norm_bf16, &lb->mlp_gate_proj, eng->b_mlp_gate, n_tokens, use_f16_prefill);
+                encode_linear(enc, &ec, eng, eng->b_norm_f32, eng->b_norm_bf16, &lb->mlp_up_proj, eng->b_mlp_up, n_tokens, use_f16_prefill);
 
                 int32_t mlp_total = n_tokens * I;
                 dmlx_enc_set_pso(enc, &ec, eng->pso_swiglu);
@@ -2080,16 +2139,18 @@ static int run_forward_impl(
                 dmlx_enc_set_buf(enc, &ec, eng->b_mlp_act_f32, 0, 2);
                 dmlx_enc_set_buf(enc, &ec, eng->b_mlp_act_bf16, 0, 3);
                 dmlx_enc_set_bytes(enc, &ec, &mlp_total, sizeof(mlp_total), 4);
+                dmlx_enc_set_bytes(enc, &ec, &use_f16_prefill, sizeof(use_f16_prefill), 5);
                 [enc dispatchThreads:MTLSizeMake((NSUInteger)mlp_total, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake((NSUInteger)(mlp_total < 64 ? mlp_total : 64), 1, 1)];
+                    threadsPerThreadgroup:MTLSizeMake((NSUInteger)(mlp_total < 256 ? mlp_total : 256), 1, 1)];
             }
 
-            encode_linear(enc, &ec, eng, eng->b_mlp_act_f32, eng->b_mlp_act_bf16, &lb->mlp_down_proj, eng->b_proj_out, n_tokens);
+            encode_linear(enc, &ec, eng, eng->b_mlp_act_f32, eng->b_mlp_act_bf16, &lb->mlp_down_proj, eng->b_proj_out, n_tokens, use_f16_prefill);
 
             // 7. Fused (post_feedforward_layernorm + residual add + next layer's input_ln or final_norm)
             const BOOL has_next = (li + 1 < eng->num_layers);
             id<MTLBuffer> next_w = has_next ? eng->layers[li + 1].input_ln : eng->final_norm;
             int32_t next_cent = has_next ? 1 : 0;
+            int32_t next_f16 = has_next ? use_f16_prefill : 0;
             dmlx_enc_set_pso(enc, &ec, eng->pso_post_add_next_norm);
             dmlx_enc_set_buf(enc, &ec, h_alt, 0, 0);
             dmlx_enc_set_buf(enc, &ec, eng->b_proj_out, 0, 1);
@@ -2102,6 +2163,7 @@ static int run_forward_impl(
             dmlx_enc_set_bytes(enc, &ec, &eng->post_norm_eps, sizeof(float), 8);
             dmlx_enc_set_bytes(enc, &ec, &eng->rms_norm_eps, sizeof(float), 9);
             dmlx_enc_set_bytes(enc, &ec, &next_cent, sizeof(next_cent), 10);
+            dmlx_enc_set_bytes(enc, &ec, &next_f16, sizeof(next_f16), 11);
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_tokens, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(norm_tg, 1, 1)];
 
@@ -2129,7 +2191,7 @@ static int run_forward_impl(
         const size_t lm_x_f32_off = lm_row_start * (size_t)H * sizeof(float);
         const size_t lm_x_bf16_off = lm_row_start * (size_t)H * sizeof(uint16_t);
         encode_linear_off(enc, &ec, eng, eng->b_norm_f32, lm_x_f32_off,
-                          eng->b_norm_bf16, lm_x_bf16_off, &eng->lm_head, eng->b_logits, lm_rows);
+                          eng->b_norm_bf16, lm_x_bf16_off, &eng->lm_head, eng->b_logits, lm_rows, 0);
 
         int32_t logit_total = lm_rows * V;
         BOOL applied_softcap = NO;

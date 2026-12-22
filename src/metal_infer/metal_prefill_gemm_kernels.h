@@ -568,10 +568,20 @@ static inline void dmlx_prefill_gemm_bf16_mpp_impl(
     mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
     auto lhs = tX.slice(0, m0);
     auto rhs = tW.slice(0, n0);
-    auto dst = tY.slice(n0, m0);
     auto out = op.template get_destination_cooperative_tensor<decltype(lhs), decltype(rhs), float>();
     op.run(lhs, rhs, out);
-    out.store(dst);
+    if constexpr (is_same_v<OutT, float>) {
+        auto dst = tY.slice(n0, m0);
+        out.store(dst);
+    } else {
+        #pragma unroll
+        for (ushort i = 0; i < out.get_capacity(); ++i) {
+            if (!out.is_valid_element(i)) continue;
+            auto idx = out.get_multidimensional_index(i);
+            const int rm = m0 + idx[1], cn = n0 + idx[0];
+            if (rm < int(p.M) && cn < int(p.N)) Y[(size_t)rm * p.N + cn] = OutT(out[i]);
+        }
+    }
 }
 
 kernel void dmlx_prefill_gemm_bf16_mpp_f32(
@@ -592,6 +602,118 @@ kernel void dmlx_prefill_gemm_bf16_mpp_bf16(
     uint2 tgid [[threadgroup_position_in_grid]]
 ) {
     dmlx_prefill_gemm_bf16_mpp_impl<bfloat>(X, W, Y, p, tgid);
+}
+
+// Metal 4 MPP Q4_G64 FP16-input Prefill GEMM:
+// Zero-repack double-buffered threadgroup half Bs[2][64*64] (16 KB -> 2 TG/core)
+// with direct device half* X tensor + mpp::tensor_ops::matmul2d<64,64,64> (4 simdgroups).
+static inline void dmlx_mpp_dequant_q4_32_half(
+    const uint4 wv,
+    const half sc,
+    const half bi,
+    threadgroup half4 *dst
+) {
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint w = wv[i];
+        const half4 lo = half4(half(w & 15u), half((w >> 4) & 15u), half((w >> 8) & 15u), half((w >> 12) & 15u));
+        const half4 hi = half4(half((w >> 16) & 15u), half((w >> 20) & 15u), half((w >> 24) & 15u), half((w >> 28) & 15u));
+        dst[2 * i + 0] = fma(lo, sc, bi);
+        dst[2 * i + 1] = fma(hi, sc, bi);
+    }
+}
+
+kernel void dmlx_prefill_gemm_q4_g64_f16_mpp(
+    device half *X               [[buffer(0)]],
+    device const uint *W_q       [[buffer(1)]],
+    device const bfloat *scales  [[buffer(2)]],
+    device const bfloat *biases  [[buffer(3)]],
+    device void *Y               [[buffer(4)]],
+    constant DmlxQmmParams &p    [[buffer(5)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]]
+) {
+    constexpr int BM = 64, BN = 64, BK = 64;
+    const uint m0 = tgid.y * BM, n0 = tgid.x * BN, K = p.K;
+    if (m0 >= p.M || n0 >= p.N) return;
+    const uint G = K >> 6u, KW = K >> 3u;
+
+    threadgroup half Bs[2][BN * BK];
+
+    using Shape = dextents<int, 2>;
+    tensor<device half, Shape, tensor_inline> tX(X, Shape(int(K), int(p.M)), array<int, 2>{1, int(K)});
+    auto tB0 = tensor(Bs[0], dextents<int, 2>{BK, BN}, array<int, 2>{1, BK});
+    auto tB1 = tensor(Bs[1], dextents<int, 2>{BK, BN}, array<int, 2>{1, BK});
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto a0 = tX.slice(0, int(m0));
+    auto acc = op.get_destination_cooperative_tensor<decltype(a0), decltype(tB0), float>();
+    #pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+
+    const uint r = tid >> 1u;
+    const uint c = (tid & 1u) * 32u;
+    const uint n_row = n0 + r;
+    const bool n_ok = n_row < p.N;
+    device const uint *wr_base = W_q + (size_t)n_row * KW + (c >> 3u);
+    device const bfloat *sc_base = scales + (size_t)n_row * G;
+    device const bfloat *bi_base = biases + (size_t)n_row * G;
+    threadgroup half4 *bd0 = (threadgroup half4 *)(Bs[0] + r * BK + c);
+    threadgroup half4 *bd1 = (threadgroup half4 *)(Bs[1] + r * BK + c);
+
+    // Preload g = 0 into Bs[0]
+    if (n_ok) {
+        const uint4 wv = *((device const uint4 *)wr_base);
+        dmlx_mpp_dequant_q4_32_half(wv, half(sc_base[0]), half(bi_base[0]), bd0);
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) bd0[i] = half4(0.0h);
+    }
+
+    for (uint g = 0; g < G; ++g) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint gn = g + 1u;
+        if (gn < G) {
+            threadgroup half4 *bd_nxt = (gn & 1u) ? bd1 : bd0;
+            if (n_ok) {
+                const uint4 wv = *((device const uint4 *)(wr_base + gn * 8u));
+                dmlx_mpp_dequant_q4_32_half(wv, half(sc_base[gn]), half(bi_base[gn]), bd_nxt);
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) bd_nxt[i] = half4(0.0h);
+            }
+        }
+        auto sa = tX.slice(int(g * 64u), int(m0));
+        if (g & 1u) {
+            op.run(sa, tB1, acc);
+        } else {
+            op.run(sa, tB0, acc);
+        }
+    }
+
+    if (p.out_is_f32 != 0u) {
+        device float *Yf = (device float *)Y;
+        #pragma unroll
+        for (ushort i = 0; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            auto idx = acc.get_multidimensional_index(i);
+            const uint rm = m0 + idx[1], cn = n0 + idx[0];
+            if (rm < p.M && cn < p.N) Yf[(size_t)rm * p.N + cn] = acc[i];
+        }
+    } else {
+        device bfloat *Yb = (device bfloat *)Y;
+        #pragma unroll
+        for (ushort i = 0; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            auto idx = acc.get_multidimensional_index(i);
+            const uint rm = m0 + idx[1], cn = n0 + idx[0];
+            if (rm < p.M && cn < p.N) Yb[(size_t)rm * p.N + cn] = bfloat(acc[i]);
+        }
+    }
 }
 )MSL";
 
