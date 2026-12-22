@@ -363,7 +363,7 @@ pub const MuseGlimmerNativeRunner = struct {
             .softcap_after = 0,
             .final_logit_softcap = self.cfg.text.final_logit_softcapping,
             .output_multiplier = self.cfg.text.output_multiplier,
-            .draft_bits = 4,
+            .draft_bits = 8,
             .embed_bf16 = .{ .ptr = embed_bf16.ptr, .nbytes = embed_bf16.len * 2 },
             .lm_head = lm_q38,
         });

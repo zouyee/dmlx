@@ -504,20 +504,35 @@ DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
             e->wk_fc = 9;
             e->wk_sel = 9;
         } else if (is_muse) {
-            e->pso_qmm_k5120 = df2_make_pso(dev, lib, @"df2_qmm_k6656");
-            e->pso_qmm_lm_head = e->pso_qmm_k5120;
-            e->pso_qmm_k5120_f32 = df2_make_pso(dev, lib, @"df2_qmm_k6656_f32");
-            e->pso_qmm_k17408 = df2_make_pso(dev, lib, @"df2_qmm_k19968_m16");
-            e->pso_qmm_k25600 = df2_make_pso(dev, lib, @"df2_qmm_k33280");
-            e->pso_qmm_k4096 = df2_make_pso(dev, lib, @"df2_qmm_k4096");
-            e->pso_swiglu_k5120 = df2_make_pso(dev, lib, @"df2_swiglu_k6656_m16");
-            e->pso_qmm_k2048_m16 = df2_make_pso(dev, lib, @"df2_qmm_k6656_m16");
-            e->pso_qmm_k5120_m16_f32 = df2_make_pso(dev, lib, @"df2_qmm_k6656_m16_f32");
-            e->pso_qkv_k2048_m16 = df2_make_pso(dev, lib, @"df2_qkv_qmm_k6656_m16");
-            e->pso_qmm_o_m16 = df2_make_pso(dev, lib, @"df2_qmm_k4096_m16");
-            e->pso_qmm_k6144_m16 = e->pso_qmm_k17408;
-            e->pso_swiglu_k2048_m16 = e->pso_swiglu_k5120;
-            e->pso_qmm_lm_head_m16 = e->pso_qmm_k2048_m16;
+            e->pso_qmm_lm_head = df2_make_pso(dev, lib, @"df2_qmm_k6656");
+            e->pso_qmm_lm_head_m16 = df2_make_pso(dev, lib, @"df2_qmm_k6656_m16");
+            if (desc->draft_bits == 8) {
+                e->pso_qmm_k5120 = df2_make_pso(dev, lib, @"df2_qmm_q8_k6656");
+                e->pso_qmm_k5120_f32 = df2_make_pso(dev, lib, @"df2_qmm_q8_k6656_f32");
+                e->pso_qmm_k17408 = df2_make_pso(dev, lib, @"df2_qmm_q8_k19968_m16");
+                e->pso_qmm_k25600 = df2_make_pso(dev, lib, @"df2_qmm_q8_k33280");
+                e->pso_qmm_k4096 = df2_make_pso(dev, lib, @"df2_qmm_q8_k4096");
+                e->pso_swiglu_k5120 = df2_make_pso(dev, lib, @"df2_swiglu_q8_k6656_m16");
+                e->pso_qmm_k2048_m16 = df2_make_pso(dev, lib, @"df2_qmm_q8_k6656_m16");
+                e->pso_qmm_k5120_m16_f32 = df2_make_pso(dev, lib, @"df2_qmm_q8_k6656_m16_f32");
+                e->pso_qkv_k2048_m16 = df2_make_pso(dev, lib, @"df2_qkv_qmm_q8_k6656_m16");
+                e->pso_qmm_o_m16 = df2_make_pso(dev, lib, @"df2_qmm_q8_k4096_wk8_m16");
+                e->pso_qmm_k6144_m16 = e->pso_qmm_k17408;
+                e->pso_swiglu_k2048_m16 = e->pso_swiglu_k5120;
+            } else {
+                e->pso_qmm_k5120 = e->pso_qmm_lm_head;
+                e->pso_qmm_k5120_f32 = df2_make_pso(dev, lib, @"df2_qmm_k6656_f32");
+                e->pso_qmm_k17408 = df2_make_pso(dev, lib, @"df2_qmm_k19968_m16");
+                e->pso_qmm_k25600 = df2_make_pso(dev, lib, @"df2_qmm_k33280");
+                e->pso_qmm_k4096 = df2_make_pso(dev, lib, @"df2_qmm_k4096");
+                e->pso_swiglu_k5120 = df2_make_pso(dev, lib, @"df2_swiglu_k6656_m16");
+                e->pso_qmm_k2048_m16 = e->pso_qmm_lm_head_m16;
+                e->pso_qmm_k5120_m16_f32 = df2_make_pso(dev, lib, @"df2_qmm_k6656_m16_f32");
+                e->pso_qkv_k2048_m16 = df2_make_pso(dev, lib, @"df2_qkv_qmm_k6656_m16");
+                e->pso_qmm_o_m16 = df2_make_pso(dev, lib, @"df2_qmm_k4096_m16");
+                e->pso_qmm_k6144_m16 = e->pso_qmm_k17408;
+                e->pso_swiglu_k2048_m16 = e->pso_swiglu_k5120;
+            }
             e->wk_H = 8;
             e->swiglu_wk = 8;
             e->wk_I = 8;
