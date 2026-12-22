@@ -159,6 +159,18 @@ int muse_glimmer_native_prefill_ane(
     int32_t *out_argmax_ids
 );
 
+/// Dynamically configure DFlash-2 hidden-state tap layers (0..5) and allocate
+/// the shared BF16 tap capture buffer (`[max_rows, tap_count * H]`).
+int muse_glimmer_native_set_tap_layers(
+    MuseGlimmerNativeEngine *eng,
+    const int32_t *tap_layers,
+    int32_t tap_count
+);
+
+/// Returns host-readable pointer to the most recent BF16 tap capture buffer
+/// (`[n_tokens, tap_count * H]` bfloat16), or NULL if taps are disabled.
+const void *muse_glimmer_native_taps_bf16(MuseGlimmerNativeEngine *eng);
+
 /// Lazily read one row (`0 <= row_idx < last_logits_rows`) from the engine's
 /// shared `b_logits` buffer after a forward call that passed `out_logits_f32 == NULL`.
 /// Applies `final_logit_softcap` on the fly if the forward skipped GPU softcap.

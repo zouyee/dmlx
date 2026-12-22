@@ -111,6 +111,8 @@ pub const TargetSpec = struct {
     vocab_trail: i32 = 0,
     subset_split: i32 = 0,
     softcap_after: i32 = 0,
+    final_logit_softcap: f32 = 0.0,
+    output_multiplier: f32 = 1.0,
     draft_bits: i32 = 4,
     embed_bf16: q38_nv.Qwen38TensorView,
     embed_norm_f32: q38_nv.Qwen38TensorView = .{ .ptr = null, .nbytes = 0 },
@@ -267,7 +269,7 @@ pub const Qwen4NativeDFlash2 = struct {
 
         const cfg = try draft_tree.DFlash2Config.parse(allocator, cfg_bytes);
 
-        if (cfg.num_hidden_layers != 5 or cfg.head_dim != 128 or cfg.block_size != 8) {
+        if (cfg.num_hidden_layers != 5 or cfg.head_dim != 128 or (cfg.block_size != 8 and cfg.block_size != 16)) {
             return error.UnsupportedDFlash2Shape;
         }
 
@@ -286,6 +288,10 @@ pub const Qwen4NativeDFlash2 = struct {
         errdefer rt.freeBuf(&hidden_norm_f32);
         var norm_f32 = try loadAsF32Buf(allocator, rt, &idx, &pool, "norm.weight");
         errdefer rt.freeBuf(&norm_f32);
+        if (target.output_multiplier != 1.0) {
+            const nw = norm_f32.asSlice(f32);
+            for (nw) |*v| v.* *= target.output_multiplier;
+        }
         var selector_hp = try loadBf16Quantized(allocator, rt, &idx, &pool, "candidate_selector.hidden_projection.weight", dbits);
         errdefer selector_hp.deinit(rt);
         var predecessor_cb = try loadRawBuf(rt, &idx, &pool, "candidate_selector.predecessor_codebook");
@@ -380,7 +386,7 @@ pub const Qwen4NativeDFlash2 = struct {
             .vocab_trail = target.vocab_trail,
             .rope_theta = cfg.rope_theta,
             .rms_norm_eps = cfg.rms_norm_eps,
-            .final_logit_softcap = cfg.final_logit_softcapping,
+            .final_logit_softcap = if (cfg.final_logit_softcapping > 0) cfg.final_logit_softcapping else target.final_logit_softcap,
             .softcap_after = target.softcap_after,
             .draft_bits = @intCast(dbits),
             .is_dspine = 0,
@@ -535,7 +541,7 @@ pub const Qwen4NativeDFlash2 = struct {
             self.subset_oob_cnt += 1;
             if (self.subset_oob_cnt >= 3) self.use_subset = false;
         }
-        var block_ids: [8]u32 = .{self.cfg.mask_token_id} ** 8;
+        var block_ids: [16]u32 = .{self.cfg.mask_token_id} ** 16;
         block_ids[0] = anchor;
         const views = self.ringViews();
         const ctx_len: i32 = @intCast(@min(self.ring_fed, @as(i64, RING_CAPACITY)));

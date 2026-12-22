@@ -2470,7 +2470,7 @@ pub const EngineLoop = struct {
             next_tok = sampleNativeF32(logits_buf.?, gen_config.temperature, gen_config.top_k, gen_config.top_p, prng.random());
         }
 
-        var emit_buf: [8]u32 = undefined;
+        var emit_buf: [16]u32 = undefined;
         emit_buf[0] = next_tok;
         var emit_count: usize = 1;
 
