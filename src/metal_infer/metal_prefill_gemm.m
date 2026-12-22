@@ -79,7 +79,7 @@ static DmlxPrefillGemm *dmlx_prefill_gemm_create_impl(DmlxMetalRuntime *rt, id<M
         id<MTLComputePipelineState> pso_gather = [dev newComputePipelineStateWithFunction:fn_gather error:&err];
         if (!pso_gather) return NULL;
 
-        // Optional Metal 4 MPP BF16 + Q4_G64_F16 GEMM (macOS 26+, policy controlled by runtime_config.zig).
+        // Optional Metal 4 MPP BF16 + Q4_G64_F16 GEMM (macOS 26+, policy controlled by runtime_config.zig, static interior slice).
         id<MTLComputePipelineState> pso_bf16_mpp_f32 = nil;
         id<MTLComputePipelineState> pso_bf16_mpp_bf16 = nil;
         id<MTLComputePipelineState> pso_q4_g64_f16_mpp = nil;

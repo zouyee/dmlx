@@ -163,7 +163,6 @@ kernel void muse_centered_rms_norm(
     if (out_f16 != 0) {
         for (int i = int(tid); i < H; i += int(tg_size)) {
             float val = xr[i] * inv_rms * (1.0f + w[i]);
-            of[i] = val;
             oh[i] = half(val);
         }
     } else {
@@ -228,7 +227,6 @@ kernel void muse_post_norm_add_next_norm(
         for (int i = int(tid); i < H; i += int(tg_size)) {
             float scale = next_cent ? (1.0f + w_next[i]) : w_next[i];
             float val = ho[i] * inv_next * scale;
-            nf[i] = val;
             nh[i] = half(val);
         }
     } else {
@@ -1161,9 +1159,12 @@ kernel void muse_swiglu(
     int idx = int(gid);
     if (idx >= total) return;
     float val = dmlx_silu(gate[idx]) * up[idx];
-    out_f32[idx] = val;
-    if (out_f16 != 0) ((device half *)out_bf16)[idx] = half(val);
-    else out_bf16[idx] = bfloat(val);
+    if (out_f16 != 0) {
+        ((device half *)out_bf16)[idx] = half(val);
+    } else {
+        out_f32[idx] = val;
+        out_bf16[idx] = bfloat(val);
+    }
 }
 
 kernel void muse_logit_tail(

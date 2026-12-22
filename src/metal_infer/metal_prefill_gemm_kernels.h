@@ -613,13 +613,24 @@ static inline void dmlx_mpp_dequant_q4_32_half(
     const half bi,
     threadgroup half4 *dst
 ) {
+    const half2 sc2 = half2(sc);
+    const half2 bi2 = half2(bi);
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const uint w = wv[i];
-        const half4 lo = half4(half(w & 15u), half((w >> 4) & 15u), half((w >> 8) & 15u), half((w >> 12) & 15u));
-        const half4 hi = half4(half((w >> 16) & 15u), half((w >> 20) & 15u), half((w >> 24) & 15u), half((w >> 28) & 15u));
-        dst[2 * i + 0] = fma(lo, sc, bi);
-        dst[2 * i + 1] = fma(hi, sc, bi);
+        const uint p0 = (w & 0x000Fu) | ((w << 12) & 0x000F0000u) | 0x64006400u;
+        const uint w1 = w >> 8;
+        const uint p1 = (w1 & 0x000Fu) | ((w1 << 12) & 0x000F0000u) | 0x64006400u;
+        const uint w2 = w >> 16;
+        const uint p2 = (w2 & 0x000Fu) | ((w2 << 12) & 0x000F0000u) | 0x64006400u;
+        const uint w3 = w >> 24;
+        const uint p3 = (w3 & 0x000Fu) | ((w3 << 12) & 0x000F0000u) | 0x64006400u;
+        dst[2 * i + 0] = half4(
+            fma(as_type<half2>(p0) - half2(1024.0h), sc2, bi2),
+            fma(as_type<half2>(p1) - half2(1024.0h), sc2, bi2));
+        dst[2 * i + 1] = half4(
+            fma(as_type<half2>(p2) - half2(1024.0h), sc2, bi2),
+            fma(as_type<half2>(p3) - half2(1024.0h), sc2, bi2));
     }
 }
 
@@ -637,6 +648,7 @@ kernel void dmlx_prefill_gemm_q4_g64_f16_mpp(
     const uint m0 = tgid.y * BM, n0 = tgid.x * BN, K = p.K;
     if (m0 >= p.M || n0 >= p.N) return;
     const uint G = K >> 6u, KW = K >> 3u;
+    const bool full_m = (m0 + BM <= p.M);
 
     threadgroup half Bs[2][BN * BK];
 
@@ -674,35 +686,65 @@ kernel void dmlx_prefill_gemm_q4_g64_f16_mpp(
         for (int i = 0; i < 8; ++i) bd0[i] = half4(0.0h);
     }
 
-    for (uint g = 0; g < G; ++g) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint gn = g + 1u;
-        if (gn < G) {
-            threadgroup half4 *bd_nxt = (gn & 1u) ? bd1 : bd0;
-            if (n_ok) {
-                const uint4 wv = *((device const uint4 *)(wr_base + gn * 8u));
-                dmlx_mpp_dequant_q4_32_half(wv, half(sc_base[gn]), half(bi_base[gn]), bd_nxt);
+    if (full_m) {
+        auto tA = tensor(X + (size_t)m0 * K, dextents<int, 2>{int(K), BM}, array<int, 2>{1, int(K)});
+        for (uint g = 0; g < G; ++g) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint gn = g + 1u;
+            if (gn < G) {
+                threadgroup half4 *bd_nxt = (gn & 1u) ? bd1 : bd0;
+                if (n_ok) {
+                    const uint4 wv = *((device const uint4 *)(wr_base + gn * 8u));
+                    dmlx_mpp_dequant_q4_32_half(wv, half(sc_base[gn]), half(bi_base[gn]), bd_nxt);
+                } else {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) bd_nxt[i] = half4(0.0h);
+                }
+            }
+            auto sa = tA.slice<BK, BM>(int(g * 64u), 0);
+            if (g & 1u) {
+                op.run(sa, tB1, acc);
             } else {
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) bd_nxt[i] = half4(0.0h);
+                op.run(sa, tB0, acc);
             }
         }
-        auto sa = tX.slice(int(g * 64u), int(m0));
-        if (g & 1u) {
-            op.run(sa, tB1, acc);
-        } else {
-            op.run(sa, tB0, acc);
+    } else {
+        for (uint g = 0; g < G; ++g) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint gn = g + 1u;
+            if (gn < G) {
+                threadgroup half4 *bd_nxt = (gn & 1u) ? bd1 : bd0;
+                if (n_ok) {
+                    const uint4 wv = *((device const uint4 *)(wr_base + gn * 8u));
+                    dmlx_mpp_dequant_q4_32_half(wv, half(sc_base[gn]), half(bi_base[gn]), bd_nxt);
+                } else {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) bd_nxt[i] = half4(0.0h);
+                }
+            }
+            auto sa = tX.slice(int(g * 64u), int(m0));
+            if (g & 1u) {
+                op.run(sa, tB1, acc);
+            } else {
+                op.run(sa, tB0, acc);
+            }
         }
     }
 
     if (p.out_is_f32 != 0u) {
         device float *Yf = (device float *)Y;
-        #pragma unroll
-        for (ushort i = 0; i < acc.get_capacity(); ++i) {
-            if (!acc.is_valid_element(i)) continue;
-            auto idx = acc.get_multidimensional_index(i);
-            const uint rm = m0 + idx[1], cn = n0 + idx[0];
-            if (rm < p.M && cn < p.N) Yf[(size_t)rm * p.N + cn] = acc[i];
+        if (full_m && (n0 + BN <= p.N)) {
+            tensor<device float, Shape, tensor_inline> tY(Yf, Shape(int(p.N), int(p.M)), array<int, 2>{1, int(p.N)});
+            auto dst = tY.slice<BN, BM>(int(n0), int(m0));
+            acc.store(dst);
+        } else {
+            #pragma unroll
+            for (ushort i = 0; i < acc.get_capacity(); ++i) {
+                if (!acc.is_valid_element(i)) continue;
+                auto idx = acc.get_multidimensional_index(i);
+                const uint rm = m0 + idx[1], cn = n0 + idx[0];
+                if (rm < p.M && cn < p.N) Yf[(size_t)rm * p.N + cn] = acc[i];
+            }
         }
     } else {
         device bfloat *Yb = (device bfloat *)Y;
