@@ -39,6 +39,7 @@ typedef struct {
     id<MTLComputePipelineState> pso_write_bf16;
     id<MTLComputePipelineState> pso_write_q4_gs32;
     id<MTLComputePipelineState> pso_write_q8_gs32;
+    id<MTLComputePipelineState> pso_dequant_q8_bf16;
     id<MTLComputePipelineState> pso_flash_bf16;
     id<MTLComputePipelineState> pso_flash_bf16_vec4;
     id<MTLComputePipelineState> pso_flash_q4_gs32;
@@ -74,11 +75,13 @@ static inline BOOL dmlx_kv_init_pipelines(
     psos->pso_write_bf16 = dmlx_make_pso(dev, lib, "dmlx_kv_write_bf16", tag);
     psos->pso_write_q4_gs32 = dmlx_make_pso(dev, lib, "dmlx_kv_write_q4_gs32", tag);
     psos->pso_write_q8_gs32 = dmlx_make_pso(dev, lib, "dmlx_kv_write_q8_gs32", tag);
+    psos->pso_dequant_q8_bf16 = dmlx_make_pso(dev, lib, "dmlx_kv_dequant_q8_to_bf16", tag);
     psos->pso_flash_bf16 = dmlx_make_pso(dev, lib, "dmlx_kv_flash_split_bf16", tag);
     psos->pso_flash_bf16_vec4 = dmlx_make_pso(dev, lib, "dmlx_kv_flash_split_bf16_vec4", tag);
     psos->pso_flash_q4_gs32 = dmlx_make_pso(dev, lib, "dmlx_kv_flash_split_q4_gs32", tag);
     psos->pso_flash_q8_gs32 = dmlx_make_pso(dev, lib, "dmlx_kv_flash_split_q8_gs32", tag);
     return (psos->pso_write_bf16 && psos->pso_write_q4_gs32 && psos->pso_write_q8_gs32 &&
+            psos->pso_dequant_q8_bf16 &&
             psos->pso_flash_bf16 && psos->pso_flash_bf16_vec4 &&
             psos->pso_flash_q4_gs32 && psos->pso_flash_q8_gs32);
 }
@@ -87,6 +90,7 @@ static inline void dmlx_kv_destroy_pipelines(DmlxKvPipelines *psos) {
     psos->pso_write_bf16 = nil;
     psos->pso_write_q4_gs32 = nil;
     psos->pso_write_q8_gs32 = nil;
+    psos->pso_dequant_q8_bf16 = nil;
     psos->pso_flash_bf16 = nil;
     psos->pso_flash_bf16_vec4 = nil;
     psos->pso_flash_q4_gs32 = nil;
@@ -299,6 +303,33 @@ static inline void dmlx_kv_commit_residency(id residency_set) {
     if (@available(macOS 15.0, *)) {
         if (residency_set) [(id<MTLResidencySet>)residency_set commit];
     }
+}
+
+static inline void dmlx_kv_encode_dequant_q8_to_bf16(
+    id<MTLComputeCommandEncoder> enc,
+    DmlxEncoderCache *ec,
+    const DmlxKvPipelines *psos,
+    const DmlxKvLayer *layer,
+    id<MTLBuffer> k_dst_bf16,
+    id<MTLBuffer> v_dst_bf16,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t total_len,
+    int32_t dst_cap
+) {
+    if (!layer || layer->format != DMLX_KV_Q8_GS32 || total_len <= 0 || total_len > dst_cap) return;
+    dmlx_enc_set_pso(enc, ec, psos->pso_dequant_q8_bf16);
+    dmlx_enc_set_buf(enc, ec, layer->k_data, 0, 0);
+    dmlx_enc_set_buf(enc, ec, layer->k_meta, 0, 1);
+    dmlx_enc_set_buf(enc, ec, layer->v_data, 0, 2);
+    dmlx_enc_set_buf(enc, ec, layer->v_meta, 0, 3);
+    dmlx_enc_set_buf(enc, ec, k_dst_bf16, 0, 4);
+    dmlx_enc_set_buf(enc, ec, v_dst_bf16, 0, 5);
+    dmlx_enc_set_bytes(enc, ec, &head_dim, sizeof(head_dim), 6);
+    dmlx_enc_set_bytes(enc, ec, &layer->kv_cap, sizeof(layer->kv_cap), 7);
+    dmlx_enc_set_bytes(enc, ec, &dst_cap, sizeof(dst_cap), 8);
+    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)total_len, (NSUInteger)n_kv_heads, 1)
+        threadsPerThreadgroup:MTLSizeMake((NSUInteger)head_dim, 1, 1)];
 }
 
 static inline void dmlx_kv_encode_write(

@@ -159,6 +159,40 @@ kernel void dmlx_kv_write_q8_gs32(
 }
 
 // ---------------------------------------------------------------------------
+// Generic KV Dequant: Q8_GS32 -> BF16 staging slab [n_kv_heads, dst_cap, hd]
+// Enables shared Simdgroup MMA FlashAttention (`metal_prefill_attn`) during
+// prefill even when persistent KV storage uses Q8_GS32 quantization.
+// Grid: (total_len, n_kv_heads, 1), TG: (head_dim, 1, 1).
+// ---------------------------------------------------------------------------
+kernel void dmlx_kv_dequant_q8_to_bf16(
+    device const uchar *k_q8     [[buffer(0)]],
+    device const bfloat2 *k_sb   [[buffer(1)]],
+    device const uchar *v_q8     [[buffer(2)]],
+    device const bfloat2 *v_sb   [[buffer(3)]],
+    device bfloat *k_dst         [[buffer(4)]],
+    device bfloat *v_dst         [[buffer(5)]],
+    constant int &head_dim       [[buffer(6)]],
+    constant int &src_cap        [[buffer(7)]],
+    constant int &dst_cap        [[buffer(8)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]])
+{
+    const int pos = int(tgid.x);
+    const int kvh = int(tgid.y);
+    const int d = int(tid);
+    if (d >= head_dim) return;
+    const int n_groups = head_dim >> 5;
+    const int g = d >> 5;
+    const size_t src_sb = ((size_t)kvh * (size_t)src_cap + (size_t)pos) * (size_t)n_groups + (size_t)g;
+    const size_t src_el = ((size_t)kvh * (size_t)src_cap + (size_t)pos) * (size_t)head_dim + (size_t)d;
+    const size_t dst_el = ((size_t)kvh * (size_t)dst_cap + (size_t)pos) * (size_t)head_dim + (size_t)d;
+    const bfloat2 ksb = k_sb[src_sb];
+    const bfloat2 vsb = v_sb[src_sb];
+    k_dst[dst_el] = bfloat(float(k_q8[src_el]) * float(ksb.x) + float(ksb.y));
+    v_dst[dst_el] = bfloat(float(v_q8[src_el]) * float(vsb.x) + float(vsb.y));
+}
+
+// ---------------------------------------------------------------------------
 // FlashDecoding Stage 1: BF16 Vectorized bfloat4 (head_dim == 128 or 256)
 // ---------------------------------------------------------------------------
 kernel void dmlx_kv_flash_split_bf16_vec4(

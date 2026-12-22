@@ -1379,6 +1379,7 @@ kernel void muse_qk_norm_rope_only(
     constant float &rope_theta   [[buffer(6)]],
     constant float &eps          [[buffer(7)]],
     constant float &qk_scale     [[buffer(8)]],
+    device bfloat *q_bf16        [[buffer(9)]],
     uint2 gid                    [[thread_position_in_grid]])
 {
     int h = int(gid.x);
@@ -1387,22 +1388,47 @@ kernel void muse_qk_norm_rope_only(
     if (h >= total_h) return;
     int half_d = head_dim >> 1;
     int pos = start_pos + t_idx;
-    device float *vec = (h < n_heads)
-        ? (q_buf + ((size_t)t_idx * (size_t)n_heads + (size_t)h) * (size_t)head_dim)
-        : (k_buf + ((size_t)t_idx * (size_t)n_kv_heads + (size_t)(h - n_heads)) * (size_t)head_dim);
-    float sum_sq = 0.0f;
-    for (int d = 0; d < head_dim; ++d) sum_sq += vec[d] * vec[d];
-    float inv_rms = rsqrt(sum_sq / float(head_dim) + eps) * ((h < n_heads) ? qk_scale : 1.0f);
-    for (int d = 0; d < head_dim; ++d) vec[d] *= inv_rms;
-    if (rope_theta > 0.0f) {
-        for (int d = 0; d < half_d; ++d) {
-            float freq = float(pos) / pow(rope_theta, float(2 * d) / float(head_dim));
-            float c = cos(freq);
-            float s = sin(freq);
-            float x0 = vec[d];
-            float x1 = vec[d + half_d];
-            vec[d] = x0 * c - x1 * s;
-            vec[d + half_d] = x1 * c + x0 * s;
+    if (h < n_heads) {
+        const size_t q_off = ((size_t)t_idx * (size_t)n_heads + (size_t)h) * (size_t)head_dim;
+        device float *vec = q_buf + q_off;
+        device bfloat *qb = q_bf16 + q_off;
+        float sum_sq = 0.0f;
+        for (int d = 0; d < head_dim; ++d) sum_sq += vec[d] * vec[d];
+        float inv_rms = rsqrt(sum_sq / float(head_dim) + eps) * qk_scale;
+        for (int d = 0; d < head_dim; ++d) vec[d] *= inv_rms;
+        if (rope_theta > 0.0f) {
+            for (int d = 0; d < half_d; ++d) {
+                float freq = float(pos) / pow(rope_theta, float(2 * d) / float(head_dim));
+                float c = cos(freq);
+                float s = sin(freq);
+                float x0 = vec[d];
+                float x1 = vec[d + half_d];
+                float r0 = x0 * c - x1 * s;
+                float r1 = x1 * c + x0 * s;
+                vec[d] = r0;
+                vec[d + half_d] = r1;
+                qb[d] = bfloat(r0);
+                qb[d + half_d] = bfloat(r1);
+            }
+        } else {
+            for (int d = 0; d < head_dim; ++d) qb[d] = bfloat(vec[d]);
+        }
+    } else {
+        device float *vec = k_buf + ((size_t)t_idx * (size_t)n_kv_heads + (size_t)(h - n_heads)) * (size_t)head_dim;
+        float sum_sq = 0.0f;
+        for (int d = 0; d < head_dim; ++d) sum_sq += vec[d] * vec[d];
+        float inv_rms = rsqrt(sum_sq / float(head_dim) + eps);
+        for (int d = 0; d < head_dim; ++d) vec[d] *= inv_rms;
+        if (rope_theta > 0.0f) {
+            for (int d = 0; d < half_d; ++d) {
+                float freq = float(pos) / pow(rope_theta, float(2 * d) / float(head_dim));
+                float c = cos(freq);
+                float s = sin(freq);
+                float x0 = vec[d];
+                float x1 = vec[d + half_d];
+                vec[d] = x0 * c - x1 * s;
+                vec[d + half_d] = x1 * c + x0 * s;
+            }
         }
     }
 }
@@ -1652,6 +1678,9 @@ struct MuseGlimmerNativeEngine {
     id<MTLBuffer> b_argmax_out;
     id<MTLBuffer> b_taps;
     id<MTLBuffer> b_taps_bf16;
+    id<MTLBuffer> b_kv_stage_k;
+    id<MTLBuffer> b_kv_stage_v;
+    int32_t kv_stage_cap;
     id residency_set; // MTLResidencySet on macOS 15+
     int32_t last_logits_rows;
     int32_t last_logits_softcapped;
@@ -2004,6 +2033,11 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
         if (eng->tap_count > 0) {
             eng->b_taps = dmlx_alloc_shared_buf(dev, T * (size_t)eng->tap_count * H * sizeof(float), res_list);
         }
+        eng->kv_stage_cap = (desc->hidden_size >= 512 && desc->kv_capacity >= 512) ? 8192 : 512;
+        eng->b_kv_stage_k = [dev newBufferWithLength:(size_t)desc->num_kv_heads * (size_t)eng->kv_stage_cap * hd * sizeof(uint16_t)
+                                            options:MTLResourceStorageModePrivate];
+        eng->b_kv_stage_v = [dev newBufferWithLength:(size_t)desc->num_kv_heads * (size_t)eng->kv_stage_cap * hd * sizeof(uint16_t)
+                                            options:MTLResourceStorageModePrivate];
 
         eng->prefill_gemm = dmlx_prefill_gemm_create_with_device((__bridge void *)dev, (__bridge void *)eng->queue);
         eng->prefill_attn = dmlx_prefill_attn_create_with_device((__bridge void *)dev, (__bridge void *)eng->queue);
@@ -2068,6 +2102,8 @@ void muse_glimmer_native_destroy(MuseGlimmerNativeEngine *eng) {
         eng->b_argmax_val = nil; eng->b_argmax_idx = nil; eng->b_argmax_out = nil;
         eng->b_taps = nil;
         eng->b_taps_bf16 = nil;
+        eng->b_kv_stage_k = nil;
+        eng->b_kv_stage_v = nil;
         eng->pso_embed_f32 = nil; eng->pso_embed_bf16 = nil; eng->pso_embed_q4 = nil;
         eng->pso_centered_rms = nil;
         eng->pso_post_add_next_norm = nil;
@@ -2250,9 +2286,15 @@ static int run_forward_impl(
         for (int li = 0; li < eng->num_layers; ++li) {
             MuseLayerBuf *lb = &eng->layers[li];
 
+            const BOOL q8_stage_ok =
+                (lb->kv.format == DMLX_KV_Q8_GS32 &&
+                 !lb->is_sliding &&
+                 eng->b_kv_stage_k != nil &&
+                 eng->b_kv_stage_v != nil &&
+                 (start_pos + n_tokens) <= eng->kv_stage_cap);
             const BOOL use_prefill_attn_mma =
                 (n_tokens >= 16 &&
-                 lb->kv.format == DMLX_KV_BF16 &&
+                 (lb->kv.format == DMLX_KV_BF16 || q8_stage_ok) &&
                  eng->prefill_attn != NULL &&
                  (hd == 128 || hd == 256) &&
                  lb->gate_proj.weight_kind == MUSE_WEIGHT_Q4 &&
@@ -2409,10 +2451,18 @@ static int run_forward_impl(
                 dmlx_enc_set_bytes(enc, &ec, &lb->rope_theta, sizeof(lb->rope_theta), 6);
                 dmlx_enc_set_bytes(enc, &ec, &eng->rms_norm_eps, sizeof(float), 7);
                 dmlx_enc_set_bytes(enc, &ec, &eng->qk_scale_factor, sizeof(float), 8);
+                dmlx_enc_set_buf(enc, &ec, eng->b_q_bf16, 0, 9);
                 [enc dispatchThreads:MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n_tokens, 1)
                     threadsPerThreadgroup:MTLSizeMake((NSUInteger)(nh + nkv), 1, 1)];
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 dmlx_kv_encode_write(enc, &ec, &eng->kv_psos, &lb->kv, eng->b_k, eng->b_v, nkv, hd, start_pos, n_tokens);
+                if (use_prefill_attn_mma && q8_stage_ok) {
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    dmlx_kv_encode_dequant_q8_to_bf16(
+                        enc, &ec, &eng->kv_psos, &lb->kv,
+                        eng->b_kv_stage_k, eng->b_kv_stage_v,
+                        nkv, hd, start_pos + n_tokens, eng->kv_stage_cap);
+                }
             }
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
@@ -2420,8 +2470,8 @@ static int run_forward_impl(
                 DmlxPrefillAttnDesc ad;
                 memset(&ad, 0, sizeof(ad));
                 ad.q_buf = (__bridge void *)eng->b_q_bf16;
-                ad.k_slab = (__bridge void *)lb->kv.k_data;
-                ad.v_slab = (__bridge void *)lb->kv.v_data;
+                ad.k_slab = (__bridge void *)(q8_stage_ok ? eng->b_kv_stage_k : lb->kv.k_data);
+                ad.v_slab = (__bridge void *)(q8_stage_ok ? eng->b_kv_stage_v : lb->kv.v_data);
                 ad.out_buf = (__bridge void *)eng->b_attn_bf16;
                 ad.gate_buf = (__bridge void *)eng->b_gate;
                 ad.gate_row_stride = (uint32_t)(nh * hd);
@@ -2429,7 +2479,7 @@ static int run_forward_impl(
                 ad.gate_head_offset = 0u;
                 ad.S = (uint32_t)n_tokens;
                 ad.old_kv_len = (uint32_t)start_pos;
-                ad.kv_cap = (uint32_t)lb->kv.kv_cap;
+                ad.kv_cap = (uint32_t)(q8_stage_ok ? eng->kv_stage_cap : lb->kv.kv_cap);
                 ad.n_heads = (uint32_t)nh;
                 ad.n_kv_heads = (uint32_t)nkv;
                 ad.head_dim = (uint32_t)hd;
@@ -2751,9 +2801,15 @@ static int encode_muse_ane_attn_sublayer(
     const int32_t hd = eng->head_dim;
     const float attn_scale = 1.0f / sqrtf((float)hd);
 
+    const BOOL q8_stage_ok =
+        (lb->kv.format == DMLX_KV_Q8_GS32 &&
+         !lb->is_sliding &&
+         eng->b_kv_stage_k != nil &&
+         eng->b_kv_stage_v != nil &&
+         (start_pos + n_tokens) <= eng->kv_stage_cap);
     const BOOL use_prefill_attn_mma =
         (n_tokens >= 16 &&
-         lb->kv.format == DMLX_KV_BF16 &&
+         (lb->kv.format == DMLX_KV_BF16 || q8_stage_ok) &&
          eng->prefill_attn != NULL &&
          (hd == 128 || hd == 256) &&
          lb->gate_proj.weight_kind == MUSE_WEIGHT_Q4 &&
@@ -2839,10 +2895,18 @@ static int encode_muse_ane_attn_sublayer(
         dmlx_enc_set_bytes(enc, ec, &lb->rope_theta, sizeof(lb->rope_theta), 6);
         dmlx_enc_set_bytes(enc, ec, &eng->rms_norm_eps, sizeof(float), 7);
         dmlx_enc_set_bytes(enc, ec, &eng->qk_scale_factor, sizeof(float), 8);
+        dmlx_enc_set_buf(enc, ec, eng->b_q_bf16, 0, 9);
         [enc dispatchThreads:MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n_tokens, 1)
             threadsPerThreadgroup:MTLSizeMake((NSUInteger)(nh + nkv), 1, 1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         dmlx_kv_encode_write(enc, ec, &eng->kv_psos, &lb->kv, eng->b_k, eng->b_v, nkv, hd, start_pos, n_tokens);
+        if (use_prefill_attn_mma && q8_stage_ok) {
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            dmlx_kv_encode_dequant_q8_to_bf16(
+                enc, ec, &eng->kv_psos, &lb->kv,
+                eng->b_kv_stage_k, eng->b_kv_stage_v,
+                nkv, hd, start_pos + n_tokens, eng->kv_stage_cap);
+        }
     }
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
@@ -2850,8 +2914,8 @@ static int encode_muse_ane_attn_sublayer(
         DmlxPrefillAttnDesc ad;
         memset(&ad, 0, sizeof(ad));
         ad.q_buf = (__bridge void *)eng->b_q_bf16;
-        ad.k_slab = (__bridge void *)lb->kv.k_data;
-        ad.v_slab = (__bridge void *)lb->kv.v_data;
+        ad.k_slab = (__bridge void *)(q8_stage_ok ? eng->b_kv_stage_k : lb->kv.k_data);
+        ad.v_slab = (__bridge void *)(q8_stage_ok ? eng->b_kv_stage_v : lb->kv.v_data);
         ad.out_buf = (__bridge void *)eng->b_attn_bf16;
         ad.gate_buf = (__bridge void *)eng->b_gate;
         ad.gate_row_stride = (uint32_t)(nh * hd);
@@ -2859,7 +2923,7 @@ static int encode_muse_ane_attn_sublayer(
         ad.gate_head_offset = 0u;
         ad.S = (uint32_t)n_tokens;
         ad.old_kv_len = (uint32_t)start_pos;
-        ad.kv_cap = (uint32_t)lb->kv.kv_cap;
+        ad.kv_cap = (uint32_t)(q8_stage_ok ? eng->kv_stage_cap : lb->kv.kv_cap);
         ad.n_heads = (uint32_t)nh;
         ad.n_kv_heads = (uint32_t)nkv;
         ad.head_dim = (uint32_t)hd;
