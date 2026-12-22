@@ -54,22 +54,27 @@ static inline void dmlx_prefill_causal_sdpa_mma_impl(
     constexpr uint KT = BK / 8u;
     constexpr uint LDK = HD + 8u;
     constexpr uint TOTAL_V4 = BK * (HD / 4u);
-    const uint nt = p.gqa_ratio * 32u;
+    const uint sg_per_tg = min(p.gqa_ratio, 8u);
+    const uint sg_groups = (p.gqa_ratio + 7u) / 8u;
+    const uint nt = sg_per_tg * 32u;
 
-    const uint hk = tgid.x;
+    const uint hk = tgid.x / sg_groups;
+    const uint grp = tgid.x % sg_groups;
     const uint row0 = tgid.y * BQ;
     if (row0 >= p.S || hk >= p.n_kv_heads) return;
 
-    const uint h = hk * p.gqa_ratio + sg;
+    const uint h = hk * p.gqa_ratio + grp * sg_per_tg + sg;
+    const bool head_ok = (h < (hk + 1u) * p.gqa_ratio) && (h < p.n_heads);
+    const uint h_clamped = min(h, p.n_heads - 1u);
     const uint qid = lane >> 2u;
     const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
     const uint fn = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
     const uint row = row0 + fm;
-    const bool row_ok = (row < p.S);
+    const bool row_ok = (row < p.S) && head_ok;
     const uint r_clamped = min(row, p.S - 1u);
     const uint qpos = p.old_kv_len + row;
 
-    const device bfloat *qrow = q_in + ((ulong)r_clamped * (ulong)p.n_heads + (ulong)h) * (ulong)HD + fn;
+    const device bfloat *qrow = q_in + ((ulong)r_clamped * (ulong)p.n_heads + (ulong)h_clamped) * (ulong)HD + fn;
     simdgroup_matrix<float, 8, 8> of[DF];
     #pragma clang loop unroll(full)
     for (uint d = 0u; d < DF; ++d) {
@@ -90,6 +95,7 @@ static inline void dmlx_prefill_causal_sdpa_mma_impl(
         ? ((first_qpos + 1u - p.sliding_window) & ~15u)
         : 0u;
 
+    const bool is_ring = (p.sliding_window > 0u && p.prefix_len == 0u && p.old_kv_len + p.S > p.kv_cap);
     for (uint j0 = jstart; j0 < jend; j0 += BK) {
         for (uint i = tid; i < TOTAL_V4; i += nt) {
             const uint r = i / (HD / 4u);
@@ -101,7 +107,8 @@ static inline void dmlx_prefill_causal_sdpa_mma_impl(
                 const bool in_pfx = (jp < p.prefix_len);
                 const device bfloat *kb = in_pfx ? pk_base : k_base;
                 const device bfloat *vb = in_pfx ? pv_base : v_base;
-                const ulong koff = (ulong)(in_pfx ? jp : (jp - p.prefix_len)) * (ulong)HD + c4;
+                const uint slot = is_ring ? (jp % p.kv_cap) : (in_pfx ? jp : (jp - p.prefix_len));
+                const ulong koff = (ulong)slot * (ulong)HD + c4;
                 kv4 = *((const device bfloat4 *)(kb + koff));
                 vv4 = *((const device bfloat4 *)(vb + koff));
             }

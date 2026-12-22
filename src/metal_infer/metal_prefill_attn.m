@@ -137,7 +137,7 @@ int dmlx_prefill_attn_encode(
     if (d->S == 0 || d->n_heads == 0 || d->n_kv_heads == 0) return -2;
     if (d->n_heads % d->n_kv_heads != 0) return -2;
     const uint32_t gqa_ratio = d->n_heads / d->n_kv_heads;
-    if (gqa_ratio == 0 || gqa_ratio > 8u) return -2;
+    if (gqa_ratio == 0 || gqa_ratio > 32u) return -2;
 
     if (d->prefix_len > 0) {
         if (!d->prefix_k_slab || !d->prefix_v_slab) return -2;
@@ -145,7 +145,11 @@ int dmlx_prefill_attn_encode(
     }
     const uint64_t total_kv_needed = (uint64_t)d->old_kv_len + (uint64_t)d->S;
     const uint64_t total_kv_cap = (uint64_t)d->kv_cap + (uint64_t)d->prefix_len;
-    if (total_kv_needed > total_kv_cap) return -2;
+    if (d->sliding_window > 0u && d->prefix_len == 0u) {
+        if (d->kv_cap < d->sliding_window) return -2;
+    } else if (total_kv_needed > total_kv_cap) {
+        return -2;
+    }
     if (d->gate_buf) {
         if ((d->S > 1u && d->gate_row_stride == 0u) ||
             (d->n_heads > 1u && d->gate_head_stride == 0u)) {
@@ -198,8 +202,10 @@ int dmlx_prefill_attn_encode(
     [enc setBuffer:(__bridge id<MTLBuffer>)d->out_buf offset:d->out_off atIndex:6];
     [enc setBytes:&p length:sizeof(p) atIndex:7];
 
-    MTLSize grid = MTLSizeMake(d->n_kv_heads, (d->S + 7u) / 8u, 1);
-    MTLSize tg = MTLSizeMake(gqa_ratio * 32u, 1, 1);
+    const uint32_t sg_per_tg = (gqa_ratio < 8u) ? gqa_ratio : 8u;
+    const uint32_t sg_groups = (gqa_ratio + 7u) / 8u;
+    MTLSize grid = MTLSizeMake((NSUInteger)d->n_kv_heads * (NSUInteger)sg_groups, (d->S + 7u) / 8u, 1);
+    MTLSize tg = MTLSizeMake(sg_per_tg * 32u, 1, 1);
     [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
     return 0;
 }
