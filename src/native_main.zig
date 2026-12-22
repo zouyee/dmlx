@@ -24,6 +24,7 @@ const vit_ane = @import("vision/vit_ane.zig");
 const qwen_vit_native = @import("vision/qwen_vit_native.zig");
 const inkling2_vit_native = @import("vision/inkling2_vit_native.zig");
 const muse_vision_native = @import("models/muse_glimmer/vision_native.zig");
+const qwen4_native = @import("models/qwen4/native_runner.zig");
 const qwen38_native = @import("models/qwen38/native_runner.zig");
 const qwen3_omni_native = @import("models/qwen3_omni/native_runner.zig");
 const inkling2_native = @import("models/inkling2/native_runner.zig");
@@ -74,7 +75,7 @@ fn printUsage() void {
         \\
         \\Commands:
         \\  dmlx-native doctor
-        \\  dmlx-native chat --model <path> --prompt <text> [--max-tokens <n>] [--vit-ane] [--no-vit-ane] [--raw]
+        \\  dmlx-native chat --model <path> --prompt <text> [--max-tokens <n>] [--qsa-topk 512|1024|2048] [--vit-ane] [--no-vit-ane] [--raw]
         \\  dmlx-native --version
         \\
     , .{build_options.version});
@@ -96,7 +97,7 @@ fn runDoctor() !void {
         \\  CoreAI ANE mode:   {s} (available={}, vit_ane_enabled={})
         \\  KV Quant policy:   {d}-bit (gs={d}, source={s})
         \\  MoE 19GB policy:   {s} (pin_routed_experts={}, auto_lrfu_mb={d})
-        \\  Native runners:    qwen3_5, qwen3_omni_moe, inkling2_loop, muse_glimmer
+        \\  Native runners:    qwen4_moe, qwen3_5, qwen3_omni_moe, inkling2_loop, muse_glimmer
         \\
     , .{
         build_options.version,
@@ -116,6 +117,8 @@ fn runDoctor() !void {
 }
 
 fn detectArch(config_json: []const u8) []const u8 {
+    if (std.mem.indexOf(u8, config_json, "\"Qwen4MoeForConditionalGeneration\"") != null or
+        std.mem.indexOf(u8, config_json, "\"qwen4_moe\"") != null) return "qwen4_moe";
     if (std.mem.indexOf(u8, config_json, "\"Qwen3OmniMoeForConditionalGeneration\"") != null or
         std.mem.indexOf(u8, config_json, "\"qwen3_omni_moe\"") != null) return "qwen3_omni_moe";
     if (std.mem.indexOf(u8, config_json, "\"MuseGlimmerForConditionalGeneration\"") != null or
@@ -196,6 +199,10 @@ fn runNativeChat(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]con
             prompt = val;
         } else if (std.mem.eql(u8, flag, "--max-tokens")) {
             max_tokens = try std.fmt.parseInt(usize, val, 10);
+        } else if (std.mem.eql(u8, flag, "--qsa-topk")) {
+            const k = std.fmt.parseInt(u32, val, 10) catch return error.InvalidArgument;
+            if (k != 512 and k != 1024 and k != 2048) return error.InvalidArgument;
+            runtime_config.setQsaTopkOverride(k);
         } else {
             std.log.err("Unknown flag for dmlx-native chat: {s}", .{flag});
             return error.UnknownFlag;
@@ -238,7 +245,33 @@ fn runNativeChat(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]con
     var generated = std.ArrayList(u32).empty;
     defer generated.deinit(allocator);
 
-    if (std.mem.eql(u8, arch, "qwen3_5")) {
+    if (std.mem.eql(u8, arch, "qwen4_moe")) {
+        const runner = try qwen4_native.Qwen4NativeRunner.init(allocator, model_path, null);
+        defer runner.deinit();
+        const stops = [_]u32{ 248046, 248044 };
+        if (max_tokens > 0) {
+            var next_tok = try runner.prefillSlot(0, prompt_tokens);
+            if (!isStopToken(next_tok, &stops)) {
+                try generated.append(allocator, next_tok);
+                while (generated.items.len < max_tokens) {
+                    var out_buf: [8]u32 = undefined;
+                    const n = try runner.stepSpeculative(next_tok, &out_buf);
+                    if (n == 0) break;
+                    var hit_stop = false;
+                    for (out_buf[0..n]) |t| {
+                        if (isStopToken(t, &stops)) {
+                            hit_stop = true;
+                            break;
+                        }
+                        if (generated.items.len >= max_tokens) break;
+                        try generated.append(allocator, t);
+                        next_tok = t;
+                    }
+                    if (hit_stop) break;
+                }
+            }
+        }
+    } else if (std.mem.eql(u8, arch, "qwen3_5")) {
         const runner = try qwen38_native.Qwen38NativeRunner.init(allocator, cfg_json, model_path);
         defer runner.deinit();
         const fallback_stops = [_]u32{ 248046, 248044 };

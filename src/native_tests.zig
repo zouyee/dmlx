@@ -13,6 +13,8 @@ const std = @import("std");
 test {
     _ = @import("runtime_config.zig");
     _ = @import("cli_flags.zig");
+    _ = @import("audio/vad.zig");
+    _ = @import("audio/audio_plugin_client.zig");
     _ = @import("metal_infer/metal_runtime.zig");
     _ = @import("metal_infer/gpu_keepalive.zig");
     _ = @import("models/common/expert_residency.zig");

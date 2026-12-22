@@ -5,16 +5,7 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
-const c = @import("mlx").c;
-const array_mod = @import("mlx").array;
-const ops = @import("mlx").ops;
-const shape_mod = @import("mlx").shape;
-const reduce_mod = @import("mlx").reduce;
-const safetensors_reader = @import("mlx").safetensors_reader;
-const gpu_lock = @import("../gpu_lock.zig");
-
-const Array = array_mod.Array;
-const EagerContext = ops.EagerContext;
+const native_st = @import("../native_loader/safetensors.zig");
 
 pub const VadEvent = enum {
     none,
@@ -271,91 +262,187 @@ pub const EnergyVad = struct {
     }
 };
 
-/// Native MLX Silero VAD v6 (16 kHz branch: 512-sample chunks + 64-sample context).
-/// Mirrors sglang-omni `silero_vad.cpp`: STFT conv1d -> magnitude -> 4x ReLU Conv1d
-/// -> 128-dim LSTM -> final_conv -> sigmoid speech probability.
+const CpuTensor = struct {
+    data: []f32,
+    shape: [3]usize,
+    ndim: usize,
+
+    fn deinit(self: *CpuTensor, allocator: std.mem.Allocator) void {
+        allocator.free(self.data);
+        self.data = &.{};
+    }
+};
+
+fn loadCpuTensor(allocator: std.mem.Allocator, index: *const native_st.TensorIndex, short_name: []const u8) !CpuTensor {
+    var buf: [128]u8 = undefined;
+    const full = try std.fmt.bufPrint(&buf, "vad_16k.{s}", .{short_name});
+    const name: []const u8 = if (index.get(full) != null)
+        full
+    else if (index.get(short_name) != null)
+        short_name
+    else
+        return error.MissingTensor;
+
+    const info = index.get(name) orelse return error.MissingTensor;
+    if (info.shape.len == 0 or info.shape.len > 3) return error.InvalidTensorShape;
+    var shape: [3]usize = .{ 1, 1, 1 };
+    for (info.shape, 0..) |dim, i| {
+        if (dim == 0) return error.InvalidTensorShape;
+        shape[i] = @intCast(dim);
+    }
+
+    const n_elems: usize = @intCast(info.n_elems);
+    const data = try allocator.alloc(f32, n_elems);
+    errdefer allocator.free(data);
+    try index.loadAsF32Into(null, name, data, allocator);
+    return .{
+        .data = data,
+        .shape = shape,
+        .ndim = info.shape.len,
+    };
+}
+
+fn conv1dCpu(
+    allocator: std.mem.Allocator,
+    x: []const f32,
+    l_in: usize,
+    c_in: usize,
+    w: *const CpuTensor,
+    b: ?[]const f32,
+    stride: usize,
+    pad: usize,
+    apply_relu: bool,
+) !struct { data: []f32, l_out: usize, c_out: usize } {
+    if (w.ndim != 3 or w.shape[2] != c_in or stride == 0) return error.InvalidTensorShape;
+    const c_out = w.shape[0];
+    const k_len = w.shape[1];
+    const x_needed = std.math.mul(usize, l_in, c_in) catch return error.InvalidTensorShape;
+    const ck = std.math.mul(usize, c_out, k_len) catch return error.InvalidTensorShape;
+    const w_needed = std.math.mul(usize, ck, c_in) catch return error.InvalidTensorShape;
+    if (x.len < x_needed or w.data.len < w_needed) return error.InvalidTensorShape;
+    if (b) |bias| {
+        if (bias.len != c_out) return error.InvalidTensorShape;
+    }
+    const two_pad = std.math.mul(usize, 2, pad) catch return error.InvalidTensorShape;
+    const padded = std.math.add(usize, l_in, two_pad) catch return error.InvalidTensorShape;
+    if (padded < k_len) return error.InvalidTensorShape;
+    const l_out = (padded - k_len) / stride + 1;
+
+    const out = try allocator.alloc(f32, l_out * c_out);
+    errdefer allocator.free(out);
+
+    for (0..l_out) |t_out| {
+        const base_in: isize = @as(isize, @intCast(t_out * stride)) - @as(isize, @intCast(pad));
+        for (0..c_out) |oc| {
+            var acc: f32 = if (b) |bias| bias[oc] else 0.0;
+            const w_oc_base = oc * k_len * c_in;
+            for (0..k_len) |k| {
+                const t_in = base_in + @as(isize, @intCast(k));
+                if (t_in < 0 or t_in >= @as(isize, @intCast(l_in))) continue;
+                const x_row = x[@as(usize, @intCast(t_in)) * c_in ..][0..c_in];
+                const w_row = w.data[w_oc_base + k * c_in ..][0..c_in];
+                for (0..c_in) |ic| {
+                    acc += x_row[ic] * w_row[ic];
+                }
+            }
+            if (apply_relu and acc < 0.0) acc = 0.0;
+            out[t_out * c_out + oc] = acc;
+        }
+    }
+    return .{ .data = out, .l_out = l_out, .c_out = c_out };
+}
+
+inline fn sigmoidF32(x: f32) f32 {
+    if (!std.math.isFinite(x)) return if (std.math.isNan(x)) 0.5 else if (x > 0.0) 1.0 else 0.0;
+    const clamped = std.math.clamp(x, -88.0, 88.0);
+    return 1.0 / (1.0 + @exp(-clamped));
+}
+
+/// Zero-MLX pure CPU Silero VAD v6 (16 kHz branch: 512-sample chunks + 64-sample context).
+/// Runs entirely on CPU without MLX or `gpu_lock` (~0.05 ms/chunk on Apple Silicon).
 pub const SileroVad = struct {
     pub const sample_rate: u32 = 16000;
     pub const chunk_samples: usize = 512;
     pub const context_samples: usize = 64;
-    pub const lstm_hidden: i32 = 128;
+    pub const lstm_hidden: usize = 128;
 
     allocator: std.mem.Allocator,
-    ctx: EagerContext,
-    stft_w: Array,
-    conv1_w: Array,
-    conv1_b: Array,
-    conv2_w: Array,
-    conv2_b: Array,
-    conv3_w: Array,
-    conv3_b: Array,
-    conv4_w: Array,
-    conv4_b: Array,
-    lstm_wx_t: Array,
-    lstm_wh_t: Array,
-    lstm_bias: Array,
-    final_w: Array,
-    final_b: Array,
+    stft_w: CpuTensor,
+    conv1_w: CpuTensor,
+    conv1_b: CpuTensor,
+    conv2_w: CpuTensor,
+    conv2_b: CpuTensor,
+    conv3_w: CpuTensor,
+    conv3_b: CpuTensor,
+    conv4_w: CpuTensor,
+    conv4_b: CpuTensor,
+    lstm_wx: CpuTensor, // [4*128, C4]
+    lstm_wh: CpuTensor, // [4*128, 128]
+    lstm_bias: CpuTensor, // [4*128]
+    final_w: CpuTensor, // [1, 1, 128]
+    final_b: CpuTensor, // [1]
 
-    hop_length: i32 = 128,
+    hop_length: usize = 128,
     pad: usize = 64,
-    cutoff: i32 = 129,
+    cutoff: usize = 129,
 
     // Streaming recurrent state across 512-sample chunks
-    hidden: ?Array = null,
-    cell: ?Array = null,
+    hidden: [lstm_hidden]f32 = .{0.0} ** lstm_hidden,
+    cell: [lstm_hidden]f32 = .{0.0} ** lstm_hidden,
     context: [context_samples]f32 = .{0.0} ** context_samples,
     pending_16k: std.ArrayList(f32) = .empty,
 
-    fn loadWeight(index: *safetensors_reader.TensorIndex, short_name: []const u8) !Array {
-        var buf: [128]u8 = undefined;
-        const full = try std.fmt.bufPrint(&buf, "vad_16k.{s}", .{short_name});
-        if (index.contains(full)) return index.loadTensor(full);
-        if (index.contains(short_name)) return index.loadTensor(short_name);
-        return error.MissingTensor;
-    }
-
-    pub fn load(allocator: std.mem.Allocator, ctx: EagerContext, model_dir: []const u8) !SileroVad {
-        var index = try safetensors_reader.loadOrBuildIndex(allocator, model_dir);
+    pub fn load(allocator: std.mem.Allocator, model_path: []const u8) !SileroVad {
+        var index = if (std.mem.endsWith(u8, model_path, ".safetensors")) blk: {
+            var idx = native_st.TensorIndex.init(allocator);
+            errdefer idx.deinit();
+            try idx.addShard(model_path);
+            break :blk idx;
+        } else try native_st.buildIndex(allocator, model_path);
         defer index.deinit();
 
-        var stft_w = try loadWeight(&index, "stft_conv.weight");
-        errdefer stft_w.deinit();
-        var conv1_w = try loadWeight(&index, "conv1.weight");
-        errdefer conv1_w.deinit();
-        var conv1_b = try loadWeight(&index, "conv1.bias");
-        errdefer conv1_b.deinit();
-        var conv2_w = try loadWeight(&index, "conv2.weight");
-        errdefer conv2_w.deinit();
-        var conv2_b = try loadWeight(&index, "conv2.bias");
-        errdefer conv2_b.deinit();
-        var conv3_w = try loadWeight(&index, "conv3.weight");
-        errdefer conv3_w.deinit();
-        var conv3_b = try loadWeight(&index, "conv3.bias");
-        errdefer conv3_b.deinit();
-        var conv4_w = try loadWeight(&index, "conv4.weight");
-        errdefer conv4_w.deinit();
-        var conv4_b = try loadWeight(&index, "conv4.bias");
-        errdefer conv4_b.deinit();
+        var stft_w = try loadCpuTensor(allocator, &index, "stft_conv.weight");
+        errdefer stft_w.deinit(allocator);
+        var conv1_w = try loadCpuTensor(allocator, &index, "conv1.weight");
+        errdefer conv1_w.deinit(allocator);
+        var conv1_b = try loadCpuTensor(allocator, &index, "conv1.bias");
+        errdefer conv1_b.deinit(allocator);
+        var conv2_w = try loadCpuTensor(allocator, &index, "conv2.weight");
+        errdefer conv2_w.deinit(allocator);
+        var conv2_b = try loadCpuTensor(allocator, &index, "conv2.bias");
+        errdefer conv2_b.deinit(allocator);
+        var conv3_w = try loadCpuTensor(allocator, &index, "conv3.weight");
+        errdefer conv3_w.deinit(allocator);
+        var conv3_b = try loadCpuTensor(allocator, &index, "conv3.bias");
+        errdefer conv3_b.deinit(allocator);
+        var conv4_w = try loadCpuTensor(allocator, &index, "conv4.weight");
+        errdefer conv4_w.deinit(allocator);
+        var conv4_b = try loadCpuTensor(allocator, &index, "conv4.bias");
+        errdefer conv4_b.deinit(allocator);
 
-        var wx = try loadWeight(&index, "lstm.Wx");
-        defer wx.deinit();
-        var lstm_wx_t = try ops.transpose(ctx, wx);
-        errdefer lstm_wx_t.deinit();
-        var wh = try loadWeight(&index, "lstm.Wh");
-        defer wh.deinit();
-        var lstm_wh_t = try ops.transpose(ctx, wh);
-        errdefer lstm_wh_t.deinit();
-        var lstm_bias = try loadWeight(&index, "lstm.bias");
-        errdefer lstm_bias.deinit();
+        var lstm_wx = try loadCpuTensor(allocator, &index, "lstm.Wx");
+        errdefer lstm_wx.deinit(allocator);
+        var lstm_wh = try loadCpuTensor(allocator, &index, "lstm.Wh");
+        errdefer lstm_wh.deinit(allocator);
+        var lstm_bias = try loadCpuTensor(allocator, &index, "lstm.bias");
+        errdefer lstm_bias.deinit(allocator);
 
-        var final_w = try loadWeight(&index, "final_conv.weight");
-        errdefer final_w.deinit();
-        const final_b = try loadWeight(&index, "final_conv.bias");
+        var final_w = try loadCpuTensor(allocator, &index, "final_conv.weight");
+        errdefer final_w.deinit(allocator);
+        var final_b = try loadCpuTensor(allocator, &index, "final_conv.bias");
+        errdefer final_b.deinit(allocator);
+
+        if (lstm_wx.ndim != 2 or lstm_wx.shape[0] != 4 * lstm_hidden or
+            lstm_wh.ndim != 2 or lstm_wh.shape[0] != 4 * lstm_hidden or lstm_wh.shape[1] != lstm_hidden or
+            lstm_bias.data.len != 4 * lstm_hidden or
+            final_w.ndim != 3 or final_w.shape[0] != 1 or final_w.shape[2] != lstm_hidden or
+            final_b.data.len != 1)
+        {
+            return error.InvalidTensorShape;
+        }
 
         return .{
             .allocator = allocator,
-            .ctx = ctx,
             .stft_w = stft_w,
             .conv1_w = conv1_w,
             .conv1_b = conv1_b,
@@ -365,8 +452,8 @@ pub const SileroVad = struct {
             .conv3_b = conv3_b,
             .conv4_w = conv4_w,
             .conv4_b = conv4_b,
-            .lstm_wx_t = lstm_wx_t,
-            .lstm_wh_t = lstm_wh_t,
+            .lstm_wx = lstm_wx,
+            .lstm_wh = lstm_wh,
             .lstm_bias = lstm_bias,
             .final_w = final_w,
             .final_b = final_b,
@@ -376,53 +463,32 @@ pub const SileroVad = struct {
     pub fn deinit(self: *SileroVad) void {
         self.reset();
         self.pending_16k.deinit(self.allocator);
-        self.stft_w.deinit();
-        self.conv1_w.deinit();
-        self.conv1_b.deinit();
-        self.conv2_w.deinit();
-        self.conv2_b.deinit();
-        self.conv3_w.deinit();
-        self.conv3_b.deinit();
-        self.conv4_w.deinit();
-        self.conv4_b.deinit();
-        self.lstm_wx_t.deinit();
-        self.lstm_wh_t.deinit();
-        self.lstm_bias.deinit();
-        self.final_w.deinit();
-        self.final_b.deinit();
+        self.stft_w.deinit(self.allocator);
+        self.conv1_w.deinit(self.allocator);
+        self.conv1_b.deinit(self.allocator);
+        self.conv2_w.deinit(self.allocator);
+        self.conv2_b.deinit(self.allocator);
+        self.conv3_w.deinit(self.allocator);
+        self.conv3_b.deinit(self.allocator);
+        self.conv4_w.deinit(self.allocator);
+        self.conv4_b.deinit(self.allocator);
+        self.lstm_wx.deinit(self.allocator);
+        self.lstm_wh.deinit(self.allocator);
+        self.lstm_bias.deinit(self.allocator);
+        self.final_w.deinit(self.allocator);
+        self.final_b.deinit(self.allocator);
     }
 
     pub fn reset(self: *SileroVad) void {
-        if (self.hidden) |*h| {
-            h.deinit();
-            self.hidden = null;
-        }
-        if (self.cell) |*cl| {
-            cl.deinit();
-            self.cell = null;
-        }
+        @memset(&self.hidden, 0.0);
+        @memset(&self.cell, 0.0);
         @memset(&self.context, 0.0);
         self.pending_16k.clearRetainingCapacity();
     }
 
-    fn conv1dBiasRelu(ctx: EagerContext, x: Array, w: Array, b: Array, stride: c_int, pad: c_int, apply_relu: bool) !Array {
-        var raw = c.c.mlx_array_new();
-        try c.check(c.c.mlx_conv1d(&raw, x.inner, w.inner, stride, pad, 1, 1, ctx.stream.inner));
-        var conv = Array.fromHandle(raw);
-        defer conv.deinit();
-        var added = try ops.add(ctx, conv, b);
-        if (!apply_relu) return added;
-        defer added.deinit();
-        var zero = try Array.scalar(ctx.allocator, f32, 0.0);
-        defer zero.deinit();
-        var out_raw = c.c.mlx_array_new();
-        try c.check(c.c.mlx_maximum(&out_raw, added.inner, zero.inner, ctx.stream.inner));
-        return Array.fromHandle(out_raw);
-    }
-
     /// Compute speech probability [0, 1] for one 512-sample 16 kHz chunk and advance LSTM state.
     pub fn predictChunk16k(self: *SileroVad, samples_512: *const [chunk_samples]f32) !f32 {
-        const ctx = self.ctx;
+        if (self.pad > 64) return error.InvalidTensorShape;
         const win_len = context_samples + chunk_samples; // 576
         var win: [win_len + 64]f32 = undefined;
         @memcpy(win[0..context_samples], &self.context);
@@ -433,199 +499,106 @@ pub const SileroVad = struct {
         }
         @memcpy(&self.context, samples_512[chunk_samples - context_samples ..]);
 
-        var x = try Array.fromData(self.allocator, f32, win[0 .. win_len + self.pad], &[_]i32{ 1, @intCast(win_len + self.pad), 1 });
-        defer x.deinit();
+        const stft = try conv1dCpu(self.allocator, win[0 .. win_len + self.pad], win_len + self.pad, 1, &self.stft_w, null, self.hop_length, 0, false);
+        defer self.allocator.free(stft.data);
+        if (stft.c_out < self.cutoff * 2) return error.InvalidTensorShape;
 
-        var stft_raw = c.c.mlx_array_new();
-        try c.check(c.c.mlx_conv1d(&stft_raw, x.inner, self.stft_w.inner, self.hop_length, 0, 1, 1, ctx.stream.inner));
-        var stft = Array.fromHandle(stft_raw);
-        defer stft.deinit();
-
-        const frames = stft.shape()[1];
-        var real = try shape_mod.slice(ctx, stft, &[_]i32{ 0, 0, 0 }, &[_]i32{ 1, frames, self.cutoff }, &[_]i32{ 1, 1, 1 });
-        defer real.deinit();
-        var imag = try shape_mod.slice(ctx, stft, &[_]i32{ 0, 0, self.cutoff }, &[_]i32{ 1, frames, self.cutoff * 2 }, &[_]i32{ 1, 1, 1 });
-        defer imag.deinit();
-
-        var re2 = try ops.multiply(ctx, real, real);
-        defer re2.deinit();
-        var im2 = try ops.multiply(ctx, imag, imag);
-        defer im2.deinit();
-        var mag2 = try ops.add(ctx, re2, im2);
-        defer mag2.deinit();
-        var mag_raw = c.c.mlx_array_new();
-        try c.check(c.c.mlx_sqrt(&mag_raw, mag2.inner, ctx.stream.inner));
-        var mag = Array.fromHandle(mag_raw);
-        defer mag.deinit();
-
-        var c1 = try conv1dBiasRelu(ctx, mag, self.conv1_w, self.conv1_b, 1, 1, true);
-        defer c1.deinit();
-        var c2 = try conv1dBiasRelu(ctx, c1, self.conv2_w, self.conv2_b, 2, 1, true);
-        defer c2.deinit();
-        var c3 = try conv1dBiasRelu(ctx, c2, self.conv3_w, self.conv3_b, 2, 1, true);
-        defer c3.deinit();
-        var c4 = try conv1dBiasRelu(ctx, c3, self.conv4_w, self.conv4_b, 1, 1, true);
-        defer c4.deinit();
-
-        const steps: usize = @intCast(c4.shape()[1]);
-        const c4_2d = try ops.reshape(ctx, c4, &[_]i32{ @intCast(steps), c4.shape()[2] });
-        defer c4_2d.deinit();
-        var x_proj = try ops.matmul(ctx, c4_2d, self.lstm_wx_t);
-        defer x_proj.deinit();
-        var gates_all = try ops.add(ctx, x_proj, self.lstm_bias);
-        defer gates_all.deinit();
-
-        var h_steps = try self.allocator.alloc(Array, steps);
-        var built_steps: usize = 0;
-        defer {
-            for (h_steps[0..built_steps]) |*hs| hs.deinit();
-            self.allocator.free(h_steps);
+        const frames = stft.l_out;
+        const mag = try self.allocator.alloc(f32, frames * self.cutoff);
+        defer self.allocator.free(mag);
+        for (0..frames) |t| {
+            const row = stft.data[t * stft.c_out ..];
+            const dst = mag[t * self.cutoff ..];
+            for (0..self.cutoff) |f| {
+                const re = row[f];
+                const im = row[self.cutoff + f];
+                dst[f] = @sqrt(re * re + im * im);
+            }
         }
 
+        const c1 = try conv1dCpu(self.allocator, mag, frames, self.cutoff, &self.conv1_w, self.conv1_b.data, 1, 1, true);
+        defer self.allocator.free(c1.data);
+        const c2 = try conv1dCpu(self.allocator, c1.data, c1.l_out, c1.c_out, &self.conv2_w, self.conv2_b.data, 2, 1, true);
+        defer self.allocator.free(c2.data);
+        const c3 = try conv1dCpu(self.allocator, c2.data, c2.l_out, c2.c_out, &self.conv3_w, self.conv3_b.data, 2, 1, true);
+        defer self.allocator.free(c3.data);
+        const c4 = try conv1dCpu(self.allocator, c3.data, c3.l_out, c3.c_out, &self.conv4_w, self.conv4_b.data, 1, 1, true);
+        defer self.allocator.free(c4.data);
+
+        const steps = c4.l_out;
+        const c4_dim = c4.c_out;
+        if (steps == 0 or c4_dim != self.lstm_wx.shape[1]) return error.InvalidTensorShape;
+
+        const h_relu = try self.allocator.alloc(f32, steps * lstm_hidden);
+        defer self.allocator.free(h_relu);
+
+        var gates: [4 * lstm_hidden]f32 = undefined;
         for (0..steps) |step| {
-            var g_step = try shape_mod.slice(ctx, gates_all, &[_]i32{ @intCast(step), 0 }, &[_]i32{ @intCast(step + 1), 4 * lstm_hidden }, &[_]i32{ 1, 1 });
-            defer g_step.deinit();
-
-            var g_tot: Array = undefined;
-            if (self.hidden) |h_prev| {
-                var h_proj = try ops.matmul(ctx, h_prev, self.lstm_wh_t);
-                defer h_proj.deinit();
-                g_tot = try ops.add(ctx, g_step, h_proj);
-            } else {
-                g_tot = try ops.reshape(ctx, g_step, &[_]i32{ 1, 4 * lstm_hidden });
+            const x_step = c4.data[step * c4_dim ..][0..c4_dim];
+            for (0..4 * lstm_hidden) |g| {
+                var acc = self.lstm_bias.data[g];
+                const wx_row = self.lstm_wx.data[g * c4_dim ..][0..c4_dim];
+                for (0..c4_dim) |j| acc += wx_row[j] * x_step[j];
+                const wh_row = self.lstm_wh.data[g * lstm_hidden ..][0..lstm_hidden];
+                for (0..lstm_hidden) |j| acc += wh_row[j] * self.hidden[j];
+                gates[g] = acc;
             }
-            defer g_tot.deinit();
-
-            var gi_raw = try shape_mod.slice(ctx, g_tot, &[_]i32{ 0, 0 }, &[_]i32{ 1, lstm_hidden }, &[_]i32{ 1, 1 });
-            defer gi_raw.deinit();
-            var gf_raw = try shape_mod.slice(ctx, g_tot, &[_]i32{ 0, lstm_hidden }, &[_]i32{ 1, 2 * lstm_hidden }, &[_]i32{ 1, 1 });
-            defer gf_raw.deinit();
-            var gg_raw = try shape_mod.slice(ctx, g_tot, &[_]i32{ 0, 2 * lstm_hidden }, &[_]i32{ 1, 3 * lstm_hidden }, &[_]i32{ 1, 1 });
-            defer gg_raw.deinit();
-            var go_raw = try shape_mod.slice(ctx, g_tot, &[_]i32{ 0, 3 * lstm_hidden }, &[_]i32{ 1, 4 * lstm_hidden }, &[_]i32{ 1, 1 });
-            defer go_raw.deinit();
-
-            var ig_h = c.c.mlx_array_new();
-            try c.check(c.c.mlx_sigmoid(&ig_h, gi_raw.inner, ctx.stream.inner));
-            var ig = Array.fromHandle(ig_h);
-            defer ig.deinit();
-
-            var fg_h = c.c.mlx_array_new();
-            try c.check(c.c.mlx_sigmoid(&fg_h, gf_raw.inner, ctx.stream.inner));
-            var fg = Array.fromHandle(fg_h);
-            defer fg.deinit();
-
-            var gg_h = c.c.mlx_array_new();
-            try c.check(c.c.mlx_tanh(&gg_h, gg_raw.inner, ctx.stream.inner));
-            var gg = Array.fromHandle(gg_h);
-            defer gg.deinit();
-
-            var og_h = c.c.mlx_array_new();
-            try c.check(c.c.mlx_sigmoid(&og_h, go_raw.inner, ctx.stream.inner));
-            var og = Array.fromHandle(og_h);
-            defer og.deinit();
-
-            var ig_gg = try ops.multiply(ctx, ig, gg);
-            defer ig_gg.deinit();
-
-            var c_new: Array = undefined;
-            if (self.cell) |c_prev| {
-                var fg_c = try ops.multiply(ctx, fg, c_prev);
-                defer fg_c.deinit();
-                c_new = try ops.add(ctx, fg_c, ig_gg);
-            } else {
-                c_new = try ops.reshape(ctx, ig_gg, &[_]i32{ 1, lstm_hidden });
+            for (0..lstm_hidden) |j| {
+                const ig = sigmoidF32(gates[j]);
+                const fg = sigmoidF32(gates[lstm_hidden + j]);
+                const gg = std.math.tanh(gates[2 * lstm_hidden + j]);
+                const og = sigmoidF32(gates[3 * lstm_hidden + j]);
+                const c_new = fg * self.cell[j] + ig * gg;
+                const h_new = og * std.math.tanh(c_new);
+                self.cell[j] = c_new;
+                self.hidden[j] = h_new;
+                h_relu[step * lstm_hidden + j] = if (h_new > 0.0) h_new else 0.0;
             }
-            errdefer c_new.deinit();
-
-            var tc_h = c.c.mlx_array_new();
-            try c.check(c.c.mlx_tanh(&tc_h, c_new.inner, ctx.stream.inner));
-            var tc = Array.fromHandle(tc_h);
-            defer tc.deinit();
-
-            var h_new = try ops.multiply(ctx, og, tc);
-            errdefer h_new.deinit();
-
-            if (self.hidden) |*old_h| old_h.deinit();
-            if (self.cell) |*old_c| old_c.deinit();
-            self.hidden = h_new;
-            self.cell = c_new;
-            h_steps[step] = try ops.reshape(ctx, h_new, &[_]i32{ 1, lstm_hidden });
-            built_steps += 1;
         }
 
-        var h_cat = try shape_mod.concatenateAxis(ctx, h_steps, 0);
-        defer h_cat.deinit();
-        var zero = try Array.scalar(ctx.allocator, f32, 0.0);
-        defer zero.deinit();
-        var h_relu_raw = c.c.mlx_array_new();
-        try c.check(c.c.mlx_maximum(&h_relu_raw, h_cat.inner, zero.inner, ctx.stream.inner));
-        var h_relu = Array.fromHandle(h_relu_raw);
-        defer h_relu.deinit();
+        const final_lin = try conv1dCpu(self.allocator, h_relu, steps, lstm_hidden, &self.final_w, self.final_b.data, 1, 0, false);
+        defer self.allocator.free(final_lin.data);
+        if (final_lin.data.len == 0) return error.InvalidTensorShape;
 
-        var h_3d = try ops.reshape(ctx, h_relu, &[_]i32{ 1, @intCast(steps), lstm_hidden });
-        defer h_3d.deinit();
-        var final_lin = try conv1dBiasRelu(ctx, h_3d, self.final_w, self.final_b, 1, 0, false);
-        defer final_lin.deinit();
-
-        var prob_raw = c.c.mlx_array_new();
-        try c.check(c.c.mlx_sigmoid(&prob_raw, final_lin.inner, ctx.stream.inner));
-        var prob_arr = Array.fromHandle(prob_raw);
-        defer prob_arr.deinit();
-
-        var mean_prob = try reduce_mod.mean(ctx, prob_arr, false);
-        defer mean_prob.deinit();
-
-        const ev = c.c.mlx_vector_array_new();
-        defer _ = c.c.mlx_vector_array_free(ev);
-        _ = c.c.mlx_vector_array_append_value(ev, mean_prob.inner);
-        if (self.hidden) |h| _ = c.c.mlx_vector_array_append_value(ev, h.inner);
-        if (self.cell) |cl| _ = c.c.mlx_vector_array_append_value(ev, cl.inner);
-        try c.check(c.c.mlx_eval(ev));
-
-        const p_ptr: *const f32 = @ptrCast(@alignCast(c.c.mlx_array_data_uint8(mean_prob.inner)));
-        return p_ptr.*;
+        var prob_sum: f32 = 0.0;
+        for (final_lin.data) |v| {
+            prob_sum += sigmoidF32(v);
+        }
+        return prob_sum / @as(f32, @floatFromInt(final_lin.data.len));
     }
 };
 
-/// Unified VAD controller: uses native MLX Silero VAD v6 when weights are loaded,
+/// Unified VAD controller: uses pure CPU Silero VAD v6 when weights are loaded,
 /// automatically falling back to EnergyVad when Silero weights are unavailable.
 pub const VoiceActivityDetector = struct {
     energy: EnergyVad = .{},
     silero: ?SileroVad = null,
 
-    pub fn init(allocator: std.mem.Allocator, ctx: ?EagerContext, cfg: VadConfig, silero_dir: ?[]const u8) VoiceActivityDetector {
+    pub fn init(allocator: std.mem.Allocator, cfg: VadConfig, silero_dir: ?[]const u8) VoiceActivityDetector {
         var det = VoiceActivityDetector{ .energy = .{ .cfg = cfg } };
-        if (ctx) |c_ctx| {
-            var resolved_buf: [512]u8 = undefined;
-            const dir_opt: ?[]const u8 = silero_dir orelse blk: {
-                if (std.c.getenv("DMLX_VAD_WEIGHTS")) |env_z| {
-                    const env_p = std.mem.span(env_z);
-                    if (env_p.len > 0) {
-                        if (std.mem.endsWith(u8, env_p, ".safetensors")) {
-                            break :blk std.fs.path.dirname(env_p) orelse ".";
-                        }
-                        break :blk env_p;
-                    }
+        var resolved_buf: [512]u8 = undefined;
+        const dir_opt: ?[]const u8 = silero_dir orelse blk: {
+            if (std.c.getenv("DMLX_VAD_WEIGHTS")) |env_z| {
+                const env_p = std.mem.span(env_z);
+                if (env_p.len > 0) break :blk env_p;
+            }
+            if (std.c.getenv("HOME")) |home_z| {
+                const home = std.mem.span(home_z);
+                if (std.fmt.bufPrint(&resolved_buf, "{s}/.cache/dmlx/silero_vad_v6", .{home})) |p| {
+                    break :blk p;
+                } else |err| {
+                    std.log.debug("[VAD] HOME path too long for Silero cache lookup: {}", .{err});
                 }
-                if (std.c.getenv("HOME")) |home_z| {
-                    const home = std.mem.span(home_z);
-                    if (std.fmt.bufPrint(&resolved_buf, "{s}/.cache/dmlx/silero_vad_v6", .{home})) |p| {
-                        break :blk p;
-                    } else |err| {
-                        std.log.debug("[VAD] HOME path too long for Silero cache lookup: {}", .{err});
-                    }
-                }
-                break :blk null;
-            };
-            if (dir_opt) |dir| {
-                if (SileroVad.load(allocator, c_ctx, dir)) |sv| {
-                    det.silero = sv;
-                    std.log.info("[VAD] Silero VAD v6 active from {s}", .{dir});
-                } else |_| {
-                    if (silero_dir != null or std.c.getenv("DMLX_VAD_WEIGHTS") != null) {
-                        std.log.warn("[VAD] Silero VAD weights not found in {s}; using RMS energy VAD", .{dir});
-                    }
+            }
+            break :blk null;
+        };
+        if (dir_opt) |dir| {
+            if (SileroVad.load(allocator, dir)) |sv| {
+                det.silero = sv;
+                std.log.info("[VAD] Silero VAD v6 (pure CPU) active from {s}", .{dir});
+            } else |_| {
+                if (silero_dir != null or std.c.getenv("DMLX_VAD_WEIGHTS") != null) {
+                    std.log.warn("[VAD] Silero VAD weights not found in {s}; using RMS energy VAD", .{dir});
                 }
             }
         }
@@ -661,16 +634,10 @@ pub const VoiceActivityDetector = struct {
             };
             while (s.pending_16k.items.len - consumed >= SileroVad.chunk_samples) {
                 const chunk: *const [SileroVad.chunk_samples]f32 = s.pending_16k.items[consumed..][0..SileroVad.chunk_samples];
-                const prob = blk: {
-                    gpu_lock.lock();
-                    defer gpu_lock.unlock();
-                    break :blk s.predictChunk16k(chunk) catch {
-                        // Drop buffered 16 kHz samples on GPU fallback so persistent errors
-                        // cannot accumulate unboundedly in `pending_16k`.
-                        s.pending_16k.clearRetainingCapacity();
-                        consumed = 0;
-                        return self.energy.feedPcm16(pcm16_le);
-                    };
+                const prob = s.predictChunk16k(chunk) catch {
+                    s.pending_16k.clearRetainingCapacity();
+                    consumed = 0;
+                    return self.energy.feedPcm16(pcm16_le);
                 };
                 consumed += SileroVad.chunk_samples;
 
@@ -828,4 +795,50 @@ test "EnergyVad handles sub-ms chunks without truncation and guards sample_rate=
         }
     }
     try std.testing.expect(stopped);
+}
+
+test "SileroVad pure CPU forward pass, LSTM recurrence, and reset" {
+    const allocator = std.testing.allocator;
+    const makeTensor = struct {
+        fn init(alloc: std.mem.Allocator, shape: [3]usize, ndim: usize, fill: f32) !CpuTensor {
+            const n = shape[0] * shape[1] * shape[2];
+            const buf = try alloc.alloc(f32, n);
+            @memset(buf, fill);
+            return .{ .data = buf, .shape = shape, .ndim = ndim };
+        }
+    }.init;
+
+    var sv = SileroVad{
+        .allocator = allocator,
+        .stft_w = try makeTensor(allocator, .{ 258, 256, 1 }, 3, 0.01),
+        .conv1_w = try makeTensor(allocator, .{ 128, 3, 129 }, 3, 0.005),
+        .conv1_b = try makeTensor(allocator, .{ 128, 1, 1 }, 1, 0.01),
+        .conv2_w = try makeTensor(allocator, .{ 64, 3, 128 }, 3, 0.005),
+        .conv2_b = try makeTensor(allocator, .{ 64, 1, 1 }, 1, 0.01),
+        .conv3_w = try makeTensor(allocator, .{ 64, 3, 64 }, 3, 0.005),
+        .conv3_b = try makeTensor(allocator, .{ 64, 1, 1 }, 1, 0.01),
+        .conv4_w = try makeTensor(allocator, .{ 128, 3, 64 }, 3, 0.005),
+        .conv4_b = try makeTensor(allocator, .{ 128, 1, 1 }, 1, 0.01),
+        .lstm_wx = try makeTensor(allocator, .{ 4 * SileroVad.lstm_hidden, 128, 1 }, 2, 0.01),
+        .lstm_wh = try makeTensor(allocator, .{ 4 * SileroVad.lstm_hidden, 128, 1 }, 2, 0.01),
+        .lstm_bias = try makeTensor(allocator, .{ 4 * SileroVad.lstm_hidden, 1, 1 }, 1, 0.0),
+        .final_w = try makeTensor(allocator, .{ 1, 1, 128 }, 3, 0.02),
+        .final_b = try makeTensor(allocator, .{ 1, 1, 1 }, 1, 0.0),
+    };
+    defer sv.deinit();
+
+    var chunk = [_]f32{0.0} ** SileroVad.chunk_samples;
+    for (&chunk, 0..) |*s, idx| {
+        s.* = 0.25 * @sin(@as(f32, @floatFromInt(idx)) * 0.1);
+    }
+
+    const p1 = try sv.predictChunk16k(&chunk);
+    const p2 = try sv.predictChunk16k(&chunk);
+    try std.testing.expect(std.math.isFinite(p1) and p1 > 0.0 and p1 < 1.0);
+    try std.testing.expect(std.math.isFinite(p2) and p2 > 0.0 and p2 < 1.0);
+    // Recurrent state must advance across chunks, and reset() must restore exact initial output.
+    try std.testing.expect(p2 != p1);
+    sv.reset();
+    const p1_after_reset = try sv.predictChunk16k(&chunk);
+    try std.testing.expectApproxEqAbs(p1, p1_after_reset, 1e-6);
 }

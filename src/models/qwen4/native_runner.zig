@@ -202,6 +202,10 @@ pub const Qwen4NativeRunner = struct {
         self.pending_reset = false;
         self.spec = native_spec.NativeSpecPlanner.initWithCalibration(allocator, 7, model_path);
         self.kv_quant_bits = runtime_config.defaultKvQuantBits();
+        self.ane_qkvz = null;
+        self.ane_out = null;
+        self.ane_sh = null;
+        self.ane_inited = false;
         self.extra_slots = .{ null, null, null };
         self.configureKvQuant(self.kv_quant_bits);
 

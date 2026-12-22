@@ -13,6 +13,7 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
+const build_options = @import("build_options");
 const c = @import("mlx").c;
 const array_mod = @import("mlx").array;
 const ops = @import("mlx").ops;
@@ -22,6 +23,15 @@ const reduce_mod = @import("mlx").reduce;
 const math_mod = @import("mlx").math;
 const activations = @import("mlx").activations;
 const safetensors_reader = @import("mlx").safetensors_reader;
+const MlxFdPool = if (build_options.enable_mlx)
+    safetensors_reader.FdPool
+else
+    struct {
+        pub fn init(_: std.mem.Allocator) @This() {
+            return .{};
+        }
+        pub fn deinit(_: *@This()) void {}
+    };
 const native_st = @import("../../native_loader/safetensors.zig");
 const hc_mod = @import("hc.zig");
 const unistd = @cImport({
@@ -413,7 +423,7 @@ fn preadExact(fd: c_int, buf: []u8, offset: u64) !void {
 /// Out-of-GPU `pread` store for the 16 quantized PLE n-gram tables.
 pub const PleTableStore = struct {
     allocator: std.mem.Allocator,
-    fd_pool: safetensors_reader.FdPool,
+    fd_pool: MlxFdPool,
     native_fd_pool: ?native_st.FdPool = null,
     heads: []HeadTableMeta,
     primes: []i64,
@@ -685,7 +695,7 @@ pub const PleTableStore = struct {
 
         return .{
             .allocator = allocator,
-            .fd_pool = safetensors_reader.FdPool.init(allocator),
+            .fd_pool = MlxFdPool.init(allocator),
             .native_fd_pool = native_pool,
             .heads = heads,
             .primes = primes,

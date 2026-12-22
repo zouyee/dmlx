@@ -961,11 +961,7 @@ pub fn handleRealtimeConnection(
     try ws_reader.seed(initial_bytes);
 
     var session = try RealtimeSession.init(allocator);
-    {
-        gpu_lock.lock();
-        defer gpu_lock.unlock();
-        session.vad = vad_mod.VoiceActivityDetector.init(allocator, state.ctx, .{}, null);
-    }
+    session.vad = vad_mod.VoiceActivityDetector.init(allocator, .{}, null);
     defer {
         // Join any in-flight async STT thread BEFORE `sender.deinit()` runs
         // (outer defer) so `sink` remains valid throughout its lifetime.

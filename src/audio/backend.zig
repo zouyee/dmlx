@@ -12,11 +12,13 @@
 //! STT support pluggable local neural backends via `DMLX_TTS_CMD` / `DMLX_STT_CMD`.
 
 const std = @import("std");
+const build_options = @import("build_options");
 const runtime_config = @import("../runtime_config.zig");
 const catalog = @import("../catalog.zig");
-const mel_mod = @import("mel.zig");
-const whisper_mod = @import("whisper.zig");
-const kokoro_mod = @import("kokoro.zig");
+const audio_plugin_client = @import("audio_plugin_client.zig");
+const mel_mod = if (build_options.enable_mlx) @import("mel.zig") else struct {};
+const whisper_mod = if (build_options.enable_mlx) @import("whisper.zig") else struct {};
+const kokoro_mod = if (build_options.enable_mlx) @import("kokoro.zig") else struct {};
 const kokoro_g2p = @import("kokoro_g2p.zig");
 const mlx_audio_worker = @import("mlx_audio_worker.zig");
 const pthread = std.c;
@@ -458,23 +460,44 @@ pub fn synthesize(allocator: std.mem.Allocator, io: std.Io, req: SpeechRequest) 
         return .{ .bytes = bytes, .content_type = req.format.contentType() };
     }
 
-    // Native zero-Python `mlx-zig` Kokoro-82M neural TTS (`DMLX_NATIVE_TTS_MODEL` or catalog install).
-    // Route CJK text to macOS native Mandarin TTS (`Tingting`) for natural Chinese pronunciation
-    // without espeak-ng cmn IPA distortion or GPU memory contention.
+    // Native neural Kokoro-82M TTS: prefer isolated `dmlx-audio` sidecar plugin when present,
+    // falling back to in-process MLX Kokoro only when compiled with `-Denable_mlx=true`.
+    // Route CJK text to macOS native Mandarin TTS (`Tingting`) for natural Chinese pronunciation.
     const is_cjk = kokoro_g2p.containsCjk(req.input);
     if (!is_cjk) {
         if (native_tts_dir) |model_dir| {
-            const pcm = try kokoro_mod.synthesizePcm24kCached(
+            const pcm_path = try makeTmpPath(allocator, "tts_plugin", "pcm");
+            defer {
+                deleteFileQuiet(pcm_path);
+                allocator.free(pcm_path);
+            }
+            if (audio_plugin_client.synthesizeToPcm24kFile(
                 allocator,
-                io,
                 model_dir,
                 req.input,
                 req.voice,
                 clamped_speed,
-            );
-            defer allocator.free(pcm);
-            if (pcm.len > 0) {
-                return encodePcm24kToFormat(allocator, io, pcm, req.format, cache_key);
+                pcm_path,
+            ) catch false) {
+                const pcm = try readFileAll(allocator, pcm_path, 32 * 1024 * 1024);
+                defer allocator.free(pcm);
+                if (pcm.len > 0) {
+                    return encodePcm24kToFormat(allocator, io, pcm, req.format, cache_key);
+                }
+            }
+            if (build_options.enable_mlx) {
+                const pcm = try kokoro_mod.synthesizePcm24kCached(
+                    allocator,
+                    io,
+                    model_dir,
+                    req.input,
+                    req.voice,
+                    clamped_speed,
+                );
+                defer allocator.free(pcm);
+                if (pcm.len > 0) {
+                    return encodePcm24kToFormat(allocator, io, pcm, req.format, cache_key);
+                }
             }
         }
     }
@@ -662,9 +685,12 @@ pub fn transcribe(allocator: std.mem.Allocator, io: std.Io, req: TranscribeReque
     const dur_sec: f64 = if (parseWav(req.audio_bytes)) |info| info.duration_sec else 0.0;
     const lang_in = req.language orelse "en";
 
-    // Zero-disk fast path: native mlx-c Whisper handles 16-bit WAV directly from RAM.
-    if (runtime_config.sttCmd() == null) {
-        if (parseWav(req.audio_bytes)) |info| {
+    // Zero-disk fast path: in-process MLX Whisper handles 16-bit WAV directly from RAM when
+    // no `dmlx-audio` sidecar plugin is active and MLX is enabled.
+    if (build_options.enable_mlx and runtime_config.sttCmd() == null) {
+        if (audio_plugin_client.resolvePluginBinary(allocator)) |pb| {
+            allocator.free(pb);
+        } else if (parseWav(req.audio_bytes)) |info| {
             if (info.bits_per_sample == 16) {
                 if (resolveNativeSttDir(allocator, io)) |model_dir| {
                     defer allocator.free(model_dir);
@@ -724,25 +750,71 @@ pub fn transcribe(allocator: std.mem.Allocator, io: std.Io, req: TranscribeReque
         };
     }
 
-    // Native zero-Python `mlx-c` Whisper STT (`DMLX_NATIVE_STT_MODEL` or catalog install).
+    // Native Whisper STT: prefer isolated `dmlx-audio` sidecar plugin when present,
+    // falling back to in-process MLX Whisper only when compiled with `-Denable_mlx=true`.
     if (resolveNativeSttDir(allocator, io)) |model_dir| {
         defer allocator.free(model_dir);
-        const samples_16k = try decodeAudioToMono16k(allocator, io, req.audio_bytes, in_path);
-        defer allocator.free(samples_16k);
-        const text = try whisper_mod.transcribeSamplesCached(
-            allocator,
-            io,
-            model_dir,
-            samples_16k,
-            req.language,
-            req.translate,
-        );
-        const eff_dur = if (dur_sec > 0.0) dur_sec else @as(f64, @floatFromInt(samples_16k.len)) / 16000.0;
-        return .{
-            .text = text,
-            .language = try allocator.dupe(u8, lang_in),
-            .duration_sec = eff_dur,
-        };
+        if (audio_plugin_client.resolvePluginBinary(allocator)) |pb| {
+            allocator.free(pb);
+            const is_pcm16_wav = if (parseWav(req.audio_bytes)) |info| info.bits_per_sample == 16 else false;
+            const plugin_wav_owned: ?[]u8 = if (is_pcm16_wav) null else blk: {
+                const wav16_path = try makeTmpPath(allocator, "stt_plugin_16k", "wav");
+                errdefer {
+                    deleteFileQuiet(wav16_path);
+                    allocator.free(wav16_path);
+                }
+                var conv_ok = try runOk(allocator, io, &.{
+                    "/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", in_path, wav16_path,
+                });
+                if (!conv_ok) {
+                    conv_ok = try runOk(allocator, io, &.{
+                        "ffmpeg", "-y", "-v", "error", "-i", in_path, "-ar", "16000", "-ac", "1", "-f", "wav", wav16_path,
+                    });
+                }
+                if (!conv_ok) {
+                    deleteFileQuiet(wav16_path);
+                    allocator.free(wav16_path);
+                    break :blk null;
+                }
+                break :blk wav16_path;
+            };
+            defer if (plugin_wav_owned) |p| {
+                deleteFileQuiet(p);
+                allocator.free(p);
+            };
+            const plugin_in = plugin_wav_owned orelse in_path;
+            if (audio_plugin_client.transcribeFile(
+                allocator,
+                model_dir,
+                plugin_in,
+                req.language,
+                req.translate,
+            ) catch null) |text| {
+                return .{
+                    .text = text,
+                    .language = try allocator.dupe(u8, lang_in),
+                    .duration_sec = dur_sec,
+                };
+            }
+        }
+        if (build_options.enable_mlx) {
+            const samples_16k = try decodeAudioToMono16k(allocator, io, req.audio_bytes, in_path);
+            defer allocator.free(samples_16k);
+            const text = try whisper_mod.transcribeSamplesCached(
+                allocator,
+                io,
+                model_dir,
+                samples_16k,
+                req.language,
+                req.translate,
+            );
+            const eff_dur = if (dur_sec > 0.0) dur_sec else @as(f64, @floatFromInt(samples_16k.len)) / 16000.0;
+            return .{
+                .text = text,
+                .language = try allocator.dupe(u8, lang_in),
+                .duration_sec = eff_dur,
+            };
+        }
     }
 
     // Built-in Apple Silicon neural STT via persistent `mlx-audio` worker
@@ -846,10 +918,13 @@ test "encodeWavPcm16 and parseWav round-trip accurately" {
 }
 
 test "AudioFormat.parse maps standard OpenAI formats and content types" {
+    _ = audio_plugin_client;
     _ = mlx_audio_worker;
-    _ = mel_mod;
-    _ = whisper_mod;
-    _ = kokoro_mod;
+    if (build_options.enable_mlx) {
+        _ = mel_mod;
+        _ = whisper_mod;
+        _ = kokoro_mod;
+    }
     try std.testing.expectEqual(AudioFormat.mp3, AudioFormat.parse("mp3").?);
     try std.testing.expectEqual(AudioFormat.pcm, AudioFormat.parse("pcm16").?);
     try std.testing.expectEqualStrings("audio/wav", AudioFormat.wav.contentType());
