@@ -12,6 +12,10 @@
 #include "metal_prefill_gemm.h"
 #include "metal_prefill_gemm_kernels.h"
 
+// Provided by src/runtime_config.zig (single source of truth for runtime knobs).
+// Weak so standalone C kernel tests that do not link runtime_config.zig still link.
+__attribute__((weak)) extern int dmlx_runtime_metal_mpp_enabled(void);
+
 struct DmlxPrefillGemm {
     DmlxMetalRuntime *rt;
     id<MTLDevice> dev;
@@ -74,11 +78,11 @@ static DmlxPrefillGemm *dmlx_prefill_gemm_create_impl(DmlxMetalRuntime *rt, id<M
         id<MTLComputePipelineState> pso_gather = [dev newComputePipelineStateWithFunction:fn_gather error:&err];
         if (!pso_gather) return NULL;
 
-        // Optional Metal 4 MPP BF16 GEMM (macOS 26+, fallback to simdgroup on older OS or DMLX_DISABLE_MPP=1).
+        // Optional Metal 4 MPP BF16 GEMM (macOS 26+, policy controlled by runtime_config.zig).
         id<MTLComputePipelineState> pso_bf16_mpp_f32 = nil;
         id<MTLComputePipelineState> pso_bf16_mpp_bf16 = nil;
-        const char *disable_mpp = getenv("DMLX_DISABLE_MPP");
-        if (!(disable_mpp && disable_mpp[0] != '\0' && disable_mpp[0] != '0')) {
+        const int mpp_allowed = dmlx_runtime_metal_mpp_enabled ? dmlx_runtime_metal_mpp_enabled() : 1;
+        if (mpp_allowed) {
             if (@available(macOS 26.0, *)) {
                 MTLCompileOptions *mpp_opts = [[MTLCompileOptions alloc] init];
                 mpp_opts.mathMode = MTLMathModeFast;

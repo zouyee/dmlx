@@ -215,6 +215,15 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io) !u8 {
     }
     report(.pass, "system memory guard: default warn at 92% RAM, shed at 95% (--system-mem-guard)", .{});
     report(.pass, "Metal command watchdog: {d} ms timeout (override via DMLX_METAL_TIMEOUT_MS)", .{runtime_config.metalTimeoutMs()});
+    const mpp_pol = runtime_config.metalMppPolicy();
+    if (mpp_pol.explicit) {
+        report(.info, "Metal 4 MPP prefill GEMM: {s} (explicit via {s})", .{
+            if (mpp_pol.enabled) "enabled" else "disabled",
+            mpp_pol.source,
+        });
+    } else {
+        report(.pass, "Metal 4 MPP prefill GEMM: enabled on macOS 26+ (auto; override via DMLX_METAL_MPP=0|1)", .{});
+    }
 
     std.debug.print("\n== audio & realtime ==\n", .{});
     const mlx_tts_bin = try capture(allocator, io, &.{ "which", "mlx_audio.tts.generate" });
@@ -222,22 +231,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io) !u8 {
     const mlx_stt_bin = try capture(allocator, io, &.{ "which", "mlx_audio.stt.generate" });
     defer if (mlx_stt_bin) |b| allocator.free(b);
 
-    const native_tts_dir: ?[]u8 = blk: {
-        if (runtime_config.nativeTtsModel()) |p| break :blk try allocator.dupe(u8, p);
-        if (catalog.find("kokoro-82m")) |ke| {
-            if (try catalog.installedPath(allocator, io, ke)) |p| {
-                if (catalog.isCompleteInstall(io, p, ke)) break :blk p;
-                allocator.free(p);
-            }
-        }
-        break :blk null;
-    };
-    defer if (native_tts_dir) |p| allocator.free(p);
-
     if (runtime_config.ttsCmd()) |cmd| {
         report(.pass, "TTS backend: custom command via DMLX_TTS_CMD ({s})", .{cmd});
-    } else if (native_tts_dir) |ndir| {
-        report(.pass, "TTS backend: native mlx-zig Kokoro-82M ({s}; zero-Python, 24kHz)", .{ndir});
     } else if (runtime_config.ttsModel()) |model_id| {
         if (mlx_tts_bin != null) {
             report(.pass, "TTS backend: mlx-audio neural TTS via DMLX_TTS_MODEL ({s})", .{model_id});
@@ -245,24 +240,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io) !u8 {
             report(.warn, "TTS backend: DMLX_TTS_MODEL={s} set, but mlx_audio.tts.generate not found in PATH", .{model_id});
         }
     } else {
-        report(.pass, "TTS backend: macOS in-process SpeechSynthesis (24kHz PCM16; run `dmlx pull kokoro-82m` for native neural TTS)", .{});
+        report(.pass, "TTS backend: macOS in-process SpeechSynthesis (24kHz PCM16; override via DMLX_TTS_CMD)", .{});
     }
-    const native_stt_dir: ?[]u8 = blk: {
-        if (runtime_config.nativeSttModel()) |p| break :blk try allocator.dupe(u8, p);
-        if (catalog.find("whisper-large-v3-turbo")) |we| {
-            if (try catalog.installedPath(allocator, io, we)) |p| {
-                if (catalog.isCompleteInstall(io, p, we)) break :blk p;
-                allocator.free(p);
-            }
-        }
-        break :blk null;
-    };
-    defer if (native_stt_dir) |p| allocator.free(p);
 
     if (runtime_config.sttCmd()) |cmd| {
         report(.pass, "STT backend: custom command via DMLX_STT_CMD ({s})", .{cmd});
-    } else if (native_stt_dir) |ndir| {
-        report(.pass, "STT backend: native mlx-c Whisper ({s}; zero-Python)", .{ndir});
     } else if (runtime_config.sttModel()) |model_id| {
         if (mlx_stt_bin != null) {
             report(.pass, "STT backend: mlx-audio neural STT via DMLX_STT_MODEL ({s})", .{model_id});
@@ -272,7 +254,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io) !u8 {
     } else if (runtime_config.whisperModel()) |wm| {
         report(.pass, "STT backend: whisper-cli with DMLX_WHISPER_MODEL ({s})", .{wm});
     } else {
-        report(.info, "STT backend: not installed (run: dmlx pull whisper-large-v3-turbo, or set DMLX_STT_CMD / DMLX_WHISPER_MODEL)", .{});
+        report(.info, "STT backend: external command not configured (set DMLX_STT_CMD or DMLX_WHISPER_MODEL; Qwen3-Omni uses native Metal audio)", .{});
     }
     const rt_stream_tts = runtime_config.realtimeSentenceTtsEnabled();
     report(.pass, "Realtime audio: sentence-streaming TTS={s}, chunk={d} B (~{d} ms @ 24kHz PCM16)", .{

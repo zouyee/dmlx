@@ -441,6 +441,36 @@ pub fn anePrefillEnabled() bool {
     return true;
 }
 
+pub const MetalMppPolicy = struct {
+    enabled: bool,
+    explicit: bool,
+    source: []const u8,
+};
+
+/// Single source of truth for Metal 4 MPP (`MetalPerformancePrimitives`)
+/// dense Prefill GEMM dispatch (macOS 26+).
+/// Priority: `DMLX_METAL_MPP=0|1` > `DMLX_DISABLE_MPP=1` > auto (enabled).
+pub fn metalMppPolicy() MetalMppPolicy {
+    if (envStr("DMLX_METAL_MPP")) |v| {
+        const enabled = !std.mem.eql(u8, v, "0") and !std.ascii.eqlIgnoreCase(v, "false") and !std.ascii.eqlIgnoreCase(v, "off");
+        return .{ .enabled = enabled, .explicit = true, .source = "DMLX_METAL_MPP" };
+    }
+    if (envStr("DMLX_DISABLE_MPP")) |v| {
+        if (!std.mem.eql(u8, v, "0")) {
+            return .{ .enabled = false, .explicit = true, .source = "DMLX_DISABLE_MPP" };
+        }
+    }
+    return .{ .enabled = true, .explicit = false, .source = "auto" };
+}
+
+pub fn metalMppEnabled() bool {
+    return metalMppPolicy().enabled;
+}
+
+export fn dmlx_runtime_metal_mpp_enabled() c_int {
+    return if (metalMppEnabled()) 1 else 0;
+}
+
 // ------------------------------------------------------------------
 // Tests
 // ------------------------------------------------------------------
