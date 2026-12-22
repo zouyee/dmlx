@@ -19,6 +19,7 @@
 #include "muse_glimmer_verify.h"
 
 #define MUSE_MAX_PREFILL_TOKENS 512
+#define MUSE_MAX_ANE_HALF_TOKENS 1280
 #define MUSE_MAX_LOGITS_TOKENS 16
 #define MUSE_FLASH_NSPLIT 8
 #define MUSE_ARGMAX_SHARDS 16
@@ -1617,6 +1618,7 @@ struct MuseGlimmerNativeEngine {
     float final_logit_softcap;
     int32_t tap_layers[5];
     int32_t tap_count;
+    int32_t max_ane_half_tokens;
 
     MuseLinearBuf embed_tokens;
     id<MTLBuffer> final_norm;
@@ -1963,6 +1965,10 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
         }
 
         size_t T = MUSE_MAX_PREFILL_TOKENS;
+        size_t T_ANE = (desc->hidden_size >= 512 && desc->kv_capacity >= 512)
+            ? (size_t)MUSE_MAX_ANE_HALF_TOKENS
+            : T;
+        eng->max_ane_half_tokens = (int32_t)T_ANE;
         size_t TL = MUSE_MAX_LOGITS_TOKENS;
         size_t H = (size_t)desc->hidden_size;
         size_t I = (size_t)desc->intermediate_size;
@@ -1972,21 +1978,21 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
         size_t KV = (size_t)desc->num_kv_heads * hd;
         size_t V = (size_t)desc->vocab_size;
 
-        eng->b_token_ids = dmlx_alloc_shared_buf(dev, 2 * T * sizeof(uint32_t), res_list);
+        eng->b_token_ids = dmlx_alloc_shared_buf(dev, 2 * T_ANE * sizeof(uint32_t), res_list);
         eng->b_h0 = dmlx_alloc_shared_buf(dev, T * H * sizeof(float), res_list);
         eng->b_h1 = dmlx_alloc_shared_buf(dev, T * H * sizeof(float), res_list);
-        eng->b_norm_f32 = [dev newBufferWithLength:T * H * sizeof(float) options:MTLResourceStorageModePrivate];
-        eng->b_norm_bf16 = [dev newBufferWithLength:T * H * sizeof(uint16_t) options:MTLResourceStorageModePrivate];
-        eng->b_q = [dev newBufferWithLength:T * Q * sizeof(float) options:MTLResourceStorageModePrivate];
-        eng->b_q_bf16 = [dev newBufferWithLength:T * Q * sizeof(uint16_t) options:MTLResourceStorageModePrivate];
-        eng->b_k = [dev newBufferWithLength:T * KV * sizeof(float) options:MTLResourceStorageModePrivate];
-        eng->b_v = [dev newBufferWithLength:T * KV * sizeof(float) options:MTLResourceStorageModePrivate];
-        eng->b_gate = [dev newBufferWithLength:T * Q * sizeof(float) options:MTLResourceStorageModePrivate];
-        eng->b_fd_o = [dev newBufferWithLength:T * nh * MUSE_FLASH_NSPLIT * hd * sizeof(float) options:MTLResourceStorageModePrivate];
-        eng->b_fd_ml = [dev newBufferWithLength:T * nh * MUSE_FLASH_NSPLIT * 2 * sizeof(float) options:MTLResourceStorageModePrivate];
-        eng->b_attn_f32 = [dev newBufferWithLength:T * Q * sizeof(float) options:MTLResourceStorageModePrivate];
-        eng->b_attn_bf16 = [dev newBufferWithLength:T * Q * sizeof(uint16_t) options:MTLResourceStorageModePrivate];
-        eng->b_proj_out = [dev newBufferWithLength:T * H * sizeof(float) options:MTLResourceStorageModePrivate];
+        eng->b_norm_f32 = [dev newBufferWithLength:T_ANE * H * sizeof(float) options:MTLResourceStorageModePrivate];
+        eng->b_norm_bf16 = [dev newBufferWithLength:T_ANE * H * sizeof(uint16_t) options:MTLResourceStorageModePrivate];
+        eng->b_q = [dev newBufferWithLength:T_ANE * Q * sizeof(float) options:MTLResourceStorageModePrivate];
+        eng->b_q_bf16 = [dev newBufferWithLength:T_ANE * Q * sizeof(uint16_t) options:MTLResourceStorageModePrivate];
+        eng->b_k = [dev newBufferWithLength:T_ANE * KV * sizeof(float) options:MTLResourceStorageModePrivate];
+        eng->b_v = [dev newBufferWithLength:T_ANE * KV * sizeof(float) options:MTLResourceStorageModePrivate];
+        eng->b_gate = [dev newBufferWithLength:T_ANE * Q * sizeof(float) options:MTLResourceStorageModePrivate];
+        eng->b_fd_o = [dev newBufferWithLength:T_ANE * nh * MUSE_FLASH_NSPLIT * hd * sizeof(float) options:MTLResourceStorageModePrivate];
+        eng->b_fd_ml = [dev newBufferWithLength:T_ANE * nh * MUSE_FLASH_NSPLIT * 2 * sizeof(float) options:MTLResourceStorageModePrivate];
+        eng->b_attn_f32 = [dev newBufferWithLength:T_ANE * Q * sizeof(float) options:MTLResourceStorageModePrivate];
+        eng->b_attn_bf16 = [dev newBufferWithLength:T_ANE * Q * sizeof(uint16_t) options:MTLResourceStorageModePrivate];
+        eng->b_proj_out = [dev newBufferWithLength:T_ANE * H * sizeof(float) options:MTLResourceStorageModePrivate];
         eng->b_mlp_gate = [dev newBufferWithLength:T * I * sizeof(float) options:MTLResourceStorageModePrivate];
         eng->b_mlp_up = [dev newBufferWithLength:T * I * sizeof(float) options:MTLResourceStorageModePrivate];
         eng->b_mlp_act_f32 = [dev newBufferWithLength:T * I * sizeof(float) options:MTLResourceStorageModePrivate];
@@ -2971,11 +2977,12 @@ int muse_glimmer_native_prefill_ane(
     int32_t *out_argmax_ids)
 {
     AneSplit *ane = (AneSplit *)ane_ffn_raw;
-    if (!eng || !ane || !token_ids || n_tokens < 2 || n_tokens > 2 * MUSE_MAX_PREFILL_TOKENS) return -1;
+    const int32_t max_half = eng ? eng->max_ane_half_tokens : MUSE_MAX_PREFILL_TOKENS;
+    if (!eng || !ane || !token_ids || n_tokens < 2 || n_tokens > 2 * max_half) return -1;
     if (!eng->embed_tokens.w.buf || ane_split_failed(ane) != 0) return -1;
     const int32_t na = n_tokens / 2;
     const int32_t nb = n_tokens - na;
-    if (na > MUSE_MAX_PREFILL_TOKENS || nb > MUSE_MAX_PREFILL_TOKENS) return -1;
+    if (na > max_half || nb > max_half) return -1;
 
     int kv_rc = ensure_kv_cap(eng, start_pos, n_tokens);
     if (kv_rc != 0) return kv_rc;
@@ -2985,7 +2992,7 @@ int muse_glimmer_native_prefill_ane(
         const int32_t V = eng->vocab_size;
         for (int h = 0; h < 2; ++h) {
             if (!eng->b_ane_h[h]) {
-                eng->b_ane_h[h] = [eng->dev newBufferWithLength:(size_t)MUSE_MAX_PREFILL_TOKENS * (size_t)H * sizeof(float)
+                eng->b_ane_h[h] = [eng->dev newBufferWithLength:(size_t)max_half * (size_t)H * sizeof(float)
                                                        options:MTLResourceStorageModePrivate];
                 if (!eng->b_ane_h[h]) return -2;
             }
@@ -3243,7 +3250,7 @@ int muse_glimmer_native_set_tap_layers(
             eng->b_taps_bf16 = nil;
             return 0;
         }
-        const size_t max_rows = (size_t)(MUSE_MAX_PREFILL_TOKENS * 2);
+        const size_t max_rows = (size_t)(eng->max_ane_half_tokens * 2);
         const size_t need_bytes = max_rows * (size_t)tap_count * (size_t)eng->hidden_size * sizeof(uint16_t);
         if (!eng->b_taps_bf16 || eng->b_taps_bf16.length < need_bytes) {
             eng->b_taps_bf16 = [eng->dev newBufferWithLength:need_bytes options:MTLResourceStorageModeShared];

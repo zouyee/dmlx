@@ -447,7 +447,7 @@ pub const MuseGlimmerNativeRunner = struct {
             };
         }
 
-        // 8 buckets (64, 128, ..., 512) -> 2-half chunks 128..1024 tokens, eliminating GPU-only 128..255 tails.
+        // 10 buckets (128, 256, ..., 1280) -> single-pass 2-half chunks up to 2560 tokens.
         self.ane_ffn = ane_split_mod.ane_split_create_dims(
             gv.ptr,
             uv.ptr,
@@ -455,14 +455,14 @@ pub const MuseGlimmerNativeRunner = struct {
             @intCast(n),
             h,
             inter,
-            64,
-            64,
-            8,
+            128,
+            128,
+            10,
             null,
             0,
         );
         if (self.ane_ffn != null) {
-            std.log.info("[muse_glimmer] 2-half shared ANE FFN prefill enabled (H={d}, I={d}, range=128..1024)", .{ h, inter });
+            std.log.info("[muse_glimmer] 2-half shared ANE FFN prefill enabled (H={d}, I={d}, range=128..2560)", .{ h, inter });
         }
         return self.ane_ffn;
     }
@@ -489,7 +489,7 @@ pub const MuseGlimmerNativeRunner = struct {
             }
             if (ane_opt) |ane| {
                 if (rem >= 128 and ane_split_mod.ane_split_failed(ane) == 0) {
-                    const ane_chunk = @min(@as(usize, 1024), rem);
+                    const ane_chunk = @min(@as(usize, 2560), rem);
                     const is_last = (offset + ane_chunk == tokens.len);
                     const out_logits_ptr: ?[*]f32 = if (is_last and out_logits_f32 != null) out_logits_f32.?.ptr else null;
                     const out_argmax_ptr: ?[*]i32 = if (is_last) @ptrCast(&argmax_id) else null;
