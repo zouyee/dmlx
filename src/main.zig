@@ -13,6 +13,7 @@
 ///   dmlx benchmark --model <path>
 ///   dmlx convert --from gguf --to safetensors --input model.gguf --output model.safetensors
 const std = @import("std");
+const build_options = @import("build_options");
 const root = @import("root.zig");
 const c = @import("mlx").c;
 const memory = @import("memory.zig");
@@ -106,15 +107,15 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
 
-    // Register the MLX error handler early so C++ exceptions are captured
-    // as contextual error messages rather than causing crashes.
-    c.initErrorHandler();
+    if (build_options.enable_mlx) {
+        // Register the MLX error handler early so C++ exceptions are captured
+        // as contextual error messages rather than causing crashes.
+        c.initErrorHandler();
 
-    // Set default device to GPU (Metal) for all MLX operations.
-    // Apple Silicon UMA means CPU/GPU share memory — no copy overhead.
-    // MLX automatically handles data transfer for CPU-created arrays.
-    const gpu_dev = c.c.mlx_device_new_type(c.c.MLX_GPU, 0);
-    try c.check(c.c.mlx_set_default_device(gpu_dev));
+        // Set default device to GPU (Metal) for all MLX operations.
+        const gpu_dev = c.c.mlx_device_new_type(c.c.MLX_GPU, 0);
+        try c.check(c.c.mlx_set_default_device(gpu_dev));
+    }
 
     if (args.len < 2) {
         printUsage();
@@ -144,6 +145,10 @@ pub fn main(init: std.process.Init) !void {
         cmd.model_path = resolved;
         try runChat(allocator, init.io, cmd);
     } else if (std.mem.eql(u8, command, "convert")) {
+        if (!build_options.enable_mlx) {
+            std.log.err("`dmlx convert` requires legacy MLX support; rebuild with: zig build -Denable_mlx=true", .{});
+            return error.MlxDisabled;
+        }
         const cmd = try parseConvertArgs(allocator, args[2..]);
         defer {
             allocator.free(cmd.input_path);
@@ -245,6 +250,10 @@ pub fn main(init: std.process.Init) !void {
         };
         try root.server.start(allocator, init.io, server_config);
     } else if (std.mem.eql(u8, command, "benchmark")) {
+        if (!build_options.enable_mlx) {
+            std.log.err("`dmlx benchmark` requires legacy MLX support; rebuild with: zig build -Denable_mlx=true", .{});
+            return error.MlxDisabled;
+        }
         var cmd = try parseBenchmarkArgs(allocator, args[2..]);
         defer allocator.free(cmd.model_path);
         const resolved = try catalog.resolveModelArg(allocator, init.io, cmd.model_path);
@@ -252,6 +261,10 @@ pub fn main(init: std.process.Init) !void {
         cmd.model_path = resolved;
         try runBenchmark(allocator, init.io, cmd);
     } else if (std.mem.eql(u8, command, "evaluate")) {
+        if (!build_options.enable_mlx) {
+            std.log.err("`dmlx evaluate` requires legacy MLX support; rebuild with: zig build -Denable_mlx=true", .{});
+            return error.MlxDisabled;
+        }
         var cmd = try parseEvaluateArgs(allocator, args[2..]);
         defer {
             allocator.free(cmd.model_path);
@@ -262,6 +275,10 @@ pub fn main(init: std.process.Init) !void {
         cmd.model_path = resolved;
         try runEvaluate(allocator, init.io, cmd);
     } else if (std.mem.eql(u8, command, "image-gen")) {
+        if (!build_options.enable_mlx) {
+            std.log.err("`dmlx image-gen` requires legacy MLX support; rebuild with: zig build -Denable_mlx=true", .{});
+            return error.MlxDisabled;
+        }
         const cmd = try parseImageGenArgs(allocator, args[2..]);
         defer {
             allocator.free(cmd.model_path);

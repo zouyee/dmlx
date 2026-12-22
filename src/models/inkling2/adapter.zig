@@ -3227,14 +3227,17 @@ fn isDrafterDir(allocator: std.mem.Allocator, dir: []const u8) bool {
 }
 
 fn hasVisionTower(allocator: std.mem.Allocator, model_path: []const u8) !bool {
-    var index = try safetensors_reader.loadOrBuildIndex(allocator, model_path);
+    var index = try native_st.buildIndex(allocator, model_path);
     defer index.deinit();
-    const layout = try inkling2.checkWeightLayout(allocator, &index);
     var it = index.entries.iterator();
     while (it.next()) |entry| {
-        var nbuf: [256]u8 = undefined;
-        const mapped = inkling2.canonicalTensorName(layout, &nbuf, entry.key_ptr.*) orelse continue;
-        if (std.mem.startsWith(u8, mapped.name, "model.vision_tower.")) return true;
+        const k = entry.key_ptr.*;
+        if (std.mem.startsWith(u8, k, "model.vision_tower.") or
+            std.mem.startsWith(u8, k, "vision_tower.") or
+            std.mem.indexOf(u8, k, "vision_tower.") != null)
+        {
+            return true;
+        }
     }
     return false;
 }
@@ -3503,6 +3506,7 @@ pub fn load(
             .ptr = na,
         };
     }
+    if (!@import("build_options").enable_mlx) return error.MlxDisabled;
     const model = try allocator.create(inkling2.Inkling2ServingModel);
     errdefer allocator.destroy(model);
     model.* = try inkling2.Inkling2ServingModel.init(allocator, ctx, model_path, io);

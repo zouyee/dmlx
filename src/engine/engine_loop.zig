@@ -19,6 +19,7 @@
 /// For non-streaming requests: all tokens are generated first, then
 /// delivered as a single completion event.
 const std = @import("std");
+const build_options = @import("build_options");
 const c = @import("mlx").c;
 const ops = @import("mlx").ops;
 const random = @import("mlx").random;
@@ -366,9 +367,9 @@ pub const EngineConfig = struct {
     /// For non-DSV4 models: layer config used to create standard caches.
     layer_config: ?LayerConfig,
     num_layers: usize,
-    /// Direct DSV4 model pointer. When set, the engine uses the native
+    /// Direct DSV4 model pointer. When set, the engine uses the legacy MLX
     /// DSV4 generation path instead of the VTable.
-    dsv4_model: ?*dsv4_mod.DSV4Model = null,
+    dsv4_model: if (build_options.enable_mlx) ?*dsv4_mod.DSV4Model else ?*anyopaque = null,
     /// When set, requests are processed serially through the VTable with
     /// per-request caches passed through as-is (the model keeps its own
     /// internal state — e.g. GLM-5.3's KDA/MLA caches — and the batched
@@ -406,7 +407,7 @@ pub const EngineLoop = struct {
     config_content: ?[]const u8,
     layer_config: ?LayerConfig,
     num_layers: usize,
-    dsv4_model: ?*dsv4_mod.DSV4Model,
+    dsv4_model: if (build_options.enable_mlx) ?*dsv4_mod.DSV4Model else ?*anyopaque,
     vtable_serial: bool,
     running: std.atomic.Value(bool),
     /// Batch KV caches for batched decode (one BatchKVCache per layer).
@@ -600,6 +601,9 @@ pub const EngineLoop = struct {
         }
         const wired_cap = runtime_config.wiredLimit().bytes orelse return true;
         const est_add = runtime_config.estimateConcurrentSlotBytes(prompt_tokens);
+        if (!build_options.enable_mlx) {
+            return memory_mod.getProcessFootprintBytes() +| est_add < wired_cap;
+        }
         var active: usize = 0;
         if (c.c.mlx_get_active_memory(&active) != 0) active = 0;
         const used = @max(active, memory_mod.getProcessFootprintBytes());
@@ -934,7 +938,8 @@ pub const EngineLoop = struct {
             .cancel_flag = &req.cancel_requested,
         };
 
-        if (self.dsv4_model) |model| {
+        if (build_options.enable_mlx and self.dsv4_model != null) {
+            const model = self.dsv4_model.?;
             if (req.streaming) {
                 self.processDSV4StreamingRequest(req, caches, gen_config, model, prefix_hit);
             } else {
@@ -1001,6 +1006,7 @@ pub const EngineLoop = struct {
     }
 
     pub fn maybeClearMlxPool(stage: []const u8) void {
+        if (!build_options.enable_mlx) return;
         var pool_bytes: usize = 0;
         if (c.c.mlx_get_cache_memory(&pool_bytes) == 0 and pool_bytes > engineCacheClearThreshold()) {
             std.log.info("[Engine] clearing MLX buffer pool ({d} MiB) {s}", .{ pool_bytes / (1024 * 1024), stage });
@@ -1185,6 +1191,11 @@ pub const EngineLoop = struct {
                     };
                     errdefer self.allocator.destroy(batch_kv);
 
+                    if (!build_options.enable_mlx) {
+                        self.allocator.destroy(batch_kv);
+                        any_layer_failed = true;
+                        break;
+                    }
                     batch_kv.* = kvcache.batch.BatchKVCache.merge(
                         self.allocator,
                         layer_caches,
@@ -2029,7 +2040,7 @@ pub const EngineLoop = struct {
             const remaining = gen_config.max_tokens - total_generated;
             const n_draft = suffix_drafter.propose(draft_buf[0..@min(max_draft_tokens, remaining)]);
 
-            if (n_draft > 0) {
+            if (build_options.enable_mlx and n_draft > 0) {
                 const draft = draft_buf[0..n_draft];
 
                 // Verify draft tokens against the target model
@@ -2132,6 +2143,7 @@ pub const EngineLoop = struct {
         gen_config: GenerateConfig,
         n_drafts: usize,
     ) bool {
+        if (!build_options.enable_mlx) return false;
         return engine_speculative.tryMtpRequest(self, req, caches, gen_config, n_drafts);
     }
 
@@ -2790,7 +2802,7 @@ pub const EngineLoop = struct {
         if (cached_mem_req_log == null) {
             cached_mem_req_log = std.c.getenv("DMLX_MEM_REQUEST_LOG") != null;
         }
-        if (cached_mem_req_log.?) {
+        if (build_options.enable_mlx and cached_mem_req_log.?) {
             var a: usize = 0;
             var p: usize = 0;
             _ = c.c.mlx_get_active_memory(&a);
@@ -2823,7 +2835,7 @@ pub const EngineLoop = struct {
         // Leak probe: active MLX bytes should return to baseline after each
         // request; monotonic growth == leaked arrays (see metal::malloc
         // resource-limit crashes on long MTP sessions).
-        if (std.c.getenv("DMLX_MEM_PROBE") != null) {
+        if (build_options.enable_mlx and std.c.getenv("DMLX_MEM_PROBE") != null) {
             var active: usize = 0;
             var peak: usize = 0;
             _ = c.c.mlx_get_active_memory(&active);
@@ -2840,6 +2852,7 @@ pub const EngineLoop = struct {
     /// Without this, the first real request pays a ~9s backbone cold-page-in penalty.
     /// This replaces the old expert-cache warmup removed in P2.1.
     pub fn warmupBackbone(self: *EngineLoop) void {
+        if (!build_options.enable_mlx) return;
         if (self.dsv4_model == null) return;
 
         std.log.info("[Engine] Warming up backbone (pre-generating tokens to page-in weights)...", .{});
@@ -2886,6 +2899,9 @@ pub const EngineLoop = struct {
         const stream = self.stream;
 
         if (self.model.lifecycle) |lc| {
+            if (lc.internal_cache or lc.mlx_free) {
+                return try allocator.alloc(KVCacheStrategy, 0);
+            }
             if (lc.makeCaches) |mk_caches| {
                 const max_seq = if (self.layer_config) |lcfg| lcfg.max_seq_len else 8192;
                 return try mk_caches(self.model.ptr, allocator, max_seq);

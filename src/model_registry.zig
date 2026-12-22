@@ -13,6 +13,7 @@
 /// Re-exports `ModelVTable` and `ModelConfig` from `generation.zig` so that
 /// callers only need to import this module.
 const std = @import("std");
+const build_options = @import("build_options");
 const c = @import("mlx").c;
 const ops = @import("mlx").ops;
 const shape_mod = @import("mlx").shape;
@@ -152,28 +153,48 @@ fn museGlimmerLoader(
 // Compile-time architecture → loader registry
 // ============================================================
 
-pub const model_registry = std.StaticStringMap(ModelLoader).initComptime(.{
-    .{ "DeepseekV4ForCausalLM", deepseekV4Loader },
-    .{ "LlavaForConditionalGeneration", llavaLoader },
-    .{ "Qwen3_5ForConditionalGeneration", qwen38Loader },
-    .{ "Qwen4MoeForConditionalGeneration", qwen4Loader },
-    .{ "Qwen3OmniMoeForConditionalGeneration", qwen3OmniLoader },
-    .{ "Inkling2LoopForConditionalGeneration", inkling2Loader },
-    .{ "MuseGlimmerForConditionalGeneration", museGlimmerLoader },
-    .{ "MuseGlimmerForCausalLM", museGlimmerLoader },
-});
+pub const model_registry = if (build_options.enable_mlx)
+    std.StaticStringMap(ModelLoader).initComptime(.{
+        .{ "DeepseekV4ForCausalLM", deepseekV4Loader },
+        .{ "LlavaForConditionalGeneration", llavaLoader },
+        .{ "Qwen3_5ForConditionalGeneration", qwen38Loader },
+        .{ "Qwen4MoeForConditionalGeneration", qwen4Loader },
+        .{ "Qwen3OmniMoeForConditionalGeneration", qwen3OmniLoader },
+        .{ "Inkling2LoopForConditionalGeneration", inkling2Loader },
+        .{ "MuseGlimmerForConditionalGeneration", museGlimmerLoader },
+        .{ "MuseGlimmerForCausalLM", museGlimmerLoader },
+    })
+else
+    std.StaticStringMap(ModelLoader).initComptime(.{
+        .{ "Qwen3_5ForConditionalGeneration", qwen38Loader },
+        .{ "Qwen4MoeForConditionalGeneration", qwen4Loader },
+        .{ "Qwen3OmniMoeForConditionalGeneration", qwen3OmniLoader },
+        .{ "Inkling2LoopForConditionalGeneration", inkling2Loader },
+        .{ "MuseGlimmerForConditionalGeneration", museGlimmerLoader },
+        .{ "MuseGlimmerForCausalLM", museGlimmerLoader },
+    });
 
 /// All architecture names known to the registry.
-pub const supported_architectures = [_][]const u8{
-    "DeepseekV4ForCausalLM",
-    "LlavaForConditionalGeneration",
-    "Qwen3_5ForConditionalGeneration",
-    "Qwen4MoeForConditionalGeneration",
-    "Qwen3OmniMoeForConditionalGeneration",
-    "Inkling2LoopForConditionalGeneration",
-    "MuseGlimmerForConditionalGeneration",
-    "MuseGlimmerForCausalLM",
-};
+pub const supported_architectures = if (build_options.enable_mlx)
+    [_][]const u8{
+        "DeepseekV4ForCausalLM",
+        "LlavaForConditionalGeneration",
+        "Qwen3_5ForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen3OmniMoeForConditionalGeneration",
+        "Inkling2LoopForConditionalGeneration",
+        "MuseGlimmerForConditionalGeneration",
+        "MuseGlimmerForCausalLM",
+    }
+else
+    [_][]const u8{
+        "Qwen3_5ForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen3OmniMoeForConditionalGeneration",
+        "Inkling2LoopForConditionalGeneration",
+        "MuseGlimmerForConditionalGeneration",
+        "MuseGlimmerForCausalLM",
+    };
 
 // ============================================================
 // Public lookup helper

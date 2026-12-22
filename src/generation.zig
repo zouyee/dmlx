@@ -694,6 +694,7 @@ pub fn generateBatchStep(
     samplers: []*SamplerConfig,
     ctx: EagerContext,
 ) ![]sampling_mod.SampleResult {
+    if (!@import("build_options").enable_mlx) return error.MlxDisabled;
     var arena = ScopedArrayArena.init(ctx.allocator);
     defer arena.deinit();
 
@@ -708,6 +709,7 @@ pub fn sampleBatchLogits(
     samplers: []*SamplerConfig,
     ctx: EagerContext,
 ) ![]sampling_mod.SampleResult {
+    if (!@import("build_options").enable_mlx) return error.MlxDisabled;
     var arena = ScopedArrayArena.init(ctx.allocator);
     defer arena.deinit();
 
@@ -816,9 +818,114 @@ pub fn generateStep(
     return results[0];
 }
 
+fn sampleHostLogitsF32(logits_f32: []const f32, sampler: *SamplerConfig, allocator: std.mem.Allocator) !sampling_mod.SampleResult {
+    if (logits_f32.len == 0) return error.InvalidShape;
+    var work: ?[]f32 = null;
+    defer if (work) |w| allocator.free(w);
+    var vals: []const f32 = logits_f32;
+    if (sampler.repetition_penalty > 1.0) {
+        if (sampler.context_tokens) |ctx_toks| {
+            if (ctx_toks.len > 0) {
+                const buf = try allocator.dupe(f32, logits_f32);
+                work = buf;
+                for (ctx_toks) |t| {
+                    if (t < buf.len) {
+                        buf[t] = if (buf[t] > 0.0) buf[t] / sampler.repetition_penalty else buf[t] * sampler.repetition_penalty;
+                    }
+                }
+                vals = buf;
+            }
+        }
+    }
+
+    if (sampler.temperature <= 0.0) {
+        var best_idx: u32 = 0;
+        var best_val: f32 = -std.math.inf(f32);
+        var found = false;
+        for (vals, 0..) |v, idx| {
+            if (std.math.isNan(v)) continue;
+            if (!found or v > best_val) {
+                best_val = v;
+                best_idx = @intCast(idx);
+                found = true;
+            }
+        }
+        if (!found) return error.InvalidLogits;
+        return .{ .token = best_idx, .logprob = 0.0 };
+    }
+
+    // Top-K + Top-P host sampling on CPU (zero MLX).
+    const k_cap = @min(if (sampler.top_k > 0) sampler.top_k else 64, vals.len);
+    const Entry = struct { idx: u32, val: f32 };
+    const top = try allocator.alloc(Entry, k_cap);
+    defer allocator.free(top);
+    var top_len: usize = 0;
+    var min_pos: usize = 0;
+    for (vals, 0..) |v, idx| {
+        if (!std.math.isFinite(v)) continue;
+        if (top_len < k_cap) {
+            top[top_len] = .{ .idx = @intCast(idx), .val = v };
+            if (v < top[min_pos].val) min_pos = top_len;
+            top_len += 1;
+        } else if (v > top[min_pos].val) {
+            top[min_pos] = .{ .idx = @intCast(idx), .val = v };
+            min_pos = 0;
+            for (1..top_len) |j| {
+                if (top[j].val < top[min_pos].val) min_pos = j;
+            }
+        }
+    }
+    if (top_len == 0) return error.InvalidLogits;
+
+    const desc = struct {
+        fn less(_: void, a: Entry, b: Entry) bool {
+            return a.val > b.val;
+        }
+    }.less;
+    std.sort.pdq(Entry, top[0..top_len], {}, desc);
+
+    const inv_t = 1.0 / sampler.temperature;
+    const max_v = top[0].val;
+    var sum: f32 = 0.0;
+    for (top[0..top_len]) |*e| {
+        e.val = @exp((e.val - max_v) * inv_t);
+        sum += e.val;
+    }
+    if (sum <= 0.0 or !std.math.isFinite(sum)) return .{ .token = top[0].idx, .logprob = 0.0 };
+
+    const top_p = std.math.clamp(sampler.top_p, 0.0, 1.0);
+    var cutoff: usize = top_len;
+    var kept_sum: f32 = 0.0;
+    for (top[0..top_len], 0..) |e, i| {
+        kept_sum += e.val;
+        if (top_p < 1.0 and kept_sum / sum >= top_p) {
+            cutoff = i + 1;
+            break;
+        }
+    }
+    const r = sampler.prng.random().float(f32) * kept_sum;
+    var acc: f32 = 0.0;
+    for (top[0..cutoff]) |e| {
+        acc += e.val;
+        if (r <= acc) return .{ .token = e.idx, .logprob = 0.0 };
+    }
+    return .{ .token = top[cutoff - 1].idx, .logprob = 0.0 };
+}
+
 /// Sample one token from prefill logits [1, L, vocab] or [1, 1, vocab]
 /// (last position). Mirrors the tail of generateBatchStep.
 fn samplePrefillLogits(logits: Array, sampler: *SamplerConfig, ctx: EagerContext) !sampling_mod.SampleResult {
+    if (!@import("build_options").enable_mlx) {
+        const logits_shape = logits.shape();
+        if (logits_shape.len < 3 or logits_shape[1] <= 0 or logits_shape[2] <= 0) return error.InvalidShape;
+        const seq_len: usize = @intCast(logits_shape[1]);
+        const vocab_size: usize = @intCast(logits_shape[2]);
+        const flat = try logits.dataSlice(f32);
+        const start = std.math.mul(usize, seq_len - 1, vocab_size) catch return error.InvalidShape;
+        const end = std.math.add(usize, start, vocab_size) catch return error.InvalidShape;
+        if (end > flat.len) return error.InvalidShape;
+        return sampleHostLogitsF32(flat[start..end], sampler, ctx.allocator);
+    }
     var arena = ScopedArrayArena.init(ctx.allocator);
     defer arena.deinit();
     const logits_shape = logits.shape();
@@ -970,6 +1077,80 @@ fn streamGenerateCtxImpl(
         .repetition_penalty = config.repetition_penalty,
     };
 
+    if (model.native_decode) |nd| {
+        if (prompt_tokens.len == 0 or config.max_tokens == 0) return;
+        var generated_tokens = std.ArrayList(u32).empty;
+        defer generated_tokens.deinit(ctx.allocator);
+        const need_sample = config.temperature > 0.0 or config.repetition_penalty != 1.0;
+        const logits_buf: ?[]f32 = if (need_sample and model.config.vocab_size > 0)
+            try ctx.allocator.alloc(f32, model.config.vocab_size)
+        else
+            null;
+        defer if (logits_buf) |lb| ctx.allocator.free(lb);
+
+        const first_tok: u32 = if (vision) |vis| blk: {
+            const vops = model.vision orelse return error.VisionNotSupported;
+            const prefill_logits = try vops.prefill(model.ptr, prompt_tokens, vis);
+            defer prefill_logits.deinit();
+            const res = try samplePrefillLogits(prefill_logits, &sampler, ctx);
+            break :blk res.token;
+        } else blk: {
+            try nd.reset(model.ptr);
+            const greedy = try nd.forward(model.ptr, prompt_tokens, logits_buf);
+            if (logits_buf) |lb| {
+                const res = try sampleHostLogitsF32(lb, &sampler, ctx.allocator);
+                break :blk res.token;
+            }
+            break :blk greedy;
+        };
+
+        if (isStopToken(first_tok, config.stop_tokens) or config.max_tokens <= 1) {
+            callback(ctx_ptr, first_tok, true);
+            return;
+        }
+        callback(ctx_ptr, first_tok, false);
+        try generated_tokens.append(ctx.allocator, first_tok);
+        sampler.context_tokens = generated_tokens.items;
+
+        var prev_token = first_tok;
+        var generated: usize = 1;
+        while (generated < config.max_tokens) {
+            if (cancelRequested(config)) return;
+            if (!need_sample) {
+                if (nd.stepSpeculative) |spec_fn| {
+                    var buf: [16]u32 = undefined;
+                    const n = try spec_fn(model.ptr, prev_token, &buf);
+                    if (n == 0) return;
+                    for (buf[0..n]) |tok| {
+                        generated += 1;
+                        const is_done = isStopToken(tok, config.stop_tokens) or generated >= config.max_tokens;
+                        callback(ctx_ptr, tok, is_done);
+                        if (is_done) return;
+                        try generated_tokens.append(ctx.allocator, tok);
+                        sampler.context_tokens = generated_tokens.items;
+                        prev_token = tok;
+                    }
+                    continue;
+                }
+            }
+            const one = [_]u32{prev_token};
+            const greedy = try nd.forward(model.ptr, &one, logits_buf);
+            const next_tok = if (logits_buf) |lb|
+                (try sampleHostLogitsF32(lb, &sampler, ctx.allocator)).token
+            else
+                greedy;
+            generated += 1;
+            const is_done = isStopToken(next_tok, config.stop_tokens) or generated >= config.max_tokens;
+            callback(ctx_ptr, next_tok, is_done);
+            if (is_done) return;
+            try generated_tokens.append(ctx.allocator, next_tok);
+            sampler.context_tokens = generated_tokens.items;
+            prev_token = next_tok;
+        }
+        return;
+    }
+    if (!@import("build_options").enable_mlx) return error.MlxDisabled;
+
     // Prefill: run the full prompt through the model
     if (prompt_tokens.len > 0) {
         var generated_tokens = std.ArrayList(u32).empty;
@@ -1075,6 +1256,77 @@ fn generateImpl(
     ctx: EagerContext,
     vision: ?VisionData,
 ) ![]u32 {
+    if (model.native_decode) |nd| {
+        var out = std.ArrayList(u32).empty;
+        errdefer out.deinit(ctx.allocator);
+        if (prompt_tokens.len == 0 or config.max_tokens == 0) {
+            return out.toOwnedSlice(ctx.allocator);
+        }
+        var sampler = SamplerConfig{
+            .temperature = config.temperature,
+            .top_k = config.top_k,
+            .top_p = config.top_p,
+            .prng = std.Random.DefaultPrng.init(config.seed),
+            .repetition_penalty = config.repetition_penalty,
+        };
+        const need_sample = config.temperature > 0.0 or config.repetition_penalty != 1.0;
+        const logits_buf: ?[]f32 = if (need_sample and model.config.vocab_size > 0)
+            try ctx.allocator.alloc(f32, model.config.vocab_size)
+        else
+            null;
+        defer if (logits_buf) |lb| ctx.allocator.free(lb);
+
+        var next_tok: u32 = if (vision) |vis| blk: {
+            const vops = model.vision orelse return error.VisionNotSupported;
+            const prefill_logits = try vops.prefill(model.ptr, prompt_tokens, vis);
+            defer prefill_logits.deinit();
+            break :blk (try samplePrefillLogits(prefill_logits, &sampler, ctx)).token;
+        } else blk: {
+            try nd.reset(model.ptr);
+            const greedy = try nd.forward(model.ptr, prompt_tokens, logits_buf);
+            if (logits_buf) |lb| break :blk (try sampleHostLogitsF32(lb, &sampler, ctx.allocator)).token;
+            break :blk greedy;
+        };
+        try out.append(ctx.allocator, next_tok);
+        sampler.context_tokens = out.items;
+        if (isStopToken(next_tok, config.stop_tokens) or config.max_tokens <= 1) {
+            return out.toOwnedSlice(ctx.allocator);
+        }
+        while (out.items.len < config.max_tokens) {
+            if (cancelRequested(config)) break;
+            if (!need_sample) {
+                if (nd.stepSpeculative) |spec_fn| {
+                    var buf: [16]u32 = undefined;
+                    const n = try spec_fn(model.ptr, next_tok, &buf);
+                    if (n == 0) break;
+                    var hit_stop = false;
+                    for (buf[0..n]) |tok| {
+                        try out.append(ctx.allocator, tok);
+                        sampler.context_tokens = out.items;
+                        next_tok = tok;
+                        if (isStopToken(tok, config.stop_tokens) or out.items.len >= config.max_tokens) {
+                            hit_stop = true;
+                            break;
+                        }
+                    }
+                    if (hit_stop) break;
+                    continue;
+                }
+            }
+            const one = [_]u32{next_tok};
+            const greedy = try nd.forward(model.ptr, &one, logits_buf);
+            next_tok = if (logits_buf) |lb|
+                (try sampleHostLogitsF32(lb, &sampler, ctx.allocator)).token
+            else
+                greedy;
+            try out.append(ctx.allocator, next_tok);
+            sampler.context_tokens = out.items;
+            if (isStopToken(next_tok, config.stop_tokens)) break;
+        }
+        return out.toOwnedSlice(ctx.allocator);
+    }
+    if (!@import("build_options").enable_mlx) return error.MlxDisabled;
+
     var sampler = SamplerConfig{
         .temperature = config.temperature,
         .top_k = config.top_k,

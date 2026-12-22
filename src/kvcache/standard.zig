@@ -445,6 +445,7 @@ pub fn createStandard(
     config: LayerConfig,
     stream: c.c.mlx_stream,
 ) !KVCacheStrategy {
+    if (!@import("build_options").enable_mlx) return error.MlxDisabled;
     const cache = try allocator.create(StandardKVCache);
     errdefer allocator.destroy(cache);
     cache.* = try StandardKVCache.init(allocator, config, stream);

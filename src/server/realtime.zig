@@ -51,10 +51,13 @@ const OmniGpuWorker = struct {
 
     fn workerMain() void {
         const mlx_c = @import("mlx").c.c;
-        const gpu_dev = mlx_c.mlx_device_new_type(mlx_c.MLX_GPU, 0);
-        const gpu_stream = mlx_c.mlx_stream_new_thread_unsafe(gpu_dev);
-        _ = mlx_c.mlx_device_free(gpu_dev);
-        _ = mlx_c.mlx_set_default_stream(gpu_stream);
+        const gpu_stream: mlx_c.mlx_stream = if (@import("build_options").enable_mlx) blk: {
+            const gpu_dev = mlx_c.mlx_device_new_type(mlx_c.MLX_GPU, 0);
+            const s = mlx_c.mlx_stream_new_thread_unsafe(gpu_dev);
+            _ = mlx_c.mlx_device_free(gpu_dev);
+            _ = mlx_c.mlx_set_default_stream(s);
+            break :blk s;
+        } else .{ .ctx = null };
         while (true) {
             _ = pthread.pthread_mutex_lock(&mu);
             while (active_job == null) {
@@ -864,10 +867,12 @@ fn runOmniRealtimeResponseOnWorker(
     var active_memory: usize = 0;
     var cache_memory: usize = 0;
     var peak_memory: usize = 0;
-    const mlx_c = @import("mlx").c.c;
-    _ = mlx_c.mlx_get_active_memory(&active_memory);
-    _ = mlx_c.mlx_get_cache_memory(&cache_memory);
-    _ = mlx_c.mlx_get_peak_memory(&peak_memory);
+    if (@import("build_options").enable_mlx) {
+        const mlx_c = @import("mlx").c.c;
+        _ = mlx_c.mlx_get_active_memory(&active_memory);
+        _ = mlx_c.mlx_get_cache_memory(&cache_memory);
+        _ = mlx_c.mlx_get_peak_memory(&peak_memory);
+    }
     std.log.info("[Realtime] turn={d} in={d} out={d} kv={d} tools={d} ttft={d:.0}ms total={d:.0}ms active={d}MB cache={d}MB peak={d}MB", .{
         session.stats.turns + 1,
         prompt_ids.items.len,

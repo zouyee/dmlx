@@ -903,6 +903,7 @@ pub fn load(
             .ptr = na,
         };
     }
+    if (!@import("build_options").enable_mlx) return error.MlxDisabled;
 
     var cfg = try config_mod.MuseGlimmerConfig.parse(allocator, config_json);
     errdefer cfg.deinit(allocator);

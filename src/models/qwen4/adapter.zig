@@ -3446,9 +3446,11 @@ pub fn load(
                 .ptr = na,
             };
         } else |err| {
+            if (!@import("build_options").enable_mlx) return err;
             std.log.warn("[qwen4] Zero-MLX native init fell back to legacy MLX ({})", .{err});
         }
     }
+    if (!@import("build_options").enable_mlx) return error.MlxDisabled;
     const model_ptr = try allocator.create(qwen4.Qwen4ServingModel);
     errdefer allocator.destroy(model_ptr);
     model_ptr.* = try qwen4.Qwen4ServingModel.init(allocator, ctx, model_path, io);

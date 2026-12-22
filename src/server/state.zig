@@ -6,6 +6,7 @@
 
 /// Server state and model loading.
 const std = @import("std");
+const build_options = @import("build_options");
 const root = @import("../root.zig");
 const c = @import("mlx").c;
 const ops = @import("mlx").ops;
@@ -126,7 +127,7 @@ pub const ServerState = struct {
     prompt_cache_file: ?[]const u8,
     prefix_disk_cache: ?prefix_disk_mod.PrefixDiskCache,
     running: bool,
-    dsv4_model: ?*dsv4_mod.DSV4Model = null,
+    dsv4_model: if (build_options.enable_mlx) ?*dsv4_mod.DSV4Model else ?*anyopaque = null,
     /// GLM-5.3 (or any model with internal decode state): drive serially
     /// through the vtable, bypassing the engine's KV-cache merge.
     vtable_serial: bool = false,
@@ -144,7 +145,7 @@ pub const ServerState = struct {
     /// When set, max_model_len reports it.
     context_limit: usize = 0,
     /// Inkling adapter behind `vtable`, for status reporting.
-    inkling: ?*inkling2_adapter.Inkling2VTableAdapter = null,
+    inkling: if (build_options.enable_mlx) ?*inkling2_adapter.Inkling2VTableAdapter else ?*anyopaque = null,
     /// In-memory Responses API object store (GET/DELETE /v1/responses/{id}).
     response_store: response_store_mod.ResponseStore,
 
@@ -177,7 +178,7 @@ pub const ServerState = struct {
     pub fn reclaimAndCheckPressure(self: *ServerState) memory_mod.PressureLevel {
         const cached = self.systemPressureLevel();
         if (cached != .critical) return cached;
-        if (!self.is_native) {
+        if (build_options.enable_mlx and !self.is_native) {
             _ = c.c.mlx_clear_cache();
         }
         const fresh = memory_mod.samplePressureLevel(0.92, 0.95);
@@ -239,7 +240,7 @@ pub const ServerState = struct {
         if (self.stop_tokens.len > 0) {
             self.allocator.free(self.stop_tokens);
         }
-        if (!self.is_native) {
+        if (build_options.enable_mlx and !self.is_native) {
             const cpu_stream = c.c.mlx_default_cpu_stream_new();
             _ = c.c.mlx_set_default_stream(cpu_stream);
             _ = c.c.mlx_stream_free(cpu_stream);
@@ -373,37 +374,33 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         std.log.info("Using MLX + custom Metal engine for {s}", .{arch_name});
     }
 
-    // Configure MLX GPU wired memory limit (default 75% of system RAM, unified
-    // in `runtime_config.wiredLimit`) before loading weights so model
-    // weights + long-context KV slabs stay wired and resident in GPU memory.
-    const wired_lim = @import("../runtime_config.zig").wiredLimit();
-    if (wired_lim.bytes) |wired_cap| {
-        const sys_mem = memory_mod.getSystemMemoryBytes();
-        var old_wired: usize = 0;
-        _ = c.c.mlx_set_wired_limit(&old_wired, wired_cap);
-        std.log.info("MLX wired limit: {d} MiB [{s}] (was {d} MiB, system={d} MiB)", .{ wired_cap >> 20, wired_lim.source, old_wired >> 20, sys_mem >> 20 });
-        // Cap MLX's reusable buffer pool (default 2 GiB, override via
-        // DMLX_MLX_CACHE_LIMIT_MB) so Whisper/Kokoro/ViT/prefill do not hoard
-        // 7+ GiB of dead buffers and trigger mid-turn pool teardowns.
-        const cache_cap: usize = blk_cl: {
-            if (std.c.getenv("DMLX_MLX_CACHE_LIMIT_MB")) |raw| {
-                if (std.fmt.parseInt(usize, std.mem.span(raw), 10) catch null) |mb| {
-                    break :blk_cl mb << 20;
+    if (build_options.enable_mlx) {
+        const wired_lim = @import("../runtime_config.zig").wiredLimit();
+        if (wired_lim.bytes) |wired_cap| {
+            const sys_mem = memory_mod.getSystemMemoryBytes();
+            var old_wired: usize = 0;
+            _ = c.c.mlx_set_wired_limit(&old_wired, wired_cap);
+            std.log.info("MLX wired limit: {d} MiB [{s}] (was {d} MiB, system={d} MiB)", .{ wired_cap >> 20, wired_lim.source, old_wired >> 20, sys_mem >> 20 });
+            const cache_cap: usize = blk_cl: {
+                if (std.c.getenv("DMLX_MLX_CACHE_LIMIT_MB")) |raw| {
+                    if (std.fmt.parseInt(usize, std.mem.span(raw), 10) catch null) |mb| {
+                        break :blk_cl mb << 20;
+                    }
                 }
+                break :blk_cl @min(wired_cap / 4, @as(usize, 512) << 20);
+            };
+            if (cache_cap > 0) {
+                var old_cache: usize = 0;
+                _ = c.c.mlx_set_cache_limit(&old_cache, cache_cap);
             }
-            break :blk_cl @min(wired_cap / 4, @as(usize, 512) << 20);
-        };
-        if (cache_cap > 0) {
-            var old_cache: usize = 0;
-            _ = c.c.mlx_set_cache_limit(&old_cache, cache_cap);
         }
     }
 
-    // ------------------------------------------------------------------
-    // MLX path (legacy)
-    // ------------------------------------------------------------------
-    const stream = c.c.mlx_default_gpu_stream_new();
-    _ = c.c.mlx_set_default_stream(stream);
+    const stream: c.c.mlx_stream = if (build_options.enable_mlx) blk: {
+        const s = c.c.mlx_default_gpu_stream_new();
+        _ = c.c.mlx_set_default_stream(s);
+        break :blk s;
+    } else .{ .ctx = null };
     const ctx = EagerContext.initWithStream(allocator, .{ .inner = stream });
 
     const loader = model_registry_mod.getLoader(arch_name) catch {
@@ -430,9 +427,9 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         return err;
     };
 
-    // Extract DSV4 model for direct generate() — matches CLI path.
-    var dsv4_model: ?*dsv4_mod.DSV4Model = null;
-    if (std.mem.eql(u8, arch_name, "DeepseekV4ForCausalLM")) {
+    // Extract DSV4 model for direct generate() — matches CLI path (legacy MLX only).
+    var dsv4_model: if (build_options.enable_mlx) ?*dsv4_mod.DSV4Model else ?*anyopaque = null;
+    if (build_options.enable_mlx and std.mem.eql(u8, arch_name, "DeepseekV4ForCausalLM")) {
         const adapter: *model_registry_mod.DeepseekV4VTableAdapter = @ptrCast(@alignCast(vtable.ptr));
         dsv4_model = adapter.model;
 
@@ -503,7 +500,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         }
     }
 
-    if (is_internal_cache) {
+    if (is_internal_cache or !build_options.enable_mlx) {
         caches = &[_]kvcache.KVCacheStrategy{};
     } else if (if (vtable.lifecycle) |lc| lc.makeCaches else null) |mk_caches| {
         caches = try mk_caches(vtable.ptr, allocator, effective_max_seq);
@@ -570,27 +567,29 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         }
     }
 
-    // 6. Optionally load prompt cache from disk
-    if (config.prompt_cache_file) |cache_path| {
-        const file_exists = blk: {
-            const dir = std.Io.Dir.cwd();
-            const file = dir.openFile(io, cache_path, .{}) catch break :blk false;
-            file.close(io);
-            break :blk true;
-        };
-        if (file_exists) {
-            if (prompt_cache_mod.loadPromptCache(allocator, cache_path, mc)) |loaded_caches| {
-                for (caches) |cache_item| {
-                    cache_item.deinit(allocator);
+    // 6. Optionally load prompt cache from disk (legacy MLX cache format)
+    if (build_options.enable_mlx) {
+        if (config.prompt_cache_file) |cache_path| {
+            const file_exists = blk: {
+                const dir = std.Io.Dir.cwd();
+                const file = dir.openFile(io, cache_path, .{}) catch break :blk false;
+                file.close(io);
+                break :blk true;
+            };
+            if (file_exists) {
+                if (prompt_cache_mod.loadPromptCache(allocator, cache_path, mc)) |loaded_caches| {
+                    for (caches) |cache_item| {
+                        cache_item.deinit(allocator);
+                    }
+                    allocator.free(caches);
+                    caches = loaded_caches;
+                    std.log.info("Loaded prompt cache from '{s}'", .{cache_path});
+                } else |err| {
+                    std.log.warn("Failed to load prompt cache from '{s}': {}; starting with empty caches", .{ cache_path, err });
                 }
-                allocator.free(caches);
-                caches = loaded_caches;
-                std.log.info("Loaded prompt cache from '{s}'", .{cache_path});
-            } else |err| {
-                std.log.warn("Failed to load prompt cache from '{s}': {}; starting with empty caches", .{ cache_path, err });
+            } else {
+                std.log.info("Prompt cache file '{s}' not found; starting with empty caches", .{cache_path});
             }
-        } else {
-            std.log.info("Prompt cache file '{s}' not found; starting with empty caches", .{cache_path});
         }
     }
 
@@ -612,7 +611,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         std.log.info("MLX cache limit: {d} MiB", .{limit >> 20});
     }
     var context_limit: usize = 0;
-    if (is_inkling and !is_mlx_free) {
+    if (build_options.enable_mlx and is_inkling and !is_mlx_free) {
         var inkling_cfg = try inkling2_loader.parseInkling2Config(allocator, config_content);
         defer inkling_cfg.deinit();
         const weight_bytes = try mlx_memory.getActiveMemory();
@@ -677,7 +676,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         .start_time_unix = start_time_unix,
         .max_model_len = if (context_limit > 0) context_limit else parseMaxPositionEmbeddings(config_content),
         .context_limit = context_limit,
-        .inkling = if (is_inkling and !is_mlx_free) @ptrCast(@alignCast(vtable.ptr)) else null,
+        .inkling = if (build_options.enable_mlx and is_inkling and !is_mlx_free) @ptrCast(@alignCast(vtable.ptr)) else null,
         .chat_template = chat_template,
         .caches = caches,
         .model_pool = model_pool,

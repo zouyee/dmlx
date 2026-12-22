@@ -63,6 +63,7 @@ pub const RotatingKVCache = struct {
         window_size: usize,
         stream: c.c.mlx_stream,
     ) !RotatingKVCache {
+        if (!@import("build_options").enable_mlx) return error.MlxDisabled;
         const cap = if (window_size == 0) config.max_seq_len else window_size;
         if (cap > config.max_seq_len) {
             return error.WindowExceedsMaxSeq;
@@ -388,6 +389,7 @@ pub fn createRotating(
     config: LayerConfig,
     stream: c.c.mlx_stream,
 ) !KVCacheStrategy {
+    if (!@import("build_options").enable_mlx) return error.MlxDisabled;
     // Default: half of max_seq_len as window (common heuristic).
     const window = config.max_seq_len / 2;
     const cache = try allocator.create(RotatingKVCache);
@@ -403,6 +405,7 @@ pub fn createRotatingWithWindow(
     window_size: usize,
     stream: c.c.mlx_stream,
 ) !KVCacheStrategy {
+    if (!@import("build_options").enable_mlx) return error.MlxDisabled;
     const cache = try allocator.create(RotatingKVCache);
     errdefer allocator.destroy(cache);
     cache.* = try RotatingKVCache.init(allocator, config, window_size, stream);

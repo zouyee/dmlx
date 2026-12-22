@@ -4086,6 +4086,7 @@ pub fn load(
             .ptr = na,
         };
     }
+    if (!@import("build_options").enable_mlx) return error.MlxDisabled;
     const cfg_ptr = try allocator.create(qwen38_loader.Qwen38Config);
     errdefer allocator.destroy(cfg_ptr);
     cfg_ptr.* = try qwen38_loader.parseQwen38Config(allocator, config_json);

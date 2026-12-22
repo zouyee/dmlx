@@ -270,12 +270,14 @@ pub fn enforceMemoryLimit(
         const current = getProcessMemoryBytes();
         if (current <= limit) return; // within budget
 
-        // Strategy 1: offload TieredKVCache hot blocks to SSD (cheaper).
-        if (tiered_cache) |tc| {
-            if (tc.hotUsedCount() > 0) {
-                if (tc.findLRUPage()) |lru_idx| {
-                    tc.evictToSSD(lru_idx) catch |err| std.log.debug("memory: ignored error: {}", .{err});
-                    continue; // re-check after eviction
+        // Strategy 1: offload TieredKVCache hot blocks to SSD (cheaper; legacy MLX only).
+        if (@import("build_options").enable_mlx) {
+            if (tiered_cache) |tc| {
+                if (tc.hotUsedCount() > 0) {
+                    if (tc.findLRUPage()) |lru_idx| {
+                        tc.evictToSSD(lru_idx) catch |err| std.log.debug("memory: ignored error: {}", .{err});
+                        continue; // re-check after eviction
+                    }
                 }
             }
         }

@@ -8,9 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Highlights
-- **Pure Zero-MLX Native CLI & Build Decoupling (`-Denable_mlx=false`)**:
-  - Added `zig build native-only` (`zig build -Denable_mlx=false`) producing a standalone `dmlx-native` binary linked exclusively against Apple system frameworks (`Metal`, `Foundation`, `Accelerate`, `IOSurface`, `ImageIO`, `CoreGraphics`, `CoreML`) with zero `libmlx`/`libmlxc` dependency, supporting **all 5 flagship native models** (`qwen4_moe`, `qwen3_5`, `qwen3_omni_moe`, `inkling2_loop`, `muse_glimmer`) plus `zig build test-native-only` (`30/30` Zero-MLX unit tests) as a compile-time anti-regression firewall.
-  - Decoupled `runtime_config.zig` from MLX-dependent `memory.zig` via `expert_residency.detectTotalRamBytes()`, fixed uninitialized `ane_qkvz`/`ane_out`/`ane_sh` fields in `Qwen4NativeRunner.init` on `deinit`, and removed orphaned MLX-only MiniMax & Nemotron-H prototypes (`-2,463` LOC).
+- **Zero-MLX Default Main Binary (`dmlx`, `-Denable_mlx=false` by Default)**:
+  - Made pure Zero-MLX the default build for the main `dmlx` binary (`6.9 MB`, zero `libmlx`/`libmlxc`/`libc++` linkage — verified via `otool -L`), delivering full `dmlx serve` (OpenAI / Anthropic / Responses / `/v1/realtime`), `dmlx chat`, `dmlx doctor`, `dmlx setup`/`pull`/`connect` across **all 5 flagship native models** (`qwen4_moe`, `qwen3_5`, `qwen3_omni_moe`, `inkling2_loop`, `muse_glimmer`).
+  - Verified default Zero-MLX `dmlx serve` E2E gate on `Qwen4-35B-A3B-4bit`: `SELF=True`, `161.5 tok/s` short decode, `991.7 tok/s` 2K prefill, `993.6 tok/s` 8K prefill / `133.6 tok/s` 8K decode (`ret=0.81`).
+  - Legacy MLX paths (DeepSeek V4, GLM-5.3, Llama/LLaVA, Flux, Trainer) and `dmlx-audio` (Whisper/Kokoro) remain opt-in via `-Denable_mlx=true` / `zig build audio-plugin`.
+  - Fixed `EngineLoop.createCaches()` skipping unnecessary 40-layer MLX KV cache allocations on `internal_cache`/`mlx_free` models, fixed uninitialized `ane_qkvz`/`ane_out`/`ane_sh` fields in `Qwen4NativeRunner.init` on `deinit`, and removed orphaned MLX-only MiniMax & Nemotron-H prototypes (`-2,463` LOC).
 - **Zero-MLX Audio Decoupling (Pure CPU Silero VAD + `dmlx-audio` Sidecar Plugin)**:
   - Rewrote `SileroVad` (`src/audio/vad.zig`) to pure Zero-MLX CPU F32 inference using `native_loader/safetensors.zig`, eliminating MLX and `gpu_lock` contention on `/v1/realtime` VAD hot paths.
   - Added isolated `dmlx-audio` sidecar plugin (`zig build audio-plugin`, `src/audio_plugin_main.zig` + `src/audio/audio_plugin_client.zig`) communicating over newline-delimited JSON pipes with `FD_CLOEXEC`/`F_SETNOSIGPIPE`/`EINTR` hardening, and updated `src/audio/backend.zig` to prefer `dmlx-audio` and skip MLX audio imports when `-Denable_mlx=false`.

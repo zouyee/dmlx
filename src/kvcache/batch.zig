@@ -121,6 +121,7 @@ pub const BatchKVCache = struct {
         }
 
         const batch = caches.len;
+        if (!@import("build_options").enable_mlx) return error.MlxDisabled;
         const k_shape = &[_]i32{
             @intCast(batch),
             @intCast(num_kv_heads),

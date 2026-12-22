@@ -73,6 +73,7 @@ pub fn savePromptCache(
     var head_dim: usize = 0;
     var num_kv_heads: usize = 0;
     var cache_dtype: Dtype = .float32;
+    if (!@import("build_options").enable_mlx) return error.MlxDisabled;
 
     for (caches, 0..) |cache, i| {
         // Use VTable getState to safely access cache internals
@@ -181,6 +182,7 @@ pub fn loadPromptCache(
 
     // Determine dtype from metadata or first array
     var cache_dtype: Dtype = .float32;
+    if (!@import("build_options").enable_mlx) return error.MlxDisabled;
     if (result.metadata.get("dtype")) |dtype_str| {
         cache_dtype = stringToDtype(dtype_str) orelse .float32;
     }

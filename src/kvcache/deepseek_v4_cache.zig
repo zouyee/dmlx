@@ -356,6 +356,7 @@ pub fn createDeepseekV4Cache(
     sliding_window: usize,
     stream: c.c.mlx_stream,
 ) !KVCacheStrategy {
+    if (!@import("build_options").enable_mlx) return error.MlxDisabled;
     const cache = try allocator.create(DeepseekV4Cache);
     errdefer allocator.destroy(cache);
     cache.* = try DeepseekV4Cache.init(allocator, config, sliding_window, stream);

@@ -306,10 +306,12 @@ fn handleRequest(
         // should echo back in the `model` field), `created` is the server
         // start time. `state.model_name` holds the config.json architecture
         // name, which is not a useful client-facing id.
-        const status_json = if (state.inkling) |adapter|
-            try formatInklingStatus(allocator, adapter.status(), state.context_limit, state.speculative_mtp)
-        else
-            try allocator.dupe(u8, "");
+        const status_json = if (@import("build_options").enable_mlx) blk_st: {
+            break :blk_st if (state.inkling) |adapter|
+                try formatInklingStatus(allocator, adapter.status(), state.context_limit, state.speculative_mtp)
+            else
+                try allocator.dupe(u8, "");
+        } else try allocator.dupe(u8, "");
         defer allocator.free(status_json);
         const models_json = try formatModelsJson(
             allocator,

@@ -489,6 +489,7 @@ pub fn load(
             .ptr = na,
         };
     }
+    if (!@import("build_options").enable_mlx) return error.MlxDisabled;
 
     const cfg = try config_mod.Qwen3OmniConfig.parse(allocator, config_json);
     const adapter = try allocator.create(Qwen3OmniAdapter);

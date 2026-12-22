@@ -7,6 +7,7 @@
 //! CLI interactive chat subcommand for all supported model families.
 
 const std = @import("std");
+const build_options = @import("build_options");
 const root = @import("../root.zig");
 const c = @import("mlx").c;
 const memory = @import("../memory.zig");
@@ -163,18 +164,22 @@ pub fn parseChatArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !
 pub fn runChat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand) !void {
     std.log.info("Loading model from {s}...", .{cmd.model_path});
 
-    // Use GPU stream for inference — gather_qmm with mxfp4 is ~20x faster on GPU
-    const stream = c.c.mlx_default_gpu_stream_new();
-    _ = c.c.mlx_set_default_stream(stream);
-    var stream_idx: c_int = -1;
-    _ = c.c.mlx_stream_get_index(&stream_idx, stream);
-    std.log.info("[CLI] Default GPU stream index: {d}", .{stream_idx});
+    const stream: c.c.mlx_stream = if (build_options.enable_mlx) blk: {
+        const s = c.c.mlx_default_gpu_stream_new();
+        _ = c.c.mlx_set_default_stream(s);
+        var stream_idx: c_int = -1;
+        _ = c.c.mlx_stream_get_index(&stream_idx, s);
+        std.log.info("[CLI] Default GPU stream index: {d}", .{stream_idx});
+        break :blk s;
+    } else .{ .ctx = null };
     const ctx = EagerContext.initWithStream(allocator, .{ .inner = stream });
     defer {
-        const cpu_stream = c.c.mlx_default_cpu_stream_new();
-        _ = c.c.mlx_set_default_stream(cpu_stream);
-        _ = c.c.mlx_stream_free(cpu_stream);
-        ctx.deinit();
+        if (build_options.enable_mlx) {
+            const cpu_stream = c.c.mlx_default_cpu_stream_new();
+            _ = c.c.mlx_set_default_stream(cpu_stream);
+            _ = c.c.mlx_stream_free(cpu_stream);
+            ctx.deinit();
+        }
     }
 
     // 1. Load config and detect model type
@@ -185,6 +190,24 @@ pub fn runChat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand) !void
     defer allocator.free(config_content);
 
     const model_type = detectModelType(config_content);
+
+    if (!build_options.enable_mlx) {
+        if (std.mem.eql(u8, model_type, "qwen4_moe")) {
+            try runVTableChat(allocator, io, cmd, ctx, stream, config_content, "Qwen4MoeForConditionalGeneration", 248046);
+        } else if (std.mem.eql(u8, model_type, "qwen3_5")) {
+            try runVTableChat(allocator, io, cmd, ctx, stream, config_content, "Qwen3_5ForConditionalGeneration", 248046);
+        } else if (std.mem.eql(u8, model_type, "qwen3_omni_moe")) {
+            try runVTableChat(allocator, io, cmd, ctx, stream, config_content, "Qwen3OmniMoeForConditionalGeneration", 151645);
+        } else if (std.mem.eql(u8, model_type, "inkling2_loop")) {
+            try runVTableChat(allocator, io, cmd, ctx, stream, config_content, "Inkling2LoopForConditionalGeneration", 200006);
+        } else if (std.mem.eql(u8, model_type, "muse_glimmer")) {
+            try runVTableChat(allocator, io, cmd, ctx, stream, config_content, "MuseGlimmerForConditionalGeneration", 151645);
+        } else {
+            std.log.err("Model type '{s}' requires legacy MLX build (`zig build -Denable_mlx=true`)", .{model_type});
+            return error.MlxDisabled;
+        }
+        return;
+    }
 
     if (std.mem.eql(u8, model_type, "deepseek_v4")) {
         try runDeepSeekV4Chat(allocator, io, cmd, ctx, stream, config_content);
@@ -562,7 +585,7 @@ fn runVTableChat(
         for (caches[0..caches_inited]) |cache| cache.deinit(allocator);
         allocator.free(caches);
     };
-    if (!internal_cache) {
+    if (build_options.enable_mlx and !internal_cache) {
         const layer_config = root.kvcache.LayerConfig{
             .batch_size = 1,
             .num_heads = vtable.config.num_kv_heads,

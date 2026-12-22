@@ -67,23 +67,31 @@ pub fn build(b: *std.Build) void {
     const enable_mlx = b.option(
         bool,
         "enable_mlx",
-        "Enable MLX runtime integration (default: true; set false for pure Zero-MLX native binary)",
-    ) orelse true;
+        "Enable legacy MLX runtime integration (default: false; pure Zero-MLX dmlx binary by default)",
+    ) orelse false;
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", version_string);
     build_options.addOption(bool, "enable_mlx", enable_mlx);
+    const mlx_enabled_options = b.addOptions();
+    mlx_enabled_options.addOption([]const u8, "version", version_string);
+    mlx_enabled_options.addOption(bool, "enable_mlx", true);
 
     const zig_regex = b.dependency("zig_regex", .{
         .target = target,
         .optimize = optimize,
     });
 
-    // mlx-zig handles mlx-c discovery and linking
+    // mlx-zig handles mlx-c discovery and linking (only linked when enable_mlx=true or for legacy/test targets)
     const mlx_z_dep = b.dependency("mlx_z", .{
         .target = target,
         .optimize = optimize,
     });
     const mlx_z_module = mlx_z_dep.module("mlx");
+    const mlx_disabled_module = b.createModule(.{
+        .root_source_file = b.path("src/mlx_disabled.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const dmlx_internal_module = b.createModule(.{
         .root_source_file = b.path("src/internal.zig"),
         .target = target,
@@ -647,7 +655,7 @@ pub fn build(b: *std.Build) void {
         .filters = if (test_filter) |f| &.{f} else &.{},
     });
     lib_tests.root_module.addImport("mlx", mlx_z_module);
-    lib_tests.root_module.addImport("build_options", build_options.createModule());
+    lib_tests.root_module.addImport("build_options", mlx_enabled_options.createModule());
     lib_tests.root_module.addImport("regex", zig_regex.module("regex"));
     // Metal MoE C wrapper — needed for test compilation
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/models/moe_metal_wrapper.c"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
@@ -745,16 +753,15 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
         }),
     });
-    cli.root_module.addImport("mlx", mlx_z_module);
+    cli.root_module.addImport("mlx", if (enable_mlx) mlx_z_module else mlx_disabled_module);
     cli.root_module.addImport("regex", zig_regex.module("regex"));
     cli.root_module.addImport("build_options", build_options.createModule());
-    // Leave room for install_name_tool to rewrite the mlx-c dylib reference
-    // and add an @rpath entry when packaging the self-contained bundle
-    // (scripts/make_bundle.sh).
+    // Leave room for install_name_tool to rewrite dylib references when packaging.
     cli.headerpad_max_install_names = true;
-    if (enable_mlx) b.installArtifact(cli);
+    b.installArtifact(cli);
 
     const cli_args_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -832,9 +839,6 @@ pub fn build(b: *std.Build) void {
     const install_native_cli = b.addInstallArtifact(native_cli, .{});
     const native_only_step = b.step("native-only", "Build pure Zero-MLX dmlx-native binary (no libmlx/libmlxc)");
     native_only_step.dependOn(&install_native_cli.step);
-    if (!enable_mlx) {
-        b.getInstallStep().dependOn(&install_native_cli.step);
-    }
 
     const run_native_tests = b.addRunArtifact(native_tests);
     const native_test_step = b.step("test-native-only", "Run Zero-MLX native unit tests (no libmlx/libmlxc)");
@@ -852,7 +856,7 @@ pub fn build(b: *std.Build) void {
     });
     audio_plugin.root_module.addImport("mlx", mlx_z_module);
     audio_plugin.root_module.addImport("regex", zig_regex.module("regex"));
-    audio_plugin.root_module.addImport("build_options", build_options.createModule());
+    audio_plugin.root_module.addImport("build_options", mlx_enabled_options.createModule());
     audio_plugin.root_module.linkFramework("Metal", .{});
     audio_plugin.root_module.linkFramework("Foundation", .{});
     audio_plugin.root_module.linkFramework("Accelerate", .{});
@@ -964,7 +968,9 @@ pub fn build(b: *std.Build) void {
             .language = .objective_c,
         });
         target_step.root_module.linkFramework("IOSurface", .{});
-        addMlxGpuStream(b, target_step.root_module);
+        if (target_step != cli or enable_mlx) {
+            addMlxGpuStream(b, target_step.root_module);
+        }
         target_step.root_module.addCSourceFile(.{
             .file = b.path("src/metal_infer/mhc.c"),
             .flags = &.{},
