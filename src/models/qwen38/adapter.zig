@@ -31,6 +31,7 @@ const qwen38_vit = @import("../../vision/qwen38_vit.zig");
 const qwen_vit_native = @import("../../vision/qwen_vit_native.zig");
 const qwen38_preprocess = @import("../../vision/qwen38_preprocess.zig");
 const native_st = @import("../../native_loader/safetensors.zig");
+const gpu_lock = @import("../../gpu_lock.zig");
 const vision_host = @import("../common/qwen_vision_host.zig");
 const native_runner_mod = @import("native_runner.zig");
 const accept_gpu = @import("../../engine/accept_gpu.zig");
@@ -3836,6 +3837,8 @@ const Qwen38NativeOnlyAdapter = struct {
         defer pool.deinit();
         const prefix: []const u8 = if (idx.get("model.visual.patch_embed.proj.weight") != null)
             "model.visual"
+        else if (idx.get("model.vision_tower.patch_embed.proj.weight") != null)
+            "model.vision_tower"
         else
             "vision_tower";
         const cv = self.runner.cfg.vision;
@@ -3868,7 +3871,11 @@ const Qwen38NativeOnlyAdapter = struct {
             .path => |path| try qwen38_preprocess.inspectImageFile(self.allocator, path),
             .bytes => |bytes| try qwen38_preprocess.inspectImageBytes(bytes),
         };
-        return .{ .block = geom.grid_thw, .n_pads = geom.n_image_pad };
+        const merge: i32 = @intCast(self.runner.cfg.vision.merge);
+        return .{
+            .block = .{ geom.grid_thw[0], @divExact(geom.grid_thw[1], merge), @divExact(geom.grid_thw[2], merge) },
+            .n_pads = geom.n_image_pad,
+        };
     }
 
     fn visionProcessNative(raw: *anyopaque, image: generation.VisionImage) anyerror!generation.VisionImageOut {
@@ -3894,20 +3901,37 @@ const Qwen38NativeOnlyAdapter = struct {
         const h_text: i32 = @intCast(self.runner.cfg.hidden_size);
         const features = try Array.fromData(self.allocator, f32, vout.embeds, &.{ @intCast(pp.n_image_pad), h_text });
         errdefer features.deinit();
-        return .{ .features = features, .block = pp.grid_thw, .n_pads = pp.n_image_pad, .identity = std.hash.Wyhash.hash(0, bytes) | 1 };
+        const merge: i32 = @intCast(self.runner.cfg.vision.merge);
+        return .{
+            .features = features,
+            .block = .{ pp.grid_thw[0], @divExact(pp.grid_thw[1], merge), @divExact(pp.grid_thw[2], merge) },
+            .n_pads = pp.n_image_pad,
+            .identity = std.hash.Wyhash.hash(0, bytes) | 1,
+        };
     }
 
     fn visionPrefillNative(raw: *anyopaque, ids: []const u32, vision: generation.VisionData) anyerror!Array {
         const self: *Qwen38NativeOnlyAdapter = @ptrCast(@alignCast(raw));
-        _ = pthread.pthread_mutex_lock(&self.mu);
-        defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        try self.runner.reset();
-        try vision.features.eval();
-        const vis_f32 = try vision.features.dataSlice(f32);
+        // Lock ordering: always acquire `gpu_lock` outside `self.mu` to match `vision_prompt.processImages`.
+        const vis_f32: []f32 = blk_vis: {
+            gpu_lock.lock();
+            defer gpu_lock.unlock();
+            try vision.features.eval();
+            break :blk_vis try self.allocator.dupe(f32, try vision.features.dataSlice(f32));
+        };
+        defer self.allocator.free(vis_f32);
+
         const vocab: usize = @intCast(self.runner.cfg.vocab_size);
         const logits_f32 = try self.allocator.alloc(f32, vocab);
         defer self.allocator.free(logits_f32);
-        _ = try self.runner.forwardTokensWithVision(ids, self.runner.cfg.image_token_id, vis_f32, logits_f32);
+        {
+            _ = pthread.pthread_mutex_lock(&self.mu);
+            defer _ = pthread.pthread_mutex_unlock(&self.mu);
+            try self.runner.reset();
+            _ = try self.runner.forwardTokensWithVision(ids, self.runner.cfg.image_token_id, vis_f32, vision.blocks, logits_f32);
+        }
+        gpu_lock.lock();
+        defer gpu_lock.unlock();
         return Array.fromData(self.allocator, f32, logits_f32, &.{ 1, 1, @intCast(vocab) });
     }
 

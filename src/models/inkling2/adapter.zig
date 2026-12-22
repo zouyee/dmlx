@@ -27,6 +27,7 @@ const inkling2_vit = @import("../../vision/inkling2_vit.zig");
 const inkling2_vit_native = @import("../../vision/inkling2_vit_native.zig");
 const inkling2_preprocess = @import("../../vision/inkling2_preprocess.zig");
 const native_st = @import("../../native_loader/safetensors.zig");
+const gpu_lock = @import("../../gpu_lock.zig");
 const df2_nv = @import("../../metal_infer/dflash2_native.zig");
 const ink2_nv = @import("../../metal_infer/inkling2_verify.zig");
 const q38_nv = @import("../../metal_infer/qwen38_verify.zig");
@@ -3318,15 +3319,26 @@ const Inkling2NativeOnlyAdapter = struct {
 
     fn visionPrefillNative(raw: *anyopaque, ids: []const u32, vision: generation.VisionData) anyerror!Array {
         const self: *Inkling2NativeOnlyAdapter = @ptrCast(@alignCast(raw));
-        _ = pthread.pthread_mutex_lock(&self.mu);
-        defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        try self.runner.reset();
-        try vision.features.eval();
-        const vis_f32 = try vision.features.dataSlice(f32);
+        // Lock ordering: always acquire `gpu_lock` outside `self.mu` to match `vision_prompt.processImages`.
+        const vis_f32: []f32 = blk_vis: {
+            gpu_lock.lock();
+            defer gpu_lock.unlock();
+            try vision.features.eval();
+            break :blk_vis try self.allocator.dupe(f32, try vision.features.dataSlice(f32));
+        };
+        defer self.allocator.free(vis_f32);
+
         const vocab: usize = @intCast(self.runner.cfg.unpadded_vocab_size);
         const logits_f32 = try self.allocator.alloc(f32, vocab);
         defer self.allocator.free(logits_f32);
-        _ = try self.runner.forwardTokensWithVision(ids, self.runner.cfg.image_token_id, vis_f32, logits_f32);
+        {
+            _ = pthread.pthread_mutex_lock(&self.mu);
+            defer _ = pthread.pthread_mutex_unlock(&self.mu);
+            try self.runner.reset();
+            _ = try self.runner.forwardTokensWithVision(ids, self.runner.cfg.image_token_id, vis_f32, logits_f32);
+        }
+        gpu_lock.lock();
+        defer gpu_lock.unlock();
         return Array.fromData(self.allocator, f32, logits_f32, &.{ 1, 1, @intCast(vocab) });
     }
 
@@ -3462,6 +3474,7 @@ pub fn load(
             .mu = undefined,
             .vision_ops = .{
                 .image_token_id = runner.cfg.image_token_id,
+                .block_format = .inkling2,
                 .inspectImage = &Inkling2NativeOnlyAdapter.visionInspectNative,
                 .processImage = &Inkling2NativeOnlyAdapter.visionProcessNative,
                 .prefill = &Inkling2NativeOnlyAdapter.visionPrefillNative,

@@ -19,6 +19,7 @@ const runtime_config = @import("../../runtime_config.zig");
 const q38_loader = @import("loader.zig");
 const native_spec = @import("../common/native_speculative.zig");
 const native_dspine = @import("native_dspine.zig");
+const mrope_mod = @import("mrope.zig");
 
 const MetalRuntime = rt_mod.MetalRuntime;
 const Buf = rt_mod.Buf;
@@ -231,6 +232,8 @@ pub const Qwen38NativeRunner = struct {
     next_stamp: u64 = 1,
     active_tokens: std.ArrayListUnmanaged(u32) = .empty,
     pending_reset: bool = false,
+    rope_delta: i32 = 0,
+    has_vision_prompt: bool = false,
     spec: native_spec.NativeSpecPlanner,
     dspine: ?*native_dspine.Qwen38NativeDSpine = null,
     ane_split: ?*ane_split_mod.AneSplit = null,
@@ -537,13 +540,15 @@ pub const Qwen38NativeRunner = struct {
         }
         for (&self.attn_states) |*s| s.offset = 0;
         self.active_tokens.clearRetainingCapacity();
+        self.rope_delta = 0;
+        self.has_vision_prompt = false;
     }
 
     pub fn reset(self: *Qwen38NativeRunner) !void {
         q38_nv.qwen38_native_sync(self.eng);
         if (self.dspine) |d| d.sync();
         self.spec.reset();
-        if (self.active_tokens.items.len >= 64) {
+        if (!self.has_vision_prompt and self.active_tokens.items.len >= 64) {
             self.savePrefixSnapshot(null) catch |err| {
                 std.log.warn("[qwen38_native] prefix snapshot save failed: {}", .{err});
             };
@@ -605,7 +610,7 @@ pub const Qwen38NativeRunner = struct {
     }
 
     pub fn forwardTokens(self: *Qwen38NativeRunner, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
-        return self.forwardTokensWithVision(tokens, 0, &.{}, out_logits_f32);
+        return self.forwardTokensWithVision(tokens, 0, &.{}, &.{}, out_logits_f32);
     }
 
     pub fn forwardTokensWithVision(
@@ -613,6 +618,7 @@ pub const Qwen38NativeRunner = struct {
         tokens: []const u32,
         image_token_id: u32,
         vision_f32: []const f32,
+        vision_blocks: []const [3]i32,
         out_logits_f32: ?[]f32,
     ) !u32 {
         if (tokens.len == 0) return error.EmptyTokens;
@@ -630,6 +636,52 @@ pub const Qwen38NativeRunner = struct {
             for (vision_f32[0 .. total_vis_rows * hidden], 0..) |v, idx| {
                 const bits: u32 = @bitCast(v);
                 vis_bf16[idx] = @truncate((bits +% 0x7FFF +% ((bits >> 16) & 1)) >> 16);
+            }
+        }
+
+        const rd: usize = self.cfg.rotaryDims();
+        const half_rd: usize = rd / 2;
+        var mrope_cos: []f32 = &.{};
+        var mrope_sin: []f32 = &.{};
+        defer if (mrope_cos.len > 0) self.allocator.free(mrope_cos);
+        defer if (mrope_sin.len > 0) self.allocator.free(mrope_sin);
+        var computed_rope_delta: i32 = 0;
+        if (total_vis_rows > 0 and vision_blocks.len > 0 and rd > 0 and half_rd <= 64) {
+            var mr = try mrope_mod.computePositionIds(
+                self.allocator,
+                tokens,
+                vision_blocks,
+                image_token_id,
+                self.cfg.vision_start_token_id,
+            );
+            defer mr.deinit(self.allocator);
+            computed_rope_delta = mr.rope_delta;
+
+            var sel_buf: [64]u2 = undefined;
+            const sel = sel_buf[0..half_rd];
+            mrope_mod.interleavedPositionSelectorRuntime(self.cfg.mrope_section, sel);
+
+            mrope_cos = try self.allocator.alloc(f32, tokens.len * rd);
+            mrope_sin = try self.allocator.alloc(f32, tokens.len * rd);
+            const theta: f64 = @floatCast(self.cfg.rope_theta);
+            const rd_f: f64 = @floatFromInt(rd);
+            var inv_freq: [64]f64 = undefined;
+            for (0..half_rd) |i| {
+                inv_freq[i] = 1.0 / std.math.pow(f64, theta, (2.0 * @as(f64, @floatFromInt(i))) / rd_f);
+            }
+            for (0..tokens.len) |s| {
+                const row_off = s * rd;
+                for (0..half_rd) |i| {
+                    const ch = sel[i];
+                    const pos_f: f64 = @floatFromInt(mr.position_ids[ch][s]);
+                    const ang = pos_f * inv_freq[i];
+                    const cv: f32 = @floatCast(@cos(ang));
+                    const sv: f32 = @floatCast(@sin(ang));
+                    mrope_cos[row_off + i] = cv;
+                    mrope_cos[row_off + half_rd + i] = cv;
+                    mrope_sin[row_off + i] = sv;
+                    mrope_sin[row_off + half_rd + i] = sv;
+                }
             }
         }
 
@@ -662,6 +714,8 @@ pub const Qwen38NativeRunner = struct {
             } else {
                 try self.clearStates();
                 if (self.dspine) |d| d.reset();
+                self.has_vision_prompt = true;
+                self.rope_delta = computed_rope_delta;
             }
         }
 
@@ -671,10 +725,10 @@ pub const Qwen38NativeRunner = struct {
         var attn_views: [MAX_ATTN]q38_nv.Qwen38AttnStateView = undefined;
 
         // Fast single-token greedy decode via qwen38_native_verify_tree(L=1, compute_argmax=1) + commit_tree.
-        if (run_tokens.len == 1 and out_logits_f32 == null) {
+        if (run_tokens.len == 1 and out_logits_f32 == null and total_vis_rows == 0) {
             for (0..MAX_GDN) |gi| gdn_views[gi] = self.gdn_states[gi].toView();
             for (0..MAX_ATTN) |ai| attn_views[ai] = self.attn_states[ai].toView();
-            const pos: i32 = self.attn_states[0].offset;
+            const pos: i32 = self.attn_states[0].offset + self.rope_delta;
             const parents = [_]i32{-1};
             const positions = [_]i32{pos};
             const vinp: q38_nv.Qwen38VerifyInputs = .{
@@ -746,6 +800,8 @@ pub const Qwen38NativeRunner = struct {
                 .vision_features_bf16 = if (avail_vis > 0) @ptrCast(vis_bf16[vis_off * hidden ..].ptr) else null,
                 .vision_count = @intCast(avail_vis),
                 .image_token_id = if (avail_vis > 0) image_token_id else 0,
+                .mrope_cos = if (mrope_cos.len > 0) mrope_cos[pos_off * rd ..].ptr else null,
+                .mrope_sin = if (mrope_sin.len > 0) mrope_sin[pos_off * rd ..].ptr else null,
             };
             vis_off += avail_vis;
             var pout: q38_nv.Qwen38PrefillOutputs = std.mem.zeroes(q38_nv.Qwen38PrefillOutputs);
@@ -865,7 +921,7 @@ pub const Qwen38NativeRunner = struct {
                 }
             }
         }
-        if (is_new_prompt and self.active_tokens.items.len >= 64) {
+        if (is_new_prompt and total_vis_rows == 0 and !self.has_vision_prompt and self.active_tokens.items.len >= 64) {
             self.savePrefixSnapshot(best_id) catch |err| {
                 std.log.warn("[qwen38_native] prompt prefix save failed: {}", .{err});
             };
@@ -907,7 +963,7 @@ pub const Qwen38NativeRunner = struct {
         var verify_ids: [8]u32 = undefined;
         var parents: [8]i32 = undefined;
         var positions: [8]i32 = undefined;
-        const base_pos: i32 = self.attn_states[0].offset;
+        const base_pos: i32 = self.attn_states[0].offset + self.rope_delta;
         verify_ids[0] = anchor_tok;
         parents[0] = -1;
         positions[0] = base_pos;

@@ -618,7 +618,7 @@ pub const Qwen3OmniNativeRunner = struct {
         self.pos = base_pos + @as(i32, @intCast(acc_len));
         self.sync_prefill_kv_next = true;
         try self.active_tokens.appendSlice(self.allocator, verify_ids[0..acc_len]);
-        self.spec.observeRoundWithCal(self.spec.calibrationPtr(), 1, true, chain_len - 1, acc_len - 1, round_ms);
+        self.spec.observeBypassRoundWithCal(self.spec.calibrationPtr(), 1, chain_len - 1, acc_len - 1, round_ms);
         self.spec.recordTokens(out_tokens[0..acc_len]);
         return acc_len;
     }

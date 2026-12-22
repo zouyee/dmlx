@@ -254,7 +254,25 @@ pub const NativeSpecPlanner = struct {
                 self.pos_reached[i] += 1.0;
                 if (i <= acc) self.pos_accepted[i] += 1.0;
             }
+            if (cal_opt) |cal| {
+                if (round_ms > 0.0) {
+                    cal.observe(batch_size, drafted, round_ms, @floatFromInt(accepted_drafts));
+                }
+            }
         }
+    }
+
+    /// Observe a Dual-SAM bypass round for bypass-only runners (no neural drafter),
+    /// recording verify cost and acceptance into calibration without affecting neural drafters.
+    pub fn observeBypassRoundWithCal(
+        self: *NativeSpecPlanner,
+        cal_opt: ?*NativeCalibration,
+        batch_size: usize,
+        drafted: usize,
+        accepted_drafts: usize,
+        round_ms: f64,
+    ) void {
+        self.sam.recordOutcome(true, self.last_bypass_source, drafted, accepted_drafts);
         if (cal_opt) |cal| {
             if (round_ms > 0.0) {
                 cal.observe(batch_size, drafted, round_ms, @floatFromInt(accepted_drafts));

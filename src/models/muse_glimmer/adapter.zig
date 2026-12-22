@@ -22,6 +22,7 @@ pub const dflash2_mod = @import("dflash2.zig");
 pub const native_runner_mod = @import("native_runner.zig");
 pub const vision_native_mod = @import("vision_native.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
+const gpu_lock = @import("../../gpu_lock.zig");
 const pthread = @cImport(@cInclude("pthread.h"));
 
 const Array = array_mod.Array;
@@ -794,14 +795,25 @@ const MuseGlimmerNativeOnlyAdapter = struct {
 
     fn visionPrefill(ptr: *anyopaque, ids: []const u32, vision: VisionData) anyerror!Array {
         const self: *MuseGlimmerNativeOnlyAdapter = @ptrCast(@alignCast(ptr));
-        _ = pthread.pthread_mutex_lock(&self.mu);
-        defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        try vision.features.eval();
-        const vis_f32 = try vision.features.dataSlice(f32);
+        // Lock ordering: acquire `gpu_lock` outside `self.mu` to match `vision_prompt.processImages`.
+        const vis_f32: []f32 = blk_vis: {
+            gpu_lock.lock();
+            defer gpu_lock.unlock();
+            try vision.features.eval();
+            break :blk_vis try self.allocator.dupe(f32, try vision.features.dataSlice(f32));
+        };
+        defer self.allocator.free(vis_f32);
+
         const vocab = self.runner.cfg.text.vocab_size;
         const logits_f32 = try self.allocator.alloc(f32, vocab);
         defer self.allocator.free(logits_f32);
-        _ = try self.runner.forwardWithVisionEmbeds(ids, self.runner.cfg.image_token_id, vis_f32, logits_f32);
+        {
+            _ = pthread.pthread_mutex_lock(&self.mu);
+            defer _ = pthread.pthread_mutex_unlock(&self.mu);
+            _ = try self.runner.forwardWithVisionEmbeds(ids, self.runner.cfg.image_token_id, vis_f32, logits_f32);
+        }
+        gpu_lock.lock();
+        defer gpu_lock.unlock();
         return Array.fromData(self.allocator, f32, logits_f32, &.{ 1, 1, @intCast(vocab) });
     }
 

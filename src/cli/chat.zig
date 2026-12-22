@@ -127,6 +127,10 @@ pub fn parseChatArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !
             cmd.seed = try std.fmt.parseInt(u64, value, 10);
         } else if (std.mem.eql(u8, flag, "--raw")) {
             cmd.raw = true;
+        } else if (std.mem.eql(u8, flag, "--vit-ane")) {
+            root.runtime_config.setVitAneOverride(true);
+        } else if (std.mem.eql(u8, flag, "--no-vit-ane")) {
+            root.runtime_config.setVitAneOverride(false);
         } else {
             std.log.err("unknown chat option: {s}", .{flag});
             return error.UnknownFlag;
@@ -543,8 +547,9 @@ fn runVTableChat(
 
     const internal_cache = if (vtable.lifecycle) |lc| lc.internal_cache else false;
     var caches: []root.kvcache.KVCacheStrategy = &.{};
+    var caches_inited: usize = 0;
     defer if (caches.len > 0) {
-        for (caches) |cache| cache.deinit(allocator);
+        for (caches[0..caches_inited]) |cache| cache.deinit(allocator);
         allocator.free(caches);
     };
     if (!internal_cache) {
@@ -559,35 +564,39 @@ fn runVTableChat(
         caches = try allocator.alloc(root.kvcache.KVCacheStrategy, vtable.config.num_layers);
         for (0..vtable.config.num_layers) |i| {
             caches[i] = try root.kvcache.createStandard(allocator, layer_config, stream);
+            caches_inited += 1;
         }
     }
 
+    var chat_template = detectChatTemplate(allocator, config_content);
     var prompt_tokens: []u32 = undefined;
     if (cmd.raw) {
         prompt_tokens = try tokenizer.encode(cmd.prompt, false, allocator);
     } else {
-        var prompt_buf = std.ArrayList(u8).empty;
-        defer prompt_buf.deinit(allocator);
+        var messages = std.ArrayList(root.tokenizer.ChatMessage).empty;
+        defer messages.deinit(allocator);
         if (cmd.system_prompt.len > 0) {
-            try prompt_buf.appendSlice(allocator, "<|im_start|>system\n");
-            try prompt_buf.appendSlice(allocator, cmd.system_prompt);
-            try prompt_buf.appendSlice(allocator, "<|im_end|>\n");
+            try messages.append(allocator, .{ .role = "system", .content = cmd.system_prompt });
         }
-        try prompt_buf.appendSlice(allocator, "<|im_start|>user\n");
-        try prompt_buf.appendSlice(allocator, cmd.prompt);
-        try prompt_buf.appendSlice(allocator, "<|im_end|>\n<|im_start|>assistant\n");
-        prompt_tokens = try tokenizer.encode(prompt_buf.items, false, allocator);
+        try messages.append(allocator, .{ .role = "user", .content = cmd.prompt });
+        const prompt_text = try chat_template.apply(messages.items, true);
+        defer allocator.free(prompt_text);
+        prompt_tokens = try tokenizer.encode(prompt_text, false, allocator);
     }
     defer allocator.free(prompt_tokens);
 
     const seed = cmd.seed orelse @as(u64, @intCast(std.Io.Timestamp.now(io, .real).toMilliseconds()));
-    const stop_tokens = [_]u32{eos_token_id};
+    const fallback_stop = [_]u32{eos_token_id};
+    const effective_stops: []const u32 = if (vtable.lifecycle) |lc|
+        (if (lc.stop_tokens.len > 0) lc.stop_tokens else &fallback_stop)
+    else
+        &fallback_stop;
     const gen_config = root.generation.GenerateConfig{
         .max_tokens = cmd.max_tokens,
         .temperature = cmd.temperature orelse 0.8,
         .top_k = cmd.top_k,
         .top_p = cmd.top_p,
-        .stop_tokens = &stop_tokens,
+        .stop_tokens = effective_stops,
         .seed = seed,
     };
 
