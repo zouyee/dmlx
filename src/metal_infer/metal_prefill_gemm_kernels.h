@@ -257,7 +257,7 @@ kernel void dmlx_prefill_gemm_bf16(
     for (uint k0 = 0; k0 < p.K; k0 += DMLX_BK) {
         const uint gm = m0 + row;
         threadgroup half *a_dst = As + row * DMLX_A_STRIDE + col_base;
-        if (gm < p.M && (k0 + col_base + 16) <= p.K) {
+        if (gm < p.M && ((p.K & 3u) == 0u) && (k0 + col_base + 16) <= p.K) {
             const device bfloat4 *src4 = (const device bfloat4 *)(X + (ulong)gm * p.K + k0 + col_base);
             #pragma unroll
             for (uint v = 0; v < 4; ++v) {
@@ -274,7 +274,7 @@ kernel void dmlx_prefill_gemm_bf16(
 
         const uint gn = n0 + row;
         threadgroup half *b_dst = Bs + row * DMLX_B_STRIDE + col_base;
-        if (gn < p.N && (k0 + col_base + 16) <= p.K) {
+        if (gn < p.N && ((p.K & 3u) == 0u) && (k0 + col_base + 16) <= p.K) {
             const device bfloat4 *src4 = (const device bfloat4 *)(W + (ulong)gn * p.K + k0 + col_base);
             #pragma unroll
             for (uint v = 0; v < 4; ++v) {

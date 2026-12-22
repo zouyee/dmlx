@@ -281,6 +281,38 @@ test "PrefillGemm BF16 and grouped MoE gather Q4 match CPU FP32 reference" {
         try std.testing.expect(max_diff < 1e-2);
     }
 
+    // 1b. Dense BF16 GEMM -> BF16 output + non-multiple-of-4 K tail (exercises MPP BF16 out & scalar fallback)
+    {
+        const m: u32 = 19;
+        const n: u32 = 23;
+        const k: u32 = 17;
+        var bx = try rt.allocBuf(m * k * 2, false);
+        defer rt.freeBuf(&bx);
+        var bw = try rt.allocBuf(n * k * 2, false);
+        defer rt.freeBuf(&bw);
+        var by = try rt.allocBuf(m * n * 2, false);
+        defer rt.freeBuf(&by);
+
+        const x_bf = bx.asSlice(u16);
+        for (x_bf) |*v| v.* = f32ToBf16((rand.float(f32) - 0.5) * 0.5);
+        const w_bf = bw.asSlice(u16);
+        for (w_bf) |*v| v.* = f32ToBf16((rand.float(f32) - 0.5) * 0.5);
+
+        try gemm.runBf16(bx, bw, by, m, n, k, false);
+        const y_gpu = by.asConstSlice(u16);
+        var max_diff: f32 = 0.0;
+        for (0..m) |r| {
+            for (0..n) |c| {
+                var acc: f32 = 0.0;
+                for (0..k) |kk| {
+                    acc += bf16ToF32(x_bf[r * k + kk]) * bf16ToF32(w_bf[c * k + kk]);
+                }
+                max_diff = @max(max_diff, @abs(bf16ToF32(y_gpu[r * n + c]) - acc));
+            }
+        }
+        try std.testing.expect(max_diff < 2e-2);
+    }
+
     // 2. Grouped MoE Gather Q4 g64
     {
         const num_experts: u32 = 4;

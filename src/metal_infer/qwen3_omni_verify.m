@@ -1101,7 +1101,10 @@ int qwen3_omni_native_prefill_chunk(
                     .n_heads = 32u, .n_kv_heads = 4u, .head_dim = 128u,
                     .sliding_window = 0u, .out_is_f16 = 0,
                 };
-                dmlx_prefill_attn_encode(eng->prefill_attn, (__bridge void *)enc, &ad);
+                if (dmlx_prefill_attn_encode(eng->prefill_attn, (__bridge void *)enc, &ad) != 0) {
+                    [enc endEncoding];
+                    return -1;
+                }
                 dmlx_enc_cache_reset(&ec);
             } else {
                 dmlx_enc_set_pso(enc, &ec, eng->p_gqa_causal_attn);

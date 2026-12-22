@@ -139,6 +139,20 @@ int dmlx_prefill_attn_encode(
     const uint32_t gqa_ratio = d->n_heads / d->n_kv_heads;
     if (gqa_ratio == 0 || gqa_ratio > 8u) return -2;
 
+    if (d->prefix_len > 0) {
+        if (!d->prefix_k_slab || !d->prefix_v_slab) return -2;
+        if (d->prefix_cap < d->prefix_len) return -2;
+    }
+    const uint64_t total_kv_needed = (uint64_t)d->old_kv_len + (uint64_t)d->S;
+    const uint64_t total_kv_cap = (uint64_t)d->kv_cap + (uint64_t)d->prefix_len;
+    if (total_kv_needed > total_kv_cap) return -2;
+    if (d->gate_buf) {
+        if ((d->S > 1u && d->gate_row_stride == 0u) ||
+            (d->n_heads > 1u && d->gate_head_stride == 0u)) {
+            return -2;
+        }
+    }
+
     int hd_idx = -1;
     if (d->head_dim == 128u) hd_idx = 0;
     else if (d->head_dim == 256u) hd_idx = 1;
@@ -152,10 +166,10 @@ int dmlx_prefill_attn_encode(
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_compute_enc;
 
     // Bind dummy valid buffers for optional prefix/gate slots so Metal validation always passes.
-    void *pk = (d->prefix_len > 0 && d->prefix_k_slab) ? d->prefix_k_slab : d->k_slab;
-    size_t pk_off = (d->prefix_len > 0 && d->prefix_k_slab) ? d->prefix_k_off : d->k_off;
-    void *pv = (d->prefix_len > 0 && d->prefix_v_slab) ? d->prefix_v_slab : d->v_slab;
-    size_t pv_off = (d->prefix_len > 0 && d->prefix_v_slab) ? d->prefix_v_off : d->v_off;
+    void *pk = (d->prefix_len > 0) ? d->prefix_k_slab : d->k_slab;
+    size_t pk_off = (d->prefix_len > 0) ? d->prefix_k_off : d->k_off;
+    void *pv = (d->prefix_len > 0) ? d->prefix_v_slab : d->v_slab;
+    size_t pv_off = (d->prefix_len > 0) ? d->prefix_v_off : d->v_off;
     void *gb = d->gate_buf ? d->gate_buf : d->q_buf;
     size_t gb_off = d->gate_buf ? d->gate_off : d->q_off;
 
@@ -163,8 +177,8 @@ int dmlx_prefill_attn_encode(
     p.S = d->S;
     p.old_kv_len = d->old_kv_len;
     p.kv_cap = d->kv_cap;
-    p.prefix_len = (d->prefix_len > 0 && d->prefix_k_slab && d->prefix_v_slab) ? d->prefix_len : 0u;
-    p.prefix_cap = (p.prefix_len > 0) ? d->prefix_cap : d->kv_cap;
+    p.prefix_len = d->prefix_len;
+    p.prefix_cap = (d->prefix_len > 0) ? d->prefix_cap : d->kv_cap;
     p.n_heads = d->n_heads;
     p.n_kv_heads = d->n_kv_heads;
     p.gqa_ratio = gqa_ratio;

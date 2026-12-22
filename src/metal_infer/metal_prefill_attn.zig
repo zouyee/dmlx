@@ -251,4 +251,63 @@ test "PrefillAttn matches CPU FP32 reference across HD=128/256, GQA, prefix, gat
     try runCaseAndCheck(allocator, &rt, &attn, 21, 19, 9, 16, 2, 256, 0, true, false, 303);
     // Sliding window style: HD=128, GQA 4:1, window=16
     try runCaseAndCheck(allocator, &rt, &attn, 29, 10, 0, 8, 2, 128, 16, false, false, 404);
+    // GQA 1:1 (single simdgroup TG=32), S=1, old_kv_len=0, HD=128, f16 out + gate
+    try runCaseAndCheck(allocator, &rt, &attn, 1, 0, 0, 2, 2, 128, 0, true, true, 505);
+    // Combined prefix KV + sliding window crossing prefix boundary (HD=128, GQA 2:1)
+    try runCaseAndCheck(allocator, &rt, &attn, 15, 20, 12, 4, 2, 128, 14, false, false, 606);
+}
+
+test "PrefillAttn rejects invalid descriptors and capacity overflows" {
+    var rt = try rt_mod.MetalRuntime.init(0.70);
+    defer rt.deinit();
+    var attn = try PrefillAttn.init(&rt);
+    defer attn.deinit();
+
+    var dummy = try rt.allocBuf(4096, false);
+    defer rt.freeBuf(&dummy);
+
+    // 1. prefix_len > 0 without prefix slabs must fail instead of silently zeroing prefix_len
+    var d1 = std.mem.zeroes(c_api.DmlxPrefillAttnDesc);
+    d1.q_buf = dummy.raw.mtl_buf;
+    d1.k_slab = dummy.raw.mtl_buf;
+    d1.v_slab = dummy.raw.mtl_buf;
+    d1.out_buf = dummy.raw.mtl_buf;
+    d1.prefix_len = 8;
+    d1.prefix_cap = 16;
+    d1.S = 4;
+    d1.old_kv_len = 8;
+    d1.kv_cap = 16;
+    d1.n_heads = 8;
+    d1.n_kv_heads = 2;
+    d1.head_dim = 128;
+    try std.testing.expectError(error.PrefillAttnFailed, attn.run(&d1));
+
+    // 2. old_kv_len + S > kv_cap + prefix_len must fail
+    var d2 = std.mem.zeroes(c_api.DmlxPrefillAttnDesc);
+    d2.q_buf = dummy.raw.mtl_buf;
+    d2.k_slab = dummy.raw.mtl_buf;
+    d2.v_slab = dummy.raw.mtl_buf;
+    d2.out_buf = dummy.raw.mtl_buf;
+    d2.S = 8;
+    d2.old_kv_len = 12;
+    d2.kv_cap = 16;
+    d2.n_heads = 8;
+    d2.n_kv_heads = 2;
+    d2.head_dim = 128;
+    try std.testing.expectError(error.PrefillAttnFailed, attn.run(&d2));
+
+    // 3. gate_buf set with zero strides for S > 1 must fail
+    var d3 = std.mem.zeroes(c_api.DmlxPrefillAttnDesc);
+    d3.q_buf = dummy.raw.mtl_buf;
+    d3.k_slab = dummy.raw.mtl_buf;
+    d3.v_slab = dummy.raw.mtl_buf;
+    d3.out_buf = dummy.raw.mtl_buf;
+    d3.gate_buf = dummy.raw.mtl_buf;
+    d3.S = 4;
+    d3.old_kv_len = 0;
+    d3.kv_cap = 16;
+    d3.n_heads = 8;
+    d3.n_kv_heads = 2;
+    d3.head_dim = 128;
+    try std.testing.expectError(error.PrefillAttnFailed, attn.run(&d3));
 }

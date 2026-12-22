@@ -1986,9 +1986,7 @@ static int run_forward_impl(
         }
 
         [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) {
+        if (dmlx_commit_and_wait(cb, "muse_glimmer_forward") != 0) {
             eng->last_logits_rows = 0;
             return -3;
         }

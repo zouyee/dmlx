@@ -21,6 +21,8 @@
 #import "metal_common.h"
 #import "metal_kv_cache.h"
 
+__attribute__((weak)) extern int dmlx_runtime_metal_mpp_enabled(void);
+
 #define MAX_LAYERS 64
 #define MAX_GDN 48
 #define MAX_ATTN 16
@@ -275,6 +277,16 @@ typedef struct {
 @end
 
 @implementation Qwen38NativeEngineImpl
+- (void)dealloc {
+    if (self->prefill_gemm) {
+        dmlx_prefill_gemm_destroy(self->prefill_gemm);
+        self->prefill_gemm = NULL;
+    }
+    if (self->prefill_attn) {
+        dmlx_prefill_attn_destroy(self->prefill_attn);
+        self->prefill_attn = NULL;
+    }
+}
 @end
 
 static inline BufSlice wrap_tensor(id<MTLDevice> dev, Qwen38TensorView tv) {
@@ -507,23 +519,24 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     eng->p_ane_join_add_rmsnorm = make_pso(dev, lib, "q38_ane_join_add_rmsnorm");
     eng->p_ane_tap_copy     = make_pso(dev, lib, "q38_ane_tap_copy");
 
-    if (@available(macOS 26.0, *)) {
-        MTLCompileOptions *mpp_opts = [[MTLCompileOptions alloc] init];
-        // MTLLanguageVersion4_0 == (4 << 16); numeric cast keeps macOS 15 SDKs (CI) compiling cleanly.
-        mpp_opts.languageVersion = (MTLLanguageVersion)(4u << 16);
-        NSError *mpp_err = nil;
-        id<MTLLibrary> mpp_lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:QWEN38_MPP_MSL]
-                                                   options:mpp_opts
-                                                     error:&mpp_err];
-        if (mpp_lib) {
-            eng->p_qmm_mpp_bm64 = make_pso(dev, mpp_lib, "q38_qmm_mpp_bm64_bn64");
-        } else {
-            fprintf(stderr, "[qwen38_native] Metal 4 MPP unavailable (falling back to metal_prefill_gemm): %s\n",
-                    mpp_err ? [[mpp_err localizedDescription] UTF8String] : "unknown");
+    const int mpp_enabled = dmlx_runtime_metal_mpp_enabled ? dmlx_runtime_metal_mpp_enabled() : 1;
+    if (mpp_enabled) {
+        if (@available(macOS 26.0, *)) {
+            MTLCompileOptions *mpp_opts = [[MTLCompileOptions alloc] init];
+            // MTLLanguageVersion4_0 == (4 << 16); numeric cast keeps macOS 15 SDKs (CI) compiling cleanly.
+            mpp_opts.languageVersion = (MTLLanguageVersion)(4u << 16);
+            NSError *mpp_err = nil;
+            id<MTLLibrary> mpp_lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:QWEN38_MPP_MSL]
+                                                       options:mpp_opts
+                                                         error:&mpp_err];
+            if (mpp_lib) {
+                eng->p_qmm_mpp_bm64 = make_pso(dev, mpp_lib, "q38_qmm_mpp_bm64_bn64");
+            } else {
+                fprintf(stderr, "[qwen38_native] Metal 4 MPP unavailable (falling back to metal_prefill_gemm): %s\n",
+                        mpp_err ? [[mpp_err localizedDescription] UTF8String] : "unknown");
+            }
         }
     }
-    eng->prefill_gemm = dmlx_prefill_gemm_create_with_device((__bridge void *)dev, (__bridge void *)eng->queue);
-    eng->prefill_attn = dmlx_prefill_attn_create_with_device((__bridge void *)dev, (__bridge void *)eng->queue);
 
     if (!eng->p_embed_rmsnorm || !eng->p_add_rmsnorm || !eng->p_copy_tap ||
         !eng->p_qmm_ct2_k5120 || !eng->p_qmm_ct2_k6144 || !eng->p_qmm_ct2_k17408 ||
@@ -543,6 +556,8 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     if (desc->vocab_size <= 0 || desc->attn_rotary_dims <= 0 || desc->attn_rotary_dims > 64 || !desc->embed_bf16.ptr) {
         return NULL;
     }
+    eng->prefill_gemm = dmlx_prefill_gemm_create_with_device((__bridge void *)dev, (__bridge void *)eng->queue);
+    eng->prefill_attn = dmlx_prefill_attn_create_with_device((__bridge void *)dev, (__bridge void *)eng->queue);
 
     eng->num_layers = desc->num_layers;
     eng->H = desc->hidden_size;
@@ -2236,7 +2251,10 @@ int qwen38_native_prefill_chunk(
                     ad.n_kv_heads = 4u;
                     ad.head_dim = 256u;
                     ad.out_is_f16 = 1;
-                    dmlx_prefill_attn_encode(eng->prefill_attn, (__bridge void *)enc, &ad);
+                    if (dmlx_prefill_attn_encode(eng->prefill_attn, (__bridge void *)enc, &ad) != 0) {
+                        [enc endEncoding];
+                        return -1;
+                    }
                 } else if (eng->p_attn_pf_sdpa_gate_bm2 && S_u32 >= 8u) {
                     [enc setComputePipelineState:eng->p_attn_pf_sdpa_gate_bm2];
                     [enc setBuffer:eng->pf_attn_q offset:0 atIndex:0];
@@ -2604,7 +2622,18 @@ static void encode_ane_mixer_half(
             ad.n_kv_heads = 4u;
             ad.head_dim = 256u;
             ad.out_is_f16 = 1;
-            dmlx_prefill_attn_encode(eng->prefill_attn, (__bridge void *)enc, &ad);
+            if (dmlx_prefill_attn_encode(eng->prefill_attn, (__bridge void *)enc, &ad) != 0) {
+                [enc setComputePipelineState:eng->p_attn_pf_sdpa_gate];
+                [enc setBuffer:eng->ane_attn_q offset:0 atIndex:0];
+                [enc setBuffer:attn_k[ai].buf offset:attn_k[ai].offset atIndex:1];
+                [enc setBuffer:attn_v[ai].buf offset:attn_v[ai].offset atIndex:2];
+                [enc setBuffer:eng->ane_attn_q_lin offset:0 atIndex:3];
+                [enc setBuffer:eng->ane_attn_gated offset:0 atIndex:4];
+                [enc setBytes:sd_params length:sizeof(sd_params) atIndex:5];
+                [enc setBuffer:attn_pk[ai].buf offset:attn_pk[ai].offset atIndex:6];
+                [enc setBuffer:attn_pv[ai].buf offset:attn_pv[ai].offset atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(24, (NSUInteger)rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
         } else if (eng->p_attn_pf_sdpa_gate_bm2 && rows >= 8u) {
             [enc setComputePipelineState:eng->p_attn_pf_sdpa_gate_bm2];
             [enc setBuffer:eng->ane_attn_q offset:0 atIndex:0];
@@ -2910,11 +2939,10 @@ int qwen38_native_ane_prefill_chunk(
                     encode_qmm(enc, eng, eng->ane_normed[1], 0, &eng->lm_head, eng->ane_logits, 0, 1, 1);
                 }
                 [enc endEncoding];
-                [cb commit];
+                if (dmlx_commit_and_wait(cb, "qwen38_prefill_ane") != 0) return -1;
             }
         }
 
-        [cb waitUntilCompleted];
         if (ane_split_failed(ane) != 0) return -1;
 
         uint64_t t1 = mach_absolute_time();

@@ -223,7 +223,11 @@ int dmlx_prefill_gemm_encode_bf16(
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_compute_enc;
     DmlxQmmParamsHost p = { M, N, K, out_is_f32 ? 1u : 0u };
     id<MTLComputePipelineState> mpp_pso = out_is_f32 ? g->pso_bf16_mpp_f32 : g->pso_bf16_mpp_bf16;
-    if (mpp_pso && M <= (uint32_t)INT32_MAX && N <= (uint32_t)INT32_MAX && K <= (uint32_t)INT32_MAX) {
+    const int mpp_idx_ok =
+        ((uint64_t)M * (uint64_t)K <= (uint64_t)INT32_MAX) &&
+        ((uint64_t)N * (uint64_t)K <= (uint64_t)INT32_MAX) &&
+        ((uint64_t)M * (uint64_t)N <= (uint64_t)INT32_MAX);
+    if (mpp_pso && mpp_idx_ok) {
         [enc setComputePipelineState:mpp_pso];
         [enc setBuffer:(__bridge id<MTLBuffer>)x_buf offset:x_off atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)w_buf offset:w_off atIndex:1];

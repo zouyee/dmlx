@@ -317,6 +317,16 @@ static int wrap_ple(id<MTLDevice> dev, const Qwen4PleDesc *v, Q4PleBuf *out, NSM
 @end
 
 @implementation Qwen4NativeEngineImpl
+- (void)dealloc {
+    if (self->prefill_gemm) {
+        dmlx_prefill_gemm_destroy(self->prefill_gemm);
+        self->prefill_gemm = NULL;
+    }
+    if (self->prefill_attn) {
+        dmlx_prefill_attn_destroy(self->prefill_attn);
+        self->prefill_attn = NULL;
+    }
+}
 @end
 
 static inline id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name) {
@@ -533,8 +543,6 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
 
         Qwen4NativeEngineImpl *e = [[Qwen4NativeEngineImpl alloc] init];
         e->runtime = rt;
-        e->prefill_gemm = rt ? dmlx_prefill_gemm_create(rt) : NULL;
-        e->prefill_attn = rt ? dmlx_prefill_attn_create(rt) : NULL;
         e->dev = dev;
         e->queue = queue;
         e->lib = lib;
@@ -834,6 +842,9 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
             e->residency_set = dmlx_create_residency_set(dev, rl, queue, "qwen4_native");
             if (e->kv_q8.enabled) dmlx_kv_hadamard_bank_add_residency(&e->kv_q8, e->residency_set);
         }
+
+        e->prefill_gemm = rt ? dmlx_prefill_gemm_create(rt) : NULL;
+        e->prefill_attn = rt ? dmlx_prefill_attn_create(rt) : NULL;
 
         return (Qwen4NativeEngine *)CFBridgingRetain(e);
     }
@@ -3588,7 +3599,10 @@ int qwen4_native_prefill_chunk(
                     ad.n_heads = 16u;
                     ad.n_kv_heads = 2u;
                     ad.head_dim = 256u;
-                    dmlx_prefill_attn_encode(e->prefill_attn, (__bridge void *)enc, &ad);
+                    if (dmlx_prefill_attn_encode(e->prefill_attn, (__bridge void *)enc, &ad) != 0) {
+                        [enc endEncoding];
+                        return -1;
+                    }
                     Q4_BARRIER(enc);
                 } else if (old_kv >= 256u && S <= Q4_MAX_PREFILL) {
                     [enc setComputePipelineState:e->p_full_dense_sdpa_split];
@@ -4270,7 +4284,10 @@ int qwen4_native_prefill_batch(
                         ad.n_heads = 16u;
                         ad.n_kv_heads = 2u;
                         ad.head_dim = 256u;
-                        dmlx_prefill_attn_encode(e->prefill_attn, (__bridge void *)enc, &ad);
+                        if (dmlx_prefill_attn_encode(e->prefill_attn, (__bridge void *)enc, &ad) != 0) {
+                            [enc endEncoding];
+                            return -1;
+                        }
                     } else {
                         [enc setComputePipelineState:e->p_full_prefill_sdpa_gate];
                         [enc setBuffer:e->b_full_q offset:(NSUInteger)off * 4096u * 2u atIndex:0];
