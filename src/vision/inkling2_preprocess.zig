@@ -53,7 +53,18 @@ fn validateImageDimensions(w: usize, h: usize) !void {
     _ = try validateTokenCount(rows, cols);
 }
 
-fn preprocessRgba(allocator: std.mem.Allocator, ctx: EagerContext, rgba: []const u8, h: usize, w: usize) !PreprocessOut {
+pub const CpuPreprocessOut = struct {
+    pixels_f32: []f32,
+    n_patches: usize,
+    grid_thw: [3]i32,
+    n_image_pad: usize,
+
+    pub fn deinit(self: *CpuPreprocessOut, allocator: std.mem.Allocator) void {
+        allocator.free(self.pixels_f32);
+    }
+};
+
+fn preprocessRgbaCpu(allocator: std.mem.Allocator, rgba: []const u8, h: usize, w: usize) !CpuPreprocessOut {
     if (h == 0 or w == 0 or rgba.len != h * w * 4) return error.InvalidImageDimensions;
     const rows = (h + cell_size - 1) / cell_size;
     const cols = (w + cell_size - 1) / cell_size;
@@ -61,7 +72,7 @@ fn preprocessRgba(allocator: std.mem.Allocator, ctx: EagerContext, rgba: []const
     const n_patches = std.math.mul(usize, tokens, merge_size * merge_size) catch return error.ImageTooLarge;
     const value_count = std.math.mul(usize, n_patches, patch_width) catch return error.ImageTooLarge;
     const flat = try allocator.alloc(f32, value_count);
-    defer allocator.free(flat);
+    errdefer allocator.free(flat);
 
     var patch_row: usize = 0;
     for (0..rows) |tr| {
@@ -91,13 +102,50 @@ fn preprocessRgba(allocator: std.mem.Allocator, ctx: EagerContext, rgba: []const
         }
     }
 
-    const pixels_f32 = try Array.fromData(allocator, f32, flat, &.{ @intCast(n_patches), @intCast(patch_width) });
-    defer pixels_f32.deinit();
     return .{
-        .pixels = try ops.astype(ctx, pixels_f32, .bfloat16),
+        .pixels_f32 = flat,
+        .n_patches = n_patches,
         .grid_thw = .{ 1, @intCast(rows), @intCast(cols) },
         .n_image_pad = tokens,
     };
+}
+
+fn preprocessRgba(allocator: std.mem.Allocator, ctx: EagerContext, rgba: []const u8, h: usize, w: usize) !PreprocessOut {
+    var cpu = try preprocessRgbaCpu(allocator, rgba, h, w);
+    defer cpu.deinit(allocator);
+    const pixels_f32 = try Array.fromData(allocator, f32, cpu.pixels_f32, &.{ @intCast(cpu.n_patches), @intCast(patch_width) });
+    defer pixels_f32.deinit();
+    return .{
+        .pixels = try ops.astype(ctx, pixels_f32, .bfloat16),
+        .grid_thw = cpu.grid_thw,
+        .n_image_pad = cpu.n_image_pad,
+    };
+}
+
+pub fn preprocessImageBytesCpu(allocator: std.mem.Allocator, bytes: []const u8) !CpuPreprocessOut {
+    var x: c_int = 0;
+    var y: c_int = 0;
+    var channels: c_int = 0;
+    const len: c_int = std.math.cast(c_int, bytes.len) orelse return error.ImageTooLarge;
+    if (stbi_info_from_memory(bytes.ptr, len, &x, &y, &channels) == 0) {
+        if (dmlx_imageio_image_info(bytes.ptr, bytes.len, &x, &y) == 0) return error.ImageDecodeFailed;
+    }
+    if (x <= 0 or y <= 0) return error.InvalidImageDimensions;
+    try validateImageDimensions(@intCast(x), @intCast(y));
+    const data = stbi_load_from_memory(bytes.ptr, len, &x, &y, &channels, 4);
+    if (data != null) {
+        defer stbi_image_free(data);
+        if (x <= 0 or y <= 0) return error.InvalidImageDimensions;
+        const w: usize = @intCast(x);
+        const h: usize = @intCast(y);
+        return preprocessRgbaCpu(allocator, data[0 .. w * h * 4], h, w);
+    }
+    const rgba = dmlx_imageio_decode_rgba(bytes.ptr, bytes.len, &x, &y) orelse return error.ImageDecodeFailed;
+    defer std.c.free(rgba);
+    if (x <= 0 or y <= 0) return error.InvalidImageDimensions;
+    const w: usize = @intCast(x);
+    const h: usize = @intCast(y);
+    return preprocessRgbaCpu(allocator, rgba[0 .. w * h * 4], h, w);
 }
 
 pub fn preprocessImageBytes(allocator: std.mem.Allocator, ctx: EagerContext, bytes: []const u8) !PreprocessOut {

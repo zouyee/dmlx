@@ -803,16 +803,38 @@ pub const Inkling2NativeRunner = struct {
     }
 
     pub fn forwardTokens(self: *Inkling2NativeRunner, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
+        return self.forwardTokensWithVision(tokens, 0, &.{}, out_logits_f32);
+    }
+
+    pub fn forwardTokensWithVision(
+        self: *Inkling2NativeRunner,
+        tokens: []const u32,
+        image_token_id: u32,
+        vision_f32: []const f32,
+        out_logits_f32: ?[]f32,
+    ) !u32 {
         if (tokens.len == 0) return error.EmptyTokens;
         const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
         if (out_logits_f32) |dst| {
             if (dst.len < vocab) return error.OutputBufferTooSmall;
         }
 
+        const hidden: usize = @intCast(self.cfg.hidden_size);
+        var vis_bf16: []u16 = &.{};
+        defer if (vis_bf16.len > 0) self.allocator.free(vis_bf16);
+        const total_vis_rows: usize = if (vision_f32.len > 0 and hidden > 0) vision_f32.len / hidden else 0;
+        if (total_vis_rows > 0) {
+            vis_bf16 = try self.allocator.alloc(u16, total_vis_rows * hidden);
+            for (vision_f32[0 .. total_vis_rows * hidden], 0..) |v, idx| {
+                const bits: u32 = @bitCast(v);
+                vis_bf16[idx] = @truncate((bits +% 0x7FFF +% ((bits >> 16) & 1)) >> 16);
+            }
+        }
+
         for (&self.visits) |*v| try v.ensureCap(&self.rt, @intCast(tokens.len));
         var vviews: [MAX_VISITS]ink2_nv.Ink2VisitStateView = undefined;
 
-        if (tokens.len == 1 and out_logits_f32 == null) {
+        if (tokens.len == 1 and out_logits_f32 == null and total_vis_rows == 0) {
             for (0..MAX_VISITS) |vi| vviews[vi] = self.visits[vi].toView();
             const parents = [_]i32{-1};
             const vinp: ink2_nv.Ink2VerifyInputs = .{
@@ -843,6 +865,7 @@ pub const Inkling2NativeRunner = struct {
         else
             0;
         var pos_off: usize = 0;
+        var vis_off: usize = 0;
         var last_logits: ?[*]const f32 = null;
         const prefill_chunk = runtime_config.prefillChunkSizeForMoeSingleHalf(128).chunk_tokens;
         if (tokens.len >= qwen4_ane_mod.min_rows) self.ensureAne();
@@ -851,6 +874,13 @@ pub const Inkling2NativeRunner = struct {
             const chunk = tokens[pos_off .. pos_off + chunk_len];
             const is_last = (pos_off + chunk_len == tokens.len);
             const want_taps = (self.df2 != null) and (pos_off + chunk_len > tail_window_start);
+            var chunk_vis: usize = 0;
+            if (total_vis_rows > 0) {
+                for (chunk) |tid| {
+                    if (tid == image_token_id) chunk_vis += 1;
+                }
+            }
+            const avail_vis = if (vis_off < total_vis_rows) @min(chunk_vis, total_vis_rows - vis_off) else 0;
             for (0..MAX_VISITS) |vi| vviews[vi] = self.visits[vi].toView();
             const pinp: ink2_nv.Ink2PrefillInputs = .{
                 .token_ids = chunk.ptr,
@@ -858,7 +888,11 @@ pub const Inkling2NativeRunner = struct {
                 .compute_logits = if (is_last) 1 else 0,
                 .capture_taps = if (want_taps) 1 else 0,
                 .visits = &vviews,
+                .vision_features_bf16 = if (avail_vis > 0) @ptrCast(vis_bf16[vis_off * hidden ..].ptr) else null,
+                .vision_count = @intCast(avail_vis),
+                .image_token_id = if (avail_vis > 0) image_token_id else 0,
             };
+            vis_off += avail_vis;
             if (self.df2) |df2| df2.sync();
             var pout: ink2_nv.Ink2PrefillOutputs = std.mem.zeroes(ink2_nv.Ink2PrefillOutputs);
             if (ink2_nv.inkling2_native_prefill_chunk(self.eng, &pinp, &pout) != 0) return error.Inkling2NativePrefillFailed;

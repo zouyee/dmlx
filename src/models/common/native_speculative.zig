@@ -254,10 +254,10 @@ pub const NativeSpecPlanner = struct {
                 self.pos_reached[i] += 1.0;
                 if (i <= acc) self.pos_accepted[i] += 1.0;
             }
-            if (cal_opt) |cal| {
-                if (round_ms > 0.0) {
-                    cal.observe(batch_size, drafted, round_ms, @floatFromInt(accepted_drafts));
-                }
+        }
+        if (cal_opt) |cal| {
+            if (round_ms > 0.0) {
+                cal.observe(batch_size, drafted, round_ms, @floatFromInt(accepted_drafts));
             }
         }
     }

@@ -166,6 +166,45 @@ fn patchifyNorm(img: []const f32, rh: usize, rw: usize, out: []f32) void {
     }
 }
 
+pub const CpuPreprocessOut = struct {
+    pixels_f32: []f32,
+    n_patches: usize,
+    row_dim: usize,
+    grid_thw: [3]i32,
+    n_image_pad: usize,
+
+    pub fn deinit(self: *CpuPreprocessOut, allocator: std.mem.Allocator) void {
+        allocator.free(self.pixels_f32);
+    }
+};
+
+pub fn preprocessImageBytesCpu(allocator: std.mem.Allocator, bytes: []const u8) !CpuPreprocessOut {
+    var decoded = try decodeRgbBytes(bytes);
+    defer decoded.deinit();
+    const size = try smartResize(@intCast(decoded.height), @intCast(decoded.width), @intCast(PATCH * MERGE), MIN_PIXELS, effectiveMaxPixels());
+    const rh: usize = @intCast(size[0]);
+    const rw: usize = @intCast(size[1]);
+
+    const norm = try allocator.alloc(f32, rh * rw * 3);
+    defer allocator.free(norm);
+    resizeBilinearNormalized(decoded.pixels, decoded.height, decoded.width, norm, rh, rw);
+
+    const gh = rh / PATCH;
+    const gw = rw / PATCH;
+    const n_patches = gh * gw; // grid_t = 1
+    const row_dim = 3 * TEMPORAL_PATCH * PATCH * PATCH;
+    const flat = try allocator.alloc(f32, n_patches * row_dim);
+    errdefer allocator.free(flat);
+    patchifyNorm(norm, rh, rw, flat);
+    return .{
+        .pixels_f32 = flat,
+        .n_patches = n_patches,
+        .row_dim = row_dim,
+        .grid_thw = .{ 1, @intCast(gh), @intCast(gw) },
+        .n_image_pad = (gh / MERGE) * (gw / MERGE),
+    };
+}
+
 fn preprocessRgb(allocator: std.mem.Allocator, ctx: EagerContext, rgb: []const u8, h: usize, w: usize) !PreprocessOut {
     const size = try smartResize(@intCast(h), @intCast(w), @intCast(PATCH * MERGE), MIN_PIXELS, effectiveMaxPixels());
     const rh: usize = @intCast(size[0]);

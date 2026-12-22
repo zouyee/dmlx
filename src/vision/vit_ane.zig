@@ -17,6 +17,7 @@
 //! unavailable, or the input patch count falls outside the compiled ANE bucket.
 
 const std = @import("std");
+const runtime_config = @import("../runtime_config.zig");
 const rt_mod = @import("../metal_infer/metal_runtime.zig");
 const mm_mod = @import("../metal_infer/multimodal_native.zig");
 
@@ -192,9 +193,7 @@ pub const VitAneBackend = struct {
     /// Returns `null` when disabled (`DMLX_VIT_ANE` unset or `"0"`), unsupported,
     /// or ANE compilation fails (caller continues on Metal GPU seamlessly).
     pub fn tryInitFromEnv(hidden: usize, intermediate: usize) ?VitAneBackend {
-        const env_z = std.c.getenv("DMLX_VIT_ANE") orelse return null;
-        const val = std.mem.span(env_z);
-        if (val.len == 0 or std.mem.eql(u8, val, "0") or std.mem.eql(u8, val, "false")) return null;
+        if (!runtime_config.vitAneEnabled()) return null;
         if (!isAneAvailable()) return null;
 
         const mode = detectHostChipMode();

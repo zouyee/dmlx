@@ -344,6 +344,7 @@ fn printUsage() void {
         \\    --prefix-cache-mb <n>       Prefix snapshot budget in MiB, 0 disables (default: 4096)
         \\    --mlx / --native            Engine path (DeepSeek V4 native default)
         \\    --smelt / --mlock-backbone  MoE partial loading / lock backbone in RAM
+        \\    --vit-ane / --no-vit-ane    Offload native ViT MLP to CoreAI ANE (default: off)
         \\    --distributed               Enable distributed tensor parallelism
         \\
         \\Model tools:
@@ -473,6 +474,10 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
         } else if (std.mem.eql(u8, flag, "--no-speculative")) {
             cmd.speculative_explicit_off = true;
             cmd.speculative_mtp = null;
+        } else if (std.mem.eql(u8, flag, "--vit-ane")) {
+            root.runtime_config.setVitAneOverride(true);
+        } else if (std.mem.eql(u8, flag, "--no-vit-ane")) {
+            root.runtime_config.setVitAneOverride(false);
         } else if (std.mem.eql(u8, flag, "--daemon") or std.mem.eql(u8, flag, "-d")) {
             cmd.daemon = true;
         } else if (std.mem.eql(u8, flag, "--smelt")) {

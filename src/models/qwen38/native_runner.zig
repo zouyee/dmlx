@@ -605,10 +605,32 @@ pub const Qwen38NativeRunner = struct {
     }
 
     pub fn forwardTokens(self: *Qwen38NativeRunner, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
+        return self.forwardTokensWithVision(tokens, 0, &.{}, out_logits_f32);
+    }
+
+    pub fn forwardTokensWithVision(
+        self: *Qwen38NativeRunner,
+        tokens: []const u32,
+        image_token_id: u32,
+        vision_f32: []const f32,
+        out_logits_f32: ?[]f32,
+    ) !u32 {
         if (tokens.len == 0) return error.EmptyTokens;
         const vocab: usize = @intCast(self.cfg.vocab_size);
         if (out_logits_f32) |dst| {
             if (dst.len < vocab) return error.OutputBufferTooSmall;
+        }
+
+        const hidden: usize = @intCast(self.cfg.hidden_size);
+        var vis_bf16: []u16 = &.{};
+        defer if (vis_bf16.len > 0) self.allocator.free(vis_bf16);
+        const total_vis_rows: usize = if (vision_f32.len > 0 and hidden > 0) vision_f32.len / hidden else 0;
+        if (total_vis_rows > 0) {
+            vis_bf16 = try self.allocator.alloc(u16, total_vis_rows * hidden);
+            for (vision_f32[0 .. total_vis_rows * hidden], 0..) |v, idx| {
+                const bits: u32 = @bitCast(v);
+                vis_bf16[idx] = @truncate((bits +% 0x7FFF +% ((bits >> 16) & 1)) >> 16);
+            }
         }
 
         var run_tokens = tokens;
@@ -616,22 +638,27 @@ pub const Qwen38NativeRunner = struct {
         if (self.pending_reset) {
             self.pending_reset = false;
             is_new_prompt = true;
-            if (self.findBestPrefix(tokens, out_logits_f32 == null)) |snap| {
-                try self.restorePrefixSnapshot(snap);
-                if (snap.tokens.len == tokens.len and snap.has_next_tok and out_logits_f32 == null) {
-                    std.log.info("[qwen38_native] prefix cache exact hit: reused {d}/{d} tokens", .{
+            if (total_vis_rows == 0) {
+                if (self.findBestPrefix(tokens, out_logits_f32 == null)) |snap| {
+                    try self.restorePrefixSnapshot(snap);
+                    if (snap.tokens.len == tokens.len and snap.has_next_tok and out_logits_f32 == null) {
+                        std.log.info("[qwen38_native] prefix cache exact hit: reused {d}/{d} tokens", .{
+                            snap.tokens.len,
+                            tokens.len,
+                        });
+                        self.spec.recordPrompt(tokens, snap.next_tok);
+                        return snap.next_tok;
+                    }
+                    run_tokens = tokens[snap.tokens.len..];
+                    std.log.info("[qwen38_native] prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
                         snap.tokens.len,
                         tokens.len,
+                        run_tokens.len,
                     });
-                    self.spec.recordPrompt(tokens, snap.next_tok);
-                    return snap.next_tok;
+                } else {
+                    try self.clearStates();
+                    if (self.dspine) |d| d.reset();
                 }
-                run_tokens = tokens[snap.tokens.len..];
-                std.log.info("[qwen38_native] prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
-                    snap.tokens.len,
-                    tokens.len,
-                    run_tokens.len,
-                });
             } else {
                 try self.clearStates();
                 if (self.dspine) |d| d.reset();
@@ -688,15 +715,23 @@ pub const Qwen38NativeRunner = struct {
         else
             0;
         var pos_off: usize = 0;
+        var vis_off: usize = 0;
         var last_logits_bf16: ?[*]const u16 = null;
         while (pos_off < run_tokens.len) {
             const remaining = run_tokens.len - pos_off;
-            const ane_sp = if (remaining >= ane_min_chunk) self.ensureAneSplit() else null;
+            const ane_sp = if (total_vis_rows == 0 and remaining >= ane_min_chunk) self.ensureAneSplit() else null;
             const chunk_len = if (ane_sp != null) @min(ane_max_chunk, remaining) else @min(prefill_chunk, remaining);
             const chunk = run_tokens[pos_off .. pos_off + chunk_len];
             const is_last = (pos_off + chunk_len == run_tokens.len);
             const want_taps = (self.dspine != null) and (pos_off + chunk_len > tail_window_start);
             const start_pos: i32 = self.attn_states[0].offset;
+            var chunk_vis: usize = 0;
+            if (total_vis_rows > 0) {
+                for (chunk) |tid| {
+                    if (tid == image_token_id) chunk_vis += 1;
+                }
+            }
+            const avail_vis = if (vis_off < total_vis_rows) @min(chunk_vis, total_vis_rows - vis_off) else 0;
             for (0..MAX_GDN) |gi| gdn_views[gi] = self.gdn_states[gi].toView();
             for (0..MAX_ATTN) |ai| attn_views[ai] = self.attn_states[ai].toView();
 
@@ -708,7 +743,11 @@ pub const Qwen38NativeRunner = struct {
                 .capture_taps = if (want_taps) 1 else 0,
                 .gdn_states = &gdn_views,
                 .attn_states = &attn_views,
+                .vision_features_bf16 = if (avail_vis > 0) @ptrCast(vis_bf16[vis_off * hidden ..].ptr) else null,
+                .vision_count = @intCast(avail_vis),
+                .image_token_id = if (avail_vis > 0) image_token_id else 0,
             };
+            vis_off += avail_vis;
             var pout: q38_nv.Qwen38PrefillOutputs = std.mem.zeroes(q38_nv.Qwen38PrefillOutputs);
             var ok = false;
             if (ane_sp) |sp| {

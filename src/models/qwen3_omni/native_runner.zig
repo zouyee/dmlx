@@ -565,13 +565,15 @@ pub const Qwen3OmniNativeRunner = struct {
         var draft_pars: [7]i32 = undefined;
         const n_raw: usize = self.spec.queryBypass(&draft_toks, &draft_pars);
 
+        const max_draft = self.spec.pickDraftNodesWithCal(self.spec.calibrationPtr(), 1, 1, 7, 7);
+        const max_chain = @min(max_draft + 1, 8);
         // Extract the linear chain rooted at anchor_tok (parent -1 -> 0 -> 1 -> ...).
         var verify_ids: [8]u32 = undefined;
         verify_ids[0] = anchor_tok;
         var chain_len: usize = 1;
         var expect_par: i32 = -1;
         for (0..n_raw) |i| {
-            if (chain_len >= 8) break;
+            if (chain_len >= max_chain) break;
             if (draft_pars[i] == expect_par) {
                 verify_ids[chain_len] = draft_toks[i];
                 expect_par = @intCast(i);
@@ -590,6 +592,7 @@ pub const Qwen3OmniNativeRunner = struct {
         for (0..MAX_LAYERS) |li| kv_views[li] = self.kv[li].toView();
 
         var argmax_ids: [8]u32 = undefined;
+        const t0 = std.c.mach_absolute_time();
         if (omni_nv.qwen3_omni_native_prefill_chunk(
             self.eng,
             @intCast(chain_len),
@@ -600,6 +603,8 @@ pub const Qwen3OmniNativeRunner = struct {
             &argmax_ids[0],
             null,
         ) != 0) return error.Qwen3OmniNativeDecodeFailed;
+        const dt_ns = (std.c.mach_absolute_time() - t0) * 125 / 3;
+        const round_ms = @as(f64, @floatFromInt(dt_ns)) / 1_000_000.0;
 
         var acc_len: usize = 0;
         const cap_out = @min(out_tokens.len, chain_len);
@@ -613,7 +618,7 @@ pub const Qwen3OmniNativeRunner = struct {
         self.pos = base_pos + @as(i32, @intCast(acc_len));
         self.sync_prefill_kv_next = true;
         try self.active_tokens.appendSlice(self.allocator, verify_ids[0..acc_len]);
-        self.spec.observeRound(true, chain_len - 1, acc_len - 1);
+        self.spec.observeRoundWithCal(self.spec.calibrationPtr(), 1, true, chain_len - 1, acc_len - 1, round_ms);
         self.spec.recordTokens(out_tokens[0..acc_len]);
         return acc_len;
     }

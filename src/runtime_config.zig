@@ -238,6 +238,26 @@ pub fn defaultKvQuantBits() u8 {
     return kvQuantPolicy(null, null).bits;
 }
 
+/// Process-wide CLI override for ViT ANE offload (`--vit-ane` / `--no-vit-ane`).
+/// 0 = unset (fall back to `DMLX_VIT_ANE` env), 1 = force off, 2 = force on.
+var vit_ane_cli_override = std.atomic.Value(u8).init(0);
+
+pub fn setVitAneOverride(enabled: bool) void {
+    vit_ane_cli_override.store(if (enabled) 2 else 1, .release);
+}
+
+pub fn vitAneEnabled() bool {
+    return switch (vit_ane_cli_override.load(.acquire)) {
+        2 => true,
+        1 => false,
+        else => blk: {
+            const val = envStr("DMLX_VIT_ANE") orelse break :blk false;
+            if (std.mem.eql(u8, val, "0") or std.mem.eql(u8, val, "false")) break :blk false;
+            break :blk true;
+        },
+    };
+}
+
 // ------------------------------------------------------------------
 // Audio & Realtime policies
 // ------------------------------------------------------------------

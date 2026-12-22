@@ -24,7 +24,9 @@ const verify_qmm = @import("../common/verify_qmm.zig");
 const dspark_mod = @import("dspark.zig");
 const safetensors_reader = @import("mlx").safetensors_reader;
 const inkling2_vit = @import("../../vision/inkling2_vit.zig");
+const inkling2_vit_native = @import("../../vision/inkling2_vit_native.zig");
 const inkling2_preprocess = @import("../../vision/inkling2_preprocess.zig");
+const native_st = @import("../../native_loader/safetensors.zig");
 const df2_nv = @import("../../metal_infer/dflash2_native.zig");
 const ink2_nv = @import("../../metal_infer/inkling2_verify.zig");
 const q38_nv = @import("../../metal_infer/qwen38_verify.zig");
@@ -3261,6 +3263,72 @@ const Inkling2NativeOnlyAdapter = struct {
     model_path: []const u8,
     allocator: std.mem.Allocator,
     mu: pthread.pthread_mutex_t,
+    vit: ?*inkling2_vit_native.Inkling2VitNative = null,
+    vision_ops: generation.VisionOps,
+
+    fn ensureVitLocked(self: *Inkling2NativeOnlyAdapter) !*inkling2_vit_native.Inkling2VitNative {
+        if (self.vit) |v| return v;
+        var idx = try native_st.buildIndex(self.allocator, self.model_path);
+        defer idx.deinit();
+        var pool = native_st.FdPool.init(self.allocator);
+        defer pool.deinit();
+        const vit = try inkling2_vit_native.Inkling2VitNative.load(
+            self.allocator,
+            &self.runner.rt,
+            &idx,
+            &pool,
+            self.runner.cfg.vision,
+        );
+        self.vit = vit;
+        return vit;
+    }
+
+    fn visionInspectNative(raw: *anyopaque, image: generation.VisionImage) anyerror!generation.VisionImageInfo {
+        const self: *Inkling2NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        const geom = switch (image) {
+            .path => |path| try inkling2_preprocess.inspectImageFile(self.allocator, path),
+            .bytes => |bytes| try inkling2_preprocess.inspectImageBytes(bytes),
+        };
+        return .{ .block = geom.grid_thw, .n_pads = geom.n_image_pad };
+    }
+
+    fn visionProcessNative(raw: *anyopaque, image: generation.VisionImage) anyerror!generation.VisionImageOut {
+        const self: *Inkling2NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const vit = try self.ensureVitLocked();
+        const file_bytes: ?[]u8 = switch (image) {
+            .path => |path| try inkling2_preprocess.readFileBytes(self.allocator, path),
+            .bytes => null,
+        };
+        defer if (file_bytes) |b| self.allocator.free(b);
+        const bytes = file_bytes orelse image.bytes;
+        var pp = try inkling2_preprocess.preprocessImageBytesCpu(self.allocator, bytes);
+        defer pp.deinit(self.allocator);
+        const merge: usize = @intCast(self.runner.cfg.vision.adapter_merge_size);
+        const gh: usize = @as(usize, @intCast(pp.grid_thw[1])) * merge;
+        const gw: usize = @as(usize, @intCast(pp.grid_thw[2])) * merge;
+        const feats_f32 = try vit.forward(pp.pixels_f32, gh, gw);
+        defer self.allocator.free(feats_f32);
+        const h_text: i32 = @intCast(self.runner.cfg.hidden_size);
+        const features = try Array.fromData(self.allocator, f32, feats_f32, &.{ @intCast(pp.n_image_pad), h_text });
+        errdefer features.deinit();
+        return .{ .features = features, .block = pp.grid_thw, .n_pads = pp.n_image_pad, .identity = std.hash.Wyhash.hash(0, bytes) | 1 };
+    }
+
+    fn visionPrefillNative(raw: *anyopaque, ids: []const u32, vision: generation.VisionData) anyerror!Array {
+        const self: *Inkling2NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        try self.runner.reset();
+        try vision.features.eval();
+        const vis_f32 = try vision.features.dataSlice(f32);
+        const vocab: usize = @intCast(self.runner.cfg.unpadded_vocab_size);
+        const logits_f32 = try self.allocator.alloc(f32, vocab);
+        defer self.allocator.free(logits_f32);
+        _ = try self.runner.forwardTokensWithVision(ids, self.runner.cfg.image_token_id, vis_f32, logits_f32);
+        return Array.fromData(self.allocator, f32, logits_f32, &.{ 1, 1, @intCast(vocab) });
+    }
 
     fn configureKvQuantFn(raw: *anyopaque, bits: u8, group_size: usize) void {
         _ = group_size;
@@ -3352,6 +3420,7 @@ const Inkling2NativeOnlyAdapter = struct {
 
     fn deinitFn(raw: *anyopaque, allocator: std.mem.Allocator) void {
         const self: *Inkling2NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        if (self.vit) |v| v.deinit();
         _ = pthread.pthread_mutex_destroy(&self.mu);
         self.runner.deinit();
         allocator.free(self.model_path);
@@ -3385,21 +3454,30 @@ pub fn load(
         errdefer allocator.destroy(na);
         const owned_path = try allocator.dupe(u8, model_path);
         errdefer allocator.free(owned_path);
+        const vision_available = try hasVisionTower(allocator, model_path);
         na.* = .{
             .runner = runner,
             .model_path = owned_path,
             .allocator = allocator,
             .mu = undefined,
+            .vision_ops = .{
+                .image_token_id = runner.cfg.image_token_id,
+                .inspectImage = &Inkling2NativeOnlyAdapter.visionInspectNative,
+                .processImage = &Inkling2NativeOnlyAdapter.visionProcessNative,
+                .prefill = &Inkling2NativeOnlyAdapter.visionPrefillNative,
+            },
         };
         _ = pthread.pthread_mutex_init(&na.mu, null);
-        std.log.info("[inkling2] Zero-MLX native Metal mode loaded (allocated={d} MiB, budget={d} MiB)", .{
+        std.log.info("[inkling2] Zero-MLX native Metal mode loaded (allocated={d} MiB, budget={d} MiB, native_vit={})", .{
             runner.rt.allocatedBytes() >> 20,
             runner.rt.budgetBytes() >> 20,
+            vision_available,
         });
         return .{
             .forward = &Inkling2NativeOnlyAdapter.forwardCompat,
             .native_decode = &inkling2_native_decode_ops,
             .lifecycle = &inkling2_native_only_lifecycle,
+            .vision = if (vision_available) &na.vision_ops else null,
             .deinit = &Inkling2NativeOnlyAdapter.deinitFn,
             .config = .{
                 .num_layers = runner.cfg.num_hidden_layers,

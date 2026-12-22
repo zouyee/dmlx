@@ -182,10 +182,23 @@ pub fn runChat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand) !void
         try runQwen4Chat(allocator, io, cmd, ctx, stream, config_content);
     } else if (std.mem.eql(u8, model_type, "qwen3_omni_moe")) {
         try runVTableChat(allocator, io, cmd, ctx, stream, config_content, "Qwen3OmniMoeForConditionalGeneration", 151645);
+    } else if (std.mem.eql(u8, model_type, "muse_glimmer")) {
+        try runVTableChat(allocator, io, cmd, ctx, stream, config_content, "MuseGlimmerForConditionalGeneration", 151645);
     } else if (std.mem.eql(u8, model_type, "inkling2_loop")) {
         try runInklingChat(allocator, io, cmd, ctx, stream, config_content);
     } else {
         try runLlamaChat(allocator, io, cmd, ctx, stream, config_content);
+    }
+}
+
+fn configureVTableLifecycle(vtable: *const root.generation.ModelVTable, io: std.Io) void {
+    const lc = vtable.lifecycle orelse return;
+    const kv_pol = root.runtime_config.kvQuantPolicy(null, null);
+    if (lc.configureKvQuant) |cfg_kv| {
+        cfg_kv(vtable.ptr, kv_pol.bits, kv_pol.group_size);
+    }
+    if (lc.configureSpeculative) |cfg_spec| {
+        _ = cfg_spec(vtable.ptr, 7, 8192, io);
     }
 }
 
@@ -194,6 +207,11 @@ pub fn detectModelType(config_json: []const u8) []const u8 {
         std.mem.indexOf(u8, config_json, "\"qwen3_omni_moe\"") != null)
     {
         return "qwen3_omni_moe";
+    }
+    if (std.mem.indexOf(u8, config_json, "\"MuseGlimmerForConditionalGeneration\"") != null or
+        std.mem.indexOf(u8, config_json, "\"muse_glimmer\"") != null)
+    {
+        return "muse_glimmer";
     }
     const model_type_key = "\"model_type\":";
     if (std.mem.indexOf(u8, config_json, model_type_key)) |idx| {
@@ -458,6 +476,7 @@ fn runGlm53Chat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand, ctx:
         .max_parallel = cmd.expert_parallel,
     });
     defer vtable.deinit(vtable.ptr, allocator);
+    configureVTableLifecycle(&vtable, io);
 
     var prompt_tokens: []u32 = undefined;
     if (cmd.raw) {
@@ -520,22 +539,27 @@ fn runVTableChat(
     const loader = try root.model_registry.getLoader(arch_name);
     var vtable = try loader(allocator, config_content, cmd.model_path, ctx, stream, io, .{});
     defer vtable.deinit(vtable.ptr, allocator);
+    configureVTableLifecycle(&vtable, io);
 
-    const layer_config = root.kvcache.LayerConfig{
-        .batch_size = 1,
-        .num_heads = vtable.config.num_kv_heads,
-        .num_kv_heads = vtable.config.num_kv_heads,
-        .head_dim = vtable.config.head_dim,
-        .max_seq_len = 8192,
-        .dtype = .bfloat16,
-    };
-    var caches = try allocator.alloc(root.kvcache.KVCacheStrategy, vtable.config.num_layers);
-    defer {
+    const internal_cache = if (vtable.lifecycle) |lc| lc.internal_cache else false;
+    var caches: []root.kvcache.KVCacheStrategy = &.{};
+    defer if (caches.len > 0) {
         for (caches) |cache| cache.deinit(allocator);
         allocator.free(caches);
-    }
-    for (0..vtable.config.num_layers) |i| {
-        caches[i] = try root.kvcache.createStandard(allocator, layer_config, stream);
+    };
+    if (!internal_cache) {
+        const layer_config = root.kvcache.LayerConfig{
+            .batch_size = 1,
+            .num_heads = vtable.config.num_kv_heads,
+            .num_kv_heads = vtable.config.num_kv_heads,
+            .head_dim = vtable.config.head_dim,
+            .max_seq_len = 8192,
+            .dtype = .bfloat16,
+        };
+        caches = try allocator.alloc(root.kvcache.KVCacheStrategy, vtable.config.num_layers);
+        for (0..vtable.config.num_layers) |i| {
+            caches[i] = try root.kvcache.createStandard(allocator, layer_config, stream);
+        }
     }
 
     var prompt_tokens: []u32 = undefined;
@@ -622,6 +646,7 @@ fn runQwen38Chat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand, ctx
         .max_parallel = cmd.expert_parallel,
     });
     defer vtable.deinit(vtable.ptr, allocator);
+    configureVTableLifecycle(&vtable, io);
 
     var prompt_tokens: []u32 = undefined;
     if (cmd.raw) {
@@ -728,6 +753,7 @@ fn runQwen4Chat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand, ctx:
         .max_parallel = cmd.expert_parallel,
     });
     defer vtable.deinit(vtable.ptr, allocator);
+    configureVTableLifecycle(&vtable, io);
 
     var chat_template = root.tokenizer.ChatTemplate.initQwen4(allocator);
     if (std.c.getenv("DMLX_CHAT_EMPTY_THINK") != null) chat_template.empty_think = true;
@@ -813,6 +839,7 @@ fn runInklingChat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand, ct
         .max_parallel = cmd.expert_parallel,
     });
     defer vtable.deinit(vtable.ptr, allocator);
+    configureVTableLifecycle(&vtable, io);
 
     var chat_template = root.tokenizer.ChatTemplate.initInkling(allocator);
     var prompt_tokens: []u32 = undefined;
