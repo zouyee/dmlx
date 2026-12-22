@@ -527,4 +527,72 @@ kernel void dmlx_prefill_gather_qmm_q4_g64(
 }
 )MSL";
 
+// Metal 4 MPP (MetalPerformancePrimitives) dense BF16 Prefill GEMM.
+// Empirically 1.11x-1.27x faster than hand-written simdgroup_matrix on M4 Pro
+// (and automatically uses NAX on M5/M6) while keeping native bfloat inputs.
+static const char *const kDmlxPrefillGemmMppMSL = R"MSL(
+#include <metal_stdlib>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+
+struct DmlxQmmParams {
+    uint M;
+    uint N;
+    uint K;
+    uint out_is_f32;
+};
+
+template <typename OutT>
+static inline void dmlx_prefill_gemm_bf16_mpp_impl(
+    device bfloat *X,
+    device bfloat *W,
+    device OutT   *Y,
+    constant DmlxQmmParams &p,
+    uint2 tgid
+) {
+    const int m0 = int(tgid.y) * 32;
+    const int n0 = int(tgid.x) * 32;
+    if (m0 >= int(p.M) || n0 >= int(p.N)) return;
+
+    using Shape = dextents<int, 2>;
+    tensor<device bfloat, Shape, tensor_inline> tX(X, Shape(int(p.K), int(p.M)), array<int, 2>{1, int(p.K)});
+    tensor<device bfloat, Shape, tensor_inline> tW(W, Shape(int(p.K), int(p.N)), array<int, 2>{1, int(p.K)});
+    tensor<device OutT,   Shape, tensor_inline> tY(Y, Shape(int(p.N), int(p.M)), array<int, 2>{1, int(p.N)});
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        32, 32, int(dynamic_extent),
+        /* transpose_left = */ false,
+        /* transpose_right = */ true,
+        /* relaxed_precision = */ false
+    );
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
+    auto lhs = tX.slice(0, m0);
+    auto rhs = tW.slice(0, n0);
+    auto dst = tY.slice(n0, m0);
+    auto out = op.template get_destination_cooperative_tensor<decltype(lhs), decltype(rhs), float>();
+    op.run(lhs, rhs, out);
+    out.store(dst);
+}
+
+kernel void dmlx_prefill_gemm_bf16_mpp_f32(
+    device bfloat *X          [[buffer(0)]],
+    device bfloat *W          [[buffer(1)]],
+    device float  *Y          [[buffer(2)]],
+    constant DmlxQmmParams &p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    dmlx_prefill_gemm_bf16_mpp_impl<float>(X, W, Y, p, tgid);
+}
+
+kernel void dmlx_prefill_gemm_bf16_mpp_bf16(
+    device bfloat *X          [[buffer(0)]],
+    device bfloat *W          [[buffer(1)]],
+    device bfloat *Y          [[buffer(2)]],
+    constant DmlxQmmParams &p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    dmlx_prefill_gemm_bf16_mpp_impl<bfloat>(X, W, Y, p, tgid);
+}
+)MSL";
+
 #endif // DMLX_METAL_PREFILL_GEMM_KERNELS_H

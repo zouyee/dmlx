@@ -19,6 +19,8 @@ struct DmlxPrefillGemm {
     id<MTLComputePipelineState> pso_q4_g64;
     id<MTLComputePipelineState> pso_q4_g64_f16;
     id<MTLComputePipelineState> pso_bf16;
+    id<MTLComputePipelineState> pso_bf16_mpp_f32;
+    id<MTLComputePipelineState> pso_bf16_mpp_bf16;
     id<MTLComputePipelineState> pso_gather_q4_g64;
 };
 
@@ -72,6 +74,33 @@ static DmlxPrefillGemm *dmlx_prefill_gemm_create_impl(DmlxMetalRuntime *rt, id<M
         id<MTLComputePipelineState> pso_gather = [dev newComputePipelineStateWithFunction:fn_gather error:&err];
         if (!pso_gather) return NULL;
 
+        // Optional Metal 4 MPP BF16 GEMM (macOS 26+, fallback to simdgroup on older OS or DMLX_DISABLE_MPP=1).
+        id<MTLComputePipelineState> pso_bf16_mpp_f32 = nil;
+        id<MTLComputePipelineState> pso_bf16_mpp_bf16 = nil;
+        const char *disable_mpp = getenv("DMLX_DISABLE_MPP");
+        if (!(disable_mpp && disable_mpp[0] != '\0' && disable_mpp[0] != '0')) {
+            if (@available(macOS 26.0, *)) {
+                MTLCompileOptions *mpp_opts = [[MTLCompileOptions alloc] init];
+                mpp_opts.mathMode = MTLMathModeFast;
+                mpp_opts.languageVersion = (MTLLanguageVersion)((4u << 16) | 0u);
+                NSError *mpp_err = nil;
+                NSString *mpp_src = [NSString stringWithUTF8String:kDmlxPrefillGemmMppMSL];
+                id<MTLLibrary> mpp_lib = [dev newLibraryWithSource:mpp_src options:mpp_opts error:&mpp_err];
+                if (mpp_lib) {
+                    id<MTLFunction> fn_mpp_f32 = [mpp_lib newFunctionWithName:@"dmlx_prefill_gemm_bf16_mpp_f32"];
+                    id<MTLFunction> fn_mpp_bf16 = [mpp_lib newFunctionWithName:@"dmlx_prefill_gemm_bf16_mpp_bf16"];
+                    if (fn_mpp_f32 && fn_mpp_bf16) {
+                        id<MTLComputePipelineState> p_f32 = [dev newComputePipelineStateWithFunction:fn_mpp_f32 error:&mpp_err];
+                        id<MTLComputePipelineState> p_bf16 = [dev newComputePipelineStateWithFunction:fn_mpp_bf16 error:&mpp_err];
+                        if (p_f32 && p_bf16) {
+                            pso_bf16_mpp_f32 = p_f32;
+                            pso_bf16_mpp_bf16 = p_bf16;
+                        }
+                    }
+                }
+            }
+        }
+
         DmlxPrefillGemm *g = (DmlxPrefillGemm *)calloc(1, sizeof(DmlxPrefillGemm));
         if (!g) return NULL;
         g->rt = rt;
@@ -80,6 +109,8 @@ static DmlxPrefillGemm *dmlx_prefill_gemm_create_impl(DmlxMetalRuntime *rt, id<M
         g->pso_q4_g64 = pso_q4;
         g->pso_q4_g64_f16 = pso_q4_f16;
         g->pso_bf16 = pso_bf16;
+        g->pso_bf16_mpp_f32 = pso_bf16_mpp_f32;
+        g->pso_bf16_mpp_bf16 = pso_bf16_mpp_bf16;
         g->pso_gather_q4_g64 = pso_gather;
         return g;
     }
@@ -107,6 +138,8 @@ void dmlx_prefill_gemm_destroy(DmlxPrefillGemm *g) {
     if (!g) return;
     @autoreleasepool {
         g->pso_gather_q4_g64 = nil;
+        g->pso_bf16_mpp_bf16 = nil;
+        g->pso_bf16_mpp_f32 = nil;
         g->pso_bf16 = nil;
         g->pso_q4_g64_f16 = nil;
         g->pso_q4_g64 = nil;
@@ -185,6 +218,18 @@ int dmlx_prefill_gemm_encode_bf16(
     if (M == 0 || N == 0 || K == 0) return -2;
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_compute_enc;
     DmlxQmmParamsHost p = { M, N, K, out_is_f32 ? 1u : 0u };
+    id<MTLComputePipelineState> mpp_pso = out_is_f32 ? g->pso_bf16_mpp_f32 : g->pso_bf16_mpp_bf16;
+    if (mpp_pso && M <= (uint32_t)INT32_MAX && N <= (uint32_t)INT32_MAX && K <= (uint32_t)INT32_MAX) {
+        [enc setComputePipelineState:mpp_pso];
+        [enc setBuffer:(__bridge id<MTLBuffer>)x_buf offset:x_off atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)w_buf offset:w_off atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)y_buf offset:y_off atIndex:2];
+        [enc setBytes:&p length:sizeof(p) atIndex:3];
+        MTLSize grid = MTLSizeMake((N + 31u) / 32u, (M + 31u) / 32u, 1);
+        MTLSize tg = MTLSizeMake(32, 1, 1);
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        return 0;
+    }
     [enc setComputePipelineState:g->pso_bf16];
     [enc setBuffer:(__bridge id<MTLBuffer>)x_buf offset:x_off atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)w_buf offset:w_off atIndex:1];
