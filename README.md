@@ -604,7 +604,7 @@ src/
 │   ├── qwen4.zig + qwen4/       Qwen4 serving model & ane/snapshot/moe/gdn/attn/qsa/ple/hc/adapter/loader modules
 │   ├── qwen38.zig + qwen38/     Qwen3.8 serving model & ane/prefix/kernels/verify/gdn/attn/dflash2/dspine/mtp/adapter/loader
 │   ├── inkling2.zig + inkling2/ Inkling-2-Mini serving model & weights/kv/ops/kernels/moe/prefix/dspark/adapter/loader
-│   └── deepseek_v4.zig          DeepSeek V4, GLM-5.3, Llama, MiniMax, Nemotron-H model paths
+│   └── deepseek_v4.zig          DeepSeek V4, GLM-5.3, Llama model paths
 ├── kvcache/                     KV-cache strategies & paged SSD tiered store
 ├── tokenizer/                   BPE & streaming detokenizer implementations
 ├── guided.zig                   regex and JSON-constrained decoding
