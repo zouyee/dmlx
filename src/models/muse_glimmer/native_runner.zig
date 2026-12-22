@@ -251,6 +251,7 @@ pub const MuseGlimmerNativeRunner = struct {
             .pos = 0,
             .spec = native_spec.NativeSpecPlanner.initWithCalibration(allocator, 7, model_path),
         };
+        _ = self.ensureAneFfn();
         return self;
     }
 
@@ -476,7 +477,7 @@ pub const MuseGlimmerNativeRunner = struct {
 
         var argmax_id: i32 = 0;
         const prefill_chunk = effectivePrefillChunk();
-        const ane_opt = if (tokens.len >= 128) self.ensureAneFfn() else null;
+        const ane_opt = if (tokens.len >= 256) self.ensureAneFfn() else null;
         const tail_window_start: usize = if (tokens.len > native_df2.Qwen4NativeDFlash2.ring_capacity)
             tokens.len - native_df2.Qwen4NativeDFlash2.ring_capacity
         else
@@ -488,7 +489,7 @@ pub const MuseGlimmerNativeRunner = struct {
                 if (tokens.len > 1) df2.sync();
             }
             if (ane_opt) |ane| {
-                if (rem >= 128 and ane_split_mod.ane_split_failed(ane) == 0) {
+                if (rem >= 256 and ane_split_mod.ane_split_failed(ane) == 0) {
                     const ane_chunk = @min(@as(usize, 2560), rem);
                     const is_last = (offset + ane_chunk == tokens.len);
                     const out_logits_ptr: ?[*]f32 = if (is_last and out_logits_f32 != null) out_logits_f32.?.ptr else null;
