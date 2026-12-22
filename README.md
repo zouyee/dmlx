@@ -103,6 +103,7 @@ Measured on an Apple M4 Pro with 48GB unified memory; see
 | Qwen4-35B-A3B-4bit + DFlash2 + ANE | ~7.59–8.55 GB server RSS (11.5 GB PLE via CPU `pread`) | **159.13 tok/s** decode GMean · **138.7 tok/s** 2-req pair · **1,165.9 / 1,207.0 tok/s** 2K/8K prefill | v0.0.14 (`qwen4_verify` + Macro-Chunk-256 + Hadamard INT8 KV + MFlashKV 16K) |
 | Qwen3.8-27B-4bit + DSpine / DFlash2 + ANE | ~17.10–19.35 GB RSS (fits in 48GB) | **56.35 tok/s** lossless single · **62.49 tok/s** 2-req DSpine · **351.7 / 328.4 tok/s** 2K/8K prefill | v0.0.14 (`qwen38_verify` + Hadamard INT8 KV + MFlashKV 16K) |
 | Inkling-2-Mini-4bit + DFlash2 + ANE | ~17.98 GB RSS | **60.64 tok/s** lossless single · **72.63 tok/s** 2-req pair | v0.0.14 (`inkling2_verify` + Macro-Chunk-256 + MFlashKV 16K) |
+| Muse-Glimmer-1.5-30B-4bit + DFlash2 + ANE | ~18.5 GB RSS (14.95 GiB target + 2.6 GB Q8 drafter) | **32.52 tok/s** coding · **73.77 tok/s** 2K decode · **331.73 tok/s** 2K prefill | Zero-MLX (`muse_glimmer_verify` + single-pass 2560-tok ANE + Q8 KV MMA prefill + fused 8-sg SDPA/lm_head argmax) |
 | DeepSeek V4 Flash 4bit (284B MoE) | ~20.3GiB RSS + SSD for cold experts | **1.24 tok/s** effective completion | 284B model under a 48GB budget via expert streaming |
 | Llama / Mistral / Qwen2/3 / Gemma / GLM / Phi registry models | model-dependent | compatibility paths | see [Choose a path](#choose-a-path) |
 
