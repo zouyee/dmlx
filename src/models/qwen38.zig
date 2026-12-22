@@ -31,8 +31,7 @@ const quantize_mod = @import("mlx").quantize;
 const creation_mod = @import("mlx").creation;
 const eval_mod = @import("mlx").eval;
 const reduce_mod = @import("mlx").reduce;
-const glm53 = @import("glm53.zig");
-const glm53_attn = @import("glm53_attention.zig");
+const mlx_weights = @import("common/mlx_weights.zig");
 const qwen38_loader = @import("qwen38/loader.zig");
 const qwen38_gdn = @import("qwen38/gdn.zig");
 const qwen38_attn = @import("qwen38/attn.zig");
@@ -53,8 +52,8 @@ const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
 const Closure = closure_mod.Closure;
 
-pub const WeightSource = glm53.WeightSource;
-pub const QuantParts = glm53.QuantParts;
+pub const WeightSource = mlx_weights.WeightSource;
+pub const QuantParts = mlx_weights.QuantParts;
 
 /// Weight names are fixed patterns well under 256 bytes; stack buffers only.
 fn fmtName(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
@@ -636,7 +635,7 @@ fn borrowTensor(map: *const std.StringHashMap(Array), name: []const u8) !Array {
 /// the resident map), with bits/group_size derived from the packed shapes —
 /// same derivation as WeightSource.quantized, but no COW copies and no
 /// ownership: do NOT deinit the returned Arrays.
-fn borrowQuantLinear(map: *const std.StringHashMap(Array), prefix: []const u8, in_features: i32) !glm53_attn.QuantLinear {
+fn borrowQuantLinear(map: *const std.StringHashMap(Array), prefix: []const u8, in_features: i32) !mlx_weights.QuantLinear {
     var nbuf: [256]u8 = undefined;
     const data = try borrowTensor(map, fmtName(&nbuf, "{s}.weight", .{prefix}));
     const scales = try borrowTensor(map, fmtName(&nbuf, "{s}.scales", .{prefix}));
@@ -689,15 +688,15 @@ pub const LayerPersistent = struct {
     ln1_f32: Array, // owned (f32 cast of input_layernorm.weight, evaled)
     ln2_f32: Array, // owned (f32 cast of post_attention_layernorm.weight, evaled)
     module: LayerModule,
-    mlp_gate: glm53_attn.QuantLinear, // borrowed
-    mlp_up: glm53_attn.QuantLinear, // borrowed
-    mlp_down: glm53_attn.QuantLinear, // borrowed
+    mlp_gate: mlx_weights.QuantLinear, // borrowed
+    mlp_up: mlx_weights.QuantLinear, // borrowed
+    mlp_down: mlx_weights.QuantLinear, // borrowed
     /// Fused gate|up projection (one qmm instead of two): row-concat of the
     /// packed weights/scales/biases along dim 0 (gs-row packing makes this
     /// exactly equivalent). Null when the gate/up shapes or quant configs
     /// don't match — the unfused gate/up path is the fallback. Arrays are
     /// OWNED via gate_up_bufs (the concat results, evaluated once at init).
-    mlp_gate_up: ?glm53_attn.QuantLinear = null,
+    mlp_gate_up: ?mlx_weights.QuantLinear = null,
     gate_up_bufs: ?[3]Array = null, // owned: w, scales, biases
 
     pub fn deinitShallow(self: *LayerPersistent) void {
@@ -716,7 +715,7 @@ pub const LayerPersistent = struct {
 /// running both projections and concatenating the outputs. Returns null when
 /// the shapes/dtypes/quant configs don't match (caller keeps the unfused
 /// path). All three returned Arrays are owned by the caller.
-pub fn fuseGateUp(ctx: EagerContext, gate: glm53_attn.QuantLinear, up: glm53_attn.QuantLinear) !?glm53_attn.QuantLinear {
+pub fn fuseGateUp(ctx: EagerContext, gate: mlx_weights.QuantLinear, up: mlx_weights.QuantLinear) !?mlx_weights.QuantLinear {
     // `DMLX_QWEN38_NO_FUSE_GATEUP=1` keeps gate/up as two separate qmm calls.
     // Used to price per-qmm-call overhead: it adds exactly 64 calls per token
     // with identical bytes, which calibrates whether fusing the GDN input
@@ -937,7 +936,7 @@ pub const Qwen38ServingModel = struct {
     /// Final norm weight (f32, evaled, owned); null when the map lacks it.
     final_norm_f32: ?Array,
     /// lm_head projection (Arrays borrowed from the map); null when absent.
-    lm_head: ?glm53_attn.QuantLinear,
+    lm_head: ?mlx_weights.QuantLinear,
     /// mx.compile'd GDN decode step (one graph shared by all GDN layers —
     /// shapes/dtypes are layer-invariant). Null when unavailable (tests,
     /// non-1e-6 eps, or compile/warm failure → eager fallback).

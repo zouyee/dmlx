@@ -426,95 +426,12 @@ pub fn build(b: *std.Build) void {
     );
     exact_q4_stages_test_step.dependOn(&run_exact_q4_stages_test.step);
 
-    // Model-backed in-process oracle: production loader + scalar and current
-    // batch APIs, with dynamically owned checkpoint captures.
-    const batch_model_test = b.addExecutable(.{
-        .name = "test-batch-oracle-model",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/dev_tests/test_batch_oracle_model.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    batch_model_test.root_module.addImport("mlx", mlx_z_module);
-    batch_model_test.root_module.addImport("dmlx_internal", dmlx_internal_module);
-    batch_model_test.root_module.addImport("regex", zig_regex.module("regex"));
-    batch_model_test.root_module.addCSourceFile(.{
-        .file = b.path("src/metal_infer/batch_oracle.c"),
-        .flags = &.{"-std=c11"},
-        .language = .c,
-    });
-    batch_model_test.root_module.addCSourceFile(.{
-        .file = b.path("src/metal_infer/test_batch_oracle.c"),
-        .flags = &.{"-std=c11"},
-        .language = .c,
-    });
-    batch_model_test.root_module.addCSourceFile(.{ .file = b.path("src/models/moe_metal_wrapper.c"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    batch_model_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/engine.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .objective_c });
-    batch_model_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_runtime.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    batch_model_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/routing_trace.c"), .flags = &.{"-std=c11"}, .language = .c });
-    batch_model_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mla_attention.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    batch_model_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mhc.c"), .flags = &.{}, .language = .c });
-    batch_model_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mach_compat.c"), .flags = &.{}, .language = .c });
-    batch_model_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_engine.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .c });
-    batch_model_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_attention.c"), .flags = &.{}, .language = .c });
-    batch_model_test.root_module.linkFramework("Metal", .{});
-    batch_model_test.root_module.linkFramework("Foundation", .{});
-    batch_model_test.root_module.linkFramework("Accelerate", .{});
-    const run_batch_model_test = b.addRunArtifact(batch_model_test);
-
-    // Reuse the same model-backed executable for Task 1.3. This separate run
-    // step accepts `zig build ... -- --output <path>` without changing the
-    // argument-free Task 1.2 model test.
-    const run_batch_oracle_model = b.addRunArtifact(batch_model_test);
-    if (b.args) |args| {
-        run_batch_oracle_model.addArgs(args);
-    }
-    const run_batch_oracle_model_step = b.step(
-        "run-batch-oracle-model",
-        "Run final-logits and chunk-partition oracle against the real model",
-    );
-    run_batch_oracle_model_step.dependOn(&run_batch_oracle_model.step);
-
     const batch_oracle_test_step = b.step(
         "test-batch-oracle",
-        "Test scalar/batch tensor comparison, capture ordering, and real model checkpoints",
+        "Test scalar/batch tensor comparison and capture ordering",
     );
     batch_oracle_test_step.dependOn(&run_batch_oracle_test.step);
     batch_oracle_test_step.dependOn(&run_batch_capture_test.step);
-    batch_oracle_test_step.dependOn(&run_batch_model_test.step);
-
-    // --- Qwen4-35B-A3B oracle alignment + tokenizer parity harness ---
-    const qwen4_oracle_dump = b.addExecutable(.{
-        .name = "qwen4-oracle-dump",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/dev_tests/test_qwen4_oracle_dump.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    qwen4_oracle_dump.root_module.addImport("mlx", mlx_z_module);
-    qwen4_oracle_dump.root_module.addImport("dmlx_internal", dmlx_internal_module);
-    qwen4_oracle_dump.root_module.addImport("regex", zig_regex.module("regex"));
-    qwen4_oracle_dump.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/qwen4_ane.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    qwen4_oracle_dump.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/qwen4_verify.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    qwen4_oracle_dump.root_module.addIncludePath(b.path("src/metal_infer"));
-    addMlxGpuStream(b, qwen4_oracle_dump.root_module);
-    for ([_][]const u8{ "Metal", "Foundation", "IOSurface" }) |fw| qwen4_oracle_dump.root_module.linkFramework(fw, .{});
-    const install_qwen4_oracle = b.addInstallArtifact(qwen4_oracle_dump, .{});
-    const build_qwen4_oracle_step = b.step("qwen4-oracle", "Build qwen4-oracle-dump binary");
-    build_qwen4_oracle_step.dependOn(&install_qwen4_oracle.step);
-    const run_qwen4_oracle_dump = b.addRunArtifact(qwen4_oracle_dump);
-    if (b.args) |args| {
-        run_qwen4_oracle_dump.addArgs(args);
-    }
-    const run_qwen4_oracle_dump_step = b.step(
-        "run-qwen4-oracle",
-        "Verify Qwen4-35B-A3B tokenizer parity, per-layer hidden stats, and 16-step greedy rollout against PR #2141 oracle",
-    );
-    run_qwen4_oracle_dump_step.dependOn(&run_qwen4_oracle_dump.step);
 
     // --- Tokenizer parity harness (real tokenizer.json vs HF golden) ---
     const tok_parity = b.addExecutable(.{
@@ -536,42 +453,6 @@ pub fn build(b: *std.Build) void {
         "Encode golden strings with the real tokenizer.json and diff against HF tokenizers ids",
     );
     run_tok_parity_step.dependOn(&run_tok_parity.step);
-
-    // --- Micro-benchmarks, oracles, and debug probes ---
-    const mlx_tools = [_]MlxToolSpec{
-        .{ .name = "glm53-oracle-dump", .root = "src/dev_tests/test_glm53_oracle_dump.zig", .step = "run-glm53-oracle-dump", .desc = "Dump GLM-5.3 oracle segments to artifacts/glm53_oracle", .link_moe = true },
-        .{ .name = "qwen38-oracle-dump", .root = "src/dev_tests/test_qwen38_oracle_dump.zig", .step = "run-qwen38-oracle", .desc = "Dump Qwen3.8 oracle segments to artifacts/qwen38_oracle_zig", .link_moe = true },
-        .{ .name = "qwen38-vision-oracle", .root = "src/dev_tests/test_qwen38_vision_oracle.zig", .step = "test-qwen38-vision-oracle", .desc = "Run Qwen3.8 vision oracle parity gates", .link_moe = true, .link_vision = true },
-        .{ .name = "inkling2-vision-oracle", .root = "src/dev_tests/test_inkling2_vision_oracle.zig", .step = "test-inkling2-vision-oracle", .desc = "Compare Inkling vision features with official MLX oracle", .link_vision = true },
-        .{ .name = "qwen38-profile", .root = "src/dev_tests/test_qwen38_profile.zig", .step = "run-qwen38-profile", .desc = "Profile Qwen3.8 decode: baseline ms/token + per-section breakdown", .link_moe = true },
-        .{ .name = "dbg-addrms", .root = "src/dbg/dbg_addrms.zig", .step = "run-dbg-addrms", .desc = "debug scratch" },
-        .{ .name = "dbg-mtp-drift", .root = "src/dbg/dbg_mtp_drift.zig", .step = "run-dbg-mtp-drift", .desc = "decode vs verify logits drift probe" },
-        .{ .name = "dbg-mtp-load", .root = "src/dbg/dbg_mtp_load.zig", .step = "run-dbg-mtp-load", .desc = "smoke-load MTP drafter checkpoint" },
-        .{ .name = "dbg-mtp-chain", .root = "src/dbg/dbg_mtp_chain.zig", .step = "run-dbg-mtp-chain", .desc = "chained-draft probe vs mlx_vlm reference" },
-    };
-    for (mlx_tools) |spec| {
-        addMlxToolExe(b, target, optimize, mlx_z_module, dmlx_internal_module, spec);
-    }
-
-    const test_ane_split = b.addExecutable(.{
-        .name = "test-ane-split",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/dev_tests/test_ane_split.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    test_ane_split.root_module.addImport("mlx", mlx_z_module);
-    test_ane_split.root_module.addImport("dmlx_internal", dmlx_internal_module);
-    test_ane_split.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/ane_split.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    test_ane_split.root_module.addIncludePath(b.path("src/metal_infer"));
-    addMlxGpuStream(b, test_ane_split.root_module);
-    for ([_][]const u8{ "Metal", "Foundation", "IOSurface" }) |fw| test_ane_split.root_module.linkFramework(fw, .{});
-    const run_test_ane_split = b.addRunArtifact(test_ane_split);
-    if (b.args) |args| run_test_ane_split.addArgs(args);
-    const run_test_ane_split_step = b.step("run-test-ane-split", "ANE FFN split engine gate on real layer-0 weights");
-    run_test_ane_split_step.dependOn(&run_test_ane_split.step);
 
     // --- Wave-5 bounded phase-aware chunk planner table tests (pure Zig) ---
     const native_chunk_planner_tests = b.addTest(.{

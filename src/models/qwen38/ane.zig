@@ -20,7 +20,7 @@ const ane_ffn_mod = @import("../../metal_infer/ane_ffn.zig");
 const ane_split_mod = @import("../../metal_infer/ane_split.zig");
 const qwen38_native = @import("../../metal_infer/qwen38_verify.zig");
 const qwen38 = @import("../qwen38.zig");
-const glm53_attn = @import("../glm53_attention.zig");
+const mlx_weights = @import("../common/mlx_weights.zig");
 const qwen38_attn = @import("attn.zig");
 const qwen38_gdn = @import("gdn.zig");
 const qwen38_prefix = @import("prefix.zig");
@@ -188,7 +188,7 @@ pub fn initAneSplit(self: *Qwen38ServingModel) void {
     var up: [64]qwen38_native.Qwen38Q4View = undefined;
     var down: [64]qwen38_native.Qwen38Q4View = undefined;
     for (self.layers, 0..) |*lp, i| {
-        for ([_]*const glm53_attn.QuantLinear{ &lp.mlp_gate, &lp.mlp_up, &lp.mlp_down }) |ql| {
+        for ([_]*const mlx_weights.QuantLinear{ &lp.mlp_gate, &lp.mlp_up, &lp.mlp_down }) |ql| {
             if (ql.cfg.bits != 4 or ql.cfg.group_size != 64 or ql.cfg.mode != .affine) {
                 std.log.warn("qwen38: ANE split needs MLX affine 4-bit gs=64 weights; disabled", .{});
                 return;
@@ -720,9 +720,9 @@ pub fn mlpForwardAneSplit(
     const db_g = try ops.slice(ctx, lp.mlp_down.biases, &[_]i32{ 0, @divExact(na, 64) }, &[_]i32{ 5120, 272 }, &[_]i32{ 1, 1 });
     defer db_g.deinit();
 
-    const g_ql: glm53_attn.QuantLinear = .{ .w = gw_g, .scales = gs_g, .biases = gb_g, .cfg = lp.mlp_gate.cfg };
-    const u_ql: glm53_attn.QuantLinear = .{ .w = uw_g, .scales = us_g, .biases = ub_g, .cfg = lp.mlp_up.cfg };
-    const d_ql: glm53_attn.QuantLinear = .{ .w = dw_g, .scales = ds_g, .biases = db_g, .cfg = lp.mlp_down.cfg };
+    const g_ql: mlx_weights.QuantLinear = .{ .w = gw_g, .scales = gs_g, .biases = gb_g, .cfg = lp.mlp_gate.cfg };
+    const u_ql: mlx_weights.QuantLinear = .{ .w = uw_g, .scales = us_g, .biases = ub_g, .cfg = lp.mlp_up.cfg };
+    const d_ql: mlx_weights.QuantLinear = .{ .w = dw_g, .scales = ds_g, .biases = db_g, .cfg = lp.mlp_down.cfg };
 
     const gate_g = try g_ql.apply(ctx, x_ane);
     defer gate_g.deinit();

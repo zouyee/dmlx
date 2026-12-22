@@ -33,8 +33,6 @@ const request_state = @import("request_state.zig");
 const request_queue = @import("request_queue.zig");
 const completion_signal = @import("completion_signal.zig");
 const root = @import("../root.zig");
-const dsv4_mod = @import("../models/deepseek_v4.zig");
-const dsv4_loader = @import("../models/deepseek_v4_loader.zig");
 const speculative_mod = @import("../speculative.zig");
 const grammar = @import("../grammar/mod.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
@@ -362,18 +360,9 @@ pub const EngineConfig = struct {
     ctx: EagerContext,
     stream: c.c.mlx_stream,
     tokenizer: root.tokenizer.TokenizerStrategy,
-    /// For DSV4 models: config JSON content (used to create caches).
     config_content: ?[]const u8,
-    /// For non-DSV4 models: layer config used to create standard caches.
     layer_config: ?LayerConfig,
     num_layers: usize,
-    /// Direct DSV4 model pointer. When set, the engine uses the legacy MLX
-    /// DSV4 generation path instead of the VTable.
-    dsv4_model: if (build_options.enable_mlx) ?*dsv4_mod.DSV4Model else ?*anyopaque = null,
-    /// When set, requests are processed serially through the VTable with
-    /// per-request caches passed through as-is (the model keeps its own
-    /// internal state — e.g. GLM-5.3's KDA/MLA caches — and the batched
-    /// KV-cache merge path is bypassed).
     vtable_serial: bool = false,
     /// Maximum number of requests to batch together in the decode phase.
     max_batch_size: usize = 8,
@@ -407,7 +396,6 @@ pub const EngineLoop = struct {
     config_content: ?[]const u8,
     layer_config: ?LayerConfig,
     num_layers: usize,
-    dsv4_model: if (build_options.enable_mlx) ?*dsv4_mod.DSV4Model else ?*anyopaque,
     vtable_serial: bool,
     running: std.atomic.Value(bool),
     /// Batch KV caches for batched decode (one BatchKVCache per layer).
@@ -472,7 +460,6 @@ pub const EngineLoop = struct {
             .config_content = config.config_content,
             .layer_config = config.layer_config,
             .num_layers = config.num_layers,
-            .dsv4_model = config.dsv4_model,
             .vtable_serial = config.vtable_serial,
             .running = std.atomic.Value(bool).init(true),
             .batch_caches = null,
@@ -645,7 +632,7 @@ pub const EngineLoop = struct {
             var mtp_candidates: usize = 0;
             var pair_candidates: usize = 0;
             var other_batched: usize = 0;
-            if (self.dsv4_model == null and self.vtable_serial) {
+            if (self.vtable_serial) {
                 for (new_requests) |req| {
                     if (req.isCancelled() or !self.batchEligible(req)) continue;
                     if (self.mtpEligible(req)) {
@@ -731,7 +718,7 @@ pub const EngineLoop = struct {
     /// Requests of one client burst reach the queue several ms apart; when
     /// they are drained together they prefill in shared forwards.
     fn awaitBurst(self: *EngineLoop) void {
-        if (self.model.mtp != null or self.dsv4_model != null) return;
+        if (self.model.mtp != null) return;
         if (self.active_requests.items.len > 0 or self.prefilling.items.len > 0) return;
         var head = self.request_queue.head.load(.acquire) orelse return;
         var quiet: usize = 0;
@@ -760,7 +747,7 @@ pub const EngineLoop = struct {
         var batched: usize = 0;
         for (0..live) |i| {
             const req = new_requests[i];
-            if (self.dsv4_model != null or (self.vtable_serial and !self.useSequenceBatch(req, allow_mtp))) continue;
+            if (self.vtable_serial and !self.useSequenceBatch(req, allow_mtp)) continue;
             new_requests[i] = new_requests[batched];
             new_requests[batched] = req;
             batched += 1;
@@ -876,7 +863,7 @@ pub const EngineLoop = struct {
         // Queue wait: time from HTTP push to engine pick-up
         const queue_wait_ms = @as(f64, @floatFromInt(ticksToNs(engine_start - @as(u64, @intCast(req.queued_time_ns))))) / 1e6;
         std.log.info("[Engine] Request {d} dequeued, queue_wait={d:.1}ms", .{ req.id, queue_wait_ms });
-        if (req.guided_json_schema != null and (self.dsv4_model != null or req.vision != null)) {
+        if (req.guided_json_schema != null and req.vision != null) {
             req.completion.deliverError(self.io, "response_format is not supported for this model or with image input");
             return;
         }
@@ -938,14 +925,7 @@ pub const EngineLoop = struct {
             .cancel_flag = &req.cancel_requested,
         };
 
-        if (build_options.enable_mlx and self.dsv4_model != null) {
-            const model = self.dsv4_model.?;
-            if (req.streaming) {
-                self.processDSV4StreamingRequest(req, caches, gen_config, model, prefix_hit);
-            } else {
-                self.processDSV4NonStreamingRequest(req, caches, gen_config, model, prefix_hit);
-            }
-        } else {
+        {
             if (req.guided_json_schema != null) {
                 self.processGuidedRequest(req, caches);
             } else if (self.model.native_decode != null and req.vision == null) {
@@ -2656,138 +2636,6 @@ pub const EngineLoop = struct {
         }
     }
 
-    fn processDSV4StreamingRequest(
-        self: *EngineLoop,
-        req: *RequestState,
-        caches: []KVCacheStrategy,
-        gen_config: GenerateConfig,
-        model: *dsv4_mod.DSV4Model,
-        skip_prefill: bool,
-    ) void {
-        var sampler = root.sampling.SamplerConfig{
-            .temperature = gen_config.temperature,
-            .top_k = gen_config.top_k,
-            .top_p = gen_config.top_p,
-            .prng = std.Random.DefaultPrng.init(gen_config.seed),
-            .repetition_penalty = gen_config.repetition_penalty,
-        };
-
-        // Context for streaming callback
-        const StreamCtx = struct {
-            engine: *EngineLoop,
-            req: *RequestState,
-            token_count: usize,
-        };
-        var stream_ctx = StreamCtx{
-            .engine = self,
-            .req = req,
-            .token_count = 0,
-        };
-
-        // Callback function that delivers tokens immediately
-        const streamCallback = struct {
-            fn callback(ctx_ptr: *anyopaque, token: u32, is_final: bool) void {
-                const ctx: *StreamCtx = @ptrCast(@alignCast(ctx_ptr));
-                ctx.token_count += 1;
-
-                // Decode token to text via the request's incremental
-                // detokenizer (cumulative decode + diff), so concatenated
-                // deltas match the non-streaming decode byte-exactly.
-                const token_text = ctx.engine.streamTokenText(ctx.req, token, is_final);
-                defer if (token_text.len > 0) ctx.engine.allocator.free(token_text);
-
-                // Deliver token immediately via CompletionSignal.
-                // CompletionSignal uses atomic spinlock + Darwin ulock for cross-thread
-                // notification. The wakeWaiter() inside deliverToken wakes up the
-                // HTTP worker thread immediately — no io.sleep needed here.
-                //
-                // Architecture: Engine runs on main thread, HTTP handlers on worker threads.
-                // io.sleep(0) only yields to fibers on the SAME thread, which is useless
-                // here. The cross-thread ulock wake is the correct synchronization
-                // mechanism (matches omlx's asyncio.Event pattern).
-                ctx.req.completion.deliverToken(
-                    ctx.engine.io,
-                    token,
-                    token_text,
-                    is_final,
-                    if (is_final) streamFinalReason(token, ctx.req.stop_tokens, ctx.token_count, ctx.req.max_tokens) else null,
-                );
-            }
-        }.callback;
-
-        // Generate with streaming callback - tokens are delivered immediately
-        const start_pos = if (skip_prefill) req.prompt_tokens.len else null;
-        const tokens = model.generateWithCallback(
-            req.prompt_tokens,
-            req.max_tokens,
-            &sampler,
-            caches,
-            self.stream,
-            &stream_ctx,
-            streamCallback,
-            start_pos,
-            &req.cancel_requested,
-        ) catch |err| {
-            std.log.err("EngineLoop: DSV4 generate failed: {}", .{err});
-            req.completion.deliverError(self.io, "Generation failed");
-            return;
-        };
-        defer self.allocator.free(tokens);
-
-        // Record generated token count for logging
-        req.token_count = @intCast(tokens.len);
-
-        // Ensure a final done event is sent if not already
-        if (!req.completion.isDone(self.io)) {
-            req.completion.deliverDone(self.io, .stop);
-        }
-    }
-
-    fn processDSV4NonStreamingRequest(
-        self: *EngineLoop,
-        req: *RequestState,
-        caches: []KVCacheStrategy,
-        gen_config: GenerateConfig,
-        model: *dsv4_mod.DSV4Model,
-        skip_prefill: bool,
-    ) void {
-        var sampler = root.sampling.SamplerConfig{
-            .temperature = gen_config.temperature,
-            .top_k = gen_config.top_k,
-            .top_p = gen_config.top_p,
-            .prng = std.Random.DefaultPrng.init(gen_config.seed),
-            .repetition_penalty = gen_config.repetition_penalty,
-        };
-
-        const start_pos = if (skip_prefill) req.prompt_tokens.len else null;
-        const tokens = model.generate(req.prompt_tokens, req.max_tokens, &sampler, caches, self.stream, start_pos, &req.cancel_requested) catch |err| {
-            std.log.err("EngineLoop: DSV4 generate failed: {}", .{err});
-            req.completion.deliverError(self.io, "Generation failed");
-            return;
-        };
-        defer self.allocator.free(tokens);
-
-        const text = self.tokenizer.decode(stripTrailingStopToken(tokens, gen_config), self.allocator) catch {
-            req.completion.deliverError(self.io, "Failed to decode tokens");
-            return;
-        };
-        defer self.allocator.free(text);
-
-        // Check stop strings
-        var final_text = text;
-        if (req.stop_strings) |stop_strings| {
-            for (stop_strings) |stop_str| {
-                if (std.mem.indexOf(u8, text, stop_str)) |idx| {
-                    final_text = text[0..idx];
-                    break;
-                }
-            }
-        }
-
-        req.token_count = @intCast(tokens.len);
-        req.completion.deliverToken(self.io, 0, final_text, true, finishReasonForTokens(tokens, gen_config));
-    }
-
     var cached_cache_clear_threshold: ?usize = null;
     var cached_mem_req_log: ?bool = null;
 
@@ -2832,9 +2680,6 @@ pub const EngineLoop = struct {
             "[RequestLog] id={d} model={s} streaming={} prompt_tokens={d} generated_tokens={d} duration_ms={d:.2} tokens_per_sec={d:.2}{s}",
             .{ req.id, req.model_name, req.streaming, prompt_len, gen_len, duration_ms, tokens_per_sec, phase_buf[0..phase_len] },
         );
-        // Leak probe: active MLX bytes should return to baseline after each
-        // request; monotonic growth == leaked arrays (see metal::malloc
-        // resource-limit crashes on long MTP sessions).
         if (build_options.enable_mlx and std.c.getenv("DMLX_MEM_PROBE") != null) {
             var active: usize = 0;
             var peak: usize = 0;
@@ -2848,52 +2693,10 @@ pub const EngineLoop = struct {
         }
     }
 
-    /// Warmup: generate a few tokens to force backbone page-in before real requests.
-    /// Without this, the first real request pays a ~9s backbone cold-page-in penalty.
-    /// This replaces the old expert-cache warmup removed in P2.1.
     pub fn warmupBackbone(self: *EngineLoop) void {
-        if (!build_options.enable_mlx) return;
-        if (self.dsv4_model == null) return;
-
-        std.log.info("[Engine] Warming up backbone (pre-generating tokens to page-in weights)...", .{});
-
-        const model = self.dsv4_model.?;
-        var sampler = sampling_mod.SamplerConfig{
-            .temperature = 0,
-            .top_k = 1,
-            .prng = std.Random.DefaultPrng.init(0),
-        };
-
-        const warmup_prompts = [_][]const u32{
-            &[_]u32{1},
-            &[_]u32{ 1, 100, 500 },
-        };
-
-        for (warmup_prompts, 0..) |prompt, i| {
-            const caches = self.createCaches() catch {
-                std.log.warn("[Engine] Warmup {d}: createCaches failed", .{i});
-                continue;
-            };
-            defer {
-                for (caches) |cache| cache.deinit(self.allocator);
-                self.allocator.free(caches);
-            }
-
-            const tokens = model.generate(prompt, 1, &sampler, caches, self.stream, null, null) catch {
-                std.log.warn("[Engine] Warmup {d}: generate failed", .{i});
-                continue;
-            };
-            self.allocator.free(tokens);
-        }
-
-        std.log.info("[Engine] Backbone warmup complete ({d} prompts)", .{warmup_prompts.len});
-        // Signal DyMoE to compute skip masks from collected expert stats
-        if (self.dsv4_model) |m| m.finishExpertWarmup();
+        _ = self;
     }
 
-    /// Create per-request private KV caches (used for individual prefill).
-    /// Uses StandardKVCache for non-DSV4 models (BatchKVCache is reserved
-    /// for shared batched decode and cannot be used for empty-offset prefill).
     fn createCaches(self: *EngineLoop) ![]KVCacheStrategy {
         const allocator = self.allocator;
         const stream = self.stream;
@@ -2908,43 +2711,6 @@ pub const EngineLoop = struct {
             }
         }
 
-        if (self.config_content) |content| {
-            if (self.dsv4_model != null) {
-                // DSV4 direct path
-                const dsv4_config = try dsv4_loader.parseDSV4Config(allocator, content);
-                defer dsv4_config.deinitClone(allocator);
-                return try dsv4_loader.makeV4Caches(allocator, &dsv4_config, stream);
-            }
-
-            // DSV4 VTable path (fallback)
-            const dsv4_config = try dsv4_loader.parseDSV4Config(allocator, content);
-            defer dsv4_config.deinitClone(allocator);
-
-            const caches = try allocator.alloc(KVCacheStrategy, dsv4_config.num_hidden_layers);
-            errdefer allocator.free(caches);
-
-            const effective_max_seq = @min(dsv4_config.max_position_embeddings, 131072);
-            for (0..dsv4_config.num_hidden_layers) |i| {
-                const compress_ratio = if (i < dsv4_config.compress_ratios.len) dsv4_config.compress_ratios[i] else 0;
-                const layer_max_seq = if (compress_ratio > 1)
-                    effective_max_seq / compress_ratio
-                else
-                    effective_max_seq;
-
-                const lc = kvcache.LayerConfig{
-                    .batch_size = 1,
-                    .num_heads = dsv4_config.num_key_value_heads,
-                    .num_kv_heads = dsv4_config.num_key_value_heads,
-                    .head_dim = dsv4_config.head_dim,
-                    .max_seq_len = layer_max_seq,
-                    .dtype = .float32,
-                };
-                caches[i] = try kvcache.createStandard(allocator, lc, stream);
-            }
-            return caches;
-        }
-
-        // Non-DSV4 path: create standard caches per layer.
         const lc = self.layer_config orelse return error.NoLayerConfig;
         const caches = try allocator.alloc(KVCacheStrategy, self.num_layers);
         errdefer allocator.free(caches);
@@ -2956,54 +2722,16 @@ pub const EngineLoop = struct {
     }
 };
 
-/// Create KV caches (shared across all requests in the batch).
 fn createCachesShared(
     allocator: std.mem.Allocator,
     config_content: ?[]const u8,
     layer_config: ?LayerConfig,
     num_layers: usize,
-    dsv4_model: ?*dsv4_mod.DSV4Model,
     stream: c.c.mlx_stream,
     batch_size: usize,
 ) ![]KVCacheStrategy {
-    if (config_content) |content| {
-        if (dsv4_model != null) {
-            // DSV4 direct path: use makeV4Caches for heterogeneous caches.
-            const dsv4_config = try dsv4_loader.parseDSV4Config(allocator, content);
-            defer dsv4_config.deinitClone(allocator);
-            return try dsv4_loader.makeV4Caches(allocator, &dsv4_config, stream);
-        }
-
-        // DSV4 VTable path (fallback): parse config and create standard caches manually.
-        const dsv4_config = try dsv4_loader.parseDSV4Config(allocator, content);
-        defer dsv4_config.deinitClone(allocator);
-
-        const caches = try allocator.alloc(KVCacheStrategy, dsv4_config.num_hidden_layers);
-        errdefer allocator.free(caches);
-
-        const effective_max_seq = @min(dsv4_config.max_position_embeddings, 131072);
-
-        for (0..dsv4_config.num_hidden_layers) |i| {
-            const compress_ratio = if (i < dsv4_config.compress_ratios.len) dsv4_config.compress_ratios[i] else 0;
-            const layer_max_seq = if (compress_ratio > 1)
-                effective_max_seq / compress_ratio
-            else
-                effective_max_seq;
-
-            const lc = kvcache.LayerConfig{
-                .batch_size = batch_size,
-                .num_heads = dsv4_config.num_key_value_heads,
-                .num_kv_heads = dsv4_config.num_key_value_heads,
-                .head_dim = dsv4_config.head_dim,
-                .max_seq_len = layer_max_seq,
-                .dtype = .float32,
-            };
-            caches[i] = try kvcache.createStandard(allocator, lc, stream);
-        }
-        return caches;
-    }
-
-    // Non-DSV4 path: create standard caches per layer.
+    _ = config_content;
+    _ = batch_size;
     const lc = layer_config orelse return error.NoLayerConfig;
     const caches = try allocator.alloc(KVCacheStrategy, num_layers);
     errdefer allocator.free(caches);
@@ -3173,7 +2901,6 @@ test "partitionNewRequests keeps every serial and batched request exactly once" 
     };
     var loop: EngineLoop = undefined;
     loop.io = std.testing.io;
-    loop.dsv4_model = null;
     loop.vtable_serial = true;
     loop.speculative_mtp = null;
     loop.speculative_ngram = 3;

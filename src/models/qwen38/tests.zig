@@ -14,7 +14,7 @@ const shape_mod = @import("mlx").shape;
 const quantize_mod = @import("mlx").quantize;
 const eval_mod = @import("mlx").eval;
 const creation_mod = @import("mlx").creation;
-const glm53_attn = @import("../glm53_attention.zig");
+const mlx_weights = @import("../common/mlx_weights.zig");
 const reduce_mod = @import("mlx").reduce;
 const fast_mod = @import("mlx").fast;
 const qwen38_dflash2 = @import("dflash2.zig");
@@ -214,8 +214,8 @@ test "fuseGateUp: dequantized fused weight == row-concat of dequantized parts, f
     var up_q = try quantize_mod.quantize(ctx, up_f32, qcfg);
     defer up_q.deinit(allocator);
 
-    const gate_ql = glm53_attn.QuantLinear{ .w = gate_q.data, .scales = gate_q.scales, .biases = gate_q.biases, .cfg = qcfg };
-    const up_ql = glm53_attn.QuantLinear{ .w = up_q.data, .scales = up_q.scales, .biases = up_q.biases, .cfg = qcfg };
+    const gate_ql = mlx_weights.QuantLinear{ .w = gate_q.data, .scales = gate_q.scales, .biases = gate_q.biases, .cfg = qcfg };
+    const up_ql = mlx_weights.QuantLinear{ .w = up_q.data, .scales = up_q.scales, .biases = up_q.biases, .cfg = qcfg };
     var fused = (try fuseGateUp(ctx, gate_ql, up_ql)) orelse return error.FusionRejected;
     defer fused.w.deinit();
     defer fused.scales.deinit();

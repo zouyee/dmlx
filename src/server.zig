@@ -172,22 +172,16 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
             .ctx = server_state.ctx,
             .stream = server_state.stream,
             .tokenizer = server_state.tokenizer_strategy,
-            .config_content = if (server_state.dsv4_model != null) blk: {
-                const config_path = try std.fs.path.join(allocator, &[_][]const u8{ server_config.model_path, "config.json" });
-                defer allocator.free(config_path);
-                const content = try std.Io.Dir.cwd().readFileAlloc(io, config_path, allocator, .limited(1024 * 1024));
-                break :blk content;
-            } else null,
-            .layer_config = if (server_state.dsv4_model == null) kvcache.LayerConfig{
+            .config_content = null,
+            .layer_config = kvcache.LayerConfig{
                 .batch_size = 1,
                 .num_heads = mc.num_kv_heads,
                 .num_kv_heads = mc.num_kv_heads,
                 .head_dim = mc.head_dim,
                 .max_seq_len = clamped_max_seq,
                 .dtype = if (server_state.vtable.realtime != null) .bfloat16 else .float32,
-            } else null,
+            },
             .num_layers = mc.num_layers,
-            .dsv4_model = server_state.dsv4_model,
             .vtable_serial = server_state.vtable_serial,
             .speculative_ngram = server_state.speculative_ngram,
             .speculative_mtp = server_state.speculative_mtp,

@@ -35,14 +35,14 @@ const sort_mod = @import("mlx").sort;
 const quantize_mod = @import("mlx").quantize;
 const reduce_mod = @import("mlx").reduce;
 const safetensors_reader = @import("mlx").safetensors_reader;
-const glm53 = @import("../glm53.zig");
+const mlx_weights = @import("../common/mlx_weights.zig");
 const qwen38_mtp = @import("mtp.zig");
 const verify_qmm = @import("../common/verify_qmm.zig");
 const accept_gpu = @import("../../engine/accept_gpu.zig");
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
-const WeightSource = glm53.WeightSource;
+const WeightSource = mlx_weights.WeightSource;
 const MtpLinear = qwen38_mtp.MtpLinear;
 
 pub const DFlash2Config = struct {

@@ -16,7 +16,7 @@ const generation = @import("../../generation.zig");
 const sampling = @import("../../sampling.zig");
 const safetensors_reader = @import("mlx").safetensors_reader;
 const quantize_mod = @import("mlx").quantize;
-const deepseek_v4_loader = @import("../deepseek_v4_loader.zig");
+const smelt_config = @import("../common/smelt_config.zig");
 const qwen38_loader = @import("loader.zig");
 const qwen38 = @import("../qwen38.zig");
 const qwen38_mtp = @import("mtp.zig");
@@ -4030,7 +4030,7 @@ pub fn load(
     ctx: EagerContext,
     stream: c.c.mlx_stream,
     io: std.Io,
-    smelt: deepseek_v4_loader.SmeltConfig,
+    smelt: smelt_config.SmeltConfig,
 ) anyerror!ModelVTable {
     _ = io;
     _ = smelt; // dense model — no expert streaming

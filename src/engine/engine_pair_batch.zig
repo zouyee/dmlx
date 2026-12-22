@@ -98,7 +98,7 @@ pub fn finalizeMtpSlot(
 }
 
 pub fn mtpPairEligible(self: *const EngineLoop, req: *const RequestState) bool {
-    if (self.dsv4_model != null or !self.vtable_serial) return false;
+    if (!self.vtable_serial) return false;
     if (self.speculative_mtp == null) return false;
     const mtp_ops = self.model.mtp orelse return false;
     if (mtp_ops.batch == null and mtp_ops.pair_batch == null) return false;

@@ -24,44 +24,19 @@ const array_mod = @import("mlx").array;
 const generation = @import("generation.zig");
 const sampling = @import("sampling.zig");
 const safetensors_reader = @import("mlx").safetensors_reader;
-const expert_stream = @import("models/common/expert_stream.zig");
 
 // Mach task_info wrappers — avoids cImport of mach/message.h (broken in Zig 0.16)
 extern fn dmlx_get_rss_bytes() u64;
 extern fn dmlx_get_virtual_bytes() u64;
 
-// Model implementations
-const llama = @import("models/llama.zig");
-const llama_loader = @import("models/llama_loader.zig");
-const deepseek_v4 = @import("models/deepseek_v4.zig");
-const deepseek_v4_loader = @import("models/deepseek_v4_loader.zig");
-const llava_loader = @import("models/llava_loader.zig");
-const hf_config = @import("hf_config.zig");
-const glm53_loader = @import("models/glm53_loader.zig");
-const glm53 = @import("models/glm53.zig");
+const smelt_config = @import("models/common/smelt_config.zig");
 const qwen38_loader = @import("models/qwen38/loader.zig");
-const qwen38 = @import("models/qwen38.zig");
-const qwen38_mtp = @import("models/qwen38/mtp.zig");
-const verify_qmm = @import("models/common/verify_qmm.zig");
-const qwen38_dflash2 = @import("models/qwen38/dflash2.zig");
-const qwen38_dspine = @import("models/qwen38/dspine.zig");
 const spec_common = @import("models/common/speculative_common.zig");
-const quantize_mod = @import("mlx").quantize;
-const qwen4 = @import("models/qwen4.zig");
-const qwen4_hc = @import("models/qwen4/hc.zig");
-const q38_nv = @import("metal_infer/qwen38_verify.zig");
-const df2_nv = @import("metal_infer/dflash2_native.zig");
 const inkling2_adapter = @import("models/inkling2/adapter.zig");
 const qwen4_adapter = @import("models/qwen4/adapter.zig");
 const qwen38_adapter = @import("models/qwen38/adapter.zig");
 const qwen3_omni_adapter = @import("models/qwen3_omni/adapter.zig");
 const muse_glimmer_adapter = @import("models/muse_glimmer/adapter.zig");
-const mkdir_c = @cImport(@cInclude("sys/stat.h"));
-const lora_merge = @import("models/common/lora_merge.zig");
-const qwen38_vit = @import("vision/qwen38_vit.zig");
-const qwen38_preprocess = @import("vision/qwen38_preprocess.zig");
-const accept_gpu = @import("engine/accept_gpu.zig");
-const pthread = @cImport(@cInclude("pthread.h"));
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -88,7 +63,7 @@ pub const ModelLoader = *const fn (
     ctx: EagerContext,
     stream: c.c.mlx_stream,
     io: std.Io,
-    smelt: deepseek_v4_loader.SmeltConfig,
+    smelt: smelt_config.SmeltConfig,
 ) anyerror!ModelVTable;
 
 fn inkling2Loader(
@@ -98,7 +73,7 @@ fn inkling2Loader(
     ctx: EagerContext,
     stream: c.c.mlx_stream,
     io: std.Io,
-    smelt: deepseek_v4_loader.SmeltConfig,
+    smelt: smelt_config.SmeltConfig,
 ) anyerror!ModelVTable {
     _ = config_json;
     _ = stream;
@@ -118,7 +93,7 @@ fn qwen4Loader(
     ctx: EagerContext,
     stream: c.c.mlx_stream,
     io: std.Io,
-    smelt: deepseek_v4_loader.SmeltConfig,
+    smelt: smelt_config.SmeltConfig,
 ) anyerror!ModelVTable {
     return qwen4_adapter.load(allocator, config_json, model_path, ctx, stream, io, smelt);
 }
@@ -130,7 +105,7 @@ fn qwen3OmniLoader(
     ctx: EagerContext,
     stream: c.c.mlx_stream,
     io: std.Io,
-    smelt: deepseek_v4_loader.SmeltConfig,
+    smelt: smelt_config.SmeltConfig,
 ) anyerror!ModelVTable {
     _ = smelt;
     return qwen3_omni_adapter.load(allocator, config_json, model_path, ctx, stream, io);
@@ -143,7 +118,7 @@ fn museGlimmerLoader(
     ctx: EagerContext,
     stream: c.c.mlx_stream,
     io: std.Io,
-    smelt: deepseek_v4_loader.SmeltConfig,
+    smelt: smelt_config.SmeltConfig,
 ) anyerror!ModelVTable {
     _ = smelt;
     return muse_glimmer_adapter.load(allocator, config_json, model_path, ctx, stream, io);
@@ -153,57 +128,28 @@ fn museGlimmerLoader(
 // Compile-time architecture → loader registry
 // ============================================================
 
-pub const model_registry = if (build_options.enable_mlx)
-    std.StaticStringMap(ModelLoader).initComptime(.{
-        .{ "DeepseekV4ForCausalLM", deepseekV4Loader },
-        .{ "LlavaForConditionalGeneration", llavaLoader },
-        .{ "Qwen3_5ForConditionalGeneration", qwen38Loader },
-        .{ "Qwen4MoeForConditionalGeneration", qwen4Loader },
-        .{ "Qwen3OmniMoeForConditionalGeneration", qwen3OmniLoader },
-        .{ "Inkling2LoopForConditionalGeneration", inkling2Loader },
-        .{ "MuseGlimmerForConditionalGeneration", museGlimmerLoader },
-        .{ "MuseGlimmerForCausalLM", museGlimmerLoader },
-    })
-else
-    std.StaticStringMap(ModelLoader).initComptime(.{
-        .{ "Qwen3_5ForConditionalGeneration", qwen38Loader },
-        .{ "Qwen4MoeForConditionalGeneration", qwen4Loader },
-        .{ "Qwen3OmniMoeForConditionalGeneration", qwen3OmniLoader },
-        .{ "Inkling2LoopForConditionalGeneration", inkling2Loader },
-        .{ "MuseGlimmerForConditionalGeneration", museGlimmerLoader },
-        .{ "MuseGlimmerForCausalLM", museGlimmerLoader },
-    });
+pub const model_registry = std.StaticStringMap(ModelLoader).initComptime(.{
+    .{ "Qwen3_5ForConditionalGeneration", qwen38Loader },
+    .{ "Qwen4MoeForConditionalGeneration", qwen4Loader },
+    .{ "Qwen3OmniMoeForConditionalGeneration", qwen3OmniLoader },
+    .{ "Inkling2LoopForConditionalGeneration", inkling2Loader },
+    .{ "MuseGlimmerForConditionalGeneration", museGlimmerLoader },
+    .{ "MuseGlimmerForCausalLM", museGlimmerLoader },
+});
 
 /// All architecture names known to the registry.
-pub const supported_architectures = if (build_options.enable_mlx)
-    [_][]const u8{
-        "DeepseekV4ForCausalLM",
-        "LlavaForConditionalGeneration",
-        "Qwen3_5ForConditionalGeneration",
-        "Qwen4MoeForConditionalGeneration",
-        "Qwen3OmniMoeForConditionalGeneration",
-        "Inkling2LoopForConditionalGeneration",
-        "MuseGlimmerForConditionalGeneration",
-        "MuseGlimmerForCausalLM",
-    }
-else
-    [_][]const u8{
-        "Qwen3_5ForConditionalGeneration",
-        "Qwen4MoeForConditionalGeneration",
-        "Qwen3OmniMoeForConditionalGeneration",
-        "Inkling2LoopForConditionalGeneration",
-        "MuseGlimmerForConditionalGeneration",
-        "MuseGlimmerForCausalLM",
-    };
+pub const supported_architectures = [_][]const u8{
+    "Qwen3_5ForConditionalGeneration",
+    "Qwen4MoeForConditionalGeneration",
+    "Qwen3OmniMoeForConditionalGeneration",
+    "Inkling2LoopForConditionalGeneration",
+    "MuseGlimmerForConditionalGeneration",
+    "MuseGlimmerForCausalLM",
+};
 
 // ============================================================
 // Public lookup helper
 // ============================================================
-
-/// Convenience re-export for the CLI chat path.
-pub fn Glm53ConfigFromJson(allocator: std.mem.Allocator, config_json: []const u8) !glm53_loader.Glm53Config {
-    return glm53_loader.parseGlm53Config(allocator, config_json);
-}
 
 /// Convenience re-export for the CLI chat path.
 pub fn Qwen38ConfigFromJson(allocator: std.mem.Allocator, config_json: []const u8) !qwen38_loader.Qwen38Config {
@@ -234,470 +180,6 @@ pub fn getLoader(arch_name: []const u8) RegistryError!ModelLoader {
     };
 }
 
-// ============================================================
-// VTable adapter: LLaMA
-// ============================================================
-
-/// Wraps a heap-allocated `LlamaModel` behind the `ModelVTable` interface.
-const LlamaVTableAdapter = struct {
-    model: *llama.LlamaModel,
-
-    fn forward(ctx_ptr: *anyopaque, input: Array, mask: ?Array, caches: ?[]KVCacheStrategy) anyerror!Array {
-        const self: *LlamaVTableAdapter = @ptrCast(@alignCast(ctx_ptr));
-        return self.model.forward(input, mask, caches);
-    }
-
-    fn forwardWithHidden(ctx_ptr: *anyopaque, input: Array, mask: ?Array, caches: ?[]KVCacheStrategy) anyerror!generation.ForwardWithHiddenResult {
-        const self: *LlamaVTableAdapter = @ptrCast(@alignCast(ctx_ptr));
-        return self.model.forwardWithHidden(input, mask, caches);
-    }
-
-    fn deinitFn(ctx_ptr: *anyopaque, allocator: std.mem.Allocator) void {
-        const self: *LlamaVTableAdapter = @ptrCast(@alignCast(ctx_ptr));
-        self.model.deinit();
-        allocator.destroy(self.model);
-        allocator.destroy(self);
-    }
-};
-
-fn llamaLoader(
-    allocator: std.mem.Allocator,
-    config_json: []const u8,
-    model_path: []const u8,
-    ctx: EagerContext,
-    stream: c.c.mlx_stream,
-    io: std.Io,
-    smelt: deepseek_v4_loader.SmeltConfig,
-) anyerror!ModelVTable {
-    _ = io;
-    _ = smelt;
-    const llama_config = try hf_config.parseLlamaConfig(allocator, config_json);
-
-    // Find safetensors file
-    const st_path = try std.fs.path.join(allocator, &.{ model_path, "model.safetensors" });
-    defer allocator.free(st_path);
-
-    const model_ptr = try allocator.create(llama.LlamaModel);
-    errdefer allocator.destroy(model_ptr);
-
-    model_ptr.* = try llama_loader.loadFromSafetensors(allocator, &llama_config, st_path, ctx, stream);
-
-    // Fixup: LlamaAttention / LlamaMLP / LlamaTransformerBlock store pointers
-    // to LlamaConfig. After the model is returned by value from buildModel(),
-    // those pointers point to the loader's stack frame (llama_config) which is
-    // invalidated once llamaLoader returns. Redirect them to the stable heap
-    // address inside model_ptr.
-    for (model_ptr.layers) |*layer| {
-        layer.config = &model_ptr.config;
-        layer.attention.config = &model_ptr.config;
-        layer.mlp.config = &model_ptr.config;
-    }
-
-    const adapter = try allocator.create(LlamaVTableAdapter);
-    errdefer allocator.destroy(adapter);
-    adapter.* = .{ .model = model_ptr };
-
-    const head_dim = llama_config.getHeadDim();
-
-    return ModelVTable{
-        .forward = &LlamaVTableAdapter.forward,
-        .forwardWithHidden = &LlamaVTableAdapter.forwardWithHidden,
-        .deinit = &LlamaVTableAdapter.deinitFn,
-        .config = ModelConfig{
-            .num_layers = llama_config.num_hidden_layers,
-            .num_kv_heads = llama_config.num_key_value_heads,
-            .head_dim = head_dim,
-            .vocab_size = llama_config.vocab_size,
-            .hidden_size = llama_config.hidden_size,
-        },
-        .ptr = adapter,
-    };
-}
-
-// ============================================================
-// VTable adapter: DeepSeek V4
-// ============================================================
-
-/// Wraps a heap-allocated `DSV4Model` behind the `ModelVTable` interface.
-/// The adapter tracks `start_pos` internally and stores the MLX stream
-/// so that the VTable `forward` signature stays uniform.
-pub const DeepseekV4VTableAdapter = struct {
-    model: *deepseek_v4.DSV4Model,
-    stream: c.c.mlx_stream,
-    start_pos: usize,
-    /// Weights HashMap — kept alive for the model's lifetime.
-    /// buildDSV4Model borrows arrays from this map; releasing them
-    /// while the model is alive corrupts MLX array handles.
-    weights: std.StringHashMap(Array),
-    allocator: std.mem.Allocator,
-
-    fn forward(ctx_ptr: *anyopaque, input: Array, mask: ?Array, caches: ?[]KVCacheStrategy) anyerror!Array {
-        const self: *DeepseekV4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
-        const result = try self.model.forward(input, mask, caches, self.start_pos, self.stream);
-        // Advance position by the sequence length of this input
-        const input_shape = input.shape();
-        self.start_pos += @intCast(input_shape[1]);
-        return result;
-    }
-
-    fn deinitFn(ctx_ptr: *anyopaque, allocator: std.mem.Allocator) void {
-        const self: *DeepseekV4VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
-        self.model.deinit();
-        allocator.destroy(self.model);
-        // Release remaining weights (model has ownership of the ones it fetchRemoved)
-        var it = self.weights.iterator();
-        while (it.next()) |entry| {
-            self.allocator.free(entry.key_ptr.*);
-            entry.value_ptr.*.deinit();
-        }
-        self.weights.deinit();
-        allocator.destroy(self);
-    }
-};
-
-fn deepseekV4Loader(
-    allocator: std.mem.Allocator,
-    config_json: []const u8,
-    model_path: []const u8,
-    ctx: EagerContext,
-    stream: c.c.mlx_stream,
-    io: std.Io,
-    smelt: deepseek_v4_loader.SmeltConfig,
-) anyerror!ModelVTable {
-    const dsv4_config = try deepseek_v4_loader.parseDSV4Config(allocator, config_json);
-
-    const use_selective = smelt.enabled and smelt.load_mode == .stream;
-    var weights = if (use_selective)
-        try deepseek_v4_loader.loadWeightsSelective(allocator, model_path, smelt)
-    else
-        try deepseek_v4_loader.loadWeightsFromDirectory(allocator, io, model_path, ctx, stream, smelt);
-    // NOTE: weights are NOT freed here — they are transferred to the adapter
-    // and released when the model is destroyed. buildDSV4Model borrows arrays
-    // from this map; releasing them while the model is alive corrupts MLX
-    // array handles (observed as "Cannot reshape array" with garbage values).
-
-    const model_ptr = try allocator.create(deepseek_v4.DSV4Model);
-    errdefer allocator.destroy(model_ptr);
-
-    model_ptr.* = try deepseek_v4_loader.buildDSV4Model(allocator, &dsv4_config, &weights, ctx, stream, smelt);
-
-    // Wire expert streaming when smelt is enabled (matches CLI path in main.zig)
-    if (smelt.enabled and !model_ptr.hasExpertsLoaded()) {
-        // Build tensor index for random-access reading
-        const idx = try allocator.create(safetensors_reader.TensorIndex);
-        idx.* = try safetensors_reader.buildIndexFromDirectory(allocator, model_path);
-
-        // Build per-layer metadata
-        const num_layers = dsv4_config.num_hidden_layers;
-        var layer_meta = try allocator.alloc(expert_stream.LayerExpertMeta, num_layers);
-        for (0..num_layers) |i| {
-            const hf_gate = try std.fmt.allocPrint(allocator, "model.layers.{d}.ffn.switch_mlp.gate_proj.weight", .{i});
-            const hf_up = try std.fmt.allocPrint(allocator, "model.layers.{d}.ffn.switch_mlp.up_proj.weight", .{i});
-            const hf_down = try std.fmt.allocPrint(allocator, "model.layers.{d}.ffn.switch_mlp.down_proj.weight", .{i});
-            const hf_gate_s = try std.fmt.allocPrint(allocator, "model.layers.{d}.ffn.switch_mlp.gate_proj.scales", .{i});
-            const hf_up_s = try std.fmt.allocPrint(allocator, "model.layers.{d}.ffn.switch_mlp.up_proj.scales", .{i});
-            const hf_down_s = try std.fmt.allocPrint(allocator, "model.layers.{d}.ffn.switch_mlp.down_proj.scales", .{i});
-
-            var row_bytes: usize = 0;
-            var scale_row_bytes: usize = 0;
-            if (idx.entries.get(hf_gate)) |info| {
-                const total = info.data_offset_end - info.data_offset_start;
-                row_bytes = @intCast(total / @as(u64, @intCast(info.shape[0])));
-            }
-            if (idx.entries.get(hf_gate_s)) |info| {
-                const total = info.data_offset_end - info.data_offset_start;
-                scale_row_bytes = @intCast(total / @as(u64, @intCast(info.shape[0])));
-            }
-
-            layer_meta[i] = .{
-                .gate_proj_name = hf_gate,
-                .up_proj_name = hf_up,
-                .down_proj_name = hf_down,
-                .gate_scales_name = if (idx.entries.contains(hf_gate_s)) hf_gate_s else blk: {
-                    allocator.free(hf_gate_s);
-                    break :blk null;
-                },
-                .up_scales_name = if (idx.entries.contains(hf_up_s)) hf_up_s else blk: {
-                    allocator.free(hf_up_s);
-                    break :blk null;
-                },
-                .down_scales_name = if (idx.entries.contains(hf_down_s)) hf_down_s else blk: {
-                    allocator.free(hf_down_s);
-                    break :blk null;
-                },
-                .expert_row_bytes = row_bytes,
-                .expert_scale_row_bytes = scale_row_bytes,
-                .n_experts = dsv4_config.n_routed_experts,
-            };
-        }
-
-        const sp = try allocator.create(expert_stream.ExpertStreamProvider);
-
-        const strategy: expert_stream.ExpertLoadStrategy = if (smelt.load_mode == .stream) .stream else .preload;
-        const n_experts_to_load = @as(usize, @intFromFloat(@as(f32, @floatFromInt(dsv4_config.n_routed_experts)) * smelt.load_fraction));
-        var expert_ids = try allocator.alloc(u32, n_experts_to_load);
-        defer allocator.free(expert_ids);
-        for (0..n_experts_to_load) |i| {
-            expert_ids[i] = @intCast(i);
-        }
-
-        sp.* = try expert_stream.ExpertStreamProvider.initWithStrategy(
-            allocator,
-            ctx,
-            idx,
-            strategy,
-            expert_ids,
-            layer_meta,
-            true, // quantized
-            32, // group_size
-            4, // bits
-            "mxfp4",
-            dsv4_config.swiglu_limit,
-            smelt.cache_budget_mb,
-            smelt.packed_dir,
-            smelt.max_parallel,
-        );
-
-        model_ptr.setExpertStreamProvider(sp);
-
-        // Log memory usage after expert stream provider setup
-        {
-            const rss_mb = dmlx_get_rss_bytes() / (1024 * 1024);
-            const virt_mb = dmlx_get_virtual_bytes() / (1024 * 1024);
-            if (rss_mb > 0) std.log.info("Memory after expert stream setup: RSS={d}MB, Virtual={d}MB", .{ rss_mb, virt_mb });
-        }
-
-        std.log.info("model_registry: Expert streaming enabled for DeepSeek V4", .{});
-    }
-
-    const adapter = try allocator.create(DeepseekV4VTableAdapter);
-    errdefer allocator.destroy(adapter);
-    adapter.* = .{
-        .model = model_ptr,
-        .stream = stream,
-        .start_pos = 0,
-        .weights = weights,
-        .allocator = allocator,
-    };
-
-    return ModelVTable{
-        .forward = &DeepseekV4VTableAdapter.forward,
-        .deinit = &DeepseekV4VTableAdapter.deinitFn,
-        .config = ModelConfig{
-            .num_layers = dsv4_config.num_hidden_layers,
-            .num_kv_heads = dsv4_config.num_key_value_heads,
-            .head_dim = dsv4_config.head_dim,
-            .vocab_size = dsv4_config.vocab_size,
-            .hidden_size = dsv4_config.hidden_size,
-            .compress_ratios = dsv4_config.compress_ratios,
-        },
-        .ptr = adapter,
-    };
-}
-
-// ============================================================
-// VTable adapter: GLM-5.3 (glm5_next)
-// ============================================================
-
-/// Wraps a heap-allocated `Glm53ServingModel` behind the `ModelVTable`
-/// interface. GLM-5.3 keeps its caches internal (KDA conv/ssm state, MLA
-/// latent + indexer history) — the engine's KVCacheStrategy array is unused.
-/// `start_pos` is tracked for interface parity only.
-pub const Glm53VTableAdapter = struct {
-    model: *glm53.Glm53ServingModel,
-    stream: c.c.mlx_stream,
-    start_pos: usize,
-    cfg: *glm53_loader.Glm53Config,
-    /// Resident backbone weights — kept alive for the model's lifetime.
-    weights: std.StringHashMap(Array),
-    index: *safetensors_reader.TensorIndex,
-    fd_pool: *safetensors_reader.FdPool,
-    reader: *safetensors_reader.PartialTensorReader,
-    stream_provider: ?*expert_stream.ExpertStreamProvider,
-    layer_meta: ?[]expert_stream.LayerExpertMeta,
-    allocator: std.mem.Allocator,
-
-    fn forward(ctx_ptr: *anyopaque, input: Array, mask: ?Array, caches: ?[]KVCacheStrategy) anyerror!Array {
-        const self: *Glm53VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
-        _ = mask;
-        _ = caches;
-        try input.eval();
-        const shape = input.shape();
-        const len: usize = @intCast(shape[1]);
-        if (len == 0) return error.EmptyInput;
-        const ids_u32 = try input.dataSlice(u32);
-        const ids = try self.allocator.dupe(u32, ids_u32);
-        defer self.allocator.free(ids);
-        const logits = try self.model.forwardTokens(ids);
-        self.start_pos += len;
-        return logits;
-    }
-
-    fn deinitFn(ctx_ptr: *anyopaque, allocator: std.mem.Allocator) void {
-        const self: *Glm53VTableAdapter = @ptrCast(@alignCast(ctx_ptr));
-        self.model.deinit();
-        allocator.destroy(self.model);
-        if (self.stream_provider) |sp| {
-            sp.deinit();
-            allocator.destroy(sp);
-        }
-        // layer_meta is owned by the stream provider (sp.deinit above frees
-        // the per-layer names and the slice) — do not free it here.
-        // PartialTensorReader has no deinit (borrows index + fd_pool).
-        allocator.destroy(self.reader);
-        self.fd_pool.deinit();
-        allocator.destroy(self.fd_pool);
-        self.index.deinit();
-        allocator.destroy(self.index);
-        var it = self.weights.iterator();
-        while (it.next()) |entry| {
-            allocator.free(entry.key_ptr.*);
-            entry.value_ptr.*.deinit();
-        }
-        self.weights.deinit();
-        self.cfg.deinit();
-        allocator.destroy(self.cfg);
-        allocator.destroy(self);
-    }
-};
-
-fn glm53Loader(
-    allocator: std.mem.Allocator,
-    config_json: []const u8,
-    model_path: []const u8,
-    ctx: EagerContext,
-    stream: c.c.mlx_stream,
-    io: std.Io,
-    smelt: deepseek_v4_loader.SmeltConfig,
-) anyerror!ModelVTable {
-    _ = io;
-    const cfg_ptr = try allocator.create(glm53_loader.Glm53Config);
-    errdefer allocator.destroy(cfg_ptr);
-    cfg_ptr.* = try glm53_loader.parseGlm53Config(allocator, config_json);
-    errdefer cfg_ptr.deinit();
-
-    const idx = try allocator.create(safetensors_reader.TensorIndex);
-    errdefer allocator.destroy(idx);
-    idx.* = try safetensors_reader.loadOrBuildIndex(allocator, model_path);
-    errdefer idx.deinit();
-
-    // Resident backbone: every language_model tensor except the stacked
-    // switch_mlp experts (~13.4 GiB; experts stream on demand).
-    var weights = std.StringHashMap(Array).init(allocator);
-    errdefer {
-        var it0 = weights.iterator();
-        while (it0.next()) |entry| {
-            allocator.free(entry.key_ptr.*);
-            entry.value_ptr.*.deinit();
-        }
-        weights.deinit();
-    }
-    {
-        var it = idx.entries.iterator();
-        while (it.next()) |entry| {
-            const name = entry.key_ptr.*;
-            if (!std.mem.startsWith(u8, name, "language_model.")) continue;
-            if (std.mem.indexOf(u8, name, ".mlp.switch_mlp.") != null) continue;
-            const key_copy = try allocator.dupe(u8, name);
-            errdefer allocator.free(key_copy);
-            const arr = try idx.loadTensor(name);
-            try weights.put(key_copy, arr);
-        }
-    }
-    std.log.info("GLM-5.3 backbone resident: {d} tensors", .{weights.count()});
-
-    const pool = try allocator.create(safetensors_reader.FdPool);
-    errdefer allocator.destroy(pool);
-    pool.* = safetensors_reader.FdPool.init(allocator);
-    try pool.openAll(idx);
-    errdefer pool.deinit();
-
-    const rd = try allocator.create(safetensors_reader.PartialTensorReader);
-    errdefer allocator.destroy(rd);
-    rd.* = safetensors_reader.PartialTensorReader.init(allocator, idx, pool);
-
-    // Expert streaming (GLM: 4-bit affine gs=64 with biases — biases make the
-    // packed-pread path ineligible, so slices come from PartialTensorReader).
-    var sp: ?*expert_stream.ExpertStreamProvider = null;
-    errdefer if (sp) |p| {
-        p.deinit();
-        allocator.destroy(p);
-    };
-    var layer_meta: ?[]expert_stream.LayerExpertMeta = null;
-    if (smelt.enabled and smelt.load_mode == .stream) {
-        const meta = try glm53_loader.buildLayerExpertMeta(allocator, cfg_ptr, idx);
-        errdefer glm53_loader.freeLayerExpertMeta(allocator, meta);
-        // sp takes ownership of meta on success (its deinit frees the names
-        // + slice); the errdefer above covers init failure.
-        const sp_ptr = try allocator.create(expert_stream.ExpertStreamProvider);
-        errdefer allocator.destroy(sp_ptr);
-        sp_ptr.* = try expert_stream.ExpertStreamProvider.initWithStrategy(
-            allocator,
-            ctx,
-            idx,
-            .stream,
-            &.{}, // no preloaded experts
-            meta,
-            true, // quantized
-            64, // group_size
-            4, // bits
-            "affine",
-            cfg_ptr.swiglu_limit,
-            smelt.cache_budget_mb,
-            smelt.packed_dir,
-            smelt.max_parallel,
-        );
-        sp_ptr.pred_topk = 8; // GLM-5.3 routes top-8 (PRED_WIDTH)
-        layer_meta = meta;
-        sp = sp_ptr;
-        std.log.info("GLM-5.3 expert streaming enabled (affine gs=64 4-bit, top-8)", .{});
-    }
-
-    const model_ptr = try allocator.create(glm53.Glm53ServingModel);
-    errdefer allocator.destroy(model_ptr);
-    model_ptr.* = try glm53.Glm53ServingModel.init(allocator, ctx, cfg_ptr, stream, weights, rd, sp);
-    errdefer model_ptr.deinit();
-
-    const adapter = try allocator.create(Glm53VTableAdapter);
-    errdefer allocator.destroy(adapter);
-    adapter.* = .{
-        .model = model_ptr,
-        .stream = stream,
-        .start_pos = 0,
-        .cfg = cfg_ptr,
-        .weights = weights,
-        .index = idx,
-        .fd_pool = pool,
-        .reader = rd,
-        .stream_provider = sp,
-        .layer_meta = layer_meta,
-        .allocator = allocator,
-    };
-
-    return ModelVTable{
-        .forward = &Glm53VTableAdapter.forward,
-        .lifecycle = &generation.internal_cache_lifecycle,
-        .deinit = &Glm53VTableAdapter.deinitFn,
-        .config = ModelConfig{
-            .num_layers = cfg_ptr.num_hidden_layers,
-            .num_kv_heads = 1, // MLA latent KV: [B, 1, N, kv_lora_rank]
-            .head_dim = cfg_ptr.kv_lora_rank,
-            .vocab_size = cfg_ptr.vocab_size,
-            .hidden_size = cfg_ptr.hidden_size,
-            .compress_ratios = &.{},
-        },
-        .ptr = adapter,
-    };
-}
-
-// ============================================================
-// VTable adapter: Qwen3.8 (qwen3_5)
-// ============================================================
-
-/// Wraps a heap-allocated `Qwen38ServingModel` behind the `ModelVTable`
-/// interface. Qwen3.8 keeps its caches internal (GDN conv/ssm state,
-/// attention KV) — the engine's KVCacheStrategy array is unused.
-/// `start_pos` is tracked for interface parity only.
 pub const Qwen38VTableAdapter = qwen38_adapter.Qwen38VTableAdapter;
 
 fn qwen38Loader(
@@ -707,127 +189,9 @@ fn qwen38Loader(
     ctx: EagerContext,
     stream: c.c.mlx_stream,
     io: std.Io,
-    smelt: deepseek_v4_loader.SmeltConfig,
+    smelt: smelt_config.SmeltConfig,
 ) anyerror!ModelVTable {
     return qwen38_adapter.load(allocator, config_json, model_path, ctx, stream, io, smelt);
-}
-
-// ============================================================
-// VTable adapter: Gemma (uses LLaMA loader — architecturally similar)
-// ============================================================
-
-/// Gemma uses a LLaMA-like architecture with GeGLU activation and
-/// different normalization. For basic inference, the LLaMA loader
-/// works since the weight layout and attention mechanism are compatible.
-fn gemmaLoader(
-    allocator: std.mem.Allocator,
-    config_json: []const u8,
-    model_path: []const u8,
-    ctx: EagerContext,
-    stream: c.c.mlx_stream,
-    io: std.Io,
-    smelt: deepseek_v4_loader.SmeltConfig,
-) anyerror!ModelVTable {
-    // Gemma shares enough structure with LLaMA that the same loader works
-    // for basic inference. GeGLU vs SwiGLU difference is minor for initial support.
-    return llamaLoader(allocator, config_json, model_path, ctx, stream, io, smelt);
-}
-
-// ============================================================
-// VTable adapter: GLM-4 (uses LLaMA loader — architecturally similar)
-// ============================================================
-
-/// GLM-4 uses a LLaMA-like architecture with SiLU activation, GQA,
-/// RMSNorm, and attention bias. The weight layout is compatible with
-/// the LLaMA loader (self_attn.q_proj, k_proj, v_proj, o_proj pattern).
-fn glm4Loader(
-    allocator: std.mem.Allocator,
-    config_json: []const u8,
-    model_path: []const u8,
-    ctx: EagerContext,
-    stream: c.c.mlx_stream,
-    io: std.Io,
-    smelt: deepseek_v4_loader.SmeltConfig,
-) anyerror!ModelVTable {
-    // GLM-4 shares the same decoder-only transformer architecture as LLaMA
-    // with attention bias (like Qwen2). The LLaMA loader handles bias weights.
-    return llamaLoader(allocator, config_json, model_path, ctx, stream, io, smelt);
-}
-
-// ============================================================
-// VTable adapter: LLaVA
-// ============================================================
-
-const llava = @import("vision/llava.zig");
-
-/// Wraps a heap-allocated `LlavaModel` behind the `ModelVTable` interface.
-const LlavaVTableAdapter = struct {
-    model: *llava.LlavaModel,
-
-    fn forward(ctx_ptr: *anyopaque, input: Array, mask: ?Array, caches: ?[]KVCacheStrategy) anyerror!Array {
-        const self: *LlavaVTableAdapter = @ptrCast(@alignCast(ctx_ptr));
-        return self.model.forward(input, mask, caches);
-    }
-
-    fn forwardWithHidden(ctx_ptr: *anyopaque, input: Array, mask: ?Array, caches: ?[]KVCacheStrategy) anyerror!generation.ForwardWithHiddenResult {
-        const self: *LlavaVTableAdapter = @ptrCast(@alignCast(ctx_ptr));
-        return self.model.forwardWithHidden(input, mask, caches);
-    }
-
-    fn deinitFn(ctx_ptr: *anyopaque, allocator: std.mem.Allocator) void {
-        const self: *LlavaVTableAdapter = @ptrCast(@alignCast(ctx_ptr));
-        self.model.deinit();
-        allocator.destroy(self.model);
-        allocator.destroy(self);
-    }
-};
-
-fn llavaLoader(
-    allocator: std.mem.Allocator,
-    config_json: []const u8,
-    model_path: []const u8,
-    ctx: EagerContext,
-    stream: c.c.mlx_stream,
-    io: std.Io,
-    smelt: deepseek_v4_loader.SmeltConfig,
-) anyerror!ModelVTable {
-    _ = io;
-    _ = smelt;
-    // Parse the full LLaVA config to extract text_config
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, config_json, .{});
-    defer parsed.deinit();
-    const root = parsed.value.object;
-
-    const text_config_value = root.get("text_config") orelse parsed.value;
-    const text_config_json = try std.json.Stringify.valueAlloc(allocator, text_config_value, .{});
-    defer allocator.free(text_config_json);
-
-    const llama_config = try hf_config.parseLlamaConfig(allocator, text_config_json);
-
-    const model_ptr = try allocator.create(llava.LlavaModel);
-    errdefer allocator.destroy(model_ptr);
-
-    model_ptr.* = try llava_loader.loadLlavaModelFromConfig(allocator, model_path, &llama_config, ctx, stream);
-
-    const adapter = try allocator.create(LlavaVTableAdapter);
-    errdefer allocator.destroy(adapter);
-    adapter.* = .{ .model = model_ptr };
-
-    const head_dim = llama_config.getHeadDim();
-
-    return ModelVTable{
-        .forward = &LlavaVTableAdapter.forward,
-        .forwardWithHidden = &LlavaVTableAdapter.forwardWithHidden,
-        .deinit = &LlavaVTableAdapter.deinitFn,
-        .config = ModelConfig{
-            .num_layers = llama_config.num_hidden_layers,
-            .num_kv_heads = llama_config.num_key_value_heads,
-            .head_dim = head_dim,
-            .vocab_size = llama_config.vocab_size,
-            .hidden_size = llama_config.hidden_size,
-        },
-        .ptr = adapter,
-    };
 }
 
 // ============================================================
@@ -872,12 +236,6 @@ test "getLoader returns loader for registered architectures" {
     try std.testing.expect(@intFromPtr(omni) != 0);
     const muse = try getLoader("MuseGlimmerForConditionalGeneration");
     try std.testing.expect(@intFromPtr(muse) != 0);
-}
-
-test "registry contains LlavaForConditionalGeneration" {
-    try std.testing.expect(model_registry.get("LlavaForConditionalGeneration") != null);
-    const loader = try getLoader("LlavaForConditionalGeneration");
-    try std.testing.expect(@intFromPtr(loader) != 0);
 }
 
 test "MuseGlimmer CausalLM and ConditionalGeneration share loader" {

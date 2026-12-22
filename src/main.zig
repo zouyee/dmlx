@@ -25,7 +25,6 @@ const Array = root.Array;
 const EagerContext = root.EagerContext;
 
 const benchmark_mod = @import("benchmark.zig");
-const evaluate_mod = @import("evaluate.zig");
 const catalog = @import("catalog.zig");
 const pull_mod = @import("pull.zig");
 const doctor_mod = @import("doctor.zig");
@@ -49,12 +48,8 @@ const runChat = cli_chat.runChat;
 
 const parseBenchmarkArgs = cli_tools.parseBenchmarkArgs;
 const runBenchmark = cli_tools.runBenchmark;
-const parseEvaluateArgs = cli_tools.parseEvaluateArgs;
-const runEvaluate = cli_tools.runEvaluate;
 const parseConvertArgs = cli_tools.parseConvertArgs;
 const runConvert = cli_tools.runConvert;
-const parseImageGenArgs = cli_tools.parseImageGenArgs;
-const runImageGen = cli_tools.runImageGen;
 
 const ServerCommand = struct {
     model_path: []const u8,
@@ -260,32 +255,6 @@ pub fn main(init: std.process.Init) !void {
         allocator.free(cmd.model_path);
         cmd.model_path = resolved;
         try runBenchmark(allocator, init.io, cmd);
-    } else if (std.mem.eql(u8, command, "evaluate")) {
-        if (!build_options.enable_mlx) {
-            std.log.err("`dmlx evaluate` requires legacy MLX support; rebuild with: zig build -Denable_mlx=true", .{});
-            return error.MlxDisabled;
-        }
-        var cmd = try parseEvaluateArgs(allocator, args[2..]);
-        defer {
-            allocator.free(cmd.model_path);
-            allocator.free(cmd.data_path);
-        }
-        const resolved = try catalog.resolveModelArg(allocator, init.io, cmd.model_path);
-        allocator.free(cmd.model_path);
-        cmd.model_path = resolved;
-        try runEvaluate(allocator, init.io, cmd);
-    } else if (std.mem.eql(u8, command, "image-gen")) {
-        if (!build_options.enable_mlx) {
-            std.log.err("`dmlx image-gen` requires legacy MLX support; rebuild with: zig build -Denable_mlx=true", .{});
-            return error.MlxDisabled;
-        }
-        const cmd = try parseImageGenArgs(allocator, args[2..]);
-        defer {
-            allocator.free(cmd.model_path);
-            allocator.free(cmd.prompt);
-            allocator.free(cmd.output_path);
-        }
-        try runImageGen(allocator, init.io, cmd);
     } else if (std.mem.eql(u8, command, "pull")) {
         try pull_mod.run(allocator, init.io, args[2..]);
     } else if (std.mem.eql(u8, command, "setup")) {
@@ -367,8 +336,6 @@ fn printUsage() void {
         \\
         \\Model tools:
         \\  dmlx benchmark --model <path> [--input-tokens <n>] [--output-tokens <n>]
-        \\  dmlx evaluate --model <path> --data <path>
-        \\  dmlx image-gen --model <path> --prompt <text> --output <path>
         \\
     , .{});
 }

@@ -20,7 +20,7 @@ const quantize_mod = @import("mlx").quantize;
 const qwen38_vit = @import("../../vision/qwen38_vit.zig");
 const vision_host = @import("../common/qwen_vision_host.zig");
 const prefix_slot_table = @import("../common/prefix_slot_table.zig");
-const deepseek_v4_loader = @import("../deepseek_v4_loader.zig");
+const smelt_config = @import("../common/smelt_config.zig");
 const qwen38_dflash2 = @import("../qwen38/dflash2.zig");
 const verify_qmm = @import("../common/verify_qmm.zig");
 const spec_common = @import("../common/speculative_common.zig");
@@ -3403,7 +3403,7 @@ pub fn load(
     ctx: EagerContext,
     stream: c.c.mlx_stream,
     io: std.Io,
-    smelt: deepseek_v4_loader.SmeltConfig,
+    smelt: smelt_config.SmeltConfig,
 ) anyerror!ModelVTable {
     _ = config_json;
     _ = stream;

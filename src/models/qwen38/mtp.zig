@@ -36,7 +36,7 @@ const activations = @import("mlx").activations;
 const quantize_mod = @import("mlx").quantize;
 const sort_mod = @import("mlx").sort;
 const safetensors_reader = @import("mlx").safetensors_reader;
-const glm53 = @import("../glm53.zig");
+const mlx_weights = @import("../common/mlx_weights.zig");
 
 const qwen38_attn = @import("attn.zig");
 const qwen38_gdn = @import("gdn.zig");
@@ -47,7 +47,7 @@ const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
 const Closure = closure_mod.Closure;
 const QuantConfig = quantize_mod.QuantConfig;
-const WeightSource = glm53.WeightSource;
+const WeightSource = mlx_weights.WeightSource;
 
 /// Architectural dims shared with the backbone (the MTP decoder layer is a
 /// full-attention Qwen3.8 layer).

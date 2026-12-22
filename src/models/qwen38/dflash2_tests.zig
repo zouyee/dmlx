@@ -10,13 +10,13 @@ const ops = @import("mlx").ops;
 const shape_mod = @import("mlx").shape;
 const reduce_mod = @import("mlx").reduce;
 const safetensors_reader = @import("mlx").safetensors_reader;
-const glm53 = @import("../glm53.zig");
+const mlx_weights = @import("../common/mlx_weights.zig");
 const qwen38_mtp = @import("mtp.zig");
 const dflash2 = @import("dflash2.zig");
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
-const WeightSource = glm53.WeightSource;
+const WeightSource = mlx_weights.WeightSource;
 const MtpLinear = qwen38_mtp.MtpLinear;
 const DFlash2Config = dflash2.DFlash2Config;
 const DFlash2 = dflash2.DFlash2;

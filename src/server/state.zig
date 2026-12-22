@@ -18,8 +18,7 @@ const kvcache = @import("../kvcache.zig");
 const scheduler_mod = @import("../scheduler.zig");
 const prompt_cache_mod = @import("../prompt_cache.zig");
 const prefix_disk_mod = @import("../kvcache/prefix_disk.zig");
-const dsv4_mod = @import("../models/deepseek_v4.zig");
-const dsv4_loader = @import("../models/deepseek_v4_loader.zig");
+const smelt_config = @import("../models/common/smelt_config.zig");
 const inkling2_mod = @import("../models/inkling2.zig");
 const inkling2_loader = @import("../models/inkling2/loader.zig");
 const inkling2_adapter = @import("../models/inkling2/adapter.zig");
@@ -127,9 +126,7 @@ pub const ServerState = struct {
     prompt_cache_file: ?[]const u8,
     prefix_disk_cache: ?prefix_disk_mod.PrefixDiskCache,
     running: bool,
-    dsv4_model: if (build_options.enable_mlx) ?*dsv4_mod.DSV4Model else ?*anyopaque = null,
-    /// GLM-5.3 (or any model with internal decode state): drive serially
-    /// through the vtable, bypassing the engine's KV-cache merge.
+    /// Model with internal decode state: drive serially through the vtable.
     vtable_serial: bool = false,
     native_engine: ?*native_engine_mod.NativeEngine = null,
     is_native: bool = false,
@@ -408,7 +405,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         return error.UnsupportedArchitecture;
     };
 
-    const smelt_load_mode: root.deepseek_v4_loader.SmeltConfig.LoadMode =
+    const smelt_load_mode: smelt_config.SmeltConfig.LoadMode =
         if (std.mem.eql(u8, config.smelt_strategy, "stream"))
             .stream
         else
@@ -427,42 +424,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         return err;
     };
 
-    // Extract DSV4 model for direct generate() — matches CLI path (legacy MLX only).
-    var dsv4_model: if (build_options.enable_mlx) ?*dsv4_mod.DSV4Model else ?*anyopaque = null;
-    if (build_options.enable_mlx and std.mem.eql(u8, arch_name, "DeepseekV4ForCausalLM")) {
-        const adapter: *model_registry_mod.DeepseekV4VTableAdapter = @ptrCast(@alignCast(vtable.ptr));
-        dsv4_model = adapter.model;
-
-        if (config.metal_moe and !config.metal_full) {
-            std.log.info("Metal MoE: mixed path (MLX backbone + Metal routed experts)", .{});
-        }
-        if (config.metal_full) {
-            init_full: {
-                if (dsv4_model) |model| {
-                    if (config.expert_packed_dir) |packed_dir| {
-                        const metal = @import("../metal_infer/engine.zig");
-                        const eng_ptr = metal.init(packed_dir) catch null;
-                        if (eng_ptr) |eng| {
-                            const w = model.extractWeightsForEngine() catch |err| {
-                                std.log.warn("metal-full: weight extraction failed ({any}), using MLX", .{err});
-                                metal.deinit(eng);
-                                break :init_full;
-                            };
-                            metal.setWeights(eng, w);
-                            model.metal_engine = @ptrCast(eng);
-                            std.log.info("metal-full: engine initialized (attention+mHC+MoE on Metal)", .{});
-                        } else {
-                            std.log.warn("metal-full: engine init failed, using MLX", .{});
-                        }
-                    } else {
-                        std.log.warn("metal-full requires --expert-packed-dir; using MLX", .{});
-                    }
-                }
-            }
-        }
-    }
-
-    // Models with internal KV/recurrent state (GLM-5.3, Qwen3.8, Qwen4, Inkling2)
+    // Models with internal KV/recurrent state (Qwen3.8, Qwen4, Inkling2, Qwen3-Omni, MuseGlimmer)
     // declare `lifecycle.internal_cache = true` on their ModelVTable.
     const is_internal_cache = if (vtable.lifecycle) |lc| lc.internal_cache else false;
 
@@ -504,13 +466,6 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         caches = &[_]kvcache.KVCacheStrategy{};
     } else if (if (vtable.lifecycle) |lc| lc.makeCaches else null) |mk_caches| {
         caches = try mk_caches(vtable.ptr, allocator, effective_max_seq);
-    } else if (std.mem.eql(u8, arch_name, "DeepseekV4ForCausalLM")) {
-        var dsv4_config = try dsv4_loader.parseDSV4Config(allocator, config_content);
-        defer {
-            var cfg = dsv4_config;
-            cfg.deinitClone(allocator);
-        }
-        caches = try dsv4_loader.makeV4Caches(allocator, &dsv4_config, stream);
     } else {
         caches = try allocator.alloc(kvcache.KVCacheStrategy, mc.num_layers);
         errdefer allocator.free(caches);
@@ -691,7 +646,6 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
             prefix_disk_mod.PrefixDiskCache.init(allocator, cold_dir, kvcache.default_page_size) catch null
         else
             null,
-        .dsv4_model = dsv4_model,
         .vtable_serial = is_internal_cache,
         .stop_tokens = stop_tokens,
         .response_store = response_store_mod.ResponseStore.init(allocator),
