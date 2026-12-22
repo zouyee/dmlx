@@ -70,7 +70,33 @@ def wait_health(proc: subprocess.Popen, port: int, timeout: float = 180.0) -> fl
     raise RuntimeError(f"health check timed out after {timeout}s")
 
 
-def call_stream(port: int, model: str, prompt: str, max_tokens: int) -> dict:
+def find_first_divergence(a: str, b: str) -> dict | None:
+    """Return first diverging byte/char index and surrounding context between two outputs."""
+    if a == b:
+        return None
+    n = min(len(a), len(b))
+    idx = 0
+    while idx < n and a[idx] == b[idx]:
+        idx += 1
+    ctx_start = max(0, idx - 32)
+    return {
+        "char_offset": idx,
+        "common_prefix_tail": a[ctx_start:idx],
+        "ref_snippet": a[idx : idx + 32],
+        "cand_snippet": b[idx : idx + 32],
+    }
+
+
+def classify_logit_margin(margin: float | None, near_tie_threshold: float = 0.25) -> str:
+    """Classify top1 - top2 logit margin to separate floating-point ties from kernel bugs."""
+    if margin is None:
+        return "UNKNOWN (no logprobs available)"
+    if margin <= near_tie_threshold:
+        return f"NEAR-TIE (margin={margin:.4f} <= {near_tie_threshold:.2f}, likely FP rounding flip)"
+    return f"HARD-DIVERGENCE (margin={margin:.4f} > {near_tie_threshold:.2f}, investigate kernel bug)"
+
+
+def call_stream(port: int, model: str, prompt: str, max_tokens: int, logprobs: bool = False) -> dict:
     payload = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -79,6 +105,9 @@ def call_stream(port: int, model: str, prompt: str, max_tokens: int) -> dict:
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+    if logprobs:
+        payload["logprobs"] = True
+        payload["top_logprobs"] = 2
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}/v1/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
@@ -87,6 +116,7 @@ def call_stream(port: int, model: str, prompt: str, max_tokens: int) -> dict:
     t0 = time.monotonic()
     t_first = None
     chunks = []
+    margins = []
     usage = {}
     with urllib.request.urlopen(req, timeout=300) as resp:
         for raw in resp:
@@ -101,12 +131,37 @@ def call_stream(port: int, model: str, prompt: str, max_tokens: int) -> dict:
                 usage = obj["usage"]
             choices = obj.get("choices") or []
             if choices:
-                delta = choices[0].get("delta") or {}
+                c0 = choices[0]
+                delta = c0.get("delta") or {}
                 piece = delta.get("content") or delta.get("reasoning_content") or ""
                 if piece:
                     if t_first is None:
                         t_first = time.monotonic()
                     chunks.append(piece)
+                lp = (c0.get("logprobs") or {}).get("content") or []
+                if isinstance(lp, list):
+                    for entry in lp:
+                        if not isinstance(entry, dict):
+                            continue
+                        tops = entry.get("top_logprobs")
+                        if not isinstance(tops, list):
+                            continue
+                        valid = []
+                        for item in tops:
+                            if not isinstance(item, dict):
+                                continue
+                            val = item.get("logprob")
+                            if isinstance(val, (int, float)):
+                                valid.append((float(val), str(item.get("token", ""))))
+                        if len(valid) >= 2:
+                            valid.sort(key=lambda pair: pair[0], reverse=True)
+                            m = valid[0][0] - valid[1][0]
+                            margins.append({
+                                "token": str(entry.get("token", "")),
+                                "top1": valid[0][1],
+                                "top2": valid[1][1],
+                                "margin": round(m, 4),
+                            })
     t_end = time.monotonic()
     ptok = usage.get("prompt_tokens", 0)
     ctok = usage.get("completion_tokens", 0)
@@ -120,6 +175,7 @@ def call_stream(port: int, model: str, prompt: str, max_tokens: int) -> dict:
         "dec_tps": round(max(ctok - 1, 1) / dec_s, 1),
         "e2e_s": round(t_end - t0, 2),
         "text": "".join(chunks),
+        "margins": margins,
     }
 
 
@@ -144,7 +200,7 @@ def verify_model(
             ready_s = wait_health(proc, port)
             idle_rss = get_rss_gb(proc.pid)
 
-            r0 = call_stream(port, model_dir, SHORT_PROMPT, 128)
+            r0 = call_stream(port, model_dir, SHORT_PROMPT, 128, logprobs=True)
             r1 = call_stream(port, model_dir, SHORT_PROMPT, 128)
             r2 = call_stream(port, model_dir, SHORT_PROMPT, 128)
             self_match = (r0["text"] == r1["text"] == r2["text"]) and len(r0["text"]) > 0
@@ -156,8 +212,26 @@ def verify_model(
             retention = round(p8k["dec_tps"] / max(short_dec, 1e-6), 3)
 
             failures = []
+            divergence = None
             if not self_match:
-                failures.append("SELF determinism failed (r0/r1/r2 diverged)")
+                if len(r0["text"]) == 0 and len(r1["text"]) == 0 and len(r2["text"]) == 0:
+                    failures.append("SELF determinism failed (empty generation)")
+                else:
+                    div = find_first_divergence(r0["text"], r1["text"]) or find_first_divergence(r0["text"], r2["text"])
+                    margin_val = None
+                    if div and r0.get("margins"):
+                        # Find the token covering div["char_offset"] (strict > avoids matching the preceding token).
+                        acc = 0
+                        for m in r0["margins"]:
+                            acc += len(m["token"])
+                            if acc > div["char_offset"]:
+                                margin_val = m["margin"]
+                                break
+                    verdict = classify_logit_margin(margin_val)
+                    divergence = {"diff": div, "margin": margin_val, "verdict": verdict}
+                    failures.append(
+                        f"SELF determinism failed (r0/r1/r2 diverged at char={div['char_offset'] if div else -1}, {verdict})"
+                    )
             if p2k["ctok"] == 0 or p8k["ctok"] == 0:
                 failures.append("empty generation on long context")
             if retention < min_retention:
@@ -174,6 +248,7 @@ def verify_model(
                 "idle_rss_gb": idle_rss,
                 "short_dec_tps": [r0["dec_tps"], r1["dec_tps"], r2["dec_tps"]],
                 "self_match": self_match,
+                "divergence": divergence,
                 "p2k": {k: p2k[k] for k in ("ptok", "ctok", "ttft_ms", "pf_tps", "dec_tps", "e2e_s")},
                 "p8k": {k: p8k[k] for k in ("ptok", "ctok", "ttft_ms", "pf_tps", "dec_tps", "e2e_s")},
                 "retention_8k_vs_short": retention,

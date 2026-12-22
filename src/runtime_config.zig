@@ -258,6 +258,36 @@ pub fn vitAneEnabled() bool {
     };
 }
 
+/// Process-wide CLI override for QSA sparse attention top-k tokens (`--qsa-topk 512|1024|2048`).
+/// 0 = unset (fall back to `DMLX_QSA_TOPK` env or model default 2048).
+var qsa_topk_cli_override = std.atomic.Value(u32).init(0);
+
+pub fn setQsaTopkOverride(tokens: u32) void {
+    qsa_topk_cli_override.store(tokens, .release);
+}
+
+/// Effective QSA sparse attention token budget (`512`, `1024`, or `2048`), aligned down to
+/// a multiple of the 4-token QSA compression block size.
+/// Priority: explicit CLI `--qsa-topk` > `DMLX_QSA_TOPK` > `model_default` (default 2048).
+pub fn qsaTopkTokens(model_default: usize) usize {
+    const fallback: usize = if (model_default > 0) model_default else 2048;
+    const cli = qsa_topk_cli_override.load(.acquire);
+    if (cli > 0) return std.math.clamp(@as(usize, cli), 256, 2048) & ~@as(usize, 3);
+    if (envStr("DMLX_QSA_TOPK")) |s| {
+        if (std.fmt.parseInt(usize, s, 10)) |v| {
+            if (v > 0) return std.math.clamp(v, 256, 2048) & ~@as(usize, 3);
+        } else |_| {}
+    }
+    return std.math.clamp(fallback, 256, 2048) & ~@as(usize, 3);
+}
+
+/// Optional lightweight GPU keepalive for SSD streaming I/O gaps (`DMLX_GPU_KEEPALIVE=1`).
+/// Always disabled on resident RAM paths; opt-in via `DMLX_GPU_KEEPALIVE=1` on SSD streaming.
+pub fn gpuKeepaliveEnabled() bool {
+    const val = envStr("DMLX_GPU_KEEPALIVE") orelse return false;
+    return !std.mem.eql(u8, val, "0") and !std.mem.eql(u8, val, "false");
+}
+
 // ------------------------------------------------------------------
 // Audio & Realtime policies
 // ------------------------------------------------------------------

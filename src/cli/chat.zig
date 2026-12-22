@@ -131,6 +131,16 @@ pub fn parseChatArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !
             root.runtime_config.setVitAneOverride(true);
         } else if (std.mem.eql(u8, flag, "--no-vit-ane")) {
             root.runtime_config.setVitAneOverride(false);
+        } else if (std.mem.eql(u8, flag, "--qsa-topk")) {
+            const k = std.fmt.parseInt(u32, value, 10) catch {
+                std.log.err("invalid --qsa-topk value: {s} (expected 512, 1024, or 2048)", .{value});
+                return error.InvalidArgument;
+            };
+            if (k != 512 and k != 1024 and k != 2048) {
+                std.log.err("invalid --qsa-topk value: {d} (expected 512, 1024, or 2048)", .{k});
+                return error.InvalidArgument;
+            }
+            root.runtime_config.setQsaTopkOverride(k);
         } else {
             std.log.err("unknown chat option: {s}", .{flag});
             return error.UnknownFlag;

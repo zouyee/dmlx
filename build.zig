@@ -667,12 +667,14 @@ pub fn build(b: *std.Build) void {
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_runtime.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/multimodal_native.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/vit_ane.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
+    lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/gpu_keepalive.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_prefill_gemm.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_gqa_decode.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.linkFramework("IOSurface", .{});
     addMlxGpuStream(b, lib_tests.root_module);
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mhc.c"), .flags = &.{}, .language = .c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mach_compat.c"), .flags = &.{}, .language = .c });
+    lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/cpu_sme.c"), .flags = &.{"-std=c11"}, .language = .c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_engine.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_attention.c"), .flags = &.{}, .language = .c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/vision/stb_image_impl.c"), .flags = &.{"-std=c11"}, .language = .c });
@@ -803,6 +805,7 @@ pub fn build(b: *std.Build) void {
             "src/metal_infer/metal_runtime.m",
             "src/metal_infer/multimodal_native.m",
             "src/metal_infer/vit_ane.m",
+            "src/metal_infer/gpu_keepalive.m",
             "src/metal_infer/metal_prefill_gemm.m",
             "src/metal_infer/metal_gqa_decode.m",
             "src/vision/imageio_decode.m",
@@ -815,6 +818,7 @@ pub fn build(b: *std.Build) void {
             });
         }
         nt.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mach_compat.c"), .flags = &.{}, .language = .c });
+        nt.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/cpu_sme.c"), .flags = &.{"-std=c11"}, .language = .c });
         nt.root_module.addCSourceFile(.{ .file = b.path("src/vision/stb_image_impl.c"), .flags = &.{"-std=c11"}, .language = .c });
         nt.root_module.linkFramework("Metal", .{});
         nt.root_module.linkFramework("Foundation", .{});
@@ -923,6 +927,11 @@ pub fn build(b: *std.Build) void {
             .language = .objective_c,
         });
         target_step.root_module.addCSourceFile(.{
+            .file = b.path("src/metal_infer/gpu_keepalive.m"),
+            .flags = &.{"-fobjc-arc"},
+            .language = .objective_c,
+        });
+        target_step.root_module.addCSourceFile(.{
             .file = b.path("src/metal_infer/metal_prefill_gemm.m"),
             .flags = &.{"-fobjc-arc"},
             .language = .objective_c,
@@ -942,6 +951,11 @@ pub fn build(b: *std.Build) void {
         target_step.root_module.addCSourceFile(.{
             .file = b.path("src/metal_infer/mach_compat.c"),
             .flags = &.{},
+            .language = .c,
+        });
+        target_step.root_module.addCSourceFile(.{
+            .file = b.path("src/metal_infer/cpu_sme.c"),
+            .flags = &.{"-std=c11"},
             .language = .c,
         });
         target_step.root_module.addCSourceFile(.{

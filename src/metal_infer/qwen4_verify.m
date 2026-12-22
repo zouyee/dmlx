@@ -229,10 +229,9 @@ static int wrap_ple(id<MTLDevice> dev, const Qwen4PleDesc *v, Q4PleBuf *out, NSM
     id<MTLBuffer> b_ple_key_cpu;
     id<MTLBuffer> b_ple_val_cpu;
     int cpu_sme_ple;
-    float *sme_ple_key_w;
-    float *sme_ple_val_w;
+    float *sme_tile_w_f32;
     float *sme_ple_x_f32;
-    float *sme_ple_y_f32;
+    float *sme_tile_y_f32;
     id<MTLBuffer> b_ple_gated;
     id<MTLBuffer> b_ple_c_in;
     id<MTLBuffer> b_ple_anc;
@@ -585,8 +584,22 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
         e->p_kv_compact = make_pso(dev, lib, @"q4_kv_compact");
         e->p_router_gemm = make_pso(dev, lib, @"q4_router_gemm");
         e->p_router_topk8_pack = make_pso(dev, lib, @"q4_router_topk8_pack");
-        e->p_moe_gu_sg8 = make_pso(dev, lib, @"q4_moe_gu_swiglu_sg8");
-        e->p_moe_down_sg8 = make_pso(dev, lib, @"q4_moe_down_sg8");
+        {
+            // Apple7/8 (M1/M2) have tighter register files than Apple9+ (M3/M4+); use single-accumulator
+            // low-register MoE verify PSOs there unless overridden via DMLX_MOE_LOWREG=0|1.
+            bool use_lowreg_moe = ![dev supportsFamily:MTLGPUFamilyApple9];
+            const char *lowreg_env = getenv("DMLX_MOE_LOWREG");
+            if (lowreg_env) {
+                if (lowreg_env[0] == '1') use_lowreg_moe = true;
+                else if (lowreg_env[0] == '0') use_lowreg_moe = false;
+            }
+            if (use_lowreg_moe) {
+                e->p_moe_gu_sg8 = make_pso(dev, lib, @"q4_moe_gu_swiglu_sg8_lowreg");
+                e->p_moe_down_sg8 = make_pso(dev, lib, @"q4_moe_down_sg8_lowreg");
+            }
+            if (!e->p_moe_gu_sg8) e->p_moe_gu_sg8 = make_pso(dev, lib, @"q4_moe_gu_swiglu_sg8");
+            if (!e->p_moe_down_sg8) e->p_moe_down_sg8 = make_pso(dev, lib, @"q4_moe_down_sg8");
+        }
         e->p_moe_gu_qmv = make_pso(dev, lib, @"q4_moe_gu_qmv");
         e->p_moe_down_qmv = make_pso(dev, lib, @"q4_moe_down_qmv");
         e->p_swiglu_sh = make_pso(dev, lib, @"q4_swiglu_split_sh");
@@ -771,22 +784,40 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
             if (sme_env && sme_env[0] == '1' &&
                 e->ple.key_proj.k == 2048 && e->ple.key_proj.n == 8192 &&
                 e->ple.value_proj.k == 2048 && e->ple.value_proj.n == 2048 &&
-                e->ple.key_proj.w.buf && e->ple.value_proj.w.buf) {
-                const uint32_t *kw = (const uint32_t *)((const uint8_t *)[e->ple.key_proj.w.buf contents] + e->ple.key_proj.w.offset);
-                const uint16_t *ks = (const uint16_t *)((const uint8_t *)[e->ple.key_proj.scales.buf contents] + e->ple.key_proj.scales.offset);
-                const uint16_t *kb = (const uint16_t *)((const uint8_t *)[e->ple.key_proj.biases.buf contents] + e->ple.key_proj.biases.offset);
-                const uint32_t *vw = (const uint32_t *)((const uint8_t *)[e->ple.value_proj.w.buf contents] + e->ple.value_proj.w.offset);
-                const uint16_t *vs = (const uint16_t *)((const uint8_t *)[e->ple.value_proj.scales.buf contents] + e->ple.value_proj.scales.offset);
-                const uint16_t *vb = (const uint16_t *)((const uint8_t *)[e->ple.value_proj.biases.buf contents] + e->ple.value_proj.biases.offset);
-                e->sme_ple_key_w = dmlx_sme_dequant_q4_g64_to_f32(kw, ks, kb, 8192, 2048);
-                e->sme_ple_val_w = dmlx_sme_dequant_q4_g64_to_f32(vw, vs, vb, 2048, 2048);
-                e->sme_ple_x_f32 = (float *)malloc((size_t)Q4_MAX_PREFILL * 2048u * sizeof(float));
-                e->sme_ple_y_f32 = (float *)malloc((size_t)Q4_MAX_PREFILL * 8192u * sizeof(float));
-                e->b_ple_key_cpu = alloc_buf(dev, Q4_MAX_PREFILL * 8192 * 2, shared, rl);
-                e->b_ple_val_cpu = alloc_buf(dev, Q4_MAX_PREFILL * 2048 * 2, shared, rl);
-                if (e->sme_ple_key_w && e->sme_ple_val_w && e->sme_ple_x_f32 && e->sme_ple_y_f32 &&
-                    e->b_ple_key_cpu && e->b_ple_val_cpu) {
-                    e->cpu_sme_ple = 1;
+                e->ple.key_proj.w.buf && [e->ple.key_proj.w.buf contents] &&
+                e->ple.key_proj.scales.buf && [e->ple.key_proj.scales.buf contents] &&
+                e->ple.key_proj.biases.buf && [e->ple.key_proj.biases.buf contents] &&
+                e->ple.value_proj.w.buf && [e->ple.value_proj.w.buf contents] &&
+                e->ple.value_proj.scales.buf && [e->ple.value_proj.scales.buf contents] &&
+                e->ple.value_proj.biases.buf && [e->ple.value_proj.biases.buf contents]) {
+                // Stream Q4 weights through a 2 MB tile buffer instead of holding 80 MB resident fp32 copies.
+                const size_t sme_tile_n = 256u;
+                float *tw = (float *)malloc(sme_tile_n * 2048u * sizeof(float));
+                float *tx = (float *)malloc((size_t)Q4_MAX_PREFILL * 2048u * sizeof(float));
+                float *ty = (float *)malloc((size_t)Q4_MAX_PREFILL * sme_tile_n * sizeof(float));
+                if (tw && tx && ty) {
+                    id<MTLBuffer> bk = [dev newBufferWithLength:Q4_MAX_PREFILL * 8192 * 2 options:shared];
+                    id<MTLBuffer> bv = [dev newBufferWithLength:Q4_MAX_PREFILL * 2048 * 2 options:shared];
+                    if (bk && bv) {
+                        e->sme_tile_w_f32 = tw;
+                        e->sme_ple_x_f32 = tx;
+                        e->sme_tile_y_f32 = ty;
+                        e->b_ple_key_cpu = bk;
+                        e->b_ple_val_cpu = bv;
+                        if (rl) {
+                            [rl addObject:bk];
+                            [rl addObject:bv];
+                        }
+                        e->cpu_sme_ple = 1;
+                    } else {
+                        free(tw);
+                        free(tx);
+                        free(ty);
+                    }
+                } else {
+                    free(tw);
+                    free(tx);
+                    free(ty);
                 }
             }
         }
@@ -857,10 +888,9 @@ void qwen4_native_destroy(Qwen4NativeEngine *eng) {
             dmlx_prefill_gemm_destroy(e->prefill_gemm);
             e->prefill_gemm = NULL;
         }
-        free(e->sme_ple_key_w); e->sme_ple_key_w = NULL;
-        free(e->sme_ple_val_w); e->sme_ple_val_w = NULL;
+        free(e->sme_tile_w_f32); e->sme_tile_w_f32 = NULL;
         free(e->sme_ple_x_f32); e->sme_ple_x_f32 = NULL;
-        free(e->sme_ple_y_f32); e->sme_ple_y_f32 = NULL;
+        free(e->sme_tile_y_f32); e->sme_tile_y_f32 = NULL;
         if (e->runtime && e->rt_registered_bufs) {
             for (id<MTLBuffer> b in e->rt_registered_bufs) {
                 dmlx_rt_unregister_external_buf(e->runtime, (__bridge void *)b, 0);
@@ -969,7 +999,6 @@ int qwen4_native_verify_tree(
 
         dispatch_semaphore_t ple_sem = nil;
         __block int ple_rc = 0;
-        const bool use_sme_ple = (e->cpu_sme_ple && inp->ple_prep_cb && S >= 512u);
         if (inp->ple_prep_cb) {
             void *ple_emb_ptr = [e->b_ple_emb_in contents];
             int32_t *ple_anc_ptr = (int32_t *)[e->b_ple_anc contents];
@@ -980,23 +1009,8 @@ int qwen4_native_verify_tree(
                 ple_sem = dispatch_semaphore_create(0);
                 int (*prep_fn)(void *, void *, int32_t *) = inp->ple_prep_cb;
                 void *prep_ctx = inp->ple_prep_ctx;
-                float *x_f32 = e->sme_ple_x_f32;
-                float *y_f32 = e->sme_ple_y_f32;
-                const float *kw_f32 = e->sme_ple_key_w;
-                const float *vw_f32 = e->sme_ple_val_w;
-                uint16_t *key_cpu_bf16 = use_sme_ple ? (uint16_t *)[e->b_ple_key_cpu contents] : NULL;
-                uint16_t *val_cpu_bf16 = use_sme_ple ? (uint16_t *)[e->b_ple_val_cpu contents] : NULL;
-                const uint32_t S_cap = S;
                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                    int rc = prep_fn(prep_ctx, ple_emb_ptr, ple_anc_ptr);
-                    if (rc == 0 && use_sme_ple) {
-                        const uint16_t *emb_u16 = (const uint16_t *)ple_emb_ptr;
-                        const size_t n_in = (size_t)S_cap * 2048u;
-                        for (size_t i = 0; i < n_in; ++i) x_f32[i] = dmlx_sme_bf16_to_f32(emb_u16[i]);
-                        dmlx_sme_f32_gemm_nt_to_bf16(x_f32, kw_f32, y_f32, key_cpu_bf16, (int32_t)S_cap, 8192, 2048);
-                        dmlx_sme_f32_gemm_nt_to_bf16(x_f32, vw_f32, y_f32, val_cpu_bf16, (int32_t)S_cap, 2048, 2048);
-                    }
-                    ple_rc = rc;
+                    ple_rc = prep_fn(prep_ctx, ple_emb_ptr, ple_anc_ptr);
                     dispatch_semaphore_signal(ple_sem);
                 });
             }
@@ -1247,6 +1261,14 @@ int qwen4_native_verify_tree(
 
                         uint32_t slot_direct = 0u;
                         if (inp->full_states[fi].paged_has_cold != 0 && inp->qsa_resolve_cb != NULL) {
+                            if (ple_sem) {
+                                dispatch_semaphore_wait(ple_sem, DISPATCH_TIME_FOREVER);
+                                ple_sem = nil;
+                                if (ple_rc != 0) {
+                                    [enc endEncoding];
+                                    return -1;
+                                }
+                            }
                             [enc endEncoding];
                             [cb commit];
                             [cb waitUntilCompleted];
@@ -3005,9 +3027,14 @@ int qwen4_native_prefill_chunk(
                 int (*prep_fn)(void *, void *, int32_t *) = inp->ple_prep_cb;
                 void *prep_ctx = inp->ple_prep_ctx;
                 float *x_f32 = e->sme_ple_x_f32;
-                float *y_f32 = e->sme_ple_y_f32;
-                const float *kw_f32 = e->sme_ple_key_w;
-                const float *vw_f32 = e->sme_ple_val_w;
+                float *w_tile_f32 = e->sme_tile_w_f32;
+                float *y_tile_f32 = e->sme_tile_y_f32;
+                const uint32_t *kw_q4 = use_sme_ple ? (const uint32_t *)((const uint8_t *)[e->ple.key_proj.w.buf contents] + e->ple.key_proj.w.offset) : NULL;
+                const uint16_t *ks_q4 = use_sme_ple ? (const uint16_t *)((const uint8_t *)[e->ple.key_proj.scales.buf contents] + e->ple.key_proj.scales.offset) : NULL;
+                const uint16_t *kb_q4 = use_sme_ple ? (const uint16_t *)((const uint8_t *)[e->ple.key_proj.biases.buf contents] + e->ple.key_proj.biases.offset) : NULL;
+                const uint32_t *vw_q4 = use_sme_ple ? (const uint32_t *)((const uint8_t *)[e->ple.value_proj.w.buf contents] + e->ple.value_proj.w.offset) : NULL;
+                const uint16_t *vs_q4 = use_sme_ple ? (const uint16_t *)((const uint8_t *)[e->ple.value_proj.scales.buf contents] + e->ple.value_proj.scales.offset) : NULL;
+                const uint16_t *vb_q4 = use_sme_ple ? (const uint16_t *)((const uint8_t *)[e->ple.value_proj.biases.buf contents] + e->ple.value_proj.biases.offset) : NULL;
                 uint16_t *key_cpu_bf16 = use_sme_ple ? (uint16_t *)[e->b_ple_key_cpu contents] : NULL;
                 uint16_t *val_cpu_bf16 = use_sme_ple ? (uint16_t *)[e->b_ple_val_cpu contents] : NULL;
                 const uint32_t S_cap = S;
@@ -3015,10 +3042,15 @@ int qwen4_native_prefill_chunk(
                     int rc = prep_fn(prep_ctx, ple_emb_ptr, ple_anc_ptr);
                     if (rc == 0 && use_sme_ple) {
                         const uint16_t *emb_u16 = (const uint16_t *)ple_emb_ptr;
-                        const size_t n_in = (size_t)S_cap * 2048u;
-                        for (size_t i = 0; i < n_in; ++i) x_f32[i] = dmlx_sme_bf16_to_f32(emb_u16[i]);
-                        dmlx_sme_f32_gemm_nt_to_bf16(x_f32, kw_f32, y_f32, key_cpu_bf16, (int32_t)S_cap, 8192, 2048);
-                        dmlx_sme_f32_gemm_nt_to_bf16(x_f32, vw_f32, y_f32, val_cpu_bf16, (int32_t)S_cap, 2048, 2048);
+                        dmlx_sme_bf16_to_f32_buf(emb_u16, x_f32, (size_t)S_cap * 2048u);
+                        if (dmlx_sme_q4_g64_gemm_cols_to_bf16(
+                                x_f32, kw_q4, ks_q4, kb_q4, w_tile_f32, y_tile_f32, key_cpu_bf16,
+                                (int32_t)S_cap, 8192, 2048, 0, 8192, 256) != 0 ||
+                            dmlx_sme_q4_g64_gemm_cols_to_bf16(
+                                x_f32, vw_q4, vs_q4, vb_q4, w_tile_f32, y_tile_f32, val_cpu_bf16,
+                                (int32_t)S_cap, 2048, 2048, 0, 2048, 256) != 0) {
+                            rc = -1;
+                        }
                     }
                     ple_rc = rc;
                     dispatch_semaphore_signal(ple_sem);
@@ -3085,7 +3117,10 @@ int qwen4_native_prefill_chunk(
                     [cb commit];
                     dispatch_semaphore_wait(ple_sem, DISPATCH_TIME_FOREVER);
                     ple_sem = nil;
-                    if (ple_rc != 0) return -1;
+                    if (ple_rc != 0) {
+                        [cb waitUntilCompleted];
+                        return -1;
+                    }
                     cb = [e->queue commandBuffer];
                     enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 }

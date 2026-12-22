@@ -338,6 +338,7 @@ fn printUsage() void {
         \\    --kv-bits <n>               KV cache quantization: 4, 8, or 16 (default: 8)
         \\    --kv-strategy <s>           standard|paged|quantized|paged_quantized (default: paged_quantized)
         \\    --kv-quant <q>              off|q8|q4|q4_gs32 (default: q8); Inkling: 8|off
+        \\    --qsa-topk <n>              QSA sparse attention budget: 512|1024|2048 (default: 2048)
         \\    --kv-tier <t>               ram|ssd (default: ram; ssd requires --kv-cold-dir <path>)
         \\    --system-mem-guard <f>      Shed load when RAM used >= fraction (default: 0.92, 0 disables)
         \\    --prefix-cache-entries <n>  Prefix cache slots, 0 disables (default: 16)
@@ -450,6 +451,13 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
             } else {
                 return error.InvalidArgument;
             }
+        } else if (std.mem.eql(u8, flag, "--qsa-topk")) {
+            const k = try std.fmt.parseInt(u32, value, 10);
+            if (k != 512 and k != 1024 and k != 2048) {
+                std.log.err("--qsa-topk must be 512, 1024, or 2048 (got {d})", .{k});
+                return error.InvalidArgument;
+            }
+            root.runtime_config.setQsaTopkOverride(k);
         } else if (std.mem.eql(u8, flag, "--kv-tier")) {
             if (std.mem.eql(u8, value, "ram")) {
                 cmd.kv_tier = .ram;

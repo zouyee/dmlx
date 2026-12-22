@@ -17,6 +17,7 @@ const c = @import("mlx").c;
 const array_mod = @import("mlx").array;
 const ops = @import("mlx").ops;
 const shape_mod = @import("mlx").shape;
+const gpu_keepalive = @import("../../metal_infer/gpu_keepalive.zig");
 
 const Array = array_mod.Array;
 const EagerContext = ops.EagerContext;
@@ -60,6 +61,7 @@ pub const ExpertPreadLoader = struct {
     pool: IOPool,
     pool_started: bool = false,
     inflight_count: usize = 0,
+    keepalive: gpu_keepalive.GpuKeepalive = .{},
     component_offsets: [6]usize,
     component_sizes: [6]usize,
     layer_idx_to_packed: [MAX_LAYERS]?usize,
@@ -174,6 +176,7 @@ pub const ExpertPreadLoader = struct {
     /// Start persistent I/O thread pool. Must be called AFTER the loader
     /// is stored at a stable heap address (self pointer must outlive threads).
     pub fn startPool(self: *ExpertPreadLoader) !void {
+        if (self.pool_started) return;
         _ = pthread.pthread_mutex_init(&self.pool.mutex, null);
         _ = pthread.pthread_cond_init(&self.pool.work_ready, null);
         _ = pthread.pthread_cond_init(&self.pool.work_done, null);
@@ -199,7 +202,11 @@ pub const ExpertPreadLoader = struct {
             spawned += 1;
         }
         self.pool_started = true;
-        std.log.info("[ExpertPreadLoader] I/O pool started: {d} threads", .{self.max_parallel});
+        self.keepalive = gpu_keepalive.GpuKeepalive.initIfEnabled(1500);
+        std.log.info("[ExpertPreadLoader] I/O pool started: {d} threads (gpu_keepalive={})", .{
+            self.max_parallel,
+            self.keepalive.handle != null,
+        });
     }
 
     pub fn deinit(self: *ExpertPreadLoader) void {
@@ -216,6 +223,7 @@ pub const ExpertPreadLoader = struct {
             _ = pthread.pthread_mutex_destroy(&self.pool.mutex);
             self.pool_started = false;
         }
+        self.keepalive.deinit();
 
         for (0..self.n_layers) |i| {
             if (self.layer_fds[i] != -1) _ = std.c.close(self.layer_fds[i]);
@@ -279,6 +287,7 @@ pub const ExpertPreadLoader = struct {
         self.inflight_count = n;
         _ = pthread.pthread_cond_broadcast(&self.pool.work_ready);
         _ = pthread.pthread_mutex_unlock(&self.pool.mutex);
+        _ = self.keepalive.pulse();
         return n;
     }
 

@@ -416,7 +416,10 @@ pub const Qwen4NativeRunner = struct {
         var full_views: [16]qwen4_nv.Qwen4FullStateView = undefined;
         const n_gdn = self.states.gdn.len;
         const n_full = self.states.full.len;
-        const btopk: i32 = @intCast(self.weights.cfg.indexer_budget / QSA_COMPRESS);
+        const btopk: i32 = @intCast(@max(
+            @as(usize, 64),
+            @min(@as(usize, 512), runtime_config.qsaTopkTokens(self.weights.cfg.indexer_budget) / QSA_COMPRESS),
+        ));
 
         var pos_off: usize = 0;
         var last_logits_bf16: ?[*]const u16 = null;
@@ -717,7 +720,10 @@ pub const Qwen4NativeRunner = struct {
         var full_views: [16]qwen4_nv.Qwen4FullStateView = undefined;
         const n_gdn = self.states.gdn.len;
         const n_full = self.states.full.len;
-        const btopk: i32 = @intCast(self.weights.cfg.indexer_budget / QSA_COMPRESS);
+        const btopk: i32 = @intCast(@max(
+            @as(usize, 64),
+            @min(@as(usize, 512), runtime_config.qsaTopkTokens(self.weights.cfg.indexer_budget) / QSA_COMPRESS),
+        ));
         for (0..n_gdn) |gi| gdn_views[gi] = self.states.gdn[gi].toView();
         for (0..n_full) |fi| full_views[fi] = self.states.full[fi].toView(self.qsa_n_complete[fi], btopk);
 
@@ -874,7 +880,10 @@ pub const Qwen4NativeRunner = struct {
         const n_full = es.states.full.len;
         var gdn_views: [36]qwen4_nv.Qwen4GdnStateView = undefined;
         var full_views: [16]qwen4_nv.Qwen4FullStateView = undefined;
-        const btopk: i32 = @intCast(self.weights.cfg.indexer_budget / QSA_COMPRESS);
+        const btopk: i32 = @intCast(@max(
+            @as(usize, 64),
+            @min(@as(usize, 512), runtime_config.qsaTopkTokens(self.weights.cfg.indexer_budget) / QSA_COMPRESS),
+        ));
         const moe_chunk = runtime_config.prefillChunkSizeForMoe(@intCast(self.weights.cfg.num_experts)).chunk_tokens;
 
         var pos_off: usize = 0;
@@ -1034,7 +1043,10 @@ pub const Qwen4NativeRunner = struct {
         const h: usize = @intCast(self.weights.cfg.hidden_size);
         const n_gdn = self.states.gdn.len;
         const n_full = self.states.full.len;
-        const btopk: i32 = @intCast(self.weights.cfg.indexer_budget / QSA_COMPRESS);
+        const btopk: i32 = @intCast(@max(
+            @as(usize, 64),
+            @min(@as(usize, 512), runtime_config.qsaTopkTokens(self.weights.cfg.indexer_budget) / QSA_COMPRESS),
+        ));
 
         const BatchPfPleCtx = struct {
             runner: *Qwen4NativeRunner,
@@ -1219,7 +1231,10 @@ pub const Qwen4NativeRunner = struct {
         const nh = self.weights.ple.table_store.heads.len;
         const n_gdn = self.states.gdn.len;
         const n_full = self.states.full.len;
-        const btopk: i32 = @intCast(self.weights.cfg.indexer_budget / QSA_COMPRESS);
+        const btopk: i32 = @intCast(@max(
+            @as(usize, 64),
+            @min(@as(usize, 512), runtime_config.qsaTopkTokens(self.weights.cfg.indexer_budget) / QSA_COMPRESS),
+        ));
 
         self.rt.waitPendingClears();
 

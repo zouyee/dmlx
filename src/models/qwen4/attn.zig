@@ -24,6 +24,7 @@ const qsa_paged = @import("qsa_paged.zig");
 const qwen38_mrope = @import("../qwen38/mrope.zig");
 const verify_qmm = @import("../common/verify_qmm.zig");
 const qwen4_nv = @import("../../metal_infer/qwen4_verify.zig");
+const runtime_config = @import("../../runtime_config.zig");
 const qwen4 = @import("../qwen4.zig");
 
 const Array = array_mod.Array;
@@ -337,6 +338,7 @@ pub const Qwen4FullAttn = struct {
         var idx_kn = try loadRequired(index, try std.fmt.bufPrint(&buf, "model.layers.{d}.self_attn.indexer.k_layernorm.weight", .{layer_idx}));
         errdefer idx_kn.deinit();
 
+        const eff_budget = runtime_config.qsaTopkTokens(cfg.indexer_budget);
         return .{
             .qkv_idx_proj = qkv_idx,
             .o_proj = o_proj,
@@ -353,8 +355,8 @@ pub const Qwen4FullAttn = struct {
             .idx_n_heads = @intCast(cfg.indexer_n_heads),
             .idx_head_dim = @intCast(cfg.indexer_head_dim),
             .idx_compress_ratio = @intCast(cfg.indexer_compress_ratio),
-            .idx_budget = @intCast(cfg.indexer_budget),
-            .idx_block_topk = @intCast(cfg.indexerBlockTopk()),
+            .idx_budget = @intCast(eff_budget),
+            .idx_block_topk = @intCast(eff_budget / cfg.indexer_compress_ratio),
         };
     }
 
