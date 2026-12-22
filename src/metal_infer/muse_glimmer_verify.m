@@ -914,6 +914,137 @@ kernel void muse_q4_mma_sg4(
 }
 
 // ---------------------------------------------------------------------------
+// Wide uint4 (128-bit) Q4 g64 MMA verify kernel: BN=32, WK=8, BK=128
+// 4x activation reuse per TG, zero per-group shuffle overhead.
+// Handles arbitrary K % 128 == 0, N % 32 == 0, T = 2..16 (via tgid.y).
+// ---------------------------------------------------------------------------
+#define MUSE_MMA_STEP_H(ACC, WQ, SC, BS, XA0, XA1, XB0, XB1) do { \
+    const half2 _sc = half2(half(SC)); \
+    const half2 _bs = half2(half(BS)); \
+    _Pragma("unroll") \
+    for (int g = 0; g < 4; ++g) { \
+        const int lo = g >> 1; \
+        const int hi = 2 + (g >> 1); \
+        const uint qv = ((g & 1) == 0) \
+            ? ((WQ[lo] & 0xFFFFu) | (WQ[hi] << 16)) \
+            : ((WQ[lo] >> 16) | (WQ[hi] & 0xFFFF0000u)); \
+        _Pragma("unroll") \
+        for (int i = 0; i < 4; ++i) { \
+            const int f = g * 4 + i; \
+            const uint pr = ((qv >> (4 * i)) & 0x000F000Fu) | 0x64006400u; \
+            const half2 hv = as_type<half2>(pr) - half2(1024.0h); \
+            const half2 dv = fma(hv, _sc, _bs); \
+            simdgroup_matrix<half, 8, 8> ma, mb; \
+            ma.thread_elements()[0] = dv.x; \
+            ma.thread_elements()[1] = dv.y; \
+            mb.thread_elements()[0] = (f < 8) ? XA0[f & 7] : XB0[f & 7]; \
+            mb.thread_elements()[1] = (f < 8) ? XA1[f & 7] : XB1[f & 7]; \
+            simdgroup_multiply_accumulate(ACC, ma, mb, ACC); \
+        } \
+    } \
+} while (0)
+
+kernel void muse_q4_mma_bn32_sg8(
+    device const bfloat *x       [[buffer(0)]],
+    device const uchar *w_bytes  [[buffer(1)]],
+    device const bfloat *scales  [[buffer(2)]],
+    device const bfloat *biases  [[buffer(3)]],
+    device float *out            [[buffer(4)]],
+    constant int &K              [[buffer(5)]],
+    constant int &N              [[buffer(6)]],
+    constant int &T              [[buffer(7)]],
+    uint sgid                    [[simdgroup_index_in_threadgroup]],
+    uint lane                    [[thread_index_in_simdgroup]],
+    uint2 tgid                   [[threadgroup_position_in_grid]])
+{
+    constexpr int BK = 128, WK = 8, TN = 4, BN = 32;
+    const long row_bytes = long(K) >> 1;
+    const int groups = K >> 6;
+    const uint qid = lane >> 2;
+    const uint fm = (qid & 4) | ((lane >> 1) & 3);
+    const uint fn_ = ((qid & 2) << 1) | ((lane & 1) << 1);
+    const long col = long(tgid.x) * BN;
+    const int r0 = int(tgid.y) * 8 + int(fn_);
+    const int r1 = r0 + 1;
+    const device uchar *wl = w_bytes + (col + long(fm)) * row_bytes + 8 * fn_;
+    const device bfloat *x0 = x + long(min(r0, T - 1)) * long(K) + 16 * fm;
+    const device bfloat *x1 = x + long(min(r1, T - 1)) * long(K) + 16 * fm;
+
+    simdgroup_matrix<float, 8, 8> acc0 = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc1 = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc2 = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc3 = simdgroup_matrix<float, 8, 8>(0.0f);
+    const int g_off = int(fn_) >> 2;
+    const long sb_base = (col + long(fm)) * long(groups) + long(g_off);
+
+    for (int k = int(sgid) * BK; k < K; k += WK * BK) {
+        const vec<bfloat, 8> xa0_bf = *((const device vec<bfloat, 8> *)(x0 + k));
+        const vec<bfloat, 8> xb0_bf = *((const device vec<bfloat, 8> *)(x0 + k + 8));
+        const vec<bfloat, 8> xa1_bf = *((const device vec<bfloat, 8> *)(x1 + k));
+        const vec<bfloat, 8> xb1_bf = *((const device vec<bfloat, 8> *)(x1 + k + 8));
+        const int kg = k >> 6;
+        const uint4 wq0 = *((const device uint4 *)(wl + 0 * row_bytes + (k >> 1)));
+        const uint4 wq1 = *((const device uint4 *)(wl + 8 * row_bytes + (k >> 1)));
+        const uint4 wq2 = *((const device uint4 *)(wl + 16 * row_bytes + (k >> 1)));
+        const uint4 wq3 = *((const device uint4 *)(wl + 24 * row_bytes + (k >> 1)));
+        const float sc0 = float(scales[sb_base + 0 * long(groups) + kg]);
+        const float bs0 = float(biases[sb_base + 0 * long(groups) + kg]);
+        const float sc1 = float(scales[sb_base + 8 * long(groups) + kg]);
+        const float bs1 = float(biases[sb_base + 8 * long(groups) + kg]);
+        const float sc2 = float(scales[sb_base + 16 * long(groups) + kg]);
+        const float bs2 = float(biases[sb_base + 16 * long(groups) + kg]);
+        const float sc3 = float(scales[sb_base + 24 * long(groups) + kg]);
+        const float bs3 = float(biases[sb_base + 24 * long(groups) + kg]);
+        half xa0[8], xb0[8], xa1[8], xb1[8];
+        #pragma unroll
+        for (int ci = 0; ci < 8; ++ci) {
+            xa0[ci] = half(xa0_bf[ci]);
+            xb0[ci] = half(xb0_bf[ci]);
+            xa1[ci] = half(xa1_bf[ci]);
+            xb1[ci] = half(xb1_bf[ci]);
+        }
+        MUSE_MMA_STEP_H(acc0, wq0, sc0, bs0, xa0, xa1, xb0, xb1);
+        MUSE_MMA_STEP_H(acc1, wq1, sc1, bs1, xa0, xa1, xb0, xb1);
+        MUSE_MMA_STEP_H(acc2, wq2, sc2, bs2, xa0, xa1, xb0, xb1);
+        MUSE_MMA_STEP_H(acc3, wq3, sc3, bs3, xa0, xa1, xb0, xb1);
+    }
+
+    threadgroup float2 part[(WK - 1) * TN * 32];
+    if (sgid > 0) {
+        part[((int(sgid) - 1) * TN + 0) * 32 + int(lane)] = float2(acc0.thread_elements()[0], acc0.thread_elements()[1]);
+        part[((int(sgid) - 1) * TN + 1) * 32 + int(lane)] = float2(acc1.thread_elements()[0], acc1.thread_elements()[1]);
+        part[((int(sgid) - 1) * TN + 2) * 32 + int(lane)] = float2(acc2.thread_elements()[0], acc2.thread_elements()[1]);
+        part[((int(sgid) - 1) * TN + 3) * 32 + int(lane)] = float2(acc3.thread_elements()[0], acc3.thread_elements()[1]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgid == 0) {
+        float2 t0 = float2(acc0.thread_elements()[0], acc0.thread_elements()[1]);
+        float2 t1 = float2(acc1.thread_elements()[0], acc1.thread_elements()[1]);
+        float2 t2 = float2(acc2.thread_elements()[0], acc2.thread_elements()[1]);
+        float2 t3 = float2(acc3.thread_elements()[0], acc3.thread_elements()[1]);
+        #pragma unroll
+        for (int wk = 0; wk < WK - 1; ++wk) {
+            t0 += part[(wk * TN + 0) * 32 + int(lane)];
+            t1 += part[(wk * TN + 1) * 32 + int(lane)];
+            t2 += part[(wk * TN + 2) * 32 + int(lane)];
+            t3 += part[(wk * TN + 3) * 32 + int(lane)];
+        }
+        if (r0 < T) {
+            out[long(r0) * long(N) + col +  0 + long(fm)] = t0.x;
+            out[long(r0) * long(N) + col +  8 + long(fm)] = t1.x;
+            out[long(r0) * long(N) + col + 16 + long(fm)] = t2.x;
+            out[long(r0) * long(N) + col + 24 + long(fm)] = t3.x;
+        }
+        if (r1 < T) {
+            out[long(r1) * long(N) + col +  0 + long(fm)] = t0.y;
+            out[long(r1) * long(N) + col +  8 + long(fm)] = t1.y;
+            out[long(r1) * long(N) + col + 16 + long(fm)] = t2.y;
+            out[long(r1) * long(N) + col + 24 + long(fm)] = t3.y;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Scaleless FP32 QK-Norm + Q * qk_scale_factor + optional NeoX RoPE + BF16 KV write.
 // ---------------------------------------------------------------------------
 kernel void muse_qk_norm_rope_kv_bf16(
@@ -1329,6 +1460,7 @@ struct MuseGlimmerNativeEngine {
     id<MTLComputePipelineState> pso_q4_qkvg_gemv;
     id<MTLComputePipelineState> pso_q4_gate_up_swiglu;
     id<MTLComputePipelineState> pso_q4_mma_sg4;
+    id<MTLComputePipelineState> pso_q4_mma_bn32_sg8;
     id<MTLComputePipelineState> pso_qk_rope_kv_bf16;
     id<MTLComputePipelineState> pso_qk_rope_kv_q4;
     id<MTLComputePipelineState> pso_qk_rope_only;
@@ -1471,6 +1603,18 @@ static void encode_linear_off(
                     (uint32_t)n_tokens, (uint32_t)N, (uint32_t)K, 1);
             }
             dmlx_enc_cache_reset(ec);
+        } else if (n_tokens >= 2 && (K & 127) == 0 && (N & 31) == 0 && lin->group_size == 64) {
+            dmlx_enc_set_pso(enc, ec, eng->pso_q4_mma_bn32_sg8);
+            dmlx_enc_set_buf(enc, ec, x_bf16, x_bf16_off, 0);
+            dmlx_enc_set_buf(enc, ec, lin->w.buf, lin->w.offset, 1);
+            dmlx_enc_set_buf(enc, ec, lin->scales.buf, lin->scales.offset, 2);
+            dmlx_enc_set_buf(enc, ec, lin->biases.buf, lin->biases.offset, 3);
+            dmlx_enc_set_buf(enc, ec, out, 0, 4);
+            dmlx_enc_set_bytes(enc, ec, &K, sizeof(K), 5);
+            dmlx_enc_set_bytes(enc, ec, &N, sizeof(N), 6);
+            dmlx_enc_set_bytes(enc, ec, &n_tokens, sizeof(n_tokens), 7);
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(N / 32), (NSUInteger)((n_tokens + 7) / 8), 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else if (n_tokens >= 2 && (K & 63) == 0 && lin->group_size == 64) {
             dmlx_enc_set_pso(enc, ec, eng->pso_q4_mma_sg4);
             dmlx_enc_set_buf(enc, ec, x_bf16, x_bf16_off, 0);
@@ -1590,6 +1734,7 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
         eng->pso_q4_qkvg_gemv = dmlx_make_pso(dev, lib, "muse_q4_qkvg_gemv", "muse_glimmer_native");
         eng->pso_q4_gate_up_swiglu = dmlx_make_pso(dev, lib, "muse_q4_gate_up_swiglu_gemv", "muse_glimmer_native");
         eng->pso_q4_mma_sg4 = dmlx_make_pso(dev, lib, "muse_q4_mma_sg4", "muse_glimmer_native");
+        eng->pso_q4_mma_bn32_sg8 = dmlx_make_pso(dev, lib, "muse_q4_mma_bn32_sg8", "muse_glimmer_native");
         eng->pso_qk_rope_kv_bf16 = dmlx_make_pso(dev, lib, "muse_qk_norm_rope_kv_bf16", "muse_glimmer_native");
         eng->pso_qk_rope_kv_q4 = dmlx_make_pso(dev, lib, "muse_qk_norm_rope_kv_q4_gs32", "muse_glimmer_native");
         eng->pso_qk_rope_only = dmlx_make_pso(dev, lib, "muse_qk_norm_rope_only", "muse_glimmer_native");
@@ -1605,7 +1750,7 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
             !eng->pso_centered_rms || !eng->pso_post_add_next_norm || !eng->pso_ane_join_post_next ||
             !eng->pso_f32_matvec || !eng->pso_bf16_gemv || !eng->pso_bf16_qkvg_gemv ||
             !eng->pso_bf16_gate_up_swiglu || !eng->pso_bf16_mma_sg4 ||
-            !eng->pso_q4_gemv_bf16 || !eng->pso_q4_qkvg_gemv || !eng->pso_q4_gate_up_swiglu || !eng->pso_q4_mma_sg4 ||
+            !eng->pso_q4_gemv_bf16 || !eng->pso_q4_qkvg_gemv || !eng->pso_q4_gate_up_swiglu || !eng->pso_q4_mma_sg4 || !eng->pso_q4_mma_bn32_sg8 ||
             !eng->pso_qk_rope_kv_bf16 || !eng->pso_qk_rope_kv_q4 || !eng->pso_qk_rope_only || !kv_psos_ok ||
             !eng->pso_flash_merge_gate || !eng->pso_swiglu || !eng->pso_logit_tail ||
             !eng->pso_copy_tap || !eng->pso_copy_tap_bf16 || !eng->pso_argmax_part || !eng->pso_argmax_reduce) {
@@ -1796,6 +1941,7 @@ void muse_glimmer_native_destroy(MuseGlimmerNativeEngine *eng) {
         eng->pso_q4_qkvg_gemv = nil;
         eng->pso_q4_gate_up_swiglu = nil;
         eng->pso_q4_mma_sg4 = nil;
+        eng->pso_q4_mma_bn32_sg8 = nil;
         eng->pso_qk_rope_kv_bf16 = nil;
         eng->pso_qk_rope_kv_q4 = nil;
         eng->pso_qk_rope_only = nil;
