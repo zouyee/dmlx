@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "ane_split.h"
 #include "metal_common.h"
 #include "metal_kv_cache.h"
 #include "metal_prefill_attn.h"
@@ -228,6 +229,71 @@ kernel void muse_post_norm_add_next_norm(
             float scale = next_cent ? (1.0f + w_next[i]) : w_next[i];
             float val = ho[i] * inv_next * scale;
             nh[i] = half(val);
+        }
+    } else {
+        for (int i = int(tid); i < H; i += int(tg_size)) {
+            float scale = next_cent ? (1.0f + w_next[i]) : w_next[i];
+            float val = ho[i] * inv_next * scale;
+            nf[i] = val;
+            nb[i] = bfloat(val);
+        }
+    }
+}
+
+// Fused ANE FFN output unpack (transposed [H+1, y_stride] fp16 * tx * hscale)
+// + post_feedforward_layernorm + residual add + next layer input_ln (or final_norm).
+kernel void muse_ane_join_post_ffn_add_next_norm(
+    device const float *res     [[buffer(0)]],
+    device const half *ane_y    [[buffer(1)]],
+    device const half *ane_tx   [[buffer(2)]],
+    device const float *w_post  [[buffer(3)]],
+    device const float *w_next  [[buffer(4)]],
+    device float *h_out         [[buffer(5)]],
+    device float *norm_f32      [[buffer(6)]],
+    device bfloat *norm_bf16    [[buffer(7)]],
+    constant int &H             [[buffer(8)]],
+    constant uint &y_stride     [[buffer(9)]],
+    constant float &post_eps    [[buffer(10)]],
+    constant float &next_eps    [[buffer(11)]],
+    constant int &next_cent     [[buffer(12)]],
+    constant int &out_f16       [[buffer(13)]],
+    uint tid                    [[thread_index_in_threadgroup]],
+    uint tg_size                [[threads_per_threadgroup]],
+    uint t_idx                  [[threadgroup_position_in_grid]])
+{
+    threadgroup float red[33];
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5u;
+    const uint nsg = tg_size >> 5u;
+    const size_t row_off = (size_t)t_idx * (size_t)H;
+    device const float *rr = res + row_off;
+    device float *ho = h_out + row_off;
+    device float *nf = norm_f32 + row_off;
+    device bfloat *nb = norm_bf16 + row_off;
+    device half *nh = (device half *)nb;
+
+    const float ane_scale = float(ane_tx[t_idx]) * float(ane_y[(size_t)H * (size_t)y_stride + (size_t)t_idx]);
+
+    float sum_post = 0.0f;
+    for (int i = int(tid); i < H; i += int(tg_size)) {
+        float v = float(ane_y[(size_t)i * (size_t)y_stride + (size_t)t_idx]) * ane_scale;
+        sum_post += v * v;
+    }
+    float inv_post = rsqrt(dmlx_tg_sum(sum_post, red, lane, sg, nsg) / float(H) + post_eps);
+
+    float sum_next = 0.0f;
+    for (int i = int(tid); i < H; i += int(tg_size)) {
+        float xv = float(ane_y[(size_t)i * (size_t)y_stride + (size_t)t_idx]) * ane_scale;
+        float hn = rr[i] + xv * inv_post * (1.0f + w_post[i]);
+        ho[i] = hn;
+        sum_next += hn * hn;
+    }
+    float inv_next = rsqrt(dmlx_tg_sum(sum_next, red, lane, sg, nsg) / float(H) + next_eps);
+
+    if (out_f16 != 0) {
+        for (int i = int(tid); i < H; i += int(tg_size)) {
+            float scale = next_cent ? (1.0f + w_next[i]) : w_next[i];
+            nh[i] = half(ho[i] * inv_next * scale);
         }
     } else {
         for (int i = int(tid); i < H; i += int(tg_size)) {
@@ -1237,6 +1303,7 @@ struct MuseGlimmerNativeEngine {
     id<MTLComputePipelineState> pso_embed_q4;
     id<MTLComputePipelineState> pso_centered_rms;
     id<MTLComputePipelineState> pso_post_add_next_norm;
+    id<MTLComputePipelineState> pso_ane_join_post_next;
     id<MTLComputePipelineState> pso_f32_matvec;
     id<MTLComputePipelineState> pso_bf16_gemv;
     id<MTLComputePipelineState> pso_bf16_qkvg_gemv;
@@ -1285,6 +1352,7 @@ struct MuseGlimmerNativeEngine {
     id<MTLBuffer> b_token_ids;
     id<MTLBuffer> b_h0;
     id<MTLBuffer> b_h1;
+    id<MTLBuffer> b_ane_h[2];
     id<MTLBuffer> b_norm_f32;
     id<MTLBuffer> b_norm_bf16;
     id<MTLBuffer> b_q;
@@ -1494,6 +1562,7 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
         eng->pso_embed_q4 = dmlx_make_pso(dev, lib, "muse_embed_rms_q4", "muse_glimmer_native");
         eng->pso_centered_rms = dmlx_make_pso(dev, lib, "muse_centered_rms_norm", "muse_glimmer_native");
         eng->pso_post_add_next_norm = dmlx_make_pso(dev, lib, "muse_post_norm_add_next_norm", "muse_glimmer_native");
+        eng->pso_ane_join_post_next = dmlx_make_pso(dev, lib, "muse_ane_join_post_ffn_add_next_norm", "muse_glimmer_native");
         eng->pso_f32_matvec = dmlx_make_pso(dev, lib, "muse_f32_matvec", "muse_glimmer_native");
         eng->pso_bf16_gemv = dmlx_make_pso(dev, lib, "muse_bf16_gemv", "muse_glimmer_native");
         eng->pso_bf16_qkvg_gemv = dmlx_make_pso(dev, lib, "muse_bf16_qkvg_gemv", "muse_glimmer_native");
@@ -1514,7 +1583,7 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
         eng->pso_argmax_part = dmlx_make_pso(dev, lib, "dmlx_argmax_part_f32", "muse_glimmer_native");
         eng->pso_argmax_reduce = dmlx_make_pso(dev, lib, "dmlx_argmax_reduce", "muse_glimmer_native");
         if (!eng->pso_embed_f32 || !eng->pso_embed_bf16 || !eng->pso_embed_q4 ||
-            !eng->pso_centered_rms || !eng->pso_post_add_next_norm ||
+            !eng->pso_centered_rms || !eng->pso_post_add_next_norm || !eng->pso_ane_join_post_next ||
             !eng->pso_f32_matvec || !eng->pso_bf16_gemv || !eng->pso_bf16_qkvg_gemv ||
             !eng->pso_bf16_gate_up_swiglu || !eng->pso_bf16_mma_sg4 ||
             !eng->pso_q4_gemv_bf16 || !eng->pso_q4_qkvg_gemv || !eng->pso_q4_gate_up_swiglu || !eng->pso_q4_mma_sg4 ||
@@ -1605,7 +1674,7 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
         size_t KV = (size_t)desc->num_kv_heads * hd;
         size_t V = (size_t)desc->vocab_size;
 
-        eng->b_token_ids = dmlx_alloc_shared_buf(dev, T * sizeof(uint32_t), res_list);
+        eng->b_token_ids = dmlx_alloc_shared_buf(dev, 2 * T * sizeof(uint32_t), res_list);
         eng->b_h0 = dmlx_alloc_shared_buf(dev, T * H * sizeof(float), res_list);
         eng->b_h1 = dmlx_alloc_shared_buf(dev, T * H * sizeof(float), res_list);
         eng->b_norm_f32 = [dev newBufferWithLength:T * H * sizeof(float) options:MTLResourceStorageModePrivate];
@@ -1683,6 +1752,7 @@ void muse_glimmer_native_destroy(MuseGlimmerNativeEngine *eng) {
         eng->lm_head.w.buf = nil; eng->lm_head.scales.buf = nil; eng->lm_head.biases.buf = nil;
         eng->b_token_ids = nil;
         eng->b_h0 = nil; eng->b_h1 = nil;
+        eng->b_ane_h[0] = nil; eng->b_ane_h[1] = nil;
         eng->b_norm_f32 = nil; eng->b_norm_bf16 = nil;
         eng->b_q = nil; eng->b_q_bf16 = nil; eng->b_k = nil; eng->b_v = nil; eng->b_gate = nil;
         eng->b_fd_o = nil; eng->b_fd_ml = nil;
@@ -1696,6 +1766,7 @@ void muse_glimmer_native_destroy(MuseGlimmerNativeEngine *eng) {
         eng->pso_embed_f32 = nil; eng->pso_embed_bf16 = nil; eng->pso_embed_q4 = nil;
         eng->pso_centered_rms = nil;
         eng->pso_post_add_next_norm = nil;
+        eng->pso_ane_join_post_next = nil;
         eng->pso_f32_matvec = nil;
         eng->pso_bf16_gemv = nil;
         eng->pso_bf16_qkvg_gemv = nil;
@@ -2290,6 +2361,491 @@ int muse_glimmer_native_forward_ids_ex(
 {
     return run_forward_impl(eng, token_ids, NULL, n_tokens, start_pos, logits_last_only,
                             out_logits_f32, out_argmax_ids, out_hidden_f32, out_taps_f32);
+}
+
+static int ensure_kv_cap(MuseGlimmerNativeEngine *eng, int32_t start_pos, int32_t n_tokens) {
+    const int32_t needed_cap = start_pos + n_tokens;
+    if (needed_cap <= eng->kv_capacity) return 0;
+    if (needed_cap > eng->max_kv_capacity) return -2;
+    int32_t min_full_cap = 0;
+    BOOL grew_any = NO;
+    BOOL grow_ok = YES;
+    for (int li = 0; li < eng->num_layers; ++li) {
+        MuseLayerBuf *lb = &eng->layers[li];
+        if (lb->is_sliding) continue;
+        const int32_t before_cap = lb->kv.kv_cap;
+        if (!dmlx_kv_ensure_capacity(eng->dev, &lb->kv, eng->num_kv_heads, eng->head_dim,
+                                     needed_cap, start_pos, eng->max_kv_capacity, eng->residency_set, NO)) {
+            grow_ok = NO;
+            break;
+        }
+        if (lb->kv.kv_cap != before_cap) grew_any = YES;
+        if (min_full_cap == 0 || lb->kv.kv_cap < min_full_cap) min_full_cap = lb->kv.kv_cap;
+    }
+    if (grew_any) dmlx_kv_commit_residency(eng->residency_set);
+    if (!grow_ok) return -2;
+    eng->kv_capacity = (min_full_cap > 0) ? min_full_cap : needed_cap;
+    return 0;
+}
+
+// Shared attention + post_attn_ln + residual + pre_ffn_ln encoder for 2-half ANE prefill.
+// Reads `eng->b_norm_bf16` (f16) and residual `h_buf`, updates `h_buf` in-place, and writes
+// pre-FFN normalized activations as BF16 into `eng->b_norm_bf16` for `ane_split_pack_buf`.
+static int encode_muse_ane_attn_sublayer(
+    id<MTLComputeCommandEncoder> enc,
+    DmlxEncoderCache *ec,
+    MuseGlimmerNativeEngine *eng,
+    int li,
+    id<MTLBuffer> h_buf,
+    int32_t n_tokens,
+    int32_t start_pos,
+    NSUInteger norm_tg,
+    int32_t use_f16_prefill)
+{
+    MuseLayerBuf *lb = &eng->layers[li];
+    const int32_t H = eng->hidden_size;
+    const int32_t nh = eng->num_heads;
+    const int32_t nkv = eng->num_kv_heads;
+    const int32_t hd = eng->head_dim;
+    const float attn_scale = 1.0f / sqrtf((float)hd);
+
+    const BOOL use_prefill_attn_mma =
+        (n_tokens >= 16 &&
+         lb->kv.format == DMLX_KV_BF16 &&
+         eng->prefill_attn != NULL &&
+         (hd == 128 || hd == 256) &&
+         lb->gate_proj.weight_kind == MUSE_WEIGHT_Q4 &&
+         (H & 63) == 0 && lb->gate_proj.group_size == 64 &&
+         eng->prefill_gemm != NULL && dmlx_rt_prefill_gemm64_enabled());
+
+    encode_linear(enc, ec, eng, eng->b_norm_f32, eng->b_norm_bf16, &lb->q_proj, eng->b_q, n_tokens, use_f16_prefill);
+    encode_linear(enc, ec, eng, eng->b_norm_f32, eng->b_norm_bf16, &lb->k_proj, eng->b_k, n_tokens, use_f16_prefill);
+    encode_linear(enc, ec, eng, eng->b_norm_f32, eng->b_norm_bf16, &lb->v_proj, eng->b_v, n_tokens, use_f16_prefill);
+    if (use_prefill_attn_mma) {
+        if (use_f16_prefill) {
+            dmlx_prefill_gemm_encode_q4_g64_f16(
+                eng->prefill_gemm, (__bridge void *)enc,
+                (__bridge void *)eng->b_norm_bf16, 0,
+                (__bridge void *)lb->gate_proj.w.buf, lb->gate_proj.w.offset,
+                (__bridge void *)lb->gate_proj.scales.buf, lb->gate_proj.scales.offset,
+                (__bridge void *)lb->gate_proj.biases.buf, lb->gate_proj.biases.offset,
+                (__bridge void *)eng->b_gate, 0,
+                (uint32_t)n_tokens, (uint32_t)lb->gate_proj.n, (uint32_t)lb->gate_proj.k, 0);
+        } else {
+            dmlx_prefill_gemm_encode_q4_g64(
+                eng->prefill_gemm, (__bridge void *)enc,
+                (__bridge void *)eng->b_norm_bf16, 0,
+                (__bridge void *)lb->gate_proj.w.buf, lb->gate_proj.w.offset,
+                (__bridge void *)lb->gate_proj.scales.buf, lb->gate_proj.scales.offset,
+                (__bridge void *)lb->gate_proj.biases.buf, lb->gate_proj.biases.offset,
+                (__bridge void *)eng->b_gate, 0,
+                (uint32_t)n_tokens, (uint32_t)lb->gate_proj.n, (uint32_t)lb->gate_proj.k, 0);
+        }
+        dmlx_enc_cache_reset(ec);
+    } else {
+        encode_linear(enc, ec, eng, eng->b_norm_f32, eng->b_norm_bf16, &lb->gate_proj, eng->b_gate, n_tokens, use_f16_prefill);
+    }
+
+    if (lb->kv.format == DMLX_KV_BF16) {
+        dmlx_enc_set_pso(enc, ec, eng->pso_qk_rope_kv_bf16);
+        dmlx_enc_set_buf(enc, ec, eng->b_q, 0, 0);
+        dmlx_enc_set_buf(enc, ec, eng->b_k, 0, 1);
+        dmlx_enc_set_buf(enc, ec, eng->b_v, 0, 2);
+        dmlx_enc_set_buf(enc, ec, lb->kv.k_data, 0, 3);
+        dmlx_enc_set_buf(enc, ec, lb->kv.v_data, 0, 4);
+        dmlx_enc_set_bytes(enc, ec, &nh, sizeof(nh), 5);
+        dmlx_enc_set_bytes(enc, ec, &nkv, sizeof(nkv), 6);
+        dmlx_enc_set_bytes(enc, ec, &hd, sizeof(hd), 7);
+        dmlx_enc_set_bytes(enc, ec, &lb->kv.kv_cap, sizeof(lb->kv.kv_cap), 8);
+        dmlx_enc_set_bytes(enc, ec, &start_pos, sizeof(start_pos), 9);
+        dmlx_enc_set_bytes(enc, ec, &lb->is_sliding, sizeof(lb->is_sliding), 10);
+        dmlx_enc_set_bytes(enc, ec, &eng->sliding_window, sizeof(eng->sliding_window), 11);
+        dmlx_enc_set_bytes(enc, ec, &lb->rope_theta, sizeof(lb->rope_theta), 12);
+        dmlx_enc_set_bytes(enc, ec, &eng->rms_norm_eps, sizeof(float), 13);
+        dmlx_enc_set_bytes(enc, ec, &eng->qk_scale_factor, sizeof(float), 14);
+        dmlx_enc_set_buf(enc, ec, eng->b_q_bf16, 0, 15);
+        [enc dispatchThreads:MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n_tokens, 1)
+            threadsPerThreadgroup:MTLSizeMake((NSUInteger)(nh + nkv), 1, 1)];
+    } else if (lb->kv.format == DMLX_KV_Q4_GS32 && !lb->is_sliding) {
+        dmlx_enc_set_pso(enc, ec, eng->pso_qk_rope_kv_q4);
+        dmlx_enc_set_buf(enc, ec, eng->b_q, 0, 0);
+        dmlx_enc_set_buf(enc, ec, eng->b_k, 0, 1);
+        dmlx_enc_set_buf(enc, ec, eng->b_v, 0, 2);
+        dmlx_enc_set_buf(enc, ec, lb->kv.k_data, 0, 3);
+        dmlx_enc_set_buf(enc, ec, lb->kv.k_meta, 0, 4);
+        dmlx_enc_set_buf(enc, ec, lb->kv.v_data, 0, 5);
+        dmlx_enc_set_buf(enc, ec, lb->kv.v_meta, 0, 6);
+        dmlx_enc_set_bytes(enc, ec, &nh, sizeof(nh), 7);
+        dmlx_enc_set_bytes(enc, ec, &nkv, sizeof(nkv), 8);
+        dmlx_enc_set_bytes(enc, ec, &hd, sizeof(hd), 9);
+        dmlx_enc_set_bytes(enc, ec, &lb->kv.kv_cap, sizeof(lb->kv.kv_cap), 10);
+        dmlx_enc_set_bytes(enc, ec, &start_pos, sizeof(start_pos), 11);
+        dmlx_enc_set_bytes(enc, ec, &lb->rope_theta, sizeof(lb->rope_theta), 12);
+        dmlx_enc_set_bytes(enc, ec, &eng->rms_norm_eps, sizeof(float), 13);
+        dmlx_enc_set_bytes(enc, ec, &eng->qk_scale_factor, sizeof(float), 14);
+        [enc dispatchThreads:MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n_tokens, 1)
+            threadsPerThreadgroup:MTLSizeMake((NSUInteger)(nh + nkv), 1, 1)];
+    } else {
+        dmlx_enc_set_pso(enc, ec, eng->pso_qk_rope_only);
+        dmlx_enc_set_buf(enc, ec, eng->b_q, 0, 0);
+        dmlx_enc_set_buf(enc, ec, eng->b_k, 0, 1);
+        dmlx_enc_set_bytes(enc, ec, &nh, sizeof(nh), 2);
+        dmlx_enc_set_bytes(enc, ec, &nkv, sizeof(nkv), 3);
+        dmlx_enc_set_bytes(enc, ec, &hd, sizeof(hd), 4);
+        dmlx_enc_set_bytes(enc, ec, &start_pos, sizeof(start_pos), 5);
+        dmlx_enc_set_bytes(enc, ec, &lb->rope_theta, sizeof(lb->rope_theta), 6);
+        dmlx_enc_set_bytes(enc, ec, &eng->rms_norm_eps, sizeof(float), 7);
+        dmlx_enc_set_bytes(enc, ec, &eng->qk_scale_factor, sizeof(float), 8);
+        [enc dispatchThreads:MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n_tokens, 1)
+            threadsPerThreadgroup:MTLSizeMake((NSUInteger)(nh + nkv), 1, 1)];
+        dmlx_kv_encode_write(enc, ec, &eng->kv_psos, &lb->kv, eng->b_k, eng->b_v, nkv, hd, start_pos, n_tokens);
+    }
+
+    if (use_prefill_attn_mma) {
+        DmlxPrefillAttnDesc ad;
+        memset(&ad, 0, sizeof(ad));
+        ad.q_buf = (__bridge void *)eng->b_q_bf16;
+        ad.k_slab = (__bridge void *)lb->kv.k_data;
+        ad.v_slab = (__bridge void *)lb->kv.v_data;
+        ad.out_buf = (__bridge void *)eng->b_attn_bf16;
+        ad.gate_buf = (__bridge void *)eng->b_gate;
+        ad.gate_row_stride = (uint32_t)(nh * hd);
+        ad.gate_head_stride = (uint32_t)hd;
+        ad.gate_head_offset = 0u;
+        ad.S = (uint32_t)n_tokens;
+        ad.old_kv_len = (uint32_t)start_pos;
+        ad.kv_cap = (uint32_t)lb->kv.kv_cap;
+        ad.n_heads = (uint32_t)nh;
+        ad.n_kv_heads = (uint32_t)nkv;
+        ad.head_dim = (uint32_t)hd;
+        ad.sliding_window = lb->is_sliding ? (uint32_t)eng->sliding_window : 0u;
+        ad.out_is_f16 = use_f16_prefill;
+        if (dmlx_prefill_attn_encode(eng->prefill_attn, (__bridge void *)enc, &ad) != 0) return -1;
+        dmlx_enc_cache_reset(ec);
+    } else {
+        dmlx_kv_encode_flash_split(enc, ec, &eng->kv_psos, &lb->kv,
+            eng->b_q, eng->b_fd_o, eng->b_fd_ml,
+            nh, nkv, hd, start_pos, eng->sliding_window, attn_scale, n_tokens);
+        dmlx_enc_set_pso(enc, ec, eng->pso_flash_merge_gate);
+        dmlx_enc_set_buf(enc, ec, eng->b_fd_o, 0, 0);
+        dmlx_enc_set_buf(enc, ec, eng->b_fd_ml, 0, 1);
+        dmlx_enc_set_buf(enc, ec, eng->b_gate, 0, 2);
+        dmlx_enc_set_buf(enc, ec, eng->b_attn_f32, 0, 3);
+        dmlx_enc_set_buf(enc, ec, eng->b_attn_bf16, 0, 4);
+        dmlx_enc_set_bytes(enc, ec, &nh, sizeof(nh), 5);
+        dmlx_enc_set_bytes(enc, ec, &hd, sizeof(hd), 6);
+        dmlx_enc_set_bytes(enc, ec, &use_f16_prefill, sizeof(use_f16_prefill), 7);
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nh, (NSUInteger)n_tokens, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    }
+
+    encode_linear(enc, ec, eng, eng->b_attn_f32, eng->b_attn_bf16, &lb->o_proj, eng->b_proj_out, n_tokens, use_f16_prefill);
+    int32_t next_cent_1 = 1;
+    int32_t out_bf16_for_ane = 0;
+    dmlx_enc_set_pso(enc, ec, eng->pso_post_add_next_norm);
+    dmlx_enc_set_buf(enc, ec, h_buf, 0, 0);
+    dmlx_enc_set_buf(enc, ec, eng->b_proj_out, 0, 1);
+    dmlx_enc_set_buf(enc, ec, lb->post_attn_ln, 0, 2);
+    dmlx_enc_set_buf(enc, ec, lb->pre_ffn_ln, 0, 3);
+    dmlx_enc_set_buf(enc, ec, h_buf, 0, 4);
+    dmlx_enc_set_buf(enc, ec, eng->b_norm_f32, 0, 5);
+    dmlx_enc_set_buf(enc, ec, eng->b_norm_bf16, 0, 6);
+    dmlx_enc_set_bytes(enc, ec, &H, sizeof(H), 7);
+    dmlx_enc_set_bytes(enc, ec, &eng->post_norm_eps, sizeof(float), 8);
+    dmlx_enc_set_bytes(enc, ec, &eng->rms_norm_eps, sizeof(float), 9);
+    dmlx_enc_set_bytes(enc, ec, &next_cent_1, sizeof(next_cent_1), 10);
+    dmlx_enc_set_bytes(enc, ec, &out_bf16_for_ane, sizeof(out_bf16_for_ane), 11);
+    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_tokens, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(norm_tg, 1, 1)];
+    return 0;
+}
+
+static void encode_muse_embed_and_ln0(
+    id<MTLComputeCommandEncoder> enc,
+    DmlxEncoderCache *ec,
+    MuseGlimmerNativeEngine *eng,
+    size_t tok_off_bytes,
+    id<MTLBuffer> h_dst,
+    int32_t n_tokens,
+    NSUInteger norm_tg,
+    int32_t use_f16_prefill)
+{
+    const int32_t H = eng->hidden_size;
+    const int32_t V = eng->vocab_size;
+    if (eng->embed_tokens.weight_kind == MUSE_WEIGHT_Q4) {
+        int32_t gs = eng->embed_tokens.group_size;
+        dmlx_enc_set_pso(enc, ec, eng->pso_embed_q4);
+        dmlx_enc_set_buf(enc, ec, eng->b_token_ids, tok_off_bytes, 0);
+        dmlx_enc_set_buf(enc, ec, eng->embed_tokens.w.buf, eng->embed_tokens.w.offset, 1);
+        dmlx_enc_set_buf(enc, ec, eng->embed_tokens.scales.buf, eng->embed_tokens.scales.offset, 2);
+        dmlx_enc_set_buf(enc, ec, eng->embed_tokens.biases.buf, eng->embed_tokens.biases.offset, 3);
+        dmlx_enc_set_buf(enc, ec, h_dst, 0, 4);
+        dmlx_enc_set_bytes(enc, ec, &H, sizeof(H), 5);
+        dmlx_enc_set_bytes(enc, ec, &V, sizeof(V), 6);
+        dmlx_enc_set_bytes(enc, ec, &gs, sizeof(gs), 7);
+        dmlx_enc_set_bytes(enc, ec, &eng->rms_norm_eps, sizeof(float), 8);
+    } else if (eng->embed_tokens.weight_kind == MUSE_WEIGHT_BF16) {
+        dmlx_enc_set_pso(enc, ec, eng->pso_embed_bf16);
+        dmlx_enc_set_buf(enc, ec, eng->b_token_ids, tok_off_bytes, 0);
+        dmlx_enc_set_buf(enc, ec, eng->embed_tokens.w.buf, eng->embed_tokens.w.offset, 1);
+        dmlx_enc_set_buf(enc, ec, h_dst, 0, 2);
+        dmlx_enc_set_bytes(enc, ec, &H, sizeof(H), 3);
+        dmlx_enc_set_bytes(enc, ec, &V, sizeof(V), 4);
+        dmlx_enc_set_bytes(enc, ec, &eng->rms_norm_eps, sizeof(float), 5);
+    } else {
+        dmlx_enc_set_pso(enc, ec, eng->pso_embed_f32);
+        dmlx_enc_set_buf(enc, ec, eng->b_token_ids, tok_off_bytes, 0);
+        dmlx_enc_set_buf(enc, ec, eng->embed_tokens.w.buf, eng->embed_tokens.w.offset, 1);
+        dmlx_enc_set_buf(enc, ec, h_dst, 0, 2);
+        dmlx_enc_set_bytes(enc, ec, &H, sizeof(H), 3);
+        dmlx_enc_set_bytes(enc, ec, &V, sizeof(V), 4);
+        dmlx_enc_set_bytes(enc, ec, &eng->rms_norm_eps, sizeof(float), 5);
+    }
+    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_tokens, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(norm_tg, 1, 1)];
+
+    dmlx_enc_set_pso(enc, ec, eng->pso_centered_rms);
+    dmlx_enc_set_buf(enc, ec, h_dst, 0, 0);
+    dmlx_enc_set_buf(enc, ec, eng->layers[0].input_ln, 0, 1);
+    dmlx_enc_set_buf(enc, ec, eng->b_norm_f32, 0, 2);
+    dmlx_enc_set_buf(enc, ec, eng->b_norm_bf16, 0, 3);
+    dmlx_enc_set_bytes(enc, ec, &H, sizeof(H), 4);
+    dmlx_enc_set_bytes(enc, ec, &eng->rms_norm_eps, sizeof(float), 5);
+    dmlx_enc_set_bytes(enc, ec, &use_f16_prefill, sizeof(use_f16_prefill), 6);
+    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_tokens, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(norm_tg, 1, 1)];
+}
+
+int muse_glimmer_native_prefill_ane(
+    MuseGlimmerNativeEngine *eng,
+    void *ane_ffn_raw,
+    const uint32_t *token_ids,
+    int32_t n_tokens,
+    int32_t start_pos,
+    int32_t compute_logits,
+    float *out_logits_f32,
+    int32_t *out_argmax_ids)
+{
+    AneSplit *ane = (AneSplit *)ane_ffn_raw;
+    if (!eng || !ane || !token_ids || n_tokens < 2 || n_tokens > 2 * MUSE_MAX_PREFILL_TOKENS) return -1;
+    if (!eng->embed_tokens.w.buf || ane_split_failed(ane) != 0) return -1;
+    const int32_t na = n_tokens / 2;
+    const int32_t nb = n_tokens - na;
+    if (na > MUSE_MAX_PREFILL_TOKENS || nb > MUSE_MAX_PREFILL_TOKENS) return -1;
+
+    int kv_rc = ensure_kv_cap(eng, start_pos, n_tokens);
+    if (kv_rc != 0) return kv_rc;
+
+    @autoreleasepool {
+        const int32_t H = eng->hidden_size;
+        const int32_t V = eng->vocab_size;
+        for (int h = 0; h < 2; ++h) {
+            if (!eng->b_ane_h[h]) {
+                eng->b_ane_h[h] = [eng->dev newBufferWithLength:(size_t)MUSE_MAX_PREFILL_TOKENS * (size_t)H * sizeof(float)
+                                                       options:MTLResourceStorageModePrivate];
+                if (!eng->b_ane_h[h]) return -2;
+            }
+        }
+        NSUInteger norm_tg = 256;
+        while (norm_tg > (NSUInteger)H && norm_tg > 32) norm_tg >>= 1;
+        const int32_t use_f16_prefill =
+            (eng->prefill_gemm != NULL && dmlx_rt_prefill_gemm64_enabled() &&
+             (H & 63) == 0 && (eng->intermediate_size & 63) == 0 &&
+             ((eng->num_heads * eng->head_dim) & 63) == 0 &&
+             eng->layers[0].q_proj.weight_kind == MUSE_WEIGHT_Q4 &&
+             eng->layers[0].q_proj.group_size == 64) ? 1 : 0;
+
+        // Copy both halves once into disjoint slices of b_token_ids to avoid CPU/GPU races.
+        memcpy(eng->b_token_ids.contents, token_ids, (size_t)n_tokens * sizeof(uint32_t));
+
+        id<MTLBuffer> ane_y[2] = {
+            (__bridge id<MTLBuffer>)ane_split_output_buf(ane, 0),
+            (__bridge id<MTLBuffer>)ane_split_output_buf(ane, 1),
+        };
+        id<MTLBuffer> ane_tx[2] = {
+            (__bridge id<MTLBuffer>)ane_split_tx_buf(ane, 0),
+            (__bridge id<MTLBuffer>)ane_split_tx_buf(ane, 1),
+        };
+        const uint32_t y_stride[2] = {
+            ane_split_output_stride(ane, 0),
+            ane_split_output_stride(ane, 1),
+        };
+
+        // Layer 0 Half 0: Embed + Attn + prepare(L0, set0) + pack(half0) -> ANE queue
+        {
+            id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            DmlxEncoderCache ec;
+            dmlx_enc_cache_reset(&ec);
+            encode_muse_embed_and_ln0(enc, &ec, eng, 0, eng->b_ane_h[0], na, norm_tg, use_f16_prefill);
+            if (encode_muse_ane_attn_sublayer(enc, &ec, eng, 0, eng->b_ane_h[0], na, start_pos, norm_tg, use_f16_prefill) != 0) {
+                [enc endEncoding];
+                return -1;
+            }
+            [enc endEncoding];
+            if (ane_split_prepare(ane, 0, 0, (__bridge void *)cb) != 0) return -1;
+            if (ane_split_pack_buf(ane, 0, (__bridge void *)eng->b_norm_bf16, 0, na, (__bridge void *)cb) != 0) return -1;
+            [cb commit];
+            if (ane_split_queue(ane, 0, 0, na) != 0) return -1;
+        }
+
+        // Layer 0 Half 1: Embed + Attn + pack(half1) -> ANE queue (overlaps with Half 0 ANE FFN)
+        {
+            id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            DmlxEncoderCache ec;
+            dmlx_enc_cache_reset(&ec);
+            encode_muse_embed_and_ln0(enc, &ec, eng, (size_t)na * sizeof(uint32_t), eng->b_ane_h[1], nb, norm_tg, use_f16_prefill);
+            if (encode_muse_ane_attn_sublayer(enc, &ec, eng, 0, eng->b_ane_h[1], nb, start_pos + na, norm_tg, use_f16_prefill) != 0) {
+                [enc endEncoding];
+                return -1;
+            }
+            [enc endEncoding];
+            if (ane_split_pack_buf(ane, 1, (__bridge void *)eng->b_norm_bf16, 0, nb, (__bridge void *)cb) != 0) return -1;
+            [cb commit];
+            if (ane_split_queue(ane, 1, 0, nb) != 0) return -1;
+        }
+
+        BOOL applied_softcap = NO;
+        for (int li = 0; li < eng->num_layers; ++li) {
+            const BOOL has_next = (li + 1 < eng->num_layers);
+            const int nxt_set = (li + 1) & 1;
+            id<MTLBuffer> next_w = has_next ? eng->layers[li + 1].input_ln : eng->final_norm;
+            int32_t next_cent = has_next ? 1 : 0;
+            int32_t next_f16 = has_next ? use_f16_prefill : 0;
+
+            // Half 0 join + Layer li+1 Half 0 Attn + prepare(li+1, nxt_set) + pack(half0)
+            {
+                id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+                if (ane_split_encode_wait(ane, 0, (__bridge void *)cb) != 0) return -1;
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                DmlxEncoderCache ec;
+                dmlx_enc_cache_reset(&ec);
+                dmlx_enc_set_pso(enc, &ec, eng->pso_ane_join_post_next);
+                dmlx_enc_set_buf(enc, &ec, eng->b_ane_h[0], 0, 0);
+                dmlx_enc_set_buf(enc, &ec, ane_y[0], 0, 1);
+                dmlx_enc_set_buf(enc, &ec, ane_tx[0], 0, 2);
+                dmlx_enc_set_buf(enc, &ec, eng->layers[li].post_ffn_ln, 0, 3);
+                dmlx_enc_set_buf(enc, &ec, next_w, 0, 4);
+                dmlx_enc_set_buf(enc, &ec, eng->b_ane_h[0], 0, 5);
+                dmlx_enc_set_buf(enc, &ec, eng->b_norm_f32, 0, 6);
+                dmlx_enc_set_buf(enc, &ec, eng->b_norm_bf16, 0, 7);
+                dmlx_enc_set_bytes(enc, &ec, &H, sizeof(H), 8);
+                dmlx_enc_set_bytes(enc, &ec, &y_stride[0], sizeof(uint32_t), 9);
+                dmlx_enc_set_bytes(enc, &ec, &eng->post_norm_eps, sizeof(float), 10);
+                dmlx_enc_set_bytes(enc, &ec, &eng->rms_norm_eps, sizeof(float), 11);
+                dmlx_enc_set_bytes(enc, &ec, &next_cent, sizeof(next_cent), 12);
+                dmlx_enc_set_bytes(enc, &ec, &next_f16, sizeof(next_f16), 13);
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)na, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(norm_tg, 1, 1)];
+                if (has_next) {
+                    if (encode_muse_ane_attn_sublayer(enc, &ec, eng, li + 1, eng->b_ane_h[0], na, start_pos, norm_tg, use_f16_prefill) != 0) {
+                        [enc endEncoding];
+                        return -1;
+                    }
+                    [enc endEncoding];
+                    if (ane_split_prepare(ane, li + 1, nxt_set, (__bridge void *)cb) != 0) return -1;
+                    if (ane_split_pack_buf(ane, 0, (__bridge void *)eng->b_norm_bf16, 0, na, (__bridge void *)cb) != 0) return -1;
+                    [cb commit];
+                    if (ane_split_queue(ane, 0, nxt_set, na) != 0) return -1;
+                } else {
+                    [enc endEncoding];
+                    [cb commit];
+                }
+            }
+
+            // Half 1 join + Layer li+1 Half 1 Attn (or final lm_head + argmax)
+            {
+                id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+                if (ane_split_encode_wait(ane, 1, (__bridge void *)cb) != 0) return -1;
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                DmlxEncoderCache ec;
+                dmlx_enc_cache_reset(&ec);
+                dmlx_enc_set_pso(enc, &ec, eng->pso_ane_join_post_next);
+                dmlx_enc_set_buf(enc, &ec, eng->b_ane_h[1], 0, 0);
+                dmlx_enc_set_buf(enc, &ec, ane_y[1], 0, 1);
+                dmlx_enc_set_buf(enc, &ec, ane_tx[1], 0, 2);
+                dmlx_enc_set_buf(enc, &ec, eng->layers[li].post_ffn_ln, 0, 3);
+                dmlx_enc_set_buf(enc, &ec, next_w, 0, 4);
+                dmlx_enc_set_buf(enc, &ec, eng->b_ane_h[1], 0, 5);
+                dmlx_enc_set_buf(enc, &ec, eng->b_norm_f32, 0, 6);
+                dmlx_enc_set_buf(enc, &ec, eng->b_norm_bf16, 0, 7);
+                dmlx_enc_set_bytes(enc, &ec, &H, sizeof(H), 8);
+                dmlx_enc_set_bytes(enc, &ec, &y_stride[1], sizeof(uint32_t), 9);
+                dmlx_enc_set_bytes(enc, &ec, &eng->post_norm_eps, sizeof(float), 10);
+                dmlx_enc_set_bytes(enc, &ec, &eng->rms_norm_eps, sizeof(float), 11);
+                dmlx_enc_set_bytes(enc, &ec, &next_cent, sizeof(next_cent), 12);
+                dmlx_enc_set_bytes(enc, &ec, &next_f16, sizeof(next_f16), 13);
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nb, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(norm_tg, 1, 1)];
+                if (has_next) {
+                    if (encode_muse_ane_attn_sublayer(enc, &ec, eng, li + 1, eng->b_ane_h[1], nb, start_pos + na, norm_tg, use_f16_prefill) != 0) {
+                        [enc endEncoding];
+                        return -1;
+                    }
+                    [enc endEncoding];
+                    if (ane_split_pack_buf(ane, 1, (__bridge void *)eng->b_norm_bf16, 0, nb, (__bridge void *)cb) != 0) return -1;
+                    [cb commit];
+                    if (ane_split_queue(ane, 1, nxt_set, nb) != 0) return -1;
+                } else {
+                    if (compute_logits) {
+                        const size_t last_row = (size_t)(nb - 1);
+                        encode_linear_off(enc, &ec, eng,
+                                          eng->b_norm_f32, last_row * (size_t)H * sizeof(float),
+                                          eng->b_norm_bf16, last_row * (size_t)H * sizeof(uint16_t),
+                                          &eng->lm_head, eng->b_logits, 1, 0);
+                        int32_t logit_total = V;
+                        if (eng->final_logit_softcap > 0.0f && out_logits_f32) {
+                            float folded_mult = 1.0f;
+                            dmlx_enc_set_pso(enc, &ec, eng->pso_logit_tail);
+                            dmlx_enc_set_buf(enc, &ec, eng->b_logits, 0, 0);
+                            dmlx_enc_set_bytes(enc, &ec, &logit_total, sizeof(logit_total), 1);
+                            dmlx_enc_set_bytes(enc, &ec, &folded_mult, sizeof(float), 2);
+                            dmlx_enc_set_bytes(enc, &ec, &eng->final_logit_softcap, sizeof(float), 3);
+                            [enc dispatchThreads:MTLSizeMake((NSUInteger)logit_total, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                            applied_softcap = YES;
+                        }
+                        if (out_argmax_ids) {
+                            uint32_t v_u32 = (uint32_t)V;
+                            dmlx_enc_set_pso(enc, &ec, eng->pso_argmax_part);
+                            dmlx_enc_set_buf(enc, &ec, eng->b_logits, 0, 0);
+                            dmlx_enc_set_buf(enc, &ec, eng->b_argmax_val, 0, 1);
+                            dmlx_enc_set_buf(enc, &ec, eng->b_argmax_idx, 0, 2);
+                            dmlx_enc_set_bytes(enc, &ec, &v_u32, sizeof(v_u32), 3);
+                            [enc dispatchThreadgroups:MTLSizeMake(MUSE_ARGMAX_SHARDS, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                            dmlx_enc_set_pso(enc, &ec, eng->pso_argmax_reduce);
+                            dmlx_enc_set_buf(enc, &ec, eng->b_argmax_val, 0, 0);
+                            dmlx_enc_set_buf(enc, &ec, eng->b_argmax_idx, 0, 1);
+                            dmlx_enc_set_buf(enc, &ec, eng->b_argmax_out, 0, 2);
+                            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        }
+                    }
+                    [enc endEncoding];
+                    if (dmlx_commit_and_wait(cb, "muse_glimmer_prefill_ane") != 0) {
+                        eng->last_logits_rows = 0;
+                        return -3;
+                    }
+                }
+            }
+        }
+
+        if (ane_split_failed(ane) != 0) return -1;
+        if (compute_logits) {
+            eng->last_logits_rows = 1;
+            eng->last_logits_softcapped = applied_softcap ? 1 : 0;
+            if (out_logits_f32) {
+                memcpy(out_logits_f32, eng->b_logits.contents, (size_t)V * sizeof(float));
+            }
+            if (out_argmax_ids) {
+                *out_argmax_ids = ((const int32_t *)eng->b_argmax_out.contents)[0];
+            }
+        }
+        return 0;
+    }
 }
 
 int muse_glimmer_native_read_logits_row(

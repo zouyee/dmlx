@@ -143,6 +143,22 @@ int muse_glimmer_native_forward_ids_ex(
     float *out_taps_f32
 );
 
+/// Two-half GPU+ANE overlapped prefill chunk (`256 <= n_tokens <= 1024`,
+/// `ane_ffn` created by `ane_split_create_dims` with `H = hidden_size`,
+/// `I = intermediate_size`, `max_rows >= 512`).
+/// Runs Attention/O-proj/Norm on GPU overlapped with SwiGLU FFN on ANE.
+/// Returns 0 on success, non-zero on error (caller should fall back to GPU).
+int muse_glimmer_native_prefill_ane(
+    MuseGlimmerNativeEngine *eng,
+    void *ane_ffn,
+    const uint32_t *token_ids,
+    int32_t n_tokens,
+    int32_t start_pos,
+    int32_t compute_logits,
+    float *out_logits_f32,
+    int32_t *out_argmax_ids
+);
+
 /// Lazily read one row (`0 <= row_idx < last_logits_rows`) from the engine's
 /// shared `b_logits` buffer after a forward call that passed `out_logits_f32 == NULL`.
 /// Applies `final_logit_softcap` on the fly if the forward skipped GPU softcap.

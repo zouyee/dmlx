@@ -109,6 +109,16 @@ pub const c_api = struct {
         out_hidden_f32: ?[*]f32,
         out_taps_f32: ?[*]f32,
     ) i32;
+    pub extern "c" fn muse_glimmer_native_prefill_ane(
+        eng: *OpaqueHandle,
+        ane_ffn: *anyopaque,
+        token_ids: [*]const u32,
+        n_tokens: i32,
+        start_pos: i32,
+        compute_logits: i32,
+        out_logits_f32: ?[*]f32,
+        out_argmax_ids: ?[*]i32,
+    ) i32;
     pub extern "c" fn muse_glimmer_native_read_logits_row(
         eng: *OpaqueHandle,
         row_idx: i32,

@@ -11,6 +11,7 @@
 const std = @import("std");
 const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
+const ane_split_mod = @import("../../metal_infer/ane_split.zig");
 const muse_nv = @import("../../metal_infer/muse_glimmer_verify.zig").c_api;
 const config_mod = @import("config.zig");
 const native_spec = @import("../common/native_speculative.zig");
@@ -97,6 +98,8 @@ pub const MuseGlimmerNativeRunner = struct {
     lm_head: ?NativeLinear,
     layers: []NativeLayerWeights,
     eng: *muse_nv.OpaqueHandle,
+    ane_ffn: ?*ane_split_mod.AneSplit = null,
+    ane_ffn_tried: bool = false,
     full_attn_kv_bits: u8,
     pos: i32,
     spec: native_spec.NativeSpecPlanner,
@@ -248,6 +251,7 @@ pub const MuseGlimmerNativeRunner = struct {
 
     pub fn deinit(self: *MuseGlimmerNativeRunner) void {
         self.spec.deinit();
+        if (self.ane_ffn) |ane| ane_split_mod.ane_split_destroy(ane);
         muse_nv.muse_glimmer_native_destroy(self.eng);
         for (self.layers) |*l| l.deinit(&self.rt);
         self.allocator.free(self.layers);
@@ -283,6 +287,80 @@ pub const MuseGlimmerNativeRunner = struct {
         self.pos = 0;
     }
 
+    fn ensureAneFfn(self: *MuseGlimmerNativeRunner) ?*ane_split_mod.AneSplit {
+        if (self.ane_ffn) |ane| return ane;
+        if (self.ane_ffn_tried or !runtime_config.anePrefillEnabled()) return null;
+        self.ane_ffn_tried = true;
+
+        const h: u32 = @intCast(self.cfg.text.hidden_size);
+        const inter: u32 = @intCast(self.cfg.text.intermediate_size);
+        if (h < 512 or h > 10240 or (h % 512) != 0) return null;
+        if (inter < 512 or inter > 20480 or (inter % 512) != 0) return null;
+        for (self.layers) |*l| {
+            if (l.mlp_gate_proj.weight_kind != @intFromEnum(muse_nv.MuseWeightKind.q4) or
+                l.mlp_up_proj.weight_kind != @intFromEnum(muse_nv.MuseWeightKind.q4) or
+                l.mlp_down_proj.weight_kind != @intFromEnum(muse_nv.MuseWeightKind.q4) or
+                l.mlp_gate_proj.group_size != 64)
+            {
+                return null;
+            }
+        }
+
+        const n = self.layers.len;
+        const gv = self.allocator.alloc(ane_split_mod.DmlxAneQ4View, n) catch return null;
+        defer self.allocator.free(gv);
+        const uv = self.allocator.alloc(ane_split_mod.DmlxAneQ4View, n) catch return null;
+        defer self.allocator.free(uv);
+        const dv = self.allocator.alloc(ane_split_mod.DmlxAneQ4View, n) catch return null;
+        defer self.allocator.free(dv);
+
+        for (self.layers, 0..) |*l, i| {
+            gv[i] = .{
+                .w_ptr = l.mlp_gate_proj.w.constPtr(),
+                .w_nbytes = l.mlp_gate_proj.w.nbytes(),
+                .scales_ptr = l.mlp_gate_proj.scales.constPtr(),
+                .scales_nbytes = l.mlp_gate_proj.scales.nbytes(),
+                .biases_ptr = l.mlp_gate_proj.biases.constPtr(),
+                .biases_nbytes = l.mlp_gate_proj.biases.nbytes(),
+            };
+            uv[i] = .{
+                .w_ptr = l.mlp_up_proj.w.constPtr(),
+                .w_nbytes = l.mlp_up_proj.w.nbytes(),
+                .scales_ptr = l.mlp_up_proj.scales.constPtr(),
+                .scales_nbytes = l.mlp_up_proj.scales.nbytes(),
+                .biases_ptr = l.mlp_up_proj.biases.constPtr(),
+                .biases_nbytes = l.mlp_up_proj.biases.nbytes(),
+            };
+            dv[i] = .{
+                .w_ptr = l.mlp_down_proj.w.constPtr(),
+                .w_nbytes = l.mlp_down_proj.w.nbytes(),
+                .scales_ptr = l.mlp_down_proj.scales.constPtr(),
+                .scales_nbytes = l.mlp_down_proj.scales.nbytes(),
+                .biases_ptr = l.mlp_down_proj.biases.constPtr(),
+                .biases_nbytes = l.mlp_down_proj.biases.nbytes(),
+            };
+        }
+
+        // 4 buckets (128, 256, 384, 512) -> 2-half max chunk 1024 tokens, fast first-time compile.
+        self.ane_ffn = ane_split_mod.ane_split_create_dims(
+            gv.ptr,
+            uv.ptr,
+            dv.ptr,
+            @intCast(n),
+            h,
+            inter,
+            128,
+            128,
+            4,
+            null,
+            0,
+        );
+        if (self.ane_ffn != null) {
+            std.log.info("[muse_glimmer] 2-half shared ANE FFN prefill enabled (H={d}, I={d}, max_chunk=1024)", .{ h, inter });
+        }
+        return self.ane_ffn;
+    }
+
     pub fn forwardTokens(self: *MuseGlimmerNativeRunner, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
         if (tokens.len == 0) return error.EmptyTokens;
         if (out_logits_f32) |dst| {
@@ -292,9 +370,34 @@ pub const MuseGlimmerNativeRunner = struct {
 
         var argmax_id: i32 = 0;
         const prefill_chunk = effectivePrefillChunk();
+        const ane_opt = if (tokens.len >= 256) self.ensureAneFfn() else null;
         var offset: usize = 0;
         while (offset < tokens.len) {
-            const chunk_len = @min(prefill_chunk, tokens.len - offset);
+            const rem = tokens.len - offset;
+            if (ane_opt) |ane| {
+                if (rem >= 256 and ane_split_mod.ane_split_failed(ane) == 0) {
+                    const ane_chunk = @min(@as(usize, 1024), rem);
+                    const is_last = (offset + ane_chunk == tokens.len);
+                    const out_logits_ptr: ?[*]f32 = if (is_last and out_logits_f32 != null) out_logits_f32.?.ptr else null;
+                    const out_argmax_ptr: ?[*]i32 = if (is_last) @ptrCast(&argmax_id) else null;
+                    if (muse_nv.muse_glimmer_native_prefill_ane(
+                        self.eng,
+                        ane,
+                        tokens[offset..].ptr,
+                        @intCast(ane_chunk),
+                        self.pos,
+                        if (is_last) 1 else 0,
+                        out_logits_ptr,
+                        out_argmax_ptr,
+                    ) == 0) {
+                        self.pos += @intCast(ane_chunk);
+                        offset += ane_chunk;
+                        continue;
+                    }
+                }
+            }
+
+            const chunk_len = @min(prefill_chunk, rem);
             const is_last = (offset + chunk_len == tokens.len);
             const out_logits_ptr: ?[*]f32 = if (is_last and out_logits_f32 != null) out_logits_f32.?.ptr else null;
             const out_argmax_ptr: ?[*]i32 = if (is_last) @ptrCast(&argmax_id) else null;
