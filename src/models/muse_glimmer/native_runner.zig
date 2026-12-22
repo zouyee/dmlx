@@ -308,7 +308,6 @@ pub const MuseGlimmerNativeRunner = struct {
 
         const vocab: usize = self.cfg.text.vocab_size;
         const h: usize = self.cfg.text.hidden_size;
-        const norm_embed = std.c.getenv("DMLX_MUSE_DF2_NORM_EMBED") != null;
         const embed_bf16 = try self.allocator.alloc(u16, vocab * h);
         errdefer self.allocator.free(embed_bf16);
         {
@@ -317,7 +316,6 @@ pub const MuseGlimmerNativeRunner = struct {
                 r: *const MuseGlimmerNativeRunner,
                 dst: []u16,
                 h: usize,
-                apply_norm: bool,
                 start: usize,
                 end: usize,
                 fn run(ctx: *@This()) void {
@@ -325,7 +323,7 @@ pub const MuseGlimmerNativeRunner = struct {
                     const row = row_f32[0..ctx.h];
                     var tid: usize = ctx.start;
                     while (tid < ctx.end) : (tid += 1) {
-                        ctx.r.lookupEmbedF32(@intCast(tid), row, ctx.apply_norm);
+                        ctx.r.lookupEmbedF32(@intCast(tid), row, false);
                         const dst_row = ctx.dst[tid * ctx.h .. (tid + 1) * ctx.h];
                         for (row, 0..) |v, c| {
                             const bits: u32 = @bitCast(v);
@@ -340,7 +338,7 @@ pub const MuseGlimmerNativeRunner = struct {
             for (0..n_workers) |wi| {
                 const st_row = @min(wi * stride, vocab);
                 const en_row = @min(st_row + stride, vocab);
-                ctxs[wi] = .{ .r = self, .dst = embed_bf16, .h = h, .apply_norm = norm_embed, .start = st_row, .end = en_row };
+                ctxs[wi] = .{ .r = self, .dst = embed_bf16, .h = h, .start = st_row, .end = en_row };
                 if (wi > 0 and st_row < en_row) {
                     threads[wi] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[wi]}) catch null;
                 }
@@ -369,13 +367,9 @@ pub const MuseGlimmerNativeRunner = struct {
         });
         errdefer df2.deinit();
 
-        const tap_shift: i32 = if (std.c.getenv("DMLX_MUSE_TAP_SHIFT")) |raw|
-            std.fmt.parseInt(i32, std.mem.span(raw), 10) catch 0
-        else
-            0;
         var tap_layers: [5]i32 = @splat(0);
         for (0..df2.cfg.target_layer_count) |ti| {
-            tap_layers[ti] = @as(i32, @intCast(df2.cfg.target_layer_ids[ti])) + tap_shift;
+            tap_layers[ti] = @intCast(df2.cfg.target_layer_ids[ti]);
         }
         if (muse_nv.muse_glimmer_native_set_tap_layers(self.eng, &tap_layers, @intCast(df2.cfg.target_layer_count)) != 0) {
             return error.MuseTapInitFailed;
