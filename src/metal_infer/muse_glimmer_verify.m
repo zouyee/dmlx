@@ -2160,6 +2160,37 @@ static MuseLinearBuf wrap_linear(id<MTLDevice> dev, MuseLinearView lv, NSMutable
     return lb;
 }
 
+// Single source of truth for Muse Glimmer verify vs prefill dispatch mode.
+// Eliminates scattered `n_tokens >= 16` / `< 16` / `<= 16` threshold drift.
+typedef struct {
+    BOOL is_prefill_batch;
+    BOOL use_prefill_gemm;
+    int32_t use_f16_act;
+    BOOL can_prefill_attn;
+} MuseDispatchPlan;
+
+static inline MuseDispatchPlan muse_resolve_dispatch_plan(const MuseGlimmerNativeEngine *eng, int32_t n_tokens) {
+    const int32_t H = eng->hidden_size;
+    const int32_t I = eng->intermediate_size;
+    const int32_t nh = eng->num_heads;
+    const int32_t nkv = eng->num_kv_heads;
+    const int32_t hd = eng->head_dim;
+    const BOOL is_pf = (n_tokens > MUSE_MAX_LOGITS_TOKENS);
+    const BOOL pf_gemm_ready = (eng->prefill_gemm != NULL && dmlx_rt_prefill_gemm64_enabled());
+    const BOOL is_q4_g64 = (eng->num_layers > 0 &&
+                            eng->layers[0].q_proj.weight_kind == MUSE_WEIGHT_Q4 &&
+                            eng->layers[0].q_proj.group_size == 64);
+    const BOOL dims_64 = ((H & 63) == 0 && (I & 63) == 0 && ((nh * hd) & 63) == 0);
+    const BOOL dims_verify_mma = ((H & 127) == 0 && (I & 127) == 0 && ((nh * hd) & 127) == 0 && ((nkv * hd) & 31) == 0);
+    MuseDispatchPlan p;
+    p.is_prefill_batch = is_pf;
+    p.use_prefill_gemm = (is_pf && pf_gemm_ready);
+    p.use_f16_act = (is_q4_g64 && dims_64 &&
+                     (p.use_prefill_gemm || (!is_pf && n_tokens >= 2 && dims_verify_mma))) ? 1 : 0;
+    p.can_prefill_attn = (p.use_prefill_gemm && eng->prefill_attn != NULL && (hd == 128 || hd == 256));
+    return p;
+}
+
 static void encode_linear_off(
     id<MTLComputeCommandEncoder> enc,
     DmlxEncoderCache *ec,
@@ -2175,9 +2206,9 @@ static void encode_linear_off(
 {
     int32_t K = lin->k;
     int32_t N = lin->n;
+    const MuseDispatchPlan plan = muse_resolve_dispatch_plan(eng, n_tokens);
     if (lin->weight_kind == MUSE_WEIGHT_Q4) {
-        if (n_tokens >= 16 && (K & 63) == 0 && lin->group_size == 64 &&
-            eng->prefill_gemm && dmlx_rt_prefill_gemm64_enabled()) {
+        if (plan.use_prefill_gemm && (K & 63) == 0 && lin->group_size == 64) {
             if (x_is_f16) {
                 dmlx_prefill_gemm_encode_q4_g64_f16(
                     eng->prefill_gemm, (__bridge void *)enc,
@@ -2243,7 +2274,7 @@ static void encode_linear_off(
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
     } else if (lin->weight_kind == MUSE_WEIGHT_BF16) {
-        if (n_tokens >= 16 && eng->prefill_gemm) {
+        if (plan.is_prefill_batch && eng->prefill_gemm) {
             dmlx_prefill_gemm_encode_bf16(
                 eng->prefill_gemm, (__bridge void *)enc,
                 (__bridge void *)x_bf16, x_bf16_off,
@@ -2712,12 +2743,8 @@ static int run_forward_impl(
         // (pre_ffn_ln, next layer's input_ln, and final_norm) is fused with the preceding
         // post_norm + residual add (`muse_post_norm_add_next_norm`), cutting 52-layer
         // norm dispatches from 209 -> 105.
-        const int32_t use_f16_prefill =
-            (((n_tokens >= 16 && eng->prefill_gemm != NULL && dmlx_rt_prefill_gemm64_enabled()) ||
-              (n_tokens >= 2 && n_tokens < 16 && (H & 127) == 0 && (I & 127) == 0 && ((nh * hd) & 127) == 0 && ((nkv * hd) & 31) == 0)) &&
-             (H & 63) == 0 && (I & 63) == 0 && ((nh * hd) & 63) == 0 &&
-             eng->num_layers > 0 && eng->layers[0].q_proj.weight_kind == MUSE_WEIGHT_Q4 &&
-             eng->layers[0].q_proj.group_size == 64) ? 1 : 0;
+        const MuseDispatchPlan plan = muse_resolve_dispatch_plan(eng, n_tokens);
+        const int32_t use_f16_prefill = plan.use_f16_act;
 
         dmlx_enc_set_pso(enc, &ec, eng->pso_centered_rms);
         dmlx_enc_set_buf(enc, &ec, h_cur, 0, 0);
@@ -2741,13 +2768,10 @@ static int run_forward_impl(
                  eng->b_kv_stage_v != nil &&
                  (start_pos + n_tokens) <= eng->kv_stage_cap);
             const BOOL use_prefill_attn_mma =
-                (n_tokens >= 16 &&
+                (plan.can_prefill_attn &&
                  (lb->kv.format == DMLX_KV_BF16 || q8_stage_ok) &&
-                 eng->prefill_attn != NULL &&
-                 (hd == 128 || hd == 256) &&
                  lb->gate_proj.weight_kind == MUSE_WEIGHT_Q4 &&
-                 (H & 63) == 0 && lb->gate_proj.group_size == 64 &&
-                 eng->prefill_gemm != NULL && dmlx_rt_prefill_gemm64_enabled());
+                 (H & 63) == 0 && lb->gate_proj.group_size == 64);
 
             // 1. Q, K, V, Gate projections (fused single-dispatch Q4/BF16 GEMV at T=1; MMA at T>=2)
             if (n_tokens == 1 &&
@@ -3136,10 +3160,11 @@ static int run_forward_impl(
         const size_t lm_row_start = (logits_last_only && n_tokens > 1) ? (size_t)(n_tokens - 1) : 0;
         const size_t lm_x_f32_off = lm_row_start * (size_t)H * sizeof(float);
         const size_t lm_x_bf16_off = lm_row_start * (size_t)H * sizeof(uint16_t);
-        const int32_t lm_f16 = (lm_rows >= 2 && lm_rows < 16 && eng->lm_head.weight_kind == MUSE_WEIGHT_Q4 && eng->lm_head.group_size == 64 && (V & 31) == 0) ? use_f16_prefill : 0;
+        const MuseDispatchPlan lm_plan = muse_resolve_dispatch_plan(eng, lm_rows);
+        const int32_t lm_f16 = (!lm_plan.is_prefill_batch && lm_rows >= 2 && eng->lm_head.weight_kind == MUSE_WEIGHT_Q4 && eng->lm_head.group_size == 64 && (V & 31) == 0) ? use_f16_prefill : 0;
         const BOOL use_fused_lm_argmax =
             (!out_logits_f32 && out_argmax_ids != NULL && lm_f16 != 0 &&
-             eng->lm_head.k == 6656 && (V & 31) == 0 && lm_rows <= 16);
+             eng->lm_head.k == 6656 && (V & 31) == 0 && !lm_plan.is_prefill_batch);
         int32_t logit_total = lm_rows * V;
         BOOL applied_softcap = NO;
 
@@ -3321,14 +3346,12 @@ static int encode_muse_ane_attn_sublayer(
          eng->b_kv_stage_k != nil &&
          eng->b_kv_stage_v != nil &&
          (start_pos + n_tokens) <= eng->kv_stage_cap);
+    const MuseDispatchPlan plan = muse_resolve_dispatch_plan(eng, n_tokens);
     const BOOL use_prefill_attn_mma =
-        (n_tokens >= 16 &&
+        (plan.can_prefill_attn &&
          (lb->kv.format == DMLX_KV_BF16 || q8_stage_ok) &&
-         eng->prefill_attn != NULL &&
-         (hd == 128 || hd == 256) &&
          lb->gate_proj.weight_kind == MUSE_WEIGHT_Q4 &&
-         (H & 63) == 0 && lb->gate_proj.group_size == 64 &&
-         eng->prefill_gemm != NULL && dmlx_rt_prefill_gemm64_enabled());
+         (H & 63) == 0 && lb->gate_proj.group_size == 64);
 
     encode_linear(enc, ec, eng, eng->b_norm_f32, eng->b_norm_bf16, &lb->q_proj, eng->b_q, n_tokens, use_f16_prefill);
     encode_linear(enc, ec, eng, eng->b_norm_f32, eng->b_norm_bf16, &lb->k_proj, eng->b_k, n_tokens, use_f16_prefill);
