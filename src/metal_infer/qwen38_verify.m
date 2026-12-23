@@ -56,14 +56,22 @@ typedef struct {
     BufSlice attn_k_norm;
 } LayerBufs;
 
-// Saved per-GDN-layer verify tape (for O(1) zero-matmul commit_tree)
+// Saved per-GDN-layer verify tape (for O(1) zero-matmul commit_tree + fused lazy fold)
 typedef struct {
-    id<MTLBuffer> qkv_lin; // [8, 10240] bf16
-    id<MTLBuffer> k_full;  // [8, 48, 128] f32
-    id<MTLBuffer> v_out;   // [8, 48, 128] f32
-    id<MTLBuffer> beta;    // [8, 48] f32
-    id<MTLBuffer> g;       // [8, 48] f32
+    id<MTLBuffer> qkv_lin;   // [MAX_L, 10240] bf16
+    id<MTLBuffer> k_full[2]; // ping-pong [MAX_L, 16, 128] f32
+    id<MTLBuffer> v_out[2];  // ping-pong [MAX_L, 48, 128] f32
+    id<MTLBuffer> beta[2];   // ping-pong [MAX_L, 48] f32
+    id<MTLBuffer> g[2];      // ping-pong [MAX_L, 48] f32
 } GdnTapeSlot;
+
+typedef struct {
+    int32_t valid;
+    int32_t path_len;
+    int32_t row_off;
+    void *ssm_ptrs[MAX_GDN];
+    size_t ssm_nbytes[MAX_GDN];
+} Q38DeferredGdnSlot;
 
 @interface Qwen38NativeEngineImpl : NSObject {
 @public
@@ -97,6 +105,7 @@ typedef struct {
     id<MTLComputePipelineState> p_qmm_sg40_swiglu;
     id<MTLComputePipelineState> p_gdn_conv_post;
     id<MTLComputePipelineState> p_gdn_dfs_rec;
+    id<MTLComputePipelineState> p_gdn_dfs_rec_fused;
     id<MTLComputePipelineState> p_gdn_tail;
     id<MTLComputePipelineState> p_gdn_commit_conv;
     id<MTLComputePipelineState> p_gdn_commit_ssm;
@@ -240,7 +249,12 @@ typedef struct {
     id<MTLBuffer> buf_dfs_load_b;  // [8] i32
     id<MTLBuffer> buf_dfs_save_b;  // [8] i32
     id<MTLBuffer> buf_path_b;      // [8] i32
+    id<MTLBuffer> buf_deferred_path[2];
     id<MTLCommandBuffer> pending_commit_cb;
+    int32_t num_gdn;
+    int32_t gdn_tape_bank;
+    int32_t deferred_gdn_bank;
+    Q38DeferredGdnSlot deferred_gdn[2];
     GdnTapeSlot gdn_tape[MAX_GDN];
 
     // Attn scratch
@@ -493,6 +507,7 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     eng->p_qmm_sg40_swiglu  = make_pso(dev, lib, "q38_qmm_sg40_swiglu");
     eng->p_gdn_conv_post    = make_pso(dev, lib, "q38_gdn_tree_conv_post");
     eng->p_gdn_dfs_rec      = make_pso(dev, lib, "q38_gdn_tree_dfs_rec");
+    eng->p_gdn_dfs_rec_fused = make_pso(dev, lib, "q38_gdn_tree_dfs_rec_fused");
     eng->p_gdn_tail         = make_pso(dev, lib, "q38_gdn_verify_tail");
     eng->p_gdn_commit_conv  = make_pso(dev, lib, "q38_gdn_commit_conv");
     eng->p_gdn_commit_ssm   = make_pso(dev, lib, "q38_gdn_commit_ssm");
@@ -547,7 +562,7 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     if (!eng->p_embed_rmsnorm || !eng->p_add_rmsnorm || !eng->p_copy_tap ||
         !eng->p_qmm_ct2_k5120 || !eng->p_qmm_ct2_k6144 || !eng->p_qmm_ct2_k17408 ||
         !eng->p_qmm_ct1 || !eng->p_qmm_lmhead || !eng->p_qmm_swiglu ||
-        !eng->p_gdn_conv_post || !eng->p_gdn_dfs_rec || !eng->p_gdn_tail ||
+        !eng->p_gdn_conv_post || !eng->p_gdn_dfs_rec || !eng->p_gdn_dfs_rec_fused || !eng->p_gdn_tail ||
         !eng->p_gdn_commit_conv || !eng->p_gdn_commit_ssm ||
         !eng->p_attn_q_rope || !eng->p_attn_kv_rope_write || !eng->p_attn_kv_rope_write_paged ||
         !eng->p_sdpa_single || !eng->p_sdpa_partial || !eng->p_sdpa_partial_paged ||
@@ -648,13 +663,18 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     eng->buf_dfs_load_b  = [dev newBufferWithLength:MAX_L * sizeof(int32_t) options:sh];
     eng->buf_dfs_save_b  = [dev newBufferWithLength:MAX_L * sizeof(int32_t) options:sh];
     eng->buf_path_b      = [dev newBufferWithLength:MAX_L * sizeof(int32_t) options:sh];
+    eng->buf_deferred_path[0] = [dev newBufferWithLength:MAX_L * sizeof(int32_t) options:sh];
+    eng->buf_deferred_path[1] = [dev newBufferWithLength:MAX_L * sizeof(int32_t) options:sh];
+    eng->num_gdn = gdn_cnt < MAX_GDN ? gdn_cnt : MAX_GDN;
 
-    for (int g = 0; g < gdn_cnt && g < MAX_GDN; ++g) {
+    for (int g = 0; g < eng->num_gdn; ++g) {
         eng->gdn_tape[g].qkv_lin = [dev newBufferWithLength:MAX_L * 10240 * 2 options:sh];
-        eng->gdn_tape[g].k_full  = [dev newBufferWithLength:MAX_L * 16 * 128 * 4 options:sh];
-        eng->gdn_tape[g].v_out   = [dev newBufferWithLength:MAX_L * 48 * 128 * 4 options:sh];
-        eng->gdn_tape[g].beta    = [dev newBufferWithLength:MAX_L * 48 * 4 options:sh];
-        eng->gdn_tape[g].g       = [dev newBufferWithLength:MAX_L * 48 * 4 options:sh];
+        for (int bank = 0; bank < 2; ++bank) {
+            eng->gdn_tape[g].k_full[bank] = [dev newBufferWithLength:MAX_L * 16 * 128 * 4 options:sh];
+            eng->gdn_tape[g].v_out[bank]  = [dev newBufferWithLength:MAX_L * 48 * 128 * 4 options:sh];
+            eng->gdn_tape[g].beta[bank]   = [dev newBufferWithLength:MAX_L * 48 * 4 options:sh];
+            eng->gdn_tape[g].g[bank]      = [dev newBufferWithLength:MAX_L * 48 * 4 options:sh];
+        }
     }
 
     eng->buf_attn_q_lin  = [dev newBufferWithLength:MAX_L * 12288 * 2 options:sh];
@@ -743,9 +763,62 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     return (Qwen38NativeEngine *)CFBridgingRetain(eng);
 }
 
+static void flush_deferred_gdn_ssm(Qwen38NativeEngineImpl *eng, const int *skip_mask, bool wait_for_completion) {
+    int any = 0;
+    for (int s = 0; s < 2; ++s) {
+        if (eng->deferred_gdn[s].valid && (!skip_mask || !skip_mask[s])) {
+            any = 1;
+            break;
+        }
+    }
+    if (!any) return;
+
+    const int db = eng->deferred_gdn_bank;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        for (int g = 0; g < eng->num_gdn; ++g) {
+            GdnTapeSlot *tape = &eng->gdn_tape[g];
+            for (int s = 0; s < 2; ++s) {
+                if (!eng->deferred_gdn[s].valid || (skip_mask && skip_mask[s])) continue;
+                const NSUInteger ro = (NSUInteger)eng->deferred_gdn[s].row_off;
+                int32_t plen = eng->deferred_gdn[s].path_len;
+                CachedBufSlice *wrap = (s == 0) ? &eng->gdn_ssm_wrap[g] : &eng->gdn_ssm_wrap_b[g];
+                BufSlice ssm_st = wrap_cached(eng->dev, wrap,
+                                              eng->deferred_gdn[s].ssm_ptrs[g],
+                                              eng->deferred_gdn[s].ssm_nbytes[g]);
+                if (!ssm_st.buf) continue;
+                [enc setComputePipelineState:eng->p_gdn_commit_ssm];
+                [enc setBuffer:ssm_st.buf offset:ssm_st.offset atIndex:0];
+                [enc setBuffer:tape->k_full[db] offset:ro * 16 * 128 * 4 atIndex:1];
+                [enc setBuffer:tape->v_out[db] offset:ro * 48 * 128 * 4 atIndex:2];
+                [enc setBuffer:tape->g[db] offset:ro * 48 * 4 atIndex:3];
+                [enc setBuffer:tape->beta[db] offset:ro * 48 * 4 atIndex:4];
+                [enc setBuffer:eng->buf_deferred_path[s] offset:0 atIndex:5];
+                [enc setBytes:&plen length:sizeof(plen) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 32, 48)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+        }
+        [enc endEncoding];
+        [cb commit];
+        for (int s = 0; s < 2; ++s) {
+            if (eng->deferred_gdn[s].valid && (!skip_mask || !skip_mask[s])) {
+                eng->deferred_gdn[s].valid = 0;
+            }
+        }
+        if (wait_for_completion) {
+            [cb waitUntilCompleted];
+        } else {
+            eng->pending_commit_cb = cb;
+        }
+    }
+}
+
 void qwen38_native_sync(Qwen38NativeEngine *eng_ptr) {
     if (!eng_ptr) return;
     Qwen38NativeEngineImpl *eng = (__bridge Qwen38NativeEngineImpl *)eng_ptr;
+    flush_deferred_gdn_ssm(eng, NULL, false);
     if (eng->pending_commit_cb) {
         [eng->pending_commit_cb waitUntilCompleted];
         eng->pending_commit_cb = nil;
@@ -875,6 +948,31 @@ static int qwen38_verify_tree_impl(
             if (grow_a) dmlx_kv_hadamard_bank_ensure_capacity(&eng->kv_q8[0], eng->dev, in->attn_states[0].old_kv_len + L_a, eng->residency_set);
             if (grow_b) dmlx_kv_hadamard_bank_ensure_capacity(&eng->kv_q8[1], eng->dev, in_b->attn_states[0].old_kv_len + L_b, eng->residency_set);
         }
+        int matched_a = -1, matched_b = -1;
+        int def_consumed[2] = {0, 0};
+        if (eng->num_gdn > 0) {
+            void *ssm_a0 = in->gdn_states[0].ssm_state_ptr;
+            for (int d = 0; d < 2; ++d) {
+                if (eng->deferred_gdn[d].valid && eng->deferred_gdn[d].ssm_ptrs[0] == ssm_a0) {
+                    matched_a = d;
+                    def_consumed[d] = 1;
+                    break;
+                }
+            }
+            if (in_b) {
+                void *ssm_b0 = in_b->gdn_states[0].ssm_state_ptr;
+                for (int d = 0; d < 2; ++d) {
+                    if (eng->deferred_gdn[d].valid && !def_consumed[d] && eng->deferred_gdn[d].ssm_ptrs[0] == ssm_b0) {
+                        matched_b = d;
+                        def_consumed[d] = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        flush_deferred_gdn_ssm(eng, def_consumed, false);
+        const int def_bank = eng->deferred_gdn_bank;
+        const int cur_bank = (matched_a >= 0 || matched_b >= 0) ? (1 - def_bank) : eng->gdn_tape_bank;
         uint16_t *h_dst = (uint16_t *)[eng->buf_h contents];
         for (int32_t l = 0; l < L_a; ++l) {
             uint32_t tid = in->token_ids[l];
@@ -1021,10 +1119,10 @@ static int qwen38_verify_tree_impl(
                 [enc setBuffer:lb->gdn_dt_bias.buf offset:lb->gdn_dt_bias.offset atIndex:8];
                 [enc setBuffer:lb->gdn_e_a_log.buf offset:lb->gdn_e_a_log.offset atIndex:9];
                 [enc setBuffer:eng->buf_gdn_q_full offset:0 atIndex:10];
-                [enc setBuffer:tape->k_full offset:0 atIndex:11];
-                [enc setBuffer:tape->v_out offset:0 atIndex:12];
-                [enc setBuffer:tape->beta offset:0 atIndex:13];
-                [enc setBuffer:tape->g offset:0 atIndex:14];
+                [enc setBuffer:tape->k_full[cur_bank] offset:0 atIndex:11];
+                [enc setBuffer:tape->v_out[cur_bank] offset:0 atIndex:12];
+                [enc setBuffer:tape->beta[cur_bank] offset:0 atIndex:13];
+                [enc setBuffer:tape->g[cur_bank] offset:0 atIndex:14];
                 [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)((L_a * 80) / 4), 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 if (in_b) {
@@ -1042,48 +1140,98 @@ static int qwen38_verify_tree_impl(
                     [enc setBuffer:lb->gdn_dt_bias.buf offset:lb->gdn_dt_bias.offset atIndex:8];
                     [enc setBuffer:lb->gdn_e_a_log.buf offset:lb->gdn_e_a_log.offset atIndex:9];
                     [enc setBuffer:eng->buf_gdn_q_full offset:(NSUInteger)L_a * 16 * 128 * 4 atIndex:10];
-                    [enc setBuffer:tape->k_full offset:(NSUInteger)L_a * 16 * 128 * 4 atIndex:11];
-                    [enc setBuffer:tape->v_out offset:(NSUInteger)L_a * 48 * 128 * 4 atIndex:12];
-                    [enc setBuffer:tape->beta offset:(NSUInteger)L_a * 48 * 4 atIndex:13];
-                    [enc setBuffer:tape->g offset:(NSUInteger)L_a * 48 * 4 atIndex:14];
+                    [enc setBuffer:tape->k_full[cur_bank] offset:(NSUInteger)L_a * 16 * 128 * 4 atIndex:11];
+                    [enc setBuffer:tape->v_out[cur_bank] offset:(NSUInteger)L_a * 48 * 128 * 4 atIndex:12];
+                    [enc setBuffer:tape->beta[cur_bank] offset:(NSUInteger)L_a * 48 * 4 atIndex:13];
+                    [enc setBuffer:tape->g[cur_bank] offset:(NSUInteger)L_a * 48 * 4 atIndex:14];
                     [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)((L_b * 80) / 4), 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 }
                 BARRIER();
 
                 int32_t n_steps_a = L_a;
-                [enc setComputePipelineState:eng->p_gdn_dfs_rec];
-                [enc setBuffer:eng->buf_gdn_q_full offset:0 atIndex:0];
-                [enc setBuffer:tape->k_full offset:0 atIndex:1];
-                [enc setBuffer:tape->v_out offset:0 atIndex:2];
-                [enc setBuffer:tape->g offset:0 atIndex:3];
-                [enc setBuffer:tape->beta offset:0 atIndex:4];
-                [enc setBuffer:ssm_st.buf offset:ssm_st.offset atIndex:5];
-                [enc setBuffer:eng->buf_dfs_node offset:0 atIndex:6];
-                [enc setBuffer:eng->buf_dfs_load offset:0 atIndex:7];
-                [enc setBuffer:eng->buf_dfs_save offset:0 atIndex:8];
-                [enc setBuffer:eng->buf_gdn_y offset:0 atIndex:9];
-                [enc setBytes:&n_steps_a length:sizeof(n_steps_a) atIndex:10];
-                [enc dispatchThreadgroups:MTLSizeMake(1, 32, 48)
-                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (matched_a >= 0) {
+                    const NSUInteger pro = (NSUInteger)eng->deferred_gdn[matched_a].row_off;
+                    int32_t pplen = eng->deferred_gdn[matched_a].path_len;
+                    [enc setComputePipelineState:eng->p_gdn_dfs_rec_fused];
+                    [enc setBuffer:eng->buf_gdn_q_full offset:0 atIndex:0];
+                    [enc setBuffer:tape->k_full[cur_bank] offset:0 atIndex:1];
+                    [enc setBuffer:tape->v_out[cur_bank] offset:0 atIndex:2];
+                    [enc setBuffer:tape->g[cur_bank] offset:0 atIndex:3];
+                    [enc setBuffer:tape->beta[cur_bank] offset:0 atIndex:4];
+                    [enc setBuffer:ssm_st.buf offset:ssm_st.offset atIndex:5];
+                    [enc setBuffer:eng->buf_dfs_node offset:0 atIndex:6];
+                    [enc setBuffer:eng->buf_dfs_load offset:0 atIndex:7];
+                    [enc setBuffer:eng->buf_dfs_save offset:0 atIndex:8];
+                    [enc setBuffer:eng->buf_gdn_y offset:0 atIndex:9];
+                    [enc setBytes:&n_steps_a length:sizeof(n_steps_a) atIndex:10];
+                    [enc setBuffer:tape->k_full[def_bank] offset:pro * 16 * 128 * 4 atIndex:11];
+                    [enc setBuffer:tape->v_out[def_bank] offset:pro * 48 * 128 * 4 atIndex:12];
+                    [enc setBuffer:tape->g[def_bank] offset:pro * 48 * 4 atIndex:13];
+                    [enc setBuffer:tape->beta[def_bank] offset:pro * 48 * 4 atIndex:14];
+                    [enc setBuffer:eng->buf_deferred_path[matched_a] offset:0 atIndex:15];
+                    [enc setBytes:&pplen length:sizeof(pplen) atIndex:16];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 32, 48)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:eng->p_gdn_dfs_rec];
+                    [enc setBuffer:eng->buf_gdn_q_full offset:0 atIndex:0];
+                    [enc setBuffer:tape->k_full[cur_bank] offset:0 atIndex:1];
+                    [enc setBuffer:tape->v_out[cur_bank] offset:0 atIndex:2];
+                    [enc setBuffer:tape->g[cur_bank] offset:0 atIndex:3];
+                    [enc setBuffer:tape->beta[cur_bank] offset:0 atIndex:4];
+                    [enc setBuffer:ssm_st.buf offset:ssm_st.offset atIndex:5];
+                    [enc setBuffer:eng->buf_dfs_node offset:0 atIndex:6];
+                    [enc setBuffer:eng->buf_dfs_load offset:0 atIndex:7];
+                    [enc setBuffer:eng->buf_dfs_save offset:0 atIndex:8];
+                    [enc setBuffer:eng->buf_gdn_y offset:0 atIndex:9];
+                    [enc setBytes:&n_steps_a length:sizeof(n_steps_a) atIndex:10];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 32, 48)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
                 if (in_b) {
                     const Qwen38GdnStateView *gs_b = &in_b->gdn_states[gdn_idx];
                     BufSlice ssm_st_b = wrap_cached(eng->dev, &eng->gdn_ssm_wrap_b[gdn_idx], gs_b->ssm_state_ptr, gs_b->ssm_nbytes);
                     int32_t n_steps_b = L_b;
-                    [enc setComputePipelineState:eng->p_gdn_dfs_rec];
-                    [enc setBuffer:eng->buf_gdn_q_full offset:(NSUInteger)L_a * 16 * 128 * 4 atIndex:0];
-                    [enc setBuffer:tape->k_full offset:(NSUInteger)L_a * 16 * 128 * 4 atIndex:1];
-                    [enc setBuffer:tape->v_out offset:(NSUInteger)L_a * 48 * 128 * 4 atIndex:2];
-                    [enc setBuffer:tape->g offset:(NSUInteger)L_a * 48 * 4 atIndex:3];
-                    [enc setBuffer:tape->beta offset:(NSUInteger)L_a * 48 * 4 atIndex:4];
-                    [enc setBuffer:ssm_st_b.buf offset:ssm_st_b.offset atIndex:5];
-                    [enc setBuffer:eng->buf_dfs_node_b offset:0 atIndex:6];
-                    [enc setBuffer:eng->buf_dfs_load_b offset:0 atIndex:7];
-                    [enc setBuffer:eng->buf_dfs_save_b offset:0 atIndex:8];
-                    [enc setBuffer:eng->buf_gdn_y offset:(NSUInteger)L_a * 48 * 128 * 4 atIndex:9];
-                    [enc setBytes:&n_steps_b length:sizeof(n_steps_b) atIndex:10];
-                    [enc dispatchThreadgroups:MTLSizeMake(1, 32, 48)
-                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    if (matched_b >= 0) {
+                        const NSUInteger pro = (NSUInteger)eng->deferred_gdn[matched_b].row_off;
+                        int32_t pplen = eng->deferred_gdn[matched_b].path_len;
+                        [enc setComputePipelineState:eng->p_gdn_dfs_rec_fused];
+                        [enc setBuffer:eng->buf_gdn_q_full offset:(NSUInteger)L_a * 16 * 128 * 4 atIndex:0];
+                        [enc setBuffer:tape->k_full[cur_bank] offset:(NSUInteger)L_a * 16 * 128 * 4 atIndex:1];
+                        [enc setBuffer:tape->v_out[cur_bank] offset:(NSUInteger)L_a * 48 * 128 * 4 atIndex:2];
+                        [enc setBuffer:tape->g[cur_bank] offset:(NSUInteger)L_a * 48 * 4 atIndex:3];
+                        [enc setBuffer:tape->beta[cur_bank] offset:(NSUInteger)L_a * 48 * 4 atIndex:4];
+                        [enc setBuffer:ssm_st_b.buf offset:ssm_st_b.offset atIndex:5];
+                        [enc setBuffer:eng->buf_dfs_node_b offset:0 atIndex:6];
+                        [enc setBuffer:eng->buf_dfs_load_b offset:0 atIndex:7];
+                        [enc setBuffer:eng->buf_dfs_save_b offset:0 atIndex:8];
+                        [enc setBuffer:eng->buf_gdn_y offset:(NSUInteger)L_a * 48 * 128 * 4 atIndex:9];
+                        [enc setBytes:&n_steps_b length:sizeof(n_steps_b) atIndex:10];
+                        [enc setBuffer:tape->k_full[def_bank] offset:pro * 16 * 128 * 4 atIndex:11];
+                        [enc setBuffer:tape->v_out[def_bank] offset:pro * 48 * 128 * 4 atIndex:12];
+                        [enc setBuffer:tape->g[def_bank] offset:pro * 48 * 4 atIndex:13];
+                        [enc setBuffer:tape->beta[def_bank] offset:pro * 48 * 4 atIndex:14];
+                        [enc setBuffer:eng->buf_deferred_path[matched_b] offset:0 atIndex:15];
+                        [enc setBytes:&pplen length:sizeof(pplen) atIndex:16];
+                        [enc dispatchThreadgroups:MTLSizeMake(1, 32, 48)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else {
+                        [enc setComputePipelineState:eng->p_gdn_dfs_rec];
+                        [enc setBuffer:eng->buf_gdn_q_full offset:(NSUInteger)L_a * 16 * 128 * 4 atIndex:0];
+                        [enc setBuffer:tape->k_full[cur_bank] offset:(NSUInteger)L_a * 16 * 128 * 4 atIndex:1];
+                        [enc setBuffer:tape->v_out[cur_bank] offset:(NSUInteger)L_a * 48 * 128 * 4 atIndex:2];
+                        [enc setBuffer:tape->g[cur_bank] offset:(NSUInteger)L_a * 48 * 4 atIndex:3];
+                        [enc setBuffer:tape->beta[cur_bank] offset:(NSUInteger)L_a * 48 * 4 atIndex:4];
+                        [enc setBuffer:ssm_st_b.buf offset:ssm_st_b.offset atIndex:5];
+                        [enc setBuffer:eng->buf_dfs_node_b offset:0 atIndex:6];
+                        [enc setBuffer:eng->buf_dfs_load_b offset:0 atIndex:7];
+                        [enc setBuffer:eng->buf_dfs_save_b offset:0 atIndex:8];
+                        [enc setBuffer:eng->buf_gdn_y offset:(NSUInteger)L_a * 48 * 128 * 4 atIndex:9];
+                        [enc setBytes:&n_steps_b length:sizeof(n_steps_b) atIndex:10];
+                        [enc dispatchThreadgroups:MTLSizeMake(1, 32, 48)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
                 }
                 BARRIER();
 
@@ -1523,6 +1671,10 @@ static int qwen38_verify_tree_impl(
             return -2;
         }
 
+        if (def_consumed[0]) eng->deferred_gdn[0].valid = 0;
+        if (def_consumed[1]) eng->deferred_gdn[1].valid = 0;
+        eng->gdn_tape_bank = cur_bank;
+
         static mach_timebase_info_data_t tb = {0, 0};
         if (tb.denom == 0) mach_timebase_info(&tb);
         out->gpu_ms = (double)(t1 - t0) * (double)tb.numer / (double)tb.denom / 1e6;
@@ -1574,7 +1726,17 @@ int qwen38_native_commit_tree(
             [eng->pending_commit_cb waitUntilCompleted];
             eng->pending_commit_cb = nil;
         }
+        flush_deferred_gdn_ssm(eng, NULL, true);
         memcpy([eng->buf_path contents], path, (size_t)path_len * sizeof(int32_t));
+        memcpy([eng->buf_deferred_path[0] contents], path, (size_t)path_len * sizeof(int32_t));
+        eng->deferred_gdn_bank = eng->gdn_tape_bank;
+        eng->deferred_gdn[0].valid = (eng->num_gdn > 0) ? 1 : 0;
+        eng->deferred_gdn[0].path_len = path_len;
+        eng->deferred_gdn[0].row_off = 0;
+        for (int g = 0; g < eng->num_gdn; ++g) {
+            eng->deferred_gdn[0].ssm_ptrs[g] = gdn_states[g].ssm_state_ptr;
+            eng->deferred_gdn[0].ssm_nbytes[g] = gdn_states[g].ssm_nbytes;
+        }
         // Retained CB: dynamic wrap_cached MTLBuffers may be rotated before async commit completes.
         id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -1585,12 +1747,11 @@ int qwen38_native_commit_tree(
             else attn_cnt++;
         }
 
-        // Commit all 48 GDN conv_state + ssm_state in-place
+        // Commit all 48 GDN conv_state in-place (ssm_state fold is fused into next verify)
         for (int g = 0; g < gdn_cnt; ++g) {
             const Qwen38GdnStateView *gs = &gdn_states[g];
             GdnTapeSlot *tape = &eng->gdn_tape[g];
             BufSlice conv_st = wrap_cached(eng->dev, &eng->gdn_conv_wrap[g], gs->conv_state_ptr, gs->conv_nbytes);
-            BufSlice ssm_st  = wrap_cached(eng->dev, &eng->gdn_ssm_wrap[g],  gs->ssm_state_ptr,  gs->ssm_nbytes);
 
             [enc setComputePipelineState:eng->p_gdn_commit_conv];
             [enc setBuffer:conv_st.buf offset:conv_st.offset atIndex:0];
@@ -1599,17 +1760,6 @@ int qwen38_native_commit_tree(
             [enc setBytes:&path_len length:sizeof(path_len) atIndex:3];
             [enc dispatchThreads:MTLSizeMake(10240, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            [enc setComputePipelineState:eng->p_gdn_commit_ssm];
-            [enc setBuffer:ssm_st.buf offset:ssm_st.offset atIndex:0];
-            [enc setBuffer:tape->k_full offset:0 atIndex:1];
-            [enc setBuffer:tape->v_out offset:0 atIndex:2];
-            [enc setBuffer:tape->g offset:0 atIndex:3];
-            [enc setBuffer:tape->beta offset:0 atIndex:4];
-            [enc setBuffer:eng->buf_path offset:0 atIndex:5];
-            [enc setBytes:&path_len length:sizeof(path_len) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 32, 48)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
 
         // Compact all 16 Attn KV slabs in-place if path is non-contiguous
@@ -1684,8 +1834,30 @@ int qwen38_native_commit_tree_pair(
             [eng->pending_commit_cb waitUntilCompleted];
             eng->pending_commit_cb = nil;
         }
-        if (path_len_a > 0) memcpy([eng->buf_path contents], path_a, (size_t)path_len_a * sizeof(int32_t));
-        if (path_len_b > 0) memcpy([eng->buf_path_b contents], path_b, (size_t)path_len_b * sizeof(int32_t));
+        flush_deferred_gdn_ssm(eng, NULL, true);
+        eng->deferred_gdn_bank = eng->gdn_tape_bank;
+        if (path_len_a > 0) {
+            memcpy([eng->buf_path contents], path_a, (size_t)path_len_a * sizeof(int32_t));
+            memcpy([eng->buf_deferred_path[0] contents], path_a, (size_t)path_len_a * sizeof(int32_t));
+            eng->deferred_gdn[0].valid = (eng->num_gdn > 0) ? 1 : 0;
+            eng->deferred_gdn[0].path_len = path_len_a;
+            eng->deferred_gdn[0].row_off = 0;
+            for (int g = 0; g < eng->num_gdn; ++g) {
+                eng->deferred_gdn[0].ssm_ptrs[g] = gdn_states_a[g].ssm_state_ptr;
+                eng->deferred_gdn[0].ssm_nbytes[g] = gdn_states_a[g].ssm_nbytes;
+            }
+        }
+        if (path_len_b > 0) {
+            memcpy([eng->buf_path_b contents], path_b, (size_t)path_len_b * sizeof(int32_t));
+            memcpy([eng->buf_deferred_path[1] contents], path_b, (size_t)path_len_b * sizeof(int32_t));
+            eng->deferred_gdn[1].valid = (eng->num_gdn > 0) ? 1 : 0;
+            eng->deferred_gdn[1].path_len = path_len_b;
+            eng->deferred_gdn[1].row_off = L_a;
+            for (int g = 0; g < eng->num_gdn; ++g) {
+                eng->deferred_gdn[1].ssm_ptrs[g] = gdn_states_b[g].ssm_state_ptr;
+                eng->deferred_gdn[1].ssm_nbytes[g] = gdn_states_b[g].ssm_nbytes;
+            }
+        }
         // Retained CB: dynamic wrap_cached MTLBuffers may be rotated before async commit completes.
         id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -1702,44 +1874,22 @@ int qwen38_native_commit_tree_pair(
             if (path_len_a > 0) {
                 const Qwen38GdnStateView *gs = &gdn_states_a[g];
                 BufSlice conv_st = wrap_cached(eng->dev, &eng->gdn_conv_wrap[g], gs->conv_state_ptr, gs->conv_nbytes);
-                BufSlice ssm_st  = wrap_cached(eng->dev, &eng->gdn_ssm_wrap[g],  gs->ssm_state_ptr,  gs->ssm_nbytes);
                 [enc setComputePipelineState:eng->p_gdn_commit_conv];
                 [enc setBuffer:conv_st.buf offset:conv_st.offset atIndex:0];
                 [enc setBuffer:tape->qkv_lin offset:0 atIndex:1];
                 [enc setBuffer:eng->buf_path offset:0 atIndex:2];
                 [enc setBytes:&path_len_a length:sizeof(path_len_a) atIndex:3];
                 [enc dispatchThreads:MTLSizeMake(10240, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-                [enc setComputePipelineState:eng->p_gdn_commit_ssm];
-                [enc setBuffer:ssm_st.buf offset:ssm_st.offset atIndex:0];
-                [enc setBuffer:tape->k_full offset:0 atIndex:1];
-                [enc setBuffer:tape->v_out offset:0 atIndex:2];
-                [enc setBuffer:tape->g offset:0 atIndex:3];
-                [enc setBuffer:tape->beta offset:0 atIndex:4];
-                [enc setBuffer:eng->buf_path offset:0 atIndex:5];
-                [enc setBytes:&path_len_a length:sizeof(path_len_a) atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake(1, 32, 48) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
             if (path_len_b > 0) {
                 const Qwen38GdnStateView *gs = &gdn_states_b[g];
                 BufSlice conv_st = wrap_cached(eng->dev, &eng->gdn_conv_wrap_b[g], gs->conv_state_ptr, gs->conv_nbytes);
-                BufSlice ssm_st  = wrap_cached(eng->dev, &eng->gdn_ssm_wrap_b[g],  gs->ssm_state_ptr,  gs->ssm_nbytes);
                 [enc setComputePipelineState:eng->p_gdn_commit_conv];
                 [enc setBuffer:conv_st.buf offset:conv_st.offset atIndex:0];
                 [enc setBuffer:tape->qkv_lin offset:row_off * 10240 * 2 atIndex:1];
                 [enc setBuffer:eng->buf_path_b offset:0 atIndex:2];
                 [enc setBytes:&path_len_b length:sizeof(path_len_b) atIndex:3];
                 [enc dispatchThreads:MTLSizeMake(10240, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-                [enc setComputePipelineState:eng->p_gdn_commit_ssm];
-                [enc setBuffer:ssm_st.buf offset:ssm_st.offset atIndex:0];
-                [enc setBuffer:tape->k_full offset:row_off * 16 * 128 * 4 atIndex:1];
-                [enc setBuffer:tape->v_out offset:row_off * 48 * 128 * 4 atIndex:2];
-                [enc setBuffer:tape->g offset:row_off * 48 * 4 atIndex:3];
-                [enc setBuffer:tape->beta offset:row_off * 48 * 4 atIndex:4];
-                [enc setBuffer:eng->buf_path_b offset:0 atIndex:5];
-                [enc setBytes:&path_len_b length:sizeof(path_len_b) atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake(1, 32, 48) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
         }
 
@@ -2040,6 +2190,7 @@ int qwen38_native_prefill_chunk(
     if (S <= 0 || S > PREFILL_MAX_S) return -1;
 
     @autoreleasepool {
+        flush_deferred_gdn_ssm(eng, NULL, false);
         if (!ensure_prefill_scratch(eng)) return -1;
 
         // 1. CPU-gather embeddings directly into pf_h (splicing vision rows when
@@ -2396,6 +2547,7 @@ int qwen38_native_prefill_chunk(
         [enc endEncoding];
         if (dmlx_commit_and_wait(cb, "qwen38_prefill") != 0) return -1;
         uint64_t t1 = mach_absolute_time();
+
         static mach_timebase_info_data_t tb = {0, 0};
         if (tb.denom == 0) mach_timebase_info(&tb);
         out->gpu_ms = (double)(t1 - t0) * (double)tb.numer / (double)tb.denom / 1e6;
@@ -2756,6 +2908,7 @@ int qwen38_native_ane_prefill_chunk(
     if (na <= 0 || nb <= 0 || max_half > ANE_SPLIT_MAX_ROWS) return -1;
 
     @autoreleasepool {
+        flush_deferred_gdn_ssm(eng, NULL, false);
         if (!ensure_ane_prefill_scratch(eng, (uint32_t)max_half, inp->capture_taps != 0)) return -1;
         AneSplit *ane = (AneSplit *)ane_split_ptr;
 
@@ -2968,6 +3121,7 @@ int qwen38_native_ane_prefill_chunk(
         if (ane_split_failed(ane) != 0) return -1;
 
         uint64_t t1 = mach_absolute_time();
+
         static mach_timebase_info_data_t tb = {0, 0};
         if (tb.denom == 0) mach_timebase_info(&tb);
         out->gpu_ms = (double)(t1 - t0) * (double)tb.numer / (double)tb.denom / 1e6;

@@ -1576,6 +1576,86 @@ kernel void q38_gdn_tree_dfs_rec(
     }
 }
 
+kernel void q38_gdn_tree_dfs_rec_fused(
+    const device float* q          [[buffer(0)]],
+    const device float* k          [[buffer(1)]],
+    const device float* v          [[buffer(2)]],
+    const device float* g          [[buffer(3)]],
+    const device float* beta       [[buffer(4)]],
+    device float* s_io             [[buffer(5)]],
+    const device int* dfs_node     [[buffer(6)]],
+    const device int* dfs_load     [[buffer(7)]],
+    const device int* dfs_save     [[buffer(8)]],
+    device float* y                [[buffer(9)]],
+    constant int* n_steps_in       [[buffer(10)]],
+    const device float* prev_k     [[buffer(11)]],
+    const device float* prev_v     [[buffer(12)]],
+    const device float* prev_g     [[buffer(13)]],
+    const device float* prev_beta  [[buffer(14)]],
+    const device int* prev_path    [[buffer(15)]],
+    constant int* prev_plen_in     [[buffer(16)]],
+    uint tid                       [[thread_index_in_threadgroup]], // 0..127 (4 simdgroups = 4 dv rows)
+    uint3 tgid                     [[threadgroup_position_in_grid]] // (1, dv_tile=0..31, hv=0..47)
+) {
+    constexpr uint HV = 48, HK = 16, D = 128, HVD = 6144, HKD = 2048;
+    const uint hv = tgid.z;
+    const uint hk = hv / 3u;
+    const uint dv = tgid.y * 4u + (tid >> 5);
+    const uint dk = tid & 31u;
+    const int n_steps = n_steps_in[0];
+    const int prev_plen = prev_plen_in[0];
+    device float4* i_state = (device float4*)(s_io + (hv * D + dv) * D);
+    float4 base_state = i_state[dk];
+    if (prev_plen > 0) {
+        for (int step = 0; step < prev_plen; ++step) {
+            const uint node = uint(prev_path[step]);
+            const uint tok_base = node * HVD + hv * D;
+            const uint qk_base = node * HKD + hk * D;
+            const uint h_idx = node * HV + hv;
+            const float gh = prev_g[h_idx];
+            const float bh = prev_beta[h_idx];
+            const float4 k4 = *((const device float4*)(prev_k + qk_base + 4u * dk));
+            base_state *= gh;
+            const float4 prod_k = base_state * k4;
+            float kv = simd_sum((prod_k.x + prod_k.y) + (prod_k.z + prod_k.w));
+            const float delta = (prev_v[tok_base + dv] - kv) * bh;
+            base_state = fma(k4, float4(delta), base_state);
+        }
+        i_state[dk] = base_state;
+    }
+
+    float4 state = float4(0.0f);
+    float4 stk[4];
+    for (int step = 0; step < n_steps; ++step) {
+        const int ld = dfs_load[step];
+        if (ld == -1) {
+            state = base_state;
+        } else if (ld >= 0) {
+            state = stk[ld];
+        }
+        const int node = dfs_node[step];
+        const uint tok_base = uint(node) * HVD + hv * D;
+        const uint qk_base = uint(node) * HKD + hk * D;
+        const uint h_idx = uint(node) * HV + hv;
+        const float gh = g[h_idx];
+        const float bh = beta[h_idx];
+        const float4 k4 = *((const device float4*)(k + qk_base + 4u * dk));
+        const float4 q4 = *((const device float4*)(q + qk_base + 4u * dk));
+        state *= gh;
+        const float4 prod_k = state * k4;
+        float kv = simd_sum((prod_k.x + prod_k.y) + (prod_k.z + prod_k.w));
+        const float delta = (v[tok_base + dv] - kv) * bh;
+        state = fma(k4, float4(delta), state);
+        const float4 prod_q = state * q4;
+        float out = simd_sum((prod_q.x + prod_q.y) + (prod_q.z + prod_q.w));
+        if (dk == 0u) y[tok_base + dv] = out;
+        const int sv = dfs_save[step];
+        if (sv >= 0) {
+            stk[sv] = state;
+        }
+    }
+}
+
 kernel void q38_gdn_verify_tail(
     const device float* y          [[buffer(0)]], // [L*48, 128]
     const device bfloat16_t* z     [[buffer(1)]], // [L*48, 128]
