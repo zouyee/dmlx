@@ -368,10 +368,12 @@ fn handleResponsesStream(
                 ka_running = false;
             }
             var delta: []const u8 = e.token_text;
+            var early_stop = false;
             if (structured) |*sp| {
                 const c0 = sp.content().len;
                 try sp.feed(e.token_text);
-                if (e.is_final) try sp.finish();
+                early_stop = has_tools and !e.is_final and sp.shouldStop();
+                if (e.is_final or early_stop) try sp.finish();
                 delta = sp.content()[c0..];
             } else if (qwen_in_think) {
                 try qwen_think_buf.appendSlice(allocator, delta);
@@ -406,6 +408,11 @@ fn handleResponsesStream(
                         return err;
                     };
                 }
+            }
+            if (early_stop) {
+                streaming_mod.abortStream(io, req_state, allocator);
+                finish_reason = "stop";
+                break;
             }
             if (e.is_final) {
                 if (e.finish_reason) |fr| {

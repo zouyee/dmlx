@@ -1034,6 +1034,9 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
     // Wait for the engine to deliver the complete response.
     var all_text = std.ArrayList(u8).empty;
     defer all_text.deinit(allocator);
+    const live_family = toolFamily(state, req.model);
+    var live_structured = if (tool_system != null) structured_output.StructuredSplitter.initForFamily(allocator, live_family) else null;
+    defer if (live_structured) |*sp| sp.deinit();
 
     var finish_reason: []const u8 = "stop";
     const t_wait_start = std.c.mach_absolute_time();
@@ -1047,6 +1050,14 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
             defer if (e.token_text.len > 0) allocator.free(e.token_text);
             if (e.token_text.len > 0) {
                 try all_text.appendSlice(allocator, e.token_text);
+                if (live_structured) |*sp| {
+                    try sp.feed(e.token_text);
+                    if (!e.is_final and sp.shouldStop()) {
+                        streaming_mod.abortStream(io, req_state, allocator);
+                        finish_reason = "stop";
+                        break;
+                    }
+                }
             }
             std.log.info("[OpenAI] Got token, is_final={}", .{e.is_final});
             if (e.is_final) {

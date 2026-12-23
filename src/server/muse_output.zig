@@ -24,6 +24,7 @@ pub const Splitter = struct {
     pending: std.ArrayList(u8) = .empty,
     header: std.ArrayList(u8) = .empty,
     state: State = .header,
+    tool_eom_stop: bool = false,
 
     const State = enum { outside, header, reasoning, content, tool };
     const max_marker = 24;
@@ -118,6 +119,9 @@ pub const Splitter = struct {
             std.mem.eql(u8, m, "<|eot|>") or
             std.mem.eql(u8, m, "<|end_of_text|>"))
         {
+            if (self.state == .tool and self.tool.items.len > 0 and std.mem.eql(u8, m, "<|eom|>")) {
+                self.tool_eom_stop = true;
+            }
             self.state = .outside;
         } else {
             return false;
@@ -164,4 +168,18 @@ test "Muse Splitter: separates multiple reasoning/content/tool blocks across 1-b
     try std.testing.expectEqualStrings("First thought.\n\nSecond thought.", sp.reasoning.items);
     try std.testing.expectEqualStrings("Calling tool.\n\nFinal answer.", sp.content.items);
     try std.testing.expectEqual(@as(usize, 0), sp.tool.items.len);
+    try std.testing.expect(!sp.tool_eom_stop);
+}
+
+test "Muse Splitter: signals tool_eom_stop on tool block <|eom|> but not on self/commentary" {
+    const allocator = std.testing.allocator;
+    var sp = Splitter.init(allocator);
+    defer sp.deinit();
+
+    try sp.feed(" to=self<|message|>Thinking.<|eom|>");
+    try std.testing.expect(!sp.tool_eom_stop);
+    try sp.feed("<|start|>assistant to=commentary<|message|>Reading file.<|eom|>");
+    try std.testing.expect(!sp.tool_eom_stop);
+    try sp.feed("<|start|>assistant to=read<|message|><atem:function_calls><atem:invoke name=\"read\"></atem:invoke></atem:function_calls><|eom|>");
+    try std.testing.expect(sp.tool_eom_stop);
 }

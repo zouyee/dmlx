@@ -76,6 +76,16 @@ pub const StructuredSplitter = union(enum) {
             .muse_glimmer => |*sp| sp.tool.items,
         };
     }
+
+    /// Returns true when the model finished a tool-call block with a non-EOS
+    /// message terminator (e.g. Muse Glimmer `to=<tool>...<|eom|>`) and the
+    /// server should stop generation immediately to hand control back to tools.
+    pub fn shouldStop(self: *const StructuredSplitter) bool {
+        return switch (self.*) {
+            .inkling => false,
+            .muse_glimmer => |*sp| sp.tool_eom_stop,
+        };
+    }
 };
 
 test "StructuredSplitter dispatches both inkling and muse_glimmer uniformly" {

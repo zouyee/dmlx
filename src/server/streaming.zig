@@ -201,10 +201,14 @@ pub fn handleStreamingCompletion(
                     ka_future.cancel(io);
                     ka_running = false;
                 }
-                streamStructuredEvent(allocator, &sse, sp, e, completion_id, created, req.model, tool_system != null, include_usage, prompt_tokens.len, if (e.is_final) req_state.finalTokenCount(io) else 0, if (e.is_final) req_state.cached_prompt_tokens else 0) catch {
+                const early_stop = streamStructuredEvent(allocator, &sse, sp, e, completion_id, created, req.model, tool_system != null, include_usage, prompt_tokens.len, if (e.is_final) req_state.finalTokenCount(io) else req_state.token_count, if (e.is_final) req_state.cached_prompt_tokens else 0) catch {
                     abortStream(io, req_state, allocator);
                     return;
                 };
+                if (early_stop) {
+                    abortStream(io, req_state, allocator);
+                    break;
+                }
                 if (e.is_final) break;
                 continue;
             }
@@ -523,17 +527,19 @@ fn streamStructuredEvent(
     prompt_tokens: usize,
     completion_tokens: usize,
     cached_tokens: usize,
-) !void {
+) !bool {
     const r0 = sp.reasoning().len;
     const c0 = sp.content().len;
     try sp.feed(e.token_text);
-    if (e.is_final) try sp.finish();
+    const early_stop = tool_mode and !e.is_final and sp.shouldStop();
+    const is_terminal = e.is_final or early_stop;
+    if (is_terminal) try sp.finish();
     const r = sp.reasoning();
     const cont = sp.content();
     if (r.len > r0) try sendReasoningChunk(sse, allocator, completion_id, created, model, r[r0..]);
     if (cont.len > c0) try sendContentChunk(sse, allocator, completion_id, created, model, cont[c0..], null);
-    if (!e.is_final) return;
-    const finish: []const u8 = if (e.finish_reason) |fr| switch (fr) {
+    if (!is_terminal) return false;
+    const finish: []const u8 = if (early_stop) "stop" else if (e.finish_reason) |fr| switch (fr) {
         .stop, .error_ => "stop",
         .length => "length",
     } else "stop";
@@ -558,6 +564,7 @@ fn streamStructuredEvent(
     }
     if (include_usage) try sendUsageChunk(sse, allocator, completion_id, created, model, prompt_tokens, completion_tokens, cached_tokens);
     try sse.sendEvent("[DONE]");
+    return early_stop;
 }
 
 /// Format + send one SSE reasoning chunk (frees its own buffer).
