@@ -1229,6 +1229,9 @@ pub const MuseGlimmerNativeRunner = struct {
     }
 
     fn updateAdaptiveDepth(self: *MuseGlimmerNativeRunner, sam_n: usize, verify_len: usize, acc_len: usize) void {
+        if (verify_len > 1) {
+            @import("../../server/metrics.zig").global.addMtpDrafts(@intCast(verify_len - 1), @intCast(acc_len -| 1));
+        }
         const df2 = self.df2 orelse return;
         if (sam_n == 0 and df2.cfg.block_size >= 16 and std.c.getenv("DMLX_DF2_TREE_NODES") == null) {
             // Roofline-adaptive L=8 <-> L=16 switching: stay at ridge point L=8 (~75 ms)

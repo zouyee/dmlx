@@ -16,6 +16,7 @@
 const std = @import("std");
 const dual_sam_mod = @import("../../engine/dual_sam.zig");
 const mtp_ctrl = @import("../../engine/mtp_depth_controller.zig");
+const metrics_mod = @import("../../server/metrics.zig");
 pub const native_cal = @import("native_calibration.zig");
 
 pub const DualSam = dual_sam_mod.DualSam;
@@ -250,6 +251,9 @@ pub const NativeSpecPlanner = struct {
         accepted_drafts: usize,
         round_ms: f64,
     ) void {
+        if (drafted > 0) {
+            metrics_mod.global.addMtpDrafts(@intCast(drafted), @intCast(accepted_drafts));
+        }
         self.sam.recordOutcome(used_bypass, self.last_bypass_source, drafted, accepted_drafts);
         if (!used_bypass and self.adaptive_enabled) {
             self.adaptive.observe(drafted, accepted_drafts);

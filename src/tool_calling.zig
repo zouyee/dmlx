@@ -731,7 +731,15 @@ fn parseAtemFormat(allocator: std.mem.Allocator, text: []const u8) !?ParseResult
         errdefer allocator.free(call_id);
         const call_type = try allocator.dupe(u8, "function");
         errdefer allocator.free(call_type);
-        const fn_name = try unescapeXmlAttr(allocator, raw_name);
+        const unescaped_name = try unescapeXmlAttr(allocator, raw_name);
+        const fn_name = blk_name: {
+            if (normalizeAtemToolName(unescaped_name)) |norm| {
+                const duped = try allocator.dupe(u8, norm);
+                allocator.free(unescaped_name);
+                break :blk_name duped;
+            }
+            break :blk_name unescaped_name;
+        };
         errdefer allocator.free(fn_name);
         const fn_args = try args_json.toOwnedSlice(allocator);
         errdefer allocator.free(fn_args);
@@ -749,6 +757,19 @@ fn parseAtemFormat(allocator: std.mem.Allocator, text: []const u8) !?ParseResult
         .calls = try calls.toOwnedSlice(allocator),
         .allocator = allocator,
     };
+}
+
+/// Normalizes ATEM namespaced tool names when a model duplicates the tool name
+/// as `X.X` (e.g. `bash.bash` -> `bash`) or prefixes `functions.X` -> `X`.
+fn normalizeAtemToolName(name: []const u8) ?[]const u8 {
+    const dot = std.mem.indexOfScalar(u8, name, '.') orelse return null;
+    const prefix = name[0..dot];
+    const suffix = name[dot + 1 ..];
+    if (suffix.len == 0) return null;
+    if (std.mem.eql(u8, prefix, suffix) or std.mem.eql(u8, prefix, "functions")) {
+        return suffix;
+    }
+    return null;
 }
 
 fn isValidJsonScalarOrContainer(allocator: std.mem.Allocator, trimmed: []const u8) bool {
@@ -1199,4 +1220,21 @@ test "detectFamily" {
     try std.testing.expectEqual(ModelFamily.qwen, detectFamily("Qwen2.5-7B"));
     try std.testing.expectEqual(ModelFamily.deepseek, detectFamily("DeepSeek-V3"));
     try std.testing.expectEqual(ModelFamily.unknown, detectFamily("Unknown"));
+}
+
+test "parseAtemFormat normalizes duplicated namespace tool names" {
+    const allocator = std.testing.allocator;
+    const text =
+        \\<atem:function_calls>
+        \\<atem:invoke name="bash.bash"><atem:parameter name="command">ls</atem:parameter></atem:invoke>
+        \\<atem:invoke name="functions.read"><atem:parameter name="path">a.py</atem:parameter></atem:invoke>
+        \\<atem:invoke name="mcp.search"><atem:parameter name="q">x</atem:parameter></atem:invoke>
+        \\</atem:function_calls>
+    ;
+    const result = (try parse(allocator, text, .muse_glimmer)).?;
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 3), result.calls.len);
+    try std.testing.expectEqualStrings("bash", result.calls[0].function.name);
+    try std.testing.expectEqualStrings("read", result.calls[1].function.name);
+    try std.testing.expectEqualStrings("mcp.search", result.calls[2].function.name);
 }
