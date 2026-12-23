@@ -88,6 +88,7 @@ pub const NativeFullAttnState = struct {
     prefix: ?*SharedPrefixBuf = null,
     offset: i32 = 0, // total logical KV length (prefix_len + tail_len)
     tail_cap: i32 = 0,
+    state_epoch: u64 = 1,
     n_kv_heads: usize = 2,
     head_dim: usize = 256,
 
@@ -166,6 +167,7 @@ pub const NativeFullAttnState = struct {
             .prefix_nbytes = if (self.prefix) |p| p.k.nbytes() else 0,
             .prefix_len = if (self.prefix) |p| p.len else 0,
             .prefix_cap = if (self.prefix) |p| p.cap else 0,
+            .state_epoch = self.state_epoch,
         };
     }
 };
@@ -278,6 +280,7 @@ pub const Qwen4NativeStates = struct {
                 f.prefix = null;
             }
             f.offset = 0;
+            f.state_epoch +%= 1;
         }
     }
 

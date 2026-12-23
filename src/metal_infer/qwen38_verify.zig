@@ -111,6 +111,7 @@ pub const Qwen38AttnStateView = extern struct {
     prefix_nbytes: usize = 0,
     prefix_len: i32 = 0,
     prefix_cap: i32 = 0,
+    state_epoch: u64 = 0,
 };
 
 pub const Qwen38QuestResolveFn = *const fn (
@@ -224,8 +225,6 @@ pub const Qwen38PrefillOutputs = extern struct {
     tap_bf16: ?*const anyopaque,
     gpu_ms: f64,
 };
-
-pub extern "c" fn qwen38_native_reset_kv_q8(eng: *Qwen38NativeEngine, slot: i32) void;
 
 pub extern "c" fn qwen38_native_prefill_chunk(
     eng: *Qwen38NativeEngine,

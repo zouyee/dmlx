@@ -1359,7 +1359,8 @@ int qwen4_native_verify_tree(
                     dmlx_kv_hadamard_bank_sync_layer(&e->kv_q8, enc, NULL, fi,
                                                      full_k[fi], full_v[fi], full_pk[fi], full_pv[fi],
                                                      inp->full_states[fi].k_slab_ptr, inp->full_states[fi].prefix_k_ptr,
-                                                     kv_cap, pref_len, pref_cap, (int32_t)old_kv, 0);
+                                                     kv_cap, pref_len, pref_cap, (int32_t)old_kv,
+                                                     inp->full_states[fi].state_epoch, 0);
                     DmlxKvHadamardLayer *q8l = &e->kv_q8.layers[fi];
                     uint32_t q8_qkv_params[7] = {
                         S, tail_old_kv, kv_cap, apc, rko, old_kv, (uint32_t)e->kv_q8.kv_cap
@@ -2930,12 +2931,6 @@ void qwen4_native_sync(Qwen4NativeEngine *eng) {
         [cb commit];
         [cb waitUntilCompleted];
     }
-}
-
-void qwen4_native_reset_kv_q8(Qwen4NativeEngine *eng) {
-    if (!eng) return;
-    Qwen4NativeEngineImpl *e = (__bridge Qwen4NativeEngineImpl *)eng;
-    dmlx_kv_hadamard_bank_reset(&e->kv_q8);
 }
 
 void qwen4_native_attach_ane(Qwen4NativeEngine *eng, void *ane_qkvz, void *ane_out, void *ane_sh) {

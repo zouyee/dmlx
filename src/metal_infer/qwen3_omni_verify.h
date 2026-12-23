@@ -64,6 +64,7 @@ typedef struct {
     void *v_slab_ptr;      // [1, 4, kv_cap, 128] bf16 (mutable)
     size_t slab_nbytes;
     int32_t kv_cap;
+    uint64_t state_epoch;
 } Qwen3OmniKvView;
 
 typedef struct Qwen3OmniNativeEngine Qwen3OmniNativeEngine;

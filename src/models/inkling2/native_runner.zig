@@ -179,6 +179,7 @@ const NativeVisitState = struct {
     cache_cap: i32 = 0,
     window: i32 = 0,
     is_affine8: bool = false,
+    state_epoch: u64 = 1,
 
     fn init(rt: *MetalRuntime, window: i32, use_q8: bool) !NativeVisitState {
         var s: NativeVisitState = .{ .window = window, .is_affine8 = (window == 0 and use_q8) };
@@ -209,6 +210,7 @@ const NativeVisitState = struct {
         self.cache_start = 0;
         self.cache_len = 0;
         self.cache_offset = 0;
+        self.state_epoch +%= 1;
         for (&self.conv) |*c| {
             if (c.ptr()) |p| @memset(@as([*]u8, @ptrCast(p))[0..c.nbytes()], 0);
         }
@@ -228,6 +230,7 @@ const NativeVisitState = struct {
         self.cache_offset = 0;
         self.cache_cap = 0;
         self.is_affine8 = want;
+        self.state_epoch +%= 1;
         try self.ensureCap(rt, INITIAL_KV_CAP);
     }
 
@@ -328,6 +331,7 @@ const NativeVisitState = struct {
             .conv_nbytes = .{ self.conv[0].nbytes(), self.conv[1].nbytes(), self.conv[2].nbytes(), self.conv[3].nbytes() },
             .is_affine8 = if (self.is_affine8) 1 else 0,
             .k_scales_ptr = self.k_scales.ptr(),
+            .state_epoch = self.state_epoch,
             .k_biases_ptr = self.k_biases.ptr(),
             .v_scales_ptr = self.v_scales.ptr(),
             .v_biases_ptr = self.v_biases.ptr(),
@@ -700,7 +704,6 @@ pub const Inkling2NativeRunner = struct {
         if (self.df2) |d| d.reset();
         self.spec.reset();
         for (&self.visits) |*v| v.reset();
-        ink2_nv.inkling2_native_reset_kv_q8(self.eng, 0);
     }
 
     fn ensureAne(self: *Inkling2NativeRunner) void {
@@ -1113,11 +1116,9 @@ pub const Inkling2NativeRunner = struct {
             if (self.df2) |df2| df2.reset();
             self.spec.reset();
             for (&self.visits) |*v| v.reset();
-            ink2_nv.inkling2_native_reset_kv_q8(self.eng, 0);
         } else if (slot <= 3) {
             if (self.df2) |df2| df2.resetSlot(slot) catch {};
             if (self.extra_slots[slot - 1]) |es| es.reset();
-            ink2_nv.inkling2_native_reset_kv_q8(self.eng, @intCast(slot));
         }
     }
 
@@ -1132,7 +1133,6 @@ pub const Inkling2NativeRunner = struct {
         ink2_nv.inkling2_native_sync(self.eng);
         const es = try self.ensureExtraSlot(slot);
         es.reset();
-        ink2_nv.inkling2_native_reset_kv_q8(self.eng, @intCast(slot));
         if (self.df2) |df2| try df2.resetSlot(slot);
 
         for (&es.visits) |*v| try v.ensureCap(&self.rt, @intCast(tokens.len));

@@ -100,6 +100,7 @@ pub const audio_vad_tests = @import("audio/vad.zig");
 pub const metal_runtime_tests = @import("metal_infer/metal_runtime.zig");
 pub const metal_prefill_gemm_tests = @import("metal_infer/metal_prefill_gemm.zig");
 pub const metal_prefill_attn_tests = @import("metal_infer/metal_prefill_attn.zig");
+pub const metal_lmhead_tests = @import("metal_infer/metal_lmhead.zig");
 pub const native_safetensors_tests = @import("native_loader/safetensors.zig");
 pub const qwen4_native_weights_tests = @import("models/qwen4/native_weights.zig");
 pub const qwen4_native_state_tests = @import("models/qwen4/native_state.zig");
@@ -201,6 +202,7 @@ test {
     _ = metal_runtime_tests;
     _ = metal_prefill_gemm_tests;
     _ = metal_prefill_attn_tests;
+    _ = metal_lmhead_tests;
     _ = native_safetensors_tests;
     _ = qwen4_native_weights_tests;
     _ = qwen4_native_state_tests;

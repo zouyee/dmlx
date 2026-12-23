@@ -275,6 +275,7 @@ pub const NativePrefixStore = struct {
                 );
             }
             fs.offset = snap.full_offset;
+            fs.state_epoch +%= 1;
 
             if (snap.qsa_block_k[fi].len > 0) {
                 if (qwen4_nv.qwen4_native_qsa_block_k_ptr(eng, @intCast(fi))) |blk_raw| {

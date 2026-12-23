@@ -15,6 +15,7 @@
 #include "metal_kv_cache.h"
 #include "metal_prefill_attn.h"
 #include "metal_prefill_gemm.h"
+#include "metal_lmhead.h"
 #include "metal_runtime.h"
 #include "qwen3_omni_verify.h"
 #include "qwen3_omni_verify_kernels.h"
@@ -42,6 +43,7 @@ struct Qwen3OmniNativeEngine {
     id<MTLLibrary> lib;
     id<MTLResidencySet> rset API_AVAILABLE(macos(15.0));
     DmlxPrefillGemm *prefill_gemm;
+    DmlxLmHead *lmhead;
     DmlxPrefillAttn *prefill_attn;
     DmlxGqaDecode *gqa_decode;
 
@@ -259,6 +261,7 @@ Qwen3OmniNativeEngine *qwen3_omni_native_create(const Qwen3OmniModelDesc *desc) 
         }
 
         eng->prefill_gemm = dmlx_prefill_gemm_create_with_device((__bridge void *)dev, (__bridge void *)queue);
+        eng->lmhead = dmlx_lmhead_create_with_device((__bridge void *)dev);
         eng->prefill_attn = dmlx_prefill_attn_create_with_device((__bridge void *)dev, (__bridge void *)queue);
         eng->gqa_decode   = dmlx_gqa_decode_create_with_device((__bridge void *)dev, (__bridge void *)queue);
 
@@ -308,6 +311,10 @@ void qwen3_omni_native_destroy(Qwen3OmniNativeEngine *eng) {
         if (eng->prefill_gemm) {
             dmlx_prefill_gemm_destroy(eng->prefill_gemm);
             eng->prefill_gemm = NULL;
+        }
+        if (eng->lmhead) {
+            dmlx_lmhead_destroy(eng->lmhead);
+            eng->lmhead = NULL;
         }
         if (eng->prefill_attn) {
             dmlx_prefill_attn_destroy(eng->prefill_attn);
@@ -492,7 +499,7 @@ static int omni_decode_step_impl(
                 dmlx_kv_hadamard_bank_sync_layer(&eng->kv_q8, enc, &ec, i,
                                                  k_sl, v_sl, k_sl, v_sl,
                                                  kv->k_slab_ptr, NULL,
-                                                 kv_cap, 0u, kv_cap, pos, sync_prefill_kv);
+                                                 kv_cap, 0u, kv_cap, pos, kv->state_epoch, sync_prefill_kv);
                 q8l->synced_len = pos + 1;
 
                 dmlx_enc_set_pso(enc, &ec, eng->p_qk_norm_rope_kvwrite_q8);
@@ -621,24 +628,36 @@ static int omni_decode_step_impl(
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         const uint32_t n_vocab = (uint32_t)eng->vocab_size;
-        const NSUInteger vocab_tgs = (NSUInteger)((n_vocab + 7u) / 8u);
-        dmlx_enc_set_pso(enc, &ec, eng->p_q4_gemv);
-        dmlx_enc_set_buf(enc, &ec, eng->b_normed, 0, 0);
-        dmlx_enc_set_buf(enc, &ec, eng->lm_head.w.buf, eng->lm_head.w.offset, 1);
-        dmlx_enc_set_buf(enc, &ec, eng->lm_head.scales.buf, eng->lm_head.scales.offset, 2);
-        dmlx_enc_set_buf(enc, &ec, eng->lm_head.biases.buf, eng->lm_head.biases.offset, 3);
-        dmlx_enc_set_buf(enc, &ec, eng->b_logits, 0, 4);
-        dmlx_enc_set_bytes(enc, &ec, &k2048, sizeof(uint32_t), 5);
-        dmlx_enc_set_bytes(enc, &ec, &n_vocab, sizeof(uint32_t), 6);
-        dmlx_enc_set_bytes(enc, &ec, &add0, sizeof(uint32_t), 7);
-        [enc dispatchThreadgroups:MTLSizeMake(vocab_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (out_token_id && !out_logits_bf16 && eng->lmhead &&
+            dmlx_lmhead_encode_argmax_q4_g64(
+                eng->lmhead, (__bridge void *)enc, 0,
+                (__bridge void *)eng->b_normed, 0, 1, 1,
+                (__bridge void *)eng->lm_head.w.buf, eng->lm_head.w.offset,
+                (__bridge void *)eng->lm_head.scales.buf, eng->lm_head.scales.offset,
+                (__bridge void *)eng->lm_head.biases.buf, eng->lm_head.biases.offset,
+                (__bridge void *)eng->b_argmax_tok, 0,
+                1, 2048, eng->vocab_size
+            ) == 0) {
+        } else {
+            const NSUInteger vocab_tgs = (NSUInteger)((n_vocab + 7u) / 8u);
+            dmlx_enc_set_pso(enc, &ec, eng->p_q4_gemv);
+            dmlx_enc_set_buf(enc, &ec, eng->b_normed, 0, 0);
+            dmlx_enc_set_buf(enc, &ec, eng->lm_head.w.buf, eng->lm_head.w.offset, 1);
+            dmlx_enc_set_buf(enc, &ec, eng->lm_head.scales.buf, eng->lm_head.scales.offset, 2);
+            dmlx_enc_set_buf(enc, &ec, eng->lm_head.biases.buf, eng->lm_head.biases.offset, 3);
+            dmlx_enc_set_buf(enc, &ec, eng->b_logits, 0, 4);
+            dmlx_enc_set_bytes(enc, &ec, &k2048, sizeof(uint32_t), 5);
+            dmlx_enc_set_bytes(enc, &ec, &n_vocab, sizeof(uint32_t), 6);
+            dmlx_enc_set_bytes(enc, &ec, &add0, sizeof(uint32_t), 7);
+            [enc dispatchThreadgroups:MTLSizeMake(vocab_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        if (out_token_id && eng->p_argmax_bf16) {
-            dmlx_enc_set_pso(enc, &ec, eng->p_argmax_bf16);
-            dmlx_enc_set_buf(enc, &ec, eng->b_logits, 0, 0);
-            dmlx_enc_set_buf(enc, &ec, eng->b_argmax_tok, 0, 1);
-            dmlx_enc_set_bytes(enc, &ec, &n_vocab, sizeof(uint32_t), 2);
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (out_token_id && eng->p_argmax_bf16) {
+                dmlx_enc_set_pso(enc, &ec, eng->p_argmax_bf16);
+                dmlx_enc_set_buf(enc, &ec, eng->b_logits, 0, 0);
+                dmlx_enc_set_buf(enc, &ec, eng->b_argmax_tok, 0, 1);
+                dmlx_enc_set_bytes(enc, &ec, &n_vocab, sizeof(uint32_t), 2);
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
         }
 
         [enc endEncoding];

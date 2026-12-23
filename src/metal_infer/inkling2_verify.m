@@ -15,6 +15,7 @@
 #include "inkling2_verify.h"
 #include "inkling2_verify_kernels.h"
 #include "metal_prefill_gemm.h"
+#include "metal_lmhead.h"
 #include "qwen4_ane.h"
 #include "metal_runtime.h"
 #import "metal_common.h"
@@ -97,6 +98,7 @@ typedef struct {
     id<MTLLibrary> lib;
     id<MTLResidencySet> residency_set API_AVAILABLE(macos(15.0));
     DmlxPrefillGemm *prefill_gemm;
+    DmlxLmHead *lmhead;
     Qwen4Ane *ane_qrg;
     Qwen4Ane *ane_out;
     id<MTLComputePipelineState> p_ane_unpack_bf16;
@@ -124,8 +126,6 @@ typedef struct {
     id<MTLComputePipelineState> p_qmm_k3072_m16;
     id<MTLComputePipelineState> p_qmm_lmhead_softcap;
     id<MTLComputePipelineState> p_qmm_lmhead_softcap_m16;
-    id<MTLComputePipelineState> p_qmm_lmhead_argmax;
-    id<MTLComputePipelineState> p_argmax_reduce_n;
     id<MTLComputePipelineState> p_tree_sconv_static;
     id<MTLComputePipelineState> p_tree_sconv_dynamic;
     id<MTLComputePipelineState> p_post_attn_conv_res;
@@ -501,8 +501,6 @@ Ink2NativeEngine *inkling2_native_create(const Ink2ModelDesc *desc) {
         eng->p_qmm_k3072_m16 = make_pso(dev, lib, @"ink2_qmm_bn16_k3072_m16");
         eng->p_qmm_lmhead_softcap = make_pso(dev, lib, @"ink2_qmm_lmhead_softcap");
         eng->p_qmm_lmhead_softcap_m16 = make_pso(dev, lib, @"ink2_qmm_lmhead_softcap_m16");
-        eng->p_qmm_lmhead_argmax = make_pso(dev, lib, @"ink2_qmm_lmhead_argmax");
-        eng->p_argmax_reduce_n = make_pso(dev, lib, @"ink2_argmax_reduce_n");
         eng->p_tree_sconv_static = make_pso(dev, lib, @"ink2_tree_sconv_static");
         eng->p_tree_sconv_dynamic = make_pso(dev, lib, @"ink2_tree_sconv_dynamic");
         eng->p_post_attn_conv_res = make_pso(dev, lib, @"ink2_post_attn_conv_res");
@@ -555,6 +553,7 @@ Ink2NativeEngine *inkling2_native_create(const Ink2ModelDesc *desc) {
         eng->p_pf_moe_reduce_vec4 = make_pso(dev, lib, @"ink2_pf_moe_reduce_vec4");
         eng->p_ane_unpack_bf16 = make_pso(dev, lib, @"ink2_ane_unpack_bf16");
         eng->prefill_gemm = dmlx_prefill_gemm_create_with_device((__bridge void *)dev, (__bridge void *)queue);
+        eng->lmhead = dmlx_lmhead_create_with_device((__bridge void *)dev);
         eng->p_pf_commit_conv = make_pso(dev, lib, @"ink2_pf_commit_conv");
         eng->p_pf_commit_kv = make_pso(dev, lib, @"ink2_pf_commit_kv");
         eng->p_pf_commit_kv_affine8_g64 = make_pso(dev, lib, @"ink2_pf_commit_kv_affine8_g64");
@@ -667,11 +666,9 @@ Ink2NativeEngine *inkling2_native_create(const Ink2ModelDesc *desc) {
         eng->buf_final_bf16 = [dev newBufferWithLength:MAX_L * H * 2 options:shared];
         eng->buf_tap = [dev newBufferWithLength:MAX_L * MAX_TAPS * H * 2 options:shared];
         eng->buf_logits_f32 = [dev newBufferWithLength:MAX_L * (size_t)eng->V_unpadded * 4 options:shared];
-        const size_t lmhead_tgs = (size_t)((eng->V_unpadded + 31) / 32);
-        const size_t argmax_parts = lmhead_tgs > 16 ? lmhead_tgs : 16;
         eng->buf_argmax = [dev newBufferWithLength:MAX_L * 4 options:shared];
-        eng->buf_argmax_pv = [dev newBufferWithLength:MAX_L * argmax_parts * 4 options:MTLResourceStorageModePrivate];
-        eng->buf_argmax_pi = [dev newBufferWithLength:MAX_L * argmax_parts * 4 options:MTLResourceStorageModePrivate];
+        eng->buf_argmax_pv = [dev newBufferWithLength:MAX_L * 16 * 4 options:shared];
+        eng->buf_argmax_pi = [dev newBufferWithLength:MAX_L * 16 * 4 options:shared];
         eng->buf_sample_pv = [dev newBufferWithLength:MAX_L * 32 * 32 * 4 options:shared];
         eng->buf_sample_pi = [dev newBufferWithLength:MAX_L * 32 * 32 * 4 options:shared];
         eng->buf_sample_kpos = [dev newBufferWithLength:MAX_L * 8 options:shared];
@@ -791,18 +788,6 @@ int inkling2_native_configure_kv_quant(Ink2NativeEngine *eng_ptr, int32_t bits, 
     }
 }
 
-void inkling2_native_reset_kv_q8(Ink2NativeEngine *eng_ptr, int32_t slot) {
-    if (!eng_ptr) return;
-    Ink2NativeEngineImpl *eng = (__bridge Ink2NativeEngineImpl *)eng_ptr;
-    if (slot < 0) {
-        for (int s = 0; s < MAX_BATCH_SLOTS; ++s) {
-            dmlx_kv_hadamard_bank_reset(&eng->kv_q8[s]);
-        }
-    } else if (slot < MAX_BATCH_SLOTS) {
-        dmlx_kv_hadamard_bank_reset(&eng->kv_q8[slot]);
-    }
-}
-
 void inkling2_native_destroy(Ink2NativeEngine *eng_ptr) {
     if (!eng_ptr) return;
     @autoreleasepool {
@@ -811,6 +796,10 @@ void inkling2_native_destroy(Ink2NativeEngine *eng_ptr) {
         if (eng->prefill_gemm) {
             dmlx_prefill_gemm_destroy(eng->prefill_gemm);
             eng->prefill_gemm = NULL;
+        }
+        if (eng->lmhead) {
+            dmlx_lmhead_destroy(eng->lmhead);
+            eng->lmhead = NULL;
         }
         if (@available(macos 15.0, *)) {
             if (eng->residency_set) {
@@ -1455,7 +1444,7 @@ static void encode_visit(
                                              ck, cv, pk, pv,
                                              vs->k_slab_ptr, vs->prefix_k_ptr,
                                              (uint32_t)vs->cache_cap, prefix_len, prefix_cap,
-                                             vs->cache_offset, 0);
+                                             vs->cache_offset, vs->state_epoch, 0);
             DmlxKvHadamardLayer *q8l = &eng->kv_q8[slot].layers[logical];
             uint32_t q8_prm[15] = {
                 (uint32_t)eng->nh, (uint32_t)eng->nkv, (uint32_t)eng->hd, (uint32_t)eng->d_rel,
@@ -2033,29 +2022,17 @@ static int inkling2_native_verify_tree_batch_impl(
         VT_BARRIER(enc);
         maybe_encode_tap(enc, eng, eng->buf_final_bf16, eng->num_visits, L);
 
-        // 7 & 8. LM Head: fused per-TG argmax on greedy verify skips full FP32 logit write+read.
-        if (compute_argmax && eng->p_qmm_lmhead_argmax && eng->p_argmax_reduce_n) {
-            const uint32_t n_tgs = (uint32_t)((eng->V_unpadded + 31) / 32);
-            uint32_t prm[3] = { (uint32_t)L, (uint32_t)eng->V_unpadded, n_tgs };
-            [enc setComputePipelineState:eng->p_qmm_lmhead_argmax];
-            [enc setBuffer:eng->buf_final_half offset:0 atIndex:0];
-            [enc setBuffer:eng->lm_head.w.buf offset:eng->lm_head.w.offset atIndex:1];
-            [enc setBuffer:eng->lm_head.scales.buf offset:eng->lm_head.scales.offset atIndex:2];
-            [enc setBuffer:eng->lm_head.biases.buf offset:eng->lm_head.biases.offset atIndex:3];
-            [enc setBuffer:eng->buf_argmax_pv offset:0 atIndex:4];
-            [enc setBuffer:eng->buf_argmax_pi offset:0 atIndex:5];
-            [enc setBytes:prm length:sizeof(prm) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_tgs, (NSUInteger)((L + 7) / 8), 1)
-                threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
-            VT_BARRIER(enc);
-
-            [enc setComputePipelineState:eng->p_argmax_reduce_n];
-            [enc setBuffer:eng->buf_argmax_pv offset:0 atIndex:0];
-            [enc setBuffer:eng->buf_argmax_pi offset:0 atIndex:1];
-            [enc setBuffer:eng->buf_argmax offset:0 atIndex:2];
-            [enc setBytes:&n_tgs length:sizeof(n_tgs) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)L, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        // 7 & 8. LM Head: shared fused per-TG argmax on greedy verify skips full FP32 logit write+read.
+        if (compute_argmax && eng->lmhead &&
+            dmlx_lmhead_encode_argmax_q4_g64(
+                eng->lmhead, (__bridge void *)enc, 1,
+                (__bridge void *)eng->buf_final_half, 0, 0, 1,
+                (__bridge void *)eng->lm_head.w.buf, eng->lm_head.w.offset,
+                (__bridge void *)eng->lm_head.scales.buf, eng->lm_head.scales.offset,
+                (__bridge void *)eng->lm_head.biases.buf, eng->lm_head.biases.offset,
+                (__bridge void *)eng->buf_argmax, 0,
+                L, H, eng->V_unpadded
+            ) == 0) {
         } else {
             const bool use_m16 = (L > 8 && eng->p_qmm_lmhead_softcap_m16 != nil);
             uint32_t prm[3] = { (uint32_t)L, (uint32_t)eng->V_unpadded, f32_bits(eng->final_logit_softcap) };

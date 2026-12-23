@@ -293,7 +293,6 @@ pub const Qwen4NativeRunner = struct {
             };
         }
         self.spec.reset();
-        qwen4_nv.qwen4_native_reset_kv_q8(self.eng);
         self.pending_reset = true;
     }
 
@@ -397,7 +396,6 @@ pub const Qwen4NativeRunner = struct {
                     &self.qsa_n_complete,
                     self.df2,
                 );
-                qwen4_nv.qwen4_native_reset_kv_q8(self.eng);
                 self.active_tokens.clearRetainingCapacity();
                 try self.active_tokens.appendSlice(self.allocator, snap.tokens);
                 run_tokens = tokens[snap.tokens.len..];

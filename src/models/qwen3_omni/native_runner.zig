@@ -146,6 +146,7 @@ const NativeKvLayer = struct {
     k_cache: Buf = .{}, // [1, 4, cap, 128] bf16
     v_cache: Buf = .{},
     cap: i32 = 0,
+    state_epoch: u64 = 1,
 
     fn deinit(self: *NativeKvLayer, rt: *MetalRuntime) void {
         rt.freeBuf(&self.k_cache);
@@ -188,6 +189,7 @@ const NativeKvLayer = struct {
             .v_slab_ptr = self.v_cache.ptr(),
             .slab_nbytes = self.k_cache.nbytes(),
             .kv_cap = self.cap,
+            .state_epoch = self.state_epoch,
         };
     }
 };
@@ -453,6 +455,7 @@ pub const Qwen3OmniNativeRunner = struct {
                 run_tokens = tokens[snap.tokens.len..];
             } else {
                 self.pos = 0;
+                for (&self.kv) |*k| k.state_epoch +%= 1;
                 self.active_tokens.clearRetainingCapacity();
                 self.sync_prefill_kv_next = false;
             }
@@ -932,6 +935,7 @@ pub const Qwen3OmniNativeRunner = struct {
             }
         }
         self.pos = snap.pos;
+        for (&self.kv) |*k| k.state_epoch +%= 1;
         self.sync_prefill_kv_next = true;
         self.active_tokens.clearRetainingCapacity();
         try self.active_tokens.appendSlice(self.allocator, snap.tokens);

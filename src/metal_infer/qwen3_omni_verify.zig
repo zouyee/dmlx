@@ -56,6 +56,7 @@ pub const Qwen3OmniKvView = extern struct {
     v_slab_ptr: ?*anyopaque,
     slab_nbytes: usize,
     kv_cap: i32,
+    state_epoch: u64 = 0,
 };
 
 pub const Qwen3OmniNativeEngine = opaque {};

@@ -111,6 +111,7 @@ typedef struct {
     size_t prefix_nbytes;
     int32_t prefix_len;
     int32_t prefix_cap;
+    uint64_t state_epoch;
 } Qwen38AttnStateView;
 
 // Callback invoked ONLY when `paged_has_cold != 0` at a FullAttn layer:
@@ -251,8 +252,6 @@ typedef struct {
     const void *tap_bf16;         // [S, 5*H] bf16 (valid when capture_taps != 0)
     double gpu_ms;
 } Qwen38PrefillOutputs;
-
-void qwen38_native_reset_kv_q8(Qwen38NativeEngine *eng, int32_t slot);
 
 int qwen38_native_prefill_chunk(
     Qwen38NativeEngine *eng,

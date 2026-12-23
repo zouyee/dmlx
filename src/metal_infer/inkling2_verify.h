@@ -159,6 +159,7 @@ typedef struct {
     void *v_scales_ptr;
     void *v_biases_ptr;
     size_t sb_nbytes;
+    uint64_t state_epoch;
 } Ink2VisitStateView;
 
 typedef struct {
@@ -302,7 +303,6 @@ int inkling2_native_prefill_chunk(
 
 void inkling2_native_attach_ane(Ink2NativeEngine *eng, void *ane_qrg, void *ane_out);
 int inkling2_native_configure_kv_quant(Ink2NativeEngine *eng, int32_t bits, int32_t max_seq);
-void inkling2_native_reset_kv_q8(Ink2NativeEngine *eng, int32_t slot);
 
 #ifdef __cplusplus
 }

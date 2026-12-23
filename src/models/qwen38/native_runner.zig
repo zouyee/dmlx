@@ -135,6 +135,7 @@ const NativeAttnState = struct {
     v_cache: Buf = .{},
     offset: i32 = 0,
     cap: i32 = 0,
+    state_epoch: u64 = 1,
 
     fn deinit(self: *NativeAttnState, rt: *MetalRuntime) void {
         rt.freeBuf(&self.k_cache);
@@ -183,6 +184,7 @@ const NativeAttnState = struct {
             .slab_nbytes = self.k_cache.nbytes(),
             .old_kv_len = self.offset,
             .kv_cap = self.cap,
+            .state_epoch = self.state_epoch,
         };
     }
 };
@@ -271,7 +273,10 @@ pub const Qwen38NativeRunner = struct {
                 if (s.conv_state.ptr()) |p| @memset(@as([*]u8, @ptrCast(p))[0..s.conv_state.nbytes()], 0);
                 if (s.ssm_state.ptr()) |p| @memset(@as([*]u8, @ptrCast(p))[0..s.ssm_state.nbytes()], 0);
             }
-            for (&self.attn_states) |*s| s.offset = 0;
+            for (&self.attn_states) |*s| {
+                s.offset = 0;
+                s.state_epoch +%= 1;
+            }
             self.spec.reset();
         }
     };
@@ -539,8 +544,10 @@ pub const Qwen38NativeRunner = struct {
             if (s.conv_state.ptr()) |p| @memset(@as([*]u8, @ptrCast(p))[0..s.conv_state.nbytes()], 0);
             if (s.ssm_state.ptr()) |p| @memset(@as([*]u8, @ptrCast(p))[0..s.ssm_state.nbytes()], 0);
         }
-        for (&self.attn_states) |*s| s.offset = 0;
-        q38_nv.qwen38_native_reset_kv_q8(self.eng, 0);
+        for (&self.attn_states) |*s| {
+            s.offset = 0;
+            s.state_epoch +%= 1;
+        }
         self.active_tokens.clearRetainingCapacity();
         self.rope_delta = 0;
         self.has_vision_prompt = false;
@@ -1054,7 +1061,6 @@ pub const Qwen38NativeRunner = struct {
             self.reset() catch {};
         } else if (self.extra_slot) |es| {
             es.clear();
-            q38_nv.qwen38_native_reset_kv_q8(self.eng, 1);
         }
     }
 
@@ -1068,7 +1074,6 @@ pub const Qwen38NativeRunner = struct {
         if (self.dspine) |ds| try ds.resetSlot(1);
         const es = try self.ensureExtraSlot();
         es.clear();
-        q38_nv.qwen38_native_reset_kv_q8(self.eng, 1);
 
         var gdn_views: [MAX_GDN]q38_nv.Qwen38GdnStateView = undefined;
         var attn_views: [MAX_ATTN]q38_nv.Qwen38AttnStateView = undefined;
@@ -1510,7 +1515,6 @@ pub const Qwen38NativeRunner = struct {
     }
 
     fn restorePrefixSnapshot(self: *Qwen38NativeRunner, snap: *const PrefixSnap) !void {
-        q38_nv.qwen38_native_reset_kv_q8(self.eng, 0);
         for (&self.attn_states) |*s| try s.ensureCap(&self.rt, snap.offset);
         for (0..MAX_GDN) |gi| {
             @memcpy(@as([*]u8, @ptrCast(self.gdn_states[gi].conv_state.ptr().?))[0..snap.gdn_conv[gi].len], snap.gdn_conv[gi]);
@@ -1528,6 +1532,7 @@ pub const Qwen38NativeRunner = struct {
                 @memcpy(vd[hi * head_cap .. hi * head_cap + head_used], snap.attn_v[ai][hi * head_used .. (hi + 1) * head_used]);
             }
             self.attn_states[ai].offset = snap.offset;
+            self.attn_states[ai].state_epoch +%= 1;
         }
         if (self.dspine) |ds| {
             ds.sync();

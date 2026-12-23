@@ -147,6 +147,7 @@ pub const Ink2VisitStateView = extern struct {
     v_scales_ptr: ?*anyopaque = null,
     v_biases_ptr: ?*anyopaque = null,
     sb_nbytes: usize = 0,
+    state_epoch: u64 = 0,
 };
 
 pub const Ink2VerifyInputs = extern struct {
@@ -302,8 +303,3 @@ pub extern "c" fn inkling2_native_configure_kv_quant(
     bits: i32,
     max_seq: i32,
 ) c_int;
-
-pub extern "c" fn inkling2_native_reset_kv_q8(
-    eng: *Ink2NativeEngine,
-    slot: i32,
-) void;

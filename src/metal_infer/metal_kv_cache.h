@@ -479,6 +479,7 @@ typedef struct {
     DmlxKvLayer kv;
     const void *last_bf16_k_ptr;
     const void *last_prefix_k_ptr;
+    uint64_t last_state_epoch;
     uint32_t last_prefix_len;
     int32_t synced_len;
 } DmlxKvHadamardLayer;
@@ -569,6 +570,7 @@ static inline void dmlx_kv_hadamard_bank_reset(DmlxKvHadamardBank *bank) {
         bank->layers[i].synced_len = 0;
         bank->layers[i].last_bf16_k_ptr = NULL;
         bank->layers[i].last_prefix_k_ptr = NULL;
+        bank->layers[i].last_state_epoch = 0;
         bank->layers[i].last_prefix_len = 0;
     }
 }
@@ -661,10 +663,12 @@ static inline int dmlx_kv_hadamard_bank_sync_layer(
     uint32_t prefix_len,
     uint32_t prefix_cap,
     int32_t old_kv_len,
+    uint64_t state_epoch,
     int32_t force_resync
 ) {
     DmlxKvHadamardLayer *ly = &bank->layers[layer_idx];
     const int ptr_changed = (ly->last_bf16_k_ptr != raw_k_ptr) ||
+                            (state_epoch != ly->last_state_epoch) ||
                             (prefix_len != ly->last_prefix_len) ||
                             (prefix_len > 0 && ly->last_prefix_k_ptr != raw_pk_ptr);
     int32_t start_pos = 0;
@@ -677,6 +681,7 @@ static inline int dmlx_kv_hadamard_bank_sync_layer(
     const int32_t count = old_kv_len - start_pos;
     ly->last_bf16_k_ptr = raw_k_ptr;
     ly->last_prefix_k_ptr = (prefix_len > 0) ? raw_pk_ptr : NULL;
+    ly->last_state_epoch = state_epoch;
     ly->last_prefix_len = prefix_len;
     ly->synced_len = old_kv_len;
     if (count <= 0) return 0;
