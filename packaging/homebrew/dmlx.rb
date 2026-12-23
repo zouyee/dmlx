@@ -12,8 +12,8 @@
 class Dmlx < Formula
   desc "Zig inference runtime for Apple Silicon with speculative decoding"
   homepage "https://github.com/zouyee/dmlx"
-  url "https://github.com/zouyee/dmlx/releases/download/v0.0.14/dmlx-v0.0.14-macos-arm64.tar.gz"
-  sha256 "c8a36d183ed7f37ec3fafa3752049e20e98dd531d492e6de081e2db775dd245e"
+  url "https://github.com/zouyee/dmlx/releases/download/v0.0.15/dmlx-v0.0.15-macos-arm64.tar.gz"
+  sha256 "ebeb23df8f35f45e8ca1232509131a1ffee1046796110badebdd2f754b4bb1f7"
   license "Apache-2.0"
 
   depends_on arch: :arm64
