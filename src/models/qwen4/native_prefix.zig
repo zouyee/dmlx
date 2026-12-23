@@ -14,6 +14,7 @@ const std = @import("std");
 const state_mod = @import("native_state.zig");
 const ple_mod = @import("ple.zig");
 const df2_mod = @import("native_dflash2.zig");
+const prefix_table = @import("../common/prefix_slot_table.zig");
 const qwen4_nv = @import("../../metal_infer/qwen4_verify.zig");
 
 const Qwen4NativeStates = state_mod.Qwen4NativeStates;
@@ -37,12 +38,23 @@ pub const NativePrefixSnap = struct {
     qsa_pending_len: [16]usize = .{0} ** 16,
     qsa_n_complete: [16]i32 = .{0} ** 16,
     qsa_block_k: [16][]u8 = .{&.{}} ** 16,
-    has_df2: bool = false,
-    df2_ring_k: [5][]u8 = .{&.{}} ** 5,
-    df2_ring_v: [5][]u8 = .{&.{}} ** 5,
-    df2_ring_fed: i64 = 0,
-    df2_ring_write: i32 = 0,
-    stamp: u64 = 0,
+    df2_ring: ?Qwen4NativeDFlash2.RingSnapshot = null,
+    last_used: u64 = 0,
+
+    pub fn tokensSlice(self: *const NativePrefixSnap) []const u32 {
+        return self.tokens;
+    }
+
+    pub fn byteSize(self: *const NativePrefixSnap) usize {
+        var total: usize = self.tokens.len * @sizeOf(u32) + self.ple_conv.len;
+        for (self.gdn_conv) |b| total += b.len;
+        for (self.gdn_ssm) |b| total += b.len;
+        for (self.full_k) |b| total += b.len;
+        for (self.full_v) |b| total += b.len;
+        for (self.qsa_block_k) |b| total += b.len;
+        if (self.df2_ring) |*r| total += r.byteSize();
+        return total;
+    }
 
     pub fn deinit(self: *NativePrefixSnap, allocator: std.mem.Allocator) void {
         if (self.tokens.len > 0) allocator.free(self.tokens);
@@ -59,13 +71,9 @@ pub const NativePrefixSnap = struct {
             if (b.len > 0) allocator.free(b.*);
             b.* = &.{};
         }
-        for (&self.df2_ring_k) |*b| {
-            if (b.len > 0) allocator.free(b.*);
-            b.* = &.{};
-        }
-        for (&self.df2_ring_v) |*b| {
-            if (b.len > 0) allocator.free(b.*);
-            b.* = &.{};
+        if (self.df2_ring) |*r| {
+            r.deinit(allocator);
+            self.df2_ring = null;
         }
         self.* = .{};
     }
@@ -73,30 +81,30 @@ pub const NativePrefixSnap = struct {
 
 pub const NativePrefixStore = struct {
     allocator: std.mem.Allocator,
-    slots: [MAX_SLOTS]NativePrefixSnap = .{ .{}, .{} },
-    next_stamp: u64 = 1,
+    cache: prefix_table.PrefixCache(NativePrefixSnap, MAX_SLOTS),
 
     pub fn init(allocator: std.mem.Allocator) NativePrefixStore {
-        return .{ .allocator = allocator };
+        return .{
+            .allocator = allocator,
+            .cache = prefix_table.PrefixCache(NativePrefixSnap, MAX_SLOTS).initDefault(),
+        };
     }
 
     pub fn deinit(self: *NativePrefixStore) void {
-        for (&self.slots) |*s| s.deinit(self.allocator);
+        self.cache.deinit(self.allocator);
     }
 
     /// Finds the longest cached snapshot that is a strict prefix of `prompt`
     /// (`snap.tokens.len < prompt.len` so at least 1 token remains to compute logits).
-    pub fn findBestMatch(self: *const NativePrefixStore, prompt: []const u32, want_df2: bool) ?*const NativePrefixSnap {
-        var best: ?*const NativePrefixSnap = null;
-        for (&self.slots) |*s| {
-            if (s.tokens.len == 0 or s.tokens.len >= prompt.len) continue;
-            if (want_df2 and !s.has_df2) continue;
-            if (!std.mem.eql(u32, s.tokens, prompt[0..s.tokens.len])) continue;
-            if (best == null or s.tokens.len > best.?.tokens.len) {
-                best = s;
+    pub fn findBestMatch(self: *NativePrefixStore, prompt: []const u32, want_df2: bool) ?*const NativePrefixSnap {
+        const pred = struct {
+            fn ok(need_df2: bool, slot: *const NativePrefixSnap, _: bool) bool {
+                return !need_df2 or slot.df2_ring != null;
             }
-        }
-        return best;
+        }.ok;
+        const idx = self.cache.findBestMatchFiltered(prompt, false, want_df2, pred) orelse return null;
+        self.cache.touch(idx);
+        return &self.cache.slots[idx].?;
     }
 
     pub fn save(
@@ -107,31 +115,21 @@ pub const NativePrefixStore = struct {
         qsa_pending: *const [16][QSA_COMPRESS][QSA_DIM]f32,
         qsa_pending_len: *const [16]usize,
         qsa_n_complete: *const [16]i32,
-        df2: ?*const Qwen4NativeDFlash2,
+        df2: ?*Qwen4NativeDFlash2,
     ) !void {
         if (tokens.len < 64 or tokens.len > MAX_SNAP_TOKENS) return;
         if (states.full.len == 0) return;
         const offset = states.full[0].offset;
         if (offset != @as(i32, @intCast(tokens.len))) return;
 
-        // Avoid duplicate snapshot of identical token sequence.
-        for (&self.slots) |*s| {
-            if (s.tokens.len == tokens.len and std.mem.eql(u32, s.tokens, tokens)) {
-                s.stamp = self.next_stamp;
-                self.next_stamp += 1;
+        if (self.cache.findExact(tokens)) |idx| {
+            const existing = &self.cache.slots[idx].?;
+            if (df2 == null or existing.df2_ring != null) {
+                self.cache.touch(idx);
                 return;
             }
         }
-
-        // Pick empty slot or least-recently-used slot.
-        var victim: usize = 0;
-        for (0..MAX_SLOTS) |i| {
-            if (self.slots[i].tokens.len == 0) {
-                victim = i;
-                break;
-            }
-            if (self.slots[i].stamp < self.slots[victim].stamp) victim = i;
-        }
+        qwen4_nv.qwen4_native_sync(eng);
 
         var snap: NativePrefixSnap = .{};
         errdefer snap.deinit(self.allocator);
@@ -207,24 +205,10 @@ pub const NativePrefixStore = struct {
         }
 
         if (df2) |d| {
-            snap.has_df2 = true;
-            snap.df2_ring_fed = d.ring_fed;
-            snap.df2_ring_write = d.ring_write;
-            for (0..5) |li| {
-                const kb = d.ring_k[li].nbytes();
-                snap.df2_ring_k[li] = try self.allocator.alloc(u8, kb);
-                @memcpy(snap.df2_ring_k[li], @as([*]const u8, @ptrCast(d.ring_k[li].constPtr().?))[0..kb]);
-                const vb = d.ring_v[li].nbytes();
-                snap.df2_ring_v[li] = try self.allocator.alloc(u8, vb);
-                @memcpy(snap.df2_ring_v[li], @as([*]const u8, @ptrCast(d.ring_v[li].constPtr().?))[0..vb]);
-            }
+            snap.df2_ring = try d.captureRing(self.allocator, 0);
         }
 
-        snap.stamp = self.next_stamp;
-        self.next_stamp += 1;
-
-        self.slots[victim].deinit(self.allocator);
-        self.slots[victim] = snap;
+        _ = self.cache.put(self.allocator, snap);
     }
 
     pub fn restore(
@@ -236,6 +220,7 @@ pub const NativePrefixStore = struct {
         qsa_n_complete: *[16]i32,
         df2: ?*Qwen4NativeDFlash2,
     ) !void {
+        qwen4_nv.qwen4_native_sync(eng);
         const off_u: usize = @intCast(snap.full_offset);
         try states.ensureAllTailCaps(snap.full_offset);
 
@@ -289,14 +274,10 @@ pub const NativePrefixStore = struct {
         qsa_n_complete.* = snap.qsa_n_complete;
 
         if (df2) |d| {
-            d.reset();
-            if (snap.has_df2) {
-                d.ring_fed = snap.df2_ring_fed;
-                d.ring_write = snap.df2_ring_write;
-                for (0..5) |li| {
-                    @memcpy(@as([*]u8, @ptrCast(d.ring_k[li].ptr().?))[0..snap.df2_ring_k[li].len], snap.df2_ring_k[li]);
-                    @memcpy(@as([*]u8, @ptrCast(d.ring_v[li].ptr().?))[0..snap.df2_ring_v[li].len], snap.df2_ring_v[li]);
-                }
+            if (snap.df2_ring) |*ring| {
+                try d.restoreRing(0, ring);
+            } else {
+                d.reset();
             }
         }
     }

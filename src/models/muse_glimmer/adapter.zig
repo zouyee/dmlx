@@ -147,6 +147,20 @@ const MuseGlimmerNativeOnlyAdapter = struct {
         return self.runner.stepBatchSpeculative(active_slots, anchors, out_tokens, out_counts);
     }
 
+    fn stepBatchSpeculativeSampledNative(
+        ptr: *anyopaque,
+        active_slots: []const usize,
+        anchors: []const u32,
+        params: []const generation.NativeSampleParams,
+        out_tokens: [][8]u32,
+        out_counts: []usize,
+    ) anyerror!void {
+        const self: *MuseGlimmerNativeOnlyAdapter = @ptrCast(@alignCast(ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        return self.runner.stepBatchSpeculativeSampled(active_slots, anchors, params, out_tokens, out_counts);
+    }
+
     fn releaseSlotNative(ptr: *anyopaque, slot: usize) void {
         const self: *MuseGlimmerNativeOnlyAdapter = @ptrCast(@alignCast(ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
@@ -332,6 +346,7 @@ const muse_native_batch_ops = generation.NativeBatchOps{
     .max_slots = 2,
     .prefillSlot = &MuseGlimmerNativeOnlyAdapter.prefillSlotNative,
     .stepBatchSpeculative = &MuseGlimmerNativeOnlyAdapter.stepBatchSpeculativeNative,
+    .stepBatchSpeculativeSampled = &MuseGlimmerNativeOnlyAdapter.stepBatchSpeculativeSampledNative,
     .releaseSlot = &MuseGlimmerNativeOnlyAdapter.releaseSlotNative,
 };
 

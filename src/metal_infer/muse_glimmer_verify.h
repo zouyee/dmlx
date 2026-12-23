@@ -222,6 +222,7 @@ int muse_glimmer_native_restore_kv(
 );
 
 void muse_glimmer_native_snapshot_destroy(MuseKvSnapshot *snap);
+size_t muse_glimmer_native_snapshot_bytes(const MuseKvSnapshot *snap);
 
 #ifdef __cplusplus
 }

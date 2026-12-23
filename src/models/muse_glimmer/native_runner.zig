@@ -99,27 +99,25 @@ const MAX_PREFIX_TOKENS: usize = 32768;
 const MusePrefixSlot = struct {
     tokens: []u32,
     kv_snap: *muse_nv.OpaqueSnapshot,
-    df2_ring_k: [5][]u8 = .{&.{}} ** 5,
-    df2_ring_v: [5][]u8 = .{&.{}} ** 5,
-    df2_ring_fed: i64 = 0,
-    df2_ring_write: i32 = 0,
-    has_df2: bool = false,
+    df2_ring: ?native_df2.Qwen4NativeDFlash2.RingSnapshot = null,
     last_used: u64 = 0,
 
     pub fn tokensSlice(self: *const MusePrefixSlot) []const u32 {
         return self.tokens;
     }
 
+    pub fn byteSize(self: *const MusePrefixSlot) usize {
+        var total: usize = self.tokens.len * @sizeOf(u32) + muse_nv.muse_glimmer_native_snapshot_bytes(self.kv_snap);
+        if (self.df2_ring) |*r| total += r.byteSize();
+        return total;
+    }
+
     pub fn deinit(self: *MusePrefixSlot, allocator: std.mem.Allocator) void {
         allocator.free(self.tokens);
         muse_nv.muse_glimmer_native_snapshot_destroy(self.kv_snap);
-        for (&self.df2_ring_k) |*b| {
-            if (b.len > 0) allocator.free(b.*);
-            b.* = &.{};
-        }
-        for (&self.df2_ring_v) |*b| {
-            if (b.len > 0) allocator.free(b.*);
-            b.* = &.{};
+        if (self.df2_ring) |*r| {
+            r.deinit(allocator);
+            self.df2_ring = null;
         }
     }
 };
@@ -145,7 +143,7 @@ pub const MuseGlimmerNativeRunner = struct {
     slot1_pos: i32 = 0,
     spec: native_spec.NativeSpecPlanner,
     slot1_spec: ?native_spec.NativeSpecPlanner = null,
-    prefix_slots: prefix_table.PrefixSlotTable(MusePrefixSlot, MAX_PREFIX_SLOTS) = .{},
+    prefix_slots: prefix_table.PrefixCache(MusePrefixSlot, MAX_PREFIX_SLOTS),
 
     pub fn init(allocator: std.mem.Allocator, config_json: []const u8, model_path: []const u8) !*MuseGlimmerNativeRunner {
         const self = try allocator.create(MuseGlimmerNativeRunner);
@@ -288,6 +286,7 @@ pub const MuseGlimmerNativeRunner = struct {
             .full_attn_kv_bits = kv_bits,
             .pos = 0,
             .spec = native_spec.NativeSpecPlanner.initWithCalibration(allocator, 7, model_path),
+            .prefix_slots = prefix_table.PrefixCache(MusePrefixSlot, MAX_PREFIX_SLOTS).initDefault(),
         };
         _ = self.ensureAneFfn();
         return self;
@@ -324,8 +323,9 @@ pub const MuseGlimmerNativeRunner = struct {
             self.layers,
             eff_bits,
         ) catch return;
+        if (self.df2) |df2| df2.sync();
         muse_nv.muse_glimmer_native_destroy(self.eng);
-        self.prefix_slots.deinit(self.allocator);
+        self.prefix_slots.evictAll(self.allocator);
         self.eng = next_eng;
         if (self.df2) |df2| {
             var tap_layers: [5]i32 = @splat(0);
@@ -336,6 +336,7 @@ pub const MuseGlimmerNativeRunner = struct {
         }
         self.full_attn_kv_bits = eff_bits;
         self.pos = 0;
+        self.slot1_pos = 0;
     }
 
     pub fn enableDFlash2(self: *MuseGlimmerNativeRunner, drafter_dir: []const u8, max_draft_nodes: usize) !void {
@@ -599,6 +600,28 @@ pub const MuseGlimmerNativeRunner = struct {
         out_tokens: [][8]u32,
         out_counts: []usize,
     ) !void {
+        return self.stepBatchSpeculativeImpl(active_slots, anchors, null, out_tokens, out_counts);
+    }
+
+    pub fn stepBatchSpeculativeSampled(
+        self: *MuseGlimmerNativeRunner,
+        active_slots: []const usize,
+        anchors: []const u32,
+        params: []const generation.NativeSampleParams,
+        out_tokens: [][8]u32,
+        out_counts: []usize,
+    ) !void {
+        return self.stepBatchSpeculativeImpl(active_slots, anchors, params, out_tokens, out_counts);
+    }
+
+    fn stepBatchSpeculativeImpl(
+        self: *MuseGlimmerNativeRunner,
+        active_slots: []const usize,
+        anchors: []const u32,
+        sample_params: ?[]const generation.NativeSampleParams,
+        out_tokens: [][8]u32,
+        out_counts: []usize,
+    ) !void {
         const B = active_slots.len;
         if (B == 0 or B > 2) return error.InvalidBatchSize;
 
@@ -606,6 +629,12 @@ pub const MuseGlimmerNativeRunner = struct {
             const slot = active_slots[0];
             if (slot == 0) {
                 _ = muse_nv.muse_glimmer_native_select_slot(self.eng, 0);
+                if (sample_params) |ps| {
+                    if (ps[0].temperature > 0.0) {
+                        out_counts[0] = try self.stepSpeculativeSampled(anchors[0], ps[0], &out_tokens[0]);
+                        return;
+                    }
+                }
                 out_counts[0] = try self.stepSpeculative(anchors[0], &out_tokens[0]);
                 return;
             }
@@ -635,8 +664,19 @@ pub const MuseGlimmerNativeRunner = struct {
             ids[0] = anchors[0];
             for (1..verify_len) |i| ids[i] = draft_toks[i - 1];
 
+            const p0_opt: ?generation.NativeSampleParams = if (sample_params) |ps|
+                (if (ps[0].temperature > 0.0) ps[0] else null)
+            else
+                null;
+            const row_buf: ?[]f32 = if (p0_opt != null)
+                (try self.ensureSpecLogitsBuf())[0..self.cfg.text.vocab_size]
+            else
+                null;
+
             var argmax: [8]i32 = undefined;
             const base_pos = self.slot1_pos;
+            // Passing out_argmax_ids = null when sampling disables fused lm_head argmax
+            // so `b_logits` is populated for `muse_glimmer_native_read_logits_row`.
             if (muse_nv.muse_glimmer_native_forward_ids_ex(
                 self.eng,
                 &ids,
@@ -644,21 +684,36 @@ pub const MuseGlimmerNativeRunner = struct {
                 base_pos,
                 0,
                 null,
-                &argmax,
+                if (p0_opt != null) null else &argmax,
                 null,
                 null,
             ) != 0) return error.MuseNativeForwardFailed;
+            errdefer muse_nv.muse_glimmer_native_rollback_kv_slot(self.eng, 1, base_pos);
 
             var acc_len: usize = 0;
             var paths: [1][8]i32 = .{.{ 0, 0, 0, 0, 0, 0, 0, 0 }};
-            for (0..verify_len) |i| {
-                const pred: u32 = @intCast(@max(argmax[i], 0));
-                out_tokens[0][acc_len] = pred;
-                paths[0][acc_len] = @intCast(i);
-                acc_len += 1;
-                if (i + 1 >= verify_len or pred != ids[i + 1]) break;
+            if (p0_opt) |p| {
+                const buf = row_buf.?;
+                for (0..verify_len) |i| {
+                    if (muse_nv.muse_glimmer_native_read_logits_row(self.eng, @intCast(i), buf.ptr) != 0) {
+                        return error.MuseNativeForwardFailed;
+                    }
+                    const draft_next: ?u32 = if (i + 1 < verify_len) ids[i + 1] else null;
+                    const vr = native_spec.verifySampledToken(buf, draft_next, p.temperature, p.top_k, p.top_p, p.rand);
+                    out_tokens[0][acc_len] = vr.token;
+                    paths[0][acc_len] = @intCast(i);
+                    acc_len += 1;
+                    if (!vr.accepted) break;
+                }
+            } else {
+                for (0..verify_len) |i| {
+                    const pred: u32 = @intCast(@max(argmax[i], 0));
+                    out_tokens[0][acc_len] = pred;
+                    paths[0][acc_len] = @intCast(i);
+                    acc_len += 1;
+                    if (i + 1 >= verify_len or pred != ids[i + 1]) break;
+                }
             }
-            self.slot1_pos = base_pos + @as(i32, @intCast(acc_len));
             if (self.df2) |df2| {
                 if (muse_nv.muse_glimmer_native_taps_bf16(self.eng)) |tap_ptr| {
                     const s_arr = [_]usize{1};
@@ -666,6 +721,10 @@ pub const MuseGlimmerNativeRunner = struct {
                     try df2.observeTapBatch(tap_ptr, @intCast(verify_len), &s_arr, &paths, &l_arr);
                 }
             }
+            if (acc_len < verify_len) {
+                muse_nv.muse_glimmer_native_rollback_kv_slot(self.eng, 1, base_pos + @as(i32, @intCast(acc_len)));
+            }
+            self.slot1_pos = base_pos + @as(i32, @intCast(acc_len));
             s1.recordTokens(out_tokens[0][0..acc_len]);
             out_counts[0] = acc_len;
             return;
@@ -734,40 +793,127 @@ pub const MuseGlimmerNativeRunner = struct {
         ids1[0] = anchors[idx1];
         for (1..l1) |i| ids1[i] = dt1[i - 1];
 
+        const p0_opt: ?generation.NativeSampleParams = if (sample_params) |ps|
+            (if (ps[idx0].temperature > 0.0) ps[idx0] else null)
+        else
+            null;
+        const p1_opt: ?generation.NativeSampleParams = if (sample_params) |ps|
+            (if (ps[idx1].temperature > 0.0) ps[idx1] else null)
+        else
+            null;
+        const any_sampled = (p0_opt != null or p1_opt != null);
+        const row_buf: ?[]f32 = if (any_sampled)
+            (try self.ensureSpecLogitsBuf())[0..self.cfg.text.vocab_size]
+        else
+            null;
+
         var argmax0: [8]i32 = undefined;
         var argmax1: [8]i32 = undefined;
+        const base_pos0 = self.pos;
+        const base_pos1 = self.slot1_pos;
+        // When any slot samples, pass null argmax outputs so `verify_pair` populates `b_logits`
+        // rather than taking the fused lm_head argmax shortcut.
         if (muse_nv.muse_glimmer_native_verify_pair(
             self.eng,
             &ids0,
             @intCast(l0),
-            self.pos,
+            base_pos0,
             &ids1,
             @intCast(l1),
-            self.slot1_pos,
-            &argmax0,
-            &argmax1,
+            base_pos1,
+            if (any_sampled) null else &argmax0,
+            if (any_sampled) null else &argmax1,
         ) != 0) return error.MuseNativeForwardFailed;
+        errdefer {
+            muse_nv.muse_glimmer_native_rollback_kv_slot(self.eng, 0, base_pos0);
+            muse_nv.muse_glimmer_native_rollback_kv_slot(self.eng, 1, base_pos1);
+        }
 
         var acc0: usize = 0;
         var acc1: usize = 0;
         var global_paths: [2][8]i32 = .{ .{ 0, 0, 0, 0, 0, 0, 0, 0 }, .{ 0, 0, 0, 0, 0, 0, 0, 0 } };
-        for (0..l0) |i| {
-            const pred: u32 = @intCast(@max(argmax0[i], 0));
-            out_tokens[idx0][acc0] = pred;
-            global_paths[0][acc0] = @intCast(i);
-            acc0 += 1;
-            if (i + 1 >= l0 or pred != ids0[i + 1]) break;
+        if (p0_opt) |p| {
+            const buf = row_buf.?;
+            for (0..l0) |i| {
+                if (muse_nv.muse_glimmer_native_read_logits_row(self.eng, @intCast(i), buf.ptr) != 0) {
+                    return error.MuseNativeForwardFailed;
+                }
+                const draft_next: ?u32 = if (i + 1 < l0) ids0[i + 1] else null;
+                const vr = native_spec.verifySampledToken(buf, draft_next, p.temperature, p.top_k, p.top_p, p.rand);
+                out_tokens[idx0][acc0] = vr.token;
+                global_paths[0][acc0] = @intCast(i);
+                acc0 += 1;
+                if (!vr.accepted) break;
+            }
+        } else if (any_sampled) {
+            const buf = row_buf.?;
+            for (0..l0) |i| {
+                if (muse_nv.muse_glimmer_native_read_logits_row(self.eng, @intCast(i), buf.ptr) != 0) {
+                    return error.MuseNativeForwardFailed;
+                }
+                var best_id: u32 = 0;
+                var best_v: f32 = -std.math.inf(f32);
+                for (buf, 0..) |v, vi| {
+                    if (v > best_v) {
+                        best_v = v;
+                        best_id = @intCast(vi);
+                    }
+                }
+                out_tokens[idx0][acc0] = best_id;
+                global_paths[0][acc0] = @intCast(i);
+                acc0 += 1;
+                if (i + 1 >= l0 or best_id != ids0[i + 1]) break;
+            }
+        } else {
+            for (0..l0) |i| {
+                const pred: u32 = @intCast(@max(argmax0[i], 0));
+                out_tokens[idx0][acc0] = pred;
+                global_paths[0][acc0] = @intCast(i);
+                acc0 += 1;
+                if (i + 1 >= l0 or pred != ids0[i + 1]) break;
+            }
         }
-        for (0..l1) |i| {
-            const pred: u32 = @intCast(@max(argmax1[i], 0));
-            out_tokens[idx1][acc1] = pred;
-            global_paths[1][acc1] = @intCast(l0 + i);
-            acc1 += 1;
-            if (i + 1 >= l1 or pred != ids1[i + 1]) break;
+        if (p1_opt) |p| {
+            const buf = row_buf.?;
+            for (0..l1) |i| {
+                if (muse_nv.muse_glimmer_native_read_logits_row(self.eng, @intCast(l0 + i), buf.ptr) != 0) {
+                    return error.MuseNativeForwardFailed;
+                }
+                const draft_next: ?u32 = if (i + 1 < l1) ids1[i + 1] else null;
+                const vr = native_spec.verifySampledToken(buf, draft_next, p.temperature, p.top_k, p.top_p, p.rand);
+                out_tokens[idx1][acc1] = vr.token;
+                global_paths[1][acc1] = @intCast(l0 + i);
+                acc1 += 1;
+                if (!vr.accepted) break;
+            }
+        } else if (any_sampled) {
+            const buf = row_buf.?;
+            for (0..l1) |i| {
+                if (muse_nv.muse_glimmer_native_read_logits_row(self.eng, @intCast(l0 + i), buf.ptr) != 0) {
+                    return error.MuseNativeForwardFailed;
+                }
+                var best_id: u32 = 0;
+                var best_v: f32 = -std.math.inf(f32);
+                for (buf, 0..) |v, vi| {
+                    if (v > best_v) {
+                        best_v = v;
+                        best_id = @intCast(vi);
+                    }
+                }
+                out_tokens[idx1][acc1] = best_id;
+                global_paths[1][acc1] = @intCast(l0 + i);
+                acc1 += 1;
+                if (i + 1 >= l1 or best_id != ids1[i + 1]) break;
+            }
+        } else {
+            for (0..l1) |i| {
+                const pred: u32 = @intCast(@max(argmax1[i], 0));
+                out_tokens[idx1][acc1] = pred;
+                global_paths[1][acc1] = @intCast(l0 + i);
+                acc1 += 1;
+                if (i + 1 >= l1 or pred != ids1[i + 1]) break;
+            }
         }
-
-        self.pos += @intCast(acc0);
-        self.slot1_pos += @intCast(acc1);
 
         if (self.df2) |df2| {
             if (muse_nv.muse_glimmer_native_taps_bf16(self.eng)) |tap_ptr| {
@@ -776,6 +922,10 @@ pub const MuseGlimmerNativeRunner = struct {
                 try df2.observeTapBatch(tap_ptr, @intCast(l0 + l1), &pair_slots, &global_paths, &pair_lens);
             }
         }
+        if (acc0 < l0) muse_nv.muse_glimmer_native_rollback_kv_slot(self.eng, 0, base_pos0 + @as(i32, @intCast(acc0)));
+        if (acc1 < l1) muse_nv.muse_glimmer_native_rollback_kv_slot(self.eng, 1, base_pos1 + @as(i32, @intCast(acc1)));
+        self.pos = base_pos0 + @as(i32, @intCast(acc0));
+        self.slot1_pos = base_pos1 + @as(i32, @intCast(acc1));
         self.spec.recordTokens(out_tokens[idx0][0..acc0]);
         s1.recordTokens(out_tokens[idx1][0..acc1]);
         out_counts[idx0] = acc0;
@@ -861,36 +1011,8 @@ pub const MuseGlimmerNativeRunner = struct {
             return false;
         }
         if (self.df2) |df2| {
-            if (snap.has_df2) {
-                df2.sync();
-                if (slot == 0) {
-                    for (0..5) |li| {
-                        const kb = snap.df2_ring_k[li];
-                        const vb = snap.df2_ring_v[li];
-                        if (kb.len == df2.ring_k[li].nbytes() and vb.len == df2.ring_v[li].nbytes()) {
-                            @memcpy(@as([*]u8, @ptrCast(df2.ring_k[li].ptr().?))[0..kb.len], kb);
-                            @memcpy(@as([*]u8, @ptrCast(df2.ring_v[li].ptr().?))[0..vb.len], vb);
-                        }
-                    }
-                    df2.ring_fed = snap.df2_ring_fed;
-                    df2.ring_write = snap.df2_ring_write;
-                    df2.use_subset = df2.subset_split > 0;
-                    df2.subset_oob_cnt = 0;
-                } else {
-                    const es = df2.ensureExtraSlot(slot) catch return false;
-                    for (0..5) |li| {
-                        const kb = snap.df2_ring_k[li];
-                        const vb = snap.df2_ring_v[li];
-                        if (kb.len == es.ring_k[li].nbytes() and vb.len == es.ring_v[li].nbytes()) {
-                            @memcpy(@as([*]u8, @ptrCast(es.ring_k[li].ptr().?))[0..kb.len], kb);
-                            @memcpy(@as([*]u8, @ptrCast(es.ring_v[li].ptr().?))[0..vb.len], vb);
-                        }
-                    }
-                    es.ring_fed = snap.df2_ring_fed;
-                    es.ring_write = snap.df2_ring_write;
-                    es.use_subset = df2.subset_split > 0;
-                    es.subset_oob_cnt = 0;
-                }
+            if (snap.df2_ring) |*ring| {
+                df2.restoreRing(slot, ring) catch return false;
             }
         }
         return true;
@@ -898,12 +1020,11 @@ pub const MuseGlimmerNativeRunner = struct {
 
     fn savePrefixSnapshot(self: *MuseGlimmerNativeRunner, slot: usize, tokens: []const u32) void {
         if (tokens.len < 64 or tokens.len > MAX_PREFIX_TOKENS) return;
-        // Skip duplicate snapshot of identical token sequence.
-        for (&self.prefix_slots.slots) |*slot_opt| {
-            if (slot_opt.*) |*existing| {
-                if (existing.tokens.len == tokens.len and std.mem.eql(u32, existing.tokens, tokens)) {
-                    return;
-                }
+        if (self.prefix_slots.findExact(tokens)) |idx| {
+            const existing = &self.prefix_slots.slots[idx].?;
+            if (self.df2 == null or existing.df2_ring != null) {
+                self.prefix_slots.touch(idx);
+                return;
             }
         }
         if (self.df2) |df2| df2.sync();
@@ -916,28 +1037,11 @@ pub const MuseGlimmerNativeRunner = struct {
             .tokens = toks_copy,
             .kv_snap = kv_snap,
         };
-        errdefer entry.deinit(self.allocator);
-
         if (self.df2) |df2| {
-            if (slot == 0) {
-                for (0..5) |li| {
-                    const kb = df2.ring_k[li].nbytes();
-                    const vb = df2.ring_v[li].nbytes();
-                    entry.df2_ring_k[li] = self.allocator.alloc(u8, kb) catch {
-                        entry.deinit(self.allocator);
-                        return;
-                    };
-                    entry.df2_ring_v[li] = self.allocator.alloc(u8, vb) catch {
-                        entry.deinit(self.allocator);
-                        return;
-                    };
-                    @memcpy(entry.df2_ring_k[li], @as([*]const u8, @ptrCast(df2.ring_k[li].constPtr().?))[0..kb]);
-                    @memcpy(entry.df2_ring_v[li], @as([*]const u8, @ptrCast(df2.ring_v[li].constPtr().?))[0..vb]);
-                }
-                entry.df2_ring_fed = df2.ring_fed;
-                entry.df2_ring_write = df2.ring_write;
-                entry.has_df2 = true;
-            }
+            entry.df2_ring = df2.captureRing(self.allocator, slot) catch {
+                entry.deinit(self.allocator);
+                return;
+            };
         }
         _ = self.prefix_slots.put(self.allocator, entry);
     }
@@ -953,19 +1057,28 @@ pub const MuseGlimmerNativeRunner = struct {
         const prefill_chunk = effectivePrefillChunk();
         var offset: usize = 0;
         if (is_new_prompt and tokens.len >= 32) {
-            if (self.prefix_slots.findBestPrefix(tokens)) |hit_idx| {
+            const need_df2 = (self.df2 != null);
+            const pred = struct {
+                fn ok(want_df2: bool, slot: *const MusePrefixSlot, _: bool) bool {
+                    return !want_df2 or slot.df2_ring != null;
+                }
+            }.ok;
+            // Always require a strict prefix (allow_exact = false) so the final token
+            // runs forward to produce logits / next argmax token.
+            if (self.prefix_slots.findBestMatchFiltered(tokens, false, need_df2, pred)) |hit_idx| {
                 self.prefix_slots.touch(hit_idx);
                 const snap = &self.prefix_slots.slots[hit_idx].?;
-                if (self.df2 == null or snap.has_df2) {
-                    if (self.restorePrefixSnapshot(0, snap)) {
-                        offset = snap.tokens.len;
-                        self.pos = @intCast(offset);
-                        std.log.info("[muse_glimmer] prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
-                            offset,
-                            tokens.len,
-                            tokens.len - offset,
-                        });
-                    }
+                if (self.restorePrefixSnapshot(0, snap)) {
+                    offset = snap.tokens.len;
+                    self.pos = @intCast(offset);
+                    std.log.info("[muse_glimmer] prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
+                        offset,
+                        tokens.len,
+                        tokens.len - offset,
+                    });
+                } else {
+                    muse_nv.muse_glimmer_native_reset_kv(self.eng);
+                    if (self.df2) |df2| df2.reset();
                 }
             }
         }

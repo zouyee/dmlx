@@ -777,4 +777,193 @@ static inline void dmlx_kv_hadamard_bank_compact_layer(
     ly->synced_len = old_kv_len + n_keep;
 }
 
+// ---------------------------------------------------------------------------
+// Generic host-memory KV snapshot/restore for any engine storing DmlxKvLayer.
+// Sliding-window layers snapshot their full ring (kv_cap rows); global layers
+// snapshot only [0..valid_len) rows. Callers must sync GPU work before calling
+// and ensure target layer capacity >= snap->valid_len before restoring.
+// ---------------------------------------------------------------------------
+typedef struct {
+    DmlxKvFormat format;
+    int32_t is_sliding;
+    int32_t rows;
+    uint8_t *k_data;
+    uint8_t *v_data;
+    uint8_t *k_meta;
+    uint8_t *v_meta;
+} DmlxKvLayerSnap;
+
+typedef struct {
+    int32_t num_layers;
+    int32_t n_kv_heads;
+    int32_t head_dim;
+    int32_t valid_len;
+    size_t total_bytes;
+    DmlxKvLayerSnap *layers;
+} DmlxKvSnapshot;
+
+static inline void dmlx_kv_snapshot_destroy(DmlxKvSnapshot *snap) {
+    if (!snap) return;
+    if (snap->layers) {
+        for (int32_t li = 0; li < snap->num_layers; ++li) {
+            free(snap->layers[li].k_data);
+            free(snap->layers[li].v_data);
+            free(snap->layers[li].k_meta);
+            free(snap->layers[li].v_meta);
+        }
+        free(snap->layers);
+    }
+    free(snap);
+}
+
+static inline size_t dmlx_kv_snapshot_bytes(const DmlxKvSnapshot *snap) {
+    return snap ? snap->total_bytes : 0u;
+}
+
+static inline DmlxKvSnapshot *dmlx_kv_snapshot_layers(
+    const DmlxKvLayer *const *layers,
+    int32_t num_layers,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t valid_len
+) {
+    if (!layers || num_layers <= 0 || n_kv_heads <= 0 || head_dim <= 0 || valid_len <= 0) {
+        return NULL;
+    }
+    DmlxKvSnapshot *snap = (DmlxKvSnapshot *)calloc(1, sizeof(DmlxKvSnapshot));
+    if (!snap) return NULL;
+    snap->num_layers = num_layers;
+    snap->n_kv_heads = n_kv_heads;
+    snap->head_dim = head_dim;
+    snap->valid_len = valid_len;
+    snap->layers = (DmlxKvLayerSnap *)calloc((size_t)num_layers, sizeof(DmlxKvLayerSnap));
+    if (!snap->layers) {
+        free(snap);
+        return NULL;
+    }
+    snap->total_bytes = sizeof(DmlxKvSnapshot) + (size_t)num_layers * sizeof(DmlxKvLayerSnap);
+
+    for (int32_t li = 0; li < num_layers; ++li) {
+        const DmlxKvLayer *kv = layers[li];
+        if (!kv || !kv->k_data || !kv->v_data) {
+            dmlx_kv_snapshot_destroy(snap);
+            return NULL;
+        }
+        DmlxKvLayerSnap *dst = &snap->layers[li];
+        dst->format = kv->format;
+        dst->is_sliding = kv->is_sliding;
+        const int32_t copy_rows = kv->is_sliding ? kv->kv_cap : valid_len;
+        if (copy_rows <= 0 || copy_rows > kv->kv_cap) {
+            dmlx_kv_snapshot_destroy(snap);
+            return NULL;
+        }
+        dst->rows = copy_rows;
+
+        size_t d_row = 0, m_row = 0;
+        dmlx_kv_row_bytes(kv->format, head_dim, &d_row, &m_row);
+        const size_t d_bytes = (size_t)n_kv_heads * (size_t)copy_rows * d_row;
+        dst->k_data = (uint8_t *)malloc(d_bytes);
+        dst->v_data = (uint8_t *)malloc(d_bytes);
+        if (!dst->k_data || !dst->v_data) {
+            dmlx_kv_snapshot_destroy(snap);
+            return NULL;
+        }
+        snap->total_bytes += 2u * d_bytes;
+        const uint8_t *sk = (const uint8_t *)kv->k_data.contents;
+        const uint8_t *sv = (const uint8_t *)kv->v_data.contents;
+        for (int32_t hk = 0; hk < n_kv_heads; ++hk) {
+            memcpy(dst->k_data + (size_t)hk * (size_t)copy_rows * d_row,
+                   sk + (size_t)hk * (size_t)kv->kv_cap * d_row,
+                   (size_t)copy_rows * d_row);
+            memcpy(dst->v_data + (size_t)hk * (size_t)copy_rows * d_row,
+                   sv + (size_t)hk * (size_t)kv->kv_cap * d_row,
+                   (size_t)copy_rows * d_row);
+        }
+        if (m_row > 0u) {
+            if (!kv->k_meta || !kv->v_meta) {
+                dmlx_kv_snapshot_destroy(snap);
+                return NULL;
+            }
+            const size_t m_bytes = (size_t)n_kv_heads * (size_t)copy_rows * m_row;
+            dst->k_meta = (uint8_t *)malloc(m_bytes);
+            dst->v_meta = (uint8_t *)malloc(m_bytes);
+            if (!dst->k_meta || !dst->v_meta) {
+                dmlx_kv_snapshot_destroy(snap);
+                return NULL;
+            }
+            snap->total_bytes += 2u * m_bytes;
+            const uint8_t *skm = (const uint8_t *)kv->k_meta.contents;
+            const uint8_t *svm = (const uint8_t *)kv->v_meta.contents;
+            for (int32_t hk = 0; hk < n_kv_heads; ++hk) {
+                memcpy(dst->k_meta + (size_t)hk * (size_t)copy_rows * m_row,
+                       skm + (size_t)hk * (size_t)kv->kv_cap * m_row,
+                       (size_t)copy_rows * m_row);
+                memcpy(dst->v_meta + (size_t)hk * (size_t)copy_rows * m_row,
+                       svm + (size_t)hk * (size_t)kv->kv_cap * m_row,
+                       (size_t)copy_rows * m_row);
+            }
+        }
+    }
+    return snap;
+}
+
+static inline int dmlx_kv_restore_layers(
+    DmlxKvLayer *const *layers,
+    int32_t num_layers,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    const DmlxKvSnapshot *snap
+) {
+    if (!layers || !snap || !snap->layers) return -1;
+    if (snap->num_layers != num_layers ||
+        snap->n_kv_heads != n_kv_heads ||
+        snap->head_dim != head_dim) {
+        return -1;
+    }
+    // Validate all layers before writing so restore is atomic on mismatch.
+    for (int32_t li = 0; li < num_layers; ++li) {
+        const DmlxKvLayer *kv = layers[li];
+        const DmlxKvLayerSnap *src = &snap->layers[li];
+        if (!kv || !kv->k_data || !kv->v_data) return -2;
+        if (!src->k_data || !src->v_data) return -2;
+        if (kv->format != src->format || kv->is_sliding != src->is_sliding) return -2;
+        if (src->rows <= 0 || src->rows > kv->kv_cap) return -2;
+        if (kv->is_sliding && src->rows != kv->kv_cap) return -2;
+        size_t d_row = 0, m_row = 0;
+        dmlx_kv_row_bytes(kv->format, head_dim, &d_row, &m_row);
+        if (m_row > 0u && (!src->k_meta || !src->v_meta || !kv->k_meta || !kv->v_meta)) {
+            return -2;
+        }
+    }
+    for (int32_t li = 0; li < num_layers; ++li) {
+        DmlxKvLayer *kv = layers[li];
+        const DmlxKvLayerSnap *src = &snap->layers[li];
+        size_t d_row = 0, m_row = 0;
+        dmlx_kv_row_bytes(kv->format, head_dim, &d_row, &m_row);
+        uint8_t *dk = (uint8_t *)kv->k_data.contents;
+        uint8_t *dv = (uint8_t *)kv->v_data.contents;
+        for (int32_t hk = 0; hk < n_kv_heads; ++hk) {
+            memcpy(dk + (size_t)hk * (size_t)kv->kv_cap * d_row,
+                   src->k_data + (size_t)hk * (size_t)src->rows * d_row,
+                   (size_t)src->rows * d_row);
+            memcpy(dv + (size_t)hk * (size_t)kv->kv_cap * d_row,
+                   src->v_data + (size_t)hk * (size_t)src->rows * d_row,
+                   (size_t)src->rows * d_row);
+        }
+        if (m_row > 0u) {
+            uint8_t *dkm = (uint8_t *)kv->k_meta.contents;
+            uint8_t *dvm = (uint8_t *)kv->v_meta.contents;
+            for (int32_t hk = 0; hk < n_kv_heads; ++hk) {
+                memcpy(dkm + (size_t)hk * (size_t)kv->kv_cap * m_row,
+                       src->k_meta + (size_t)hk * (size_t)src->rows * m_row,
+                       (size_t)src->rows * m_row);
+                memcpy(dvm + (size_t)hk * (size_t)kv->kv_cap * m_row,
+                       src->v_meta + (size_t)hk * (size_t)src->rows * m_row,
+                       (size_t)src->rows * m_row);
+            }
+        }
+    }
+    return 0;
+}
+
 #endif // DMLX_METAL_KV_CACHE_H

@@ -109,6 +109,20 @@ const Qwen3OmniNativeOnlyAdapter = struct {
         return self.runner.stepBatchSpeculative(active_slots, anchors, out_tokens, out_counts);
     }
 
+    fn nativeStepBatchSpeculativeSampled(
+        raw: *anyopaque,
+        active_slots: []const usize,
+        anchors: []const u32,
+        params: []const generation.NativeSampleParams,
+        out_tokens: [][8]u32,
+        out_counts: []usize,
+    ) anyerror!void {
+        const self: *Qwen3OmniNativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        return self.runner.stepBatchSpeculativeSampled(active_slots, anchors, params, out_tokens, out_counts);
+    }
+
     fn nativeReleaseSlot(raw: *anyopaque, slot: usize) void {
         const self: *Qwen3OmniNativeOnlyAdapter = @ptrCast(@alignCast(raw));
         _ = pthread.pthread_mutex_lock(&self.mu);
@@ -121,6 +135,7 @@ const qwen3_omni_native_batch_ops = generation.NativeBatchOps{
     .max_slots = 4,
     .prefillSlot = &Qwen3OmniNativeOnlyAdapter.nativePrefillSlot,
     .stepBatchSpeculative = &Qwen3OmniNativeOnlyAdapter.nativeStepBatchSpeculative,
+    .stepBatchSpeculativeSampled = &Qwen3OmniNativeOnlyAdapter.nativeStepBatchSpeculativeSampled,
     .releaseSlot = &Qwen3OmniNativeOnlyAdapter.nativeReleaseSlot,
 };
 

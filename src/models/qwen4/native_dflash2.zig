@@ -446,6 +446,105 @@ pub const Qwen4NativeDFlash2 = struct {
         self.allocator.destroy(self);
     }
 
+    pub const RingSnapshot = struct {
+        ring_k: [5][]u8 = .{&.{}} ** 5,
+        ring_v: [5][]u8 = .{&.{}} ** 5,
+        ring_fed: i64 = 0,
+        ring_write: i32 = 0,
+
+        pub fn byteSize(self: *const RingSnapshot) usize {
+            var total: usize = 0;
+            for (self.ring_k) |b| total += b.len;
+            for (self.ring_v) |b| total += b.len;
+            return total;
+        }
+
+        pub fn deinit(self: *RingSnapshot, allocator: std.mem.Allocator) void {
+            for (&self.ring_k) |*b| {
+                if (b.len > 0) allocator.free(b.*);
+                b.* = &.{};
+            }
+            for (&self.ring_v) |*b| {
+                if (b.len > 0) allocator.free(b.*);
+                b.* = &.{};
+            }
+            self.ring_fed = 0;
+            self.ring_write = 0;
+        }
+    };
+
+    /// Capture an isolated host-memory snapshot of `slot`'s DFlash2 KV ring.
+    /// Synchronizes any pending async observe/draft work before copying.
+    pub fn captureRing(self: *Qwen4NativeDFlash2, allocator: std.mem.Allocator, slot: usize) !RingSnapshot {
+        self.sync();
+        var snap = RingSnapshot{};
+        errdefer snap.deinit(allocator);
+        if (slot == 0) {
+            for (0..5) |li| {
+                const kb = self.ring_k[li].nbytes();
+                const vb = self.ring_v[li].nbytes();
+                snap.ring_k[li] = try allocator.alloc(u8, kb);
+                snap.ring_v[li] = try allocator.alloc(u8, vb);
+                @memcpy(snap.ring_k[li], @as([*]const u8, @ptrCast(self.ring_k[li].constPtr().?))[0..kb]);
+                @memcpy(snap.ring_v[li], @as([*]const u8, @ptrCast(self.ring_v[li].constPtr().?))[0..vb]);
+            }
+            snap.ring_fed = self.ring_fed;
+            snap.ring_write = self.ring_write;
+        } else {
+            const es = try self.ensureExtraSlot(slot);
+            for (0..5) |li| {
+                const kb = es.ring_k[li].nbytes();
+                const vb = es.ring_v[li].nbytes();
+                snap.ring_k[li] = try allocator.alloc(u8, kb);
+                snap.ring_v[li] = try allocator.alloc(u8, vb);
+                @memcpy(snap.ring_k[li], @as([*]const u8, @ptrCast(es.ring_k[li].constPtr().?))[0..kb]);
+                @memcpy(snap.ring_v[li], @as([*]const u8, @ptrCast(es.ring_v[li].constPtr().?))[0..vb]);
+            }
+            snap.ring_fed = es.ring_fed;
+            snap.ring_write = es.ring_write;
+        }
+        return snap;
+    }
+
+    /// Restore a previously captured `RingSnapshot` into `slot`.
+    pub fn restoreRing(self: *Qwen4NativeDFlash2, slot: usize, snap: *const RingSnapshot) !void {
+        self.sync();
+        if (slot == 0) {
+            for (0..5) |li| {
+                if (snap.ring_k[li].len != self.ring_k[li].nbytes() or snap.ring_v[li].len != self.ring_v[li].nbytes()) {
+                    return error.DFlash2SnapshotMismatch;
+                }
+            }
+            for (0..5) |li| {
+                const kb = snap.ring_k[li];
+                const vb = snap.ring_v[li];
+                @memcpy(@as([*]u8, @ptrCast(self.ring_k[li].ptr().?))[0..kb.len], kb);
+                @memcpy(@as([*]u8, @ptrCast(self.ring_v[li].ptr().?))[0..vb.len], vb);
+            }
+            self.ring_fed = snap.ring_fed;
+            self.ring_write = snap.ring_write;
+            self.use_subset = self.subset_split > 0;
+            self.subset_oob_cnt = 0;
+        } else {
+            const es = try self.ensureExtraSlot(slot);
+            for (0..5) |li| {
+                if (snap.ring_k[li].len != es.ring_k[li].nbytes() or snap.ring_v[li].len != es.ring_v[li].nbytes()) {
+                    return error.DFlash2SnapshotMismatch;
+                }
+            }
+            for (0..5) |li| {
+                const kb = snap.ring_k[li];
+                const vb = snap.ring_v[li];
+                @memcpy(@as([*]u8, @ptrCast(es.ring_k[li].ptr().?))[0..kb.len], kb);
+                @memcpy(@as([*]u8, @ptrCast(es.ring_v[li].ptr().?))[0..vb.len], vb);
+            }
+            es.ring_fed = snap.ring_fed;
+            es.ring_write = snap.ring_write;
+            es.use_subset = self.subset_split > 0;
+            es.subset_oob_cnt = 0;
+        }
+    }
+
     pub fn reset(self: *Qwen4NativeDFlash2) void {
         df2_nv.dflash2_native_sync(self.eng);
         self.ring_fed = 0;
@@ -590,6 +689,7 @@ pub const Qwen4NativeDFlash2 = struct {
     }
 
     pub fn ensureExtraSlot(self: *Qwen4NativeDFlash2, slot: usize) !*Df2RingSlot {
+        if (slot == 0 or slot > self.extra_rings.len) return error.InvalidDFlash2Slot;
         const idx = slot - 1;
         if (self.extra_rings[idx] == null) {
             self.extra_rings[idx] = try Df2RingSlot.init(

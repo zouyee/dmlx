@@ -84,6 +84,7 @@ pub const c_api = struct {
     pub extern "c" fn muse_glimmer_native_snapshot_kv(eng: *OpaqueHandle, slot: i32, valid_len: i32) ?*OpaqueSnapshot;
     pub extern "c" fn muse_glimmer_native_restore_kv(eng: *OpaqueHandle, slot: i32, snap: *const OpaqueSnapshot) i32;
     pub extern "c" fn muse_glimmer_native_snapshot_destroy(snap: *OpaqueSnapshot) void;
+    pub extern "c" fn muse_glimmer_native_snapshot_bytes(snap: *const OpaqueSnapshot) usize;
     pub extern "c" fn muse_glimmer_native_verify_pair(
         eng: *OpaqueHandle,
         ids_a: [*]const u32,
@@ -92,8 +93,8 @@ pub const c_api = struct {
         ids_b: [*]const u32,
         n_b: i32,
         pos_b: i32,
-        out_argmax_a: [*]i32,
-        out_argmax_b: [*]i32,
+        out_argmax_a: ?[*]i32,
+        out_argmax_b: ?[*]i32,
     ) i32;
     pub extern "c" fn muse_glimmer_native_kv_capacity(eng: *const OpaqueHandle) i32;
     pub extern "c" fn muse_glimmer_native_get_shared_ctx(eng: *OpaqueHandle, out_dev: *?*anyopaque, out_queue: *?*anyopaque) void;

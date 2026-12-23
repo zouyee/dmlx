@@ -2455,6 +2455,7 @@ typedef struct {
     BOOL is_prefill_batch;
     BOOL use_prefill_gemm;
     int32_t use_f16_act;
+    int32_t lm_use_f16;
     BOOL can_prefill_attn;
 } MuseDispatchPlan;
 
@@ -2464,6 +2465,7 @@ static inline MuseDispatchPlan muse_resolve_dispatch_plan(const MuseGlimmerNativ
     const int32_t nh = eng->num_heads;
     const int32_t nkv = eng->num_kv_heads;
     const int32_t hd = eng->head_dim;
+    const int32_t V = eng->vocab_size;
     const BOOL is_pf = (n_tokens > MUSE_MAX_LOGITS_TOKENS);
     const BOOL pf_gemm_ready = (eng->prefill_gemm != NULL && dmlx_rt_prefill_gemm64_enabled());
     const BOOL is_q4_g64 = (eng->num_layers > 0 &&
@@ -2476,6 +2478,10 @@ static inline MuseDispatchPlan muse_resolve_dispatch_plan(const MuseGlimmerNativ
     p.use_prefill_gemm = (is_pf && pf_gemm_ready);
     p.use_f16_act = (is_q4_g64 && dims_64 &&
                      (p.use_prefill_gemm || (!is_pf && n_tokens >= 2 && dims_verify_mma))) ? 1 : 0;
+    p.lm_use_f16 = (!is_pf && n_tokens >= 2 &&
+                    eng->lm_head.weight_kind == MUSE_WEIGHT_Q4 &&
+                    eng->lm_head.group_size == 64 &&
+                    (V & 31) == 0) ? p.use_f16_act : 0;
     p.can_prefill_attn = (p.use_prefill_gemm && eng->prefill_attn != NULL && (hd == 128 || hd == 256));
     return p;
 }
@@ -3524,7 +3530,8 @@ static int run_forward_impl(
             const BOOL has_next = (li + 1 < eng->num_layers);
             id<MTLBuffer> next_w = has_next ? eng->layers[li + 1].input_ln : eng->final_norm;
             int32_t next_cent = has_next ? 1 : 0;
-            int32_t next_f16 = (has_next || (n_tokens >= 2 && n_tokens < 16 && eng->lm_head.weight_kind == MUSE_WEIGHT_Q4 && eng->lm_head.group_size == 64 && (V & 31) == 0)) ? use_f16_prefill : 0;
+            const int32_t lm_rows_final = (logits_last_only && n_tokens > 1) ? 1 : n_tokens;
+            const int32_t next_f16 = has_next ? use_f16_prefill : muse_resolve_dispatch_plan(eng, lm_rows_final).lm_use_f16;
             dmlx_enc_set_pso(enc, &ec, eng->pso_post_add_next_norm);
             dmlx_enc_set_buf(enc, &ec, h_alt, 0, 0);
             dmlx_enc_set_buf(enc, &ec, eng->b_proj_out, 0, 1);
@@ -3580,7 +3587,7 @@ static int run_forward_impl(
         const size_t lm_x_f32_off = lm_row_start * (size_t)H * sizeof(float);
         const size_t lm_x_bf16_off = lm_row_start * (size_t)H * sizeof(uint16_t);
         const MuseDispatchPlan lm_plan = muse_resolve_dispatch_plan(eng, lm_rows);
-        const int32_t lm_f16 = (!lm_plan.is_prefill_batch && lm_rows >= 2 && eng->lm_head.weight_kind == MUSE_WEIGHT_Q4 && eng->lm_head.group_size == 64 && (V & 31) == 0) ? use_f16_prefill : 0;
+        const int32_t lm_f16 = lm_plan.lm_use_f16;
         const BOOL use_fused_lm_argmax =
             (!out_logits_f32 && out_argmax_ids != NULL && lm_f16 != 0 &&
              eng->lm_head.k == 6656 && (V & 31) == 0 && !lm_plan.is_prefill_batch);
@@ -3655,7 +3662,7 @@ static int run_forward_impl(
             eng->last_logits_rows = 0;
             return -3;
         }
-        eng->last_logits_rows = lm_rows;
+        eng->last_logits_rows = use_fused_lm_argmax ? 0 : lm_rows;
         eng->last_logits_softcapped = applied_softcap ? 1 : 0;
 
         if (out_logits_f32) {
@@ -3725,16 +3732,19 @@ int muse_glimmer_native_verify_pair(
     int32_t *out_argmax_a,
     int32_t *out_argmax_b)
 {
-    if (!eng || !ids_a || !ids_b || !out_argmax_a || !out_argmax_b) return -1;
+    if (!eng || !ids_a || !ids_b) return -1;
     if (n_a <= 0 || n_b <= 0 || (n_a + n_b) > MUSE_MAX_LOGITS_TOKENS) return -1;
     uint32_t ids[MUSE_MAX_LOGITS_TOKENS];
     int32_t argmax[MUSE_MAX_LOGITS_TOKENS];
     memcpy(ids, ids_a, (size_t)n_a * sizeof(uint32_t));
     memcpy(ids + n_a, ids_b, (size_t)n_b * sizeof(uint32_t));
-    int rc = run_forward_impl(eng, ids, NULL, n_a + n_b, pos_a, 0, NULL, argmax, NULL, NULL, n_b, pos_b);
+    const BOOL want_argmax = (out_argmax_a != NULL && out_argmax_b != NULL);
+    int rc = run_forward_impl(
+        eng, ids, NULL, n_a + n_b, pos_a, 0, NULL,
+        want_argmax ? argmax : NULL, NULL, NULL, n_b, pos_b);
     if (rc != 0) return rc;
-    memcpy(out_argmax_a, argmax, (size_t)n_a * sizeof(int32_t));
-    memcpy(out_argmax_b, argmax + n_a, (size_t)n_b * sizeof(int32_t));
+    if (out_argmax_a) memcpy(out_argmax_a, argmax, (size_t)n_a * sizeof(int32_t));
+    if (out_argmax_b) memcpy(out_argmax_b, argmax + n_a, (size_t)n_b * sizeof(int32_t));
     return 0;
 }
 
@@ -3979,7 +3989,7 @@ int muse_glimmer_native_prefill_ane(
             const int nxt_set = (li + 1) & 1;
             id<MTLBuffer> next_w = has_next ? eng->layers[li + 1].input_ln : eng->final_norm;
             int32_t next_cent = has_next ? 1 : 0;
-            int32_t next_f16 = (has_next || (n_tokens >= 2 && n_tokens < 16 && eng->lm_head.weight_kind == MUSE_WEIGHT_Q4 && eng->lm_head.group_size == 64 && (V & 31) == 0)) ? use_f16_prefill : 0;
+            const int32_t next_f16 = has_next ? use_f16_prefill : 0;
 
             // Half 0 join + Layer li+1 Half 0 Attn + prepare(li+1, nxt_set) + pack(half0)
             {
@@ -4208,56 +4218,18 @@ int muse_glimmer_native_read_logits_row(
     return 0;
 }
 
-typedef struct {
-    DmlxKvFormat format;
-    int32_t is_sliding;
-    int32_t rows; // kv_cap for sliding ring, valid_len for global
-    uint8_t *k_data;
-    uint8_t *v_data;
-    uint8_t *k_meta;
-    uint8_t *v_meta;
-} MuseLayerKvSnap;
-
 struct MuseKvSnapshot {
-    int32_t num_layers;
-    int32_t n_kv_heads;
-    int32_t head_dim;
-    int32_t valid_len;
-    MuseLayerKvSnap *layers;
+    DmlxKvSnapshot *inner;
 };
-
-static size_t kv_data_row_bytes(DmlxKvFormat fmt, int32_t head_dim) {
-    switch (fmt) {
-        case DMLX_KV_Q4_GS32: return (size_t)(head_dim >> 5) * 4u * sizeof(uint32_t);
-        case DMLX_KV_Q8_GS32: return (size_t)head_dim * sizeof(uint8_t);
-        case DMLX_KV_HADAMARD_Q8: return (size_t)head_dim * sizeof(uint8_t);
-        case DMLX_KV_BF16:
-        default: return (size_t)head_dim * sizeof(uint16_t);
-    }
-}
-
-static size_t kv_meta_row_bytes(DmlxKvFormat fmt, int32_t head_dim) {
-    switch (fmt) {
-        case DMLX_KV_Q4_GS32:
-        case DMLX_KV_Q8_GS32: return (size_t)(head_dim >> 5) * 2u * sizeof(uint16_t);
-        case DMLX_KV_HADAMARD_Q8: return sizeof(uint16_t);
-        case DMLX_KV_BF16:
-        default: return 0u;
-    }
-}
 
 void muse_glimmer_native_snapshot_destroy(MuseKvSnapshot *snap) {
     if (!snap) return;
-    if (snap->layers) {
-        for (int32_t li = 0; li < snap->num_layers; ++li) {
-            free(snap->layers[li].k_data);
-            free(snap->layers[li].v_data);
-            free(snap->layers[li].k_meta);
-            free(snap->layers[li].v_meta);
-        }
-        free(snap->layers);
-    }
+    dmlx_kv_snapshot_destroy(snap->inner);
     free(snap);
+}
+
+size_t muse_glimmer_native_snapshot_bytes(const MuseKvSnapshot *snap) {
+    return snap ? dmlx_kv_snapshot_bytes(snap->inner) : 0u;
 }
 
 MuseKvSnapshot *muse_glimmer_native_snapshot_kv(
@@ -4265,74 +4237,25 @@ MuseKvSnapshot *muse_glimmer_native_snapshot_kv(
     int32_t slot,
     int32_t valid_len)
 {
-    if (!eng || slot < 0 || slot > 1 || valid_len <= 0) return NULL;
+    if (!eng || eng->num_layers <= 0 || slot < 0 || slot > 1 || valid_len <= 0) return NULL;
     if (eng->layers[0].kv_slot[slot].k_data == nil) return NULL;
 
-    MuseKvSnapshot *snap = (MuseKvSnapshot *)calloc(1, sizeof(MuseKvSnapshot));
-    if (!snap) return NULL;
-    snap->num_layers = eng->num_layers;
-    snap->n_kv_heads = eng->num_kv_heads;
-    snap->head_dim = eng->head_dim;
-    snap->valid_len = valid_len;
-    snap->layers = (MuseLayerKvSnap *)calloc((size_t)eng->num_layers, sizeof(MuseLayerKvSnap));
-    if (!snap->layers) {
-        free(snap);
+    const DmlxKvLayer **ptrs = (const DmlxKvLayer **)malloc((size_t)eng->num_layers * sizeof(const DmlxKvLayer *));
+    if (!ptrs) return NULL;
+    for (int32_t li = 0; li < eng->num_layers; ++li) {
+        ptrs[li] = &eng->layers[li].kv_slot[slot];
+    }
+    DmlxKvSnapshot *inner = dmlx_kv_snapshot_layers(
+        ptrs, eng->num_layers, eng->num_kv_heads, eng->head_dim, valid_len);
+    free(ptrs);
+    if (!inner) return NULL;
+
+    MuseKvSnapshot *snap = (MuseKvSnapshot *)malloc(sizeof(MuseKvSnapshot));
+    if (!snap) {
+        dmlx_kv_snapshot_destroy(inner);
         return NULL;
     }
-
-    const int32_t nkv = eng->num_kv_heads;
-    const int32_t hd = eng->head_dim;
-    for (int32_t li = 0; li < eng->num_layers; ++li) {
-        const DmlxKvLayer *kv = &eng->layers[li].kv_slot[slot];
-        MuseLayerKvSnap *dst = &snap->layers[li];
-        dst->format = kv->format;
-        dst->is_sliding = kv->is_sliding;
-        const int32_t copy_rows = kv->is_sliding ? kv->kv_cap : valid_len;
-        if (copy_rows > kv->kv_cap) {
-            muse_glimmer_native_snapshot_destroy(snap);
-            return NULL;
-        }
-        dst->rows = copy_rows;
-
-        const size_t d_row = kv_data_row_bytes(kv->format, hd);
-        const size_t m_row = kv_meta_row_bytes(kv->format, hd);
-        const size_t d_bytes = (size_t)nkv * (size_t)copy_rows * d_row;
-        dst->k_data = (uint8_t *)malloc(d_bytes);
-        dst->v_data = (uint8_t *)malloc(d_bytes);
-        if (!dst->k_data || !dst->v_data) {
-            muse_glimmer_native_snapshot_destroy(snap);
-            return NULL;
-        }
-        const uint8_t *sk = (const uint8_t *)kv->k_data.contents;
-        const uint8_t *sv = (const uint8_t *)kv->v_data.contents;
-        for (int32_t hk = 0; hk < nkv; ++hk) {
-            memcpy(dst->k_data + (size_t)hk * (size_t)copy_rows * d_row,
-                   sk + (size_t)hk * (size_t)kv->kv_cap * d_row,
-                   (size_t)copy_rows * d_row);
-            memcpy(dst->v_data + (size_t)hk * (size_t)copy_rows * d_row,
-                   sv + (size_t)hk * (size_t)kv->kv_cap * d_row,
-                   (size_t)copy_rows * d_row);
-        }
-        if (m_row > 0u && kv->k_meta && kv->v_meta) {
-            const size_t m_bytes = (size_t)nkv * (size_t)copy_rows * m_row;
-            dst->k_meta = (uint8_t *)malloc(m_bytes);
-            dst->v_meta = (uint8_t *)malloc(m_bytes);
-            if (!dst->k_meta || !dst->v_meta) {
-                muse_glimmer_native_snapshot_destroy(snap);
-                return NULL;
-            }
-            const uint8_t *skm = (const uint8_t *)kv->k_meta.contents;
-            const uint8_t *svm = (const uint8_t *)kv->v_meta.contents;
-            for (int32_t hk = 0; hk < nkv; ++hk) {
-                memcpy(dst->k_meta + (size_t)hk * (size_t)copy_rows * m_row,
-                       skm + (size_t)hk * (size_t)kv->kv_cap * m_row,
-                       (size_t)copy_rows * m_row);
-                memcpy(dst->v_meta + (size_t)hk * (size_t)copy_rows * m_row,
-                       svm + (size_t)hk * (size_t)kv->kv_cap * m_row,
-                       (size_t)copy_rows * m_row);
-            }
-        }
-    }
+    snap->inner = inner;
     return snap;
 }
 
@@ -4341,45 +4264,18 @@ int muse_glimmer_native_restore_kv(
     int32_t slot,
     const MuseKvSnapshot *snap)
 {
-    if (!eng || !snap || slot < 0 || slot > 1) return -1;
-    if (snap->num_layers != eng->num_layers ||
-        snap->n_kv_heads != eng->num_kv_heads ||
-        snap->head_dim != eng->head_dim) return -1;
+    if (!eng || !snap || !snap->inner || slot < 0 || slot > 1) return -1;
 
-    int rc = ensure_kv_cap_slot(eng, slot, 0, snap->valid_len);
+    int rc = ensure_kv_cap_slot(eng, slot, 0, snap->inner->valid_len);
     if (rc != 0) return rc;
 
-    const int32_t nkv = eng->num_kv_heads;
-    const int32_t hd = eng->head_dim;
+    DmlxKvLayer **ptrs = (DmlxKvLayer **)malloc((size_t)eng->num_layers * sizeof(DmlxKvLayer *));
+    if (!ptrs) return -1;
     for (int32_t li = 0; li < eng->num_layers; ++li) {
-        DmlxKvLayer *kv = &eng->layers[li].kv_slot[slot];
-        const MuseLayerKvSnap *src = &snap->layers[li];
-        if (kv->format != src->format || src->rows > kv->kv_cap) return -2;
-
-        const size_t d_row = kv_data_row_bytes(kv->format, hd);
-        const size_t m_row = kv_meta_row_bytes(kv->format, hd);
-        uint8_t *dk = (uint8_t *)kv->k_data.contents;
-        uint8_t *dv = (uint8_t *)kv->v_data.contents;
-        for (int32_t hk = 0; hk < nkv; ++hk) {
-            memcpy(dk + (size_t)hk * (size_t)kv->kv_cap * d_row,
-                   src->k_data + (size_t)hk * (size_t)src->rows * d_row,
-                   (size_t)src->rows * d_row);
-            memcpy(dv + (size_t)hk * (size_t)kv->kv_cap * d_row,
-                   src->v_data + (size_t)hk * (size_t)src->rows * d_row,
-                   (size_t)src->rows * d_row);
-        }
-        if (m_row > 0u && src->k_meta && src->v_meta && kv->k_meta && kv->v_meta) {
-            uint8_t *dkm = (uint8_t *)kv->k_meta.contents;
-            uint8_t *dvm = (uint8_t *)kv->v_meta.contents;
-            for (int32_t hk = 0; hk < nkv; ++hk) {
-                memcpy(dkm + (size_t)hk * (size_t)kv->kv_cap * m_row,
-                       src->k_meta + (size_t)hk * (size_t)src->rows * m_row,
-                       (size_t)src->rows * m_row);
-                memcpy(dvm + (size_t)hk * (size_t)kv->kv_cap * m_row,
-                       src->v_meta + (size_t)hk * (size_t)src->rows * m_row,
-                       (size_t)src->rows * m_row);
-            }
-        }
+        ptrs[li] = &eng->layers[li].kv_slot[slot];
     }
-    return 0;
+    rc = dmlx_kv_restore_layers(
+        ptrs, eng->num_layers, eng->num_kv_heads, eng->head_dim, snap->inner);
+    free(ptrs);
+    return rc;
 }

@@ -50,6 +50,7 @@ const inkling2_native_batch_ops = generation.NativeBatchOps{
     .max_slots = 4,
     .prefillSlot = &Inkling2NativeOnlyAdapter.prefillSlotNative,
     .stepBatchSpeculative = &Inkling2NativeOnlyAdapter.stepBatchSpeculativeNative,
+    .stepBatchSpeculativeSampled = &Inkling2NativeOnlyAdapter.stepBatchSpeculativeSampledNative,
     .releaseSlot = &Inkling2NativeOnlyAdapter.releaseSlotNative,
 };
 
@@ -210,6 +211,20 @@ const Inkling2NativeOnlyAdapter = struct {
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
         return self.runner.stepBatchSpeculative(active_slots, anchors, out_tokens, out_counts);
+    }
+
+    fn stepBatchSpeculativeSampledNative(
+        raw: *anyopaque,
+        active_slots: []const usize,
+        anchors: []const u32,
+        params: []const generation.NativeSampleParams,
+        out_tokens: [][8]u32,
+        out_counts: []usize,
+    ) anyerror!void {
+        const self: *Inkling2NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        return self.runner.stepBatchSpeculativeSampled(active_slots, anchors, params, out_tokens, out_counts);
     }
 
     fn releaseSlotNative(raw: *anyopaque, slot: usize) void {

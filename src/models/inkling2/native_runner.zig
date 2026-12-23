@@ -15,6 +15,7 @@ const ink2_loader = @import("loader.zig");
 const runtime_config = @import("../../runtime_config.zig");
 const native_df2 = @import("../qwen4/native_dflash2.zig");
 const native_spec = @import("../common/native_speculative.zig");
+const prefix_table = @import("../common/prefix_slot_table.zig");
 const generation = @import("../../generation.zig");
 const expert_residency = @import("../common/expert_residency.zig");
 const q38_nv = @import("../../metal_infer/qwen38_verify.zig");
@@ -28,6 +29,72 @@ const Inkling2Config = ink2_loader.Inkling2Config;
 const MAX_PHYS: usize = 24;
 const MAX_VISITS: usize = 48;
 const INITIAL_KV_CAP: i32 = 1024;
+const MAX_PREFIX_SLOTS: usize = 2;
+const MAX_PREFIX_TOKENS: usize = 32768;
+
+const Ink2VisitSnap = struct {
+    k_cache: []u8 = &.{},
+    v_cache: []u8 = &.{},
+    k_scales: []u8 = &.{},
+    k_biases: []u8 = &.{},
+    v_scales: []u8 = &.{},
+    v_biases: []u8 = &.{},
+    conv: [4][]u8 = .{&.{}} ** 4,
+    cache_start: i32 = 0,
+    cache_len: i32 = 0,
+    cache_offset: i32 = 0,
+    is_affine8: bool = false,
+
+    fn byteSize(self: *const Ink2VisitSnap) usize {
+        var total: usize = self.k_cache.len + self.v_cache.len +
+            self.k_scales.len + self.k_biases.len + self.v_scales.len + self.v_biases.len;
+        for (self.conv) |c| total += c.len;
+        return total;
+    }
+
+    fn deinit(self: *Ink2VisitSnap, allocator: std.mem.Allocator) void {
+        if (self.k_cache.len > 0) allocator.free(self.k_cache);
+        if (self.v_cache.len > 0) allocator.free(self.v_cache);
+        if (self.k_scales.len > 0) allocator.free(self.k_scales);
+        if (self.k_biases.len > 0) allocator.free(self.k_biases);
+        if (self.v_scales.len > 0) allocator.free(self.v_scales);
+        if (self.v_biases.len > 0) allocator.free(self.v_biases);
+        for (&self.conv) |*c| {
+            if (c.len > 0) allocator.free(c.*);
+            c.* = &.{};
+        }
+        self.* = .{};
+    }
+};
+
+const Ink2PrefixSlot = struct {
+    tokens: []u32 = &.{},
+    visits: [MAX_VISITS]Ink2VisitSnap = .{Ink2VisitSnap{}} ** MAX_VISITS,
+    df2_ring: ?native_df2.Qwen4NativeDFlash2.RingSnapshot = null,
+    use_q8: bool = true,
+    last_used: u64 = 0,
+
+    pub fn tokensSlice(self: *const Ink2PrefixSlot) []const u32 {
+        return self.tokens;
+    }
+
+    pub fn byteSize(self: *const Ink2PrefixSlot) usize {
+        var total: usize = self.tokens.len * @sizeOf(u32);
+        for (&self.visits) |*v| total += v.byteSize();
+        if (self.df2_ring) |*r| total += r.byteSize();
+        return total;
+    }
+
+    pub fn deinit(self: *Ink2PrefixSlot, allocator: std.mem.Allocator) void {
+        if (self.tokens.len > 0) allocator.free(self.tokens);
+        for (&self.visits) |*v| v.deinit(allocator);
+        if (self.df2_ring) |*r| {
+            r.deinit(allocator);
+            self.df2_ring = null;
+        }
+        self.* = .{};
+    }
+};
 
 const NativeQ4 = struct {
     w: Buf = .{},
@@ -361,6 +428,7 @@ pub const Inkling2NativeRunner = struct {
     df2: ?*native_df2.Qwen4NativeDFlash2 = null,
     max_draft_nodes: usize = 7,
     spec: native_spec.NativeSpecPlanner,
+    prefix_slots: prefix_table.PrefixCache(Ink2PrefixSlot, MAX_PREFIX_SLOTS),
     use_q8: bool = true,
     extra_slots: [3]?*ExtraSlot = .{ null, null, null },
 
@@ -664,6 +732,7 @@ pub const Inkling2NativeRunner = struct {
             .visits = visits,
             .eng = eng,
             .spec = native_spec.NativeSpecPlanner.initWithCalibration(allocator, 7, model_path),
+            .prefix_slots = prefix_table.PrefixCache(Ink2PrefixSlot, MAX_PREFIX_SLOTS).initDefault(),
             .use_q8 = use_q8,
         };
         for (&self.visits) |*v| v.reset();
@@ -673,6 +742,7 @@ pub const Inkling2NativeRunner = struct {
     }
 
     pub fn deinit(self: *Inkling2NativeRunner) void {
+        self.prefix_slots.deinit(self.allocator);
         self.spec.deinit();
         if (self.df2) |d| d.deinit();
         self.rt.freeBuf(&self.embed_norm_f32);
@@ -786,6 +856,9 @@ pub const Inkling2NativeRunner = struct {
     pub fn configureKvQuant(self: *Inkling2NativeRunner, bits: u8) void {
         ink2_nv.inkling2_native_sync(self.eng);
         const want_q8 = (bits == 8);
+        if (want_q8 != self.use_q8) {
+            self.prefix_slots.evictAll(self.allocator);
+        }
         self.use_q8 = want_q8;
         _ = ink2_nv.inkling2_native_configure_kv_quant(
             self.eng,
@@ -810,6 +883,137 @@ pub const Inkling2NativeRunner = struct {
 
     pub fn forwardTokens(self: *Inkling2NativeRunner, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
         return self.forwardTokensWithVision(tokens, 0, &.{}, out_logits_f32);
+    }
+
+    fn savePrefixSnapshot(self: *Inkling2NativeRunner, tokens: []const u32) void {
+        self.savePrefixSnapshotInner(tokens) catch |err| {
+            std.log.warn("[inkling2_native] prefix snapshot save failed: {}", .{err});
+        };
+    }
+
+    fn savePrefixSnapshotInner(self: *Inkling2NativeRunner, tokens: []const u32) !void {
+        if (tokens.len < 64 or tokens.len > MAX_PREFIX_TOKENS) return;
+        if (self.visits[0].cache_offset != @as(i32, @intCast(tokens.len))) return;
+        if (self.prefix_slots.findExact(tokens)) |idx| {
+            const existing = &self.prefix_slots.slots[idx].?;
+            if (existing.use_q8 == self.use_q8 and (self.df2 == null or existing.df2_ring != null)) {
+                self.prefix_slots.touch(idx);
+                return;
+            }
+        }
+        ink2_nv.inkling2_native_sync(self.eng);
+        if (self.df2) |df2| df2.sync();
+
+        var entry: Ink2PrefixSlot = .{ .use_q8 = self.use_q8 };
+        errdefer entry.deinit(self.allocator);
+
+        entry.tokens = try self.allocator.dupe(u32, tokens);
+        for (0..MAX_VISITS) |vi| {
+            const v = &self.visits[vi];
+            const dst = &entry.visits[vi];
+            dst.cache_start = v.cache_start;
+            dst.cache_len = v.cache_len;
+            dst.cache_offset = v.cache_offset;
+            dst.is_affine8 = v.is_affine8;
+
+            const len_u: usize = @intCast(@max(v.cache_len, 0));
+            const cap_u: usize = @intCast(@max(v.cache_cap, 0));
+            if (len_u > 0 and len_u <= cap_u) {
+                const row_bytes: usize = if (v.is_affine8) 128 else 128 * 2;
+                const head_used = len_u * row_bytes;
+                const head_cap = cap_u * row_bytes;
+                dst.k_cache = try self.allocator.alloc(u8, 8 * head_used);
+                dst.v_cache = try self.allocator.alloc(u8, 8 * head_used);
+                const ks: [*]const u8 = @ptrCast(v.k_cache.constPtr().?);
+                const vs: [*]const u8 = @ptrCast(v.v_cache.constPtr().?);
+                for (0..8) |hi| {
+                    @memcpy(dst.k_cache[hi * head_used .. (hi + 1) * head_used], ks[hi * head_cap .. hi * head_cap + head_used]);
+                    @memcpy(dst.v_cache[hi * head_used .. (hi + 1) * head_used], vs[hi * head_cap .. hi * head_cap + head_used]);
+                }
+                if (v.is_affine8) {
+                    const sb_head_used = len_u * 4;
+                    const sb_head_cap = cap_u * 4;
+                    dst.k_scales = try self.allocator.alloc(u8, 8 * sb_head_used);
+                    dst.k_biases = try self.allocator.alloc(u8, 8 * sb_head_used);
+                    dst.v_scales = try self.allocator.alloc(u8, 8 * sb_head_used);
+                    dst.v_biases = try self.allocator.alloc(u8, 8 * sb_head_used);
+                    const kss: [*]const u8 = @ptrCast(v.k_scales.constPtr().?);
+                    const kbs: [*]const u8 = @ptrCast(v.k_biases.constPtr().?);
+                    const vss: [*]const u8 = @ptrCast(v.v_scales.constPtr().?);
+                    const vbs: [*]const u8 = @ptrCast(v.v_biases.constPtr().?);
+                    for (0..8) |hi| {
+                        @memcpy(dst.k_scales[hi * sb_head_used .. (hi + 1) * sb_head_used], kss[hi * sb_head_cap .. hi * sb_head_cap + sb_head_used]);
+                        @memcpy(dst.k_biases[hi * sb_head_used .. (hi + 1) * sb_head_used], kbs[hi * sb_head_cap .. hi * sb_head_cap + sb_head_used]);
+                        @memcpy(dst.v_scales[hi * sb_head_used .. (hi + 1) * sb_head_used], vss[hi * sb_head_cap .. hi * sb_head_cap + sb_head_used]);
+                        @memcpy(dst.v_biases[hi * sb_head_used .. (hi + 1) * sb_head_used], vbs[hi * sb_head_cap .. hi * sb_head_cap + sb_head_used]);
+                    }
+                }
+            }
+            for (0..4) |ci| {
+                const cb = v.conv[ci].nbytes();
+                dst.conv[ci] = try self.allocator.alloc(u8, cb);
+                @memcpy(dst.conv[ci], @as([*]const u8, @ptrCast(v.conv[ci].constPtr().?))[0..cb]);
+            }
+        }
+        if (self.df2) |df2| {
+            entry.df2_ring = try df2.captureRing(self.allocator, 0);
+        }
+        _ = self.prefix_slots.put(self.allocator, entry);
+    }
+
+    fn restorePrefixSnapshot(self: *Inkling2NativeRunner, snap: *const Ink2PrefixSlot) !void {
+        if (snap.use_q8 != self.use_q8) return error.KvFormatMismatch;
+        ink2_nv.inkling2_native_sync(self.eng);
+        for (0..MAX_VISITS) |vi| {
+            const v = &self.visits[vi];
+            const src = &snap.visits[vi];
+            if (v.is_affine8 != src.is_affine8) return error.KvFormatMismatch;
+            v.cache_start = 0;
+            v.cache_len = 0;
+            v.cache_offset = 0;
+            try v.ensureCap(&self.rt, src.cache_len);
+            const len_u: usize = @intCast(@max(src.cache_len, 0));
+            const cap_u: usize = @intCast(@max(v.cache_cap, 0));
+            if (len_u > 0) {
+                const row_bytes: usize = if (v.is_affine8) 128 else 128 * 2;
+                const head_used = len_u * row_bytes;
+                const head_cap = cap_u * row_bytes;
+                const kd: [*]u8 = @ptrCast(v.k_cache.ptr().?);
+                const vd: [*]u8 = @ptrCast(v.v_cache.ptr().?);
+                for (0..8) |hi| {
+                    @memcpy(kd[hi * head_cap .. hi * head_cap + head_used], src.k_cache[hi * head_used .. (hi + 1) * head_used]);
+                    @memcpy(vd[hi * head_cap .. hi * head_cap + head_used], src.v_cache[hi * head_used .. (hi + 1) * head_used]);
+                }
+                if (v.is_affine8) {
+                    const sb_head_used = len_u * 4;
+                    const sb_head_cap = cap_u * 4;
+                    const ksd: [*]u8 = @ptrCast(v.k_scales.ptr().?);
+                    const kbd: [*]u8 = @ptrCast(v.k_biases.ptr().?);
+                    const vsd: [*]u8 = @ptrCast(v.v_scales.ptr().?);
+                    const vbd: [*]u8 = @ptrCast(v.v_biases.ptr().?);
+                    for (0..8) |hi| {
+                        @memcpy(ksd[hi * sb_head_cap .. hi * sb_head_cap + sb_head_used], src.k_scales[hi * sb_head_used .. (hi + 1) * sb_head_used]);
+                        @memcpy(kbd[hi * sb_head_cap .. hi * sb_head_cap + sb_head_used], src.k_biases[hi * sb_head_used .. (hi + 1) * sb_head_used]);
+                        @memcpy(vsd[hi * sb_head_cap .. hi * sb_head_cap + sb_head_used], src.v_scales[hi * sb_head_used .. (hi + 1) * sb_head_used]);
+                        @memcpy(vbd[hi * sb_head_cap .. hi * sb_head_cap + sb_head_used], src.v_biases[hi * sb_head_used .. (hi + 1) * sb_head_used]);
+                    }
+                }
+            }
+            for (0..4) |ci| {
+                @memcpy(@as([*]u8, @ptrCast(v.conv[ci].ptr().?))[0..src.conv[ci].len], src.conv[ci]);
+            }
+            v.cache_start = src.cache_start;
+            v.cache_len = src.cache_len;
+            v.cache_offset = src.cache_offset;
+            v.state_epoch +%= 1;
+        }
+        if (self.df2) |df2| {
+            if (snap.df2_ring) |*ring| {
+                try df2.restoreRing(0, ring);
+            } else {
+                df2.reset();
+            }
+        }
     }
 
     pub fn forwardTokensWithVision(
@@ -837,15 +1041,52 @@ pub const Inkling2NativeRunner = struct {
             }
         }
 
-        for (&self.visits) |*v| try v.ensureCap(&self.rt, @intCast(tokens.len));
+        const is_new_prompt = (self.visits[0].cache_offset == 0);
+        var pos_off: usize = 0;
+        if (is_new_prompt and total_vis_rows == 0 and tokens.len >= 32) {
+            const Ctx = struct { use_q8: bool, want_df2: bool };
+            const pred = struct {
+                fn ok(ctx: Ctx, slot: *const Ink2PrefixSlot, _: bool) bool {
+                    if (slot.use_q8 != ctx.use_q8) return false;
+                    if (ctx.want_df2 and slot.df2_ring == null) return false;
+                    return true;
+                }
+            }.ok;
+            // Always require a strict prefix (allow_exact = false) so at least 1 token
+            // runs forward to compute logits / next argmax token.
+            if (self.prefix_slots.findBestMatchFiltered(
+                tokens,
+                false,
+                Ctx{ .use_q8 = self.use_q8, .want_df2 = self.df2 != null },
+                pred,
+            )) |hit_idx| {
+                self.prefix_slots.touch(hit_idx);
+                const snap = &self.prefix_slots.slots[hit_idx].?;
+                if (self.restorePrefixSnapshot(snap)) {
+                    pos_off = snap.tokens.len;
+                    std.log.info("[inkling2_native] prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
+                        pos_off,
+                        tokens.len,
+                        tokens.len - pos_off,
+                    });
+                } else |err| {
+                    std.log.warn("[inkling2_native] prefix restore failed: {}", .{err});
+                    for (&self.visits) |*v| v.reset();
+                    if (self.df2) |df2| df2.reset();
+                }
+            }
+        }
+
+        const rem_tokens = tokens[pos_off..];
+        for (&self.visits) |*v| try v.ensureCap(&self.rt, @intCast(rem_tokens.len));
         var vviews: [MAX_VISITS]ink2_nv.Ink2VisitStateView = undefined;
 
-        if (tokens.len == 1 and total_vis_rows == 0) {
+        if (rem_tokens.len == 1 and total_vis_rows == 0) {
             for (0..MAX_VISITS) |vi| vviews[vi] = self.visits[vi].toView();
             const parents = [_]i32{-1};
             const want_logits = (out_logits_f32 != null);
             const vinp: ink2_nv.Ink2VerifyInputs = .{
-                .token_ids = tokens.ptr,
+                .token_ids = rem_tokens.ptr,
                 .parents = &parents,
                 .L = 1,
                 .compute_argmax = if (want_logits) 0 else 1,
@@ -876,7 +1117,14 @@ pub const Inkling2NativeRunner = struct {
             } else {
                 next_tok = @intCast(vout.argmax_ids[0]);
             }
-            self.spec.recordTokens(&.{next_tok});
+            if (is_new_prompt and tokens.len >= 64 and tokens.len <= MAX_PREFIX_TOKENS) {
+                self.savePrefixSnapshot(tokens);
+            }
+            if (is_new_prompt) {
+                self.spec.recordPrompt(tokens, next_tok);
+            } else {
+                self.spec.recordTokens(&.{next_tok});
+            }
             return next_tok;
         }
 
@@ -884,11 +1132,10 @@ pub const Inkling2NativeRunner = struct {
             tokens.len - native_df2.Qwen4NativeDFlash2.ring_capacity
         else
             0;
-        var pos_off: usize = 0;
         var vis_off: usize = 0;
         var last_logits: ?[*]const f32 = null;
         const prefill_chunk = runtime_config.prefillChunkSizeForMoeSingleHalf(128).chunk_tokens;
-        if (tokens.len >= qwen4_ane_mod.min_rows) self.ensureAne();
+        if (rem_tokens.len >= qwen4_ane_mod.min_rows) self.ensureAne();
         while (pos_off < tokens.len) {
             const chunk_len = @min(prefill_chunk, tokens.len - pos_off);
             const chunk = tokens[pos_off .. pos_off + chunk_len];
@@ -962,6 +1209,9 @@ pub const Inkling2NativeRunner = struct {
                     best_id = @intCast(v);
                 }
             }
+        }
+        if (is_new_prompt and total_vis_rows == 0 and tokens.len >= 64 and tokens.len <= MAX_PREFIX_TOKENS) {
+            self.savePrefixSnapshot(tokens);
         }
         if (self.spec.history.items.len == 0) {
             self.spec.recordPrompt(tokens, best_id);
@@ -1266,9 +1516,37 @@ pub const Inkling2NativeRunner = struct {
         out_tokens: [][8]u32,
         out_counts: []usize,
     ) !void {
+        return self.stepBatchSpeculativeImpl(active_slots, anchors, null, out_tokens, out_counts);
+    }
+
+    pub fn stepBatchSpeculativeSampled(
+        self: *Inkling2NativeRunner,
+        active_slots: []const usize,
+        anchors: []const u32,
+        params: []const generation.NativeSampleParams,
+        out_tokens: [][8]u32,
+        out_counts: []usize,
+    ) !void {
+        return self.stepBatchSpeculativeImpl(active_slots, anchors, params, out_tokens, out_counts);
+    }
+
+    fn stepBatchSpeculativeImpl(
+        self: *Inkling2NativeRunner,
+        active_slots: []const usize,
+        anchors: []const u32,
+        sample_params: ?[]const generation.NativeSampleParams,
+        out_tokens: [][8]u32,
+        out_counts: []usize,
+    ) !void {
         const B = active_slots.len;
         if (B == 0) return;
         if (B == 1 and active_slots[0] == 0) {
+            if (sample_params) |ps| {
+                if (ps[0].temperature > 0.0) {
+                    out_counts[0] = try self.stepSpeculativeSampled(anchors[0], ps[0], &out_tokens[0]);
+                    return;
+                }
+            }
             out_counts[0] = try self.stepSpeculative(anchors[0], &out_tokens[0]);
             return;
         }
@@ -1376,13 +1654,28 @@ pub const Inkling2NativeRunner = struct {
             };
         }
 
+        const any_sampled = blk_s: {
+            const ps = sample_params orelse break :blk_s false;
+            for (ps[0..B]) |p| {
+                if (p.temperature > 0.0) break :blk_s true;
+            }
+            break :blk_s false;
+        };
+        // Whenever any slot samples, disable fused GPU argmax so `buf_logits_f32` is
+        // populated for all rows; greedy slots in a mixed batch take CPU argmax on their row.
         const binp: ink2_nv.Ink2BatchVerifyInputs = .{
             .slots = &bslots,
             .num_slots = @intCast(B),
-            .compute_argmax = 1,
+            .compute_argmax = if (any_sampled) 0 else 1,
         };
         var vout: ink2_nv.Ink2VerifyOutputs = undefined;
         if (ink2_nv.inkling2_native_verify_tree_batch(self.eng, &binp, &vout) != 0) return error.Inkling2NativeVerifyFailed;
+
+        const logits_base: ?[*]const f32 = if (any_sampled)
+            @ptrCast(@alignCast(vout.logits_f32 orelse return error.Inkling2NativeVerifyFailed))
+        else
+            null;
+        const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
 
         var local_paths: [4][8]i32 = undefined;
         var global_paths: [4][8]i32 = undefined;
@@ -1392,12 +1685,30 @@ pub const Inkling2NativeRunner = struct {
         for (0..B) |i| {
             const sL = slot_L[i];
             const roff = row_offs[i];
+            const p_opt: ?generation.NativeSampleParams = if (sample_params) |ps|
+                (if (ps[i].temperature > 0.0) ps[i] else null)
+            else
+                null;
             var acc: usize = 0;
             var cur: usize = 0;
             while (acc < sL) {
                 local_paths[i][acc] = @intCast(cur);
                 global_paths[i][acc] = @intCast(roff + cur);
-                const pred: u32 = @intCast(vout.argmax_ids[roff + cur]);
+                const pred: u32 = if (p_opt) |p| blk_tok: {
+                    const row = logits_base.?[(roff + cur) * vocab .. (roff + cur + 1) * vocab];
+                    break :blk_tok native_spec.verifySampledToken(row, null, p.temperature, p.top_k, p.top_p, p.rand).token;
+                } else if (any_sampled) blk_g: {
+                    const row = logits_base.?[(roff + cur) * vocab .. (roff + cur + 1) * vocab];
+                    var best_id: u32 = 0;
+                    var best_v: f32 = -std.math.inf(f32);
+                    for (row, 0..) |val, vi| {
+                        if (val > best_v) {
+                            best_v = val;
+                            best_id = @intCast(vi);
+                        }
+                    }
+                    break :blk_g best_id;
+                } else @intCast(vout.argmax_ids[roff + cur]);
                 out_tokens[i][acc] = pred;
                 acc += 1;
                 var next_row: ?usize = null;

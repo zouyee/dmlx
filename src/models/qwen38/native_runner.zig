@@ -18,6 +18,7 @@ const ane_split_mod = @import("../../metal_infer/ane_split.zig");
 const runtime_config = @import("../../runtime_config.zig");
 const q38_loader = @import("loader.zig");
 const native_spec = @import("../common/native_speculative.zig");
+const prefix_table = @import("../common/prefix_slot_table.zig");
 const generation = @import("../../generation.zig");
 const native_dspine = @import("native_dspine.zig");
 const mrope_mod = @import("mrope.zig");
@@ -204,9 +205,24 @@ const PrefixSnap = struct {
     has_next_tok: bool = false,
     next_tok: u32 = 0,
     offset: i32 = 0,
-    stamp: u64 = 0,
+    last_used: u64 = 0,
 
-    fn deinit(self: *PrefixSnap, alloc: std.mem.Allocator) void {
+    pub fn tokensSlice(self: *const PrefixSnap) []const u32 {
+        return self.tokens;
+    }
+
+    pub fn byteSize(self: *const PrefixSnap) usize {
+        var total: usize = self.tokens.len * @sizeOf(u32);
+        for (self.gdn_conv) |b| total += b.len;
+        for (self.gdn_ssm) |b| total += b.len;
+        for (self.attn_k) |b| total += b.len;
+        for (self.attn_v) |b| total += b.len;
+        for (self.dspine_k) |b| total += b.len;
+        for (self.dspine_v) |b| total += b.len;
+        return total;
+    }
+
+    pub fn deinit(self: *PrefixSnap, alloc: std.mem.Allocator) void {
         if (self.tokens.len > 0) alloc.free(self.tokens);
         for (&self.gdn_conv) |*b| if (b.len > 0) alloc.free(b.*);
         for (&self.gdn_ssm) |*b| if (b.len > 0) alloc.free(b.*);
@@ -231,8 +247,7 @@ pub const Qwen38NativeRunner = struct {
     gdn_states: [MAX_GDN]NativeGdnState,
     attn_states: [MAX_ATTN]NativeAttnState,
     eng: *q38_nv.Qwen38NativeEngine,
-    prefix_slots: [MAX_PREFIX_SLOTS]PrefixSnap = .{ .{}, .{} },
-    next_stamp: u64 = 1,
+    prefix_slots: prefix_table.PrefixCache(PrefixSnap, MAX_PREFIX_SLOTS),
     active_tokens: std.ArrayListUnmanaged(u32) = .empty,
     pending_reset: bool = false,
     rope_delta: i32 = 0,
@@ -506,8 +521,7 @@ pub const Qwen38NativeRunner = struct {
             .gdn_states = gdn_states,
             .attn_states = attn_states,
             .eng = eng,
-            .prefix_slots = .{ .{}, .{} },
-            .next_stamp = 1,
+            .prefix_slots = prefix_table.PrefixCache(PrefixSnap, MAX_PREFIX_SLOTS).initDefault(),
             .active_tokens = .empty,
             .pending_reset = false,
             .spec = native_spec.NativeSpecPlanner.initWithCalibration(allocator, 7, model_path),
@@ -524,7 +538,7 @@ pub const Qwen38NativeRunner = struct {
         if (self.extra_slot) |es| es.deinit(self.allocator, &self.rt);
         self.spec.deinit();
         self.active_tokens.deinit(self.allocator);
-        for (&self.prefix_slots) |*s| s.deinit(self.allocator);
+        self.prefix_slots.deinit(self.allocator);
         q38_nv.qwen38_native_sync(self.eng);
         q38_nv.qwen38_native_destroy(self.eng);
         for (&self.attn_states) |*s| s.deinit(&self.rt);
@@ -1558,17 +1572,18 @@ pub const Qwen38NativeRunner = struct {
         out_counts[idx1] = acc_b;
     }
 
-    fn findBestPrefix(self: *const Qwen38NativeRunner, prompt: []const u32, allow_exact: bool) ?*const PrefixSnap {
+    fn findBestPrefix(self: *Qwen38NativeRunner, prompt: []const u32, allow_exact: bool) ?*const PrefixSnap {
         const need_dspine = (self.dspine != null);
-        var best: ?*const PrefixSnap = null;
-        for (&self.prefix_slots) |*s| {
-            if (s.tokens.len == 0 or s.tokens.len > prompt.len) continue;
-            if (s.tokens.len == prompt.len and (!allow_exact or !s.has_next_tok)) continue;
-            if (need_dspine and !s.has_dspine) continue;
-            if (!std.mem.eql(u32, s.tokens, prompt[0..s.tokens.len])) continue;
-            if (best == null or s.tokens.len > best.?.tokens.len) best = s;
-        }
-        return best;
+        const pred = struct {
+            fn ok(want_dspine: bool, slot: *const PrefixSnap, is_exact: bool) bool {
+                if (is_exact and !slot.has_next_tok) return false;
+                if (want_dspine and !slot.has_dspine) return false;
+                return true;
+            }
+        }.ok;
+        const idx = self.prefix_slots.findBestMatchFiltered(prompt, allow_exact, need_dspine, pred) orelse return null;
+        self.prefix_slots.touch(idx);
+        return &self.prefix_slots.slots[idx].?;
     }
 
     fn savePrefixSnapshot(self: *Qwen38NativeRunner, next_tok: ?u32) !void {
@@ -1577,25 +1592,18 @@ pub const Qwen38NativeRunner = struct {
         const off = self.attn_states[0].offset;
         if (off != @as(i32, @intCast(toks.len))) return;
 
-        for (&self.prefix_slots) |*s| {
-            if (s.tokens.len == toks.len and std.mem.eql(u32, s.tokens, toks)) {
+        if (self.prefix_slots.findExact(toks)) |idx| {
+            const s = &self.prefix_slots.slots[idx].?;
+            if (self.dspine == null or s.has_dspine) {
                 if (next_tok) |nt| {
                     s.has_next_tok = true;
                     s.next_tok = nt;
                 }
-                s.stamp = self.next_stamp;
-                self.next_stamp += 1;
+                self.prefix_slots.touch(idx);
                 return;
             }
         }
-        var victim: usize = 0;
-        for (0..MAX_PREFIX_SLOTS) |i| {
-            if (self.prefix_slots[i].tokens.len == 0) {
-                victim = i;
-                break;
-            }
-            if (self.prefix_slots[i].stamp < self.prefix_slots[victim].stamp) victim = i;
-        }
+        q38_nv.qwen38_native_sync(self.eng);
 
         var snap: PrefixSnap = .{
             .offset = off,
@@ -1639,13 +1647,11 @@ pub const Qwen38NativeRunner = struct {
                 @memcpy(snap.dspine_v[li], ds.ring_v[li].bytes());
             }
         }
-        snap.stamp = self.next_stamp;
-        self.next_stamp += 1;
-        self.prefix_slots[victim].deinit(self.allocator);
-        self.prefix_slots[victim] = snap;
+        _ = self.prefix_slots.put(self.allocator, snap);
     }
 
     fn restorePrefixSnapshot(self: *Qwen38NativeRunner, snap: *const PrefixSnap) !void {
+        q38_nv.qwen38_native_sync(self.eng);
         for (&self.attn_states) |*s| try s.ensureCap(&self.rt, snap.offset);
         for (0..MAX_GDN) |gi| {
             @memcpy(@as([*]u8, @ptrCast(self.gdn_states[gi].conv_state.ptr().?))[0..snap.gdn_conv[gi].len], snap.gdn_conv[gi]);
