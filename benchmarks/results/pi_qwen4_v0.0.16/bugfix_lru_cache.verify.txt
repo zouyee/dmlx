@@ -1,0 +1,10 @@
+
+test_expired_entry_is_purged_and_not_counted (test_cache.TestTTLLRUCache.test_expired_entry_is_purged_and_not_counted) ... ok
+test_len_purges_expired_without_prior_get (test_cache.TestTTLLRUCache.test_len_purges_expired_without_prior_get) ... ok
+test_put_existing_key_refreshes_recency (test_cache.TestTTLLRUCache.test_put_existing_key_refreshes_recency) ... ok
+test_zero_capacity_is_noop (test_cache.TestTTLLRUCache.test_zero_capacity_is_noop) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.000s
+
+OK

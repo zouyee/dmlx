@@ -1,0 +1,8 @@
+
+test_parse_quoted_commas_and_skip_invalid (test_pipeline.TestPipeline.test_parse_quoted_commas_and_skip_invalid) ... ok
+test_total_and_monthly_rollup (test_pipeline.TestPipeline.test_total_and_monthly_rollup) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.000s
+
+OK
