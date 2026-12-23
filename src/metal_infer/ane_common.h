@@ -172,15 +172,27 @@ static inline BOOL dmlx_ane_compile_and_load(
     id model = [NSClassFromString(@"_ANEModel") modelAtURL:[NSURL fileURLWithPath:dir isDirectory:YES] key:hex];
     id client = [NSClassFromString(@"_ANEClient") sharedConnection];
     if (!model || !client) return NO;
-    if (![client compiledModelExistsFor:model] &&
-        ![client compileModel:model options:@{@"kANEFModelType": @"kANEFModelMIL", @"kANEFNetPlistFilenameKey": @"model.mil"}
-                          qos:qos error:&err]) {
-        fprintf(stderr, "[%s] compile failed: %s\n", log_tag, err.description.UTF8String);
-        return NO;
+    NSDictionary *mil_opts = @{@"kANEFModelType": @"kANEFModelMIL", @"kANEFNetPlistFilenameKey": @"model.mil"};
+    BOOL compiled_now = NO;
+    if (![client compiledModelExistsFor:model]) {
+        if (![client compileModel:model options:mil_opts qos:qos error:&err]) {
+            fprintf(stderr, "[%s] compile failed: %s\n", log_tag, err.description.UTF8String);
+            return NO;
+        }
+        compiled_now = YES;
     }
-    if (![client loadModel:model options:@{} qos:qos error:&err]) {
-        fprintf(stderr, "[%s] load failed: %s\n", log_tag, err.description.UTF8String);
-        return NO;
+    if (![client loadModel:model options:mil_opts qos:qos error:&err]) {
+        if (compiled_now) {
+            fprintf(stderr, "[%s] load failed: %s\n", log_tag, err.description.UTF8String);
+            return NO;
+        }
+        // compiledModelExistsFor: can report a stale/evicted cache entry after daemon restarts; recompile once.
+        err = nil;
+        if (![client compileModel:model options:mil_opts qos:qos error:&err] ||
+            ![client loadModel:model options:mil_opts qos:qos error:&err]) {
+            fprintf(stderr, "[%s] load failed after recompile: %s\n", log_tag, err.description.UTF8String);
+            return NO;
+        }
     }
     *out_client = client;
     *out_model = model;

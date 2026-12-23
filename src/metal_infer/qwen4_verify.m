@@ -3437,11 +3437,16 @@ int qwen4_native_prefill_chunk(
 
             const int ane_set = li & 1;
             const int ane_nxt = li + 1;
-            const bool two_half_ane = (S >= 1024u && use_ane_qkvz && use_ane_out &&
+            // Split into two ANE halves only when both halves are strictly positive:
+            // S==1024 uses 512+512, 1025..1152 stays single-half (one 1152 bucket),
+            // 1153..2304 uses 1152+(S-1152), and >2304 uses 1792+(S-1792).
+            const uint32_t two_half_h0 = (S == 1024u) ? 512u : ((S <= 2304u) ? 1152u : 1792u);
+            const bool two_half_ane = ((S == 1024u || S > 1152u) && two_half_h0 < S &&
+                                       use_ane_qkvz && use_ane_out &&
                                        !qwen4_ane_failed(e->ane_qkvz) && !qwen4_ane_failed(e->ane_out));
             if (!lb->is_full) {
                 if (two_half_ane) {
-                    const uint32_t h0 = (S <= 1024u) ? 512u : ((S <= 2304u) ? 1152u : 1792u);
+                    const uint32_t h0 = two_half_h0;
                     const uint32_t h1 = S - h0;
                     // 1. Kick ANE qkvz for Half A (0) and Half B (1) back-to-back.
                     [enc endEncoding];
