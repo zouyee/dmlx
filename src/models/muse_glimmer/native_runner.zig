@@ -105,6 +105,7 @@ pub const MuseGlimmerNativeRunner = struct {
     df2: ?*native_df2.Qwen4NativeDFlash2 = null,
     embed_bf16_host: ?[]u16 = null,
     max_draft_nodes: usize = 7,
+    adaptive_draft_nodes: usize = 7,
     full_attn_kv_bits: u8,
     pos: i32,
     spec: native_spec.NativeSpecPlanner,
@@ -391,6 +392,7 @@ pub const MuseGlimmerNativeRunner = struct {
         if (self.df2) |df2| df2.reset();
         muse_nv.muse_glimmer_native_reset_kv(self.eng);
         self.spec.reset();
+        self.adaptive_draft_nodes = @min(self.max_draft_nodes, 7);
         self.pos = 0;
     }
 
@@ -606,6 +608,9 @@ pub const MuseGlimmerNativeRunner = struct {
                     if (std.c.getenv("DMLX_DF2_TREE_NODES")) |raw| {
                         break :blk_n @max(@as(usize, 1), @min(std.fmt.parseInt(usize, std.mem.span(raw), 10) catch self.max_draft_nodes, 15));
                     }
+                    if (df2.cfg.block_size >= 16) {
+                        break :blk_n self.adaptive_draft_nodes;
+                    }
                     break :blk_n self.max_draft_nodes;
                 };
                 var tree = try df2.draftTreeWithBranching(anchor_tok, eff_nodes, 1);
@@ -665,6 +670,16 @@ pub const MuseGlimmerNativeRunner = struct {
                     @as(f64, @floatFromInt(t2 - t1)) * scale,
                     @as(f64, @floatFromInt(t3 - t2)) * scale,
                 });
+            }
+            if (sam_n == 0 and df2.cfg.block_size >= 16 and std.c.getenv("DMLX_DF2_TREE_NODES") == null) {
+                // Roofline-adaptive L=8 <-> L=16 switching: stay at ridge point L=8 (~75 ms)
+                // during moderate-acceptance coding, expand to L=16 (~130 ms) when L=8 saturates
+                // (acc >= 7), and snap back to L=8 when L=16 acceptance drops below break-even (< 10).
+                if (verify_len <= 8 and acc_len >= verify_len - 1) {
+                    self.adaptive_draft_nodes = 15;
+                } else if (verify_len > 8 and acc_len < 10) {
+                    self.adaptive_draft_nodes = @min(self.max_draft_nodes, 7);
+                }
             }
             self.spec.recordTokens(out_tokens[0..acc_len]);
             return acc_len;

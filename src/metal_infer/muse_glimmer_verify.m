@@ -988,6 +988,292 @@ kernel void muse_q4_mma_sg4(
     } \
 } while (0)
 
+#define MUSE_MMA_STEP_H_M16(ACCA, ACCB, WQ, SC, BS, XA0, XA1, XB0, XB1, YA0, YA1, YB0, YB1) do { \
+    const half2 _sc = half2(half(SC)); \
+    const half2 _bs = half2(half(BS)); \
+    _Pragma("unroll") \
+    for (int g = 0; g < 4; ++g) { \
+        const int lo = g >> 1; \
+        const int hi = 2 + (g >> 1); \
+        const uint qv = ((g & 1) == 0) \
+            ? ((WQ[lo] & 0xFFFFu) | (WQ[hi] << 16)) \
+            : ((WQ[lo] >> 16) | (WQ[hi] & 0xFFFF0000u)); \
+        _Pragma("unroll") \
+        for (int i = 0; i < 4; ++i) { \
+            const int f = g * 4 + i; \
+            const uint pr = ((qv >> (4 * i)) & 0x000F000Fu) | 0x64006400u; \
+            const half2 hv = as_type<half2>(pr) - half2(1024.0h); \
+            const half2 dv = fma(hv, _sc, _bs); \
+            simdgroup_matrix<half, 8, 8> ma, mba, mbb; \
+            ma.thread_elements()[0] = dv.x; \
+            ma.thread_elements()[1] = dv.y; \
+            mba.thread_elements()[0] = (f < 8) ? XA0[f & 7] : XB0[f & 7]; \
+            mba.thread_elements()[1] = (f < 8) ? XA1[f & 7] : XB1[f & 7]; \
+            mbb.thread_elements()[0] = (f < 8) ? YA0[f & 7] : YB0[f & 7]; \
+            mbb.thread_elements()[1] = (f < 8) ? YA1[f & 7] : YB1[f & 7]; \
+            simdgroup_multiply_accumulate(ACCA, ma, mba, ACCA); \
+            simdgroup_multiply_accumulate(ACCB, ma, mbb, ACCB); \
+        } \
+    } \
+} while (0)
+
+template <int K>
+inline void muse_q4_mma_bn16_m16_impl(
+    device const half *x,
+    device const uchar *w_bytes,
+    device const bfloat *scales,
+    device const bfloat *biases,
+    device float *out,
+    threadgroup float2 *part,
+    int N,
+    int T,
+    uint sgid,
+    uint lane,
+    uint tgx)
+{
+    constexpr int BK = 128, WK = 8, TN = 4, BN = 16;
+    constexpr long row_bytes = long(K) >> 1;
+    constexpr int groups = K >> 6;
+    const uint qid = lane >> 2;
+    const uint fm = (qid & 4) | ((lane >> 1) & 3);
+    const uint fn_ = ((qid & 2) << 1) | ((lane & 1) << 1);
+    const long col = long(tgx) * BN;
+    const int r0a = int(fn_);
+    const int r1a = r0a + 1;
+    const int r0b = r0a + 8;
+    const int r1b = r0b + 1;
+    const device uchar *wl = w_bytes + (col + long(fm)) * row_bytes + 8 * fn_;
+    const device half *x0a = x + long(min(r0a, T - 1)) * long(K) + 16 * fm;
+    const device half *x1a = x + long(min(r1a, T - 1)) * long(K) + 16 * fm;
+    const device half *x0b = x + long(min(r0b, T - 1)) * long(K) + 16 * fm;
+    const device half *x1b = x + long(min(r1b, T - 1)) * long(K) + 16 * fm;
+
+    simdgroup_matrix<float, 8, 8> acc0a = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc1a = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc0b = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc1b = simdgroup_matrix<float, 8, 8>(0.0f);
+    const int g_off = int(fn_) >> 2;
+    const long sb_base = (col + long(fm)) * long(groups) + long(g_off);
+
+    for (int k = int(sgid) * BK; k < K; k += WK * BK) {
+        const vec<half, 8> xa0 = *((const device vec<half, 8> *)(x0a + k));
+        const vec<half, 8> xb0 = *((const device vec<half, 8> *)(x0a + k + 8));
+        const vec<half, 8> xa1 = *((const device vec<half, 8> *)(x1a + k));
+        const vec<half, 8> xb1 = *((const device vec<half, 8> *)(x1a + k + 8));
+        const vec<half, 8> ya0 = *((const device vec<half, 8> *)(x0b + k));
+        const vec<half, 8> yb0 = *((const device vec<half, 8> *)(x0b + k + 8));
+        const vec<half, 8> ya1 = *((const device vec<half, 8> *)(x1b + k));
+        const vec<half, 8> yb1 = *((const device vec<half, 8> *)(x1b + k + 8));
+        const int kg = k >> 6;
+        const uint4 wq0 = *((const device uint4 *)(wl + 0 * row_bytes + (k >> 1)));
+        const uint4 wq1 = *((const device uint4 *)(wl + 8 * row_bytes + (k >> 1)));
+        const half sc0 = half(scales[sb_base + 0 * long(groups) + kg]);
+        const half bs0 = half(biases[sb_base + 0 * long(groups) + kg]);
+        const half sc1 = half(scales[sb_base + 8 * long(groups) + kg]);
+        const half bs1 = half(biases[sb_base + 8 * long(groups) + kg]);
+        MUSE_MMA_STEP_H_M16(acc0a, acc0b, wq0, sc0, bs0, xa0, xa1, xb0, xb1, ya0, ya1, yb0, yb1);
+        MUSE_MMA_STEP_H_M16(acc1a, acc1b, wq1, sc1, bs1, xa0, xa1, xb0, xb1, ya0, ya1, yb0, yb1);
+    }
+
+    if (sgid > 0) {
+        const int base = (int(sgid) - 1) * TN;
+        part[(base + 0) * 32 + int(lane)] = float2(acc0a.thread_elements()[0], acc0a.thread_elements()[1]);
+        part[(base + 1) * 32 + int(lane)] = float2(acc1a.thread_elements()[0], acc1a.thread_elements()[1]);
+        part[(base + 2) * 32 + int(lane)] = float2(acc0b.thread_elements()[0], acc0b.thread_elements()[1]);
+        part[(base + 3) * 32 + int(lane)] = float2(acc1b.thread_elements()[0], acc1b.thread_elements()[1]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgid == 0) {
+        float2 t0a = float2(acc0a.thread_elements()[0], acc0a.thread_elements()[1]);
+        float2 t1a = float2(acc1a.thread_elements()[0], acc1a.thread_elements()[1]);
+        float2 t0b = float2(acc0b.thread_elements()[0], acc0b.thread_elements()[1]);
+        float2 t1b = float2(acc1b.thread_elements()[0], acc1b.thread_elements()[1]);
+        #pragma unroll
+        for (int wk = 0; wk < WK - 1; ++wk) {
+            t0a += part[(wk * TN + 0) * 32 + int(lane)];
+            t1a += part[(wk * TN + 1) * 32 + int(lane)];
+            t0b += part[(wk * TN + 2) * 32 + int(lane)];
+            t1b += part[(wk * TN + 3) * 32 + int(lane)];
+        }
+        if (r0a < T) {
+            out[long(r0a) * long(N) + col + 0 + long(fm)] = t0a.x;
+            out[long(r0a) * long(N) + col + 8 + long(fm)] = t1a.x;
+        }
+        if (r1a < T) {
+            out[long(r1a) * long(N) + col + 0 + long(fm)] = t0a.y;
+            out[long(r1a) * long(N) + col + 8 + long(fm)] = t1a.y;
+        }
+        if (r0b < T) {
+            out[long(r0b) * long(N) + col + 0 + long(fm)] = t0b.x;
+            out[long(r0b) * long(N) + col + 8 + long(fm)] = t1b.x;
+        }
+        if (r1b < T) {
+            out[long(r1b) * long(N) + col + 0 + long(fm)] = t0b.y;
+            out[long(r1b) * long(N) + col + 8 + long(fm)] = t1b.y;
+        }
+    }
+}
+
+kernel void muse_q4_mma_bn32_m16_k6656_argmax(
+    device const half *x         [[buffer(0)]],
+    device const uchar *w_bytes  [[buffer(1)]],
+    device const bfloat *scales  [[buffer(2)]],
+    device const bfloat *biases  [[buffer(3)]],
+    device float *out_val        [[buffer(4)]],
+    device int *out_idx          [[buffer(5)]],
+    constant int &N              [[buffer(6)]],
+    constant int &T              [[buffer(7)]],
+    uint sgid                    [[simdgroup_index_in_threadgroup]],
+    uint lane                    [[thread_index_in_simdgroup]],
+    uint tgx                     [[threadgroup_position_in_grid]])
+{
+    constexpr int K = 6656, BK = 128, WK = 8, TN = 4, BN = 16;
+    constexpr long row_bytes = long(K) >> 1;
+    constexpr int groups = K >> 6;
+    const uint qid = lane >> 2;
+    const uint fm = (qid & 4) | ((lane >> 1) & 3);
+    const uint fn_ = ((qid & 2) << 1) | ((lane & 1) << 1);
+    const long col = long(tgx) * BN;
+    const int r0a = int(fn_);
+    const int r1a = r0a + 1;
+    const int r0b = r0a + 8;
+    const int r1b = r0b + 1;
+    const device uchar *wl = w_bytes + (col + long(fm)) * row_bytes + 8 * fn_;
+    const device half *x0a = x + long(min(r0a, T - 1)) * long(K) + 16 * fm;
+    const device half *x1a = x + long(min(r1a, T - 1)) * long(K) + 16 * fm;
+    const device half *x0b = x + long(min(r0b, T - 1)) * long(K) + 16 * fm;
+    const device half *x1b = x + long(min(r1b, T - 1)) * long(K) + 16 * fm;
+
+    simdgroup_matrix<float, 8, 8> acc0a = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc1a = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc0b = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc1b = simdgroup_matrix<float, 8, 8>(0.0f);
+    const int g_off = int(fn_) >> 2;
+    const long sb_base = (col + long(fm)) * long(groups) + long(g_off);
+
+    for (int k = int(sgid) * BK; k < K; k += WK * BK) {
+        const vec<half, 8> xa0 = *((const device vec<half, 8> *)(x0a + k));
+        const vec<half, 8> xb0 = *((const device vec<half, 8> *)(x0a + k + 8));
+        const vec<half, 8> xa1 = *((const device vec<half, 8> *)(x1a + k));
+        const vec<half, 8> xb1 = *((const device vec<half, 8> *)(x1a + k + 8));
+        const vec<half, 8> ya0 = *((const device vec<half, 8> *)(x0b + k));
+        const vec<half, 8> yb0 = *((const device vec<half, 8> *)(x0b + k + 8));
+        const vec<half, 8> ya1 = *((const device vec<half, 8> *)(x1b + k));
+        const vec<half, 8> yb1 = *((const device vec<half, 8> *)(x1b + k + 8));
+        const int kg = k >> 6;
+        const uint4 wq0 = *((const device uint4 *)(wl + 0 * row_bytes + (k >> 1)));
+        const uint4 wq1 = *((const device uint4 *)(wl + 8 * row_bytes + (k >> 1)));
+        const half sc0 = half(scales[sb_base + 0 * long(groups) + kg]);
+        const half bs0 = half(biases[sb_base + 0 * long(groups) + kg]);
+        const half sc1 = half(scales[sb_base + 8 * long(groups) + kg]);
+        const half bs1 = half(biases[sb_base + 8 * long(groups) + kg]);
+        MUSE_MMA_STEP_H_M16(acc0a, acc0b, wq0, sc0, bs0, xa0, xa1, xb0, xb1, ya0, ya1, yb0, yb1);
+        MUSE_MMA_STEP_H_M16(acc1a, acc1b, wq1, sc1, bs1, xa0, xa1, xb0, xb1, ya0, ya1, yb0, yb1);
+    }
+
+    threadgroup float2 part[7 * 4 * 32];
+    threadgroup float sh_v[16][8];
+    threadgroup int sh_i[16][8];
+    if (sgid > 0) {
+        const int base = (int(sgid) - 1) * TN;
+        part[(base + 0) * 32 + int(lane)] = float2(acc0a.thread_elements()[0], acc0a.thread_elements()[1]);
+        part[(base + 1) * 32 + int(lane)] = float2(acc1a.thread_elements()[0], acc1a.thread_elements()[1]);
+        part[(base + 2) * 32 + int(lane)] = float2(acc0b.thread_elements()[0], acc0b.thread_elements()[1]);
+        part[(base + 3) * 32 + int(lane)] = float2(acc1b.thread_elements()[0], acc1b.thread_elements()[1]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgid == 0) {
+        float2 t0a = float2(acc0a.thread_elements()[0], acc0a.thread_elements()[1]);
+        float2 t1a = float2(acc1a.thread_elements()[0], acc1a.thread_elements()[1]);
+        float2 t0b = float2(acc0b.thread_elements()[0], acc0b.thread_elements()[1]);
+        float2 t1b = float2(acc1b.thread_elements()[0], acc1b.thread_elements()[1]);
+        #pragma unroll
+        for (int wk = 0; wk < WK - 1; ++wk) {
+            t0a += part[(wk * TN + 0) * 32 + int(lane)];
+            t1a += part[(wk * TN + 1) * 32 + int(lane)];
+            t0b += part[(wk * TN + 2) * 32 + int(lane)];
+            t1b += part[(wk * TN + 3) * 32 + int(lane)];
+        }
+        const int c0 = int(col + long(fm));
+        {
+            float bv = t0a.x; int bi = c0;
+            if (t1a.x > bv) { bv = t1a.x; bi = c0 + 8; }
+            sh_v[r0a][fm] = bv; sh_i[r0a][fm] = bi;
+        }
+        {
+            float bv = t0a.y; int bi = c0;
+            if (t1a.y > bv) { bv = t1a.y; bi = c0 + 8; }
+            sh_v[r1a][fm] = bv; sh_i[r1a][fm] = bi;
+        }
+        {
+            float bv = t0b.x; int bi = c0;
+            if (t1b.x > bv) { bv = t1b.x; bi = c0 + 8; }
+            sh_v[r0b][fm] = bv; sh_i[r0b][fm] = bi;
+        }
+        {
+            float bv = t0b.y; int bi = c0;
+            if (t1b.y > bv) { bv = t1b.y; bi = c0 + 8; }
+            sh_v[r1b][fm] = bv; sh_i[r1b][fm] = bi;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane < 16u && int(lane) < T) {
+            float mv = sh_v[lane][0];
+            int mi = sh_i[lane][0];
+            #pragma unroll
+            for (int j = 1; j < 8; ++j) {
+                float v = sh_v[lane][j];
+                int idx = sh_i[lane][j];
+                if (v > mv || (v == mv && idx < mi)) {
+                    mv = v;
+                    mi = idx;
+                }
+            }
+            const int n_tgs = N >> 4;
+            out_val[(size_t)lane * (size_t)n_tgs + (size_t)tgx] = mv;
+            out_idx[(size_t)lane * (size_t)n_tgs + (size_t)tgx] = mi;
+        }
+    }
+}
+
+kernel void muse_q4_mma_bn32_m16_k6656(
+    device const half *x [[buffer(0)]], device const uchar *w_bytes [[buffer(1)]],
+    device const bfloat *scales [[buffer(2)]], device const bfloat *biases [[buffer(3)]],
+    device float *out [[buffer(4)]], constant int &K [[buffer(5)]],
+    constant int &N [[buffer(6)]], constant int &T [[buffer(7)]],
+    uint sgid [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint tgx [[threadgroup_position_in_grid]])
+{
+    (void)K;
+    threadgroup float2 part[7 * 4 * 32];
+    muse_q4_mma_bn16_m16_impl<6656>(x, w_bytes, scales, biases, out, part, N, T, sgid, lane, tgx);
+}
+
+kernel void muse_q4_mma_bn32_m16_k19968(
+    device const half *x [[buffer(0)]], device const uchar *w_bytes [[buffer(1)]],
+    device const bfloat *scales [[buffer(2)]], device const bfloat *biases [[buffer(3)]],
+    device float *out [[buffer(4)]], constant int &K [[buffer(5)]],
+    constant int &N [[buffer(6)]], constant int &T [[buffer(7)]],
+    uint sgid [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint tgx [[threadgroup_position_in_grid]])
+{
+    (void)K;
+    threadgroup float2 part[7 * 4 * 32];
+    muse_q4_mma_bn16_m16_impl<19968>(x, w_bytes, scales, biases, out, part, N, T, sgid, lane, tgx);
+}
+
+kernel void muse_q4_mma_bn32_m16_k4096(
+    device const half *x [[buffer(0)]], device const uchar *w_bytes [[buffer(1)]],
+    device const bfloat *scales [[buffer(2)]], device const bfloat *biases [[buffer(3)]],
+    device float *out [[buffer(4)]], constant int &K [[buffer(5)]],
+    constant int &N [[buffer(6)]], constant int &T [[buffer(7)]],
+    uint sgid [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint tgx [[threadgroup_position_in_grid]])
+{
+    (void)K;
+    threadgroup float2 part[7 * 4 * 32];
+    muse_q4_mma_bn16_m16_impl<4096>(x, w_bytes, scales, biases, out, part, N, T, sgid, lane, tgx);
+}
+
 template <int K>
 inline void muse_q4_mma_bn32_sg8_impl(
     device const half *x,
@@ -2049,6 +2335,10 @@ struct MuseGlimmerNativeEngine {
     id<MTLComputePipelineState> pso_q4_mma_bn32_sg8_k6656_argmax;
     id<MTLComputePipelineState> pso_q4_mma_bn32_sg8_k19968;
     id<MTLComputePipelineState> pso_q4_mma_bn32_sg8_k4096;
+    id<MTLComputePipelineState> pso_q4_mma_bn32_m16_k6656;
+    id<MTLComputePipelineState> pso_q4_mma_bn32_m16_k6656_argmax;
+    id<MTLComputePipelineState> pso_q4_mma_bn32_m16_k19968;
+    id<MTLComputePipelineState> pso_q4_mma_bn32_m16_k4096;
     id<MTLComputePipelineState> pso_qk_rope_kv_bf16;
     id<MTLComputePipelineState> pso_qk_rope_kv_q4;
     id<MTLComputePipelineState> pso_qk_rope_only;
@@ -2229,6 +2519,23 @@ static void encode_linear_off(
                     (uint32_t)n_tokens, (uint32_t)N, (uint32_t)K, 1);
             }
             dmlx_enc_cache_reset(ec);
+        } else if (n_tokens > 8 && n_tokens <= 16 && x_is_f16 &&
+                   (K == 6656 || K == 19968 || K == 4096) && (N & 31) == 0 && lin->group_size == 64 &&
+                   eng->pso_q4_mma_bn32_m16_k6656) {
+            id<MTLComputePipelineState> mma_pso = eng->pso_q4_mma_bn32_m16_k6656;
+            if (K == 19968) mma_pso = eng->pso_q4_mma_bn32_m16_k19968;
+            else if (K == 4096) mma_pso = eng->pso_q4_mma_bn32_m16_k4096;
+            dmlx_enc_set_pso(enc, ec, mma_pso);
+            dmlx_enc_set_buf(enc, ec, x_bf16, x_bf16_off, 0);
+            dmlx_enc_set_buf(enc, ec, lin->w.buf, lin->w.offset, 1);
+            dmlx_enc_set_buf(enc, ec, lin->scales.buf, lin->scales.offset, 2);
+            dmlx_enc_set_buf(enc, ec, lin->biases.buf, lin->biases.offset, 3);
+            dmlx_enc_set_buf(enc, ec, out, 0, 4);
+            dmlx_enc_set_bytes(enc, ec, &K, sizeof(K), 5);
+            dmlx_enc_set_bytes(enc, ec, &N, sizeof(N), 6);
+            dmlx_enc_set_bytes(enc, ec, &n_tokens, sizeof(n_tokens), 7);
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(N / 16), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else if (n_tokens >= 2 && x_is_f16 && (K & 127) == 0 && (N & 31) == 0 && lin->group_size == 64) {
             id<MTLComputePipelineState> mma_pso = eng->pso_q4_mma_bn32_sg8;
             if (K == 6656) mma_pso = eng->pso_q4_mma_bn32_sg8_k6656;
@@ -2369,6 +2676,10 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
         eng->pso_q4_mma_bn32_sg8_k6656_argmax = dmlx_make_pso(dev, lib, "muse_q4_mma_bn32_sg8_k6656_argmax", "muse_glimmer_native");
         eng->pso_q4_mma_bn32_sg8_k19968 = dmlx_make_pso(dev, lib, "muse_q4_mma_bn32_sg8_k19968", "muse_glimmer_native");
         eng->pso_q4_mma_bn32_sg8_k4096 = dmlx_make_pso(dev, lib, "muse_q4_mma_bn32_sg8_k4096", "muse_glimmer_native");
+        eng->pso_q4_mma_bn32_m16_k6656 = dmlx_make_pso(dev, lib, "muse_q4_mma_bn32_m16_k6656", "muse_glimmer_native");
+        eng->pso_q4_mma_bn32_m16_k6656_argmax = dmlx_make_pso(dev, lib, "muse_q4_mma_bn32_m16_k6656_argmax", "muse_glimmer_native");
+        eng->pso_q4_mma_bn32_m16_k19968 = dmlx_make_pso(dev, lib, "muse_q4_mma_bn32_m16_k19968", "muse_glimmer_native");
+        eng->pso_q4_mma_bn32_m16_k4096 = dmlx_make_pso(dev, lib, "muse_q4_mma_bn32_m16_k4096", "muse_glimmer_native");
         eng->pso_qk_rope_kv_bf16 = dmlx_make_pso(dev, lib, "muse_qk_norm_rope_kv_bf16", "muse_glimmer_native");
         eng->pso_qk_rope_kv_q4 = dmlx_make_pso(dev, lib, "muse_qk_norm_rope_kv_q4_gs32", "muse_glimmer_native");
         eng->pso_qk_rope_only = dmlx_make_pso(dev, lib, "muse_qk_norm_rope_only", "muse_glimmer_native");
@@ -2501,7 +2812,7 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
         eng->b_mlp_act_f32 = [dev newBufferWithLength:T * I * sizeof(float) options:MTLResourceStorageModePrivate];
         eng->b_mlp_act_bf16 = [dev newBufferWithLength:T * I * sizeof(uint16_t) options:MTLResourceStorageModePrivate];
         eng->b_logits = dmlx_alloc_shared_buf(dev, TL * V * sizeof(float), res_list);
-        const size_t max_argmax_parts = (V / 32u > MUSE_ARGMAX_SHARDS) ? (V / 32u) : MUSE_ARGMAX_SHARDS;
+        const size_t max_argmax_parts = (V / 16u > MUSE_ARGMAX_SHARDS) ? (V / 16u) : MUSE_ARGMAX_SHARDS;
         eng->b_argmax_val = [dev newBufferWithLength:TL * max_argmax_parts * sizeof(float) options:MTLResourceStorageModePrivate];
         eng->b_argmax_idx = [dev newBufferWithLength:TL * max_argmax_parts * sizeof(int32_t) options:MTLResourceStorageModePrivate];
         eng->b_argmax_out = dmlx_alloc_shared_buf(dev, TL * sizeof(int32_t), res_list);
@@ -3169,8 +3480,9 @@ static int run_forward_impl(
         BOOL applied_softcap = NO;
 
         if (use_fused_lm_argmax) {
-            const int32_t n_parts = V >> 5;
-            dmlx_enc_set_pso(enc, &ec, eng->pso_q4_mma_bn32_sg8_k6656_argmax);
+            const BOOL use_m16_lm = (lm_rows > 8 && eng->pso_q4_mma_bn32_m16_k6656_argmax != nil);
+            const int32_t n_parts = use_m16_lm ? (V >> 4) : (V >> 5);
+            dmlx_enc_set_pso(enc, &ec, use_m16_lm ? eng->pso_q4_mma_bn32_m16_k6656_argmax : eng->pso_q4_mma_bn32_sg8_k6656_argmax);
             dmlx_enc_set_buf(enc, &ec, eng->b_norm_bf16, lm_x_bf16_off, 0);
             dmlx_enc_set_buf(enc, &ec, eng->lm_head.w.buf, eng->lm_head.w.offset, 1);
             dmlx_enc_set_buf(enc, &ec, eng->lm_head.scales.buf, eng->lm_head.scales.offset, 2);
@@ -3179,7 +3491,7 @@ static int run_forward_impl(
             dmlx_enc_set_buf(enc, &ec, eng->b_argmax_idx, 0, 5);
             dmlx_enc_set_bytes(enc, &ec, &V, sizeof(V), 6);
             dmlx_enc_set_bytes(enc, &ec, &lm_rows, sizeof(lm_rows), 7);
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_parts, (NSUInteger)((lm_rows + 7) / 8), 1)
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_parts, use_m16_lm ? 1 : (NSUInteger)((lm_rows + 7) / 8), 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
