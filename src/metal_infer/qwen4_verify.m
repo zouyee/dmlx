@@ -412,7 +412,7 @@ static void enc_qmm_prefill(
     }
     uint32_t K = (uint32_t)q4->k;
     uint32_t N = (uint32_t)q4->n;
-    if (dmlx_rt_prefill_gemm64_enabled() && M >= 41u && e->prefill_gemm != NULL && (K & 63u) == 0u) {
+    if (dmlx_rt_prefill_gemm64_enabled() && M >= 128u && e->prefill_gemm != NULL && (K & 63u) == 0u) {
         dmlx_prefill_gemm_encode_q4_g64(
             e->prefill_gemm,
             (__bridge void *)enc,
@@ -475,7 +475,7 @@ static void enc_hc_from_normed(
     uint32_t S)
 {
     uint32_t has_inj = (uint32_t)(hc->has_inject ? 1u : 0u);
-    if (dmlx_rt_prefill_gemm64_enabled() && S >= 48u && e->prefill_gemm != NULL && e->p_hc_down_act_post != nil) {
+    if (dmlx_rt_prefill_gemm64_enabled() && S >= 256u && e->prefill_gemm != NULL && e->p_hc_down_act_post != nil) {
         const uint32_t lim = has_inj ? 260u : 256u;
         dmlx_prefill_gemm_encode_q4_g64(
             e->prefill_gemm, (__bridge void *)enc,
@@ -3931,7 +3931,7 @@ int qwen4_native_prefill_chunk(
                 enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             }
 
-            if (dmlx_rt_prefill_gemm64_enabled() && S >= 48u && e->prefill_gemm != NULL) {
+            if (dmlx_rt_prefill_gemm64_enabled() && S >= 256u && e->prefill_gemm != NULL) {
                 dmlx_prefill_gemm_encode_bf16(
                     e->prefill_gemm, (__bridge void *)enc,
                     (__bridge void *)e->b_mixed, 0,
@@ -4564,7 +4564,7 @@ int qwen4_native_prefill_batch(
 
             enc_hc_from_normed(e, enc, &lb->mlp_hc, S);
 
-            if (dmlx_rt_prefill_gemm64_enabled() && S >= 48u && e->prefill_gemm != NULL) {
+            if (dmlx_rt_prefill_gemm64_enabled() && S >= 256u && e->prefill_gemm != NULL) {
                 dmlx_prefill_gemm_encode_bf16(
                     e->prefill_gemm, (__bridge void *)enc,
                     (__bridge void *)e->b_mixed, 0,
