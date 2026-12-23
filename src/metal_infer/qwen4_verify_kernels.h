@@ -2588,10 +2588,10 @@ kernel void q4_router_topk8_pack(
         u_slots[pos] = slots;
     }
     if (tid == 0u) {
-        const uint tot = tg_mma_tot + tg_qmv_tot;
-        indirect_args[0] = 16u; indirect_args[1] = tg_mma_tot; indirect_args[2] = 1u;
-        indirect_args[3] = 32u; indirect_args[4] = tot;        indirect_args[5] = 1u;
-        indirect_args[6] = 64u; indirect_args[7] = tg_qmv_tot; indirect_args[8] = 1u;
+        indirect_args[0] = 16u;  indirect_args[1] = tg_mma_tot; indirect_args[2] = 1u;
+        indirect_args[3] = 32u;  indirect_args[4] = tg_mma_tot; indirect_args[5] = 1u;
+        indirect_args[6] = 64u;  indirect_args[7] = tg_qmv_tot; indirect_args[8] = 1u;
+        indirect_args[9] = 256u; indirect_args[10] = tg_qmv_tot; indirect_args[11] = 1u;
     }
 }
 
@@ -2737,11 +2737,12 @@ kernel void q4_moe_down_qmv(
     const device bfloat* sc_d [[buffer(5)]],
     const device bfloat* bs_d [[buffer(6)]],
     device bfloat* d_out [[buffer(7)]],
+    const device uint* indirect_args [[buffer(8)]],
     uint3 tid3 [[thread_position_in_threadgroup]],
     uint3 tgid [[threadgroup_position_in_grid]])
 {
     const uint tid = tid3.x;
-    const uint u = tgid.y;
+    const uint u = indirect_args[1] + tgid.y;
     const uint e = u_experts[u];
     const uint sg = tid >> 5u;
     const uint lane = tid & 31u;
