@@ -29,6 +29,7 @@ typedef struct {
 typedef struct {
     const void *ptr;
     size_t nbytes;
+    uint64_t epoch;
     DmlxBufSlice slice;
 } DmlxCachedBufSlice;
 
@@ -75,17 +76,28 @@ static inline DmlxBufSlice dmlx_wrap_ptr(
     return s;
 }
 
+static inline DmlxBufSlice dmlx_wrap_cached_epoch(
+    id<MTLDevice> dev,
+    DmlxCachedBufSlice *c,
+    const void *ptr,
+    size_t nbytes,
+    uint64_t epoch
+) {
+    if (c->slice.buf && c->ptr == ptr && c->nbytes == nbytes && c->epoch == epoch) return c->slice;
+    c->slice = dmlx_wrap_ptr(dev, ptr, nbytes, nil);
+    c->ptr = ptr;
+    c->nbytes = nbytes;
+    c->epoch = epoch;
+    return c->slice;
+}
+
 static inline DmlxBufSlice dmlx_wrap_cached(
     id<MTLDevice> dev,
     DmlxCachedBufSlice *c,
     const void *ptr,
     size_t nbytes
 ) {
-    if (c->slice.buf && c->ptr == ptr && c->nbytes == nbytes) return c->slice;
-    c->slice = dmlx_wrap_ptr(dev, ptr, nbytes, nil);
-    c->ptr = ptr;
-    c->nbytes = nbytes;
-    return c->slice;
+    return dmlx_wrap_cached_epoch(dev, c, ptr, nbytes, 0);
 }
 
 static inline DmlxQ4Buf dmlx_wrap_q4(

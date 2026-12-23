@@ -99,6 +99,10 @@ static inline Q4BufSlice wrap_cached(id<MTLDevice> dev, Q4CachedSlice *c, const 
     return dmlx_wrap_cached(dev, c, ptr, nbytes);
 }
 
+static inline Q4BufSlice wrap_cached_epoch(id<MTLDevice> dev, Q4CachedSlice *c, const void *ptr, size_t nbytes, uint64_t epoch) {
+    return dmlx_wrap_cached_epoch(dev, c, ptr, nbytes, epoch);
+}
+
 static int wrap_q4(id<MTLDevice> dev, const Qwen4Q4View *v, Q4Q4Buf *out, NSMutableArray *rl) {
     *out = dmlx_wrap_q4(dev, v->w.ptr, v->w.nbytes, v->scales.ptr, v->scales.nbytes, v->biases.ptr, v->biases.nbytes, v->k, v->n, rl);
     return (out->w.buf && out->scales.buf && out->biases.buf) ? 0 : -1;
@@ -1005,6 +1009,7 @@ static void flush_deferred_gdn_ssm(Qwen4NativeEngineImpl *e, const int *skip_mas
     }
     if (wait_for_completion) {
         [cb waitUntilCompleted];
+        e->pending_commit_cb = nil;
     } else {
         e->pending_commit_cb = cb;
     }
@@ -1075,8 +1080,8 @@ int qwen4_native_verify_tree(
                 }
             } else {
                 full_is_paged[i] = false;
-                full_k[i] = wrap_cached(e->dev, &e->cache_full_k[i], inp->full_states[i].k_slab_ptr, inp->full_states[i].slab_nbytes);
-                full_v[i] = wrap_cached(e->dev, &e->cache_full_v[i], inp->full_states[i].v_slab_ptr, inp->full_states[i].slab_nbytes);
+                full_k[i] = wrap_cached_epoch(e->dev, &e->cache_full_k[i], inp->full_states[i].k_slab_ptr, inp->full_states[i].slab_nbytes, inp->full_states[i].state_epoch);
+                full_v[i] = wrap_cached_epoch(e->dev, &e->cache_full_v[i], inp->full_states[i].v_slab_ptr, inp->full_states[i].slab_nbytes, inp->full_states[i].state_epoch);
                 if (!full_k[i].buf || !full_v[i].buf) return -1;
                 if (inp->full_states[i].prefix_len > 0 && inp->full_states[i].prefix_k_ptr != NULL && inp->full_states[i].prefix_v_ptr != NULL) {
                     full_pk[i] = wrap_cached(e->dev, &e->cache_full_pk[i], inp->full_states[i].prefix_k_ptr, inp->full_states[i].prefix_nbytes);
@@ -2095,8 +2100,8 @@ int qwen4_native_commit_tree(
             } else {
                 if (full_states[fi].paged_arena_ptr == NULL) {
                     if (!is_seq) {
-                        Q4BufSlice ks = wrap_cached(e->dev, &e->cache_full_k[fi], full_states[fi].k_slab_ptr, full_states[fi].slab_nbytes);
-                        Q4BufSlice vs = wrap_cached(e->dev, &e->cache_full_v[fi], full_states[fi].v_slab_ptr, full_states[fi].slab_nbytes);
+                        Q4BufSlice ks = wrap_cached_epoch(e->dev, &e->cache_full_k[fi], full_states[fi].k_slab_ptr, full_states[fi].slab_nbytes, full_states[fi].state_epoch);
+                        Q4BufSlice vs = wrap_cached_epoch(e->dev, &e->cache_full_v[fi], full_states[fi].v_slab_ptr, full_states[fi].slab_nbytes, full_states[fi].state_epoch);
                         if (!ks.buf || !vs.buf) { [enc endEncoding]; return -1; }
                         uint32_t tail_old_kv = (uint32_t)(full_states[fi].old_kv_len - full_states[fi].prefix_len);
                         uint32_t kv_cap = (uint32_t)full_states[fi].kv_cap;
@@ -2203,8 +2208,8 @@ int qwen4_native_verify_tree_batch(
                 if (!gdn_conv[b][i].buf || !gdn_ssm[b][i].buf) return -1;
             }
             for (int i = 0; i < e->num_full; ++i) {
-                full_k[b][i] = wrap_cached(e->dev, &e->cache_full_k_slot[b][i], inp->full_states[i].k_slab_ptr, inp->full_states[i].slab_nbytes);
-                full_v[b][i] = wrap_cached(e->dev, &e->cache_full_v_slot[b][i], inp->full_states[i].v_slab_ptr, inp->full_states[i].slab_nbytes);
+                full_k[b][i] = wrap_cached_epoch(e->dev, &e->cache_full_k_slot[b][i], inp->full_states[i].k_slab_ptr, inp->full_states[i].slab_nbytes, inp->full_states[i].state_epoch);
+                full_v[b][i] = wrap_cached_epoch(e->dev, &e->cache_full_v_slot[b][i], inp->full_states[i].v_slab_ptr, inp->full_states[i].slab_nbytes, inp->full_states[i].state_epoch);
                 if (!full_k[b][i].buf || !full_v[b][i].buf) return -1;
                 if (inp->full_states[i].prefix_len > 0 && inp->full_states[i].prefix_k_ptr != NULL && inp->full_states[i].prefix_v_ptr != NULL) {
                     full_pk[b][i] = wrap_cached(e->dev, &e->cache_full_pk_slot[b][i], inp->full_states[i].prefix_k_ptr, inp->full_states[i].prefix_nbytes);
@@ -3087,8 +3092,8 @@ int qwen4_native_commit_tree_batch(
                     if (!do_slot[b] || is_seq[b]) continue;
                     uint32_t al = (uint32_t)slots[b].acc_len;
                     const Qwen4FullStateView *fs = &slots[b].full_states[fi];
-                    Q4BufSlice ks = wrap_cached(e->dev, &e->cache_full_k_slot[b][fi], fs->k_slab_ptr, fs->slab_nbytes);
-                    Q4BufSlice vs = wrap_cached(e->dev, &e->cache_full_v_slot[b][fi], fs->v_slab_ptr, fs->slab_nbytes);
+                    Q4BufSlice ks = wrap_cached_epoch(e->dev, &e->cache_full_k_slot[b][fi], fs->k_slab_ptr, fs->slab_nbytes, fs->state_epoch);
+                    Q4BufSlice vs = wrap_cached_epoch(e->dev, &e->cache_full_v_slot[b][fi], fs->v_slab_ptr, fs->slab_nbytes, fs->state_epoch);
                     if (!ks.buf || !vs.buf) { [enc endEncoding]; return -1; }
                     uint32_t tail_old_kv = (uint32_t)(fs->old_kv_len - fs->prefix_len);
                     uint32_t kv_cap = (uint32_t)fs->kv_cap;
@@ -3240,8 +3245,8 @@ int qwen4_native_prefill_chunk(
         Q4BufSlice full_pk[Q4_MAX_FULL], full_pv[Q4_MAX_FULL];
         for (int i = 0; i < e->num_full; ++i) {
             if (inp->full_states[i].paged_arena_ptr != NULL) return -1;
-            full_k[i] = wrap_cached(e->dev, &e->cache_full_k[i], inp->full_states[i].k_slab_ptr, inp->full_states[i].slab_nbytes);
-            full_v[i] = wrap_cached(e->dev, &e->cache_full_v[i], inp->full_states[i].v_slab_ptr, inp->full_states[i].slab_nbytes);
+            full_k[i] = wrap_cached_epoch(e->dev, &e->cache_full_k[i], inp->full_states[i].k_slab_ptr, inp->full_states[i].slab_nbytes, inp->full_states[i].state_epoch);
+            full_v[i] = wrap_cached_epoch(e->dev, &e->cache_full_v[i], inp->full_states[i].v_slab_ptr, inp->full_states[i].slab_nbytes, inp->full_states[i].state_epoch);
             if (!full_k[i].buf || !full_v[i].buf) return -1;
             if (inp->full_states[i].prefix_len > 0 && inp->full_states[i].prefix_k_ptr != NULL && inp->full_states[i].prefix_v_ptr != NULL) {
                 full_pk[i] = wrap_cached(e->dev, &e->cache_full_pk[i], inp->full_states[i].prefix_k_ptr, inp->full_states[i].prefix_nbytes);
@@ -4216,8 +4221,8 @@ int qwen4_native_prefill_batch(
             }
             for (int i = 0; i < e->num_full; ++i) {
                 if (inp->full_states[i].paged_arena_ptr != NULL) return -1;
-                full_k[b][i] = wrap_cached(e->dev, &e->cache_full_k_slot[b][i], inp->full_states[i].k_slab_ptr, inp->full_states[i].slab_nbytes);
-                full_v[b][i] = wrap_cached(e->dev, &e->cache_full_v_slot[b][i], inp->full_states[i].v_slab_ptr, inp->full_states[i].slab_nbytes);
+                full_k[b][i] = wrap_cached_epoch(e->dev, &e->cache_full_k_slot[b][i], inp->full_states[i].k_slab_ptr, inp->full_states[i].slab_nbytes, inp->full_states[i].state_epoch);
+                full_v[b][i] = wrap_cached_epoch(e->dev, &e->cache_full_v_slot[b][i], inp->full_states[i].v_slab_ptr, inp->full_states[i].slab_nbytes, inp->full_states[i].state_epoch);
                 if (!full_k[b][i].buf || !full_v[b][i].buf) return -1;
                 if (inp->full_states[i].prefix_len > 0 && inp->full_states[i].prefix_k_ptr != NULL && inp->full_states[i].prefix_v_ptr != NULL) {
                     full_pk[b][i] = wrap_cached(e->dev, &e->cache_full_pk_slot[b][i], inp->full_states[i].prefix_k_ptr, inp->full_states[i].prefix_nbytes);

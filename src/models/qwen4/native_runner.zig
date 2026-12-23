@@ -255,6 +255,9 @@ pub const Qwen4NativeRunner = struct {
     }
 
     pub fn deinit(self: *Qwen4NativeRunner) void {
+        // Drain in-flight GPU work before freeing any slot or drafter buffers.
+        qwen4_nv.qwen4_native_sync(self.eng);
+        if (self.df2) |d| d.sync();
         for (&self.extra_slots) |*es| {
             if (es.*) |*s| s.deinit();
         }
@@ -262,7 +265,6 @@ pub const Qwen4NativeRunner = struct {
         self.active_tokens.deinit(self.allocator);
         self.prefix_store.deinit();
         if (self.df2) |d| d.deinit();
-        qwen4_nv.qwen4_native_sync(self.eng);
         qwen4_nv.qwen4_native_attach_ane(self.eng, null, null, null);
         if (self.ane_qkvz) |a| qwen4_ane_mod.qwen4_ane_destroy(a);
         if (self.ane_out) |a| qwen4_ane_mod.qwen4_ane_destroy(a);
@@ -357,6 +359,13 @@ pub const Qwen4NativeRunner = struct {
         }
     }
 
+    fn ensureTailCapsSynced(self: *Qwen4NativeRunner, states: *state_mod.Qwen4NativeStates, extra_rows: i32) !void {
+        if (states.needsTailGrow(extra_rows)) {
+            qwen4_nv.qwen4_native_sync(self.eng);
+        }
+        try states.ensureAllTailCaps(extra_rows);
+    }
+
     pub fn vocabSize(self: *const Qwen4NativeRunner) usize {
         return @intCast(self.weights.lmHead().n);
     }
@@ -416,7 +425,7 @@ pub const Qwen4NativeRunner = struct {
 
         // Wait for any pending async GPU clears from reset() before running compute.
         self.rt.waitPendingClears();
-        try self.states.ensureAllTailCaps(@intCast(run_tokens.len));
+        try self.ensureTailCapsSynced(&self.states, @intCast(run_tokens.len));
 
         var gdn_views: [36]qwen4_nv.Qwen4GdnStateView = undefined;
         var full_views: [16]qwen4_nv.Qwen4FullStateView = undefined;
@@ -696,7 +705,7 @@ pub const Qwen4NativeRunner = struct {
 
         const h: usize = @intCast(self.weights.cfg.hidden_size);
         self.rt.waitPendingClears();
-        try self.states.ensureAllTailCaps(@intCast(L));
+        try self.ensureTailCapsSynced(&self.states, @intCast(L));
         try self.weights.dequantizeEmbedRows(verify_ids[0..L], self.embed_scratch[0 .. L * h]);
 
         // Overlap PLE table pread + dequant with Layers 0..15 GPU execution via ple_prep_cb.
@@ -1395,7 +1404,7 @@ pub const Qwen4NativeRunner = struct {
                 depth[k + 1] = depth[@intCast(rp)] + 1;
             }
 
-            try st.ensureAllTailCaps(@intCast(L));
+            try self.ensureTailCapsSynced(st, @intCast(L));
             try self.weights.dequantizeEmbedRows(verify_ids[i][0..L], self.embed_scratch[total_S * h .. (total_S + L) * h]);
 
             ple_ctxs[i] = .{

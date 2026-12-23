@@ -109,6 +109,10 @@ pub const NativeFullAttnState = struct {
         return self.offset - self.prefixLen();
     }
 
+    pub fn needsTailGrow(self: *const NativeFullAttnState, extra_rows: i32) bool {
+        return (self.tailLen() + extra_rows > self.tail_cap) or self.k_cache.isEmpty();
+    }
+
     /// Ensures the mutable tail KV slab can hold `tailLen() + extra_rows` tokens.
     pub fn ensureTailCap(self: *NativeFullAttnState, rt: *MetalRuntime, extra_rows: i32) !bool {
         const cur_tail = self.tailLen();
@@ -149,6 +153,7 @@ pub const NativeFullAttnState = struct {
         self.k_cache = new_k;
         self.v_cache = new_v;
         self.tail_cap = new_cap;
+        self.state_epoch +%= 1;
         rt.residencyCommit();
         return true;
     }
@@ -284,6 +289,13 @@ pub const Qwen4NativeStates = struct {
         }
     }
 
+    pub fn needsTailGrow(self: *const Qwen4NativeStates, extra_rows: i32) bool {
+        for (self.full) |*f| {
+            if (f.needsTailGrow(extra_rows)) return true;
+        }
+        return false;
+    }
+
     pub fn ensureAllTailCaps(self: *Qwen4NativeStates, extra_rows: i32) !void {
         for (self.full) |*f| {
             _ = try f.ensureTailCap(self.rt, extra_rows);
@@ -299,14 +311,19 @@ test "Qwen4NativeStates alloc, grow, resetAsync, and SharedPrefixBuf refcounting
     var fa = NativeFullAttnState{ .n_kv_heads = 2, .head_dim = 64 };
     defer fa.deinit(&rt);
 
+    try std.testing.expect(fa.needsTailGrow(32));
     try std.testing.expect(try fa.ensureTailCap(&rt, 32));
     try std.testing.expectEqual(@as(i32, 256), fa.tail_cap);
+    try std.testing.expect(!fa.needsTailGrow(32));
+    const epoch_after_init = fa.state_epoch;
     @memset(fa.k_cache.bytes(), 0x33);
     fa.offset = 16;
 
     // Grow tail cap preserving existing rows
+    try std.testing.expect(fa.needsTailGrow(300));
     try std.testing.expect(try fa.ensureTailCap(&rt, 300));
     try std.testing.expectEqual(@as(i32, 512), fa.tail_cap);
+    try std.testing.expect(fa.state_epoch != epoch_after_init);
     try std.testing.expectEqual(@as(u8, 0x33), fa.k_cache.bytes()[0]);
 
     // Shared prefix refcounting
