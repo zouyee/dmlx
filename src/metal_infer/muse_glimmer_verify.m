@@ -3622,8 +3622,9 @@ static int run_forward_impl(
                               eng->b_norm_bf16, lm_x_bf16_off, &eng->lm_head, eng->b_logits, lm_rows, lm_f16);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            if (eng->final_logit_softcap > 0.0f && out_logits_f32) {
-                // Softcap is strictly monotonic, so greedy argmax does not require tanh unless logits are read back.
+            if (eng->final_logit_softcap > 0.0f && (out_logits_f32 || !out_argmax_ids)) {
+                // Softcap is strictly monotonic, so greedy argmax does not require tanh;
+                // run GPU softcap whenever full logits are returned or lazily read back for sampling.
                 float folded_mult = 1.0f;
                 dmlx_enc_set_pso(enc, &ec, eng->pso_logit_tail);
                 dmlx_enc_set_buf(enc, &ec, eng->b_logits, 0, 0);

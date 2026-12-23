@@ -543,7 +543,9 @@ pub const MuseGlimmerNativeRunner = struct {
                 }
             }
 
-            const chunk_len = @min(prefill_chunk, rem);
+            // For short deltas (17..32 tokens, typical multi-turn prefix-hit suffix),
+            // two M<=16 verify-MMA passes beat BM=64 prefill GEMM by ~2.5x.
+            const chunk_len = if (rem > 16 and rem <= 32) @as(usize, 16) else @min(prefill_chunk, rem);
             const is_last = (offset + chunk_len == tokens.len);
             const out_argmax_ptr: ?[*]i32 = if (is_last) @ptrCast(&argmax_id) else null;
             if (muse_nv.muse_glimmer_native_forward_ids_ex(
@@ -1134,7 +1136,9 @@ pub const MuseGlimmerNativeRunner = struct {
                 }
             }
 
-            const chunk_len = @min(prefill_chunk, rem);
+            // For short deltas (17..32 tokens, typical multi-turn prefix-hit suffix),
+            // two M<=16 verify-MMA passes beat BM=64 prefill GEMM by ~2.5x.
+            const chunk_len = if (rem > 16 and rem <= 32) @as(usize, 16) else @min(prefill_chunk, rem);
             const is_last = (offset + chunk_len == tokens.len);
             const out_logits_ptr: ?[*]f32 = if (is_last and out_logits_f32 != null) out_logits_f32.?.ptr else null;
             const out_argmax_ptr: ?[*]i32 = if (is_last) @ptrCast(&argmax_id) else null;
