@@ -662,6 +662,145 @@ kernel void q4_gdn_wide_chain(
     }
 }
 
+kernel void q4_gdn_wide_chain_fused(
+    const device float* q [[buffer(0)]],
+    const device float* k [[buffer(1)]],
+    const device float* v [[buffer(2)]],
+    const device float2* bg_in [[buffer(3)]],
+    device float* s_io [[buffer(4)]],
+    device float* y [[buffer(5)]],
+    constant uint& S [[buffer(6)]],
+    const device float* prev_k [[buffer(7)]],
+    const device float* prev_v [[buffer(8)]],
+    const device float2* prev_bg [[buffer(9)]],
+    const device int* prev_acc_path [[buffer(10)]],
+    constant uint& prev_acc_len [[buffer(11)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    const uint lane = gid.x;
+    const uint dv = gid.y;
+    const uint h = gid.z;
+    const uint hk = h >> 1u;
+    device float4* srow = (device float4*)(s_io + (h * 128u + dv) * 128u);
+    float4 s = srow[lane];
+    if (prev_acc_len > 0u) {
+        for (uint j = 0u; j < prev_acc_len; ++j) {
+            const uint pt = (uint)prev_acc_path[j];
+            const device float4* pk4 = (const device float4*)(prev_k + (pt * 16u + hk) * 128u);
+            const float2 pbg = prev_bg[pt * 32u + h];
+            s *= pbg.y;
+            const float4 pkv4 = pk4[lane];
+            const float pkv = simd_sum(dot(s, pkv4));
+            const float pd = (prev_v[(pt * 32u + h) * 128u + dv] - pkv) * pbg.x;
+            s += pkv4 * pd;
+        }
+        srow[lane] = s;
+    }
+    for (uint t = 0u; t < S; ++t) {
+        const device float4* k4 = (const device float4*)(k + (t * 16u + hk) * 128u);
+        const device float4* q4 = (const device float4*)(q + (t * 16u + hk) * 128u);
+        const float2 bg = bg_in[t * 32u + h];
+        s *= bg.y;
+        const float4 kv4 = k4[lane];
+        const float kv = simd_sum(dot(s, kv4));
+        const float d = (v[(t * 32u + h) * 128u + dv] - kv) * bg.x;
+        s += kv4 * d;
+        const float yv = simd_sum(dot(s, q4[lane]));
+        if (lane == 0u) y[(t * 32u + h) * 128u + dv] = yv;
+    }
+}
+
+kernel void q4_gdn_wide_tree_fused(
+    const device float* q [[buffer(0)]],
+    const device float* k [[buffer(1)]],
+    const device float* v [[buffer(2)]],
+    const device float2* bg_in [[buffer(3)]],
+    device float* s_io [[buffer(4)]],
+    const device int* dfs_tape [[buffer(5)]],
+    device float* y [[buffer(6)]],
+    constant uint& TL [[buffer(7)]],
+    const device float* prev_k [[buffer(8)]],
+    const device float* prev_v [[buffer(9)]],
+    const device float2* prev_bg [[buffer(10)]],
+    const device int* prev_acc_path [[buffer(11)]],
+    constant uint& prev_acc_len [[buffer(12)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    const uint lane = gid.x;
+    const uint dv = gid.y;
+    const uint h = gid.z;
+    const uint hk = h >> 1u;
+    device float4* srow = (device float4*)(s_io + (h * 128u + dv) * 128u);
+    float4 s = srow[lane];
+    if (prev_acc_len > 0u) {
+        for (uint j = 0u; j < prev_acc_len; ++j) {
+            const uint pt = (uint)prev_acc_path[j];
+            const device float4* pk4 = (const device float4*)(prev_k + (pt * 16u + hk) * 128u);
+            const float2 pbg = prev_bg[pt * 32u + h];
+            s *= pbg.y;
+            const float4 pkv4 = pk4[lane];
+            const float pkv = simd_sum(dot(s, pkv4));
+            const float pd = (prev_v[(pt * 32u + h) * 128u + dv] - pkv) * pbg.x;
+            s += pkv4 * pd;
+        }
+        srow[lane] = s;
+    }
+    float4 stk0 = float4(0.0f), stk1 = float4(0.0f), stk2 = float4(0.0f), stk3 = float4(0.0f);
+    int sp = 0;
+    for (uint step = 0; step < TL; ++step) {
+        const int op = dfs_tape[step];
+        if (op >= 0) {
+            const uint t = (uint)op;
+            const device float4* k4 = (const device float4*)(k + (t * 16u + hk) * 128u);
+            const device float4* q4 = (const device float4*)(q + (t * 16u + hk) * 128u);
+            const float2 bg = bg_in[t * 32u + h];
+            s *= bg.y;
+            const float4 kv4 = k4[lane];
+            const float kv = simd_sum(dot(s, kv4));
+            const float d = (v[(t * 32u + h) * 128u + dv] - kv) * bg.x;
+            s += kv4 * d;
+            const float yv = simd_sum(dot(s, q4[lane]));
+            if (lane == 0u) y[(t * 32u + h) * 128u + dv] = yv;
+        } else if (op == -1) {
+            if (sp == 0) stk0 = s; else if (sp == 1) stk1 = s; else if (sp == 2) stk2 = s; else stk3 = s;
+            sp++;
+        } else if (op == -2) {
+            if (sp == 1) s = stk0; else if (sp == 2) s = stk1; else if (sp == 3) s = stk2; else s = stk3;
+        } else {
+            sp--;
+            if (sp == 0) s = stk0; else if (sp == 1) s = stk1; else if (sp == 2) s = stk2; else s = stk3;
+        }
+    }
+}
+
+kernel void q4_gdn_commit_ssm_bg(
+    const device float* k [[buffer(0)]],
+    const device float* v [[buffer(1)]],
+    const device float2* bg_in [[buffer(2)]],
+    device float* s_io [[buffer(3)]],
+    const device int* acc_path [[buffer(4)]],
+    constant uint& acc_len [[buffer(5)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    const uint lane = gid.x;
+    const uint dv = gid.y;
+    const uint h = gid.z;
+    const uint hk = h >> 1u;
+    device float4* srow = (device float4*)(s_io + (h * 128u + dv) * 128u);
+    float4 s = srow[lane];
+    for (uint j = 0u; j < acc_len; ++j) {
+        const uint t = (uint)acc_path[j];
+        const device float4* k4 = (const device float4*)(k + (t * 16u + hk) * 128u);
+        const float2 bg = bg_in[t * 32u + h];
+        s *= bg.y;
+        const float4 kv4 = k4[lane];
+        const float kv = simd_sum(dot(s, kv4));
+        const float d = (v[(t * 32u + h) * 128u + dv] - kv) * bg.x;
+        s += kv4 * d;
+    }
+    srow[lane] = s;
+}
+
 kernel void q4_gdn_out_gate(
     const device float* y_f32 [[buffer(0)]],
     const device bfloat* in_all [[buffer(1)]],
