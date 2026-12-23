@@ -1588,7 +1588,7 @@ pub const Qwen38NativeRunner = struct {
 
     fn savePrefixSnapshot(self: *Qwen38NativeRunner, next_tok: ?u32) !void {
         const toks = self.active_tokens.items;
-        if (toks.len < 64 or toks.len > MAX_SNAP_TOKENS) return;
+        if (toks.len < 32 or toks.len > MAX_SNAP_TOKENS) return;
         const off = self.attn_states[0].offset;
         if (off != @as(i32, @intCast(toks.len))) return;
 

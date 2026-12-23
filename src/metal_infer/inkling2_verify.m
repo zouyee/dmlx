@@ -2475,7 +2475,7 @@ static void encode_visit_pf(
     const uint32_t has_prior = (vs->cache_offset > 0) ? 1u : 0u;
     const NSUInteger s_tiles8 = (NSUInteger)((S + 7) / 8);
     const NSUInteger s_tiles32 = (NSUInteger)((S + 31) / 32);
-    const bool use_gemm64 = (S >= 48 && eng->prefill_gemm != NULL && dmlx_rt_prefill_gemm64_enabled());
+    const bool use_gemm64 = (S >= 128 && eng->prefill_gemm != NULL && dmlx_rt_prefill_gemm64_enabled());
 
     // 1. Unweighted RMSNorm of input hidden -> pf_normed_res [S, H] f32
     {
