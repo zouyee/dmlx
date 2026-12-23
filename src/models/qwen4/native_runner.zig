@@ -282,7 +282,7 @@ pub const Qwen4NativeRunner = struct {
     pub fn reset(self: *Qwen4NativeRunner) !void {
         qwen4_nv.qwen4_native_sync(self.eng);
         if (self.df2) |d| @import("../../metal_infer/dflash2_native.zig").dflash2_native_sync(d.eng);
-        if (self.active_tokens.items.len >= 64) {
+        if (self.active_tokens.items.len >= 32) {
             self.prefix_store.save(
                 self.active_tokens.items,
                 &self.states,
@@ -291,6 +291,8 @@ pub const Qwen4NativeRunner = struct {
                 &self.qsa_pending_len,
                 &self.qsa_n_complete,
                 self.df2,
+                null,
+                null,
             ) catch |err| {
                 std.log.warn("[qwen4_native] prefix snapshot save failed: {}", .{err});
             };
@@ -391,12 +393,13 @@ pub const Qwen4NativeRunner = struct {
             if (dst.len < vocab) return error.OutputBufferTooSmall;
         }
 
+        const want_full_logits = (out_logits_f32 != null);
         var run_tokens = tokens;
         var is_new_prompt = false;
         if (self.pending_reset) {
             self.pending_reset = false;
             is_new_prompt = true;
-            if (self.prefix_store.findBestMatch(tokens, self.df2 != null)) |snap| {
+            if (self.prefix_store.findBestMatch(tokens, self.df2 != null, true, want_full_logits)) |snap| {
                 try prefix_mod.NativePrefixStore.restore(
                     snap,
                     &self.states,
@@ -414,6 +417,31 @@ pub const Qwen4NativeRunner = struct {
                     tokens.len,
                     run_tokens.len,
                 });
+                if (run_tokens.len == 0) {
+                    if (!want_full_logits) {
+                        const out_id = snap.first_token_id;
+                        self.spec.recordPrompt(tokens, out_id);
+                        return out_id;
+                    }
+                    var raw_logits: ?*const anyopaque = null;
+                    if (qwen4_nv.qwen4_native_lm_head_hidden(self.eng, &snap.last_hidden_bf16, &raw_logits) != 0) {
+                        return error.Qwen4NativePrefillFailed;
+                    }
+                    const lptr: [*]const u16 = @ptrCast(@alignCast(raw_logits orelse return error.MissingLogits));
+                    var best_id: u32 = 0;
+                    var best_val: f32 = -std.math.inf(f32);
+                    const dst = out_logits_f32.?;
+                    for (0..vocab) |v| {
+                        const f: f32 = @bitCast(@as(u32, lptr[v]) << 16);
+                        dst[v] = f;
+                        if (f > best_val) {
+                            best_val = f;
+                            best_id = @intCast(v);
+                        }
+                    }
+                    self.spec.recordPrompt(tokens, best_id);
+                    return best_id;
+                }
             } else {
                 try self.states.resetAsync();
                 if (self.df2) |d| d.reset();
@@ -438,8 +466,8 @@ pub const Qwen4NativeRunner = struct {
 
         var pos_off: usize = 0;
         var last_logits_bf16: ?[*]const u16 = null;
+        var last_hidden_bf16: ?[*]const u16 = null;
         var last_gpu_argmax: i32 = -1;
-        const want_full_logits = (out_logits_f32 != null);
 
         const prefill_chunk = runtime_config.prefillChunkSizeForMoe(256).chunk_tokens;
         if (run_tokens.len >= qwen4_ane_mod.min_rows) self.ensureAne();
@@ -558,6 +586,9 @@ pub const Qwen4NativeRunner = struct {
             }
 
             if (is_last) {
+                if (pout.last_hidden_bf16) |lh| {
+                    last_hidden_bf16 = @ptrCast(@alignCast(lh));
+                }
                 if (want_full_logits and pout.logits_bf16 != null) {
                     last_logits_bf16 = @ptrCast(@alignCast(pout.logits_bf16.?));
                 } else if (!want_full_logits) {
@@ -568,7 +599,37 @@ pub const Qwen4NativeRunner = struct {
         }
 
         try self.active_tokens.appendSlice(self.allocator, run_tokens);
-        if (is_new_prompt and self.active_tokens.items.len >= 64) {
+
+        var out_first_tok: u32 = 0;
+        if (!want_full_logits) {
+            if (last_gpu_argmax < 0) return error.MissingLogits;
+            out_first_tok = @intCast(last_gpu_argmax);
+        } else {
+            const lptr = last_logits_bf16 orelse return error.MissingLogits;
+            var best_id: u32 = 0;
+            var best_val: f32 = -std.math.inf(f32);
+            if (out_logits_f32) |dst| {
+                for (0..vocab) |v| {
+                    const f: f32 = @bitCast(@as(u32, lptr[v]) << 16);
+                    dst[v] = f;
+                    if (f > best_val) {
+                        best_val = f;
+                        best_id = @intCast(v);
+                    }
+                }
+            } else {
+                for (0..vocab) |v| {
+                    const f: f32 = @bitCast(@as(u32, lptr[v]) << 16);
+                    if (f > best_val) {
+                        best_val = f;
+                        best_id = @intCast(v);
+                    }
+                }
+            }
+            out_first_tok = best_id;
+        }
+
+        if (is_new_prompt and self.active_tokens.items.len >= 32) {
             if (self.df2) |d| @import("../../metal_infer/dflash2_native.zig").dflash2_native_sync(d.eng);
             self.prefix_store.save(
                 self.active_tokens.items,
@@ -578,41 +639,15 @@ pub const Qwen4NativeRunner = struct {
                 &self.qsa_pending_len,
                 &self.qsa_n_complete,
                 self.df2,
+                out_first_tok,
+                last_hidden_bf16,
             ) catch |err| {
                 std.log.warn("[qwen4_native] prompt prefix save failed: {}", .{err});
             };
         }
 
-        if (!want_full_logits) {
-            if (last_gpu_argmax < 0) return error.MissingLogits;
-            const out_id: u32 = @intCast(last_gpu_argmax);
-            if (is_new_prompt) self.spec.recordPrompt(tokens, out_id) else self.spec.recordTokens(&.{out_id});
-            return out_id;
-        }
-
-        const lptr = last_logits_bf16 orelse return error.MissingLogits;
-        var best_id: u32 = 0;
-        var best_val: f32 = -std.math.inf(f32);
-        if (out_logits_f32) |dst| {
-            for (0..vocab) |v| {
-                const f: f32 = @bitCast(@as(u32, lptr[v]) << 16);
-                dst[v] = f;
-                if (f > best_val) {
-                    best_val = f;
-                    best_id = @intCast(v);
-                }
-            }
-        } else {
-            for (0..vocab) |v| {
-                const f: f32 = @bitCast(@as(u32, lptr[v]) << 16);
-                if (f > best_val) {
-                    best_val = f;
-                    best_id = @intCast(v);
-                }
-            }
-        }
-        if (is_new_prompt) self.spec.recordPrompt(tokens, best_id) else self.spec.recordTokens(&.{best_id});
-        return best_id;
+        if (is_new_prompt) self.spec.recordPrompt(tokens, out_first_tok) else self.spec.recordTokens(&.{out_first_tok});
+        return out_first_tok;
     }
 
     /// Zero-MLX speculative decode step using Dual-SAM bypass + AdaptiveDraftController +

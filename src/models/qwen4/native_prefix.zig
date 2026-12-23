@@ -39,6 +39,10 @@ pub const NativePrefixSnap = struct {
     qsa_n_complete: [16]i32 = .{0} ** 16,
     qsa_block_k: [16][]u8 = .{&.{}} ** 16,
     df2_ring: ?Qwen4NativeDFlash2.RingSnapshot = null,
+    first_token_id: u32 = 0,
+    has_first_token: bool = false,
+    last_hidden_bf16: [2048]u16 = .{0} ** 2048,
+    has_last_hidden: bool = false,
     last_used: u64 = 0,
 
     pub fn tokensSlice(self: *const NativePrefixSnap) []const u32 {
@@ -94,15 +98,33 @@ pub const NativePrefixStore = struct {
         self.cache.deinit(self.allocator);
     }
 
-    /// Finds the longest cached snapshot that is a strict prefix of `prompt`
-    /// (`snap.tokens.len < prompt.len` so at least 1 token remains to compute logits).
-    pub fn findBestMatch(self: *NativePrefixStore, prompt: []const u32, want_df2: bool) ?*const NativePrefixSnap {
+    /// Finds the longest cached snapshot matching `prompt`.
+    /// Supports exact-match reuse for both greedy (`!need_logits`, returning cached
+    /// `first_token_id`) and sampled (`need_logits`, recomputing only `lm_head` from
+    /// cached `last_hidden_bf16`).
+    pub fn findBestMatch(
+        self: *NativePrefixStore,
+        prompt: []const u32,
+        want_df2: bool,
+        allow_exact: bool,
+        need_logits: bool,
+    ) ?*const NativePrefixSnap {
+        const Ctx = struct { want_df2: bool, need_logits: bool };
         const pred = struct {
-            fn ok(need_df2: bool, slot: *const NativePrefixSnap, _: bool) bool {
-                return !need_df2 or slot.df2_ring != null;
+            fn ok(ctx: Ctx, slot: *const NativePrefixSnap, is_exact: bool) bool {
+                if (ctx.want_df2 and slot.df2_ring == null) return false;
+                if (is_exact) {
+                    return if (ctx.need_logits) slot.has_last_hidden else slot.has_first_token;
+                }
+                return true;
             }
         }.ok;
-        const idx = self.cache.findBestMatchFiltered(prompt, false, want_df2, pred) orelse return null;
+        const idx = self.cache.findBestMatchFiltered(
+            prompt,
+            allow_exact,
+            Ctx{ .want_df2 = want_df2, .need_logits = need_logits },
+            pred,
+        ) orelse return null;
         self.cache.touch(idx);
         return &self.cache.slots[idx].?;
     }
@@ -116,8 +138,10 @@ pub const NativePrefixStore = struct {
         qsa_pending_len: *const [16]usize,
         qsa_n_complete: *const [16]i32,
         df2: ?*Qwen4NativeDFlash2,
+        first_token_id: ?u32,
+        last_hidden_bf16: ?[*]const u16,
     ) !void {
-        if (tokens.len < 64 or tokens.len > MAX_SNAP_TOKENS) return;
+        if (tokens.len < 32 or tokens.len > MAX_SNAP_TOKENS) return;
         if (states.full.len == 0) return;
         const offset = states.full[0].offset;
         if (offset != @as(i32, @intCast(tokens.len))) return;
@@ -125,6 +149,14 @@ pub const NativePrefixStore = struct {
         if (self.cache.findExact(tokens)) |idx| {
             const existing = &self.cache.slots[idx].?;
             if (df2 == null or existing.df2_ring != null) {
+                if (first_token_id) |ft| {
+                    existing.first_token_id = ft;
+                    existing.has_first_token = true;
+                }
+                if (last_hidden_bf16) |lh| {
+                    @memcpy(&existing.last_hidden_bf16, lh[0..2048]);
+                    existing.has_last_hidden = true;
+                }
                 self.cache.touch(idx);
                 return;
             }
@@ -135,6 +167,14 @@ pub const NativePrefixStore = struct {
         errdefer snap.deinit(self.allocator);
 
         snap.tokens = try self.allocator.dupe(u32, tokens);
+        if (first_token_id) |ft| {
+            snap.first_token_id = ft;
+            snap.has_first_token = true;
+        }
+        if (last_hidden_bf16) |lh| {
+            @memcpy(&snap.last_hidden_bf16, lh[0..2048]);
+            snap.has_last_hidden = true;
+        }
         snap.ple_history = states.ple.history;
         snap.full_offset = offset;
         snap.qsa_pending = qsa_pending.*;

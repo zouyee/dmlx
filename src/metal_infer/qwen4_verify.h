@@ -300,10 +300,11 @@ typedef struct {
 } Qwen4PrefillInputs;
 
 typedef struct {
-    const void *logits_bf16;     // [vocab_size] bf16 (valid when compute_logits == 1)
-    const void *tap_bf16;        // [S, tap_count * 2048] bf16 (valid when capture_taps != 0)
-    const void *full_raw_k[16];  // [S, 128] bf16 per FullAttn layer
-    int32_t argmax_id;           // valid when compute_logits == 2
+    const void *logits_bf16;      // [vocab_size] bf16 (valid when compute_logits == 1)
+    const void *tap_bf16;         // [S, tap_count * 2048] bf16 (valid when capture_taps != 0)
+    const void *last_hidden_bf16; // [2048] bf16 final normalized hidden of last row (valid when compute_logits != 0)
+    const void *full_raw_k[16];   // [S, 128] bf16 per FullAttn layer
+    int32_t argmax_id;            // valid when compute_logits == 2
     double gpu_ms;
 } Qwen4PrefillOutputs;
 
@@ -320,6 +321,12 @@ int qwen4_native_prefill_chunk(
     Qwen4NativeEngine *eng,
     const Qwen4PrefillInputs *inp,
     Qwen4PrefillOutputs *out);
+
+// Compute full BF16 logits from a cached 2048-dim final normalized hidden vector (exact prefix cache hit for sampled decode).
+int qwen4_native_lm_head_hidden(
+    Qwen4NativeEngine *eng,
+    const void *hidden_bf16,
+    const void **out_logits_bf16);
 
 // Weight-shared batched short prefill for 1..Q4_MAX_SLOTS prompts (sum(S_b) <= Q4_MAX_PREFILL).
 // Shares all dense/HC/MoE/LM-head weight reads across all B slots while isolating

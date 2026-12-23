@@ -4146,9 +4146,47 @@ int qwen4_native_prefill_chunk(
         out->logits_bf16 = (inp->compute_logits == 1) ? [e->b_pf_logits contents] : NULL;
         out->argmax_id = (inp->compute_logits == 2) ? ((const int32_t *)[e->b_argmax_ids contents])[0] : -1;
         out->tap_bf16 = inp->capture_taps ? [e->b_tap_out contents] : NULL;
+        out->last_hidden_bf16 = inp->compute_logits
+            ? (const void *)((const uint8_t *)[e->b_mixed contents] + (size_t)(S - 1u) * 2048u * 2u)
+            : NULL;
         for (int i = 0; i < e->num_full; ++i) {
             out->full_raw_k[i] = [e->full_raw_k[i] contents];
         }
+        return 0;
+    }
+}
+
+int qwen4_native_lm_head_hidden(
+    Qwen4NativeEngine *eng,
+    const void *hidden_bf16,
+    const void **out_logits_bf16)
+{
+    if (!eng || !hidden_bf16 || !out_logits_bf16) return -1;
+    @autoreleasepool {
+        Qwen4NativeEngineImpl *e = (__bridge Qwen4NativeEngineImpl *)eng;
+        flush_pending_verify(e);
+        if (e->pending_commit_cb) {
+            [e->pending_commit_cb waitUntilCompleted];
+            e->pending_commit_cb = nil;
+        }
+        memcpy([e->b_mixed contents], hidden_bf16, 2048u * 2u);
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        uint32_t s_one = 1u;
+        uint32_t V = (uint32_t)e->vocab_size;
+        uint32_t n_tgs = (V + 63u) >> 6u;
+        [enc setComputePipelineState:e->p_lm_logits];
+        [enc setBuffer:e->b_mixed offset:0 atIndex:0];
+        [enc setBuffer:e->lm_head.w.buf offset:e->lm_head.w.offset atIndex:1];
+        [enc setBuffer:e->lm_head.scales.buf offset:e->lm_head.scales.offset atIndex:2];
+        [enc setBuffer:e->lm_head.biases.buf offset:e->lm_head.biases.offset atIndex:3];
+        [enc setBuffer:e->b_pf_logits offset:0 atIndex:4];
+        [enc setBytes:&s_one length:sizeof(uint32_t) atIndex:5];
+        [enc setBytes:&V length:sizeof(uint32_t) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(1, n_tgs, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        if (dmlx_commit_and_wait(cb, "qwen4_lm_head_hidden") != 0) return -1;
+        *out_logits_bf16 = [e->b_pf_logits contents];
         return 0;
     }
 }

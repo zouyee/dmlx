@@ -217,6 +217,7 @@ pub const Qwen4PrefillInputs = extern struct {
 pub const Qwen4PrefillOutputs = extern struct {
     logits_bf16: ?*const anyopaque,
     tap_bf16: ?*const anyopaque,
+    last_hidden_bf16: ?*const anyopaque,
     full_raw_k: [16]?*const anyopaque,
     argmax_id: i32,
     gpu_ms: f64,
@@ -233,6 +234,12 @@ pub extern "c" fn qwen4_native_prefill_chunk(
     eng: *Qwen4NativeEngine,
     inp: *const Qwen4PrefillInputs,
     out: *Qwen4PrefillOutputs,
+) i32;
+
+pub extern "c" fn qwen4_native_lm_head_hidden(
+    eng: *Qwen4NativeEngine,
+    hidden_bf16: *const anyopaque,
+    out_logits_bf16: *?*const anyopaque,
 ) i32;
 
 pub extern "c" fn qwen4_native_prefill_batch(
