@@ -159,6 +159,8 @@ static int wrap_ple(id<MTLDevice> dev, const Qwen4PleDesc *v, Q4PleBuf *out, NSM
     id<MTLComputePipelineState> p_hc_down_act_sg8;
     id<MTLComputePipelineState> p_hc_down_act_post;
     id<MTLComputePipelineState> p_hc_up_f32;
+    id<MTLComputePipelineState> p_hc_down_act_m16;
+    id<MTLComputePipelineState> p_hc_up_m16;
     id<MTLComputePipelineState> p_hc_gate_mix;
     id<MTLComputePipelineState> p_sg8_qmm;
     id<MTLComputePipelineState> p_qmv_1row;
@@ -518,6 +520,34 @@ static void enc_hc_from_normed(
         return;
     }
     uint32_t down_tgs = has_inj ? 33u : 32u;
+    if (S > 8u && e->p_hc_down_act_m16 != nil && e->p_hc_up_m16 != nil) {
+        uint32_t m_tiles16 = (S + 15u) >> 4u;
+        [enc setComputePipelineState:e->p_hc_down_act_m16];
+        [enc setBuffer:e->b_normed offset:0 atIndex:0];
+        [enc setBuffer:hc->down.w.buf offset:hc->down.w.offset atIndex:1];
+        [enc setBuffer:hc->down.scales.buf offset:hc->down.scales.offset atIndex:2];
+        [enc setBuffer:hc->down.biases.buf offset:hc->down.biases.offset atIndex:3];
+        [enc setBuffer:e->b_act_low offset:0 atIndex:4];
+        [enc setBuffer:e->b_inj offset:0 atIndex:5];
+        [enc setBytes:&S length:sizeof(uint32_t) atIndex:6];
+        [enc setBytes:&has_inj length:sizeof(uint32_t) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(down_tgs, m_tiles16, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        Q4_BARRIER(enc);
+
+        [enc setComputePipelineState:e->p_hc_up_m16];
+        [enc setBuffer:e->b_act_low offset:0 atIndex:0];
+        [enc setBuffer:hc->up.w.buf offset:hc->up.w.offset atIndex:1];
+        [enc setBuffer:hc->up.scales.buf offset:hc->up.scales.offset atIndex:2];
+        [enc setBuffer:hc->up.biases.buf offset:hc->up.biases.offset atIndex:3];
+        [enc setBuffer:e->b_normed offset:0 atIndex:4];
+        [enc setBuffer:e->b_mixed offset:0 atIndex:5];
+        [enc setBytes:&S length:sizeof(uint32_t) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(256, m_tiles16, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        Q4_BARRIER(enc);
+        return;
+    }
     uint32_t m_tiles = (S + 7u) >> 3u;
     [enc setComputePipelineState:e->p_hc_down_act_sg8];
     [enc setBuffer:e->b_normed offset:0 atIndex:0];
@@ -586,6 +616,8 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
         e->p_moe_hc_combine_rmsnorm = make_pso(dev, lib, @"q4_moe_hc_combine_rmsnorm");
         e->p_hc_down_act_sg8 = make_pso(dev, lib, @"q4_hc_down_act_sg8");
         e->p_hc_up_f32 = make_pso(dev, lib, @"q4_hc_up_f32");
+        e->p_hc_down_act_m16 = make_pso(dev, lib, @"q4_hc_down_act_m16");
+        e->p_hc_up_m16 = make_pso(dev, lib, @"q4_hc_up_m16");
         e->p_hc_gate_mix = make_pso(dev, lib, @"q4_hc_gate_mix");
         e->p_sg8_qmm = make_pso(dev, lib, @"q4_sg8_qmm_ct2_nsg8");
         e->p_qmv_1row = make_pso(dev, lib, @"q4_qmv_1row");
