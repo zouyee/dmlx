@@ -1582,7 +1582,7 @@ kernel void q38_gdn_tree_dfs_rec_fused(
     const device float* v          [[buffer(2)]],
     const device float* g          [[buffer(3)]],
     const device float* beta       [[buffer(4)]],
-    device float* s_io             [[buffer(5)]],
+    device bfloat16_t* s_io        [[buffer(5)]],
     const device int* dfs_node     [[buffer(6)]],
     const device int* dfs_load     [[buffer(7)]],
     const device int* dfs_save     [[buffer(8)]],
@@ -1604,8 +1604,8 @@ kernel void q38_gdn_tree_dfs_rec_fused(
     const uint dk = tid & 31u;
     const int n_steps = n_steps_in[0];
     const int prev_plen = prev_plen_in[0];
-    device float4* i_state = (device float4*)(s_io + (hv * D + dv) * D);
-    float4 base_state = i_state[dk];
+    device vec<bfloat16_t, 4>* i_state = (device vec<bfloat16_t, 4>*)(s_io + (hv * D + dv) * D);
+    float4 base_state = float4(i_state[dk]);
     if (prev_plen > 0) {
         for (int step = 0; step < prev_plen; ++step) {
             const uint node = uint(prev_path[step]);
@@ -1621,7 +1621,7 @@ kernel void q38_gdn_tree_dfs_rec_fused(
             const float delta = (prev_v[tok_base + dv] - kv) * bh;
             base_state = fma(k4, float4(delta), base_state);
         }
-        i_state[dk] = base_state;
+        i_state[dk] = vec<bfloat16_t, 4>(base_state);
     }
 
     float4 state = float4(0.0f);
@@ -1708,9 +1708,9 @@ kernel void q38_gdn_commit_conv(
     conv_state[2 * QKV + ch] = nw[2];
 }
 
-// Commit GDN ssm_state [48, 128, 128] f32 in-place along accepted path[0..plen-1]
+// Commit GDN ssm_state [48, 128, 128] bf16 in-place along accepted path[0..plen-1]
 kernel void q38_gdn_commit_ssm(
-    device float* s_io             [[buffer(0)]],
+    device bfloat16_t* s_io        [[buffer(0)]],
     const device float* k          [[buffer(1)]],
     const device float* v          [[buffer(2)]],
     const device float* g          [[buffer(3)]],
@@ -1726,8 +1726,8 @@ kernel void q38_gdn_commit_ssm(
     const uint dv = tgid.y * 4u + (tid >> 5);
     const uint dk = tid & 31u;
     const int plen = path_len_in[0];
-    device float4* st = (device float4*)(s_io + (hv * D + dv) * D);
-    float4 state = st[dk];
+    device vec<bfloat16_t, 4>* st = (device vec<bfloat16_t, 4>*)(s_io + (hv * D + dv) * D);
+    float4 state = float4(st[dk]);
     for (int step = 0; step < plen; ++step) {
         const uint node = uint(path[step]);
         const uint tok_base = node * HVD + hv * D;
@@ -1742,7 +1742,7 @@ kernel void q38_gdn_commit_ssm(
         const float delta = (v[tok_base + dv] - kv) * bh;
         state = fma(k4, float4(delta), state);
     }
-    st[dk] = state;
+    st[dk] = vec<bfloat16_t, 4>(state);
 }
 
 // ============================================================
@@ -2803,7 +2803,7 @@ kernel void q38_gdn_prefill_rec(
     const device float* v     [[buffer(2)]], // [S, 48, 128]
     const device float* g     [[buffer(3)]], // [S, 48]
     const device float* beta  [[buffer(4)]], // [S, 48]
-    device float* s_io        [[buffer(5)]], // [48, 128, 128] (updated in-place)
+    device bfloat16_t* s_io   [[buffer(5)]], // [48, 128, 128] bf16 (updated in-place)
     device float* y           [[buffer(6)]], // [S, 48, 128]
     constant uint* S_in       [[buffer(7)]],
     uint tid                  [[thread_index_in_threadgroup]], // 0..127 (4 dv rows)
@@ -2815,8 +2815,8 @@ kernel void q38_gdn_prefill_rec(
     const uint dv = tgid.y * 4u + (tid >> 5);
     const uint dk = tid & 31u;
     const uint S = S_in[0];
-    device float4* s_row = (device float4*)(s_io + (hv * D + dv) * D);
-    float4 state = s_row[dk];
+    device vec<bfloat16_t, 4>* s_row = (device vec<bfloat16_t, 4>*)(s_io + (hv * D + dv) * D);
+    float4 state = float4(s_row[dk]);
     for (uint s = 0u; s < S; ++s) {
         const uint tok_base = s * HVD + hv * D;
         const uint qk_base = s * HKD + hk * D;
@@ -2834,7 +2834,7 @@ kernel void q38_gdn_prefill_rec(
         const float out_val = simd_sum((prod_q.x + prod_q.y) + (prod_q.z + prod_q.w));
         if (dk == 0u) y[tok_base + dv] = out_val;
     }
-    s_row[dk] = state;
+    s_row[dk] = vec<bfloat16_t, 4>(state);
 }
 
 kernel void q38_prefill_q_norm_rope(
@@ -3221,10 +3221,10 @@ kernel void q38_gdn_prefill_pipe(
     const device float* v     [[buffer(2)]], // [S, 48, 128]
     const device float* g     [[buffer(3)]], // [S, 48]
     const device float* beta  [[buffer(4)]], // [S, 48]
-    device float* s_io        [[buffer(5)]], // [48, 128, 128] (in-place)
+    device bfloat16_t* s_io   [[buffer(5)]], // [48, 128, 128] bf16 (in-place)
     device float* y           [[buffer(6)]], // [S, 48, 128]
     constant uint* params     [[buffer(7)]], // [S, cp_row]
-    device float* cp_s_out    [[buffer(8)]], // [48, 128, 128] (valid when cp_row > 0)
+    device bfloat16_t* cp_s_out [[buffer(8)]], // [48, 128, 128] bf16 (valid when cp_row > 0)
     uint tid                  [[thread_index_in_threadgroup]],
     uint2 tgid                [[threadgroup_position_in_grid]] // (dv_blk=0..7, hv=0..47)
 ) {
@@ -3243,10 +3243,10 @@ kernel void q38_gdn_prefill_pipe(
     threadgroup float g_s[TB];
     threadgroup float b_s[TB];
 
-    device float4* s_row = (device float4*)(s_io + (size_t)(hv * D + dv0 + rg) * D);
+    device vec<bfloat16_t, 4>* s_row = (device vec<bfloat16_t, 4>*)(s_io + (size_t)(hv * D + dv0 + rg) * D);
     float4 st[4];
     #pragma unroll
-    for (uint i = 0u; i < 4u; ++i) st[i] = s_row[seg + 8u * i];
+    for (uint i = 0u; i < 4u; ++i) st[i] = float4(s_row[seg + 8u * i]);
 
     const device float* k_base = k + hk * D;
     const device float* q_base = q + hk * D;
@@ -3310,16 +3310,16 @@ kernel void q38_gdn_prefill_pipe(
             o += simd_shuffle_xor(o, 1u);
             if (seg == 0u) y_base[(size_t)(t0 + t) * vrow + rg] = o;
             if (cp_row > 0u && t0 + t + 1u == cp_row) {
-                device float4* cp_p = (device float4*)(cp_s_out + (size_t)(hv * D + dv0 + rg) * D);
+                device vec<bfloat16_t, 4>* cp_p = (device vec<bfloat16_t, 4>*)(cp_s_out + (size_t)(hv * D + dv0 + rg) * D);
                 #pragma unroll
-                for (uint i = 0u; i < 4u; ++i) cp_p[seg + 8u * i] = st[i];
+                for (uint i = 0u; i < 4u; ++i) cp_p[seg + 8u * i] = vec<bfloat16_t, 4>(st[i]);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     #pragma unroll
-    for (uint i = 0u; i < 4u; ++i) s_row[seg + 8u * i] = st[i];
+    for (uint i = 0u; i < 4u; ++i) s_row[seg + 8u * i] = vec<bfloat16_t, 4>(st[i]);
 }
 
 // Residual add + RMSNorm writing bfloat16_t directly for ane_split_pack.

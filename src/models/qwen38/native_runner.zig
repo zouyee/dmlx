@@ -115,7 +115,7 @@ const NativeLayerWeights = struct {
 
 const NativeGdnState = struct {
     conv_state: Buf = .{}, // [3, 10240] f32
-    ssm_state: Buf = .{}, // [48, 128, 128] f32
+    ssm_state: Buf = .{}, // [48, 128, 128] bf16 (FP32 recurrence in registers)
 
     fn deinit(self: *NativeGdnState, rt: *MetalRuntime) void {
         rt.freeBuf(&self.conv_state);
@@ -272,7 +272,7 @@ pub const Qwen38NativeRunner = struct {
             errdefer es.deinit(allocator, rt);
             for (&es.gdn_states) |*s| {
                 s.conv_state = try rt.allocBuf(3 * 10240 * 4, false);
-                s.ssm_state = try rt.allocBuf(48 * 128 * 128 * 4, false);
+                s.ssm_state = try rt.allocBuf(48 * 128 * 128 * 2, false);
             }
             return es;
         }
@@ -442,7 +442,7 @@ pub const Qwen38NativeRunner = struct {
         errdefer for (&gdn_states) |*s| s.deinit(&rt);
         for (0..MAX_GDN) |gi| {
             gdn_states[gi].conv_state = try rt.allocBuf(3 * 10240 * 4, false);
-            gdn_states[gi].ssm_state = try rt.allocBuf(48 * 128 * 128 * 4, false);
+            gdn_states[gi].ssm_state = try rt.allocBuf(48 * 128 * 128 * 2, false);
         }
 
         var attn_states: [MAX_ATTN]NativeAttnState = @splat(.{});
