@@ -35,6 +35,19 @@ pub const c_api = struct {
         out_is_f32: i32,
     ) c_int;
 
+    pub extern "c" fn dmlx_prefill_gemm_run_q4_g64_hybrid(
+        g: *DmlxPrefillGemm,
+        x: *const rt_mod.c_api.DmlxBuf,
+        w: *const rt_mod.c_api.DmlxBuf,
+        s: *const rt_mod.c_api.DmlxBuf,
+        b: *const rt_mod.c_api.DmlxBuf,
+        y: *const rt_mod.c_api.DmlxBuf,
+        M: u32,
+        N: u32,
+        K: u32,
+        cpu_ratio: f32,
+    ) c_int;
+
     pub extern "c" fn dmlx_prefill_gemm_run_bf16(
         g: *DmlxPrefillGemm,
         x: *const rt_mod.c_api.DmlxBuf,
@@ -98,6 +111,33 @@ pub const PrefillGemm = struct {
             n,
             k,
             if (out_is_f32) 1 else 0,
+        );
+        if (rc != 0) return error.PrefillGemmFailed;
+    }
+
+    pub fn runQ4G64Hybrid(
+        self: *PrefillGemm,
+        x: rt_mod.Buf,
+        w: rt_mod.Buf,
+        s: rt_mod.Buf,
+        b: rt_mod.Buf,
+        y: rt_mod.Buf,
+        m: u32,
+        n: u32,
+        k: u32,
+        cpu_ratio: f32,
+    ) !void {
+        const rc = c_api.dmlx_prefill_gemm_run_q4_g64_hybrid(
+            self.handle,
+            &x.raw,
+            &w.raw,
+            &s.raw,
+            &b.raw,
+            &y.raw,
+            m,
+            n,
+            k,
+            cpu_ratio,
         );
         if (rc != 0) return error.PrefillGemmFailed;
     }
@@ -388,4 +428,48 @@ test "PrefillGemm BF16 and grouped MoE gather Q4 match CPU FP32 reference" {
         }
         try std.testing.expect(max_diff < 1e-2);
     }
+}
+
+test "PrefillGemm concurrent Metal GPU + CPU SME column-split matches pure Metal BF16" {
+    var rt = try rt_mod.MetalRuntime.init(0.70);
+    defer rt.deinit();
+    var gemm = try PrefillGemm.init(&rt);
+    defer gemm.deinit();
+
+    const m: u32 = 128;
+    const n: u32 = 512;
+    const k: u32 = 256;
+    const k_words = k / 8;
+    const k_groups = k / 64;
+
+    var bx = try rt.allocBuf(m * k * 2, false);
+    defer rt.freeBuf(&bx);
+    var bw = try rt.allocBuf(n * k_words * 4, false);
+    defer rt.freeBuf(&bw);
+    var bs = try rt.allocBuf(n * k_groups * 2, false);
+    defer rt.freeBuf(&bs);
+    var bb = try rt.allocBuf(n * k_groups * 2, false);
+    defer rt.freeBuf(&bb);
+    var by_gpu = try rt.allocBuf(m * n * 2, false);
+    defer rt.freeBuf(&by_gpu);
+    var by_hyb = try rt.allocBuf(m * n * 2, false);
+    defer rt.freeBuf(&by_hyb);
+
+    var prng = std.Random.DefaultPrng.init(2026);
+    const rand = prng.random();
+    for (bx.asSlice(u16)) |*v| v.* = f32ToBf16((rand.float(f32) - 0.5) * 0.5);
+    for (bw.asSlice(u32)) |*v| v.* = rand.int(u32);
+    for (bs.asSlice(u16)) |*v| v.* = f32ToBf16(0.01 + rand.float(f32) * 0.04);
+    for (bb.asSlice(u16)) |*v| v.* = f32ToBf16((rand.float(f32) - 0.5) * 0.1);
+
+    try gemm.runQ4G64(bx, bw, bs, bb, by_gpu, m, n, k, false);
+    try gemm.runQ4G64Hybrid(bx, bw, bs, bb, by_hyb, m, n, k, 0.25);
+
+    const g_out = by_gpu.asConstSlice(u16);
+    const h_out = by_hyb.asConstSlice(u16);
+    var max_diff: f32 = 0.0;
+    for (0..m * n) |i| {
+        max_diff = @max(max_diff, @abs(bf16ToF32(g_out[i]) - bf16ToF32(h_out[i])));
+    }
+    try std.testing.expect(max_diff < 2e-2);
 }

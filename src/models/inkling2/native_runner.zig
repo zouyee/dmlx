@@ -839,14 +839,15 @@ pub const Inkling2NativeRunner = struct {
         for (&self.visits) |*v| try v.ensureCap(&self.rt, @intCast(tokens.len));
         var vviews: [MAX_VISITS]ink2_nv.Ink2VisitStateView = undefined;
 
-        if (tokens.len == 1 and out_logits_f32 == null and total_vis_rows == 0) {
+        if (tokens.len == 1 and total_vis_rows == 0) {
             for (0..MAX_VISITS) |vi| vviews[vi] = self.visits[vi].toView();
             const parents = [_]i32{-1};
+            const want_logits = (out_logits_f32 != null);
             const vinp: ink2_nv.Ink2VerifyInputs = .{
                 .token_ids = tokens.ptr,
                 .parents = &parents,
                 .L = 1,
-                .compute_argmax = 1,
+                .compute_argmax = if (want_logits) 0 else 1,
                 .visits = &vviews,
             };
             var vout: ink2_nv.Ink2VerifyOutputs = undefined;
@@ -860,7 +861,20 @@ pub const Inkling2NativeRunner = struct {
                 v.cache_len += 1;
                 v.cache_offset += 1;
             }
-            const next_tok: u32 = @intCast(vout.argmax_ids[0]);
+            var next_tok: u32 = 0;
+            if (out_logits_f32) |dst| {
+                const src: [*]const f32 = @ptrCast(@alignCast(vout.logits_f32 orelse return error.Inkling2NativeVerifyFailed));
+                @memcpy(dst[0..vocab], src[0..vocab]);
+                var best_v: f32 = -std.math.inf(f32);
+                for (0..vocab) |vi| {
+                    if (dst[vi] > best_v) {
+                        best_v = dst[vi];
+                        next_tok = @intCast(vi);
+                    }
+                }
+            } else {
+                next_tok = @intCast(vout.argmax_ids[0]);
+            }
             self.spec.recordTokens(&.{next_tok});
             return next_tok;
         }

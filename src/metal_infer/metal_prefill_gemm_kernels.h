@@ -25,6 +25,7 @@ struct DmlxQmmParams {
     uint N;
     uint K;
     uint out_is_f32;
+    uint y_stride;
 };
 
 static inline void dmlx_dequant_q4_word_to_half(uint word, half2 sc2, half2 bi2, threadgroup half *dst) {
@@ -149,6 +150,7 @@ static inline void dmlx_prefill_qmm_q4_g64_impl(
     // Reuse As (2560 bf16 = 5120 bytes) as 4 x 8x8 float scratch (1024 bytes total) to store
     // safely with arbitrary M/N boundary clipping.
     threadgroup float *stage = (threadgroup float *)As + sg * 64;
+    const uint y_stride = p.y_stride ? p.y_stride : p.N;
     if (p.out_is_f32) {
         device float *Y = (device float *)Y_raw;
         #pragma unroll
@@ -162,7 +164,7 @@ static inline void dmlx_prefill_qmm_q4_g64_impl(
                     const uint r = m0 + sg_m + i * 8 + (idx >> 3);
                     const uint c = n0 + sg_n + j * 8 + (idx & 7);
                     if (r < p.M && c < p.N) {
-                        Y[(ulong)r * p.N + c] = stage[idx];
+                        Y[(ulong)r * y_stride + c] = stage[idx];
                     }
                 }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -181,7 +183,7 @@ static inline void dmlx_prefill_qmm_q4_g64_impl(
                     const uint r = m0 + sg_m + i * 8 + (idx >> 3);
                     const uint c = n0 + sg_n + j * 8 + (idx & 7);
                     if (r < p.M && c < p.N) {
-                        Y[(ulong)r * p.N + c] = bfloat(stage[idx]);
+                        Y[(ulong)r * y_stride + c] = bfloat(stage[idx]);
                     }
                 }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -540,6 +542,7 @@ struct DmlxQmmParams {
     uint N;
     uint K;
     uint out_is_f32;
+    uint y_stride;
 };
 
 template <typename OutT>

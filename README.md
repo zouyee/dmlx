@@ -61,7 +61,7 @@ The server is built to sit behind an agent harness, not just a chat UI:
 
 The service, scheduler, model adapters, cache management, and performance-critical dispatch logic live in Zig. Python is used for conversion, oracle checks, and benchmark tooling, but the serving process does not require a Python runtime.
 
-The MLX-backed path still depends on `mlx-c`; “Zig-controlled” does not mean “MLX-free.” The DeepSeek V4 `--native` path is the separate native execution path.
+All flagship models (Qwen4-35B-A3B, Qwen3.8-27B, Muse-Glimmer-1.5-30B, Inkling-2-Mini, Qwen3-Omni-30B-A3B, and DeepSeek V4) execute on the **Zero-MLX Native Metal + ANE** runtime (`DmlxMetalRuntime`) with zero `libmlx`/`libmlxc` dependency. Legacy MLX compatibility adapters are opt-in only (`-Denable_mlx=true`).
 
 ---
 
@@ -70,11 +70,12 @@ The MLX-backed path still depends on `mlx-c`; “Zig-controlled” does not mean
 | Path | Execution | Best for | Status |
 |---|---|---|---|
 | Qwen3-Omni-30B-A3B-4bit | Zig runtime + single-CB Native Metal (Thinker + Talker + CodePredictor + NLC Code2Wav) | Local full-duplex Realtime voice + vision + desktop tool calling (`90.4 ms` first-audio, `41.1 ms` barge-in) | **Flagship / benchmarked (v0.0.14)** |
-| Qwen4-35B-A3B-4bit + DFlash2 + ANE + MFlashKV | Zig runtime + `mlx-c` + Metal + 3-engine ANE + CPU `pread` PLE + SSD KV | High-speed local MoE decode (`159.13 tok/s` GMean), low-RSS (`7.6–8.6 GB`), Macro-Chunk-256 + ANE prefill | **Flagship / benchmarked (v0.0.14)** |
-| Qwen3.8-27B-4bit + DSpine / DFlash2 / MTP + ANE + MFlashKV | Zig runtime + `mlx-c` + custom Metal kernels + ANE split + SSD KV | Agent-harness serving, fast local 27B dense decode (`56.35 tok/s` single / `62.49 tok/s` pair) & 16K SSD KV | **Flagship / benchmarked (v0.0.14)** |
-| Inkling-2-Mini-4bit + DFlash2 + ANE + MFlashKV | Zig runtime + single-CB Native Metal + resident ANE + SSD KV | Fast local MoE decode (`60.64 tok/s` lossless single / `72.63 tok/s` pair) & Macro-Chunk-256 prefill | **Flagship / benchmarked (v0.0.14)** |
+| Qwen4-35B-A3B-4bit + DFlash2 + ANE + MFlashKV | Zero-MLX Zig runtime + single-CB Native Metal + 3-engine ANE + CPU `pread` PLE + SSD KV | High-speed local MoE decode (`159.13 tok/s` GMean), low-RSS (`7.6–8.6 GB`), Macro-Chunk-256 + ANE prefill | **Flagship / benchmarked (v0.0.14)** |
+| Qwen3.8-27B-4bit + DSpine / DFlash2 / MTP + ANE + MFlashKV | Zero-MLX Zig runtime + single-CB Native Metal + ANE split + SSD KV | Agent-harness serving, fast local 27B dense decode (`56.35 tok/s` single / `62.49 tok/s` pair) & 16K SSD KV | **Flagship / benchmarked (v0.0.14)** |
+| Muse-Glimmer-1.5-30B-4bit + DFlash2 + ANE | Zero-MLX Zig runtime + single-CB Native Metal + concurrent 2-half ANE | High-throughput 30B dense+vision coding (`32.64 tok/s` coding, `73.77 tok/s` 2K decode, `332.38 tok/s` 2K prefill) | **Flagship / benchmarked** |
+| Inkling-2-Mini-4bit + DFlash2 + ANE + MFlashKV | Zero-MLX Zig runtime + single-CB Native Metal + resident ANE + SSD KV | Fast local MoE decode (`60.64 tok/s` lossless single / `72.63 tok/s` pair) & Macro-Chunk-256 prefill | **Flagship / benchmarked (v0.0.14)** |
 | DeepSeek V4 Flash | Native engine + packed SSD-streamed experts | Running a 284B MoE model under a 48GB memory budget | **Flagship / benchmarked** |
-| Llama-like, Mistral, Qwen2/3, Gemma, GLM-4, Phi/Phi-3, LLaVA, GLM-5 Next | MLX-backed registry adapters | Compatibility and development | **Implemented / model-dependent** |
+| Llama-like, Mistral, Qwen2/3, Gemma, GLM-4, Phi/Phi-3, LLaVA, GLM-5 Next | Optional `-Denable_mlx=true` compatibility adapters | Compatibility and development | **Opt-in / legacy** |
 | n-gram speculation, PLD, EAGLE, DSpark and alternate Metal paths | Mixed | Kernel and decoding experiments | **Experimental** |
 
 ---
@@ -89,8 +90,8 @@ curl -fsSL https://raw.githubusercontent.com/zouyee/dmlx/main/scripts/install.sh
 
 This downloads the latest [release](https://github.com/zouyee/dmlx/releases),
 verifies the sha256, installs into `~/.local/share/dmlx`, and links the CLI to
-`~/.local/bin/dmlx`. The tarball bundles `libmlxc`, `libmlx`, and
-`mlx.metallib` — nothing else to install, no Zig required.
+`~/.local/bin/dmlx`. The release binary is self-contained (Zero-MLX native
+Metal + CoreML/ANE) — nothing else to install, no Zig required.
 
 ### What runs on your Mac
 
@@ -142,7 +143,7 @@ tar -xzf dmlx-*-macos-arm64.tar.gz
 ./dmlx/bin/dmlx version
 ```
 
-The tarball bundles `libmlxc`, `libmlx`, and `mlx.metallib`; nothing else
+The release binary is self-contained (Zero-MLX native Metal + CoreML/ANE); nothing else
 needs to be installed. The binary is ad-hoc signed, so on first run macOS may
 require `xattr -dr com.apple.quarantine dmlx/` or right-click → Open.
 
@@ -162,16 +163,14 @@ Requirements:
 
 - macOS on Apple Silicon
 - Zig 0.16 or newer
-- `mlx-c`, discoverable through `pkg-config` or an explicit prefix
 
 ```bash
-brew install zig mlx-c
+brew install zig
 
 zig version
-pkg-config --modversion mlxc
 ```
 
-If `pkg-config` cannot locate `mlx-c`, set `MLX_C_PREFIX` or pass `-Dmlx_prefix=/path/to/mlx-c` to `zig build`.
+No `mlx-c` or Python runtime is required for the default Zero-MLX build. (To build legacy MLX compatibility adapters, pass `-Denable_mlx=true` with `mlx-c` installed.)
 
 ### Build
 
@@ -635,7 +634,7 @@ Some files under `docs/analysis/` are engineering journals rather than current u
 
 ## Acknowledgments
 
-Built on [Apple MLX](https://github.com/ml-explore/mlx) and [`mlx-c`](https://github.com/ml-explore/mlx-c).
+Native Metal + CoreML/ANE runtime written in Zig & Objective-C, originally bootstrapped alongside [Apple MLX](https://github.com/ml-explore/mlx).
 
 Custom kernels and techniques include work adapted from:
 

@@ -1440,11 +1440,13 @@ static void encode_visit(
                             vs->cache_offset <= eng->kv_q8[slot].kv_cap &&
                             ck.buf != nil && cv.buf != nil;
         if (use_q8) {
-            dmlx_kv_hadamard_bank_sync_layer(&eng->kv_q8[slot], enc, NULL, logical,
-                                             ck, cv, pk, pv,
-                                             vs->k_slab_ptr, vs->prefix_k_ptr,
-                                             (uint32_t)vs->cache_cap, prefix_len, prefix_cap,
-                                             vs->cache_offset, vs->state_epoch, 0);
+            if (dmlx_kv_hadamard_bank_sync_layer(&eng->kv_q8[slot], enc, NULL, logical,
+                                                 ck, cv, pk, pv,
+                                                 vs->k_slab_ptr, vs->prefix_k_ptr,
+                                                 (uint32_t)vs->cache_cap, prefix_len, prefix_cap,
+                                                 vs->cache_offset, vs->state_epoch, 0) != 0) {
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
             DmlxKvHadamardLayer *q8l = &eng->kv_q8[slot].layers[logical];
             uint32_t q8_prm[15] = {
                 (uint32_t)eng->nh, (uint32_t)eng->nkv, (uint32_t)eng->hd, (uint32_t)eng->d_rel,

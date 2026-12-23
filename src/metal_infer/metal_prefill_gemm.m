@@ -11,6 +11,7 @@
 
 #include "metal_prefill_gemm.h"
 #include "metal_prefill_gemm_kernels.h"
+#include "cpu_sme.h"
 
 // Provided by src/runtime_config.zig (single source of truth for runtime knobs).
 // Weak so standalone C kernel tests that do not link runtime_config.zig still link.
@@ -27,6 +28,12 @@ struct DmlxPrefillGemm {
     id<MTLComputePipelineState> pso_bf16_mpp_bf16;
     id<MTLComputePipelineState> pso_q4_g64_f16_mpp;
     id<MTLComputePipelineState> pso_gather_q4_g64;
+    float *sme_x_f32;
+    size_t sme_x_cap;
+    float *sme_w_tile;
+    size_t sme_w_cap;
+    float *sme_y_tile;
+    size_t sme_y_cap;
 };
 
 typedef struct {
@@ -34,6 +41,7 @@ typedef struct {
     uint32_t N;
     uint32_t K;
     uint32_t out_is_f32;
+    uint32_t y_stride;
 } DmlxQmmParamsHost;
 
 typedef struct {
@@ -161,8 +169,40 @@ void dmlx_prefill_gemm_destroy(DmlxPrefillGemm *g) {
         g->pso_q4_g64 = nil;
         g->queue = nil;
         g->dev = nil;
+        free(g->sme_x_f32);
+        free(g->sme_w_tile);
+        free(g->sme_y_tile);
         free(g);
     }
+}
+
+static int encode_q4_g64_pso_strided(
+    id<MTLComputePipelineState> pso,
+    void *mtl_compute_enc,
+    void *x_buf, size_t x_off,
+    void *w_buf, size_t w_off,
+    void *s_buf, size_t s_off,
+    void *b_buf, size_t b_off,
+    void *y_buf, size_t y_off,
+    uint32_t M, uint32_t N, uint32_t K,
+    uint32_t y_stride,
+    int32_t out_is_f32
+) {
+    if (!pso || !mtl_compute_enc || !x_buf || !w_buf || !s_buf || !b_buf || !y_buf) return -1;
+    if (M == 0 || N == 0 || K == 0 || (K & 63u) != 0) return -2;
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_compute_enc;
+    DmlxQmmParamsHost p = { M, N, K, out_is_f32 ? 1u : 0u, y_stride ? y_stride : N };
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:(__bridge id<MTLBuffer>)x_buf offset:x_off atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)w_buf offset:w_off atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)s_buf offset:s_off atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)b_buf offset:b_off atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)y_buf offset:y_off atIndex:4];
+    [enc setBytes:&p length:sizeof(p) atIndex:5];
+    MTLSize grid = MTLSizeMake((N + 63u) / 64u, (M + 63u) / 64u, 1);
+    MTLSize tg = MTLSizeMake(128, 1, 1);
+    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+    return 0;
 }
 
 static int encode_q4_g64_pso(
@@ -176,21 +216,28 @@ static int encode_q4_g64_pso(
     uint32_t M, uint32_t N, uint32_t K,
     int32_t out_is_f32
 ) {
-    if (!pso || !mtl_compute_enc || !x_buf || !w_buf || !s_buf || !b_buf || !y_buf) return -1;
-    if (M == 0 || N == 0 || K == 0 || (K & 63u) != 0) return -2;
-    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_compute_enc;
-    DmlxQmmParamsHost p = { M, N, K, out_is_f32 ? 1u : 0u };
-    [enc setComputePipelineState:pso];
-    [enc setBuffer:(__bridge id<MTLBuffer>)x_buf offset:x_off atIndex:0];
-    [enc setBuffer:(__bridge id<MTLBuffer>)w_buf offset:w_off atIndex:1];
-    [enc setBuffer:(__bridge id<MTLBuffer>)s_buf offset:s_off atIndex:2];
-    [enc setBuffer:(__bridge id<MTLBuffer>)b_buf offset:b_off atIndex:3];
-    [enc setBuffer:(__bridge id<MTLBuffer>)y_buf offset:y_off atIndex:4];
-    [enc setBytes:&p length:sizeof(p) atIndex:5];
-    MTLSize grid = MTLSizeMake((N + 63u) / 64u, (M + 63u) / 64u, 1);
-    MTLSize tg = MTLSizeMake(128, 1, 1);
-    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-    return 0;
+    return encode_q4_g64_pso_strided(
+        pso, mtl_compute_enc, x_buf, x_off, w_buf, w_off, s_buf, s_off, b_buf, b_off, y_buf, y_off,
+        M, N, K, N, out_is_f32
+    );
+}
+
+int dmlx_prefill_gemm_encode_q4_g64_strided(
+    DmlxPrefillGemm *g,
+    void *mtl_compute_enc,
+    void *x_buf, size_t x_off,
+    void *w_buf, size_t w_off,
+    void *s_buf, size_t s_off,
+    void *b_buf, size_t b_off,
+    void *y_buf, size_t y_off,
+    uint32_t M, uint32_t N, uint32_t K,
+    uint32_t y_stride,
+    int32_t out_is_f32
+) {
+    return g ? encode_q4_g64_pso_strided(
+        g->pso_q4_g64, mtl_compute_enc, x_buf, x_off, w_buf, w_off, s_buf, s_off, b_buf, b_off, y_buf, y_off,
+        M, N, K, y_stride, out_is_f32
+    ) : -1;
 }
 
 int dmlx_prefill_gemm_encode_q4_g64(
@@ -238,7 +285,7 @@ int dmlx_prefill_gemm_encode_bf16(
     if (!g || !mtl_compute_enc || !x_buf || !w_buf || !y_buf) return -1;
     if (M == 0 || N == 0 || K == 0) return -2;
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_compute_enc;
-    DmlxQmmParamsHost p = { M, N, K, out_is_f32 ? 1u : 0u };
+    DmlxQmmParamsHost p = { M, N, K, out_is_f32 ? 1u : 0u, N };
     id<MTLComputePipelineState> mpp_pso = out_is_f32 ? g->pso_bf16_mpp_f32 : g->pso_bf16_mpp_bf16;
     const int mpp_idx_ok =
         ((uint64_t)M * (uint64_t)K <= (uint64_t)INT32_MAX) &&
@@ -324,6 +371,91 @@ int dmlx_prefill_gemm_run_q4_g64(
         if (rc != 0) return rc;
         [cb commit];
         [cb waitUntilCompleted];
+        return cb.error ? -3 : 0;
+    }
+}
+
+int dmlx_prefill_gemm_run_q4_g64_hybrid(
+    DmlxPrefillGemm *g,
+    const DmlxBuf *x,
+    const DmlxBuf *w,
+    const DmlxBuf *s,
+    const DmlxBuf *b,
+    const DmlxBuf *y,
+    uint32_t M, uint32_t N, uint32_t K,
+    float cpu_ratio
+) {
+    if (!g || !x || !w || !s || !b || !y) return -1;
+    const void *x_ptr = x->mtl_buf ? [(__bridge id<MTLBuffer>)x->mtl_buf contents] : NULL;
+    const void *w_ptr = w->mtl_buf ? [(__bridge id<MTLBuffer>)w->mtl_buf contents] : NULL;
+    const void *s_ptr = s->mtl_buf ? [(__bridge id<MTLBuffer>)s->mtl_buf contents] : NULL;
+    const void *b_ptr = b->mtl_buf ? [(__bridge id<MTLBuffer>)b->mtl_buf contents] : NULL;
+    void *y_ptr = y->mtl_buf ? [(__bridge id<MTLBuffer>)y->mtl_buf contents] : NULL;
+    if (cpu_ratio <= 0.0f || cpu_ratio >= 1.0f || N < 128u || M < 64u || (K & 63u) != 0u ||
+        !x_ptr || !w_ptr || !s_ptr || !b_ptr || !y_ptr) {
+        return dmlx_prefill_gemm_run_q4_g64(g, x, w, s, b, y, M, N, K, 0);
+    }
+
+    uint32_t n_gpu = ((uint32_t)((float)N * (1.0f - cpu_ratio)) + 63u) & ~63u;
+    if (n_gpu < 64u) n_gpu = 64u;
+    if (n_gpu >= N) {
+        return dmlx_prefill_gemm_run_q4_g64(g, x, w, s, b, y, M, N, K, 0);
+    }
+    const uint32_t n_cpu = N - n_gpu;
+    const int32_t tile_n = 128;
+
+    const size_t x_need = (size_t)M * (size_t)K;
+    const size_t w_need = (size_t)tile_n * (size_t)K;
+    const size_t y_need = (size_t)M * (size_t)tile_n;
+    if (x_need > g->sme_x_cap) {
+        float *p = (float *)realloc(g->sme_x_f32, x_need * sizeof(float));
+        if (!p) return dmlx_prefill_gemm_run_q4_g64(g, x, w, s, b, y, M, N, K, 0);
+        g->sme_x_f32 = p;
+        g->sme_x_cap = x_need;
+    }
+    if (w_need > g->sme_w_cap) {
+        float *p = (float *)realloc(g->sme_w_tile, w_need * sizeof(float));
+        if (!p) return dmlx_prefill_gemm_run_q4_g64(g, x, w, s, b, y, M, N, K, 0);
+        g->sme_w_tile = p;
+        g->sme_w_cap = w_need;
+    }
+    if (y_need > g->sme_y_cap) {
+        float *p = (float *)realloc(g->sme_y_tile, y_need * sizeof(float));
+        if (!p) return dmlx_prefill_gemm_run_q4_g64(g, x, w, s, b, y, M, N, K, 0);
+        g->sme_y_tile = p;
+        g->sme_y_cap = y_need;
+    }
+
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [g->queue commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        int rc = dmlx_prefill_gemm_encode_q4_g64_strided(
+            g, (__bridge void *)enc,
+            x->mtl_buf, 0, w->mtl_buf, 0, s->mtl_buf, 0, b->mtl_buf, 0, y->mtl_buf, 0,
+            M, n_gpu, K, N, 0
+        );
+        [enc endEncoding];
+        if (rc != 0) return rc;
+        [cb commit];
+
+        dmlx_sme_bf16_to_f32_buf((const uint16_t *)x_ptr, g->sme_x_f32, x_need);
+        int cpu_rc = dmlx_sme_q4_g64_gemm_cols_to_bf16(
+            g->sme_x_f32,
+            (const uint32_t *)w_ptr,
+            (const uint16_t *)s_ptr,
+            (const uint16_t *)b_ptr,
+            g->sme_w_tile,
+            g->sme_y_tile,
+            (uint16_t *)y_ptr,
+            (int32_t)M,
+            (int32_t)N,
+            (int32_t)K,
+            (int32_t)n_gpu,
+            (int32_t)n_cpu,
+            tile_n
+        );
+        [cb waitUntilCompleted];
+        if (cpu_rc != 0) return -4;
         return cb.error ? -3 : 0;
     }
 }

@@ -14,6 +14,12 @@ extern "C" {
 #endif
 
 typedef struct DmlxVitAne DmlxVitAne;
+typedef struct DmlxVitAneMlp DmlxVitAneMlp;
+
+enum {
+    DMLX_VIT_ANE_ACT_GELU_TANH = 0,
+    DMLX_VIT_ANE_ACT_SILU = 1,
+};
 
 // Chip-generation ANE execution modes:
 //   0: M1 / M2 (Mode 0)
@@ -45,6 +51,34 @@ int dmlx_vit_ane_linear_f32(
     const void *w_raw,
     int w_is_bf16,
     const void *bias_opt,
+    float *out_f32,
+    uint32_t M,
+    int add_residual
+);
+
+// Creates a fused resident ANE MIL 1.3 MLP subgraph:
+//   y = fc2(act(fc1(x) + b1)) + b2 (+ residual)
+// keeping the [intermediate_dim, bucket_rows] activation entirely inside ANE SRAM
+// (halving IOSurface round-trips and ANE dispatches vs separate fc1/fc2 calls).
+DmlxVitAneMlp *dmlx_vit_ane_mlp_create(
+    uint32_t hidden_dim,
+    uint32_t inter_dim,
+    uint32_t bucket_rows,
+    int act_kind,
+    int chip_mode
+);
+
+void dmlx_vit_ane_mlp_destroy(DmlxVitAneMlp *ctx);
+
+int dmlx_vit_ane_mlp_f32(
+    DmlxVitAneMlp *ctx,
+    const float *x_f32,
+    const void *w1_raw,
+    int w1_is_bf16,
+    const void *b1_opt,
+    const void *w2_raw,
+    int w2_is_bf16,
+    const void *b2_opt,
     float *out_f32,
     uint32_t M,
     int add_residual

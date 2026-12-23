@@ -79,6 +79,35 @@ int dmlx_prefill_gemm_encode_gather_q4_g64(
     int32_t out_is_f32
 );
 
+// Encode into an existing MTLComputeCommandEncoder with explicit output row stride
+// (enables concurrent Metal GPU + CPU SME column-split into a shared Y[M, y_stride] buffer).
+int dmlx_prefill_gemm_encode_q4_g64_strided(
+    DmlxPrefillGemm *g,
+    void *mtl_compute_enc,
+    void *x_buf, size_t x_off,
+    void *w_buf, size_t w_off,
+    void *s_buf, size_t s_off,
+    void *b_buf, size_t b_off,
+    void *y_buf, size_t y_off,
+    uint32_t M, uint32_t N, uint32_t K,
+    uint32_t y_stride,
+    int32_t out_is_f32
+);
+
+// Concurrent Metal GPU + CPU Accelerate (SME/AMX) column-split Q4_G64 BF16 prefill GEMM.
+// Splits N along a 64-col boundary: Metal computes [0, N_gpu) asynchronously while
+// CPU SME computes [N_gpu, N) directly into Y[M, N] in unified memory.
+int dmlx_prefill_gemm_run_q4_g64_hybrid(
+    DmlxPrefillGemm *g,
+    const DmlxBuf *x,
+    const DmlxBuf *w,
+    const DmlxBuf *s,
+    const DmlxBuf *b,
+    const DmlxBuf *y,
+    uint32_t M, uint32_t N, uint32_t K,
+    float cpu_ratio
+);
+
 // Standalone synchronous helpers (for unit tests & benchmarks).
 int dmlx_prefill_gemm_run_q4_g64(
     DmlxPrefillGemm *g,
