@@ -259,14 +259,16 @@ def bench_model(bin_path: str, model_path: str, port: int, max_tokens: int) -> d
             r1, r2 = f1.result(), f2.result()
         wall = time.perf_counter() - t0
         tot_toks = r1["completion_tokens"] + r2["completion_tokens"]
+        pure_dec_agg = round(r1["decode_tps"] + r2["decode_tps"], 1)
         out["b2_temp07"] = {
             "wall_s": round(wall, 3),
             "tokens": tot_toks,
             "agg_tps": round(tot_toks / max(wall, 1e-4), 1),
+            "pure_dec_agg_tps": pure_dec_agg,
         }
         print(
-            f"[{model_name}] b2_temp07: agg={out['b2_temp07']['agg_tps']:.1f} tok/s "
-            f"(toks={tot_toks}, wall={wall:.2f}s)",
+            f"[{model_name}] b2_temp07: wall_agg={out['b2_temp07']['agg_tps']:.1f} tok/s "
+            f"pure_dec_agg={pure_dec_agg:.1f} tok/s (toks={tot_toks}, wall={wall:.2f}s)",
             flush=True,
         )
         return out
