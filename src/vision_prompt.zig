@@ -9,14 +9,10 @@
 /// produce concatenated tower features/blocks plus model-native prompt blocks,
 /// and (for the CLI) assemble + tokenize the chat-template prompt.
 const std = @import("std");
+const HostTensor = @import("host_tensor.zig").HostTensor;
 const gpu_lock = @import("gpu_lock.zig");
 const generation = @import("generation.zig");
-const c = @import("mlx").c;
 const tokenizer_mod = @import("tokenizer.zig");
-const shape_mod = @import("mlx").shape;
-const ops = @import("mlx").ops;
-
-const Array = @import("mlx").array.Array;
 
 /// Tower output for a whole request plus the literal prompt block text.
 pub const ProcessedImages = struct {
@@ -31,24 +27,14 @@ pub const ProcessedImages = struct {
     }
 };
 
-fn retainArray(src: Array) !Array {
-    var dst = c.c.mlx_array_new();
-    errdefer _ = c.c.mlx_array_free(dst);
-    try c.check(c.c.mlx_array_set(&dst, src.inner));
-    return .{ .inner = dst };
-}
-
-/// Content-addressed LRU cache of single-image ViT outputs in Unified Memory.
-/// Retains the same MLX ArrayDesc via `mlx_array_set`, so once the engine thread
-/// materializes the feature tensor, subsequent cache hits reuse the UMA buffer
-/// with zero copy and zero ViT compute.
+/// Content-addressed LRU cache of single-image ViT outputs.
 pub const VisionFeatureCache = struct {
     pub const default_capacity: usize = 4;
 
     const Entry = struct {
         hash: u64,
         byte_len: usize,
-        features: Array,
+        features: HostTensor,
         blocks: [][3]i32,
         blocks_text: []u8,
         n_pads: usize,
@@ -94,7 +80,7 @@ pub const VisionFeatureCache = struct {
     }
 
     fn cloneEntry(allocator: std.mem.Allocator, e: *const Entry) !LookupOut {
-        var feats = try retainArray(e.features);
+        const feats = e.features.retain();
         errdefer feats.deinit();
         const blocks = try allocator.dupe([3]i32, e.blocks);
         errdefer allocator.free(blocks);
@@ -114,7 +100,7 @@ pub const VisionFeatureCache = struct {
             try self.entries.append(allocator, existing);
             return;
         }
-        var feats = try retainArray(proc.data.features);
+        const feats = proc.data.features.retain();
         errdefer feats.deinit();
         const blocks = try allocator.dupe([3]i32, proc.data.blocks);
         errdefer allocator.free(blocks);
@@ -138,7 +124,6 @@ pub const VisionFeatureCache = struct {
     pub fn getOrEncode(
         self: *VisionFeatureCache,
         allocator: std.mem.Allocator,
-        ctx: ops.EagerContext,
         vops: *const generation.VisionOps,
         vops_ctx: *anyopaque,
         img_bytes: []const u8,
@@ -151,7 +136,7 @@ pub const VisionFeatureCache = struct {
         }
         const vt0 = std.c.mach_absolute_time() * 125 / 3;
         const imgs = [_]generation.VisionImage{.{ .bytes = img_bytes }};
-        var proc = try processImages(allocator, ctx, vops, vops_ctx, &imgs);
+        var proc = try processImages(allocator, vops, vops_ctx, &imgs);
         errdefer proc.deinit(allocator);
         const encode_ms = @as(f64, @floatFromInt((std.c.mach_absolute_time() * 125 / 3) - vt0)) / 1e6;
         self.put(allocator, hash, img_bytes.len, &proc) catch |err| {
@@ -171,7 +156,6 @@ pub const VisionFeatureCache = struct {
     pub fn preEncode(
         self: *VisionFeatureCache,
         allocator: std.mem.Allocator,
-        ctx: ops.EagerContext,
         vops: *const generation.VisionOps,
         vops_ctx: *anyopaque,
         img_bytes: []const u8,
@@ -179,14 +163,11 @@ pub const VisionFeatureCache = struct {
         const hash = keyHash(img_bytes);
         if (self.findIndex(hash, img_bytes.len) != null) return;
         const imgs = [_]generation.VisionImage{.{ .bytes = img_bytes }};
-        var proc = processImages(allocator, ctx, vops, vops_ctx, &imgs) catch |err| {
+        var proc = processImages(allocator, vops, vops_ctx, &imgs) catch |err| {
             std.log.debug("[VisionFeatureCache] eager pre-encode skipped: {}", .{err});
             return;
         };
         defer proc.deinit(allocator);
-        proc.data.features.eval() catch |err| {
-            std.log.debug("[VisionFeatureCache] eager ViT eval skipped: {}", .{err});
-        };
         self.put(allocator, hash, img_bytes.len, &proc) catch |err| {
             std.log.debug("[VisionFeatureCache] eager cache put skipped: {}", .{err});
         };
@@ -229,7 +210,6 @@ pub fn validateImageBudget(image_count: usize, total_tokens: usize) !void {
 /// concatenated features/blocks plus the literal vision block text.
 pub fn processImages(
     allocator: std.mem.Allocator,
-    ctx: ops.EagerContext,
     vops: *const generation.VisionOps,
     vops_ctx: *anyopaque,
     images: []const generation.VisionImage,
@@ -260,16 +240,15 @@ pub fn processImages(
     }
 
     // Concatenate features in prompt order; collect blocks.
-    var features: Array = undefined;
+    var features: HostTensor = undefined;
     if (outs.len == 1) {
         features = outs[0].features;
         n_done = 0; // ownership moved
     } else {
-        const arrs = try allocator.alloc(Array, outs.len);
+        const arrs = try allocator.alloc(HostTensor, outs.len);
         defer allocator.free(arrs);
         for (outs, 0..) |*o, i| arrs[i] = o.features;
-        features = try shape_mod.concatenateAxis(ctx, arrs, 0);
-        // Individual arrays stay owned by outs and are freed by the defer.
+        features = try HostTensor.concatAxis0(allocator, arrs);
     }
     errdefer features.deinit();
 
@@ -325,7 +304,6 @@ pub const VisionPromptOut = struct {
 /// (vision blocks first, then the text) + chat template + tokenize.
 pub fn build(
     allocator: std.mem.Allocator,
-    ctx: ops.EagerContext,
     chat_template: *tokenizer_mod.ChatTemplate,
     tok: tokenizer_mod.TokenizerStrategy,
     vops: *const generation.VisionOps,
@@ -335,7 +313,7 @@ pub fn build(
     images: []const generation.VisionImage,
     image_token_id: u32,
 ) !VisionPromptOut {
-    var proc = try processImages(allocator, ctx, vops, vops_ctx, images);
+    var proc = try processImages(allocator, vops, vops_ctx, images);
     defer allocator.free(proc.blocks_text);
     errdefer proc.data.deinit(allocator);
 
@@ -400,17 +378,14 @@ test "vision prompt: over-budget request is inspected before any tower forward" 
             return error.TestUnexpectedResult;
         }
 
-        fn prefill(opaque_ctx: *anyopaque, ids: []const u32, data: generation.VisionData) anyerror!Array {
+        fn prefill(opaque_ctx: *anyopaque, ids: []const u32, data: generation.VisionData) anyerror!HostTensor {
             _ = opaque_ctx;
             _ = ids;
             _ = data;
             return error.TestUnexpectedResult;
         }
     };
-    c.initErrorHandler();
     const allocator = std.testing.allocator;
-    const ctx = ops.EagerContext.init(allocator);
-    defer ctx.deinit();
     var mock = Mock{};
     const vops = generation.VisionOps{
         .image_token_id = 200054,
@@ -420,7 +395,7 @@ test "vision prompt: over-budget request is inspected before any tower forward" 
         .prefill = Mock.prefill,
     };
     const images = [_]generation.VisionImage{ .{ .bytes = "a" }, .{ .bytes = "b" }, .{ .bytes = "c" } };
-    try std.testing.expectError(error.ImageBudgetExceeded, processImages(allocator, ctx, &vops, &mock, &images));
+    try std.testing.expectError(error.ImageBudgetExceeded, processImages(allocator, &vops, &mock, &images));
     try std.testing.expectEqual(@as(usize, 3), mock.inspect_calls);
     try std.testing.expectEqual(@as(usize, 0), mock.process_calls);
 }
@@ -431,17 +406,15 @@ test "vision prompt: request identity follows the images and their order" {
             return .{ .block = .{ 1, 1, 1 }, .n_pads = 1 };
         }
         fn process(_: *anyopaque, image: generation.VisionImage) anyerror!generation.VisionImageOut {
-            const features = try Array.zeros(std.testing.allocator, &.{ 1, 4 }, .float32);
+            const zeros = [_]f32{ 0, 0, 0, 0 };
+            const features = try HostTensor.fromData(std.testing.allocator, f32, &zeros, &.{ 1, 4 });
             return .{ .features = features, .block = .{ 1, 1, 1 }, .n_pads = 1, .identity = image.bytes[0] - '0' };
         }
-        fn prefill(_: *anyopaque, _: []const u32, _: generation.VisionData) anyerror!Array {
+        fn prefill(_: *anyopaque, _: []const u32, _: generation.VisionData) anyerror!HostTensor {
             return error.TestUnexpectedResult;
         }
     };
-    c.initErrorHandler();
     const allocator = std.testing.allocator;
-    const ctx = ops.EagerContext.init(allocator);
-    defer ctx.deinit();
     var mock: u8 = 0;
     const vops = generation.VisionOps{
         .image_token_id = 200054,
@@ -458,7 +431,7 @@ test "vision prompt: request identity follows the images and their order" {
     };
     var ids: [orders.len]u64 = undefined;
     for (&orders, &ids) |*images, *id| {
-        var proc = try processImages(allocator, ctx, &vops, &mock, images);
+        var proc = try processImages(allocator, &vops, &mock, images);
         defer proc.deinit(allocator);
         id.* = proc.data.identity;
     }
@@ -482,15 +455,15 @@ test "validatePadCount: matches and mismatch" {
 }
 
 test "VisionFeatureCache retains arrays zero-copy and evicts LRU entries" {
-    c.initErrorHandler();
     const allocator = std.testing.allocator;
     var cache = VisionFeatureCache{};
     defer cache.deinit(allocator);
 
+    const zeros = [_]f32{0} ** 8;
     for (0..(VisionFeatureCache.default_capacity + 1)) |i| {
         var key_buf: [16]u8 = undefined;
         const key = std.fmt.bufPrint(&key_buf, "frame-{d}", .{i}) catch unreachable;
-        const feats = try Array.zeros(allocator, &.{ 2, 4 }, .float32);
+        const feats = try HostTensor.fromData(allocator, f32, &zeros, &.{ 2, 4 });
         const blocks = try allocator.dupe([3]i32, &.{.{ 1, 1, 2 }});
         const blocks_text = try allocator.dupe(u8, "<|image_pad|>");
         var proc = ProcessedImages{

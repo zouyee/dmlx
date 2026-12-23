@@ -9,17 +9,12 @@
 /// Re-exports all server sub-modules. Use `server.start()` to launch.
 const std = @import("std");
 const root = @import("root.zig");
-const c = @import("mlx").c;
-const ops = @import("mlx").ops;
 const memory_mod = @import("memory.zig");
 const scheduler_mod = @import("scheduler.zig");
-const kvcache = @import("kvcache.zig");
 const engine = @import("engine/root.zig");
 const native_engine_mod = @import("native_engine.zig");
 const unistd_c = @cImport(@cInclude("unistd.h"));
 const setenv_c = @cImport(@cInclude("stdlib.h"));
-
-const EagerContext = ops.EagerContext;
 
 pub const config = @import("server/config.zig");
 pub const state = @import("server/state.zig");
@@ -83,32 +78,7 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
     installSignalHandlers();
     std.log.info("Signal handlers installed (SIGTERM, SIGINT)", .{});
 
-    // Eagerly initialize speculative drafter BEFORE accepting HTTP connections
-    // so `/health` only reports ready once the drafter is loaded and Request 1
-    // does not stall in the request queue waiting on drafter init / Metal JIT.
-    var speculative_active = server_state.speculative_active;
-    if (!server_state.is_native and !speculative_active) {
-        if (server_state.speculative_mtp) |n_drafts| {
-            if (n_drafts > 0) {
-                if (server_state.vtable.mtp) |ops_mtp| {
-                    const enabled = ops_mtp.enable(server_state.vtable.ptr, n_drafts) catch |err| blk: {
-                        std.log.warn("Startup speculative drafter preload failed ({}); falling back to plain decode", .{err});
-                        break :blk false;
-                    };
-                    if (enabled) {
-                        speculative_active = true;
-                        server_state.speculative_active = true;
-                    } else {
-                        // Clear auto-enabled depth so subsequent requests do not
-                        // repeatedly re-probe a missing drafter.
-                        server_state.speculative_mtp = null;
-                    }
-                } else {
-                    server_state.speculative_mtp = null;
-                }
-            }
-        }
-    }
+    const speculative_active = server_state.speculative_active;
 
     // Print a concise human-readable ready banner with copyable next steps.
     std.debug.print(
@@ -148,68 +118,27 @@ pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConf
     _ = io.async(warmupFromPromptDump, .{ allocator, io, server_config.port });
 
     if (server_state.is_native) {
-        // ------------------------------------------------------------------
-        // Native (MLX-free) engine loop
-        // ------------------------------------------------------------------
-        std.log.info("Native mode: starting native engine loop", .{});
+        std.log.info("Native DSV4 mode: starting native engine loop", .{});
         nativeEngineLoop(&server_state);
     } else {
-        // ------------------------------------------------------------------
-        // MLX engine loop (LEGACY — kept for non-DSV4 models and reference
-        // comparisons. The native MLX-free engine is the default for DSV4;
-        // this path is reached only via --mlx. Not performance-maintained.)
-        // ------------------------------------------------------------------
-        std.log.info("MLX (legacy) mode: starting MLX engine loop", .{});
-        const mc = server_state.vtable.config;
+        std.log.info("Native Metal mode: starting engine loop", .{});
         _ = memory_mod.autoMaxKvSize;
-        const clamped_max_seq = 8192;
 
         const engine_config = engine.EngineConfig{
             .allocator = allocator,
             .io = io,
             .request_queue = &server_state.request_queue,
             .model = server_state.vtable,
-            .ctx = server_state.ctx,
-            .stream = server_state.stream,
             .tokenizer = server_state.tokenizer_strategy,
-            .config_content = null,
-            .layer_config = kvcache.LayerConfig{
-                .batch_size = 1,
-                .num_heads = mc.num_kv_heads,
-                .num_kv_heads = mc.num_kv_heads,
-                .head_dim = mc.head_dim,
-                .max_seq_len = clamped_max_seq,
-                .dtype = if (server_state.vtable.realtime != null) .bfloat16 else .float32,
-            },
-            .num_layers = mc.num_layers,
-            .vtable_serial = server_state.vtable_serial,
-            .speculative_ngram = server_state.speculative_ngram,
             .speculative_mtp = server_state.speculative_mtp,
             .spec_max_batch = server_state.spec_max_batch,
-            .prefix_cache_max_entries = server_config.prefix_cache_entries,
-            .prefix_cache_max_bytes = server_config.prefix_cache_mb << 20,
             .system_pressure = &server_state.system_pressure,
             .embed_queue = &server_state.embed_queue,
         };
 
         var engine_loop = try engine.EngineLoop.init(engine_config);
         server_state.engine_loop = engine_loop;
-
-        // Metal MoE: init and enable if flag set
-        if (server_config.metal_moe) {
-            const metal = @import("models/metal_moe.zig");
-            if (metal.init()) {
-                metal.setEnabled(true);
-                std.log.info("Metal MoE: enabled", .{});
-            } else {
-                std.log.info("Metal MoE: init failed, using MLX fallback", .{});
-            }
-        }
-
-        // Warmup: generate tokens to force backbone page-in before accepting connections.
         engine_loop.warmupBackbone();
-
-        // Run the engine loop on the main thread (current fiber).
         engineLoopRun(&engine_loop);
     }
 

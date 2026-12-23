@@ -7,18 +7,11 @@
 //! CLI interactive chat subcommand for all supported model families.
 
 const std = @import("std");
-const build_options = @import("build_options");
 const root = @import("../root.zig");
-const c = @import("mlx").c;
 const memory = @import("../memory.zig");
 const cli_flags = @import("../cli_flags.zig");
-const safetensors_reader = @import("mlx").safetensors_reader;
-const quantize_mod = @import("mlx").quantize;
 const catalog = @import("../catalog.zig");
 const tui = @import("../tui.zig");
-
-const Array = root.Array;
-const EagerContext = root.EagerContext;
 
 pub const ChatCommand = struct {
     model_path: []const u8,
@@ -164,25 +157,6 @@ pub fn parseChatArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !
 pub fn runChat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand) !void {
     std.log.info("Loading model from {s}...", .{cmd.model_path});
 
-    const stream: c.c.mlx_stream = if (build_options.enable_mlx) blk: {
-        const s = c.c.mlx_default_gpu_stream_new();
-        _ = c.c.mlx_set_default_stream(s);
-        var stream_idx: c_int = -1;
-        _ = c.c.mlx_stream_get_index(&stream_idx, s);
-        std.log.info("[CLI] Default GPU stream index: {d}", .{stream_idx});
-        break :blk s;
-    } else .{ .ctx = null };
-    const ctx = EagerContext.initWithStream(allocator, .{ .inner = stream });
-    defer {
-        if (build_options.enable_mlx) {
-            const cpu_stream = c.c.mlx_default_cpu_stream_new();
-            _ = c.c.mlx_set_default_stream(cpu_stream);
-            _ = c.c.mlx_stream_free(cpu_stream);
-            ctx.deinit();
-        }
-    }
-
-    // 1. Load config and detect model type
     const config_path = try std.fs.path.join(allocator, &[_][]const u8{ cmd.model_path, "config.json" });
     defer allocator.free(config_path);
 
@@ -191,34 +165,16 @@ pub fn runChat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand) !void
 
     const model_type = detectModelType(config_content);
 
-    if (!build_options.enable_mlx) {
-        if (std.mem.eql(u8, model_type, "qwen4_moe")) {
-            try runVTableChat(allocator, io, cmd, ctx, stream, config_content, "Qwen4MoeForConditionalGeneration", 248046);
-        } else if (std.mem.eql(u8, model_type, "qwen3_5")) {
-            try runVTableChat(allocator, io, cmd, ctx, stream, config_content, "Qwen3_5ForConditionalGeneration", 248046);
-        } else if (std.mem.eql(u8, model_type, "qwen3_omni_moe")) {
-            try runVTableChat(allocator, io, cmd, ctx, stream, config_content, "Qwen3OmniMoeForConditionalGeneration", 151645);
-        } else if (std.mem.eql(u8, model_type, "inkling2_loop")) {
-            try runVTableChat(allocator, io, cmd, ctx, stream, config_content, "Inkling2LoopForConditionalGeneration", 200006);
-        } else if (std.mem.eql(u8, model_type, "muse_glimmer")) {
-            try runVTableChat(allocator, io, cmd, ctx, stream, config_content, "MuseGlimmerForConditionalGeneration", 151645);
-        } else {
-            std.log.err("Model type '{s}' requires legacy MLX build (`zig build -Denable_mlx=true`)", .{model_type});
-            return error.MlxDisabled;
-        }
-        return;
-    }
-
     if (std.mem.eql(u8, model_type, "qwen3_5")) {
-        try runVTableChat(allocator, io, cmd, ctx, stream, config_content, "Qwen3_5ForConditionalGeneration", 248046);
+        try runVTableChat(allocator, io, cmd, config_content, "Qwen3_5ForConditionalGeneration", 248046);
     } else if (std.mem.eql(u8, model_type, "qwen4_moe")) {
-        try runVTableChat(allocator, io, cmd, ctx, stream, config_content, "Qwen4MoeForConditionalGeneration", 248046);
+        try runVTableChat(allocator, io, cmd, config_content, "Qwen4MoeForConditionalGeneration", 248046);
     } else if (std.mem.eql(u8, model_type, "qwen3_omni_moe")) {
-        try runVTableChat(allocator, io, cmd, ctx, stream, config_content, "Qwen3OmniMoeForConditionalGeneration", 151645);
+        try runVTableChat(allocator, io, cmd, config_content, "Qwen3OmniMoeForConditionalGeneration", 151645);
     } else if (std.mem.eql(u8, model_type, "muse_glimmer")) {
-        try runVTableChat(allocator, io, cmd, ctx, stream, config_content, "MuseGlimmerForConditionalGeneration", 151645);
+        try runVTableChat(allocator, io, cmd, config_content, "MuseGlimmerForConditionalGeneration", 200008);
     } else if (std.mem.eql(u8, model_type, "inkling2_loop")) {
-        try runVTableChat(allocator, io, cmd, ctx, stream, config_content, "Inkling2LoopForConditionalGeneration", 200006);
+        try runVTableChat(allocator, io, cmd, config_content, "Inkling2LoopForConditionalGeneration", 200006);
     } else {
         std.log.err("Unsupported model_type: {s}", .{model_type});
         return error.UnsupportedArchitecture;
@@ -385,8 +341,6 @@ fn runVTableChat(
     allocator: std.mem.Allocator,
     io: std.Io,
     cmd: ChatCommand,
-    ctx: EagerContext,
-    stream: c.c.mlx_stream,
     config_content: []const u8,
     arch_name: []const u8,
     eos_token_id: u32,
@@ -399,32 +353,11 @@ fn runVTableChat(
     const tokenizer = tokenizer_backend.asStrategy();
 
     const loader = try root.model_registry.getLoader(arch_name);
-    var vtable = try loader(allocator, config_content, cmd.model_path, ctx, stream, io, .{});
+    var vtable = try loader(allocator, config_content, cmd.model_path, io, .{});
     defer vtable.deinit(vtable.ptr, allocator);
     configureVTableLifecycle(&vtable, io);
 
-    const internal_cache = if (vtable.lifecycle) |lc| lc.internal_cache else false;
-    var caches: []root.kvcache.KVCacheStrategy = &.{};
-    var caches_inited: usize = 0;
-    defer if (caches.len > 0) {
-        for (caches[0..caches_inited]) |cache| cache.deinit(allocator);
-        allocator.free(caches);
-    };
-    if (build_options.enable_mlx and !internal_cache) {
-        const layer_config = root.kvcache.LayerConfig{
-            .batch_size = 1,
-            .num_heads = vtable.config.num_kv_heads,
-            .num_kv_heads = vtable.config.num_kv_heads,
-            .head_dim = vtable.config.head_dim,
-            .max_seq_len = 8192,
-            .dtype = .bfloat16,
-        };
-        caches = try allocator.alloc(root.kvcache.KVCacheStrategy, vtable.config.num_layers);
-        for (0..vtable.config.num_layers) |i| {
-            caches[i] = try root.kvcache.createStandard(allocator, layer_config, stream);
-            caches_inited += 1;
-        }
-    }
+    const nd = vtable.native_decode orelse return error.NativeDecodeUnavailable;
 
     var chat_template = detectChatTemplate(allocator, config_content);
     var prompt_tokens: []u32 = undefined;
@@ -449,26 +382,49 @@ fn runVTableChat(
         (if (lc.stop_tokens.len > 0) lc.stop_tokens else &fallback_stop)
     else
         &fallback_stop;
-    const gen_config = root.generation.GenerateConfig{
-        .max_tokens = cmd.max_tokens,
-        .temperature = cmd.temperature orelse 0.8,
-        .top_k = cmd.top_k,
-        .top_p = cmd.top_p,
-        .stop_tokens = effective_stops,
-        .seed = seed,
-    };
+    const temp = cmd.temperature orelse 0.8;
+    const greedy = temp <= 0.0;
+
+    var sampler = root.sampling.SamplerConfig.init(seed);
+    sampler.temperature = temp;
+    sampler.top_k = cmd.top_k;
+    sampler.top_p = cmd.top_p;
+
+    const vocab = vtable.config.vocab_size;
+    const logits_buf: ?[]f32 = if (!greedy) try allocator.alloc(f32, vocab) else null;
+    defer if (logits_buf) |lb| allocator.free(lb);
+
+    var generated = std.ArrayList(u32).empty;
+    defer generated.deinit(allocator);
 
     const t0 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
-    const new_tokens = try root.generation.generate(
-        vtable,
-        prompt_tokens,
-        gen_config,
-        caches,
-        ctx,
-    );
-    defer allocator.free(new_tokens);
+    try nd.reset(vtable.ptr);
+    var next_tok = try nd.forward(vtable.ptr, prompt_tokens, logits_buf);
+    if (!greedy) {
+        const lt = try root.HostTensor.fromData(allocator, f32, logits_buf.?, &.{@intCast(vocab)});
+        defer lt.deinit();
+        var res = try sampler.sample(lt, allocator);
+        defer res.deinit(allocator);
+        next_tok = res.token;
+    }
+
+    while (generated.items.len < cmd.max_tokens) {
+        if (root.generation.isStopToken(next_tok, effective_stops)) break;
+        try generated.append(allocator, next_tok);
+        if (generated.items.len >= cmd.max_tokens) break;
+        const one = [_]u32{next_tok};
+        next_tok = try nd.forward(vtable.ptr, &one, logits_buf);
+        if (!greedy) {
+            const lt = try root.HostTensor.fromData(allocator, f32, logits_buf.?, &.{@intCast(vocab)});
+            defer lt.deinit();
+            var res = try sampler.sample(lt, allocator);
+            defer res.deinit(allocator);
+            next_tok = res.token;
+        }
+    }
     const elapsed_ms = @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t0)) / 1e6;
 
+    const new_tokens = generated.items;
     const output_text = try tokenizer.decode(new_tokens, allocator);
     defer allocator.free(output_text);
     const tps = if (elapsed_ms > 0) @as(f64, @floatFromInt(new_tokens.len)) / (elapsed_ms / 1000.0) else 0;

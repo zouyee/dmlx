@@ -14,12 +14,6 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
-const c = @import("mlx").c;
-const array_mod = @import("mlx").array;
-const ops = @import("mlx").ops;
-
-const Array = array_mod.Array;
-const EagerContext = ops.EagerContext;
 
 extern fn stbi_info_from_memory(buffer: [*c]const u8, len: c_int, x: *c_int, y: *c_int, comp: *c_int) c_int;
 extern fn stbi_load_from_memory(buffer: [*c]const u8, len: c_int, x: *c_int, y: *c_int, channels_in_file: *c_int, desired_channels: c_int) [*c]u8;
@@ -59,16 +53,6 @@ fn effectiveMaxPixels() i64 {
     if (tls_max_pixels_override) |v| return @max(MIN_PIXELS, v);
     return MAX_PIXELS;
 }
-
-pub const PreprocessOut = struct {
-    pixels: Array, // [grid_h*grid_w, 3*2*16*16] bf16 (t duplicated)
-    grid_thw: [3]i32, // [1, h/16, w/16]
-    n_image_pad: usize, // (h/32)*(w/32)
-
-    pub fn deinit(self: *PreprocessOut) void {
-        self.pixels.deinit();
-    }
-};
 
 /// Python round(): round half to even (NOT Zig's @round, which is half-away).
 fn pyRound(x: f64) i64 {
@@ -205,33 +189,6 @@ pub fn preprocessImageBytesCpu(allocator: std.mem.Allocator, bytes: []const u8) 
     };
 }
 
-fn preprocessRgb(allocator: std.mem.Allocator, ctx: EagerContext, rgb: []const u8, h: usize, w: usize) !PreprocessOut {
-    const size = try smartResize(@intCast(h), @intCast(w), @intCast(PATCH * MERGE), MIN_PIXELS, effectiveMaxPixels());
-    const rh: usize = @intCast(size[0]);
-    const rw: usize = @intCast(size[1]);
-
-    const norm = try allocator.alloc(f32, rh * rw * 3);
-    defer allocator.free(norm);
-    resizeBilinearNormalized(rgb, h, w, norm, rh, rw);
-
-    const gh = rh / PATCH;
-    const gw = rw / PATCH;
-    const n_patches = gh * gw; // grid_t = 1
-    const row_dim = 3 * TEMPORAL_PATCH * PATCH * PATCH;
-    const flat = try allocator.alloc(f32, n_patches * row_dim);
-    defer allocator.free(flat);
-    patchifyNorm(norm, rh, rw, flat);
-
-    const pixels_f32 = try Array.fromData(allocator, f32, flat, &[_]i32{ @intCast(n_patches), @intCast(row_dim) });
-    defer pixels_f32.deinit();
-    const pixels = try ops.astype(ctx, pixels_f32, .bfloat16);
-    return .{
-        .pixels = pixels,
-        .grid_thw = .{ 1, @intCast(gh), @intCast(gw) },
-        .n_image_pad = (gh / MERGE) * (gw / MERGE),
-    };
-}
-
 pub const DecodedRgb = struct {
     pixels: []u8,
     width: usize,
@@ -281,12 +238,6 @@ pub fn decodeRgbBytes(bytes: []const u8) !DecodedRgb {
     };
 }
 
-pub fn preprocessImageBytes(allocator: std.mem.Allocator, ctx: EagerContext, bytes: []const u8) !PreprocessOut {
-    var decoded = try decodeRgbBytes(bytes);
-    defer decoded.deinit();
-    return preprocessRgb(allocator, ctx, decoded.pixels, decoded.height, decoded.width);
-}
-
 pub const ImageGeometry = struct {
     grid_thw: [3]i32,
     n_image_pad: usize,
@@ -330,12 +281,6 @@ pub fn inspectImageFile(allocator: std.mem.Allocator, path: []const u8) !ImageGe
     return inspectImageBytes(bytes);
 }
 
-pub fn preprocessImageFile(allocator: std.mem.Allocator, ctx: EagerContext, path: []const u8) !PreprocessOut {
-    const bytes = try readFileBytes(allocator, path);
-    defer allocator.free(bytes);
-    return preprocessImageBytes(allocator, ctx, bytes);
-}
-
 // ============================================================
 // Tests
 // ============================================================
@@ -355,46 +300,23 @@ test "smartResize matches reference cases" {
     try std.testing.expectError(error.AspectRatioTooExtreme, smartResize(32, 6500 * 32, 32, MIN_PIXELS, MAX_PIXELS));
 }
 
-test "preprocessImageFile: 64x96 PNG fixture end-to-end" {
-    c.initErrorHandler();
+test "preprocessImageBytesCpu: 64x96 PNG fixture end-to-end" {
     const allocator = std.testing.allocator;
-    const ctx = EagerContext.init(allocator);
-    defer ctx.deinit();
-
-    var out = try preprocessImageFile(allocator, ctx, "tests/fixtures/qwen38_test_64x96.png");
-    defer out.deinit();
-
-    try std.testing.expectEqual([3]i32{ 1, 14, 20 }, out.grid_thw);
-    try std.testing.expectEqual(@as(usize, 70), out.n_image_pad);
-    try std.testing.expectEqual(@as(i32, 280), out.pixels.shape()[0]);
-    try std.testing.expectEqual(@as(i32, 3 * 2 * 16 * 16), out.pixels.shape()[1]);
-
-    const as_f32 = try ops.astype(ctx, out.pixels, .float32);
-    defer as_f32.deinit();
-    try as_f32.eval();
-    const data = try as_f32.dataSlice(f32);
-    var sum: f64 = 0;
-    for (data) |v| sum += v;
-    const mean = sum / @as(f64, @floatFromInt(data.len));
-    // Expected: PIL bilinear resize + normalize on the same fixture, computed
-    // from tests/fixtures/qwen38_test_64x96.png via the reference pipeline
-    // (bicubic reference gives -0.0036874; bilinear gives -0.0034153).
-    try std.testing.expectApproxEqAbs(@as(f64, -0.0034153075), mean, 1e-3);
-}
-
-test "preprocessImageBytes: same result as file path" {
-    c.initErrorHandler();
-    const allocator = std.testing.allocator;
-    const ctx = EagerContext.init(allocator);
-    defer ctx.deinit();
-
     const bytes = try readFileBytes(allocator, "tests/fixtures/qwen38_test_64x96.png");
     defer allocator.free(bytes);
 
-    var out = try preprocessImageBytes(allocator, ctx, bytes);
-    defer out.deinit();
+    var out = try preprocessImageBytesCpu(allocator, bytes);
+    defer out.deinit(allocator);
+
     try std.testing.expectEqual([3]i32{ 1, 14, 20 }, out.grid_thw);
     try std.testing.expectEqual(@as(usize, 70), out.n_image_pad);
+    try std.testing.expectEqual(@as(usize, 280), out.n_patches);
+    try std.testing.expectEqual(@as(usize, 3 * 2 * 16 * 16), out.row_dim);
+
+    var sum: f64 = 0;
+    for (out.pixels_f32) |v| sum += v;
+    const mean = sum / @as(f64, @floatFromInt(out.pixels_f32.len));
+    try std.testing.expectApproxEqAbs(@as(f64, -0.0034153075), mean, 1e-3);
 
     const geom = try inspectImageBytes(bytes);
     try std.testing.expectEqual(out.grid_thw, geom.grid_thw);

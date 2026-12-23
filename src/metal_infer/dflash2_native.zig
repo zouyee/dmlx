@@ -8,14 +8,7 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
-const c = @import("mlx").c;
-const array_mod = @import("mlx").array;
-const ops = @import("mlx").ops;
-const shape_mod = @import("mlx").shape;
 const q38_nv = @import("qwen38_verify.zig");
-
-const Array = array_mod.Array;
-const EagerContext = ops.EagerContext;
 
 pub const DFlash2ConvDesc = extern struct {
     base_kernel_bf16: q38_nv.Qwen38TensorView,
@@ -259,45 +252,6 @@ pub extern "c" fn dflash2_native_dspine_draft_front_pair(
     vocab_split: i32,
     max_nodes: i32,
 ) c_int;
-
-pub fn q4ViewFromMtpLinear(w: Array, scales_opt: ?Array, biases_opt: ?Array) !q38_nv.Qwen38Q4View {
-    return qViewFromMtpLinear(w, scales_opt, biases_opt, 4);
-}
-
-pub fn qViewFromMtpLinear(w: Array, scales_opt: ?Array, biases_opt: ?Array, bits: u8) !q38_nv.Qwen38Q4View {
-    const scales = scales_opt orelse return error.NotQuantized;
-    const biases = biases_opt orelse return error.NotQuantized;
-    try w.eval();
-    try scales.eval();
-    try biases.eval();
-    const sh = w.shape();
-    if (sh.len != 2) return error.InvalidShape;
-    const elems_per_u32: i32 = @divExact(@as(i32, 32), @as(i32, bits));
-    return .{
-        .w = try q38_nv.tensorView(w),
-        .scales = try q38_nv.tensorView(scales),
-        .biases = try q38_nv.tensorView(biases),
-        .k = sh[1] * elems_per_u32,
-        .n = sh[0],
-    };
-}
-
-pub fn ensureContigBf16View(ctx: EagerContext, a: Array, keep: *std.ArrayList(Array)) !q38_nv.Qwen38TensorView {
-    if (a.dtype() == .bfloat16) {
-        const cont = try shape_mod.contiguous(ctx, a);
-        errdefer cont.deinit();
-        try cont.eval();
-        try keep.append(ctx.allocator, cont);
-        return q38_nv.tensorView(cont);
-    }
-    const cast = try ops.astype(ctx, a, .bfloat16);
-    defer cast.deinit();
-    const cont = try shape_mod.contiguous(ctx, cast);
-    errdefer cont.deinit();
-    try cont.eval();
-    try keep.append(ctx.allocator, cont);
-    return q38_nv.tensorView(cont);
-}
 
 pub inline fn bf16ToF32(bits: u16) f32 {
     return @bitCast(@as(u32, bits) << 16);

@@ -5,19 +5,14 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
-const array_mod = @import("mlx").array;
-const ops = @import("mlx").ops;
+const HostTensor = @import("../../host_tensor.zig").HostTensor;
 const generation = @import("../../generation.zig");
-const kvcache = @import("../../kvcache.zig");
 const inkling2_vit_native = @import("../../vision/inkling2_vit_native.zig");
 const inkling2_preprocess = @import("../../vision/inkling2_preprocess.zig");
 const native_st = @import("../../native_loader/safetensors.zig");
 const gpu_lock = @import("../../gpu_lock.zig");
 const native_runner_mod = @import("native_runner.zig");
 
-const Array = array_mod.Array;
-const EagerContext = ops.EagerContext;
-const KVCacheStrategy = kvcache.KVCacheStrategy;
 const pthread = @cImport(@cInclude("pthread.h"));
 const posix = @cImport(@cInclude("unistd.h"));
 const drafter_companion_dir = "Inkling-2-Mini-DFlash2";
@@ -64,7 +59,6 @@ const inkling2_native_decode_ops = generation.NativeDecodeOps{
 
 const inkling2_native_only_lifecycle = generation.LifecycleOps{
     .internal_cache = true,
-    .mlx_free = true,
     .configureKvQuant = &Inkling2NativeOnlyAdapter.configureKvQuantFn,
     .configureSpeculative = &Inkling2NativeOnlyAdapter.configureSpeculativeNative,
 };
@@ -122,18 +116,17 @@ const Inkling2NativeOnlyAdapter = struct {
         const feats_f32 = try vit.forward(pp.pixels_f32, gh, gw);
         defer self.allocator.free(feats_f32);
         const h_text: i32 = @intCast(self.runner.cfg.hidden_size);
-        const features = try Array.fromData(self.allocator, f32, feats_f32, &.{ @intCast(pp.n_image_pad), h_text });
+        const features = try HostTensor.fromData(self.allocator, f32, feats_f32, &.{ @intCast(pp.n_image_pad), h_text });
         errdefer features.deinit();
         return .{ .features = features, .block = pp.grid_thw, .n_pads = pp.n_image_pad, .identity = std.hash.Wyhash.hash(0, bytes) | 1 };
     }
 
-    fn visionPrefillNative(raw: *anyopaque, ids: []const u32, vision: generation.VisionData) anyerror!Array {
+    fn visionPrefillNative(raw: *anyopaque, ids: []const u32, vision: generation.VisionData) anyerror!HostTensor {
         const self: *Inkling2NativeOnlyAdapter = @ptrCast(@alignCast(raw));
         // Lock ordering: always acquire `gpu_lock` outside `self.mu` to match `vision_prompt.processImages`.
         const vis_f32: []f32 = blk_vis: {
             gpu_lock.lock();
             defer gpu_lock.unlock();
-            try vision.features.eval();
             break :blk_vis try self.allocator.dupe(f32, try vision.features.dataSlice(f32));
         };
         defer self.allocator.free(vis_f32);
@@ -147,9 +140,7 @@ const Inkling2NativeOnlyAdapter = struct {
             try self.runner.reset();
             _ = try self.runner.forwardTokensWithVision(ids, self.runner.cfg.image_token_id, vis_f32, logits_f32);
         }
-        gpu_lock.lock();
-        defer gpu_lock.unlock();
-        return Array.fromData(self.allocator, f32, logits_f32, &.{ 1, 1, @intCast(vocab) });
+        return HostTensor.fromData(self.allocator, f32, logits_f32, &.{ 1, 1, @intCast(vocab) });
     }
 
     fn configureKvQuantFn(raw: *anyopaque, bits: u8, group_size: usize) void {
@@ -262,10 +253,6 @@ const Inkling2NativeOnlyAdapter = struct {
         return true;
     }
 
-    fn forwardCompat(_: *anyopaque, _: Array, _: ?Array, _: ?[]KVCacheStrategy) anyerror!Array {
-        return error.NativeDecodeOnly;
-    }
-
     fn deinitFn(raw: *anyopaque, allocator: std.mem.Allocator) void {
         const self: *Inkling2NativeOnlyAdapter = @ptrCast(@alignCast(raw));
         if (self.vit) |v| v.deinit();
@@ -279,56 +266,51 @@ const Inkling2NativeOnlyAdapter = struct {
 pub fn load(
     allocator: std.mem.Allocator,
     model_path: []const u8,
-    ctx: EagerContext,
     io: std.Io,
 ) !generation.ModelVTable {
-    _ = ctx;
-    {
-        const cfg_path = try std.fs.path.join(allocator, &.{ model_path, "config.json" });
-        defer allocator.free(cfg_path);
-        const cfg_bytes = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, allocator, .limited(8 * 1024 * 1024));
-        defer allocator.free(cfg_bytes);
-        const runner = try native_runner_mod.Inkling2NativeRunner.init(allocator, cfg_bytes, model_path);
-        errdefer runner.deinit();
-        const na = try allocator.create(Inkling2NativeOnlyAdapter);
-        errdefer allocator.destroy(na);
-        const owned_path = try allocator.dupe(u8, model_path);
-        errdefer allocator.free(owned_path);
-        const vision_available = try hasVisionTower(allocator, model_path);
-        na.* = .{
-            .runner = runner,
-            .model_path = owned_path,
-            .allocator = allocator,
-            .mu = undefined,
-            .vision_ops = .{
-                .image_token_id = runner.cfg.image_token_id,
-                .block_format = .inkling2,
-                .inspectImage = &Inkling2NativeOnlyAdapter.visionInspectNative,
-                .processImage = &Inkling2NativeOnlyAdapter.visionProcessNative,
-                .prefill = &Inkling2NativeOnlyAdapter.visionPrefillNative,
-            },
-        };
-        _ = pthread.pthread_mutex_init(&na.mu, null);
-        std.log.info("[inkling2] Zero-MLX native Metal mode loaded (allocated={d} MiB, budget={d} MiB, native_vit={})", .{
-            runner.rt.allocatedBytes() >> 20,
-            runner.rt.budgetBytes() >> 20,
-            vision_available,
-        });
-        return .{
-            .forward = &Inkling2NativeOnlyAdapter.forwardCompat,
-            .native_decode = &inkling2_native_decode_ops,
-            .lifecycle = &inkling2_native_only_lifecycle,
-            .vision = if (vision_available) &na.vision_ops else null,
-            .deinit = &Inkling2NativeOnlyAdapter.deinitFn,
-            .config = .{
-                .num_layers = runner.cfg.num_hidden_layers,
-                .num_kv_heads = runner.cfg.num_key_value_heads,
-                .head_dim = runner.cfg.head_dim,
-                .vocab_size = runner.cfg.unpadded_vocab_size,
-                .hidden_size = runner.cfg.hidden_size,
-                .compress_ratios = &.{},
-            },
-            .ptr = na,
-        };
-    }
+    const cfg_path = try std.fs.path.join(allocator, &.{ model_path, "config.json" });
+    defer allocator.free(cfg_path);
+    const cfg_bytes = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, allocator, .limited(8 * 1024 * 1024));
+    defer allocator.free(cfg_bytes);
+    const runner = try native_runner_mod.Inkling2NativeRunner.init(allocator, cfg_bytes, model_path);
+    errdefer runner.deinit();
+    const na = try allocator.create(Inkling2NativeOnlyAdapter);
+    errdefer allocator.destroy(na);
+    const owned_path = try allocator.dupe(u8, model_path);
+    errdefer allocator.free(owned_path);
+    const vision_available = try hasVisionTower(allocator, model_path);
+    na.* = .{
+        .runner = runner,
+        .model_path = owned_path,
+        .allocator = allocator,
+        .mu = undefined,
+        .vision_ops = .{
+            .image_token_id = runner.cfg.image_token_id,
+            .block_format = .inkling2,
+            .inspectImage = &Inkling2NativeOnlyAdapter.visionInspectNative,
+            .processImage = &Inkling2NativeOnlyAdapter.visionProcessNative,
+            .prefill = &Inkling2NativeOnlyAdapter.visionPrefillNative,
+        },
+    };
+    _ = pthread.pthread_mutex_init(&na.mu, null);
+    std.log.info("[inkling2] Native Metal mode loaded (allocated={d} MiB, budget={d} MiB, native_vit={})", .{
+        runner.rt.allocatedBytes() >> 20,
+        runner.rt.budgetBytes() >> 20,
+        vision_available,
+    });
+    return .{
+        .native_decode = &inkling2_native_decode_ops,
+        .lifecycle = &inkling2_native_only_lifecycle,
+        .vision = if (vision_available) &na.vision_ops else null,
+        .deinit = &Inkling2NativeOnlyAdapter.deinitFn,
+        .config = .{
+            .num_layers = runner.cfg.num_hidden_layers,
+            .num_kv_heads = runner.cfg.num_key_value_heads,
+            .head_dim = runner.cfg.head_dim,
+            .vocab_size = runner.cfg.unpadded_vocab_size,
+            .hidden_size = runner.cfg.hidden_size,
+            .compress_ratios = &.{},
+        },
+        .ptr = na,
+    };
 }

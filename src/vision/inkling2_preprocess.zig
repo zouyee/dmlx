@@ -5,12 +5,6 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
-const c = @import("mlx").c;
-const array_mod = @import("mlx").array;
-const ops = @import("mlx").ops;
-
-const Array = array_mod.Array;
-const EagerContext = ops.EagerContext;
 
 extern fn stbi_load_from_memory(buffer: [*c]const u8, len: c_int, x: *c_int, y: *c_int, channels_in_file: *c_int, desired_channels: c_int) [*c]u8;
 extern fn stbi_info_from_memory(buffer: [*c]const u8, len: c_int, x: *c_int, y: *c_int, channels_in_file: *c_int) c_int;
@@ -24,16 +18,6 @@ pub const cell_size: usize = patch_size * merge_size;
 pub const patch_width: usize = 3 * patch_size * patch_size;
 pub const max_image_tokens: usize = 1024;
 const max_image_file_bytes: usize = 64 * 1024 * 1024;
-
-pub const PreprocessOut = struct {
-    pixels: Array,
-    grid_thw: [3]i32,
-    n_image_pad: usize,
-
-    pub fn deinit(self: *PreprocessOut) void {
-        self.pixels.deinit();
-    }
-};
 
 fn compositeAlpha(color: u8, alpha: u8, background: u8) u8 {
     return @intCast((@as(u32, color) * alpha + @as(u32, background) * (255 - alpha) + 127) / 255);
@@ -110,18 +94,6 @@ fn preprocessRgbaCpu(allocator: std.mem.Allocator, rgba: []const u8, h: usize, w
     };
 }
 
-fn preprocessRgba(allocator: std.mem.Allocator, ctx: EagerContext, rgba: []const u8, h: usize, w: usize) !PreprocessOut {
-    var cpu = try preprocessRgbaCpu(allocator, rgba, h, w);
-    defer cpu.deinit(allocator);
-    const pixels_f32 = try Array.fromData(allocator, f32, cpu.pixels_f32, &.{ @intCast(cpu.n_patches), @intCast(patch_width) });
-    defer pixels_f32.deinit();
-    return .{
-        .pixels = try ops.astype(ctx, pixels_f32, .bfloat16),
-        .grid_thw = cpu.grid_thw,
-        .n_image_pad = cpu.n_image_pad,
-    };
-}
-
 pub fn preprocessImageBytesCpu(allocator: std.mem.Allocator, bytes: []const u8) !CpuPreprocessOut {
     var x: c_int = 0;
     var y: c_int = 0;
@@ -146,32 +118,6 @@ pub fn preprocessImageBytesCpu(allocator: std.mem.Allocator, bytes: []const u8) 
     const w: usize = @intCast(x);
     const h: usize = @intCast(y);
     return preprocessRgbaCpu(allocator, rgba[0 .. w * h * 4], h, w);
-}
-
-pub fn preprocessImageBytes(allocator: std.mem.Allocator, ctx: EagerContext, bytes: []const u8) !PreprocessOut {
-    var x: c_int = 0;
-    var y: c_int = 0;
-    var channels: c_int = 0;
-    const len: c_int = std.math.cast(c_int, bytes.len) orelse return error.ImageTooLarge;
-    if (stbi_info_from_memory(bytes.ptr, len, &x, &y, &channels) == 0) {
-        if (dmlx_imageio_image_info(bytes.ptr, bytes.len, &x, &y) == 0) return error.ImageDecodeFailed;
-    }
-    if (x <= 0 or y <= 0) return error.InvalidImageDimensions;
-    try validateImageDimensions(@intCast(x), @intCast(y));
-    const data = stbi_load_from_memory(bytes.ptr, len, &x, &y, &channels, 4);
-    if (data != null) {
-        defer stbi_image_free(data);
-        if (x <= 0 or y <= 0) return error.InvalidImageDimensions;
-        const w: usize = @intCast(x);
-        const h: usize = @intCast(y);
-        return preprocessRgba(allocator, ctx, data[0 .. w * h * 4], h, w);
-    }
-    const rgba = dmlx_imageio_decode_rgba(bytes.ptr, bytes.len, &x, &y) orelse return error.ImageDecodeFailed;
-    defer std.c.free(rgba);
-    if (x <= 0 or y <= 0) return error.InvalidImageDimensions;
-    const w: usize = @intCast(x);
-    const h: usize = @intCast(y);
-    return preprocessRgba(allocator, ctx, rgba[0 .. w * h * 4], h, w);
 }
 
 pub fn readFileBytes(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
@@ -231,17 +177,8 @@ pub fn inspectImageFile(allocator: std.mem.Allocator, path: []const u8) !ImageGe
     return inspectImageBytes(bytes);
 }
 
-pub fn preprocessImageFile(allocator: std.mem.Allocator, ctx: EagerContext, path: []const u8) !PreprocessOut {
-    const bytes = try readFileBytes(allocator, path);
-    defer allocator.free(bytes);
-    return preprocessImageBytes(allocator, ctx, bytes);
-}
-
 test "Inkling2 preprocess: padding, token geometry, and merge order" {
-    c.initErrorHandler();
     const allocator = std.testing.allocator;
-    const ctx = EagerContext.init(allocator);
-    defer ctx.deinit();
 
     const rgba = try allocator.alloc(u8, 41 * 4);
     defer allocator.free(rgba);
@@ -250,16 +187,12 @@ test "Inkling2 preprocess: padding, token geometry, and merge order" {
     rgba[40 * 4] = 255;
     rgba[40 * 4 + 1] = 255;
     rgba[40 * 4 + 2] = 255;
-    var out = try preprocessRgba(allocator, ctx, rgba, 1, 41);
-    defer out.deinit();
+    var out = try preprocessRgbaCpu(allocator, rgba, 1, 41);
+    defer out.deinit(allocator);
     try std.testing.expectEqual([3]i32{ 1, 1, 2 }, out.grid_thw);
     try std.testing.expectEqual(@as(usize, 2), out.n_image_pad);
-    try std.testing.expectEqual(@as(i32, 8), out.pixels.shape()[0]);
-    try std.testing.expectEqual(@as(i32, patch_width), out.pixels.shape()[1]);
-    const as_f32 = try ops.astype(ctx, out.pixels, .float32);
-    defer as_f32.deinit();
-    try as_f32.eval();
-    const values = try as_f32.dataSlice(f32);
+    try std.testing.expectEqual(@as(usize, 8), out.n_patches);
+    const values = out.pixels_f32;
     try std.testing.expectApproxEqAbs(@as(f32, -1.0), values[0], 1e-3);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), values[4 * patch_width], 1e-3);
     try std.testing.expectApproxEqAbs(@as(f32, (-1.0 - 127.5) / 127.5), values[4 * patch_width + 3], 1e-3);
@@ -274,12 +207,9 @@ test "Inkling2 preprocess: padding, token geometry, and merge order" {
         quadrants[at + 2] = value;
         quadrants[at + 3] = 255;
     };
-    var merged = try preprocessRgba(allocator, ctx, quadrants, 40, 40);
-    defer merged.deinit();
-    const merged_f32 = try ops.astype(ctx, merged.pixels, .float32);
-    defer merged_f32.deinit();
-    try merged_f32.eval();
-    const merged_values = try merged_f32.dataSlice(f32);
+    var merged = try preprocessRgbaCpu(allocator, quadrants, 40, 40);
+    defer merged.deinit(allocator);
+    const merged_values = merged.pixels_f32;
     for ([_]f32{ 10, 20, 30, 40 }, 0..) |raw, i| {
         try std.testing.expectApproxEqAbs((raw / 255.0 - 0.5) / 0.5, merged_values[i * patch_width], 2e-3);
     }
@@ -293,31 +223,17 @@ test "Inkling2 preprocess: alpha rounding and token budget" {
     try std.testing.expectError(error.ImageTooLarge, validateImageDimensions(40 * 33, 40 * 32));
 }
 
-test "Inkling2 preprocess: bytes and file produce the same grid" {
-    c.initErrorHandler();
+test "Inkling2 preprocess: bytes match header inspection" {
     const allocator = std.testing.allocator;
-    const ctx = EagerContext.init(allocator);
-    defer ctx.deinit();
     const path = "tests/fixtures/qwen38_test_64x96.png";
     const bytes = try readFileBytes(allocator, path);
     defer allocator.free(bytes);
-    var from_bytes = try preprocessImageBytes(allocator, ctx, bytes);
-    defer from_bytes.deinit();
-    var from_file = try preprocessImageFile(allocator, ctx, path);
-    defer from_file.deinit();
+    var from_bytes = try preprocessImageBytesCpu(allocator, bytes);
+    defer from_bytes.deinit(allocator);
     try std.testing.expectEqual([3]i32{ 1, 2, 3 }, from_bytes.grid_thw);
-    try std.testing.expectEqual(from_bytes.grid_thw, from_file.grid_thw);
     try std.testing.expectEqual(@as(usize, 6), from_bytes.n_image_pad);
 
     const geom = try inspectImageBytes(bytes);
     try std.testing.expectEqual(from_bytes.grid_thw, geom.grid_thw);
     try std.testing.expectEqual(from_bytes.n_image_pad, geom.n_image_pad);
-    try std.testing.expectEqual(from_bytes.pixels.shape()[0], from_file.pixels.shape()[0]);
-    const bytes_f32 = try ops.astype(ctx, from_bytes.pixels, .float32);
-    defer bytes_f32.deinit();
-    const file_f32 = try ops.astype(ctx, from_file.pixels, .float32);
-    defer file_f32.deinit();
-    try bytes_f32.eval();
-    try file_f32.eval();
-    try std.testing.expectEqualSlices(f32, try bytes_f32.dataSlice(f32), try file_f32.dataSlice(f32));
 }

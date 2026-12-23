@@ -9,7 +9,6 @@
 #
 # Environment variables:
 #   MODEL_PATH        — Path to DeepSeek V4 model (default: ~/models/DeepSeek-V4-Flash-4bit)
-#   MLX_PREFIX        — Path to mlx-c installation (optional)
 #   MAX_TTFT_MS       — TTFT threshold for benchmark (default: 500)
 #   MAX_ITL_MS        — ITL threshold for benchmark (default: 150)
 
@@ -25,14 +24,6 @@ CLI         := $(PROJECT_DIR)/zig-out/bin/dmlx
 
 # Build options
 ZIG_BUILD_OPTS := -Doptimize=ReleaseFast
-
-# Metal stability (required for DeepSeek V4 on Apple Silicon)
-export MLX_METAL_FAST_SYNCH := 1
-# mlx-c prefix (now managed by mlx-zig dependency; use MLX_C_PREFIX env var)
-export MLX_C_PREFIX ?= $(shell pkg-config --variable=prefix mlxc 2>/dev/null)
-ifdef MLX_PREFIX
-	export MLX_C_PREFIX := $(MLX_PREFIX)
-endif
 
 # ------------------------------------------------------------------
 # Build

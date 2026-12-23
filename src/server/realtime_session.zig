@@ -16,7 +16,7 @@ const vision_prompt = @import("../vision_prompt.zig");
 const vad_mod = @import("../audio/vad.zig");
 const controls_mod = @import("realtime_controls.zig");
 const qwen38_preprocess = @import("../vision/qwen38_preprocess.zig");
-const Array = @import("mlx").array.Array;
+const HostTensor = @import("../host_tensor.zig").HostTensor;
 
 const ServerState = state_mod.ServerState;
 
@@ -431,7 +431,7 @@ pub const RealtimeSession = struct {
         return .{
             .model_name = state.model_name,
             .has_vision = state.vtable.vision != null or (if (state.vtable.realtime) |r| r.supports_vision else false),
-            .has_incremental = if (state.vtable.mtp) |m| m.appendText != null else has_rt,
+            .has_incremental = has_rt,
             .audio_output = self.audio_output,
             .voice = self.voice,
             .context_budget = self.context_budget,
@@ -441,8 +441,7 @@ pub const RealtimeSession = struct {
     }
 
     pub fn hasIsolatedSlot(state: *const ServerState) bool {
-        if (state.vtable.realtime != null) return true;
-        return if (state.vtable.mtp) |m| m.selectSessionSlot != null else false;
+        return state.vtable.realtime != null;
     }
 
     pub fn kvOwnedBySession(self: *const RealtimeSession, state: *const ServerState) bool {
@@ -481,9 +480,6 @@ test "realtime vision cache retains encoded image handle and resets" {
     const allocator = std.testing.allocator;
     const TestImg = struct { n_pads: usize };
     const TestOps = struct {
-        fn dummyBind(_: *anyopaque, s: @import("mlx").c.c.mlx_stream) @import("mlx").c.c.mlx_stream {
-            return s;
-        }
         fn dummyCreate(_: *anyopaque, _: std.mem.Allocator, _: u64) anyerror!generation.RealtimeSessionHandle {
             return error.NotImplemented;
         }
@@ -511,13 +507,13 @@ test "realtime vision cache retains encoded image handle and resets" {
             const img: *TestImg = @ptrCast(@alignCast(h));
             alloc.destroy(img);
         }
-        fn dummyEncodeAudio(_: generation.RealtimeSessionHandle, _: []const u8, _: u32) anyerror!Array {
+        fn dummyEncodeAudio(_: generation.RealtimeSessionHandle, _: []const u8, _: u32) anyerror!HostTensor {
             return error.NotImplemented;
         }
         fn dummyRunTurn(
             _: generation.RealtimeSessionHandle,
             _: []const u32,
-            _: ?Array,
+            _: ?HostTensor,
             _: []const generation.RealtimeImageHandle,
             _: bool,
             _: generation.RealtimeTurnCallbacks,
@@ -527,7 +523,6 @@ test "realtime vision cache retains encoded image handle and resets" {
     };
     const ops = generation.RealtimeOps{
         .backend_name = "test",
-        .bindStream = &TestOps.dummyBind,
         .createSession = &TestOps.dummyCreate,
         .destroySession = &TestOps.dummyDestroy,
         .resetConversation = &TestOps.dummyReset,

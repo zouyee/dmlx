@@ -33,8 +33,7 @@ DeepSeek V4 native path and its memory constraints.
 
 ## If the user wants to DEVELOP dmlx
 
-- Build: `zig build -Doptimize=ReleaseFast` (Zig 0.16+, `mlx-c` via pkg-config
-  or `MLX_C_PREFIX`). Binary: `zig-out/bin/dmlx`.
+- Build: `zig build -Doptimize=ReleaseFast` (Zig 0.16+, pure native Metal + ANE, zero external ML runtime). Binary: `zig-out/bin/dmlx`.
 - Test: `make test`. Metal kernel changes also need
   `bash scripts/run_kernel_tests.sh` and `bash scripts/run_mla_attention_test.sh`.
 - Benchmarks: `make benchmark` (requires local models). Attach raw artifacts

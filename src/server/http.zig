@@ -7,7 +7,6 @@
 /// HTTP request handling.
 const std = @import("std");
 const root = @import("../root.zig");
-const c = @import("mlx").c;
 const memory_mod = @import("../memory.zig");
 const engine = @import("../engine/root.zig");
 const dynamic_buffer_mod = @import("../engine/dynamic_buffer.zig");

@@ -13,16 +13,9 @@
 ///   dmlx benchmark --model <path>
 ///   dmlx convert --from gguf --to safetensors --input model.gguf --output model.safetensors
 const std = @import("std");
-const build_options = @import("build_options");
 const root = @import("root.zig");
-const c = @import("mlx").c;
 const memory = @import("memory.zig");
 const cli_flags = @import("cli_flags.zig");
-const safetensors_reader = @import("mlx").safetensors_reader;
-const quantize_mod = @import("mlx").quantize;
-
-const Array = root.Array;
-const EagerContext = root.EagerContext;
 
 const benchmark_mod = @import("benchmark.zig");
 const catalog = @import("catalog.zig");
@@ -86,12 +79,11 @@ const ServerCommand = struct {
     mlock_backbone: bool = false, // Lock backbone weights in RAM (prevents OS eviction, reduces cold-start latency)
     prefix_cache_entries: usize = 16, // Number of prefix cache entries (0 = disabled)
     prefix_cache_mb: usize = 4096, // Prefix state snapshot budget in MiB (0 = disabled)
-    mlx_cache_limit_mb: ?usize = null, // MLX buffer cache limit in MiB
     expert_packed_dir: ?[]const u8 = null, // Path to packed_experts/ for Flash-MoE parallel pread
     expert_parallel: usize = 6, // Number of parallel pread threads (Flash-MoE mode)
-    metal_moe: bool = false, // Use Metal MoE kernels instead of MLX switch_mlp
+    metal_moe: bool = false, // Use Metal MoE kernels
     metal_full: bool = false, // Full-metal engine (attention + mHC + MoE in engine.c)
-    native: bool = true, // MLX-free native engine (default; --mlx forces legacy MLX path)
+    native: bool = true, // Native Metal engine
     dspark_dir: ?[]const u8 = null, // DSpark Markov Head weights dir (speculative decoding)
     distributed: bool = false,
 };
@@ -101,16 +93,6 @@ pub fn main(init: std.process.Init) !void {
     const allocator = std.heap.c_allocator;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-
-    if (build_options.enable_mlx) {
-        // Register the MLX error handler early so C++ exceptions are captured
-        // as contextual error messages rather than causing crashes.
-        c.initErrorHandler();
-
-        // Set default device to GPU (Metal) for all MLX operations.
-        const gpu_dev = c.c.mlx_device_new_type(c.c.MLX_GPU, 0);
-        try c.check(c.c.mlx_set_default_device(gpu_dev));
-    }
 
     if (args.len < 2) {
         printUsage();
@@ -140,10 +122,6 @@ pub fn main(init: std.process.Init) !void {
         cmd.model_path = resolved;
         try runChat(allocator, init.io, cmd);
     } else if (std.mem.eql(u8, command, "convert")) {
-        if (!build_options.enable_mlx) {
-            std.log.err("`dmlx convert` requires legacy MLX support; rebuild with: zig build -Denable_mlx=true", .{});
-            return error.MlxDisabled;
-        }
         const cmd = try parseConvertArgs(allocator, args[2..]);
         defer {
             allocator.free(cmd.input_path);
@@ -235,7 +213,6 @@ pub fn main(init: std.process.Init) !void {
             .mlock_backbone = cmd.mlock_backbone,
             .prefix_cache_entries = cmd.prefix_cache_entries,
             .prefix_cache_mb = cmd.prefix_cache_mb,
-            .mlx_cache_limit_mb = cmd.mlx_cache_limit_mb,
             .expert_packed_dir = cmd.expert_packed_dir,
             .expert_parallel = cmd.expert_parallel,
             .metal_moe = cmd.metal_moe,
@@ -245,10 +222,6 @@ pub fn main(init: std.process.Init) !void {
         };
         try root.server.start(allocator, init.io, server_config);
     } else if (std.mem.eql(u8, command, "benchmark")) {
-        if (!build_options.enable_mlx) {
-            std.log.err("`dmlx benchmark` requires legacy MLX support; rebuild with: zig build -Denable_mlx=true", .{});
-            return error.MlxDisabled;
-        }
         var cmd = try parseBenchmarkArgs(allocator, args[2..]);
         defer allocator.free(cmd.model_path);
         const resolved = try catalog.resolveModelArg(allocator, init.io, cmd.model_path);
@@ -486,8 +459,6 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
             cmd.prefix_cache_entries = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, flag, "--prefix-cache-mb")) {
             cmd.prefix_cache_mb = try std.fmt.parseInt(usize, value, 10);
-        } else if (std.mem.eql(u8, flag, "--mlx-cache-limit-mb")) {
-            cmd.mlx_cache_limit_mb = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, flag, "--expert-packed-dir")) {
             cmd.expert_packed_dir = try allocator.dupe(u8, value);
         } else if (std.mem.eql(u8, flag, "--expert-parallel")) {
@@ -498,8 +469,6 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
             cmd.metal_full = true;
         } else if (std.mem.eql(u8, flag, "--native")) {
             cmd.native = true;
-        } else if (std.mem.eql(u8, flag, "--mlx")) {
-            cmd.native = false;
         } else if (std.mem.eql(u8, flag, "--dspark")) {
             cmd.dspark_dir = try allocator.dupe(u8, args[i + 1]);
         } else if (std.mem.eql(u8, flag, "--distributed")) {

@@ -15,58 +15,23 @@
 ///   2. forward pass  — (external) run model on batched input
 ///   3. postprocess() — append tokens, check stop conditions, free blocks
 const std = @import("std");
-const paged = @import("kvcache/paged.zig");
-
-// Re-export the real BlockManager from paged.zig.
-pub const RealBlockManager = paged.BlockManager;
-
-// ---------------------------------------------------------------------------
-// BlockManager — thin wrapper around RealBlockManager for scheduler use.
-// Provides a simplified API that the scheduler and its tests expect.
-// ---------------------------------------------------------------------------
 
 pub const BlockManager = struct {
     total_blocks: usize,
     used_blocks: usize,
-    /// Optional reference to the real block manager for full functionality.
-    real: ?*RealBlockManager,
 
     pub fn init(total_blocks: usize) BlockManager {
         return .{
             .total_blocks = total_blocks,
             .used_blocks = 0,
-            .real = null,
         };
     }
 
-    /// Create a BlockManager backed by a real RealBlockManager.
-    pub fn initWithReal(real_bm: *RealBlockManager) BlockManager {
-        return .{
-            .total_blocks = real_bm.total_blocks,
-            .used_blocks = real_bm.usedCount(),
-            .real = real_bm,
-        };
-    }
-
-    /// Check whether `num_blocks` can be allocated.
     pub fn canAllocate(self: *const BlockManager, num_blocks: usize) bool {
-        if (self.real) |real| {
-            return real.canAllocate(num_blocks);
-        }
         return self.freeCount() >= num_blocks;
     }
 
-    /// Allocate `num_blocks` for a request. Stores block ids in the request's block_ids list.
     pub fn allocateBlocks(self: *BlockManager, allocator: std.mem.Allocator, req: *Request, num_blocks: usize) !void {
-        if (self.real) |real| {
-            const block_ids = try real.allocateBlocks(req.id, num_blocks);
-            defer allocator.free(block_ids);
-            for (block_ids) |bid| {
-                try req.block_ids.append(allocator, bid);
-            }
-            self.used_blocks = real.usedCount();
-            return;
-        }
         if (!self.canAllocate(num_blocks)) return error.InsufficientBlocks;
         for (0..num_blocks) |_| {
             const block_id = self.used_blocks;
@@ -75,14 +40,7 @@ pub const BlockManager = struct {
         }
     }
 
-    /// Free all blocks owned by a request.
     pub fn freeBlocks(self: *BlockManager, req: *Request) void {
-        if (self.real) |real| {
-            real.freeBlocks(req.id);
-            self.used_blocks = real.usedCount();
-            req.block_ids.clearRetainingCapacity();
-            return;
-        }
         const freed = req.block_ids.items.len;
         if (freed <= self.used_blocks) {
             self.used_blocks -= freed;
@@ -93,9 +51,6 @@ pub const BlockManager = struct {
     }
 
     pub fn freeCount(self: *const BlockManager) usize {
-        if (self.real) |real| {
-            return real.freeCount();
-        }
         return self.total_blocks - self.used_blocks;
     }
 };

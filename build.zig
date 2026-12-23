@@ -1,30 +1,5 @@
 const std = @import("std");
 
-/// MLX C++ access used by the ANE split (src/metal_infer/mlx_gpu_stream.cpp).
-fn addMlxGpuStream(b: *std.Build, module: *std.Build.Module) void {
-    const prefix = b.graph.environ_map.get("MLX_C_PREFIX") orelse "/opt/homebrew";
-    const mlx_prefix = b.graph.environ_map.get("MLX_PREFIX") orelse "/opt/homebrew";
-    const inc = b.pathJoin(&.{ prefix, "include" });
-    const metal_cpp = b.pathJoin(&.{ prefix, "include", "metal_cpp" });
-    const mlx_inc = b.pathJoin(&.{ mlx_prefix, "include" });
-    const mlx_metal_cpp = b.pathJoin(&.{ mlx_prefix, "include", "metal_cpp" });
-    module.addCSourceFile(.{
-        .file = b.path("src/metal_infer/mlx_gpu_stream.cpp"),
-        .flags = &.{
-            "-std=c++20",
-            b.fmt("-I{s}", .{inc}),
-            b.fmt("-I{s}", .{metal_cpp}),
-            b.fmt("-I{s}", .{mlx_inc}),
-            b.fmt("-I{s}", .{mlx_metal_cpp}),
-        },
-        .language = .cpp,
-    });
-    module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ prefix, "lib" }) });
-    module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ mlx_prefix, "lib" }) });
-    module.linkSystemLibrary("mlx", .{});
-    module.link_libcpp = true;
-}
-
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -64,31 +39,10 @@ pub fn build(b: *std.Build) void {
         ) catch break :blk "0.4.0-dev";
         break :blk std.mem.trim(u8, out, " \n\r\t");
     };
-    const enable_mlx = b.option(
-        bool,
-        "enable_mlx",
-        "Enable legacy MLX runtime integration (default: false; pure Zero-MLX dmlx binary by default)",
-    ) orelse false;
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", version_string);
-    build_options.addOption(bool, "enable_mlx", enable_mlx);
-    const mlx_enabled_options = b.addOptions();
-    mlx_enabled_options.addOption([]const u8, "version", version_string);
-    mlx_enabled_options.addOption(bool, "enable_mlx", true);
 
     const zig_regex = b.dependency("zig_regex", .{
-        .target = target,
-        .optimize = optimize,
-    });
-
-    // mlx-zig handles mlx-c discovery and linking (only linked when enable_mlx=true or for legacy/test targets)
-    const mlx_z_dep = b.dependency("mlx_z", .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const mlx_z_module = mlx_z_dep.module("mlx");
-    const mlx_disabled_module = b.createModule(.{
-        .root_source_file = b.path("src/mlx_disabled.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -424,27 +378,6 @@ pub fn build(b: *std.Build) void {
     batch_oracle_test_step.dependOn(&run_batch_oracle_test.step);
     batch_oracle_test_step.dependOn(&run_batch_capture_test.step);
 
-    // --- Tokenizer parity harness (real tokenizer.json vs HF golden) ---
-    const tok_parity = b.addExecutable(.{
-        .name = "tokenizer-parity",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/tokenizer_parity.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    tok_parity.root_module.addImport("mlx", mlx_z_module);
-    const run_tok_parity = b.addRunArtifact(tok_parity);
-    if (b.args) |args| {
-        run_tok_parity.addArgs(args);
-    }
-    const run_tok_parity_step = b.step(
-        "run-tokenizer-parity",
-        "Encode golden strings with the real tokenizer.json and diff against HF tokenizers ids",
-    );
-    run_tok_parity_step.dependOn(&run_tok_parity.step);
-
     // --- Wave-5 bounded phase-aware chunk planner table tests (pure Zig) ---
     const native_chunk_planner_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -511,10 +444,8 @@ pub fn build(b: *std.Build) void {
         }),
         .linkage = .static,
     });
-    lib.root_module.addImport("mlx", mlx_z_module);
     lib.root_module.addImport("build_options", build_options.createModule());
     lib.root_module.addImport("regex", zig_regex.module("regex"));
-    if (enable_mlx) b.installArtifact(lib);
 
     // --- Tests ---
     const test_filter = b.option([]const u8, "test-filter", "Filter library unit tests by name substring");
@@ -526,8 +457,7 @@ pub fn build(b: *std.Build) void {
         }),
         .filters = if (test_filter) |f| &.{f} else &.{},
     });
-    lib_tests.root_module.addImport("mlx", mlx_z_module);
-    lib_tests.root_module.addImport("build_options", mlx_enabled_options.createModule());
+    lib_tests.root_module.addImport("build_options", build_options.createModule());
     lib_tests.root_module.addImport("regex", zig_regex.module("regex"));
     // Metal MoE C wrapper — needed for test compilation
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/models/moe_metal_wrapper.c"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
@@ -553,7 +483,6 @@ pub fn build(b: *std.Build) void {
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_prefill_attn.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_gqa_decode.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.linkFramework("IOSurface", .{});
-    addMlxGpuStream(b, lib_tests.root_module);
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mhc.c"), .flags = &.{}, .language = .c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mach_compat.c"), .flags = &.{}, .language = .c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/cpu_sme.c"), .flags = &.{"-std=c11"}, .language = .c });
@@ -606,20 +535,6 @@ pub fn build(b: *std.Build) void {
     run_exact_q4_producer_test.step.dependOn(&run_decode_timeline_test.step);
     run_exact_q4_producer_test.step.dependOn(&run_decode_timeline_disabled_test.step);
 
-    // --- Example ---
-    const example = b.addExecutable(.{
-        .name = "example",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/example.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    example.root_module.addImport("mlx", mlx_z_module);
-    example.root_module.addImport("build_options", build_options.createModule());
-    example.root_module.addImport("regex", zig_regex.module("regex"));
-    if (enable_mlx) b.installArtifact(example);
-
     // --- CLI ---
     const cli = b.addExecutable(.{
         .name = "dmlx",
@@ -630,7 +545,6 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
-    cli.root_module.addImport("mlx", if (enable_mlx) mlx_z_module else mlx_disabled_module);
     cli.root_module.addImport("regex", zig_regex.module("regex"));
     cli.root_module.addImport("build_options", build_options.createModule());
     // Leave room for install_name_tool to rewrite dylib references when packaging.
@@ -721,7 +635,7 @@ pub fn build(b: *std.Build) void {
     native_test_step.dependOn(&run_native_tests.step);
 
     // Metal MoE + Metal inference engine
-    inline for (.{ lib, example, cli }) |target_step| {
+    inline for (.{ lib, cli }) |target_step| {
         target_step.root_module.addCSourceFile(.{
             .file = b.path("src/models/moe_metal_wrapper.c"),
             .flags = &.{"-fobjc-arc"},
@@ -833,9 +747,6 @@ pub fn build(b: *std.Build) void {
             .language = .objective_c,
         });
         target_step.root_module.linkFramework("IOSurface", .{});
-        if (target_step != cli or enable_mlx) {
-            addMlxGpuStream(b, target_step.root_module);
-        }
         target_step.root_module.addCSourceFile(.{
             .file = b.path("src/metal_infer/mhc.c"),
             .flags = &.{},

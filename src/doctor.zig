@@ -153,36 +153,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io) !u8 {
 
     std.debug.print("\n== gpu ==\n", .{});
     if (pf.metal_ok) {
-        report(.pass, "Metal device available ({s})", .{if (@import("build_options").enable_mlx) "Metal + legacy MLX" else "pure Zero-MLX native Metal"});
+        report(.pass, "Metal device available (native Metal + ANE)", .{});
     } else {
-        report(.fail, "Metal is not available — MLX GPU path cannot run", .{});
+        report(.fail, "Metal is not available — GPU inference cannot run", .{});
     }
 
     std.debug.print("\n== runtime ==\n", .{});
-    if (@import("build_options").enable_mlx) {
-        var exe_buf: [4096]u8 = undefined;
-        var exe_size: u32 = exe_buf.len;
-        if (_NSGetExecutablePath(&exe_buf, &exe_size) == 0) {
-            const p = std.mem.sliceTo(exe_buf[0..], 0);
-            const exe_dir = std.fs.path.dirname(p) orelse ".";
-            const bundled = try std.fs.path.join(allocator, &.{ exe_dir, "..", "lib", "libmlxc.dylib" });
-            defer allocator.free(bundled);
-            if (std.Io.Dir.accessAbsolute(io, bundled, .{})) {
-                report(.pass, "bundled mlx runtime: {s}", .{bundled});
-                const metallib = try std.fs.path.join(allocator, &.{ exe_dir, "..", "lib", "mlx.metallib" });
-                defer allocator.free(metallib);
-                if (std.Io.Dir.accessAbsolute(io, metallib, .{})) {
-                    report(.pass, "bundled mlx.metallib present", .{});
-                } else |_| {
-                    report(.fail, "mlx.metallib missing next to bundled libmlx — Metal kernels will fail", .{});
-                }
-            } else |_| {
-                report(.info, "development layout (legacy MLX enabled via -Denable_mlx=true)", .{});
-            }
-        }
-    } else {
-        report(.pass, "pure Zero-MLX native binary (zero libmlx/libmlxc dependency)", .{});
-    }
+    report(.pass, "native Metal + ANE binary (zero external ML runtime dependency)", .{});
 
     std.debug.print("\n== speculative & memory guard ==\n", .{});
     const spec_lim = runtime_config.specMaxBatchSlots(null, 32);

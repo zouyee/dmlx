@@ -5,19 +5,12 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
-const c = @import("mlx").c;
-const array_mod = @import("mlx").array;
-const ops = @import("mlx").ops;
-const kvcache = @import("../../kvcache.zig");
 const generation = @import("../../generation.zig");
 const smelt_config = @import("../common/smelt_config.zig");
 const spec_common = @import("../common/speculative_common.zig");
 const native_runner_mod = @import("native_runner.zig");
 const pthread = @cImport(@cInclude("pthread.h"));
 
-const Array = array_mod.Array;
-const EagerContext = ops.EagerContext;
-const KVCacheStrategy = kvcache.KVCacheStrategy;
 const ModelVTable = generation.ModelVTable;
 
 const Qwen4NativeOnlyAdapter = struct {
@@ -37,17 +30,6 @@ const Qwen4NativeOnlyAdapter = struct {
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
         return self.runner.forwardTokens(tokens, out_logits_f32);
-    }
-
-    fn forwardCompat(raw: *anyopaque, input: Array, _: ?Array, _: ?[]KVCacheStrategy) anyerror!Array {
-        const self: *Qwen4NativeOnlyAdapter = @ptrCast(@alignCast(raw));
-        try input.eval();
-        const ids = try input.dataSlice(u32);
-        const vocab = self.runner.vocabSize();
-        const logits_f32 = try self.allocator.alloc(f32, vocab);
-        defer self.allocator.free(logits_f32);
-        _ = try forwardNative(raw, ids, logits_f32);
-        return Array.fromData(self.allocator, f32, logits_f32, &[_]i32{ 1, 1, @intCast(vocab) });
     }
 
     fn stepSpeculativeNative(raw: *anyopaque, anchor_tok: u32, out_tokens: []u32) anyerror!usize {
@@ -177,7 +159,6 @@ const qwen4_native_decode_ops = generation.NativeDecodeOps{
 
 const qwen4_native_only_lifecycle = generation.LifecycleOps{
     .internal_cache = true,
-    .mlx_free = true,
     .configureSpeculative = &Qwen4NativeOnlyAdapter.configureSpeculativeNative,
     .configureKvQuant = &Qwen4NativeOnlyAdapter.configureKvQuantFn,
 };
@@ -186,45 +167,36 @@ pub fn load(
     allocator: std.mem.Allocator,
     config_json: []const u8,
     model_path: []const u8,
-    ctx: EagerContext,
-    stream: c.c.mlx_stream,
     io: std.Io,
     smelt: smelt_config.SmeltConfig,
 ) anyerror!ModelVTable {
     _ = config_json;
-    _ = ctx;
-    _ = stream;
     _ = io;
     _ = smelt;
-    {
-        const runner = try native_runner_mod.Qwen4NativeRunner.init(allocator, model_path, null);
-        {
-            errdefer runner.deinit();
-            const na = try allocator.create(Qwen4NativeOnlyAdapter);
-            na.* = .{
-                .runner = runner,
-                .allocator = allocator,
-                .mu = undefined,
-            };
-            _ = pthread.pthread_mutex_init(&na.mu, null);
-            std.log.info("[qwen4] Zero-MLX native Metal mode loaded (allocated={d} MiB, budget={d} MiB)", .{
-                runner.rt.allocatedBytes() >> 20,
-                runner.rt.budgetBytes() >> 20,
-            });
-            return .{
-                .forward = &Qwen4NativeOnlyAdapter.forwardCompat,
-                .native_decode = &qwen4_native_decode_ops,
-                .lifecycle = &qwen4_native_only_lifecycle,
-                .deinit = &Qwen4NativeOnlyAdapter.deinitFn,
-                .config = .{
-                    .num_layers = runner.weights.cfg.num_hidden_layers,
-                    .num_kv_heads = runner.weights.cfg.num_key_value_heads,
-                    .head_dim = runner.weights.cfg.head_dim,
-                    .vocab_size = runner.weights.cfg.vocab_size,
-                    .hidden_size = runner.weights.cfg.hidden_size,
-                },
-                .ptr = na,
-            };
-        }
-    }
+    const runner = try native_runner_mod.Qwen4NativeRunner.init(allocator, model_path, null);
+    errdefer runner.deinit();
+    const na = try allocator.create(Qwen4NativeOnlyAdapter);
+    na.* = .{
+        .runner = runner,
+        .allocator = allocator,
+        .mu = undefined,
+    };
+    _ = pthread.pthread_mutex_init(&na.mu, null);
+    std.log.info("[qwen4] Native Metal mode loaded (allocated={d} MiB, budget={d} MiB)", .{
+        runner.rt.allocatedBytes() >> 20,
+        runner.rt.budgetBytes() >> 20,
+    });
+    return .{
+        .native_decode = &qwen4_native_decode_ops,
+        .lifecycle = &qwen4_native_only_lifecycle,
+        .deinit = &Qwen4NativeOnlyAdapter.deinitFn,
+        .config = .{
+            .num_layers = runner.weights.cfg.num_hidden_layers,
+            .num_kv_heads = runner.weights.cfg.num_key_value_heads,
+            .head_dim = runner.weights.cfg.head_dim,
+            .vocab_size = runner.weights.cfg.vocab_size,
+            .hidden_size = runner.weights.cfg.hidden_size,
+        },
+        .ptr = na,
+    };
 }

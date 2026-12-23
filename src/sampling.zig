@@ -12,24 +12,20 @@
 ///   - Logits vector (vocab_size) is small to copy CPU↔GPU
 ///   - Sampling logic is branching-heavy (poor fit for GPU SIMT)
 const std = @import("std");
-const c = @import("mlx").c;
-const array_mod = @import("mlx").array;
-
-const Array = array_mod.Array;
+const HostTensor = @import("host_tensor.zig").HostTensor;
 
 /// Sampler interface — all samplers conform to this signature.
 pub const Sampler = *const fn (
-    logits: Array, // [vocab_size] float32 logits
+    logits: HostTensor, // [vocab_size] float32 logits
     allocator: std.mem.Allocator,
     temperature: f32,
-) error{ MlxError, OutOfMemory }!u32;
+) anyerror!u32;
 
 /// Greedy sampling: always pick the highest logit.
-pub fn greedy(logits: Array, allocator: std.mem.Allocator, temperature: f32) !u32 {
+pub fn greedy(logits: HostTensor, allocator: std.mem.Allocator, temperature: f32) !u32 {
     _ = allocator;
     _ = temperature;
 
-    try logits.eval();
     const data = try logits.dataPtr(f32);
     const vocab_size = logits.size();
 
@@ -45,12 +41,11 @@ pub fn greedy(logits: Array, allocator: std.mem.Allocator, temperature: f32) !u3
 }
 
 /// Temperature scaling + sample.
-pub fn temperatureSample(logits: Array, allocator: std.mem.Allocator, temperature: f32, rand: std.Random) !u32 {
+pub fn temperatureSample(logits: HostTensor, allocator: std.mem.Allocator, temperature: f32, rand: std.Random) !u32 {
     if (temperature <= 0.0) {
         return greedy(logits, allocator, temperature);
     }
 
-    try logits.eval();
     const data = try logits.dataPtr(f32);
     const vocab_size = logits.size();
 
@@ -76,8 +71,7 @@ pub fn temperatureSample(logits: Array, allocator: std.mem.Allocator, temperatur
 }
 
 /// Top-K sampling: keep only k highest-probability tokens, then sample.
-pub fn topKSampler(logits: Array, allocator: std.mem.Allocator, temperature: f32, k: usize, rand: std.Random) !u32 {
-    try logits.eval();
+pub fn topKSampler(logits: HostTensor, allocator: std.mem.Allocator, temperature: f32, k: usize, rand: std.Random) !u32 {
     const data = try logits.dataPtr(f32);
     const vocab_size = logits.size();
     const k_actual = @min(k, vocab_size);
@@ -119,12 +113,11 @@ pub fn topKSampler(logits: Array, allocator: std.mem.Allocator, temperature: f32
 }
 
 /// Top-P (nucleus) sampling: keep tokens with cumulative probability <= p.
-pub fn topPSampler(logits: Array, allocator: std.mem.Allocator, temperature: f32, p: f32, rand: std.Random) !u32 {
+pub fn topPSampler(logits: HostTensor, allocator: std.mem.Allocator, temperature: f32, p: f32, rand: std.Random) !u32 {
     if (p >= 1.0) {
         return temperatureSample(logits, allocator, temperature, rand);
     }
 
-    try logits.eval();
     const data = try logits.dataPtr(f32);
     const vocab_size = logits.size();
 
@@ -183,7 +176,7 @@ pub fn topPSampler(logits: Array, allocator: std.mem.Allocator, temperature: f32
 
 /// Combined Top-K + Top-P sampler (standard practice).
 pub fn topKTopPSampler(
-    logits: Array,
+    logits: HostTensor,
     allocator: std.mem.Allocator,
     temperature: f32,
     k: usize,
@@ -195,7 +188,7 @@ pub fn topKTopPSampler(
 }
 
 fn topKTopPSample(
-    logits: Array,
+    logits: HostTensor,
     allocator: std.mem.Allocator,
     temperature: f32,
     k: usize,
@@ -207,7 +200,6 @@ fn topKTopPSample(
         return .{ .token = try greedy(logits, allocator, temperature), .logprob = 0.0 };
     }
 
-    try logits.eval();
     const data = try logits.dataPtr(f32);
     const vocab_size = logits.size();
 
@@ -474,8 +466,8 @@ pub const SamplerConfig = struct {
         return sampleSorted(scored[0..@min(n, self.top_k)], self.top_p, allocator, self.prng.random(), false);
     }
 
-    pub fn sample(self: *SamplerConfig, logits_in: Array, allocator: std.mem.Allocator) !SampleResult {
-        const masked: ?Array = if (self.token_mask) |mask| try applyTokenMask(logits_in, mask, allocator) else null;
+    pub fn sample(self: *SamplerConfig, logits_in: HostTensor, allocator: std.mem.Allocator) !SampleResult {
+        const masked: ?HostTensor = if (self.token_mask) |mask| try applyTokenMask(logits_in, mask, allocator) else null;
         defer if (masked) |m| m.deinit();
         const logits = masked orelse logits_in;
         // Apply repetition penalty if enabled
@@ -516,8 +508,7 @@ pub const SamplerConfig = struct {
 };
 
 /// Copy of `logits` with every token outside `mask` set to -inf.
-fn applyTokenMask(logits: Array, mask: []const u64, allocator: std.mem.Allocator) !Array {
-    try logits.eval();
+fn applyTokenMask(logits: HostTensor, mask: []const u64, allocator: std.mem.Allocator) !HostTensor {
     const data = try logits.dataPtr(f32);
     const vocab_size = logits.size();
     const out = try allocator.alloc(f32, vocab_size);
@@ -529,13 +520,12 @@ fn applyTokenMask(logits: Array, mask: []const u64, allocator: std.mem.Allocator
         any = any or allowed;
     }
     if (!any) return error.NoAllowedToken;
-    return Array.fromData(allocator, f32, out, &[_]i32{@intCast(vocab_size)});
+    return HostTensor.fromData(allocator, f32, out, &[_]i32{@intCast(vocab_size)});
 }
 /// Apply repetition penalty to logits for tokens that appear in context.
 /// For each token in context_tokens, if its logit is positive, divide by penalty;
 /// if negative, multiply by penalty. This reduces the probability of repeated tokens.
-fn applyRepetitionPenalty(logits: Array, context_tokens: []const u32, penalty: f32, allocator: std.mem.Allocator) !Array {
-    try logits.eval();
+fn applyRepetitionPenalty(logits: HostTensor, context_tokens: []const u32, penalty: f32, allocator: std.mem.Allocator) !HostTensor {
     const data = try logits.dataPtr(f32);
     const vocab_size = logits.size();
 
@@ -561,14 +551,12 @@ fn applyRepetitionPenalty(logits: Array, context_tokens: []const u32, penalty: f
         }
     }
 
-    // Create new Array from penalized logits
-    return Array.fromData(allocator, f32, penalized, &[_]i32{@intCast(vocab_size)});
+    return HostTensor.fromData(allocator, f32, penalized, &[_]i32{@intCast(vocab_size)});
 }
 
 /// Compute the log-probability of a specific token given logits.
-fn computeLogprob(logits: Array, target_token: u32, allocator: std.mem.Allocator) !f32 {
+fn computeLogprob(logits: HostTensor, target_token: u32, allocator: std.mem.Allocator) !f32 {
     _ = allocator;
-    try logits.eval();
     const data = try logits.dataPtr(f32);
     const vocab_size = logits.size();
     if (vocab_size == 0 or target_token >= vocab_size) return -std.math.inf(f32);
@@ -594,9 +582,8 @@ fn computeLogprob(logits: Array, target_token: u32, allocator: std.mem.Allocator
 
 /// Extract the top-K tokens and their log-probabilities from logits in O(N * K).
 /// Caller owns the returned slice and must free with allocator.
-pub fn extractTopLogprobs(logits: Array, k: usize, allocator: std.mem.Allocator) ![]const struct { token: u32, logprob: f32 } {
+pub fn extractTopLogprobs(logits: HostTensor, k: usize, allocator: std.mem.Allocator) ![]const struct { token: u32, logprob: f32 } {
     const Entry = struct { token: u32, logprob: f32 };
-    try logits.eval();
     const data = try logits.dataPtr(f32);
     const vocab_size = logits.size();
     const actual_k = @min(k, vocab_size);
@@ -664,7 +651,7 @@ test "selectTopK: top-k order, stability, NaN skip" {
 }
 test "token_mask restricts greedy and sampled picks to allowed ids" {
     const allocator = std.testing.allocator;
-    const logits = try Array.fromData(allocator, f32, &[_]f32{ 9.0, 1.0, 8.0, 0.5, 7.0 }, &[_]i32{5});
+    const logits = try HostTensor.fromData(allocator, f32, &[_]f32{ 9.0, 1.0, 8.0, 0.5, 7.0 }, &[_]i32{5});
     defer logits.deinit();
     const mask = [_]u64{0b10010};
     var cfg = SamplerConfig.init(7);
@@ -684,7 +671,7 @@ test "token_mask restricts greedy and sampled picks to allowed ids" {
 
 test "sampler sparse draft support preserves sampling and filtered probabilities" {
     const allocator = std.testing.allocator;
-    const logits = try Array.fromData(allocator, f32, &[_]f32{ 4, 3, 2, 1, 0, -1 }, &[_]i32{6});
+    const logits = try HostTensor.fromData(allocator, f32, &[_]f32{ 4, 3, 2, 1, 0, -1 }, &[_]i32{6});
     defer logits.deinit();
 
     var plain = SamplerConfig.init(0x5eed);
@@ -720,7 +707,7 @@ test "sampler sparse draft support preserves sampling and filtered probabilities
 
 test "sampler sparse draft support is null for non-top-k sampling" {
     const allocator = std.testing.allocator;
-    const logits = try Array.fromData(allocator, f32, &[_]f32{ 1, 2, 3 }, &[_]i32{3});
+    const logits = try HostTensor.fromData(allocator, f32, &[_]f32{ 1, 2, 3 }, &[_]i32{3});
     defer logits.deinit();
 
     var sampler = SamplerConfig.init(7);

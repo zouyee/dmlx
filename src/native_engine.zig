@@ -22,8 +22,6 @@ const metal_runtime = @import("metal_infer/metal_runtime.zig");
 const sampling_mod = @import("sampling.zig");
 const dspark_mod = @import("dspark.zig");
 const generation = @import("generation.zig");
-const kvcache = @import("kvcache.zig");
-const Array = @import("mlx").array.Array;
 
 const DIM = 4096;
 const MHC_MULT = 4;
@@ -1208,10 +1206,6 @@ pub const NativeEngine = struct {
         return @intCast(best_idx);
     }
 
-    fn vtableForwardCompat(_: *anyopaque, _: Array, _: ?Array, _: ?[]kvcache.KVCacheStrategy) anyerror!Array {
-        return error.NativeDecodeOnly;
-    }
-
     fn vtableResetNative(raw: *anyopaque) anyerror!void {
         const self: *NativeEngine = @ptrCast(@alignCast(raw));
         self.resetKv();
@@ -1231,16 +1225,12 @@ pub const NativeEngine = struct {
 
     const native_lifecycle_ops = generation.LifecycleOps{
         .internal_cache = true,
-        .mlx_free = true,
     };
 
-    /// Exposes this zero-MLX DeepSeek-V4 engine through the unified `ModelVTable`
-    /// contract (`native_decode` + `lifecycle.mlx_free = true`). Lifetime remains
-    /// owned by the caller (`ServerState.native_engine`).
+    /// Exposes this native DeepSeek-V4 engine through the unified `ModelVTable`
+    /// contract. Lifetime remains owned by the caller (`ServerState.native_engine`).
     pub fn toModelVTable(self: *NativeEngine) generation.ModelVTable {
         return .{
-            .forward = &NativeEngine.vtableForwardCompat,
-            .forwardWithHidden = null,
             .native_decode = &NativeEngine.native_decode_ops,
             .lifecycle = &NativeEngine.native_lifecycle_ops,
             .deinit = &NativeEngine.vtableNoopDeinit,

@@ -43,7 +43,7 @@ All flagship models run on the **Zero-MLX Native Metal + ANE** runtime (`DmlxMet
 | **Qwen3.8-27B-4bit** + DSpine / DFlash2 + ANE | ~17.1–19.4 GB | **56.35 tok/s** *(lossless single)* | **351.7 / 328.4 tok/s** *(2K / 8K)* | **0.15 s** | **62.49 tok/s** *(DSpine)* |
 | **Qwen3-Omni-30B-A3B-4bit** (Native Realtime) | 21.5–22.5 GiB *(flat 100+ turns)* | **90.4 ms** median first-audio | **41.1 ms** barge-in cancel | `WS /v1/realtime` | Audio + Vision + Voice + `<tool_call>` |
 
-> **Project status:** actively developed and regularly benchmarked on the flagship paths above. Other registered model architectures are opt-in compatibility paths (`-Denable_mlx=true`), not equivalent claims of production readiness.
+> **Project status:** actively developed and regularly benchmarked on the 5 flagship native Metal + ANE paths above.
 
 ---
 
@@ -78,8 +78,7 @@ All flagship models run on the **Zero-MLX Native Metal + ANE** runtime (`DmlxMet
 | **Muse-Glimmer-1.5-30B-4bit** + DFlash2 + ANE | Zero-MLX Metal + `BN=16 BM=16` single-read verify + 0-MB Q8 FlashAttention + 2560-tok ANE | 30B dense + vision + long-context coding (**51.6 / 50.6 tok/s** median, edit **74.5**, summary **93.5**) | **Flagship (v0.0.15)** |
 | **Qwen3.8-27B-4bit** + DSpine / DFlash2 / MTP + ANE | Zero-MLX Metal + ANE split + LoRA merge + Hadamard INT8 / SSD KV | 27B dense coding & vision (**56.35 tok/s** single / **62.49 tok/s** pair, `351.7 tok/s` 2K prefill) | **Flagship (v0.0.15)** |
 | **Qwen3-Omni-30B-A3B-4bit** | Zero-MLX single-CB Metal (Thinker + Talker + CodePredictor + NLC Code2Wav) | Local full-duplex Realtime voice + vision + desktop `<tool_call>` (**90.4 ms** first-audio) | **Flagship (v0.0.14)** |
-| **DeepSeek V4 Flash** (284B MoE) | `-Denable_mlx=true` + packed SSD-streamed experts (`NATIVE_SMELT_N=20`) | Running a 284B MoE model within a 48 GB memory budget (`1.24 tok/s`, `20.3 GiB` RSS) | **Opt-in / memory-bounded** |
-| Llama, Mistral, Qwen2/3, Gemma, GLM-4/5, Phi, LLaVA | Opt-in `-Denable_mlx=true` compatibility adapters | Compatibility and development | **Opt-in / legacy** |
+| **DeepSeek V4 Flash** (284B MoE) | Native Metal + packed SSD-streamed experts (`NATIVE_SMELT_N=20`) | Running a 284B MoE model within a 48 GB memory budget (`1.24 tok/s`, `20.3 GiB` RSS) | **Native / memory-bounded** |
 
 ---
 
@@ -139,7 +138,7 @@ cd dmlx
 zig build -Doptimize=ReleaseFast    # binary -> zig-out/bin/dmlx
 ```
 
-No `mlx-c` or Python runtime is required for the default Zero-MLX build. Pass `-Denable_mlx=true` (with `mlx-c` installed) only if you need legacy MLX compatibility adapters.
+No `mlx-c`, `libmlx`, or Python runtime is required — `dmlx` builds as a single self-contained native Metal + ANE binary.
 
 ### Serving specific flagship paths
 

@@ -5,10 +5,7 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
-const c = @import("mlx").c;
-const array_mod = @import("mlx").array;
-const ops = @import("mlx").ops;
-const kvcache = @import("../../kvcache.zig");
+const HostTensor = @import("../../host_tensor.zig").HostTensor;
 const generation = @import("../../generation.zig");
 const qwen38_preprocess = @import("../../vision/qwen38_preprocess.zig");
 pub const config_mod = @import("config.zig");
@@ -19,9 +16,6 @@ const spec_common = @import("../common/speculative_common.zig");
 const gpu_lock = @import("../../gpu_lock.zig");
 const pthread = @cImport(@cInclude("pthread.h"));
 
-const Array = array_mod.Array;
-const EagerContext = ops.EagerContext;
-const KVCacheStrategy = kvcache.KVCacheStrategy;
 const ModelVTable = generation.ModelVTable;
 const ModelConfig = generation.ModelConfig;
 const VisionOps = generation.VisionOps;
@@ -75,26 +69,6 @@ const MuseGlimmerNativeOnlyAdapter = struct {
             self.runner.cfg,
         );
         return self.vision orelse error.VisionModelNotLoaded;
-    }
-
-    fn forwardCompat(
-        ptr: *anyopaque,
-        input: Array,
-        mask: ?Array,
-        caches: ?[]KVCacheStrategy,
-    ) anyerror!Array {
-        _ = mask;
-        _ = caches;
-        const self: *MuseGlimmerNativeOnlyAdapter = @ptrCast(@alignCast(ptr));
-        _ = pthread.pthread_mutex_lock(&self.mu);
-        defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        try input.eval();
-        const ids = try input.dataSlice(u32);
-        const vocab = self.runner.cfg.text.vocab_size;
-        const logits_f32 = try self.allocator.alloc(f32, vocab);
-        defer self.allocator.free(logits_f32);
-        _ = try self.runner.forwardTokens(ids, logits_f32);
-        return Array.fromData(self.allocator, f32, logits_f32, &.{ 1, 1, @intCast(vocab) });
     }
 
     fn nativeForwardTokens(ptr: *anyopaque, tokens: []const u32, out_logits_f32: ?[]f32) anyerror!u32 {
@@ -302,7 +276,7 @@ const MuseGlimmerNativeOnlyAdapter = struct {
         const mw = gw / vcfg.merge_size;
         const n_pads = mh * mw;
         const h_text = self.runner.cfg.text.hidden_size;
-        const feats = try Array.fromData(self.allocator, f32, encoded, &.{ @intCast(n_pads), @intCast(h_text) });
+        const feats = try HostTensor.fromData(self.allocator, f32, encoded, &.{ @intCast(n_pads), @intCast(h_text) });
         return .{
             .features = feats,
             .block = .{ 1, @intCast(mh), @intCast(mw) },
@@ -311,13 +285,12 @@ const MuseGlimmerNativeOnlyAdapter = struct {
         };
     }
 
-    fn visionPrefill(ptr: *anyopaque, ids: []const u32, vision: VisionData) anyerror!Array {
+    fn visionPrefill(ptr: *anyopaque, ids: []const u32, vision: VisionData) anyerror!HostTensor {
         const self: *MuseGlimmerNativeOnlyAdapter = @ptrCast(@alignCast(ptr));
         // Lock ordering: acquire `gpu_lock` outside `self.mu` to match `vision_prompt.processImages`.
         const vis_f32: []f32 = blk_vis: {
             gpu_lock.lock();
             defer gpu_lock.unlock();
-            try vision.features.eval();
             break :blk_vis try self.allocator.dupe(f32, try vision.features.dataSlice(f32));
         };
         defer self.allocator.free(vis_f32);
@@ -330,9 +303,7 @@ const MuseGlimmerNativeOnlyAdapter = struct {
             defer _ = pthread.pthread_mutex_unlock(&self.mu);
             _ = try self.runner.forwardWithVisionEmbeds(ids, self.runner.cfg.image_token_id, vis_f32, logits_f32);
         }
-        gpu_lock.lock();
-        defer gpu_lock.unlock();
-        return Array.fromData(self.allocator, f32, logits_f32, &.{ 1, 1, @intCast(vocab) });
+        return HostTensor.fromData(self.allocator, f32, logits_f32, &.{ 1, 1, @intCast(vocab) });
     }
 
     fn deinitFn(ptr: *anyopaque, allocator: std.mem.Allocator) void {
@@ -363,7 +334,6 @@ const muse_native_decode_ops = generation.NativeDecodeOps{
 
 const muse_native_only_lifecycle = generation.LifecycleOps{
     .internal_cache = true,
-    .mlx_free = true,
     .configureKvQuant = &MuseGlimmerNativeOnlyAdapter.configureKvQuantFn,
     .configureSpeculative = &MuseGlimmerNativeOnlyAdapter.configureSpeculativeFn,
     .stop_tokens = &muse_stop_tokens,
@@ -373,53 +343,46 @@ pub fn load(
     allocator: std.mem.Allocator,
     config_json: []const u8,
     model_path: []const u8,
-    ctx: EagerContext,
-    stream: c.c.mlx_stream,
     io: std.Io,
 ) anyerror!ModelVTable {
-    _ = ctx;
-    _ = stream;
     _ = io;
-    {
-        const runner = try native_runner_mod.MuseGlimmerNativeRunner.init(allocator, config_json, model_path);
-        errdefer runner.deinit();
-        const na = try allocator.create(MuseGlimmerNativeOnlyAdapter);
-        errdefer allocator.destroy(na);
-        const owned_path = try allocator.dupe(u8, model_path);
-        errdefer allocator.free(owned_path);
-        na.* = .{
-            .runner = runner,
-            .vision_ops = .{
-                .image_token_id = runner.cfg.image_token_id,
-                .block_format = .muse_glimmer,
-                .inspectImage = &MuseGlimmerNativeOnlyAdapter.visionInspectImage,
-                .processImage = &MuseGlimmerNativeOnlyAdapter.visionProcessImage,
-                .prefill = &MuseGlimmerNativeOnlyAdapter.visionPrefill,
-            },
-            .model_path = owned_path,
-            .allocator = allocator,
-            .mu = undefined,
-        };
-        _ = pthread.pthread_mutex_init(&na.mu, null);
-        std.log.info("[muse_glimmer] Zero-MLX native Metal mode loaded (allocated={d} MiB, budget={d} MiB)", .{
-            runner.rt.allocatedBytes() >> 20,
-            runner.rt.budgetBytes() >> 20,
-        });
-        return ModelVTable{
-            .forward = &MuseGlimmerNativeOnlyAdapter.forwardCompat,
-            .native_decode = &muse_native_decode_ops,
-            .vision = &na.vision_ops,
-            .lifecycle = &muse_native_only_lifecycle,
-            .deinit = &MuseGlimmerNativeOnlyAdapter.deinitFn,
-            .config = ModelConfig{
-                .num_layers = runner.cfg.text.num_hidden_layers,
-                .num_kv_heads = runner.cfg.text.num_key_value_heads,
-                .head_dim = runner.cfg.text.head_dim,
-                .vocab_size = runner.cfg.text.vocab_size,
-                .hidden_size = runner.cfg.text.hidden_size,
-                .max_position_embeddings = runner.cfg.text.max_position_embeddings,
-            },
-            .ptr = na,
-        };
-    }
+    const runner = try native_runner_mod.MuseGlimmerNativeRunner.init(allocator, config_json, model_path);
+    errdefer runner.deinit();
+    const na = try allocator.create(MuseGlimmerNativeOnlyAdapter);
+    errdefer allocator.destroy(na);
+    const owned_path = try allocator.dupe(u8, model_path);
+    errdefer allocator.free(owned_path);
+    na.* = .{
+        .runner = runner,
+        .vision_ops = .{
+            .image_token_id = runner.cfg.image_token_id,
+            .block_format = .muse_glimmer,
+            .inspectImage = &MuseGlimmerNativeOnlyAdapter.visionInspectImage,
+            .processImage = &MuseGlimmerNativeOnlyAdapter.visionProcessImage,
+            .prefill = &MuseGlimmerNativeOnlyAdapter.visionPrefill,
+        },
+        .model_path = owned_path,
+        .allocator = allocator,
+        .mu = undefined,
+    };
+    _ = pthread.pthread_mutex_init(&na.mu, null);
+    std.log.info("[muse_glimmer] Native Metal mode loaded (allocated={d} MiB, budget={d} MiB)", .{
+        runner.rt.allocatedBytes() >> 20,
+        runner.rt.budgetBytes() >> 20,
+    });
+    return ModelVTable{
+        .native_decode = &muse_native_decode_ops,
+        .vision = &na.vision_ops,
+        .lifecycle = &muse_native_only_lifecycle,
+        .deinit = &MuseGlimmerNativeOnlyAdapter.deinitFn,
+        .config = ModelConfig{
+            .num_layers = runner.cfg.text.num_hidden_layers,
+            .num_kv_heads = runner.cfg.text.num_key_value_heads,
+            .head_dim = runner.cfg.text.head_dim,
+            .vocab_size = runner.cfg.text.vocab_size,
+            .hidden_size = runner.cfg.text.hidden_size,
+            .max_position_embeddings = runner.cfg.text.max_position_embeddings,
+        },
+        .ptr = na,
+    };
 }

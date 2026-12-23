@@ -11,13 +11,6 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
-const c = @import("mlx").c;
-const array_mod = @import("mlx").array;
-const ops = @import("mlx").ops;
-const shape_mod = @import("mlx").shape;
-
-const Array = array_mod.Array;
-const EagerContext = ops.EagerContext;
 
 pub const Qwen38TensorView = extern struct {
     ptr: ?*const anyopaque,
@@ -238,83 +231,3 @@ pub extern "c" fn qwen38_native_ane_prefill_chunk(
     inp: *const Qwen38PrefillInputs,
     out: *Qwen38PrefillOutputs,
 ) c_int;
-
-pub fn tensorView(arr: Array) !Qwen38TensorView {
-    const ptr = c.c.mlx_array_data_uint8(arr.inner) orelse return error.ArrayNotEvaluated;
-    return .{
-        .ptr = @ptrCast(ptr),
-        .nbytes = c.c.mlx_array_nbytes(arr.inner),
-    };
-}
-
-pub fn tensorViewMut(arr: Array) !struct { ptr: *anyopaque, nbytes: usize } {
-    const ptr = c.c.mlx_array_data_uint8(arr.inner) orelse return error.ArrayNotEvaluated;
-    return .{
-        .ptr = @ptrCast(@constCast(ptr)),
-        .nbytes = c.c.mlx_array_nbytes(arr.inner),
-    };
-}
-
-pub fn q4View(w: Array, scales: Array, biases: Array, k: i32, n: i32) !Qwen38Q4View {
-    return .{
-        .w = try tensorView(w),
-        .scales = try tensorView(scales),
-        .biases = try tensorView(biases),
-        .k = k,
-        .n = n,
-    };
-}
-
-/// Ensure an Array is contiguous f32 and evaluated. If it is already f32,
-/// returns a view directly; otherwise casts to f32, evaluates, and appends
-/// the owned array to `owned` so its backing memory stays alive.
-pub fn ensureF32View(
-    ctx: EagerContext,
-    allocator: std.mem.Allocator,
-    owned: *std.ArrayList(Array),
-    arr: Array,
-) !Qwen38TensorView {
-    var is_rc: bool = false;
-    _ = c.c._mlx_array_is_row_contiguous(&is_rc, arr.inner);
-    if (arr.dtype() == .float32 and is_rc) {
-        try arr.eval();
-        return tensorView(arr);
-    }
-    const f32_arr = if (arr.dtype() == .float32) arr else try ops.astype(ctx, arr, .float32);
-    defer if (arr.dtype() != .float32) f32_arr.deinit();
-    const rc_arr = try shape_mod.contiguous(ctx, f32_arr);
-    errdefer rc_arr.deinit();
-    try rc_arr.eval();
-    try owned.append(allocator, rc_arr);
-    return tensorView(rc_arr);
-}
-
-/// Helper for exp(astype(a_log, f32)) when e_a_log wasn't precomputed.
-pub fn ensureExpF32View(
-    ctx: EagerContext,
-    allocator: std.mem.Allocator,
-    owned: *std.ArrayList(Array),
-    a_log: Array,
-) !Qwen38TensorView {
-    const f32_arr = try ops.astype(ctx, a_log, .float32);
-    defer f32_arr.deinit();
-    const exp_arr = try ops.exp(ctx, f32_arr);
-    errdefer exp_arr.deinit();
-    try exp_arr.eval();
-    try owned.append(allocator, exp_arr);
-    return tensorView(exp_arr);
-}
-
-/// Owned wrapper around `Qwen38NativeEngine` plus any tiny pre-widened f32
-/// 1D weight arrays (dt_bias, norm_w, q_norm, k_norm, etc. — < 2 MB total).
-pub const NativeVerifyHandle = struct {
-    eng: *Qwen38NativeEngine,
-    owned_f32: std.ArrayList(Array),
-    allocator: std.mem.Allocator,
-
-    pub fn deinit(self: *NativeVerifyHandle) void {
-        qwen38_native_destroy(self.eng);
-        for (self.owned_f32.items) |a| a.deinit();
-        self.owned_f32.deinit(self.allocator);
-    }
-};

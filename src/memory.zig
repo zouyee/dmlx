@@ -14,10 +14,8 @@
 /// Requirements: R23.1, R23.2, R23.3
 const std = @import("std");
 const model_pool_mod = @import("model_pool.zig");
-const tiered_mod = @import("kvcache/tiered.zig");
 
 const ModelPool = model_pool_mod.ModelPool;
-const TieredKVCache = tiered_mod.TieredKVCache;
 
 // ------------------------------------------------------------------
 // macOS system calls via cImport
@@ -260,9 +258,10 @@ const max_eviction_rounds: usize = 64;
 /// the configured limit after exhausting eviction options.
 pub fn enforceMemoryLimit(
     pool: ?*ModelPool,
-    tiered_cache: ?*TieredKVCache,
+    tiered_cache: ?*anyopaque,
     config: MemoryConfig,
 ) MemoryError!void {
+    _ = tiered_cache;
     const limit = config.effectiveLimit() orelse return; // no limit configured
 
     var rounds: usize = 0;
@@ -270,27 +269,13 @@ pub fn enforceMemoryLimit(
         const current = getProcessMemoryBytes();
         if (current <= limit) return; // within budget
 
-        // Strategy 1: offload TieredKVCache hot blocks to SSD (cheaper; legacy MLX only).
-        if (@import("build_options").enable_mlx) {
-            if (tiered_cache) |tc| {
-                if (tc.hotUsedCount() > 0) {
-                    if (tc.findLRUPage()) |lru_idx| {
-                        tc.evictToSSD(lru_idx) catch |err| std.log.debug("memory: ignored error: {}", .{err});
-                        continue; // re-check after eviction
-                    }
-                }
-            }
-        }
-
-        // Strategy 2: evict LRU model from the pool (more expensive).
         if (pool) |p| {
             if (p.count() > 0) {
                 p.evictLRU() catch |err| std.log.debug("memory: ignored error: {}", .{err});
-                continue; // re-check after eviction
+                continue;
             }
         }
 
-        // Nothing left to evict — give up.
         break;
     }
 

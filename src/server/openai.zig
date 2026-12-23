@@ -7,9 +7,7 @@
 /// OpenAI-compatible chat completion handler.
 const std = @import("std");
 const root = @import("../root.zig");
-const c = @import("mlx").c;
 const generation_mod = @import("../generation.zig");
-const kvcache = @import("../kvcache.zig");
 const tool_calling_mod = @import("../tool_calling.zig");
 const tool_executor_mod = @import("../tool_executor.zig");
 const engine = @import("../engine/root.zig");
@@ -420,7 +418,7 @@ pub fn preparePrompt(
     }
 
     const vops = state.vtable.vision orelse return error.VisionNotSupported;
-    var proc = try vision_prompt.processImages(allocator, state.ctx, vops, state.vtable.ptr, images.items);
+    var proc = try vision_prompt.processImages(allocator, vops, state.vtable.ptr, images.items);
     defer allocator.free(proc.blocks_text);
     errdefer proc.data.deinit(allocator);
 

@@ -5,10 +5,7 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
-const c = @import("mlx").c;
-const array_mod = @import("mlx").array;
-const ops = @import("mlx").ops;
-const kvcache = @import("../../kvcache.zig");
+const HostTensor = @import("../../host_tensor.zig").HostTensor;
 const generation = @import("../../generation.zig");
 const smelt_config = @import("../common/smelt_config.zig");
 const spec_common = @import("../common/speculative_common.zig");
@@ -19,9 +16,6 @@ const gpu_lock = @import("../../gpu_lock.zig");
 const native_runner_mod = @import("native_runner.zig");
 const pthread = @cImport(@cInclude("pthread.h"));
 
-const Array = array_mod.Array;
-const EagerContext = ops.EagerContext;
-const KVCacheStrategy = kvcache.KVCacheStrategy;
 const ModelVTable = generation.ModelVTable;
 const ModelConfig = generation.ModelConfig;
 
@@ -43,7 +37,6 @@ const qwen38_native_decode_ops = generation.NativeDecodeOps{
 
 const qwen38_native_only_lifecycle = generation.LifecycleOps{
     .internal_cache = true,
-    .mlx_free = true,
     .configureKvQuant = &Qwen38NativeOnlyAdapter.configureKvQuantFn,
     .configureSpeculative = &Qwen38NativeOnlyAdapter.configureSpeculativeNative,
 };
@@ -126,7 +119,7 @@ const Qwen38NativeOnlyAdapter = struct {
         );
         defer vout.deinit();
         const h_text: i32 = @intCast(self.runner.cfg.hidden_size);
-        const features = try Array.fromData(self.allocator, f32, vout.embeds, &.{ @intCast(pp.n_image_pad), h_text });
+        const features = try HostTensor.fromData(self.allocator, f32, vout.embeds, &.{ @intCast(pp.n_image_pad), h_text });
         errdefer features.deinit();
         const merge: i32 = @intCast(self.runner.cfg.vision.merge);
         return .{
@@ -137,13 +130,12 @@ const Qwen38NativeOnlyAdapter = struct {
         };
     }
 
-    fn visionPrefillNative(raw: *anyopaque, ids: []const u32, vision: generation.VisionData) anyerror!Array {
+    fn visionPrefillNative(raw: *anyopaque, ids: []const u32, vision: generation.VisionData) anyerror!HostTensor {
         const self: *Qwen38NativeOnlyAdapter = @ptrCast(@alignCast(raw));
         // Lock ordering: always acquire `gpu_lock` outside `self.mu` to match `vision_prompt.processImages`.
         const vis_f32: []f32 = blk_vis: {
             gpu_lock.lock();
             defer gpu_lock.unlock();
-            try vision.features.eval();
             break :blk_vis try self.allocator.dupe(f32, try vision.features.dataSlice(f32));
         };
         defer self.allocator.free(vis_f32);
@@ -157,9 +149,7 @@ const Qwen38NativeOnlyAdapter = struct {
             try self.runner.reset();
             _ = try self.runner.forwardTokensWithVision(ids, self.runner.cfg.image_token_id, vis_f32, vision.blocks, logits_f32);
         }
-        gpu_lock.lock();
-        defer gpu_lock.unlock();
-        return Array.fromData(self.allocator, f32, logits_f32, &.{ 1, 1, @intCast(vocab) });
+        return HostTensor.fromData(self.allocator, f32, logits_f32, &.{ 1, 1, @intCast(vocab) });
     }
 
     fn resetNative(raw: *anyopaque) anyerror!void {
@@ -262,10 +252,6 @@ const Qwen38NativeOnlyAdapter = struct {
         self.runner.configureKvQuant(bits);
     }
 
-    fn forwardCompat(_: *anyopaque, _: Array, _: ?Array, _: ?[]KVCacheStrategy) anyerror!Array {
-        return error.NativeDecodeOnly;
-    }
-
     fn deinitFn(raw: *anyopaque, allocator: std.mem.Allocator) void {
         const self: *Qwen38NativeOnlyAdapter = @ptrCast(@alignCast(raw));
         if (self.vit) |v| v.deinit();
@@ -280,56 +266,49 @@ pub fn load(
     allocator: std.mem.Allocator,
     config_json: []const u8,
     model_path: []const u8,
-    ctx: EagerContext,
-    stream: c.c.mlx_stream,
     io: std.Io,
     smelt: smelt_config.SmeltConfig,
 ) anyerror!ModelVTable {
-    _ = ctx;
-    _ = stream;
     _ = io;
     _ = smelt;
-    {
-        const runner = try native_runner_mod.Qwen38NativeRunner.init(allocator, config_json, model_path);
-        errdefer runner.deinit();
-        const na = try allocator.create(Qwen38NativeOnlyAdapter);
-        errdefer allocator.destroy(na);
-        const owned_path = try allocator.dupe(u8, model_path);
-        errdefer allocator.free(owned_path);
-        const vision_available = runner.cfg.vision.depth > 0;
-        na.* = .{
-            .runner = runner,
-            .model_path = owned_path,
-            .allocator = allocator,
-            .mu = undefined,
-            .vision_ops = .{
-                .image_token_id = runner.cfg.image_token_id,
-                .inspectImage = &Qwen38NativeOnlyAdapter.visionInspectNative,
-                .processImage = &Qwen38NativeOnlyAdapter.visionProcessNative,
-                .prefill = &Qwen38NativeOnlyAdapter.visionPrefillNative,
-            },
-        };
-        _ = pthread.pthread_mutex_init(&na.mu, null);
-        std.log.info("[qwen38] Zero-MLX native Metal mode loaded (allocated={d} MiB, budget={d} MiB, native_vit={})", .{
-            runner.rt.allocatedBytes() >> 20,
-            runner.rt.budgetBytes() >> 20,
-            vision_available,
-        });
-        return ModelVTable{
-            .forward = &Qwen38NativeOnlyAdapter.forwardCompat,
-            .native_decode = &qwen38_native_decode_ops,
-            .lifecycle = &qwen38_native_only_lifecycle,
-            .vision = if (vision_available) &na.vision_ops else null,
-            .deinit = &Qwen38NativeOnlyAdapter.deinitFn,
-            .config = ModelConfig{
-                .num_layers = runner.cfg.num_hidden_layers,
-                .num_kv_heads = runner.cfg.num_key_value_heads,
-                .head_dim = runner.cfg.head_dim,
-                .vocab_size = runner.cfg.vocab_size,
-                .hidden_size = runner.cfg.hidden_size,
-                .compress_ratios = &.{},
-            },
-            .ptr = na,
-        };
-    }
+    const runner = try native_runner_mod.Qwen38NativeRunner.init(allocator, config_json, model_path);
+    errdefer runner.deinit();
+    const na = try allocator.create(Qwen38NativeOnlyAdapter);
+    errdefer allocator.destroy(na);
+    const owned_path = try allocator.dupe(u8, model_path);
+    errdefer allocator.free(owned_path);
+    const vision_available = runner.cfg.vision.depth > 0;
+    na.* = .{
+        .runner = runner,
+        .model_path = owned_path,
+        .allocator = allocator,
+        .mu = undefined,
+        .vision_ops = .{
+            .image_token_id = runner.cfg.image_token_id,
+            .inspectImage = &Qwen38NativeOnlyAdapter.visionInspectNative,
+            .processImage = &Qwen38NativeOnlyAdapter.visionProcessNative,
+            .prefill = &Qwen38NativeOnlyAdapter.visionPrefillNative,
+        },
+    };
+    _ = pthread.pthread_mutex_init(&na.mu, null);
+    std.log.info("[qwen38] Native Metal mode loaded (allocated={d} MiB, budget={d} MiB, native_vit={})", .{
+        runner.rt.allocatedBytes() >> 20,
+        runner.rt.budgetBytes() >> 20,
+        vision_available,
+    });
+    return ModelVTable{
+        .native_decode = &qwen38_native_decode_ops,
+        .lifecycle = &qwen38_native_only_lifecycle,
+        .vision = if (vision_available) &na.vision_ops else null,
+        .deinit = &Qwen38NativeOnlyAdapter.deinitFn,
+        .config = ModelConfig{
+            .num_layers = runner.cfg.num_hidden_layers,
+            .num_kv_heads = runner.cfg.num_key_value_heads,
+            .head_dim = runner.cfg.head_dim,
+            .vocab_size = runner.cfg.vocab_size,
+            .hidden_size = runner.cfg.hidden_size,
+            .compress_ratios = &.{},
+        },
+        .ptr = na,
+    };
 }

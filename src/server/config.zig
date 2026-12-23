@@ -84,9 +84,6 @@ pub const ServerConfig = struct {
     mlock_backbone: bool = false,
     prefix_cache_entries: usize = 16,
     prefix_cache_mb: usize = 4096,
-    /// MLX buffer cache limit in MiB. Null keeps MLX's default, except for
-    /// Inkling, which uses `inkling_default_cache_limit`.
-    mlx_cache_limit_mb: ?usize = null,
     expert_packed_dir: ?[]const u8 = null,
     expert_parallel: usize = 6,
     metal_moe: bool = false,

@@ -13,21 +13,7 @@
 /// Re-exports `ModelVTable` and `ModelConfig` from `generation.zig` so that
 /// callers only need to import this module.
 const std = @import("std");
-const build_options = @import("build_options");
-const c = @import("mlx").c;
-const ops = @import("mlx").ops;
-const shape_mod = @import("mlx").shape;
-const reduce_mod = @import("mlx").reduce;
-const fast_mod = @import("mlx").fast;
-const kvcache = @import("kvcache.zig");
-const array_mod = @import("mlx").array;
 const generation = @import("generation.zig");
-const sampling = @import("sampling.zig");
-const safetensors_reader = @import("mlx").safetensors_reader;
-
-// Mach task_info wrappers — avoids cImport of mach/message.h (broken in Zig 0.16)
-extern fn dmlx_get_rss_bytes() u64;
-extern fn dmlx_get_virtual_bytes() u64;
 
 const smelt_config = @import("models/common/smelt_config.zig");
 const qwen38_loader = @import("models/qwen38/loader.zig");
@@ -38,30 +24,13 @@ const qwen38_adapter = @import("models/qwen38/adapter.zig");
 const qwen3_omni_adapter = @import("models/qwen3_omni/adapter.zig");
 const muse_glimmer_adapter = @import("models/muse_glimmer/adapter.zig");
 
-const Array = array_mod.Array;
-const EagerContext = ops.EagerContext;
-const KVCacheStrategy = kvcache.KVCacheStrategy;
-
-// ============================================================
-// Re-exports from generation.zig
-// ============================================================
-
 pub const ModelVTable = generation.ModelVTable;
 pub const ModelConfig = generation.ModelConfig;
 
-// ============================================================
-// ModelLoader function type
-// ============================================================
-
-/// A loader function that builds a ModelVTable from a pre-parsed config
-/// JSON string and a model directory path. The caller is responsible for
-/// reading the config file (via std.Io) before invoking the loader.
 pub const ModelLoader = *const fn (
     allocator: std.mem.Allocator,
     config_json: []const u8,
     model_path: []const u8,
-    ctx: EagerContext,
-    stream: c.c.mlx_stream,
     io: std.Io,
     smelt: smelt_config.SmeltConfig,
 ) anyerror!ModelVTable;
@@ -70,15 +39,12 @@ fn inkling2Loader(
     allocator: std.mem.Allocator,
     config_json: []const u8,
     model_path: []const u8,
-    ctx: EagerContext,
-    stream: c.c.mlx_stream,
     io: std.Io,
     smelt: smelt_config.SmeltConfig,
 ) anyerror!ModelVTable {
     _ = config_json;
-    _ = stream;
     _ = smelt;
-    return inkling2_adapter.load(allocator, model_path, ctx, io);
+    return inkling2_adapter.load(allocator, model_path, io);
 }
 
 const findAgentPrefixBoundary = spec_common.findAgentPrefixBoundary;
@@ -90,38 +56,32 @@ fn qwen4Loader(
     allocator: std.mem.Allocator,
     config_json: []const u8,
     model_path: []const u8,
-    ctx: EagerContext,
-    stream: c.c.mlx_stream,
     io: std.Io,
     smelt: smelt_config.SmeltConfig,
 ) anyerror!ModelVTable {
-    return qwen4_adapter.load(allocator, config_json, model_path, ctx, stream, io, smelt);
+    return qwen4_adapter.load(allocator, config_json, model_path, io, smelt);
 }
 
 fn qwen3OmniLoader(
     allocator: std.mem.Allocator,
     config_json: []const u8,
     model_path: []const u8,
-    ctx: EagerContext,
-    stream: c.c.mlx_stream,
     io: std.Io,
     smelt: smelt_config.SmeltConfig,
 ) anyerror!ModelVTable {
     _ = smelt;
-    return qwen3_omni_adapter.load(allocator, config_json, model_path, ctx, stream, io);
+    return qwen3_omni_adapter.load(allocator, config_json, model_path, io);
 }
 
 fn museGlimmerLoader(
     allocator: std.mem.Allocator,
     config_json: []const u8,
     model_path: []const u8,
-    ctx: EagerContext,
-    stream: c.c.mlx_stream,
     io: std.Io,
     smelt: smelt_config.SmeltConfig,
 ) anyerror!ModelVTable {
     _ = smelt;
-    return muse_glimmer_adapter.load(allocator, config_json, model_path, ctx, stream, io);
+    return muse_glimmer_adapter.load(allocator, config_json, model_path, io);
 }
 
 // ============================================================
@@ -184,12 +144,10 @@ fn qwen38Loader(
     allocator: std.mem.Allocator,
     config_json: []const u8,
     model_path: []const u8,
-    ctx: EagerContext,
-    stream: c.c.mlx_stream,
     io: std.Io,
     smelt: smelt_config.SmeltConfig,
 ) anyerror!ModelVTable {
-    return qwen38_adapter.load(allocator, config_json, model_path, ctx, stream, io, smelt);
+    return qwen38_adapter.load(allocator, config_json, model_path, io, smelt);
 }
 
 // ============================================================

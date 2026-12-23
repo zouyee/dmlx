@@ -30,15 +30,9 @@ const pthread = std.c;
 const ServerState = state_mod.ServerState;
 const RealtimeSession = session_mod.RealtimeSession;
 
-/// Dedicated persistent GPU worker thread for all `/v1/realtime` MLX turns.
-/// MLX maintains a thread-local Stream registry and never frees the underlying
-/// MTLCommandQueue on `mlx_stream_free`, so creating a stream per turn or per WS
-/// connection thread exhausts Apple Silicon's ~32-queue IOGPU limit. Pinning all
-/// Realtime turns to one persistent worker thread allocates exactly one MLX GPU
-/// stream for the lifetime of the server process.
 const OmniGpuWorker = struct {
     const Job = struct {
-        fn_ptr: *const fn (*anyopaque, @import("mlx").c.c.mlx_stream) anyerror!void,
+        fn_ptr: *const fn (*anyopaque) anyerror!void,
         ctx: *anyopaque,
         err: ?anyerror = null,
         done: bool = false,
@@ -50,14 +44,6 @@ const OmniGpuWorker = struct {
     var active_job: ?*Job = null;
 
     fn workerMain() void {
-        const mlx_c = @import("mlx").c.c;
-        const gpu_stream: mlx_c.mlx_stream = if (@import("build_options").enable_mlx) blk: {
-            const gpu_dev = mlx_c.mlx_device_new_type(mlx_c.MLX_GPU, 0);
-            const s = mlx_c.mlx_stream_new_thread_unsafe(gpu_dev);
-            _ = mlx_c.mlx_device_free(gpu_dev);
-            _ = mlx_c.mlx_set_default_stream(s);
-            break :blk s;
-        } else .{ .ctx = null };
         while (true) {
             _ = pthread.pthread_mutex_lock(&mu);
             while (active_job == null) {
@@ -67,7 +53,7 @@ const OmniGpuWorker = struct {
             _ = pthread.pthread_mutex_unlock(&mu);
 
             gpu_lock.lock();
-            const res = job.fn_ptr(job.ctx, gpu_stream);
+            const res = job.fn_ptr(job.ctx);
             gpu_lock.unlock();
 
             _ = pthread.pthread_mutex_lock(&mu);
@@ -80,7 +66,7 @@ const OmniGpuWorker = struct {
     }
 
     fn run(
-        fn_ptr: *const fn (*anyopaque, @import("mlx").c.c.mlx_stream) anyerror!void,
+        fn_ptr: *const fn (*anyopaque) anyerror!void,
         ctx: *anyopaque,
     ) !void {
         var job = Job{ .fn_ptr = fn_ptr, .ctx = ctx };
@@ -380,7 +366,7 @@ fn runOmniRealtimeResponse(
         overrides: *const proto.ResponseCreateOverrides,
         peer_closed: *bool,
 
-        fn exec(ptr: *anyopaque, ws_gpu_stream: @import("mlx").c.c.mlx_stream) anyerror!void {
+        fn exec(ptr: *anyopaque) anyerror!void {
             const a: *@This() = @ptrCast(@alignCast(ptr));
             try runOmniRealtimeResponseOnWorker(
                 a.allocator,
@@ -391,7 +377,6 @@ fn runOmniRealtimeResponse(
                 a.session,
                 a.overrides,
                 a.peer_closed,
-                ws_gpu_stream,
             );
         }
     };
@@ -442,7 +427,6 @@ fn runOmniRealtimeResponseOnWorker(
     session: *RealtimeSession,
     overrides: *const proto.ResponseCreateOverrides,
     peer_closed: *bool,
-    ws_gpu_stream: @import("mlx").c.c.mlx_stream,
 ) !void {
     if (peer_closed.* or sink.hasFailed()) return;
     const rt_ops = state.vtable.realtime orelse {
@@ -480,9 +464,6 @@ fn runOmniRealtimeResponseOnWorker(
             }
         }
     }
-
-    const saved_stream = rt_ops.bindStream(state.vtable.ptr, ws_gpu_stream);
-    defer _ = rt_ops.bindStream(state.vtable.ptr, saved_stream);
 
     if (session.rt_session == null) {
         const seed: u64 = @intCast(std.Io.Timestamp.now(io, .real).toMilliseconds());
@@ -524,7 +505,7 @@ fn runOmniRealtimeResponseOnWorker(
     }
 
     // Encode user audio directly via ModelVTable.realtime.
-    var audio_embeds: ?@import("mlx").array.Array = null;
+    var audio_embeds: ?@import("../host_tensor.zig").HostTensor = null;
     defer if (audio_embeds) |*ae| ae.deinit();
     var n_audio_tokens: usize = 0;
     if (turn_audio) |pcm| {
@@ -864,16 +845,7 @@ fn runOmniRealtimeResponseOnWorker(
         }
     }
     session.last_turn_had_action = (tool_calls_emitted > 0);
-    var active_memory: usize = 0;
-    var cache_memory: usize = 0;
-    var peak_memory: usize = 0;
-    if (@import("build_options").enable_mlx) {
-        const mlx_c = @import("mlx").c.c;
-        _ = mlx_c.mlx_get_active_memory(&active_memory);
-        _ = mlx_c.mlx_get_cache_memory(&cache_memory);
-        _ = mlx_c.mlx_get_peak_memory(&peak_memory);
-    }
-    std.log.info("[Realtime] turn={d} in={d} out={d} kv={d} tools={d} ttft={d:.0}ms total={d:.0}ms active={d}MB cache={d}MB peak={d}MB", .{
+    std.log.info("[Realtime] turn={d} in={d} out={d} kv={d} tools={d} ttft={d:.0}ms total={d:.0}ms", .{
         session.stats.turns + 1,
         prompt_ids.items.len,
         gen_toks,
@@ -881,9 +853,6 @@ fn runOmniRealtimeResponseOnWorker(
         tool_calls_emitted,
         ttft_ms,
         total_ms,
-        active_memory / (1024 * 1024),
-        cache_memory / (1024 * 1024),
-        peak_memory / (1024 * 1024),
     });
 
     if (!cb_ctx.cancelled and !turn_res.cancelled) {
