@@ -255,10 +255,11 @@ pub const NativePrefixStore = struct {
         snap: *const NativePrefixSnap,
         states: *Qwen4NativeStates,
         eng: *qwen4_nv.Qwen4NativeEngine,
-        qsa_pending: *[16][QSA_COMPRESS][QSA_DIM]f32,
-        qsa_pending_len: *[16]usize,
-        qsa_n_complete: *[16]i32,
+        qsa_pending: ?*[16][QSA_COMPRESS][QSA_DIM]f32,
+        qsa_pending_len: ?*[16]usize,
+        qsa_n_complete: ?*[16]i32,
         df2: ?*Qwen4NativeDFlash2,
+        slot: usize,
     ) !void {
         qwen4_nv.qwen4_native_sync(eng);
         const off_u: usize = @intCast(snap.full_offset);
@@ -302,22 +303,22 @@ pub const NativePrefixStore = struct {
             fs.offset = snap.full_offset;
             fs.state_epoch +%= 1;
 
-            if (snap.qsa_block_k[fi].len > 0) {
+            if (slot == 0 and snap.qsa_block_k[fi].len > 0) {
                 if (qwen4_nv.qwen4_native_qsa_block_k_ptr(eng, @intCast(fi))) |blk_raw| {
                     @memcpy(@as([*]u8, @ptrCast(blk_raw))[0..snap.qsa_block_k[fi].len], snap.qsa_block_k[fi]);
                 }
             }
         }
 
-        qsa_pending.* = snap.qsa_pending;
-        qsa_pending_len.* = snap.qsa_pending_len;
-        qsa_n_complete.* = snap.qsa_n_complete;
+        if (qsa_pending) |p| p.* = snap.qsa_pending;
+        if (qsa_pending_len) |p| p.* = snap.qsa_pending_len;
+        if (qsa_n_complete) |p| p.* = snap.qsa_n_complete;
 
         if (df2) |d| {
             if (snap.df2_ring) |*ring| {
-                try d.restoreRing(0, ring);
+                try d.restoreRing(slot, ring);
             } else {
-                d.reset();
+                try d.resetSlot(slot);
             }
         }
     }

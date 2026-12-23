@@ -844,7 +844,7 @@ pub const Qwen4NativeDFlash2 = struct {
         for (0..B) |i| {
             const fed: i64 = if (active_slots[i] == 0) self.ring_fed else self.extra_rings[active_slots[i] - 1].?.ring_fed;
             const pair_ch: usize = if (max_children_override > 0) max_children_override else if (fed < 2048) 4 else 2;
-            const sel_p: usize = if (B == 1) eff_max_nodes else p_u;
+            const sel_p: usize = eff_max_nodes;
             var tree = try draft_tree.selectTreeBestFirstHostDirect(
                 self.allocator,
                 &self.cfg,

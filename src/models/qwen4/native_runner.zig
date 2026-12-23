@@ -408,6 +408,7 @@ pub const Qwen4NativeRunner = struct {
                     &self.qsa_pending_len,
                     &self.qsa_n_complete,
                     self.df2,
+                    0,
                 );
                 self.active_tokens.clearRetainingCapacity();
                 try self.active_tokens.appendSlice(self.allocator, snap.tokens);
@@ -976,9 +977,35 @@ pub const Qwen4NativeRunner = struct {
 
         const es = try self.ensureExtraSlot(slot);
         es.spec.reset();
-        try es.states.resetAsync();
-        self.rt.waitPendingClears();
-        try es.states.ensureAllTailCaps(@intCast(tokens.len));
+        var run_tokens = tokens;
+        if (self.prefix_store.findBestMatch(tokens, self.df2 != null, true, false)) |snap| {
+            try prefix_mod.NativePrefixStore.restore(
+                snap,
+                &es.states,
+                self.eng,
+                null,
+                null,
+                null,
+                self.df2,
+                slot,
+            );
+            run_tokens = tokens[snap.tokens.len..];
+            std.log.info("[qwen4_native] slot {d} prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
+                slot,
+                snap.tokens.len,
+                tokens.len,
+                run_tokens.len,
+            });
+            if (run_tokens.len == 0) {
+                const out_id = snap.first_token_id;
+                es.spec.recordPrompt(tokens, out_id);
+                return out_id;
+            }
+        } else {
+            try es.states.resetAsync();
+            self.rt.waitPendingClears();
+        }
+        try es.states.ensureAllTailCaps(@intCast(run_tokens.len));
 
         const h: usize = @intCast(self.weights.cfg.hidden_size);
         const n_gdn = es.states.gdn.len;
@@ -993,12 +1020,12 @@ pub const Qwen4NativeRunner = struct {
 
         var pos_off: usize = 0;
         var last_gpu_argmax: i32 = -1;
-        while (pos_off < tokens.len) {
+        while (pos_off < run_tokens.len) {
             const start_pos: i32 = if (n_full > 0) es.states.full[0].offset else 0;
             const max_chunk: usize = @min(moe_chunk, MAX_CHUNK_DENSE);
-            const chunk_len = @min(max_chunk, tokens.len - pos_off);
-            const chunk = tokens[pos_off .. pos_off + chunk_len];
-            const is_last = (pos_off + chunk_len == tokens.len);
+            const chunk_len = @min(max_chunk, run_tokens.len - pos_off);
+            const chunk = run_tokens[pos_off .. pos_off + chunk_len];
+            const is_last = (pos_off + chunk_len == run_tokens.len);
 
             try self.weights.dequantizeEmbedRows(chunk, self.embed_scratch[0 .. chunk_len * h]);
 
@@ -1044,7 +1071,7 @@ pub const Qwen4NativeRunner = struct {
             for (0..n_gdn) |gi| gdn_views[gi] = es.states.gdn[gi].toView();
             for (0..n_full) |fi| full_views[fi] = es.states.full[fi].toView(0, btopk);
 
-            const tail_window_start: usize = tokens.len -| Qwen4NativeDFlash2.ring_capacity;
+            const tail_window_start: usize = run_tokens.len -| Qwen4NativeDFlash2.ring_capacity;
             const want_taps = (self.df2 != null) and (pos_off + chunk_len > tail_window_start);
             const pinp: qwen4_nv.Qwen4PrefillInputs = .{
                 .embed_bf16 = self.embed_scratch.ptr,
