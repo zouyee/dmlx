@@ -454,6 +454,13 @@ DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
                 e->pso_qmm_k25600 = df2_make_pso(dev, lib, @"df2_qmm_q8_k10240");
                 e->pso_qmm_k4096 = e->pso_qmm_k5120;
                 e->pso_swiglu_k5120 = df2_make_pso(dev, lib, @"df2_swiglu_q8_k2048");
+                e->pso_qkv_k2048 = df2_make_pso(dev, lib, @"df2_qkv_qmm_q8_k2048");
+                e->pso_qmm_k2048_m16 = df2_make_pso(dev, lib, @"df2_qmm_q8_k2048_m16");
+                e->pso_qkv_k2048_m16 = df2_make_pso(dev, lib, @"df2_qkv_qmm_q8_k2048_m16");
+                e->pso_qmm_o_m16 = e->pso_qmm_k2048_m16;
+                e->pso_qmm_k6144_m16 = df2_make_pso(dev, lib, @"df2_qmm_q8_k6144_m16");
+                e->pso_swiglu_k2048_m16 = df2_make_pso(dev, lib, @"df2_swiglu_q8_k2048_m16");
+                e->pso_qmm_lm_head_m16 = df2_make_pso(dev, lib, @"df2_qmm_k2048_m16");
             } else {
                 e->pso_qmm_k5120 = e->pso_qmm_lm_head;
                 e->pso_qmm_k5120_f32 = df2_make_pso(dev, lib, @"df2_qmm_k2048_f32");
