@@ -930,7 +930,7 @@ pub const Qwen4NativeRunner = struct {
         }
 
         try self.active_tokens.appendSlice(self.allocator, accepted_in_toks[0..acc_len]);
-        self.spec.observeRoundWithCal(self.spec.calibrationPtr(), 1, used_bypass, L - 1, acc_len - 1, vout.gpu_ms);
+        self.spec.observeRoundWithCal(self.spec.calibrationPtr(), 1, used_bypass, L -| 1, acc_len -| 1, vout.gpu_ms);
         self.spec.recordTokens(out_tokens[0..acc_len]);
         return acc_len;
     }
@@ -1646,7 +1646,7 @@ pub const Qwen4NativeRunner = struct {
                 try self.active_tokens.appendSlice(self.allocator, acc_in_toks[i][0..al]);
             }
             const sp = try self.slotSpec(slot);
-            sp.observeRoundWithCal(if (i == 0) self.spec.calibrationPtr() else null, B, used_bypass[i], L_arr[i] - 1, al - 1, vout.gpu_ms);
+            sp.observeRoundWithCal(if (i == 0) self.spec.calibrationPtr() else null, B, used_bypass[i], L_arr[i] -| 1, al -| 1, vout.gpu_ms);
             sp.recordTokens(out_tokens[i][0..al]);
         }
     }

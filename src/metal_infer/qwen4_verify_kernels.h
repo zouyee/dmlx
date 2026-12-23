@@ -2697,6 +2697,68 @@ kernel void q4_router_gemm(
     }
 }
 
+// 16-row weight-shared router BF16 GEMM (halves 40MB router weight reads for S=9..255).
+kernel void q4_router_gemm_m16(
+    const device bfloat* x [[buffer(0)]],
+    const device bfloat* w_t [[buffer(1)]],
+    device bfloat* logits [[buffer(2)]],
+    constant uint& S [[buffer(3)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x;
+    const uint sg = tid >> 5u;
+    const uint col0 = tgid.x * 8u;
+    const uint m_base = tgid.y * 16u;
+    const bool has_m1 = (m_base + 8u) < S;
+    const uint k_begin = sg * 256u;
+    simdgroup_matrix<float, 8, 8> acc0 = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc1 = simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint k = k_begin; k < k_begin + 256u; k += 8u) {
+        simdgroup_matrix<bfloat, 8, 8> ma, mb0;
+        simdgroup_load(ma, w_t + col0 * 2048u + k, 2048u);
+        simdgroup_load(mb0, x + (size_t)m_base * 2048u + k, 2048u, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc0, ma, mb0, acc0);
+        if (has_m1) {
+            simdgroup_matrix<bfloat, 8, 8> mb1;
+            simdgroup_load(mb1, x + (size_t)(m_base + 8u) * 2048u + k, 2048u, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc1, ma, mb1, acc1);
+        }
+    }
+    threadgroup float tg_part[8 * 64];
+    simdgroup_store(acc0, &tg_part[sg * 64u], 8u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 64u) {
+        const uint r = tid >> 3u;
+        const uint c = tid & 7u;
+        const uint row = m_base + c;
+        if (row < S) {
+            float sum = tg_part[0 * 64u + tid] + tg_part[1 * 64u + tid]
+                      + tg_part[2 * 64u + tid] + tg_part[3 * 64u + tid]
+                      + tg_part[4 * 64u + tid] + tg_part[5 * 64u + tid]
+                      + tg_part[6 * 64u + tid] + tg_part[7 * 64u + tid];
+            logits[(size_t)row * 256u + col0 + r] = bfloat(sum);
+        }
+    }
+    if (has_m1) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_store(acc1, &tg_part[sg * 64u], 8u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 64u) {
+            const uint r = tid >> 3u;
+            const uint c = tid & 7u;
+            const uint row = m_base + 8u + c;
+            if (row < S) {
+                float sum = tg_part[0 * 64u + tid] + tg_part[1 * 64u + tid]
+                          + tg_part[2 * 64u + tid] + tg_part[3 * 64u + tid]
+                          + tg_part[4 * 64u + tid] + tg_part[5 * 64u + tid]
+                          + tg_part[6 * 64u + tid] + tg_part[7 * 64u + tid];
+                logits[(size_t)row * 256u + col0 + r] = bfloat(sum);
+            }
+        }
+    }
+}
+
 kernel void q4_router_topk8_pack(
     const device bfloat* logits [[buffer(0)]],
     device float* top_w [[buffer(1)]],

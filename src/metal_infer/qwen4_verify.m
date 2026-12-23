@@ -193,6 +193,7 @@ static int wrap_ple(id<MTLDevice> dev, const Qwen4PleDesc *v, Q4PleBuf *out, NSM
     id<MTLComputePipelineState> p_full_qsa_sdpa_split_paged;
     id<MTLComputePipelineState> p_kv_compact;
     id<MTLComputePipelineState> p_router_gemm;
+    id<MTLComputePipelineState> p_router_gemm_m16;
     id<MTLComputePipelineState> p_router_topk8_pack;
     id<MTLComputePipelineState> p_moe_gu_sg8;
     id<MTLComputePipelineState> p_moe_down_sg8;
@@ -649,6 +650,7 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
         e->p_full_qsa_sdpa_split_paged = make_pso(dev, lib, @"q4_full_qsa_tree_sdpa_split_paged");
         e->p_kv_compact = make_pso(dev, lib, @"q4_kv_compact");
         e->p_router_gemm = make_pso(dev, lib, @"q4_router_gemm");
+        e->p_router_gemm_m16 = make_pso(dev, lib, @"q4_router_gemm_m16");
         e->p_router_topk8_pack = make_pso(dev, lib, @"q4_router_topk8_pack");
         {
             // Apple7/8 (M1/M2) have tighter register files than Apple9+ (M3/M4+); use single-accumulator
@@ -1736,12 +1738,21 @@ int qwen4_native_verify_tree(
             enc_hc_from_normed(e, enc, &lb->mlp_hc, S);
             PROF_STAGE(p_hc);
 
-            [enc setComputePipelineState:e->p_router_gemm];
-            [enc setBuffer:e->b_mixed offset:0 atIndex:0];
-            [enc setBuffer:lb->router_w_t.buf offset:lb->router_w_t.offset atIndex:1];
-            [enc setBuffer:e->b_router_logits offset:0 atIndex:2];
-            [enc setBytes:&S length:sizeof(uint32_t) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(32, (S + 7u) >> 3u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (S > 8u && e->p_router_gemm_m16 != nil) {
+                [enc setComputePipelineState:e->p_router_gemm_m16];
+                [enc setBuffer:e->b_mixed offset:0 atIndex:0];
+                [enc setBuffer:lb->router_w_t.buf offset:lb->router_w_t.offset atIndex:1];
+                [enc setBuffer:e->b_router_logits offset:0 atIndex:2];
+                [enc setBytes:&S length:sizeof(uint32_t) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(32, (S + 15u) >> 4u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                [enc setComputePipelineState:e->p_router_gemm];
+                [enc setBuffer:e->b_mixed offset:0 atIndex:0];
+                [enc setBuffer:lb->router_w_t.buf offset:lb->router_w_t.offset atIndex:1];
+                [enc setBuffer:e->b_router_logits offset:0 atIndex:2];
+                [enc setBytes:&S length:sizeof(uint32_t) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(32, (S + 7u) >> 3u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
 
             enc_qmm_prefill(e, enc, e->b_mixed, 0, &lb->sh_gate_up, e->b_sh_gu, S);
             Q4_BARRIER(enc);
@@ -1757,7 +1768,7 @@ int qwen4_native_verify_tree(
                 [enc setBuffer:e->b_moe_indirect offset:0 atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             } else {
-                const uint32_t tile_bm8 = 8u;
+                const uint32_t tile_bm16 = 16u;
                 [enc setComputePipelineState:e->p_router_topk8_pack_prefill];
                 [enc setBuffer:e->b_router_logits offset:0 atIndex:0];
                 [enc setBuffer:e->b_top_w offset:0 atIndex:1];
@@ -1767,7 +1778,7 @@ int qwen4_native_verify_tree(
                 [enc setBuffer:e->b_pf_pairs offset:0 atIndex:5];
                 [enc setBytes:&S length:sizeof(uint32_t) atIndex:6];
                 [enc setBuffer:e->b_moe_indirect offset:0 atIndex:7];
-                [enc setBytes:&tile_bm8 length:sizeof(uint32_t) atIndex:8];
+                [enc setBytes:&tile_bm16 length:sizeof(uint32_t) atIndex:8];
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
 
@@ -2604,12 +2615,21 @@ int qwen4_native_verify_tree_batch(
 
             enc_hc_from_normed(e, enc, &lb->mlp_hc, S);
 
-            [enc setComputePipelineState:e->p_router_gemm];
-            [enc setBuffer:e->b_mixed offset:0 atIndex:0];
-            [enc setBuffer:lb->router_w_t.buf offset:lb->router_w_t.offset atIndex:1];
-            [enc setBuffer:e->b_router_logits offset:0 atIndex:2];
-            [enc setBytes:&S length:sizeof(uint32_t) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(32, m_tiles8, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (S > 8u && e->p_router_gemm_m16 != nil) {
+                [enc setComputePipelineState:e->p_router_gemm_m16];
+                [enc setBuffer:e->b_mixed offset:0 atIndex:0];
+                [enc setBuffer:lb->router_w_t.buf offset:lb->router_w_t.offset atIndex:1];
+                [enc setBuffer:e->b_router_logits offset:0 atIndex:2];
+                [enc setBytes:&S length:sizeof(uint32_t) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(32, (S + 15u) >> 4u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                [enc setComputePipelineState:e->p_router_gemm];
+                [enc setBuffer:e->b_mixed offset:0 atIndex:0];
+                [enc setBuffer:lb->router_w_t.buf offset:lb->router_w_t.offset atIndex:1];
+                [enc setBuffer:e->b_router_logits offset:0 atIndex:2];
+                [enc setBytes:&S length:sizeof(uint32_t) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(32, m_tiles8, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
 
             if (S <= 8u) {
                 enc_sg8(enc, e->p_sg8_qmm, e->b_mixed, 0, &lb->sh_gate_up, e->b_sh_gu, S);
@@ -2689,7 +2709,7 @@ int qwen4_native_verify_tree_batch(
                 enc_qmm_prefill(e, enc, e->b_mixed, 0, &lb->sh_gate_up, e->b_sh_gu, S);
                 Q4_BARRIER(enc);
 
-                const uint32_t tile_bm8 = 8u;
+                const uint32_t tile_bm16 = 16u;
                 [enc setComputePipelineState:e->p_router_topk8_pack_prefill];
                 [enc setBuffer:e->b_router_logits offset:0 atIndex:0];
                 [enc setBuffer:e->b_top_w offset:0 atIndex:1];
@@ -2699,7 +2719,7 @@ int qwen4_native_verify_tree_batch(
                 [enc setBuffer:e->b_pf_pairs offset:0 atIndex:5];
                 [enc setBytes:&S length:sizeof(uint32_t) atIndex:6];
                 [enc setBuffer:e->b_moe_indirect offset:0 atIndex:7];
-                [enc setBytes:&tile_bm8 length:sizeof(uint32_t) atIndex:8];
+                [enc setBytes:&tile_bm16 length:sizeof(uint32_t) atIndex:8];
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
                 [enc setComputePipelineState:e->p_swiglu_sh];
@@ -3970,6 +3990,13 @@ int qwen4_native_prefill_chunk(
                     (__bridge void *)lb->router_w_t.buf, (size_t)lb->router_w_t.offset,
                     (__bridge void *)e->b_router_logits, 0,
                     S, 256u, 2048u, 0);
+            } else if (S > 8u && e->p_router_gemm_m16 != nil) {
+                [enc setComputePipelineState:e->p_router_gemm_m16];
+                [enc setBuffer:e->b_mixed offset:0 atIndex:0];
+                [enc setBuffer:lb->router_w_t.buf offset:lb->router_w_t.offset atIndex:1];
+                [enc setBuffer:e->b_router_logits offset:0 atIndex:2];
+                [enc setBytes:&S length:sizeof(uint32_t) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(32, (S + 15u) >> 4u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             } else {
                 [enc setComputePipelineState:e->p_router_gemm];
                 [enc setBuffer:e->b_mixed offset:0 atIndex:0];
@@ -4641,6 +4668,13 @@ int qwen4_native_prefill_batch(
                     (__bridge void *)lb->router_w_t.buf, (size_t)lb->router_w_t.offset,
                     (__bridge void *)e->b_router_logits, 0,
                     S, 256u, 2048u, 0);
+            } else if (S > 8u && e->p_router_gemm_m16 != nil) {
+                [enc setComputePipelineState:e->p_router_gemm_m16];
+                [enc setBuffer:e->b_mixed offset:0 atIndex:0];
+                [enc setBuffer:lb->router_w_t.buf offset:lb->router_w_t.offset atIndex:1];
+                [enc setBuffer:e->b_router_logits offset:0 atIndex:2];
+                [enc setBytes:&S length:sizeof(uint32_t) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(32, (S + 15u) >> 4u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             } else {
                 [enc setComputePipelineState:e->p_router_gemm];
                 [enc setBuffer:e->b_mixed offset:0 atIndex:0];
