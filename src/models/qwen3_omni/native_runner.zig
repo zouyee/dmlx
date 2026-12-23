@@ -196,7 +196,7 @@ const NativeKvLayer = struct {
     }
 };
 
-const MAX_PREFIX_SLOTS: usize = 2;
+const MAX_PREFIX_SLOTS: usize = 8;
 const MAX_SNAP_TOKENS: usize = 4096;
 const MAX_PREFILL_CHUNK: usize = runtime_config.MOE_PREFILL_MAX_CHUNK;
 

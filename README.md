@@ -101,10 +101,10 @@ Measured on an Apple M4 Pro with 48GB unified memory; see
 | Model | Memory needed | Measured speed | Notes |
 |---|---:|---:|---|
 | Qwen3-Omni-30B-A3B-4bit (Native Realtime) | ~21.5–22.5 GiB unified memory | **90.4 ms** median first-audio · **41.1 ms** barge-in | v0.0.14 (single-model Audio+Vision+Voice over `/v1/realtime`; 100+ turn zero-leak soak) |
-| Qwen4-35B-A3B-4bit + DFlash2 + ANE | ~7.59–8.55 GB server RSS (11.5 GB PLE via CPU `pread`) | **159.13 tok/s** decode GMean · **138.7 tok/s** 2-req pair · **1,165.9 / 1,207.0 tok/s** 2K/8K prefill | v0.0.14 (`qwen4_verify` + Macro-Chunk-256 + Hadamard INT8 KV + MFlashKV 16K) |
-| Qwen3.8-27B-4bit + DSpine / DFlash2 + ANE | ~17.10–19.35 GB RSS (fits in 48GB) | **56.35 tok/s** lossless single · **62.49 tok/s** 2-req DSpine · **351.7 / 328.4 tok/s** 2K/8K prefill | v0.0.14 (`qwen38_verify` + Hadamard INT8 KV + MFlashKV 16K) |
-| Inkling-2-Mini-4bit + DFlash2 + ANE | ~17.98 GB RSS | **60.64 tok/s** lossless single · **72.63 tok/s** 2-req pair | v0.0.14 (`inkling2_verify` + Macro-Chunk-256 + MFlashKV 16K) |
-| Muse-Glimmer-1.5-30B-4bit + DFlash2 + ANE | ~18.5 GB RSS (14.95 GiB target + 2.6 GB Q8 drafter) | **32.52 tok/s** coding · **73.77 tok/s** 2K decode · **331.73 tok/s** 2K prefill | Zero-MLX (`muse_glimmer_verify` + single-pass 2560-tok ANE + Q8 KV MMA prefill + fused 8-sg SDPA/lm_head argmax) |
+| Qwen4-35B-A3B-4bit + DFlash2 + ANE | ~7.59–8.55 GB server RSS (11.5 GB PLE via CPU `pread`) | **139.6 / 130.1 tok/s** 6-scene median (`T=0 / T=0.7`; math **224.6**) · **132.7 tok/s** 2-req `T=0.7` · **1,002.5 tok/s** 8K prefill · **0.15 s** 6K warm TTFT (38.9×) | v0.0.15 (`qwen4_verify` + Macro-Chunk-256 + Hadamard INT8 KV + 8-slot `PrefixCache`) |
+| Qwen3.8-27B-4bit + DSpine / DFlash2 + ANE | ~17.10–19.35 GB RSS (fits in 48GB) | **56.35 tok/s** lossless single · **62.49 tok/s** 2-req DSpine · **351.7 / 328.4 tok/s** 2K/8K prefill | v0.0.15 (`qwen38_verify` + Hadamard INT8 KV + 8-slot `PrefixCache` + `T>0` pair batching) |
+| Inkling-2-Mini-4bit + DFlash2 + ANE | ~17.98 GB RSS | **72.6 / 69.4 tok/s** 6-scene median (`T=0 / T=0.7`; math **92.9**) · **81.8 tok/s** 2-req `T=0.7` · **673.3 tok/s** 10K prefill · **0.21 s** 6K warm TTFT (43.4×) | v0.0.15 (`inkling2_verify` + Macro-Chunk-256 + 8-slot `PrefixCache` + `T>0` 4-slot batching) |
+| Muse-Glimmer-1.5-30B-4bit + DFlash2 + ANE | ~18.5 GB RSS (14.95 GiB target + 2.6 GB Q8 drafter) | **51.6 / 50.6 tok/s** 6-scene median (`T=0 / T=0.7`; code **56.8**, file edit **74.5**, summary **93.5**) · **373.5 tok/s** 8.8K prefill · **0.75 s** 5.2K warm TTFT (19.2×) · **31.0 tok/s** 2-req `T=0.7` | v0.0.15 (`muse_glimmer_verify` + `BN=16 BM=16` single-read verify + 0-MB Q8 FlashAttention MMA + 2560-tok ANE + 8-slot `PrefixCache`) |
 | DeepSeek V4 Flash 4bit (284B MoE) | ~20.3GiB RSS + SSD for cold experts | **1.24 tok/s** effective completion | 284B model under a 48GB budget via expert streaming |
 | Llama / Mistral / Qwen2/3 / Gemma / GLM / Phi registry models | model-dependent | compatibility paths | see [Choose a path](#choose-a-path) |
 
@@ -378,6 +378,16 @@ Cold-start 16K context (`T=0.0`, `DMLX_*_PAGED_KV=1`), 6/6 Needle recall PASS, a
 | **Qwen4-35B-A3B-4bit** | `61.12 tok/s` | **`61.02 tok/s` (99.8%)** | **`41.84 tok/s`** *(259 MB SSD)* | PASS 1/1 in `27.87 s` (`9.62 GB` RSS) |
 | **Qwen3.8-27B-4bit** | `55.65 tok/s` | **`54.34 tok/s` (97.6%)** | **`39.14 tok/s`** *(928 MB SSD)* | PASS 1/1 in `109.23 s` (`19.35 GB` RSS) |
 | **Inkling-2-Mini-4bit** | `44.08 tok/s` | **`44.11 tok/s` (100.1%)** | **`25.49 tok/s`** *(~450 MB SSD)* | PASS 1/1 in `26.93 s` (`17.98 GB` RSS) |
+
+### Multi-Scene Flagship Benchmarks (v0.0.15, Apple M4 Pro 48GB)
+
+Single-machine measurements on Apple M4 Pro (48 GB unified memory, 273 GB/s), Zero-MLX default release binary (`dmlx serve --speculative-mtp 7`), `max_tokens=256` per scene, `top_p=0.95`. Harness: [`scripts/bench_multiscene.py`](scripts/bench_multiscene.py); raw JSON: [`benchmarks/results/multiscene_v0.0.15.json`](benchmarks/results/multiscene_v0.0.15.json).
+
+| Model | `code` (`T=0 / 0.7`) | `file_edit` (`T=0 / 0.7`) | `json` (`T=0 / 0.7`) | `math` (`T=0 / 0.7`) | `summary` (`T=0 / 0.7`) | `prose` (`T=0 / 0.7`) | 6-Scene Median (`T=0 / 0.7`) | 8K+ Prefill | 5–6K Warm TTFT (`PrefixCache`) | `B=2` `T=0.7` (agg) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Qwen4-35B-A3B-4bit** | 148.7 / 132.0 | 130.6 / 113.4 | 122.6 / 130.0 | **224.6 / 195.8** | 149.8 / 130.2 | 108.8 / 102.5 | **139.6 / 130.1 tok/s** | **1,002.5 tok/s** *(8.2K)* | `5.86 s -> 0.15 s` (**38.9×**) | **132.7 tok/s** |
+| **Inkling-2-Mini-4bit** | 82.7 / 72.8 | 75.8 / 69.7 | 64.0 / 69.1 | **92.9 / 88.8** | 69.3 / 62.2 | 66.1 / 64.4 | **72.6 / 69.4 tok/s** | **673.3 tok/s** *(10.3K)* | `8.99 s -> 0.21 s` (**43.4×**) | **81.8 tok/s** |
+| **Muse-Glimmer-1.5-30B-4bit** | 56.8 / 30.9 | 64.5 / **74.5** | 46.5 / 35.1 | **72.3 / 66.1** | 44.9 / **93.5** | 32.1 / 31.6 | **51.6 / 50.6 tok/s** | **373.5 tok/s** *(8.8K)* | `14.29 s -> 0.75 s` (**19.2×**) | **31.0 tok/s** |
 
 ### Sampled Speculative Decoding & 2-Request Pair-Batching (v0.0.12, Apple M4 Pro 48GB)
 

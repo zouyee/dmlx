@@ -29,7 +29,7 @@ const Inkling2Config = ink2_loader.Inkling2Config;
 const MAX_PHYS: usize = 24;
 const MAX_VISITS: usize = 48;
 const INITIAL_KV_CAP: i32 = 1024;
-const MAX_PREFIX_SLOTS: usize = 2;
+const MAX_PREFIX_SLOTS: usize = 8;
 const MAX_PREFIX_TOKENS: usize = 32768;
 
 const Ink2VisitSnap = struct {
@@ -911,27 +911,34 @@ pub const Inkling2NativeRunner = struct {
         for (0..MAX_VISITS) |vi| {
             const v = &self.visits[vi];
             const dst = &entry.visits[vi];
-            dst.cache_start = v.cache_start;
-            dst.cache_len = v.cache_len;
+            // Compact local sliding visits to their active window so long prompts
+            // stay well inside the host PrefixCache byte budget.
+            const keep_len: i32 = if (v.window > 0 and v.cache_len > v.window) v.window else v.cache_len;
+            const drop_rows: i32 = v.cache_len - keep_len;
+            dst.cache_start = v.cache_start + drop_rows;
+            dst.cache_len = keep_len;
             dst.cache_offset = v.cache_offset;
             dst.is_affine8 = v.is_affine8;
 
-            const len_u: usize = @intCast(@max(v.cache_len, 0));
+            const len_u: usize = @intCast(@max(keep_len, 0));
+            const drop_u: usize = @intCast(@max(drop_rows, 0));
             const cap_u: usize = @intCast(@max(v.cache_cap, 0));
-            if (len_u > 0 and len_u <= cap_u) {
+            if (len_u > 0 and drop_u + len_u <= cap_u) {
                 const row_bytes: usize = if (v.is_affine8) 128 else 128 * 2;
                 const head_used = len_u * row_bytes;
+                const head_drop = drop_u * row_bytes;
                 const head_cap = cap_u * row_bytes;
                 dst.k_cache = try self.allocator.alloc(u8, 8 * head_used);
                 dst.v_cache = try self.allocator.alloc(u8, 8 * head_used);
                 const ks: [*]const u8 = @ptrCast(v.k_cache.constPtr().?);
                 const vs: [*]const u8 = @ptrCast(v.v_cache.constPtr().?);
                 for (0..8) |hi| {
-                    @memcpy(dst.k_cache[hi * head_used .. (hi + 1) * head_used], ks[hi * head_cap .. hi * head_cap + head_used]);
-                    @memcpy(dst.v_cache[hi * head_used .. (hi + 1) * head_used], vs[hi * head_cap .. hi * head_cap + head_used]);
+                    @memcpy(dst.k_cache[hi * head_used .. (hi + 1) * head_used], ks[hi * head_cap + head_drop .. hi * head_cap + head_drop + head_used]);
+                    @memcpy(dst.v_cache[hi * head_used .. (hi + 1) * head_used], vs[hi * head_cap + head_drop .. hi * head_cap + head_drop + head_used]);
                 }
                 if (v.is_affine8) {
                     const sb_head_used = len_u * 4;
+                    const sb_head_drop = drop_u * 4;
                     const sb_head_cap = cap_u * 4;
                     dst.k_scales = try self.allocator.alloc(u8, 8 * sb_head_used);
                     dst.k_biases = try self.allocator.alloc(u8, 8 * sb_head_used);
@@ -942,10 +949,10 @@ pub const Inkling2NativeRunner = struct {
                     const vss: [*]const u8 = @ptrCast(v.v_scales.constPtr().?);
                     const vbs: [*]const u8 = @ptrCast(v.v_biases.constPtr().?);
                     for (0..8) |hi| {
-                        @memcpy(dst.k_scales[hi * sb_head_used .. (hi + 1) * sb_head_used], kss[hi * sb_head_cap .. hi * sb_head_cap + sb_head_used]);
-                        @memcpy(dst.k_biases[hi * sb_head_used .. (hi + 1) * sb_head_used], kbs[hi * sb_head_cap .. hi * sb_head_cap + sb_head_used]);
-                        @memcpy(dst.v_scales[hi * sb_head_used .. (hi + 1) * sb_head_used], vss[hi * sb_head_cap .. hi * sb_head_cap + sb_head_used]);
-                        @memcpy(dst.v_biases[hi * sb_head_used .. (hi + 1) * sb_head_used], vbs[hi * sb_head_cap .. hi * sb_head_cap + sb_head_used]);
+                        @memcpy(dst.k_scales[hi * sb_head_used .. (hi + 1) * sb_head_used], kss[hi * sb_head_cap + sb_head_drop .. hi * sb_head_cap + sb_head_drop + sb_head_used]);
+                        @memcpy(dst.k_biases[hi * sb_head_used .. (hi + 1) * sb_head_used], kbs[hi * sb_head_cap + sb_head_drop .. hi * sb_head_cap + sb_head_drop + sb_head_used]);
+                        @memcpy(dst.v_scales[hi * sb_head_used .. (hi + 1) * sb_head_used], vss[hi * sb_head_cap + sb_head_drop .. hi * sb_head_cap + sb_head_drop + sb_head_used]);
+                        @memcpy(dst.v_biases[hi * sb_head_used .. (hi + 1) * sb_head_used], vbs[hi * sb_head_cap + sb_head_drop .. hi * sb_head_cap + sb_head_drop + sb_head_used]);
                     }
                 }
             }

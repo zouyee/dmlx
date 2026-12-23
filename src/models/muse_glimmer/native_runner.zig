@@ -93,7 +93,7 @@ const NativeLayerWeights = struct {
     }
 };
 
-const MAX_PREFIX_SLOTS: usize = 2;
+const MAX_PREFIX_SLOTS: usize = 8;
 const MAX_PREFIX_TOKENS: usize = 32768;
 
 const MusePrefixSlot = struct {

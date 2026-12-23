@@ -20,7 +20,7 @@ const qwen4_nv = @import("../../metal_infer/qwen4_verify.zig");
 const Qwen4NativeStates = state_mod.Qwen4NativeStates;
 const Qwen4NativeDFlash2 = df2_mod.Qwen4NativeDFlash2;
 
-const MAX_SLOTS: usize = 2;
+const MAX_SLOTS: usize = 8;
 const MAX_SNAP_TOKENS: usize = 32768;
 const QSA_COMPRESS: usize = 4;
 const QSA_DIM: usize = 128;

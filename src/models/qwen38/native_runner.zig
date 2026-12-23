@@ -32,7 +32,7 @@ const MAX_LAYERS: usize = 64;
 const MAX_GDN: usize = 48;
 const MAX_ATTN: usize = 16;
 const INITIAL_KV_CAP: i32 = 1024;
-const MAX_PREFIX_SLOTS: usize = 2;
+const MAX_PREFIX_SLOTS: usize = 8;
 const MAX_SNAP_TOKENS: usize = 32768;
 
 const NativeQ4 = struct {

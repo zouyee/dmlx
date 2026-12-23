@@ -5,14 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.0.15] - 2026-12-23
 
 ### Highlights
 - **Zero-MLX Default Main Binary (`dmlx`, `-Denable_mlx=false` by Default)**:
   - Made pure Zero-MLX the default build for the main `dmlx` binary (`6.9 MB`, zero `libmlx`/`libmlxc`/`libc++` linkage — verified via `otool -L`), delivering full `dmlx serve` (OpenAI / Anthropic / Responses / `/v1/realtime`), `dmlx chat`, `dmlx doctor`, `dmlx setup`/`pull`/`connect` across **all 5 flagship native models** (`qwen4_moe`, `qwen3_5`, `qwen3_omni_moe`, `inkling2_loop`, `muse_glimmer`).
-  - Verified default Zero-MLX `dmlx serve` E2E gate on `Qwen4-35B-A3B-4bit`: `SELF=True`, `161.5 tok/s` short decode, `991.7 tok/s` 2K prefill, `993.6 tok/s` 8K prefill / `133.6 tok/s` 8K decode (`ret=0.81`).
   - Legacy MLX paths (DeepSeek V4, GLM-5.3, Llama/LLaVA, Flux, Trainer) and `dmlx-audio` (Whisper/Kokoro) remain opt-in via `-Denable_mlx=true` / `zig build audio-plugin`.
   - Fixed `EngineLoop.createCaches()` skipping unnecessary 40-layer MLX KV cache allocations on `internal_cache`/`mlx_free` models, fixed uninitialized `ane_qkvz`/`ane_out`/`ane_sh` fields in `Qwen4NativeRunner.init` on `deinit`, and removed orphaned MLX-only MiniMax & Nemotron-H prototypes (`-2,463` LOC).
+- **Muse-Glimmer-1.5-30B Full Zero-MLX Native Engine & DFlash-2 Acceleration**:
+  - Added single-CB native Metal + 2560-token ANE FFN engine (`src/metal_infer/muse_glimmer_verify.{h,m,zig}`, `src/models/muse_glimmer/native_runner.zig`) with `BN=16, BM=16` single-weight-read Q4 verify (`L=16`), roofline-adaptive `L=8 <-> L=16` switching, `DualSam-15` edit burst bypass (`111.3 tok/s`), and unified `MuseDispatchPlan` single-source-of-truth FP16/BF16 dispatch.
+  - Added **0-MB Online `Q8_GS32` FlashAttention MMA** (`src/metal_infer/metal_prefill_attn.{h,m,zig}` + `metal_prefill_attn_kernels.h`), removing the 8K `kv_stage` ceiling and lifting Muse 8.8K prefill from `197.9 -> 373.5–380.2 tok/s` (`SELF=True`).
+  - Added 2-slot weight-shared `NativeBatchOps` (`muse_glimmer_native_verify_pair`) and lossless `temp > 0` speculative decoding (`stepSpeculativeSampled` + `stepBatchSpeculativeSampled`).
+- **Unified 8-Slot Byte-Budgeted `PrefixCache` & Lossless `temp > 0` Speculative Batching Across All 5 Native Runners**:
+  - Unified all 5 native runners (`qwen4`, `qwen38`, `qwen3_omni`, `inkling2`, `muse_glimmer`) onto `PrefixCache(Slot, 8)` (`src/models/common/prefix_slot_table.zig`) with system-RAM-adaptive byte budget (`<=24 GB -> 256 MB`, `<=48 GB -> 1 GB`, `>48 GB -> 2 GB`, `DMLX_PREFIX_CACHE_MB` override), strict `allow_exact` guard, `DmlxKvSnapshot` in `metal_kv_cache.h`, `Qwen4NativeDFlash2.RingSnapshot`, and sliding-window snapshot compaction on Inkling-2.
+  - Wired lossless `temp > 0` speculative decoding (`stepSpeculativeSampled`) and concurrent `temp > 0` / mixed greedy+sampled batching (`stepBatchSpeculativeSampled`) across all 5 native runners.
+  - **Multi-Scene Flagship Benchmarks (Apple M4 Pro 48 GB, `--speculative-mtp 7`, `benchmarks/results/multiscene_v0.0.15.json`)**:
+    - **Qwen4-35B-A3B-4bit**: 6-scene median **139.6 / 130.1 tok/s** (`T=0 / T=0.7`; math **224.6 / 195.8**), 8.2K prefill **1,002.5 tok/s**, 6K warm TTFT `5.86 s -> 0.15 s` (**38.9×**), `B=2 T=0.7` **132.7 tok/s**.
+    - **Inkling-2-Mini-4bit**: 6-scene median **72.6 / 69.4 tok/s** (`T=0 / T=0.7`; math **92.9 / 88.8**), 10.3K prefill **673.3 tok/s**, 6K warm TTFT `8.99 s -> 0.21 s` (**43.4×**), `B=2 T=0.7` **81.8 tok/s**.
+    - **Muse-Glimmer-1.5-30B-4bit**: 6-scene median **51.6 / 50.6 tok/s** (`T=0 / T=0.7`; code **56.8**, file edit **74.5**, summary **93.5**), 8.8K prefill **373.5 tok/s**, 5.2K warm TTFT `14.29 s -> 0.75 s` (**19.2×**), `B=2 T=0.7` **31.0 tok/s**.
 - **Zero-MLX Audio Decoupling (Pure CPU Silero VAD + `dmlx-audio` Sidecar Plugin)**:
   - Rewrote `SileroVad` (`src/audio/vad.zig`) to pure Zero-MLX CPU F32 inference using `native_loader/safetensors.zig`, eliminating MLX and `gpu_lock` contention on `/v1/realtime` VAD hot paths.
   - Added isolated `dmlx-audio` sidecar plugin (`zig build audio-plugin`, `src/audio_plugin_main.zig` + `src/audio/audio_plugin_client.zig`) communicating over newline-delimited JSON pipes with `FD_CLOEXEC`/`F_SETNOSIGPIPE`/`EINTR` hardening, and updated `src/audio/backend.zig` to prefer `dmlx-audio` and skip MLX audio imports when `-Denable_mlx=false`.
