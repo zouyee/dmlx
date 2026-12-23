@@ -115,6 +115,18 @@ const MuseGlimmerNativeOnlyAdapter = struct {
         return self.runner.stepSpeculative(anchor_tok, out_tokens);
     }
 
+    fn nativeStepSpeculativeSampled(
+        ptr: *anyopaque,
+        anchor_tok: u32,
+        params: generation.NativeSampleParams,
+        out_tokens: []u32,
+    ) anyerror!usize {
+        const self: *MuseGlimmerNativeOnlyAdapter = @ptrCast(@alignCast(ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        return self.runner.stepSpeculativeSampled(anchor_tok, params, out_tokens);
+    }
+
     fn configureSpeculativeFn(ptr: *anyopaque, speculative_mtp: ?usize, max_seq_len: usize, io: std.Io) bool {
         _ = max_seq_len;
         _ = io;
@@ -293,6 +305,7 @@ const muse_native_decode_ops = generation.NativeDecodeOps{
     .forward = &MuseGlimmerNativeOnlyAdapter.nativeForwardTokens,
     .reset = &MuseGlimmerNativeOnlyAdapter.nativeReset,
     .stepSpeculative = &MuseGlimmerNativeOnlyAdapter.nativeStepSpeculative,
+    .stepSpeculativeSampled = &MuseGlimmerNativeOnlyAdapter.nativeStepSpeculativeSampled,
 };
 
 const muse_native_only_lifecycle = generation.LifecycleOps{

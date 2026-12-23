@@ -181,6 +181,13 @@ pub const NativeBatchOps = struct {
     releaseSlot: *const fn (ctx: *anyopaque, slot: usize) void,
 };
 
+pub const NativeSampleParams = struct {
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    rand: std.Random,
+};
+
 pub const NativeDecodeOps = struct {
     reset: *const fn (ctx: *anyopaque) anyerror!void,
     /// Runs prefill or decode for `tokens`. When `out_logits_f32` is non-null,
@@ -190,6 +197,15 @@ pub const NativeDecodeOps = struct {
     /// Accepts `anchor_tok`, writes 1..N greedy-verified tokens into `out_tokens`,
     /// and returns the count written (last emitted token becomes the next anchor).
     stepSpeculative: ?*const fn (ctx: *anyopaque, anchor_tok: u32, out_tokens: []u32) anyerror!usize = null,
+    /// Optional lossless sampled speculative verify step (`temperature > 0`).
+    /// Accepts `anchor_tok` and sampling parameters, performs exact rejection/residual
+    /// verification, writes 1..N emitted tokens into `out_tokens`, and returns the count written.
+    stepSpeculativeSampled: ?*const fn (
+        ctx: *anyopaque,
+        anchor_tok: u32,
+        params: NativeSampleParams,
+        out_tokens: []u32,
+    ) anyerror!usize = null,
     /// Optional multi-slot continuous batching hooks (up to `max_slots` concurrent requests).
     batch: ?*const NativeBatchOps = null,
 };
@@ -1132,6 +1148,27 @@ fn streamGenerateCtxImpl(
                     }
                     continue;
                 }
+            } else if (config.temperature > 0.0 and config.repetition_penalty == 1.0) {
+                if (nd.stepSpeculativeSampled) |spec_sampled_fn| {
+                    var buf: [16]u32 = undefined;
+                    const n = try spec_sampled_fn(model.ptr, prev_token, .{
+                        .temperature = config.temperature,
+                        .top_k = config.top_k,
+                        .top_p = config.top_p,
+                        .rand = sampler.prng.random(),
+                    }, &buf);
+                    if (n == 0) return;
+                    for (buf[0..n]) |tok| {
+                        generated += 1;
+                        const is_done = isStopToken(tok, config.stop_tokens) or generated >= config.max_tokens;
+                        callback(ctx_ptr, tok, is_done);
+                        if (is_done) return;
+                        try generated_tokens.append(ctx.allocator, tok);
+                        sampler.context_tokens = generated_tokens.items;
+                        prev_token = tok;
+                    }
+                    continue;
+                }
             }
             const one = [_]u32{prev_token};
             const greedy = try nd.forward(model.ptr, &one, logits_buf);
@@ -1298,6 +1335,29 @@ fn generateImpl(
                 if (nd.stepSpeculative) |spec_fn| {
                     var buf: [16]u32 = undefined;
                     const n = try spec_fn(model.ptr, next_tok, &buf);
+                    if (n == 0) break;
+                    var hit_stop = false;
+                    for (buf[0..n]) |tok| {
+                        try out.append(ctx.allocator, tok);
+                        sampler.context_tokens = out.items;
+                        next_tok = tok;
+                        if (isStopToken(tok, config.stop_tokens) or out.items.len >= config.max_tokens) {
+                            hit_stop = true;
+                            break;
+                        }
+                    }
+                    if (hit_stop) break;
+                    continue;
+                }
+            } else if (config.temperature > 0.0 and config.repetition_penalty == 1.0) {
+                if (nd.stepSpeculativeSampled) |spec_sampled_fn| {
+                    var buf: [16]u32 = undefined;
+                    const n = try spec_sampled_fn(model.ptr, next_tok, .{
+                        .temperature = config.temperature,
+                        .top_k = config.top_k,
+                        .top_p = config.top_p,
+                        .rand = sampler.prng.random(),
+                    }, &buf);
                     if (n == 0) break;
                     var hit_stop = false;
                     for (buf[0..n]) |tok| {

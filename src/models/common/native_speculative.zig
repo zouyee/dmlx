@@ -145,17 +145,28 @@ pub const NativeSpecPlanner = struct {
         out_tokens: *[7]u32,
         out_parents: *[7]i32,
     ) usize {
-        if (!self.copy_enabled or self.history.items.len < 6) return 0;
+        return self.queryBypassSlice(out_tokens, out_parents, self.max_nodes);
+    }
+
+    /// Variable-width Dual-SAM bypass supporting wide verify kernels (e.g. `L = 16` -> 15 draft tokens).
+    pub fn queryBypassSlice(
+        self: *NativeSpecPlanner,
+        out_tokens: []u32,
+        out_parents: []i32,
+        max_len: usize,
+    ) usize {
+        const cap = @min(max_len, @min(out_tokens.len, out_parents.len));
+        if (!self.copy_enabled or cap == 0 or self.history.items.len < 6) return 0;
         self.sam.ingest(self.allocator, self.history.items);
         const prop = self.sam.queryBypass(
             self.history.items,
-            self.max_nodes,
-            self.max_nodes,
+            cap,
+            cap,
             5,
             8,
             true,
         ) orelse return 0;
-        const n = @min(prop.len, self.max_nodes);
+        const n = @min(prop.len, cap);
         if (n == 0) return 0;
         for (0..n) |j| {
             out_tokens[j] = self.history.items[prop.start_pos + j];
@@ -378,6 +389,166 @@ pub const NativeSpecPlanner = struct {
     }
 };
 
+pub const SampledTokenResult = struct {
+    token: u32,
+    accepted: bool,
+};
+
+/// Lossless 1-hot speculative rejection sampling over a single target logit row.
+///
+/// Given a deterministic (1-hot) proposal `draft_tok` and target distribution `p`
+/// (defined by `temperature`, `top_k`, `top_p`):
+/// - Accepts `draft_tok` with exact probability `p(draft_tok)`.
+/// - On reject, samples from the exact residual `p_res(x) = p(x) / (1 - p(draft_tok))` for `x != draft_tok`.
+/// - When `draft_tok == null` (bonus position or plain decode), samples directly from `p`.
+///
+/// The resulting marginal output distribution is mathematically identical to sampling from `p`.
+pub fn verifySampledToken(
+    logits: []const f32,
+    draft_tok: ?u32,
+    temperature: f32,
+    top_k_raw: usize,
+    top_p: f32,
+    rand: std.Random,
+) SampledTokenResult {
+    if (logits.len == 0) return .{ .token = draft_tok orelse 0, .accepted = false };
+    const inv_t: f32 = 1.0 / @max(temperature, 1e-6);
+    const k_lim: usize = @min(logits.len, if (top_k_raw > 0 and top_k_raw <= 256) top_k_raw else 64);
+
+    var top_vals: [256]f32 = .{-std.math.inf(f32)} ** 256;
+    var top_ids: [256]u32 = .{0} ** 256;
+    var min_val: f32 = -std.math.inf(f32);
+    var min_idx: usize = 0;
+
+    for (logits, 0..) |v, idx| {
+        if (v > min_val) {
+            top_vals[min_idx] = v;
+            top_ids[min_idx] = @intCast(idx);
+            min_val = top_vals[0];
+            min_idx = 0;
+            for (1..k_lim) |j| {
+                if (top_vals[j] < min_val) {
+                    min_val = top_vals[j];
+                    min_idx = j;
+                }
+            }
+        }
+    }
+
+    for (1..k_lim) |i| {
+        const key_v = top_vals[i];
+        const key_id = top_ids[i];
+        var j = i;
+        while (j > 0 and top_vals[j - 1] < key_v) : (j -= 1) {
+            top_vals[j] = top_vals[j - 1];
+            top_ids[j] = top_ids[j - 1];
+        }
+        top_vals[j] = key_v;
+        top_ids[j] = key_id;
+    }
+
+    const max_v = top_vals[0];
+    var probs: [256]f32 = undefined;
+    var sum: f32 = 0.0;
+    for (0..k_lim) |i| {
+        const p = @exp((top_vals[i] - max_v) * inv_t);
+        probs[i] = p;
+        sum += p;
+    }
+    if (sum <= 0.0 or !std.math.isFinite(sum)) {
+        const tok = top_ids[0];
+        return .{ .token = tok, .accepted = if (draft_tok) |d| tok == d else false };
+    }
+
+    var eff_len: usize = k_lim;
+    if (top_p > 0.0 and top_p < 1.0) {
+        var cum: f32 = 0.0;
+        for (0..k_lim) |i| {
+            cum += probs[i] / sum;
+            if (cum >= top_p) {
+                eff_len = i + 1;
+                break;
+            }
+        }
+    }
+
+    var eff_sum: f32 = 0.0;
+    for (0..eff_len) |i| eff_sum += probs[i];
+    if (eff_sum <= 0.0 or !std.math.isFinite(eff_sum)) {
+        const tok = top_ids[0];
+        return .{ .token = tok, .accepted = if (draft_tok) |d| tok == d else false };
+    }
+    const inv_eff = 1.0 / eff_sum;
+    for (0..eff_len) |i| probs[i] *= inv_eff;
+
+    var exclude_idx: ?usize = null;
+    if (draft_tok) |d| {
+        for (0..eff_len) |i| {
+            if (top_ids[i] == d) {
+                const p_d = probs[i];
+                if (rand.float(f32) < p_d) {
+                    return .{ .token = d, .accepted = true };
+                }
+                exclude_idx = i;
+                break;
+            }
+        }
+    }
+
+    var rem_sum: f32 = 0.0;
+    for (0..eff_len) |i| {
+        if (exclude_idx != null and i == exclude_idx.?) continue;
+        rem_sum += probs[i];
+    }
+    if (rem_sum <= 0.0) {
+        // Draft token had probability 1.0 (only token in support).
+        const tok = if (exclude_idx) |ei| top_ids[ei] else top_ids[0];
+        return .{ .token = tok, .accepted = if (draft_tok) |d| tok == d else false };
+    }
+
+    var r = rand.float(f32) * rem_sum;
+    var last_valid: u32 = top_ids[0];
+    for (0..eff_len) |i| {
+        if (exclude_idx != null and i == exclude_idx.?) continue;
+        last_valid = top_ids[i];
+        r -= probs[i];
+        if (r <= 0.0) return .{ .token = last_valid, .accepted = false };
+    }
+    return .{ .token = last_valid, .accepted = false };
+}
+
+/// Lossless sampled verification over a linear draft chain `ids[0..verify_len]`,
+/// where `ids[0]` is the anchor and `ids[1..verify_len]` are draft tokens.
+/// `logits_rows` holds `verify_len` contiguous rows of length `vocab_size`.
+/// Writes `1..verify_len` accepted/resampled tokens into `out_tokens` and their
+/// row indices into `out_path`, returning `acc_len`.
+pub fn verifySampledChain(
+    ids: []const u32,
+    logits_rows: []const f32,
+    vocab_size: usize,
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    rand: std.Random,
+    out_tokens: []u32,
+    out_path: []i32,
+) usize {
+    const verify_len = @min(ids.len, @min(out_tokens.len, out_path.len));
+    if (verify_len == 0 or vocab_size == 0) return 0;
+
+    var acc_len: usize = 0;
+    for (0..verify_len) |i| {
+        const row = logits_rows[i * vocab_size .. (i + 1) * vocab_size];
+        const draft_opt: ?u32 = if (i + 1 < verify_len) ids[i + 1] else null;
+        const res = verifySampledToken(row, draft_opt, temperature, top_k, top_p, rand);
+        out_tokens[acc_len] = res.token;
+        out_path[acc_len] = @intCast(i);
+        acc_len += 1;
+        if (!res.accepted) break;
+    }
+    return acc_len;
+}
+
 test "NativeSpecPlanner bypass hits repeated prompt suffix and adaptive shrinks on miss" {
     var planner = NativeSpecPlanner.init(std.testing.allocator, 7);
     defer planner.deinit();
@@ -400,4 +571,68 @@ test "NativeSpecPlanner bypass hits repeated prompt suffix and adaptive shrinks 
     }
     try std.testing.expect(planner.pickDraftNodes() <= 4);
     _ = native_cal;
+}
+
+test "NativeSpecPlanner queryBypassSlice proposes up to 15 tokens for L=16 verify" {
+    var planner = NativeSpecPlanner.init(std.testing.allocator, 7);
+    defer planner.deinit();
+
+    var prompt: [30]u32 = undefined;
+    for (0..25) |i| prompt[i] = @intCast(100 + i);
+    // Repeat first 5 tokens at the end to trigger a 15-token continuation.
+    for (0..5) |i| prompt[25 + i] = prompt[i];
+    planner.recordPrompt(&prompt, prompt[5]);
+
+    var toks: [15]u32 = undefined;
+    var pars: [15]i32 = undefined;
+    const n = planner.queryBypassSlice(&toks, &pars, 15);
+    try std.testing.expectEqual(@as(usize, 15), n);
+    for (0..15) |i| {
+        try std.testing.expectEqual(@as(u32, @intCast(106 + i)), toks[i]);
+        try std.testing.expectEqual(if (i == 0) @as(i32, -1) else @as(i32, @intCast(i - 1)), pars[i]);
+    }
+}
+
+test "verifySampledToken preserves exact target distribution for any 1-hot draft proposal" {
+    const logits = [_]f32{ 2.0, 1.2, 0.5, -0.3, -2.0, -5.0 };
+    const temp: f32 = 0.8;
+    const top_k: usize = 4;
+    const top_p: f32 = 0.95;
+
+    // Reference exact top-k=4, top-p=0.95 distribution.
+    var expected: [6]f64 = .{0} ** 6;
+    var sum: f64 = 0.0;
+    for (0..4) |i| {
+        expected[i] = @exp((@as(f64, logits[i]) - @as(f64, logits[0])) / @as(f64, temp));
+        sum += expected[i];
+    }
+    var cum: f64 = 0.0;
+    var eff_len: usize = 4;
+    for (0..4) |i| {
+        cum += expected[i] / sum;
+        if (cum >= top_p) {
+            eff_len = i + 1;
+            break;
+        }
+    }
+    var eff_sum: f64 = 0.0;
+    for (0..eff_len) |i| eff_sum += expected[i];
+    for (0..6) |i| expected[i] = if (i < eff_len) expected[i] / eff_sum else 0.0;
+
+    // Verify marginal distribution matches exact target for high-prob draft (0),
+    // medium-prob draft (1), low-prob draft (2), and out-of-support draft (5).
+    const drafts = [_]?u32{ 0, 1, 2, 5, null };
+    const trials: usize = 60_000;
+    for (drafts) |d| {
+        var prng = std.Random.DefaultPrng.init(0x5eed1234);
+        var counts: [6]usize = .{0} ** 6;
+        for (0..trials) |_| {
+            const res = verifySampledToken(&logits, d, temp, top_k, top_p, prng.random());
+            counts[res.token] += 1;
+        }
+        for (0..6) |i| {
+            const emp = @as(f64, @floatFromInt(counts[i])) / @as(f64, @floatFromInt(trials));
+            try std.testing.expect(@abs(emp - expected[i]) < 0.008);
+        }
+    }
 }

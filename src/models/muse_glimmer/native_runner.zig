@@ -17,6 +17,7 @@ const q38_nv = @import("../../metal_infer/qwen38_verify.zig");
 const native_df2 = @import("../qwen4/native_dflash2.zig");
 const config_mod = @import("config.zig");
 const native_spec = @import("../common/native_speculative.zig");
+const generation = @import("../../generation.zig");
 const runtime_config = @import("../../runtime_config.zig");
 
 const MetalRuntime = rt_mod.MetalRuntime;
@@ -104,6 +105,7 @@ pub const MuseGlimmerNativeRunner = struct {
     ane_ffn_tried: bool = false,
     df2: ?*native_df2.Qwen4NativeDFlash2 = null,
     embed_bf16_host: ?[]u16 = null,
+    spec_logits_buf: ?[]f32 = null,
     max_draft_nodes: usize = 7,
     adaptive_draft_nodes: usize = 7,
     full_attn_kv_bits: u8,
@@ -260,6 +262,7 @@ pub const MuseGlimmerNativeRunner = struct {
         self.spec.deinit();
         if (self.df2) |df2| df2.deinit();
         if (self.embed_bf16_host) |emb| self.allocator.free(emb);
+        if (self.spec_logits_buf) |buf| self.allocator.free(buf);
         if (self.ane_ffn) |ane| ane_split_mod.ane_split_destroy(ane);
         muse_nv.muse_glimmer_native_destroy(self.eng);
         for (self.layers) |*l| l.deinit(&self.rt);
@@ -584,8 +587,65 @@ pub const MuseGlimmerNativeRunner = struct {
         return next_tok;
     }
 
-    /// Zero-weight lossless speculative step driven by `NativeSpecPlanner.stepTree`.
-    /// Verifies `L = 1..8` chain tokens in one `muse_glimmer_native_forward_ids_ex` CB
+    const DraftProposal = struct {
+        n_draft: usize,
+        sam_n: usize,
+    };
+
+    fn proposeDraftChain(self: *MuseGlimmerNativeRunner, anchor_tok: u32, draft_toks: *[15]u32) !DraftProposal {
+        var sam_toks: [15]u32 = undefined;
+        var sam_pars: [15]i32 = undefined;
+        const sam_raw = self.spec.queryBypassSlice(&sam_toks, &sam_pars, 15);
+        if (sam_raw > 0) {
+            // Crossing L=8 -> L>8 switches from BM=8 (~78ms) to BM=16 (~132ms),
+            // whose break-even is L >= 14 (sam_n >= 13). Clamp 8..12 to 7.
+            const sam_n: usize = if (sam_raw >= 8 and sam_raw < 13) 7 else sam_raw;
+            for (0..sam_n) |i| draft_toks[i] = sam_toks[i];
+            if (self.df2) |df2| df2.sync();
+            return .{ .n_draft = sam_n, .sam_n = sam_n };
+        }
+        if (self.df2) |df2| {
+            const eff_nodes: usize = blk_n: {
+                if (std.c.getenv("DMLX_DF2_TREE_NODES")) |raw| {
+                    break :blk_n @max(@as(usize, 1), @min(std.fmt.parseInt(usize, std.mem.span(raw), 10) catch self.max_draft_nodes, 15));
+                }
+                if (df2.cfg.block_size >= 16) {
+                    break :blk_n self.adaptive_draft_nodes;
+                }
+                break :blk_n self.max_draft_nodes;
+            };
+            var tree = try df2.draftTreeWithBranching(anchor_tok, eff_nodes, 1);
+            defer tree.deinit();
+            const n_draft = @min(tree.tokens.len, 15);
+            for (0..n_draft) |i| draft_toks[i] = tree.tokens[i];
+            return .{ .n_draft = n_draft, .sam_n = 0 };
+        }
+        return .{ .n_draft = 0, .sam_n = 0 };
+    }
+
+    fn updateAdaptiveDepth(self: *MuseGlimmerNativeRunner, sam_n: usize, verify_len: usize, acc_len: usize) void {
+        const df2 = self.df2 orelse return;
+        if (sam_n == 0 and df2.cfg.block_size >= 16 and std.c.getenv("DMLX_DF2_TREE_NODES") == null) {
+            // Roofline-adaptive L=8 <-> L=16 switching: stay at ridge point L=8 (~75 ms)
+            // during moderate-acceptance coding, expand to L=16 (~130 ms) when L=8 saturates
+            // (acc >= 7), and snap back to L=8 when L=16 acceptance drops below break-even (< 10).
+            if (verify_len <= 8 and acc_len >= verify_len - 1) {
+                self.adaptive_draft_nodes = 15;
+            } else if (verify_len > 8 and acc_len < 10) {
+                self.adaptive_draft_nodes = @min(self.max_draft_nodes, 7);
+            }
+        }
+    }
+
+    fn ensureSpecLogitsBuf(self: *MuseGlimmerNativeRunner) ![]f32 {
+        if (self.spec_logits_buf) |buf| return buf;
+        const buf = try self.allocator.alloc(f32, 16 * self.cfg.text.vocab_size);
+        self.spec_logits_buf = buf;
+        return buf;
+    }
+
+    /// Zero-weight lossless speculative step driven by `DualSam` (up to 15 tokens) and `DFlash-2`.
+    /// Verifies `L = 1..16` chain tokens in one `muse_glimmer_native_forward_ids_ex` CB
     /// and rolls back unaccepted KV positions via `muse_glimmer_native_rollback_kv`.
     pub fn stepSpeculative(self: *MuseGlimmerNativeRunner, anchor_tok: u32, out_tokens: []u32) !usize {
         if (out_tokens.len == 0) return 0;
@@ -594,33 +654,10 @@ pub const MuseGlimmerNativeRunner = struct {
             const prof = std.c.getenv("DMLX_MUSE_SPEC_PROFILE") != null;
             const t0 = if (prof) std.c.mach_absolute_time() else 0;
             var draft_toks: [15]u32 = undefined;
-            var n_draft: usize = 0;
-
-            var sam_toks: [7]u32 = undefined;
-            var sam_pars: [7]i32 = undefined;
-            const sam_n = self.spec.queryBypass(&sam_toks, &sam_pars);
-            if (sam_n > 0) {
-                for (0..sam_n) |i| draft_toks[i] = sam_toks[i];
-                n_draft = sam_n;
-                df2.sync();
-            } else {
-                const eff_nodes: usize = blk_n: {
-                    if (std.c.getenv("DMLX_DF2_TREE_NODES")) |raw| {
-                        break :blk_n @max(@as(usize, 1), @min(std.fmt.parseInt(usize, std.mem.span(raw), 10) catch self.max_draft_nodes, 15));
-                    }
-                    if (df2.cfg.block_size >= 16) {
-                        break :blk_n self.adaptive_draft_nodes;
-                    }
-                    break :blk_n self.max_draft_nodes;
-                };
-                var tree = try df2.draftTreeWithBranching(anchor_tok, eff_nodes, 1);
-                defer tree.deinit();
-                n_draft = @min(tree.tokens.len, 15);
-                for (0..n_draft) |i| draft_toks[i] = tree.tokens[i];
-            }
+            const prop = try self.proposeDraftChain(anchor_tok, &draft_toks);
             const t1 = if (prof) std.c.mach_absolute_time() else 0;
 
-            const verify_len: usize = @min(1 + n_draft, @min(out_tokens.len, @as(usize, 16)));
+            const verify_len: usize = @min(1 + prop.n_draft, @min(out_tokens.len, @as(usize, 16)));
             var ids: [16]u32 = undefined;
             ids[0] = anchor_tok;
             for (1..verify_len) |i| ids[i] = draft_toks[i - 1];
@@ -663,7 +700,7 @@ pub const MuseGlimmerNativeRunner = struct {
                 // mach_absolute_time on Apple Silicon is 24 MHz (41.6667 ns/tick)
                 const scale: f64 = 1.0 / 24000.0;
                 std.debug.print("[MUSE_SPEC] sam={d} L={d} acc={d} draft_ms={d:.2} verify_ms={d:.2} obs_ms={d:.2}\n", .{
-                    sam_n,
+                    prop.sam_n,
                     verify_len,
                     acc_len,
                     @as(f64, @floatFromInt(t1 - t0)) * scale,
@@ -671,16 +708,7 @@ pub const MuseGlimmerNativeRunner = struct {
                     @as(f64, @floatFromInt(t3 - t2)) * scale,
                 });
             }
-            if (sam_n == 0 and df2.cfg.block_size >= 16 and std.c.getenv("DMLX_DF2_TREE_NODES") == null) {
-                // Roofline-adaptive L=8 <-> L=16 switching: stay at ridge point L=8 (~75 ms)
-                // during moderate-acceptance coding, expand to L=16 (~130 ms) when L=8 saturates
-                // (acc >= 7), and snap back to L=8 when L=16 acceptance drops below break-even (< 10).
-                if (verify_len <= 8 and acc_len >= verify_len - 1) {
-                    self.adaptive_draft_nodes = 15;
-                } else if (verify_len > 8 and acc_len < 10) {
-                    self.adaptive_draft_nodes = @min(self.max_draft_nodes, 7);
-                }
-            }
+            self.updateAdaptiveDepth(prop.sam_n, verify_len, acc_len);
             self.spec.recordTokens(out_tokens[0..acc_len]);
             return acc_len;
         }
@@ -736,6 +764,86 @@ pub const MuseGlimmerNativeRunner = struct {
         };
         var backend: Backend = .{ .r = self };
         return self.spec.stepTree(&backend, anchor_tok, out_tokens);
+    }
+
+    /// Lossless sampled speculative decode (`temperature > 0`) driven by `DualSam` (up to 15 tokens)
+    /// and `DFlash-2`. Verifies `L = 1..16` tokens with exact 1-hot rejection + residual sampling
+    /// against full softcapped target logits in one Metal command buffer.
+    pub fn stepSpeculativeSampled(
+        self: *MuseGlimmerNativeRunner,
+        anchor_tok: u32,
+        params: generation.NativeSampleParams,
+        out_tokens: []u32,
+    ) !usize {
+        if (out_tokens.len == 0) return 0;
+        const prof = std.c.getenv("DMLX_MUSE_SPEC_PROFILE") != null;
+        const t0 = if (prof) std.c.mach_absolute_time() else 0;
+
+        var draft_toks: [15]u32 = undefined;
+        const prop = try self.proposeDraftChain(anchor_tok, &draft_toks);
+        const t1 = if (prof) std.c.mach_absolute_time() else 0;
+
+        const vocab = self.cfg.text.vocab_size;
+        const logits_buf = try self.ensureSpecLogitsBuf();
+
+        const verify_len: usize = @min(1 + prop.n_draft, @min(out_tokens.len, @as(usize, 16)));
+        var ids: [16]u32 = undefined;
+        ids[0] = anchor_tok;
+        for (1..verify_len) |i| ids[i] = draft_toks[i - 1];
+
+        const base_pos = self.pos;
+        if (muse_nv.muse_glimmer_native_forward_ids_ex(
+            self.eng,
+            &ids,
+            @intCast(verify_len),
+            base_pos,
+            0,
+            logits_buf.ptr,
+            null,
+            null,
+            null,
+        ) != 0) return error.MuseNativeForwardFailed;
+        const t2 = if (prof) std.c.mach_absolute_time() else 0;
+
+        var acc_path: [16]i32 = undefined;
+        const acc_len = native_spec.verifySampledChain(
+            ids[0..verify_len],
+            logits_buf[0 .. verify_len * vocab],
+            vocab,
+            params.temperature,
+            params.top_k,
+            params.top_p,
+            params.rand,
+            out_tokens[0..verify_len],
+            &acc_path,
+        );
+        if (acc_len == 0) return error.MuseNativeForwardFailed;
+
+        if (acc_len < verify_len) {
+            muse_nv.muse_glimmer_native_rollback_kv(self.eng, base_pos + @as(i32, @intCast(acc_len)));
+        }
+        self.pos = base_pos + @as(i32, @intCast(acc_len));
+
+        if (self.df2) |df2| {
+            if (muse_nv.muse_glimmer_native_taps_bf16(self.eng)) |tap_ptr| {
+                try df2.observeTap(tap_ptr, @intCast(verify_len), acc_path[0..acc_len]);
+            }
+        }
+        const t3 = if (prof) std.c.mach_absolute_time() else 0;
+        if (prof) {
+            const scale: f64 = 1.0 / 24000.0;
+            std.debug.print("[MUSE_SPEC_SAMP] sam={d} L={d} acc={d} draft_ms={d:.2} verify_ms={d:.2} samp_obs_ms={d:.2}\n", .{
+                prop.sam_n,
+                verify_len,
+                acc_len,
+                @as(f64, @floatFromInt(t1 - t0)) * scale,
+                @as(f64, @floatFromInt(t2 - t1)) * scale,
+                @as(f64, @floatFromInt(t3 - t2)) * scale,
+            });
+        }
+        self.updateAdaptiveDepth(prop.sam_n, verify_len, acc_len);
+        self.spec.recordTokens(out_tokens[0..acc_len]);
+        return acc_len;
     }
 
     fn lookupNormalizedEmbedF32(self: *const MuseGlimmerNativeRunner, token_id: u32, dst: []f32) void {

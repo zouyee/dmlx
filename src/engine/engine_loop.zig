@@ -2454,6 +2454,7 @@ pub const EngineLoop = struct {
         const nd = self.model.native_decode orelse return error.NativeDecodeUnavailable;
         const greedy = gen_config.temperature <= 0.0;
         const use_spec = greedy and self.speculative_mtp != null and nd.stepSpeculative != null;
+        const use_spec_sampled = !greedy and self.speculative_mtp != null and nd.stepSpeculativeSampled != null;
         if (greedy) {
             if (nd.batch) |batch| {
                 return self.runNativeBatchSession(req, batch);
@@ -2503,6 +2504,14 @@ pub const EngineLoop = struct {
 
             if (use_spec) {
                 emit_count = try nd.stepSpeculative.?(self.model.ptr, next_tok, &emit_buf);
+                if (emit_count == 0) return error.NativeSpeculativeEmpty;
+            } else if (use_spec_sampled) {
+                emit_count = try nd.stepSpeculativeSampled.?(self.model.ptr, next_tok, .{
+                    .temperature = gen_config.temperature,
+                    .top_k = gen_config.top_k,
+                    .top_p = gen_config.top_p,
+                    .rand = prng.random(),
+                }, &emit_buf);
                 if (emit_count == 0) return error.NativeSpeculativeEmpty;
             } else {
                 const one = [_]u32{next_tok};
