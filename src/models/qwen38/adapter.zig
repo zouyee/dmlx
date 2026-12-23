@@ -36,6 +36,7 @@ const qwen38_native_decode_ops = generation.NativeDecodeOps{
     .reset = &Qwen38NativeOnlyAdapter.resetNative,
     .forward = &Qwen38NativeOnlyAdapter.forwardNative,
     .stepSpeculative = &Qwen38NativeOnlyAdapter.stepSpeculativeNative,
+    .stepSpeculativeSampled = &Qwen38NativeOnlyAdapter.stepSpeculativeSampledNative,
     .batch = &qwen38_native_batch_ops,
 };
 
@@ -179,6 +180,18 @@ const Qwen38NativeOnlyAdapter = struct {
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
         return self.runner.stepSpeculative(anchor_tok, out_tokens);
+    }
+
+    fn stepSpeculativeSampledNative(
+        raw: *anyopaque,
+        anchor_tok: u32,
+        params: generation.NativeSampleParams,
+        out_tokens: []u32,
+    ) anyerror!usize {
+        const self: *Qwen38NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        return self.runner.stepSpeculativeSampled(anchor_tok, params, out_tokens);
     }
 
     fn prefillSlotNative(raw: *anyopaque, slot: usize, tokens: []const u32) anyerror!u32 {

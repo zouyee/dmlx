@@ -18,6 +18,7 @@ const ane_split_mod = @import("../../metal_infer/ane_split.zig");
 const runtime_config = @import("../../runtime_config.zig");
 const q38_loader = @import("loader.zig");
 const native_spec = @import("../common/native_speculative.zig");
+const generation = @import("../../generation.zig");
 const native_dspine = @import("native_dspine.zig");
 const mrope_mod = @import("mrope.zig");
 
@@ -942,6 +943,26 @@ pub const Qwen38NativeRunner = struct {
     /// Zero-MLX speculative step for Qwen3.8 using Dual-SAM + native DSpine +
     /// `qwen38_native_verify_tree` (L=1..8) + `qwen38_native_commit_tree`.
     pub fn stepSpeculative(self: *Qwen38NativeRunner, anchor_tok: u32, out_tokens: []u32) !usize {
+        return self.stepSpeculativeImpl(anchor_tok, null, out_tokens);
+    }
+
+    /// Lossless sampled speculative decode (`temperature > 0`) using GPU-side
+    /// `qwen38_native_sample_logits` (zero host logit copy).
+    pub fn stepSpeculativeSampled(
+        self: *Qwen38NativeRunner,
+        anchor_tok: u32,
+        params: generation.NativeSampleParams,
+        out_tokens: []u32,
+    ) !usize {
+        return self.stepSpeculativeImpl(anchor_tok, params, out_tokens);
+    }
+
+    fn stepSpeculativeImpl(
+        self: *Qwen38NativeRunner,
+        anchor_tok: u32,
+        sample_params: ?generation.NativeSampleParams,
+        out_tokens: []u32,
+    ) !usize {
         if (out_tokens.len == 0) return 0;
         var draft_toks: [7]u32 = undefined;
         var draft_pars: [7]i32 = undefined;
@@ -964,7 +985,14 @@ pub const Qwen38NativeRunner = struct {
         }
         if (n_draft == 0) {
             const one = [_]u32{anchor_tok};
-            out_tokens[0] = try self.forwardTokens(&one, null);
+            if (sample_params) |p| {
+                const logits = try self.allocator.alloc(f32, self.cfg.vocab_size);
+                defer self.allocator.free(logits);
+                _ = try self.forwardTokens(&one, logits);
+                out_tokens[0] = native_spec.verifySampledToken(logits, null, p.temperature, p.top_k, p.top_p, p.rand).token;
+            } else {
+                out_tokens[0] = try self.forwardTokens(&one, null);
+            }
             return 1;
         }
 
@@ -1002,7 +1030,7 @@ pub const Qwen38NativeRunner = struct {
             .parents = &parents,
             .positions = &positions,
             .L = @intCast(L),
-            .compute_argmax = 1,
+            .compute_argmax = if (sample_params == null) 1 else 0,
             .gdn_states = &gdn_views,
             .attn_states = &attn_views,
             .quest_resolve_cb = null,
@@ -1013,13 +1041,33 @@ pub const Qwen38NativeRunner = struct {
             return error.Qwen38NativeVerifyFailed;
         }
 
+        var pred_ids: [8]i32 = undefined;
+        if (sample_params) |p| {
+            var key_pos: [8]u64 = undefined;
+            for (0..L) |r| key_pos[r] = @intCast(@max(positions[r], 0));
+            const eff_top_k: i32 = if (p.top_k > 0 and p.top_k <= 32) @intCast(p.top_k) else 32;
+            const eff_top_p: f32 = if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0;
+            if (q38_nv.qwen38_native_sample_logits(
+                self.eng,
+                @intCast(L),
+                &key_pos,
+                p.rand.int(u64),
+                p.temperature,
+                eff_top_p,
+                eff_top_k,
+                &pred_ids,
+            ) != 0) return error.Qwen38NativeVerifyFailed;
+        } else {
+            for (0..L) |r| pred_ids[r] = vout.argmax_ids[r];
+        }
+
         var accepted_path: [8]i32 = undefined;
         var acc_len: usize = 0;
         const cap_out = @min(out_tokens.len, L);
         var cur_row: usize = 0;
         while (acc_len < cap_out) {
             accepted_path[acc_len] = @intCast(cur_row);
-            const pred: u32 = @intCast(vout.argmax_ids[cur_row]);
+            const pred: u32 = @intCast(@max(pred_ids[cur_row], 0));
             out_tokens[acc_len] = pred;
             acc_len += 1;
             var next_row: ?usize = null;

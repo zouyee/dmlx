@@ -21,6 +21,7 @@ const state_mod = @import("native_state.zig");
 const ple_mod = @import("ple.zig");
 const df2_mod = @import("native_dflash2.zig");
 const native_spec = @import("../common/native_speculative.zig");
+const generation = @import("../../generation.zig");
 const expert_residency = @import("../common/expert_residency.zig");
 const prefix_mod = @import("native_prefix.zig");
 
@@ -608,6 +609,26 @@ pub const Qwen4NativeRunner = struct {
     /// Zero-MLX speculative decode step using Dual-SAM bypass + AdaptiveDraftController +
     /// native DFlash2 + `qwen4_native_verify_tree` + `qwen4_native_commit_tree`.
     pub fn stepSpeculative(self: *Qwen4NativeRunner, anchor_tok: u32, out_tokens: []u32) !usize {
+        return self.stepSpeculativeImpl(anchor_tok, null, out_tokens);
+    }
+
+    /// Lossless sampled speculative decode (`temperature > 0`) using GPU-side
+    /// `qwen4_native_sample_lm_head` inside the same Metal command buffer (zero logit readback).
+    pub fn stepSpeculativeSampled(
+        self: *Qwen4NativeRunner,
+        anchor_tok: u32,
+        params: generation.NativeSampleParams,
+        out_tokens: []u32,
+    ) !usize {
+        return self.stepSpeculativeImpl(anchor_tok, params, out_tokens);
+    }
+
+    fn stepSpeculativeImpl(
+        self: *Qwen4NativeRunner,
+        anchor_tok: u32,
+        sample_params: ?generation.NativeSampleParams,
+        out_tokens: []u32,
+    ) !usize {
         if (out_tokens.len == 0) return 0;
 
         var draft_toks: [7]u32 = undefined;
@@ -620,7 +641,14 @@ pub const Qwen4NativeRunner = struct {
         } else {
             const df2 = self.df2 orelse {
                 const one = [_]u32{anchor_tok};
-                out_tokens[0] = try self.forwardTokens(&one, null);
+                if (sample_params) |p| {
+                    const logits = try self.allocator.alloc(f32, self.vocabSize());
+                    defer self.allocator.free(logits);
+                    _ = try self.forwardTokens(&one, logits);
+                    out_tokens[0] = native_spec.verifySampledToken(logits, null, p.temperature, p.top_k, p.top_p, p.rand).token;
+                } else {
+                    out_tokens[0] = try self.forwardTokens(&one, null);
+                }
                 return 1;
             };
             // Always fill the full 8-row sg8 verify tile (1 anchor + 7 draft nodes):
@@ -640,7 +668,14 @@ pub const Qwen4NativeRunner = struct {
 
         if (n_draft == 0) {
             const one = [_]u32{anchor_tok};
-            out_tokens[0] = try self.forwardTokens(&one, null);
+            if (sample_params) |p| {
+                const logits = try self.allocator.alloc(f32, self.vocabSize());
+                defer self.allocator.free(logits);
+                _ = try self.forwardTokens(&one, logits);
+                out_tokens[0] = native_spec.verifySampledToken(logits, null, p.temperature, p.top_k, p.top_p, p.rand).token;
+            } else {
+                out_tokens[0] = try self.forwardTokens(&one, null);
+            }
             return 1;
         }
 
@@ -748,13 +783,34 @@ pub const Qwen4NativeRunner = struct {
             .L = @intCast(L),
             .gdn_states = &gdn_views,
             .full_states = &full_views,
+            .skip_argmax = if (sample_params != null) 1 else 0,
         };
         var vout: qwen4_nv.Qwen4VerifyOutputs = std.mem.zeroes(qwen4_nv.Qwen4VerifyOutputs);
         if (qwen4_nv.qwen4_native_verify_tree(self.eng, &vinp, &vout) != 0) {
             return error.Qwen4NativeVerifyFailed;
         }
 
-        // Greedy acceptance walk along the verified branching tree.
+        var pred_ids: [8]i32 = undefined;
+        if (sample_params) |p| {
+            var pos_u32: [8]u32 = undefined;
+            for (0..L) |r| pos_u32[r] = @intCast(@max(positions[r], 0));
+            const eff_top_k: i32 = if (p.top_k > 0 and p.top_k <= 64) @intCast(p.top_k) else 64;
+            const eff_top_p: f32 = if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0;
+            if (qwen4_nv.qwen4_native_sample_lm_head(
+                self.eng,
+                @intCast(L),
+                p.temperature,
+                eff_top_p,
+                eff_top_k,
+                p.rand.int(u64),
+                &pos_u32,
+                &pred_ids,
+            ) != 0) return error.Qwen4NativeVerifyFailed;
+        } else {
+            for (0..L) |r| pred_ids[r] = vout.argmax_ids[r];
+        }
+
+        // Lossless acceptance walk along the verified branching tree (greedy or exact sampled).
         var accepted_path: [8]i32 = undefined;
         var accepted_in_toks: [8]u32 = undefined;
         var acc_len: usize = 0;
@@ -762,7 +818,7 @@ pub const Qwen4NativeRunner = struct {
         var cur: i32 = 0;
         accepted_path[0] = 0;
         accepted_in_toks[0] = verify_ids[0];
-        out_tokens[0] = @intCast(vout.argmax_ids[0]);
+        out_tokens[0] = @intCast(@max(pred_ids[0], 0));
         acc_len = 1;
         while (acc_len < cap_out) {
             const want = out_tokens[acc_len - 1];
@@ -776,7 +832,7 @@ pub const Qwen4NativeRunner = struct {
             if (found) |c| {
                 accepted_path[acc_len] = @intCast(c);
                 accepted_in_toks[acc_len] = verify_ids[c];
-                out_tokens[acc_len] = @intCast(vout.argmax_ids[c]);
+                out_tokens[acc_len] = @intCast(@max(pred_ids[c], 0));
                 cur = @intCast(c);
                 acc_len += 1;
             } else {

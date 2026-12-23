@@ -15,6 +15,7 @@ const ink2_loader = @import("loader.zig");
 const runtime_config = @import("../../runtime_config.zig");
 const native_df2 = @import("../qwen4/native_dflash2.zig");
 const native_spec = @import("../common/native_speculative.zig");
+const generation = @import("../../generation.zig");
 const expert_residency = @import("../common/expert_residency.zig");
 const q38_nv = @import("../../metal_infer/qwen38_verify.zig");
 const qwen4_ane_mod = @import("../../metal_infer/qwen4_ane.zig");
@@ -974,6 +975,26 @@ pub const Inkling2NativeRunner = struct {
     /// AdaptiveDraftController + native DFlash2 + `inkling2_native_verify_tree`
     /// + `inkling2_native_commit_tree`. Writes 1..8 accepted greedy tokens to `out_tokens`.
     pub fn stepSpeculative(self: *Inkling2NativeRunner, anchor_tok: u32, out_tokens: []u32) !usize {
+        return self.stepSpeculativeImpl(anchor_tok, null, out_tokens);
+    }
+
+    /// Lossless sampled speculative decode (`temperature > 0`) directly over
+    /// `vout.logits_f32` shared UMA rows along the verified draft tree.
+    pub fn stepSpeculativeSampled(
+        self: *Inkling2NativeRunner,
+        anchor_tok: u32,
+        params: generation.NativeSampleParams,
+        out_tokens: []u32,
+    ) !usize {
+        return self.stepSpeculativeImpl(anchor_tok, params, out_tokens);
+    }
+
+    fn stepSpeculativeImpl(
+        self: *Inkling2NativeRunner,
+        anchor_tok: u32,
+        sample_params: ?generation.NativeSampleParams,
+        out_tokens: []u32,
+    ) !usize {
         if (out_tokens.len == 0) return 0;
         const prof = std.c.getenv("DMLX_INK2_SPEC_PROFILE") != null;
         const t0 = if (prof) std.c.mach_absolute_time() else 0;
@@ -988,7 +1009,14 @@ pub const Inkling2NativeRunner = struct {
         } else {
             const df2 = self.df2 orelse {
                 const one = [_]u32{anchor_tok};
-                out_tokens[0] = try self.forwardTokens(&one, null);
+                if (sample_params) |p| {
+                    const logits = try self.allocator.alloc(f32, self.cfg.unpadded_vocab_size);
+                    defer self.allocator.free(logits);
+                    _ = try self.forwardTokens(&one, logits);
+                    out_tokens[0] = native_spec.verifySampledToken(logits, null, p.temperature, p.top_k, p.top_p, p.rand).token;
+                } else {
+                    out_tokens[0] = try self.forwardTokens(&one, null);
+                }
                 return 1;
             };
             // Inkling2's 48-visit x 128-expert MoE (~3.98 MB/expert) has a steep
@@ -1014,7 +1042,14 @@ pub const Inkling2NativeRunner = struct {
 
         if (n_draft == 0) {
             const one = [_]u32{anchor_tok};
-            out_tokens[0] = try self.forwardTokens(&one, null);
+            if (sample_params) |p| {
+                const logits = try self.allocator.alloc(f32, self.cfg.unpadded_vocab_size);
+                defer self.allocator.free(logits);
+                _ = try self.forwardTokens(&one, logits);
+                out_tokens[0] = native_spec.verifySampledToken(logits, null, p.temperature, p.top_k, p.top_p, p.rand).token;
+            } else {
+                out_tokens[0] = try self.forwardTokens(&one, null);
+            }
             return 1;
         }
 
@@ -1045,7 +1080,7 @@ pub const Inkling2NativeRunner = struct {
             .token_ids = &verify_ids,
             .parents = &parents,
             .L = @intCast(L),
-            .compute_argmax = 1,
+            .compute_argmax = if (sample_params == null) 1 else 0,
             .visits = &vviews,
         };
         var vout: ink2_nv.Ink2VerifyOutputs = undefined;
@@ -1053,14 +1088,20 @@ pub const Inkling2NativeRunner = struct {
             return error.Inkling2NativeVerifyFailed;
         }
 
-        // Greedy acceptance walk along the verified tree.
+        // Lossless acceptance walk along the verified tree (greedy or exact sampled).
+        const vocab = self.cfg.unpadded_vocab_size;
+        const logits_base: ?[*]const f32 = if (vout.logits_f32) |ptr| @ptrCast(@alignCast(ptr)) else null;
         var accepted_path: [8]i32 = undefined;
         var acc_len: usize = 0;
         const cap_out = @min(out_tokens.len, L);
         var cur_row: usize = 0;
         while (acc_len < cap_out) {
             accepted_path[acc_len] = @intCast(cur_row);
-            const pred: u32 = @intCast(vout.argmax_ids[cur_row]);
+            const pred: u32 = if (sample_params) |p| blk_s: {
+                const lb = logits_base orelse return error.Inkling2NativeVerifyFailed;
+                const row = lb[cur_row * vocab .. (cur_row + 1) * vocab];
+                break :blk_s native_spec.verifySampledToken(row, null, p.temperature, p.top_k, p.top_p, p.rand).token;
+            } else @intCast(vout.argmax_ids[cur_row]);
             out_tokens[acc_len] = pred;
             acc_len += 1;
             var next_row: ?usize = null;

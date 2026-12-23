@@ -57,6 +57,7 @@ const inkling2_native_decode_ops = generation.NativeDecodeOps{
     .reset = &Inkling2NativeOnlyAdapter.resetNative,
     .forward = &Inkling2NativeOnlyAdapter.forwardNative,
     .stepSpeculative = &Inkling2NativeOnlyAdapter.stepSpeculativeNative,
+    .stepSpeculativeSampled = &Inkling2NativeOnlyAdapter.stepSpeculativeSampledNative,
     .batch = &inkling2_native_batch_ops,
 };
 
@@ -177,6 +178,18 @@ const Inkling2NativeOnlyAdapter = struct {
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
         return self.runner.stepSpeculative(anchor_tok, out_tokens);
+    }
+
+    fn stepSpeculativeSampledNative(
+        raw: *anyopaque,
+        anchor_tok: u32,
+        params: generation.NativeSampleParams,
+        out_tokens: []u32,
+    ) anyerror!usize {
+        const self: *Inkling2NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        return self.runner.stepSpeculativeSampled(anchor_tok, params, out_tokens);
     }
 
     fn prefillSlotNative(raw: *anyopaque, slot: usize, tokens: []const u32) anyerror!u32 {

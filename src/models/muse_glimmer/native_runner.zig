@@ -361,12 +361,19 @@ pub const MuseGlimmerNativeRunner = struct {
             .k = lm_src.k,
             .n = lm_src.n,
         };
+        const draft_bits: i32 = blk_db: {
+            if (std.c.getenv("DMLX_DF2_DRAFT_BITS")) |raw| {
+                const v = std.fmt.parseInt(i32, std.mem.span(raw), 10) catch 8;
+                if (v == 4 or v == 8) break :blk_db v;
+            }
+            break :blk_db 8;
+        };
         const df2 = try native_df2.Qwen4NativeDFlash2.initWithTargetSpec(self.allocator, &self.rt, drafter_dir, .{
             .vocab_size = @intCast(vocab),
             .softcap_after = 0,
             .final_logit_softcap = self.cfg.text.final_logit_softcapping,
             .output_multiplier = self.cfg.text.output_multiplier,
-            .draft_bits = 8,
+            .draft_bits = draft_bits,
             .embed_bf16 = .{ .ptr = embed_bf16.ptr, .nbytes = embed_bf16.len * 2 },
             .lm_head = lm_q38,
         });

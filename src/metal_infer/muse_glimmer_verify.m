@@ -2950,24 +2950,30 @@ void muse_glimmer_native_get_shared_ctx(MuseGlimmerNativeEngine *eng, void **out
     if (out_queue) *out_queue = (__bridge void *)eng->queue;
 }
 
-static int run_forward_impl(
-    MuseGlimmerNativeEngine *eng,
-    const uint32_t *token_ids,
-    const float *inputs_f32,
-    int32_t n_tokens,
-    int32_t start_pos,
-    int32_t logits_last_only,
-    float *out_logits_f32,
-    int32_t *out_argmax_ids,
-    float *out_hidden_f32,
-    float *out_taps_f32)
-{
-    if (!eng || (!token_ids && !inputs_f32) || n_tokens <= 0 || n_tokens > MUSE_MAX_PREFILL_TOKENS) {
-        return -1;
+static void ensure_kv_stage_cap(MuseGlimmerNativeEngine *eng, int32_t needed_cap, int32_t n_tokens) {
+    // Grow Q8->BF16 prefill attention staging buffers on demand (up to 131,072 tokens)
+    // so long-context (>8K) prefills stay on FlashAttention MMA instead of falling back
+    // to scalar flash_split.
+    if (n_tokens <= MUSE_MAX_LOGITS_TOKENS ||
+        eng->full_attn_kv_bits != 8 ||
+        needed_cap <= eng->kv_stage_cap ||
+        needed_cap > 131072) {
+        return;
     }
-    if (!logits_last_only && n_tokens > MUSE_MAX_LOGITS_TOKENS) {
-        return -1;
+    int32_t new_stage = (eng->kv_stage_cap > 0) ? eng->kv_stage_cap : 8192;
+    while (new_stage < needed_cap && new_stage < 131072) new_stage <<= 1;
+    if (new_stage > 131072) new_stage = 131072;
+    const size_t bytes = (size_t)eng->num_kv_heads * (size_t)new_stage * (size_t)eng->head_dim * sizeof(uint16_t);
+    id<MTLBuffer> nk = [eng->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> nv = nk ? [eng->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate] : nil;
+    if (nk && nv) {
+        eng->b_kv_stage_k = nk;
+        eng->b_kv_stage_v = nv;
+        eng->kv_stage_cap = new_stage;
     }
+}
+
+static int ensure_kv_cap(MuseGlimmerNativeEngine *eng, int32_t start_pos, int32_t n_tokens) {
     const int32_t needed_cap = start_pos + n_tokens;
     if (needed_cap > eng->kv_capacity) {
         if (needed_cap > eng->max_kv_capacity) return -2;
@@ -2990,6 +2996,30 @@ static int run_forward_impl(
         if (!grow_ok) return -2;
         eng->kv_capacity = (min_full_cap > 0) ? min_full_cap : needed_cap;
     }
+    ensure_kv_stage_cap(eng, needed_cap, n_tokens);
+    return 0;
+}
+
+static int run_forward_impl(
+    MuseGlimmerNativeEngine *eng,
+    const uint32_t *token_ids,
+    const float *inputs_f32,
+    int32_t n_tokens,
+    int32_t start_pos,
+    int32_t logits_last_only,
+    float *out_logits_f32,
+    int32_t *out_argmax_ids,
+    float *out_hidden_f32,
+    float *out_taps_f32)
+{
+    if (!eng || (!token_ids && !inputs_f32) || n_tokens <= 0 || n_tokens > MUSE_MAX_PREFILL_TOKENS) {
+        return -1;
+    }
+    if (!logits_last_only && n_tokens > MUSE_MAX_LOGITS_TOKENS) {
+        return -1;
+    }
+    int kv_rc = ensure_kv_cap(eng, start_pos, n_tokens);
+    if (kv_rc != 0) return kv_rc;
 
     @autoreleasepool {
         int32_t H = eng->hidden_size;
@@ -3604,31 +3634,6 @@ int muse_glimmer_native_forward_ids_ex(
 {
     return run_forward_impl(eng, token_ids, NULL, n_tokens, start_pos, logits_last_only,
                             out_logits_f32, out_argmax_ids, out_hidden_f32, out_taps_f32);
-}
-
-static int ensure_kv_cap(MuseGlimmerNativeEngine *eng, int32_t start_pos, int32_t n_tokens) {
-    const int32_t needed_cap = start_pos + n_tokens;
-    if (needed_cap <= eng->kv_capacity) return 0;
-    if (needed_cap > eng->max_kv_capacity) return -2;
-    int32_t min_full_cap = 0;
-    BOOL grew_any = NO;
-    BOOL grow_ok = YES;
-    for (int li = 0; li < eng->num_layers; ++li) {
-        MuseLayerBuf *lb = &eng->layers[li];
-        if (lb->is_sliding) continue;
-        const int32_t before_cap = lb->kv.kv_cap;
-        if (!dmlx_kv_ensure_capacity(eng->dev, &lb->kv, eng->num_kv_heads, eng->head_dim,
-                                     needed_cap, start_pos, eng->max_kv_capacity, eng->residency_set, NO)) {
-            grow_ok = NO;
-            break;
-        }
-        if (lb->kv.kv_cap != before_cap) grew_any = YES;
-        if (min_full_cap == 0 || lb->kv.kv_cap < min_full_cap) min_full_cap = lb->kv.kv_cap;
-    }
-    if (grew_any) dmlx_kv_commit_residency(eng->residency_set);
-    if (!grow_ok) return -2;
-    eng->kv_capacity = (min_full_cap > 0) ? min_full_cap : needed_cap;
-    return 0;
 }
 
 // Shared attention + post_attn_ln + residual + pre_ffn_ln encoder for 2-half ANE prefill.

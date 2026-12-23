@@ -57,6 +57,18 @@ const Qwen4NativeOnlyAdapter = struct {
         return self.runner.stepSpeculative(anchor_tok, out_tokens);
     }
 
+    fn stepSpeculativeSampledNative(
+        raw: *anyopaque,
+        anchor_tok: u32,
+        params: generation.NativeSampleParams,
+        out_tokens: []u32,
+    ) anyerror!usize {
+        const self: *Qwen4NativeOnlyAdapter = @ptrCast(@alignCast(raw));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        return self.runner.stepSpeculativeSampled(anchor_tok, params, out_tokens);
+    }
+
     fn configureSpeculativeNative(raw: *anyopaque, speculative_mtp: ?usize, _: usize, _: std.Io) bool {
         const self: *Qwen4NativeOnlyAdapter = @ptrCast(@alignCast(raw));
         const depth = speculative_mtp orelse return false;
@@ -144,6 +156,7 @@ const qwen4_native_decode_ops = generation.NativeDecodeOps{
     .reset = &Qwen4NativeOnlyAdapter.resetNative,
     .forward = &Qwen4NativeOnlyAdapter.forwardNative,
     .stepSpeculative = &Qwen4NativeOnlyAdapter.stepSpeculativeNative,
+    .stepSpeculativeSampled = &Qwen4NativeOnlyAdapter.stepSpeculativeSampledNative,
     .batch = &qwen4_native_batch_ops,
 };
 
