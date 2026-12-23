@@ -17,6 +17,7 @@ const q38_nv = @import("../../metal_infer/qwen38_verify.zig");
 const native_df2 = @import("../qwen4/native_dflash2.zig");
 const config_mod = @import("config.zig");
 const native_spec = @import("../common/native_speculative.zig");
+const prefix_table = @import("../common/prefix_slot_table.zig");
 const generation = @import("../../generation.zig");
 const runtime_config = @import("../../runtime_config.zig");
 
@@ -92,6 +93,37 @@ const NativeLayerWeights = struct {
     }
 };
 
+const MAX_PREFIX_SLOTS: usize = 2;
+const MAX_PREFIX_TOKENS: usize = 32768;
+
+const MusePrefixSlot = struct {
+    tokens: []u32,
+    kv_snap: *muse_nv.OpaqueSnapshot,
+    df2_ring_k: [5][]u8 = .{&.{}} ** 5,
+    df2_ring_v: [5][]u8 = .{&.{}} ** 5,
+    df2_ring_fed: i64 = 0,
+    df2_ring_write: i32 = 0,
+    has_df2: bool = false,
+    last_used: u64 = 0,
+
+    pub fn tokensSlice(self: *const MusePrefixSlot) []const u32 {
+        return self.tokens;
+    }
+
+    pub fn deinit(self: *MusePrefixSlot, allocator: std.mem.Allocator) void {
+        allocator.free(self.tokens);
+        muse_nv.muse_glimmer_native_snapshot_destroy(self.kv_snap);
+        for (&self.df2_ring_k) |*b| {
+            if (b.len > 0) allocator.free(b.*);
+            b.* = &.{};
+        }
+        for (&self.df2_ring_v) |*b| {
+            if (b.len > 0) allocator.free(b.*);
+            b.* = &.{};
+        }
+    }
+};
+
 pub const MuseGlimmerNativeRunner = struct {
     allocator: std.mem.Allocator,
     rt: MetalRuntime,
@@ -113,6 +145,7 @@ pub const MuseGlimmerNativeRunner = struct {
     slot1_pos: i32 = 0,
     spec: native_spec.NativeSpecPlanner,
     slot1_spec: ?native_spec.NativeSpecPlanner = null,
+    prefix_slots: prefix_table.PrefixSlotTable(MusePrefixSlot, MAX_PREFIX_SLOTS) = .{},
 
     pub fn init(allocator: std.mem.Allocator, config_json: []const u8, model_path: []const u8) !*MuseGlimmerNativeRunner {
         const self = try allocator.create(MuseGlimmerNativeRunner);
@@ -261,6 +294,7 @@ pub const MuseGlimmerNativeRunner = struct {
     }
 
     pub fn deinit(self: *MuseGlimmerNativeRunner) void {
+        self.prefix_slots.deinit(self.allocator);
         self.spec.deinit();
         if (self.slot1_spec) |*s1| s1.deinit();
         if (self.df2) |df2| df2.deinit();
@@ -291,6 +325,7 @@ pub const MuseGlimmerNativeRunner = struct {
             eff_bits,
         ) catch return;
         muse_nv.muse_glimmer_native_destroy(self.eng);
+        self.prefix_slots.deinit(self.allocator);
         self.eng = next_eng;
         if (self.df2) |df2| {
             var tap_layers: [5]i32 = @splat(0);
@@ -821,6 +856,92 @@ pub const MuseGlimmerNativeRunner = struct {
         return self.ane_ffn;
     }
 
+    fn restorePrefixSnapshot(self: *MuseGlimmerNativeRunner, slot: usize, snap: *const MusePrefixSlot) bool {
+        if (muse_nv.muse_glimmer_native_restore_kv(self.eng, @intCast(slot), snap.kv_snap) != 0) {
+            return false;
+        }
+        if (self.df2) |df2| {
+            if (snap.has_df2) {
+                df2.sync();
+                if (slot == 0) {
+                    for (0..5) |li| {
+                        const kb = snap.df2_ring_k[li];
+                        const vb = snap.df2_ring_v[li];
+                        if (kb.len == df2.ring_k[li].nbytes() and vb.len == df2.ring_v[li].nbytes()) {
+                            @memcpy(@as([*]u8, @ptrCast(df2.ring_k[li].ptr().?))[0..kb.len], kb);
+                            @memcpy(@as([*]u8, @ptrCast(df2.ring_v[li].ptr().?))[0..vb.len], vb);
+                        }
+                    }
+                    df2.ring_fed = snap.df2_ring_fed;
+                    df2.ring_write = snap.df2_ring_write;
+                    df2.use_subset = df2.subset_split > 0;
+                    df2.subset_oob_cnt = 0;
+                } else {
+                    const es = df2.ensureExtraSlot(slot) catch return false;
+                    for (0..5) |li| {
+                        const kb = snap.df2_ring_k[li];
+                        const vb = snap.df2_ring_v[li];
+                        if (kb.len == es.ring_k[li].nbytes() and vb.len == es.ring_v[li].nbytes()) {
+                            @memcpy(@as([*]u8, @ptrCast(es.ring_k[li].ptr().?))[0..kb.len], kb);
+                            @memcpy(@as([*]u8, @ptrCast(es.ring_v[li].ptr().?))[0..vb.len], vb);
+                        }
+                    }
+                    es.ring_fed = snap.df2_ring_fed;
+                    es.ring_write = snap.df2_ring_write;
+                    es.use_subset = df2.subset_split > 0;
+                    es.subset_oob_cnt = 0;
+                }
+            }
+        }
+        return true;
+    }
+
+    fn savePrefixSnapshot(self: *MuseGlimmerNativeRunner, slot: usize, tokens: []const u32) void {
+        if (tokens.len < 64 or tokens.len > MAX_PREFIX_TOKENS) return;
+        // Skip duplicate snapshot of identical token sequence.
+        for (&self.prefix_slots.slots) |*slot_opt| {
+            if (slot_opt.*) |*existing| {
+                if (existing.tokens.len == tokens.len and std.mem.eql(u32, existing.tokens, tokens)) {
+                    return;
+                }
+            }
+        }
+        if (self.df2) |df2| df2.sync();
+        const kv_snap = muse_nv.muse_glimmer_native_snapshot_kv(self.eng, @intCast(slot), @intCast(tokens.len)) orelse return;
+        const toks_copy = self.allocator.dupe(u32, tokens) catch {
+            muse_nv.muse_glimmer_native_snapshot_destroy(kv_snap);
+            return;
+        };
+        var entry = MusePrefixSlot{
+            .tokens = toks_copy,
+            .kv_snap = kv_snap,
+        };
+        errdefer entry.deinit(self.allocator);
+
+        if (self.df2) |df2| {
+            if (slot == 0) {
+                for (0..5) |li| {
+                    const kb = df2.ring_k[li].nbytes();
+                    const vb = df2.ring_v[li].nbytes();
+                    entry.df2_ring_k[li] = self.allocator.alloc(u8, kb) catch {
+                        entry.deinit(self.allocator);
+                        return;
+                    };
+                    entry.df2_ring_v[li] = self.allocator.alloc(u8, vb) catch {
+                        entry.deinit(self.allocator);
+                        return;
+                    };
+                    @memcpy(entry.df2_ring_k[li], @as([*]const u8, @ptrCast(df2.ring_k[li].constPtr().?))[0..kb]);
+                    @memcpy(entry.df2_ring_v[li], @as([*]const u8, @ptrCast(df2.ring_v[li].constPtr().?))[0..vb]);
+                }
+                entry.df2_ring_fed = df2.ring_fed;
+                entry.df2_ring_write = df2.ring_write;
+                entry.has_df2 = true;
+            }
+        }
+        _ = self.prefix_slots.put(self.allocator, entry);
+    }
+
     pub fn forwardTokens(self: *MuseGlimmerNativeRunner, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
         if (tokens.len == 0) return error.EmptyTokens;
         if (out_logits_f32) |dst| {
@@ -830,12 +951,30 @@ pub const MuseGlimmerNativeRunner = struct {
 
         var argmax_id: i32 = 0;
         const prefill_chunk = effectivePrefillChunk();
-        const ane_opt = if (tokens.len >= 256) self.ensureAneFfn() else null;
+        var offset: usize = 0;
+        if (is_new_prompt and tokens.len >= 32) {
+            if (self.prefix_slots.findBestPrefix(tokens)) |hit_idx| {
+                self.prefix_slots.touch(hit_idx);
+                const snap = &self.prefix_slots.slots[hit_idx].?;
+                if (self.df2 == null or snap.has_df2) {
+                    if (self.restorePrefixSnapshot(0, snap)) {
+                        offset = snap.tokens.len;
+                        self.pos = @intCast(offset);
+                        std.log.info("[muse_glimmer] prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
+                            offset,
+                            tokens.len,
+                            tokens.len - offset,
+                        });
+                    }
+                }
+            }
+        }
+        const rem_initial = tokens.len - offset;
+        const ane_opt = if (rem_initial >= 256) self.ensureAneFfn() else null;
         const tail_window_start: usize = if (tokens.len > native_df2.Qwen4NativeDFlash2.ring_capacity)
             tokens.len - native_df2.Qwen4NativeDFlash2.ring_capacity
         else
             0;
-        var offset: usize = 0;
         while (offset < tokens.len) {
             const rem = tokens.len - offset;
             if (self.df2) |df2| {
@@ -928,6 +1067,7 @@ pub const MuseGlimmerNativeRunner = struct {
         }
         const next_tok: u32 = @intCast(@max(argmax_id, 0));
         if (is_new_prompt) {
+            self.savePrefixSnapshot(0, tokens);
             self.spec.recordPrompt(tokens, next_tok);
         } else {
             self.spec.recordTokens(&.{next_tok});

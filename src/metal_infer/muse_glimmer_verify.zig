@@ -73,6 +73,7 @@ pub const c_api = struct {
     };
 
     pub const OpaqueHandle = opaque {};
+    pub const OpaqueSnapshot = opaque {};
 
     pub extern "c" fn muse_glimmer_native_create(desc: *const MuseModelDesc) ?*OpaqueHandle;
     pub extern "c" fn muse_glimmer_native_destroy(eng: *OpaqueHandle) void;
@@ -80,6 +81,9 @@ pub const c_api = struct {
     pub extern "c" fn muse_glimmer_native_rollback_kv(eng: *OpaqueHandle, new_pos: i32) void;
     pub extern "c" fn muse_glimmer_native_select_slot(eng: *OpaqueHandle, slot: i32) i32;
     pub extern "c" fn muse_glimmer_native_rollback_kv_slot(eng: *OpaqueHandle, slot: i32, new_pos: i32) void;
+    pub extern "c" fn muse_glimmer_native_snapshot_kv(eng: *OpaqueHandle, slot: i32, valid_len: i32) ?*OpaqueSnapshot;
+    pub extern "c" fn muse_glimmer_native_restore_kv(eng: *OpaqueHandle, slot: i32, snap: *const OpaqueSnapshot) i32;
+    pub extern "c" fn muse_glimmer_native_snapshot_destroy(snap: *OpaqueSnapshot) void;
     pub extern "c" fn muse_glimmer_native_verify_pair(
         eng: *OpaqueHandle,
         ids_a: [*]const u32,

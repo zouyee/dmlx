@@ -202,6 +202,27 @@ int muse_glimmer_native_verify_pair(
     int32_t *out_argmax_b
 );
 
+typedef struct MuseKvSnapshot MuseKvSnapshot;
+
+/// Capture a compact host-memory KV snapshot of `slot` (`0` or `1`) at `valid_len`
+/// tokens (sliding layers copy their ring; global layers copy `[0..valid_len)`).
+/// Returns NULL on error or OOM.
+MuseKvSnapshot *muse_glimmer_native_snapshot_kv(
+    MuseGlimmerNativeEngine *eng,
+    int32_t slot,
+    int32_t valid_len
+);
+
+/// Restore a previously captured KV snapshot into `slot` (`0` or `1`), growing
+/// global KV capacity on demand if needed. Returns 0 on success.
+int muse_glimmer_native_restore_kv(
+    MuseGlimmerNativeEngine *eng,
+    int32_t slot,
+    const MuseKvSnapshot *snap
+);
+
+void muse_glimmer_native_snapshot_destroy(MuseKvSnapshot *snap);
+
 #ifdef __cplusplus
 }
 #endif

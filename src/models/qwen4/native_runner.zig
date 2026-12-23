@@ -1229,9 +1229,37 @@ pub const Qwen4NativeRunner = struct {
         out_tokens: [][8]u32,
         out_counts: []usize,
     ) !void {
+        return self.stepBatchSpeculativeImpl(active_slots, anchors, null, out_tokens, out_counts);
+    }
+
+    pub fn stepBatchSpeculativeSampled(
+        self: *Qwen4NativeRunner,
+        active_slots: []const usize,
+        anchors: []const u32,
+        params: []const generation.NativeSampleParams,
+        out_tokens: [][8]u32,
+        out_counts: []usize,
+    ) !void {
+        return self.stepBatchSpeculativeImpl(active_slots, anchors, params, out_tokens, out_counts);
+    }
+
+    fn stepBatchSpeculativeImpl(
+        self: *Qwen4NativeRunner,
+        active_slots: []const usize,
+        anchors: []const u32,
+        sample_params: ?[]const generation.NativeSampleParams,
+        out_tokens: [][8]u32,
+        out_counts: []usize,
+    ) !void {
         const B = active_slots.len;
         if (B == 0 or B > 4) return error.InvalidBatchSize;
         if (B == 1 and active_slots[0] == 0) {
+            if (sample_params) |ps| {
+                if (ps[0].temperature > 0.0) {
+                    out_counts[0] = try self.stepSpeculativeSampled(anchors[0], ps[0], &out_tokens[0]);
+                    return;
+                }
+            }
             out_counts[0] = try self.stepSpeculative(anchors[0], &out_tokens[0]);
             return;
         }
@@ -1408,6 +1436,7 @@ pub const Qwen4NativeRunner = struct {
                 .L = @intCast(L),
                 .gdn_states = &gdn_views[i],
                 .full_states = &full_views[i],
+                .skip_argmax = if (sample_params != null) 1 else 0,
             };
             total_S += L;
         }
@@ -1415,6 +1444,48 @@ pub const Qwen4NativeRunner = struct {
         var vout: qwen4_nv.Qwen4VerifyOutputs = std.mem.zeroes(qwen4_nv.Qwen4VerifyOutputs);
         if (qwen4_nv.qwen4_native_verify_tree_batch(self.eng, &vinps, @intCast(B), &vout) != 0) {
             return error.Qwen4NativeVerifyFailed;
+        }
+
+        var pred_ids: [32]i32 = undefined;
+        if (sample_params) |ps| {
+            var l_per_slot: [4]i32 = undefined;
+            var temps: [4]f32 = undefined;
+            var top_ps: [4]f32 = undefined;
+            var top_ks: [4]i32 = undefined;
+            var seeds: [4]u64 = undefined;
+            var pos_all: [32]u32 = undefined;
+            var p_idx: usize = 0;
+            for (0..B) |i| {
+                l_per_slot[i] = @intCast(L_arr[i]);
+                if (ps[i].temperature <= 0.0) {
+                    temps[i] = 1e-4;
+                    top_ps[i] = 1.0;
+                    top_ks[i] = 1;
+                    seeds[i] = 0;
+                } else {
+                    temps[i] = ps[i].temperature;
+                    top_ps[i] = if (ps[i].top_p > 0.0 and ps[i].top_p <= 1.0) ps[i].top_p else 1.0;
+                    top_ks[i] = if (ps[i].top_k > 0 and ps[i].top_k <= 64) @intCast(ps[i].top_k) else 64;
+                    seeds[i] = ps[i].rand.int(u64);
+                }
+                for (0..L_arr[i]) |r| {
+                    pos_all[p_idx] = @intCast(@max(positions[i][r], 0));
+                    p_idx += 1;
+                }
+            }
+            if (qwen4_nv.qwen4_native_sample_lm_head_batch(
+                self.eng,
+                &l_per_slot,
+                @intCast(B),
+                &temps,
+                &top_ps,
+                &top_ks,
+                &seeds,
+                &pos_all,
+                &pred_ids,
+            ) != 0) return error.Qwen4NativeVerifyFailed;
+        } else {
+            for (0..total_S) |r| pred_ids[r] = vout.argmax_ids[r];
         }
 
         var local_paths: [4][8]i32 = undefined;
@@ -1430,7 +1501,7 @@ pub const Qwen4NativeRunner = struct {
             local_paths[i][0] = 0;
             global_paths[i][0] = @intCast(ro);
             acc_in_toks[i][0] = verify_ids[i][0];
-            out_tokens[i][0] = @intCast(vout.argmax_ids[ro]);
+            out_tokens[i][0] = @intCast(@max(pred_ids[ro], 0));
             var al: usize = 1;
             while (al < L) {
                 const want = out_tokens[i][al - 1];
@@ -1445,7 +1516,7 @@ pub const Qwen4NativeRunner = struct {
                     local_paths[i][al] = @intCast(c);
                     global_paths[i][al] = @intCast(ro + c);
                     acc_in_toks[i][al] = verify_ids[i][c];
-                    out_tokens[i][al] = @intCast(vout.argmax_ids[ro + c]);
+                    out_tokens[i][al] = @intCast(@max(pred_ids[ro + c], 0));
                     cur = @intCast(c);
                     al += 1;
                 } else {

@@ -1202,10 +1202,38 @@ pub const Qwen38NativeRunner = struct {
         out_tokens: [][8]u32,
         out_counts: []usize,
     ) !void {
+        return self.stepBatchSpeculativeImpl(active_slots, anchors, null, out_tokens, out_counts);
+    }
+
+    pub fn stepBatchSpeculativeSampled(
+        self: *Qwen38NativeRunner,
+        active_slots: []const usize,
+        anchors: []const u32,
+        params: []const generation.NativeSampleParams,
+        out_tokens: [][8]u32,
+        out_counts: []usize,
+    ) !void {
+        return self.stepBatchSpeculativeImpl(active_slots, anchors, params, out_tokens, out_counts);
+    }
+
+    fn stepBatchSpeculativeImpl(
+        self: *Qwen38NativeRunner,
+        active_slots: []const usize,
+        anchors: []const u32,
+        sample_params: ?[]const generation.NativeSampleParams,
+        out_tokens: [][8]u32,
+        out_counts: []usize,
+    ) !void {
         const B = active_slots.len;
         if (B == 0 or B > 2) return error.InvalidBatchSize;
         if (B == 1) {
             if (active_slots[0] == 0) {
+                if (sample_params) |ps| {
+                    if (ps[0].temperature > 0.0) {
+                        out_counts[0] = try self.stepSpeculativeSampled(anchors[0], ps[0], &out_tokens[0]);
+                        return;
+                    }
+                }
                 out_counts[0] = try self.stepSpeculative(anchors[0], &out_tokens[0]);
                 return;
             }
@@ -1245,12 +1273,13 @@ pub const Qwen38NativeRunner = struct {
             var attn_views: [MAX_ATTN]q38_nv.Qwen38AttnStateView = undefined;
             for (0..MAX_GDN) |gi| gdn_views[gi] = es.gdn_states[gi].toView();
             for (0..MAX_ATTN) |ai| attn_views[ai] = es.attn_states[ai].toView();
+            const solo_sampled = (sample_params != null and sample_params.?[0].temperature > 0.0);
             const vinp: q38_nv.Qwen38VerifyInputs = .{
                 .token_ids = &verify_ids,
                 .parents = &parents,
                 .positions = &positions,
                 .L = @intCast(L),
-                .compute_argmax = 1,
+                .compute_argmax = if (solo_sampled) 0 else 1,
                 .gdn_states = &gdn_views,
                 .attn_states = &attn_views,
                 .quest_resolve_cb = null,
@@ -1258,12 +1287,32 @@ pub const Qwen38NativeRunner = struct {
             };
             var vout: q38_nv.Qwen38VerifyOutputs = undefined;
             if (q38_nv.qwen38_native_verify_tree(self.eng, &vinp, &vout) != 0) return error.Qwen38NativeVerifyFailed;
+            var pred_ids: [8]i32 = undefined;
+            if (solo_sampled) {
+                const p = sample_params.?[0];
+                var key_pos: [8]u64 = undefined;
+                for (0..L) |r| key_pos[r] = @intCast(@max(positions[r], 0));
+                const eff_top_k: i32 = if (p.top_k > 0 and p.top_k <= 32) @intCast(p.top_k) else 32;
+                const eff_top_p: f32 = if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0;
+                if (q38_nv.qwen38_native_sample_logits(
+                    self.eng,
+                    @intCast(L),
+                    &key_pos,
+                    p.rand.int(u64),
+                    p.temperature,
+                    eff_top_p,
+                    eff_top_k,
+                    &pred_ids,
+                ) != 0) return error.Qwen38NativeVerifyFailed;
+            } else {
+                for (0..L) |r| pred_ids[r] = vout.argmax_ids[r];
+            }
             var accepted_path: [8]i32 = undefined;
             var acc_len: usize = 0;
             var cur_row: usize = 0;
             while (acc_len < L) {
                 accepted_path[acc_len] = @intCast(cur_row);
-                const pred: u32 = @intCast(vout.argmax_ids[cur_row]);
+                const pred: u32 = @intCast(@max(pred_ids[cur_row], 0));
                 out_tokens[0][acc_len] = pred;
                 acc_len += 1;
                 var next_row: ?usize = null;
@@ -1408,12 +1457,46 @@ pub const Qwen38NativeRunner = struct {
             return error.Qwen38NativeVerifyFailed;
         }
 
+        var pred_pair: [8]i32 = undefined;
+        for (0..L_a + L_b) |r| pred_pair[r] = vout.argmax_ids[r];
+        if (sample_params) |ps| {
+            const pa = ps[idx0];
+            const pb = ps[idx1];
+            if (pa.temperature > 0.0 or pb.temperature > 0.0) {
+                var key_pos: [8]u64 = undefined;
+                for (0..L_a) |r| key_pos[r] = @intCast(@max(pos_a[r], 0));
+                for (0..L_b) |r| key_pos[L_a + r] = @intCast(@max(pos_b[r], 0));
+                const ref_p = if (pa.temperature > 0.0) pa else pb;
+                const eff_top_k: i32 = if (ref_p.top_k > 0 and ref_p.top_k <= 32) @intCast(ref_p.top_k) else 32;
+                const eff_top_p: f32 = if (ref_p.top_p > 0.0 and ref_p.top_p <= 1.0) ref_p.top_p else 1.0;
+                var samp_ids: [8]i32 = undefined;
+                if (q38_nv.qwen38_native_sample_logits_pair(
+                    self.eng,
+                    @intCast(L_a),
+                    @intCast(L_a + L_b),
+                    &key_pos,
+                    pa.rand.int(u64),
+                    pb.rand.int(u64),
+                    ref_p.temperature,
+                    eff_top_p,
+                    eff_top_k,
+                    &samp_ids,
+                ) != 0) return error.Qwen38NativeVerifyFailed;
+                if (pa.temperature > 0.0) {
+                    for (0..L_a) |r| pred_pair[r] = samp_ids[r];
+                }
+                if (pb.temperature > 0.0) {
+                    for (0..L_b) |r| pred_pair[L_a + r] = samp_ids[L_a + r];
+                }
+            }
+        }
+
         var path_a: [4]i32 = undefined;
         var acc_a: usize = 0;
         var cur_a: usize = 0;
         while (acc_a < L_a) {
             path_a[acc_a] = @intCast(cur_a);
-            const pred: u32 = @intCast(vout.argmax_ids[cur_a]);
+            const pred: u32 = @intCast(@max(pred_pair[cur_a], 0));
             out_tokens[idx0][acc_a] = pred;
             acc_a += 1;
             var next_r: ?usize = null;
@@ -1432,7 +1515,7 @@ pub const Qwen38NativeRunner = struct {
         while (acc_b < L_b) {
             path_b_local[acc_b] = @intCast(cur_b);
             path_b_global[acc_b] = @intCast(L_a + cur_b);
-            const pred: u32 = @intCast(vout.argmax_ids[L_a + cur_b]);
+            const pred: u32 = @intCast(@max(pred_pair[L_a + cur_b], 0));
             out_tokens[idx1][acc_b] = pred;
             acc_b += 1;
             var next_r: ?usize = null;

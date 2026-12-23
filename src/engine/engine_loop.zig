@@ -2184,7 +2184,7 @@ pub const EngineLoop = struct {
         };
     }
 
-    fn tryPopNativeBatchCandidate(self: *EngineLoop) ?*RequestState {
+    fn tryPopNativeBatchCandidate(self: *EngineLoop, allow_sampled: bool) ?*RequestState {
         if (!self.request_queue.isEmpty()) {
             const drained = self.request_queue.drainAll(self.allocator) catch null;
             if (drained) |reqs| {
@@ -2211,7 +2211,7 @@ pub const EngineLoop = struct {
                 cand.markEngineDone();
                 continue;
             }
-            if (cand.temperature <= 0.0 and cand.vision == null and cand.guided_json_schema == null and cand.prompt_tokens.len > 0) {
+            if ((cand.temperature <= 0.0 or allow_sampled) and cand.vision == null and cand.guided_json_schema == null and cand.prompt_tokens.len > 0) {
                 return self.pending_serial.orderedRemove(i);
             }
             i += 1;
@@ -2247,9 +2247,16 @@ pub const EngineLoop = struct {
 
     fn runNativeBatchSession(self: *EngineLoop, initial_req: *RequestState, batch: *const generation_mod.NativeBatchOps) !void {
         const max_slots: usize = @min(batch.max_slots, 4);
+        const allow_sampled = (batch.stepBatchSpeculativeSampled != null);
         var slot_reqs: [4]?*RequestState = .{ null, null, null, null };
         var slot_owned: [4]bool = .{ false, false, false, false };
         var slot_anchors: [4]u32 = .{ 0, 0, 0, 0 };
+        var slot_prngs: [4]std.Random.DefaultPrng = .{
+            std.Random.DefaultPrng.init(0),
+            std.Random.DefaultPrng.init(0),
+            std.Random.DefaultPrng.init(0),
+            std.Random.DefaultPrng.init(0),
+        };
 
         defer {
             for (0..max_slots) |s| {
@@ -2279,7 +2286,7 @@ pub const EngineLoop = struct {
             var n_admit: usize = 1;
             if (batch.prefillBatch != null and initial_req.prompt_tokens.len > 0 and initial_req.prompt_tokens.len <= 64) {
                 while (n_admit < max_slots) {
-                    const cand = self.tryPopNativeBatchCandidate() orelse break;
+                    const cand = self.tryPopNativeBatchCandidate(allow_sampled) orelse break;
                     admit_slots[n_admit] = n_admit;
                     admit_reqs[n_admit] = cand;
                     admit_prompts[n_admit] = cand.prompt_tokens;
@@ -2330,6 +2337,7 @@ pub const EngineLoop = struct {
                 slot_reqs[s] = r;
                 slot_owned[s] = admit_owned[i];
                 slot_anchors[s] = first_toks[i];
+                slot_prngs[s] = std.Random.DefaultPrng.init(r.seed);
                 const done = if (s == 0) try self.emitNativeToken(r, first_toks[i]) else (self.emitNativeToken(r, first_toks[i]) catch true);
                 if (done) {
                     batch.releaseSlot(self.model.ptr, s);
@@ -2347,7 +2355,7 @@ pub const EngineLoop = struct {
             var n_admit: usize = 0;
             for (0..max_slots) |s| {
                 if (slot_reqs[s] != null) continue;
-                const cand = self.tryPopNativeBatchCandidate() orelse break;
+                const cand = self.tryPopNativeBatchCandidate(allow_sampled) orelse break;
                 admit_slots[n_admit] = s;
                 admit_reqs[n_admit] = cand;
                 admit_prompts[n_admit] = cand.prompt_tokens;
@@ -2397,6 +2405,7 @@ pub const EngineLoop = struct {
                     slot_reqs[s] = cand;
                     slot_owned[s] = true;
                     slot_anchors[s] = first_toks[i];
+                    slot_prngs[s] = std.Random.DefaultPrng.init(cand.seed);
                     const done = self.emitNativeToken(cand, first_toks[i]) catch true;
                     if (done) {
                         batch.releaseSlot(self.model.ptr, s);
@@ -2408,11 +2417,20 @@ pub const EngineLoop = struct {
 
             var active_slots: [4]usize = undefined;
             var anchors: [4]u32 = undefined;
+            var sample_params: [4]generation_mod.NativeSampleParams = undefined;
+            var any_sampled = false;
             var n_act: usize = 0;
             for (0..max_slots) |s| {
-                if (slot_reqs[s] != null) {
+                if (slot_reqs[s]) |r| {
                     active_slots[n_act] = s;
                     anchors[n_act] = slot_anchors[s];
+                    if (r.temperature > 0.0) any_sampled = true;
+                    sample_params[n_act] = .{
+                        .temperature = r.temperature,
+                        .top_k = r.top_k,
+                        .top_p = r.top_p,
+                        .rand = slot_prngs[s].random(),
+                    };
                     n_act += 1;
                 }
             }
@@ -2420,13 +2438,24 @@ pub const EngineLoop = struct {
 
             var out_tokens: [4][8]u32 = undefined;
             var out_counts: [4]usize = .{ 0, 0, 0, 0 };
-            try batch.stepBatchSpeculative(
-                self.model.ptr,
-                active_slots[0..n_act],
-                anchors[0..n_act],
-                out_tokens[0..n_act],
-                out_counts[0..n_act],
-            );
+            if (any_sampled and batch.stepBatchSpeculativeSampled != null) {
+                try batch.stepBatchSpeculativeSampled.?(
+                    self.model.ptr,
+                    active_slots[0..n_act],
+                    anchors[0..n_act],
+                    sample_params[0..n_act],
+                    out_tokens[0..n_act],
+                    out_counts[0..n_act],
+                );
+            } else {
+                try batch.stepBatchSpeculative(
+                    self.model.ptr,
+                    active_slots[0..n_act],
+                    anchors[0..n_act],
+                    out_tokens[0..n_act],
+                    out_counts[0..n_act],
+                );
+            }
 
             for (0..n_act) |i| {
                 const s = active_slots[i];
@@ -2455,8 +2484,8 @@ pub const EngineLoop = struct {
         const greedy = gen_config.temperature <= 0.0;
         const use_spec = greedy and self.speculative_mtp != null and nd.stepSpeculative != null;
         const use_spec_sampled = !greedy and self.speculative_mtp != null and nd.stepSpeculativeSampled != null;
-        if (greedy) {
-            if (nd.batch) |batch| {
+        if (nd.batch) |batch| {
+            if (greedy or batch.stepBatchSpeculativeSampled != null) {
                 return self.runNativeBatchSession(req, batch);
             }
         }

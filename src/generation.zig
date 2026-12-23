@@ -177,6 +177,16 @@ pub const NativeBatchOps = struct {
         out_tokens: [][8]u32,
         out_counts: []usize,
     ) anyerror!void,
+    /// Optional sampled multi-slot speculative step (`temperature > 0` or mixed greedy/sampled).
+    /// Each active slot `i` carries its own `params[i]` (`temperature <= 0` => greedy for that slot).
+    stepBatchSpeculativeSampled: ?*const fn (
+        ctx: *anyopaque,
+        active_slots: []const usize,
+        anchors: []const u32,
+        params: []const NativeSampleParams,
+        out_tokens: [][8]u32,
+        out_counts: []usize,
+    ) anyerror!void = null,
     /// Reset/release `slot` when a request completes.
     releaseSlot: *const fn (ctx: *anyopaque, slot: usize) void,
 };
