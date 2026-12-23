@@ -684,7 +684,7 @@ pub const Qwen4NativeDFlash2 = struct {
         const B = active_slots.len;
         if (B == 0 or B > 4) return error.InvalidBatchSize;
 
-        var block_ids: [4][8]u32 = undefined;
+        var block_ids: [4][16]u32 = undefined;
         var views: [4][5]df2_nv.DFlash2RingLayerView = undefined;
         var fronts: [4]df2_nv.DFlash2DraftFrontOut = undefined;
         var dslots: [4]df2_nv.DFlash2DraftSlot = undefined;
@@ -693,7 +693,7 @@ pub const Qwen4NativeDFlash2 = struct {
         for (0..B) |i| {
             const slot = active_slots[i];
             const anchor = anchors[i];
-            block_ids[i] = .{self.cfg.mask_token_id} ** 8;
+            block_ids[i] = .{self.cfg.mask_token_id} ** 16;
             block_ids[i][0] = anchor;
             const fed: i64 = if (slot == 0) blk: {
                 if (self.subset_split > 0 and anchor >= @as(u32, @intCast(self.subset_split)) and anchor < @as(u32, @intCast(self.vocab_trail))) {

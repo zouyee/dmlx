@@ -332,13 +332,15 @@ static inline void dmlx_kv_encode_dequant_q8_to_bf16(
         threadsPerThreadgroup:MTLSizeMake((NSUInteger)head_dim, 1, 1)];
 }
 
-static inline void dmlx_kv_encode_write(
+static inline void dmlx_kv_encode_write_off(
     id<MTLComputeCommandEncoder> enc,
     DmlxEncoderCache *ec,
     const DmlxKvPipelines *psos,
     const DmlxKvLayer *layer,
     id<MTLBuffer> k_f32,
+    size_t k_off,
     id<MTLBuffer> v_f32,
+    size_t v_off,
     int32_t n_kv_heads,
     int32_t head_dim,
     int32_t start_pos,
@@ -347,8 +349,8 @@ static inline void dmlx_kv_encode_write(
     switch (layer->format) {
         case DMLX_KV_Q4_GS32:
             dmlx_enc_set_pso(enc, ec, psos->pso_write_q4_gs32);
-            dmlx_enc_set_buf(enc, ec, k_f32, 0, 0);
-            dmlx_enc_set_buf(enc, ec, v_f32, 0, 1);
+            dmlx_enc_set_buf(enc, ec, k_f32, k_off, 0);
+            dmlx_enc_set_buf(enc, ec, v_f32, v_off, 1);
             dmlx_enc_set_buf(enc, ec, layer->k_data, 0, 2);
             dmlx_enc_set_buf(enc, ec, layer->k_meta, 0, 3);
             dmlx_enc_set_buf(enc, ec, layer->v_data, 0, 4);
@@ -361,8 +363,8 @@ static inline void dmlx_kv_encode_write(
             break;
         case DMLX_KV_Q8_GS32:
             dmlx_enc_set_pso(enc, ec, psos->pso_write_q8_gs32);
-            dmlx_enc_set_buf(enc, ec, k_f32, 0, 0);
-            dmlx_enc_set_buf(enc, ec, v_f32, 0, 1);
+            dmlx_enc_set_buf(enc, ec, k_f32, k_off, 0);
+            dmlx_enc_set_buf(enc, ec, v_f32, v_off, 1);
             dmlx_enc_set_buf(enc, ec, layer->k_data, 0, 2);
             dmlx_enc_set_buf(enc, ec, layer->k_meta, 0, 3);
             dmlx_enc_set_buf(enc, ec, layer->v_data, 0, 4);
@@ -376,8 +378,8 @@ static inline void dmlx_kv_encode_write(
         case DMLX_KV_BF16:
         default:
             dmlx_enc_set_pso(enc, ec, psos->pso_write_bf16);
-            dmlx_enc_set_buf(enc, ec, k_f32, 0, 0);
-            dmlx_enc_set_buf(enc, ec, v_f32, 0, 1);
+            dmlx_enc_set_buf(enc, ec, k_f32, k_off, 0);
+            dmlx_enc_set_buf(enc, ec, v_f32, v_off, 1);
             dmlx_enc_set_buf(enc, ec, layer->k_data, 0, 2);
             dmlx_enc_set_buf(enc, ec, layer->v_data, 0, 3);
             dmlx_enc_set_bytes(enc, ec, &n_kv_heads, sizeof(n_kv_heads), 4);
@@ -391,6 +393,101 @@ static inline void dmlx_kv_encode_write(
     const NSUInteger tg_x = (NSUInteger)(n_kv_heads < 64 ? n_kv_heads : 64);
     [enc dispatchThreads:MTLSizeMake((NSUInteger)n_kv_heads, (NSUInteger)n_tokens, 1)
         threadsPerThreadgroup:MTLSizeMake(tg_x, 1, 1)];
+}
+
+static inline void dmlx_kv_encode_write(
+    id<MTLComputeCommandEncoder> enc,
+    DmlxEncoderCache *ec,
+    const DmlxKvPipelines *psos,
+    const DmlxKvLayer *layer,
+    id<MTLBuffer> k_f32,
+    id<MTLBuffer> v_f32,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t start_pos,
+    int32_t n_tokens
+) {
+    dmlx_kv_encode_write_off(enc, ec, psos, layer, k_f32, 0, v_f32, 0, n_kv_heads, head_dim, start_pos, n_tokens);
+}
+
+static inline void dmlx_kv_encode_flash_split_off(
+    id<MTLComputeCommandEncoder> enc,
+    DmlxEncoderCache *ec,
+    const DmlxKvPipelines *psos,
+    const DmlxKvLayer *layer,
+    id<MTLBuffer> q_f32,
+    size_t q_off,
+    id<MTLBuffer> part_o,
+    size_t o_off,
+    id<MTLBuffer> part_ml,
+    size_t ml_off,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t start_pos,
+    int32_t sliding_window,
+    float attn_scale,
+    int32_t n_tokens
+) {
+    switch (layer->format) {
+        case DMLX_KV_Q4_GS32:
+            dmlx_enc_set_pso(enc, ec, psos->pso_flash_q4_gs32);
+            dmlx_enc_set_buf(enc, ec, q_f32, q_off, 0);
+            dmlx_enc_set_buf(enc, ec, layer->k_data, 0, 1);
+            dmlx_enc_set_buf(enc, ec, layer->k_meta, 0, 2);
+            dmlx_enc_set_buf(enc, ec, layer->v_data, 0, 3);
+            dmlx_enc_set_buf(enc, ec, layer->v_meta, 0, 4);
+            dmlx_enc_set_buf(enc, ec, part_o, o_off, 5);
+            dmlx_enc_set_buf(enc, ec, part_ml, ml_off, 6);
+            dmlx_enc_set_bytes(enc, ec, &n_heads, sizeof(n_heads), 7);
+            dmlx_enc_set_bytes(enc, ec, &n_kv_heads, sizeof(n_kv_heads), 8);
+            dmlx_enc_set_bytes(enc, ec, &head_dim, sizeof(head_dim), 9);
+            dmlx_enc_set_bytes(enc, ec, &layer->kv_cap, sizeof(layer->kv_cap), 10);
+            dmlx_enc_set_bytes(enc, ec, &start_pos, sizeof(start_pos), 11);
+            dmlx_enc_set_bytes(enc, ec, &layer->is_sliding, sizeof(layer->is_sliding), 12);
+            dmlx_enc_set_bytes(enc, ec, &sliding_window, sizeof(sliding_window), 13);
+            dmlx_enc_set_bytes(enc, ec, &attn_scale, sizeof(attn_scale), 14);
+            break;
+        case DMLX_KV_Q8_GS32:
+            dmlx_enc_set_pso(enc, ec, psos->pso_flash_q8_gs32);
+            dmlx_enc_set_buf(enc, ec, q_f32, q_off, 0);
+            dmlx_enc_set_buf(enc, ec, layer->k_data, 0, 1);
+            dmlx_enc_set_buf(enc, ec, layer->k_meta, 0, 2);
+            dmlx_enc_set_buf(enc, ec, layer->v_data, 0, 3);
+            dmlx_enc_set_buf(enc, ec, layer->v_meta, 0, 4);
+            dmlx_enc_set_buf(enc, ec, part_o, o_off, 5);
+            dmlx_enc_set_buf(enc, ec, part_ml, ml_off, 6);
+            dmlx_enc_set_bytes(enc, ec, &n_heads, sizeof(n_heads), 7);
+            dmlx_enc_set_bytes(enc, ec, &n_kv_heads, sizeof(n_kv_heads), 8);
+            dmlx_enc_set_bytes(enc, ec, &head_dim, sizeof(head_dim), 9);
+            dmlx_enc_set_bytes(enc, ec, &layer->kv_cap, sizeof(layer->kv_cap), 10);
+            dmlx_enc_set_bytes(enc, ec, &start_pos, sizeof(start_pos), 11);
+            dmlx_enc_set_bytes(enc, ec, &layer->is_sliding, sizeof(layer->is_sliding), 12);
+            dmlx_enc_set_bytes(enc, ec, &sliding_window, sizeof(sliding_window), 13);
+            dmlx_enc_set_bytes(enc, ec, &attn_scale, sizeof(attn_scale), 14);
+            break;
+        case DMLX_KV_BF16:
+        default: {
+            const BOOL use_vec4 = (head_dim == 128 || head_dim == 256);
+            dmlx_enc_set_pso(enc, ec, use_vec4 ? psos->pso_flash_bf16_vec4 : psos->pso_flash_bf16);
+            dmlx_enc_set_buf(enc, ec, q_f32, q_off, 0);
+            dmlx_enc_set_buf(enc, ec, layer->k_data, 0, 1);
+            dmlx_enc_set_buf(enc, ec, layer->v_data, 0, 2);
+            dmlx_enc_set_buf(enc, ec, part_o, o_off, 3);
+            dmlx_enc_set_buf(enc, ec, part_ml, ml_off, 4);
+            dmlx_enc_set_bytes(enc, ec, &n_heads, sizeof(n_heads), 5);
+            dmlx_enc_set_bytes(enc, ec, &n_kv_heads, sizeof(n_kv_heads), 6);
+            dmlx_enc_set_bytes(enc, ec, &head_dim, sizeof(head_dim), 7);
+            dmlx_enc_set_bytes(enc, ec, &layer->kv_cap, sizeof(layer->kv_cap), 8);
+            dmlx_enc_set_bytes(enc, ec, &start_pos, sizeof(start_pos), 9);
+            dmlx_enc_set_bytes(enc, ec, &layer->is_sliding, sizeof(layer->is_sliding), 10);
+            dmlx_enc_set_bytes(enc, ec, &sliding_window, sizeof(sliding_window), 11);
+            dmlx_enc_set_bytes(enc, ec, &attn_scale, sizeof(attn_scale), 12);
+            break;
+        }
+    }
+    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_heads, (NSUInteger)n_tokens, DMLX_KV_FLASH_NSPLIT)
+        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
 
 static inline void dmlx_kv_encode_flash_split(
@@ -409,65 +506,9 @@ static inline void dmlx_kv_encode_flash_split(
     float attn_scale,
     int32_t n_tokens
 ) {
-    switch (layer->format) {
-        case DMLX_KV_Q4_GS32:
-            dmlx_enc_set_pso(enc, ec, psos->pso_flash_q4_gs32);
-            dmlx_enc_set_buf(enc, ec, q_f32, 0, 0);
-            dmlx_enc_set_buf(enc, ec, layer->k_data, 0, 1);
-            dmlx_enc_set_buf(enc, ec, layer->k_meta, 0, 2);
-            dmlx_enc_set_buf(enc, ec, layer->v_data, 0, 3);
-            dmlx_enc_set_buf(enc, ec, layer->v_meta, 0, 4);
-            dmlx_enc_set_buf(enc, ec, part_o, 0, 5);
-            dmlx_enc_set_buf(enc, ec, part_ml, 0, 6);
-            dmlx_enc_set_bytes(enc, ec, &n_heads, sizeof(n_heads), 7);
-            dmlx_enc_set_bytes(enc, ec, &n_kv_heads, sizeof(n_kv_heads), 8);
-            dmlx_enc_set_bytes(enc, ec, &head_dim, sizeof(head_dim), 9);
-            dmlx_enc_set_bytes(enc, ec, &layer->kv_cap, sizeof(layer->kv_cap), 10);
-            dmlx_enc_set_bytes(enc, ec, &start_pos, sizeof(start_pos), 11);
-            dmlx_enc_set_bytes(enc, ec, &layer->is_sliding, sizeof(layer->is_sliding), 12);
-            dmlx_enc_set_bytes(enc, ec, &sliding_window, sizeof(sliding_window), 13);
-            dmlx_enc_set_bytes(enc, ec, &attn_scale, sizeof(attn_scale), 14);
-            break;
-        case DMLX_KV_Q8_GS32:
-            dmlx_enc_set_pso(enc, ec, psos->pso_flash_q8_gs32);
-            dmlx_enc_set_buf(enc, ec, q_f32, 0, 0);
-            dmlx_enc_set_buf(enc, ec, layer->k_data, 0, 1);
-            dmlx_enc_set_buf(enc, ec, layer->k_meta, 0, 2);
-            dmlx_enc_set_buf(enc, ec, layer->v_data, 0, 3);
-            dmlx_enc_set_buf(enc, ec, layer->v_meta, 0, 4);
-            dmlx_enc_set_buf(enc, ec, part_o, 0, 5);
-            dmlx_enc_set_buf(enc, ec, part_ml, 0, 6);
-            dmlx_enc_set_bytes(enc, ec, &n_heads, sizeof(n_heads), 7);
-            dmlx_enc_set_bytes(enc, ec, &n_kv_heads, sizeof(n_kv_heads), 8);
-            dmlx_enc_set_bytes(enc, ec, &head_dim, sizeof(head_dim), 9);
-            dmlx_enc_set_bytes(enc, ec, &layer->kv_cap, sizeof(layer->kv_cap), 10);
-            dmlx_enc_set_bytes(enc, ec, &start_pos, sizeof(start_pos), 11);
-            dmlx_enc_set_bytes(enc, ec, &layer->is_sliding, sizeof(layer->is_sliding), 12);
-            dmlx_enc_set_bytes(enc, ec, &sliding_window, sizeof(sliding_window), 13);
-            dmlx_enc_set_bytes(enc, ec, &attn_scale, sizeof(attn_scale), 14);
-            break;
-        case DMLX_KV_BF16:
-        default: {
-            const BOOL use_vec4 = (head_dim == 128 || head_dim == 256);
-            dmlx_enc_set_pso(enc, ec, use_vec4 ? psos->pso_flash_bf16_vec4 : psos->pso_flash_bf16);
-            dmlx_enc_set_buf(enc, ec, q_f32, 0, 0);
-            dmlx_enc_set_buf(enc, ec, layer->k_data, 0, 1);
-            dmlx_enc_set_buf(enc, ec, layer->v_data, 0, 2);
-            dmlx_enc_set_buf(enc, ec, part_o, 0, 3);
-            dmlx_enc_set_buf(enc, ec, part_ml, 0, 4);
-            dmlx_enc_set_bytes(enc, ec, &n_heads, sizeof(n_heads), 5);
-            dmlx_enc_set_bytes(enc, ec, &n_kv_heads, sizeof(n_kv_heads), 6);
-            dmlx_enc_set_bytes(enc, ec, &head_dim, sizeof(head_dim), 7);
-            dmlx_enc_set_bytes(enc, ec, &layer->kv_cap, sizeof(layer->kv_cap), 8);
-            dmlx_enc_set_bytes(enc, ec, &start_pos, sizeof(start_pos), 9);
-            dmlx_enc_set_bytes(enc, ec, &layer->is_sliding, sizeof(layer->is_sliding), 10);
-            dmlx_enc_set_bytes(enc, ec, &sliding_window, sizeof(sliding_window), 11);
-            dmlx_enc_set_bytes(enc, ec, &attn_scale, sizeof(attn_scale), 12);
-            break;
-        }
-    }
-    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_heads, (NSUInteger)n_tokens, DMLX_KV_FLASH_NSPLIT)
-        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    dmlx_kv_encode_flash_split_off(
+        enc, ec, psos, layer, q_f32, 0, part_o, 0, part_ml, 0,
+        n_heads, n_kv_heads, head_dim, start_pos, sliding_window, attn_scale, n_tokens);
 }
 
 // ---------------------------------------------------------------------------

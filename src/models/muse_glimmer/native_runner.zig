@@ -110,7 +110,9 @@ pub const MuseGlimmerNativeRunner = struct {
     adaptive_draft_nodes: usize = 7,
     full_attn_kv_bits: u8,
     pos: i32,
+    slot1_pos: i32 = 0,
     spec: native_spec.NativeSpecPlanner,
+    slot1_spec: ?native_spec.NativeSpecPlanner = null,
 
     pub fn init(allocator: std.mem.Allocator, config_json: []const u8, model_path: []const u8) !*MuseGlimmerNativeRunner {
         const self = try allocator.create(MuseGlimmerNativeRunner);
@@ -260,6 +262,7 @@ pub const MuseGlimmerNativeRunner = struct {
 
     pub fn deinit(self: *MuseGlimmerNativeRunner) void {
         self.spec.deinit();
+        if (self.slot1_spec) |*s1| s1.deinit();
         if (self.df2) |df2| df2.deinit();
         if (self.embed_bf16_host) |emb| self.allocator.free(emb);
         if (self.spec_logits_buf) |buf| self.allocator.free(buf);
@@ -399,11 +402,349 @@ pub const MuseGlimmerNativeRunner = struct {
     }
 
     pub fn reset(self: *MuseGlimmerNativeRunner) !void {
+        _ = muse_nv.muse_glimmer_native_select_slot(self.eng, 0);
         if (self.df2) |df2| df2.reset();
         muse_nv.muse_glimmer_native_reset_kv(self.eng);
         self.spec.reset();
         self.adaptive_draft_nodes = @min(self.max_draft_nodes, 7);
         self.pos = 0;
+    }
+
+    fn ensureSlot1Spec(self: *MuseGlimmerNativeRunner) *native_spec.NativeSpecPlanner {
+        if (self.slot1_spec == null) {
+            self.slot1_spec = native_spec.NativeSpecPlanner.init(self.allocator, @min(self.max_draft_nodes, 7));
+        }
+        return &self.slot1_spec.?;
+    }
+
+    pub fn releaseSlot(self: *MuseGlimmerNativeRunner, slot: usize) void {
+        if (slot == 0) {
+            _ = muse_nv.muse_glimmer_native_select_slot(self.eng, 0);
+            if (self.df2) |df2| df2.reset();
+            muse_nv.muse_glimmer_native_reset_kv(self.eng);
+            self.spec.reset();
+            self.adaptive_draft_nodes = @min(self.max_draft_nodes, 7);
+            self.pos = 0;
+        } else if (slot == 1) {
+            if (muse_nv.muse_glimmer_native_select_slot(self.eng, 1) == 0) {
+                muse_nv.muse_glimmer_native_reset_kv(self.eng);
+                _ = muse_nv.muse_glimmer_native_select_slot(self.eng, 0);
+            }
+            if (self.df2) |df2| df2.resetSlot(1) catch |err| {
+                std.log.warn("[muse_glimmer] df2.resetSlot(1) failed: {}", .{err});
+            };
+            if (self.slot1_spec) |*s1| s1.reset();
+            self.slot1_pos = 0;
+        }
+    }
+
+    pub fn prefillSlot(self: *MuseGlimmerNativeRunner, slot: usize, tokens: []const u32) !u32 {
+        if (slot > 1) return error.InvalidSlot;
+        if (slot == 0) {
+            try self.reset();
+            return self.forwardTokens(tokens, null);
+        }
+        if (tokens.len == 0) return error.EmptyTokens;
+        if (muse_nv.muse_glimmer_native_select_slot(self.eng, 1) != 0) return error.MuseNativeForwardFailed;
+        defer _ = muse_nv.muse_glimmer_native_select_slot(self.eng, 0);
+
+        muse_nv.muse_glimmer_native_reset_kv(self.eng);
+        if (self.df2) |df2| try df2.resetSlot(1);
+        const s1 = self.ensureSlot1Spec();
+        s1.reset();
+        self.slot1_pos = 0;
+
+        var argmax_id: i32 = 0;
+        const prefill_chunk = effectivePrefillChunk();
+        const ane_opt = if (tokens.len >= 256) self.ensureAneFfn() else null;
+        const tail_window_start: usize = if (tokens.len > native_df2.Qwen4NativeDFlash2.ring_capacity)
+            tokens.len - native_df2.Qwen4NativeDFlash2.ring_capacity
+        else
+            0;
+        var offset: usize = 0;
+        while (offset < tokens.len) {
+            const rem = tokens.len - offset;
+            if (self.df2) |df2| {
+                if (tokens.len > 1) df2.sync();
+            }
+            if (ane_opt) |ane| {
+                if (rem >= 256 and ane_split_mod.ane_split_failed(ane) == 0) {
+                    const ane_chunk = @min(@as(usize, 2560), rem);
+                    const is_last = (offset + ane_chunk == tokens.len);
+                    const out_argmax_ptr: ?[*]i32 = if (is_last) @ptrCast(&argmax_id) else null;
+                    if (muse_nv.muse_glimmer_native_prefill_ane(
+                        self.eng,
+                        ane,
+                        tokens[offset..].ptr,
+                        @intCast(ane_chunk),
+                        self.slot1_pos,
+                        if (is_last) 1 else 0,
+                        null,
+                        out_argmax_ptr,
+                    ) == 0) {
+                        if (self.df2) |df2| {
+                            if (offset + ane_chunk > tail_window_start) {
+                                if (muse_nv.muse_glimmer_native_taps_bf16(self.eng)) |tap_ptr| {
+                                    var obs_off: usize = 0;
+                                    if (offset < tail_window_start) {
+                                        const skip = tail_window_start - offset;
+                                        df2.advanceSkippedSlot(1, skip);
+                                        obs_off = skip;
+                                    }
+                                    if (obs_off < ane_chunk) {
+                                        try df2.observePrefillSlot(1, tap_ptr, @intCast(ane_chunk), obs_off, ane_chunk - obs_off);
+                                        if (!is_last) df2.sync();
+                                    }
+                                }
+                            } else {
+                                df2.advanceSkippedSlot(1, ane_chunk);
+                            }
+                        }
+                        self.slot1_pos += @intCast(ane_chunk);
+                        offset += ane_chunk;
+                        continue;
+                    }
+                }
+            }
+
+            const chunk_len = @min(prefill_chunk, rem);
+            const is_last = (offset + chunk_len == tokens.len);
+            const out_argmax_ptr: ?[*]i32 = if (is_last) @ptrCast(&argmax_id) else null;
+            if (muse_nv.muse_glimmer_native_forward_ids_ex(
+                self.eng,
+                tokens[offset..].ptr,
+                @intCast(chunk_len),
+                self.slot1_pos,
+                1,
+                null,
+                out_argmax_ptr,
+                null,
+                null,
+            ) != 0) return error.MuseNativeForwardFailed;
+
+            if (self.df2) |df2| {
+                if (tokens.len == 1) {
+                    if (muse_nv.muse_glimmer_native_taps_bf16(self.eng)) |tap_ptr| {
+                        var paths: [1][8]i32 = .{.{ 0, 0, 0, 0, 0, 0, 0, 0 }};
+                        const slots_arr = [_]usize{1};
+                        const lens_arr = [_]usize{1};
+                        try df2.observeTapBatch(tap_ptr, 1, &slots_arr, &paths, &lens_arr);
+                    }
+                } else if (offset + chunk_len > tail_window_start) {
+                    if (muse_nv.muse_glimmer_native_taps_bf16(self.eng)) |tap_ptr| {
+                        var obs_off: usize = 0;
+                        if (offset < tail_window_start) {
+                            const skip = tail_window_start - offset;
+                            df2.advanceSkippedSlot(1, skip);
+                            obs_off = skip;
+                        }
+                        if (obs_off < chunk_len) {
+                            try df2.observePrefillSlot(1, tap_ptr, @intCast(chunk_len), obs_off, chunk_len - obs_off);
+                            if (!is_last) df2.sync();
+                        }
+                    }
+                } else {
+                    df2.advanceSkippedSlot(1, chunk_len);
+                }
+            }
+
+            self.slot1_pos += @intCast(chunk_len);
+            offset += chunk_len;
+        }
+        const next_tok: u32 = @intCast(@max(argmax_id, 0));
+        s1.recordPrompt(tokens, next_tok);
+        return next_tok;
+    }
+
+    /// 2-slot weight-shared speculative verify (`L_a + L_b <= 16` in ONE Metal CB).
+    pub fn stepBatchSpeculative(
+        self: *MuseGlimmerNativeRunner,
+        active_slots: []const usize,
+        anchors: []const u32,
+        out_tokens: [][8]u32,
+        out_counts: []usize,
+    ) !void {
+        const B = active_slots.len;
+        if (B == 0 or B > 2) return error.InvalidBatchSize;
+
+        if (B == 1) {
+            const slot = active_slots[0];
+            if (slot == 0) {
+                _ = muse_nv.muse_glimmer_native_select_slot(self.eng, 0);
+                out_counts[0] = try self.stepSpeculative(anchors[0], &out_tokens[0]);
+                return;
+            }
+            if (slot != 1) return error.InvalidSlot;
+            if (muse_nv.muse_glimmer_native_select_slot(self.eng, 1) != 0) return error.MuseNativeForwardFailed;
+            defer _ = muse_nv.muse_glimmer_native_select_slot(self.eng, 0);
+
+            const s1 = self.ensureSlot1Spec();
+            var draft_toks: [7]u32 = undefined;
+            var draft_pars: [7]i32 = undefined;
+            var n_draft: usize = s1.queryBypass(&draft_toks, &draft_pars);
+            if (n_draft > 0) {
+                if (self.df2) |df2| df2.sync();
+            } else if (self.df2) |df2| {
+                var bt_toks: [1][7]u32 = undefined;
+                var bt_pars: [1][7]i32 = undefined;
+                var bt_lens: [1]usize = .{0};
+                const s_arr = [_]usize{1};
+                const a_arr = [_]u32{anchors[0]};
+                try df2.draftBatchWithBranching(&s_arr, &a_arr, @min(self.max_draft_nodes, 7), 1, &bt_toks, &bt_pars, &bt_lens);
+                n_draft = @min(bt_lens[0], 7);
+                for (0..n_draft) |i| draft_toks[i] = bt_toks[0][i];
+            }
+
+            const verify_len: usize = @min(1 + n_draft, 8);
+            var ids: [8]u32 = undefined;
+            ids[0] = anchors[0];
+            for (1..verify_len) |i| ids[i] = draft_toks[i - 1];
+
+            var argmax: [8]i32 = undefined;
+            const base_pos = self.slot1_pos;
+            if (muse_nv.muse_glimmer_native_forward_ids_ex(
+                self.eng,
+                &ids,
+                @intCast(verify_len),
+                base_pos,
+                0,
+                null,
+                &argmax,
+                null,
+                null,
+            ) != 0) return error.MuseNativeForwardFailed;
+
+            var acc_len: usize = 0;
+            var paths: [1][8]i32 = .{.{ 0, 0, 0, 0, 0, 0, 0, 0 }};
+            for (0..verify_len) |i| {
+                const pred: u32 = @intCast(@max(argmax[i], 0));
+                out_tokens[0][acc_len] = pred;
+                paths[0][acc_len] = @intCast(i);
+                acc_len += 1;
+                if (i + 1 >= verify_len or pred != ids[i + 1]) break;
+            }
+            self.slot1_pos = base_pos + @as(i32, @intCast(acc_len));
+            if (self.df2) |df2| {
+                if (muse_nv.muse_glimmer_native_taps_bf16(self.eng)) |tap_ptr| {
+                    const s_arr = [_]usize{1};
+                    const l_arr = [_]usize{acc_len};
+                    try df2.observeTapBatch(tap_ptr, @intCast(verify_len), &s_arr, &paths, &l_arr);
+                }
+            }
+            s1.recordTokens(out_tokens[0][0..acc_len]);
+            out_counts[0] = acc_len;
+            return;
+        }
+
+        // B == 2: identify which input index maps to slot 0 and slot 1.
+        const idx0: usize = if (active_slots[0] == 0) 0 else 1;
+        const idx1: usize = 1 - idx0;
+        if (active_slots[idx0] != 0 or active_slots[idx1] != 1) return error.InvalidSlot;
+
+        const s1 = self.ensureSlot1Spec();
+        var dt0: [7]u32 = undefined;
+        var dp0: [7]i32 = undefined;
+        var dt1: [7]u32 = undefined;
+        var dp1: [7]i32 = undefined;
+        var n0: usize = self.spec.queryBypass(&dt0, &dp0);
+        var n1: usize = s1.queryBypass(&dt1, &dp1);
+
+        if (self.df2) |df2| {
+            if (n0 > 0 and n1 > 0) {
+                df2.sync();
+            } else {
+                var need_slots: [2]usize = undefined;
+                var need_anchors: [2]u32 = undefined;
+                var n_need: usize = 0;
+                if (n0 == 0) {
+                    need_slots[n_need] = 0;
+                    need_anchors[n_need] = anchors[idx0];
+                    n_need += 1;
+                }
+                if (n1 == 0) {
+                    need_slots[n_need] = 1;
+                    need_anchors[n_need] = anchors[idx1];
+                    n_need += 1;
+                }
+                var bt_toks: [2][7]u32 = undefined;
+                var bt_pars: [2][7]i32 = undefined;
+                var bt_lens: [2]usize = .{ 0, 0 };
+                try df2.draftBatchWithBranching(
+                    need_slots[0..n_need],
+                    need_anchors[0..n_need],
+                    @min(self.max_draft_nodes, 7),
+                    1,
+                    bt_toks[0..n_need],
+                    bt_pars[0..n_need],
+                    bt_lens[0..n_need],
+                );
+                for (0..n_need) |k| {
+                    if (need_slots[k] == 0) {
+                        n0 = @min(bt_lens[k], 7);
+                        for (0..n0) |i| dt0[i] = bt_toks[k][i];
+                    } else {
+                        n1 = @min(bt_lens[k], 7);
+                        for (0..n1) |i| dt1[i] = bt_toks[k][i];
+                    }
+                }
+            }
+        }
+
+        const l0: usize = @min(1 + n0, 8);
+        const l1: usize = @min(1 + n1, 8);
+        var ids0: [8]u32 = undefined;
+        var ids1: [8]u32 = undefined;
+        ids0[0] = anchors[idx0];
+        for (1..l0) |i| ids0[i] = dt0[i - 1];
+        ids1[0] = anchors[idx1];
+        for (1..l1) |i| ids1[i] = dt1[i - 1];
+
+        var argmax0: [8]i32 = undefined;
+        var argmax1: [8]i32 = undefined;
+        if (muse_nv.muse_glimmer_native_verify_pair(
+            self.eng,
+            &ids0,
+            @intCast(l0),
+            self.pos,
+            &ids1,
+            @intCast(l1),
+            self.slot1_pos,
+            &argmax0,
+            &argmax1,
+        ) != 0) return error.MuseNativeForwardFailed;
+
+        var acc0: usize = 0;
+        var acc1: usize = 0;
+        var global_paths: [2][8]i32 = .{ .{ 0, 0, 0, 0, 0, 0, 0, 0 }, .{ 0, 0, 0, 0, 0, 0, 0, 0 } };
+        for (0..l0) |i| {
+            const pred: u32 = @intCast(@max(argmax0[i], 0));
+            out_tokens[idx0][acc0] = pred;
+            global_paths[0][acc0] = @intCast(i);
+            acc0 += 1;
+            if (i + 1 >= l0 or pred != ids0[i + 1]) break;
+        }
+        for (0..l1) |i| {
+            const pred: u32 = @intCast(@max(argmax1[i], 0));
+            out_tokens[idx1][acc1] = pred;
+            global_paths[1][acc1] = @intCast(l0 + i);
+            acc1 += 1;
+            if (i + 1 >= l1 or pred != ids1[i + 1]) break;
+        }
+
+        self.pos += @intCast(acc0);
+        self.slot1_pos += @intCast(acc1);
+
+        if (self.df2) |df2| {
+            if (muse_nv.muse_glimmer_native_taps_bf16(self.eng)) |tap_ptr| {
+                const pair_slots = [_]usize{ 0, 1 };
+                const pair_lens = [_]usize{ acc0, acc1 };
+                try df2.observeTapBatch(tap_ptr, @intCast(l0 + l1), &pair_slots, &global_paths, &pair_lens);
+            }
+        }
+        self.spec.recordTokens(out_tokens[idx0][0..acc0]);
+        s1.recordTokens(out_tokens[idx1][0..acc1]);
+        out_counts[idx0] = acc0;
+        out_counts[idx1] = acc1;
     }
 
     fn ensureAneFfn(self: *MuseGlimmerNativeRunner) ?*ane_split_mod.AneSplit {

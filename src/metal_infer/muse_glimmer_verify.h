@@ -180,6 +180,28 @@ int muse_glimmer_native_read_logits_row(
     float *out_row_f32
 );
 
+/// Select active KV cache slot (`0` or `1`). Lazily allocates slot 1 KV slabs on
+/// first use so single-request memory stays unchanged. Returns 0 on success.
+int muse_glimmer_native_select_slot(MuseGlimmerNativeEngine *eng, int32_t slot);
+
+/// Roll back KV cache on a specific slot (`0` or `1`).
+void muse_glimmer_native_rollback_kv_slot(MuseGlimmerNativeEngine *eng, int32_t slot, int32_t new_pos);
+
+/// 2-slot weight-shared speculative verify: packs slot 0 (`n_a` tokens at `pos_a`)
+/// and slot 1 (`n_b` tokens at `pos_b`, `n_a + n_b <= 16`) into ONE Metal command
+/// buffer sharing a single 14.95 GiB Q4 weight read across all 52 layers + lm_head.
+int muse_glimmer_native_verify_pair(
+    MuseGlimmerNativeEngine *eng,
+    const uint32_t *ids_a,
+    int32_t n_a,
+    int32_t pos_a,
+    const uint32_t *ids_b,
+    int32_t n_b,
+    int32_t pos_b,
+    int32_t *out_argmax_a,
+    int32_t *out_argmax_b
+);
+
 #ifdef __cplusplus
 }
 #endif

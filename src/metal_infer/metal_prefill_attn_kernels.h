@@ -30,14 +30,16 @@ struct DmlxPrefillAttnParams {
 
 // Shared causal GQA FlashAttention MMA kernel (BQ=8, BK=16, FP32 MMA).
 // 1 simdgroup per Q head; gqa_ratio simdgroups cooperate to load K/V tiles for 1 KV head.
+// When KV_IS_Q8 == true, k_slab/v_slab are uchar Q8_GS32 payloads and pk_slab/pv_slab
+// carry bfloat2 (scale, bias) metadata per 32-element group (0 MB staging buffer).
 // Grid: (n_kv_heads, ceil(S / 8), 1), TG: (gqa_ratio * 32, 1, 1).
-template <uint HD, typename OutT, bool HAS_GATE>
+template <uint HD, typename OutT, bool HAS_GATE, bool KV_IS_Q8>
 static inline void dmlx_prefill_causal_sdpa_mma_impl(
     const device bfloat *q_in,
-    const device bfloat *k_slab,
-    const device bfloat *v_slab,
-    const device bfloat *pk_slab,
-    const device bfloat *pv_slab,
+    const device void   *k_slab_raw,
+    const device void   *v_slab_raw,
+    const device void   *pk_slab_raw,
+    const device void   *pv_slab_raw,
     const device bfloat *gate_in,
     device OutT         *out,
     constant DmlxPrefillAttnParams &p,
@@ -83,10 +85,14 @@ static inline void dmlx_prefill_causal_sdpa_mma_impl(
     float m = -INFINITY;
     float l = 0.0f;
 
-    const device bfloat *k_base = k_slab + (ulong)hk * (ulong)p.kv_cap * (ulong)HD;
-    const device bfloat *v_base = v_slab + (ulong)hk * (ulong)p.kv_cap * (ulong)HD;
-    const device bfloat *pk_base = pk_slab + (ulong)hk * (ulong)p.prefix_cap * (ulong)HD;
-    const device bfloat *pv_base = pv_slab + (ulong)hk * (ulong)p.prefix_cap * (ulong)HD;
+    const device bfloat *k_base = (const device bfloat *)k_slab_raw + (ulong)hk * (ulong)p.kv_cap * (ulong)HD;
+    const device bfloat *v_base = (const device bfloat *)v_slab_raw + (ulong)hk * (ulong)p.kv_cap * (ulong)HD;
+    const device bfloat *pk_base = (const device bfloat *)pk_slab_raw + (ulong)hk * (ulong)p.prefix_cap * (ulong)HD;
+    const device bfloat *pv_base = (const device bfloat *)pv_slab_raw + (ulong)hk * (ulong)p.prefix_cap * (ulong)HD;
+    const device uchar *kq_base = (const device uchar *)k_slab_raw + (ulong)hk * (ulong)p.kv_cap * (ulong)HD;
+    const device uchar *vq_base = (const device uchar *)v_slab_raw + (ulong)hk * (ulong)p.kv_cap * (ulong)HD;
+    const device bfloat2 *km_base = (const device bfloat2 *)pk_slab_raw + (ulong)hk * (ulong)p.kv_cap * (ulong)(HD >> 5u);
+    const device bfloat2 *vm_base = (const device bfloat2 *)pv_slab_raw + (ulong)hk * (ulong)p.kv_cap * (ulong)(HD >> 5u);
 
     const uint first_qpos = p.old_kv_len + row0;
     const uint last_row = min(row0 + BQ, p.S) - 1u;
@@ -104,13 +110,35 @@ static inline void dmlx_prefill_causal_sdpa_mma_impl(
             bfloat4 kv4 = bfloat4(bfloat(0.0f));
             bfloat4 vv4 = bfloat4(bfloat(0.0f));
             if (jp < jend) {
-                const bool in_pfx = (jp < p.prefix_len);
-                const device bfloat *kb = in_pfx ? pk_base : k_base;
-                const device bfloat *vb = in_pfx ? pv_base : v_base;
-                const uint slot = is_ring ? (jp % p.kv_cap) : (in_pfx ? jp : (jp - p.prefix_len));
-                const ulong koff = (ulong)slot * (ulong)HD + c4;
-                kv4 = *((const device bfloat4 *)(kb + koff));
-                vv4 = *((const device bfloat4 *)(vb + koff));
+                if (KV_IS_Q8) {
+                    const uint slot = is_ring ? (jp % p.kv_cap) : jp;
+                    const ulong el_off = (ulong)slot * (ulong)HD + c4;
+                    const ulong sb_off = (ulong)slot * (ulong)(HD >> 5u) + (c4 >> 5u);
+                    const uchar4 kq = *((const device uchar4 *)(kq_base + el_off));
+                    const uchar4 vq = *((const device uchar4 *)(vq_base + el_off));
+                    const bfloat2 ksb = km_base[sb_off];
+                    const bfloat2 vsb = vm_base[sb_off];
+                    const float ks_s = float(ksb.x), ks_b = float(ksb.y);
+                    const float vs_s = float(vsb.x), vs_b = float(vsb.y);
+                    kv4 = bfloat4(
+                        bfloat(float(kq[0]) * ks_s + ks_b),
+                        bfloat(float(kq[1]) * ks_s + ks_b),
+                        bfloat(float(kq[2]) * ks_s + ks_b),
+                        bfloat(float(kq[3]) * ks_s + ks_b));
+                    vv4 = bfloat4(
+                        bfloat(float(vq[0]) * vs_s + vs_b),
+                        bfloat(float(vq[1]) * vs_s + vs_b),
+                        bfloat(float(vq[2]) * vs_s + vs_b),
+                        bfloat(float(vq[3]) * vs_s + vs_b));
+                } else {
+                    const bool in_pfx = (jp < p.prefix_len);
+                    const device bfloat *kb = in_pfx ? pk_base : k_base;
+                    const device bfloat *vb = in_pfx ? pv_base : v_base;
+                    const uint slot = is_ring ? (jp % p.kv_cap) : (in_pfx ? jp : (jp - p.prefix_len));
+                    const ulong koff = (ulong)slot * (ulong)HD + c4;
+                    kv4 = *((const device bfloat4 *)(kb + koff));
+                    vv4 = *((const device bfloat4 *)(vb + koff));
+                }
             }
             *((threadgroup bfloat4 *)(ks + r * LDK + c4)) = kv4;
             *((threadgroup bfloat4 *)(vs + r * LDK + c4)) = vv4;
@@ -225,13 +253,13 @@ static inline void dmlx_prefill_causal_sdpa_mma_impl(
     }
 }
 
-#define DEFINE_PREFILL_ATTN_KERNEL(NAME, HD, OUT_T, HAS_GATE)                       \
+#define DEFINE_PREFILL_ATTN_KERNEL(NAME, HD, OUT_T, HAS_GATE, KV_Q8)                 \
 kernel void NAME(                                                                    \
     const device bfloat *q_in     [[buffer(0)]],                                     \
-    const device bfloat *k_slab   [[buffer(1)]],                                     \
-    const device bfloat *v_slab   [[buffer(2)]],                                     \
-    const device bfloat *pk_slab  [[buffer(3)]],                                     \
-    const device bfloat *pv_slab  [[buffer(4)]],                                     \
+    const device void   *k_slab   [[buffer(1)]],                                     \
+    const device void   *v_slab   [[buffer(2)]],                                     \
+    const device void   *pk_slab  [[buffer(3)]],                                     \
+    const device void   *pv_slab  [[buffer(4)]],                                     \
     const device bfloat *gate_in  [[buffer(5)]],                                     \
     device OUT_T        *out      [[buffer(6)]],                                     \
     constant DmlxPrefillAttnParams &p [[buffer(7)]],                                 \
@@ -242,19 +270,28 @@ kernel void NAME(                                                               
 ) {                                                                                  \
     threadgroup bfloat ks[16u * (HD + 8u)];                                          \
     threadgroup bfloat vs[16u * (HD + 8u)];                                          \
-    dmlx_prefill_causal_sdpa_mma_impl<HD, OUT_T, HAS_GATE>(                          \
+    dmlx_prefill_causal_sdpa_mma_impl<HD, OUT_T, HAS_GATE, KV_Q8>(                   \
         q_in, k_slab, v_slab, pk_slab, pv_slab, gate_in, out, p,                     \
         ks, vs, tid, sg, lane, tgid);                                                \
 }
 
-DEFINE_PREFILL_ATTN_KERNEL(dmlx_prefill_attn_hd128_bf16,      128u, bfloat, false)
-DEFINE_PREFILL_ATTN_KERNEL(dmlx_prefill_attn_hd128_bf16_gate, 128u, bfloat, true)
-DEFINE_PREFILL_ATTN_KERNEL(dmlx_prefill_attn_hd128_f16,       128u, half,   false)
-DEFINE_PREFILL_ATTN_KERNEL(dmlx_prefill_attn_hd128_f16_gate,  128u, half,   true)
-DEFINE_PREFILL_ATTN_KERNEL(dmlx_prefill_attn_hd256_bf16,      256u, bfloat, false)
-DEFINE_PREFILL_ATTN_KERNEL(dmlx_prefill_attn_hd256_bf16_gate, 256u, bfloat, true)
-DEFINE_PREFILL_ATTN_KERNEL(dmlx_prefill_attn_hd256_f16,       256u, half,   false)
-DEFINE_PREFILL_ATTN_KERNEL(dmlx_prefill_attn_hd256_f16_gate,  256u, half,   true)
+DEFINE_PREFILL_ATTN_KERNEL(dmlx_prefill_attn_hd128_bf16,         128u, bfloat, false, false)
+DEFINE_PREFILL_ATTN_KERNEL(dmlx_prefill_attn_hd128_bf16_gate,    128u, bfloat, true,  false)
+DEFINE_PREFILL_ATTN_KERNEL(dmlx_prefill_attn_hd128_f16,          128u, half,   false, false)
+DEFINE_PREFILL_ATTN_KERNEL(dmlx_prefill_attn_hd128_f16_gate,     128u, half,   true,  false)
+DEFINE_PREFILL_ATTN_KERNEL(dmlx_prefill_attn_hd256_bf16,         256u, bfloat, false, false)
+DEFINE_PREFILL_ATTN_KERNEL(dmlx_prefill_attn_hd256_bf16_gate,    256u, bfloat, true,  false)
+DEFINE_PREFILL_ATTN_KERNEL(dmlx_prefill_attn_hd256_f16,          256u, half,   false, false)
+DEFINE_PREFILL_ATTN_KERNEL(dmlx_prefill_attn_hd256_f16_gate,     256u, half,   true,  false)
+
+DEFINE_PREFILL_ATTN_KERNEL(dmlx_prefill_attn_hd128_bf16_q8,      128u, bfloat, false, true)
+DEFINE_PREFILL_ATTN_KERNEL(dmlx_prefill_attn_hd128_bf16_gate_q8, 128u, bfloat, true,  true)
+DEFINE_PREFILL_ATTN_KERNEL(dmlx_prefill_attn_hd128_f16_q8,       128u, half,   false, true)
+DEFINE_PREFILL_ATTN_KERNEL(dmlx_prefill_attn_hd128_f16_gate_q8,  128u, half,   true,  true)
+DEFINE_PREFILL_ATTN_KERNEL(dmlx_prefill_attn_hd256_bf16_q8,      256u, bfloat, false, true)
+DEFINE_PREFILL_ATTN_KERNEL(dmlx_prefill_attn_hd256_bf16_gate_q8, 256u, bfloat, true,  true)
+DEFINE_PREFILL_ATTN_KERNEL(dmlx_prefill_attn_hd256_f16_q8,       256u, half,   false, true)
+DEFINE_PREFILL_ATTN_KERNEL(dmlx_prefill_attn_hd256_f16_gate_q8,  256u, half,   true,  true)
 )MSL";
 
 #endif // DMLX_METAL_PREFILL_ATTN_KERNELS_H

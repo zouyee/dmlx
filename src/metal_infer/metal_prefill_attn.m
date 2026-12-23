@@ -16,8 +16,8 @@
 struct DmlxPrefillAttn {
     id<MTLDevice> dev;
     id<MTLCommandQueue> queue;
-    // Indexed by [hd_idx (0=128, 1=256)][out_f16 (0=bf16, 1=f16)][has_gate (0=no, 1=yes)]
-    id<MTLComputePipelineState> pso[2][2][2];
+    // Indexed by [kv_q8 (0=bf16, 1=q8)][hd_idx (0=128, 1=256)][out_f16 (0=bf16, 1=f16)][has_gate (0=no, 1=yes)]
+    id<MTLComputePipelineState> pso[2][2][2][2];
 };
 
 typedef struct {
@@ -54,14 +54,26 @@ static DmlxPrefillAttn *dmlx_prefill_attn_create_impl(id<MTLDevice> dev, id<MTLC
             return NULL;
         }
 
-        static const char *const kNames[2][2][2] = {
+        static const char *const kNames[2][2][2][2] = {
             {
-                { "dmlx_prefill_attn_hd128_bf16", "dmlx_prefill_attn_hd128_bf16_gate" },
-                { "dmlx_prefill_attn_hd128_f16",  "dmlx_prefill_attn_hd128_f16_gate"  },
+                {
+                    { "dmlx_prefill_attn_hd128_bf16", "dmlx_prefill_attn_hd128_bf16_gate" },
+                    { "dmlx_prefill_attn_hd128_f16",  "dmlx_prefill_attn_hd128_f16_gate"  },
+                },
+                {
+                    { "dmlx_prefill_attn_hd256_bf16", "dmlx_prefill_attn_hd256_bf16_gate" },
+                    { "dmlx_prefill_attn_hd256_f16",  "dmlx_prefill_attn_hd256_f16_gate"  },
+                },
             },
             {
-                { "dmlx_prefill_attn_hd256_bf16", "dmlx_prefill_attn_hd256_bf16_gate" },
-                { "dmlx_prefill_attn_hd256_f16",  "dmlx_prefill_attn_hd256_f16_gate"  },
+                {
+                    { "dmlx_prefill_attn_hd128_bf16_q8", "dmlx_prefill_attn_hd128_bf16_gate_q8" },
+                    { "dmlx_prefill_attn_hd128_f16_q8",  "dmlx_prefill_attn_hd128_f16_gate_q8"  },
+                },
+                {
+                    { "dmlx_prefill_attn_hd256_bf16_q8", "dmlx_prefill_attn_hd256_bf16_gate_q8" },
+                    { "dmlx_prefill_attn_hd256_f16_q8",  "dmlx_prefill_attn_hd256_f16_gate_q8"  },
+                },
             },
         };
 
@@ -70,24 +82,26 @@ static DmlxPrefillAttn *dmlx_prefill_attn_create_impl(id<MTLDevice> dev, id<MTLC
         a->dev = dev;
         a->queue = queue;
 
-        for (int hi = 0; hi < 2; ++hi) {
-            for (int oi = 0; oi < 2; ++oi) {
-                for (int gi = 0; gi < 2; ++gi) {
-                    NSString *name = [NSString stringWithUTF8String:kNames[hi][oi][gi]];
-                    id<MTLFunction> fn = [lib newFunctionWithName:name];
-                    if (!fn) {
-                        fprintf(stderr, "[metal_prefill_attn] missing kernel %s\n", kNames[hi][oi][gi]);
-                        dmlx_prefill_attn_destroy(a);
-                        return NULL;
+        for (int qi = 0; qi < 2; ++qi) {
+            for (int hi = 0; hi < 2; ++hi) {
+                for (int oi = 0; oi < 2; ++oi) {
+                    for (int gi = 0; gi < 2; ++gi) {
+                        NSString *name = [NSString stringWithUTF8String:kNames[qi][hi][oi][gi]];
+                        id<MTLFunction> fn = [lib newFunctionWithName:name];
+                        if (!fn) {
+                            fprintf(stderr, "[metal_prefill_attn] missing kernel %s\n", kNames[qi][hi][oi][gi]);
+                            dmlx_prefill_attn_destroy(a);
+                            return NULL;
+                        }
+                        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+                        if (!pso) {
+                            fprintf(stderr, "[metal_prefill_attn] PSO failed for %s: %s\n",
+                                    kNames[qi][hi][oi][gi], err ? [[err localizedDescription] UTF8String] : "unknown");
+                            dmlx_prefill_attn_destroy(a);
+                            return NULL;
+                        }
+                        a->pso[qi][hi][oi][gi] = pso;
                     }
-                    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-                    if (!pso) {
-                        fprintf(stderr, "[metal_prefill_attn] PSO failed for %s: %s\n",
-                                kNames[hi][oi][gi], err ? [[err localizedDescription] UTF8String] : "unknown");
-                        dmlx_prefill_attn_destroy(a);
-                        return NULL;
-                    }
-                    a->pso[hi][oi][gi] = pso;
                 }
             }
         }
@@ -114,10 +128,12 @@ DmlxPrefillAttn *dmlx_prefill_attn_create_with_device(void *mtl_dev, void *mtl_q
 void dmlx_prefill_attn_destroy(DmlxPrefillAttn *a) {
     if (!a) return;
     @autoreleasepool {
-        for (int hi = 0; hi < 2; ++hi) {
-            for (int oi = 0; oi < 2; ++oi) {
-                for (int gi = 0; gi < 2; ++gi) {
-                    a->pso[hi][oi][gi] = nil;
+        for (int qi = 0; qi < 2; ++qi) {
+            for (int hi = 0; hi < 2; ++hi) {
+                for (int oi = 0; oi < 2; ++oi) {
+                    for (int gi = 0; gi < 2; ++gi) {
+                        a->pso[qi][hi][oi][gi] = nil;
+                    }
                 }
             }
         }
@@ -162,18 +178,23 @@ int dmlx_prefill_attn_encode(
     else if (d->head_dim == 256u) hd_idx = 1;
     else return -2;
 
+    const int kv_q8_idx = d->kv_is_q8 ? 1 : 0;
+    if (kv_q8_idx != 0) {
+        if (!d->k_meta || !d->v_meta || d->prefix_len > 0) return -2;
+    }
     const int out_idx = d->out_is_f16 ? 1 : 0;
     const int gate_idx = d->gate_buf ? 1 : 0;
-    id<MTLComputePipelineState> pso = a->pso[hd_idx][out_idx][gate_idx];
+    id<MTLComputePipelineState> pso = a->pso[kv_q8_idx][hd_idx][out_idx][gate_idx];
     if (!pso) return -1;
 
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_compute_enc;
 
     // Bind dummy valid buffers for optional prefix/gate slots so Metal validation always passes.
-    void *pk = (d->prefix_len > 0) ? d->prefix_k_slab : d->k_slab;
-    size_t pk_off = (d->prefix_len > 0) ? d->prefix_k_off : d->k_off;
-    void *pv = (d->prefix_len > 0) ? d->prefix_v_slab : d->v_slab;
-    size_t pv_off = (d->prefix_len > 0) ? d->prefix_v_off : d->v_off;
+    // For kv_is_q8 != 0, slots 3 & 4 carry k_meta / v_meta bfloat2 scale-bias tables.
+    void *pk = kv_q8_idx ? d->k_meta : ((d->prefix_len > 0) ? d->prefix_k_slab : d->k_slab);
+    size_t pk_off = kv_q8_idx ? d->k_meta_off : ((d->prefix_len > 0) ? d->prefix_k_off : d->k_off);
+    void *pv = kv_q8_idx ? d->v_meta : ((d->prefix_len > 0) ? d->prefix_v_slab : d->v_slab);
+    size_t pv_off = kv_q8_idx ? d->v_meta_off : ((d->prefix_len > 0) ? d->prefix_v_off : d->v_off);
     void *gb = d->gate_buf ? d->gate_buf : d->q_buf;
     size_t gb_off = d->gate_buf ? d->gate_off : d->q_off;
 

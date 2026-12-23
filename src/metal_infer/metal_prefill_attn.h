@@ -56,6 +56,15 @@ typedef struct {
     uint32_t head_dim;       // 128 or 256
     uint32_t sliding_window; // 0 = full causal
     int32_t out_is_f16;      // 0 = bfloat16, 1 = float16
+
+    // Optional native Q8_GS32 KV cache (0 MB staging; online threadgroup dequant).
+    // When kv_is_q8 != 0: k_slab/v_slab hold uchar[n_kv_heads, kv_cap, head_dim]
+    // and k_meta/v_meta hold bfloat2[n_kv_heads, kv_cap, head_dim / 32] (scale, bias).
+    int32_t kv_is_q8;
+    void *k_meta;
+    size_t k_meta_off;
+    void *v_meta;
+    size_t v_meta_off;
 } DmlxPrefillAttnDesc;
 
 DmlxPrefillAttn *dmlx_prefill_attn_create(DmlxMetalRuntime *rt);

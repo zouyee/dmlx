@@ -2470,7 +2470,7 @@ int dflash2_native_draft_front_batch(
     DFlash2NativeEngineImpl *e = (__bridge DFlash2NativeEngineImpl *)eng;
     if (!e->pso_qmm_k2048_m16 || !e->pso_qmm_k6144_m16 || !e->pso_swiglu_k2048_m16 || e->block_size != 8) {
         for (int32_t b = 0; b < batch_size; ++b) {
-            int rc = dflash2_native_draft_front(eng, slots[b].block_ids, slots[b].q_off, slots[b].ctx_len, slots[b].capacity, vocab_split, slots[b].rings, slots[b].out);
+            int rc = dflash2_native_draft_front_n(eng, slots[b].block_ids, slots[b].q_off, slots[b].ctx_len, slots[b].capacity, vocab_split, max_nodes, slots[b].rings, slots[b].out);
             if (rc != 0) return rc;
         }
         return 0;

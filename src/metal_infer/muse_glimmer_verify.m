@@ -2307,7 +2307,7 @@ typedef struct {
     MuseLinearBuf mlp_gate_proj;
     MuseLinearBuf mlp_up_proj;
     MuseLinearBuf mlp_down_proj;
-    DmlxKvLayer kv;
+    DmlxKvLayer kv_slot[2];
 } MuseLayerBuf;
 
 struct MuseGlimmerNativeEngine {
@@ -2363,6 +2363,8 @@ struct MuseGlimmerNativeEngine {
     int32_t vocab_size;
     int32_t sliding_window;
     int32_t kv_capacity;
+    int32_t kv_capacity_slot[2];
+    int32_t active_slot;
     int32_t max_kv_capacity;
     int32_t full_attn_kv_bits;
     float rms_norm_eps;
@@ -2406,9 +2408,6 @@ struct MuseGlimmerNativeEngine {
     id<MTLBuffer> b_argmax_out;
     id<MTLBuffer> b_taps;
     id<MTLBuffer> b_taps_bf16;
-    id<MTLBuffer> b_kv_stage_k;
-    id<MTLBuffer> b_kv_stage_v;
-    int32_t kv_stage_cap;
     id residency_set; // MTLResidencySet on macOS 15+
     int32_t last_logits_rows;
     int32_t last_logits_softcapped;
@@ -2717,6 +2716,9 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
         eng->vocab_size = desc->vocab_size;
         eng->sliding_window = desc->sliding_window;
         eng->kv_capacity = desc->kv_capacity;
+        eng->kv_capacity_slot[0] = desc->kv_capacity;
+        eng->kv_capacity_slot[1] = 0;
+        eng->active_slot = 0;
         const int32_t req_max = desc->max_kv_capacity > 0 ? desc->max_kv_capacity : 1048576;
         eng->max_kv_capacity = req_max >= desc->kv_capacity ? req_max : desc->kv_capacity;
         eng->full_attn_kv_bits = desc->full_attn_kv_bits;
@@ -2772,7 +2774,7 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
             const DmlxKvFormat kv_fmt = ld->is_sliding
                 ? DMLX_KV_BF16
                 : dmlx_kv_format_from_bits(eng->full_attn_kv_bits, desc->head_dim);
-            if (!dmlx_kv_alloc_layer(dev, kv_fmt, desc->num_kv_heads, kv_cap, desc->head_dim, ld->is_sliding, res_list, &lb->kv)) {
+            if (!dmlx_kv_alloc_layer(dev, kv_fmt, desc->num_kv_heads, kv_cap, desc->head_dim, ld->is_sliding, res_list, &lb->kv_slot[0])) {
                 muse_glimmer_native_destroy(eng);
                 return NULL;
             }
@@ -2819,11 +2821,6 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
         if (eng->tap_count > 0) {
             eng->b_taps = dmlx_alloc_shared_buf(dev, T * (size_t)eng->tap_count * H * sizeof(float), res_list);
         }
-        eng->kv_stage_cap = (desc->hidden_size >= 512 && desc->kv_capacity >= 512) ? 8192 : 512;
-        eng->b_kv_stage_k = [dev newBufferWithLength:(size_t)desc->num_kv_heads * (size_t)eng->kv_stage_cap * hd * sizeof(uint16_t)
-                                            options:MTLResourceStorageModePrivate];
-        eng->b_kv_stage_v = [dev newBufferWithLength:(size_t)desc->num_kv_heads * (size_t)eng->kv_stage_cap * hd * sizeof(uint16_t)
-                                            options:MTLResourceStorageModePrivate];
 
         eng->prefill_gemm = dmlx_prefill_gemm_create_with_device((__bridge void *)dev, (__bridge void *)eng->queue);
         eng->prefill_attn = dmlx_prefill_attn_create_with_device((__bridge void *)dev, (__bridge void *)eng->queue);
@@ -2867,7 +2864,8 @@ void muse_glimmer_native_destroy(MuseGlimmerNativeEngine *eng) {
                 lb->mlp_gate_proj.w.buf = nil; lb->mlp_gate_proj.scales.buf = nil; lb->mlp_gate_proj.biases.buf = nil;
                 lb->mlp_up_proj.w.buf = nil; lb->mlp_up_proj.scales.buf = nil; lb->mlp_up_proj.biases.buf = nil;
                 lb->mlp_down_proj.w.buf = nil; lb->mlp_down_proj.scales.buf = nil; lb->mlp_down_proj.biases.buf = nil;
-                dmlx_kv_destroy_layer(&lb->kv);
+                dmlx_kv_destroy_layer(&lb->kv_slot[0]);
+                dmlx_kv_destroy_layer(&lb->kv_slot[1]);
             }
             free(eng->layers);
         }
@@ -2888,8 +2886,6 @@ void muse_glimmer_native_destroy(MuseGlimmerNativeEngine *eng) {
         eng->b_argmax_val = nil; eng->b_argmax_idx = nil; eng->b_argmax_out = nil;
         eng->b_taps = nil;
         eng->b_taps_bf16 = nil;
-        eng->b_kv_stage_k = nil;
-        eng->b_kv_stage_v = nil;
         eng->pso_embed_f32 = nil; eng->pso_embed_bf16 = nil; eng->pso_embed_q4 = nil;
         eng->pso_centered_rms = nil;
         eng->pso_post_add_next_norm = nil;
@@ -2928,10 +2924,55 @@ void muse_glimmer_native_destroy(MuseGlimmerNativeEngine *eng) {
     }
 }
 
+static int ensure_slot_allocated(MuseGlimmerNativeEngine *eng, int32_t slot) {
+    if (!eng || slot < 0 || slot > 1) return -1;
+    if (slot == 0) return 0;
+    if (eng->layers[0].kv_slot[1].k_data != nil) return 0;
+
+    @autoreleasepool {
+        NSMutableArray *res_list = [NSMutableArray array];
+        const int32_t init_full_cap = (eng->kv_capacity_slot[0] > 4096) ? 4096 : eng->kv_capacity_slot[0];
+        const int32_t min_sliding_cap = (eng->sliding_window + 16 < eng->kv_capacity_slot[0])
+            ? eng->kv_capacity_slot[0] : (eng->sliding_window + 16);
+        const DmlxKvFormat full_fmt = dmlx_kv_format_from_bits(eng->full_attn_kv_bits, eng->head_dim);
+        for (int li = 0; li < eng->num_layers; ++li) {
+            MuseLayerBuf *lb = &eng->layers[li];
+            const DmlxKvFormat kv_fmt = lb->is_sliding ? DMLX_KV_BF16 : full_fmt;
+            const int32_t kv_cap = lb->is_sliding ? min_sliding_cap : init_full_cap;
+            if (!dmlx_kv_alloc_layer(eng->dev, kv_fmt, eng->num_kv_heads, kv_cap, eng->head_dim,
+                                     lb->is_sliding, res_list, &lb->kv_slot[1])) {
+                for (int j = 0; j < li; ++j) dmlx_kv_destroy_layer(&eng->layers[j].kv_slot[1]);
+                return -2;
+            }
+        }
+        if (@available(macOS 15.0, *)) {
+            if (eng->residency_set) {
+                id<MTLResidencySet> rset = (id<MTLResidencySet>)eng->residency_set;
+                for (id<MTLAllocation> alloc in res_list) {
+                    [rset addAllocation:alloc];
+                }
+                [rset commit];
+            }
+        }
+        eng->kv_capacity_slot[1] = init_full_cap;
+    }
+    return 0;
+}
+
+int muse_glimmer_native_select_slot(MuseGlimmerNativeEngine *eng, int32_t slot) {
+    if (!eng || slot < 0 || slot > 1) return -1;
+    int rc = ensure_slot_allocated(eng, slot);
+    if (rc != 0) return rc;
+    eng->active_slot = slot;
+    eng->kv_capacity = eng->kv_capacity_slot[slot];
+    return 0;
+}
+
 void muse_glimmer_native_reset_kv(MuseGlimmerNativeEngine *eng) {
     if (!eng) return;
+    const int32_t slot = eng->active_slot;
     for (int i = 0; i < eng->num_layers; ++i) {
-        dmlx_kv_reset_layer(&eng->layers[i].kv);
+        dmlx_kv_reset_layer(&eng->layers[i].kv_slot[slot]);
     }
 }
 
@@ -2940,8 +2981,14 @@ void muse_glimmer_native_rollback_kv(MuseGlimmerNativeEngine *eng, int32_t new_p
     (void)new_pos;
 }
 
+void muse_glimmer_native_rollback_kv_slot(MuseGlimmerNativeEngine *eng, int32_t slot, int32_t new_pos) {
+    (void)eng;
+    (void)slot;
+    (void)new_pos;
+}
+
 int32_t muse_glimmer_native_kv_capacity(const MuseGlimmerNativeEngine *eng) {
-    return eng ? eng->kv_capacity : 0;
+    return eng ? eng->kv_capacity_slot[eng->active_slot] : 0;
 }
 
 void muse_glimmer_native_get_shared_ctx(MuseGlimmerNativeEngine *eng, void **out_dev, void **out_queue) {
@@ -2950,32 +2997,11 @@ void muse_glimmer_native_get_shared_ctx(MuseGlimmerNativeEngine *eng, void **out
     if (out_queue) *out_queue = (__bridge void *)eng->queue;
 }
 
-static void ensure_kv_stage_cap(MuseGlimmerNativeEngine *eng, int32_t needed_cap, int32_t n_tokens) {
-    // Grow Q8->BF16 prefill attention staging buffers on demand (up to 131,072 tokens)
-    // so long-context (>8K) prefills stay on FlashAttention MMA instead of falling back
-    // to scalar flash_split.
-    if (n_tokens <= MUSE_MAX_LOGITS_TOKENS ||
-        eng->full_attn_kv_bits != 8 ||
-        needed_cap <= eng->kv_stage_cap ||
-        needed_cap > 131072) {
-        return;
-    }
-    int32_t new_stage = (eng->kv_stage_cap > 0) ? eng->kv_stage_cap : 8192;
-    while (new_stage < needed_cap && new_stage < 131072) new_stage <<= 1;
-    if (new_stage > 131072) new_stage = 131072;
-    const size_t bytes = (size_t)eng->num_kv_heads * (size_t)new_stage * (size_t)eng->head_dim * sizeof(uint16_t);
-    id<MTLBuffer> nk = [eng->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
-    id<MTLBuffer> nv = nk ? [eng->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate] : nil;
-    if (nk && nv) {
-        eng->b_kv_stage_k = nk;
-        eng->b_kv_stage_v = nv;
-        eng->kv_stage_cap = new_stage;
-    }
-}
-
-static int ensure_kv_cap(MuseGlimmerNativeEngine *eng, int32_t start_pos, int32_t n_tokens) {
+static int ensure_kv_cap_slot(MuseGlimmerNativeEngine *eng, int32_t slot, int32_t start_pos, int32_t n_tokens) {
+    int rc = ensure_slot_allocated(eng, slot);
+    if (rc != 0) return rc;
     const int32_t needed_cap = start_pos + n_tokens;
-    if (needed_cap > eng->kv_capacity) {
+    if (needed_cap > eng->kv_capacity_slot[slot]) {
         if (needed_cap > eng->max_kv_capacity) return -2;
         int32_t min_full_cap = 0;
         BOOL grew_any = NO;
@@ -2983,20 +3009,198 @@ static int ensure_kv_cap(MuseGlimmerNativeEngine *eng, int32_t start_pos, int32_
         for (int li = 0; li < eng->num_layers; ++li) {
             MuseLayerBuf *lb = &eng->layers[li];
             if (lb->is_sliding) continue;
-            const int32_t before_cap = lb->kv.kv_cap;
-            if (!dmlx_kv_ensure_capacity(eng->dev, &lb->kv, eng->num_kv_heads, eng->head_dim,
+            const int32_t before_cap = lb->kv_slot[slot].kv_cap;
+            if (!dmlx_kv_ensure_capacity(eng->dev, &lb->kv_slot[slot], eng->num_kv_heads, eng->head_dim,
                                          needed_cap, start_pos, eng->max_kv_capacity, eng->residency_set, NO)) {
                 grow_ok = NO;
                 break;
             }
-            if (lb->kv.kv_cap != before_cap) grew_any = YES;
-            if (min_full_cap == 0 || lb->kv.kv_cap < min_full_cap) min_full_cap = lb->kv.kv_cap;
+            if (lb->kv_slot[slot].kv_cap != before_cap) grew_any = YES;
+            if (min_full_cap == 0 || lb->kv_slot[slot].kv_cap < min_full_cap) min_full_cap = lb->kv_slot[slot].kv_cap;
         }
         if (grew_any) dmlx_kv_commit_residency(eng->residency_set);
         if (!grow_ok) return -2;
-        eng->kv_capacity = (min_full_cap > 0) ? min_full_cap : needed_cap;
+        eng->kv_capacity_slot[slot] = (min_full_cap > 0) ? min_full_cap : needed_cap;
+        if (slot == eng->active_slot) eng->kv_capacity = eng->kv_capacity_slot[slot];
     }
-    ensure_kv_stage_cap(eng, needed_cap, n_tokens);
+    return 0;
+}
+
+static int ensure_kv_cap(MuseGlimmerNativeEngine *eng, int32_t start_pos, int32_t n_tokens) {
+    return ensure_kv_cap_slot(eng, eng->active_slot, start_pos, n_tokens);
+}
+
+static int encode_muse_kv_and_attn_slice(
+    id<MTLComputeCommandEncoder> enc,
+    DmlxEncoderCache *ec,
+    MuseGlimmerNativeEngine *eng,
+    MuseLayerBuf *lb,
+    int32_t slot,
+    int32_t row_off,
+    int32_t n_sub,
+    int32_t start_pos,
+    BOOL use_prefill_attn_mma,
+    int32_t use_f16_prefill)
+{
+    DmlxKvLayer *kv = &lb->kv_slot[slot];
+    const int32_t nh = eng->num_heads;
+    const int32_t nkv = eng->num_kv_heads;
+    const int32_t hd = eng->head_dim;
+    const float attn_scale = 1.0f / sqrtf((float)hd);
+    const BOOL is_q8_online = (kv->format == DMLX_KV_Q8_GS32 && !lb->is_sliding);
+
+    const size_t q_f32_off = (size_t)row_off * (size_t)nh * (size_t)hd * sizeof(float);
+    const size_t q_bf16_off = (size_t)row_off * (size_t)nh * (size_t)hd * sizeof(uint16_t);
+    const size_t kv_f32_off = (size_t)row_off * (size_t)nkv * (size_t)hd * sizeof(float);
+    const size_t gate_off = use_prefill_attn_mma
+        ? ((size_t)row_off * (size_t)nh * (size_t)hd * sizeof(uint16_t))
+        : ((size_t)row_off * (size_t)nh * (size_t)hd * sizeof(float));
+    const size_t fd_o_off = (size_t)row_off * (size_t)nh * (size_t)MUSE_FLASH_NSPLIT * (size_t)hd * sizeof(float);
+    const size_t fd_ml_off = (size_t)row_off * (size_t)nh * (size_t)MUSE_FLASH_NSPLIT * 2u * sizeof(float);
+
+    if (kv->format == DMLX_KV_BF16) {
+        dmlx_enc_set_pso(enc, ec, eng->pso_qk_rope_kv_bf16);
+        dmlx_enc_set_buf(enc, ec, eng->b_q, q_f32_off, 0);
+        dmlx_enc_set_buf(enc, ec, eng->b_k, kv_f32_off, 1);
+        dmlx_enc_set_buf(enc, ec, eng->b_v, kv_f32_off, 2);
+        dmlx_enc_set_buf(enc, ec, kv->k_data, 0, 3);
+        dmlx_enc_set_buf(enc, ec, kv->v_data, 0, 4);
+        dmlx_enc_set_bytes(enc, ec, &nh, sizeof(nh), 5);
+        dmlx_enc_set_bytes(enc, ec, &nkv, sizeof(nkv), 6);
+        dmlx_enc_set_bytes(enc, ec, &hd, sizeof(hd), 7);
+        dmlx_enc_set_bytes(enc, ec, &kv->kv_cap, sizeof(kv->kv_cap), 8);
+        dmlx_enc_set_bytes(enc, ec, &start_pos, sizeof(start_pos), 9);
+        dmlx_enc_set_bytes(enc, ec, &lb->is_sliding, sizeof(lb->is_sliding), 10);
+        dmlx_enc_set_bytes(enc, ec, &eng->sliding_window, sizeof(eng->sliding_window), 11);
+        dmlx_enc_set_bytes(enc, ec, &lb->rope_theta, sizeof(lb->rope_theta), 12);
+        dmlx_enc_set_bytes(enc, ec, &eng->rms_norm_eps, sizeof(float), 13);
+        dmlx_enc_set_bytes(enc, ec, &eng->qk_scale_factor, sizeof(float), 14);
+        dmlx_enc_set_buf(enc, ec, eng->b_q_bf16, q_bf16_off, 15);
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n_sub, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    } else if (kv->format == DMLX_KV_Q4_GS32 && !lb->is_sliding) {
+        dmlx_enc_set_pso(enc, ec, eng->pso_qk_rope_kv_q4);
+        dmlx_enc_set_buf(enc, ec, eng->b_q, q_f32_off, 0);
+        dmlx_enc_set_buf(enc, ec, eng->b_k, kv_f32_off, 1);
+        dmlx_enc_set_buf(enc, ec, eng->b_v, kv_f32_off, 2);
+        dmlx_enc_set_buf(enc, ec, kv->k_data, 0, 3);
+        dmlx_enc_set_buf(enc, ec, kv->k_meta, 0, 4);
+        dmlx_enc_set_buf(enc, ec, kv->v_data, 0, 5);
+        dmlx_enc_set_buf(enc, ec, kv->v_meta, 0, 6);
+        dmlx_enc_set_bytes(enc, ec, &nh, sizeof(nh), 7);
+        dmlx_enc_set_bytes(enc, ec, &nkv, sizeof(nkv), 8);
+        dmlx_enc_set_bytes(enc, ec, &hd, sizeof(hd), 9);
+        dmlx_enc_set_bytes(enc, ec, &kv->kv_cap, sizeof(kv->kv_cap), 10);
+        dmlx_enc_set_bytes(enc, ec, &start_pos, sizeof(start_pos), 11);
+        dmlx_enc_set_bytes(enc, ec, &lb->rope_theta, sizeof(lb->rope_theta), 12);
+        dmlx_enc_set_bytes(enc, ec, &eng->rms_norm_eps, sizeof(float), 13);
+        dmlx_enc_set_bytes(enc, ec, &eng->qk_scale_factor, sizeof(float), 14);
+        [enc dispatchThreads:MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n_sub, 1)
+            threadsPerThreadgroup:MTLSizeMake((NSUInteger)(nh + nkv), 1, 1)];
+    } else {
+        dmlx_enc_set_pso(enc, ec, eng->pso_qk_rope_only);
+        dmlx_enc_set_buf(enc, ec, eng->b_q, q_f32_off, 0);
+        dmlx_enc_set_buf(enc, ec, eng->b_k, kv_f32_off, 1);
+        dmlx_enc_set_bytes(enc, ec, &nh, sizeof(nh), 2);
+        dmlx_enc_set_bytes(enc, ec, &nkv, sizeof(nkv), 3);
+        dmlx_enc_set_bytes(enc, ec, &hd, sizeof(hd), 4);
+        dmlx_enc_set_bytes(enc, ec, &start_pos, sizeof(start_pos), 5);
+        dmlx_enc_set_bytes(enc, ec, &lb->rope_theta, sizeof(lb->rope_theta), 6);
+        dmlx_enc_set_bytes(enc, ec, &eng->rms_norm_eps, sizeof(float), 7);
+        dmlx_enc_set_bytes(enc, ec, &eng->qk_scale_factor, sizeof(float), 8);
+        dmlx_enc_set_buf(enc, ec, eng->b_q_bf16, q_bf16_off, 9);
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n_sub, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        dmlx_kv_encode_write_off(enc, ec, &eng->kv_psos, kv, eng->b_k, kv_f32_off, eng->b_v, kv_f32_off, nkv, hd, start_pos, n_sub);
+    }
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    if (use_prefill_attn_mma) {
+        DmlxPrefillAttnDesc ad;
+        memset(&ad, 0, sizeof(ad));
+        ad.q_buf = (__bridge void *)eng->b_q_bf16;
+        ad.q_off = q_bf16_off;
+        ad.k_slab = (__bridge void *)kv->k_data;
+        ad.v_slab = (__bridge void *)kv->v_data;
+        ad.out_buf = (__bridge void *)eng->b_attn_bf16;
+        ad.out_off = q_bf16_off;
+        ad.gate_buf = (__bridge void *)eng->b_gate;
+        ad.gate_off = gate_off;
+        ad.gate_row_stride = (uint32_t)(nh * hd);
+        ad.gate_head_stride = (uint32_t)hd;
+        ad.gate_head_offset = 0u;
+        ad.S = (uint32_t)n_sub;
+        ad.old_kv_len = (uint32_t)start_pos;
+        ad.kv_cap = (uint32_t)kv->kv_cap;
+        ad.n_heads = (uint32_t)nh;
+        ad.n_kv_heads = (uint32_t)nkv;
+        ad.head_dim = (uint32_t)hd;
+        ad.sliding_window = lb->is_sliding ? (uint32_t)eng->sliding_window : 0u;
+        ad.out_is_f16 = use_f16_prefill;
+        if (is_q8_online) {
+            ad.kv_is_q8 = 1;
+            ad.k_meta = (__bridge void *)kv->k_meta;
+            ad.v_meta = (__bridge void *)kv->v_meta;
+        }
+        if (dmlx_prefill_attn_encode(eng->prefill_attn, (__bridge void *)enc, &ad) != 0) return -1;
+        dmlx_enc_cache_reset(ec);
+    } else if (kv->format == DMLX_KV_BF16 && hd == 128 &&
+               (lb->is_sliding || (start_pos + n_sub) <= 2560)) {
+        dmlx_enc_set_pso(enc, ec, eng->pso_sdpa_single_gate_bf16_hd128);
+        dmlx_enc_set_buf(enc, ec, eng->b_q, q_f32_off, 0);
+        dmlx_enc_set_buf(enc, ec, kv->k_data, 0, 1);
+        dmlx_enc_set_buf(enc, ec, kv->v_data, 0, 2);
+        dmlx_enc_set_buf(enc, ec, eng->b_gate, gate_off, 3);
+        dmlx_enc_set_buf(enc, ec, eng->b_attn_f32, q_f32_off, 4);
+        dmlx_enc_set_buf(enc, ec, eng->b_attn_bf16, q_bf16_off, 5);
+        dmlx_enc_set_bytes(enc, ec, &nh, sizeof(nh), 6);
+        dmlx_enc_set_bytes(enc, ec, &nkv, sizeof(nkv), 7);
+        dmlx_enc_set_bytes(enc, ec, &kv->kv_cap, sizeof(kv->kv_cap), 8);
+        dmlx_enc_set_bytes(enc, ec, &start_pos, sizeof(start_pos), 9);
+        dmlx_enc_set_bytes(enc, ec, &lb->is_sliding, sizeof(lb->is_sliding), 10);
+        dmlx_enc_set_bytes(enc, ec, &eng->sliding_window, sizeof(eng->sliding_window), 11);
+        dmlx_enc_set_bytes(enc, ec, &attn_scale, sizeof(attn_scale), 12);
+        dmlx_enc_set_bytes(enc, ec, &use_f16_prefill, sizeof(use_f16_prefill), 13);
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nh, (NSUInteger)n_sub, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else if (kv->format == DMLX_KV_Q8_GS32 && !lb->is_sliding && hd == 128 &&
+               (start_pos + n_sub) <= 2560) {
+        dmlx_enc_set_pso(enc, ec, eng->pso_sdpa_single_gate_q8_hd128);
+        dmlx_enc_set_buf(enc, ec, eng->b_q, q_f32_off, 0);
+        dmlx_enc_set_buf(enc, ec, kv->k_data, 0, 1);
+        dmlx_enc_set_buf(enc, ec, kv->k_meta, 0, 2);
+        dmlx_enc_set_buf(enc, ec, kv->v_data, 0, 3);
+        dmlx_enc_set_buf(enc, ec, kv->v_meta, 0, 4);
+        dmlx_enc_set_buf(enc, ec, eng->b_gate, gate_off, 5);
+        dmlx_enc_set_buf(enc, ec, eng->b_attn_f32, q_f32_off, 6);
+        dmlx_enc_set_buf(enc, ec, eng->b_attn_bf16, q_bf16_off, 7);
+        dmlx_enc_set_bytes(enc, ec, &nh, sizeof(nh), 8);
+        dmlx_enc_set_bytes(enc, ec, &nkv, sizeof(nkv), 9);
+        dmlx_enc_set_bytes(enc, ec, &kv->kv_cap, sizeof(kv->kv_cap), 10);
+        dmlx_enc_set_bytes(enc, ec, &start_pos, sizeof(start_pos), 11);
+        dmlx_enc_set_bytes(enc, ec, &attn_scale, sizeof(attn_scale), 12);
+        dmlx_enc_set_bytes(enc, ec, &use_f16_prefill, sizeof(use_f16_prefill), 13);
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nh, (NSUInteger)n_sub, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else {
+        dmlx_kv_encode_flash_split_off(enc, ec, &eng->kv_psos, kv,
+            eng->b_q, q_f32_off, eng->b_fd_o, fd_o_off, eng->b_fd_ml, fd_ml_off,
+            nh, nkv, hd, start_pos, eng->sliding_window, attn_scale, n_sub);
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        dmlx_enc_set_pso(enc, ec, eng->pso_flash_merge_gate);
+        dmlx_enc_set_buf(enc, ec, eng->b_fd_o, fd_o_off, 0);
+        dmlx_enc_set_buf(enc, ec, eng->b_fd_ml, fd_ml_off, 1);
+        dmlx_enc_set_buf(enc, ec, eng->b_gate, gate_off, 2);
+        dmlx_enc_set_buf(enc, ec, eng->b_attn_f32, q_f32_off, 3);
+        dmlx_enc_set_buf(enc, ec, eng->b_attn_bf16, q_bf16_off, 4);
+        dmlx_enc_set_bytes(enc, ec, &nh, sizeof(nh), 5);
+        dmlx_enc_set_bytes(enc, ec, &hd, sizeof(hd), 6);
+        dmlx_enc_set_bytes(enc, ec, &use_f16_prefill, sizeof(use_f16_prefill), 7);
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nh, (NSUInteger)n_sub, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    }
     return 0;
 }
 
@@ -3010,7 +3214,9 @@ static int run_forward_impl(
     float *out_logits_f32,
     int32_t *out_argmax_ids,
     float *out_hidden_f32,
-    float *out_taps_f32)
+    float *out_taps_f32,
+    int32_t pair_n_b,
+    int32_t pair_pos_b)
 {
     if (!eng || (!token_ids && !inputs_f32) || n_tokens <= 0 || n_tokens > MUSE_MAX_PREFILL_TOKENS) {
         return -1;
@@ -3018,8 +3224,17 @@ static int run_forward_impl(
     if (!logits_last_only && n_tokens > MUSE_MAX_LOGITS_TOKENS) {
         return -1;
     }
-    int kv_rc = ensure_kv_cap(eng, start_pos, n_tokens);
-    if (kv_rc != 0) return kv_rc;
+    if (pair_n_b > 0) {
+        const int32_t n_a = n_tokens - pair_n_b;
+        if (n_a <= 0) return -1;
+        int rc0 = ensure_kv_cap_slot(eng, 0, start_pos, n_a);
+        if (rc0 != 0) return rc0;
+        int rc1 = ensure_kv_cap_slot(eng, 1, pair_pos_b, pair_n_b);
+        if (rc1 != 0) return rc1;
+    } else {
+        int kv_rc = ensure_kv_cap(eng, start_pos, n_tokens);
+        if (kv_rc != 0) return kv_rc;
+    }
 
     @autoreleasepool {
         int32_t H = eng->hidden_size;
@@ -3102,15 +3317,11 @@ static int run_forward_impl(
         for (int li = 0; li < eng->num_layers; ++li) {
             MuseLayerBuf *lb = &eng->layers[li];
 
-            const BOOL q8_stage_ok =
-                (lb->kv.format == DMLX_KV_Q8_GS32 &&
-                 !lb->is_sliding &&
-                 eng->b_kv_stage_k != nil &&
-                 eng->b_kv_stage_v != nil &&
-                 (start_pos + n_tokens) <= eng->kv_stage_cap);
+            DmlxKvLayer *kv_ref = &lb->kv_slot[pair_n_b > 0 ? 0 : eng->active_slot];
+            const BOOL is_q8_online = (kv_ref->format == DMLX_KV_Q8_GS32 && !lb->is_sliding);
             const BOOL use_prefill_attn_mma =
-                (plan.can_prefill_attn &&
-                 (lb->kv.format == DMLX_KV_BF16 || q8_stage_ok) &&
+                (pair_n_b == 0 && plan.can_prefill_attn &&
+                 (kv_ref->format == DMLX_KV_BF16 || is_q8_online) &&
                  lb->gate_proj.weight_kind == MUSE_WEIGHT_Q4 &&
                  (H & 63) == 0 && lb->gate_proj.group_size == 64);
 
@@ -3212,154 +3423,21 @@ static int run_forward_impl(
 
             // 3. QK-Norm + Q * qk_scale_factor + optional RoPE + KV write
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            //    Fused single-dispatch fast path for BF16 & Q4_GS32; generic pluggable
-            //    `dmlx_kv_encode_write` for Q8_GS32 and any future `DmlxKvFormat`.
-            if (lb->kv.format == DMLX_KV_BF16) {
-                dmlx_enc_set_pso(enc, &ec, eng->pso_qk_rope_kv_bf16);
-                dmlx_enc_set_buf(enc, &ec, eng->b_q, 0, 0);
-                dmlx_enc_set_buf(enc, &ec, eng->b_k, 0, 1);
-                dmlx_enc_set_buf(enc, &ec, eng->b_v, 0, 2);
-                dmlx_enc_set_buf(enc, &ec, lb->kv.k_data, 0, 3);
-                dmlx_enc_set_buf(enc, &ec, lb->kv.v_data, 0, 4);
-                dmlx_enc_set_bytes(enc, &ec, &nh, sizeof(nh), 5);
-                dmlx_enc_set_bytes(enc, &ec, &nkv, sizeof(nkv), 6);
-                dmlx_enc_set_bytes(enc, &ec, &hd, sizeof(hd), 7);
-                dmlx_enc_set_bytes(enc, &ec, &lb->kv.kv_cap, sizeof(lb->kv.kv_cap), 8);
-                dmlx_enc_set_bytes(enc, &ec, &start_pos, sizeof(start_pos), 9);
-                dmlx_enc_set_bytes(enc, &ec, &lb->is_sliding, sizeof(lb->is_sliding), 10);
-                dmlx_enc_set_bytes(enc, &ec, &eng->sliding_window, sizeof(eng->sliding_window), 11);
-                dmlx_enc_set_bytes(enc, &ec, &lb->rope_theta, sizeof(lb->rope_theta), 12);
-                dmlx_enc_set_bytes(enc, &ec, &eng->rms_norm_eps, sizeof(float), 13);
-                dmlx_enc_set_bytes(enc, &ec, &eng->qk_scale_factor, sizeof(float), 14);
-                dmlx_enc_set_buf(enc, &ec, eng->b_q_bf16, 0, 15);
-                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n_tokens, 1)
-                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            } else if (lb->kv.format == DMLX_KV_Q4_GS32 && !lb->is_sliding) {
-                dmlx_enc_set_pso(enc, &ec, eng->pso_qk_rope_kv_q4);
-                dmlx_enc_set_buf(enc, &ec, eng->b_q, 0, 0);
-                dmlx_enc_set_buf(enc, &ec, eng->b_k, 0, 1);
-                dmlx_enc_set_buf(enc, &ec, eng->b_v, 0, 2);
-                dmlx_enc_set_buf(enc, &ec, lb->kv.k_data, 0, 3);
-                dmlx_enc_set_buf(enc, &ec, lb->kv.k_meta, 0, 4);
-                dmlx_enc_set_buf(enc, &ec, lb->kv.v_data, 0, 5);
-                dmlx_enc_set_buf(enc, &ec, lb->kv.v_meta, 0, 6);
-                dmlx_enc_set_bytes(enc, &ec, &nh, sizeof(nh), 7);
-                dmlx_enc_set_bytes(enc, &ec, &nkv, sizeof(nkv), 8);
-                dmlx_enc_set_bytes(enc, &ec, &hd, sizeof(hd), 9);
-                dmlx_enc_set_bytes(enc, &ec, &lb->kv.kv_cap, sizeof(lb->kv.kv_cap), 10);
-                dmlx_enc_set_bytes(enc, &ec, &start_pos, sizeof(start_pos), 11);
-                dmlx_enc_set_bytes(enc, &ec, &lb->rope_theta, sizeof(lb->rope_theta), 12);
-                dmlx_enc_set_bytes(enc, &ec, &eng->rms_norm_eps, sizeof(float), 13);
-                dmlx_enc_set_bytes(enc, &ec, &eng->qk_scale_factor, sizeof(float), 14);
-                [enc dispatchThreads:MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n_tokens, 1)
-                    threadsPerThreadgroup:MTLSizeMake((NSUInteger)(nh + nkv), 1, 1)];
-            } else {
-                dmlx_enc_set_pso(enc, &ec, eng->pso_qk_rope_only);
-                dmlx_enc_set_buf(enc, &ec, eng->b_q, 0, 0);
-                dmlx_enc_set_buf(enc, &ec, eng->b_k, 0, 1);
-                dmlx_enc_set_bytes(enc, &ec, &nh, sizeof(nh), 2);
-                dmlx_enc_set_bytes(enc, &ec, &nkv, sizeof(nkv), 3);
-                dmlx_enc_set_bytes(enc, &ec, &hd, sizeof(hd), 4);
-                dmlx_enc_set_bytes(enc, &ec, &start_pos, sizeof(start_pos), 5);
-                dmlx_enc_set_bytes(enc, &ec, &lb->rope_theta, sizeof(lb->rope_theta), 6);
-                dmlx_enc_set_bytes(enc, &ec, &eng->rms_norm_eps, sizeof(float), 7);
-                dmlx_enc_set_bytes(enc, &ec, &eng->qk_scale_factor, sizeof(float), 8);
-                dmlx_enc_set_buf(enc, &ec, eng->b_q_bf16, 0, 9);
-                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n_tokens, 1)
-                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                dmlx_kv_encode_write(enc, &ec, &eng->kv_psos, &lb->kv, eng->b_k, eng->b_v, nkv, hd, start_pos, n_tokens);
-                if (use_prefill_attn_mma && q8_stage_ok) {
-                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                    dmlx_kv_encode_dequant_q8_to_bf16(
-                        enc, &ec, &eng->kv_psos, &lb->kv,
-                        eng->b_kv_stage_k, eng->b_kv_stage_v,
-                        nkv, hd, start_pos + n_tokens, eng->kv_stage_cap);
-                }
-            }
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-
-            if (use_prefill_attn_mma) {
-                DmlxPrefillAttnDesc ad;
-                memset(&ad, 0, sizeof(ad));
-                ad.q_buf = (__bridge void *)eng->b_q_bf16;
-                ad.k_slab = (__bridge void *)(q8_stage_ok ? eng->b_kv_stage_k : lb->kv.k_data);
-                ad.v_slab = (__bridge void *)(q8_stage_ok ? eng->b_kv_stage_v : lb->kv.v_data);
-                ad.out_buf = (__bridge void *)eng->b_attn_bf16;
-                ad.gate_buf = (__bridge void *)eng->b_gate;
-                ad.gate_row_stride = (uint32_t)(nh * hd);
-                ad.gate_head_stride = (uint32_t)hd;
-                ad.gate_head_offset = 0u;
-                ad.S = (uint32_t)n_tokens;
-                ad.old_kv_len = (uint32_t)start_pos;
-                ad.kv_cap = (uint32_t)(q8_stage_ok ? eng->kv_stage_cap : lb->kv.kv_cap);
-                ad.n_heads = (uint32_t)nh;
-                ad.n_kv_heads = (uint32_t)nkv;
-                ad.head_dim = (uint32_t)hd;
-                ad.sliding_window = lb->is_sliding ? (uint32_t)eng->sliding_window : 0u;
-                ad.out_is_f16 = use_f16_prefill;
-                if (dmlx_prefill_attn_encode(eng->prefill_attn, (__bridge void *)enc, &ad) != 0) {
+            if (pair_n_b > 0) {
+                const int32_t n_a = n_tokens - pair_n_b;
+                if (encode_muse_kv_and_attn_slice(enc, &ec, eng, lb, 0, 0, n_a, start_pos, NO, use_f16_prefill) != 0) {
                     [enc endEncoding];
                     return -1;
                 }
-                dmlx_enc_cache_reset(&ec);
-            } else if (lb->kv.format == DMLX_KV_BF16 && hd == 128 &&
-                       (lb->is_sliding || (start_pos + n_tokens) <= 2560)) {
-                dmlx_enc_set_pso(enc, &ec, eng->pso_sdpa_single_gate_bf16_hd128);
-                dmlx_enc_set_buf(enc, &ec, eng->b_q, 0, 0);
-                dmlx_enc_set_buf(enc, &ec, lb->kv.k_data, 0, 1);
-                dmlx_enc_set_buf(enc, &ec, lb->kv.v_data, 0, 2);
-                dmlx_enc_set_buf(enc, &ec, eng->b_gate, 0, 3);
-                dmlx_enc_set_buf(enc, &ec, eng->b_attn_f32, 0, 4);
-                dmlx_enc_set_buf(enc, &ec, eng->b_attn_bf16, 0, 5);
-                dmlx_enc_set_bytes(enc, &ec, &nh, sizeof(nh), 6);
-                dmlx_enc_set_bytes(enc, &ec, &nkv, sizeof(nkv), 7);
-                dmlx_enc_set_bytes(enc, &ec, &lb->kv.kv_cap, sizeof(lb->kv.kv_cap), 8);
-                dmlx_enc_set_bytes(enc, &ec, &start_pos, sizeof(start_pos), 9);
-                dmlx_enc_set_bytes(enc, &ec, &lb->is_sliding, sizeof(lb->is_sliding), 10);
-                dmlx_enc_set_bytes(enc, &ec, &eng->sliding_window, sizeof(eng->sliding_window), 11);
-                dmlx_enc_set_bytes(enc, &ec, &attn_scale, sizeof(attn_scale), 12);
-                dmlx_enc_set_bytes(enc, &ec, &use_f16_prefill, sizeof(use_f16_prefill), 13);
-                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nh, (NSUInteger)n_tokens, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            } else if (lb->kv.format == DMLX_KV_Q8_GS32 && !lb->is_sliding && hd == 128 &&
-                       (start_pos + n_tokens) <= 2560) {
-                dmlx_enc_set_pso(enc, &ec, eng->pso_sdpa_single_gate_q8_hd128);
-                dmlx_enc_set_buf(enc, &ec, eng->b_q, 0, 0);
-                dmlx_enc_set_buf(enc, &ec, lb->kv.k_data, 0, 1);
-                dmlx_enc_set_buf(enc, &ec, lb->kv.k_meta, 0, 2);
-                dmlx_enc_set_buf(enc, &ec, lb->kv.v_data, 0, 3);
-                dmlx_enc_set_buf(enc, &ec, lb->kv.v_meta, 0, 4);
-                dmlx_enc_set_buf(enc, &ec, eng->b_gate, 0, 5);
-                dmlx_enc_set_buf(enc, &ec, eng->b_attn_f32, 0, 6);
-                dmlx_enc_set_buf(enc, &ec, eng->b_attn_bf16, 0, 7);
-                dmlx_enc_set_bytes(enc, &ec, &nh, sizeof(nh), 8);
-                dmlx_enc_set_bytes(enc, &ec, &nkv, sizeof(nkv), 9);
-                dmlx_enc_set_bytes(enc, &ec, &lb->kv.kv_cap, sizeof(lb->kv.kv_cap), 10);
-                dmlx_enc_set_bytes(enc, &ec, &start_pos, sizeof(start_pos), 11);
-                dmlx_enc_set_bytes(enc, &ec, &attn_scale, sizeof(attn_scale), 12);
-                dmlx_enc_set_bytes(enc, &ec, &use_f16_prefill, sizeof(use_f16_prefill), 13);
-                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nh, (NSUInteger)n_tokens, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (encode_muse_kv_and_attn_slice(enc, &ec, eng, lb, 1, n_a, pair_n_b, pair_pos_b, NO, use_f16_prefill) != 0) {
+                    [enc endEncoding];
+                    return -1;
+                }
             } else {
-                // 4a. Pluggable FlashDecoding Stage 1 (BF16 / Q4_GS32 / Q8_GS32)
-                dmlx_kv_encode_flash_split(enc, &ec, &eng->kv_psos, &lb->kv,
-                    eng->b_q, eng->b_fd_o, eng->b_fd_ml,
-                    nh, nkv, hd, start_pos, eng->sliding_window, attn_scale, n_tokens);
-                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-
-                // 4b. FlashDecoding Merge + fused sigmoid gate (emits f32 + bf16/f16)
-                dmlx_enc_set_pso(enc, &ec, eng->pso_flash_merge_gate);
-                dmlx_enc_set_buf(enc, &ec, eng->b_fd_o, 0, 0);
-                dmlx_enc_set_buf(enc, &ec, eng->b_fd_ml, 0, 1);
-                dmlx_enc_set_buf(enc, &ec, eng->b_gate, 0, 2);
-                dmlx_enc_set_buf(enc, &ec, eng->b_attn_f32, 0, 3);
-                dmlx_enc_set_buf(enc, &ec, eng->b_attn_bf16, 0, 4);
-                dmlx_enc_set_bytes(enc, &ec, &nh, sizeof(nh), 5);
-                dmlx_enc_set_bytes(enc, &ec, &hd, sizeof(hd), 6);
-                dmlx_enc_set_bytes(enc, &ec, &use_f16_prefill, sizeof(use_f16_prefill), 7);
-                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nh, (NSUInteger)n_tokens, 1)
-                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                if (encode_muse_kv_and_attn_slice(enc, &ec, eng, lb, eng->active_slot, 0, n_tokens, start_pos, use_prefill_attn_mma, use_f16_prefill) != 0) {
+                    [enc endEncoding];
+                    return -1;
+                }
             }
 
             // 5. O projection + fused (post_attention_layernorm + residual add + pre_feedforward_layernorm)
@@ -3605,7 +3683,7 @@ int muse_glimmer_native_forward(
     float *out_logits_f32,
     float *out_taps_f32)
 {
-    return run_forward_impl(eng, NULL, inputs_f32, n_tokens, start_pos, 0, out_logits_f32, NULL, NULL, out_taps_f32);
+    return run_forward_impl(eng, NULL, inputs_f32, n_tokens, start_pos, 0, out_logits_f32, NULL, NULL, out_taps_f32, 0, 0);
 }
 
 int muse_glimmer_native_forward_ids(
@@ -3618,7 +3696,7 @@ int muse_glimmer_native_forward_ids(
     float *out_hidden_f32,
     float *out_taps_f32)
 {
-    return run_forward_impl(eng, token_ids, NULL, n_tokens, start_pos, 0, out_logits_f32, out_argmax_ids, out_hidden_f32, out_taps_f32);
+    return run_forward_impl(eng, token_ids, NULL, n_tokens, start_pos, 0, out_logits_f32, out_argmax_ids, out_hidden_f32, out_taps_f32, 0, 0);
 }
 
 int muse_glimmer_native_forward_ids_ex(
@@ -3633,7 +3711,31 @@ int muse_glimmer_native_forward_ids_ex(
     float *out_taps_f32)
 {
     return run_forward_impl(eng, token_ids, NULL, n_tokens, start_pos, logits_last_only,
-                            out_logits_f32, out_argmax_ids, out_hidden_f32, out_taps_f32);
+                            out_logits_f32, out_argmax_ids, out_hidden_f32, out_taps_f32, 0, 0);
+}
+
+int muse_glimmer_native_verify_pair(
+    MuseGlimmerNativeEngine *eng,
+    const uint32_t *ids_a,
+    int32_t n_a,
+    int32_t pos_a,
+    const uint32_t *ids_b,
+    int32_t n_b,
+    int32_t pos_b,
+    int32_t *out_argmax_a,
+    int32_t *out_argmax_b)
+{
+    if (!eng || !ids_a || !ids_b || !out_argmax_a || !out_argmax_b) return -1;
+    if (n_a <= 0 || n_b <= 0 || (n_a + n_b) > MUSE_MAX_LOGITS_TOKENS) return -1;
+    uint32_t ids[MUSE_MAX_LOGITS_TOKENS];
+    int32_t argmax[MUSE_MAX_LOGITS_TOKENS];
+    memcpy(ids, ids_a, (size_t)n_a * sizeof(uint32_t));
+    memcpy(ids + n_a, ids_b, (size_t)n_b * sizeof(uint32_t));
+    int rc = run_forward_impl(eng, ids, NULL, n_a + n_b, pos_a, 0, NULL, argmax, NULL, NULL, n_b, pos_b);
+    if (rc != 0) return rc;
+    memcpy(out_argmax_a, argmax, (size_t)n_a * sizeof(int32_t));
+    memcpy(out_argmax_b, argmax + n_a, (size_t)n_b * sizeof(int32_t));
+    return 0;
 }
 
 // Shared attention + post_attn_ln + residual + pre_ffn_ln encoder for 2-half ANE prefill.
@@ -3657,16 +3759,12 @@ static int encode_muse_ane_attn_sublayer(
     const int32_t hd = eng->head_dim;
     const float attn_scale = 1.0f / sqrtf((float)hd);
 
-    const BOOL q8_stage_ok =
-        (lb->kv.format == DMLX_KV_Q8_GS32 &&
-         !lb->is_sliding &&
-         eng->b_kv_stage_k != nil &&
-         eng->b_kv_stage_v != nil &&
-         (start_pos + n_tokens) <= eng->kv_stage_cap);
+    DmlxKvLayer *kv = &lb->kv_slot[eng->active_slot];
+    const BOOL is_q8_online = (kv->format == DMLX_KV_Q8_GS32 && !lb->is_sliding);
     const MuseDispatchPlan plan = muse_resolve_dispatch_plan(eng, n_tokens);
     const BOOL use_prefill_attn_mma =
         (plan.can_prefill_attn &&
-         (lb->kv.format == DMLX_KV_BF16 || q8_stage_ok) &&
+         (kv->format == DMLX_KV_BF16 || is_q8_online) &&
          lb->gate_proj.weight_kind == MUSE_WEIGHT_Q4 &&
          (H & 63) == 0 && lb->gate_proj.group_size == 64);
 
@@ -3699,108 +3797,8 @@ static int encode_muse_ane_attn_sublayer(
     }
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-    if (lb->kv.format == DMLX_KV_BF16) {
-        dmlx_enc_set_pso(enc, ec, eng->pso_qk_rope_kv_bf16);
-        dmlx_enc_set_buf(enc, ec, eng->b_q, 0, 0);
-        dmlx_enc_set_buf(enc, ec, eng->b_k, 0, 1);
-        dmlx_enc_set_buf(enc, ec, eng->b_v, 0, 2);
-        dmlx_enc_set_buf(enc, ec, lb->kv.k_data, 0, 3);
-        dmlx_enc_set_buf(enc, ec, lb->kv.v_data, 0, 4);
-        dmlx_enc_set_bytes(enc, ec, &nh, sizeof(nh), 5);
-        dmlx_enc_set_bytes(enc, ec, &nkv, sizeof(nkv), 6);
-        dmlx_enc_set_bytes(enc, ec, &hd, sizeof(hd), 7);
-        dmlx_enc_set_bytes(enc, ec, &lb->kv.kv_cap, sizeof(lb->kv.kv_cap), 8);
-        dmlx_enc_set_bytes(enc, ec, &start_pos, sizeof(start_pos), 9);
-        dmlx_enc_set_bytes(enc, ec, &lb->is_sliding, sizeof(lb->is_sliding), 10);
-        dmlx_enc_set_bytes(enc, ec, &eng->sliding_window, sizeof(eng->sliding_window), 11);
-        dmlx_enc_set_bytes(enc, ec, &lb->rope_theta, sizeof(lb->rope_theta), 12);
-        dmlx_enc_set_bytes(enc, ec, &eng->rms_norm_eps, sizeof(float), 13);
-        dmlx_enc_set_bytes(enc, ec, &eng->qk_scale_factor, sizeof(float), 14);
-        dmlx_enc_set_buf(enc, ec, eng->b_q_bf16, 0, 15);
-        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n_tokens, 1)
-            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-    } else if (lb->kv.format == DMLX_KV_Q4_GS32 && !lb->is_sliding) {
-        dmlx_enc_set_pso(enc, ec, eng->pso_qk_rope_kv_q4);
-        dmlx_enc_set_buf(enc, ec, eng->b_q, 0, 0);
-        dmlx_enc_set_buf(enc, ec, eng->b_k, 0, 1);
-        dmlx_enc_set_buf(enc, ec, eng->b_v, 0, 2);
-        dmlx_enc_set_buf(enc, ec, lb->kv.k_data, 0, 3);
-        dmlx_enc_set_buf(enc, ec, lb->kv.k_meta, 0, 4);
-        dmlx_enc_set_buf(enc, ec, lb->kv.v_data, 0, 5);
-        dmlx_enc_set_buf(enc, ec, lb->kv.v_meta, 0, 6);
-        dmlx_enc_set_bytes(enc, ec, &nh, sizeof(nh), 7);
-        dmlx_enc_set_bytes(enc, ec, &nkv, sizeof(nkv), 8);
-        dmlx_enc_set_bytes(enc, ec, &hd, sizeof(hd), 9);
-        dmlx_enc_set_bytes(enc, ec, &lb->kv.kv_cap, sizeof(lb->kv.kv_cap), 10);
-        dmlx_enc_set_bytes(enc, ec, &start_pos, sizeof(start_pos), 11);
-        dmlx_enc_set_bytes(enc, ec, &lb->rope_theta, sizeof(lb->rope_theta), 12);
-        dmlx_enc_set_bytes(enc, ec, &eng->rms_norm_eps, sizeof(float), 13);
-        dmlx_enc_set_bytes(enc, ec, &eng->qk_scale_factor, sizeof(float), 14);
-        [enc dispatchThreads:MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n_tokens, 1)
-            threadsPerThreadgroup:MTLSizeMake((NSUInteger)(nh + nkv), 1, 1)];
-    } else {
-        dmlx_enc_set_pso(enc, ec, eng->pso_qk_rope_only);
-        dmlx_enc_set_buf(enc, ec, eng->b_q, 0, 0);
-        dmlx_enc_set_buf(enc, ec, eng->b_k, 0, 1);
-        dmlx_enc_set_bytes(enc, ec, &nh, sizeof(nh), 2);
-        dmlx_enc_set_bytes(enc, ec, &nkv, sizeof(nkv), 3);
-        dmlx_enc_set_bytes(enc, ec, &hd, sizeof(hd), 4);
-        dmlx_enc_set_bytes(enc, ec, &start_pos, sizeof(start_pos), 5);
-        dmlx_enc_set_bytes(enc, ec, &lb->rope_theta, sizeof(lb->rope_theta), 6);
-        dmlx_enc_set_bytes(enc, ec, &eng->rms_norm_eps, sizeof(float), 7);
-        dmlx_enc_set_bytes(enc, ec, &eng->qk_scale_factor, sizeof(float), 8);
-        dmlx_enc_set_buf(enc, ec, eng->b_q_bf16, 0, 9);
-        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n_tokens, 1)
-            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        dmlx_kv_encode_write(enc, ec, &eng->kv_psos, &lb->kv, eng->b_k, eng->b_v, nkv, hd, start_pos, n_tokens);
-        if (use_prefill_attn_mma && q8_stage_ok) {
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            dmlx_kv_encode_dequant_q8_to_bf16(
-                enc, ec, &eng->kv_psos, &lb->kv,
-                eng->b_kv_stage_k, eng->b_kv_stage_v,
-                nkv, hd, start_pos + n_tokens, eng->kv_stage_cap);
-        }
-    }
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-
-    if (use_prefill_attn_mma) {
-        DmlxPrefillAttnDesc ad;
-        memset(&ad, 0, sizeof(ad));
-        ad.q_buf = (__bridge void *)eng->b_q_bf16;
-        ad.k_slab = (__bridge void *)(q8_stage_ok ? eng->b_kv_stage_k : lb->kv.k_data);
-        ad.v_slab = (__bridge void *)(q8_stage_ok ? eng->b_kv_stage_v : lb->kv.v_data);
-        ad.out_buf = (__bridge void *)eng->b_attn_bf16;
-        ad.gate_buf = (__bridge void *)eng->b_gate;
-        ad.gate_row_stride = (uint32_t)(nh * hd);
-        ad.gate_head_stride = (uint32_t)hd;
-        ad.gate_head_offset = 0u;
-        ad.S = (uint32_t)n_tokens;
-        ad.old_kv_len = (uint32_t)start_pos;
-        ad.kv_cap = (uint32_t)(q8_stage_ok ? eng->kv_stage_cap : lb->kv.kv_cap);
-        ad.n_heads = (uint32_t)nh;
-        ad.n_kv_heads = (uint32_t)nkv;
-        ad.head_dim = (uint32_t)hd;
-        ad.sliding_window = lb->is_sliding ? (uint32_t)eng->sliding_window : 0u;
-        ad.out_is_f16 = use_f16_prefill;
-        if (dmlx_prefill_attn_encode(eng->prefill_attn, (__bridge void *)enc, &ad) != 0) return -1;
-        dmlx_enc_cache_reset(ec);
-    } else {
-        dmlx_kv_encode_flash_split(enc, ec, &eng->kv_psos, &lb->kv,
-            eng->b_q, eng->b_fd_o, eng->b_fd_ml,
-            nh, nkv, hd, start_pos, eng->sliding_window, attn_scale, n_tokens);
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        dmlx_enc_set_pso(enc, ec, eng->pso_flash_merge_gate);
-        dmlx_enc_set_buf(enc, ec, eng->b_fd_o, 0, 0);
-        dmlx_enc_set_buf(enc, ec, eng->b_fd_ml, 0, 1);
-        dmlx_enc_set_buf(enc, ec, eng->b_gate, 0, 2);
-        dmlx_enc_set_buf(enc, ec, eng->b_attn_f32, 0, 3);
-        dmlx_enc_set_buf(enc, ec, eng->b_attn_bf16, 0, 4);
-        dmlx_enc_set_bytes(enc, ec, &nh, sizeof(nh), 5);
-        dmlx_enc_set_bytes(enc, ec, &hd, sizeof(hd), 6);
-        dmlx_enc_set_bytes(enc, ec, &use_f16_prefill, sizeof(use_f16_prefill), 7);
-        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nh, (NSUInteger)n_tokens, 1)
-            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    if (encode_muse_kv_and_attn_slice(enc, ec, eng, lb, eng->active_slot, 0, n_tokens, start_pos, use_prefill_attn_mma, use_f16_prefill) != 0) {
+        return -1;
     }
 
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];

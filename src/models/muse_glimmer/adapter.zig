@@ -127,6 +127,33 @@ const MuseGlimmerNativeOnlyAdapter = struct {
         return self.runner.stepSpeculativeSampled(anchor_tok, params, out_tokens);
     }
 
+    fn prefillSlotNative(ptr: *anyopaque, slot: usize, tokens: []const u32) anyerror!u32 {
+        const self: *MuseGlimmerNativeOnlyAdapter = @ptrCast(@alignCast(ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        return self.runner.prefillSlot(slot, tokens);
+    }
+
+    fn stepBatchSpeculativeNative(
+        ptr: *anyopaque,
+        active_slots: []const usize,
+        anchors: []const u32,
+        out_tokens: [][8]u32,
+        out_counts: []usize,
+    ) anyerror!void {
+        const self: *MuseGlimmerNativeOnlyAdapter = @ptrCast(@alignCast(ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        return self.runner.stepBatchSpeculative(active_slots, anchors, out_tokens, out_counts);
+    }
+
+    fn releaseSlotNative(ptr: *anyopaque, slot: usize) void {
+        const self: *MuseGlimmerNativeOnlyAdapter = @ptrCast(@alignCast(ptr));
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        self.runner.releaseSlot(slot);
+    }
+
     fn configureSpeculativeFn(ptr: *anyopaque, speculative_mtp: ?usize, max_seq_len: usize, io: std.Io) bool {
         _ = max_seq_len;
         _ = io;
@@ -301,11 +328,19 @@ const MuseGlimmerNativeOnlyAdapter = struct {
     }
 };
 
+const muse_native_batch_ops = generation.NativeBatchOps{
+    .max_slots = 2,
+    .prefillSlot = &MuseGlimmerNativeOnlyAdapter.prefillSlotNative,
+    .stepBatchSpeculative = &MuseGlimmerNativeOnlyAdapter.stepBatchSpeculativeNative,
+    .releaseSlot = &MuseGlimmerNativeOnlyAdapter.releaseSlotNative,
+};
+
 const muse_native_decode_ops = generation.NativeDecodeOps{
     .forward = &MuseGlimmerNativeOnlyAdapter.nativeForwardTokens,
     .reset = &MuseGlimmerNativeOnlyAdapter.nativeReset,
     .stepSpeculative = &MuseGlimmerNativeOnlyAdapter.nativeStepSpeculative,
     .stepSpeculativeSampled = &MuseGlimmerNativeOnlyAdapter.nativeStepSpeculativeSampled,
+    .batch = &muse_native_batch_ops,
 };
 
 const muse_native_only_lifecycle = generation.LifecycleOps{

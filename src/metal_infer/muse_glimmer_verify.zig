@@ -78,6 +78,19 @@ pub const c_api = struct {
     pub extern "c" fn muse_glimmer_native_destroy(eng: *OpaqueHandle) void;
     pub extern "c" fn muse_glimmer_native_reset_kv(eng: *OpaqueHandle) void;
     pub extern "c" fn muse_glimmer_native_rollback_kv(eng: *OpaqueHandle, new_pos: i32) void;
+    pub extern "c" fn muse_glimmer_native_select_slot(eng: *OpaqueHandle, slot: i32) i32;
+    pub extern "c" fn muse_glimmer_native_rollback_kv_slot(eng: *OpaqueHandle, slot: i32, new_pos: i32) void;
+    pub extern "c" fn muse_glimmer_native_verify_pair(
+        eng: *OpaqueHandle,
+        ids_a: [*]const u32,
+        n_a: i32,
+        pos_a: i32,
+        ids_b: [*]const u32,
+        n_b: i32,
+        pos_b: i32,
+        out_argmax_a: [*]i32,
+        out_argmax_b: [*]i32,
+    ) i32;
     pub extern "c" fn muse_glimmer_native_kv_capacity(eng: *const OpaqueHandle) i32;
     pub extern "c" fn muse_glimmer_native_get_shared_ctx(eng: *OpaqueHandle, out_dev: *?*anyopaque, out_queue: *?*anyopaque) void;
     pub extern "c" fn muse_glimmer_native_forward(
