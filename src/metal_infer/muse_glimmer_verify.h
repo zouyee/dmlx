@@ -18,6 +18,7 @@ typedef enum {
     MUSE_WEIGHT_F32 = 0,
     MUSE_WEIGHT_Q4 = 1,
     MUSE_WEIGHT_BF16 = 2,
+    MUSE_WEIGHT_Q3 = 3,
 } MuseWeightKind;
 
 typedef struct {

@@ -1762,7 +1762,14 @@ fn loadLinearAny(
             } else {
                 lin.biases = try rt.allocBuf(lin.scales.nbytes(), true);
             }
-            lin.weight_kind = @intFromEnum(muse_nv.MuseWeightKind.q4);
+            const expected_q3_bytes: usize = if ((@as(usize, @intCast(k)) & 31) == 0)
+                @as(usize, @intCast(n)) * ((@as(usize, @intCast(k)) >> 5) * 3) * @sizeOf(u32)
+            else
+                0;
+            lin.weight_kind = if (expected_q3_bytes > 0 and w_info.data_len == expected_q3_bytes)
+                @intFromEnum(muse_nv.MuseWeightKind.q3)
+            else
+                @intFromEnum(muse_nv.MuseWeightKind.q4);
         } else {
             lin.weight_kind = switch (w_info.dtype) {
                 .F32 => @intFromEnum(muse_nv.MuseWeightKind.f32),
@@ -1892,4 +1899,229 @@ test "MuseGlimmerNativeRunner zero-MLX toy safetensors forward + reset" {
         cur = try runner.forwardTokens(&one, null);
         try std.testing.expectEqual(cur, spec_out[i]);
     }
+}
+
+test "MuseGlimmerNativeRunner mixed 3-bit MLP parity (T=1 GEMV and T=4 MMA)" {
+    const alloc = std.testing.allocator;
+    const H: usize = 128;
+    const I: usize = 256;
+    const NH: usize = 2;
+    const NKV: usize = 1;
+    const HD: usize = 64;
+    const V: usize = 32;
+    const GS: usize = 64;
+
+    const dir_ref = "/tmp/dmlx_muse_q3_ref";
+    const dir_q3 = "/tmp/dmlx_muse_q3_mix";
+    _ = std.c.mkdir(dir_ref, 0o755);
+    _ = std.c.mkdir(dir_q3, 0o755);
+    const st_ref = dir_ref ++ "/model.safetensors";
+    const st_q3 = dir_q3 ++ "/model.safetensors";
+    defer {
+        _ = std.c.unlink(st_ref);
+        _ = std.c.rmdir(dir_ref);
+        _ = std.c.unlink(st_q3);
+        _ = std.c.rmdir(dir_q3);
+    }
+
+    const packQ3 = struct {
+        fn run(allocator: std.mem.Allocator, rows: usize, cols: usize, seed: u32) !struct {
+            w_q3: []u32,
+            scales_bf16: []u16,
+            biases_bf16: []u16,
+            w_f32: []f32,
+        } {
+            const blocks32 = cols / 32;
+            const groups = cols / GS;
+            const w_q3 = try allocator.alloc(u32, rows * blocks32 * 3);
+            @memset(w_q3, 0);
+            const scales_bf16 = try allocator.alloc(u16, rows * groups);
+            const biases_bf16 = try allocator.alloc(u16, rows * groups);
+            const w_f32 = try allocator.alloc(f32, rows * cols);
+
+            var rng: u32 = seed;
+            for (0..rows) |r| {
+                for (0..groups) |g| {
+                    rng = rng *% 1664525 +% 1013904223;
+                    const sc_f: f32 = 0.01 + 0.02 * (@as(f32, @floatFromInt(rng & 0xFF)) / 255.0);
+                    rng = rng *% 1664525 +% 1013904223;
+                    const bi_f: f32 = -0.05 + 0.10 * (@as(f32, @floatFromInt(rng & 0xFF)) / 255.0);
+                    const sc_b: u16 = @truncate(@as(u32, @bitCast(sc_f)) >> 16);
+                    const bi_b: u16 = @truncate(@as(u32, @bitCast(bi_f)) >> 16);
+                    scales_bf16[r * groups + g] = sc_b;
+                    biases_bf16[r * groups + g] = bi_b;
+                    const sc_exact: f32 = @bitCast(@as(u32, sc_b) << 16);
+                    const bi_exact: f32 = @bitCast(@as(u32, bi_b) << 16);
+
+                    for (0..2) |sub| {
+                        const b32 = g * 2 + sub;
+                        var w0: u32 = 0;
+                        var w1: u32 = 0;
+                        var w2: u32 = 0;
+                        for (0..32) |i| {
+                            rng = rng *% 1664525 +% 1013904223;
+                            const q: u32 = (rng >> 24) & 7;
+                            w_f32[r * cols + b32 * 32 + i] = @as(f32, @floatFromInt(q)) * sc_exact + bi_exact;
+                            if (i < 10) {
+                                w0 |= q << @intCast(i * 3);
+                            } else if (i == 10) {
+                                w0 |= (q & 3) << 30;
+                                w1 |= (q >> 2) & 1;
+                            } else if (i < 21) {
+                                w1 |= q << @intCast(1 + (i - 11) * 3);
+                            } else if (i == 21) {
+                                w1 |= (q & 1) << 31;
+                                w2 |= (q >> 1) & 3;
+                            } else {
+                                w2 |= q << @intCast(2 + (i - 22) * 3);
+                            }
+                        }
+                        const woff = (r * blocks32 + b32) * 3;
+                        w_q3[woff + 0] = w0;
+                        w_q3[woff + 1] = w1;
+                        w_q3[woff + 2] = w2;
+                    }
+                }
+            }
+            return .{ .w_q3 = w_q3, .scales_bf16 = scales_bf16, .biases_bf16 = biases_bf16, .w_f32 = w_f32 };
+        }
+    };
+
+    const g_q3 = try packQ3.run(alloc, I, H, 101);
+    defer {
+        alloc.free(g_q3.w_q3);
+        alloc.free(g_q3.scales_bf16);
+        alloc.free(g_q3.biases_bf16);
+        alloc.free(g_q3.w_f32);
+    }
+    const u_q3 = try packQ3.run(alloc, I, H, 202);
+    defer {
+        alloc.free(u_q3.w_q3);
+        alloc.free(u_q3.scales_bf16);
+        alloc.free(u_q3.biases_bf16);
+        alloc.free(u_q3.w_f32);
+    }
+    const d_q3 = try packQ3.run(alloc, H, I, 303);
+    defer {
+        alloc.free(d_q3.w_q3);
+        alloc.free(d_q3.scales_bf16);
+        alloc.free(d_q3.biases_bf16);
+        alloc.free(d_q3.w_f32);
+    }
+
+    const writeModel = struct {
+        fn run(
+            allocator: std.mem.Allocator,
+            path: [:0]const u8,
+            use_q3: bool,
+            g: anytype,
+            u: anytype,
+            d: anytype,
+        ) !void {
+            var hdr: std.ArrayList(u8) = .empty;
+            defer hdr.deinit(allocator);
+            var payload: std.ArrayList(u8) = .empty;
+            defer payload.deinit(allocator);
+            try hdr.append(allocator, '{');
+            var first = true;
+
+            const addRaw = struct {
+                fn put(a: std.mem.Allocator, h_buf: *std.ArrayList(u8), p_buf: *std.ArrayList(u8), is_first: *bool, name: []const u8, dtype: []const u8, s0: usize, s1: usize, raw: []const u8) !void {
+                    if (!is_first.*) try h_buf.append(a, ',');
+                    is_first.* = false;
+                    const off = p_buf.items.len;
+                    try p_buf.appendSlice(a, raw);
+                    var b: [256]u8 = undefined;
+                    const entry = if (s1 > 0)
+                        try std.fmt.bufPrint(&b, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ name, dtype, s0, s1, off, off + raw.len })
+                    else
+                        try std.fmt.bufPrint(&b, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ name, dtype, s0, off, off + raw.len });
+                    try h_buf.appendSlice(a, entry);
+                }
+            }.put;
+
+            var tmp: [I * H]f32 = undefined;
+            for (0..V * H) |i| tmp[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.03;
+            try addRaw(allocator, &hdr, &payload, &first, "language_model.model.embed_tokens.weight", "F32", V, H, std.mem.sliceAsBytes(tmp[0 .. V * H]));
+            try addRaw(allocator, &hdr, &payload, &first, "language_model.lm_head.weight", "F32", V, H, std.mem.sliceAsBytes(tmp[0 .. V * H]));
+            for (0..H) |i| tmp[i] = 1.0;
+            try addRaw(allocator, &hdr, &payload, &first, "language_model.model.norm.weight", "F32", H, 0, std.mem.sliceAsBytes(tmp[0..H]));
+            for (0..H) |i| tmp[i] = 0.0;
+            try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.input_layernorm.weight", "F32", H, 0, std.mem.sliceAsBytes(tmp[0..H]));
+            try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.post_attention_layernorm.weight", "F32", H, 0, std.mem.sliceAsBytes(tmp[0..H]));
+            try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.pre_feedforward_layernorm.weight", "F32", H, 0, std.mem.sliceAsBytes(tmp[0..H]));
+            try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.post_feedforward_layernorm.weight", "F32", H, 0, std.mem.sliceAsBytes(tmp[0..H]));
+
+            for (0..H * H) |i| tmp[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) * 0.01;
+            try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.self_attn.q_proj.weight", "F32", NH * HD, H, std.mem.sliceAsBytes(tmp[0 .. NH * HD * H]));
+            try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.self_attn.k_proj.weight", "F32", NKV * HD, H, std.mem.sliceAsBytes(tmp[0 .. NKV * HD * H]));
+            try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.self_attn.v_proj.weight", "F32", NKV * HD, H, std.mem.sliceAsBytes(tmp[0 .. NKV * HD * H]));
+            try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.self_attn.gate_proj.weight", "F32", NH * HD, H, std.mem.sliceAsBytes(tmp[0 .. NH * HD * H]));
+            try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.self_attn.o_proj.weight", "F32", H, NH * HD, std.mem.sliceAsBytes(tmp[0 .. H * NH * HD]));
+
+            if (use_q3) {
+                try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.mlp.gate_proj.weight", "U32", I, (H / 32) * 3, std.mem.sliceAsBytes(g.w_q3));
+                try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.mlp.gate_proj.scales", "BF16", I, H / GS, std.mem.sliceAsBytes(g.scales_bf16));
+                try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.mlp.gate_proj.biases", "BF16", I, H / GS, std.mem.sliceAsBytes(g.biases_bf16));
+                try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.mlp.up_proj.weight", "U32", I, (H / 32) * 3, std.mem.sliceAsBytes(u.w_q3));
+                try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.mlp.up_proj.scales", "BF16", I, H / GS, std.mem.sliceAsBytes(u.scales_bf16));
+                try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.mlp.up_proj.biases", "BF16", I, H / GS, std.mem.sliceAsBytes(u.biases_bf16));
+                try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.mlp.down_proj.weight", "U32", H, (I / 32) * 3, std.mem.sliceAsBytes(d.w_q3));
+                try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.mlp.down_proj.scales", "BF16", H, I / GS, std.mem.sliceAsBytes(d.scales_bf16));
+                try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.mlp.down_proj.biases", "BF16", H, I / GS, std.mem.sliceAsBytes(d.biases_bf16));
+            } else {
+                try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.mlp.gate_proj.weight", "F32", I, H, std.mem.sliceAsBytes(g.w_f32));
+                try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.mlp.up_proj.weight", "F32", I, H, std.mem.sliceAsBytes(u.w_f32));
+                try addRaw(allocator, &hdr, &payload, &first, "language_model.model.layers.0.mlp.down_proj.weight", "F32", H, I, std.mem.sliceAsBytes(d.w_f32));
+            }
+            try hdr.append(allocator, '}');
+
+            const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+            try std.testing.expect(fd >= 0);
+            defer _ = std.c.close(fd);
+            var hlen_le: [8]u8 = undefined;
+            std.mem.writeInt(u64, &hlen_le, hdr.items.len, .little);
+            _ = std.c.write(fd, &hlen_le, 8);
+            _ = std.c.write(fd, hdr.items.ptr, hdr.items.len);
+            _ = std.c.write(fd, payload.items.ptr, payload.items.len);
+        }
+    }.run;
+
+    try writeModel(alloc, st_ref, false, g_q3, u_q3, d_q3);
+    try writeModel(alloc, st_q3, true, g_q3, u_q3, d_q3);
+
+    const cfg_json =
+        \\{"text_config":{"vocab_size":32,"hidden_size":128,"intermediate_size":256,
+        \\"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,
+        \\"head_dim":64,"max_position_embeddings":128,"sliding_window":64,
+        \\"layer_types":["full_attention"]}}
+    ;
+
+    const r_ref = try MuseGlimmerNativeRunner.init(alloc, cfg_json, dir_ref);
+    defer r_ref.deinit();
+    const r_q3 = try MuseGlimmerNativeRunner.init(alloc, cfg_json, dir_q3);
+    defer r_q3.deinit();
+
+    try std.testing.expectEqual(@intFromEnum(muse_nv.MuseWeightKind.q3), r_q3.layers[0].mlp_gate_proj.weight_kind);
+    try std.testing.expectEqual(@intFromEnum(muse_nv.MuseWeightKind.q3), r_q3.layers[0].mlp_up_proj.weight_kind);
+    try std.testing.expectEqual(@intFromEnum(muse_nv.MuseWeightKind.q3), r_q3.layers[0].mlp_down_proj.weight_kind);
+
+    const l_ref = try alloc.alloc(f32, V);
+    defer alloc.free(l_ref);
+    const l_q3 = try alloc.alloc(f32, V);
+    defer alloc.free(l_q3);
+
+    // T=4 exercises muse_q3_mma_sg4
+    const prompt = [_]u32{ 1, 2, 3, 4 };
+    const t4_ref = try r_ref.forwardTokens(&prompt, l_ref);
+    const t4_q3 = try r_q3.forwardTokens(&prompt, l_q3);
+    try std.testing.expectEqual(t4_ref, t4_q3);
+    for (l_ref, l_q3) |a, b| try std.testing.expect(@abs(a - b) < 2e-2);
+
+    // T=1 exercises muse_q3_gemv
+    const next1 = [_]u32{t4_ref};
+    const t1_ref = try r_ref.forwardTokens(&next1, l_ref);
+    const t1_q3 = try r_q3.forwardTokens(&next1, l_q3);
+    try std.testing.expectEqual(t1_ref, t1_q3);
+    for (l_ref, l_q3) |a, b| try std.testing.expect(@abs(a - b) < 2e-2);
 }

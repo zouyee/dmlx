@@ -16,6 +16,7 @@ pub const c_api = struct {
         f32 = 0,
         q4 = 1,
         bf16 = 2,
+        q3 = 3,
     };
 
     pub const MuseLinearView = extern struct {
