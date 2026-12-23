@@ -100,6 +100,9 @@ const MusePrefixSlot = struct {
     tokens: []u32,
     kv_snap: *muse_nv.OpaqueSnapshot,
     df2_ring: ?native_df2.Qwen4NativeDFlash2.RingSnapshot = null,
+    first_token_id: u32 = 0,
+    has_first_token: bool = false,
+    last_logits_bf16: []u16 = &.{},
     last_used: u64 = 0,
 
     pub fn tokensSlice(self: *const MusePrefixSlot) []const u32 {
@@ -107,13 +110,14 @@ const MusePrefixSlot = struct {
     }
 
     pub fn byteSize(self: *const MusePrefixSlot) usize {
-        var total: usize = self.tokens.len * @sizeOf(u32) + muse_nv.muse_glimmer_native_snapshot_bytes(self.kv_snap);
+        var total: usize = self.tokens.len * @sizeOf(u32) + self.last_logits_bf16.len * @sizeOf(u16) + muse_nv.muse_glimmer_native_snapshot_bytes(self.kv_snap);
         if (self.df2_ring) |*r| total += r.byteSize();
         return total;
     }
 
     pub fn deinit(self: *MusePrefixSlot, allocator: std.mem.Allocator) void {
         allocator.free(self.tokens);
+        if (self.last_logits_bf16.len > 0) allocator.free(self.last_logits_bf16);
         muse_nv.muse_glimmer_native_snapshot_destroy(self.kv_snap);
         if (self.df2_ring) |*r| {
             r.deinit(allocator);
@@ -1020,11 +1024,33 @@ pub const MuseGlimmerNativeRunner = struct {
         return true;
     }
 
-    fn savePrefixSnapshot(self: *MuseGlimmerNativeRunner, slot: usize, tokens: []const u32) void {
-        if (tokens.len < 64 or tokens.len > MAX_PREFIX_TOKENS) return;
+    fn savePrefixSnapshot(
+        self: *MuseGlimmerNativeRunner,
+        slot: usize,
+        tokens: []const u32,
+        first_token_id: ?u32,
+        last_logits_f32: ?[]const f32,
+    ) void {
+        if (tokens.len < 32 or tokens.len > MAX_PREFIX_TOKENS) return;
+        const vocab = self.cfg.text.vocab_size;
         if (self.prefix_slots.findExact(tokens)) |idx| {
             const existing = &self.prefix_slots.slots[idx].?;
             if (self.df2 == null or existing.df2_ring != null) {
+                if (first_token_id) |ft| {
+                    existing.first_token_id = ft;
+                    existing.has_first_token = true;
+                }
+                if (last_logits_f32) |lp| {
+                    if (existing.last_logits_bf16.len == 0 and lp.len >= vocab) {
+                        if (self.allocator.alloc(u16, vocab)) |lbuf| {
+                            for (0..vocab) |vi| {
+                                const bits: u32 = @bitCast(lp[vi]);
+                                lbuf[vi] = @truncate((bits +% 0x7FFF +% ((bits >> 16) & 1)) >> 16);
+                            }
+                            existing.last_logits_bf16 = lbuf;
+                        } else |_| {}
+                    }
+                }
                 self.prefix_slots.touch(idx);
                 return;
             }
@@ -1038,7 +1064,20 @@ pub const MuseGlimmerNativeRunner = struct {
         var entry = MusePrefixSlot{
             .tokens = toks_copy,
             .kv_snap = kv_snap,
+            .first_token_id = first_token_id orelse 0,
+            .has_first_token = (first_token_id != null),
         };
+        if (last_logits_f32) |lp| {
+            if (lp.len >= vocab) {
+                if (self.allocator.alloc(u16, vocab)) |lbuf| {
+                    for (0..vocab) |vi| {
+                        const bits: u32 = @bitCast(lp[vi]);
+                        lbuf[vi] = @truncate((bits +% 0x7FFF +% ((bits >> 16) & 1)) >> 16);
+                    }
+                    entry.last_logits_bf16 = lbuf;
+                } else |_| {}
+            }
+        }
         if (self.df2) |df2| {
             entry.df2_ring = df2.captureRing(self.allocator, slot) catch {
                 entry.deinit(self.allocator);
@@ -1059,15 +1098,24 @@ pub const MuseGlimmerNativeRunner = struct {
         const prefill_chunk = effectivePrefillChunk();
         var offset: usize = 0;
         if (is_new_prompt and tokens.len >= 32) {
-            const need_df2 = (self.df2 != null);
+            const Ctx = struct { want_df2: bool, need_logits: bool, vocab: usize };
             const pred = struct {
-                fn ok(want_df2: bool, slot: *const MusePrefixSlot, _: bool) bool {
-                    return !want_df2 or slot.df2_ring != null;
+                fn ok(ctx: Ctx, slot: *const MusePrefixSlot, is_exact: bool) bool {
+                    if (ctx.want_df2 and slot.df2_ring == null) return false;
+                    if (is_exact) {
+                        if (!slot.has_first_token) return false;
+                        if (ctx.need_logits and slot.last_logits_bf16.len < ctx.vocab) return false;
+                    }
+                    return true;
                 }
             }.ok;
-            // Always require a strict prefix (allow_exact = false) so the final token
-            // runs forward to produce logits / next argmax token.
-            if (self.prefix_slots.findBestMatchFiltered(tokens, false, need_df2, pred)) |hit_idx| {
+            const vocab = self.cfg.text.vocab_size;
+            if (self.prefix_slots.findBestMatchFiltered(
+                tokens,
+                true,
+                Ctx{ .want_df2 = self.df2 != null, .need_logits = out_logits_f32 != null, .vocab = vocab },
+                pred,
+            )) |hit_idx| {
                 self.prefix_slots.touch(hit_idx);
                 const snap = &self.prefix_slots.slots[hit_idx].?;
                 if (self.restorePrefixSnapshot(0, snap)) {
@@ -1078,6 +1126,15 @@ pub const MuseGlimmerNativeRunner = struct {
                         tokens.len,
                         tokens.len - offset,
                     });
+                    if (offset == tokens.len) {
+                        if (out_logits_f32) |dst| {
+                            for (0..vocab) |vi| {
+                                dst[vi] = @bitCast(@as(u32, snap.last_logits_bf16[vi]) << 16);
+                            }
+                        }
+                        self.spec.recordPrompt(tokens, snap.first_token_id);
+                        return snap.first_token_id;
+                    }
                 } else {
                     muse_nv.muse_glimmer_native_reset_kv(self.eng);
                     if (self.df2) |df2| df2.reset();
@@ -1184,7 +1241,7 @@ pub const MuseGlimmerNativeRunner = struct {
         }
         const next_tok: u32 = @intCast(@max(argmax_id, 0));
         if (is_new_prompt) {
-            self.savePrefixSnapshot(0, tokens);
+            self.savePrefixSnapshot(0, tokens, next_tok, out_logits_f32);
             self.spec.recordPrompt(tokens, next_tok);
         } else {
             self.spec.recordTokens(&.{next_tok});
