@@ -57,12 +57,12 @@ pub const SharedPrefixBuf = struct {
 
 pub const NativeGdnState = struct {
     conv_state: Buf = .{}, // [1, 3, 8192] bf16
-    ssm_state: Buf = .{}, // [1, 32, 128, 128] f32
+    ssm_state: Buf = .{}, // [1, 32, 128, 128] bf16 (FP32 recurrence in registers)
 
     pub fn init(rt: *MetalRuntime, qkv_dim: usize, hv: usize, dv: usize, dk: usize) !NativeGdnState {
         var conv = try rt.allocBuf(3 * qkv_dim * 2, true);
         errdefer rt.freeBuf(&conv);
-        var ssm = try rt.allocBuf(hv * dv * dk * @sizeOf(f32), true);
+        var ssm = try rt.allocBuf(hv * dv * dk * @sizeOf(u16), true);
         errdefer rt.freeBuf(&ssm);
         return .{ .conv_state = conv, .ssm_state = ssm };
     }

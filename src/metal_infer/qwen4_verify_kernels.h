@@ -593,7 +593,7 @@ kernel void q4_gdn_wide_tree(
     const device float* k [[buffer(1)]],
     const device float* v [[buffer(2)]],
     const device float2* bg_in [[buffer(3)]],
-    const device float* s_in [[buffer(4)]],
+    const device bfloat* s_in [[buffer(4)]],
     const device int* dfs_tape [[buffer(5)]],
     device float* y [[buffer(6)]],
     constant uint& TL [[buffer(7)]],
@@ -603,8 +603,8 @@ kernel void q4_gdn_wide_tree(
     const uint dv = gid.y;
     const uint h = gid.z;
     const uint hk = h >> 1u;
-    const device float4* srow_in = (const device float4*)(s_in + (h * 128u + dv) * 128u);
-    float4 s = srow_in[lane];
+    const device bfloat4* srow_in = (const device bfloat4*)(s_in + (h * 128u + dv) * 128u);
+    float4 s = float4(srow_in[lane]);
     float4 stk0 = float4(0.0f), stk1 = float4(0.0f), stk2 = float4(0.0f), stk3 = float4(0.0f);
     int sp = 0;
     for (uint step = 0; step < TL; ++step) {
@@ -638,7 +638,7 @@ kernel void q4_gdn_wide_chain(
     const device float* k [[buffer(1)]],
     const device float* v [[buffer(2)]],
     const device float2* bg_in [[buffer(3)]],
-    const device float* s_in [[buffer(4)]],
+    const device bfloat* s_in [[buffer(4)]],
     device float* y [[buffer(5)]],
     constant uint& S [[buffer(6)]],
     uint3 gid [[thread_position_in_grid]])
@@ -647,7 +647,7 @@ kernel void q4_gdn_wide_chain(
     const uint dv = gid.y;
     const uint h = gid.z;
     const uint hk = h >> 1u;
-    float4 s = ((const device float4*)(s_in + (h * 128u + dv) * 128u))[lane];
+    float4 s = float4(((const device bfloat4*)(s_in + (h * 128u + dv) * 128u))[lane]);
     for (uint t = 0u; t < S; ++t) {
         const device float4* k4 = (const device float4*)(k + (t * 16u + hk) * 128u);
         const device float4* q4 = (const device float4*)(q + (t * 16u + hk) * 128u);
@@ -667,7 +667,7 @@ kernel void q4_gdn_wide_chain_fused(
     const device float* k [[buffer(1)]],
     const device float* v [[buffer(2)]],
     const device float2* bg_in [[buffer(3)]],
-    device float* s_io [[buffer(4)]],
+    device bfloat* s_io [[buffer(4)]],
     device float* y [[buffer(5)]],
     constant uint& S [[buffer(6)]],
     const device float* prev_k [[buffer(7)]],
@@ -681,8 +681,8 @@ kernel void q4_gdn_wide_chain_fused(
     const uint dv = gid.y;
     const uint h = gid.z;
     const uint hk = h >> 1u;
-    device float4* srow = (device float4*)(s_io + (h * 128u + dv) * 128u);
-    float4 s = srow[lane];
+    device bfloat4* srow = (device bfloat4*)(s_io + (h * 128u + dv) * 128u);
+    float4 s = float4(srow[lane]);
     if (prev_acc_len > 0u) {
         for (uint j = 0u; j < prev_acc_len; ++j) {
             const uint pt = (uint)prev_acc_path[j];
@@ -694,7 +694,7 @@ kernel void q4_gdn_wide_chain_fused(
             const float pd = (prev_v[(pt * 32u + h) * 128u + dv] - pkv) * pbg.x;
             s += pkv4 * pd;
         }
-        srow[lane] = s;
+        srow[lane] = bfloat4(s);
     }
     for (uint t = 0u; t < S; ++t) {
         const device float4* k4 = (const device float4*)(k + (t * 16u + hk) * 128u);
@@ -715,7 +715,7 @@ kernel void q4_gdn_wide_tree_fused(
     const device float* k [[buffer(1)]],
     const device float* v [[buffer(2)]],
     const device float2* bg_in [[buffer(3)]],
-    device float* s_io [[buffer(4)]],
+    device bfloat* s_io [[buffer(4)]],
     const device int* dfs_tape [[buffer(5)]],
     device float* y [[buffer(6)]],
     constant uint& TL [[buffer(7)]],
@@ -730,8 +730,8 @@ kernel void q4_gdn_wide_tree_fused(
     const uint dv = gid.y;
     const uint h = gid.z;
     const uint hk = h >> 1u;
-    device float4* srow = (device float4*)(s_io + (h * 128u + dv) * 128u);
-    float4 s = srow[lane];
+    device bfloat4* srow = (device bfloat4*)(s_io + (h * 128u + dv) * 128u);
+    float4 s = float4(srow[lane]);
     if (prev_acc_len > 0u) {
         for (uint j = 0u; j < prev_acc_len; ++j) {
             const uint pt = (uint)prev_acc_path[j];
@@ -743,7 +743,7 @@ kernel void q4_gdn_wide_tree_fused(
             const float pd = (prev_v[(pt * 32u + h) * 128u + dv] - pkv) * pbg.x;
             s += pkv4 * pd;
         }
-        srow[lane] = s;
+        srow[lane] = bfloat4(s);
     }
     float4 stk0 = float4(0.0f), stk1 = float4(0.0f), stk2 = float4(0.0f), stk3 = float4(0.0f);
     int sp = 0;
@@ -777,7 +777,7 @@ kernel void q4_gdn_commit_ssm_bg(
     const device float* k [[buffer(0)]],
     const device float* v [[buffer(1)]],
     const device float2* bg_in [[buffer(2)]],
-    device float* s_io [[buffer(3)]],
+    device bfloat* s_io [[buffer(3)]],
     const device int* acc_path [[buffer(4)]],
     constant uint& acc_len [[buffer(5)]],
     uint3 gid [[thread_position_in_grid]])
@@ -786,8 +786,8 @@ kernel void q4_gdn_commit_ssm_bg(
     const uint dv = gid.y;
     const uint h = gid.z;
     const uint hk = h >> 1u;
-    device float4* srow = (device float4*)(s_io + (h * 128u + dv) * 128u);
-    float4 s = srow[lane];
+    device bfloat4* srow = (device bfloat4*)(s_io + (h * 128u + dv) * 128u);
+    float4 s = float4(srow[lane]);
     for (uint j = 0u; j < acc_len; ++j) {
         const uint t = (uint)acc_path[j];
         const device float4* k4 = (const device float4*)(k + (t * 16u + hk) * 128u);
@@ -798,7 +798,7 @@ kernel void q4_gdn_commit_ssm_bg(
         const float d = (v[(t * 32u + h) * 128u + dv] - kv) * bg.x;
         s += kv4 * d;
     }
-    srow[lane] = s;
+    srow[lane] = bfloat4(s);
 }
 
 kernel void q4_gdn_out_gate(
@@ -861,7 +861,7 @@ kernel void q4_gdn_commit_ssm(
     const device bfloat* in_all [[buffer(2)]],
     const device float* neg_exp_a [[buffer(3)]],
     const device float* dt_bias [[buffer(4)]],
-    device float* s_io [[buffer(5)]],
+    device bfloat* s_io [[buffer(5)]],
     const device int* acc_path [[buffer(6)]],
     constant uint& acc_len [[buffer(7)]],
     uint3 gid [[thread_position_in_grid]])
@@ -872,8 +872,8 @@ kernel void q4_gdn_commit_ssm(
     const uint hk = h >> 1u;
     const float nea = neg_exp_a[h];
     const float dtb = dt_bias[h];
-    device float4* srow = (device float4*)(s_io + (h * 128u + dv) * 128u);
-    float4 s = srow[lane];
+    device bfloat4* srow = (device bfloat4*)(s_io + (h * 128u + dv) * 128u);
+    float4 s = float4(srow[lane]);
     for (uint j = 0u; j < acc_len; ++j) {
         const uint t = (uint)acc_path[j];
         const device float4* k4 = (const device float4*)(k + (t * 16u + hk) * 128u);
@@ -893,7 +893,7 @@ kernel void q4_gdn_commit_ssm(
         const float d = (v[(t * 32u + h) * 128u + dv] - kv) * bh;
         s += kv4 * d;
     }
-    srow[lane] = s;
+    srow[lane] = bfloat4(s);
 }
 
 // ---------------------------------------------------------------------------
@@ -3879,7 +3879,7 @@ kernel void q4_gdn_wide_chain_inplace(
     const device float* k [[buffer(1)]],
     const device float* v [[buffer(2)]],
     const device float2* bg_in [[buffer(3)]],
-    device float* s_io [[buffer(4)]],
+    device bfloat* s_io [[buffer(4)]],
     device float* y [[buffer(5)]],
     constant uint& S [[buffer(6)]],
     uint3 gid [[thread_position_in_grid]])
@@ -3888,8 +3888,8 @@ kernel void q4_gdn_wide_chain_inplace(
     const uint dv = gid.y;
     const uint h = gid.z;
     const uint hk = h >> 1u;
-    device float4* s_ptr = (device float4*)(s_io + (h * 128u + dv) * 128u);
-    float4 s = s_ptr[lane];
+    device bfloat4* s_ptr = (device bfloat4*)(s_io + (h * 128u + dv) * 128u);
+    float4 s = float4(s_ptr[lane]);
     for (uint t = 0u; t < S; ++t) {
         const device float4* k4 = (const device float4*)(k + (t * 16u + hk) * 128u);
         const device float4* q4 = (const device float4*)(q + (t * 16u + hk) * 128u);
@@ -3902,7 +3902,7 @@ kernel void q4_gdn_wide_chain_inplace(
         const float yv = simd_sum(dot(s, q4[lane]));
         if (lane == 0u) y[(t * 32u + h) * 128u + dv] = yv;
     }
-    s_ptr[lane] = s;
+    s_ptr[lane] = bfloat4(s);
 }
 
 kernel void q4_gdn_commit_conv_chain(
