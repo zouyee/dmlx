@@ -677,9 +677,16 @@ pub const Qwen4NativeRunner = struct {
         if (out_tokens.len == 0) return 0;
 
         const round_seed: u64 = if (sample_params) |p| p.rand.int(u64) else 0;
-        var draft_toks: [7]u32 = undefined;
-        var draft_pars: [7]i32 = undefined;
-        var n_draft: usize = self.spec.queryBypass(&draft_toks, &draft_pars);
+        var draft_toks: [15]u32 = undefined;
+        var draft_pars: [15]i32 = undefined;
+        // Wide copied verify window (W=16): only promote beyond S<=8 when DualSam
+        // finds an exact repeat chain >= 12 tokens (e.g. coding-agent file edits/rewrites),
+        // keeping short bypasses on the ultra-fast S<=8 SG8 verify path.
+        const max_bypass_cap: usize = @min(@as(usize, 15), out_tokens.len -| 1);
+        var n_draft: usize = self.spec.queryBypassSlice(&draft_toks, &draft_pars, max_bypass_cap);
+        if (n_draft > 7 and n_draft < 12) {
+            n_draft = 7;
+        }
         const used_bypass = (n_draft > 0);
 
         if (used_bypass) {
@@ -726,11 +733,11 @@ pub const Qwen4NativeRunner = struct {
             return 1;
         }
 
-        // Verify tree: [anchor, draft_0, ..., draft_{n_draft-1}], total L <= 8.
-        const L: usize = @min(1 + n_draft, 8);
-        var verify_ids: [8]u32 = undefined;
-        var row_parent: [8]i32 = undefined;
-        var depth: [8]i32 = undefined;
+        // Verify tree: [anchor, draft_0, ..., draft_{n_draft-1}], total L <= 16 (W=16 for long DualSam copies, L <= 8 for DFlash2).
+        const L: usize = @min(1 + n_draft, @min(@as(usize, 16), out_tokens.len));
+        var verify_ids: [16]u32 = undefined;
+        var row_parent: [16]i32 = undefined;
+        var depth: [16]i32 = undefined;
         verify_ids[0] = anchor_tok;
         row_parent[0] = -1;
         depth[0] = 0;
@@ -757,7 +764,7 @@ pub const Qwen4NativeRunner = struct {
                 const r = pctx.runner;
                 const len = pctx.ids.len;
                 const n_h = r.weights.ple.table_store.heads.len;
-                var ple_rows_buf: [8 * 16]i64 = undefined;
+                var ple_rows_buf: [16 * 16]i64 = undefined;
                 pctx.hist.hashTokensTree(
                     pctx.ids,
                     pctx.rp,
@@ -791,9 +798,9 @@ pub const Qwen4NativeRunner = struct {
         };
         const nh = self.weights.ple.table_store.heads.len;
 
-        var conv_anc: [8 * 4]i32 = undefined;
-        var dfs_tape: [32]i32 = undefined;
-        var positions: [8]i32 = undefined;
+        var conv_anc: [16 * 4]i32 = undefined;
+        var dfs_tape: [64]i32 = undefined;
+        var positions: [16]i32 = undefined;
         const dfs_len = buildHeavyLightDfsTape(row_parent[0..L], &dfs_tape);
         const start_pos: i32 = if (self.states.full.len > 0) self.states.full[0].offset else 0;
         for (0..L) |r| {
@@ -837,9 +844,9 @@ pub const Qwen4NativeRunner = struct {
             return error.Qwen4NativeVerifyFailed;
         }
 
-        var pred_ids: [8]i32 = undefined;
+        var pred_ids: [16]i32 = undefined;
         if (sample_params) |p| {
-            var pos_u32: [8]u32 = undefined;
+            var pos_u32: [16]u32 = undefined;
             for (0..L) |r| pos_u32[r] = @intCast(@max(positions[r], 0));
             const eff_top_k: i32 = if (p.top_k > 0 and p.top_k <= 64) @intCast(p.top_k) else 64;
             const eff_top_p: f32 = if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0;
@@ -858,8 +865,8 @@ pub const Qwen4NativeRunner = struct {
         }
 
         // Lossless acceptance walk along the verified branching tree (greedy or exact sampled).
-        var accepted_path: [8]i32 = undefined;
-        var accepted_in_toks: [8]u32 = undefined;
+        var accepted_path: [16]i32 = undefined;
+        var accepted_in_toks: [16]u32 = undefined;
         var acc_len: usize = 0;
         const cap_out = @min(out_tokens.len, L);
         var cur: i32 = 0;
@@ -910,7 +917,7 @@ pub const Qwen4NativeRunner = struct {
         }
 
         // Advance PLE history for accepted input tokens along the winning path.
-        var acc_rows: [8 * 16]i64 = undefined;
+        var acc_rows: [16 * 16]i64 = undefined;
         self.states.ple.history.hashTokens(
             accepted_in_toks[0..acc_len],
             &self.weights.ple.table_store.mults,
@@ -1421,7 +1428,7 @@ pub const Qwen4NativeRunner = struct {
                 const r = pctx.runner;
                 const len = pctx.ids.len;
                 const n_h = r.weights.ple.table_store.heads.len;
-                var ple_rows_buf: [8 * 16]i64 = undefined;
+                var ple_rows_buf: [16 * 16]i64 = undefined;
                 pctx.hist.hashTokensTree(
                     pctx.ids,
                     pctx.rp,

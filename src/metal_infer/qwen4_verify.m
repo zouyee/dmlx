@@ -1934,7 +1934,8 @@ int qwen4_native_verify_tree(
 
         if (!inp->skip_argmax) {
             uint32_t nb = (uint32_t)e->n_lm_blocks;
-            [enc setComputePipelineState:e->p_lm_s1];
+            const BOOL use_m16 = (S > 8u && e->p_lm_s1_m16 != nil);
+            [enc setComputePipelineState:(use_m16 ? e->p_lm_s1_m16 : e->p_lm_s1)];
             [enc setBuffer:e->b_mixed offset:0 atIndex:0];
             [enc setBuffer:e->lm_head.w.buf offset:e->lm_head.w.offset atIndex:1];
             [enc setBuffer:e->lm_head.scales.buf offset:e->lm_head.scales.offset atIndex:2];
@@ -1943,7 +1944,8 @@ int qwen4_native_verify_tree(
             [enc setBuffer:e->b_lm_idx offset:0 atIndex:5];
             [enc setBytes:&S length:sizeof(uint32_t) atIndex:6];
             [enc setBytes:&nb length:sizeof(uint32_t) atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake((S + 7u) >> 3u, nb, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            const NSUInteger m_tiles = use_m16 ? ((S + 15u) >> 4u) : ((S + 7u) >> 3u);
+            [enc dispatchThreadgroups:MTLSizeMake(m_tiles, nb, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             Q4_BARRIER(enc);
 
             [enc setComputePipelineState:e->p_lm_s2];
