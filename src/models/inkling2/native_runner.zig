@@ -1350,7 +1350,8 @@ pub const Inkling2NativeRunner = struct {
             };
             const max_ch: usize = if (cur_pos < 2048) 4 else 2;
             const draft_temp: f32 = if (sample_params) |p| p.temperature else 0.0;
-            var tree = try df2.draftTreeSampled(anchor_tok, round_nodes, max_ch, @intCast(cur_pos), draft_temp, round_seed);
+            const draft_top_p: f32 = if (sample_params) |p| (if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0) else 1.0;
+            var tree = try df2.draftTreeSampled(anchor_tok, round_nodes, max_ch, @intCast(cur_pos), draft_temp, draft_top_p, round_seed);
             defer tree.deinit();
             n_draft = @min(tree.tokens.len, 7);
             for (0..n_draft) |i| {

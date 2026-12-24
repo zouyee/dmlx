@@ -284,10 +284,36 @@ pub const Qwen4NativeRunner = struct {
         self.allocator.destroy(self);
     }
 
+    fn findSystemTurnBoundary(tokens: []const u32) ?usize {
+        // Qwen4 chat template begins every turn with `<|im_start|>system\n...<|im_end|>\n`
+        // followed by `<|im_start|>user\n`. Checkpointing right after that leading header
+        // allows subsequent requests sharing the same system prompt to reuse GDN + KV state.
+        const IM_START: u32 = 248045;
+        const IM_END: u32 = 248046;
+        if (tokens.len < 12 or tokens[0] != IM_START) return null;
+        var im_end_idx: ?usize = null;
+        const scan_end = @min(tokens.len, @as(usize, 8192));
+        for (1..scan_end) |i| {
+            if (tokens[i] == IM_END) {
+                im_end_idx = i;
+                break;
+            }
+        }
+        const ie = im_end_idx orelse return null;
+        if (ie + 2 >= tokens.len) return null;
+        const nl_tok = tokens[ie + 1];
+        var boundary = ie + 2;
+        if (boundary + 3 < tokens.len and tokens[boundary] == IM_START and tokens[boundary + 2] == nl_tok) {
+            boundary += 3;
+        }
+        if (boundary < 8 or boundary + 4 > tokens.len) return null;
+        return boundary;
+    }
+
     fn flushPendingPrefixSave(self: *Qwen4NativeRunner) void {
         if (!self.pending_prefix_save) return;
         self.pending_prefix_save = false;
-        if (self.active_tokens.items.len < 32) return;
+        if (self.active_tokens.items.len < 8) return;
         if (self.df2) |d| @import("../../metal_infer/dflash2_native.zig").dflash2_native_sync(d.eng);
         self.prefix_store.save(
             self.active_tokens.items,
@@ -393,7 +419,7 @@ pub const Qwen4NativeRunner = struct {
 
     fn ensureTailCapsSynced(self: *Qwen4NativeRunner, states: *state_mod.Qwen4NativeStates, extra_rows: i32) !void {
         if (states.needsTailGrow(extra_rows)) {
-            qwen4_nv.qwen4_native_sync(self.eng);
+            qwen4_nv.qwen4_native_sync_kv(self.eng);
         }
         try states.ensureAllTailCaps(extra_rows);
     }
@@ -501,15 +527,27 @@ pub const Qwen4NativeRunner = struct {
         var last_hidden_bf16: ?[*]const u16 = null;
         var last_gpu_argmax: i32 = -1;
 
+        const sys_checkpoint: usize = blk_sys: {
+            if (is_new_prompt and run_tokens.len == tokens.len) {
+                if (findSystemTurnBoundary(tokens)) |cp| {
+                    if (self.df2 == null or (run_tokens.len - cp) < Qwen4NativeDFlash2.ring_capacity) {
+                        break :blk_sys cp;
+                    }
+                }
+            }
+            break :blk_sys 0;
+        };
         const prefill_chunk = runtime_config.prefillChunkSizeForMoe(256).chunk_tokens;
         if (run_tokens.len >= qwen4_ane_mod.min_rows) self.ensureAne();
         while (pos_off < run_tokens.len) {
             const start_pos: i32 = if (n_full > 0) self.states.full[0].offset else 0;
             const use_qsa_chunk = (n_full > 0 and self.qsa_n_complete[0] > btopk);
             const max_c: usize = @min(prefill_chunk, if (use_qsa_chunk) MAX_CHUNK_QSA else MAX_CHUNK_DENSE);
-            const chunk_len = @min(max_c, run_tokens.len - pos_off);
+            const stop_at = if (pos_off < sys_checkpoint) sys_checkpoint else run_tokens.len;
+            const chunk_len = @min(max_c, stop_at - pos_off);
             const chunk = run_tokens[pos_off .. pos_off + chunk_len];
             const is_last = (pos_off + chunk_len == run_tokens.len);
+            const is_sys_cp = (sys_checkpoint > 0 and pos_off + chunk_len == sys_checkpoint);
 
             try self.weights.dequantizeEmbedRows(chunk, self.embed_scratch[0 .. chunk_len * h]);
 
@@ -615,6 +653,23 @@ pub const Qwen4NativeRunner = struct {
                 if (pout.full_raw_k[fi]) |raw_ptr| {
                     self.appendQsaRawK(fi, @ptrCast(@alignCast(raw_ptr)), chunk_len);
                 }
+            }
+
+            if (is_sys_cp) {
+                if (self.df2) |d| @import("../../metal_infer/dflash2_native.zig").dflash2_native_sync(d.eng);
+                self.prefix_store.save(
+                    tokens[0..sys_checkpoint],
+                    &self.states,
+                    self.eng,
+                    &self.qsa_pending,
+                    &self.qsa_pending_len,
+                    &self.qsa_n_complete,
+                    self.df2,
+                    null,
+                    null,
+                ) catch |err| {
+                    std.log.warn("[qwen4_native] system-boundary prefix save failed: {}", .{err});
+                };
             }
 
             if (is_last) {
@@ -737,7 +792,8 @@ pub const Qwen4NativeRunner = struct {
             const cur_pos: i32 = if (self.states.full.len > 0) self.states.full[0].offset else 0;
             const max_ch: usize = if (cur_pos < 2048) 4 else 2;
             const draft_temp: f32 = if (sample_params) |p| p.temperature else 0.0;
-            var tree = try df2.draftTreeSampled(anchor_tok, round_nodes, max_ch, @intCast(cur_pos), draft_temp, round_seed);
+            const draft_top_p: f32 = if (sample_params) |p| (if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0) else 1.0;
+            var tree = try df2.draftTreeSampled(anchor_tok, round_nodes, max_ch, @intCast(cur_pos), draft_temp, draft_top_p, round_seed);
             defer tree.deinit();
             n_draft = @min(tree.tokens.len, 7);
             for (0..n_draft) |i| {
@@ -1202,6 +1258,14 @@ pub const Qwen4NativeRunner = struct {
         if (total_S > MAX_CHUNK_DENSE) {
             for (0..B) |i| out_tokens[i] = try self.prefillSlot(slots[i], prompts[i]);
             return;
+        }
+        // Preserve prefix cache hits (exact prompt or system-turn checkpoint) instead of
+        // resetting and re-prefilling all tokens from scratch in the batched path.
+        for (prompts) |p| {
+            if (self.prefix_store.findBestMatch(p, self.df2 != null, true, false) != null) {
+                for (0..B) |i| out_tokens[i] = try self.prefillSlot(slots[i], prompts[i]);
+                return;
+            }
         }
 
         qwen4_nv.qwen4_native_sync(self.eng);

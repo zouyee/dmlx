@@ -29,6 +29,9 @@ struct DmlxPrefillGemm {
     id<MTLComputePipelineState> pso_bf16_mpp_bf16;
     id<MTLComputePipelineState> pso_q4_g64_f16_mpp;
     id<MTLComputePipelineState> pso_q4_g64_bf16_mpp;
+    id<MTLComputePipelineState> pso_q4_g64_sg2_48x32_bf16;
+    id<MTLComputePipelineState> pso_q4_g64_sg2_64x32_bf16;
+    id<MTLComputePipelineState> pso_hc_up_mix_q4_g64_mpp;
     id<MTLComputePipelineState> pso_gather_q4_g64;
     float *sme_x_f32;
     size_t sme_x_cap;
@@ -87,6 +90,9 @@ static DmlxPrefillGemm *dmlx_prefill_gemm_create_impl(DmlxMetalRuntime *rt, id<M
         id<MTLComputePipelineState> pso_bf16_mpp_bf16 = nil;
         id<MTLComputePipelineState> pso_q4_g64_f16_mpp = nil;
         id<MTLComputePipelineState> pso_q4_g64_bf16_mpp = nil;
+        id<MTLComputePipelineState> pso_q4_g64_sg2_48x32_bf16 = nil;
+        id<MTLComputePipelineState> pso_q4_g64_sg2_64x32_bf16 = nil;
+        id<MTLComputePipelineState> pso_hc_up_mix_q4_g64_mpp = nil;
         const int mpp_allowed = dmlx_runtime_metal_mpp_enabled ? dmlx_runtime_metal_mpp_enabled() : 1;
         if (mpp_allowed) {
             if (@available(macOS 26.0, *)) {
@@ -109,6 +115,12 @@ static DmlxPrefillGemm *dmlx_prefill_gemm_create_impl(DmlxMetalRuntime *rt, id<M
                     if (p_q4) pso_q4_g64_f16_mpp = p_q4;
                     id<MTLComputePipelineState> p_q4_bf16 = dmlx_make_pso(dev, mpp_lib, "dmlx_prefill_gemm_q4_g64_bf16_mpp", "metal_prefill_gemm_mpp");
                     if (p_q4_bf16) pso_q4_g64_bf16_mpp = p_q4_bf16;
+                    id<MTLComputePipelineState> p_sg2_48 = dmlx_make_pso(dev, mpp_lib, "dmlx_prefill_gemm_q4_g64_sg2_48x32_bf16", "metal_prefill_gemm_mpp");
+                    if (p_sg2_48) pso_q4_g64_sg2_48x32_bf16 = p_sg2_48;
+                    id<MTLComputePipelineState> p_sg2_64 = dmlx_make_pso(dev, mpp_lib, "dmlx_prefill_gemm_q4_g64_sg2_64x32_bf16", "metal_prefill_gemm_mpp");
+                    if (p_sg2_64) pso_q4_g64_sg2_64x32_bf16 = p_sg2_64;
+                    id<MTLComputePipelineState> p_hc_up = dmlx_make_pso(dev, mpp_lib, "dmlx_prefill_hc_up_mix_q4_g64_mpp", "metal_prefill_gemm_mpp");
+                    if (p_hc_up) pso_hc_up_mix_q4_g64_mpp = p_hc_up;
                 } else if (mpp_err) {
                     fprintf(stderr, "[metal_prefill_gemm] Metal 4 MPP compile failed: %s\n",
                             [[mpp_err localizedDescription] UTF8String]);
@@ -128,6 +140,9 @@ static DmlxPrefillGemm *dmlx_prefill_gemm_create_impl(DmlxMetalRuntime *rt, id<M
         g->pso_bf16_mpp_bf16 = pso_bf16_mpp_bf16;
         g->pso_q4_g64_f16_mpp = pso_q4_g64_f16_mpp;
         g->pso_q4_g64_bf16_mpp = pso_q4_g64_bf16_mpp;
+        g->pso_q4_g64_sg2_48x32_bf16 = pso_q4_g64_sg2_48x32_bf16;
+        g->pso_q4_g64_sg2_64x32_bf16 = pso_q4_g64_sg2_64x32_bf16;
+        g->pso_hc_up_mix_q4_g64_mpp = pso_hc_up_mix_q4_g64_mpp;
         g->pso_gather_q4_g64 = pso_gather;
         return g;
     }
@@ -155,6 +170,9 @@ void dmlx_prefill_gemm_destroy(DmlxPrefillGemm *g) {
     if (!g) return;
     @autoreleasepool {
         g->pso_gather_q4_g64 = nil;
+        g->pso_hc_up_mix_q4_g64_mpp = nil;
+        g->pso_q4_g64_sg2_64x32_bf16 = nil;
+        g->pso_q4_g64_sg2_48x32_bf16 = nil;
         g->pso_q4_g64_bf16_mpp = nil;
         g->pso_q4_g64_f16_mpp = nil;
         g->pso_bf16_mpp_bf16 = nil;
@@ -175,6 +193,8 @@ static int encode_q4_g64_pso_strided(
     id<MTLComputePipelineState> pso,
     NSUInteger tg_threads,
     uint32_t tile_bm,
+    uint32_t tile_bn,
+    int allow_x_pad,
     void *mtl_compute_enc,
     void *x_buf, size_t x_off,
     void *w_buf, size_t w_off,
@@ -188,15 +208,19 @@ static int encode_q4_g64_pso_strided(
     if (!pso || !mtl_compute_enc || !x_buf || !w_buf || !s_buf || !b_buf || !y_buf) return -1;
     if (M == 0 || N == 0 || K == 0 || (K & 63u) != 0) return -2;
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_compute_enc;
-    DmlxQmmParamsHost p = { M, N, K, out_is_f32 ? 1u : 0u, y_stride ? y_stride : N };
+    id<MTLBuffer> x_mtl = (__bridge id<MTLBuffer>)x_buf;
+    const uint32_t pad_m = ((M + tile_bm - 1u) / tile_bm) * tile_bm;
+    const uint32_t x_pad_flag = (allow_x_pad &&
+        ((size_t)[x_mtl length] >= x_off + (size_t)pad_m * (size_t)K * 2u)) ? 2u : 0u;
+    DmlxQmmParamsHost p = { M, N, K, (out_is_f32 ? 1u : 0u) | x_pad_flag, y_stride ? y_stride : N };
     [enc setComputePipelineState:pso];
-    [enc setBuffer:(__bridge id<MTLBuffer>)x_buf offset:x_off atIndex:0];
+    [enc setBuffer:x_mtl offset:x_off atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)w_buf offset:w_off atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)s_buf offset:s_off atIndex:2];
     [enc setBuffer:(__bridge id<MTLBuffer>)b_buf offset:b_off atIndex:3];
     [enc setBuffer:(__bridge id<MTLBuffer>)y_buf offset:y_off atIndex:4];
     [enc setBytes:&p length:sizeof(p) atIndex:5];
-    MTLSize grid = MTLSizeMake((N + 63u) / 64u, (M + tile_bm - 1u) / tile_bm, 1);
+    MTLSize grid = MTLSizeMake((N + tile_bn - 1u) / tile_bn, (M + tile_bm - 1u) / tile_bm, 1);
     MTLSize tg = MTLSizeMake(tg_threads, 1, 1);
     [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
     return 0;
@@ -228,10 +252,27 @@ int dmlx_prefill_gemm_encode_q4_g64_strided(
     const int mpp_ok = dmlx_sg1_mpp_enabled() && (g->pso_q4_g64_bf16_mpp != nil) &&
         ((uint64_t)M * (uint64_t)K <= (uint64_t)INT32_MAX) &&
         ((uint64_t)M * (uint64_t)eff_stride <= (uint64_t)INT32_MAX);
+    if (mpp_ok && !out_is_f32 && M >= 33u && M <= 127u && x_buf != NULL) {
+        const uint32_t sg2_bm = (M <= 48u) ? 48u : 64u;
+        id<MTLComputePipelineState> sg2_pso = (M <= 48u)
+            ? g->pso_q4_g64_sg2_48x32_bf16
+            : g->pso_q4_g64_sg2_64x32_bf16;
+        const uint32_t pad_m = ((M + sg2_bm - 1u) / sg2_bm) * sg2_bm;
+        id<MTLBuffer> x_mtl = (__bridge id<MTLBuffer>)x_buf;
+        if (sg2_pso != nil && ((size_t)[x_mtl length] >= x_off + (size_t)pad_m * (size_t)K * 2u)) {
+            return encode_q4_g64_pso_strided(
+                sg2_pso, 64u, sg2_bm, 32u, 1,
+                mtl_compute_enc, x_buf, x_off, w_buf, w_off, s_buf, s_off, b_buf, b_off, y_buf, y_off,
+                M, N, K, eff_stride, 0
+            );
+        }
+    }
     return encode_q4_g64_pso_strided(
         mpp_ok ? g->pso_q4_g64_bf16_mpp : g->pso_q4_g64,
         mpp_ok ? 64u : 128u,
         mpp_ok ? 32u : 64u,
+        64u,
+        mpp_ok ? 1 : 0,
         mtl_compute_enc, x_buf, x_off, w_buf, w_off, s_buf, s_off, b_buf, b_off, y_buf, y_off,
         M, N, K, eff_stride, out_is_f32
     );
@@ -254,6 +295,40 @@ int dmlx_prefill_gemm_encode_q4_g64(
     );
 }
 
+int dmlx_prefill_gemm_encode_hc_up_mix_q4_g64(
+    DmlxPrefillGemm *g,
+    void *mtl_compute_enc,
+    void *x_buf, size_t x_off,
+    void *w_buf, size_t w_off,
+    void *s_buf, size_t s_off,
+    void *b_buf, size_t b_off,
+    void *normed_buf, size_t normed_off,
+    void *y_buf, size_t y_off,
+    uint32_t M, uint32_t N, uint32_t K
+) {
+    if (!g || !mtl_compute_enc || !x_buf || !w_buf || !s_buf || !b_buf || !normed_buf || !y_buf) return -1;
+    if (!dmlx_sg1_mpp_enabled() || !g->pso_hc_up_mix_q4_g64_mpp) return -3;
+    if (M == 0 || N == 0 || (N & 3u) != 0 || K == 0 || (K & 63u) != 0) return -2;
+    if ((uint64_t)M * (uint64_t)K > (uint64_t)INT32_MAX) return -3;
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_compute_enc;
+    id<MTLBuffer> x_mtl = (__bridge id<MTLBuffer>)x_buf;
+    const uint32_t pad_m = ((M + 31u) / 32u) * 32u;
+    const uint32_t x_pad_flag = ((size_t)[x_mtl length] >= x_off + (size_t)pad_m * (size_t)K * 2u) ? 2u : 0u;
+    DmlxQmmParamsHost p = { M, N, K, x_pad_flag, N >> 2u };
+    [enc setComputePipelineState:g->pso_hc_up_mix_q4_g64_mpp];
+    [enc setBuffer:x_mtl offset:x_off atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)w_buf offset:w_off atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)s_buf offset:s_off atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)b_buf offset:b_off atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)normed_buf offset:normed_off atIndex:4];
+    [enc setBuffer:(__bridge id<MTLBuffer>)y_buf offset:y_off atIndex:5];
+    [enc setBytes:&p length:sizeof(p) atIndex:6];
+    const uint32_t hidden = N >> 2u;
+    MTLSize grid = MTLSizeMake((hidden + 15u) / 16u, (M + 31u) / 32u, 1);
+    [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    return 0;
+}
+
 int dmlx_prefill_gemm_encode_q4_g64_f16(
     DmlxPrefillGemm *g,
     void *mtl_compute_enc,
@@ -273,6 +348,8 @@ int dmlx_prefill_gemm_encode_q4_g64_f16(
         mpp_ok ? g->pso_q4_g64_f16_mpp : g->pso_q4_g64_f16,
         mpp_ok ? 64u : 128u,
         mpp_ok ? 32u : 64u,
+        64u,
+        mpp_ok ? 1 : 0,
         mtl_compute_enc, x_buf, x_off, w_buf, w_off, s_buf, s_off, b_buf, b_off, y_buf, y_off,
         M, N, K, N, out_is_f32
     );

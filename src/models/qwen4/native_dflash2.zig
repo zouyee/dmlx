@@ -637,7 +637,7 @@ pub const Qwen4NativeDFlash2 = struct {
     }
 
     pub fn draftTreeWithBranching(self: *Qwen4NativeDFlash2, anchor: u32, max_nodes: usize, max_children: usize) !draft_tree.DraftTree {
-        return self.draftTreeSampled(anchor, max_nodes, max_children, self.ring_fed, 0.0, 0);
+        return self.draftTreeSampled(anchor, max_nodes, max_children, self.ring_fed, 0.0, 1.0, 0);
     }
 
     pub fn draftTreeSampled(
@@ -647,6 +647,7 @@ pub const Qwen4NativeDFlash2 = struct {
         max_children: usize,
         anchor_pos: i64,
         temperature: f32,
+        top_p: f32,
         seed: u64,
     ) !draft_tree.DraftTree {
         if (self.subset_split > 0 and anchor >= @as(u32, @intCast(self.subset_split)) and anchor < @as(u32, @intCast(self.vocab_trail))) {
@@ -704,6 +705,7 @@ pub const Qwen4NativeDFlash2 = struct {
             eff_max_nodes,
             max_children,
             temperature,
+            top_p,
             seed,
             eff_min_lp,
         );

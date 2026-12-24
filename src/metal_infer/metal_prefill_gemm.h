@@ -54,6 +54,20 @@ int dmlx_prefill_gemm_encode_q4_g64_f16(
     int32_t out_is_f32
 );
 
+// Fused Hyper-Connection up_proj + sigmoid * normed + 4-stream mix via SG1 MPP.
+// Returns 0 if encoded, non-zero if MPP PSO is unavailable (caller falls back).
+int dmlx_prefill_gemm_encode_hc_up_mix_q4_g64(
+    DmlxPrefillGemm *g,
+    void *mtl_compute_enc,
+    void *x_buf, size_t x_off,
+    void *w_buf, size_t w_off,
+    void *s_buf, size_t s_off,
+    void *b_buf, size_t b_off,
+    void *normed_buf, size_t normed_off,
+    void *y_buf, size_t y_off,
+    uint32_t M, uint32_t N, uint32_t K
+);
+
 int dmlx_prefill_gemm_encode_bf16(
     DmlxPrefillGemm *g,
     void *mtl_compute_enc,

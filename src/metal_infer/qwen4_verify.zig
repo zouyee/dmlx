@@ -158,6 +158,7 @@ pub extern "c" fn qwen4_native_create(desc: *const Qwen4ModelDesc) ?*Qwen4Native
 pub extern "c" fn qwen4_native_destroy(eng: ?*Qwen4NativeEngine) void;
 pub extern "c" fn qwen4_native_configure_kv_quant(eng: ?*Qwen4NativeEngine, bits: i32, max_seq: i32) c_int;
 pub extern "c" fn qwen4_native_sync(eng: ?*Qwen4NativeEngine) void;
+pub extern "c" fn qwen4_native_sync_kv(eng: ?*Qwen4NativeEngine) void;
 pub extern "c" fn qwen4_native_qsa_block_k_ptr(eng: *Qwen4NativeEngine, fi: i32) ?*anyopaque;
 pub extern "c" fn qwen4_native_verify_tree(
     eng: *Qwen4NativeEngine,

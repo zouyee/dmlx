@@ -141,7 +141,7 @@ pub const NativePrefixStore = struct {
         first_token_id: ?u32,
         last_hidden_bf16: ?[*]const u16,
     ) !void {
-        if (tokens.len < 32 or tokens.len > MAX_SNAP_TOKENS) return;
+        if (tokens.len < 8 or tokens.len > MAX_SNAP_TOKENS) return;
         if (states.full.len == 0) return;
         const offset = states.full[0].offset;
         if (offset != @as(i32, @intCast(tokens.len))) return;

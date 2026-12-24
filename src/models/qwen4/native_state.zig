@@ -119,7 +119,7 @@ pub const NativeFullAttnState = struct {
         const need = cur_tail + extra_rows;
         if (need <= self.tail_cap and !self.k_cache.isEmpty()) return false;
 
-        var new_cap: i32 = if (self.tail_cap > 0) self.tail_cap else 256;
+        var new_cap: i32 = if (self.tail_cap > 0) self.tail_cap else 1024;
         while (new_cap < need) new_cap *= 2;
         // Align to 64 tokens for clean Metal slab boundaries.
         new_cap = @intCast(std.mem.alignForward(usize, @intCast(new_cap), 64));
@@ -313,16 +313,16 @@ test "Qwen4NativeStates alloc, grow, resetAsync, and SharedPrefixBuf refcounting
 
     try std.testing.expect(fa.needsTailGrow(32));
     try std.testing.expect(try fa.ensureTailCap(&rt, 32));
-    try std.testing.expectEqual(@as(i32, 256), fa.tail_cap);
+    try std.testing.expectEqual(@as(i32, 1024), fa.tail_cap);
     try std.testing.expect(!fa.needsTailGrow(32));
     const epoch_after_init = fa.state_epoch;
     @memset(fa.k_cache.bytes(), 0x33);
     fa.offset = 16;
 
     // Grow tail cap preserving existing rows
-    try std.testing.expect(fa.needsTailGrow(300));
-    try std.testing.expect(try fa.ensureTailCap(&rt, 300));
-    try std.testing.expectEqual(@as(i32, 512), fa.tail_cap);
+    try std.testing.expect(fa.needsTailGrow(1100));
+    try std.testing.expect(try fa.ensureTailCap(&rt, 1100));
+    try std.testing.expectEqual(@as(i32, 2048), fa.tail_cap);
     try std.testing.expect(fa.state_epoch != epoch_after_init);
     try std.testing.expectEqual(@as(u8, 0x33), fa.k_cache.bytes()[0]);
 

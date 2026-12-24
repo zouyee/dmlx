@@ -289,6 +289,8 @@ int qwen4_native_commit_tree_batch(
     int32_t batch_size);
 
 void qwen4_native_sync(Qwen4NativeEngine *eng);
+// Waits for in-flight GPU work touching KV slabs without flushing deferred GDN SSM replay.
+void qwen4_native_sync_kv(Qwen4NativeEngine *eng);
 void qwen4_native_attach_ane(Qwen4NativeEngine *eng, void *ane_qkvz, void *ane_out, void *ane_sh);
 
 // Returns CPU-writable shared pointer to QSA block_k slab [16384, 128] bf16 for FullAttn layer fi.

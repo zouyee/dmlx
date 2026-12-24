@@ -176,6 +176,7 @@ fn buildRawTreeDirect(
     max_nodes: usize,
     children: usize,
     temperature: f32,
+    top_p: f32,
     seed: u64,
 ) !RawDirectTree {
     if (R > 256 or K > 64 or max_nodes > 32 or anchor_tok >= vocab_size) {
@@ -225,6 +226,7 @@ fn buildRawTreeDirect(
             max_ch: usize,
             base_val: f32,
             inv_t: f32,
+            nuc_p: f32,
             ew: f32,
             nw: f32,
             t_soft: f32,
@@ -293,6 +295,29 @@ fn buildRawTreeDirect(
                     second_det = det;
                 }
             }
+            var in_nuc = [_]bool{true} ** 64;
+            if (is_sampled and nuc_p > 0.0 and nuc_p < 1.0) {
+                var ord: [64]usize = undefined;
+                for (0..k_n) |k| ord[k] = k;
+                for (1..k_n) |i| {
+                    const key = ord[i];
+                    const kv = det_scores[key];
+                    var j = i;
+                    while (j > 0 and det_scores[ord[j - 1]] < kv) : (j -= 1) {
+                        ord[j] = ord[j - 1];
+                    }
+                    ord[j] = key;
+                }
+                var sum_e: f32 = 0.0;
+                for (0..k_n) |k| sum_e += @exp(det_scores[k] - max_det);
+                const inv_sum = 1.0 / @max(sum_e, 1e-30);
+                var prev_cum: f32 = 0.0;
+                for (0..k_n) |i| {
+                    const idx = ord[i];
+                    in_nuc[idx] = (prev_cum <= nuc_p);
+                    prev_cum += @exp(det_scores[idx] - max_det) * inv_sum;
+                }
+            }
             var noisy_scores: [64]f32 = undefined;
             var max_noisy: f32 = -std.math.inf(f32);
             var second_noisy: f32 = -std.math.inf(f32);
@@ -300,7 +325,11 @@ fn buildRawTreeDirect(
             for (0..k_n) |k| {
                 var raw = det_scores[k];
                 if (is_sampled and d < 16) {
-                    if (raw >= max_det - 5.0) raw += nw_eff * n_rows[d][k];
+                    if (in_nuc[k]) {
+                        if (raw >= max_det - 5.0) raw += nw_eff * n_rows[d][k];
+                    } else {
+                        raw -= 6.0;
+                    }
                 }
                 noisy_scores[k] = raw;
                 if (raw > max_noisy) {
@@ -377,6 +406,7 @@ fn buildRawTreeDirect(
         root_ch,
         0.0,
         inv_temp,
+        top_p,
         edge_w,
         noise_w,
         tau,
@@ -425,6 +455,7 @@ fn buildRawTreeDirect(
                 children,
                 it.value,
                 inv_temp,
+                top_p,
                 edge_w,
                 noise_w,
                 tau,
@@ -543,6 +574,7 @@ pub fn selectTreeBestFirstHostDirect(
         max_nodes,
         children,
         temperature,
+        1.0,
         seed,
         -std.math.inf(f32),
     );
@@ -568,6 +600,7 @@ pub fn selectTreeBestFirstHostDirectPruned(
     max_nodes: usize,
     children: usize,
     temperature: f32,
+    top_p: f32,
     seed: u64,
     min_cum_log_prob: f32,
 ) !DraftTree {
@@ -587,6 +620,7 @@ pub fn selectTreeBestFirstHostDirectPruned(
         max_nodes,
         children,
         temperature,
+        top_p,
         seed,
     );
     var keep = raw.n;
