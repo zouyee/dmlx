@@ -1308,6 +1308,8 @@ pub const Inkling2NativeRunner = struct {
         const prof = std.c.getenv("DMLX_INK2_SPEC_PROFILE") != null;
         const t0 = if (prof) std.c.mach_absolute_time() else 0;
 
+        const round_seed: u64 = if (sample_params) |p| p.rand.int(u64) else 0;
+        const cur_pos: i32 = self.visits[0].cache_len;
         var draft_toks: [7]u32 = undefined;
         var draft_pars: [7]i32 = undefined;
         var n_draft: usize = self.spec.queryBypass(&draft_toks, &draft_pars);
@@ -1328,17 +1330,15 @@ pub const Inkling2NativeRunner = struct {
                 }
                 return 1;
             };
-            // Inkling2's 48-visit x 128-expert MoE (~3.98 MB/expert) has a steep
-            // unique-expert bandwidth curve; cap default DFlash2 tree budget at 4
-            // nodes (L=5) unless overridden via DMLX_DF2_TREE_NODES.
-            const df2_cap: usize = blk_cap: {
+            const round_nodes: usize = blk_cap: {
                 if (std.c.getenv("DMLX_DF2_TREE_NODES")) |raw| {
                     break :blk_cap @max(@as(usize, 1), @min(std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 4, 7));
                 }
                 break :blk_cap 4;
             };
-            const round_nodes = self.spec.pickDraftNodesWithCal(self.spec.calibrationPtr(), 1, 2, df2_cap, df2_cap);
-            var tree = try df2.draftTreeWithBranching(anchor_tok, round_nodes, 2);
+            const max_ch: usize = if (cur_pos < 2048) 4 else 2;
+            const draft_temp: f32 = if (sample_params) |p| p.temperature else 0.0;
+            var tree = try df2.draftTreeSampled(anchor_tok, round_nodes, max_ch, @intCast(cur_pos), draft_temp, round_seed);
             defer tree.deinit();
             n_draft = @min(tree.tokens.len, 7);
             for (0..n_draft) |i| {
@@ -1365,12 +1365,16 @@ pub const Inkling2NativeRunner = struct {
         const L: usize = @min(1 + n_draft, 8);
         var verify_ids: [8]u32 = undefined;
         var parents: [8]i32 = undefined;
+        var depths: [8]i32 = undefined;
         verify_ids[0] = anchor_tok;
         parents[0] = -1;
+        depths[0] = 0;
         for (0..L - 1) |i| {
             verify_ids[i + 1] = draft_toks[i];
             // `DraftTree.parents` excludes anchor (-1 => anchor at row 0, k >= 0 => row k + 1).
-            parents[i + 1] = draft_pars[i] + 1;
+            const pr: i32 = draft_pars[i] + 1;
+            parents[i + 1] = pr;
+            depths[i + 1] = depths[@intCast(pr)] + 1;
         }
 
         var need_sync = false;
@@ -1409,7 +1413,8 @@ pub const Inkling2NativeRunner = struct {
             const pred: u32 = if (sample_params) |p| blk_s: {
                 const lb = logits_base orelse return error.Inkling2NativeVerifyFailed;
                 const row = lb[cur_row * vocab .. (cur_row + 1) * vocab];
-                break :blk_s native_spec.verifySampledToken(row, null, p.temperature, p.top_k, p.top_p, p.rand).token;
+                const pos_u64: u64 = @intCast(@max(cur_pos + depths[cur_row], 0));
+                break :blk_s native_spec.verifySampledTokenKeyed(row, p.temperature, p.top_k, p.top_p, round_seed, pos_u64);
             } else @intCast(vout.argmax_ids[cur_row]);
             out_tokens[acc_len] = pred;
             acc_len += 1;

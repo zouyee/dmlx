@@ -17,6 +17,7 @@ const std = @import("std");
 const dual_sam_mod = @import("../../engine/dual_sam.zig");
 const mtp_ctrl = @import("../../engine/mtp_depth_controller.zig");
 const metrics_mod = @import("../../server/metrics.zig");
+const draft_tree_mod = @import("draft_tree.zig");
 pub const native_cal = @import("native_calibration.zig");
 
 pub const DualSam = dual_sam_mod.DualSam;
@@ -402,6 +403,92 @@ pub const SampledTokenResult = struct {
 ///
 /// Given a deterministic (1-hot) proposal `draft_tok` and target distribution `p`
 /// (defined by `temperature`, `top_k`, `top_p`):
+/// Exact target-distribution sampler using keyed Gumbel-Max (`draft_tree.keyedGumbel`)
+/// so host-side verification couples bit-for-bit with `selectTreeBestFirstHostDirect`.
+pub fn verifySampledTokenKeyed(
+    logits: []const f32,
+    temperature: f32,
+    top_k_raw: usize,
+    top_p: f32,
+    seed: u64,
+    pos: u64,
+) u32 {
+    if (logits.len == 0) return 0;
+    const inv_t: f32 = 1.0 / @max(temperature, 1e-6);
+    const k_lim: usize = @min(logits.len, if (top_k_raw > 0 and top_k_raw <= 256) top_k_raw else 64);
+
+    var top_vals: [256]f32 = .{-std.math.inf(f32)} ** 256;
+    var top_ids: [256]u32 = .{0} ** 256;
+    var min_val: f32 = -std.math.inf(f32);
+    var min_idx: usize = 0;
+
+    for (logits, 0..) |v, idx| {
+        if (v > min_val) {
+            top_vals[min_idx] = v;
+            top_ids[min_idx] = @intCast(idx);
+            min_val = top_vals[0];
+            min_idx = 0;
+            for (1..k_lim) |j| {
+                if (top_vals[j] < min_val) {
+                    min_val = top_vals[j];
+                    min_idx = j;
+                }
+            }
+        }
+    }
+
+    for (1..k_lim) |i| {
+        const key_v = top_vals[i];
+        const key_id = top_ids[i];
+        var j = i;
+        while (j > 0 and top_vals[j - 1] < key_v) : (j -= 1) {
+            top_vals[j] = top_vals[j - 1];
+            top_ids[j] = top_ids[j - 1];
+        }
+        top_vals[j] = key_v;
+        top_ids[j] = key_id;
+    }
+
+    const max_v = top_vals[0];
+    var probs: [256]f32 = undefined;
+    var sum: f32 = 0.0;
+    for (0..k_lim) |i| {
+        const p = @exp((top_vals[i] - max_v) * inv_t);
+        probs[i] = p;
+        sum += p;
+    }
+    if (sum <= 0.0 or !std.math.isFinite(sum)) return top_ids[0];
+
+    var eff_len: usize = k_lim;
+    if (top_p > 0.0 and top_p < 1.0) {
+        var cum: f32 = 0.0;
+        for (0..k_lim) |i| {
+            cum += probs[i] / sum;
+            if (cum >= top_p) {
+                eff_len = i + 1;
+                break;
+            }
+        }
+    }
+
+    var eff_sum: f32 = 0.0;
+    for (0..eff_len) |i| eff_sum += probs[i];
+    if (eff_sum <= 0.0 or !std.math.isFinite(eff_sum)) return top_ids[0];
+    const log_eff_sum = @log(eff_sum);
+
+    var best_s: f32 = -std.math.inf(f32);
+    var best_tok: u32 = top_ids[0];
+    for (0..eff_len) |i| {
+        const lp = (top_vals[i] - max_v) * inv_t - log_eff_sum;
+        const g = lp + draft_tree_mod.keyedGumbel(seed, pos, top_ids[i]);
+        if (g > best_s) {
+            best_s = g;
+            best_tok = top_ids[i];
+        }
+    }
+    return best_tok;
+}
+
 /// - Accepts `draft_tok` with exact probability `p(draft_tok)`.
 /// - On reject, samples from the exact residual `p_res(x) = p(x) / (1 - p(draft_tok))` for `x != draft_tok`.
 /// - When `draft_tok == null` (bonus position or plain decode), samples directly from `p`.
