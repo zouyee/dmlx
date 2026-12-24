@@ -148,6 +148,7 @@ Track every shared optimization here so new models and follow-up campaigns do no
 | Wide Copy Window (`W=16`, `DualSam >= 12`) | Yes (`332 tok/s` edit) | Yes (`MAX_L=16` sg16 + FlashAttn) | Yes (`DualSam == 15`, `~180–198 tok/s` copy) | Yes | `NativeSpecPlanner.queryWideBypass` + `NativeBatchOps` `[][16]u32` |
 | Coupled Keyed Gumbel-Max Sampled Drafting | Yes | DSpine independent path | Yes | Pending (greedy tree only) | `draft_tree.zig` + `verifySampledTokenKeyed` |
 | BF16 GDN SSM State (FP32 inner recurrence) | Yes (30 layers) | Yes (48 layers) | N/A (no GDN) | N/A (no GDN) | `qwen4_verify.m` / `qwen38_verify.m` |
+| Single-CB GPU-Chained Accept + Commit | Yes (`332 tok/s` edit) | Yes (`76.6 tok/s` code) | Yes (`60.7 tok/s` text) | Pending | `q4_tree_accept_gpu` / `q38_tree_accept_gpu` / `ink2_tree_accept_gpu` |
 | Native Continuous Batching (`NativeBatchOps`) | Yes (`B<=4`) | Yes (`B<=2`) | Yes (`B<=4`) | Yes (`B<=2`) | `src/generation.zig` + `src/engine/engine_loop.zig` |
 
 ---
@@ -161,3 +162,4 @@ Measured boundaries on Apple M4 Pro (48 GB, 273 GB/s). Keep these constraints un
 3. **Keep Inkling-2-Mini DFlash2 at Q8 (`draft_bits=8`) with `L=5, max_ch=4`**: Quantizing Inkling-2-Mini's DFlash2 drafter to Q4 drops `code_t0` by `-17%` (`72.53 -> 60.09 tok/s`).
 4. **Do not use 3+1 Bit-Plane Branch-and-Bound `lm_head` on 4-bit weights**: On 4-bit Qwen4 `lm_head`, 3+1 pruning skips `99.89%` of rows (`268/248,320`) with exact parity, but unaligned 3-bit two-load/shift unpacking in the MMA inner loop costs more than the 25% bandwidth saved (`-3.8%` net). Bit-plane `lm_head` pruning only pays off on 6-bit or 8-bit `lm_head` weights.
 5. **Keep `gemm64` prefill thresholds above short-prompt crossover (`S >= 128` for QMM / `S >= 256` for HC/router)**: Lowering `gemm64` or `p_full_dense_sdpa_split_mma` (`old_kv >= 256`) thresholds regresses short-prompt TTFT and decode (`-3.9%`).
+6. **Keep DFlash2 `min_draft_prob` disabled on Qwen4 and Muse-Glimmer-30B (enable `0.10` only on Inkling-2-Mini)**: On Inkling-2-Mini (52 loop visits, linear MoE verify cost), `min_draft_prob=0.10` improves `text_t0` by `+1.7%–2.4%` (`parity=True`). On Muse-Glimmer-30B, `0.10` over-prunes to 1–2 tokens and drops `code_t0` from `45.44` to `21.32 tok/s` (`-53%`) and `text_t0` from `29.94` to `19.65 tok/s` (`-34%`).

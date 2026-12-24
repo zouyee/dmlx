@@ -1056,6 +1056,7 @@ pub const Qwen38NativeRunner = struct {
             .attn_states = &attn_views,
             .quest_resolve_cb = null,
             .quest_resolve_ctx = null,
+            .gpu_commit_cap_out = if (sample_params == null) @intCast(@min(out_tokens.len, L)) else 0,
         };
         var vout: q38_nv.Qwen38VerifyOutputs = undefined;
         if (q38_nv.qwen38_native_verify_tree(self.eng, &vinp, &vout) != 0) {
@@ -1084,21 +1085,30 @@ pub const Qwen38NativeRunner = struct {
 
         var accepted_path: [16]i32 = undefined;
         var acc_len: usize = 0;
-        const cap_out = @min(out_tokens.len, L);
-        var cur_row: usize = 0;
-        while (acc_len < cap_out) {
-            accepted_path[acc_len] = @intCast(cur_row);
-            const pred: u32 = @intCast(@max(pred_ids[cur_row], 0));
-            out_tokens[acc_len] = pred;
-            acc_len += 1;
-            var next_row: ?usize = null;
-            for (cur_row + 1..L) |r| {
-                if (parents[r] == @as(i32, @intCast(cur_row)) and verify_ids[r] == pred) {
-                    next_row = r;
-                    break;
-                }
+        if (vout.gpu_committed != 0 and vout.acc_len >= 1) {
+            acc_len = @min(@as(usize, @intCast(vout.acc_len)), @min(out_tokens.len, L));
+            for (0..acc_len) |i| {
+                const row_i: usize = @intCast(vout.accepted_path[i]);
+                accepted_path[i] = vout.accepted_path[i];
+                out_tokens[i] = @intCast(@max(pred_ids[row_i], 0));
             }
-            cur_row = next_row orelse break;
+        } else {
+            const cap_out = @min(out_tokens.len, L);
+            var cur_row: usize = 0;
+            while (acc_len < cap_out) {
+                accepted_path[acc_len] = @intCast(cur_row);
+                const pred: u32 = @intCast(@max(pred_ids[cur_row], 0));
+                out_tokens[acc_len] = pred;
+                acc_len += 1;
+                var next_row: ?usize = null;
+                for (cur_row + 1..L) |r| {
+                    if (parents[r] == @as(i32, @intCast(cur_row)) and verify_ids[r] == pred) {
+                        next_row = r;
+                        break;
+                    }
+                }
+                cur_row = next_row orelse break;
+            }
         }
 
         if (self.dspine) |ds| {
@@ -1106,8 +1116,10 @@ pub const Qwen38NativeRunner = struct {
                 try ds.observeTap(tp, @intCast(L), accepted_path[0..acc_len]);
             }
         }
-        if (q38_nv.qwen38_native_commit_tree(self.eng, &accepted_path, @intCast(acc_len), &gdn_views, &attn_views) != 0) {
-            return error.Qwen38NativeCommitFailed;
+        if (vout.gpu_committed == 0) {
+            if (q38_nv.qwen38_native_commit_tree(self.eng, &accepted_path, @intCast(acc_len), &gdn_views, &attn_views) != 0) {
+                return error.Qwen38NativeCommitFailed;
+            }
         }
         for (&self.attn_states) |*s| s.offset += @intCast(acc_len);
         try self.active_tokens.appendSlice(self.allocator, verify_ids[0..acc_len]);

@@ -168,6 +168,7 @@ typedef struct {
     int32_t L;                 // 1..8
     int32_t compute_argmax;    // 1 = compute greedy argmax[L] inside same CB
     const Ink2VisitStateView *visits; // [48] in logical visit order
+    int32_t gpu_commit_cap_out; // >0 with compute_argmax=1 => fuse GPU accept + conv/KV commit
 } Ink2VerifyInputs;
 
 typedef struct {
@@ -176,6 +177,9 @@ typedef struct {
     void *tap_bf16;        // [L, num_taps * H] bf16 (concatenated on last dim)
     int32_t argmax_ids[16]; // valid when compute_argmax == 1
     double gpu_ms;
+    int32_t gpu_committed;    // 1 if GPU already ran accept + conv/KV commit in verify CB
+    int32_t acc_len;          // valid when gpu_committed == 1
+    int32_t accepted_path[16]; // valid when gpu_committed == 1
 } Ink2VerifyOutputs;
 
 typedef struct Ink2NativeEngine Ink2NativeEngine;

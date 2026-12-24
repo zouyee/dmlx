@@ -147,6 +147,10 @@ typedef struct {
     id<MTLComputePipelineState> p_commit_conv;
     id<MTLComputePipelineState> p_commit_kv;
     id<MTLComputePipelineState> p_commit_kv_affine8_g64;
+    id<MTLComputePipelineState> p_tree_accept_gpu;
+    id<MTLComputePipelineState> p_commit_conv_gpu;
+    id<MTLComputePipelineState> p_commit_kv_gpu;
+    id<MTLComputePipelineState> p_commit_kv_affine8_g64_gpu;
     id<MTLComputePipelineState> p_argmax_part;
     id<MTLComputePipelineState> p_argmax_reduce;
     id<MTLComputePipelineState> p_sample_part;
@@ -270,6 +274,9 @@ typedef struct {
     id<MTLBuffer> buf_tree_prm[MAX_BATCH_SLOTS]; // [2 * MAX_L] u32 (depths[8], anc_masks[8])
     id<MTLBuffer> buf_tau;                       // [MAX_L] f32
     id<MTLBuffer> buf_path[MAX_BATCH_SLOTS];     // [MAX_L] i32
+    id<MTLBuffer> buf_verify_ids;                // [MAX_L] u32
+    id<MTLBuffer> buf_verify_parents;            // [MAX_L] i32
+    id<MTLBuffer> buf_acc_meta;                  // [1] u32: acc_len
     id<MTLCommandBuffer> pending_commit_cb;
     int32_t last_n_slots;
     int32_t last_slot_L[MAX_BATCH_SLOTS];
@@ -525,6 +532,10 @@ Ink2NativeEngine *inkling2_native_create(const Ink2ModelDesc *desc) {
         eng->p_commit_conv = make_pso(dev, lib, @"ink2_commit_conv");
         eng->p_commit_kv = make_pso(dev, lib, @"ink2_commit_kv");
         eng->p_commit_kv_affine8_g64 = make_pso(dev, lib, @"ink2_commit_kv_affine8_g64");
+        eng->p_tree_accept_gpu = make_pso(dev, lib, @"ink2_tree_accept_gpu");
+        eng->p_commit_conv_gpu = make_pso(dev, lib, @"ink2_commit_conv_gpu");
+        eng->p_commit_kv_gpu = make_pso(dev, lib, @"ink2_commit_kv_gpu");
+        eng->p_commit_kv_affine8_g64_gpu = make_pso(dev, lib, @"ink2_commit_kv_affine8_g64_gpu");
         eng->p_argmax_part = make_pso(dev, lib, @"dmlx_argmax_part_f32");
         eng->p_argmax_reduce = make_pso(dev, lib, @"dmlx_argmax_reduce");
         eng->p_sample_part = make_pso(dev, lib, @"dmlx_sample_topk_part_f32");
@@ -661,6 +672,9 @@ Ink2NativeEngine *inkling2_native_create(const Ink2ModelDesc *desc) {
             eng->buf_tree_prm[s] = [dev newBufferWithLength:2 * MAX_L * 4 options:shared];
             eng->buf_path[s] = [dev newBufferWithLength:MAX_L * 4 options:shared];
         }
+        eng->buf_verify_ids = [dev newBufferWithLength:MAX_L * 4 options:shared];
+        eng->buf_verify_parents = [dev newBufferWithLength:MAX_L * 4 options:shared];
+        eng->buf_acc_meta = [dev newBufferWithLength:4 options:shared];
 
         eng->buf_final_half = [dev newBufferWithLength:MAX_L * H * 2 options:shared];
         eng->buf_final_bf16 = [dev newBufferWithLength:MAX_L * H * 2 options:shared];
@@ -1847,6 +1861,7 @@ static int inkling2_native_verify_tree_batch_impl(
     const Ink2BatchSlotInput *slots,
     int32_t n_slots,
     int32_t compute_argmax,
+    int32_t gpu_commit_cap_out,
     Ink2VerifyOutputs *out
 ) {
     if (!eng_ptr || !out || !slots || n_slots <= 0 || n_slots > MAX_BATCH_SLOTS) return -1;
@@ -1873,6 +1888,19 @@ static int inkling2_native_verify_tree_batch_impl(
         }
 
         // 1. CPU gather of L embedding rows + per-slot tree geometry & tau (~2 us)
+        const bool fuse_gpu_commit = (
+            n_slots == 1 &&
+            compute_argmax != 0 &&
+            gpu_commit_cap_out > 0 &&
+            eng->p_tree_accept_gpu != nil &&
+            eng->p_commit_conv_gpu != nil &&
+            eng->p_commit_kv_gpu != nil &&
+            eng->p_commit_kv_affine8_g64_gpu != nil
+        );
+        if (fuse_gpu_commit) {
+            memcpy([eng->buf_verify_ids contents], slots[0].token_ids, (size_t)slot_L[0] * sizeof(uint32_t));
+            memcpy([eng->buf_verify_parents contents], slots[0].parents, (size_t)slot_L[0] * sizeof(int32_t));
+        }
         float *tau_dst = (float *)[eng->buf_tau contents];
         for (int s = 0; s < n_slots; ++s) {
             fill_tree_slot_meta(eng, slots[s].token_ids, slots[s].parents, slot_L[s], slot_row_off[s],
@@ -2068,6 +2096,82 @@ static int inkling2_native_verify_tree_batch_impl(
                     threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             }
         }
+        if (fuse_gpu_commit) {
+            VT_BARRIER(enc);
+            uint32_t aprm[2] = { (uint32_t)slot_L[0], (uint32_t)gpu_commit_cap_out };
+            [enc setComputePipelineState:eng->p_tree_accept_gpu];
+            [enc setBuffer:eng->buf_argmax offset:0 atIndex:0];
+            [enc setBuffer:eng->buf_verify_ids offset:0 atIndex:1];
+            [enc setBuffer:eng->buf_verify_parents offset:0 atIndex:2];
+            [enc setBuffer:eng->buf_path[0] offset:0 atIndex:3];
+            [enc setBuffer:eng->buf_acc_meta offset:0 atIndex:4];
+            [enc setBytes:aprm length:sizeof(aprm) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            VT_BARRIER(enc);
+
+            const uint32_t dims[4] = { 1024u, 1024u, (uint32_t)eng->H, (uint32_t)eng->H };
+            for (int v = 0; v < eng->num_visits; ++v) {
+                Ink2VisitTape *tp = &eng->tape[v];
+                const Ink2VisitStateView *vs = &slot_visits[0][v];
+                Ink2CachedBufSlice *cw = eng->conv_wrap[0][v];
+                Ink2CachedBufSlice *kw = &eng->k_wrap[0][v];
+                Ink2CachedBufSlice *vw = &eng->v_wrap[0][v];
+                [enc setComputePipelineState:eng->p_commit_conv_gpu];
+                for (int s = 0; s < 4; ++s) {
+                    Ink2BufSlice cst = wrap_cached(eng->dev, &cw[s], vs->conv_ptr[s], vs->conv_nbytes[s]);
+                    if (!cst.buf) continue;
+                    uint32_t c_dim = dims[s];
+                    [enc setBuffer:cst.buf offset:cst.offset atIndex:0];
+                    [enc setBuffer:tp->conv_in[s] offset:0 atIndex:1];
+                    [enc setBuffer:eng->buf_path[0] offset:0 atIndex:2];
+                    [enc setBytes:&c_dim length:sizeof(c_dim) atIndex:3];
+                    [enc setBuffer:eng->buf_acc_meta offset:0 atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((dims[s] + 255) / 256), 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                Ink2BufSlice ck = wrap_cached(eng->dev, kw, vs->k_slab_ptr, vs->slab_nbytes);
+                Ink2BufSlice cv = wrap_cached(eng->dev, vw, vs->v_slab_ptr, vs->slab_nbytes);
+                if (ck.buf && cv.buf) {
+                    const int32_t tail_len = vs->cache_len - (vs->prefix_len > 0 ? vs->prefix_len : 0);
+                    uint32_t prm[4] = {
+                        (uint32_t)eng->hd, (uint32_t)slot_L[0], (uint32_t)vs->cache_cap, (uint32_t)tail_len
+                    };
+                    if (vs->is_affine8 && vs->k_scales_ptr && vs->k_biases_ptr && vs->v_scales_ptr && vs->v_biases_ptr) {
+                        Ink2BufSlice ks_b = wrap_cached(eng->dev, &eng->ks_wrap[0][v], vs->k_scales_ptr, vs->sb_nbytes);
+                        Ink2BufSlice kb_b = wrap_cached(eng->dev, &eng->kb_wrap[0][v], vs->k_biases_ptr, vs->sb_nbytes);
+                        Ink2BufSlice vs_b = wrap_cached(eng->dev, &eng->vs_wrap[0][v], vs->v_scales_ptr, vs->sb_nbytes);
+                        Ink2BufSlice vb_b = wrap_cached(eng->dev, &eng->vb_wrap[0][v], vs->v_biases_ptr, vs->sb_nbytes);
+                        if (ks_b.buf && kb_b.buf && vs_b.buf && vb_b.buf) {
+                            [enc setComputePipelineState:eng->p_commit_kv_affine8_g64_gpu];
+                            [enc setBuffer:ck.buf offset:ck.offset atIndex:0];
+                            [enc setBuffer:ks_b.buf offset:ks_b.offset atIndex:1];
+                            [enc setBuffer:kb_b.buf offset:kb_b.offset atIndex:2];
+                            [enc setBuffer:cv.buf offset:cv.offset atIndex:3];
+                            [enc setBuffer:vs_b.buf offset:vs_b.offset atIndex:4];
+                            [enc setBuffer:vb_b.buf offset:vb_b.offset atIndex:5];
+                            [enc setBuffer:tp->tk offset:0 atIndex:6];
+                            [enc setBuffer:tp->tv offset:0 atIndex:7];
+                            [enc setBuffer:eng->buf_path[0] offset:0 atIndex:8];
+                            [enc setBytes:prm length:sizeof(prm) atIndex:9];
+                            [enc setBuffer:eng->buf_acc_meta offset:0 atIndex:10];
+                            [enc dispatchThreadgroups:MTLSizeMake(2, (NSUInteger)eng->nkv, 1)
+                                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        }
+                    } else {
+                        [enc setComputePipelineState:eng->p_commit_kv_gpu];
+                        [enc setBuffer:ck.buf offset:ck.offset atIndex:0];
+                        [enc setBuffer:cv.buf offset:cv.offset atIndex:1];
+                        [enc setBuffer:tp->tk offset:0 atIndex:2];
+                        [enc setBuffer:tp->tv offset:0 atIndex:3];
+                        [enc setBuffer:eng->buf_path[0] offset:0 atIndex:4];
+                        [enc setBytes:prm length:sizeof(prm) atIndex:5];
+                        [enc setBuffer:eng->buf_acc_meta offset:0 atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((eng->hd + 127) / 128), (NSUInteger)eng->nkv, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                }
+            }
+        }
         #undef VT_BARRIER
 
         [enc endEncoding];
@@ -2092,6 +2196,16 @@ static int inkling2_native_verify_tree_batch_impl(
         if (compute_argmax) {
             memcpy(out->argmax_ids, [eng->buf_argmax contents], (size_t)L * sizeof(int32_t));
         }
+        out->gpu_committed = 0;
+        out->acc_len = 0;
+        if (fuse_gpu_commit) {
+            const uint32_t al = ((const uint32_t *)[eng->buf_acc_meta contents])[0];
+            if (al >= 1u && al <= (uint32_t)slot_L[0]) {
+                memcpy(out->accepted_path, [eng->buf_path[0] contents], (size_t)al * sizeof(int32_t));
+                out->acc_len = (int32_t)al;
+                out->gpu_committed = 1;
+            }
+        }
         return 0;
     }
 }
@@ -2103,7 +2217,7 @@ int inkling2_native_verify_tree(
 ) {
     if (!in) return -1;
     Ink2BatchSlotInput s0 = { in->token_ids, in->parents, in->L, in->visits };
-    return inkling2_native_verify_tree_batch_impl(eng_ptr, &s0, 1, in->compute_argmax, out);
+    return inkling2_native_verify_tree_batch_impl(eng_ptr, &s0, 1, in->compute_argmax, in->gpu_commit_cap_out, out);
 }
 
 int inkling2_native_verify_tree_pair(
@@ -2116,7 +2230,7 @@ int inkling2_native_verify_tree_pair(
         { in->token_ids_a, in->parents_a, in->L_a, in->visits_a },
         { in->token_ids_b, in->parents_b, in->L_b, in->visits_b },
     };
-    return inkling2_native_verify_tree_batch_impl(eng_ptr, s, 2, in->compute_argmax, out);
+    return inkling2_native_verify_tree_batch_impl(eng_ptr, s, 2, in->compute_argmax, 0, out);
 }
 
 int inkling2_native_verify_tree_batch(
@@ -2125,7 +2239,7 @@ int inkling2_native_verify_tree_batch(
     Ink2VerifyOutputs *out
 ) {
     if (!in) return -1;
-    return inkling2_native_verify_tree_batch_impl(eng_ptr, in->slots, in->num_slots, in->compute_argmax, out);
+    return inkling2_native_verify_tree_batch_impl(eng_ptr, in->slots, in->num_slots, in->compute_argmax, 0, out);
 }
 
 int inkling2_native_sample_logits(

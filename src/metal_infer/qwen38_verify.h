@@ -135,6 +135,7 @@ typedef struct {
     const Qwen38AttnStateView *attn_states; // [16] in layer order
     Qwen38QuestResolveFn quest_resolve_cb;  // NULL when no cold SSD blocks
     void *quest_resolve_ctx;
+    int32_t gpu_commit_cap_out;   // >0 with compute_argmax=1 => fuse GPU accept + conv/KV commit
 } Qwen38VerifyInputs;
 
 typedef struct {
@@ -143,6 +144,9 @@ typedef struct {
     void *tap_bf16;          // [L, 5*H] bf16 (tapped layers concatenated on last dim)
     int32_t argmax_ids[16];  // valid when compute_argmax == 1
     double gpu_ms;           // GPU command buffer wall time
+    int32_t gpu_committed;   // 1 if GPU already ran accept + conv/KV commit in verify CB
+    int32_t acc_len;         // valid when gpu_committed == 1
+    int32_t accepted_path[16]; // valid when gpu_committed == 1
 } Qwen38VerifyOutputs;
 
 typedef struct Qwen38NativeEngine Qwen38NativeEngine;

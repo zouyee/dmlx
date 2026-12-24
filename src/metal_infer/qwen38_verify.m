@@ -118,6 +118,9 @@ typedef struct {
     id<MTLComputePipelineState> p_sdpa_combine;
     id<MTLComputePipelineState> p_attn_out_gate;
     id<MTLComputePipelineState> p_attn_kv_compact;
+    id<MTLComputePipelineState> p_tree_accept_gpu;
+    id<MTLComputePipelineState> p_gdn_commit_conv_gpu;
+    id<MTLComputePipelineState> p_attn_kv_compact_gpu;
     id<MTLComputePipelineState> p_attn_q_rope_wht;
     id<MTLComputePipelineState> p_attn_kv_rope_write_q8;
     id<MTLComputePipelineState> p_sdpa_verify_q8;
@@ -217,7 +220,9 @@ typedef struct {
     LayerBufs layers[MAX_LAYERS];
 
     // Static scratch buffers (shared unified memory, zero per-round alloc)
-    id<MTLBuffer> buf_ids;         // [8] u32
+    id<MTLBuffer> buf_ids;         // [MAX_L] u32
+    id<MTLBuffer> buf_parents;     // [MAX_L] i32
+    id<MTLBuffer> buf_acc_meta;    // [2] u32: acc_len, is_seq
     id<MTLBuffer> buf_h;           // [8, 5120] bf16
     id<MTLBuffer> buf_normed;      // [8, 5120] bf16
     id<MTLBuffer> buf_branch;      // [8, 5120] bf16
@@ -530,6 +535,9 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     eng->p_sdpa_combine     = make_pso(dev, lib, "q38_sdpa_verify_combine");
     eng->p_attn_out_gate    = make_pso(dev, lib, "q38_attn_out_gate");
     eng->p_attn_kv_compact  = make_pso(dev, lib, "q38_attn_kv_compact");
+    eng->p_tree_accept_gpu  = make_pso(dev, lib, "q38_tree_accept_gpu");
+    eng->p_gdn_commit_conv_gpu = make_pso(dev, lib, "q38_gdn_commit_conv_gpu");
+    eng->p_attn_kv_compact_gpu = make_pso(dev, lib, "q38_attn_kv_compact_gpu");
     eng->p_attn_q_rope_wht  = make_pso(dev, lib, "q38_attn_q_norm_rope_wht");
     eng->p_attn_kv_rope_write_q8 = make_pso(dev, lib, "q38_attn_kv_norm_rope_write_q8");
     eng->p_sdpa_verify_q8   = make_pso(dev, lib, "q38_sdpa_verify_q8");
@@ -643,6 +651,8 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
     // Allocate static scratch buffers (~140 MB total, 0 per-round alloc)
     MTLResourceOptions sh = MTLResourceStorageModeShared;
     eng->buf_ids         = [dev newBufferWithLength:MAX_L * sizeof(uint32_t) options:sh];
+    eng->buf_parents     = [dev newBufferWithLength:MAX_L * sizeof(int32_t) options:sh];
+    eng->buf_acc_meta    = [dev newBufferWithLength:2 * sizeof(uint32_t) options:sh];
     eng->buf_h           = [dev newBufferWithLength:MAX_L * eng->H * 2 options:sh];
     eng->buf_normed      = [dev newBufferWithLength:MAX_L * eng->H * 2 options:sh];
     eng->buf_branch      = [dev newBufferWithLength:MAX_L * eng->H * 2 options:sh];
@@ -990,6 +1000,18 @@ static int qwen38_verify_tree_impl(
         flush_deferred_gdn_ssm(eng, def_consumed, false);
         const int def_bank = eng->deferred_gdn_bank;
         const int cur_bank = (matched_a >= 0 || matched_b >= 0) ? (1 - def_bank) : eng->gdn_tape_bank;
+        const bool fuse_gpu_commit = (
+            in_b == NULL &&
+            in->compute_argmax != 0 &&
+            in->gpu_commit_cap_out > 0 &&
+            eng->p_tree_accept_gpu != nil &&
+            eng->p_gdn_commit_conv_gpu != nil &&
+            eng->p_attn_kv_compact_gpu != nil
+        );
+        if (fuse_gpu_commit) {
+            memcpy([eng->buf_ids contents], in->token_ids, (size_t)L_a * sizeof(uint32_t));
+            memcpy([eng->buf_parents contents], in->parents, (size_t)L_a * sizeof(int32_t));
+        }
         uint16_t *h_dst = (uint16_t *)[eng->buf_h contents];
         for (int32_t l = 0; l < L_a; ++l) {
             uint32_t tid = in->token_ids[l];
@@ -1731,6 +1753,49 @@ static int qwen38_verify_tree_impl(
             }
         }
 
+        if (fuse_gpu_commit) {
+            BARRIER();
+            uint32_t aprm[2] = { (uint32_t)L_a, (uint32_t)in->gpu_commit_cap_out };
+            [enc setComputePipelineState:eng->p_tree_accept_gpu];
+            [enc setBuffer:eng->buf_argmax offset:0 atIndex:0];
+            [enc setBuffer:eng->buf_ids offset:0 atIndex:1];
+            [enc setBuffer:eng->buf_parents offset:0 atIndex:2];
+            [enc setBuffer:eng->buf_path offset:0 atIndex:3];
+            [enc setBuffer:eng->buf_deferred_path[0] offset:0 atIndex:4];
+            [enc setBuffer:eng->buf_acc_meta offset:0 atIndex:5];
+            [enc setBytes:aprm length:sizeof(aprm) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            BARRIER();
+
+            for (int g = 0; g < eng->num_gdn; ++g) {
+                const Qwen38GdnStateView *gs = &in->gdn_states[g];
+                GdnTapeSlot *tape = &eng->gdn_tape[g];
+                BufSlice conv_st = wrap_cached(eng->dev, &eng->gdn_conv_wrap[g], gs->conv_state_ptr, gs->conv_nbytes);
+                [enc setComputePipelineState:eng->p_gdn_commit_conv_gpu];
+                [enc setBuffer:conv_st.buf offset:conv_st.offset atIndex:0];
+                [enc setBuffer:tape->qkv_lin offset:0 atIndex:1];
+                [enc setBuffer:eng->buf_path offset:0 atIndex:2];
+                [enc setBuffer:eng->buf_acc_meta offset:0 atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(10240, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            int attn_cnt = 0;
+            for (int i = 0; i < eng->num_layers; ++i) if (eng->layers[i].is_attn) attn_cnt++;
+            for (int a = 0; a < attn_cnt; ++a) {
+                const Qwen38AttnStateView *as = &in->attn_states[a];
+                if (as->paged_arena_ptr != NULL) continue;
+                BufSlice k_slab = wrap_cached(eng->dev, &eng->attn_k_wrap[a], as->k_slab_ptr, as->slab_nbytes);
+                BufSlice v_slab = wrap_cached(eng->dev, &eng->attn_v_wrap[a], as->v_slab_ptr, as->slab_nbytes);
+                uint32_t cp[2] = { (uint32_t)(as->old_kv_len - as->prefix_len), (uint32_t)as->kv_cap };
+                [enc setComputePipelineState:eng->p_attn_kv_compact_gpu];
+                [enc setBuffer:k_slab.buf offset:k_slab.offset atIndex:0];
+                [enc setBuffer:v_slab.buf offset:v_slab.offset atIndex:1];
+                [enc setBuffer:eng->buf_path offset:0 atIndex:2];
+                [enc setBytes:cp length:sizeof(cp) atIndex:3];
+                [enc setBuffer:eng->buf_acc_meta offset:0 atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(256, 4, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            }
+        }
+
         [enc endEncoding];
         if (dmlx_commit_and_wait(cb, "qwen38_verify_tree") != 0) return -1;
         uint64_t t1 = mach_absolute_time();
@@ -1757,6 +1822,52 @@ static int qwen38_verify_tree_impl(
         static mach_timebase_info_data_t tb = {0, 0};
         if (tb.denom == 0) mach_timebase_info(&tb);
         out->gpu_ms = (double)(t1 - t0) * (double)tb.numer / (double)tb.denom / 1e6;
+        out->gpu_committed = 0;
+        out->acc_len = 0;
+        if (fuse_gpu_commit) {
+            const uint32_t *meta = (const uint32_t *)[eng->buf_acc_meta contents];
+            const uint32_t al = meta[0];
+            const uint32_t is_seq = meta[1];
+            if (al >= 1u && al <= (uint32_t)L_a) {
+                memcpy(out->accepted_path, [eng->buf_path contents], (size_t)al * sizeof(int32_t));
+                out->acc_len = (int32_t)al;
+                out->gpu_committed = 1;
+                eng->deferred_gdn_bank = cur_bank;
+                eng->deferred_gdn[0].valid = (eng->num_gdn > 0) ? 1 : 0;
+                eng->deferred_gdn[0].path_len = (int32_t)al;
+                eng->deferred_gdn[0].row_off = 0;
+                for (int g = 0; g < eng->num_gdn; ++g) {
+                    eng->deferred_gdn[0].ssm_ptrs[g] = in->gdn_states[g].ssm_state_ptr;
+                    eng->deferred_gdn[0].ssm_nbytes[g] = in->gdn_states[g].ssm_nbytes;
+                }
+                if (eng->kv_q8[0].enabled) {
+                    int attn_cnt = 0;
+                    for (int i = 0; i < eng->num_layers; ++i) if (eng->layers[i].is_attn) attn_cnt++;
+                    if (is_seq) {
+                        for (int a = 0; a < attn_cnt; ++a) {
+                            const Qwen38AttnStateView *as = &in->attn_states[a];
+                            if (as->paged_arena_ptr != NULL) continue;
+                            if (as->old_kv_len + (int32_t)al <= eng->kv_q8[0].kv_cap) {
+                                eng->kv_q8[0].layers[a].synced_len = as->old_kv_len + (int32_t)al;
+                            }
+                        }
+                    } else {
+                        id<MTLCommandBuffer> q8cb = [eng->queue commandBuffer];
+                        id<MTLComputeCommandEncoder> q8enc = [q8cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                        for (int a = 0; a < attn_cnt; ++a) {
+                            const Qwen38AttnStateView *as = &in->attn_states[a];
+                            if (as->paged_arena_ptr != NULL) continue;
+                            if (as->old_kv_len + (int32_t)al <= eng->kv_q8[0].kv_cap) {
+                                dmlx_kv_hadamard_bank_compact_layer(&eng->kv_q8[0], q8enc, NULL, a, as->old_kv_len, eng->buf_path, (int32_t)al);
+                            }
+                        }
+                        [q8enc endEncoding];
+                        [q8cb commit];
+                        eng->pending_commit_cb = q8cb;
+                    }
+                }
+            }
+        }
         out->logits_bf16 = [eng->buf_logits contents];
         out->hidden_bf16 = [eng->buf_h contents];
         out->tap_bf16 = [eng->buf_tap contents];

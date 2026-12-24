@@ -125,6 +125,7 @@ pub const Qwen38VerifyInputs = extern struct {
     attn_states: [*]const Qwen38AttnStateView,
     quest_resolve_cb: ?Qwen38QuestResolveFn = null,
     quest_resolve_ctx: ?*anyopaque = null,
+    gpu_commit_cap_out: i32 = 0,
 };
 
 pub const Qwen38VerifyOutputs = extern struct {
@@ -133,6 +134,9 @@ pub const Qwen38VerifyOutputs = extern struct {
     tap_bf16: ?*anyopaque,
     argmax_ids: [16]i32,
     gpu_ms: f64,
+    gpu_committed: i32 = 0,
+    acc_len: i32 = 0,
+    accepted_path: [16]i32 = .{0} ** 16,
 };
 
 pub const Qwen38NativeEngine = opaque {};

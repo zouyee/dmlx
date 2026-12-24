@@ -1407,6 +1407,7 @@ pub const Inkling2NativeRunner = struct {
             .L = @intCast(L),
             .compute_argmax = if (sample_params == null) 1 else 0,
             .visits = &vviews,
+            .gpu_commit_cap_out = if (sample_params == null) @intCast(@min(out_tokens.len, L)) else 0,
         };
         var vout: ink2_nv.Ink2VerifyOutputs = undefined;
         if (ink2_nv.inkling2_native_verify_tree(self.eng, &vinp, &vout) != 0) {
@@ -1418,26 +1419,35 @@ pub const Inkling2NativeRunner = struct {
         const logits_base: ?[*]const f32 = if (vout.logits_f32) |ptr| @ptrCast(@alignCast(ptr)) else null;
         var accepted_path: [16]i32 = undefined;
         var acc_len: usize = 0;
-        const cap_out = @min(out_tokens.len, L);
-        var cur_row: usize = 0;
-        while (acc_len < cap_out) {
-            accepted_path[acc_len] = @intCast(cur_row);
-            const pred: u32 = if (sample_params) |p| blk_s: {
-                const lb = logits_base orelse return error.Inkling2NativeVerifyFailed;
-                const row = lb[cur_row * vocab .. (cur_row + 1) * vocab];
-                const pos_u64: u64 = @intCast(@max(cur_pos + depths[cur_row], 0));
-                break :blk_s native_spec.verifySampledTokenKeyed(row, p.temperature, p.top_k, p.top_p, round_seed, pos_u64);
-            } else @intCast(vout.argmax_ids[cur_row]);
-            out_tokens[acc_len] = pred;
-            acc_len += 1;
-            var next_row: ?usize = null;
-            for (cur_row + 1..L) |r| {
-                if (parents[r] == @as(i32, @intCast(cur_row)) and verify_ids[r] == pred) {
-                    next_row = r;
-                    break;
-                }
+        if (vout.gpu_committed != 0 and vout.acc_len >= 1) {
+            acc_len = @min(@as(usize, @intCast(vout.acc_len)), @min(out_tokens.len, L));
+            for (0..acc_len) |i| {
+                const row_i: usize = @intCast(vout.accepted_path[i]);
+                accepted_path[i] = vout.accepted_path[i];
+                out_tokens[i] = @intCast(@max(vout.argmax_ids[row_i], 0));
             }
-            cur_row = next_row orelse break;
+        } else {
+            const cap_out = @min(out_tokens.len, L);
+            var cur_row: usize = 0;
+            while (acc_len < cap_out) {
+                accepted_path[acc_len] = @intCast(cur_row);
+                const pred: u32 = if (sample_params) |p| blk_s: {
+                    const lb = logits_base orelse return error.Inkling2NativeVerifyFailed;
+                    const row = lb[cur_row * vocab .. (cur_row + 1) * vocab];
+                    const pos_u64: u64 = @intCast(@max(cur_pos + depths[cur_row], 0));
+                    break :blk_s native_spec.verifySampledTokenKeyed(row, p.temperature, p.top_k, p.top_p, round_seed, pos_u64);
+                } else @intCast(vout.argmax_ids[cur_row]);
+                out_tokens[acc_len] = pred;
+                acc_len += 1;
+                var next_row: ?usize = null;
+                for (cur_row + 1..L) |r| {
+                    if (parents[r] == @as(i32, @intCast(cur_row)) and verify_ids[r] == pred) {
+                        next_row = r;
+                        break;
+                    }
+                }
+                cur_row = next_row orelse break;
+            }
         }
 
         // Kick DFlash2 tap observation before commit_tree so the draft ring update
@@ -1447,8 +1457,10 @@ pub const Inkling2NativeRunner = struct {
                 try df2.observeTap(tp, @intCast(L), accepted_path[0..acc_len]);
             }
         }
-        if (ink2_nv.inkling2_native_commit_tree(self.eng, &accepted_path, @intCast(acc_len), &vviews) != 0) {
-            return error.Inkling2NativeCommitFailed;
+        if (vout.gpu_committed == 0) {
+            if (ink2_nv.inkling2_native_commit_tree(self.eng, &accepted_path, @intCast(acc_len), &vviews) != 0) {
+                return error.Inkling2NativeCommitFailed;
+            }
         }
         for (&self.visits) |*v| {
             v.cache_len += @intCast(acc_len);

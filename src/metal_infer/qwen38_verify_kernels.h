@@ -3772,6 +3772,100 @@ kernel void q38_qmm_mpp_bm64_bn64(
         if (rm < p.M && cn < p.N) Y[(size_t)rm * p.N + cn] = bfloat(acc[i]);
     }
 }
+
+// Single-CB GPU-chained greedy accept + conv/KV commit (eliminates verify->commit host gap)
+kernel void q38_tree_accept_gpu(
+    const device int* argmax_ids      [[buffer(0)]],
+    const device uint* verify_ids     [[buffer(1)]],
+    const device int* parents         [[buffer(2)]],
+    device int* acc_path              [[buffer(3)]],
+    device int* deferred_path         [[buffer(4)]],
+    device uint* acc_meta             [[buffer(5)]], // [0]=acc_len, [1]=is_seq
+    constant uint* params             [[buffer(6)]], // [0]=L, [1]=cap_out
+    uint tid                          [[thread_position_in_grid]])
+{
+    if (tid != 0u) return;
+    const uint L = params[0];
+    const uint limit = min(params[1], L);
+    int cur = 0;
+    acc_path[0] = 0;
+    deferred_path[0] = 0;
+    uint al = 1u;
+    uint is_seq = 1u;
+    uint want = (uint)max(argmax_ids[0], 0);
+    while (al < limit) {
+        int found = -1;
+        for (uint c = (uint)cur + 1u; c < L; ++c) {
+            if (parents[c] == cur && verify_ids[c] == want) {
+                found = int(c);
+                break;
+            }
+        }
+        if (found < 0) break;
+        acc_path[al] = found;
+        deferred_path[al] = found;
+        if ((uint)found != al) is_seq = 0u;
+        want = (uint)max(argmax_ids[found], 0);
+        cur = found;
+        al += 1u;
+    }
+    acc_meta[0] = al;
+    acc_meta[1] = is_seq;
+}
+
+kernel void q38_gdn_commit_conv_gpu(
+    device float* conv_state          [[buffer(0)]], // [3, 10240]
+    const device bfloat16_t* qkv      [[buffer(1)]], // [L, 10240]
+    const device int* path            [[buffer(2)]], // [acc_len]
+    const device uint* acc_meta       [[buffer(3)]], // [0]=acc_len
+    uint ch                           [[thread_position_in_grid]])
+{
+    constexpr uint QKV = 10240;
+    if (ch >= QKV) return;
+    const int plen = int(acc_meta[0]);
+    float old0 = conv_state[0 * QKV + ch];
+    float old1 = conv_state[1 * QKV + ch];
+    float old2 = conv_state[2 * QKV + ch];
+    float nw[3];
+    for (int s = 0; s < 3; ++s) {
+        int idx = plen - 3 + s;
+        if (idx < 0) {
+            int oi = 3 + idx;
+            nw[s] = (oi == 0) ? old0 : (oi == 1) ? old1 : old2;
+        } else {
+            nw[s] = float(qkv[uint(path[idx]) * QKV + ch]);
+        }
+    }
+    conv_state[0 * QKV + ch] = nw[0];
+    conv_state[1 * QKV + ch] = nw[1];
+    conv_state[2 * QKV + ch] = nw[2];
+}
+
+kernel void q38_attn_kv_compact_gpu(
+    device bfloat16_t* k_slab         [[buffer(0)]],
+    device bfloat16_t* v_slab         [[buffer(1)]],
+    const device int* path            [[buffer(2)]],
+    constant uint* params             [[buffer(3)]], // [old_len, cap]
+    const device uint* acc_meta       [[buffer(4)]], // [0]=acc_len, [1]=is_seq
+    uint2 gid                         [[thread_position_in_grid]])
+{
+    if (acc_meta[1] != 0u) return;
+    constexpr uint D = 256;
+    const uint d = gid.x;
+    const uint h = gid.y;
+    if (d >= D) return;
+    const uint old_len = params[0];
+    const uint cap = params[1];
+    const uint plen = acc_meta[0];
+    for (uint i = 0; i < plen; ++i) {
+        uint src_row = old_len + uint(path[i]);
+        uint dst_row = old_len + i;
+        if (src_row != dst_row) {
+            k_slab[(h * cap + dst_row) * D + d] = k_slab[(h * cap + src_row) * D + d];
+            v_slab[(h * cap + dst_row) * D + d] = v_slab[(h * cap + src_row) * D + d];
+        }
+    }
+}
 )MSL";
 
 #endif // DMLX_QWEN38_VERIFY_KERNELS_H

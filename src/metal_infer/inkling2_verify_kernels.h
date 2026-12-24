@@ -5731,6 +5731,158 @@ kernel void ink2_pf_commit_kv_affine8_g64(
         v_biases[sbo] = bfloat16_t(vmin);
     }
 }
+
+// Single-CB GPU-chained greedy accept + conv/KV commit (eliminates verify->commit host gap)
+kernel void ink2_tree_accept_gpu(
+    const device int* argmax_ids   [[buffer(0)]],
+    const device uint* verify_ids  [[buffer(1)]],
+    const device int* parents      [[buffer(2)]],
+    device int* acc_path           [[buffer(3)]],
+    device uint* acc_meta          [[buffer(4)]], // [0]=acc_len
+    constant uint* params          [[buffer(5)]], // [0]=L, [1]=cap_out
+    uint tid                       [[thread_position_in_grid]])
+{
+    if (tid != 0u) return;
+    const uint L = params[0];
+    const uint limit = min(params[1], L);
+    int cur = 0;
+    acc_path[0] = 0;
+    uint al = 1u;
+    uint want = (uint)max(argmax_ids[0], 0);
+    while (al < limit) {
+        int found = -1;
+        for (uint c = (uint)cur + 1u; c < L; ++c) {
+            if (parents[c] == cur && verify_ids[c] == want) {
+                found = int(c);
+                break;
+            }
+        }
+        if (found < 0) break;
+        acc_path[al] = found;
+        want = (uint)max(argmax_ids[found], 0);
+        cur = found;
+        al += 1u;
+    }
+    acc_meta[0] = al;
+}
+
+kernel void ink2_commit_conv_gpu(
+    device bfloat16_t* st          [[buffer(0)]],
+    const device bfloat16_t* xin   [[buffer(1)]],
+    const device int* path         [[buffer(2)]],
+    constant uint& C               [[buffer(3)]],
+    const device uint* acc_meta    [[buffer(4)]],
+    uint ch                        [[thread_position_in_grid]])
+{
+    if (ch >= C) return;
+    const uint plen = acc_meta[0];
+    bfloat16_t old0 = st[0u * C + ch];
+    bfloat16_t old1 = st[1u * C + ch];
+    bfloat16_t old2 = st[2u * C + ch];
+    const uint total = 3u + plen;
+    bfloat16_t nst[3];
+    #pragma unroll
+    for (uint t = 0; t < 3u; ++t) {
+        const uint pos = total - 3u + t;
+        if (pos == 0u) nst[t] = old0;
+        else if (pos == 1u) nst[t] = old1;
+        else if (pos == 2u) nst[t] = old2;
+        else nst[t] = xin[ulong(path[pos - 3u]) * ulong(C) + ch];
+    }
+    st[0u * C + ch] = nst[0];
+    st[1u * C + ch] = nst[1];
+    st[2u * C + ch] = nst[2];
+}
+
+kernel void ink2_commit_kv_gpu(
+    device bfloat16_t* k_slab      [[buffer(0)]],
+    device bfloat16_t* v_slab      [[buffer(1)]],
+    const device bfloat16_t* tk    [[buffer(2)]],
+    const device bfloat16_t* tv    [[buffer(3)]],
+    const device int* path         [[buffer(4)]],
+    constant uint* params          [[buffer(5)]], // [HD, L, cap, old_len]
+    const device uint* acc_meta    [[buffer(6)]],
+    uint2 gid                      [[thread_position_in_grid]])
+{
+    const uint HD = params[0];
+    const uint L = params[1];
+    const uint cap = params[2];
+    const uint old_len = params[3];
+    const uint plen = acc_meta[0];
+    const uint d = gid.x;
+    const uint h = gid.y;
+    if (d >= HD) return;
+    for (uint i = 0; i < plen; ++i) {
+        const uint src = uint(path[i]);
+        const ulong dst_off = (ulong(h) * ulong(cap) + ulong(old_len + i)) * ulong(HD) + d;
+        const ulong src_off = (ulong(h) * ulong(L) + ulong(src)) * ulong(HD) + d;
+        k_slab[dst_off] = tk[src_off];
+        v_slab[dst_off] = tv[src_off];
+    }
+}
+
+kernel void ink2_commit_kv_affine8_g64_gpu(
+    device uchar* k_slab           [[buffer(0)]],
+    device bfloat16_t* k_scales    [[buffer(1)]],
+    device bfloat16_t* k_biases    [[buffer(2)]],
+    device uchar* v_slab           [[buffer(3)]],
+    device bfloat16_t* v_scales    [[buffer(4)]],
+    device bfloat16_t* v_biases    [[buffer(5)]],
+    const device bfloat16_t* tk    [[buffer(6)]],
+    const device bfloat16_t* tv    [[buffer(7)]],
+    const device int* path         [[buffer(8)]],
+    constant uint* params          [[buffer(9)]], // [HD, L, cap, old_len]
+    const device uint* acc_meta    [[buffer(10)]],
+    uint tid                       [[thread_index_in_threadgroup]],
+    uint2 tgid                     [[threadgroup_position_in_grid]])
+{
+    const uint HD = params[0];
+    const uint L = params[1];
+    const uint cap = params[2];
+    const uint old_len = params[3];
+    const uint plen = acc_meta[0];
+    const uint grp = tgid.x;
+    const uint h = tgid.y;
+    const uint d = grp * 64u + tid;
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    threadgroup float smin_k[2], smax_k[2], smin_v[2], smax_v[2];
+
+    for (uint i = 0u; i < plen; ++i) {
+        const uint src = uint(path[i]);
+        const ulong src_off = (ulong(h) * ulong(L) + ulong(src)) * ulong(HD) + d;
+        const float kv = float(tk[src_off]);
+        const float vv = float(tv[src_off]);
+        const float lkmin = simd_min(kv);
+        const float lkmax = simd_max(kv);
+        const float lvmin = simd_min(vv);
+        const float lvmax = simd_max(vv);
+        if (lane == 0u) {
+            smin_k[sg] = lkmin; smax_k[sg] = lkmax;
+            smin_v[sg] = lvmin; smax_v[sg] = lvmax;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float kmin = metal::min(smin_k[0], smin_k[1]);
+        const float kmax = metal::max(smax_k[0], smax_k[1]);
+        const float vmin = metal::min(smin_v[0], smin_v[1]);
+        const float vmax = metal::max(smax_v[0], smax_v[1]);
+        const float ksc = (kmax > kmin) ? ((kmax - kmin) / 255.0f) : 0.0f;
+        const float kinv = (ksc > 0.0f) ? (1.0f / ksc) : 0.0f;
+        const float vsc = (vmax > vmin) ? ((vmax - vmin) / 255.0f) : 0.0f;
+        const float vinv = (vsc > 0.0f) ? (1.0f / vsc) : 0.0f;
+        const ulong dst_off = (ulong(h) * ulong(cap) + ulong(old_len + i)) * ulong(HD) + d;
+        k_slab[dst_off] = uchar(clamp(int(rint((kv - kmin) * kinv)), 0, 255));
+        v_slab[dst_off] = uchar(clamp(int(rint((vv - vmin) * vinv)), 0, 255));
+        if (tid == 0u) {
+            const ulong sbo = (ulong(h) * ulong(cap) + ulong(old_len + i)) * 2ul + grp;
+            k_scales[sbo] = bfloat16_t(ksc);
+            k_biases[sbo] = bfloat16_t(kmin);
+            v_scales[sbo] = bfloat16_t(vsc);
+            v_biases[sbo] = bfloat16_t(vmin);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
 )MSL";
 
 #endif // DMLX_INKLING2_VERIFY_KERNELS_H
