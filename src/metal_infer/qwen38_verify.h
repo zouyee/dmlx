@@ -141,7 +141,7 @@ typedef struct {
     void *logits_bf16;       // [L, vocab] bf16 (host-readable shared MTLBuffer contents)
     void *hidden_bf16;       // [L, H] bf16 (pre-final-norm hidden)
     void *tap_bf16;          // [L, 5*H] bf16 (tapped layers concatenated on last dim)
-    int32_t argmax_ids[8];   // valid when compute_argmax == 1
+    int32_t argmax_ids[16];  // valid when compute_argmax == 1
     double gpu_ms;           // GPU command buffer wall time
 } Qwen38VerifyOutputs;
 

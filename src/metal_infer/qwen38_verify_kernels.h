@@ -1527,7 +1527,7 @@ kernel void q38_gdn_tree_dfs_rec(
     const device float* v        [[buffer(2)]],
     const device float* g        [[buffer(3)]],
     const device float* beta     [[buffer(4)]],
-    const device float* s_in     [[buffer(5)]],
+    const device bfloat16_t* s_in [[buffer(5)]],
     const device int* dfs_node   [[buffer(6)]],
     const device int* dfs_load   [[buffer(7)]],
     const device int* dfs_save   [[buffer(8)]],
@@ -1542,14 +1542,14 @@ kernel void q38_gdn_tree_dfs_rec(
     const uint dv = tgid.y * 4u + (tid >> 5);
     const uint dk = tid & 31u;
     const int n_steps = n_steps_in[0];
-    const device float4* i_state = (const device float4*)(s_in + (hv * D + dv) * D);
+    const device vec<bfloat16_t, 4>* i_state = (const device vec<bfloat16_t, 4>*)(s_in + (hv * D + dv) * D);
     float4 state = float4(0.0f);
     float4 stk[4];
 
     for (int step = 0; step < n_steps; ++step) {
         const int ld = dfs_load[step];
         if (ld == -1) {
-            state = i_state[dk];
+            state = float4(i_state[dk]);
         } else if (ld >= 0) {
             state = stk[ld];
         }

@@ -978,9 +978,16 @@ pub const Qwen38NativeRunner = struct {
         out_tokens: []u32,
     ) !usize {
         if (out_tokens.len == 0) return 0;
-        var draft_toks: [7]u32 = undefined;
-        var draft_pars: [7]i32 = undefined;
-        var n_draft: usize = self.spec.queryBypass(&draft_toks, &draft_pars);
+        var draft_toks: [15]u32 = undefined;
+        var draft_pars: [15]i32 = undefined;
+        var n_draft: usize = self.spec.queryWideBypass(
+            &draft_toks,
+            &draft_pars,
+            out_tokens.len,
+            native_spec.NativeSpecPlanner.WIDE_COPY_STANDARD_MAX,
+            native_spec.NativeSpecPlanner.WIDE_COPY_MAX_DRAFTS,
+            native_spec.NativeSpecPlanner.WIDE_COPY_MIN_PROMOTE,
+        );
         const used_bypass = (n_draft > 0);
         if (used_bypass) {
             if (self.dspine) |ds| ds.sync();
@@ -995,7 +1002,7 @@ pub const Qwen38NativeRunner = struct {
                 draft_toks[i] = tree.tokens[i];
                 draft_pars[i] = @intCast(tree.parents[i]);
             }
-            self.spec.graftDraftTree(&draft_toks, &draft_pars, &n_draft);
+            self.spec.graftDraftTree(draft_toks[0..7], draft_pars[0..7], &n_draft);
         }
         if (n_draft == 0) {
             const one = [_]u32{anchor_tok};
@@ -1010,10 +1017,10 @@ pub const Qwen38NativeRunner = struct {
             return 1;
         }
 
-        const L: usize = @min(1 + n_draft, 8);
-        var verify_ids: [8]u32 = undefined;
-        var parents: [8]i32 = undefined;
-        var positions: [8]i32 = undefined;
+        const L: usize = @min(1 + n_draft, @min(@as(usize, 16), out_tokens.len));
+        var verify_ids: [16]u32 = undefined;
+        var parents: [16]i32 = undefined;
+        var positions: [16]i32 = undefined;
         const base_pos: i32 = self.attn_states[0].offset + self.rope_delta;
         verify_ids[0] = anchor_tok;
         parents[0] = -1;
@@ -1055,9 +1062,9 @@ pub const Qwen38NativeRunner = struct {
             return error.Qwen38NativeVerifyFailed;
         }
 
-        var pred_ids: [8]i32 = undefined;
+        var pred_ids: [16]i32 = undefined;
         if (sample_params) |p| {
-            var key_pos: [8]u64 = undefined;
+            var key_pos: [16]u64 = undefined;
             for (0..L) |r| key_pos[r] = @intCast(@max(positions[r], 0));
             const eff_top_k: i32 = if (p.top_k > 0 and p.top_k <= 32) @intCast(p.top_k) else 32;
             const eff_top_p: f32 = if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0;
@@ -1075,7 +1082,7 @@ pub const Qwen38NativeRunner = struct {
             for (0..L) |r| pred_ids[r] = vout.argmax_ids[r];
         }
 
-        var accepted_path: [8]i32 = undefined;
+        var accepted_path: [16]i32 = undefined;
         var acc_len: usize = 0;
         const cap_out = @min(out_tokens.len, L);
         var cur_row: usize = 0;
@@ -1321,7 +1328,7 @@ pub const Qwen38NativeRunner = struct {
             } else {
                 for (0..L) |r| pred_ids[r] = vout.argmax_ids[r];
             }
-            var accepted_path: [8]i32 = undefined;
+            var accepted_path: [16]i32 = undefined;
             var acc_len: usize = 0;
             var cur_row: usize = 0;
             while (acc_len < L) {

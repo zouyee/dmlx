@@ -131,7 +131,7 @@ pub const Qwen38VerifyOutputs = extern struct {
     logits_bf16: ?*anyopaque,
     hidden_bf16: ?*anyopaque,
     tap_bf16: ?*anyopaque,
-    argmax_ids: [8]i32,
+    argmax_ids: [16]i32,
     gpu_ms: f64,
 };
 
