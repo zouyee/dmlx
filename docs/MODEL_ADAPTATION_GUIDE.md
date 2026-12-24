@@ -135,3 +135,29 @@ Every production model, multimodal tower, and drafter in `dmlx` runs end-to-end 
 4. **Greedy Throughput & Prefill Parity**: `make benchmark` (2K/8K prefill + 4-case decode GMean + Peak RSS).
 5. **Long-Context Dual-Needle Recall & Warm-Suffix Gate**: Verify exact recall of both `PRIMARY_KEY` (token `~10`, Half A) and `SECONDARY_KEY` (token `N - 20`, Half B) at **2K and 8K+** on both cold and warm-suffix prefix-hit requests, confirming full drafter acceptance (no ring truncation or `CopyIndex` `sg64` spikes).
 6. **Coding Agent E2E Matrix**: Run `benchmarks/pi_agent_bench/run_pi_bench.py` on both `--harness pi` and `--harness codex` (`--thinking low`), verify `4/4` pass rate, multi-turn + system-prompt PrefixCache hits, and zero `503` memory-guard rejections.
+
+---
+
+## 3. Cross-Model Capability Matrix (Flagship Zero-MLX Models)
+
+Track every shared optimization here so new models and follow-up campaigns do not drift silently:
+
+| Capability | Qwen4-35B-A3B | Qwen3.8-27B | Inkling-2-Mini | Muse-Glimmer-30B | Shared Source of Truth |
+| --- | --- | --- | --- | --- | --- |
+| Exact Prefix Cache (`>=32 tok`, multi-slot) | Yes | Yes | Yes | Yes | Per-model `native_prefix.zig` pattern |
+| Wide Copy Window (`W=16`, `DualSam >= 12`) | Yes (`315 tok/s` edit) | Pending (`qwen38_verify.m` `MAX_L=8`) | Pending (`L>8` verify debug) | Yes | `NativeSpecPlanner.queryWideBypass` + `NativeBatchOps` `[][16]u32` |
+| Coupled Keyed Gumbel-Max Sampled Drafting | Yes | DSpine independent path | Yes | Pending (greedy tree only) | `draft_tree.zig` + `verifySampledTokenKeyed` |
+| BF16 GDN SSM State (FP32 inner recurrence) | Yes (30 layers) | Yes (48 layers) | N/A (no GDN) | N/A (no GDN) | `qwen4_verify.m` / `qwen38_verify.m` |
+| Native Continuous Batching (`NativeBatchOps`) | Yes (`B<=4`) | Yes (`B<=2`) | Yes (`B<=4`) | Yes (`B<=2`) | `src/generation.zig` + `src/engine/engine_loop.zig` |
+
+---
+
+## 4. Verified Negative-Result Invariants (Do Not Re-Try)
+
+Measured boundaries on Apple M4 Pro (48 GB, 273 GB/s). Keep these constraints unless hardware bandwidth or quantization bit-width changes fundamentally:
+
+1. **Keep `B=2` pair verify at `S=8` (`3+3` nodes), not `S=10` (`4+4` nodes)**: Even with all `S=9..16` kernels rewritten to native BF16 MMA (`<=2` accumulators), `S=10` raises unique active MoE experts by ~24% for ~10% more accepted tokens, dropping Qwen4 `batch2` from `191.97` to `167.02 tok/s`. Asymmetric `4+2`/`2+4` splits (`186.14`) and `max_ch=1` pure chains (`175.94`) also lose to symmetric `3+3` with `max_ch=4`.
+2. **Keep GDN SSM recurrent state in BF16 (with FP32 inner recurrence), never symmetric INT8**: Compressing Qwen4's 30-layer GDN SSM state to per-row symmetric INT8 breaks greedy `self_parity` (`0`) and drops `text_t0` from `129` to `108 tok/s`. BF16 halves DRAM traffic (`2x` smaller than FP32) with zero parity loss.
+3. **Keep Inkling-2-Mini DFlash2 at Q8 (`draft_bits=8`) with `L=5, max_ch=4`**: Quantizing Inkling-2-Mini's DFlash2 drafter to Q4 drops `code_t0` by `-17%` (`72.53 -> 60.09 tok/s`).
+4. **Do not use 3+1 Bit-Plane Branch-and-Bound `lm_head` on 4-bit weights**: On 4-bit Qwen4 `lm_head`, 3+1 pruning skips `99.89%` of rows (`268/248,320`) with exact parity, but unaligned 3-bit two-load/shift unpacking in the MMA inner loop costs more than the 25% bandwidth saved (`-3.8%` net). Bit-plane `lm_head` pruning only pays off on 6-bit or 8-bit `lm_head` weights.
+5. **Keep `gemm64` prefill thresholds above short-prompt crossover (`S >= 128` for QMM / `S >= 256` for HC/router)**: Lowering `gemm64` or `p_full_dense_sdpa_split_mma` (`old_kv >= 256`) thresholds regresses short-prompt TTFT and decode (`-3.9%`).

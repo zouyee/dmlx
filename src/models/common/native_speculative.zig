@@ -138,6 +138,10 @@ pub const NativeSpecPlanner = struct {
         return @min(self.adaptive.pick(), hi);
     }
 
+    pub const WIDE_COPY_STANDARD_MAX: usize = 7;
+    pub const WIDE_COPY_MAX_DRAFTS: usize = 15;
+    pub const WIDE_COPY_MIN_PROMOTE: usize = 12;
+
     /// Attempts a lossless zero-weight Dual-SAM bypass chain ending at the current
     /// anchor (`history[history.len - 1]`). Returns the number of proposed draft
     /// tokens (0 = miss; caller should invoke neural drafter or plain decode).
@@ -175,6 +179,27 @@ pub const NativeSpecPlanner = struct {
             out_parents[j] = if (j == 0) -1 else @as(i32, @intCast(j - 1));
         }
         self.last_bypass_source = prop.source;
+        return n;
+    }
+
+    /// Shared policy for wide copied verify windows (e.g. `W = 16`, up to 15 drafts):
+    /// only promotes past the fast `S <= 8` (`standard_max = 7`) verify tile when
+    /// Dual-SAM finds an exact repeat chain of at least `wide_min_drafts` (12) tokens.
+    /// Short hits (`8..11`) clamp to `standard_max` so normal decode stays on `sg8`.
+    pub fn queryWideBypass(
+        self: *NativeSpecPlanner,
+        out_tokens: []u32,
+        out_parents: []i32,
+        out_capacity: usize,
+        standard_max: usize,
+        wide_max: usize,
+        wide_min_drafts: usize,
+    ) usize {
+        const cap = @min(wide_max, out_capacity -| 1);
+        var n = self.queryBypassSlice(out_tokens, out_parents, cap);
+        if (n > standard_max and n < wide_min_drafts) {
+            n = standard_max;
+        }
         return n;
     }
 
@@ -682,6 +707,48 @@ test "NativeSpecPlanner queryBypassSlice proposes up to 15 tokens for L=16 verif
         try std.testing.expectEqual(@as(u32, @intCast(106 + i)), toks[i]);
         try std.testing.expectEqual(if (i == 0) @as(i32, -1) else @as(i32, @intCast(i - 1)), pars[i]);
     }
+}
+
+test "NativeSpecPlanner queryWideBypass promotes >=12 and clamps 8..11 to 7" {
+    var planner = NativeSpecPlanner.init(std.testing.allocator, 7);
+    defer planner.deinit();
+
+    var prompt: [30]u32 = undefined;
+    for (0..25) |i| prompt[i] = @intCast(200 + i);
+    for (0..5) |i| prompt[25 + i] = prompt[i];
+    planner.recordPrompt(&prompt, prompt[5]);
+
+    var toks: [15]u32 = undefined;
+    var pars: [15]i32 = undefined;
+    const promoted = planner.queryWideBypass(
+        &toks,
+        &pars,
+        16,
+        NativeSpecPlanner.WIDE_COPY_STANDARD_MAX,
+        NativeSpecPlanner.WIDE_COPY_MAX_DRAFTS,
+        NativeSpecPlanner.WIDE_COPY_MIN_PROMOTE,
+    );
+    try std.testing.expectEqual(@as(usize, 15), promoted);
+
+    const clamped = planner.queryWideBypass(
+        &toks,
+        &pars,
+        11,
+        NativeSpecPlanner.WIDE_COPY_STANDARD_MAX,
+        NativeSpecPlanner.WIDE_COPY_MAX_DRAFTS,
+        NativeSpecPlanner.WIDE_COPY_MIN_PROMOTE,
+    );
+    try std.testing.expectEqual(@as(usize, 7), clamped);
+
+    const small_buf = planner.queryWideBypass(
+        &toks,
+        &pars,
+        8,
+        NativeSpecPlanner.WIDE_COPY_STANDARD_MAX,
+        NativeSpecPlanner.WIDE_COPY_MAX_DRAFTS,
+        NativeSpecPlanner.WIDE_COPY_MIN_PROMOTE,
+    );
+    try std.testing.expectEqual(@as(usize, 7), small_buf);
 }
 
 test "verifySampledToken preserves exact target distribution for any 1-hot draft proposal" {

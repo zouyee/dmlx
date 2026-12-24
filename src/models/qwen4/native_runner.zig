@@ -679,14 +679,14 @@ pub const Qwen4NativeRunner = struct {
         const round_seed: u64 = if (sample_params) |p| p.rand.int(u64) else 0;
         var draft_toks: [15]u32 = undefined;
         var draft_pars: [15]i32 = undefined;
-        // Wide copied verify window (W=16): only promote beyond S<=8 when DualSam
-        // finds an exact repeat chain >= 12 tokens (e.g. coding-agent file edits/rewrites),
-        // keeping short bypasses on the ultra-fast S<=8 SG8 verify path.
-        const max_bypass_cap: usize = @min(@as(usize, 15), out_tokens.len -| 1);
-        var n_draft: usize = self.spec.queryBypassSlice(&draft_toks, &draft_pars, max_bypass_cap);
-        if (n_draft > 7 and n_draft < 12) {
-            n_draft = 7;
-        }
+        var n_draft: usize = self.spec.queryWideBypass(
+            &draft_toks,
+            &draft_pars,
+            out_tokens.len,
+            native_spec.NativeSpecPlanner.WIDE_COPY_STANDARD_MAX,
+            native_spec.NativeSpecPlanner.WIDE_COPY_MAX_DRAFTS,
+            native_spec.NativeSpecPlanner.WIDE_COPY_MIN_PROMOTE,
+        );
         const used_bypass = (n_draft > 0);
 
         if (used_bypass) {
