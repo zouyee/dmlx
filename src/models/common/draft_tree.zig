@@ -187,7 +187,7 @@ fn buildRawTreeDirect(
     const tau: f32 = if (sampled) (if (wide_budget) @as(f32, 1.6) else @as(f32, 1.8)) else 1.5;
     const edge_w: f32 = tree_edge_weight;
     const noise_w: f32 = if (wide_budget) 1.00 else 0.55;
-    const root_ch: usize = if (sampled) @max(children, @as(usize, 4)) else children;
+    const root_ch: usize = if (sampled and children > 1) @max(children, @as(usize, 4)) else children;
 
     const Item = struct {
         value: f32,

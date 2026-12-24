@@ -1254,13 +1254,7 @@ pub const MuseGlimmerNativeRunner = struct {
         sam_n: usize,
     };
 
-    fn proposeDraftChain(
-        self: *MuseGlimmerNativeRunner,
-        anchor_tok: u32,
-        draft_toks: *[15]u32,
-        temperature: f32,
-        round_seed: u64,
-    ) !DraftProposal {
+    fn proposeDraftChain(self: *MuseGlimmerNativeRunner, anchor_tok: u32, draft_toks: *[15]u32) !DraftProposal {
         var sam_toks: [15]u32 = undefined;
         var sam_pars: [15]i32 = undefined;
         const sam_raw = self.spec.queryBypassSlice(&sam_toks, &sam_pars, 15);
@@ -1282,7 +1276,7 @@ pub const MuseGlimmerNativeRunner = struct {
                 }
                 break :blk_n self.max_draft_nodes;
             };
-            var tree = try df2.draftTreeSampled(anchor_tok, eff_nodes, 1, self.pos, temperature, round_seed);
+            var tree = try df2.draftTreeWithBranching(anchor_tok, eff_nodes, 1);
             defer tree.deinit();
             const n_draft = @min(tree.tokens.len, 15);
             for (0..n_draft) |i| draft_toks[i] = tree.tokens[i];
@@ -1325,7 +1319,7 @@ pub const MuseGlimmerNativeRunner = struct {
             const prof = std.c.getenv("DMLX_MUSE_SPEC_PROFILE") != null;
             const t0 = if (prof) std.c.mach_absolute_time() else 0;
             var draft_toks: [15]u32 = undefined;
-            const prop = try self.proposeDraftChain(anchor_tok, &draft_toks, 0.0, 0);
+            const prop = try self.proposeDraftChain(anchor_tok, &draft_toks);
             const t1 = if (prof) std.c.mach_absolute_time() else 0;
 
             const verify_len: usize = @min(1 + prop.n_draft, @min(out_tokens.len, @as(usize, 16)));
@@ -1450,9 +1444,8 @@ pub const MuseGlimmerNativeRunner = struct {
         const prof = std.c.getenv("DMLX_MUSE_SPEC_PROFILE") != null;
         const t0 = if (prof) std.c.mach_absolute_time() else 0;
 
-        const round_seed: u64 = params.rand.int(u64);
         var draft_toks: [15]u32 = undefined;
-        const prop = try self.proposeDraftChain(anchor_tok, &draft_toks, params.temperature, round_seed);
+        const prop = try self.proposeDraftChain(anchor_tok, &draft_toks);
         const t1 = if (prof) std.c.mach_absolute_time() else 0;
 
         const vocab = self.cfg.text.vocab_size;
@@ -1478,16 +1471,17 @@ pub const MuseGlimmerNativeRunner = struct {
         const t2 = if (prof) std.c.mach_absolute_time() else 0;
 
         var acc_path: [16]i32 = undefined;
-        var acc_len: usize = 0;
-        for (0..verify_len) |i| {
-            acc_path[acc_len] = @intCast(i);
-            const row = logits_buf[i * vocab .. (i + 1) * vocab];
-            const pos_u64: u64 = @intCast(@max(base_pos + @as(i32, @intCast(i)), 0));
-            const pred = native_spec.verifySampledTokenKeyed(row, params.temperature, params.top_k, params.top_p, round_seed, pos_u64);
-            out_tokens[acc_len] = pred;
-            acc_len += 1;
-            if (i + 1 >= verify_len or pred != ids[i + 1]) break;
-        }
+        const acc_len = native_spec.verifySampledChain(
+            ids[0..verify_len],
+            logits_buf[0 .. verify_len * vocab],
+            vocab,
+            params.temperature,
+            params.top_k,
+            params.top_p,
+            params.rand,
+            out_tokens[0..verify_len],
+            &acc_path,
+        );
         if (acc_len == 0) return error.MuseNativeForwardFailed;
 
         if (acc_len < verify_len) {
