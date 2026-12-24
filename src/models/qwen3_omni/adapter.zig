@@ -126,11 +126,17 @@ const qwen3_omni_native_decode_ops = generation.NativeDecodeOps{
     .batch = &qwen3_omni_native_batch_ops,
 };
 
-const omni_stop_tokens = [_]u32{ 151645, 151643 };
+pub const omni_stop_tokens = [_]u32{ 151645, 151643 };
+
+pub const qwen3_omni_stop_protocol = generation.StopProtocol{
+    .stop_tokens = &omni_stop_tokens,
+    .tool_protocol = .standard_xml,
+};
 
 const qwen3_omni_native_only_lifecycle = generation.LifecycleOps{
     .internal_cache = true,
     .stop_tokens = &omni_stop_tokens,
+    .protocol = qwen3_omni_stop_protocol,
     .configureSpeculative = &Qwen3OmniNativeOnlyAdapter.configureSpeculativeFn,
     .configureKvQuant = &Qwen3OmniNativeOnlyAdapter.configureKvQuantFn,
 };

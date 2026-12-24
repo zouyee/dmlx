@@ -76,8 +76,17 @@ pub const CacheStats = struct {
     misses: u64,
     evictions: u64,
     trimmed_bytes: u64,
+    prefetches: u64,
     occupied_slots: usize,
     pinned_slots: usize,
+};
+
+pub const PrefetchPlan = struct {
+    layer_idx: u16 = 0,
+    count: usize = 0,
+    expert_ids: [MAX_ACTIVE_EXPERTS]u32 = [_]u32{0} ** MAX_ACTIVE_EXPERTS,
+    slots: [MAX_ACTIVE_EXPERTS]usize = [_]usize{0} ** MAX_ACTIVE_EXPERTS,
+    dst_ptrs: [MAX_ACTIVE_EXPERTS][*]u8 = undefined,
 };
 
 pub const LrfuExpertCache = struct {
@@ -91,6 +100,7 @@ pub const LrfuExpertCache = struct {
     misses: u64 = 0,
     evictions: u64 = 0,
     trimmed_bytes: u64 = 0,
+    prefetches: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, n_slots: usize, expert_size: usize) !LrfuExpertCache {
         if (n_slots == 0 or expert_size == 0) return error.InvalidCacheConfig;
@@ -296,6 +306,68 @@ pub const LrfuExpertCache = struct {
         return reclaimed;
     }
 
+    /// Non-disruptive draft-guided prefetch planning: reserves unpinned cold/empty
+    /// slots for predicted next-layer experts so callers can issue async `pread`
+    /// while GPU compute runs on the current layer. Already-resident experts are
+    /// skipped and active-layer pinned slots are never evicted.
+    pub fn planPrefetch(self: *LrfuExpertCache, layer_idx: usize, predicted_ids: []const u32) PrefetchPlan {
+        var plan = PrefetchPlan{ .layer_idx = @intCast(layer_idx) };
+        const step = self.step_counter;
+        const limit = @min(predicted_ids.len, MAX_ACTIVE_EXPERTS);
+        for (0..limit) |i| {
+            const eid = predicted_ids[i];
+            const key = ExpertKey{ .layer_idx = @intCast(layer_idx), .expert_id = eid };
+            if (self.map.get(key) != null) continue;
+            // Deduplicate within the same prefetch batch.
+            var dup = false;
+            for (0..plan.count) |j| {
+                if (plan.expert_ids[j] == eid) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            const victim = self.selectVictimSlot(step) orelse break;
+            const slot = &self.slots[victim];
+            if (slot.key) |old_k| {
+                _ = self.map.remove(old_k);
+                self.evictions += 1;
+            }
+            slot.key = key;
+            slot.pinned = true;
+            slot.ready = false;
+            slot.score = 0.5;
+            slot.last_step = step;
+            self.map.put(key, victim) catch {
+                slot.key = null;
+                slot.pinned = false;
+                break;
+            };
+            plan.expert_ids[plan.count] = eid;
+            plan.slots[plan.count] = victim;
+            plan.dst_ptrs[plan.count] = slot.data.ptr;
+            plan.count += 1;
+        }
+        return plan;
+    }
+
+    pub fn completePrefetch(self: *LrfuExpertCache, plan: *const PrefetchPlan, ok: bool) void {
+        for (0..plan.count) |i| {
+            const slot = &self.slots[plan.slots[i]];
+            if (ok) {
+                slot.ready = true;
+                slot.resident_pages = true;
+                self.prefetches += 1;
+            } else {
+                if (slot.key) |k| _ = self.map.remove(k);
+                slot.key = null;
+                slot.ready = false;
+                slot.score = 0.0;
+            }
+            slot.pinned = false;
+        }
+    }
+
     pub fn stats(self: *const LrfuExpertCache) CacheStats {
         var occupied: usize = 0;
         var pinned: usize = 0;
@@ -310,6 +382,7 @@ pub const LrfuExpertCache = struct {
             .misses = self.misses,
             .evictions = self.evictions,
             .trimmed_bytes = self.trimmed_bytes,
+            .prefetches = self.prefetches,
             .occupied_slots = occupied,
             .pinned_slots = pinned,
         };

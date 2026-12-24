@@ -17,6 +17,7 @@ const std = @import("std");
 const dual_sam_mod = @import("../../engine/dual_sam.zig");
 const mtp_ctrl = @import("../../engine/mtp_depth_controller.zig");
 const metrics_mod = @import("../../server/metrics.zig");
+const runtime_config = @import("../../runtime_config.zig");
 const draft_tree_mod = @import("draft_tree.zig");
 pub const native_cal = @import("native_calibration.zig");
 
@@ -39,7 +40,7 @@ pub const NativeSpecPlanner = struct {
     cal: ?NativeCalibration = null,
 
     pub fn init(allocator: std.mem.Allocator, max_nodes: usize) NativeSpecPlanner {
-        const clamped = @max(@as(usize, 1), @min(max_nodes, 7));
+        const clamped = runtime_config.adaptiveSpecMaxDraftNodes(@min(max_nodes, 7));
         return .{
             .allocator = allocator,
             .sam = DualSam.init(0),
@@ -78,7 +79,7 @@ pub const NativeSpecPlanner = struct {
     }
 
     pub fn setMaxNodes(self: *NativeSpecPlanner, max_nodes: usize) void {
-        const clamped = @max(@as(usize, 1), @min(max_nodes, 7));
+        const clamped = runtime_config.adaptiveSpecMaxDraftNodes(@min(max_nodes, 7));
         self.max_nodes = clamped;
         self.adaptive = AdaptiveDraftController.init(clamped);
     }
@@ -265,6 +266,18 @@ pub const NativeSpecPlanner = struct {
         }
     }
 
+    pub fn shouldPairBatch(
+        self: *NativeSpecPlanner,
+        batch_size: usize,
+        batch_draft_nodes: usize,
+        single_draft_nodes: usize,
+    ) bool {
+        if (self.calibrationPtr()) |cal| {
+            return cal.shouldPairBatch(batch_size, batch_draft_nodes, single_draft_nodes);
+        }
+        return true;
+    }
+
     pub fn observeRound(self: *NativeSpecPlanner, used_bypass: bool, drafted: usize, accepted_drafts: usize) void {
         self.observeRoundWithCal(null, 1, used_bypass, drafted, accepted_drafts, 0.0);
     }
@@ -279,7 +292,8 @@ pub const NativeSpecPlanner = struct {
         round_ms: f64,
     ) void {
         if (drafted > 0) {
-            metrics_mod.global.addMtpDrafts(@intCast(drafted), @intCast(accepted_drafts));
+            const verify_us: u64 = if (round_ms > 0.0) @intFromFloat(round_ms * 1000.0) else 0;
+            metrics_mod.global.addMtpRound(@intCast(drafted), @intCast(accepted_drafts), verify_us);
         }
         self.sam.recordOutcome(used_bypass, self.last_bypass_source, drafted, accepted_drafts);
         if (!used_bypass and self.adaptive_enabled) {
@@ -314,6 +328,10 @@ pub const NativeSpecPlanner = struct {
         accepted_drafts: usize,
         round_ms: f64,
     ) void {
+        if (drafted > 0) {
+            const verify_us: u64 = if (round_ms > 0.0) @intFromFloat(round_ms * 1000.0) else 0;
+            metrics_mod.global.addMtpRound(@intCast(drafted), @intCast(accepted_drafts), verify_us);
+        }
         self.sam.recordOutcome(true, self.last_bypass_source, drafted, accepted_drafts);
         if (cal_opt) |cal| {
             if (round_ms > 0.0) {

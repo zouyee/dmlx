@@ -185,9 +185,15 @@ def verify_model(
     port: int,
     log_dir: str,
     min_retention: float,
+    kv_quant: str = "",
+    qsa_topk: int = 0,
 ) -> dict:
     name = os.path.basename(model_dir.rstrip("/"))
     extra_args = ["--no-speculative"] if "Omni" in name else []
+    if kv_quant:
+        extra_args += ["--kv-quant", kv_quant]
+    if qsa_topk > 0:
+        extra_args += ["--qsa-topk", str(qsa_topk)]
     cmd = [bin_path, "serve", "--model", model_dir, "--port", str(port)] + extra_args
     log_path = os.path.join(log_dir, f"gate_{name}.log")
 
@@ -271,6 +277,8 @@ def main() -> int:
     parser.add_argument("--models", nargs="+", default=DEFAULT_MODELS)
     parser.add_argument("--port", type=int, default=18096)
     parser.add_argument("--min-retention", type=float, default=0.45)
+    parser.add_argument("--kv-quant", default="", help="Optional KV quantization mode (simple|q8|q4)")
+    parser.add_argument("--qsa-topk", type=int, default=0, help="Optional sparse QSA topk (e.g. 512/1024/2048)")
     parser.add_argument("--out", default="")
     args = parser.parse_args()
 
@@ -283,7 +291,15 @@ def main() -> int:
         if not os.path.isdir(model_dir):
             print(f"[SKIP] {model_dir} not found", flush=True)
             continue
-        res = verify_model(args.bin, model_dir, args.port, log_dir, args.min_retention)
+        res = verify_model(
+            args.bin,
+            model_dir,
+            args.port,
+            log_dir,
+            args.min_retention,
+            kv_quant=args.kv_quant,
+            qsa_topk=args.qsa_topk,
+        )
         results.append(res)
         status = "PASS" if res["pass"] else "FAIL"
         if not res["pass"]:

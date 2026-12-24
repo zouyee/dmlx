@@ -12,6 +12,7 @@
 //! `inkling_output` / `muse_output` branches.
 
 const std = @import("std");
+const generation = @import("../generation.zig");
 const inkling_output = @import("inkling_output.zig");
 const muse_output = @import("muse_output.zig");
 const tool_calling_mod = @import("../tool_calling.zig");
@@ -19,6 +20,17 @@ const tool_calling_mod = @import("../tool_calling.zig");
 pub const StructuredSplitter = union(enum) {
     inkling: inkling_output.Splitter,
     muse_glimmer: muse_output.Splitter,
+
+    pub fn initForProtocol(
+        allocator: std.mem.Allocator,
+        protocol: generation.StopProtocol,
+        fallback_family: tool_calling_mod.ModelFamily,
+    ) ?StructuredSplitter {
+        return switch (protocol.tool_protocol) {
+            .muse_channel => .{ .muse_glimmer = muse_output.Splitter.init(allocator) },
+            .standard_xml => initForFamily(allocator, fallback_family),
+        };
+    }
 
     pub fn initForFamily(allocator: std.mem.Allocator, fam: tool_calling_mod.ModelFamily) ?StructuredSplitter {
         return switch (fam) {

@@ -317,6 +317,9 @@ pub const MuseGlimmerNativeRunner = struct {
 
     pub fn configureKvQuant(self: *MuseGlimmerNativeRunner, bits: u8) void {
         const eff_bits: u8 = if (bits == 16) 0 else bits;
+        if (eff_bits == 4) {
+            std.log.warn("[muse_glimmer] Q4 KV cache enabled (lossy compression; validate near-tie parity via scripts/verify_native_matrix.py --kv-quant q4)", .{});
+        }
         if (eff_bits == self.full_attn_kv_bits) return;
         const next_eng = buildEngine(
             self.allocator,
@@ -741,6 +744,19 @@ pub const MuseGlimmerNativeRunner = struct {
         const idx1: usize = 1 - idx0;
         if (active_slots[idx0] != 0 or active_slots[idx1] != 1) return error.InvalidSlot;
 
+        const max_pair_nodes: usize = @min(self.max_draft_nodes, 7);
+        if (!self.spec.shouldPairBatch(2, max_pair_nodes, max_pair_nodes)) {
+            const s0_slots = [_]usize{active_slots[idx0]};
+            const s0_anchors = [_]u32{anchors[idx0]};
+            const s0_params: ?[]const generation.NativeSampleParams = if (sample_params) |ps| ps[idx0 .. idx0 + 1] else null;
+            try self.stepBatchSpeculativeImpl(&s0_slots, &s0_anchors, s0_params, out_tokens[idx0 .. idx0 + 1], out_counts[idx0 .. idx0 + 1]);
+            const s1_slots = [_]usize{active_slots[idx1]};
+            const s1_anchors = [_]u32{anchors[idx1]};
+            const s1_params: ?[]const generation.NativeSampleParams = if (sample_params) |ps| ps[idx1 .. idx1 + 1] else null;
+            try self.stepBatchSpeculativeImpl(&s1_slots, &s1_anchors, s1_params, out_tokens[idx1 .. idx1 + 1], out_counts[idx1 .. idx1 + 1]);
+            return;
+        }
+
         const s1 = self.ensureSlot1Spec();
         var dt0: [7]u32 = undefined;
         var dp0: [7]i32 = undefined;
@@ -817,6 +833,7 @@ pub const MuseGlimmerNativeRunner = struct {
         var argmax1: [8]i32 = undefined;
         const base_pos0 = self.pos;
         const base_pos1 = self.slot1_pos;
+        const t_verify_start = std.c.mach_absolute_time();
         // When any slot samples, pass null argmax outputs so `verify_pair` populates `b_logits`
         // rather than taking the fused lm_head argmax shortcut.
         if (muse_nv.muse_glimmer_native_verify_pair(
@@ -830,6 +847,7 @@ pub const MuseGlimmerNativeRunner = struct {
             if (any_sampled) null else &argmax0,
             if (any_sampled) null else &argmax1,
         ) != 0) return error.MuseNativeForwardFailed;
+        const verify_ms: f64 = @as(f64, @floatFromInt(std.c.mach_absolute_time() - t_verify_start)) / 24000.0;
         errdefer {
             muse_nv.muse_glimmer_native_rollback_kv_slot(self.eng, 0, base_pos0);
             muse_nv.muse_glimmer_native_rollback_kv_slot(self.eng, 1, base_pos1);
@@ -932,6 +950,9 @@ pub const MuseGlimmerNativeRunner = struct {
         if (acc1 < l1) muse_nv.muse_glimmer_native_rollback_kv_slot(self.eng, 1, base_pos1 + @as(i32, @intCast(acc1)));
         self.pos = base_pos0 + @as(i32, @intCast(acc0));
         self.slot1_pos = base_pos1 + @as(i32, @intCast(acc1));
+        const avg_acc_b2: usize = ((acc0 -| 1) + (acc1 -| 1)) / 2;
+        self.spec.observeRoundWithCal(self.spec.calibrationPtr(), 2, false, l0 -| 1, avg_acc_b2, verify_ms);
+        s1.observeRound(false, l1 -| 1, acc1 -| 1);
         self.spec.recordTokens(out_tokens[idx0][0..acc0]);
         s1.recordTokens(out_tokens[idx1][0..acc1]);
         out_counts[idx0] = acc0;
@@ -1278,17 +1299,28 @@ pub const MuseGlimmerNativeRunner = struct {
             };
             var tree = try df2.draftTreeWithBranching(anchor_tok, eff_nodes, 1);
             defer tree.deinit();
-            const n_draft = @min(tree.tokens.len, 15);
+            var n_draft: usize = @min(tree.tokens.len, 15);
             for (0..n_draft) |i| draft_toks[i] = tree.tokens[i];
+            if (n_draft >= 2 and n_draft < 7) {
+                var g_toks: [7]u32 = undefined;
+                var g_pars: [7]i32 = undefined;
+                for (0..n_draft) |i| {
+                    g_toks[i] = draft_toks[i];
+                    g_pars[i] = @as(i32, @intCast(i)) - 1;
+                }
+                var g_cnt: usize = n_draft;
+                self.spec.graftDraftTree(&g_toks, &g_pars, &g_cnt);
+                if (g_cnt > n_draft) {
+                    for (n_draft..g_cnt) |i| draft_toks[i] = g_toks[i];
+                    n_draft = g_cnt;
+                }
+            }
             return .{ .n_draft = n_draft, .sam_n = 0 };
         }
         return .{ .n_draft = 0, .sam_n = 0 };
     }
 
     fn updateAdaptiveDepth(self: *MuseGlimmerNativeRunner, sam_n: usize, verify_len: usize, acc_len: usize) void {
-        if (verify_len > 1) {
-            @import("../../server/metrics.zig").global.addMtpDrafts(@intCast(verify_len - 1), @intCast(acc_len -| 1));
-        }
         const df2 = self.df2 orelse return;
         if (sam_n == 0 and df2.cfg.block_size >= 16 and std.c.getenv("DMLX_DF2_TREE_NODES") == null) {
             // Roofline-adaptive L=8 <-> L=16 switching: stay at ridge point L=8 (~75 ms)
@@ -1320,7 +1352,7 @@ pub const MuseGlimmerNativeRunner = struct {
             const t0 = if (prof) std.c.mach_absolute_time() else 0;
             var draft_toks: [15]u32 = undefined;
             const prop = try self.proposeDraftChain(anchor_tok, &draft_toks);
-            const t1 = if (prof) std.c.mach_absolute_time() else 0;
+            const t1 = std.c.mach_absolute_time();
 
             const verify_len: usize = @min(1 + prop.n_draft, @min(out_tokens.len, @as(usize, 16)));
             var ids: [16]u32 = undefined;
@@ -1340,17 +1372,18 @@ pub const MuseGlimmerNativeRunner = struct {
                 null,
                 null,
             ) != 0) return error.MuseNativeForwardFailed;
-            const t2 = if (prof) std.c.mach_absolute_time() else 0;
+            const t2 = std.c.mach_absolute_time();
 
-            var acc_len: usize = 0;
+            var parents: [16]i32 = undefined;
+            for (0..verify_len) |i| parents[i] = @as(i32, @intCast(i)) - 1;
             var acc_path: [16]i32 = undefined;
-            for (0..verify_len) |i| {
-                const pred: u32 = @intCast(@max(argmax[i], 0));
-                out_tokens[acc_len] = pred;
-                acc_path[acc_len] = @intCast(i);
-                acc_len += 1;
-                if (i + 1 >= verify_len or pred != ids[i + 1]) break;
-            }
+            const acc_len = native_spec.NativeSpecPlanner.walkGreedyTree(
+                ids[0..verify_len],
+                parents[0..verify_len],
+                argmax[0..verify_len],
+                acc_path[0..verify_len],
+                out_tokens[0..verify_len],
+            );
 
             if (acc_len < verify_len) {
                 muse_nv.muse_glimmer_native_rollback_kv(self.eng, base_pos + @as(i32, @intCast(acc_len)));
@@ -1373,6 +1406,8 @@ pub const MuseGlimmerNativeRunner = struct {
                     @as(f64, @floatFromInt(t3 - t2)) * scale,
                 });
             }
+            const verify_ms: f64 = @as(f64, @floatFromInt(t2 - t1)) / 24000.0;
+            self.spec.observeRoundWithCal(self.spec.calibrationPtr(), 1, prop.sam_n > 0, verify_len -| 1, acc_len -| 1, verify_ms);
             self.updateAdaptiveDepth(prop.sam_n, verify_len, acc_len);
             self.spec.recordTokens(out_tokens[0..acc_len]);
             return acc_len;
@@ -1446,7 +1481,7 @@ pub const MuseGlimmerNativeRunner = struct {
 
         var draft_toks: [15]u32 = undefined;
         const prop = try self.proposeDraftChain(anchor_tok, &draft_toks);
-        const t1 = if (prof) std.c.mach_absolute_time() else 0;
+        const t1 = std.c.mach_absolute_time();
 
         const vocab = self.cfg.text.vocab_size;
         const logits_buf = try self.ensureSpecLogitsBuf();
@@ -1468,7 +1503,7 @@ pub const MuseGlimmerNativeRunner = struct {
             null,
             null,
         ) != 0) return error.MuseNativeForwardFailed;
-        const t2 = if (prof) std.c.mach_absolute_time() else 0;
+        const t2 = std.c.mach_absolute_time();
 
         var acc_path: [16]i32 = undefined;
         const acc_len = native_spec.verifySampledChain(
@@ -1506,6 +1541,8 @@ pub const MuseGlimmerNativeRunner = struct {
                 @as(f64, @floatFromInt(t3 - t2)) * scale,
             });
         }
+        const verify_ms: f64 = @as(f64, @floatFromInt(t2 - t1)) / 24000.0;
+        self.spec.observeRoundWithCal(self.spec.calibrationPtr(), 1, prop.sam_n > 0, verify_len -| 1, acc_len -| 1, verify_ms);
         self.updateAdaptiveDepth(prop.sam_n, verify_len, acc_len);
         self.spec.recordTokens(out_tokens[0..acc_len]);
         return acc_len;

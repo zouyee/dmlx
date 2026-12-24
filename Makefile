@@ -12,7 +12,7 @@
 #   MAX_TTFT_MS       — TTFT threshold for benchmark (default: 500)
 #   MAX_ITL_MS        — ITL threshold for benchmark (default: 150)
 
-.PHONY: all build test clean bundle verify e2e benchmark check
+.PHONY: all build test clean bundle verify release-smoke e2e benchmark check
 
 # Default target
 all: build
@@ -64,6 +64,14 @@ verify: build
 	@echo ""
 	@echo "🔍 Running DeepSeek V4 verification suite..."
 	"$(PROJECT_DIR)/scripts/verify-deepseek-v4-fix.sh" "$(MODEL_PATH)"
+
+# ------------------------------------------------------------------
+# Release natural-stop smoke matrix (5 flagship native models)
+# ------------------------------------------------------------------
+release-smoke: build
+	@echo ""
+	@echo "🔥 Running release natural-stop smoke matrix..."
+	python3 "$(PROJECT_DIR)/scripts/verify_release_smoke.py" --bin "$(CLI)"
 
 # ------------------------------------------------------------------
 # Full benchmark (build + unit tests + perf + e2e + report)

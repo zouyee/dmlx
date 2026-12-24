@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "metal_common.h"
 #include "metal_prefill_attn.h"
 #include "metal_prefill_attn_kernels.h"
 
@@ -54,6 +55,8 @@ static DmlxPrefillAttn *dmlx_prefill_attn_create_impl(id<MTLDevice> dev, id<MTLC
             return NULL;
         }
 
+        (void)dmlx_attach_binary_archive(dev, lib, src, YES, MTLLanguageVersion3_1, "metal_prefill_attn");
+
         static const char *const kNames[2][2][2][2] = {
             {
                 {
@@ -86,17 +89,8 @@ static DmlxPrefillAttn *dmlx_prefill_attn_create_impl(id<MTLDevice> dev, id<MTLC
             for (int hi = 0; hi < 2; ++hi) {
                 for (int oi = 0; oi < 2; ++oi) {
                     for (int gi = 0; gi < 2; ++gi) {
-                        NSString *name = [NSString stringWithUTF8String:kNames[qi][hi][oi][gi]];
-                        id<MTLFunction> fn = [lib newFunctionWithName:name];
-                        if (!fn) {
-                            fprintf(stderr, "[metal_prefill_attn] missing kernel %s\n", kNames[qi][hi][oi][gi]);
-                            dmlx_prefill_attn_destroy(a);
-                            return NULL;
-                        }
-                        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+                        id<MTLComputePipelineState> pso = dmlx_make_pso(dev, lib, kNames[qi][hi][oi][gi], "metal_prefill_attn");
                         if (!pso) {
-                            fprintf(stderr, "[metal_prefill_attn] PSO failed for %s: %s\n",
-                                    kNames[qi][hi][oi][gi], err ? [[err localizedDescription] UTF8String] : "unknown");
                             dmlx_prefill_attn_destroy(a);
                             return NULL;
                         }

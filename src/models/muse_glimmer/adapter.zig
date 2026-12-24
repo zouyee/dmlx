@@ -27,7 +27,7 @@ const VisionData = generation.VisionData;
 // Muse Glimmer 1.5 special stop token IDs: `<|end_of_text|>` (200001) and `<|eot|>` (200008).
 // `<|eom|>` (200007) also terminates `to=self` / `to=commentary` blocks, so tool-call `<|eom|>`
 // stops are handled contextually by `muse_output.Splitter` instead of here.
-const muse_stop_tokens = [_]u32{ 200001, 200008 };
+pub const muse_stop_tokens = [_]u32{ 200001, 200008 };
 const default_max_vision_patches: i64 = 4096;
 
 fn maxVisionPixels(vcfg: config_mod.MuseGlimmerVisionConfig) i64 {
@@ -332,11 +332,18 @@ const muse_native_decode_ops = generation.NativeDecodeOps{
     .batch = &muse_native_batch_ops,
 };
 
+pub const muse_stop_protocol = generation.StopProtocol{
+    .stop_tokens = &muse_stop_tokens,
+    .tool_protocol = .muse_channel,
+    .tool_call_end_token = 200007,
+};
+
 const muse_native_only_lifecycle = generation.LifecycleOps{
     .internal_cache = true,
     .configureKvQuant = &MuseGlimmerNativeOnlyAdapter.configureKvQuantFn,
     .configureSpeculative = &MuseGlimmerNativeOnlyAdapter.configureSpeculativeFn,
     .stop_tokens = &muse_stop_tokens,
+    .protocol = muse_stop_protocol,
 };
 
 pub fn load(

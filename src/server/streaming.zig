@@ -178,7 +178,7 @@ pub fn handleStreamingCompletion(
     // Structured multi-channel models (Inkling / Muse Glimmer): markers delimit
     // thinking, text, and tool blocks so reasoning and content stream live and
     // only tool blocks are held for tool_calls.
-    var structured = structured_output.StructuredSplitter.initForFamily(allocator, tool_family);
+    var structured = structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), tool_family);
     defer if (structured) |*sp| sp.deinit();
 
     while (true) {

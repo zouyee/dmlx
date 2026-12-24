@@ -50,6 +50,9 @@ pub const NativeCalibration = struct {
     // Indexed by [batch_size - 1][draft_nodes] where batch_size in 1..4, draft_nodes in 0..7.
     cost_ms: [MAX_BATCH][MAX_DRAFT + 1]f64 = .{.{0.0} ** (MAX_DRAFT + 1)} ** MAX_BATCH,
     cost_samples: [MAX_BATCH][MAX_DRAFT + 1]u32 = .{.{0} ** (MAX_DRAFT + 1)} ** MAX_BATCH,
+    /// Online EMA of observed aggregate throughput (emitted tokens / s) per batch size.
+    batch_tps_ema: [MAX_BATCH]f64 = .{0.0} ** MAX_BATCH,
+    batch_tps_samples: [MAX_BATCH]u32 = .{0} ** MAX_BATCH,
 
     // Prior per-position conditional acceptance rate p_i (index 0 unused, 1..MAX_DRAFT used).
     prior_p: [MAX_DRAFT + 1]f32 = .{ 1.0, 0.78, 0.72, 0.66, 0.60, 0.54, 0.48, 0.42 },
@@ -109,10 +112,25 @@ pub const NativeCalibration = struct {
         round_ms: f64,
         accepted_drafts_avg: f32,
     ) void {
-        if (batch_size == 0 or batch_size > MAX_BATCH or draft_nodes > MAX_DRAFT) return;
+        if (batch_size == 0 or batch_size > MAX_BATCH) return;
         if (!(round_ms > 0.05 and round_ms < 60_000.0)) return;
 
         const bi = batch_size - 1;
+        if (std.math.isFinite(accepted_drafts_avg) and accepted_drafts_avg >= 0.0) {
+            const emitted_total: f64 = @as(f64, @floatFromInt(batch_size)) * (1.0 + @as(f64, accepted_drafts_avg));
+            const obs_tps = emitted_total * 1000.0 / round_ms;
+            const bcnt = self.batch_tps_samples[bi];
+            if (bcnt == 0) {
+                self.batch_tps_ema[bi] = obs_tps;
+            } else {
+                const balpha: f64 = if (bcnt < 6) 1.0 / @as(f64, @floatFromInt(bcnt + 1)) else 0.15;
+                self.batch_tps_ema[bi] = balpha * obs_tps + (1.0 - balpha) * self.batch_tps_ema[bi];
+            }
+            self.batch_tps_samples[bi] = @min(bcnt + 1, 10_000);
+        }
+
+        if (draft_nodes > MAX_DRAFT) return;
+
         const cnt = self.cost_samples[bi][draft_nodes];
         if (cnt == 0) {
             self.cost_ms[bi][draft_nodes] = round_ms;
@@ -200,6 +218,35 @@ pub const NativeCalibration = struct {
             total += prod;
         }
         return total;
+    }
+
+    /// Online B>=2 pairing gate: compares observed B-way aggregate throughput against
+    /// B=1 throughput using live cost and acceptance statistics. Allows pairing during
+    /// cold-start warmup (< 4 samples on either side) or when aggregate throughput beats
+    /// serial execution by at least 3% (re-probes every 64 gated rounds).
+    pub fn shouldPairBatch(
+        self: *NativeCalibration,
+        batch_size: usize,
+        batch_draft_nodes: usize,
+        single_draft_nodes: usize,
+    ) bool {
+        _ = batch_draft_nodes;
+        _ = single_draft_nodes;
+        if (batch_size <= 1 or batch_size > MAX_BATCH or !self.enabled) return true;
+        if (std.c.getenv("DMLX_SPEC_PAIR_GATE")) |raw| {
+            const s = std.mem.span(raw);
+            if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return true;
+        }
+        const bi = batch_size - 1;
+        if (self.batch_tps_samples[0] < 4 or self.batch_tps_samples[bi] < 4) return true;
+
+        const serial_tps = self.batch_tps_ema[0];
+        const paired_tps = self.batch_tps_ema[bi];
+        if (serial_tps <= 0.0 or paired_tps <= 0.0) return true;
+        if (paired_tps >= serial_tps * 1.03) return true;
+
+        self.probe_counter += 1;
+        return (self.probe_counter % 64) == 0;
     }
 
     /// Picks throughput-optimal draft depth `n in [min_nodes..max_allowed]` for `batch_size`.

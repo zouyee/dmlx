@@ -103,6 +103,50 @@ pub fn cacheClearThreshold() CacheClearLimit {
 // Speculative Batching policies (DFlash2 / DSpine / MTP)
 // ------------------------------------------------------------------
 
+pub const BandwidthTier = enum {
+    low, // Base Apple Silicon (~100-170 GB/s) or <=24 GB unified memory
+    mid, // Pro tier (~200-273 GB/s)
+    high, // Max / Ultra tier (>=400 GB/s)
+};
+
+pub fn classifyBandwidthTier(brand: []const u8, total_ram_bytes: u64) BandwidthTier {
+    if (std.mem.indexOf(u8, brand, "Ultra") != null or std.mem.indexOf(u8, brand, "Max") != null) {
+        return .high;
+    }
+    if (std.mem.indexOf(u8, brand, "Pro") != null) {
+        return .mid;
+    }
+    const gib: u64 = 1024 * 1024 * 1024;
+    if (total_ram_bytes >= 64 * gib) return .high;
+    if (total_ram_bytes >= 36 * gib) return .mid;
+    return .low;
+}
+
+pub fn detectBandwidthTier() BandwidthTier {
+    var buf: [128]u8 = undefined;
+    var len: usize = buf.len;
+    const brand: []const u8 = if (expert_residency.readSysctlString("machdep.cpu.brand_string", &buf, &len))
+        buf[0..len]
+    else
+        "";
+    return classifyBandwidthTier(brand, expert_residency.detectTotalRamBytes());
+}
+
+/// Bandwidth-tiered default speculative draft window cap.
+/// Low-bandwidth base Macs (100-170 GB/s) cap at 4 draft tokens (L<=5) so
+/// wide MoE verify windows do not stall decode; Pro/Max/Ultra retain full 7.
+pub fn adaptiveSpecMaxDraftNodes(requested_max: usize) usize {
+    const req = @max(@as(usize, 1), requested_max);
+    if (envUsize("DMLX_SPEC_MAX_DRAFT_NODES")) |n| {
+        return @max(@as(usize, 1), @min(n, req));
+    }
+    const cap: usize = switch (detectBandwidthTier()) {
+        .low => 4,
+        .mid, .high => 7,
+    };
+    return @min(req, cap);
+}
+
 /// Adaptive default max concurrent slots for speculative batching scaled by
 /// Mac unified memory.
 pub fn adaptiveSpecMaxBatchSlots(total_ram_bytes: usize) usize {
@@ -493,6 +537,15 @@ test "adaptiveSpecMaxBatchSlots scales with Mac unified RAM" {
     try std.testing.expectEqual(@as(usize, 8), adaptiveSpecMaxBatchSlots(48 * gib));
     try std.testing.expectEqual(@as(usize, 16), adaptiveSpecMaxBatchSlots(64 * gib));
     try std.testing.expectEqual(@as(usize, 32), adaptiveSpecMaxBatchSlots(128 * gib));
+}
+
+test "classifyBandwidthTier maps Apple Silicon tiers accurately" {
+    const gib: u64 = 1024 * 1024 * 1024;
+    try std.testing.expectEqual(BandwidthTier.low, classifyBandwidthTier("Apple M4", 24 * gib));
+    try std.testing.expectEqual(BandwidthTier.low, classifyBandwidthTier("Apple M6", 32 * gib));
+    try std.testing.expectEqual(BandwidthTier.mid, classifyBandwidthTier("Apple M4 Pro", 48 * gib));
+    try std.testing.expectEqual(BandwidthTier.high, classifyBandwidthTier("Apple M4 Max", 64 * gib));
+    try std.testing.expectEqual(BandwidthTier.high, classifyBandwidthTier("Apple M5 Ultra", 256 * gib));
 }
 
 test "specMaxBatchSlots prioritizes explicit CLI over auto" {

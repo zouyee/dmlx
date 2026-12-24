@@ -13,11 +13,15 @@
 
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+#include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 #include "metal_kernels_common.h"
 
 #define DMLX_PAGE_SIZE_16K 16384ULL
@@ -192,6 +196,124 @@ static inline void dmlx_enc_set_bytes(
     [enc setBytes:bytes length:len atIndex:idx];
 }
 
+static inline uint64_t dmlx_fnv1a64_bytes(const void *ptr, size_t len, uint64_t h) {
+    const uint8_t *p = (const uint8_t *)ptr;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static inline BOOL dmlx_metal_cache_enabled(void) {
+    const char *env = getenv("DMLX_METAL_CACHE");
+    if (env && (env[0] == '0' || env[0] == 'f' || env[0] == 'F')) return NO;
+    return YES;
+}
+
+static const char kDmlxBinArchiveAssocKey = 0;
+
+static inline void dmlx_archive_schedule_flush(NSMutableDictionary *meta) {
+    if (!meta) return;
+#if __has_feature(objc_arc)
+    @synchronized(meta) {
+        meta[@"dirty"] = @YES;
+        if ([meta[@"scheduled"] boolValue]) return;
+        meta[@"scheduled"] = @YES;
+    }
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1LL * NSEC_PER_SEC)),
+        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+        ^{
+            @autoreleasepool {
+                @synchronized(meta) {
+                    meta[@"scheduled"] = @NO;
+                    if (![meta[@"dirty"] boolValue]) return;
+                    meta[@"dirty"] = @NO;
+                    id<MTLBinaryArchive> arch = meta[@"archive"];
+                    NSString *path = meta[@"path"];
+                    if (!arch || !path) return;
+                    NSString *dir = [path stringByDeletingLastPathComponent];
+                    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                              withIntermediateDirectories:YES
+                                                               attributes:nil
+                                                                    error:nil];
+                    NSString *tmpPath = [NSString stringWithFormat:@"%@.tmp.%d", path, (int)getpid()];
+                    NSURL *tmpUrl = [NSURL fileURLWithPath:tmpPath];
+                    NSError *serErr = nil;
+                    if ([arch serializeToURL:tmpUrl error:&serErr]) {
+                        rename(tmpPath.UTF8String, path.UTF8String);
+                    } else {
+                        unlink(tmpPath.UTF8String);
+                    }
+                }
+            }
+        }
+    );
+#else
+    (void)meta;
+#endif
+}
+
+static inline NSMutableDictionary *dmlx_attach_binary_archive(
+    id<MTLDevice> dev,
+    id<MTLLibrary> lib,
+    NSString *full_src,
+    BOOL fast_math,
+    MTLLanguageVersion lang_ver,
+    const char *tag
+) {
+#if __has_feature(objc_arc)
+    if (!dev || !lib || !dmlx_metal_cache_enabled()) return nil;
+    if (@available(macOS 11.0, *)) {
+        const char *home = getenv("HOME");
+        if (!home || !home[0]) return nil;
+        uint64_t h = 14695981039346656037ULL;
+        const char *dev_name = dev.name ? dev.name.UTF8String : "apple-gpu";
+        const char *src_utf8 = full_src ? full_src.UTF8String : "";
+        const char *safe_tag = (tag && tag[0]) ? tag : "dmlx";
+        uint64_t flags = ((uint64_t)lang_ver << 1) | (uint64_t)(fast_math ? 1 : 0);
+        h = dmlx_fnv1a64_bytes(dev_name, strlen(dev_name), h);
+        h = dmlx_fnv1a64_bytes(safe_tag, strlen(safe_tag), h);
+        h = dmlx_fnv1a64_bytes(&flags, sizeof(flags), h);
+        h = dmlx_fnv1a64_bytes(src_utf8, strlen(src_utf8), h);
+
+        NSString *home_str = [NSString stringWithUTF8String:home];
+        NSString *tag_str = [NSString stringWithUTF8String:safe_tag];
+        if (!home_str || !tag_str) return nil;
+        NSString *path = [NSString stringWithFormat:@"%@/.cache/dmlx/metal/%@_%016llx.metalbin",
+                          home_str, tag_str, (unsigned long long)h];
+
+        MTLBinaryArchiveDescriptor *bdesc = [[MTLBinaryArchiveDescriptor alloc] init];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
+            bdesc.url = [NSURL fileURLWithPath:path];
+        }
+        NSError *berr = nil;
+        id<MTLBinaryArchive> arch = [dev newBinaryArchiveWithDescriptor:bdesc error:&berr];
+        if (!arch && bdesc.url != nil) {
+            // Corrupted or OS-incompatible cache file: recreate empty archive.
+            unlink(path.UTF8String);
+            bdesc.url = nil;
+            berr = nil;
+            arch = [dev newBinaryArchiveWithDescriptor:bdesc error:&berr];
+        }
+        if (!arch) return nil;
+
+        NSMutableDictionary *meta = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+            arch, @"archive",
+            path, @"path",
+            @NO, @"dirty",
+            @NO, @"scheduled",
+            nil];
+        objc_setAssociatedObject(lib, &kDmlxBinArchiveAssocKey, meta, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return meta;
+    }
+#else
+    (void)dev; (void)lib; (void)full_src; (void)fast_math; (void)lang_ver; (void)tag;
+#endif
+    return nil;
+}
+
 static inline id<MTLLibrary> dmlx_compile_library(
     id<MTLDevice> dev,
     const char *model_msl,
@@ -221,7 +343,9 @@ static inline id<MTLLibrary> dmlx_compile_library(
     if (!lib) {
         fprintf(stderr, "[%s] Metal compile failed: %s\n",
                 tag, err ? err.localizedDescription.UTF8String : "unknown");
+        return nil;
     }
+    (void)dmlx_attach_binary_archive(dev, lib, full_src, fast_math, lang_ver, tag);
     return lib;
 }
 
@@ -238,7 +362,39 @@ static inline id<MTLComputePipelineState> dmlx_make_pso(
         return nil;
     }
     NSError *err = nil;
-    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+    id<MTLComputePipelineState> pso = nil;
+    if (@available(macOS 11.0, *)) {
+        NSMutableDictionary *meta = objc_getAssociatedObject(lib, &kDmlxBinArchiveAssocKey);
+        id<MTLBinaryArchive> arch = meta ? meta[@"archive"] : nil;
+        if (arch) {
+            MTLComputePipelineDescriptor *desc = [[MTLComputePipelineDescriptor alloc] init];
+            desc.computeFunction = fn;
+            desc.binaryArchives = @[arch];
+            // Fast path: load directly from binary archive without recompiling or dirtying cache.
+            pso = [dev newComputePipelineStateWithDescriptor:desc
+                                                     options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                  reflection:nil
+                                                       error:&err];
+            if (pso) return pso;
+            err = nil;
+            // Cache miss: compile and persist into the binary archive asynchronously.
+            pso = [dev newComputePipelineStateWithDescriptor:desc
+                                                     options:MTLPipelineOptionNone
+                                                  reflection:nil
+                                                       error:&err];
+            if (pso) {
+                NSError *addErr = nil;
+                @synchronized(meta) {
+                    if ([arch addComputePipelineFunctionsWithDescriptor:desc error:&addErr]) {
+                        dmlx_archive_schedule_flush(meta);
+                    }
+                }
+                return pso;
+            }
+            err = nil;
+        }
+    }
+    pso = [dev newComputePipelineStateWithFunction:fn error:&err];
     if (!pso) {
         fprintf(stderr, "[%s] PSO build failed for %s: %s\n",
                 tag, name, err ? err.localizedDescription.UTF8String : "unknown");

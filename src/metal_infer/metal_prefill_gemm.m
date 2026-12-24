@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "metal_common.h"
 #include "metal_prefill_gemm.h"
 #include "metal_prefill_gemm_kernels.h"
 #include "cpu_sme.h"
@@ -69,22 +70,15 @@ static DmlxPrefillGemm *dmlx_prefill_gemm_create_impl(DmlxMetalRuntime *rt, id<M
             return NULL;
         }
 
-        id<MTLFunction> fn_q4 = [lib newFunctionWithName:@"dmlx_prefill_qmm_q4_g64"];
-        id<MTLFunction> fn_q4_f16 = [lib newFunctionWithName:@"dmlx_prefill_qmm_q4_g64_f16"];
-        id<MTLFunction> fn_bf16 = [lib newFunctionWithName:@"dmlx_prefill_gemm_bf16"];
-        id<MTLFunction> fn_gather = [lib newFunctionWithName:@"dmlx_prefill_gather_qmm_q4_g64"];
-        if (!fn_q4 || !fn_q4_f16 || !fn_bf16 || !fn_gather) {
-            fprintf(stderr, "[metal_prefill_gemm] missing kernel entry points\n");
-            return NULL;
-        }
+        (void)dmlx_attach_binary_archive(dev, lib, src, YES, MTLLanguageVersion3_1, "metal_prefill_gemm");
 
-        id<MTLComputePipelineState> pso_q4 = [dev newComputePipelineStateWithFunction:fn_q4 error:&err];
+        id<MTLComputePipelineState> pso_q4 = dmlx_make_pso(dev, lib, "dmlx_prefill_qmm_q4_g64", "metal_prefill_gemm");
         if (!pso_q4) return NULL;
-        id<MTLComputePipelineState> pso_q4_f16 = [dev newComputePipelineStateWithFunction:fn_q4_f16 error:&err];
+        id<MTLComputePipelineState> pso_q4_f16 = dmlx_make_pso(dev, lib, "dmlx_prefill_qmm_q4_g64_f16", "metal_prefill_gemm");
         if (!pso_q4_f16) return NULL;
-        id<MTLComputePipelineState> pso_bf16 = [dev newComputePipelineStateWithFunction:fn_bf16 error:&err];
+        id<MTLComputePipelineState> pso_bf16 = dmlx_make_pso(dev, lib, "dmlx_prefill_gemm_bf16", "metal_prefill_gemm");
         if (!pso_bf16) return NULL;
-        id<MTLComputePipelineState> pso_gather = [dev newComputePipelineStateWithFunction:fn_gather error:&err];
+        id<MTLComputePipelineState> pso_gather = dmlx_make_pso(dev, lib, "dmlx_prefill_gather_qmm_q4_g64", "metal_prefill_gemm");
         if (!pso_gather) return NULL;
 
         // Optional Metal 4 MPP BF16 + Q4_G64_F16 GEMM (macOS 26+, policy controlled by runtime_config.zig, static interior slice).
@@ -96,26 +90,21 @@ static DmlxPrefillGemm *dmlx_prefill_gemm_create_impl(DmlxMetalRuntime *rt, id<M
             if (@available(macOS 26.0, *)) {
                 MTLCompileOptions *mpp_opts = [[MTLCompileOptions alloc] init];
                 mpp_opts.mathMode = MTLMathModeFast;
-                mpp_opts.languageVersion = (MTLLanguageVersion)((4u << 16) | 0u);
+                const MTLLanguageVersion mpp_ver = (MTLLanguageVersion)((4u << 16) | 0u);
+                mpp_opts.languageVersion = mpp_ver;
                 NSError *mpp_err = nil;
                 NSString *mpp_src = [NSString stringWithUTF8String:kDmlxPrefillGemmMppMSL];
                 id<MTLLibrary> mpp_lib = [dev newLibraryWithSource:mpp_src options:mpp_opts error:&mpp_err];
                 if (mpp_lib) {
-                    id<MTLFunction> fn_mpp_f32 = [mpp_lib newFunctionWithName:@"dmlx_prefill_gemm_bf16_mpp_f32"];
-                    id<MTLFunction> fn_mpp_bf16 = [mpp_lib newFunctionWithName:@"dmlx_prefill_gemm_bf16_mpp_bf16"];
-                    id<MTLFunction> fn_mpp_q4_f16 = [mpp_lib newFunctionWithName:@"dmlx_prefill_gemm_q4_g64_f16_mpp"];
-                    if (fn_mpp_f32 && fn_mpp_bf16) {
-                        id<MTLComputePipelineState> p_f32 = [dev newComputePipelineStateWithFunction:fn_mpp_f32 error:&mpp_err];
-                        id<MTLComputePipelineState> p_bf16 = [dev newComputePipelineStateWithFunction:fn_mpp_bf16 error:&mpp_err];
-                        if (p_f32 && p_bf16) {
-                            pso_bf16_mpp_f32 = p_f32;
-                            pso_bf16_mpp_bf16 = p_bf16;
-                        }
+                    (void)dmlx_attach_binary_archive(dev, mpp_lib, mpp_src, YES, mpp_ver, "metal_prefill_gemm_mpp");
+                    id<MTLComputePipelineState> p_f32 = dmlx_make_pso(dev, mpp_lib, "dmlx_prefill_gemm_bf16_mpp_f32", "metal_prefill_gemm_mpp");
+                    id<MTLComputePipelineState> p_bf16 = dmlx_make_pso(dev, mpp_lib, "dmlx_prefill_gemm_bf16_mpp_bf16", "metal_prefill_gemm_mpp");
+                    if (p_f32 && p_bf16) {
+                        pso_bf16_mpp_f32 = p_f32;
+                        pso_bf16_mpp_bf16 = p_bf16;
                     }
-                    if (fn_mpp_q4_f16) {
-                        id<MTLComputePipelineState> p_q4 = [dev newComputePipelineStateWithFunction:fn_mpp_q4_f16 error:&mpp_err];
-                        if (p_q4) pso_q4_g64_f16_mpp = p_q4;
-                    }
+                    id<MTLComputePipelineState> p_q4 = dmlx_make_pso(dev, mpp_lib, "dmlx_prefill_gemm_q4_g64_f16_mpp", "metal_prefill_gemm_mpp");
+                    if (p_q4) pso_q4_g64_f16_mpp = p_q4;
                 } else if (mpp_err) {
                     fprintf(stderr, "[metal_prefill_gemm] Metal 4 MPP compile failed: %s\n",
                             [[mpp_err localizedDescription] UTF8String]);

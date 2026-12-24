@@ -338,7 +338,7 @@ fn handleResponsesStream(
     // Structured multi-channel models (Inkling / Muse Glimmer): only content
     // blocks reach output_text; reasoning is dropped and tool blocks are parsed
     // at end of stream.
-    var structured = structured_output.StructuredSplitter.initForFamily(allocator, family);
+    var structured = structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), family);
     defer if (structured) |*sp| sp.deinit();
 
     // Qwen / Qwen4: strip `<think>...</think>` prefix when thinking is enabled

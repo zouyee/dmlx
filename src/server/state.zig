@@ -157,6 +157,29 @@ pub const ServerState = struct {
         return contextLimitMessageFor(allocator, self.context_limit, prompt_tokens, max_new_tokens);
     }
 
+    pub fn stopProtocol(self: *const ServerState) root.generation.StopProtocol {
+        if (self.vtable.lifecycle) |lc| return lc.protocol;
+        return .{};
+    }
+
+    pub fn warmupNativeDecode(self: *const ServerState) void {
+        const nd = self.vtable.native_decode orelse return;
+        if (std.c.getenv("DMLX_STARTUP_WARMUP")) |raw| {
+            const s = std.mem.span(raw);
+            if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return;
+        }
+        const t0 = std.c.mach_absolute_time();
+        const dummy_toks = [_]u32{ 1, 1 };
+        _ = nd.forward(self.vtable.ptr, &dummy_toks, null) catch |err| {
+            std.log.warn("[startup] warmup forward skipped: {}", .{err});
+        };
+        nd.reset(self.vtable.ptr) catch |err| {
+            std.log.warn("[startup] warmup reset failed: {}", .{err});
+        };
+        const warmup_ms: f64 = @as(f64, @floatFromInt(std.c.mach_absolute_time() - t0)) / 24000.0;
+        std.log.info("[startup] warmed up native Metal pipelines in {d:.1} ms", .{warmup_ms});
+    }
+
     pub fn deinit(self: *ServerState) void {
         self.running = false;
         self.engine_running.store(false, .release);
@@ -280,6 +303,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         };
         server_state.tokenizer_strategy = server_state.tokenizer_backend.asStrategy();
         std.log.info("Native mode: engine ready (vocab={d}, layers={d})", .{ ne.config.vocab_size, ne.config.num_hidden_layers });
+        server_state.warmupNativeDecode();
         return server_state;
     }
 
@@ -339,8 +363,9 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
 
     var stop_tokens: []const u32 = &.{};
     if (vtable.lifecycle) |lc| {
-        if (lc.stop_tokens.len > 0) {
-            stop_tokens = try allocator.dupe(u32, lc.stop_tokens);
+        const declared = lc.effectiveStopTokens();
+        if (declared.len > 0) {
+            stop_tokens = try allocator.dupe(u32, declared);
         }
     }
     if (stop_tokens.len == 0) {
@@ -392,6 +417,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
             }
         }
     }
+    server_state.warmupNativeDecode();
     return server_state;
 }
 

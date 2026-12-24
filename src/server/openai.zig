@@ -1033,7 +1033,7 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
     var all_text = std.ArrayList(u8).empty;
     defer all_text.deinit(allocator);
     const live_family = toolFamily(state, req.model);
-    var live_structured = if (tool_system != null) structured_output.StructuredSplitter.initForFamily(allocator, live_family) else null;
+    var live_structured = if (tool_system != null) structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), live_family) else null;
     defer if (live_structured) |*sp| sp.deinit();
 
     var finish_reason: []const u8 = "stop";
@@ -1110,7 +1110,7 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
     var tool_text: []const u8 = final_text;
     var inkling = InklingSplit.init(allocator);
     defer inkling.deinit();
-    var structured = structured_output.StructuredSplitter.initForFamily(allocator, family);
+    var structured = structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), family);
     defer if (structured) |*sp| sp.deinit();
     if (family == .inkling) {
         try inkling.run(final_text, tool_system != null);

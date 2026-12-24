@@ -142,6 +142,26 @@ pub const NativeDecodeOps = struct {
     batch: ?*const NativeBatchOps = null,
 };
 
+/// Declarative tool-call framing protocol for response/stream splitters.
+pub const ToolCallProtocol = enum {
+    /// Standard XML/JSON tool_call blocks (`<tool_call>...</tool_call>`).
+    standard_xml,
+    /// Muse-Glimmer channel protocol (`<|start|>assistant to=...<|message|>...<|eom|>`).
+    muse_channel,
+};
+
+/// Declarative stop-sequence and tool-call token contract owned by each model adapter.
+pub const StopProtocol = struct {
+    /// Unconditional EOS / EOT stop token IDs.
+    stop_tokens: []const u32 = &.{},
+    /// Optional contextual stop strings (e.g. turn boundaries).
+    stop_strings: []const []const u8 = &.{},
+    /// Tool-call framing protocol for response/stream splitters.
+    tool_protocol: ToolCallProtocol = .standard_xml,
+    /// Optional contextual tool-call end token (e.g. Muse `<|eom|>` = 200007).
+    tool_call_end_token: ?u32 = null,
+};
+
 /// Cohesive model lifecycle & cache hooks exposed through `ModelVTable.lifecycle`.
 pub const LifecycleOps = struct {
     /// True when the model owns its KV/recurrent state internally.
@@ -150,8 +170,15 @@ pub const LifecycleOps = struct {
     configureSpeculative: ?*const fn (ctx: *anyopaque, speculative_mtp: ?usize, max_seq_len: usize, io: std.Io) bool = null,
     /// Optional KV cache quantization configuration hook invoked before `configureSpeculative`.
     configureKvQuant: ?*const fn (ctx: *anyopaque, bits: u8, group_size: usize) void = null,
-    /// Optional model-declared EOS/EOT stop token IDs.
+    /// Optional model-declared EOS/EOT stop token IDs (legacy alias; prefer `protocol.stop_tokens`).
     stop_tokens: []const u32 = &.{},
+    /// Declarative stop and tool-call protocol contract.
+    protocol: StopProtocol = .{},
+
+    pub fn effectiveStopTokens(self: *const LifecycleOps) []const u32 {
+        if (self.protocol.stop_tokens.len > 0) return self.protocol.stop_tokens;
+        return self.stop_tokens;
+    }
 };
 
 pub const internal_cache_lifecycle = LifecycleOps{ .internal_cache = true };

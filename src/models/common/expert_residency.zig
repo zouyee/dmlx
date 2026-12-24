@@ -45,6 +45,15 @@ pub const ExpertResidencyPlan = struct {
     pin_routed_experts: bool,
 };
 
+pub fn readSysctlString(name: [*:0]const u8, buf: []u8, out_len: *usize) bool {
+    if (builtin.os.tag != .macos) return false;
+    var len: usize = buf.len;
+    if (sysctlbyname(name, buf.ptr, &len, null, 0) != 0) return false;
+    while (len > 0 and buf[len - 1] == 0) len -= 1;
+    out_len.* = len;
+    return true;
+}
+
 pub fn detectTotalRamBytes() u64 {
     if (builtin.os.tag != .macos) return 0;
     var mem_bytes: u64 = 0;

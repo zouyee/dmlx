@@ -68,6 +68,8 @@ pub const Metrics = struct {
     prompt_tokens_total: std.atomic.Value(u64),
     mtp_drafts_total: std.atomic.Value(u64),
     mtp_accepted_drafts_total: std.atomic.Value(u64),
+    mtp_rounds_total: std.atomic.Value(u64),
+    mtp_verify_duration_us_total: std.atomic.Value(u64),
 
     pub fn init() Metrics {
         var routes: [route_names.len]RouteCounters = undefined;
@@ -84,6 +86,8 @@ pub const Metrics = struct {
             .prompt_tokens_total = std.atomic.Value(u64).init(0),
             .mtp_drafts_total = std.atomic.Value(u64).init(0),
             .mtp_accepted_drafts_total = std.atomic.Value(u64).init(0),
+            .mtp_rounds_total = std.atomic.Value(u64).init(0),
+            .mtp_verify_duration_us_total = std.atomic.Value(u64).init(0),
         };
     }
 
@@ -129,8 +133,16 @@ pub const Metrics = struct {
     }
 
     pub fn addMtpDrafts(self: *Metrics, proposed: u64, accepted: u64) void {
+        self.addMtpRound(proposed, accepted, 0);
+    }
+
+    pub fn addMtpRound(self: *Metrics, proposed: u64, accepted: u64, verify_us: u64) void {
         _ = self.mtp_drafts_total.fetchAdd(proposed, .monotonic);
         _ = self.mtp_accepted_drafts_total.fetchAdd(accepted, .monotonic);
+        _ = self.mtp_rounds_total.fetchAdd(1, .monotonic);
+        if (verify_us > 0) {
+            _ = self.mtp_verify_duration_us_total.fetchAdd(verify_us, .monotonic);
+        }
     }
 
     /// Add one request's phase durations; null phases did not run.
@@ -196,12 +208,31 @@ pub const Metrics = struct {
         try out.appendSlice(allocator, "# TYPE dmlx_prompt_tokens_total counter\n");
         try out.print(allocator, "dmlx_prompt_tokens_total {d}\n", .{self.prompt_tokens_total.load(.monotonic)});
 
+        const mtp_drafts = self.mtp_drafts_total.load(.monotonic);
+        const mtp_accepted = self.mtp_accepted_drafts_total.load(.monotonic);
+        const mtp_rounds = self.mtp_rounds_total.load(.monotonic);
+        const mtp_verify_s = @as(f64, @floatFromInt(self.mtp_verify_duration_us_total.load(.monotonic))) / 1e6;
+        const mtp_avg_acc: f64 = if (mtp_rounds > 0) @as(f64, @floatFromInt(mtp_accepted)) / @as(f64, @floatFromInt(mtp_rounds)) else 0.0;
+        const mtp_acc_rate: f64 = if (mtp_drafts > 0) @as(f64, @floatFromInt(mtp_accepted)) / @as(f64, @floatFromInt(mtp_drafts)) else 0.0;
+
         try out.appendSlice(allocator, "# HELP dmlx_mtp_drafts_total MTP draft tokens proposed.\n");
         try out.appendSlice(allocator, "# TYPE dmlx_mtp_drafts_total counter\n");
-        try out.print(allocator, "dmlx_mtp_drafts_total {d}\n", .{self.mtp_drafts_total.load(.monotonic)});
+        try out.print(allocator, "dmlx_mtp_drafts_total {d}\n", .{mtp_drafts});
         try out.appendSlice(allocator, "# HELP dmlx_mtp_accepted_drafts_total MTP draft tokens accepted by the verifier.\n");
         try out.appendSlice(allocator, "# TYPE dmlx_mtp_accepted_drafts_total counter\n");
-        try out.print(allocator, "dmlx_mtp_accepted_drafts_total {d}\n", .{self.mtp_accepted_drafts_total.load(.monotonic)});
+        try out.print(allocator, "dmlx_mtp_accepted_drafts_total {d}\n", .{mtp_accepted});
+        try out.appendSlice(allocator, "# HELP dmlx_mtp_rounds_total Speculative verify rounds executed.\n");
+        try out.appendSlice(allocator, "# TYPE dmlx_mtp_rounds_total counter\n");
+        try out.print(allocator, "dmlx_mtp_rounds_total {d}\n", .{mtp_rounds});
+        try out.appendSlice(allocator, "# HELP dmlx_mtp_verify_seconds_sum Cumulative speculative verify duration in seconds.\n");
+        try out.appendSlice(allocator, "# TYPE dmlx_mtp_verify_seconds_sum counter\n");
+        try out.print(allocator, "dmlx_mtp_verify_seconds_sum {d:.6}\n", .{mtp_verify_s});
+        try out.appendSlice(allocator, "# HELP dmlx_mtp_avg_accepted_drafts Mean accepted draft tokens per verify round.\n");
+        try out.appendSlice(allocator, "# TYPE dmlx_mtp_avg_accepted_drafts gauge\n");
+        try out.print(allocator, "dmlx_mtp_avg_accepted_drafts {d:.4}\n", .{mtp_avg_acc});
+        try out.appendSlice(allocator, "# HELP dmlx_mtp_acceptance_rate Ratio of accepted drafts to proposed drafts.\n");
+        try out.appendSlice(allocator, "# TYPE dmlx_mtp_acceptance_rate gauge\n");
+        try out.print(allocator, "dmlx_mtp_acceptance_rate {d:.4}\n", .{mtp_acc_rate});
 
         try out.appendSlice(allocator, "# HELP dmlx_active_requests Requests currently being processed.\n");
         try out.appendSlice(allocator, "# TYPE dmlx_active_requests gauge\n");

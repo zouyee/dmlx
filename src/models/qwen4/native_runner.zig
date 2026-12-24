@@ -380,10 +380,14 @@ pub const Qwen4NativeRunner = struct {
     }
 
     pub fn configureKvQuant(self: *Qwen4NativeRunner, bits: u8) void {
-        self.kv_quant_bits = bits;
-        const rc = qwen4_nv.qwen4_native_configure_kv_quant(self.eng, @intCast(bits), 262144);
+        const eff_bits: u8 = if (bits == 4) blk: {
+            std.log.warn("[qwen4_native] Hadamard Q4 KV is not enabled on Qwen4; keeping Hadamard Q8 KV instead of falling back to BF16", .{});
+            break :blk 8;
+        } else bits;
+        self.kv_quant_bits = eff_bits;
+        const rc = qwen4_nv.qwen4_native_configure_kv_quant(self.eng, @intCast(eff_bits), 262144);
         if (rc != 0) {
-            std.log.warn("[qwen4_native] configureKvQuant(bits={d}) failed (rc={d})", .{ bits, rc });
+            std.log.warn("[qwen4_native] configureKvQuant(bits={d}) failed (rc={d})", .{ eff_bits, rc });
         }
     }
 
@@ -1388,6 +1392,15 @@ pub const Qwen4NativeRunner = struct {
         // the ultra-fast S<=8 path; for B=3 use 4 draft nodes (S=15 <= 16, fills the same
         // tile16 QMM and m16 lm_head tile); for B=4 use 3 draft nodes (S=16).
         const round_nodes: usize = if (B == 1) 7 else if (B == 2) 3 else if (B == 3) 4 else 3;
+        if (B == 2 and !self.spec.shouldPairBatch(2, round_nodes, 7)) {
+            for (0..B) |bi| {
+                const sub_slots = [_]usize{active_slots[bi]};
+                const sub_anchors = [_]u32{anchors[bi]};
+                const sub_params: ?[]const generation.NativeSampleParams = if (sample_params) |ps| ps[bi .. bi + 1] else null;
+                try self.stepBatchSpeculativeImpl(&sub_slots, &sub_anchors, sub_params, out_tokens[bi .. bi + 1], out_counts[bi .. bi + 1]);
+            }
+            return;
+        }
         var draft_toks: [4][7]u32 = undefined;
         var draft_pars: [4][7]i32 = undefined;
         var draft_lens: [4]usize = .{0} ** 4;
