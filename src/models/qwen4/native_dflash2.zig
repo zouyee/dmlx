@@ -636,6 +636,18 @@ pub const Qwen4NativeDFlash2 = struct {
     }
 
     pub fn draftTreeWithBranching(self: *Qwen4NativeDFlash2, anchor: u32, max_nodes: usize, max_children: usize) !draft_tree.DraftTree {
+        return self.draftTreeSampled(anchor, max_nodes, max_children, self.ring_fed, 0.0, 0);
+    }
+
+    pub fn draftTreeSampled(
+        self: *Qwen4NativeDFlash2,
+        anchor: u32,
+        max_nodes: usize,
+        max_children: usize,
+        anchor_pos: i64,
+        temperature: f32,
+        seed: u64,
+    ) !draft_tree.DraftTree {
         if (self.subset_split > 0 and anchor >= @as(u32, @intCast(self.subset_split)) and anchor < @as(u32, @intCast(self.vocab_trail))) {
             self.subset_oob_cnt += 1;
             if (self.subset_oob_cnt >= 3) self.use_subset = false;
@@ -680,11 +692,11 @@ pub const Qwen4NativeDFlash2 = struct {
             scb_ptr,
             pcb_ptr,
             anchor,
-            self.ring_fed,
+            anchor_pos,
             eff_max_nodes,
             max_children,
-            0.0,
-            0,
+            temperature,
+            seed,
         );
     }
 

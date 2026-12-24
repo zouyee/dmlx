@@ -676,6 +676,7 @@ pub const Qwen4NativeRunner = struct {
     ) !usize {
         if (out_tokens.len == 0) return 0;
 
+        const round_seed: u64 = if (sample_params) |p| p.rand.int(u64) else 0;
         var draft_toks: [7]u32 = undefined;
         var draft_pars: [7]i32 = undefined;
         var n_draft: usize = self.spec.queryBypass(&draft_toks, &draft_pars);
@@ -702,7 +703,8 @@ pub const Qwen4NativeRunner = struct {
             const round_nodes: usize = 7;
             const cur_pos: i32 = if (self.states.full.len > 0) self.states.full[0].offset else 0;
             const max_ch: usize = if (cur_pos < 2048) 4 else 2;
-            var tree = try df2.draftTreeWithBranching(anchor_tok, round_nodes, max_ch);
+            const draft_temp: f32 = if (sample_params) |p| p.temperature else 0.0;
+            var tree = try df2.draftTreeSampled(anchor_tok, round_nodes, max_ch, @intCast(cur_pos), draft_temp, round_seed);
             defer tree.deinit();
             n_draft = @min(tree.tokens.len, 7);
             for (0..n_draft) |i| {
@@ -847,7 +849,7 @@ pub const Qwen4NativeRunner = struct {
                 p.temperature,
                 eff_top_p,
                 eff_top_k,
-                p.rand.int(u64),
+                round_seed,
                 &pos_u32,
                 &pred_ids,
             ) != 0) return error.Qwen4NativeVerifyFailed;
