@@ -145,7 +145,7 @@ Track every shared optimization here so new models and follow-up campaigns do no
 | Capability | Qwen4-35B-A3B | Qwen3.8-27B | Inkling-2-Mini | Muse-Glimmer-30B | Shared Source of Truth |
 | --- | --- | --- | --- | --- | --- |
 | Exact Prefix Cache (`>=32 tok`, multi-slot) | Yes | Yes | Yes | Yes | Per-model `native_prefix.zig` pattern |
-| Wide Copy Window (`W=16`, `DualSam >= 12`) | Yes (`315 tok/s` edit) | Pending (`qwen38_verify.m` `MAX_L=8`) | Pending (`L>8` verify debug) | Yes | `NativeSpecPlanner.queryWideBypass` + `NativeBatchOps` `[][16]u32` |
+| Wide Copy Window (`W=16`, `DualSam >= 12`) | Yes (`315 tok/s` edit) | Pending (`qwen38_verify.m` `MAX_L=8`) | Yes (`DualSam == 15`, `~180–198 tok/s` copy) | Yes | `NativeSpecPlanner.queryWideBypass` + `NativeBatchOps` `[][16]u32` |
 | Coupled Keyed Gumbel-Max Sampled Drafting | Yes | DSpine independent path | Yes | Pending (greedy tree only) | `draft_tree.zig` + `verifySampledTokenKeyed` |
 | BF16 GDN SSM State (FP32 inner recurrence) | Yes (30 layers) | Yes (48 layers) | N/A (no GDN) | N/A (no GDN) | `qwen4_verify.m` / `qwen38_verify.m` |
 | Native Continuous Batching (`NativeBatchOps`) | Yes (`B<=4`) | Yes (`B<=2`) | Yes (`B<=4`) | Yes (`B<=2`) | `src/generation.zig` + `src/engine/engine_loop.zig` |

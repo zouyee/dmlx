@@ -1310,9 +1310,18 @@ pub const Inkling2NativeRunner = struct {
 
         const round_seed: u64 = if (sample_params) |p| p.rand.int(u64) else 0;
         const cur_pos: i32 = self.visits[0].cache_len;
-        var draft_toks: [7]u32 = undefined;
-        var draft_pars: [7]i32 = undefined;
-        var n_draft: usize = self.spec.queryBypass(&draft_toks, &draft_pars);
+        var draft_toks: [15]u32 = undefined;
+        var draft_pars: [15]i32 = undefined;
+        // Inkling-2-Mini runs 52 loop visits, so L=16 costs ~85 ms vs L=8 ~50 ms (~1.7x).
+        // Require a full 15-token exact DualSam hit before promoting to W=16 (+18%..+24%).
+        var n_draft: usize = self.spec.queryWideBypass(
+            &draft_toks,
+            &draft_pars,
+            out_tokens.len,
+            native_spec.NativeSpecPlanner.WIDE_COPY_STANDARD_MAX,
+            native_spec.NativeSpecPlanner.WIDE_COPY_MAX_DRAFTS,
+            native_spec.NativeSpecPlanner.WIDE_COPY_MAX_DRAFTS,
+        );
         const used_bypass = (n_draft > 0);
 
         if (used_bypass) {
@@ -1345,7 +1354,7 @@ pub const Inkling2NativeRunner = struct {
                 draft_toks[i] = tree.tokens[i];
                 draft_pars[i] = @intCast(tree.parents[i]);
             }
-            self.spec.graftDraftTree(&draft_toks, &draft_pars, &n_draft);
+            self.spec.graftDraftTree(draft_toks[0..7], draft_pars[0..7], &n_draft);
         }
         const t1 = if (prof) std.c.mach_absolute_time() else 0;
 
@@ -1362,10 +1371,10 @@ pub const Inkling2NativeRunner = struct {
             return 1;
         }
 
-        const L: usize = @min(1 + n_draft, 8);
-        var verify_ids: [8]u32 = undefined;
-        var parents: [8]i32 = undefined;
-        var depths: [8]i32 = undefined;
+        const L: usize = @min(1 + n_draft, @min(@as(usize, 16), out_tokens.len));
+        var verify_ids: [16]u32 = undefined;
+        var parents: [16]i32 = undefined;
+        var depths: [16]i32 = undefined;
         verify_ids[0] = anchor_tok;
         parents[0] = -1;
         depths[0] = 0;
@@ -1404,7 +1413,7 @@ pub const Inkling2NativeRunner = struct {
         // Lossless acceptance walk along the verified tree (greedy or exact sampled).
         const vocab = self.cfg.unpadded_vocab_size;
         const logits_base: ?[*]const f32 = if (vout.logits_f32) |ptr| @ptrCast(@alignCast(ptr)) else null;
-        var accepted_path: [8]i32 = undefined;
+        var accepted_path: [16]i32 = undefined;
         var acc_len: usize = 0;
         const cap_out = @min(out_tokens.len, L);
         var cur_row: usize = 0;
