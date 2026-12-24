@@ -195,7 +195,7 @@ const Inkling2NativeOnlyAdapter = struct {
         raw: *anyopaque,
         active_slots: []const usize,
         anchors: []const u32,
-        out_tokens: [][8]u32,
+        out_tokens: [][16]u32,
         out_counts: []usize,
     ) anyerror!void {
         const self: *Inkling2NativeOnlyAdapter = @ptrCast(@alignCast(raw));
@@ -209,7 +209,7 @@ const Inkling2NativeOnlyAdapter = struct {
         active_slots: []const usize,
         anchors: []const u32,
         params: []const generation.NativeSampleParams,
-        out_tokens: [][8]u32,
+        out_tokens: [][16]u32,
         out_counts: []usize,
     ) anyerror!void {
         const self: *Inkling2NativeOnlyAdapter = @ptrCast(@alignCast(raw));

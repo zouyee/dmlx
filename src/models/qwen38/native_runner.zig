@@ -1104,7 +1104,7 @@ pub const Qwen38NativeRunner = struct {
         }
         for (&self.attn_states) |*s| s.offset += @intCast(acc_len);
         try self.active_tokens.appendSlice(self.allocator, verify_ids[0..acc_len]);
-        self.spec.observeRoundWithCal(self.spec.calibrationPtr(), 1, used_bypass, L - 1, acc_len - 1, vout.gpu_ms);
+        self.spec.observeRoundWithCal(self.spec.calibrationPtr(), 1, used_bypass, L -| 1, acc_len -| 1, vout.gpu_ms);
         self.spec.recordTokens(out_tokens[0..acc_len]);
         return acc_len;
     }
@@ -1213,7 +1213,7 @@ pub const Qwen38NativeRunner = struct {
         self: *Qwen38NativeRunner,
         active_slots: []const usize,
         anchors: []const u32,
-        out_tokens: [][8]u32,
+        out_tokens: [][16]u32,
         out_counts: []usize,
     ) !void {
         return self.stepBatchSpeculativeImpl(active_slots, anchors, null, out_tokens, out_counts);
@@ -1224,7 +1224,7 @@ pub const Qwen38NativeRunner = struct {
         active_slots: []const usize,
         anchors: []const u32,
         params: []const generation.NativeSampleParams,
-        out_tokens: [][8]u32,
+        out_tokens: [][16]u32,
         out_counts: []usize,
     ) !void {
         return self.stepBatchSpeculativeImpl(active_slots, anchors, params, out_tokens, out_counts);
@@ -1235,7 +1235,7 @@ pub const Qwen38NativeRunner = struct {
         active_slots: []const usize,
         anchors: []const u32,
         sample_params: ?[]const generation.NativeSampleParams,
-        out_tokens: [][8]u32,
+        out_tokens: [][16]u32,
         out_counts: []usize,
     ) !void {
         const B = active_slots.len;

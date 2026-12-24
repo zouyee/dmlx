@@ -115,7 +115,7 @@ const MuseGlimmerNativeOnlyAdapter = struct {
         ptr: *anyopaque,
         active_slots: []const usize,
         anchors: []const u32,
-        out_tokens: [][8]u32,
+        out_tokens: [][16]u32,
         out_counts: []usize,
     ) anyerror!void {
         const self: *MuseGlimmerNativeOnlyAdapter = @ptrCast(@alignCast(ptr));
@@ -129,7 +129,7 @@ const MuseGlimmerNativeOnlyAdapter = struct {
         active_slots: []const usize,
         anchors: []const u32,
         params: []const generation.NativeSampleParams,
-        out_tokens: [][8]u32,
+        out_tokens: [][16]u32,
         out_counts: []usize,
     ) anyerror!void {
         const self: *MuseGlimmerNativeOnlyAdapter = @ptrCast(@alignCast(ptr));

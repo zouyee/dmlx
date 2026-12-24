@@ -103,7 +103,7 @@ pub const NativeBatchOps = struct {
         ctx: *anyopaque,
         active_slots: []const usize,
         anchors: []const u32,
-        out_tokens: [][8]u32,
+        out_tokens: [][16]u32,
         out_counts: []usize,
     ) anyerror!void,
     stepBatchSpeculativeSampled: ?*const fn (
@@ -111,7 +111,7 @@ pub const NativeBatchOps = struct {
         active_slots: []const usize,
         anchors: []const u32,
         params: []const NativeSampleParams,
-        out_tokens: [][8]u32,
+        out_tokens: [][16]u32,
         out_counts: []usize,
     ) anyerror!void = null,
     releaseSlot: *const fn (ctx: *anyopaque, slot: usize) void,

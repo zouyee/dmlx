@@ -773,7 +773,7 @@ pub const EngineLoop = struct {
             }
             if (n_act == 0) return;
 
-            var out_tokens: [4][8]u32 = undefined;
+            var out_tokens: [4][16]u32 = undefined;
             var out_counts: [4]usize = .{ 0, 0, 0, 0 };
             if (any_sampled and batch.stepBatchSpeculativeSampled != null) {
                 try batch.stepBatchSpeculativeSampled.?(
