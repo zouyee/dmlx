@@ -190,6 +190,13 @@ int qwen4_native_sample_lm_head(
     const uint32_t *positions,
     int32_t *out_tokens);
 
+// Returns 1 if the preceding qwen4_native_sample_lm_head already executed GPU-chained
+// accept + conv/KV commit inside the verify CB, populating out_acc_len and out_path.
+int qwen4_native_last_gpu_commit(
+    Qwen4NativeEngine *eng,
+    int32_t *out_acc_len,
+    int32_t *out_path);
+
 // Commits the accepted path (acc_len rows from accepted_path[0..acc_len-1]) to all
 // GDN conv/ssm states, PLE conv_state, and compacts FullAttn KV slabs in ONE async CB.
 int qwen4_native_commit_tree(

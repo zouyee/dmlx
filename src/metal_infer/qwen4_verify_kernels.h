@@ -3904,6 +3904,91 @@ kernel void q4_lm_head_logits(
     }
 }
 
+// 16-row weight-shared N-split lm_head logits (4 sg x 8 cols/sg = 32 cols/TG):
+// reads 248K lm_head weights ONCE for W=16 sampled verify (2x less DRAM traffic vs 2 M-tiles).
+kernel void q4_lm_head_logits_m16(
+    const device bfloat* x [[buffer(0)]],
+    const device uchar* w [[buffer(1)]],
+    const device bfloat* sc [[buffer(2)]],
+    const device bfloat* bs [[buffer(3)]],
+    device bfloat* out_logits [[buffer(4)]],
+    constant uint& S [[buffer(5)]],
+    constant uint& V [[buffer(6)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x;
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint qid = lane >> 2u;
+    const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
+    const uint fn_ = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
+    const uint m_base = tgid.x * 16u;
+    const uint row0a = m_base + fn_;
+    const uint row1a = row0a + 1u;
+    const uint row0b = row0a + 8u;
+    const uint row1b = row0b + 1u;
+    const bool r0a = row0a < S, r1a = row1a < S;
+    const bool r0b = row0b < S, r1b = row1b < S;
+    const uint kx = (fm >> 1u) * 8u + (fm & 1u) * 4u;
+    const device bfloat* x0a = x + (size_t)min(row0a, S - 1u) * 2048u + kx;
+    const device bfloat* x1a = x + (size_t)min(row1a, S - 1u) * 2048u + kx;
+    const device bfloat* x0b = x + (size_t)min(row0b, S - 1u) * 2048u + kx;
+    const device bfloat* x1b = x + (size_t)min(row1b, S - 1u) * 2048u + kx;
+
+    const long nbase = (long)tgid.y * 32 + (long)sg * 8;
+    const long r0_row = nbase + (long)fm;
+    if (r0_row >= (long)V) return;
+    float2 out_a = float2(0.0f), out_b = float2(0.0f);
+
+    for (int g = 0; g < 32; ++g) {
+        simdgroup_matrix<float, 8, 8> acc_a = simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_matrix<float, 8, 8> acc_b = simdgroup_matrix<float, 8, 8>(0.0f);
+        float2 xs_a = float2(0.0f), xs_b = float2(0.0f);
+        const device uchar* w0 = w + r0_row * 1024 + (long)g * 32;
+        for (int qd = 0; qd < 2; ++qd) {
+            const int kq = g * 64 + qd * 32;
+            const bfloat4 v0a = *((const device bfloat4*)(x0a + kq));
+            const bfloat4 v1a = *((const device bfloat4*)(x1a + kq));
+            const bfloat4 v0b = *((const device bfloat4*)(x0b + kq));
+            const bfloat4 v1b = *((const device bfloat4*)(x1b + kq));
+            xs_a += float2(float(v0a[0]) + float(v0a[1]) + float(v0a[2]) + float(v0a[3]),
+                           float(v1a[0]) + float(v1a[1]) + float(v1a[2]) + float(v1a[3]));
+            xs_b += float2(float(v0b[0]) + float(v0b[1]) + float(v0b[2]) + float(v0b[3]),
+                           float(v1b[0]) + float(v1b[1]) + float(v1b[2]) + float(v1b[3]));
+            const uint wd0 = ((const device uint*)(w0 + qd * 16))[fn_ >> 1u];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                simdgroup_matrix<bfloat, 8, 8> ma, mb;
+                uint pr = ((wd0 >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
+                ma.thread_elements()[0] = as_type<bfloat>(ushort(pr));
+                ma.thread_elements()[1] = as_type<bfloat>(ushort(pr >> 16));
+                mb.thread_elements()[0] = v0a[j];
+                mb.thread_elements()[1] = v1a[j];
+                simdgroup_multiply_accumulate(acc_a, ma, mb, acc_a);
+                mb.thread_elements()[0] = v0b[j];
+                mb.thread_elements()[1] = v1b[j];
+                simdgroup_multiply_accumulate(acc_b, ma, mb, acc_b);
+            }
+        }
+        xs_a += float2(simd_shuffle_xor(xs_a.x, 2), simd_shuffle_xor(xs_a.y, 2));
+        xs_a += float2(simd_shuffle_xor(xs_a.x, 4), simd_shuffle_xor(xs_a.y, 4));
+        xs_a += float2(simd_shuffle_xor(xs_a.x, 16), simd_shuffle_xor(xs_a.y, 16));
+        xs_b += float2(simd_shuffle_xor(xs_b.x, 2), simd_shuffle_xor(xs_b.y, 2));
+        xs_b += float2(simd_shuffle_xor(xs_b.x, 4), simd_shuffle_xor(xs_b.y, 4));
+        xs_b += float2(simd_shuffle_xor(xs_b.x, 16), simd_shuffle_xor(xs_b.y, 16));
+        const float s = float(sc[r0_row * 32 + g]);
+        const float b = float(bs[r0_row * 32 + g]);
+        const float adj = b - 128.0f * s;
+        out_a += s * float2(acc_a.thread_elements()[0], acc_a.thread_elements()[1]) + adj * xs_a;
+        out_b += s * float2(acc_b.thread_elements()[0], acc_b.thread_elements()[1]) + adj * xs_b;
+    }
+    if (r0a) out_logits[(size_t)row0a * (size_t)V + (size_t)r0_row] = bfloat(out_a.x);
+    if (r1a) out_logits[(size_t)row1a * (size_t)V + (size_t)r0_row] = bfloat(out_a.y);
+    if (r0b) out_logits[(size_t)row0b * (size_t)V + (size_t)r0_row] = bfloat(out_b.x);
+    if (r1b) out_logits[(size_t)row1b * (size_t)V + (size_t)r0_row] = bfloat(out_b.y);
+}
+
 // ---------------------------------------------------------------------------
 // 8. Embed Tile + PLE Layer 1 (Gate + Conv + Add + RMSNorm + Commit)
 // ---------------------------------------------------------------------------

@@ -206,6 +206,7 @@ static int wrap_ple(id<MTLDevice> dev, const Qwen4PleDesc *v, Q4PleBuf *out, NSM
     id<MTLComputePipelineState> p_lm_s1_m16;
     id<MTLComputePipelineState> p_lm_s2;
     id<MTLComputePipelineState> p_lm_logits;
+    id<MTLComputePipelineState> p_lm_logits_m16;
     id<MTLComputePipelineState> p_sample_topk_s1;
     id<MTLComputePipelineState> p_sample_topk_s2;
 
@@ -304,6 +305,22 @@ static int wrap_ple(id<MTLDevice> dev, const Qwen4PleDesc *v, Q4PleBuf *out, NSM
     id<MTLBuffer> b_deferred_acc_path;
     id<MTLBuffer> b_verify_ids;
     id<MTLBuffer> b_acc_meta;
+    int32_t pending_sample_commit;
+    int32_t pending_sample_cap_out;
+    int32_t pending_sample_cur_bank;
+    Q4BufSlice pending_ple_conv;
+    Q4BufSlice pending_gdn_conv[Q4_MAX_GDN];
+    void *pending_gdn_ssm_ptrs[Q4_MAX_GDN];
+    size_t pending_gdn_ssm_nbytes[Q4_MAX_GDN];
+    Q4BufSlice pending_full_k[Q4_MAX_FULL];
+    Q4BufSlice pending_full_v[Q4_MAX_FULL];
+    bool pending_full_is_paged[Q4_MAX_FULL];
+    int32_t pending_full_old_kv[Q4_MAX_FULL];
+    int32_t pending_full_prefix_len[Q4_MAX_FULL];
+    int32_t pending_full_kv_cap[Q4_MAX_FULL];
+    int32_t last_gpu_committed;
+    int32_t last_gpu_acc_len;
+    int32_t last_gpu_acc_path[16];
     id<MTLBuffer> b_gdn_q;
 
     int32_t gdn_replay_bank;
@@ -683,6 +700,7 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
         e->p_lm_s1_m16 = make_pso(dev, lib, @"q4_lm_head_argmax_s1_m16");
         e->p_lm_s2 = make_pso(dev, lib, @"q4_lm_head_argmax_s2");
         e->p_lm_logits = make_pso(dev, lib, @"q4_lm_head_logits");
+        e->p_lm_logits_m16 = make_pso(dev, lib, @"q4_lm_head_logits_m16");
         e->p_sample_topk_s1 = make_pso(dev, lib, @"dmlx_sample_topk64_s1");
         e->p_sample_topk_s2 = make_pso(dev, lib, @"dmlx_sample_topk64_s2_keyed");
         e->p_qmm_tile16 = make_pso(dev, lib, @"q4_qmm_tile16");
@@ -1081,8 +1099,7 @@ int qwen4_native_verify_tree(
         memcpy([e->b_dfs_tape contents], inp->dfs_tape, (size_t)inp->dfs_len * sizeof(int32_t));
         memcpy([e->b_positions contents], inp->positions, (size_t)S * sizeof(int32_t));
         memcpy([e->b_row_parent contents], inp->row_parent, (size_t)S * sizeof(int32_t));
-        const BOOL fuse_gpu_commit = (
-            !inp->skip_argmax &&
+        const BOOL can_gpu_commit = (
             inp->verify_ids != NULL &&
             inp->cap_out > 0 &&
             S <= 16u &&
@@ -1091,9 +1108,12 @@ int qwen4_native_verify_tree(
             e->p_gdn_commit_conv_gpu != nil &&
             e->p_kv_compact_gpu != nil
         );
-        if (fuse_gpu_commit) {
+        const BOOL fuse_gpu_commit = (!inp->skip_argmax && can_gpu_commit);
+        if (can_gpu_commit) {
             memcpy([e->b_verify_ids contents], inp->verify_ids, (size_t)S * sizeof(uint32_t));
         }
+        e->pending_sample_commit = 0;
+        e->last_gpu_committed = 0;
 
         Q4BufSlice ple_conv = wrap_cached(e->dev, &e->cache_ple_conv, inp->ple_conv_state_ptr, inp->ple_conv_nbytes);
         if (!ple_conv.buf) return -1;
@@ -2043,6 +2063,25 @@ int qwen4_native_verify_tree(
         if (inp->skip_argmax && !do_prof) {
             e->pending_cb = cb;
             e->pending_enc = enc;
+            if (can_gpu_commit) {
+                e->pending_sample_commit = 1;
+                e->pending_sample_cap_out = inp->cap_out;
+                e->pending_sample_cur_bank = cur_bank;
+                e->pending_ple_conv = ple_conv;
+                for (int gi_s = 0; gi_s < e->num_gdn; ++gi_s) {
+                    e->pending_gdn_conv[gi_s] = gdn_conv[gi_s];
+                    e->pending_gdn_ssm_ptrs[gi_s] = inp->gdn_states[gi_s].ssm_state_ptr;
+                    e->pending_gdn_ssm_nbytes[gi_s] = inp->gdn_states[gi_s].ssm_nbytes;
+                }
+                for (int fi_s = 0; fi_s < e->num_full; ++fi_s) {
+                    e->pending_full_k[fi_s] = full_k[fi_s];
+                    e->pending_full_v[fi_s] = full_v[fi_s];
+                    e->pending_full_is_paged[fi_s] = full_is_paged[fi_s];
+                    e->pending_full_old_kv[fi_s] = inp->full_states[fi_s].old_kv_len;
+                    e->pending_full_prefix_len[fi_s] = inp->full_states[fi_s].prefix_len;
+                    e->pending_full_kv_cap[fi_s] = inp->full_states[fi_s].kv_cap;
+                }
+            }
         } else {
             [enc endEncoding];
             if (dmlx_commit_and_wait(cb, "qwen4_verify_tree") != 0) return -1;
@@ -2146,8 +2185,11 @@ int qwen4_native_sample_lm_head(
 
         id<MTLCommandBuffer> cb = e->pending_cb;
         id<MTLComputeCommandEncoder> enc = e->pending_enc;
+        const int32_t do_sample_commit = (cb && enc && e->pending_sample_commit && S <= 16u) ? 1 : 0;
         e->pending_cb = nil;
         e->pending_enc = nil;
+        e->pending_sample_commit = 0;
+        e->last_gpu_committed = 0;
         if (!cb || !enc) {
             cb = [e->queue commandBuffer];
             if (!cb) return -1;
@@ -2155,7 +2197,8 @@ int qwen4_native_sample_lm_head(
             if (!enc) return -1;
         }
 
-        [enc setComputePipelineState:e->p_lm_logits];
+        const BOOL use_m16 = (S > 8u && e->p_lm_logits_m16 != nil);
+        [enc setComputePipelineState:(use_m16 ? e->p_lm_logits_m16 : e->p_lm_logits)];
         [enc setBuffer:e->b_mixed offset:0 atIndex:0];
         [enc setBuffer:e->lm_head.w.buf offset:e->lm_head.w.offset atIndex:1];
         [enc setBuffer:e->lm_head.scales.buf offset:e->lm_head.scales.offset atIndex:2];
@@ -2163,7 +2206,9 @@ int qwen4_native_sample_lm_head(
         [enc setBuffer:e->b_logits offset:0 atIndex:4];
         [enc setBytes:&S length:sizeof(uint32_t) atIndex:5];
         [enc setBytes:&V length:sizeof(uint32_t) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake((S + 7u) >> 3u, nb, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        const NSUInteger m_tiles = use_m16 ? ((S + 15u) >> 4u) : ((S + 7u) >> 3u);
+        const NSUInteger n_tiles = use_m16 ? ((V + 31u) / 32u) : nb;
+        [enc dispatchThreadgroups:MTLSizeMake(m_tiles, n_tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         Q4_BARRIER(enc);
 
         [enc setComputePipelineState:e->p_sample_topk_s1];
@@ -2188,13 +2233,117 @@ int qwen4_native_sample_lm_head(
         [enc setBytes:&seed length:sizeof(uint64_t) atIndex:8];
         [enc dispatchThreadgroups:MTLSizeMake(1, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+        if (do_sample_commit) {
+            Q4_BARRIER(enc);
+            uint32_t cap_u = (uint32_t)e->pending_sample_cap_out;
+            [enc setComputePipelineState:e->p_tree_accept_gpu];
+            [enc setBuffer:e->b_argmax_ids offset:0 atIndex:0];
+            [enc setBuffer:e->b_verify_ids offset:0 atIndex:1];
+            [enc setBuffer:e->b_row_parent offset:0 atIndex:2];
+            [enc setBuffer:e->b_acc_path offset:0 atIndex:3];
+            [enc setBuffer:e->b_deferred_acc_path offset:0 atIndex:4];
+            [enc setBuffer:e->b_acc_meta offset:0 atIndex:5];
+            [enc setBytes:&S length:sizeof(uint32_t) atIndex:6];
+            [enc setBytes:&cap_u length:sizeof(uint32_t) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            Q4_BARRIER(enc);
+
+            [enc setComputePipelineState:e->p_ple_commit_conv_gpu];
+            [enc setBuffer:e->pending_ple_conv.buf offset:e->pending_ple_conv.offset atIndex:0];
+            [enc setBuffer:e->b_ple_c_in offset:0 atIndex:1];
+            [enc setBuffer:e->b_acc_path offset:0 atIndex:2];
+            [enc setBuffer:e->b_acc_meta offset:0 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            int gi_c = 0, fi_c = 0;
+            for (int32_t li_c = e->start_layer; li_c < e->num_layers; ++li_c) {
+                const Q4LayerBufs *lb_c = &e->layers[li_c];
+                if (!lb_c->is_full) {
+                    [enc setComputePipelineState:e->p_gdn_commit_conv_gpu];
+                    [enc setBuffer:e->pending_gdn_conv[gi_c].buf offset:e->pending_gdn_conv[gi_c].offset atIndex:0];
+                    [enc setBuffer:e->gdn_replay[gi_c].in_all offset:0 atIndex:1];
+                    [enc setBuffer:e->b_acc_path offset:0 atIndex:2];
+                    [enc setBuffer:e->b_acc_meta offset:0 atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    gi_c++;
+                } else {
+                    if (!e->pending_full_is_paged[fi_c]) {
+                        uint32_t tail_old_kv = (uint32_t)(e->pending_full_old_kv[fi_c] - e->pending_full_prefix_len[fi_c]);
+                        uint32_t kv_cap_u = (uint32_t)e->pending_full_kv_cap[fi_c];
+                        [enc setComputePipelineState:e->p_kv_compact_gpu];
+                        [enc setBuffer:e->pending_full_k[fi_c].buf offset:e->pending_full_k[fi_c].offset atIndex:0];
+                        [enc setBuffer:e->pending_full_v[fi_c].buf offset:e->pending_full_v[fi_c].offset atIndex:1];
+                        [enc setBuffer:e->b_acc_path offset:0 atIndex:2];
+                        [enc setBytes:&tail_old_kv length:sizeof(uint32_t) atIndex:3];
+                        [enc setBytes:&kv_cap_u length:sizeof(uint32_t) atIndex:4];
+                        [enc setBuffer:e->b_acc_meta offset:0 atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    fi_c++;
+                }
+            }
+        }
+
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) return -1;
         memcpy(out_tokens, [e->b_argmax_ids contents], (size_t)S * sizeof(int32_t));
+        if (do_sample_commit) {
+            const uint32_t *meta = (const uint32_t *)[e->b_acc_meta contents];
+            const uint32_t al = meta[0];
+            const uint32_t is_seq = meta[1];
+            if (al >= 1u && al <= 16u) {
+                memcpy(e->last_gpu_acc_path, [e->b_acc_path contents], (size_t)al * sizeof(int32_t));
+                e->last_gpu_acc_len = (int32_t)al;
+                e->last_gpu_committed = 1;
+                e->deferred_gdn_bank = e->pending_sample_cur_bank;
+                e->deferred_gdn[0].valid = (e->num_gdn > 0) ? 1 : 0;
+                e->deferred_gdn[0].acc_len = al;
+                e->deferred_gdn[0].row_off = 0;
+                for (int gi_d = 0; gi_d < e->num_gdn; ++gi_d) {
+                    e->deferred_gdn[0].ssm_ptrs[gi_d] = e->pending_gdn_ssm_ptrs[gi_d];
+                    e->deferred_gdn[0].ssm_nbytes[gi_d] = e->pending_gdn_ssm_nbytes[gi_d];
+                }
+                if (e->kv_q8.enabled) {
+                    if (is_seq) {
+                        for (int fi_q = 0; fi_q < e->num_full; ++fi_q) {
+                            if (!e->pending_full_is_paged[fi_q] && e->pending_full_old_kv[fi_q] + (int32_t)al <= e->kv_q8.kv_cap) {
+                                e->kv_q8.layers[fi_q].synced_len = e->pending_full_old_kv[fi_q] + (int32_t)al;
+                            }
+                        }
+                    } else {
+                        id<MTLCommandBuffer> q8cb = [e->queue commandBuffer];
+                        id<MTLComputeCommandEncoder> q8enc = [q8cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                        for (int fi_q = 0; fi_q < e->num_full; ++fi_q) {
+                            if (!e->pending_full_is_paged[fi_q] && e->pending_full_old_kv[fi_q] + (int32_t)al <= e->kv_q8.kv_cap) {
+                                dmlx_kv_hadamard_bank_compact_layer(&e->kv_q8, q8enc, NULL, fi_q,
+                                                                    e->pending_full_old_kv[fi_q], e->b_acc_path, (int32_t)al);
+                            }
+                        }
+                        [q8enc endEncoding];
+                        [q8cb commit];
+                        e->pending_commit_cb = q8cb;
+                    }
+                }
+            }
+        }
         return 0;
     }
+}
+
+int qwen4_native_last_gpu_commit(
+    Qwen4NativeEngine *eng,
+    int32_t *out_acc_len,
+    int32_t *out_path)
+{
+    if (!eng || !out_acc_len || !out_path) return 0;
+    Qwen4NativeEngineImpl *e = (__bridge Qwen4NativeEngineImpl *)eng;
+    if (!e->last_gpu_committed || e->last_gpu_acc_len < 1 || e->last_gpu_acc_len > 16) return 0;
+    *out_acc_len = e->last_gpu_acc_len;
+    memcpy(out_path, e->last_gpu_acc_path, (size_t)e->last_gpu_acc_len * sizeof(int32_t));
+    e->last_gpu_committed = 0;
+    return 1;
 }
 
 int qwen4_native_commit_tree(

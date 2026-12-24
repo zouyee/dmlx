@@ -838,7 +838,7 @@ pub const Qwen4NativeRunner = struct {
             .gdn_states = &gdn_views,
             .full_states = &full_views,
             .skip_argmax = if (sample_params != null) 1 else 0,
-            .verify_ids = if (sample_params == null) &verify_ids else null,
+            .verify_ids = &verify_ids,
             .cap_out = @intCast(@min(out_tokens.len, L)),
         };
         var vout: qwen4_nv.Qwen4VerifyOutputs = std.mem.zeroes(qwen4_nv.Qwen4VerifyOutputs);
@@ -862,6 +862,9 @@ pub const Qwen4NativeRunner = struct {
                 &pos_u32,
                 &pred_ids,
             ) != 0) return error.Qwen4NativeVerifyFailed;
+            if (qwen4_nv.qwen4_native_last_gpu_commit(self.eng, &vout.acc_len, &vout.accepted_path) != 0) {
+                vout.gpu_committed = 1;
+            }
         } else {
             for (0..L) |r| pred_ids[r] = vout.argmax_ids[r];
         }

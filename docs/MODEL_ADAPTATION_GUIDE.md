@@ -146,7 +146,7 @@ Track every shared optimization here so new models and follow-up campaigns do no
 | --- | --- | --- | --- | --- | --- |
 | Exact Prefix Cache (`>=32 tok`, multi-slot) | Yes | Yes | Yes | Yes | Per-model `native_prefix.zig` pattern |
 | Wide Copy Window (`W=16`, `DualSam >= 12`) | Yes (`332 tok/s` edit) | Yes (`MAX_L=16` sg16 + FlashAttn) | Yes (`DualSam == 15`, `~180–198 tok/s` copy) | Yes | `NativeSpecPlanner.queryWideBypass` + `NativeBatchOps` `[][16]u32` |
-| Coupled Keyed Gumbel-Max Sampled Drafting | Yes | DSpine independent path | Yes | Pending (greedy tree only) | `draft_tree.zig` + `verifySampledTokenKeyed` |
+| Coupled Keyed Gumbel-Max Sampled Drafting | Yes | DSpine independent path | Yes | Yes | `draft_tree.zig` + `verifySampledTokenKeyed` |
 | BF16 GDN SSM State (FP32 inner recurrence) | Yes (30 layers) | Yes (48 layers) | N/A (no GDN) | N/A (no GDN) | `qwen4_verify.m` / `qwen38_verify.m` |
 | Single-CB GPU-Chained Accept + Commit | Yes (`332 tok/s` edit) | Yes (`76.6 tok/s` code) | Yes (`60.7 tok/s` text) | Pending | `q4_tree_accept_gpu` / `q38_tree_accept_gpu` / `ink2_tree_accept_gpu` |
 | Native Continuous Batching (`NativeBatchOps`) | Yes (`B<=4`) | Yes (`B<=2`) | Yes (`B<=4`) | Yes (`B<=2`) | `src/generation.zig` + `src/engine/engine_loop.zig` |
