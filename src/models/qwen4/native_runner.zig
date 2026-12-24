@@ -128,6 +128,11 @@ pub const Qwen4NativeRunner = struct {
     prefix_store: prefix_mod.NativePrefixStore,
     active_tokens: std.ArrayListUnmanaged(u32) = .empty,
     pending_reset: bool = false,
+    // Deferred post-prefill snapshot save: keeps df2.sync() + 60MB memcpy off the TTFT critical path.
+    pending_prefix_save: bool = false,
+    pending_prefix_first_tok: u32 = 0,
+    pending_prefix_has_hidden: bool = false,
+    pending_prefix_last_hidden: [2048]u16 = .{0} ** 2048,
     spec: native_spec.NativeSpecPlanner,
     kv_quant_bits: u8 = 8,
     extra_slots: [3]?ExtraSlot = .{ null, null, null },
@@ -279,7 +284,28 @@ pub const Qwen4NativeRunner = struct {
         self.allocator.destroy(self);
     }
 
+    fn flushPendingPrefixSave(self: *Qwen4NativeRunner) void {
+        if (!self.pending_prefix_save) return;
+        self.pending_prefix_save = false;
+        if (self.active_tokens.items.len < 32) return;
+        if (self.df2) |d| @import("../../metal_infer/dflash2_native.zig").dflash2_native_sync(d.eng);
+        self.prefix_store.save(
+            self.active_tokens.items,
+            &self.states,
+            self.eng,
+            &self.qsa_pending,
+            &self.qsa_pending_len,
+            &self.qsa_n_complete,
+            self.df2,
+            self.pending_prefix_first_tok,
+            if (self.pending_prefix_has_hidden) &self.pending_prefix_last_hidden else null,
+        ) catch |err| {
+            std.log.warn("[qwen4_native] deferred prompt prefix save failed: {}", .{err});
+        };
+    }
+
     pub fn reset(self: *Qwen4NativeRunner) !void {
+        self.flushPendingPrefixSave();
         qwen4_nv.qwen4_native_sync(self.eng);
         if (self.df2) |d| @import("../../metal_infer/dflash2_native.zig").dflash2_native_sync(d.eng);
         if (self.active_tokens.items.len >= 32) {
@@ -387,6 +413,7 @@ pub const Qwen4NativeRunner = struct {
         out_logits_f32: ?[]f32,
     ) !u32 {
         if (tokens.len == 0) return error.EmptyTokens;
+        self.flushPendingPrefixSave();
         const h: usize = @intCast(self.weights.cfg.hidden_size);
         const vocab = self.vocabSize();
         if (out_logits_f32) |dst| {
@@ -631,20 +658,14 @@ pub const Qwen4NativeRunner = struct {
         }
 
         if (is_new_prompt and self.active_tokens.items.len >= 32) {
-            if (self.df2) |d| @import("../../metal_infer/dflash2_native.zig").dflash2_native_sync(d.eng);
-            self.prefix_store.save(
-                self.active_tokens.items,
-                &self.states,
-                self.eng,
-                &self.qsa_pending,
-                &self.qsa_pending_len,
-                &self.qsa_n_complete,
-                self.df2,
-                out_first_tok,
-                last_hidden_bf16,
-            ) catch |err| {
-                std.log.warn("[qwen4_native] prompt prefix save failed: {}", .{err});
-            };
+            self.pending_prefix_first_tok = out_first_tok;
+            if (last_hidden_bf16) |lh| {
+                @memcpy(&self.pending_prefix_last_hidden, lh[0..2048]);
+                self.pending_prefix_has_hidden = true;
+            } else {
+                self.pending_prefix_has_hidden = false;
+            }
+            self.pending_prefix_save = true;
         }
 
         if (is_new_prompt) self.spec.recordPrompt(tokens, out_first_tok) else self.spec.recordTokens(&.{out_first_tok});
@@ -675,6 +696,7 @@ pub const Qwen4NativeRunner = struct {
         out_tokens: []u32,
     ) !usize {
         if (out_tokens.len == 0) return 0;
+        self.flushPendingPrefixSave();
 
         const round_seed: u64 = if (sample_params) |p| p.rand.int(u64) else 0;
         var draft_toks: [15]u32 = undefined;
@@ -1350,6 +1372,7 @@ pub const Qwen4NativeRunner = struct {
     ) !void {
         const B = active_slots.len;
         if (B == 0 or B > 4) return error.InvalidBatchSize;
+        self.flushPendingPrefixSave();
         if (B == 1 and active_slots[0] == 0) {
             if (sample_params) |ps| {
                 if (ps[0].temperature > 0.0) {

@@ -164,9 +164,10 @@ pub const NativeSpecPlanner = struct {
         const cap = @min(max_len, @min(out_tokens.len, out_parents.len));
         if (!self.copy_enabled or cap == 0 or self.history.items.len < 6) return 0;
         self.sam.ingest(self.allocator, self.history.items);
+        const std_cap = @min(self.max_nodes, cap);
         const prop = self.sam.queryBypass(
             self.history.items,
-            cap,
+            std_cap,
             cap,
             5,
             8,
@@ -701,6 +702,11 @@ test "NativeSpecPlanner queryBypassSlice proposes up to 15 tokens for L=16 verif
 
     var toks: [15]u32 = undefined;
     var pars: [15]i32 = undefined;
+    // Unconfirmed first hit (streak == 0) stays within standard max_nodes (7).
+    const first_hit = planner.queryBypassSlice(&toks, &pars, 15);
+    try std.testing.expectEqual(@as(usize, 7), first_hit);
+    // Confirmed continuation (streak >= 1) widens to up to 15 tokens.
+    planner.sam.recordOutcome(true, .prompt, 7, 7);
     const n = planner.queryBypassSlice(&toks, &pars, 15);
     try std.testing.expectEqual(@as(usize, 15), n);
     for (0..15) |i| {
@@ -720,6 +726,19 @@ test "NativeSpecPlanner queryWideBypass promotes >=12 and clamps 8..11 to 7" {
 
     var toks: [15]u32 = undefined;
     var pars: [15]i32 = undefined;
+    // Unconfirmed first hit (streak == 0) stays at standard_max (7).
+    const first_hit = planner.queryWideBypass(
+        &toks,
+        &pars,
+        16,
+        NativeSpecPlanner.WIDE_COPY_STANDARD_MAX,
+        NativeSpecPlanner.WIDE_COPY_MAX_DRAFTS,
+        NativeSpecPlanner.WIDE_COPY_MIN_PROMOTE,
+    );
+    try std.testing.expectEqual(@as(usize, 7), first_hit);
+
+    // After a confirmed prompt-copy streak, promotes to 15.
+    planner.sam.recordOutcome(true, .prompt, 7, 7);
     const promoted = planner.queryWideBypass(
         &toks,
         &pars,
