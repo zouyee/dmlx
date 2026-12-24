@@ -744,19 +744,6 @@ pub const MuseGlimmerNativeRunner = struct {
         const idx1: usize = 1 - idx0;
         if (active_slots[idx0] != 0 or active_slots[idx1] != 1) return error.InvalidSlot;
 
-        const max_pair_nodes: usize = @min(self.max_draft_nodes, 7);
-        if (!self.spec.shouldPairBatch(2, max_pair_nodes, max_pair_nodes)) {
-            const s0_slots = [_]usize{active_slots[idx0]};
-            const s0_anchors = [_]u32{anchors[idx0]};
-            const s0_params: ?[]const generation.NativeSampleParams = if (sample_params) |ps| ps[idx0 .. idx0 + 1] else null;
-            try self.stepBatchSpeculativeImpl(&s0_slots, &s0_anchors, s0_params, out_tokens[idx0 .. idx0 + 1], out_counts[idx0 .. idx0 + 1]);
-            const s1_slots = [_]usize{active_slots[idx1]};
-            const s1_anchors = [_]u32{anchors[idx1]};
-            const s1_params: ?[]const generation.NativeSampleParams = if (sample_params) |ps| ps[idx1 .. idx1 + 1] else null;
-            try self.stepBatchSpeculativeImpl(&s1_slots, &s1_anchors, s1_params, out_tokens[idx1 .. idx1 + 1], out_counts[idx1 .. idx1 + 1]);
-            return;
-        }
-
         const s1 = self.ensureSlot1Spec();
         var dt0: [7]u32 = undefined;
         var dp0: [7]i32 = undefined;

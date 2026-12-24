@@ -1388,19 +1388,15 @@ pub const Qwen4NativeRunner = struct {
             return;
         }
 
-        // Keep total verify rows S <= 8 for B=2 (4+4 pair verify) so qwen4_verify.m stays on
-        // the ultra-fast S<=8 path; for B=3 use 4 draft nodes (S=15 <= 16, fills the same
-        // tile16 QMM and m16 lm_head tile); for B=4 use 3 draft nodes (S=16).
-        const round_nodes: usize = if (B == 1) 7 else if (B == 2) 3 else if (B == 3) 4 else 3;
-        if (B == 2 and !self.spec.shouldPairBatch(2, round_nodes, 7)) {
-            for (0..B) |bi| {
-                const sub_slots = [_]usize{active_slots[bi]};
-                const sub_anchors = [_]u32{anchors[bi]};
-                const sub_params: ?[]const generation.NativeSampleParams = if (sample_params) |ps| ps[bi .. bi + 1] else null;
-                try self.stepBatchSpeculativeImpl(&sub_slots, &sub_anchors, sub_params, out_tokens[bi .. bi + 1], out_counts[bi .. bi + 1]);
+        const b2_nodes: usize = blk_b2: {
+            if (std.c.getenv("DMLX_Q4_B2_NODES")) |raw| {
+                if (std.fmt.parseInt(usize, std.mem.span(raw), 10)) |v| {
+                    break :blk_b2 @max(@as(usize, 1), @min(v, 7));
+                } else |_| {}
             }
-            return;
-        }
+            break :blk_b2 3;
+        };
+        const round_nodes: usize = if (B == 1) 7 else if (B == 2) b2_nodes else if (B == 3) 4 else 3;
         var draft_toks: [4][7]u32 = undefined;
         var draft_pars: [4][7]i32 = undefined;
         var draft_lens: [4]usize = .{0} ** 4;
