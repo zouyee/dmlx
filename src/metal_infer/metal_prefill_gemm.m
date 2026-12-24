@@ -28,6 +28,7 @@ struct DmlxPrefillGemm {
     id<MTLComputePipelineState> pso_bf16_mpp_f32;
     id<MTLComputePipelineState> pso_bf16_mpp_bf16;
     id<MTLComputePipelineState> pso_q4_g64_f16_mpp;
+    id<MTLComputePipelineState> pso_q4_g64_bf16_mpp;
     id<MTLComputePipelineState> pso_gather_q4_g64;
     float *sme_x_f32;
     size_t sme_x_cap;
@@ -85,6 +86,7 @@ static DmlxPrefillGemm *dmlx_prefill_gemm_create_impl(DmlxMetalRuntime *rt, id<M
         id<MTLComputePipelineState> pso_bf16_mpp_f32 = nil;
         id<MTLComputePipelineState> pso_bf16_mpp_bf16 = nil;
         id<MTLComputePipelineState> pso_q4_g64_f16_mpp = nil;
+        id<MTLComputePipelineState> pso_q4_g64_bf16_mpp = nil;
         const int mpp_allowed = dmlx_runtime_metal_mpp_enabled ? dmlx_runtime_metal_mpp_enabled() : 1;
         if (mpp_allowed) {
             if (@available(macOS 26.0, *)) {
@@ -105,6 +107,8 @@ static DmlxPrefillGemm *dmlx_prefill_gemm_create_impl(DmlxMetalRuntime *rt, id<M
                     }
                     id<MTLComputePipelineState> p_q4 = dmlx_make_pso(dev, mpp_lib, "dmlx_prefill_gemm_q4_g64_f16_mpp", "metal_prefill_gemm_mpp");
                     if (p_q4) pso_q4_g64_f16_mpp = p_q4;
+                    id<MTLComputePipelineState> p_q4_bf16 = dmlx_make_pso(dev, mpp_lib, "dmlx_prefill_gemm_q4_g64_bf16_mpp", "metal_prefill_gemm_mpp");
+                    if (p_q4_bf16) pso_q4_g64_bf16_mpp = p_q4_bf16;
                 } else if (mpp_err) {
                     fprintf(stderr, "[metal_prefill_gemm] Metal 4 MPP compile failed: %s\n",
                             [[mpp_err localizedDescription] UTF8String]);
@@ -123,6 +127,7 @@ static DmlxPrefillGemm *dmlx_prefill_gemm_create_impl(DmlxMetalRuntime *rt, id<M
         g->pso_bf16_mpp_f32 = pso_bf16_mpp_f32;
         g->pso_bf16_mpp_bf16 = pso_bf16_mpp_bf16;
         g->pso_q4_g64_f16_mpp = pso_q4_g64_f16_mpp;
+        g->pso_q4_g64_bf16_mpp = pso_q4_g64_bf16_mpp;
         g->pso_gather_q4_g64 = pso_gather;
         return g;
     }
@@ -150,6 +155,7 @@ void dmlx_prefill_gemm_destroy(DmlxPrefillGemm *g) {
     if (!g) return;
     @autoreleasepool {
         g->pso_gather_q4_g64 = nil;
+        g->pso_q4_g64_bf16_mpp = nil;
         g->pso_q4_g64_f16_mpp = nil;
         g->pso_bf16_mpp_bf16 = nil;
         g->pso_bf16_mpp_f32 = nil;
@@ -167,6 +173,8 @@ void dmlx_prefill_gemm_destroy(DmlxPrefillGemm *g) {
 
 static int encode_q4_g64_pso_strided(
     id<MTLComputePipelineState> pso,
+    NSUInteger tg_threads,
+    uint32_t tile_bm,
     void *mtl_compute_enc,
     void *x_buf, size_t x_off,
     void *w_buf, size_t w_off,
@@ -188,27 +196,19 @@ static int encode_q4_g64_pso_strided(
     [enc setBuffer:(__bridge id<MTLBuffer>)b_buf offset:b_off atIndex:3];
     [enc setBuffer:(__bridge id<MTLBuffer>)y_buf offset:y_off atIndex:4];
     [enc setBytes:&p length:sizeof(p) atIndex:5];
-    MTLSize grid = MTLSizeMake((N + 63u) / 64u, (M + 63u) / 64u, 1);
-    MTLSize tg = MTLSizeMake(128, 1, 1);
+    MTLSize grid = MTLSizeMake((N + 63u) / 64u, (M + tile_bm - 1u) / tile_bm, 1);
+    MTLSize tg = MTLSizeMake(tg_threads, 1, 1);
     [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
     return 0;
 }
 
-static int encode_q4_g64_pso(
-    id<MTLComputePipelineState> pso,
-    void *mtl_compute_enc,
-    void *x_buf, size_t x_off,
-    void *w_buf, size_t w_off,
-    void *s_buf, size_t s_off,
-    void *b_buf, size_t b_off,
-    void *y_buf, size_t y_off,
-    uint32_t M, uint32_t N, uint32_t K,
-    int32_t out_is_f32
-) {
-    return encode_q4_g64_pso_strided(
-        pso, mtl_compute_enc, x_buf, x_off, w_buf, w_off, s_buf, s_off, b_buf, b_off, y_buf, y_off,
-        M, N, K, N, out_is_f32
-    );
+static inline int dmlx_sg1_mpp_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("DMLX_PREFILL_SG1_MPP");
+        cached = (env && (env[0] == '0' || env[0] == 'f' || env[0] == 'F')) ? 0 : 1;
+    }
+    return cached;
 }
 
 int dmlx_prefill_gemm_encode_q4_g64_strided(
@@ -223,10 +223,18 @@ int dmlx_prefill_gemm_encode_q4_g64_strided(
     uint32_t y_stride,
     int32_t out_is_f32
 ) {
-    return g ? encode_q4_g64_pso_strided(
-        g->pso_q4_g64, mtl_compute_enc, x_buf, x_off, w_buf, w_off, s_buf, s_off, b_buf, b_off, y_buf, y_off,
-        M, N, K, y_stride, out_is_f32
-    ) : -1;
+    if (!g) return -1;
+    const uint32_t eff_stride = y_stride ? y_stride : N;
+    const int mpp_ok = dmlx_sg1_mpp_enabled() && (g->pso_q4_g64_bf16_mpp != nil) &&
+        ((uint64_t)M * (uint64_t)K <= (uint64_t)INT32_MAX) &&
+        ((uint64_t)M * (uint64_t)eff_stride <= (uint64_t)INT32_MAX);
+    return encode_q4_g64_pso_strided(
+        mpp_ok ? g->pso_q4_g64_bf16_mpp : g->pso_q4_g64,
+        mpp_ok ? 64u : 128u,
+        mpp_ok ? 32u : 64u,
+        mtl_compute_enc, x_buf, x_off, w_buf, w_off, s_buf, s_off, b_buf, b_off, y_buf, y_off,
+        M, N, K, eff_stride, out_is_f32
+    );
 }
 
 int dmlx_prefill_gemm_encode_q4_g64(
@@ -240,7 +248,10 @@ int dmlx_prefill_gemm_encode_q4_g64(
     uint32_t M, uint32_t N, uint32_t K,
     int32_t out_is_f32
 ) {
-    return g ? encode_q4_g64_pso(g->pso_q4_g64, mtl_compute_enc, x_buf, x_off, w_buf, w_off, s_buf, s_off, b_buf, b_off, y_buf, y_off, M, N, K, out_is_f32) : -1;
+    return dmlx_prefill_gemm_encode_q4_g64_strided(
+        g, mtl_compute_enc, x_buf, x_off, w_buf, w_off, s_buf, s_off, b_buf, b_off, y_buf, y_off,
+        M, N, K, N, out_is_f32
+    );
 }
 
 int dmlx_prefill_gemm_encode_q4_g64_f16(
@@ -255,11 +266,16 @@ int dmlx_prefill_gemm_encode_q4_g64_f16(
     int32_t out_is_f32
 ) {
     if (!g) return -1;
-    const int mpp_ok = (g->pso_q4_g64_f16_mpp != nil) &&
+    const int mpp_ok = dmlx_sg1_mpp_enabled() && (g->pso_q4_g64_f16_mpp != nil) &&
         ((uint64_t)M * (uint64_t)K <= (uint64_t)INT32_MAX) &&
         ((uint64_t)M * (uint64_t)N <= (uint64_t)INT32_MAX);
-    id<MTLComputePipelineState> pso = mpp_ok ? g->pso_q4_g64_f16_mpp : g->pso_q4_g64_f16;
-    return encode_q4_g64_pso(pso, mtl_compute_enc, x_buf, x_off, w_buf, w_off, s_buf, s_off, b_buf, b_off, y_buf, y_off, M, N, K, out_is_f32);
+    return encode_q4_g64_pso_strided(
+        mpp_ok ? g->pso_q4_g64_f16_mpp : g->pso_q4_g64_f16,
+        mpp_ok ? 64u : 128u,
+        mpp_ok ? 32u : 64u,
+        mtl_compute_enc, x_buf, x_off, w_buf, w_off, s_buf, s_off, b_buf, b_off, y_buf, y_off,
+        M, N, K, N, out_is_f32
+    );
 }
 
 int dmlx_prefill_gemm_encode_bf16(
