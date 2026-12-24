@@ -318,7 +318,8 @@ static BOOL q4_load_program(Qwen4Ane *s, const char *proc_prefix, const char *mi
         return NO;
     }
     NSDictionary *ids = desc[@"kANEFModelProcedureNameToIDMapKey"];
-    NSString *prefix_str = [NSString stringWithFormat:@"%s_", proc_prefix];
+    NSString *prefix_base = [NSString stringWithUTF8String:proc_prefix];
+    NSString *prefix_str = [NSString stringWithFormat:@"%@_", prefix_base];
     uint32_t found_rows[8];
     int nf = 0;
     for (NSString *key in ids) {
@@ -338,7 +339,7 @@ static BOOL q4_load_program(Qwen4Ane *s, const char *proc_prefix, const char *mi
     s->n_funcs = nf;
     for (int f = 0; f < nf; ++f) {
         const uint32_t rows = found_rows[f];
-        NSNumber *id_value = ids[[NSString stringWithFormat:@"%s_%u", proc_prefix, rows]];
+        NSNumber *id_value = ids[[NSString stringWithFormat:@"%@_%u", prefix_base, rows]];
         if (!id_value || id_value.unsignedIntegerValue >= procedures.count) return NO;
         NSDictionary *entry = procedures[id_value.unsignedIntegerValue];
         if (![entry[@"ANEFModelProcedureID"] isEqual:id_value]) return NO;

@@ -1809,7 +1809,7 @@ kernel void q4_full_qsa_tree_sdpa_split(
 }
 
 // Dense 8-way K-split tree/causal SDPA for old_kv_len >= 256 (reuses q4_full_qsa_tree_sdpa_merge_gate).
-// Grid: (2, S, 8), TG: (128, 1, 1) — saturates all GPU cores on 2K dense context.
+// Grid: (2, S, 8), TG: (128, 1, 1) -- saturates all GPU cores on 2K dense context.
 kernel void q4_full_dense_tree_sdpa_split(
     const device bfloat* q_in [[buffer(0)]],
     const device bfloat* k_slab [[buffer(1)]],

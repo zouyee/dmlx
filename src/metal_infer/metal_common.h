@@ -209,7 +209,13 @@ static inline id<MTLLibrary> dmlx_compile_library(
         opts.fastMathEnabled = fast_math;
 #pragma clang diagnostic pop
     }
-    NSString *full_src = [NSString stringWithFormat:@"%s\n%s", kDmlxCommonMSL, model_msl];
+    NSString *common_src = [NSString stringWithUTF8String:kDmlxCommonMSL];
+    NSString *model_src = [NSString stringWithUTF8String:(model_msl ? model_msl : "")];
+    if (!common_src || !model_src) {
+        fprintf(stderr, "[%s] Metal source UTF-8 decode failed\n", tag);
+        return nil;
+    }
+    NSString *full_src = [NSString stringWithFormat:@"%@\n%@", common_src, model_src];
     NSError *err = nil;
     id<MTLLibrary> lib = [dev newLibraryWithSource:full_src options:opts error:&err];
     if (!lib) {

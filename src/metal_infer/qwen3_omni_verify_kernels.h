@@ -12,7 +12,7 @@ static const char *const kQwen3OmniVerifyMetalSource = R"METAL(
 // by dmlx_compile_library() from metal_kernels_common.h.
 
 // 1. Q4 Embedding lookup: dequantize row `token_id` of [V, 2048] Q4 (gs=64) -> h[2048] bf16.
-// Grid: (1, 1, 1), TG: (256, 1, 1) — each thread decodes 1 uint32 (8 nibbles).
+// Grid: (1, 1, 1), TG: (256, 1, 1) -- each thread decodes 1 uint32 (8 nibbles).
 kernel void omni_embed_q4(
     const device uint* w [[buffer(0)]],
     const device bfloat* scales [[buffer(1)]],

@@ -227,10 +227,12 @@ static int build_layer_mlmodelc(
 ) {
     @autoreleasepool {
         NSFileManager *fm = [NSFileManager defaultManager];
-        NSString *dst_c = [NSString stringWithFormat:@"%s/layer_%02d.mlmodelc", cache_dir, layer_idx];
+        NSString *cache_str = [NSString stringWithUTF8String:cache_dir];
+        if (!cache_str) return -1;
+        NSString *dst_c = [NSString stringWithFormat:@"%@/layer_%02d.mlmodelc", cache_str, layer_idx];
         if ([fm fileExistsAtPath:dst_c]) return 0;
 
-        NSString *tmp_pkg = [NSString stringWithFormat:@"%s/.tmp_l%02d_%d.mlpackage", cache_dir, layer_idx, (int)getpid()];
+        NSString *tmp_pkg = [NSString stringWithFormat:@"%@/.tmp_l%02d_%d.mlpackage", cache_str, layer_idx, (int)getpid()];
         NSString *w_dir = [tmp_pkg stringByAppendingPathComponent:@"Data/com.apple.CoreML/weights"];
         NSError *err = nil;
         [fm removeItemAtPath:tmp_pkg error:nil];
@@ -334,8 +336,10 @@ AneFfnEngine *ane_ffn_create(int32_t num_layers, const AneFfnLayerDesc *layers) 
         if (num_layers <= 0 || num_layers > ANE_MAX_LAYERS || !layers) return NULL;
         const char *home = getenv("HOME");
         if (!home) return NULL;
+        NSString *home_str = [NSString stringWithUTF8String:home];
+        if (!home_str) return NULL;
         uint64_t sig = compute_model_sig(num_layers, layers);
-        NSString *dir = [NSString stringWithFormat:@"%s/.cache/dmlx/ane_ffn_v2/%016llx", home, (unsigned long long)sig];
+        NSString *dir = [NSString stringWithFormat:@"%@/.cache/dmlx/ane_ffn_v2/%016llx", home_str, (unsigned long long)sig];
         NSFileManager *fm = [NSFileManager defaultManager];
         NSError *err = nil;
         if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&err]) {
@@ -578,10 +582,12 @@ static int build_linear_mlmodelc(
 ) {
     @autoreleasepool {
         NSFileManager *fm = [NSFileManager defaultManager];
-        NSString *dst_c = [NSString stringWithFormat:@"%s/proj_%02d.mlmodelc", cache_dir, layer_idx];
+        NSString *cache_str = [NSString stringWithUTF8String:cache_dir];
+        if (!cache_str) return -1;
+        NSString *dst_c = [NSString stringWithFormat:@"%@/proj_%02d.mlmodelc", cache_str, layer_idx];
         if ([fm fileExistsAtPath:dst_c]) return 0;
 
-        NSString *tmp_pkg = [NSString stringWithFormat:@"%s/.tmp_p%02d_%d.mlpackage", cache_dir, layer_idx, (int)getpid()];
+        NSString *tmp_pkg = [NSString stringWithFormat:@"%@/.tmp_p%02d_%d.mlpackage", cache_str, layer_idx, (int)getpid()];
         NSString *w_dir = [tmp_pkg stringByAppendingPathComponent:@"Data/com.apple.CoreML/weights"];
         NSError *err = nil;
         [fm removeItemAtPath:tmp_pkg error:nil];
@@ -684,8 +690,11 @@ static AneProjEngine *ane_linear_create(
         if (num_layers <= 0 || num_layers > ANE_MAX_LAYERS || !weights) return NULL;
         const char *home = getenv("HOME");
         if (!home) return NULL;
+        NSString *home_str = [NSString stringWithUTF8String:home];
+        NSString *subdir_str = [NSString stringWithUTF8String:subdir];
+        if (!home_str || !subdir_str) return NULL;
         uint64_t sig = compute_proj_sig(num_layers, in_k, out_n, weights);
-        NSString *dir = [NSString stringWithFormat:@"%s/.cache/dmlx/%s/%016llx", home, subdir, (unsigned long long)sig];
+        NSString *dir = [NSString stringWithFormat:@"%@/.cache/dmlx/%@/%016llx", home_str, subdir_str, (unsigned long long)sig];
         NSFileManager *fm = [NSFileManager defaultManager];
         NSError *err = nil;
         if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&err]) return NULL;

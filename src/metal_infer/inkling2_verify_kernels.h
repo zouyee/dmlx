@@ -2111,7 +2111,7 @@ kernel void ink2_rel_tree_sdpa_gqa3_coop_split(
 }
 
 // Hardware FP32 MMA cooperative split-K tree SDPA for Inkling2 GQA=3, HD=128, L<=8.
-// Grid: (1, NKV, n_splits), TG: (96, 1, 1) — 3 simdgroups (sg=0..2 -> GQA heads h0+sg),
+// Grid: (1, NKV, n_splits), TG: (96, 1, 1) -- 3 simdgroups (sg=0..2 -> GQA heads h0+sg),
 // each computing all L<=8 tree nodes simultaneously via BQ=8 x BK=16 FP32 MMA.
 kernel void ink2_rel_tree_sdpa_gqa3_coop_split_mma(
     const device float* Q          [[buffer(0)]],  // [NH, L, HD] f32

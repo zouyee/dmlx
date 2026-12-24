@@ -61,7 +61,13 @@ static inline id<MTLLibrary> dmlx_kv_compile_library(
     const char *tag
 ) {
     @autoreleasepool {
-        NSString *combined = [NSString stringWithFormat:@"%s\n%s", kDmlxKvKernelsMSL, model_msl ? model_msl : ""];
+        NSString *kv_src = [NSString stringWithUTF8String:kDmlxKvKernelsMSL];
+        NSString *model_src = [NSString stringWithUTF8String:(model_msl ? model_msl : "")];
+        if (!kv_src || !model_src) {
+            fprintf(stderr, "[%s] Metal KV source UTF-8 decode failed\n", tag);
+            return nil;
+        }
+        NSString *combined = [NSString stringWithFormat:@"%@\n%@", kv_src, model_src];
         return dmlx_compile_library(dev, combined.UTF8String, fast_math, lang_ver, tag);
     }
 }
