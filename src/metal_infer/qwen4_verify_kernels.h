@@ -5495,6 +5495,122 @@ kernel void q4_full_tree_sdpa_gate_q8(
     const bfloat gs = bfloat(1.0f / (1.0f + exp(-g)));
     out[(s * 16u + qh) * 256u + d] = bfloat(float(a_val) * float(gs));
 }
+
+// ---------------------------------------------------------------------------
+// Single-CB GPU-Chained Greedy Accept + Commit (eliminates verify->commit host gap)
+// ---------------------------------------------------------------------------
+kernel void q4_tree_accept_gpu(
+    const device int* argmax_ids [[buffer(0)]],
+    const device uint* verify_ids [[buffer(1)]],
+    const device int* row_parent [[buffer(2)]],
+    device int* acc_path [[buffer(3)]],
+    device int* deferred_acc_path [[buffer(4)]],
+    device uint* acc_meta [[buffer(5)]], // [0]=acc_len, [1]=is_seq
+    constant uint& S [[buffer(6)]],
+    constant uint& cap_out [[buffer(7)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid != 0u) return;
+    const uint limit = min(cap_out, S);
+    int cur = 0;
+    acc_path[0] = 0;
+    deferred_acc_path[0] = 0;
+    uint al = 1u;
+    uint is_seq = 1u;
+    uint want = (uint)max(argmax_ids[0], 0);
+    while (al < limit) {
+        int found = -1;
+        for (uint c = 1u; c < S; ++c) {
+            if (row_parent[c] == cur && verify_ids[c] == want) {
+                found = int(c);
+                break;
+            }
+        }
+        if (found < 0) break;
+        acc_path[al] = found;
+        deferred_acc_path[al] = found;
+        if ((uint)found != al) is_seq = 0u;
+        want = (uint)max(argmax_ids[found], 0);
+        cur = found;
+        al += 1u;
+    }
+    acc_meta[0] = al;
+    acc_meta[1] = is_seq;
+}
+
+kernel void q4_ple_commit_conv_gpu(
+    device bfloat* conv_io [[buffer(0)]],
+    const device bfloat* c_in [[buffer(1)]],
+    const device int* acc_path [[buffer(2)]],
+    const device uint* acc_meta [[buffer(3)]],
+    uint ch [[thread_position_in_grid]])
+{
+    if (ch >= 8192u) return;
+    const uint acc_len = acc_meta[0];
+    bfloat nv[9];
+    for (uint r = 0u; r < 9u; ++r) {
+        uint idx = acc_len + r;
+        if (idx < 9u) {
+            nv[r] = conv_io[idx * 8192u + ch];
+        } else {
+            uint row = (uint)acc_path[idx - 9u];
+            nv[r] = c_in[row * 8192u + ch];
+        }
+    }
+    for (uint r = 0u; r < 9u; ++r) conv_io[r * 8192u + ch] = nv[r];
+}
+
+kernel void q4_gdn_commit_conv_gpu(
+    device bfloat* conv_io [[buffer(0)]],
+    const device bfloat* in_all [[buffer(1)]],
+    const device int* acc_path [[buffer(2)]],
+    const device uint* acc_meta [[buffer(3)]],
+    uint ch [[thread_position_in_grid]])
+{
+    if (ch >= 8192u) return;
+    const uint acc_len = acc_meta[0];
+    bfloat nv[3];
+    for (uint r = 0u; r < 3u; ++r) {
+        uint idx = acc_len + r;
+        if (idx < 3u) {
+            nv[r] = conv_io[idx * 8192u + ch];
+        } else {
+            uint row = (uint)acc_path[idx - 3u];
+            nv[r] = in_all[row * 12352u + ch];
+        }
+    }
+    conv_io[0u * 8192u + ch] = nv[0];
+    conv_io[1u * 8192u + ch] = nv[1];
+    conv_io[2u * 8192u + ch] = nv[2];
+}
+
+kernel void q4_kv_compact_gpu(
+    device bfloat* k_slab [[buffer(0)]],
+    device bfloat* v_slab [[buffer(1)]],
+    const device int* acc_path [[buffer(2)]],
+    constant uint& old_kv_len [[buffer(3)]],
+    constant uint& kv_cap [[buffer(4)]],
+    const device uint* acc_meta [[buffer(5)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    if (acc_meta[1] != 0u) return;
+    const uint acc_len = acc_meta[0];
+    const uint d = tid3.x;
+    const uint hk = tgid.x;
+    const size_t hbase = (size_t)hk * kv_cap * 256u;
+    bfloat rk[16], rv[16];
+    for (uint j = 0u; j < acc_len; ++j) {
+        size_t src = hbase + (size_t)(old_kv_len + (uint)acc_path[j]) * 256u + d;
+        rk[j] = k_slab[src];
+        rv[j] = v_slab[src];
+    }
+    for (uint j = 0u; j < acc_len; ++j) {
+        size_t dst = hbase + (size_t)(old_kv_len + j) * 256u + d;
+        k_slab[dst] = rk[j];
+        v_slab[dst] = rv[j];
+    }
+}
 )METAL";
 
 #endif // DMLX_QWEN4_VERIFY_KERNELS_H

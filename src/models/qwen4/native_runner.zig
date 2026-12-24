@@ -838,6 +838,8 @@ pub const Qwen4NativeRunner = struct {
             .gdn_states = &gdn_views,
             .full_states = &full_views,
             .skip_argmax = if (sample_params != null) 1 else 0,
+            .verify_ids = if (sample_params == null) &verify_ids else null,
+            .cap_out = @intCast(@min(out_tokens.len, L)),
         };
         var vout: qwen4_nv.Qwen4VerifyOutputs = std.mem.zeroes(qwen4_nv.Qwen4VerifyOutputs);
         if (qwen4_nv.qwen4_native_verify_tree(self.eng, &vinp, &vout) != 0) {
@@ -868,52 +870,64 @@ pub const Qwen4NativeRunner = struct {
         var accepted_path: [16]i32 = undefined;
         var accepted_in_toks: [16]u32 = undefined;
         var acc_len: usize = 0;
-        const cap_out = @min(out_tokens.len, L);
-        var cur: i32 = 0;
-        accepted_path[0] = 0;
-        accepted_in_toks[0] = verify_ids[0];
-        out_tokens[0] = @intCast(@max(pred_ids[0], 0));
-        acc_len = 1;
-        while (acc_len < cap_out) {
-            const want = out_tokens[acc_len - 1];
-            var found: ?usize = null;
-            for (1..L) |c| {
-                if (row_parent[c] == cur and verify_ids[c] == want) {
-                    found = c;
+        if (vout.gpu_committed != 0 and vout.acc_len >= 1) {
+            acc_len = @min(@as(usize, @intCast(vout.acc_len)), @min(out_tokens.len, L));
+            for (0..acc_len) |i| {
+                const row_i: usize = @intCast(vout.accepted_path[i]);
+                accepted_path[i] = vout.accepted_path[i];
+                accepted_in_toks[i] = verify_ids[row_i];
+                out_tokens[i] = @intCast(@max(pred_ids[row_i], 0));
+            }
+        } else {
+            const cap_out = @min(out_tokens.len, L);
+            var cur: i32 = 0;
+            accepted_path[0] = 0;
+            accepted_in_toks[0] = verify_ids[0];
+            out_tokens[0] = @intCast(@max(pred_ids[0], 0));
+            acc_len = 1;
+            while (acc_len < cap_out) {
+                const want = out_tokens[acc_len - 1];
+                var found: ?usize = null;
+                for (1..L) |c| {
+                    if (row_parent[c] == cur and verify_ids[c] == want) {
+                        found = c;
+                        break;
+                    }
+                }
+                if (found) |c| {
+                    accepted_path[acc_len] = @intCast(c);
+                    accepted_in_toks[acc_len] = verify_ids[c];
+                    out_tokens[acc_len] = @intCast(@max(pred_ids[c], 0));
+                    cur = @intCast(c);
+                    acc_len += 1;
+                } else {
                     break;
                 }
-            }
-            if (found) |c| {
-                accepted_path[acc_len] = @intCast(c);
-                accepted_in_toks[acc_len] = verify_ids[c];
-                out_tokens[acc_len] = @intCast(@max(pred_ids[c], 0));
-                cur = @intCast(c);
-                acc_len += 1;
-            } else {
-                break;
             }
         }
 
         // Kick async DFlash2 tap observe immediately so df2->queue overlaps with
-        // qwen4_native_commit_tree and CPU PLE/QSA bookkeeping.
+        // CPU PLE/QSA bookkeeping (and commit_tree when not GPU-chained).
         if (self.df2) |df2| {
             if (vout.tap_bf16) |tap_ptr| {
                 try df2.observeTap(tap_ptr, @intCast(L), accepted_path[0..acc_len]);
             }
         }
 
-        // Commit accepted path in ONE async Metal CB.
-        if (qwen4_nv.qwen4_native_commit_tree(
-            self.eng,
-            &accepted_path,
-            @intCast(acc_len),
-            @intCast(L),
-            self.states.ple.conv_state.ptr(),
-            self.states.ple.conv_state.nbytes(),
-            &gdn_views,
-            &full_views,
-        ) != 0) {
-            return error.Qwen4NativeCommitFailed;
+        // Commit accepted path in ONE async Metal CB when not already fused on GPU.
+        if (vout.gpu_committed == 0) {
+            if (qwen4_nv.qwen4_native_commit_tree(
+                self.eng,
+                &accepted_path,
+                @intCast(acc_len),
+                @intCast(L),
+                self.states.ple.conv_state.ptr(),
+                self.states.ple.conv_state.nbytes(),
+                &gdn_views,
+                &full_views,
+            ) != 0) {
+                return error.Qwen4NativeCommitFailed;
+            }
         }
 
         // Advance PLE history for accepted input tokens along the winning path.

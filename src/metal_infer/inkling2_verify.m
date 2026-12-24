@@ -683,8 +683,8 @@ Ink2NativeEngine *inkling2_native_create(const Ink2ModelDesc *desc) {
             eng->tape[v].conv_in[3] = [dev newBufferWithLength:MAX_L * H * 2 options:shared];
         }
 
-        // Attach residency set on macOS 15+
-        if (@available(macos 15.0, *)) {
+        // Attach residency set on macOS 15+ (skipped on <36 GB Macs unless DMLX_RESIDENCY=1)
+        if (dmlx_residency_enabled()) if (@available(macos 15.0, *)) {
             MTLResidencySetDescriptor *rdesc = [[MTLResidencySetDescriptor alloc] init];
             rdesc.initialCapacity = 512;
             NSError *rerr = nil;

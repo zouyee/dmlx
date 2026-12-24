@@ -702,7 +702,7 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
         }
     }
 
-    if (@available(macOS 15.0, *)) {
+    if (dmlx_residency_enabled()) if (@available(macOS 15.0, *)) {
         MTLResidencySetDescriptor *rdesc = [[MTLResidencySetDescriptor alloc] init];
         rdesc.initialCapacity = (NSUInteger)(eng->num_layers * 28 + 32);
         NSError *rerr = nil;

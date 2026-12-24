@@ -148,6 +148,8 @@ typedef struct {
     int32_t skip_argmax;         // non-zero on sampled verify: skip redundant lm_head argmax
     Qwen4QsaResolveFn qsa_resolve_cb;      // optional SSD cold-block resolver for paged QSA
     void *qsa_resolve_ctx;
+    const uint32_t *verify_ids;            // optional [L] u32: enables single-CB GPU-chained greedy accept + commit
+    int32_t cap_out;                       // max accepted tokens when verify_ids != NULL
 } Qwen4VerifyInputs;
 
 typedef struct {
@@ -156,6 +158,9 @@ typedef struct {
     const void *final_normed_bf16; // [L, 2048] bf16 post-final-mixer hidden (shared Metal buf)
     const void *full_raw_k[16];   // [L, 128] bf16 per FullAttn layer (for QSA CPU ring)
     double gpu_ms;
+    int32_t gpu_committed;        // 1 if GPU already ran accept + conv/KV commit in the verify CB
+    int32_t acc_len;              // valid when gpu_committed == 1
+    int32_t accepted_path[16];    // valid when gpu_committed == 1
 } Qwen4VerifyOutputs;
 
 typedef struct Qwen4NativeEngine Qwen4NativeEngine;

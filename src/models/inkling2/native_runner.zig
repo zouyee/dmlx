@@ -848,6 +848,9 @@ pub const Inkling2NativeRunner = struct {
             .lm_head = lm_q38,
         });
         self.embed_norm_f32 = norm_f32;
+        // Prune low-confidence (<10% cumulative prob) tail draft nodes on Inkling-2-Mini:
+        // 52 loop visits make each extra verify row cost ~4.5 ms of MoE bandwidth.
+        df2.setMinDraftProb(0.10);
         self.df2 = df2;
         self.max_draft_nodes = @max(1, @min(max_draft_nodes, 7));
         self.spec.setMaxNodes(self.max_draft_nodes);

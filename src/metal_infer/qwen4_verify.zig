@@ -137,6 +137,8 @@ pub const Qwen4VerifyInputs = extern struct {
     skip_argmax: i32 = 0,
     qsa_resolve_cb: Qwen4QsaResolveFn = null,
     qsa_resolve_ctx: ?*anyopaque = null,
+    verify_ids: ?[*]const u32 = null,
+    cap_out: i32 = 0,
 };
 
 pub const Qwen4VerifyOutputs = extern struct {
@@ -145,6 +147,9 @@ pub const Qwen4VerifyOutputs = extern struct {
     final_normed_bf16: ?*const anyopaque,
     full_raw_k: [16]?*const anyopaque,
     gpu_ms: f64,
+    gpu_committed: i32 = 0,
+    acc_len: i32 = 0,
+    accepted_path: [16]i32 = .{0} ** 16,
 };
 
 pub const Qwen4NativeEngine = opaque {};

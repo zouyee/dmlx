@@ -145,6 +145,7 @@ pub const Qwen4NativeDFlash2 = struct {
     vocab_trail: i32 = 0,
     use_subset: bool = false,
     subset_oob_cnt: u32 = 0,
+    min_draft_log_prob: f32 = -std.math.inf(f32),
     extra_rings: [3]?Df2RingSlot = .{ null, null, null },
 
     pub const Df2RingSlot = struct {
@@ -679,7 +680,14 @@ pub const Qwen4NativeDFlash2 = struct {
         const pcb_ptr: [*]const u16 = @ptrCast(@alignCast(self.predecessor_cb.constPtr().?));
         const scb_ptr: [*]const u16 = @ptrCast(@alignCast(self.successor_cb.constPtr().?));
 
-        return draft_tree.selectTreeBestFirstHostDirect(
+        const eff_min_lp: f32 = blk_lp: {
+            if (std.c.getenv("DMLX_DRAFT_MIN_PROB")) |raw| {
+                const p = std.fmt.parseFloat(f32, std.mem.span(raw)) catch 0.0;
+                break :blk_lp if (p > 0.0 and p < 1.0) @log(p) else -std.math.inf(f32);
+            }
+            break :blk_lp self.min_draft_log_prob;
+        };
+        return draft_tree.selectTreeBestFirstHostDirectPruned(
             self.allocator,
             &self.cfg,
             eff_max_nodes,
@@ -697,7 +705,12 @@ pub const Qwen4NativeDFlash2 = struct {
             max_children,
             temperature,
             seed,
+            eff_min_lp,
         );
+    }
+
+    pub fn setMinDraftProb(self: *Qwen4NativeDFlash2, prob: f32) void {
+        self.min_draft_log_prob = if (prob > 0.0 and prob < 1.0) @log(prob) else -std.math.inf(f32);
     }
 
     pub fn ensureExtraSlot(self: *Qwen4NativeDFlash2, slot: usize) !*Df2RingSlot {

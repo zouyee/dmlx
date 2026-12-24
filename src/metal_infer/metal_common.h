@@ -17,6 +17,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "metal_kernels_common.h"
 
 #define DMLX_PAGE_SIZE_16K 16384ULL
@@ -239,6 +240,15 @@ static inline id<MTLComputePipelineState> dmlx_make_pso(
     return pso;
 }
 
+// Avoid pinning multi-GB weight residency sets on <=32 GB unified-memory Macs where
+// long-context KV growth can push wired pages into heavy swap. Override via DMLX_RESIDENCY=0|1.
+static inline int dmlx_residency_enabled(void) {
+    const char *env = getenv("DMLX_RESIDENCY");
+    if (env && env[0] != '\0') return atoi(env) != 0;
+    unsigned long long phys = [NSProcessInfo processInfo].physicalMemory;
+    return (phys == 0ULL || phys >= (36ULL << 30)) ? 1 : 0;
+}
+
 // Registers all weight + scratch allocations into one macOS 15+ MTLResidencySet
 // attached to `queue`, avoiding per-command-buffer allocation residency scans.
 API_AVAILABLE(macos(15.0))
@@ -248,7 +258,7 @@ static inline id<MTLResidencySet> dmlx_create_residency_set(
     id<MTLCommandQueue> queue,
     const char *tag
 ) {
-    if (!buffers || buffers.count == 0) return nil;
+    if (!dmlx_residency_enabled() || !buffers || buffers.count == 0) return nil;
     MTLResidencySetDescriptor *desc = [[MTLResidencySetDescriptor alloc] init];
     desc.initialCapacity = buffers.count;
     NSError *err = nil;

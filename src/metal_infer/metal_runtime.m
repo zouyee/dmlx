@@ -103,8 +103,14 @@ DmlxMetalRuntime *dmlx_rt_create(double ram_budget_fraction) {
         pthread_mutex_init(&rt->mu, NULL);
         rt->pending_clears = [NSMutableArray array];
 
-        // macOS 15+: single residency set kept alive via 500ms heartbeat; intentionally
-        // never attached to MTLCommandQueue so high-watermark CBs do not stall.
+        // macOS 15+: single residency set kept alive via 500ms heartbeat.
+        // Skip pinning on <36 GB Macs (override via DMLX_RESIDENCY=0|1) so long-context
+        // KV allocations do not force the OS into heavy swap.
+        const char *res_env = getenv("DMLX_RESIDENCY");
+        const int use_residency = (res_env && res_env[0] != '\0')
+            ? (atoi(res_env) != 0)
+            : (phys == 0 || phys >= (36ULL << 30));
+        if (use_residency) {
         if (@available(macOS 15.0, *)) {
             MTLResidencySetDescriptor *rdesc = [[MTLResidencySetDescriptor alloc] init];
             rdesc.label = @"dmlx.runtime.residency";
@@ -132,6 +138,7 @@ DmlxMetalRuntime *dmlx_rt_create(double ram_budget_fraction) {
                 });
                 dispatch_resume(rt->heartbeat_timer);
             }
+        }
         }
 
         return rt;

@@ -526,6 +526,51 @@ pub fn selectTreeBestFirstHostDirect(
     temperature: f32,
     seed: u64,
 ) !DraftTree {
+    return selectTreeBestFirstHostDirectPruned(
+        allocator,
+        df2_cfg,
+        P,
+        K,
+        R,
+        vocab_size,
+        cand_h,
+        unary_h,
+        hp_h,
+        scb_bf16,
+        pcb_bf16,
+        anchor_tok,
+        anchor_pos,
+        max_nodes,
+        children,
+        temperature,
+        seed,
+        -std.math.inf(f32),
+    );
+}
+
+/// Best-first tree selection with confidence-gated early exit: stops expanding
+/// once the next best frontier node's cumulative log-probability drops below
+/// `min_cum_log_prob` (always keeping at least 1 draft node when available).
+pub fn selectTreeBestFirstHostDirectPruned(
+    allocator: std.mem.Allocator,
+    df2_cfg: *const DFlash2Config,
+    P: usize,
+    K: usize,
+    R: usize,
+    vocab_size: usize,
+    cand_h: []const i32,
+    unary_h: []const f32,
+    hp_h: []const f32,
+    scb_bf16: [*]const u16,
+    pcb_bf16: [*]const u16,
+    anchor_tok: u32,
+    anchor_pos: i64,
+    max_nodes: usize,
+    children: usize,
+    temperature: f32,
+    seed: u64,
+    min_cum_log_prob: f32,
+) !DraftTree {
     const raw = try buildRawTreeDirect(
         df2_cfg,
         P,
@@ -544,7 +589,12 @@ pub fn selectTreeBestFirstHostDirect(
         temperature,
         seed,
     );
-    return compactRawTreeDfs(allocator, &raw, raw.n, anchor_pos);
+    var keep = raw.n;
+    if (std.math.isFinite(min_cum_log_prob) and raw.n > 1) {
+        keep = 1;
+        while (keep < raw.n and raw.val[keep] >= min_cum_log_prob) : (keep += 1) {}
+    }
+    return compactRawTreeDfs(allocator, &raw, keep, anchor_pos);
 }
 
 /// Joint confidence-allocated pair tree selection (`S_a + S_b = total_budget`,
