@@ -57,7 +57,8 @@ int dmlx_mm_layernorm(
     int32_t wb_is_bf16
 );
 
-/// RMSNorm over last dim D for M rows. `centered != 0` uses gain `(1 + w)`.
+/// RMSNorm over last dim D for M rows. `w == NULL` runs scaleless RMSNorm.
+/// `centered != 0` uses gain `(1 + w)`.
 int dmlx_mm_rmsnorm(
     DmlxMmCtx *ctx,
     const DmlxBuf *x_f32,
@@ -88,6 +89,15 @@ int dmlx_mm_swiglu(
     int32_t count
 );
 
+/// Elementwise GeGLU: out[i] = gelu_tanh(gate[i]) * up[i].
+int dmlx_mm_geglu(
+    DmlxMmCtx *ctx,
+    const DmlxBuf *gate_f32,
+    const DmlxBuf *up_f32,
+    DmlxBuf *out_f32,
+    int32_t count
+);
+
 /// Elementwise residual add: out[i] = a[i] + b[i].
 int dmlx_mm_add(
     DmlxMmCtx *ctx,
@@ -110,6 +120,19 @@ int dmlx_mm_mul_add_vec(
 
 /// In-place 2D vision RoPE on x[N, num_heads, head_dim] using cos/sin[N, head_dim/2] (half-split).
 int dmlx_mm_rope_2d(
+    DmlxMmCtx *ctx,
+    DmlxBuf *x_f32,
+    const DmlxBuf *cos_f32,
+    const DmlxBuf *sin_f32,
+    int32_t N,
+    int32_t num_heads,
+    int32_t head_dim
+);
+
+/// In-place 2D split-half vision RoPE on x[N, num_heads, head_dim] (head_dim % 4 == 0).
+/// Splits each head into [0..head_dim/2) (axis 0) and [head_dim/2..head_dim) (axis 1),
+/// applying half-split RoPE independently to each half using cos/sin[N, head_dim/2].
+int dmlx_mm_rope_2d_split(
     DmlxMmCtx *ctx,
     DmlxBuf *x_f32,
     const DmlxBuf *cos_f32,

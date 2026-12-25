@@ -114,7 +114,9 @@ pub const TargetSpec = struct {
     final_logit_softcap: f32 = 0.0,
     output_multiplier: f32 = 1.0,
     draft_bits: i32 = 4,
-    embed_bf16: q38_nv.Qwen38TensorView,
+    embed_scale: f32 = 1.0,
+    embed_tied_q4: bool = false,
+    embed_bf16: q38_nv.Qwen38TensorView = .{ .ptr = null, .nbytes = 0 },
     embed_norm_f32: q38_nv.Qwen38TensorView = .{ .ptr = null, .nbytes = 0 },
     lm_head: q38_nv.Qwen38Q4View,
 };
@@ -275,7 +277,7 @@ pub const Qwen4NativeDFlash2 = struct {
 
         const cfg = try draft_tree.DFlash2Config.parse(allocator, cfg_bytes);
 
-        if (cfg.num_hidden_layers != 5 or cfg.head_dim != 128 or (cfg.block_size != 8 and cfg.block_size != 16)) {
+        if (cfg.num_hidden_layers != 5 or (cfg.head_dim != 128 and cfg.head_dim != 256) or (cfg.block_size != 8 and cfg.block_size != 16)) {
             return error.UnsupportedDFlash2Shape;
         }
 
@@ -407,6 +409,8 @@ pub const Qwen4NativeDFlash2 = struct {
             .shared_verify_eng = null,
             .dspine_bridge = std.mem.zeroes(df2_nv.DSpineBridgeDesc),
             .runtime = @ptrCast(rt.handle),
+            .embed_scale = target.embed_scale,
+            .embed_tied_q4 = if (target.embed_tied_q4) 1 else 0,
         };
 
         const eng = df2_nv.dflash2_native_create(&desc) orelse return error.DFlash2NativeCreateFailed;

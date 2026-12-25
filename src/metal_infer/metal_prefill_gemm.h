@@ -87,6 +87,25 @@ int dmlx_prefill_gemm_encode_swiglu_q4_g64(
     int32_t out_is_f16
 );
 
+// Fused Q4_G64 GeGLU (gelu_tanh(X @ Wg^T) * (X @ Wu^T)) for M=1..16, K % 128 == 0.
+// Supports both BF16 (`input_is_f16=0`) and FP16 (`input_is_f16=1`) activations and outputs.
+// Returns 0 if encoded, non-zero if unsupported (caller falls back).
+int dmlx_prefill_gemm_encode_geglu_q4_g64(
+    DmlxPrefillGemm *g,
+    void *mtl_compute_enc,
+    void *x_buf, size_t x_off,
+    void *gw_buf, size_t gw_off,
+    void *gs_buf, size_t gs_off,
+    void *gb_buf, size_t gb_off,
+    void *uw_buf, size_t uw_off,
+    void *us_buf, size_t us_off,
+    void *ub_buf, size_t ub_off,
+    void *y_buf, size_t y_off,
+    uint32_t M, uint32_t N, uint32_t K,
+    int32_t input_is_f16,
+    int32_t out_is_f16
+);
+
 // Returns 1 when Metal 4 MPP staged Q4_G64 kernels (BM8..BM64) are compiled and enabled.
 int dmlx_prefill_gemm_has_mpp_q4(const DmlxPrefillGemm *g);
 

@@ -474,6 +474,7 @@ pub fn build(b: *std.Build) void {
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/qwen3_omni_verify.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/code2wav_native.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/muse_glimmer_verify.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
+    lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/gemma4_verify.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_runtime.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/multimodal_native.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/vit_ane.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
@@ -598,6 +599,7 @@ pub fn build(b: *std.Build) void {
             "src/metal_infer/qwen4_verify.m",
             "src/metal_infer/qwen3_omni_verify.m",
             "src/metal_infer/muse_glimmer_verify.m",
+            "src/metal_infer/gemma4_verify.m",
             "src/metal_infer/metal_runtime.m",
             "src/metal_infer/multimodal_native.m",
             "src/metal_infer/vit_ane.m",
@@ -703,6 +705,11 @@ pub fn build(b: *std.Build) void {
         });
         target_step.root_module.addCSourceFile(.{
             .file = b.path("src/metal_infer/muse_glimmer_verify.m"),
+            .flags = &.{"-fobjc-arc"},
+            .language = .objective_c,
+        });
+        target_step.root_module.addCSourceFile(.{
+            .file = b.path("src/metal_infer/gemma4_verify.m"),
             .flags = &.{"-fobjc-arc"},
             .language = .objective_c,
         });

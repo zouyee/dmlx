@@ -1271,10 +1271,15 @@ struct DmlxSwiGluParams {
     uint out_is_f16;
 };
 
-// Shared fused Q4_G64 SwiGLU (silu(X @ Wg^T) * (X @ Wu^T)) for M=1..8 (BN=8, WK=8, 256t, 3.5KB TG).
+static inline float2 dmlx_gelu_tanh2(float2 x) {
+    const float2 c = clamp(0.7978845608028654f * (x + 0.044715f * x * x * x), -15.0f, 15.0f);
+    return 0.5f * x * (1.0f + tanh(c));
+}
+
+// Shared fused Q4_G64 SwiGLU / GeGLU for M=1..8 (BN=8, WK=8, 256t, 3.5KB TG).
 // Matching u4_m8's 2-accumulator / 3.5KB TG footprint with reads-first scale/bias loads eliminates
-// register pressure and lifts Muse/Qwen3.8 SwiGLU toward the 226+ GB/s DRAM ceiling.
-template <typename InT>
+// register pressure and lifts dense gated MLP toward the 226+ GB/s DRAM ceiling.
+template <typename InT, bool IS_GEGLU>
 static inline void dmlx_swiglu_q4_g64_u4_m8_impl(
     const device InT    *X,
     const device uint   *GW_q,
@@ -1345,7 +1350,7 @@ static inline void dmlx_swiglu_q4_g64_u4_m8_impl(
             gt0 += part[(wk * 2u + 0u) * 32u + lane];
             ut0 += part[(wk * 2u + 1u) * 32u + lane];
         }
-        const float2 o0 = (gt0 / (1.0f + exp(-gt0))) * ut0;
+        const float2 o0 = (IS_GEGLU ? dmlx_gelu_tanh2(gt0) : (gt0 / (1.0f + exp(-gt0)))) * ut0;
         if (c0_l < p.N) {
             if (p.out_is_f16 != 0u) {
                 device half *Yh = (device half *)Y_raw;
@@ -1360,8 +1365,8 @@ static inline void dmlx_swiglu_q4_g64_u4_m8_impl(
     }
 }
 
-// Shared fused Q4_G64 SwiGLU for M=9..16 (BN=8, WK=8, 256t, 4 accumulators, single dequant).
-template <typename InT>
+// Shared fused Q4_G64 SwiGLU / GeGLU for M=9..16 (BN=8, WK=8, 256t, 4 accumulators, single dequant).
+template <typename InT, bool IS_GEGLU>
 static inline void dmlx_swiglu_q4_g64_u4_m16_impl(
     const device InT    *X,
     const device uint   *GW_q,
@@ -1448,8 +1453,8 @@ static inline void dmlx_swiglu_q4_g64_u4_m16_impl(
             gtb += part[(wk * 4u + 2u) * 32u + lane];
             utb += part[(wk * 4u + 3u) * 32u + lane];
         }
-        const float2 oa = (gta / (1.0f + exp(-gta))) * uta;
-        const float2 ob = (gtb / (1.0f + exp(-gtb))) * utb;
+        const float2 oa = (IS_GEGLU ? dmlx_gelu_tanh2(gta) : (gta / (1.0f + exp(-gta)))) * uta;
+        const float2 ob = (IS_GEGLU ? dmlx_gelu_tanh2(gtb) : (gtb / (1.0f + exp(-gtb)))) * utb;
         if (c_l < p.N) {
             if (p.out_is_f16 != 0u) {
                 device half *Yh = (device half *)Y_raw;
@@ -1483,7 +1488,7 @@ kernel void dmlx_swiglu_q4_g64_u4_m8_f16(
     uint lane  [[thread_index_in_simdgroup]]
 ) {
     threadgroup float2 part[7 * 2 * 32];
-    dmlx_swiglu_q4_g64_u4_m8_impl<half>(X, GW_q, GS, GB, UW_q, US, UB, Y_raw, p, part, tgid, sgid, lane);
+    dmlx_swiglu_q4_g64_u4_m8_impl<half, false>(X, GW_q, GS, GB, UW_q, US, UB, Y_raw, p, part, tgid, sgid, lane);
 }
 
 kernel void dmlx_swiglu_q4_g64_u4_m8_bf16(
@@ -1501,7 +1506,7 @@ kernel void dmlx_swiglu_q4_g64_u4_m8_bf16(
     uint lane  [[thread_index_in_simdgroup]]
 ) {
     threadgroup float2 part[7 * 2 * 32];
-    dmlx_swiglu_q4_g64_u4_m8_impl<bfloat>(X, GW_q, GS, GB, UW_q, US, UB, Y_raw, p, part, tgid, sgid, lane);
+    dmlx_swiglu_q4_g64_u4_m8_impl<bfloat, false>(X, GW_q, GS, GB, UW_q, US, UB, Y_raw, p, part, tgid, sgid, lane);
 }
 
 kernel void dmlx_swiglu_q4_g64_u4_m16_f16(
@@ -1519,7 +1524,7 @@ kernel void dmlx_swiglu_q4_g64_u4_m16_f16(
     uint lane  [[thread_index_in_simdgroup]]
 ) {
     threadgroup float2 part[7 * 4 * 32];
-    dmlx_swiglu_q4_g64_u4_m16_impl<half>(X, GW_q, GS, GB, UW_q, US, UB, Y_raw, p, part, tgid, sgid, lane);
+    dmlx_swiglu_q4_g64_u4_m16_impl<half, false>(X, GW_q, GS, GB, UW_q, US, UB, Y_raw, p, part, tgid, sgid, lane);
 }
 
 kernel void dmlx_swiglu_q4_g64_u4_m16_bf16(
@@ -1537,7 +1542,79 @@ kernel void dmlx_swiglu_q4_g64_u4_m16_bf16(
     uint lane  [[thread_index_in_simdgroup]]
 ) {
     threadgroup float2 part[7 * 4 * 32];
-    dmlx_swiglu_q4_g64_u4_m16_impl<bfloat>(X, GW_q, GS, GB, UW_q, US, UB, Y_raw, p, part, tgid, sgid, lane);
+    dmlx_swiglu_q4_g64_u4_m16_impl<bfloat, false>(X, GW_q, GS, GB, UW_q, US, UB, Y_raw, p, part, tgid, sgid, lane);
+}
+
+kernel void dmlx_geglu_q4_g64_u4_m8_f16(
+    const device half   *X      [[buffer(0)]],
+    const device uint   *GW_q   [[buffer(1)]],
+    const device bfloat *GS     [[buffer(2)]],
+    const device bfloat *GB     [[buffer(3)]],
+    const device uint   *UW_q   [[buffer(4)]],
+    const device bfloat *US     [[buffer(5)]],
+    const device bfloat *UB     [[buffer(6)]],
+    device void         *Y_raw  [[buffer(7)]],
+    constant DmlxSwiGluParams &p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgid  [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]
+) {
+    threadgroup float2 part[7 * 2 * 32];
+    dmlx_swiglu_q4_g64_u4_m8_impl<half, true>(X, GW_q, GS, GB, UW_q, US, UB, Y_raw, p, part, tgid, sgid, lane);
+}
+
+kernel void dmlx_geglu_q4_g64_u4_m8_bf16(
+    const device bfloat *X      [[buffer(0)]],
+    const device uint   *GW_q   [[buffer(1)]],
+    const device bfloat *GS     [[buffer(2)]],
+    const device bfloat *GB     [[buffer(3)]],
+    const device uint   *UW_q   [[buffer(4)]],
+    const device bfloat *US     [[buffer(5)]],
+    const device bfloat *UB     [[buffer(6)]],
+    device void         *Y_raw  [[buffer(7)]],
+    constant DmlxSwiGluParams &p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgid  [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]
+) {
+    threadgroup float2 part[7 * 2 * 32];
+    dmlx_swiglu_q4_g64_u4_m8_impl<bfloat, true>(X, GW_q, GS, GB, UW_q, US, UB, Y_raw, p, part, tgid, sgid, lane);
+}
+
+kernel void dmlx_geglu_q4_g64_u4_m16_f16(
+    const device half   *X      [[buffer(0)]],
+    const device uint   *GW_q   [[buffer(1)]],
+    const device bfloat *GS     [[buffer(2)]],
+    const device bfloat *GB     [[buffer(3)]],
+    const device uint   *UW_q   [[buffer(4)]],
+    const device bfloat *US     [[buffer(5)]],
+    const device bfloat *UB     [[buffer(6)]],
+    device void         *Y_raw  [[buffer(7)]],
+    constant DmlxSwiGluParams &p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgid  [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]
+) {
+    threadgroup float2 part[7 * 4 * 32];
+    dmlx_swiglu_q4_g64_u4_m16_impl<half, true>(X, GW_q, GS, GB, UW_q, US, UB, Y_raw, p, part, tgid, sgid, lane);
+}
+
+kernel void dmlx_geglu_q4_g64_u4_m16_bf16(
+    const device bfloat *X      [[buffer(0)]],
+    const device uint   *GW_q   [[buffer(1)]],
+    const device bfloat *GS     [[buffer(2)]],
+    const device bfloat *GB     [[buffer(3)]],
+    const device uint   *UW_q   [[buffer(4)]],
+    const device bfloat *US     [[buffer(5)]],
+    const device bfloat *UB     [[buffer(6)]],
+    device void         *Y_raw  [[buffer(7)]],
+    constant DmlxSwiGluParams &p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgid  [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]
+) {
+    threadgroup float2 part[7 * 4 * 32];
+    dmlx_swiglu_q4_g64_u4_m16_impl<bfloat, true>(X, GW_q, GS, GB, UW_q, US, UB, Y_raw, p, part, tgid, sgid, lane);
 }
 #undef DMLX_U4_MMA_STEP_M8
 #undef DMLX_U4_MMA_STEP_M16

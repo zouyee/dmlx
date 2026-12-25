@@ -48,6 +48,10 @@ pub const c_api = struct {
         k_meta_off: usize = 0,
         v_meta: ?*anyopaque = null,
         v_meta_off: usize = 0,
+        attn_scale: f32 = 0.0,
+        _pad_scale: u32 = 0,
+        bidir_group_ids: ?*anyopaque = null,
+        bidir_group_ids_off: usize = 0,
     };
 
     pub extern "c" fn dmlx_prefill_attn_create(rt: *rt_mod.c_api.DmlxMetalRuntime) ?*DmlxPrefillAttn;

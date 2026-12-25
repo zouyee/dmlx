@@ -18,8 +18,12 @@ test {
     _ = @import("metal_infer/metal_prefill_gemm.zig");
     _ = @import("metal_infer/metal_prefill_attn.zig");
     _ = @import("metal_infer/metal_lmhead.zig");
+    _ = @import("metal_infer/gemma4_verify.zig");
     _ = @import("metal_infer/ane_split.zig");
     _ = @import("metal_infer/gpu_keepalive.zig");
+    _ = @import("models/gemma4/config.zig");
+    _ = @import("models/gemma4/vision_native.zig");
+    _ = @import("models/gemma4/native_runner.zig");
     _ = @import("models/common/expert_residency.zig");
     _ = @import("models/common/lrfu_expert_cache.zig");
     _ = @import("models/common/native_calibration.zig");

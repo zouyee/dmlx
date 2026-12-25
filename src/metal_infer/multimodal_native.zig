@@ -52,7 +52,7 @@ extern fn dmlx_mm_layernorm(
 extern fn dmlx_mm_rmsnorm(
     ctx: *DmlxMmCtx,
     x_f32: *const DmlxBuf,
-    w: *const DmlxBuf,
+    w: ?*const DmlxBuf,
     out_f32: *DmlxBuf,
     M: i32,
     D: i32,
@@ -62,9 +62,11 @@ extern fn dmlx_mm_rmsnorm(
 ) c_int;
 extern fn dmlx_mm_act(ctx: *DmlxMmCtx, x_f32: *const DmlxBuf, out_f32: *DmlxBuf, count: i32, kind: i32) c_int;
 extern fn dmlx_mm_swiglu(ctx: *DmlxMmCtx, gate_f32: *const DmlxBuf, up_f32: *const DmlxBuf, out_f32: *DmlxBuf, count: i32) c_int;
+extern fn dmlx_mm_geglu(ctx: *DmlxMmCtx, gate_f32: *const DmlxBuf, up_f32: *const DmlxBuf, out_f32: *DmlxBuf, count: i32) c_int;
 extern fn dmlx_mm_add(ctx: *DmlxMmCtx, a_f32: *const DmlxBuf, b_f32: *const DmlxBuf, out_f32: *DmlxBuf, count: i32) c_int;
 extern fn dmlx_mm_mul_add_vec(ctx: *DmlxMmCtx, x_f32: *const DmlxBuf, scale_vec: *const DmlxBuf, out_f32: *DmlxBuf, M: i32, D: i32, scale_is_bf16: i32) c_int;
 extern fn dmlx_mm_rope_2d(ctx: *DmlxMmCtx, x_f32: *DmlxBuf, cos_f32: *const DmlxBuf, sin_f32: *const DmlxBuf, N: i32, num_heads: i32, head_dim: i32) c_int;
+extern fn dmlx_mm_rope_2d_split(ctx: *DmlxMmCtx, x_f32: *DmlxBuf, cos_f32: *const DmlxBuf, sin_f32: *const DmlxBuf, N: i32, num_heads: i32, head_dim: i32) c_int;
 extern fn dmlx_mm_rope_interleaved(ctx: *DmlxMmCtx, x_f32: *DmlxBuf, cos_f32: *const DmlxBuf, sin_f32: *const DmlxBuf, N: i32, num_heads: i32, head_dim: i32) c_int;
 extern fn dmlx_mm_split_qkv(ctx: *DmlxMmCtx, qkv_f32: *const DmlxBuf, q_f32: *DmlxBuf, k_f32: *DmlxBuf, v_f32: *DmlxBuf, N: i32, num_heads: i32, head_dim: i32) c_int;
 extern fn dmlx_mm_mha(
@@ -153,6 +155,23 @@ pub const MmContext = struct {
         }
     }
 
+    pub fn rmsNormOpt(
+        self: *MmContext,
+        x_f32: *const Buf,
+        w_opt: ?*const Buf,
+        out_f32: *Buf,
+        M: i32,
+        D: i32,
+        eps: f32,
+        w_is_bf16: bool,
+        centered: bool,
+    ) !void {
+        const w_ptr: ?*const DmlxBuf = if (w_opt) |w| &w.raw else null;
+        if (dmlx_mm_rmsnorm(self.handle, &x_f32.raw, w_ptr, &out_f32.raw, M, D, eps, if (w_is_bf16) 1 else 0, if (centered) 1 else 0) != 0) {
+            return error.MmRmsNormFailed;
+        }
+    }
+
     pub fn rmsNorm(
         self: *MmContext,
         x_f32: *const Buf,
@@ -164,9 +183,7 @@ pub const MmContext = struct {
         w_is_bf16: bool,
         centered: bool,
     ) !void {
-        if (dmlx_mm_rmsnorm(self.handle, &x_f32.raw, &w.raw, &out_f32.raw, M, D, eps, if (w_is_bf16) 1 else 0, if (centered) 1 else 0) != 0) {
-            return error.MmRmsNormFailed;
-        }
+        return self.rmsNormOpt(x_f32, w, out_f32, M, D, eps, w_is_bf16, centered);
     }
 
     pub fn act(self: *MmContext, x_f32: *const Buf, out_f32: *Buf, count: i32, kind: ActKind) !void {
@@ -175,6 +192,10 @@ pub const MmContext = struct {
 
     pub fn swiglu(self: *MmContext, gate_f32: *const Buf, up_f32: *const Buf, out_f32: *Buf, count: i32) !void {
         if (dmlx_mm_swiglu(self.handle, &gate_f32.raw, &up_f32.raw, &out_f32.raw, count) != 0) return error.MmSwigluFailed;
+    }
+
+    pub fn geglu(self: *MmContext, gate_f32: *const Buf, up_f32: *const Buf, out_f32: *Buf, count: i32) !void {
+        if (dmlx_mm_geglu(self.handle, &gate_f32.raw, &up_f32.raw, &out_f32.raw, count) != 0) return error.MmGegluFailed;
     }
 
     pub fn add(self: *MmContext, a_f32: *const Buf, b_f32: *const Buf, out_f32: *Buf, count: i32) !void {
@@ -187,6 +208,10 @@ pub const MmContext = struct {
 
     pub fn rope2d(self: *MmContext, x_f32: *Buf, cos_f32: *const Buf, sin_f32: *const Buf, N: i32, num_heads: i32, head_dim: i32) !void {
         if (dmlx_mm_rope_2d(self.handle, &x_f32.raw, &cos_f32.raw, &sin_f32.raw, N, num_heads, head_dim) != 0) return error.MmRope2dFailed;
+    }
+
+    pub fn rope2dSplit(self: *MmContext, x_f32: *Buf, cos_f32: *const Buf, sin_f32: *const Buf, N: i32, num_heads: i32, head_dim: i32) !void {
+        if (dmlx_mm_rope_2d_split(self.handle, &x_f32.raw, &cos_f32.raw, &sin_f32.raw, N, num_heads, head_dim) != 0) return error.MmRope2dSplitFailed;
     }
 
     pub fn ropeInterleaved(self: *MmContext, x_f32: *Buf, cos_f32: *const Buf, sin_f32: *const Buf, N: i32, num_heads: i32, head_dim: i32) !void {

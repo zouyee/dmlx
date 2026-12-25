@@ -230,8 +230,11 @@ kernel void mm_rmsnorm(
     device const float*  Wf  = (device const float*)Wraw;
 
     for (int32_t i = int32_t(tid); i < p.D; i += int32_t(tgs)) {
-        float w = p.wb_is_bf16 ? float(Wbf[i]) : Wf[i];
-        if (p.centered) w += 1.0f;
+        float w = 1.0f;
+        if (p.has_bias) {
+            w = p.wb_is_bf16 ? float(Wbf[i]) : Wf[i];
+            if (p.centered) w += 1.0f;
+        }
         yr[i] = xr[i] * inv_rms * w;
     }
 }
@@ -259,6 +262,17 @@ kernel void mm_swiglu(
 ) {
     if (int32_t(gid) >= count) return;
     Y[gid] = mm_silu(G[gid]) * U[gid];
+}
+
+kernel void mm_geglu(
+    device const float* G [[buffer(0)]],
+    device const float* U [[buffer(1)]],
+    device float*       Y [[buffer(2)]],
+    constant int32_t& count [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (int32_t(gid) >= count) return;
+    Y[gid] = mm_gelu_tanh(G[gid]) * U[gid];
 }
 
 kernel void mm_add(
@@ -318,6 +332,30 @@ kernel void mm_rope_2d(
     float x1 = X[base + d + half_d];
     X[base + d]          = x0 * c - x1 * s;
     X[base + d + half_d] = x1 * c + x0 * s;
+}
+
+kernel void mm_rope_2d_split(
+    device float*          X   [[buffer(0)]],
+    device const float*    Cos [[buffer(1)]],
+    device const float*    Sin [[buffer(2)]],
+    constant Rope2dParams& p   [[buffer(3)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    int32_t half_d = p.head_dim >> 1;
+    int32_t q = half_d >> 1;
+    int32_t d = int32_t(gid.x);
+    int32_t h = int32_t(gid.y);
+    int32_t n = int32_t(gid.z);
+    if (d >= half_d || h >= p.num_heads || n >= p.N) return;
+    int32_t part = d / q;
+    int32_t k = d - part * q;
+    size_t base = ((size_t)n * p.num_heads + h) * p.head_dim + (size_t)part * (size_t)half_d + (size_t)k;
+    float c = Cos[(size_t)n * half_d + d];
+    float s = Sin[(size_t)n * half_d + d];
+    float x0 = X[base];
+    float x1 = X[base + q];
+    X[base]     = x0 * c - x1 * s;
+    X[base + q] = x1 * c + x0 * s;
 }
 
 kernel void mm_rope_interleaved(
@@ -533,9 +571,11 @@ struct DmlxMmCtx {
     id<MTLComputePipelineState> pso_rmsnorm;
     id<MTLComputePipelineState> pso_act;
     id<MTLComputePipelineState> pso_swiglu;
+    id<MTLComputePipelineState> pso_geglu;
     id<MTLComputePipelineState> pso_add;
     id<MTLComputePipelineState> pso_mul_add_vec;
     id<MTLComputePipelineState> pso_rope_2d;
+    id<MTLComputePipelineState> pso_rope_2d_split;
     id<MTLComputePipelineState> pso_rope_interleaved;
     id<MTLComputePipelineState> pso_split_qkv;
     id<MTLComputePipelineState> pso_mha;
@@ -587,9 +627,11 @@ DmlxMmCtx *dmlx_mm_ctx_create(DmlxMetalRuntime *rt) {
         ctx->pso_rmsnorm   = make_pso(dev, lib, @"mm_rmsnorm");
         ctx->pso_act       = make_pso(dev, lib, @"mm_act");
         ctx->pso_swiglu    = make_pso(dev, lib, @"mm_swiglu");
+        ctx->pso_geglu     = make_pso(dev, lib, @"mm_geglu");
         ctx->pso_add       = make_pso(dev, lib, @"mm_add");
         ctx->pso_mul_add_vec = make_pso(dev, lib, @"mm_mul_add_vec");
         ctx->pso_rope_2d   = make_pso(dev, lib, @"mm_rope_2d");
+        ctx->pso_rope_2d_split = make_pso(dev, lib, @"mm_rope_2d_split");
         ctx->pso_rope_interleaved = make_pso(dev, lib, @"mm_rope_interleaved");
         ctx->pso_split_qkv = make_pso(dev, lib, @"mm_split_qkv");
         ctx->pso_mha       = make_pso(dev, lib, @"mm_mha");
@@ -598,7 +640,8 @@ DmlxMmCtx *dmlx_mm_ctx_create(DmlxMetalRuntime *rt) {
         ctx->pso_bf16_f32  = make_pso(dev, lib, @"mm_cast_bf16_to_f32");
 
         if (!ctx->pso_gemm || !ctx->pso_layernorm || !ctx->pso_rmsnorm || !ctx->pso_act ||
-            !ctx->pso_swiglu || !ctx->pso_add || !ctx->pso_rope_2d || !ctx->pso_split_qkv ||
+            !ctx->pso_swiglu || !ctx->pso_geglu || !ctx->pso_add || !ctx->pso_rope_2d ||
+            !ctx->pso_rope_2d_split || !ctx->pso_split_qkv ||
             !ctx->pso_mha || !ctx->pso_conv2d || !ctx->pso_f32_bf16 || !ctx->pso_bf16_f32) {
             dmlx_mm_ctx_destroy(ctx);
             return NULL;
@@ -617,9 +660,11 @@ void dmlx_mm_ctx_destroy(DmlxMmCtx *ctx) {
         ctx->pso_rmsnorm = nil;
         ctx->pso_act = nil;
         ctx->pso_swiglu = nil;
+        ctx->pso_geglu = nil;
         ctx->pso_add = nil;
         ctx->pso_mul_add_vec = nil;
         ctx->pso_rope_2d = nil;
+        ctx->pso_rope_2d_split = nil;
         ctx->pso_rope_interleaved = nil;
         ctx->pso_split_qkv = nil;
         ctx->pso_mha = nil;
@@ -711,9 +756,10 @@ int dmlx_mm_rmsnorm(
     const DmlxBuf *x_f32, const DmlxBuf *w, DmlxBuf *out_f32,
     int32_t M, int32_t D, float eps, int32_t w_is_bf16, int32_t centered
 ) {
-    if (!ctx || !ctx->enc || !x_f32 || !w || !out_f32 || M <= 0 || D <= 0) return -1;
+    if (!ctx || !ctx->enc || !x_f32 || !out_f32 || M <= 0 || D <= 0) return -1;
+    // Reuse `has_bias` slot as `has_weight` for mm_rmsnorm (0 => scaleless RMSNorm).
     struct { int32_t M, D; float eps; int32_t wb_is_bf16, has_bias, centered; } p = {
-        M, D, eps, w_is_bf16 ? 1 : 0, 0, centered ? 1 : 0
+        M, D, eps, w_is_bf16 ? 1 : 0, (w && w->mtl_buf) ? 1 : 0, centered ? 1 : 0
     };
     [ctx->enc setComputePipelineState:ctx->pso_rmsnorm];
     [ctx->enc setBuffer:mtl_of(x_f32, ctx->dummy_buf) offset:0 atIndex:0];
@@ -738,6 +784,17 @@ int dmlx_mm_act(DmlxMmCtx *ctx, const DmlxBuf *x_f32, DmlxBuf *out_f32, int32_t 
 int dmlx_mm_swiglu(DmlxMmCtx *ctx, const DmlxBuf *gate_f32, const DmlxBuf *up_f32, DmlxBuf *out_f32, int32_t count) {
     if (!ctx || !ctx->enc || !gate_f32 || !up_f32 || !out_f32 || count <= 0) return -1;
     [ctx->enc setComputePipelineState:ctx->pso_swiglu];
+    [ctx->enc setBuffer:mtl_of(gate_f32, ctx->dummy_buf) offset:0 atIndex:0];
+    [ctx->enc setBuffer:mtl_of(up_f32, ctx->dummy_buf) offset:0 atIndex:1];
+    [ctx->enc setBuffer:mtl_of(out_f32, ctx->dummy_buf) offset:0 atIndex:2];
+    [ctx->enc setBytes:&count length:sizeof(count) atIndex:3];
+    [ctx->enc dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    return 0;
+}
+
+int dmlx_mm_geglu(DmlxMmCtx *ctx, const DmlxBuf *gate_f32, const DmlxBuf *up_f32, DmlxBuf *out_f32, int32_t count) {
+    if (!ctx || !ctx->enc || !gate_f32 || !up_f32 || !out_f32 || count <= 0) return -1;
+    [ctx->enc setComputePipelineState:ctx->pso_geglu];
     [ctx->enc setBuffer:mtl_of(gate_f32, ctx->dummy_buf) offset:0 atIndex:0];
     [ctx->enc setBuffer:mtl_of(up_f32, ctx->dummy_buf) offset:0 atIndex:1];
     [ctx->enc setBuffer:mtl_of(out_f32, ctx->dummy_buf) offset:0 atIndex:2];
@@ -779,6 +836,22 @@ int dmlx_mm_rope_2d(
     if (!ctx || !ctx->enc || !x_f32 || !cos_f32 || !sin_f32 || N <= 0 || num_heads <= 0 || head_dim <= 0) return -1;
     struct { int32_t N, num_heads, head_dim; } p = { N, num_heads, head_dim };
     [ctx->enc setComputePipelineState:ctx->pso_rope_2d];
+    [ctx->enc setBuffer:mtl_of(x_f32, ctx->dummy_buf) offset:0 atIndex:0];
+    [ctx->enc setBuffer:mtl_of(cos_f32, ctx->dummy_buf) offset:0 atIndex:1];
+    [ctx->enc setBuffer:mtl_of(sin_f32, ctx->dummy_buf) offset:0 atIndex:2];
+    [ctx->enc setBytes:&p length:sizeof(p) atIndex:3];
+    MTLSize grid = MTLSizeMake(head_dim / 2, num_heads, N);
+    [ctx->enc dispatchThreads:grid threadsPerThreadgroup:MTLSizeMake(MIN(32, head_dim / 2), MIN(8, num_heads), 1)];
+    return 0;
+}
+
+int dmlx_mm_rope_2d_split(
+    DmlxMmCtx *ctx, DmlxBuf *x_f32, const DmlxBuf *cos_f32, const DmlxBuf *sin_f32,
+    int32_t N, int32_t num_heads, int32_t head_dim
+) {
+    if (!ctx || !ctx->enc || !x_f32 || !cos_f32 || !sin_f32 || N <= 0 || num_heads <= 0 || head_dim <= 0 || (head_dim & 3) != 0) return -1;
+    struct { int32_t N, num_heads, head_dim; } p = { N, num_heads, head_dim };
+    [ctx->enc setComputePipelineState:ctx->pso_rope_2d_split];
     [ctx->enc setBuffer:mtl_of(x_f32, ctx->dummy_buf) offset:0 atIndex:0];
     [ctx->enc setBuffer:mtl_of(cos_f32, ctx->dummy_buf) offset:0 atIndex:1];
     [ctx->enc setBuffer:mtl_of(sin_f32, ctx->dummy_buf) offset:0 atIndex:2];

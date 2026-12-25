@@ -18,9 +18,10 @@ extern "C" {
 typedef struct DmlxPrefillAttn DmlxPrefillAttn;
 
 // Unified causal GQA Prefill FlashAttention descriptor.
-// Supports head_dim in {128, 256}, arbitrary GQA ratio in [1, 8],
+// Supports head_dim in {128, 256, 512}, arbitrary GQA ratio in [1, 32],
 // optional 2-segment prefix KV slab, optional output sigmoid gate,
-// optional sliding window, and bfloat16 or float16 output.
+// optional sliding window, optional explicit attn_scale, optional vision
+// bidirectional block group IDs, and bfloat16 or float16 output.
 typedef struct {
     void *q_buf;
     size_t q_off;
@@ -53,7 +54,7 @@ typedef struct {
     uint32_t kv_cap;
     uint32_t n_heads;
     uint32_t n_kv_heads;
-    uint32_t head_dim;       // 128 or 256
+    uint32_t head_dim;       // 128, 256, or 512
     uint32_t sliding_window; // 0 = full causal
     int32_t out_is_f16;      // 0 = bfloat16, 1 = float16
 
@@ -65,6 +66,14 @@ typedef struct {
     size_t k_meta_off;
     void *v_meta;
     size_t v_meta_off;
+
+    // Optional explicit attention scale (0.0f defaults to 1 / sqrt(head_dim)).
+    float attn_scale;
+    uint32_t _pad_scale;
+    // Optional per-query int32_t[S] bidirectional block IDs (NULL = purely causal;
+    // >= 0 allows bidirectional attention within the same contiguous block).
+    void *bidir_group_ids;
+    size_t bidir_group_ids_off;
 } DmlxPrefillAttnDesc;
 
 DmlxPrefillAttn *dmlx_prefill_attn_create(DmlxMetalRuntime *rt);

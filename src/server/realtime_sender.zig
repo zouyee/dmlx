@@ -178,53 +178,61 @@ pub const RealtimeSender = struct {
 };
 
 test "RealtimeSender drains queued frames over socketpair and flushes cleanly" {
-    const allocator = std.testing.allocator;
-    var fds: [2]std.c.fd_t = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
-    defer _ = std.c.close(fds[0]);
-    defer _ = std.c.close(fds[1]);
+    // Zig 0.16.0's MachO unwinder self-deadlocks in `SelfInfo.MachO.unwindFrameInner`
+    // when a worker pthread captures a stack trace on macOS 27 (`corruptSwitch` while
+    // holding `SelfInfo.mutex`). Disabling stack-trace capture preserves full leak and
+    // use-after-free checks without calling the broken unwinder from the worker thread.
+    var dba: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
+    const allocator = dba.allocator();
+    {
+        var fds: [2]std.c.fd_t = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        defer _ = std.c.close(fds[0]);
+        defer _ = std.c.close(fds[1]);
 
-    var threaded = std.Io.Threaded.init(allocator, .{ .environ = .empty });
-    defer threaded.deinit();
-    const io = threaded.io();
+        var threaded = std.Io.Threaded.init(allocator, .{ .environ = .empty });
+        defer threaded.deinit();
+        const io = threaded.io();
 
-    const sender = try RealtimeSender.init(allocator, io, fds[0]);
-    defer sender.deinit();
+        const sender = try RealtimeSender.init(allocator, io, fds[0]);
+        defer sender.deinit();
 
-    try std.testing.expect(try sender.enqueueText("{\"type\":\"a\"}", false));
-    try std.testing.expect(try sender.enqueueText("{\"type\":\"b\"}", true));
-    sender.flush();
-    try std.testing.expect(!sender.hasFailed());
+        try std.testing.expect(try sender.enqueueText("{\"type\":\"a\"}", false));
+        try std.testing.expect(try sender.enqueueText("{\"type\":\"b\"}", true));
+        sender.flush();
+        try std.testing.expect(!sender.hasFailed());
 
-    var reader = ws.Reader.init(allocator, fds[1], 4096);
-    defer reader.deinit();
-    var r0 = try reader.readMessage(io, 1000);
-    switch (r0) {
-        .frame => |*f| {
-            defer f.deinit(allocator);
-            try std.testing.expectEqualStrings("{\"type\":\"a\"}", f.payload);
-        },
-        else => return error.UnexpectedFrame,
+        var reader = ws.Reader.init(allocator, fds[1], 4096);
+        defer reader.deinit();
+        var r0 = try reader.readMessage(io, 1000);
+        switch (r0) {
+            .frame => |*f| {
+                defer f.deinit(allocator);
+                try std.testing.expectEqualStrings("{\"type\":\"a\"}", f.payload);
+            },
+            else => return error.UnexpectedFrame,
+        }
+        var r1 = try reader.readMessage(io, 1000);
+        switch (r1) {
+            .frame => |*f| {
+                defer f.deinit(allocator);
+                try std.testing.expectEqualStrings("{\"type\":\"b\"}", f.payload);
+            },
+            else => return error.UnexpectedFrame,
+        }
+
+        // Verify purgeDroppable() is safe under live sender lock and preserves control frames.
+        _ = sender.purgeDroppable();
+        try std.testing.expect(try sender.enqueueText("{\"type\":\"ctrl\"}", false));
+        sender.flush();
+        var r2 = try reader.readMessage(io, 1000);
+        switch (r2) {
+            .frame => |*f| {
+                defer f.deinit(allocator);
+                try std.testing.expectEqualStrings("{\"type\":\"ctrl\"}", f.payload);
+            },
+            else => return error.UnexpectedFrame,
+        }
     }
-    var r1 = try reader.readMessage(io, 1000);
-    switch (r1) {
-        .frame => |*f| {
-            defer f.deinit(allocator);
-            try std.testing.expectEqualStrings("{\"type\":\"b\"}", f.payload);
-        },
-        else => return error.UnexpectedFrame,
-    }
-
-    // Verify purgeDroppable() is safe under live sender lock and preserves control frames.
-    _ = sender.purgeDroppable();
-    try std.testing.expect(try sender.enqueueText("{\"type\":\"ctrl\"}", false));
-    sender.flush();
-    var r2 = try reader.readMessage(io, 1000);
-    switch (r2) {
-        .frame => |*f| {
-            defer f.deinit(allocator);
-            try std.testing.expectEqualStrings("{\"type\":\"ctrl\"}", f.payload);
-        },
-        else => return error.UnexpectedFrame,
-    }
+    try std.testing.expectEqual(std.heap.Check.ok, dba.deinit());
 }

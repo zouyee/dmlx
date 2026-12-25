@@ -80,6 +80,8 @@ typedef struct {
     Qwen38NativeEngine *shared_verify_eng; // optional: reuse device/queue/lm_head MTLBuffers
     DSpineBridgeDesc dspine_bridge;
     void *runtime; // optional DmlxMetalRuntime*: reuse shared MTLDevice + MTLCommandQueue
+    float embed_scale; // optional scaling applied to gathered embed_bf16 (0 or 1 = unscaled)
+    int32_t embed_tied_q4; // 1 = gather & dequantize embed rows directly from lm_head Q4_G64 (0 MB extra RAM)
 } DFlash2ModelDesc;
 
 typedef struct {

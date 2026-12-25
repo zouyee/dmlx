@@ -58,6 +58,9 @@ pub const ModelFamily = enum {
     /// Muse Glimmer ATEM markup:
     ///   <atem:function_calls><atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke></atem:function_calls>
     muse_glimmer,
+    /// Gemma 4 native markup:
+    ///   <|tool_call>call:NAME{key:<|"|>val<|"|>}<tool_call|>
+    gemma4,
     unknown,
 };
 
@@ -86,7 +89,9 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, family: ModelFamily
         },
         .inkling => return try parseInklingFormat(allocator, text),
         .muse_glimmer => return try parseAtemFormat(allocator, text),
+        .gemma4 => return try parseGemma4Format(allocator, text),
         .unknown => {
+            if (try parseGemma4Format(allocator, text)) |result| return result;
             if (try parseAtemFormat(allocator, text)) |result| return result;
             if (try parseLlamaFormat(allocator, text)) |result| return result;
             if (try parseQwenFormat(allocator, text)) |result| return result;
@@ -128,6 +133,9 @@ pub fn detectFamily(model_name: []const u8) ModelFamily {
     if (Check.containsIgnoreCase(model_name, "glimmer") or
         Check.containsIgnoreCase(model_name, "muse"))
         return .muse_glimmer;
+    if (Check.containsIgnoreCase(model_name, "gemma-4") or
+        Check.containsIgnoreCase(model_name, "gemma4"))
+        return .gemma4;
     return .unknown;
 }
 
@@ -448,6 +456,7 @@ pub fn buildToolSystemPrompt(
         .deepseek => return try buildDeepSeekToolPrompt(allocator, tools),
         .inkling => return try buildInklingToolDeclare(allocator, tools),
         .muse_glimmer => return try buildAtemToolPrompt(allocator, tools),
+        .gemma4 => return try buildGemma4ToolPrompt(allocator, tools),
         .unknown => return try buildGenericToolPrompt(allocator, tools),
     }
 }
@@ -1237,4 +1246,527 @@ test "parseAtemFormat normalizes duplicated namespace tool names" {
     try std.testing.expectEqualStrings("bash", result.calls[0].function.name);
     try std.testing.expectEqualStrings("read", result.calls[1].function.name);
     try std.testing.expectEqualStrings("mcp.search", result.calls[2].function.name);
+}
+
+// ============================================================
+// Gemma 4 format:
+//   Declaration: <|tool>declaration:NAME{description:<|"|>...<|"|>,parameters:{...}}<tool|>
+//   Call:        <|tool_call>call:NAME{key:<|"|>val<|"|>,num:5}<tool_call|>
+// ============================================================
+
+const gemma4_str_delim = "<|\"|>";
+
+fn appendGemma4Upper(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+    for (s) |ch| try buf.append(allocator, std.ascii.toUpper(ch));
+}
+
+fn appendGemma4Arg(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, val: std.json.Value, escape_keys: bool) !void {
+    switch (val) {
+        .string => |s| {
+            try buf.appendSlice(allocator, gemma4_str_delim);
+            try buf.appendSlice(allocator, s);
+            try buf.appendSlice(allocator, gemma4_str_delim);
+        },
+        .bool => |b| try buf.appendSlice(allocator, if (b) "true" else "false"),
+        .null => try buf.appendSlice(allocator, "null"),
+        .integer => |n| {
+            var nb: [32]u8 = undefined;
+            try buf.appendSlice(allocator, std.fmt.bufPrint(&nb, "{d}", .{n}) catch "0");
+        },
+        .float => |f| {
+            var fb: [64]u8 = undefined;
+            try buf.appendSlice(allocator, std.fmt.bufPrint(&fb, "{d}", .{f}) catch "0");
+        },
+        .number_string => |s| try buf.appendSlice(allocator, s),
+        .array => |arr| {
+            try buf.append(allocator, '[');
+            for (arr.items, 0..) |item, i| {
+                if (i > 0) try buf.append(allocator, ',');
+                try appendGemma4Arg(buf, allocator, item, escape_keys);
+            }
+            try buf.append(allocator, ']');
+        },
+        .object => |obj| {
+            try buf.append(allocator, '{');
+            const keys = try allocator.dupe([]const u8, obj.keys());
+            defer allocator.free(keys);
+            std.mem.sort([]const u8, keys, {}, struct {
+                fn lt(_: void, a: []const u8, b: []const u8) bool {
+                    return std.mem.lessThan(u8, a, b);
+                }
+            }.lt);
+            for (keys, 0..) |k, i| {
+                if (i > 0) try buf.append(allocator, ',');
+                if (escape_keys) {
+                    try buf.appendSlice(allocator, gemma4_str_delim);
+                    try buf.appendSlice(allocator, k);
+                    try buf.appendSlice(allocator, gemma4_str_delim);
+                } else {
+                    try buf.appendSlice(allocator, k);
+                }
+                try buf.append(allocator, ':');
+                try appendGemma4Arg(buf, allocator, obj.get(k).?, escape_keys);
+            }
+            try buf.append(allocator, '}');
+        },
+    }
+}
+
+fn appendGemma4Properties(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, props: std.json.ObjectMap) !void {
+    const keys = try allocator.dupe([]const u8, props.keys());
+    defer allocator.free(keys);
+    std.mem.sort([]const u8, keys, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+    var first = true;
+    for (keys) |k| {
+        const val = props.get(k) orelse continue;
+        if (val != .object) continue;
+        if (!first) try buf.append(allocator, ',');
+        first = false;
+        try buf.appendSlice(allocator, k);
+        try buf.append(allocator, ':');
+        try buf.append(allocator, '{');
+        var add_comma = false;
+        if (val.object.get("description")) |d| {
+            if (d == .string and d.string.len > 0) {
+                try buf.appendSlice(allocator, "description:" ++ gemma4_str_delim);
+                try buf.appendSlice(allocator, d.string);
+                try buf.appendSlice(allocator, gemma4_str_delim);
+                add_comma = true;
+            }
+        }
+        const typ_str: []const u8 = if (val.object.get("type")) |tv| switch (tv) {
+            .string => |s| s,
+            else => "string",
+        } else "string";
+
+        if (std.ascii.eqlIgnoreCase(typ_str, "string")) {
+            if (val.object.get("enum")) |ev| {
+                if (add_comma) try buf.append(allocator, ',') else add_comma = true;
+                try buf.appendSlice(allocator, "enum:");
+                try appendGemma4Arg(buf, allocator, ev, true);
+            }
+        } else if (std.ascii.eqlIgnoreCase(typ_str, "array")) {
+            if (val.object.get("items")) |iv| {
+                if (iv == .object and iv.object.count() > 0) {
+                    if (add_comma) try buf.append(allocator, ',') else add_comma = true;
+                    try buf.appendSlice(allocator, "items:{");
+                    const ikeys = try allocator.dupe([]const u8, iv.object.keys());
+                    defer allocator.free(ikeys);
+                    std.mem.sort([]const u8, ikeys, {}, struct {
+                        fn lt(_: void, a: []const u8, b: []const u8) bool {
+                            return std.mem.lessThan(u8, a, b);
+                        }
+                    }.lt);
+                    var ifirst = true;
+                    for (ikeys) |ik| {
+                        const ival = iv.object.get(ik) orelse continue;
+                        if (ival == .null) continue;
+                        if (!ifirst) try buf.append(allocator, ',');
+                        ifirst = false;
+                        if (std.mem.eql(u8, ik, "properties") and ival == .object) {
+                            try buf.appendSlice(allocator, "properties:{");
+                            try appendGemma4Properties(buf, allocator, ival.object);
+                            try buf.append(allocator, '}');
+                        } else if (std.mem.eql(u8, ik, "required") and ival == .array) {
+                            try buf.appendSlice(allocator, "required:[");
+                            for (ival.array.items, 0..) |ri, idx| {
+                                if (idx > 0) try buf.append(allocator, ',');
+                                if (ri == .string) {
+                                    try buf.appendSlice(allocator, gemma4_str_delim);
+                                    try buf.appendSlice(allocator, ri.string);
+                                    try buf.appendSlice(allocator, gemma4_str_delim);
+                                }
+                            }
+                            try buf.append(allocator, ']');
+                        } else if (std.mem.eql(u8, ik, "type") and ival == .string) {
+                            try buf.appendSlice(allocator, "type:" ++ gemma4_str_delim);
+                            try appendGemma4Upper(buf, allocator, ival.string);
+                            try buf.appendSlice(allocator, gemma4_str_delim);
+                        } else {
+                            try buf.appendSlice(allocator, ik);
+                            try buf.append(allocator, ':');
+                            try appendGemma4Arg(buf, allocator, ival, true);
+                        }
+                    }
+                    try buf.append(allocator, '}');
+                }
+            }
+        }
+        if (val.object.get("nullable")) |nv| {
+            if (nv == .bool and nv.bool) {
+                if (add_comma) try buf.append(allocator, ',') else add_comma = true;
+                try buf.appendSlice(allocator, "nullable:true");
+            }
+        }
+        if (std.ascii.eqlIgnoreCase(typ_str, "object")) {
+            if (val.object.get("properties")) |pv| {
+                if (pv == .object) {
+                    if (add_comma) try buf.append(allocator, ',') else add_comma = true;
+                    try buf.appendSlice(allocator, "properties:{");
+                    try appendGemma4Properties(buf, allocator, pv.object);
+                    try buf.append(allocator, '}');
+                }
+            }
+            if (val.object.get("required")) |rv| {
+                if (rv == .array and rv.array.items.len > 0) {
+                    if (add_comma) try buf.append(allocator, ',') else add_comma = true;
+                    try buf.appendSlice(allocator, "required:[");
+                    for (rv.array.items, 0..) |ri, idx| {
+                        if (idx > 0) try buf.append(allocator, ',');
+                        if (ri == .string) {
+                            try buf.appendSlice(allocator, gemma4_str_delim);
+                            try buf.appendSlice(allocator, ri.string);
+                            try buf.appendSlice(allocator, gemma4_str_delim);
+                        }
+                    }
+                    try buf.append(allocator, ']');
+                }
+            }
+        }
+        if (add_comma) try buf.append(allocator, ',');
+        try buf.appendSlice(allocator, "type:" ++ gemma4_str_delim);
+        try appendGemma4Upper(buf, allocator, typ_str);
+        try buf.appendSlice(allocator, gemma4_str_delim ++ "}");
+    }
+}
+
+fn buildGemma4ToolPrompt(allocator: std.mem.Allocator, tools: []const ToolDefinition) ![]u8 {
+    var buf = std.ArrayList(u8).empty;
+    errdefer buf.deinit(allocator);
+    for (tools) |tool| {
+        try buf.appendSlice(allocator, "<|tool>declaration:");
+        try buf.appendSlice(allocator, tool.name);
+        try buf.appendSlice(allocator, "{description:" ++ gemma4_str_delim);
+        try buf.appendSlice(allocator, tool.description orelse "");
+        try buf.appendSlice(allocator, gemma4_str_delim);
+        if (tool.parameters) |raw_params| {
+            const trimmed = std.mem.trim(u8, raw_params, " \t\r\n");
+            if (trimmed.len > 0) {
+                if (std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{})) |parsed| {
+                    defer parsed.deinit();
+                    if (parsed.value == .object and parsed.value.object.count() > 0) {
+                        try buf.appendSlice(allocator, ",parameters:{");
+                        if (parsed.value.object.get("properties")) |pv| {
+                            if (pv == .object and pv.object.count() > 0) {
+                                try buf.appendSlice(allocator, "properties:{");
+                                try appendGemma4Properties(&buf, allocator, pv.object);
+                                try buf.appendSlice(allocator, "},");
+                            }
+                        }
+                        if (parsed.value.object.get("required")) |rv| {
+                            if (rv == .array and rv.array.items.len > 0) {
+                                try buf.appendSlice(allocator, "required:[");
+                                for (rv.array.items, 0..) |ri, idx| {
+                                    if (idx > 0) try buf.append(allocator, ',');
+                                    if (ri == .string) {
+                                        try buf.appendSlice(allocator, gemma4_str_delim);
+                                        try buf.appendSlice(allocator, ri.string);
+                                        try buf.appendSlice(allocator, gemma4_str_delim);
+                                    }
+                                }
+                                try buf.appendSlice(allocator, "],");
+                            }
+                        }
+                        const ptype: []const u8 = if (parsed.value.object.get("type")) |tv| switch (tv) {
+                            .string => |s| s,
+                            else => "object",
+                        } else "object";
+                        try buf.appendSlice(allocator, "type:" ++ gemma4_str_delim);
+                        try appendGemma4Upper(&buf, allocator, ptype);
+                        try buf.appendSlice(allocator, gemma4_str_delim ++ "}");
+                    }
+                } else |_| {}
+            }
+        }
+        try buf.appendSlice(allocator, "}<tool|>");
+    }
+    return buf.toOwnedSlice(allocator);
+}
+
+pub fn appendGemma4NativeCall(out: *std.ArrayList(u8), allocator: std.mem.Allocator, name: []const u8, arguments: ?std.json.Value) !void {
+    try out.appendSlice(allocator, "<|tool_call>call:");
+    try out.appendSlice(allocator, name);
+    try out.append(allocator, '{');
+    if (arguments) |args| {
+        if (args == .object) {
+            const keys = try allocator.dupe([]const u8, args.object.keys());
+            defer allocator.free(keys);
+            std.mem.sort([]const u8, keys, {}, struct {
+                fn lt(_: void, a: []const u8, b: []const u8) bool {
+                    return std.mem.lessThan(u8, a, b);
+                }
+            }.lt);
+            for (keys, 0..) |k, i| {
+                if (i > 0) try out.append(allocator, ',');
+                try out.appendSlice(allocator, k);
+                try out.append(allocator, ':');
+                try appendGemma4Arg(out, allocator, args.object.get(k).?, false);
+            }
+        }
+    }
+    try out.appendSlice(allocator, "}<tool_call|>");
+}
+
+const Gemma4ArgParser = struct {
+    src: []const u8,
+    pos: usize = 0,
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+
+    fn skipWs(self: *Gemma4ArgParser) void {
+        while (self.pos < self.src.len and std.ascii.isWhitespace(self.src[self.pos])) {
+            self.pos += 1;
+        }
+    }
+
+    fn parseValue(self: *Gemma4ArgParser) error{ OutOfMemory, InvalidSyntax }!void {
+        self.skipWs();
+        if (self.pos >= self.src.len) return error.InvalidSyntax;
+        if (std.mem.startsWith(u8, self.src[self.pos..], gemma4_str_delim)) {
+            self.pos += gemma4_str_delim.len;
+            const end = std.mem.indexOfPos(u8, self.src, self.pos, gemma4_str_delim) orelse self.src.len;
+            try appendJsonString(self.out, self.allocator, self.src[self.pos..end]);
+            self.pos = if (end < self.src.len) end + gemma4_str_delim.len else self.src.len;
+            return;
+        }
+        switch (self.src[self.pos]) {
+            '{' => try self.parseObject(),
+            '[' => try self.parseArray(),
+            '"' => {
+                // Standard JSON string fallback if model outputs quotes instead of <|"|>.
+                const start = self.pos;
+                self.pos += 1;
+                var escaped = false;
+                while (self.pos < self.src.len) : (self.pos += 1) {
+                    const ch = self.src[self.pos];
+                    if (escaped) {
+                        escaped = false;
+                    } else if (ch == '\\') {
+                        escaped = true;
+                    } else if (ch == '"') {
+                        self.pos += 1;
+                        break;
+                    }
+                }
+                try self.out.appendSlice(self.allocator, self.src[start..self.pos]);
+            },
+            else => {
+                const start = self.pos;
+                while (self.pos < self.src.len) {
+                    const ch = self.src[self.pos];
+                    if (ch == ',' or ch == '}' or ch == ']' or std.ascii.isWhitespace(ch)) break;
+                    self.pos += 1;
+                }
+                const tok = self.src[start..self.pos];
+                if (tok.len == 0) return error.InvalidSyntax;
+                if (std.mem.eql(u8, tok, "true") or std.mem.eql(u8, tok, "false") or
+                    std.mem.eql(u8, tok, "null") or isJsonNumber(tok))
+                {
+                    try self.out.appendSlice(self.allocator, tok);
+                } else {
+                    try appendJsonString(self.out, self.allocator, tok);
+                }
+            },
+        }
+    }
+
+    fn parseObject(self: *Gemma4ArgParser) error{ OutOfMemory, InvalidSyntax }!void {
+        self.skipWs();
+        if (self.pos >= self.src.len or self.src[self.pos] != '{') return error.InvalidSyntax;
+        self.pos += 1;
+        try self.out.append(self.allocator, '{');
+        var first = true;
+        while (true) {
+            self.skipWs();
+            if (self.pos >= self.src.len) break;
+            if (self.src[self.pos] == '}') {
+                self.pos += 1;
+                break;
+            }
+            if (!first) {
+                if (self.src[self.pos] == ',') {
+                    self.pos += 1;
+                    self.skipWs();
+                    if (self.pos < self.src.len and self.src[self.pos] == '}') {
+                        self.pos += 1;
+                        break;
+                    }
+                }
+                try self.out.append(self.allocator, ',');
+            }
+            first = false;
+            // Parse key: either <|"|>key<|"|>, "key", or unquoted identifier up to ':'.
+            if (std.mem.startsWith(u8, self.src[self.pos..], gemma4_str_delim)) {
+                self.pos += gemma4_str_delim.len;
+                const kend = std.mem.indexOfPos(u8, self.src, self.pos, gemma4_str_delim) orelse return error.InvalidSyntax;
+                try appendJsonString(self.out, self.allocator, self.src[self.pos..kend]);
+                self.pos = kend + gemma4_str_delim.len;
+            } else if (self.src[self.pos] == '"') {
+                self.pos += 1;
+                const kstart = self.pos;
+                while (self.pos < self.src.len and self.src[self.pos] != '"') : (self.pos += 1) {}
+                try appendJsonString(self.out, self.allocator, self.src[kstart..self.pos]);
+                if (self.pos < self.src.len) self.pos += 1;
+            } else {
+                const kstart = self.pos;
+                while (self.pos < self.src.len and self.src[self.pos] != ':' and self.src[self.pos] != '}') : (self.pos += 1) {}
+                const key = std.mem.trim(u8, self.src[kstart..self.pos], " \t\r\n");
+                if (key.len == 0) return error.InvalidSyntax;
+                try appendJsonString(self.out, self.allocator, key);
+            }
+            self.skipWs();
+            if (self.pos >= self.src.len or self.src[self.pos] != ':') return error.InvalidSyntax;
+            self.pos += 1;
+            try self.out.append(self.allocator, ':');
+            try self.parseValue();
+        }
+        try self.out.append(self.allocator, '}');
+    }
+
+    fn parseArray(self: *Gemma4ArgParser) error{ OutOfMemory, InvalidSyntax }!void {
+        self.skipWs();
+        if (self.pos >= self.src.len or self.src[self.pos] != '[') return error.InvalidSyntax;
+        self.pos += 1;
+        try self.out.append(self.allocator, '[');
+        var first = true;
+        while (true) {
+            self.skipWs();
+            if (self.pos >= self.src.len) break;
+            if (self.src[self.pos] == ']') {
+                self.pos += 1;
+                break;
+            }
+            if (!first) {
+                if (self.src[self.pos] == ',') {
+                    self.pos += 1;
+                    self.skipWs();
+                    if (self.pos < self.src.len and self.src[self.pos] == ']') {
+                        self.pos += 1;
+                        break;
+                    }
+                }
+                try self.out.append(self.allocator, ',');
+            }
+            first = false;
+            try self.parseValue();
+        }
+        try self.out.append(self.allocator, ']');
+    }
+
+    fn isJsonNumber(s: []const u8) bool {
+        if (s.len == 0) return false;
+        var i: usize = 0;
+        if (s[i] == '-') i += 1;
+        if (i >= s.len or !std.ascii.isDigit(s[i])) return false;
+        while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {}
+        if (i < s.len and s[i] == '.') {
+            i += 1;
+            if (i >= s.len or !std.ascii.isDigit(s[i])) return false;
+            while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {}
+        }
+        if (i < s.len and (s[i] == 'e' or s[i] == 'E')) {
+            i += 1;
+            if (i < s.len and (s[i] == '+' or s[i] == '-')) i += 1;
+            if (i >= s.len or !std.ascii.isDigit(s[i])) return false;
+            while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {}
+        }
+        return i == s.len;
+    }
+};
+
+fn parseGemma4Format(allocator: std.mem.Allocator, text: []const u8) !?ParseResult {
+    const open_tag = "<|tool_call>";
+    const close_tag = "<tool_call|>";
+    if (std.mem.indexOf(u8, text, open_tag) == null) return null;
+
+    var calls = std.ArrayList(ToolCall).empty;
+    errdefer {
+        for (calls.items) |*call| {
+            allocator.free(call.id);
+            allocator.free(call.type);
+            allocator.free(call.function.name);
+            allocator.free(call.function.arguments);
+        }
+        calls.deinit(allocator);
+    }
+
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, text, pos, open_tag)) |open_idx| {
+        const body_start = open_idx + open_tag.len;
+        const close_idx_opt = std.mem.indexOfPos(u8, text, body_start, close_tag);
+        const body_end = close_idx_opt orelse text.len;
+        pos = if (close_idx_opt) |ci| ci + close_tag.len else text.len;
+
+        const body = std.mem.trim(u8, text[body_start..body_end], " \t\r\n");
+        const after_call = if (std.mem.startsWith(u8, body, "call:")) body["call:".len..] else body;
+        const brace = std.mem.indexOfScalar(u8, after_call, '{') orelse continue;
+        const fn_name_raw = std.mem.trim(u8, after_call[0..brace], " \t\r\n");
+        if (fn_name_raw.len == 0) continue;
+
+        var json_args = std.ArrayList(u8).empty;
+        errdefer json_args.deinit(allocator);
+        var parser = Gemma4ArgParser{
+            .src = after_call[brace..],
+            .allocator = allocator,
+            .out = &json_args,
+        };
+        parser.parseObject() catch {
+            json_args.clearRetainingCapacity();
+            try json_args.appendSlice(allocator, "{}");
+        };
+
+        const call_id = try newCallId(allocator);
+        errdefer allocator.free(call_id);
+        const call_type = try allocator.dupe(u8, "function");
+        errdefer allocator.free(call_type);
+        const fn_name = try allocator.dupe(u8, fn_name_raw);
+        errdefer allocator.free(fn_name);
+        const fn_args = try json_args.toOwnedSlice(allocator);
+        errdefer allocator.free(fn_args);
+
+        try calls.append(allocator, .{
+            .id = call_id,
+            .type = call_type,
+            .function = .{ .name = fn_name, .arguments = fn_args },
+        });
+    }
+
+    if (calls.items.len == 0) {
+        calls.deinit(allocator);
+        return null;
+    }
+    return ParseResult{
+        .calls = try calls.toOwnedSlice(allocator),
+        .allocator = allocator,
+    };
+}
+
+test "parseGemma4Format and buildGemma4ToolPrompt match Gemma 4 contract" {
+    const allocator = std.testing.allocator;
+    const tools = [_]ToolDefinition{.{
+        .name = "get_weather",
+        .description = "Get current weather",
+        .parameters = "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"City name\"},\"units\":{\"type\":\"string\",\"enum\":[\"c\",\"f\"]}},\"required\":[\"city\"]}",
+    }};
+    const decl = try buildToolSystemPrompt(allocator, &tools, .gemma4);
+    defer allocator.free(decl);
+    try std.testing.expectEqualStrings(
+        "<|tool>declaration:get_weather{description:<|\"|>Get current weather<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},units:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>",
+        decl,
+    );
+
+    const call_raw =
+        "<|tool_call>call:get_weather{city:<|\"|>Tokyo, JP<|\"|>,days:3,metric:true,tags:[<|\"|>rain<|\"|>,2],meta:{src:<|\"|>api<|\"|>}}<tool_call|>";
+    const parsed = (try parse(allocator, call_raw, .gemma4)) orelse return error.TestExpectedEqual;
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), parsed.calls.len);
+    try std.testing.expectEqualStrings("get_weather", parsed.calls[0].function.name);
+    try std.testing.expectEqualStrings(
+        "{\"city\":\"Tokyo, JP\",\"days\":3,\"metric\":true,\"tags\":[\"rain\",2],\"meta\":{\"src\":\"api\"}}",
+        parsed.calls[0].function.arguments,
+    );
 }

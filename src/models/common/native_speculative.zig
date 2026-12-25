@@ -731,9 +731,9 @@ test "NativeSpecPlanner queryBypassSlice proposes up to 15 tokens for L=16 verif
 
     var toks: [15]u32 = undefined;
     var pars: [15]i32 = undefined;
-    // Unconfirmed first hit (streak == 0) stays within standard max_nodes (7).
+    // Unconfirmed first hit (streak == 0) stays within planner.max_nodes (memory/bandwidth-tier cap).
     const first_hit = planner.queryBypassSlice(&toks, &pars, 15);
-    try std.testing.expectEqual(@as(usize, 7), first_hit);
+    try std.testing.expectEqual(planner.max_nodes, first_hit);
     // Confirmed continuation (streak >= 1) widens to up to 15 tokens.
     planner.sam.recordOutcome(true, .prompt, 7, 7);
     const n = planner.queryBypassSlice(&toks, &pars, 15);
@@ -755,7 +755,7 @@ test "NativeSpecPlanner queryWideBypass promotes >=12 and clamps 8..11 to 7" {
 
     var toks: [15]u32 = undefined;
     var pars: [15]i32 = undefined;
-    // Unconfirmed first hit (streak == 0) stays at standard_max (7).
+    // Unconfirmed first hit (streak == 0) stays within planner.max_nodes (memory/bandwidth-tier cap).
     const first_hit = planner.queryWideBypass(
         &toks,
         &pars,
@@ -764,7 +764,7 @@ test "NativeSpecPlanner queryWideBypass promotes >=12 and clamps 8..11 to 7" {
         NativeSpecPlanner.WIDE_COPY_MAX_DRAFTS,
         NativeSpecPlanner.WIDE_COPY_MIN_PROMOTE,
     );
-    try std.testing.expectEqual(@as(usize, 7), first_hit);
+    try std.testing.expectEqual(planner.max_nodes, first_hit);
 
     // After a confirmed prompt-copy streak, promotes to 15.
     planner.sam.recordOutcome(true, .prompt, 7, 7);

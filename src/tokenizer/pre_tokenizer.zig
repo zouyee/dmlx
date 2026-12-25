@@ -257,12 +257,13 @@ fn isCjkKanaCp(cp: u21) bool {
 // Pattern matching for Split pre-tokenizer
 // ============================================================================
 
-pub const Pattern = enum {
+pub const Pattern = union(enum) {
     digits_1_3,
     cjk_kana,
     deepseek_word,
     qwen_word,
     o200k_word,
+    literal_string: []const u8,
 };
 
 const MatchResult = struct { start: usize, end: usize };
@@ -271,6 +272,13 @@ fn matchPattern(pat: Pattern, text: []const u8) MatchResult {
     if (text.len == 0) return .{ .start = 0, .end = 0 };
 
     switch (pat) {
+        .literal_string => |lit| {
+            if (lit.len == 0) return .{ .start = 0, .end = 0 };
+            if (std.mem.indexOf(u8, text, lit)) |idx| {
+                return .{ .start = idx, .end = idx + lit.len };
+            }
+            return .{ .start = 0, .end = 0 };
+        },
         .digits_1_3 => {
             var i: usize = 0;
             while (i < text.len) {
@@ -779,12 +787,6 @@ pub const Split = struct {
             }
 
             if (self.invert) {
-                // Inverted: non-matching parts are the delimiters
-                // Matching parts are kept as-is (with behavior applied)
-                // For simplicity, we treat invert=true the same as keeping
-                // matches and non-matches alternating.
-                // This matches the common case where invert=false.
-                // TODO: implement proper invert logic if needed.
                 if (m.start > 0) {
                     const prefix = try allocator.dupe(u8, text[pos .. pos + m.start]);
                     try result.append(allocator, prefix);
@@ -792,13 +794,33 @@ pub const Split = struct {
                 const matched = try allocator.dupe(u8, text[pos + m.start .. pos + m.end]);
                 try result.append(allocator, matched);
             } else {
-                // Normal: matching parts are isolated
-                if (m.start > 0) {
-                    const prefix = try allocator.dupe(u8, text[pos .. pos + m.start]);
-                    try result.append(allocator, prefix);
+                switch (self.behavior) {
+                    .removed => {
+                        if (m.start > 0) {
+                            try result.append(allocator, try allocator.dupe(u8, text[pos .. pos + m.start]));
+                        }
+                    },
+                    .merged_with_previous => {
+                        if (m.start > 0) {
+                            try result.append(allocator, try allocator.dupe(u8, text[pos .. pos + m.end]));
+                        } else if (result.items.len > 0) {
+                            const prev = result.items[result.items.len - 1];
+                            const merged = try std.mem.concat(allocator, u8, &.{ prev, text[pos .. pos + m.end] });
+                            allocator.free(prev);
+                            result.items[result.items.len - 1] = merged;
+                        } else {
+                            try result.append(allocator, try allocator.dupe(u8, text[pos .. pos + m.end]));
+                        }
+                    },
+                    else => {
+                        if (m.start > 0) {
+                            const prefix = try allocator.dupe(u8, text[pos .. pos + m.start]);
+                            try result.append(allocator, prefix);
+                        }
+                        const matched = try allocator.dupe(u8, text[pos + m.start .. pos + m.end]);
+                        try result.append(allocator, matched);
+                    },
                 }
-                const matched = try allocator.dupe(u8, text[pos + m.start .. pos + m.end]);
-                try result.append(allocator, matched);
             }
 
             pos += m.end;
@@ -808,8 +830,10 @@ pub const Split = struct {
     }
 
     pub fn deinit(self: *Split, allocator: std.mem.Allocator) void {
-        _ = self;
-        _ = allocator;
+        switch (self.pattern) {
+            .literal_string => |s| allocator.free(s),
+            else => {},
+        }
     }
 };
 

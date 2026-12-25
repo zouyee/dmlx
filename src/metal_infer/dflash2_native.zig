@@ -75,6 +75,8 @@ pub const DFlash2ModelDesc = extern struct {
     shared_verify_eng: ?*q38_nv.Qwen38NativeEngine,
     dspine_bridge: DSpineBridgeDesc = .{},
     runtime: ?*anyopaque = null,
+    embed_scale: f32 = 1.0,
+    embed_tied_q4: i32 = 0,
 };
 
 pub const DFlash2RingLayerView = extern struct {

@@ -616,7 +616,7 @@ fn tokenizeMessages(
         }
         var name: []const u8 = "";
         var call_blocks: []const u8 = "";
-        if (family == .inkling) {
+        if (family == .inkling or family == .gemma4) {
             if (std.mem.eql(u8, role, "tool")) {
                 name = req_messages[i].name orelse inklingToolName(req_messages, req_messages[i].tool_call_id) orelse "";
             } else if (std.mem.eql(u8, role, "assistant")) {
@@ -641,7 +641,11 @@ fn tokenizeMessages(
                             .object => args_val = a,
                             else => {},
                         };
-                        try tool_calling_mod.appendInklingNativeCall(&buf, allocator, name_v.string, args_val);
+                        if (family == .gemma4) {
+                            try tool_calling_mod.appendGemma4NativeCall(&buf, allocator, name_v.string, args_val);
+                        } else {
+                            try tool_calling_mod.appendInklingNativeCall(&buf, allocator, name_v.string, args_val);
+                        }
                     };
                     const owned_calls = try buf.toOwnedSlice(allocator);
                     try owned.append(allocator, owned_calls);
@@ -696,7 +700,7 @@ fn tokenizeMessages(
             .content = content,
             .has_vision = if (vision) |v| v[i].len > 0 else false,
             .name = name,
-            .reasoning_content = if (family == .inkling or family == .muse_glimmer or state.chat_template.template_type == .qwen4) req_messages[i].reasoning_content orelse "" else "",
+            .reasoning_content = if (family == .inkling or family == .muse_glimmer or family == .gemma4 or state.chat_template.template_type == .qwen4) req_messages[i].reasoning_content orelse "" else "",
             .tool_calls = call_blocks,
         });
     }
@@ -769,12 +773,20 @@ pub fn isThinkingDisabled(state: *const ServerState, req: ChatCompletionRequest)
             empty_think,
         );
     }
+    if (state.chat_template.template_type == .gemma4) {
+        const req_effort = resolveReasoningEffort(&req) catch req.reasoning_effort;
+        return !root.tokenizer.ChatTemplate.gemma4ThinkingEnabled(
+            req_effort orelse state.chat_template.reasoning_effort,
+            empty_think,
+        );
+    }
     return false;
 }
 
 pub fn toolFamily(state: *const ServerState, model: []const u8) tool_calling_mod.ModelFamily {
     if (state.chat_template.template_type == .inkling) return .inkling;
     if (state.chat_template.template_type == .muse_glimmer) return .muse_glimmer;
+    if (state.chat_template.template_type == .gemma4) return .gemma4;
     if (state.chat_template.template_type == .qwen4 or state.chat_template.template_type == .chatml) return .qwen;
     return tool_calling_mod.detectFamily(model);
 }

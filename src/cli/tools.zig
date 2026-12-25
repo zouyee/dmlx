@@ -65,6 +65,7 @@ fn archFromModelType(model_type: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, model_type, "qwen3_omni_moe")) return "Qwen3OmniMoeForConditionalGeneration";
     if (std.mem.eql(u8, model_type, "inkling2_loop")) return "Inkling2LoopForConditionalGeneration";
     if (std.mem.eql(u8, model_type, "muse_glimmer")) return "MuseGlimmerForConditionalGeneration";
+    if (std.mem.eql(u8, model_type, "gemma4")) return "Gemma4ForConditionalGeneration";
     return null;
 }
 

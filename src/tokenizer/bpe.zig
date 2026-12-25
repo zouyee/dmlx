@@ -29,6 +29,7 @@ pub const BpeTokenizer = struct {
     bos_id: ?u32,
     eos_id: ?u32,
     ignore_merges: bool = false,
+    byte_fallback: bool = false,
 
     // Configurable pipeline (loaded from tokenizer.json)
     normalizer: pt.Normalizer,
@@ -96,6 +97,9 @@ pub const BpeTokenizer = struct {
         const model = root.get("model") orelse return error.MissingModel;
         if (model.object.get("ignore_merges")) |im| {
             if (im == .bool) self.ignore_merges = im.bool;
+        }
+        if (model.object.get("byte_fallback")) |bf| {
+            if (bf == .bool) self.byte_fallback = bf.bool;
         }
         const vocab = model.object.get("vocab") orelse return error.MissingVocab;
 
@@ -313,8 +317,9 @@ pub const BpeTokenizer = struct {
                 var matched_entry: ?AddedTokenEntry = null;
                 for (entries.items) |e| {
                     if (pos + e.str.len <= text.len and std.mem.eql(u8, text[pos .. pos + e.str.len], e.str)) {
-                        matched_entry = e;
-                        break;
+                        if (matched_entry == null or e.str.len > matched_entry.?.str.len) {
+                            matched_entry = e;
+                        }
                     }
                 }
                 if (matched_entry) |e| {
@@ -399,63 +404,201 @@ pub const BpeTokenizer = struct {
                 continue;
             }
 
+            // Split into code point slices; use O(n log n) min-heap merge for
+            // long segments (SentencePiece / Gemma 4) and fast inline loop for short words.
             const out_start = result.items.len;
-
-            // Split into code point byte boundaries (zero heap alloc for <=256 byte words)
-            var stack_bounds: [257]usize = undefined;
-            const bounds: []usize = if (segment.len <= 256)
-                stack_bounds[0 .. segment.len + 1]
-            else
-                try arena_alloc.alloc(usize, segment.len + 1);
-
-            const view = try std.unicode.Utf8View.init(segment);
-            var iter = view.iterator();
-            var pos_b: usize = 0;
-            bounds[0] = 0;
-            var n: usize = 0;
-            while (iter.nextCodepointSlice()) |slice| {
-                pos_b += slice.len;
-                n += 1;
-                bounds[n] = pos_b;
-            }
-
-            // Apply BPE merges in-place on boundary indices
-            while (n > 1) {
-                var best_rank: usize = std.math.maxInt(usize);
-                var best_idx: usize = std.math.maxInt(usize);
-
-                for (0..n - 1) |i| {
-                    const a = segment[bounds[i]..bounds[i + 1]];
-                    const b = segment[bounds[i + 1]..bounds[i + 2]];
-                    var key_buf: [512]u8 = undefined;
-                    if (a.len + 1 + b.len > key_buf.len) continue;
-                    @memcpy(key_buf[0..a.len], a);
-                    key_buf[a.len] = 0;
-                    @memcpy(key_buf[a.len + 1 .. a.len + 1 + b.len], b);
-                    if (self.merges.get(key_buf[0 .. a.len + 1 + b.len])) |rank| {
-                        if (rank < best_rank) {
-                            best_rank = rank;
-                            best_idx = i;
+            if (segment.len <= 128) {
+                var stack_bounds: [129]usize = undefined;
+                const view = try std.unicode.Utf8View.init(segment);
+                var iter = view.iterator();
+                var pos_b: usize = 0;
+                stack_bounds[0] = 0;
+                var n: usize = 0;
+                while (iter.nextCodepointSlice()) |slice| {
+                    pos_b += slice.len;
+                    n += 1;
+                    stack_bounds[n] = pos_b;
+                }
+                while (n > 1) {
+                    var best_rank: usize = std.math.maxInt(usize);
+                    var best_idx: usize = std.math.maxInt(usize);
+                    for (0..n - 1) |i| {
+                        const a = segment[stack_bounds[i]..stack_bounds[i + 1]];
+                        const b = segment[stack_bounds[i + 1]..stack_bounds[i + 2]];
+                        var key_buf: [512]u8 = undefined;
+                        if (a.len + 1 + b.len > key_buf.len) continue;
+                        @memcpy(key_buf[0..a.len], a);
+                        key_buf[a.len] = 0;
+                        @memcpy(key_buf[a.len + 1 .. a.len + 1 + b.len], b);
+                        if (self.merges.get(key_buf[0 .. a.len + 1 + b.len])) |rank| {
+                            if (rank < best_rank) {
+                                best_rank = rank;
+                                best_idx = i;
+                            }
                         }
                     }
+                    if (best_idx == std.math.maxInt(usize)) break;
+                    std.mem.copyForwards(usize, stack_bounds[best_idx + 1 .. n], stack_bounds[best_idx + 2 .. n + 1]);
+                    n -= 1;
                 }
-
-                if (best_idx == std.math.maxInt(usize)) break;
-
-                // Merge tokens[best_idx] and tokens[best_idx+1] by removing bounds[best_idx+1]
-                std.mem.copyForwards(usize, bounds[best_idx + 1 .. n], bounds[best_idx + 2 .. n + 1]);
-                n -= 1;
+                for (0..n) |i| {
+                    try self.appendVocabOrByteFallback(segment[stack_bounds[i]..stack_bounds[i + 1]], result);
+                }
+            } else {
+                try self.encodeLongSegmentHeap(arena_alloc, segment, result);
             }
 
-            // Map tokens to IDs
-            for (0..n) |i| {
-                const token = segment[bounds[i]..bounds[i + 1]];
-                const id = self.vocab.get(token) orelse self.unk_id orelse 0;
-                try result.append(self.allocator, id);
+            if (segment.len <= 128) {
+                const emitted = try arena_alloc.dupe(u32, result.items[out_start..]);
+                try word_cache.put(segment, emitted);
+            }
+        }
+    }
+
+    fn appendVocabOrByteFallback(self: *const BpeTokenizer, token: []const u8, result: *std.ArrayList(u32)) !void {
+        if (self.vocab.get(token)) |id| {
+            try result.append(self.allocator, id);
+            return;
+        }
+        if (self.byte_fallback) {
+            const hex = "0123456789ABCDEF";
+            var buf: [6]u8 = .{ '<', '0', 'x', 0, 0, '>' };
+            var all_found = true;
+            for (token) |b| {
+                buf[3] = hex[b >> 4];
+                buf[4] = hex[b & 0xF];
+                if (self.vocab.get(&buf) == null) {
+                    all_found = false;
+                    break;
+                }
+            }
+            if (all_found and token.len > 0) {
+                for (token) |b| {
+                    buf[3] = hex[b >> 4];
+                    buf[4] = hex[b & 0xF];
+                    try result.append(self.allocator, self.vocab.get(&buf).?);
+                }
+                return;
+            }
+        }
+        try result.append(self.allocator, self.unk_id orelse 0);
+    }
+
+    fn encodeLongSegmentHeap(
+        self: *const BpeTokenizer,
+        arena_alloc: std.mem.Allocator,
+        segment: []const u8,
+        result: *std.ArrayList(u32),
+    ) !void {
+        const Node = struct {
+            start: usize,
+            end: usize,
+            prev: i32,
+            next: i32,
+            alive: bool,
+        };
+        const Cand = struct {
+            rank: usize,
+            left: u32,
+            left_end: usize,
+            right_end: usize,
+            fn lessThan(_: void, a: @This(), b: @This()) std.math.Order {
+                if (a.rank != b.rank) return std.math.order(a.rank, b.rank);
+                return std.math.order(a.left, b.left);
+            }
+        };
+
+        var nodes = std.ArrayList(Node).empty;
+        try nodes.ensureTotalCapacity(arena_alloc, segment.len);
+        const view = try std.unicode.Utf8View.init(segment);
+        var iter = view.iterator();
+        var off: usize = 0;
+        while (iter.nextCodepointSlice()) |slice| {
+            const idx: i32 = @intCast(nodes.items.len);
+            try nodes.append(arena_alloc, .{
+                .start = off,
+                .end = off + slice.len,
+                .prev = idx - 1,
+                .next = idx + 1,
+                .alive = true,
+            });
+            off += slice.len;
+        }
+        if (nodes.items.len == 0) return;
+        nodes.items[nodes.items.len - 1].next = -1;
+
+        var pq: std.PriorityQueue(Cand, void, Cand.lessThan) = .empty;
+        const lookupRank = struct {
+            fn call(merges: *const std.StringHashMap(usize), seg: []const u8, a_start: usize, a_end: usize, b_end: usize) ?usize {
+                const a_len = a_end - a_start;
+                const b_len = b_end - a_end;
+                var key_buf: [512]u8 = undefined;
+                if (a_len + 1 + b_len > key_buf.len) return null;
+                @memcpy(key_buf[0..a_len], seg[a_start..a_end]);
+                key_buf[a_len] = 0;
+                @memcpy(key_buf[a_len + 1 .. a_len + 1 + b_len], seg[a_end..b_end]);
+                return merges.get(key_buf[0 .. a_len + 1 + b_len]);
+            }
+        }.call;
+
+        for (0..nodes.items.len - 1) |i| {
+            if (lookupRank(&self.merges, segment, nodes.items[i].start, nodes.items[i].end, nodes.items[i + 1].end)) |rank| {
+                try pq.push(arena_alloc, .{
+                    .rank = rank,
+                    .left = @intCast(i),
+                    .left_end = nodes.items[i].end,
+                    .right_end = nodes.items[i + 1].end,
+                });
+            }
+        }
+
+        while (pq.pop()) |cand| {
+            const li = cand.left;
+            const ln = &nodes.items[li];
+            if (!ln.alive or ln.end != cand.left_end or ln.next < 0) continue;
+            const ri: usize = @intCast(ln.next);
+            const rn = &nodes.items[ri];
+            if (!rn.alive or rn.end != cand.right_end) continue;
+
+            // Merge right node into left node.
+            ln.end = rn.end;
+            ln.next = rn.next;
+            rn.alive = false;
+            if (ln.next >= 0) {
+                nodes.items[@intCast(ln.next)].prev = @intCast(li);
             }
 
-            const emitted = try arena_alloc.dupe(u32, result.items[out_start..]);
-            try word_cache.put(segment, emitted);
+            if (ln.prev >= 0) {
+                const pi: usize = @intCast(ln.prev);
+                const pn = &nodes.items[pi];
+                if (lookupRank(&self.merges, segment, pn.start, pn.end, ln.end)) |rank| {
+                    try pq.push(arena_alloc, .{
+                        .rank = rank,
+                        .left = @intCast(pi),
+                        .left_end = pn.end,
+                        .right_end = ln.end,
+                    });
+                }
+            }
+            if (ln.next >= 0) {
+                const ni: usize = @intCast(ln.next);
+                const nn = &nodes.items[ni];
+                if (lookupRank(&self.merges, segment, ln.start, ln.end, nn.end)) |rank| {
+                    try pq.push(arena_alloc, .{
+                        .rank = rank,
+                        .left = li,
+                        .left_end = ln.end,
+                        .right_end = nn.end,
+                    });
+                }
+            }
+        }
+
+        var cur: i32 = 0;
+        while (cur >= 0) {
+            const node = nodes.items[@intCast(cur)];
+            try self.appendVocabOrByteFallback(segment[node.start..node.end], result);
+            cur = node.next;
         }
     }
 
@@ -800,7 +943,7 @@ fn parsePreTokenizer(allocator: std.mem.Allocator, val: std.json.Value) !pt.PreT
         const behavior_val = val.object.get("behavior") orelse return error.InvalidPreTokenizer;
         const invert_val = val.object.get("invert") orelse return error.InvalidPreTokenizer;
 
-        const pattern = try parseSplitPattern(pattern_val);
+        const pattern = try parseSplitPattern(allocator, pattern_val);
         const behavior = parseSplitBehavior(behavior_val.string);
         const invert = invert_val.bool;
 
@@ -813,7 +956,10 @@ fn parsePreTokenizer(allocator: std.mem.Allocator, val: std.json.Value) !pt.PreT
     return error.UnsupportedPreTokenizer;
 }
 
-fn parseSplitPattern(val: std.json.Value) !pt.Pattern {
+fn parseSplitPattern(allocator: std.mem.Allocator, val: std.json.Value) !pt.Pattern {
+    if (val.object.get("String")) |str_val| {
+        return .{ .literal_string = try allocator.dupe(u8, str_val.string) };
+    }
     if (val.object.get("Regex")) |regex_val| {
         const pattern_str = regex_val.string;
         if (std.mem.eql(u8, pattern_str, "\\p{N}{1,3}")) {

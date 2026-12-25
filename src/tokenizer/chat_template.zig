@@ -32,6 +32,7 @@ pub const ChatTemplateType = enum {
     glm,
     inkling,
     muse_glimmer,
+    gemma4,
     raw, // No formatting, just concatenate messages
 
     pub fn fromString(name: []const u8) ChatTemplateType {
@@ -42,6 +43,7 @@ pub const ChatTemplateType = enum {
         if (std.mem.eql(u8, name, "glm")) return .glm;
         if (std.mem.eql(u8, name, "inkling")) return .inkling;
         if (std.mem.eql(u8, name, "muse_glimmer")) return .muse_glimmer;
+        if (std.mem.eql(u8, name, "gemma4")) return .gemma4;
         return .raw;
     }
 };
@@ -146,6 +148,16 @@ pub const ChatTemplate = struct {
         };
     }
 
+    pub fn initGemma4(allocator: std.mem.Allocator) ChatTemplate {
+        return .{
+            .allocator = allocator,
+            .template_type = .gemma4,
+            .bos_token = "<bos>",
+            .eos_token = "<turn|>",
+            .reasoning_effort = "high",
+        };
+    }
+
     /// Resolve the default `ChatTemplate` for a model's architecture name and `config.json`.
     pub fn fromModelConfig(allocator: std.mem.Allocator, arch_name: []const u8, config_content: []const u8) ChatTemplate {
         if (std.mem.eql(u8, arch_name, "DeepseekV4ForCausalLM")) return initDeepSeek(allocator);
@@ -162,6 +174,12 @@ pub const ChatTemplate = struct {
             std.mem.eql(u8, arch_name, "MuseGlimmerForCausalLM"))
         {
             return initMuseGlimmer(allocator);
+        }
+        if (std.mem.eql(u8, arch_name, "Gemma4ForConditionalGeneration") or
+            std.mem.eql(u8, arch_name, "Gemma4ForCausalLM") or
+            std.mem.indexOf(u8, config_content, "\"gemma4\"") != null)
+        {
+            return initGemma4(allocator);
         }
         return initDeepSeek(allocator);
     }
@@ -193,6 +211,7 @@ pub const ChatTemplate = struct {
             .glm => try self.applyGlm(messages, add_generation_prompt, &result),
             .inkling => try self.applyInkling(messages, add_generation_prompt, reasoning_effort, &result),
             .muse_glimmer => try self.applyMuseGlimmer(messages, add_generation_prompt, reasoning_effort, empty_think_override orelse self.empty_think, &result),
+            .gemma4 => try self.applyGemma4(messages, add_generation_prompt, reasoning_effort, empty_think_override orelse self.empty_think, &result),
             .raw => try self.applyRaw(messages, add_generation_prompt, &result),
         }
 
@@ -804,6 +823,241 @@ pub const ChatTemplate = struct {
         }
     }
 
+    pub fn gemma4ThinkingEnabled(raw_effort: ?[]const u8, empty_think: bool) bool {
+        if (empty_think) return false;
+        if (raw_effort) |s| {
+            if (std.mem.eql(u8, s, "none") or std.mem.eql(u8, s, "off")) return false;
+        }
+        return true;
+    }
+
+    fn appendGemma4StripThinking(allocator: std.mem.Allocator, result: *std.ArrayList(u8), text: []const u8) !void {
+        var tmp = std.ArrayList(u8).empty;
+        defer tmp.deinit(allocator);
+        var rest = text;
+        while (std.mem.indexOf(u8, rest, "<|channel>")) |ch_start| {
+            try tmp.appendSlice(allocator, rest[0..ch_start]);
+            if (std.mem.indexOfPos(u8, rest, ch_start, "<channel|>")) |ch_end| {
+                rest = rest[ch_end + "<channel|>".len ..];
+            } else {
+                rest = "";
+                break;
+            }
+        }
+        try tmp.appendSlice(allocator, rest);
+        const trimmed = std.mem.trim(u8, tmp.items, " \t\n\r");
+        try result.appendSlice(allocator, trimmed);
+    }
+
+    /// Gemma 4 chat template (`chat_template.jinja`):
+    /// - `<bos>`
+    /// - Optional `<|turn>system\n[<|think|>\n][system content + tool declarations]<turn|>\n`
+    /// - `<|turn>user\n{content}<turn|>\n`
+    /// - `<|turn>model\n[<|channel>thought\n{reasoning}\n<channel|>][tool_calls][tool_responses]{content}<turn|>\n`
+    /// - Generation prompt: `<|turn>model\n` (+ `<|channel>thought\n<channel|>` when thinking is disabled)
+    fn applyGemma4(
+        self: *ChatTemplate,
+        messages: []const ChatMessage,
+        add_generation_prompt: bool,
+        reasoning_effort: ?[]const u8,
+        empty_think: bool,
+        result: *std.ArrayList(u8),
+    ) !void {
+        const enable_thinking = gemma4ThinkingEnabled(reasoning_effort, empty_think);
+        try result.appendSlice(self.allocator, self.bos_token);
+
+        var start_idx: usize = 0;
+        const first_is_sys = messages.len > 0 and
+            (std.mem.eql(u8, messages[0].role, "system") or std.mem.eql(u8, messages[0].role, "developer"));
+        if (enable_thinking or first_is_sys) {
+            try result.appendSlice(self.allocator, "<|turn>system\n");
+            if (enable_thinking) {
+                try result.appendSlice(self.allocator, "<|think|>\n");
+            }
+            if (first_is_sys) {
+                const trimmed = std.mem.trim(u8, messages[0].content, " \t\n\r");
+                try result.appendSlice(self.allocator, trimmed);
+                start_idx = 1;
+            }
+            try result.appendSlice(self.allocator, "<turn|>\n");
+        }
+
+        const loop_msgs = messages[start_idx..];
+        var last_user_idx: ?usize = null;
+        for (loop_msgs, 0..) |m, idx| {
+            if (std.mem.eql(u8, m.role, "user")) last_user_idx = idx;
+        }
+
+        const PrevKind = enum { none, tool_call, tool_response };
+        var prev_kind: PrevKind = .none;
+
+        for (loop_msgs, 0..) |msg, idx| {
+            if (std.mem.eql(u8, msg.role, "tool")) continue;
+            prev_kind = .none;
+            const is_assistant = std.mem.eql(u8, msg.role, "assistant");
+            const role: []const u8 = if (is_assistant) "model" else msg.role;
+
+            var prev_non_tool_assistant = false;
+            if (idx > 0) {
+                var j = idx;
+                while (j > 0) {
+                    j -= 1;
+                    if (!std.mem.eql(u8, loop_msgs[j].role, "tool")) {
+                        prev_non_tool_assistant = std.mem.eql(u8, loop_msgs[j].role, "assistant");
+                        break;
+                    }
+                }
+            }
+            const continue_same_model = is_assistant and prev_non_tool_assistant;
+            if (!continue_same_model) {
+                try result.appendSlice(self.allocator, "<|turn>");
+                try result.appendSlice(self.allocator, role);
+                try result.append(self.allocator, '\n');
+            }
+
+            const after_last_user = if (last_user_idx) |lu| idx > lu else true;
+            if (is_assistant and msg.reasoning_content.len > 0 and after_last_user and msg.tool_calls.len > 0) {
+                try result.appendSlice(self.allocator, "<|channel>thought\n");
+                try result.appendSlice(self.allocator, msg.reasoning_content);
+                try result.appendSlice(self.allocator, "\n<channel|>");
+            }
+
+            if (msg.tool_calls.len > 0) {
+                try result.appendSlice(self.allocator, msg.tool_calls);
+                prev_kind = .tool_call;
+            }
+
+            var has_tool_resp = false;
+            if (msg.tool_calls.len > 0) {
+                var k = idx + 1;
+                while (k < loop_msgs.len and std.mem.eql(u8, loop_msgs[k].role, "tool")) : (k += 1) {
+                    const follow = loop_msgs[k];
+                    const tname = if (follow.name.len > 0) follow.name else "unknown";
+                    try appendGemma4ToolResponseBlock(self.allocator, result, tname, follow.content);
+                    has_tool_resp = true;
+                    prev_kind = .tool_response;
+                }
+            }
+
+            const before_content_len = result.items.len;
+            if (is_assistant) {
+                try appendGemma4StripThinking(self.allocator, result, msg.content);
+            } else {
+                const trimmed = std.mem.trim(u8, msg.content, " \t\n\r");
+                try result.appendSlice(self.allocator, trimmed);
+            }
+            const has_content = result.items.len > before_content_len;
+
+            if (prev_kind == .tool_call and !has_tool_resp) {
+                try result.appendSlice(self.allocator, "<|tool_response>");
+            } else if (!(has_tool_resp and !has_content)) {
+                try result.appendSlice(self.allocator, "<turn|>\n");
+            }
+        }
+
+        if (add_generation_prompt) {
+            if (prev_kind != .tool_response and prev_kind != .tool_call) {
+                try result.appendSlice(self.allocator, "<|turn>model\n");
+                if (!enable_thinking) {
+                    try result.appendSlice(self.allocator, "<|channel>thought\n<channel|>");
+                }
+            }
+        }
+    }
+
+    fn appendGemma4ToolResponseBlock(
+        allocator: std.mem.Allocator,
+        result: *std.ArrayList(u8),
+        tool_name: []const u8,
+        body: []const u8,
+    ) !void {
+        try result.appendSlice(allocator, "<|tool_response>response:");
+        try result.appendSlice(allocator, tool_name);
+        if (std.json.parseFromSlice(std.json.Value, allocator, std.mem.trim(u8, body, " \t\n\r"), .{})) |parsed| {
+            defer parsed.deinit();
+            if (parsed.value == .object) {
+                try result.append(allocator, '{');
+                const keys = try allocator.dupe([]const u8, parsed.value.object.keys());
+                defer allocator.free(keys);
+                std.mem.sort([]const u8, keys, {}, struct {
+                    fn lt(_: void, a: []const u8, b: []const u8) bool {
+                        return std.mem.lessThan(u8, a, b);
+                    }
+                }.lt);
+                for (keys, 0..) |k, i| {
+                    if (i > 0) try result.append(allocator, ',');
+                    try result.appendSlice(allocator, k);
+                    try result.append(allocator, ':');
+                    try appendGemma4ArgValue(allocator, result, parsed.value.object.get(k).?, false);
+                }
+                try result.appendSlice(allocator, "}<tool_response|>");
+                return;
+            }
+        } else |_| {}
+        try result.appendSlice(allocator, "{value:<|\"|>");
+        try result.appendSlice(allocator, body);
+        try result.appendSlice(allocator, "<|\"|>}<tool_response|>");
+    }
+
+    fn appendGemma4ArgValue(
+        allocator: std.mem.Allocator,
+        result: *std.ArrayList(u8),
+        val: std.json.Value,
+        escape_keys: bool,
+    ) !void {
+        switch (val) {
+            .string => |s| {
+                try result.appendSlice(allocator, "<|\"|>");
+                try result.appendSlice(allocator, s);
+                try result.appendSlice(allocator, "<|\"|>");
+            },
+            .bool => |b| try result.appendSlice(allocator, if (b) "true" else "false"),
+            .null => try result.appendSlice(allocator, "null"),
+            .integer => |n| {
+                var nb: [32]u8 = undefined;
+                const s = std.fmt.bufPrint(&nb, "{d}", .{n}) catch "0";
+                try result.appendSlice(allocator, s);
+            },
+            .float => |f| {
+                var fb: [64]u8 = undefined;
+                const s = std.fmt.bufPrint(&fb, "{d}", .{f}) catch "0";
+                try result.appendSlice(allocator, s);
+            },
+            .number_string => |s| try result.appendSlice(allocator, s),
+            .array => |arr| {
+                try result.append(allocator, '[');
+                for (arr.items, 0..) |item, i| {
+                    if (i > 0) try result.append(allocator, ',');
+                    try appendGemma4ArgValue(allocator, result, item, escape_keys);
+                }
+                try result.append(allocator, ']');
+            },
+            .object => |obj| {
+                try result.append(allocator, '{');
+                const keys = try allocator.dupe([]const u8, obj.keys());
+                defer allocator.free(keys);
+                std.mem.sort([]const u8, keys, {}, struct {
+                    fn lt(_: void, a: []const u8, b: []const u8) bool {
+                        return std.mem.lessThan(u8, a, b);
+                    }
+                }.lt);
+                for (keys, 0..) |k, i| {
+                    if (i > 0) try result.append(allocator, ',');
+                    if (escape_keys) {
+                        try result.appendSlice(allocator, "<|\"|>");
+                        try result.appendSlice(allocator, k);
+                        try result.appendSlice(allocator, "<|\"|>");
+                    } else {
+                        try result.appendSlice(allocator, k);
+                    }
+                    try result.append(allocator, ':');
+                    try appendGemma4ArgValue(allocator, result, obj.get(k).?, escape_keys);
+                }
+                try result.append(allocator, '}');
+            },
+        }
+    }
+
     fn applyRaw(self: *ChatTemplate, messages: []const ChatMessage, add_generation_prompt: bool, result: *std.ArrayList(u8)) !void {
         for (messages) |msg| {
             try result.appendSlice(self.allocator, msg.content);
@@ -1043,6 +1297,18 @@ pub fn formatIncrementalTurn(
                 try out.appendSlice(allocator, "</think>");
             }
         },
+        .gemma4 => {
+            if (close_prev_assistant) {
+                try out.appendSlice(allocator, "<turn|>\n");
+            }
+            try out.appendSlice(allocator, "<|turn>user\n");
+            if (image_block) |ib| try out.appendSlice(allocator, ib);
+            try out.appendSlice(allocator, if (user_text.len > 0) user_text else default_prompt);
+            try out.appendSlice(allocator, "<turn|>\n<|turn>model\n");
+            if (skip_thinking) {
+                try out.appendSlice(allocator, "<|channel>thought\n<channel|>");
+            }
+        },
         else => {
             if (close_prev_assistant) {
                 try out.appendSlice(allocator, "<|im_end|>\n");
@@ -1168,4 +1434,46 @@ test "Muse Glimmer chat template renders strength, escaping, recipients, and too
     defer allocator.free(no_think);
     try std.testing.expect(std.mem.indexOf(u8, no_think, "Reasoning strength: 8.") != null);
     try std.testing.expect(std.mem.endsWith(u8, no_think, "<|start|>assistant to=user<|message|>"));
+}
+
+test "applyGemma4: matches HF chat_template.jinja for thinking on/off and tool turns" {
+    const allocator = std.testing.allocator;
+    var tpl = ChatTemplate.initGemma4(allocator);
+
+    const user_only = [_]ChatMessage{.{ .role = "user", .content = "Hello" }};
+    const off = try tpl.applyWithOptions(&user_only, true, null, true);
+    defer allocator.free(off);
+    try std.testing.expectEqualStrings(
+        "<bos><|turn>user\nHello<turn|>\n<|turn>model\n<|channel>thought\n<channel|>",
+        off,
+    );
+
+    const on = try tpl.applyWithOptions(&user_only, true, null, false);
+    defer allocator.free(on);
+    try std.testing.expectEqualStrings(
+        "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHello<turn|>\n<|turn>model\n",
+        on,
+    );
+
+    const tool_msgs = [_]ChatMessage{
+        .{ .role = "system", .content = "Be helpful.<|tool>declaration:get_weather{description:<|\"|>Get weather<|\"|>}<tool|>" },
+        .{ .role = "user", .content = "Weather in Tokyo?" },
+        .{
+            .role = "assistant",
+            .content = "",
+            .reasoning_content = "check weather",
+            .tool_calls = "<|tool_call>call:get_weather{city:<|\"|>Tokyo<|\"|>}<tool_call|>",
+        },
+        .{ .role = "tool", .name = "get_weather", .content = "{\"temp\":22}" },
+    };
+    const tr = try tpl.applyWithOptions(&tool_msgs, true, null, true);
+    defer allocator.free(tr);
+    try std.testing.expectEqualStrings(
+        "<bos><|turn>system\nBe helpful.<|tool>declaration:get_weather{description:<|\"|>Get weather<|\"|>}<tool|><turn|>\n" ++
+            "<|turn>user\nWeather in Tokyo?<turn|>\n" ++
+            "<|turn>model\n<|channel>thought\ncheck weather\n<channel|>" ++
+            "<|tool_call>call:get_weather{city:<|\"|>Tokyo<|\"|>}<tool_call|>" ++
+            "<|tool_response>response:get_weather{temp:22}<tool_response|>",
+        tr,
+    );
 }

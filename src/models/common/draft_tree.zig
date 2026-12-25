@@ -71,53 +71,78 @@ pub const DFlash2Config = struct {
     final_logit_softcapping: f32 = 0,
     /// True: softcap the scores after the edge correction. False: softcap the unary logits.
     softcap_after_correction: bool = false,
+    /// True when parsed from HuggingFace `speculators` schema (`aux_hidden_state_layer_ids`),
+    /// where layer IDs index the hidden state entering `layers[id]` (= output of `layers[id - 1]`).
+    is_speculators: bool = false,
     sliding_window: usize,
     conv_kernel_size: usize,
     conv_group_size: usize,
     selector_rank: usize,
     selector_top_k: usize,
 
-    /// Parse an HF DFlash2 config.json (dflash_config sub-object + top-level
-    /// architecture fields).
+    /// Parse an HF DFlash2 config.json supporting both legacy (`dflash_config`
+    /// sub-object + top-level arch fields) and HuggingFace `speculators`
+    /// (`speculators_model_type == "dflash2"` / `transformer_layer_config` +
+    /// `aux_hidden_state_layer_ids`) schemas.
     pub fn parse(allocator: std.mem.Allocator, json_slice: []const u8) !DFlash2Config {
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_slice, .{});
         defer parsed.deinit();
         if (parsed.value != .object) return error.BadConfig;
         const root = parsed.value.object;
-        const dc = (root.get("dflash_config") orelse return error.BadConfig);
-        if (dc != .object) return error.BadConfig;
+
+        const is_speculators = if (root.get("transformer_layer_config")) |tlc|
+            tlc == .object
+        else
+            false;
+
+        const arch_obj = if (is_speculators)
+            root.get("transformer_layer_config").?.object
+        else
+            root;
+
+        const dc_obj = if (root.get("dflash_config")) |dc| blk: {
+            if (dc != .object) return error.BadConfig;
+            break :blk dc.object;
+        } else if (is_speculators)
+            root
+        else
+            return error.BadConfig;
 
         var cfg: DFlash2Config = .{
-            .hidden_size = try getUsize(root, "hidden_size"),
-            .intermediate_size = try getUsize(root, "intermediate_size"),
-            .num_hidden_layers = try getUsize(root, "num_hidden_layers"),
-            .num_attention_heads = try getUsize(root, "num_attention_heads"),
-            .num_key_value_heads = try getUsize(root, "num_key_value_heads"),
-            .head_dim = try getUsize(root, "head_dim"),
-            .vocab_size = try getUsize(root, "vocab_size"),
+            .hidden_size = try getUsize(arch_obj, "hidden_size"),
+            .intermediate_size = try getUsize(arch_obj, "intermediate_size"),
+            .num_hidden_layers = try getUsize(arch_obj, "num_hidden_layers"),
+            .num_attention_heads = try getUsize(arch_obj, "num_attention_heads"),
+            .num_key_value_heads = try getUsize(arch_obj, "num_key_value_heads"),
+            .head_dim = try getUsize(arch_obj, "head_dim"),
+            .vocab_size = getUsize(arch_obj, "vocab_size") catch try getUsize(root, "draft_vocab_size"),
             .num_target_layers = getUsize(root, "num_target_layers") catch 0,
-            .sliding_window = try getUsize(root, "sliding_window"),
-            .block_size = try getUsize(dc.object, "block_size"),
-            .mask_token_id = @intCast(try getUsize(dc.object, "mask_token_id")),
+            .sliding_window = getUsize(arch_obj, "sliding_window") catch 2048,
+            .block_size = try getUsize(dc_obj, "block_size"),
+            .mask_token_id = @intCast(try getUsize(dc_obj, "mask_token_id")),
             .target_layer_ids = undefined,
-            .conv_kernel_size = try getUsize(dc.object, "conv_kernel_size"),
-            .conv_group_size = try getUsize(dc.object, "conv_group_size"),
-            .selector_rank = try getUsize(dc.object, "selector_rank"),
-            .selector_top_k = try getUsize(dc.object, "selector_top_k"),
+            .conv_kernel_size = try getUsize(dc_obj, "conv_kernel_size"),
+            .conv_group_size = try getUsize(dc_obj, "conv_group_size"),
+            .selector_rank = try getUsize(dc_obj, "selector_rank"),
+            .selector_top_k = try getUsize(dc_obj, "selector_top_k"),
         };
-        if (root.get("rms_norm_eps")) |v| cfg.rms_norm_eps = jsonFloat(v);
-        if (root.get("rope_parameters")) |rp| {
+        if (arch_obj.get("rms_norm_eps")) |v| cfg.rms_norm_eps = jsonFloat(v);
+        if (arch_obj.get("rope_theta")) |v| cfg.rope_theta = jsonFloat(v);
+        if (arch_obj.get("rope_parameters")) |rp| {
             if (rp == .object) {
                 if (rp.object.get("rope_theta")) |v| cfg.rope_theta = jsonFloat(v);
             }
         }
-        const ids = dc.object.get("target_layer_ids") orelse return error.BadConfig;
+        cfg.is_speculators = is_speculators or (root.get("aux_hidden_state_layer_ids") != null);
+        const ids = dc_obj.get("target_layer_ids") orelse
+            root.get("aux_hidden_state_layer_ids") orelse
+            return error.BadConfig;
         if (ids != .array or ids.array.items.len == 0 or ids.array.items.len > cfg.target_layer_ids.len) return error.BadConfig;
         cfg.target_layer_ids = .{0} ** 5;
         for (ids.array.items, 0..) |v, i| cfg.target_layer_ids[i] = @intCast(v.integer);
         cfg.target_layer_count = ids.array.items.len;
-        if (dc.object.get("final_logit_softcapping")) |v| cfg.final_logit_softcapping = jsonFloat(v);
-        if (dc.object.get("selector_softcap_mode")) |v| {
+        if (dc_obj.get("final_logit_softcapping")) |v| cfg.final_logit_softcapping = jsonFloat(v);
+        if (dc_obj.get("selector_softcap_mode")) |v| {
             if (v != .string) return error.BadConfig;
             if (std.mem.eql(u8, v.string, "after_correction")) {
                 cfg.softcap_after_correction = true;
@@ -2346,4 +2371,45 @@ pub fn selectTreeFromTablePairHost(
     errdefer ta.deinit();
     const tb = try rb.toDraftTree(allocator, best_nb);
     return .{ .a = ta, .b = tb };
+}
+
+test "DFlash2Config parses HuggingFace speculators schema (Gemma 4)" {
+    const json =
+        \\{
+        \\  "aux_hidden_state_layer_ids": [1, 17, 29, 47, 59],
+        \\  "block_size": 8,
+        \\  "conv_group_size": 16,
+        \\  "conv_kernel_size": 2,
+        \\  "draft_vocab_size": 262144,
+        \\  "mask_token_id": 4,
+        \\  "selector_rank": 256,
+        \\  "selector_top_k": 16,
+        \\  "speculators_model_type": "dflash2",
+        \\  "transformer_layer_config": {
+        \\    "head_dim": 256,
+        \\    "hidden_size": 5376,
+        \\    "intermediate_size": 21504,
+        \\    "num_attention_heads": 32,
+        \\    "num_hidden_layers": 5,
+        \\    "num_key_value_heads": 16,
+        \\    "rms_norm_eps": 1e-06,
+        \\    "rope_parameters": { "rope_theta": 10000.0 },
+        \\    "sliding_window": 2048,
+        \\    "vocab_size": 262144
+        \\  }
+        \\}
+    ;
+    const cfg = try DFlash2Config.parse(std.testing.allocator, json);
+    try std.testing.expectEqual(@as(usize, 5376), cfg.hidden_size);
+    try std.testing.expectEqual(@as(usize, 21504), cfg.intermediate_size);
+    try std.testing.expectEqual(@as(usize, 5), cfg.num_hidden_layers);
+    try std.testing.expectEqual(@as(usize, 32), cfg.num_attention_heads);
+    try std.testing.expectEqual(@as(usize, 16), cfg.num_key_value_heads);
+    try std.testing.expectEqual(@as(usize, 256), cfg.head_dim);
+    try std.testing.expectEqual(@as(usize, 262144), cfg.vocab_size);
+    try std.testing.expectEqual(@as(usize, 8), cfg.block_size);
+    try std.testing.expectEqual(@as(u32, 4), cfg.mask_token_id);
+    try std.testing.expectEqual(@as(f32, 10000.0), cfg.rope_theta);
+    try std.testing.expectEqual(@as(usize, 5), cfg.target_layer_count);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 17, 29, 47, 59 }, &cfg.target_layer_ids);
 }

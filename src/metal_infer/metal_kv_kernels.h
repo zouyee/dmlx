@@ -193,7 +193,7 @@ kernel void dmlx_kv_dequant_q8_to_bf16(
 }
 
 // ---------------------------------------------------------------------------
-// FlashDecoding Stage 1: BF16 Vectorized bfloat4 (head_dim == 128 or 256)
+// FlashDecoding Stage 1: BF16 Vectorized bfloat4 (head_dim in {128, 256, 512})
 // ---------------------------------------------------------------------------
 kernel void dmlx_kv_flash_split_bf16_vec4(
     device const float *q_buf    [[buffer(0)]],
@@ -234,7 +234,11 @@ kernel void dmlx_kv_flash_split_bf16_vec4(
         if (lane == 0u) part_ml[part_slot] = float2(-1e38f, 0.0f);
         device float4 *po4 = (device float4 *)(po + d0);
         po4[0] = float4(0.0f);
-        if (v_per_lane == 2) po4[1] = float4(0.0f);
+        if (v_per_lane >= 2) po4[1] = float4(0.0f);
+        if (v_per_lane == 4) {
+            po4[2] = float4(0.0f);
+            po4[3] = float4(0.0f);
+        }
         return;
     }
 
@@ -244,9 +248,13 @@ kernel void dmlx_kv_flash_split_bf16_vec4(
     device const bfloat *v_base = v_cache + (size_t)kvh * (size_t)kv_cap * (size_t)head_dim;
 
     float4 q0 = qh4[0] * attn_scale;
-    float4 q1 = (v_per_lane == 2) ? (qh4[1] * attn_scale) : float4(0.0f);
+    float4 q1 = (v_per_lane >= 2) ? (qh4[1] * attn_scale) : float4(0.0f);
+    float4 q2 = (v_per_lane == 4) ? (qh4[2] * attn_scale) : float4(0.0f);
+    float4 q3 = (v_per_lane == 4) ? (qh4[3] * attn_scale) : float4(0.0f);
     float4 o0 = float4(0.0f);
     float4 o1 = float4(0.0f);
+    float4 o2 = float4(0.0f);
+    float4 o3 = float4(0.0f);
 
     float m_i = -1e38f;
     float l_i = 0.0f;
@@ -256,25 +264,36 @@ kernel void dmlx_kv_flash_split_bf16_vec4(
         device const bfloat4 *vc4 = (device const bfloat4 *)(v_base + (size_t)slot * (size_t)head_dim + d0);
 
         float dot_p = dot(q0, float4(kc4[0]));
-        if (v_per_lane == 2) dot_p += dot(q1, float4(kc4[1]));
+        if (v_per_lane >= 2) dot_p += dot(q1, float4(kc4[1]));
+        if (v_per_lane == 4) {
+            dot_p += dot(q2, float4(kc4[2])) + dot(q3, float4(kc4[3]));
+        }
         const float sc = simd_sum(dot_p);
         const float m_new = max(m_i, sc);
         const float alpha = exp(m_i - m_new);
         const float p = exp(sc - m_new);
         l_i = l_i * alpha + p;
         o0 = o0 * alpha + p * float4(vc4[0]);
-        if (v_per_lane == 2) o1 = o1 * alpha + p * float4(vc4[1]);
+        if (v_per_lane >= 2) o1 = o1 * alpha + p * float4(vc4[1]);
+        if (v_per_lane == 4) {
+            o2 = o2 * alpha + p * float4(vc4[2]);
+            o3 = o3 * alpha + p * float4(vc4[3]);
+        }
         m_i = m_new;
     }
 
     if (lane == 0u) part_ml[part_slot] = float2(m_i, l_i);
     device float4 *po4 = (device float4 *)(po + d0);
     po4[0] = o0;
-    if (v_per_lane == 2) po4[1] = o1;
+    if (v_per_lane >= 2) po4[1] = o1;
+    if (v_per_lane == 4) {
+        po4[2] = o2;
+        po4[3] = o3;
+    }
 }
 
 // ---------------------------------------------------------------------------
-// FlashDecoding Stage 1: BF16 General (head_dim <= 256)
+// FlashDecoding Stage 1: BF16 General (head_dim <= 512)
 // ---------------------------------------------------------------------------
 kernel void dmlx_kv_flash_split_bf16(
     device const float *q_buf    [[buffer(0)]],
@@ -320,8 +339,8 @@ kernel void dmlx_kv_flash_split_bf16(
     device const bfloat *k_base = k_cache + (size_t)kvh * (size_t)kv_cap * (size_t)head_dim;
     device const bfloat *v_base = v_cache + (size_t)kvh * (size_t)kv_cap * (size_t)head_dim;
 
-    float q_reg[8];
-    float o_reg[8];
+    float q_reg[16];
+    float o_reg[16];
     int n_reg = 0;
     for (int d = int(lane); d < head_dim; d += 32) {
         q_reg[n_reg] = qh[d] * attn_scale;
@@ -411,8 +430,8 @@ kernel void dmlx_kv_flash_split_q4_gs32(
     const uint word_idx = lane >> 3u;
     const uint nib_shift = (lane & 7u) << 2u;
 
-    float q_reg[8];
-    float o_reg[8];
+    float q_reg[16];
+    float o_reg[16];
     for (int g = 0; g < n_groups; ++g) {
         q_reg[g] = qh[(g << 5) + int(lane)] * attn_scale;
         o_reg[g] = 0.0f;
@@ -495,12 +514,65 @@ kernel void dmlx_kv_flash_split_q8_gs32(
     }
 
     const int kvh = h / (n_heads / n_kv_heads);
-    device const float *qh = q_buf + ((size_t)t_idx * (size_t)n_heads + (size_t)h) * (size_t)head_dim;
     const size_t kv_head_sb = (size_t)kvh * (size_t)kv_cap * (size_t)n_groups;
     const size_t kv_head_q8 = (size_t)kvh * (size_t)kv_cap * (size_t)head_dim;
 
-    float q_reg[8];
-    float o_reg[8];
+    if (head_dim == 128 || head_dim == 256 || head_dim == 512) {
+        const int v_per_lane = head_dim >> 7;
+        const int d0 = int(lane) * (v_per_lane * 4);
+        const int g = d0 >> 5;
+        device const float4 *qh4 = (device const float4 *)(q_buf + ((size_t)t_idx * (size_t)n_heads + (size_t)h) * (size_t)head_dim + d0);
+        const float4 q0 = qh4[0] * attn_scale;
+        const float4 q1 = (v_per_lane >= 2) ? (qh4[1] * attn_scale) : float4(0.0f);
+        const float4 q2 = (v_per_lane == 4) ? (qh4[2] * attn_scale) : float4(0.0f);
+        const float4 q3 = (v_per_lane == 4) ? (qh4[3] * attn_scale) : float4(0.0f);
+        float4 o0 = float4(0.0f), o1 = float4(0.0f), o2 = float4(0.0f), o3 = float4(0.0f);
+
+        float m_i = -1e38f;
+        float l_i = 0.0f;
+        for (int kp = s_begin; kp < s_end; ++kp) {
+            const int slot = is_sliding ? (kp % kv_cap) : kp;
+            const size_t sb_idx = kv_head_sb + (size_t)slot * (size_t)n_groups + (size_t)g;
+            const size_t q8_off = kv_head_q8 + (size_t)slot * (size_t)head_dim + (size_t)d0;
+            const bfloat2 ksb = k_sb[sb_idx];
+            const float ks = float(ksb.x), kb = float(ksb.y);
+            device const uchar4 *kc4 = (device const uchar4 *)(k_q8 + q8_off);
+            float dot_p = dot(q0, fma(float4(kc4[0]), ks, kb));
+            if (v_per_lane >= 2) dot_p += dot(q1, fma(float4(kc4[1]), ks, kb));
+            if (v_per_lane == 4) {
+                dot_p += dot(q2, fma(float4(kc4[2]), ks, kb)) + dot(q3, fma(float4(kc4[3]), ks, kb));
+            }
+            const float sc = simd_sum(dot_p);
+            const float m_new = max(m_i, sc);
+            const float alpha = exp(m_i - m_new);
+            const float pv = exp(sc - m_new);
+            l_i = l_i * alpha + pv;
+            const bfloat2 vsb = v_sb[sb_idx];
+            const float vs = float(vsb.x), vb = float(vsb.y);
+            device const uchar4 *vc4 = (device const uchar4 *)(v_q8 + q8_off);
+            o0 = fma(float4(pv), fma(float4(vc4[0]), vs, vb), o0 * alpha);
+            if (v_per_lane >= 2) o1 = fma(float4(pv), fma(float4(vc4[1]), vs, vb), o1 * alpha);
+            if (v_per_lane == 4) {
+                o2 = fma(float4(pv), fma(float4(vc4[2]), vs, vb), o2 * alpha);
+                o3 = fma(float4(pv), fma(float4(vc4[3]), vs, vb), o3 * alpha);
+            }
+            m_i = m_new;
+        }
+        if (lane == 0u) part_ml[part_slot] = float2(m_i, l_i);
+        device float4 *po4 = (device float4 *)(po + d0);
+        po4[0] = o0;
+        if (v_per_lane >= 2) po4[1] = o1;
+        if (v_per_lane == 4) {
+            po4[2] = o2;
+            po4[3] = o3;
+        }
+        return;
+    }
+
+    device const float *qh = q_buf + ((size_t)t_idx * (size_t)n_heads + (size_t)h) * (size_t)head_dim;
+
+    float q_reg[16];
+    float o_reg[16];
     for (int g = 0; g < n_groups; ++g) {
         q_reg[g] = qh[(g << 5) + int(lane)] * attn_scale;
         o_reg[g] = 0.0f;

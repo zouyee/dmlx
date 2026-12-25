@@ -144,6 +144,10 @@ const TranslateError = error{ InvalidRequest, OutOfMemory };
 /// is the native chat-template form:
 ///   <tool_call>\n<function=name>\n<parameter=k>\nv\n</parameter>\n</function>\n</tool_call>
 fn appendHistoricalCall(out: *std.ArrayList(u8), allocator: std.mem.Allocator, family: tool_calling_mod.ModelFamily, name: []const u8, input: ?std.json.Value) !void {
+    if (family == .gemma4) {
+        try tool_calling_mod.appendGemma4NativeCall(out, allocator, name, input);
+        return;
+    }
     if (family == .qwen) {
         try out.appendSlice(allocator, "<tool_call>\n<function=");
         try out.appendSlice(allocator, name);
@@ -717,7 +721,7 @@ pub fn handleAnthropicMessages(
             .qwen => "<tool_call>",
             .llama => "<|python_tag|>",
             .deepseek => "<|tool|>",
-            .muse_glimmer, .inkling, .unknown => null,
+            .muse_glimmer, .gemma4, .inkling, .unknown => null,
         } else null;
         var emitter = AnthropicStreamEmitter.init(allocator, &sse, tool_marker);
         defer emitter.deinit();
@@ -991,7 +995,7 @@ pub fn handleAnthropicMessages(
     }
     if (blocks.items.len == 0) {
         try blocks.append(allocator, .{ .text = text_out });
-    } else if ((family == .inkling or family == .muse_glimmer) and text_out.len > 0) {
+    } else if ((family == .inkling or family == .muse_glimmer or family == .gemma4) and text_out.len > 0) {
         try blocks.insert(allocator, 0, .{ .text = text_out });
     }
 

@@ -148,6 +148,8 @@ pub const ToolCallProtocol = enum {
     standard_xml,
     /// Muse-Glimmer channel protocol (`<|start|>assistant to=...<|message|>...<|eom|>`).
     muse_channel,
+    /// Gemma 4 channel + tool-call protocol (`<|channel>thought\n...<channel|><|tool_call>...<tool_call|>`).
+    gemma4_channel,
 };
 
 /// Declarative stop-sequence and tool-call token contract owned by each model adapter.
@@ -197,7 +199,7 @@ pub const VisionImage = union(enum) {
     bytes: []const u8,
 };
 
-pub const VisionBlockFormat = enum { qwen38, inkling2, muse_glimmer };
+pub const VisionBlockFormat = enum { qwen38, inkling2, muse_glimmer, gemma4 };
 
 pub const VisionImageInfo = struct {
     block: [3]i32,

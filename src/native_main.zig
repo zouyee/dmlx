@@ -24,11 +24,13 @@ const vit_ane = @import("vision/vit_ane.zig");
 const qwen_vit_native = @import("vision/qwen_vit_native.zig");
 const inkling2_vit_native = @import("vision/inkling2_vit_native.zig");
 const muse_vision_native = @import("models/muse_glimmer/vision_native.zig");
+const gemma4_vision_native = @import("models/gemma4/vision_native.zig");
 const qwen4_native = @import("models/qwen4/native_runner.zig");
 const qwen38_native = @import("models/qwen38/native_runner.zig");
 const qwen3_omni_native = @import("models/qwen3_omni/native_runner.zig");
 const inkling2_native = @import("models/inkling2/native_runner.zig");
 const muse_glimmer_native = @import("models/muse_glimmer/native_runner.zig");
+const gemma4_native = @import("models/gemma4/native_runner.zig");
 const bpe = @import("tokenizer/bpe.zig");
 const chat_template_mod = @import("tokenizer/chat_template.zig");
 
@@ -40,6 +42,7 @@ comptime {
     _ = qwen_vit_native.QwenVitNative;
     _ = inkling2_vit_native.Inkling2VitNative;
     _ = muse_vision_native.MuseGlimmerVisionNative;
+    _ = gemma4_vision_native.Gemma4VisionNative;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -97,7 +100,7 @@ fn runDoctor() !void {
         \\  CoreAI ANE mode:   {s} (available={}, vit_ane_enabled={})
         \\  KV Quant policy:   {d}-bit (gs={d}, source={s})
         \\  MoE 19GB policy:   {s} (pin_routed_experts={}, auto_lrfu_mb={d})
-        \\  Native runners:    qwen4_moe, qwen3_5, qwen3_omni_moe, inkling2_loop, muse_glimmer
+        \\  Native runners:    qwen4_moe, qwen3_5, qwen3_omni_moe, inkling2_loop, muse_glimmer, gemma4
         \\
     , .{
         build_options.version,
@@ -124,6 +127,10 @@ fn detectArch(config_json: []const u8) []const u8 {
     if (std.mem.indexOf(u8, config_json, "\"MuseGlimmerForConditionalGeneration\"") != null or
         std.mem.indexOf(u8, config_json, "\"MuseGlimmerForCausalLM\"") != null or
         std.mem.indexOf(u8, config_json, "\"muse_glimmer\"") != null) return "muse_glimmer";
+    if (std.mem.indexOf(u8, config_json, "\"Gemma4ForConditionalGeneration\"") != null or
+        std.mem.indexOf(u8, config_json, "\"Gemma4ForCausalLM\"") != null or
+        std.mem.indexOf(u8, config_json, "\"gemma4\"") != null or
+        std.mem.indexOf(u8, config_json, "\"gemma4_text\"") != null) return "gemma4";
     if (std.mem.indexOf(u8, config_json, "\"Inkling2LoopForConditionalGeneration\"") != null or
         std.mem.indexOf(u8, config_json, "\"inkling2_loop\"") != null or
         std.mem.indexOf(u8, config_json, "\"inkling2\"") != null) return "inkling2_loop";
@@ -230,6 +237,8 @@ fn runNativeChat(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]con
     else blk: {
         var tmpl = if (std.mem.eql(u8, arch, "muse_glimmer"))
             chat_template_mod.ChatTemplate.initMuseGlimmer(allocator)
+        else if (std.mem.eql(u8, arch, "gemma4"))
+            chat_template_mod.ChatTemplate.initGemma4(allocator)
         else if (std.mem.eql(u8, arch, "inkling2_loop"))
             chat_template_mod.ChatTemplate.initInkling(allocator)
         else
@@ -291,6 +300,11 @@ fn runNativeChat(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]con
         const runner = try muse_glimmer_native.MuseGlimmerNativeRunner.init(allocator, cfg_json, model_path);
         defer runner.deinit();
         const stops = [_]u32{ 200001, 200008 };
+        try generateGreedyNative(allocator, runner, prompt_tokens, max_tokens, &stops, &generated);
+    } else if (std.mem.eql(u8, arch, "gemma4")) {
+        const runner = try gemma4_native.Gemma4NativeRunner.init(allocator, cfg_json, model_path);
+        defer runner.deinit();
+        const stops = [_]u32{ 1, 106, 50 };
         try generateGreedyNative(allocator, runner, prompt_tokens, max_tokens, &stops, &generated);
     } else {
         std.log.err("Unsupported model_type for dmlx-native: {s}", .{arch});

@@ -173,6 +173,8 @@ pub fn runChat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand) !void
         try runVTableChat(allocator, io, cmd, config_content, "Qwen3OmniMoeForConditionalGeneration", 151645);
     } else if (std.mem.eql(u8, model_type, "muse_glimmer")) {
         try runVTableChat(allocator, io, cmd, config_content, "MuseGlimmerForConditionalGeneration", 200008);
+    } else if (std.mem.eql(u8, model_type, "gemma4")) {
+        try runVTableChat(allocator, io, cmd, config_content, "Gemma4ForConditionalGeneration", 106);
     } else if (std.mem.eql(u8, model_type, "inkling2_loop")) {
         try runVTableChat(allocator, io, cmd, config_content, "Inkling2LoopForConditionalGeneration", 200006);
     } else {
@@ -203,6 +205,13 @@ pub fn detectModelType(config_json: []const u8) []const u8 {
     {
         return "muse_glimmer";
     }
+    if (std.mem.indexOf(u8, config_json, "\"Gemma4ForConditionalGeneration\"") != null or
+        std.mem.indexOf(u8, config_json, "\"Gemma4ForCausalLM\"") != null or
+        std.mem.indexOf(u8, config_json, "\"gemma4\"") != null or
+        std.mem.indexOf(u8, config_json, "\"gemma4_text\"") != null)
+    {
+        return "gemma4";
+    }
     const model_type_key = "\"model_type\":";
     if (std.mem.indexOf(u8, config_json, model_type_key)) |idx| {
         const start = idx + model_type_key.len;
@@ -225,6 +234,12 @@ fn detectChatTemplate(allocator: std.mem.Allocator, config_json: []const u8) roo
     // Check architectures field
     if (std.mem.indexOf(u8, config_json, "\"qwen4") != null or std.mem.indexOf(u8, config_json, "Qwen4Moe") != null) {
         return root.tokenizer.ChatTemplate.initQwen4(allocator);
+    }
+    if (std.mem.indexOf(u8, config_json, "\"MuseGlimmer") != null or std.mem.indexOf(u8, config_json, "\"muse_glimmer\"") != null) {
+        return root.tokenizer.ChatTemplate.initMuseGlimmer(allocator);
+    }
+    if (std.mem.indexOf(u8, config_json, "\"Gemma4For") != null or std.mem.indexOf(u8, config_json, "\"gemma4\"") != null or std.mem.indexOf(u8, config_json, "\"gemma4_text\"") != null) {
+        return root.tokenizer.ChatTemplate.initGemma4(allocator);
     }
     const arch_key = "\"architectures\"";
     if (std.mem.indexOf(u8, config_json, arch_key)) |idx| {

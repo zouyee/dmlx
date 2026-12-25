@@ -157,6 +157,28 @@ pub const entries = [_]Entry{
         .required_files = &.{ "config.json", "model.safetensors" },
     },
     .{
+        .alias = "gemma-4-31b-it-4bit",
+        .hf_repo = "mlx-community/gemma-4-31b-it-4bit",
+        .blurb = "Google Gemma 4 31B Instruct (5:1 sliding hd256 + full k_eq_v hd512, 256K context, vision, ANE GeGLU, DFlash2-capable)",
+        .approx_size_gb = 18.4,
+        .min_ram_gb = 32,
+        .role = .chat_model,
+        .companion = "gemma-4-31b-it-dflash2",
+        .dir_name = "gemma-4-31b-it-4bit",
+        .required_files = &.{ "config.json", "tokenizer.json", "model.safetensors.index.json" },
+    },
+    .{
+        .alias = "gemma-4-31b-it-dflash2",
+        .hf_repo = "RedHatAI/gemma-4-31B-it-speculator.dflash2",
+        .blurb = "RedHatAI DFlash2 block-parallel drafter for Gemma 4 31B Instruct",
+        .approx_size_gb = 5.5,
+        .min_ram_gb = 32,
+        .role = .mtp_drafter,
+        .companion = "gemma-4-31b-it-4bit",
+        .dir_name = "gemma-4-31b-it-DFlash2",
+        .required_files = &.{ "config.json", "model.safetensors" },
+    },
+    .{
         .alias = "qwen3.8-27b-super-adapter-4bit",
         .hf_repo = "netprojects/Qwen3.8-27B-super-adapter-MLX-4bit",
         .blurb = "Qwen3.8 27B + super-adapter (pi/OpenCode/Hermes tool formats merged); recommended for agent workloads",
@@ -634,6 +656,8 @@ pub fn isSupportedArch(arch: []const u8) bool {
         "Inkling2ForConditionalGeneration",
         "MuseGlimmerForCausalLM",
         "MuseGlimmerForConditionalGeneration",
+        "Gemma4ForCausalLM",
+        "Gemma4ForConditionalGeneration",
         "LlamaForCausalLM",
         "MistralForCausalLM",
         "Gemma2ForCausalLM",
@@ -668,4 +692,12 @@ test "catalog registers Qwen3.8 DSpine and DFlash2 drafters" {
     const muse_df2 = find("muse-glimmer-1.5-30b-dflash2") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(Role.mtp_drafter, muse_df2.role);
     try std.testing.expectEqualStrings("meta-models/Muse-Glimmer-1.5-30B-assistant", muse_df2.hf_repo);
+
+    const g4 = find("gemma-4-31b-it-4bit") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Role.chat_model, g4.role);
+    try std.testing.expectEqualStrings("gemma-4-31b-it-dflash2", g4.companion.?);
+
+    const g4_df2 = find("gemma-4-31b-it-dflash2") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Role.mtp_drafter, g4_df2.role);
+    try std.testing.expectEqualStrings("RedHatAI/gemma-4-31B-it-speculator.dflash2", g4_df2.hf_repo);
 }

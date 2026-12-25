@@ -195,6 +195,11 @@ pub fn appendImageBlock(
             for (0..n_pads) |_| try buf.appendSlice(allocator, "<|patch|>");
             try buf.appendSlice(allocator, "<|image_end|>");
         },
+        .gemma4 => {
+            try buf.appendSlice(allocator, "<|image>");
+            for (0..n_pads) |_| try buf.appendSlice(allocator, "<|image|>");
+            try buf.appendSlice(allocator, "<image|>");
+        },
     }
 }
 
@@ -357,6 +362,11 @@ test "vision prompt: model-specific image block formats" {
     defer muse.deinit(allocator);
     try appendImageBlock(&muse, allocator, .muse_glimmer, 2);
     try std.testing.expectEqualStrings("<|image_start|><|patch|><|patch|><|image_end|>", muse.items);
+
+    var gemma4 = std.ArrayList(u8).empty;
+    defer gemma4.deinit(allocator);
+    try appendImageBlock(&gemma4, allocator, .gemma4, 2);
+    try std.testing.expectEqualStrings("<|image><|image|><|image|><image|>", gemma4.items);
 }
 
 test "vision prompt: over-budget request is inspected before any tower forward" {

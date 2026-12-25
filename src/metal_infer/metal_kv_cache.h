@@ -474,7 +474,7 @@ static inline void dmlx_kv_encode_flash_split_off(
             break;
         case DMLX_KV_BF16:
         default: {
-            const BOOL use_vec4 = (head_dim == 128 || head_dim == 256);
+            const BOOL use_vec4 = (head_dim == 128 || head_dim == 256 || head_dim == 512);
             dmlx_enc_set_pso(enc, ec, use_vec4 ? psos->pso_flash_bf16_vec4 : psos->pso_flash_bf16);
             dmlx_enc_set_buf(enc, ec, q_f32, q_off, 0);
             dmlx_enc_set_buf(enc, ec, layer->k_data, 0, 1);

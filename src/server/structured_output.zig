@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const generation = @import("../generation.zig");
+const gemma4_output = @import("gemma4_output.zig");
 const inkling_output = @import("inkling_output.zig");
 const muse_output = @import("muse_output.zig");
 const tool_calling_mod = @import("../tool_calling.zig");
@@ -20,6 +21,7 @@ const tool_calling_mod = @import("../tool_calling.zig");
 pub const StructuredSplitter = union(enum) {
     inkling: inkling_output.Splitter,
     muse_glimmer: muse_output.Splitter,
+    gemma4: gemma4_output.Splitter,
 
     pub fn initForProtocol(
         allocator: std.mem.Allocator,
@@ -28,6 +30,7 @@ pub const StructuredSplitter = union(enum) {
     ) ?StructuredSplitter {
         return switch (protocol.tool_protocol) {
             .muse_channel => .{ .muse_glimmer = muse_output.Splitter.init(allocator) },
+            .gemma4_channel => .{ .gemma4 = gemma4_output.Splitter.init(allocator) },
             .standard_xml => initForFamily(allocator, fallback_family),
         };
     }
@@ -36,6 +39,7 @@ pub const StructuredSplitter = union(enum) {
         return switch (fam) {
             .inkling => .{ .inkling = inkling_output.Splitter.init(allocator) },
             .muse_glimmer => .{ .muse_glimmer = muse_output.Splitter.init(allocator) },
+            .gemma4 => .{ .gemma4 = gemma4_output.Splitter.init(allocator) },
             else => null,
         };
     }
@@ -44,6 +48,7 @@ pub const StructuredSplitter = union(enum) {
         switch (self.*) {
             .inkling => {},
             .muse_glimmer => |*sp| sp.startInContent(),
+            .gemma4 => |*sp| sp.startInContent(),
         }
     }
 
@@ -51,6 +56,7 @@ pub const StructuredSplitter = union(enum) {
         switch (self.*) {
             .inkling => |*sp| sp.deinit(),
             .muse_glimmer => |*sp| sp.deinit(),
+            .gemma4 => |*sp| sp.deinit(),
         }
     }
 
@@ -58,6 +64,7 @@ pub const StructuredSplitter = union(enum) {
         switch (self.*) {
             .inkling => |*sp| try sp.feed(text),
             .muse_glimmer => |*sp| try sp.feed(text),
+            .gemma4 => |*sp| try sp.feed(text),
         }
     }
 
@@ -65,6 +72,7 @@ pub const StructuredSplitter = union(enum) {
         switch (self.*) {
             .inkling => |*sp| try sp.finish(),
             .muse_glimmer => |*sp| try sp.finish(),
+            .gemma4 => |*sp| try sp.finish(),
         }
     }
 
@@ -72,6 +80,7 @@ pub const StructuredSplitter = union(enum) {
         return switch (self.*) {
             .inkling => .inkling,
             .muse_glimmer => .muse_glimmer,
+            .gemma4 => .gemma4,
         };
     }
 
@@ -79,6 +88,7 @@ pub const StructuredSplitter = union(enum) {
         return switch (self.*) {
             .inkling => |*sp| sp.reasoning.items,
             .muse_glimmer => |*sp| sp.reasoning.items,
+            .gemma4 => |*sp| sp.reasoning.items,
         };
     }
 
@@ -86,6 +96,7 @@ pub const StructuredSplitter = union(enum) {
         return switch (self.*) {
             .inkling => |*sp| sp.content.items,
             .muse_glimmer => |*sp| sp.content.items,
+            .gemma4 => |*sp| sp.content.items,
         };
     }
 
@@ -93,16 +104,18 @@ pub const StructuredSplitter = union(enum) {
         return switch (self.*) {
             .inkling => |*sp| sp.tool.items,
             .muse_glimmer => |*sp| sp.tool.items,
+            .gemma4 => |*sp| sp.tool.items,
         };
     }
 
     /// Returns true when the model finished a tool-call block with a non-EOS
-    /// message terminator (e.g. Muse Glimmer `to=<tool>...<|eom|>`) and the
-    /// server should stop generation immediately to hand control back to tools.
+    /// message terminator (e.g. Muse Glimmer `to=<tool>...<|eom|>` or Gemma 4 `<|tool_response>`)
+    /// and the server should stop generation immediately to hand control back to tools.
     pub fn shouldStop(self: *const StructuredSplitter) bool {
         return switch (self.*) {
             .inkling => false,
             .muse_glimmer => |*sp| sp.tool_eom_stop,
+            .gemma4 => |*sp| sp.tool_response_stop,
         };
     }
 };
@@ -126,4 +139,12 @@ test "StructuredSplitter dispatches both inkling and muse_glimmer uniformly" {
     try std.testing.expectEqualStrings("think", ink.reasoning());
     try std.testing.expectEqualStrings("ok", ink.content());
     try std.testing.expectEqual(tool_calling_mod.ModelFamily.inkling, ink.family());
+
+    var g4 = StructuredSplitter.initForFamily(allocator, .gemma4).?;
+    defer g4.deinit();
+    try g4.feed("<|channel>thought\nplan<channel|>answer<turn|>");
+    try g4.finish();
+    try std.testing.expectEqualStrings("plan", g4.reasoning());
+    try std.testing.expectEqualStrings("answer", g4.content());
+    try std.testing.expectEqual(tool_calling_mod.ModelFamily.gemma4, g4.family());
 }

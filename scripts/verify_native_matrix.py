@@ -29,6 +29,7 @@ DEFAULT_MODELS = [
     "qwen3.8-27b-4bit",
     "inkling-2-mini-4bit",
     "Qwen3-Omni-30B-A3B-Instruct-4bit",
+    "gemma-4-31b-it-4bit",
 ]
 
 SHORT_PROMPT = (

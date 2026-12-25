@@ -57,6 +57,11 @@ FLAGSHIP_MODELS = {
         "extra_args": [],
         "expect_mtp_metrics": False,
     },
+    "gemma4": {
+        "dirs": ["gemma-4-31b-it-4bit"],
+        "extra_args": ["--speculative-mtp", "7"],
+        "expect_mtp_metrics": True,
+    },
 }
 
 

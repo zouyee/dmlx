@@ -153,6 +153,7 @@ pub fn handleStreamingCompletion(
         .llama => "<|python_tag|>",
         .deepseek => "<|tool|>",
         .muse_glimmer => "<atem:function_calls>",
+        .gemma4 => "<|tool_call>",
         .inkling, .unknown => null,
     } else null;
     const buffer_for_tools = tool_system != null;

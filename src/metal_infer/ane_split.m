@@ -69,6 +69,7 @@ struct AneSplit {
     uint32_t max_rows;
     uint32_t scales_per_layer;
     uint32_t names_count;
+    int32_t act_kind;
 
     NSMutableArray<id<MTLBuffer>> *weights; // [layer * 9 + k]: gate w/s/b, up w/s/b, down w/s/b
     NSUInteger *offsets;
@@ -103,18 +104,26 @@ static const char *kernels =
     "    const uint src = row + p.row_off;\n"
     "    device const uint *wr = wq + (size_t)src * p.wq_stride;\n"
     "    const size_t sb = (size_t)src * p.sb_stride;\n"
-    "    const uint nb = p.cols / 512u;\n"
     "    float vals[80];\n"
     "    float peak = 0.0f;\n"
-    "    for (uint b = 0; b < nb; ++b) {\n"
-    "        for (uint j = 0; j < 2; ++j) {\n"
-    "            uint k = tid + 256u * j;\n"
-    "            uint col = p.col_off + b * 512u + k;\n"
+    "    if (!RQ_ROT) {\n"
+    "        const uint nb256 = p.cols / 256u;\n"
+    "        for (uint b = 0; b < nb256; ++b) {\n"
+    "            uint col = p.col_off + b * 256u + tid;\n"
     "            uint nib = (wr[col >> 3] >> ((col & 7u) * 4u)) & 0xFu;\n"
     "            float w = bf(sc[sb + (col >> 6)]) * float(nib) + bf(bi[sb + (col >> 6)]);\n"
-    "            if (RQ_ROT) blk[k] = w; else vals[2 * b + j] = w;\n"
+    "            vals[b] = w;\n"
+    "            peak = max(peak, fabs(w));\n"
     "        }\n"
-    "        if (RQ_ROT) {\n"
+    "    } else {\n"
+    "        const uint nb = p.cols / 512u;\n"
+    "        for (uint b = 0; b < nb; ++b) {\n"
+    "            for (uint j = 0; j < 2; ++j) {\n"
+    "                uint k = tid + 256u * j;\n"
+    "                uint col = p.col_off + b * 512u + k;\n"
+    "                uint nib = (wr[col >> 3] >> ((col & 7u) * 4u)) & 0xFu;\n"
+    "                blk[k] = bf(sc[sb + (col >> 6)]) * float(nib) + bf(bi[sb + (col >> 6)]);\n"
+    "            }\n"
     "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "            for (uint h = 1; h < 512; h <<= 1) {\n"
     "                uint lo = (tid / h) * 2u * h + (tid % h);\n"
@@ -127,21 +136,33 @@ static const char *kernels =
     "                vals[2 * b + j] = blk[k] * ((((k * 17u + 3u) & 1u) != 0u) ? -1.0f : 1.0f) * 0.044194173824159216f;\n"
     "            }\n"
     "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            peak = max(peak, max(fabs(vals[2 * b]), fabs(vals[2 * b + 1])));\n"
     "        }\n"
-    "        peak = max(peak, max(fabs(vals[2 * b]), fabs(vals[2 * b + 1])));\n"
     "    }\n"
     "    red[tid] = peak;\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    for (uint s = 128; s > 0; s >>= 1) { if (tid < s) red[tid] = max(red[tid], red[tid + s]); threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
     "    peak = max(red[0], 1e-30f);\n"
     "    const float inv = 127.0f / peak;\n"
-    "    for (uint b = 0; b < nb; ++b) {\n"
-    "        const uint seg = b / 5u;\n"
-    "        device char *o = seg == 0 ? o0 : seg == 1 ? o1 : seg == 2 ? o2 : seg == 3 ? o3 : seg == 4 ? o4 : seg == 5 ? o5 : seg == 6 ? o6 : o7;\n"
-    "        const uint stride = p.out_stride[seg];\n"
-    "        for (uint j = 0; j < 2; ++j) {\n"
-    "            uint off = (b % 5u) * 512u + tid + 256u * j;\n"
-    "            o[(size_t)row * stride + off] = (char)clamp(rint(vals[2 * b + j] * inv), -127.0f, 127.0f);\n"
+    "    if (!RQ_ROT) {\n"
+    "        const uint nb256 = p.cols / 256u;\n"
+    "        for (uint b = 0; b < nb256; ++b) {\n"
+    "            const uint seg = b / 10u;\n"
+    "            device char *o = seg == 0 ? o0 : seg == 1 ? o1 : seg == 2 ? o2 : seg == 3 ? o3 : seg == 4 ? o4 : seg == 5 ? o5 : seg == 6 ? o6 : o7;\n"
+    "            const uint stride = p.out_stride[seg];\n"
+    "            uint off = (b % 10u) * 256u + tid;\n"
+    "            o[(size_t)row * stride + off] = (char)clamp(rint(vals[b] * inv), -127.0f, 127.0f);\n"
+    "        }\n"
+    "    } else {\n"
+    "        const uint nb = p.cols / 512u;\n"
+    "        for (uint b = 0; b < nb; ++b) {\n"
+    "            const uint seg = b / 5u;\n"
+    "            device char *o = seg == 0 ? o0 : seg == 1 ? o1 : seg == 2 ? o2 : seg == 3 ? o3 : seg == 4 ? o4 : seg == 5 ? o5 : seg == 6 ? o6 : o7;\n"
+    "            const uint stride = p.out_stride[seg];\n"
+    "            for (uint j = 0; j < 2; ++j) {\n"
+    "                uint off = (b % 5u) * 512u + tid + 256u * j;\n"
+    "                o[(size_t)row * stride + off] = (char)clamp(rint(vals[2 * b + j] * inv), -127.0f, 127.0f);\n"
+    "            }\n"
     "        }\n"
     "    }\n"
     "    if (tid == 0) sout[(size_t)row * p.scale_stride] = half(peak * (128.0f / 127.0f));\n"
@@ -151,7 +172,7 @@ static const char *kernels =
     "    return float4(a.x + a.z, a.y + a.w, a.x - a.z, a.y - a.w);\n"
     "}\n"
     "constant bool STAGE_ROT [[function_constant(1)]];\n"
-    "// One simdgroup per row and 512-column block; each lane holds 16 consecutive values.\n"
+    "// One simdgroup per row and 256-col block (plain) or 512-col block (WHT rotated).\n"
     "kernel void stage(device const uint *wq [[buffer(0)]], device const ushort *sc [[buffer(1)]],\n"
     "    device const ushort *bi [[buffer(2)]], constant StageParams &p [[buffer(3)]], device const half *row_scale [[buffer(4)]],\n"
     "    device half *sout [[buffer(5)]], device char *o0 [[buffer(6)]], device char *o1 [[buffer(7)]], device char *o2 [[buffer(8)]],\n"
@@ -160,36 +181,49 @@ static const char *kernels =
     "    uint2 tile [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {\n"
     "    const uint row = tile.x * 8u + sg, block = tile.y;\n"
     "    const uint src = row + p.row_off;\n"
-    "    const uint col0 = p.col_off + block * 512u + lane * 16u;\n"
-    "    device const uint *wr = wq + (size_t)src * p.wq_stride + (col0 >> 3);\n"
-    "    const size_t g = (size_t)src * p.sb_stride + (col0 >> 6);\n"
-    "    const float s = bf(sc[g]), m = bf(bi[g]);\n"
     "    const half rs = row_scale[row];\n"
     "    const float inv = 128.0f / float(rs);\n"
-    "    const uint seg = block / 5u;\n"
-    "    device char *o = seg == 0 ? o0 : seg == 1 ? o1 : seg == 2 ? o2 : seg == 3 ? o3 : seg == 4 ? o4 : seg == 5 ? o5 : seg == 6 ? o6 : o7;\n"
-    "    const uint stride = seg + 1u < p.n_segs ? p.out_stride0 : p.out_stride_last;\n"
-    "    device char4 *dst = (device char4 *)(o + (size_t)row * stride + (block % 5u) * 512u + lane * 16u);\n"
-    "    const uint2 ww = *((device const uint2 *)wr);\n"
-    "    const half2 h0a = as_type<half2>((ww.x & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
-    "    const half2 h0b = as_type<half2>(((ww.x >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
-    "    const half2 h0c = as_type<half2>(((ww.x >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
-    "    const half2 h0d = as_type<half2>(((ww.x >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
-    "    const half2 h1a = as_type<half2>((ww.y & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
-    "    const half2 h1b = as_type<half2>(((ww.y >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
-    "    const half2 h1c = as_type<half2>(((ww.y >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
-    "    const half2 h1d = as_type<half2>(((ww.y >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
-    "    const float4 q0 = float4(h0a.x, h0b.x, h0c.x, h0d.x);\n"
-    "    const float4 q1 = float4(h0a.y, h0b.y, h0c.y, h0d.y);\n"
-    "    const float4 q2 = float4(h1a.x, h1b.x, h1c.x, h1d.x);\n"
-    "    const float4 q3 = float4(h1a.y, h1b.y, h1c.y, h1d.y);\n"
     "    if (!STAGE_ROT) {\n"
+    "        const uint col0 = p.col_off + block * 256u + lane * 8u;\n"
+    "        device const uint *wr = wq + (size_t)src * p.wq_stride + (col0 >> 3);\n"
+    "        const size_t g = (size_t)src * p.sb_stride + (col0 >> 6);\n"
+    "        const float s = bf(sc[g]), m = bf(bi[g]);\n"
+    "        const uint seg = block / 10u;\n"
+    "        device char *o = seg == 0 ? o0 : seg == 1 ? o1 : seg == 2 ? o2 : seg == 3 ? o3 : seg == 4 ? o4 : seg == 5 ? o5 : seg == 6 ? o6 : o7;\n"
+    "        const uint stride = seg + 1u < p.n_segs ? p.out_stride0 : p.out_stride_last;\n"
+    "        device char4 *dst = (device char4 *)(o + (size_t)row * stride + (block % 10u) * 256u + lane * 8u);\n"
+    "        const uint ww = *wr;\n"
+    "        const half2 h0a = as_type<half2>((ww & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
+    "        const half2 h0b = as_type<half2>(((ww >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
+    "        const half2 h0c = as_type<half2>(((ww >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
+    "        const half2 h0d = as_type<half2>(((ww >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
+    "        const float4 q0 = float4(h0a.x, h0b.x, h0c.x, h0d.x);\n"
+    "        const float4 q1 = float4(h0a.y, h0b.y, h0c.y, h0d.y);\n"
     "        const float si = s * inv, mi = m * inv;\n"
     "        dst[0] = char4(clamp(rint(fma(q0, si, mi)), -127.0f, 127.0f));\n"
     "        dst[1] = char4(clamp(rint(fma(q1, si, mi)), -127.0f, 127.0f));\n"
-    "        dst[2] = char4(clamp(rint(fma(q2, si, mi)), -127.0f, 127.0f));\n"
-    "        dst[3] = char4(clamp(rint(fma(q3, si, mi)), -127.0f, 127.0f));\n"
     "    } else {\n"
+    "        const uint col0 = p.col_off + block * 512u + lane * 16u;\n"
+    "        device const uint *wr = wq + (size_t)src * p.wq_stride + (col0 >> 3);\n"
+    "        const size_t g = (size_t)src * p.sb_stride + (col0 >> 6);\n"
+    "        const float s = bf(sc[g]), m = bf(bi[g]);\n"
+    "        const uint seg = block / 5u;\n"
+    "        device char *o = seg == 0 ? o0 : seg == 1 ? o1 : seg == 2 ? o2 : seg == 3 ? o3 : seg == 4 ? o4 : seg == 5 ? o5 : seg == 6 ? o6 : o7;\n"
+    "        const uint stride = seg + 1u < p.n_segs ? p.out_stride0 : p.out_stride_last;\n"
+    "        device char4 *dst = (device char4 *)(o + (size_t)row * stride + (block % 5u) * 512u + lane * 16u);\n"
+    "        const uint2 ww = *((device const uint2 *)wr);\n"
+    "        const half2 h0a = as_type<half2>((ww.x & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
+    "        const half2 h0b = as_type<half2>(((ww.x >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
+    "        const half2 h0c = as_type<half2>(((ww.x >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
+    "        const half2 h0d = as_type<half2>(((ww.x >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
+    "        const half2 h1a = as_type<half2>((ww.y & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
+    "        const half2 h1b = as_type<half2>(((ww.y >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
+    "        const half2 h1c = as_type<half2>(((ww.y >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
+    "        const half2 h1d = as_type<half2>(((ww.y >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
+    "        const float4 q0 = float4(h0a.x, h0b.x, h0c.x, h0d.x);\n"
+    "        const float4 q1 = float4(h0a.y, h0b.y, h0c.y, h0d.y);\n"
+    "        const float4 q2 = float4(h1a.x, h1b.x, h1c.x, h1d.x);\n"
+    "        const float4 q3 = float4(h1a.y, h1b.y, h1c.y, h1d.y);\n"
     "        float4 v0 = fma(q0, s, m), v1 = fma(q1, s, m), v2 = fma(q2, s, m), v3 = fma(q3, s, m);\n"
     "        v0 = wht4(v0); v1 = wht4(v1); v2 = wht4(v2); v3 = wht4(v3);\n"
     "        float4 t0 = v0 + v1, t1 = v0 - v1, t2 = v2 + v3, t3 = v2 - v3;\n"
@@ -452,11 +486,27 @@ static NSString *generate_ffn_mil(AneSplit *s) {
         [m appendFormat:@"        tensor<fp16, [1, 1, %u, %u]> us = mul(x = %@, y = su_t);\n", I, rows, um_final];
 
         [m appendFormat:@"        tensor<fp16, [1, 1, %u, %u]> gt = mul(x = gs, y = tx_t);\n", I, rows];
-        [m appendFormat:@"        tensor<fp16, [1, 1, %u, %u]> gh = mul(x = gt, y = fp16(0x1p-1));\n", I, rows];
-        [m appendFormat:@"        tensor<fp16, [1, 1, %u, %u]> th = tanh(x = gh);\n", I, rows];
-        [m appendFormat:@"        tensor<fp16, [1, 1, %u, %u]> tp = add(x = th, y = fp16(0x1p+0));\n", I, rows];
-        [m appendFormat:@"        tensor<fp16, [1, 1, %u, %u]> silu = mul(x = gh, y = tp);\n", I, rows];
-        [m appendFormat:@"        tensor<fp16, [1, 1, %u, %u]> h = mul(x = silu, y = us);\n", I, rows];
+        if (s->act_kind == ANE_FFN_ACT_GEGLU) {
+            // Clamp gate before cubic polynomial to prevent FP16 overflow while preserving exact gelu_tanh(gt) for |gt| >= 10.
+            [m appendFormat:@"        tensor<fp16, [1, 1, %u, %u]> g_hi = minimum(x = gt, y = fp16(0x1.4p+3));\n", I, rows];
+            [m appendFormat:@"        tensor<fp16, [1, 1, %u, %u]> g_cl = maximum(x = g_hi, y = fp16(-0x1.4p+3));\n", I, rows];
+            [m appendFormat:@"        tensor<fp16, [1, 1, %u, %u]> g2 = mul(x = g_cl, y = g_cl);\n", I, rows];
+            [m appendFormat:@"        tensor<fp16, [1, 1, %u, %u]> g2c = mul(x = g2, y = fp16(0x1.6e4p-5));\n", I, rows];
+            [m appendFormat:@"        tensor<fp16, [1, 1, %u, %u]> gpoly = add(x = g2c, y = fp16(0x1p+0));\n", I, rows];
+            [m appendFormat:@"        tensor<fp16, [1, 1, %u, %u]> gku = mul(x = g_cl, y = fp16(0x1.988p-1));\n", I, rows];
+            [m appendFormat:@"        tensor<fp16, [1, 1, %u, %u]> garg = mul(x = gku, y = gpoly);\n", I, rows];
+            [m appendFormat:@"        tensor<fp16, [1, 1, %u, %u]> th = tanh(x = garg);\n", I, rows];
+            [m appendFormat:@"        tensor<fp16, [1, 1, %u, %u]> tp = add(x = th, y = fp16(0x1p+0));\n", I, rows];
+            [m appendFormat:@"        tensor<fp16, [1, 1, %u, %u]> gh = mul(x = gt, y = fp16(0x1p-1));\n", I, rows];
+            [m appendFormat:@"        tensor<fp16, [1, 1, %u, %u]> gelu = mul(x = gh, y = tp);\n", I, rows];
+            [m appendFormat:@"        tensor<fp16, [1, 1, %u, %u]> h = mul(x = gelu, y = us);\n", I, rows];
+        } else {
+            [m appendFormat:@"        tensor<fp16, [1, 1, %u, %u]> gh = mul(x = gt, y = fp16(0x1p-1));\n", I, rows];
+            [m appendFormat:@"        tensor<fp16, [1, 1, %u, %u]> th = tanh(x = gh);\n", I, rows];
+            [m appendFormat:@"        tensor<fp16, [1, 1, %u, %u]> tp = add(x = th, y = fp16(0x1p+0));\n", I, rows];
+            [m appendFormat:@"        tensor<fp16, [1, 1, %u, %u]> silu = mul(x = gh, y = tp);\n", I, rows];
+            [m appendFormat:@"        tensor<fp16, [1, 1, %u, %u]> h = mul(x = silu, y = us);\n", I, rows];
+        }
         [m appendFormat:@"        tensor<fp16, [1, %u, 1, %u]> h4 = reshape(x = h, shape = tensor<int32, [4]>([1, %u, 1, %u]));\n", I, rows, I, rows];
         [m appendFormat:@"        tensor<fp16, [%u, 512, 1, 1]> rotation = const()[name = string(\"rotation\"), val = tensor<fp16, [%u, 512, 1, 1]>(BLOBFILE(path = string(\"@model_path/weights.bin\"), offset = uint64(64)))];\n", I, I];
         [m appendFormat:@"        tensor<fp16, [1, %u, 1, %u]> hr4 = conv(dilations = tensor<int32, [2]>([1, 1]), groups = int32(%u), pad = tensor<int32, [4]>([0, 0, 0, 0]), pad_type = string(\"valid\"), strides = tensor<int32, [2]>([1, 1]), weight = rotation, x = h4);\n", I, rows, I / ANE_FFN_ROT];
@@ -505,8 +555,9 @@ static BOOL load_program(AneSplit *s, const char *mil, size_t mil_len) {
         mil = [gen_mil UTF8String];
         mil_len = strlen(mil);
     }
-    NSString *cache_tag = [NSString stringWithFormat:@"dmlx-ane-ffn-%u-%u-%u-%u-%u",
-        s->hidden, s->inter, s->min_rows, s->row_step, s->num_funcs];
+    NSString *cache_tag = [NSString stringWithFormat:@"dmlx-ane-ffn-%u-%u-%u-%u-%u%s",
+        s->hidden, s->inter, s->min_rows, s->row_step, s->num_funcs,
+        s->act_kind == ANE_FFN_ACT_GEGLU ? "-geglu" : ""];
     if (!dmlx_ane_compile_and_load(cache_tag, "ane_split", mil, mil_len, rotation_blob(s->inter),
                                    QOS_CLASS_USER_INTERACTIVE, &s->client, &s->model)) {
         return NO;
@@ -556,7 +607,7 @@ static BOOL load_program(AneSplit *s, const char *mil, size_t mil_len) {
 
 static BOOL compute_row_scales(AneSplit *s);
 
-AneSplit *ane_split_create_dims_strided(
+AneSplit *ane_split_create_dims_strided_act(
     const DmlxAneQ4View *gate,
     const DmlxAneQ4View *up,
     const DmlxAneQ4View *down,
@@ -567,12 +618,13 @@ AneSplit *ane_split_create_dims_strided(
     uint32_t min_rows,
     uint32_t row_step,
     uint32_t num_funcs,
+    int32_t act_kind,
     const char *mil,
     size_t mil_len
 ) {
     @autoreleasepool {
         if (!gate || !up || !down || layers <= 0) return NULL;
-        if (hidden < ANE_FFN_ROT || hidden > ANE_FFN_SEG * ANE_FFN_MAX_H_SEGS || (hidden % ANE_FFN_ROT) != 0) return NULL;
+        if (hidden < 256u || hidden > ANE_FFN_SEG * ANE_FFN_MAX_H_SEGS || (hidden % 256u) != 0) return NULL;
         if (inter < ANE_FFN_ROT || inter > ANE_FFN_SEG * ANE_FFN_MAX_I_SEGS || (inter % ANE_FFN_ROT) != 0) return NULL;
         if (full_inter == 0) full_inter = inter;
         if (full_inter < inter || (full_inter & 63u) != 0) return NULL;
@@ -580,6 +632,7 @@ AneSplit *ane_split_create_dims_strided(
         if (row_step == 0) row_step = ANE_SPLIT_ROW_STEP;
         if (num_funcs == 0) num_funcs = ANE_SPLIT_FUNCTIONS;
         if (num_funcs > ANE_FFN_MAX_FUNCS) return NULL;
+        if (act_kind != ANE_FFN_ACT_SILU && act_kind != ANE_FFN_ACT_GEGLU) return NULL;
 
         if (!check_api()) {
             fprintf(stderr, "[ane_split] AppleNeuralEngine interface check failed\n");
@@ -590,6 +643,7 @@ AneSplit *ane_split_create_dims_strided(
         s->hidden = hidden;
         s->inter = inter;
         s->full_inter = full_inter;
+        s->act_kind = act_kind;
         s->h_segs = (hidden + ANE_FFN_SEG - 1u) / ANE_FFN_SEG;
         s->down_segs = (inter + ANE_FFN_SEG - 1u) / ANE_FFN_SEG;
         for (uint32_t i = 0; i < s->h_segs; ++i) {
@@ -705,6 +759,25 @@ AneSplit *ane_split_create_dims_strided(
         }
         return s;
     }
+}
+
+AneSplit *ane_split_create_dims_strided(
+    const DmlxAneQ4View *gate,
+    const DmlxAneQ4View *up,
+    const DmlxAneQ4View *down,
+    int layers,
+    uint32_t hidden,
+    uint32_t inter,
+    uint32_t full_inter,
+    uint32_t min_rows,
+    uint32_t row_step,
+    uint32_t num_funcs,
+    const char *mil,
+    size_t mil_len
+) {
+    return ane_split_create_dims_strided_act(
+        gate, up, down, layers, hidden, inter, full_inter,
+        min_rows, row_step, num_funcs, ANE_FFN_ACT_SILU, mil, mil_len);
 }
 
 AneSplit *ane_split_create_dims(
@@ -880,11 +953,11 @@ int ane_split_prepare(AneSplit *s, int layer, int set, void *command_buffer) {
             s->wg[set][0].stride, s->wg[set][s->h_segs - 1u].stride,
             s->sg[set].stride / 2u, 0, s->h_segs
         };
-        encode_stage(s, enc, layer * 9, p, base, s->sg[set], s->wg[set], s->h_segs, s->inter, s->hidden / ANE_FFN_ROT);
+        encode_stage(s, enc, layer * 9, p, base, s->sg[set], s->wg[set], s->h_segs, s->inter, s->hidden / 256u);
         p.out_stride0 = s->wu[set][0].stride;
         p.out_stride_last = s->wu[set][s->h_segs - 1u].stride;
         p.scale_stride = s->su[set].stride / 2u;
-        encode_stage(s, enc, layer * 9 + 3, p, base + (NSUInteger)s->inter * 2u, s->su[set], s->wu[set], s->h_segs, s->inter, s->hidden / ANE_FFN_ROT);
+        encode_stage(s, enc, layer * 9 + 3, p, base + (NSUInteger)s->inter * 2u, s->su[set], s->wu[set], s->h_segs, s->inter, s->hidden / 256u);
         StageParams d = {
             s->full_inter / 8u, s->full_inter / 64u, 0, 0,
             s->wd[set][0].stride, s->wd[set][s->down_segs - 1u].stride,

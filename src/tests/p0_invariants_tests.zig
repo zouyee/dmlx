@@ -11,6 +11,7 @@ const native_cal = @import("../models/common/native_calibration.zig");
 const lrfu_mod = @import("../models/common/lrfu_expert_cache.zig");
 const muse_adapter = @import("../models/muse_glimmer/adapter.zig");
 const omni_adapter = @import("../models/qwen3_omni/adapter.zig");
+const gemma4_adapter = @import("../models/gemma4/adapter.zig");
 
 fn readFileBytes(allocator: std.mem.Allocator, path: [:0]const u8) ![]u8 {
     const f = std.c.fopen(path, "rb") orelse return error.FileNotFound;
@@ -57,6 +58,7 @@ test "p0: embedded Metal kernel headers contain ASCII only" {
         try checkAsciiOnly(alloc, full_path);
         checked += 1;
     }
+    try checkAsciiOnly(alloc, "src/metal_infer/gemma4_verify.m");
     try std.testing.expect(checked >= 5);
 }
 
@@ -85,6 +87,10 @@ test "p0: explicit adapter stop_tokens intersect model family EOS ids" {
     // Qwen3-Omni: <|im_end|>=151645, <|endoftext|>=151643
     try expectStopTokensValid(&omni_adapter.omni_stop_tokens, &.{ 151645, 151643 });
     try std.testing.expectEqual(generation.ToolCallProtocol.standard_xml, omni_adapter.qwen3_omni_stop_protocol.tool_protocol);
+    // Gemma 4: <eos>=1, <turn|>=106, <|tool_response>=50
+    try expectStopTokensValid(&gemma4_adapter.gemma4_stop_tokens, &.{ 1, 106, 50 });
+    try std.testing.expectEqual(generation.ToolCallProtocol.gemma4_channel, gemma4_adapter.gemma4_stop_protocol.tool_protocol);
+    try std.testing.expectEqual(@as(?u32, 50), gemma4_adapter.gemma4_stop_protocol.tool_call_end_token);
 }
 
 test "p1: metrics render exposes MTP rounds, verify seconds, and acceptance gauges" {

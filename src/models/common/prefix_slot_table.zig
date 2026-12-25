@@ -28,7 +28,8 @@ pub fn defaultPrefixCacheByteBudget() usize {
     }
     const gib = mem_bytes / (1024 * 1024 * 1024);
     if (gib <= 24) return 256 * 1024 * 1024;
-    if (gib <= 48) return 1024 * 1024 * 1024;
+    if (gib < 44) return 1024 * 1024 * 1024;
+    if (gib <= 48) return 1536 * 1024 * 1024;
     return 2048 * 1024 * 1024;
 }
 

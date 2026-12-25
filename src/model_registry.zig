@@ -23,6 +23,7 @@ const qwen4_adapter = @import("models/qwen4/adapter.zig");
 const qwen38_adapter = @import("models/qwen38/adapter.zig");
 const qwen3_omni_adapter = @import("models/qwen3_omni/adapter.zig");
 const muse_glimmer_adapter = @import("models/muse_glimmer/adapter.zig");
+const gemma4_adapter = @import("models/gemma4/adapter.zig");
 
 pub const ModelVTable = generation.ModelVTable;
 pub const ModelConfig = generation.ModelConfig;
@@ -84,6 +85,17 @@ fn museGlimmerLoader(
     return muse_glimmer_adapter.load(allocator, config_json, model_path, io);
 }
 
+fn gemma4Loader(
+    allocator: std.mem.Allocator,
+    config_json: []const u8,
+    model_path: []const u8,
+    io: std.Io,
+    smelt: smelt_config.SmeltConfig,
+) anyerror!ModelVTable {
+    _ = smelt;
+    return gemma4_adapter.load(allocator, config_json, model_path, io);
+}
+
 // ============================================================
 // Compile-time architecture → loader registry
 // ============================================================
@@ -95,6 +107,8 @@ pub const model_registry = std.StaticStringMap(ModelLoader).initComptime(.{
     .{ "Inkling2LoopForConditionalGeneration", inkling2Loader },
     .{ "MuseGlimmerForConditionalGeneration", museGlimmerLoader },
     .{ "MuseGlimmerForCausalLM", museGlimmerLoader },
+    .{ "Gemma4ForConditionalGeneration", gemma4Loader },
+    .{ "Gemma4ForCausalLM", gemma4Loader },
 });
 
 /// All architecture names known to the registry.
@@ -105,6 +119,8 @@ pub const supported_architectures = [_][]const u8{
     "Inkling2LoopForConditionalGeneration",
     "MuseGlimmerForConditionalGeneration",
     "MuseGlimmerForCausalLM",
+    "Gemma4ForConditionalGeneration",
+    "Gemma4ForCausalLM",
 };
 
 // ============================================================
@@ -192,6 +208,10 @@ test "getLoader returns loader for registered architectures" {
     try std.testing.expect(@intFromPtr(omni) != 0);
     const muse = try getLoader("MuseGlimmerForConditionalGeneration");
     try std.testing.expect(@intFromPtr(muse) != 0);
+    const g4 = try getLoader("Gemma4ForConditionalGeneration");
+    try std.testing.expect(@intFromPtr(g4) != 0);
+    const g4_clm = try getLoader("Gemma4ForCausalLM");
+    try std.testing.expectEqual(g4, g4_clm);
 }
 
 test "MuseGlimmer CausalLM and ConditionalGeneration share loader" {
