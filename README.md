@@ -107,7 +107,7 @@ Pulled models land in `~/.cache/dmlx/models/` (override with `DMLX_MODEL_HOME`).
 - `inkling-2-mini-4bit` (+ `inkling-2-mini-dflash2`)
 - `muse-glimmer-1.5-30b-4bit` (+ `muse-glimmer-1.5-30b-dflash2`)
 - `gemma-4-31b-it-4bit` (+ `gemma-4-31b-it-dflash2`)
-- `qwen3.8-27b-4bit` (+ `qwen3.8-27b-dspine` / `qwen3.8-27b-dflash2` / `qwen3.8-27b-mtp-4bit`)
+- `qwen3.8-27b-4bit` (+ `qwen3.8-27b-dspine` / `qwen3.8-27b-dflash2`)
 - `qwen3.8-27b-super-adapter-4bit`
 - `deepseek-v4-flash-4bit`
 

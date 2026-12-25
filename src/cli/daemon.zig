@@ -35,7 +35,7 @@ pub fn runConfig(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]con
             cfg_path,
             mdir,
             def_model orelse "(auto)",
-            q38_drafter orelse "(auto: dspine -> dflash2 -> mtp)",
+            q38_drafter orelse "(auto: dspine -> dflash2)",
         });
         return 0;
     }
@@ -59,7 +59,6 @@ pub fn runConfig(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]con
         } else if (std.mem.eql(u8, key, "drafter") or std.mem.eql(u8, key, "drafters.qwen3.8")) {
             if (std.ascii.eqlIgnoreCase(val, "dspine") or
                 std.ascii.eqlIgnoreCase(val, "dflash2") or
-                std.ascii.eqlIgnoreCase(val, "mtp") or
                 std.ascii.eqlIgnoreCase(val, "none"))
             {
                 var lower_buf: [16]u8 = undefined;
@@ -68,16 +67,16 @@ pub fn runConfig(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]con
                 std.debug.print("  {s}✓{s} drafters.qwen3.8 = {s}\n", .{ tui.cGreen(), tui.cReset(), lower });
                 return 0;
             }
-            std.debug.print("invalid drafter '{s}' (expected: dspine | dflash2 | mtp | none)\n", .{val});
+            std.debug.print("invalid drafter '{s}' (expected: dspine | dflash2 | none)\n", .{val});
             return 1;
         }
     }
     std.debug.print(
         \\usage:
-        \\  dmlx config                                  Show ~/.config/dmlx/config.json settings
-        \\  dmlx config set model_dir <path>             Set model directory
-        \\  dmlx config set default_model <alias>        Set default model (see: dmlx ls)
-        \\  dmlx config set drafter <dspine|dflash2|mtp> Set Qwen3.8 speculative drafter
+        \\  dmlx config                                      Show ~/.config/dmlx/config.json settings
+        \\  dmlx config set model_dir <path>                 Set model directory
+        \\  dmlx config set default_model <alias>            Set default model (see: dmlx ls)
+        \\  dmlx config set drafter <dspine|dflash2|none>    Set Qwen3.8 speculative drafter
         \\
     , .{});
     return 1;
@@ -568,7 +567,6 @@ pub fn runSetup(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
                         if (std.mem.startsWith(u8, e.alias, "qwen3.8-")) {
                             var has_ds = false;
                             var has_df = false;
-                            var has_mtp = false;
                             if (catalog.find("qwen3.8-27b-dspine")) |ce| {
                                 if (try catalog.installedPath(allocator, io, ce)) |cp| {
                                     allocator.free(cp);
@@ -581,19 +579,9 @@ pub fn runSetup(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
                                     has_df = true;
                                 }
                             }
-                            if (catalog.find("qwen3.8-27b-mtp-4bit")) |ce| {
-                                if (try catalog.installedPath(allocator, io, ce)) |cp| {
-                                    allocator.free(cp);
-                                    has_mtp = true;
-                                }
-                            }
-                            if (has_ds and has_df and has_mtp) break :blk "[DSpine/DF2/MTP]";
                             if (has_ds and has_df) break :blk "[DSpine/DF2]";
-                            if (has_ds and has_mtp) break :blk "[DSpine/MTP]";
-                            if (has_df and has_mtp) break :blk "[DF2/MTP]";
                             if (has_ds) break :blk "[DSpine]";
                             if (has_df) break :blk "[DFlash2]";
-                            if (has_mtp) break :blk "[MTP]";
                             break :blk "[plain]";
                         }
                         if (e.companion) |comp| {
@@ -663,10 +651,9 @@ pub fn runSetup(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
                 }{
                     .{ .alias = "qwen3.8-27b-dspine", .key = "dspine", .label = "DSpine", .dl_badge = "[download ~1.4GB]", .detail = "recommended · block drafter, best at T>0" },
                     .{ .alias = "qwen3.8-27b-dflash2", .key = "dflash2", .label = "DFlash2", .dl_badge = "[download ~1.4GB]", .detail = "block drafter · parallel draft" },
-                    .{ .alias = "qwen3.8-27b-mtp-4bit", .key = "mtp", .label = "MTP", .dl_badge = "[download ~1.0GB]", .detail = "sequential drafter · lowest memory" },
                 };
                 var d_opts: [d_specs.len]tui.Option = undefined;
-                var d_installed: [d_specs.len]bool = .{ false, false, false };
+                var d_installed: [d_specs.len]bool = .{ false, false };
                 for (d_specs, 0..) |sp, idx| {
                     if (catalog.find(sp.alias)) |ce| {
                         if (try catalog.installedPath(allocator, io, ce)) |cp| {

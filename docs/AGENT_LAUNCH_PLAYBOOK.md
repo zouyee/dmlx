@@ -56,7 +56,7 @@ All numbers below are from real end-to-end agent runs (independent `unittest` ve
 >
 > ```bash
 > curl -fsSL https://raw.githubusercontent.com/zouyee/dmlx/main/scripts/install.sh | bash
-> dmlx pull qwen3.8-27b-super-adapter-4bit && dmlx pull qwen3.8-27b-mtp-4bit
+> dmlx pull qwen3.8-27b-super-adapter-4bit && dmlx pull qwen3.8-27b-dspine
 > dmlx serve --model qwen3.8-27b-super-adapter-4bit --speculative-mtp 7 --port 8080
 > dmlx connect pi --apply      # or: dmlx connect codex --apply
 > ```

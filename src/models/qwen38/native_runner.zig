@@ -20,6 +20,8 @@ const q38_loader = @import("loader.zig");
 const native_spec = @import("../common/native_speculative.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
 const generation = @import("../../generation.zig");
+const draft_tree = @import("../common/draft_tree.zig");
+const native_df2 = @import("../qwen4/native_dflash2.zig");
 const native_dspine = @import("native_dspine.zig");
 const mrope_mod = @import("mrope.zig");
 
@@ -197,11 +199,11 @@ const PrefixSnap = struct {
     gdn_ssm: [MAX_GDN][]u8 = .{&.{}} ** MAX_GDN,
     attn_k: [MAX_ATTN][]u8 = .{&.{}} ** MAX_ATTN,
     attn_v: [MAX_ATTN][]u8 = .{&.{}} ** MAX_ATTN,
-    has_dspine: bool = false,
-    dspine_k: [5][]u8 = .{&.{}} ** 5,
-    dspine_v: [5][]u8 = .{&.{}} ** 5,
-    dspine_fed: i64 = 0,
-    dspine_write: i32 = 0,
+    has_drafter: bool = false,
+    drafter_k: [5][]u8 = .{&.{}} ** 5,
+    drafter_v: [5][]u8 = .{&.{}} ** 5,
+    drafter_fed: i64 = 0,
+    drafter_write: i32 = 0,
     has_next_tok: bool = false,
     next_tok: u32 = 0,
     offset: i32 = 0,
@@ -217,8 +219,8 @@ const PrefixSnap = struct {
         for (self.gdn_ssm) |b| total += b.len;
         for (self.attn_k) |b| total += b.len;
         for (self.attn_v) |b| total += b.len;
-        for (self.dspine_k) |b| total += b.len;
-        for (self.dspine_v) |b| total += b.len;
+        for (self.drafter_k) |b| total += b.len;
+        for (self.drafter_v) |b| total += b.len;
         return total;
     }
 
@@ -228,9 +230,326 @@ const PrefixSnap = struct {
         for (&self.gdn_ssm) |*b| if (b.len > 0) alloc.free(b.*);
         for (&self.attn_k) |*b| if (b.len > 0) alloc.free(b.*);
         for (&self.attn_v) |*b| if (b.len > 0) alloc.free(b.*);
-        for (&self.dspine_k) |*b| if (b.len > 0) alloc.free(b.*);
-        for (&self.dspine_v) |*b| if (b.len > 0) alloc.free(b.*);
+        for (&self.drafter_k) |*b| if (b.len > 0) alloc.free(b.*);
+        for (&self.drafter_v) |*b| if (b.len > 0) alloc.free(b.*);
         self.* = .{};
+    }
+};
+
+const Qwen38Drafter = union(enum) {
+    dspine: *native_dspine.Qwen38NativeDSpine,
+    dflash2: *native_df2.Qwen4NativeDFlash2,
+
+    const ring_capacity: usize = native_dspine.Qwen38NativeDSpine.ring_capacity;
+
+    fn deinit(self: Qwen38Drafter) void {
+        switch (self) {
+            .dspine => |ds| ds.deinit(),
+            .dflash2 => |df2| df2.deinit(),
+        }
+    }
+
+    fn sync(self: Qwen38Drafter) void {
+        switch (self) {
+            .dspine => |ds| ds.sync(),
+            .dflash2 => |df2| df2.sync(),
+        }
+    }
+
+    fn reset(self: Qwen38Drafter) void {
+        switch (self) {
+            .dspine => |ds| ds.reset(),
+            .dflash2 => |df2| df2.reset(),
+        }
+    }
+
+    fn resetSlot(self: Qwen38Drafter, slot: usize) !void {
+        switch (self) {
+            .dspine => |ds| try ds.resetSlot(slot),
+            .dflash2 => |df2| try df2.resetSlot(slot),
+        }
+    }
+
+    fn advanceSkipped(self: Qwen38Drafter, n: usize) void {
+        switch (self) {
+            .dspine => |ds| ds.advanceSkipped(n),
+            .dflash2 => |df2| df2.advanceSkipped(n),
+        }
+    }
+
+    fn advanceSkippedSlot(self: Qwen38Drafter, slot: usize, n: usize) void {
+        switch (self) {
+            .dspine => |ds| ds.advanceSkippedSlot(slot, n),
+            .dflash2 => |df2| df2.advanceSkippedSlot(slot, n),
+        }
+    }
+
+    fn observeTap(self: Qwen38Drafter, tap_bf16: *const anyopaque, tap_rows_total: i32, accepted_path: []const i32) !void {
+        switch (self) {
+            .dspine => |ds| try ds.observeTap(tap_bf16, tap_rows_total, accepted_path),
+            .dflash2 => |df2| try df2.observeTap(tap_bf16, tap_rows_total, accepted_path),
+        }
+    }
+
+    fn observeTapSlot(self: Qwen38Drafter, slot: usize, tap_bf16: *const anyopaque, tap_rows_total: i32, accepted_path: []const i32) !void {
+        switch (self) {
+            .dspine => |ds| try ds.observeTapSlot(slot, tap_bf16, tap_rows_total, accepted_path),
+            .dflash2 => |df2| {
+                var paths: [1][8]i32 = .{.{ 0, 0, 0, 0, 0, 0, 0, 0 }};
+                const n = @min(accepted_path.len, 8);
+                for (0..n) |i| paths[0][i] = accepted_path[i];
+                const slots = [_]usize{slot};
+                const lens = [_]usize{n};
+                try df2.observeTapBatch(tap_bf16, tap_rows_total, &slots, &paths, &lens);
+            },
+        }
+    }
+
+    fn observeTapPair(self: Qwen38Drafter, tap_bf16: *const anyopaque, tap_rows_total: i32, path_a: []const i32, path_b_global: []const i32) !void {
+        switch (self) {
+            .dspine => |ds| try ds.observeTapPair(tap_bf16, tap_rows_total, path_a, path_b_global),
+            .dflash2 => |df2| {
+                var paths: [2][8]i32 = .{ .{ 0, 0, 0, 0, 0, 0, 0, 0 }, .{ 0, 0, 0, 0, 0, 0, 0, 0 } };
+                const na = @min(path_a.len, 8);
+                const nb = @min(path_b_global.len, 8);
+                for (0..na) |i| paths[0][i] = path_a[i];
+                for (0..nb) |i| paths[1][i] = path_b_global[i];
+                const slots = [_]usize{ 0, 1 };
+                const lens = [_]usize{ na, nb };
+                try df2.observeTapBatch(tap_bf16, tap_rows_total, &slots, &paths, &lens);
+            },
+        }
+    }
+
+    fn observePrefillChunk(self: Qwen38Drafter, tap_bf16: *const anyopaque, chunk_len: usize, obs_off: usize, is_last: bool) !void {
+        switch (self) {
+            .dspine => |ds| {
+                var off = obs_off;
+                var path_buf: [8]i32 = undefined;
+                while (off < chunk_len) {
+                    const take = @min(@as(usize, 8), chunk_len - off);
+                    for (0..take) |i| path_buf[i] = @intCast(off + i);
+                    try ds.observeTap(tap_bf16, @intCast(chunk_len), path_buf[0..take]);
+                    off += take;
+                    if (off < chunk_len or !is_last) ds.sync();
+                }
+            },
+            .dflash2 => |df2| {
+                if (obs_off < chunk_len) {
+                    try df2.observePrefill(tap_bf16, @intCast(chunk_len), obs_off, chunk_len - obs_off);
+                    if (!is_last) df2.sync();
+                }
+            },
+        }
+    }
+
+    fn observePrefillSlot(self: Qwen38Drafter, slot: usize, tap_bf16: *const anyopaque, tap_rows_total: i32, start_row: usize, count: usize) !void {
+        switch (self) {
+            .dspine => |ds| try ds.observePrefillSlot(slot, tap_bf16, tap_rows_total, start_row, count),
+            .dflash2 => |df2| try df2.observePrefillSlot(slot, tap_bf16, tap_rows_total, start_row, count),
+        }
+    }
+
+    fn draftSlot0(
+        self: Qwen38Drafter,
+        anchor: u32,
+        max_nodes: usize,
+        anchor_pos: i64,
+        sample_params: ?generation.NativeSampleParams,
+        round_seed: u64,
+        lookup_chain: []const u32,
+    ) !draft_tree.DraftTree {
+        return switch (self) {
+            .dspine => |ds| ds.draftTree(anchor, max_nodes),
+            .dflash2 => |df2| blk: {
+                const max_ch: usize = if (anchor_pos < 2048) 4 else 2;
+                const temp: f32 = if (sample_params) |p| p.temperature else 0.0;
+                const top_p: f32 = if (sample_params) |p| (if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0) else 1.0;
+                break :blk df2.draftTreeSampledWithChain(anchor, max_nodes, max_ch, anchor_pos, temp, top_p, round_seed, lookup_chain);
+            },
+        };
+    }
+
+    fn draftSlot1(self: Qwen38Drafter, anchor: u32, max_nodes: usize, out_toks: *[7]u32, out_pars: *[7]i32) !usize {
+        switch (self) {
+            .dspine => |ds| {
+                var tree = try ds.draftSlot(1, anchor, max_nodes);
+                defer tree.deinit();
+                const n = @min(tree.tokens.len, 7);
+                for (0..n) |i| {
+                    out_toks[i] = tree.tokens[i];
+                    out_pars[i] = @intCast(tree.parents[i]);
+                }
+                return n;
+            },
+            .dflash2 => |df2| {
+                var bt_toks: [1][7]u32 = undefined;
+                var bt_pars: [1][7]i32 = undefined;
+                var bt_lens: [1]usize = .{0};
+                const slots = [_]usize{1};
+                const ancs = [_]u32{anchor};
+                try df2.draftBatchWithBranching(&slots, &ancs, max_nodes, 0, &bt_toks, &bt_pars, &bt_lens);
+                const n = @min(bt_lens[0], 7);
+                for (0..n) |i| {
+                    out_toks[i] = bt_toks[0][i];
+                    out_pars[i] = bt_pars[0][i];
+                }
+                return n;
+            },
+        }
+    }
+
+    fn draftPairJoint(
+        self: Qwen38Drafter,
+        anc_a: u32,
+        anc_b: u32,
+        total_budget: usize,
+        max_per: usize,
+        temps: [2]f32,
+        top_ps: [2]f32,
+        seeds: [2]u64,
+        dt_a: *[7]u32,
+        dp_a: *[7]i32,
+        dt_b: *[7]u32,
+        dp_b: *[7]i32,
+    ) !struct { len_a: usize, len_b: usize } {
+        switch (self) {
+            .dspine => |ds| {
+                var pair = try ds.draftPairJoint(anc_a, anc_b, total_budget);
+                defer pair.a.deinit();
+                defer pair.b.deinit();
+                const la = @min(pair.a.tokens.len, max_per);
+                for (0..la) |i| {
+                    dt_a[i] = pair.a.tokens[i];
+                    dp_a[i] = @intCast(pair.a.parents[i]);
+                }
+                const lb = @min(pair.b.tokens.len, total_budget - la);
+                for (0..lb) |i| {
+                    dt_b[i] = pair.b.tokens[i];
+                    dp_b[i] = @intCast(pair.b.parents[i]);
+                }
+                return .{ .len_a = la, .len_b = lb };
+            },
+            .dflash2 => |df2| {
+                var bt_toks: [2][7]u32 = undefined;
+                var bt_pars: [2][7]i32 = undefined;
+                var bt_lens: [2]usize = .{ 0, 0 };
+                try df2.draftPairJoint(
+                    .{ 0, 1 },
+                    .{ anc_a, anc_b },
+                    total_budget,
+                    0,
+                    temps,
+                    top_ps,
+                    seeds,
+                    &bt_toks,
+                    &bt_pars,
+                    &bt_lens,
+                );
+                const la = @min(bt_lens[0], max_per);
+                for (0..la) |i| {
+                    dt_a[i] = bt_toks[0][i];
+                    dp_a[i] = bt_pars[0][i];
+                }
+                const lb = @min(bt_lens[1], total_budget - la);
+                for (0..lb) |i| {
+                    dt_b[i] = bt_toks[1][i];
+                    dp_b[i] = bt_pars[1][i];
+                }
+                return .{ .len_a = la, .len_b = lb };
+            },
+        }
+    }
+
+    fn observeVerifyTree(self: Qwen38Drafter, sampled: bool, verify_ids: []const u32, parents: []const i32, pred_ids: []const i32) void {
+        switch (self) {
+            .dspine => {},
+            .dflash2 => |df2| df2.observeVerifyTree(sampled, verify_ids, parents, pred_ids),
+        }
+    }
+
+    fn captureRingToSnap(self: Qwen38Drafter, allocator: std.mem.Allocator, snap: *PrefixSnap) !void {
+        switch (self) {
+            .dspine => |ds| {
+                ds.sync();
+                snap.has_drafter = true;
+                snap.drafter_fed = ds.ring_fed;
+                snap.drafter_write = ds.ring_write;
+                for (0..5) |li| {
+                    const rb = ds.ring_k[li].nbytes();
+                    snap.drafter_k[li] = try allocator.alloc(u8, rb);
+                    snap.drafter_v[li] = try allocator.alloc(u8, rb);
+                    @memcpy(snap.drafter_k[li], ds.ring_k[li].bytes());
+                    @memcpy(snap.drafter_v[li], ds.ring_v[li].bytes());
+                }
+            },
+            .dflash2 => |df2| {
+                const rsnap = try df2.captureRing(allocator, 0);
+                snap.has_drafter = true;
+                snap.drafter_k = rsnap.ring_k;
+                snap.drafter_v = rsnap.ring_v;
+                snap.drafter_fed = rsnap.ring_fed;
+                snap.drafter_write = rsnap.ring_write;
+            },
+        }
+    }
+
+    fn restoreRingFromSnap(self: Qwen38Drafter, snap: *const PrefixSnap) !void {
+        switch (self) {
+            .dspine => |ds| {
+                ds.sync();
+                if (snap.has_drafter) {
+                    for (0..5) |li| {
+                        @memcpy(ds.ring_k[li].bytes(), snap.drafter_k[li]);
+                        @memcpy(ds.ring_v[li].bytes(), snap.drafter_v[li]);
+                    }
+                    ds.ring_fed = snap.drafter_fed;
+                    ds.ring_write = snap.drafter_write;
+                    ds.vocab_tier = 0;
+                } else {
+                    ds.reset();
+                }
+            },
+            .dflash2 => |df2| {
+                if (snap.has_drafter) {
+                    const rsnap: native_df2.Qwen4NativeDFlash2.RingSnapshot = .{
+                        .ring_k = snap.drafter_k,
+                        .ring_v = snap.drafter_v,
+                        .ring_fed = snap.drafter_fed,
+                        .ring_write = snap.drafter_write,
+                    };
+                    try df2.restoreRing(0, &rsnap);
+                } else {
+                    df2.reset();
+                }
+            },
+        }
+    }
+
+    fn restoreRingSlot1FromSnap(self: Qwen38Drafter, snap: *const PrefixSnap) !void {
+        switch (self) {
+            .dspine => |ds| {
+                ds.sync();
+                if (snap.has_drafter) {
+                    try ds.restoreRingSlot1(&snap.drafter_k, &snap.drafter_v, snap.drafter_fed, snap.drafter_write);
+                } else {
+                    try ds.resetSlot(1);
+                }
+            },
+            .dflash2 => |df2| {
+                if (snap.has_drafter) {
+                    const rsnap: native_df2.Qwen4NativeDFlash2.RingSnapshot = .{
+                        .ring_k = snap.drafter_k,
+                        .ring_v = snap.drafter_v,
+                        .ring_fed = snap.drafter_fed,
+                        .ring_write = snap.drafter_write,
+                    };
+                    try df2.restoreRing(1, &rsnap);
+                } else {
+                    try df2.resetSlot(1);
+                }
+            },
+        }
     }
 };
 
@@ -253,7 +572,7 @@ pub const Qwen38NativeRunner = struct {
     rope_delta: i32 = 0,
     has_vision_prompt: bool = false,
     spec: native_spec.NativeSpecPlanner,
-    dspine: ?*native_dspine.Qwen38NativeDSpine = null,
+    drafter: ?Qwen38Drafter = null,
     ane_split: ?*ane_split_mod.AneSplit = null,
     ane_split_tried: bool = false,
     extra_slot: ?*ExtraSlot = null,
@@ -534,7 +853,7 @@ pub const Qwen38NativeRunner = struct {
 
     pub fn deinit(self: *Qwen38NativeRunner) void {
         if (self.ane_split) |sp| ane_split_mod.ane_split_destroy(sp);
-        if (self.dspine) |d| d.deinit();
+        if (self.drafter) |d| d.deinit();
         if (self.extra_slot) |es| es.deinit(self.allocator, &self.rt);
         self.spec.deinit();
         self.active_tokens.deinit(self.allocator);
@@ -570,7 +889,7 @@ pub const Qwen38NativeRunner = struct {
 
     pub fn reset(self: *Qwen38NativeRunner) !void {
         q38_nv.qwen38_native_sync(self.eng);
-        if (self.dspine) |d| d.sync();
+        if (self.drafter) |d| d.sync();
         self.spec.reset();
         if (!self.has_vision_prompt and self.active_tokens.items.len >= 16) {
             self.savePrefixSnapshot(null) catch |err| {
@@ -586,7 +905,7 @@ pub const Qwen38NativeRunner = struct {
     }
 
     pub fn enableDSpine(self: *Qwen38NativeRunner, drafter_dir: []const u8, max_draft_nodes: usize) !void {
-        if (self.dspine != null) return;
+        if (self.drafter != null) return;
         const emb_view: q38_nv.Qwen38TensorView = .{
             .ptr = self.embed_bf16.constPtr(),
             .nbytes = self.embed_bf16.nbytes(),
@@ -604,9 +923,36 @@ pub const Qwen38NativeRunner = struct {
             taps[i] = @intCast(d.cfg.target_layer_ids[i]);
         }
         q38_nv.qwen38_native_set_tap_layers(self.eng, &taps);
-        self.dspine = d;
+        self.drafter = .{ .dspine = d };
         self.spec.setMaxNodes(@max(1, @min(max_draft_nodes, 7)));
         std.log.info("[qwen38_native] Zero-MLX native DSpine enabled (dir={s}, taps={any})", .{ drafter_dir, taps });
+    }
+
+    pub fn enableDFlash2(self: *Qwen38NativeRunner, drafter_dir: []const u8, max_draft_nodes: usize) !void {
+        if (self.drafter != null) return;
+        const d = try native_df2.Qwen4NativeDFlash2.initWithTargetSpec(
+            self.allocator,
+            &self.rt,
+            drafter_dir,
+            .{
+                .vocab_size = @intCast(self.cfg.vocab_size),
+                .vocab_split = 148288,
+                .vocab_trail = 248000,
+                .subset_split = 98304,
+                .softcap_after = 0,
+                .embed_bf16 = .{ .ptr = self.embed_bf16.constPtr(), .nbytes = self.embed_bf16.nbytes() },
+                .lm_head = self.lm_head.toView(),
+                .shared_verify_eng = self.eng,
+            },
+        );
+        var taps: [5]i32 = .{ 5, 19, 33, 47, 61 };
+        for (0..@min(d.cfg.target_layer_count, 5)) |i| {
+            taps[i] = @intCast(d.cfg.target_layer_ids[i]);
+        }
+        q38_nv.qwen38_native_set_tap_layers(self.eng, &taps);
+        self.drafter = .{ .dflash2 = d };
+        self.spec.setMaxNodes(@max(1, @min(max_draft_nodes, 7)));
+        std.log.info("[qwen38_native] Zero-MLX native DFlash2 enabled (dir={s}, taps={any})", .{ drafter_dir, taps });
     }
 
     pub fn configureKvQuant(self: *Qwen38NativeRunner, bits: u8) void {
@@ -776,11 +1122,11 @@ pub const Qwen38NativeRunner = struct {
                     });
                 } else {
                     try self.clearStates();
-                    if (self.dspine) |d| d.reset();
+                    if (self.drafter) |d| d.reset();
                 }
             } else {
                 try self.clearStates();
-                if (self.dspine) |d| d.reset();
+                if (self.drafter) |d| d.reset();
                 self.has_vision_prompt = true;
                 self.rope_delta = computed_rope_delta;
             }
@@ -817,8 +1163,8 @@ pub const Qwen38NativeRunner = struct {
             if (q38_nv.qwen38_native_commit_tree(self.eng, &path, 1, &gdn_views, &attn_views) != 0) {
                 return error.Qwen38NativeCommitFailed;
             }
-            if (self.dspine) |ds| {
-                if (vout.tap_bf16) |tp| try ds.observeTap(tp, 1, &path);
+            if (self.drafter) |d| {
+                if (vout.tap_bf16) |tp| try d.observeTap(tp, 1, &path);
             }
             for (&self.attn_states) |*s| s.offset += 1;
             try self.active_tokens.appendSlice(self.allocator, run_tokens);
@@ -831,8 +1177,8 @@ pub const Qwen38NativeRunner = struct {
         const prefill_chunk = runtime_config.prefillChunkSize().chunk_tokens;
         const ane_min_chunk: usize = @intCast(2 * ane_split_mod.min_rows);
         const ane_max_chunk: usize = @intCast(2 * ane_split_mod.max_rows);
-        const tail_window_start: usize = if (run_tokens.len > native_dspine.Qwen38NativeDSpine.ring_capacity)
-            run_tokens.len - native_dspine.Qwen38NativeDSpine.ring_capacity
+        const tail_window_start: usize = if (run_tokens.len > Qwen38Drafter.ring_capacity)
+            run_tokens.len - Qwen38Drafter.ring_capacity
         else
             0;
         var pos_off: usize = 0;
@@ -847,7 +1193,7 @@ pub const Qwen38NativeRunner = struct {
                 @min(prefill_chunk, remaining);
             const chunk = run_tokens[pos_off .. pos_off + chunk_len];
             const is_last = (pos_off + chunk_len == run_tokens.len);
-            const want_taps = (self.dspine != null) and (pos_off + chunk_len > tail_window_start);
+            const want_taps = (self.drafter != null) and (pos_off + chunk_len > tail_window_start);
             const start_pos: i32 = self.attn_states[0].offset;
             var chunk_vis: usize = 0;
             if (total_vis_rows > 0) {
@@ -888,7 +1234,7 @@ pub const Qwen38NativeRunner = struct {
                     while (sub_off < chunk_len) {
                         const sub_len = @min(prefill_chunk, chunk_len - sub_off);
                         const sub_last = is_last and (sub_off + sub_len == chunk_len);
-                        const sub_taps = (self.dspine != null) and (pos_off + sub_off + sub_len > tail_window_start);
+                        const sub_taps = (self.drafter != null) and (pos_off + sub_off + sub_len > tail_window_start);
                         for (0..MAX_GDN) |gi| gdn_views[gi] = self.gdn_states[gi].toView();
                         for (0..MAX_ATTN) |ai| attn_views[ai] = self.attn_states[ai].toView();
                         const spinp: q38_nv.Qwen38PrefillInputs = .{
@@ -904,26 +1250,19 @@ pub const Qwen38NativeRunner = struct {
                         if (q38_nv.qwen38_native_prefill_chunk(self.eng, &spinp, &spout) != 0) {
                             return error.Qwen38NativePrefillFailed;
                         }
-                        if (self.dspine) |ds| {
+                        if (self.drafter) |d| {
                             if (sub_taps) {
                                 if (spout.tap_bf16) |tap_ptr| {
                                     var obs_off: usize = 0;
                                     if (pos_off + sub_off < tail_window_start) {
                                         const skip = tail_window_start - (pos_off + sub_off);
-                                        ds.advanceSkipped(skip);
+                                        d.advanceSkipped(skip);
                                         obs_off = skip;
                                     }
-                                    var path_buf: [8]i32 = undefined;
-                                    while (obs_off < sub_len) {
-                                        const take = @min(@as(usize, 8), sub_len - obs_off);
-                                        for (0..take) |i| path_buf[i] = @intCast(obs_off + i);
-                                        try ds.observeTap(tap_ptr, @intCast(sub_len), path_buf[0..take]);
-                                        obs_off += take;
-                                        if (obs_off < sub_len or !sub_last) ds.sync();
-                                    }
+                                    try d.observePrefillChunk(tap_ptr, sub_len, obs_off, sub_last);
                                 }
                             } else {
-                                ds.advanceSkipped(sub_len);
+                                d.advanceSkipped(sub_len);
                             }
                         }
                         for (&self.attn_states) |*s| s.offset += @intCast(sub_len);
@@ -939,26 +1278,19 @@ pub const Qwen38NativeRunner = struct {
                     return error.Qwen38NativePrefillFailed;
                 }
             }
-            if (self.dspine) |ds| {
+            if (self.drafter) |d| {
                 if (want_taps) {
                     if (pout.tap_bf16) |tap_ptr| {
                         var obs_off: usize = 0;
                         if (pos_off < tail_window_start) {
                             const skip = tail_window_start - pos_off;
-                            ds.advanceSkipped(skip);
+                            d.advanceSkipped(skip);
                             obs_off = skip;
                         }
-                        var path_buf: [8]i32 = undefined;
-                        while (obs_off < chunk_len) {
-                            const take = @min(@as(usize, 8), chunk_len - obs_off);
-                            for (0..take) |i| path_buf[i] = @intCast(obs_off + i);
-                            try ds.observeTap(tap_ptr, @intCast(chunk_len), path_buf[0..take]);
-                            obs_off += take;
-                            if (obs_off < chunk_len or !is_last) ds.sync();
-                        }
+                        try d.observePrefillChunk(tap_ptr, chunk_len, obs_off, is_last);
                     }
                 } else {
-                    ds.advanceSkipped(chunk_len);
+                    d.advanceSkipped(chunk_len);
                 }
             }
             for (&self.attn_states) |*s| s.offset += @intCast(chunk_len);
@@ -1024,6 +1356,8 @@ pub const Qwen38NativeRunner = struct {
         out_tokens: []u32,
     ) !usize {
         if (out_tokens.len == 0) return 0;
+        const base_pos: i32 = self.attn_states[0].offset + self.rope_delta;
+        const round_seed: u64 = if (sample_params) |p| p.rand.int(u64) else 0;
         var draft_toks: [15]u32 = undefined;
         var draft_pars: [15]i32 = undefined;
         var n_draft: usize = self.spec.queryWideBypass(
@@ -1036,12 +1370,21 @@ pub const Qwen38NativeRunner = struct {
         );
         const used_bypass = (n_draft > 0);
         if (used_bypass) {
-            if (self.dspine) |ds| ds.sync();
-        } else if (if (self.spec.max_nodes > 0) self.dspine else null) |ds| {
+            if (self.drafter) |d| d.sync();
+        } else if (if (self.spec.max_nodes > 0) self.drafter else null) |d| {
             // 27B dense verification is bandwidth-bound up to L=8, so keep the
-            // full DSpine tree width instead of shrinking via AdaptiveDraftController.
+            // full drafter tree width instead of shrinking via AdaptiveDraftController.
             const round_nodes = self.spec.max_nodes;
-            var tree = try ds.draftTree(anchor_tok, round_nodes);
+            var lookup_toks: [15]u32 = undefined;
+            const lookup_n = self.spec.queryLookupChain(&lookup_toks);
+            var tree = try d.draftSlot0(
+                anchor_tok,
+                round_nodes,
+                @intCast(@max(base_pos, 0)),
+                sample_params,
+                round_seed,
+                lookup_toks[0..lookup_n],
+            );
             defer tree.deinit();
             n_draft = @min(tree.tokens.len, 7);
             for (0..n_draft) |i| {
@@ -1067,7 +1410,6 @@ pub const Qwen38NativeRunner = struct {
         var verify_ids: [16]u32 = undefined;
         var parents: [16]i32 = undefined;
         var positions: [16]i32 = undefined;
-        const base_pos: i32 = self.attn_states[0].offset + self.rope_delta;
         verify_ids[0] = anchor_tok;
         parents[0] = -1;
         positions[0] = base_pos;
@@ -1119,7 +1461,7 @@ pub const Qwen38NativeRunner = struct {
                 self.eng,
                 @intCast(L),
                 &key_pos,
-                p.rand.int(u64),
+                round_seed,
                 p.temperature,
                 eff_top_p,
                 eff_top_k,
@@ -1157,9 +1499,12 @@ pub const Qwen38NativeRunner = struct {
             }
         }
 
-        if (self.dspine) |ds| {
+        if (self.drafter) |d| {
+            if (!used_bypass) {
+                d.observeVerifyTree(sample_params != null, verify_ids[0..L], parents[0..L], pred_ids[0..L]);
+            }
             if (vout.tap_bf16) |tp| {
-                try ds.observeTap(tp, @intCast(L), accepted_path[0..acc_len]);
+                try d.observeTap(tp, @intCast(L), accepted_path[0..acc_len]);
             }
         }
         if (vout.gpu_committed == 0) {
@@ -1183,7 +1528,7 @@ pub const Qwen38NativeRunner = struct {
 
     pub fn releaseSlot(self: *Qwen38NativeRunner, slot: usize) void {
         q38_nv.qwen38_native_sync(self.eng);
-        if (self.dspine) |ds| ds.sync();
+        if (self.drafter) |d| d.sync();
         if (slot == 0) {
             self.reset() catch {};
         } else if (self.extra_slot) |es| {
@@ -1198,7 +1543,7 @@ pub const Qwen38NativeRunner = struct {
         }
         if (tokens.len == 0) return error.EmptyTokens;
         q38_nv.qwen38_native_sync(self.eng);
-        if (self.dspine) |ds| try ds.resetSlot(1);
+        if (self.drafter) |d| try d.resetSlot(1);
         const es = try self.ensureExtraSlot();
         es.clear();
 
@@ -1223,7 +1568,7 @@ pub const Qwen38NativeRunner = struct {
 
         var gdn_views: [MAX_GDN]q38_nv.Qwen38GdnStateView = undefined;
         var attn_views: [MAX_ATTN]q38_nv.Qwen38AttnStateView = undefined;
-        const tail_window_start: usize = run_tokens.len -| native_dspine.Qwen38NativeDSpine.ring_capacity;
+        const tail_window_start: usize = run_tokens.len -| Qwen38Drafter.ring_capacity;
         const max_chunk: usize = runtime_config.prefillChunkSize().chunk_tokens;
 
         var pos_off: usize = 0;
@@ -1238,7 +1583,7 @@ pub const Qwen38NativeRunner = struct {
             for (0..MAX_GDN) |gi| gdn_views[gi] = es.gdn_states[gi].toView();
             for (0..MAX_ATTN) |ai| attn_views[ai] = es.attn_states[ai].toView();
 
-            const want_taps = (self.dspine != null) and (pos_off + chunk_len > tail_window_start);
+            const want_taps = (self.drafter != null) and (pos_off + chunk_len > tail_window_start);
             const pinp: q38_nv.Qwen38PrefillInputs = .{
                 .token_ids = chunk.ptr,
                 .S = @intCast(chunk_len),
@@ -1252,22 +1597,22 @@ pub const Qwen38NativeRunner = struct {
             if (q38_nv.qwen38_native_prefill_chunk(self.eng, &pinp, &pout) != 0) {
                 return error.Qwen38NativePrefillFailed;
             }
-            if (self.dspine) |ds| {
+            if (self.drafter) |d| {
                 if (want_taps) {
                     if (pout.tap_bf16) |tp| {
                         var obs_off: usize = 0;
                         if (pos_off < tail_window_start) {
                             const skip = tail_window_start - pos_off;
-                            ds.advanceSkippedSlot(1, skip);
+                            d.advanceSkippedSlot(1, skip);
                             obs_off = skip;
                         }
                         if (obs_off < chunk_len) {
-                            try ds.observePrefillSlot(1, tp, @intCast(chunk_len), obs_off, chunk_len - obs_off);
-                            if (!is_last) ds.sync();
+                            try d.observePrefillSlot(1, tp, @intCast(chunk_len), obs_off, chunk_len - obs_off);
+                            if (!is_last) d.sync();
                         }
                     }
                 } else {
-                    ds.advanceSkippedSlot(1, chunk_len);
+                    d.advanceSkippedSlot(1, chunk_len);
                 }
             }
             for (&es.attn_states) |*s| s.offset += @intCast(chunk_len);
@@ -1342,15 +1687,9 @@ pub const Qwen38NativeRunner = struct {
             var n_draft: usize = es.spec.queryBypass(&draft_toks, &draft_pars);
             const used_bypass = (n_draft > 0);
             if (used_bypass) {
-                if (self.dspine) |ds| ds.sync();
-            } else if (if (es.spec.max_nodes > 0) self.dspine else null) |ds| {
-                var tree = try ds.draftSlot(1, anchors[0], es.spec.max_nodes);
-                defer tree.deinit();
-                n_draft = @min(tree.tokens.len, 7);
-                for (0..n_draft) |i| {
-                    draft_toks[i] = tree.tokens[i];
-                    draft_pars[i] = @intCast(tree.parents[i]);
-                }
+                if (self.drafter) |d| d.sync();
+            } else if (if (es.spec.max_nodes > 0) self.drafter else null) |d| {
+                n_draft = try d.draftSlot1(anchors[0], es.spec.max_nodes, &draft_toks, &draft_pars);
                 es.spec.graftDraftTree(&draft_toks, &draft_pars, &n_draft);
             }
             const L: usize = @min(1 + n_draft, 8);
@@ -1422,8 +1761,8 @@ pub const Qwen38NativeRunner = struct {
                 }
                 cur_row = next_row orelse break;
             }
-            if (self.dspine) |ds| {
-                if (vout.tap_bf16) |tp| try ds.observeTapSlot(1, tp, @intCast(L), accepted_path[0..acc_len]);
+            if (self.drafter) |d| {
+                if (vout.tap_bf16) |tp| try d.observeTapSlot(1, tp, @intCast(L), accepted_path[0..acc_len]);
             }
             if (q38_nv.qwen38_native_commit_tree(self.eng, &accepted_path, @intCast(acc_len), &gdn_views, &attn_views) != 0) {
                 return error.Qwen38NativeCommitFailed;
@@ -1457,21 +1796,31 @@ pub const Qwen38NativeRunner = struct {
             len_b = @min(len_b, total_budget - len_a);
         }
 
-        if (if (self.spec.max_nodes > 0) self.dspine else null) |ds| {
+        const seed_a: u64 = if (sample_params) |ps| (if (ps[idx0].temperature > 0.0) ps[idx0].rand.int(u64) else 0) else 0;
+        const seed_b: u64 = if (sample_params) |ps| (if (ps[idx1].temperature > 0.0) ps[idx1].rand.int(u64) else 0) else 0;
+        const temps_pair: [2]f32 = if (sample_params) |ps| .{ ps[idx0].temperature, ps[idx1].temperature } else .{ 0.0, 0.0 };
+        const top_ps_pair: [2]f32 = if (sample_params) |ps| .{
+            if (ps[idx0].top_p > 0.0 and ps[idx0].top_p <= 1.0) ps[idx0].top_p else 1.0,
+            if (ps[idx1].top_p > 0.0 and ps[idx1].top_p <= 1.0) ps[idx1].top_p else 1.0,
+        } else .{ 1.0, 1.0 };
+
+        if (if (self.spec.max_nodes > 0) self.drafter else null) |d| {
             if (!byp_a and !byp_b) {
-                var pair = try ds.draftPairJoint(anc_a, anc_b, total_budget);
-                defer pair.a.deinit();
-                defer pair.b.deinit();
-                len_a = @min(pair.a.tokens.len, max_per);
-                for (0..len_a) |i| {
-                    dt_a[i] = pair.a.tokens[i];
-                    dp_a[i] = @intCast(pair.a.parents[i]);
-                }
-                len_b = @min(pair.b.tokens.len, total_budget - len_a);
-                for (0..len_b) |i| {
-                    dt_b[i] = pair.b.tokens[i];
-                    dp_b[i] = @intCast(pair.b.parents[i]);
-                }
+                const pair_lens = try d.draftPairJoint(
+                    anc_a,
+                    anc_b,
+                    total_budget,
+                    max_per,
+                    temps_pair,
+                    top_ps_pair,
+                    .{ seed_a, seed_b },
+                    &dt_a,
+                    &dp_a,
+                    &dt_b,
+                    &dp_b,
+                );
+                len_a = pair_lens.len_a;
+                len_b = pair_lens.len_b;
                 const cap_a = len_a;
                 self.spec.graftDraftTree(&dt_a, &dp_a, &len_a);
                 len_a = @min(len_a, cap_a);
@@ -1480,7 +1829,8 @@ pub const Qwen38NativeRunner = struct {
                 len_b = @min(len_b, cap_b);
             } else if (!byp_a) {
                 const rem_a = @min(max_per, total_budget - len_b);
-                var ta = try ds.draftTree(anc_a, rem_a);
+                const p_a: ?generation.NativeSampleParams = if (sample_params) |ps| (if (ps[idx0].temperature > 0.0) ps[idx0] else null) else null;
+                var ta = try d.draftSlot0(anc_a, rem_a, @intCast(@max(self.attn_states[0].offset, 0)), p_a, seed_a, &.{});
                 defer ta.deinit();
                 len_a = @min(ta.tokens.len, rem_a);
                 for (0..len_a) |i| {
@@ -1491,17 +1841,11 @@ pub const Qwen38NativeRunner = struct {
                 len_a = @min(len_a, rem_a);
             } else if (!byp_b) {
                 const rem_b = @min(max_per, total_budget - len_a);
-                var tb = try ds.draftSlot(1, anc_b, rem_b);
-                defer tb.deinit();
-                len_b = @min(tb.tokens.len, rem_b);
-                for (0..len_b) |i| {
-                    dt_b[i] = tb.tokens[i];
-                    dp_b[i] = @intCast(tb.parents[i]);
-                }
+                len_b = @min(try d.draftSlot1(anc_b, rem_b, &dt_b, &dp_b), rem_b);
                 es.spec.graftDraftTree(&dt_b, &dp_b, &len_b);
                 len_b = @min(len_b, rem_b);
             } else {
-                ds.sync();
+                d.sync();
             }
         }
 
@@ -1590,8 +1934,8 @@ pub const Qwen38NativeRunner = struct {
                     @intCast(L_a),
                     @intCast(L_a + L_b),
                     &key_pos,
-                    pa.rand.int(u64),
-                    pb.rand.int(u64),
+                    seed_a,
+                    seed_b,
                     ref_p.temperature,
                     eff_top_p,
                     eff_top_k,
@@ -1643,9 +1987,9 @@ pub const Qwen38NativeRunner = struct {
             cur_b = next_r orelse break;
         }
 
-        if (self.dspine) |ds| {
+        if (self.drafter) |d| {
             if (vout.tap_bf16) |tp| {
-                try ds.observeTapPair(tp, @intCast(L_a + L_b), path_a[0..acc_a], path_b_global[0..acc_b]);
+                try d.observeTapPair(tp, @intCast(L_a + L_b), path_a[0..acc_a], path_b_global[0..acc_b]);
             }
         }
         if (q38_nv.qwen38_native_commit_tree_pair(
@@ -1674,15 +2018,15 @@ pub const Qwen38NativeRunner = struct {
     }
 
     fn findBestPrefix(self: *Qwen38NativeRunner, prompt: []const u32, allow_exact: bool) ?*const PrefixSnap {
-        const need_dspine = (self.dspine != null);
+        const need_drafter = (self.drafter != null);
         const pred = struct {
-            fn ok(want_dspine: bool, slot: *const PrefixSnap, is_exact: bool) bool {
+            fn ok(want_drafter: bool, slot: *const PrefixSnap, is_exact: bool) bool {
                 if (is_exact and !slot.has_next_tok) return false;
-                if (want_dspine and !slot.has_dspine) return false;
+                if (want_drafter and !slot.has_drafter) return false;
                 return true;
             }
         }.ok;
-        const idx = self.prefix_slots.findBestMatchFiltered(prompt, allow_exact, need_dspine, pred) orelse return null;
+        const idx = self.prefix_slots.findBestMatchFiltered(prompt, allow_exact, need_drafter, pred) orelse return null;
         self.prefix_slots.touch(idx);
         return &self.prefix_slots.slots[idx].?;
     }
@@ -1695,7 +2039,7 @@ pub const Qwen38NativeRunner = struct {
 
         if (self.prefix_slots.findExact(toks)) |idx| {
             const s = &self.prefix_slots.slots[idx].?;
-            if (self.dspine == null or s.has_dspine) {
+            if (self.drafter == null or s.has_drafter) {
                 if (next_tok) |nt| {
                     s.has_next_tok = true;
                     s.next_tok = nt;
@@ -1735,18 +2079,8 @@ pub const Qwen38NativeRunner = struct {
                 @memcpy(snap.attn_v[ai][hi * head_used .. (hi + 1) * head_used], vs[hi * head_cap .. hi * head_cap + head_used]);
             }
         }
-        if (self.dspine) |ds| {
-            ds.sync();
-            snap.has_dspine = true;
-            snap.dspine_fed = ds.ring_fed;
-            snap.dspine_write = ds.ring_write;
-            for (0..5) |li| {
-                const rb = ds.ring_k[li].nbytes();
-                snap.dspine_k[li] = try self.allocator.alloc(u8, rb);
-                snap.dspine_v[li] = try self.allocator.alloc(u8, rb);
-                @memcpy(snap.dspine_k[li], ds.ring_k[li].bytes());
-                @memcpy(snap.dspine_v[li], ds.ring_v[li].bytes());
-            }
+        if (self.drafter) |d| {
+            try d.captureRingToSnap(self.allocator, &snap);
         }
         _ = self.prefix_slots.put(self.allocator, snap);
     }
@@ -1772,19 +2106,8 @@ pub const Qwen38NativeRunner = struct {
             self.attn_states[ai].offset = snap.offset;
             self.attn_states[ai].state_epoch +%= 1;
         }
-        if (self.dspine) |ds| {
-            ds.sync();
-            if (snap.has_dspine) {
-                for (0..5) |li| {
-                    @memcpy(ds.ring_k[li].bytes(), snap.dspine_k[li]);
-                    @memcpy(ds.ring_v[li].bytes(), snap.dspine_v[li]);
-                }
-                ds.ring_fed = snap.dspine_fed;
-                ds.ring_write = snap.dspine_write;
-                ds.vocab_tier = 0;
-            } else {
-                ds.reset();
-            }
+        if (self.drafter) |d| {
+            try d.restoreRingFromSnap(snap);
         }
         self.active_tokens.clearRetainingCapacity();
         try self.active_tokens.appendSlice(self.allocator, snap.tokens);
@@ -1811,13 +2134,8 @@ pub const Qwen38NativeRunner = struct {
             es.attn_states[ai].offset = snap.offset;
             es.attn_states[ai].state_epoch +%= 1;
         }
-        if (self.dspine) |ds| {
-            ds.sync();
-            if (snap.has_dspine) {
-                try ds.restoreRingSlot1(&snap.dspine_k, &snap.dspine_v, snap.dspine_fed, snap.dspine_write);
-            } else {
-                try ds.resetSlot(1);
-            }
+        if (self.drafter) |d| {
+            try d.restoreRingSlot1FromSnap(snap);
         }
     }
 };

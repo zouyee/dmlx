@@ -102,17 +102,6 @@ pub const entries = [_]Entry{
         .required_files = &.{ "config.json", "model.safetensors" },
     },
     .{
-        .alias = "qwen3.8-27b-mtp-4bit",
-        .hf_repo = "mlx-community/Qwen3.8-27B-MTP-4bit",
-        .blurb = "Sequential MTP drafter for qwen3.8-27b-4bit speculative decoding",
-        .approx_size_gb = 1.0,
-        .min_ram_gb = 32,
-        .role = .mtp_drafter,
-        .companion = "qwen3.8-27b-4bit",
-        .dir_name = "Qwen3.8-27B-MTP-4bit",
-        .required_files = &.{ "config.json", "model.safetensors" },
-    },
-    .{
         .alias = "inkling-2-mini-4bit",
         .hf_repo = "mlx-community/Inkling-2-Mini-4bit",
         .blurb = "Inkling 2 Mini looped MoE, MLX 4-bit, DFlash2-capable",
@@ -482,7 +471,6 @@ pub fn effectiveDrafterAlias(allocator: std.mem.Allocator, entry: *const Entry) 
             defer allocator.free(pref);
             if (std.ascii.eqlIgnoreCase(pref, "none")) return null;
             if (std.ascii.eqlIgnoreCase(pref, "dflash2")) return "qwen3.8-27b-dflash2";
-            if (std.ascii.eqlIgnoreCase(pref, "mtp")) return "qwen3.8-27b-mtp-4bit";
             if (std.ascii.eqlIgnoreCase(pref, "dspine")) return "qwen3.8-27b-dspine";
         }
     }
@@ -700,4 +688,45 @@ test "catalog registers Qwen3.8 DSpine and DFlash2 drafters" {
     const g4_df2 = find("gemma-4-31b-it-dflash2") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(Role.mtp_drafter, g4_df2.role);
     try std.testing.expectEqualStrings("RedHatAI/gemma-4-31B-it-speculator.dflash2", g4_df2.hf_repo);
+
+    try std.testing.expect(find("qwen3.8-27b-mtp-4bit") == null);
+}
+
+test "every catalog drafter is wired in a native adapter" {
+    const alloc = std.testing.allocator;
+    const adapter_files = [_][]const u8{
+        "src/models/qwen4/adapter.zig",
+        "src/models/qwen38/adapter.zig",
+        "src/models/inkling2/adapter.zig",
+        "src/models/muse_glimmer/adapter.zig",
+        "src/models/gemma4/adapter.zig",
+        "src/models/qwen3_omni/adapter.zig",
+    };
+    var threaded = std.Io.Threaded.init(alloc, .{ .environ = .empty });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var sources: [adapter_files.len][]u8 = undefined;
+    var loaded: usize = 0;
+    defer for (sources[0..loaded]) |buf| alloc.free(buf);
+    for (adapter_files) |path| {
+        sources[loaded] = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(2 * 1024 * 1024));
+        loaded += 1;
+    }
+
+    for (&entries) |*e| {
+        if (e.role != .mtp_drafter) continue;
+        const comp_alias = e.companion orelse return error.DrafterMissingCompanion;
+        const comp = find(comp_alias) orelse return error.DrafterCompanionNotRegistered;
+        try std.testing.expectEqual(Role.chat_model, comp.role);
+
+        var wired = false;
+        for (sources[0..loaded]) |src| {
+            if (std.mem.indexOf(u8, src, e.alias) != null or std.mem.indexOf(u8, src, e.dir_name) != null) {
+                wired = true;
+                break;
+            }
+        }
+        try std.testing.expect(wired);
+    }
 }

@@ -31,7 +31,7 @@ dmlx doctor
 # 3. Download models (resumable, sha256-verified; lands in ~/.cache/dmlx/models)
 dmlx pull qwen3.8-27b-4bit                 # target model (plain chat)
 dmlx pull qwen3.8-27b-super-adapter-4bit   # agent-tuned variant (codex/pi recommended)
-dmlx pull qwen3.8-27b-mtp-4bit             # MTP drafter for speculative decode
+dmlx pull qwen3.8-27b-dspine               # DSpine drafter (or qwen3.8-27b-dflash2)
 
 # 4. Serve (OpenAI-compatible API on 127.0.0.1:8080)
 dmlx serve --model qwen3.8-27b-4bit --speculative-mtp 7 --port 8080
@@ -114,7 +114,7 @@ most one DeepSeek server instance.
 - Registered model aliases: `qwen3.8-27b-4bit`,
   `qwen3.8-27b-super-adapter-4bit` (agent workloads: merged pi/OpenCode/Hermes
   tool formats, ~1.5x faster agent wall clock in the 5-task codex suite),
-  `qwen3.8-27b-mtp-4bit`, `deepseek-v4-flash-4bit`. Aliases work anywhere
+  `qwen3.8-27b-dspine`, `qwen3.8-27b-dflash2`, `deepseek-v4-flash-4bit`. Aliases work anywhere
   `--model` takes a path.
 - `DMLX_MODEL_HOME` overrides the model cache directory.
 - Context length: the Qwen3.8 config declares 262,144 positions and dmlx

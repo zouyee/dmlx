@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const HostTensor = @import("../../host_tensor.zig").HostTensor;
+const catalog = @import("../../catalog.zig");
 const generation = @import("../../generation.zig");
 const smelt_config = @import("../common/smelt_config.zig");
 const spec_common = @import("../common/speculative_common.zig");
@@ -241,11 +242,40 @@ const Qwen38NativeOnlyAdapter = struct {
             return false;
         }
         self.runner.spec.setMaxNodes(depth);
-        if (spec_common.resolveDrafterDir(self.allocator, "DMLX_QWEN38_DSPINE_DIR", "qwen3.8-27b-dspine", "Qwen3.8-27B-DSpine-b16") catch null) |dir_owned| {
-            defer self.allocator.free(dir_owned);
-            self.runner.enableDSpine(dir_owned, depth) catch |err| {
-                std.log.warn("[qwen38_native] DSpine drafter load failed at {s}: {}", .{ dir_owned, err });
-            };
+        const pref = catalog.loadDrafterPref(self.allocator, "qwen3.8");
+        defer if (pref) |p| self.allocator.free(p);
+        const has_dspine_env = blk_e1: {
+            if (std.c.getenv("DMLX_QWEN38_DSPINE_DIR")) |v| break :blk_e1 std.mem.span(v).len > 0;
+            break :blk_e1 false;
+        };
+        const has_dflash2_env = blk_e2: {
+            if (std.c.getenv("DMLX_QWEN38_DFLASH2_DIR")) |v| break :blk_e2 std.mem.span(v).len > 0;
+            break :blk_e2 false;
+        };
+        const order = resolveDrafterOrder(pref, has_dspine_env, has_dflash2_env);
+        for (order) |choice| {
+            switch (choice) {
+                .dspine => {
+                    if (spec_common.resolveDrafterDir(self.allocator, "DMLX_QWEN38_DSPINE_DIR", "qwen3.8-27b-dspine", "Qwen3.8-27B-DSpine-b16") catch null) |dir_owned| {
+                        defer self.allocator.free(dir_owned);
+                        if (self.runner.enableDSpine(dir_owned, depth)) {
+                            return true;
+                        } else |err| {
+                            std.log.warn("[qwen38_native] DSpine drafter load failed at {s}: {}", .{ dir_owned, err });
+                        }
+                    }
+                },
+                .dflash2 => {
+                    if (spec_common.resolveDrafterDir(self.allocator, "DMLX_QWEN38_DFLASH2_DIR", "qwen3.8-27b-dflash2", "Qwen3.8-27B-DFlash2") catch null) |dir_owned| {
+                        defer self.allocator.free(dir_owned);
+                        if (self.runner.enableDFlash2(dir_owned, depth)) {
+                            return true;
+                        } else |err| {
+                            std.log.warn("[qwen38_native] DFlash2 drafter load failed at {s}: {}", .{ dir_owned, err });
+                        }
+                    }
+                },
+            }
         }
         return true;
     }
@@ -317,4 +347,28 @@ pub fn load(
         },
         .ptr = na,
     };
+}
+
+pub const DrafterChoice = enum {
+    dspine,
+    dflash2,
+};
+
+pub fn resolveDrafterOrder(pref: ?[]const u8, has_dspine_env: bool, has_dflash2_env: bool) []const DrafterChoice {
+    if (has_dflash2_env and !has_dspine_env) return &.{ .dflash2, .dspine };
+    if (has_dspine_env) return &.{ .dspine, .dflash2 };
+    if (pref) |p| {
+        if (std.ascii.eqlIgnoreCase(p, "none")) return &.{};
+        if (std.ascii.eqlIgnoreCase(p, "dflash2")) return &.{ .dflash2, .dspine };
+    }
+    return &.{ .dspine, .dflash2 };
+}
+
+test "resolveDrafterOrder honors env overrides, config pref, and dspine->dflash2 fallback" {
+    try std.testing.expectEqualSlices(DrafterChoice, &.{ .dspine, .dflash2 }, resolveDrafterOrder(null, false, false));
+    try std.testing.expectEqualSlices(DrafterChoice, &.{ .dspine, .dflash2 }, resolveDrafterOrder("dspine", false, false));
+    try std.testing.expectEqualSlices(DrafterChoice, &.{ .dflash2, .dspine }, resolveDrafterOrder("dflash2", false, false));
+    try std.testing.expectEqualSlices(DrafterChoice, &.{}, resolveDrafterOrder("none", false, false));
+    try std.testing.expectEqualSlices(DrafterChoice, &.{ .dflash2, .dspine }, resolveDrafterOrder("dspine", false, true));
+    try std.testing.expectEqualSlices(DrafterChoice, &.{ .dspine, .dflash2 }, resolveDrafterOrder("dflash2", true, false));
 }

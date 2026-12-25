@@ -21,7 +21,7 @@ Do not build from source. Use the release install:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/zouyee/dmlx/main/scripts/install.sh | bash
 dmlx doctor
-dmlx pull qwen3.8-27b-4bit && dmlx pull qwen3.8-27b-mtp-4bit
+dmlx pull qwen3.8-27b-4bit && dmlx pull qwen3.8-27b-dspine
 dmlx serve --model qwen3.8-27b-4bit --speculative-mtp 7 --port 8080
 ```
 

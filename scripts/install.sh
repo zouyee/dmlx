@@ -69,6 +69,6 @@ cat <<EOF
 Next steps:
   dmlx doctor                          # check hardware, Metal, models
   dmlx pull qwen3.8-27b-4bit           # download the flagship model
-  dmlx pull qwen3.8-27b-mtp-4bit       # MTP drafter (speculative decode)
+  dmlx pull qwen3.8-27b-dspine         # DSpine drafter (or qwen3.8-27b-dflash2)
   dmlx serve --model qwen3.8-27b-4bit --speculative-mtp 7 --port 8080
 EOF
