@@ -643,7 +643,7 @@ pub const Gemma4NativeRunner = struct {
 
     fn estimatePrefixSnapshotBytes(self: *const Gemma4NativeRunner, n_tokens: usize, has_logits: bool) usize {
         const text = &self.cfg.text;
-        const sl_cap: usize = text.sliding_window + 16;
+        const sl_cap: usize = text.sliding_window + 1280;
         const sl_rows: usize = @min(n_tokens, sl_cap);
         var total: usize = n_tokens * @sizeOf(u32);
         if (has_logits) total += text.vocab_size * @sizeOf(u16);

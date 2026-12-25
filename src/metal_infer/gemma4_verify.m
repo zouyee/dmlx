@@ -1733,7 +1733,11 @@ static BOOL g4_alloc_kv_slot(Gemma4NativeEngine *e, int32_t slot, NSMutableArray
     if (!arr) return NO;
     for (int32_t li = 0; li < e->num_layers; ++li) {
         const G4LayerBuf *lb = &e->layers[li];
-        const int32_t cap = lb->is_sliding ? e->sliding_window : e->kv_cap;
+        // Sliding-window ring buffer must hold `sliding_window` live history tokens plus
+        // the largest in-flight write batch (`G4_MAX_HALF` for prefill, >=16 for verify)
+        // simultaneously so writing a chunk or draft tree before attention never clobbers
+        // live slots inside the window.
+        const int32_t cap = lb->is_sliding ? (e->sliding_window + G4_MAX_HALF) : e->kv_cap;
         const DmlxKvFormat fmt = lb->is_sliding
             ? DMLX_KV_BF16
             : dmlx_kv_format_from_bits(e->full_attn_kv_bits, lb->head_dim);
