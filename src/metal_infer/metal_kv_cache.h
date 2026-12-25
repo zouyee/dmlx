@@ -755,6 +755,21 @@ static inline int dmlx_kv_hadamard_bank_sync_layer(
     return 1;
 }
 
+// Below 1024 cached KV positions, Hadamard Q8 sync + WHT overhead exceeds its
+// DRAM savings; stay on native BF16 SDPA and lazily catch up once old_kv_len >= 1024.
+#define DMLX_KV_HADAMARD_MIN_OLD_LEN 1024
+
+static inline int dmlx_kv_hadamard_should_use(
+    const DmlxKvHadamardBank *bank,
+    int32_t old_kv_len,
+    int32_t add_len
+) {
+    return (bank != NULL &&
+            bank->enabled &&
+            old_kv_len >= DMLX_KV_HADAMARD_MIN_OLD_LEN &&
+            old_kv_len + add_len <= bank->kv_cap) ? 1 : 0;
+}
+
 static inline void dmlx_kv_hadamard_bank_compact_layer(
     DmlxKvHadamardBank *bank,
     id<MTLComputeCommandEncoder> enc,

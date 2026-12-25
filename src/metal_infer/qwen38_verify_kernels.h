@@ -3363,27 +3363,33 @@ kernel void q38_add_rmsnorm_bf16(
     }
 }
 
-// Fused ANE FFN output join + residual add + optional next-layer RMSNorm (writes half for MPP GEMM).
+// Fused ANE FFN output join + optional GPU tail FFN channel sum + residual add
+// + optional next-layer RMSNorm (writes half for MPP GEMM).
 // Grid: (rows, 1, 1), TG: (256, 1, 1).
 kernel void q38_ane_join_add_rmsnorm(
-    const device half* y           [[buffer(0)]], // [5121, 1280] fp16
-    const device half* tx          [[buffer(1)]], // [1280] fp16
-    device bfloat16_t* h_io        [[buffer(2)]], // [rows, 5120] bf16
-    const device float* w          [[buffer(3)]], // [5120] f32 (ignored when do_norm == 0)
-    device half* normed_out        [[buffer(4)]], // [rows, 5120] half (ignored when do_norm == 0)
-    constant uint* params          [[buffer(5)]], // [eps_bits, do_norm]
-    uint tid                       [[thread_index_in_threadgroup]],
-    uint r                         [[threadgroup_position_in_grid]]
+    const device half* y              [[buffer(0)]], // [5121, y_stride] fp16
+    const device half* tx             [[buffer(1)]], // [y_stride] fp16
+    device bfloat16_t* h_io           [[buffer(2)]], // [rows, 5120] bf16
+    const device float* w             [[buffer(3)]], // [5120] f32 (ignored when do_norm == 0)
+    device half* normed_out           [[buffer(4)]], // [rows, 5120] half (ignored when do_norm == 0)
+    constant uint* params             [[buffer(5)]], // [eps_bits, do_norm, has_gpu_ffn, y_stride]
+    const device bfloat16_t* gpu_ffn  [[buffer(6)]], // [rows, 5120] bf16 (when has_gpu_ffn != 0)
+    uint tid                          [[thread_index_in_threadgroup]],
+    uint r                            [[threadgroup_position_in_grid]]
 ) {
     const float eps = as_type<float>(params[0]);
     const uint do_norm = params[1];
-    const float scale = float(y[5120u * 1280u + r]) * float(tx[r]);
+    const uint has_gpu = params[2];
+    const size_t y_stride = (size_t)(params[3] ? params[3] : 1280u);
+    const float scale = float(y[5120u * y_stride + r]) * float(tx[r]);
     const size_t row_base = (size_t)r * 5120u;
     float vals[20];
     float local = 0.0f;
     for (uint j = 0u; j < 20u; ++j) {
         const uint col = tid + 256u * j;
-        const float bv = float(bfloat16_t(float(y[(size_t)col * 1280u + r]) * scale));
+        const float raw = float(y[(size_t)col * y_stride + r]) * scale +
+                          (has_gpu ? float(gpu_ffn[row_base + col]) : 0.0f);
+        const float bv = float(bfloat16_t(raw));
         const bfloat16_t rv = bfloat16_t(float(h_io[row_base + col]) + bv);
         h_io[row_base + col] = rv;
         const float fv = float(rv);
@@ -3663,116 +3669,6 @@ kernel void q38_sdpa_verify_q8(
     out[(l * 24u + qh) * 256u + tid] = half(bfloat16_t(av * (1.0f / (1.0f + exp(-gv)))));
 }
 
-)MSL";
-
-static const char *QWEN38_MPP_MSL = R"MSL(
-#include <metal_stdlib>
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-using namespace metal;
-using namespace mpp::tensor_ops;
-
-struct MppQ4Params { uint M, K, N; };
-
-// Zero-repack Q4 -> threadgroup half Bs[64*64] (8 KB) + Metal 4.0 matmul2d (6.0 TFLOPS on M4 Pro).
-// A must be padded with at least 64 extra rows to keep tA.slice<64, 64> in-bounds on tail tiles.
-kernel void q38_qmm_mpp_bm64_bn64(
-    device const half *A         [[buffer(0)]],
-    device const uint *w_q       [[buffer(1)]],
-    device const bfloat *scales  [[buffer(2)]],
-    device const bfloat *biases  [[buffer(3)]],
-    device bfloat *Y             [[buffer(4)]],
-    constant MppQ4Params &p      [[buffer(5)]],
-    uint2 tgid                   [[threadgroup_position_in_grid]],
-    uint tid                     [[thread_index_in_threadgroup]]
-) {
-    constexpr int BM = 64, BN = 64, BK = 64;
-    const uint m0 = tgid.y * BM, n0 = tgid.x * BN, K = p.K;
-    const uint G = K / 64u, KW = K / 8u;
-
-    threadgroup half Bs[2][BN * BK];
-
-    auto tA = tensor(const_cast<device half *>(A + (size_t)m0 * K),
-                     dextents<int, 2>{int(K), BM}, array<int, 2>{1, int(K)});
-    auto tB0 = tensor(Bs[0], dextents<int, 2>{BK, BN}, array<int, 2>{1, BK});
-    auto tB1 = tensor(Bs[1], dextents<int, 2>{BK, BN}, array<int, 2>{1, BK});
-
-    constexpr auto desc = matmul2d_descriptor(
-        BM, BN, BK, false, true, false,
-        matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc, execution_simdgroups<4>> op;
-
-    auto a0 = tA.slice<BK, BM>(0, 0);
-    auto acc = op.get_destination_cooperative_tensor<decltype(a0), decltype(tB0), float>();
-    #pragma unroll
-    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
-
-    const uint r = tid >> 1;
-    const uint c = (tid & 1u) * 32u;
-    const uint n_row = n0 + r;
-    const bool n_ok = n_row < p.N;
-    device const uint *wr_base = w_q + (size_t)n_row * KW + (c >> 3);
-    device const bfloat *sc_base = scales + (size_t)n_row * G;
-    device const bfloat *bi_base = biases + (size_t)n_row * G;
-    threadgroup half4 *bd0 = (threadgroup half4 *)(Bs[0] + r * BK + c);
-    threadgroup half4 *bd1 = (threadgroup half4 *)(Bs[1] + r * BK + c);
-
-    // Preload g = 0 into Bs[0]
-    if (n_ok) {
-        const uint4 wv = *((device const uint4 *)(wr_base));
-        const half sc = half(sc_base[0]);
-        const half bi = half(bi_base[0]);
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const uint w = wv[i];
-            const half4 lo = half4(half(w & 15u), half((w >> 4) & 15u), half((w >> 8) & 15u), half((w >> 12) & 15u));
-            const half4 hi = half4(half((w >> 16) & 15u), half((w >> 20) & 15u), half((w >> 24) & 15u), half((w >> 28) & 15u));
-            bd0[2 * i + 0] = fma(lo, sc, bi);
-            bd0[2 * i + 1] = fma(hi, sc, bi);
-        }
-    } else {
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) bd0[i] = half4(0.0h);
-    }
-
-    for (uint g = 0; g < G; ++g) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint gn = g + 1u;
-        if (gn < G) {
-            threadgroup half4 *bd_nxt = (gn & 1u) ? bd1 : bd0;
-            if (n_ok) {
-                const uint4 wv = *((device const uint4 *)(wr_base + gn * 8u));
-                const half sc = half(sc_base[gn]);
-                const half bi = half(bi_base[gn]);
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const uint w = wv[i];
-                    const half4 lo = half4(half(w & 15u), half((w >> 4) & 15u), half((w >> 8) & 15u), half((w >> 12) & 15u));
-                    const half4 hi = half4(half((w >> 16) & 15u), half((w >> 20) & 15u), half((w >> 24) & 15u), half((w >> 28) & 15u));
-                    bd_nxt[2 * i + 0] = fma(lo, sc, bi);
-                    bd_nxt[2 * i + 1] = fma(hi, sc, bi);
-                }
-            } else {
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) bd_nxt[i] = half4(0.0h);
-            }
-        }
-        auto sa = tA.slice<BK, BM>(int(g * 64u), 0);
-        if (g & 1u) {
-            op.run(sa, tB1, acc);
-        } else {
-            op.run(sa, tB0, acc);
-        }
-    }
-
-    #pragma unroll
-    for (ushort i = 0; i < acc.get_capacity(); ++i) {
-        if (!acc.is_valid_element(i)) continue;
-        auto idx = acc.get_multidimensional_index(i);
-        const uint rm = m0 + idx[1], cn = n0 + idx[0];
-        if (rm < p.M && cn < p.N) Y[(size_t)rm * p.N + cn] = bfloat(acc[i]);
-    }
-}
-
 // Single-CB GPU-chained greedy accept + conv/KV commit (eliminates verify->commit host gap)
 kernel void q38_tree_accept_gpu(
     const device int* argmax_ids      [[buffer(0)]],
@@ -3864,6 +3760,134 @@ kernel void q38_attn_kv_compact_gpu(
             k_slab[(h * cap + dst_row) * D + d] = k_slab[(h * cap + src_row) * D + d];
             v_slab[(h * cap + dst_row) * D + d] = v_slab[(h * cap + src_row) * D + d];
         }
+    }
+}
+
+)MSL";
+
+static const char *QWEN38_MPP_MSL = R"MSL(
+#include <metal_stdlib>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+struct MppQ4Params { uint M, K, N; };
+
+// Zero-repack Q4 -> threadgroup half Bs[64*64] (8 KB) + Metal 4.0 matmul2d (6.0 TFLOPS on M4 Pro).
+// A must be padded with at least 64 extra rows to keep tA.slice<64, 64> in-bounds on tail tiles.
+kernel void q38_qmm_mpp_bm64_bn64(
+    device const half *A         [[buffer(0)]],
+    device const uint *w_q       [[buffer(1)]],
+    device const bfloat *scales  [[buffer(2)]],
+    device const bfloat *biases  [[buffer(3)]],
+    device bfloat *Y             [[buffer(4)]],
+    constant MppQ4Params &p      [[buffer(5)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]]
+) {
+    constexpr int BM = 64, BN = 64, BK = 64;
+    const uint m0 = tgid.y * BM, n0 = tgid.x * BN, K = p.K;
+    const uint G = K / 64u, KW = K / 8u;
+
+    threadgroup half Bs[2][BN * BK];
+
+    auto tA = tensor(const_cast<device half *>(A + (size_t)m0 * K),
+                     dextents<int, 2>{int(K), BM}, array<int, 2>{1, int(K)});
+    auto tB0 = tensor(Bs[0], dextents<int, 2>{BK, BN}, array<int, 2>{1, BK});
+    auto tB1 = tensor(Bs[1], dextents<int, 2>{BK, BN}, array<int, 2>{1, BK});
+
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, BK, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto a0 = tA.slice<BK, BM>(0, 0);
+    auto acc = op.get_destination_cooperative_tensor<decltype(a0), decltype(tB0), float>();
+    #pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+
+    const uint r = tid >> 1;
+    const uint c = (tid & 1u) * 32u;
+    const uint n_row = n0 + r;
+    const bool n_ok = n_row < p.N;
+    device const uint *wr_base = w_q + (size_t)n_row * KW + (c >> 3);
+    device const bfloat *sc_base = scales + (size_t)n_row * G;
+    device const bfloat *bi_base = biases + (size_t)n_row * G;
+    threadgroup half4 *bd0 = (threadgroup half4 *)(Bs[0] + r * BK + c);
+    threadgroup half4 *bd1 = (threadgroup half4 *)(Bs[1] + r * BK + c);
+
+    // Preload g = 0 into Bs[0] using branchless half2 nibble unpack
+    if (n_ok) {
+        const uint4 wv = *((device const uint4 *)(wr_base));
+        const half2 sc2 = half2(half(sc_base[0]));
+        const half2 bi2 = half2(half(bi_base[0]));
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint w = wv[i];
+            const uint p0 = (w & 0x000Fu) | ((w << 12) & 0x000F0000u) | 0x64006400u;
+            const uint w1 = w >> 8;
+            const uint p1 = (w1 & 0x000Fu) | ((w1 << 12) & 0x000F0000u) | 0x64006400u;
+            const uint w2 = w >> 16;
+            const uint p2 = (w2 & 0x000Fu) | ((w2 << 12) & 0x000F0000u) | 0x64006400u;
+            const uint w3 = w >> 24;
+            const uint p3 = (w3 & 0x000Fu) | ((w3 << 12) & 0x000F0000u) | 0x64006400u;
+            bd0[2 * i + 0] = half4(
+                fma(as_type<half2>(p0) - half2(1024.0h), sc2, bi2),
+                fma(as_type<half2>(p1) - half2(1024.0h), sc2, bi2));
+            bd0[2 * i + 1] = half4(
+                fma(as_type<half2>(p2) - half2(1024.0h), sc2, bi2),
+                fma(as_type<half2>(p3) - half2(1024.0h), sc2, bi2));
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) bd0[i] = half4(0.0h);
+    }
+
+    for (uint g = 0; g < G; ++g) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint gn = g + 1u;
+        if (gn < G) {
+            threadgroup half4 *bd_nxt = (gn & 1u) ? bd1 : bd0;
+            if (n_ok) {
+                const uint4 wv = *((device const uint4 *)(wr_base + gn * 8u));
+                const half2 sc2 = half2(half(sc_base[gn]));
+                const half2 bi2 = half2(half(bi_base[gn]));
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint w = wv[i];
+                    const uint p0 = (w & 0x000Fu) | ((w << 12) & 0x000F0000u) | 0x64006400u;
+                    const uint w1 = w >> 8;
+                    const uint p1 = (w1 & 0x000Fu) | ((w1 << 12) & 0x000F0000u) | 0x64006400u;
+                    const uint w2 = w >> 16;
+                    const uint p2 = (w2 & 0x000Fu) | ((w2 << 12) & 0x000F0000u) | 0x64006400u;
+                    const uint w3 = w >> 24;
+                    const uint p3 = (w3 & 0x000Fu) | ((w3 << 12) & 0x000F0000u) | 0x64006400u;
+                    bd_nxt[2 * i + 0] = half4(
+                        fma(as_type<half2>(p0) - half2(1024.0h), sc2, bi2),
+                        fma(as_type<half2>(p1) - half2(1024.0h), sc2, bi2));
+                    bd_nxt[2 * i + 1] = half4(
+                        fma(as_type<half2>(p2) - half2(1024.0h), sc2, bi2),
+                        fma(as_type<half2>(p3) - half2(1024.0h), sc2, bi2));
+                }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) bd_nxt[i] = half4(0.0h);
+            }
+        }
+        auto sa = tA.slice<BK, BM>(int(g * 64u), 0);
+        if (g & 1u) {
+            op.run(sa, tB1, acc);
+        } else {
+            op.run(sa, tB0, acc);
+        }
+    }
+
+    #pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto idx = acc.get_multidimensional_index(i);
+        const uint rm = m0 + idx[1], cn = n0 + idx[0];
+        if (rm < p.M && cn < p.N) Y[(size_t)rm * p.N + cn] = bfloat(acc[i]);
     }
 }
 )MSL";

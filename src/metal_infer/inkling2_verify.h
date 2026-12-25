@@ -165,10 +165,16 @@ typedef struct {
 typedef struct {
     const uint32_t *token_ids; // [L]
     const int32_t *parents;    // [L], parents[0] == -1
-    int32_t L;                 // 1..8
+    int32_t L;                 // 1..16
     int32_t compute_argmax;    // 1 = compute greedy argmax[L] inside same CB
     const Ink2VisitStateView *visits; // [48] in logical visit order
-    int32_t gpu_commit_cap_out; // >0 with compute_argmax=1 => fuse GPU accept + conv/KV commit
+    int32_t gpu_commit_cap_out; // >0 with (compute_argmax=1 or sample_temp>0) => fuse GPU accept + conv/KV commit
+    float sample_temp;         // >0 => run GPU Top-K + Top-P + Keyed Gumbel-Max inside verify CB into argmax_ids[L]
+    int32_t sample_top_k;      // 1..32 (<=0 or >32 clamps to 32)
+    float sample_top_p;        // (0, 1]
+    uint64_t sample_seed;      // coupled round seed matching DFlash2 draftTreeSampled
+    int32_t sample_base_pos;   // anchor position; row r uses sample_base_pos + depth[r]
+    const void *reject_rows;   // optional DmlxRejectRow[L] for recursive rejection sampling without replacement
 } Ink2VerifyInputs;
 
 typedef struct {

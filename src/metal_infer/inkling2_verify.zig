@@ -157,6 +157,12 @@ pub const Ink2VerifyInputs = extern struct {
     compute_argmax: i32,
     visits: [*]const Ink2VisitStateView,
     gpu_commit_cap_out: i32 = 0,
+    sample_temp: f32 = 0.0,
+    sample_top_k: i32 = 0,
+    sample_top_p: f32 = 1.0,
+    sample_seed: u64 = 0,
+    sample_base_pos: i32 = 0,
+    reject_rows: ?*const anyopaque = null,
 };
 
 pub const Ink2VerifyOutputs = extern struct {

@@ -21,6 +21,7 @@ const state_mod = @import("native_state.zig");
 const ple_mod = @import("ple.zig");
 const df2_mod = @import("native_dflash2.zig");
 const native_spec = @import("../common/native_speculative.zig");
+const draft_tree = @import("../common/draft_tree.zig");
 const generation = @import("../../generation.zig");
 const expert_residency = @import("../common/expert_residency.zig");
 const prefix_mod = @import("native_prefix.zig");
@@ -243,6 +244,18 @@ pub const Qwen4NativeRunner = struct {
         if (self.ane_inited) {
             qwen4_nv.qwen4_native_attach_ane(self.eng, self.ane_qkvz, self.ane_out, self.ane_sh);
         }
+        // Qwen4's S=8 MoE verify tile has low marginal per-row cost and switches between
+        // FP32 QMV (cnt<=2) and BF16 MMA (cnt>=3) by routed expert count. Keeping greedy
+        // drafting on the static block_size=8 defaults (use_cal=false, tau=1.5, unpruned
+        // 7-node tree) preserves strict greedy determinism (SELF=True) across repeated
+        // requests while maximizing prose, code, and batch2 throughput; sampled decode
+        // (T > 0) still uses online logistic calibration.
+        df2.setVerifyCostModel(.{
+            .use_cal = false,
+            .online_greedy = false,
+            .greedy_prune = false,
+            .reject_prune = false,
+        });
         self.df2 = df2;
         self.max_draft_nodes = @min(@max(max_draft, 1), 7);
         self.spec.setMaxNodes(self.max_draft_nodes);
@@ -758,6 +771,9 @@ pub const Qwen4NativeRunner = struct {
         self.flushPendingPrefixSave();
 
         const round_seed: u64 = if (sample_params) |p| p.rand.int(u64) else 0;
+        const use_reject: bool = (sample_params != null and std.c.getenv("DMLX_DISABLE_REJECT_SAMPLE") == null);
+        var reject_rows = [_]draft_tree.DmlxRejectRow{.{}} ** 16;
+        var has_reject_rows = false;
         var draft_toks: [15]u32 = undefined;
         var draft_pars: [15]i32 = undefined;
         var n_draft: usize = self.spec.queryWideBypass(
@@ -791,14 +807,31 @@ pub const Qwen4NativeRunner = struct {
             const round_nodes: usize = 7;
             const cur_pos: i32 = if (self.states.full.len > 0) self.states.full[0].offset else 0;
             const max_ch: usize = if (cur_pos < 2048) 4 else 2;
-            const draft_temp: f32 = if (sample_params) |p| p.temperature else 0.0;
-            const draft_top_p: f32 = if (sample_params) |p| (if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0) else 1.0;
-            var tree = try df2.draftTreeSampled(anchor_tok, round_nodes, max_ch, @intCast(cur_pos), draft_temp, draft_top_p, round_seed);
-            defer tree.deinit();
-            n_draft = @min(tree.tokens.len, 7);
-            for (0..n_draft) |i| {
-                draft_toks[i] = tree.tokens[i];
-                draft_pars[i] = tree.parents[i];
+            var lookup_toks: [15]u32 = undefined;
+            const lookup_n = self.spec.queryLookupChain(&lookup_toks);
+            const lookup_slice = lookup_toks[0..lookup_n];
+            if (use_reject) {
+                const p = sample_params.?;
+                const rej_top_p: f32 = if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0;
+                var rt_res = try df2.draftTreeRejectWithChain(anchor_tok, round_nodes, max_ch, @intCast(cur_pos), p.temperature, rej_top_p, round_seed, lookup_slice);
+                defer rt_res.deinit();
+                n_draft = @min(rt_res.tree.tokens.len, 7);
+                for (0..n_draft) |i| {
+                    draft_toks[i] = rt_res.tree.tokens[i];
+                    draft_pars[i] = rt_res.tree.parents[i];
+                }
+                reject_rows = rt_res.reject_rows;
+                has_reject_rows = true;
+            } else {
+                const draft_temp: f32 = if (sample_params) |p| p.temperature else 0.0;
+                const draft_top_p: f32 = if (sample_params) |p| (if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0) else 1.0;
+                var tree = try df2.draftTreeSampledWithChain(anchor_tok, round_nodes, max_ch, @intCast(cur_pos), draft_temp, draft_top_p, round_seed, lookup_slice);
+                defer tree.deinit();
+                n_draft = @min(tree.tokens.len, 7);
+                for (0..n_draft) |i| {
+                    draft_toks[i] = tree.tokens[i];
+                    draft_pars[i] = tree.parents[i];
+                }
             }
         }
 
@@ -934,7 +967,11 @@ pub const Qwen4NativeRunner = struct {
             for (0..L) |r| pos_u32[r] = @intCast(@max(positions[r], 0));
             const eff_top_k: i32 = if (p.top_k > 0 and p.top_k <= 64) @intCast(p.top_k) else 64;
             const eff_top_p: f32 = if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0;
-            if (qwen4_nv.qwen4_native_sample_lm_head(
+            if (use_reject and !has_reject_rows and used_bypass) {
+                reject_rows = draft_tree.buildBypassRejectRows(verify_ids[0..L], round_seed);
+                has_reject_rows = true;
+            }
+            if (qwen4_nv.qwen4_native_sample_lm_head_reject(
                 self.eng,
                 @intCast(L),
                 p.temperature,
@@ -942,6 +979,7 @@ pub const Qwen4NativeRunner = struct {
                 eff_top_k,
                 round_seed,
                 &pos_u32,
+                if (has_reject_rows) @ptrCast(&reject_rows) else null,
                 &pred_ids,
             ) != 0) return error.Qwen4NativeVerifyFailed;
             if (qwen4_nv.qwen4_native_last_gpu_commit(self.eng, &vout.acc_len, &vout.accepted_path) != 0) {
@@ -994,6 +1032,9 @@ pub const Qwen4NativeRunner = struct {
         // Kick async DFlash2 tap observe immediately so df2->queue overlaps with
         // CPU PLE/QSA bookkeeping (and commit_tree when not GPU-chained).
         if (self.df2) |df2| {
+            if (!used_bypass) {
+                df2.observeVerifyTree(sample_params != null, verify_ids[0..L], row_parent[0..L], pred_ids[0..L]);
+            }
             if (vout.tap_bf16) |tap_ptr| {
                 try df2.observeTap(tap_ptr, @intCast(L), accepted_path[0..acc_len]);
             }
@@ -1486,7 +1527,38 @@ pub const Qwen4NativeRunner = struct {
         }
 
         if (self.df2) |df2| {
-            if (n_df2 > 0) {
+            const use_pair_joint = (B == 2 and n_df2 == 2 and std.c.getenv("DMLX_Q4_PAIR_JOINT") != null);
+            if (use_pair_joint) {
+                const b2_budget: usize = blk_bud: {
+                    if (std.c.getenv("DMLX_Q4_B2_BUDGET")) |raw| {
+                        if (std.fmt.parseInt(usize, std.mem.span(raw), 10)) |v| {
+                            break :blk_bud @max(@as(usize, 2), @min(v, 10));
+                        } else |_| {}
+                    }
+                    break :blk_bud 6;
+                };
+                var pair_toks: [2][7]u32 = undefined;
+                var pair_pars: [2][7]i32 = undefined;
+                var pair_lens: [2]usize = .{ 0, 0 };
+                try df2.draftPairJoint(
+                    .{ need_df2_slots[0], need_df2_slots[1] },
+                    .{ need_df2_anchors[0], need_df2_anchors[1] },
+                    b2_budget,
+                    4,
+                    .{ 0.0, 0.0 },
+                    .{ 1.0, 1.0 },
+                    .{ 0, 0 },
+                    &pair_toks,
+                    &pair_pars,
+                    &pair_lens,
+                );
+                for (0..2) |k| {
+                    const bi = need_df2_idx[k];
+                    draft_toks[bi] = pair_toks[k];
+                    draft_pars[bi] = pair_pars[k];
+                    draft_lens[bi] = pair_lens[k];
+                }
+            } else if (n_df2 > 0) {
                 var df2_out_toks: [4][7]u32 = undefined;
                 var df2_out_pars: [4][7]i32 = undefined;
                 var df2_out_lens: [4]usize = .{0} ** 4;

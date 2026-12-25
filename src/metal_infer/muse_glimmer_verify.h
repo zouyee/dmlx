@@ -203,6 +203,67 @@ int muse_glimmer_native_verify_pair(
     int32_t *out_argmax_b
 );
 
+/// Branched speculative tree verify (`1 <= L <= 16`, `parents[0] == -1`).
+/// When `sample_temp <= 0`, computes greedy argmax on GPU; when `sample_temp > 0`,
+/// computes exact GPU Top-K/Top-P Keyed Gumbel-Max sampled token IDs (64B readback).
+int muse_glimmer_native_verify_tree(
+    MuseGlimmerNativeEngine *eng,
+    const uint32_t *token_ids,
+    const int32_t *parents,
+    int32_t L,
+    int32_t start_pos,
+    int32_t *out_tokens,
+    float sample_temp,
+    int32_t sample_top_k,
+    float sample_top_p,
+    uint64_t sample_seed
+);
+
+int muse_glimmer_native_verify_tree_reject(
+    MuseGlimmerNativeEngine *eng,
+    const uint32_t *token_ids,
+    const int32_t *parents,
+    int32_t L,
+    int32_t start_pos,
+    int32_t *out_tokens,
+    float sample_temp,
+    int32_t sample_top_k,
+    float sample_top_p,
+    uint64_t sample_seed,
+    const void *reject_rows
+);
+
+/// 2-slot weight-shared branched tree verify (`n_a + n_b <= 16`) in ONE Metal CB.
+int muse_glimmer_native_verify_pair_trees(
+    MuseGlimmerNativeEngine *eng,
+    const uint32_t *ids_a,
+    const int32_t *parents_a,
+    int32_t n_a,
+    int32_t pos_a,
+    const uint32_t *ids_b,
+    const int32_t *parents_b,
+    int32_t n_b,
+    int32_t pos_b,
+    int32_t *out_a,
+    int32_t *out_b,
+    float sample_temp,
+    int32_t sample_top_k,
+    float sample_top_p,
+    uint64_t seed_a,
+    uint64_t seed_b
+);
+
+/// Compact accepted branched tree KV entries on `slot` (`0` or `1`) from
+/// `start_pos + accepted_path[i]` into contiguous `start_pos + i`.
+/// No-op when `accepted_path[i] == i` for all `i`.
+int muse_glimmer_native_commit_tree_slot(
+    MuseGlimmerNativeEngine *eng,
+    int32_t slot,
+    int32_t start_pos,
+    const int32_t *accepted_path,
+    int32_t acc_len
+);
+
 typedef struct MuseKvSnapshot MuseKvSnapshot;
 
 /// Capture a compact host-memory KV snapshot of `slot` (`0` or `1`) at `valid_len`

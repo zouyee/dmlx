@@ -212,6 +212,7 @@ static int wrap_ple(id<MTLDevice> dev, const Qwen4PleDesc *v, Q4PleBuf *out, NSM
     id<MTLComputePipelineState> p_lm_logits_m16;
     id<MTLComputePipelineState> p_sample_topk_s1;
     id<MTLComputePipelineState> p_sample_topk_s2;
+    id<MTLComputePipelineState> p_sample_topk_s2_reject;
 
     id<MTLComputePipelineState> p_qmm_tile16;
     id<MTLComputePipelineState> p_qmm_tile32;
@@ -434,6 +435,19 @@ static void enc_qmm_prefill(
         [enc dispatchThreadgroups:MTLSizeMake((N + 15u) / 16u, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;
+    }
+    if (M >= 9u && M <= 16u && e->prefill_gemm != NULL && ((uint32_t)q4->k & 127u) == 0u) {
+        if (dmlx_prefill_gemm_encode_q4_g64(
+                e->prefill_gemm,
+                (__bridge void *)enc,
+                (__bridge void *)x_buf, (size_t)x_off,
+                (__bridge void *)q4->w.buf, (size_t)q4->w.offset,
+                (__bridge void *)q4->scales.buf, (size_t)q4->scales.offset,
+                (__bridge void *)q4->biases.buf, (size_t)q4->biases.offset,
+                (__bridge void *)out_buf, 0,
+                M, (uint32_t)q4->n, (uint32_t)q4->k, 0) == 0) {
+            return;
+        }
     }
     if (M <= 8u) {
         enc_sg8(enc, e->p_sg8_qmm, x_buf, x_off, q4, out_buf, M);
@@ -749,6 +763,7 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
         e->p_lm_logits_m16 = make_pso(dev, lib, @"q4_lm_head_logits_m16");
         e->p_sample_topk_s1 = make_pso(dev, lib, @"dmlx_sample_topk64_s1");
         e->p_sample_topk_s2 = make_pso(dev, lib, @"dmlx_sample_topk64_s2_keyed");
+        e->p_sample_topk_s2_reject = make_pso(dev, lib, @"dmlx_sample_topk64_s2_reject");
         e->p_qmm_tile16 = make_pso(dev, lib, @"q4_qmm_tile16");
         e->p_qmm_tile32 = make_pso(dev, lib, @"q4_qmm_tile32");
         e->p_qmm_tile40 = make_pso(dev, lib, @"q4_qmm_tile40");
@@ -1145,7 +1160,12 @@ int qwen4_native_verify_tree(
         memcpy([e->b_dfs_tape contents], inp->dfs_tape, (size_t)inp->dfs_len * sizeof(int32_t));
         memcpy([e->b_positions contents], inp->positions, (size_t)S * sizeof(int32_t));
         memcpy([e->b_row_parent contents], inp->row_parent, (size_t)S * sizeof(int32_t));
+        // Single-CB GPU-chained accept + commit eliminates host-side commit round-trip
+        // (+11-19 tok/s on Qwen4 decode); opt out via DMLX_Q4_DISABLE_GPU_COMMIT=1.
+        static int q4_enable_gpu_commit = -1;
+        if (q4_enable_gpu_commit < 0) q4_enable_gpu_commit = (getenv("DMLX_Q4_DISABLE_GPU_COMMIT") != NULL) ? 0 : 1;
         const BOOL can_gpu_commit = (
+            q4_enable_gpu_commit &&
             inp->verify_ids != NULL &&
             inp->cap_out > 0 &&
             S <= 16u &&
@@ -1611,7 +1631,7 @@ int qwen4_native_verify_tree(
                     inp->full_states[fi].qsa_n_complete <= 16384 &&
                     inp->full_states[fi].qsa_block_topk > 0 &&
                     inp->full_states[fi].qsa_block_topk <= 512);
-                const bool use_q8 = e->kv_q8.enabled && !qsa_active && old_kv >= 1024u && ((int32_t)(old_kv + S) <= e->kv_q8.kv_cap);
+                const bool use_q8 = !qsa_active && dmlx_kv_hadamard_should_use(&e->kv_q8, (int32_t)old_kv, (int32_t)S);
 
                 if (use_q8) {
                     dmlx_kv_hadamard_bank_sync_layer(&e->kv_q8, enc, NULL, fi,
@@ -1835,14 +1855,14 @@ int qwen4_native_verify_tree(
                 [enc setBuffer:lb->router_w_t.buf offset:lb->router_w_t.offset atIndex:1];
                 [enc setBuffer:e->b_router_logits offset:0 atIndex:2];
                 [enc setBytes:&S length:sizeof(uint32_t) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(32, (S + 15u) >> 4u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(16, (S + 15u) >> 4u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 [enc setComputePipelineState:e->p_router_gemm];
                 [enc setBuffer:e->b_mixed offset:0 atIndex:0];
                 [enc setBuffer:lb->router_w_t.buf offset:lb->router_w_t.offset atIndex:1];
                 [enc setBuffer:e->b_router_logits offset:0 atIndex:2];
                 [enc setBytes:&S length:sizeof(uint32_t) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(32, (S + 7u) >> 3u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(16, (S + 7u) >> 3u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
 
             enc_qmm_prefill(e, enc, e->b_mixed, 0, &lb->sh_gate_up, e->b_sh_gu, S);
@@ -2179,14 +2199,14 @@ int qwen4_native_verify_tree(
                 if (e->kv_q8.enabled) {
                     if (is_seq) {
                         for (int fi_q = 0; fi_q < e->num_full; ++fi_q) {
-                            if (!full_is_paged[fi_q] && inp->full_states[fi_q].old_kv_len >= 1024 && inp->full_states[fi_q].old_kv_len + (int32_t)al <= e->kv_q8.kv_cap) {
+                            if (!full_is_paged[fi_q] && dmlx_kv_hadamard_should_use(&e->kv_q8, inp->full_states[fi_q].old_kv_len, (int32_t)al)) {
                                 e->kv_q8.layers[fi_q].synced_len = inp->full_states[fi_q].old_kv_len + (int32_t)al;
                             }
                         }
                     } else {
                         bool any_q8 = false;
                         for (int fi_q = 0; fi_q < e->num_full; ++fi_q) {
-                            if (!full_is_paged[fi_q] && inp->full_states[fi_q].old_kv_len >= 1024 && inp->full_states[fi_q].old_kv_len + (int32_t)al <= e->kv_q8.kv_cap) {
+                            if (!full_is_paged[fi_q] && dmlx_kv_hadamard_should_use(&e->kv_q8, inp->full_states[fi_q].old_kv_len, (int32_t)al)) {
                                 any_q8 = true;
                                 break;
                             }
@@ -2195,7 +2215,7 @@ int qwen4_native_verify_tree(
                             id<MTLCommandBuffer> q8cb = [e->queue commandBuffer];
                             id<MTLComputeCommandEncoder> q8enc = [q8cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                             for (int fi_q = 0; fi_q < e->num_full; ++fi_q) {
-                                if (!full_is_paged[fi_q] && inp->full_states[fi_q].old_kv_len >= 1024 && inp->full_states[fi_q].old_kv_len + (int32_t)al <= e->kv_q8.kv_cap) {
+                                if (!full_is_paged[fi_q] && dmlx_kv_hadamard_should_use(&e->kv_q8, inp->full_states[fi_q].old_kv_len, (int32_t)al)) {
                                     dmlx_kv_hadamard_bank_compact_layer(&e->kv_q8, q8enc, NULL, fi_q,
                                                                         inp->full_states[fi_q].old_kv_len, e->b_acc_path, (int32_t)al);
                                 }
@@ -2212,7 +2232,7 @@ int qwen4_native_verify_tree(
     }
 }
 
-int qwen4_native_sample_lm_head(
+int qwen4_native_sample_lm_head_reject(
     Qwen4NativeEngine *eng,
     int32_t L,
     float temperature,
@@ -2220,6 +2240,7 @@ int qwen4_native_sample_lm_head(
     int32_t top_k,
     uint64_t seed,
     const uint32_t *positions,
+    const void *reject_rows,
     int32_t *out_tokens)
 {
     if (!eng || !positions || !out_tokens) return -1;
@@ -2276,7 +2297,8 @@ int qwen4_native_sample_lm_head(
         [enc dispatchThreadgroups:MTLSizeMake(B, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         Q4_BARRIER(enc);
 
-        [enc setComputePipelineState:e->p_sample_topk_s2];
+        const BOOL use_reject = (reject_rows != NULL && S <= 16u && e->p_sample_topk_s2_reject != nil);
+        [enc setComputePipelineState:(use_reject ? e->p_sample_topk_s2_reject : e->p_sample_topk_s2)];
         [enc setBuffer:e->b_topk_val offset:0 atIndex:0];
         [enc setBuffer:e->b_topk_idx offset:0 atIndex:1];
         [enc setBuffer:e->b_sample_pos offset:0 atIndex:2];
@@ -2286,6 +2308,9 @@ int qwen4_native_sample_lm_head(
         [enc setBytes:&inv_temp length:sizeof(float) atIndex:6];
         [enc setBytes:&top_p length:sizeof(float) atIndex:7];
         [enc setBytes:&seed length:sizeof(uint64_t) atIndex:8];
+        if (use_reject) {
+            [enc setBytes:reject_rows length:(NSUInteger)S * sizeof(DmlxRejectRow) atIndex:9];
+        }
         [enc dispatchThreadgroups:MTLSizeMake(1, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         if (do_sample_commit) {
@@ -2396,6 +2421,20 @@ int qwen4_native_sample_lm_head(
     }
 }
 
+int qwen4_native_sample_lm_head(
+    Qwen4NativeEngine *eng,
+    int32_t L,
+    float temperature,
+    float top_p,
+    int32_t top_k,
+    uint64_t seed,
+    const uint32_t *positions,
+    int32_t *out_tokens)
+{
+    return qwen4_native_sample_lm_head_reject(
+        eng, L, temperature, top_p, top_k, seed, positions, NULL, out_tokens);
+}
+
 int qwen4_native_last_gpu_commit(
     Qwen4NativeEngine *eng,
     int32_t *out_acc_len,
@@ -2488,11 +2527,11 @@ int qwen4_native_commit_tree(
                         [enc setBytes:&kv_cap length:sizeof(uint32_t) atIndex:4];
                         [enc setBytes:&al length:sizeof(uint32_t) atIndex:5];
                         [enc dispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                        if (e->kv_q8.enabled && full_states[fi].old_kv_len >= 1024 && full_states[fi].old_kv_len + (int32_t)al <= e->kv_q8.kv_cap) {
+                        if (dmlx_kv_hadamard_should_use(&e->kv_q8, full_states[fi].old_kv_len, (int32_t)al)) {
                             dmlx_kv_hadamard_bank_compact_layer(&e->kv_q8, enc, NULL, fi,
                                                                 full_states[fi].old_kv_len, e->b_acc_path, (int32_t)al);
                         }
-                    } else if (e->kv_q8.enabled && full_states[fi].old_kv_len >= 1024 && full_states[fi].old_kv_len + (int32_t)al <= e->kv_q8.kv_cap) {
+                    } else if (dmlx_kv_hadamard_should_use(&e->kv_q8, full_states[fi].old_kv_len, (int32_t)al)) {
                         e->kv_q8.layers[fi].synced_len = full_states[fi].old_kv_len + (int32_t)al;
                     }
                 }
@@ -2953,18 +2992,18 @@ int qwen4_native_verify_tree_batch(
                 [enc setBuffer:lb->router_w_t.buf offset:lb->router_w_t.offset atIndex:1];
                 [enc setBuffer:e->b_router_logits offset:0 atIndex:2];
                 [enc setBytes:&S length:sizeof(uint32_t) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(32, (S + 15u) >> 4u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(16, (S + 15u) >> 4u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 [enc setComputePipelineState:e->p_router_gemm];
                 [enc setBuffer:e->b_mixed offset:0 atIndex:0];
                 [enc setBuffer:lb->router_w_t.buf offset:lb->router_w_t.offset atIndex:1];
                 [enc setBuffer:e->b_router_logits offset:0 atIndex:2];
                 [enc setBytes:&S length:sizeof(uint32_t) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(32, m_tiles8, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(16, m_tiles8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
 
             if (S <= 8u) {
-                enc_sg8(enc, e->p_sg8_qmm, e->b_mixed, 0, &lb->sh_gate_up, e->b_sh_gu, S);
+                enc_qmm_prefill(e, enc, e->b_mixed, 0, &lb->sh_gate_up, e->b_sh_gu, S);
                 Q4_BARRIER(enc);
 
                 [enc setComputePipelineState:e->p_router_topk8_pack];
@@ -3035,7 +3074,7 @@ int qwen4_native_verify_tree_batch(
                     [enc dispatchThreadgroupsWithIndirectBuffer:e->b_moe_indirect indirectBufferOffset:12 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 }
 
-                enc_sg8(enc, e->p_sg8_qmm, e->b_sh_mid, 0, &lb->sh_down, e->b_sh_out, S);
+                enc_qmm_prefill(e, enc, e->b_sh_mid, 0, &lb->sh_down, e->b_sh_out, S);
                 Q4_BARRIER(enc);
             } else {
                 enc_qmm_prefill(e, enc, e->b_mixed, 0, &lb->sh_gate_up, e->b_sh_gu, S);
@@ -4423,7 +4462,7 @@ int qwen4_native_prefill_chunk(
                 [enc setBuffer:lb->router_w_t.buf offset:lb->router_w_t.offset atIndex:1];
                 [enc setBuffer:e->b_router_logits offset:0 atIndex:2];
                 [enc setBytes:&S_mlp length:sizeof(uint32_t) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(32, (S_mlp + 15u) >> 4u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(16, (S_mlp + 15u) >> 4u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 const uint32_t m_tiles8_mlp = (S_mlp + 7u) >> 3u;
                 [enc setComputePipelineState:e->p_router_gemm];
@@ -4431,7 +4470,7 @@ int qwen4_native_prefill_chunk(
                 [enc setBuffer:lb->router_w_t.buf offset:lb->router_w_t.offset atIndex:1];
                 [enc setBuffer:e->b_router_logits offset:0 atIndex:2];
                 [enc setBytes:&S_mlp length:sizeof(uint32_t) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(32, m_tiles8_mlp, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(16, m_tiles8_mlp, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
 
             if (!layer_ane_sh) {
@@ -5102,14 +5141,14 @@ int qwen4_native_prefill_batch(
                 [enc setBuffer:lb->router_w_t.buf offset:lb->router_w_t.offset atIndex:1];
                 [enc setBuffer:e->b_router_logits offset:0 atIndex:2];
                 [enc setBytes:&S length:sizeof(uint32_t) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(32, (S + 15u) >> 4u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(16, (S + 15u) >> 4u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 [enc setComputePipelineState:e->p_router_gemm];
                 [enc setBuffer:e->b_mixed offset:0 atIndex:0];
                 [enc setBuffer:lb->router_w_t.buf offset:lb->router_w_t.offset atIndex:1];
                 [enc setBuffer:e->b_router_logits offset:0 atIndex:2];
                 [enc setBytes:&S length:sizeof(uint32_t) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(32, m_tiles8, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(16, m_tiles8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
             enc_qmm_prefill(e, enc, e->b_mixed, 0, &lb->sh_gate_up, e->b_sh_gu, S);
             Q4_BARRIER(enc);

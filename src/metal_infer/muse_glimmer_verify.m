@@ -285,7 +285,8 @@ kernel void muse_post_norm_add_next_norm(
 }
 
 // Fused ANE FFN output unpack (transposed [H+1, y_stride] fp16 * tx * hscale)
-// + post_feedforward_layernorm + residual add + next layer input_ln (or final_norm).
+// + optional GPU tail FFN channel sum + post_feedforward_layernorm + residual add
+// + next layer input_ln (or final_norm).
 kernel void muse_ane_join_post_ffn_add_next_norm(
     device const float *res     [[buffer(0)]],
     device const half *ane_y    [[buffer(1)]],
@@ -301,6 +302,8 @@ kernel void muse_ane_join_post_ffn_add_next_norm(
     constant float &next_eps    [[buffer(11)]],
     constant int &next_cent     [[buffer(12)]],
     constant int &out_f16       [[buffer(13)]],
+    device const float *gpu_ffn [[buffer(14)]],
+    constant int &has_gpu_ffn   [[buffer(15)]],
     uint tid                    [[thread_index_in_threadgroup]],
     uint tg_size                [[threads_per_threadgroup]],
     uint t_idx                  [[threadgroup_position_in_grid]])
@@ -311,6 +314,7 @@ kernel void muse_ane_join_post_ffn_add_next_norm(
     const uint nsg = tg_size >> 5u;
     const size_t row_off = (size_t)t_idx * (size_t)H;
     device const float *rr = res + row_off;
+    device const float *gf = gpu_ffn + row_off;
     device float *ho = h_out + row_off;
     device float *nf = norm_f32 + row_off;
     device bfloat *nb = norm_bf16 + row_off;
@@ -320,14 +324,16 @@ kernel void muse_ane_join_post_ffn_add_next_norm(
 
     float sum_post = 0.0f;
     for (int i = int(tid); i < H; i += int(tg_size)) {
-        float v = float(ane_y[(size_t)i * (size_t)y_stride + (size_t)t_idx]) * ane_scale;
+        float v = float(ane_y[(size_t)i * (size_t)y_stride + (size_t)t_idx]) * ane_scale +
+                  (has_gpu_ffn ? gf[i] : 0.0f);
         sum_post += v * v;
     }
     float inv_post = rsqrt(dmlx_tg_sum(sum_post, red, lane, sg, nsg) / float(H) + post_eps);
 
     float sum_next = 0.0f;
     for (int i = int(tid); i < H; i += int(tg_size)) {
-        float xv = float(ane_y[(size_t)i * (size_t)y_stride + (size_t)t_idx]) * ane_scale;
+        float xv = float(ane_y[(size_t)i * (size_t)y_stride + (size_t)t_idx]) * ane_scale +
+                   (has_gpu_ffn ? gf[i] : 0.0f);
         float hn = rr[i] + xv * inv_post * (1.0f + w_post[i]);
         ho[i] = hn;
         sum_next += hn * hn;
@@ -1537,8 +1543,8 @@ inline void muse_q4_mma_bn32_sg8_impl(
 }
 
 // ---------------------------------------------------------------------------
-// Fused Q4 MMA lm_head + per-TG top-1 argmax (K=6656, BN=32, WK=8, T<=8):
-// Eliminates 6.47 MB Shared FP32 b_logits write + read + argmax_part pass.
+// Fused Q4 MMA lm_head + per-TG top-1 argmax (K=6656, BN=16, WK=8, T<=8):
+// 2 live accumulators/SG (matching u4_m8 224 GB/s register footprint) over V/16 partials.
 // ---------------------------------------------------------------------------
 kernel void muse_q4_mma_bn32_sg8_k6656_argmax(
     device const half *x         [[buffer(0)]],
@@ -1553,7 +1559,7 @@ kernel void muse_q4_mma_bn32_sg8_k6656_argmax(
     uint lane                    [[thread_index_in_simdgroup]],
     uint2 tgid                   [[threadgroup_position_in_grid]])
 {
-    constexpr int K = 6656, BK = 128, WK = 8, TN = 4, BN = 32;
+    constexpr int K = 6656, BK = 128, WK = 8, TN = 2, BN = 16;
     constexpr long row_bytes = long(K) >> 1;
     constexpr int groups = K >> 6;
     const uint qid = lane >> 2;
@@ -1568,8 +1574,6 @@ kernel void muse_q4_mma_bn32_sg8_k6656_argmax(
 
     simdgroup_matrix<float, 8, 8> acc0 = simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_matrix<float, 8, 8> acc1 = simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_matrix<float, 8, 8> acc2 = simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_matrix<float, 8, 8> acc3 = simdgroup_matrix<float, 8, 8>(0.0f);
     const int g_off = int(fn_) >> 2;
     const long sb_base = (col + long(fm)) * long(groups) + long(g_off);
 
@@ -1581,51 +1585,33 @@ kernel void muse_q4_mma_bn32_sg8_k6656_argmax(
         const int kg = k >> 6;
         const uint4 wq0 = *((const device uint4 *)(wl + 0 * row_bytes + (k >> 1)));
         const uint4 wq1 = *((const device uint4 *)(wl + 8 * row_bytes + (k >> 1)));
-        const uint4 wq2 = *((const device uint4 *)(wl + 16 * row_bytes + (k >> 1)));
-        const uint4 wq3 = *((const device uint4 *)(wl + 24 * row_bytes + (k >> 1)));
         const half sc0 = half(scales[sb_base + 0 * long(groups) + kg]);
         const half bs0 = half(biases[sb_base + 0 * long(groups) + kg]);
         const half sc1 = half(scales[sb_base + 8 * long(groups) + kg]);
         const half bs1 = half(biases[sb_base + 8 * long(groups) + kg]);
-        const half sc2 = half(scales[sb_base + 16 * long(groups) + kg]);
-        const half bs2 = half(biases[sb_base + 16 * long(groups) + kg]);
-        const half sc3 = half(scales[sb_base + 24 * long(groups) + kg]);
-        const half bs3 = half(biases[sb_base + 24 * long(groups) + kg]);
         MUSE_MMA_STEP_H(acc0, wq0, sc0, bs0, xa0, xa1, xb0, xb1);
         MUSE_MMA_STEP_H(acc1, wq1, sc1, bs1, xa0, xa1, xb0, xb1);
-        MUSE_MMA_STEP_H(acc2, wq2, sc2, bs2, xa0, xa1, xb0, xb1);
-        MUSE_MMA_STEP_H(acc3, wq3, sc3, bs3, xa0, xa1, xb0, xb1);
     }
 
-    threadgroup float2 part[7 * 4 * 32];
+    threadgroup float2 part[7 * 2 * 32];
     if (sgid > 0) {
         part[((int(sgid) - 1) * TN + 0) * 32 + int(lane)] = float2(acc0.thread_elements()[0], acc0.thread_elements()[1]);
         part[((int(sgid) - 1) * TN + 1) * 32 + int(lane)] = float2(acc1.thread_elements()[0], acc1.thread_elements()[1]);
-        part[((int(sgid) - 1) * TN + 2) * 32 + int(lane)] = float2(acc2.thread_elements()[0], acc2.thread_elements()[1]);
-        part[((int(sgid) - 1) * TN + 3) * 32 + int(lane)] = float2(acc3.thread_elements()[0], acc3.thread_elements()[1]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sgid == 0) {
         float2 t0 = float2(acc0.thread_elements()[0], acc0.thread_elements()[1]);
         float2 t1 = float2(acc1.thread_elements()[0], acc1.thread_elements()[1]);
-        float2 t2 = float2(acc2.thread_elements()[0], acc2.thread_elements()[1]);
-        float2 t3 = float2(acc3.thread_elements()[0], acc3.thread_elements()[1]);
         #pragma unroll
         for (int wk = 0; wk < WK - 1; ++wk) {
             t0 += part[(wk * TN + 0) * 32 + int(lane)];
             t1 += part[(wk * TN + 1) * 32 + int(lane)];
-            t2 += part[(wk * TN + 2) * 32 + int(lane)];
-            t3 += part[(wk * TN + 3) * 32 + int(lane)];
         }
         const int c0 = int(col + long(fm));
         float bv0 = t0.x; int bi0 = c0;
         if (t1.x > bv0) { bv0 = t1.x; bi0 = c0 + 8; }
-        if (t2.x > bv0) { bv0 = t2.x; bi0 = c0 + 16; }
-        if (t3.x > bv0) { bv0 = t3.x; bi0 = c0 + 24; }
         float bv1 = t0.y; int bi1 = c0;
         if (t1.y > bv1) { bv1 = t1.y; bi1 = c0 + 8; }
-        if (t2.y > bv1) { bv1 = t2.y; bi1 = c0 + 16; }
-        if (t3.y > bv1) { bv1 = t3.y; bi1 = c0 + 24; }
 
         threadgroup float sh_v[8][8];
         threadgroup int sh_i[8][8];
@@ -1648,10 +1634,124 @@ kernel void muse_q4_mma_bn32_sg8_k6656_argmax(
                         mi = idx;
                     }
                 }
-                const int n_tgs = N >> 5;
+                const int n_tgs = N >> 4;
                 out_val[(size_t)row * (size_t)n_tgs + (size_t)tgid.x] = mv;
                 out_idx[(size_t)row * (size_t)n_tgs + (size_t)tgid.x] = mi;
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fused Single-Dispatch Q4 g64 MMA Q+K+V+Gate (BN=16, WK=8, TN=2, T=2..8, F16 act).
+// Eliminates 3 dispatches/layer and 16-TG tail stalls on k_proj/v_proj while
+// sharing x across all 4 attention projections at the 231 GB/s BN=16 footprint.
+// ---------------------------------------------------------------------------
+kernel void muse_q4_g64_u4_m8_qkvg_f16(
+    device const half *x         [[buffer(0)]],
+    device const uchar *wq       [[buffer(1)]],
+    device const bfloat *sq      [[buffer(2)]],
+    device const bfloat *bq      [[buffer(3)]],
+    device const uchar *wk       [[buffer(4)]],
+    device const bfloat *sk      [[buffer(5)]],
+    device const bfloat *bk      [[buffer(6)]],
+    device const uchar *wv       [[buffer(7)]],
+    device const bfloat *sv      [[buffer(8)]],
+    device const bfloat *bv      [[buffer(9)]],
+    device const uchar *wg       [[buffer(10)]],
+    device const bfloat *sg_buf  [[buffer(11)]],
+    device const bfloat *bg_buf  [[buffer(12)]],
+    device float *out_q          [[buffer(13)]],
+    device float *out_k          [[buffer(14)]],
+    device float *out_v          [[buffer(15)]],
+    device float *out_g          [[buffer(16)]],
+    constant int &K              [[buffer(17)]],
+    constant int &Nq             [[buffer(18)]],
+    constant int &Nk             [[buffer(19)]],
+    constant int &T              [[buffer(20)]],
+    uint sgid                    [[simdgroup_index_in_threadgroup]],
+    uint lane                    [[thread_index_in_simdgroup]],
+    uint2 tgid                   [[threadgroup_position_in_grid]])
+{
+    constexpr int BK = 128, WK = 8, TN = 2, BN = 16;
+    const int gcol = int(tgid.x) * BN;
+    device const uchar *w_bytes;
+    device const bfloat *scales;
+    device const bfloat *biases;
+    device float *out;
+    int local_col;
+    int out_N;
+    if (gcol < Nq) {
+        local_col = gcol;
+        out_N = Nq;
+        w_bytes = wq; scales = sq; biases = bq; out = out_q;
+    } else if (gcol < Nq + Nk) {
+        local_col = gcol - Nq;
+        out_N = Nk;
+        w_bytes = wk; scales = sk; biases = bk; out = out_k;
+    } else if (gcol < Nq + 2 * Nk) {
+        local_col = gcol - Nq - Nk;
+        out_N = Nk;
+        w_bytes = wv; scales = sv; biases = bv; out = out_v;
+    } else {
+        local_col = gcol - Nq - 2 * Nk;
+        out_N = Nq;
+        w_bytes = wg; scales = sg_buf; biases = bg_buf; out = out_g;
+    }
+
+    const long row_bytes = long(K) >> 1;
+    const int groups = K >> 6;
+    const uint qid = lane >> 2;
+    const uint fm = (qid & 4) | ((lane >> 1) & 3);
+    const uint fn_ = ((qid & 2) << 1) | ((lane & 1) << 1);
+    const int r0 = int(fn_);
+    const int r1 = r0 + 1;
+    const device uchar *wl = w_bytes + (long(local_col) + long(fm)) * row_bytes + 8 * fn_;
+    const device half *x0 = x + long(min(r0, T - 1)) * long(K) + 16 * fm;
+    const device half *x1 = x + long(min(r1, T - 1)) * long(K) + 16 * fm;
+
+    simdgroup_matrix<float, 8, 8> acc0 = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc1 = simdgroup_matrix<float, 8, 8>(0.0f);
+    const int g_off = int(fn_) >> 2;
+    const long sb_base = (long(local_col) + long(fm)) * long(groups) + long(g_off);
+
+    for (int k = int(sgid) * BK; k < K; k += WK * BK) {
+        const vec<half, 8> xa0 = *((const device vec<half, 8> *)(x0 + k));
+        const vec<half, 8> xb0 = *((const device vec<half, 8> *)(x0 + k + 8));
+        const vec<half, 8> xa1 = *((const device vec<half, 8> *)(x1 + k));
+        const vec<half, 8> xb1 = *((const device vec<half, 8> *)(x1 + k + 8));
+        const int kg = k >> 6;
+        const uint4 wq0 = *((const device uint4 *)(wl + 0 * row_bytes + (k >> 1)));
+        const uint4 wq1 = *((const device uint4 *)(wl + 8 * row_bytes + (k >> 1)));
+        const half sc0 = half(scales[sb_base + 0 * long(groups) + kg]);
+        const half bs0 = half(biases[sb_base + 0 * long(groups) + kg]);
+        const half sc1 = half(scales[sb_base + 8 * long(groups) + kg]);
+        const half bs1 = half(biases[sb_base + 8 * long(groups) + kg]);
+        MUSE_MMA_STEP_H(acc0, wq0, sc0, bs0, xa0, xa1, xb0, xb1);
+        MUSE_MMA_STEP_H(acc1, wq1, sc1, bs1, xa0, xa1, xb0, xb1);
+    }
+
+    threadgroup float2 part[7 * 2 * 32];
+    if (sgid > 0) {
+        part[((int(sgid) - 1) * TN + 0) * 32 + int(lane)] = float2(acc0.thread_elements()[0], acc0.thread_elements()[1]);
+        part[((int(sgid) - 1) * TN + 1) * 32 + int(lane)] = float2(acc1.thread_elements()[0], acc1.thread_elements()[1]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgid == 0) {
+        float2 t0 = float2(acc0.thread_elements()[0], acc0.thread_elements()[1]);
+        float2 t1 = float2(acc1.thread_elements()[0], acc1.thread_elements()[1]);
+        #pragma unroll
+        for (int wk = 0; wk < WK - 1; ++wk) {
+            t0 += part[(wk * TN + 0) * 32 + int(lane)];
+            t1 += part[(wk * TN + 1) * 32 + int(lane)];
+        }
+        if (r0 < T) {
+            out[long(r0) * long(out_N) + long(local_col) + 0 + long(fm)] = t0.x;
+            out[long(r0) * long(out_N) + long(local_col) + 8 + long(fm)] = t1.x;
+        }
+        if (r1 < T) {
+            out[long(r1) * long(out_N) + long(local_col) + 0 + long(fm)] = t0.y;
+            out[long(r1) * long(out_N) + long(local_col) + 8 + long(fm)] = t1.y;
         }
     }
 }
@@ -1825,6 +1925,13 @@ kernel void muse_q4_mma_bn32_sg8(
     }
 }
 
+struct MuseTreeMeta {
+    uint enabled;
+    uint n_sub;
+    uint depth[16];
+    uint mask[16];
+};
+
 // ---------------------------------------------------------------------------
 // Scaleless FP32 QK-Norm + Q * qk_scale_factor + optional NeoX RoPE + BF16 KV write.
 // Parallelized: 1 simdgroup (32 threads) per (head, token) with exp2 RoPE frequencies.
@@ -1846,6 +1953,7 @@ kernel void muse_qk_norm_rope_kv_bf16(
     constant float &eps          [[buffer(13)]],
     constant float &qk_scale     [[buffer(14)]],
     device bfloat *q_bf16        [[buffer(15)]],
+    constant MuseTreeMeta &tree  [[buffer(16)]],
     uint2 tgid                   [[threadgroup_position_in_grid]],
     uint lane                    [[thread_index_in_simdgroup]])
 {
@@ -1855,7 +1963,9 @@ kernel void muse_qk_norm_rope_kv_bf16(
     if (h >= total_h) return;
 
     const int half_d = head_dim >> 1;
-    const int pos = start_pos + t_idx;
+    const int kv_pos = start_pos + t_idx;
+    const int pos = start_pos + ((tree.enabled & 1u) != 0u ? int(tree.depth[t_idx]) : t_idx);
+    const bool write_qb = ((tree.enabled & 2u) == 0u);
     const float inv_log_theta = (rope_theta > 0.0f) ? (-log2(rope_theta) / float(head_dim)) : 0.0f;
 
     if (h < n_heads) {
@@ -1879,14 +1989,16 @@ kernel void muse_qk_norm_rope_kv_bf16(
                 float r1 = x1 * c + x0 * s;
                 qh[d] = r0;
                 qh[d + half_d] = r1;
-                qb[d] = bfloat(r0);
-                qb[d + half_d] = bfloat(r1);
+                if (write_qb) {
+                    qb[d] = bfloat(r0);
+                    qb[d + half_d] = bfloat(r1);
+                }
             }
         } else {
             for (int d = int(lane); d < head_dim; d += 32) {
                 float r = qh[d] * inv_rms;
                 qh[d] = r;
-                qb[d] = bfloat(r);
+                if (write_qb) qb[d] = bfloat(r);
             }
         }
     } else {
@@ -1899,7 +2011,7 @@ kernel void muse_qk_norm_rope_kv_bf16(
             sum_sq += v * v;
         }
         float inv_rms = rsqrt(simd_sum(sum_sq) / float(head_dim) + eps);
-        const int slot = is_sliding ? (pos % kv_cap) : pos;
+        const int slot = is_sliding ? (kv_pos % kv_cap) : kv_pos;
         device bfloat *kc = k_cache + ((size_t)kvh * (size_t)kv_cap + (size_t)slot) * (size_t)head_dim;
         device bfloat *vc = v_cache + ((size_t)kvh * (size_t)kv_cap + (size_t)slot) * (size_t)head_dim;
         if (rope_theta > 0.0f) {
@@ -2057,6 +2169,7 @@ kernel void muse_qk_norm_rope_only(
     constant float &eps          [[buffer(7)]],
     constant float &qk_scale     [[buffer(8)]],
     device bfloat *q_bf16        [[buffer(9)]],
+    constant MuseTreeMeta &tree  [[buffer(10)]],
     uint2 tgid                   [[threadgroup_position_in_grid]],
     uint lane                    [[thread_index_in_simdgroup]])
 {
@@ -2065,7 +2178,8 @@ kernel void muse_qk_norm_rope_only(
     const int total_h = n_heads + n_kv_heads;
     if (h >= total_h) return;
     const int half_d = head_dim >> 1;
-    const int pos = start_pos + t_idx;
+    const int pos = start_pos + ((tree.enabled & 1u) != 0u ? int(tree.depth[t_idx]) : t_idx);
+    const bool write_qb = ((tree.enabled & 2u) == 0u);
     const float inv_log_theta = (rope_theta > 0.0f) ? (-log2(rope_theta) / float(head_dim)) : 0.0f;
     if (h < n_heads) {
         const size_t q_off = ((size_t)t_idx * (size_t)n_heads + (size_t)h) * (size_t)head_dim;
@@ -2088,14 +2202,16 @@ kernel void muse_qk_norm_rope_only(
                 float r1 = x1 * c + x0 * s;
                 vec[d] = r0;
                 vec[d + half_d] = r1;
-                qb[d] = bfloat(r0);
-                qb[d + half_d] = bfloat(r1);
+                if (write_qb) {
+                    qb[d] = bfloat(r0);
+                    qb[d + half_d] = bfloat(r1);
+                }
             }
         } else {
             for (int d = int(lane); d < head_dim; d += 32) {
                 float r = vec[d] * inv_rms;
                 vec[d] = r;
-                qb[d] = bfloat(r);
+                if (write_qb) qb[d] = bfloat(r);
             }
         }
     } else {
@@ -2126,9 +2242,9 @@ kernel void muse_qk_norm_rope_only(
 
 // ---------------------------------------------------------------------------
 // Single-pass fused BF16 SDPA + sigmoid attention gate for head_dim == 128
-// (8 simdgroups = 256 threads per (head, token)): eliminates b_fd_o global
-// staging (104 MB), split-merge barriers, and separate merge dispatches while
-// keeping high parallelism up to 2K+ sliding windows.
+// (4 simdgroups = 128 threads, 4 GQA query heads per TG sharing every K/V load
+// in registers): 4x fewer KV loads and 4x fewer TGs at 2 KB TG memory while
+// keeping 4-way K-parallelism and bit-identical per-head FP32 math across n_sub.
 // ---------------------------------------------------------------------------
 kernel void muse_sdpa_single_gate_bf16_hd128(
     device const float *q_buf    [[buffer(0)]],
@@ -2145,86 +2261,127 @@ kernel void muse_sdpa_single_gate_bf16_hd128(
     constant int &sliding_window [[buffer(11)]],
     constant float &attn_scale   [[buffer(12)]],
     constant int &out_f16        [[buffer(13)]],
+    constant MuseTreeMeta &tree  [[buffer(14)]],
     uint2 tgid                   [[threadgroup_position_in_grid]],
     uint tid                     [[thread_index_in_threadgroup]])
 {
-    const int h = int(tgid.x);
+    const int h0 = int(tgid.x) * 4;
     const int t_idx = int(tgid.y);
-    if (h >= n_heads) return;
+    if (h0 >= n_heads) return;
     const uint sg = tid >> 5u;
     const uint lane = tid & 31u;
 
-    const int q_pos = start_pos + t_idx;
+    const bool use_tree = ((tree.enabled & 1u) != 0u);
+    const int q_pos = start_pos + (use_tree ? int(tree.depth[t_idx]) : t_idx);
     const int kv_start = is_sliding ? max(0, q_pos - sliding_window + 1) : 0;
-    const int kv_end = q_pos + 1;
-    const int kvh = (h * n_kv_heads) / n_heads;
+    const int kv_end = use_tree ? (start_pos + int(tree.n_sub)) : (start_pos + t_idx + 1);
+    const uint row_mask = use_tree ? tree.mask[t_idx] : 0u;
+    const int kvh = (h0 * n_kv_heads) / n_heads;
 
-    const size_t q_off = ((size_t)t_idx * (size_t)n_heads + (size_t)h) * 128u;
-    const float4 qv = ((device const float4 *)(q_buf + q_off))[lane];
+    const size_t q_base = ((size_t)t_idx * (size_t)n_heads + (size_t)h0) * 128u;
+    const float4 qv0 = ((device const float4 *)(q_buf + q_base + 0u * 128u))[lane];
+    const float4 qv1 = ((device const float4 *)(q_buf + q_base + 1u * 128u))[lane];
+    const float4 qv2 = ((device const float4 *)(q_buf + q_base + 2u * 128u))[lane];
+    const float4 qv3 = ((device const float4 *)(q_buf + q_base + 3u * 128u))[lane];
     const size_t kv_head_base = (size_t)kvh * (size_t)kv_cap * 128u;
 
-    float m_sg = -1e38f;
-    float l_sg = 0.0f;
-    float4 o_sg = float4(0.0f);
+    const float scale_log2 = attn_scale * 1.4426950408889634f;
+    float m0 = -1e38f, l0 = 0.0f; float4 o0 = float4(0.0f);
+    float m1 = -1e38f, l1 = 0.0f; float4 o1 = float4(0.0f);
+    float m2 = -1e38f, l2 = 0.0f; float4 o2 = float4(0.0f);
+    float m3 = -1e38f, l3 = 0.0f; float4 o3 = float4(0.0f);
 
-    for (int kp = kv_start + int(sg); kp < kv_end; kp += 8) {
+    for (int kp = kv_start + int(sg); kp < kv_end; kp += 4) {
+        if (use_tree && kp >= start_pos) {
+            const uint local_j = uint(kp - start_pos);
+            if (((row_mask >> local_j) & 1u) == 0u) continue;
+        }
         const int slot = is_sliding ? (kp % kv_cap) : kp;
         const size_t kv_off = kv_head_base + (size_t)slot * 128u;
         const float4 kv = float4(((device const bfloat4 *)(k_cache + kv_off))[lane]);
-        const float score = simd_sum(dot(qv, kv)) * attn_scale;
-        const float m_new = max(m_sg, score);
-        const float alpha = exp(m_sg - m_new);
-        const float p = exp(score - m_new);
-        m_sg = m_new;
-        l_sg = l_sg * alpha + p;
         const float4 vv = float4(((device const bfloat4 *)(v_cache + kv_off))[lane]);
-        o_sg = o_sg * alpha + vv * p;
-    }
 
-    threadgroup float sh_m[8];
-    threadgroup float sh_l[8];
-    threadgroup float4 sh_o[8 * 32];
-    if (lane == 0u) {
-        sh_m[sg] = m_sg;
-        sh_l[sg] = l_sg;
-    }
-    sh_o[sg * 32u + lane] = o_sg;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (sg == 0u) {
-        float m_max = -1e38f;
-        #pragma unroll
-        for (int s = 0; s < 8; ++s) {
-            if (sh_l[s] > 0.0f && sh_m[s] > m_max) m_max = sh_m[s];
+        {
+            const float sc = simd_sum(dot(qv0, kv)) * scale_log2;
+            const float mn = max(m0, sc);
+            const float al = metal::fast::exp2(m0 - mn);
+            const float p = metal::fast::exp2(sc - mn);
+            m0 = mn; l0 = l0 * al + p; o0 = fma(vv, float4(p), o0 * al);
         }
-        float l_tot = 0.0f;
-        float4 o_tot = float4(0.0f);
-        #pragma unroll
-        for (int s = 0; s < 8; ++s) {
-            if (sh_l[s] > 0.0f) {
-                float w = exp(sh_m[s] - m_max);
-                l_tot += sh_l[s] * w;
-                o_tot += sh_o[(uint)s * 32u + lane] * w;
+        {
+            const float sc = simd_sum(dot(qv1, kv)) * scale_log2;
+            const float mn = max(m1, sc);
+            const float al = metal::fast::exp2(m1 - mn);
+            const float p = metal::fast::exp2(sc - mn);
+            m1 = mn; l1 = l1 * al + p; o1 = fma(vv, float4(p), o1 * al);
+        }
+        {
+            const float sc = simd_sum(dot(qv2, kv)) * scale_log2;
+            const float mn = max(m2, sc);
+            const float al = metal::fast::exp2(m2 - mn);
+            const float p = metal::fast::exp2(sc - mn);
+            m2 = mn; l2 = l2 * al + p; o2 = fma(vv, float4(p), o2 * al);
+        }
+        {
+            const float sc = simd_sum(dot(qv3, kv)) * scale_log2;
+            const float mn = max(m3, sc);
+            const float al = metal::fast::exp2(m3 - mn);
+            const float p = metal::fast::exp2(sc - mn);
+            m3 = mn; l3 = l3 * al + p; o3 = fma(vv, float4(p), o3 * al);
+        }
+    }
+
+    threadgroup float sh_m[4];
+    threadgroup float sh_l[4];
+    threadgroup float4 sh_o[4 * 32];
+    const float ms[4] = { m0, m1, m2, m3 };
+    const float ls[4] = { l0, l1, l2, l3 };
+    const float4 os[4] = { o0, o1, o2, o3 };
+    #pragma unroll
+    for (int qi = 0; qi < 4; ++qi) {
+        if (qi > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) {
+            sh_m[sg] = ms[qi];
+            sh_l[sg] = ls[qi];
+        }
+        sh_o[sg * 32u + lane] = os[qi];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float m_max = -1e38f;
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                if (sh_l[s] > 0.0f && sh_m[s] > m_max) m_max = sh_m[s];
             }
-        }
-        const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
-        const float4 gv = ((device const float4 *)(gate_buf + q_off))[lane];
-        const float4 gate_s = float4(dmlx_sigmoid(gv.x), dmlx_sigmoid(gv.y), dmlx_sigmoid(gv.z), dmlx_sigmoid(gv.w));
-        const float4 val = (o_tot * inv_l) * gate_s;
-        if (out_f16 != 0) {
-            ((device half4 *)(out_bf16 + q_off))[lane] = half4(val);
-        } else {
-            ((device float4 *)(out_f32 + q_off))[lane] = val;
-            device bfloat *ob = out_bf16 + q_off + lane * 4u;
-            ob[0] = bfloat(val.x);
-            ob[1] = bfloat(val.y);
-            ob[2] = bfloat(val.z);
-            ob[3] = bfloat(val.w);
+            float l_tot = 0.0f;
+            float4 o_tot = float4(0.0f);
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                if (sh_l[s] > 0.0f) {
+                    float w = metal::fast::exp2(sh_m[s] - m_max);
+                    l_tot += sh_l[s] * w;
+                    o_tot += sh_o[(uint)s * 32u + lane] * w;
+                }
+            }
+            const size_t q_off = q_base + (size_t)qi * 128u;
+            const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+            const float4 gv = ((device const float4 *)(gate_buf + q_off))[lane];
+            const float4 gate_s = float4(dmlx_sigmoid(gv.x), dmlx_sigmoid(gv.y), dmlx_sigmoid(gv.z), dmlx_sigmoid(gv.w));
+            const float4 val = (o_tot * inv_l) * gate_s;
+            if (out_f16 != 0) {
+                ((device half4 *)(out_bf16 + q_off))[lane] = half4(val);
+            } else {
+                ((device float4 *)(out_f32 + q_off))[lane] = val;
+                device bfloat *ob = out_bf16 + q_off + lane * 4u;
+                ob[0] = bfloat(val.x);
+                ob[1] = bfloat(val.y);
+                ob[2] = bfloat(val.z);
+                ob[3] = bfloat(val.w);
+            }
         }
     }
 }
 
-// Single-pass fused Q8_GS32 SDPA + sigmoid gate for head_dim == 128 (8 sg = 256 threads).
+// Single-pass fused Q8_GS32 SDPA + sigmoid gate for head_dim == 128 (4 sg = 128t, 4 GQA heads/TG).
 kernel void muse_sdpa_single_gate_q8_hd128(
     device const float *q_buf    [[buffer(0)]],
     device const uchar *k_q8     [[buffer(1)]],
@@ -2240,85 +2397,126 @@ kernel void muse_sdpa_single_gate_q8_hd128(
     constant int &start_pos      [[buffer(11)]],
     constant float &attn_scale   [[buffer(12)]],
     constant int &out_f16        [[buffer(13)]],
+    constant MuseTreeMeta &tree  [[buffer(14)]],
     uint2 tgid                   [[threadgroup_position_in_grid]],
     uint tid                     [[thread_index_in_threadgroup]])
 {
-    const int h = int(tgid.x);
+    const int h0 = int(tgid.x) * 4;
     const int t_idx = int(tgid.y);
-    if (h >= n_heads) return;
+    if (h0 >= n_heads) return;
     const uint sg = tid >> 5u;
     const uint lane = tid & 31u;
-    const uint g = lane >> 3u; // 0..3 (32 dims per group, 4 dims per lane)
+    const uint g = lane >> 3u;
 
-    const int kv_end = start_pos + t_idx + 1;
-    const int kvh = (h * n_kv_heads) / n_heads;
+    const bool use_tree = ((tree.enabled & 1u) != 0u);
+    const int kv_end = use_tree ? (start_pos + int(tree.n_sub)) : (start_pos + t_idx + 1);
+    const uint row_mask = use_tree ? tree.mask[t_idx] : 0u;
+    const int kvh = (h0 * n_kv_heads) / n_heads;
 
-    const size_t q_off = ((size_t)t_idx * (size_t)n_heads + (size_t)h) * 128u;
-    const float4 qv = ((device const float4 *)(q_buf + q_off))[lane];
+    const size_t q_base = ((size_t)t_idx * (size_t)n_heads + (size_t)h0) * 128u;
+    const float4 qv0 = ((device const float4 *)(q_buf + q_base + 0u * 128u))[lane];
+    const float4 qv1 = ((device const float4 *)(q_buf + q_base + 1u * 128u))[lane];
+    const float4 qv2 = ((device const float4 *)(q_buf + q_base + 2u * 128u))[lane];
+    const float4 qv3 = ((device const float4 *)(q_buf + q_base + 3u * 128u))[lane];
     const size_t q8_head_base = (size_t)kvh * (size_t)kv_cap * 128u;
     const size_t sb_head_base = (size_t)kvh * (size_t)kv_cap * 4u;
 
-    float m_sg = -1e38f;
-    float l_sg = 0.0f;
-    float4 o_sg = float4(0.0f);
+    const float scale_log2 = attn_scale * 1.4426950408889634f;
+    float m0 = -1e38f, l0 = 0.0f; float4 o0 = float4(0.0f);
+    float m1 = -1e38f, l1 = 0.0f; float4 o1 = float4(0.0f);
+    float m2 = -1e38f, l2 = 0.0f; float4 o2 = float4(0.0f);
+    float m3 = -1e38f, l3 = 0.0f; float4 o3 = float4(0.0f);
 
-    for (int kp = int(sg); kp < kv_end; kp += 8) {
+    for (int kp = int(sg); kp < kv_end; kp += 4) {
+        if (use_tree && kp >= start_pos) {
+            const uint local_j = uint(kp - start_pos);
+            if (((row_mask >> local_j) & 1u) == 0u) continue;
+        }
         const size_t q8_off = q8_head_base + (size_t)kp * 128u;
         const size_t sb_off = sb_head_base + (size_t)kp * 4u + (size_t)g;
         const uchar4 kq = ((device const uchar4 *)(k_q8 + q8_off))[lane];
         const bfloat2 ksb = k_sb[sb_off];
         const float4 kv = float4(kq) * float(ksb.x) + float(ksb.y);
-        const float score = simd_sum(dot(qv, kv)) * attn_scale;
-        const float m_new = max(m_sg, score);
-        const float alpha = exp(m_sg - m_new);
-        const float p = exp(score - m_new);
-        m_sg = m_new;
-        l_sg = l_sg * alpha + p;
         const uchar4 vq = ((device const uchar4 *)(v_q8 + q8_off))[lane];
         const bfloat2 vsb = v_sb[sb_off];
         const float4 vv = float4(vq) * float(vsb.x) + float(vsb.y);
-        o_sg = o_sg * alpha + vv * p;
-    }
 
-    threadgroup float sh_m[8];
-    threadgroup float sh_l[8];
-    threadgroup float4 sh_o[8 * 32];
-    if (lane == 0u) {
-        sh_m[sg] = m_sg;
-        sh_l[sg] = l_sg;
-    }
-    sh_o[sg * 32u + lane] = o_sg;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (sg == 0u) {
-        float m_max = -1e38f;
-        #pragma unroll
-        for (int s = 0; s < 8; ++s) {
-            if (sh_l[s] > 0.0f && sh_m[s] > m_max) m_max = sh_m[s];
+        {
+            const float sc = simd_sum(dot(qv0, kv)) * scale_log2;
+            const float mn = max(m0, sc);
+            const float al = metal::fast::exp2(m0 - mn);
+            const float p = metal::fast::exp2(sc - mn);
+            m0 = mn; l0 = l0 * al + p; o0 = fma(vv, float4(p), o0 * al);
         }
-        float l_tot = 0.0f;
-        float4 o_tot = float4(0.0f);
-        #pragma unroll
-        for (int s = 0; s < 8; ++s) {
-            if (sh_l[s] > 0.0f) {
-                float w = exp(sh_m[s] - m_max);
-                l_tot += sh_l[s] * w;
-                o_tot += sh_o[(uint)s * 32u + lane] * w;
+        {
+            const float sc = simd_sum(dot(qv1, kv)) * scale_log2;
+            const float mn = max(m1, sc);
+            const float al = metal::fast::exp2(m1 - mn);
+            const float p = metal::fast::exp2(sc - mn);
+            m1 = mn; l1 = l1 * al + p; o1 = fma(vv, float4(p), o1 * al);
+        }
+        {
+            const float sc = simd_sum(dot(qv2, kv)) * scale_log2;
+            const float mn = max(m2, sc);
+            const float al = metal::fast::exp2(m2 - mn);
+            const float p = metal::fast::exp2(sc - mn);
+            m2 = mn; l2 = l2 * al + p; o2 = fma(vv, float4(p), o2 * al);
+        }
+        {
+            const float sc = simd_sum(dot(qv3, kv)) * scale_log2;
+            const float mn = max(m3, sc);
+            const float al = metal::fast::exp2(m3 - mn);
+            const float p = metal::fast::exp2(sc - mn);
+            m3 = mn; l3 = l3 * al + p; o3 = fma(vv, float4(p), o3 * al);
+        }
+    }
+
+    threadgroup float sh_m[4];
+    threadgroup float sh_l[4];
+    threadgroup float4 sh_o[4 * 32];
+    const float ms[4] = { m0, m1, m2, m3 };
+    const float ls[4] = { l0, l1, l2, l3 };
+    const float4 os[4] = { o0, o1, o2, o3 };
+    #pragma unroll
+    for (int qi = 0; qi < 4; ++qi) {
+        if (qi > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) {
+            sh_m[sg] = ms[qi];
+            sh_l[sg] = ls[qi];
+        }
+        sh_o[sg * 32u + lane] = os[qi];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float m_max = -1e38f;
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                if (sh_l[s] > 0.0f && sh_m[s] > m_max) m_max = sh_m[s];
             }
-        }
-        const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
-        const float4 gv = ((device const float4 *)(gate_buf + q_off))[lane];
-        const float4 gate_s = float4(dmlx_sigmoid(gv.x), dmlx_sigmoid(gv.y), dmlx_sigmoid(gv.z), dmlx_sigmoid(gv.w));
-        const float4 val = (o_tot * inv_l) * gate_s;
-        if (out_f16 != 0) {
-            ((device half4 *)(out_bf16 + q_off))[lane] = half4(val);
-        } else {
-            ((device float4 *)(out_f32 + q_off))[lane] = val;
-            device bfloat *ob = out_bf16 + q_off + lane * 4u;
-            ob[0] = bfloat(val.x);
-            ob[1] = bfloat(val.y);
-            ob[2] = bfloat(val.z);
-            ob[3] = bfloat(val.w);
+            float l_tot = 0.0f;
+            float4 o_tot = float4(0.0f);
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                if (sh_l[s] > 0.0f) {
+                    float w = metal::fast::exp2(sh_m[s] - m_max);
+                    l_tot += sh_l[s] * w;
+                    o_tot += sh_o[(uint)s * 32u + lane] * w;
+                }
+            }
+            const size_t q_off = q_base + (size_t)qi * 128u;
+            const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+            const float4 gv = ((device const float4 *)(gate_buf + q_off))[lane];
+            const float4 gate_s = float4(dmlx_sigmoid(gv.x), dmlx_sigmoid(gv.y), dmlx_sigmoid(gv.z), dmlx_sigmoid(gv.w));
+            const float4 val = (o_tot * inv_l) * gate_s;
+            if (out_f16 != 0) {
+                ((device half4 *)(out_bf16 + q_off))[lane] = half4(val);
+            } else {
+                ((device float4 *)(out_f32 + q_off))[lane] = val;
+                device bfloat *ob = out_bf16 + q_off + lane * 4u;
+                ob[0] = bfloat(val.x);
+                ob[1] = bfloat(val.y);
+                ob[2] = bfloat(val.z);
+                ob[3] = bfloat(val.w);
+            }
         }
     }
 }
@@ -2450,7 +2648,141 @@ kernel void muse_copy_tap_bf16(
     dst[((size_t)(row_off + t_idx) * (size_t)tap_count + (size_t)tap_slot) * (size_t)H + (size_t)d] =
         bfloat16_t(src[(size_t)t_idx * (size_t)H + (size_t)d]);
 }
+struct MuseKvCompactParams {
+    int start_pos;
+    int kv_cap;
+    int is_sliding;
+    int head_dim;
+    int acc_len;
+    int path[16];
+};
+
+// Threadgroup-staged KV compaction for branched tree accept (zero ring-wrap aliasing).
+kernel void muse_kv_compact_bf16(
+    device bfloat *k_cache              [[buffer(0)]],
+    device bfloat *v_cache              [[buffer(1)]],
+    constant MuseKvCompactParams &p     [[buffer(2)]],
+    uint tgid_x                         [[threadgroup_position_in_grid]],
+    uint tid                            [[thread_index_in_threadgroup]])
+{
+    const int kvh = int(tgid_x);
+    const int hd = p.head_dim;
+    threadgroup bfloat sh_k[16 * 128];
+    threadgroup bfloat sh_v[16 * 128];
+    const size_t head_base = (size_t)kvh * (size_t)p.kv_cap * (size_t)hd;
+    if (hd <= 128) {
+        for (int i = 0; i < p.acc_len; ++i) {
+            const int src_pos = p.start_pos + p.path[i];
+            const int src_slot = p.is_sliding ? (src_pos % p.kv_cap) : src_pos;
+            if (int(tid) < hd) {
+                sh_k[i * 128 + int(tid)] = k_cache[head_base + (size_t)src_slot * (size_t)hd + tid];
+                sh_v[i * 128 + int(tid)] = v_cache[head_base + (size_t)src_slot * (size_t)hd + tid];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = 0; i < p.acc_len; ++i) {
+            const int dst_pos = p.start_pos + i;
+            const int dst_slot = p.is_sliding ? (dst_pos % p.kv_cap) : dst_pos;
+            if (int(tid) < hd) {
+                k_cache[head_base + (size_t)dst_slot * (size_t)hd + tid] = sh_k[i * 128 + int(tid)];
+                v_cache[head_base + (size_t)dst_slot * (size_t)hd + tid] = sh_v[i * 128 + int(tid)];
+            }
+        }
+    }
+}
+
+kernel void muse_kv_compact_q8_gs32(
+    device uchar *k_q8                  [[buffer(0)]],
+    device bfloat2 *k_sb                [[buffer(1)]],
+    device uchar *v_q8                  [[buffer(2)]],
+    device bfloat2 *v_sb                [[buffer(3)]],
+    constant MuseKvCompactParams &p     [[buffer(4)]],
+    uint tgid_x                         [[threadgroup_position_in_grid]],
+    uint tid                            [[thread_index_in_threadgroup]])
+{
+    const int kvh = int(tgid_x);
+    const int hd = p.head_dim;
+    const int n_groups = hd >> 5;
+    threadgroup uchar sh_k[16 * 128];
+    threadgroup uchar sh_v[16 * 128];
+    threadgroup bfloat2 sh_ksb[16 * 4];
+    threadgroup bfloat2 sh_vsb[16 * 4];
+    const size_t q8_base = (size_t)kvh * (size_t)p.kv_cap * (size_t)hd;
+    const size_t sb_base = (size_t)kvh * (size_t)p.kv_cap * (size_t)n_groups;
+    if (hd <= 128 && n_groups <= 4) {
+        for (int i = 0; i < p.acc_len; ++i) {
+            const int src_pos = p.start_pos + p.path[i];
+            if (int(tid) < hd) {
+                sh_k[i * 128 + int(tid)] = k_q8[q8_base + (size_t)src_pos * (size_t)hd + tid];
+                sh_v[i * 128 + int(tid)] = v_q8[q8_base + (size_t)src_pos * (size_t)hd + tid];
+            }
+            if (int(tid) < n_groups) {
+                sh_ksb[i * 4 + int(tid)] = k_sb[sb_base + (size_t)src_pos * (size_t)n_groups + tid];
+                sh_vsb[i * 4 + int(tid)] = v_sb[sb_base + (size_t)src_pos * (size_t)n_groups + tid];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = 0; i < p.acc_len; ++i) {
+            const int dst_pos = p.start_pos + i;
+            if (int(tid) < hd) {
+                k_q8[q8_base + (size_t)dst_pos * (size_t)hd + tid] = sh_k[i * 128 + int(tid)];
+                v_q8[q8_base + (size_t)dst_pos * (size_t)hd + tid] = sh_v[i * 128 + int(tid)];
+            }
+            if (int(tid) < n_groups) {
+                k_sb[sb_base + (size_t)dst_pos * (size_t)n_groups + tid] = sh_ksb[i * 4 + int(tid)];
+                v_sb[sb_base + (size_t)dst_pos * (size_t)n_groups + tid] = sh_vsb[i * 4 + int(tid)];
+            }
+        }
+    }
+}
 )MSL";
+
+typedef struct {
+    uint32_t enabled;
+    uint32_t n_sub;
+    uint32_t depth[16];
+    uint32_t mask[16];
+} MuseTreeMetaHost;
+
+typedef struct {
+    int32_t start_pos;
+    int32_t kv_cap;
+    int32_t is_sliding;
+    int32_t head_dim;
+    int32_t acc_len;
+    int32_t path[16];
+} MuseKvCompactParamsHost;
+
+static void muse_build_tree_meta(const int32_t *parents, int32_t L, MuseTreeMetaHost *out) {
+    memset(out, 0, sizeof(*out));
+    out->n_sub = (uint32_t)L;
+    if (!parents || L <= 1 || L > 16) {
+        out->enabled = 0u;
+        return;
+    }
+    BOOL is_linear = YES;
+    for (int32_t i = 0; i < L; ++i) {
+        if (parents[i] != i - 1) {
+            is_linear = NO;
+            break;
+        }
+    }
+    if (is_linear) {
+        out->enabled = 0u;
+        return;
+    }
+    out->enabled = 1u;
+    for (int32_t i = 0; i < L; ++i) {
+        const int32_t p = parents[i];
+        if (p < 0 || p >= i) {
+            out->depth[i] = 0u;
+            out->mask[i] = (1u << (uint32_t)i);
+        } else {
+            out->depth[i] = out->depth[p] + 1u;
+            out->mask[i] = out->mask[p] | (1u << (uint32_t)i);
+        }
+    }
+}
 
 typedef struct {
     DmlxBufSlice w;
@@ -2483,6 +2815,7 @@ typedef struct {
 struct MuseGlimmerNativeEngine {
     id<MTLDevice> dev;
     id<MTLCommandQueue> queue;
+    id<MTLCommandBuffer> pending_commit_cb;
     DmlxPrefillGemm *prefill_gemm;
     DmlxPrefillAttn *prefill_attn;
     id<MTLComputePipelineState> pso_embed_f32;
@@ -2500,6 +2833,7 @@ struct MuseGlimmerNativeEngine {
     id<MTLComputePipelineState> pso_q3_gemv;
     id<MTLComputePipelineState> pso_q3_mma_sg4;
     id<MTLComputePipelineState> pso_q4_qkvg_gemv;
+    id<MTLComputePipelineState> pso_q4_g64_u4_m8_qkvg_f16;
     id<MTLComputePipelineState> pso_q4_gate_up_swiglu;
     id<MTLComputePipelineState> pso_q4_mma_sg4;
     id<MTLComputePipelineState> pso_q4_mma_bn32_sg8;
@@ -2525,6 +2859,12 @@ struct MuseGlimmerNativeEngine {
     id<MTLComputePipelineState> pso_argmax_part;
     id<MTLComputePipelineState> pso_argmax_reduce;
     id<MTLComputePipelineState> pso_argmax_reduce_n;
+    id<MTLComputePipelineState> pso_sample_part;
+    id<MTLComputePipelineState> pso_sample_reduce_single;
+    id<MTLComputePipelineState> pso_sample_reduce_single_reject;
+    id<MTLComputePipelineState> pso_sample_reduce_dual;
+    id<MTLComputePipelineState> pso_kv_compact_bf16;
+    id<MTLComputePipelineState> pso_kv_compact_q8;
 
     int32_t num_layers;
     int32_t hidden_size;
@@ -2558,6 +2898,11 @@ struct MuseGlimmerNativeEngine {
     id<MTLBuffer> b_h0;
     id<MTLBuffer> b_h1;
     id<MTLBuffer> b_ane_h[2];
+    id<MTLBuffer> b_ane_gpu_ffn[2];
+    id<MTLBuffer> b_ane_gpu_gate;
+    id<MTLBuffer> b_ane_gpu_up;
+    id<MTLBuffer> b_ane_gpu_act;
+    uint32_t ane_gpu_inter_cap;
     id<MTLBuffer> b_norm_f32;
     id<MTLBuffer> b_norm_bf16;
     id<MTLBuffer> b_q;
@@ -2578,6 +2923,9 @@ struct MuseGlimmerNativeEngine {
     id<MTLBuffer> b_argmax_val;
     id<MTLBuffer> b_argmax_idx;
     id<MTLBuffer> b_argmax_out;
+    id<MTLBuffer> b_sample_pv;
+    id<MTLBuffer> b_sample_pi;
+    id<MTLBuffer> b_sample_key_pos;
     id<MTLBuffer> b_taps;
     id<MTLBuffer> b_taps_bf16;
     id residency_set; // MTLResidencySet on macOS 15+
@@ -2675,7 +3023,10 @@ static void encode_linear_off(
     int32_t N = lin->n;
     const MuseDispatchPlan plan = muse_resolve_dispatch_plan(eng, n_tokens);
     if (lin->weight_kind == MUSE_WEIGHT_Q4) {
-        if (plan.use_prefill_gemm && (K & 63) == 0 && lin->group_size == 64) {
+        static int legacy_qmm = -1;
+        if (legacy_qmm < 0) legacy_qmm = (getenv("DMLX_MUSE_LEGACY_QMM") != NULL) ? 1 : 0;
+        if ((plan.use_prefill_gemm || (n_tokens >= 2 && !legacy_qmm)) &&
+            eng->prefill_gemm != NULL && (K & 63) == 0 && lin->group_size == 64) {
             if (x_is_f16) {
                 dmlx_prefill_gemm_encode_q4_g64_f16(
                     eng->prefill_gemm, (__bridge void *)enc,
@@ -2879,6 +3230,7 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
         eng->pso_q3_gemv = dmlx_make_pso(dev, lib, "muse_q3_gemv", "muse_glimmer_native");
         eng->pso_q3_mma_sg4 = dmlx_make_pso(dev, lib, "muse_q3_mma_sg4", "muse_glimmer_native");
         eng->pso_q4_qkvg_gemv = dmlx_make_pso(dev, lib, "muse_q4_qkvg_gemv", "muse_glimmer_native");
+        eng->pso_q4_g64_u4_m8_qkvg_f16 = dmlx_make_pso(dev, lib, "muse_q4_g64_u4_m8_qkvg_f16", "muse_glimmer_native");
         eng->pso_q4_gate_up_swiglu = dmlx_make_pso(dev, lib, "muse_q4_gate_up_swiglu_gemv", "muse_glimmer_native");
         eng->pso_q4_mma_sg4 = dmlx_make_pso(dev, lib, "muse_q4_mma_sg4", "muse_glimmer_native");
         eng->pso_q4_mma_bn32_sg8 = dmlx_make_pso(dev, lib, "muse_q4_mma_bn32_sg8", "muse_glimmer_native");
@@ -2904,16 +3256,24 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
         eng->pso_argmax_part = dmlx_make_pso(dev, lib, "dmlx_argmax_part_f32", "muse_glimmer_native");
         eng->pso_argmax_reduce = dmlx_make_pso(dev, lib, "dmlx_argmax_reduce", "muse_glimmer_native");
         eng->pso_argmax_reduce_n = dmlx_make_pso(dev, lib, "muse_argmax_reduce_n", "muse_glimmer_native");
+        eng->pso_sample_part = dmlx_make_pso(dev, lib, "dmlx_sample_topk_part_f32", "muse_glimmer_native");
+        eng->pso_sample_reduce_single = dmlx_make_pso(dev, lib, "dmlx_sample_topk_reduce_single", "muse_glimmer_native");
+        eng->pso_sample_reduce_single_reject = dmlx_make_pso(dev, lib, "dmlx_sample_topk_reduce_single_reject", "muse_glimmer_native");
+        eng->pso_sample_reduce_dual = dmlx_make_pso(dev, lib, "dmlx_sample_topk_reduce_dual", "muse_glimmer_native");
+        eng->pso_kv_compact_bf16 = dmlx_make_pso(dev, lib, "muse_kv_compact_bf16", "muse_glimmer_native");
+        eng->pso_kv_compact_q8 = dmlx_make_pso(dev, lib, "muse_kv_compact_q8_gs32", "muse_glimmer_native");
         if (!eng->pso_embed_f32 || !eng->pso_embed_bf16 || !eng->pso_embed_q4 ||
             !eng->pso_centered_rms || !eng->pso_post_add_next_norm || !eng->pso_ane_join_post_next ||
             !eng->pso_f32_matvec || !eng->pso_bf16_gemv || !eng->pso_bf16_qkvg_gemv ||
             !eng->pso_bf16_gate_up_swiglu || !eng->pso_bf16_mma_sg4 ||
-            !eng->pso_q4_gemv_bf16 || !eng->pso_q3_gemv || !eng->pso_q3_mma_sg4 || !eng->pso_q4_qkvg_gemv || !eng->pso_q4_gate_up_swiglu || !eng->pso_q4_mma_sg4 || !eng->pso_q4_mma_bn32_sg8 ||
+            !eng->pso_q4_gemv_bf16 || !eng->pso_q3_gemv || !eng->pso_q3_mma_sg4 || !eng->pso_q4_qkvg_gemv || !eng->pso_q4_g64_u4_m8_qkvg_f16 || !eng->pso_q4_gate_up_swiglu || !eng->pso_q4_mma_sg4 || !eng->pso_q4_mma_bn32_sg8 ||
             !eng->pso_q4_mma_bn32_sg8_k6656 || !eng->pso_q4_mma_bn32_sg8_k6656_argmax || !eng->pso_q4_mma_bn32_sg8_k19968 || !eng->pso_q4_mma_bn32_sg8_k4096 ||
             !eng->pso_qk_rope_kv_bf16 || !eng->pso_qk_rope_kv_q4 || !eng->pso_qk_rope_only || !kv_psos_ok ||
             !eng->pso_sdpa_single_gate_bf16_hd128 || !eng->pso_sdpa_single_gate_q8_hd128 ||
             !eng->pso_flash_merge_gate || !eng->pso_swiglu || !eng->pso_logit_tail ||
-            !eng->pso_copy_tap || !eng->pso_copy_tap_bf16 || !eng->pso_argmax_part || !eng->pso_argmax_reduce || !eng->pso_argmax_reduce_n) {
+            !eng->pso_copy_tap || !eng->pso_copy_tap_bf16 || !eng->pso_argmax_part || !eng->pso_argmax_reduce || !eng->pso_argmax_reduce_n ||
+            !eng->pso_sample_part || !eng->pso_sample_reduce_single || !eng->pso_sample_reduce_dual ||
+            !eng->pso_kv_compact_bf16 || !eng->pso_kv_compact_q8) {
             muse_glimmer_native_destroy(eng);
             return NULL;
         }
@@ -3009,7 +3369,7 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
         eng->b_h0 = dmlx_alloc_shared_buf(dev, T * H * sizeof(float), res_list);
         eng->b_h1 = dmlx_alloc_shared_buf(dev, T * H * sizeof(float), res_list);
         eng->b_norm_f32 = [dev newBufferWithLength:T_ANE * H * sizeof(float) options:MTLResourceStorageModePrivate];
-        eng->b_norm_bf16 = [dev newBufferWithLength:T_ANE * H * sizeof(uint16_t) options:MTLResourceStorageModePrivate];
+        eng->b_norm_bf16 = [dev newBufferWithLength:(T_ANE + 64u) * H * sizeof(uint16_t) options:MTLResourceStorageModePrivate];
         eng->b_q = [dev newBufferWithLength:T_ANE * Q * sizeof(float) options:MTLResourceStorageModePrivate];
         eng->b_q_bf16 = [dev newBufferWithLength:T_ANE * Q * sizeof(uint16_t) options:MTLResourceStorageModePrivate];
         eng->b_k = [dev newBufferWithLength:T_ANE * KV * sizeof(float) options:MTLResourceStorageModePrivate];
@@ -3018,7 +3378,7 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
         eng->b_fd_o = [dev newBufferWithLength:T_ANE * nh * MUSE_FLASH_NSPLIT * hd * sizeof(float) options:MTLResourceStorageModePrivate];
         eng->b_fd_ml = [dev newBufferWithLength:T_ANE * nh * MUSE_FLASH_NSPLIT * 2 * sizeof(float) options:MTLResourceStorageModePrivate];
         eng->b_attn_f32 = [dev newBufferWithLength:T_ANE * Q * sizeof(float) options:MTLResourceStorageModePrivate];
-        eng->b_attn_bf16 = [dev newBufferWithLength:T_ANE * Q * sizeof(uint16_t) options:MTLResourceStorageModePrivate];
+        eng->b_attn_bf16 = [dev newBufferWithLength:(T_ANE + 64u) * Q * sizeof(uint16_t) options:MTLResourceStorageModePrivate];
         eng->b_proj_out = [dev newBufferWithLength:T_ANE * H * sizeof(float) options:MTLResourceStorageModePrivate];
         eng->b_mlp_gate = [dev newBufferWithLength:T * I * sizeof(float) options:MTLResourceStorageModePrivate];
         eng->b_mlp_up = [dev newBufferWithLength:T * I * sizeof(float) options:MTLResourceStorageModePrivate];
@@ -3029,6 +3389,9 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
         eng->b_argmax_val = [dev newBufferWithLength:TL * max_argmax_parts * sizeof(float) options:MTLResourceStorageModePrivate];
         eng->b_argmax_idx = [dev newBufferWithLength:TL * max_argmax_parts * sizeof(int32_t) options:MTLResourceStorageModePrivate];
         eng->b_argmax_out = dmlx_alloc_shared_buf(dev, TL * sizeof(int32_t), res_list);
+        eng->b_sample_pv = [dev newBufferWithLength:TL * 32u * 32u * sizeof(float) options:MTLResourceStorageModePrivate];
+        eng->b_sample_pi = [dev newBufferWithLength:TL * 32u * 32u * sizeof(int32_t) options:MTLResourceStorageModePrivate];
+        eng->b_sample_key_pos = dmlx_alloc_shared_buf(dev, TL * sizeof(uint64_t), res_list);
         if (eng->tap_count > 0) {
             eng->b_taps = dmlx_alloc_shared_buf(dev, T * (size_t)eng->tap_count * H * sizeof(float), res_list);
         }
@@ -3046,6 +3409,10 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
 void muse_glimmer_native_destroy(MuseGlimmerNativeEngine *eng) {
     if (!eng) return;
     @autoreleasepool {
+        if (eng->pending_commit_cb) {
+            [eng->pending_commit_cb waitUntilCompleted];
+            eng->pending_commit_cb = nil;
+        }
         if (eng->prefill_gemm) {
             dmlx_prefill_gemm_destroy(eng->prefill_gemm);
             eng->prefill_gemm = NULL;
@@ -3086,6 +3453,8 @@ void muse_glimmer_native_destroy(MuseGlimmerNativeEngine *eng) {
         eng->b_token_ids = nil;
         eng->b_h0 = nil; eng->b_h1 = nil;
         eng->b_ane_h[0] = nil; eng->b_ane_h[1] = nil;
+        eng->b_ane_gpu_ffn[0] = nil; eng->b_ane_gpu_ffn[1] = nil;
+        eng->b_ane_gpu_gate = nil; eng->b_ane_gpu_up = nil; eng->b_ane_gpu_act = nil;
         eng->b_norm_f32 = nil; eng->b_norm_bf16 = nil;
         eng->b_q = nil; eng->b_q_bf16 = nil; eng->b_k = nil; eng->b_v = nil; eng->b_gate = nil;
         eng->b_fd_o = nil; eng->b_fd_ml = nil;
@@ -3095,6 +3464,7 @@ void muse_glimmer_native_destroy(MuseGlimmerNativeEngine *eng) {
         eng->b_mlp_act_f32 = nil; eng->b_mlp_act_bf16 = nil;
         eng->b_logits = nil;
         eng->b_argmax_val = nil; eng->b_argmax_idx = nil; eng->b_argmax_out = nil;
+        eng->b_sample_pv = nil; eng->b_sample_pi = nil; eng->b_sample_key_pos = nil;
         eng->b_taps = nil;
         eng->b_taps_bf16 = nil;
         eng->pso_embed_f32 = nil; eng->pso_embed_bf16 = nil; eng->pso_embed_q4 = nil;
@@ -3131,6 +3501,11 @@ void muse_glimmer_native_destroy(MuseGlimmerNativeEngine *eng) {
         eng->pso_argmax_part = nil;
         eng->pso_argmax_reduce = nil;
         eng->pso_argmax_reduce_n = nil;
+        eng->pso_sample_part = nil;
+        eng->pso_sample_reduce_single = nil;
+        eng->pso_sample_reduce_dual = nil;
+        eng->pso_kv_compact_bf16 = nil;
+        eng->pso_kv_compact_q8 = nil;
         eng->queue = nil;
         eng->dev = nil;
         free(eng);
@@ -3145,13 +3520,13 @@ static int ensure_slot_allocated(MuseGlimmerNativeEngine *eng, int32_t slot) {
     @autoreleasepool {
         NSMutableArray *res_list = [NSMutableArray array];
         const int32_t init_full_cap = (eng->kv_capacity_slot[0] > 4096) ? 4096 : eng->kv_capacity_slot[0];
-        const int32_t min_sliding_cap = (eng->sliding_window + 16 < eng->kv_capacity_slot[0])
-            ? eng->kv_capacity_slot[0] : (eng->sliding_window + 16);
         const DmlxKvFormat full_fmt = dmlx_kv_format_from_bits(eng->full_attn_kv_bits, eng->head_dim);
         for (int li = 0; li < eng->num_layers; ++li) {
             MuseLayerBuf *lb = &eng->layers[li];
             const DmlxKvFormat kv_fmt = lb->is_sliding ? DMLX_KV_BF16 : full_fmt;
-            const int32_t kv_cap = lb->is_sliding ? min_sliding_cap : init_full_cap;
+            // Match slot 0's exact sliding window capacity so prefix cache snapshots
+            // captured on slot 0 restore cleanly into slot 1.
+            const int32_t kv_cap = lb->is_sliding ? lb->kv_slot[0].kv_cap : init_full_cap;
             if (!dmlx_kv_alloc_layer(eng->dev, kv_fmt, eng->num_kv_heads, kv_cap, eng->head_dim,
                                      lb->is_sliding, res_list, &lb->kv_slot[1])) {
                 for (int j = 0; j < li; ++j) dmlx_kv_destroy_layer(&eng->layers[j].kv_slot[1]);
@@ -3253,8 +3628,16 @@ static int encode_muse_kv_and_attn_slice(
     int32_t n_sub,
     int32_t start_pos,
     BOOL use_prefill_attn_mma,
-    int32_t use_f16_prefill)
+    int32_t use_f16_prefill,
+    const MuseTreeMetaHost *tree_meta)
 {
+    MuseTreeMetaHost default_tree;
+    if (!tree_meta) {
+        memset(&default_tree, 0, sizeof(default_tree));
+        default_tree.n_sub = (uint32_t)n_sub;
+        tree_meta = &default_tree;
+    }
+    const BOOL is_tree = (tree_meta->enabled != 0u);
     DmlxKvLayer *kv = &lb->kv_slot[slot];
     const int32_t nh = eng->num_heads;
     const int32_t nkv = eng->num_kv_heads;
@@ -3289,6 +3672,9 @@ static int encode_muse_kv_and_attn_slice(
         dmlx_enc_set_bytes(enc, ec, &eng->rms_norm_eps, sizeof(float), 13);
         dmlx_enc_set_bytes(enc, ec, &eng->qk_scale_factor, sizeof(float), 14);
         dmlx_enc_set_buf(enc, ec, eng->b_q_bf16, q_bf16_off, 15);
+        MuseTreeMetaHost rope_meta = *tree_meta;
+        if (!use_prefill_attn_mma || is_tree) rope_meta.enabled |= 2u;
+        dmlx_enc_set_bytes(enc, ec, &rope_meta, sizeof(rope_meta), 16);
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n_sub, 1)
             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     } else if (kv->format == DMLX_KV_Q4_GS32 && !lb->is_sliding) {
@@ -3322,6 +3708,9 @@ static int encode_muse_kv_and_attn_slice(
         dmlx_enc_set_bytes(enc, ec, &eng->rms_norm_eps, sizeof(float), 7);
         dmlx_enc_set_bytes(enc, ec, &eng->qk_scale_factor, sizeof(float), 8);
         dmlx_enc_set_buf(enc, ec, eng->b_q_bf16, q_bf16_off, 9);
+        MuseTreeMetaHost rope_meta = *tree_meta;
+        if (!use_prefill_attn_mma || is_tree) rope_meta.enabled |= 2u;
+        dmlx_enc_set_bytes(enc, ec, &rope_meta, sizeof(rope_meta), 10);
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n_sub, 1)
             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -3329,7 +3718,7 @@ static int encode_muse_kv_and_attn_slice(
     }
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-    if (use_prefill_attn_mma) {
+    if (use_prefill_attn_mma && !is_tree) {
         DmlxPrefillAttnDesc ad;
         memset(&ad, 0, sizeof(ad));
         ad.q_buf = (__bridge void *)eng->b_q_bf16;
@@ -3358,8 +3747,8 @@ static int encode_muse_kv_and_attn_slice(
         }
         if (dmlx_prefill_attn_encode(eng->prefill_attn, (__bridge void *)enc, &ad) != 0) return -1;
         dmlx_enc_cache_reset(ec);
-    } else if (kv->format == DMLX_KV_BF16 && hd == 128 &&
-               (lb->is_sliding || (start_pos + n_sub) <= 2560)) {
+    } else if (kv->format == DMLX_KV_BF16 && hd == 128 && (nh & 3) == 0 && ((nh / nkv) & 3) == 0 &&
+               (is_tree || lb->is_sliding || (start_pos + n_sub) <= 2560)) {
         dmlx_enc_set_pso(enc, ec, eng->pso_sdpa_single_gate_bf16_hd128);
         dmlx_enc_set_buf(enc, ec, eng->b_q, q_f32_off, 0);
         dmlx_enc_set_buf(enc, ec, kv->k_data, 0, 1);
@@ -3375,10 +3764,11 @@ static int encode_muse_kv_and_attn_slice(
         dmlx_enc_set_bytes(enc, ec, &eng->sliding_window, sizeof(eng->sliding_window), 11);
         dmlx_enc_set_bytes(enc, ec, &attn_scale, sizeof(attn_scale), 12);
         dmlx_enc_set_bytes(enc, ec, &use_f16_prefill, sizeof(use_f16_prefill), 13);
-        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nh, (NSUInteger)n_sub, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    } else if (kv->format == DMLX_KV_Q8_GS32 && !lb->is_sliding && hd == 128 &&
-               (start_pos + n_sub) <= 2560) {
+        dmlx_enc_set_bytes(enc, ec, tree_meta, sizeof(*tree_meta), 14);
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(nh / 4), (NSUInteger)n_sub, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else if (kv->format == DMLX_KV_Q8_GS32 && !lb->is_sliding && hd == 128 && (nh & 3) == 0 && ((nh / nkv) & 3) == 0 &&
+               (is_tree || (start_pos + n_sub) <= 2560)) {
         dmlx_enc_set_pso(enc, ec, eng->pso_sdpa_single_gate_q8_hd128);
         dmlx_enc_set_buf(enc, ec, eng->b_q, q_f32_off, 0);
         dmlx_enc_set_buf(enc, ec, kv->k_data, 0, 1);
@@ -3394,8 +3784,9 @@ static int encode_muse_kv_and_attn_slice(
         dmlx_enc_set_bytes(enc, ec, &start_pos, sizeof(start_pos), 11);
         dmlx_enc_set_bytes(enc, ec, &attn_scale, sizeof(attn_scale), 12);
         dmlx_enc_set_bytes(enc, ec, &use_f16_prefill, sizeof(use_f16_prefill), 13);
-        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nh, (NSUInteger)n_sub, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        dmlx_enc_set_bytes(enc, ec, tree_meta, sizeof(*tree_meta), 14);
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(nh / 4), (NSUInteger)n_sub, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else {
         dmlx_kv_encode_flash_split_off(enc, ec, &eng->kv_psos, kv,
             eng->b_q, q_f32_off, eng->b_fd_o, fd_o_off, eng->b_fd_ml, fd_ml_off,
@@ -3417,6 +3808,16 @@ static int encode_muse_kv_and_attn_slice(
     return 0;
 }
 
+typedef struct {
+    float temp;
+    int32_t top_k;
+    float top_p;
+    uint64_t seed_a;
+    uint64_t seed_b;
+    uint32_t split_row;
+    const void *reject_rows;
+} MuseGpuSampleSpec;
+
 static int run_forward_impl(
     MuseGlimmerNativeEngine *eng,
     const uint32_t *token_ids,
@@ -3429,7 +3830,10 @@ static int run_forward_impl(
     float *out_hidden_f32,
     float *out_taps_f32,
     int32_t pair_n_b,
-    int32_t pair_pos_b)
+    int32_t pair_pos_b,
+    const MuseTreeMetaHost *tree_a,
+    const MuseTreeMetaHost *tree_b,
+    const MuseGpuSampleSpec *sample_spec)
 {
     if (!eng || (!token_ids && !inputs_f32) || n_tokens <= 0 || n_tokens > MUSE_MAX_PREFILL_TOKENS) {
         return -1;
@@ -3462,6 +3866,19 @@ static int run_forward_impl(
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         DmlxEncoderCache ec;
         dmlx_enc_cache_reset(&ec);
+
+        static int muse_prof_flag = -1;
+        if (muse_prof_flag < 0) muse_prof_flag = (getenv("DMLX_MUSE_PROF") != NULL) ? 1 : 0;
+        static int muse_prof_calls = 0;
+        const BOOL do_prof = (muse_prof_flag && n_tokens >= 8 && n_tokens <= 16 && (++muse_prof_calls == 5));
+        double p_qkvg = 0, p_attn = 0, p_o = 0, p_n1 = 0, p_sw = 0, p_dn = 0, p_n2 = 0, p_lm = 0;
+        #define MUSE_PROF_MARK(ACC) do { if (do_prof) { \
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted]; \
+            (ACC) += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0; \
+            cb = [eng->queue commandBuffer]; \
+            enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; \
+            dmlx_enc_cache_reset(&ec); \
+        } } while (0)
 
         NSUInteger norm_tg = 256;
         while (norm_tg > (NSUInteger)H && norm_tg > 32) norm_tg >>= 1;
@@ -3604,6 +4021,45 @@ static int run_forward_impl(
                 dmlx_enc_set_bytes(enc, &ec, &Nk, sizeof(Nk), 11);
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((total_rows + 3) / 4), 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (n_tokens >= 2 && n_tokens <= 8 &&
+                       use_f16_prefill != 0 && !use_prefill_attn_mma &&
+                       (H & 127) == 0 &&
+                       lb->q_proj.weight_kind == MUSE_WEIGHT_Q4 &&
+                       lb->k_proj.weight_kind == MUSE_WEIGHT_Q4 &&
+                       lb->v_proj.weight_kind == MUSE_WEIGHT_Q4 &&
+                       lb->gate_proj.weight_kind == MUSE_WEIGHT_Q4 &&
+                       lb->q_proj.group_size == 64 && lb->k_proj.group_size == 64 &&
+                       lb->v_proj.group_size == 64 && lb->gate_proj.group_size == 64 &&
+                       lb->gate_proj.n == lb->q_proj.n &&
+                       lb->v_proj.n == lb->k_proj.n &&
+                       (lb->q_proj.n & 15) == 0 && (lb->k_proj.n & 15) == 0) {
+                int32_t Nq = lb->q_proj.n;
+                int32_t Nk = lb->k_proj.n;
+                int32_t total_rows = 2 * Nq + 2 * Nk;
+                dmlx_enc_set_pso(enc, &ec, eng->pso_q4_g64_u4_m8_qkvg_f16);
+                dmlx_enc_set_buf(enc, &ec, eng->b_norm_bf16, 0, 0);
+                dmlx_enc_set_buf(enc, &ec, lb->q_proj.w.buf, lb->q_proj.w.offset, 1);
+                dmlx_enc_set_buf(enc, &ec, lb->q_proj.scales.buf, lb->q_proj.scales.offset, 2);
+                dmlx_enc_set_buf(enc, &ec, lb->q_proj.biases.buf, lb->q_proj.biases.offset, 3);
+                dmlx_enc_set_buf(enc, &ec, lb->k_proj.w.buf, lb->k_proj.w.offset, 4);
+                dmlx_enc_set_buf(enc, &ec, lb->k_proj.scales.buf, lb->k_proj.scales.offset, 5);
+                dmlx_enc_set_buf(enc, &ec, lb->k_proj.biases.buf, lb->k_proj.biases.offset, 6);
+                dmlx_enc_set_buf(enc, &ec, lb->v_proj.w.buf, lb->v_proj.w.offset, 7);
+                dmlx_enc_set_buf(enc, &ec, lb->v_proj.scales.buf, lb->v_proj.scales.offset, 8);
+                dmlx_enc_set_buf(enc, &ec, lb->v_proj.biases.buf, lb->v_proj.biases.offset, 9);
+                dmlx_enc_set_buf(enc, &ec, lb->gate_proj.w.buf, lb->gate_proj.w.offset, 10);
+                dmlx_enc_set_buf(enc, &ec, lb->gate_proj.scales.buf, lb->gate_proj.scales.offset, 11);
+                dmlx_enc_set_buf(enc, &ec, lb->gate_proj.biases.buf, lb->gate_proj.biases.offset, 12);
+                dmlx_enc_set_buf(enc, &ec, eng->b_q, 0, 13);
+                dmlx_enc_set_buf(enc, &ec, eng->b_k, 0, 14);
+                dmlx_enc_set_buf(enc, &ec, eng->b_v, 0, 15);
+                dmlx_enc_set_buf(enc, &ec, eng->b_gate, 0, 16);
+                dmlx_enc_set_bytes(enc, &ec, &H, sizeof(H), 17);
+                dmlx_enc_set_bytes(enc, &ec, &Nq, sizeof(Nq), 18);
+                dmlx_enc_set_bytes(enc, &ec, &Nk, sizeof(Nk), 19);
+                dmlx_enc_set_bytes(enc, &ec, &n_tokens, sizeof(n_tokens), 20);
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(total_rows / 16), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             } else {
                 encode_linear(enc, &ec, eng, eng->b_norm_f32, eng->b_norm_bf16, &lb->q_proj, eng->b_q, n_tokens, use_f16_prefill);
                 encode_linear(enc, &ec, eng, eng->b_norm_f32, eng->b_norm_bf16, &lb->k_proj, eng->b_k, n_tokens, use_f16_prefill);
@@ -3635,27 +4091,30 @@ static int run_forward_impl(
             }
 
             // 3. QK-Norm + Q * qk_scale_factor + optional RoPE + KV write
+            MUSE_PROF_MARK(p_qkvg);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             if (pair_n_b > 0) {
                 const int32_t n_a = n_tokens - pair_n_b;
-                if (encode_muse_kv_and_attn_slice(enc, &ec, eng, lb, 0, 0, n_a, start_pos, NO, use_f16_prefill) != 0) {
+                if (encode_muse_kv_and_attn_slice(enc, &ec, eng, lb, 0, 0, n_a, start_pos, NO, use_f16_prefill, tree_a) != 0) {
                     [enc endEncoding];
                     return -1;
                 }
-                if (encode_muse_kv_and_attn_slice(enc, &ec, eng, lb, 1, n_a, pair_n_b, pair_pos_b, NO, use_f16_prefill) != 0) {
+                if (encode_muse_kv_and_attn_slice(enc, &ec, eng, lb, 1, n_a, pair_n_b, pair_pos_b, NO, use_f16_prefill, tree_b) != 0) {
                     [enc endEncoding];
                     return -1;
                 }
             } else {
-                if (encode_muse_kv_and_attn_slice(enc, &ec, eng, lb, eng->active_slot, 0, n_tokens, start_pos, use_prefill_attn_mma, use_f16_prefill) != 0) {
+                if (encode_muse_kv_and_attn_slice(enc, &ec, eng, lb, eng->active_slot, 0, n_tokens, start_pos, use_prefill_attn_mma, use_f16_prefill, tree_a) != 0) {
                     [enc endEncoding];
                     return -1;
                 }
             }
 
             // 5. O projection + fused (post_attention_layernorm + residual add + pre_feedforward_layernorm)
+            MUSE_PROF_MARK(p_attn);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             encode_linear(enc, &ec, eng, eng->b_attn_f32, eng->b_attn_bf16, &lb->o_proj, eng->b_proj_out, n_tokens, use_f16_prefill);
+            MUSE_PROF_MARK(p_o);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             int32_t next_cent_1 = 1;
             dmlx_enc_set_pso(enc, &ec, eng->pso_post_add_next_norm);
@@ -3675,6 +4134,7 @@ static int run_forward_impl(
                 threadsPerThreadgroup:MTLSizeMake(norm_tg, 1, 1)];
 
             // 6. SwiGLU MLP
+            MUSE_PROF_MARK(p_n1);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             if (n_tokens == 1 &&
@@ -3712,6 +4172,25 @@ static int run_forward_impl(
                 dmlx_enc_set_bytes(enc, &ec, &I, sizeof(I), 6);
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((I + 3) / 4), 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (n_tokens >= 2 && n_tokens <= 16 && use_f16_prefill != 0 &&
+                       eng->prefill_gemm != NULL &&
+                       lb->mlp_gate_proj.weight_kind == MUSE_WEIGHT_Q4 &&
+                       lb->mlp_up_proj.weight_kind == MUSE_WEIGHT_Q4 &&
+                       lb->mlp_gate_proj.group_size == 64 &&
+                       lb->mlp_up_proj.group_size == 64 &&
+                       (H & 127) == 0 &&
+                       dmlx_prefill_gemm_encode_swiglu_q4_g64(
+                           eng->prefill_gemm, (__bridge void *)enc,
+                           (__bridge void *)eng->b_norm_bf16, 0,
+                           (__bridge void *)lb->mlp_gate_proj.w.buf, lb->mlp_gate_proj.w.offset,
+                           (__bridge void *)lb->mlp_gate_proj.scales.buf, lb->mlp_gate_proj.scales.offset,
+                           (__bridge void *)lb->mlp_gate_proj.biases.buf, lb->mlp_gate_proj.biases.offset,
+                           (__bridge void *)lb->mlp_up_proj.w.buf, lb->mlp_up_proj.w.offset,
+                           (__bridge void *)lb->mlp_up_proj.scales.buf, lb->mlp_up_proj.scales.offset,
+                           (__bridge void *)lb->mlp_up_proj.biases.buf, lb->mlp_up_proj.biases.offset,
+                           (__bridge void *)eng->b_mlp_act_bf16, 0,
+                           (uint32_t)n_tokens, (uint32_t)I, (uint32_t)H, 1, 1) == 0) {
+                dmlx_enc_cache_reset(&ec);
             } else {
                 encode_linear(enc, &ec, eng, eng->b_norm_f32, eng->b_norm_bf16, &lb->mlp_gate_proj, eng->b_mlp_gate, n_tokens, use_f16_prefill);
                 encode_linear(enc, &ec, eng, eng->b_norm_f32, eng->b_norm_bf16, &lb->mlp_up_proj, eng->b_mlp_up, n_tokens, use_f16_prefill);
@@ -3729,8 +4208,10 @@ static int run_forward_impl(
                     threadsPerThreadgroup:MTLSizeMake((NSUInteger)(mlp_total < 256 ? mlp_total : 256), 1, 1)];
             }
 
+            MUSE_PROF_MARK(p_sw);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             encode_linear(enc, &ec, eng, eng->b_mlp_act_f32, eng->b_mlp_act_bf16, &lb->mlp_down_proj, eng->b_proj_out, n_tokens, use_f16_prefill);
+            MUSE_PROF_MARK(p_dn);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             // 7. Fused (post_feedforward_layernorm + residual add + next layer's input_ln or final_norm)
@@ -3785,6 +4266,7 @@ static int run_forward_impl(
                     }
                 }
             }
+            MUSE_PROF_MARK(p_n2);
         }
 
         // 9. lm_head + logit tail (final RMSNorm was fused into the last layer's post_ffn_ln).
@@ -3795,15 +4277,16 @@ static int run_forward_impl(
         const size_t lm_x_bf16_off = lm_row_start * (size_t)H * sizeof(uint16_t);
         const MuseDispatchPlan lm_plan = muse_resolve_dispatch_plan(eng, lm_rows);
         const int32_t lm_f16 = lm_plan.lm_use_f16;
+        const BOOL want_gpu_sample = (sample_spec != NULL && sample_spec->temp > 0.0f && out_argmax_ids != NULL && !out_logits_f32);
         const BOOL use_fused_lm_argmax =
-            (!out_logits_f32 && out_argmax_ids != NULL && lm_f16 != 0 &&
+            (!want_gpu_sample && !out_logits_f32 && out_argmax_ids != NULL && lm_f16 != 0 &&
              eng->lm_head.k == 6656 && (V & 31) == 0 && !lm_plan.is_prefill_batch);
         int32_t logit_total = lm_rows * V;
         BOOL applied_softcap = NO;
 
         if (use_fused_lm_argmax) {
             const BOOL use_m16_lm = (lm_rows > 8 && eng->pso_q4_mma_bn32_m16_k6656_argmax != nil);
-            const int32_t n_parts = use_m16_lm ? (V >> 4) : (V >> 5);
+            const int32_t n_parts = V >> 4;
             dmlx_enc_set_pso(enc, &ec, use_m16_lm ? eng->pso_q4_mma_bn32_m16_k6656_argmax : eng->pso_q4_mma_bn32_sg8_k6656_argmax);
             dmlx_enc_set_buf(enc, &ec, eng->b_norm_bf16, lm_x_bf16_off, 0);
             dmlx_enc_set_buf(enc, &ec, eng->lm_head.w.buf, eng->lm_head.w.offset, 1);
@@ -3829,9 +4312,9 @@ static int run_forward_impl(
                               eng->b_norm_bf16, lm_x_bf16_off, &eng->lm_head, eng->b_logits, lm_rows, lm_f16);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            if (eng->final_logit_softcap > 0.0f && (out_logits_f32 || !out_argmax_ids)) {
+            if (eng->final_logit_softcap > 0.0f && (want_gpu_sample || out_logits_f32 || !out_argmax_ids)) {
                 // Softcap is strictly monotonic, so greedy argmax does not require tanh;
-                // run GPU softcap whenever full logits are returned or lazily read back for sampling.
+                // run GPU softcap whenever full logits or GPU sampling are requested.
                 float folded_mult = 1.0f;
                 dmlx_enc_set_pso(enc, &ec, eng->pso_logit_tail);
                 dmlx_enc_set_buf(enc, &ec, eng->b_logits, 0, 0);
@@ -3844,8 +4327,68 @@ static int run_forward_impl(
                 applied_softcap = YES;
             }
 
-            // 10. Optional GPU 2-stage Argmax (16 shards, exact tie-break, 64B readback vs 12.9MB)
-            if (out_argmax_ids) {
+            if (want_gpu_sample) {
+                uint64_t *kpos = (uint64_t *)eng->b_sample_key_pos.contents;
+                const int32_t n_a = (pair_n_b > 0) ? (lm_rows - pair_n_b) : lm_rows;
+                for (int32_t r = 0; r < n_a; ++r) {
+                    const uint32_t d = (tree_a && tree_a->enabled) ? tree_a->depth[r] : (uint32_t)r;
+                    kpos[r] = (uint64_t)(start_pos + (int32_t)d);
+                }
+                for (int32_t r = 0; r < pair_n_b; ++r) {
+                    const uint32_t d = (tree_b && tree_b->enabled) ? tree_b->depth[r] : (uint32_t)r;
+                    kpos[n_a + r] = (uint64_t)(pair_pos_b + (int32_t)d);
+                }
+                const uint32_t eff_k = (sample_spec->top_k > 0 && sample_spec->top_k <= 32) ? (uint32_t)sample_spec->top_k : 32u;
+                uint32_t sp_prm[2] = { (uint32_t)V, eff_k };
+                dmlx_enc_set_pso(enc, &ec, eng->pso_sample_part);
+                dmlx_enc_set_buf(enc, &ec, eng->b_logits, 0, 0);
+                dmlx_enc_set_buf(enc, &ec, eng->b_sample_pv, 0, 1);
+                dmlx_enc_set_buf(enc, &ec, eng->b_sample_pi, 0, 2);
+                dmlx_enc_set_bytes(enc, &ec, sp_prm, sizeof(sp_prm), 3);
+                [enc dispatchThreadgroups:MTLSizeMake(32, (NSUInteger)lm_rows, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+                uint32_t temp_bits = 0, topp_bits = 0;
+                const float eff_topp = (sample_spec->top_p > 0.0f && sample_spec->top_p <= 1.0f) ? sample_spec->top_p : 1.0f;
+                memcpy(&temp_bits, &sample_spec->temp, sizeof(uint32_t));
+                memcpy(&topp_bits, &eff_topp, sizeof(uint32_t));
+                if (pair_n_b > 0) {
+                    uint32_t rd_prm[8] = {
+                        eff_k, temp_bits, topp_bits,
+                        (uint32_t)(sample_spec->seed_a & 0xffffffffull),
+                        (uint32_t)(sample_spec->seed_a >> 32),
+                        sample_spec->split_row,
+                        (uint32_t)(sample_spec->seed_b & 0xffffffffull),
+                        (uint32_t)(sample_spec->seed_b >> 32),
+                    };
+                    dmlx_enc_set_pso(enc, &ec, eng->pso_sample_reduce_dual);
+                    dmlx_enc_set_buf(enc, &ec, eng->b_sample_pv, 0, 0);
+                    dmlx_enc_set_buf(enc, &ec, eng->b_sample_pi, 0, 1);
+                    dmlx_enc_set_buf(enc, &ec, eng->b_sample_key_pos, 0, 2);
+                    dmlx_enc_set_buf(enc, &ec, eng->b_argmax_out, 0, 3);
+                    dmlx_enc_set_bytes(enc, &ec, rd_prm, sizeof(rd_prm), 4);
+                } else {
+                    uint32_t rd_prm[5] = {
+                        eff_k, temp_bits, topp_bits,
+                        (uint32_t)(sample_spec->seed_a & 0xffffffffull),
+                        (uint32_t)(sample_spec->seed_a >> 32),
+                    };
+                    const BOOL use_rej = (sample_spec->reject_rows != NULL && lm_rows <= 16 && eng->pso_sample_reduce_single_reject != nil);
+                    dmlx_enc_set_pso(enc, &ec, use_rej ? eng->pso_sample_reduce_single_reject : eng->pso_sample_reduce_single);
+                    dmlx_enc_set_buf(enc, &ec, eng->b_sample_pv, 0, 0);
+                    dmlx_enc_set_buf(enc, &ec, eng->b_sample_pi, 0, 1);
+                    dmlx_enc_set_buf(enc, &ec, eng->b_sample_key_pos, 0, 2);
+                    dmlx_enc_set_buf(enc, &ec, eng->b_argmax_out, 0, 3);
+                    dmlx_enc_set_bytes(enc, &ec, rd_prm, sizeof(rd_prm), 4);
+                    if (use_rej) {
+                        dmlx_enc_set_bytes(enc, &ec, sample_spec->reject_rows, (size_t)lm_rows * sizeof(DmlxRejectRow), 5);
+                    }
+                }
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)lm_rows, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            } else if (out_argmax_ids) {
+                // 10. Optional GPU 2-stage Argmax (16 shards, exact tie-break, 64B readback vs 12.9MB)
                 uint32_t v_u32 = (uint32_t)V;
                 dmlx_enc_set_pso(enc, &ec, eng->pso_argmax_part);
                 dmlx_enc_set_buf(enc, &ec, eng->b_logits, 0, 0);
@@ -3870,6 +4413,14 @@ static int run_forward_impl(
             eng->last_logits_rows = 0;
             return -3;
         }
+        if (do_prof) {
+            p_lm += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+            fprintf(stderr,
+                    "[muse_verify PROF] qkvg=%.2f attn=%.2f o=%.2f n1=%.2f sw=%.2f dn=%.2f n2=%.2f lm=%.2f sum=%.2f ms\n",
+                    p_qkvg, p_attn, p_o, p_n1, p_sw, p_dn, p_n2, p_lm,
+                    p_qkvg + p_attn + p_o + p_n1 + p_sw + p_dn + p_n2 + p_lm);
+        }
+        #undef MUSE_PROF_MARK
         eng->last_logits_rows = use_fused_lm_argmax ? 0 : lm_rows;
         eng->last_logits_softcapped = applied_softcap ? 1 : 0;
 
@@ -3898,7 +4449,7 @@ int muse_glimmer_native_forward(
     float *out_logits_f32,
     float *out_taps_f32)
 {
-    return run_forward_impl(eng, NULL, inputs_f32, n_tokens, start_pos, 0, out_logits_f32, NULL, NULL, out_taps_f32, 0, 0);
+    return run_forward_impl(eng, NULL, inputs_f32, n_tokens, start_pos, 0, out_logits_f32, NULL, NULL, out_taps_f32, 0, 0, NULL, NULL, NULL);
 }
 
 int muse_glimmer_native_forward_ids(
@@ -3911,7 +4462,7 @@ int muse_glimmer_native_forward_ids(
     float *out_hidden_f32,
     float *out_taps_f32)
 {
-    return run_forward_impl(eng, token_ids, NULL, n_tokens, start_pos, 0, out_logits_f32, out_argmax_ids, out_hidden_f32, out_taps_f32, 0, 0);
+    return run_forward_impl(eng, token_ids, NULL, n_tokens, start_pos, 0, out_logits_f32, out_argmax_ids, out_hidden_f32, out_taps_f32, 0, 0, NULL, NULL, NULL);
 }
 
 int muse_glimmer_native_forward_ids_ex(
@@ -3926,7 +4477,7 @@ int muse_glimmer_native_forward_ids_ex(
     float *out_taps_f32)
 {
     return run_forward_impl(eng, token_ids, NULL, n_tokens, start_pos, logits_last_only,
-                            out_logits_f32, out_argmax_ids, out_hidden_f32, out_taps_f32, 0, 0);
+                            out_logits_f32, out_argmax_ids, out_hidden_f32, out_taps_f32, 0, 0, NULL, NULL, NULL);
 }
 
 int muse_glimmer_native_verify_pair(
@@ -3949,11 +4500,149 @@ int muse_glimmer_native_verify_pair(
     const BOOL want_argmax = (out_argmax_a != NULL && out_argmax_b != NULL);
     int rc = run_forward_impl(
         eng, ids, NULL, n_a + n_b, pos_a, 0, NULL,
-        want_argmax ? argmax : NULL, NULL, NULL, n_b, pos_b);
+        want_argmax ? argmax : NULL, NULL, NULL, n_b, pos_b, NULL, NULL, NULL);
     if (rc != 0) return rc;
     if (out_argmax_a) memcpy(out_argmax_a, argmax, (size_t)n_a * sizeof(int32_t));
     if (out_argmax_b) memcpy(out_argmax_b, argmax + n_a, (size_t)n_b * sizeof(int32_t));
     return 0;
+}
+
+int muse_glimmer_native_verify_tree_reject(
+    MuseGlimmerNativeEngine *eng,
+    const uint32_t *token_ids,
+    const int32_t *parents,
+    int32_t L,
+    int32_t start_pos,
+    int32_t *out_tokens,
+    float sample_temp,
+    int32_t sample_top_k,
+    float sample_top_p,
+    uint64_t sample_seed,
+    const void *reject_rows)
+{
+    if (!eng || !token_ids || !out_tokens || L <= 0 || L > MUSE_MAX_LOGITS_TOKENS) return -1;
+    MuseTreeMetaHost tm;
+    muse_build_tree_meta(parents, L, &tm);
+    MuseGpuSampleSpec ss = { sample_temp, sample_top_k, sample_top_p, sample_seed, 0ull, (uint32_t)L, reject_rows };
+    return run_forward_impl(
+        eng, token_ids, NULL, L, start_pos, 0, NULL, out_tokens, NULL, NULL,
+        0, 0, &tm, NULL, (sample_temp > 0.0f) ? &ss : NULL);
+}
+
+int muse_glimmer_native_verify_tree(
+    MuseGlimmerNativeEngine *eng,
+    const uint32_t *token_ids,
+    const int32_t *parents,
+    int32_t L,
+    int32_t start_pos,
+    int32_t *out_tokens,
+    float sample_temp,
+    int32_t sample_top_k,
+    float sample_top_p,
+    uint64_t sample_seed)
+{
+    return muse_glimmer_native_verify_tree_reject(
+        eng, token_ids, parents, L, start_pos, out_tokens,
+        sample_temp, sample_top_k, sample_top_p, sample_seed, NULL);
+}
+
+int muse_glimmer_native_verify_pair_trees(
+    MuseGlimmerNativeEngine *eng,
+    const uint32_t *ids_a,
+    const int32_t *parents_a,
+    int32_t n_a,
+    int32_t pos_a,
+    const uint32_t *ids_b,
+    const int32_t *parents_b,
+    int32_t n_b,
+    int32_t pos_b,
+    int32_t *out_a,
+    int32_t *out_b,
+    float sample_temp,
+    int32_t sample_top_k,
+    float sample_top_p,
+    uint64_t seed_a,
+    uint64_t seed_b)
+{
+    if (!eng || !ids_a || !ids_b || !out_a || !out_b) return -1;
+    if (n_a <= 0 || n_b <= 0 || (n_a + n_b) > MUSE_MAX_LOGITS_TOKENS) return -1;
+    uint32_t ids[MUSE_MAX_LOGITS_TOKENS];
+    int32_t out_all[MUSE_MAX_LOGITS_TOKENS];
+    memcpy(ids, ids_a, (size_t)n_a * sizeof(uint32_t));
+    memcpy(ids + n_a, ids_b, (size_t)n_b * sizeof(uint32_t));
+    MuseTreeMetaHost tm_a, tm_b;
+    muse_build_tree_meta(parents_a, n_a, &tm_a);
+    muse_build_tree_meta(parents_b, n_b, &tm_b);
+    MuseGpuSampleSpec ss = { sample_temp, sample_top_k, sample_top_p, seed_a, seed_b, (uint32_t)n_a, NULL };
+    int rc = run_forward_impl(
+        eng, ids, NULL, n_a + n_b, pos_a, 0, NULL, out_all, NULL, NULL,
+        n_b, pos_b, &tm_a, &tm_b, (sample_temp > 0.0f) ? &ss : NULL);
+    if (rc != 0) return rc;
+    memcpy(out_a, out_all, (size_t)n_a * sizeof(int32_t));
+    memcpy(out_b, out_all + n_a, (size_t)n_b * sizeof(int32_t));
+    return 0;
+}
+
+int muse_glimmer_native_commit_tree_slot(
+    MuseGlimmerNativeEngine *eng,
+    int32_t slot,
+    int32_t start_pos,
+    const int32_t *accepted_path,
+    int32_t acc_len)
+{
+    if (!eng || !accepted_path || slot < 0 || slot > 1 || acc_len <= 0 || acc_len > 16) return -1;
+    BOOL needs_compact = NO;
+    for (int32_t i = 0; i < acc_len; ++i) {
+        if (accepted_path[i] != i) {
+            needs_compact = YES;
+            break;
+        }
+    }
+    if (!needs_compact) return 0;
+
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        DmlxEncoderCache ec;
+        dmlx_enc_cache_reset(&ec);
+        MuseKvCompactParamsHost cp;
+        memset(&cp, 0, sizeof(cp));
+        cp.start_pos = start_pos;
+        cp.head_dim = eng->head_dim;
+        cp.acc_len = acc_len;
+        for (int32_t i = 0; i < acc_len; ++i) cp.path[i] = accepted_path[i];
+        const NSUInteger nkv = (NSUInteger)eng->num_kv_heads;
+
+        for (int li = 0; li < eng->num_layers; ++li) {
+            MuseLayerBuf *lb = &eng->layers[li];
+            DmlxKvLayer *kv = &lb->kv_slot[slot];
+            cp.kv_cap = kv->kv_cap;
+            cp.is_sliding = lb->is_sliding;
+            if (kv->format == DMLX_KV_BF16) {
+                dmlx_enc_set_pso(enc, &ec, eng->pso_kv_compact_bf16);
+                dmlx_enc_set_buf(enc, &ec, kv->k_data, 0, 0);
+                dmlx_enc_set_buf(enc, &ec, kv->v_data, 0, 1);
+                dmlx_enc_set_bytes(enc, &ec, &cp, sizeof(cp), 2);
+                [enc dispatchThreadgroups:MTLSizeMake(nkv, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (kv->format == DMLX_KV_Q8_GS32) {
+                dmlx_enc_set_pso(enc, &ec, eng->pso_kv_compact_q8);
+                dmlx_enc_set_buf(enc, &ec, kv->k_data, 0, 0);
+                dmlx_enc_set_buf(enc, &ec, kv->k_meta, 0, 1);
+                dmlx_enc_set_buf(enc, &ec, kv->v_data, 0, 2);
+                dmlx_enc_set_buf(enc, &ec, kv->v_meta, 0, 3);
+                dmlx_enc_set_bytes(enc, &ec, &cp, sizeof(cp), 4);
+                [enc dispatchThreadgroups:MTLSizeMake(nkv, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+        }
+        [enc endEncoding];
+        // Commit asynchronously on eng->queue so KV compaction overlaps with DFlash2 drafting;
+        // Metal FIFO queue orders the next verify CB automatically, and snapshot/restore/destroy wait.
+        [cb commit];
+        eng->pending_commit_cb = cb;
+        return 0;
+    }
 }
 
 // Shared attention + post_attn_ln + residual + pre_ffn_ln encoder for 2-half ANE prefill.
@@ -4015,7 +4704,7 @@ static int encode_muse_ane_attn_sublayer(
     }
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-    if (encode_muse_kv_and_attn_slice(enc, ec, eng, lb, eng->active_slot, 0, n_tokens, start_pos, use_prefill_attn_mma, use_f16_prefill) != 0) {
+    if (encode_muse_kv_and_attn_slice(enc, ec, eng, lb, eng->active_slot, 0, n_tokens, start_pos, use_prefill_attn_mma, use_f16_prefill, NULL) != 0) {
         return -1;
     }
 
@@ -4023,7 +4712,6 @@ static int encode_muse_ane_attn_sublayer(
     encode_linear(enc, ec, eng, eng->b_attn_f32, eng->b_attn_bf16, &lb->o_proj, eng->b_proj_out, n_tokens, use_f16_prefill);
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     int32_t next_cent_1 = 1;
-    int32_t out_bf16_for_ane = 0;
     dmlx_enc_set_pso(enc, ec, eng->pso_post_add_next_norm);
     dmlx_enc_set_buf(enc, ec, h_buf, 0, 0);
     dmlx_enc_set_buf(enc, ec, eng->b_proj_out, 0, 1);
@@ -4036,7 +4724,7 @@ static int encode_muse_ane_attn_sublayer(
     dmlx_enc_set_bytes(enc, ec, &eng->post_norm_eps, sizeof(float), 8);
     dmlx_enc_set_bytes(enc, ec, &eng->rms_norm_eps, sizeof(float), 9);
     dmlx_enc_set_bytes(enc, ec, &next_cent_1, sizeof(next_cent_1), 10);
-    dmlx_enc_set_bytes(enc, ec, &out_bf16_for_ane, sizeof(out_bf16_for_ane), 11);
+    dmlx_enc_set_bytes(enc, ec, &use_f16_prefill, sizeof(use_f16_prefill), 11);
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_tokens, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(norm_tg, 1, 1)];
     return 0;
@@ -4100,6 +4788,73 @@ static void encode_muse_embed_and_ln0(
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
+static int encode_muse_ane_gpu_ffn_tail(
+    id<MTLCommandBuffer> cb,
+    MuseGlimmerNativeEngine *eng,
+    int li,
+    int half,
+    int32_t rows,
+    uint32_t ane_inter,
+    uint32_t gpu_inter,
+    int32_t in_is_f16)
+{
+    if (gpu_inter == 0u) return 0;
+    const MuseLayerBuf *lb = &eng->layers[li];
+    const uint32_t H = (uint32_t)eng->hidden_size;
+    const uint32_t I = (uint32_t)eng->intermediate_size;
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    if (dmlx_prefill_gemm_encode_q4_g64_ex(
+            eng->prefill_gemm, (__bridge void *)enc,
+            (__bridge void *)eng->b_norm_bf16, 0,
+            (__bridge void *)lb->mlp_gate_proj.w.buf, lb->mlp_gate_proj.w.offset,
+            (__bridge void *)lb->mlp_gate_proj.scales.buf, lb->mlp_gate_proj.scales.offset,
+            (__bridge void *)lb->mlp_gate_proj.biases.buf, lb->mlp_gate_proj.biases.offset,
+            (__bridge void *)eng->b_ane_gpu_gate, 0,
+            (uint32_t)rows, gpu_inter, H, gpu_inter, ane_inter, 0u, in_is_f16, 1) != 0) {
+        [enc endEncoding];
+        return -1;
+    }
+    if (dmlx_prefill_gemm_encode_q4_g64_ex(
+            eng->prefill_gemm, (__bridge void *)enc,
+            (__bridge void *)eng->b_norm_bf16, 0,
+            (__bridge void *)lb->mlp_up_proj.w.buf, lb->mlp_up_proj.w.offset,
+            (__bridge void *)lb->mlp_up_proj.scales.buf, lb->mlp_up_proj.scales.offset,
+            (__bridge void *)lb->mlp_up_proj.biases.buf, lb->mlp_up_proj.biases.offset,
+            (__bridge void *)eng->b_ane_gpu_up, 0,
+            (uint32_t)rows, gpu_inter, H, gpu_inter, ane_inter, 0u, in_is_f16, 1) != 0) {
+        [enc endEncoding];
+        return -1;
+    }
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    int32_t mlp_total = rows * (int32_t)gpu_inter;
+    int32_t out_f16 = 1;
+    [enc setComputePipelineState:eng->pso_swiglu];
+    [enc setBuffer:eng->b_ane_gpu_gate offset:0 atIndex:0];
+    [enc setBuffer:eng->b_ane_gpu_up offset:0 atIndex:1];
+    [enc setBuffer:eng->b_ane_gpu_gate offset:0 atIndex:2];
+    [enc setBuffer:eng->b_ane_gpu_act offset:0 atIndex:3];
+    [enc setBytes:&mlp_total length:sizeof(mlp_total) atIndex:4];
+    [enc setBytes:&out_f16 length:sizeof(out_f16) atIndex:5];
+    [enc dispatchThreads:MTLSizeMake((NSUInteger)mlp_total, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake((NSUInteger)(mlp_total < 256 ? mlp_total : 256), 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    const size_t w_col_off = (size_t)(ane_inter >> 3u) * sizeof(uint32_t);
+    const size_t sb_col_off = (size_t)(ane_inter >> 6u) * sizeof(uint16_t);
+    if (dmlx_prefill_gemm_encode_q4_g64_kstrided(
+            eng->prefill_gemm, (__bridge void *)enc,
+            (__bridge void *)eng->b_ane_gpu_act, 0,
+            (__bridge void *)lb->mlp_down_proj.w.buf, lb->mlp_down_proj.w.offset + w_col_off,
+            (__bridge void *)lb->mlp_down_proj.scales.buf, lb->mlp_down_proj.scales.offset + sb_col_off,
+            (__bridge void *)lb->mlp_down_proj.biases.buf, lb->mlp_down_proj.biases.offset + sb_col_off,
+            (__bridge void *)eng->b_ane_gpu_ffn[half], 0,
+            (uint32_t)rows, H, gpu_inter, I, H, 0u, 0u, 1, 1) != 0) {
+        [enc endEncoding];
+        return -1;
+    }
+    [enc endEncoding];
+    return 0;
+}
+
 int muse_glimmer_native_prefill_ane(
     MuseGlimmerNativeEngine *eng,
     void *ane_ffn_raw,
@@ -4124,12 +4879,37 @@ int muse_glimmer_native_prefill_ane(
     @autoreleasepool {
         const int32_t H = eng->hidden_size;
         const int32_t V = eng->vocab_size;
+        const uint32_t I_full = (uint32_t)eng->intermediate_size;
+        const uint32_t ane_inter = ane_split_inter(ane);
+        const uint32_t gpu_inter = (ane_inter > 0u && ane_inter < I_full) ? (I_full - ane_inter) : 0u;
+        const int32_t has_gpu_ffn = (gpu_inter > 0u) ? 1 : 0;
+        if (has_gpu_ffn && (!eng->prefill_gemm || (gpu_inter & 63u) != 0u ||
+            eng->layers[0].mlp_gate_proj.weight_kind != MUSE_WEIGHT_Q4 ||
+            eng->layers[0].mlp_gate_proj.group_size != 64)) {
+            return -1;
+        }
         for (int h = 0; h < 2; ++h) {
             if (!eng->b_ane_h[h]) {
                 eng->b_ane_h[h] = [eng->dev newBufferWithLength:(size_t)max_half * (size_t)H * sizeof(float)
                                                        options:MTLResourceStorageModePrivate];
                 if (!eng->b_ane_h[h]) return -2;
             }
+            if (has_gpu_ffn && !eng->b_ane_gpu_ffn[h]) {
+                eng->b_ane_gpu_ffn[h] = [eng->dev newBufferWithLength:(size_t)max_half * (size_t)H * sizeof(float)
+                                                             options:MTLResourceStorageModePrivate];
+                if (!eng->b_ane_gpu_ffn[h]) return -2;
+            }
+        }
+        if (has_gpu_ffn && eng->ane_gpu_inter_cap < gpu_inter) {
+            const size_t pad_rows = (size_t)max_half + 64u;
+            eng->b_ane_gpu_gate = [eng->dev newBufferWithLength:(size_t)max_half * (size_t)gpu_inter * sizeof(float)
+                                                       options:MTLResourceStorageModePrivate];
+            eng->b_ane_gpu_up = [eng->dev newBufferWithLength:(size_t)max_half * (size_t)gpu_inter * sizeof(float)
+                                                     options:MTLResourceStorageModePrivate];
+            eng->b_ane_gpu_act = [eng->dev newBufferWithLength:pad_rows * (size_t)gpu_inter * sizeof(uint16_t)
+                                                      options:MTLResourceStorageModePrivate];
+            if (!eng->b_ane_gpu_gate || !eng->b_ane_gpu_up || !eng->b_ane_gpu_act) return -2;
+            eng->ane_gpu_inter_cap = gpu_inter;
         }
         NSUInteger norm_tg = 256;
         while (norm_tg > (NSUInteger)H && norm_tg > 32) norm_tg >>= 1;
@@ -4156,9 +4936,10 @@ int muse_glimmer_native_prefill_ane(
             ane_split_output_stride(ane, 1),
         };
 
-        // Layer 0 Half 0: Embed + Attn + prepare(L0, set0) + pack(half0) -> ANE queue
+        // Layer 0 Half 0: prepare(L0, set0) + Embed + Attn + pack(half0) -> ANE starts -> GPU tail FFN
         {
-            id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+            id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
+            if (ane_split_prepare(ane, 0, 0, (__bridge void *)cb) != 0) return -1;
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             DmlxEncoderCache ec;
             dmlx_enc_cache_reset(&ec);
@@ -4168,15 +4949,15 @@ int muse_glimmer_native_prefill_ane(
                 return -1;
             }
             [enc endEncoding];
-            if (ane_split_prepare(ane, 0, 0, (__bridge void *)cb) != 0) return -1;
-            if (ane_split_pack_buf(ane, 0, (__bridge void *)eng->b_norm_bf16, 0, na, (__bridge void *)cb) != 0) return -1;
+            if ((use_f16_prefill ? ane_split_pack_buf_f16 : ane_split_pack_buf)(ane, 0, (__bridge void *)eng->b_norm_bf16, 0, na, (__bridge void *)cb) != 0) return -1;
+            if (encode_muse_ane_gpu_ffn_tail(cb, eng, 0, 0, na, ane_inter, gpu_inter, use_f16_prefill) != 0) return -1;
             [cb commit];
             if (ane_split_queue(ane, 0, 0, na) != 0) return -1;
         }
 
-        // Layer 0 Half 1: Embed + Attn + pack(half1) -> ANE queue (overlaps with Half 0 ANE FFN)
+        // Layer 0 Half 1: Embed + Attn + pack(half1) -> ANE starts -> GPU tail FFN (overlaps with Half 0 ANE FFN)
         {
-            id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+            id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             DmlxEncoderCache ec;
             dmlx_enc_cache_reset(&ec);
@@ -4186,7 +4967,8 @@ int muse_glimmer_native_prefill_ane(
                 return -1;
             }
             [enc endEncoding];
-            if (ane_split_pack_buf(ane, 1, (__bridge void *)eng->b_norm_bf16, 0, nb, (__bridge void *)cb) != 0) return -1;
+            if ((use_f16_prefill ? ane_split_pack_buf_f16 : ane_split_pack_buf)(ane, 1, (__bridge void *)eng->b_norm_bf16, 0, nb, (__bridge void *)cb) != 0) return -1;
+            if (encode_muse_ane_gpu_ffn_tail(cb, eng, 0, 1, nb, ane_inter, gpu_inter, use_f16_prefill) != 0) return -1;
             [cb commit];
             if (ane_split_queue(ane, 1, 0, nb) != 0) return -1;
         }
@@ -4199,9 +4981,12 @@ int muse_glimmer_native_prefill_ane(
             int32_t next_cent = has_next ? 1 : 0;
             const int32_t next_f16 = has_next ? use_f16_prefill : 0;
 
-            // Half 0 join + Layer li+1 Half 0 Attn + prepare(li+1, nxt_set) + pack(half0)
+            // prepare(li+1, nxt_set) overlaps ANE wait -> Half 0 join -> Layer li+1 Half 0 Attn -> pack(half0) -> GPU tail FFN
             {
-                id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+                id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
+                if (has_next) {
+                    if (ane_split_prepare(ane, li + 1, nxt_set, (__bridge void *)cb) != 0) return -1;
+                }
                 if (ane_split_encode_wait(ane, 0, (__bridge void *)cb) != 0) return -1;
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 DmlxEncoderCache ec;
@@ -4221,6 +5006,8 @@ int muse_glimmer_native_prefill_ane(
                 dmlx_enc_set_bytes(enc, &ec, &eng->rms_norm_eps, sizeof(float), 11);
                 dmlx_enc_set_bytes(enc, &ec, &next_cent, sizeof(next_cent), 12);
                 dmlx_enc_set_bytes(enc, &ec, &next_f16, sizeof(next_f16), 13);
+                dmlx_enc_set_buf(enc, &ec, has_gpu_ffn ? eng->b_ane_gpu_ffn[0] : eng->b_ane_h[0], 0, 14);
+                dmlx_enc_set_bytes(enc, &ec, &has_gpu_ffn, sizeof(has_gpu_ffn), 15);
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)na, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(norm_tg, 1, 1)];
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -4246,8 +5033,8 @@ int muse_glimmer_native_prefill_ane(
                         return -1;
                     }
                     [enc endEncoding];
-                    if (ane_split_prepare(ane, li + 1, nxt_set, (__bridge void *)cb) != 0) return -1;
-                    if (ane_split_pack_buf(ane, 0, (__bridge void *)eng->b_norm_bf16, 0, na, (__bridge void *)cb) != 0) return -1;
+                    if ((use_f16_prefill ? ane_split_pack_buf_f16 : ane_split_pack_buf)(ane, 0, (__bridge void *)eng->b_norm_bf16, 0, na, (__bridge void *)cb) != 0) return -1;
+                    if (encode_muse_ane_gpu_ffn_tail(cb, eng, li + 1, 0, na, ane_inter, gpu_inter, use_f16_prefill) != 0) return -1;
                     [cb commit];
                     if (ane_split_queue(ane, 0, nxt_set, na) != 0) return -1;
                 } else {
@@ -4258,7 +5045,7 @@ int muse_glimmer_native_prefill_ane(
 
             // Half 1 join + Layer li+1 Half 1 Attn (or final lm_head + argmax)
             {
-                id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+                id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
                 if (ane_split_encode_wait(ane, 1, (__bridge void *)cb) != 0) return -1;
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 DmlxEncoderCache ec;
@@ -4278,6 +5065,8 @@ int muse_glimmer_native_prefill_ane(
                 dmlx_enc_set_bytes(enc, &ec, &eng->rms_norm_eps, sizeof(float), 11);
                 dmlx_enc_set_bytes(enc, &ec, &next_cent, sizeof(next_cent), 12);
                 dmlx_enc_set_bytes(enc, &ec, &next_f16, sizeof(next_f16), 13);
+                dmlx_enc_set_buf(enc, &ec, has_gpu_ffn ? eng->b_ane_gpu_ffn[1] : eng->b_ane_h[1], 0, 14);
+                dmlx_enc_set_bytes(enc, &ec, &has_gpu_ffn, sizeof(has_gpu_ffn), 15);
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nb, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(norm_tg, 1, 1)];
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -4303,7 +5092,8 @@ int muse_glimmer_native_prefill_ane(
                         return -1;
                     }
                     [enc endEncoding];
-                    if (ane_split_pack_buf(ane, 1, (__bridge void *)eng->b_norm_bf16, 0, nb, (__bridge void *)cb) != 0) return -1;
+                    if ((use_f16_prefill ? ane_split_pack_buf_f16 : ane_split_pack_buf)(ane, 1, (__bridge void *)eng->b_norm_bf16, 0, nb, (__bridge void *)cb) != 0) return -1;
+                    if (encode_muse_ane_gpu_ffn_tail(cb, eng, li + 1, 1, nb, ane_inter, gpu_inter, use_f16_prefill) != 0) return -1;
                     [cb commit];
                     if (ane_split_queue(ane, 1, nxt_set, nb) != 0) return -1;
                 } else {
@@ -4446,6 +5236,10 @@ MuseKvSnapshot *muse_glimmer_native_snapshot_kv(
     int32_t valid_len)
 {
     if (!eng || eng->num_layers <= 0 || slot < 0 || slot > 1 || valid_len <= 0) return NULL;
+    if (eng->pending_commit_cb) {
+        [eng->pending_commit_cb waitUntilCompleted];
+        eng->pending_commit_cb = nil;
+    }
     if (eng->layers[0].kv_slot[slot].k_data == nil) return NULL;
 
     const DmlxKvLayer **ptrs = (const DmlxKvLayer **)malloc((size_t)eng->num_layers * sizeof(const DmlxKvLayer *));
@@ -4473,6 +5267,10 @@ int muse_glimmer_native_restore_kv(
     const MuseKvSnapshot *snap)
 {
     if (!eng || !snap || !snap->inner || slot < 0 || slot > 1) return -1;
+    if (eng->pending_commit_cb) {
+        [eng->pending_commit_cb waitUntilCompleted];
+        eng->pending_commit_cb = nil;
+    }
 
     int rc = ensure_kv_cap_slot(eng, slot, 0, snap->inner->valid_len);
     if (rc != 0) return rc;

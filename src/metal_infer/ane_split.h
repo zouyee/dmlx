@@ -37,11 +37,27 @@ typedef struct {
     size_t biases_nbytes;
 } DmlxAneQ4View;
 
-// Generic parameterized resident ANE SwiGLU FFN constructor.
-// - hidden: must be a multiple of 512, in [512, 10240]
-// - inter:  must be a multiple of 512, in [512, 20480]
-// - min_rows / row_step / num_funcs: row bucket schedule (e.g. 128, 128, 10 -> 128..1280; 0 uses defaults)
-// - mil / mil_len: optional pre-built MIL source; pass NULL/0 to generate dynamically.
+// Generic parameterized resident ANE SwiGLU FFN constructor supporting hybrid
+// ANE+GPU channel splitting: ANE computes channels [0..inter) while `down` uses
+// `full_inter` as its weight row stride (pass `full_inter == 0` or `== inter`
+// for pure ANE). `inter` must be a multiple of 512 <= 20480; `full_inter >= inter`
+// and a multiple of 64.
+AneSplit *ane_split_create_dims_strided(
+    const DmlxAneQ4View *gate,
+    const DmlxAneQ4View *up,
+    const DmlxAneQ4View *down,
+    int layers,
+    uint32_t hidden,
+    uint32_t inter,
+    uint32_t full_inter,
+    uint32_t min_rows,
+    uint32_t row_step,
+    uint32_t num_funcs,
+    const char *mil,
+    size_t mil_len
+);
+
+// Generic parameterized resident ANE SwiGLU FFN constructor (full_inter == inter).
 AneSplit *ane_split_create_dims(
     const DmlxAneQ4View *gate,
     const DmlxAneQ4View *up,
@@ -72,6 +88,9 @@ int ane_split_pack(AneSplit *s, int half, const void *x, size_t x_bytes, int row
 // Zero-copy Metal buffer variant of `ane_split_pack` (avoids host pointer wrapping).
 int ane_split_pack_buf(AneSplit *s, int half, void *x_mtl_buf, size_t x_off, int rows, void *command_buffer);
 
+// FP16-input variant of `ane_split_pack_buf` so callers using FP16 MPP GEMMs avoid BF16 conversion.
+int ane_split_pack_buf_f16(AneSplit *s, int half, void *x_mtl_buf, size_t x_off, int rows, void *command_buffer);
+
 // Queue the ANE evaluation of `rows` rows of `half` on weight set `set`, on the smallest
 // function that holds them. It waits for the pack signal.
 int ane_split_queue(AneSplit *s, int half, int set, int rows);
@@ -91,6 +110,7 @@ void *ane_split_tx(AneSplit *s, int half, size_t *bytes);
 void *ane_split_output_buf(AneSplit *s, int half);
 uint32_t ane_split_output_stride(AneSplit *s, int half);
 void *ane_split_tx_buf(AneSplit *s, int half);
+uint32_t ane_split_inter(const AneSplit *s);
 
 // Standalone synchronous helper for unit tests and microbenchmarks.
 int ane_split_run_sync(AneSplit *s, int layer, void *x_mtl_buf, size_t x_off, int rows);

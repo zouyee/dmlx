@@ -179,6 +179,9 @@ pub fn handleStreamingCompletion(
     // thinking, text, and tool blocks so reasoning and content stream live and
     // only tool blocks are held for tool_calls.
     var structured = structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), tool_family);
+    if (structured) |*sp| {
+        if (tool_family == .muse_glimmer and openai_mod.isThinkingDisabled(state, req)) sp.startInContent();
+    }
     defer if (structured) |*sp| sp.deinit();
 
     while (true) {

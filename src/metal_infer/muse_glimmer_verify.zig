@@ -97,6 +97,56 @@ pub const c_api = struct {
         out_argmax_a: ?[*]i32,
         out_argmax_b: ?[*]i32,
     ) i32;
+    pub extern "c" fn muse_glimmer_native_verify_tree(
+        eng: *OpaqueHandle,
+        token_ids: [*]const u32,
+        parents: [*]const i32,
+        L: i32,
+        start_pos: i32,
+        out_tokens: [*]i32,
+        sample_temp: f32,
+        sample_top_k: i32,
+        sample_top_p: f32,
+        sample_seed: u64,
+    ) i32;
+    pub extern "c" fn muse_glimmer_native_verify_tree_reject(
+        eng: *OpaqueHandle,
+        token_ids: [*]const u32,
+        parents: [*]const i32,
+        L: i32,
+        start_pos: i32,
+        out_tokens: [*]i32,
+        sample_temp: f32,
+        sample_top_k: i32,
+        sample_top_p: f32,
+        sample_seed: u64,
+        reject_rows: ?*const anyopaque,
+    ) i32;
+    pub extern "c" fn muse_glimmer_native_verify_pair_trees(
+        eng: *OpaqueHandle,
+        ids_a: [*]const u32,
+        parents_a: [*]const i32,
+        n_a: i32,
+        pos_a: i32,
+        ids_b: [*]const u32,
+        parents_b: [*]const i32,
+        n_b: i32,
+        pos_b: i32,
+        out_a: [*]i32,
+        out_b: [*]i32,
+        sample_temp: f32,
+        sample_top_k: i32,
+        sample_top_p: f32,
+        seed_a: u64,
+        seed_b: u64,
+    ) i32;
+    pub extern "c" fn muse_glimmer_native_commit_tree_slot(
+        eng: *OpaqueHandle,
+        slot: i32,
+        start_pos: i32,
+        accepted_path: [*]const i32,
+        acc_len: i32,
+    ) i32;
     pub extern "c" fn muse_glimmer_native_kv_capacity(eng: *const OpaqueHandle) i32;
     pub extern "c" fn muse_glimmer_native_get_shared_ctx(eng: *OpaqueHandle, out_dev: *?*anyopaque, out_queue: *?*anyopaque) void;
     pub extern "c" fn muse_glimmer_native_forward(

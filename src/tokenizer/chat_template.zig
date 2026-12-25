@@ -192,7 +192,7 @@ pub const ChatTemplate = struct {
             .llama3 => try self.applyLlama3(messages, add_generation_prompt, &result),
             .glm => try self.applyGlm(messages, add_generation_prompt, &result),
             .inkling => try self.applyInkling(messages, add_generation_prompt, reasoning_effort, &result),
-            .muse_glimmer => try self.applyMuseGlimmer(messages, add_generation_prompt, reasoning_effort, &result),
+            .muse_glimmer => try self.applyMuseGlimmer(messages, add_generation_prompt, reasoning_effort, empty_think_override orelse self.empty_think, &result),
             .raw => try self.applyRaw(messages, add_generation_prompt, &result),
         }
 
@@ -541,15 +541,24 @@ pub const ChatTemplate = struct {
         try result.appendSlice(allocator, "<|end_message|>");
     }
 
-    /// Map OpenAI reasoning_effort (`low|medium|high|xhigh`) to Muse Glimmer 1.5's
-    /// numeric `Reasoning strength: N.` (`low=8`, `medium=32`, `high=256`, `xhigh=512`).
+    /// Map OpenAI reasoning_effort (`none|low|medium|high|xhigh`) to Muse Glimmer 1.5's
+    /// numeric `Reasoning strength: N.` (`none/off/low=8`, `medium=32`, `high=256`, `xhigh=512`).
     pub fn museGlimmerStrength(raw: ?[]const u8) []const u8 {
         const s = raw orelse return "512";
-        if (std.mem.eql(u8, s, "low") or std.mem.eql(u8, s, "minimal")) return "8";
+        if (std.mem.eql(u8, s, "none") or std.mem.eql(u8, s, "off") or
+            std.mem.eql(u8, s, "low") or std.mem.eql(u8, s, "minimal")) return "8";
         if (std.mem.eql(u8, s, "medium")) return "32";
         if (std.mem.eql(u8, s, "high")) return "256";
         if (std.mem.eql(u8, s, "xhigh") or std.mem.eql(u8, s, "max")) return "512";
         return "512";
+    }
+
+    pub fn museThinkingOff(raw_effort: ?[]const u8, empty_think: bool) bool {
+        if (empty_think) return true;
+        if (raw_effort) |s| {
+            return std.mem.eql(u8, s, "none") or std.mem.eql(u8, s, "off");
+        }
+        return false;
     }
 
     /// Trusted media-block special tokens inserted by `vision_prompt.appendImageBlock(.muse_glimmer)`.
@@ -684,9 +693,12 @@ pub const ChatTemplate = struct {
         messages: []const ChatMessage,
         add_generation_prompt: bool,
         reasoning_effort: ?[]const u8,
+        empty_think: bool,
         result: *std.ArrayList(u8),
     ) !void {
-        const strength = museGlimmerStrength(reasoning_effort orelse self.reasoning_effort);
+        const eff_raw = reasoning_effort orelse self.reasoning_effort;
+        const thinking_off = museThinkingOff(eff_raw, empty_think);
+        const strength = if (thinking_off) "8" else museGlimmerStrength(eff_raw);
         try result.appendSlice(self.allocator, self.bos_token);
         try result.appendSlice(
             self.allocator,
@@ -784,7 +796,11 @@ pub const ChatTemplate = struct {
         }
 
         if (add_generation_prompt) {
-            try result.appendSlice(self.allocator, "<|start|>assistant");
+            if (thinking_off) {
+                try result.appendSlice(self.allocator, "<|start|>assistant to=user<|message|>");
+            } else {
+                try result.appendSlice(self.allocator, "<|start|>assistant");
+            }
         }
     }
 
@@ -1146,4 +1162,10 @@ test "Muse Glimmer chat template renders strength, escaping, recipients, and too
     defer allocator.free(tv_rendered);
     try std.testing.expect(std.mem.indexOf(u8, tv_rendered, "# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., lookup)\", \"user\".<|eot|>") != null);
     try std.testing.expect(std.mem.indexOf(u8, tv_rendered, "<|image_start|><|patch|><|patch|><|image_end|>Describe < |eot|>") != null);
+
+    // reasoning_effort="none" and enable_thinking=false open the answer directly (`to=user`) with strength 8.
+    const no_think = try tpl.applyWithOptions(&msgs, true, "none", true);
+    defer allocator.free(no_think);
+    try std.testing.expect(std.mem.indexOf(u8, no_think, "Reasoning strength: 8.") != null);
+    try std.testing.expect(std.mem.endsWith(u8, no_think, "<|start|>assistant to=user<|message|>"));
 }

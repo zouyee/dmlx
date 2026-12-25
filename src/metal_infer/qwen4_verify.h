@@ -190,6 +190,19 @@ int qwen4_native_sample_lm_head(
     const uint32_t *positions,
     int32_t *out_tokens);
 
+// Same as `qwen4_native_sample_lm_head`, using exact lossless recursive rejection
+// sampling without replacement over per-row `DmlxRejectRow[L]` when `reject_rows != NULL`.
+int qwen4_native_sample_lm_head_reject(
+    Qwen4NativeEngine *eng,
+    int32_t L,
+    float temperature,
+    float top_p,
+    int32_t top_k,
+    uint64_t seed,
+    const uint32_t *positions,
+    const void *reject_rows,
+    int32_t *out_tokens);
+
 // Returns 1 if the preceding qwen4_native_sample_lm_head already executed GPU-chained
 // accept + conv/KV commit inside the verify CB, populating out_acc_len and out_path.
 int qwen4_native_last_gpu_commit(

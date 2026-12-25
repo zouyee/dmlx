@@ -16,6 +16,16 @@ pub const max_rows: i32 = 1280;
 pub const hidden: i32 = 5120;
 pub const intermediate: i32 = 17408;
 
+/// Balances multi-chunk 2-half ANE prefill evenly across `ceil(remaining / max_chunk)`
+/// chunks so the final chunk avoids a tiny, heavily-padded ANE tail.
+pub fn balancedChunkLen(remaining: usize, max_chunk: usize, min_chunk: usize) usize {
+    if (remaining <= max_chunk) return remaining;
+    const n_chunks = (remaining + max_chunk - 1) / max_chunk;
+    const even = (remaining + n_chunks - 1) / n_chunks;
+    const aligned = @min(max_chunk, (even + 1) & ~@as(usize, 1));
+    return @max(min_chunk, aligned);
+}
+
 pub const AneSplit = opaque {};
 
 pub const DmlxAneQ4View = extern struct {
@@ -26,6 +36,21 @@ pub const DmlxAneQ4View = extern struct {
     biases_ptr: ?*const anyopaque = null,
     biases_nbytes: usize = 0,
 };
+
+pub extern "c" fn ane_split_create_dims_strided(
+    gate: [*]const DmlxAneQ4View,
+    up: [*]const DmlxAneQ4View,
+    down: [*]const DmlxAneQ4View,
+    layers: c_int,
+    hidden_dim: u32,
+    inter_dim: u32,
+    full_inter_dim: u32,
+    min_r: u32,
+    row_step: u32,
+    num_funcs: u32,
+    mil: ?[*]const u8,
+    mil_len: usize,
+) ?*AneSplit;
 
 pub extern "c" fn ane_split_create_dims(
     gate: [*]const DmlxAneQ4View,
@@ -54,6 +79,7 @@ pub extern "c" fn ane_split_destroy(s: ?*AneSplit) void;
 pub extern "c" fn ane_split_prepare(s: *AneSplit, layer: c_int, set: c_int, command_buffer: *anyopaque) c_int;
 pub extern "c" fn ane_split_pack(s: *AneSplit, half: c_int, x: *const anyopaque, x_bytes: usize, rows: c_int, command_buffer: *anyopaque) c_int;
 pub extern "c" fn ane_split_pack_buf(s: *AneSplit, half: c_int, x_mtl_buf: *anyopaque, x_off: usize, rows: c_int, command_buffer: *anyopaque) c_int;
+pub extern "c" fn ane_split_pack_buf_f16(s: *AneSplit, half: c_int, x_mtl_buf: *anyopaque, x_off: usize, rows: c_int, command_buffer: *anyopaque) c_int;
 pub extern "c" fn ane_split_queue(s: *AneSplit, half: c_int, set: c_int, rows: c_int) c_int;
 pub extern "c" fn ane_split_encode_wait(s: *AneSplit, half: c_int, command_buffer: *anyopaque) c_int;
 pub extern "c" fn ane_split_failed(s: *AneSplit) c_int;
@@ -62,6 +88,7 @@ pub extern "c" fn ane_split_tx(s: *AneSplit, half: c_int, bytes: *usize) *anyopa
 pub extern "c" fn ane_split_output_buf(s: *AneSplit, half: c_int) ?*anyopaque;
 pub extern "c" fn ane_split_output_stride(s: *AneSplit, half: c_int) u32;
 pub extern "c" fn ane_split_tx_buf(s: *AneSplit, half: c_int) ?*anyopaque;
+pub extern "c" fn ane_split_inter(s: *const AneSplit) u32;
 pub extern "c" fn ane_split_run_sync(s: *AneSplit, layer: c_int, x_mtl_buf: *anyopaque, x_off: usize, rows: c_int) c_int;
 
 fn f32ToBf16(x: f32) u16 {

@@ -33,6 +33,10 @@ pub const Splitter = struct {
         return .{ .allocator = allocator };
     }
 
+    pub fn startInContent(self: *Splitter) void {
+        self.state = .content;
+    }
+
     pub fn deinit(self: *Splitter) void {
         self.reasoning.deinit(self.allocator);
         self.content.deinit(self.allocator);

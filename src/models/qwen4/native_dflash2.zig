@@ -146,6 +146,11 @@ pub const Qwen4NativeDFlash2 = struct {
     use_subset: bool = false,
     subset_oob_cnt: u32 = 0,
     min_draft_log_prob: f32 = -std.math.inf(f32),
+    cost_model: draft_tree.VerifyCostModel = .{},
+    online_cal: draft_tree.OnlineDraftCalibrator = .{},
+    last_q_raw: [32]f32 = .{0.0} ** 32,
+    last_cap: [32]f32 = .{1.0} ** 32,
+    last_draft_len: usize = 0,
     extra_rings: [3]?Df2RingSlot = .{ null, null, null },
 
     pub const Df2RingSlot = struct {
@@ -526,6 +531,7 @@ pub const Qwen4NativeDFlash2 = struct {
             self.ring_write = snap.ring_write;
             self.use_subset = self.subset_split > 0;
             self.subset_oob_cnt = 0;
+            self.last_draft_len = 0;
         } else {
             const es = try self.ensureExtraSlot(slot);
             for (0..5) |li| {
@@ -552,6 +558,7 @@ pub const Qwen4NativeDFlash2 = struct {
         self.ring_write = 0;
         self.use_subset = self.subset_split > 0;
         self.subset_oob_cnt = 0;
+        self.last_draft_len = 0;
     }
 
     pub fn sync(self: *Qwen4NativeDFlash2) void {
@@ -650,6 +657,20 @@ pub const Qwen4NativeDFlash2 = struct {
         top_p: f32,
         seed: u64,
     ) !draft_tree.DraftTree {
+        return self.draftTreeSampledWithChain(anchor, max_nodes, max_children, anchor_pos, temperature, top_p, seed, &.{});
+    }
+
+    pub fn draftTreeSampledWithChain(
+        self: *Qwen4NativeDFlash2,
+        anchor: u32,
+        max_nodes: usize,
+        max_children: usize,
+        anchor_pos: i64,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        lookup_chain: []const u32,
+    ) !draft_tree.DraftTree {
         if (self.subset_split > 0 and anchor >= @as(u32, @intCast(self.subset_split)) and anchor < @as(u32, @intCast(self.vocab_trail))) {
             self.subset_oob_cnt += 1;
             if (self.subset_oob_cnt >= 3) self.use_subset = false;
@@ -688,7 +709,12 @@ pub const Qwen4NativeDFlash2 = struct {
             }
             break :blk_lp self.min_draft_log_prob;
         };
-        return draft_tree.selectTreeBestFirstHostDirectPruned(
+        var cm = self.effectiveCostModel();
+        if (temperature == 0.0 and cm.online_greedy and self.online_cal.isReady(false)) {
+            cm.cal_override = self.online_cal.calibration(false);
+            cm.use_cal = true;
+        }
+        const tree = try draft_tree.selectTreeBestFirstHostDirectCostWithChain(
             self.allocator,
             &self.cfg,
             eff_max_nodes,
@@ -708,11 +734,155 @@ pub const Qwen4NativeDFlash2 = struct {
             top_p,
             seed,
             eff_min_lp,
+            lookup_chain,
+            cm,
         );
+        self.last_q_raw = tree.q_raw;
+        self.last_cap = tree.cap;
+        self.last_draft_len = tree.tokens.len;
+        return tree;
+    }
+
+    /// Sampled (`temperature > 0`) draft tree with per-row `DmlxRejectRow` tables
+    /// for lossless GPU recursive rejection sampling without replacement.
+    pub fn draftTreeReject(
+        self: *Qwen4NativeDFlash2,
+        anchor: u32,
+        max_nodes: usize,
+        max_children: usize,
+        anchor_pos: i64,
+        temperature: f32,
+        seed: u64,
+    ) !draft_tree.DraftTreeWithReject {
+        return self.draftTreeRejectWithChain(anchor, max_nodes, max_children, anchor_pos, temperature, 1.0, seed, &.{});
+    }
+
+    pub fn draftTreeRejectWithChain(
+        self: *Qwen4NativeDFlash2,
+        anchor: u32,
+        max_nodes: usize,
+        max_children: usize,
+        anchor_pos: i64,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        lookup_chain: []const u32,
+    ) !draft_tree.DraftTreeWithReject {
+        if (self.subset_split > 0 and anchor >= @as(u32, @intCast(self.subset_split)) and anchor < @as(u32, @intCast(self.vocab_trail))) {
+            self.subset_oob_cnt += 1;
+            if (self.subset_oob_cnt >= 3) self.use_subset = false;
+        }
+        var block_ids: [16]u32 = .{self.cfg.mask_token_id} ** 16;
+        block_ids[0] = anchor;
+        const views = self.ringViews();
+        const ctx_len: i32 = @intCast(@min(self.ring_fed, @as(i64, RING_CAPACITY)));
+        const v_split: i32 = if (self.use_subset) self.subset_split else 0;
+        const p_u: usize = self.cfg.block_size - 1;
+        const eff_max_nodes: usize = @min(max_nodes, p_u);
+        var front: df2_nv.DFlash2DraftFrontOut = undefined;
+        const rc = df2_nv.dflash2_native_draft_front_n(
+            self.eng,
+            &block_ids,
+            @intCast(self.ring_fed),
+            ctx_len,
+            RING_CAPACITY,
+            v_split,
+            @intCast(eff_max_nodes),
+            &views,
+            &front,
+        );
+        if (rc != 0) return error.DFlash2DraftFailed;
+
+        const k_u: usize = self.cfg.selector_top_k;
+        const r_u: usize = self.cfg.selector_rank;
+        const vocab_u: usize = @intCast(self.cfg.vocab_size);
+        const pcb_ptr: [*]const u16 = @ptrCast(@alignCast(self.predecessor_cb.constPtr().?));
+        const scb_ptr: [*]const u16 = @ptrCast(@alignCast(self.successor_cb.constPtr().?));
+        const eff_min_lp: f32 = blk_lp: {
+            if (std.c.getenv("DMLX_DRAFT_MIN_PROB")) |raw| {
+                const p = std.fmt.parseFloat(f32, std.mem.span(raw)) catch 0.0;
+                break :blk_lp if (p > 0.0 and p < 1.0) @log(p) else -std.math.inf(f32);
+            }
+            break :blk_lp self.min_draft_log_prob;
+        };
+        var cm = self.effectiveCostModel();
+        if (draft_tree.OnlineDraftCalibrator.enabled()) {
+            cm.cal_override = self.online_cal.calibration(true);
+        }
+        const res = try draft_tree.selectTreeRejectHostDirectWithChain(
+            self.allocator,
+            &self.cfg,
+            eff_max_nodes,
+            k_u,
+            r_u,
+            vocab_u,
+            front.cand_ids[0 .. eff_max_nodes * k_u],
+            front.unary[0 .. eff_max_nodes * k_u],
+            front.hp[0 .. eff_max_nodes * r_u],
+            scb_ptr,
+            pcb_ptr,
+            anchor,
+            anchor_pos,
+            eff_max_nodes,
+            max_children,
+            temperature,
+            top_p,
+            seed,
+            eff_min_lp,
+            lookup_chain,
+            cm,
+        );
+        self.last_q_raw = res.tree.q_raw;
+        self.last_cap = res.tree.cap;
+        self.last_draft_len = res.tree.tokens.len;
+        return res;
+    }
+
+    pub fn observeVerifyTree(
+        self: *Qwen4NativeDFlash2,
+        sampled: bool,
+        verify_ids: []const u32,
+        row_parent: []const i32,
+        pred_ids: []const i32,
+    ) void {
+        if (self.last_draft_len == 0 or verify_ids.len != self.last_draft_len + 1) {
+            self.last_draft_len = 0;
+            return;
+        }
+        self.online_cal.observeTree(
+            sampled,
+            verify_ids,
+            row_parent,
+            pred_ids,
+            self.last_q_raw[0..self.last_draft_len],
+            self.last_cap[0..self.last_draft_len],
+        );
+        self.last_draft_len = 0;
     }
 
     pub fn setMinDraftProb(self: *Qwen4NativeDFlash2, prob: f32) void {
         self.min_draft_log_prob = if (prob > 0.0 and prob < 1.0) @log(prob) else -std.math.inf(f32);
+    }
+
+    pub fn setVerifyCostModel(self: *Qwen4NativeDFlash2, cm: draft_tree.VerifyCostModel) void {
+        self.cost_model = cm;
+    }
+
+    fn effectiveCostModel(self: *const Qwen4NativeDFlash2) draft_tree.VerifyCostModel {
+        if (std.c.getenv("DMLX_COST_PRUNE")) |raw| {
+            if (std.mem.eql(u8, std.mem.span(raw), "0")) return .{};
+        }
+        var cm = self.cost_model;
+        if (std.c.getenv("DMLX_COST_BASE_MS")) |raw| {
+            if (std.fmt.parseFloat(f32, std.mem.span(raw))) |v| cm.base_ms = v else |_| {}
+        }
+        if (std.c.getenv("DMLX_COST_ROW_MS")) |raw| {
+            if (std.fmt.parseFloat(f32, std.mem.span(raw))) |v| cm.per_row_ms = v else |_| {}
+        }
+        if (std.c.getenv("DMLX_COST_OVER8_MS")) |raw| {
+            if (std.fmt.parseFloat(f32, std.mem.span(raw))) |v| cm.over8_bump_ms = v else |_| {}
+        }
+        return cm;
     }
 
     pub fn ensureExtraSlot(self: *Qwen4NativeDFlash2, slot: usize) !*Df2RingSlot {
@@ -872,7 +1042,8 @@ pub const Qwen4NativeDFlash2 = struct {
             const fed: i64 = if (active_slots[i] == 0) self.ring_fed else self.extra_rings[active_slots[i] - 1].?.ring_fed;
             const pair_ch: usize = if (max_children_override > 0) max_children_override else if (fed < 2048) 4 else 2;
             const sel_p: usize = eff_max_nodes;
-            var tree = try draft_tree.selectTreeBestFirstHostDirect(
+            // Small B=2..4 trees (3-4 nodes/slot) expand deeper chains without depth-attenuated calibration.
+            var tree = try draft_tree.selectTreeBestFirstHostDirectCostWithChain(
                 self.allocator,
                 &self.cfg,
                 sel_p,
@@ -889,13 +1060,135 @@ pub const Qwen4NativeDFlash2 = struct {
                 eff_max_nodes,
                 pair_ch,
                 0.0,
+                1.0,
                 0,
+                -std.math.inf(f32),
+                &.{},
+                .{ .use_cal = false },
             );
             defer tree.deinit();
             const n = @min(tree.tokens.len, 7);
             for (0..n) |j| {
                 out_toks[i][j] = tree.tokens[j];
                 out_pars[i][j] = tree.parents[j];
+            }
+            out_lens[i] = n;
+        }
+    }
+
+    /// Joint confidence-allocated 2-slot drafting: runs ONE weight-shared DFlash2 pair pass
+    /// and allocates `total_budget` draft nodes across both slots to maximize total expected accepts.
+    pub fn draftPairJoint(
+        self: *Qwen4NativeDFlash2,
+        slots: [2]usize,
+        anchors: [2]u32,
+        total_budget: usize,
+        max_children_override: usize,
+        temps: [2]f32,
+        top_ps: [2]f32,
+        seeds: [2]u64,
+        out_toks: *[2][7]u32,
+        out_pars: *[2][7]i32,
+        out_lens: *[2]usize,
+    ) !void {
+        const p_u: usize = self.cfg.block_size - 1;
+        const min_per: usize = if (total_budget >= 4) 2 else 1;
+        const max_per: usize = @min(p_u, @min(if (total_budget <= 6) @as(usize, 4) else @as(usize, 7), total_budget - min_per));
+
+        var block_ids: [2][16]u32 = undefined;
+        var views: [2][5]df2_nv.DFlash2RingLayerView = undefined;
+        var fronts: [2]df2_nv.DFlash2DraftFrontOut = undefined;
+        var dslots: [2]df2_nv.DFlash2DraftSlot = undefined;
+        var feds: [2]i64 = undefined;
+        var all_subset = self.subset_split > 0;
+
+        for (0..2) |i| {
+            const slot = slots[i];
+            const anchor = anchors[i];
+            block_ids[i] = .{self.cfg.mask_token_id} ** 16;
+            block_ids[i][0] = anchor;
+            feds[i] = if (slot == 0) blk: {
+                if (self.subset_split > 0 and anchor >= @as(u32, @intCast(self.subset_split)) and anchor < @as(u32, @intCast(self.vocab_trail))) {
+                    self.subset_oob_cnt += 1;
+                    if (self.subset_oob_cnt >= 3) self.use_subset = false;
+                }
+                if (!self.use_subset) all_subset = false;
+                views[i] = self.ringViews();
+                break :blk self.ring_fed;
+            } else blk: {
+                const es = try self.ensureExtraSlot(slot);
+                if (self.subset_split > 0 and anchor >= @as(u32, @intCast(self.subset_split)) and anchor < @as(u32, @intCast(self.vocab_trail))) {
+                    es.subset_oob_cnt += 1;
+                    if (es.subset_oob_cnt >= 3) es.use_subset = false;
+                }
+                if (!es.use_subset) all_subset = false;
+                views[i] = es.ringViews();
+                break :blk es.ring_fed;
+            };
+            dslots[i] = .{
+                .block_ids = &block_ids[i],
+                .q_off = @intCast(feds[i]),
+                .ctx_len = @intCast(@min(feds[i], @as(i64, RING_CAPACITY))),
+                .capacity = RING_CAPACITY,
+                .rings = &views[i],
+                .out = &fronts[i],
+            };
+        }
+
+        const v_split: i32 = if (all_subset) self.subset_split else 0;
+        const rc = df2_nv.dflash2_native_draft_front_batch(
+            self.eng,
+            &dslots,
+            2,
+            v_split,
+            @intCast(max_per),
+        );
+        if (rc != 0) return error.DFlash2DraftFailed;
+
+        const k_u: usize = self.cfg.selector_top_k;
+        const r_u: usize = self.cfg.selector_rank;
+        const vocab_u: usize = @intCast(self.cfg.vocab_size);
+        const pcb_ptr: [*]const u16 = @ptrCast(@alignCast(self.predecessor_cb.constPtr().?));
+        const scb_ptr: [*]const u16 = @ptrCast(@alignCast(self.successor_cb.constPtr().?));
+        const pair_ch: usize = if (max_children_override > 0) max_children_override else if (@max(feds[0], feds[1]) < 2048) 4 else 2;
+
+        var pair = try draft_tree.selectTreeBestFirstPairDirect(
+            self.allocator,
+            &self.cfg,
+            max_per,
+            k_u,
+            r_u,
+            vocab_u,
+            fronts[0].cand_ids[0 .. max_per * k_u],
+            fronts[0].unary[0 .. max_per * k_u],
+            fronts[0].hp[0 .. max_per * r_u],
+            anchors[0],
+            feds[0],
+            temps[0],
+            top_ps[0],
+            seeds[0],
+            fronts[1].cand_ids[0 .. max_per * k_u],
+            fronts[1].unary[0 .. max_per * k_u],
+            fronts[1].hp[0 .. max_per * r_u],
+            anchors[1],
+            feds[1],
+            temps[1],
+            top_ps[1],
+            seeds[1],
+            scb_ptr,
+            pcb_ptr,
+            total_budget,
+            pair_ch,
+        );
+        defer pair.a.deinit();
+        defer pair.b.deinit();
+
+        const trees = [2]*const draft_tree.DraftTree{ &pair.a, &pair.b };
+        for (0..2) |i| {
+            const n = @min(trees[i].tokens.len, 7);
+            for (0..n) |j| {
+                out_toks[i][j] = trees[i].tokens[j];
+                out_pars[i][j] = trees[i].parents[j];
             }
             out_lens[i] = n;
         }

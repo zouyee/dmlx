@@ -205,6 +205,17 @@ pub const NativeSpecPlanner = struct {
         return n;
     }
 
+    /// Returns a read-only Dual-SAM suffix continuation chain (`len >= 2`) for
+    /// draft-tree integration (boosts on-chain candidate priority without bypassing DFlash2).
+    pub fn queryLookupChain(self: *NativeSpecPlanner, out_tokens: *[15]u32) usize {
+        if (!self.copy_enabled or self.history.items.len < 6) return 0;
+        self.sam.ingest(self.allocator, self.history.items);
+        const hit = self.sam.queryChain(self.history.items, out_tokens.len) orelse return 0;
+        const n = @min(hit.len, out_tokens.len);
+        @memcpy(out_tokens[0..n], self.history.items[hit.start_pos .. hit.start_pos + n]);
+        return n;
+    }
+
     /// Grafts a homologous Dual-SAM continuation tail onto a neural drafter's
     /// primary chain when unused node budget remains within `self.max_nodes`.
     pub fn graftDraftTree(

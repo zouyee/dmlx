@@ -17,6 +17,7 @@ const q38_nv = @import("../../metal_infer/qwen38_verify.zig");
 const native_df2 = @import("../qwen4/native_dflash2.zig");
 const config_mod = @import("config.zig");
 const native_spec = @import("../common/native_speculative.zig");
+const draft_tree = @import("../common/draft_tree.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
 const generation = @import("../../generation.zig");
 const runtime_config = @import("../../runtime_config.zig");
@@ -142,6 +143,7 @@ pub const MuseGlimmerNativeRunner = struct {
     spec_logits_buf: ?[]f32 = null,
     max_draft_nodes: usize = 7,
     adaptive_draft_nodes: usize = 7,
+    last_acc_len: usize = 0,
     full_attn_kv_bits: u8,
     pos: i32,
     slot1_pos: i32 = 0,
@@ -407,18 +409,33 @@ pub const MuseGlimmerNativeRunner = struct {
             .k = lm_src.k,
             .n = lm_src.n,
         };
+        // Default 4-bit drafter cuts Muse's 2.33B-param 5-layer DFlash2 bandwidth in half (~18.5->9ms).
         const draft_bits: i32 = blk_db: {
             if (std.c.getenv("DMLX_DF2_DRAFT_BITS")) |raw| {
-                const v = std.fmt.parseInt(i32, std.mem.span(raw), 10) catch 8;
+                const v = std.fmt.parseInt(i32, std.mem.span(raw), 10) catch 4;
                 if (v == 4 or v == 8) break :blk_db v;
             }
-            break :blk_db 8;
+            break :blk_db 4;
+        };
+        // Muse-Glimmer DFlash2 drafts are trained without the target's output_multiplier
+        // (1/sqrt(26)) or final logit softcap (20.0); applying them scales draft logits down 5.1x.
+        // Muse-Glimmer's BPE tokenizer places frequent English/code tokens up to 200,000
+        // (e.g. TTL=149269, dataclass=173661, handshake=137377), so scan the full 202K vocab
+        // on the drafter to avoid forced mispredictions on coding and technical prose.
+        const muse_vsplit: i32 = blk_vs: {
+            if (std.c.getenv("DMLX_MUSE_DF2_VSPLIT")) |raw| {
+                if (std.fmt.parseInt(i32, std.mem.span(raw), 10)) |v| break :blk_vs v else |_| {}
+            }
+            break :blk_vs 0;
         };
         const df2 = try native_df2.Qwen4NativeDFlash2.initWithTargetSpec(self.allocator, &self.rt, drafter_dir, .{
             .vocab_size = @intCast(vocab),
+            .vocab_split = if (vocab == 202048 and muse_vsplit > 0) muse_vsplit else 0,
+            .vocab_trail = if (vocab == 202048 and muse_vsplit > 0) 200000 else 0,
+            .subset_split = if (vocab == 202048 and muse_vsplit > 0) muse_vsplit else 0,
             .softcap_after = 0,
-            .final_logit_softcap = self.cfg.text.final_logit_softcapping,
-            .output_multiplier = self.cfg.text.output_multiplier,
+            .final_logit_softcap = 0.0,
+            .output_multiplier = 1.0,
             .draft_bits = draft_bits,
             .embed_bf16 = .{ .ptr = embed_bf16.ptr, .nbytes = embed_bf16.len * 2 },
             .lm_head = lm_q38,
@@ -450,6 +467,7 @@ pub const MuseGlimmerNativeRunner = struct {
         muse_nv.muse_glimmer_native_reset_kv(self.eng);
         self.spec.reset();
         self.adaptive_draft_nodes = @min(self.max_draft_nodes, 7);
+        self.last_acc_len = 0;
         self.pos = 0;
     }
 
@@ -499,12 +517,48 @@ pub const MuseGlimmerNativeRunner = struct {
 
         var argmax_id: i32 = 0;
         const prefill_chunk = effectivePrefillChunk();
-        const ane_opt = if (tokens.len >= 256) self.ensureAneFfn() else null;
+        var offset: usize = 0;
+        if (tokens.len >= 32) {
+            const Ctx = struct { want_df2: bool };
+            const pred = struct {
+                fn ok(ctx: Ctx, pslot: *const MusePrefixSlot, is_exact: bool) bool {
+                    if (ctx.want_df2 and pslot.df2_ring == null) return false;
+                    if (is_exact and !pslot.has_first_token) return false;
+                    return true;
+                }
+            }.ok;
+            if (self.prefix_slots.findBestMatchFiltered(
+                tokens,
+                true,
+                Ctx{ .want_df2 = self.df2 != null },
+                pred,
+            )) |hit_idx| {
+                self.prefix_slots.touch(hit_idx);
+                const snap = &self.prefix_slots.slots[hit_idx].?;
+                if (self.restorePrefixSnapshot(1, snap)) {
+                    offset = snap.tokens.len;
+                    self.slot1_pos = @intCast(offset);
+                    std.log.info("[muse_glimmer] slot 1 prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
+                        offset,
+                        tokens.len,
+                        tokens.len - offset,
+                    });
+                    if (offset == tokens.len) {
+                        s1.recordPrompt(tokens, snap.first_token_id);
+                        return snap.first_token_id;
+                    }
+                } else {
+                    muse_nv.muse_glimmer_native_reset_kv(self.eng);
+                    if (self.df2) |df2| try df2.resetSlot(1);
+                }
+            }
+        }
+        const rem_initial = tokens.len - offset;
+        const ane_opt = if (rem_initial >= 256) self.ensureAneFfn() else null;
         const tail_window_start: usize = if (tokens.len > native_df2.Qwen4NativeDFlash2.ring_capacity)
             tokens.len - native_df2.Qwen4NativeDFlash2.ring_capacity
         else
             0;
-        var offset: usize = 0;
         while (offset < tokens.len) {
             const rem = tokens.len - offset;
             if (self.df2) |df2| {
@@ -512,7 +566,14 @@ pub const MuseGlimmerNativeRunner = struct {
             }
             if (ane_opt) |ane| {
                 if (rem >= 256 and ane_split_mod.ane_split_failed(ane) == 0) {
-                    const ane_chunk = @min(@as(usize, 2560), rem);
+                    const max_ane_chunk: usize = blk_ac: {
+                        if (std.c.getenv("DMLX_MUSE_ANE_CHUNK")) |raw| {
+                            const v = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 2560;
+                            break :blk_ac @max(@as(usize, 256), @min(v, @as(usize, 2560)));
+                        }
+                        break :blk_ac 2560;
+                    };
+                    const ane_chunk = @min(max_ane_chunk, rem);
                     const is_last = (offset + ane_chunk == tokens.len);
                     const out_argmax_ptr: ?[*]i32 = if (is_last) @ptrCast(&argmax_id) else null;
                     if (muse_nv.muse_glimmer_native_prefill_ane(
@@ -550,9 +611,7 @@ pub const MuseGlimmerNativeRunner = struct {
                 }
             }
 
-            // For short deltas (17..32 tokens, typical multi-turn prefix-hit suffix),
-            // two M<=16 verify-MMA passes beat BM=64 prefill GEMM by ~2.5x.
-            const chunk_len = if (rem > 16 and rem <= 32) @as(usize, 16) else @min(prefill_chunk, rem);
+            const chunk_len = @min(prefill_chunk, rem);
             const is_last = (offset + chunk_len == tokens.len);
             const out_argmax_ptr: ?[*]i32 = if (is_last) @ptrCast(&argmax_id) else null;
             if (muse_nv.muse_glimmer_native_forward_ids_ex(
@@ -744,64 +803,6 @@ pub const MuseGlimmerNativeRunner = struct {
         const idx1: usize = 1 - idx0;
         if (active_slots[idx0] != 0 or active_slots[idx1] != 1) return error.InvalidSlot;
 
-        const s1 = self.ensureSlot1Spec();
-        var dt0: [7]u32 = undefined;
-        var dp0: [7]i32 = undefined;
-        var dt1: [7]u32 = undefined;
-        var dp1: [7]i32 = undefined;
-        var n0: usize = self.spec.queryBypass(&dt0, &dp0);
-        var n1: usize = s1.queryBypass(&dt1, &dp1);
-
-        if (self.df2) |df2| {
-            if (n0 > 0 and n1 > 0) {
-                df2.sync();
-            } else {
-                var need_slots: [2]usize = undefined;
-                var need_anchors: [2]u32 = undefined;
-                var n_need: usize = 0;
-                if (n0 == 0) {
-                    need_slots[n_need] = 0;
-                    need_anchors[n_need] = anchors[idx0];
-                    n_need += 1;
-                }
-                if (n1 == 0) {
-                    need_slots[n_need] = 1;
-                    need_anchors[n_need] = anchors[idx1];
-                    n_need += 1;
-                }
-                var bt_toks: [2][7]u32 = undefined;
-                var bt_pars: [2][7]i32 = undefined;
-                var bt_lens: [2]usize = .{ 0, 0 };
-                try df2.draftBatchWithBranching(
-                    need_slots[0..n_need],
-                    need_anchors[0..n_need],
-                    @min(self.max_draft_nodes, 7),
-                    1,
-                    bt_toks[0..n_need],
-                    bt_pars[0..n_need],
-                    bt_lens[0..n_need],
-                );
-                for (0..n_need) |k| {
-                    if (need_slots[k] == 0) {
-                        n0 = @min(bt_lens[k], 7);
-                        for (0..n0) |i| dt0[i] = bt_toks[k][i];
-                    } else {
-                        n1 = @min(bt_lens[k], 7);
-                        for (0..n1) |i| dt1[i] = bt_toks[k][i];
-                    }
-                }
-            }
-        }
-
-        const l0: usize = @min(1 + n0, 8);
-        const l1: usize = @min(1 + n1, 8);
-        var ids0: [8]u32 = undefined;
-        var ids1: [8]u32 = undefined;
-        ids0[0] = anchors[idx0];
-        for (1..l0) |i| ids0[i] = dt0[i - 1];
-        ids1[0] = anchors[idx1];
-        for (1..l1) |i| ids1[i] = dt1[i - 1];
-
         const p0_opt: ?generation.NativeSampleParams = if (sample_params) |ps|
             (if (ps[idx0].temperature > 0.0) ps[idx0] else null)
         else
@@ -810,121 +811,246 @@ pub const MuseGlimmerNativeRunner = struct {
             (if (ps[idx1].temperature > 0.0) ps[idx1] else null)
         else
             null;
-        const any_sampled = (p0_opt != null or p1_opt != null);
-        const row_buf: ?[]f32 = if (any_sampled)
-            (try self.ensureSpecLogitsBuf())[0..self.cfg.text.vocab_size]
-        else
-            null;
+        const can_tree: bool = (self.full_attn_kv_bits != 4);
+        const pair_max_ch: usize = if (can_tree) 4 else 1;
+        const seed0: u64 = if (p0_opt) |p| p.rand.int(u64) else 0;
+        const seed1: u64 = if (p1_opt) |p| p.rand.int(u64) else 0;
+        const both_same_samp: bool = blk_ss: {
+            if (p0_opt != null and p1_opt != null) {
+                const a = p0_opt.?;
+                const b = p1_opt.?;
+                break :blk_ss (a.temperature == b.temperature and a.top_k == b.top_k and a.top_p == b.top_p);
+            }
+            break :blk_ss false;
+        };
 
-        var argmax0: [8]i32 = undefined;
-        var argmax1: [8]i32 = undefined;
+        // Keep pair verify on M4 Pro's M=8 roofline ridge point (total 6 draft nodes + 2 anchors = 8 rows),
+        // allocating slots dynamically (4+2 / 3+3 / 2+4) by draft confidence at zero extra verify cost.
+        const b2_explicit_nodes: ?usize = blk_b2: {
+            if (std.c.getenv("DMLX_MUSE_B2_NODES")) |raw| {
+                const v = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch break :blk_b2 null;
+                break :blk_b2 @max(@as(usize, 1), @min(v, @min(self.max_draft_nodes, 7)));
+            }
+            break :blk_b2 null;
+        };
+        const b2_max_nodes: usize = b2_explicit_nodes orelse @min(self.max_draft_nodes, 5);
+
+        const s1 = self.ensureSlot1Spec();
+        var dt0: [7]u32 = undefined;
+        var dp0: [7]i32 = undefined;
+        var dt1: [7]u32 = undefined;
+        var dp1: [7]i32 = undefined;
+        var n0: usize = 0;
+        var n1: usize = 0;
+        if (self.df2 == null) {
+            n0 = @min(self.spec.queryBypass(&dt0, &dp0), b2_max_nodes);
+            n1 = @min(s1.queryBypass(&dt1, &dp1), b2_max_nodes);
+        }
+
+        if (self.df2) |df2| {
+            if (b2_explicit_nodes == null) {
+                var bt_toks: [2][7]u32 = undefined;
+                var bt_pars: [2][7]i32 = undefined;
+                var bt_lens: [2]usize = .{ 0, 0 };
+                const t0: f32 = if (p0_opt) |p| p.temperature else 0.0;
+                const t1: f32 = if (p1_opt) |p| p.temperature else 0.0;
+                const tp0: f32 = if (p0_opt) |p| (if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0) else 1.0;
+                const tp1: f32 = if (p1_opt) |p| (if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0) else 1.0;
+                try df2.draftPairJoint(
+                    .{ 0, 1 },
+                    .{ anchors[idx0], anchors[idx1] },
+                    6,
+                    pair_max_ch,
+                    .{ t0, t1 },
+                    .{ tp0, tp1 },
+                    .{ seed0, seed1 },
+                    &bt_toks,
+                    &bt_pars,
+                    &bt_lens,
+                );
+                n0 = @min(bt_lens[0], 5);
+                for (0..n0) |i| {
+                    dt0[i] = bt_toks[0][i];
+                    dp0[i] = bt_pars[0][i];
+                }
+                n1 = @min(bt_lens[1], 5);
+                for (0..n1) |i| {
+                    dt1[i] = bt_toks[1][i];
+                    dp1[i] = bt_pars[1][i];
+                }
+            } else {
+                var bt_toks: [2][7]u32 = undefined;
+                var bt_pars: [2][7]i32 = undefined;
+                var bt_lens: [2]usize = .{ 0, 0 };
+                const pair_s = [_]usize{ 0, 1 };
+                const pair_a = [_]u32{ anchors[idx0], anchors[idx1] };
+                try df2.draftBatchWithBranching(
+                    &pair_s,
+                    &pair_a,
+                    b2_max_nodes,
+                    pair_max_ch,
+                    &bt_toks,
+                    &bt_pars,
+                    &bt_lens,
+                );
+                n0 = @min(bt_lens[0], b2_max_nodes);
+                for (0..n0) |i| {
+                    dt0[i] = bt_toks[0][i];
+                    dp0[i] = bt_pars[0][i];
+                }
+                n1 = @min(bt_lens[1], b2_max_nodes);
+                for (0..n1) |i| {
+                    dt1[i] = bt_toks[1][i];
+                    dp1[i] = bt_pars[1][i];
+                }
+            }
+        }
+
+        const l0: usize = @min(1 + n0, b2_max_nodes + 1);
+        const l1: usize = @min(1 + n1, b2_max_nodes + 1);
+        var ids0: [8]u32 = undefined;
+        var ids1: [8]u32 = undefined;
+        var pars0: [8]i32 = undefined;
+        var pars1: [8]i32 = undefined;
+        ids0[0] = anchors[idx0];
+        pars0[0] = -1;
+        for (1..l0) |i| {
+            ids0[i] = dt0[i - 1];
+            pars0[i] = if (can_tree) dp0[i - 1] + 1 else @as(i32, @intCast(i)) - 1;
+        }
+        ids1[0] = anchors[idx1];
+        pars1[0] = -1;
+        for (1..l1) |i| {
+            ids1[i] = dt1[i - 1];
+            pars1[i] = if (can_tree) dp1[i - 1] + 1 else @as(i32, @intCast(i)) - 1;
+        }
+
+        const any_sampled = (p0_opt != null or p1_opt != null);
+        const use_gpu_pair_path = (!any_sampled or both_same_samp);
+
+        var pred0: [8]i32 = undefined;
+        var pred1: [8]i32 = undefined;
         const base_pos0 = self.pos;
         const base_pos1 = self.slot1_pos;
         const t_verify_start = std.c.mach_absolute_time();
-        // When any slot samples, pass null argmax outputs so `verify_pair` populates `b_logits`
-        // rather than taking the fused lm_head argmax shortcut.
-        if (muse_nv.muse_glimmer_native_verify_pair(
-            self.eng,
-            &ids0,
-            @intCast(l0),
-            base_pos0,
-            &ids1,
-            @intCast(l1),
-            base_pos1,
-            if (any_sampled) null else &argmax0,
-            if (any_sampled) null else &argmax1,
-        ) != 0) return error.MuseNativeForwardFailed;
-        const verify_ms: f64 = @as(f64, @floatFromInt(std.c.mach_absolute_time() - t_verify_start)) / 24000.0;
-        errdefer {
-            muse_nv.muse_glimmer_native_rollback_kv_slot(self.eng, 0, base_pos0);
-            muse_nv.muse_glimmer_native_rollback_kv_slot(self.eng, 1, base_pos1);
-        }
 
         var acc0: usize = 0;
         var acc1: usize = 0;
+        var local_path0: [8]i32 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+        var local_path1: [8]i32 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
         var global_paths: [2][8]i32 = .{ .{ 0, 0, 0, 0, 0, 0, 0, 0 }, .{ 0, 0, 0, 0, 0, 0, 0, 0 } };
-        if (p0_opt) |p| {
-            const buf = row_buf.?;
-            for (0..l0) |i| {
-                if (muse_nv.muse_glimmer_native_read_logits_row(self.eng, @intCast(i), buf.ptr) != 0) {
-                    return error.MuseNativeForwardFailed;
-                }
-                const draft_next: ?u32 = if (i + 1 < l0) ids0[i + 1] else null;
-                const vr = native_spec.verifySampledToken(buf, draft_next, p.temperature, p.top_k, p.top_p, p.rand);
-                out_tokens[idx0][acc0] = vr.token;
-                global_paths[0][acc0] = @intCast(i);
-                acc0 += 1;
-                if (!vr.accepted) break;
-            }
-        } else if (any_sampled) {
-            const buf = row_buf.?;
-            for (0..l0) |i| {
-                if (muse_nv.muse_glimmer_native_read_logits_row(self.eng, @intCast(i), buf.ptr) != 0) {
-                    return error.MuseNativeForwardFailed;
-                }
-                var best_id: u32 = 0;
-                var best_v: f32 = -std.math.inf(f32);
-                for (buf, 0..) |v, vi| {
-                    if (v > best_v) {
-                        best_v = v;
-                        best_id = @intCast(vi);
-                    }
-                }
-                out_tokens[idx0][acc0] = best_id;
-                global_paths[0][acc0] = @intCast(i);
-                acc0 += 1;
-                if (i + 1 >= l0 or best_id != ids0[i + 1]) break;
-            }
+
+        if (use_gpu_pair_path) {
+            const eff_temp: f32 = if (both_same_samp) p0_opt.?.temperature else 0.0;
+            const eff_topk: i32 = if (both_same_samp and p0_opt.?.top_k > 0 and p0_opt.?.top_k <= 32) @intCast(p0_opt.?.top_k) else 32;
+            const eff_topp: f32 = if (both_same_samp and p0_opt.?.top_p > 0.0 and p0_opt.?.top_p <= 1.0) p0_opt.?.top_p else 1.0;
+            if (muse_nv.muse_glimmer_native_verify_pair_trees(
+                self.eng,
+                &ids0,
+                &pars0,
+                @intCast(l0),
+                base_pos0,
+                &ids1,
+                &pars1,
+                @intCast(l1),
+                base_pos1,
+                &pred0,
+                &pred1,
+                eff_temp,
+                eff_topk,
+                eff_topp,
+                seed0,
+                seed1,
+            ) != 0) return error.MuseNativeForwardFailed;
+            acc0 = native_spec.NativeSpecPlanner.walkGreedyTree(
+                ids0[0..l0],
+                pars0[0..l0],
+                pred0[0..l0],
+                local_path0[0..l0],
+                out_tokens[idx0][0..l0],
+            );
+            acc1 = native_spec.NativeSpecPlanner.walkGreedyTree(
+                ids1[0..l1],
+                pars1[0..l1],
+                pred1[0..l1],
+                local_path1[0..l1],
+                out_tokens[idx1][0..l1],
+            );
+            for (0..acc0) |i| global_paths[0][i] = local_path0[i];
+            for (0..acc1) |i| global_paths[1][i] = @as(i32, @intCast(l0)) + local_path1[i];
         } else {
-            for (0..l0) |i| {
-                const pred: u32 = @intCast(@max(argmax0[i], 0));
-                out_tokens[idx0][acc0] = pred;
-                global_paths[0][acc0] = @intCast(i);
-                acc0 += 1;
-                if (i + 1 >= l0 or pred != ids0[i + 1]) break;
+            const row_buf = (try self.ensureSpecLogitsBuf())[0..self.cfg.text.vocab_size];
+            if (muse_nv.muse_glimmer_native_verify_pair(
+                self.eng,
+                &ids0,
+                @intCast(l0),
+                base_pos0,
+                &ids1,
+                @intCast(l1),
+                base_pos1,
+                null,
+                null,
+            ) != 0) return error.MuseNativeForwardFailed;
+            if (p0_opt) |p| {
+                for (0..l0) |i| {
+                    if (muse_nv.muse_glimmer_native_read_logits_row(self.eng, @intCast(i), row_buf.ptr) != 0) return error.MuseNativeForwardFailed;
+                    const draft_next: ?u32 = if (i + 1 < l0) ids0[i + 1] else null;
+                    const vr = native_spec.verifySampledToken(row_buf, draft_next, p.temperature, p.top_k, p.top_p, p.rand);
+                    out_tokens[idx0][acc0] = vr.token;
+                    local_path0[acc0] = @intCast(i);
+                    global_paths[0][acc0] = @intCast(i);
+                    acc0 += 1;
+                    if (!vr.accepted) break;
+                }
+            } else {
+                for (0..l0) |i| {
+                    if (muse_nv.muse_glimmer_native_read_logits_row(self.eng, @intCast(i), row_buf.ptr) != 0) return error.MuseNativeForwardFailed;
+                    var best_id: u32 = 0;
+                    var best_v: f32 = -std.math.inf(f32);
+                    for (row_buf, 0..) |v, vi| {
+                        if (v > best_v) {
+                            best_v = v;
+                            best_id = @intCast(vi);
+                        }
+                    }
+                    out_tokens[idx0][acc0] = best_id;
+                    local_path0[acc0] = @intCast(i);
+                    global_paths[0][acc0] = @intCast(i);
+                    acc0 += 1;
+                    if (i + 1 >= l0 or best_id != ids0[i + 1]) break;
+                }
+            }
+            if (p1_opt) |p| {
+                for (0..l1) |i| {
+                    if (muse_nv.muse_glimmer_native_read_logits_row(self.eng, @intCast(l0 + i), row_buf.ptr) != 0) return error.MuseNativeForwardFailed;
+                    const draft_next: ?u32 = if (i + 1 < l1) ids1[i + 1] else null;
+                    const vr = native_spec.verifySampledToken(row_buf, draft_next, p.temperature, p.top_k, p.top_p, p.rand);
+                    out_tokens[idx1][acc1] = vr.token;
+                    local_path1[acc1] = @intCast(i);
+                    global_paths[1][acc1] = @intCast(l0 + i);
+                    acc1 += 1;
+                    if (!vr.accepted) break;
+                }
+            } else {
+                for (0..l1) |i| {
+                    if (muse_nv.muse_glimmer_native_read_logits_row(self.eng, @intCast(l0 + i), row_buf.ptr) != 0) return error.MuseNativeForwardFailed;
+                    var best_id: u32 = 0;
+                    var best_v: f32 = -std.math.inf(f32);
+                    for (row_buf, 0..) |v, vi| {
+                        if (v > best_v) {
+                            best_v = v;
+                            best_id = @intCast(vi);
+                        }
+                    }
+                    out_tokens[idx1][acc1] = best_id;
+                    local_path1[acc1] = @intCast(i);
+                    global_paths[1][acc1] = @intCast(l0 + i);
+                    acc1 += 1;
+                    if (i + 1 >= l1 or best_id != ids1[i + 1]) break;
+                }
             }
         }
-        if (p1_opt) |p| {
-            const buf = row_buf.?;
-            for (0..l1) |i| {
-                if (muse_nv.muse_glimmer_native_read_logits_row(self.eng, @intCast(l0 + i), buf.ptr) != 0) {
-                    return error.MuseNativeForwardFailed;
-                }
-                const draft_next: ?u32 = if (i + 1 < l1) ids1[i + 1] else null;
-                const vr = native_spec.verifySampledToken(buf, draft_next, p.temperature, p.top_k, p.top_p, p.rand);
-                out_tokens[idx1][acc1] = vr.token;
-                global_paths[1][acc1] = @intCast(l0 + i);
-                acc1 += 1;
-                if (!vr.accepted) break;
-            }
-        } else if (any_sampled) {
-            const buf = row_buf.?;
-            for (0..l1) |i| {
-                if (muse_nv.muse_glimmer_native_read_logits_row(self.eng, @intCast(l0 + i), buf.ptr) != 0) {
-                    return error.MuseNativeForwardFailed;
-                }
-                var best_id: u32 = 0;
-                var best_v: f32 = -std.math.inf(f32);
-                for (buf, 0..) |v, vi| {
-                    if (v > best_v) {
-                        best_v = v;
-                        best_id = @intCast(vi);
-                    }
-                }
-                out_tokens[idx1][acc1] = best_id;
-                global_paths[1][acc1] = @intCast(l0 + i);
-                acc1 += 1;
-                if (i + 1 >= l1 or best_id != ids1[i + 1]) break;
-            }
-        } else {
-            for (0..l1) |i| {
-                const pred: u32 = @intCast(@max(argmax1[i], 0));
-                out_tokens[idx1][acc1] = pred;
-                global_paths[1][acc1] = @intCast(l0 + i);
-                acc1 += 1;
-                if (i + 1 >= l1 or pred != ids1[i + 1]) break;
-            }
-        }
+        const verify_ms: f64 = @as(f64, @floatFromInt(std.c.mach_absolute_time() - t_verify_start)) / 24000.0;
 
         if (self.df2) |df2| {
             if (muse_nv.muse_glimmer_native_taps_bf16(self.eng)) |tap_ptr| {
@@ -932,6 +1058,10 @@ pub const MuseGlimmerNativeRunner = struct {
                 const pair_lens = [_]usize{ acc0, acc1 };
                 try df2.observeTapBatch(tap_ptr, @intCast(l0 + l1), &pair_slots, &global_paths, &pair_lens);
             }
+        }
+        if (use_gpu_pair_path and can_tree) {
+            if (muse_nv.muse_glimmer_native_commit_tree_slot(self.eng, 0, base_pos0, &local_path0, @intCast(acc0)) != 0) return error.MuseNativeForwardFailed;
+            if (muse_nv.muse_glimmer_native_commit_tree_slot(self.eng, 1, base_pos1, &local_path1, @intCast(acc1)) != 0) return error.MuseNativeForwardFailed;
         }
         if (acc0 < l0) muse_nv.muse_glimmer_native_rollback_kv_slot(self.eng, 0, base_pos0 + @as(i32, @intCast(acc0)));
         if (acc1 < l1) muse_nv.muse_glimmer_native_rollback_kv_slot(self.eng, 1, base_pos1 + @as(i32, @intCast(acc1)));
@@ -1000,13 +1130,29 @@ pub const MuseGlimmerNativeRunner = struct {
             };
         }
 
-        // 10 buckets (128, 256, ..., 1280) -> single-pass 2-half chunks up to 2560 tokens.
-        self.ane_ffn = ane_split_mod.ane_split_create_dims(
+        // Default 2560-aligned ANE split offloads the trailing partial segment (2048 ch)
+        // to the idle GPU via sg4_64x64 MPP GEMM, eliminating 1 full ANE IOSurface segment
+        // (-760 ms on 4K prefill). Override with DMLX_ANE_GPU_INTER=0 for pure ANE.
+        const ane_inter: u32 = blk_ai: {
+            if (std.c.getenv("DMLX_ANE_GPU_INTER")) |raw| {
+                const g = std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 0;
+                if (g == 0) break :blk_ai inter;
+                if (g >= 512 and g < inter and (g % 512) == 0) break :blk_ai inter - g;
+            }
+            const aligned = (inter / 2560) * 2560;
+            const rem = inter - aligned;
+            if (aligned >= 2560 and rem >= 512 and (rem & 63) == 0) break :blk_ai aligned;
+            break :blk_ai inter;
+        };
+        // 10 128-row buckets (128, 256, ..., 1280) -> single-pass 2-half chunks up to 2560 tokens
+        // (ANECCompile rejects 16-function programs at Muse H=6656, I=19968).
+        self.ane_ffn = ane_split_mod.ane_split_create_dims_strided(
             gv.ptr,
             uv.ptr,
             dv.ptr,
             @intCast(n),
             h,
+            ane_inter,
             inter,
             128,
             128,
@@ -1015,7 +1161,7 @@ pub const MuseGlimmerNativeRunner = struct {
             0,
         );
         if (self.ane_ffn != null) {
-            std.log.info("[muse_glimmer] 2-half shared ANE FFN prefill enabled (H={d}, I={d}, range=128..2560)", .{ h, inter });
+            std.log.info("[muse_glimmer] 2-half hybrid ANE+GPU FFN prefill enabled (H={d}, ANE_I={d}, GPU_I={d}, range=128..2560 step=128)", .{ h, ane_inter, inter - ane_inter });
         }
         return self.ane_ffn;
     }
@@ -1095,6 +1241,27 @@ pub const MuseGlimmerNativeRunner = struct {
         _ = self.prefix_slots.put(self.allocator, entry);
     }
 
+    fn findSystemTurnBoundary(tokens: []const u32) ?usize {
+        // Muse chat template prepends `[<|begin_of_text|>]<|start|>system<|message|>...<|eot|>`.
+        // Checkpointing right after `<|eot|>` lets subsequent requests sharing the system prompt
+        // skip prefilling the ~135-token default system header.
+        const BOS: u32 = 200000;
+        const START: u32 = 200022;
+        const EOT: u32 = 200008;
+        if (tokens.len < 40) return null;
+        const hdr: usize = if (tokens[0] == BOS) 1 else 0;
+        if (hdr + 4 >= tokens.len or tokens[hdr] != START) return null;
+        const scan_end = @min(tokens.len, @as(usize, 8192));
+        for (hdr + 2..scan_end) |i| {
+            if (tokens[i] == EOT) {
+                const cp = i + 1;
+                if (cp >= 32 and cp + 4 <= tokens.len) return cp;
+                return null;
+            }
+        }
+        return null;
+    }
+
     pub fn forwardTokens(self: *MuseGlimmerNativeRunner, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
         if (tokens.len == 0) return error.EmptyTokens;
         if (out_logits_f32) |dst| {
@@ -1149,6 +1316,16 @@ pub const MuseGlimmerNativeRunner = struct {
                 }
             }
         }
+        const sys_checkpoint: usize = blk_sys: {
+            if (is_new_prompt and offset == 0) {
+                if (findSystemTurnBoundary(tokens)) |cp| {
+                    if (self.df2 == null or (tokens.len - cp) < native_df2.Qwen4NativeDFlash2.ring_capacity) {
+                        break :blk_sys cp;
+                    }
+                }
+            }
+            break :blk_sys 0;
+        };
         const rem_initial = tokens.len - offset;
         const ane_opt = if (rem_initial >= 256) self.ensureAneFfn() else null;
         const tail_window_start: usize = if (tokens.len > native_df2.Qwen4NativeDFlash2.ring_capacity)
@@ -1156,14 +1333,23 @@ pub const MuseGlimmerNativeRunner = struct {
         else
             0;
         while (offset < tokens.len) {
-            const rem = tokens.len - offset;
+            const stop_at = if (offset < sys_checkpoint) sys_checkpoint else tokens.len;
+            const rem = stop_at - offset;
             if (self.df2) |df2| {
                 if (tokens.len > 1) df2.sync();
             }
             if (ane_opt) |ane| {
                 if (rem >= 256 and ane_split_mod.ane_split_failed(ane) == 0) {
-                    const ane_chunk = @min(@as(usize, 2560), rem);
+                    const max_ane_chunk: usize = blk_ac: {
+                        if (std.c.getenv("DMLX_MUSE_ANE_CHUNK")) |raw| {
+                            const v = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 2560;
+                            break :blk_ac @max(@as(usize, 256), @min(v, @as(usize, 2560)));
+                        }
+                        break :blk_ac 2560;
+                    };
+                    const ane_chunk = @min(max_ane_chunk, rem);
                     const is_last = (offset + ane_chunk == tokens.len);
+                    const is_sys_cp = (sys_checkpoint > 0 and offset + ane_chunk == sys_checkpoint);
                     const out_logits_ptr: ?[*]f32 = if (is_last and out_logits_f32 != null) out_logits_f32.?.ptr else null;
                     const out_argmax_ptr: ?[*]i32 = if (is_last) @ptrCast(&argmax_id) else null;
                     if (muse_nv.muse_glimmer_native_prefill_ane(
@@ -1196,15 +1382,17 @@ pub const MuseGlimmerNativeRunner = struct {
                         }
                         self.pos += @intCast(ane_chunk);
                         offset += ane_chunk;
+                        if (is_sys_cp) {
+                            self.savePrefixSnapshot(0, tokens[0..sys_checkpoint], null, null);
+                        }
                         continue;
                     }
                 }
             }
 
-            // For short deltas (17..32 tokens, typical multi-turn prefix-hit suffix),
-            // two M<=16 verify-MMA passes beat BM=64 prefill GEMM by ~2.5x.
-            const chunk_len = if (rem > 16 and rem <= 32) @as(usize, 16) else @min(prefill_chunk, rem);
+            const chunk_len = @min(prefill_chunk, rem);
             const is_last = (offset + chunk_len == tokens.len);
+            const is_sys_cp = (sys_checkpoint > 0 and offset + chunk_len == sys_checkpoint);
             const out_logits_ptr: ?[*]f32 = if (is_last and out_logits_f32 != null) out_logits_f32.?.ptr else null;
             const out_argmax_ptr: ?[*]i32 = if (is_last) @ptrCast(&argmax_id) else null;
 
@@ -1246,6 +1434,9 @@ pub const MuseGlimmerNativeRunner = struct {
 
             self.pos += @intCast(chunk_len);
             offset += chunk_len;
+            if (is_sys_cp) {
+                self.savePrefixSnapshot(0, tokens[0..sys_checkpoint], null, null);
+            }
         }
         const next_tok: u32 = @intCast(@max(argmax_id, 0));
         if (is_new_prompt) {
@@ -1260,65 +1451,104 @@ pub const MuseGlimmerNativeRunner = struct {
     const DraftProposal = struct {
         n_draft: usize,
         sam_n: usize,
+        has_reject: bool = false,
     };
 
-    fn proposeDraftChain(self: *MuseGlimmerNativeRunner, anchor_tok: u32, draft_toks: *[15]u32) !DraftProposal {
+    fn proposeDraftTree(
+        self: *MuseGlimmerNativeRunner,
+        anchor_tok: u32,
+        draft_toks: *[15]u32,
+        draft_pars: *[15]i32,
+        sample_params: ?generation.NativeSampleParams,
+        round_seed: u64,
+        out_reject: ?*[16]draft_tree.DmlxRejectRow,
+    ) !DraftProposal {
         var sam_toks: [15]u32 = undefined;
         var sam_pars: [15]i32 = undefined;
         const sam_raw = self.spec.queryBypassSlice(&sam_toks, &sam_pars, 15);
-        if (sam_raw > 0) {
-            // Crossing L=8 -> L>8 switches from BM=8 (~78ms) to BM=16 (~132ms),
-            // whose break-even is L >= 14 (sam_n >= 13). Clamp 8..12 to 7.
-            const sam_n: usize = if (sam_raw >= 8 and sam_raw < 13) 7 else sam_raw;
-            for (0..sam_n) |i| draft_toks[i] = sam_toks[i];
+        // Only bypass DFlash2 on long >=12-token exact copy hits (W=16); short suffix matches
+        // average ~2.0 accepts vs DFlash2's ~4.5 and are grafted onto the DFlash2 tree instead.
+        const sam_min: usize = blk_sm: {
+            if (std.c.getenv("DMLX_MUSE_SAM_MIN")) |raw| {
+                if (std.fmt.parseInt(usize, std.mem.span(raw), 10)) |v| break :blk_sm @max(@as(usize, 1), v) else |_| {}
+            }
+            break :blk_sm 12;
+        };
+        if (sam_raw >= sam_min or (self.df2 == null and sam_raw > 0)) {
+            const sam_n: usize = if (sam_raw >= 8 and sam_raw < 12) 7 else sam_raw;
+            for (0..sam_n) |i| {
+                draft_toks[i] = sam_toks[i];
+                draft_pars[i] = @as(i32, @intCast(i)) - 1;
+            }
             if (self.df2) |df2| df2.sync();
             return .{ .n_draft = sam_n, .sam_n = sam_n };
         }
         if (self.df2) |df2| {
+            const default_nodes: usize = @min(self.max_draft_nodes, 7);
             const eff_nodes: usize = blk_n: {
                 if (std.c.getenv("DMLX_DF2_TREE_NODES")) |raw| {
-                    break :blk_n @max(@as(usize, 1), @min(std.fmt.parseInt(usize, std.mem.span(raw), 10) catch self.max_draft_nodes, 15));
+                    break :blk_n @max(@as(usize, 1), @min(std.fmt.parseInt(usize, std.mem.span(raw), 10) catch default_nodes, 15));
                 }
-                if (df2.cfg.block_size >= 16) {
-                    break :blk_n self.adaptive_draft_nodes;
-                }
-                break :blk_n self.max_draft_nodes;
+                break :blk_n default_nodes;
             };
-            var tree = try df2.draftTreeWithBranching(anchor_tok, eff_nodes, 1);
+            var lookup_toks: [15]u32 = undefined;
+            const lookup_slice: []const u32 = if (sam_raw > 0)
+                sam_toks[0..sam_raw]
+            else blk_lc: {
+                const ln = self.spec.queryLookupChain(&lookup_toks);
+                break :blk_lc lookup_toks[0..ln];
+            };
+            const can_tree: bool = (self.full_attn_kv_bits != 4);
+            const max_ch: usize = if (can_tree) (if (self.pos < 2048) 4 else 2) else 1;
+            if (out_reject) |rej_dst| {
+                if (sample_params) |p| {
+                    // Muse's target applies output_multiplier (1/sqrt(26)) + softcap 20 while its
+                    // DFlash2 drafter was trained without either; lossless Coupled Keyed Gumbel-Max
+                    // avoids q-scale rejection mismatch (+9% acceptance). Opt in via DMLX_MUSE_ENABLE_REJECT_SAMPLE=1.
+                    if (can_tree and std.c.getenv("DMLX_MUSE_ENABLE_REJECT_SAMPLE") != null and std.c.getenv("DMLX_DISABLE_REJECT_SAMPLE") == null) {
+                        const rej_top_p: f32 = if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0;
+                        var rt_res = try df2.draftTreeRejectWithChain(
+                            anchor_tok,
+                            eff_nodes,
+                            max_ch,
+                            @intCast(@max(self.pos, 0)),
+                            p.temperature,
+                            rej_top_p,
+                            round_seed,
+                            lookup_slice,
+                        );
+                        defer rt_res.deinit();
+                        const n_draft: usize = @min(rt_res.tree.tokens.len, 15);
+                        for (0..n_draft) |i| {
+                            draft_toks[i] = rt_res.tree.tokens[i];
+                            draft_pars[i] = @intCast(rt_res.tree.parents[i]);
+                        }
+                        rej_dst.* = rt_res.reject_rows;
+                        return .{ .n_draft = n_draft, .sam_n = 0, .has_reject = true };
+                    }
+                }
+            }
+            const draft_temp: f32 = if (sample_params) |p| p.temperature else 0.0;
+            const draft_top_p: f32 = if (sample_params) |p| (if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0) else 1.0;
+            var tree = try df2.draftTreeSampledWithChain(
+                anchor_tok,
+                eff_nodes,
+                max_ch,
+                @intCast(@max(self.pos, 0)),
+                draft_temp,
+                draft_top_p,
+                round_seed,
+                lookup_slice,
+            );
             defer tree.deinit();
-            var n_draft: usize = @min(tree.tokens.len, 15);
-            for (0..n_draft) |i| draft_toks[i] = tree.tokens[i];
-            if (n_draft >= 2 and n_draft < 7) {
-                var g_toks: [7]u32 = undefined;
-                var g_pars: [7]i32 = undefined;
-                for (0..n_draft) |i| {
-                    g_toks[i] = draft_toks[i];
-                    g_pars[i] = @as(i32, @intCast(i)) - 1;
-                }
-                var g_cnt: usize = n_draft;
-                self.spec.graftDraftTree(&g_toks, &g_pars, &g_cnt);
-                if (g_cnt > n_draft) {
-                    for (n_draft..g_cnt) |i| draft_toks[i] = g_toks[i];
-                    n_draft = g_cnt;
-                }
+            const n_draft: usize = @min(tree.tokens.len, 15);
+            for (0..n_draft) |i| {
+                draft_toks[i] = tree.tokens[i];
+                draft_pars[i] = if (can_tree) @as(i32, @intCast(tree.parents[i])) else @as(i32, @intCast(i)) - 1;
             }
             return .{ .n_draft = n_draft, .sam_n = 0 };
         }
         return .{ .n_draft = 0, .sam_n = 0 };
-    }
-
-    fn updateAdaptiveDepth(self: *MuseGlimmerNativeRunner, sam_n: usize, verify_len: usize, acc_len: usize) void {
-        const df2 = self.df2 orelse return;
-        if (sam_n == 0 and df2.cfg.block_size >= 16 and std.c.getenv("DMLX_DF2_TREE_NODES") == null) {
-            // Roofline-adaptive L=8 <-> L=16 switching: stay at ridge point L=8 (~75 ms)
-            // during moderate-acceptance coding, expand to L=16 (~130 ms) when L=8 saturates
-            // (acc >= 7), and snap back to L=8 when L=16 acceptance drops below break-even (< 10).
-            if (verify_len <= 8 and acc_len >= verify_len - 1) {
-                self.adaptive_draft_nodes = 15;
-            } else if (verify_len > 8 and acc_len < 10) {
-                self.adaptive_draft_nodes = @min(self.max_draft_nodes, 7);
-            }
-        }
     }
 
     fn ensureSpecLogitsBuf(self: *MuseGlimmerNativeRunner) ![]f32 {
@@ -1329,8 +1559,8 @@ pub const MuseGlimmerNativeRunner = struct {
     }
 
     /// Zero-weight lossless speculative step driven by `DualSam` (up to 15 tokens) and `DFlash-2`.
-    /// Verifies `L = 1..16` chain tokens in one `muse_glimmer_native_forward_ids_ex` CB
-    /// and rolls back unaccepted KV positions via `muse_glimmer_native_rollback_kv`.
+    /// Verifies branched trees (`L = 1..16`, `max_ch = 4`) in one Metal CB and compacts accepted
+    /// KV entries via `muse_glimmer_native_commit_tree_slot`.
     pub fn stepSpeculative(self: *MuseGlimmerNativeRunner, anchor_tok: u32, out_tokens: []u32) !usize {
         if (out_tokens.len == 0) return 0;
 
@@ -1338,31 +1568,36 @@ pub const MuseGlimmerNativeRunner = struct {
             const prof = std.c.getenv("DMLX_MUSE_SPEC_PROFILE") != null;
             const t0 = if (prof) std.c.mach_absolute_time() else 0;
             var draft_toks: [15]u32 = undefined;
-            const prop = try self.proposeDraftChain(anchor_tok, &draft_toks);
+            var draft_pars: [15]i32 = undefined;
+            const prop = try self.proposeDraftTree(anchor_tok, &draft_toks, &draft_pars, null, 0, null);
             const t1 = std.c.mach_absolute_time();
 
             const verify_len: usize = @min(1 + prop.n_draft, @min(out_tokens.len, @as(usize, 16)));
             var ids: [16]u32 = undefined;
+            var parents: [16]i32 = undefined;
             ids[0] = anchor_tok;
-            for (1..verify_len) |i| ids[i] = draft_toks[i - 1];
+            parents[0] = -1;
+            for (1..verify_len) |i| {
+                ids[i] = draft_toks[i - 1];
+                parents[i] = draft_pars[i - 1] + 1;
+            }
 
             var argmax: [16]i32 = undefined;
             const base_pos = self.pos;
-            if (muse_nv.muse_glimmer_native_forward_ids_ex(
+            if (muse_nv.muse_glimmer_native_verify_tree(
                 self.eng,
                 &ids,
+                &parents,
                 @intCast(verify_len),
                 base_pos,
-                0,
-                null,
                 &argmax,
-                null,
-                null,
+                0.0,
+                0,
+                1.0,
+                0,
             ) != 0) return error.MuseNativeForwardFailed;
             const t2 = std.c.mach_absolute_time();
 
-            var parents: [16]i32 = undefined;
-            for (0..verify_len) |i| parents[i] = @as(i32, @intCast(i)) - 1;
             var acc_path: [16]i32 = undefined;
             const acc_len = native_spec.NativeSpecPlanner.walkGreedyTree(
                 ids[0..verify_len],
@@ -1372,17 +1607,21 @@ pub const MuseGlimmerNativeRunner = struct {
                 out_tokens[0..verify_len],
             );
 
+            if (prop.sam_n == 0) {
+                df2.observeVerifyTree(false, ids[0..verify_len], parents[0..verify_len], argmax[0..verify_len]);
+            }
+            if (muse_nv.muse_glimmer_native_taps_bf16(self.eng)) |tap_ptr| {
+                try df2.observeTap(tap_ptr, @intCast(verify_len), acc_path[0..acc_len]);
+            }
+            if (muse_nv.muse_glimmer_native_commit_tree_slot(self.eng, 0, base_pos, &acc_path, @intCast(acc_len)) != 0) {
+                return error.MuseNativeForwardFailed;
+            }
             if (acc_len < verify_len) {
                 muse_nv.muse_glimmer_native_rollback_kv(self.eng, base_pos + @as(i32, @intCast(acc_len)));
             }
             self.pos = base_pos + @as(i32, @intCast(acc_len));
-
-            if (muse_nv.muse_glimmer_native_taps_bf16(self.eng)) |tap_ptr| {
-                try df2.observeTap(tap_ptr, @intCast(verify_len), acc_path[0..acc_len]);
-            }
             const t3 = if (prof) std.c.mach_absolute_time() else 0;
             if (prof) {
-                // mach_absolute_time on Apple Silicon is 24 MHz (41.6667 ns/tick)
                 const scale: f64 = 1.0 / 24000.0;
                 std.debug.print("[MUSE_SPEC] sam={d} L={d} acc={d} draft_ms={d:.2} verify_ms={d:.2} obs_ms={d:.2}\n", .{
                     prop.sam_n,
@@ -1393,9 +1632,9 @@ pub const MuseGlimmerNativeRunner = struct {
                     @as(f64, @floatFromInt(t3 - t2)) * scale,
                 });
             }
+            self.last_acc_len = acc_len;
             const verify_ms: f64 = @as(f64, @floatFromInt(t2 - t1)) / 24000.0;
             self.spec.observeRoundWithCal(self.spec.calibrationPtr(), 1, prop.sam_n > 0, verify_len -| 1, acc_len -| 1, verify_ms);
-            self.updateAdaptiveDepth(prop.sam_n, verify_len, acc_len);
             self.spec.recordTokens(out_tokens[0..acc_len]);
             return acc_len;
         }
@@ -1453,9 +1692,8 @@ pub const MuseGlimmerNativeRunner = struct {
         return self.spec.stepTree(&backend, anchor_tok, out_tokens);
     }
 
-    /// Lossless sampled speculative decode (`temperature > 0`) driven by `DualSam` (up to 15 tokens)
-    /// and `DFlash-2`. Verifies `L = 1..16` tokens with exact 1-hot rejection + residual sampling
-    /// against full softcapped target logits in one Metal command buffer.
+    /// Lossless sampled speculative decode (`temperature > 0`) driven by `DualSam` and `DFlash-2`
+    /// with Coupled Keyed Gumbel-Max GPU sampling (64B readback, branched trees up to L=16).
     pub fn stepSpeculativeSampled(
         self: *MuseGlimmerNativeRunner,
         anchor_tok: u32,
@@ -1465,57 +1703,74 @@ pub const MuseGlimmerNativeRunner = struct {
         if (out_tokens.len == 0) return 0;
         const prof = std.c.getenv("DMLX_MUSE_SPEC_PROFILE") != null;
         const t0 = if (prof) std.c.mach_absolute_time() else 0;
+        const round_seed: u64 = params.rand.int(u64);
 
         var draft_toks: [15]u32 = undefined;
-        const prop = try self.proposeDraftChain(anchor_tok, &draft_toks);
+        var draft_pars: [15]i32 = undefined;
+        var reject_rows = [_]draft_tree.DmlxRejectRow{.{}} ** 16;
+        const prop = try self.proposeDraftTree(anchor_tok, &draft_toks, &draft_pars, params, round_seed, &reject_rows);
         const t1 = std.c.mach_absolute_time();
-
-        const vocab = self.cfg.text.vocab_size;
-        const logits_buf = try self.ensureSpecLogitsBuf();
 
         const verify_len: usize = @min(1 + prop.n_draft, @min(out_tokens.len, @as(usize, 16)));
         var ids: [16]u32 = undefined;
+        var parents: [16]i32 = undefined;
         ids[0] = anchor_tok;
-        for (1..verify_len) |i| ids[i] = draft_toks[i - 1];
+        parents[0] = -1;
+        for (1..verify_len) |i| {
+            ids[i] = draft_toks[i - 1];
+            parents[i] = draft_pars[i - 1] + 1;
+        }
 
+        const use_reject_final: bool = prop.has_reject or (prop.sam_n > 0 and std.c.getenv("DMLX_MUSE_ENABLE_REJECT_SAMPLE") != null and std.c.getenv("DMLX_DISABLE_REJECT_SAMPLE") == null);
+        if (!prop.has_reject and use_reject_final) {
+            reject_rows = draft_tree.buildBypassRejectRows(ids[0..verify_len], round_seed);
+        }
+
+        const eff_top_k: i32 = if (params.top_k > 0 and params.top_k <= 32) @intCast(params.top_k) else 32;
+        const eff_top_p: f32 = if (params.top_p > 0.0 and params.top_p <= 1.0) params.top_p else 1.0;
+        var pred_ids: [16]i32 = undefined;
         const base_pos = self.pos;
-        if (muse_nv.muse_glimmer_native_forward_ids_ex(
+        if (muse_nv.muse_glimmer_native_verify_tree_reject(
             self.eng,
             &ids,
+            &parents,
             @intCast(verify_len),
             base_pos,
-            0,
-            logits_buf.ptr,
-            null,
-            null,
-            null,
+            &pred_ids,
+            params.temperature,
+            eff_top_k,
+            eff_top_p,
+            round_seed,
+            if (use_reject_final) @ptrCast(&reject_rows) else null,
         ) != 0) return error.MuseNativeForwardFailed;
         const t2 = std.c.mach_absolute_time();
 
         var acc_path: [16]i32 = undefined;
-        const acc_len = native_spec.verifySampledChain(
+        const acc_len = native_spec.NativeSpecPlanner.walkGreedyTree(
             ids[0..verify_len],
-            logits_buf[0 .. verify_len * vocab],
-            vocab,
-            params.temperature,
-            params.top_k,
-            params.top_p,
-            params.rand,
+            parents[0..verify_len],
+            pred_ids[0..verify_len],
+            acc_path[0..verify_len],
             out_tokens[0..verify_len],
-            &acc_path,
         );
         if (acc_len == 0) return error.MuseNativeForwardFailed;
 
-        if (acc_len < verify_len) {
-            muse_nv.muse_glimmer_native_rollback_kv(self.eng, base_pos + @as(i32, @intCast(acc_len)));
-        }
-        self.pos = base_pos + @as(i32, @intCast(acc_len));
-
         if (self.df2) |df2| {
+            if (prop.sam_n == 0) {
+                df2.observeVerifyTree(true, ids[0..verify_len], parents[0..verify_len], pred_ids[0..verify_len]);
+            }
             if (muse_nv.muse_glimmer_native_taps_bf16(self.eng)) |tap_ptr| {
                 try df2.observeTap(tap_ptr, @intCast(verify_len), acc_path[0..acc_len]);
             }
         }
+        if (muse_nv.muse_glimmer_native_commit_tree_slot(self.eng, 0, base_pos, &acc_path, @intCast(acc_len)) != 0) {
+            return error.MuseNativeForwardFailed;
+        }
+        if (acc_len < verify_len) {
+            muse_nv.muse_glimmer_native_rollback_kv(self.eng, base_pos + @as(i32, @intCast(acc_len)));
+        }
+        self.pos = base_pos + @as(i32, @intCast(acc_len));
+        self.last_acc_len = acc_len;
         const t3 = if (prof) std.c.mach_absolute_time() else 0;
         if (prof) {
             const scale: f64 = 1.0 / 24000.0;
@@ -1530,7 +1785,6 @@ pub const MuseGlimmerNativeRunner = struct {
         }
         const verify_ms: f64 = @as(f64, @floatFromInt(t2 - t1)) / 24000.0;
         self.spec.observeRoundWithCal(self.spec.calibrationPtr(), 1, prop.sam_n > 0, verify_len -| 1, acc_len -| 1, verify_ms);
-        self.updateAdaptiveDepth(prop.sam_n, verify_len, acc_len);
         self.spec.recordTokens(out_tokens[0..acc_len]);
         return acc_len;
     }

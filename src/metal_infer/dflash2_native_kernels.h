@@ -26,7 +26,8 @@ kernel void df2_rmsnorm(
 ) {
     const uint H = params[0];
     const float eps = as_type<float>(params[1]);
-    const uint row_off = params[2];
+    const uint row_off = params[2] & 0xFFFFu;
+    const uint out_is_f16 = (params[2] >> 16u) & 1u;
     const device bfloat16_t* xd = x_in + ulong(row + row_off) * ulong(H);
     device bfloat16_t* nd = normed + ulong(row) * ulong(H);
 
@@ -52,8 +53,15 @@ kernel void df2_rmsnorm(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv = rsqrt(red[0] / float(H) + eps);
     k = 0;
-    for (uint idx = t; idx < H; idx += 1024) {
-        nd[idx] = bfloat16_t((vals[k++] * inv) * w[idx]);
+    if (out_is_f16 != 0u) {
+        device half* ndh = ((device half*)normed) + ulong(row) * ulong(H);
+        for (uint idx = t; idx < H; idx += 1024) {
+            ndh[idx] = half((vals[k++] * inv) * w[idx]);
+        }
+    } else {
+        for (uint idx = t; idx < H; idx += 1024) {
+            nd[idx] = bfloat16_t((vals[k++] * inv) * w[idx]);
+        }
     }
 }
 
@@ -2342,7 +2350,9 @@ kernel void df2_conv_prepare(
     const uint H = params[1];
     const uint KS = params[2];
     const uint GS = params[3];
-    const uint G = params[4];
+    const uint G = params[4] & 0xFFFFu;
+    const uint out_is_f16 = (params[4] >> 16u) & 1u;
+    const uint in_is_f16 = (params[4] >> 17u) & 1u;
     if (h >= H || t >= L) return;
     const uint g = h / GS;
     const uint row_off = slot * L;
@@ -2352,12 +2362,18 @@ kernel void df2_conv_prepare(
         if (t >= o) {
             bfloat16_t bv = base[o * H + h];
             bfloat16_t dv = dyn[dyn_base + o * G + g];
-            bfloat16_t xv = x[(row_off + t - o) * H + h];
+            const float xv = (in_is_f16 != 0u)
+                ? float(((const device half*)x)[(row_off + t - o) * H + h])
+                : float(x[(row_off + t - o) * H + h]);
             bfloat16_t kv = bfloat16_t(float(bv) + float(dv));
-            acc += float(bfloat16_t(float(kv) * float(xv)));
+            acc += float(bfloat16_t(float(kv) * xv));
         }
     }
-    out[(row_off + t) * H + h] = bfloat16_t(acc);
+    if (out_is_f16 != 0u) {
+        ((device half*)out)[(row_off + t) * H + h] = half(acc);
+    } else {
+        out[(row_off + t) * H + h] = bfloat16_t(acc);
+    }
 }
 
 kernel void df2_conv_finish_add(
@@ -2416,7 +2432,8 @@ kernel void df2_conv_finish_add_rmsnorm(
     const uint GS = params[3];
     const uint G = params[4];
     const float eps = as_type<float>(params[5]);
-    const uint row_skip = params[6];
+    const uint row_skip = params[6] & 0xFFFFu;
+    const uint out_is_f16 = (params[6] >> 16u) & 1u;
     if (t >= L) return;
 
     const uint row_off = slot * L;
@@ -2460,10 +2477,18 @@ kernel void df2_conv_finish_add_rmsnorm(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv = rsqrt(red[0] / float(H) + eps);
     const ulong out_row = ulong(slot * (L - row_skip) + (t - row_skip));
-    device bfloat16_t* nd = normed + out_row * ulong(H);
-    k = 0;
-    for (uint h = tid; h < H; h += 1024u) {
-        nd[h] = bfloat16_t((vals[k++] * inv) * w[h]);
+    if (out_is_f16 != 0u) {
+        device half* ndh = ((device half*)normed) + out_row * ulong(H);
+        k = 0;
+        for (uint h = tid; h < H; h += 1024u) {
+            ndh[h] = half((vals[k++] * inv) * w[h]);
+        }
+    } else {
+        device bfloat16_t* nd = normed + out_row * ulong(H);
+        k = 0;
+        for (uint h = tid; h < H; h += 1024u) {
+            nd[h] = bfloat16_t((vals[k++] * inv) * w[h]);
+        }
     }
 }
 
@@ -2790,7 +2815,7 @@ kernel void df2_ring_sdpa_partial(
                 float sv[4];
                 float rmax = -INFINITY;
                 const int spb = q_local * (2 * 8 * SS) + r * SS;
-                const uint is_causal = params[7];
+                const uint is_causal = params[7] & 1u;
                 const int valid_cols = min(8, blk_len - blk_base);
                 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
@@ -2845,13 +2870,23 @@ kernel void df2_ring_sdpa_partial(
             const uint qid = lane >> 2;
             const uint fn_ = ((qid & 2) << 1) | ((lane & 1) << 1);
             const ulong row_stride = ulong(nh) * ulong(D);
-            device bfloat16_t* dst_row = direct_O + ulong(fm) * row_stride + ulong(q_h) * ulong(D) + ulong(sg * 64 + fn_);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const float v0 = o[j].thread_elements()[0] * inv_l;
-                const float v1 = o[j].thread_elements()[1] * inv_l;
-                dst_row[j * 8] = bfloat16_t(v0);
-                dst_row[j * 8 + 1] = bfloat16_t(v1);
+            const ulong dst_off = ulong(fm) * row_stride + ulong(q_h) * ulong(D) + ulong(sg * 64 + fn_);
+            if ((params[7] & 2u) != 0u) {
+                device half* dst_h = ((device half*)direct_O) + dst_off;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    dst_h[j * 8] = half(o[j].thread_elements()[0] * inv_l);
+                    dst_h[j * 8 + 1] = half(o[j].thread_elements()[1] * inv_l);
+                }
+            } else {
+                device bfloat16_t* dst_row = direct_O + dst_off;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float v0 = o[j].thread_elements()[0] * inv_l;
+                    const float v1 = o[j].thread_elements()[1] * inv_l;
+                    dst_row[j * 8] = bfloat16_t(v0);
+                    dst_row[j * 8 + 1] = bfloat16_t(v1);
+                }
             }
         }
     } else {
@@ -2880,7 +2915,8 @@ kernel void df2_ring_sdpa_reduce(
     const uint q_h = tgid.x;
     const uint q_row = tgid.y;
     const uint n_splits = params[0];
-    const uint nh = params[1];
+    const uint nh = params[1] & 0xFFFFu;
+    const uint out_is_f16 = (params[1] >> 16u) & 1u;
 
     float m_max = -INFINITY;
     for (uint s = 0; s < n_splits; ++s) {
@@ -2899,7 +2935,12 @@ kernel void df2_ring_sdpa_reduce(
         }
     }
     float res = (l_sum > 0.0f) ? (o_sum / l_sum) : 0.0f;
-    direct_O[(ulong(q_row) * ulong(nh) + ulong(q_h)) * 128ul + ulong(d)] = bfloat16_t(res);
+    const ulong out_idx = (ulong(q_row) * ulong(nh) + ulong(q_h)) * 128ul + ulong(d);
+    if (out_is_f16 != 0u) {
+        ((device half*)direct_O)[out_idx] = half(res);
+    } else {
+        direct_O[out_idx] = bfloat16_t(res);
+    }
 }
 
 // ============================================================

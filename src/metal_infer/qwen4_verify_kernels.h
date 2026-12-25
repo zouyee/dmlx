@@ -429,15 +429,33 @@ kernel void q4_hc_down_act_m16(
 
     const long col = (long)tgid.x * 8 + (long)fm;
     const int g_begin = int(sg) * 16;
+    const uint lane_w = fn_ >> 1u;
+    const device uchar* w_col = w + col * 4096;
+    const device bfloat* sc_col = sc + col * 128;
+    const device bfloat* bs_col = bs + col * 128;
     float2 out_v0 = float2(0.0f);
     float2 out_v1 = float2(0.0f);
 
+    uint wd0 = ((const device uint*)(w_col + (long)g_begin * 32))[lane_w];
+    uint wd1 = ((const device uint*)(w_col + (long)g_begin * 32 + 16))[lane_w];
+    float s = float(sc_col[g_begin]);
+    float b = float(bs_col[g_begin]);
+
     for (int g = g_begin; g < g_begin + 16; ++g) {
+        uint n_wd0 = wd0, n_wd1 = wd1;
+        float n_s = s, n_b = b;
+        if (g + 1 < g_begin + 16) {
+            const device uchar* nwb = w_col + (long)(g + 1) * 32;
+            n_wd0 = ((const device uint*)nwb)[lane_w];
+            n_wd1 = ((const device uint*)(nwb + 16))[lane_w];
+            n_s = float(sc_col[g + 1]);
+            n_b = float(bs_col[g + 1]);
+        }
         simdgroup_matrix<float, 8, 8> acc0 = simdgroup_matrix<float, 8, 8>(0.0f);
         simdgroup_matrix<float, 8, 8> acc1 = simdgroup_matrix<float, 8, 8>(0.0f);
         float2 xsum0 = float2(0.0f);
         float2 xsum1 = float2(0.0f);
-        const device uchar* wb = w + col * 4096 + (long)g * 32;
+        #pragma unroll
         for (int qd = 0; qd < 2; ++qd) {
             const int kq = g * 64 + qd * 32;
             const bfloat4 va = *((const device bfloat4*)(x0 + kq));
@@ -448,7 +466,7 @@ kernel void q4_hc_down_act_m16(
                             float(vb[0]) + float(vb[1]) + float(vb[2]) + float(vb[3]));
             xsum1 += float2(float(vc[0]) + float(vc[1]) + float(vc[2]) + float(vc[3]),
                             float(vd[0]) + float(vd[1]) + float(vd[2]) + float(vd[3]));
-            const uint wd = ((const device uint*)(wb + qd * 16))[fn_ >> 1u];
+            const uint wd = (qd == 0) ? wd0 : wd1;
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const uint pr = ((wd >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
@@ -469,11 +487,10 @@ kernel void q4_hc_down_act_m16(
         xsum1 += float2(simd_shuffle_xor(xsum1.x, 2), simd_shuffle_xor(xsum1.y, 2));
         xsum1 += float2(simd_shuffle_xor(xsum1.x, 4), simd_shuffle_xor(xsum1.y, 4));
         xsum1 += float2(simd_shuffle_xor(xsum1.x, 16), simd_shuffle_xor(xsum1.y, 16));
-        const float s = float(sc[col * 128 + g]);
-        const float b = float(bs[col * 128 + g]);
         const float c_off = b - 128.0f * s;
         out_v0 += s * float2(acc0.thread_elements()[0], acc0.thread_elements()[1]) + c_off * xsum0;
         out_v1 += s * float2(acc1.thread_elements()[0], acc1.thread_elements()[1]) + c_off * xsum1;
+        wd0 = n_wd0; wd1 = n_wd1; s = n_s; b = n_b;
     }
     threadgroup float4 part[8 * 32];
     part[sg * 32u + lane] = float4(out_v0.x, out_v0.y, out_v1.x, out_v1.y);
@@ -536,6 +553,16 @@ kernel void q4_hc_up_m16(
 
     const uint d = tgid.x * 8u + fm;
     const long row = (long)sg * 2048 + (long)d;
+    const uint lane_w = fn_ >> 1u;
+    const device uchar* w_row = w + row * 128;
+    const uint wd_all[8] = {
+        ((const device uint*)(w_row +   0))[lane_w], ((const device uint*)(w_row +  16))[lane_w],
+        ((const device uint*)(w_row +  32))[lane_w], ((const device uint*)(w_row +  48))[lane_w],
+        ((const device uint*)(w_row +  64))[lane_w], ((const device uint*)(w_row +  80))[lane_w],
+        ((const device uint*)(w_row +  96))[lane_w], ((const device uint*)(w_row + 112))[lane_w],
+    };
+    const bfloat4 sc4 = *((const device bfloat4*)(sc + row * 4));
+    const bfloat4 bs4 = *((const device bfloat4*)(bs + row * 4));
     float2 out_v0 = float2(0.0f);
     float2 out_v1 = float2(0.0f);
 
@@ -545,7 +572,6 @@ kernel void q4_hc_up_m16(
         simdgroup_matrix<float, 8, 8> acc1 = simdgroup_matrix<float, 8, 8>(0.0f);
         float2 xsum0 = float2(0.0f);
         float2 xsum1 = float2(0.0f);
-        const device uchar* wb = w + row * 128 + (long)g * 32;
         #pragma unroll
         for (int qd = 0; qd < 2; ++qd) {
             const int kq = g * 64 + qd * 32;
@@ -557,7 +583,7 @@ kernel void q4_hc_up_m16(
                             float(vb[0]) + float(vb[1]) + float(vb[2]) + float(vb[3]));
             xsum1 += float2(float(vc[0]) + float(vc[1]) + float(vc[2]) + float(vc[3]),
                             float(vd[0]) + float(vd[1]) + float(vd[2]) + float(vd[3]));
-            const uint wd = ((const device uint*)(wb + qd * 16))[fn_ >> 1u];
+            const uint wd = wd_all[g * 2 + qd];
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const uint pr = ((wd >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
@@ -578,8 +604,8 @@ kernel void q4_hc_up_m16(
         xsum1 += float2(simd_shuffle_xor(xsum1.x, 2), simd_shuffle_xor(xsum1.y, 2));
         xsum1 += float2(simd_shuffle_xor(xsum1.x, 4), simd_shuffle_xor(xsum1.y, 4));
         xsum1 += float2(simd_shuffle_xor(xsum1.x, 16), simd_shuffle_xor(xsum1.y, 16));
-        const float s = float(sc[row * 4 + g]);
-        const float b = float(bs[row * 4 + g]);
+        const float s = float(sc4[g]);
+        const float b = float(bs4[g]);
         const float c_off = b - 128.0f * s;
         out_v0 += s * float2(acc0.thread_elements()[0], acc0.thread_elements()[1]) + c_off * xsum0;
         out_v1 += s * float2(acc1.thread_elements()[0], acc1.thread_elements()[1]) + c_off * xsum1;
@@ -970,7 +996,7 @@ kernel void q4_sg8_qmm_ct2_nsg8(
     uint3 tgid [[threadgroup_position_in_grid]])
 {
     threadgroup float2 part[1 * 2 * 4 * 32];
-    dmlx_q4_bf16_qmm_tile_impl<1, 2>(x, w, sc, bs, out, M, K, N, tgid.y * 8u, (long)tgid.x * 16, tid3.x, part);
+    dmlx_q4_bf16_qmm_tile_impl<1, 2, 4>(x, w, sc, bs, out, M, K, N, tgid.y * 8u, (long)tgid.x * 16, tid3.x, part);
 }
 
 // ---------------------------------------------------------------------------
@@ -2900,6 +2926,7 @@ kernel void q4_kv_compact(
 // ---------------------------------------------------------------------------
 // 6. MoE: Router BF16 GEMM + Fused TopK8+Pack + SG8 Unique-Expert + Combine
 // ---------------------------------------------------------------------------
+// 16-col x 4-SG router BF16 GEMM (halves x reads & TG reduction vs 8-col x 8-SG).
 kernel void q4_router_gemm(
     const device bfloat* x [[buffer(0)]],
     const device bfloat* w_t [[buffer(1)]],
@@ -2910,37 +2937,43 @@ kernel void q4_router_gemm(
 {
     const uint tid = tid3.x;
     const uint sg = tid >> 5u;
-    const uint col0 = tgid.x * 8u;
+    const uint col0 = tgid.x * 16u;
     const uint m_base = tgid.y * 8u;
-    const uint k_begin = sg * 256u;
-    simdgroup_matrix<float, 8, 8> acc = simdgroup_matrix<float, 8, 8>(0.0f);
-    for (uint k = k_begin; k < k_begin + 256u; k += 16u) {
-        simdgroup_matrix<bfloat, 8, 8> ma0, mb0, ma1, mb1;
-        simdgroup_load(ma0, w_t + col0 * 2048u + k, 2048u);
+    const uint k_begin = sg * 512u;
+    simdgroup_matrix<float, 8, 8> acc0 = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc1 = simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint k = k_begin; k < k_begin + 512u; k += 16u) {
+        simdgroup_matrix<bfloat, 8, 8> ma00, ma01, mb0, ma10, ma11, mb1;
         simdgroup_load(mb0, x + (size_t)m_base * 2048u + k, 2048u, ulong2(0, 0), true);
-        simdgroup_load(ma1, w_t + col0 * 2048u + k + 8u, 2048u);
+        simdgroup_load(ma00, w_t + col0 * 2048u + k, 2048u);
+        simdgroup_load(ma01, w_t + (col0 + 8u) * 2048u + k, 2048u);
         simdgroup_load(mb1, x + (size_t)m_base * 2048u + k + 8u, 2048u, ulong2(0, 0), true);
-        simdgroup_multiply_accumulate(acc, ma0, mb0, acc);
-        simdgroup_multiply_accumulate(acc, ma1, mb1, acc);
+        simdgroup_load(ma10, w_t + col0 * 2048u + k + 8u, 2048u);
+        simdgroup_load(ma11, w_t + (col0 + 8u) * 2048u + k + 8u, 2048u);
+        simdgroup_multiply_accumulate(acc0, ma00, mb0, acc0);
+        simdgroup_multiply_accumulate(acc1, ma01, mb0, acc1);
+        simdgroup_multiply_accumulate(acc0, ma10, mb1, acc0);
+        simdgroup_multiply_accumulate(acc1, ma11, mb1, acc1);
     }
-    threadgroup float tg_part[8 * 64];
-    simdgroup_store(acc, &tg_part[sg * 64u], 8u);
+    threadgroup float tg_part[4 * 2 * 64];
+    simdgroup_store(acc0, &tg_part[(sg * 2u + 0u) * 64u], 8u);
+    simdgroup_store(acc1, &tg_part[(sg * 2u + 1u) * 64u], 8u);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 64u) {
-        const uint r = tid >> 3u;
-        const uint c = tid & 7u;
-        const uint row = m_base + c;
-        if (row < S) {
-            float sum = tg_part[0 * 64u + tid] + tg_part[1 * 64u + tid]
-                      + tg_part[2 * 64u + tid] + tg_part[3 * 64u + tid]
-                      + tg_part[4 * 64u + tid] + tg_part[5 * 64u + tid]
-                      + tg_part[6 * 64u + tid] + tg_part[7 * 64u + tid];
-            logits[(size_t)row * 256u + col0 + r] = bfloat(sum);
-        }
+    const uint tile = tid >> 6u;
+    const uint lt = tid & 63u;
+    const uint r = lt >> 3u;
+    const uint c = lt & 7u;
+    const uint row = m_base + c;
+    if (row < S) {
+        float sum = tg_part[(0u * 2u + tile) * 64u + lt]
+                  + tg_part[(1u * 2u + tile) * 64u + lt]
+                  + tg_part[(2u * 2u + tile) * 64u + lt]
+                  + tg_part[(3u * 2u + tile) * 64u + lt];
+        logits[(size_t)row * 256u + col0 + tile * 8u + r] = bfloat(sum);
     }
 }
 
-// 16-row weight-shared router BF16 GEMM (halves 40MB router weight reads for S=9..255).
+// 16-row x 16-col x 4-SG weight-shared router BF16 GEMM (for S=9..16).
 kernel void q4_router_gemm_m16(
     const device bfloat* x [[buffer(0)]],
     const device bfloat* w_t [[buffer(1)]],
@@ -2951,53 +2984,58 @@ kernel void q4_router_gemm_m16(
 {
     const uint tid = tid3.x;
     const uint sg = tid >> 5u;
-    const uint col0 = tgid.x * 8u;
+    const uint col0 = tgid.x * 16u;
     const uint m_base = tgid.y * 16u;
     const bool has_m1 = (m_base + 8u) < S;
-    const uint k_begin = sg * 256u;
-    simdgroup_matrix<float, 8, 8> acc0 = simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_matrix<float, 8, 8> acc1 = simdgroup_matrix<float, 8, 8>(0.0f);
-    for (uint k = k_begin; k < k_begin + 256u; k += 8u) {
-        simdgroup_matrix<bfloat, 8, 8> ma, mb0;
-        simdgroup_load(ma, w_t + col0 * 2048u + k, 2048u);
+    const uint k_begin = sg * 512u;
+    simdgroup_matrix<float, 8, 8> acc00 = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc01 = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc10 = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc11 = simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint k = k_begin; k < k_begin + 512u; k += 8u) {
+        simdgroup_matrix<bfloat, 8, 8> ma0, ma1, mb0;
+        simdgroup_load(ma0, w_t + col0 * 2048u + k, 2048u);
+        simdgroup_load(ma1, w_t + (col0 + 8u) * 2048u + k, 2048u);
         simdgroup_load(mb0, x + (size_t)m_base * 2048u + k, 2048u, ulong2(0, 0), true);
-        simdgroup_multiply_accumulate(acc0, ma, mb0, acc0);
+        simdgroup_multiply_accumulate(acc00, ma0, mb0, acc00);
+        simdgroup_multiply_accumulate(acc01, ma1, mb0, acc01);
         if (has_m1) {
             simdgroup_matrix<bfloat, 8, 8> mb1;
             simdgroup_load(mb1, x + (size_t)(m_base + 8u) * 2048u + k, 2048u, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(acc1, ma, mb1, acc1);
+            simdgroup_multiply_accumulate(acc10, ma0, mb1, acc10);
+            simdgroup_multiply_accumulate(acc11, ma1, mb1, acc11);
         }
     }
-    threadgroup float tg_part[8 * 64];
-    simdgroup_store(acc0, &tg_part[sg * 64u], 8u);
+    threadgroup float tg_part[4 * 2 * 64];
+    simdgroup_store(acc00, &tg_part[(sg * 2u + 0u) * 64u], 8u);
+    simdgroup_store(acc01, &tg_part[(sg * 2u + 1u) * 64u], 8u);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 64u) {
-        const uint r = tid >> 3u;
-        const uint c = tid & 7u;
+    const uint tile = tid >> 6u;
+    const uint lt = tid & 63u;
+    const uint r = lt >> 3u;
+    const uint c = lt & 7u;
+    {
         const uint row = m_base + c;
         if (row < S) {
-            float sum = tg_part[0 * 64u + tid] + tg_part[1 * 64u + tid]
-                      + tg_part[2 * 64u + tid] + tg_part[3 * 64u + tid]
-                      + tg_part[4 * 64u + tid] + tg_part[5 * 64u + tid]
-                      + tg_part[6 * 64u + tid] + tg_part[7 * 64u + tid];
-            logits[(size_t)row * 256u + col0 + r] = bfloat(sum);
+            float sum = tg_part[(0u * 2u + tile) * 64u + lt]
+                      + tg_part[(1u * 2u + tile) * 64u + lt]
+                      + tg_part[(2u * 2u + tile) * 64u + lt]
+                      + tg_part[(3u * 2u + tile) * 64u + lt];
+            logits[(size_t)row * 256u + col0 + tile * 8u + r] = bfloat(sum);
         }
     }
     if (has_m1) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        simdgroup_store(acc1, &tg_part[sg * 64u], 8u);
+        simdgroup_store(acc10, &tg_part[(sg * 2u + 0u) * 64u], 8u);
+        simdgroup_store(acc11, &tg_part[(sg * 2u + 1u) * 64u], 8u);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < 64u) {
-            const uint r = tid >> 3u;
-            const uint c = tid & 7u;
-            const uint row = m_base + 8u + c;
-            if (row < S) {
-                float sum = tg_part[0 * 64u + tid] + tg_part[1 * 64u + tid]
-                          + tg_part[2 * 64u + tid] + tg_part[3 * 64u + tid]
-                          + tg_part[4 * 64u + tid] + tg_part[5 * 64u + tid]
-                          + tg_part[6 * 64u + tid] + tg_part[7 * 64u + tid];
-                logits[(size_t)row * 256u + col0 + r] = bfloat(sum);
-            }
+        const uint row = m_base + 8u + c;
+        if (row < S) {
+            float sum = tg_part[(0u * 2u + tile) * 64u + lt]
+                      + tg_part[(1u * 2u + tile) * 64u + lt]
+                      + tg_part[(2u * 2u + tile) * 64u + lt]
+                      + tg_part[(3u * 2u + tile) * 64u + lt];
+            logits[(size_t)row * 256u + col0 + tile * 8u + r] = bfloat(sum);
         }
     }
 }
@@ -3163,6 +3201,21 @@ kernel void q4_router_topk8_pack(
     }
 }
 
+static inline void q4_unpack_u2_f4(uint2 wd, thread float4 &q0, thread float4 &q1, thread float4 &q2, thread float4 &q3) {
+    const half2 h0a = as_type<half2>((wd.x & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 h0b = as_type<half2>(((wd.x >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 h0c = as_type<half2>(((wd.x >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 h0d = as_type<half2>(((wd.x >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 h1a = as_type<half2>((wd.y & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 h1b = as_type<half2>(((wd.y >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 h1c = as_type<half2>(((wd.y >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 h1d = as_type<half2>(((wd.y >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    q0 = float4(h0a.x, h0b.x, h0c.x, h0d.x);
+    q1 = float4(h0a.y, h0b.y, h0c.y, h0d.y);
+    q2 = float4(h1a.x, h1b.x, h1c.x, h1d.x);
+    q3 = float4(h1a.y, h1b.y, h1c.y, h1d.y);
+}
+
 kernel void q4_moe_gu_qmv(
     const device bfloat* x [[buffer(0)]],
     const device uint* u_experts [[buffer(1)]],
@@ -3197,6 +3250,8 @@ kernel void q4_moe_gu_qmv(
     const uint sub = lane & 3u;
     float ag0[4] = {0.0f, 0.0f, 0.0f, 0.0f}, au0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float ag1[4] = {0.0f, 0.0f, 0.0f, 0.0f}, au1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const long rg0 = (long)e * 1024 + ng_base;
+    const long ru0 = rg0 + 512;
     for (uint it = 0u; it < 4u; ++it) {
         const uint g = it * 8u + gl;
         const uint k0 = g * 64u + sub * 16u;
@@ -3220,60 +3275,37 @@ kernel void q4_moe_gu_qmv(
                 + (b2[0] + b2[1] + b2[2] + b2[3])
                 + (b3[0] + b3[1] + b3[2] + b3[3]);
         }
+        // Reads-first: issue all 4 gate + 4 up weight/scale/bias loads before unpacking.
         const long woff = (long)g * 32 + (long)sub * 8;
+        uint2 wdg[4], wdu[4];
+        float scg[4], big[4], scu[4], biu[4];
         #pragma unroll
         for (uint r = 0u; r < 4u; ++r) {
-            const long rg = (long)e * 1024 + ng_base + (long)r;
-            const long ru = rg + 512;
-            {
-                const uint2 wd = *((const device uint2*)(w_gu + rg * 1024 + woff));
-                const float sc = float(sc_gu[rg * 32 + g]);
-                const float bi = float(bs_gu[rg * 32 + g]);
-                float d0 = float((wd.x >> 0) & 0xFu) * a0[0] + float((wd.x >> 4) & 0xFu) * a0[1]
-                         + float((wd.x >> 8) & 0xFu) * a0[2] + float((wd.x >> 12) & 0xFu) * a0[3]
-                         + float((wd.x >> 16) & 0xFu) * a1[0] + float((wd.x >> 20) & 0xFu) * a1[1]
-                         + float((wd.x >> 24) & 0xFu) * a1[2] + float((wd.x >> 28) & 0xFu) * a1[3]
-                         + float((wd.y >> 0) & 0xFu) * a2[0] + float((wd.y >> 4) & 0xFu) * a2[1]
-                         + float((wd.y >> 8) & 0xFu) * a2[2] + float((wd.y >> 12) & 0xFu) * a2[3]
-                         + float((wd.y >> 16) & 0xFu) * a3[0] + float((wd.y >> 20) & 0xFu) * a3[1]
-                         + float((wd.y >> 24) & 0xFu) * a3[2] + float((wd.y >> 28) & 0xFu) * a3[3];
-                ag0[r] += d0 * sc + xs0 * bi;
-                if (has1) {
-                    float d1 = float((wd.x >> 0) & 0xFu) * b0[0] + float((wd.x >> 4) & 0xFu) * b0[1]
-                             + float((wd.x >> 8) & 0xFu) * b0[2] + float((wd.x >> 12) & 0xFu) * b0[3]
-                             + float((wd.x >> 16) & 0xFu) * b1[0] + float((wd.x >> 20) & 0xFu) * b1[1]
-                             + float((wd.x >> 24) & 0xFu) * b1[2] + float((wd.x >> 28) & 0xFu) * b1[3]
-                             + float((wd.y >> 0) & 0xFu) * b2[0] + float((wd.y >> 4) & 0xFu) * b2[1]
-                             + float((wd.y >> 8) & 0xFu) * b2[2] + float((wd.y >> 12) & 0xFu) * b2[3]
-                             + float((wd.y >> 16) & 0xFu) * b3[0] + float((wd.y >> 20) & 0xFu) * b3[1]
-                             + float((wd.y >> 24) & 0xFu) * b3[2] + float((wd.y >> 28) & 0xFu) * b3[3];
-                    ag1[r] += d1 * sc + xs1 * bi;
-                }
+            const long rg = rg0 + (long)r;
+            const long ru = ru0 + (long)r;
+            wdg[r] = *((const device uint2*)(w_gu + rg * 1024 + woff));
+            wdu[r] = *((const device uint2*)(w_gu + ru * 1024 + woff));
+            scg[r] = float(sc_gu[rg * 32 + g]);
+            big[r] = float(bs_gu[rg * 32 + g]);
+            scu[r] = float(sc_gu[ru * 32 + g]);
+            biu[r] = float(bs_gu[ru * 32 + g]);
+        }
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            float4 q0, q1, q2, q3;
+            q4_unpack_u2_f4(wdg[r], q0, q1, q2, q3);
+            const float d0g = dot(q0, a0) + dot(q1, a1) + dot(q2, a2) + dot(q3, a3);
+            ag0[r] += d0g * scg[r] + xs0 * big[r];
+            if (has1) {
+                const float d1g = dot(q0, b0) + dot(q1, b1) + dot(q2, b2) + dot(q3, b3);
+                ag1[r] += d1g * scg[r] + xs1 * big[r];
             }
-            {
-                const uint2 wd = *((const device uint2*)(w_gu + ru * 1024 + woff));
-                const float sc = float(sc_gu[ru * 32 + g]);
-                const float bi = float(bs_gu[ru * 32 + g]);
-                float d0 = float((wd.x >> 0) & 0xFu) * a0[0] + float((wd.x >> 4) & 0xFu) * a0[1]
-                         + float((wd.x >> 8) & 0xFu) * a0[2] + float((wd.x >> 12) & 0xFu) * a0[3]
-                         + float((wd.x >> 16) & 0xFu) * a1[0] + float((wd.x >> 20) & 0xFu) * a1[1]
-                         + float((wd.x >> 24) & 0xFu) * a1[2] + float((wd.x >> 28) & 0xFu) * a1[3]
-                         + float((wd.y >> 0) & 0xFu) * a2[0] + float((wd.y >> 4) & 0xFu) * a2[1]
-                         + float((wd.y >> 8) & 0xFu) * a2[2] + float((wd.y >> 12) & 0xFu) * a2[3]
-                         + float((wd.y >> 16) & 0xFu) * a3[0] + float((wd.y >> 20) & 0xFu) * a3[1]
-                         + float((wd.y >> 24) & 0xFu) * a3[2] + float((wd.y >> 28) & 0xFu) * a3[3];
-                au0[r] += d0 * sc + xs0 * bi;
-                if (has1) {
-                    float d1 = float((wd.x >> 0) & 0xFu) * b0[0] + float((wd.x >> 4) & 0xFu) * b0[1]
-                             + float((wd.x >> 8) & 0xFu) * b0[2] + float((wd.x >> 12) & 0xFu) * b0[3]
-                             + float((wd.x >> 16) & 0xFu) * b1[0] + float((wd.x >> 20) & 0xFu) * b1[1]
-                             + float((wd.x >> 24) & 0xFu) * b1[2] + float((wd.x >> 28) & 0xFu) * b1[3]
-                             + float((wd.y >> 0) & 0xFu) * b2[0] + float((wd.y >> 4) & 0xFu) * b2[1]
-                             + float((wd.y >> 8) & 0xFu) * b2[2] + float((wd.y >> 12) & 0xFu) * b2[3]
-                             + float((wd.y >> 16) & 0xFu) * b3[0] + float((wd.y >> 20) & 0xFu) * b3[1]
-                             + float((wd.y >> 24) & 0xFu) * b3[2] + float((wd.y >> 28) & 0xFu) * b3[3];
-                    au1[r] += d1 * sc + xs1 * bi;
-                }
+            q4_unpack_u2_f4(wdu[r], q0, q1, q2, q3);
+            const float d0u = dot(q0, a0) + dot(q1, a1) + dot(q2, a2) + dot(q3, a3);
+            au0[r] += d0u * scu[r] + xs0 * biu[r];
+            if (has1) {
+                const float d1u = dot(q0, b0) + dot(q1, b1) + dot(q2, b2) + dot(q3, b3);
+                au1[r] += d1u * scu[r] + xs1 * biu[r];
             }
         }
     }
@@ -3351,32 +3383,36 @@ kernel void q4_moe_down_qmv(
     const long n_base = (long)tgid.x * 32 + (long)sg * 8;
     const long woff = (long)lane * 8;
     #pragma unroll
-    for (uint r = 0u; r < 8u; ++r) {
-        const long row = (long)e * 2048 + n_base + (long)r;
-        const uint2 wd = *((const device uint2*)(w_d + row * 256 + woff));
-        const float sc = float(sc_d[row * 8 + g]);
-        const float bi = float(bs_d[row * 8 + g]);
-        float d0 = float((wd.x >> 0) & 0xFu) * a0[0] + float((wd.x >> 4) & 0xFu) * a0[1]
-                 + float((wd.x >> 8) & 0xFu) * a0[2] + float((wd.x >> 12) & 0xFu) * a0[3]
-                 + float((wd.x >> 16) & 0xFu) * a1[0] + float((wd.x >> 20) & 0xFu) * a1[1]
-                 + float((wd.x >> 24) & 0xFu) * a1[2] + float((wd.x >> 28) & 0xFu) * a1[3]
-                 + float((wd.y >> 0) & 0xFu) * a2[0] + float((wd.y >> 4) & 0xFu) * a2[1]
-                 + float((wd.y >> 8) & 0xFu) * a2[2] + float((wd.y >> 12) & 0xFu) * a2[3]
-                 + float((wd.y >> 16) & 0xFu) * a3[0] + float((wd.y >> 20) & 0xFu) * a3[1]
-                 + float((wd.y >> 24) & 0xFu) * a3[2] + float((wd.y >> 28) & 0xFu) * a3[3];
-        float s0 = simd_sum(d0 * sc + xs0 * bi);
-        if (lane == 0u) d_out[(size_t)os0 * 2048u + (size_t)(n_base + (long)r)] = bfloat(s0);
-        if (has1) {
-            float d1 = float((wd.x >> 0) & 0xFu) * b0[0] + float((wd.x >> 4) & 0xFu) * b0[1]
-                     + float((wd.x >> 8) & 0xFu) * b0[2] + float((wd.x >> 12) & 0xFu) * b0[3]
-                     + float((wd.x >> 16) & 0xFu) * b1[0] + float((wd.x >> 20) & 0xFu) * b1[1]
-                     + float((wd.x >> 24) & 0xFu) * b1[2] + float((wd.x >> 28) & 0xFu) * b1[3]
-                     + float((wd.y >> 0) & 0xFu) * b2[0] + float((wd.y >> 4) & 0xFu) * b2[1]
-                     + float((wd.y >> 8) & 0xFu) * b2[2] + float((wd.y >> 12) & 0xFu) * b2[3]
-                     + float((wd.y >> 16) & 0xFu) * b3[0] + float((wd.y >> 20) & 0xFu) * b3[1]
-                     + float((wd.y >> 24) & 0xFu) * b3[2] + float((wd.y >> 28) & 0xFu) * b3[3];
-            float s1 = simd_sum(d1 * sc + xs1 * bi);
-            if (lane == 0u) d_out[(size_t)os1 * 2048u + (size_t)(n_base + (long)r)] = bfloat(s1);
+    for (uint blk = 0u; blk < 8u; blk += 4u) {
+        uint2 wds[4];
+        float scs[4], bis[4];
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const long row = (long)e * 2048 + n_base + (long)(blk + j);
+            wds[j] = *((const device uint2*)(w_d + row * 256 + woff));
+            scs[j] = float(sc_d[row * 8 + g]);
+            bis[j] = float(bs_d[row * 8 + g]);
+        }
+        float v0[4], v1[4];
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            float4 q0, q1, q2, q3;
+            q4_unpack_u2_f4(wds[j], q0, q1, q2, q3);
+            const float d0 = dot(q0, a0) + dot(q1, a1) + dot(q2, a2) + dot(q3, a3);
+            v0[j] = d0 * scs[j] + xs0 * bis[j];
+            if (has1) {
+                const float d1 = dot(q0, b0) + dot(q1, b1) + dot(q2, b2) + dot(q3, b3);
+                v1[j] = d1 * scs[j] + xs1 * bis[j];
+            }
+        }
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const float s0 = simd_sum(v0[j]);
+            if (lane == 0u) d_out[(size_t)os0 * 2048u + (size_t)(n_base + (long)(blk + j))] = bfloat(s0);
+            if (has1) {
+                const float s1 = simd_sum(v1[j]);
+                if (lane == 0u) d_out[(size_t)os1 * 2048u + (size_t)(n_base + (long)(blk + j))] = bfloat(s1);
+            }
         }
     }
 }
@@ -4201,54 +4237,50 @@ kernel void q4_lm_head_logits(
     const uint row1 = row0 + 1u;
     const bool r0 = row0 < S;
     const bool r1 = row1 < S;
-    const uint kx = (fm >> 1u) * 8u + (fm & 1u) * 4u;
-    const device bfloat* x0 = x + (size_t)min(row0, S - 1u) * 2048u + kx;
-    const device bfloat* x1 = x + (size_t)min(row1, S - 1u) * 2048u + kx;
 
-    // Zero-barrier, zero-TG-mem N-split lm_head (4 sg x 16 cols/sg = 64 cols/TG, 3880 TGs).
-    // Matches q4_moe_down_sg8 layout (~99% DRAM BW) with half registers & zero barriers.
-    const uint tg_y = tgid.y;
-    const long nbase = (long)tg_y * 64 + (long)sg * 16;
+    // Zero-barrier, zero-TG-mem N-split persistent half-MMA lm_head (4 sg x 16 cols/sg = 64 cols/TG).
+    // Uses uint4 weight loads + half2 bias-trick dequant to saturate DRAM (~240 GB/s) with zero shuffles.
+    const long nbase = (long)tgid.y * 64 + (long)sg * 16;
     const long r0_row = nbase + (long)fm;
     if (r0_row >= (long)V) return;
     const long r1_row = min(r0_row + 8, (long)V - 1);
-    float2 out0 = float2(0.0f), out1 = float2(0.0f);
 
-    for (int g = 0; g < 32; ++g) {
-        simdgroup_matrix<float, 8, 8> acc0 = simdgroup_matrix<float, 8, 8>(0.0f);
-        simdgroup_matrix<float, 8, 8> acc1 = simdgroup_matrix<float, 8, 8>(0.0f);
-        float2 xsum = float2(0.0f);
-        const device uchar* w0 = w + r0_row * 1024 + (long)g * 32;
-        const device uchar* w1 = w + r1_row * 1024 + (long)g * 32;
-        for (int qd = 0; qd < 2; ++qd) {
-            const int kq = g * 64 + qd * 32;
-            const bfloat4 va = *((const device bfloat4*)(x0 + kq));
-            const bfloat4 vb = *((const device bfloat4*)(x1 + kq));
-            xsum += float2(float(va[0]) + float(va[1]) + float(va[2]) + float(va[3]),
-                           float(vb[0]) + float(vb[1]) + float(vb[2]) + float(vb[3]));
-            const uint wd0 = ((const device uint*)(w0 + qd * 16))[fn_ >> 1u];
-            const uint wd1 = ((const device uint*)(w1 + qd * 16))[fn_ >> 1u];
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                simdgroup_matrix<bfloat, 8, 8> ma, mb;
-                mb.thread_elements()[0] = va[j];
-                mb.thread_elements()[1] = vb[j];
-                uint pr = ((wd0 >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
-                ma.thread_elements()[0] = as_type<bfloat>(ushort(pr));
-                ma.thread_elements()[1] = as_type<bfloat>(ushort(pr >> 16));
-                simdgroup_multiply_accumulate(acc0, ma, mb, acc0);
-                pr = ((wd1 >> (j * 4)) & 0x000F000Fu) | 0x43004300u;
-                ma.thread_elements()[0] = as_type<bfloat>(ushort(pr));
-                ma.thread_elements()[1] = as_type<bfloat>(ushort(pr >> 16));
-                simdgroup_multiply_accumulate(acc1, ma, mb, acc1);
-            }
-        }
-        xsum += float2(simd_shuffle_xor(xsum.x, 2), simd_shuffle_xor(xsum.y, 2));
-        xsum += float2(simd_shuffle_xor(xsum.x, 4), simd_shuffle_xor(xsum.y, 4));
-        xsum += float2(simd_shuffle_xor(xsum.x, 16), simd_shuffle_xor(xsum.y, 16));
-        { const float s = float(sc[r0_row * 32 + g]); const float b = float(bs[r0_row * 32 + g]); out0 += s * float2(acc0.thread_elements()[0], acc0.thread_elements()[1]) + (b - 128.0f * s) * xsum; }
-        { const float s = float(sc[r1_row * 32 + g]); const float b = float(bs[r1_row * 32 + g]); out1 += s * float2(acc1.thread_elements()[0], acc1.thread_elements()[1]) + (b - 128.0f * s) * xsum; }
+    const uint g_off = fn_ >> 2u;
+    const uint w_lane_off = fn_ * 2u;
+    const device uint* w0 = (const device uint*)w + (size_t)r0_row * 256u + w_lane_off;
+    const device uint* w1 = (const device uint*)w + (size_t)r1_row * 256u + w_lane_off;
+    const device bfloat* s0 = sc + (size_t)r0_row * 32u + g_off;
+    const device bfloat* b0 = bs + (size_t)r0_row * 32u + g_off;
+    const device bfloat* s1 = sc + (size_t)r1_row * 32u + g_off;
+    const device bfloat* b1 = bs + (size_t)r1_row * 32u + g_off;
+    const device bfloat* x0 = x + (size_t)min(row0, S - 1u) * 2048u + fm * 16u;
+    const device bfloat* x1 = x + (size_t)min(row1, S - 1u) * 2048u + fm * 16u;
+
+    simdgroup_matrix<float, 8, 8> acc0 = simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc1 = simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k = 0u; k < 2048u; k += 128u) {
+        const uint kw = k >> 3u;
+        const uint kg = k >> 6u;
+        const vec<bfloat, 8> bx0a = *((const device vec<bfloat, 8>*)(x0 + k));
+        const vec<bfloat, 8> bx0b = *((const device vec<bfloat, 8>*)(x0 + k + 8u));
+        const vec<bfloat, 8> bx1a = *((const device vec<bfloat, 8>*)(x1 + k));
+        const vec<bfloat, 8> bx1b = *((const device vec<bfloat, 8>*)(x1 + k + 8u));
+        const vec<half, 8> xa0 = vec<half, 8>(half(bx0a[0]), half(bx0a[1]), half(bx0a[2]), half(bx0a[3]),
+                                              half(bx0a[4]), half(bx0a[5]), half(bx0a[6]), half(bx0a[7]));
+        const vec<half, 8> xb0 = vec<half, 8>(half(bx0b[0]), half(bx0b[1]), half(bx0b[2]), half(bx0b[3]),
+                                              half(bx0b[4]), half(bx0b[5]), half(bx0b[6]), half(bx0b[7]));
+        const vec<half, 8> xa1 = vec<half, 8>(half(bx1a[0]), half(bx1a[1]), half(bx1a[2]), half(bx1a[3]),
+                                              half(bx1a[4]), half(bx1a[5]), half(bx1a[6]), half(bx1a[7]));
+        const vec<half, 8> xb1 = vec<half, 8>(half(bx1b[0]), half(bx1b[1]), half(bx1b[2]), half(bx1b[3]),
+                                              half(bx1b[4]), half(bx1b[5]), half(bx1b[6]), half(bx1b[7]));
+        const uint4 wq0 = *((const device uint4*)(w0 + kw));
+        const uint4 wq1 = *((const device uint4*)(w1 + kw));
+        DMLX_Q4_HALF_MMA_STEP(acc0, wq0, half(s0[kg]), half(b0[kg]), xa0, xa1, xb0, xb1);
+        DMLX_Q4_HALF_MMA_STEP(acc1, wq1, half(s1[kg]), half(b1[kg]), xa0, xa1, xb0, xb1);
     }
+    const float2 out0 = float2(acc0.thread_elements()[0], acc0.thread_elements()[1]);
+    const float2 out1 = float2(acc1.thread_elements()[0], acc1.thread_elements()[1]);
     if (r0) out_logits[(size_t)row0 * (size_t)V + (size_t)r0_row] = bfloat(out0.x);
     if (r1) out_logits[(size_t)row1 * (size_t)V + (size_t)r0_row] = bfloat(out0.y);
     if (r0_row + 8 < (long)V) {

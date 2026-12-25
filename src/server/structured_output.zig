@@ -40,6 +40,13 @@ pub const StructuredSplitter = union(enum) {
         };
     }
 
+    pub fn startInContent(self: *StructuredSplitter) void {
+        switch (self.*) {
+            .inkling => {},
+            .muse_glimmer => |*sp| sp.startInContent(),
+        }
+    }
+
     pub fn deinit(self: *StructuredSplitter) void {
         switch (self.*) {
             .inkling => |*sp| sp.deinit(),

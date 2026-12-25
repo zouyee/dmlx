@@ -46,6 +46,18 @@ typedef struct {
     int32_t n;
 } DmlxQ4Buf;
 
+// Per-verify-row recursive rejection sampling metadata (176 B; 16 rows = 2816 B <= 4 KB setBytes).
+typedef struct {
+    uint32_t cand_ids[16];
+    float    cand_q[16];
+    uint32_t child_idx[4];
+    float    child_u[4];
+    float    fallback_u;
+    uint32_t num_cands;
+    uint32_t active;
+    uint32_t _pad;
+} DmlxRejectRow;
+
 static inline double dmlx_now_ms(void) {
     static mach_timebase_info_data_t tb = {0, 0};
     if (tb.denom == 0) mach_timebase_info(&tb);
@@ -211,9 +223,11 @@ static inline BOOL dmlx_metal_cache_enabled(void) {
     return YES;
 }
 
+#import <stdatomic.h>
+
 static const char kDmlxBinArchiveAssocKey = 0;
 
-static inline void dmlx_archive_schedule_flush(NSMutableDictionary *meta) {
+static inline void dmlx_archive_schedule_flush(NSMutableDictionary *meta, id<MTLDevice> dev, id<MTLLibrary> lib) {
     if (!meta) return;
 #if __has_feature(objc_arc)
     @synchronized(meta) {
@@ -221,11 +235,16 @@ static inline void dmlx_archive_schedule_flush(NSMutableDictionary *meta) {
         if ([meta[@"scheduled"] boolValue]) return;
         meta[@"scheduled"] = @YES;
     }
+    static _Atomic uint64_t s_tmp_seq = 0;
+    // Capture `dev` and `lib` strongly for the lifetime of the flush block only
+    // (avoiding a retain cycle on `lib` while keeping `arch`'s backing objects alive).
     dispatch_after(
         dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1LL * NSEC_PER_SEC)),
         dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
         ^{
             @autoreleasepool {
+                (void)dev;
+                (void)lib;
                 @synchronized(meta) {
                     meta[@"scheduled"] = @NO;
                     if (![meta[@"dirty"] boolValue]) return;
@@ -238,7 +257,9 @@ static inline void dmlx_archive_schedule_flush(NSMutableDictionary *meta) {
                                               withIntermediateDirectories:YES
                                                                attributes:nil
                                                                     error:nil];
-                    NSString *tmpPath = [NSString stringWithFormat:@"%@.tmp.%d", path, (int)getpid()];
+                    const uint64_t seq = atomic_fetch_add_explicit(&s_tmp_seq, 1ULL, memory_order_relaxed);
+                    NSString *tmpPath = [NSString stringWithFormat:@"%@.tmp.%d.%llu",
+                                         path, (int)getpid(), (unsigned long long)seq];
                     NSURL *tmpUrl = [NSURL fileURLWithPath:tmpPath];
                     NSError *serErr = nil;
                     if ([arch serializeToURL:tmpUrl error:&serErr]) {
@@ -251,7 +272,7 @@ static inline void dmlx_archive_schedule_flush(NSMutableDictionary *meta) {
         }
     );
 #else
-    (void)meta;
+    (void)meta; (void)dev; (void)lib;
 #endif
 }
 
@@ -386,7 +407,7 @@ static inline id<MTLComputePipelineState> dmlx_make_pso(
                 NSError *addErr = nil;
                 @synchronized(meta) {
                     if ([arch addComputePipelineFunctionsWithDescriptor:desc error:&addErr]) {
-                        dmlx_archive_schedule_flush(meta);
+                        dmlx_archive_schedule_flush(meta, dev, lib);
                     }
                 }
                 return pso;

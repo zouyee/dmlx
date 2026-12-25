@@ -746,6 +746,9 @@ pub fn handleAnthropicMessages(
         defer qwen_think_hold.deinit(allocator);
         var qwen_strip_nl = false;
         var structured = structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), family);
+        if (structured) |*sp| {
+            if (family == .muse_glimmer and qwen_thinking_off) sp.startInContent();
+        }
         defer if (structured) |*sp| sp.deinit();
 
         while (true) {
@@ -942,6 +945,9 @@ pub fn handleAnthropicMessages(
     // Inkling: thinking blocks are dropped from the text block; invoke
     // blocks feed the tool parser.
     var structured_ns = structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), family);
+    if (structured_ns) |*sp| {
+        if (family == .muse_glimmer and qwen_thinking_off) sp.startInContent();
+    }
     defer if (structured_ns) |*sp| sp.deinit();
     var text_out: []const u8 = all_text.items;
     var tool_text: []const u8 = all_text.items;

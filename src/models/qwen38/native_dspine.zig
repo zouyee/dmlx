@@ -534,6 +534,24 @@ pub const Qwen38NativeDSpine = struct {
         es.vocab_tier = 0;
     }
 
+    pub fn restoreRingSlot1(
+        self: *Qwen38NativeDSpine,
+        src_k: *const [5][]u8,
+        src_v: *const [5][]u8,
+        fed: i64,
+        write_pos: i32,
+    ) !void {
+        df2_nv.dflash2_native_sync(self.eng);
+        const es = try self.ensureExtraSlot();
+        for (0..5) |li| {
+            @memcpy(es.ring_k[li].bytes(), src_k[li]);
+            @memcpy(es.ring_v[li].bytes(), src_v[li]);
+        }
+        es.ring_fed = fed;
+        es.ring_write = write_pos;
+        es.vocab_tier = 0;
+    }
+
     pub fn advanceSkippedSlot(self: *Qwen38NativeDSpine, slot: usize, n: usize) void {
         if (slot == 0) {
             self.advanceSkipped(n);
@@ -765,7 +783,7 @@ pub const Qwen38NativeDSpine = struct {
             self.allocator,
             p_eff,
             16,
-            p_eff - 1,
+            6,
             &nout_a.cand_ids,
             &nout_a.unary,
             &nout_a.table,
@@ -780,7 +798,7 @@ pub const Qwen38NativeDSpine = struct {
             self.allocator,
             p_eff,
             16,
-            p_eff - 1,
+            6,
             &nout_b.cand_ids,
             &nout_b.unary,
             &nout_b.table,
@@ -791,6 +809,83 @@ pub const Qwen38NativeDSpine = struct {
             0,
         );
         return .{ .a = ta, .b = tb };
+    }
+
+    pub fn draftPairJoint(
+        self: *Qwen38NativeDSpine,
+        anchor_a: u32,
+        anchor_b: u32,
+        total_budget: usize,
+    ) !struct { a: draft_tree.DraftTree, b: draft_tree.DraftTree } {
+        const es = try self.ensureExtraSlot();
+        if (anchor_a < @as(u32, @intCast(spec_common.vocab_trail))) {
+            if (anchor_a >= @as(u32, @intCast(spec_common.vocab_split_slow))) {
+                self.vocab_tier = 2;
+            } else if (anchor_a >= @as(u32, @intCast(spec_common.vocab_split_fast)) and self.vocab_tier < 1) {
+                self.vocab_tier = 1;
+            }
+        }
+        if (anchor_b < @as(u32, @intCast(spec_common.vocab_trail))) {
+            if (anchor_b >= @as(u32, @intCast(spec_common.vocab_split_slow))) {
+                es.vocab_tier = 2;
+            } else if (anchor_b >= @as(u32, @intCast(spec_common.vocab_split_fast)) and es.vocab_tier < 1) {
+                es.vocab_tier = 1;
+            }
+        }
+        const tier = @max(self.vocab_tier, es.vocab_tier);
+        const vsplit: i32 = switch (tier) {
+            0 => spec_common.vocab_split_fast,
+            1 => spec_common.vocab_split_slow,
+            else => 0,
+        };
+        var blk_a: [8]u32 = .{self.cfg.mask_token_id} ** 8;
+        var blk_b: [8]u32 = .{self.cfg.mask_token_id} ** 8;
+        blk_a[0] = anchor_a;
+        blk_b[0] = anchor_b;
+        const views_a = self.ringViews();
+        const views_b = es.ringViews();
+        const ctx_a: i32 = @intCast(@min(self.ring_fed, @as(i64, RING_CAPACITY)));
+        const ctx_b: i32 = @intCast(@min(es.ring_fed, @as(i64, RING_CAPACITY)));
+        // `dflash2_native_dspine_draft_front_pair` runs L=4 (P=3, S=6) per slot in one M=8 pass;
+        // branching depth-3 trees still support up to max_per=4 nodes per slot (`4+2 / 3+3 / 2+4`).
+        const p_eff: usize = 3;
+        var nout_a: df2_nv.DSpineDraftFrontOut = undefined;
+        var nout_b: df2_nv.DSpineDraftFrontOut = undefined;
+        const rc = df2_nv.dflash2_native_dspine_draft_front_pair(
+            self.eng,
+            &blk_a,
+            @intCast(self.ring_fed),
+            ctx_a,
+            RING_CAPACITY,
+            &views_a,
+            &nout_a,
+            &blk_b,
+            @intCast(es.ring_fed),
+            ctx_b,
+            RING_CAPACITY,
+            &views_b,
+            &nout_b,
+            vsplit,
+            @intCast(p_eff),
+        );
+        if (rc != 0) return error.DSpineDraftFailed;
+        const res = try draft_tree.selectTreeFromTablePairHost(
+            self.allocator,
+            p_eff,
+            16,
+            6,
+            &nout_a.cand_ids,
+            &nout_a.unary,
+            &nout_a.table,
+            self.ring_fed,
+            &nout_b.cand_ids,
+            &nout_b.unary,
+            &nout_b.table,
+            es.ring_fed,
+            total_budget,
+            3,
+        );
+        return .{ .a = res.a, .b = res.b };
     }
 };
 

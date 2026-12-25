@@ -572,7 +572,7 @@ pub const Qwen38NativeRunner = struct {
         q38_nv.qwen38_native_sync(self.eng);
         if (self.dspine) |d| d.sync();
         self.spec.reset();
-        if (!self.has_vision_prompt and self.active_tokens.items.len >= 64) {
+        if (!self.has_vision_prompt and self.active_tokens.items.len >= 16) {
             self.savePrefixSnapshot(null) catch |err| {
                 std.log.warn("[qwen38_native] prefix snapshot save failed: {}", .{err});
             };
@@ -615,18 +615,56 @@ pub const Qwen38NativeRunner = struct {
         if (self.ane_split) |sp| return sp;
         if (self.ane_split_tried or !runtime_config.anePrefillEnabled()) return null;
         self.ane_split_tried = true;
-        var gate: [MAX_LAYERS]q38_nv.Qwen38Q4View = undefined;
-        var up: [MAX_LAYERS]q38_nv.Qwen38Q4View = undefined;
-        var down: [MAX_LAYERS]q38_nv.Qwen38Q4View = undefined;
-        for (0..MAX_LAYERS) |li| {
-            gate[li] = self.layers[li].mlp_gate.toView();
-            up[li] = self.layers[li].mlp_up.toView();
-            down[li] = self.layers[li].mlp_down.toView();
+        const custom_gpu_inter: u32 = blk_gi: {
+            if (std.c.getenv("DMLX_ANE_GPU_INTER")) |raw| {
+                const g = std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 0;
+                if (g >= 512 and g < 17408 and (g % 512) == 0) break :blk_gi g;
+            }
+            if (std.c.getenv("DMLX_ANE_HYBRID_SPLIT") != null) break :blk_gi 2048;
+            break :blk_gi 0;
+        };
+        if (custom_gpu_inter == 0) {
+            var gate: [MAX_LAYERS]q38_nv.Qwen38Q4View = undefined;
+            var up: [MAX_LAYERS]q38_nv.Qwen38Q4View = undefined;
+            var down: [MAX_LAYERS]q38_nv.Qwen38Q4View = undefined;
+            for (0..MAX_LAYERS) |li| {
+                gate[li] = self.layers[li].mlp_gate.toView();
+                up[li] = self.layers[li].mlp_up.toView();
+                down[li] = self.layers[li].mlp_down.toView();
+            }
+            const mil = @embedFile("../../metal_infer/ane_split_ffn.mil");
+            self.ane_split = ane_split_mod.ane_split_create(&gate, &up, &down, MAX_LAYERS, mil.ptr, mil.len);
+        } else {
+            const ane_inter_i: u32 = 17408 - custom_gpu_inter;
+            var gate: [MAX_LAYERS]ane_split_mod.DmlxAneQ4View = undefined;
+            var up: [MAX_LAYERS]ane_split_mod.DmlxAneQ4View = undefined;
+            var down: [MAX_LAYERS]ane_split_mod.DmlxAneQ4View = undefined;
+            for (0..MAX_LAYERS) |li| {
+                const g = self.layers[li].mlp_gate.toView();
+                const u = self.layers[li].mlp_up.toView();
+                const d = self.layers[li].mlp_down.toView();
+                gate[li] = .{ .w_ptr = g.w.ptr, .w_nbytes = g.w.nbytes, .scales_ptr = g.scales.ptr, .scales_nbytes = g.scales.nbytes, .biases_ptr = g.biases.ptr, .biases_nbytes = g.biases.nbytes };
+                up[li] = .{ .w_ptr = u.w.ptr, .w_nbytes = u.w.nbytes, .scales_ptr = u.scales.ptr, .scales_nbytes = u.scales.nbytes, .biases_ptr = u.biases.ptr, .biases_nbytes = u.biases.nbytes };
+                down[li] = .{ .w_ptr = d.w.ptr, .w_nbytes = d.w.nbytes, .scales_ptr = d.scales.ptr, .scales_nbytes = d.scales.nbytes, .biases_ptr = d.biases.ptr, .biases_nbytes = d.biases.nbytes };
+            }
+            self.ane_split = ane_split_mod.ane_split_create_dims_strided(
+                &gate,
+                &up,
+                &down,
+                MAX_LAYERS,
+                5120,
+                ane_inter_i,
+                17408,
+                128,
+                128,
+                10,
+                null,
+                0,
+            );
         }
-        const mil = @embedFile("../../metal_infer/ane_split_ffn.mil");
-        self.ane_split = ane_split_mod.ane_split_create(&gate, &up, &down, MAX_LAYERS, mil.ptr, mil.len);
         if (self.ane_split != null) {
-            std.log.info("[qwen38_native] 2-step ANE split prefill enabled (max_rows={d})", .{2 * ane_split_mod.max_rows});
+            const ai = ane_split_mod.ane_split_inter(self.ane_split.?);
+            std.log.info("[qwen38_native] 2-step hybrid ANE+GPU split prefill enabled (ANE_I={d}, GPU_I={d}, max_rows={d})", .{ ai, 17408 - ai, 2 * ane_split_mod.max_rows });
         } else {
             std.log.info("[qwen38_native] ANE split unavailable; using GPU prefill", .{});
         }
@@ -798,7 +836,10 @@ pub const Qwen38NativeRunner = struct {
         while (pos_off < run_tokens.len) {
             const remaining = run_tokens.len - pos_off;
             const ane_sp = if (total_vis_rows == 0 and remaining >= ane_min_chunk) self.ensureAneSplit() else null;
-            const chunk_len = if (ane_sp != null) @min(ane_max_chunk, remaining) else @min(prefill_chunk, remaining);
+            const chunk_len = if (ane_sp != null)
+                ane_split_mod.balancedChunkLen(remaining, ane_max_chunk, ane_min_chunk)
+            else
+                @min(prefill_chunk, remaining);
             const chunk = run_tokens[pos_off .. pos_off + chunk_len];
             const is_last = (pos_off + chunk_len == run_tokens.len);
             const want_taps = (self.dspine != null) and (pos_off + chunk_len > tail_window_start);
@@ -945,7 +986,7 @@ pub const Qwen38NativeRunner = struct {
                 }
             }
         }
-        if (is_new_prompt and total_vis_rows == 0 and !self.has_vision_prompt and self.active_tokens.items.len >= 64) {
+        if (is_new_prompt and total_vis_rows == 0 and !self.has_vision_prompt and self.active_tokens.items.len >= 16) {
             self.savePrefixSnapshot(best_id) catch |err| {
                 std.log.warn("[qwen38_native] prompt prefix save failed: {}", .{err});
             };
@@ -1156,18 +1197,37 @@ pub const Qwen38NativeRunner = struct {
         const es = try self.ensureExtraSlot();
         es.clear();
 
+        var run_tokens = tokens;
+        if (self.findBestPrefix(tokens, true)) |snap| {
+            try self.restorePrefixSnapshotToSlot1(es, snap);
+            if (snap.tokens.len == tokens.len and snap.has_next_tok) {
+                std.log.info("[qwen38_native] slot 1 prefix cache exact hit: reused {d}/{d} tokens", .{
+                    snap.tokens.len,
+                    tokens.len,
+                });
+                es.spec.recordPrompt(tokens, snap.next_tok);
+                return snap.next_tok;
+            }
+            run_tokens = tokens[snap.tokens.len..];
+            std.log.info("[qwen38_native] slot 1 prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
+                snap.tokens.len,
+                tokens.len,
+                run_tokens.len,
+            });
+        }
+
         var gdn_views: [MAX_GDN]q38_nv.Qwen38GdnStateView = undefined;
         var attn_views: [MAX_ATTN]q38_nv.Qwen38AttnStateView = undefined;
-        const tail_window_start: usize = tokens.len -| native_dspine.Qwen38NativeDSpine.ring_capacity;
+        const tail_window_start: usize = run_tokens.len -| native_dspine.Qwen38NativeDSpine.ring_capacity;
         const max_chunk: usize = runtime_config.prefillChunkSize().chunk_tokens;
 
         var pos_off: usize = 0;
         var last_logits: ?[*]const u16 = null;
-        while (pos_off < tokens.len) {
+        while (pos_off < run_tokens.len) {
             const start_pos: i32 = es.attn_states[0].offset;
-            const chunk_len = @min(max_chunk, tokens.len - pos_off);
-            const chunk = tokens[pos_off .. pos_off + chunk_len];
-            const is_last = (pos_off + chunk_len == tokens.len);
+            const chunk_len = @min(max_chunk, run_tokens.len - pos_off);
+            const chunk = run_tokens[pos_off .. pos_off + chunk_len];
+            const is_last = (pos_off + chunk_len == run_tokens.len);
 
             for (&es.attn_states) |*s| try s.ensureCap(&self.rt, @intCast(chunk_len));
             for (0..MAX_GDN) |gi| gdn_views[gi] = es.gdn_states[gi].toView();
@@ -1370,64 +1430,81 @@ pub const Qwen38NativeRunner = struct {
             return;
         }
 
-        // B == 2: weight-shared 4+4=8 pair verify (slot 0 + slot 1)
+        // B == 2: weight-shared dynamic-budget pair verify (L_a + L_b <= 8 -> single sg8 pass)
         const idx0: usize = if (active_slots[0] == 0) 0 else 1;
         const idx1: usize = 1 - idx0;
         const anc_a = anchors[idx0];
         const anc_b = anchors[idx1];
         const es = try self.ensureExtraSlot();
 
-        const round_nodes: usize = 3; // 4 + 4 = 8 rows -> single sg8 pass
+        const total_budget: usize = 6; // L_a + L_b <= 8 (dynamic 4+2 / 3+3 / 2+4)
+        const max_per: usize = 4;
         var dt_a: [7]u32 = undefined;
         var dp_a: [7]i32 = undefined;
         var dt_b: [7]u32 = undefined;
         var dp_b: [7]i32 = undefined;
-        var len_a: usize = @min(self.spec.queryBypass(&dt_a, &dp_a), round_nodes);
-        var len_b: usize = @min(es.spec.queryBypass(&dt_b, &dp_b), round_nodes);
+        var len_a: usize = @min(self.spec.queryBypass(&dt_a, &dp_a), max_per);
+        var len_b: usize = @min(es.spec.queryBypass(&dt_b, &dp_b), max_per);
         const byp_a = (len_a > 0);
         const byp_b = (len_b > 0);
+        if (byp_a and byp_b and len_a + len_b > total_budget) {
+            len_a = @min(len_a, 3);
+            len_b = @min(len_b, total_budget - len_a);
+        }
 
         if (self.dspine) |ds| {
             if (!byp_a and !byp_b) {
-                var pair = try ds.draftPair(anc_a, anc_b, round_nodes);
+                var pair = try ds.draftPairJoint(anc_a, anc_b, total_budget);
                 defer pair.a.deinit();
                 defer pair.b.deinit();
-                len_a = @min(pair.a.tokens.len, round_nodes);
+                len_a = @min(pair.a.tokens.len, max_per);
                 for (0..len_a) |i| {
                     dt_a[i] = pair.a.tokens[i];
                     dp_a[i] = @intCast(pair.a.parents[i]);
                 }
-                len_b = @min(pair.b.tokens.len, round_nodes);
+                len_b = @min(pair.b.tokens.len, total_budget - len_a);
                 for (0..len_b) |i| {
                     dt_b[i] = pair.b.tokens[i];
                     dp_b[i] = @intCast(pair.b.parents[i]);
                 }
+                const cap_a = len_a;
+                self.spec.graftDraftTree(&dt_a, &dp_a, &len_a);
+                len_a = @min(len_a, cap_a);
+                const cap_b = len_b;
+                es.spec.graftDraftTree(&dt_b, &dp_b, &len_b);
+                len_b = @min(len_b, cap_b);
             } else if (!byp_a) {
-                var ta = try ds.draftTree(anc_a, round_nodes);
+                const rem_a = @min(max_per, total_budget - len_b);
+                var ta = try ds.draftTree(anc_a, rem_a);
                 defer ta.deinit();
-                len_a = @min(ta.tokens.len, round_nodes);
+                len_a = @min(ta.tokens.len, rem_a);
                 for (0..len_a) |i| {
                     dt_a[i] = ta.tokens[i];
                     dp_a[i] = @intCast(ta.parents[i]);
                 }
+                self.spec.graftDraftTree(&dt_a, &dp_a, &len_a);
+                len_a = @min(len_a, rem_a);
             } else if (!byp_b) {
-                var tb = try ds.draftSlot(1, anc_b, round_nodes);
+                const rem_b = @min(max_per, total_budget - len_a);
+                var tb = try ds.draftSlot(1, anc_b, rem_b);
                 defer tb.deinit();
-                len_b = @min(tb.tokens.len, round_nodes);
+                len_b = @min(tb.tokens.len, rem_b);
                 for (0..len_b) |i| {
                     dt_b[i] = tb.tokens[i];
                     dp_b[i] = @intCast(tb.parents[i]);
                 }
+                es.spec.graftDraftTree(&dt_b, &dp_b, &len_b);
+                len_b = @min(len_b, rem_b);
             } else {
                 ds.sync();
             }
         }
 
-        const L_a: usize = @min(1 + len_a, 4);
-        const L_b: usize = @min(1 + len_b, 4);
-        var ids_a: [4]u32 = undefined;
-        var pars_a: [4]i32 = undefined;
-        var pos_a: [4]i32 = undefined;
+        const L_a: usize = @min(1 + len_a, 5);
+        const L_b: usize = @min(1 + len_b, 8 - L_a);
+        var ids_a: [5]u32 = undefined;
+        var pars_a: [5]i32 = undefined;
+        var pos_a: [5]i32 = undefined;
         ids_a[0] = anc_a;
         pars_a[0] = -1;
         pos_a[0] = self.attn_states[0].offset;
@@ -1436,9 +1513,9 @@ pub const Qwen38NativeRunner = struct {
             pars_a[i + 1] = dp_a[i] + 1;
             pos_a[i + 1] = pos_a[@intCast(pars_a[i + 1])] + 1;
         }
-        var ids_b: [4]u32 = undefined;
-        var pars_b: [4]i32 = undefined;
-        var pos_b: [4]i32 = undefined;
+        var ids_b: [5]u32 = undefined;
+        var pars_b: [5]i32 = undefined;
+        var pos_b: [5]i32 = undefined;
         ids_b[0] = anc_b;
         pars_b[0] = -1;
         pos_b[0] = es.attn_states[0].offset;
@@ -1524,10 +1601,10 @@ pub const Qwen38NativeRunner = struct {
             }
         }
 
-        var path_a: [4]i32 = undefined;
+        var path_a: [5]i32 = undefined;
         var acc_a: usize = 0;
         var cur_a: usize = 0;
-        while (acc_a < L_a) {
+        while (acc_a < L_a and acc_a < out_tokens[idx0].len) {
             path_a[acc_a] = @intCast(cur_a);
             const pred: u32 = @intCast(@max(pred_pair[cur_a], 0));
             out_tokens[idx0][acc_a] = pred;
@@ -1541,11 +1618,11 @@ pub const Qwen38NativeRunner = struct {
             }
             cur_a = next_r orelse break;
         }
-        var path_b_local: [4]i32 = undefined;
-        var path_b_global: [4]i32 = undefined;
+        var path_b_local: [5]i32 = undefined;
+        var path_b_global: [5]i32 = undefined;
         var acc_b: usize = 0;
         var cur_b: usize = 0;
-        while (acc_b < L_b) {
+        while (acc_b < L_b and acc_b < out_tokens[idx1].len) {
             path_b_local[acc_b] = @intCast(cur_b);
             path_b_global[acc_b] = @intCast(L_a + cur_b);
             const pred: u32 = @intCast(@max(pred_pair[L_a + cur_b], 0));
@@ -1706,6 +1783,37 @@ pub const Qwen38NativeRunner = struct {
         }
         self.active_tokens.clearRetainingCapacity();
         try self.active_tokens.appendSlice(self.allocator, snap.tokens);
+    }
+
+    fn restorePrefixSnapshotToSlot1(self: *Qwen38NativeRunner, es: *ExtraSlot, snap: *const PrefixSnap) !void {
+        q38_nv.qwen38_native_sync(self.eng);
+        for (&es.attn_states) |*s| try s.ensureCap(&self.rt, snap.offset);
+        for (0..MAX_GDN) |gi| {
+            @memcpy(@as([*]u8, @ptrCast(es.gdn_states[gi].conv_state.ptr().?))[0..snap.gdn_conv[gi].len], snap.gdn_conv[gi]);
+            @memcpy(@as([*]u8, @ptrCast(es.gdn_states[gi].ssm_state.ptr().?))[0..snap.gdn_ssm[gi].len], snap.gdn_ssm[gi]);
+        }
+        const off_u: usize = @intCast(snap.offset);
+        const head_used = off_u * 256 * 2;
+        for (0..MAX_ATTN) |ai| {
+            const cap_u: usize = @intCast(es.attn_states[ai].cap);
+            const head_cap = cap_u * 256 * 2;
+            const kd: [*]u8 = @ptrCast(es.attn_states[ai].k_cache.ptr().?);
+            const vd: [*]u8 = @ptrCast(es.attn_states[ai].v_cache.ptr().?);
+            for (0..4) |hi| {
+                @memcpy(kd[hi * head_cap .. hi * head_cap + head_used], snap.attn_k[ai][hi * head_used .. (hi + 1) * head_used]);
+                @memcpy(vd[hi * head_cap .. hi * head_cap + head_used], snap.attn_v[ai][hi * head_used .. (hi + 1) * head_used]);
+            }
+            es.attn_states[ai].offset = snap.offset;
+            es.attn_states[ai].state_epoch +%= 1;
+        }
+        if (self.dspine) |ds| {
+            ds.sync();
+            if (snap.has_dspine) {
+                try ds.restoreRingSlot1(&snap.dspine_k, &snap.dspine_v, snap.dspine_fed, snap.dspine_write);
+            } else {
+                try ds.resetSlot(1);
+            }
+        }
     }
 };
 

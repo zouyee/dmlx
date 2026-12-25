@@ -15,6 +15,7 @@
 
 #include "dflash2_native.h"
 #include "dflash2_native_kernels.h"
+#include "metal_prefill_gemm.h"
 #include "metal_runtime.h"
 #import "metal_common.h"
 
@@ -78,6 +79,7 @@ static inline id<MTLComputePipelineState> df2_make_pso(id<MTLDevice> dev, id<MTL
     id<MTLCommandQueue> queue;
     id<MTLLibrary> lib;
     id<MTLResidencySet> residency_set API_AVAILABLE(macos(15.0));
+    DmlxPrefillGemm *prefill_gemm;
 
     id<MTLComputePipelineState> pso_rmsnorm;
     id<MTLComputePipelineState> pso_qmm_k5120;
@@ -121,6 +123,7 @@ static inline id<MTLComputePipelineState> df2_make_pso(id<MTLDevice> dev, id<MTL
     id<MTLComputePipelineState> pso_dspine_table_score_q4;
 
     int32_t num_layers;
+    int32_t draft_bits;
     int32_t H, I, nh, nkv, hd, vocab, block_size;
     int32_t conv_ks, conv_gs, conv_g;
     int32_t wk_H, swiglu_wk, wk_I, wk_fc, wk_sel;
@@ -260,7 +263,17 @@ static inline void df2_refresh_ring_cache_b(
     df2_resolve_ring(e, rings, e->cached_ring_k_b, e->cached_ring_v_b);
 }
 
-static inline void df2_enc_qmm_m16_cached(
+static inline int32_t df2_u4_min_h(void) {
+    static int32_t cached = -1;
+    if (cached < 0) {
+        const char *ev = getenv("DMLX_DF2_U4_MIN_H");
+        cached = (ev && atoi(ev) > 0) ? (int32_t)atoi(ev) : 4096;
+    }
+    return cached;
+}
+
+static inline void df2_enc_qmm_m16_cached_f(
+    DFlash2NativeEngineImpl *e,
     id<MTLComputeCommandEncoder> enc,
     DmlxEncoderCache *ec,
     id<MTLComputePipelineState> pso,
@@ -269,8 +282,29 @@ static inline void df2_enc_qmm_m16_cached(
     id<MTLBuffer> y, NSUInteger y_off,
     int32_t M, int32_t N_cur, int32_t out_stride,
     int32_t n_off, int32_t out_off,
-    int32_t wk
+    int32_t wk,
+    int32_t input_is_f16
 ) {
+    // Route M=1..16 Q4_G64 projections through shared strided-K WK=8 BN=16 u4_m8/u4_m16
+    // kernels across Qwen4 (H=2048), Inkling2 (H=2304), and Muse (H=6656).
+    const int is_f32_out = (e != nil && (pso == e->pso_qmm_k5120_m16_f32 || pso == e->pso_qmm_k5120_f32)) ? 1 : 0;
+    const int is_q4_weight = (e != nil && (q == &e->lm_head || e->draft_bits == 4)) ? 1 : 0;
+    if (e != nil && e->prefill_gemm != NULL && is_q4_weight &&
+        (!is_f32_out || input_is_f16) && M >= 1 && M <= 16 && e->H >= df2_u4_min_h() && N_cur >= 256 && q->k > 0 && (q->k & 63) == 0) {
+        dmlx_prefill_gemm_encode_q4_g64_ex(
+            e->prefill_gemm, (__bridge void *)enc,
+            (__bridge void *)x, (size_t)x_off,
+            (__bridge void *)q->w.buf, (size_t)q->w.offset,
+            (__bridge void *)q->scales.buf, (size_t)q->scales.offset,
+            (__bridge void *)q->biases.buf, (size_t)q->biases.offset,
+            (__bridge void *)y, (size_t)y_off,
+            (uint32_t)M, (uint32_t)N_cur, (uint32_t)q->k,
+            (uint32_t)out_stride, (uint32_t)n_off, (uint32_t)out_off,
+            input_is_f16, is_f32_out
+        );
+        if (ec) dmlx_enc_cache_reset(ec);
+        return;
+    }
     dmlx_enc_set_pso(enc, ec, pso);
     dmlx_enc_set_buf(enc, ec, x, x_off, 0);
     dmlx_enc_set_buf(enc, ec, q->w.buf, q->w.offset, 1);
@@ -283,7 +317,23 @@ static inline void df2_enc_qmm_m16_cached(
         threadsPerThreadgroup:MTLSizeMake((NSUInteger)(wk * 32), 1, 1)];
 }
 
+static inline void df2_enc_qmm_m16_cached(
+    DFlash2NativeEngineImpl *e,
+    id<MTLComputeCommandEncoder> enc,
+    DmlxEncoderCache *ec,
+    id<MTLComputePipelineState> pso,
+    id<MTLBuffer> x, NSUInteger x_off,
+    const Df2Q4 *q,
+    id<MTLBuffer> y, NSUInteger y_off,
+    int32_t M, int32_t N_cur, int32_t out_stride,
+    int32_t n_off, int32_t out_off,
+    int32_t wk
+) {
+    df2_enc_qmm_m16_cached_f(e, enc, ec, pso, x, x_off, q, y, y_off, M, N_cur, out_stride, n_off, out_off, wk, 0);
+}
+
 static inline void df2_enc_qmm_m16(
+    DFlash2NativeEngineImpl *e,
     id<MTLComputeCommandEncoder> enc,
     id<MTLComputePipelineState> pso,
     id<MTLBuffer> x, NSUInteger x_off,
@@ -293,7 +343,7 @@ static inline void df2_enc_qmm_m16(
     int32_t n_off, int32_t out_off,
     int32_t wk
 ) {
-    df2_enc_qmm_m16_cached(enc, NULL, pso, x, x_off, q, y, y_off, M, N_cur, out_stride, n_off, out_off, wk);
+    df2_enc_qmm_m16_cached(e, enc, NULL, pso, x, x_off, q, y, y_off, M, N_cur, out_stride, n_off, out_off, wk);
 }
 
 static inline void df2_enc_rmsnorm_off(
@@ -336,15 +386,30 @@ static inline void df2_enc_qmm_bn32(
         threadsPerThreadgroup:MTLSizeMake((NSUInteger)(wk * 32), 1, 1)];
 }
 
-static inline void df2_enc_lm_head(
+static inline void df2_enc_lm_head_f(
     DFlash2NativeEngineImpl *e,
     id<MTLComputeCommandEncoder> enc,
     id<MTLBuffer> x, NSUInteger x_off,
     const Df2Q4 *q,
     id<MTLBuffer> y, NSUInteger y_off,
     int32_t M, int32_t N_cur, int32_t out_stride,
-    int32_t n_off, int32_t out_off
+    int32_t n_off, int32_t out_off,
+    int32_t input_is_f16
 ) {
+    if (e->prefill_gemm != NULL && e->H >= df2_u4_min_h() && M >= 2 && M <= 16 && q->k > 0 && (q->k & 63) == 0) {
+        dmlx_prefill_gemm_encode_q4_g64_ex(
+            e->prefill_gemm, (__bridge void *)enc,
+            (__bridge void *)x, (size_t)x_off,
+            (__bridge void *)q->w.buf, (size_t)q->w.offset,
+            (__bridge void *)q->scales.buf, (size_t)q->scales.offset,
+            (__bridge void *)q->biases.buf, (size_t)q->biases.offset,
+            (__bridge void *)y, (size_t)y_off,
+            (uint32_t)M, (uint32_t)N_cur, (uint32_t)q->k,
+            (uint32_t)out_stride, (uint32_t)n_off, (uint32_t)out_off,
+            input_is_f16, 0
+        );
+        return;
+    }
     if (e->pso_qmm_lm_head_nsplit && (N_cur % 64) == 0) {
         int32_t dims[4] = {M, out_stride, n_off, out_off};
         [enc setComputePipelineState:e->pso_qmm_lm_head_nsplit];
@@ -359,6 +424,18 @@ static inline void df2_enc_lm_head(
         return;
     }
     df2_enc_qmm_bn32(enc, e->pso_qmm_lm_head, x, x_off, q, y, y_off, M, N_cur, out_stride, n_off, out_off, e->wk_H);
+}
+
+static inline void df2_enc_lm_head(
+    DFlash2NativeEngineImpl *e,
+    id<MTLComputeCommandEncoder> enc,
+    id<MTLBuffer> x, NSUInteger x_off,
+    const Df2Q4 *q,
+    id<MTLBuffer> y, NSUInteger y_off,
+    int32_t M, int32_t N_cur, int32_t out_stride,
+    int32_t n_off, int32_t out_off
+) {
+    df2_enc_lm_head_f(e, enc, x, x_off, q, y, y_off, M, N_cur, out_stride, n_off, out_off, 0);
 }
 
 static inline void df2_enc_qmm_k4096(
@@ -608,7 +685,9 @@ DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
             return NULL;
         }
 
+        e->prefill_gemm = dmlx_prefill_gemm_create_with_device((__bridge void *)dev, (__bridge void *)e->queue);
         e->num_layers = desc->num_layers;
+        e->draft_bits = (desc->draft_bits == 8) ? 8 : 4;
         e->H = desc->hidden_size;
         e->I = desc->intermediate_size;
         e->nh = desc->num_heads;
@@ -826,6 +905,10 @@ void dflash2_native_destroy(DFlash2NativeEngine *eng) {
     dflash2_native_sync(eng);
     @autoreleasepool {
         DFlash2NativeEngineImpl *e = (__bridge DFlash2NativeEngineImpl *)eng;
+        if (e->prefill_gemm) {
+            dmlx_prefill_gemm_destroy(e->prefill_gemm);
+            e->prefill_gemm = NULL;
+        }
         if (@available(macOS 15.0, *)) {
             dmlx_destroy_residency_set(e->queue, e->residency_set);
             e->residency_set = nil;
@@ -870,12 +953,20 @@ int dflash2_native_observe_decode(
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
         // 1. fc: [k, 5*H] -> [k, H] (tiled in 8-row chunks when k > 8)
+        const BOOL use_u4_obs = (e->draft_bits == 4 && e->prefill_gemm != NULL && e->H >= df2_u4_min_h());
         for (int r0 = 0; r0 < k; r0 += 8) {
             const int m_cur = (k - r0 < 8) ? (k - r0) : 8;
-            df2_enc_qmm_bn32(enc, e->pso_qmm_k25600,
-                e->buf_tap_gather, (NSUInteger)r0 * row_bytes,
-                &e->fc, e->buf_ctx_proj, (NSUInteger)r0 * (NSUInteger)e->H * 2u,
-                m_cur, e->H, e->H, 0, 0, e->wk_fc);
+            if (use_u4_obs && m_cur >= 1) {
+                df2_enc_qmm_m16(e, enc, e->pso_qmm_k25600,
+                    e->buf_tap_gather, (NSUInteger)r0 * row_bytes,
+                    &e->fc, e->buf_ctx_proj, (NSUInteger)r0 * (NSUInteger)e->H * 2u,
+                    m_cur, e->H, e->H, 0, 0, e->wk_fc);
+            } else {
+                df2_enc_qmm_bn32(enc, e->pso_qmm_k25600,
+                    e->buf_tap_gather, (NSUInteger)r0 * row_bytes,
+                    &e->fc, e->buf_ctx_proj, (NSUInteger)r0 * (NSUInteger)e->H * 2u,
+                    m_cur, e->H, e->H, 0, 0, e->wk_fc);
+            }
         }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
@@ -891,8 +982,13 @@ int dflash2_native_observe_decode(
             const NSUInteger out_off = (NSUInteger)r0 * (NSUInteger)kv_dim * 2u;
             for (int l = 0; l < e->num_layers; ++l) {
                 Df2Layer *wl = &e->layers[l];
-                df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_ctx_norm, in_off, &wl->k_proj, e->buf_obs_k[l], out_off, m_cur, kv_dim, kv_dim, 0, 0, e->wk_H);
-                df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_ctx_norm, in_off, &wl->v_proj, e->buf_obs_v[l], out_off, m_cur, kv_dim, kv_dim, 0, 0, e->wk_H);
+                if (use_u4_obs && m_cur >= 1) {
+                    df2_enc_qmm_m16(e, enc, e->pso_qmm_k5120, e->buf_ctx_norm, in_off, &wl->k_proj, e->buf_obs_k[l], out_off, m_cur, kv_dim, kv_dim, 0, 0, e->wk_H);
+                    df2_enc_qmm_m16(e, enc, e->pso_qmm_k5120, e->buf_ctx_norm, in_off, &wl->v_proj, e->buf_obs_v[l], out_off, m_cur, kv_dim, kv_dim, 0, 0, e->wk_H);
+                } else {
+                    df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_ctx_norm, in_off, &wl->k_proj, e->buf_obs_k[l], out_off, m_cur, kv_dim, kv_dim, 0, 0, e->wk_H);
+                    df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_ctx_norm, in_off, &wl->v_proj, e->buf_obs_v[l], out_off, m_cur, kv_dim, kv_dim, 0, 0, e->wk_H);
+                }
             }
         }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -979,7 +1075,12 @@ int dflash2_native_observe_decode_pair(
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
         // 1. fc: [k_tot, fc.k] -> [k_tot, H] (shared weights for A + B)
-        df2_enc_qmm_bn32(enc, e->pso_qmm_k25600, e->buf_tap_gather, 0, &e->fc, e->buf_ctx_proj, 0, k_tot, e->H, e->H, 0, 0, e->wk_fc);
+        const BOOL use_u4_obs = (e->draft_bits == 4 && e->prefill_gemm != NULL && e->H >= df2_u4_min_h() && k_tot >= 2);
+        if (use_u4_obs) {
+            df2_enc_qmm_m16(e, enc, e->pso_qmm_k25600, e->buf_tap_gather, 0, &e->fc, e->buf_ctx_proj, 0, k_tot, e->H, e->H, 0, 0, e->wk_fc);
+        } else {
+            df2_enc_qmm_bn32(enc, e->pso_qmm_k25600, e->buf_tap_gather, 0, &e->fc, e->buf_ctx_proj, 0, k_tot, e->H, e->H, 0, 0, e->wk_fc);
+        }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         // 2. hidden_norm: [k_tot, H] -> [k_tot, H]
@@ -990,8 +1091,13 @@ int dflash2_native_observe_decode_pair(
         const int32_t kv_dim = e->nkv * e->hd;
         for (int l = 0; l < e->num_layers; ++l) {
             Df2Layer *wl = &e->layers[l];
-            df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_ctx_norm, 0, &wl->k_proj, e->buf_obs_k[l], 0, k_tot, kv_dim, kv_dim, 0, 0, e->wk_H);
-            df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_ctx_norm, 0, &wl->v_proj, e->buf_obs_v[l], 0, k_tot, kv_dim, kv_dim, 0, 0, e->wk_H);
+            if (use_u4_obs) {
+                df2_enc_qmm_m16(e, enc, e->pso_qmm_k5120, e->buf_ctx_norm, 0, &wl->k_proj, e->buf_obs_k[l], 0, k_tot, kv_dim, kv_dim, 0, 0, e->wk_H);
+                df2_enc_qmm_m16(e, enc, e->pso_qmm_k5120, e->buf_ctx_norm, 0, &wl->v_proj, e->buf_obs_v[l], 0, k_tot, kv_dim, kv_dim, 0, 0, e->wk_H);
+            } else {
+                df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_ctx_norm, 0, &wl->k_proj, e->buf_obs_k[l], 0, k_tot, kv_dim, kv_dim, 0, 0, e->wk_H);
+                df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_ctx_norm, 0, &wl->v_proj, e->buf_obs_v[l], 0, k_tot, kv_dim, kv_dim, 0, 0, e->wk_H);
+            }
         }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
@@ -1271,8 +1377,12 @@ int dflash2_native_draft_front_n(
             cb = [e->queue commandBuffer]; \
             enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; \
         } } while (0)
-        const int32_t L = e->block_size; // 8
-        const int32_t P = L - 1;         // 7
+        // When max_nodes <= 7 on a block_size=16 drafter (e.g. Muse-Glimmer), running 8 query rows
+        // (1 anchor + 7 masks) halves drafter FLOPs and matches the 7-proposal budget.
+        static int full_blk_flag = -1;
+        if (full_blk_flag < 0) full_blk_flag = (getenv("DMLX_DF2_FULL_BLOCK") != NULL) ? 1 : 0;
+        const int32_t L = (e->block_size == 16 && !full_blk_flag && max_nodes > 0 && max_nodes <= 7) ? 8 : e->block_size;
+        const int32_t P = L - 1;
 
         // CPU-gather 8 embed rows [8, H] bf16
         const size_t row_bytes = (size_t)e->H * 2;
@@ -1303,27 +1413,37 @@ int dflash2_native_draft_front_n(
         const int32_t kv_dim = e->nkv * e->hd;
         const int32_t dyn_dim = 2 * e->conv_ks * e->conv_g;
 
-        const uint32_t conv_norm_params[7] = {
-            (uint32_t)L, (uint32_t)e->H, (uint32_t)e->conv_ks, (uint32_t)e->conv_gs, (uint32_t)e->conv_g,
-            df2_f32_bits(e->rms_eps), 0u
-        };
-        const uint32_t conv_final_params[7] = {
-            (uint32_t)L, (uint32_t)e->H, (uint32_t)e->conv_ks, (uint32_t)e->conv_gs, (uint32_t)e->conv_g,
-            df2_f32_bits(e->rms_eps), 1u
-        };
-
+        const int32_t P_eff_pre = (max_nodes > 0 && max_nodes < P) ? max_nodes : P;
         const bool use_m16 = (L > 8);
+        const int32_t min_h_u4 = df2_u4_min_h();
+        const int32_t use_f16_df2 = (e->draft_bits == 4 && e->prefill_gemm != NULL && e->H >= min_h_u4 &&
+                                     L >= 2 && L <= 16 && P_eff_pre >= 2 && e->sel_rank >= 256 &&
+                                     (e->H & 127) == 0 && e->pso_conv_finish_add_rmsnorm != nil) ? 1 : 0;
+        const uint32_t conv_prep_params[5] = {
+            (uint32_t)L, (uint32_t)e->H, (uint32_t)e->conv_ks, (uint32_t)e->conv_gs,
+            (uint32_t)e->conv_g | (use_f16_df2 ? ((1u << 16u) | (1u << 17u)) : 0u)
+        };
+        const uint32_t conv_norm_params_f16[7] = {
+            (uint32_t)L, (uint32_t)e->H, (uint32_t)e->conv_ks, (uint32_t)e->conv_gs, (uint32_t)e->conv_g,
+            df2_f32_bits(e->rms_eps), use_f16_df2 ? (1u << 16u) : 0u
+        };
+        const uint32_t conv_final_params_f16[7] = {
+            (uint32_t)L, (uint32_t)e->H, (uint32_t)e->conv_ks, (uint32_t)e->conv_gs, (uint32_t)e->conv_g,
+            df2_f32_bits(e->rms_eps), 1u | (use_f16_df2 ? (1u << 16u) : 0u)
+        };
         for (int l = 0; l < e->num_layers; ++l) {
             Df2Layer *wl = &e->layers[l];
 
             // --- Attention sublayer ---
             if (l == 0 || !e->pso_conv_finish_add_rmsnorm) {
-                df2_enc_rmsnorm(enc, e->pso_rmsnorm, e->buf_h, wl->input_ln, e->buf_xn, (uint32_t)e->H, e->rms_eps, 0, (uint32_t)L);
+                df2_enc_rmsnorm(enc, e->pso_rmsnorm, e->buf_h, wl->input_ln, e->buf_xn, (uint32_t)e->H, e->rms_eps, use_f16_df2 ? (1u << 16u) : 0u, (uint32_t)L);
                 DF2_BARRIER(enc);
             }
 
-            if (use_m16) {
-                df2_enc_qmm_m16(enc, e->pso_qmm_k2048_m16, e->buf_xn, 0, &wl->attn_conv.kernel_proj, e->buf_dyn, 0, L, dyn_dim, dyn_dim, 0, 0, e->wk_H);
+            if (use_f16_df2) {
+                df2_enc_qmm_m16_cached_f(e, enc, NULL, e->pso_qmm_k2048_m16, e->buf_xn, 0, &wl->attn_conv.kernel_proj, e->buf_dyn, 0, L, dyn_dim, dyn_dim, 0, 0, e->wk_H, 1);
+            } else if (use_m16 || (e->draft_bits == 4 && e->prefill_gemm != NULL && e->H >= min_h_u4 && L >= 2 && L <= 16)) {
+                df2_enc_qmm_m16(e, enc, e->pso_qmm_k2048_m16, e->buf_xn, 0, &wl->attn_conv.kernel_proj, e->buf_dyn, 0, L, dyn_dim, dyn_dim, 0, 0, e->wk_H);
             } else {
                 df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_xn, 0, &wl->attn_conv.kernel_proj, e->buf_dyn, 0, L, dyn_dim, dyn_dim, 0, 0, e->wk_H);
             }
@@ -1334,12 +1454,16 @@ int dflash2_native_draft_front_n(
             [enc setBuffer:e->buf_dyn offset:0 atIndex:1];
             [enc setBuffer:wl->attn_conv.base_kernel.buf offset:wl->attn_conv.base_kernel.offset atIndex:2];
             [enc setBuffer:e->buf_prep offset:0 atIndex:3];
-            [enc setBytes:conv_params length:sizeof(conv_params) atIndex:4];
+            [enc setBytes:conv_prep_params length:sizeof(conv_prep_params) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(e->H / 256), (NSUInteger)L, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             DF2_BARRIER(enc);
 
-            if (use_m16 && e->pso_qkv_k2048_m16) {
+            if (use_f16_df2) {
+                df2_enc_qmm_m16_cached_f(e, enc, NULL, e->pso_qmm_k5120, e->buf_prep, 0, &wl->q_proj, e->buf_q, 0, L, q_dim, q_dim, 0, 0, e->wk_H, 1);
+                df2_enc_qmm_m16_cached_f(e, enc, NULL, e->pso_qmm_k5120, e->buf_prep, 0, &wl->k_proj, e->buf_pk, 0, L, kv_dim, kv_dim, 0, 0, e->wk_H, 1);
+                df2_enc_qmm_m16_cached_f(e, enc, NULL, e->pso_qmm_k5120, e->buf_prep, 0, &wl->v_proj, e->buf_pv, 0, L, kv_dim, kv_dim, 0, 0, e->wk_H, 1);
+            } else if (use_m16 && e->pso_qkv_k2048_m16) {
                 int32_t qkv_dims[3] = {L, q_dim, kv_dim};
                 [enc setComputePipelineState:e->pso_qkv_k2048_m16];
                 [enc setBuffer:e->buf_prep offset:0 atIndex:0];
@@ -1378,13 +1502,19 @@ int dflash2_native_draft_front_n(
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((q_dim + 2 * kv_dim) / 32), 1, 1)
                     threadsPerThreadgroup:MTLSizeMake((NSUInteger)(e->wk_H * 32), 1, 1)];
             } else if (use_m16) {
-                df2_enc_qmm_m16(enc, e->pso_qmm_k2048_m16, e->buf_prep, 0, &wl->q_proj, e->buf_q, 0, L, q_dim, q_dim, 0, 0, e->wk_H);
-                df2_enc_qmm_m16(enc, e->pso_qmm_k2048_m16, e->buf_prep, 0, &wl->k_proj, e->buf_pk, 0, L, kv_dim, kv_dim, 0, 0, e->wk_H);
-                df2_enc_qmm_m16(enc, e->pso_qmm_k2048_m16, e->buf_prep, 0, &wl->v_proj, e->buf_pv, 0, L, kv_dim, kv_dim, 0, 0, e->wk_H);
+                df2_enc_qmm_m16(e, enc, e->pso_qmm_k2048_m16, e->buf_prep, 0, &wl->q_proj, e->buf_q, 0, L, q_dim, q_dim, 0, 0, e->wk_H);
+                df2_enc_qmm_m16(e, enc, e->pso_qmm_k2048_m16, e->buf_prep, 0, &wl->k_proj, e->buf_pk, 0, L, kv_dim, kv_dim, 0, 0, e->wk_H);
+                df2_enc_qmm_m16(e, enc, e->pso_qmm_k2048_m16, e->buf_prep, 0, &wl->v_proj, e->buf_pv, 0, L, kv_dim, kv_dim, 0, 0, e->wk_H);
             } else {
-                df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_prep, 0, &wl->q_proj, e->buf_q, 0, L, q_dim, q_dim, 0, 0, e->wk_H);
-                df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_prep, 0, &wl->k_proj, e->buf_pk, 0, L, kv_dim, kv_dim, 0, 0, e->wk_H);
-                df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_prep, 0, &wl->v_proj, e->buf_pv, 0, L, kv_dim, kv_dim, 0, 0, e->wk_H);
+                if (e->draft_bits == 4 && e->prefill_gemm != NULL && e->H >= min_h_u4 && L >= 2 && L <= 16) {
+                    df2_enc_qmm_m16(e, enc, e->pso_qmm_k5120, e->buf_prep, 0, &wl->q_proj, e->buf_q, 0, L, q_dim, q_dim, 0, 0, e->wk_H);
+                    df2_enc_qmm_m16(e, enc, e->pso_qmm_k5120, e->buf_prep, 0, &wl->k_proj, e->buf_pk, 0, L, kv_dim, kv_dim, 0, 0, e->wk_H);
+                    df2_enc_qmm_m16(e, enc, e->pso_qmm_k5120, e->buf_prep, 0, &wl->v_proj, e->buf_pv, 0, L, kv_dim, kv_dim, 0, 0, e->wk_H);
+                } else {
+                    df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_prep, 0, &wl->q_proj, e->buf_q, 0, L, q_dim, q_dim, 0, 0, e->wk_H);
+                    df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_prep, 0, &wl->k_proj, e->buf_pk, 0, L, kv_dim, kv_dim, 0, 0, e->wk_H);
+                    df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_prep, 0, &wl->v_proj, e->buf_pv, 0, L, kv_dim, kv_dim, 0, 0, e->wk_H);
+                }
             }
             DF2_BARRIER(enc);
 
@@ -1409,7 +1539,7 @@ int dflash2_native_draft_front_n(
                 const int n_q_chunks = (L + 7) / 8;
                 const NSUInteger po_stride = (NSUInteger)n_splits * (NSUInteger)e->nh * 8u * 128u * 4u;
                 const NSUInteger pm_stride = (NSUInteger)n_splits * (NSUInteger)e->nh * 8u * 4u;
-                uint32_t sp[8] = {(uint32_t)L, (uint32_t)ctx_len, (uint32_t)capacity, n_splits, df2_f32_bits(sdpa_scale), (uint32_t)e->nh, (uint32_t)e->nkv, 0u};
+                uint32_t sp[8] = {(uint32_t)L, (uint32_t)ctx_len, (uint32_t)capacity, n_splits, df2_f32_bits(sdpa_scale), (uint32_t)e->nh, (uint32_t)e->nkv, use_f16_df2 ? 2u : 0u};
                 [enc setComputePipelineState:e->pso_ring_sdpa_partial];
                 for (int qc = 0; qc < n_q_chunks; ++qc) {
                     const NSUInteger q_byte_off = (NSUInteger)(qc * 8) * (NSUInteger)q_dim * 2u;
@@ -1429,7 +1559,7 @@ int dflash2_native_draft_front_n(
                 DF2_BARRIER(enc);
 
                 if (n_splits > 1u) {
-                    uint32_t rp[2] = {n_splits, (uint32_t)e->nh};
+                    uint32_t rp[2] = {n_splits, (uint32_t)e->nh | (use_f16_df2 ? (1u << 16u) : 0u)};
                     [enc setComputePipelineState:e->pso_ring_sdpa_reduce];
                     for (int qc = 0; qc < n_q_chunks; ++qc) {
                         const NSUInteger q_byte_off = (NSUInteger)(qc * 8) * (NSUInteger)q_dim * 2u;
@@ -1446,8 +1576,10 @@ int dflash2_native_draft_front_n(
                 }
             }
 
-            if (use_m16) {
-                df2_enc_qmm_m16(enc, e->pso_qmm_o_m16, e->buf_attn_out, 0, &wl->o_proj, e->buf_branch, 0, L, e->H, e->H, 0, 0, 8);
+            if (use_f16_df2) {
+                df2_enc_qmm_m16_cached_f(e, enc, NULL, e->pso_qmm_o_m16, e->buf_attn_out, 0, &wl->o_proj, e->buf_branch, 0, L, e->H, e->H, 0, 0, 8, 1);
+            } else if (use_m16 || (e->draft_bits == 4 && e->prefill_gemm != NULL && e->H >= min_h_u4 && L >= 2 && L <= 16)) {
+                df2_enc_qmm_m16(e, enc, e->pso_qmm_o_m16, e->buf_attn_out, 0, &wl->o_proj, e->buf_branch, 0, L, e->H, e->H, 0, 0, 8);
             } else if (e->nh * e->hd == 4096) {
                 df2_enc_qmm_k4096(enc, e->pso_qmm_k4096, e->buf_attn_out, &wl->o_proj, e->buf_branch, L, e->H);
             } else {
@@ -1463,7 +1595,7 @@ int dflash2_native_draft_front_n(
                 [enc setBuffer:e->buf_h offset:0 atIndex:3];
                 [enc setBuffer:wl->post_attn_ln.buf offset:wl->post_attn_ln.offset atIndex:4];
                 [enc setBuffer:e->buf_xn offset:0 atIndex:5];
-                [enc setBytes:conv_norm_params length:sizeof(conv_norm_params) atIndex:6];
+                [enc setBytes:conv_norm_params_f16 length:sizeof(conv_norm_params_f16) atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)L, 1)
                     threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
                 DF2_BARRIER(enc);
@@ -1483,8 +1615,10 @@ int dflash2_native_draft_front_n(
                 DF2_BARRIER(enc);
             }
 
-            if (use_m16) {
-                df2_enc_qmm_m16(enc, e->pso_qmm_k2048_m16, e->buf_xn, 0, &wl->mlp_conv.kernel_proj, e->buf_dyn, 0, L, dyn_dim, dyn_dim, 0, 0, e->wk_H);
+            if (use_f16_df2) {
+                df2_enc_qmm_m16_cached_f(e, enc, NULL, e->pso_qmm_k2048_m16, e->buf_xn, 0, &wl->mlp_conv.kernel_proj, e->buf_dyn, 0, L, dyn_dim, dyn_dim, 0, 0, e->wk_H, 1);
+            } else if (use_m16 || (e->draft_bits == 4 && e->prefill_gemm != NULL && e->H >= min_h_u4 && L >= 2 && L <= 16)) {
+                df2_enc_qmm_m16(e, enc, e->pso_qmm_k2048_m16, e->buf_xn, 0, &wl->mlp_conv.kernel_proj, e->buf_dyn, 0, L, dyn_dim, dyn_dim, 0, 0, e->wk_H);
             } else {
                 df2_enc_qmm_bn32(enc, e->pso_qmm_k5120, e->buf_xn, 0, &wl->mlp_conv.kernel_proj, e->buf_dyn, 0, L, dyn_dim, dyn_dim, 0, 0, e->wk_H);
             }
@@ -1495,28 +1629,48 @@ int dflash2_native_draft_front_n(
             [enc setBuffer:e->buf_dyn offset:0 atIndex:1];
             [enc setBuffer:wl->mlp_conv.base_kernel.buf offset:wl->mlp_conv.base_kernel.offset atIndex:2];
             [enc setBuffer:e->buf_prep offset:0 atIndex:3];
-            [enc setBytes:conv_params length:sizeof(conv_params) atIndex:4];
+            [enc setBytes:conv_prep_params length:sizeof(conv_prep_params) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(e->H / 256), (NSUInteger)L, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             DF2_BARRIER(enc);
 
-            [enc setComputePipelineState:(use_m16 ? e->pso_swiglu_k2048_m16 : e->pso_swiglu_k5120)];
-            [enc setBuffer:e->buf_prep offset:0 atIndex:0];
-            [enc setBuffer:wl->gate_proj.w.buf offset:wl->gate_proj.w.offset atIndex:1];
-            [enc setBuffer:wl->gate_proj.scales.buf offset:wl->gate_proj.scales.offset atIndex:2];
-            [enc setBuffer:wl->gate_proj.biases.buf offset:wl->gate_proj.biases.offset atIndex:3];
-            [enc setBuffer:wl->up_proj.w.buf offset:wl->up_proj.w.offset atIndex:4];
-            [enc setBuffer:wl->up_proj.scales.buf offset:wl->up_proj.scales.offset atIndex:5];
-            [enc setBuffer:wl->up_proj.biases.buf offset:wl->up_proj.biases.offset atIndex:6];
-            [enc setBuffer:e->buf_mlp_mid offset:0 atIndex:7];
-            int32_t sdims[2] = {L, e->I};
-            [enc setBytes:sdims length:sizeof(sdims) atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(e->I / (use_m16 ? 8 : 16)), 1, 1)
-                threadsPerThreadgroup:MTLSizeMake((NSUInteger)(e->swiglu_wk * 32), 1, 1)];
+            if (e->draft_bits == 4 && e->prefill_gemm != NULL && e->H >= min_h_u4 && L >= 2 && L <= 16 && (e->H & 127) == 0 &&
+                dmlx_prefill_gemm_encode_swiglu_q4_g64(
+                    e->prefill_gemm, (__bridge void *)enc,
+                    (__bridge void *)e->buf_prep, 0,
+                    (__bridge void *)wl->gate_proj.w.buf, wl->gate_proj.w.offset,
+                    (__bridge void *)wl->gate_proj.scales.buf, wl->gate_proj.scales.offset,
+                    (__bridge void *)wl->gate_proj.biases.buf, wl->gate_proj.biases.offset,
+                    (__bridge void *)wl->up_proj.w.buf, wl->up_proj.w.offset,
+                    (__bridge void *)wl->up_proj.scales.buf, wl->up_proj.scales.offset,
+                    (__bridge void *)wl->up_proj.biases.buf, wl->up_proj.biases.offset,
+                    (__bridge void *)e->buf_mlp_mid, 0,
+                    (uint32_t)L, (uint32_t)e->I, (uint32_t)e->H, use_f16_df2, use_f16_df2) == 0) {
+                // Encoded via shared u4_m8 (BN=16) / u4_m16 (BN=8) persistent-MMA SwiGLU.
+            } else {
+                id<MTLComputePipelineState> sw_pso = use_m16 ? e->pso_swiglu_k2048_m16 : e->pso_swiglu_k5120;
+                const int32_t sw_bn = (use_m16 || (e->pso_swiglu_k2048_m16 != nil && sw_pso == e->pso_swiglu_k2048_m16)) ? 8 : 16;
+                [enc setComputePipelineState:sw_pso];
+                [enc setBuffer:e->buf_prep offset:0 atIndex:0];
+                [enc setBuffer:wl->gate_proj.w.buf offset:wl->gate_proj.w.offset atIndex:1];
+                [enc setBuffer:wl->gate_proj.scales.buf offset:wl->gate_proj.scales.offset atIndex:2];
+                [enc setBuffer:wl->gate_proj.biases.buf offset:wl->gate_proj.biases.offset atIndex:3];
+                [enc setBuffer:wl->up_proj.w.buf offset:wl->up_proj.w.offset atIndex:4];
+                [enc setBuffer:wl->up_proj.scales.buf offset:wl->up_proj.scales.offset atIndex:5];
+                [enc setBuffer:wl->up_proj.biases.buf offset:wl->up_proj.biases.offset atIndex:6];
+                [enc setBuffer:e->buf_mlp_mid offset:0 atIndex:7];
+                int32_t sdims[2] = {L, e->I};
+                [enc setBytes:sdims length:sizeof(sdims) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(e->I / sw_bn), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake((NSUInteger)(e->swiglu_wk * 32), 1, 1)];
+            }
             DF2_BARRIER(enc);
 
-            if (use_m16) {
-                df2_enc_qmm_m16(enc, e->pso_qmm_k6144_m16, e->buf_mlp_mid, 0, &wl->down_proj, e->buf_branch, 0, L, e->H, e->H, 0, 0, e->wk_I);
+            if (use_f16_df2) {
+                df2_enc_qmm_m16_cached_f(e, enc, NULL, e->pso_qmm_k6144_m16, e->buf_mlp_mid, 0, &wl->down_proj, e->buf_branch, 0, L, e->H, e->H, 0, 0, e->wk_I, 1);
+            } else if (use_m16 || (e->draft_bits == 4 && e->prefill_gemm != NULL && e->H >= min_h_u4 && L >= 2 && L <= 16) ||
+                (e->pso_qmm_k6144_m16 != nil && e->pso_qmm_k17408 == e->pso_qmm_k6144_m16)) {
+                df2_enc_qmm_m16(e, enc, e->pso_qmm_k6144_m16, e->buf_mlp_mid, 0, &wl->down_proj, e->buf_branch, 0, L, e->H, e->H, 0, 0, e->wk_I);
             } else {
                 df2_enc_qmm_bn32(enc, e->pso_qmm_k17408, e->buf_mlp_mid, 0, &wl->down_proj, e->buf_branch, 0, L, e->H, e->H, 0, 0, e->wk_I);
             }
@@ -1532,7 +1686,7 @@ int dflash2_native_draft_front_n(
                 [enc setBuffer:e->buf_h offset:0 atIndex:3];
                 [enc setBuffer:next_ln.buf offset:next_ln.offset atIndex:4];
                 [enc setBuffer:e->buf_xn offset:0 atIndex:5];
-                [enc setBytes:(is_last_layer ? conv_final_params : conv_norm_params) length:sizeof(conv_norm_params) atIndex:6];
+                [enc setBytes:(is_last_layer ? conv_final_params_f16 : conv_norm_params_f16) length:sizeof(conv_norm_params_f16) atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake(1, (NSUInteger)L, 1)
                     threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
                 DF2_BARRIER(enc);
@@ -1566,21 +1720,23 @@ int dflash2_native_draft_front_n(
             v_gap = e->vocab_trail - vocab_split;
             // Main split || tail split || selector_hp concurrently!
             if (P_eff > 8 && e->pso_qmm_lm_head_m16) {
-                df2_enc_qmm_m16(enc, e->pso_qmm_lm_head_m16, e->buf_xn, 0, &e->lm_head, e->buf_logits, 0, P_eff, vocab_split, v_cur, 0, 0, e->wk_H);
-                df2_enc_qmm_m16(enc, e->pso_qmm_lm_head_m16, e->buf_xn, 0, &e->lm_head, e->buf_logits, 0, P_eff, tail_n, v_cur, e->vocab_trail, v_split, e->wk_H);
+                df2_enc_qmm_m16_cached_f(e, enc, NULL, e->pso_qmm_lm_head_m16, e->buf_xn, 0, &e->lm_head, e->buf_logits, 0, P_eff, vocab_split, v_cur, 0, 0, e->wk_H, use_f16_df2);
+                df2_enc_qmm_m16_cached_f(e, enc, NULL, e->pso_qmm_lm_head_m16, e->buf_xn, 0, &e->lm_head, e->buf_logits, 0, P_eff, tail_n, v_cur, e->vocab_trail, v_split, e->wk_H, use_f16_df2);
             } else {
-                df2_enc_lm_head(e, enc, e->buf_xn, 0, &e->lm_head, e->buf_logits, 0, P_eff, vocab_split, v_cur, 0, 0);
-                df2_enc_lm_head(e, enc, e->buf_xn, 0, &e->lm_head, e->buf_logits, 0, P_eff, tail_n, v_cur, e->vocab_trail, v_split);
+                df2_enc_lm_head_f(e, enc, e->buf_xn, 0, &e->lm_head, e->buf_logits, 0, P_eff, vocab_split, v_cur, 0, 0, use_f16_df2);
+                df2_enc_lm_head_f(e, enc, e->buf_xn, 0, &e->lm_head, e->buf_logits, 0, P_eff, tail_n, v_cur, e->vocab_trail, v_split, use_f16_df2);
             }
         } else {
             if (P_eff > 8 && e->pso_qmm_lm_head_m16) {
-                df2_enc_qmm_m16(enc, e->pso_qmm_lm_head_m16, e->buf_xn, 0, &e->lm_head, e->buf_logits, 0, P_eff, e->vocab, e->vocab, 0, 0, e->wk_H);
+                df2_enc_qmm_m16_cached_f(e, enc, NULL, e->pso_qmm_lm_head_m16, e->buf_xn, 0, &e->lm_head, e->buf_logits, 0, P_eff, e->vocab, e->vocab, 0, 0, e->wk_H, use_f16_df2);
             } else {
-                df2_enc_lm_head(e, enc, e->buf_xn, 0, &e->lm_head, e->buf_logits, 0, P_eff, e->vocab, e->vocab, 0, 0);
+                df2_enc_lm_head_f(e, enc, e->buf_xn, 0, &e->lm_head, e->buf_logits, 0, P_eff, e->vocab, e->vocab, 0, 0, use_f16_df2);
             }
         }
-        if (P_eff > 8 && e->pso_qmm_k5120_m16_f32) {
-            df2_enc_qmm_m16(enc, e->pso_qmm_k5120_m16_f32, e->buf_xn, 0, &e->selector_hp, e->buf_hp, 0, P_eff, e->sel_rank, e->sel_rank, 0, 0, e->wk_sel);
+        if (use_f16_df2 && P_eff >= 2 && e->sel_rank >= 256) {
+            df2_enc_qmm_m16_cached_f(e, enc, NULL, e->pso_qmm_k5120_m16_f32, e->buf_xn, 0, &e->selector_hp, e->buf_hp, 0, P_eff, e->sel_rank, e->sel_rank, 0, 0, e->wk_sel, 1);
+        } else if (P_eff > 8 && e->pso_qmm_k5120_m16_f32) {
+            df2_enc_qmm_m16(e, enc, e->pso_qmm_k5120_m16_f32, e->buf_xn, 0, &e->selector_hp, e->buf_hp, 0, P_eff, e->sel_rank, e->sel_rank, 0, 0, e->wk_sel);
         } else {
             df2_enc_qmm_bn32(enc, e->pso_qmm_k5120_f32, e->buf_xn, 0, &e->selector_hp, e->buf_hp, 0, P_eff, e->sel_rank, e->sel_rank, 0, 0, e->wk_sel);
         }
@@ -1665,10 +1821,11 @@ int dflash2_native_draft_front_pair(
 ) {
     if (!eng || !block_ids_a || !rings_a || !out_a || !block_ids_b || !rings_b || !out_b) return -1;
     DFlash2NativeEngineImpl *e = (__bridge DFlash2NativeEngineImpl *)eng;
-    if (!e->pso_qmm_k2048_m16 || !e->pso_qmm_k6144_m16 || !e->pso_swiglu_k2048_m16 || e->block_size != 8) {
-        int rc = dflash2_native_draft_front(eng, block_ids_a, q_off_a, ctx_len_a, capacity_a, vocab_split, rings_a, out_a);
+    const bool pair_block_ok = (e->block_size == 8) || (e->block_size == 16 && max_nodes > 0 && max_nodes <= 7);
+    if (!e->pso_qmm_k2048_m16 || !e->pso_qmm_k6144_m16 || !e->pso_swiglu_k2048_m16 || !pair_block_ok) {
+        int rc = dflash2_native_draft_front_n(eng, block_ids_a, q_off_a, ctx_len_a, capacity_a, vocab_split, max_nodes, rings_a, out_a);
         if (rc != 0) return rc;
-        return dflash2_native_draft_front(eng, block_ids_b, q_off_b, ctx_len_b, capacity_b, vocab_split, rings_b, out_b);
+        return dflash2_native_draft_front_n(eng, block_ids_b, q_off_b, ctx_len_b, capacity_b, vocab_split, max_nodes, rings_b, out_b);
     }
 
     @autoreleasepool {
@@ -1728,7 +1885,7 @@ int dflash2_native_draft_front_pair(
             // --- Attention sublayer (weight-shared M=16 across Slot A + Slot B) ---
             df2_enc_rmsnorm(enc, e->pso_rmsnorm, e->buf_h, wl->input_ln, e->buf_xn, (uint32_t)e->H, e->rms_eps, 0, (uint32_t)M);
             DF2_BARRIER(enc);
-            df2_enc_qmm_m16(enc, e->pso_qmm_k2048_m16, e->buf_xn, 0, &wl->attn_conv.kernel_proj, e->buf_dyn, 0, M, dyn_dim, dyn_dim, 0, 0, e->wk_H);
+            df2_enc_qmm_m16(e, enc, e->pso_qmm_k2048_m16, e->buf_xn, 0, &wl->attn_conv.kernel_proj, e->buf_dyn, 0, M, dyn_dim, dyn_dim, 0, 0, e->wk_H);
             DF2_BARRIER(enc);
 
             // Causal conv prepare across both slots in one 3D dispatch (gid.z = slot)
@@ -1842,7 +1999,7 @@ int dflash2_native_draft_front_pair(
             }
 
             // O projection weight-shared M=16
-            df2_enc_qmm_m16(enc, e->pso_qmm_o_m16, e->buf_attn_out, 0, &wl->o_proj, e->buf_branch, 0, M, e->H, e->H, 0, 0, e->wk_H);
+            df2_enc_qmm_m16(e, enc, e->pso_qmm_o_m16, e->buf_attn_out, 0, &wl->o_proj, e->buf_branch, 0, M, e->H, e->H, 0, 0, e->wk_H);
             DF2_BARRIER(enc);
 
             // Causal conv finish + residual add + post_attn_ln fused across both slots
@@ -1874,7 +2031,7 @@ int dflash2_native_draft_front_pair(
                 df2_enc_rmsnorm(enc, e->pso_rmsnorm, e->buf_h, wl->post_attn_ln, e->buf_xn, (uint32_t)e->H, e->rms_eps, 0, (uint32_t)M);
                 DF2_BARRIER(enc);
             }
-            df2_enc_qmm_m16(enc, e->pso_qmm_k2048_m16, e->buf_xn, 0, &wl->mlp_conv.kernel_proj, e->buf_dyn, 0, M, dyn_dim, dyn_dim, 0, 0, e->wk_H);
+            df2_enc_qmm_m16(e, enc, e->pso_qmm_k2048_m16, e->buf_xn, 0, &wl->mlp_conv.kernel_proj, e->buf_dyn, 0, M, dyn_dim, dyn_dim, 0, 0, e->wk_H);
             DF2_BARRIER(enc);
 
             [enc setComputePipelineState:e->pso_conv_prepare];
@@ -1904,7 +2061,7 @@ int dflash2_native_draft_front_pair(
             DF2_BARRIER(enc);
 
             // Down projection weight-shared M=16
-            df2_enc_qmm_m16(enc, e->pso_qmm_k6144_m16, e->buf_mlp_mid, 0, &wl->down_proj, e->buf_branch, 0, M, e->H, e->H, 0, 0, e->wk_I);
+            df2_enc_qmm_m16(e, enc, e->pso_qmm_k6144_m16, e->buf_mlp_mid, 0, &wl->down_proj, e->buf_branch, 0, M, e->H, e->H, 0, 0, e->wk_I);
             DF2_BARRIER(enc);
 
             // Causal conv finish + residual add across both slots in one 3D dispatch
@@ -1979,10 +2136,10 @@ int dflash2_native_draft_front_pair(
             const int32_t M_lm = 15;
             if (v_split > 0) {
                 int32_t tail_n = e->vocab - e->vocab_trail;
-                df2_enc_qmm_m16(enc, e->pso_qmm_lm_head_m16, e->buf_xn, 0, &e->lm_head, e->buf_logits, 0, M_lm, vocab_split, v_cur, 0, 0, e->wk_H);
-                df2_enc_qmm_m16(enc, e->pso_qmm_lm_head_m16, e->buf_xn, 0, &e->lm_head, e->buf_logits, 0, M_lm, tail_n, v_cur, e->vocab_trail, v_split, e->wk_H);
+                df2_enc_qmm_m16(e, enc, e->pso_qmm_lm_head_m16, e->buf_xn, 0, &e->lm_head, e->buf_logits, 0, M_lm, vocab_split, v_cur, 0, 0, e->wk_H);
+                df2_enc_qmm_m16(e, enc, e->pso_qmm_lm_head_m16, e->buf_xn, 0, &e->lm_head, e->buf_logits, 0, M_lm, tail_n, v_cur, e->vocab_trail, v_split, e->wk_H);
             } else {
-                df2_enc_qmm_m16(enc, e->pso_qmm_lm_head_m16, e->buf_xn, 0, &e->lm_head, e->buf_logits, 0, M_lm, e->vocab, e->vocab, 0, 0, e->wk_H);
+                df2_enc_qmm_m16(e, enc, e->pso_qmm_lm_head_m16, e->buf_xn, 0, &e->lm_head, e->buf_logits, 0, M_lm, e->vocab, e->vocab, 0, 0, e->wk_H);
             }
 
             const NSUInteger off_hp_b = (NSUInteger)L * (NSUInteger)e->sel_rank * 4;
@@ -2137,7 +2294,7 @@ static int df2_draft_front_chunk(
                 for (int32_t b0 = 0; b0 < B; b0 += 2) {
                     int32_t b_cnt = (B - b0 >= 2) ? 2 : 1;
                     int32_t m_cur = b_cnt * L;
-                    df2_enc_qmm_m16_cached(enc, &ec, e->pso_qmm_k2048_m16, e->buf_xn, (NSUInteger)b0 * stride_h, &wl->attn_conv.kernel_proj, e->buf_dyn, (NSUInteger)b0 * stride_dyn, m_cur, dyn_dim, dyn_dim, 0, 0, e->wk_H);
+                    df2_enc_qmm_m16_cached(e, enc, &ec, e->pso_qmm_k2048_m16, e->buf_xn, (NSUInteger)b0 * stride_h, &wl->attn_conv.kernel_proj, e->buf_dyn, (NSUInteger)b0 * stride_dyn, m_cur, dyn_dim, dyn_dim, 0, 0, e->wk_H);
                 }
             }
             DF2_BARRIER(enc);
@@ -2265,7 +2422,7 @@ static int df2_draft_front_chunk(
                 dmlx_enc_cache_reset(&ec);
                 for (int32_t b0 = 0; b0 < B; b0 += 2) {
                     int32_t b_cnt = (B - b0 >= 2) ? 2 : 1;
-                    df2_enc_qmm_m16_cached(enc, &ec, e->pso_qmm_o_m16, e->buf_attn_out, (NSUInteger)b0 * stride_q, &wl->o_proj, e->buf_branch, (NSUInteger)b0 * stride_h, b_cnt * L, e->H, e->H, 0, 0, e->wk_H);
+                    df2_enc_qmm_m16_cached(e, enc, &ec, e->pso_qmm_o_m16, e->buf_attn_out, (NSUInteger)b0 * stride_q, &wl->o_proj, e->buf_branch, (NSUInteger)b0 * stride_h, b_cnt * L, e->H, e->H, 0, 0, e->wk_H);
                 }
             }
             DF2_BARRIER(enc);
@@ -2310,7 +2467,7 @@ static int df2_draft_front_chunk(
                 dmlx_enc_cache_reset(&ec);
                 for (int32_t b0 = 0; b0 < B; b0 += 2) {
                     int32_t b_cnt = (B - b0 >= 2) ? 2 : 1;
-                    df2_enc_qmm_m16_cached(enc, &ec, e->pso_qmm_k2048_m16, e->buf_xn, (NSUInteger)b0 * stride_h, &wl->mlp_conv.kernel_proj, e->buf_dyn, (NSUInteger)b0 * stride_dyn, b_cnt * L, dyn_dim, dyn_dim, 0, 0, e->wk_H);
+                    df2_enc_qmm_m16_cached(e, enc, &ec, e->pso_qmm_k2048_m16, e->buf_xn, (NSUInteger)b0 * stride_h, &wl->mlp_conv.kernel_proj, e->buf_dyn, (NSUInteger)b0 * stride_dyn, b_cnt * L, dyn_dim, dyn_dim, 0, 0, e->wk_H);
                 }
             }
             DF2_BARRIER(enc);
@@ -2351,7 +2508,7 @@ static int df2_draft_front_chunk(
                 dmlx_enc_cache_reset(&ec);
                 for (int32_t b0 = 0; b0 < B; b0 += 2) {
                     int32_t b_cnt = (B - b0 >= 2) ? 2 : 1;
-                    df2_enc_qmm_m16_cached(enc, &ec, e->pso_qmm_k6144_m16, e->buf_mlp_mid, (NSUInteger)b0 * stride_mlp, &wl->down_proj, e->buf_branch, (NSUInteger)b0 * stride_h, b_cnt * L, e->H, e->H, 0, 0, e->wk_I);
+                    df2_enc_qmm_m16_cached(e, enc, &ec, e->pso_qmm_k6144_m16, e->buf_mlp_mid, (NSUInteger)b0 * stride_mlp, &wl->down_proj, e->buf_branch, (NSUInteger)b0 * stride_h, b_cnt * L, e->H, e->H, 0, 0, e->wk_I);
                 }
             }
             DF2_BARRIER(enc);
@@ -2419,10 +2576,10 @@ static int df2_draft_front_chunk(
             } else {
                 if (v_split > 0) {
                     int32_t tail_n = e->vocab - e->vocab_trail;
-                    df2_enc_qmm_m16(enc, e->pso_qmm_lm_head_m16, e->buf_xn, xn_off, &e->lm_head, e->buf_logits, 0, m_cur, vocab_split, v_cur, 0, 0, e->wk_H);
-                    df2_enc_qmm_m16(enc, e->pso_qmm_lm_head_m16, e->buf_xn, xn_off, &e->lm_head, e->buf_logits, 0, m_cur, tail_n, v_cur, e->vocab_trail, v_split, e->wk_H);
+                    df2_enc_qmm_m16(e, enc, e->pso_qmm_lm_head_m16, e->buf_xn, xn_off, &e->lm_head, e->buf_logits, 0, m_cur, vocab_split, v_cur, 0, 0, e->wk_H);
+                    df2_enc_qmm_m16(e, enc, e->pso_qmm_lm_head_m16, e->buf_xn, xn_off, &e->lm_head, e->buf_logits, 0, m_cur, tail_n, v_cur, e->vocab_trail, v_split, e->wk_H);
                 } else {
-                    df2_enc_qmm_m16(enc, e->pso_qmm_lm_head_m16, e->buf_xn, xn_off, &e->lm_head, e->buf_logits, 0, m_cur, e->vocab, e->vocab, 0, 0, e->wk_H);
+                    df2_enc_qmm_m16(e, enc, e->pso_qmm_lm_head_m16, e->buf_xn, xn_off, &e->lm_head, e->buf_logits, 0, m_cur, e->vocab, e->vocab, 0, 0, e->wk_H);
                 }
             }
             DF2_BARRIER(enc);
@@ -2475,7 +2632,8 @@ int dflash2_native_draft_front_batch(
 ) {
     if (!eng || !slots || batch_size <= 0) return -1;
     DFlash2NativeEngineImpl *e = (__bridge DFlash2NativeEngineImpl *)eng;
-    if (!e->pso_qmm_k2048_m16 || !e->pso_qmm_k6144_m16 || !e->pso_swiglu_k2048_m16 || e->block_size != 8) {
+    const bool batch_block_ok = (e->block_size == 8) || (e->block_size == 16 && max_nodes > 0 && max_nodes <= 7);
+    if (!e->pso_qmm_k2048_m16 || !e->pso_qmm_k6144_m16 || !e->pso_swiglu_k2048_m16 || !batch_block_ok) {
         for (int32_t b = 0; b < batch_size; ++b) {
             int rc = dflash2_native_draft_front_n(eng, slots[b].block_ids, slots[b].q_off, slots[b].ctx_len, slots[b].capacity, vocab_split, max_nodes, slots[b].rings, slots[b].out);
             if (rc != 0) return rc;

@@ -15,6 +15,7 @@ const ink2_loader = @import("loader.zig");
 const runtime_config = @import("../../runtime_config.zig");
 const native_df2 = @import("../qwen4/native_dflash2.zig");
 const native_spec = @import("../common/native_speculative.zig");
+const draft_tree = @import("../common/draft_tree.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
 const generation = @import("../../generation.zig");
 const expert_residency = @import("../common/expert_residency.zig");
@@ -848,9 +849,11 @@ pub const Inkling2NativeRunner = struct {
             .lm_head = lm_q38,
         });
         self.embed_norm_f32 = norm_f32;
-        // Prune low-confidence (<10% cumulative prob) tail draft nodes on Inkling-2-Mini:
-        // 52 loop visits make each extra verify row cost ~4.5 ms of MoE bandwidth.
-        df2.setMinDraftProb(0.10);
+        // Measured M4 Pro Inkling2 verify cost curve (draft ~3.8ms + c0 ~16.4ms + c1 ~3.60ms/row
+        // across 52 loop visits): expands to L=6..8 on confident code and shrinks to L=3..4 on prose.
+        // Under calibrated prior est_p on lossless rejection (uninflated q), reject_per_row_ms=2.50
+        // avoids double-penalizing depth 3..6 and lifts T>0 code throughput past 80 tok/s.
+        df2.setVerifyCostModel(.{ .base_ms = 22.0, .per_row_ms = 4.30, .reject_per_row_ms = 2.50 });
         self.df2 = df2;
         self.max_draft_nodes = @max(1, @min(max_draft_nodes, 7));
         self.spec.setMaxNodes(self.max_draft_nodes);
@@ -1312,6 +1315,9 @@ pub const Inkling2NativeRunner = struct {
         const t0 = if (prof) std.c.mach_absolute_time() else 0;
 
         const round_seed: u64 = if (sample_params) |p| p.rand.int(u64) else 0;
+        const use_reject: bool = (sample_params != null and std.c.getenv("DMLX_DISABLE_REJECT_SAMPLE") == null);
+        var reject_rows = [_]draft_tree.DmlxRejectRow{.{}} ** 16;
+        var has_reject_rows = false;
         const cur_pos: i32 = self.visits[0].cache_len;
         var draft_toks: [15]u32 = undefined;
         var draft_pars: [15]i32 = undefined;
@@ -1344,21 +1350,38 @@ pub const Inkling2NativeRunner = struct {
             };
             const round_nodes: usize = blk_cap: {
                 if (std.c.getenv("DMLX_DF2_TREE_NODES")) |raw| {
-                    break :blk_cap @max(@as(usize, 1), @min(std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 4, 7));
+                    break :blk_cap @max(@as(usize, 1), @min(std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 7, 7));
                 }
-                break :blk_cap 4;
+                break :blk_cap 7;
             };
             const max_ch: usize = if (cur_pos < 2048) 4 else 2;
-            const draft_temp: f32 = if (sample_params) |p| p.temperature else 0.0;
-            const draft_top_p: f32 = if (sample_params) |p| (if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0) else 1.0;
-            var tree = try df2.draftTreeSampled(anchor_tok, round_nodes, max_ch, @intCast(cur_pos), draft_temp, draft_top_p, round_seed);
-            defer tree.deinit();
-            n_draft = @min(tree.tokens.len, 7);
-            for (0..n_draft) |i| {
-                draft_toks[i] = tree.tokens[i];
-                draft_pars[i] = @intCast(tree.parents[i]);
+            var chain_buf: [15]u32 = undefined;
+            const chain_len = self.spec.queryLookupChain(&chain_buf);
+            const lookup_chain = chain_buf[0..chain_len];
+            if (use_reject) {
+                const p = sample_params.?;
+                const rej_top_p: f32 = if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0;
+                var rt_res = try df2.draftTreeRejectWithChain(anchor_tok, round_nodes, max_ch, @intCast(cur_pos), p.temperature, rej_top_p, round_seed, lookup_chain);
+                defer rt_res.deinit();
+                n_draft = @min(rt_res.tree.tokens.len, 7);
+                for (0..n_draft) |i| {
+                    draft_toks[i] = rt_res.tree.tokens[i];
+                    draft_pars[i] = @intCast(rt_res.tree.parents[i]);
+                }
+                reject_rows = rt_res.reject_rows;
+                has_reject_rows = true;
+            } else {
+                const draft_temp: f32 = if (sample_params) |p| p.temperature else 0.0;
+                const draft_top_p: f32 = if (sample_params) |p| (if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0) else 1.0;
+                var tree = try df2.draftTreeSampledWithChain(anchor_tok, round_nodes, max_ch, @intCast(cur_pos), draft_temp, draft_top_p, round_seed, lookup_chain);
+                defer tree.deinit();
+                n_draft = @min(tree.tokens.len, 7);
+                for (0..n_draft) |i| {
+                    draft_toks[i] = tree.tokens[i];
+                    draft_pars[i] = @intCast(tree.parents[i]);
+                }
+                self.spec.graftDraftTree(draft_toks[0..7], draft_pars[0..7], &n_draft);
             }
-            self.spec.graftDraftTree(draft_toks[0..7], draft_pars[0..7], &n_draft);
         }
         const t1 = if (prof) std.c.mach_absolute_time() else 0;
 
@@ -1402,13 +1425,24 @@ pub const Inkling2NativeRunner = struct {
         var vviews: [MAX_VISITS]ink2_nv.Ink2VisitStateView = undefined;
         for (0..MAX_VISITS) |vi| vviews[vi] = self.visits[vi].toView();
 
+        const use_gpu_sample: bool = if (sample_params) |p| p.temperature > 0.0 else false;
+        if (use_gpu_sample and use_reject and !has_reject_rows and used_bypass) {
+            reject_rows = draft_tree.buildBypassRejectRows(verify_ids[0..L], round_seed);
+            has_reject_rows = true;
+        }
         const vinp: ink2_nv.Ink2VerifyInputs = .{
             .token_ids = &verify_ids,
             .parents = &parents,
             .L = @intCast(L),
             .compute_argmax = if (sample_params == null) 1 else 0,
             .visits = &vviews,
-            .gpu_commit_cap_out = if (sample_params == null) @intCast(@min(out_tokens.len, L)) else 0,
+            .gpu_commit_cap_out = if (sample_params == null or use_gpu_sample) @intCast(@min(out_tokens.len, L)) else 0,
+            .sample_temp = if (use_gpu_sample) sample_params.?.temperature else 0.0,
+            .sample_top_k = if (use_gpu_sample) @intCast(if (sample_params.?.top_k > 0 and sample_params.?.top_k <= 32) sample_params.?.top_k else 32) else 0,
+            .sample_top_p = if (use_gpu_sample) sample_params.?.top_p else 1.0,
+            .sample_seed = if (use_gpu_sample) round_seed else 0,
+            .sample_base_pos = if (use_gpu_sample) cur_pos else 0,
+            .reject_rows = if (use_gpu_sample and has_reject_rows) @ptrCast(&reject_rows) else null,
         };
         var vout: ink2_nv.Ink2VerifyOutputs = undefined;
         if (ink2_nv.inkling2_native_verify_tree(self.eng, &vinp, &vout) != 0) {
@@ -1432,7 +1466,9 @@ pub const Inkling2NativeRunner = struct {
             var cur_row: usize = 0;
             while (acc_len < cap_out) {
                 accepted_path[acc_len] = @intCast(cur_row);
-                const pred: u32 = if (sample_params) |p| blk_s: {
+                const pred: u32 = if (use_gpu_sample)
+                    @intCast(@max(vout.argmax_ids[cur_row], 0))
+                else if (sample_params) |p| blk_s: {
                     const lb = logits_base orelse return error.Inkling2NativeVerifyFailed;
                     const row = lb[cur_row * vocab .. (cur_row + 1) * vocab];
                     const pos_u64: u64 = @intCast(@max(cur_pos + depths[cur_row], 0));
@@ -1454,6 +1490,9 @@ pub const Inkling2NativeRunner = struct {
         // Kick DFlash2 tap observation before commit_tree so the draft ring update
         // overlaps with target KV/conv commit on the shared Metal queue.
         if (self.df2) |df2| {
+            if (!used_bypass and (sample_params == null or use_gpu_sample)) {
+                df2.observeVerifyTree(sample_params != null, verify_ids[0..L], parents[0..L], vout.argmax_ids[0..L]);
+            }
             if (vout.tap_bf16) |tp| {
                 try df2.observeTap(tp, @intCast(L), accepted_path[0..acc_len]);
             }
@@ -1681,18 +1720,27 @@ pub const Inkling2NativeRunner = struct {
         }
         if (B > 4) return error.InvalidBatchSize;
 
-        // Keep total verified rows <= MAX_L (16); allow cost-calibrated sizing per batch size.
-        const default_draft: usize = switch (B) {
-            1, 3 => 4,
-            2 => 3,
-            else => 2,
+        // Keep total verified rows <= MAX_L (16); B=2 L=10 (4+4 drafts) balances
+        // expert memory traffic and acceptance without letting B=1 calibration shrink B=2.
+        const max_draft_per_slot: usize = blk_md: {
+            if (B == 2) {
+                if (std.c.getenv("DMLX_INK2_B2_NODES")) |raw| {
+                    if (std.fmt.parseInt(usize, std.mem.span(raw), 10)) |v| {
+                        break :blk_md @max(@as(usize, 1), @min(v, 7));
+                    } else |_| {}
+                }
+                break :blk_md 3;
+            }
+            const default_draft: usize = switch (B) {
+                1, 3 => 4,
+                else => 2,
+            };
+            const max_allowed_draft: usize = switch (B) {
+                1, 3 => 4,
+                else => 3,
+            };
+            break :blk_md self.spec.pickDraftNodesWithCal(self.spec.calibrationPtr(), B, 1, max_allowed_draft, default_draft);
         };
-        const max_allowed_draft: usize = switch (B) {
-            1 => 4,
-            2, 3 => 4,
-            else => 3,
-        };
-        const max_draft_per_slot: usize = self.spec.pickDraftNodesWithCal(self.spec.calibrationPtr(), B, 1, max_allowed_draft, default_draft);
 
         var draft_toks: [4][7]u32 = undefined;
         var draft_pars: [4][7]i32 = undefined;
@@ -1718,7 +1766,50 @@ pub const Inkling2NativeRunner = struct {
         }
 
         if (self.df2) |df2| {
-            if (n_need_df2 > 0) {
+            // Joint calibrated budget of 6 drafts across B=2 stays inside the single M=8 MMA tile
+            // (2 anchors + 6 drafts = 8 rows) while dynamically routing drafts to the higher-confidence stream.
+            const use_pair_joint = blk_pj: {
+                if (B != 2 or n_need_df2 != 2) break :blk_pj false;
+                if (std.c.getenv("DMLX_INK2_PAIR_JOINT")) |raw| {
+                    break :blk_pj !std.mem.eql(u8, std.mem.span(raw), "0");
+                }
+                break :blk_pj (std.c.getenv("DMLX_INK2_B2_NODES") == null);
+            };
+            if (use_pair_joint) {
+                const b2_budget: usize = blk_bud: {
+                    if (std.c.getenv("DMLX_INK2_B2_BUDGET")) |raw| {
+                        if (std.fmt.parseInt(usize, std.mem.span(raw), 10)) |v| {
+                            break :blk_bud @max(@as(usize, 2), @min(v, 14));
+                        } else |_| {}
+                    }
+                    break :blk_bud 6;
+                };
+                var pair_toks: [2][7]u32 = undefined;
+                var pair_pars: [2][7]i32 = undefined;
+                var pair_lens: [2]usize = .{ 0, 0 };
+                const t0: f32 = if (sample_params) |ps| ps[need_df2_idx[0]].temperature else 0.0;
+                const t1: f32 = if (sample_params) |ps| ps[need_df2_idx[1]].temperature else 0.0;
+                const tp0: f32 = if (sample_params) |ps| (if (ps[need_df2_idx[0]].top_p > 0.0 and ps[need_df2_idx[0]].top_p <= 1.0) ps[need_df2_idx[0]].top_p else 1.0) else 1.0;
+                const tp1: f32 = if (sample_params) |ps| (if (ps[need_df2_idx[1]].top_p > 0.0 and ps[need_df2_idx[1]].top_p <= 1.0) ps[need_df2_idx[1]].top_p else 1.0) else 1.0;
+                try df2.draftPairJoint(
+                    .{ need_df2_slots[0], need_df2_slots[1] },
+                    .{ need_df2_ancs[0], need_df2_ancs[1] },
+                    b2_budget,
+                    4,
+                    .{ t0, t1 },
+                    .{ tp0, tp1 },
+                    .{ 0, 0 },
+                    &pair_toks,
+                    &pair_pars,
+                    &pair_lens,
+                );
+                for (0..2) |j| {
+                    const bi = need_df2_idx[j];
+                    draft_lens[bi] = @min(pair_lens[j], 7);
+                    draft_toks[bi] = pair_toks[j];
+                    draft_pars[bi] = pair_pars[j];
+                }
+            } else if (n_need_df2 > 0) {
                 var b_toks: [4][7]u32 = undefined;
                 var b_pars: [4][7]i32 = undefined;
                 var b_lens: [4]usize = .{ 0, 0, 0, 0 };

@@ -175,6 +175,17 @@ pub extern "c" fn qwen4_native_sample_lm_head(
     positions: [*]const u32,
     out_tokens: [*]i32,
 ) i32;
+pub extern "c" fn qwen4_native_sample_lm_head_reject(
+    eng: *Qwen4NativeEngine,
+    L: i32,
+    temperature: f32,
+    top_p: f32,
+    top_k: i32,
+    seed: u64,
+    positions: [*]const u32,
+    reject_rows: ?*const anyopaque,
+    out_tokens: [*]i32,
+) i32;
 pub extern "c" fn qwen4_native_last_gpu_commit(
     eng: *Qwen4NativeEngine,
     out_acc_len: *i32,

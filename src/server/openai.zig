@@ -762,6 +762,13 @@ pub fn isThinkingDisabled(state: *const ServerState, req: ChatCompletionRequest)
         );
         return std.mem.eql(u8, effort, "off");
     }
+    if (state.chat_template.template_type == .muse_glimmer) {
+        const req_effort = resolveReasoningEffort(&req) catch req.reasoning_effort;
+        return root.tokenizer.ChatTemplate.museThinkingOff(
+            req_effort orelse state.chat_template.reasoning_effort,
+            empty_think,
+        );
+    }
     return false;
 }
 
@@ -1033,7 +1040,11 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
     var all_text = std.ArrayList(u8).empty;
     defer all_text.deinit(allocator);
     const live_family = toolFamily(state, req.model);
+    const muse_thinking_off = (live_family == .muse_glimmer) and isThinkingDisabled(state, req);
     var live_structured = if (tool_system != null) structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), live_family) else null;
+    if (live_structured) |*sp| {
+        if (muse_thinking_off) sp.startInContent();
+    }
     defer if (live_structured) |*sp| sp.deinit();
 
     var finish_reason: []const u8 = "stop";
@@ -1111,6 +1122,9 @@ pub fn generateChatCompletion(allocator: std.mem.Allocator, io: std.Io, state: *
     var inkling = InklingSplit.init(allocator);
     defer inkling.deinit();
     var structured = structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), family);
+    if (structured) |*sp| {
+        if (family == .muse_glimmer and isThinkingDisabled(state, req)) sp.startInContent();
+    }
     defer if (structured) |*sp| sp.deinit();
     if (family == .inkling) {
         try inkling.run(final_text, tool_system != null);

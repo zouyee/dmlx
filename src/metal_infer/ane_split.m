@@ -38,12 +38,14 @@ typedef struct {
 typedef struct {
     uint32_t rows, valid, hidden, h_segs;
     uint32_t x_stride[4];
+    uint32_t in_is_f16;
 } PackParams;
 
 struct AneSplit {
     id<MTLDevice> dev;
-    id<MTLComputePipelineState> requant_rows, requant_down, stage_plain, stage_rot, pack;
+    id<MTLComputePipelineState> requant_rows, requant_down, stage_plain, stage_rot, pack, pack_scale, pack_tile;
     id<MTLBuffer> row_scales; // [layer][gate inter | up inter | down hidden] fp16
+    id<MTLBuffer> pack_inv[2]; // [max_rows] fp32 inverse row scale for tiled coalesced pack
     id client, model;
     NSArray *symbols;
     NSNumber *procedure[ANE_FFN_MAX_FUNCS];
@@ -56,6 +58,7 @@ struct AneSplit {
     int layers;
     uint32_t hidden;
     uint32_t inter;
+    uint32_t full_inter;
     uint32_t h_segs;
     uint32_t down_segs;
     uint32_t h_seg_w[ANE_FFN_MAX_H_SEGS];
@@ -85,8 +88,9 @@ static const char *kernels =
     "using namespace metal;\n"
     "struct RqParams { uint wq_stride, sb_stride, row_off, col_off, cols, rotate, seg, scale_stride; uint out_stride[8]; };\n"
     "struct StageParams { uint wq_stride, sb_stride, row_off, col_off, out_stride0, out_stride_last, scale_stride, rot; uint n_segs; };\n"
-    "struct PackParams { uint rows, valid, hidden, h_segs; uint x_stride[4]; };\n"
+    "struct PackParams { uint rows, valid, hidden, h_segs; uint x_stride[4]; uint in_is_f16; };\n"
     "static inline float bf(ushort v) { return as_type<float>(uint(v) << 16); }\n"
+    "static inline float rd16(ushort v, uint f16) { return f16 ? float(as_type<half>(v)) : bf(v); }\n"
     "constant bool RQ_ROT [[function_constant(0)]];\n"
     "kernel void requant(device const uint *wq [[buffer(0)]], device const ushort *sc [[buffer(1)]],\n"
     "    device const ushort *bi [[buffer(2)]], constant RqParams &p [[buffer(3)]], device half *sout [[buffer(4)]],\n"
@@ -142,6 +146,10 @@ static const char *kernels =
     "    }\n"
     "    if (tid == 0) sout[(size_t)row * p.scale_stride] = half(peak * (128.0f / 127.0f));\n"
     "}\n"
+    "static inline float4 wht4(float4 x) {\n"
+    "    float4 a = float4(x.x + x.y, x.x - x.y, x.z + x.w, x.z - x.w);\n"
+    "    return float4(a.x + a.z, a.y + a.w, a.x - a.z, a.y - a.w);\n"
+    "}\n"
     "constant bool STAGE_ROT [[function_constant(1)]];\n"
     "// One simdgroup per row and 512-column block; each lane holds 16 consecutive values.\n"
     "kernel void stage(device const uint *wq [[buffer(0)]], device const ushort *sc [[buffer(1)]],\n"
@@ -162,32 +170,43 @@ static const char *kernels =
     "    device char *o = seg == 0 ? o0 : seg == 1 ? o1 : seg == 2 ? o2 : seg == 3 ? o3 : seg == 4 ? o4 : seg == 5 ? o5 : seg == 6 ? o6 : o7;\n"
     "    const uint stride = seg + 1u < p.n_segs ? p.out_stride0 : p.out_stride_last;\n"
     "    device char4 *dst = (device char4 *)(o + (size_t)row * stride + (block % 5u) * 512u + lane * 16u);\n"
+    "    const uint2 ww = *((device const uint2 *)wr);\n"
+    "    const half2 h0a = as_type<half2>((ww.x & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
+    "    const half2 h0b = as_type<half2>(((ww.x >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
+    "    const half2 h0c = as_type<half2>(((ww.x >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
+    "    const half2 h0d = as_type<half2>(((ww.x >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
+    "    const half2 h1a = as_type<half2>((ww.y & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
+    "    const half2 h1b = as_type<half2>(((ww.y >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
+    "    const half2 h1c = as_type<half2>(((ww.y >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
+    "    const half2 h1d = as_type<half2>(((ww.y >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);\n"
+    "    const float4 q0 = float4(h0a.x, h0b.x, h0c.x, h0d.x);\n"
+    "    const float4 q1 = float4(h0a.y, h0b.y, h0c.y, h0d.y);\n"
+    "    const float4 q2 = float4(h1a.x, h1b.x, h1c.x, h1d.x);\n"
+    "    const float4 q3 = float4(h1a.y, h1b.y, h1c.y, h1d.y);\n"
     "    if (!STAGE_ROT) {\n"
     "        const float si = s * inv, mi = m * inv;\n"
-    "        const uint w0 = wr[0], w1 = wr[1];\n"
-    "        dst[0] = char4(clamp(rint(fma(float4(w0 & 0xFu, (w0 >> 4) & 0xFu, (w0 >> 8) & 0xFu, (w0 >> 12) & 0xFu), si, mi)), -127.0f, 127.0f));\n"
-    "        dst[1] = char4(clamp(rint(fma(float4((w0 >> 16) & 0xFu, (w0 >> 20) & 0xFu, (w0 >> 24) & 0xFu, (w0 >> 28) & 0xFu), si, mi)), -127.0f, 127.0f));\n"
-    "        dst[2] = char4(clamp(rint(fma(float4(w1 & 0xFu, (w1 >> 4) & 0xFu, (w1 >> 8) & 0xFu, (w1 >> 12) & 0xFu), si, mi)), -127.0f, 127.0f));\n"
-    "        dst[3] = char4(clamp(rint(fma(float4((w1 >> 16) & 0xFu, (w1 >> 20) & 0xFu, (w1 >> 24) & 0xFu, (w1 >> 28) & 0xFu), si, mi)), -127.0f, 127.0f));\n"
+    "        dst[0] = char4(clamp(rint(fma(q0, si, mi)), -127.0f, 127.0f));\n"
+    "        dst[1] = char4(clamp(rint(fma(q1, si, mi)), -127.0f, 127.0f));\n"
+    "        dst[2] = char4(clamp(rint(fma(q2, si, mi)), -127.0f, 127.0f));\n"
+    "        dst[3] = char4(clamp(rint(fma(q3, si, mi)), -127.0f, 127.0f));\n"
     "    } else {\n"
-    "        float v[16];\n"
-    "        for (uint w = 0; w < 2; ++w) {\n"
-    "            const uint word = wr[w];\n"
-    "            for (uint e = 0; e < 8; ++e) v[w * 8 + e] = s * float((word >> (4 * e)) & 0xFu) + m;\n"
-    "        }\n"
-    "        for (uint h = 1; h < 16; h <<= 1)\n"
-    "            for (uint e = 0; e < 16; ++e)\n"
-    "                if ((e & h) == 0) { float a = v[e], d = v[e + h]; v[e] = a + d; v[e + h] = a - d; }\n"
+    "        float4 v0 = fma(q0, s, m), v1 = fma(q1, s, m), v2 = fma(q2, s, m), v3 = fma(q3, s, m);\n"
+    "        v0 = wht4(v0); v1 = wht4(v1); v2 = wht4(v2); v3 = wht4(v3);\n"
+    "        float4 t0 = v0 + v1, t1 = v0 - v1, t2 = v2 + v3, t3 = v2 - v3;\n"
+    "        v0 = t0 + t2; v1 = t1 + t3; v2 = t0 - t2; v3 = t1 - t3;\n"
     "        for (uint h = 1; h < 32; h <<= 1) {\n"
     "            const bool hi = (lane & h) != 0;\n"
-    "            for (uint e = 0; e < 16; ++e) { float o = simd_shuffle_xor(v[e], (ushort)h); v[e] = hi ? o - v[e] : v[e] + o; }\n"
+    "            float4 o0 = simd_shuffle_xor(v0, (ushort)h); v0 = hi ? (o0 - v0) : (v0 + o0);\n"
+    "            float4 o1 = simd_shuffle_xor(v1, (ushort)h); v1 = hi ? (o1 - v1) : (v1 + o1);\n"
+    "            float4 o2 = simd_shuffle_xor(v2, (ushort)h); v2 = hi ? (o2 - v2) : (v2 + o2);\n"
+    "            float4 o3 = simd_shuffle_xor(v3, (ushort)h); v3 = hi ? (o3 - v3) : (v3 + o3);\n"
     "        }\n"
-    "        for (uint e = 0; e < 16; ++e) {\n"
-    "            const uint k = lane * 16u + e;\n"
-    "            v[e] *= ((((k * 17u + 3u) & 1u) != 0u) ? -1.0f : 1.0f) * 0.044194173824159216f;\n"
-    "        }\n"
-    "        for (uint q = 0; q < 4; ++q)\n"
-    "            dst[q] = char4(clamp(rint(float4(v[4 * q], v[4 * q + 1], v[4 * q + 2], v[4 * q + 3]) * inv), -127.0f, 127.0f));\n"
+    "        const float c = 0.044194173824159216f * inv;\n"
+    "        const float4 sv = float4(-c, c, -c, c);\n"
+    "        dst[0] = char4(clamp(rint(v0 * sv), -127.0f, 127.0f));\n"
+    "        dst[1] = char4(clamp(rint(v1 * sv), -127.0f, 127.0f));\n"
+    "        dst[2] = char4(clamp(rint(v2 * sv), -127.0f, 127.0f));\n"
+    "        dst[3] = char4(clamp(rint(v3 * sv), -127.0f, 127.0f));\n"
     "    }\n"
     "    if (block == 0 && lane == 0) sout[(size_t)row * p.scale_stride] = rs;\n"
     "}\n"
@@ -201,7 +220,7 @@ static const char *kernels =
     "    const bool live = t < p.valid;\n"
     "    const uint j_count = p.hidden / 256u;\n"
     "    for (uint j = 0; j < j_count; ++j) {\n"
-    "        v[j] = live ? bf(x[(size_t)t * p.hidden + tid + 256u * j]) : 0.0f;\n"
+    "        v[j] = live ? rd16(x[(size_t)t * p.hidden + tid + 256u * j], p.in_is_f16) : 0.0f;\n"
     "        peak = max(peak, fabs(v[j]));\n"
     "    }\n"
     "    red[tid] = peak;\n"
@@ -217,6 +236,53 @@ static const char *kernels =
     "        o[(size_t)lc * p.x_stride[seg] + t] = (char)clamp(rint(v[j] * inv), -127.0f, 127.0f);\n"
     "    }\n"
     "    if (tid == 0) tx[t] = half(peak * (128.0f / 127.0f));\n"
+    "}\n"
+    "kernel void pack_scale(device const ushort *x [[buffer(0)]], constant PackParams &p [[buffer(1)]],\n"
+    "    device half *tx [[buffer(2)]], device float *inv_out [[buffer(3)]],\n"
+    "    uint t [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {\n"
+    "    threadgroup float red[256];\n"
+    "    float peak = 0.0f;\n"
+    "    if (t < p.valid) {\n"
+    "        const uint j_count = p.hidden / 256u;\n"
+    "        device const ushort *xr = x + (size_t)t * p.hidden;\n"
+    "        for (uint j = 0; j < j_count; ++j) peak = max(peak, fabs(rd16(xr[tid + 256u * j], p.in_is_f16)));\n"
+    "    }\n"
+    "    red[tid] = peak;\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    for (uint s = 128; s > 0; s >>= 1) { if (tid < s) red[tid] = max(red[tid], red[tid + s]); threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
+    "    if (tid == 0) {\n"
+    "        const float pk = red[0];\n"
+    "        tx[t] = half(pk * (128.0f / 127.0f));\n"
+    "        inv_out[t] = pk > 0.0f ? 127.0f / pk : 0.0f;\n"
+    "    }\n"
+    "}\n"
+    "// 32x32 coalesced shared-memory transpose+quantize into ANE int8 IOSurface segments.\n"
+    "kernel void pack_tile(device const ushort *x [[buffer(0)]], constant PackParams &p [[buffer(1)]],\n"
+    "    device const float *inv_in [[buffer(2)]],\n"
+    "    device char *x0 [[buffer(3)]], device char *x1 [[buffer(4)]], device char *x2 [[buffer(5)]], device char *x3 [[buffer(6)]],\n"
+    "    uint2 tgid [[threadgroup_position_in_grid]], uint2 tid [[thread_position_in_threadgroup]]) {\n"
+    "    threadgroup char tile[32][33];\n"
+    "    const uint t0 = tgid.x * 32u;\n"
+    "    const uint c0 = tgid.y * 32u;\n"
+    "    const uint c_in = c0 + tid.x;\n"
+    "    for (uint r = tid.y; r < 32u; r += 8u) {\n"
+    "        const uint tr = t0 + r;\n"
+    "        char q = 0;\n"
+    "        if (tr < p.valid) {\n"
+    "            const float v = rd16(x[(size_t)tr * p.hidden + c_in], p.in_is_f16);\n"
+    "            q = (char)clamp(rint(v * inv_in[tr]), -127.0f, 127.0f);\n"
+    "        }\n"
+    "        tile[r][tid.x] = q;\n"
+    "    }\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    const uint seg = c0 / 2560u;\n"
+    "    const uint lc0 = c0 - seg * 2560u;\n"
+    "    device char *o = seg == 0 ? x0 : seg == 1 ? x1 : seg == 2 ? x2 : x3;\n"
+    "    const uint stride = p.x_stride[seg];\n"
+    "    const uint t_out = t0 + tid.x;\n"
+    "    for (uint r = tid.y; r < 32u; r += 8u) {\n"
+    "        o[(size_t)(lc0 + r) * stride + t_out] = tile[tid.x][r];\n"
+    "    }\n"
     "}\n";
 
 static inline Surf make_surf(id<MTLDevice> dev, uint32_t rows, uint32_t width, BOOL int8) {
@@ -439,7 +505,8 @@ static BOOL load_program(AneSplit *s, const char *mil, size_t mil_len) {
         mil = [gen_mil UTF8String];
         mil_len = strlen(mil);
     }
-    NSString *cache_tag = [NSString stringWithFormat:@"dmlx-ane-ffn-%u-%u", s->hidden, s->inter];
+    NSString *cache_tag = [NSString stringWithFormat:@"dmlx-ane-ffn-%u-%u-%u-%u-%u",
+        s->hidden, s->inter, s->min_rows, s->row_step, s->num_funcs];
     if (!dmlx_ane_compile_and_load(cache_tag, "ane_split", mil, mil_len, rotation_blob(s->inter),
                                    QOS_CLASS_USER_INTERACTIVE, &s->client, &s->model)) {
         return NO;
@@ -489,13 +556,14 @@ static BOOL load_program(AneSplit *s, const char *mil, size_t mil_len) {
 
 static BOOL compute_row_scales(AneSplit *s);
 
-AneSplit *ane_split_create_dims(
+AneSplit *ane_split_create_dims_strided(
     const DmlxAneQ4View *gate,
     const DmlxAneQ4View *up,
     const DmlxAneQ4View *down,
     int layers,
     uint32_t hidden,
     uint32_t inter,
+    uint32_t full_inter,
     uint32_t min_rows,
     uint32_t row_step,
     uint32_t num_funcs,
@@ -506,6 +574,8 @@ AneSplit *ane_split_create_dims(
         if (!gate || !up || !down || layers <= 0) return NULL;
         if (hidden < ANE_FFN_ROT || hidden > ANE_FFN_SEG * ANE_FFN_MAX_H_SEGS || (hidden % ANE_FFN_ROT) != 0) return NULL;
         if (inter < ANE_FFN_ROT || inter > ANE_FFN_SEG * ANE_FFN_MAX_I_SEGS || (inter % ANE_FFN_ROT) != 0) return NULL;
+        if (full_inter == 0) full_inter = inter;
+        if (full_inter < inter || (full_inter & 63u) != 0) return NULL;
         if (min_rows == 0) min_rows = ANE_SPLIT_MIN_ROWS;
         if (row_step == 0) row_step = ANE_SPLIT_ROW_STEP;
         if (num_funcs == 0) num_funcs = ANE_SPLIT_FUNCTIONS;
@@ -519,6 +589,7 @@ AneSplit *ane_split_create_dims(
         if (!s) return NULL;
         s->hidden = hidden;
         s->inter = inter;
+        s->full_inter = full_inter;
         s->h_segs = (hidden + ANE_FFN_SEG - 1u) / ANE_FFN_SEG;
         s->down_segs = (inter + ANE_FFN_SEG - 1u) / ANE_FFN_SEG;
         for (uint32_t i = 0; i < s->h_segs; ++i) {
@@ -555,6 +626,11 @@ AneSplit *ane_split_create_dims(
             if (v) s->requant_down = pso; else s->requant_rows = pso;
         }
         s->pack = [s->dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"pack"] error:&err];
+        s->pack_scale = [s->dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"pack_scale"] error:&err];
+        s->pack_tile = [s->dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"pack_tile"] error:&err];
+        for (int h = 0; h < 2; ++h) {
+            s->pack_inv[h] = [s->dev newBufferWithLength:(NSUInteger)s->max_rows * sizeof(float) options:MTLResourceStorageModePrivate];
+        }
         for (int v = 0; v < 2; ++v) {
             MTLFunctionConstantValues *fc = [MTLFunctionConstantValues new];
             bool srot = v != 0;
@@ -563,7 +639,8 @@ AneSplit *ane_split_create_dims(
             id<MTLComputePipelineState> pso = fn ? [s->dev newComputePipelineStateWithFunction:fn error:&err] : nil;
             if (v) s->stage_rot = pso; else s->stage_plain = pso;
         }
-        if (!s->requant_rows || !s->requant_down || !s->stage_plain || !s->stage_rot || !s->pack) {
+        if (!s->requant_rows || !s->requant_down || !s->stage_plain || !s->stage_rot || !s->pack ||
+            !s->pack_scale || !s->pack_tile || !s->pack_inv[0] || !s->pack_inv[1]) {
             ane_split_destroy(s);
             return NULL;
         }
@@ -628,6 +705,24 @@ AneSplit *ane_split_create_dims(
         }
         return s;
     }
+}
+
+AneSplit *ane_split_create_dims(
+    const DmlxAneQ4View *gate,
+    const DmlxAneQ4View *up,
+    const DmlxAneQ4View *down,
+    int layers,
+    uint32_t hidden,
+    uint32_t inter,
+    uint32_t min_rows,
+    uint32_t row_step,
+    uint32_t num_funcs,
+    const char *mil,
+    size_t mil_len
+) {
+    return ane_split_create_dims_strided(
+        gate, up, down, layers, hidden, inter, inter,
+        min_rows, row_step, num_funcs, mil, mil_len);
 }
 
 AneSplit *ane_split_create(const Qwen38Q4View *gate, const Qwen38Q4View *up, const Qwen38Q4View *down,
@@ -702,6 +797,10 @@ void ane_split_destroy(AneSplit *s) {
         s->row_scales = nil;
         s->requant_down = nil;
         s->pack = nil;
+        s->pack_scale = nil;
+        s->pack_tile = nil;
+        s->pack_inv[0] = nil;
+        s->pack_inv[1] = nil;
         s->dev = nil;
         free(s);
     }
@@ -743,8 +842,8 @@ static int requant_layer(AneSplit *s, int layer, int set, void *command_buffer) 
         encode_requant(s, enc, layer * 9 + 3, p, s->su[set], s->wu[set], s->h_segs, s->inter);
 
         RqParams d = {0};
-        d.wq_stride = s->inter / 8u;
-        d.sb_stride = s->inter / 64u;
+        d.wq_stride = s->full_inter / 8u;
+        d.sb_stride = s->full_inter / 64u;
         d.col_off = 0;
         d.cols = s->inter;
         d.rotate = 1;
@@ -773,7 +872,8 @@ int ane_split_prepare(AneSplit *s, int layer, int set, void *command_buffer) {
     if (!s || layer < 0 || layer >= s->layers || set < 0 || set > 1 || !command_buffer) return -1;
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)command_buffer;
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        // Gate, up, and down write disjoint IOSurfaces so concurrent dispatch overlaps all three.
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         const NSUInteger base = (NSUInteger)layer * (NSUInteger)s->scales_per_layer * 2u;
         StageParams p = {
             s->hidden / 8u, s->hidden / 64u, 0, 0,
@@ -786,7 +886,7 @@ int ane_split_prepare(AneSplit *s, int layer, int set, void *command_buffer) {
         p.scale_stride = s->su[set].stride / 2u;
         encode_stage(s, enc, layer * 9 + 3, p, base + (NSUInteger)s->inter * 2u, s->su[set], s->wu[set], s->h_segs, s->inter, s->hidden / ANE_FFN_ROT);
         StageParams d = {
-            s->inter / 8u, s->inter / 64u, 0, 0,
+            s->full_inter / 8u, s->full_inter / 64u, 0, 0,
             s->wd[set][0].stride, s->wd[set][s->down_segs - 1u].stride,
             s->sd[set].stride / 2u, 1, s->down_segs
         };
@@ -822,28 +922,50 @@ static BOOL compute_row_scales(AneSplit *s) {
     return YES;
 }
 
-static int pack_mtl_buf(AneSplit *s, int half, id<MTLBuffer> xb, NSUInteger xo, int rows, id<MTLCommandBuffer> cb, BOOL retain_xb) {
+static int pack_mtl_buf(AneSplit *s, int half, id<MTLBuffer> xb, NSUInteger xo, int rows, id<MTLCommandBuffer> cb, BOOL retain_xb, uint32_t in_is_f16) {
     if (!s || half < 0 || half > 1 || rows <= 0 || (uint32_t)rows > s->max_rows || !xb || !cb) return -1;
     uint32_t f = 0;
     while (f < s->num_funcs && s->function_rows[f] < (uint32_t)rows) ++f;
     if (f >= s->num_funcs) return -1;
     const uint32_t pack_rows = s->function_rows[f];
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     PackParams p = {0};
     p.rows = pack_rows;
     p.valid = (uint32_t)rows;
     p.hidden = s->hidden;
     p.h_segs = s->h_segs;
     for (uint32_t k = 0; k < s->h_segs; ++k) p.x_stride[k] = s->x[half][k].stride;
-    [enc setComputePipelineState:s->pack];
-    [enc setBuffer:xb offset:xo atIndex:0];
-    [enc setBytes:&p length:sizeof(p) atIndex:1];
-    for (uint32_t k = 0; k < 4; ++k) {
-        [enc setBuffer:s->x[half][k < s->h_segs ? k : s->h_segs - 1u].buf offset:0 atIndex:2 + k];
+    p.in_is_f16 = in_is_f16;
+    if ((pack_rows & 31u) == 0u && (s->hidden & 31u) == 0u && s->pack_scale != nil && s->pack_tile != nil) {
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:s->pack_scale];
+        [enc setBuffer:xb offset:xo atIndex:0];
+        [enc setBytes:&p length:sizeof(p) atIndex:1];
+        [enc setBuffer:s->tx[half].buf offset:0 atIndex:2];
+        [enc setBuffer:s->pack_inv[half] offset:0 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(pack_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc setComputePipelineState:s->pack_tile];
+        [enc setBuffer:xb offset:xo atIndex:0];
+        [enc setBytes:&p length:sizeof(p) atIndex:1];
+        [enc setBuffer:s->pack_inv[half] offset:0 atIndex:2];
+        for (uint32_t k = 0; k < 4; ++k) {
+            [enc setBuffer:s->x[half][k < s->h_segs ? k : s->h_segs - 1u].buf offset:0 atIndex:3 + k];
+        }
+        [enc dispatchThreadgroups:MTLSizeMake(pack_rows / 32u, s->hidden / 32u, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+        [enc endEncoding];
+    } else {
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:s->pack];
+        [enc setBuffer:xb offset:xo atIndex:0];
+        [enc setBytes:&p length:sizeof(p) atIndex:1];
+        for (uint32_t k = 0; k < 4; ++k) {
+            [enc setBuffer:s->x[half][k < s->h_segs ? k : s->h_segs - 1u].buf offset:0 atIndex:2 + k];
+        }
+        [enc setBuffer:s->tx[half].buf offset:0 atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(pack_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
     }
-    [enc setBuffer:s->tx[half].buf offset:0 atIndex:6];
-    [enc dispatchThreadgroups:MTLSizeMake(pack_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [enc endEncoding];
     if (retain_xb) {
         [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
             (void)done;
@@ -863,7 +985,7 @@ int ane_split_pack(AneSplit *s, int half, const void *x, size_t x_bytes, int row
         if (!xb) return -1;
         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)command_buffer;
         barrier(s, cb);
-        return pack_mtl_buf(s, half, xb, xo, rows, cb, YES);
+        return pack_mtl_buf(s, half, xb, xo, rows, cb, YES, 0u);
     }
 }
 
@@ -872,7 +994,16 @@ int ane_split_pack_buf(AneSplit *s, int half, void *x_mtl_buf, size_t x_off, int
     @autoreleasepool {
         id<MTLBuffer> xb = (__bridge id<MTLBuffer>)x_mtl_buf;
         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)command_buffer;
-        return pack_mtl_buf(s, half, xb, (NSUInteger)x_off, rows, cb, NO);
+        return pack_mtl_buf(s, half, xb, (NSUInteger)x_off, rows, cb, NO, 0u);
+    }
+}
+
+int ane_split_pack_buf_f16(AneSplit *s, int half, void *x_mtl_buf, size_t x_off, int rows, void *command_buffer) {
+    if (!s || !x_mtl_buf || !command_buffer) return -1;
+    @autoreleasepool {
+        id<MTLBuffer> xb = (__bridge id<MTLBuffer>)x_mtl_buf;
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)command_buffer;
+        return pack_mtl_buf(s, half, xb, (NSUInteger)x_off, rows, cb, NO, 1u);
     }
 }
 
@@ -956,6 +1087,10 @@ uint32_t ane_split_output_stride(AneSplit *s, int half) {
 void *ane_split_tx_buf(AneSplit *s, int half) {
     if (!s || half < 0 || half > 1) return NULL;
     return (__bridge void *)s->tx[half].buf;
+}
+
+uint32_t ane_split_inter(const AneSplit *s) {
+    return s ? s->inter : 0u;
 }
 
 int ane_split_run_sync(AneSplit *s, int layer, void *x_mtl_buf, size_t x_off, int rows) {

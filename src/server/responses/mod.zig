@@ -339,6 +339,14 @@ fn handleResponsesStream(
     // blocks reach output_text; reasoning is dropped and tool blocks are parsed
     // at end of stream.
     var structured = structured_output.StructuredSplitter.initForProtocol(allocator, state.stopProtocol(), family);
+    if (structured) |*sp| {
+        if (family == .muse_glimmer and @import("../../tokenizer/chat_template.zig").ChatTemplate.museThinkingOff(
+            req.reasoning_effort orelse state.chat_template.reasoning_effort,
+            state.chat_template.empty_think,
+        )) {
+            sp.startInContent();
+        }
+    }
     defer if (structured) |*sp| sp.deinit();
 
     // Qwen / Qwen4: strip `<think>...</think>` prefix when thinking is enabled

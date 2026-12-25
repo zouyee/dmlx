@@ -268,6 +268,54 @@ pub const DualSam = struct {
         };
     }
 
+    pub const ChainHit = struct {
+        start_pos: usize,
+        len: usize,
+        match_len: usize,
+    };
+
+    /// Read-only suffix chain lookup for draft-tree integration (no cooldown mutation).
+    /// Returns the continuation following the longest >=4-token suffix match in history.
+    pub fn queryChain(self: *const DualSam, tokens: []const u32, max_len: usize) ?ChainHit {
+        if (max_len == 0 or tokens.len < 6 or self.indexed_len < tokens.len) return null;
+        const end_i = tokens.len - 1;
+        const qk = hash4(tokens[end_i - 3], tokens[end_i - 2], tokens[end_i - 1], tokens[end_i]);
+        var p_i32 = self.head4.get(qk) orelse return null;
+
+        var best_ml: usize = 0;
+        var best_pos: usize = 0;
+        var best_avail: usize = 0;
+        var scanned: usize = 0;
+        while (p_i32 >= 3 and scanned < scan_cap) {
+            const p: usize = @intCast(p_i32);
+            p_i32 = self.prev_same.items[p];
+            if (p >= end_i) continue;
+            scanned += 1;
+            if (tokens[p] != tokens[end_i] or
+                tokens[p - 1] != tokens[end_i - 1] or
+                tokens[p - 2] != tokens[end_i - 2] or
+                tokens[p - 3] != tokens[end_i - 3])
+            {
+                continue;
+            }
+            const avail = end_i - p;
+            if (avail < 2) continue;
+            var ml: usize = 4;
+            while (ml < max_match_cap and p >= ml and end_i >= ml and tokens[p - ml] == tokens[end_i - ml]) {
+                ml += 1;
+            }
+            if (ml > best_ml or (ml == best_ml and p > best_pos)) {
+                best_ml = ml;
+                best_pos = p;
+                best_avail = avail;
+            }
+        }
+        if (best_ml < 4) return null;
+        const n = @min(best_avail, max_len);
+        if (n < 2) return null;
+        return .{ .start_pos = best_pos + 1, .len = n, .match_len = best_ml };
+    }
+
     /// Draft-prefix probe: when the live anchor missed a repeat boundary (common after
     /// multi-token speculative steps), concatenate committed `tokens` with leading prefixes
     /// `draft_chain[0..u]` and search the O(1) 4-gram reverse chain for a homologous
