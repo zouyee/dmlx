@@ -823,6 +823,14 @@ pub const Inkling2NativeRunner = struct {
         }
     }
 
+    pub fn disableSpeculative(self: *Inkling2NativeRunner) void {
+        self.max_draft_nodes = 0;
+        self.spec.disable();
+        for (self.extra_slots) |es_opt| {
+            if (es_opt) |es| es.spec.disable();
+        }
+    }
+
     pub fn enableDFlash2(self: *Inkling2NativeRunner, drafter_dir: []const u8, max_draft_nodes: usize) !void {
         if (self.df2 != null) return;
         const h: usize = @intCast(self.cfg.hidden_size);
@@ -1336,7 +1344,7 @@ pub const Inkling2NativeRunner = struct {
         if (used_bypass) {
             if (self.df2) |df2| df2.sync();
         } else {
-            const df2 = self.df2 orelse {
+            const df2 = (if (self.max_draft_nodes > 0) self.df2 else null) orelse {
                 const one = [_]u32{anchor_tok};
                 if (sample_params) |p| {
                     const logits = try self.allocator.alloc(f32, self.cfg.unpadded_vocab_size);
@@ -1765,7 +1773,7 @@ pub const Inkling2NativeRunner = struct {
             }
         }
 
-        if (self.df2) |df2| {
+        if (if (self.max_draft_nodes > 0) self.df2 else null) |df2| {
             // Joint calibrated budget of 6 drafts across B=2 stays inside the single M=8 MMA tile
             // (2 anchors + 6 drafts = 8 rows) while dynamically routing drafts to the higher-confidence stream.
             const use_pair_joint = blk_pj: {

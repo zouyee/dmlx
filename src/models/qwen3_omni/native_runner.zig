@@ -575,6 +575,10 @@ pub const Qwen3OmniNativeRunner = struct {
         return last_id;
     }
 
+    pub fn disableSpeculative(self: *Qwen3OmniNativeRunner) void {
+        self.spec.disable();
+    }
+
     /// Zero-MLX Dual-SAM chain speculative step for Qwen3-Omni (L=2..8).
     /// Falls back to single-token `decode_step_argmax` when Dual-SAM has no match.
     pub fn stepSpeculative(self: *Qwen3OmniNativeRunner, anchor_tok: u32, out_tokens: []u32) !usize {

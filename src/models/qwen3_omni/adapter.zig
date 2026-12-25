@@ -55,8 +55,14 @@ const Qwen3OmniNativeOnlyAdapter = struct {
         const self: *Qwen3OmniNativeOnlyAdapter = @ptrCast(@alignCast(ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        const depth = speculative_mtp orelse return false;
-        if (depth == 0) return false;
+        const depth = speculative_mtp orelse {
+            self.runner.disableSpeculative();
+            return false;
+        };
+        if (depth == 0) {
+            self.runner.disableSpeculative();
+            return false;
+        }
         self.runner.spec.setMaxNodes(depth);
         return true;
     }

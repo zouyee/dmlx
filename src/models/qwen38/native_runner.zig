@@ -580,6 +580,11 @@ pub const Qwen38NativeRunner = struct {
         self.pending_reset = true;
     }
 
+    pub fn disableSpeculative(self: *Qwen38NativeRunner) void {
+        self.spec.disable();
+        if (self.extra_slot) |es| es.spec.disable();
+    }
+
     pub fn enableDSpine(self: *Qwen38NativeRunner, drafter_dir: []const u8, max_draft_nodes: usize) !void {
         if (self.dspine != null) return;
         const emb_view: q38_nv.Qwen38TensorView = .{
@@ -1032,7 +1037,7 @@ pub const Qwen38NativeRunner = struct {
         const used_bypass = (n_draft > 0);
         if (used_bypass) {
             if (self.dspine) |ds| ds.sync();
-        } else if (self.dspine) |ds| {
+        } else if (if (self.spec.max_nodes > 0) self.dspine else null) |ds| {
             // 27B dense verification is bandwidth-bound up to L=8, so keep the
             // full DSpine tree width instead of shrinking via AdaptiveDraftController.
             const round_nodes = self.spec.max_nodes;
@@ -1338,7 +1343,7 @@ pub const Qwen38NativeRunner = struct {
             const used_bypass = (n_draft > 0);
             if (used_bypass) {
                 if (self.dspine) |ds| ds.sync();
-            } else if (self.dspine) |ds| {
+            } else if (if (es.spec.max_nodes > 0) self.dspine else null) |ds| {
                 var tree = try ds.draftSlot(1, anchors[0], es.spec.max_nodes);
                 defer tree.deinit();
                 n_draft = @min(tree.tokens.len, 7);
@@ -1452,7 +1457,7 @@ pub const Qwen38NativeRunner = struct {
             len_b = @min(len_b, total_budget - len_a);
         }
 
-        if (self.dspine) |ds| {
+        if (if (self.spec.max_nodes > 0) self.dspine else null) |ds| {
             if (!byp_a and !byp_b) {
                 var pair = try ds.draftPairJoint(anc_a, anc_b, total_budget);
                 defer pair.a.deinit();

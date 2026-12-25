@@ -40,6 +40,16 @@ pub const NativeSpecPlanner = struct {
     cal: ?NativeCalibration = null,
 
     pub fn init(allocator: std.mem.Allocator, max_nodes: usize) NativeSpecPlanner {
+        if (max_nodes == 0) {
+            return .{
+                .allocator = allocator,
+                .sam = DualSam.init(0),
+                .adaptive = AdaptiveDraftController.init(0),
+                .max_nodes = 0,
+                .adaptive_enabled = false,
+                .copy_enabled = false,
+            };
+        }
         const clamped = runtime_config.adaptiveSpecMaxDraftNodes(@min(max_nodes, 7));
         return .{
             .allocator = allocator,
@@ -78,7 +88,18 @@ pub const NativeSpecPlanner = struct {
         return if (self.cal != null) &self.cal.? else null;
     }
 
+    pub fn disable(self: *NativeSpecPlanner) void {
+        self.max_nodes = 0;
+        self.adaptive_enabled = false;
+        self.copy_enabled = false;
+        self.adaptive = AdaptiveDraftController.init(0);
+    }
+
     pub fn setMaxNodes(self: *NativeSpecPlanner, max_nodes: usize) void {
+        if (max_nodes == 0) {
+            self.disable();
+            return;
+        }
         const clamped = runtime_config.adaptiveSpecMaxDraftNodes(@min(max_nodes, 7));
         self.max_nodes = clamped;
         self.adaptive = AdaptiveDraftController.init(clamped);
@@ -849,4 +870,70 @@ test "observeRoundWithCal handles full 7-of-7 acceptance without integer overflo
     planner.observeRoundWithCal(null, 1, false, 7, 7, 12.5);
     try std.testing.expectEqual(@as(f32, 1.0), planner.pos_reached[7]);
     try std.testing.expectEqual(@as(f32, 1.0), planner.pos_accepted[7]);
+}
+
+test "NativeSpecPlanner disable and init(0) suppress Dual-SAM bypass and MTP telemetry" {
+    const prompt = [_]u32{ 10, 20, 30, 40, 50, 60, 70, 80, 90, 10, 20, 30, 40, 50 };
+
+    const DummyBackend = struct {
+        single_calls: usize = 0,
+        verify_calls: usize = 0,
+
+        pub fn forwardSingle(b: *@This(), tok: u32) !u32 {
+            b.single_calls += 1;
+            return tok + 1;
+        }
+
+        pub fn draftNeural(_: *@This(), _: u32, max_nodes: usize, _: *[7]u32, _: *[7]i32) !usize {
+            return max_nodes;
+        }
+
+        pub fn verifyTree(b: *@This(), _: []const u32, _: []const i32, _: []i32) !void {
+            b.verify_calls += 1;
+        }
+
+        pub fn commitTree(_: *@This(), _: []const i32, _: usize) !void {}
+    };
+
+    inline for (.{ false, true }) |via_disable| {
+        var planner = if (via_disable) blk: {
+            var p = NativeSpecPlanner.init(std.testing.allocator, 7);
+            p.disable();
+            break :blk p;
+        } else NativeSpecPlanner.init(std.testing.allocator, 0);
+        defer planner.deinit();
+
+        planner.reset();
+        planner.recordPrompt(&prompt, 60);
+
+        var toks: [7]u32 = undefined;
+        var pars: [7]i32 = undefined;
+        var wide_toks: [15]u32 = undefined;
+        var wide_pars: [15]i32 = undefined;
+        var chain_toks: [15]u32 = undefined;
+        try std.testing.expectEqual(@as(usize, 0), planner.pickDraftNodes());
+        try std.testing.expectEqual(@as(usize, 0), planner.pickDraftNodesWithCal(null, 1, 1, 7, 7));
+        try std.testing.expectEqual(@as(usize, 0), planner.queryBypass(&toks, &pars));
+        try std.testing.expectEqual(@as(usize, 0), planner.queryWideBypass(
+            &wide_toks,
+            &wide_pars,
+            16,
+            NativeSpecPlanner.WIDE_COPY_STANDARD_MAX,
+            NativeSpecPlanner.WIDE_COPY_MAX_DRAFTS,
+            NativeSpecPlanner.WIDE_COPY_MIN_PROMOTE,
+        ));
+        try std.testing.expectEqual(@as(usize, 0), planner.queryLookupChain(&chain_toks));
+
+        const drafts_before = metrics_mod.global.mtp_drafts_total.load(.monotonic);
+        const rounds_before = metrics_mod.global.mtp_rounds_total.load(.monotonic);
+        var backend = DummyBackend{};
+        var out: [8]u32 = undefined;
+        const n_out = try planner.stepTree(&backend, 60, &out);
+        try std.testing.expectEqual(@as(usize, 1), n_out);
+        try std.testing.expectEqual(@as(u32, 61), out[0]);
+        try std.testing.expectEqual(@as(usize, 1), backend.single_calls);
+        try std.testing.expectEqual(@as(usize, 0), backend.verify_calls);
+        try std.testing.expectEqual(drafts_before, metrics_mod.global.mtp_drafts_total.load(.monotonic));
+        try std.testing.expectEqual(rounds_before, metrics_mod.global.mtp_rounds_total.load(.monotonic));
+    }
 }

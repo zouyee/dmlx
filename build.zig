@@ -562,6 +562,7 @@ pub fn build(b: *std.Build) void {
     const run_cli_args_tests = b.addRunArtifact(cli_args_tests);
     const cli_args_test_step = b.step("test-cli-args", "Run focused CLI argument parser tests");
     cli_args_test_step.dependOn(&run_cli_args_tests.step);
+    test_step.dependOn(&run_cli_args_tests.step);
 
     // --- Zero-MLX Pure Native CLI (`zig build native-only` or `-Denable_mlx=false`) ---
     const native_cli = b.addExecutable(.{

@@ -220,6 +220,14 @@ pub const Qwen4NativeRunner = struct {
         return self;
     }
 
+    pub fn disableSpeculative(self: *Qwen4NativeRunner) void {
+        self.max_draft_nodes = 0;
+        self.spec.disable();
+        for (&self.extra_slots) |*es| {
+            if (es.*) |*s| s.spec.disable();
+        }
+    }
+
     pub fn enableDFlash2(self: *Qwen4NativeRunner, drafter_dir: []const u8, max_draft: usize) !void {
         if (self.df2 != null) return;
         const df2 = try Qwen4NativeDFlash2.init(self.allocator, &self.rt, &self.weights, drafter_dir);
@@ -789,7 +797,7 @@ pub const Qwen4NativeRunner = struct {
         if (used_bypass) {
             if (self.df2) |df2| df2.sync();
         } else {
-            const df2 = self.df2 orelse {
+            const df2 = (if (self.max_draft_nodes > 0) self.df2 else null) orelse {
                 const one = [_]u32{anchor_tok};
                 if (sample_params) |p| {
                     const logits = try self.allocator.alloc(f32, self.vocabSize());
@@ -1526,7 +1534,7 @@ pub const Qwen4NativeRunner = struct {
             }
         }
 
-        if (self.df2) |df2| {
+        if (if (self.max_draft_nodes > 0) self.df2 else null) |df2| {
             const use_pair_joint = (B == 2 and n_df2 == 2 and std.c.getenv("DMLX_Q4_PAIR_JOINT") != null);
             if (use_pair_joint) {
                 const b2_budget: usize = blk_bud: {

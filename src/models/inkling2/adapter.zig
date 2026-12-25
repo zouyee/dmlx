@@ -231,12 +231,24 @@ const Inkling2NativeOnlyAdapter = struct {
         const self: *Inkling2NativeOnlyAdapter = @ptrCast(@alignCast(raw));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        const depth = speculative_mtp orelse return false;
-        if (depth == 0) return false;
+        const depth = speculative_mtp orelse {
+            self.runner.disableSpeculative();
+            return false;
+        };
+        if (depth == 0) {
+            self.runner.disableSpeculative();
+            return false;
+        }
         const parent = std.fs.path.dirname(self.model_path) orelse ".";
         const candidates = [_][]const u8{
-            std.fs.path.join(self.allocator, &.{ self.model_path, "drafter" }) catch return false,
-            std.fs.path.join(self.allocator, &.{ parent, drafter_companion_dir }) catch return false,
+            std.fs.path.join(self.allocator, &.{ self.model_path, "drafter" }) catch {
+                self.runner.disableSpeculative();
+                return false;
+            },
+            std.fs.path.join(self.allocator, &.{ parent, drafter_companion_dir }) catch {
+                self.runner.disableSpeculative();
+                return false;
+            },
         };
         defer for (candidates) |p| self.allocator.free(p);
         const found: ?[]const u8 = blk: {
@@ -245,9 +257,13 @@ const Inkling2NativeOnlyAdapter = struct {
             }
             break :blk null;
         };
-        const dir = found orelse return false;
+        const dir = found orelse {
+            self.runner.disableSpeculative();
+            return false;
+        };
         self.runner.enableDFlash2(dir, depth) catch |err| {
             std.log.warn("[inkling2] Zero-MLX native DFlash2 init failed ({}); staying in plain decode", .{err});
+            self.runner.disableSpeculative();
             return false;
         };
         return true;

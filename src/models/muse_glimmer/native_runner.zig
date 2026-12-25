@@ -348,6 +348,13 @@ pub const MuseGlimmerNativeRunner = struct {
         self.slot1_pos = 0;
     }
 
+    pub fn disableSpeculative(self: *MuseGlimmerNativeRunner) void {
+        self.max_draft_nodes = 0;
+        self.adaptive_draft_nodes = 0;
+        self.spec.disable();
+        if (self.slot1_spec) |*s1| s1.disable();
+    }
+
     pub fn enableDFlash2(self: *MuseGlimmerNativeRunner, drafter_dir: []const u8, max_draft_nodes: usize) !void {
         if (self.df2 != null) {
             self.max_draft_nodes = @max(@as(usize, 1), @min(max_draft_nodes, 15));
@@ -716,7 +723,7 @@ pub const MuseGlimmerNativeRunner = struct {
             var n_draft: usize = s1.queryBypass(&draft_toks, &draft_pars);
             if (n_draft > 0) {
                 if (self.df2) |df2| df2.sync();
-            } else if (self.df2) |df2| {
+            } else if (if (self.max_draft_nodes > 0) self.df2 else null) |df2| {
                 var bt_toks: [1][7]u32 = undefined;
                 var bt_pars: [1][7]i32 = undefined;
                 var bt_lens: [1]usize = .{0};
@@ -827,6 +834,7 @@ pub const MuseGlimmerNativeRunner = struct {
         // Keep pair verify on M4 Pro's M=8 roofline ridge point (total 6 draft nodes + 2 anchors = 8 rows),
         // allocating slots dynamically (4+2 / 3+3 / 2+4) by draft confidence at zero extra verify cost.
         const b2_explicit_nodes: ?usize = blk_b2: {
+            if (self.max_draft_nodes == 0) break :blk_b2 0;
             if (std.c.getenv("DMLX_MUSE_B2_NODES")) |raw| {
                 const v = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch break :blk_b2 null;
                 break :blk_b2 @max(@as(usize, 1), @min(v, @min(self.max_draft_nodes, 7)));
@@ -842,12 +850,12 @@ pub const MuseGlimmerNativeRunner = struct {
         var dp1: [7]i32 = undefined;
         var n0: usize = 0;
         var n1: usize = 0;
-        if (self.df2 == null) {
+        if (self.max_draft_nodes > 0 and self.df2 == null) {
             n0 = @min(self.spec.queryBypass(&dt0, &dp0), b2_max_nodes);
             n1 = @min(s1.queryBypass(&dt1, &dp1), b2_max_nodes);
         }
 
-        if (self.df2) |df2| {
+        if (if (self.max_draft_nodes > 0) self.df2 else null) |df2| {
             if (b2_explicit_nodes == null) {
                 var bt_toks: [2][7]u32 = undefined;
                 var bt_pars: [2][7]i32 = undefined;
@@ -1463,6 +1471,7 @@ pub const MuseGlimmerNativeRunner = struct {
         round_seed: u64,
         out_reject: ?*[16]draft_tree.DmlxRejectRow,
     ) !DraftProposal {
+        if (self.max_draft_nodes == 0) return .{ .n_draft = 0, .sam_n = 0 };
         var sam_toks: [15]u32 = undefined;
         var sam_pars: [15]i32 = undefined;
         const sam_raw = self.spec.queryBypassSlice(&sam_toks, &sam_pars, 15);

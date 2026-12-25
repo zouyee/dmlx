@@ -53,19 +53,30 @@ const Qwen4NativeOnlyAdapter = struct {
 
     fn configureSpeculativeNative(raw: *anyopaque, speculative_mtp: ?usize, _: usize, _: std.Io) bool {
         const self: *Qwen4NativeOnlyAdapter = @ptrCast(@alignCast(raw));
-        const depth = speculative_mtp orelse return false;
-        if (depth == 0) return false;
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const depth = speculative_mtp orelse {
+            self.runner.disableSpeculative();
+            return false;
+        };
+        if (depth == 0) {
+            self.runner.disableSpeculative();
+            return false;
+        }
         const dir_opt = spec_common.resolveDrafterDir(self.allocator, "DMLX_QWEN4_DFLASH2_DIR", "qwen4-35b-a3b-dflash2", "Qwen4-35B-A3B-Dflash2") catch |err| {
             std.log.warn("[qwen4] Zero-MLX native DFlash2 dir resolution failed ({}); staying in plain decode", .{err});
+            self.runner.disableSpeculative();
             return false;
         };
         const dir = dir_opt orelse {
             std.log.warn("[qwen4] Zero-MLX native DFlash2 drafter not found; staying in plain decode", .{});
+            self.runner.disableSpeculative();
             return false;
         };
         defer self.allocator.free(dir);
         self.runner.enableDFlash2(dir, depth) catch |err| {
             std.log.warn("[qwen4] Zero-MLX native DFlash2 init failed ({}); staying in plain decode", .{err});
+            self.runner.disableSpeculative();
             return false;
         };
         return true;

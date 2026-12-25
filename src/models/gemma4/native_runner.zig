@@ -367,6 +367,12 @@ pub const Gemma4NativeRunner = struct {
         self.slot1_pos = 0;
     }
 
+    pub fn disableSpeculative(self: *Gemma4NativeRunner) void {
+        self.max_draft_nodes = 0;
+        self.spec.disable();
+        if (self.slot1_spec) |*s1| s1.disable();
+    }
+
     pub fn enableDFlash2(self: *Gemma4NativeRunner, drafter_dir: []const u8, max_draft_nodes: usize) !void {
         if (self.df2 != null) {
             self.max_draft_nodes = @max(@as(usize, 1), @min(max_draft_nodes, 15));
@@ -1123,6 +1129,7 @@ pub const Gemma4NativeRunner = struct {
         round_seed: u64,
         out_reject: ?*[16]draft_tree.DmlxRejectRow,
     ) !DraftProposal {
+        if (self.max_draft_nodes == 0) return .{ .n_draft = 0, .sam_n = 0 };
         var sam_toks: [15]u32 = undefined;
         var sam_pars: [15]i32 = undefined;
         const sam_n = self.spec.queryWideBypass(
@@ -1133,7 +1140,7 @@ pub const Gemma4NativeRunner = struct {
             native_spec.NativeSpecPlanner.WIDE_COPY_MAX_DRAFTS,
             native_spec.NativeSpecPlanner.WIDE_COPY_MIN_PROMOTE,
         );
-        if (sam_n >= self.spec.max_nodes or (self.df2 == null and sam_n > 0)) {
+        if (sam_n > 0 and (sam_n >= self.spec.max_nodes or self.df2 == null)) {
             for (0..sam_n) |i| {
                 draft_toks[i] = sam_toks[i];
                 draft_pars[i] = @as(i32, @intCast(i)) - 1;
@@ -1457,7 +1464,7 @@ pub const Gemma4NativeRunner = struct {
         var n_draft: usize = s1.queryBypass(&draft_toks, &draft_pars);
         if (n_draft > 0) {
             if (self.df2) |df2| df2.sync();
-        } else if (self.df2) |df2| {
+        } else if (if (self.max_draft_nodes > 0) self.df2 else null) |df2| {
             var bt_toks: [1][7]u32 = undefined;
             var bt_pars: [1][7]i32 = undefined;
             var bt_lens: [1]usize = .{0};
@@ -1612,40 +1619,42 @@ pub const Gemma4NativeRunner = struct {
             break :blk_pd 6;
         };
         const t_draft_start = std.c.mach_absolute_time();
-        if (self.df2) |df2| {
-            var bt_toks: [2][7]u32 = undefined;
-            var bt_pars: [2][7]i32 = undefined;
-            var bt_lens: [2]usize = .{ 0, 0 };
-            const t0: f32 = if (p0_opt) |p| p.temperature else 0.0;
-            const t1: f32 = if (p1_opt) |p| p.temperature else 0.0;
-            const tp0: f32 = if (p0_opt) |p| (if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0) else 1.0;
-            const tp1: f32 = if (p1_opt) |p| (if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0) else 1.0;
-            try df2.draftPairJoint(
-                .{ 0, 1 },
-                .{ anchors[idx0], anchors[idx1] },
-                pair_budget,
-                pair_max_ch,
-                .{ t0, t1 },
-                .{ tp0, tp1 },
-                .{ seed0, seed1 },
-                &bt_toks,
-                &bt_pars,
-                &bt_lens,
-            );
-            n0 = @min(bt_lens[0], 7);
-            for (0..n0) |i| {
-                dt0[i] = bt_toks[0][i];
-                dp0[i] = bt_pars[0][i];
+        if (self.max_draft_nodes > 0) {
+            if (self.df2) |df2| {
+                var bt_toks: [2][7]u32 = undefined;
+                var bt_pars: [2][7]i32 = undefined;
+                var bt_lens: [2]usize = .{ 0, 0 };
+                const t0: f32 = if (p0_opt) |p| p.temperature else 0.0;
+                const t1: f32 = if (p1_opt) |p| p.temperature else 0.0;
+                const tp0: f32 = if (p0_opt) |p| (if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0) else 1.0;
+                const tp1: f32 = if (p1_opt) |p| (if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0) else 1.0;
+                try df2.draftPairJoint(
+                    .{ 0, 1 },
+                    .{ anchors[idx0], anchors[idx1] },
+                    pair_budget,
+                    pair_max_ch,
+                    .{ t0, t1 },
+                    .{ tp0, tp1 },
+                    .{ seed0, seed1 },
+                    &bt_toks,
+                    &bt_pars,
+                    &bt_lens,
+                );
+                n0 = @min(bt_lens[0], 7);
+                for (0..n0) |i| {
+                    dt0[i] = bt_toks[0][i];
+                    dp0[i] = bt_pars[0][i];
+                }
+                n1 = @min(bt_lens[1], 7);
+                for (0..n1) |i| {
+                    dt1[i] = bt_toks[1][i];
+                    dp1[i] = bt_pars[1][i];
+                }
+            } else {
+                const per_slot_cap = @max(@as(usize, 1), @min(pair_budget / 2, 7));
+                n0 = @min(self.spec.queryBypass(&dt0, &dp0), per_slot_cap);
+                n1 = @min(s1.queryBypass(&dt1, &dp1), per_slot_cap);
             }
-            n1 = @min(bt_lens[1], 7);
-            for (0..n1) |i| {
-                dt1[i] = bt_toks[1][i];
-                dp1[i] = bt_pars[1][i];
-            }
-        } else {
-            const per_slot_cap = @max(@as(usize, 1), @min(pair_budget / 2, 7));
-            n0 = @min(self.spec.queryBypass(&dt0, &dp0), per_slot_cap);
-            n1 = @min(s1.queryBypass(&dt1, &dp1), per_slot_cap);
         }
 
         const l0: usize = @min(1 + n0, 8);

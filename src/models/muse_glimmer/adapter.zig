@@ -151,8 +151,14 @@ const MuseGlimmerNativeOnlyAdapter = struct {
         const self: *MuseGlimmerNativeOnlyAdapter = @ptrCast(@alignCast(ptr));
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
-        const depth = speculative_mtp orelse return false;
-        if (depth == 0) return false;
+        const depth = speculative_mtp orelse {
+            self.runner.disableSpeculative();
+            return false;
+        };
+        if (depth == 0) {
+            self.runner.disableSpeculative();
+            return false;
+        }
         self.runner.spec.setMaxNodes(@min(depth, 7));
         const dir_opt = spec_common.resolveDrafterDir(
             self.allocator,

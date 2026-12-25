@@ -9,6 +9,7 @@
 const std = @import("std");
 const root = @import("../root.zig");
 const benchmark_mod = @import("../benchmark.zig");
+const cli_flags = @import("../cli_flags.zig");
 const chat = @import("chat.zig");
 
 const detectModelType = chat.detectModelType;
@@ -32,23 +33,30 @@ pub fn parseBenchmarkArgs(allocator: std.mem.Allocator, args: []const [:0]const 
     var cmd = BenchmarkCommand{
         .model_path = "",
     };
+    errdefer if (cmd.model_path.len > 0) allocator.free(cmd.model_path);
 
     var i: usize = 0;
-    while (i < args.len) : (i += 2) {
+    while (i < args.len) : (i += 1) {
         const flag = args[i];
-        if (i + 1 >= args.len) break;
-        const value = args[i + 1];
-
         if (std.mem.eql(u8, flag, "--model")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
+            if (cmd.model_path.len > 0) allocator.free(cmd.model_path);
             cmd.model_path = try allocator.dupe(u8, value);
         } else if (std.mem.eql(u8, flag, "--input-tokens")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.input_tokens = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, flag, "--output-tokens")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.output_tokens = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, flag, "--warmup-runs")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.warmup_runs = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, flag, "--num-runs")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.num_runs = try std.fmt.parseInt(usize, value, 10);
+        } else {
+            std.log.err("unknown benchmark option: {s}", .{flag});
+            return error.UnknownFlag;
         }
     }
 
@@ -137,21 +145,35 @@ pub fn parseConvertArgs(allocator: std.mem.Allocator, args: []const [:0]const u8
         .from_format = "",
         .to_format = "",
     };
+    errdefer {
+        if (cmd.input_path.len > 0) allocator.free(cmd.input_path);
+        if (cmd.output_path.len > 0) allocator.free(cmd.output_path);
+        if (cmd.from_format.len > 0) allocator.free(cmd.from_format);
+        if (cmd.to_format.len > 0) allocator.free(cmd.to_format);
+    }
 
     var i: usize = 0;
-    while (i < args.len) : (i += 2) {
-        if (i + 1 >= args.len) break;
+    while (i < args.len) : (i += 1) {
         const flag = args[i];
-        const value = args[i + 1];
-
         if (std.mem.eql(u8, flag, "--input")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
+            if (cmd.input_path.len > 0) allocator.free(cmd.input_path);
             cmd.input_path = try allocator.dupe(u8, value);
         } else if (std.mem.eql(u8, flag, "--output")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
+            if (cmd.output_path.len > 0) allocator.free(cmd.output_path);
             cmd.output_path = try allocator.dupe(u8, value);
         } else if (std.mem.eql(u8, flag, "--from")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
+            if (cmd.from_format.len > 0) allocator.free(cmd.from_format);
             cmd.from_format = try allocator.dupe(u8, value);
         } else if (std.mem.eql(u8, flag, "--to")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
+            if (cmd.to_format.len > 0) allocator.free(cmd.to_format);
             cmd.to_format = try allocator.dupe(u8, value);
+        } else {
+            std.log.err("unknown convert option: {s}", .{flag});
+            return error.UnknownFlag;
         }
     }
 

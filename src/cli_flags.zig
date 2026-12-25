@@ -6,6 +6,31 @@
 
 const std = @import("std");
 
+pub fn hasHelpFlag(args: []const [:0]const u8) bool {
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return true;
+    }
+    return false;
+}
+
+pub fn hasHelpFlagSlice(args: []const []const u8) bool {
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return true;
+    }
+    return false;
+}
+
+pub fn nextFlagValue(flag: []const u8, args: []const [:0]const u8, idx: *usize) error{MissingFlagValue}![]const u8 {
+    if (idx.* + 1 >= args.len) {
+        if (!@import("builtin").is_test) {
+            std.log.err("missing value for option: {s}", .{flag});
+        }
+        return error.MissingFlagValue;
+    }
+    idx.* += 1;
+    return args[idx.*];
+}
+
 pub fn isBooleanFlag(flag: []const u8, include_raw: bool) bool {
     return std.mem.eql(u8, flag, "--smelt") or
         std.mem.eql(u8, flag, "--mlock-backbone") or
@@ -67,4 +92,23 @@ test "no-speculative flag is valueless" {
     try std.testing.expect(isBooleanFlag("--no-speculative", false));
     const res = scan(&.{ "--model", "model", "--no-speculative", "--port", "8081" }, false, true);
     try std.testing.expect(res.port_seen);
+}
+
+test "hasHelpFlag detects --help and -h in subcommand arguments" {
+    try std.testing.expect(hasHelpFlagSlice(&.{"--help"}));
+    try std.testing.expect(hasHelpFlagSlice(&.{"-h"}));
+    try std.testing.expect(hasHelpFlagSlice(&.{ "--port", "8080", "--help" }));
+    try std.testing.expect(!hasHelpFlagSlice(&.{ "--port", "8080", "--no-speculative" }));
+    try std.testing.expect(!hasHelpFlagSlice(&.{}));
+}
+
+test "nextFlagValue returns value or MissingFlagValue when dangling" {
+    const argv = [_][:0]const u8{ "--port", "8080", "--model" };
+    var idx: usize = 0;
+    try std.testing.expectEqualStrings("8080", try nextFlagValue("--port", &argv, &idx));
+    try std.testing.expectEqual(@as(usize, 1), idx);
+
+    idx = 2;
+    try std.testing.expectError(error.MissingFlagValue, nextFlagValue("--model", &argv, &idx));
+    try std.testing.expectEqual(@as(usize, 2), idx);
 }

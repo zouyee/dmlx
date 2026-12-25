@@ -101,6 +101,19 @@ pub fn main(init: std.process.Init) !void {
 
     const command = args[1];
 
+    if (std.mem.eql(u8, command, "--help") or std.mem.eql(u8, command, "-h") or std.mem.eql(u8, command, "help")) {
+        printUsage();
+        return;
+    }
+    if (!std.mem.eql(u8, command, "ask") and cli_flags.hasHelpFlag(args[2..])) {
+        printUsage();
+        return;
+    }
+    if (std.mem.eql(u8, command, "ask") and args.len == 3 and cli_flags.hasHelpFlag(args[2..])) {
+        printUsage();
+        return;
+    }
+
     if (std.mem.eql(u8, command, "chat")) {
         var cmd = try parseChatArgs(allocator, args[2..]);
         defer {
@@ -250,8 +263,6 @@ pub fn main(init: std.process.Init) !void {
         std.c._exit(try runConfig(allocator, init.io, args[2..]));
     } else if (std.mem.eql(u8, command, "version") or std.mem.eql(u8, command, "--version") or std.mem.eql(u8, command, "-v")) {
         std.debug.print("dmlx {s}\n", .{root.version});
-    } else if (std.mem.eql(u8, command, "--help") or std.mem.eql(u8, command, "-h") or std.mem.eql(u8, command, "help")) {
-        printUsage();
     } else {
         std.log.err("Unknown command: {s}", .{command});
         printUsage();
@@ -321,43 +332,55 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
     var cmd = ServerCommand{
         .model_path = "",
     };
+    errdefer {
+        if (cmd.model_path.len > 0) allocator.free(cmd.model_path);
+        if (cmd.expert_packed_dir) |d| allocator.free(d);
+        if (cmd.kv_cold_dir) |d| allocator.free(d);
+        if (cmd.prompt_cache_file) |f| allocator.free(f);
+        if (cmd.dspark_dir) |d| allocator.free(d);
+    }
 
     var i: usize = 0;
-    while (i < args.len) {
+    while (i < args.len) : (i += 1) {
         const flag = args[i];
         // Allow a single positional model alias or path (`dmlx serve qwen4-35b-a3b-4bit`)
         // alongside `--model <path>` for lower CLI friction.
         if (!std.mem.startsWith(u8, flag, "-") and cmd.model_path.len == 0) {
             cmd.model_path = try allocator.dupe(u8, flag);
-            i += 1;
             continue;
         }
-        // Boolean flags don't consume a value.
-        const is_bool = cli_flags.isBooleanFlag(flag, false);
-        if (!is_bool and i + 1 >= args.len) break;
-        const value = if (!is_bool) args[i + 1] else "";
 
         if (std.mem.eql(u8, flag, "--model")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             if (cmd.model_path.len > 0) allocator.free(cmd.model_path);
             cmd.model_path = try allocator.dupe(u8, value);
         } else if (std.mem.eql(u8, flag, "--host")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.host = try allocator.dupe(u8, value);
         } else if (std.mem.eql(u8, flag, "--port")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.port = try std.fmt.parseInt(u16, value, 10);
         } else if (std.mem.eql(u8, flag, "--max-tokens") or std.mem.eql(u8, flag, "--max_tokens")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.max_tokens = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, flag, "--temperature")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.temperature = try std.fmt.parseFloat(f32, value);
         } else if (std.mem.eql(u8, flag, "--top-k")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.top_k = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, flag, "--top-p")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.top_p = try std.fmt.parseFloat(f32, value);
         } else if (std.mem.eql(u8, flag, "--max-kv-size")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.max_kv_size = memory.parseMaxKvSize(value) catch return error.InvalidArgument;
         } else if (std.mem.eql(u8, flag, "--system-mem-guard")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.system_mem_guard_pct = try std.fmt.parseFloat(f32, value);
             if (cmd.system_mem_guard_pct < 0 or cmd.system_mem_guard_pct > 1.0) return error.InvalidArgument;
         } else if (std.mem.eql(u8, flag, "--kv-bits")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.kv_bits = try std.fmt.parseInt(u8, value, 10);
             if (cmd.kv_bits == 16) {
                 cmd.kv_quant = .simple;
@@ -372,7 +395,7 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
                 return error.InvalidArgument;
             }
         } else if (std.mem.eql(u8, flag, "--kv-strategy")) {
-            // Integration point: full validation of strategy names would go here
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             if (std.mem.eql(u8, value, "standard")) {
                 cmd.kv_strategy = .standard;
             } else if (std.mem.eql(u8, value, "paged")) {
@@ -385,6 +408,7 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
                 return error.InvalidArgument;
             }
         } else if (std.mem.eql(u8, flag, "--kv-quant")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.kv_quant_explicit = true;
             if (std.mem.eql(u8, value, "simple") or std.mem.eql(u8, value, "off") or std.mem.eql(u8, value, "none")) {
                 cmd.kv_quant = .simple;
@@ -409,6 +433,7 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
                 return error.InvalidArgument;
             }
         } else if (std.mem.eql(u8, flag, "--qsa-topk")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             const k = try std.fmt.parseInt(u32, value, 10);
             if (k != 512 and k != 1024 and k != 2048) {
                 std.log.err("--qsa-topk must be 512, 1024, or 2048 (got {d})", .{k});
@@ -416,6 +441,7 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
             }
             root.runtime_config.setQsaTopkOverride(k);
         } else if (std.mem.eql(u8, flag, "--kv-tier")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             if (std.mem.eql(u8, value, "ram")) {
                 cmd.kv_tier = .ram;
             } else if (std.mem.eql(u8, value, "ssd")) {
@@ -424,18 +450,25 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
                 return error.InvalidArgument;
             }
         } else if (std.mem.eql(u8, flag, "--kv-cold-dir")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
+            if (cmd.kv_cold_dir) |d| allocator.free(d);
             cmd.kv_cold_dir = try allocator.dupe(u8, value);
         } else if (std.mem.eql(u8, flag, "--prompt-cache-file")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
+            if (cmd.prompt_cache_file) |f| allocator.free(f);
             cmd.prompt_cache_file = try allocator.dupe(u8, value);
         } else if (std.mem.eql(u8, flag, "--speculative-ngram")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.speculative_ngram = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, flag, "--speculative-mtp")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.speculative_mtp = try std.fmt.parseInt(usize, value, 10);
             if (cmd.speculative_mtp == 0) cmd.speculative_explicit_off = true;
         } else if (std.mem.eql(u8, flag, "--spec-max-batch")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.spec_max_batch = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, flag, "--unix-socket")) {
-            cmd.unix_socket = value;
+            cmd.unix_socket = try cli_flags.nextFlagValue(flag, args, &i);
         } else if (std.mem.eql(u8, flag, "--no-speculative")) {
             cmd.speculative_explicit_off = true;
             cmd.speculative_mtp = null;
@@ -448,20 +481,28 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
         } else if (std.mem.eql(u8, flag, "--smelt")) {
             cmd.smelt = true;
         } else if (std.mem.eql(u8, flag, "--smelt-experts")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.smelt_experts = try std.fmt.parseFloat(f32, value);
         } else if (std.mem.eql(u8, flag, "--smelt-strategy")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.smelt_strategy = try allocator.dupe(u8, value);
         } else if (std.mem.eql(u8, flag, "--smelt-cache") or std.mem.eql(u8, flag, "--smelt-cache-mb")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.smelt_cache_mb = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, flag, "--mlock-backbone")) {
             cmd.mlock_backbone = true;
         } else if (std.mem.eql(u8, flag, "--prefix-cache-entries")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.prefix_cache_entries = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, flag, "--prefix-cache-mb")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.prefix_cache_mb = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, flag, "--expert-packed-dir")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
+            if (cmd.expert_packed_dir) |d| allocator.free(d);
             cmd.expert_packed_dir = try allocator.dupe(u8, value);
         } else if (std.mem.eql(u8, flag, "--expert-parallel")) {
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
             cmd.expert_parallel = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, flag, "--metal-moe")) {
             cmd.metal_moe = true;
@@ -470,18 +511,14 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
         } else if (std.mem.eql(u8, flag, "--native")) {
             cmd.native = true;
         } else if (std.mem.eql(u8, flag, "--dspark")) {
-            cmd.dspark_dir = try allocator.dupe(u8, args[i + 1]);
+            const value = try cli_flags.nextFlagValue(flag, args, &i);
+            if (cmd.dspark_dir) |d| allocator.free(d);
+            cmd.dspark_dir = try allocator.dupe(u8, value);
         } else if (std.mem.eql(u8, flag, "--distributed")) {
             cmd.distributed = true;
         } else {
             std.log.err("unknown serve option: {s}", .{flag});
             return error.UnknownFlag;
-        }
-
-        if (is_bool) {
-            i += 1;
-        } else {
-            i += 2;
         }
     }
 
