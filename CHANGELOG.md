@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.17] - 2026-12-25
+
+### Highlights
+- **Production Hardening — Batch 1 (9 P0 + 14 P1 + P2 Fixes across Metal/ObjC & Zig)**:
+  - **Metal GPU/ANE Synchronization & Lifecycle (`qwen4_verify.m`, `muse_glimmer_verify.m`, `gemma4_verify.m`, `qwen38_verify.m`, `inkling2_verify.m`, `ane_split.m`, `qwen4_ane.m`, `code2wav_native.m`, `vit_ane.m`, `qwen3_omni_verify.m`)**: added explicit GPU queue drains and pending-commit flushes before KV resize/reset, destroy, residency updates, and ANE prefill error returns; fixed the `ple_sem` profiling race and post-wait ANE failure propagation; fixed `qwen3_omni_verify.m` `uint32_t` capacity wrap and partial-OOM cleanup; fixed `qwen4_ane.m` procedure cleanup array bound (`4 -> 8`), `code2wav_native.m` ARC field release before `free()`, and `vit_ane.m` BF16/FP16 cache key collision.
+  - **Engine Correctness, Concurrency & API Validation (`engine_loop.zig`, `qwen38/native_runner.zig`, `openai.zig`, `response_store.zig`, `mlx_audio_worker.zig`, `audio/backend.zig`)**: wired `effectiveSpecMaxBatch` and `canAdmitConcurrentSlotForTokens` admission guards; fixed slot-0 `temperature > 0` first-token sampling after prefill and Qwen3.8 heterogeneous `B=2` per-slot sampling; hardened OpenAI sampling validation (`max_tokens >= 1`, finite `temperature >= 0`, `top_p in (0, 1]`, `repetition_penalty > 0` returning HTTP 400); unified `token_prefix_cache` allocator and `ResponseStore` static `PTHREAD_MUTEX_INITIALIZER`; added bounded shutdown + `FD_CLOEXEC` to `mlx_audio_worker.zig`, main-thread fallback on `Thread.spawn` failure in Gemma 4 / Muse-Glimmer loaders, and 64-bit byte-rate arithmetic in `parseWav`.
+- **Unified Native DSpine / DFlash2 Drafter & `--no-speculative` Exact Plain Decode (`1d82dad`, `f6a07cb`, `f13ab75`)**:
+  - Generalized the single-CB native Metal DSpine drafter and recursive-rejection tree (`draft_tree.zig`) across Qwen4, Inkling2, Muse-Glimmer, Gemma 4, and Qwen3.8; consolidated duplicate `qwen38/native_dspine.zig` (-988 LOC) into `src/models/qwen4/native_dflash2.zig`.
+  - Added native DFlash2 drafter support on Qwen3.8-27B (`drafters.qwen3.8` preference / `DMLX_QWEN38_DRAFTER=dspine|dflash2`), removed obsolete MTP catalog entries, and added a catalog-adapter CI gate.
+  - Fixed `dflash2_native.m` so Qwen3.8 DSpine (`block_size=16`) uses the specialized `k5120` QKV/QMM/SwiGLU pipelines and Metal residency set instead of generic Q4, and guarded `dspine_draft_front_pair` against nil PSO dispatch.
+  - Fixed `--no-speculative` across all 6 flagship native runners to disable Dual-SAM bypass and MTP telemetry (`NativeSpecPlanner.disable()`), plus subcommand `--help` handling (`src/cli_flags.zig`).
+  - **Apple M4 Pro 48 GB E2E verification (`--speculative-mtp 7 --spec-max-batch 2`, thinking off)**: Qwen3.8 DSpine vs DFlash2 achieved **100% byte-exact greedy parity** on single-stream (`53.82` vs `53.48 tok/s` wall incl. TTFT, 160 tok) and `B=2` concurrent (`71.87` vs `71.52 tok/s` agg, 240 tok), plus verified `B=2` heterogeneous sampled (`T=0.6` vs `T=1.1`, `36.38` / `36.59 tok/s` agg), 4 distinct token-0 seeds at `T=1.2`, and HTTP 400 validation.
+- **Dead-Code Cleanup, Zero `CoreML` Linkage & Expanded Verification Gates**:
+  - Removed 19 obsolete files (**-11,414 / +986 LOC**, net **-10,428 LOC** across 66 files) including legacy `qmm_v8_steel.metal`, `gdn_pipe.metal`, `moe_kernel_f16.metal`, `ane_ffn.*`, `gpu_keepalive.*`, `drafter_router.zig`, `content_class.zig`, `speculative_suffix.zig`, `server/tooling.zig`, and `qwen38/native_dspine.zig`.
+  - Removed all `CoreML` framework links from `build.zig`; `zig-out/bin/dmlx` (`8.0 MB` `ReleaseFast`) links exclusively to Apple system frameworks (zero `CoreML`, zero `libmlx`/`libmlxc`/`libc++`).
+  - Wired `src/tests/chat_template_tests.zig` into `src/tests.zig` and added P0 invariant tests: **390/390** Zig unit tests, **5/5** C tests, `scripts/run_kernel_tests.sh`, and **6/6** flagship natural-stop E2E smoke tests (`qwen4`, `qwen38`, `inkling2`, `muse`, `omni`, `gemma4`) all pass.
+
 ## [0.0.16] - 2026-12-25
 
 ### Highlights

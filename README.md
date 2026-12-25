@@ -44,14 +44,14 @@ All 6 flagship models run in one **Zero-MLX Native Metal + ANE** binary (`7.9 MB
 | **Gemma-4-31B-IT-4bit** + DFlash2 + ANE *(NEW)* | ~19.5 GB | **44.1 / 33.1 tok/s** *(edit `W=16` **91.7**)* | **253.9 / 198.6 tok/s** *(3.5K / 14.3K)* | `294.7 ms` *(short)* | **43.3 tok/s** *(43.0–44.3)* |
 | **Qwen3-Omni-30B-A3B-4bit** (Native Realtime) | 21.5–22.5 GiB *(flat 100+ turns)* | **90.4 ms** median first-audio | **41.1 ms** barge-in cancel | `WS /v1/realtime` | Audio + Vision + Voice + `<tool_call>` |
 
-> **Project status:** actively developed and regularly benchmarked across all **6 flagship native Metal + ANE paths** (`24/24` H2H win vs Splash 1.9.1 on v0.0.16; `373/373` unit tests; `6/6` natural-stop smoke pass).
+> **Project status:** actively developed and regularly benchmarked across all **6 flagship native Metal + ANE paths** (`24/24` H2H win vs Splash 1.9.1 on v0.0.16; `390/390` unit tests; `6/6` natural-stop smoke pass).
 
 ---
 
 ## Why dmlx
 
 ### 1. Zero-MLX tri-engine execution (Metal + ANE + CPU SME)
-- **Zero Python, zero `libmlx`:** the server, scheduler, tokenizer, Metal kernels, and CoreML/ANE bridges compile into one Zig + Objective-C binary.
+- **Zero Python, zero `libmlx`:** the server, scheduler, tokenizer, Metal kernels, and ANE bridges compile into one Zig + Objective-C binary.
 - **Heterogeneous offload:** long-context prefill splits dense projections / shared experts onto **Apple Neural Engine (ANE)** and **CPU Accelerate (SME)** in parallel with Metal GPU MoE / attention, with fused ANE ViT MLP support for multimodal inputs.
 - **Single-CB native kernels:** fused QK-Norm/RoPE, `BN=16 BM=16` single-weight-read Q4 verify, 0-MB online Q8 FlashAttention MMA, and fused per-threadgroup `lm_head` argmax eliminate intermediate logit traffic.
 
