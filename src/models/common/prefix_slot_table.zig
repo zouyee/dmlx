@@ -30,7 +30,9 @@ pub fn defaultPrefixCacheByteBudget() usize {
     if (gib <= 24) return 256 * 1024 * 1024;
     if (gib < 44) return 1024 * 1024 * 1024;
     if (gib <= 48) return 1536 * 1024 * 1024;
-    return 2048 * 1024 * 1024;
+    if (gib < 96) return 2048 * 1024 * 1024;
+    if (gib < 192) return 4096 * 1024 * 1024;
+    return 8192 * 1024 * 1024;
 }
 
 /// Unified byte-budgeted LRU prefix KV cache shared across native model runners.

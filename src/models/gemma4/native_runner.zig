@@ -29,10 +29,11 @@ const Buf = rt_mod.Buf;
 const FdPool = st_mod.FdPool;
 const Gemma4Config = config_mod.Gemma4Config;
 
-// Match gemma4_verify.m's G4_MAX_BATCH (1024); pure GPU prefill chunks stay at <=512
-// while 2-half pipelined ANE+GPU prefill uses up to 1024 (two 512-token halves).
+// Match gemma4_verify.m's G4_MAX_BATCH (2560); pure GPU prefill chunks stay at <=512
+// while 2-half pipelined ANE+GPU prefill uses up to 2560 (two 1280-token halves).
 const MAX_GPU_PREFILL_CHUNK: usize = 512;
-const MAX_ANE_PREFILL_CHUNK: usize = 1024;
+const MAX_ANE_PREFILL_CHUNK: usize = 2560;
+const MAX_ANE_PREFILL_CHUNK_CAP: usize = 2560;
 const MAX_PREFIX_SLOTS: usize = 8;
 const MAX_PREFIX_TOKENS: usize = 32_768;
 
@@ -156,6 +157,10 @@ pub const Gemma4NativeRunner = struct {
     spec: native_spec.NativeSpecPlanner,
     slot1_spec: ?native_spec.NativeSpecPlanner = null,
     prefix_slots: prefix_table.PrefixCache(Gemma4PrefixSlot, MAX_PREFIX_SLOTS),
+    pending_prefix_save: bool = false,
+    pending_prefix_tokens: []u32 = &.{},
+    pending_prefix_first_tok: u32 = 0,
+    pending_prefix_logits_bf16: []u16 = &.{},
 
     pub fn init(allocator: std.mem.Allocator, config_json: []const u8, model_path: []const u8) !*Gemma4NativeRunner {
         const self = try allocator.create(Gemma4NativeRunner);
@@ -311,6 +316,7 @@ pub const Gemma4NativeRunner = struct {
     }
 
     pub fn deinit(self: *Gemma4NativeRunner) void {
+        self.clearPendingPrefixSave();
         self.prefix_slots.deinit(self.allocator);
         self.spec.deinit();
         if (self.slot1_spec) |*s1| s1.deinit();
@@ -401,12 +407,25 @@ pub const Gemma4NativeRunner = struct {
             break :blk_sc 0.0;
         };
 
+        // Gemma 4 262K vocab layout: [0..131072) holds core words/code/control tokens,
+        // [131072..236736) holds rare multilingual tokens skipped on the DFlash2 fast path
+        // (with automatic full-vocab fallback after 3 OOB anchors), and [236736..262144)
+        // retains single-char ASCII/CJK and special tokens (-40.3% DFlash2 lm_head DRAM traffic).
+        const use_vocab_split: bool = blk_vs: {
+            if (self.cfg.text.vocab_size != 262_144) break :blk_vs false;
+            if (std.c.getenv("DMLX_GEMMA4_DF2_VOCAB_SPLIT")) |raw| {
+                const s = std.mem.span(raw);
+                if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) break :blk_vs false;
+            }
+            break :blk_vs true;
+        };
+
         // Zero-RAM tied Q4 embed gather avoids allocating a 2.82 GB host BF16 embed table.
         const df2 = try native_df2.Qwen4NativeDFlash2.initWithTargetSpec(self.allocator, &self.rt, drafter_dir, .{
             .vocab_size = @intCast(self.cfg.text.vocab_size),
-            .vocab_split = 0,
-            .vocab_trail = 0,
-            .subset_split = 0,
+            .vocab_split = if (use_vocab_split) 131_072 else 0,
+            .vocab_trail = if (use_vocab_split) 236_736 else 0,
+            .subset_split = if (use_vocab_split) 131_072 else 0,
             .softcap_after = 0,
             .final_logit_softcap = df2_softcap,
             .output_multiplier = 1.0,
@@ -446,6 +465,7 @@ pub const Gemma4NativeRunner = struct {
     }
 
     pub fn reset(self: *Gemma4NativeRunner) !void {
+        self.flushPendingPrefixSave();
         _ = g4_nv.gemma4_native_select_slot(self.eng, 0);
         if (self.df2) |df2| df2.reset();
         g4_nv.gemma4_native_reset_kv(self.eng);
@@ -463,6 +483,7 @@ pub const Gemma4NativeRunner = struct {
 
     pub fn releaseSlot(self: *Gemma4NativeRunner, slot: usize) void {
         if (slot == 0) {
+            self.flushPendingPrefixSave();
             _ = g4_nv.gemma4_native_select_slot(self.eng, 0);
             if (self.df2) |df2| df2.reset();
             g4_nv.gemma4_native_reset_kv(self.eng);
@@ -591,14 +612,99 @@ pub const Gemma4NativeRunner = struct {
         return true;
     }
 
-    fn savePrefixSnapshot(
+    fn clearPendingPrefixSave(self: *Gemma4NativeRunner) void {
+        self.pending_prefix_save = false;
+        if (self.pending_prefix_tokens.len > 0) {
+            self.allocator.free(self.pending_prefix_tokens);
+            self.pending_prefix_tokens = &.{};
+        }
+        if (self.pending_prefix_logits_bf16.len > 0) {
+            self.allocator.free(self.pending_prefix_logits_bf16);
+            self.pending_prefix_logits_bf16 = &.{};
+        }
+    }
+
+    fn flushPendingPrefixSave(self: *Gemma4NativeRunner) void {
+        if (!self.pending_prefix_save) return;
+        const toks = self.pending_prefix_tokens;
+        const first_tok = self.pending_prefix_first_tok;
+        const logits_bf16 = self.pending_prefix_logits_bf16;
+        self.pending_prefix_save = false;
+        self.pending_prefix_tokens = &.{};
+        self.pending_prefix_logits_bf16 = &.{};
+        defer {
+            if (toks.len > 0) self.allocator.free(toks);
+            if (logits_bf16.len > 0) self.allocator.free(logits_bf16);
+        }
+        if (toks.len < 32 or toks.len > MAX_PREFIX_TOKENS) return;
+        if (self.pos != @as(i32, @intCast(toks.len))) return;
+        self.savePrefixSnapshotBf16(0, toks, first_tok, if (logits_bf16.len > 0) logits_bf16 else null);
+    }
+
+    fn estimatePrefixSnapshotBytes(self: *const Gemma4NativeRunner, n_tokens: usize, has_logits: bool) usize {
+        const text = &self.cfg.text;
+        const sl_cap: usize = text.sliding_window + 16;
+        const sl_rows: usize = @min(n_tokens, sl_cap);
+        var total: usize = n_tokens * @sizeOf(u32);
+        if (has_logits) total += text.vocab_size * @sizeOf(u16);
+        for (0..text.num_hidden_layers) |li| {
+            const hd = text.headDimForLayer(li);
+            const nkv = text.numKvHeadsForLayer(li);
+            if (text.isSliding(li)) {
+                total += 2 * nkv * sl_rows * hd * @sizeOf(u16);
+            } else {
+                const row_bytes: usize = switch (self.full_attn_kv_bits) {
+                    8 => hd + (hd / 32) * 4,
+                    4 => (hd / 2) + (hd / 32) * 4,
+                    else => hd * @sizeOf(u16),
+                };
+                total += 2 * nkv * n_tokens * row_bytes;
+            }
+        }
+        if (self.df2) |df2| {
+            total += 5 * 2 * df2.ring_k[0].nbytes();
+        }
+        return total;
+    }
+
+    fn deferPrefixSnapshot(
+        self: *Gemma4NativeRunner,
+        tokens: []const u32,
+        first_token_id: u32,
+        last_logits_f32: ?[]const f32,
+    ) void {
+        self.clearPendingPrefixSave();
+        if (tokens.len < 32 or tokens.len > MAX_PREFIX_TOKENS) return;
+        if (self.estimatePrefixSnapshotBytes(tokens.len, last_logits_f32 != null) > self.prefix_slots.max_bytes) return;
+        const toks_copy = self.allocator.dupe(u32, tokens) catch return;
+        var lbuf: []u16 = &.{};
+        const vocab = self.cfg.text.vocab_size;
+        if (last_logits_f32) |lp| {
+            if (lp.len >= vocab) {
+                if (self.allocator.alloc(u16, vocab)) |b| {
+                    for (0..vocab) |vi| {
+                        const bits: u32 = @bitCast(lp[vi]);
+                        b[vi] = @truncate((bits +% 0x7FFF +% ((bits >> 16) & 1)) >> 16);
+                    }
+                    lbuf = b;
+                } else |_| {}
+            }
+        }
+        self.pending_prefix_tokens = toks_copy;
+        self.pending_prefix_first_tok = first_token_id;
+        self.pending_prefix_logits_bf16 = lbuf;
+        self.pending_prefix_save = true;
+    }
+
+    fn savePrefixSnapshotBf16(
         self: *Gemma4NativeRunner,
         slot: usize,
         tokens: []const u32,
         first_token_id: ?u32,
-        last_logits_f32: ?[]const f32,
+        last_logits_bf16: ?[]const u16,
     ) void {
         if (tokens.len < 32 or tokens.len > MAX_PREFIX_TOKENS) return;
+        if (self.estimatePrefixSnapshotBytes(tokens.len, last_logits_bf16 != null) > self.prefix_slots.max_bytes) return;
         const vocab = self.cfg.text.vocab_size;
         if (self.prefix_slots.findExact(tokens)) |idx| {
             const existing = &self.prefix_slots.slots[idx].?;
@@ -607,13 +713,9 @@ pub const Gemma4NativeRunner = struct {
                     existing.first_token_id = ft;
                     existing.has_first_token = true;
                 }
-                if (last_logits_f32) |lp| {
+                if (last_logits_bf16) |lp| {
                     if (existing.last_logits_bf16.len == 0 and lp.len >= vocab) {
-                        if (self.allocator.alloc(u16, vocab)) |lbuf| {
-                            for (0..vocab) |vi| {
-                                const bits: u32 = @bitCast(lp[vi]);
-                                lbuf[vi] = @truncate((bits +% 0x7FFF +% ((bits >> 16) & 1)) >> 16);
-                            }
+                        if (self.allocator.dupe(u16, lp[0..vocab])) |lbuf| {
                             existing.last_logits_bf16 = lbuf;
                         } else |_| {}
                     }
@@ -634,13 +736,9 @@ pub const Gemma4NativeRunner = struct {
             .first_token_id = first_token_id orelse 0,
             .has_first_token = (first_token_id != null),
         };
-        if (last_logits_f32) |lp| {
+        if (last_logits_bf16) |lp| {
             if (lp.len >= vocab) {
-                if (self.allocator.alloc(u16, vocab)) |lbuf| {
-                    for (0..vocab) |vi| {
-                        const bits: u32 = @bitCast(lp[vi]);
-                        lbuf[vi] = @truncate((bits +% 0x7FFF +% ((bits >> 16) & 1)) >> 16);
-                    }
+                if (self.allocator.dupe(u16, lp[0..vocab])) |lbuf| {
                     entry.last_logits_bf16 = lbuf;
                 } else |_| {}
             }
@@ -652,6 +750,32 @@ pub const Gemma4NativeRunner = struct {
             };
         }
         _ = self.prefix_slots.put(self.allocator, entry);
+    }
+
+    fn savePrefixSnapshot(
+        self: *Gemma4NativeRunner,
+        slot: usize,
+        tokens: []const u32,
+        first_token_id: ?u32,
+        last_logits_f32: ?[]const f32,
+    ) void {
+        if (tokens.len < 32 or tokens.len > MAX_PREFIX_TOKENS) return;
+        if (self.estimatePrefixSnapshotBytes(tokens.len, last_logits_f32 != null) > self.prefix_slots.max_bytes) return;
+        const vocab = self.cfg.text.vocab_size;
+        var lbuf: ?[]u16 = null;
+        defer if (lbuf) |b| self.allocator.free(b);
+        if (last_logits_f32) |lp| {
+            if (lp.len >= vocab) {
+                if (self.allocator.alloc(u16, vocab)) |b| {
+                    for (0..vocab) |vi| {
+                        const bits: u32 = @bitCast(lp[vi]);
+                        b[vi] = @truncate((bits +% 0x7FFF +% ((bits >> 16) & 1)) >> 16);
+                    }
+                    lbuf = b;
+                } else |_| {}
+            }
+        }
+        self.savePrefixSnapshotBf16(slot, tokens, first_token_id, lbuf);
     }
 
     fn findSystemTurnBoundary(tokens: []const u32) ?usize {
@@ -682,6 +806,7 @@ pub const Gemma4NativeRunner = struct {
 
     pub fn forwardTokens(self: *Gemma4NativeRunner, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
         if (tokens.len == 0) return error.EmptyTokens;
+        self.flushPendingPrefixSave();
         if (out_logits_f32) |dst| {
             if (dst.len < self.cfg.text.vocab_size) return error.OutputBufferTooSmall;
         }
@@ -747,7 +872,7 @@ pub const Gemma4NativeRunner = struct {
             break :blk_sys 0;
         };
         const rem_initial = tokens.len - offset;
-        const ane_opt = if (rem_initial >= 256) self.ensureAneFfn() else null;
+        const ane_opt = if (rem_initial >= 128) self.ensureAneFfn() else null;
         const tail_window_start: usize = if (tokens.len > native_df2.Qwen4NativeDFlash2.ring_capacity)
             tokens.len - native_df2.Qwen4NativeDFlash2.ring_capacity
         else
@@ -760,11 +885,11 @@ pub const Gemma4NativeRunner = struct {
                 if (tokens.len > 1) df2.sync();
             }
             if (ane_opt) |ane| {
-                if (rem >= 256 and ane_split_mod.ane_split_failed(ane) == 0) {
+                if (rem >= 128 and ane_split_mod.ane_split_failed(ane) == 0) {
                     const max_ane_chunk: usize = blk_ac: {
                         if (std.c.getenv("DMLX_GEMMA4_ANE_CHUNK")) |raw| {
                             const v = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch MAX_ANE_PREFILL_CHUNK;
-                            break :blk_ac @max(@as(usize, 256), @min(v, MAX_ANE_PREFILL_CHUNK));
+                            break :blk_ac @max(@as(usize, 128), @min(v, MAX_ANE_PREFILL_CHUNK_CAP));
                         }
                         break :blk_ac MAX_ANE_PREFILL_CHUNK;
                     };
@@ -849,7 +974,9 @@ pub const Gemma4NativeRunner = struct {
                 tokens.len - sys_checkpoint <= 64 and
                 self.prefix_slots.total_bytes * 2 > self.prefix_slots.max_bytes);
             if (!keep_sys_only) {
-                self.savePrefixSnapshot(0, tokens, next_tok, out_logits_f32);
+                // Defer KV + DFlash2 snapshot copy until after token 0 is delivered to remove
+                // 35-215ms of host memcpy + df2.sync() from TTFT.
+                self.deferPrefixSnapshot(tokens, next_tok, out_logits_f32);
             }
             self.spec.recordPrompt(tokens, next_tok);
         } else {
@@ -998,10 +1125,15 @@ pub const Gemma4NativeRunner = struct {
     ) !DraftProposal {
         var sam_toks: [15]u32 = undefined;
         var sam_pars: [15]i32 = undefined;
-        const sam_raw = self.spec.queryBypassSlice(&sam_toks, &sam_pars, 15);
-        const sam_min: usize = 12;
-        if (sam_raw >= sam_min or (self.df2 == null and sam_raw > 0)) {
-            const sam_n: usize = if (sam_raw >= 8 and sam_raw < 12) 7 else sam_raw;
+        const sam_n = self.spec.queryWideBypass(
+            &sam_toks,
+            &sam_pars,
+            16,
+            native_spec.NativeSpecPlanner.WIDE_COPY_STANDARD_MAX,
+            native_spec.NativeSpecPlanner.WIDE_COPY_MAX_DRAFTS,
+            native_spec.NativeSpecPlanner.WIDE_COPY_MIN_PROMOTE,
+        );
+        if (sam_n >= self.spec.max_nodes or (self.df2 == null and sam_n > 0)) {
             for (0..sam_n) |i| {
                 draft_toks[i] = sam_toks[i];
                 draft_pars[i] = @as(i32, @intCast(i)) - 1;
@@ -1018,8 +1150,8 @@ pub const Gemma4NativeRunner = struct {
                 break :blk_n default_nodes;
             };
             var lookup_toks: [15]u32 = undefined;
-            const lookup_slice: []const u32 = if (sam_raw > 0)
-                sam_toks[0..sam_raw]
+            const lookup_slice: []const u32 = if (sam_n > 0)
+                sam_toks[0..sam_n]
             else blk_lc: {
                 const ln = self.spec.queryLookupChain(&lookup_toks);
                 break :blk_lc lookup_toks[0..ln];
@@ -1076,6 +1208,7 @@ pub const Gemma4NativeRunner = struct {
 
     pub fn stepSpeculative(self: *Gemma4NativeRunner, anchor_tok: u32, out_tokens: []u32) !usize {
         if (out_tokens.len == 0) return 0;
+        self.flushPendingPrefixSave();
 
         if (self.df2) |df2| {
             const t0 = std.c.mach_absolute_time();
@@ -1213,6 +1346,7 @@ pub const Gemma4NativeRunner = struct {
         out_tokens: []u32,
     ) !usize {
         if (out_tokens.len == 0) return 0;
+        self.flushPendingPrefixSave();
         const round_seed: u64 = params.rand.int(u64);
 
         var draft_toks: [15]u32 = undefined;
@@ -1399,6 +1533,7 @@ pub const Gemma4NativeRunner = struct {
     ) !void {
         const B = active_slots.len;
         if (B == 0 or B > 2) return error.InvalidBatchSize;
+        self.flushPendingPrefixSave();
 
         if (B == 1) {
             const slot = active_slots[0];
@@ -1466,6 +1601,17 @@ pub const Gemma4NativeRunner = struct {
         var n0: usize = 0;
         var n1: usize = 0;
 
+        const pair_budget: usize = blk_pd: {
+            if (std.c.getenv("DMLX_GEMMA4_PAIR_NODES")) |raw| {
+                const v = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 6;
+                break :blk_pd @max(@as(usize, 2), @min(v, 14));
+            }
+            // Total draft budget across both slots: 6 drafts -> M = 2 + 6 = 8 rows,
+            // filling one bandwidth-bound u4_m8_wk6 tile (~88 ms) and DFlash2 compact_head
+            // (2 * 4 = 8) without crossing into compute-bound u4_m16_wk6 (~155 ms).
+            break :blk_pd 6;
+        };
+        const t_draft_start = std.c.mach_absolute_time();
         if (self.df2) |df2| {
             var bt_toks: [2][7]u32 = undefined;
             var bt_pars: [2][7]i32 = undefined;
@@ -1477,7 +1623,7 @@ pub const Gemma4NativeRunner = struct {
             try df2.draftPairJoint(
                 .{ 0, 1 },
                 .{ anchors[idx0], anchors[idx1] },
-                6,
+                pair_budget,
                 pair_max_ch,
                 .{ t0, t1 },
                 .{ tp0, tp1 },
@@ -1486,23 +1632,24 @@ pub const Gemma4NativeRunner = struct {
                 &bt_pars,
                 &bt_lens,
             );
-            n0 = @min(bt_lens[0], 5);
+            n0 = @min(bt_lens[0], 7);
             for (0..n0) |i| {
                 dt0[i] = bt_toks[0][i];
                 dp0[i] = bt_pars[0][i];
             }
-            n1 = @min(bt_lens[1], 5);
+            n1 = @min(bt_lens[1], 7);
             for (0..n1) |i| {
                 dt1[i] = bt_toks[1][i];
                 dp1[i] = bt_pars[1][i];
             }
         } else {
-            n0 = @min(self.spec.queryBypass(&dt0, &dp0), 5);
-            n1 = @min(s1.queryBypass(&dt1, &dp1), 5);
+            const per_slot_cap = @max(@as(usize, 1), @min(pair_budget / 2, 7));
+            n0 = @min(self.spec.queryBypass(&dt0, &dp0), per_slot_cap);
+            n1 = @min(s1.queryBypass(&dt1, &dp1), per_slot_cap);
         }
 
-        const l0: usize = @min(1 + n0, 6);
-        const l1: usize = @min(1 + n1, 6);
+        const l0: usize = @min(1 + n0, 8);
+        const l1: usize = @min(1 + n1, 8);
         var ids0: [8]u32 = undefined;
         var ids1: [8]u32 = undefined;
         var pars0: [8]i32 = undefined;
@@ -1547,7 +1694,8 @@ pub const Gemma4NativeRunner = struct {
             seed0,
             seed1,
         ) != 0) return error.Gemma4NativeForwardFailed;
-        const verify_ms: f64 = @as(f64, @floatFromInt(std.c.mach_absolute_time() - t_verify_start)) / 24000.0;
+        const t_verify_done = std.c.mach_absolute_time();
+        const verify_ms: f64 = @as(f64, @floatFromInt(t_verify_done - t_verify_start)) / 24000.0;
 
         var local_path0: [8]i32 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
         var local_path1: [8]i32 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
@@ -1576,12 +1724,28 @@ pub const Gemma4NativeRunner = struct {
                 try df2.observeTapBatch(tap_ptr, @intCast(l0 + l1), &pair_slots, &global_paths, &pair_lens);
             }
         }
+        const t_obs_done = std.c.mach_absolute_time();
         if (can_tree) {
             if (g4_nv.gemma4_native_commit_tree_slot(self.eng, 0, base_pos0, &local_path0, @intCast(acc0)) != 0) return error.Gemma4NativeForwardFailed;
             if (g4_nv.gemma4_native_commit_tree_slot(self.eng, 1, base_pos1, &local_path1, @intCast(acc1)) != 0) return error.Gemma4NativeForwardFailed;
         }
         if (acc0 < l0) g4_nv.gemma4_native_rollback_kv_slot(self.eng, 0, base_pos0 + @as(i32, @intCast(acc0)));
         if (acc1 < l1) g4_nv.gemma4_native_rollback_kv_slot(self.eng, 1, base_pos1 + @as(i32, @intCast(acc1)));
+        const t_commit_done = std.c.mach_absolute_time();
+        if (std.c.getenv("DMLX_GEMMA4_SPEC_PROFILE") != null) {
+            std.log.info("[gemma4_b2] pos=({d},{d}) L=({d},{d}) acc=({d},{d}) draft_ms={d:.1} verify_ms={d:.1} obs_ms={d:.1} commit_ms={d:.1}", .{
+                base_pos0,
+                base_pos1,
+                l0,
+                l1,
+                acc0,
+                acc1,
+                @as(f64, @floatFromInt(t_verify_start - t_draft_start)) / 24000.0,
+                verify_ms,
+                @as(f64, @floatFromInt(t_obs_done - t_verify_done)) / 24000.0,
+                @as(f64, @floatFromInt(t_commit_done - t_obs_done)) / 24000.0,
+            });
+        }
 
         self.pos = base_pos0 + @as(i32, @intCast(acc0));
         self.slot1_pos = base_pos1 + @as(i32, @intCast(acc1));

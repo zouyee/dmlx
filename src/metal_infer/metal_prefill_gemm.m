@@ -30,16 +30,28 @@ struct DmlxPrefillGemm {
     id<MTLComputePipelineState> pso_q4_g64_ds_m16_bf16;
     id<MTLComputePipelineState> pso_q4_g64_u4_m8_f16;
     id<MTLComputePipelineState> pso_q4_g64_u4_m8_bf16;
+    id<MTLComputePipelineState> pso_q4_g64_u4_m8_wk6_f16;
+    id<MTLComputePipelineState> pso_q4_g64_u4_m8_wk6_bf16;
     id<MTLComputePipelineState> pso_q4_g64_u4_m16_f16;
     id<MTLComputePipelineState> pso_q4_g64_u4_m16_bf16;
+    id<MTLComputePipelineState> pso_q4_g64_u4_m16_wk6_f16;
+    id<MTLComputePipelineState> pso_q4_g64_u4_m16_wk6_bf16;
     id<MTLComputePipelineState> pso_swiglu_q4_g64_u4_m8_f16;
     id<MTLComputePipelineState> pso_swiglu_q4_g64_u4_m8_bf16;
+    id<MTLComputePipelineState> pso_swiglu_q4_g64_u4_m8_wk6_f16;
+    id<MTLComputePipelineState> pso_swiglu_q4_g64_u4_m8_wk6_bf16;
     id<MTLComputePipelineState> pso_swiglu_q4_g64_u4_m16_f16;
     id<MTLComputePipelineState> pso_swiglu_q4_g64_u4_m16_bf16;
+    id<MTLComputePipelineState> pso_swiglu_q4_g64_u4_m16_wk6_f16;
+    id<MTLComputePipelineState> pso_swiglu_q4_g64_u4_m16_wk6_bf16;
     id<MTLComputePipelineState> pso_geglu_q4_g64_u4_m8_f16;
     id<MTLComputePipelineState> pso_geglu_q4_g64_u4_m8_bf16;
+    id<MTLComputePipelineState> pso_geglu_q4_g64_u4_m8_wk6_f16;
+    id<MTLComputePipelineState> pso_geglu_q4_g64_u4_m8_wk6_bf16;
     id<MTLComputePipelineState> pso_geglu_q4_g64_u4_m16_f16;
     id<MTLComputePipelineState> pso_geglu_q4_g64_u4_m16_bf16;
+    id<MTLComputePipelineState> pso_geglu_q4_g64_u4_m16_wk6_f16;
+    id<MTLComputePipelineState> pso_geglu_q4_g64_u4_m16_wk6_bf16;
     id<MTLComputePipelineState> pso_bf16;
     id<MTLComputePipelineState> pso_bf16_mpp_f32;
     id<MTLComputePipelineState> pso_bf16_mpp_bf16;
@@ -119,20 +131,35 @@ static DmlxPrefillGemm *dmlx_prefill_gemm_create_impl(DmlxMetalRuntime *rt, id<M
         id<MTLComputePipelineState> pso_ds_m16_bf16 = dmlx_make_pso(dev, lib, "dmlx_qmm_q4_g64_ds_m16_bf16", "metal_prefill_gemm");
         id<MTLComputePipelineState> pso_u4_m8_f16 = dmlx_make_pso(dev, lib, "dmlx_qmm_q4_g64_u4_m8_f16", "metal_prefill_gemm");
         id<MTLComputePipelineState> pso_u4_m8_bf16 = dmlx_make_pso(dev, lib, "dmlx_qmm_q4_g64_u4_m8_bf16", "metal_prefill_gemm");
+        id<MTLComputePipelineState> pso_u4_m8_wk6_f16 = dmlx_make_pso(dev, lib, "dmlx_qmm_q4_g64_u4_m8_wk6_f16", "metal_prefill_gemm");
+        id<MTLComputePipelineState> pso_u4_m8_wk6_bf16 = dmlx_make_pso(dev, lib, "dmlx_qmm_q4_g64_u4_m8_wk6_bf16", "metal_prefill_gemm");
         id<MTLComputePipelineState> pso_u4_m16_f16 = dmlx_make_pso(dev, lib, "dmlx_qmm_q4_g64_u4_m16_f16", "metal_prefill_gemm");
         id<MTLComputePipelineState> pso_u4_m16_bf16 = dmlx_make_pso(dev, lib, "dmlx_qmm_q4_g64_u4_m16_bf16", "metal_prefill_gemm");
+        id<MTLComputePipelineState> pso_u4_m16_wk6_f16 = dmlx_make_pso(dev, lib, "dmlx_qmm_q4_g64_u4_m16_wk6_f16", "metal_prefill_gemm");
+        id<MTLComputePipelineState> pso_u4_m16_wk6_bf16 = dmlx_make_pso(dev, lib, "dmlx_qmm_q4_g64_u4_m16_wk6_bf16", "metal_prefill_gemm");
         id<MTLComputePipelineState> pso_sw_m8_f16 = dmlx_make_pso(dev, lib, "dmlx_swiglu_q4_g64_u4_m8_f16", "metal_prefill_gemm");
         id<MTLComputePipelineState> pso_sw_m8_bf16 = dmlx_make_pso(dev, lib, "dmlx_swiglu_q4_g64_u4_m8_bf16", "metal_prefill_gemm");
+        id<MTLComputePipelineState> pso_sw_m8_wk6_f16 = dmlx_make_pso(dev, lib, "dmlx_swiglu_q4_g64_u4_m8_wk6_f16", "metal_prefill_gemm");
+        id<MTLComputePipelineState> pso_sw_m8_wk6_bf16 = dmlx_make_pso(dev, lib, "dmlx_swiglu_q4_g64_u4_m8_wk6_bf16", "metal_prefill_gemm");
         id<MTLComputePipelineState> pso_sw_m16_f16 = dmlx_make_pso(dev, lib, "dmlx_swiglu_q4_g64_u4_m16_f16", "metal_prefill_gemm");
         id<MTLComputePipelineState> pso_sw_m16_bf16 = dmlx_make_pso(dev, lib, "dmlx_swiglu_q4_g64_u4_m16_bf16", "metal_prefill_gemm");
+        id<MTLComputePipelineState> pso_sw_m16_wk6_f16 = dmlx_make_pso(dev, lib, "dmlx_swiglu_q4_g64_u4_m16_wk6_f16", "metal_prefill_gemm");
+        id<MTLComputePipelineState> pso_sw_m16_wk6_bf16 = dmlx_make_pso(dev, lib, "dmlx_swiglu_q4_g64_u4_m16_wk6_bf16", "metal_prefill_gemm");
         id<MTLComputePipelineState> pso_ge_m8_f16 = dmlx_make_pso(dev, lib, "dmlx_geglu_q4_g64_u4_m8_f16", "metal_prefill_gemm");
         id<MTLComputePipelineState> pso_ge_m8_bf16 = dmlx_make_pso(dev, lib, "dmlx_geglu_q4_g64_u4_m8_bf16", "metal_prefill_gemm");
+        id<MTLComputePipelineState> pso_ge_m8_wk6_f16 = dmlx_make_pso(dev, lib, "dmlx_geglu_q4_g64_u4_m8_wk6_f16", "metal_prefill_gemm");
+        id<MTLComputePipelineState> pso_ge_m8_wk6_bf16 = dmlx_make_pso(dev, lib, "dmlx_geglu_q4_g64_u4_m8_wk6_bf16", "metal_prefill_gemm");
         id<MTLComputePipelineState> pso_ge_m16_f16 = dmlx_make_pso(dev, lib, "dmlx_geglu_q4_g64_u4_m16_f16", "metal_prefill_gemm");
         id<MTLComputePipelineState> pso_ge_m16_bf16 = dmlx_make_pso(dev, lib, "dmlx_geglu_q4_g64_u4_m16_bf16", "metal_prefill_gemm");
+        id<MTLComputePipelineState> pso_ge_m16_wk6_f16 = dmlx_make_pso(dev, lib, "dmlx_geglu_q4_g64_u4_m16_wk6_f16", "metal_prefill_gemm");
+        id<MTLComputePipelineState> pso_ge_m16_wk6_bf16 = dmlx_make_pso(dev, lib, "dmlx_geglu_q4_g64_u4_m16_wk6_bf16", "metal_prefill_gemm");
         if (!pso_ds_m8_f16 || !pso_ds_m8_bf16 || !pso_ds_m16_f16 || !pso_ds_m16_bf16 ||
-            !pso_u4_m8_f16 || !pso_u4_m8_bf16 || !pso_u4_m16_f16 || !pso_u4_m16_bf16 ||
-            !pso_sw_m8_f16 || !pso_sw_m8_bf16 || !pso_sw_m16_f16 || !pso_sw_m16_bf16 ||
-            !pso_ge_m8_f16 || !pso_ge_m8_bf16 || !pso_ge_m16_f16 || !pso_ge_m16_bf16) return NULL;
+            !pso_u4_m8_f16 || !pso_u4_m8_bf16 || !pso_u4_m8_wk6_f16 || !pso_u4_m8_wk6_bf16 ||
+            !pso_u4_m16_f16 || !pso_u4_m16_bf16 || !pso_u4_m16_wk6_f16 || !pso_u4_m16_wk6_bf16 ||
+            !pso_sw_m8_f16 || !pso_sw_m8_bf16 || !pso_sw_m8_wk6_f16 || !pso_sw_m8_wk6_bf16 ||
+            !pso_sw_m16_f16 || !pso_sw_m16_bf16 || !pso_sw_m16_wk6_f16 || !pso_sw_m16_wk6_bf16 ||
+            !pso_ge_m8_f16 || !pso_ge_m8_bf16 || !pso_ge_m8_wk6_f16 || !pso_ge_m8_wk6_bf16 ||
+            !pso_ge_m16_f16 || !pso_ge_m16_bf16 || !pso_ge_m16_wk6_f16 || !pso_ge_m16_wk6_bf16) return NULL;
         id<MTLComputePipelineState> pso_bf16 = dmlx_make_pso(dev, lib, "dmlx_prefill_gemm_bf16", "metal_prefill_gemm");
         if (!pso_bf16) return NULL;
         id<MTLComputePipelineState> pso_gather = dmlx_make_pso(dev, lib, "dmlx_prefill_gather_qmm_q4_g64", "metal_prefill_gemm");
@@ -199,16 +226,28 @@ static DmlxPrefillGemm *dmlx_prefill_gemm_create_impl(DmlxMetalRuntime *rt, id<M
         g->pso_q4_g64_ds_m16_bf16 = pso_ds_m16_bf16;
         g->pso_q4_g64_u4_m8_f16 = pso_u4_m8_f16;
         g->pso_q4_g64_u4_m8_bf16 = pso_u4_m8_bf16;
+        g->pso_q4_g64_u4_m8_wk6_f16 = pso_u4_m8_wk6_f16;
+        g->pso_q4_g64_u4_m8_wk6_bf16 = pso_u4_m8_wk6_bf16;
         g->pso_q4_g64_u4_m16_f16 = pso_u4_m16_f16;
         g->pso_q4_g64_u4_m16_bf16 = pso_u4_m16_bf16;
+        g->pso_q4_g64_u4_m16_wk6_f16 = pso_u4_m16_wk6_f16;
+        g->pso_q4_g64_u4_m16_wk6_bf16 = pso_u4_m16_wk6_bf16;
         g->pso_swiglu_q4_g64_u4_m8_f16 = pso_sw_m8_f16;
         g->pso_swiglu_q4_g64_u4_m8_bf16 = pso_sw_m8_bf16;
+        g->pso_swiglu_q4_g64_u4_m8_wk6_f16 = pso_sw_m8_wk6_f16;
+        g->pso_swiglu_q4_g64_u4_m8_wk6_bf16 = pso_sw_m8_wk6_bf16;
         g->pso_swiglu_q4_g64_u4_m16_f16 = pso_sw_m16_f16;
         g->pso_swiglu_q4_g64_u4_m16_bf16 = pso_sw_m16_bf16;
+        g->pso_swiglu_q4_g64_u4_m16_wk6_f16 = pso_sw_m16_wk6_f16;
+        g->pso_swiglu_q4_g64_u4_m16_wk6_bf16 = pso_sw_m16_wk6_bf16;
         g->pso_geglu_q4_g64_u4_m8_f16 = pso_ge_m8_f16;
         g->pso_geglu_q4_g64_u4_m8_bf16 = pso_ge_m8_bf16;
+        g->pso_geglu_q4_g64_u4_m8_wk6_f16 = pso_ge_m8_wk6_f16;
+        g->pso_geglu_q4_g64_u4_m8_wk6_bf16 = pso_ge_m8_wk6_bf16;
         g->pso_geglu_q4_g64_u4_m16_f16 = pso_ge_m16_f16;
         g->pso_geglu_q4_g64_u4_m16_bf16 = pso_ge_m16_bf16;
+        g->pso_geglu_q4_g64_u4_m16_wk6_f16 = pso_ge_m16_wk6_f16;
+        g->pso_geglu_q4_g64_u4_m16_wk6_bf16 = pso_ge_m16_wk6_bf16;
         g->pso_bf16 = pso_bf16;
         g->pso_bf16_mpp_f32 = pso_bf16_mpp_f32;
         g->pso_bf16_mpp_bf16 = pso_bf16_mpp_bf16;
@@ -266,16 +305,28 @@ void dmlx_prefill_gemm_destroy(DmlxPrefillGemm *g) {
         g->pso_bf16_mpp_bf16 = nil;
         g->pso_bf16_mpp_f32 = nil;
         g->pso_bf16 = nil;
+        g->pso_geglu_q4_g64_u4_m16_wk6_bf16 = nil;
+        g->pso_geglu_q4_g64_u4_m16_wk6_f16 = nil;
         g->pso_geglu_q4_g64_u4_m16_bf16 = nil;
         g->pso_geglu_q4_g64_u4_m16_f16 = nil;
+        g->pso_geglu_q4_g64_u4_m8_wk6_bf16 = nil;
+        g->pso_geglu_q4_g64_u4_m8_wk6_f16 = nil;
         g->pso_geglu_q4_g64_u4_m8_bf16 = nil;
         g->pso_geglu_q4_g64_u4_m8_f16 = nil;
+        g->pso_swiglu_q4_g64_u4_m16_wk6_bf16 = nil;
+        g->pso_swiglu_q4_g64_u4_m16_wk6_f16 = nil;
         g->pso_swiglu_q4_g64_u4_m16_bf16 = nil;
         g->pso_swiglu_q4_g64_u4_m16_f16 = nil;
+        g->pso_swiglu_q4_g64_u4_m8_wk6_bf16 = nil;
+        g->pso_swiglu_q4_g64_u4_m8_wk6_f16 = nil;
         g->pso_swiglu_q4_g64_u4_m8_bf16 = nil;
         g->pso_swiglu_q4_g64_u4_m8_f16 = nil;
+        g->pso_q4_g64_u4_m16_wk6_bf16 = nil;
+        g->pso_q4_g64_u4_m16_wk6_f16 = nil;
         g->pso_q4_g64_u4_m16_bf16 = nil;
         g->pso_q4_g64_u4_m16_f16 = nil;
+        g->pso_q4_g64_u4_m8_wk6_bf16 = nil;
+        g->pso_q4_g64_u4_m8_wk6_f16 = nil;
         g->pso_q4_g64_u4_m8_bf16 = nil;
         g->pso_q4_g64_u4_m8_f16 = nil;
         g->pso_q4_g64_ds_m16_bf16 = nil;
@@ -361,24 +412,37 @@ static int encode_gated_mlp_q4_g64(
 ) {
     if (!g || !mtl_compute_enc || !x_buf || !gw_buf || !gs_buf || !gb_buf ||
         !uw_buf || !us_buf || !ub_buf || !y_buf) return -1;
-    if (M == 0 || M > 16u || N == 0 || K == 0 || (K & 127u) != 0u) return -2;
+    if (M == 0 || M > 96u || N == 0 || K == 0 || (K & 127u) != 0u) return -2;
 
     const int is_m8 = (M <= 8u);
+    const int use_wk6 = ((K % 768u) == 0u) && ((K % 1024u) != 0u);
     id<MTLComputePipelineState> pso = nil;
     if (is_geglu) {
-        pso = is_m8
-            ? (input_is_f16 ? g->pso_geglu_q4_g64_u4_m8_f16 : g->pso_geglu_q4_g64_u4_m8_bf16)
-            : (input_is_f16 ? g->pso_geglu_q4_g64_u4_m16_f16 : g->pso_geglu_q4_g64_u4_m16_bf16);
+        if (use_wk6) {
+            pso = is_m8
+                ? (input_is_f16 ? g->pso_geglu_q4_g64_u4_m8_wk6_f16 : g->pso_geglu_q4_g64_u4_m8_wk6_bf16)
+                : (input_is_f16 ? g->pso_geglu_q4_g64_u4_m16_wk6_f16 : g->pso_geglu_q4_g64_u4_m16_wk6_bf16);
+        } else {
+            pso = is_m8
+                ? (input_is_f16 ? g->pso_geglu_q4_g64_u4_m8_f16 : g->pso_geglu_q4_g64_u4_m8_bf16)
+                : (input_is_f16 ? g->pso_geglu_q4_g64_u4_m16_f16 : g->pso_geglu_q4_g64_u4_m16_bf16);
+        }
     } else {
-        pso = is_m8
-            ? (input_is_f16 ? g->pso_swiglu_q4_g64_u4_m8_f16 : g->pso_swiglu_q4_g64_u4_m8_bf16)
-            : (input_is_f16 ? g->pso_swiglu_q4_g64_u4_m16_f16 : g->pso_swiglu_q4_g64_u4_m16_bf16);
+        if (use_wk6) {
+            pso = is_m8
+                ? (input_is_f16 ? g->pso_swiglu_q4_g64_u4_m8_wk6_f16 : g->pso_swiglu_q4_g64_u4_m8_wk6_bf16)
+                : (input_is_f16 ? g->pso_swiglu_q4_g64_u4_m16_wk6_f16 : g->pso_swiglu_q4_g64_u4_m16_wk6_bf16);
+        } else {
+            pso = is_m8
+                ? (input_is_f16 ? g->pso_swiglu_q4_g64_u4_m8_f16 : g->pso_swiglu_q4_g64_u4_m8_bf16)
+                : (input_is_f16 ? g->pso_swiglu_q4_g64_u4_m16_f16 : g->pso_swiglu_q4_g64_u4_m16_bf16);
+        }
     }
     if (!pso) return -3;
 
     const uint32_t tile_bn = 8u;
     const uint32_t tile_bm = is_m8 ? 8u : 16u;
-    const NSUInteger tg_threads = 256u;
+    const NSUInteger tg_threads = use_wk6 ? 192u : 256u;
     DmlxSwiGluParamsHost p = { M, N, K, out_is_f16 ? 1u : 0u };
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_compute_enc;
     [enc setComputePipelineState:pso];
@@ -466,24 +530,29 @@ int dmlx_prefill_gemm_encode_q4_g64_kstrided(
     const uint32_t eff_wk = w_k_stride ? w_k_stride : K;
 
     // Decode / speculative verify (M=1..16): strided-K uint4 MMA kernels
-    // (WK=8 BN=16 for M<=8 -> 216-224 GB/s; WK=4 BN=16 for M=9..16 -> 4 live accumulators).
+    // (WK={6,8} BN=16 for M<=8 -> 216-224 GB/s; WK={6,8} BN=8 for M=9..16 -> 2 live accumulators).
+    // WK=6 (192 threads) eliminates 6/8-SG tail imbalance when K % 768 == 0 && K % 1024 != 0 (e.g. H=5376).
+    const int use_wk6 = ((K % 768u) == 0u) && ((K % 1024u) != 0u);
     if (M <= 8u) {
         const int use_u4 = ((K & 127u) == 0u);
         id<MTLComputePipelineState> pso = use_u4
-            ? (input_is_f16 ? g->pso_q4_g64_u4_m8_f16 : g->pso_q4_g64_u4_m8_bf16)
+            ? (use_wk6
+                ? (input_is_f16 ? g->pso_q4_g64_u4_m8_wk6_f16 : g->pso_q4_g64_u4_m8_wk6_bf16)
+                : (input_is_f16 ? g->pso_q4_g64_u4_m8_f16 : g->pso_q4_g64_u4_m8_bf16))
             : (input_is_f16 ? g->pso_q4_g64_ds_m8_f16 : g->pso_q4_g64_ds_m8_bf16);
         if (pso != nil) {
             return encode_q4_g64_pso_strided(
-                pso, 256u, 8u, use_u4 ? 16u : 32u, 0,
+                pso, (use_u4 && use_wk6) ? 192u : 256u, 8u, use_u4 ? 16u : 32u, 0,
                 mtl_compute_enc, x_buf, x_off, w_buf, w_off, s_buf, s_off, b_buf, b_off, y_buf, y_off,
                 M, N, K, w_k_stride, eff_stride, w_row_off, y_col_off, out_is_f32
             );
         }
-    } else if (M <= 16u) {
+    } else if (M <= 16u || (input_is_f16 && M <= 96u && K > 4096u && (K & 127u) == 0u)) {
         // For compact hidden dims (K <= 4096, N >= 2048, e.g. Qwen4/Inkling2 B=2 verify),
         // zero-TG-barrier Metal 4 MPP BM=16 BN=64 BK=32 beats strided-K u4_m16 (+14 tok/s on Qwen4 B=2).
-        // Larger K (> 4096, e.g. Muse H=6656/I=19968) stay on WK=8 u4_m16 for DRAM latency hiding.
-        if (N >= 2048u && K <= 4096u && dmlx_sg1_mpp_enabled()) {
+        // Larger K (> 4096, e.g. Gemma4 H=5376/I=21504, Muse H=6656/I=19968) stay on strided-K u4_m16
+        // through M<=96 (6.5-6.8 TFLOPS with BM=16 granularity vs 84-TG wave quantization on sg4_64x64).
+        if (M <= 16u && N >= 2048u && K <= 4096u && dmlx_sg1_mpp_enabled()) {
             id<MTLComputePipelineState> mpp_pso = input_is_f16
                 ? g->pso_q4_g64_f16_mpp_m16
                 : g->pso_q4_g64_bf16_mpp_m16;
@@ -497,11 +566,13 @@ int dmlx_prefill_gemm_encode_q4_g64_kstrided(
         }
         const int use_u4 = ((K & 127u) == 0u);
         id<MTLComputePipelineState> pso = use_u4
-            ? (input_is_f16 ? g->pso_q4_g64_u4_m16_f16 : g->pso_q4_g64_u4_m16_bf16)
+            ? (use_wk6
+                ? (input_is_f16 ? g->pso_q4_g64_u4_m16_wk6_f16 : g->pso_q4_g64_u4_m16_wk6_bf16)
+                : (input_is_f16 ? g->pso_q4_g64_u4_m16_f16 : g->pso_q4_g64_u4_m16_bf16))
             : (input_is_f16 ? g->pso_q4_g64_ds_m16_f16 : g->pso_q4_g64_ds_m16_bf16);
         if (pso != nil) {
             return encode_q4_g64_pso_strided(
-                pso, 256u, 16u, use_u4 ? 8u : 32u, 0,
+                pso, (use_u4 && use_wk6) ? 192u : 256u, 16u, use_u4 ? 8u : 32u, 0,
                 mtl_compute_enc, x_buf, x_off, w_buf, w_off, s_buf, s_off, b_buf, b_off, y_buf, y_off,
                 M, N, K, w_k_stride, eff_stride, w_row_off, y_col_off, out_is_f32
             );
@@ -519,7 +590,7 @@ int dmlx_prefill_gemm_encode_q4_g64_kstrided(
             const char *env = getenv("DMLX_QMM_MPP_PREFILL_BM");
             force_prefill_bm = env ? atoi(env) : 0;
         }
-        if (input_is_f16 && M >= 49u && M <= 64u && x_buf != NULL && force_prefill_bm == 0) {
+        if (input_is_f16 && M >= 49u && M <= 64u && K <= 4096u && x_buf != NULL && force_prefill_bm == 0) {
             const uint32_t pad_m = ((M + 63u) / 64u) * 64u;
             id<MTLBuffer> x_mtl = (__bridge id<MTLBuffer>)x_buf;
             if (g->pso_q4_g64_sg2_64x32_f16 != nil && ((size_t)[x_mtl length] >= x_off + (size_t)pad_m * (size_t)K * 2u)) {
@@ -545,9 +616,10 @@ int dmlx_prefill_gemm_encode_q4_g64_kstrided(
                 );
             }
         }
-        // Long prefill (M >= 128): 4-SG BM=64 BN=64 BK=64 cuts weight DRAM reads by 25% vs SG1 BM=48
-        // and halves K-loop iterations. Set DMLX_QMM_MPP_PREFILL_BM=48 to force SG1 BM=48.
-        if (M >= 128u && force_prefill_bm != 32 && force_prefill_bm != 48) {
+        // Medium/long FP16 prefill (M >= 65; M >= 97 on K > 4096) and BF16 long prefill (M >= 128):
+        // 4-SG BM=64 BN=64 BK=64 cuts weight DRAM reads by 25% vs SG1 BM=48 and halves K-loop iterations.
+        const uint32_t sg4_min_m = input_is_f16 ? 65u : 128u;
+        if (M >= sg4_min_m && force_prefill_bm != 32 && force_prefill_bm != 48) {
             id<MTLComputePipelineState> sg4_pso = input_is_f16
                 ? g->pso_q4_g64_sg4_64x64_f16
                 : g->pso_q4_g64_sg4_64x64_bf16;

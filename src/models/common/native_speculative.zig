@@ -314,9 +314,9 @@ pub const NativeSpecPlanner = struct {
                 self.pos_reached[i] *= decay;
                 self.pos_accepted[i] *= decay;
             }
-            const lim = @min(drafted, native_cal.MAX_DRAFT);
-            const acc = @min(accepted_drafts, lim);
-            const obs_lim = @min(acc + 1, lim);
+            const lim: usize = @min(drafted, native_cal.MAX_DRAFT);
+            const acc: usize = @min(accepted_drafts, lim);
+            const obs_lim: usize = @min(acc + 1, lim);
             for (1..obs_lim + 1) |i| {
                 self.pos_reached[i] += 1.0;
                 if (i <= acc) self.pos_accepted[i] += 1.0;
@@ -841,4 +841,12 @@ test "verifySampledToken preserves exact target distribution for any 1-hot draft
             try std.testing.expect(@abs(emp - expected[i]) < 0.008);
         }
     }
+}
+
+test "observeRoundWithCal handles full 7-of-7 acceptance without integer overflow" {
+    var planner = NativeSpecPlanner.init(std.testing.allocator, 7);
+    defer planner.deinit();
+    planner.observeRoundWithCal(null, 1, false, 7, 7, 12.5);
+    try std.testing.expectEqual(@as(f32, 1.0), planner.pos_reached[7]);
+    try std.testing.expectEqual(@as(f32, 1.0), planner.pos_accepted[7]);
 }

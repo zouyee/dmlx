@@ -79,6 +79,11 @@ static inline void dmlx_prefill_causal_sdpa_mma_impl(
     const uint qpos = p.old_kv_len + row;
 
     const device bfloat *qrow = q_in + ((ulong)r_clamped * (ulong)p.n_heads + (ulong)h_clamped) * (ulong)HD + fn;
+    bfloat2 q_reg[DF];
+    #pragma clang loop unroll(full)
+    for (uint d = 0u; d < DF; ++d) {
+        q_reg[d] = row_ok ? *((const device bfloat2 *)(qrow + d * 8u)) : bfloat2(bfloat(0.0f));
+    }
     simdgroup_matrix<float, 8, 8> of[DF];
     #pragma clang loop unroll(full)
     for (uint d = 0u; d < DF; ++d) {
@@ -162,23 +167,17 @@ static inline void dmlx_prefill_causal_sdpa_mma_impl(
 
         #pragma clang loop unroll(full)
         for (uint d = 0u; d < DF; ++d) {
-            simdgroup_matrix<float, 8, 8> qf;
-            if (row_ok) {
-                const bfloat2 qv = *((const device bfloat2 *)(qrow + d * 8u));
-                qf.thread_elements()[0] = float(qv[0]);
-                qf.thread_elements()[1] = float(qv[1]);
-            } else {
-                qf.thread_elements()[0] = 0.0f;
-                qf.thread_elements()[1] = 0.0f;
-            }
+            simdgroup_matrix<bfloat, 8, 8> qb;
+            qb.thread_elements()[0] = q_reg[d][0];
+            qb.thread_elements()[1] = q_reg[d][1];
             #pragma clang loop unroll(full)
             for (uint t = 0u; t < KT; ++t) {
-                simdgroup_matrix<float, 8, 8> kf;
+                simdgroup_matrix<bfloat, 8, 8> kb;
                 const uint krow = t * 8u + fn;
                 const uint kcol = d * 8u + fm;
-                kf.thread_elements()[0] = float(ks[(krow + 0u) * LDK + kcol]);
-                kf.thread_elements()[1] = float(ks[(krow + 1u) * LDK + kcol]);
-                simdgroup_multiply_accumulate(sf[t], qf, kf, sf[t]);
+                kb.thread_elements()[0] = ks[(krow + 0u) * LDK + kcol];
+                kb.thread_elements()[1] = ks[(krow + 1u) * LDK + kcol];
+                simdgroup_multiply_accumulate(sf[t], qb, kb, sf[t]);
             }
         }
 
@@ -322,6 +321,11 @@ static inline void dmlx_prefill_causal_sdpa_mma_hd512_impl(
     const uint qpos = p.old_kv_len + row;
 
     const device bfloat *qrow = q_in + ((ulong)r_clamped * (ulong)p.n_heads + (ulong)h_clamped) * (ulong)HD + d_off + fn;
+    bfloat2 q_reg[DF_HALF];
+    #pragma clang loop unroll(full)
+    for (uint d = 0u; d < DF_HALF; ++d) {
+        q_reg[d] = row_ok ? *((const device bfloat2 *)(qrow + d * 8u)) : bfloat2(bfloat(0.0f));
+    }
     simdgroup_matrix<float, 8, 8> of[DF_HALF];
     #pragma clang loop unroll(full)
     for (uint d = 0u; d < DF_HALF; ++d) {
@@ -392,23 +396,17 @@ static inline void dmlx_prefill_causal_sdpa_mma_hd512_impl(
 
         #pragma clang loop unroll(full)
         for (uint d = 0u; d < DF_HALF; ++d) {
-            simdgroup_matrix<float, 8, 8> qf;
-            if (row_ok) {
-                const bfloat2 qv = *((const device bfloat2 *)(qrow + d * 8u));
-                qf.thread_elements()[0] = float(qv[0]);
-                qf.thread_elements()[1] = float(qv[1]);
-            } else {
-                qf.thread_elements()[0] = 0.0f;
-                qf.thread_elements()[1] = 0.0f;
-            }
+            simdgroup_matrix<bfloat, 8, 8> qb;
+            qb.thread_elements()[0] = q_reg[d][0];
+            qb.thread_elements()[1] = q_reg[d][1];
             #pragma clang loop unroll(full)
             for (uint t = 0u; t < KT; ++t) {
-                simdgroup_matrix<float, 8, 8> kf;
+                simdgroup_matrix<bfloat, 8, 8> kb;
                 const uint krow = t * 8u + fn;
                 const uint kcol = d_off + d * 8u + fm;
-                kf.thread_elements()[0] = float(kv_s[(krow + 0u) * LDK + kcol]);
-                kf.thread_elements()[1] = float(kv_s[(krow + 1u) * LDK + kcol]);
-                simdgroup_multiply_accumulate(sf[t], qf, kf, sf[t]);
+                kb.thread_elements()[0] = kv_s[(krow + 0u) * LDK + kcol];
+                kb.thread_elements()[1] = kv_s[(krow + 1u) * LDK + kcol];
+                simdgroup_multiply_accumulate(sf[t], qb, kb, sf[t]);
             }
         }
 

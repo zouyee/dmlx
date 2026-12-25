@@ -14,6 +14,7 @@
 #include "metal_prefill_attn.h"
 #include "metal_prefill_attn_kernels.h"
 
+// Uses register-preloaded Q + bfloat->float MMA for QK^T (v2).
 struct DmlxPrefillAttn {
     id<MTLDevice> dev;
     id<MTLCommandQueue> queue;
