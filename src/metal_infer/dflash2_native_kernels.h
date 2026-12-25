@@ -3617,7 +3617,8 @@ kernel void dspine_add_residual(
     const device vec<bfloat16_t, 4>* add4 = (const device vec<bfloat16_t, 4>*)(addend + ulong(tgid) * ulong(H));
     const device float4* nw4 = (const device float4*)norm_w;
     device vec<bfloat16_t, 4>* out4 = (device vec<bfloat16_t, 4>*)(out_normed + ulong(tgid) * ulong(H));
-    float4 vals[5];
+    // H <= 8192 => H4 / 256 <= 8 iterations per thread.
+    float4 vals[8];
     float ss = 0.0f;
     uint k = 0;
     for (uint i = tid; i < H4; i += 256u) {
@@ -3731,7 +3732,8 @@ kernel void dspine_prep_read(
     const device vec<bfloat16_t, 4>* r4 = (const device vec<bfloat16_t, 4>*)(res_in + ulong(tgid) * ulong(H));
     device vec<bfloat16_t, 4>* raw4 = (device vec<bfloat16_t, 4>*)(raw_out + ulong(tgid) * ulong(H));
     device vec<bfloat16_t, 4>* nrm4 = (device vec<bfloat16_t, 4>*)(norm_out + ulong(tgid) * ulong(H));
-    float4 vals[5];
+    // H <= 8192 => H4 / 256 <= 8 iterations per thread.
+    float4 vals[8];
     float ss = 0.0f;
     uint k = 0;
     for (uint i = tid; i < H4; i += 256u) {
@@ -3839,7 +3841,8 @@ kernel void dspine_feat_finish(
     const device float4* nw4 = (const device float4*)norm_w;
     device vec<bfloat16_t, 4>* oh4 = (device vec<bfloat16_t, 4>*)(out_h + ulong(tgid) * ulong(H));
     device vec<bfloat16_t, 4>* on4 = (device vec<bfloat16_t, 4>*)(out_normed + ulong(tgid) * ulong(H));
-    float4 vals[5];
+    // H <= 8192 => H4 / 256 <= 8 iterations per thread.
+    float4 vals[8];
     float ss = 0.0f;
     uint k = 0;
     for (uint i = tid; i < H4; i += 256u) {
@@ -3928,7 +3931,8 @@ kernel void dspine_table_norm(
     const device vec<bfloat16_t, 4>* del4 = (const device vec<bfloat16_t, 4>*)(delta_in + ulong(tgid) * ulong(H));
     const device float4* nw4 = (const device float4*)final_norm_w;
     device vec<bfloat16_t, 4>* out4 = (device vec<bfloat16_t, 4>*)(xn_out + ulong(tgid) * ulong(H));
-    float4 vals[5];
+    // H <= 8192 => H4 / 256 <= 8 iterations per thread.
+    float4 vals[8];
     float ss = 0.0f;
     uint k = 0;
     for (uint i = tid; i < H4; i += 256u) {

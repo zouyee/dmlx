@@ -162,19 +162,23 @@ const Gemma4NativeAdapter = struct {
             return false;
         }
         self.runner.spec.setMaxNodes(@min(depth, 7));
-        const dir_opt = spec_common.resolveDrafterDir(
+        const is_26b_a4b = (self.runner.cfg.text.hidden_size == 2816);
+        const dir_opt = spec_common.resolvePreferredDrafterDir(
             self.allocator,
+            "DMLX_GEMMA4_DSPINE_DIR",
+            if (is_26b_a4b) "gemma-4-26b-a4b-it-dspine" else "gemma-4-31b-it-dspine",
+            if (is_26b_a4b) "gemma-4-26B-A4B-it-DSpine" else "gemma-4-31B-it-DSpine",
             "DMLX_GEMMA4_DFLASH2_DIR",
-            "gemma-4-31b-it-dflash2",
-            "gemma-4-31b-it-DFlash2",
+            if (is_26b_a4b) "gemma-4-26b-a4b-it-dflash2" else "gemma-4-31b-it-dflash2",
+            if (is_26b_a4b) "gemma-4-26B-A4B-it-DFlash2" else "gemma-4-31b-it-DFlash2",
         ) catch |err| {
-            std.log.warn("[gemma4] DFlash2 dir resolution failed ({}); using Dual-SAM only", .{err});
+            std.log.warn("[gemma4] drafter dir resolution failed ({}); using Dual-SAM only", .{err});
             return true;
         };
         if (dir_opt) |dir| {
             defer self.allocator.free(dir);
             self.runner.enableDFlash2(dir, depth) catch |err| {
-                std.log.warn("[gemma4] Zero-MLX native DFlash2 init failed ({}); using Dual-SAM only", .{err});
+                std.log.warn("[gemma4] Zero-MLX native drafter init failed ({}); using Dual-SAM only", .{err});
             };
         }
         return true;

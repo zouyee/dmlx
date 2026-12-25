@@ -1905,6 +1905,7 @@ pub const DSpineConfig = struct {
     rank: usize = 512,
     bridge_eps: f32 = 1e-6,
     head_topk: usize = 16,
+    final_logit_softcapping: f32 = 0.0,
 
     pub fn parse(allocator: std.mem.Allocator, json_slice: []const u8) !DSpineConfig {
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_slice, .{});
@@ -1956,6 +1957,7 @@ pub const DSpineConfig = struct {
                 cfg.head_topk = getUsize(sp.object, "head_topk") catch 16;
             }
         }
+        if (dc.get("final_logit_softcapping")) |v| cfg.final_logit_softcapping = jsonFloat(v);
         return cfg;
     }
 
@@ -2199,6 +2201,374 @@ pub fn selectTreeFromTableHost(
         .depth = try depth_list.toOwnedSlice(allocator),
         .allocator = allocator,
     };
+}
+
+/// Lossless recursive-rejection tree builder for DSpine calibrated `unary + table` logits.
+/// Uses `S_off = K - S` (ascending top-K convention from `df2_topk_merge`) so top-S senders
+/// index exact-sender refined logits while remaining candidates fall back to Pass-1 logits.
+pub fn selectTreeRejectFromTableHost(
+    allocator: std.mem.Allocator,
+    P_usize: usize,
+    K_usize: usize,
+    S_usize: usize,
+    cand_h: []const i32,
+    top1_h: []const f32,
+    table_h: []const f32,
+    anchor_tok: u32,
+    anchor_pos: i64,
+    max_nodes: usize,
+    children: usize,
+    temperature: f32,
+    seed: u64,
+) !DraftTreeWithReject {
+    const k_eff: usize = @min(K_usize, 16);
+    const s_off: usize = K_usize - S_usize;
+    const max_n: usize = @min(@max(max_nodes, 1), 15);
+    const inv_temp: f32 = if (temperature > 0.0) 1.0 / @max(temperature, 1e-6) else 1.0;
+    const root_ch: usize = @min(@max(children, 1), 4);
+    const deep_ch: usize = @min(@max(children, 1), 3);
+
+    const ParCands = struct {
+        ids: [16]u32 = .{0xFFFFFFFF} ** 16,
+        q: [16]f32 = .{0.0} ** 16,
+        num_cands: u32 = 0,
+        row_key: u64 = 0,
+    };
+    var par_cands = [_]ParCands{.{}} ** 17;
+
+    const Item = struct {
+        value: f32,
+        parent: i32,
+        depth: u8,
+        tok: u32,
+        cand_slot: u8,
+        draw_ord: u8,
+        q_raw: f32,
+        cap: f32,
+    };
+    var queue_buf: [128]Item = undefined;
+    var queue_len: usize = 0;
+
+    const ExpandTable = struct {
+        fn expand(
+            q_buf: *[128]Item,
+            q_len: *usize,
+            p_cands: *[17]ParCands,
+            cand_s: []const i32,
+            row_logits: []const f32,
+            a_pos: i64,
+            s_seed: u64,
+            parent: i32,
+            parent_tok: u32,
+            d: usize,
+            k_full: usize,
+            k_cap: usize,
+            max_ch: usize,
+            parent_score: f32,
+            inv_t: f32,
+        ) void {
+            const par_slot: usize = if (parent < 0) 0 else @as(usize, @intCast(parent)) + 1;
+            if (par_slot >= p_cands.len) return;
+            const row_base = d * k_full;
+            var pc = &p_cands[par_slot];
+            pc.num_cands = @intCast(k_cap);
+
+            var det: [16]f32 = undefined;
+            var max_det: f32 = -std.math.inf(f32);
+            for (0..k_cap) |k| {
+                const tok_i = cand_s[row_base + k];
+                pc.ids[k] = if (tok_i >= 0) @intCast(tok_i) else 0xFFFFFFFF;
+                det[k] = row_logits[k];
+                if (det[k] > max_det) max_det = det[k];
+            }
+
+            var w_sum: f32 = 0.0;
+            for (0..k_cap) |k| {
+                const w = @exp((det[k] - max_det) * inv_t);
+                pc.q[k] = w;
+                w_sum += w;
+            }
+            const inv_sum = 1.0 / @max(w_sum, 1e-30);
+            for (0..k_cap) |k| pc.q[k] *= inv_sum;
+
+            const rk = mix64(
+                s_seed +%
+                    (@as(u64, @intCast(@max(a_pos + @as(i64, @intCast(d)), 0))) *% 0x9E3779B97F4A7C15) ^
+                    (@as(u64, par_slot) *% 0x94D049BB133111EB) ^
+                    ((@as(u64, parent_tok) +% 1) *% 0xBF58476D1CE4E5B9),
+            );
+            pc.row_key = rk;
+
+            var g_key: [16]f32 = undefined;
+            for (0..k_cap) |k| {
+                g_key[k] = if (pc.q[k] > 0.0 and pc.ids[k] != 0xFFFFFFFF)
+                    @log(pc.q[k]) + rowGumbel(rk, pc.ids[k])
+                else
+                    -std.math.inf(f32);
+            }
+
+            var taken = [_]bool{false} ** 16;
+            var left: f32 = 1.0;
+            var bound: f32 = parent_score;
+            const take = @min(max_ch, k_cap);
+            for (0..take) |c| {
+                var bk: ?usize = null;
+                for (0..k_cap) |k| {
+                    if (taken[k] or !std.math.isFinite(g_key[k])) continue;
+                    if (bk == null or g_key[k] > g_key[bk.?]) bk = k;
+                }
+                const drawn = bk orelse break;
+                taken[drawn] = true;
+                const cap = left;
+                const own = @min(pc.q[drawn], cap);
+                left = @max(left - own, 0.0);
+                bound = @min(bound, parent_score * own);
+                if (q_len.* < q_buf.len) {
+                    q_buf[q_len.*] = .{
+                        .value = bound,
+                        .parent = parent,
+                        .depth = @intCast(d + 1),
+                        .tok = pc.ids[drawn],
+                        .cand_slot = @intCast(drawn),
+                        .draw_ord = @intCast(c),
+                        .q_raw = pc.q[drawn],
+                        .cap = cap,
+                    };
+                    q_len.* += 1;
+                }
+            }
+        }
+    };
+
+    ExpandTable.expand(
+        &queue_buf,
+        &queue_len,
+        &par_cands,
+        cand_h,
+        top1_h[0..K_usize],
+        anchor_pos,
+        seed,
+        -1,
+        anchor_tok,
+        0,
+        K_usize,
+        k_eff,
+        root_ch,
+        1.0,
+        inv_temp,
+    );
+
+    var raw: RawDirectTree = undefined;
+    raw.q_raw = .{0.0} ** 32;
+    raw.cap = .{1.0} ** 32;
+    var raw_cand_slot: [32]u8 = .{0} ** 32;
+    var raw_draw_ord: [32]u8 = .{0} ** 32;
+    var n: usize = 0;
+    while (n < max_n and queue_len > 0) {
+        var bi: usize = 0;
+        for (queue_buf[0..queue_len], 0..) |it, i| {
+            const best = queue_buf[bi];
+            if (it.value > best.value or
+                (it.value == best.value and it.parent == best.parent and it.draw_ord < best.draw_ord))
+            {
+                bi = i;
+            }
+        }
+        const it = queue_buf[bi];
+        queue_len -= 1;
+        queue_buf[bi] = queue_buf[queue_len];
+
+        raw.tokens[n] = it.tok;
+        raw.parents[n] = it.parent;
+        raw.depth[n] = it.depth;
+        raw.val[n] = if (it.value > 0.0) @log(it.value) else -std.math.inf(f32);
+        raw.q_raw[n] = it.q_raw;
+        raw.cap[n] = it.cap;
+        raw_cand_slot[n] = it.cand_slot;
+        raw_draw_ord[n] = it.draw_ord;
+
+        if (n + 1 < max_n and it.depth < P_usize) {
+            const d_next: usize = it.depth;
+            const row_logits = if (it.cand_slot >= s_off) blk_rl: {
+                const row_off = ((d_next - 1) * S_usize + (@as(usize, it.cand_slot) - s_off)) * K_usize;
+                break :blk_rl table_h[row_off .. row_off + K_usize];
+            } else top1_h[d_next * K_usize ..][0..K_usize];
+            ExpandTable.expand(
+                &queue_buf,
+                &queue_len,
+                &par_cands,
+                cand_h,
+                row_logits,
+                anchor_pos,
+                seed,
+                @intCast(n),
+                it.tok,
+                d_next,
+                K_usize,
+                k_eff,
+                deep_ch,
+                it.value,
+                inv_temp,
+            );
+        }
+        n += 1;
+    }
+
+    const keep = n;
+    const tokens = try allocator.alloc(u32, keep);
+    errdefer allocator.free(tokens);
+    const parents = try allocator.alloc(i32, keep);
+    errdefer allocator.free(parents);
+    const positions = try allocator.alloc(i32, keep);
+    errdefer allocator.free(positions);
+    const depths = try allocator.alloc(u8, keep);
+    errdefer allocator.free(depths);
+    var q_raws: [32]f32 = .{0.0} ** 32;
+    var caps: [32]f32 = .{1.0} ** 32;
+
+    var old_to_new = [_]i32{-1} ** 32;
+    var stack_buf: [64]usize = undefined;
+    var stack_len: usize = 0;
+
+    const pushDfs = struct {
+        fn f(st: *[64]usize, st_len: *usize, r_par: []const i32, r_ord: []const u8, par: i32) void {
+            var ch: [32]usize = undefined;
+            var cnt: usize = 0;
+            for (r_par, 0..) |p, idx| {
+                if (p == par and cnt < ch.len) {
+                    ch[cnt] = idx;
+                    cnt += 1;
+                }
+            }
+            var i: usize = 1;
+            while (i < cnt) : (i += 1) {
+                const key = ch[i];
+                var j: usize = i;
+                while (j > 0 and r_ord[ch[j - 1]] < r_ord[key]) : (j -= 1) {
+                    ch[j] = ch[j - 1];
+                }
+                ch[j] = key;
+            }
+            for (ch[0..cnt]) |idx| {
+                if (st_len.* < st.len) {
+                    st[st_len.*] = idx;
+                    st_len.* += 1;
+                }
+            }
+        }
+    }.f;
+
+    pushDfs(&stack_buf, &stack_len, raw.parents[0..keep], raw_draw_ord[0..keep], -1);
+    var out_i: usize = 0;
+    while (stack_len > 0) {
+        stack_len -= 1;
+        const old = stack_buf[stack_len];
+        old_to_new[old] = @intCast(out_i);
+        tokens[out_i] = raw.tokens[old];
+        const op = raw.parents[old];
+        parents[out_i] = if (op < 0) -1 else old_to_new[@intCast(op)];
+        depths[out_i] = raw.depth[old];
+        positions[out_i] = @intCast(anchor_pos + @as(i64, raw.depth[old]));
+        q_raws[out_i] = raw.q_raw[old];
+        caps[out_i] = raw.cap[old];
+        out_i += 1;
+        pushDfs(&stack_buf, &stack_len, raw.parents[0..keep], raw_draw_ord[0..keep], @intCast(old));
+    }
+
+    var reject_rows = [_]DmlxRejectRow{.{}} ** 16;
+    const L = 1 + keep;
+    for (0..L) |vrow| {
+        reject_rows[vrow].active = 1;
+        reject_rows[vrow].fallback_u = keyedUniform(seed, @intCast(vrow), 0xF00D);
+    }
+    for (0..keep + 1) |par_slot| {
+        const pc = &par_cands[par_slot];
+        if (pc.num_cands == 0) continue;
+        const par_raw: i32 = if (par_slot == 0) -1 else @as(i32, @intCast(par_slot - 1));
+        const vrow: usize = if (par_slot == 0) 0 else blk_v: {
+            const ni = old_to_new[par_slot - 1];
+            if (ni < 0) continue;
+            break :blk_v @as(usize, @intCast(ni)) + 1;
+        };
+        var ch_raw: [4]usize = undefined;
+        var ch_cnt: usize = 0;
+        for (0..keep) |idx| {
+            if (raw.parents[idx] == par_raw and ch_cnt < 4) {
+                ch_raw[ch_cnt] = idx;
+                ch_cnt += 1;
+            }
+        }
+        if (ch_cnt == 0) continue;
+        var i: usize = 1;
+        while (i < ch_cnt) : (i += 1) {
+            const key = ch_raw[i];
+            var j: usize = i;
+            while (j > 0 and raw_draw_ord[ch_raw[j - 1]] > raw_draw_ord[key]) : (j -= 1) {
+                ch_raw[j] = ch_raw[j - 1];
+            }
+            ch_raw[j] = key;
+        }
+        var rr = &reject_rows[vrow];
+        rr.cand_ids = pc.ids;
+        rr.cand_q = pc.q;
+        rr.num_cands = pc.num_cands;
+        rr.fallback_u = keyedUniform(seed, pc.row_key, 0xF00D);
+        for (0..ch_cnt) |c| {
+            if (raw_draw_ord[ch_raw[c]] != c) break;
+            rr.child_idx[c] = raw_cand_slot[ch_raw[c]];
+            rr.child_u[c] = keyedUniform(seed, pc.row_key, 0xCAFE +% @as(u64, c));
+        }
+    }
+
+    return .{
+        .tree = .{
+            .tokens = tokens,
+            .parents = parents,
+            .positions = positions,
+            .depth = depths,
+            .q_raw = q_raws,
+            .cap = caps,
+            .allocator = allocator,
+        },
+        .reject_rows = reject_rows,
+    };
+}
+
+test "DSpineConfig parses softcap and selectTreeRejectFromTableHost builds normalized reject rows" {
+    const alloc = std.testing.allocator;
+    const cfg_json =
+        \\{"architectures":["DSpineDraftModel"],"hidden_size":2048,"intermediate_size":6144,
+        \\"num_hidden_layers":5,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":128,
+        \\"vocab_size":248320,"rms_norm_eps":1e-6,"rope_theta":10000000,"block_size":8,
+        \\"dflash_config":{"mask_token_id":248077,"target_layer_ids":[19,23,27,31,35],
+        \\"draft_block_causal":true,"final_logit_softcapping":30.0,
+        \\"selected_prefix_code_bridge":{"code_size":512,"rank":256,"eps":1e-6}},
+        \\"code_bridge_second_pass":{"mode":"serial_table","first_exact":4,"head_topk":16}}
+    ;
+    try std.testing.expect(isDSpineConfig(alloc, cfg_json));
+    const cfg = try DSpineConfig.parse(alloc, cfg_json);
+    try std.testing.expectEqual(@as(usize, 2048), cfg.hidden_size);
+    try std.testing.expectEqual(@as(usize, 512), cfg.code_size);
+    try std.testing.expectEqual(@as(f32, 30.0), cfg.final_logit_softcapping);
+
+    var cands: [7 * 16]i32 = undefined;
+    var unary: [7 * 16]f32 = undefined;
+    var table: [6 * 6 * 16]f32 = undefined;
+    for (0..7) |d| {
+        for (0..16) |k| {
+            cands[d * 16 + k] = @intCast(100 + d * 20 + k);
+            unary[d * 16 + k] = @as(f32, @floatFromInt(k)) * 0.4;
+        }
+    }
+    for (0..6 * 6) |row| {
+        for (0..16) |k| table[row * 16 + k] = @as(f32, @floatFromInt(k)) * 0.5;
+    }
+    var res = try selectTreeRejectFromTableHost(alloc, 7, 16, 6, &cands, &unary, &table, 42, 10, 7, 2, 0.7, 12345);
+    defer res.deinit();
+    try std.testing.expectEqual(@as(usize, 7), res.tree.tokens.len);
+    var q_sum: f32 = 0.0;
+    for (0..res.reject_rows[0].num_cands) |k| q_sum += res.reject_rows[0].cand_q[k];
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), q_sum, 1e-4);
 }
 
 /// Joint confidence-allocated DSpine pair tree selection (`S_a + S_b = total_budget`,

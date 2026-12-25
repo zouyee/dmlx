@@ -119,6 +119,7 @@ pub const TargetSpec = struct {
     embed_bf16: q38_nv.Qwen38TensorView = .{ .ptr = null, .nbytes = 0 },
     embed_norm_f32: q38_nv.Qwen38TensorView = .{ .ptr = null, .nbytes = 0 },
     lm_head: q38_nv.Qwen38Q4View,
+    shared_verify_eng: ?*q38_nv.Qwen38NativeEngine = null,
 };
 
 pub const Qwen4NativeDFlash2 = struct {
@@ -126,6 +127,7 @@ pub const Qwen4NativeDFlash2 = struct {
     allocator: std.mem.Allocator,
     rt: *MetalRuntime,
     cfg: draft_tree.DFlash2Config,
+    is_dspine: bool = false,
     eng: *df2_nv.DFlash2NativeEngine,
 
     // Weight storage (zero MLX)
@@ -133,9 +135,16 @@ pub const Qwen4NativeDFlash2 = struct {
     fc: NativeQ4,
     hidden_norm_f32: Buf,
     norm_f32: Buf,
-    selector_hp: NativeQ4,
-    predecessor_cb: Buf,
-    successor_cb: Buf,
+    selector_hp: NativeQ4 = .{},
+    predecessor_cb: Buf = .{},
+    successor_cb: Buf = .{},
+    // Optional DSpine bridge storage (populated when `is_dspine == true`)
+    ds_codebook: Buf = .{},
+    ds_read_w: [5]Buf = .{ .{}, .{}, .{}, .{}, .{} },
+    ds_write_w: [5]Buf = .{ .{}, .{}, .{}, .{}, .{} },
+    ds_packed_w: Buf = .{},
+    ds_pg_pv_w: Buf = .{},
+    ds_gate_bias_f32: Buf = .{},
     layers: [5]NativeDf2Layer,
 
     // 5-layer BF16 KV ring buffers (slot 0) + lazy extra slots (1..3) for continuous batching
@@ -275,7 +284,34 @@ pub const Qwen4NativeDFlash2 = struct {
         const cfg_bytes = try readFileAll(allocator, cfg_path);
         defer allocator.free(cfg_bytes);
 
-        const cfg = try draft_tree.DFlash2Config.parse(allocator, cfg_bytes);
+        const is_dspine = draft_tree.isDSpineConfig(allocator, cfg_bytes);
+        var ds_cfg_opt: ?draft_tree.DSpineConfig = null;
+        const cfg: draft_tree.DFlash2Config = if (is_dspine) blk_cfg: {
+            const dsc = try draft_tree.DSpineConfig.parse(allocator, cfg_bytes);
+            ds_cfg_opt = dsc;
+            break :blk_cfg .{
+                .hidden_size = dsc.hidden_size,
+                .intermediate_size = dsc.intermediate_size,
+                .num_hidden_layers = dsc.num_hidden_layers,
+                .num_attention_heads = dsc.num_attention_heads,
+                .num_key_value_heads = dsc.num_key_value_heads,
+                .head_dim = dsc.head_dim,
+                .vocab_size = dsc.vocab_size,
+                .rms_norm_eps = dsc.rms_norm_eps,
+                .rope_theta = dsc.rope_theta,
+                .sliding_window = dsc.sliding_window,
+                .block_size = dsc.block_size,
+                .mask_token_id = dsc.mask_token_id,
+                .target_layer_ids = dsc.target_layer_ids,
+                .target_layer_count = dsc.target_layer_count,
+                .num_target_layers = 0,
+                .conv_kernel_size = 0,
+                .conv_group_size = 0,
+                .selector_rank = 0,
+                .selector_top_k = dsc.head_topk,
+                .final_logit_softcapping = dsc.final_logit_softcapping,
+            };
+        } else try draft_tree.DFlash2Config.parse(allocator, cfg_bytes);
 
         if (cfg.num_hidden_layers != 5 or (cfg.head_dim != 128 and cfg.head_dim != 256) or (cfg.block_size != 8 and cfg.block_size != 16)) {
             return error.UnsupportedDFlash2Shape;
@@ -289,7 +325,8 @@ pub const Qwen4NativeDFlash2 = struct {
         const self = try allocator.create(Qwen4NativeDFlash2);
         errdefer allocator.destroy(self);
 
-        const dbits: u8 = if (target.draft_bits == 8) 8 else 4;
+        // Native DSpine Metal engine expects affine Q4 backbone + BF16 bridge.
+        const dbits: u8 = if (is_dspine) 4 else if (target.draft_bits == 8) 8 else 4;
         var fc = try loadBf16Quantized(allocator, rt, &idx, &pool, "fc.weight", dbits);
         errdefer fc.deinit(rt);
         var hidden_norm_f32 = try loadAsF32Buf(allocator, rt, &idx, &pool, "hidden_norm.weight");
@@ -300,12 +337,68 @@ pub const Qwen4NativeDFlash2 = struct {
             const nw = norm_f32.asSlice(f32);
             for (nw) |*v| v.* *= target.output_multiplier;
         }
-        var selector_hp = try loadBf16Quantized(allocator, rt, &idx, &pool, "candidate_selector.hidden_projection.weight", dbits);
+
+        var selector_hp: NativeQ4 = .{};
         errdefer selector_hp.deinit(rt);
-        var predecessor_cb = try loadRawBuf(rt, &idx, &pool, "candidate_selector.predecessor_codebook");
+        var predecessor_cb: Buf = .{};
         errdefer rt.freeBuf(&predecessor_cb);
-        var successor_cb = try loadRawBuf(rt, &idx, &pool, "candidate_selector.successor_codebook");
+        var successor_cb: Buf = .{};
         errdefer rt.freeBuf(&successor_cb);
+
+        var ds_codebook: Buf = .{};
+        errdefer rt.freeBuf(&ds_codebook);
+        var ds_read_w: [5]Buf = .{ .{}, .{}, .{}, .{}, .{} };
+        errdefer for (&ds_read_w) |*b| rt.freeBuf(b);
+        var ds_write_w: [5]Buf = .{ .{}, .{}, .{}, .{}, .{} };
+        errdefer for (&ds_write_w) |*b| rt.freeBuf(b);
+        var ds_packed_w: Buf = .{};
+        errdefer rt.freeBuf(&ds_packed_w);
+        var ds_pg_pv_w: Buf = .{};
+        errdefer rt.freeBuf(&ds_pg_pv_w);
+        var ds_gate_bias_f32: Buf = .{};
+        errdefer rt.freeBuf(&ds_gate_bias_f32);
+
+        if (is_dspine) {
+            ds_codebook = try loadRawBuf(rt, &idx, &pool, "selected_prefix_bridge.codebook");
+            ds_gate_bias_f32 = try loadAsF32Buf(allocator, rt, &idx, &pool, "selected_prefix_bridge.gate.bias");
+            {
+                const early_info = idx.get("selected_prefix_bridge.early_read_weights") orelse return error.TensorNotFound;
+                const early_raw = try allocator.alloc(u8, @intCast(early_info.data_len));
+                defer allocator.free(early_raw);
+                try idx.preadInto(&pool, "selected_prefix_bridge.early_read_weights", early_raw);
+                const slice_bytes = early_raw.len / 4;
+                for (0..4) |li| {
+                    ds_read_w[li] = try rt.allocBuf(slice_bytes, false);
+                    @memcpy(ds_read_w[li].bytes(), early_raw[li * slice_bytes .. (li + 1) * slice_bytes]);
+                }
+                ds_read_w[4] = try loadRawBuf(rt, &idx, &pool, "selected_prefix_bridge.read_weight");
+            }
+            {
+                const fw_info = idx.get("selected_prefix_bridge.feature_write_weights") orelse return error.TensorNotFound;
+                const fw_raw = try allocator.alloc(u8, @intCast(fw_info.data_len));
+                defer allocator.free(fw_raw);
+                try idx.preadInto(&pool, "selected_prefix_bridge.feature_write_weights", fw_raw);
+                const slice_bytes = fw_raw.len / 5;
+                for (0..5) |li| {
+                    ds_write_w[li] = try rt.allocBuf(slice_bytes, false);
+                    @memcpy(ds_write_w[li].bytes(), fw_raw[li * slice_bytes .. (li + 1) * slice_bytes]);
+                }
+            }
+            const gw_info = idx.get("selected_prefix_bridge.gate.weight") orelse return error.TensorNotFound;
+            const part_bytes: usize = @intCast(gw_info.data_len);
+            ds_packed_w = try rt.allocBuf(3 * part_bytes, false);
+            ds_pg_pv_w = try rt.allocBuf(2 * part_bytes, false);
+            try idx.loadConcatAxis0Into(&pool, &.{
+                "selected_prefix_bridge.gate.weight",
+                "selected_prefix_bridge.predecessor_gate.weight",
+                "selected_prefix_bridge.prev.weight",
+            }, ds_packed_w.bytes());
+            @memcpy(ds_pg_pv_w.bytes(), ds_packed_w.bytes()[part_bytes .. 3 * part_bytes]);
+        } else {
+            selector_hp = try loadBf16Quantized(allocator, rt, &idx, &pool, "candidate_selector.hidden_projection.weight", dbits);
+            predecessor_cb = try loadRawBuf(rt, &idx, &pool, "candidate_selector.predecessor_codebook");
+            successor_cb = try loadRawBuf(rt, &idx, &pool, "candidate_selector.successor_codebook");
+        }
 
         var layers: [5]NativeDf2Layer = .{ .{}, .{}, .{}, .{}, .{} };
         errdefer for (&layers) |*l| l.deinit(rt);
@@ -318,6 +411,7 @@ pub const Qwen4NativeDFlash2 = struct {
                 pool: *FdPool,
                 li: usize,
                 bits: u8,
+                dspine: bool,
                 out: *NativeDf2Layer,
                 err: ?anyerror = null,
                 fn run(ctx: *@This()) void {
@@ -338,10 +432,12 @@ pub const Qwen4NativeDFlash2 = struct {
                     l.o_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.o_proj.weight", .{li}), ctx.bits);
                     l.q_norm_f32 = try loadAsF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_norm.weight", .{li}));
                     l.k_norm_f32 = try loadAsF32Buf(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_norm.weight", .{li}));
-                    l.attn_conv.base_kernel = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.attention_conv.base_kernel", .{li}));
-                    l.attn_conv.kernel_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.attention_conv.kernel_projection.weight", .{li}), ctx.bits);
-                    l.mlp_conv.base_kernel = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.base_kernel", .{li}));
-                    l.mlp_conv.kernel_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.kernel_projection.weight", .{li}), ctx.bits);
+                    if (!ctx.dspine) {
+                        l.attn_conv.base_kernel = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.attention_conv.base_kernel", .{li}));
+                        l.attn_conv.kernel_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.attention_conv.kernel_projection.weight", .{li}), ctx.bits);
+                        l.mlp_conv.base_kernel = try loadRawBuf(ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.base_kernel", .{li}));
+                        l.mlp_conv.kernel_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.kernel_projection.weight", .{li}), ctx.bits);
+                    }
                     l.gate_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.gate_proj.weight", .{li}), ctx.bits);
                     l.up_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.up_proj.weight", .{li}), ctx.bits);
                     l.down_proj = try loadBf16Quantized(ctx.alloc, ctx.rt, ctx.idx, ctx.pool, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.down_proj.weight", .{li}), ctx.bits);
@@ -351,7 +447,7 @@ pub const Qwen4NativeDFlash2 = struct {
             var lctxs: [5]LayerCtx = undefined;
             var lthreads: [5]?std.Thread = .{null} ** 5;
             for (0..5) |li| {
-                lctxs[li] = .{ .alloc = allocator, .rt = rt, .idx = &idx, .pool = &pool, .li = li, .bits = dbits, .out = &layers[li] };
+                lctxs[li] = .{ .alloc = allocator, .rt = rt, .idx = &idx, .pool = &pool, .li = li, .bits = dbits, .dspine = is_dspine, .out = &layers[li] };
                 if (li > 0) lthreads[li] = std.Thread.spawn(.{}, LayerCtx.run, .{&lctxs[li]}) catch null;
             }
             LayerCtx.run(&lctxs[0]);
@@ -361,7 +457,7 @@ pub const Qwen4NativeDFlash2 = struct {
             for (&lctxs) |*c| if (c.err) |e| return e;
         }
 
-        // Allocate 5-layer BF16 KV rings [nkv=2, cap=2048, hd=128]
+        // Allocate 5-layer BF16 KV rings [nkv, cap=2048, hd]
         const ring_bytes: usize = @as(usize, @intCast(cfg.num_key_value_heads)) * @as(usize, @intCast(RING_CAPACITY)) * @as(usize, @intCast(cfg.head_dim)) * 2;
         var ring_k: [5]Buf = .{ .{}, .{}, .{}, .{}, .{} };
         var ring_v: [5]Buf = .{ .{}, .{}, .{}, .{}, .{} };
@@ -376,6 +472,22 @@ pub const Qwen4NativeDFlash2 = struct {
 
         var layer_descs: [5]df2_nv.DFlash2LayerDesc = undefined;
         for (0..5) |li| layer_descs[li] = layers[li].toDesc();
+
+        var bdesc: df2_nv.DSpineBridgeDesc = std.mem.zeroes(df2_nv.DSpineBridgeDesc);
+        if (ds_cfg_opt) |dsc| {
+            bdesc = .{
+                .code_size = @intCast(dsc.code_size),
+                .rank = @intCast(dsc.rank),
+                .codebook = .{ .ptr = ds_codebook.constPtr(), .nbytes = ds_codebook.nbytes() },
+                .packed_w = .{ .ptr = ds_packed_w.constPtr(), .nbytes = ds_packed_w.nbytes() },
+                .pg_pv_w = .{ .ptr = ds_pg_pv_w.constPtr(), .nbytes = ds_pg_pv_w.nbytes() },
+                .gate_bias_f32 = .{ .ptr = ds_gate_bias_f32.constPtr(), .nbytes = ds_gate_bias_f32.nbytes() },
+            };
+            for (0..5) |li| {
+                bdesc.read_w[li] = .{ .ptr = ds_read_w[li].constPtr(), .nbytes = ds_read_w[li].nbytes() };
+                bdesc.write_w[li] = .{ .ptr = ds_write_w[li].constPtr(), .nbytes = ds_write_w[li].nbytes() };
+            }
+        }
 
         const desc: df2_nv.DFlash2ModelDesc = .{
             .num_layers = 5,
@@ -397,7 +509,7 @@ pub const Qwen4NativeDFlash2 = struct {
             .final_logit_softcap = if (cfg.final_logit_softcapping > 0) cfg.final_logit_softcapping else target.final_logit_softcap,
             .softcap_after = target.softcap_after,
             .draft_bits = @intCast(dbits),
-            .is_dspine = 0,
+            .is_dspine = if (is_dspine) 1 else 0,
             .embed_bf16 = target.embed_bf16,
             .embed_norm_bf16 = target.embed_norm_f32,
             .fc = toQ38Q4(&fc),
@@ -406,8 +518,8 @@ pub const Qwen4NativeDFlash2 = struct {
             .lm_head = target.lm_head,
             .selector_hp = toQ38Q4(&selector_hp),
             .layers = &layer_descs,
-            .shared_verify_eng = null,
-            .dspine_bridge = std.mem.zeroes(df2_nv.DSpineBridgeDesc),
+            .shared_verify_eng = target.shared_verify_eng,
+            .dspine_bridge = bdesc,
             .runtime = @ptrCast(rt.handle),
             .embed_scale = target.embed_scale,
             .embed_tied_q4 = if (target.embed_tied_q4) 1 else 0,
@@ -419,6 +531,7 @@ pub const Qwen4NativeDFlash2 = struct {
             .allocator = allocator,
             .rt = rt,
             .cfg = cfg,
+            .is_dspine = is_dspine,
             .eng = eng,
             .embed_bf16_owned = null,
             .fc = fc,
@@ -427,6 +540,12 @@ pub const Qwen4NativeDFlash2 = struct {
             .selector_hp = selector_hp,
             .predecessor_cb = predecessor_cb,
             .successor_cb = successor_cb,
+            .ds_codebook = ds_codebook,
+            .ds_read_w = ds_read_w,
+            .ds_write_w = ds_write_w,
+            .ds_packed_w = ds_packed_w,
+            .ds_pg_pv_w = ds_pg_pv_w,
+            .ds_gate_bias_f32 = ds_gate_bias_f32,
             .layers = layers,
             .ring_k = ring_k,
             .ring_v = ring_v,
@@ -446,6 +565,12 @@ pub const Qwen4NativeDFlash2 = struct {
         for (&self.ring_k) |*b| self.rt.freeBuf(b);
         for (&self.ring_v) |*b| self.rt.freeBuf(b);
         for (&self.layers) |*l| l.deinit(self.rt);
+        self.rt.freeBuf(&self.ds_gate_bias_f32);
+        self.rt.freeBuf(&self.ds_pg_pv_w);
+        self.rt.freeBuf(&self.ds_packed_w);
+        for (&self.ds_write_w) |*b| self.rt.freeBuf(b);
+        for (&self.ds_read_w) |*b| self.rt.freeBuf(b);
+        self.rt.freeBuf(&self.ds_codebook);
         self.rt.freeBuf(&self.successor_cb);
         self.rt.freeBuf(&self.predecessor_cb);
         self.selector_hp.deinit(self.rt);
@@ -684,6 +809,40 @@ pub const Qwen4NativeDFlash2 = struct {
         const views = self.ringViews();
         const ctx_len: i32 = @intCast(@min(self.ring_fed, @as(i64, RING_CAPACITY)));
         const v_split: i32 = if (self.use_subset) self.subset_split else 0;
+        if (self.is_dspine) {
+            const p_eff: usize = @min(max_nodes, @min(self.cfg.block_size - 1, 7));
+            var nout: df2_nv.DSpineDraftFrontOut = undefined;
+            const rc = df2_nv.dflash2_native_dspine_draft_front(
+                self.eng,
+                &block_ids,
+                @intCast(self.ring_fed),
+                ctx_len,
+                RING_CAPACITY,
+                v_split,
+                @intCast(p_eff),
+                &views,
+                &nout,
+            );
+            if (rc != 0) return error.DFlash2DraftFailed;
+            const tree = try draft_tree.selectTreeFromTableHost(
+                self.allocator,
+                p_eff,
+                16,
+                6,
+                &nout.cand_ids,
+                &nout.unary,
+                &nout.table,
+                anchor_pos,
+                p_eff,
+                max_children,
+                temperature,
+                seed,
+            );
+            self.last_q_raw = tree.q_raw;
+            self.last_cap = tree.cap;
+            self.last_draft_len = tree.tokens.len;
+            return tree;
+        }
         const p_u: usize = self.cfg.block_size - 1;
         const eff_max_nodes: usize = @min(max_nodes, p_u);
         var front: df2_nv.DFlash2DraftFrontOut = undefined;
@@ -781,6 +940,41 @@ pub const Qwen4NativeDFlash2 = struct {
         const views = self.ringViews();
         const ctx_len: i32 = @intCast(@min(self.ring_fed, @as(i64, RING_CAPACITY)));
         const v_split: i32 = if (self.use_subset) self.subset_split else 0;
+        if (self.is_dspine) {
+            const p_eff: usize = @min(max_nodes, @min(self.cfg.block_size - 1, 7));
+            var nout: df2_nv.DSpineDraftFrontOut = undefined;
+            const rc = df2_nv.dflash2_native_dspine_draft_front(
+                self.eng,
+                &block_ids,
+                @intCast(self.ring_fed),
+                ctx_len,
+                RING_CAPACITY,
+                v_split,
+                @intCast(p_eff),
+                &views,
+                &nout,
+            );
+            if (rc != 0) return error.DFlash2DraftFailed;
+            const res = try draft_tree.selectTreeRejectFromTableHost(
+                self.allocator,
+                p_eff,
+                16,
+                6,
+                &nout.cand_ids,
+                &nout.unary,
+                &nout.table,
+                anchor,
+                anchor_pos,
+                p_eff,
+                max_children,
+                temperature,
+                seed,
+            );
+            self.last_q_raw = res.tree.q_raw;
+            self.last_cap = res.tree.cap;
+            self.last_draft_len = res.tree.tokens.len;
+            return res;
+        }
         const p_u: usize = self.cfg.block_size - 1;
         const eff_max_nodes: usize = @min(max_nodes, p_u);
         var front: df2_nv.DFlash2DraftFrontOut = undefined;
@@ -984,6 +1178,55 @@ pub const Qwen4NativeDFlash2 = struct {
     ) !void {
         const B = active_slots.len;
         if (B == 0 or B > 4) return error.InvalidBatchSize;
+        if (self.is_dspine) {
+            const p_eff: usize = @min(max_nodes, @min(self.cfg.block_size - 1, 7));
+            for (0..B) |i| {
+                const slot = active_slots[i];
+                const anchor = anchors[i];
+                var b_ids: [8]u32 = .{self.cfg.mask_token_id} ** 8;
+                b_ids[0] = anchor;
+                const views = if (slot == 0) self.ringViews() else (try self.ensureExtraSlot(slot)).ringViews();
+                const fed: i64 = if (slot == 0) self.ring_fed else self.extra_rings[slot - 1].?.ring_fed;
+                const ctx_len: i32 = @intCast(@min(fed, @as(i64, RING_CAPACITY)));
+                const v_split: i32 = if (if (slot == 0) self.use_subset else self.extra_rings[slot - 1].?.use_subset) self.subset_split else 0;
+                var nout: df2_nv.DSpineDraftFrontOut = undefined;
+                const rc = df2_nv.dflash2_native_dspine_draft_front(
+                    self.eng,
+                    &b_ids,
+                    @intCast(fed),
+                    ctx_len,
+                    RING_CAPACITY,
+                    v_split,
+                    @intCast(p_eff),
+                    &views,
+                    &nout,
+                );
+                if (rc != 0) return error.DFlash2DraftFailed;
+                const pair_ch: usize = if (max_children_override > 0) max_children_override else if (fed < 2048) 4 else 2;
+                var tree = try draft_tree.selectTreeFromTableHost(
+                    self.allocator,
+                    p_eff,
+                    16,
+                    6,
+                    &nout.cand_ids,
+                    &nout.unary,
+                    &nout.table,
+                    fed,
+                    p_eff,
+                    pair_ch,
+                    0.0,
+                    0,
+                );
+                defer tree.deinit();
+                const n = @min(tree.tokens.len, 7);
+                for (0..n) |j| {
+                    out_toks[i][j] = tree.tokens[j];
+                    out_pars[i][j] = tree.parents[j];
+                }
+                out_lens[i] = n;
+            }
+            return;
+        }
 
         var block_ids: [4][16]u32 = undefined;
         var views: [4][5]df2_nv.DFlash2RingLayerView = undefined;
@@ -1098,6 +1341,73 @@ pub const Qwen4NativeDFlash2 = struct {
         const p_u: usize = self.cfg.block_size - 1;
         const min_per: usize = if (total_budget >= 4) 2 else 1;
         const max_per: usize = @min(p_u, @min(if (total_budget <= 6) @as(usize, 4) else @as(usize, 7), total_budget - min_per));
+        if (self.is_dspine) {
+            var b_ids: [2][8]u32 = undefined;
+            var views: [2][5]df2_nv.DFlash2RingLayerView = undefined;
+            var feds: [2]i64 = undefined;
+            var nouts: [2]df2_nv.DSpineDraftFrontOut = undefined;
+            var all_subset = self.subset_split > 0;
+            for (0..2) |i| {
+                const slot = slots[i];
+                b_ids[i] = .{self.cfg.mask_token_id} ** 8;
+                b_ids[i][0] = anchors[i];
+                if (slot == 0) {
+                    if (!self.use_subset) all_subset = false;
+                    views[i] = self.ringViews();
+                    feds[i] = self.ring_fed;
+                } else {
+                    const es = try self.ensureExtraSlot(slot);
+                    if (!es.use_subset) all_subset = false;
+                    views[i] = es.ringViews();
+                    feds[i] = es.ring_fed;
+                }
+            }
+            const v_split: i32 = if (all_subset) self.subset_split else 0;
+            const rc = df2_nv.dflash2_native_dspine_draft_front_pair(
+                self.eng,
+                &b_ids[0],
+                @intCast(feds[0]),
+                @intCast(@min(feds[0], @as(i64, RING_CAPACITY))),
+                RING_CAPACITY,
+                &views[0],
+                &nouts[0],
+                &b_ids[1],
+                @intCast(feds[1]),
+                @intCast(@min(feds[1], @as(i64, RING_CAPACITY))),
+                RING_CAPACITY,
+                &views[1],
+                &nouts[1],
+                v_split,
+                @intCast(max_per),
+            );
+            if (rc != 0) return error.DFlash2DraftFailed;
+            const pair_ch: usize = if (max_children_override > 0) max_children_override else if (@max(feds[0], feds[1]) < 2048) 4 else 2;
+            const per_budget = @max(min_per, @min(max_per, total_budget / 2));
+            for (0..2) |i| {
+                var tree = try draft_tree.selectTreeFromTableHost(
+                    self.allocator,
+                    max_per,
+                    16,
+                    6,
+                    &nouts[i].cand_ids,
+                    &nouts[i].unary,
+                    &nouts[i].table,
+                    feds[i],
+                    per_budget,
+                    pair_ch,
+                    temps[i],
+                    seeds[i],
+                );
+                defer tree.deinit();
+                const n = @min(tree.tokens.len, 7);
+                for (0..n) |j| {
+                    out_toks[i][j] = tree.tokens[j];
+                    out_pars[i][j] = tree.parents[j];
+                }
+                out_lens[i] = n;
+            }
+            return;
+        }
 
         var block_ids: [2][16]u32 = undefined;
         var views: [2][5]df2_nv.DFlash2RingLayerView = undefined;

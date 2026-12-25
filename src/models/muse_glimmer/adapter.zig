@@ -160,19 +160,22 @@ const MuseGlimmerNativeOnlyAdapter = struct {
             return false;
         }
         self.runner.spec.setMaxNodes(@min(depth, 7));
-        const dir_opt = spec_common.resolveDrafterDir(
+        const dir_opt = spec_common.resolvePreferredDrafterDir(
             self.allocator,
+            "DMLX_MUSE_DSPINE_DIR",
+            "muse-glimmer-1.5-30b-dspine",
+            "Muse-Glimmer-1.5-30B-DSpine",
             "DMLX_MUSE_DFLASH2_DIR",
             "muse-glimmer-1.5-30b-dflash2",
             "Muse-Glimmer-1.5-30B-assistant",
         ) catch |err| {
-            std.log.warn("[MuseGlimmer] DFlash2 dir resolution failed ({}); using Dual-SAM only", .{err});
+            std.log.warn("[MuseGlimmer] drafter dir resolution failed ({}); using Dual-SAM only", .{err});
             return true;
         };
         if (dir_opt) |dir| {
             defer self.allocator.free(dir);
             self.runner.enableDFlash2(dir, depth) catch |err| {
-                std.log.warn("[MuseGlimmer] Zero-MLX native DFlash2 init failed ({}); using Dual-SAM only", .{err});
+                std.log.warn("[MuseGlimmer] Zero-MLX native drafter init failed ({}); using Dual-SAM only", .{err});
             };
         }
         return true;

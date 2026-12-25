@@ -10,11 +10,13 @@ const generation = @import("../../generation.zig");
 const inkling2_vit_native = @import("../../vision/inkling2_vit_native.zig");
 const inkling2_preprocess = @import("../../vision/inkling2_preprocess.zig");
 const native_st = @import("../../native_loader/safetensors.zig");
+const spec_common = @import("../common/speculative_common.zig");
 const gpu_lock = @import("../../gpu_lock.zig");
 const native_runner_mod = @import("native_runner.zig");
 
 const pthread = @cImport(@cInclude("pthread.h"));
 const posix = @cImport(@cInclude("unistd.h"));
+const dspine_companion_dir = "Inkling-2-Mini-DSpine";
 const drafter_companion_dir = "Inkling-2-Mini-DFlash2";
 
 fn isDrafterDir(allocator: std.mem.Allocator, dir: []const u8) bool {
@@ -239,9 +241,24 @@ const Inkling2NativeOnlyAdapter = struct {
             self.runner.disableSpeculative();
             return false;
         }
+        const resolved = spec_common.resolvePreferredDrafterDir(
+            self.allocator,
+            "DMLX_INKLING2_DSPINE_DIR",
+            "inkling-2-mini-dspine",
+            dspine_companion_dir,
+            "DMLX_INKLING2_DFLASH2_DIR",
+            "inkling-2-mini-dflash2",
+            drafter_companion_dir,
+        ) catch null;
+        defer if (resolved) |p| self.allocator.free(p);
+
         const parent = std.fs.path.dirname(self.model_path) orelse ".";
-        const candidates = [_][]const u8{
+        const local_candidates = [_][]const u8{
             std.fs.path.join(self.allocator, &.{ self.model_path, "drafter" }) catch {
+                self.runner.disableSpeculative();
+                return false;
+            },
+            std.fs.path.join(self.allocator, &.{ parent, dspine_companion_dir }) catch {
                 self.runner.disableSpeculative();
                 return false;
             },
@@ -250,19 +267,16 @@ const Inkling2NativeOnlyAdapter = struct {
                 return false;
             },
         };
-        defer for (candidates) |p| self.allocator.free(p);
-        const found: ?[]const u8 = blk: {
-            for (candidates) |dir| {
-                if (isDrafterDir(self.allocator, dir)) break :blk dir;
+        defer for (local_candidates) |p| self.allocator.free(p);
+        const dir: []const u8 = if (resolved) |r| r else blk: {
+            for (local_candidates) |cand| {
+                if (isDrafterDir(self.allocator, cand)) break :blk cand;
             }
-            break :blk null;
-        };
-        const dir = found orelse {
             self.runner.disableSpeculative();
             return false;
         };
         self.runner.enableDFlash2(dir, depth) catch |err| {
-            std.log.warn("[inkling2] Zero-MLX native DFlash2 init failed ({}); staying in plain decode", .{err});
+            std.log.warn("[inkling2] Zero-MLX native drafter init failed ({}); staying in plain decode", .{err});
             self.runner.disableSpeculative();
             return false;
         };

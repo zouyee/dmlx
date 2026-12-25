@@ -135,6 +135,27 @@ pub fn resolveDrafterDir(
     return null;
 }
 
+/// Prefer a DSpine drafter over DFlash2 unless the caller explicitly set
+/// `dflash2_env` without setting `dspine_env`.
+pub fn resolvePreferredDrafterDir(
+    allocator: std.mem.Allocator,
+    dspine_env: [:0]const u8,
+    dspine_slug: []const u8,
+    dspine_legacy: []const u8,
+    dflash2_env: [:0]const u8,
+    dflash2_slug: []const u8,
+    dflash2_legacy: []const u8,
+) !?[]u8 {
+    const has_dspine_env = if (std.c.getenv(dspine_env.ptr)) |p| std.mem.span(p).len > 0 else false;
+    const has_dflash2_env = if (std.c.getenv(dflash2_env.ptr)) |p| std.mem.span(p).len > 0 else false;
+    if (has_dflash2_env and !has_dspine_env) {
+        if (try resolveDrafterDir(allocator, dflash2_env, dflash2_slug, dflash2_legacy)) |p| return p;
+        return resolveDrafterDir(allocator, dspine_env, dspine_slug, dspine_legacy);
+    }
+    if (try resolveDrafterDir(allocator, dspine_env, dspine_slug, dspine_legacy)) |p| return p;
+    return resolveDrafterDir(allocator, dflash2_env, dflash2_slug, dflash2_legacy);
+}
+
 test "speculative_common.selectVocabSplit: tier escalation and trail bypass" {
     try std.testing.expectEqual(vocab_split_fast, selectVocabSplit(100, &.{ 12, 4096 }));
     try std.testing.expectEqual(vocab_split_64k, selectVocabSplit(50000, &.{12}));

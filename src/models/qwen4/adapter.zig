@@ -63,19 +63,27 @@ const Qwen4NativeOnlyAdapter = struct {
             self.runner.disableSpeculative();
             return false;
         }
-        const dir_opt = spec_common.resolveDrafterDir(self.allocator, "DMLX_QWEN4_DFLASH2_DIR", "qwen4-35b-a3b-dflash2", "Qwen4-35B-A3B-Dflash2") catch |err| {
-            std.log.warn("[qwen4] Zero-MLX native DFlash2 dir resolution failed ({}); staying in plain decode", .{err});
+        const dir_opt = spec_common.resolvePreferredDrafterDir(
+            self.allocator,
+            "DMLX_QWEN4_DSPINE_DIR",
+            "qwen4-35b-a3b-dspine",
+            "Qwen4-35B-A3B-DSpine",
+            "DMLX_QWEN4_DFLASH2_DIR",
+            "qwen4-35b-a3b-dflash2",
+            "Qwen4-35B-A3B-Dflash2",
+        ) catch |err| {
+            std.log.warn("[qwen4] Zero-MLX native drafter dir resolution failed ({}); staying in plain decode", .{err});
             self.runner.disableSpeculative();
             return false;
         };
         const dir = dir_opt orelse {
-            std.log.warn("[qwen4] Zero-MLX native DFlash2 drafter not found; staying in plain decode", .{});
+            std.log.warn("[qwen4] Zero-MLX native DSpine/DFlash2 drafter not found; staying in plain decode", .{});
             self.runner.disableSpeculative();
             return false;
         };
         defer self.allocator.free(dir);
         self.runner.enableDFlash2(dir, depth) catch |err| {
-            std.log.warn("[qwen4] Zero-MLX native DFlash2 init failed ({}); staying in plain decode", .{err});
+            std.log.warn("[qwen4] Zero-MLX native drafter init failed ({}); staying in plain decode", .{err});
             self.runner.disableSpeculative();
             return false;
         };
