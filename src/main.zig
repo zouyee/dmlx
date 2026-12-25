@@ -62,7 +62,6 @@ const ServerCommand = struct {
     kv_strategy: root.server.KvStrategy = .paged_quantized,
     kv_quant: root.server.KvQuant = .q8,
     kv_quant_explicit: bool = false,
-    inkling_kv_bits: u8 = 8, // Inkling global-visit KV: 8 = 8-bit affine, 0 = BF16
     kv_tier: root.server.KvTier = .ram,
     kv_cold_dir: ?[]const u8 = null,
     prompt_cache_file: ?[]const u8 = null,
@@ -191,12 +190,6 @@ pub fn main(init: std.process.Init) !void {
             4 => .q4_gs32,
             else => .q8,
         };
-        const eff_inkling_kv_bits: u8 = if (cmd.kv_quant_explicit)
-            cmd.inkling_kv_bits
-        else if (kv_pol.bits == 16)
-            0
-        else
-            8;
 
         const server_config = root.server.ServerConfig{
             .model_path = resolved_model_path,
@@ -211,7 +204,6 @@ pub fn main(init: std.process.Init) !void {
             .kv_bits = eff_kv_bits,
             .kv_strategy = cmd.kv_strategy,
             .kv_quant = eff_kv_quant,
-            .inkling_kv_bits = eff_inkling_kv_bits,
             .kv_tier = cmd.kv_tier,
             .kv_cold_dir = cmd.kv_cold_dir,
             .prompt_cache_file = cmd.prompt_cache_file,
@@ -384,13 +376,10 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
             cmd.kv_bits = try std.fmt.parseInt(u8, value, 10);
             if (cmd.kv_bits == 16) {
                 cmd.kv_quant = .simple;
-                cmd.inkling_kv_bits = 0;
             } else if (cmd.kv_bits == 8) {
                 cmd.kv_quant = .q8;
-                cmd.inkling_kv_bits = 8;
             } else if (cmd.kv_bits == 4) {
                 cmd.kv_quant = .q4;
-                cmd.inkling_kv_bits = 8;
             } else {
                 return error.InvalidArgument;
             }
@@ -413,19 +402,15 @@ fn parseServerArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !Se
             if (std.mem.eql(u8, value, "simple") or std.mem.eql(u8, value, "off") or std.mem.eql(u8, value, "none")) {
                 cmd.kv_quant = .simple;
                 cmd.kv_bits = 16;
-                cmd.inkling_kv_bits = 0;
             } else if (std.mem.eql(u8, value, "8") or std.mem.eql(u8, value, "q8")) {
                 cmd.kv_quant = .q8;
                 cmd.kv_bits = 8;
-                cmd.inkling_kv_bits = 8;
             } else if (std.mem.eql(u8, value, "4") or std.mem.eql(u8, value, "q4")) {
                 cmd.kv_quant = .q4;
                 cmd.kv_bits = 4;
-                cmd.inkling_kv_bits = 8;
             } else if (std.mem.eql(u8, value, "q4_gs32") or std.mem.eql(u8, value, "q4_gs32_zpf16")) {
                 cmd.kv_quant = .q4_gs32;
                 cmd.kv_bits = 4;
-                cmd.inkling_kv_bits = 8;
             } else if (std.mem.eql(u8, value, "turbo")) {
                 std.log.err("--kv-quant turbo is not supported (no bit-packed fused attention kernel); use --kv-quant q4_gs32 or --kv-quant q8 instead", .{});
                 return error.InvalidArgument;

@@ -2698,7 +2698,15 @@ static void encode_pf_commit_conv(
     encode_pf_commit_conv_strided(enc, eng, cst, xin, C, 0u, C, S, has_state);
 }
 
-static void encode_visit_pf(
+static void ink2_drain_queue(Ink2NativeEngineImpl *eng) {
+    if (eng && eng->queue) {
+        id<MTLCommandBuffer> barrier = [eng->queue commandBuffer];
+        [barrier commit];
+        [barrier waitUntilCompleted];
+    }
+}
+
+static int encode_visit_pf(
     id<MTLComputeCommandEncoder> *enc_p,
     id<MTLCommandBuffer> *cb_p,
     Ink2NativeEngineImpl *eng,
@@ -2865,9 +2873,16 @@ static void encode_visit_pf(
         // Kick qrg [6552, 2304] on ANE; GPU computes k/v_proj + sconv concurrently!
         id<MTLCommandBuffer> cb = *cb_p;
         [enc endEncoding];
-        qwen4_ane_pack_buf_f16(eng->ane_qrg, 0, (__bridge void *)eng->pf_qkv_in, (size_t)q_in_off, S, (__bridge void *)cb);
+        *enc_p = nil;
+        if (qwen4_ane_pack_buf_f16(eng->ane_qrg, 0, (__bridge void *)eng->pf_qkv_in, (size_t)q_in_off, S, (__bridge void *)cb) != 0) {
+            ink2_drain_queue(eng);
+            return -1;
+        }
         [cb commit];
-        qwen4_ane_queue(eng->ane_qrg, 0, ane_set, S);
+        if (qwen4_ane_queue(eng->ane_qrg, 0, ane_set, S) != 0) {
+            ink2_drain_queue(eng);
+            return -1;
+        }
         cb = [eng->queue commandBufferWithUnretainedReferences];
         *cb_p = cb;
         enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -3161,9 +3176,16 @@ static void encode_visit_pf(
     if (use_ane_out) {
         id<MTLCommandBuffer> cb = *cb_p;
         [enc endEncoding];
-        qwen4_ane_pack_buf_f16(eng->ane_out, 0, (__bridge void *)eng->pf_attn_gated_h, 0, S, (__bridge void *)cb);
+        *enc_p = nil;
+        if (qwen4_ane_pack_buf_f16(eng->ane_out, 0, (__bridge void *)eng->pf_attn_gated_h, 0, S, (__bridge void *)cb) != 0) {
+            ink2_drain_queue(eng);
+            return -1;
+        }
         [cb commit];
-        qwen4_ane_queue(eng->ane_out, 0, ane_set, S);
+        if (qwen4_ane_queue(eng->ane_out, 0, ane_set, S) != 0) {
+            ink2_drain_queue(eng);
+            return -1;
+        }
         cb = [eng->queue commandBufferWithUnretainedReferences];
         *cb_p = cb;
         enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -3202,7 +3224,7 @@ static void encode_visit_pf(
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
     if (prefix_only_last) {
-        return;
+        return 0;
     }
     if (new_block) {
         encode_copy_f32(enc, eng, eng->pf_normed_res, 0,
@@ -3543,6 +3565,7 @@ static void encode_visit_pf(
         encode_pf_commit_conv(enc, eng, cst3, eng->pf_conv_in[3], H, S, has_st3);
     }
     if (prof->enabled) { prof->ms_post_mlp += prof_sync_ms(eng->queue, cb_p, enc_p, prof->tb); enc = *enc_p; }
+    return 0;
 }
 
 int inkling2_native_prefill_chunk(
@@ -3648,8 +3671,14 @@ int inkling2_native_prefill_chunk(
             const bool prep_out = (eng->ane_out != NULL && !qwen4_ane_failed(eng->ane_out));
             if (prep_qrg || prep_out) {
                 [enc endEncoding];
-                if (prep_qrg) qwen4_ane_prepare(eng->ane_qrg, 0, 0, (__bridge void *)cb);
-                if (prep_out) qwen4_ane_prepare(eng->ane_out, 0, 0, (__bridge void *)cb);
+                if (prep_qrg && qwen4_ane_prepare(eng->ane_qrg, 0, 0, (__bridge void *)cb) != 0) {
+                    ink2_drain_queue(eng);
+                    return -1;
+                }
+                if (prep_out && qwen4_ane_prepare(eng->ane_out, 0, 0, (__bridge void *)cb) != 0) {
+                    ink2_drain_queue(eng);
+                    return -1;
+                }
                 enc = [cb computeCommandEncoder];
             }
         }
@@ -3657,7 +3686,9 @@ int inkling2_native_prefill_chunk(
         // 2. Prelude
         int32_t n_blocks = 0;
         for (int32_t phys = 0; phys < eng->core_start; ++phys) {
-            encode_visit_pf(&enc, &cb, eng, phys, phys, 0, eng->pf_messages, nil, -1, 0, NULL, &n_blocks, S, in, &prof);
+            if (encode_visit_pf(&enc, &cb, eng, phys, phys, 0, eng->pf_messages, nil, -1, 0, NULL, &n_blocks, S, in, &prof) != 0) {
+                return -1;
+            }
             maybe_encode_tap_pf(enc, eng, eng->pf_h, phys, S, in->capture_taps);
         }
 
@@ -3689,9 +3720,11 @@ int inkling2_native_prefill_chunk(
                 }
                 int did_pf = 0;
                 const int32_t nxt_phys = (pass > 0 && phys + 1 < eng->core_end) ? (phys + 1) : -1;
-                encode_visit_pf(&enc, &cb, eng, phys, logical, pass > 0 ? 1 : 0,
-                                cur_msg, nxt_phys >= 0 ? nxt_msg : nil, nxt_phys, bank_n_blocks, &did_pf,
-                                &n_blocks, S, in, &prof);
+                if (encode_visit_pf(&enc, &cb, eng, phys, logical, pass > 0 ? 1 : 0,
+                                    cur_msg, nxt_phys >= 0 ? nxt_msg : nil, nxt_phys, bank_n_blocks, &did_pf,
+                                    &n_blocks, S, in, &prof) != 0) {
+                    return -1;
+                }
                 maybe_encode_tap_pf(enc, eng, eng->pf_h, logical, S, in->capture_taps);
                 msg_prefetched = did_pf;
                 if (did_pf) msg_slot ^= 1;
@@ -3718,7 +3751,9 @@ int inkling2_native_prefill_chunk(
 
         // 4. Postlude
         for (int32_t phys = eng->core_end; phys < eng->num_physical_layers; ++phys) {
-            encode_visit_pf(&enc, &cb, eng, phys, logical, 0, eng->pf_messages, nil, -1, 0, NULL, &n_blocks, S, in, &prof);
+            if (encode_visit_pf(&enc, &cb, eng, phys, logical, 0, eng->pf_messages, nil, -1, 0, NULL, &n_blocks, S, in, &prof) != 0) {
+                return -1;
+            }
             maybe_encode_tap_pf(enc, eng, eng->pf_h, logical, S, in->capture_taps);
             logical++;
         }
@@ -3768,6 +3803,12 @@ int inkling2_native_prefill_chunk(
         [enc endEncoding];
         uint64_t t_end0 = mach_absolute_time();
         if (dmlx_commit_and_wait(cb, "inkling2_prefill") != 0) return -1;
+        if (S >= Q4_ANE_MIN_ROWS && S <= Q4_ANE_MAX_ROWS && eng->p_ane_unpack_bf16 != nil) {
+            if ((eng->ane_qrg != NULL && qwen4_ane_failed(eng->ane_qrg)) ||
+                (eng->ane_out != NULL && qwen4_ane_failed(eng->ane_out))) {
+                return -1;
+            }
+        }
 
         uint64_t t1 = mach_absolute_time();
         double ms = (double)(t1 - t0) * (double)tb.numer / (double)tb.denom / 1e6;

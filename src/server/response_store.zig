@@ -13,24 +13,20 @@
 /// repo pattern, cf. model_registry.zig): the store is written from HTTP
 /// connection fibers when a response completes.
 const std = @import("std");
-const pthread = @cImport(@cInclude("pthread.h"));
 
 pub const max_entries: usize = 256;
 
 pub const ResponseStore = struct {
     allocator: std.mem.Allocator,
-    mu: pthread.pthread_mutex_t,
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     map: std.StringHashMap([]u8),
     /// Insertion order of ids (oldest first) for FIFO eviction. Entries
     /// reference the same owned id copies as `map` keys.
     order: std.ArrayList([]u8),
 
     pub fn init(allocator: std.mem.Allocator) ResponseStore {
-        var mu: pthread.pthread_mutex_t = undefined;
-        _ = pthread.pthread_mutex_init(&mu, null);
         return .{
             .allocator = allocator,
-            .mu = mu,
             .map = std.StringHashMap([]u8).init(allocator),
             .order = std.ArrayList([]u8).empty,
         };
@@ -44,14 +40,14 @@ pub const ResponseStore = struct {
         }
         self.map.deinit();
         self.order.deinit(self.allocator);
-        _ = pthread.pthread_mutex_destroy(&self.mu);
+        _ = std.c.pthread_mutex_destroy(&self.mu);
     }
 
     /// Insert or replace the object for `id`, evicting oldest entries past
     /// the cap. Both slices are copied.
     pub fn put(self: *ResponseStore, id: []const u8, body: []const u8) !void {
-        _ = pthread.pthread_mutex_lock(&self.mu);
-        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
 
         const id_copy = try self.allocator.dupe(u8, id);
         errdefer self.allocator.free(id_copy);
@@ -82,16 +78,16 @@ pub const ResponseStore = struct {
 
     /// Fetch a COPY of the stored object (caller frees), or null.
     pub fn get(self: *ResponseStore, allocator: std.mem.Allocator, id: []const u8) !?[]u8 {
-        _ = pthread.pthread_mutex_lock(&self.mu);
-        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
         const body = self.map.get(id) orelse return null;
         return try allocator.dupe(u8, body);
     }
 
     /// Remove `id`; returns true when it existed.
     pub fn remove(self: *ResponseStore, id: []const u8) bool {
-        _ = pthread.pthread_mutex_lock(&self.mu);
-        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
         const kv = self.map.fetchRemove(id) orelse return false;
         for (self.order.items, 0..) |oid, i| {
             if (oid.ptr == kv.key.ptr) {
@@ -105,8 +101,8 @@ pub const ResponseStore = struct {
     }
 
     pub fn len(self: *ResponseStore) usize {
-        _ = pthread.pthread_mutex_lock(&self.mu);
-        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
         return self.map.count();
     }
 };

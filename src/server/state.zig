@@ -226,6 +226,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         std.log.info("Native packed experts validated before tokenizer/model load: {s}", .{packed_dir});
     }
     const model_name = try allocator.dupe(u8, arch_name);
+    errdefer allocator.free(model_name);
 
     // 3. Load tokenizer (shared between native and MLX paths)
     const tokenizer_path = try std.fs.path.join(allocator, &[_][]const u8{ config.model_path, "tokenizer.json" });
@@ -234,6 +235,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
     const tokenizer_backend = try allocator.create(root.tokenizer.BpeTokenizer);
     errdefer allocator.destroy(tokenizer_backend);
     tokenizer_backend.* = root.tokenizer.BpeTokenizer.init(allocator);
+    errdefer tokenizer_backend.deinit();
     tokenizer_backend.loadFromFile(io, tokenizer_path) catch |err| {
         std.log.err("Cannot load tokenizer {s}: {}", .{ tokenizer_path, err });
         return err;
@@ -330,6 +332,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         std.log.err("Cannot load {s} weights from {s}: {}", .{ arch_name, config.model_path, err });
         return err;
     };
+    errdefer vtable.deinit(vtable.ptr, allocator);
 
     const mc = vtable.config;
     const model_max_pos: usize = if (mc.max_position_embeddings > 0) mc.max_position_embeddings else 131_072;

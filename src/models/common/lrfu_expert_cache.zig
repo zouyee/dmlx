@@ -193,8 +193,17 @@ pub const LrfuExpertCache = struct {
         for (expert_ids, 0..) |eid, i| {
             if (is_hit[i]) continue;
             const new_key = ExpertKey{ .layer_idx = @intCast(layer_idx), .expert_id = eid };
-            // Guard against duplicate expert IDs within the same layer call.
             if (self.map.get(new_key)) |existing_slot| {
+                // Allow duplicate expert IDs already scheduled in this batch, but reject
+                // external unready prefetch slots that were not completed first.
+                var in_this_batch = false;
+                for (plan.missing_slots[0..plan.missing_count]) |ms| {
+                    if (ms == existing_slot) {
+                        in_this_batch = true;
+                        break;
+                    }
+                }
+                if (!in_this_batch and !self.slots[existing_slot].ready) return error.UnreadyPrefetchSlot;
                 plan.slot_for_expert[i] = existing_slot;
                 continue;
             }

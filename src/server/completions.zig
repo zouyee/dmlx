@@ -141,6 +141,10 @@ pub fn parseRequest(allocator: std.mem.Allocator, body: []const u8) !ParseOutcom
             .null => {},
             else => return invalidRequest(allocator, "invalid_temperature", "'temperature' must be a number"),
         }
+        if (temperature) |t| {
+            if (!std.math.isFinite(t) or t < 0.0)
+                return invalidRequest(allocator, "invalid_temperature", "'temperature' must be a finite number >= 0");
+        }
     }
 
     var top_p: ?f32 = null;

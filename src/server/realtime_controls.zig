@@ -52,7 +52,10 @@ pub const ActionStuckBreaker = struct {
 
     /// Downsample an RGB24 image (`src_w x src_h x 3`) into a `128x80` luma thumbnail.
     pub fn makeThumbFromRgb(rgb: []const u8, src_w: usize, src_h: usize) ![thumb_pixels]u8 {
-        if (src_w == 0 or src_h == 0 or rgb.len < src_w * src_h * 3) return error.InvalidFrame;
+        if (src_w == 0 or src_h == 0) return error.InvalidFrame;
+        const pixels = std.math.mul(usize, src_w, src_h) catch return error.InvalidFrame;
+        const needed = std.math.mul(usize, pixels, 3) catch return error.InvalidFrame;
+        if (rgb.len < needed) return error.InvalidFrame;
         var out: [thumb_pixels]u8 = undefined;
         for (0..thumb_h) |ty| {
             const sy = (ty * src_h) / thumb_h;

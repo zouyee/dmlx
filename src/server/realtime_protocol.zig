@@ -302,8 +302,12 @@ fn parseResponseOverrides(allocator: std.mem.Allocator, root_obj: std.json.Objec
     }
     if (obj.get("temperature")) |v| {
         switch (v) {
-            .float => |f| out.temperature = @floatCast(@max(0.0, f)),
-            .integer => |n| out.temperature = @floatFromInt(@max(0, n)),
+            .float => |f| {
+                if (std.math.isFinite(f) and f >= 0.0 and f <= 2.0) out.temperature = @floatCast(f);
+            },
+            .integer => |n| {
+                if (n >= 0 and n <= 2) out.temperature = @floatFromInt(n);
+            },
             else => {},
         }
     }
@@ -347,14 +351,20 @@ fn parseSessionUpdate(allocator: std.mem.Allocator, root_obj: std.json.ObjectMap
     }
     if (obj.get("temperature")) |v| {
         switch (v) {
-            .float => |f| out.temperature = @floatCast(@max(0.0, f)),
-            .integer => |n| out.temperature = @floatFromInt(@max(0, n)),
+            .float => |f| {
+                if (std.math.isFinite(f) and f >= 0.0 and f <= 2.0) out.temperature = @floatCast(f);
+            },
+            .integer => |n| {
+                if (n >= 0 and n <= 2) out.temperature = @floatFromInt(n);
+            },
             else => {},
         }
     }
     if (obj.get("top_p")) |v| {
         switch (v) {
-            .float => |f| out.top_p = @floatCast(std.math.clamp(f, 0.01, 1.0)),
+            .float => |f| {
+                if (std.math.isFinite(f)) out.top_p = @floatCast(std.math.clamp(f, 0.01, 1.0));
+            },
             .integer => |n| out.top_p = if (n >= 1) 1.0 else 0.5,
             else => {},
         }

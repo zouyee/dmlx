@@ -20,7 +20,6 @@ test {
     _ = @import("metal_infer/metal_lmhead.zig");
     _ = @import("metal_infer/gemma4_verify.zig");
     _ = @import("metal_infer/ane_split.zig");
-    _ = @import("metal_infer/gpu_keepalive.zig");
     _ = @import("models/gemma4/config.zig");
     _ = @import("models/gemma4/vision_native.zig");
     _ = @import("models/gemma4/native_runner.zig");

@@ -221,7 +221,11 @@ pub fn parseWav(wav_bytes: []const u8) ?PcmInfo {
             have_fmt = true;
         } else if (std.mem.eql(u8, tag, "data")) {
             const pcm = wav_bytes[body_start..body_end];
-            const bps: f64 = @floatFromInt(@max(@as(u32, 1), sample_rate * @as(u32, @max(channels, 1)) * @as(u32, @max(bits_per_sample / 8, 1))));
+            const bps_u64 = @max(
+                @as(u64, 1),
+                @as(u64, sample_rate) * @as(u64, @max(channels, 1)) * @as(u64, @max(bits_per_sample / 8, 1)),
+            );
+            const bps: f64 = @floatFromInt(bps_u64);
             return .{
                 .pcm = pcm,
                 .sample_rate = sample_rate,

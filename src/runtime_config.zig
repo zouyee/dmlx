@@ -325,13 +325,6 @@ pub fn qsaTopkTokens(model_default: usize) usize {
     return std.math.clamp(fallback, 256, 2048) & ~@as(usize, 3);
 }
 
-/// Optional lightweight GPU keepalive for SSD streaming I/O gaps (`DMLX_GPU_KEEPALIVE=1`).
-/// Always disabled on resident RAM paths; opt-in via `DMLX_GPU_KEEPALIVE=1` on SSD streaming.
-pub fn gpuKeepaliveEnabled() bool {
-    const val = envStr("DMLX_GPU_KEEPALIVE") orelse return false;
-    return !std.mem.eql(u8, val, "0") and !std.mem.eql(u8, val, "false");
-}
-
 // ------------------------------------------------------------------
 // Audio & Realtime policies
 // ------------------------------------------------------------------

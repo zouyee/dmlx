@@ -230,19 +230,21 @@ pub const AudioTowerNative = struct {
         for (0..cfg.encoder_layers) |li| {
             const ln1_name = try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn_layer_norm.weight", .{li});
             const ln1_info = idx.get(ln1_name) orelse return error.MissingTensor;
-            layers[li] = .{
+            var blk = NativeAudioLayer{
                 .ln_is_bf16 = (ln1_info.dtype == .BF16),
-                .ln1_w = try loadRaw(rt, idx, pool, ln1_name),
-                .ln1_b = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn_layer_norm.bias", .{li})),
-                .q_proj = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.q_proj", .{li}), true),
-                .k_proj = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.k_proj", .{li}), true),
-                .v_proj = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.v_proj", .{li}), true),
-                .out_proj = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.out_proj", .{li}), true),
-                .ln2_w = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.final_layer_norm.weight", .{li})),
-                .ln2_b = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.final_layer_norm.bias", .{li})),
-                .fc1 = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.fc1", .{li}), true),
-                .fc2 = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.fc2", .{li}), true),
             };
+            errdefer blk.deinit(rt);
+            blk.ln1_w = try loadRaw(rt, idx, pool, ln1_name);
+            blk.ln1_b = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn_layer_norm.bias", .{li}));
+            blk.q_proj = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.q_proj", .{li}), true);
+            blk.k_proj = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.k_proj", .{li}), true);
+            blk.v_proj = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.v_proj", .{li}), true);
+            blk.out_proj = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.self_attn.out_proj", .{li}), true);
+            blk.ln2_w = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.final_layer_norm.weight", .{li}));
+            blk.ln2_b = try loadRaw(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.final_layer_norm.bias", .{li}));
+            blk.fc1 = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.fc1", .{li}), true);
+            blk.fc2 = try NativeLinear.load(rt, idx, pool, try std.fmt.bufPrint(&b, "thinker.audio_tower.layers.{d}.fc2", .{li}), true);
+            layers[li] = blk;
         }
 
         self.* = .{

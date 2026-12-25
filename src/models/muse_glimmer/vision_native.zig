@@ -190,17 +190,19 @@ pub const MuseGlimmerVisionNative = struct {
         var sbuf: [192]u8 = undefined;
         for (0..cfg.vision.num_hidden_layers) |li| {
             const lp = try std.fmt.bufPrint(&lbuf, "vision_tower.layers.{d}", .{li});
-            layers[li] = .{
+            var blk = NativeMuseVisBlock{
                 .is_full_attention = cfg.vision.isFullAttention(li),
-                .norm1 = try NativeLN.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.norm1", .{lp})),
-                .norm2 = try NativeLN.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.norm2", .{lp})),
-                .q_proj = try NativeLinear.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.attn.q_proj", .{lp}), true),
-                .k_proj = try NativeLinear.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.attn.k_proj", .{lp}), true),
-                .v_proj = try NativeLinear.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.attn.v_proj", .{lp}), true),
-                .proj = try NativeLinear.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.attn.proj", .{lp}), true),
-                .fc1 = try NativeLinear.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.mlp.fc1", .{lp}), true),
-                .fc2 = try NativeLinear.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.mlp.fc2", .{lp}), true),
             };
+            errdefer blk.deinit(rt);
+            blk.norm1 = try NativeLN.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.norm1", .{lp}));
+            blk.norm2 = try NativeLN.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.norm2", .{lp}));
+            blk.q_proj = try NativeLinear.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.attn.q_proj", .{lp}), true);
+            blk.k_proj = try NativeLinear.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.attn.k_proj", .{lp}), true);
+            blk.v_proj = try NativeLinear.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.attn.v_proj", .{lp}), true);
+            blk.proj = try NativeLinear.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.attn.proj", .{lp}), true);
+            blk.fc1 = try NativeLinear.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.mlp.fc1", .{lp}), true);
+            blk.fc2 = try NativeLinear.load(rt, idx, pool, prefix, try std.fmt.bufPrint(&sbuf, "{s}.mlp.fc2", .{lp}), true);
+            layers[li] = blk;
         }
 
         var ln_post = try NativeLN.load(rt, idx, pool, prefix, "vision_tower.ln_post");

@@ -298,7 +298,8 @@ pub const NativeCalibration = struct {
     pub fn saveToFile(self: *NativeCalibration, path: []const u8) void {
         ensureParentDir(path);
         var tmp_buf: [512]u8 = undefined;
-        const tmp_path = std.fmt.bufPrintZ(&tmp_buf, "{s}.tmp", .{path}) catch return;
+        const pid = std.c.getpid();
+        const tmp_path = std.fmt.bufPrintZ(&tmp_buf, "{s}.{d}.tmp", .{ path, pid }) catch return;
         var path_z_buf: [512]u8 = undefined;
         const path_z = std.fmt.bufPrintZ(&path_z_buf, "{s}", .{path}) catch return;
 

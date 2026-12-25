@@ -428,21 +428,22 @@ pub const Gemma4VisionNative = struct {
         var sbuf: [256]u8 = undefined;
         for (0..cfg.vision.num_hidden_layers) |li| {
             const lp = try std.fmt.bufPrint(&lbuf, "vision_tower.encoder.layers.{d}", .{li});
-            layers[li] = .{
-                .input_ln = try NativeNorm.load(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.input_layernorm.weight", .{ prefix, lp })),
-                .post_attn_ln = try NativeNorm.load(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.post_attention_layernorm.weight", .{ prefix, lp })),
-                .pre_ffn_ln = try NativeNorm.load(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.pre_feedforward_layernorm.weight", .{ prefix, lp })),
-                .post_ffn_ln = try NativeNorm.load(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.post_feedforward_layernorm.weight", .{ prefix, lp })),
-                .q_norm = try NativeNorm.load(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.self_attn.q_norm.weight", .{ prefix, lp })),
-                .k_norm = try NativeNorm.load(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.self_attn.k_norm.weight", .{ prefix, lp })),
-                .q_proj = try loadClipOrPlainLinear(allocator, rt, idx, pool, prefix, lp, "self_attn.q_proj", gs),
-                .k_proj = try loadClipOrPlainLinear(allocator, rt, idx, pool, prefix, lp, "self_attn.k_proj", gs),
-                .v_proj = try loadClipOrPlainLinear(allocator, rt, idx, pool, prefix, lp, "self_attn.v_proj", gs),
-                .o_proj = try loadClipOrPlainLinear(allocator, rt, idx, pool, prefix, lp, "self_attn.o_proj", gs),
-                .gate_proj = try loadClipOrPlainLinear(allocator, rt, idx, pool, prefix, lp, "mlp.gate_proj", gs),
-                .up_proj = try loadClipOrPlainLinear(allocator, rt, idx, pool, prefix, lp, "mlp.up_proj", gs),
-                .down_proj = try loadClipOrPlainLinear(allocator, rt, idx, pool, prefix, lp, "mlp.down_proj", gs),
-            };
+            var blk = Gemma4VisBlock{};
+            errdefer blk.deinit(rt);
+            blk.input_ln = try NativeNorm.load(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.input_layernorm.weight", .{ prefix, lp }));
+            blk.post_attn_ln = try NativeNorm.load(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.post_attention_layernorm.weight", .{ prefix, lp }));
+            blk.pre_ffn_ln = try NativeNorm.load(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.pre_feedforward_layernorm.weight", .{ prefix, lp }));
+            blk.post_ffn_ln = try NativeNorm.load(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.post_feedforward_layernorm.weight", .{ prefix, lp }));
+            blk.q_norm = try NativeNorm.load(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.self_attn.q_norm.weight", .{ prefix, lp }));
+            blk.k_norm = try NativeNorm.load(rt, idx, pool, try std.fmt.bufPrint(&sbuf, "{s}{s}.self_attn.k_norm.weight", .{ prefix, lp }));
+            blk.q_proj = try loadClipOrPlainLinear(allocator, rt, idx, pool, prefix, lp, "self_attn.q_proj", gs);
+            blk.k_proj = try loadClipOrPlainLinear(allocator, rt, idx, pool, prefix, lp, "self_attn.k_proj", gs);
+            blk.v_proj = try loadClipOrPlainLinear(allocator, rt, idx, pool, prefix, lp, "self_attn.v_proj", gs);
+            blk.o_proj = try loadClipOrPlainLinear(allocator, rt, idx, pool, prefix, lp, "self_attn.o_proj", gs);
+            blk.gate_proj = try loadClipOrPlainLinear(allocator, rt, idx, pool, prefix, lp, "mlp.gate_proj", gs);
+            blk.up_proj = try loadClipOrPlainLinear(allocator, rt, idx, pool, prefix, lp, "mlp.up_proj", gs);
+            blk.down_proj = try loadClipOrPlainLinear(allocator, rt, idx, pool, prefix, lp, "mlp.down_proj", gs);
+            layers[li] = blk;
         }
 
         var std_bias_f32: ?[]f32 = null;

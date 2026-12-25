@@ -314,6 +314,7 @@ struct DmlxVitAneMlp {
     const void *cached_b1_ptr;
     const void *cached_w2_ptr;
     int cached_w1_is_bf16;
+    int cached_b1_is_bf16;
     int cached_w2_is_bf16;
     pthread_mutex_t mu;
     int mu_inited;
@@ -524,7 +525,8 @@ int dmlx_vit_ane_mlp_f32(
             s->cached_w1_ptr = w1_raw;
             s->cached_w1_is_bf16 = w1_is_bf16;
         }
-        if (s->cached_b1_ptr != b1_opt || s->cached_w1_is_bf16 != w1_is_bf16) {
+        const void *b1_key = b1_opt ? b1_opt : (const void *)1;
+        if (s->cached_b1_ptr != b1_key || s->cached_b1_is_bf16 != w1_is_bf16) {
             IOSurfaceLock(s->b1_surf.ref, 0, NULL);
             uint16_t *b_dst = (uint16_t *)IOSurfaceGetBaseAddress(s->b1_surf.ref);
             const size_t b_stride = s->b1_surf.stride / 2;
@@ -538,7 +540,8 @@ int dmlx_vit_ane_mlp_f32(
                 for (uint32_t i = 0; i < I; ++i) b_dst[(size_t)i * b_stride] = f32_to_f16(bf[i]);
             }
             IOSurfaceUnlock(s->b1_surf.ref, 0, NULL);
-            s->cached_b1_ptr = b1_opt ? b1_opt : (const void *)1;
+            s->cached_b1_ptr = b1_key;
+            s->cached_b1_is_bf16 = w1_is_bf16;
         }
         if (s->cached_w2_ptr != w2_raw || s->cached_w2_is_bf16 != w2_is_bf16) {
             vit_pack_mat_to_surf(&s->w2_surf, w2_raw, w2_is_bf16, H, I);

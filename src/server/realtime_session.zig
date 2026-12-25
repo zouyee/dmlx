@@ -125,11 +125,16 @@ pub const RealtimeSession = struct {
     stats: SessionStats = .{},
 
     pub fn init(allocator: std.mem.Allocator) !RealtimeSession {
+        const instructions = try allocator.dupe(u8, "You are a real-time macOS desktop assistant. Respond concisely with structured JSON actions.");
+        errdefer allocator.free(instructions);
+        const reasoning_effort = try allocator.dupe(u8, "none");
+        errdefer allocator.free(reasoning_effort);
+        const voice = try allocator.dupe(u8, "alloy");
         return .{
             .allocator = allocator,
-            .instructions = try allocator.dupe(u8, "You are a real-time macOS desktop assistant. Respond concisely with structured JSON actions."),
-            .reasoning_effort = try allocator.dupe(u8, "none"),
-            .voice = try allocator.dupe(u8, "alloy"),
+            .instructions = instructions,
+            .reasoning_effort = reasoning_effort,
+            .voice = voice,
         };
     }
 
@@ -392,7 +397,12 @@ pub const RealtimeSession = struct {
     pub fn recordAction(self: *RealtimeSession, text: []const u8) void {
         const trimmed = std.mem.trim(u8, text, " \t\r\n");
         if (trimmed.len == 0) return;
-        const copy = self.allocator.dupe(u8, trimmed[0..@min(trimmed.len, 240)]) catch return;
+        var cut = @min(trimmed.len, 240);
+        if (cut < trimmed.len) {
+            while (cut > 0 and (trimmed[cut] & 0xC0) == 0x80) cut -= 1;
+        }
+        if (cut == 0) return;
+        const copy = self.allocator.dupe(u8, trimmed[0..cut]) catch return;
         if (self.recent_actions.items.len >= max_recent_actions) {
             self.allocator.free(self.recent_actions.orderedRemove(0));
         }

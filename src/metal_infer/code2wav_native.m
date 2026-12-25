@@ -629,7 +629,12 @@ static void release_stage(C2WStage *stage) {
 void c2w_native_destroy(C2WNativeEngine *eng) {
     if (!eng) return;
     @autoreleasepool {
-        if (@available(macOS 15.0, *)) dmlx_destroy_residency_set(eng->queue, eng->rset);
+        if (@available(macOS 15.0, *)) {
+            if (eng->rset) {
+                dmlx_destroy_residency_set(eng->queue, eng->rset);
+                eng->rset = nil;
+            }
+        }
         release_q4(&eng->code_embedding);
         for (int i = 0; i < 8; ++i) {
             eng->layers[i].input_ln.buf = nil;
@@ -694,6 +699,19 @@ void c2w_native_destroy(C2WNativeEngine *eng) {
         eng->final_snake = nil;
         eng->final_bf16 = nil;
         eng->pcm = nil;
+        eng->p_embed = nil;
+        eng->p_rmsnorm = nil;
+        eng->p_rope = nil;
+        eng->p_attention = nil;
+        eng->p_q4 = nil;
+        eng->p_conv = nil;
+        eng->p_depthwise = nil;
+        eng->p_transconv = nil;
+        eng->p_layernorm = nil;
+        eng->p_gelu = nil;
+        eng->p_snake = nil;
+        eng->p_swiglu = nil;
+        eng->p_clamp = nil;
         eng->dev = nil;
         eng->queue = nil;
         eng->lib = nil;

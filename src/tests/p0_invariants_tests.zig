@@ -12,6 +12,11 @@ const lrfu_mod = @import("../models/common/lrfu_expert_cache.zig");
 const muse_adapter = @import("../models/muse_glimmer/adapter.zig");
 const omni_adapter = @import("../models/qwen3_omni/adapter.zig");
 const gemma4_adapter = @import("../models/gemma4/adapter.zig");
+const audio_backend = @import("../audio/backend.zig");
+const openai_mod = @import("../server/openai.zig");
+const rt_controls = @import("../server/realtime_controls.zig");
+const rt_session = @import("../server/realtime_session.zig");
+const rt_proto = @import("../server/realtime_protocol.zig");
 
 fn readFileBytes(allocator: std.mem.Allocator, path: [:0]const u8) ![]u8 {
     const f = std.c.fopen(path, "rb") orelse return error.FileNotFound;
@@ -153,4 +158,90 @@ test "p2: LrfuExpertCache draft-guided prefetch warms next layer without disrupt
     try std.testing.expectEqual(@as(usize, 0), l1_plan.missing_count);
     try std.testing.expectEqual(before_misses, cache.stats().misses);
     try std.testing.expectEqual(@as(u64, 2), cache.stats().prefetches);
+}
+
+test "p0: parseWav handles u32-overflowing sample_rate without panic" {
+    var wav: [46]u8 = .{0} ** 46;
+    @memcpy(wav[0..4], "RIFF");
+    std.mem.writeInt(u32, wav[4..8], 38, .little);
+    @memcpy(wav[8..12], "WAVE");
+    @memcpy(wav[12..16], "fmt ");
+    std.mem.writeInt(u32, wav[16..20], 16, .little);
+    std.mem.writeInt(u16, wav[20..22], 1, .little); // PCM
+    std.mem.writeInt(u16, wav[22..24], 2, .little); // channels = 2
+    std.mem.writeInt(u32, wav[24..28], 0xFFFF_FFFF, .little); // sample_rate overflow trigger
+    std.mem.writeInt(u16, wav[34..36], 16, .little); // 16-bit
+    @memcpy(wav[36..40], "data");
+    std.mem.writeInt(u32, wav[40..44], 2, .little);
+    const parsed = audio_backend.parseWav(&wav);
+    try std.testing.expect(parsed != null);
+    try std.testing.expect(std.math.isFinite(parsed.?.duration_sec));
+}
+
+test "p2: openai validateSampling rejects zero max_tokens, negative/NaN temperature, and non-positive repetition_penalty" {
+    const base: openai_mod.ChatCompletionRequest = .{
+        .model = "test",
+        .messages = &.{},
+    };
+    var r = base;
+    r.max_tokens = 0;
+    try std.testing.expectError(error.InvalidMaxTokens, openai_mod.validateSampling(r));
+
+    r = base;
+    r.max_completion_tokens = 0;
+    try std.testing.expectError(error.InvalidMaxTokens, openai_mod.validateSampling(r));
+
+    r = base;
+    r.temperature = -0.1;
+    try std.testing.expectError(error.InvalidTemperature, openai_mod.validateSampling(r));
+
+    r = base;
+    r.temperature = std.math.nan(f32);
+    try std.testing.expectError(error.InvalidTemperature, openai_mod.validateSampling(r));
+
+    r = base;
+    r.repetition_penalty = 0.0;
+    try std.testing.expectError(error.InvalidRepetitionPenalty, openai_mod.validateSampling(r));
+}
+
+test "p2: ActionStuckBreaker rejects multiplication overflow and RealtimeSession preserves UTF-8 on recordAction" {
+    const dummy = [_]u8{0} ** 16;
+    try std.testing.expectError(
+        error.InvalidFrame,
+        rt_controls.ActionStuckBreaker.makeThumbFromRgb(&dummy, std.math.maxInt(usize), 2),
+    );
+
+    var sess = try rt_session.RealtimeSession.init(std.testing.allocator);
+    defer sess.deinit();
+    // 100 repetitions of 3-byte UTF-8 char = 300 bytes (> 240 byte cap)
+    const ch = "中";
+    var buf: [300]u8 = undefined;
+    for (0..100) |i| @memcpy(buf[i * 3 .. i * 3 + 3], ch);
+    sess.recordAction(&buf);
+    try std.testing.expectEqual(@as(usize, 1), sess.recent_actions.items.len);
+    const recorded = sess.recent_actions.items[0];
+    try std.testing.expect(recorded.len <= 240);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(recorded));
+}
+
+test "p2: realtime_protocol ignores non-finite temperature values" {
+    var parsed = rt_proto.parseClientJson(
+        std.testing.allocator,
+        "{\"type\":\"session.update\",\"session\":{\"temperature\":1e400}}",
+    );
+    defer parsed.deinit(std.testing.allocator);
+    switch (parsed) {
+        .session_update => |su| try std.testing.expect(su.temperature == null),
+        else => return error.UnexpectedEvent,
+    }
+}
+
+test "p2: LrfuExpertCache rejects external unready prefetch slot" {
+    var cache = try lrfu_mod.LrfuExpertCache.init(std.testing.allocator, 4, 4096);
+    defer cache.deinit();
+    const pf = cache.planPrefetch(0, &.{7});
+    try std.testing.expectEqual(@as(usize, 1), pf.count);
+    // Intentionally omit completePrefetch(&pf, true)
+    try std.testing.expectError(error.UnreadyPrefetchSlot, cache.partitionAndPin(0, &.{7}));
+    cache.completePrefetch(&pf, false);
 }

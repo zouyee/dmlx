@@ -551,6 +551,10 @@ pub const EngineLoop = struct {
                 continue;
             }
             if ((cand.temperature <= 0.0 or allow_sampled) and cand.vision == null and cand.guided_json_schema == null and cand.prompt_tokens.len > 0) {
+                if (!self.canAdmitConcurrentSlotForTokens(cand.prompt_tokens.len)) {
+                    i += 1;
+                    continue;
+                }
                 return self.pending_serial.orderedRemove(i);
             }
             i += 1;
@@ -584,8 +588,34 @@ pub const EngineLoop = struct {
         return false;
     }
 
-    fn runNativeBatchSession(self: *EngineLoop, initial_req: *RequestState, batch: *const generation_mod.NativeBatchOps) !void {
-        const max_slots: usize = @min(batch.max_slots, 4);
+    fn prefillNativeSlotWithSampling(
+        self: *EngineLoop,
+        nd: *const generation_mod.NativeDecodeOps,
+        batch: *const generation_mod.NativeBatchOps,
+        slot: usize,
+        req: *RequestState,
+        prng: *std.Random.DefaultPrng,
+        logits_buf: *?[]f32,
+    ) !u32 {
+        if (slot == 0 and req.temperature > 0.0 and self.model.config.vocab_size > 0) {
+            if (logits_buf.* == null) {
+                logits_buf.* = try self.allocator.alloc(f32, self.model.config.vocab_size);
+            }
+            try nd.reset(self.model.ptr);
+            _ = try nd.forward(self.model.ptr, req.prompt_tokens, logits_buf.*);
+            return sampleNativeF32(logits_buf.*.?, req.temperature, req.top_k, req.top_p, prng.random());
+        }
+        return batch.prefillSlot(self.model.ptr, slot, req.prompt_tokens);
+    }
+
+    fn runNativeBatchSession(
+        self: *EngineLoop,
+        initial_req: *RequestState,
+        nd: *const generation_mod.NativeDecodeOps,
+        batch: *const generation_mod.NativeBatchOps,
+    ) !void {
+        const spec_limit = self.effectiveSpecMaxBatch(batch.max_slots);
+        const max_slots: usize = @min(spec_limit.max_slots, 4);
         const allow_sampled = (batch.stepBatchSpeculativeSampled != null);
         var slot_reqs: [4]?*RequestState = .{ null, null, null, null };
         var slot_owned: [4]bool = .{ false, false, false, false };
@@ -596,6 +626,8 @@ pub const EngineLoop = struct {
             std.Random.DefaultPrng.init(0),
             std.Random.DefaultPrng.init(0),
         };
+        var logits_buf: ?[]f32 = null;
+        defer if (logits_buf) |lb| self.allocator.free(lb);
 
         defer {
             for (0..max_slots) |s| {
@@ -637,8 +669,9 @@ pub const EngineLoop = struct {
             var can_batch = (n_admit >= 2 and batch.prefillBatch != null);
             var total_pf: usize = 0;
             if (can_batch) {
-                for (admit_prompts[0..n_admit]) |p| {
-                    if (p.len == 0 or p.len > 64) {
+                for (0..n_admit) |i| {
+                    const p = admit_prompts[i];
+                    if (admit_reqs[i].temperature > 0.0 or p.len == 0 or p.len > 64) {
                         can_batch = false;
                         break;
                     }
@@ -652,15 +685,21 @@ pub const EngineLoop = struct {
                     can_batch = false;
                 };
                 if (can_batch) {
-                    for (0..n_admit) |i| ok_mask[i] = true;
+                    for (0..n_admit) |i| {
+                        slot_prngs[admit_slots[i]] = std.Random.DefaultPrng.init(admit_reqs[i].seed);
+                        ok_mask[i] = true;
+                    }
                 }
             }
             if (!can_batch) {
-                first_toks[0] = try batch.prefillSlot(self.model.ptr, 0, initial_req.prompt_tokens);
+                slot_prngs[0] = std.Random.DefaultPrng.init(initial_req.seed);
+                first_toks[0] = try self.prefillNativeSlotWithSampling(nd, batch, 0, initial_req, &slot_prngs[0], &logits_buf);
                 ok_mask[0] = true;
                 for (1..n_admit) |i| {
-                    first_toks[i] = batch.prefillSlot(self.model.ptr, admit_slots[i], admit_prompts[i]) catch |err| {
-                        std.log.warn("EngineLoop: native batch slot {d} prefill failed: {}", .{ admit_slots[i], err });
+                    const s = admit_slots[i];
+                    slot_prngs[s] = std.Random.DefaultPrng.init(admit_reqs[i].seed);
+                    first_toks[i] = self.prefillNativeSlotWithSampling(nd, batch, s, admit_reqs[i], &slot_prngs[s], &logits_buf) catch |err| {
+                        std.log.warn("EngineLoop: native batch slot {d} prefill failed: {}", .{ s, err });
                         admit_reqs[i].completion.deliverError(self.io, "Native batch prefill failed");
                         admit_reqs[i].markEngineDone();
                         continue;
@@ -675,7 +714,6 @@ pub const EngineLoop = struct {
                 slot_reqs[s] = r;
                 slot_owned[s] = admit_owned[i];
                 slot_anchors[s] = first_toks[i];
-                slot_prngs[s] = std.Random.DefaultPrng.init(r.seed);
                 const done = if (s == 0) try self.emitNativeToken(r, first_toks[i]) else (self.emitNativeToken(r, first_toks[i]) catch true);
                 if (done) {
                     batch.releaseSlot(self.model.ptr, s);
@@ -704,8 +742,9 @@ pub const EngineLoop = struct {
                 var can_batch = (n_admit >= 2 and batch.prefillBatch != null);
                 var total_pf: usize = 0;
                 if (can_batch) {
-                    for (admit_prompts[0..n_admit]) |p| {
-                        if (p.len == 0 or p.len > 64) {
+                    for (0..n_admit) |i| {
+                        const p = admit_prompts[i];
+                        if (admit_reqs[i].temperature > 0.0 or p.len == 0 or p.len > 64) {
                             can_batch = false;
                             break;
                         }
@@ -719,14 +758,18 @@ pub const EngineLoop = struct {
                         can_batch = false;
                     };
                     if (can_batch) {
-                        for (0..n_admit) |i| ok_mask[i] = true;
+                        for (0..n_admit) |i| {
+                            slot_prngs[admit_slots[i]] = std.Random.DefaultPrng.init(admit_reqs[i].seed);
+                            ok_mask[i] = true;
+                        }
                     }
                 }
                 if (!can_batch) {
                     for (0..n_admit) |i| {
                         const s = admit_slots[i];
                         const cand = admit_reqs[i];
-                        first_toks[i] = batch.prefillSlot(self.model.ptr, s, cand.prompt_tokens) catch |err| {
+                        slot_prngs[s] = std.Random.DefaultPrng.init(cand.seed);
+                        first_toks[i] = self.prefillNativeSlotWithSampling(nd, batch, s, cand, &slot_prngs[s], &logits_buf) catch |err| {
                             std.log.warn("EngineLoop: native batch slot {d} prefill failed: {}", .{ s, err });
                             cand.completion.deliverError(self.io, "Native batch prefill failed");
                             cand.markEngineDone();
@@ -742,7 +785,6 @@ pub const EngineLoop = struct {
                     slot_reqs[s] = cand;
                     slot_owned[s] = true;
                     slot_anchors[s] = first_toks[i];
-                    slot_prngs[s] = std.Random.DefaultPrng.init(cand.seed);
                     const done = self.emitNativeToken(cand, first_toks[i]) catch true;
                     if (done) {
                         batch.releaseSlot(self.model.ptr, s);
@@ -823,7 +865,7 @@ pub const EngineLoop = struct {
         const use_spec_sampled = !greedy and self.speculative_mtp != null and nd.stepSpeculativeSampled != null;
         if (nd.batch) |batch| {
             if (greedy or batch.stepBatchSpeculativeSampled != null) {
-                return self.runNativeBatchSession(req, batch);
+                return self.runNativeBatchSession(req, nd, batch);
             }
         }
         try nd.reset(self.model.ptr);

@@ -129,11 +129,23 @@ pub const max_decoded_image_bytes: usize = 20 * 1024 * 1024;
 /// Validate per-request sampling overrides. top_p must be in (0, 1],
 /// top_k must be >= 1 (0 would be meaningless / trip the sampler).
 pub fn validateSampling(req: ChatCompletionRequest) !void {
+    if (req.max_tokens) |mt| {
+        if (mt == 0) return error.InvalidMaxTokens;
+    }
+    if (req.max_completion_tokens) |mt| {
+        if (mt == 0) return error.InvalidMaxTokens;
+    }
+    if (req.temperature) |t| {
+        if (!std.math.isFinite(t) or t < 0.0) return error.InvalidTemperature;
+    }
     if (req.top_p) |p| {
-        if (!(p > 0.0 and p <= 1.0)) return error.InvalidTopP;
+        if (!std.math.isFinite(p) or !(p > 0.0 and p <= 1.0)) return error.InvalidTopP;
     }
     if (req.top_k) |k| {
         if (k == 0) return error.InvalidTopK;
+    }
+    if (req.repetition_penalty) |rp| {
+        if (!std.math.isFinite(rp) or rp <= 0.0) return error.InvalidRepetitionPenalty;
     }
 }
 
@@ -182,8 +194,11 @@ pub fn invalidRequestJson(allocator: std.mem.Allocator, code: []const u8, messag
 pub fn validateChatRequest(allocator: std.mem.Allocator, req: ChatCompletionRequest) !?[]u8 {
     validateSampling(req) catch |err| {
         const msg: []const u8 = switch (err) {
+            error.InvalidMaxTokens => "max_tokens must be >= 1",
+            error.InvalidTemperature => "temperature must be a finite number >= 0",
             error.InvalidTopP => "top_p must be in the range (0, 1]",
             error.InvalidTopK => "top_k must be >= 1",
+            error.InvalidRepetitionPenalty => "repetition_penalty must be a finite number > 0",
         };
         return try invalidRequestJson(allocator, @errorName(err), msg);
     };
@@ -633,8 +648,12 @@ fn tokenizeMessages(
                             .string => |str| {
                                 if (str.len > 0) {
                                     if (std.json.parseFromSlice(std.json.Value, allocator, str, .{ .parse_numbers = false })) |p| {
-                                        try parsed_args.append(allocator, p);
-                                        args_val = p.value;
+                                        var p_mut = p;
+                                        parsed_args.append(allocator, p_mut) catch |err| {
+                                            p_mut.deinit();
+                                            return err;
+                                        };
+                                        args_val = parsed_args.items[parsed_args.items.len - 1].value;
                                     } else |_| {}
                                 }
                             },
@@ -648,7 +667,10 @@ fn tokenizeMessages(
                         }
                     };
                     const owned_calls = try buf.toOwnedSlice(allocator);
-                    try owned.append(allocator, owned_calls);
+                    owned.append(allocator, owned_calls) catch |err| {
+                        allocator.free(owned_calls);
+                        return err;
+                    };
                     call_blocks = owned_calls;
                 }
             }
@@ -656,13 +678,17 @@ fn tokenizeMessages(
         if (family == .qwen) {
             if (std.mem.eql(u8, role, "tool") and state.chat_template.template_type != .qwen4) {
                 const wrapped = try std.fmt.allocPrint(allocator, "<tool_response>\n{s}\n</tool_response>", .{content});
-                try owned.append(allocator, wrapped);
+                owned.append(allocator, wrapped) catch |err| {
+                    allocator.free(wrapped);
+                    return err;
+                };
                 content = wrapped;
                 role = "user";
             } else if (std.mem.eql(u8, role, "assistant")) {
                 if (req_messages[i].tool_calls) |tc| {
                     if (tc == .array and tc.array.items.len > 0) {
                         var buf = std.ArrayList(u8).empty;
+                        errdefer buf.deinit(allocator);
                         try buf.appendSlice(allocator, content);
                         for (tc.array.items) |call| {
                             if (call != .object) continue;
@@ -676,7 +702,11 @@ fn tokenizeMessages(
                                     .string => |s| {
                                         if (s.len > 0) {
                                             if (std.json.parseFromSlice(std.json.Value, allocator, s, .{})) |p| {
-                                                try parsed_args.append(allocator, p);
+                                                var p_mut = p;
+                                                parsed_args.append(allocator, p_mut) catch |err| {
+                                                    p_mut.deinit();
+                                                    return err;
+                                                };
                                                 args_val = parsed_args.items[parsed_args.items.len - 1].value;
                                             } else |_| {}
                                         }
@@ -689,7 +719,10 @@ fn tokenizeMessages(
                             try tool_calling_mod.appendQwenNativeCall(&buf, allocator, name_v.string, args_val);
                         }
                         const owned_content = try buf.toOwnedSlice(allocator);
-                        try owned.append(allocator, owned_content);
+                        owned.append(allocator, owned_content) catch |err| {
+                            allocator.free(owned_content);
+                            return err;
+                        };
                         content = owned_content;
                     }
                 }
@@ -890,14 +923,18 @@ fn tokenizeWithPrefixReuse(allocator: std.mem.Allocator, state: *ServerState, pr
             }
         }
     }
+    const cache_alloc = std.heap.c_allocator;
     if (token_prefix_cache[slot]) |*ent| {
-        allocator.free(ent.prompt);
-        allocator.free(ent.tokens);
+        cache_alloc.free(ent.prompt);
+        cache_alloc.free(ent.tokens);
         token_prefix_cache[slot] = null;
     }
-    const p_copy = try allocator.dupe(u8, prompt_text);
-    errdefer allocator.free(p_copy);
-    const t_copy = try allocator.dupe(u32, tokens);
+    const p_copy = cache_alloc.dupe(u8, prompt_text) catch return tokens;
+    errdefer cache_alloc.free(p_copy);
+    const t_copy = cache_alloc.dupe(u32, tokens) catch {
+        cache_alloc.free(p_copy);
+        return tokens;
+    };
     token_prefix_cache[slot] = .{
         .prompt = p_copy,
         .tokens = t_copy,
@@ -948,13 +985,18 @@ fn buildToolSystemFor(allocator: std.mem.Allocator, req: ChatCompletionRequest, 
     }
     for (tools) |tool| {
         const fn_info = tool.function orelse continue;
-        const params_json = if (fn_info.parameters) |params| blk: {
-            const out = try std.json.Stringify.valueAlloc(allocator, params, .{});
-            break :blk out;
-        } else null;
+        const params_json = if (fn_info.parameters) |params|
+            try std.json.Stringify.valueAlloc(allocator, params, .{})
+        else
+            null;
+        errdefer if (params_json) |p| allocator.free(p);
+        const name_copy = try allocator.dupe(u8, fn_info.name);
+        errdefer allocator.free(name_copy);
+        const desc_copy = if (fn_info.description) |d| try allocator.dupe(u8, d) else null;
+        errdefer if (desc_copy) |d| allocator.free(d);
         try tool_defs.append(allocator, .{
-            .name = try allocator.dupe(u8, fn_info.name),
-            .description = if (fn_info.description) |d| try allocator.dupe(u8, d) else null,
+            .name = name_copy,
+            .description = desc_copy,
             .parameters = params_json,
         });
     }

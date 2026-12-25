@@ -14,7 +14,6 @@ const scheduler_mod = @import("scheduler.zig");
 const engine = @import("engine/root.zig");
 const native_engine_mod = @import("native_engine.zig");
 const unistd_c = @cImport(@cInclude("unistd.h"));
-const setenv_c = @cImport(@cInclude("stdlib.h"));
 
 pub const config = @import("server/config.zig");
 pub const state = @import("server/state.zig");
@@ -29,7 +28,6 @@ pub const detokenize = @import("server/detokenize.zig");
 pub const response_store = @import("server/response_store.zig");
 pub const tokenize = @import("server/tokenize.zig");
 pub const utils = @import("server/utils.zig");
-pub const tooling = @import("server/tooling.zig");
 pub const websocket = @import("server/websocket.zig");
 pub const realtime_protocol = @import("server/realtime_protocol.zig");
 pub const realtime = @import("server/realtime.zig");
@@ -45,19 +43,6 @@ pub const ServerState = state.ServerState;
 // ------------------------------------------------------------------
 
 pub fn start(allocator: std.mem.Allocator, io: std.Io, server_config: ServerConfig) !void {
-    // Agent-harness friendly default: persist Qwen3.8 prefix snapshots across
-    // restarts unless the user configured (or explicitly emptied) the path.
-    // Set here rather than in the model so tests keep the env-only behavior.
-    if (std.c.getenv("DMLX_QWEN38_SNAP_DIR") == null) {
-        if (std.c.getenv("HOME")) |h| {
-            // putenv retains the pointer: intentionally leaked for the
-            // process lifetime.
-            if (std.fmt.allocPrint(allocator, "DMLX_QWEN38_SNAP_DIR={s}/.cache/dmlx/snaps", .{std.mem.span(h)})) |s| {
-                const env = allocator.dupeZ(u8, s) catch null;
-                if (env) |e| _ = setenv_c.putenv(e.ptr);
-            } else |_| {}
-        }
-    }
     var server_state = try state.loadModel(allocator, io, server_config);
     // NOTE: server is long-running; deinit happens on process exit.
     // defer server_state.deinit();

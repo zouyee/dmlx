@@ -8,6 +8,7 @@ const std = @import("std");
 
 pub const host_tensor_tests = @import("host_tensor.zig");
 pub const tokenizer_tests = @import("tests/tokenizer_tests.zig");
+pub const chat_template_tests = @import("tests/chat_template_tests.zig");
 pub const sampling_tests = @import("sampling.zig");
 pub const generation_tests = @import("generation.zig");
 pub const model_registry_tests = @import("model_registry.zig");
@@ -34,7 +35,6 @@ pub const vision_prompt_tests = @import("vision_prompt.zig");
 
 pub const native_speculative_tests = @import("models/common/native_speculative.zig");
 pub const engine_property_tests = @import("tests/engine_property_tests.zig");
-pub const content_class_tests = @import("engine/content_class.zig");
 pub const qwen38_loader_tests = @import("models/qwen38/loader.zig");
 pub const qwen38_mrope_tests = @import("models/qwen38/mrope.zig");
 pub const speculative_common_tests = @import("models/common/speculative_common.zig");
@@ -80,6 +80,7 @@ pub const p0_invariants_tests = @import("tests/p0_invariants_tests.zig");
 test {
     _ = host_tensor_tests;
     _ = tokenizer_tests;
+    _ = chat_template_tests;
     _ = sampling_tests;
     _ = generation_tests;
     _ = model_registry_tests;
@@ -108,7 +109,6 @@ test {
 
     _ = native_speculative_tests;
     _ = engine_property_tests;
-    _ = content_class_tests;
     _ = qwen38_loader_tests;
     _ = qwen38_mrope_tests;
     _ = speculative_common_tests;

@@ -688,7 +688,10 @@ pub const Qwen3OmniNativeRunner = struct {
 
     pub fn releaseSlot(self: *Qwen3OmniNativeRunner, slot: usize) void {
         if (slot >= MAX_BATCH_SLOTS) return;
-        self.flushBatchKvToSlots() catch {};
+        self.flushBatchKvToSlots() catch |err| {
+            std.log.warn("[qwen3_omni_native] releaseSlot({d}) flushBatchKvToSlots failed: {}", .{ slot, err });
+            self.last_batch_len = 0;
+        };
         if (self.batch_slots[slot]) |st| {
             st.pos = 0;
             st.in_use = false;

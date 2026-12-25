@@ -1363,6 +1363,8 @@ pub const Qwen4NativeDFlash2 = struct {
                 }
             }
             const v_split: i32 = if (all_subset) self.subset_split else 0;
+            const greedy_pair = (temps[0] <= 0.0 and temps[1] <= 0.0);
+            const p_eff: usize = if (greedy_pair) @min(max_per, 3) else max_per;
             const rc = df2_nv.dflash2_native_dspine_draft_front_pair(
                 self.eng,
                 &b_ids[0],
@@ -1378,15 +1380,45 @@ pub const Qwen4NativeDFlash2 = struct {
                 &views[1],
                 &nouts[1],
                 v_split,
-                @intCast(max_per),
+                @intCast(p_eff),
             );
             if (rc != 0) return error.DFlash2DraftFailed;
+            if (greedy_pair) {
+                var res = try draft_tree.selectTreeFromTablePairHost(
+                    self.allocator,
+                    p_eff,
+                    16,
+                    6,
+                    &nouts[0].cand_ids,
+                    &nouts[0].unary,
+                    &nouts[0].table,
+                    feds[0],
+                    &nouts[1].cand_ids,
+                    &nouts[1].unary,
+                    &nouts[1].table,
+                    feds[1],
+                    total_budget,
+                    3,
+                );
+                defer res.a.deinit();
+                defer res.b.deinit();
+                const trees = [2]*const draft_tree.DraftTree{ &res.a, &res.b };
+                for (0..2) |i| {
+                    const n = @min(trees[i].tokens.len, 7);
+                    for (0..n) |j| {
+                        out_toks[i][j] = trees[i].tokens[j];
+                        out_pars[i][j] = trees[i].parents[j];
+                    }
+                    out_lens[i] = n;
+                }
+                return;
+            }
             const pair_ch: usize = if (max_children_override > 0) max_children_override else if (@max(feds[0], feds[1]) < 2048) 4 else 2;
             const per_budget = @max(min_per, @min(max_per, total_budget / 2));
             for (0..2) |i| {
                 var tree = try draft_tree.selectTreeFromTableHost(
                     self.allocator,
-                    max_per,
+                    p_eff,
                     16,
                     6,
                     &nouts[i].cand_ids,

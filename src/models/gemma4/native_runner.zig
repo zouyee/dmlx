@@ -281,10 +281,12 @@ pub const Gemma4NativeRunner = struct {
         const n_threads: usize = @min(@as(usize, 4), @max(@as(usize, 1), n_layers));
         if (n_threads > 1) {
             var threads: [4]?std.Thread = @splat(null);
-            for (0..n_threads) |ti| {
-                threads[ti] = try std.Thread.spawn(.{}, LoadCtx.worker, .{&lctx});
+            for (0..n_threads - 1) |ti| {
+                threads[ti] = std.Thread.spawn(.{}, LoadCtx.worker, .{&lctx}) catch null;
             }
-            for (threads[0..n_threads]) |maybe_t| {
+            // Main thread participates in loading and covers all remaining layers if any spawn failed.
+            LoadCtx.worker(&lctx);
+            for (threads[0 .. n_threads - 1]) |maybe_t| {
                 if (maybe_t) |t| t.join();
             }
         } else {

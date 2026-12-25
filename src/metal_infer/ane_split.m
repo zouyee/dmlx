@@ -1176,10 +1176,19 @@ int ane_split_run_sync(AneSplit *s, int layer, void *x_mtl_buf, size_t x_off, in
         if (ane_split_prepare(s, layer, 0, (__bridge void *)cb) != 0) return -1;
         if (ane_split_pack_buf(s, 0, x_mtl_buf, x_off, rows, (__bridge void *)cb) != 0) return -1;
         [cb commit];
-        if (ane_split_queue(s, 0, 0, rows) != 0) return -1;
+        if (ane_split_queue(s, 0, 0, rows) != 0) {
+            [cb waitUntilCompleted];
+            return -1;
+        }
         id<MTLCommandBuffer> cb_wait = [q commandBuffer];
-        if (!cb_wait) return -1;
-        if (ane_split_encode_wait(s, 0, (__bridge void *)cb_wait) != 0) return -1;
+        if (!cb_wait) {
+            [cb waitUntilCompleted];
+            return -1;
+        }
+        if (ane_split_encode_wait(s, 0, (__bridge void *)cb_wait) != 0) {
+            [cb waitUntilCompleted];
+            return -1;
+        }
         [cb_wait commit];
         [cb_wait waitUntilCompleted];
         if (cb_wait.status != MTLCommandBufferStatusCompleted || ane_split_failed(s) != 0) return -1;

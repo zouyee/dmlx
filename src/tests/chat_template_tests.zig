@@ -4,32 +4,22 @@
 // code or algorithms from this file (including via AI coding agents) MUST
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
-/// Unit tests for chat template formatting.
-///
-/// Validates that chat templates produce correct special token sequences
-/// for different model architectures.
+/// Unit tests for DeepSeek V4, ChatML, and Llama3 chat templates.
 const std = @import("std");
 const chat_template = @import("../tokenizer/chat_template.zig");
 
 const ChatTemplate = chat_template.ChatTemplate;
 const ChatMessage = chat_template.ChatMessage;
 
-test "DeepSeek chat template uses correct special tokens" {
+test "DeepSeek chat template uses official full-width special tokens" {
     const allocator = std.testing.allocator;
-    var template = ChatTemplate.initDeepSeek(allocator);
+    const template = ChatTemplate.initDeepSeek(allocator);
 
-    // Verify special tokens use half-width characters
-    try std.testing.expectEqualStrings("<|begin_of_sentence|>", template.bos_token);
-    try std.testing.expectEqualStrings("<|end_of_sentence|>", template.eos_token);
-
-    // Ensure no full-width characters
-    try std.testing.expect(std.mem.indexOf(u8, template.bos_token, "｜") == null);
-    try std.testing.expect(std.mem.indexOf(u8, template.bos_token, "▁") == null);
-    try std.testing.expect(std.mem.indexOf(u8, template.eos_token, "｜") == null);
-    try std.testing.expect(std.mem.indexOf(u8, template.eos_token, "▁") == null);
+    try std.testing.expectEqualStrings("<｜begin▁of▁sentence｜>", template.bos_token);
+    try std.testing.expectEqualStrings("<｜end▁of▁sentence｜>", template.eos_token);
 }
 
-test "DeepSeek chat template formats single user message correctly" {
+test "DeepSeek chat template formats single user message (chat and thinking modes)" {
     const allocator = std.testing.allocator;
     var template = ChatTemplate.initDeepSeek(allocator);
 
@@ -37,36 +27,28 @@ test "DeepSeek chat template formats single user message correctly" {
         .{ .role = "user", .content = "Hello" },
     };
 
-    const result = try template.apply(&messages, true);
-    defer allocator.free(result);
+    const result_chat = try template.apply(&messages, true);
+    defer allocator.free(result_chat);
+    try std.testing.expectEqualStrings(
+        "<｜begin▁of▁sentence｜><｜User｜>Hello<｜Assistant｜></think>",
+        result_chat,
+    );
 
-    // Expected format: <|begin_of_sentence|><|User|>: Hello\n\n<|Assistant|>:
-    const expected = "<|begin_of_sentence|><|User|>: Hello\n\n<|Assistant|>: ";
-    try std.testing.expectEqualStrings(expected, result);
+    template.thinking_mode = "thinking";
+    const result_think = try template.apply(&messages, true);
+    defer allocator.free(result_think);
+    try std.testing.expectEqualStrings(
+        "<｜begin▁of▁sentence｜><｜User｜>Hello<｜Assistant｜><think>",
+        result_think,
+    );
 }
 
-test "DeepSeek chat template formats system + user message correctly" {
+test "DeepSeek chat template formats system + multi-turn conversation correctly" {
     const allocator = std.testing.allocator;
     var template = ChatTemplate.initDeepSeek(allocator);
 
     const messages = [_]ChatMessage{
-        .{ .role = "system", .content = "You are a helpful assistant." },
-        .{ .role = "user", .content = "Hello" },
-    };
-
-    const result = try template.apply(&messages, true);
-    defer allocator.free(result);
-
-    // Expected format: <|begin_of_sentence|>You are a helpful assistant.\n\n<|User|>: Hello\n\n<|Assistant|>:
-    const expected = "<|begin_of_sentence|>You are a helpful assistant.\n\n<|User|>: Hello\n\n<|Assistant|>: ";
-    try std.testing.expectEqualStrings(expected, result);
-}
-
-test "DeepSeek chat template formats multi-turn conversation correctly" {
-    const allocator = std.testing.allocator;
-    var template = ChatTemplate.initDeepSeek(allocator);
-
-    const messages = [_]ChatMessage{
+        .{ .role = "system", .content = "Be concise." },
         .{ .role = "user", .content = "Hello" },
         .{ .role = "assistant", .content = "Hi there!" },
         .{ .role = "user", .content = "How are you?" },
@@ -75,41 +57,11 @@ test "DeepSeek chat template formats multi-turn conversation correctly" {
     const result = try template.apply(&messages, true);
     defer allocator.free(result);
 
-    // Expected format includes EOS after assistant response
-    const expected = "<|begin_of_sentence|><|User|>: Hello\n\n<|Assistant|>: Hi there!<|end_of_sentence|>\n\n<|User|>: How are you?\n\n<|Assistant|>: ";
+    const expected = "<｜begin▁of▁sentence｜>Be concise.<｜User｜>Hello<｜Assistant｜></think>Hi there!<｜end▁of▁sentence｜><｜User｜>How are you?<｜Assistant｜></think>";
     try std.testing.expectEqualStrings(expected, result);
 }
 
-test "DeepSeek chat template without generation prompt" {
-    const allocator = std.testing.allocator;
-    var template = ChatTemplate.initDeepSeek(allocator);
-
-    const messages = [_]ChatMessage{
-        .{ .role = "user", .content = "Hello" },
-    };
-
-    const result = try template.apply(&messages, false);
-    defer allocator.free(result);
-
-    // Should not include trailing <|Assistant|>:
-    const expected = "<|begin_of_sentence|><|User|>: Hello\n\n";
-    try std.testing.expectEqualStrings(expected, result);
-}
-
-test "DeepSeek special tokens contain only ASCII characters" {
-    const allocator = std.testing.allocator;
-    var template = ChatTemplate.initDeepSeek(allocator);
-
-    // All characters should be ASCII (< 128)
-    for (template.bos_token) |c| {
-        try std.testing.expect(c < 128);
-    }
-    for (template.eos_token) |c| {
-        try std.testing.expect(c < 128);
-    }
-}
-
-test "ChatML template still works correctly" {
+test "ChatML template formats single user turn with HF default xhigh reasoning" {
     const allocator = std.testing.allocator;
     var template = ChatTemplate.initChatML(allocator);
 
@@ -120,10 +72,8 @@ test "ChatML template still works correctly" {
     const result = try template.apply(&messages, true);
     defer allocator.free(result);
 
-    // HF default (thinking on, reasoning effort xhigh): the reasoning
-    // instructions system block + an open <think> in the generation prompt.
     const expected = "<|im_start|>system\n" ++ ChatTemplate.chatml_reasoning_xhigh ++ "<|im_end|>\n" ++
-        "<|im_start|>user\nHello\n<|im_end|>\n<|im_start|>assistant\n<think>\n";
+        "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n";
     try std.testing.expectEqualStrings(expected, result);
 }
 
@@ -140,7 +90,7 @@ test "ChatML merges a leading system message with the reasoning instructions" {
     defer allocator.free(result);
 
     const expected = "<|im_start|>system\n" ++ ChatTemplate.chatml_reasoning_xhigh ++ "\n\nBe terse.<|im_end|>\n" ++
-        "<|im_start|>user\nHello\n<|im_end|>\n<|im_start|>assistant\n<think>\n";
+        "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n";
     try std.testing.expectEqualStrings(expected, result);
 }
 
@@ -155,7 +105,7 @@ test "ChatML reasoning effort: medium emits no system block, low its own text" {
     const r_medium = try medium.apply(&messages, true);
     defer allocator.free(r_medium);
     try std.testing.expectEqualStrings(
-        "<|im_start|>user\nHello\n<|im_end|>\n<|im_start|>assistant\n<think>\n",
+        "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n",
         r_medium,
     );
 
@@ -165,7 +115,7 @@ test "ChatML reasoning effort: medium emits no system block, low its own text" {
     defer allocator.free(r_low);
     try std.testing.expectEqualStrings(
         "<|im_start|>system\n" ++ ChatTemplate.chatml_reasoning_low ++ "<|im_end|>\n" ++
-            "<|im_start|>user\nHello\n<|im_end|>\n<|im_start|>assistant\n<think>\n",
+            "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n",
         r_low,
     );
 }
@@ -202,7 +152,7 @@ test "ChatML empty_think appends empty think block (HF enable_thinking=false)" {
     const result = try template.apply(&messages, true);
     defer allocator.free(result);
 
-    const expected = "<|im_start|>user\nHello\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    const expected = "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
     try std.testing.expectEqualStrings(expected, result);
 }
 

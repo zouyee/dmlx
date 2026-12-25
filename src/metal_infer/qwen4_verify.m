@@ -1004,15 +1004,38 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
     }
 }
 
+static inline void flush_pending_verify(Qwen4NativeEngineImpl *e) {
+    if (e->pending_enc) {
+        [e->pending_enc endEncoding];
+        e->pending_enc = nil;
+    }
+    if (e->pending_cb) {
+        [e->pending_cb commit];
+        // Callers immediately overwrite shared input MTLBuffers via CPU memcpy.
+        [e->pending_cb waitUntilCompleted];
+        e->pending_cb = nil;
+    }
+}
+
+static inline void q4_drain_queue(Qwen4NativeEngineImpl *e) {
+    if (!e) return;
+    flush_pending_verify(e);
+    if (e->pending_commit_cb) {
+        [e->pending_commit_cb waitUntilCompleted];
+        e->pending_commit_cb = nil;
+    }
+    if (e->queue) {
+        id<MTLCommandBuffer> barrier = [e->queue commandBuffer];
+        [barrier commit];
+        [barrier waitUntilCompleted];
+    }
+}
+
 int qwen4_native_configure_kv_quant(Qwen4NativeEngine *eng, int32_t bits, int32_t max_seq) {
     if (!eng) return -1;
     @autoreleasepool {
         Qwen4NativeEngineImpl *e = (__bridge Qwen4NativeEngineImpl *)eng;
-        if (e->queue) {
-            id<MTLCommandBuffer> cb = [e->queue commandBuffer];
-            [cb commit];
-            [cb waitUntilCompleted];
-        }
+        q4_drain_queue(e);
         if (bits == 8) {
             if (!e->p_full_qkv_rope_q8 || !e->p_full_sdpa_gate_q8) return -1;
             const int32_t max_cap = (max_seq > 0) ? max_seq : 262144;
@@ -1078,19 +1101,6 @@ void qwen4_native_destroy(Qwen4NativeEngine *eng) {
     }
 }
 
-static inline void flush_pending_verify(Qwen4NativeEngineImpl *e) {
-    if (e->pending_enc) {
-        [e->pending_enc endEncoding];
-        e->pending_enc = nil;
-    }
-    if (e->pending_cb) {
-        [e->pending_cb commit];
-        // Callers immediately overwrite shared input MTLBuffers via CPU memcpy.
-        [e->pending_cb waitUntilCompleted];
-        e->pending_cb = nil;
-    }
-}
-
 static void flush_deferred_gdn_ssm(Qwen4NativeEngineImpl *e, const int *skip_mask, bool wait_for_completion) {
     int any = 0;
     for (int b = 0; b < Q4_MAX_SLOTS; ++b) {
@@ -1145,7 +1155,8 @@ int qwen4_native_verify_tree(
     const Qwen4VerifyInputs *inp,
     Qwen4VerifyOutputs *out)
 {
-    if (!eng || !inp || !out || inp->L < 2 || inp->L > Q4_MAX_L) return -1;
+    if (!eng || !inp || !out || inp->L < 2 || inp->L > Q4_MAX_L ||
+        inp->dfs_len < 1 || inp->dfs_len > 64 || !inp->dfs_tape) return -1;
     @autoreleasepool {
         Qwen4NativeEngineImpl *e = (__bridge Qwen4NativeEngineImpl *)eng;
         flush_pending_verify(e);
@@ -1309,6 +1320,7 @@ int qwen4_native_verify_tree(
                     ple_sem = nil;
                     if (ple_rc != 0) {
                         [enc endEncoding];
+                        q4_drain_queue(e);
                         return -1;
                     }
                 }
@@ -1319,6 +1331,15 @@ int qwen4_native_verify_tree(
             }
 
             if (li == e->ple_layer) {
+                if (ple_sem) {
+                    dispatch_semaphore_wait(ple_sem, DISPATCH_TIME_FOREVER);
+                    ple_sem = nil;
+                    if (ple_rc != 0) {
+                        [enc endEncoding];
+                        q4_drain_queue(e);
+                        return -1;
+                    }
+                }
                 if (inp->ple_prep_cb) {
                     // Kick Layer 0 on GPU immediately while CPU encodes Layers 1..39
                     // and background GCD finishes ple_prep_cb in parallel.
@@ -2722,6 +2743,7 @@ int qwen4_native_verify_tree_batch(
                     ple_sem = nil;
                     if (ple_rc != 0) {
                         [enc endEncoding];
+                        q4_drain_queue(e);
                         return -1;
                     }
                 }
@@ -3767,9 +3789,17 @@ int qwen4_native_prefill_chunk(
                                   e->ane_out != NULL && e->p_ane_unpack_bf16 != nil && !qwen4_ane_failed(e->ane_out));
         const bool use_ane_sh = (!do_prof && S >= Q4_ANE_MIN_ROWS && S <= Q4_ANE_MAX_ROWS &&
                                  e->ane_sh != NULL && e->p_ane_unpack_bf16 != nil && !qwen4_ane_sh_failed(e->ane_sh));
-        if (use_ane_qkvz) qwen4_ane_prepare(e->ane_qkvz, e->start_layer, e->start_layer & 1, (__bridge void *)cb);
-        if (use_ane_out) qwen4_ane_prepare(e->ane_out, e->start_layer, e->start_layer & 1, (__bridge void *)cb);
-        if (use_ane_sh) qwen4_ane_sh_prepare(e->ane_sh, e->start_layer, e->start_layer & 1, (__bridge void *)cb);
+#define Q4_PF_FAIL() do { \
+            if (ple_sem) { \
+                dispatch_semaphore_wait(ple_sem, DISPATCH_TIME_FOREVER); \
+                ple_sem = nil; \
+            } \
+            q4_drain_queue(e); \
+            return -1; \
+        } while (0)
+        if (use_ane_qkvz && qwen4_ane_prepare(e->ane_qkvz, e->start_layer, e->start_layer & 1, (__bridge void *)cb) != 0) Q4_PF_FAIL();
+        if (use_ane_out && qwen4_ane_prepare(e->ane_out, e->start_layer, e->start_layer & 1, (__bridge void *)cb) != 0) Q4_PF_FAIL();
+        if (use_ane_sh && qwen4_ane_sh_prepare(e->ane_sh, e->start_layer, e->start_layer & 1, (__bridge void *)cb) != 0) Q4_PF_FAIL();
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
         id<MTLBuffer> cur_h = e->b_h[0];
@@ -3897,14 +3927,14 @@ int qwen4_native_prefill_chunk(
                     const uint32_t h1 = S - h0;
                     // 1. Kick ANE qkvz for Half A (0) and Half B (1) back-to-back.
                     [enc endEncoding];
-                    qwen4_ane_pack_buf(e->ane_qkvz, 0, (__bridge void *)e->b_mixed, 0, (int)h0, (__bridge void *)cb);
+                    if (qwen4_ane_pack_buf(e->ane_qkvz, 0, (__bridge void *)e->b_mixed, 0, (int)h0, (__bridge void *)cb) != 0) Q4_PF_FAIL();
                     [cb commit];
-                    qwen4_ane_queue(e->ane_qkvz, 0, ane_set, (int)h0);
+                    if (qwen4_ane_queue(e->ane_qkvz, 0, ane_set, (int)h0) != 0) Q4_PF_FAIL();
 
                     cb = [e->queue commandBuffer];
-                    qwen4_ane_pack_buf(e->ane_qkvz, 1, (__bridge void *)e->b_mixed, (size_t)h0 * 2048u * 2u, (int)h1, (__bridge void *)cb);
+                    if (qwen4_ane_pack_buf(e->ane_qkvz, 1, (__bridge void *)e->b_mixed, (size_t)h0 * 2048u * 2u, (int)h1, (__bridge void *)cb) != 0) Q4_PF_FAIL();
                     [cb commit];
-                    qwen4_ane_queue(e->ane_qkvz, 1, ane_set, (int)h1);
+                    if (qwen4_ane_queue(e->ane_qkvz, 1, ane_set, (int)h1) != 0) Q4_PF_FAIL();
 
                     // 2. Wait Half A qkvz -> GPU GDN scan Half A (overlapped with ANE Half B qkvz!) -> kick ANE out Half A.
                     cb = [e->queue commandBuffer];
@@ -3955,9 +3985,9 @@ int qwen4_native_prefill_chunk(
                     Q4_BARRIER(enc);
 
                     [enc endEncoding];
-                    qwen4_ane_pack_buf(e->ane_out, 0, (__bridge void *)e->b_gdn_flat, 0, (int)h0, (__bridge void *)cb);
+                    if (qwen4_ane_pack_buf(e->ane_out, 0, (__bridge void *)e->b_gdn_flat, 0, (int)h0, (__bridge void *)cb) != 0) Q4_PF_FAIL();
                     [cb commit];
-                    qwen4_ane_queue(e->ane_out, 0, ane_set, (int)h0);
+                    if (qwen4_ane_queue(e->ane_out, 0, ane_set, (int)h0) != 0) Q4_PF_FAIL();
 
                     // 3. Wait Half B qkvz (already done!) -> stage next qkvz -> GPU GDN scan Half B (overlapped with ANE Half A out!) -> kick ANE out Half B.
                     cb = [e->queue commandBuffer];
@@ -4009,9 +4039,9 @@ int qwen4_native_prefill_chunk(
                     Q4_BARRIER(enc);
 
                     [enc endEncoding];
-                    qwen4_ane_pack_buf(e->ane_out, 1, (__bridge void *)e->b_gdn_flat, 0, (int)h1, (__bridge void *)cb);
+                    if (qwen4_ane_pack_buf(e->ane_out, 1, (__bridge void *)e->b_gdn_flat, 0, (int)h1, (__bridge void *)cb) != 0) Q4_PF_FAIL();
                     [cb commit];
-                    qwen4_ane_queue(e->ane_out, 1, ane_set, (int)h1);
+                    if (qwen4_ane_queue(e->ane_out, 1, ane_set, (int)h1) != 0) Q4_PF_FAIL();
 
                     // 4. Wait Half A + Half B out -> stage next out -> unpack into b_branch[0..S).
                     cb = [e->queue commandBuffer];
@@ -4029,11 +4059,11 @@ int qwen4_native_prefill_chunk(
                 } else {
                 if (use_ane_qkvz && !qwen4_ane_failed(e->ane_qkvz)) {
                     [enc endEncoding];
-                    qwen4_ane_pack_buf(e->ane_qkvz, 0, (__bridge void *)e->b_mixed, 0, (int)S, (__bridge void *)cb);
+                    if (qwen4_ane_pack_buf(e->ane_qkvz, 0, (__bridge void *)e->b_mixed, 0, (int)S, (__bridge void *)cb) != 0) Q4_PF_FAIL();
                     [cb commit];
-                    qwen4_ane_queue(e->ane_qkvz, 0, ane_set, (int)S);
+                    if (qwen4_ane_queue(e->ane_qkvz, 0, ane_set, (int)S) != 0) Q4_PF_FAIL();
                     cb = [e->queue commandBuffer];
-                    if (ane_nxt < e->num_layers) qwen4_ane_prepare(e->ane_qkvz, ane_nxt, ane_nxt & 1, (__bridge void *)cb);
+                    if (ane_nxt < e->num_layers && qwen4_ane_prepare(e->ane_qkvz, ane_nxt, ane_nxt & 1, (__bridge void *)cb) != 0) Q4_PF_FAIL();
                     qwen4_ane_encode_wait(e->ane_qkvz, 0, (__bridge void *)cb);
                     enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                     encode_q4_ane_unpack(enc, e->p_ane_unpack_bf16, qwen4_ane_output_buf(e->ane_qkvz, 0),
@@ -4088,11 +4118,11 @@ int qwen4_native_prefill_chunk(
 
                 if (use_ane_out && !qwen4_ane_failed(e->ane_out)) {
                     [enc endEncoding];
-                    qwen4_ane_pack_buf(e->ane_out, 0, (__bridge void *)e->b_gdn_flat, 0, (int)S, (__bridge void *)cb);
+                    if (qwen4_ane_pack_buf(e->ane_out, 0, (__bridge void *)e->b_gdn_flat, 0, (int)S, (__bridge void *)cb) != 0) Q4_PF_FAIL();
                     [cb commit];
-                    qwen4_ane_queue(e->ane_out, 0, ane_set, (int)S);
+                    if (qwen4_ane_queue(e->ane_out, 0, ane_set, (int)S) != 0) Q4_PF_FAIL();
                     cb = [e->queue commandBuffer];
-                    if (ane_nxt < e->num_layers) qwen4_ane_prepare(e->ane_out, ane_nxt, ane_nxt & 1, (__bridge void *)cb);
+                    if (ane_nxt < e->num_layers && qwen4_ane_prepare(e->ane_out, ane_nxt, ane_nxt & 1, (__bridge void *)cb) != 0) Q4_PF_FAIL();
                     qwen4_ane_encode_wait(e->ane_out, 0, (__bridge void *)cb);
                     enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                     encode_q4_ane_unpack(enc, e->p_ane_unpack_bf16, qwen4_ane_output_buf(e->ane_out, 0),
@@ -4107,11 +4137,11 @@ int qwen4_native_prefill_chunk(
             } else {
                 if (use_ane_qkvz && !qwen4_ane_failed(e->ane_qkvz)) {
                     [enc endEncoding];
-                    qwen4_ane_pack_buf(e->ane_qkvz, 0, (__bridge void *)e->b_mixed, 0, (int)S, (__bridge void *)cb);
+                    if (qwen4_ane_pack_buf(e->ane_qkvz, 0, (__bridge void *)e->b_mixed, 0, (int)S, (__bridge void *)cb) != 0) Q4_PF_FAIL();
                     [cb commit];
-                    qwen4_ane_queue(e->ane_qkvz, 0, ane_set, (int)S);
+                    if (qwen4_ane_queue(e->ane_qkvz, 0, ane_set, (int)S) != 0) Q4_PF_FAIL();
                     cb = [e->queue commandBuffer];
-                    if (ane_nxt < e->num_layers) qwen4_ane_prepare(e->ane_qkvz, ane_nxt, ane_nxt & 1, (__bridge void *)cb);
+                    if (ane_nxt < e->num_layers && qwen4_ane_prepare(e->ane_qkvz, ane_nxt, ane_nxt & 1, (__bridge void *)cb) != 0) Q4_PF_FAIL();
                     qwen4_ane_encode_wait(e->ane_qkvz, 0, (__bridge void *)cb);
                     enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                     encode_q4_ane_unpack(enc, e->p_ane_unpack_bf16, qwen4_ane_output_buf(e->ane_qkvz, 0),
@@ -4342,7 +4372,7 @@ int qwen4_native_prefill_chunk(
                     ad.head_dim = 256u;
                     if (dmlx_prefill_attn_encode(e->prefill_attn, (__bridge void *)enc, &ad) != 0) {
                         [enc endEncoding];
-                        return -1;
+                        Q4_PF_FAIL();
                     }
                     Q4_BARRIER(enc);
                 } else if (old_kv >= 256u && S <= Q4_MAX_PREFILL) {
@@ -4393,11 +4423,11 @@ int qwen4_native_prefill_chunk(
 
                 if (use_ane_out && !qwen4_ane_failed(e->ane_out)) {
                     [enc endEncoding];
-                    qwen4_ane_pack_buf(e->ane_out, 0, (__bridge void *)e->b_full_gated, 0, (int)S, (__bridge void *)cb);
+                    if (qwen4_ane_pack_buf(e->ane_out, 0, (__bridge void *)e->b_full_gated, 0, (int)S, (__bridge void *)cb) != 0) Q4_PF_FAIL();
                     [cb commit];
-                    qwen4_ane_queue(e->ane_out, 0, ane_set, (int)S);
+                    if (qwen4_ane_queue(e->ane_out, 0, ane_set, (int)S) != 0) Q4_PF_FAIL();
                     cb = [e->queue commandBuffer];
-                    if (ane_nxt < e->num_layers) qwen4_ane_prepare(e->ane_out, ane_nxt, ane_nxt & 1, (__bridge void *)cb);
+                    if (ane_nxt < e->num_layers && qwen4_ane_prepare(e->ane_out, ane_nxt, ane_nxt & 1, (__bridge void *)cb) != 0) Q4_PF_FAIL();
                     qwen4_ane_encode_wait(e->ane_out, 0, (__bridge void *)cb);
                     enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                     encode_q4_ane_unpack(enc, e->p_ane_unpack_bf16, qwen4_ane_output_buf(e->ane_out, 0),
@@ -4435,9 +4465,9 @@ int qwen4_native_prefill_chunk(
             if (layer_ane_sh) {
                 // Kick Shared Expert on ANE so it overlaps 100% with GPU Router + MoE.
                 [enc endEncoding];
-                qwen4_ane_sh_pack_buf(e->ane_sh, 0, (__bridge void *)e->b_mixed, 0, (int)S_mlp, (__bridge void *)cb);
+                if (qwen4_ane_sh_pack_buf(e->ane_sh, 0, (__bridge void *)e->b_mixed, 0, (int)S_mlp, (__bridge void *)cb) != 0) Q4_PF_FAIL();
                 [cb commit];
-                qwen4_ane_sh_queue(e->ane_sh, 0, ane_set, (int)S_mlp);
+                if (qwen4_ane_sh_queue(e->ane_sh, 0, ane_set, (int)S_mlp) != 0) Q4_PF_FAIL();
                 cb = [e->queue commandBuffer];
                 enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             }
@@ -4649,14 +4679,22 @@ int qwen4_native_prefill_chunk(
 
         if (ple_sem) {
             dispatch_semaphore_wait(ple_sem, DISPATCH_TIME_FOREVER);
+            ple_sem = nil;
             if (ple_rc != 0) {
                 [enc endEncoding];
+                q4_drain_queue(e);
                 return -1;
             }
         }
 
         [enc endEncoding];
         if (dmlx_commit_and_wait(cb, "qwen4_prefill") != 0) return -1;
+        if ((use_ane_qkvz && qwen4_ane_failed(e->ane_qkvz)) ||
+            (use_ane_out && qwen4_ane_failed(e->ane_out)) ||
+            (use_ane_sh && qwen4_ane_sh_failed(e->ane_sh))) {
+            return -1;
+        }
+#undef Q4_PF_FAIL
         if (do_prof) {
             p_lm += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
             fprintf(stderr,
@@ -4868,6 +4906,7 @@ int qwen4_native_prefill_batch(
                     ple_sem = nil;
                     if (ple_rc != 0) {
                         [enc endEncoding];
+                        q4_drain_queue(e);
                         return -1;
                     }
                 }
@@ -5085,6 +5124,11 @@ int qwen4_native_prefill_batch(
                         ad.head_dim = 256u;
                         if (dmlx_prefill_attn_encode(e->prefill_attn, (__bridge void *)enc, &ad) != 0) {
                             [enc endEncoding];
+                            if (ple_sem) {
+                                dispatch_semaphore_wait(ple_sem, DISPATCH_TIME_FOREVER);
+                                ple_sem = nil;
+                            }
+                            q4_drain_queue(e);
                             return -1;
                         }
                     } else {

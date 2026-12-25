@@ -104,7 +104,21 @@ pub const PersistentWorker = struct {
         if (self.pid > 0) {
             _ = posix.kill(self.pid, posix.SIG.TERM);
             var status: c_int = 0;
-            _ = posix.waitpid(self.pid, &status, 0);
+            var reaped = false;
+            // Poll briefly so a wedged Metal/MLX worker cannot hold the audio mutex forever.
+            for (0..50) |_| {
+                const r = posix.waitpid(self.pid, &status, posix.W.NOHANG);
+                if (r > 0 or r < 0) {
+                    reaped = true;
+                    break;
+                }
+                var req = posix.timespec{ .sec = 0, .nsec = 10_000_000 };
+                _ = posix.nanosleep(&req, null);
+            }
+            if (!reaped) {
+                _ = posix.kill(self.pid, posix.SIG.KILL);
+                _ = posix.waitpid(self.pid, &status, 0);
+            }
             self.pid = -1;
         }
         self.model_len = 0;
@@ -130,6 +144,10 @@ pub const PersistentWorker = struct {
         errdefer {
             _ = posix.close(out_pipe[0]);
             _ = posix.close(out_pipe[1]);
+        }
+        // Mark pipe endpoints FD_CLOEXEC so unrelated child execs do not retain worker pipes.
+        for ([_]posix.fd_t{ in_pipe[0], in_pipe[1], out_pipe[0], out_pipe[1] }) |fd| {
+            _ = posix.fcntl(fd, posix.F.SETFD, @as(c_int, posix.FD_CLOEXEC));
         }
 
         const alloc = std.heap.c_allocator;

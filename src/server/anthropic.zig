@@ -569,8 +569,12 @@ pub fn handleAnthropicMessages(
     // Validate sampling overrides and tool_choice support before doing work.
     {
         var msg: ?[]const u8 = null;
+        if (max_tokens == 0) msg = "max_tokens must be >= 1";
+        if (temperature) |t| {
+            if (!std.math.isFinite(t) or t < 0.0) msg = "temperature must be a finite number >= 0";
+        }
         if (top_p) |p| {
-            if (!(p > 0.0 and p <= 1.0)) msg = "top_p must be in the range (0, 1]";
+            if (!std.math.isFinite(p) or !(p > 0.0 and p <= 1.0)) msg = "top_p must be in the range (0, 1]";
         }
         if (top_k) |k| {
             if (k == 0) msg = "top_k must be >= 1";

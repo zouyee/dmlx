@@ -222,6 +222,7 @@ const PlePool = struct {
     var active_workers: usize = 0;
     var epoch: u32 = 0;
     var done_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+    var dispatch_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
     var job_heads: []const HeadTableMeta = &.{};
     var job_rows: []const i64 = &.{};
     var job_w_buf: []u8 = &.{};
@@ -354,6 +355,8 @@ const PlePool = struct {
         total_rows: usize,
     ) !void {
         ensureInit();
+        _ = std.c.pthread_mutex_lock(&dispatch_mu);
+        defer _ = std.c.pthread_mutex_unlock(&dispatch_mu);
         const nw = active_workers;
         _ = unistd.pthread_mutex_lock(&mu);
         job_heads = heads;

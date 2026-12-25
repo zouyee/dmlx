@@ -1558,7 +1558,11 @@ pub const Inkling2NativeRunner = struct {
             self.spec.reset();
             for (&self.visits) |*v| v.reset();
         } else if (slot <= 3) {
-            if (self.df2) |df2| df2.resetSlot(slot) catch {};
+            if (self.df2) |df2| {
+                df2.resetSlot(slot) catch |err| {
+                    std.log.warn("[inkling2_native] releaseSlot({d}) df2 reset failed: {}", .{ slot, err });
+                };
+            }
             if (self.extra_slots[slot - 1]) |es| es.reset();
         }
     }

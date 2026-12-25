@@ -233,10 +233,6 @@ pub const Qwen4NativeRunner = struct {
         const df2 = try Qwen4NativeDFlash2.init(self.allocator, &self.rt, &self.weights, drafter_dir);
         errdefer df2.deinit();
 
-        // Rebuild native backbone engine with the drafter's 5 tap layers enabled.
-        qwen4_nv.qwen4_native_sync(self.eng);
-        qwen4_nv.qwen4_native_destroy(self.eng);
-
         var layer_descs: [40]qwen4_nv.Qwen4LayerDesc = undefined;
         var model_desc: qwen4_nv.Qwen4ModelDesc = undefined;
         self.weights.fillModelDesc(df2.cfg.target_layer_ids[0..df2.cfg.target_layer_count], &layer_descs, &model_desc);
@@ -247,7 +243,12 @@ pub const Qwen4NativeRunner = struct {
         }
         const res_plan = expert_residency.resolveForHost(self.rt.allocatedBytes(), routed_bytes, 0, 0);
         model_desc.unpin_routed_experts = if (res_plan.pin_routed_experts) 0 else 1;
-        self.eng = qwen4_nv.qwen4_native_create(&model_desc) orelse return error.Qwen4NativeEngineCreateFailed;
+
+        // Build replacement engine before tearing down the existing one so OOM leaves `self.eng` valid.
+        qwen4_nv.qwen4_native_sync(self.eng);
+        const next_eng = qwen4_nv.qwen4_native_create(&model_desc) orelse return error.Qwen4NativeEngineCreateFailed;
+        qwen4_nv.qwen4_native_destroy(self.eng);
+        self.eng = next_eng;
         self.configureKvQuant(self.kv_quant_bits);
         if (self.ane_inited) {
             qwen4_nv.qwen4_native_attach_ane(self.eng, self.ane_qkvz, self.ane_out, self.ane_sh);
@@ -1112,14 +1113,22 @@ pub const Qwen4NativeRunner = struct {
 
     pub fn releaseSlot(self: *Qwen4NativeRunner, slot: usize) void {
         if (slot == 0) {
-            self.reset() catch {};
+            self.reset() catch |err| {
+                std.log.warn("[qwen4_native] releaseSlot(0) reset failed: {}", .{err});
+            };
             return;
         }
         qwen4_nv.qwen4_native_sync(self.eng);
-        if (self.df2) |d| d.resetSlot(slot) catch {};
+        if (self.df2) |d| {
+            d.resetSlot(slot) catch |err| {
+                std.log.warn("[qwen4_native] releaseSlot({d}) df2 reset failed: {}", .{ slot, err });
+            };
+        }
         if (self.extra_slots[slot - 1]) |*es| {
             es.spec.reset();
-            es.states.resetAsync() catch {};
+            es.states.resetAsync() catch |err| {
+                std.log.warn("[qwen4_native] releaseSlot({d}) states reset failed: {}", .{ slot, err });
+            };
         }
     }
 

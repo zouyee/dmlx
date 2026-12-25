@@ -434,19 +434,6 @@ pub fn build(b: *std.Build) void {
     const decode_timeline_disabled_test_step = b.step("test-decode-timeline-disabled", "Test compiled-out decode timeline stubs");
     decode_timeline_disabled_test_step.dependOn(&run_decode_timeline_disabled_test.step);
 
-    // --- Library ---
-    const lib = b.addLibrary(.{
-        .name = "dmlx_lib",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/root.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-        .linkage = .static,
-    });
-    lib.root_module.addImport("build_options", build_options.createModule());
-    lib.root_module.addImport("regex", zig_regex.module("regex"));
-
     // --- Tests ---
     const test_filter = b.option([]const u8, "test-filter", "Filter library unit tests by name substring");
     const lib_tests = b.addTest(.{
@@ -459,15 +446,12 @@ pub fn build(b: *std.Build) void {
     });
     lib_tests.root_module.addImport("build_options", build_options.createModule());
     lib_tests.root_module.addImport("regex", zig_regex.module("regex"));
-    // Metal MoE C wrapper — needed for test compilation
-    lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/models/moe_metal_wrapper.c"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/engine.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/routing_trace.c"), .flags = &.{"-std=c11"}, .language = .c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mla_attention.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/qwen38_verify.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/inkling2_verify.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dflash2_native.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/ane_ffn.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/ane_split.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/qwen4_ane.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/qwen4_verify.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
@@ -478,7 +462,6 @@ pub fn build(b: *std.Build) void {
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_runtime.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/multimodal_native.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/vit_ane.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/gpu_keepalive.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_prefill_gemm.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_lmhead.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_prefill_attn.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
@@ -505,7 +488,6 @@ pub fn build(b: *std.Build) void {
     lib_tests.root_module.linkFramework("ImageIO", .{});
     lib_tests.root_module.linkFramework("CoreGraphics", .{});
     lib_tests.root_module.linkFramework("Accelerate", .{});
-    lib_tests.root_module.linkFramework("CoreML", .{});
     lib_tests.root_module.linkFramework("ApplicationServices", .{});
     lib_tests.root_module.linkFramework("AudioToolbox", .{});
     const run_lib_tests = b.addRunArtifact(lib_tests);
@@ -594,7 +576,6 @@ pub fn build(b: *std.Build) void {
             "src/metal_infer/qwen38_verify.m",
             "src/metal_infer/inkling2_verify.m",
             "src/metal_infer/dflash2_native.m",
-            "src/metal_infer/ane_ffn.m",
             "src/metal_infer/ane_split.m",
             "src/metal_infer/qwen4_ane.m",
             "src/metal_infer/qwen4_verify.m",
@@ -604,7 +585,6 @@ pub fn build(b: *std.Build) void {
             "src/metal_infer/metal_runtime.m",
             "src/metal_infer/multimodal_native.m",
             "src/metal_infer/vit_ane.m",
-            "src/metal_infer/gpu_keepalive.m",
             "src/metal_infer/metal_prefill_gemm.m",
             "src/metal_infer/metal_lmhead.m",
             "src/metal_infer/metal_prefill_attn.m",
@@ -627,7 +607,6 @@ pub fn build(b: *std.Build) void {
         nt.root_module.linkFramework("IOSurface", .{});
         nt.root_module.linkFramework("ImageIO", .{});
         nt.root_module.linkFramework("CoreGraphics", .{});
-        nt.root_module.linkFramework("CoreML", .{});
     }
     const install_native_cli = b.addInstallArtifact(native_cli, .{});
     const native_only_step = b.step("native-only", "Build pure Zero-MLX dmlx-native binary (no libmlx/libmlxc)");
@@ -637,13 +616,9 @@ pub fn build(b: *std.Build) void {
     const native_test_step = b.step("test-native-only", "Run Zero-MLX native unit tests (no libmlx/libmlxc)");
     native_test_step.dependOn(&run_native_tests.step);
 
-    // Metal MoE + Metal inference engine
-    inline for (.{ lib, cli }) |target_step| {
-        target_step.root_module.addCSourceFile(.{
-            .file = b.path("src/models/moe_metal_wrapper.c"),
-            .flags = &.{"-fobjc-arc"},
-            .language = .objective_c,
-        });
+    // Metal inference engine
+    {
+        const target_step = cli;
         target_step.root_module.addCSourceFile(.{
             .file = b.path("src/metal_infer/engine.c"),
             .flags = &.{ "-Wno-deprecated-declarations", production_gpu_timestamp_probe_flag, decode_timeline_probe_flag },
@@ -671,11 +646,6 @@ pub fn build(b: *std.Build) void {
         });
         target_step.root_module.addCSourceFile(.{
             .file = b.path("src/metal_infer/dflash2_native.m"),
-            .flags = &.{"-fobjc-arc"},
-            .language = .objective_c,
-        });
-        target_step.root_module.addCSourceFile(.{
-            .file = b.path("src/metal_infer/ane_ffn.m"),
             .flags = &.{"-fobjc-arc"},
             .language = .objective_c,
         });
@@ -726,11 +696,6 @@ pub fn build(b: *std.Build) void {
         });
         target_step.root_module.addCSourceFile(.{
             .file = b.path("src/metal_infer/vit_ane.m"),
-            .flags = &.{"-fobjc-arc"},
-            .language = .objective_c,
-        });
-        target_step.root_module.addCSourceFile(.{
-            .file = b.path("src/metal_infer/gpu_keepalive.m"),
             .flags = &.{"-fobjc-arc"},
             .language = .objective_c,
         });
@@ -800,7 +765,6 @@ pub fn build(b: *std.Build) void {
         target_step.root_module.linkFramework("ImageIO", .{});
         target_step.root_module.linkFramework("CoreGraphics", .{});
         target_step.root_module.linkFramework("Accelerate", .{});
-        target_step.root_module.linkFramework("CoreML", .{});
         target_step.root_module.linkFramework("ApplicationServices", .{});
         target_step.root_module.linkFramework("AudioToolbox", .{});
     }

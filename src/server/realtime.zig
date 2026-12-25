@@ -125,6 +125,7 @@ const AsyncSttJob = struct {
     io: std.Io,
     sink: proto.OutSink,
     pcm: []u8,
+    sample_rate: u32,
     item_seq: u64,
 
     fn run(self: *AsyncSttJob) void {
@@ -133,7 +134,7 @@ const AsyncSttJob = struct {
             self.allocator.destroy(self);
         }
         if (self.sink.hasFailed()) return;
-        const wav = audio_backend.encodeWavPcm16(self.allocator, self.pcm, 24000, 1) catch |err| {
+        const wav = audio_backend.encodeWavPcm16(self.allocator, self.pcm, self.sample_rate, 1) catch |err| {
             std.log.warn("[Realtime] async STT WAV encode failed: {}", .{err});
             return;
         };
@@ -189,6 +190,7 @@ fn commitOmniInputAudio(
         .io = io,
         .sink = sink,
         .pcm = pcm_copy,
+        .sample_rate = if (session.vad.energy.cfg.sample_rate > 0) session.vad.energy.cfg.sample_rate else 24000,
         .item_seq = session.audio_item_seq,
     };
     session.stt_thread = std.Thread.spawn(.{}, AsyncSttJob.run, .{job}) catch |err| {
@@ -496,11 +498,11 @@ fn runOmniRealtimeResponseOnWorker(
             }
         }
         const enc_img = try rt_ops.encodeImageBytes(rt_sess, allocator, img, qwen38_preprocess.REALTIME_MAX_PIXELS);
+        encoded_images_buf[n_encoded_images] = enc_img;
+        n_encoded_images += 1;
         if (img_idx == 0) {
             try session.cacheRealtimeImage(rt_ops, img, enc_img);
         }
-        encoded_images_buf[n_encoded_images] = enc_img;
-        n_encoded_images += 1;
         vision_ms += @as(f64, @floatFromInt(monotonicNs() - vt0)) / 1e6;
     }
 
@@ -510,7 +512,8 @@ fn runOmniRealtimeResponseOnWorker(
     var n_audio_tokens: usize = 0;
     if (turn_audio) |pcm| {
         if (pcm.len > 0) {
-            audio_embeds = try rt_ops.encodeAudioPcm16(rt_sess, pcm, 24000);
+            const sr = if (session.vad.energy.cfg.sample_rate > 0) session.vad.energy.cfg.sample_rate else 24000;
+            audio_embeds = try rt_ops.encodeAudioPcm16(rt_sess, pcm, sr);
             n_audio_tokens = @intCast(audio_embeds.?.shape()[0]);
         }
     }

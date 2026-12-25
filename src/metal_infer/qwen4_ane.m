@@ -477,8 +477,9 @@ void qwen4_ane_destroy(Qwen4Ane *s) {
         s->pso_scales = nil;
         s->pso_stage = nil;
         s->pso_pack = nil;
+        s->pso_pack_f16 = nil;
         s->symbols = nil;
-        for (int f = 0; f < FUNCS; ++f) {
+        for (int f = 0; f < (int)(sizeof(s->procedure) / sizeof(s->procedure[0])); ++f) {
             s->procedure[f] = nil;
             s->input_indices[f] = nil;
             s->output_index[f] = nil;
@@ -850,7 +851,7 @@ void qwen4_ane_sh_destroy(Qwen4AneSh *s) {
         s->pso_stage = nil;
         s->pso_pack = nil;
         s->symbols = nil;
-        for (int f = 0; f < FUNCS; ++f) {
+        for (int f = 0; f < (int)(sizeof(s->procedure) / sizeof(s->procedure[0])); ++f) {
             s->procedure[f] = nil;
             s->input_indices[f] = nil;
             s->output_index[f] = nil;

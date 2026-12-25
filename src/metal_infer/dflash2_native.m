@@ -541,7 +541,9 @@ DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
     @autoreleasepool {
         if (!desc || desc->num_layers <= 0 || desc->num_layers > DF2_MAX_LAYERS) return NULL;
         const BOOL is_q38  = (desc->hidden_size == 5120 && desc->intermediate_size == 17408 &&
-                              desc->num_heads == 32 && desc->num_kv_heads == 8 && desc->block_size == 8 && desc->head_dim == 128);
+                              desc->num_heads == 32 && desc->num_kv_heads == 8 &&
+                              (desc->block_size == 8 || (desc->is_dspine && desc->block_size == 16)) &&
+                              desc->head_dim == 128);
         const BOOL is_q4   = (desc->hidden_size == 2048 && desc->intermediate_size == 6144 &&
                               desc->num_heads == 16 && desc->num_kv_heads == 2 && desc->block_size == 8 && desc->head_dim == 128);
         const BOOL is_ink2 = (desc->hidden_size == 2304 && desc->intermediate_size == 6912 &&
@@ -979,6 +981,18 @@ DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
             addB(e->buf_logits); addB(e->buf_hp); addB(e->buf_cand_ids); addB(e->buf_unary);
             addB(e->buf_topk_part_ids); addB(e->buf_topk_part_vals);
             addB(e->buf_tap_gather); addB(e->buf_ctx_proj); addB(e->buf_ctx_norm);
+            if (desc->is_dspine) {
+                addB(e->ds_codebook.buf); addB(e->ds_packed_w.buf);
+                addB(e->ds_pg_pv_w.buf); addB(e->ds_gate_bias.buf);
+                for (int l = 0; l < e->num_layers; ++l) {
+                    addB(e->ds_read_w[l].buf); addB(e->ds_write_w[l].buf);
+                }
+                addB(e->ds_buf_raw); addB(e->ds_buf_norm); addB(e->ds_buf_rms);
+                addB(e->ds_buf_proj); addB(e->ds_buf_codes); addB(e->ds_buf_packed);
+                addB(e->ds_buf_msg); addB(e->ds_buf_delta); addB(e->ds_buf_t_e);
+                addB(e->ds_buf_t_tsv); addB(e->ds_buf_t_msg); addB(e->ds_buf_t_delta);
+                addB(e->ds_buf_t_xn); addB(e->ds_buf_table);
+            }
             e->residency_set = dmlx_create_residency_set(dev, rl, e->queue, "dflash2_native");
         }
 
@@ -3257,7 +3271,11 @@ int dflash2_native_dspine_draft_front_pair(
     DFlash2NativeEngineImpl *e = (__bridge DFlash2NativeEngineImpl *)eng;
     if (!e->is_dspine) return -1;
     const int32_t L = (max_nodes > 0 && max_nodes + 1 <= 4) ? (max_nodes + 1) : 4;
-    const BOOL is_q38_pair = (e->H == 5120 && e->I == 17408 && e->nh == 32 && e->nkv == 8 && e->hd == 128 && e->softcap == 0.0f && !e->embed_tied_q4);
+    const BOOL is_q38_pair = (!e->is_generic_q4 && e->pso_qkv_k2048 != nil &&
+                              e->pso_qmm_k4096 != nil && e->pso_swiglu_k5120 != nil &&
+                              e->pso_qmm_k17408 != nil && e->pso_qmm_lm_head != nil &&
+                              e->H == 5120 && e->I == 17408 && e->nh == 32 && e->nkv == 8 &&
+                              e->hd == 128 && e->softcap == 0.0f && !e->embed_tied_q4);
     if (!is_q38_pair || L < 2 || 2 * L > 8) {
         int rc = dflash2_native_dspine_draft_front(eng, block_ids_a, q_off_a, ctx_len_a, capacity_a, vocab_split, max_nodes, rings_a, out_a);
         if (rc != 0) return rc;

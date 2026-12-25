@@ -704,11 +704,19 @@ static int ensure_omni_batch_q8(Qwen3OmniNativeEngine *eng, uint32_t B, uint32_t
         !eng->p_qk_norm_rope_kvwrite_batch_q8 || !eng->p_gqa_decode_attn_batch_q8) {
         return 0;
     }
+    const uint32_t max_cap = (eng->kv_q8.max_cap > 0) ? (uint32_t)eng->kv_q8.max_cap : 262144u;
+    if (needed_cap == 0u || needed_cap > max_cap || B == 0u || B > OMNI_MAX_BATCH) {
+        return 0;
+    }
     if (eng->kv_q8_bcap >= needed_cap && eng->kv_q8_bmax >= B && eng->kv_q8_bk[0] != nil) {
         return 1;
     }
-    uint32_t new_cap = eng->kv_q8_bcap ? eng->kv_q8_bcap : 1024u;
-    while (new_cap < needed_cap) new_cap *= 2u;
+    uint64_t new_cap64 = eng->kv_q8_bcap ? (uint64_t)eng->kv_q8_bcap : 1024ull;
+    while (new_cap64 < (uint64_t)needed_cap && new_cap64 < (uint64_t)max_cap) {
+        new_cap64 <<= 1u;
+    }
+    if (new_cap64 > (uint64_t)max_cap) new_cap64 = (uint64_t)max_cap;
+    const uint32_t new_cap = (uint32_t)new_cap64;
     uint32_t new_b = eng->kv_q8_bmax ? eng->kv_q8_bmax : 4u;
     while (new_b < B) new_b = (new_b * 2u > OMNI_MAX_BATCH) ? OMNI_MAX_BATCH : new_b * 2u;
 
@@ -722,6 +730,14 @@ static int ensure_omni_batch_q8(Qwen3OmniNativeEngine *eng, uint32_t B, uint32_t
         eng->kv_q8_blast_k[i] = NULL;
         eng->kv_q8_blast_b[i] = 0;
         if (!eng->kv_q8_bk[i] || !eng->kv_q8_bv[i] || !eng->kv_q8_bks[i] || !eng->kv_q8_bvs[i]) {
+            for (int j = 0; j <= i; ++j) {
+                eng->kv_q8_bk[j] = nil;
+                eng->kv_q8_bv[j] = nil;
+                eng->kv_q8_bks[j] = nil;
+                eng->kv_q8_bvs[j] = nil;
+                eng->kv_q8_blast_k[j] = NULL;
+                eng->kv_q8_blast_b[j] = 0;
+            }
             eng->kv_q8_bcap = 0;
             eng->kv_q8_bmax = 0;
             return 0;

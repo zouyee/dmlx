@@ -66,8 +66,6 @@ pub const ServerConfig = struct {
     kv_bits: u8 = 8,
     kv_strategy: KvStrategy = .paged_quantized,
     kv_quant: KvQuant = .q8,
-    /// Inkling global-visit KV bits: 8 stores 8-bit affine rows, 0 keeps BF16.
-    inkling_kv_bits: u8 = 8,
     prompt_cache_file: ?[]const u8 = null,
     speculative_ngram: ?usize = null,
     speculative_mtp: ?usize = null, // Speculative decoding depth (DFlash2/DSpine/MTP)

@@ -3406,13 +3406,27 @@ MuseGlimmerNativeEngine *muse_glimmer_native_create(const MuseModelDesc *desc) {
     }
 }
 
+static void muse_drain_pending_commit(MuseGlimmerNativeEngine *eng) {
+    if (eng && eng->pending_commit_cb) {
+        [eng->pending_commit_cb waitUntilCompleted];
+        eng->pending_commit_cb = nil;
+    }
+}
+
+static void muse_drain_queue(MuseGlimmerNativeEngine *eng) {
+    if (!eng) return;
+    muse_drain_pending_commit(eng);
+    if (eng->queue) {
+        id<MTLCommandBuffer> barrier = [eng->queue commandBuffer];
+        [barrier commit];
+        [barrier waitUntilCompleted];
+    }
+}
+
 void muse_glimmer_native_destroy(MuseGlimmerNativeEngine *eng) {
     if (!eng) return;
     @autoreleasepool {
-        if (eng->pending_commit_cb) {
-            [eng->pending_commit_cb waitUntilCompleted];
-            eng->pending_commit_cb = nil;
-        }
+        muse_drain_queue(eng);
         if (eng->prefill_gemm) {
             dmlx_prefill_gemm_destroy(eng->prefill_gemm);
             eng->prefill_gemm = NULL;
@@ -3558,6 +3572,7 @@ int muse_glimmer_native_select_slot(MuseGlimmerNativeEngine *eng, int32_t slot) 
 
 void muse_glimmer_native_reset_kv(MuseGlimmerNativeEngine *eng) {
     if (!eng) return;
+    muse_drain_pending_commit(eng);
     const int32_t slot = eng->active_slot;
     for (int i = 0; i < eng->num_layers; ++i) {
         dmlx_kv_reset_layer(&eng->layers[i].kv_slot[slot]);
@@ -3591,6 +3606,7 @@ static int ensure_kv_cap_slot(MuseGlimmerNativeEngine *eng, int32_t slot, int32_
     const int32_t needed_cap = start_pos + n_tokens;
     if (needed_cap > eng->kv_capacity_slot[slot]) {
         if (needed_cap > eng->max_kv_capacity) return -2;
+        muse_drain_pending_commit(eng);
         int32_t min_full_cap = 0;
         BOOL grew_any = NO;
         BOOL grow_ok = YES;
@@ -3838,6 +3854,12 @@ static int run_forward_impl(
     if (!eng || (!token_ids && !inputs_f32) || n_tokens <= 0 || n_tokens > MUSE_MAX_PREFILL_TOKENS) {
         return -1;
     }
+    if (start_pos < 0 || (pair_n_b > 0 && pair_pos_b < 0)) {
+        return -1;
+    }
+    if (token_ids && !eng->embed_tokens.w.buf) {
+        return -4;
+    }
     if (!logits_last_only && n_tokens > MUSE_MAX_LOGITS_TOKENS) {
         return -1;
     }
@@ -3884,7 +3906,6 @@ static int run_forward_impl(
         while (norm_tg > (NSUInteger)H && norm_tg > 32) norm_tg >>= 1;
 
         if (token_ids) {
-            if (!eng->embed_tokens.w.buf) return -4;
             memcpy(eng->b_token_ids.contents, token_ids, (size_t)n_tokens * sizeof(uint32_t));
             if (eng->embed_tokens.weight_kind == MUSE_WEIGHT_Q4) {
                 int32_t gs = eng->embed_tokens.group_size;
@@ -4939,20 +4960,21 @@ int muse_glimmer_native_prefill_ane(
         // Layer 0 Half 0: prepare(L0, set0) + Embed + Attn + pack(half0) -> ANE starts -> GPU tail FFN
         {
             id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
-            if (ane_split_prepare(ane, 0, 0, (__bridge void *)cb) != 0) return -1;
+            if (ane_split_prepare(ane, 0, 0, (__bridge void *)cb) != 0) { muse_drain_queue(eng); return -1; }
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             DmlxEncoderCache ec;
             dmlx_enc_cache_reset(&ec);
             encode_muse_embed_and_ln0(enc, &ec, eng, 0, eng->b_ane_h[0], na, norm_tg, use_f16_prefill);
             if (encode_muse_ane_attn_sublayer(enc, &ec, eng, 0, eng->b_ane_h[0], na, start_pos, norm_tg, use_f16_prefill) != 0) {
                 [enc endEncoding];
+                muse_drain_queue(eng);
                 return -1;
             }
             [enc endEncoding];
-            if ((use_f16_prefill ? ane_split_pack_buf_f16 : ane_split_pack_buf)(ane, 0, (__bridge void *)eng->b_norm_bf16, 0, na, (__bridge void *)cb) != 0) return -1;
-            if (encode_muse_ane_gpu_ffn_tail(cb, eng, 0, 0, na, ane_inter, gpu_inter, use_f16_prefill) != 0) return -1;
+            if ((use_f16_prefill ? ane_split_pack_buf_f16 : ane_split_pack_buf)(ane, 0, (__bridge void *)eng->b_norm_bf16, 0, na, (__bridge void *)cb) != 0) { muse_drain_queue(eng); return -1; }
+            if (encode_muse_ane_gpu_ffn_tail(cb, eng, 0, 0, na, ane_inter, gpu_inter, use_f16_prefill) != 0) { muse_drain_queue(eng); return -1; }
             [cb commit];
-            if (ane_split_queue(ane, 0, 0, na) != 0) return -1;
+            if (ane_split_queue(ane, 0, 0, na) != 0) { muse_drain_queue(eng); return -1; }
         }
 
         // Layer 0 Half 1: Embed + Attn + pack(half1) -> ANE starts -> GPU tail FFN (overlaps with Half 0 ANE FFN)
@@ -4964,13 +4986,14 @@ int muse_glimmer_native_prefill_ane(
             encode_muse_embed_and_ln0(enc, &ec, eng, (size_t)na * sizeof(uint32_t), eng->b_ane_h[1], nb, norm_tg, use_f16_prefill);
             if (encode_muse_ane_attn_sublayer(enc, &ec, eng, 0, eng->b_ane_h[1], nb, start_pos + na, norm_tg, use_f16_prefill) != 0) {
                 [enc endEncoding];
+                muse_drain_queue(eng);
                 return -1;
             }
             [enc endEncoding];
-            if ((use_f16_prefill ? ane_split_pack_buf_f16 : ane_split_pack_buf)(ane, 1, (__bridge void *)eng->b_norm_bf16, 0, nb, (__bridge void *)cb) != 0) return -1;
-            if (encode_muse_ane_gpu_ffn_tail(cb, eng, 0, 1, nb, ane_inter, gpu_inter, use_f16_prefill) != 0) return -1;
+            if ((use_f16_prefill ? ane_split_pack_buf_f16 : ane_split_pack_buf)(ane, 1, (__bridge void *)eng->b_norm_bf16, 0, nb, (__bridge void *)cb) != 0) { muse_drain_queue(eng); return -1; }
+            if (encode_muse_ane_gpu_ffn_tail(cb, eng, 0, 1, nb, ane_inter, gpu_inter, use_f16_prefill) != 0) { muse_drain_queue(eng); return -1; }
             [cb commit];
-            if (ane_split_queue(ane, 1, 0, nb) != 0) return -1;
+            if (ane_split_queue(ane, 1, 0, nb) != 0) { muse_drain_queue(eng); return -1; }
         }
 
         BOOL applied_softcap = NO;
@@ -4985,9 +5008,9 @@ int muse_glimmer_native_prefill_ane(
             {
                 id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
                 if (has_next) {
-                    if (ane_split_prepare(ane, li + 1, nxt_set, (__bridge void *)cb) != 0) return -1;
+                    if (ane_split_prepare(ane, li + 1, nxt_set, (__bridge void *)cb) != 0) { muse_drain_queue(eng); return -1; }
                 }
-                if (ane_split_encode_wait(ane, 0, (__bridge void *)cb) != 0) return -1;
+                if (ane_split_encode_wait(ane, 0, (__bridge void *)cb) != 0) { muse_drain_queue(eng); return -1; }
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 DmlxEncoderCache ec;
                 dmlx_enc_cache_reset(&ec);
@@ -5030,13 +5053,14 @@ int muse_glimmer_native_prefill_ane(
                 if (has_next) {
                     if (encode_muse_ane_attn_sublayer(enc, &ec, eng, li + 1, eng->b_ane_h[0], na, start_pos, norm_tg, use_f16_prefill) != 0) {
                         [enc endEncoding];
+                        muse_drain_queue(eng);
                         return -1;
                     }
                     [enc endEncoding];
-                    if ((use_f16_prefill ? ane_split_pack_buf_f16 : ane_split_pack_buf)(ane, 0, (__bridge void *)eng->b_norm_bf16, 0, na, (__bridge void *)cb) != 0) return -1;
-                    if (encode_muse_ane_gpu_ffn_tail(cb, eng, li + 1, 0, na, ane_inter, gpu_inter, use_f16_prefill) != 0) return -1;
+                    if ((use_f16_prefill ? ane_split_pack_buf_f16 : ane_split_pack_buf)(ane, 0, (__bridge void *)eng->b_norm_bf16, 0, na, (__bridge void *)cb) != 0) { muse_drain_queue(eng); return -1; }
+                    if (encode_muse_ane_gpu_ffn_tail(cb, eng, li + 1, 0, na, ane_inter, gpu_inter, use_f16_prefill) != 0) { muse_drain_queue(eng); return -1; }
                     [cb commit];
-                    if (ane_split_queue(ane, 0, nxt_set, na) != 0) return -1;
+                    if (ane_split_queue(ane, 0, nxt_set, na) != 0) { muse_drain_queue(eng); return -1; }
                 } else {
                     [enc endEncoding];
                     [cb commit];
@@ -5046,7 +5070,7 @@ int muse_glimmer_native_prefill_ane(
             // Half 1 join + Layer li+1 Half 1 Attn (or final lm_head + argmax)
             {
                 id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
-                if (ane_split_encode_wait(ane, 1, (__bridge void *)cb) != 0) return -1;
+                if (ane_split_encode_wait(ane, 1, (__bridge void *)cb) != 0) { muse_drain_queue(eng); return -1; }
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 DmlxEncoderCache ec;
                 dmlx_enc_cache_reset(&ec);
@@ -5089,13 +5113,14 @@ int muse_glimmer_native_prefill_ane(
                 if (has_next) {
                     if (encode_muse_ane_attn_sublayer(enc, &ec, eng, li + 1, eng->b_ane_h[1], nb, start_pos + na, norm_tg, use_f16_prefill) != 0) {
                         [enc endEncoding];
+                        muse_drain_queue(eng);
                         return -1;
                     }
                     [enc endEncoding];
-                    if ((use_f16_prefill ? ane_split_pack_buf_f16 : ane_split_pack_buf)(ane, 1, (__bridge void *)eng->b_norm_bf16, 0, nb, (__bridge void *)cb) != 0) return -1;
-                    if (encode_muse_ane_gpu_ffn_tail(cb, eng, li + 1, 1, nb, ane_inter, gpu_inter, use_f16_prefill) != 0) return -1;
+                    if ((use_f16_prefill ? ane_split_pack_buf_f16 : ane_split_pack_buf)(ane, 1, (__bridge void *)eng->b_norm_bf16, 0, nb, (__bridge void *)cb) != 0) { muse_drain_queue(eng); return -1; }
+                    if (encode_muse_ane_gpu_ffn_tail(cb, eng, li + 1, 1, nb, ane_inter, gpu_inter, use_f16_prefill) != 0) { muse_drain_queue(eng); return -1; }
                     [cb commit];
-                    if (ane_split_queue(ane, 1, nxt_set, nb) != 0) return -1;
+                    if (ane_split_queue(ane, 1, nxt_set, nb) != 0) { muse_drain_queue(eng); return -1; }
                 } else {
                     if (compute_logits) {
                         const size_t last_row = (size_t)(nb - 1);
@@ -5171,16 +5196,29 @@ int muse_glimmer_native_set_tap_layers(
         eng->tap_count = tap_count;
         for (int i = 0; i < tap_count; ++i) eng->tap_layers[i] = tap_layers[i];
         if (tap_count == 0) {
-            eng->b_taps_bf16 = nil;
+            if (eng->b_taps_bf16) {
+                muse_drain_queue(eng);
+                if (@available(macOS 15.0, *)) {
+                    if (eng->residency_set) {
+                        [eng->residency_set removeAllocation:eng->b_taps_bf16];
+                        [eng->residency_set commit];
+                    }
+                }
+                eng->b_taps_bf16 = nil;
+            }
             return 0;
         }
         const size_t max_rows = (size_t)(eng->max_ane_half_tokens * 2);
         const size_t need_bytes = max_rows * (size_t)tap_count * (size_t)eng->hidden_size * sizeof(uint16_t);
         if (!eng->b_taps_bf16 || eng->b_taps_bf16.length < need_bytes) {
-            eng->b_taps_bf16 = [eng->dev newBufferWithLength:need_bytes options:MTLResourceStorageModeShared];
-            if (!eng->b_taps_bf16) return -2;
+            id<MTLBuffer> next_buf = [eng->dev newBufferWithLength:need_bytes options:MTLResourceStorageModeShared];
+            if (!next_buf) return -2;
+            id<MTLBuffer> old_buf = eng->b_taps_bf16;
+            if (old_buf) muse_drain_queue(eng);
+            eng->b_taps_bf16 = next_buf;
             if (@available(macOS 15.0, *)) {
                 if (eng->residency_set) {
+                    if (old_buf) [eng->residency_set removeAllocation:old_buf];
                     [eng->residency_set addAllocation:eng->b_taps_bf16];
                     [eng->residency_set commit];
                 }

@@ -3305,11 +3305,19 @@ int qwen38_native_ane_prefill_chunk(
             encode_ane_mixer_half(enc, eng, 0, 0, (uint32_t)na, 0u, gi0, ai0, a_kv0, a_cap0, a_pl0, a_pc0,
                                   gdn_conv, gdn_ssm, NULL, NULL, 0u, attn_k, attn_v, attn_pk, attn_pv, eps_bits);
         }
+#define Q38_ANE_FAIL() do { \
+            if (eng->queue) { \
+                id<MTLCommandBuffer> _b = [eng->queue commandBuffer]; \
+                [_b commit]; \
+                [_b waitUntilCompleted]; \
+            } \
+            return -1; \
+        } while (0)
         [enc endEncoding];
-        if (ane_split_pack_buf(ane, 0, (__bridge void *)eng->ane_normed2[0], 0, na, (__bridge void *)cb) != 0) return -1;
-        if (encode_q38_ane_gpu_ffn_tail(cb, eng, 0, 0, (uint32_t)na, ane_inter, gpu_inter) != 0) return -1;
+        if (ane_split_pack_buf(ane, 0, (__bridge void *)eng->ane_normed2[0], 0, na, (__bridge void *)cb) != 0) Q38_ANE_FAIL();
+        if (encode_q38_ane_gpu_ffn_tail(cb, eng, 0, 0, (uint32_t)na, ane_inter, gpu_inter) != 0) Q38_ANE_FAIL();
         [cb commit];
-        if (ane_split_queue(ane, 0, 0, na) != 0) return -1;
+        if (ane_split_queue(ane, 0, 0, na) != 0) Q38_ANE_FAIL();
 
         cb = [eng->queue commandBufferWithUnretainedReferences];
         enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -3331,19 +3339,19 @@ int qwen38_native_ane_prefill_chunk(
                                   attn_k, attn_v, attn_pk, attn_pv, eps_bits);
         }
         [enc endEncoding];
-        if (ane_split_pack_buf(ane, 1, (__bridge void *)eng->ane_normed2[1], 0, nb, (__bridge void *)cb) != 0) return -1;
-        if (encode_q38_ane_gpu_ffn_tail(cb, eng, 0, 1, (uint32_t)nb, ane_inter, gpu_inter) != 0) return -1;
+        if (ane_split_pack_buf(ane, 1, (__bridge void *)eng->ane_normed2[1], 0, nb, (__bridge void *)cb) != 0) Q38_ANE_FAIL();
+        if (encode_q38_ane_gpu_ffn_tail(cb, eng, 0, 1, (uint32_t)nb, ane_inter, gpu_inter) != 0) Q38_ANE_FAIL();
         [cb commit];
-        if (ane_split_queue(ane, 1, 0, nb) != 0) return -1;
+        if (ane_split_queue(ane, 1, 0, nb) != 0) Q38_ANE_FAIL();
 
         for (int l = 0; l < eng->num_layers; ++l) {
             const bool has_next = (l + 1 < eng->num_layers);
 
             cb = [eng->queue commandBufferWithUnretainedReferences];
             if (has_next) {
-                if (ane_split_prepare(ane, l + 1, (l + 1) & 1, (__bridge void *)cb) != 0) return -1;
+                if (ane_split_prepare(ane, l + 1, (l + 1) & 1, (__bridge void *)cb) != 0) Q38_ANE_FAIL();
             }
-            if (ane_split_encode_wait(ane, 0, (__bridge void *)cb) != 0) return -1;
+            if (ane_split_encode_wait(ane, 0, (__bridge void *)cb) != 0) Q38_ANE_FAIL();
             enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             encode_ane_join_half(enc, eng, l, 0, (uint32_t)na, 0u, inp->capture_taps,
                                  ane_y_buf[0], ane_tx_buf[0], y_stride[0], has_gpu_ffn, eps_bits);
@@ -3357,17 +3365,17 @@ int qwen38_native_ane_prefill_chunk(
                 encode_ane_mixer_half(enc, eng, l + 1, 0, (uint32_t)na, 0u, gi_n, ai_n, a_kv, a_cap, a_pl, a_pc,
                                       gdn_conv, gdn_ssm, NULL, NULL, 0u, attn_k, attn_v, attn_pk, attn_pv, eps_bits);
                 [enc endEncoding];
-                if (ane_split_pack_buf(ane, 0, (__bridge void *)eng->ane_normed2[0], 0, na, (__bridge void *)cb) != 0) return -1;
-                if (encode_q38_ane_gpu_ffn_tail(cb, eng, l + 1, 0, (uint32_t)na, ane_inter, gpu_inter) != 0) return -1;
+                if (ane_split_pack_buf(ane, 0, (__bridge void *)eng->ane_normed2[0], 0, na, (__bridge void *)cb) != 0) Q38_ANE_FAIL();
+                if (encode_q38_ane_gpu_ffn_tail(cb, eng, l + 1, 0, (uint32_t)na, ane_inter, gpu_inter) != 0) Q38_ANE_FAIL();
                 [cb commit];
-                if (ane_split_queue(ane, 0, (l + 1) & 1, na) != 0) return -1;
+                if (ane_split_queue(ane, 0, (l + 1) & 1, na) != 0) Q38_ANE_FAIL();
             } else {
                 [enc endEncoding];
                 [cb commit];
             }
 
             cb = [eng->queue commandBufferWithUnretainedReferences];
-            if (ane_split_encode_wait(ane, 1, (__bridge void *)cb) != 0) return -1;
+            if (ane_split_encode_wait(ane, 1, (__bridge void *)cb) != 0) Q38_ANE_FAIL();
             enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             encode_ane_join_half(enc, eng, l, 1, (uint32_t)nb, (uint32_t)na, inp->capture_taps,
                                  ane_y_buf[1], ane_tx_buf[1], y_stride[1], has_gpu_ffn, eps_bits);
@@ -3382,10 +3390,10 @@ int qwen38_native_ane_prefill_chunk(
                                       gdn_conv, gdn_ssm, cp_b ? cp_gdn_conv : NULL, cp_b ? cp_gdn_ssm : NULL, cp_b,
                                       attn_k, attn_v, attn_pk, attn_pv, eps_bits);
                 [enc endEncoding];
-                if (ane_split_pack_buf(ane, 1, (__bridge void *)eng->ane_normed2[1], 0, nb, (__bridge void *)cb) != 0) return -1;
-                if (encode_q38_ane_gpu_ffn_tail(cb, eng, l + 1, 1, (uint32_t)nb, ane_inter, gpu_inter) != 0) return -1;
+                if (ane_split_pack_buf(ane, 1, (__bridge void *)eng->ane_normed2[1], 0, nb, (__bridge void *)cb) != 0) Q38_ANE_FAIL();
+                if (encode_q38_ane_gpu_ffn_tail(cb, eng, l + 1, 1, (uint32_t)nb, ane_inter, gpu_inter) != 0) Q38_ANE_FAIL();
                 [cb commit];
-                if (ane_split_queue(ane, 1, (l + 1) & 1, nb) != 0) return -1;
+                if (ane_split_queue(ane, 1, (l + 1) & 1, nb) != 0) Q38_ANE_FAIL();
             } else {
                 if (inp->compute_logits) {
                     const NSUInteger last_off = (NSUInteger)(nb - 1) * H * 2u;
@@ -3405,6 +3413,7 @@ int qwen38_native_ane_prefill_chunk(
         }
 
         if (ane_split_failed(ane) != 0) return -1;
+#undef Q38_ANE_FAIL
 
         uint64_t t1 = mach_absolute_time();
 

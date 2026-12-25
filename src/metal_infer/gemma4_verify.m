@@ -1775,6 +1775,7 @@ static BOOL g4_ensure_kv_slot_cap(Gemma4NativeEngine *e, int32_t slot, int32_t n
                                          e->layers[li].head_dim, needed_cap,
                                          e->slot_valid_len[slot], e->max_kv_cap,
                                          e->residency_set, NO)) {
+                if (grew) dmlx_kv_commit_residency(e->residency_set);
                 return NO;
             }
             grew = YES;
@@ -2690,9 +2691,18 @@ Gemma4NativeEngine *gemma4_native_create(const Gemma4ModelDesc *desc) {
     }
 }
 
+static void g4_drain_queue(Gemma4NativeEngine *e) {
+    if (e && e->queue) {
+        id<MTLCommandBuffer> barrier = [e->queue commandBuffer];
+        [barrier commit];
+        [barrier waitUntilCompleted];
+    }
+}
+
 void gemma4_native_destroy(Gemma4NativeEngine *e) {
     if (!e) return;
     @autoreleasepool {
+        g4_drain_queue(e);
         if (@available(macOS 15.0, *)) {
             if (e->residency_set) {
                 dmlx_destroy_residency_set(e->queue, (id<MTLResidencySet>)e->residency_set);
@@ -2803,22 +2813,42 @@ int gemma4_native_set_tap_layers(Gemma4NativeEngine *e, const int32_t *tap_layer
     @autoreleasepool {
         e->tap_count = tap_count;
         for (int32_t i = 0; i < tap_count; ++i) e->tap_layers[i] = tap_layers[i];
-        if (tap_count > 0) {
+        if (tap_count == 0) {
+            if (e->b_taps_bf16 || e->b_taps_f32) {
+                g4_drain_queue(e);
+                if (@available(macOS 15.0, *)) {
+                    if (e->residency_set && e->b_taps_bf16) {
+                        [(id<MTLResidencySet>)e->residency_set removeAllocation:e->b_taps_bf16];
+                        [(id<MTLResidencySet>)e->residency_set commit];
+                    }
+                }
+                e->b_taps_bf16 = nil;
+                e->b_taps_f32 = nil;
+            }
+            return 0;
+        }
+        {
             const size_t bf16_need = G4_MAX_BATCH * (size_t)tap_count * (size_t)e->H * sizeof(uint16_t);
             const size_t f32_need = G4_MAX_LOGIT_ROWS * (size_t)tap_count * (size_t)e->H * sizeof(float);
             if (!e->b_taps_bf16 || e->b_taps_bf16.length < bf16_need) {
-                e->b_taps_bf16 = dmlx_alloc_shared_buf(e->dev, bf16_need, nil);
-                if (!e->b_taps_bf16) return -2;
+                id<MTLBuffer> next_buf = dmlx_alloc_shared_buf(e->dev, bf16_need, nil);
+                if (!next_buf) return -2;
+                id<MTLBuffer> old_buf = e->b_taps_bf16;
+                if (old_buf) g4_drain_queue(e);
+                e->b_taps_bf16 = next_buf;
                 if (@available(macOS 15.0, *)) {
                     if (e->residency_set) {
+                        if (old_buf) [(id<MTLResidencySet>)e->residency_set removeAllocation:old_buf];
                         [(id<MTLResidencySet>)e->residency_set addAllocation:e->b_taps_bf16];
                         [(id<MTLResidencySet>)e->residency_set commit];
                     }
                 }
             }
             if (!e->b_taps_f32 || e->b_taps_f32.length < f32_need) {
-                e->b_taps_f32 = dmlx_alloc_shared_buf(e->dev, f32_need, nil);
-                if (!e->b_taps_f32) return -2;
+                id<MTLBuffer> next_f32 = dmlx_alloc_shared_buf(e->dev, f32_need, nil);
+                if (!next_f32) return -2;
+                if (e->b_taps_f32) g4_drain_queue(e);
+                e->b_taps_f32 = next_f32;
             }
         }
         return 0;
@@ -3349,19 +3379,19 @@ int gemma4_native_prefill_ane(
         if (n_tokens < 256) {
             {
                 id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
-                if (ane_split_prepare(ane, 0, 0, (__bridge void *)cb) != 0) return -1;
-                if (g4_encode_ane_half_attn_and_tail(e, ane, cb, 0, slot, 0, n_tokens, 0, start_pos, ane_inter, gpu_tail, 1) != 0) return -1;
+                if (ane_split_prepare(ane, 0, 0, (__bridge void *)cb) != 0) { g4_drain_queue(e); return -1; }
+                if (g4_encode_ane_half_attn_and_tail(e, ane, cb, 0, slot, 0, n_tokens, 0, start_pos, ane_inter, gpu_tail, 1) != 0) { g4_drain_queue(e); return -1; }
                 [cb commit];
-                if (ane_split_queue(ane, 0, 0, n_tokens) != 0) return -1;
+                if (ane_split_queue(ane, 0, 0, n_tokens) != 0) { g4_drain_queue(e); return -1; }
             }
             for (int32_t li = 0; li < e->num_layers; ++li) {
                 const BOOL has_next = (li + 1 < e->num_layers);
                 const int next_set = (li + 1) & 1;
                 id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
                 if (has_next) {
-                    if (ane_split_prepare(ane, li + 1, next_set, (__bridge void *)cb) != 0) return -1;
+                    if (ane_split_prepare(ane, li + 1, next_set, (__bridge void *)cb) != 0) { g4_drain_queue(e); return -1; }
                 }
-                if (ane_split_encode_wait(ane, 0, (__bridge void *)cb) != 0) return -1;
+                if (ane_split_encode_wait(ane, 0, (__bridge void *)cb) != 0) { g4_drain_queue(e); return -1; }
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 g4_encode_ane_join_half(e, ane, enc, li, 0, n_tokens, 0, gpu_tail, lm_is_f16);
                 if (!has_next && compute_logits && (out_logits_f32 || out_argmax_ids)) {
@@ -3371,14 +3401,15 @@ int gemma4_native_prefill_ane(
                             out_logits_f32 != NULL, out_argmax_ids != NULL,
                             0.0f, 0, 1.0f, 0, 0, 0, NULL) != 0) {
                         [enc endEncoding];
+                        g4_drain_queue(e);
                         return -1;
                     }
                 }
                 [enc endEncoding];
                 if (has_next) {
-                    if (g4_encode_ane_half_attn_and_tail(e, ane, cb, li + 1, slot, 0, n_tokens, 0, start_pos, ane_inter, gpu_tail, 0) != 0) return -1;
+                    if (g4_encode_ane_half_attn_and_tail(e, ane, cb, li + 1, slot, 0, n_tokens, 0, start_pos, ane_inter, gpu_tail, 0) != 0) { g4_drain_queue(e); return -1; }
                     [cb commit];
-                    if (ane_split_queue(ane, 0, next_set, n_tokens) != 0) return -1;
+                    if (ane_split_queue(ane, 0, next_set, n_tokens) != 0) { g4_drain_queue(e); return -1; }
                 } else {
                     if (dmlx_commit_and_wait(cb, "gemma4_prefill_ane_1h") != 0) return -3;
                 }
@@ -3408,17 +3439,17 @@ int gemma4_native_prefill_ane(
         // Prime pipeline: Layer 0 Half 0 (prepares set 0, runs Attn+pack+tail, queues ANE half 0)
         {
             id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
-            if (ane_split_prepare(ane, 0, 0, (__bridge void *)cb) != 0) return -1;
-            if (g4_encode_ane_half_attn_and_tail(e, ane, cb, 0, slot, 0, na, 0, start_pos, ane_inter, gpu_tail, 1) != 0) return -1;
+            if (ane_split_prepare(ane, 0, 0, (__bridge void *)cb) != 0) { g4_drain_queue(e); return -1; }
+            if (g4_encode_ane_half_attn_and_tail(e, ane, cb, 0, slot, 0, na, 0, start_pos, ane_inter, gpu_tail, 1) != 0) { g4_drain_queue(e); return -1; }
             [cb commit];
-            if (ane_split_queue(ane, 0, 0, na) != 0) return -1;
+            if (ane_split_queue(ane, 0, 0, na) != 0) { g4_drain_queue(e); return -1; }
         }
         // Prime pipeline: Layer 0 Half 1 (overlaps with ANE Layer 0 Half 0!)
         {
             id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
-            if (g4_encode_ane_half_attn_and_tail(e, ane, cb, 0, slot, 1, nb, na, start_pos + na, ane_inter, gpu_tail, 1) != 0) return -1;
+            if (g4_encode_ane_half_attn_and_tail(e, ane, cb, 0, slot, 1, nb, na, start_pos + na, ane_inter, gpu_tail, 1) != 0) { g4_drain_queue(e); return -1; }
             [cb commit];
-            if (ane_split_queue(ane, 1, 0, nb) != 0) return -1;
+            if (ane_split_queue(ane, 1, 0, nb) != 0) { g4_drain_queue(e); return -1; }
         }
 
         for (int32_t li = 0; li < e->num_layers; ++li) {
@@ -3429,16 +3460,16 @@ int gemma4_native_prefill_ane(
             {
                 id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
                 if (has_next) {
-                    if (ane_split_prepare(ane, li + 1, next_set, (__bridge void *)cb) != 0) return -1;
+                    if (ane_split_prepare(ane, li + 1, next_set, (__bridge void *)cb) != 0) { g4_drain_queue(e); return -1; }
                 }
-                if (ane_split_encode_wait(ane, 0, (__bridge void *)cb) != 0) return -1;
+                if (ane_split_encode_wait(ane, 0, (__bridge void *)cb) != 0) { g4_drain_queue(e); return -1; }
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 g4_encode_ane_join_half(e, ane, enc, li, 0, na, 0, gpu_tail, lm_is_f16);
                 [enc endEncoding];
                 if (has_next) {
-                    if (g4_encode_ane_half_attn_and_tail(e, ane, cb, li + 1, slot, 0, na, 0, start_pos, ane_inter, gpu_tail, 0) != 0) return -1;
+                    if (g4_encode_ane_half_attn_and_tail(e, ane, cb, li + 1, slot, 0, na, 0, start_pos, ane_inter, gpu_tail, 0) != 0) { g4_drain_queue(e); return -1; }
                     [cb commit];
-                    if (ane_split_queue(ane, 0, next_set, na) != 0) return -1;
+                    if (ane_split_queue(ane, 0, next_set, na) != 0) { g4_drain_queue(e); return -1; }
                 } else {
                     [cb commit];
                 }
@@ -3447,7 +3478,7 @@ int gemma4_native_prefill_ane(
             // Half 1 join + Layer(li+1) Half 1 Attn+pack+tail (overlaps with ANE Layer li+1 Half 0!)
             {
                 id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
-                if (ane_split_encode_wait(ane, 1, (__bridge void *)cb) != 0) return -1;
+                if (ane_split_encode_wait(ane, 1, (__bridge void *)cb) != 0) { g4_drain_queue(e); return -1; }
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 g4_encode_ane_join_half(e, ane, enc, li, 1, nb, na, gpu_tail, lm_is_f16);
                 if (!has_next && compute_logits && (out_logits_f32 || out_argmax_ids)) {
@@ -3457,14 +3488,15 @@ int gemma4_native_prefill_ane(
                             out_logits_f32 != NULL, out_argmax_ids != NULL,
                             0.0f, 0, 1.0f, 0, 0, 0, NULL) != 0) {
                         [enc endEncoding];
+                        g4_drain_queue(e);
                         return -1;
                     }
                 }
                 [enc endEncoding];
                 if (has_next) {
-                    if (g4_encode_ane_half_attn_and_tail(e, ane, cb, li + 1, slot, 1, nb, na, start_pos + na, ane_inter, gpu_tail, 0) != 0) return -1;
+                    if (g4_encode_ane_half_attn_and_tail(e, ane, cb, li + 1, slot, 1, nb, na, start_pos + na, ane_inter, gpu_tail, 0) != 0) { g4_drain_queue(e); return -1; }
                     [cb commit];
-                    if (ane_split_queue(ane, 1, next_set, nb) != 0) return -1;
+                    if (ane_split_queue(ane, 1, next_set, nb) != 0) { g4_drain_queue(e); return -1; }
                 } else {
                     if (dmlx_commit_and_wait(cb, "gemma4_prefill_ane") != 0) return -3;
                 }
