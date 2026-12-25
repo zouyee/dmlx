@@ -1,0 +1,714 @@
+{
+  "version": "v0.0.16",
+  "commit": "d11722b",
+  "hardware": "Apple M4 Pro 48 GB (273 GB/s UMA)",
+  "competitor": "Splash 1.9.1",
+  "protocol": "Unified single ReleaseFast binary (--speculative-mtp 7, default prefix cache enabled on both engines, thinking off, max_tokens=256 on decode scenes, ~6K prompt on prefill_4k, short_ttft_ms = average across cold + warm repeat runs)",
+  "score": "24/24 WIN (6/6 across all 4 models)",
+  "models": {
+    "Qwen4-35B-A3B-4bit": {
+      "dmlx": {
+        "code_t0_tps": 170.35,
+        "text_t0_tps": 125.44,
+        "code_t1_tps": 182.9,
+        "batch2_agg_tps": 215.59,
+        "prefill_4k_tps": 1096.9,
+        "prefill_4k_ttft_ms": 5436.4,
+        "short_ttft_ms": 53.2,
+        "raw": {
+          "code_runs": [
+            {
+              "prompt_tokens": 64,
+              "completion_tokens": 256,
+              "ttft_ms": 112.47491699759848,
+              "total_s": 1.6263884169748053,
+              "decode_tps": 168.43762870457212,
+              "preview": "```python \"\"\" ttl_lru_cache.py — Thread-safe LRU cache with per-entry TTL (Pytho"
+            },
+            {
+              "prompt_tokens": 64,
+              "completion_tokens": 256,
+              "ttft_ms": 6.014332990162075,
+              "total_s": 1.4862521659815684,
+              "decode_tps": 172.26961392053573,
+              "preview": "```python \"\"\" ttl_lru_cache.py — Thread-safe LRU cache with per-entry TTL (Pytho"
+            }
+          ],
+          "text_runs": [
+            {
+              "prompt_tokens": 58,
+              "completion_tokens": 256,
+              "ttft_ms": 100.41549999732524,
+              "total_s": 2.153060540993465,
+              "decode_tps": 124.22995447680988,
+              "preview": "# How an HTTPS Connection Is Established  ## The DNS Lookup  Before your server "
+            },
+            {
+              "prompt_tokens": 58,
+              "completion_tokens": 256,
+              "ttft_ms": 5.809583992231637,
+              "total_s": 2.019333584001288,
+              "decode_tps": 126.64363573458925,
+              "preview": "# How an HTTPS Connection Is Established  ## The DNS Lookup  Before your server "
+            }
+          ],
+          "samp_run": {
+            "prompt_tokens": 64,
+            "completion_tokens": 256,
+            "ttft_ms": 2.7872500068042427,
+            "total_s": 1.3970112910028547,
+            "decode_tps": 182.89743434478788,
+            "preview": "```python \"\"\" ttl_cache.py — Thread-safe LRU cache with per-entry TTL. \"\"\"  from"
+          },
+          "batch2": [
+            {
+              "prompt_tokens": 64,
+              "completion_tokens": 256,
+              "ttft_ms": 2.838749991497025,
+              "total_s": 2.371559833001811,
+              "decode_tps": 107.65302923547696,
+              "preview": "```python \"\"\" ttl_lru_cache.py — Thread-safe LRU cache with per-entry TTL (Pytho"
+            },
+            {
+              "prompt_tokens": 56,
+              "completion_tokens": 256,
+              "ttft_ms": 92.95195899903774,
+              "total_s": 2.3158250419946853,
+              "decode_tps": 114.71640101752912,
+              "preview": "# Token-Bucket Rate Limiter  ## Project Structure  ``` src/   tokenBucketLimiter"
+            }
+          ],
+          "pf_run": {
+            "prompt_tokens": 5963,
+            "completion_tokens": 16,
+            "ttft_ms": 5436.434957984602,
+            "total_s": 5.644913333002478,
+            "decode_tps": 71.94990846755131,
+            "preview": "It returns a dictionary containing the input index (`id`), the integer timestamp"
+          }
+        },
+        "engine": "dmlx",
+        "model_id": "Qwen4-35B-A3B-4bit"
+      },
+      "splash_1_9_1": {
+        "code_t0_tps": 155.42,
+        "text_t0_tps": 124.4,
+        "code_t1_tps": 174.77,
+        "batch2_agg_tps": 199.2,
+        "prefill_4k_tps": 1024.1,
+        "prefill_4k_ttft_ms": 5822.5,
+        "short_ttft_ms": 81.3,
+        "raw": {
+          "code_runs": [
+            {
+              "prompt_tokens": 64,
+              "completion_tokens": 256,
+              "ttft_ms": 118.99641700074426,
+              "total_s": 1.782597250003164,
+              "decode_tps": 153.28196219990056,
+              "preview": "```python \"\"\" ttl_lru_cache.py — Thread-safe LRU cache with per-entry TTL and la"
+            },
+            {
+              "prompt_tokens": 64,
+              "completion_tokens": 256,
+              "ttft_ms": 60.40137500167475,
+              "total_s": 1.678935084000841,
+              "decode_tps": 157.5500087407394,
+              "preview": "```python \"\"\" ttl_lru_cache.py — Thread-safe LRU cache with per-entry TTL and la"
+            }
+          ],
+          "text_runs": [
+            {
+              "prompt_tokens": 58,
+              "completion_tokens": 256,
+              "ttft_ms": 102.29216700099641,
+              "total_s": 2.237926709000021,
+              "decode_tps": 119.4024515829902,
+              "preview": "# How an HTTPS Connection Is Established  ## DNS Lookup  Before any connection c"
+            },
+            {
+              "prompt_tokens": 58,
+              "completion_tokens": 256,
+              "ttft_ms": 57.77875000057975,
+              "total_s": 2.0285162910004146,
+              "decode_tps": 129.39318133181152,
+              "preview": "# How an HTTPS Connection Is Established  ## DNS Lookup  Before any connection c"
+            }
+          ],
+          "samp_run": {
+            "prompt_tokens": 64,
+            "completion_tokens": 256,
+            "ttft_ms": 60.61404199863318,
+            "total_s": 1.5196531250003318,
+            "decode_tps": 174.77256296341662,
+            "preview": "```python \"\"\" tlru.py — Thread-safe LRU cache with per-entry TTL (Python 3.2+). "
+          },
+          "batch2": [
+            {
+              "prompt_tokens": 64,
+              "completion_tokens": 256,
+              "ttft_ms": 253.10950000130106,
+              "total_s": 2.2479792080011975,
+              "decode_tps": 127.82789721924698,
+              "preview": "```python \"\"\" ttl_lru_cache.py — Thread-safe LRU cache with per-entry TTL and la"
+            },
+            {
+              "prompt_tokens": 56,
+              "completion_tokens": 256,
+              "ttft_ms": 107.88879199753865,
+              "total_s": 2.565440499998658,
+              "decode_tps": 103.76180455116749,
+              "preview": "# Token-Bucket Rate Limiter  ## Project Structure  ``` src/   tokenBucketLimiter"
+            }
+          ],
+          "pf_run": {
+            "prompt_tokens": 5963,
+            "completion_tokens": 16,
+            "ttft_ms": 5822.520417001215,
+            "total_s": 5.990815666998969,
+            "decode_tps": 89.129075242469,
+            "preview": "It returns a dictionary containing the input index (`id`), the extracted integer"
+          }
+        },
+        "engine": "splash",
+        "model_id": "local/qwen4-35b-a3b-4bit"
+      },
+      "delta_pct_positive_is_dmlx_faster": {
+        "code_t0_tps": 9.61,
+        "text_t0_tps": 0.84,
+        "code_t1_tps": 4.65,
+        "batch2_agg_tps": 8.23,
+        "prefill_4k_tps": 7.11,
+        "short_ttft_ms": 34.56
+      }
+    },
+    "Qwen3.8-27B-4bit": {
+      "dmlx": {
+        "code_t0_tps": 57.35,
+        "text_t0_tps": 42.93,
+        "code_t1_tps": 62.07,
+        "batch2_agg_tps": 76.1,
+        "prefill_4k_tps": 378.5,
+        "prefill_4k_ttft_ms": 15724.3,
+        "short_ttft_ms": 225.1,
+        "raw": {
+          "code_runs": [
+            {
+              "prompt_tokens": 53,
+              "completion_tokens": 256,
+              "ttft_ms": 510.17729099839926,
+              "total_s": 4.966576749982778,
+              "decode_tps": 57.22108225417363,
+              "preview": "```python \"\"\"Thread-safe LRU cache with per-entry TTL.\"\"\"  from __future__ impor"
+            },
+            {
+              "prompt_tokens": 53,
+              "completion_tokens": 256,
+              "ttft_ms": 14.216417010175064,
+              "total_s": 4.450038875016617,
+              "decode_tps": 57.48652080060994,
+              "preview": "```python \"\"\"Thread-safe LRU cache with per-entry TTL.\"\"\"  from __future__ impor"
+            }
+          ],
+          "text_runs": [
+            {
+              "prompt_tokens": 47,
+              "completion_tokens": 256,
+              "ttft_ms": 435.9010829939507,
+              "total_s": 6.4013876669923775,
+              "decode_tps": 42.74588441519614,
+              "preview": "When you type a URL into your browser or send a request from your application, t"
+            },
+            {
+              "prompt_tokens": 47,
+              "completion_tokens": 256,
+              "ttft_ms": 12.131374998716637,
+              "total_s": 5.926761042006547,
+              "decode_tps": 43.113434712980556,
+              "preview": "When you type a URL into your browser or send a request from your application, t"
+            }
+          ],
+          "samp_run": {
+            "prompt_tokens": 53,
+            "completion_tokens": 256,
+            "ttft_ms": 7.024708000244573,
+            "total_s": 4.115035666996846,
+            "decode_tps": 62.07383635176202,
+            "preview": "```python \"\"\" Thread-safe LRU cache with per-entry TTL support.  Python 3.12+ \"\""
+          },
+          "batch2": [
+            {
+              "prompt_tokens": 53,
+              "completion_tokens": 256,
+              "ttft_ms": 4.605791997164488,
+              "total_s": 6.724283417017432,
+              "decode_tps": 37.948249042561905,
+              "preview": "```python \"\"\"Thread-safe LRU cache with per-entry TTL and lazy expiry.\"\"\"  from "
+            },
+            {
+              "prompt_tokens": 45,
+              "completion_tokens": 256,
+              "ttft_ms": 436.18087499635294,
+              "total_s": 5.976754791015992,
+              "decode_tps": 46.02411300076881,
+              "preview": "```typescript // tokenBucketRateLimiter.ts export class TokenBucketRateLimiter {"
+            }
+          ],
+          "pf_run": {
+            "prompt_tokens": 5952,
+            "completion_tokens": 16,
+            "ttft_ms": 15724.345583992545,
+            "total_s": 16.322869499999797,
+            "decode_tps": 25.061655180071774,
+            "preview": "`process_record` returns a dictionary containing the record's ID, integer timest"
+          }
+        },
+        "engine": "dmlx",
+        "model_id": "Qwen3.8-27B-4bit"
+      },
+      "splash_1_9_1": {
+        "code_t0_tps": 55.33,
+        "text_t0_tps": 37.09,
+        "code_t1_tps": 56.63,
+        "batch2_agg_tps": 66.35,
+        "prefill_4k_tps": 372.7,
+        "prefill_4k_ttft_ms": 15968.0,
+        "short_ttft_ms": 290.0,
+        "raw": {
+          "code_runs": [
+            {
+              "prompt_tokens": 53,
+              "completion_tokens": 256,
+              "ttft_ms": 444.32541700371075,
+              "total_s": 5.007960417002323,
+              "decode_tps": 55.87651072008992,
+              "preview": "```python \"\"\"Thread-safe LRU cache with per-entry TTL.\"\"\"  from __future__ impor"
+            },
+            {
+              "prompt_tokens": 53,
+              "completion_tokens": 256,
+              "ttft_ms": 205.35354199819267,
+              "total_s": 4.859765291999793,
+              "decode_tps": 54.7867300309029,
+              "preview": "```python \"\"\"Thread-safe LRU cache with per-entry TTL.\"\"\"  from __future__ impor"
+            }
+          ],
+          "text_runs": [
+            {
+              "prompt_tokens": 47,
+              "completion_tokens": 256,
+              "ttft_ms": 374.6594159892993,
+              "total_s": 7.252568124997197,
+              "decode_tps": 37.07522312211417,
+              "preview": "When you type a URL into your browser or send a request from your application, t"
+            },
+            {
+              "prompt_tokens": 47,
+              "completion_tokens": 256,
+              "ttft_ms": 145.04083299834747,
+              "total_s": 7.01869345799787,
+              "decode_tps": 37.0981796596126,
+              "preview": "When you type a URL into your browser or send a request from your application, t"
+            }
+          ],
+          "samp_run": {
+            "prompt_tokens": 53,
+            "completion_tokens": 256,
+            "ttft_ms": 205.0235829956364,
+            "total_s": 4.7078727499902016,
+            "decode_tps": 56.630810969446756,
+            "preview": "```python \"\"\"Thread-safe LRU cache with per-entry TTL.\"\"\"  from __future__ impor"
+          },
+          "batch2": [
+            {
+              "prompt_tokens": 53,
+              "completion_tokens": 256,
+              "ttft_ms": 203.1295000051614,
+              "total_s": 7.7135112499963725,
+              "decode_tps": 33.95300112411708,
+              "preview": "```python \"\"\"Thread-safe LRU cache with per-entry TTL.\"\"\"  from __future__ impor"
+            },
+            {
+              "prompt_tokens": 45,
+              "completion_tokens": 256,
+              "ttft_ms": 798.0600000009872,
+              "total_s": 5.822069665999152,
+              "decode_tps": 50.75627177348133,
+              "preview": "```typescript // tokenBucketRateLimiter.ts export class TokenBucketRateLimiter {"
+            }
+          ],
+          "pf_run": {
+            "prompt_tokens": 5952,
+            "completion_tokens": 16,
+            "ttft_ms": 15968.029249997926,
+            "total_s": 16.41469595799572,
+            "decode_tps": 33.58208644480872,
+            "preview": "`process_record` returns a dictionary containing the record's ID, integer timest"
+          }
+        },
+        "engine": "splash",
+        "model_id": "mlx-community/Qwen3.8-27B-4bit"
+      },
+      "delta_pct_positive_is_dmlx_faster": {
+        "code_t0_tps": 3.65,
+        "text_t0_tps": 15.75,
+        "code_t1_tps": 9.61,
+        "batch2_agg_tps": 14.69,
+        "prefill_4k_tps": 1.56,
+        "short_ttft_ms": 22.38
+      }
+    },
+    "Inkling-2-Mini-4bit": {
+      "dmlx": {
+        "code_t0_tps": 82.66,
+        "text_t0_tps": 64.16,
+        "code_t1_tps": 80.78,
+        "batch2_agg_tps": 109.68,
+        "prefill_4k_tps": 698.6,
+        "prefill_4k_ttft_ms": 10473.4,
+        "short_ttft_ms": 130.9,
+        "raw": {
+          "code_runs": [
+            {
+              "prompt_tokens": 60,
+              "completion_tokens": 256,
+              "ttft_ms": 228.67529198992997,
+              "total_s": 3.32828212500317,
+              "decode_tps": 82.26849847020928,
+              "preview": ""
+            },
+            {
+              "prompt_tokens": 60,
+              "completion_tokens": 256,
+              "ttft_ms": 50.91462499694899,
+              "total_s": 3.1210239169886336,
+              "decode_tps": 83.05893235304754,
+              "preview": ""
+            }
+          ],
+          "text_runs": [
+            {
+              "prompt_tokens": 49,
+              "completion_tokens": 256,
+              "ttft_ms": 210.95891698496416,
+              "total_s": 4.238195582991466,
+              "decode_tps": 63.3188513981384,
+              "preview": ""
+            },
+            {
+              "prompt_tokens": 49,
+              "completion_tokens": 256,
+              "ttft_ms": 46.76862500491552,
+              "total_s": 3.97020787501242,
+              "decode_tps": 64.99399729446868,
+              "preview": ""
+            }
+          ],
+          "samp_run": {
+            "prompt_tokens": 60,
+            "completion_tokens": 256,
+            "ttft_ms": 48.92033300711773,
+            "total_s": 3.2056984170048963,
+            "decode_tps": 80.7785638441411,
+            "preview": ""
+          },
+          "batch2": [
+            {
+              "prompt_tokens": 60,
+              "completion_tokens": 256,
+              "ttft_ms": 230.15104100340977,
+              "total_s": 4.6639330410107505,
+              "decode_tps": 57.51297650619219,
+              "preview": ""
+            },
+            {
+              "prompt_tokens": 51,
+              "completion_tokens": 256,
+              "ttft_ms": 230.0576250127051,
+              "total_s": 4.323277999996208,
+              "decode_tps": 62.298136098041816,
+              "preview": "Here's a reusable token-bucket rate limiter with Jest tests:  ```typescript // t"
+            }
+          ],
+          "pf_run": {
+            "prompt_tokens": 7317,
+            "completion_tokens": 16,
+            "ttft_ms": 10473.356665985193,
+            "total_s": 10.571495374984806,
+            "decode_tps": 152.8448881476432,
+            "preview": ""
+          }
+        },
+        "engine": "dmlx",
+        "model_id": "Inkling-2-Mini-4bit"
+      },
+      "splash_1_9_1": {
+        "code_t0_tps": 80.9,
+        "text_t0_tps": 61.83,
+        "code_t1_tps": 75.39,
+        "batch2_agg_tps": 104.39,
+        "prefill_4k_tps": 647.9,
+        "prefill_4k_ttft_ms": 11294.1,
+        "short_ttft_ms": 183.5,
+        "raw": {
+          "code_runs": [
+            {
+              "prompt_tokens": 60,
+              "completion_tokens": 256,
+              "ttft_ms": 222.41574999861768,
+              "total_s": 3.324300874999608,
+              "decode_tps": 82.20807338889398,
+              "preview": ""
+            },
+            {
+              "prompt_tokens": 60,
+              "completion_tokens": 256,
+              "ttft_ms": 156.48249999867403,
+              "total_s": 3.360330832998443,
+              "decode_tps": 79.59178259891068,
+              "preview": ""
+            }
+          ],
+          "text_runs": [
+            {
+              "prompt_tokens": 49,
+              "completion_tokens": 256,
+              "ttft_ms": 210.52920800138963,
+              "total_s": 4.335630417001084,
+              "decode_tps": 61.81666511446286,
+              "preview": ""
+            },
+            {
+              "prompt_tokens": 49,
+              "completion_tokens": 256,
+              "ttft_ms": 136.36958300048718,
+              "total_s": 4.260199208001723,
+              "decode_tps": 61.83572630014355,
+              "preview": ""
+            }
+          ],
+          "samp_run": {
+            "prompt_tokens": 60,
+            "completion_tokens": 256,
+            "ttft_ms": 156.20399999897927,
+            "total_s": 3.538783374999184,
+            "decode_tps": 75.38625756564383,
+            "preview": ""
+          },
+          "batch2": [
+            {
+              "prompt_tokens": 60,
+              "completion_tokens": 256,
+              "ttft_ms": 157.33120900040376,
+              "total_s": 4.900652959000581,
+              "decode_tps": 53.75979396716878,
+              "preview": ""
+            },
+            {
+              "prompt_tokens": 51,
+              "completion_tokens": 256,
+              "ttft_ms": 399.84199999889825,
+              "total_s": 4.190911166999285,
+              "decode_tps": 67.26334676762545,
+              "preview": "Here's a reusable token-bucket rate limiter with Jest tests:  ```ts // token-buc"
+            }
+          ],
+          "pf_run": {
+            "prompt_tokens": 7317,
+            "completion_tokens": 16,
+            "ttft_ms": 11294.148875000246,
+            "total_s": 11.346928708000632,
+            "decode_tps": 284.19945928760825,
+            "preview": ""
+          }
+        },
+        "engine": "splash",
+        "model_id": "local/inkling-2-mini-4bit"
+      },
+      "delta_pct_positive_is_dmlx_faster": {
+        "code_t0_tps": 2.18,
+        "text_t0_tps": 3.77,
+        "code_t1_tps": 7.15,
+        "batch2_agg_tps": 5.07,
+        "prefill_4k_tps": 7.83,
+        "short_ttft_ms": 28.66
+      }
+    },
+    "Muse-Glimmer-1.5-30B-4bit": {
+      "dmlx": {
+        "code_t0_tps": 54.01,
+        "text_t0_tps": 37.46,
+        "code_t1_tps": 50.05,
+        "batch2_agg_tps": 67.66,
+        "prefill_4k_tps": 407.3,
+        "prefill_4k_ttft_ms": 13973.2,
+        "short_ttft_ms": 232.4,
+        "raw": {
+          "code_runs": [
+            {
+              "prompt_tokens": 184,
+              "completion_tokens": 256,
+              "ttft_ms": 533.5608749883249,
+              "total_s": 5.298443749983562,
+              "decode_tps": 53.516530561153594,
+              "preview": "```python # lru_ttl_cache.py \"\"\" Thread-safe LRU cache with per-entry TTL.  Feat"
+            },
+            {
+              "prompt_tokens": 184,
+              "completion_tokens": 256,
+              "ttft_ms": 11.78304199129343,
+              "total_s": 4.689871124981437,
+              "decode_tps": 54.50944819256352,
+              "preview": "```python # lru_ttl_cache.py \"\"\" Thread-safe LRU cache with per-entry TTL.  Feat"
+            }
+          ],
+          "text_runs": [
+            {
+              "prompt_tokens": 178,
+              "completion_tokens": 256,
+              "ttft_ms": 452.95804098714143,
+              "total_s": 7.341902207990643,
+              "decode_tps": 37.01583200824778,
+              "preview": "When a client wants to talk to a server over HTTPS, it doesn't just open a conne"
+            },
+            {
+              "prompt_tokens": 178,
+              "completion_tokens": 256,
+              "ttft_ms": 6.769750005332753,
+              "total_s": 6.734594957990339,
+              "decode_tps": 37.90229266024182,
+              "preview": "When a client wants to talk to a server over HTTPS, it doesn't just open a conne"
+            }
+          ],
+          "samp_run": {
+            "prompt_tokens": 184,
+            "completion_tokens": 256,
+            "ttft_ms": 4.724541009636596,
+            "total_s": 5.099853374995291,
+            "decode_tps": 50.047802186883416,
+            "preview": "```python # lru_ttl_cache.py \"\"\"Thread-safe LRU cache with per-entry TTL.  Featu"
+          },
+          "batch2": [
+            {
+              "prompt_tokens": 184,
+              "completion_tokens": 256,
+              "ttft_ms": 5.1437919901218265,
+              "total_s": 7.5620442499930505,
+              "decode_tps": 33.7439935086017,
+              "preview": "```python # lru_ttl_cache.py \"\"\" Thread-safe LRU cache with per-entry TTL.  Feat"
+            },
+            {
+              "prompt_tokens": 178,
+              "completion_tokens": 256,
+              "ttft_ms": 452.27283297572285,
+              "total_s": 6.454621249984484,
+              "decode_tps": 42.48337188781152,
+              "preview": "```typescript // token-bucket.ts  export interface TokenBucketOptions {   /** Ma"
+            }
+          ],
+          "pf_run": {
+            "prompt_tokens": 5691,
+            "completion_tokens": 16,
+            "ttft_ms": 13973.16291599418,
+            "total_s": 14.404920791013865,
+            "decode_tps": 34.74169405553084,
+            "preview": "`process_record` returns a dict with `id` (the input index),"
+          }
+        },
+        "engine": "dmlx",
+        "model_id": "Muse-Glimmer-1.5-30B-MLX-4bit"
+      },
+      "splash_1_9_1": {
+        "code_t0_tps": 53.9,
+        "text_t0_tps": 33.53,
+        "code_t1_tps": 47.81,
+        "batch2_agg_tps": 63.13,
+        "prefill_4k_tps": 401.7,
+        "prefill_4k_ttft_ms": 14193.5,
+        "short_ttft_ms": 412.7,
+        "raw": {
+          "code_runs": [
+            {
+              "prompt_tokens": 195,
+              "completion_tokens": 256,
+              "ttft_ms": 586.4233339962084,
+              "total_s": 5.059762958990177,
+              "decode_tps": 57.004390763275396,
+              "preview": "```python # lru_ttl_cache.py \"\"\"Thread-safe LRU cache with per-entry TTL (Python"
+            },
+            {
+              "prompt_tokens": 195,
+              "completion_tokens": 256,
+              "ttft_ms": 324.6061669924529,
+              "total_s": 5.343787167003029,
+              "decode_tps": 50.80510146963472,
+              "preview": "```python # lru_ttl_cache.py \"\"\"Thread-safe LRU cache with per-entry TTL (Python"
+            }
+          ],
+          "text_runs": [
+            {
+              "prompt_tokens": 189,
+              "completion_tokens": 256,
+              "ttft_ms": 500.88483399304096,
+              "total_s": 8.295947499995236,
+              "decode_tps": 32.71301475383523,
+              "preview": "When a client wants to talk to a server over HTTPS, it doesn't just open a conne"
+            },
+            {
+              "prompt_tokens": 189,
+              "completion_tokens": 256,
+              "ttft_ms": 274.9375840066932,
+              "total_s": 7.6991629999974975,
+              "decode_tps": 34.34701746134534,
+              "preview": "When a client wants to talk to a server over HTTPS, it doesn't just open a conne"
+            }
+          ],
+          "samp_run": {
+            "prompt_tokens": 195,
+            "completion_tokens": 256,
+            "ttft_ms": 324.7189999965485,
+            "total_s": 5.658001250005327,
+            "decode_tps": 47.81295795840924,
+            "preview": "```python # lru_ttl_cache.py \"\"\" Thread-safe LRU cache with per-entry TTL (Pytho"
+          },
+          "batch2": [
+            {
+              "prompt_tokens": 195,
+              "completion_tokens": 256,
+              "ttft_ms": 1094.3955410039052,
+              "total_s": 8.103513416004716,
+              "decode_tps": 36.38118298873244,
+              "preview": "```python # lru_ttl_cache.py \"\"\"Thread-safe LRU cache with per-entry TTL (Python"
+            },
+            {
+              "prompt_tokens": 189,
+              "completion_tokens": 256,
+              "ttft_ms": 494.1743749950547,
+              "total_s": 7.722706457992899,
+              "decode_tps": 35.27687185615221,
+              "preview": "```typescript // token-bucket.ts  export interface TokenBucketOptions {   /** Ma"
+            }
+          ],
+          "pf_run": {
+            "prompt_tokens": 5702,
+            "completion_tokens": 16,
+            "ttft_ms": 14193.489833007334,
+            "total_s": 14.577383042007568,
+            "decode_tps": 39.07336636421416,
+            "preview": "`process_record` returns a dict with `id` (the input index),"
+          }
+        },
+        "engine": "splash",
+        "model_id": "mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit"
+      },
+      "delta_pct_positive_is_dmlx_faster": {
+        "code_t0_tps": 0.2,
+        "text_t0_tps": 11.72,
+        "code_t1_tps": 4.69,
+        "batch2_agg_tps": 7.18,
+        "prefill_4k_tps": 1.39,
+        "short_ttft_ms": 43.69
+      }
+    }
+  }
+}

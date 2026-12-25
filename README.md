@@ -2,7 +2,7 @@
 
 **Zero-MLX native Metal + ANE + CPU SME inference runtime for local AI agents on Apple Silicon.**
 
-Single **`6.9 MB`** self-contained Zig binary — zero Python runtime, zero `libmlx` / `libmlxc` / `libc++` linkage on all 5 flagship paths — built for lossless speculative decoding (`T=0` and `T>0`), sub-second warm agent turns, and memory-bounded execution on macOS.
+Single **`7.9 MB`** self-contained Zig binary — zero Python runtime, zero `mlx-c` / `libmlx` / `libc++` linkage across all **6 flagship native paths** — built for lossless speculative decoding (`T=0` and `T>0`), sub-second warm agent turns, and memory-bounded execution on macOS.
 
 [![CI](https://github.com/zouyee/dmlx/actions/workflows/ci.yml/badge.svg)](https://github.com/zouyee/dmlx/actions/workflows/ci.yml)
 [![macOS](https://img.shields.io/badge/platform-macOS-black?logo=apple)](https://support.apple.com/macos)
@@ -33,17 +33,18 @@ dmlx status
 
 ## Flagship scorecard (Apple M4 Pro · 48 GB · 273 GB/s)
 
-All flagship models run on the **Zero-MLX Native Metal + ANE** runtime (`DmlxMetalRuntime`). Multi-scene numbers are medians across 6 scenes (`code`, `file_edit`, `json`, `math`, `summary`, `prose`) with raw JSON artifacts linked under [Benchmarks](#benchmarks).
+All 6 flagship models run in one **Zero-MLX Native Metal + ANE** binary (`7.9 MB`, zero `mlx-c`). See [Head-to-Head vs Splash 1.9.1 (v0.0.16)](#head-to-head-vs-splash-191-v0016-apple-m4-pro-48-gb) and [Multi-scene benchmarks](#benchmarks) for full per-scene breakdowns and raw JSON artifacts.
 
-| Model | Memory (RSS) | Decode (`T=0 / T=0.7`) | Prefill | Warm TTFT (`PrefixCache`) | Concurrent (`B=2`, `T=0.7`) |
+| Model | Memory (RSS) | Decode (`code_t0 / text_t0 / code_t1`) | Prefill | Warm TTFT (`PrefixCache`) | Concurrent (`B=2`) |
 |---|---:|---:|---:|---:|---:|
-| **Qwen4-35B-A3B-4bit** + DFlash2 + ANE | ~7.6–8.6 GB *(11.5 GB PLE via CPU `pread`)* | **139.6 / 130.1 tok/s** *(math 224.6 · 4D gmean 252.44)* | **1,002.5 tok/s** *(8.2K)* | **0.15 s** *(6K, 38.9×)* | **132.7 tok/s** *(pure dec ~183)* |
-| **Inkling-2-Mini-4bit** + DFlash2 + ANE | ~18.0 GB | **72.6 / 69.4 tok/s** *(math 92.9)* | **673.3 tok/s** *(10.3K)* | **0.21 s** *(6K, 43.4×)* | **81.8 tok/s** |
-| **Muse-Glimmer-1.5-30B-4bit** + DFlash2 + ANE | ~18.5 GB *(~11.8 GB w/ 3-bit MLP)* | **51.6 / 50.6 tok/s** *(edit 74.5 · summary 93.5)* | **373.5 tok/s** *(8.8K)* | **0.56 s** *(5.2K, 25.6×)* | **65.3 tok/s** *(pure dec B=2)* |
-| **Qwen3.8-27B-4bit** + DSpine / DFlash2 + ANE | ~17.1–19.4 GB | **56.35 tok/s** *(lossless single)* | **351.7 / 328.4 tok/s** *(2K / 8K)* | **0.15 s** | **62.49 tok/s** *(DSpine)* |
+| **Qwen4-35B-A3B-4bit** + DFlash2 + ANE | ~7.6–9.3 GB *(11.5 GB PLE via CPU `pread`)* | **170.4 / 125.4 / 182.9 tok/s** *(edit `W=16` up to 326)* | **1,096.9 tok/s** *(6K)* | **0.15 s** *(6K, 38.9×)* | **215.6 tok/s** *(agg)* |
+| **Inkling-2-Mini-4bit** + DFlash2 + ANE | ~18.0 GB | **82.7 / 64.2 / 80.8 tok/s** | **698.6 tok/s** *(6K)* | **0.21 s** *(6K, 43.4×)* | **109.7 tok/s** *(agg)* |
+| **Qwen3.8-27B-4bit** + DSpine / DFlash2 + ANE | ~17.1–19.4 GB | **57.4 / 42.9 / 62.1 tok/s** *(edit `W=16` 116.4)* | **378.5 tok/s** *(6K)* | **0.15 s** | **76.1 tok/s** *(agg)* |
+| **Muse-Glimmer-1.5-30B-4bit** + DFlash2 + ANE | ~18.5 GB *(~11.8 GB w/ 3-bit MLP)* | **54.0 / 37.5 / 50.1 tok/s** | **407.3 tok/s** *(6K)* | **0.56 s** *(5.2K, 25.6×)* | **67.7 tok/s** *(agg)* |
+| **Gemma-4-31B-IT-4bit** + DFlash2 + ANE *(NEW)* | ~19.5 GB | **44.1 / 33.1 tok/s** *(edit `W=16` **91.7**)* | **253.9 / 198.6 tok/s** *(3.5K / 14.3K)* | `294.7 ms` *(short)* | **43.3 tok/s** *(43.0–44.3)* |
 | **Qwen3-Omni-30B-A3B-4bit** (Native Realtime) | 21.5–22.5 GiB *(flat 100+ turns)* | **90.4 ms** median first-audio | **41.1 ms** barge-in cancel | `WS /v1/realtime` | Audio + Vision + Voice + `<tool_call>` |
 
-> **Project status:** actively developed and regularly benchmarked on the 5 flagship native Metal + ANE paths above.
+> **Project status:** actively developed and regularly benchmarked across all **6 flagship native Metal + ANE paths** (`24/24` H2H win vs Splash 1.9.1 on v0.0.16; `373/373` unit tests; `6/6` natural-stop smoke pass).
 
 ---
 
@@ -60,7 +61,7 @@ All flagship models run on the **Zero-MLX Native Metal + ANE** runtime (`DmlxMet
 
 ### 3. Built for long-horizon agents & full-duplex Realtime
 - **One-command harness wiring:** `dmlx connect --all --apply` configures **Claude Code**, **Codex** (`/v1/responses`), **pi**, **OpenCode**, **dsh**, **aider**, and **Cline** against OpenAI Chat Completions, Responses, and Anthropic Messages APIs.
-- **Unified 8-slot byte-budgeted `PrefixCache`:** all 5 native runners share `PrefixCache(Slot, 8)` with RAM-adaptive budgets (`<=24 GB -> 256 MB`, `<=48 GB -> 1 GB`, `>48 GB -> 2 GB`, `DMLX_PREFIX_CACHE_MB` override), disk-persisted snapshots (`~/.cache/dmlx/snaps/`), and startup warmup replay — cutting 5–6K multi-turn agent TTFT by **19–43×** (`0.15–0.75 s`).
+- **Unified 8-slot byte-budgeted `PrefixCache`:** all 6 native runners share `PrefixCache(Slot, 8)` with RAM-adaptive budgets (`<=24 GB -> 256 MB`, `<=48 GB -> 1 GB`, `>48 GB -> 2 GB`, `>=96 GB -> 4 GB`, `>=192 GB -> 8 GB`, `DMLX_PREFIX_CACHE_MB` override), disk-persisted snapshots (`~/.cache/dmlx/snaps/`), and startup warmup replay — cutting 5–6K multi-turn agent TTFT by **19–43×** (`0.15–0.75 s`).
 - **Native `/v1/realtime`:** single-model full-duplex Audio-in + Vision-in + 24 kHz Voice-out + `<tool_call>` on Qwen3-Omni (`90.4 ms` first-audio, `41.1 ms` barge-in, 0 OOM across 100+ turns).
 
 ### 4. Memory-bounded & verifiable
@@ -73,10 +74,11 @@ All flagship models run on the **Zero-MLX Native Metal + ANE** runtime (`DmlxMet
 
 | Path | Execution | Best for | Status |
 |---|---|---|---|
-| **Qwen4-35B-A3B-4bit** + DFlash2 + ANE + MFlashKV | Zero-MLX Metal + 3-engine ANE/SME + CPU `pread` PLE + Hadamard INT8 / SSD KV | Highest-speed local MoE (**139.6 / 130.1 tok/s** median), low RSS (`7.6–8.6 GB`), 1K tok/s 8K prefill | **Flagship (v0.0.15)** |
-| **Inkling-2-Mini-4bit** + DFlash2 + ANE + MFlashKV | Zero-MLX Metal + resident ANE + 8-slot `PrefixCache` + `T>0` 4-slot batching | Fast local agent MoE (**72.6 / 69.4 tok/s** median, **81.8 tok/s** `B=2`, **0.21 s** 6K warm TTFT) | **Flagship (v0.0.15)** |
-| **Muse-Glimmer-1.5-30B-4bit** + DFlash2 + ANE | Zero-MLX Metal + `BN=16 BM=16` single-read verify + 0-MB Q8 FlashAttention + 2560-tok ANE | 30B dense + vision + long-context coding (**51.6 / 50.6 tok/s** median, edit **74.5**, summary **93.5**) | **Flagship (v0.0.15)** |
-| **Qwen3.8-27B-4bit** + DSpine / DFlash2 / MTP + ANE | Zero-MLX Metal + ANE split + LoRA merge + Hadamard INT8 / SSD KV | 27B dense coding & vision (**56.35 tok/s** single / **62.49 tok/s** pair, `351.7 tok/s` 2K prefill) | **Flagship (v0.0.15)** |
+| **Qwen4-35B-A3B-4bit** + DFlash2 + ANE + MFlashKV | Zero-MLX Metal 4.0 MPP + 3-engine ANE/SME + CPU `pread` PLE + Hadamard INT8 / SSD KV | Highest-speed local MoE (**170.4 / 182.9 tok/s** `T=0/T=1`, `B=2` **215.6 tok/s**), low RSS (`7.6–9.3 GB`), 1.1K tok/s prefill | **Flagship (v0.0.16)** |
+| **Inkling-2-Mini-4bit** + DFlash2 + ANE + MFlashKV | Zero-MLX Metal + resident ANE + 8-slot `PrefixCache` + `T>0` batching | Fast local agent MoE (**82.7 / 80.8 tok/s**, **109.7 tok/s** `B=2`, **0.21 s** 6K warm TTFT) | **Flagship (v0.0.16)** |
+| **Qwen3.8-27B-4bit** + DSpine / DFlash2 / MTP + ANE | Zero-MLX Metal + 2-half ANE + LoRA merge + BF16 GDN + Hadamard INT8 / SSD KV | 27B dense coding & vision (**57.4 / 62.1 tok/s**, **76.1 tok/s** `B=2`, `W=16` edit **116.4 tok/s**) | **Flagship (v0.0.16)** |
+| **Muse-Glimmer-1.5-30B-4bit** + DFlash2 + ANE | Zero-MLX Metal + `BN=8` SwiGLU (`230.4 GB/s`) + 0-MB Q8 FA + 2-half ANE + 3-bit MLP | 30B dense + vision + 1M coding (**54.0 / 50.1 tok/s**, **67.7 tok/s** `B=2`, `407.3 tok/s` prefill) | **Flagship (v0.0.16)** |
+| **Gemma-4-31B-IT-4bit** + DFlash2 + ANE *(NEW)* | Zero-MLX Metal (`WK=6` `H=5376`) + 2-half ANE GeGLU + 27L ViT + `vocab_split` DFlash2 | 31B dense + 256K + vision + tool calls (**44.1 tok/s** code, **91.7 tok/s** `W=16` edit, **253.9 tok/s** 3.5K prefill) | **Flagship (v0.0.16)** |
 | **Qwen3-Omni-30B-A3B-4bit** | Zero-MLX single-CB Metal (Thinker + Talker + CodePredictor + NLC Code2Wav) | Local full-duplex Realtime voice + vision + desktop `<tool_call>` (**90.4 ms** first-audio) | **Flagship (v0.0.14)** |
 | **DeepSeek V4 Flash** (284B MoE) | Native Metal + packed SSD-streamed experts (`NATIVE_SMELT_N=20`) | Running a 284B MoE model within a 48 GB memory budget (`1.24 tok/s`, `20.3 GiB` RSS) | **Native / memory-bounded** |
 
@@ -104,6 +106,7 @@ Pulled models land in `~/.cache/dmlx/models/` (override with `DMLX_MODEL_HOME`).
 - `qwen4-35b-a3b-4bit` (+ `qwen4-35b-a3b-dflash2`)
 - `inkling-2-mini-4bit` (+ `inkling-2-mini-dflash2`)
 - `muse-glimmer-1.5-30b-4bit` (+ `muse-glimmer-1.5-30b-dflash2`)
+- `gemma-4-31b-it-4bit` (+ `gemma-4-31b-it-dflash2`)
 - `qwen3.8-27b-4bit` (+ `qwen3.8-27b-dspine` / `qwen3.8-27b-dflash2` / `qwen3.8-27b-mtp-4bit`)
 - `qwen3.8-27b-super-adapter-4bit`
 - `deepseek-v4-flash-4bit`
@@ -155,6 +158,9 @@ dmlx serve --model ~/models/Inkling-2-Mini-4bit --speculative-mtp 7 --port 8080
 # Qwen3.8-27B + DSpine / DFlash2 / MTP (optional LoRA load-time merge via DMLX_LORA_ADAPTER)
 dmlx serve --model ~/models/Qwen3.8-27B-4bit --speculative-mtp 7 --port 8080
 
+# Gemma 4 31B-IT + DFlash2 + ANE GeGLU (Zero-MLX default)
+dmlx serve --model ~/models/gemma-4-31b-it-4bit --speculative-mtp 7 --port 8080
+
 # Qwen3-Omni-30B-A3B Native Realtime (WS /v1/realtime + HTTP)
 dmlx serve --model ~/models/Qwen3-Omni-30B-A3B-Instruct-4bit --port 8080
 ```
@@ -172,6 +178,28 @@ Companion drafters in `~/.cache/dmlx/models/` or sibling directories are discove
 ## Benchmarks
 
 Every number below is tied to a specific model, hardware host, protocol, and raw artifact. Do not compare figures across different prompt templates, thinking modes, sampling settings, or cache states.
+
+### Head-to-Head vs Splash 1.9.1 (v0.0.16, Apple M4 Pro 48 GB)
+
+Single unified Zero-MLX `ReleaseFast` binary (`7.9 MB`, `--speculative-mtp 7`, thinking off, default prefix cache enabled on both engines, `max_tokens=256` on decode scenes, ~6K prompt on `prefill_4k`, `short_ttft` averaged across cold + warm repeat runs). Raw JSON: [`benchmarks/results/h2h_v0.0.16_vs_splash191.json`](benchmarks/results/h2h_v0.0.16_vs_splash191.json).
+
+| Model | `code_t0` (tok/s) | `text_t0` (tok/s) | `code_t1` (tok/s) | `batch2_agg` (tok/s) | `prefill_4k` (tok/s) | `short_ttft` (ms, lower is better) | Score |
+|---|---:|---:|---:|---:|---:|---:|:---:|
+| **Qwen4-35B-A3B** | **170.35** vs 155.42 (+9.6%) | **125.44** vs 124.40 (+0.8%) | **182.90** vs 174.77 (+4.7%) | **215.59** vs 199.20 (+8.2%) | **1,096.9** vs 1,024.1 (+7.1%) | **53.2** vs 81.3 (-34.6%) | **6/6** |
+| **Qwen3.8-27B** | **57.35** vs 55.33 (+3.7%) | **42.93** vs 37.09 (+15.8%) | **62.07** vs 56.63 (+9.6%) | **76.10** vs 66.35 (+14.7%) | **378.5** vs 372.7 (+1.6%) | **225.1** vs 290.0 (-22.4%) | **6/6** |
+| **Inkling-2-Mini** | **82.66** vs 80.90 (+2.2%) | **64.16** vs 61.83 (+3.8%) | **80.78** vs 75.39 (+7.2%) | **109.68** vs 104.39 (+5.1%) | **698.6** vs 647.9 (+7.8%) | **130.9** vs 183.5 (-28.7%) | **6/6** |
+| **Muse-Glimmer-1.5-30B** | **54.01** vs 53.90 (+0.2%) | **37.46** vs 33.53 (+11.7%) | **50.05** vs 47.81 (+4.7%) | **67.66** vs 63.13 (+7.2%) | **407.3** vs 401.7 (+1.4%) | **232.4** vs 412.7 (-43.7%) | **6/6** |
+
+### Gemma 4 31B-IT Zero-MLX Native Bring-Up & Optimization (v0.0.16, Apple M4 Pro 48 GB)
+
+Single-CB Metal (`WK=6` `H=5376`) + 2-half ANE GeGLU + DFlash2 (`--speculative-mtp 7`, 100% lossless greedy parity `ok=True`, `31ce046` sliding KV ring headroom verified byte-exact at `pt=1201`):
+
+| Workload | Initial Bring-Up (`dd8862f`) | Optimized (`9dc96b8`) | Delta |
+|---|---:|---:|---:|
+| Short TTFT (`short27` / `text_t0` / `code_t0`) | `355.6 / 554.2 / 634.3 ms` | **`294.7 / 429.4 / 559.9 ms`** | **-17.1% / -22.5% / -11.7%** |
+| Decode (`code_t0` / `text_t0` / `b2_t0`) | `42.98 / 32.24 / 41.63 tok/s` | **`44.08 / 33.12 / 43.25 tok/s`** | **+2.6% / +2.7% / +3.9%** |
+| File-edit burst (`edit_t0`, Dual-SAM `W=16`) | `70.75 tok/s` (`L=8`) | **`91.65 tok/s`** (`L=16`) | **+29.5%** |
+| Long prefill (`3.5K` / `14.3K`) | `228.1 / 181.0 tok/s` | **`253.9 / 198.6 tok/s`** | **+11.3% / +9.7%** (`14.3K` verify **-38.0%**) |
 
 ### Multi-scene flagship benchmarks (v0.0.15, Apple M4 Pro 48 GB)
 
@@ -309,6 +337,7 @@ src/
 │   ├── muse_glimmer_verify.{m,zig}  Muse-Glimmer-1.5 single-CB Metal verify (`BN=16 BM=16`) & ANE prefill
 │   ├── inkling2_verify.{m,zig}      Inkling-2-Mini single-CB Metal verify & prefill engine
 │   ├── qwen38_verify.{m,zig}        Qwen3.8 single-CB Metal verify engine
+│   ├── gemma4_verify.{m,zig}        Gemma 4 31B-IT single-CB Metal verify (`WK=6`), Split-K SDPA & ANE GeGLU
 │   ├── qwen3_omni_verify.{m,zig}    Qwen3-Omni Thinker + Talker + CodePredictor + NLC Code2Wav
 │   ├── dflash2_native.{m,zig}       shared DFlash2 native Metal speculative drafter
 │   └── engine.c                     DeepSeek V4 native Metal engine
@@ -318,6 +347,7 @@ src/
 │   ├── muse_glimmer/                Muse-Glimmer-1.5-30B Zero-MLX runner, vision & DFlash2
 │   ├── inkling2/                    Inkling-2-Mini Zero-MLX runner & ANE prefill
 │   ├── qwen38/                      Qwen3.8-27B Zero-MLX runner, ANE, DSpine/DFlash2/MTP & LoRA
+│   ├── gemma4/                      Gemma 4 31B-IT Zero-MLX runner, 27L ViT vision, ANE GeGLU & DFlash2
 │   └── qwen3_omni/                  Qwen3-Omni Thinker, AudioTower, VisionTower, Talker & Realtime session
 ├── kvcache/                         KV-cache strategies & Apple-MFlashKV paged SSD tiered store
 ├── tokenizer/                       BPE & streaming detokenizer
