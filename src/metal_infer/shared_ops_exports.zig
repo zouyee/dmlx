@@ -25,6 +25,8 @@ pub const qwen4_ane = @import("qwen4_ane.zig");
 pub const qwen3_omni_verify = @import("qwen3_omni_verify.zig");
 pub const gemma4_verify = @import("gemma4_verify.zig");
 pub const dflash2_native = @import("dflash2_native.zig");
+pub const muse_glimmer_verify = @import("muse_glimmer_verify.zig");
+pub const qwen38_verify = @import("qwen38_verify.zig");
 
 comptime {
     _ = metal_shim;
@@ -44,6 +46,8 @@ comptime {
     _ = qwen3_omni_verify;
     _ = gemma4_verify;
     _ = dflash2_native;
+    _ = muse_glimmer_verify;
+    _ = qwen38_verify;
 }
 
 test {
