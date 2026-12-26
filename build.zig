@@ -71,19 +71,33 @@ pub fn build(b: *std.Build) void {
     const native_loader_test_step = b.step("test-native-loader", "Test native safetensors loader");
     native_loader_test_step.dependOn(&run_native_loader_test.step);
 
-    // --- Scalar/batch numerical oracle self-test (no model or Metal) ---
-    const batch_oracle_test = b.addExecutable(.{
-        .name = "test-batch-oracle",
+    // --- Pure-Zig C-ABI leaf object (shared by legacy C self-tests) ---
+    const c_abi_leaves_obj = b.addObject(.{
+        .name = "dmlx-c-abi-leaves",
         .root_module = b.createModule(.{
+            .root_source_file = b.path("src/metal_infer/c_abi_leaves.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
         }),
     });
-    batch_oracle_test.root_module.addCSourceFile(.{
-        .file = b.path("src/metal_infer/batch_oracle.c"),
-        .flags = &.{ "-std=c11", "-DDMLX_BATCH_ORACLE_SELF_TEST" },
-        .language = .c,
+    const c_abi_leaves_fast_obj = b.addObject(.{
+        .name = "dmlx-c-abi-leaves-fast",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/metal_infer/c_abi_leaves.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .link_libc = true,
+        }),
+    });
+
+    // --- Scalar/batch numerical oracle self-test (pure Zig, no model or Metal) ---
+    const batch_oracle_test = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/metal_infer/batch_oracle.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
     });
     const run_batch_oracle_test = b.addRunArtifact(batch_oracle_test);
 
@@ -95,11 +109,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
-    batch_capture_test.root_module.addCSourceFile(.{
-        .file = b.path("src/metal_infer/batch_oracle.c"),
-        .flags = &.{"-std=c11"},
-        .language = .c,
-    });
+    batch_capture_test.root_module.addObject(c_abi_leaves_obj);
     batch_capture_test.root_module.addCSourceFile(.{
         .file = b.path("src/metal_infer/test_batch_oracle.c"),
         .flags = &.{ "-std=c11", "-DDMLX_BATCH_CAPTURE_SELF_TEST" },
@@ -107,10 +117,7 @@ pub fn build(b: *std.Build) void {
     });
     batch_capture_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/engine.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .objective_c });
     batch_capture_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_runtime.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    batch_capture_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/routing_trace.c"), .flags = &.{"-std=c11"}, .language = .c });
     batch_capture_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mla_attention.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    batch_capture_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mhc.c"), .flags = &.{}, .language = .c });
-    batch_capture_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mach_compat.c"), .flags = &.{}, .language = .c });
     batch_capture_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_engine.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .c });
     batch_capture_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_attention.c"), .flags = &.{}, .language = .c });
     batch_capture_test.root_module.linkFramework("Metal", .{});
@@ -127,16 +134,13 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
-    routing_trace_test.root_module.addCSourceFile(.{
-        .file = b.path("src/metal_infer/routing_trace.c"),
-        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
-        .language = .c,
-    });
+    routing_trace_test.root_module.addObject(c_abi_leaves_obj);
     routing_trace_test.root_module.addCSourceFile(.{
         .file = b.path("src/metal_infer/test_routing_trace.c"),
         .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
         .language = .c,
     });
+    routing_trace_test.root_module.linkFramework("Accelerate", .{});
     const run_routing_trace_test = b.addRunArtifact(routing_trace_test);
     const routing_trace_test_step = b.step(
         "test-routing-trace",
@@ -153,6 +157,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    mla_transaction_test.root_module.addObject(c_abi_leaves_obj);
     mla_transaction_test.root_module.addCSourceFile(.{
         .file = b.path("src/metal_infer/test_mla_transaction.c"),
         .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
@@ -160,10 +165,7 @@ pub fn build(b: *std.Build) void {
     });
     mla_transaction_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/engine.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .objective_c });
     mla_transaction_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_runtime.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    mla_transaction_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/routing_trace.c"), .flags = &.{"-std=c11"}, .language = .c });
     mla_transaction_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mla_attention.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    mla_transaction_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mhc.c"), .flags = &.{}, .language = .c });
-    mla_transaction_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mach_compat.c"), .flags = &.{}, .language = .c });
     mla_transaction_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_engine.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .c });
     mla_transaction_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_attention.c"), .flags = &.{}, .language = .c });
     mla_transaction_test.root_module.linkFramework("Metal", .{});
@@ -185,6 +187,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    q2_partition_test.root_module.addObject(c_abi_leaves_obj);
     q2_partition_test.root_module.addCSourceFile(.{
         .file = b.path("src/metal_infer/test_q2_layer_partition.c"),
         .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DDMLX_EXACT_Q4_IO_TESTING", "-DDMLX_EXACT_Q4_PRODUCER_TESTING" },
@@ -192,10 +195,7 @@ pub fn build(b: *std.Build) void {
     });
     q2_partition_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/engine.c"), .flags = &.{ "-Wno-deprecated-declarations", "-DDMLX_EXACT_Q4_IO_TESTING", "-DDMLX_EXACT_Q4_PRODUCER_TESTING" }, .language = .objective_c });
     q2_partition_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_runtime.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    q2_partition_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/routing_trace.c"), .flags = &.{"-std=c11"}, .language = .c });
     q2_partition_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mla_attention.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    q2_partition_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mhc.c"), .flags = &.{}, .language = .c });
-    q2_partition_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mach_compat.c"), .flags = &.{}, .language = .c });
     q2_partition_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_engine.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .c });
     q2_partition_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_attention.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .c });
     q2_partition_test.root_module.linkFramework("Metal", .{});
@@ -217,6 +217,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    attention_stage_timestamp_test.root_module.addObject(c_abi_leaves_obj);
     attention_stage_timestamp_test.root_module.addCSourceFile(.{
         .file = b.path("src/metal_infer/test_attention_stage_timestamp.c"),
         .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DDMLX_EXACT_Q4_PRODUCER_TESTING" },
@@ -224,10 +225,7 @@ pub fn build(b: *std.Build) void {
     });
     attention_stage_timestamp_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/engine.c"), .flags = &.{ "-Wno-deprecated-declarations", "-DDMLX_EXACT_Q4_PRODUCER_TESTING" }, .language = .objective_c });
     attention_stage_timestamp_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_runtime.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    attention_stage_timestamp_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/routing_trace.c"), .flags = &.{"-std=c11"}, .language = .c });
     attention_stage_timestamp_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mla_attention.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    attention_stage_timestamp_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mhc.c"), .flags = &.{}, .language = .c });
-    attention_stage_timestamp_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mach_compat.c"), .flags = &.{}, .language = .c });
     attention_stage_timestamp_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_engine.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .c });
     attention_stage_timestamp_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_attention.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .c });
     attention_stage_timestamp_test.root_module.linkFramework("Metal", .{});
@@ -252,6 +250,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    exact_q4_producer_test.root_module.addObject(c_abi_leaves_fast_obj);
     exact_q4_producer_test.root_module.addCSourceFile(.{
         .file = b.path("src/metal_infer/test_exact_q4_producer.c"),
         .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DDMLX_EXACT_Q4_PRODUCER_TESTING", "-DDMLX_GPU_TIMESTAMP_PROBE=1" },
@@ -259,10 +258,7 @@ pub fn build(b: *std.Build) void {
     });
     exact_q4_producer_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/engine.c"), .flags = &.{ "-Wno-deprecated-declarations", "-DDMLX_EXACT_Q4_PRODUCER_TESTING", "-DDMLX_GPU_TIMESTAMP_PROBE=1" }, .language = .objective_c });
     exact_q4_producer_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_runtime.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    exact_q4_producer_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/routing_trace.c"), .flags = &.{"-std=c11"}, .language = .c });
     exact_q4_producer_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mla_attention.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    exact_q4_producer_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mhc.c"), .flags = &.{}, .language = .c });
-    exact_q4_producer_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mach_compat.c"), .flags = &.{}, .language = .c });
     exact_q4_producer_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_engine.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .c });
     exact_q4_producer_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_attention.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .c });
     exact_q4_producer_test.root_module.linkFramework("Metal", .{});
@@ -284,6 +280,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    gpu_timestamp_probe_disabled_test.root_module.addObject(c_abi_leaves_obj);
     gpu_timestamp_probe_disabled_test.root_module.addCSourceFile(.{
         .file = b.path("src/metal_infer/test_gpu_timestamp_probe_disabled.c"),
         .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DDMLX_GPU_TIMESTAMP_PROBE=0" },
@@ -291,10 +288,7 @@ pub fn build(b: *std.Build) void {
     });
     gpu_timestamp_probe_disabled_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/engine.c"), .flags = &.{ "-Wno-deprecated-declarations", "-DDMLX_GPU_TIMESTAMP_PROBE=0" }, .language = .objective_c });
     gpu_timestamp_probe_disabled_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_runtime.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    gpu_timestamp_probe_disabled_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/routing_trace.c"), .flags = &.{"-std=c11"}, .language = .c });
     gpu_timestamp_probe_disabled_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mla_attention.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    gpu_timestamp_probe_disabled_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mhc.c"), .flags = &.{}, .language = .c });
-    gpu_timestamp_probe_disabled_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mach_compat.c"), .flags = &.{}, .language = .c });
     gpu_timestamp_probe_disabled_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_engine.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .c });
     gpu_timestamp_probe_disabled_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_attention.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .c });
     gpu_timestamp_probe_disabled_test.root_module.linkFramework("Metal", .{});
@@ -316,6 +310,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    exact_q4_io_test.root_module.addObject(c_abi_leaves_obj);
     exact_q4_io_test.root_module.addCSourceFile(.{
         .file = b.path("src/metal_infer/test_exact_q4_io.c"),
         .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DDMLX_EXACT_Q4_IO_TESTING", "-DDMLX_EXACT_Q4_PRODUCER_TESTING" },
@@ -323,10 +318,7 @@ pub fn build(b: *std.Build) void {
     });
     exact_q4_io_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/engine.c"), .flags = &.{ "-Wno-deprecated-declarations", "-DDMLX_EXACT_Q4_IO_TESTING", "-DDMLX_EXACT_Q4_PRODUCER_TESTING" }, .language = .objective_c });
     exact_q4_io_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_runtime.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    exact_q4_io_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/routing_trace.c"), .flags = &.{"-std=c11"}, .language = .c });
     exact_q4_io_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mla_attention.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    exact_q4_io_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mhc.c"), .flags = &.{}, .language = .c });
-    exact_q4_io_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mach_compat.c"), .flags = &.{}, .language = .c });
     exact_q4_io_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_engine.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .c });
     exact_q4_io_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_attention.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .c });
     exact_q4_io_test.root_module.linkFramework("Metal", .{});
@@ -348,6 +340,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    exact_q4_stages_test.root_module.addObject(c_abi_leaves_obj);
     exact_q4_stages_test.root_module.addCSourceFile(.{
         .file = b.path("src/metal_infer/test_exact_q4_stages.c"),
         .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DDMLX_EXACT_Q4_PRODUCER_TESTING" },
@@ -355,10 +348,7 @@ pub fn build(b: *std.Build) void {
     });
     exact_q4_stages_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/engine.c"), .flags = &.{ "-Wno-deprecated-declarations", "-DDMLX_EXACT_Q4_PRODUCER_TESTING" }, .language = .objective_c });
     exact_q4_stages_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_runtime.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    exact_q4_stages_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/routing_trace.c"), .flags = &.{"-std=c11"}, .language = .c });
     exact_q4_stages_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mla_attention.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    exact_q4_stages_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mhc.c"), .flags = &.{}, .language = .c });
-    exact_q4_stages_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mach_compat.c"), .flags = &.{}, .language = .c });
     exact_q4_stages_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_engine.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .c });
     exact_q4_stages_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_attention.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .c });
     exact_q4_stages_test.root_module.linkFramework("Metal", .{});
@@ -398,13 +388,11 @@ pub fn build(b: *std.Build) void {
         .name = "test-decode-timeline-producer",
         .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
     });
+    decode_timeline_test.root_module.addObject(c_abi_leaves_obj);
     decode_timeline_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/test_decode_timeline_producer.c"), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DDMLX_DECODE_TIMELINE_PROBE=1" }, .language = .c });
     decode_timeline_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/engine.c"), .flags = &.{ "-Wno-deprecated-declarations", "-DDMLX_DECODE_TIMELINE_PROBE=1" }, .language = .objective_c });
     decode_timeline_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_runtime.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    decode_timeline_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/routing_trace.c"), .flags = &.{"-std=c11"}, .language = .c });
     decode_timeline_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mla_attention.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    decode_timeline_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mhc.c"), .flags = &.{}, .language = .c });
-    decode_timeline_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mach_compat.c"), .flags = &.{}, .language = .c });
     decode_timeline_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_engine.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .c });
     decode_timeline_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_attention.c"), .flags = &.{}, .language = .c });
     decode_timeline_test.root_module.linkFramework("Metal", .{});
@@ -418,13 +406,11 @@ pub fn build(b: *std.Build) void {
         .name = "test-decode-timeline-probe-disabled",
         .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
     });
+    decode_timeline_disabled_test.root_module.addObject(c_abi_leaves_obj);
     decode_timeline_disabled_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/test_decode_timeline_probe_disabled.c"), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DDMLX_DECODE_TIMELINE_PROBE=0" }, .language = .c });
     decode_timeline_disabled_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/engine.c"), .flags = &.{ "-Wno-deprecated-declarations", "-DDMLX_DECODE_TIMELINE_PROBE=0" }, .language = .objective_c });
     decode_timeline_disabled_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_runtime.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    decode_timeline_disabled_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/routing_trace.c"), .flags = &.{"-std=c11"}, .language = .c });
     decode_timeline_disabled_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mla_attention.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    decode_timeline_disabled_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mhc.c"), .flags = &.{}, .language = .c });
-    decode_timeline_disabled_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mach_compat.c"), .flags = &.{}, .language = .c });
     decode_timeline_disabled_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_engine.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .c });
     decode_timeline_disabled_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_attention.c"), .flags = &.{}, .language = .c });
     decode_timeline_disabled_test.root_module.linkFramework("Metal", .{});
@@ -447,7 +433,6 @@ pub fn build(b: *std.Build) void {
     lib_tests.root_module.addImport("build_options", build_options.createModule());
     lib_tests.root_module.addImport("regex", zig_regex.module("regex"));
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/engine.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .objective_c });
-    lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/routing_trace.c"), .flags = &.{"-std=c11"}, .language = .c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mla_attention.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/qwen38_verify.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/inkling2_verify.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
@@ -467,12 +452,8 @@ pub fn build(b: *std.Build) void {
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_prefill_attn.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_gqa_decode.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib_tests.root_module.linkFramework("IOSurface", .{});
-    lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mhc.c"), .flags = &.{}, .language = .c });
-    lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mach_compat.c"), .flags = &.{}, .language = .c });
-    lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/cpu_sme.c"), .flags = &.{"-std=c11"}, .language = .c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_engine.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .c });
     lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_attention.c"), .flags = &.{}, .language = .c });
-    lib_tests.root_module.addCSourceFile(.{ .file = b.path("src/vision/stb_image_impl.c"), .flags = &.{"-std=c11"}, .language = .c });
     lib_tests.root_module.addCSourceFile(.{
         .file = b.path("src/vision/imageio_decode.m"),
         .flags = &.{"-fobjc-arc"},
@@ -598,9 +579,6 @@ pub fn build(b: *std.Build) void {
                 .language = .objective_c,
             });
         }
-        nt.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mach_compat.c"), .flags = &.{}, .language = .c });
-        nt.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/cpu_sme.c"), .flags = &.{"-std=c11"}, .language = .c });
-        nt.root_module.addCSourceFile(.{ .file = b.path("src/vision/stb_image_impl.c"), .flags = &.{"-std=c11"}, .language = .c });
         nt.root_module.linkFramework("Metal", .{});
         nt.root_module.linkFramework("Foundation", .{});
         nt.root_module.linkFramework("Accelerate", .{});
@@ -616,6 +594,10 @@ pub fn build(b: *std.Build) void {
     const native_test_step = b.step("test-native-only", "Run Zero-MLX native unit tests (no libmlx/libmlxc)");
     native_test_step.dependOn(&run_native_tests.step);
 
+    const check_shaders_cmd = b.addSystemCommand(&.{ "bash", "scripts/check_shaders.sh" });
+    const check_shaders_step = b.step("check-shaders", "Validate pure-ASCII and xcrun metal syntax across all .metal shaders");
+    check_shaders_step.dependOn(&check_shaders_cmd.step);
+
     // Metal inference engine
     {
         const target_step = cli;
@@ -623,11 +605,6 @@ pub fn build(b: *std.Build) void {
             .file = b.path("src/metal_infer/engine.c"),
             .flags = &.{ "-Wno-deprecated-declarations", production_gpu_timestamp_probe_flag, decode_timeline_probe_flag },
             .language = .objective_c,
-        });
-        target_step.root_module.addCSourceFile(.{
-            .file = b.path("src/metal_infer/routing_trace.c"),
-            .flags = &.{"-std=c11"},
-            .language = .c,
         });
         target_step.root_module.addCSourceFile(.{
             .file = b.path("src/metal_infer/mla_attention.m"),
@@ -721,21 +698,6 @@ pub fn build(b: *std.Build) void {
         });
         target_step.root_module.linkFramework("IOSurface", .{});
         target_step.root_module.addCSourceFile(.{
-            .file = b.path("src/metal_infer/mhc.c"),
-            .flags = &.{},
-            .language = .c,
-        });
-        target_step.root_module.addCSourceFile(.{
-            .file = b.path("src/metal_infer/mach_compat.c"),
-            .flags = &.{},
-            .language = .c,
-        });
-        target_step.root_module.addCSourceFile(.{
-            .file = b.path("src/metal_infer/cpu_sme.c"),
-            .flags = &.{"-std=c11"},
-            .language = .c,
-        });
-        target_step.root_module.addCSourceFile(.{
             .file = b.path("src/metal_infer/dspark_engine.c"),
             .flags = &.{"-Wno-deprecated-declarations"},
             .language = .c,
@@ -743,11 +705,6 @@ pub fn build(b: *std.Build) void {
         target_step.root_module.addCSourceFile(.{
             .file = b.path("src/metal_infer/dspark_attention.c"),
             .flags = &.{},
-            .language = .c,
-        });
-        target_step.root_module.addCSourceFile(.{
-            .file = b.path("src/vision/stb_image_impl.c"),
-            .flags = &.{"-std=c11"},
             .language = .c,
         });
         target_step.root_module.addCSourceFile(.{

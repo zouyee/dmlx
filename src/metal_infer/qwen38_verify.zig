@@ -11,6 +11,8 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
+const lmhead_mod = @import("metal_lmhead.zig");
+pub const DmlxRowSampleParams = lmhead_mod.DmlxRowSampleParams;
 
 pub const Qwen38TensorView = extern struct {
     ptr: ?*const anyopaque,
@@ -126,6 +128,8 @@ pub const Qwen38VerifyInputs = extern struct {
     quest_resolve_cb: ?Qwen38QuestResolveFn = null,
     quest_resolve_ctx: ?*anyopaque = null,
     gpu_commit_cap_out: i32 = 0,
+    row_sample_params: ?[*]const DmlxRowSampleParams = null,
+    reject_rows: ?*const anyopaque = null,
 };
 
 pub const Qwen38VerifyOutputs = extern struct {

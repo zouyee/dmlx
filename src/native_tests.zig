@@ -11,6 +11,7 @@
 const std = @import("std");
 
 test {
+    _ = @import("metal_infer/c_abi_leaves.zig");
     _ = @import("runtime_config.zig");
     _ = @import("cli_flags.zig");
     _ = @import("audio/vad.zig");

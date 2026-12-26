@@ -6,8 +6,24 @@
 
 const std = @import("std");
 const rt_mod = @import("metal_runtime.zig");
+const draft_tree = @import("../models/common/draft_tree.zig");
 
 pub const DmlxLmHead = opaque {};
+
+pub const DmlxRowSampleParams = extern struct {
+    temperature: f32 = 0.0,
+    top_p: f32 = 1.0,
+    top_k: u32 = 32,
+    reject_active: u32 = 0,
+    seed: u64 = 0,
+    key_pos: u64 = 0,
+};
+
+comptime {
+    if (@sizeOf(DmlxRowSampleParams) != 32) {
+        @compileError("DmlxRowSampleParams ABI size must be 32 bytes");
+    }
+}
 
 pub extern "c" fn dmlx_lmhead_create_with_device(mtl_device: ?*anyopaque) ?*DmlxLmHead;
 pub extern "c" fn dmlx_lmhead_destroy(lmh: ?*DmlxLmHead) void;
@@ -21,6 +37,23 @@ pub extern "c" fn dmlx_lmhead_run_argmax_q4_g64_sync(
     s_ptr: ?*const anyopaque,
     b_ptr: ?*const anyopaque,
     out_argmax: [*]i32,
+    L: i32,
+    K: i32,
+    V: i32,
+) c_int;
+pub extern "c" fn dmlx_lmhead_run_sample_q4_g64_sync(
+    lmh: *DmlxLmHead,
+    mtl_queue: ?*anyopaque,
+    x_ptr: ?*const anyopaque,
+    input_is_bf16: i32,
+    round_bf16_cmp: i32,
+    final_logit_softcap: f32,
+    w_ptr: ?*const anyopaque,
+    s_ptr: ?*const anyopaque,
+    b_ptr: ?*const anyopaque,
+    row_params: [*]const DmlxRowSampleParams,
+    reject_rows: ?*const anyopaque,
+    out_tokens: [*]i32,
     L: i32,
     K: i32,
     V: i32,
@@ -154,10 +187,242 @@ test "DmlxLmHead Q4_G64 fused argmax matches CPU reference across WK=6/8, f16/bf
     const lmh = dmlx_lmhead_create_with_device(rt.device()) orelse return error.LmHeadCreateFailed;
     defer dmlx_lmhead_destroy(lmh);
 
-    // WK=8, half input, non-multiple-of-32 V, L=10 (spans 2 y-tiles)
+    // WK=8, half input, non-multiple-of-32 V, L=10 (M=16 single-weight-read tile)
     try verifyLmHeadParity(allocator, lmh, rt.queue(), 10, 1024, 137, false);
-    // WK=6, half input (Inkling-2 K%768==0 pattern), non-multiple-of-32 V, L=5
+    // WK=8, bf16 input, L=16 (full M=16 tile)
+    try verifyLmHeadParity(allocator, lmh, rt.queue(), 16, 1024, 211, true);
+    // WK=6, half input (Gemma 4 / Inkling-2 K%768==0 pattern), L=5 (M=8) and L=13 (M=16)
     try verifyLmHeadParity(allocator, lmh, rt.queue(), 5, 768, 99, false);
+    try verifyLmHeadParity(allocator, lmh, rt.queue(), 13, 768, 173, false);
     // WK=8, bf16 input (Qwen3-Omni / Qwen3.8 pattern), L=3
     try verifyLmHeadParity(allocator, lmh, rt.queue(), 3, 1024, 141, true);
+}
+
+fn cpuSampleRowRef(
+    logits: []const f32,
+    rp: DmlxRowSampleParams,
+    rej_opt: ?draft_tree.DmlxRejectRow,
+) i32 {
+    const V = logits.len;
+    const is_greedy = !(rp.temperature > 0.0);
+    const K: usize = if (is_greedy) 1 else @min(V, @as(usize, if (rp.top_k == 0 or rp.top_k > 32) 32 else rp.top_k));
+
+    var top_v: [32]f32 = .{-std.math.inf(f32)} ** 32;
+    var top_i: [32]i32 = .{0x7fffffff} ** 32;
+    for (0..V) |vi| {
+        const v = logits[vi];
+        const id: i32 = @intCast(vi);
+        var pos: usize = K;
+        for (0..K) |k| {
+            if (v > top_v[k] or (v == top_v[k] and id < top_i[k])) {
+                pos = k;
+                break;
+            }
+        }
+        if (pos < K) {
+            var j = K - 1;
+            while (j > pos) : (j -= 1) {
+                top_v[j] = top_v[j - 1];
+                top_i[j] = top_i[j - 1];
+            }
+            top_v[pos] = v;
+            top_i[pos] = id;
+        }
+    }
+    if (is_greedy or K == 1) return top_i[0];
+
+    const inv_temp: f32 = 1.0 / @max(rp.temperature, 1e-6);
+    const top_p: f32 = if (rp.top_p > 0.0 and rp.top_p <= 1.0) rp.top_p else 1.0;
+    var scaled: [32]f32 = undefined;
+    const mx = top_v[0] * inv_temp;
+    var sum_e: f32 = 0.0;
+    for (0..K) |k| {
+        scaled[k] = top_v[k] * inv_temp;
+        sum_e += @exp(scaled[k] - mx);
+    }
+    const inv_sum = 1.0 / @max(sum_e, 1e-30);
+
+    if (rp.reject_active != 0) {
+        if (rej_opt) |rr| {
+            if (rr.active != 0 and rr.num_cands > 0 and rr.child_idx[0] < rr.num_cands) {
+                const cid: i32 = @intCast(rr.cand_ids[rr.child_idx[0]]);
+                var kept_id: [32]i32 = undefined;
+                var kept_p: [32]f32 = undefined;
+                var m: usize = 0;
+                var cum: f32 = 0.0;
+                var ksum: f32 = 0.0;
+                for (0..K) |k| {
+                    if (k > 0 and top_p < 1.0 and cum >= top_p) break;
+                    const pr = @exp(scaled[k] - mx) * inv_sum;
+                    cum += pr;
+                    kept_id[m] = top_i[k];
+                    kept_p[m] = pr;
+                    ksum += pr;
+                    m += 1;
+                }
+                for (0..m) |j| {
+                    if (kept_id[j] == cid and rr.child_u[0] * rr.cand_q[rr.child_idx[0]] < kept_p[j] / @max(ksum, 1e-30)) {
+                        return cid;
+                    }
+                }
+            }
+        }
+    }
+
+    var cum: f32 = 0.0;
+    var best_g: f32 = -std.math.inf(f32);
+    var best_tok: i32 = top_i[0];
+    for (0..K) |k| {
+        if (k > 0 and top_p < 1.0 and cum >= top_p) break;
+        const p = @exp(scaled[k] - mx) * inv_sum;
+        cum += p;
+        const g = scaled[k] + draft_tree.keyedGumbel(rp.seed, rp.key_pos, @intCast(top_i[k]));
+        if (g > best_g or (g == best_g and top_i[k] < best_tok)) {
+            best_g = g;
+            best_tok = top_i[k];
+        }
+    }
+    return best_tok;
+}
+
+fn verifyLmHeadSampleParity(
+    allocator: std.mem.Allocator,
+    lmh: *DmlxLmHead,
+    queue: ?*anyopaque,
+    L: usize,
+    K: usize,
+    V: usize,
+    input_is_bf16: bool,
+    round_bf16: bool,
+    softcap: f32,
+) !void {
+    const groups = K / 64;
+    const words_per_row = K / 8;
+
+    const x_u16 = try allocator.alloc(u16, L * K);
+    defer allocator.free(x_u16);
+    const x_f32 = try allocator.alloc(f32, L * K);
+    defer allocator.free(x_f32);
+    const w_q = try allocator.alloc(u32, V * words_per_row);
+    defer allocator.free(w_q);
+    const scales = try allocator.alloc(u16, V * groups);
+    defer allocator.free(scales);
+    const biases = try allocator.alloc(u16, V * groups);
+    defer allocator.free(biases);
+
+    var prng = std.Random.DefaultPrng.init(0x5A11_0001 ^ (@as(u64, L) << 16) ^ @as(u64, K) ^ @as(u64, V));
+    const rng = prng.random();
+    for (0..L * K) |i| {
+        const val = (rng.float(f32) - 0.5) * 0.6;
+        if (input_is_bf16) {
+            const b = f32ToBf16(val);
+            x_u16[i] = b;
+            x_f32[i] = bf16ToF32(b);
+        } else {
+            const h: f16 = @floatCast(val);
+            x_u16[i] = @bitCast(h);
+            x_f32[i] = @floatCast(h);
+        }
+    }
+    for (0..V * words_per_row) |i| w_q[i] = rng.int(u32);
+    for (0..V * groups) |i| {
+        scales[i] = f32ToBf16(0.03 + rng.float(f32) * 0.08);
+        biases[i] = f32ToBf16((rng.float(f32) - 0.5) * 0.2);
+    }
+
+    // Plant clear top candidates per row so float rounding noise never flips top-K order.
+    for (0..L) |r| {
+        const target_v = (r * 29 + 7) % V;
+        for (0..groups) |g| {
+            scales[target_v * groups + g] = f32ToBf16(0.4);
+            biases[target_v * groups + g] = f32ToBf16(0.0);
+        }
+        for (0..K) |k| {
+            const nibble: u32 = if (x_f32[r * K + k] >= 0.0) 15 else 0;
+            const w_idx = target_v * words_per_row + (k / 8);
+            const shift: u5 = @intCast((k % 8) * 4);
+            w_q[w_idx] = (w_q[w_idx] & ~(@as(u32, 0xF) << shift)) | (nibble << shift);
+        }
+    }
+
+    var row_params = [_]DmlxRowSampleParams{.{}} ** 16;
+    var rej_rows = [_]draft_tree.DmlxRejectRow{.{}} ** 16;
+    const logits = try allocator.alloc(f32, V);
+    defer allocator.free(logits);
+    var expected: [16]i32 = undefined;
+
+    for (0..L) |r| {
+        for (0..V) |v| {
+            var acc: f32 = 0.0;
+            for (0..groups) |g| {
+                const sc = bf16ToF32(scales[v * groups + g]);
+                const bs = bf16ToF32(biases[v * groups + g]);
+                for (0..8) |wi| {
+                    const word = w_q[v * words_per_row + g * 8 + wi];
+                    inline for (0..8) |nib| {
+                        const q: f32 = @floatFromInt((word >> @intCast(nib * 4)) & 0xF);
+                        acc += x_f32[r * K + g * 64 + wi * 8 + nib] * (q * sc + bs);
+                    }
+                }
+            }
+            if (round_bf16) acc = bf16ToF32(f32ToBf16(acc));
+            if (softcap > 0.0) acc = softcap * std.math.tanh(acc / softcap);
+            logits[v] = acc;
+        }
+        const winner = (r * 29 + 7) % V;
+        switch (r % 4) {
+            0 => row_params[r] = .{ .temperature = 0.0, .top_p = 1.0, .top_k = 1, .reject_active = 0, .seed = 0, .key_pos = r },
+            1 => row_params[r] = .{ .temperature = 0.7, .top_p = 0.9, .top_k = 16, .reject_active = 0, .seed = 0x1234_5678 + r, .key_pos = 100 + r },
+            2 => row_params[r] = .{ .temperature = 1.1, .top_p = 0.95, .top_k = 32, .reject_active = 0, .seed = 0x9ABC_DEF0 + r, .key_pos = 200 + r },
+            else => {
+                row_params[r] = .{ .temperature = 0.8, .top_p = 0.95, .top_k = 20, .reject_active = 1, .seed = 0x5555_1111 + r, .key_pos = 300 + r };
+                var rr: draft_tree.DmlxRejectRow = .{};
+                rr.cand_ids[0] = @intCast(winner);
+                rr.cand_q[0] = 0.5;
+                rr.child_idx[0] = 0;
+                rr.child_u[0] = 0.0; // guaranteed accept when p(winner) > 0
+                rr.num_cands = 1;
+                rr.active = 1;
+                rej_rows[r] = rr;
+            },
+        }
+        expected[r] = cpuSampleRowRef(logits, row_params[r], if (row_params[r].reject_active != 0) rej_rows[r] else null);
+    }
+
+    var got: [16]i32 = undefined;
+    const rc = dmlx_lmhead_run_sample_q4_g64_sync(
+        lmh,
+        queue,
+        x_u16.ptr,
+        if (input_is_bf16) 1 else 0,
+        if (round_bf16) 1 else 0,
+        softcap,
+        w_q.ptr,
+        scales.ptr,
+        biases.ptr,
+        &row_params,
+        @ptrCast(&rej_rows),
+        &got,
+        @intCast(L),
+        @intCast(K),
+        @intCast(V),
+    );
+    try std.testing.expectEqual(@as(c_int, 0), rc);
+    try std.testing.expectEqualSlices(i32, expected[0..L], got[0..L]);
+}
+
+test "DmlxLmHead Q4_G64 fused softcap + heterogeneous Top-K sampling matches CPU reference across M=8/M=16" {
+    const allocator = std.testing.allocator;
+    var rt = try rt_mod.MetalRuntime.init(0.70);
+    defer rt.deinit();
+
+    const lmh = dmlx_lmhead_create_with_device(rt.device()) orelse return error.LmHeadCreateFailed;
+    defer dmlx_lmhead_destroy(lmh);
+
+    // M <= 8, WK=6, softcap=30.0 (Gemma 4 pattern), mixed greedy/Gumbel/reject rows
+    try verifyLmHeadSampleParity(allocator, lmh, rt.queue(), 5, 768, 257, false, false, 30.0);
+    // M = 12 (M=16 single-weight-read), WK=8, BF16 rounded (Qwen3.8 pattern), no softcap
+    try verifyLmHeadSampleParity(allocator, lmh, rt.queue(), 12, 1024, 311, true, true, 0.0);
+    // M = 16 (full M=16), WK=6, softcap=30.0, f16 input
+    try verifyLmHeadSampleParity(allocator, lmh, rt.queue(), 16, 768, 289, false, false, 30.0);
 }

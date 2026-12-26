@@ -43,28 +43,26 @@ fn checkAsciiOnly(allocator: std.mem.Allocator, path: [:0]const u8) !void {
     }
 }
 
-test "p0: embedded Metal kernel headers contain ASCII only" {
+test "p0: standalone Metal shaders and headers contain ASCII only" {
     const alloc = std.testing.allocator;
-    const dir = std.c.opendir("src/metal_infer") orelse return error.DirOpenFailed;
+    const dir = std.c.opendir("src/metal_infer/shaders") orelse return error.DirOpenFailed;
     defer _ = std.c.closedir(dir);
 
     var checked: usize = 0;
     while (std.c.readdir(dir)) |entry| {
         const name_z: [*:0]const u8 = @ptrCast(&entry.name);
         const name = std.mem.span(name_z);
-        const is_kernel_hdr = std.mem.endsWith(u8, name, ".h") and
-            (std.mem.indexOf(u8, name, "kernel") != null or
-                std.mem.eql(u8, name, "metal_common.h") or
-                std.mem.eql(u8, name, "metal_kv_cache.h"));
-        if (!is_kernel_hdr) continue;
+        if (!std.mem.endsWith(u8, name, ".metal")) continue;
 
-        const full_path = try std.fmt.allocPrintSentinel(alloc, "src/metal_infer/{s}", .{name}, 0);
+        const full_path = try std.fmt.allocPrintSentinel(alloc, "src/metal_infer/shaders/{s}", .{name}, 0);
         defer alloc.free(full_path);
         try checkAsciiOnly(alloc, full_path);
         checked += 1;
     }
-    try checkAsciiOnly(alloc, "src/metal_infer/gemma4_verify.m");
-    try std.testing.expect(checked >= 5);
+    try checkAsciiOnly(alloc, "src/metal_infer/metal_common.h");
+    try checkAsciiOnly(alloc, "src/metal_infer/metal_kv_cache.h");
+    try checkAsciiOnly(alloc, "src/metal_infer/shaders.h");
+    try std.testing.expect(checked >= 17);
 }
 
 fn expectStopTokensValid(stops: []const u32, expected_eos: []const u32) !void {

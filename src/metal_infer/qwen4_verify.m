@@ -16,7 +16,7 @@
 #include "cpu_sme.h"
 #include "qwen4_ane.h"
 // qwen4_verify_kernels.h (4-pass radix histogram QSA top-K)
-#include "qwen4_verify_kernels.h"
+#include "shaders.h"
 #import "metal_common.h"
 #import "metal_kv_cache.h"
 #include "metal_runtime.h"
@@ -670,7 +670,7 @@ Qwen4NativeEngine *qwen4_native_create(const Qwen4ModelDesc *desc) {
             : (desc->shared_queue ? (__bridge id<MTLCommandQueue>)desc->shared_queue : [dev newCommandQueue]);
         if (!queue) return NULL;
 
-        id<MTLLibrary> lib = dmlx_compile_library(dev, kQwen4VerifyMetalSource, NO, 0, "qwen4_verify");
+        id<MTLLibrary> lib = dmlx_compile_library(dev, dmlx_shader_qwen4_verify(), NO, 0, "qwen4_verify");
         if (!lib) return NULL;
 
         Qwen4NativeEngineImpl *e = [[Qwen4NativeEngineImpl alloc] init];
@@ -3668,6 +3668,13 @@ int qwen4_native_prefill_chunk(
         if (inp->full_states && e->num_full > 0 && inp->full_states[0].old_kv_len == 0) {
             dmlx_kv_hadamard_bank_reset(&e->kv_q8);
         }
+        if (e->kv_q8.enabled && inp->full_states && e->num_full > 0 &&
+            inp->full_states[0].paged_arena_ptr == NULL) {
+            const int32_t needed_q8 = inp->full_states[0].old_kv_len + (int32_t)inp->S;
+            if (needed_q8 > e->kv_q8.kv_cap) {
+                dmlx_kv_hadamard_bank_ensure_capacity(&e->kv_q8, e->dev, needed_q8, e->residency_set);
+            }
+        }
 
         const uint32_t S = (uint32_t)inp->S;
         const uint32_t m_tiles8 = (S + 7u) >> 3u;
@@ -3790,6 +3797,7 @@ int qwen4_native_prefill_chunk(
         const bool use_ane_sh = (!do_prof && S >= Q4_ANE_MIN_ROWS && S <= Q4_ANE_MAX_ROWS &&
                                  e->ane_sh != NULL && e->p_ane_unpack_bf16 != nil && !qwen4_ane_sh_failed(e->ane_sh));
 #define Q4_PF_FAIL() do { \
+            if (e->kv_q8.enabled) dmlx_kv_hadamard_bank_reset(&e->kv_q8); \
             if (ple_sem) { \
                 dispatch_semaphore_wait(ple_sem, DISPATCH_TIME_FOREVER); \
                 ple_sem = nil; \
@@ -4195,6 +4203,17 @@ int qwen4_native_prefill_chunk(
                     [enc dispatchThreadgroups:MTLSizeMake(18, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
                 Q4_BARRIER(enc);
+
+                // Keep Hadamard Q8 KV bank synchronized chunk-by-chunk during prefill while
+                // freshly written BF16 K/V rows are hot in L2 (runs concurrently with SDPA),
+                // eliminating the post-prefill decode round-1 conversion stall.
+                if (e->kv_q8.enabled && (int32_t)(old_kv + S) <= e->kv_q8.kv_cap) {
+                    dmlx_kv_hadamard_bank_sync_layer(&e->kv_q8, enc, NULL, fi,
+                                                     full_k[fi], full_v[fi], full_pk[fi], full_pv[fi],
+                                                     inp->full_states[fi].k_slab_ptr, inp->full_states[fi].prefix_k_ptr,
+                                                     kv_cap, pref_len, pref_cap, (int32_t)(old_kv + S),
+                                                     inp->full_states[fi].state_epoch, 0);
+                }
 
                 // Prefix-only chunk final layer: KV cache & raw K are updated; skip SDPA/o_proj/MoE.
                 if (li + 1 == e->num_layers && !inp->capture_taps && !inp->compute_logits) {

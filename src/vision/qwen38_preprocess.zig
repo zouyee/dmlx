@@ -1,4 +1,4 @@
-//! Qwen3.8 (Qwen3-VL) image preprocessing: stb_image decode -> smart_resize
+//! Qwen3.8 (Qwen3-VL) image preprocessing: macOS ImageIO decode -> smart_resize
 //! (exact port of mlx_vlm qwen3_vl `_smart_resize_image`, itself an HF port)
 //! -> bilinear resize -> normalize (x/255 - 0.5)/0.5 -> temporal duplication
 //! -> patch flatten in merge-block NDHWC order matching qwen38_vit.patchEmbed.
@@ -15,11 +15,8 @@
 
 const std = @import("std");
 
-extern fn stbi_info_from_memory(buffer: [*c]const u8, len: c_int, x: *c_int, y: *c_int, comp: *c_int) c_int;
-extern fn stbi_load_from_memory(buffer: [*c]const u8, len: c_int, x: *c_int, y: *c_int, channels_in_file: *c_int, desired_channels: c_int) [*c]u8;
 extern fn dmlx_imageio_image_info(bytes: [*c]const u8, len: usize, out_w: *c_int, out_h: *c_int) c_int;
 extern fn dmlx_imageio_decode_rgb(bytes: [*c]const u8, len: usize, out_w: *c_int, out_h: *c_int) ?[*]u8;
-extern fn stbi_image_free(data: ?*anyopaque) void;
 
 const max_decode_dim: c_int = 8192;
 const max_decode_pixels: i64 = 33_554_432; // 32 MP (~96 MB RGB)
@@ -193,14 +190,9 @@ pub const DecodedRgb = struct {
     pixels: []u8,
     width: usize,
     height: usize,
-    from_imageio: bool,
 
     pub fn deinit(self: *DecodedRgb) void {
-        if (self.from_imageio) {
-            std.c.free(self.pixels.ptr);
-        } else {
-            stbi_image_free(self.pixels.ptr);
-        }
+        std.c.free(self.pixels.ptr);
     }
 };
 
@@ -208,25 +200,9 @@ pub const DecodedRgb = struct {
 pub fn decodeRgbBytes(bytes: []const u8) !DecodedRgb {
     var x: c_int = 0;
     var y: c_int = 0;
-    var ch: c_int = 0;
-    const len: c_int = std.math.cast(c_int, bytes.len) orelse return error.ImageTooLarge;
-    if (stbi_info_from_memory(bytes.ptr, len, &x, &y, &ch) != 0) {
+    if (dmlx_imageio_image_info(bytes.ptr, bytes.len, &x, &y) != 0) {
         _ = try validateImageDims(x, y);
-        const data = stbi_load_from_memory(bytes.ptr, len, &x, &y, &ch, 3);
-        if (data != null) {
-            errdefer stbi_image_free(data);
-            const w, const h = try validateImageDims(x, y);
-            return .{
-                .pixels = data[0 .. w * h * 3],
-                .width = w,
-                .height = h,
-                .from_imageio = false,
-            };
-        }
     }
-    // stb_image has no WebP/HEIC support; fall back to macOS ImageIO, which
-    // covers every format a browser client can send (dsh re-encodes uploads
-    // to WebP).
     const rgb = dmlx_imageio_decode_rgb(bytes.ptr, bytes.len, &x, &y) orelse return error.ImageDecodeFailed;
     errdefer std.c.free(rgb);
     const w, const h = try validateImageDims(x, y);
@@ -234,7 +210,6 @@ pub fn decodeRgbBytes(bytes: []const u8) !DecodedRgb {
         .pixels = rgb[0 .. w * h * 3],
         .width = w,
         .height = h,
-        .from_imageio = true,
     };
 }
 
@@ -246,12 +221,8 @@ pub const ImageGeometry = struct {
 pub fn readImageDimensions(bytes: []const u8) !struct { width: usize, height: usize } {
     var x: c_int = 0;
     var y: c_int = 0;
-    var ch: c_int = 0;
-    const len: c_int = std.math.cast(c_int, bytes.len) orelse return error.ImageTooLarge;
-    if (stbi_info_from_memory(bytes.ptr, len, &x, &y, &ch) == 0) {
-        if (dmlx_imageio_image_info(bytes.ptr, bytes.len, &x, &y) == 0) {
-            return error.ImageDecodeFailed;
-        }
+    if (dmlx_imageio_image_info(bytes.ptr, bytes.len, &x, &y) == 0) {
+        return error.ImageDecodeFailed;
     }
     const w, const h = try validateImageDims(x, y);
     return .{ .width = w, .height = h };

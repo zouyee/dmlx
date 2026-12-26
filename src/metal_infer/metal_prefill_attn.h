@@ -74,6 +74,12 @@ typedef struct {
     // >= 0 allows bidirectional attention within the same contiguous block).
     void *bidir_group_ids;
     size_t bidir_group_ids_off;
+
+    // Optional two-segment prefix Q8_GS32 metadata (required when kv_is_q8 != 0 && prefix_len > 0).
+    void *prefix_k_meta;
+    size_t prefix_k_meta_off;
+    void *prefix_v_meta;
+    size_t prefix_v_meta_off;
 } DmlxPrefillAttnDesc;
 
 DmlxPrefillAttn *dmlx_prefill_attn_create(DmlxMetalRuntime *rt);

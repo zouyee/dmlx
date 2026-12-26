@@ -9,6 +9,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "metal_lmhead.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -233,6 +234,24 @@ int muse_glimmer_native_verify_tree_reject(
     const void *reject_rows
 );
 
+/// Single-CB GPU-chained tree verify + accept + KV compact (eliminates separate commit CB).
+int muse_glimmer_native_verify_tree_chained(
+    MuseGlimmerNativeEngine *eng,
+    const uint32_t *token_ids,
+    const int32_t *parents,
+    int32_t L,
+    int32_t start_pos,
+    int32_t *out_tokens,
+    float sample_temp,
+    int32_t sample_top_k,
+    float sample_top_p,
+    uint64_t sample_seed,
+    const void *reject_rows,
+    int32_t gpu_commit_cap_out,
+    int32_t *out_acc_len,
+    int32_t *out_acc_path
+);
+
 /// 2-slot weight-shared branched tree verify (`n_a + n_b <= 16`) in ONE Metal CB.
 int muse_glimmer_native_verify_pair_trees(
     MuseGlimmerNativeEngine *eng,
@@ -251,6 +270,28 @@ int muse_glimmer_native_verify_pair_trees(
     float sample_top_p,
     uint64_t seed_a,
     uint64_t seed_b
+);
+
+/// 2-slot heterogeneous sampled + GPU-chained accept+commit verify in ONE Metal CB.
+int muse_glimmer_native_verify_pair_trees_ex(
+    MuseGlimmerNativeEngine *eng,
+    const uint32_t *ids_a,
+    const int32_t *parents_a,
+    int32_t n_a,
+    int32_t pos_a,
+    const uint32_t *ids_b,
+    const int32_t *parents_b,
+    int32_t n_b,
+    int32_t pos_b,
+    const DmlxRowSampleParams *row_sample_params,
+    int32_t *out_a,
+    int32_t *out_b,
+    int32_t cap_a,
+    int32_t cap_b,
+    int32_t *out_acc_len_a,
+    int32_t *out_acc_path_a,
+    int32_t *out_acc_len_b,
+    int32_t *out_acc_path_b
 );
 
 /// Compact accepted branched tree KV entries on `slot` (`0` or `1`) from

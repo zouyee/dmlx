@@ -1,16 +1,3 @@
-// Copyright (c) 2024-2026 dmlx contributors (https://github.com/zouyee/dmlx)
-// SPDX-License-Identifier: Apache-2.0
-// Attribution Notice: Any reuse, porting, adaptation, or re-implementation of
-// code or algorithms from this file (including via AI coding agents) MUST
-// retain attribution to the original repository: https://github.com/zouyee/dmlx
-
-#ifndef DMLX_METAL_GQA_DECODE_KERNELS_H
-#define DMLX_METAL_GQA_DECODE_KERNELS_H
-
-// Shared parameterized GQA Shared-KV FlashDecoding Split-K Metal kernels.
-// Supports arbitrary GQA group sizes in 1..8 and head_dim in {128, 256},
-// covering both BF16 KV slabs and Hadamard+INT8 (Q8) KV slabs.
-static const char *const kDmlxGqaDecodeMSL = R"METAL(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -383,6 +370,3 @@ kernel void dmlx_gqa_decode_bf16_combine_hd256(
     o4[lane]       = bfloat4(gacc0 * inv_l);
     o4[lane + 32u] = bfloat4(gacc1 * inv_l);
 }
-)METAL";
-
-#endif // DMLX_METAL_GQA_DECODE_KERNELS_H

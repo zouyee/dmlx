@@ -14,7 +14,7 @@
 #define DMLX_METAL_KV_CACHE_H
 
 #include "metal_common.h"
-#include "metal_kv_kernels.h"
+#include "shaders.h"
 
 #define DMLX_KV_FLASH_NSPLIT 8
 
@@ -61,7 +61,7 @@ static inline id<MTLLibrary> dmlx_kv_compile_library(
     const char *tag
 ) {
     @autoreleasepool {
-        NSString *kv_src = [NSString stringWithUTF8String:kDmlxKvKernelsMSL];
+        NSString *kv_src = [NSString stringWithUTF8String:dmlx_shader_metal_kv_kernels()];
         NSString *model_src = [NSString stringWithUTF8String:(model_msl ? model_msl : "")];
         if (!kv_src || !model_src) {
             fprintf(stderr, "[%s] Metal KV source UTF-8 decode failed\n", tag);
@@ -753,6 +753,25 @@ static inline int dmlx_kv_hadamard_bank_sync_layer(
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)bank->num_kv_heads, (NSUInteger)count, 1)
         threadsPerThreadgroup:MTLSizeMake((NSUInteger)bank->head_dim, 1, 1)];
     return 1;
+}
+
+static inline int32_t dmlx_kv_hadamard_pick_prefill_slot(
+    DmlxKvHadamardBank *banks,
+    int32_t n_slots,
+    const void *raw_k_ptr
+) {
+    if (!banks || n_slots <= 0) return -1;
+    for (int32_t s = 0; s < n_slots; ++s) {
+        if (banks[s].enabled && banks[s].layers && banks[s].layers[0].last_bf16_k_ptr == raw_k_ptr) {
+            return s;
+        }
+    }
+    for (int32_t s = 0; s < n_slots; ++s) {
+        if (banks[s].enabled && banks[s].layers && banks[s].layers[0].last_bf16_k_ptr == NULL) {
+            return s;
+        }
+    }
+    return banks[0].enabled ? 0 : -1;
 }
 
 // Below 1024 cached KV positions, Hadamard Q8 sync + WHT overhead exceeds its

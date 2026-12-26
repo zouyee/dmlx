@@ -14,7 +14,7 @@
 #include <time.h>
 
 #include "dflash2_native.h"
-#include "dflash2_native_kernels.h"
+#include "shaders.h"
 #include "metal_prefill_gemm.h"
 #include "metal_runtime.h"
 #import "metal_common.h"
@@ -595,7 +595,7 @@ DFlash2NativeEngine *dflash2_native_create(const DFlash2ModelDesc *desc) {
         if (!q) q = [dev newCommandQueue];
         if (!q) return NULL;
 
-        id<MTLLibrary> lib = dmlx_compile_library(dev, kDFlash2NativeMSL, YES, MTLLanguageVersion3_2, "dflash2_native");
+        id<MTLLibrary> lib = dmlx_compile_library(dev, dmlx_shader_dflash2_native(), YES, MTLLanguageVersion3_2, "dflash2_native");
         if (!lib) return NULL;
 
         DFlash2NativeEngineImpl *e = [[DFlash2NativeEngineImpl alloc] init];

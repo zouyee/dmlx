@@ -11,7 +11,7 @@
 
 #include "metal_common.h"
 #include "metal_prefill_gemm.h"
-#include "metal_prefill_gemm_kernels.h"
+#include "shaders.h"
 #include "cpu_sme.h"
 
 // Provided by src/runtime_config.zig (single source of truth for runtime knobs).
@@ -111,7 +111,7 @@ static DmlxPrefillGemm *dmlx_prefill_gemm_create_impl(DmlxMetalRuntime *rt, id<M
         opts.languageVersion = MTLLanguageVersion3_1;
 
         NSError *err = nil;
-        NSString *src = [NSString stringWithUTF8String:kDmlxPrefillGemmMSL];
+        NSString *src = [NSString stringWithUTF8String:dmlx_shader_metal_prefill_gemm()];
         id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
         if (!lib) {
             fprintf(stderr, "[metal_prefill_gemm] compile error: %s\n",
@@ -184,7 +184,7 @@ static DmlxPrefillGemm *dmlx_prefill_gemm_create_impl(DmlxMetalRuntime *rt, id<M
                 const MTLLanguageVersion mpp_ver = (MTLLanguageVersion)((4u << 16) | 0u);
                 mpp_opts.languageVersion = mpp_ver;
                 NSError *mpp_err = nil;
-                NSString *mpp_src = [NSString stringWithUTF8String:kDmlxPrefillGemmMppMSL];
+                NSString *mpp_src = [NSString stringWithUTF8String:dmlx_shader_metal_prefill_gemm_mpp()];
                 id<MTLLibrary> mpp_lib = [dev newLibraryWithSource:mpp_src options:mpp_opts error:&mpp_err];
                 if (mpp_lib) {
                     (void)dmlx_attach_binary_archive(dev, mpp_lib, mpp_src, YES, mpp_ver, "metal_prefill_gemm_mpp");

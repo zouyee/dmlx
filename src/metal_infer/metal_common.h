@@ -22,7 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include "metal_kernels_common.h"
+#include "shaders.h"
 
 #define DMLX_PAGE_SIZE_16K 16384ULL
 
@@ -57,6 +57,27 @@ typedef struct {
     uint32_t active;
     uint32_t _pad;
 } DmlxRejectRow;
+
+#ifndef DMLX_ROW_SAMPLE_PARAMS_DEFINED
+#define DMLX_ROW_SAMPLE_PARAMS_DEFINED
+// Per-row heterogeneous GPU sampling descriptor (32 B, shared across C / Zig / MSL).
+typedef struct {
+    float    temperature;    // <= 0.0f -> greedy argmax for this row
+    float    top_p;          // (0, 1]; <= 0 or >= 1 treated as 1.0f
+    uint32_t top_k;          // 1..32 (0 -> 32)
+    uint32_t reject_active;  // 0 = keyed Gumbel-Max, 1 = DmlxRejectRow rejection sampling
+    uint64_t seed;           // per-row RNG seed
+    uint64_t key_pos;        // per-row position key
+} DmlxRowSampleParams;
+#endif
+
+// Per-slot descriptor for `dmlx_tree_accept_batch_gpu`.
+typedef struct {
+    uint32_t row_off;
+    uint32_t L;
+    uint32_t cap_out;
+    uint32_t _pad;
+} DmlxTreeAcceptSlot;
 
 static inline double dmlx_now_ms(void) {
     static mach_timebase_info_data_t tb = {0, 0};
@@ -352,7 +373,7 @@ static inline id<MTLLibrary> dmlx_compile_library(
         opts.fastMathEnabled = fast_math;
 #pragma clang diagnostic pop
     }
-    NSString *common_src = [NSString stringWithUTF8String:kDmlxCommonMSL];
+    NSString *common_src = [NSString stringWithUTF8String:dmlx_shader_metal_common()];
     NSString *model_src = [NSString stringWithUTF8String:(model_msl ? model_msl : "")];
     if (!common_src || !model_src) {
         fprintf(stderr, "[%s] Metal source UTF-8 decode failed\n", tag);

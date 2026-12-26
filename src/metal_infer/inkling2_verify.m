@@ -13,7 +13,7 @@
 #include <mach/mach_time.h>
 
 #include "inkling2_verify.h"
-#include "inkling2_verify_kernels.h"
+#include "shaders.h"
 #include "metal_prefill_gemm.h"
 #include "metal_lmhead.h"
 #include "qwen4_ane.h"
@@ -448,7 +448,7 @@ Ink2NativeEngine *inkling2_native_create(const Ink2ModelDesc *desc) {
         if (!queue) return NULL;
 
         // Use the OS default Metal language version (Metal 3.2/4.0 on macOS 26) for optimal M4 MMA codegen.
-        id<MTLLibrary> lib = dmlx_compile_library(dev, kInkling2VerifyMSL, YES, 0, "inkling2_verify");
+        id<MTLLibrary> lib = dmlx_compile_library(dev, dmlx_shader_inkling2_verify(), YES, 0, "inkling2_verify");
         if (!lib) return NULL;
 
         Ink2NativeEngineImpl *eng = [[Ink2NativeEngineImpl alloc] init];
@@ -1942,6 +1942,7 @@ static int inkling2_native_verify_tree_batch_impl(
     uint64_t sample_seed,
     int32_t sample_base_pos,
     const void *reject_rows,
+    const DmlxRowSampleParams *batch_row_params,
     Ink2VerifyOutputs *out
 ) {
     if (!eng_ptr || !out || !slots || n_slots <= 0 || n_slots > MAX_BATCH_SLOTS) return -1;
@@ -1968,17 +1969,20 @@ static int inkling2_native_verify_tree_batch_impl(
         }
 
         // 1. CPU gather of L embedding rows + per-slot tree geometry & tau (~2 us)
+        bool has_batch_sample = false;
+        if (batch_row_params != NULL) {
+            for (int32_t r = 0; r < L; ++r) {
+                if (batch_row_params[r].temperature > 0.0f) { has_batch_sample = true; break; }
+            }
+        }
         const bool use_gpu_sample = (
-            n_slots == 1 &&
-            sample_temp > 0.0f &&
-            eng->p_sample_part != nil &&
-            eng->p_sample_reduce != nil
+            (n_slots == 1 && sample_temp > 0.0f) || has_batch_sample
         );
         const bool want_gpu_ids = (compute_argmax != 0 || use_gpu_sample);
-        // Async commit_tree overlaps 52-visit conv+KV compaction with DFlash2 on df2->queue;
-        // synchronous GPU-chained commit is opt-in via DMLX_INK2_ENABLE_GPU_COMMIT=1.
+        // Single-CB GPU-chained accept + conv/KV commit is enabled by default (+1% decode,
+        // consistent with Qwen4/Qwen3.8/Muse/Gemma4); set DMLX_INK2_NO_GPU_COMMIT=1 to force async commit_tree.
         static int gpu_commit_opt = -1;
-        if (gpu_commit_opt < 0) gpu_commit_opt = (getenv("DMLX_INK2_ENABLE_GPU_COMMIT") != NULL) ? 1 : 0;
+        if (gpu_commit_opt < 0) gpu_commit_opt = (getenv("DMLX_INK2_NO_GPU_COMMIT") == NULL) ? 1 : 0;
         const bool fuse_gpu_commit = (
             gpu_commit_opt &&
             n_slots == 1 &&
@@ -2000,12 +2004,37 @@ static int inkling2_native_verify_tree_batch_impl(
                                 (uint32_t *)[eng->buf_tree_prm[s] contents],
                                 (int32_t *)[eng->buf_conv_idx[s] contents], tau_dst);
         }
+        DmlxRowSampleParams all_rp[MAX_L];
         if (use_gpu_sample) {
-            const uint32_t *depths0 = (const uint32_t *)[eng->buf_tree_prm[0] contents];
-            uint64_t *kpos = (uint64_t *)[eng->buf_sample_kpos contents];
-            for (int r = 0; r < slot_L[0]; ++r) {
-                const int32_t p = sample_base_pos + (int32_t)depths0[r];
-                kpos[r] = (uint64_t)(p > 0 ? p : 0);
+            if (batch_row_params != NULL) {
+                memcpy(all_rp, batch_row_params, (size_t)L * sizeof(DmlxRowSampleParams));
+                for (int s = 0; s < n_slots; ++s) {
+                    const uint32_t *depths = (const uint32_t *)[eng->buf_tree_prm[s] contents];
+                    const int32_t base_p = slot_visits[s][0].cache_offset;
+                    for (int32_t r = 0; r < slot_L[s]; ++r) {
+                        const int32_t idx = slot_row_off[s] + r;
+                        if (all_rp[idx].key_pos == 0) {
+                            const int32_t p = base_p + (int32_t)depths[r];
+                            all_rp[idx].key_pos = (uint64_t)(p > 0 ? p : 0);
+                        }
+                    }
+                }
+            } else {
+                const uint32_t *depths0 = (const uint32_t *)[eng->buf_tree_prm[0] contents];
+                uint64_t *kpos = (uint64_t *)[eng->buf_sample_kpos contents];
+                const uint32_t eff_k = (sample_top_k > 0 && sample_top_k <= 32) ? (uint32_t)sample_top_k : 32u;
+                const float eff_p = (sample_top_p > 0.0f && sample_top_p <= 1.0f) ? sample_top_p : 1.0f;
+                for (int r = 0; r < slot_L[0]; ++r) {
+                    const int32_t p = sample_base_pos + (int32_t)depths0[r];
+                    const uint64_t kp = (uint64_t)(p > 0 ? p : 0);
+                    kpos[r] = kp;
+                    all_rp[r].temperature = sample_temp;
+                    all_rp[r].top_p = eff_p;
+                    all_rp[r].top_k = eff_k;
+                    all_rp[r].reject_active = (reject_rows != NULL) ? 1u : 0u;
+                    all_rp[r].seed = sample_seed;
+                    all_rp[r].key_pos = kp;
+                }
             }
         }
 
@@ -2152,9 +2181,20 @@ static int inkling2_native_verify_tree_batch_impl(
         VT_BARRIER(enc);
         maybe_encode_tap(enc, eng, eng->buf_final_bf16, eng->num_visits, L);
 
-        // 7 & 8. LM Head: shared fused per-TG argmax on greedy verify skips full FP32 logit write+read;
-        // on sampled verify, fuse Top-K + Top-P + Keyed Gumbel-Max inside the same CB into buf_argmax.
-        if (!use_gpu_sample && compute_argmax && eng->lmhead &&
+        // 7 & 8. LM Head: shared fused per-TG argmax on greedy verify or fused softcap + Top-K
+        // heterogeneous GPU sampling on sampled / B>=2 mixed verify (zero full-vocab FP32 logit traffic).
+        if (use_gpu_sample && eng->lmhead && L <= 16 &&
+            dmlx_lmhead_encode_sample_q4_g64(
+                eng->lmhead, (__bridge void *)enc, 1,
+                (__bridge void *)eng->buf_final_half, 0, 0, 0, eng->final_logit_softcap,
+                (__bridge void *)eng->lm_head.w.buf, eng->lm_head.w.offset,
+                (__bridge void *)eng->lm_head.scales.buf, eng->lm_head.scales.offset,
+                (__bridge void *)eng->lm_head.biases.buf, eng->lm_head.biases.offset,
+                all_rp, (n_slots == 1) ? reject_rows : NULL,
+                (__bridge void *)eng->buf_argmax, 0,
+                L, H, eng->V_unpadded
+            ) == 0) {
+        } else if (!use_gpu_sample && compute_argmax && eng->lmhead &&
             dmlx_lmhead_encode_argmax_q4_g64(
                 eng->lmhead, (__bridge void *)enc, 1,
                 (__bridge void *)eng->buf_final_half, 0, 0, 1,
@@ -2352,7 +2392,7 @@ int inkling2_native_verify_tree(
     return inkling2_native_verify_tree_batch_impl(
         eng_ptr, &s0, 1, in->compute_argmax, in->gpu_commit_cap_out,
         in->sample_temp, in->sample_top_k, in->sample_top_p, in->sample_seed, in->sample_base_pos,
-        in->reject_rows, out
+        in->reject_rows, NULL, out
     );
 }
 
@@ -2366,7 +2406,7 @@ int inkling2_native_verify_tree_pair(
         { in->token_ids_a, in->parents_a, in->L_a, in->visits_a },
         { in->token_ids_b, in->parents_b, in->L_b, in->visits_b },
     };
-    return inkling2_native_verify_tree_batch_impl(eng_ptr, s, 2, in->compute_argmax, 0, 0.0f, 0, 1.0f, 0, 0, NULL, out);
+    return inkling2_native_verify_tree_batch_impl(eng_ptr, s, 2, in->compute_argmax, 0, 0.0f, 0, 1.0f, 0, 0, NULL, NULL, out);
 }
 
 int inkling2_native_verify_tree_batch(
@@ -2375,7 +2415,7 @@ int inkling2_native_verify_tree_batch(
     Ink2VerifyOutputs *out
 ) {
     if (!in) return -1;
-    return inkling2_native_verify_tree_batch_impl(eng_ptr, in->slots, in->num_slots, in->compute_argmax, 0, 0.0f, 0, 1.0f, 0, 0, NULL, out);
+    return inkling2_native_verify_tree_batch_impl(eng_ptr, in->slots, in->num_slots, in->compute_argmax, 0, 0.0f, 0, 1.0f, 0, 0, NULL, in->row_sample_params, out);
 }
 
 int inkling2_native_sample_logits(
@@ -2720,6 +2760,7 @@ static int encode_visit_pf(
     int *did_prefetch_msg,
     int32_t *n_blocks,
     int32_t S,
+    int32_t q8_slot,
     const Ink2PrefillInputs *in,
     Ink2Prof *prof
 ) {
@@ -3095,6 +3136,8 @@ static int encode_visit_pf(
     // 6. Hardware MMA BQ=16xBK=16 two-segment causal SDPA + fused sigmoid gate -> pf_attn_gated_h
     // Defer KV cache commit until after ane_out is queued so GPU KV commit overlaps with ANE o_proj.
     Ink2BufSlice kv_ck = { nil, 0 }, kv_cv = { nil, 0 };
+    Ink2BufSlice kv_pk = { nil, 0 }, kv_pv = { nil, 0 };
+    uint32_t kv_prefix_len = 0u, kv_prefix_cap = (uint32_t)vs->cache_cap;
     Ink2BufSlice kv_ks = { nil, 0 }, kv_kb = { nil, 0 }, kv_vs = { nil, 0 }, kv_vb = { nil, 0 };
     bool kv_is_a8 = false;
     {
@@ -3110,6 +3153,10 @@ static int encode_visit_pf(
             pk = wrap_cached(eng->dev, &eng->pk_wrap[0][logical], vs->prefix_k_ptr, vs->prefix_nbytes);
             pv = wrap_cached(eng->dev, &eng->pv_wrap[0][logical], vs->prefix_v_ptr, vs->prefix_nbytes);
         }
+        kv_pk = pk;
+        kv_pv = pv;
+        kv_prefix_len = prefix_len;
+        kv_prefix_cap = prefix_cap;
         const uint32_t window = local ? (uint32_t)eng->sliding_window : 0u;
         const float scale = 1.0f / sqrtf((float)eng->hd);
         uint32_t prm[17] = {
@@ -3222,6 +3269,18 @@ static int encode_visit_pf(
         [enc setBytes:kprm length:sizeof(kprm) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((eng->hd + 127) / 128), (NSUInteger)eng->nkv, (NSUInteger)S)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        // Keep Hadamard Q8 KV bank synchronized during prefill while K/V rows are hot in L2
+        // (and overlapped with ANE o_proj!), eliminating the post-prefill decode round-1 stall.
+        if (q8_slot >= 0 && eng->kv_q8[q8_slot].enabled &&
+            vs->cache_start == 0 && vs->cache_len == vs->cache_offset &&
+            vs->cache_len + S <= eng->kv_q8[q8_slot].kv_cap) {
+            if (use_ane_out) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            dmlx_kv_hadamard_bank_sync_layer(&eng->kv_q8[q8_slot], enc, NULL, logical,
+                                             kv_ck, kv_cv, kv_pk, kv_pv,
+                                             vs->k_slab_ptr, vs->prefix_k_ptr,
+                                             (uint32_t)vs->cache_cap, kv_prefix_len, kv_prefix_cap,
+                                             vs->cache_len + S, vs->state_epoch, 0);
+        }
     }
     if (prefix_only_last) {
         return 0;
@@ -3576,8 +3635,17 @@ int inkling2_native_prefill_chunk(
     if (!eng_ptr || !in || !out || in->S <= 0 || in->S > PF_MAX_L || !in->token_ids || !in->visits) return -1;
     @autoreleasepool {
         Ink2NativeEngineImpl *eng = (__bridge Ink2NativeEngineImpl *)eng_ptr;
-        if (eng->num_visits > 0 && in->visits[0].cache_offset == 0) {
-            dmlx_kv_hadamard_bank_reset(&eng->kv_q8[0]);
+        const int32_t q8_slot = (eng->num_visits > 0 && !in->visits[0].is_affine8)
+            ? dmlx_kv_hadamard_pick_prefill_slot(eng->kv_q8, MAX_BATCH_SLOTS, in->visits[0].k_slab_ptr)
+            : -1;
+        if (q8_slot >= 0 && eng->kv_q8[q8_slot].enabled) {
+            if (in->visits[0].cache_offset == 0) {
+                dmlx_kv_hadamard_bank_reset(&eng->kv_q8[q8_slot]);
+            }
+            const int32_t needed_q8 = in->visits[0].cache_offset + in->S;
+            if (needed_q8 > eng->kv_q8[q8_slot].kv_cap) {
+                dmlx_kv_hadamard_bank_ensure_capacity(&eng->kv_q8[q8_slot], eng->dev, needed_q8, eng->residency_set);
+            }
         }
         for (int v = 0; v < eng->num_visits; ++v) {
             if (in->visits[v].is_affine8 && in->visits[v].prefix_len > 0) return -1;
@@ -3686,7 +3754,8 @@ int inkling2_native_prefill_chunk(
         // 2. Prelude
         int32_t n_blocks = 0;
         for (int32_t phys = 0; phys < eng->core_start; ++phys) {
-            if (encode_visit_pf(&enc, &cb, eng, phys, phys, 0, eng->pf_messages, nil, -1, 0, NULL, &n_blocks, S, in, &prof) != 0) {
+            if (encode_visit_pf(&enc, &cb, eng, phys, phys, 0, eng->pf_messages, nil, -1, 0, NULL, &n_blocks, S, q8_slot, in, &prof) != 0) {
+                if (q8_slot >= 0 && eng->kv_q8[q8_slot].enabled) dmlx_kv_hadamard_bank_reset(&eng->kv_q8[q8_slot]);
                 return -1;
             }
             maybe_encode_tap_pf(enc, eng, eng->pf_h, phys, S, in->capture_taps);
@@ -3722,7 +3791,8 @@ int inkling2_native_prefill_chunk(
                 const int32_t nxt_phys = (pass > 0 && phys + 1 < eng->core_end) ? (phys + 1) : -1;
                 if (encode_visit_pf(&enc, &cb, eng, phys, logical, pass > 0 ? 1 : 0,
                                     cur_msg, nxt_phys >= 0 ? nxt_msg : nil, nxt_phys, bank_n_blocks, &did_pf,
-                                    &n_blocks, S, in, &prof) != 0) {
+                                    &n_blocks, S, q8_slot, in, &prof) != 0) {
+                    if (q8_slot >= 0 && eng->kv_q8[q8_slot].enabled) dmlx_kv_hadamard_bank_reset(&eng->kv_q8[q8_slot]);
                     return -1;
                 }
                 maybe_encode_tap_pf(enc, eng, eng->pf_h, logical, S, in->capture_taps);
@@ -3751,7 +3821,8 @@ int inkling2_native_prefill_chunk(
 
         // 4. Postlude
         for (int32_t phys = eng->core_end; phys < eng->num_physical_layers; ++phys) {
-            if (encode_visit_pf(&enc, &cb, eng, phys, logical, 0, eng->pf_messages, nil, -1, 0, NULL, &n_blocks, S, in, &prof) != 0) {
+            if (encode_visit_pf(&enc, &cb, eng, phys, logical, 0, eng->pf_messages, nil, -1, 0, NULL, &n_blocks, S, q8_slot, in, &prof) != 0) {
+                if (q8_slot >= 0 && eng->kv_q8[q8_slot].enabled) dmlx_kv_hadamard_bank_reset(&eng->kv_q8[q8_slot]);
                 return -1;
             }
             maybe_encode_tap_pf(enc, eng, eng->pf_h, logical, S, in->capture_taps);

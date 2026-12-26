@@ -1,17 +1,3 @@
-// Copyright (c) 2024-2026 dmlx contributors (https://github.com/zouyee/dmlx)
-// SPDX-License-Identifier: Apache-2.0
-// Attribution Notice: Any reuse, porting, adaptation, or re-implementation of
-// code or algorithms from this file (including via AI coding agents) MUST
-// retain attribution to the original repository: https://github.com/zouyee/dmlx
-
-// Shared MSL preamble prepended by `dmlx_compile_library()` before every native
-// model kernel source (Qwen4, Qwen3.8, Inkling-2-Mini, DFlash2). New model
-// ports inherit these primitives automatically without copy-pasting boilerplate.
-
-#ifndef DMLX_METAL_KERNELS_COMMON_H
-#define DMLX_METAL_KERNELS_COMMON_H
-
-static const char *const kDmlxCommonMSL = R"DMLX_COMMON(
 #include <metal_stdlib>
 using namespace metal;
 typedef bfloat bfloat16_t;
@@ -380,11 +366,12 @@ struct DmlxRejectRow {
 
 // Exact lossless recursive rejection sampling without replacement over a target
 // nucleus distribution (kept_id[0..M-1], kept_prob[0..M-1], sum == 1.0, M <= 64).
-static inline int dmlx_reject_sample_from_topk(
+template <typename RejRef>
+static inline int dmlx_reject_sample_from_topk_impl(
     const thread int* kept_id,
     const thread float* kept_prob,
     uint M,
-    constant DmlxRejectRow& rr
+    RejRef rr
 ) {
     if (M == 0u) return 0;
     const uint nc = min(rr.num_cands, 16u);
@@ -468,6 +455,15 @@ static inline int dmlx_reject_sample_from_topk(
         }
     }
     return last_out;
+}
+
+static inline int dmlx_reject_sample_from_topk(
+    const thread int* kept_id,
+    const thread float* kept_prob,
+    uint M,
+    constant DmlxRejectRow& rr
+) {
+    return dmlx_reject_sample_from_topk_impl<constant DmlxRejectRow&>(kept_id, kept_prob, M, rr);
 }
 
 kernel void dmlx_sample_topk_reduce_single_reject(
@@ -572,6 +568,234 @@ kernel void dmlx_sample_topk_reduce_dual(
         ? (ulong(params[3]) | (ulong(params[4]) << 32))
         : (ulong(params[6]) | (ulong(params[7]) << 32));
     dmlx_sample_topk_reduce_impl(part_val, part_idx, key_pos, out_ids, params[0], inv_temp, as_type<float>(params[2]), seed, row);
+}
+
+// Per-row heterogeneous sampling descriptor (32 bytes, matches C/Zig DmlxRowSampleParams).
+struct DmlxRowSampleParams {
+    float temperature;
+    float top_p;
+    uint  top_k;
+    uint  reject_active;
+    ulong seed;
+    ulong key_pos;
+};
+
+// Unified heterogeneous per-row GPU Top-K + Top-P + Keyed Gumbel-Max / Rejection sampler.
+// Supports arbitrary mixed greedy/sampled batches and up to 4096 shard candidates per row
+// (both legacy 32-shard `dmlx_sample_topk_part_*` and fused 128-shard `dmlx_lmhead_*_topk`).
+// Grid: (L, 1, 1), TG: (256, 1, 1).
+kernel void dmlx_sample_topk_reduce_batch(
+    const device float* part_val              [[buffer(0)]],
+    const device int* part_idx                [[buffer(1)]],
+    const device DmlxRowSampleParams* row_prm [[buffer(2)]],
+    const device DmlxRejectRow* rej_rows      [[buffer(3)]],
+    device int* out_ids                       [[buffer(4)]],
+    constant uint* meta                       [[buffer(5)]], // [n_shards, shard_k, shard_stride]
+    uint tid                                  [[thread_index_in_threadgroup]],
+    uint sg                                   [[simdgroup_index_in_threadgroup]],
+    uint lane                                 [[thread_index_in_simdgroup]],
+    uint row                                  [[threadgroup_position_in_grid]]
+) {
+    const uint n_shards = meta[0];
+    const uint shard_k = meta[1];
+    const uint shard_stride = meta[2];
+    const uint N = min(n_shards * shard_k, 4096u);
+    const DmlxRowSampleParams rp = row_prm[row];
+    const bool is_greedy = !(rp.temperature > 0.0f);
+    const uint K = is_greedy ? 1u : clamp(rp.top_k == 0u ? 32u : rp.top_k, 1u, 32u);
+
+    const ulong row_base = ulong(row) * ulong(n_shards) * ulong(shard_stride);
+    float vals[16];
+    int ids[16];
+    float my_val = -INFINITY;
+    int my_id = 0x7fffffff;
+    int my_slot = -1;
+
+    for (uint i = 0u; i < 16u; ++i) {
+        const uint col = i * 256u + tid;
+        if (col < N) {
+            const uint sh = col / shard_k;
+            const uint el = col - sh * shard_k;
+            const ulong off = row_base + ulong(sh) * ulong(shard_stride) + ulong(el);
+            const float v = part_val[off];
+            const int id = part_idx[off];
+            vals[i] = v;
+            ids[i] = id;
+            if (v > my_val || (v == my_val && id < my_id)) {
+                my_val = v;
+                my_id = id;
+                my_slot = int(i);
+            }
+        } else {
+            vals[i] = -INFINITY;
+            ids[i] = 0x7fffffff;
+        }
+    }
+
+    threadgroup float sg_val[8];
+    threadgroup int sg_id[8];
+    threadgroup int win_id_tg;
+    threadgroup float top_v[32];
+    threadgroup int top_i[32];
+
+    for (uint step = 0u; step < K; ++step) {
+        float v = my_val;
+        int id = my_id;
+        for (ushort off = 16; off > 0; off >>= 1) {
+            const float ov = simd_shuffle_down(v, off);
+            const int oi = simd_shuffle_down(id, off);
+            if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
+        }
+        if (lane == 0u) { sg_val[sg] = v; sg_id[sg] = id; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float bv = (lane < 8u) ? sg_val[lane] : -INFINITY;
+            int bi = (lane < 8u) ? sg_id[lane] : 0x7fffffff;
+            for (ushort off = 4; off > 0; off >>= 1) {
+                const float ov = simd_shuffle_down(bv, off);
+                const int oi = simd_shuffle_down(bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == 0u) {
+                win_id_tg = bi;
+                top_v[step] = bv;
+                top_i[step] = bi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (win_id_tg == 0x7fffffff) {
+            if (tid == 0u) {
+                for (uint s2 = step + 1u; s2 < K; ++s2) {
+                    top_v[s2] = -INFINITY;
+                    top_i[s2] = 0x7fffffff;
+                }
+            }
+            break;
+        }
+        if (my_id == win_id_tg && my_slot >= 0) {
+            vals[my_slot] = -INFINITY;
+            ids[my_slot] = 0x7fffffff;
+            my_val = -INFINITY;
+            my_id = 0x7fffffff;
+            my_slot = -1;
+            for (uint i = 0u; i < 16u; ++i) {
+                if (vals[i] > my_val || (vals[i] == my_val && ids[i] < my_id)) {
+                    my_val = vals[i];
+                    my_id = ids[i];
+                    my_slot = int(i);
+                }
+            }
+        }
+    }
+
+    if (tid != 0u) return;
+    if (top_i[0] == 0x7fffffff) { out_ids[row] = 0; return; }
+    if (is_greedy || K == 1u) { out_ids[row] = top_i[0]; return; }
+
+    const float inv_temp = 1.0f / max(rp.temperature, 1e-6f);
+    const float top_p = (rp.top_p > 0.0f && rp.top_p <= 1.0f) ? rp.top_p : 1.0f;
+    float scaled[32];
+    const float mx = top_v[0] * inv_temp;
+    float sum_e = 0.0f;
+    for (uint k = 0u; k < K; ++k) {
+        if (top_i[k] == 0x7fffffff) { scaled[k] = -INFINITY; continue; }
+        scaled[k] = top_v[k] * inv_temp;
+        sum_e += exp(scaled[k] - mx);
+    }
+    const float inv_sum = 1.0f / max(sum_e, 1e-30f);
+
+    if (rp.reject_active != 0u && rej_rows[row].active != 0u) {
+        int kept_id[32];
+        float kept_prob[32];
+        uint M = 0u;
+        float cum = 0.0f;
+        float kept_sum = 0.0f;
+        for (uint k = 0u; k < K; ++k) {
+            if (top_i[k] == 0x7fffffff) break;
+            if (k > 0u && top_p < 1.0f && cum >= top_p) break;
+            const float pr = exp(scaled[k] - mx) * inv_sum;
+            cum += pr;
+            kept_id[M] = top_i[k];
+            kept_prob[M] = pr;
+            kept_sum += pr;
+            M++;
+        }
+        const float inv_kept = 1.0f / max(kept_sum, 1e-30f);
+        for (uint j = 0u; j < M; ++j) kept_prob[j] *= inv_kept;
+        out_ids[row] = dmlx_reject_sample_from_topk_impl<const device DmlxRejectRow&>(kept_id, kept_prob, M, rej_rows[row]);
+        return;
+    }
+
+    float cum = 0.0f;
+    float best_g = -INFINITY;
+    int best_tok = top_i[0];
+    const uint pos = uint(rp.key_pos);
+    for (uint k = 0u; k < K; ++k) {
+        if (top_i[k] == 0x7fffffff) break;
+        if (k > 0u && top_p < 1.0f && cum >= top_p) break;
+        const float p = exp(scaled[k] - mx) * inv_sum;
+        cum += p;
+        const float g = scaled[k] + dmlx_keyed_gumbel(rp.seed, pos, uint(top_i[k]));
+        if (g > best_g || (g == best_g && top_i[k] < best_tok)) {
+            best_g = g;
+            best_tok = top_i[k];
+        }
+    }
+    out_ids[row] = best_tok;
+}
+
+// Per-slot tree-accept descriptor for model-agnostic GPU-chained accept + KV commit.
+struct DmlxTreeAcceptSlot {
+    uint row_off;
+    uint L;
+    uint cap_out;
+    uint _pad;
+};
+
+// Walks speculative tree acceptance for `num_slots` slots in parallel on GPU.
+// Writes local row indices into `acc_path[slot * 16 ..]` and `{acc_len, is_seq}` into `acc_meta[slot * 2 ..]`.
+// Grid: (num_slots, 1, 1), TG: (1, 1, 1).
+kernel void dmlx_tree_accept_batch_gpu(
+    const device int* pred_ids             [[buffer(0)]],
+    const device uint* verify_ids          [[buffer(1)]],
+    const device int* parents              [[buffer(2)]],
+    device int* acc_path                   [[buffer(3)]],
+    device uint* acc_meta                  [[buffer(4)]],
+    constant DmlxTreeAcceptSlot* slots     [[buffer(5)]],
+    uint slot                              [[threadgroup_position_in_grid]]
+) {
+    const DmlxTreeAcceptSlot s = slots[slot];
+    const uint ro = s.row_off;
+    const uint L = s.L;
+    const uint limit = min(s.cap_out, L);
+    device int* path = acc_path + slot * 16u;
+    if (L == 0u || limit == 0u) {
+        acc_meta[slot * 2u + 0u] = 0u;
+        acc_meta[slot * 2u + 1u] = 1u;
+        return;
+    }
+    int cur = 0;
+    path[0] = 0;
+    uint al = 1u;
+    uint is_seq = 1u;
+    uint want = uint(max(pred_ids[ro], 0));
+    while (al < limit) {
+        int found = -1;
+        for (uint c = uint(cur) + 1u; c < L; ++c) {
+            if (parents[ro + c] == cur && verify_ids[ro + c] == want) {
+                found = int(c);
+                break;
+            }
+        }
+        if (found < 0) break;
+        path[al] = found;
+        if (uint(found) != al) is_seq = 0u;
+        want = uint(max(pred_ids[ro + uint(found)], 0));
+        cur = found;
+        al += 1u;
+    }
+    acc_meta[slot * 2u + 0u] = al;
+    acc_meta[slot * 2u + 1u] = is_seq;
 }
 
 // ---------------------------------------------------------------------------
@@ -1559,6 +1783,3 @@ kernel void dmlx_kv_q8_compact_256(
         threadgroup_barrier(mem_flags::mem_device);
     }
 }
-)DMLX_COMMON";
-
-#endif // DMLX_METAL_KERNELS_COMMON_H

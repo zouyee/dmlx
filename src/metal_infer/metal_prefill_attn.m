@@ -12,7 +12,7 @@
 
 #include "metal_common.h"
 #include "metal_prefill_attn.h"
-#include "metal_prefill_attn_kernels.h"
+#include "shaders.h"
 
 // Uses register-preloaded Q + bfloat->float MMA for QK^T (v2).
 struct DmlxPrefillAttn {
@@ -49,7 +49,7 @@ static DmlxPrefillAttn *dmlx_prefill_attn_create_impl(id<MTLDevice> dev, id<MTLC
         opts.languageVersion = MTLLanguageVersion3_1;
 
         NSError *err = nil;
-        NSString *src = [NSString stringWithUTF8String:kDmlxPrefillAttnMSL];
+        NSString *src = [NSString stringWithUTF8String:dmlx_shader_metal_prefill_attn()];
         id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
         if (!lib) {
             fprintf(stderr, "[metal_prefill_attn] compile error: %s\n",
@@ -185,7 +185,8 @@ int dmlx_prefill_attn_encode(
 
     const int kv_q8_idx = d->kv_is_q8 ? 1 : 0;
     if (kv_q8_idx != 0) {
-        if (!d->k_meta || !d->v_meta || d->prefix_len > 0) return -2;
+        if (!d->k_meta || !d->v_meta) return -2;
+        if (d->prefix_len > 0 && (!d->prefix_k_meta || !d->prefix_v_meta)) return -2;
     }
     const int out_idx = d->out_is_f16 ? 1 : 0;
     const int gate_idx = d->gate_buf ? 1 : 0;
@@ -194,12 +195,19 @@ int dmlx_prefill_attn_encode(
 
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_compute_enc;
 
-    // Bind dummy valid buffers for optional prefix/gate/bidir slots so Metal validation always passes.
-    // For kv_is_q8 != 0, slots 3 & 4 carry k_meta / v_meta bfloat2 scale-bias tables.
-    void *pk = kv_q8_idx ? d->k_meta : ((d->prefix_len > 0) ? d->prefix_k_slab : d->k_slab);
-    size_t pk_off = kv_q8_idx ? d->k_meta_off : ((d->prefix_len > 0) ? d->prefix_k_off : d->k_off);
-    void *pv = kv_q8_idx ? d->v_meta : ((d->prefix_len > 0) ? d->prefix_v_slab : d->v_slab);
-    size_t pv_off = kv_q8_idx ? d->v_meta_off : ((d->prefix_len > 0) ? d->prefix_v_off : d->v_off);
+    // Bind dummy valid buffers for optional prefix/gate/bidir/meta slots so Metal validation always passes.
+    void *pk = (d->prefix_len > 0) ? d->prefix_k_slab : d->k_slab;
+    size_t pk_off = (d->prefix_len > 0) ? d->prefix_k_off : d->k_off;
+    void *pv = (d->prefix_len > 0) ? d->prefix_v_slab : d->v_slab;
+    size_t pv_off = (d->prefix_len > 0) ? d->prefix_v_off : d->v_off;
+    void *km = (kv_q8_idx != 0 && d->k_meta) ? d->k_meta : d->k_slab;
+    size_t km_off = (kv_q8_idx != 0 && d->k_meta) ? d->k_meta_off : d->k_off;
+    void *vm = (kv_q8_idx != 0 && d->v_meta) ? d->v_meta : d->v_slab;
+    size_t vm_off = (kv_q8_idx != 0 && d->v_meta) ? d->v_meta_off : d->v_off;
+    void *pkm = (kv_q8_idx != 0 && d->prefix_len > 0 && d->prefix_k_meta) ? d->prefix_k_meta : km;
+    size_t pkm_off = (kv_q8_idx != 0 && d->prefix_len > 0 && d->prefix_k_meta) ? d->prefix_k_meta_off : km_off;
+    void *pvm = (kv_q8_idx != 0 && d->prefix_len > 0 && d->prefix_v_meta) ? d->prefix_v_meta : vm;
+    size_t pvm_off = (kv_q8_idx != 0 && d->prefix_len > 0 && d->prefix_v_meta) ? d->prefix_v_meta_off : vm_off;
     void *gb = d->gate_buf ? d->gate_buf : d->q_buf;
     size_t gb_off = d->gate_buf ? d->gate_off : d->q_off;
     void *bidir = d->bidir_group_ids ? d->bidir_group_ids : d->q_buf;
@@ -232,6 +240,10 @@ int dmlx_prefill_attn_encode(
     [enc setBuffer:(__bridge id<MTLBuffer>)d->out_buf offset:d->out_off atIndex:6];
     [enc setBytes:&p length:sizeof(p) atIndex:7];
     [enc setBuffer:(__bridge id<MTLBuffer>)bidir offset:bidir_off atIndex:8];
+    [enc setBuffer:(__bridge id<MTLBuffer>)km offset:km_off atIndex:9];
+    [enc setBuffer:(__bridge id<MTLBuffer>)vm offset:vm_off atIndex:10];
+    [enc setBuffer:(__bridge id<MTLBuffer>)pkm offset:pkm_off atIndex:11];
+    [enc setBuffer:(__bridge id<MTLBuffer>)pvm offset:pvm_off atIndex:12];
 
     if (hd_idx == 2) {
         const uint32_t heads_per_tg = (gqa_ratio < 4u) ? gqa_ratio : 4u;

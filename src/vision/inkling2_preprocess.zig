@@ -6,11 +6,8 @@
 
 const std = @import("std");
 
-extern fn stbi_load_from_memory(buffer: [*c]const u8, len: c_int, x: *c_int, y: *c_int, channels_in_file: *c_int, desired_channels: c_int) [*c]u8;
-extern fn stbi_info_from_memory(buffer: [*c]const u8, len: c_int, x: *c_int, y: *c_int, channels_in_file: *c_int) c_int;
 extern fn dmlx_imageio_image_info(bytes: [*c]const u8, len: usize, out_w: *c_int, out_h: *c_int) c_int;
 extern fn dmlx_imageio_decode_rgba(bytes: [*c]const u8, len: usize, out_w: *c_int, out_h: *c_int) ?[*]u8;
-extern fn stbi_image_free(data: ?*anyopaque) void;
 
 pub const patch_size: usize = 20;
 pub const merge_size: usize = 2;
@@ -97,21 +94,9 @@ fn preprocessRgbaCpu(allocator: std.mem.Allocator, rgba: []const u8, h: usize, w
 pub fn preprocessImageBytesCpu(allocator: std.mem.Allocator, bytes: []const u8) !CpuPreprocessOut {
     var x: c_int = 0;
     var y: c_int = 0;
-    var channels: c_int = 0;
-    const len: c_int = std.math.cast(c_int, bytes.len) orelse return error.ImageTooLarge;
-    if (stbi_info_from_memory(bytes.ptr, len, &x, &y, &channels) == 0) {
-        if (dmlx_imageio_image_info(bytes.ptr, bytes.len, &x, &y) == 0) return error.ImageDecodeFailed;
-    }
+    if (dmlx_imageio_image_info(bytes.ptr, bytes.len, &x, &y) == 0) return error.ImageDecodeFailed;
     if (x <= 0 or y <= 0) return error.InvalidImageDimensions;
     try validateImageDimensions(@intCast(x), @intCast(y));
-    const data = stbi_load_from_memory(bytes.ptr, len, &x, &y, &channels, 4);
-    if (data != null) {
-        defer stbi_image_free(data);
-        if (x <= 0 or y <= 0) return error.InvalidImageDimensions;
-        const w: usize = @intCast(x);
-        const h: usize = @intCast(y);
-        return preprocessRgbaCpu(allocator, data[0 .. w * h * 4], h, w);
-    }
     const rgba = dmlx_imageio_decode_rgba(bytes.ptr, bytes.len, &x, &y) orelse return error.ImageDecodeFailed;
     defer std.c.free(rgba);
     if (x <= 0 or y <= 0) return error.InvalidImageDimensions;
@@ -152,12 +137,8 @@ pub const ImageGeometry = struct {
 pub fn inspectImageBytes(bytes: []const u8) !ImageGeometry {
     var x: c_int = 0;
     var y: c_int = 0;
-    var channels: c_int = 0;
-    const len: c_int = std.math.cast(c_int, bytes.len) orelse return error.ImageTooLarge;
-    if (stbi_info_from_memory(bytes.ptr, len, &x, &y, &channels) == 0) {
-        if (dmlx_imageio_image_info(bytes.ptr, bytes.len, &x, &y) == 0) {
-            return error.ImageDecodeFailed;
-        }
+    if (dmlx_imageio_image_info(bytes.ptr, bytes.len, &x, &y) == 0) {
+        return error.ImageDecodeFailed;
     }
     if (x <= 0 or y <= 0) return error.InvalidImageDimensions;
     const w: usize = @intCast(x);
@@ -236,4 +217,40 @@ test "Inkling2 preprocess: bytes match header inspection" {
     const geom = try inspectImageBytes(bytes);
     try std.testing.expectEqual(from_bytes.grid_thw, geom.grid_thw);
     try std.testing.expectEqual(from_bytes.n_image_pad, geom.n_image_pad);
+}
+
+test "ImageIO RGBA decode recovers straight semi-transparent pixels accurately" {
+    // 2x2 RGBA PNG: (200,100,50,128), (10,220,40,255), (0,0,0,0), (255,255,255,255)
+    const png = [_]u8{
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x72, 0xb6, 0x0d, 0x24, 0x00, 0x00, 0x00,
+        0x16, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x38, 0x91, 0x62, 0xd4,
+        0xc0, 0x75, 0x47, 0xe3, 0x3f, 0x03, 0x08, 0xfc, 0x07, 0x02, 0x00, 0x3d,
+        0xfe, 0x07, 0xe8, 0x90, 0xb2, 0x98, 0x07, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    };
+    var w: c_int = 0;
+    var h: c_int = 0;
+    try std.testing.expectEqual(@as(c_int, 1), dmlx_imageio_image_info(&png, png.len, &w, &h));
+    try std.testing.expectEqual(@as(c_int, 2), w);
+    try std.testing.expectEqual(@as(c_int, 2), h);
+
+    const rgba = dmlx_imageio_decode_rgba(&png, png.len, &w, &h) orelse return error.ImageDecodeFailed;
+    defer std.c.free(rgba);
+    // Semi-transparent pixel (200, 100, 50, 128): premultiply->unpremultiply within <=2 quantization levels.
+    try std.testing.expect(@abs(@as(i32, rgba[0]) - 200) <= 2);
+    try std.testing.expect(@abs(@as(i32, rgba[1]) - 100) <= 2);
+    try std.testing.expect(@abs(@as(i32, rgba[2]) - 50) <= 2);
+    try std.testing.expectEqual(@as(u8, 128), rgba[3]);
+    // Opaque pixel (10, 220, 40, 255): exact.
+    try std.testing.expectEqual(@as(u8, 10), rgba[4]);
+    try std.testing.expectEqual(@as(u8, 220), rgba[5]);
+    try std.testing.expectEqual(@as(u8, 40), rgba[6]);
+    try std.testing.expectEqual(@as(u8, 255), rgba[7]);
+    // Fully transparent pixel (0, 0, 0, 0).
+    try std.testing.expectEqual(@as(u8, 0), rgba[11]);
+    // Opaque white pixel (255, 255, 255, 255).
+    try std.testing.expectEqual(@as(u8, 255), rgba[12]);
+    try std.testing.expectEqual(@as(u8, 255), rgba[15]);
 }

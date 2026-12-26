@@ -1886,28 +1886,37 @@ pub const Inkling2NativeRunner = struct {
             };
         }
 
-        const any_sampled = blk_s: {
-            const ps = sample_params orelse break :blk_s false;
-            for (ps[0..B]) |p| {
-                if (p.temperature > 0.0) break :blk_s true;
+        var row_rp: [16]ink2_nv.DmlxRowSampleParams = [_]ink2_nv.DmlxRowSampleParams{.{}} ** 16;
+        var any_sampled = false;
+        if (sample_params) |ps| {
+            for (0..B) |i| {
+                const p = ps[i];
+                if (p.temperature > 0.0) {
+                    any_sampled = true;
+                    const seed = p.rand.int(u64);
+                    const eff_k: u32 = if (p.top_k > 0 and p.top_k <= 32) @intCast(p.top_k) else 32;
+                    const eff_p: f32 = if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0;
+                    for (0..slot_L[i]) |r| {
+                        row_rp[row_offs[i] + r] = .{
+                            .temperature = p.temperature,
+                            .top_p = eff_p,
+                            .top_k = eff_k,
+                            .reject_active = 0,
+                            .seed = seed,
+                            .key_pos = 0, // filled from slot cache_offset + tree depth in Metal verify
+                        };
+                    }
+                }
             }
-            break :blk_s false;
-        };
-        // Whenever any slot samples, disable fused GPU argmax so `buf_logits_f32` is
-        // populated for all rows; greedy slots in a mixed batch take CPU argmax on their row.
+        }
         const binp: ink2_nv.Ink2BatchVerifyInputs = .{
             .slots = &bslots,
             .num_slots = @intCast(B),
             .compute_argmax = if (any_sampled) 0 else 1,
+            .row_sample_params = if (any_sampled) &row_rp else null,
         };
         var vout: ink2_nv.Ink2VerifyOutputs = undefined;
         if (ink2_nv.inkling2_native_verify_tree_batch(self.eng, &binp, &vout) != 0) return error.Inkling2NativeVerifyFailed;
-
-        const logits_base: ?[*]const f32 = if (any_sampled)
-            @ptrCast(@alignCast(vout.logits_f32 orelse return error.Inkling2NativeVerifyFailed))
-        else
-            null;
-        const vocab: usize = @intCast(self.cfg.unpadded_vocab_size);
 
         var local_paths: [4][8]i32 = undefined;
         var global_paths: [4][8]i32 = undefined;
@@ -1917,30 +1926,12 @@ pub const Inkling2NativeRunner = struct {
         for (0..B) |i| {
             const sL = slot_L[i];
             const roff = row_offs[i];
-            const p_opt: ?generation.NativeSampleParams = if (sample_params) |ps|
-                (if (ps[i].temperature > 0.0) ps[i] else null)
-            else
-                null;
             var acc: usize = 0;
             var cur: usize = 0;
             while (acc < sL) {
                 local_paths[i][acc] = @intCast(cur);
                 global_paths[i][acc] = @intCast(roff + cur);
-                const pred: u32 = if (p_opt) |p| blk_tok: {
-                    const row = logits_base.?[(roff + cur) * vocab .. (roff + cur + 1) * vocab];
-                    break :blk_tok native_spec.verifySampledToken(row, null, p.temperature, p.top_k, p.top_p, p.rand).token;
-                } else if (any_sampled) blk_g: {
-                    const row = logits_base.?[(roff + cur) * vocab .. (roff + cur + 1) * vocab];
-                    var best_id: u32 = 0;
-                    var best_v: f32 = -std.math.inf(f32);
-                    for (row, 0..) |val, vi| {
-                        if (val > best_v) {
-                            best_v = val;
-                            best_id = @intCast(vi);
-                        }
-                    }
-                    break :blk_g best_id;
-                } else @intCast(vout.argmax_ids[roff + cur]);
+                const pred: u32 = @intCast(@max(vout.argmax_ids[roff + cur], 0));
                 out_tokens[i][acc] = pred;
                 acc += 1;
                 var next_row: ?usize = null;

@@ -10,7 +10,7 @@
 #include <stdlib.h>
 
 #include "metal_gqa_decode.h"
-#include "metal_gqa_decode_kernels.h"
+#include "shaders.h"
 
 #define DMLX_GQA_MAX_SPLITS 32u
 
@@ -78,7 +78,7 @@ static DmlxGqaDecode *dmlx_gqa_decode_create_impl(DmlxMetalRuntime *rt, id<MTLDe
         opts.languageVersion = MTLLanguageVersion3_1;
 
         NSError *err = nil;
-        NSString *src = [NSString stringWithUTF8String:kDmlxGqaDecodeMSL];
+        NSString *src = [NSString stringWithUTF8String:dmlx_shader_metal_gqa_decode()];
         id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
         if (!lib) {
             fprintf(stderr, "[metal_gqa_decode] compile error: %s\n",

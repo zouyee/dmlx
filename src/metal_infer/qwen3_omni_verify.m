@@ -18,7 +18,7 @@
 #include "metal_lmhead.h"
 #include "metal_runtime.h"
 #include "qwen3_omni_verify.h"
-#include "qwen3_omni_verify_kernels.h"
+#include "shaders.h"
 
 #define OMNI_MAX_LAYERS 64
 #define OMNI_MAX_BATCH 8
@@ -160,7 +160,7 @@ Qwen3OmniNativeEngine *qwen3_omni_native_create(const Qwen3OmniModelDesc *desc) 
         id<MTLCommandQueue> queue = [dev newCommandQueue];
         if (!queue) return NULL;
 
-        id<MTLLibrary> lib = dmlx_compile_library(dev, kQwen3OmniVerifyMetalSource, YES, 0, "qwen3_omni");
+        id<MTLLibrary> lib = dmlx_compile_library(dev, dmlx_shader_qwen3_omni_verify(), YES, 0, "qwen3_omni");
         if (!lib) return NULL;
 
         Qwen3OmniNativeEngine *eng = (Qwen3OmniNativeEngine *)calloc(1, sizeof(Qwen3OmniNativeEngine));
@@ -1417,7 +1417,7 @@ Qwen3OmniTalkerNativeEngine *qwen3_omni_talker_native_create(const Qwen3OmniTalk
         id<MTLCommandQueue> queue = [dev newCommandQueue];
         if (!queue) return NULL;
 
-        id<MTLLibrary> lib = dmlx_compile_library(dev, kQwen3OmniVerifyMetalSource, YES, 0, "qwen3_omni_talker");
+        id<MTLLibrary> lib = dmlx_compile_library(dev, dmlx_shader_qwen3_omni_verify(), YES, 0, "qwen3_omni_talker");
         if (!lib) return NULL;
 
         Qwen3OmniTalkerNativeEngine *eng = (Qwen3OmniTalkerNativeEngine *)calloc(1, sizeof(Qwen3OmniTalkerNativeEngine));
@@ -1843,7 +1843,7 @@ Qwen3OmniCodePredNativeEngine *qwen3_omni_codepred_native_create(const Qwen3Omni
         id<MTLCommandQueue> queue = [dev newCommandQueue];
         if (!queue) return NULL;
 
-        id<MTLLibrary> lib = dmlx_compile_library(dev, kQwen3OmniVerifyMetalSource, YES, 0, "qwen3_omni_codepred");
+        id<MTLLibrary> lib = dmlx_compile_library(dev, dmlx_shader_qwen3_omni_verify(), YES, 0, "qwen3_omni_codepred");
         if (!lib) return NULL;
 
         Qwen3OmniCodePredNativeEngine *eng = (Qwen3OmniCodePredNativeEngine *)calloc(1, sizeof(Qwen3OmniCodePredNativeEngine));

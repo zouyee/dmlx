@@ -8,6 +8,8 @@
 //! Metal Gemma 4 engine (`src/metal_infer/gemma4_verify.{h,m}`).
 
 const std = @import("std");
+const lmhead_mod = @import("metal_lmhead.zig");
+pub const DmlxRowSampleParams = lmhead_mod.DmlxRowSampleParams;
 
 pub const WeightKind = enum(i32) {
     f32 = 0,
@@ -168,6 +170,23 @@ pub extern "c" fn gemma4_native_verify_tree(
     sample_seed: u64,
 ) c_int;
 
+pub extern "c" fn gemma4_native_verify_tree_chained(
+    eng: *Gemma4NativeEngine,
+    token_ids: [*]const u32,
+    parents: [*]const i32,
+    L: i32,
+    start_pos: i32,
+    out_tokens: [*]i32,
+    sample_temp: f32,
+    sample_top_k: i32,
+    sample_top_p: f32,
+    sample_seed: u64,
+    reject_rows: ?*const anyopaque,
+    gpu_commit_cap_out: i32,
+    out_acc_len: ?*i32,
+    out_acc_path: ?[*]i32,
+) c_int;
+
 pub extern "c" fn gemma4_native_verify_pair_trees(
     eng: *Gemma4NativeEngine,
     ids_a: [*]const u32,
@@ -185,6 +204,27 @@ pub extern "c" fn gemma4_native_verify_pair_trees(
     sample_top_p: f32,
     seed_a: u64,
     seed_b: u64,
+) c_int;
+
+pub extern "c" fn gemma4_native_verify_pair_trees_ex(
+    eng: *Gemma4NativeEngine,
+    ids_a: [*]const u32,
+    parents_a: [*]const i32,
+    n_a: i32,
+    pos_a: i32,
+    ids_b: [*]const u32,
+    parents_b: [*]const i32,
+    n_b: i32,
+    pos_b: i32,
+    row_sample_params: ?[*]const DmlxRowSampleParams,
+    out_a: [*]i32,
+    out_b: [*]i32,
+    cap_a: i32,
+    cap_b: i32,
+    out_acc_len_a: ?*i32,
+    out_acc_path_a: ?[*]i32,
+    out_acc_len_b: ?*i32,
+    out_acc_path_b: ?[*]i32,
 ) c_int;
 
 pub extern "c" fn gemma4_native_commit_tree_slot(
@@ -595,4 +635,162 @@ test "Gemma4NativeEngine synthetic 2-layer (sliding hd256 + full k_eq_v proporti
     ));
     const acc_path = [_]i32{ 0, 1, 3 };
     try std.testing.expectEqual(@as(c_int, 0), gemma4_native_commit_tree_slot(eng, 0, @intCast(T), &acc_path, 3));
+
+    // Verify single-CB GPU-chained accept+commit matches separate verify + commit on a branched tree.
+    gemma4_native_reset_kv(eng);
+    try std.testing.expectEqual(@as(c_int, 0), gemma4_native_restore_kv(eng, 0, snap));
+    const chained_ids = [_]u32{ 5, 99, @intCast(tree_out[0]), @intCast(tree_out[2]) };
+    const chained_pars = [_]i32{ -1, 0, 0, 2 };
+    var ref_out: [4]i32 = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), gemma4_native_verify_tree(
+        eng,
+        &chained_ids,
+        &chained_pars,
+        4,
+        @intCast(T),
+        &ref_out,
+        0.0,
+        0,
+        1.0,
+        0,
+    ));
+    var ref_path: [4]i32 = undefined;
+    var ref_al: usize = 1;
+    ref_path[0] = 0;
+    var cur_r: usize = 0;
+    while (ref_al < 4) {
+        const want: u32 = @intCast(@max(ref_out[cur_r], 0));
+        var nxt: ?usize = null;
+        for (cur_r + 1..4) |r| {
+            if (chained_pars[r] == @as(i32, @intCast(cur_r)) and chained_ids[r] == want) {
+                nxt = r;
+                break;
+            }
+        }
+        if (nxt) |nr| {
+            ref_path[ref_al] = @intCast(nr);
+            ref_al += 1;
+            cur_r = nr;
+        } else break;
+    }
+    try std.testing.expectEqual(@as(c_int, 0), gemma4_native_commit_tree_slot(eng, 0, @intCast(T), &ref_path, @intCast(ref_al)));
+    const next_tok = [_]u32{@intCast(@max(ref_out[cur_r], 0))};
+    const ref_next_logits = try allocator.alloc(f32, V);
+    defer allocator.free(ref_next_logits);
+    var ref_next_argmax: [1]i32 = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), gemma4_native_forward_ids_ex(eng, &next_tok, 1, @as(i32, @intCast(T)) + @as(i32, @intCast(ref_al)), 0, ref_next_logits.ptr, &ref_next_argmax, null));
+
+    gemma4_native_reset_kv(eng);
+    try std.testing.expectEqual(@as(c_int, 0), gemma4_native_restore_kv(eng, 0, snap));
+    var ch_out: [4]i32 = undefined;
+    var ch_path: [4]i32 = undefined;
+    var ch_al: i32 = 0;
+    try std.testing.expectEqual(@as(c_int, 0), gemma4_native_verify_tree_chained(
+        eng,
+        &chained_ids,
+        &chained_pars,
+        4,
+        @intCast(T),
+        &ch_out,
+        0.0,
+        0,
+        1.0,
+        0,
+        null,
+        4,
+        &ch_al,
+        &ch_path,
+    ));
+    try std.testing.expectEqual(@as(i32, @intCast(ref_al)), ch_al);
+    try std.testing.expectEqualSlices(i32, ref_path[0..ref_al], ch_path[0..@intCast(ch_al)]);
+    try std.testing.expectEqualSlices(i32, &ref_out, &ch_out);
+
+    const ch_next_logits = try allocator.alloc(f32, V);
+    defer allocator.free(ch_next_logits);
+    var ch_next_argmax: [1]i32 = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), gemma4_native_forward_ids_ex(eng, &next_tok, 1, @as(i32, @intCast(T)) + ch_al, 0, ch_next_logits.ptr, &ch_next_argmax, null));
+    try std.testing.expectEqual(ref_next_argmax[0], ch_next_argmax[0]);
+    for (0..V) |v| {
+        try std.testing.expectApproxEqAbs(ref_next_logits[v], ch_next_logits[v], 1e-3);
+    }
+
+    // Replicate real Gemma 4 default: full_attn_kv_bits = 8 (Q8_GS32 on hd=512 global layer)
+    // with branched tree verify + commit (both separate and GPU-chained) + follow-up decode.
+    var desc_q8 = desc;
+    desc_q8.full_attn_kv_bits = 8;
+    const eng_q8 = gemma4_native_create(&desc_q8) orelse return error.Gemma4CreateFailed;
+    defer gemma4_native_destroy(eng_q8);
+    var q8_pf_argmax: [T]i32 = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), gemma4_native_forward_ids_ex(eng_q8, &toks, @intCast(T), 0, 0, null, &q8_pf_argmax, null));
+    const snap_q8 = gemma4_native_snapshot_kv(eng_q8, 0, @intCast(T)) orelse return error.SnapshotFailed;
+    defer gemma4_native_snapshot_destroy(snap_q8);
+
+    // 1) Sequential Q8 reference along accepted tokens
+    var seq_q8_toks: [4]u32 = undefined;
+    for (0..ref_al) |i| seq_q8_toks[i] = chained_ids[@intCast(ref_path[i])];
+    var seq_q8_am: [4]i32 = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), gemma4_native_forward_ids_ex(eng_q8, &seq_q8_toks, @intCast(ref_al), @intCast(T), 0, null, &seq_q8_am, null));
+    const seq_q8_logits = try allocator.alloc(f32, V);
+    defer allocator.free(seq_q8_logits);
+    var seq_q8_next_am: [1]i32 = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), gemma4_native_forward_ids_ex(eng_q8, &next_tok, 1, @as(i32, @intCast(T)) + @as(i32, @intCast(ref_al)), 0, seq_q8_logits.ptr, &seq_q8_next_am, null));
+
+    // 2) Branched tree Q8 + separate commit
+    gemma4_native_reset_kv(eng_q8);
+    try std.testing.expectEqual(@as(c_int, 0), gemma4_native_restore_kv(eng_q8, 0, snap_q8));
+    var q8_tree_out: [4]i32 = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), gemma4_native_verify_tree(eng_q8, &chained_ids, &chained_pars, 4, @intCast(T), &q8_tree_out, 0.0, 0, 1.0, 0));
+    try std.testing.expectEqual(@as(c_int, 0), gemma4_native_commit_tree_slot(eng_q8, 0, @intCast(T), &ref_path, @intCast(ref_al)));
+    const q8_next_logits = try allocator.alloc(f32, V);
+    defer allocator.free(q8_next_logits);
+    var q8_next_argmax: [1]i32 = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), gemma4_native_forward_ids_ex(eng_q8, &next_tok, 1, @as(i32, @intCast(T)) + @as(i32, @intCast(ref_al)), 0, q8_next_logits.ptr, &q8_next_argmax, null));
+
+    // 3) Branched tree Q8 + GPU-chained verify+commit
+    gemma4_native_reset_kv(eng_q8);
+    try std.testing.expectEqual(@as(c_int, 0), gemma4_native_restore_kv(eng_q8, 0, snap_q8));
+    var q8_ch_out: [4]i32 = undefined;
+    var q8_ch_path: [4]i32 = undefined;
+    var q8_ch_al: i32 = 0;
+    try std.testing.expectEqual(@as(c_int, 0), gemma4_native_verify_tree_chained(eng_q8, &chained_ids, &chained_pars, 4, @intCast(T), &q8_ch_out, 0.0, 0, 1.0, 0, null, 4, &q8_ch_al, &q8_ch_path));
+    const q8_ch_logits = try allocator.alloc(f32, V);
+    defer allocator.free(q8_ch_logits);
+    var q8_ch_next_am: [1]i32 = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), gemma4_native_forward_ids_ex(eng_q8, &next_tok, 1, @as(i32, @intCast(T)) + q8_ch_al, 0, q8_ch_logits.ptr, &q8_ch_next_am, null));
+
+    for (0..V) |v| {
+        try std.testing.expect(std.math.isFinite(q8_next_logits[v]));
+        try std.testing.expectApproxEqAbs(seq_q8_logits[v], q8_next_logits[v], 1e-3);
+        try std.testing.expectApproxEqAbs(seq_q8_logits[v], q8_ch_logits[v], 1e-3);
+    }
+
+    // Regression: 5-token branched path [0,1,2,6,7] on Q8_GS32 hd=512 (reproduces Gemma 4 31B-IT DFlash2 Round 1).
+    {
+        gemma4_native_reset_kv(eng_q8);
+        try std.testing.expectEqual(@as(c_int, 0), gemma4_native_restore_kv(eng_q8, 0, snap_q8));
+        const b8_ids = [_]u32{ 5, 6, 7, 8, 9, 10, 11, 12 };
+        const b8_pars = [_]i32{ -1, 0, 1, 2, 3, 4, 2, 6 };
+        var b8_out: [8]i32 = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), gemma4_native_verify_tree(eng_q8, &b8_ids, &b8_pars, 8, @intCast(T), &b8_out, 0.0, 0, 1.0, 0));
+        const b8_path = [_]i32{ 0, 1, 2, 6, 7 };
+        try std.testing.expectEqual(@as(c_int, 0), gemma4_native_commit_tree_slot(eng_q8, 0, @intCast(T), &b8_path, 5));
+        const b8_sep_logits = try allocator.alloc(f32, V);
+        defer allocator.free(b8_sep_logits);
+        var b8_sep_am: [1]i32 = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), gemma4_native_forward_ids_ex(eng_q8, &next_tok, 1, @as(i32, @intCast(T)) + 5, 0, b8_sep_logits.ptr, &b8_sep_am, null));
+
+        gemma4_native_reset_kv(eng_q8);
+        try std.testing.expectEqual(@as(c_int, 0), gemma4_native_restore_kv(eng_q8, 0, snap_q8));
+        const b8_seq_ids = [_]u32{ 5, 6, 7, 11, 12 };
+        var b8_seq_am: [5]i32 = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), gemma4_native_forward_ids_ex(eng_q8, &b8_seq_ids, 5, @intCast(T), 0, null, &b8_seq_am, null));
+        const b8_seq_logits = try allocator.alloc(f32, V);
+        defer allocator.free(b8_seq_logits);
+        var b8_seq_next_am: [1]i32 = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), gemma4_native_forward_ids_ex(eng_q8, &next_tok, 1, @as(i32, @intCast(T)) + 5, 0, b8_seq_logits.ptr, &b8_seq_next_am, null));
+        for (0..V) |v| {
+            try std.testing.expect(std.math.isFinite(b8_sep_logits[v]));
+            try std.testing.expectApproxEqAbs(b8_seq_logits[v], b8_sep_logits[v], 1e-3);
+        }
+    }
 }

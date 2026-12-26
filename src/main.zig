@@ -28,6 +28,10 @@ const cli_daemon = @import("cli/daemon.zig");
 const cli_chat = @import("cli/chat.zig");
 const cli_tools = @import("cli/tools.zig");
 
+comptime {
+    _ = @import("metal_infer/c_abi_leaves.zig");
+}
+
 const runConfig = cli_daemon.runConfig;
 const runStatus = cli_daemon.runStatus;
 const runStop = cli_daemon.runStop;

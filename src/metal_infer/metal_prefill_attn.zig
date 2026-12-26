@@ -52,6 +52,10 @@ pub const c_api = struct {
         _pad_scale: u32 = 0,
         bidir_group_ids: ?*anyopaque = null,
         bidir_group_ids_off: usize = 0,
+        prefix_k_meta: ?*anyopaque = null,
+        prefix_k_meta_off: usize = 0,
+        prefix_v_meta: ?*anyopaque = null,
+        prefix_v_meta_off: usize = 0,
     };
 
     pub extern "c" fn dmlx_prefill_attn_create(rt: *rt_mod.c_api.DmlxMetalRuntime) ?*DmlxPrefillAttn;
@@ -424,4 +428,211 @@ test "PrefillAttn rejects invalid descriptors and capacity overflows" {
     d3.n_kv_heads = 2;
     d3.head_dim = 128;
     try std.testing.expectError(error.PrefillAttnFailed, attn.run(&d3));
+
+    // 4. kv_is_q8 with prefix_len > 0 and missing prefix metadata must fail
+    var d4 = std.mem.zeroes(c_api.DmlxPrefillAttnDesc);
+    d4.q_buf = dummy.raw.mtl_buf;
+    d4.k_slab = dummy.raw.mtl_buf;
+    d4.v_slab = dummy.raw.mtl_buf;
+    d4.prefix_k_slab = dummy.raw.mtl_buf;
+    d4.prefix_v_slab = dummy.raw.mtl_buf;
+    d4.k_meta = dummy.raw.mtl_buf;
+    d4.v_meta = dummy.raw.mtl_buf;
+    d4.out_buf = dummy.raw.mtl_buf;
+    d4.prefix_len = 8;
+    d4.prefix_cap = 16;
+    d4.S = 4;
+    d4.old_kv_len = 8;
+    d4.kv_cap = 16;
+    d4.n_heads = 8;
+    d4.n_kv_heads = 2;
+    d4.head_dim = 128;
+    d4.kv_is_q8 = 1;
+    try std.testing.expectError(error.PrefillAttnFailed, attn.run(&d4));
+}
+
+fn quantizeRowQ8Gs32(
+    src_f32: []const f32,
+    dst_q8: []u8,
+    dst_meta_bf16: []u16,
+    hd: u32,
+) void {
+    const n_groups: usize = hd / 32;
+    for (0..n_groups) |g| {
+        const d0 = g * 32;
+        var vmin = src_f32[d0];
+        var vmax = src_f32[d0];
+        for (1..32) |j| {
+            vmin = @min(vmin, src_f32[d0 + j]);
+            vmax = @max(vmax, src_f32[d0 + j]);
+        }
+        const scale: f32 = if (vmax > vmin) (vmax - vmin) / 255.0 else 0.0;
+        const inv: f32 = if (scale > 0.0) 1.0 / scale else 0.0;
+        dst_meta_bf16[g * 2 + 0] = f32ToBf16(scale);
+        dst_meta_bf16[g * 2 + 1] = f32ToBf16(vmin);
+        for (0..32) |j| {
+            const qf = @round((src_f32[d0 + j] - vmin) * inv);
+            dst_q8[d0 + j] = @intFromFloat(std.math.clamp(qf, 0.0, 255.0));
+        }
+    }
+}
+
+test "PrefillAttn 2-segment Q8_GS32 (prefix_len > 0) matches CPU FP32 reference across hd=128/256/512" {
+    const allocator = std.testing.allocator;
+    var rt = try rt_mod.MetalRuntime.init(0.70);
+    defer rt.deinit();
+    var attn = try PrefillAttn.init(&rt);
+    defer attn.deinit();
+
+    const cases = [_]struct { hd: u32, nh: u32, nkv: u32, pfx: u32, old_kv: u32, s: u32 }{
+        .{ .hd = 128, .nh = 8, .nkv = 2, .pfx = 19, .old_kv = 25, .s = 13 },
+        .{ .hd = 256, .nh = 8, .nkv = 2, .pfx = 17, .old_kv = 21, .s = 11 },
+        .{ .hd = 512, .nh = 4, .nkv = 1, .pfx = 16, .old_kv = 20, .s = 9 },
+    };
+
+    for (cases, 0..) |tc, ci| {
+        var prng = std.Random.DefaultPrng.init(0x98_2026 + ci);
+        const rand = prng.random();
+        const total_kv = tc.old_kv + tc.s;
+        const tail_cap = (total_kv - tc.pfx) + 8;
+        const pfx_cap = tc.pfx + 4;
+        const ng = tc.hd / 32;
+
+        var bq = try rt.allocBuf(@as(usize, tc.s) * tc.nh * tc.hd * 2, false);
+        defer rt.freeBuf(&bq);
+        var bk = try rt.allocBuf(@as(usize, tc.nkv) * tail_cap * tc.hd, false);
+        defer rt.freeBuf(&bk);
+        var bv = try rt.allocBuf(@as(usize, tc.nkv) * tail_cap * tc.hd, false);
+        defer rt.freeBuf(&bv);
+        var bkm = try rt.allocBuf(@as(usize, tc.nkv) * tail_cap * ng * 4, false);
+        defer rt.freeBuf(&bkm);
+        var bvm = try rt.allocBuf(@as(usize, tc.nkv) * tail_cap * ng * 4, false);
+        defer rt.freeBuf(&bvm);
+        var bpk = try rt.allocBuf(@as(usize, tc.nkv) * pfx_cap * tc.hd, false);
+        defer rt.freeBuf(&bpk);
+        var bpv = try rt.allocBuf(@as(usize, tc.nkv) * pfx_cap * tc.hd, false);
+        defer rt.freeBuf(&bpv);
+        var bpkm = try rt.allocBuf(@as(usize, tc.nkv) * pfx_cap * ng * 4, false);
+        defer rt.freeBuf(&bpkm);
+        var bpvm = try rt.allocBuf(@as(usize, tc.nkv) * pfx_cap * ng * 4, false);
+        defer rt.freeBuf(&bpvm);
+        var bo = try rt.allocBuf(@as(usize, tc.s) * tc.nh * tc.hd * 2, false);
+        defer rt.freeBuf(&bo);
+
+        const q_s = bq.asSlice(u16);
+        for (q_s) |*v| v.* = f32ToBf16((rand.float(f32) - 0.5) * 1.4);
+
+        const ref_k = try allocator.alloc(f32, @as(usize, tc.nkv) * total_kv * tc.hd);
+        defer allocator.free(ref_k);
+        const ref_v = try allocator.alloc(f32, @as(usize, tc.nkv) * total_kv * tc.hd);
+        defer allocator.free(ref_v);
+        const tmp_row = try allocator.alloc(f32, tc.hd);
+        defer allocator.free(tmp_row);
+
+        const k_q8 = bk.asSlice(u8);
+        const v_q8 = bv.asSlice(u8);
+        const km_s = bkm.asSlice(u16);
+        const vm_s = bvm.asSlice(u16);
+        const pk_q8 = bpk.asSlice(u8);
+        const pv_q8 = bpv.asSlice(u8);
+        const pkm_s = bpkm.asSlice(u16);
+        const pvm_s = bpvm.asSlice(u16);
+
+        for (0..tc.nkv) |hk| {
+            for (0..total_kv) |kp| {
+                const in_pfx = kp < tc.pfx;
+                const slot = if (in_pfx) kp else (kp - tc.pfx);
+                const cap = if (in_pfx) pfx_cap else tail_cap;
+                const q_dst_k = (if (in_pfx) pk_q8 else k_q8)[(hk * cap + slot) * tc.hd ..][0..tc.hd];
+                const m_dst_k = (if (in_pfx) pkm_s else km_s)[(hk * cap + slot) * ng * 2 ..][0 .. ng * 2];
+                for (tmp_row) |*x| x.* = (rand.float(f32) - 0.5) * 2.0;
+                quantizeRowQ8Gs32(tmp_row, q_dst_k, m_dst_k, tc.hd);
+                for (0..tc.hd) |d| {
+                    const g = d / 32;
+                    const sc = bf16ToF32(m_dst_k[g * 2 + 0]);
+                    const bs = bf16ToF32(m_dst_k[g * 2 + 1]);
+                    ref_k[(hk * total_kv + kp) * tc.hd + d] = @as(f32, @floatFromInt(q_dst_k[d])) * sc + bs;
+                }
+
+                const q_dst_v = (if (in_pfx) pv_q8 else v_q8)[(hk * cap + slot) * tc.hd ..][0..tc.hd];
+                const m_dst_v = (if (in_pfx) pvm_s else vm_s)[(hk * cap + slot) * ng * 2 ..][0 .. ng * 2];
+                for (tmp_row) |*x| x.* = (rand.float(f32) - 0.5) * 2.0;
+                quantizeRowQ8Gs32(tmp_row, q_dst_v, m_dst_v, tc.hd);
+                for (0..tc.hd) |d| {
+                    const g = d / 32;
+                    const sc = bf16ToF32(m_dst_v[g * 2 + 0]);
+                    const bs = bf16ToF32(m_dst_v[g * 2 + 1]);
+                    ref_v[(hk * total_kv + kp) * tc.hd + d] = @as(f32, @floatFromInt(q_dst_v[d])) * sc + bs;
+                }
+            }
+        }
+
+        var desc = std.mem.zeroes(c_api.DmlxPrefillAttnDesc);
+        desc.q_buf = bq.raw.mtl_buf;
+        desc.k_slab = bk.raw.mtl_buf;
+        desc.v_slab = bv.raw.mtl_buf;
+        desc.prefix_k_slab = bpk.raw.mtl_buf;
+        desc.prefix_v_slab = bpv.raw.mtl_buf;
+        desc.prefix_len = tc.pfx;
+        desc.prefix_cap = pfx_cap;
+        desc.k_meta = bkm.raw.mtl_buf;
+        desc.v_meta = bvm.raw.mtl_buf;
+        desc.prefix_k_meta = bpkm.raw.mtl_buf;
+        desc.prefix_v_meta = bpvm.raw.mtl_buf;
+        desc.kv_is_q8 = 1;
+        desc.out_buf = bo.raw.mtl_buf;
+        desc.S = tc.s;
+        desc.old_kv_len = tc.old_kv;
+        desc.kv_cap = tail_cap;
+        desc.n_heads = tc.nh;
+        desc.n_kv_heads = tc.nkv;
+        desc.head_dim = tc.hd;
+        try attn.run(&desc);
+
+        const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(tc.hd)));
+        const scores = try allocator.alloc(f32, total_kv);
+        defer allocator.free(scores);
+        const out_bf16 = bo.asConstSlice(u16);
+        const gqa_ratio = tc.nh / tc.nkv;
+        var max_diff: f32 = 0.0;
+        for (0..tc.s) |r_us| {
+            const qpos = tc.old_kv + @as(u32, @intCast(r_us));
+            for (0..tc.nh) |h_us| {
+                const hk = h_us / gqa_ratio;
+                var smax: f32 = -std.math.inf(f32);
+                for (0..total_kv) |kp| {
+                    if (kp > qpos) {
+                        scores[kp] = -std.math.inf(f32);
+                        continue;
+                    }
+                    var dot: f32 = 0.0;
+                    for (0..tc.hd) |d| {
+                        dot += bf16ToF32(q_s[(r_us * tc.nh + h_us) * tc.hd + d]) * ref_k[(hk * total_kv + kp) * tc.hd + d];
+                    }
+                    const sc = dot * scale;
+                    scores[kp] = sc;
+                    if (sc > smax) smax = sc;
+                }
+                var lsum: f32 = 0.0;
+                for (0..total_kv) |kp| {
+                    if (std.math.isFinite(scores[kp])) {
+                        scores[kp] = @exp(scores[kp] - smax);
+                        lsum += scores[kp];
+                    } else {
+                        scores[kp] = 0.0;
+                    }
+                }
+                for (0..tc.hd) |d| {
+                    var acc: f32 = 0.0;
+                    for (0..total_kv) |kp| {
+                        if (scores[kp] == 0.0) continue;
+                        acc += (scores[kp] / lsum) * ref_v[(hk * total_kv + kp) * tc.hd + d];
+                    }
+                    const gpu_val = bf16ToF32(out_bf16[(r_us * tc.nh + h_us) * tc.hd + d]);
+                    max_diff = @max(max_diff, @abs(gpu_val - acc));
+                }
+            }
+        }
+        try std.testing.expect(max_diff < 1.5e-2);
+    }
 }

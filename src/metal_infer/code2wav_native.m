@@ -6,7 +6,7 @@
 #import "metal_common.h"
 #pragma clang diagnostic pop
 #import "code2wav_native.h"
-#import "code2wav_native_kernels.h"
+#include "shaders.h"
 
 typedef struct {
     DmlxQ4Buf projection;
@@ -194,7 +194,7 @@ C2WNativeEngine *c2w_native_create(const C2WModelView *desc) {
         if (!dev) return NULL;
         id<MTLCommandQueue> queue = [dev newCommandQueue];
         if (!queue) return NULL;
-        id<MTLLibrary> lib = dmlx_compile_library(dev, kCode2WavNativeMetalSource, YES, 0, "code2wav_native");
+        id<MTLLibrary> lib = dmlx_compile_library(dev, dmlx_shader_code2wav_native(), YES, 0, "code2wav_native");
         if (!lib) return NULL;
         C2WNativeEngine *eng = (C2WNativeEngine *)calloc(1, sizeof(C2WNativeEngine));
         if (!eng) return NULL;

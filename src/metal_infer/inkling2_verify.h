@@ -9,6 +9,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "metal_lmhead.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -237,8 +238,9 @@ typedef struct {
 
 typedef struct {
     const Ink2BatchSlotInput *slots;   // [num_slots]
-    int32_t num_slots;                 // 1..4 (sum(L) <= 8)
+    int32_t num_slots;                 // 1..4 (sum(L) <= 16)
     int32_t compute_argmax;            // 1 = compute greedy argmax[sum(L)] inside same CB
+    const DmlxRowSampleParams *row_sample_params; // optional [sum(L)] per-row GPU sampling params (NULL = greedy)
 } Ink2BatchVerifyInputs;
 
 int inkling2_native_verify_tree_batch(

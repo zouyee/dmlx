@@ -7,6 +7,9 @@
 //! Zig FFI bindings for the native single-command-buffer Metal verify engine
 //! for Inkling-2-Mini-4bit (`src/metal_infer/inkling2_verify.m`).
 
+const lmhead_mod = @import("metal_lmhead.zig");
+pub const DmlxRowSampleParams = lmhead_mod.DmlxRowSampleParams;
+
 pub const Ink2TensorView = extern struct {
     ptr: ?*const anyopaque,
     nbytes: usize,
@@ -230,6 +233,7 @@ pub const Ink2BatchVerifyInputs = extern struct {
     slots: [*]const Ink2BatchSlotInput,
     num_slots: i32,
     compute_argmax: i32,
+    row_sample_params: ?[*]const DmlxRowSampleParams = null,
 };
 
 pub extern "c" fn inkling2_native_verify_tree_batch(

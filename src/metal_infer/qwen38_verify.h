@@ -9,6 +9,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "metal_lmhead.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -135,7 +136,9 @@ typedef struct {
     const Qwen38AttnStateView *attn_states; // [16] in layer order
     Qwen38QuestResolveFn quest_resolve_cb;  // NULL when no cold SSD blocks
     void *quest_resolve_ctx;
-    int32_t gpu_commit_cap_out;   // >0 with compute_argmax=1 => fuse GPU accept + conv/KV commit
+    int32_t gpu_commit_cap_out;   // >0 with compute_argmax=1 or row_sample_params => fuse GPU accept + conv/KV commit
+    const DmlxRowSampleParams *row_sample_params; // optional [L] per-row GPU sampling params (NULL = greedy)
+    const void *reject_rows;      // optional [L] DmlxRejectRow (NULL when unused)
 } Qwen38VerifyInputs;
 
 typedef struct {

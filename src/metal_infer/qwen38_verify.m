@@ -13,7 +13,7 @@
 #include <mach/mach_time.h>
 
 #include "qwen38_verify.h"
-#include "qwen38_verify_kernels.h"
+#include "shaders.h"
 #include "metal_runtime.h"
 #include "metal_prefill_gemm.h"
 #include "metal_lmhead.h"
@@ -494,7 +494,7 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
 
     MTLLanguageVersion lv = MTLLanguageVersion3_1;
     if (@available(macOS 15.0, *)) lv = MTLLanguageVersion3_2;
-    id<MTLLibrary> lib = dmlx_compile_library(dev, kQwen38VerifyMSL, YES, lv, "qwen38_native");
+    id<MTLLibrary> lib = dmlx_compile_library(dev, dmlx_shader_qwen38_verify(), YES, lv, "qwen38_native");
     if (!lib) return NULL;
 
     Qwen38NativeEngineImpl *eng = [[Qwen38NativeEngineImpl alloc] init];
@@ -570,7 +570,7 @@ Qwen38NativeEngine *qwen38_native_create(const Qwen38ModelDesc *desc) {
             // MTLLanguageVersion4_0 == (4 << 16); numeric cast keeps macOS 15 SDKs (CI) compiling cleanly.
             mpp_opts.languageVersion = (MTLLanguageVersion)(4u << 16);
             NSError *mpp_err = nil;
-            id<MTLLibrary> mpp_lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:QWEN38_MPP_MSL]
+            id<MTLLibrary> mpp_lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:dmlx_shader_qwen38_verify_mpp()]
                                                        options:mpp_opts
                                                          error:&mpp_err];
             if (mpp_lib) {
@@ -1005,9 +1005,32 @@ static int qwen38_verify_tree_impl(
         flush_deferred_gdn_ssm(eng, def_consumed, false);
         const int def_bank = eng->deferred_gdn_bank;
         const int cur_bank = (matched_a >= 0 || matched_b >= 0) ? (1 - def_bank) : eng->gdn_tape_bank;
+        const bool has_row_sample = (
+            in->row_sample_params != NULL ||
+            (in_b != NULL && in_b->row_sample_params != NULL)
+        );
+        DmlxRowSampleParams all_rp[MAX_L];
+        if (has_row_sample) {
+            memset(all_rp, 0, sizeof(all_rp));
+            if (in->row_sample_params != NULL) {
+                memcpy(all_rp, in->row_sample_params, (size_t)L_a * sizeof(DmlxRowSampleParams));
+            }
+            if (in_b != NULL && in_b->row_sample_params != NULL) {
+                memcpy(all_rp + L_a, in_b->row_sample_params, (size_t)L_b * sizeof(DmlxRowSampleParams));
+            }
+            for (int32_t r = 0; r < L_a; ++r) {
+                if (all_rp[r].key_pos == 0 && in->positions[r] > 0) all_rp[r].key_pos = (uint64_t)in->positions[r];
+            }
+            if (in_b != NULL) {
+                for (int32_t r = 0; r < L_b; ++r) {
+                    if (all_rp[L_a + r].key_pos == 0 && in_b->positions[r] > 0) all_rp[L_a + r].key_pos = (uint64_t)in_b->positions[r];
+                }
+            }
+        }
+        const bool want_gpu_ids = (in->compute_argmax != 0 || has_row_sample);
         const bool fuse_gpu_commit = (
             in_b == NULL &&
-            in->compute_argmax != 0 &&
+            want_gpu_ids &&
             in->gpu_commit_cap_out > 0 &&
             eng->p_tree_accept_gpu != nil &&
             eng->p_gdn_commit_conv_gpu != nil &&
@@ -1724,8 +1747,20 @@ static int qwen38_verify_tree_impl(
             }
         }
 
-        // lm_head (shared DmlxLmHead fused per-TG argmax) + optional full logits fallback.
-        if (in->compute_argmax && eng->lmhead &&
+        // lm_head (shared DmlxLmHead fused per-TG argmax or fused Top-K heterogeneous sampling)
+        // + optional full logits fallback.
+        if (has_row_sample && eng->lmhead && L <= 16 &&
+            dmlx_lmhead_encode_sample_q4_g64(
+                eng->lmhead, (__bridge void *)enc, 1,
+                (__bridge void *)eng->buf_normed, 0, 0, 1, 0.0f,
+                (__bridge void *)eng->lm_head.w.buf, eng->lm_head.w.offset,
+                (__bridge void *)eng->lm_head.scales.buf, eng->lm_head.scales.offset,
+                (__bridge void *)eng->lm_head.biases.buf, eng->lm_head.biases.offset,
+                all_rp, (in_b == NULL) ? in->reject_rows : NULL,
+                (__bridge void *)eng->buf_argmax, 0,
+                L, eng->lm_head.k, eng->V
+            ) == 0) {
+        } else if (!has_row_sample && in->compute_argmax && eng->lmhead &&
             dmlx_lmhead_encode_argmax_q4_g64(
                 eng->lmhead, (__bridge void *)enc, 1,
                 (__bridge void *)eng->buf_normed, 0, 0, 1,
@@ -1876,7 +1911,7 @@ static int qwen38_verify_tree_impl(
         out->logits_bf16 = [eng->buf_logits contents];
         out->hidden_bf16 = [eng->buf_h contents];
         out->tap_bf16 = [eng->buf_tap contents];
-        if (in->compute_argmax) {
+        if (want_gpu_ids) {
             memcpy(out->argmax_ids, [eng->buf_argmax contents], (size_t)L * sizeof(int32_t));
         }
     }
@@ -2433,6 +2468,18 @@ int qwen38_native_prefill_chunk(
         BufSlice attn_k[MAX_ATTN], attn_v[MAX_ATTN];
         BufSlice attn_pk[MAX_ATTN], attn_pv[MAX_ATTN];
         int gdn_cnt = 0, attn_cnt = 0;
+        const int32_t q8_slot = (inp->attn_states != NULL)
+            ? dmlx_kv_hadamard_pick_prefill_slot(eng->kv_q8, 2, inp->attn_states[0].k_slab_ptr)
+            : -1;
+        if (q8_slot >= 0 && eng->kv_q8[q8_slot].enabled) {
+            if (inp->attn_states[0].old_kv_len == 0) {
+                dmlx_kv_hadamard_bank_reset(&eng->kv_q8[q8_slot]);
+            }
+            const int32_t needed_q8 = inp->attn_states[0].old_kv_len + S;
+            if (needed_q8 > eng->kv_q8[q8_slot].kv_cap) {
+                dmlx_kv_hadamard_bank_ensure_capacity(&eng->kv_q8[q8_slot], eng->dev, needed_q8, eng->residency_set);
+            }
+        }
         for (int layer = 0; layer < eng->num_layers; ++layer) {
             if (!eng->layers[layer].is_attn) {
                 const Qwen38GdnStateView *gs = &inp->gdn_states[gdn_cnt];
@@ -2593,6 +2640,14 @@ int qwen38_native_prefill_chunk(
 
                 const uint32_t p_len_u = (uint32_t)(as->prefix_len > 0 ? as->prefix_len : 0);
                 const uint32_t p_cap_u = (uint32_t)(as->prefix_len > 0 ? as->prefix_cap : as->kv_cap);
+                if (q8_slot >= 0 && eng->kv_q8[q8_slot].enabled &&
+                    as->old_kv_len + S <= eng->kv_q8[q8_slot].kv_cap) {
+                    dmlx_kv_hadamard_bank_sync_layer(&eng->kv_q8[q8_slot], enc, NULL, ai,
+                                                     attn_k[ai], attn_v[ai], attn_pk[ai], attn_pv[ai],
+                                                     as->k_slab_ptr, as->prefix_k_ptr,
+                                                     (uint32_t)as->kv_cap, p_len_u, p_cap_u,
+                                                     as->old_kv_len + S, as->state_epoch, 0);
+                }
                 uint32_t sdpa_params[5] = { S_u32, (uint32_t)as->old_kv_len, (uint32_t)as->kv_cap, p_len_u, p_cap_u };
                 if (eng->prefill_attn && S_u32 >= 8u && ((uint32_t)as->old_kv_len + S_u32) >= 128u) {
                     DmlxPrefillAttnDesc ad = {0};
@@ -2866,6 +2921,8 @@ static void encode_ane_mixer_half(
     const BufSlice *attn_v,
     const BufSlice *attn_pk,
     const BufSlice *attn_pv,
+    const Qwen38AttnStateView *attn_view,
+    int32_t q8_slot,
     uint32_t eps_bits
 ) {
     const LayerBufs *lb = &eng->layers[layer];
@@ -2969,6 +3026,15 @@ static void encode_ane_mixer_half(
         [enc setBytes:kv_params length:sizeof(kv_params) atIndex:7];
         [enc dispatchThreadgroups:MTLSizeMake(4, (NSUInteger)rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        if (q8_slot >= 0 && attn_view != NULL && eng->kv_q8[q8_slot].enabled &&
+            (int32_t)(kv_len + rows) <= eng->kv_q8[q8_slot].kv_cap) {
+            dmlx_kv_hadamard_bank_sync_layer(&eng->kv_q8[q8_slot], enc, NULL, ai,
+                                             attn_k[ai], attn_v[ai], attn_pk[ai], attn_pv[ai],
+                                             attn_view->k_slab_ptr, attn_view->prefix_k_ptr,
+                                             kv_cap, prefix_len, prefix_cap,
+                                             (int32_t)(kv_len + rows), attn_view->state_epoch, 0);
+        }
 
         uint32_t sd_params[5] = { rows, kv_len, kv_cap, prefix_len, prefix_cap };
         if (eng->prefill_attn && rows >= 8u && (kv_len + rows) >= 128u) {
@@ -3250,6 +3316,18 @@ int qwen38_native_ane_prefill_chunk(
             }
         }
         id<MTLBuffer> ane_y_buf[2], ane_tx_buf[2];
+        const int32_t q8_slot = (a_cnt > 0 && inp->attn_states != NULL)
+            ? dmlx_kv_hadamard_pick_prefill_slot(eng->kv_q8, 2, inp->attn_states[0].k_slab_ptr)
+            : -1;
+        if (q8_slot >= 0 && eng->kv_q8[q8_slot].enabled) {
+            if (inp->attn_states[0].old_kv_len == 0) {
+                dmlx_kv_hadamard_bank_reset(&eng->kv_q8[q8_slot]);
+            }
+            const int32_t needed_q8 = inp->attn_states[0].old_kv_len + S;
+            if (needed_q8 > eng->kv_q8[q8_slot].kv_cap) {
+                dmlx_kv_hadamard_bank_ensure_capacity(&eng->kv_q8[q8_slot], eng->dev, needed_q8, eng->residency_set);
+            }
+        }
         for (int h = 0; h < 2; ++h) {
             size_t yb = 0, txb = 0;
             void *yp = ane_split_output(ane, h, &yb);
@@ -3303,9 +3381,11 @@ int qwen38_native_ane_prefill_chunk(
             const uint32_t a_pl0 = (ai0 >= 0 && inp->attn_states[ai0].prefix_len > 0) ? (uint32_t)inp->attn_states[ai0].prefix_len : 0u;
             const uint32_t a_pc0 = (ai0 >= 0 && inp->attn_states[ai0].prefix_len > 0) ? (uint32_t)inp->attn_states[ai0].prefix_cap : a_cap0;
             encode_ane_mixer_half(enc, eng, 0, 0, (uint32_t)na, 0u, gi0, ai0, a_kv0, a_cap0, a_pl0, a_pc0,
-                                  gdn_conv, gdn_ssm, NULL, NULL, 0u, attn_k, attn_v, attn_pk, attn_pv, eps_bits);
+                                  gdn_conv, gdn_ssm, NULL, NULL, 0u, attn_k, attn_v, attn_pk, attn_pv,
+                                  (ai0 >= 0) ? &inp->attn_states[ai0] : NULL, q8_slot, eps_bits);
         }
 #define Q38_ANE_FAIL() do { \
+            if (q8_slot >= 0 && eng->kv_q8[q8_slot].enabled) dmlx_kv_hadamard_bank_reset(&eng->kv_q8[q8_slot]); \
             if (eng->queue) { \
                 id<MTLCommandBuffer> _b = [eng->queue commandBuffer]; \
                 [_b commit]; \
@@ -3336,7 +3416,8 @@ int qwen38_native_ane_prefill_chunk(
             const uint32_t b_pc0 = (ai0 >= 0 && inp->attn_states[ai0].prefix_len > 0) ? (uint32_t)inp->attn_states[ai0].prefix_cap : b_cap0;
             encode_ane_mixer_half(enc, eng, 0, 1, (uint32_t)nb, (uint32_t)na, gi0, ai0, b_kv0, b_cap0, b_pl0, b_pc0,
                                   gdn_conv, gdn_ssm, cp_b ? cp_gdn_conv : NULL, cp_b ? cp_gdn_ssm : NULL, cp_b,
-                                  attn_k, attn_v, attn_pk, attn_pv, eps_bits);
+                                  attn_k, attn_v, attn_pk, attn_pv,
+                                  (ai0 >= 0) ? &inp->attn_states[ai0] : NULL, q8_slot, eps_bits);
         }
         [enc endEncoding];
         if (ane_split_pack_buf(ane, 1, (__bridge void *)eng->ane_normed2[1], 0, nb, (__bridge void *)cb) != 0) Q38_ANE_FAIL();
@@ -3363,7 +3444,8 @@ int qwen38_native_ane_prefill_chunk(
                 const uint32_t a_pl = (ai_n >= 0 && inp->attn_states[ai_n].prefix_len > 0) ? (uint32_t)inp->attn_states[ai_n].prefix_len : 0u;
                 const uint32_t a_pc = (ai_n >= 0 && inp->attn_states[ai_n].prefix_len > 0) ? (uint32_t)inp->attn_states[ai_n].prefix_cap : a_cap;
                 encode_ane_mixer_half(enc, eng, l + 1, 0, (uint32_t)na, 0u, gi_n, ai_n, a_kv, a_cap, a_pl, a_pc,
-                                      gdn_conv, gdn_ssm, NULL, NULL, 0u, attn_k, attn_v, attn_pk, attn_pv, eps_bits);
+                                      gdn_conv, gdn_ssm, NULL, NULL, 0u, attn_k, attn_v, attn_pk, attn_pv,
+                                      (ai_n >= 0) ? &inp->attn_states[ai_n] : NULL, q8_slot, eps_bits);
                 [enc endEncoding];
                 if (ane_split_pack_buf(ane, 0, (__bridge void *)eng->ane_normed2[0], 0, na, (__bridge void *)cb) != 0) Q38_ANE_FAIL();
                 if (encode_q38_ane_gpu_ffn_tail(cb, eng, l + 1, 0, (uint32_t)na, ane_inter, gpu_inter) != 0) Q38_ANE_FAIL();
@@ -3388,7 +3470,8 @@ int qwen38_native_ane_prefill_chunk(
                 const uint32_t b_pc = (ai_n >= 0 && inp->attn_states[ai_n].prefix_len > 0) ? (uint32_t)inp->attn_states[ai_n].prefix_cap : b_cap;
                 encode_ane_mixer_half(enc, eng, l + 1, 1, (uint32_t)nb, (uint32_t)na, gi_n, ai_n, b_kv, b_cap, b_pl, b_pc,
                                       gdn_conv, gdn_ssm, cp_b ? cp_gdn_conv : NULL, cp_b ? cp_gdn_ssm : NULL, cp_b,
-                                      attn_k, attn_v, attn_pk, attn_pv, eps_bits);
+                                      attn_k, attn_v, attn_pk, attn_pv,
+                                      (ai_n >= 0) ? &inp->attn_states[ai_n] : NULL, q8_slot, eps_bits);
                 [enc endEncoding];
                 if (ane_split_pack_buf(ane, 1, (__bridge void *)eng->ane_normed2[1], 0, nb, (__bridge void *)cb) != 0) Q38_ANE_FAIL();
                 if (encode_q38_ane_gpu_ffn_tail(cb, eng, l + 1, 1, (uint32_t)nb, ane_inter, gpu_inter) != 0) Q38_ANE_FAIL();

@@ -36,6 +36,7 @@ const chat_template_mod = @import("tokenizer/chat_template.zig");
 
 // Comptime reference firewall: ensure native ViT & common modules always typecheck MLX-free.
 comptime {
+    _ = @import("metal_infer/c_abi_leaves.zig");
     _ = lrfu_expert_cache.LrfuExpertCache;
     _ = native_calibration.NativeCalibration;
     _ = native_speculative.NativeSpecPlanner;

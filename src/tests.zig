@@ -75,6 +75,7 @@ pub const metal_lmhead_tests = @import("metal_infer/metal_lmhead.zig");
 pub const native_safetensors_tests = @import("native_loader/safetensors.zig");
 pub const qwen4_native_weights_tests = @import("models/qwen4/native_weights.zig");
 pub const qwen4_native_state_tests = @import("models/qwen4/native_state.zig");
+pub const c_abi_leaves_tests = @import("metal_infer/c_abi_leaves.zig");
 pub const p0_invariants_tests = @import("tests/p0_invariants_tests.zig");
 
 test {
@@ -149,5 +150,6 @@ test {
     _ = native_safetensors_tests;
     _ = qwen4_native_weights_tests;
     _ = qwen4_native_state_tests;
+    _ = c_abi_leaves_tests;
     _ = p0_invariants_tests;
 }

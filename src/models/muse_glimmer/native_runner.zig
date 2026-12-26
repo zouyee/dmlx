@@ -824,14 +824,6 @@ pub const MuseGlimmerNativeRunner = struct {
         const pair_max_ch: usize = if (can_tree) 4 else 1;
         const seed0: u64 = if (p0_opt) |p| p.rand.int(u64) else 0;
         const seed1: u64 = if (p1_opt) |p| p.rand.int(u64) else 0;
-        const both_same_samp: bool = blk_ss: {
-            if (p0_opt != null and p1_opt != null) {
-                const a = p0_opt.?;
-                const b = p1_opt.?;
-                break :blk_ss (a.temperature == b.temperature and a.top_k == b.top_k and a.top_p == b.top_p);
-            }
-            break :blk_ss false;
-        };
 
         // Keep pair verify on M4 Pro's M=8 roofline ridge point (total 6 draft nodes + 2 anchors = 8 rows),
         // allocating slots dynamically (4+2 / 3+3 / 2+4) by draft confidence at zero extra verify cost.
@@ -936,130 +928,85 @@ pub const MuseGlimmerNativeRunner = struct {
         }
 
         const any_sampled = (p0_opt != null or p1_opt != null);
-        const use_gpu_pair_path = (!any_sampled or both_same_samp);
 
         var pred0: [8]i32 = undefined;
         var pred1: [8]i32 = undefined;
-        const base_pos0 = self.pos;
-        const base_pos1 = self.slot1_pos;
-        const t_verify_start = std.c.mach_absolute_time();
-
-        var acc0: usize = 0;
-        var acc1: usize = 0;
         var local_path0: [8]i32 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
         var local_path1: [8]i32 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
         var global_paths: [2][8]i32 = .{ .{ 0, 0, 0, 0, 0, 0, 0, 0 }, .{ 0, 0, 0, 0, 0, 0, 0, 0 } };
+        var gpu_acc0: i32 = 0;
+        var gpu_acc1: i32 = 0;
+        const base_pos0 = self.pos;
+        const base_pos1 = self.slot1_pos;
 
-        if (use_gpu_pair_path) {
-            const eff_temp: f32 = if (both_same_samp) p0_opt.?.temperature else 0.0;
-            const eff_topk: i32 = if (both_same_samp and p0_opt.?.top_k > 0 and p0_opt.?.top_k <= 32) @intCast(p0_opt.?.top_k) else 32;
-            const eff_topp: f32 = if (both_same_samp and p0_opt.?.top_p > 0.0 and p0_opt.?.top_p <= 1.0) p0_opt.?.top_p else 1.0;
-            if (muse_nv.muse_glimmer_native_verify_pair_trees(
-                self.eng,
-                &ids0,
-                &pars0,
-                @intCast(l0),
-                base_pos0,
-                &ids1,
-                &pars1,
-                @intCast(l1),
-                base_pos1,
-                &pred0,
-                &pred1,
-                eff_temp,
-                eff_topk,
-                eff_topp,
-                seed0,
-                seed1,
-            ) != 0) return error.MuseNativeForwardFailed;
-            acc0 = native_spec.NativeSpecPlanner.walkGreedyTree(
-                ids0[0..l0],
-                pars0[0..l0],
-                pred0[0..l0],
-                local_path0[0..l0],
-                out_tokens[idx0][0..l0],
-            );
-            acc1 = native_spec.NativeSpecPlanner.walkGreedyTree(
-                ids1[0..l1],
-                pars1[0..l1],
-                pred1[0..l1],
-                local_path1[0..l1],
-                out_tokens[idx1][0..l1],
-            );
-            for (0..acc0) |i| global_paths[0][i] = local_path0[i];
-            for (0..acc1) |i| global_paths[1][i] = @as(i32, @intCast(l0)) + local_path1[i];
-        } else {
-            const row_buf = (try self.ensureSpecLogitsBuf())[0..self.cfg.text.vocab_size];
-            if (muse_nv.muse_glimmer_native_verify_pair(
-                self.eng,
-                &ids0,
-                @intCast(l0),
-                base_pos0,
-                &ids1,
-                @intCast(l1),
-                base_pos1,
-                null,
-                null,
-            ) != 0) return error.MuseNativeForwardFailed;
-            if (p0_opt) |p| {
-                for (0..l0) |i| {
-                    if (muse_nv.muse_glimmer_native_read_logits_row(self.eng, @intCast(i), row_buf.ptr) != 0) return error.MuseNativeForwardFailed;
-                    const draft_next: ?u32 = if (i + 1 < l0) ids0[i + 1] else null;
-                    const vr = native_spec.verifySampledToken(row_buf, draft_next, p.temperature, p.top_k, p.top_p, p.rand);
-                    out_tokens[idx0][acc0] = vr.token;
-                    local_path0[acc0] = @intCast(i);
-                    global_paths[0][acc0] = @intCast(i);
-                    acc0 += 1;
-                    if (!vr.accepted) break;
-                }
-            } else {
-                for (0..l0) |i| {
-                    if (muse_nv.muse_glimmer_native_read_logits_row(self.eng, @intCast(i), row_buf.ptr) != 0) return error.MuseNativeForwardFailed;
-                    var best_id: u32 = 0;
-                    var best_v: f32 = -std.math.inf(f32);
-                    for (row_buf, 0..) |v, vi| {
-                        if (v > best_v) {
-                            best_v = v;
-                            best_id = @intCast(vi);
-                        }
-                    }
-                    out_tokens[idx0][acc0] = best_id;
-                    local_path0[acc0] = @intCast(i);
-                    global_paths[0][acc0] = @intCast(i);
-                    acc0 += 1;
-                    if (i + 1 >= l0 or best_id != ids0[i + 1]) break;
-                }
-            }
-            if (p1_opt) |p| {
-                for (0..l1) |i| {
-                    if (muse_nv.muse_glimmer_native_read_logits_row(self.eng, @intCast(l0 + i), row_buf.ptr) != 0) return error.MuseNativeForwardFailed;
-                    const draft_next: ?u32 = if (i + 1 < l1) ids1[i + 1] else null;
-                    const vr = native_spec.verifySampledToken(row_buf, draft_next, p.temperature, p.top_k, p.top_p, p.rand);
-                    out_tokens[idx1][acc1] = vr.token;
-                    local_path1[acc1] = @intCast(i);
-                    global_paths[1][acc1] = @intCast(l0 + i);
-                    acc1 += 1;
-                    if (!vr.accepted) break;
-                }
-            } else {
-                for (0..l1) |i| {
-                    if (muse_nv.muse_glimmer_native_read_logits_row(self.eng, @intCast(l0 + i), row_buf.ptr) != 0) return error.MuseNativeForwardFailed;
-                    var best_id: u32 = 0;
-                    var best_v: f32 = -std.math.inf(f32);
-                    for (row_buf, 0..) |v, vi| {
-                        if (v > best_v) {
-                            best_v = v;
-                            best_id = @intCast(vi);
-                        }
-                    }
-                    out_tokens[idx1][acc1] = best_id;
-                    local_path1[acc1] = @intCast(i);
-                    global_paths[1][acc1] = @intCast(l0 + i);
-                    acc1 += 1;
-                    if (i + 1 >= l1 or best_id != ids1[i + 1]) break;
-                }
-            }
+        var row_rp: [16]muse_nv.DmlxRowSampleParams = undefined;
+        if (any_sampled) {
+            const rp0: muse_nv.DmlxRowSampleParams = if (p0_opt) |p| .{
+                .temperature = p.temperature,
+                .top_p = if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0,
+                .top_k = if (p.top_k > 0 and p.top_k <= 32) @intCast(p.top_k) else 32,
+                .reject_active = 0,
+                .seed = seed0,
+                .key_pos = 0,
+            } else .{};
+            const rp1: muse_nv.DmlxRowSampleParams = if (p1_opt) |p| .{
+                .temperature = p.temperature,
+                .top_p = if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0,
+                .top_k = if (p.top_k > 0 and p.top_k <= 32) @intCast(p.top_k) else 32,
+                .reject_active = 0,
+                .seed = seed1,
+                .key_pos = 0,
+            } else .{};
+            for (0..l0) |i| row_rp[i] = rp0;
+            for (0..l1) |i| row_rp[l0 + i] = rp1;
         }
+
+        const t_verify_start = std.c.mach_absolute_time();
+        if (muse_nv.muse_glimmer_native_verify_pair_trees_ex(
+            self.eng,
+            &ids0,
+            &pars0,
+            @intCast(l0),
+            base_pos0,
+            &ids1,
+            &pars1,
+            @intCast(l1),
+            base_pos1,
+            if (any_sampled) &row_rp else null,
+            &pred0,
+            &pred1,
+            if (can_tree) @intCast(l0) else 0,
+            if (can_tree) @intCast(l1) else 0,
+            &gpu_acc0,
+            &local_path0,
+            &gpu_acc1,
+            &local_path1,
+        ) != 0) return error.MuseNativeForwardFailed;
+
+        const acc0: usize = if (gpu_acc0 >= 1) blk_a0: {
+            const n = @min(@as(usize, @intCast(gpu_acc0)), l0);
+            for (0..n) |i| out_tokens[idx0][i] = @intCast(@max(pred0[@intCast(local_path0[i])], 0));
+            break :blk_a0 n;
+        } else native_spec.NativeSpecPlanner.walkGreedyTree(
+            ids0[0..l0],
+            pars0[0..l0],
+            pred0[0..l0],
+            local_path0[0..l0],
+            out_tokens[idx0][0..l0],
+        );
+        const acc1: usize = if (gpu_acc1 >= 1) blk_a1: {
+            const n = @min(@as(usize, @intCast(gpu_acc1)), l1);
+            for (0..n) |i| out_tokens[idx1][i] = @intCast(@max(pred1[@intCast(local_path1[i])], 0));
+            break :blk_a1 n;
+        } else native_spec.NativeSpecPlanner.walkGreedyTree(
+            ids1[0..l1],
+            pars1[0..l1],
+            pred1[0..l1],
+            local_path1[0..l1],
+            out_tokens[idx1][0..l1],
+        );
+        for (0..acc0) |i| global_paths[0][i] = local_path0[i];
+        for (0..acc1) |i| global_paths[1][i] = @as(i32, @intCast(l0)) + local_path1[i];
         const verify_ms: f64 = @as(f64, @floatFromInt(std.c.mach_absolute_time() - t_verify_start)) / 24000.0;
 
         if (self.df2) |df2| {
@@ -1069,7 +1016,7 @@ pub const MuseGlimmerNativeRunner = struct {
                 try df2.observeTapBatch(tap_ptr, @intCast(l0 + l1), &pair_slots, &global_paths, &pair_lens);
             }
         }
-        if (use_gpu_pair_path and can_tree) {
+        if ((gpu_acc0 == 0 or gpu_acc1 == 0) and can_tree) {
             if (muse_nv.muse_glimmer_native_commit_tree_slot(self.eng, 0, base_pos0, &local_path0, @intCast(acc0)) != 0) return error.MuseNativeForwardFailed;
             if (muse_nv.muse_glimmer_native_commit_tree_slot(self.eng, 1, base_pos1, &local_path1, @intCast(acc1)) != 0) return error.MuseNativeForwardFailed;
         }
@@ -1594,8 +1541,11 @@ pub const MuseGlimmerNativeRunner = struct {
             }
 
             var argmax: [16]i32 = undefined;
+            var acc_path: [16]i32 = undefined;
+            var gpu_acc_len: i32 = 0;
             const base_pos = self.pos;
-            if (muse_nv.muse_glimmer_native_verify_tree(
+            const cap_out: i32 = @intCast(@min(out_tokens.len, verify_len));
+            if (muse_nv.muse_glimmer_native_verify_tree_chained(
                 self.eng,
                 &ids,
                 &parents,
@@ -1606,11 +1556,18 @@ pub const MuseGlimmerNativeRunner = struct {
                 0,
                 1.0,
                 0,
+                null,
+                cap_out,
+                &gpu_acc_len,
+                &acc_path,
             ) != 0) return error.MuseNativeForwardFailed;
             const t2 = std.c.mach_absolute_time();
 
-            var acc_path: [16]i32 = undefined;
-            const acc_len = native_spec.NativeSpecPlanner.walkGreedyTree(
+            const acc_len: usize = if (gpu_acc_len >= 1) blk_gc: {
+                const n = @min(@as(usize, @intCast(gpu_acc_len)), @min(out_tokens.len, verify_len));
+                for (0..n) |i| out_tokens[i] = @intCast(@max(argmax[@intCast(acc_path[i])], 0));
+                break :blk_gc n;
+            } else native_spec.NativeSpecPlanner.walkGreedyTree(
                 ids[0..verify_len],
                 parents[0..verify_len],
                 argmax[0..verify_len],
@@ -1624,8 +1581,10 @@ pub const MuseGlimmerNativeRunner = struct {
             if (muse_nv.muse_glimmer_native_taps_bf16(self.eng)) |tap_ptr| {
                 try df2.observeTap(tap_ptr, @intCast(verify_len), acc_path[0..acc_len]);
             }
-            if (muse_nv.muse_glimmer_native_commit_tree_slot(self.eng, 0, base_pos, &acc_path, @intCast(acc_len)) != 0) {
-                return error.MuseNativeForwardFailed;
+            if (gpu_acc_len == 0) {
+                if (muse_nv.muse_glimmer_native_commit_tree_slot(self.eng, 0, base_pos, &acc_path, @intCast(acc_len)) != 0) {
+                    return error.MuseNativeForwardFailed;
+                }
             }
             if (acc_len < verify_len) {
                 muse_nv.muse_glimmer_native_rollback_kv(self.eng, base_pos + @as(i32, @intCast(acc_len)));
@@ -1740,8 +1699,11 @@ pub const MuseGlimmerNativeRunner = struct {
         const eff_top_k: i32 = if (params.top_k > 0 and params.top_k <= 32) @intCast(params.top_k) else 32;
         const eff_top_p: f32 = if (params.top_p > 0.0 and params.top_p <= 1.0) params.top_p else 1.0;
         var pred_ids: [16]i32 = undefined;
+        var acc_path: [16]i32 = undefined;
+        var gpu_acc_len: i32 = 0;
         const base_pos = self.pos;
-        if (muse_nv.muse_glimmer_native_verify_tree_reject(
+        const cap_out: i32 = @intCast(@min(out_tokens.len, verify_len));
+        if (muse_nv.muse_glimmer_native_verify_tree_chained(
             self.eng,
             &ids,
             &parents,
@@ -1753,11 +1715,17 @@ pub const MuseGlimmerNativeRunner = struct {
             eff_top_p,
             round_seed,
             if (use_reject_final) @ptrCast(&reject_rows) else null,
+            cap_out,
+            &gpu_acc_len,
+            &acc_path,
         ) != 0) return error.MuseNativeForwardFailed;
         const t2 = std.c.mach_absolute_time();
 
-        var acc_path: [16]i32 = undefined;
-        const acc_len = native_spec.NativeSpecPlanner.walkGreedyTree(
+        const acc_len: usize = if (gpu_acc_len >= 1) blk_gc: {
+            const n = @min(@as(usize, @intCast(gpu_acc_len)), @min(out_tokens.len, verify_len));
+            for (0..n) |i| out_tokens[i] = @intCast(@max(pred_ids[@intCast(acc_path[i])], 0));
+            break :blk_gc n;
+        } else native_spec.NativeSpecPlanner.walkGreedyTree(
             ids[0..verify_len],
             parents[0..verify_len],
             pred_ids[0..verify_len],
@@ -1774,8 +1742,10 @@ pub const MuseGlimmerNativeRunner = struct {
                 try df2.observeTap(tap_ptr, @intCast(verify_len), acc_path[0..acc_len]);
             }
         }
-        if (muse_nv.muse_glimmer_native_commit_tree_slot(self.eng, 0, base_pos, &acc_path, @intCast(acc_len)) != 0) {
-            return error.MuseNativeForwardFailed;
+        if (gpu_acc_len == 0) {
+            if (muse_nv.muse_glimmer_native_commit_tree_slot(self.eng, 0, base_pos, &acc_path, @intCast(acc_len)) != 0) {
+                return error.MuseNativeForwardFailed;
+            }
         }
         if (acc_len < verify_len) {
             muse_nv.muse_glimmer_native_rollback_kv(self.eng, base_pos + @as(i32, @intCast(acc_len)));

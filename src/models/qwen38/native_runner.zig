@@ -1287,6 +1287,21 @@ pub const Qwen38NativeRunner = struct {
         for (0..MAX_GDN) |gi| gdn_views[gi] = self.gdn_states[gi].toView();
         for (0..MAX_ATTN) |ai| attn_views[ai] = self.attn_states[ai].toView();
 
+        var row_rp: [16]q38_nv.DmlxRowSampleParams = undefined;
+        if (sample_params) |p| {
+            const eff_top_k: u32 = if (p.top_k > 0 and p.top_k <= 32) @intCast(p.top_k) else 32;
+            const eff_top_p: f32 = if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0;
+            for (0..L) |r| {
+                row_rp[r] = .{
+                    .temperature = p.temperature,
+                    .top_p = eff_top_p,
+                    .top_k = eff_top_k,
+                    .reject_active = 0,
+                    .seed = round_seed,
+                    .key_pos = @intCast(@max(positions[r], 0)),
+                };
+            }
+        }
         const vinp: q38_nv.Qwen38VerifyInputs = .{
             .token_ids = &verify_ids,
             .parents = &parents,
@@ -1297,7 +1312,8 @@ pub const Qwen38NativeRunner = struct {
             .attn_states = &attn_views,
             .quest_resolve_cb = null,
             .quest_resolve_ctx = null,
-            .gpu_commit_cap_out = if (sample_params == null) @intCast(@min(out_tokens.len, L)) else 0,
+            .gpu_commit_cap_out = @intCast(@min(out_tokens.len, L)),
+            .row_sample_params = if (sample_params != null) &row_rp else null,
         };
         var vout: q38_nv.Qwen38VerifyOutputs = undefined;
         if (q38_nv.qwen38_native_verify_tree(self.eng, &vinp, &vout) != 0) {
@@ -1305,24 +1321,7 @@ pub const Qwen38NativeRunner = struct {
         }
 
         var pred_ids: [16]i32 = undefined;
-        if (sample_params) |p| {
-            var key_pos: [16]u64 = undefined;
-            for (0..L) |r| key_pos[r] = @intCast(@max(positions[r], 0));
-            const eff_top_k: i32 = if (p.top_k > 0 and p.top_k <= 32) @intCast(p.top_k) else 32;
-            const eff_top_p: f32 = if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0;
-            if (q38_nv.qwen38_native_sample_logits(
-                self.eng,
-                @intCast(L),
-                &key_pos,
-                round_seed,
-                p.temperature,
-                eff_top_p,
-                eff_top_k,
-                &pred_ids,
-            ) != 0) return error.Qwen38NativeVerifyFailed;
-        } else {
-            for (0..L) |r| pred_ids[r] = vout.argmax_ids[r];
-        }
+        for (0..L) |r| pred_ids[r] = vout.argmax_ids[r];
 
         var accepted_path: [16]i32 = undefined;
         var acc_len: usize = 0;
@@ -1566,6 +1565,23 @@ pub const Qwen38NativeRunner = struct {
             for (0..MAX_GDN) |gi| gdn_views[gi] = es.gdn_states[gi].toView();
             for (0..MAX_ATTN) |ai| attn_views[ai] = es.attn_states[ai].toView();
             const solo_sampled = (sample_params != null and sample_params.?[0].temperature > 0.0);
+            var solo_rp: [8]q38_nv.DmlxRowSampleParams = undefined;
+            if (solo_sampled) {
+                const p = sample_params.?[0];
+                const solo_seed = p.rand.int(u64);
+                const eff_top_k: u32 = if (p.top_k > 0 and p.top_k <= 32) @intCast(p.top_k) else 32;
+                const eff_top_p: f32 = if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0;
+                for (0..L) |r| {
+                    solo_rp[r] = .{
+                        .temperature = p.temperature,
+                        .top_p = eff_top_p,
+                        .top_k = eff_top_k,
+                        .reject_active = 0,
+                        .seed = solo_seed,
+                        .key_pos = @intCast(@max(positions[r], 0)),
+                    };
+                }
+            }
             const vinp: q38_nv.Qwen38VerifyInputs = .{
                 .token_ids = &verify_ids,
                 .parents = &parents,
@@ -1576,51 +1592,46 @@ pub const Qwen38NativeRunner = struct {
                 .attn_states = &attn_views,
                 .quest_resolve_cb = null,
                 .quest_resolve_ctx = null,
+                .gpu_commit_cap_out = @intCast(L),
+                .row_sample_params = if (solo_sampled) &solo_rp else null,
             };
             var vout: q38_nv.Qwen38VerifyOutputs = undefined;
             if (q38_nv.qwen38_native_verify_tree(self.eng, &vinp, &vout) != 0) return error.Qwen38NativeVerifyFailed;
             var pred_ids: [8]i32 = undefined;
-            if (solo_sampled) {
-                const p = sample_params.?[0];
-                var key_pos: [8]u64 = undefined;
-                for (0..L) |r| key_pos[r] = @intCast(@max(positions[r], 0));
-                const eff_top_k: i32 = if (p.top_k > 0 and p.top_k <= 32) @intCast(p.top_k) else 32;
-                const eff_top_p: f32 = if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0;
-                if (q38_nv.qwen38_native_sample_logits(
-                    self.eng,
-                    @intCast(L),
-                    &key_pos,
-                    p.rand.int(u64),
-                    p.temperature,
-                    eff_top_p,
-                    eff_top_k,
-                    &pred_ids,
-                ) != 0) return error.Qwen38NativeVerifyFailed;
-            } else {
-                for (0..L) |r| pred_ids[r] = vout.argmax_ids[r];
-            }
+            for (0..L) |r| pred_ids[r] = vout.argmax_ids[r];
             var accepted_path: [16]i32 = undefined;
             var acc_len: usize = 0;
-            var cur_row: usize = 0;
-            while (acc_len < L) {
-                accepted_path[acc_len] = @intCast(cur_row);
-                const pred: u32 = @intCast(@max(pred_ids[cur_row], 0));
-                out_tokens[0][acc_len] = pred;
-                acc_len += 1;
-                var next_row: ?usize = null;
-                for (cur_row + 1..L) |r| {
-                    if (parents[r] == @as(i32, @intCast(cur_row)) and verify_ids[r] == pred) {
-                        next_row = r;
-                        break;
-                    }
+            if (vout.gpu_committed != 0 and vout.acc_len >= 1) {
+                acc_len = @min(@as(usize, @intCast(vout.acc_len)), L);
+                for (0..acc_len) |i| {
+                    const row_i: usize = @intCast(vout.accepted_path[i]);
+                    accepted_path[i] = vout.accepted_path[i];
+                    out_tokens[0][i] = @intCast(@max(pred_ids[row_i], 0));
                 }
-                cur_row = next_row orelse break;
+            } else {
+                var cur_row: usize = 0;
+                while (acc_len < L) {
+                    accepted_path[acc_len] = @intCast(cur_row);
+                    const pred: u32 = @intCast(@max(pred_ids[cur_row], 0));
+                    out_tokens[0][acc_len] = pred;
+                    acc_len += 1;
+                    var next_row: ?usize = null;
+                    for (cur_row + 1..L) |r| {
+                        if (parents[r] == @as(i32, @intCast(cur_row)) and verify_ids[r] == pred) {
+                            next_row = r;
+                            break;
+                        }
+                    }
+                    cur_row = next_row orelse break;
+                }
             }
             if (self.drafter) |d| {
                 if (vout.tap_bf16) |tp| try d.observeTapSlot(1, tp, @intCast(L), accepted_path[0..acc_len]);
             }
-            if (q38_nv.qwen38_native_commit_tree(self.eng, &accepted_path, @intCast(acc_len), &gdn_views, &attn_views) != 0) {
-                return error.Qwen38NativeCommitFailed;
+            if (vout.gpu_committed == 0) {
+                if (q38_nv.qwen38_native_commit_tree(self.eng, &accepted_path, @intCast(acc_len), &gdn_views, &attn_views) != 0) {
+                    return error.Qwen38NativeCommitFailed;
+                }
             }
             for (&es.attn_states) |*s| s.offset += @intCast(acc_len);
             es.spec.observeRound(used_bypass, L - 1, acc_len - 1);
@@ -1744,27 +1755,68 @@ pub const Qwen38NativeRunner = struct {
             attn_b[ai] = es.attn_states[ai].toView();
         }
 
+        var rp_a: [8]q38_nv.DmlxRowSampleParams = undefined;
+        var rp_b: [8]q38_nv.DmlxRowSampleParams = undefined;
+        var has_rp_a = false;
+        var has_rp_b = false;
+        if (sample_params) |ps| {
+            const pa = ps[idx0];
+            const pb = ps[idx1];
+            if (pa.temperature > 0.0) {
+                has_rp_a = true;
+                const tk_a: u32 = if (pa.top_k > 0 and pa.top_k <= 32) @intCast(pa.top_k) else 32;
+                const tp_a: f32 = if (pa.top_p > 0.0 and pa.top_p <= 1.0) pa.top_p else 1.0;
+                for (0..L_a) |r| {
+                    rp_a[r] = .{
+                        .temperature = pa.temperature,
+                        .top_p = tp_a,
+                        .top_k = tk_a,
+                        .reject_active = 0,
+                        .seed = seed_a,
+                        .key_pos = @intCast(@max(pos_a[r], 0)),
+                    };
+                }
+            }
+            if (pb.temperature > 0.0) {
+                has_rp_b = true;
+                const tk_b: u32 = if (pb.top_k > 0 and pb.top_k <= 32) @intCast(pb.top_k) else 32;
+                const tp_b: f32 = if (pb.top_p > 0.0 and pb.top_p <= 1.0) pb.top_p else 1.0;
+                for (0..L_b) |r| {
+                    rp_b[r] = .{
+                        .temperature = pb.temperature,
+                        .top_p = tp_b,
+                        .top_k = tk_b,
+                        .reject_active = 0,
+                        .seed = seed_b,
+                        .key_pos = @intCast(@max(pos_b[r], 0)),
+                    };
+                }
+            }
+        }
+        const pair_sampled = (has_rp_a or has_rp_b);
         const vinp_a: q38_nv.Qwen38VerifyInputs = .{
             .token_ids = &ids_a,
             .parents = &pars_a,
             .positions = &pos_a,
             .L = @intCast(L_a),
-            .compute_argmax = 1,
+            .compute_argmax = if (pair_sampled) 0 else 1,
             .gdn_states = &gdn_a,
             .attn_states = &attn_a,
             .quest_resolve_cb = null,
             .quest_resolve_ctx = null,
+            .row_sample_params = if (has_rp_a) &rp_a else null,
         };
         const vinp_b: q38_nv.Qwen38VerifyInputs = .{
             .token_ids = &ids_b,
             .parents = &pars_b,
             .positions = &pos_b,
             .L = @intCast(L_b),
-            .compute_argmax = 1,
+            .compute_argmax = if (pair_sampled) 0 else 1,
             .gdn_states = &gdn_b,
             .attn_states = &attn_b,
             .quest_resolve_cb = null,
             .quest_resolve_ctx = null,
+            .row_sample_params = if (has_rp_b) &rp_b else null,
         };
         var vout: q38_nv.Qwen38VerifyOutputs = undefined;
         if (q38_nv.qwen38_native_verify_tree_pair(self.eng, &vinp_a, &vinp_b, &vout) != 0) {
@@ -1773,75 +1825,6 @@ pub const Qwen38NativeRunner = struct {
 
         var pred_pair: [8]i32 = undefined;
         for (0..L_a + L_b) |r| pred_pair[r] = vout.argmax_ids[r];
-        if (sample_params) |ps| {
-            const pa = ps[idx0];
-            const pb = ps[idx1];
-            if (pa.temperature > 0.0 or pb.temperature > 0.0) {
-                var key_pos: [8]u64 = undefined;
-                for (0..L_a) |r| key_pos[r] = @intCast(@max(pos_a[r], 0));
-                for (0..L_b) |r| key_pos[L_a + r] = @intCast(@max(pos_b[r], 0));
-                const tk_a: i32 = if (pa.top_k > 0 and pa.top_k <= 32) @intCast(pa.top_k) else 32;
-                const tp_a: f32 = if (pa.top_p > 0.0 and pa.top_p <= 1.0) pa.top_p else 1.0;
-                const tk_b: i32 = if (pb.top_k > 0 and pb.top_k <= 32) @intCast(pb.top_k) else 32;
-                const tp_b: f32 = if (pb.top_p > 0.0 and pb.top_p <= 1.0) pb.top_p else 1.0;
-                const both_sampled = (pa.temperature > 0.0 and pb.temperature > 0.0);
-                const same_params = !both_sampled or (pa.temperature == pb.temperature and tp_a == tp_b and tk_a == tk_b);
-                var samp_ids: [8]i32 = undefined;
-                if (same_params) {
-                    const ref_p = if (pa.temperature > 0.0) pa else pb;
-                    const eff_tk = if (pa.temperature > 0.0) tk_a else tk_b;
-                    const eff_tp = if (pa.temperature > 0.0) tp_a else tp_b;
-                    if (q38_nv.qwen38_native_sample_logits_pair(
-                        self.eng,
-                        @intCast(L_a),
-                        @intCast(L_a + L_b),
-                        &key_pos,
-                        seed_a,
-                        seed_b,
-                        ref_p.temperature,
-                        eff_tp,
-                        eff_tk,
-                        &samp_ids,
-                    ) != 0) return error.Qwen38NativeVerifyFailed;
-                    if (pa.temperature > 0.0) {
-                        for (0..L_a) |r| pred_pair[r] = samp_ids[r];
-                    }
-                    if (pb.temperature > 0.0) {
-                        for (0..L_b) |r| pred_pair[L_a + r] = samp_ids[L_a + r];
-                    }
-                } else {
-                    // Heterogeneous temperature/top_p/top_k: sample slot A then slot B against
-                    // the preserved GPU logits buffer without cross-contaminating parameters.
-                    if (q38_nv.qwen38_native_sample_logits_pair(
-                        self.eng,
-                        @intCast(L_a),
-                        @intCast(L_a),
-                        &key_pos,
-                        seed_a,
-                        seed_a,
-                        pa.temperature,
-                        tp_a,
-                        tk_a,
-                        &samp_ids,
-                    ) != 0) return error.Qwen38NativeVerifyFailed;
-                    for (0..L_a) |r| pred_pair[r] = samp_ids[r];
-
-                    if (q38_nv.qwen38_native_sample_logits_pair(
-                        self.eng,
-                        @intCast(L_a),
-                        @intCast(L_a + L_b),
-                        &key_pos,
-                        seed_a,
-                        seed_b,
-                        pb.temperature,
-                        tp_b,
-                        tk_b,
-                        &samp_ids,
-                    ) != 0) return error.Qwen38NativeVerifyFailed;
-                    for (0..L_b) |r| pred_pair[L_a + r] = samp_ids[L_a + r];
-                }
-            }
-        }
 
         var path_a: [5]i32 = undefined;
         var acc_a: usize = 0;

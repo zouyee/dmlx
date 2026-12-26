@@ -1237,8 +1237,11 @@ pub const Gemma4NativeRunner = struct {
             }
 
             var argmax: [16]i32 = undefined;
+            var acc_path: [16]i32 = undefined;
+            var gpu_acc_len: i32 = 0;
             const base_pos = self.pos;
-            if (g4_nv.gemma4_native_verify_tree(
+            const cap_out: i32 = @intCast(@min(out_tokens.len, verify_len));
+            if (g4_nv.gemma4_native_verify_tree_chained(
                 self.eng,
                 &ids,
                 &parents,
@@ -1249,11 +1252,18 @@ pub const Gemma4NativeRunner = struct {
                 0,
                 1.0,
                 0,
+                null,
+                cap_out,
+                &gpu_acc_len,
+                &acc_path,
             ) != 0) return error.Gemma4NativeForwardFailed;
             const t2 = std.c.mach_absolute_time();
 
-            var acc_path: [16]i32 = undefined;
-            const acc_len = native_spec.NativeSpecPlanner.walkGreedyTree(
+            const acc_len: usize = if (gpu_acc_len >= 1) blk_gc: {
+                const n = @min(@as(usize, @intCast(gpu_acc_len)), @min(out_tokens.len, verify_len));
+                for (0..n) |i| out_tokens[i] = @intCast(@max(argmax[@intCast(acc_path[i])], 0));
+                break :blk_gc n;
+            } else native_spec.NativeSpecPlanner.walkGreedyTree(
                 ids[0..verify_len],
                 parents[0..verify_len],
                 argmax[0..verify_len],
@@ -1268,11 +1278,13 @@ pub const Gemma4NativeRunner = struct {
                 try df2.observeTap(tap_ptr, @intCast(verify_len), acc_path[0..acc_len]);
             }
             const t3 = std.c.mach_absolute_time();
-            if (g4_nv.gemma4_native_commit_tree_slot(self.eng, 0, base_pos, &acc_path, @intCast(acc_len)) != 0) {
-                return error.Gemma4NativeForwardFailed;
-            }
-            if (acc_len < verify_len) {
-                g4_nv.gemma4_native_rollback_kv(self.eng, base_pos + @as(i32, @intCast(acc_len)));
+            if (gpu_acc_len == 0) {
+                if (g4_nv.gemma4_native_commit_tree_slot(self.eng, 0, base_pos, &acc_path, @intCast(acc_len)) != 0) {
+                    return error.Gemma4NativeForwardFailed;
+                }
+                if (acc_len < verify_len) {
+                    g4_nv.gemma4_native_rollback_kv(self.eng, base_pos + @as(i32, @intCast(acc_len)));
+                }
             }
             const t4 = std.c.mach_absolute_time();
             self.pos = base_pos + @as(i32, @intCast(acc_len));
@@ -1382,8 +1394,11 @@ pub const Gemma4NativeRunner = struct {
         const eff_top_k: i32 = if (params.top_k > 0 and params.top_k <= 32) @intCast(params.top_k) else 32;
         const eff_top_p: f32 = if (params.top_p > 0.0 and params.top_p <= 1.0) params.top_p else 1.0;
         var pred_ids: [16]i32 = undefined;
+        var acc_path: [16]i32 = undefined;
+        var gpu_acc_len: i32 = 0;
         const base_pos = self.pos;
-        if (g4_nv.gemma4_native_verify_tree_reject(
+        const cap_out: i32 = @intCast(@min(out_tokens.len, verify_len));
+        if (g4_nv.gemma4_native_verify_tree_chained(
             self.eng,
             &ids,
             &parents,
@@ -1395,11 +1410,17 @@ pub const Gemma4NativeRunner = struct {
             eff_top_p,
             round_seed,
             if (use_reject_final) @ptrCast(&reject_rows) else null,
+            cap_out,
+            &gpu_acc_len,
+            &acc_path,
         ) != 0) return error.Gemma4NativeForwardFailed;
         const t2 = std.c.mach_absolute_time();
 
-        var acc_path: [16]i32 = undefined;
-        const acc_len = native_spec.NativeSpecPlanner.walkGreedyTree(
+        const acc_len: usize = if (gpu_acc_len >= 1) blk_gc: {
+            const n = @min(@as(usize, @intCast(gpu_acc_len)), @min(out_tokens.len, verify_len));
+            for (0..n) |i| out_tokens[i] = @intCast(@max(pred_ids[@intCast(acc_path[i])], 0));
+            break :blk_gc n;
+        } else native_spec.NativeSpecPlanner.walkGreedyTree(
             ids[0..verify_len],
             parents[0..verify_len],
             pred_ids[0..verify_len],
@@ -1416,11 +1437,13 @@ pub const Gemma4NativeRunner = struct {
                 try df2.observeTap(tap_ptr, @intCast(verify_len), acc_path[0..acc_len]);
             }
         }
-        if (g4_nv.gemma4_native_commit_tree_slot(self.eng, 0, base_pos, &acc_path, @intCast(acc_len)) != 0) {
-            return error.Gemma4NativeForwardFailed;
-        }
-        if (acc_len < verify_len) {
-            g4_nv.gemma4_native_rollback_kv(self.eng, base_pos + @as(i32, @intCast(acc_len)));
+        if (gpu_acc_len == 0) {
+            if (g4_nv.gemma4_native_commit_tree_slot(self.eng, 0, base_pos, &acc_path, @intCast(acc_len)) != 0) {
+                return error.Gemma4NativeForwardFailed;
+            }
+            if (acc_len < verify_len) {
+                g4_nv.gemma4_native_rollback_kv(self.eng, base_pos + @as(i32, @intCast(acc_len)));
+            }
         }
         self.pos = base_pos + @as(i32, @intCast(acc_len));
         self.last_acc_len = acc_len;
@@ -1576,27 +1599,6 @@ pub const Gemma4NativeRunner = struct {
         else
             null;
 
-        const both_greedy = (p0_opt == null and p1_opt == null);
-        const both_same_samp = blk_ss: {
-            if (p0_opt != null and p1_opt != null) {
-                const a = p0_opt.?;
-                const b = p1_opt.?;
-                break :blk_ss (a.temperature == b.temperature and a.top_k == b.top_k and a.top_p == b.top_p);
-            }
-            break :blk_ss false;
-        };
-
-        // Heterogeneous sampling parameters run each slot cleanly without corrupting temperature/top_p.
-        if (!both_greedy and !both_same_samp) {
-            _ = g4_nv.gemma4_native_select_slot(self.eng, 0);
-            out_counts[idx0] = if (p0_opt) |p|
-                try self.stepSpeculativeSampled(anchors[idx0], p, &out_tokens[idx0])
-            else
-                try self.stepSpeculative(anchors[idx0], &out_tokens[idx0]);
-            out_counts[idx1] = try self.stepSingleSlot1(anchors[idx1], p1_opt, &out_tokens[idx1]);
-            return;
-        }
-
         const can_tree: bool = (self.full_attn_kv_bits != 4);
         const pair_max_ch: usize = if (can_tree) 4 else 1;
         const seed0: u64 = if (p0_opt) |p| p.rand.int(u64) else 0;
@@ -1680,14 +1682,38 @@ pub const Gemma4NativeRunner = struct {
 
         var pred0: [8]i32 = undefined;
         var pred1: [8]i32 = undefined;
+        var local_path0: [8]i32 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+        var local_path1: [8]i32 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+        var gpu_acc0: i32 = 0;
+        var gpu_acc1: i32 = 0;
         const base_pos0 = self.pos;
         const base_pos1 = self.slot1_pos;
-        const eff_temp: f32 = if (both_same_samp) p0_opt.?.temperature else 0.0;
-        const eff_topk: i32 = if (both_same_samp and p0_opt.?.top_k > 0 and p0_opt.?.top_k <= 32) @intCast(p0_opt.?.top_k) else 32;
-        const eff_topp: f32 = if (both_same_samp and p0_opt.?.top_p > 0.0 and p0_opt.?.top_p <= 1.0) p0_opt.?.top_p else 1.0;
+
+        var row_rp: [16]g4_nv.DmlxRowSampleParams = undefined;
+        const any_sampled = (p0_opt != null or p1_opt != null);
+        if (any_sampled) {
+            const rp0: g4_nv.DmlxRowSampleParams = if (p0_opt) |p| .{
+                .temperature = p.temperature,
+                .top_p = if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0,
+                .top_k = if (p.top_k > 0 and p.top_k <= 32) @intCast(p.top_k) else 32,
+                .reject_active = 0,
+                .seed = seed0,
+                .key_pos = 0,
+            } else .{};
+            const rp1: g4_nv.DmlxRowSampleParams = if (p1_opt) |p| .{
+                .temperature = p.temperature,
+                .top_p = if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0,
+                .top_k = if (p.top_k > 0 and p.top_k <= 32) @intCast(p.top_k) else 32,
+                .reject_active = 0,
+                .seed = seed1,
+                .key_pos = 0,
+            } else .{};
+            for (0..l0) |i| row_rp[i] = rp0;
+            for (0..l1) |i| row_rp[l0 + i] = rp1;
+        }
 
         const t_verify_start = std.c.mach_absolute_time();
-        if (g4_nv.gemma4_native_verify_pair_trees(
+        if (g4_nv.gemma4_native_verify_pair_trees_ex(
             self.eng,
             &ids0,
             &pars0,
@@ -1697,27 +1723,35 @@ pub const Gemma4NativeRunner = struct {
             &pars1,
             @intCast(l1),
             base_pos1,
+            if (any_sampled) &row_rp else null,
             &pred0,
             &pred1,
-            eff_temp,
-            eff_topk,
-            eff_topp,
-            seed0,
-            seed1,
+            if (can_tree) @intCast(l0) else 0,
+            if (can_tree) @intCast(l1) else 0,
+            &gpu_acc0,
+            &local_path0,
+            &gpu_acc1,
+            &local_path1,
         ) != 0) return error.Gemma4NativeForwardFailed;
         const t_verify_done = std.c.mach_absolute_time();
         const verify_ms: f64 = @as(f64, @floatFromInt(t_verify_done - t_verify_start)) / 24000.0;
 
-        var local_path0: [8]i32 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
-        var local_path1: [8]i32 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
-        const acc0 = native_spec.NativeSpecPlanner.walkGreedyTree(
+        const acc0: usize = if (gpu_acc0 >= 1) blk_a0: {
+            const n = @min(@as(usize, @intCast(gpu_acc0)), l0);
+            for (0..n) |i| out_tokens[idx0][i] = @intCast(@max(pred0[@intCast(local_path0[i])], 0));
+            break :blk_a0 n;
+        } else native_spec.NativeSpecPlanner.walkGreedyTree(
             ids0[0..l0],
             pars0[0..l0],
             pred0[0..l0],
             local_path0[0..l0],
             out_tokens[idx0][0..l0],
         );
-        const acc1 = native_spec.NativeSpecPlanner.walkGreedyTree(
+        const acc1: usize = if (gpu_acc1 >= 1) blk_a1: {
+            const n = @min(@as(usize, @intCast(gpu_acc1)), l1);
+            for (0..n) |i| out_tokens[idx1][i] = @intCast(@max(pred1[@intCast(local_path1[i])], 0));
+            break :blk_a1 n;
+        } else native_spec.NativeSpecPlanner.walkGreedyTree(
             ids1[0..l1],
             pars1[0..l1],
             pred1[0..l1],
@@ -1736,12 +1770,14 @@ pub const Gemma4NativeRunner = struct {
             }
         }
         const t_obs_done = std.c.mach_absolute_time();
-        if (can_tree) {
-            if (g4_nv.gemma4_native_commit_tree_slot(self.eng, 0, base_pos0, &local_path0, @intCast(acc0)) != 0) return error.Gemma4NativeForwardFailed;
-            if (g4_nv.gemma4_native_commit_tree_slot(self.eng, 1, base_pos1, &local_path1, @intCast(acc1)) != 0) return error.Gemma4NativeForwardFailed;
+        if (gpu_acc0 == 0 or gpu_acc1 == 0) {
+            if (can_tree) {
+                if (g4_nv.gemma4_native_commit_tree_slot(self.eng, 0, base_pos0, &local_path0, @intCast(acc0)) != 0) return error.Gemma4NativeForwardFailed;
+                if (g4_nv.gemma4_native_commit_tree_slot(self.eng, 1, base_pos1, &local_path1, @intCast(acc1)) != 0) return error.Gemma4NativeForwardFailed;
+            }
+            if (acc0 < l0) g4_nv.gemma4_native_rollback_kv_slot(self.eng, 0, base_pos0 + @as(i32, @intCast(acc0)));
+            if (acc1 < l1) g4_nv.gemma4_native_rollback_kv_slot(self.eng, 1, base_pos1 + @as(i32, @intCast(acc1)));
         }
-        if (acc0 < l0) g4_nv.gemma4_native_rollback_kv_slot(self.eng, 0, base_pos0 + @as(i32, @intCast(acc0)));
-        if (acc1 < l1) g4_nv.gemma4_native_rollback_kv_slot(self.eng, 1, base_pos1 + @as(i32, @intCast(acc1)));
         const t_commit_done = std.c.mach_absolute_time();
         if (std.c.getenv("DMLX_GEMMA4_SPEC_PROFILE") != null) {
             std.log.info("[gemma4_b2] pos=({d},{d}) L=({d},{d}) acc=({d},{d}) draft_ms={d:.1} verify_ms={d:.1} obs_ms={d:.1} commit_ms={d:.1}", .{

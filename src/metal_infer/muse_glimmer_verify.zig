@@ -5,6 +5,7 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
+const lmhead_mod = @import("metal_lmhead.zig");
 
 pub const c_api = struct {
     pub const MuseTensorView = extern struct {
@@ -139,6 +140,43 @@ pub const c_api = struct {
         sample_top_p: f32,
         seed_a: u64,
         seed_b: u64,
+    ) i32;
+    pub const DmlxRowSampleParams = lmhead_mod.DmlxRowSampleParams;
+    pub extern "c" fn muse_glimmer_native_verify_tree_chained(
+        eng: *OpaqueHandle,
+        token_ids: [*]const u32,
+        parents: [*]const i32,
+        L: i32,
+        start_pos: i32,
+        out_tokens: [*]i32,
+        sample_temp: f32,
+        sample_top_k: i32,
+        sample_top_p: f32,
+        sample_seed: u64,
+        reject_rows: ?*const anyopaque,
+        gpu_commit_cap_out: i32,
+        out_acc_len: ?*i32,
+        out_acc_path: ?[*]i32,
+    ) i32;
+    pub extern "c" fn muse_glimmer_native_verify_pair_trees_ex(
+        eng: *OpaqueHandle,
+        ids_a: [*]const u32,
+        parents_a: [*]const i32,
+        n_a: i32,
+        pos_a: i32,
+        ids_b: [*]const u32,
+        parents_b: [*]const i32,
+        n_b: i32,
+        pos_b: i32,
+        row_sample_params: ?[*]const DmlxRowSampleParams,
+        out_a: [*]i32,
+        out_b: [*]i32,
+        cap_a: i32,
+        cap_b: i32,
+        out_acc_len_a: ?*i32,
+        out_acc_path_a: ?[*]i32,
+        out_acc_len_b: ?*i32,
+        out_acc_path_b: ?[*]i32,
     ) i32;
     pub extern "c" fn muse_glimmer_native_commit_tree_slot(
         eng: *OpaqueHandle,

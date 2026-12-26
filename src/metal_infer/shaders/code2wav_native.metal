@@ -1,10 +1,3 @@
-// Copyright (c) 2024-2026 dmlx contributors (https://github.com/zouyee/dmlx)
-// SPDX-License-Identifier: Apache-2.0
-
-#ifndef DMLX_CODE2WAV_NATIVE_KERNELS_H
-#define DMLX_CODE2WAV_NATIVE_KERNELS_H
-
-static const char *const kCode2WavNativeMetalSource = R"METAL(
 kernel void c2w_embed_q4(
     const device uint* codes [[buffer(0)]],
     const device uint* w [[buffer(1)]],
@@ -471,6 +464,3 @@ kernel void c2w_clamp_pcm(
     const uint index = tgid.x * 256u + tid;
     out[index] = clamp(float(x[index]), -1.0f, 1.0f);
 }
-)METAL";
-
-#endif
