@@ -62,27 +62,57 @@ void *dmlx_mtl_compile_library(
     uint32_t lang_minor,
     const char *tag
 );
+void *dmlx_mtl_compile_library_multi(
+    void *dev,
+    const char *const *srcs,
+    uint32_t count,
+    int32_t fast_math,
+    uint32_t lang_major,
+    uint32_t lang_minor,
+    const char *tag
+);
 void *dmlx_mtl_make_pso(void *dev, void *lib, const char *fn_name, const char *tag);
 void *dmlx_mtl_make_pso_icb(void *dev, void *lib, const char *fn_name, const char *tag);
+void *dmlx_mtl_make_pso_bool_const(
+    void *dev,
+    void *lib,
+    const char *fn_name,
+    uint32_t const_index,
+    int32_t bool_val,
+    const char *tag
+);
 
 // Buffers.
 void *dmlx_mtl_alloc_buf(void *dev, size_t nbytes, int32_t is_private);
 void *dmlx_mtl_alloc_buf_bytes(void *dev, const void *data, size_t nbytes);
 void *dmlx_mtl_wrap_nocopy(void *dev, const void *ptr, size_t nbytes, size_t *out_offset);
+void *dmlx_mtl_wrap_nocopy_exact(void *dev, void *aligned_ptr, size_t aligned_nbytes);
 void *dmlx_mtl_buf_contents(void *buf);
 size_t dmlx_mtl_buf_length(void *buf);
 uint64_t dmlx_mtl_buf_gpu_address(void *buf);
 
-// Command Buffers & Compute Encoders.
+// Command Buffers & Compute/Blit Encoders.
 void *dmlx_mtl_cmdbuf_create(void *queue, int32_t unretained);
 void dmlx_mtl_cmdbuf_commit(void *cb);
 void dmlx_mtl_cmdbuf_wait(void *cb);
 int dmlx_mtl_cmdbuf_commit_and_wait(void *cb, const char *tag);
 int dmlx_mtl_cmdbuf_has_error(void *cb);
+double dmlx_mtl_cmdbuf_gpu_duration_ms(void *cb);
 void dmlx_mtl_cmdbuf_keep_alive(void *cb, void *obj);
 
-// Shared Events (GPU <-> ANE / cross-queue ordering).
+// Blit Encoder.
+void *dmlx_mtl_blit_begin(void *cb);
+void dmlx_mtl_blit_fill(void *blit, void *buf, size_t offset, size_t len, uint8_t value);
+void dmlx_mtl_blit_copy(void *blit, void *src, size_t src_off, void *dst, size_t dst_off, size_t len);
+void dmlx_mtl_blit_end(void *blit);
+
+// Events & Shared Events (GPU <-> GPU and GPU <-> ANE/Host ordering).
+void *dmlx_mtl_event_create(void *dev);
 void *dmlx_mtl_shared_event_create(void *dev);
+void *dmlx_mtl_shared_event_listener_create(const char *label);
+uint64_t dmlx_mtl_shared_event_signaled_value(void *event);
+void dmlx_mtl_shared_event_set_signaled_value(void *event, uint64_t value);
+int dmlx_mtl_shared_event_wait_host(void *event, void *listener, uint64_t value, uint64_t timeout_ms);
 void dmlx_mtl_cmdbuf_signal_event(void *cb, void *event, uint64_t value);
 void dmlx_mtl_cmdbuf_wait_event(void *cb, void *event, uint64_t value);
 
@@ -115,6 +145,13 @@ void dmlx_mtl_enc_dispatch_batch(void *enc, const DmlxMtlDispatch *descs, uint32
 
 // Residency Set (macOS 15+, returns NULL if disabled on <=32 GB Macs or unsupported OS).
 void *dmlx_mtl_residency_create(void *dev, void *queue, void *const *bufs, uint32_t count, const char *tag);
+void *dmlx_mtl_residency_create_empty(void *dev, void *queue, uint32_t initial_cap, const char *label);
+void dmlx_mtl_residency_add(void *rset, void *buf);
+void dmlx_mtl_residency_remove(void *rset, void *buf);
+void dmlx_mtl_residency_commit(void *rset);
+void dmlx_mtl_residency_request(void *rset);
+void dmlx_mtl_residency_end(void *rset);
+void dmlx_mtl_residency_detach(void *queue, void *rset);
 void dmlx_mtl_residency_destroy(void *queue, void *rset);
 
 // Static-shape Indirect Command Buffer (ICB) for steady-state compute replay.

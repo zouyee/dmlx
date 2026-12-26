@@ -83,12 +83,30 @@ pub const c_api = struct {
         lang_minor: u32,
         tag: [*:0]const u8,
     ) ?*anyopaque;
+    pub extern "c" fn dmlx_mtl_compile_library_multi(
+        dev: ?*anyopaque,
+        srcs: [*]const [*:0]const u8,
+        count: u32,
+        fast_math: i32,
+        lang_major: u32,
+        lang_minor: u32,
+        tag: [*:0]const u8,
+    ) ?*anyopaque;
     pub extern "c" fn dmlx_mtl_make_pso(dev: ?*anyopaque, lib: ?*anyopaque, fn_name: [*:0]const u8, tag: [*:0]const u8) ?*anyopaque;
     pub extern "c" fn dmlx_mtl_make_pso_icb(dev: ?*anyopaque, lib: ?*anyopaque, fn_name: [*:0]const u8, tag: [*:0]const u8) ?*anyopaque;
+    pub extern "c" fn dmlx_mtl_make_pso_bool_const(
+        dev: ?*anyopaque,
+        lib: ?*anyopaque,
+        fn_name: [*:0]const u8,
+        const_index: u32,
+        bool_val: i32,
+        tag: [*:0]const u8,
+    ) ?*anyopaque;
 
     pub extern "c" fn dmlx_mtl_alloc_buf(dev: ?*anyopaque, nbytes: usize, is_private: i32) ?*anyopaque;
     pub extern "c" fn dmlx_mtl_alloc_buf_bytes(dev: ?*anyopaque, data: ?*const anyopaque, nbytes: usize) ?*anyopaque;
     pub extern "c" fn dmlx_mtl_wrap_nocopy(dev: ?*anyopaque, ptr: ?*const anyopaque, nbytes: usize, out_offset: ?*usize) ?*anyopaque;
+    pub extern "c" fn dmlx_mtl_wrap_nocopy_exact(dev: ?*anyopaque, aligned_ptr: ?*anyopaque, aligned_nbytes: usize) ?*anyopaque;
     pub extern "c" fn dmlx_mtl_buf_contents(buf: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn dmlx_mtl_buf_length(buf: ?*anyopaque) usize;
     pub extern "c" fn dmlx_mtl_buf_gpu_address(buf: ?*anyopaque) u64;
@@ -98,8 +116,20 @@ pub const c_api = struct {
     pub extern "c" fn dmlx_mtl_cmdbuf_wait(cb: ?*anyopaque) void;
     pub extern "c" fn dmlx_mtl_cmdbuf_commit_and_wait(cb: ?*anyopaque, tag: [*:0]const u8) c_int;
     pub extern "c" fn dmlx_mtl_cmdbuf_has_error(cb: ?*anyopaque) c_int;
+    pub extern "c" fn dmlx_mtl_cmdbuf_gpu_duration_ms(cb: ?*anyopaque) f64;
     pub extern "c" fn dmlx_mtl_cmdbuf_keep_alive(cb: ?*anyopaque, obj: ?*anyopaque) void;
+
+    pub extern "c" fn dmlx_mtl_blit_begin(cb: ?*anyopaque) ?*anyopaque;
+    pub extern "c" fn dmlx_mtl_blit_fill(blit: ?*anyopaque, buf: ?*anyopaque, offset: usize, len: usize, value: u8) void;
+    pub extern "c" fn dmlx_mtl_blit_copy(blit: ?*anyopaque, src: ?*anyopaque, src_off: usize, dst: ?*anyopaque, dst_off: usize, len: usize) void;
+    pub extern "c" fn dmlx_mtl_blit_end(blit: ?*anyopaque) void;
+
+    pub extern "c" fn dmlx_mtl_event_create(dev: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn dmlx_mtl_shared_event_create(dev: ?*anyopaque) ?*anyopaque;
+    pub extern "c" fn dmlx_mtl_shared_event_listener_create(label: [*:0]const u8) ?*anyopaque;
+    pub extern "c" fn dmlx_mtl_shared_event_signaled_value(event: ?*anyopaque) u64;
+    pub extern "c" fn dmlx_mtl_shared_event_set_signaled_value(event: ?*anyopaque, value: u64) void;
+    pub extern "c" fn dmlx_mtl_shared_event_wait_host(event: ?*anyopaque, listener: ?*anyopaque, value: u64, timeout_ms: u64) c_int;
     pub extern "c" fn dmlx_mtl_cmdbuf_signal_event(cb: ?*anyopaque, event: ?*anyopaque, value: u64) void;
     pub extern "c" fn dmlx_mtl_cmdbuf_wait_event(cb: ?*anyopaque, event: ?*anyopaque, value: u64) void;
 
@@ -118,6 +148,13 @@ pub const c_api = struct {
     pub extern "c" fn dmlx_mtl_enc_dispatch_batch(enc: ?*anyopaque, descs: [*]const Dispatch, count: u32) void;
 
     pub extern "c" fn dmlx_mtl_residency_create(dev: ?*anyopaque, queue: ?*anyopaque, bufs: [*]const ?*anyopaque, count: u32, tag: [*:0]const u8) ?*anyopaque;
+    pub extern "c" fn dmlx_mtl_residency_create_empty(dev: ?*anyopaque, queue: ?*anyopaque, initial_cap: u32, label: [*:0]const u8) ?*anyopaque;
+    pub extern "c" fn dmlx_mtl_residency_add(rset: ?*anyopaque, buf: ?*anyopaque) void;
+    pub extern "c" fn dmlx_mtl_residency_remove(rset: ?*anyopaque, buf: ?*anyopaque) void;
+    pub extern "c" fn dmlx_mtl_residency_commit(rset: ?*anyopaque) void;
+    pub extern "c" fn dmlx_mtl_residency_request(rset: ?*anyopaque) void;
+    pub extern "c" fn dmlx_mtl_residency_end(rset: ?*anyopaque) void;
+    pub extern "c" fn dmlx_mtl_residency_detach(queue: ?*anyopaque, rset: ?*anyopaque) void;
     pub extern "c" fn dmlx_mtl_residency_destroy(queue: ?*anyopaque, rset: ?*anyopaque) void;
 
     pub extern "c" fn dmlx_mtl_icb_create(dev: ?*anyopaque, max_commands: u32, max_buf_binds: u32) ?*anyopaque;
@@ -177,6 +214,74 @@ pub fn makePso(dev: *anyopaque, lib: *anyopaque, fn_name: [*:0]const u8, tag: [*
 pub fn makePsoIcb(dev: *anyopaque, lib: *anyopaque, fn_name: [*:0]const u8, tag: [*:0]const u8) ?*anyopaque {
     return c_api.dmlx_mtl_make_pso_icb(dev, lib, fn_name, tag);
 }
+
+pub fn makePsoBoolConst(
+    dev: *anyopaque,
+    lib: *anyopaque,
+    fn_name: [*:0]const u8,
+    const_index: u32,
+    bool_val: bool,
+    tag: [*:0]const u8,
+) ?*anyopaque {
+    return c_api.dmlx_mtl_make_pso_bool_const(dev, lib, fn_name, const_index, if (bool_val) 1 else 0, tag);
+}
+
+pub fn compileLibraryMulti(
+    dev: *anyopaque,
+    srcs: []const [*:0]const u8,
+    fast_math: bool,
+    lang_major: u32,
+    lang_minor: u32,
+    tag: [*:0]const u8,
+) ?*anyopaque {
+    return c_api.dmlx_mtl_compile_library_multi(
+        dev,
+        srcs.ptr,
+        @intCast(srcs.len),
+        if (fast_math) 1 else 0,
+        lang_major,
+        lang_minor,
+        tag,
+    );
+}
+
+/// Pure-Zig compute encoder state cache avoiding redundant FFI calls for
+/// unchanged PSO / buffer bindings inside tight per-layer decode loops.
+pub const EncoderCache = struct {
+    pso: ?*anyopaque = null,
+    bufs: [32]?*anyopaque = .{null} ** 32,
+    offs: [32]usize = .{0} ** 32,
+    is_bytes: [32]bool = .{false} ** 32,
+
+    pub fn reset(self: *EncoderCache) void {
+        self.* = .{};
+    }
+
+    pub fn setPso(self: *EncoderCache, enc: *anyopaque, pso: ?*anyopaque) void {
+        if (pso == null or self.pso == pso) return;
+        c_api.dmlx_mtl_enc_set_pso(enc, pso);
+        self.pso = pso;
+    }
+
+    pub fn setBuf(self: *EncoderCache, enc: *anyopaque, buf: ?*anyopaque, off: usize, idx: u32) void {
+        if (idx < 32 and !self.is_bytes[idx] and self.bufs[idx] == buf and self.offs[idx] == off) return;
+        c_api.dmlx_mtl_enc_set_buf(enc, buf, off, idx);
+        if (idx < 32) {
+            self.bufs[idx] = buf;
+            self.offs[idx] = off;
+            self.is_bytes[idx] = false;
+        }
+    }
+
+    pub fn setBytes(self: *EncoderCache, enc: *anyopaque, data: *const anyopaque, len: usize, idx: u32) void {
+        c_api.dmlx_mtl_enc_set_bytes(enc, data, len, idx);
+        if (idx < 32) {
+            self.bufs[idx] = null;
+            self.offs[idx] = 0;
+            self.is_bytes[idx] = true;
+        }
+    }
+};
 
 pub fn allocBuf(dev: *anyopaque, nbytes: usize, is_private: bool) ?*anyopaque {
     return c_api.dmlx_mtl_alloc_buf(dev, nbytes, if (is_private) 1 else 0);

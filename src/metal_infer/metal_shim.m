@@ -134,6 +134,29 @@ void *dmlx_mtl_compile_library(
     }
 }
 
+void *dmlx_mtl_compile_library_multi(
+    void *dev,
+    const char *const *srcs,
+    uint32_t count,
+    int32_t fast_math,
+    uint32_t lang_major,
+    uint32_t lang_minor,
+    const char *tag
+) {
+    if (!dev || !srcs || count == 0) return NULL;
+    @autoreleasepool {
+        NSMutableString *joined = [NSMutableString string];
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!srcs[i]) continue;
+            NSString *part = [NSString stringWithUTF8String:srcs[i]];
+            if (!part) return NULL;
+            if (joined.length > 0) [joined appendString:@"\n"];
+            [joined appendString:part];
+        }
+        return dmlx_mtl_compile_library(dev, joined.UTF8String, 0, fast_math, lang_major, lang_minor, tag);
+    }
+}
+
 void *dmlx_mtl_make_pso(void *dev, void *lib, const char *fn_name, const char *tag) {
     if (!dev || !lib || !fn_name) return NULL;
     @autoreleasepool {
@@ -177,6 +200,40 @@ void *dmlx_mtl_make_pso_icb(void *dev, void *lib, const char *fn_name, const cha
     }
 }
 
+void *dmlx_mtl_make_pso_bool_const(
+    void *dev,
+    void *lib,
+    const char *fn_name,
+    uint32_t const_index,
+    int32_t bool_val,
+    const char *tag
+) {
+    if (!dev || !lib || !fn_name) return NULL;
+    @autoreleasepool {
+        id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
+        id<MTLLibrary> l = (__bridge id<MTLLibrary>)lib;
+        const char *safe_tag = (tag && tag[0]) ? tag : "dmlx_mtl";
+        MTLFunctionConstantValues *fc = [[MTLFunctionConstantValues alloc] init];
+        bool bv = (bool_val != 0);
+        [fc setConstantValue:&bv type:MTLDataTypeBool atIndex:(NSUInteger)const_index];
+        NSString *name = [NSString stringWithUTF8String:fn_name];
+        NSError *err = nil;
+        id<MTLFunction> fn = name ? [l newFunctionWithName:name constantValues:fc error:&err] : nil;
+        if (!fn) {
+            fprintf(stderr, "[%s] missing Metal const function %s: %s\n",
+                    safe_tag, fn_name, err ? err.localizedDescription.UTF8String : "unknown");
+            return NULL;
+        }
+        id<MTLComputePipelineState> pso = [d newComputePipelineStateWithFunction:fn error:&err];
+        if (!pso) {
+            fprintf(stderr, "[%s] PSO build failed for %s: %s\n",
+                    safe_tag, fn_name, err ? err.localizedDescription.UTF8String : "unknown");
+            return NULL;
+        }
+        return (void *)CFBridgingRetain(pso);
+    }
+}
+
 void *dmlx_mtl_alloc_buf(void *dev, size_t nbytes, int32_t is_private) {
     if (!dev || nbytes == 0) return NULL;
     @autoreleasepool {
@@ -204,6 +261,17 @@ void *dmlx_mtl_wrap_nocopy(void *dev, const void *ptr, size_t nbytes, size_t *ou
         if (!s.buf) return NULL;
         if (out_offset) *out_offset = (size_t)s.offset;
         return (void *)CFBridgingRetain(s.buf);
+    }
+}
+
+void *dmlx_mtl_wrap_nocopy_exact(void *dev, void *aligned_ptr, size_t aligned_nbytes) {
+    if (!dev || !aligned_ptr || aligned_nbytes == 0) return NULL;
+    @autoreleasepool {
+        id<MTLBuffer> buf = [(__bridge id<MTLDevice>)dev newBufferWithBytesNoCopy:aligned_ptr
+                                                                           length:(NSUInteger)aligned_nbytes
+                                                                          options:MTLResourceStorageModeShared
+                                                                      deallocator:nil];
+        return buf ? (void *)CFBridgingRetain(buf) : NULL;
     }
 }
 
@@ -252,6 +320,42 @@ int dmlx_mtl_cmdbuf_has_error(void *cb) {
     if (!cb) return 1;
     id<MTLCommandBuffer> c = (__bridge id<MTLCommandBuffer>)cb;
     return (c.error != nil || c.status != MTLCommandBufferStatusCompleted) ? 1 : 0;
+}
+
+double dmlx_mtl_cmdbuf_gpu_duration_ms(void *cb) {
+    if (!cb) return 0.0;
+    id<MTLCommandBuffer> c = (__bridge id<MTLCommandBuffer>)cb;
+    double dt = c.GPUEndTime - c.GPUStartTime;
+    return dt > 0.0 ? dt * 1000.0 : 0.0;
+}
+
+void *dmlx_mtl_blit_begin(void *cb) {
+    if (!cb) return NULL;
+    @autoreleasepool {
+        id<MTLBlitCommandEncoder> blit = [(__bridge id<MTLCommandBuffer>)cb blitCommandEncoder];
+        return blit ? (void *)CFBridgingRetain(blit) : NULL;
+    }
+}
+
+void dmlx_mtl_blit_fill(void *blit, void *buf, size_t offset, size_t len, uint8_t value) {
+    if (!blit || !buf || len == 0) return;
+    [(__bridge id<MTLBlitCommandEncoder>)blit fillBuffer:(__bridge id<MTLBuffer>)buf
+                                                   range:NSMakeRange((NSUInteger)offset, (NSUInteger)len)
+                                                   value:value];
+}
+
+void dmlx_mtl_blit_copy(void *blit, void *src, size_t src_off, void *dst, size_t dst_off, size_t len) {
+    if (!blit || !src || !dst || len == 0) return;
+    [(__bridge id<MTLBlitCommandEncoder>)blit copyFromBuffer:(__bridge id<MTLBuffer>)src
+                                                sourceOffset:(NSUInteger)src_off
+                                                    toBuffer:(__bridge id<MTLBuffer>)dst
+                                           destinationOffset:(NSUInteger)dst_off
+                                                        size:(NSUInteger)len];
+}
+
+void dmlx_mtl_blit_end(void *blit) {
+    if (!blit) return;
+    [(__bridge id<MTLBlitCommandEncoder>)blit endEncoding];
 }
 
 void *dmlx_mtl_enc_compute(void *cb, int32_t concurrent) {
@@ -403,6 +507,70 @@ void dmlx_mtl_residency_destroy(void *queue, void *rset) {
     }
 }
 
+void *dmlx_mtl_residency_create_empty(void *dev, void *queue, uint32_t initial_cap, const char *label) {
+    if (!dev) return NULL;
+    @autoreleasepool {
+        if (@available(macOS 15.0, *)) {
+            MTLResidencySetDescriptor *desc = [[MTLResidencySetDescriptor alloc] init];
+            desc.label = (label && label[0]) ? [NSString stringWithUTF8String:label] : @"dmlx.residency";
+            desc.initialCapacity = (NSUInteger)(initial_cap > 0 ? initial_cap : 64);
+            NSError *err = nil;
+            id<MTLResidencySet> rset = [(__bridge id<MTLDevice>)dev newResidencySetWithDescriptor:desc error:&err];
+            if (!rset || err) return NULL;
+            if (queue) [(__bridge id<MTLCommandQueue>)queue addResidencySet:rset];
+            return (void *)CFBridgingRetain(rset);
+        }
+        return NULL;
+    }
+}
+
+void dmlx_mtl_residency_add(void *rset, void *buf) {
+    if (!rset || !buf) return;
+    if (@available(macOS 15.0, *)) {
+        [(__bridge id<MTLResidencySet>)rset addAllocation:(__bridge id<MTLAllocation>)buf];
+    }
+}
+
+void dmlx_mtl_residency_remove(void *rset, void *buf) {
+    if (!rset || !buf) return;
+    if (@available(macOS 15.0, *)) {
+        [(__bridge id<MTLResidencySet>)rset removeAllocation:(__bridge id<MTLAllocation>)buf];
+    }
+}
+
+void dmlx_mtl_residency_commit(void *rset) {
+    if (!rset) return;
+    if (@available(macOS 15.0, *)) {
+        [(__bridge id<MTLResidencySet>)rset commit];
+    }
+}
+
+void dmlx_mtl_residency_request(void *rset) {
+    if (!rset) return;
+    if (@available(macOS 15.0, *)) {
+        [(__bridge id<MTLResidencySet>)rset requestResidency];
+    }
+}
+
+void dmlx_mtl_residency_end(void *rset) {
+    if (!rset) return;
+    if (@available(macOS 15.0, *)) {
+        [(__bridge id<MTLResidencySet>)rset endResidency];
+    }
+}
+
+void dmlx_mtl_residency_detach(void *queue, void *rset) {
+    if (!rset) return;
+    @autoreleasepool {
+        if (@available(macOS 15.0, *)) {
+            id<MTLResidencySet> rs = (id<MTLResidencySet>)CFBridgingRelease(rset);
+            if (queue) [(__bridge id<MTLCommandQueue>)queue removeResidencySet:rs];
+        } else {
+            dmlx_mtl_release(rset);
+        }
+    }
+}
+
 void *dmlx_mtl_icb_create(void *dev, uint32_t max_commands, uint32_t max_buf_binds) {
     if (!dev || max_commands == 0) return NULL;
     @autoreleasepool {
@@ -486,11 +654,57 @@ void dmlx_mtl_cmdbuf_keep_alive(void *cb, void *obj) {
     }
 }
 
+void *dmlx_mtl_event_create(void *dev) {
+    if (!dev) return NULL;
+    @autoreleasepool {
+        id<MTLEvent> ev = [(__bridge id<MTLDevice>)dev newEvent];
+        return ev ? (void *)CFBridgingRetain(ev) : NULL;
+    }
+}
+
 void *dmlx_mtl_shared_event_create(void *dev) {
     if (!dev) return NULL;
     @autoreleasepool {
         id<MTLSharedEvent> ev = [(__bridge id<MTLDevice>)dev newSharedEvent];
         return ev ? (void *)CFBridgingRetain(ev) : NULL;
+    }
+}
+
+void *dmlx_mtl_shared_event_listener_create(const char *label) {
+    @autoreleasepool {
+        dispatch_queue_t q = dispatch_queue_create((label && label[0]) ? label : "dmlx.metal.event", DISPATCH_QUEUE_SERIAL);
+        MTLSharedEventListener *l = [[MTLSharedEventListener alloc] initWithDispatchQueue:q];
+        return l ? (void *)CFBridgingRetain(l) : NULL;
+    }
+}
+
+uint64_t dmlx_mtl_shared_event_signaled_value(void *event) {
+    if (!event) return 0;
+    return [(__bridge id<MTLSharedEvent>)event signaledValue];
+}
+
+void dmlx_mtl_shared_event_set_signaled_value(void *event, uint64_t value) {
+    if (!event) return;
+    [(__bridge id<MTLSharedEvent>)event setSignaledValue:value];
+}
+
+int dmlx_mtl_shared_event_wait_host(void *event, void *listener, uint64_t value, uint64_t timeout_ms) {
+    if (!event || !listener || value == 0) return 0;
+    id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)event;
+    if (ev.signaledValue >= value) return 0;
+    @autoreleasepool {
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [ev notifyListener:(__bridge MTLSharedEventListener *)listener
+                   atValue:value
+                     block:^(id<MTLSharedEvent> e, uint64_t v) {
+            (void)e;
+            (void)v;
+            dispatch_semaphore_signal(sem);
+        }];
+        dispatch_time_t dl = (timeout_ms == 0)
+            ? DISPATCH_TIME_FOREVER
+            : dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * (int64_t)NSEC_PER_MSEC);
+        return dispatch_semaphore_wait(sem, dl) == 0 ? 0 : -1;
     }
 }
 

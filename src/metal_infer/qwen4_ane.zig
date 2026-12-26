@@ -157,6 +157,7 @@ pub const Qwen4Ane = struct {
         const cb = mtl.dmlx_mtl_cmdbuf_create(q, 0) orelse return false;
         defer mtl.dmlx_mtl_release(cb);
         const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return false;
+        defer mtl.dmlx_mtl_release(enc);
         mtl.dmlx_mtl_enc_set_pso(enc, s.pso_scales);
         const k_dim: u32 = s.in_dim;
         for (0..s.n_layers) |l| {
@@ -311,6 +312,7 @@ pub export fn qwen4_ane_prepare(
     const li: usize = @intCast(gdn_idx);
     const set: usize = @intCast(set_in);
     const enc = mtl.dmlx_mtl_enc_compute(command_buffer, 0) orelse return -1;
+    defer mtl.dmlx_mtl_release(enc);
     const base = li * 3;
     const p = Q4StageParams{
         .wq_stride = s.in_dim / 8,
@@ -352,6 +354,7 @@ fn packBufImpl(
     encodeBarrier(s.order, &s.order_value, cb);
     const fn_rows = selectBucketRows(s.function_rows[0..s.n_funcs], rows);
     const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -1;
+    defer mtl.dmlx_mtl_release(enc);
     const p = Q4PackParams{
         .rows = fn_rows,
         .valid = rows,
@@ -533,6 +536,7 @@ pub const Qwen4AneSh = struct {
         const cb = mtl.dmlx_mtl_cmdbuf_create(q, 0) orelse return false;
         defer mtl.dmlx_mtl_release(cb);
         const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return false;
+        defer mtl.dmlx_mtl_release(enc);
         mtl.dmlx_mtl_enc_set_pso(enc, s.pso_scales);
         const k_gu: u32 = Q4_ANE_HIDDEN;
         const k_d: u32 = Q4_ANE_SH_INTER;
@@ -672,6 +676,7 @@ pub export fn qwen4_ane_sh_prepare(
     const layer: usize = @intCast(layer_in);
     const set: usize = @intCast(set_in);
     const enc = mtl.dmlx_mtl_enc_compute(command_buffer, 0) orelse return -1;
+    defer mtl.dmlx_mtl_release(enc);
     const base = layer * 6;
     const sc_off = layer * SH_SCALES_PER_LAYER * 2;
     mtl.dmlx_mtl_enc_set_pso(enc, s.pso_stage);
@@ -727,6 +732,7 @@ fn shPackBufImpl(s: *Qwen4AneSh, half_in: c_int, xb: ?*anyopaque, xo: usize, row
     encodeBarrier(s.order, &s.order_value, cb);
     const fn_rows = selectBucketRows(s.function_rows[0..s.n_funcs], rows);
     const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -1;
+    defer mtl.dmlx_mtl_release(enc);
     const p = Q4PackParams{
         .rows = fn_rows,
         .valid = rows,

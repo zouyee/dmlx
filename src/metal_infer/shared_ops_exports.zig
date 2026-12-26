@@ -10,6 +10,9 @@
 
 pub const metal_shim = @import("metal_shim.zig");
 pub const ane_shim = @import("ane_shim.zig");
+pub const metal_runtime = @import("metal_runtime.zig");
+pub const metal_kv_cache = @import("metal_kv_cache.zig");
+pub const ane_split = @import("ane_split.zig");
 pub const metal_gqa_decode = @import("metal_gqa_decode.zig");
 pub const metal_prefill_attn = @import("metal_prefill_attn.zig");
 pub const metal_lmhead = @import("metal_lmhead.zig");
@@ -22,6 +25,9 @@ pub const qwen4_ane = @import("qwen4_ane.zig");
 comptime {
     _ = metal_shim;
     _ = ane_shim;
+    _ = metal_runtime;
+    _ = metal_kv_cache;
+    _ = ane_split;
     _ = metal_gqa_decode;
     _ = metal_prefill_attn;
     _ = metal_lmhead;
@@ -34,6 +40,7 @@ comptime {
 
 test {
     _ = metal_shim;
+    _ = metal_kv_cache;
     _ = metal_gqa_decode;
     _ = vit_ane;
     _ = qwen4_ane;

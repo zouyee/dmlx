@@ -58,6 +58,7 @@ check_unit "metal_gqa_decode"       "metal3.1" metal_gqa_decode.metal
 check_unit "multimodal_native"      "metal3.2" multimodal_native.metal
 check_unit "graph_ops"              "metal3.2" graph_ops.metal
 check_unit "qwen4_ane"              "metal3.2" qwen4_ane.metal
+check_unit "ane_split"              "metal3.2" ane_split.metal
 xcrun -sdk macosx metal -std=metal3.1 -Wno-unused-function -fsyntax-only src/models/moe_kernel.metal
 echo "  [OK] dsv4_moe_kernel (metal3.1)"
 
