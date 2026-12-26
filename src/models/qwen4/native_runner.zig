@@ -2186,31 +2186,17 @@ pub const Qwen4NativeRunner = struct {
         for (0..B) |i| {
             const L = L_arr[i];
             const ro = row_off[i];
-            var cur: i32 = 0;
-            local_paths[i][0] = 0;
-            global_paths[i][0] = @intCast(ro);
-            acc_in_toks[i][0] = verify_ids[i][0];
-            out_tokens[i][0] = @intCast(@max(pred_ids[ro], 0));
-            var al: usize = 1;
-            while (al < L) {
-                const want = out_tokens[i][al - 1];
-                var found: ?usize = null;
-                for (1..L) |c| {
-                    if (row_parent[i][c] == cur and verify_ids[i][c] == want) {
-                        found = c;
-                        break;
-                    }
-                }
-                if (found) |c| {
-                    local_paths[i][al] = @intCast(c);
-                    global_paths[i][al] = @intCast(ro + c);
-                    acc_in_toks[i][al] = verify_ids[i][c];
-                    out_tokens[i][al] = @intCast(@max(pred_ids[ro + c], 0));
-                    cur = @intCast(c);
-                    al += 1;
-                } else {
-                    break;
-                }
+            const al = native_spec.NativeSpecPlanner.walkGreedyTree(
+                verify_ids[i][0..L],
+                row_parent[i][0..L],
+                pred_ids[ro .. ro + L],
+                &local_paths[i],
+                &out_tokens[i],
+            );
+            for (0..al) |k| {
+                const c: usize = @intCast(local_paths[i][k]);
+                global_paths[i][k] = @intCast(ro + c);
+                acc_in_toks[i][k] = verify_ids[i][c];
             }
             acc_lens[i] = al;
             out_counts[i] = al;

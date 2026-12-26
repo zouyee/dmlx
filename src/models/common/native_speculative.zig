@@ -430,7 +430,7 @@ pub const NativeSpecPlanner = struct {
         var cur_row: usize = 0;
         while (acc_len < cap_out) {
             accepted_path[acc_len] = @intCast(cur_row);
-            const pred: u32 = @intCast(argmax_ids[cur_row]);
+            const pred: u32 = @intCast(@max(argmax_ids[cur_row], 0));
             out_tokens[acc_len] = pred;
             acc_len += 1;
             var next_row: ?usize = null;

@@ -487,99 +487,9 @@ const MuseEngineImpl = struct {
         shim.release(&self.final_norm);
         self.lm_head.deinit();
 
-        shim.release(&self.b_token_ids);
-        shim.release(&self.b_h0);
-        shim.release(&self.b_h1);
-        shim.release(&self.b_ane_h[0]);
-        shim.release(&self.b_ane_h[1]);
-        shim.release(&self.b_ane_gpu_ffn[0]);
-        shim.release(&self.b_ane_gpu_ffn[1]);
-        shim.release(&self.b_ane_gpu_gate);
-        shim.release(&self.b_ane_gpu_up);
-        shim.release(&self.b_ane_gpu_act);
-        shim.release(&self.b_norm_f32);
-        shim.release(&self.b_norm_bf16);
-        shim.release(&self.b_q);
-        shim.release(&self.b_q_bf16);
-        shim.release(&self.b_k);
-        shim.release(&self.b_v);
-        shim.release(&self.b_gate);
-        shim.release(&self.b_fd_o);
-        shim.release(&self.b_fd_ml);
-        shim.release(&self.b_attn_f32);
-        shim.release(&self.b_attn_bf16);
-        shim.release(&self.b_proj_out);
-        shim.release(&self.b_mlp_gate);
-        shim.release(&self.b_mlp_up);
-        shim.release(&self.b_mlp_act_f32);
-        shim.release(&self.b_mlp_act_bf16);
-        shim.release(&self.b_logits);
-        shim.release(&self.b_argmax_val);
-        shim.release(&self.b_argmax_idx);
-        shim.release(&self.b_argmax_out);
-        shim.release(&self.b_sample_pv);
-        shim.release(&self.b_sample_pi);
-        shim.release(&self.b_sample_key_pos);
-        shim.release(&self.b_dummy_rej);
-        shim.release(&self.b_verify_parents);
-        shim.release(&self.b_acc_path);
-        shim.release(&self.b_acc_meta);
-        shim.release(&self.b_taps);
-        shim.release(&self.b_taps_bf16);
-
-        shim.release(&self.pso_embed_f32);
-        shim.release(&self.pso_embed_bf16);
-        shim.release(&self.pso_embed_q4);
-        shim.release(&self.pso_centered_rms);
-        shim.release(&self.pso_post_add_next_norm);
-        shim.release(&self.pso_ane_join_post_next);
-        shim.release(&self.pso_f32_matvec);
-        shim.release(&self.pso_bf16_gemv);
-        shim.release(&self.pso_bf16_qkvg_gemv);
-        shim.release(&self.pso_bf16_gate_up_swiglu);
-        shim.release(&self.pso_bf16_mma_sg4);
-        shim.release(&self.pso_q4_gemv_bf16);
-        shim.release(&self.pso_q3_gemv);
-        shim.release(&self.pso_q3_mma_sg4);
-        shim.release(&self.pso_q4_qkvg_gemv);
-        shim.release(&self.pso_q4_g64_u4_m8_qkvg_f16);
-        shim.release(&self.pso_q4_gate_up_swiglu);
-        shim.release(&self.pso_q4_mma_sg4);
-        shim.release(&self.pso_q4_mma_bn32_sg8);
-        shim.release(&self.pso_q4_mma_bn32_sg8_k6656);
-        shim.release(&self.pso_q4_mma_bn32_sg8_k6656_argmax);
-        shim.release(&self.pso_q4_mma_bn32_sg8_k19968);
-        shim.release(&self.pso_q4_mma_bn32_sg8_k4096);
-        shim.release(&self.pso_q4_mma_bn32_m16_k6656);
-        shim.release(&self.pso_q4_mma_bn32_m16_k6656_argmax);
-        shim.release(&self.pso_q4_mma_bn32_m16_k19968);
-        shim.release(&self.pso_q4_mma_bn32_m16_k4096);
-        shim.release(&self.pso_qk_rope_kv_bf16);
-        shim.release(&self.pso_qk_rope_kv_q4);
-        shim.release(&self.pso_qk_rope_only);
+        vc.releasePrefixedFields(self, "b_");
         self.kv_psos.deinit();
-        shim.release(&self.pso_sdpa_single_gate_bf16_hd128);
-        shim.release(&self.pso_sdpa_single_gate_q8_hd128);
-        shim.release(&self.pso_sdpa_split_tree_bf16_hd128);
-        shim.release(&self.pso_sdpa_split_tree_q8_hd128);
-        shim.release(&self.pso_flash_merge_gate);
-        shim.release(&self.pso_swiglu);
-        shim.release(&self.pso_logit_tail);
-        shim.release(&self.pso_copy_tap);
-        shim.release(&self.pso_copy_tap_bf16);
-        shim.release(&self.pso_argmax_part);
-        shim.release(&self.pso_argmax_reduce);
-        shim.release(&self.pso_argmax_reduce_n);
-        shim.release(&self.pso_sample_part);
-        shim.release(&self.pso_sample_reduce_single);
-        shim.release(&self.pso_sample_reduce_single_reject);
-        shim.release(&self.pso_sample_reduce_dual);
-        shim.release(&self.pso_sample_reduce_batch);
-        shim.release(&self.pso_tree_accept_batch);
-        shim.release(&self.pso_kv_compact_bf16);
-        shim.release(&self.pso_kv_compact_q8);
-        shim.release(&self.pso_kv_compact_bf16_gpu);
-        shim.release(&self.pso_kv_compact_q8_gpu);
+        vc.releasePrefixedFields(self, "pso_");
 
         shim.release(&self.queue);
         shim.release(&self.dev);
@@ -1002,7 +912,31 @@ fn ensureKvCap(eng: *MuseEngineImpl, start_pos: i32, n_tokens: i32) i32 {
     return ensureKvCapSlot(eng, eng.active_slot, start_pos, n_tokens);
 }
 
-fn encodeMuseKvAndAttnSlice(
+fn encodeMuseFlashMergeGate(
+    enc: *anyopaque,
+    ec: *shim.EncoderCache,
+    eng: *const MuseEngineImpl,
+    fd_o_off: usize,
+    fd_ml_off: usize,
+    gate_off: usize,
+    q_f32_off: usize,
+    q_bf16_off: usize,
+    use_f16_prefill: i32,
+    n_sub: i32,
+) void {
+    ec.setPso(enc, eng.pso_flash_merge_gate);
+    ec.setBuf(enc, eng.b_fd_o, fd_o_off, 0);
+    ec.setBuf(enc, eng.b_fd_ml, fd_ml_off, 1);
+    ec.setBuf(enc, eng.b_gate, gate_off, 2);
+    ec.setBuf(enc, eng.b_attn_f32, q_f32_off, 3);
+    ec.setBuf(enc, eng.b_attn_bf16, q_bf16_off, 4);
+    ec.setBytes(enc, &eng.num_heads, @sizeOf(i32), 5);
+    ec.setBytes(enc, &eng.head_dim, @sizeOf(i32), 6);
+    ec.setBytes(enc, &use_f16_prefill, @sizeOf(i32), 7);
+    mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(eng.num_heads), @intCast(n_sub), 1, 32, 1, 1);
+}
+
+fn encodeMuseKvWriteSlice(
     enc: *anyopaque,
     ec: *shim.EncoderCache,
     eng: *MuseEngineImpl,
@@ -1012,9 +946,8 @@ fn encodeMuseKvAndAttnSlice(
     n_sub: i32,
     start_pos: i32,
     use_prefill_attn_mma: bool,
-    use_f16_prefill: i32,
     tree_meta_opt: ?*const MuseTreeMetaHost,
-) i32 {
+) void {
     var default_tree = MuseTreeMetaHost{ .n_sub = @intCast(n_sub) };
     const tree_meta = tree_meta_opt orelse &default_tree;
     const is_tree = tree_meta.enabled != 0;
@@ -1022,22 +955,11 @@ fn encodeMuseKvAndAttnSlice(
     const nh = eng.num_heads;
     const nkv = eng.num_kv_heads;
     const hd = eng.head_dim;
-    const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
-    const is_q8_online = kv.format == .q8_gs32 and lb.is_sliding == 0;
 
     const ro: usize = @intCast(row_off);
-    const nhu: usize = @intCast(nh);
-    const nkvu: usize = @intCast(nkv);
-    const hdu: usize = @intCast(hd);
-    const q_f32_off = ro * nhu * hdu * @sizeOf(f32);
-    const q_bf16_off = ro * nhu * hdu * @sizeOf(u16);
-    const kv_f32_off = ro * nkvu * hdu * @sizeOf(f32);
-    const gate_off = if (use_prefill_attn_mma)
-        ro * nhu * hdu * @sizeOf(u16)
-    else
-        ro * nhu * hdu * @sizeOf(f32);
-    const fd_o_off = ro * nhu * MUSE_FLASH_NSPLIT * hdu * @sizeOf(f32);
-    const fd_ml_off = ro * nhu * MUSE_FLASH_NSPLIT * 2 * @sizeOf(f32);
+    const q_f32_off = ro * @as(usize, @intCast(nh * hd)) * @sizeOf(f32);
+    const q_bf16_off = ro * @as(usize, @intCast(nh * hd)) * @sizeOf(u16);
+    const kv_f32_off = ro * @as(usize, @intCast(nkv * hd)) * @sizeOf(f32);
 
     if (kv.format == .bf16) {
         var rope_meta = tree_meta.*;
@@ -1098,7 +1020,42 @@ fn encodeMuseKvAndAttnSlice(
         mtl.dmlx_mtl_enc_barrier(enc);
         eng.kv_psos.encodeWriteOff(enc, ec, kv, eng.b_k, kv_f32_off, eng.b_v, kv_f32_off, nkv, hd, start_pos, n_sub);
     }
-    mtl.dmlx_mtl_enc_barrier(enc);
+}
+
+fn encodeMuseAttnSlice(
+    enc: *anyopaque,
+    ec: *shim.EncoderCache,
+    eng: *MuseEngineImpl,
+    lb: *MuseLayerBuf,
+    slot: i32,
+    row_off: i32,
+    n_sub: i32,
+    start_pos: i32,
+    use_prefill_attn_mma: bool,
+    use_f16_prefill: i32,
+    tree_meta_opt: ?*const MuseTreeMetaHost,
+) i32 {
+    var default_tree = MuseTreeMetaHost{ .n_sub = @intCast(n_sub) };
+    const tree_meta = tree_meta_opt orelse &default_tree;
+    const is_tree = tree_meta.enabled != 0;
+    const kv = &lb.kv_slot[@intCast(slot)];
+    const nh = eng.num_heads;
+    const nkv = eng.num_kv_heads;
+    const hd = eng.head_dim;
+    const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+    const is_q8_online = kv.format == .q8_gs32 and lb.is_sliding == 0;
+
+    const ro: usize = @intCast(row_off);
+    const nhu: usize = @intCast(nh);
+    const hdu: usize = @intCast(hd);
+    const q_f32_off = ro * nhu * hdu * @sizeOf(f32);
+    const q_bf16_off = ro * nhu * hdu * @sizeOf(u16);
+    const gate_off = if (use_prefill_attn_mma)
+        ro * nhu * hdu * @sizeOf(u16)
+    else
+        ro * nhu * hdu * @sizeOf(f32);
+    const fd_o_off = ro * nhu * MUSE_FLASH_NSPLIT * hdu * @sizeOf(f32);
+    const fd_ml_off = ro * nhu * MUSE_FLASH_NSPLIT * 2 * @sizeOf(f32);
 
     if (use_prefill_attn_mma and !is_tree) {
         var ad = std.mem.zeroes(prefill_attn_mod.c_api.DmlxPrefillAttnDesc);
@@ -1165,17 +1122,7 @@ fn encodeMuseKvAndAttnSlice(
         ec.setBytes(enc, tree_meta, @sizeOf(MuseTreeMetaHost), 10);
         mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(@divTrunc(nh, 4)), @intCast(n_sub), kv_mod.FLASH_NSPLIT, 128, 1, 1);
         mtl.dmlx_mtl_enc_barrier(enc);
-
-        ec.setPso(enc, eng.pso_flash_merge_gate);
-        ec.setBuf(enc, eng.b_fd_o, fd_o_off, 0);
-        ec.setBuf(enc, eng.b_fd_ml, fd_ml_off, 1);
-        ec.setBuf(enc, eng.b_gate, gate_off, 2);
-        ec.setBuf(enc, eng.b_attn_f32, q_f32_off, 3);
-        ec.setBuf(enc, eng.b_attn_bf16, q_bf16_off, 4);
-        ec.setBytes(enc, &nh, @sizeOf(i32), 5);
-        ec.setBytes(enc, &hd, @sizeOf(i32), 6);
-        ec.setBytes(enc, &use_f16_prefill, @sizeOf(i32), 7);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(nh), @intCast(n_sub), 1, 32, 1, 1);
+        encodeMuseFlashMergeGate(enc, ec, eng, fd_o_off, fd_ml_off, gate_off, q_f32_off, q_bf16_off, use_f16_prefill, n_sub);
     } else if (kv.format == .q8_gs32 and lb.is_sliding == 0 and hd == 128 and (nh & 3) == 0 and
         (@divTrunc(nh, nkv) & 3) == 0 and (start_pos + n_sub) <= 1024)
     {
@@ -1215,17 +1162,7 @@ fn encodeMuseKvAndAttnSlice(
         ec.setBytes(enc, tree_meta, @sizeOf(MuseTreeMetaHost), 12);
         mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(@divTrunc(nh, 4)), @intCast(n_sub), kv_mod.FLASH_NSPLIT, 128, 1, 1);
         mtl.dmlx_mtl_enc_barrier(enc);
-
-        ec.setPso(enc, eng.pso_flash_merge_gate);
-        ec.setBuf(enc, eng.b_fd_o, fd_o_off, 0);
-        ec.setBuf(enc, eng.b_fd_ml, fd_ml_off, 1);
-        ec.setBuf(enc, eng.b_gate, gate_off, 2);
-        ec.setBuf(enc, eng.b_attn_f32, q_f32_off, 3);
-        ec.setBuf(enc, eng.b_attn_bf16, q_bf16_off, 4);
-        ec.setBytes(enc, &nh, @sizeOf(i32), 5);
-        ec.setBytes(enc, &hd, @sizeOf(i32), 6);
-        ec.setBytes(enc, &use_f16_prefill, @sizeOf(i32), 7);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(nh), @intCast(n_sub), 1, 32, 1, 1);
+        encodeMuseFlashMergeGate(enc, ec, eng, fd_o_off, fd_ml_off, gate_off, q_f32_off, q_bf16_off, use_f16_prefill, n_sub);
     } else {
         eng.kv_psos.encodeFlashSplitOff(
             enc,
@@ -1246,19 +1183,27 @@ fn encodeMuseKvAndAttnSlice(
             n_sub,
         );
         mtl.dmlx_mtl_enc_barrier(enc);
-
-        ec.setPso(enc, eng.pso_flash_merge_gate);
-        ec.setBuf(enc, eng.b_fd_o, fd_o_off, 0);
-        ec.setBuf(enc, eng.b_fd_ml, fd_ml_off, 1);
-        ec.setBuf(enc, eng.b_gate, gate_off, 2);
-        ec.setBuf(enc, eng.b_attn_f32, q_f32_off, 3);
-        ec.setBuf(enc, eng.b_attn_bf16, q_bf16_off, 4);
-        ec.setBytes(enc, &nh, @sizeOf(i32), 5);
-        ec.setBytes(enc, &hd, @sizeOf(i32), 6);
-        ec.setBytes(enc, &use_f16_prefill, @sizeOf(i32), 7);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(nh), @intCast(n_sub), 1, 32, 1, 1);
+        encodeMuseFlashMergeGate(enc, ec, eng, fd_o_off, fd_ml_off, gate_off, q_f32_off, q_bf16_off, use_f16_prefill, n_sub);
     }
     return 0;
+}
+
+fn encodeMuseKvAndAttnSlice(
+    enc: *anyopaque,
+    ec: *shim.EncoderCache,
+    eng: *MuseEngineImpl,
+    lb: *MuseLayerBuf,
+    slot: i32,
+    row_off: i32,
+    n_sub: i32,
+    start_pos: i32,
+    use_prefill_attn_mma: bool,
+    use_f16_prefill: i32,
+    tree_meta_opt: ?*const MuseTreeMetaHost,
+) i32 {
+    encodeMuseKvWriteSlice(enc, ec, eng, lb, slot, row_off, n_sub, start_pos, use_prefill_attn_mma, tree_meta_opt);
+    mtl.dmlx_mtl_enc_barrier(enc);
+    return encodeMuseAttnSlice(enc, ec, eng, lb, slot, row_off, n_sub, start_pos, use_prefill_attn_mma, use_f16_prefill, tree_meta_opt);
 }
 
 const MuseGpuSampleSpec = struct {
@@ -1285,44 +1230,56 @@ const MuseGpuCommitSpec = struct {
 
 fn encodeGpuCommitSlot(
     enc: *anyopaque,
-    ec: *shim.EncoderCache,
     eng: *MuseEngineImpl,
     slot: i32,
     start_pos: i32,
     path_off: usize,
     meta_off: usize,
 ) void {
-    var cp = MuseKvCompactGpuParamsHost{
-        .start_pos = start_pos,
-        .kv_cap = 0,
-        .is_sliding = 0,
-        .head_dim = eng.head_dim,
-    };
     const nkv: u32 = @intCast(eng.num_kv_heads);
     const su: usize = @intCast(slot);
-    for (eng.layers) |*lb| {
-        const kv = &lb.kv_slot[su];
-        cp.kv_cap = kv.kv_cap;
-        cp.is_sliding = lb.is_sliding;
-        if (kv.format == .bf16) {
-            ec.setPso(enc, eng.pso_kv_compact_bf16_gpu);
-            ec.setBuf(enc, kv.k_data, 0, 0);
-            ec.setBuf(enc, kv.v_data, 0, 1);
-            ec.setBuf(enc, eng.b_acc_path, path_off, 2);
-            ec.setBuf(enc, eng.b_acc_meta, meta_off, 3);
-            ec.setBytes(enc, &cp, @sizeOf(MuseKvCompactGpuParamsHost), 4);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, nkv, 1, 1, 128, 1, 1);
-        } else if (kv.format == .q8_gs32) {
-            ec.setPso(enc, eng.pso_kv_compact_q8_gpu);
-            ec.setBuf(enc, kv.k_data, 0, 0);
-            ec.setBuf(enc, kv.k_meta, 0, 1);
-            ec.setBuf(enc, kv.v_data, 0, 2);
-            ec.setBuf(enc, kv.v_meta, 0, 3);
-            ec.setBuf(enc, eng.b_acc_path, path_off, 4);
-            ec.setBuf(enc, eng.b_acc_meta, meta_off, 5);
-            ec.setBytes(enc, &cp, @sizeOf(MuseKvCompactGpuParamsHost), 6);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, nkv, 1, 1, 128, 1, 1);
+    var li: usize = 0;
+    while (li < eng.layers.len) {
+        const chunk = @min(eng.layers.len - li, 64);
+        var params_arr: [64]MuseKvCompactGpuParamsHost = undefined;
+        var dispatches: [64]shim.Dispatch = undefined;
+        var n_disp: usize = 0;
+        for (0..chunk) |bi| {
+            const lb = &eng.layers[li + bi];
+            const kv = &lb.kv_slot[su];
+            if (kv.format != .bf16 and kv.format != .q8_gs32) continue;
+            params_arr[n_disp] = .{
+                .start_pos = start_pos,
+                .kv_cap = kv.kv_cap,
+                .is_sliding = lb.is_sliding,
+                .head_dim = eng.head_dim,
+            };
+            var d = shim.Dispatch{
+                .grid = .{ nkv, 1, 1 },
+                .tg = .{ 128, 1, 1 },
+            };
+            if (kv.format == .bf16) {
+                d.pso = eng.pso_kv_compact_bf16_gpu;
+                d.setBuf(0, kv.k_data, 0);
+                d.setBuf(1, kv.v_data, 0);
+                d.setBuf(2, eng.b_acc_path, path_off);
+                d.setBuf(3, eng.b_acc_meta, meta_off);
+                d.setBytes(4, &params_arr[n_disp]);
+            } else {
+                d.pso = eng.pso_kv_compact_q8_gpu;
+                d.setBuf(0, kv.k_data, 0);
+                d.setBuf(1, kv.k_meta, 0);
+                d.setBuf(2, kv.v_data, 0);
+                d.setBuf(3, kv.v_meta, 0);
+                d.setBuf(4, eng.b_acc_path, path_off);
+                d.setBuf(5, eng.b_acc_meta, meta_off);
+                d.setBytes(6, &params_arr[n_disp]);
+            }
+            dispatches[n_disp] = d;
+            n_disp += 1;
         }
+        if (n_disp > 0) shim.dispatchBatch(enc, dispatches[0..n_disp]);
+        li += chunk;
     }
 }
 
@@ -1659,8 +1616,11 @@ fn runForwardImpl(
         mtl.dmlx_mtl_enc_barrier(enc.?);
         if (pair_n_b > 0) {
             const n_a = n_tokens - pair_n_b;
-            if (encodeMuseKvAndAttnSlice(enc.?, &ec, eng, lb, 0, 0, n_a, start_pos, false, use_f16_prefill, tree_a) != 0) return -1;
-            if (encodeMuseKvAndAttnSlice(enc.?, &ec, eng, lb, 1, n_a, pair_n_b, pair_pos_b, false, use_f16_prefill, tree_b) != 0) return -1;
+            encodeMuseKvWriteSlice(enc.?, &ec, eng, lb, 0, 0, n_a, start_pos, false, tree_a);
+            encodeMuseKvWriteSlice(enc.?, &ec, eng, lb, 1, n_a, pair_n_b, pair_pos_b, false, tree_b);
+            mtl.dmlx_mtl_enc_barrier(enc.?);
+            if (encodeMuseAttnSlice(enc.?, &ec, eng, lb, 0, 0, n_a, start_pos, false, use_f16_prefill, tree_a) != 0) return -1;
+            if (encodeMuseAttnSlice(enc.?, &ec, eng, lb, 1, n_a, pair_n_b, pair_pos_b, false, use_f16_prefill, tree_b) != 0) return -1;
         } else {
             if (encodeMuseKvAndAttnSlice(enc.?, &ec, eng, lb, eng.active_slot, 0, n_tokens, start_pos, use_prefill_attn_mma, use_f16_prefill, tree_a) != 0) return -1;
         }
@@ -2043,9 +2003,9 @@ fn runForwardImpl(
         mtl.dmlx_mtl_enc_barrier(enc.?);
 
         const slot_a: i32 = if (pair_n_b > 0) 0 else eng.active_slot;
-        encodeGpuCommitSlot(enc.?, &ec, eng, slot_a, start_pos, 0, 0);
+        encodeGpuCommitSlot(enc.?, eng, slot_a, start_pos, 0, 0);
         if (pair_n_b > 0) {
-            encodeGpuCommitSlot(enc.?, &ec, eng, 1, pair_pos_b, 16 * @sizeOf(i32), 2 * @sizeOf(u32));
+            encodeGpuCommitSlot(enc.?, eng, 1, pair_pos_b, 16 * @sizeOf(i32), 2 * @sizeOf(u32));
         }
     }
 
@@ -2394,84 +2354,67 @@ pub export fn muse_glimmer_native_create(desc_opt: ?*const c_api.MuseModelDesc) 
     };
 
     const tag: [*:0]const u8 = "muse_glimmer_native";
-    eng.pso_embed_f32 = shim.makePso(dev_nn, lib, "muse_embed_rms_f32", tag);
-    eng.pso_embed_bf16 = shim.makePso(dev_nn, lib, "muse_embed_rms_bf16", tag);
-    eng.pso_embed_q4 = shim.makePso(dev_nn, lib, "muse_embed_rms_q4", tag);
-    eng.pso_centered_rms = shim.makePso(dev_nn, lib, "muse_centered_rms_norm", tag);
-    eng.pso_post_add_next_norm = shim.makePso(dev_nn, lib, "muse_post_norm_add_next_norm", tag);
-    eng.pso_ane_join_post_next = shim.makePso(dev_nn, lib, "muse_ane_join_post_ffn_add_next_norm", tag);
-    eng.pso_f32_matvec = shim.makePso(dev_nn, lib, "muse_f32_matvec", tag);
-    eng.pso_bf16_gemv = shim.makePso(dev_nn, lib, "muse_bf16_gemv", tag);
-    eng.pso_bf16_qkvg_gemv = shim.makePso(dev_nn, lib, "muse_bf16_qkvg_gemv", tag);
-    eng.pso_bf16_gate_up_swiglu = shim.makePso(dev_nn, lib, "muse_bf16_gate_up_swiglu_gemv", tag);
-    eng.pso_bf16_mma_sg4 = shim.makePso(dev_nn, lib, "muse_bf16_mma_sg4", tag);
-    eng.pso_q4_gemv_bf16 = shim.makePso(dev_nn, lib, "muse_q4_gemv_bf16", tag);
-    eng.pso_q3_gemv = shim.makePso(dev_nn, lib, "muse_q3_gemv", tag);
-    eng.pso_q3_mma_sg4 = shim.makePso(dev_nn, lib, "muse_q3_mma_sg4", tag);
-    eng.pso_q4_qkvg_gemv = shim.makePso(dev_nn, lib, "muse_q4_qkvg_gemv", tag);
-    eng.pso_q4_g64_u4_m8_qkvg_f16 = shim.makePso(dev_nn, lib, "muse_q4_g64_u4_m8_qkvg_f16", tag);
-    eng.pso_q4_gate_up_swiglu = shim.makePso(dev_nn, lib, "muse_q4_gate_up_swiglu_gemv", tag);
-    eng.pso_q4_mma_sg4 = shim.makePso(dev_nn, lib, "muse_q4_mma_sg4", tag);
-    eng.pso_q4_mma_bn32_sg8 = shim.makePso(dev_nn, lib, "muse_q4_mma_bn32_sg8", tag);
-    eng.pso_q4_mma_bn32_sg8_k6656 = shim.makePso(dev_nn, lib, "muse_q4_mma_bn32_sg8_k6656", tag);
-    eng.pso_q4_mma_bn32_sg8_k6656_argmax = shim.makePso(dev_nn, lib, "muse_q4_mma_bn32_sg8_k6656_argmax", tag);
-    eng.pso_q4_mma_bn32_sg8_k19968 = shim.makePso(dev_nn, lib, "muse_q4_mma_bn32_sg8_k19968", tag);
-    eng.pso_q4_mma_bn32_sg8_k4096 = shim.makePso(dev_nn, lib, "muse_q4_mma_bn32_sg8_k4096", tag);
-    eng.pso_q4_mma_bn32_m16_k6656 = shim.makePso(dev_nn, lib, "muse_q4_mma_bn32_m16_k6656", tag);
-    eng.pso_q4_mma_bn32_m16_k6656_argmax = shim.makePso(dev_nn, lib, "muse_q4_mma_bn32_m16_k6656_argmax", tag);
-    eng.pso_q4_mma_bn32_m16_k19968 = shim.makePso(dev_nn, lib, "muse_q4_mma_bn32_m16_k19968", tag);
-    eng.pso_q4_mma_bn32_m16_k4096 = shim.makePso(dev_nn, lib, "muse_q4_mma_bn32_m16_k4096", tag);
-    eng.pso_qk_rope_kv_bf16 = shim.makePso(dev_nn, lib, "muse_qk_norm_rope_kv_bf16", tag);
-    eng.pso_qk_rope_kv_q4 = shim.makePso(dev_nn, lib, "muse_qk_norm_rope_kv_q4_gs32", tag);
-    eng.pso_qk_rope_only = shim.makePso(dev_nn, lib, "muse_qk_norm_rope_only", tag);
     eng.kv_psos = kv_mod.KvPipelines.init(dev_nn, lib, tag) catch {
         eng.deinit();
         std.heap.c_allocator.destroy(eng);
         return null;
     };
-    eng.pso_sdpa_single_gate_bf16_hd128 = shim.makePso(dev_nn, lib, "muse_sdpa_single_gate_bf16_hd128", tag);
-    eng.pso_sdpa_single_gate_q8_hd128 = shim.makePso(dev_nn, lib, "muse_sdpa_single_gate_q8_hd128", tag);
-    eng.pso_sdpa_split_tree_bf16_hd128 = shim.makePso(dev_nn, lib, "muse_sdpa_split_tree_bf16_hd128", tag);
-    eng.pso_sdpa_split_tree_q8_hd128 = shim.makePso(dev_nn, lib, "muse_sdpa_split_tree_q8_hd128", tag);
-    eng.pso_flash_merge_gate = shim.makePso(dev_nn, lib, "muse_flash_decode_merge_gate", tag);
-    eng.pso_swiglu = shim.makePso(dev_nn, lib, "muse_swiglu", tag);
-    eng.pso_logit_tail = shim.makePso(dev_nn, lib, "muse_logit_tail", tag);
-    eng.pso_copy_tap = shim.makePso(dev_nn, lib, "muse_copy_tap", tag);
-    eng.pso_copy_tap_bf16 = shim.makePso(dev_nn, lib, "muse_copy_tap_bf16", tag);
-    eng.pso_argmax_part = shim.makePso(dev_nn, lib, "dmlx_argmax_part_f32", tag);
-    eng.pso_argmax_reduce = shim.makePso(dev_nn, lib, "dmlx_argmax_reduce", tag);
-    eng.pso_argmax_reduce_n = shim.makePso(dev_nn, lib, "muse_argmax_reduce_n", tag);
-    eng.pso_sample_part = shim.makePso(dev_nn, lib, "dmlx_sample_topk_part_f32", tag);
-    eng.pso_sample_reduce_single = shim.makePso(dev_nn, lib, "dmlx_sample_topk_reduce_single", tag);
-    eng.pso_sample_reduce_single_reject = shim.makePso(dev_nn, lib, "dmlx_sample_topk_reduce_single_reject", tag);
-    eng.pso_sample_reduce_dual = shim.makePso(dev_nn, lib, "dmlx_sample_topk_reduce_dual", tag);
-    eng.pso_sample_reduce_batch = shim.makePso(dev_nn, lib, "dmlx_sample_topk_reduce_batch", tag);
-    eng.pso_tree_accept_batch = shim.makePso(dev_nn, lib, "dmlx_tree_accept_batch_gpu", tag);
-    eng.pso_kv_compact_bf16 = shim.makePso(dev_nn, lib, "muse_kv_compact_bf16", tag);
-    eng.pso_kv_compact_q8 = shim.makePso(dev_nn, lib, "muse_kv_compact_q8_gs32", tag);
-    eng.pso_kv_compact_bf16_gpu = shim.makePso(dev_nn, lib, "muse_kv_compact_bf16_gpu", tag);
-    eng.pso_kv_compact_q8_gpu = shim.makePso(dev_nn, lib, "muse_kv_compact_q8_gs32_gpu", tag);
+    const muse_psos = [_]vc.PsoSpec{
+        .{ .field = "pso_embed_f32", .kernel = "muse_embed_rms_f32" },
+        .{ .field = "pso_embed_bf16", .kernel = "muse_embed_rms_bf16" },
+        .{ .field = "pso_embed_q4", .kernel = "muse_embed_rms_q4" },
+        .{ .field = "pso_centered_rms", .kernel = "muse_centered_rms_norm" },
+        .{ .field = "pso_post_add_next_norm", .kernel = "muse_post_norm_add_next_norm" },
+        .{ .field = "pso_ane_join_post_next", .kernel = "muse_ane_join_post_ffn_add_next_norm" },
+        .{ .field = "pso_f32_matvec", .kernel = "muse_f32_matvec" },
+        .{ .field = "pso_bf16_gemv", .kernel = "muse_bf16_gemv" },
+        .{ .field = "pso_bf16_qkvg_gemv", .kernel = "muse_bf16_qkvg_gemv" },
+        .{ .field = "pso_bf16_gate_up_swiglu", .kernel = "muse_bf16_gate_up_swiglu_gemv" },
+        .{ .field = "pso_bf16_mma_sg4", .kernel = "muse_bf16_mma_sg4" },
+        .{ .field = "pso_q4_gemv_bf16", .kernel = "muse_q4_gemv_bf16" },
+        .{ .field = "pso_q3_gemv", .kernel = "muse_q3_gemv" },
+        .{ .field = "pso_q3_mma_sg4", .kernel = "muse_q3_mma_sg4" },
+        .{ .field = "pso_q4_qkvg_gemv", .kernel = "muse_q4_qkvg_gemv" },
+        .{ .field = "pso_q4_g64_u4_m8_qkvg_f16", .kernel = "muse_q4_g64_u4_m8_qkvg_f16" },
+        .{ .field = "pso_q4_gate_up_swiglu", .kernel = "muse_q4_gate_up_swiglu_gemv" },
+        .{ .field = "pso_q4_mma_sg4", .kernel = "muse_q4_mma_sg4" },
+        .{ .field = "pso_q4_mma_bn32_sg8", .kernel = "muse_q4_mma_bn32_sg8" },
+        .{ .field = "pso_q4_mma_bn32_sg8_k6656", .kernel = "muse_q4_mma_bn32_sg8_k6656" },
+        .{ .field = "pso_q4_mma_bn32_sg8_k6656_argmax", .kernel = "muse_q4_mma_bn32_sg8_k6656_argmax" },
+        .{ .field = "pso_q4_mma_bn32_sg8_k19968", .kernel = "muse_q4_mma_bn32_sg8_k19968" },
+        .{ .field = "pso_q4_mma_bn32_sg8_k4096", .kernel = "muse_q4_mma_bn32_sg8_k4096" },
+        .{ .field = "pso_q4_mma_bn32_m16_k6656", .kernel = "muse_q4_mma_bn32_m16_k6656", .required = false },
+        .{ .field = "pso_q4_mma_bn32_m16_k6656_argmax", .kernel = "muse_q4_mma_bn32_m16_k6656_argmax", .required = false },
+        .{ .field = "pso_q4_mma_bn32_m16_k19968", .kernel = "muse_q4_mma_bn32_m16_k19968", .required = false },
+        .{ .field = "pso_q4_mma_bn32_m16_k4096", .kernel = "muse_q4_mma_bn32_m16_k4096", .required = false },
+        .{ .field = "pso_qk_rope_kv_bf16", .kernel = "muse_qk_norm_rope_kv_bf16" },
+        .{ .field = "pso_qk_rope_kv_q4", .kernel = "muse_qk_norm_rope_kv_q4_gs32" },
+        .{ .field = "pso_qk_rope_only", .kernel = "muse_qk_norm_rope_only" },
+        .{ .field = "pso_sdpa_single_gate_bf16_hd128", .kernel = "muse_sdpa_single_gate_bf16_hd128" },
+        .{ .field = "pso_sdpa_single_gate_q8_hd128", .kernel = "muse_sdpa_single_gate_q8_hd128" },
+        .{ .field = "pso_sdpa_split_tree_bf16_hd128", .kernel = "muse_sdpa_split_tree_bf16_hd128", .required = false },
+        .{ .field = "pso_sdpa_split_tree_q8_hd128", .kernel = "muse_sdpa_split_tree_q8_hd128", .required = false },
+        .{ .field = "pso_flash_merge_gate", .kernel = "muse_flash_decode_merge_gate" },
+        .{ .field = "pso_swiglu", .kernel = "muse_swiglu" },
+        .{ .field = "pso_logit_tail", .kernel = "muse_logit_tail" },
+        .{ .field = "pso_copy_tap", .kernel = "muse_copy_tap" },
+        .{ .field = "pso_copy_tap_bf16", .kernel = "muse_copy_tap_bf16" },
+        .{ .field = "pso_argmax_part", .kernel = "dmlx_argmax_part_f32" },
+        .{ .field = "pso_argmax_reduce", .kernel = "dmlx_argmax_reduce" },
+        .{ .field = "pso_argmax_reduce_n", .kernel = "muse_argmax_reduce_n" },
+        .{ .field = "pso_sample_part", .kernel = "dmlx_sample_topk_part_f32" },
+        .{ .field = "pso_sample_reduce_single", .kernel = "dmlx_sample_topk_reduce_single" },
+        .{ .field = "pso_sample_reduce_single_reject", .kernel = "dmlx_sample_topk_reduce_single_reject", .required = false },
+        .{ .field = "pso_sample_reduce_dual", .kernel = "dmlx_sample_topk_reduce_dual" },
+        .{ .field = "pso_sample_reduce_batch", .kernel = "dmlx_sample_topk_reduce_batch" },
+        .{ .field = "pso_tree_accept_batch", .kernel = "dmlx_tree_accept_batch_gpu" },
+        .{ .field = "pso_kv_compact_bf16", .kernel = "muse_kv_compact_bf16" },
+        .{ .field = "pso_kv_compact_q8", .kernel = "muse_kv_compact_q8_gs32" },
+        .{ .field = "pso_kv_compact_bf16_gpu", .kernel = "muse_kv_compact_bf16_gpu" },
+        .{ .field = "pso_kv_compact_q8_gpu", .kernel = "muse_kv_compact_q8_gs32_gpu" },
+    };
     eng.lmhead = lmhead_mod.dmlx_lmhead_create_with_device(dev_nn);
-
-    if (eng.pso_embed_f32 == null or eng.pso_embed_bf16 == null or eng.pso_embed_q4 == null or
-        eng.pso_centered_rms == null or eng.pso_post_add_next_norm == null or eng.pso_ane_join_post_next == null or
-        eng.pso_f32_matvec == null or eng.pso_bf16_gemv == null or eng.pso_bf16_qkvg_gemv == null or
-        eng.pso_bf16_gate_up_swiglu == null or eng.pso_bf16_mma_sg4 == null or
-        eng.pso_q4_gemv_bf16 == null or eng.pso_q3_gemv == null or eng.pso_q3_mma_sg4 == null or
-        eng.pso_q4_qkvg_gemv == null or eng.pso_q4_g64_u4_m8_qkvg_f16 == null or
-        eng.pso_q4_gate_up_swiglu == null or eng.pso_q4_mma_sg4 == null or eng.pso_q4_mma_bn32_sg8 == null or
-        eng.pso_q4_mma_bn32_sg8_k6656 == null or eng.pso_q4_mma_bn32_sg8_k6656_argmax == null or
-        eng.pso_q4_mma_bn32_sg8_k19968 == null or eng.pso_q4_mma_bn32_sg8_k4096 == null or
-        eng.pso_qk_rope_kv_bf16 == null or eng.pso_qk_rope_kv_q4 == null or eng.pso_qk_rope_only == null or
-        eng.pso_sdpa_single_gate_bf16_hd128 == null or eng.pso_sdpa_single_gate_q8_hd128 == null or
-        eng.pso_flash_merge_gate == null or eng.pso_swiglu == null or eng.pso_logit_tail == null or
-        eng.pso_copy_tap == null or eng.pso_copy_tap_bf16 == null or
-        eng.pso_argmax_part == null or eng.pso_argmax_reduce == null or eng.pso_argmax_reduce_n == null or
-        eng.pso_sample_part == null or eng.pso_sample_reduce_single == null or eng.pso_sample_reduce_dual == null or
-        eng.pso_sample_reduce_batch == null or eng.pso_tree_accept_batch == null or
-        eng.pso_kv_compact_bf16 == null or eng.pso_kv_compact_q8 == null or
-        eng.pso_kv_compact_bf16_gpu == null or eng.pso_kv_compact_q8_gpu == null)
-    {
+    if (!vc.loadPsoTable(dev_nn, lib, eng, &muse_psos, tag)) {
         eng.deinit();
         std.heap.c_allocator.destroy(eng);
         return null;
@@ -3038,35 +2981,50 @@ pub export fn muse_glimmer_native_commit_tree_slot(
         mtl.dmlx_mtl_release(cb);
         return -1;
     };
-    var ec = shim.EncoderCache{};
-    var cp = MuseKvCompactParamsHost{
+    var base_cp = MuseKvCompactParamsHost{
         .start_pos = start_pos,
         .head_dim = eng.head_dim,
         .acc_len = acc_len,
     };
-    for (0..alu) |i| cp.path[i] = accepted_path[i];
+    for (0..alu) |i| base_cp.path[i] = accepted_path[i];
     const nkv: u32 = @intCast(eng.num_kv_heads);
     const su: usize = @intCast(slot);
 
-    for (eng.layers) |*lb| {
-        const kv = &lb.kv_slot[su];
-        cp.kv_cap = kv.kv_cap;
-        cp.is_sliding = lb.is_sliding;
-        if (kv.format == .bf16) {
-            ec.setPso(enc, eng.pso_kv_compact_bf16);
-            ec.setBuf(enc, kv.k_data, 0, 0);
-            ec.setBuf(enc, kv.v_data, 0, 1);
-            ec.setBytes(enc, &cp, @sizeOf(MuseKvCompactParamsHost), 2);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, nkv, 1, 1, 128, 1, 1);
-        } else if (kv.format == .q8_gs32) {
-            ec.setPso(enc, eng.pso_kv_compact_q8);
-            ec.setBuf(enc, kv.k_data, 0, 0);
-            ec.setBuf(enc, kv.k_meta, 0, 1);
-            ec.setBuf(enc, kv.v_data, 0, 2);
-            ec.setBuf(enc, kv.v_meta, 0, 3);
-            ec.setBytes(enc, &cp, @sizeOf(MuseKvCompactParamsHost), 4);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, nkv, 1, 1, 128, 1, 1);
+    var li: usize = 0;
+    while (li < eng.layers.len) {
+        const chunk = @min(eng.layers.len - li, 64);
+        var params_arr: [64]MuseKvCompactParamsHost = undefined;
+        var dispatches: [64]shim.Dispatch = undefined;
+        var n_disp: usize = 0;
+        for (0..chunk) |bi| {
+            const lb = &eng.layers[li + bi];
+            const kv = &lb.kv_slot[su];
+            if (kv.format != .bf16 and kv.format != .q8_gs32) continue;
+            params_arr[n_disp] = base_cp;
+            params_arr[n_disp].kv_cap = kv.kv_cap;
+            params_arr[n_disp].is_sliding = lb.is_sliding;
+            var d = shim.Dispatch{
+                .grid = .{ nkv, 1, 1 },
+                .tg = .{ 128, 1, 1 },
+            };
+            if (kv.format == .bf16) {
+                d.pso = eng.pso_kv_compact_bf16;
+                d.setBuf(0, kv.k_data, 0);
+                d.setBuf(1, kv.v_data, 0);
+                d.setBytes(2, &params_arr[n_disp]);
+            } else {
+                d.pso = eng.pso_kv_compact_q8;
+                d.setBuf(0, kv.k_data, 0);
+                d.setBuf(1, kv.k_meta, 0);
+                d.setBuf(2, kv.v_data, 0);
+                d.setBuf(3, kv.v_meta, 0);
+                d.setBytes(4, &params_arr[n_disp]);
+            }
+            dispatches[n_disp] = d;
+            n_disp += 1;
         }
+        if (n_disp > 0) shim.dispatchBatch(enc, dispatches[0..n_disp]);
+        li += chunk;
     }
     mtl.dmlx_mtl_enc_end(enc);
     mtl.dmlx_mtl_release(enc);

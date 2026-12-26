@@ -16,6 +16,7 @@ const runtime_config = @import("../../runtime_config.zig");
 const native_df2 = @import("../qwen4/native_dflash2.zig");
 const native_spec = @import("../common/native_speculative.zig");
 const draft_tree = @import("../common/draft_tree.zig");
+const nw = @import("../common/native_weights.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
 const generation = @import("../../generation.zig");
 const expert_residency = @import("../common/expert_residency.zig");
@@ -2042,23 +2043,14 @@ pub const Inkling2NativeRunner = struct {
         for (0..B) |i| {
             const sL = slot_L[i];
             const roff = row_offs[i];
-            var acc: usize = 0;
-            var cur: usize = 0;
-            while (acc < sL) {
-                local_paths[i][acc] = @intCast(cur);
-                global_paths[i][acc] = @intCast(roff + cur);
-                const pred: u32 = @intCast(@max(vout.argmax_ids[roff + cur], 0));
-                out_tokens[i][acc] = pred;
-                acc += 1;
-                var next_row: ?usize = null;
-                for (cur + 1..sL) |r| {
-                    if (pars[i][r] == @as(i32, @intCast(cur)) and vids[i][r] == pred) {
-                        next_row = r;
-                        break;
-                    }
-                }
-                cur = next_row orelse break;
-            }
+            const acc = native_spec.NativeSpecPlanner.walkGreedyTree(
+                vids[i][0..sL],
+                pars[i][0..sL],
+                vout.argmax_ids[roff .. roff + sL],
+                &local_paths[i],
+                &out_tokens[i],
+            );
+            for (0..acc) |k| global_paths[i][k] = @intCast(roff + @as(usize, @intCast(local_paths[i][k])));
             acc_lens[i] = acc;
             out_counts[i] = acc;
             cslots[i] = .{
@@ -2088,33 +2080,11 @@ pub const Inkling2NativeRunner = struct {
     }
 };
 
-fn loadRawBuf(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, name: []const u8) !Buf {
-    const info = idx.get(name) orelse return error.MissingTensor;
-    const nb: usize = @intCast(info.data_len);
-    var buf = try rt.allocBuf(nb, false);
-    errdefer rt.freeBuf(&buf);
-    try idx.preadInto(pool, name, @as([*]u8, @ptrCast(buf.ptr().?))[0..nb]);
-    return buf;
-}
+const loadRawBuf = nw.loadRawBuf;
+const loadF32Buf = nw.loadF32Buf;
 
 fn loadQ4Buf(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, stem: []const u8, k: i32, n: i32) !NativeQ4 {
-    var b: [256]u8 = undefined;
-    var q: NativeQ4 = .{ .k = k, .n = n };
-    errdefer q.deinit(rt);
-    q.w = try loadRawBuf(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.weight", .{stem}));
-    q.scales = try loadRawBuf(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.scales", .{stem}));
-    q.biases = try loadRawBuf(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.biases", .{stem}));
-    return q;
-}
-
-fn loadF32Buf(alloc: std.mem.Allocator, rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, name: []const u8) !Buf {
-    const info = idx.get(name) orelse return error.MissingTensor;
-    const nelem: usize = @intCast(info.n_elems);
-    var buf = try rt.allocBuf(nelem * 4, false);
-    errdefer rt.freeBuf(&buf);
-    const dst: [*]f32 = @ptrCast(@alignCast(buf.ptr().?));
-    try idx.loadAsF32Into(pool, name, dst[0..nelem], alloc);
-    return buf;
+    return nw.loadRawQ4(NativeQ4, rt, idx, pool, stem, k, n);
 }
 
 fn loadExperts(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, stem: []const u8, num_experts: i32, k: i32, n: i32) !NativeExperts {
@@ -2237,84 +2207,5 @@ fn loadEmbedBf16(
     vocab: u32,
     hidden: u32,
 ) !Buf {
-    var b: [256]u8 = undefined;
-    const w_name = try std.fmt.bufPrint(&b, "{s}.weight", .{stem});
-    const w_info = idx.get(w_name) orelse return error.MissingTensor;
-    var s_buf: [256]u8 = undefined;
-    const s_name = try std.fmt.bufPrint(&s_buf, "{s}.scales", .{stem});
-    if (idx.get(s_name) == null) return loadRawBuf(rt, idx, pool, w_name);
-
-    var b_buf: [256]u8 = undefined;
-    const b_name = try std.fmt.bufPrint(&b_buf, "{s}.biases", .{stem});
-    const s_info = idx.get(s_name).?;
-    const b_info = idx.get(b_name) orelse return error.MissingTensor;
-
-    const w_raw = try alloc.alloc(u8, @intCast(w_info.data_len));
-    defer alloc.free(w_raw);
-    const s_raw = try alloc.alloc(u8, @intCast(s_info.data_len));
-    defer alloc.free(s_raw);
-    const b_raw = try alloc.alloc(u8, @intCast(b_info.data_len));
-    defer alloc.free(b_raw);
-    try idx.preadInto(pool, w_name, w_raw);
-    try idx.preadInto(pool, s_name, s_raw);
-    try idx.preadInto(pool, b_name, b_raw);
-
-    const v_u: usize = @intCast(vocab);
-    const h_u: usize = @intCast(hidden);
-    var out = try rt.allocBuf(v_u * h_u * 2, false);
-    errdefer rt.freeBuf(&out);
-
-    const w_u32: [*]const u32 = @ptrCast(@alignCast(w_raw.ptr));
-    const s_u16: [*]const u16 = @ptrCast(@alignCast(s_raw.ptr));
-    const b_u16: [*]const u16 = @ptrCast(@alignCast(b_raw.ptr));
-    const dst_u16: [*]u16 = @ptrCast(@alignCast(out.ptr().?));
-
-    const n_workers: usize = 4;
-    const DeqCtx = struct {
-        w: [*]const u32,
-        s: [*]const u16,
-        b: [*]const u16,
-        dst: [*]u16,
-        h: usize,
-        start: usize,
-        end: usize,
-        fn run(ctx: *@This()) void {
-            const groups = ctx.h / 64;
-            const row_words = ctx.h / 8;
-            for (ctx.start..ctx.end) |row| {
-                const wr = ctx.w + row * row_words;
-                const sr = ctx.s + row * groups;
-                const br = ctx.b + row * groups;
-                const dr = ctx.dst + row * ctx.h;
-                for (0..groups) |g| {
-                    const sc: f32 = @bitCast(@as(u32, sr[g]) << 16);
-                    const bi: f32 = @bitCast(@as(u32, br[g]) << 16);
-                    for (0..8) |wi| {
-                        const word = wr[g * 8 + wi];
-                        inline for (0..8) |nib| {
-                            const q: f32 = @floatFromInt((word >> @intCast(nib * 4)) & 0xF);
-                            const f: f32 = q * sc + bi;
-                            const bits: u32 = @bitCast(f);
-                            const rne: u32 = bits +% 0x7FFF +% ((bits >> 16) & 1);
-                            dr[g * 64 + wi * 8 + nib] = @truncate(rne >> 16);
-                        }
-                    }
-                }
-            }
-        }
-    };
-    var ctxs: [n_workers]DeqCtx = undefined;
-    var threads: [n_workers]?std.Thread = .{null} ** n_workers;
-    const stride = (v_u + n_workers - 1) / n_workers;
-    for (0..n_workers) |wi| {
-        const st_r = @min(wi * stride, v_u);
-        const en_r = @min(st_r + stride, v_u);
-        ctxs[wi] = .{ .w = w_u32, .s = s_u16, .b = b_u16, .dst = dst_u16, .h = h_u, .start = st_r, .end = en_r };
-        if (wi > 0 and st_r < en_r) threads[wi] = std.Thread.spawn(.{}, DeqCtx.run, .{&ctxs[wi]}) catch null;
-    }
-    DeqCtx.run(&ctxs[0]);
-    for (1..n_workers) |wi| {
-        if (threads[wi]) |t| t.join() else if (ctxs[wi].start < ctxs[wi].end) DeqCtx.run(&ctxs[wi]);
-    }
-    return out;
+    return nw.loadEmbedBf16(alloc, rt, idx, pool, stem, vocab, hidden, true);
 }

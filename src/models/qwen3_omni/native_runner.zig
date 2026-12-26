@@ -12,6 +12,7 @@ const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
 const omni_nv = @import("../../metal_infer/qwen3_omni_verify.zig");
 const native_spec = @import("../common/native_speculative.zig");
+const nw = @import("../common/native_weights.zig");
 const expert_residency = @import("../common/expert_residency.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
 const generation = @import("../../generation.zig");
@@ -1175,23 +1176,10 @@ pub const Qwen3OmniNativeRunner = struct {
     }
 };
 
-fn loadRawBuf(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, name: []const u8) !Buf {
-    const info = idx.get(name) orelse return error.MissingTensor;
-    const nb: usize = @intCast(info.data_len);
-    var buf = try rt.allocBuf(nb, false);
-    errdefer rt.freeBuf(&buf);
-    try idx.preadInto(pool, name, @as([*]u8, @ptrCast(buf.ptr().?))[0..nb]);
-    return buf;
-}
+const loadRawBuf = nw.loadRawBuf;
 
 fn loadQ4Buf(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, stem: []const u8, k: i32, n: i32) !NativeQ4 {
-    var b: [256]u8 = undefined;
-    var q: NativeQ4 = .{ .k = k, .n = n };
-    errdefer q.deinit(rt);
-    q.w = try loadRawBuf(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.weight", .{stem}));
-    q.scales = try loadRawBuf(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.scales", .{stem}));
-    q.biases = try loadRawBuf(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.biases", .{stem}));
-    return q;
+    return nw.loadRawQ4(NativeQ4, rt, idx, pool, stem, k, n);
 }
 
 fn loadConcatQ4(
@@ -1203,28 +1191,7 @@ fn loadConcatQ4(
     k: i32,
     n: i32,
 ) !NativeQ4 {
-    var names_buf: [parts.len][256]u8 = undefined;
-    var names: [parts.len][]const u8 = undefined;
-    var q: NativeQ4 = .{ .k = k, .n = n };
-    errdefer q.deinit(rt);
-    inline for (.{ "weight", "scales", "biases" }, 0..) |field, fi| {
-        var total: usize = 0;
-        inline for (parts, 0..) |part, i| {
-            names[i] = try std.fmt.bufPrint(&names_buf[i], "{s}.{s}.{s}", .{ base, part, field });
-            const info = idx.get(names[i]) orelse return error.MissingTensor;
-            total += @intCast(info.data_len);
-        }
-        var buf = try rt.allocBuf(total, false);
-        errdefer rt.freeBuf(&buf);
-        try idx.loadConcatAxis0Into(pool, &names, @as([*]u8, @ptrCast(buf.ptr().?))[0..total]);
-        switch (fi) {
-            0 => q.w = buf,
-            1 => q.scales = buf,
-            2 => q.biases = buf,
-            else => unreachable,
-        }
-    }
-    return q;
+    return nw.loadConcatQ4(NativeQ4, rt, idx, pool, base, parts, k, n);
 }
 
 /// Interleaves per-expert gate_proj [E, I, ...] and up_proj [E, I, ...] along axis 1 into [E, 2*I, ...].
@@ -1238,40 +1205,7 @@ fn loadSwitchGateUp(
     inter: i32,
     k: i32,
 ) !NativeQ4 {
-    var q: NativeQ4 = .{ .k = k, .n = inter * 2 };
-    errdefer q.deinit(rt);
-    var gb: [256]u8 = undefined;
-    var ub: [256]u8 = undefined;
-    inline for (.{ "weight", "scales", "biases" }, 0..) |field, fi| {
-        const g_name = try std.fmt.bufPrint(&gb, "{s}.mlp.switch_mlp.gate_proj.{s}", .{ base, field });
-        const u_name = try std.fmt.bufPrint(&ub, "{s}.mlp.switch_mlp.up_proj.{s}", .{ base, field });
-        const gi = idx.get(g_name) orelse return error.MissingTensor;
-        const ui = idx.get(u_name) orelse return error.MissingTensor;
-        const g_len: usize = @intCast(gi.data_len);
-        const u_len: usize = @intCast(ui.data_len);
-        const g_tmp = try alloc.alloc(u8, g_len);
-        defer alloc.free(g_tmp);
-        const u_tmp = try alloc.alloc(u8, u_len);
-        defer alloc.free(u_tmp);
-        try idx.preadInto(pool, g_name, g_tmp);
-        try idx.preadInto(pool, u_name, u_tmp);
-
-        var buf = try rt.allocBuf(g_len + u_len, false);
-        errdefer rt.freeBuf(&buf);
-        const dst: [*]u8 = @ptrCast(buf.ptr().?);
-        const e_g = g_len / num_experts;
-        const e_u = u_len / num_experts;
-        const e_tot = e_g + e_u;
-        for (0..num_experts) |e| {
-            @memcpy(dst[e * e_tot .. e * e_tot + e_g], g_tmp[e * e_g .. (e + 1) * e_g]);
-            @memcpy(dst[e * e_tot + e_g .. (e + 1) * e_tot], u_tmp[e * e_u .. (e + 1) * e_u]);
-        }
-        switch (fi) {
-            0 => q.w = buf,
-            1 => q.scales = buf,
-            2 => q.biases = buf,
-            else => unreachable,
-        }
-    }
-    return q;
+    var pb: [288]u8 = undefined;
+    const pfx = try std.fmt.bufPrint(&pb, "{s}.mlp.switch_mlp", .{base});
+    return nw.loadSwitchGateUp(NativeQ4, alloc, rt, idx, pool, pfx, num_experts, inter, k);
 }

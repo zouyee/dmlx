@@ -11,6 +11,7 @@
 const std = @import("std");
 const rt_mod = @import("metal_runtime.zig");
 const shim = @import("metal_shim.zig");
+const vc = @import("verify_common.zig");
 const shaders = @import("shaders.zig");
 const cpu_sme = @import("cpu_sme.zig");
 const runtime_config = @import("../runtime_config.zig");
@@ -160,69 +161,7 @@ const DmlxPrefillGemmImpl = struct {
 
     fn deinit(self: *DmlxPrefillGemmImpl) void {
         for (&self.splitk_bufs) |*b| shim.release(b);
-        shim.release(&self.pso_gather_gated_q4_g64_mpp);
-        shim.release(&self.pso_gather_q4_g64_mpp);
-        shim.release(&self.pso_geglu_q4_g64_sg4_mpp_bf16);
-        shim.release(&self.pso_geglu_q4_g64_sg4_mpp_f16);
-        shim.release(&self.pso_swiglu_q4_g64_sg4_mpp_bf16);
-        shim.release(&self.pso_swiglu_q4_g64_sg4_mpp_f16);
-        shim.release(&self.pso_splitk_reduce);
-        shim.release(&self.pso_q4_g64_mpp_splitk_bf16);
-        shim.release(&self.pso_q4_g64_mpp_splitk_f16);
-        shim.release(&self.pso_q4_gs128_u4_m16_bf16);
-        shim.release(&self.pso_q4_gs128_u4_m16_f16);
-        shim.release(&self.pso_q4_gs128_u4_m8_bf16);
-        shim.release(&self.pso_q4_gs128_u4_m8_f16);
-        shim.release(&self.pso_q4_gs32_u4_m16_bf16);
-        shim.release(&self.pso_q4_gs32_u4_m16_f16);
-        shim.release(&self.pso_q4_gs32_u4_m8_bf16);
-        shim.release(&self.pso_q4_gs32_u4_m8_f16);
-        shim.release(&self.pso_gather_q4_g64);
-        shim.release(&self.pso_hc_up_mix_q4_g64_mpp);
-        shim.release(&self.pso_q4_g64_sg4_64x64_bf16);
-        shim.release(&self.pso_q4_g64_sg4_64x64_f16);
-        shim.release(&self.pso_q4_g64_sg2_64x32_f16);
-        shim.release(&self.pso_q4_g64_sg2_64x32_bf16);
-        shim.release(&self.pso_q4_g64_sg2_48x32_bf16);
-        shim.release(&self.pso_q4_g64_bf16_mpp_m48);
-        shim.release(&self.pso_q4_g64_bf16_mpp_m32);
-        shim.release(&self.pso_q4_g64_bf16_mpp_m16);
-        shim.release(&self.pso_q4_g64_f16_mpp_m48);
-        shim.release(&self.pso_q4_g64_f16_mpp_m32);
-        shim.release(&self.pso_q4_g64_f16_mpp_m16);
-        shim.release(&self.pso_bf16_mpp_bf16);
-        shim.release(&self.pso_bf16_mpp_f32);
-        shim.release(&self.pso_bf16);
-        shim.release(&self.pso_geglu_q4_g64_u4_m16_wk6_bf16);
-        shim.release(&self.pso_geglu_q4_g64_u4_m16_wk6_f16);
-        shim.release(&self.pso_geglu_q4_g64_u4_m16_bf16);
-        shim.release(&self.pso_geglu_q4_g64_u4_m16_f16);
-        shim.release(&self.pso_geglu_q4_g64_u4_m8_wk6_bf16);
-        shim.release(&self.pso_geglu_q4_g64_u4_m8_wk6_f16);
-        shim.release(&self.pso_geglu_q4_g64_u4_m8_bf16);
-        shim.release(&self.pso_geglu_q4_g64_u4_m8_f16);
-        shim.release(&self.pso_swiglu_q4_g64_u4_m16_wk6_bf16);
-        shim.release(&self.pso_swiglu_q4_g64_u4_m16_wk6_f16);
-        shim.release(&self.pso_swiglu_q4_g64_u4_m16_bf16);
-        shim.release(&self.pso_swiglu_q4_g64_u4_m16_f16);
-        shim.release(&self.pso_swiglu_q4_g64_u4_m8_wk6_bf16);
-        shim.release(&self.pso_swiglu_q4_g64_u4_m8_wk6_f16);
-        shim.release(&self.pso_swiglu_q4_g64_u4_m8_bf16);
-        shim.release(&self.pso_swiglu_q4_g64_u4_m8_f16);
-        shim.release(&self.pso_q4_g64_u4_m16_wk6_bf16);
-        shim.release(&self.pso_q4_g64_u4_m16_wk6_f16);
-        shim.release(&self.pso_q4_g64_u4_m16_bf16);
-        shim.release(&self.pso_q4_g64_u4_m16_f16);
-        shim.release(&self.pso_q4_g64_u4_m8_wk6_bf16);
-        shim.release(&self.pso_q4_g64_u4_m8_wk6_f16);
-        shim.release(&self.pso_q4_g64_u4_m8_bf16);
-        shim.release(&self.pso_q4_g64_u4_m8_f16);
-        shim.release(&self.pso_q4_g64_ds_m16_bf16);
-        shim.release(&self.pso_q4_g64_ds_m16_f16);
-        shim.release(&self.pso_q4_g64_ds_m8_bf16);
-        shim.release(&self.pso_q4_g64_ds_m8_f16);
-        shim.release(&self.pso_q4_g64_f16);
-        shim.release(&self.pso_q4_g64);
+        vc.releasePrefixedFields(self, "pso_");
         shim.release(&self.queue);
         shim.release(&self.dev);
         if (self.sme_x_f32) |s| std.heap.c_allocator.free(s);
@@ -281,65 +220,49 @@ fn createGemmImpl(
         .queue = shim.retain(raw_queue),
     };
 
-    const tag = "metal_prefill_gemm";
-    g.pso_q4_g64 = shim.makePso(raw_dev, lib, "dmlx_prefill_qmm_q4_g64", tag);
-    g.pso_q4_g64_f16 = shim.makePso(raw_dev, lib, "dmlx_prefill_qmm_q4_g64_f16", tag);
-    g.pso_q4_g64_ds_m8_f16 = shim.makePso(raw_dev, lib, "dmlx_qmm_q4_g64_ds_m8_f16", tag);
-    g.pso_q4_g64_ds_m8_bf16 = shim.makePso(raw_dev, lib, "dmlx_qmm_q4_g64_ds_m8_bf16", tag);
-    g.pso_q4_g64_ds_m16_f16 = shim.makePso(raw_dev, lib, "dmlx_qmm_q4_g64_ds_m16_f16", tag);
-    g.pso_q4_g64_ds_m16_bf16 = shim.makePso(raw_dev, lib, "dmlx_qmm_q4_g64_ds_m16_bf16", tag);
-    g.pso_q4_g64_u4_m8_f16 = shim.makePso(raw_dev, lib, "dmlx_qmm_q4_g64_u4_m8_f16", tag);
-    g.pso_q4_g64_u4_m8_bf16 = shim.makePso(raw_dev, lib, "dmlx_qmm_q4_g64_u4_m8_bf16", tag);
-    g.pso_q4_g64_u4_m8_wk6_f16 = shim.makePso(raw_dev, lib, "dmlx_qmm_q4_g64_u4_m8_wk6_f16", tag);
-    g.pso_q4_g64_u4_m8_wk6_bf16 = shim.makePso(raw_dev, lib, "dmlx_qmm_q4_g64_u4_m8_wk6_bf16", tag);
-    g.pso_q4_g64_u4_m16_f16 = shim.makePso(raw_dev, lib, "dmlx_qmm_q4_g64_u4_m16_f16", tag);
-    g.pso_q4_g64_u4_m16_bf16 = shim.makePso(raw_dev, lib, "dmlx_qmm_q4_g64_u4_m16_bf16", tag);
-    g.pso_q4_g64_u4_m16_wk6_f16 = shim.makePso(raw_dev, lib, "dmlx_qmm_q4_g64_u4_m16_wk6_f16", tag);
-    g.pso_q4_g64_u4_m16_wk6_bf16 = shim.makePso(raw_dev, lib, "dmlx_qmm_q4_g64_u4_m16_wk6_bf16", tag);
-    g.pso_swiglu_q4_g64_u4_m8_f16 = shim.makePso(raw_dev, lib, "dmlx_swiglu_q4_g64_u4_m8_f16", tag);
-    g.pso_swiglu_q4_g64_u4_m8_bf16 = shim.makePso(raw_dev, lib, "dmlx_swiglu_q4_g64_u4_m8_bf16", tag);
-    g.pso_swiglu_q4_g64_u4_m8_wk6_f16 = shim.makePso(raw_dev, lib, "dmlx_swiglu_q4_g64_u4_m8_wk6_f16", tag);
-    g.pso_swiglu_q4_g64_u4_m8_wk6_bf16 = shim.makePso(raw_dev, lib, "dmlx_swiglu_q4_g64_u4_m8_wk6_bf16", tag);
-    g.pso_swiglu_q4_g64_u4_m16_f16 = shim.makePso(raw_dev, lib, "dmlx_swiglu_q4_g64_u4_m16_f16", tag);
-    g.pso_swiglu_q4_g64_u4_m16_bf16 = shim.makePso(raw_dev, lib, "dmlx_swiglu_q4_g64_u4_m16_bf16", tag);
-    g.pso_swiglu_q4_g64_u4_m16_wk6_f16 = shim.makePso(raw_dev, lib, "dmlx_swiglu_q4_g64_u4_m16_wk6_f16", tag);
-    g.pso_swiglu_q4_g64_u4_m16_wk6_bf16 = shim.makePso(raw_dev, lib, "dmlx_swiglu_q4_g64_u4_m16_wk6_bf16", tag);
-    g.pso_geglu_q4_g64_u4_m8_f16 = shim.makePso(raw_dev, lib, "dmlx_geglu_q4_g64_u4_m8_f16", tag);
-    g.pso_geglu_q4_g64_u4_m8_bf16 = shim.makePso(raw_dev, lib, "dmlx_geglu_q4_g64_u4_m8_bf16", tag);
-    g.pso_geglu_q4_g64_u4_m8_wk6_f16 = shim.makePso(raw_dev, lib, "dmlx_geglu_q4_g64_u4_m8_wk6_f16", tag);
-    g.pso_geglu_q4_g64_u4_m8_wk6_bf16 = shim.makePso(raw_dev, lib, "dmlx_geglu_q4_g64_u4_m8_wk6_bf16", tag);
-    g.pso_geglu_q4_g64_u4_m16_f16 = shim.makePso(raw_dev, lib, "dmlx_geglu_q4_g64_u4_m16_f16", tag);
-    g.pso_geglu_q4_g64_u4_m16_bf16 = shim.makePso(raw_dev, lib, "dmlx_geglu_q4_g64_u4_m16_bf16", tag);
-    g.pso_geglu_q4_g64_u4_m16_wk6_f16 = shim.makePso(raw_dev, lib, "dmlx_geglu_q4_g64_u4_m16_wk6_f16", tag);
-    g.pso_geglu_q4_g64_u4_m16_wk6_bf16 = shim.makePso(raw_dev, lib, "dmlx_geglu_q4_g64_u4_m16_wk6_bf16", tag);
-    g.pso_bf16 = shim.makePso(raw_dev, lib, "dmlx_prefill_gemm_bf16", tag);
-    g.pso_gather_q4_g64 = shim.makePso(raw_dev, lib, "dmlx_prefill_gather_qmm_q4_g64", tag);
-    g.pso_q4_gs32_u4_m8_f16 = shim.makePso(raw_dev, lib, "dmlx_qmm_q4_gs32_u4_m8_f16", tag);
-    g.pso_q4_gs32_u4_m8_bf16 = shim.makePso(raw_dev, lib, "dmlx_qmm_q4_gs32_u4_m8_bf16", tag);
-    g.pso_q4_gs32_u4_m16_f16 = shim.makePso(raw_dev, lib, "dmlx_qmm_q4_gs32_u4_m16_f16", tag);
-    g.pso_q4_gs32_u4_m16_bf16 = shim.makePso(raw_dev, lib, "dmlx_qmm_q4_gs32_u4_m16_bf16", tag);
-    g.pso_q4_gs128_u4_m8_f16 = shim.makePso(raw_dev, lib, "dmlx_qmm_q4_gs128_u4_m8_f16", tag);
-    g.pso_q4_gs128_u4_m8_bf16 = shim.makePso(raw_dev, lib, "dmlx_qmm_q4_gs128_u4_m8_bf16", tag);
-    g.pso_q4_gs128_u4_m16_f16 = shim.makePso(raw_dev, lib, "dmlx_qmm_q4_gs128_u4_m16_f16", tag);
-    g.pso_q4_gs128_u4_m16_bf16 = shim.makePso(raw_dev, lib, "dmlx_qmm_q4_gs128_u4_m16_bf16", tag);
-
-    if (g.pso_q4_g64 == null or g.pso_q4_g64_f16 == null or
-        g.pso_q4_g64_ds_m8_f16 == null or g.pso_q4_g64_ds_m8_bf16 == null or
-        g.pso_q4_g64_ds_m16_f16 == null or g.pso_q4_g64_ds_m16_bf16 == null or
-        g.pso_q4_g64_u4_m8_f16 == null or g.pso_q4_g64_u4_m8_bf16 == null or
-        g.pso_q4_g64_u4_m8_wk6_f16 == null or g.pso_q4_g64_u4_m8_wk6_bf16 == null or
-        g.pso_q4_g64_u4_m16_f16 == null or g.pso_q4_g64_u4_m16_bf16 == null or
-        g.pso_q4_g64_u4_m16_wk6_f16 == null or g.pso_q4_g64_u4_m16_wk6_bf16 == null or
-        g.pso_swiglu_q4_g64_u4_m8_f16 == null or g.pso_swiglu_q4_g64_u4_m8_bf16 == null or
-        g.pso_swiglu_q4_g64_u4_m8_wk6_f16 == null or g.pso_swiglu_q4_g64_u4_m8_wk6_bf16 == null or
-        g.pso_swiglu_q4_g64_u4_m16_f16 == null or g.pso_swiglu_q4_g64_u4_m16_bf16 == null or
-        g.pso_swiglu_q4_g64_u4_m16_wk6_f16 == null or g.pso_swiglu_q4_g64_u4_m16_wk6_bf16 == null or
-        g.pso_geglu_q4_g64_u4_m8_f16 == null or g.pso_geglu_q4_g64_u4_m8_bf16 == null or
-        g.pso_geglu_q4_g64_u4_m8_wk6_f16 == null or g.pso_geglu_q4_g64_u4_m8_wk6_bf16 == null or
-        g.pso_geglu_q4_g64_u4_m16_f16 == null or g.pso_geglu_q4_g64_u4_m16_bf16 == null or
-        g.pso_geglu_q4_g64_u4_m16_wk6_f16 == null or g.pso_geglu_q4_g64_u4_m16_wk6_bf16 == null or
-        g.pso_bf16 == null or g.pso_gather_q4_g64 == null)
-    {
+    const base_psos = [_]vc.PsoSpec{
+        .{ .field = "pso_q4_g64", .kernel = "dmlx_prefill_qmm_q4_g64" },
+        .{ .field = "pso_q4_g64_f16", .kernel = "dmlx_prefill_qmm_q4_g64_f16" },
+        .{ .field = "pso_q4_g64_ds_m8_f16", .kernel = "dmlx_qmm_q4_g64_ds_m8_f16" },
+        .{ .field = "pso_q4_g64_ds_m8_bf16", .kernel = "dmlx_qmm_q4_g64_ds_m8_bf16" },
+        .{ .field = "pso_q4_g64_ds_m16_f16", .kernel = "dmlx_qmm_q4_g64_ds_m16_f16" },
+        .{ .field = "pso_q4_g64_ds_m16_bf16", .kernel = "dmlx_qmm_q4_g64_ds_m16_bf16" },
+        .{ .field = "pso_q4_g64_u4_m8_f16", .kernel = "dmlx_qmm_q4_g64_u4_m8_f16" },
+        .{ .field = "pso_q4_g64_u4_m8_bf16", .kernel = "dmlx_qmm_q4_g64_u4_m8_bf16" },
+        .{ .field = "pso_q4_g64_u4_m8_wk6_f16", .kernel = "dmlx_qmm_q4_g64_u4_m8_wk6_f16" },
+        .{ .field = "pso_q4_g64_u4_m8_wk6_bf16", .kernel = "dmlx_qmm_q4_g64_u4_m8_wk6_bf16" },
+        .{ .field = "pso_q4_g64_u4_m16_f16", .kernel = "dmlx_qmm_q4_g64_u4_m16_f16" },
+        .{ .field = "pso_q4_g64_u4_m16_bf16", .kernel = "dmlx_qmm_q4_g64_u4_m16_bf16" },
+        .{ .field = "pso_q4_g64_u4_m16_wk6_f16", .kernel = "dmlx_qmm_q4_g64_u4_m16_wk6_f16" },
+        .{ .field = "pso_q4_g64_u4_m16_wk6_bf16", .kernel = "dmlx_qmm_q4_g64_u4_m16_wk6_bf16" },
+        .{ .field = "pso_swiglu_q4_g64_u4_m8_f16", .kernel = "dmlx_swiglu_q4_g64_u4_m8_f16" },
+        .{ .field = "pso_swiglu_q4_g64_u4_m8_bf16", .kernel = "dmlx_swiglu_q4_g64_u4_m8_bf16" },
+        .{ .field = "pso_swiglu_q4_g64_u4_m8_wk6_f16", .kernel = "dmlx_swiglu_q4_g64_u4_m8_wk6_f16" },
+        .{ .field = "pso_swiglu_q4_g64_u4_m8_wk6_bf16", .kernel = "dmlx_swiglu_q4_g64_u4_m8_wk6_bf16" },
+        .{ .field = "pso_swiglu_q4_g64_u4_m16_f16", .kernel = "dmlx_swiglu_q4_g64_u4_m16_f16" },
+        .{ .field = "pso_swiglu_q4_g64_u4_m16_bf16", .kernel = "dmlx_swiglu_q4_g64_u4_m16_bf16" },
+        .{ .field = "pso_swiglu_q4_g64_u4_m16_wk6_f16", .kernel = "dmlx_swiglu_q4_g64_u4_m16_wk6_f16" },
+        .{ .field = "pso_swiglu_q4_g64_u4_m16_wk6_bf16", .kernel = "dmlx_swiglu_q4_g64_u4_m16_wk6_bf16" },
+        .{ .field = "pso_geglu_q4_g64_u4_m8_f16", .kernel = "dmlx_geglu_q4_g64_u4_m8_f16" },
+        .{ .field = "pso_geglu_q4_g64_u4_m8_bf16", .kernel = "dmlx_geglu_q4_g64_u4_m8_bf16" },
+        .{ .field = "pso_geglu_q4_g64_u4_m8_wk6_f16", .kernel = "dmlx_geglu_q4_g64_u4_m8_wk6_f16" },
+        .{ .field = "pso_geglu_q4_g64_u4_m8_wk6_bf16", .kernel = "dmlx_geglu_q4_g64_u4_m8_wk6_bf16" },
+        .{ .field = "pso_geglu_q4_g64_u4_m16_f16", .kernel = "dmlx_geglu_q4_g64_u4_m16_f16" },
+        .{ .field = "pso_geglu_q4_g64_u4_m16_bf16", .kernel = "dmlx_geglu_q4_g64_u4_m16_bf16" },
+        .{ .field = "pso_geglu_q4_g64_u4_m16_wk6_f16", .kernel = "dmlx_geglu_q4_g64_u4_m16_wk6_f16" },
+        .{ .field = "pso_geglu_q4_g64_u4_m16_wk6_bf16", .kernel = "dmlx_geglu_q4_g64_u4_m16_wk6_bf16" },
+        .{ .field = "pso_bf16", .kernel = "dmlx_prefill_gemm_bf16" },
+        .{ .field = "pso_gather_q4_g64", .kernel = "dmlx_prefill_gather_qmm_q4_g64" },
+        .{ .field = "pso_q4_gs32_u4_m8_f16", .kernel = "dmlx_qmm_q4_gs32_u4_m8_f16", .required = false },
+        .{ .field = "pso_q4_gs32_u4_m8_bf16", .kernel = "dmlx_qmm_q4_gs32_u4_m8_bf16", .required = false },
+        .{ .field = "pso_q4_gs32_u4_m16_f16", .kernel = "dmlx_qmm_q4_gs32_u4_m16_f16", .required = false },
+        .{ .field = "pso_q4_gs32_u4_m16_bf16", .kernel = "dmlx_qmm_q4_gs32_u4_m16_bf16", .required = false },
+        .{ .field = "pso_q4_gs128_u4_m8_f16", .kernel = "dmlx_qmm_q4_gs128_u4_m8_f16", .required = false },
+        .{ .field = "pso_q4_gs128_u4_m8_bf16", .kernel = "dmlx_qmm_q4_gs128_u4_m8_bf16", .required = false },
+        .{ .field = "pso_q4_gs128_u4_m16_f16", .kernel = "dmlx_qmm_q4_gs128_u4_m16_f16", .required = false },
+        .{ .field = "pso_q4_gs128_u4_m16_bf16", .kernel = "dmlx_qmm_q4_gs128_u4_m16_bf16", .required = false },
+    };
+    if (!vc.loadPsoTable(raw_dev, lib, g, &base_psos, "metal_prefill_gemm")) {
         g.deinit();
         std.heap.c_allocator.destroy(g);
         return null;
@@ -358,27 +281,30 @@ fn createGemmImpl(
                 if (p_f32) |p| shim.c_api.dmlx_mtl_release(p);
                 if (p_bf16) |p| shim.c_api.dmlx_mtl_release(p);
             }
-            g.pso_q4_g64_f16_mpp_m16 = shim.makePso(raw_dev, mpp_lib, "dmlx_prefill_gemm_q4_g64_f16_mpp_m16", mtag);
-            g.pso_q4_g64_f16_mpp_m32 = shim.makePso(raw_dev, mpp_lib, "dmlx_prefill_gemm_q4_g64_f16_mpp_m32", mtag);
-            g.pso_q4_g64_f16_mpp_m48 = shim.makePso(raw_dev, mpp_lib, "dmlx_prefill_gemm_q4_g64_f16_mpp_m48", mtag);
-            g.pso_q4_g64_bf16_mpp_m16 = shim.makePso(raw_dev, mpp_lib, "dmlx_prefill_gemm_q4_g64_bf16_mpp_m16", mtag);
-            g.pso_q4_g64_bf16_mpp_m32 = shim.makePso(raw_dev, mpp_lib, "dmlx_prefill_gemm_q4_g64_bf16_mpp_m32", mtag);
-            g.pso_q4_g64_bf16_mpp_m48 = shim.makePso(raw_dev, mpp_lib, "dmlx_prefill_gemm_q4_g64_bf16_mpp_m48", mtag);
-            g.pso_q4_g64_sg2_48x32_bf16 = shim.makePso(raw_dev, mpp_lib, "dmlx_prefill_gemm_q4_g64_sg2_48x32_bf16", mtag);
-            g.pso_q4_g64_sg2_64x32_bf16 = shim.makePso(raw_dev, mpp_lib, "dmlx_prefill_gemm_q4_g64_sg2_64x32_bf16", mtag);
-            g.pso_q4_g64_sg2_64x32_f16 = shim.makePso(raw_dev, mpp_lib, "dmlx_prefill_gemm_q4_g64_sg2_64x32_f16", mtag);
-            g.pso_q4_g64_sg4_64x64_f16 = shim.makePso(raw_dev, mpp_lib, "dmlx_prefill_gemm_q4_g64_sg4_64x64_f16", mtag);
-            g.pso_q4_g64_sg4_64x64_bf16 = shim.makePso(raw_dev, mpp_lib, "dmlx_prefill_gemm_q4_g64_sg4_64x64_bf16", mtag);
-            g.pso_hc_up_mix_q4_g64_mpp = shim.makePso(raw_dev, mpp_lib, "dmlx_prefill_hc_up_mix_q4_g64_mpp", mtag);
-            g.pso_q4_g64_mpp_splitk_f16 = shim.makePso(raw_dev, mpp_lib, "dmlx_prefill_gemm_q4_g64_mpp_splitk_f16", mtag);
-            g.pso_q4_g64_mpp_splitk_bf16 = shim.makePso(raw_dev, mpp_lib, "dmlx_prefill_gemm_q4_g64_mpp_splitk_bf16", mtag);
-            g.pso_splitk_reduce = shim.makePso(raw_dev, mpp_lib, "dmlx_prefill_gemm_splitk_reduce", mtag);
-            g.pso_swiglu_q4_g64_sg4_mpp_f16 = shim.makePso(raw_dev, mpp_lib, "dmlx_prefill_swiglu_q4_g64_sg4_mpp_f16", mtag);
-            g.pso_swiglu_q4_g64_sg4_mpp_bf16 = shim.makePso(raw_dev, mpp_lib, "dmlx_prefill_swiglu_q4_g64_sg4_mpp_bf16", mtag);
-            g.pso_geglu_q4_g64_sg4_mpp_f16 = shim.makePso(raw_dev, mpp_lib, "dmlx_prefill_geglu_q4_g64_sg4_mpp_f16", mtag);
-            g.pso_geglu_q4_g64_sg4_mpp_bf16 = shim.makePso(raw_dev, mpp_lib, "dmlx_prefill_geglu_q4_g64_sg4_mpp_bf16", mtag);
-            g.pso_gather_q4_g64_mpp = shim.makePso(raw_dev, mpp_lib, "dmlx_prefill_gather_qmm_q4_g64_mpp", mtag);
-            g.pso_gather_gated_q4_g64_mpp = shim.makePso(raw_dev, mpp_lib, "dmlx_prefill_gather_gated_qmm_q4_g64_mpp", mtag);
+            const mpp_psos = [_]vc.PsoSpec{
+                .{ .field = "pso_q4_g64_f16_mpp_m16", .kernel = "dmlx_prefill_gemm_q4_g64_f16_mpp_m16", .required = false },
+                .{ .field = "pso_q4_g64_f16_mpp_m32", .kernel = "dmlx_prefill_gemm_q4_g64_f16_mpp_m32", .required = false },
+                .{ .field = "pso_q4_g64_f16_mpp_m48", .kernel = "dmlx_prefill_gemm_q4_g64_f16_mpp_m48", .required = false },
+                .{ .field = "pso_q4_g64_bf16_mpp_m16", .kernel = "dmlx_prefill_gemm_q4_g64_bf16_mpp_m16", .required = false },
+                .{ .field = "pso_q4_g64_bf16_mpp_m32", .kernel = "dmlx_prefill_gemm_q4_g64_bf16_mpp_m32", .required = false },
+                .{ .field = "pso_q4_g64_bf16_mpp_m48", .kernel = "dmlx_prefill_gemm_q4_g64_bf16_mpp_m48", .required = false },
+                .{ .field = "pso_q4_g64_sg2_48x32_bf16", .kernel = "dmlx_prefill_gemm_q4_g64_sg2_48x32_bf16", .required = false },
+                .{ .field = "pso_q4_g64_sg2_64x32_bf16", .kernel = "dmlx_prefill_gemm_q4_g64_sg2_64x32_bf16", .required = false },
+                .{ .field = "pso_q4_g64_sg2_64x32_f16", .kernel = "dmlx_prefill_gemm_q4_g64_sg2_64x32_f16", .required = false },
+                .{ .field = "pso_q4_g64_sg4_64x64_f16", .kernel = "dmlx_prefill_gemm_q4_g64_sg4_64x64_f16", .required = false },
+                .{ .field = "pso_q4_g64_sg4_64x64_bf16", .kernel = "dmlx_prefill_gemm_q4_g64_sg4_64x64_bf16", .required = false },
+                .{ .field = "pso_hc_up_mix_q4_g64_mpp", .kernel = "dmlx_prefill_hc_up_mix_q4_g64_mpp", .required = false },
+                .{ .field = "pso_q4_g64_mpp_splitk_f16", .kernel = "dmlx_prefill_gemm_q4_g64_mpp_splitk_f16", .required = false },
+                .{ .field = "pso_q4_g64_mpp_splitk_bf16", .kernel = "dmlx_prefill_gemm_q4_g64_mpp_splitk_bf16", .required = false },
+                .{ .field = "pso_splitk_reduce", .kernel = "dmlx_prefill_gemm_splitk_reduce", .required = false },
+                .{ .field = "pso_swiglu_q4_g64_sg4_mpp_f16", .kernel = "dmlx_prefill_swiglu_q4_g64_sg4_mpp_f16", .required = false },
+                .{ .field = "pso_swiglu_q4_g64_sg4_mpp_bf16", .kernel = "dmlx_prefill_swiglu_q4_g64_sg4_mpp_bf16", .required = false },
+                .{ .field = "pso_geglu_q4_g64_sg4_mpp_f16", .kernel = "dmlx_prefill_geglu_q4_g64_sg4_mpp_f16", .required = false },
+                .{ .field = "pso_geglu_q4_g64_sg4_mpp_bf16", .kernel = "dmlx_prefill_geglu_q4_g64_sg4_mpp_bf16", .required = false },
+                .{ .field = "pso_gather_q4_g64_mpp", .kernel = "dmlx_prefill_gather_qmm_q4_g64_mpp", .required = false },
+                .{ .field = "pso_gather_gated_q4_g64_mpp", .kernel = "dmlx_prefill_gather_gated_qmm_q4_g64_mpp", .required = false },
+            };
+            _ = vc.loadPsoTable(raw_dev, mpp_lib, g, &mpp_psos, mtag);
         }
     }
     return g;

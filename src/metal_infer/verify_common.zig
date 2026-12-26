@@ -247,3 +247,86 @@ pub inline fn ecSetQ4(enc: *anyopaque, ec: *shim.EncoderCache, q4: *const Q4Buf,
     ec.setBuf(enc, q4.scales.buf, q4.scales.offset, base_idx + 1);
     ec.setBuf(enc, q4.biases.buf, q4.biases.offset, base_idx + 2);
 }
+
+/// Comptime resource-release helper for Metal engine structs. Releases every
+/// field whose name begins with `prefix`, recursively handling `?*anyopaque`,
+/// `BufSlice`, `CachedBufSlice`, `Q4Buf`, and fixed-size arrays thereof.
+/// Scalar metadata fields sharing the prefix are ignored; unexpected pointer or
+/// struct types trigger a compile error to prevent silent leaks.
+pub fn releasePrefixedFields(ptr: anytype, comptime prefix: []const u8) void {
+    const PtrInfo = @typeInfo(@TypeOf(ptr));
+    comptime {
+        if (PtrInfo != .pointer or PtrInfo.pointer.size != .one) {
+            @compileError("releasePrefixedFields expects a single-item mutable struct pointer");
+        }
+    }
+    const T = PtrInfo.pointer.child;
+    inline for (@typeInfo(T).@"struct".fields) |f| {
+        if (comptime std.mem.startsWith(u8, f.name, prefix)) {
+            releaseField(&@field(ptr, f.name));
+        }
+    }
+}
+
+pub fn releaseField(field_ptr: anytype) void {
+    const FT = @typeInfo(@TypeOf(field_ptr)).pointer.child;
+    if (FT == ?*anyopaque) {
+        shim.release(field_ptr);
+    } else if (FT == BufSlice or FT == CachedBufSlice or FT == Q4Buf) {
+        field_ptr.deinit();
+    } else switch (@typeInfo(FT)) {
+        .array => {
+            for (field_ptr) |*elem| releaseField(elem);
+        },
+        .int, .float, .bool, .@"enum" => {},
+        .optional => |opt| {
+            if (opt.child == *const anyopaque) {
+                field_ptr.* = null;
+            } else {
+                @compileError("releaseField: unsupported optional resource type " ++ @typeName(FT));
+            }
+        },
+        else => @compileError("releaseField: unsupported resource type " ++ @typeName(FT)),
+    }
+}
+
+pub const PsoSpec = struct {
+    field: []const u8,
+    kernel: [*:0]const u8,
+    required: bool = true,
+};
+
+/// Load a comptime table of Metal compute PSOs into fields of `ptr`.
+/// Returns `true` iff every entry with `required == true` succeeded.
+pub fn loadPsoTable(
+    dev: *anyopaque,
+    lib: *anyopaque,
+    ptr: anytype,
+    comptime specs: []const PsoSpec,
+    tag: [*:0]const u8,
+) bool {
+    var ok = true;
+    inline for (specs) |spec| {
+        const pso = shim.makePso(dev, lib, spec.kernel, tag);
+        @field(ptr, spec.field) = pso;
+        if (spec.required and pso == null) ok = false;
+    }
+    return ok;
+}
+
+test "verify_common.releasePrefixedFields releases handles, arrays, and slices while skipping scalars" {
+    const DummyEngine = struct {
+        b_one: ?*anyopaque = null,
+        b_arr: [2]?*anyopaque = .{ null, null },
+        b_slice: BufSlice = .{},
+        b_cached: CachedBufSlice = .{},
+        b_q4: Q4Buf = .{},
+        b_cap: u32 = 42,
+        other: ?*anyopaque = null,
+    };
+    var eng = DummyEngine{};
+    releasePrefixedFields(&eng, "b_");
+    try std.testing.expectEqual(@as(u32, 42), eng.b_cap);
+    try std.testing.expect(eng.b_one == null);
+    try std.testing.expect(eng.b_arr[0] == null and eng.b_arr[1] == null);
+}

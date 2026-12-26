@@ -18,6 +18,7 @@ const ane_split_mod = @import("../../metal_infer/ane_split.zig");
 const runtime_config = @import("../../runtime_config.zig");
 const q38_loader = @import("loader.zig");
 const native_spec = @import("../common/native_speculative.zig");
+const nw = @import("../common/native_weights.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
 const generation = @import("../../generation.zig");
 const draft_tree = @import("../common/draft_tree.zig");
@@ -1827,41 +1828,23 @@ pub const Qwen38NativeRunner = struct {
         for (0..L_a + L_b) |r| pred_pair[r] = vout.argmax_ids[r];
 
         var path_a: [5]i32 = undefined;
-        var acc_a: usize = 0;
-        var cur_a: usize = 0;
-        while (acc_a < L_a and acc_a < out_tokens[idx0].len) {
-            path_a[acc_a] = @intCast(cur_a);
-            const pred: u32 = @intCast(@max(pred_pair[cur_a], 0));
-            out_tokens[idx0][acc_a] = pred;
-            acc_a += 1;
-            var next_r: ?usize = null;
-            for (cur_a + 1..L_a) |r| {
-                if (pars_a[r] == @as(i32, @intCast(cur_a)) and ids_a[r] == pred) {
-                    next_r = r;
-                    break;
-                }
-            }
-            cur_a = next_r orelse break;
-        }
+        const acc_a = native_spec.NativeSpecPlanner.walkGreedyTree(
+            ids_a[0..L_a],
+            pars_a[0..L_a],
+            pred_pair[0..L_a],
+            &path_a,
+            &out_tokens[idx0],
+        );
         var path_b_local: [5]i32 = undefined;
         var path_b_global: [5]i32 = undefined;
-        var acc_b: usize = 0;
-        var cur_b: usize = 0;
-        while (acc_b < L_b and acc_b < out_tokens[idx1].len) {
-            path_b_local[acc_b] = @intCast(cur_b);
-            path_b_global[acc_b] = @intCast(L_a + cur_b);
-            const pred: u32 = @intCast(@max(pred_pair[L_a + cur_b], 0));
-            out_tokens[idx1][acc_b] = pred;
-            acc_b += 1;
-            var next_r: ?usize = null;
-            for (cur_b + 1..L_b) |r| {
-                if (pars_b[r] == @as(i32, @intCast(cur_b)) and ids_b[r] == pred) {
-                    next_r = r;
-                    break;
-                }
-            }
-            cur_b = next_r orelse break;
-        }
+        const acc_b = native_spec.NativeSpecPlanner.walkGreedyTree(
+            ids_b[0..L_b],
+            pars_b[0..L_b],
+            pred_pair[L_a .. L_a + L_b],
+            &path_b_local,
+            &out_tokens[idx1],
+        );
+        for (0..acc_b) |k| path_b_global[k] = @intCast(L_a + @as(usize, @intCast(path_b_local[k])));
 
         if (self.drafter) |d| {
             if (vout.tap_bf16) |tp| {
@@ -2016,33 +1999,10 @@ pub const Qwen38NativeRunner = struct {
     }
 };
 
-fn loadRawBuf(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, name: []const u8) !Buf {
-    const info = idx.get(name) orelse return error.MissingTensor;
-    const nb: usize = @intCast(info.data_len);
-    var buf = try rt.allocBuf(nb, false);
-    errdefer rt.freeBuf(&buf);
-    try idx.preadInto(pool, name, @as([*]u8, @ptrCast(buf.ptr().?))[0..nb]);
-    return buf;
-}
+const loadF32Buf = nw.loadF32Buf;
 
 fn loadQ4Buf(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, stem: []const u8, k: i32, n: i32) !NativeQ4 {
-    var b: [256]u8 = undefined;
-    var q: NativeQ4 = .{ .k = k, .n = n };
-    errdefer q.deinit(rt);
-    q.w = try loadRawBuf(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.weight", .{stem}));
-    q.scales = try loadRawBuf(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.scales", .{stem}));
-    q.biases = try loadRawBuf(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.biases", .{stem}));
-    return q;
-}
-
-fn loadF32Buf(alloc: std.mem.Allocator, rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, name: []const u8) !Buf {
-    const info = idx.get(name) orelse return error.MissingTensor;
-    const nelem: usize = @intCast(info.n_elems);
-    var buf = try rt.allocBuf(nelem * 4, false);
-    errdefer rt.freeBuf(&buf);
-    const dst: [*]f32 = @ptrCast(@alignCast(buf.ptr().?));
-    try idx.loadAsF32Into(pool, name, dst[0..nelem], alloc);
-    return buf;
+    return nw.loadRawQ4(NativeQ4, rt, idx, pool, stem, k, n);
 }
 
 fn loadExpF32Buf(alloc: std.mem.Allocator, rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, name: []const u8) !Buf {
@@ -2071,86 +2031,6 @@ fn loadEmbedBf16(
     hidden: u32,
 ) !Buf {
     var b: [256]u8 = undefined;
-    const w_name = try std.fmt.bufPrint(&b, "{s}embed_tokens.weight", .{prefix});
-    const w_info = idx.get(w_name) orelse return error.MissingTensor;
-    var s_buf: [256]u8 = undefined;
-    const s_name = try std.fmt.bufPrint(&s_buf, "{s}embed_tokens.scales", .{prefix});
-    if (idx.get(s_name) == null) {
-        // Already BF16
-        return loadRawBuf(rt, idx, pool, w_name);
-    }
-    // Affine Q4 g64 -> parallel 4-thread dequantize into BF16 DmlxBuf
-    var b_buf: [256]u8 = undefined;
-    const b_name = try std.fmt.bufPrint(&b_buf, "{s}embed_tokens.biases", .{prefix});
-    const s_info = idx.get(s_name).?;
-    const b_info = idx.get(b_name) orelse return error.MissingTensor;
-
-    const w_raw = try alloc.alloc(u8, @intCast(w_info.data_len));
-    defer alloc.free(w_raw);
-    const s_raw = try alloc.alloc(u8, @intCast(s_info.data_len));
-    defer alloc.free(s_raw);
-    const b_raw = try alloc.alloc(u8, @intCast(b_info.data_len));
-    defer alloc.free(b_raw);
-    try idx.preadInto(pool, w_name, w_raw);
-    try idx.preadInto(pool, s_name, s_raw);
-    try idx.preadInto(pool, b_name, b_raw);
-
-    const v_u: usize = @intCast(vocab);
-    const h_u: usize = @intCast(hidden);
-    var out = try rt.allocBuf(v_u * h_u * 2, false);
-    errdefer rt.freeBuf(&out);
-
-    const w_u32: [*]const u32 = @ptrCast(@alignCast(w_raw.ptr));
-    const s_u16: [*]const u16 = @ptrCast(@alignCast(s_raw.ptr));
-    const b_u16: [*]const u16 = @ptrCast(@alignCast(b_raw.ptr));
-    const dst_u16: [*]u16 = @ptrCast(@alignCast(out.ptr().?));
-
-    const n_workers: usize = 4;
-    const DeqCtx = struct {
-        w: [*]const u32,
-        s: [*]const u16,
-        b: [*]const u16,
-        dst: [*]u16,
-        h: usize,
-        start: usize,
-        end: usize,
-        fn run(ctx: *@This()) void {
-            const groups = ctx.h / 64;
-            const row_words = ctx.h / 8;
-            for (ctx.start..ctx.end) |row| {
-                const wr = ctx.w + row * row_words;
-                const sr = ctx.s + row * groups;
-                const br = ctx.b + row * groups;
-                const dr = ctx.dst + row * ctx.h;
-                for (0..groups) |g| {
-                    const sc: f32 = @bitCast(@as(u32, sr[g]) << 16);
-                    const bi: f32 = @bitCast(@as(u32, br[g]) << 16);
-                    for (0..8) |wi| {
-                        const word = wr[g * 8 + wi];
-                        inline for (0..8) |nib| {
-                            const q: f32 = @floatFromInt((word >> @intCast(nib * 4)) & 0xF);
-                            const f: f32 = q * sc + bi;
-                            dr[g * 64 + wi * 8 + nib] = @truncate(@as(u32, @bitCast(f)) >> 16);
-                        }
-                    }
-                }
-            }
-        }
-    };
-    var ctxs: [n_workers]DeqCtx = undefined;
-    var threads: [n_workers]?std.Thread = .{null} ** n_workers;
-    const stride = (v_u + n_workers - 1) / n_workers;
-    for (0..n_workers) |wi| {
-        const st_r = @min(wi * stride, v_u);
-        const en_r = @min(st_r + stride, v_u);
-        ctxs[wi] = .{ .w = w_u32, .s = s_u16, .b = b_u16, .dst = dst_u16, .h = h_u, .start = st_r, .end = en_r };
-        if (wi > 0 and st_r < en_r) {
-            threads[wi] = std.Thread.spawn(.{}, DeqCtx.run, .{&ctxs[wi]}) catch null;
-        }
-    }
-    DeqCtx.run(&ctxs[0]);
-    for (1..n_workers) |wi| {
-        if (threads[wi]) |t| t.join() else if (ctxs[wi].start < ctxs[wi].end) DeqCtx.run(&ctxs[wi]);
-    }
-    return out;
+    const stem = try std.fmt.bufPrint(&b, "{s}embed_tokens", .{prefix});
+    return nw.loadEmbedBf16(alloc, rt, idx, pool, stem, vocab, hidden, false);
 }

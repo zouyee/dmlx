@@ -16,6 +16,7 @@ const qwen4_nv = @import("../../metal_infer/qwen4_verify.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
 const loader_mod = @import("loader.zig");
 const ple_mod = @import("ple.zig");
+const nw = @import("../common/native_weights.zig");
 
 const Buf = rt_mod.Buf;
 const MetalRuntime = rt_mod.MetalRuntime;
@@ -844,64 +845,9 @@ fn loadSwitchGateUp(
     pfx: []const u8,
     layer_idx: u32,
 ) !NativeQ4 {
-    // Concatenate [E, N_half, K_packed] gate_proj and up_proj along axis 1 -> [E, 2*N_half, K_packed].
-    var gw_b: [256]u8 = undefined;
-    var uw_b: [256]u8 = undefined;
-    var gs_b: [256]u8 = undefined;
-    var us_b: [256]u8 = undefined;
-    var gb_b: [256]u8 = undefined;
-    var ub_b: [256]u8 = undefined;
-
-    const gw_n = try std.fmt.bufPrint(&gw_b, "{s}model.layers.{d}.mlp.switch_mlp.gate_proj.weight", .{ pfx, layer_idx });
-    const uw_n = try std.fmt.bufPrint(&uw_b, "{s}model.layers.{d}.mlp.switch_mlp.up_proj.weight", .{ pfx, layer_idx });
-    const gs_n = try std.fmt.bufPrint(&gs_b, "{s}model.layers.{d}.mlp.switch_mlp.gate_proj.scales", .{ pfx, layer_idx });
-    const us_n = try std.fmt.bufPrint(&us_b, "{s}model.layers.{d}.mlp.switch_mlp.up_proj.scales", .{ pfx, layer_idx });
-    const gb_n = try std.fmt.bufPrint(&gb_b, "{s}model.layers.{d}.mlp.switch_mlp.gate_proj.biases", .{ pfx, layer_idx });
-    const ub_n = try std.fmt.bufPrint(&ub_b, "{s}model.layers.{d}.mlp.switch_mlp.up_proj.biases", .{ pfx, layer_idx });
-
-    const gwi = idx.get(gw_n) orelse return error.TensorNotFound;
-    if (gwi.shape.len != 3) return error.InvalidWeightShape;
-    const e_cnt: usize = @intCast(gwi.shape[0]);
-    const n_half: i32 = @intCast(gwi.shape[1]);
-    const k: i32 = @intCast(gwi.shape[2] * 8);
-
-    const concatAxis1 = struct {
-        fn run(alloc: std.mem.Allocator, r: *MetalRuntime, ix: *const TensorIndex, pl: *FdPool, a_n: []const u8, b_n: []const u8, e: usize) !Buf {
-            const ai = ix.get(a_n) orelse return error.TensorNotFound;
-            const bi = ix.get(b_n) orelse return error.TensorNotFound;
-            const a_len: usize = @intCast(ai.data_len);
-            const b_len: usize = @intCast(bi.data_len);
-            if (a_len != b_len) return error.UnexpectedTensorSize;
-            const per_e = a_len / e;
-
-            var dst = try r.allocBuf(a_len + b_len, false);
-            errdefer r.freeBuf(&dst);
-
-            const tmp_a = try alloc.alloc(u8, a_len);
-            defer alloc.free(tmp_a);
-            const tmp_b = try alloc.alloc(u8, b_len);
-            defer alloc.free(tmp_b);
-            try ix.preadInto(pl, a_n, tmp_a);
-            try ix.preadInto(pl, b_n, tmp_b);
-
-            const out_bytes = dst.bytes();
-            for (0..e) |ei| {
-                const dst_off = ei * 2 * per_e;
-                @memcpy(out_bytes[dst_off .. dst_off + per_e], tmp_a[ei * per_e .. (ei + 1) * per_e]);
-                @memcpy(out_bytes[dst_off + per_e .. dst_off + 2 * per_e], tmp_b[ei * per_e .. (ei + 1) * per_e]);
-            }
-            return dst;
-        }
-    }.run;
-
-    var w = try concatAxis1(allocator, rt, idx, pool, gw_n, uw_n, e_cnt);
-    errdefer rt.freeBuf(&w);
-    var s = try concatAxis1(allocator, rt, idx, pool, gs_n, us_n, e_cnt);
-    errdefer rt.freeBuf(&s);
-    var b = try concatAxis1(allocator, rt, idx, pool, gb_n, ub_n, e_cnt);
-    errdefer rt.freeBuf(&b);
-
-    return .{ .w = w, .scales = s, .biases = b, .k = k, .n = n_half * 2 };
+    var pb: [288]u8 = undefined;
+    const sw_pfx = try std.fmt.bufPrint(&pb, "{s}model.layers.{d}.mlp.switch_mlp", .{ pfx, layer_idx });
+    return nw.loadSwitchGateUp(NativeQ4, allocator, rt, idx, pool, sw_pfx, 0, 0, 0);
 }
 
 fn loadMoE(

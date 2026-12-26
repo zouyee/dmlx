@@ -18,6 +18,8 @@ const native_df2 = @import("../qwen4/native_dflash2.zig");
 const config_mod = @import("config.zig");
 const native_spec = @import("../common/native_speculative.zig");
 const draft_tree = @import("../common/draft_tree.zig");
+const nw = @import("../common/native_weights.zig");
+const prefix_store = @import("../common/prefix_store.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
 const generation = @import("../../generation.zig");
 const runtime_config = @import("../../runtime_config.zig");
@@ -36,33 +38,19 @@ fn effectivePrefillChunk() usize {
     return @min(target, MAX_ENGINE_PREFILL_CHUNK);
 }
 
-const NativeLinear = struct {
-    w: Buf = .{},
-    scales: Buf = .{},
-    biases: Buf = .{},
-    k: i32 = 0,
-    n: i32 = 0,
-    group_size: i32 = 64,
-    weight_kind: i32 = @intFromEnum(muse_nv.MuseWeightKind.q4),
+const NativeLinear = nw.RawLinear;
 
-    fn deinit(self: *NativeLinear, rt: *MetalRuntime) void {
-        rt.freeBuf(&self.w);
-        rt.freeBuf(&self.scales);
-        rt.freeBuf(&self.biases);
-    }
-
-    fn toView(self: *const NativeLinear) muse_nv.MuseLinearView {
-        return .{
-            .w = .{ .ptr = self.w.constPtr(), .nbytes = self.w.nbytes() },
-            .scales = .{ .ptr = self.scales.constPtr(), .nbytes = self.scales.nbytes() },
-            .biases = .{ .ptr = self.biases.constPtr(), .nbytes = self.biases.nbytes() },
-            .k = self.k,
-            .n = self.n,
-            .group_size = self.group_size,
-            .weight_kind = self.weight_kind,
-        };
-    }
-};
+fn toMuseLinearView(self: *const NativeLinear) muse_nv.MuseLinearView {
+    return .{
+        .w = .{ .ptr = self.w.constPtr(), .nbytes = self.w.nbytes() },
+        .scales = .{ .ptr = self.scales.constPtr(), .nbytes = self.scales.nbytes() },
+        .biases = .{ .ptr = self.biases.constPtr(), .nbytes = self.biases.nbytes() },
+        .k = self.k,
+        .n = self.n,
+        .group_size = self.group_size,
+        .weight_kind = self.weight_kind,
+    };
+}
 
 const NativeLayerWeights = struct {
     input_ln: Buf = .{},
@@ -1201,23 +1189,14 @@ pub const MuseGlimmerNativeRunner = struct {
 
     fn findSystemTurnBoundary(tokens: []const u32) ?usize {
         // Muse chat template prepends `[<|begin_of_text|>]<|start|>system<|message|>...<|eot|>`.
-        // Checkpointing right after `<|eot|>` lets subsequent requests sharing the system prompt
-        // skip prefilling the ~135-token default system header.
-        const BOS: u32 = 200000;
-        const START: u32 = 200022;
-        const EOT: u32 = 200008;
-        if (tokens.len < 40) return null;
-        const hdr: usize = if (tokens[0] == BOS) 1 else 0;
-        if (hdr + 4 >= tokens.len or tokens[hdr] != START) return null;
-        const scan_end = @min(tokens.len, @as(usize, 8192));
-        for (hdr + 2..scan_end) |i| {
-            if (tokens[i] == EOT) {
-                const cp = i + 1;
-                if (cp >= 32 and cp + 4 <= tokens.len) return cp;
-                return null;
-            }
-        }
-        return null;
+        return prefix_store.findChatSystemBoundary(tokens, .{
+            .optional_bos = 200000,
+            .start_tok = 200022,
+            .end_tok = 200008,
+            .min_tokens = 40,
+            .min_prefix = 32,
+            .min_tail = 4,
+        });
     }
 
     pub fn forwardTokens(self: *MuseGlimmerNativeRunner, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
@@ -1522,93 +1501,7 @@ pub const MuseGlimmerNativeRunner = struct {
     /// KV entries via `muse_glimmer_native_commit_tree_slot`.
     pub fn stepSpeculative(self: *MuseGlimmerNativeRunner, anchor_tok: u32, out_tokens: []u32) !usize {
         if (out_tokens.len == 0) return 0;
-
-        if (self.df2) |df2| {
-            const prof = std.c.getenv("DMLX_MUSE_SPEC_PROFILE") != null;
-            const t0 = if (prof) std.c.mach_absolute_time() else 0;
-            var draft_toks: [15]u32 = undefined;
-            var draft_pars: [15]i32 = undefined;
-            const prop = try self.proposeDraftTree(anchor_tok, &draft_toks, &draft_pars, null, 0, null);
-            const t1 = std.c.mach_absolute_time();
-
-            const verify_len: usize = @min(1 + prop.n_draft, @min(out_tokens.len, @as(usize, 16)));
-            var ids: [16]u32 = undefined;
-            var parents: [16]i32 = undefined;
-            ids[0] = anchor_tok;
-            parents[0] = -1;
-            for (1..verify_len) |i| {
-                ids[i] = draft_toks[i - 1];
-                parents[i] = draft_pars[i - 1] + 1;
-            }
-
-            var argmax: [16]i32 = undefined;
-            var acc_path: [16]i32 = undefined;
-            var gpu_acc_len: i32 = 0;
-            const base_pos = self.pos;
-            const cap_out: i32 = @intCast(@min(out_tokens.len, verify_len));
-            if (muse_nv.muse_glimmer_native_verify_tree_chained(
-                self.eng,
-                &ids,
-                &parents,
-                @intCast(verify_len),
-                base_pos,
-                &argmax,
-                0.0,
-                0,
-                1.0,
-                0,
-                null,
-                cap_out,
-                &gpu_acc_len,
-                &acc_path,
-            ) != 0) return error.MuseNativeForwardFailed;
-            const t2 = std.c.mach_absolute_time();
-
-            const acc_len: usize = if (gpu_acc_len >= 1) blk_gc: {
-                const n = @min(@as(usize, @intCast(gpu_acc_len)), @min(out_tokens.len, verify_len));
-                for (0..n) |i| out_tokens[i] = @intCast(@max(argmax[@intCast(acc_path[i])], 0));
-                break :blk_gc n;
-            } else native_spec.NativeSpecPlanner.walkGreedyTree(
-                ids[0..verify_len],
-                parents[0..verify_len],
-                argmax[0..verify_len],
-                acc_path[0..verify_len],
-                out_tokens[0..verify_len],
-            );
-
-            if (prop.sam_n == 0) {
-                df2.observeVerifyTree(false, ids[0..verify_len], parents[0..verify_len], argmax[0..verify_len]);
-            }
-            if (muse_nv.muse_glimmer_native_taps_bf16(self.eng)) |tap_ptr| {
-                try df2.observeTap(tap_ptr, @intCast(verify_len), acc_path[0..acc_len]);
-            }
-            if (gpu_acc_len == 0) {
-                if (muse_nv.muse_glimmer_native_commit_tree_slot(self.eng, 0, base_pos, &acc_path, @intCast(acc_len)) != 0) {
-                    return error.MuseNativeForwardFailed;
-                }
-            }
-            if (acc_len < verify_len) {
-                muse_nv.muse_glimmer_native_rollback_kv(self.eng, base_pos + @as(i32, @intCast(acc_len)));
-            }
-            self.pos = base_pos + @as(i32, @intCast(acc_len));
-            const t3 = if (prof) std.c.mach_absolute_time() else 0;
-            if (prof) {
-                const scale: f64 = 1.0 / 24000.0;
-                std.debug.print("[MUSE_SPEC] sam={d} L={d} acc={d} draft_ms={d:.2} verify_ms={d:.2} obs_ms={d:.2}\n", .{
-                    prop.sam_n,
-                    verify_len,
-                    acc_len,
-                    @as(f64, @floatFromInt(t1 - t0)) * scale,
-                    @as(f64, @floatFromInt(t2 - t1)) * scale,
-                    @as(f64, @floatFromInt(t3 - t2)) * scale,
-                });
-            }
-            self.last_acc_len = acc_len;
-            const verify_ms: f64 = @as(f64, @floatFromInt(t2 - t1)) / 24000.0;
-            self.spec.observeRoundWithCal(self.spec.calibrationPtr(), 1, prop.sam_n > 0, verify_len -| 1, acc_len -| 1, verify_ms);
-            self.spec.recordTokens(out_tokens[0..acc_len]);
-            return acc_len;
-        }
+        if (self.df2 != null) return self.stepSpeculativeCore(anchor_tok, null, out_tokens);
 
         const Backend = struct {
             r: *MuseGlimmerNativeRunner,
@@ -1672,14 +1565,31 @@ pub const MuseGlimmerNativeRunner = struct {
         out_tokens: []u32,
     ) !usize {
         if (out_tokens.len == 0) return 0;
+        return self.stepSpeculativeCore(anchor_tok, params, out_tokens);
+    }
+
+    fn stepSpeculativeCore(
+        self: *MuseGlimmerNativeRunner,
+        anchor_tok: u32,
+        sample_params: ?generation.NativeSampleParams,
+        out_tokens: []u32,
+    ) !usize {
+        const sampled = sample_params != null;
         const prof = std.c.getenv("DMLX_MUSE_SPEC_PROFILE") != null;
         const t0 = if (prof) std.c.mach_absolute_time() else 0;
-        const round_seed: u64 = params.rand.int(u64);
+        const round_seed: u64 = if (sample_params) |p| p.rand.int(u64) else 0;
 
         var draft_toks: [15]u32 = undefined;
         var draft_pars: [15]i32 = undefined;
         var reject_rows = [_]draft_tree.DmlxRejectRow{.{}} ** 16;
-        const prop = try self.proposeDraftTree(anchor_tok, &draft_toks, &draft_pars, params, round_seed, &reject_rows);
+        const prop = try self.proposeDraftTree(
+            anchor_tok,
+            &draft_toks,
+            &draft_pars,
+            sample_params,
+            round_seed,
+            if (sampled) &reject_rows else null,
+        );
         const t1 = std.c.mach_absolute_time();
 
         const verify_len: usize = @min(1 + prop.n_draft, @min(out_tokens.len, @as(usize, 16)));
@@ -1692,13 +1602,15 @@ pub const MuseGlimmerNativeRunner = struct {
             parents[i] = draft_pars[i - 1] + 1;
         }
 
-        const use_reject_final: bool = prop.has_reject or (prop.sam_n > 0 and std.c.getenv("DMLX_MUSE_ENABLE_REJECT_SAMPLE") != null and std.c.getenv("DMLX_DISABLE_REJECT_SAMPLE") == null);
+        const use_reject_final: bool = sampled and (prop.has_reject or (prop.sam_n > 0 and std.c.getenv("DMLX_MUSE_ENABLE_REJECT_SAMPLE") != null and std.c.getenv("DMLX_DISABLE_REJECT_SAMPLE") == null));
         if (!prop.has_reject and use_reject_final) {
             reject_rows = draft_tree.buildBypassRejectRows(ids[0..verify_len], round_seed);
         }
 
-        const eff_top_k: i32 = if (params.top_k > 0 and params.top_k <= 32) @intCast(params.top_k) else 32;
-        const eff_top_p: f32 = if (params.top_p > 0.0 and params.top_p <= 1.0) params.top_p else 1.0;
+        const temp: f32 = if (sample_params) |p| p.temperature else 0.0;
+        const eff_top_k: i32 = if (sample_params) |p| (if (p.top_k > 0 and p.top_k <= 32) @intCast(p.top_k) else 32) else 0;
+        const eff_top_p: f32 = if (sample_params) |p| (if (p.top_p > 0.0 and p.top_p <= 1.0) p.top_p else 1.0) else 1.0;
+
         var pred_ids: [16]i32 = undefined;
         var acc_path: [16]i32 = undefined;
         var gpu_acc_len: i32 = 0;
@@ -1711,7 +1623,7 @@ pub const MuseGlimmerNativeRunner = struct {
             @intCast(verify_len),
             base_pos,
             &pred_ids,
-            params.temperature,
+            temp,
             eff_top_k,
             eff_top_p,
             round_seed,
@@ -1737,7 +1649,7 @@ pub const MuseGlimmerNativeRunner = struct {
 
         if (self.df2) |df2| {
             if (prop.sam_n == 0) {
-                df2.observeVerifyTree(true, ids[0..verify_len], parents[0..verify_len], pred_ids[0..verify_len]);
+                df2.observeVerifyTree(sampled, ids[0..verify_len], parents[0..verify_len], pred_ids[0..verify_len]);
             }
             if (muse_nv.muse_glimmer_native_taps_bf16(self.eng)) |tap_ptr| {
                 try df2.observeTap(tap_ptr, @intCast(verify_len), acc_path[0..acc_len]);
@@ -1756,7 +1668,8 @@ pub const MuseGlimmerNativeRunner = struct {
         const t3 = if (prof) std.c.mach_absolute_time() else 0;
         if (prof) {
             const scale: f64 = 1.0 / 24000.0;
-            std.debug.print("[MUSE_SPEC_SAMP] sam={d} L={d} acc={d} draft_ms={d:.2} verify_ms={d:.2} samp_obs_ms={d:.2}\n", .{
+            std.debug.print("[{s}] sam={d} L={d} acc={d} draft_ms={d:.2} verify_ms={d:.2} obs_ms={d:.2}\n", .{
+                if (sampled) "MUSE_SPEC_SAMP" else "MUSE_SPEC",
                 prop.sam_n,
                 verify_len,
                 acc_len,
@@ -1777,39 +1690,7 @@ pub const MuseGlimmerNativeRunner = struct {
 
     fn lookupEmbedF32(self: *const MuseGlimmerNativeRunner, token_id: u32, dst: []f32, apply_rms_norm: bool) void {
         const h: usize = self.cfg.text.hidden_size;
-        const tid: usize = if (token_id < self.cfg.text.vocab_size) @intCast(token_id) else 0;
-        const emb = &self.embed_tokens;
-        switch (emb.weight_kind) {
-            1 => { // Q4 affine
-                const gs: usize = @intCast(emb.group_size);
-                const w_u32 = emb.w.asSlice(u32);
-                const s_bf16 = emb.scales.asSlice(u16);
-                const b_bf16 = emb.biases.asSlice(u16);
-                const words_per_row = h / 8;
-                const groups_per_row = h / gs;
-                const w_row = w_u32[tid * words_per_row .. (tid + 1) * words_per_row];
-                const s_row = s_bf16[tid * groups_per_row .. (tid + 1) * groups_per_row];
-                const b_row = b_bf16[tid * groups_per_row .. (tid + 1) * groups_per_row];
-                for (0..h) |c| {
-                    const g = c / gs;
-                    const word = w_row[c / 8];
-                    const shift: u5 = @intCast((c % 8) * 4);
-                    const q: f32 = @floatFromInt((word >> shift) & 0xF);
-                    const sc: f32 = @bitCast(@as(u32, s_row[g]) << 16);
-                    const bi: f32 = @bitCast(@as(u32, b_row[g]) << 16);
-                    dst[c] = q * sc + bi;
-                }
-            },
-            2 => { // BF16
-                const w_bf16 = emb.w.asSlice(u16);
-                const row = w_bf16[tid * h .. (tid + 1) * h];
-                for (0..h) |c| dst[c] = @bitCast(@as(u32, row[c]) << 16);
-            },
-            else => { // F32
-                const w_f32 = emb.w.asSlice(f32);
-                @memcpy(dst[0..h], w_f32[tid * h .. (tid + 1) * h]);
-            },
-        }
+        self.embed_tokens.dequantRowF32(token_id, self.cfg.text.vocab_size, h, 1.0, dst);
         if (apply_rms_norm) {
             var ss: f32 = 0.0;
             for (dst[0..h]) |v| ss += v * v;
@@ -1906,14 +1787,14 @@ fn buildEngine(
             .post_attn_ln_f32 = .{ .ptr = l.post_attn_ln.constPtr(), .nbytes = l.post_attn_ln.nbytes() },
             .pre_ffn_ln_f32 = .{ .ptr = l.pre_ffn_ln.constPtr(), .nbytes = l.pre_ffn_ln.nbytes() },
             .post_ffn_ln_f32 = .{ .ptr = l.post_ffn_ln.constPtr(), .nbytes = l.post_ffn_ln.nbytes() },
-            .q_proj = l.q_proj.toView(),
-            .k_proj = l.k_proj.toView(),
-            .v_proj = l.v_proj.toView(),
-            .gate_proj = l.gate_proj.toView(),
-            .o_proj = l.o_proj.toView(),
-            .mlp_gate_proj = l.mlp_gate_proj.toView(),
-            .mlp_up_proj = l.mlp_up_proj.toView(),
-            .mlp_down_proj = l.mlp_down_proj.toView(),
+            .q_proj = toMuseLinearView(&l.q_proj),
+            .k_proj = toMuseLinearView(&l.k_proj),
+            .v_proj = toMuseLinearView(&l.v_proj),
+            .gate_proj = toMuseLinearView(&l.gate_proj),
+            .o_proj = toMuseLinearView(&l.o_proj),
+            .mlp_gate_proj = toMuseLinearView(&l.mlp_gate_proj),
+            .mlp_up_proj = toMuseLinearView(&l.mlp_up_proj),
+            .mlp_down_proj = toMuseLinearView(&l.mlp_down_proj),
         };
     }
 
@@ -1940,9 +1821,9 @@ fn buildEngine(
         .tap_count = 0,
         .shared_dev = rt.device(),
         .shared_queue = rt.queue(),
-        .embed_tokens = embed_tokens.toView(),
+        .embed_tokens = toMuseLinearView(embed_tokens),
         .final_norm_f32 = .{ .ptr = final_norm.constPtr(), .nbytes = final_norm.nbytes() },
-        .lm_head = if (lm_head) |lh| lh.toView() else embed_tokens.toView(),
+        .lm_head = if (lm_head) |lh| toMuseLinearView(lh) else toMuseLinearView(embed_tokens),
         .layers = ldescs.ptr,
     };
     return muse_nv.muse_glimmer_native_create(&desc) orelse return error.MuseNativeEngineCreateFailed;
@@ -1994,15 +1875,7 @@ fn loadSubF32(
     bases: []const []const u8,
     suffix: []const u8,
 ) !Buf {
-    var b0: [256]u8 = undefined;
-    var b1: [256]u8 = undefined;
-    var b2: [256]u8 = undefined;
-    const cands = [_][]const u8{
-        try std.fmt.bufPrint(&b0, "{s}.{s}", .{ bases[0], suffix }),
-        try std.fmt.bufPrint(&b1, "{s}.{s}", .{ bases[1], suffix }),
-        try std.fmt.bufPrint(&b2, "{s}.{s}", .{ bases[2], suffix }),
-    };
-    return loadF32Any(allocator, rt, idx, pool, &cands);
+    return nw.loadSubF32(allocator, rt, idx, pool, bases, suffix);
 }
 
 fn loadF32Any(
@@ -2012,16 +1885,7 @@ fn loadF32Any(
     pool: *FdPool,
     candidates: []const []const u8,
 ) !Buf {
-    for (candidates) |name| {
-        const info = idx.get(name) orelse continue;
-        const n_elems: usize = @intCast(info.n_elems);
-        var buf = try rt.allocBuf(n_elems * @sizeOf(f32), false);
-        errdefer rt.freeBuf(&buf);
-        const dst: [*]f32 = @ptrCast(@alignCast(buf.ptr().?));
-        try idx.loadAsF32Into(pool, name, dst[0..n_elems], allocator);
-        return buf;
-    }
-    return error.MissingTensor;
+    return nw.loadF32Any(allocator, rt, idx, pool, candidates);
 }
 
 fn loadSubLinear(
@@ -2034,24 +1898,7 @@ fn loadSubLinear(
     n: i32,
     gs: i32,
 ) !NativeLinear {
-    var b0: [256]u8 = undefined;
-    var b1: [256]u8 = undefined;
-    var b2: [256]u8 = undefined;
-    const cands = [_][]const u8{
-        try std.fmt.bufPrint(&b0, "{s}.{s}", .{ bases[0], suffix }),
-        try std.fmt.bufPrint(&b1, "{s}.{s}", .{ bases[1], suffix }),
-        try std.fmt.bufPrint(&b2, "{s}.{s}", .{ bases[2], suffix }),
-    };
-    return loadLinearAny(rt, idx, pool, &cands, k, n, gs);
-}
-
-fn loadRawBuf(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, name: []const u8) !Buf {
-    const info = idx.get(name) orelse return error.MissingTensor;
-    const nb: usize = @intCast(info.data_len);
-    var buf = try rt.allocBuf(nb, false);
-    errdefer rt.freeBuf(&buf);
-    try idx.preadInto(pool, name, @as([*]u8, @ptrCast(buf.ptr().?))[0..nb]);
-    return buf;
+    return nw.loadSubRawLinear(rt, idx, pool, bases, suffix, k, n, gs, true);
 }
 
 fn loadLinearAny(
@@ -2063,43 +1910,7 @@ fn loadLinearAny(
     n: i32,
     gs: i32,
 ) !NativeLinear {
-    var wb: [256]u8 = undefined;
-    var sb: [256]u8 = undefined;
-    var bb: [256]u8 = undefined;
-    for (prefixes) |prefix| {
-        const w_name = try std.fmt.bufPrint(&wb, "{s}.weight", .{prefix});
-        const w_info = idx.get(w_name) orelse continue;
-
-        var lin: NativeLinear = .{ .k = k, .n = n, .group_size = gs };
-        errdefer lin.deinit(rt);
-        lin.w = try loadRawBuf(rt, idx, pool, w_name);
-
-        const s_name = try std.fmt.bufPrint(&sb, "{s}.scales", .{prefix});
-        if (idx.get(s_name) != null) {
-            lin.scales = try loadRawBuf(rt, idx, pool, s_name);
-            const b_name = try std.fmt.bufPrint(&bb, "{s}.biases", .{prefix});
-            if (idx.get(b_name) != null) {
-                lin.biases = try loadRawBuf(rt, idx, pool, b_name);
-            } else {
-                lin.biases = try rt.allocBuf(lin.scales.nbytes(), true);
-            }
-            const expected_q3_bytes: usize = if ((@as(usize, @intCast(k)) & 31) == 0)
-                @as(usize, @intCast(n)) * ((@as(usize, @intCast(k)) >> 5) * 3) * @sizeOf(u32)
-            else
-                0;
-            lin.weight_kind = if (expected_q3_bytes > 0 and w_info.data_len == expected_q3_bytes)
-                @intFromEnum(muse_nv.MuseWeightKind.q3)
-            else
-                @intFromEnum(muse_nv.MuseWeightKind.q4);
-        } else {
-            lin.weight_kind = switch (w_info.dtype) {
-                .F32 => @intFromEnum(muse_nv.MuseWeightKind.f32),
-                else => @intFromEnum(muse_nv.MuseWeightKind.bf16),
-            };
-        }
-        return lin;
-    }
-    return error.MissingTensor;
+    return nw.loadRawLinearAny(rt, idx, pool, prefixes, k, n, gs, true);
 }
 
 test "MuseGlimmerNativeRunner zero-MLX toy safetensors forward + reset" {

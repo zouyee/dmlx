@@ -17,6 +17,7 @@ const df2_nv = @import("../../metal_infer/dflash2_native.zig");
 const q38_nv = @import("../../metal_infer/qwen38_verify.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
 const draft_tree = @import("../common/draft_tree.zig");
+const nw = @import("../common/native_weights.zig");
 const weights_mod = @import("native_weights.zig");
 
 const Buf = rt_mod.Buf;
@@ -344,8 +345,8 @@ pub const Qwen4NativeDFlash2 = struct {
         var norm_f32 = try loadAsF32Buf(allocator, rt, &idx, &pool, "norm.weight");
         errdefer rt.freeBuf(&norm_f32);
         if (target.output_multiplier != 1.0) {
-            const nw = norm_f32.asSlice(f32);
-            for (nw) |*v| v.* *= target.output_multiplier;
+            const norm_w = norm_f32.asSlice(f32);
+            for (norm_w) |*v| v.* *= target.output_multiplier;
         }
 
         var selector_hp: NativeQ4 = .{};
@@ -915,99 +916,7 @@ pub const Qwen4NativeDFlash2 = struct {
         seed: u64,
         lookup_chain: []const u32,
     ) !draft_tree.DraftTree {
-        if (self.subset_split > 0 and anchor >= @as(u32, @intCast(self.subset_split)) and anchor < @as(u32, @intCast(self.vocab_trail))) {
-            self.subset_oob_cnt += 1;
-            if (self.subset_oob_cnt >= 3) self.use_subset = false;
-        }
-        var block_ids: [16]u32 = .{self.cfg.mask_token_id} ** 16;
-        block_ids[0] = anchor;
-        const views = self.ringViews();
-        const ctx_len: i32 = @intCast(@min(self.ring_fed, @as(i64, RING_CAPACITY)));
-        const v_split: i32 = if (self.use_subset) self.subset_split else 0;
-        if (self.is_dspine) {
-            const p_eff: usize = @min(max_nodes, @min(self.cfg.block_size - 1, 7));
-            var nout: df2_nv.DSpineDraftFrontOut = undefined;
-            const rc = df2_nv.dflash2_native_dspine_draft_front(
-                self.eng,
-                &block_ids,
-                @intCast(self.ring_fed),
-                ctx_len,
-                RING_CAPACITY,
-                v_split,
-                @intCast(p_eff),
-                &views,
-                &nout,
-            );
-            if (rc != 0) return error.DFlash2DraftFailed;
-            const tree = try draft_tree.selectTreeFromTableHost(
-                self.allocator,
-                p_eff,
-                16,
-                6,
-                &nout.cand_ids,
-                &nout.unary,
-                &nout.table,
-                anchor_pos,
-                p_eff,
-                max_children,
-                temperature,
-                seed,
-            );
-            self.last_q_raw = tree.q_raw;
-            self.last_cap = tree.cap;
-            self.last_draft_len = tree.tokens.len;
-            return tree;
-        }
-        const p_u: usize = self.cfg.block_size - 1;
-        const eff_max_nodes: usize = @min(max_nodes, p_u);
-        var front: df2_nv.DFlash2DraftFrontOut = undefined;
-        try self.runDraftFrontMaybeFused(&block_ids, v_split, eff_max_nodes, &views, &front);
-
-        const k_u: usize = self.cfg.selector_top_k;
-        const r_u: usize = self.cfg.selector_rank;
-        const vocab_u: usize = @intCast(self.cfg.vocab_size);
-        const pcb_ptr: [*]const u16 = @ptrCast(@alignCast(self.predecessor_cb.constPtr().?));
-        const scb_ptr: [*]const u16 = @ptrCast(@alignCast(self.successor_cb.constPtr().?));
-
-        const eff_min_lp: f32 = blk_lp: {
-            if (std.c.getenv("DMLX_DRAFT_MIN_PROB")) |raw| {
-                const p = std.fmt.parseFloat(f32, std.mem.span(raw)) catch 0.0;
-                break :blk_lp if (p > 0.0 and p < 1.0) @log(p) else -std.math.inf(f32);
-            }
-            break :blk_lp self.min_draft_log_prob;
-        };
-        var cm = self.effectiveCostModel();
-        if (temperature == 0.0 and cm.online_greedy and self.online_cal.isReady(false)) {
-            cm.cal_override = self.online_cal.calibration(false);
-            cm.use_cal = true;
-        }
-        const tree = try draft_tree.selectTreeBestFirstHostDirectCostWithChain(
-            self.allocator,
-            &self.cfg,
-            eff_max_nodes,
-            k_u,
-            r_u,
-            vocab_u,
-            front.cand_ids[0 .. eff_max_nodes * k_u],
-            front.unary[0 .. eff_max_nodes * k_u],
-            front.hp[0 .. eff_max_nodes * r_u],
-            scb_ptr,
-            pcb_ptr,
-            anchor,
-            anchor_pos,
-            eff_max_nodes,
-            max_children,
-            temperature,
-            top_p,
-            seed,
-            eff_min_lp,
-            lookup_chain,
-            cm,
-        );
-        self.last_q_raw = tree.q_raw;
-        self.last_cap = tree.cap;
-        self.last_draft_len = tree.tokens.len;
-        return tree;
+        return self.draftTreeImpl(false, anchor, max_nodes, max_children, anchor_pos, temperature, top_p, seed, lookup_chain);
     }
 
     /// Sampled (`temperature > 0`) draft tree with per-row `DmlxRejectRow` tables
@@ -1035,6 +944,21 @@ pub const Qwen4NativeDFlash2 = struct {
         seed: u64,
         lookup_chain: []const u32,
     ) !draft_tree.DraftTreeWithReject {
+        return self.draftTreeImpl(true, anchor, max_nodes, max_children, anchor_pos, temperature, top_p, seed, lookup_chain);
+    }
+
+    fn draftTreeImpl(
+        self: *Qwen4NativeDFlash2,
+        comptime with_reject: bool,
+        anchor: u32,
+        max_nodes: usize,
+        max_children: usize,
+        anchor_pos: i64,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        lookup_chain: []const u32,
+    ) !(if (with_reject) draft_tree.DraftTreeWithReject else draft_tree.DraftTree) {
         if (self.subset_split > 0 and anchor >= @as(u32, @intCast(self.subset_split)) and anchor < @as(u32, @intCast(self.vocab_trail))) {
             self.subset_oob_cnt += 1;
             if (self.subset_oob_cnt >= 3) self.use_subset = false;
@@ -1059,24 +983,41 @@ pub const Qwen4NativeDFlash2 = struct {
                 &nout,
             );
             if (rc != 0) return error.DFlash2DraftFailed;
-            const res = try draft_tree.selectTreeRejectFromTableHost(
-                self.allocator,
-                p_eff,
-                16,
-                6,
-                &nout.cand_ids,
-                &nout.unary,
-                &nout.table,
-                anchor,
-                anchor_pos,
-                p_eff,
-                max_children,
-                temperature,
-                seed,
-            );
-            self.last_q_raw = res.tree.q_raw;
-            self.last_cap = res.tree.cap;
-            self.last_draft_len = res.tree.tokens.len;
+            const res = if (with_reject)
+                try draft_tree.selectTreeRejectFromTableHost(
+                    self.allocator,
+                    p_eff,
+                    16,
+                    6,
+                    &nout.cand_ids,
+                    &nout.unary,
+                    &nout.table,
+                    anchor,
+                    anchor_pos,
+                    p_eff,
+                    max_children,
+                    temperature,
+                    seed,
+                )
+            else
+                try draft_tree.selectTreeFromTableHost(
+                    self.allocator,
+                    p_eff,
+                    16,
+                    6,
+                    &nout.cand_ids,
+                    &nout.unary,
+                    &nout.table,
+                    anchor_pos,
+                    p_eff,
+                    max_children,
+                    temperature,
+                    seed,
+                );
+            const t = if (with_reject) res.tree else res;
+            self.last_q_raw = t.q_raw;
+            self.last_cap = t.cap;
+            self.last_draft_len = t.tokens.len;
             return res;
         }
         const p_u: usize = self.cfg.block_size - 1;
@@ -1097,35 +1038,66 @@ pub const Qwen4NativeDFlash2 = struct {
             break :blk_lp self.min_draft_log_prob;
         };
         var cm = self.effectiveCostModel();
-        if (draft_tree.OnlineDraftCalibrator.enabled()) {
-            cm.cal_override = self.online_cal.calibration(true);
+        if (with_reject) {
+            if (draft_tree.OnlineDraftCalibrator.enabled()) {
+                cm.cal_override = self.online_cal.calibration(true);
+            }
+        } else if (temperature == 0.0 and cm.online_greedy and self.online_cal.isReady(false)) {
+            cm.cal_override = self.online_cal.calibration(false);
+            cm.use_cal = true;
         }
-        const res = try draft_tree.selectTreeRejectHostDirectWithChain(
-            self.allocator,
-            &self.cfg,
-            eff_max_nodes,
-            k_u,
-            r_u,
-            vocab_u,
-            front.cand_ids[0 .. eff_max_nodes * k_u],
-            front.unary[0 .. eff_max_nodes * k_u],
-            front.hp[0 .. eff_max_nodes * r_u],
-            scb_ptr,
-            pcb_ptr,
-            anchor,
-            anchor_pos,
-            eff_max_nodes,
-            max_children,
-            temperature,
-            top_p,
-            seed,
-            eff_min_lp,
-            lookup_chain,
-            cm,
-        );
-        self.last_q_raw = res.tree.q_raw;
-        self.last_cap = res.tree.cap;
-        self.last_draft_len = res.tree.tokens.len;
+        const res = if (with_reject)
+            try draft_tree.selectTreeRejectHostDirectWithChain(
+                self.allocator,
+                &self.cfg,
+                eff_max_nodes,
+                k_u,
+                r_u,
+                vocab_u,
+                front.cand_ids[0 .. eff_max_nodes * k_u],
+                front.unary[0 .. eff_max_nodes * k_u],
+                front.hp[0 .. eff_max_nodes * r_u],
+                scb_ptr,
+                pcb_ptr,
+                anchor,
+                anchor_pos,
+                eff_max_nodes,
+                max_children,
+                temperature,
+                top_p,
+                seed,
+                eff_min_lp,
+                lookup_chain,
+                cm,
+            )
+        else
+            try draft_tree.selectTreeBestFirstHostDirectCostWithChain(
+                self.allocator,
+                &self.cfg,
+                eff_max_nodes,
+                k_u,
+                r_u,
+                vocab_u,
+                front.cand_ids[0 .. eff_max_nodes * k_u],
+                front.unary[0 .. eff_max_nodes * k_u],
+                front.hp[0 .. eff_max_nodes * r_u],
+                scb_ptr,
+                pcb_ptr,
+                anchor,
+                anchor_pos,
+                eff_max_nodes,
+                max_children,
+                temperature,
+                top_p,
+                seed,
+                eff_min_lp,
+                lookup_chain,
+                cm,
+            );
+        const t = if (with_reject) res.tree else res;
+        self.last_q_raw = t.q_raw;
+        self.last_cap = t.cap;
+        self.last_draft_len = t.tokens.len;
         return res;
     }
 
@@ -1717,27 +1689,9 @@ fn readFileAll(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     return buf;
 }
 
-fn loadRawBuf(rt: *MetalRuntime, idx: *const TensorIndex, pool: *FdPool, name: []const u8) !Buf {
-    const info = idx.get(name) orelse return error.TensorNotFound;
-    var buf = try rt.allocBuf(@intCast(info.data_len), false);
-    errdefer rt.freeBuf(&buf);
-    try idx.preadInto(pool, name, buf.bytes());
-    return buf;
-}
-
-fn loadAsF32Buf(allocator: std.mem.Allocator, rt: *MetalRuntime, idx: *const TensorIndex, pool: *FdPool, name: []const u8) !Buf {
-    const info = idx.get(name) orelse return error.TensorNotFound;
-    var buf = try rt.allocBuf(@intCast(info.n_elems * @sizeOf(f32)), false);
-    errdefer rt.freeBuf(&buf);
-    try idx.loadAsF32Into(pool, name, buf.asSlice(f32), allocator);
-    return buf;
-}
-
-fn f32ToBf16(v: f32) u16 {
-    const u: u32 = @bitCast(v);
-    const round: u32 = 0x7FFF + ((u >> 16) & 1);
-    return @truncate((u + round) >> 16);
-}
+const loadRawBuf = nw.loadRawBuf;
+const loadAsF32Buf = nw.loadF32Buf;
+const f32ToBf16 = st_mod.f32ToBf16;
 
 /// Loads a 2D [N, K] BF16 safetensors matrix and quantizes it on CPU to MLX-compatible
 /// affine Q4 or Q8 group_size=64 directly inside `DmlxBuf` (zero MLX).

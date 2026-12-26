@@ -469,3 +469,450 @@ pub fn loadExpertBankFromStore(
 
     return error.MoeExpertsNotFound;
 }
+
+/// Safetensors linear weight holding either MLX affine Q4/Q3 (`weight_kind = 1|3`)
+/// or dense F32/BF16 (`weight_kind = 0|2`), matching `gemma4_verify` and
+/// `muse_glimmer_verify` ABI enums.
+pub const RawLinear = struct {
+    w: DmlxBuf = .{},
+    scales: DmlxBuf = .{},
+    biases: DmlxBuf = .{},
+    k: i32 = 0,
+    n: i32 = 0,
+    group_size: i32 = 64,
+    weight_kind: i32 = 1,
+
+    pub fn deinit(self: *RawLinear, rt: *MetalRuntime) void {
+        rt.freeBuf(&self.w);
+        rt.freeBuf(&self.scales);
+        rt.freeBuf(&self.biases);
+    }
+
+    /// Dequantize a single token row from Q4_G64 / BF16 / F32 into `dst[0..hidden_size]`
+    /// and optionally scale by `scale` (e.g. `sqrt(H)` for Gemma 4).
+    pub fn dequantRowF32(
+        self: *const RawLinear,
+        token_id: u32,
+        vocab_size: usize,
+        hidden_size: usize,
+        scale: f32,
+        dst: []f32,
+    ) void {
+        const tid: usize = if (token_id < vocab_size) @intCast(token_id) else 0;
+        switch (self.weight_kind) {
+            1 => {
+                const gs: usize = @intCast(self.group_size);
+                const w_u32 = self.w.asSlice(u32);
+                const s_bf16 = self.scales.asSlice(u16);
+                const b_bf16 = self.biases.asSlice(u16);
+                const words_per_row = hidden_size / 8;
+                const groups_per_row = hidden_size / gs;
+                const w_row = w_u32[tid * words_per_row .. (tid + 1) * words_per_row];
+                const s_row = s_bf16[tid * groups_per_row .. (tid + 1) * groups_per_row];
+                const b_row = b_bf16[tid * groups_per_row .. (tid + 1) * groups_per_row];
+                for (0..hidden_size) |c| {
+                    const g = c / gs;
+                    const shift: u5 = @intCast((c % 8) * 4);
+                    const q: f32 = @floatFromInt((w_row[c / 8] >> shift) & 0xF);
+                    const sc: f32 = @bitCast(@as(u32, s_row[g]) << 16);
+                    const bi: f32 = @bitCast(@as(u32, b_row[g]) << 16);
+                    dst[c] = (q * sc + bi) * scale;
+                }
+            },
+            2 => {
+                const w_bf16 = self.w.asSlice(u16);
+                const row = w_bf16[tid * hidden_size .. (tid + 1) * hidden_size];
+                for (0..hidden_size) |c| {
+                    const v: f32 = @bitCast(@as(u32, row[c]) << 16);
+                    dst[c] = v * scale;
+                }
+            },
+            else => {
+                const w_f32 = self.w.asSlice(f32);
+                const row = w_f32[tid * hidden_size .. (tid + 1) * hidden_size];
+                if (scale == 1.0) {
+                    @memcpy(dst[0..hidden_size], row);
+                } else {
+                    for (0..hidden_size) |c| dst[c] = row[c] * scale;
+                }
+            },
+        }
+    }
+};
+
+/// Direct `pread` of a raw safetensors tensor into a shared Metal `DmlxBuf`.
+pub fn loadRawBuf(rt: *MetalRuntime, idx: *const sf.TensorIndex, pool: *sf.FdPool, name: []const u8) !DmlxBuf {
+    const info = idx.get(name) orelse return error.MissingTensor;
+    const nb: usize = @intCast(info.data_len);
+    var buf = try rt.allocBuf(nb, false);
+    errdefer rt.freeBuf(&buf);
+    try idx.preadInto(pool, name, @as([*]u8, @ptrCast(buf.ptr().?))[0..nb]);
+    return buf;
+}
+
+/// Load a safetensors tensor converted to F32 into a shared Metal `DmlxBuf`.
+pub fn loadF32Buf(
+    allocator: std.mem.Allocator,
+    rt: *MetalRuntime,
+    idx: *const sf.TensorIndex,
+    pool: *sf.FdPool,
+    name: []const u8,
+) !DmlxBuf {
+    const info = idx.get(name) orelse return error.MissingTensor;
+    const nelem: usize = @intCast(info.n_elems);
+    var buf = try rt.allocBuf(nelem * @sizeOf(f32), false);
+    errdefer rt.freeBuf(&buf);
+    const dst: [*]f32 = @ptrCast(@alignCast(buf.ptr().?));
+    try idx.loadAsF32Into(pool, name, dst[0..nelem], allocator);
+    return buf;
+}
+
+/// Load the first matching candidate tensor name as F32 into a Metal `DmlxBuf`.
+pub fn loadF32Any(
+    allocator: std.mem.Allocator,
+    rt: *MetalRuntime,
+    idx: *const sf.TensorIndex,
+    pool: *sf.FdPool,
+    candidates: []const []const u8,
+) !DmlxBuf {
+    for (candidates) |name| {
+        if (idx.get(name) != null) return loadF32Buf(allocator, rt, idx, pool, name);
+    }
+    return error.MissingTensor;
+}
+
+/// Try `{base}.{suffix}` across `bases` and load the first hit as F32.
+pub fn loadSubF32(
+    allocator: std.mem.Allocator,
+    rt: *MetalRuntime,
+    idx: *const sf.TensorIndex,
+    pool: *sf.FdPool,
+    bases: []const []const u8,
+    suffix: []const u8,
+) !DmlxBuf {
+    var b: [256]u8 = undefined;
+    for (bases) |base| {
+        const name = try std.fmt.bufPrint(&b, "{s}.{s}", .{ base, suffix });
+        if (idx.get(name) != null) return loadF32Buf(allocator, rt, idx, pool, name);
+    }
+    return error.MissingTensor;
+}
+
+/// Try `{base}.{suffix}` across `bases` and load a scalar F32 (or `default_val`).
+pub fn loadSubScalarF32(
+    allocator: std.mem.Allocator,
+    idx: *const sf.TensorIndex,
+    pool: *sf.FdPool,
+    bases: []const []const u8,
+    suffix: []const u8,
+    default_val: f32,
+) !f32 {
+    var b: [256]u8 = undefined;
+    for (bases) |base| {
+        const name = try std.fmt.bufPrint(&b, "{s}.{s}", .{ base, suffix });
+        if (idx.get(name) != null) {
+            var val = [_]f32{default_val};
+            try idx.loadAsF32Into(pool, name, &val, allocator);
+            return val[0];
+        }
+    }
+    return default_val;
+}
+
+/// Load a quantized triplet (`{stem}.weight`, `{stem}.scales`, `{stem}.biases`)
+/// into any struct with `w`, `scales`, `biases`, `k`, `n`, and `deinit(rt)`.
+pub fn loadRawQ4(
+    comptime Q4Type: type,
+    rt: *MetalRuntime,
+    idx: *const sf.TensorIndex,
+    pool: *sf.FdPool,
+    stem: []const u8,
+    k: i32,
+    n: i32,
+) !Q4Type {
+    var b: [320]u8 = undefined;
+    var q: Q4Type = .{ .k = k, .n = n };
+    errdefer {
+        rt.freeBuf(&q.w);
+        rt.freeBuf(&q.scales);
+        rt.freeBuf(&q.biases);
+    }
+    q.w = try loadRawBuf(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.weight", .{stem}));
+    q.scales = try loadRawBuf(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.scales", .{stem}));
+    q.biases = try loadRawBuf(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.biases", .{stem}));
+    return q;
+}
+
+/// Concatenate multiple `{base}.{part}.{weight,scales,biases}` tensors along axis 0.
+pub fn loadConcatQ4(
+    comptime Q4Type: type,
+    rt: *MetalRuntime,
+    idx: *const sf.TensorIndex,
+    pool: *sf.FdPool,
+    base: []const u8,
+    comptime parts: []const []const u8,
+    k: i32,
+    n: i32,
+) !Q4Type {
+    var names_buf: [parts.len][320]u8 = undefined;
+    var names: [parts.len][]const u8 = undefined;
+    var q: Q4Type = .{ .k = k, .n = n };
+    errdefer {
+        rt.freeBuf(&q.w);
+        rt.freeBuf(&q.scales);
+        rt.freeBuf(&q.biases);
+    }
+    inline for (.{ "weight", "scales", "biases" }, 0..) |field, fi| {
+        var total: usize = 0;
+        inline for (parts, 0..) |part, i| {
+            names[i] = try std.fmt.bufPrint(&names_buf[i], "{s}.{s}.{s}", .{ base, part, field });
+            const info = idx.get(names[i]) orelse return error.MissingTensor;
+            total += @intCast(info.data_len);
+        }
+        var buf = try rt.allocBuf(total, false);
+        errdefer rt.freeBuf(&buf);
+        try idx.loadConcatAxis0Into(pool, &names, @as([*]u8, @ptrCast(buf.ptr().?))[0..total]);
+        switch (fi) {
+            0 => q.w = buf,
+            1 => q.scales = buf,
+            2 => q.biases = buf,
+            else => unreachable,
+        }
+    }
+    return q;
+}
+
+/// Interleaves per-expert `{switch_prefix}.gate_proj` `[E, I, ...]` and `up_proj` `[E, I, ...]`
+/// along axis 1 into `[E, 2*I, ...]`. When `num_experts == 0`, derives `(E, inter, k)` from the
+/// 3D shape of `gate_proj.weight`.
+pub fn loadSwitchGateUp(
+    comptime Q4Type: type,
+    alloc: std.mem.Allocator,
+    rt: *MetalRuntime,
+    idx: *const sf.TensorIndex,
+    pool: *sf.FdPool,
+    switch_prefix: []const u8,
+    num_experts: usize,
+    inter: i32,
+    k: i32,
+) !Q4Type {
+    var gb: [320]u8 = undefined;
+    var ub: [320]u8 = undefined;
+
+    var eff_e = num_experts;
+    var eff_n: i32 = inter * 2;
+    var eff_k: i32 = k;
+    if (eff_e == 0) {
+        const gw_name = try std.fmt.bufPrint(&gb, "{s}.gate_proj.weight", .{switch_prefix});
+        const gwi = idx.get(gw_name) orelse return error.MissingTensor;
+        if (gwi.shape.len != 3) return error.InvalidWeightShape;
+        eff_e = @intCast(gwi.shape[0]);
+        eff_n = @intCast(gwi.shape[1] * 2);
+        eff_k = @intCast(gwi.shape[2] * 8);
+    }
+
+    var q: Q4Type = .{ .k = eff_k, .n = eff_n };
+    errdefer {
+        rt.freeBuf(&q.w);
+        rt.freeBuf(&q.scales);
+        rt.freeBuf(&q.biases);
+    }
+    inline for (.{ "weight", "scales", "biases" }, 0..) |field, fi| {
+        const g_name = try std.fmt.bufPrint(&gb, "{s}.gate_proj.{s}", .{ switch_prefix, field });
+        const u_name = try std.fmt.bufPrint(&ub, "{s}.up_proj.{s}", .{ switch_prefix, field });
+        const gi = idx.get(g_name) orelse return error.MissingTensor;
+        const ui = idx.get(u_name) orelse return error.MissingTensor;
+        const g_len: usize = @intCast(gi.data_len);
+        const u_len: usize = @intCast(ui.data_len);
+        const g_tmp = try alloc.alloc(u8, g_len);
+        defer alloc.free(g_tmp);
+        const u_tmp = try alloc.alloc(u8, u_len);
+        defer alloc.free(u_tmp);
+        try idx.preadInto(pool, g_name, g_tmp);
+        try idx.preadInto(pool, u_name, u_tmp);
+
+        var buf = try rt.allocBuf(g_len + u_len, false);
+        errdefer rt.freeBuf(&buf);
+        const dst: [*]u8 = @ptrCast(buf.ptr().?);
+        const e_g = g_len / eff_e;
+        const e_u = u_len / eff_e;
+        const e_tot = e_g + e_u;
+        for (0..eff_e) |e| {
+            @memcpy(dst[e * e_tot .. e * e_tot + e_g], g_tmp[e * e_g .. (e + 1) * e_g]);
+            @memcpy(dst[e * e_tot + e_g .. (e + 1) * e_tot], u_tmp[e * e_u .. (e + 1) * e_u]);
+        }
+        switch (fi) {
+            0 => q.w = buf,
+            1 => q.scales = buf,
+            2 => q.biases = buf,
+            else => unreachable,
+        }
+    }
+    return q;
+}
+
+/// Load a linear projection from the first matching prefix in `prefixes`, detecting
+/// affine Q4 (and optionally Q3 when `detect_q3` is true), BF16, or F32.
+pub fn loadRawLinearAny(
+    rt: *MetalRuntime,
+    idx: *const sf.TensorIndex,
+    pool: *sf.FdPool,
+    prefixes: []const []const u8,
+    k: i32,
+    n: i32,
+    gs: i32,
+    detect_q3: bool,
+) !RawLinear {
+    var wb: [256]u8 = undefined;
+    var sb: [256]u8 = undefined;
+    var bb: [256]u8 = undefined;
+    for (prefixes) |prefix| {
+        const w_name = try std.fmt.bufPrint(&wb, "{s}.weight", .{prefix});
+        const w_info = idx.get(w_name) orelse continue;
+
+        var lin: RawLinear = .{ .k = k, .n = n, .group_size = gs };
+        errdefer lin.deinit(rt);
+        lin.w = try loadRawBuf(rt, idx, pool, w_name);
+
+        const s_name = try std.fmt.bufPrint(&sb, "{s}.scales", .{prefix});
+        if (idx.get(s_name) != null) {
+            lin.scales = try loadRawBuf(rt, idx, pool, s_name);
+            const b_name = try std.fmt.bufPrint(&bb, "{s}.biases", .{prefix});
+            if (idx.get(b_name) != null) {
+                lin.biases = try loadRawBuf(rt, idx, pool, b_name);
+            } else {
+                lin.biases = try rt.allocBuf(lin.scales.nbytes(), true);
+            }
+            const expected_q3_bytes: usize = if (detect_q3 and (@as(usize, @intCast(k)) & 31) == 0)
+                @as(usize, @intCast(n)) * ((@as(usize, @intCast(k)) >> 5) * 3) * @sizeOf(u32)
+            else
+                0;
+            lin.weight_kind = if (expected_q3_bytes > 0 and w_info.data_len == expected_q3_bytes) 3 else 1;
+        } else {
+            lin.weight_kind = if (w_info.dtype == .F32) 0 else 2;
+        }
+        return lin;
+    }
+    return error.MissingTensor;
+}
+
+/// Try `{base}.{suffix}` across `bases` and load the first matching `RawLinear`.
+pub fn loadSubRawLinear(
+    rt: *MetalRuntime,
+    idx: *const sf.TensorIndex,
+    pool: *sf.FdPool,
+    bases: []const []const u8,
+    suffix: []const u8,
+    k: i32,
+    n: i32,
+    gs: i32,
+    detect_q3: bool,
+) !RawLinear {
+    var b: [256]u8 = undefined;
+    for (bases) |base| {
+        const prefix = try std.fmt.bufPrint(&b, "{s}.{s}", .{ base, suffix });
+        var wb: [256]u8 = undefined;
+        const w_name = try std.fmt.bufPrint(&wb, "{s}.weight", .{prefix});
+        if (idx.get(w_name) != null) {
+            const one = [_][]const u8{prefix};
+            return loadRawLinearAny(rt, idx, pool, &one, k, n, gs, detect_q3);
+        }
+    }
+    return error.MissingTensor;
+}
+
+/// Load a BF16 embedding table into a Metal `DmlxBuf`, using 4-thread parallel
+/// CPU dequantization when stored as affine Q4_G64 (`{stem}.scales` present).
+pub fn loadEmbedBf16(
+    alloc: std.mem.Allocator,
+    rt: *MetalRuntime,
+    idx: *const sf.TensorIndex,
+    pool: *sf.FdPool,
+    stem: []const u8,
+    vocab: u32,
+    hidden: u32,
+    comptime rne: bool,
+) !DmlxBuf {
+    var b: [256]u8 = undefined;
+    const w_name = try std.fmt.bufPrint(&b, "{s}.weight", .{stem});
+    const w_info = idx.get(w_name) orelse return error.MissingTensor;
+    var s_buf: [256]u8 = undefined;
+    const s_name = try std.fmt.bufPrint(&s_buf, "{s}.scales", .{stem});
+    if (idx.get(s_name) == null) return loadRawBuf(rt, idx, pool, w_name);
+
+    var b_buf: [256]u8 = undefined;
+    const b_name = try std.fmt.bufPrint(&b_buf, "{s}.biases", .{stem});
+    const s_info = idx.get(s_name).?;
+    const b_info = idx.get(b_name) orelse return error.MissingTensor;
+
+    const w_raw = try alloc.alloc(u8, @intCast(w_info.data_len));
+    defer alloc.free(w_raw);
+    const s_raw = try alloc.alloc(u8, @intCast(s_info.data_len));
+    defer alloc.free(s_raw);
+    const b_raw = try alloc.alloc(u8, @intCast(b_info.data_len));
+    defer alloc.free(b_raw);
+    try idx.preadInto(pool, w_name, w_raw);
+    try idx.preadInto(pool, s_name, s_raw);
+    try idx.preadInto(pool, b_name, b_raw);
+
+    const v_u: usize = @intCast(vocab);
+    const h_u: usize = @intCast(hidden);
+    var out = try rt.allocBuf(v_u * h_u * @sizeOf(u16), false);
+    errdefer rt.freeBuf(&out);
+
+    const w_u32: [*]const u32 = @ptrCast(@alignCast(w_raw.ptr));
+    const s_u16: [*]const u16 = @ptrCast(@alignCast(s_raw.ptr));
+    const b_u16: [*]const u16 = @ptrCast(@alignCast(b_raw.ptr));
+    const dst_u16: [*]u16 = @ptrCast(@alignCast(out.ptr().?));
+
+    const n_workers: usize = 4;
+    const DeqCtx = struct {
+        w: [*]const u32,
+        s: [*]const u16,
+        b: [*]const u16,
+        dst: [*]u16,
+        h: usize,
+        start: usize,
+        end: usize,
+        fn run(ctx: *@This()) void {
+            const groups = ctx.h / 64;
+            const row_words = ctx.h / 8;
+            for (ctx.start..ctx.end) |row| {
+                const wr = ctx.w + row * row_words;
+                const sr = ctx.s + row * groups;
+                const br = ctx.b + row * groups;
+                const dr = ctx.dst + row * ctx.h;
+                for (0..groups) |g| {
+                    const sc: f32 = @bitCast(@as(u32, sr[g]) << 16);
+                    const bi: f32 = @bitCast(@as(u32, br[g]) << 16);
+                    for (0..8) |wi| {
+                        const word = wr[g * 8 + wi];
+                        inline for (0..8) |nib| {
+                            const q: f32 = @floatFromInt((word >> @intCast(nib * 4)) & 0xF);
+                            const f: f32 = q * sc + bi;
+                            const bits: u32 = @bitCast(f);
+                            dr[g * 64 + wi * 8 + nib] = if (rne)
+                                @truncate((bits +% 0x7FFF +% ((bits >> 16) & 1)) >> 16)
+                            else
+                                @truncate(bits >> 16);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    var ctxs: [n_workers]DeqCtx = undefined;
+    var threads: [n_workers]?std.Thread = .{null} ** n_workers;
+    const stride = (v_u + n_workers - 1) / n_workers;
+    for (0..n_workers) |wi| {
+        const st_r = @min(wi * stride, v_u);
+        const en_r = @min(st_r + stride, v_u);
+        ctxs[wi] = .{ .w = w_u32, .s = s_u16, .b = b_u16, .dst = dst_u16, .h = h_u, .start = st_r, .end = en_r };
+        if (wi > 0 and st_r < en_r) threads[wi] = std.Thread.spawn(.{}, DeqCtx.run, .{&ctxs[wi]}) catch null;
+    }
+    DeqCtx.run(&ctxs[0]);
+    for (1..n_workers) |wi| {
+        if (threads[wi]) |t| t.join() else if (ctxs[wi].start < ctxs[wi].end) DeqCtx.run(&ctxs[wi]);
+    }
+    return out;
+}

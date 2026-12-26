@@ -400,20 +400,7 @@ const ThinkerImpl = struct {
         self.releasePrefillScratch();
         self.releasePrefillSharedScratch();
 
-        shim.release(&self.b_h);
-        shim.release(&self.b_normed);
-        shim.release(&self.b_qkv);
-        shim.release(&self.b_q_rope);
-        shim.release(&self.b_attn_out);
-        shim.release(&self.b_top_idx);
-        shim.release(&self.b_top_w);
-        shim.release(&self.b_moe_mid);
-        shim.release(&self.b_logits);
-        shim.release(&self.b_batch_toks);
-        shim.release(&self.b_batch_pos);
-        shim.release(&self.b_batch_kv_start);
-        shim.release(&self.b_batch_rope);
-        shim.release(&self.b_argmax_tok);
+        vc.releasePrefixedFields(self, "b_");
 
         self.embed_tokens.deinit();
         self.final_norm.deinit();
@@ -425,37 +412,7 @@ const ThinkerImpl = struct {
             self.kv_v_cache[i].deinit();
         }
 
-        shim.release(&self.p_embed_q4);
-        shim.release(&self.p_rmsnorm);
-        shim.release(&self.p_q4_gemv);
-        shim.release(&self.p_qk_norm_rope_kvwrite);
-        shim.release(&self.p_gqa_decode_attn);
-        shim.release(&self.p_rmsnorm_router_q4_topk8);
-        shim.release(&self.p_moe_gu_swiglu_q4);
-        shim.release(&self.p_moe_down_combine_q4);
-        shim.release(&self.p_qk_norm_rope_kvwrite_q8);
-        shim.release(&self.p_gqa_decode_attn_q8);
-        shim.release(&self.p_embed_q4_batch);
-        shim.release(&self.p_rmsnorm_batch);
-        shim.release(&self.p_q4_gemv_batch);
-        shim.release(&self.p_qk_norm_rope_kvwrite_batch);
-        shim.release(&self.p_gqa_decode_attn_batch);
-        shim.release(&self.p_qk_norm_rope_kvwrite_causal);
-        shim.release(&self.p_gqa_causal_attn);
-        shim.release(&self.p_bf16_to_q8_batch);
-        shim.release(&self.p_qk_norm_rope_kvwrite_batch_q8);
-        shim.release(&self.p_gqa_decode_attn_batch_q8);
-        shim.release(&self.p_rmsnorm_router_q4_topk8_batch);
-        shim.release(&self.p_moe_gu_swiglu_q4_batch);
-        shim.release(&self.p_moe_down_combine_q4_batch);
-        shim.release(&self.p_moe_pack_prefill);
-        shim.release(&self.p_moe_gu_swiglu_prefill);
-        shim.release(&self.p_moe_down_prefill);
-        shim.release(&self.p_moe_reduce_add_prefill);
-        shim.release(&self.p_add_bf16_inplace);
-        shim.release(&self.p_copy_bf16);
-        shim.release(&self.p_qk_norm_rope_kvwrite_mrope);
-        shim.release(&self.p_argmax_bf16);
+        vc.releasePrefixedFields(self, "p_");
 
         shim.release(&self.lib);
         shim.release(&self.queue);
@@ -504,48 +461,40 @@ pub export fn qwen3_omni_native_create(desc_opt: ?*const Qwen3OmniModelDesc) cal
         .rms_norm_eps = desc.rms_norm_eps,
     };
 
-    eng.p_embed_q4 = shim.makePso(dev, lib, "omni_embed_q4", "qwen3_omni");
-    eng.p_rmsnorm = shim.makePso(dev, lib, "omni_rmsnorm", "qwen3_omni");
-    eng.p_q4_gemv = shim.makePso(dev, lib, "omni_q4_gemv", "qwen3_omni");
-    eng.p_qk_norm_rope_kvwrite = shim.makePso(dev, lib, "omni_qk_norm_rope_kvwrite", "qwen3_omni");
-    eng.p_gqa_decode_attn = shim.makePso(dev, lib, "omni_gqa_decode_attn", "qwen3_omni");
-    eng.p_rmsnorm_router_q4_topk8 = shim.makePso(dev, lib, "omni_rmsnorm_router_q4_topk8", "qwen3_omni");
-    eng.p_moe_gu_swiglu_q4 = shim.makePso(dev, lib, "omni_moe_gu_swiglu_q4", "qwen3_omni");
-    eng.p_moe_down_combine_q4 = shim.makePso(dev, lib, "omni_moe_down_combine_q4", "qwen3_omni");
-    eng.p_qk_norm_rope_kvwrite_q8 = shim.makePso(dev, lib, "omni_qk_norm_rope_kvwrite_q8", "qwen3_omni");
-    eng.p_gqa_decode_attn_q8 = shim.makePso(dev, lib, "omni_gqa_decode_attn_q8", "qwen3_omni");
-    eng.p_embed_q4_batch = shim.makePso(dev, lib, "omni_embed_q4_batch", "qwen3_omni");
-    eng.p_rmsnorm_batch = shim.makePso(dev, lib, "omni_rmsnorm_batch", "qwen3_omni");
-    eng.p_q4_gemv_batch = shim.makePso(dev, lib, "omni_q4_gemv_batch", "qwen3_omni");
-    eng.p_qk_norm_rope_kvwrite_batch = shim.makePso(dev, lib, "omni_qk_norm_rope_kvwrite_batch", "qwen3_omni");
-    eng.p_gqa_decode_attn_batch = shim.makePso(dev, lib, "omni_gqa_decode_attn_batch", "qwen3_omni");
-    eng.p_qk_norm_rope_kvwrite_causal = shim.makePso(dev, lib, "omni_qk_norm_rope_kvwrite_causal", "qwen3_omni");
-    eng.p_gqa_causal_attn = shim.makePso(dev, lib, "omni_gqa_causal_attn", "qwen3_omni");
-    eng.p_bf16_to_q8_batch = shim.makePso(dev, lib, "omni_bf16_to_q8_batch", "qwen3_omni");
-    eng.p_qk_norm_rope_kvwrite_batch_q8 = shim.makePso(dev, lib, "omni_qk_norm_rope_kvwrite_batch_q8", "qwen3_omni");
-    eng.p_gqa_decode_attn_batch_q8 = shim.makePso(dev, lib, "omni_gqa_decode_attn_batch_q8", "qwen3_omni");
-    eng.p_rmsnorm_router_q4_topk8_batch = shim.makePso(dev, lib, "omni_rmsnorm_router_q4_topk8_batch", "qwen3_omni");
-    eng.p_moe_gu_swiglu_q4_batch = shim.makePso(dev, lib, "omni_moe_gu_swiglu_q4_batch", "qwen3_omni");
-    eng.p_moe_down_combine_q4_batch = shim.makePso(dev, lib, "omni_moe_down_combine_q4_batch", "qwen3_omni");
-    eng.p_moe_pack_prefill = shim.makePso(dev, lib, "omni_moe_pack_prefill", "qwen3_omni");
-    eng.p_moe_gu_swiglu_prefill = shim.makePso(dev, lib, "omni_moe_gu_swiglu_prefill", "qwen3_omni");
-    eng.p_moe_down_prefill = shim.makePso(dev, lib, "omni_moe_down_prefill", "qwen3_omni");
-    eng.p_moe_reduce_add_prefill = shim.makePso(dev, lib, "omni_moe_reduce_add_prefill", "qwen3_omni");
-    eng.p_add_bf16_inplace = shim.makePso(dev, lib, "omni_add_bf16_inplace", "qwen3_omni");
-    eng.p_copy_bf16 = shim.makePso(dev, lib, "omni_copy_bf16", "qwen3_omni");
-    eng.p_qk_norm_rope_kvwrite_mrope = shim.makePso(dev, lib, "omni_qk_norm_rope_kvwrite_mrope", "qwen3_omni");
-    eng.p_argmax_bf16 = shim.makePso(dev, lib, "omni_argmax_bf16", "qwen3_omni");
-
-    if (eng.p_embed_q4 == null or eng.p_rmsnorm == null or eng.p_q4_gemv == null or
-        eng.p_qk_norm_rope_kvwrite == null or eng.p_gqa_decode_attn == null or
-        eng.p_rmsnorm_router_q4_topk8 == null or eng.p_moe_gu_swiglu_q4 == null or
-        eng.p_moe_down_combine_q4 == null or eng.p_qk_norm_rope_kvwrite_q8 == null or
-        eng.p_gqa_decode_attn_q8 == null or eng.p_embed_q4_batch == null or
-        eng.p_rmsnorm_batch == null or eng.p_q4_gemv_batch == null or
-        eng.p_qk_norm_rope_kvwrite_batch == null or eng.p_gqa_decode_attn_batch == null or
-        eng.p_rmsnorm_router_q4_topk8_batch == null or eng.p_moe_gu_swiglu_q4_batch == null or
-        eng.p_moe_down_combine_q4_batch == null)
-    {
+    const thinker_psos = [_]vc.PsoSpec{
+        .{ .field = "p_embed_q4", .kernel = "omni_embed_q4" },
+        .{ .field = "p_rmsnorm", .kernel = "omni_rmsnorm" },
+        .{ .field = "p_q4_gemv", .kernel = "omni_q4_gemv" },
+        .{ .field = "p_qk_norm_rope_kvwrite", .kernel = "omni_qk_norm_rope_kvwrite" },
+        .{ .field = "p_gqa_decode_attn", .kernel = "omni_gqa_decode_attn" },
+        .{ .field = "p_rmsnorm_router_q4_topk8", .kernel = "omni_rmsnorm_router_q4_topk8" },
+        .{ .field = "p_moe_gu_swiglu_q4", .kernel = "omni_moe_gu_swiglu_q4" },
+        .{ .field = "p_moe_down_combine_q4", .kernel = "omni_moe_down_combine_q4" },
+        .{ .field = "p_qk_norm_rope_kvwrite_q8", .kernel = "omni_qk_norm_rope_kvwrite_q8" },
+        .{ .field = "p_gqa_decode_attn_q8", .kernel = "omni_gqa_decode_attn_q8" },
+        .{ .field = "p_embed_q4_batch", .kernel = "omni_embed_q4_batch" },
+        .{ .field = "p_rmsnorm_batch", .kernel = "omni_rmsnorm_batch" },
+        .{ .field = "p_q4_gemv_batch", .kernel = "omni_q4_gemv_batch" },
+        .{ .field = "p_qk_norm_rope_kvwrite_batch", .kernel = "omni_qk_norm_rope_kvwrite_batch" },
+        .{ .field = "p_gqa_decode_attn_batch", .kernel = "omni_gqa_decode_attn_batch" },
+        .{ .field = "p_qk_norm_rope_kvwrite_causal", .kernel = "omni_qk_norm_rope_kvwrite_causal", .required = false },
+        .{ .field = "p_gqa_causal_attn", .kernel = "omni_gqa_causal_attn", .required = false },
+        .{ .field = "p_bf16_to_q8_batch", .kernel = "omni_bf16_to_q8_batch", .required = false },
+        .{ .field = "p_qk_norm_rope_kvwrite_batch_q8", .kernel = "omni_qk_norm_rope_kvwrite_batch_q8", .required = false },
+        .{ .field = "p_gqa_decode_attn_batch_q8", .kernel = "omni_gqa_decode_attn_batch_q8", .required = false },
+        .{ .field = "p_rmsnorm_router_q4_topk8_batch", .kernel = "omni_rmsnorm_router_q4_topk8_batch" },
+        .{ .field = "p_moe_gu_swiglu_q4_batch", .kernel = "omni_moe_gu_swiglu_q4_batch" },
+        .{ .field = "p_moe_down_combine_q4_batch", .kernel = "omni_moe_down_combine_q4_batch" },
+        .{ .field = "p_moe_pack_prefill", .kernel = "omni_moe_pack_prefill", .required = false },
+        .{ .field = "p_moe_gu_swiglu_prefill", .kernel = "omni_moe_gu_swiglu_prefill", .required = false },
+        .{ .field = "p_moe_down_prefill", .kernel = "omni_moe_down_prefill", .required = false },
+        .{ .field = "p_moe_reduce_add_prefill", .kernel = "omni_moe_reduce_add_prefill", .required = false },
+        .{ .field = "p_add_bf16_inplace", .kernel = "omni_add_bf16_inplace", .required = false },
+        .{ .field = "p_copy_bf16", .kernel = "omni_copy_bf16", .required = false },
+        .{ .field = "p_qk_norm_rope_kvwrite_mrope", .kernel = "omni_qk_norm_rope_kvwrite_mrope", .required = false },
+        .{ .field = "p_argmax_bf16", .kernel = "omni_argmax_bf16", .required = false },
+    };
+    if (!vc.loadPsoTable(dev, lib, eng, &thinker_psos, "qwen3_omni")) {
         qwen3_omni_native_destroy(@ptrCast(eng));
         return null;
     }
@@ -2143,23 +2092,12 @@ const TalkerImpl = struct {
 
     fn releasePrefillScratch(self: *TalkerImpl) void {
         self.pf_cap = 0;
-        shim.release(&self.pf_h);
-        shim.release(&self.pf_normed);
-        shim.release(&self.pf_qkv);
-        shim.release(&self.pf_q_rope);
-        shim.release(&self.pf_attn_out);
-        shim.release(&self.pf_top_idx);
-        shim.release(&self.pf_top_w);
-        shim.release(&self.pf_sh_gate);
-        shim.release(&self.pf_moe_mid);
-        shim.release(&self.pf_sh_mid);
+        vc.releasePrefixedFields(self, "pf_");
     }
 
     fn releaseMlpScratch(self: *TalkerImpl) void {
         self.mlp_cap = 0;
-        shim.release(&self.mlp_in);
-        shim.release(&self.mlp_mid);
-        shim.release(&self.mlp_out);
+        vc.releasePrefixedFields(self, "mlp_");
     }
 
     fn deinit(self: *TalkerImpl) void {
@@ -2167,17 +2105,7 @@ const TalkerImpl = struct {
         vc.destroyResidency(self.queue, &self.rset);
         self.releasePrefillScratch();
         self.releaseMlpScratch();
-        shim.release(&self.b_h);
-        shim.release(&self.b_normed);
-        shim.release(&self.b_qkv);
-        shim.release(&self.b_q_rope);
-        shim.release(&self.b_attn_out);
-        shim.release(&self.b_top_idx);
-        shim.release(&self.b_top_w);
-        shim.release(&self.b_sh_gate);
-        shim.release(&self.b_moe_mid);
-        shim.release(&self.b_sh_mid);
-        shim.release(&self.b_logits);
+        vc.releasePrefixedFields(self, "b_");
         self.final_norm.deinit();
         self.codec_head.deinit();
         self.text_proj.deinit();
@@ -2188,23 +2116,7 @@ const TalkerImpl = struct {
             self.kv_k_cache[i].deinit();
             self.kv_v_cache[i].deinit();
         }
-        shim.release(&self.p_rmsnorm);
-        shim.release(&self.p_q4_gemv);
-        shim.release(&self.p_q4_gemv_batch);
-        shim.release(&self.p_bias_act_bf16);
-        shim.release(&self.p_qk_norm_rope_kvwrite);
-        shim.release(&self.p_gqa_decode_attn);
-        shim.release(&self.p_rmsnorm_router_topk6);
-        shim.release(&self.p_moe_gu_swiglu);
-        shim.release(&self.p_shared_gu_swiglu);
-        shim.release(&self.p_moe_shared_down);
-        shim.release(&self.p_rmsnorm_batch);
-        shim.release(&self.p_qk_norm_rope_kvwrite_causal);
-        shim.release(&self.p_gqa_causal_attn);
-        shim.release(&self.p_rmsnorm_router_topk6_batch);
-        shim.release(&self.p_moe_gu_swiglu_batch);
-        shim.release(&self.p_shared_gu_swiglu_batch);
-        shim.release(&self.p_moe_shared_down_batch);
+        vc.releasePrefixedFields(self, "p_");
         shim.release(&self.lib);
         shim.release(&self.queue);
         shim.release(&self.dev);
@@ -2252,28 +2164,26 @@ pub export fn qwen3_omni_talker_native_create(desc_opt: ?*const Qwen3OmniTalkerD
         .rms_norm_eps = desc.rms_norm_eps,
     };
 
-    eng.p_rmsnorm = shim.makePso(dev, lib, "talker_rmsnorm", "qwen3_omni_talker");
-    eng.p_q4_gemv = shim.makePso(dev, lib, "omni_q4_gemv", "qwen3_omni_talker");
-    eng.p_q4_gemv_batch = shim.makePso(dev, lib, "omni_q4_gemv_batch", "qwen3_omni_talker");
-    eng.p_bias_act_bf16 = shim.makePso(dev, lib, "omni_bias_act_bf16", "qwen3_omni_talker");
-    eng.p_qk_norm_rope_kvwrite = shim.makePso(dev, lib, "talker_qk_norm_rope_kvwrite", "qwen3_omni_talker");
-    eng.p_gqa_decode_attn = shim.makePso(dev, lib, "omni_gqa_decode_attn", "qwen3_omni_talker");
-    eng.p_rmsnorm_router_topk6 = shim.makePso(dev, lib, "talker_rmsnorm_router_q4_topk6", "qwen3_omni_talker");
-    eng.p_moe_gu_swiglu = shim.makePso(dev, lib, "talker_moe_gu_swiglu_q4", "qwen3_omni_talker");
-    eng.p_shared_gu_swiglu = shim.makePso(dev, lib, "talker_shared_gu_swiglu_q4", "qwen3_omni_talker");
-    eng.p_moe_shared_down = shim.makePso(dev, lib, "talker_moe_shared_down_combine_q4", "qwen3_omni_talker");
-    eng.p_rmsnorm_batch = shim.makePso(dev, lib, "talker_rmsnorm_batch", "qwen3_omni_talker");
-    eng.p_qk_norm_rope_kvwrite_causal = shim.makePso(dev, lib, "talker_qk_norm_rope_kvwrite_causal", "qwen3_omni_talker");
-    eng.p_gqa_causal_attn = shim.makePso(dev, lib, "talker_gqa_causal_attn", "qwen3_omni_talker");
-    eng.p_rmsnorm_router_topk6_batch = shim.makePso(dev, lib, "talker_rmsnorm_router_q4_topk6_batch", "qwen3_omni_talker");
-    eng.p_moe_gu_swiglu_batch = shim.makePso(dev, lib, "talker_moe_gu_swiglu_q4_batch", "qwen3_omni_talker");
-    eng.p_shared_gu_swiglu_batch = shim.makePso(dev, lib, "talker_shared_gu_swiglu_q4_batch", "qwen3_omni_talker");
-    eng.p_moe_shared_down_batch = shim.makePso(dev, lib, "talker_moe_shared_down_combine_q4_batch", "qwen3_omni_talker");
-
-    if (eng.p_rmsnorm == null or eng.p_q4_gemv == null or eng.p_qk_norm_rope_kvwrite == null or
-        eng.p_gqa_decode_attn == null or eng.p_rmsnorm_router_topk6 == null or
-        eng.p_moe_gu_swiglu == null or eng.p_shared_gu_swiglu == null or eng.p_moe_shared_down == null)
-    {
+    const talker_psos = [_]vc.PsoSpec{
+        .{ .field = "p_rmsnorm", .kernel = "talker_rmsnorm" },
+        .{ .field = "p_q4_gemv", .kernel = "omni_q4_gemv" },
+        .{ .field = "p_q4_gemv_batch", .kernel = "omni_q4_gemv_batch", .required = false },
+        .{ .field = "p_bias_act_bf16", .kernel = "omni_bias_act_bf16", .required = false },
+        .{ .field = "p_qk_norm_rope_kvwrite", .kernel = "talker_qk_norm_rope_kvwrite" },
+        .{ .field = "p_gqa_decode_attn", .kernel = "omni_gqa_decode_attn" },
+        .{ .field = "p_rmsnorm_router_topk6", .kernel = "talker_rmsnorm_router_q4_topk6" },
+        .{ .field = "p_moe_gu_swiglu", .kernel = "talker_moe_gu_swiglu_q4" },
+        .{ .field = "p_shared_gu_swiglu", .kernel = "talker_shared_gu_swiglu_q4" },
+        .{ .field = "p_moe_shared_down", .kernel = "talker_moe_shared_down_combine_q4" },
+        .{ .field = "p_rmsnorm_batch", .kernel = "talker_rmsnorm_batch", .required = false },
+        .{ .field = "p_qk_norm_rope_kvwrite_causal", .kernel = "talker_qk_norm_rope_kvwrite_causal", .required = false },
+        .{ .field = "p_gqa_causal_attn", .kernel = "talker_gqa_causal_attn", .required = false },
+        .{ .field = "p_rmsnorm_router_topk6_batch", .kernel = "talker_rmsnorm_router_q4_topk6_batch", .required = false },
+        .{ .field = "p_moe_gu_swiglu_batch", .kernel = "talker_moe_gu_swiglu_q4_batch", .required = false },
+        .{ .field = "p_shared_gu_swiglu_batch", .kernel = "talker_shared_gu_swiglu_q4_batch", .required = false },
+        .{ .field = "p_moe_shared_down_batch", .kernel = "talker_moe_shared_down_combine_q4_batch", .required = false },
+    };
+    if (!vc.loadPsoTable(dev, lib, eng, &talker_psos, "qwen3_omni_talker")) {
         qwen3_omni_talker_native_destroy(@ptrCast(eng));
         return null;
     }
@@ -2967,27 +2877,8 @@ const CodePredImpl = struct {
             self.codec_embeddings[g].deinit();
             self.lm_heads[g].deinit();
         }
-        shim.release(&self.b_past);
-        shim.release(&self.b_h);
-        shim.release(&self.b_sum_embed);
-        shim.release(&self.b_normed);
-        shim.release(&self.b_q);
-        shim.release(&self.b_k);
-        shim.release(&self.b_v);
-        shim.release(&self.b_q_rope);
-        shim.release(&self.b_attn_out);
-        shim.release(&self.b_mid);
-        shim.release(&self.b_logits);
-        shim.release(&self.b_out_codes);
-
-        shim.release(&self.p_rmsnorm);
-        shim.release(&self.p_q4_gemv);
-        shim.release(&self.p_q4_qkv_gemv);
-        shim.release(&self.p_q4_gate_up_swiglu);
-        shim.release(&self.p_qk_norm_rope_kvwrite);
-        shim.release(&self.p_gqa2_attn);
-        shim.release(&self.p_argmax_embed_accum);
-        shim.release(&self.p_embed_c0_q4);
+        vc.releasePrefixedFields(self, "b_");
+        vc.releasePrefixedFields(self, "p_");
         shim.release(&self.lib);
         shim.release(&self.queue);
         shim.release(&self.dev);
@@ -3025,19 +2916,17 @@ pub export fn qwen3_omni_codepred_native_create(desc_opt: ?*const Qwen3OmniCodeP
         .rms_norm_eps = desc.rms_norm_eps,
     };
 
-    eng.p_rmsnorm = shim.makePso(dev, lib, "talker_rmsnorm", "qwen3_omni_codepred");
-    eng.p_q4_gemv = shim.makePso(dev, lib, "cp_q4_gemv", "qwen3_omni_codepred");
-    eng.p_q4_qkv_gemv = shim.makePso(dev, lib, "cp_q4_qkv_gemv", "qwen3_omni_codepred");
-    eng.p_q4_gate_up_swiglu = shim.makePso(dev, lib, "cp_q4_gate_up_swiglu", "qwen3_omni_codepred");
-    eng.p_qk_norm_rope_kvwrite = shim.makePso(dev, lib, "cp_qk_norm_rope_kvwrite", "qwen3_omni_codepred");
-    eng.p_gqa2_attn = shim.makePso(dev, lib, "cp_gqa2_attn", "qwen3_omni_codepred");
-    eng.p_argmax_embed_accum = shim.makePso(dev, lib, "cp_argmax_embed_accum", "qwen3_omni_codepred");
-    eng.p_embed_c0_q4 = shim.makePso(dev, lib, "cp_embed_c0_q4", "qwen3_omni_codepred");
-
-    if (eng.p_rmsnorm == null or eng.p_q4_gemv == null or eng.p_q4_qkv_gemv == null or
-        eng.p_q4_gate_up_swiglu == null or eng.p_qk_norm_rope_kvwrite == null or
-        eng.p_gqa2_attn == null or eng.p_argmax_embed_accum == null or eng.p_embed_c0_q4 == null)
-    {
+    const cp_psos = [_]vc.PsoSpec{
+        .{ .field = "p_rmsnorm", .kernel = "talker_rmsnorm" },
+        .{ .field = "p_q4_gemv", .kernel = "cp_q4_gemv" },
+        .{ .field = "p_q4_qkv_gemv", .kernel = "cp_q4_qkv_gemv" },
+        .{ .field = "p_q4_gate_up_swiglu", .kernel = "cp_q4_gate_up_swiglu" },
+        .{ .field = "p_qk_norm_rope_kvwrite", .kernel = "cp_qk_norm_rope_kvwrite" },
+        .{ .field = "p_gqa2_attn", .kernel = "cp_gqa2_attn" },
+        .{ .field = "p_argmax_embed_accum", .kernel = "cp_argmax_embed_accum" },
+        .{ .field = "p_embed_c0_q4", .kernel = "cp_embed_c0_q4" },
+    };
+    if (!vc.loadPsoTable(dev, lib, eng, &cp_psos, "qwen3_omni_codepred")) {
         qwen3_omni_codepred_native_destroy(@ptrCast(eng));
         return null;
     }

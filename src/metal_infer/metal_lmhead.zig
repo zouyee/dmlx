@@ -8,6 +8,7 @@ const std = @import("std");
 const rt_mod = @import("metal_runtime.zig");
 const draft_tree = @import("../models/common/draft_tree.zig");
 const shim = @import("metal_shim.zig");
+const vc = @import("verify_common.zig");
 const shaders = @import("shaders.zig");
 
 pub const DmlxLmHead = opaque {};
@@ -68,37 +69,8 @@ const DmlxLmHeadImpl = struct {
     bp_part_cap: usize = 0,
 
     fn deinit(self: *DmlxLmHeadImpl) void {
-        shim.release(&self.buf_bp_surv);
-        shim.release(&self.buf_bp_tau);
-        shim.release(&self.buf_bp_tau_parts);
-        shim.release(&self.buf_bp_max);
-        shim.release(&self.buf_bp_hi);
-        shim.release(&self.buf_pv);
-        shim.release(&self.buf_pi);
-        shim.release(&self.buf_dummy_rej);
-        shim.release(&self.p_bp_p2_bf16);
-        shim.release(&self.p_bp_p2_f16);
-        shim.release(&self.p_bp_tau);
-        shim.release(&self.p_bp_p1_bf16);
-        shim.release(&self.p_bp_p1_f16);
-        shim.release(&self.p_sample_reduce_batch);
-        shim.release(&self.p_reduce_n);
-        shim.release(&self.p_topk_m16_bf16_wk6);
-        shim.release(&self.p_topk_m16_f16_wk6);
-        shim.release(&self.p_topk_m16_bf16_wk8);
-        shim.release(&self.p_topk_m16_f16_wk8);
-        shim.release(&self.p_topk_m8_bf16_wk6);
-        shim.release(&self.p_topk_m8_f16_wk6);
-        shim.release(&self.p_topk_m8_bf16_wk8);
-        shim.release(&self.p_topk_m8_f16_wk8);
-        shim.release(&self.p_m16_bf16_wk6);
-        shim.release(&self.p_m16_f16_wk6);
-        shim.release(&self.p_m16_bf16_wk8);
-        shim.release(&self.p_m16_f16_wk8);
-        shim.release(&self.p_bf16_wk6);
-        shim.release(&self.p_f16_wk6);
-        shim.release(&self.p_bf16_wk8);
-        shim.release(&self.p_f16_wk8);
+        vc.releasePrefixedFields(self, "buf_");
+        vc.releasePrefixedFields(self, "p_");
         shim.release(&self.dev);
     }
 
@@ -160,29 +132,32 @@ pub export fn dmlx_lmhead_create_with_device(mtl_device: ?*anyopaque) callconv(.
     const h = std.heap.c_allocator.create(DmlxLmHeadImpl) catch return null;
     h.* = .{ .dev = shim.retain(raw_dev) };
 
-    h.p_f16_wk8 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_argmax_f16_wk8", "metal_lmhead");
-    h.p_bf16_wk8 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_argmax_bf16_wk8", "metal_lmhead");
-    h.p_f16_wk6 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_argmax_f16_wk6", "metal_lmhead");
-    h.p_bf16_wk6 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_argmax_bf16_wk6", "metal_lmhead");
-    h.p_m16_f16_wk8 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_argmax_m16_f16_wk8", "metal_lmhead");
-    h.p_m16_bf16_wk8 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_argmax_m16_bf16_wk8", "metal_lmhead");
-    h.p_m16_f16_wk6 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_argmax_m16_f16_wk6", "metal_lmhead");
-    h.p_m16_bf16_wk6 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_argmax_m16_bf16_wk6", "metal_lmhead");
-    h.p_topk_m8_f16_wk8 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_topk_m8_f16_wk8", "metal_lmhead");
-    h.p_topk_m8_bf16_wk8 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_topk_m8_bf16_wk8", "metal_lmhead");
-    h.p_topk_m8_f16_wk6 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_topk_m8_f16_wk6", "metal_lmhead");
-    h.p_topk_m8_bf16_wk6 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_topk_m8_bf16_wk6", "metal_lmhead");
-    h.p_topk_m16_f16_wk8 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_topk_m16_f16_wk8", "metal_lmhead");
-    h.p_topk_m16_bf16_wk8 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_topk_m16_bf16_wk8", "metal_lmhead");
-    h.p_topk_m16_f16_wk6 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_topk_m16_f16_wk6", "metal_lmhead");
-    h.p_topk_m16_bf16_wk6 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q4_g64_topk_m16_bf16_wk6", "metal_lmhead");
-    h.p_reduce_n = shim.makePso(raw_dev, lib, "dmlx_lmhead_argmax_reduce_n", "metal_lmhead");
-    h.p_sample_reduce_batch = shim.makePso(raw_dev, lib, "dmlx_sample_topk_reduce_batch", "metal_lmhead");
-    h.p_bp_p1_f16 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q8_bp_phase1_f16", "metal_lmhead");
-    h.p_bp_p1_bf16 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q8_bp_phase1_bf16", "metal_lmhead");
-    h.p_bp_tau = shim.makePso(raw_dev, lib, "dmlx_lmhead_q8_bp_tau_reduce", "metal_lmhead");
-    h.p_bp_p2_f16 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q8_bp_phase2_f16", "metal_lmhead");
-    h.p_bp_p2_bf16 = shim.makePso(raw_dev, lib, "dmlx_lmhead_q8_bp_phase2_bf16", "metal_lmhead");
+    const psos = [_]vc.PsoSpec{
+        .{ .field = "p_f16_wk8", .kernel = "dmlx_lmhead_q4_g64_argmax_f16_wk8" },
+        .{ .field = "p_bf16_wk8", .kernel = "dmlx_lmhead_q4_g64_argmax_bf16_wk8" },
+        .{ .field = "p_f16_wk6", .kernel = "dmlx_lmhead_q4_g64_argmax_f16_wk6" },
+        .{ .field = "p_bf16_wk6", .kernel = "dmlx_lmhead_q4_g64_argmax_bf16_wk6" },
+        .{ .field = "p_m16_f16_wk8", .kernel = "dmlx_lmhead_q4_g64_argmax_m16_f16_wk8" },
+        .{ .field = "p_m16_bf16_wk8", .kernel = "dmlx_lmhead_q4_g64_argmax_m16_bf16_wk8" },
+        .{ .field = "p_m16_f16_wk6", .kernel = "dmlx_lmhead_q4_g64_argmax_m16_f16_wk6" },
+        .{ .field = "p_m16_bf16_wk6", .kernel = "dmlx_lmhead_q4_g64_argmax_m16_bf16_wk6" },
+        .{ .field = "p_topk_m8_f16_wk8", .kernel = "dmlx_lmhead_q4_g64_topk_m8_f16_wk8" },
+        .{ .field = "p_topk_m8_bf16_wk8", .kernel = "dmlx_lmhead_q4_g64_topk_m8_bf16_wk8" },
+        .{ .field = "p_topk_m8_f16_wk6", .kernel = "dmlx_lmhead_q4_g64_topk_m8_f16_wk6" },
+        .{ .field = "p_topk_m8_bf16_wk6", .kernel = "dmlx_lmhead_q4_g64_topk_m8_bf16_wk6" },
+        .{ .field = "p_topk_m16_f16_wk8", .kernel = "dmlx_lmhead_q4_g64_topk_m16_f16_wk8" },
+        .{ .field = "p_topk_m16_bf16_wk8", .kernel = "dmlx_lmhead_q4_g64_topk_m16_bf16_wk8" },
+        .{ .field = "p_topk_m16_f16_wk6", .kernel = "dmlx_lmhead_q4_g64_topk_m16_f16_wk6" },
+        .{ .field = "p_topk_m16_bf16_wk6", .kernel = "dmlx_lmhead_q4_g64_topk_m16_bf16_wk6" },
+        .{ .field = "p_reduce_n", .kernel = "dmlx_lmhead_argmax_reduce_n" },
+        .{ .field = "p_sample_reduce_batch", .kernel = "dmlx_sample_topk_reduce_batch" },
+        .{ .field = "p_bp_p1_f16", .kernel = "dmlx_lmhead_q8_bp_phase1_f16" },
+        .{ .field = "p_bp_p1_bf16", .kernel = "dmlx_lmhead_q8_bp_phase1_bf16" },
+        .{ .field = "p_bp_tau", .kernel = "dmlx_lmhead_q8_bp_tau_reduce" },
+        .{ .field = "p_bp_p2_f16", .kernel = "dmlx_lmhead_q8_bp_phase2_f16" },
+        .{ .field = "p_bp_p2_bf16", .kernel = "dmlx_lmhead_q8_bp_phase2_bf16" },
+    };
+    const psos_ok = vc.loadPsoTable(raw_dev, lib, h, &psos, "metal_lmhead");
     h.buf_dummy_rej = shim.allocBuf(raw_dev, @sizeOf(draft_tree.DmlxRejectRow), false);
     if (h.buf_dummy_rej) |b| {
         if (shim.c_api.dmlx_mtl_buf_contents(b)) |p| {
@@ -190,14 +165,7 @@ pub export fn dmlx_lmhead_create_with_device(mtl_device: ?*anyopaque) callconv(.
         }
     }
 
-    if (h.p_f16_wk8 == null or h.p_bf16_wk8 == null or h.p_f16_wk6 == null or h.p_bf16_wk6 == null or
-        h.p_m16_f16_wk8 == null or h.p_m16_bf16_wk8 == null or h.p_m16_f16_wk6 == null or h.p_m16_bf16_wk6 == null or
-        h.p_topk_m8_f16_wk8 == null or h.p_topk_m8_bf16_wk8 == null or h.p_topk_m8_f16_wk6 == null or h.p_topk_m8_bf16_wk6 == null or
-        h.p_topk_m16_f16_wk8 == null or h.p_topk_m16_bf16_wk8 == null or h.p_topk_m16_f16_wk6 == null or h.p_topk_m16_bf16_wk6 == null or
-        h.p_reduce_n == null or h.p_sample_reduce_batch == null or
-        h.p_bp_p1_f16 == null or h.p_bp_p1_bf16 == null or h.p_bp_tau == null or h.p_bp_p2_f16 == null or h.p_bp_p2_bf16 == null or
-        h.buf_dummy_rej == null)
-    {
+    if (!psos_ok or h.buf_dummy_rej == null) {
         h.deinit();
         std.heap.c_allocator.destroy(h);
         return null;

@@ -631,49 +631,7 @@ const Ink2EngineImpl = struct {
     pf_tap: ?*anyopaque = null,
 
     fn releasePfScratch(self: *Ink2EngineImpl) void {
-        shim.release(&self.pf_emb_raw);
-        shim.release(&self.pf_vis_stage);
-        shim.release(&self.pf_h);
-        shim.release(&self.pf_prelude_h);
-        shim.release(&self.pf_normed_res);
-        shim.release(&self.pf_blocks);
-        shim.release(&self.pf_prelude_blocks);
-        shim.release(&self.pf_bank_blocks);
-        shim.release(&self.pf_bank_hidden);
-        shim.release(&self.pf_messages);
-        shim.release(&self.pf_messages_alt);
-        shim.release(&self.pf_depth_out);
-        shim.release(&self.pf_gate_jn);
-        shim.release(&self.pf_gate_pf);
-        shim.release(&self.pf_qkv_in);
-        shim.release(&self.pf_mlp_in_h);
-        shim.release(&self.pf_mlp_in_bf16);
-        shim.release(&self.pf_residual);
-        shim.release(&self.pf_normed_states);
-        shim.release(&self.pf_qrg);
-        shim.release(&self.pf_k_dyn_proj);
-        shim.release(&self.pf_v_dyn_proj);
-        shim.release(&self.pf_k_conv);
-        shim.release(&self.pf_v_conv);
-        shim.release(&self.pf_qt);
-        shim.release(&self.pf_rel);
-        shim.release(&self.pf_attn_gated_h);
-        shim.release(&self.pf_tk);
-        shim.release(&self.pf_tv);
-        for (&self.pf_conv_in) |*c| shim.release(c);
-        shim.release(&self.pf_router_logits);
-        shim.release(&self.pf_eids);
-        shim.release(&self.pf_rw);
-        shim.release(&self.pf_rowmap);
-        shim.release(&self.pf_active_meta);
-        shim.release(&self.pf_moe_xs);
-        shim.release(&self.pf_moe_act);
-        shim.release(&self.pf_moe_pair_out);
-        shim.release(&self.pf_conv_idx);
-        shim.release(&self.pf_tau);
-        shim.release(&self.pf_final_half);
-        shim.release(&self.pf_final_bf16);
-        shim.release(&self.pf_tap);
+        vc.releasePrefixedFields(self, "pf_");
         self.pf_alloc = false;
     }
 
@@ -707,61 +665,7 @@ const Ink2EngineImpl = struct {
         for (&self.tape) |*t| t.deinit();
 
         self.releasePfScratch();
-
-        shim.release(&self.buf_emb_raw);
-        shim.release(&self.buf_h);
-        shim.release(&self.buf_prelude_h);
-        shim.release(&self.buf_normed_res);
-        shim.release(&self.buf_blocks);
-        shim.release(&self.buf_prelude_blocks);
-        shim.release(&self.buf_bank_blocks);
-        shim.release(&self.buf_bank_hidden);
-        shim.release(&self.buf_messages);
-        shim.release(&self.buf_depth_out);
-        shim.release(&self.buf_gate_jn);
-        shim.release(&self.buf_gate_pf);
-        shim.release(&self.buf_qkv_in);
-        shim.release(&self.buf_mlp_in_h);
-        shim.release(&self.buf_mlp_in_bf16);
-        shim.release(&self.buf_residual);
-        shim.release(&self.buf_normed_states);
-        shim.release(&self.buf_qrg);
-        shim.release(&self.buf_k_dyn_proj);
-        shim.release(&self.buf_v_dyn_proj);
-        shim.release(&self.buf_k_conv);
-        shim.release(&self.buf_v_conv);
-        shim.release(&self.buf_qt);
-        shim.release(&self.buf_rel);
-        shim.release(&self.buf_attn_gated_h);
-        shim.release(&self.buf_sdpa_part_m);
-        shim.release(&self.buf_sdpa_part_l);
-        shim.release(&self.buf_sdpa_part_o);
-        shim.release(&self.buf_router_logits);
-        shim.release(&self.buf_eids);
-        shim.release(&self.buf_rw);
-        shim.release(&self.buf_rowmap);
-        shim.release(&self.buf_active_meta);
-        shim.release(&self.buf_moe_indirect);
-        shim.release(&self.buf_moe_act);
-        shim.release(&self.buf_moe_pair_out);
-        for (&self.buf_conv_idx) |*b| shim.release(b);
-        for (&self.buf_tree_prm) |*b| shim.release(b);
-        shim.release(&self.buf_tau);
-        for (&self.buf_path) |*b| shim.release(b);
-        shim.release(&self.buf_verify_ids);
-        shim.release(&self.buf_verify_parents);
-        shim.release(&self.buf_acc_meta);
-        shim.release(&self.buf_final_half);
-        shim.release(&self.buf_final_bf16);
-        shim.release(&self.buf_tap);
-        shim.release(&self.buf_logits_f32);
-        shim.release(&self.buf_argmax);
-        shim.release(&self.buf_argmax_pv);
-        shim.release(&self.buf_argmax_pi);
-        shim.release(&self.buf_sample_pv);
-        shim.release(&self.buf_sample_pi);
-        shim.release(&self.buf_sample_kpos);
-        shim.release(&self.buf_sample_out);
+        vc.releasePrefixedFields(self, "buf_");
 
         for (&self.layers) |*l| l.deinit();
         self.embed_norm_bf16.deinit();
@@ -770,87 +674,7 @@ const Ink2EngineImpl = struct {
         self.message_input_query_f32.deinit();
         self.lm_head.deinit();
 
-        shim.release(&self.p_ane_unpack_bf16);
-        shim.release(&self.p_embed_norm);
-        shim.release(&self.p_unweighted_rmsnorm_bf16);
-        shim.release(&self.p_unweighted_rmsnorm_f32);
-        shim.release(&self.p_weighted_rmsnorm_bf16_to_half);
-        shim.release(&self.p_weighted_rmsnorm_f32);
-        shim.release(&self.p_weighted_rmsnorm_f32_qkv);
-        shim.release(&self.p_final_norm_bf16);
-        shim.release(&self.p_copy_tap);
-        shim.release(&self.p_copy_f32);
-        shim.release(&self.p_copy_bf16);
-        shim.release(&self.p_copy_slice_bf16);
-        shim.release(&self.p_depth_attention);
-        shim.release(&self.p_gate_join);
-        shim.release(&self.p_gate_down);
-        shim.release(&self.p_gate_mix_norm);
-        shim.release(&self.p_qmm_k2304);
-        shim.release(&self.p_qmm_in_proj_k2304);
-        shim.release(&self.p_qmm_in_proj_k2304_m16);
-        shim.release(&self.p_qmm_k3072);
-        shim.release(&self.p_qmm_k3072_m16);
-        shim.release(&self.p_qmm_lmhead_softcap);
-        shim.release(&self.p_qmm_lmhead_softcap_m16);
-        shim.release(&self.p_tree_sconv_static);
-        shim.release(&self.p_tree_sconv_dynamic);
-        shim.release(&self.p_post_attn_conv_res);
-        shim.release(&self.p_attn_prep);
-        shim.release(&self.p_rel_tree_sdpa);
-        shim.release(&self.p_rel_tree_sdpa_gqa3);
-        shim.release(&self.p_rel_tree_sdpa_gqa3_split);
-        shim.release(&self.p_rel_tree_sdpa_gqa3_coop_split);
-        shim.release(&self.p_rel_tree_sdpa_gqa3_coop_split_mma);
-        shim.release(&self.p_rel_tree_sdpa_combine);
-        shim.release(&self.p_moe_router_gemm);
-        shim.release(&self.p_moe_router_topk_plan);
-        shim.release(&self.p_moe_nvfp4_gate_up);
-        shim.release(&self.p_moe_nvfp4_down);
-        shim.release(&self.p_moe_mxfp8_gate_up);
-        shim.release(&self.p_moe_mxfp8_down);
-        shim.release(&self.p_moe_reduce);
-        shim.release(&self.p_moe_reduce_post_mlp_conv);
-        shim.release(&self.p_post_mlp_conv_res);
-        shim.release(&self.p_commit_conv);
-        shim.release(&self.p_commit_kv);
-        shim.release(&self.p_commit_kv_affine8_g64);
-        shim.release(&self.p_tree_accept_gpu);
-        shim.release(&self.p_commit_conv_gpu);
-        shim.release(&self.p_commit_kv_gpu);
-        shim.release(&self.p_commit_kv_affine8_g64_gpu);
-        shim.release(&self.p_argmax_part);
-        shim.release(&self.p_argmax_reduce);
-        shim.release(&self.p_sample_part);
-        shim.release(&self.p_sample_reduce);
-        shim.release(&self.p_sample_reduce_reject);
-        shim.release(&self.p_pf_weighted_rmsnorm_f32_qkv);
-        shim.release(&self.p_pf_depth_attention);
-        shim.release(&self.p_pf_gate_join);
-        shim.release(&self.p_pf_gate_down);
-        shim.release(&self.p_pf_gate_mix_norm);
-        shim.release(&self.p_pf_qmm_in_proj_k2304);
-        shim.release(&self.p_pf_qmm_k3072);
-        shim.release(&self.p_pf_rel_block_sdpa);
-        shim.release(&self.p_pf_moe_router_gemm);
-        shim.release(&self.p_pf_moe_router_topk_plan);
-        shim.release(&self.p_pf_moe_gather);
-        shim.release(&self.p_pf_moe_nvfp4_gate_up);
-        shim.release(&self.p_pf_moe_nvfp4_down);
-        shim.release(&self.p_pf_moe_nvfp4_wide_up);
-        shim.release(&self.p_pf_moe_nvfp4_wide_down);
-        shim.release(&self.p_pf_moe_mxfp8_wide_up);
-        shim.release(&self.p_pf_moe_mxfp8_wide_down);
-        shim.release(&self.p_pf_zero_f32);
-        shim.release(&self.p_pf_f32_to_bf16);
-        shim.release(&self.p_pf_moe_reduce_vec4);
-        shim.release(&self.p_pf_commit_conv);
-        shim.release(&self.p_pf_commit_kv);
-        shim.release(&self.p_pf_rel_block_sdpa_affine8_g64);
-        shim.release(&self.p_pf_commit_kv_affine8_g64);
-        shim.release(&self.p_rel_tree_sdpa_q8);
-        shim.release(&self.p_rel_tree_sdpa_affine8_g64);
-        shim.release(&self.p_rel_tree_sdpa_affine8_g64_coop_split);
+        vc.releasePrefixedFields(self, "p_");
 
         shim.release(&self.lib);
         shim.release(&self.queue);
@@ -2039,6 +1863,126 @@ fn fillTreeSlotMeta(
     }
 }
 
+fn encodeInk2CommitVisitsBatch(
+    enc: *anyopaque,
+    eng: *Ink2EngineImpl,
+    n_slots: usize,
+    slot_visits: []const [*]const Ink2VisitStateView,
+    slot_L: []const i32,
+    slot_row_off: []const i32,
+    slot_path_len: ?[]const u32,
+    comptime gpu_driven: bool,
+) void {
+    const dev = eng.dev.?;
+    const dims = [4]u32{ 1024, 1024, @intCast(eng.H), @intCast(eng.H) };
+    const nv: usize = @intCast(eng.num_visits);
+    var dispatches: [64]shim.Dispatch = undefined;
+    var prm_buf: [64][5]u32 = undefined;
+    var n_disp: usize = 0;
+
+    for (0..nv) |v| {
+        const tp = &eng.tape[v];
+        for (0..n_slots) |slot| {
+            const vs = &slot_visits[slot][v];
+            const pbuf = eng.buf_path[slot];
+            const sL: u32 = @intCast(slot_L[slot]);
+            const row_off: usize = @intCast(slot_row_off[slot]);
+            const plen: u32 = if (gpu_driven) 0 else slot_path_len.?[slot];
+
+            for (0..4) |s| {
+                const cst = eng.conv_wrap[slot][v][s].wrap(dev, vs.conv_ptr[s], vs.conv_nbytes[s]);
+                if (cst.buf == null) continue;
+                if (n_disp == dispatches.len) {
+                    shim.dispatchBatch(enc, dispatches[0..n_disp]);
+                    n_disp = 0;
+                }
+                const cin_off = row_off * @as(usize, dims[s]) * 2;
+                var d = shim.Dispatch{
+                    .pso = if (gpu_driven) eng.p_commit_conv_gpu else eng.p_commit_conv,
+                    .grid = .{ (dims[s] + 255) / 256, 1, 1 },
+                    .tg = .{ 256, 1, 1 },
+                };
+                d.setBuf(0, cst.buf, cst.offset);
+                d.setBuf(1, tp.conv_in[s], cin_off);
+                d.setBuf(2, pbuf, 0);
+                if (gpu_driven) {
+                    prm_buf[n_disp][0] = dims[s];
+                    d.setBytesSlice(3, &prm_buf[n_disp], @sizeOf(u32));
+                    d.setBuf(4, eng.buf_acc_meta, 0);
+                } else {
+                    prm_buf[n_disp][0] = dims[s];
+                    prm_buf[n_disp][1] = plen;
+                    d.setBytesSlice(3, &prm_buf[n_disp], 2 * @sizeOf(u32));
+                }
+                dispatches[n_disp] = d;
+                n_disp += 1;
+            }
+
+            const ck = eng.k_wrap[slot][v].wrap(dev, vs.k_slab_ptr, vs.slab_nbytes);
+            const cv = eng.v_wrap[slot][v].wrap(dev, vs.v_slab_ptr, vs.slab_nbytes);
+            if (ck.buf != null and cv.buf != null) {
+                const tail_len = vs.cache_len - (if (vs.prefix_len > 0) vs.prefix_len else 0);
+                const tk_off = row_off * @as(usize, @intCast(eng.nkv)) * @as(usize, @intCast(eng.hd)) * 2;
+                const use_affine8 = vs.is_affine8 != 0 and vs.k_scales_ptr != null and vs.k_biases_ptr != null and
+                    vs.v_scales_ptr != null and vs.v_biases_ptr != null and
+                    (if (gpu_driven) eng.p_commit_kv_affine8_g64_gpu != null else eng.p_commit_kv_affine8_g64 != null);
+                if (use_affine8) {
+                    const ks_b = eng.ks_wrap[slot][v].wrap(dev, vs.k_scales_ptr, vs.sb_nbytes);
+                    const kb_b = eng.kb_wrap[slot][v].wrap(dev, vs.k_biases_ptr, vs.sb_nbytes);
+                    const vs_b = eng.vs_wrap[slot][v].wrap(dev, vs.v_scales_ptr, vs.sb_nbytes);
+                    const vb_b = eng.vb_wrap[slot][v].wrap(dev, vs.v_biases_ptr, vs.sb_nbytes);
+                    if (ks_b.buf != null and kb_b.buf != null and vs_b.buf != null and vb_b.buf != null) {
+                        if (n_disp == dispatches.len) {
+                            shim.dispatchBatch(enc, dispatches[0..n_disp]);
+                            n_disp = 0;
+                        }
+                        prm_buf[n_disp] = .{ @intCast(eng.hd), sL, @intCast(vs.cache_cap), @intCast(tail_len), plen };
+                        var d = shim.Dispatch{
+                            .pso = if (gpu_driven) eng.p_commit_kv_affine8_g64_gpu else eng.p_commit_kv_affine8_g64,
+                            .grid = .{ 2, @intCast(eng.nkv), 1 },
+                            .tg = .{ 64, 1, 1 },
+                        };
+                        d.setBuf(0, ck.buf, ck.offset);
+                        d.setBuf(1, ks_b.buf, ks_b.offset);
+                        d.setBuf(2, kb_b.buf, kb_b.offset);
+                        d.setBuf(3, cv.buf, cv.offset);
+                        d.setBuf(4, vs_b.buf, vs_b.offset);
+                        d.setBuf(5, vb_b.buf, vb_b.offset);
+                        d.setBuf(6, tp.tk, tk_off);
+                        d.setBuf(7, tp.tv, tk_off);
+                        d.setBuf(8, pbuf, 0);
+                        d.setBytesSlice(9, &prm_buf[n_disp], (if (gpu_driven) @as(usize, 4) else 5) * @sizeOf(u32));
+                        if (gpu_driven) d.setBuf(10, eng.buf_acc_meta, 0);
+                        dispatches[n_disp] = d;
+                        n_disp += 1;
+                    }
+                } else {
+                    if (n_disp == dispatches.len) {
+                        shim.dispatchBatch(enc, dispatches[0..n_disp]);
+                        n_disp = 0;
+                    }
+                    prm_buf[n_disp] = .{ @intCast(eng.hd), sL, @intCast(vs.cache_cap), @intCast(tail_len), plen };
+                    var d = shim.Dispatch{
+                        .pso = if (gpu_driven) eng.p_commit_kv_gpu else eng.p_commit_kv,
+                        .grid = .{ @intCast(@divTrunc(eng.hd + 127, 128)), @intCast(eng.nkv), 1 },
+                        .tg = .{ 128, 1, 1 },
+                    };
+                    d.setBuf(0, ck.buf, ck.offset);
+                    d.setBuf(1, cv.buf, cv.offset);
+                    d.setBuf(2, tp.tk, tk_off);
+                    d.setBuf(3, tp.tv, tk_off);
+                    d.setBuf(4, pbuf, 0);
+                    d.setBytesSlice(5, &prm_buf[n_disp], (if (gpu_driven) @as(usize, 4) else 5) * @sizeOf(u32));
+                    if (gpu_driven) d.setBuf(6, eng.buf_acc_meta, 0);
+                    dispatches[n_disp] = d;
+                    n_disp += 1;
+                }
+            }
+        }
+    }
+    if (n_disp > 0) shim.dispatchBatch(enc, dispatches[0..n_disp]);
+}
+
 fn verifyTreeBatchImpl(
     eng_ptr: ?*Ink2NativeEngine,
     slots_opt: ?[*]const Ink2BatchSlotInput,
@@ -2420,72 +2364,22 @@ fn verifyTreeBatchImpl(
     if (fuse_gpu_commit) {
         maybeBarrier(enc.?, &prof);
         const aprm = [2]u32{ @intCast(slot_L[0]), @intCast(gpu_commit_cap_out) };
-        ec.setPso(enc.?, eng.p_tree_accept_gpu);
-        ec.setBuf(enc.?, eng.buf_argmax, 0, 0);
-        ec.setBuf(enc.?, eng.buf_verify_ids, 0, 1);
-        ec.setBuf(enc.?, eng.buf_verify_parents, 0, 2);
-        ec.setBuf(enc.?, eng.buf_path[0], 0, 3);
-        ec.setBuf(enc.?, eng.buf_acc_meta, 0, 4);
-        ec.setBytes(enc.?, &aprm, @sizeOf(@TypeOf(aprm)), 5);
-        mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 1, 1, 1, 1, 1);
-        maybeBarrier(enc.?, &prof);
+        var d_acc = shim.Dispatch{
+            .pso = eng.p_tree_accept_gpu,
+            .grid = .{ 1, 1, 1 },
+            .tg = .{ 1, 1, 1 },
+            .barrier_after = 1,
+        };
+        d_acc.setBuf(0, eng.buf_argmax, 0);
+        d_acc.setBuf(1, eng.buf_verify_ids, 0);
+        d_acc.setBuf(2, eng.buf_verify_parents, 0);
+        d_acc.setBuf(3, eng.buf_path[0], 0);
+        d_acc.setBuf(4, eng.buf_acc_meta, 0);
+        d_acc.setBytes(5, &aprm);
+        shim.dispatch(enc.?, &d_acc);
 
-        const dev = eng.dev.?;
-        const dims = [4]u32{ 1024, 1024, Hu, Hu };
-        const nv: usize = @intCast(eng.num_visits);
-        for (0..nv) |v| {
-            const tp = &eng.tape[v];
-            const vs = &slot_visits[0][v];
-            ec.setPso(enc.?, eng.p_commit_conv_gpu);
-            for (0..4) |s| {
-                const cst = eng.conv_wrap[0][v][s].wrap(dev, vs.conv_ptr[s], vs.conv_nbytes[s]);
-                if (cst.buf == null) continue;
-                const c_dim = dims[s];
-                ec.setBuf(enc.?, cst.buf, cst.offset, 0);
-                ec.setBuf(enc.?, tp.conv_in[s], 0, 1);
-                ec.setBuf(enc.?, eng.buf_path[0], 0, 2);
-                ec.setBytes(enc.?, &c_dim, @sizeOf(u32), 3);
-                ec.setBuf(enc.?, eng.buf_acc_meta, 0, 4);
-                mtl.dmlx_mtl_enc_dispatch_tg(enc, (dims[s] + 255) / 256, 1, 1, 256, 1, 1);
-            }
-            const ck = eng.k_wrap[0][v].wrap(dev, vs.k_slab_ptr, vs.slab_nbytes);
-            const cv = eng.v_wrap[0][v].wrap(dev, vs.v_slab_ptr, vs.slab_nbytes);
-            if (ck.buf != null and cv.buf != null) {
-                const tail_len = vs.cache_len - (if (vs.prefix_len > 0) vs.prefix_len else 0);
-                const prm = [4]u32{ @intCast(eng.hd), @intCast(slot_L[0]), @intCast(vs.cache_cap), @intCast(tail_len) };
-                if (vs.is_affine8 != 0 and vs.k_scales_ptr != null and vs.k_biases_ptr != null and vs.v_scales_ptr != null and vs.v_biases_ptr != null) {
-                    const ks_b = eng.ks_wrap[0][v].wrap(dev, vs.k_scales_ptr, vs.sb_nbytes);
-                    const kb_b = eng.kb_wrap[0][v].wrap(dev, vs.k_biases_ptr, vs.sb_nbytes);
-                    const vs_b = eng.vs_wrap[0][v].wrap(dev, vs.v_scales_ptr, vs.sb_nbytes);
-                    const vb_b = eng.vb_wrap[0][v].wrap(dev, vs.v_biases_ptr, vs.sb_nbytes);
-                    if (ks_b.buf != null and kb_b.buf != null and vs_b.buf != null and vb_b.buf != null) {
-                        ec.setPso(enc.?, eng.p_commit_kv_affine8_g64_gpu);
-                        ec.setBuf(enc.?, ck.buf, ck.offset, 0);
-                        ec.setBuf(enc.?, ks_b.buf, ks_b.offset, 1);
-                        ec.setBuf(enc.?, kb_b.buf, kb_b.offset, 2);
-                        ec.setBuf(enc.?, cv.buf, cv.offset, 3);
-                        ec.setBuf(enc.?, vs_b.buf, vs_b.offset, 4);
-                        ec.setBuf(enc.?, vb_b.buf, vb_b.offset, 5);
-                        ec.setBuf(enc.?, tp.tk, 0, 6);
-                        ec.setBuf(enc.?, tp.tv, 0, 7);
-                        ec.setBuf(enc.?, eng.buf_path[0], 0, 8);
-                        ec.setBytes(enc.?, &prm, @sizeOf(@TypeOf(prm)), 9);
-                        ec.setBuf(enc.?, eng.buf_acc_meta, 0, 10);
-                        mtl.dmlx_mtl_enc_dispatch_tg(enc, 2, @intCast(eng.nkv), 1, 64, 1, 1);
-                    }
-                } else {
-                    ec.setPso(enc.?, eng.p_commit_kv_gpu);
-                    ec.setBuf(enc.?, ck.buf, ck.offset, 0);
-                    ec.setBuf(enc.?, cv.buf, cv.offset, 1);
-                    ec.setBuf(enc.?, tp.tk, 0, 2);
-                    ec.setBuf(enc.?, tp.tv, 0, 3);
-                    ec.setBuf(enc.?, eng.buf_path[0], 0, 4);
-                    ec.setBytes(enc.?, &prm, @sizeOf(@TypeOf(prm)), 5);
-                    ec.setBuf(enc.?, eng.buf_acc_meta, 0, 6);
-                    mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(@divTrunc(eng.hd + 127, 128)), @intCast(eng.nkv), 1, 128, 1, 1);
-                }
-            }
-        }
+        const zero_off = [_]i32{0};
+        encodeInk2CommitVisitsBatch(enc.?, eng, 1, slot_visits[0..1], slot_L[0..1], &zero_off, null, true);
     }
 
     mtl.dmlx_mtl_enc_end(enc);
@@ -3650,98 +3544,92 @@ pub export fn inkling2_native_create(desc_opt: ?*const Ink2ModelDesc) callconv(.
     eng.num_taps = @min(desc.num_taps, @as(i32, MAX_TAPS));
     for (0..@as(usize, @intCast(@max(eng.num_taps, 0)))) |i| eng.tap_visits[i] = desc.tap_visits[i];
 
-    // Compile PSOs
-    eng.p_embed_norm = makePso(dev, lib, "ink2_embed_norm");
-    eng.p_unweighted_rmsnorm_bf16 = makePso(dev, lib, "ink2_unweighted_rmsnorm_bf16");
-    eng.p_unweighted_rmsnorm_f32 = makePso(dev, lib, "ink2_unweighted_rmsnorm_f32");
-    eng.p_weighted_rmsnorm_bf16_to_half = makePso(dev, lib, "ink2_weighted_rmsnorm_bf16_to_half");
-    eng.p_weighted_rmsnorm_f32 = makePso(dev, lib, "ink2_weighted_rmsnorm_f32");
-    eng.p_weighted_rmsnorm_f32_qkv = makePso(dev, lib, "ink2_weighted_rmsnorm_f32_qkv");
-    eng.p_final_norm_bf16 = makePso(dev, lib, "ink2_final_norm_bf16");
-    eng.p_copy_tap = makePso(dev, lib, "ink2_copy_tap");
-    eng.p_copy_f32 = makePso(dev, lib, "ink2_copy_f32");
-    eng.p_copy_bf16 = makePso(dev, lib, "ink2_copy_bf16");
-    eng.p_copy_slice_bf16 = makePso(dev, lib, "ink2_copy_slice_bf16");
-    eng.p_depth_attention = makePso(dev, lib, "ink2_depth_attention");
-    eng.p_gate_join = makePso(dev, lib, "ink2_gate_join");
-    eng.p_gate_down = makePso(dev, lib, "ink2_gate_down");
-    eng.p_gate_mix_norm = makePso(dev, lib, "ink2_gate_mix_norm");
-    eng.p_qmm_k2304 = makePso(dev, lib, "ink2_qmm_bn32_k2304");
-    eng.p_qmm_in_proj_k2304 = makePso(dev, lib, "ink2_qmm_in_proj_k2304");
-    eng.p_qmm_in_proj_k2304_m16 = makePso(dev, lib, "ink2_qmm_in_proj_k2304_m16");
-    eng.p_qmm_k3072 = makePso(dev, lib, "ink2_qmm_bn32_k3072");
-    eng.p_qmm_k3072_m16 = makePso(dev, lib, "ink2_qmm_bn16_k3072_m16");
-    eng.p_qmm_lmhead_softcap = makePso(dev, lib, "ink2_qmm_lmhead_softcap");
-    eng.p_qmm_lmhead_softcap_m16 = makePso(dev, lib, "ink2_qmm_lmhead_softcap_m16");
-    eng.p_tree_sconv_static = makePso(dev, lib, "ink2_tree_sconv_static");
-    eng.p_tree_sconv_dynamic = makePso(dev, lib, "ink2_tree_sconv_dynamic");
-    eng.p_post_attn_conv_res = makePso(dev, lib, "ink2_post_attn_conv_res");
-    eng.p_attn_prep = makePso(dev, lib, "ink2_attn_prep");
-    eng.p_rel_tree_sdpa = makePso(dev, lib, "ink2_rel_tree_sdpa");
-    eng.p_rel_tree_sdpa_gqa3 = makePso(dev, lib, "ink2_rel_tree_sdpa_gqa3");
-    eng.p_rel_tree_sdpa_gqa3_split = makePso(dev, lib, "ink2_rel_tree_sdpa_gqa3_split");
-    eng.p_rel_tree_sdpa_gqa3_coop_split = makePso(dev, lib, "ink2_rel_tree_sdpa_gqa3_coop_split");
-    eng.p_rel_tree_sdpa_gqa3_coop_split_mma = makePso(dev, lib, "ink2_rel_tree_sdpa_gqa3_coop_split_mma");
-    eng.p_rel_tree_sdpa_combine = makePso(dev, lib, "ink2_rel_tree_sdpa_combine");
-    eng.p_rel_tree_sdpa_q8 = makePso(dev, lib, "ink2_rel_tree_sdpa_q8");
-    eng.p_rel_tree_sdpa_affine8_g64 = makePso(dev, lib, "ink2_rel_tree_sdpa_affine8_g64");
-    eng.p_rel_tree_sdpa_affine8_g64_coop_split = makePso(dev, lib, "ink2_rel_tree_sdpa_affine8_g64_coop_split");
-    eng.p_moe_router_gemm = makePso(dev, lib, "ink2_moe_router_gemm");
-    eng.p_moe_router_topk_plan = makePso(dev, lib, "ink2_moe_router_topk_plan");
-    eng.p_moe_nvfp4_gate_up = makePso(dev, lib, "ink2_moe_nvfp4_gate_up");
-    eng.p_moe_nvfp4_down = makePso(dev, lib, "ink2_moe_nvfp4_down");
-    eng.p_moe_mxfp8_gate_up = makePso(dev, lib, "ink2_moe_mxfp8_gate_up");
-    eng.p_moe_mxfp8_down = makePso(dev, lib, "ink2_moe_mxfp8_down");
-    eng.p_moe_reduce = makePso(dev, lib, "ink2_moe_reduce");
-    eng.p_moe_reduce_post_mlp_conv = makePso(dev, lib, "ink2_moe_reduce_post_mlp_conv");
-    eng.p_post_mlp_conv_res = makePso(dev, lib, "ink2_post_mlp_conv_res");
-    eng.p_commit_conv = makePso(dev, lib, "ink2_commit_conv");
-    eng.p_commit_kv = makePso(dev, lib, "ink2_commit_kv");
-    eng.p_commit_kv_affine8_g64 = makePso(dev, lib, "ink2_commit_kv_affine8_g64");
-    eng.p_tree_accept_gpu = makePso(dev, lib, "ink2_tree_accept_gpu");
-    eng.p_commit_conv_gpu = makePso(dev, lib, "ink2_commit_conv_gpu");
-    eng.p_commit_kv_gpu = makePso(dev, lib, "ink2_commit_kv_gpu");
-    eng.p_commit_kv_affine8_g64_gpu = makePso(dev, lib, "ink2_commit_kv_affine8_g64_gpu");
-    eng.p_argmax_part = makePso(dev, lib, "dmlx_argmax_part_f32");
-    eng.p_argmax_reduce = makePso(dev, lib, "dmlx_argmax_reduce");
-    eng.p_sample_part = makePso(dev, lib, "dmlx_sample_topk_part_f32");
-    eng.p_sample_reduce = makePso(dev, lib, "dmlx_sample_topk_reduce_single");
-    eng.p_sample_reduce_reject = makePso(dev, lib, "dmlx_sample_topk_reduce_single_reject");
-
-    eng.p_pf_weighted_rmsnorm_f32_qkv = makePso(dev, lib, "ink2_pf_weighted_rmsnorm_f32_qkv");
-    eng.p_pf_depth_attention = makePso(dev, lib, "ink2_pf_depth_attention");
-    eng.p_pf_gate_join = makePso(dev, lib, "ink2_pf_gate_join");
-    eng.p_pf_gate_down = makePso(dev, lib, "ink2_pf_gate_down");
-    eng.p_pf_gate_mix_norm = makePso(dev, lib, "ink2_pf_gate_mix_norm");
-    eng.p_pf_qmm_in_proj_k2304 = makePso(dev, lib, "ink2_pf_qmm_in_proj_k2304");
-    eng.p_pf_qmm_k3072 = makePso(dev, lib, "ink2_pf_qmm_bn32_k3072");
-    eng.p_pf_rel_block_sdpa = makePso(dev, lib, "ink2_pf_rel_block_sdpa");
-    eng.p_pf_rel_block_sdpa_affine8_g64 = makePso(dev, lib, "ink2_pf_rel_block_sdpa_affine8_g64");
-    eng.p_pf_moe_router_gemm = makePso(dev, lib, "ink2_pf_moe_router_gemm");
-    eng.p_pf_moe_router_topk_plan = makePso(dev, lib, "ink2_pf_moe_router_topk_plan");
-    eng.p_pf_moe_gather = makePso(dev, lib, "ink2_pf_moe_gather");
-    eng.p_pf_moe_nvfp4_gate_up = makePso(dev, lib, "ink2_pf_moe_nvfp4_gate_up");
-    eng.p_pf_moe_nvfp4_down = makePso(dev, lib, "ink2_pf_moe_nvfp4_down");
-    eng.p_pf_moe_nvfp4_wide_up = makePso(dev, lib, "ink2_pf_moe_nvfp4_wide_up");
-    eng.p_pf_moe_nvfp4_wide_down = makePso(dev, lib, "ink2_pf_moe_nvfp4_wide_down");
-    eng.p_pf_moe_mxfp8_wide_up = makePso(dev, lib, "ink2_pf_moe_mxfp8_wide_up");
-    eng.p_pf_moe_mxfp8_wide_down = makePso(dev, lib, "ink2_pf_moe_mxfp8_wide_down");
-    eng.p_pf_zero_f32 = makePso(dev, lib, "ink2_pf_zero_f32");
-    eng.p_pf_f32_to_bf16 = makePso(dev, lib, "ink2_pf_f32_to_bf16");
-    eng.p_pf_moe_reduce_vec4 = makePso(dev, lib, "ink2_pf_moe_reduce_vec4");
-    eng.p_ane_unpack_bf16 = makePso(dev, lib, "ink2_ane_unpack_bf16");
+    const ink2_psos = [_]vc.PsoSpec{
+        .{ .field = "p_embed_norm", .kernel = "ink2_embed_norm" },
+        .{ .field = "p_unweighted_rmsnorm_bf16", .kernel = "ink2_unweighted_rmsnorm_bf16", .required = false },
+        .{ .field = "p_unweighted_rmsnorm_f32", .kernel = "ink2_unweighted_rmsnorm_f32", .required = false },
+        .{ .field = "p_weighted_rmsnorm_bf16_to_half", .kernel = "ink2_weighted_rmsnorm_bf16_to_half", .required = false },
+        .{ .field = "p_weighted_rmsnorm_f32", .kernel = "ink2_weighted_rmsnorm_f32", .required = false },
+        .{ .field = "p_weighted_rmsnorm_f32_qkv", .kernel = "ink2_weighted_rmsnorm_f32_qkv", .required = false },
+        .{ .field = "p_final_norm_bf16", .kernel = "ink2_final_norm_bf16", .required = false },
+        .{ .field = "p_copy_tap", .kernel = "ink2_copy_tap", .required = false },
+        .{ .field = "p_copy_f32", .kernel = "ink2_copy_f32", .required = false },
+        .{ .field = "p_copy_bf16", .kernel = "ink2_copy_bf16", .required = false },
+        .{ .field = "p_copy_slice_bf16", .kernel = "ink2_copy_slice_bf16", .required = false },
+        .{ .field = "p_depth_attention", .kernel = "ink2_depth_attention" },
+        .{ .field = "p_gate_join", .kernel = "ink2_gate_join", .required = false },
+        .{ .field = "p_gate_down", .kernel = "ink2_gate_down", .required = false },
+        .{ .field = "p_gate_mix_norm", .kernel = "ink2_gate_mix_norm", .required = false },
+        .{ .field = "p_qmm_k2304", .kernel = "ink2_qmm_bn32_k2304" },
+        .{ .field = "p_qmm_in_proj_k2304", .kernel = "ink2_qmm_in_proj_k2304", .required = false },
+        .{ .field = "p_qmm_in_proj_k2304_m16", .kernel = "ink2_qmm_in_proj_k2304_m16", .required = false },
+        .{ .field = "p_qmm_k3072", .kernel = "ink2_qmm_bn32_k3072" },
+        .{ .field = "p_qmm_k3072_m16", .kernel = "ink2_qmm_bn16_k3072_m16", .required = false },
+        .{ .field = "p_qmm_lmhead_softcap", .kernel = "ink2_qmm_lmhead_softcap" },
+        .{ .field = "p_qmm_lmhead_softcap_m16", .kernel = "ink2_qmm_lmhead_softcap_m16", .required = false },
+        .{ .field = "p_tree_sconv_static", .kernel = "ink2_tree_sconv_static", .required = false },
+        .{ .field = "p_tree_sconv_dynamic", .kernel = "ink2_tree_sconv_dynamic", .required = false },
+        .{ .field = "p_post_attn_conv_res", .kernel = "ink2_post_attn_conv_res", .required = false },
+        .{ .field = "p_attn_prep", .kernel = "ink2_attn_prep", .required = false },
+        .{ .field = "p_rel_tree_sdpa", .kernel = "ink2_rel_tree_sdpa" },
+        .{ .field = "p_rel_tree_sdpa_gqa3", .kernel = "ink2_rel_tree_sdpa_gqa3" },
+        .{ .field = "p_rel_tree_sdpa_gqa3_split", .kernel = "ink2_rel_tree_sdpa_gqa3_split" },
+        .{ .field = "p_rel_tree_sdpa_gqa3_coop_split", .kernel = "ink2_rel_tree_sdpa_gqa3_coop_split", .required = false },
+        .{ .field = "p_rel_tree_sdpa_gqa3_coop_split_mma", .kernel = "ink2_rel_tree_sdpa_gqa3_coop_split_mma", .required = false },
+        .{ .field = "p_rel_tree_sdpa_combine", .kernel = "ink2_rel_tree_sdpa_combine" },
+        .{ .field = "p_rel_tree_sdpa_q8", .kernel = "ink2_rel_tree_sdpa_q8", .required = false },
+        .{ .field = "p_rel_tree_sdpa_affine8_g64", .kernel = "ink2_rel_tree_sdpa_affine8_g64", .required = false },
+        .{ .field = "p_rel_tree_sdpa_affine8_g64_coop_split", .kernel = "ink2_rel_tree_sdpa_affine8_g64_coop_split", .required = false },
+        .{ .field = "p_moe_router_gemm", .kernel = "ink2_moe_router_gemm", .required = false },
+        .{ .field = "p_moe_router_topk_plan", .kernel = "ink2_moe_router_topk_plan", .required = false },
+        .{ .field = "p_moe_nvfp4_gate_up", .kernel = "ink2_moe_nvfp4_gate_up" },
+        .{ .field = "p_moe_nvfp4_down", .kernel = "ink2_moe_nvfp4_down" },
+        .{ .field = "p_moe_mxfp8_gate_up", .kernel = "ink2_moe_mxfp8_gate_up", .required = false },
+        .{ .field = "p_moe_mxfp8_down", .kernel = "ink2_moe_mxfp8_down", .required = false },
+        .{ .field = "p_moe_reduce", .kernel = "ink2_moe_reduce", .required = false },
+        .{ .field = "p_moe_reduce_post_mlp_conv", .kernel = "ink2_moe_reduce_post_mlp_conv", .required = false },
+        .{ .field = "p_post_mlp_conv_res", .kernel = "ink2_post_mlp_conv_res", .required = false },
+        .{ .field = "p_commit_conv", .kernel = "ink2_commit_conv", .required = false },
+        .{ .field = "p_commit_kv", .kernel = "ink2_commit_kv", .required = false },
+        .{ .field = "p_commit_kv_affine8_g64", .kernel = "ink2_commit_kv_affine8_g64", .required = false },
+        .{ .field = "p_tree_accept_gpu", .kernel = "ink2_tree_accept_gpu", .required = false },
+        .{ .field = "p_commit_conv_gpu", .kernel = "ink2_commit_conv_gpu", .required = false },
+        .{ .field = "p_commit_kv_gpu", .kernel = "ink2_commit_kv_gpu", .required = false },
+        .{ .field = "p_commit_kv_affine8_g64_gpu", .kernel = "ink2_commit_kv_affine8_g64_gpu", .required = false },
+        .{ .field = "p_argmax_part", .kernel = "dmlx_argmax_part_f32", .required = false },
+        .{ .field = "p_argmax_reduce", .kernel = "dmlx_argmax_reduce", .required = false },
+        .{ .field = "p_sample_part", .kernel = "dmlx_sample_topk_part_f32" },
+        .{ .field = "p_sample_reduce", .kernel = "dmlx_sample_topk_reduce_single" },
+        .{ .field = "p_sample_reduce_reject", .kernel = "dmlx_sample_topk_reduce_single_reject", .required = false },
+        .{ .field = "p_pf_weighted_rmsnorm_f32_qkv", .kernel = "ink2_pf_weighted_rmsnorm_f32_qkv", .required = false },
+        .{ .field = "p_pf_depth_attention", .kernel = "ink2_pf_depth_attention", .required = false },
+        .{ .field = "p_pf_gate_join", .kernel = "ink2_pf_gate_join", .required = false },
+        .{ .field = "p_pf_gate_down", .kernel = "ink2_pf_gate_down", .required = false },
+        .{ .field = "p_pf_gate_mix_norm", .kernel = "ink2_pf_gate_mix_norm", .required = false },
+        .{ .field = "p_pf_qmm_in_proj_k2304", .kernel = "ink2_pf_qmm_in_proj_k2304", .required = false },
+        .{ .field = "p_pf_qmm_k3072", .kernel = "ink2_pf_qmm_bn32_k3072", .required = false },
+        .{ .field = "p_pf_rel_block_sdpa", .kernel = "ink2_pf_rel_block_sdpa" },
+        .{ .field = "p_pf_rel_block_sdpa_affine8_g64", .kernel = "ink2_pf_rel_block_sdpa_affine8_g64", .required = false },
+        .{ .field = "p_pf_moe_router_gemm", .kernel = "ink2_pf_moe_router_gemm", .required = false },
+        .{ .field = "p_pf_moe_router_topk_plan", .kernel = "ink2_pf_moe_router_topk_plan", .required = false },
+        .{ .field = "p_pf_moe_gather", .kernel = "ink2_pf_moe_gather", .required = false },
+        .{ .field = "p_pf_moe_nvfp4_gate_up", .kernel = "ink2_pf_moe_nvfp4_gate_up" },
+        .{ .field = "p_pf_moe_nvfp4_down", .kernel = "ink2_pf_moe_nvfp4_down" },
+        .{ .field = "p_pf_moe_nvfp4_wide_up", .kernel = "ink2_pf_moe_nvfp4_wide_up", .required = false },
+        .{ .field = "p_pf_moe_nvfp4_wide_down", .kernel = "ink2_pf_moe_nvfp4_wide_down", .required = false },
+        .{ .field = "p_pf_moe_mxfp8_wide_up", .kernel = "ink2_pf_moe_mxfp8_wide_up", .required = false },
+        .{ .field = "p_pf_moe_mxfp8_wide_down", .kernel = "ink2_pf_moe_mxfp8_wide_down", .required = false },
+        .{ .field = "p_pf_zero_f32", .kernel = "ink2_pf_zero_f32", .required = false },
+        .{ .field = "p_pf_f32_to_bf16", .kernel = "ink2_pf_f32_to_bf16", .required = false },
+        .{ .field = "p_pf_moe_reduce_vec4", .kernel = "ink2_pf_moe_reduce_vec4", .required = false },
+        .{ .field = "p_ane_unpack_bf16", .kernel = "ink2_ane_unpack_bf16", .required = false },
+        .{ .field = "p_pf_commit_conv", .kernel = "ink2_pf_commit_conv", .required = false },
+        .{ .field = "p_pf_commit_kv", .kernel = "ink2_pf_commit_kv", .required = false },
+        .{ .field = "p_pf_commit_kv_affine8_g64", .kernel = "ink2_pf_commit_kv_affine8_g64", .required = false },
+    };
     eng.prefill_gemm = gemm_mod.dmlx_prefill_gemm_create_with_device(dev, queue);
     eng.lmhead = lmhead_mod.dmlx_lmhead_create_with_device(dev);
-    eng.p_pf_commit_conv = makePso(dev, lib, "ink2_pf_commit_conv");
-    eng.p_pf_commit_kv = makePso(dev, lib, "ink2_pf_commit_kv");
-    eng.p_pf_commit_kv_affine8_g64 = makePso(dev, lib, "ink2_pf_commit_kv_affine8_g64");
-
-    if (eng.p_embed_norm == null or eng.p_depth_attention == null or eng.p_qmm_k2304 == null or eng.p_qmm_k3072 == null or
-        eng.p_qmm_lmhead_softcap == null or eng.p_rel_tree_sdpa == null or eng.p_rel_tree_sdpa_gqa3 == null or
-        eng.p_rel_tree_sdpa_gqa3_split == null or eng.p_rel_tree_sdpa_combine == null or eng.p_moe_nvfp4_gate_up == null or
-        eng.p_moe_nvfp4_down == null or eng.p_sample_part == null or eng.p_sample_reduce == null or
-        eng.p_pf_rel_block_sdpa == null or eng.p_pf_moe_nvfp4_gate_up == null or eng.p_pf_moe_nvfp4_down == null)
-    {
+    if (!vc.loadPsoTable(dev, lib, eng, &ink2_psos, "inkling2_verify")) {
         eng.deinit();
         alloc.destroy(eng);
         return null;
@@ -3987,84 +3875,32 @@ pub export fn inkling2_native_commit_tree_batch(
     }
     if (eng.last_n_slots != num_slots_in) return -1;
     const n_slots: usize = @intCast(num_slots_in);
+    var slot_visits: [MAX_BATCH_SLOTS][*]const Ink2VisitStateView = undefined;
+    var slot_plen: [MAX_BATCH_SLOTS]u32 = undefined;
     for (0..n_slots) |slot| {
         if (slots[slot].path_len <= 0 or slots[slot].path_len > eng.last_slot_L[slot]) return -1;
         const pl: usize = @intCast(slots[slot].path_len);
         @memcpy(vc.bufPtr(i32, eng.buf_path[slot])[0..pl], slots[slot].path[0..pl]);
+        slot_visits[slot] = slots[slot].visits;
+        slot_plen[slot] = @intCast(slots[slot].path_len);
     }
 
-    const dev = eng.dev.?;
     const cb = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 0) orelse return -1;
     const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse {
         mtl.dmlx_mtl_release(cb);
         return -1;
     };
-    var ec = shim.EncoderCache{};
 
-    const dims = [4]u32{ 1024, 1024, @intCast(eng.H), @intCast(eng.H) };
-    const nv: usize = @intCast(eng.num_visits);
-    for (0..nv) |v| {
-        const tp = &eng.tape[v];
-        for (0..n_slots) |slot| {
-            const vs = &slots[slot].visits[v];
-            const pbuf = eng.buf_path[slot];
-            const plen: u32 = @intCast(slots[slot].path_len);
-            const sL: u32 = @intCast(eng.last_slot_L[slot]);
-            const row_off: usize = @intCast(eng.last_slot_row_off[slot]);
-
-            ec.setPso(enc, eng.p_commit_conv);
-            for (0..4) |s| {
-                const cst = eng.conv_wrap[slot][v][s].wrap(dev, vs.conv_ptr[s], vs.conv_nbytes[s]);
-                if (cst.buf == null) continue;
-                const cin_off = row_off * @as(usize, dims[s]) * 2;
-                const prm = [2]u32{ dims[s], plen };
-                ec.setBuf(enc, cst.buf, cst.offset, 0);
-                ec.setBuf(enc, tp.conv_in[s], cin_off, 1);
-                ec.setBuf(enc, pbuf, 0, 2);
-                ec.setBytes(enc, &prm, @sizeOf(@TypeOf(prm)), 3);
-                mtl.dmlx_mtl_enc_dispatch_tg(enc, (dims[s] + 255) / 256, 1, 1, 256, 1, 1);
-            }
-
-            const ck = eng.k_wrap[slot][v].wrap(dev, vs.k_slab_ptr, vs.slab_nbytes);
-            const cv = eng.v_wrap[slot][v].wrap(dev, vs.v_slab_ptr, vs.slab_nbytes);
-            if (ck.buf != null and cv.buf != null) {
-                const tail_len = vs.cache_len - (if (vs.prefix_len > 0) vs.prefix_len else 0);
-                const tk_off = row_off * @as(usize, @intCast(eng.nkv)) * @as(usize, @intCast(eng.hd)) * 2;
-                const prm = [5]u32{ @intCast(eng.hd), sL, @intCast(vs.cache_cap), @intCast(tail_len), plen };
-                if (vs.is_affine8 != 0 and vs.k_scales_ptr != null and vs.k_biases_ptr != null and
-                    vs.v_scales_ptr != null and vs.v_biases_ptr != null and eng.p_commit_kv_affine8_g64 != null)
-                {
-                    const ks_b = eng.ks_wrap[slot][v].wrap(dev, vs.k_scales_ptr, vs.sb_nbytes);
-                    const kb_b = eng.kb_wrap[slot][v].wrap(dev, vs.k_biases_ptr, vs.sb_nbytes);
-                    const vs_b = eng.vs_wrap[slot][v].wrap(dev, vs.v_scales_ptr, vs.sb_nbytes);
-                    const vb_b = eng.vb_wrap[slot][v].wrap(dev, vs.v_biases_ptr, vs.sb_nbytes);
-                    if (ks_b.buf != null and kb_b.buf != null and vs_b.buf != null and vb_b.buf != null) {
-                        ec.setPso(enc, eng.p_commit_kv_affine8_g64);
-                        ec.setBuf(enc, ck.buf, ck.offset, 0);
-                        ec.setBuf(enc, ks_b.buf, ks_b.offset, 1);
-                        ec.setBuf(enc, kb_b.buf, kb_b.offset, 2);
-                        ec.setBuf(enc, cv.buf, cv.offset, 3);
-                        ec.setBuf(enc, vs_b.buf, vs_b.offset, 4);
-                        ec.setBuf(enc, vb_b.buf, vb_b.offset, 5);
-                        ec.setBuf(enc, tp.tk, tk_off, 6);
-                        ec.setBuf(enc, tp.tv, tk_off, 7);
-                        ec.setBuf(enc, pbuf, 0, 8);
-                        ec.setBytes(enc, &prm, @sizeOf(@TypeOf(prm)), 9);
-                        mtl.dmlx_mtl_enc_dispatch_tg(enc, 2, @intCast(eng.nkv), 1, 64, 1, 1);
-                    }
-                } else {
-                    ec.setPso(enc, eng.p_commit_kv);
-                    ec.setBuf(enc, ck.buf, ck.offset, 0);
-                    ec.setBuf(enc, cv.buf, cv.offset, 1);
-                    ec.setBuf(enc, tp.tk, tk_off, 2);
-                    ec.setBuf(enc, tp.tv, tk_off, 3);
-                    ec.setBuf(enc, pbuf, 0, 4);
-                    ec.setBytes(enc, &prm, @sizeOf(@TypeOf(prm)), 5);
-                    mtl.dmlx_mtl_enc_dispatch_tg(enc, @intCast(@divTrunc(eng.hd + 127, 128)), @intCast(eng.nkv), 1, 128, 1, 1);
-                }
-            }
-        }
-    }
+    encodeInk2CommitVisitsBatch(
+        enc,
+        eng,
+        n_slots,
+        slot_visits[0..n_slots],
+        eng.last_slot_L[0..n_slots],
+        eng.last_slot_row_off[0..n_slots],
+        slot_plen[0..n_slots],
+        false,
+    );
 
     mtl.dmlx_mtl_enc_end(enc);
     mtl.dmlx_mtl_release(enc);

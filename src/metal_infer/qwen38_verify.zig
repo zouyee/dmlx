@@ -490,67 +490,13 @@ const Qwen38EngineImpl = struct {
     prof_round: i32 = 0,
 
     fn releaseAneBuffers(self: *Qwen38EngineImpl) void {
-        for (0..2) |h| {
-            shim.release(&self.ane_h[h]);
-            shim.release(&self.ane_normed[h]);
-            shim.release(&self.ane_normed2[h]);
-            shim.release(&self.ane_gpu_ffn[h]);
-        }
-        shim.release(&self.ane_gpu_gate);
-        shim.release(&self.ane_gpu_up);
-        shim.release(&self.ane_gpu_act);
+        vc.releasePrefixedFields(self, "ane_");
         self.ane_gpu_inter_cap = 0;
-        shim.release(&self.ane_branch);
-        shim.release(&self.ane_gdn_qkv);
-        shim.release(&self.ane_gdn_z);
-        shim.release(&self.ane_gdn_a);
-        shim.release(&self.ane_gdn_b);
-        shim.release(&self.ane_gdn_q);
-        shim.release(&self.ane_gdn_k);
-        shim.release(&self.ane_gdn_v);
-        shim.release(&self.ane_gdn_beta);
-        shim.release(&self.ane_gdn_g);
-        shim.release(&self.ane_gdn_y);
-        shim.release(&self.ane_gdn_gated);
-        shim.release(&self.ane_attn_q_lin);
-        shim.release(&self.ane_attn_q);
-        shim.release(&self.ane_attn_k_lin);
-        shim.release(&self.ane_attn_v_lin);
-        shim.release(&self.ane_attn_gated);
-        shim.release(&self.ane_attn_cos);
-        shim.release(&self.ane_attn_sin);
-        shim.release(&self.ane_tap);
-        shim.release(&self.ane_logits);
         self.ane_cap_half = 0;
     }
 
     fn releasePrefillBuffers(self: *Qwen38EngineImpl) void {
-        shim.release(&self.pf_h);
-        shim.release(&self.pf_normed);
-        shim.release(&self.pf_branch);
-        shim.release(&self.pf_mlp_gate);
-        shim.release(&self.pf_mlp_up);
-        shim.release(&self.pf_mlp_mid);
-        shim.release(&self.pf_tap);
-        shim.release(&self.pf_logits);
-        shim.release(&self.pf_gdn_qkv);
-        shim.release(&self.pf_gdn_z);
-        shim.release(&self.pf_gdn_a);
-        shim.release(&self.pf_gdn_b);
-        shim.release(&self.pf_gdn_q);
-        shim.release(&self.pf_gdn_k);
-        shim.release(&self.pf_gdn_v);
-        shim.release(&self.pf_gdn_beta);
-        shim.release(&self.pf_gdn_g);
-        shim.release(&self.pf_gdn_y);
-        shim.release(&self.pf_gdn_gated);
-        shim.release(&self.pf_attn_q_lin);
-        shim.release(&self.pf_attn_q);
-        shim.release(&self.pf_attn_k_lin);
-        shim.release(&self.pf_attn_v_lin);
-        shim.release(&self.pf_attn_gated);
-        shim.release(&self.pf_attn_cos);
-        shim.release(&self.pf_attn_sin);
+        vc.releasePrefixedFields(self, "pf_");
         self.pf_ready = false;
     }
 
@@ -594,116 +540,10 @@ const Qwen38EngineImpl = struct {
         for (&self.paged_arena_wrap) |*c| c.deinit();
         for (&self.paged_tail_k_wrap) |*c| c.deinit();
         for (&self.paged_tail_v_wrap) |*c| c.deinit();
-        for (&self.buf_paged_slots) |*b| shim.release(b);
 
         shim.release(&self.pending_commit_cb);
-        shim.release(&self.buf_ids);
-        shim.release(&self.buf_parents);
-        shim.release(&self.buf_acc_meta);
-        shim.release(&self.buf_h);
-        shim.release(&self.buf_normed);
-        shim.release(&self.buf_branch);
-        shim.release(&self.buf_mlp_mid);
-        shim.release(&self.buf_tap);
-        shim.release(&self.buf_logits);
-        shim.release(&self.buf_argmax);
-        shim.release(&self.buf_argmax_pv);
-        shim.release(&self.buf_argmax_pi);
-        shim.release(&self.buf_sample_pv);
-        shim.release(&self.buf_sample_pi);
-        shim.release(&self.buf_sample_kpos);
-        shim.release(&self.buf_sample_out);
-        shim.release(&self.buf_gdn_z);
-        shim.release(&self.buf_gdn_a);
-        shim.release(&self.buf_gdn_b);
-        shim.release(&self.buf_gdn_q_full);
-        shim.release(&self.buf_gdn_y);
-        shim.release(&self.buf_gdn_gated);
-        shim.release(&self.buf_conv_idx);
-        shim.release(&self.buf_dfs_node);
-        shim.release(&self.buf_dfs_load);
-        shim.release(&self.buf_dfs_save);
-        shim.release(&self.buf_path);
-        shim.release(&self.buf_conv_idx_b);
-        shim.release(&self.buf_dfs_node_b);
-        shim.release(&self.buf_dfs_load_b);
-        shim.release(&self.buf_dfs_save_b);
-        shim.release(&self.buf_path_b);
-        shim.release(&self.buf_deferred_path[0]);
-        shim.release(&self.buf_deferred_path[1]);
-        shim.release(&self.buf_attn_q_lin);
-        shim.release(&self.buf_attn_k_lin);
-        shim.release(&self.buf_attn_v_lin);
-        shim.release(&self.buf_attn_q8);
-        shim.release(&self.buf_attn_cos);
-        shim.release(&self.buf_attn_sin);
-        shim.release(&self.buf_attn_mask);
-        shim.release(&self.buf_attn_mask_b);
-        shim.release(&self.buf_sdpa_opart);
-        shim.release(&self.buf_sdpa_mlpart);
-        shim.release(&self.buf_attn_out);
-        shim.release(&self.buf_attn_gated);
-
-        shim.release(&self.p_embed_rmsnorm);
-        shim.release(&self.p_add_rmsnorm);
-        shim.release(&self.p_copy_tap);
-        shim.release(&self.p_qmm_ct2_k5120);
-        shim.release(&self.p_qmm_ct2_k6144);
-        shim.release(&self.p_qmm_ct2_k17408);
-        shim.release(&self.p_qmm_ct1);
-        shim.release(&self.p_qmm_lmhead);
-        shim.release(&self.p_qmm_swiglu);
-        shim.release(&self.p_qmm_sg16_k5120);
-        shim.release(&self.p_qmm_sg16_k6144);
-        shim.release(&self.p_qmm_sg16_k17408);
-        shim.release(&self.p_qmm_sg16_ct1);
-        shim.release(&self.p_qmm_sg16_swiglu);
-        shim.release(&self.p_qmm_sg32_k5120);
-        shim.release(&self.p_qmm_sg32_k6144);
-        shim.release(&self.p_qmm_sg32_k17408);
-        shim.release(&self.p_qmm_sg32_swiglu);
-        shim.release(&self.p_qmm_sg40_k5120);
-        shim.release(&self.p_qmm_sg40_k6144);
-        shim.release(&self.p_qmm_sg40_k17408);
-        shim.release(&self.p_qmm_sg40_swiglu);
-        shim.release(&self.p_gdn_conv_post);
-        shim.release(&self.p_gdn_dfs_rec);
-        shim.release(&self.p_gdn_dfs_rec_fused);
-        shim.release(&self.p_gdn_tail);
-        shim.release(&self.p_gdn_commit_conv);
-        shim.release(&self.p_gdn_commit_ssm);
-        shim.release(&self.p_attn_q_rope);
-        shim.release(&self.p_attn_kv_rope_write);
-        shim.release(&self.p_attn_kv_rope_write_paged);
-        shim.release(&self.p_sdpa_single);
-        shim.release(&self.p_sdpa_partial);
-        shim.release(&self.p_sdpa_partial_paged);
-        shim.release(&self.p_sdpa_combine);
-        shim.release(&self.p_attn_out_gate);
-        shim.release(&self.p_attn_kv_compact);
-        shim.release(&self.p_tree_accept_gpu);
-        shim.release(&self.p_gdn_commit_conv_gpu);
-        shim.release(&self.p_attn_kv_compact_gpu);
-        shim.release(&self.p_attn_q_rope_wht);
-        shim.release(&self.p_attn_kv_rope_write_q8);
-        shim.release(&self.p_sdpa_verify_q8);
-        shim.release(&self.p_argmax_part);
-        shim.release(&self.p_argmax_reduce);
-        shim.release(&self.p_sample_part);
-        shim.release(&self.p_sample_reduce);
-        shim.release(&self.p_qmm_tile32_half);
-        shim.release(&self.p_qmm_mpp_bm64);
-        shim.release(&self.p_silu_mul_to_half);
-        shim.release(&self.p_gdn_pf_conv_post);
-        shim.release(&self.p_gdn_pf_update_conv);
-        shim.release(&self.p_gdn_pf_rec);
-        shim.release(&self.p_gdn_pf_pipe);
-        shim.release(&self.p_attn_pf_q_rope);
-        shim.release(&self.p_attn_pf_sdpa_gate);
-        shim.release(&self.p_attn_pf_sdpa_gate_bm2);
-        shim.release(&self.p_add_rmsnorm_bf16);
-        shim.release(&self.p_ane_join_add_rmsnorm);
-        shim.release(&self.p_ane_tap_copy);
+        vc.releasePrefixedFields(self, "buf_");
+        vc.releasePrefixedFields(self, "p_");
 
         shim.release(&self.lib);
         shim.release(&self.queue);
@@ -915,27 +755,37 @@ fn flushDeferredGdnSsm(eng: *Qwen38EngineImpl, skip_mask: ?*const [2]bool, wait_
         mtl.dmlx_mtl_release(cb);
         return;
     };
-    var ec = shim.EncoderCache{};
+    var dispatches: [64]shim.Dispatch = undefined;
+    var n_disp: usize = 0;
     for (0..eng.num_gdn) |g| {
         const tape = &eng.gdn_tape[g];
         for (0..2) |s| {
             if (!eng.deferred_gdn[s].valid or (skip_mask != null and skip_mask.?[s])) continue;
             const ro: usize = @intCast(eng.deferred_gdn[s].row_off);
-            const plen = eng.deferred_gdn[s].path_len;
             const wrap = if (s == 0) &eng.gdn_ssm_wrap[g] else &eng.gdn_ssm_wrap_b[g];
             const ssm_st = wrap.wrap(dev, eng.deferred_gdn[s].ssm_ptrs[g], eng.deferred_gdn[s].ssm_nbytes[g]);
             if (ssm_st.buf == null) continue;
-            ec.setPso(enc, eng.p_gdn_commit_ssm);
-            ec.setBuf(enc, ssm_st.buf, ssm_st.offset, 0);
-            ec.setBuf(enc, tape.k_full[db], ro * 16 * 128 * 4, 1);
-            ec.setBuf(enc, tape.v_out[db], ro * 48 * 128 * 4, 2);
-            ec.setBuf(enc, tape.g[db], ro * 48 * 4, 3);
-            ec.setBuf(enc, tape.beta[db], ro * 48 * 4, 4);
-            ec.setBuf(enc, eng.buf_deferred_path[s], 0, 5);
-            ec.setBytes(enc, &plen, @sizeOf(i32), 6);
-            mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 32, 48, 128, 1, 1);
+            if (n_disp == dispatches.len) {
+                shim.dispatchBatch(enc, dispatches[0..n_disp]);
+                n_disp = 0;
+            }
+            var d = shim.Dispatch{
+                .pso = eng.p_gdn_commit_ssm,
+                .grid = .{ 1, 32, 48 },
+                .tg = .{ 128, 1, 1 },
+            };
+            d.setBuf(0, ssm_st.buf, ssm_st.offset);
+            d.setBuf(1, tape.k_full[db], ro * 16 * 128 * 4);
+            d.setBuf(2, tape.v_out[db], ro * 48 * 128 * 4);
+            d.setBuf(3, tape.g[db], ro * 48 * 4);
+            d.setBuf(4, tape.beta[db], ro * 48 * 4);
+            d.setBuf(5, eng.buf_deferred_path[s], 0);
+            d.setBytes(6, &eng.deferred_gdn[s].path_len);
+            dispatches[n_disp] = d;
+            n_disp += 1;
         }
     }
+    if (n_disp > 0) shim.dispatchBatch(enc, dispatches[0..n_disp]);
     mtl.dmlx_mtl_enc_end(enc);
     mtl.dmlx_mtl_release(enc);
     mtl.dmlx_mtl_cmdbuf_commit(cb);
@@ -997,65 +847,68 @@ pub export fn qwen38_native_create(desc_opt: ?*const Qwen38ModelDesc) callconv(.
         .prof_flag = std.c.getenv("DMLX_Q38_PROF") != null,
     };
 
-    eng.p_embed_rmsnorm = makePso(dev_nn, lib, "q38_embed_rmsnorm");
-    eng.p_add_rmsnorm = makePso(dev_nn, lib, "q38_add_rmsnorm");
-    eng.p_copy_tap = makePso(dev_nn, lib, "q38_copy_tap");
-    eng.p_qmm_ct2_k5120 = makePso(dev_nn, lib, "q38_qmm_sg8_ct2_k5120");
-    eng.p_qmm_ct2_k6144 = makePso(dev_nn, lib, "q38_qmm_sg8_ct2_k6144");
-    eng.p_qmm_ct2_k17408 = makePso(dev_nn, lib, "q38_qmm_sg8_ct2_k17408");
-    eng.p_qmm_ct1 = makePso(dev_nn, lib, "q38_qmm_sg8_ct1");
-    eng.p_qmm_lmhead = makePso(dev_nn, lib, "q38_qmm_sg8_lmhead");
-    eng.p_qmm_swiglu = makePso(dev_nn, lib, "q38_qmm_sg8_swiglu");
-    eng.p_qmm_sg16_k5120 = makePso(dev_nn, lib, "q38_qmm_sg16_ct2_k5120");
-    eng.p_qmm_sg16_k6144 = makePso(dev_nn, lib, "q38_qmm_sg16_ct2_k6144");
-    eng.p_qmm_sg16_k17408 = makePso(dev_nn, lib, "q38_qmm_sg16_ct2_k17408");
-    eng.p_qmm_sg16_ct1 = makePso(dev_nn, lib, "q38_qmm_sg16_ct1");
-    eng.p_qmm_sg16_swiglu = makePso(dev_nn, lib, "q38_qmm_sg16_swiglu");
-    eng.p_qmm_sg32_k5120 = makePso(dev_nn, lib, "q38_qmm_sg32_k5120");
-    eng.p_qmm_sg32_k6144 = makePso(dev_nn, lib, "q38_qmm_sg32_k6144");
-    eng.p_qmm_sg32_k17408 = makePso(dev_nn, lib, "q38_qmm_sg32_k17408");
-    eng.p_qmm_sg32_swiglu = makePso(dev_nn, lib, "q38_qmm_sg32_swiglu");
-    eng.p_qmm_sg40_k5120 = makePso(dev_nn, lib, "q38_qmm_sg40_k5120");
-    eng.p_qmm_sg40_k6144 = makePso(dev_nn, lib, "q38_qmm_sg40_k6144");
-    eng.p_qmm_sg40_k17408 = makePso(dev_nn, lib, "q38_qmm_sg40_k17408");
-    eng.p_qmm_sg40_swiglu = makePso(dev_nn, lib, "q38_qmm_sg40_swiglu");
-    eng.p_gdn_conv_post = makePso(dev_nn, lib, "q38_gdn_tree_conv_post");
-    eng.p_gdn_dfs_rec = makePso(dev_nn, lib, "q38_gdn_tree_dfs_rec");
-    eng.p_gdn_dfs_rec_fused = makePso(dev_nn, lib, "q38_gdn_tree_dfs_rec_fused");
-    eng.p_gdn_tail = makePso(dev_nn, lib, "q38_gdn_verify_tail");
-    eng.p_gdn_commit_conv = makePso(dev_nn, lib, "q38_gdn_commit_conv");
-    eng.p_gdn_commit_ssm = makePso(dev_nn, lib, "q38_gdn_commit_ssm");
-    eng.p_attn_q_rope = makePso(dev_nn, lib, "q38_attn_q_norm_rope");
-    eng.p_attn_kv_rope_write = makePso(dev_nn, lib, "q38_attn_kv_norm_rope_write");
-    eng.p_attn_kv_rope_write_paged = makePso(dev_nn, lib, "q38_attn_kv_norm_rope_write_paged");
-    eng.p_sdpa_single = makePso(dev_nn, lib, "q38_sdpa_verify_single");
-    eng.p_sdpa_partial = makePso(dev_nn, lib, "q38_sdpa_verify_partial");
-    eng.p_sdpa_partial_paged = makePso(dev_nn, lib, "q38_sdpa_verify_partial_paged");
-    eng.p_sdpa_combine = makePso(dev_nn, lib, "q38_sdpa_verify_combine");
-    eng.p_attn_out_gate = makePso(dev_nn, lib, "q38_attn_out_gate");
-    eng.p_attn_kv_compact = makePso(dev_nn, lib, "q38_attn_kv_compact");
-    eng.p_tree_accept_gpu = makePso(dev_nn, lib, "q38_tree_accept_gpu");
-    eng.p_gdn_commit_conv_gpu = makePso(dev_nn, lib, "q38_gdn_commit_conv_gpu");
-    eng.p_attn_kv_compact_gpu = makePso(dev_nn, lib, "q38_attn_kv_compact_gpu");
-    eng.p_attn_q_rope_wht = makePso(dev_nn, lib, "q38_attn_q_norm_rope_wht");
-    eng.p_attn_kv_rope_write_q8 = makePso(dev_nn, lib, "q38_attn_kv_norm_rope_write_q8");
-    eng.p_sdpa_verify_q8 = makePso(dev_nn, lib, "q38_sdpa_verify_q8");
-    eng.p_argmax_part = makePso(dev_nn, lib, "dmlx_argmax_part_bf16");
-    eng.p_argmax_reduce = makePso(dev_nn, lib, "dmlx_argmax_reduce");
-    eng.p_sample_part = makePso(dev_nn, lib, "dmlx_sample_topk_part_bf16");
-    eng.p_sample_reduce = makePso(dev_nn, lib, "dmlx_sample_topk_reduce_dual");
-    eng.p_qmm_tile32_half = makePso(dev_nn, lib, "q38_qmm_tile32_half");
-    eng.p_silu_mul_to_half = makePso(dev_nn, lib, "q38_silu_mul_to_half");
-    eng.p_gdn_pf_conv_post = makePso(dev_nn, lib, "q38_gdn_prefill_conv_post");
-    eng.p_gdn_pf_update_conv = makePso(dev_nn, lib, "q38_gdn_prefill_update_conv");
-    eng.p_gdn_pf_rec = makePso(dev_nn, lib, "q38_gdn_prefill_rec");
-    eng.p_gdn_pf_pipe = makePso(dev_nn, lib, "q38_gdn_prefill_pipe");
-    eng.p_attn_pf_q_rope = makePso(dev_nn, lib, "q38_prefill_q_norm_rope");
-    eng.p_attn_pf_sdpa_gate = makePso(dev_nn, lib, "q38_prefill_sdpa_gate");
-    eng.p_attn_pf_sdpa_gate_bm2 = makePso(dev_nn, lib, "q38_prefill_sdpa_gate_bm2");
-    eng.p_add_rmsnorm_bf16 = makePso(dev_nn, lib, "q38_add_rmsnorm_bf16");
-    eng.p_ane_join_add_rmsnorm = makePso(dev_nn, lib, "q38_ane_join_add_rmsnorm");
-    eng.p_ane_tap_copy = makePso(dev_nn, lib, "q38_ane_tap_copy");
+    const q38_psos = [_]vc.PsoSpec{
+        .{ .field = "p_embed_rmsnorm", .kernel = "q38_embed_rmsnorm" },
+        .{ .field = "p_add_rmsnorm", .kernel = "q38_add_rmsnorm" },
+        .{ .field = "p_copy_tap", .kernel = "q38_copy_tap" },
+        .{ .field = "p_qmm_ct2_k5120", .kernel = "q38_qmm_sg8_ct2_k5120" },
+        .{ .field = "p_qmm_ct2_k6144", .kernel = "q38_qmm_sg8_ct2_k6144" },
+        .{ .field = "p_qmm_ct2_k17408", .kernel = "q38_qmm_sg8_ct2_k17408" },
+        .{ .field = "p_qmm_ct1", .kernel = "q38_qmm_sg8_ct1" },
+        .{ .field = "p_qmm_lmhead", .kernel = "q38_qmm_sg8_lmhead" },
+        .{ .field = "p_qmm_swiglu", .kernel = "q38_qmm_sg8_swiglu" },
+        .{ .field = "p_qmm_sg16_k5120", .kernel = "q38_qmm_sg16_ct2_k5120", .required = false },
+        .{ .field = "p_qmm_sg16_k6144", .kernel = "q38_qmm_sg16_ct2_k6144", .required = false },
+        .{ .field = "p_qmm_sg16_k17408", .kernel = "q38_qmm_sg16_ct2_k17408", .required = false },
+        .{ .field = "p_qmm_sg16_ct1", .kernel = "q38_qmm_sg16_ct1", .required = false },
+        .{ .field = "p_qmm_sg16_swiglu", .kernel = "q38_qmm_sg16_swiglu", .required = false },
+        .{ .field = "p_qmm_sg32_k5120", .kernel = "q38_qmm_sg32_k5120", .required = false },
+        .{ .field = "p_qmm_sg32_k6144", .kernel = "q38_qmm_sg32_k6144", .required = false },
+        .{ .field = "p_qmm_sg32_k17408", .kernel = "q38_qmm_sg32_k17408", .required = false },
+        .{ .field = "p_qmm_sg32_swiglu", .kernel = "q38_qmm_sg32_swiglu", .required = false },
+        .{ .field = "p_qmm_sg40_k5120", .kernel = "q38_qmm_sg40_k5120", .required = false },
+        .{ .field = "p_qmm_sg40_k6144", .kernel = "q38_qmm_sg40_k6144", .required = false },
+        .{ .field = "p_qmm_sg40_k17408", .kernel = "q38_qmm_sg40_k17408", .required = false },
+        .{ .field = "p_qmm_sg40_swiglu", .kernel = "q38_qmm_sg40_swiglu", .required = false },
+        .{ .field = "p_gdn_conv_post", .kernel = "q38_gdn_tree_conv_post" },
+        .{ .field = "p_gdn_dfs_rec", .kernel = "q38_gdn_tree_dfs_rec" },
+        .{ .field = "p_gdn_dfs_rec_fused", .kernel = "q38_gdn_tree_dfs_rec_fused" },
+        .{ .field = "p_gdn_tail", .kernel = "q38_gdn_verify_tail" },
+        .{ .field = "p_gdn_commit_conv", .kernel = "q38_gdn_commit_conv" },
+        .{ .field = "p_gdn_commit_ssm", .kernel = "q38_gdn_commit_ssm" },
+        .{ .field = "p_attn_q_rope", .kernel = "q38_attn_q_norm_rope" },
+        .{ .field = "p_attn_kv_rope_write", .kernel = "q38_attn_kv_norm_rope_write" },
+        .{ .field = "p_attn_kv_rope_write_paged", .kernel = "q38_attn_kv_norm_rope_write_paged" },
+        .{ .field = "p_sdpa_single", .kernel = "q38_sdpa_verify_single" },
+        .{ .field = "p_sdpa_partial", .kernel = "q38_sdpa_verify_partial" },
+        .{ .field = "p_sdpa_partial_paged", .kernel = "q38_sdpa_verify_partial_paged" },
+        .{ .field = "p_sdpa_combine", .kernel = "q38_sdpa_verify_combine" },
+        .{ .field = "p_attn_out_gate", .kernel = "q38_attn_out_gate" },
+        .{ .field = "p_attn_kv_compact", .kernel = "q38_attn_kv_compact" },
+        .{ .field = "p_tree_accept_gpu", .kernel = "q38_tree_accept_gpu", .required = false },
+        .{ .field = "p_gdn_commit_conv_gpu", .kernel = "q38_gdn_commit_conv_gpu", .required = false },
+        .{ .field = "p_attn_kv_compact_gpu", .kernel = "q38_attn_kv_compact_gpu", .required = false },
+        .{ .field = "p_attn_q_rope_wht", .kernel = "q38_attn_q_norm_rope_wht", .required = false },
+        .{ .field = "p_attn_kv_rope_write_q8", .kernel = "q38_attn_kv_norm_rope_write_q8", .required = false },
+        .{ .field = "p_sdpa_verify_q8", .kernel = "q38_sdpa_verify_q8", .required = false },
+        .{ .field = "p_argmax_part", .kernel = "dmlx_argmax_part_bf16" },
+        .{ .field = "p_argmax_reduce", .kernel = "dmlx_argmax_reduce" },
+        .{ .field = "p_sample_part", .kernel = "dmlx_sample_topk_part_bf16" },
+        .{ .field = "p_sample_reduce", .kernel = "dmlx_sample_topk_reduce_dual" },
+        .{ .field = "p_qmm_tile32_half", .kernel = "q38_qmm_tile32_half" },
+        .{ .field = "p_silu_mul_to_half", .kernel = "q38_silu_mul_to_half" },
+        .{ .field = "p_gdn_pf_conv_post", .kernel = "q38_gdn_prefill_conv_post" },
+        .{ .field = "p_gdn_pf_update_conv", .kernel = "q38_gdn_prefill_update_conv" },
+        .{ .field = "p_gdn_pf_rec", .kernel = "q38_gdn_prefill_rec" },
+        .{ .field = "p_gdn_pf_pipe", .kernel = "q38_gdn_prefill_pipe", .required = false },
+        .{ .field = "p_attn_pf_q_rope", .kernel = "q38_prefill_q_norm_rope" },
+        .{ .field = "p_attn_pf_sdpa_gate", .kernel = "q38_prefill_sdpa_gate" },
+        .{ .field = "p_attn_pf_sdpa_gate_bm2", .kernel = "q38_prefill_sdpa_gate_bm2", .required = false },
+        .{ .field = "p_add_rmsnorm_bf16", .kernel = "q38_add_rmsnorm_bf16", .required = false },
+        .{ .field = "p_ane_join_add_rmsnorm", .kernel = "q38_ane_join_add_rmsnorm", .required = false },
+        .{ .field = "p_ane_tap_copy", .kernel = "q38_ane_tap_copy", .required = false },
+    };
+    const psos_ok = vc.loadPsoTable(dev_nn, lib, eng, &q38_psos, "qwen38_native");
 
     if (runtime_config.metalMppEnabled() and shim.supportsMetal4()) {
         if (shim.compileLibrary(dev_nn, shaders.dmlx_shader_qwen38_verify_mpp(), false, true, 4, 0, "qwen38_native_mpp")) |mpp_lib| {
@@ -1064,20 +917,7 @@ pub export fn qwen38_native_create(desc_opt: ?*const Qwen38ModelDesc) callconv(.
         }
     }
 
-    if (eng.p_embed_rmsnorm == null or eng.p_add_rmsnorm == null or eng.p_copy_tap == null or
-        eng.p_qmm_ct2_k5120 == null or eng.p_qmm_ct2_k6144 == null or eng.p_qmm_ct2_k17408 == null or
-        eng.p_qmm_ct1 == null or eng.p_qmm_lmhead == null or eng.p_qmm_swiglu == null or
-        eng.p_gdn_conv_post == null or eng.p_gdn_dfs_rec == null or eng.p_gdn_dfs_rec_fused == null or eng.p_gdn_tail == null or
-        eng.p_gdn_commit_conv == null or eng.p_gdn_commit_ssm == null or
-        eng.p_attn_q_rope == null or eng.p_attn_kv_rope_write == null or eng.p_attn_kv_rope_write_paged == null or
-        eng.p_sdpa_single == null or eng.p_sdpa_partial == null or eng.p_sdpa_partial_paged == null or
-        eng.p_sdpa_combine == null or eng.p_attn_out_gate == null or
-        eng.p_attn_kv_compact == null or eng.p_argmax_part == null or eng.p_argmax_reduce == null or
-        eng.p_sample_part == null or eng.p_sample_reduce == null or
-        eng.p_qmm_tile32_half == null or eng.p_silu_mul_to_half == null or
-        eng.p_gdn_pf_conv_post == null or eng.p_gdn_pf_update_conv == null or
-        eng.p_gdn_pf_rec == null or eng.p_attn_pf_q_rope == null or eng.p_attn_pf_sdpa_gate == null)
-    {
+    if (!psos_ok) {
         eng.deinit();
         std.heap.c_allocator.destroy(eng);
         return null;
@@ -2439,24 +2279,31 @@ pub export fn qwen38_native_verify_tree_pair(
     return qwen38VerifyTreeImpl(eng, in_a, in_b, out);
 }
 
-pub export fn qwen38_native_commit_tree(
-    eng_ptr: ?*Qwen38NativeEngine,
-    path_opt: ?[*]const i32,
-    path_len: i32,
-    gdn_states_opt: ?[*]const Qwen38GdnStateView,
-    attn_states_opt: ?[*]const Qwen38AttnStateView,
-) callconv(.c) c_int {
-    const eng = fromHandle(eng_ptr) orelse return -1;
-    const path = path_opt orelse return -1;
-    const gdn_states = gdn_states_opt orelse return -1;
-    const attn_states = attn_states_opt orelse return -1;
-    if (path_len < 1 or path_len > @as(i32, @intCast(MAX_L))) return -1;
-    const plu: usize = @intCast(path_len);
-    var need_kv_compact = false;
-    for (0..plu) |i| {
-        if (path[i] < 0 or path[i] >= @as(i32, @intCast(MAX_L))) return -1;
-        if (path[i] != @as(i32, @intCast(i))) need_kv_compact = true;
+const CommitSlotDesc = struct {
+    path: ?[*]const i32 = null,
+    path_len: i32 = 0,
+    row_off: i32 = 0,
+    max_entry: i32 = 0,
+    gdn_states: ?[*]const Qwen38GdnStateView = null,
+    attn_states: ?[*]const Qwen38AttnStateView = null,
+};
+
+fn commitTreeSlotsImpl(eng: *Qwen38EngineImpl, slots: [2]CommitSlotDesc) c_int {
+    var need_compact = [_]bool{ false, false };
+    var any_active = false;
+    for (0..2) |s| {
+        const pl = slots[s].path_len;
+        if (pl < 0 or pl > slots[s].max_entry) return -1;
+        if (pl == 0) continue;
+        any_active = true;
+        const p = slots[s].path orelse return -1;
+        if (slots[s].gdn_states == null or slots[s].attn_states == null) return -1;
+        for (0..@intCast(pl)) |i| {
+            if (p[i] < 0 or p[i] >= slots[s].max_entry) return -1;
+            if (p[i] != @as(i32, @intCast(i))) need_compact[s] = true;
+        }
     }
+    if (!any_active) return 0;
 
     const dev = eng.dev orelse return -1;
     const queue = eng.queue orelse return -1;
@@ -2466,15 +2313,21 @@ pub export fn qwen38_native_commit_tree(
     }
     flushDeferredGdnSsm(eng, null, true);
 
-    @memcpy(vc.bufPtr(i32, eng.buf_path)[0..plu], path[0..plu]);
-    @memcpy(vc.bufPtr(i32, eng.buf_deferred_path[0])[0..plu], path[0..plu]);
+    const path_bufs = [2]?*anyopaque{ eng.buf_path, eng.buf_path_b };
+    var path_lens = [2]i32{ slots[0].path_len, slots[1].path_len };
     eng.deferred_gdn_bank = eng.gdn_tape_bank;
-    eng.deferred_gdn[0].valid = eng.num_gdn > 0;
-    eng.deferred_gdn[0].path_len = path_len;
-    eng.deferred_gdn[0].row_off = 0;
-    for (0..eng.num_gdn) |g| {
-        eng.deferred_gdn[0].ssm_ptrs[g] = gdn_states[g].ssm_state_ptr;
-        eng.deferred_gdn[0].ssm_nbytes[g] = gdn_states[g].ssm_nbytes;
+    for (0..2) |s| {
+        if (path_lens[s] <= 0) continue;
+        const plu: usize = @intCast(path_lens[s]);
+        @memcpy(vc.bufPtr(i32, path_bufs[s])[0..plu], slots[s].path.?[0..plu]);
+        @memcpy(vc.bufPtr(i32, eng.buf_deferred_path[s])[0..plu], slots[s].path.?[0..plu]);
+        eng.deferred_gdn[s].valid = eng.num_gdn > 0;
+        eng.deferred_gdn[s].path_len = path_lens[s];
+        eng.deferred_gdn[s].row_off = slots[s].row_off;
+        for (0..eng.num_gdn) |g| {
+            eng.deferred_gdn[s].ssm_ptrs[g] = slots[s].gdn_states.?[g].ssm_state_ptr;
+            eng.deferred_gdn[s].ssm_nbytes[g] = slots[s].gdn_states.?[g].ssm_nbytes;
+        }
     }
 
     const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return -1;
@@ -2482,7 +2335,6 @@ pub export fn qwen38_native_commit_tree(
         mtl.dmlx_mtl_release(cb);
         return -1;
     };
-    var ec = shim.EncoderCache{};
 
     var gdn_cnt: usize = 0;
     var attn_cnt: usize = 0;
@@ -2490,41 +2342,65 @@ pub export fn qwen38_native_commit_tree(
         if (eng.layers[i].is_attn == 0) gdn_cnt += 1 else attn_cnt += 1;
     }
 
+    var dispatches: [64]shim.Dispatch = undefined;
+    var n_disp: usize = 0;
     for (0..gdn_cnt) |g| {
-        const gs = &gdn_states[g];
         const tape = &eng.gdn_tape[g];
-        const conv_st = eng.gdn_conv_wrap[g].wrap(dev, gs.conv_state_ptr, gs.conv_nbytes);
-        ec.setPso(enc, eng.p_gdn_commit_conv);
-        ec.setBuf(enc, conv_st.buf, conv_st.offset, 0);
-        ec.setBuf(enc, tape.qkv_lin, 0, 1);
-        ec.setBuf(enc, eng.buf_path, 0, 2);
-        ec.setBytes(enc, &path_len, @sizeOf(i32), 3);
-        mtl.dmlx_mtl_enc_dispatch_threads(enc, 10240, 1, 1, 256, 1, 1);
-    }
-
-    if (need_kv_compact) {
-        for (0..attn_cnt) |a| {
-            const as = &attn_states[a];
-            if (as.paged_arena_ptr != null) continue;
-            const k_slab = eng.attn_k_wrap[a].wrap(dev, as.k_slab_ptr, as.slab_nbytes);
-            const v_slab = eng.attn_v_wrap[a].wrap(dev, as.v_slab_ptr, as.slab_nbytes);
-            const cp = [3]u32{ @intCast(as.old_kv_len - as.prefix_len), @intCast(as.kv_cap), @intCast(path_len) };
-            ec.setPso(enc, eng.p_attn_kv_compact);
-            ec.setBuf(enc, k_slab.buf, k_slab.offset, 0);
-            ec.setBuf(enc, v_slab.buf, v_slab.offset, 1);
-            ec.setBuf(enc, eng.buf_path, 0, 2);
-            ec.setBytes(enc, &cp, @sizeOf(@TypeOf(cp)), 3);
-            mtl.dmlx_mtl_enc_dispatch_threads(enc, 256, 4, 1, 64, 1, 1);
-            if (eng.kv_q8[0].shouldUse(as.old_kv_len, path_len)) {
-                eng.kv_q8[0].compactLayer(enc, &ec, a, as.old_kv_len, eng.buf_path, path_len);
+        for (0..2) |s| {
+            if (path_lens[s] <= 0) continue;
+            const gs = &slots[s].gdn_states.?[g];
+            const conv_wrap = if (s == 0) &eng.gdn_conv_wrap[g] else &eng.gdn_conv_wrap_b[g];
+            const conv_st = conv_wrap.wrap(dev, gs.conv_state_ptr, gs.conv_nbytes);
+            if (n_disp == dispatches.len) {
+                shim.dispatchBatch(enc, dispatches[0..n_disp]);
+                n_disp = 0;
             }
+            var d = shim.Dispatch{
+                .pso = eng.p_gdn_commit_conv,
+                .grid = .{ 10240, 1, 1 },
+                .tg = .{ 256, 1, 1 },
+                .use_threads = 1,
+            };
+            d.setBuf(0, conv_st.buf, conv_st.offset);
+            d.setBuf(1, tape.qkv_lin, @as(usize, @intCast(slots[s].row_off)) * 10240 * 2);
+            d.setBuf(2, path_bufs[s], 0);
+            d.setBytes(3, &path_lens[s]);
+            dispatches[n_disp] = d;
+            n_disp += 1;
         }
-    } else if (eng.kv_q8[0].enabled) {
-        for (0..attn_cnt) |a| {
-            const as = &attn_states[a];
-            if (as.paged_arena_ptr != null) continue;
-            if (eng.kv_q8[0].shouldUse(as.old_kv_len, path_len)) {
-                eng.kv_q8[0].layers[a].synced_len = as.old_kv_len + path_len;
+    }
+    if (n_disp > 0) shim.dispatchBatch(enc, dispatches[0..n_disp]);
+
+    var ec = shim.EncoderCache{};
+    for (0..2) |s| {
+        if (path_lens[s] <= 0) continue;
+        const attn_states = slots[s].attn_states.?;
+        if (need_compact[s]) {
+            for (0..attn_cnt) |a| {
+                const as = &attn_states[a];
+                if (as.paged_arena_ptr != null) continue;
+                const k_wrap = if (s == 0) &eng.attn_k_wrap[a] else &eng.attn_k_wrap_b[a];
+                const v_wrap = if (s == 0) &eng.attn_v_wrap[a] else &eng.attn_v_wrap_b[a];
+                const k_slab = k_wrap.wrap(dev, as.k_slab_ptr, as.slab_nbytes);
+                const v_slab = v_wrap.wrap(dev, as.v_slab_ptr, as.slab_nbytes);
+                const cp = [3]u32{ @intCast(as.old_kv_len - as.prefix_len), @intCast(as.kv_cap), @intCast(path_lens[s]) };
+                ec.setPso(enc, eng.p_attn_kv_compact);
+                ec.setBuf(enc, k_slab.buf, k_slab.offset, 0);
+                ec.setBuf(enc, v_slab.buf, v_slab.offset, 1);
+                ec.setBuf(enc, path_bufs[s], 0, 2);
+                ec.setBytes(enc, &cp, @sizeOf(@TypeOf(cp)), 3);
+                mtl.dmlx_mtl_enc_dispatch_threads(enc, 256, 4, 1, 64, 1, 1);
+                if (eng.kv_q8[s].shouldUse(as.old_kv_len, path_lens[s])) {
+                    eng.kv_q8[s].compactLayer(enc, &ec, a, as.old_kv_len, path_bufs[s], path_lens[s]);
+                }
+            }
+        } else if (eng.kv_q8[s].enabled) {
+            for (0..attn_cnt) |a| {
+                const as = &attn_states[a];
+                if (as.paged_arena_ptr != null) continue;
+                if (eng.kv_q8[s].shouldUse(as.old_kv_len, path_lens[s])) {
+                    eng.kv_q8[s].layers[a].synced_len = as.old_kv_len + path_lens[s];
+                }
             }
         }
     }
@@ -2535,6 +2411,28 @@ pub export fn qwen38_native_commit_tree(
     shim.release(&eng.pending_commit_cb);
     eng.pending_commit_cb = cb;
     return 0;
+}
+
+pub export fn qwen38_native_commit_tree(
+    eng_ptr: ?*Qwen38NativeEngine,
+    path_opt: ?[*]const i32,
+    path_len: i32,
+    gdn_states_opt: ?[*]const Qwen38GdnStateView,
+    attn_states_opt: ?[*]const Qwen38AttnStateView,
+) callconv(.c) c_int {
+    const eng = fromHandle(eng_ptr) orelse return -1;
+    if (path_len < 1 or path_len > @as(i32, @intCast(MAX_L))) return -1;
+    return commitTreeSlotsImpl(eng, .{
+        .{
+            .path = path_opt,
+            .path_len = path_len,
+            .row_off = 0,
+            .max_entry = @intCast(MAX_L),
+            .gdn_states = gdn_states_opt,
+            .attn_states = attn_states_opt,
+        },
+        .{},
+    });
 }
 
 pub export fn qwen38_native_commit_tree_pair(
@@ -2550,157 +2448,25 @@ pub export fn qwen38_native_commit_tree_pair(
     attn_states_b_opt: ?[*]const Qwen38AttnStateView,
 ) callconv(.c) c_int {
     const eng = fromHandle(eng_ptr) orelse return -1;
-    if (path_len_a > 0 and (path_a_opt == null or gdn_states_a_opt == null or attn_states_a_opt == null)) return -1;
-    if (path_len_b > 0 and (path_b_opt == null or gdn_states_b_opt == null or attn_states_b_opt == null)) return -1;
-    const path_a = path_a_opt orelse @as([*]const i32, undefined);
-    const gdn_states_a = gdn_states_a_opt orelse @as([*]const Qwen38GdnStateView, undefined);
-    const attn_states_a = attn_states_a_opt orelse @as([*]const Qwen38AttnStateView, undefined);
-    const path_b = path_b_opt orelse @as([*]const i32, undefined);
-    const gdn_states_b = gdn_states_b_opt orelse @as([*]const Qwen38GdnStateView, undefined);
-    const attn_states_b = attn_states_b_opt orelse @as([*]const Qwen38AttnStateView, undefined);
     if (L_a < 1 or L_a >= @as(i32, @intCast(MAX_L))) return -1;
-    if (path_len_a < 0 or path_len_a > L_a or path_len_b < 0 or path_len_b > @as(i32, @intCast(MAX_L)) - L_a) return -1;
-    if (path_len_a == 0 and path_len_b == 0) return 0;
-
-    var need_compact_a = false;
-    var need_compact_b = false;
-    const plau: usize = @intCast(path_len_a);
-    const plbu: usize = @intCast(path_len_b);
-    for (0..plau) |i| {
-        if (path_a[i] < 0 or path_a[i] >= L_a) return -1;
-        if (path_a[i] != @as(i32, @intCast(i))) need_compact_a = true;
-    }
-    for (0..plbu) |i| {
-        if (path_b[i] < 0 or path_b[i] >= @as(i32, @intCast(MAX_L)) - L_a) return -1;
-        if (path_b[i] != @as(i32, @intCast(i))) need_compact_b = true;
-    }
-
-    const dev = eng.dev orelse return -1;
-    const queue = eng.queue orelse return -1;
-    if (eng.pending_commit_cb) |pcb| {
-        mtl.dmlx_mtl_cmdbuf_wait(pcb);
-        shim.release(&eng.pending_commit_cb);
-    }
-    flushDeferredGdnSsm(eng, null, true);
-
-    eng.deferred_gdn_bank = eng.gdn_tape_bank;
-    if (path_len_a > 0) {
-        @memcpy(vc.bufPtr(i32, eng.buf_path)[0..plau], path_a[0..plau]);
-        @memcpy(vc.bufPtr(i32, eng.buf_deferred_path[0])[0..plau], path_a[0..plau]);
-        eng.deferred_gdn[0].valid = eng.num_gdn > 0;
-        eng.deferred_gdn[0].path_len = path_len_a;
-        eng.deferred_gdn[0].row_off = 0;
-        for (0..eng.num_gdn) |g| {
-            eng.deferred_gdn[0].ssm_ptrs[g] = gdn_states_a[g].ssm_state_ptr;
-            eng.deferred_gdn[0].ssm_nbytes[g] = gdn_states_a[g].ssm_nbytes;
-        }
-    }
-    if (path_len_b > 0) {
-        @memcpy(vc.bufPtr(i32, eng.buf_path_b)[0..plbu], path_b[0..plbu]);
-        @memcpy(vc.bufPtr(i32, eng.buf_deferred_path[1])[0..plbu], path_b[0..plbu]);
-        eng.deferred_gdn[1].valid = eng.num_gdn > 0;
-        eng.deferred_gdn[1].path_len = path_len_b;
-        eng.deferred_gdn[1].row_off = L_a;
-        for (0..eng.num_gdn) |g| {
-            eng.deferred_gdn[1].ssm_ptrs[g] = gdn_states_b[g].ssm_state_ptr;
-            eng.deferred_gdn[1].ssm_nbytes[g] = gdn_states_b[g].ssm_nbytes;
-        }
-    }
-
-    const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return -1;
-    const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse {
-        mtl.dmlx_mtl_release(cb);
-        return -1;
-    };
-    var ec = shim.EncoderCache{};
-
-    var gdn_cnt: usize = 0;
-    var attn_cnt: usize = 0;
-    for (0..@as(usize, @intCast(eng.num_layers))) |i| {
-        if (eng.layers[i].is_attn == 0) gdn_cnt += 1 else attn_cnt += 1;
-    }
-
-    const row_off: usize = @intCast(L_a);
-    for (0..gdn_cnt) |g| {
-        const tape = &eng.gdn_tape[g];
-        if (path_len_a > 0) {
-            const gs = &gdn_states_a[g];
-            const conv_st = eng.gdn_conv_wrap[g].wrap(dev, gs.conv_state_ptr, gs.conv_nbytes);
-            ec.setPso(enc, eng.p_gdn_commit_conv);
-            ec.setBuf(enc, conv_st.buf, conv_st.offset, 0);
-            ec.setBuf(enc, tape.qkv_lin, 0, 1);
-            ec.setBuf(enc, eng.buf_path, 0, 2);
-            ec.setBytes(enc, &path_len_a, @sizeOf(i32), 3);
-            mtl.dmlx_mtl_enc_dispatch_threads(enc, 10240, 1, 1, 256, 1, 1);
-        }
-        if (path_len_b > 0) {
-            const gs = &gdn_states_b[g];
-            const conv_st = eng.gdn_conv_wrap_b[g].wrap(dev, gs.conv_state_ptr, gs.conv_nbytes);
-            ec.setPso(enc, eng.p_gdn_commit_conv);
-            ec.setBuf(enc, conv_st.buf, conv_st.offset, 0);
-            ec.setBuf(enc, tape.qkv_lin, row_off * 10240 * 2, 1);
-            ec.setBuf(enc, eng.buf_path_b, 0, 2);
-            ec.setBytes(enc, &path_len_b, @sizeOf(i32), 3);
-            mtl.dmlx_mtl_enc_dispatch_threads(enc, 10240, 1, 1, 256, 1, 1);
-        }
-    }
-
-    if (need_compact_a) {
-        for (0..attn_cnt) |a| {
-            const as = &attn_states_a[a];
-            const k_slab = eng.attn_k_wrap[a].wrap(dev, as.k_slab_ptr, as.slab_nbytes);
-            const v_slab = eng.attn_v_wrap[a].wrap(dev, as.v_slab_ptr, as.slab_nbytes);
-            const cp = [3]u32{ @intCast(as.old_kv_len - as.prefix_len), @intCast(as.kv_cap), @intCast(path_len_a) };
-            ec.setPso(enc, eng.p_attn_kv_compact);
-            ec.setBuf(enc, k_slab.buf, k_slab.offset, 0);
-            ec.setBuf(enc, v_slab.buf, v_slab.offset, 1);
-            ec.setBuf(enc, eng.buf_path, 0, 2);
-            ec.setBytes(enc, &cp, @sizeOf(@TypeOf(cp)), 3);
-            mtl.dmlx_mtl_enc_dispatch_threads(enc, 256, 4, 1, 64, 1, 1);
-            if (eng.kv_q8[0].shouldUse(as.old_kv_len, path_len_a)) {
-                eng.kv_q8[0].compactLayer(enc, &ec, a, as.old_kv_len, eng.buf_path, path_len_a);
-            }
-        }
-    } else if (path_len_a > 0 and eng.kv_q8[0].enabled) {
-        for (0..attn_cnt) |a| {
-            const as = &attn_states_a[a];
-            if (eng.kv_q8[0].shouldUse(as.old_kv_len, path_len_a)) {
-                eng.kv_q8[0].layers[a].synced_len = as.old_kv_len + path_len_a;
-            }
-        }
-    }
-
-    if (need_compact_b) {
-        for (0..attn_cnt) |a| {
-            const as = &attn_states_b[a];
-            const k_slab = eng.attn_k_wrap_b[a].wrap(dev, as.k_slab_ptr, as.slab_nbytes);
-            const v_slab = eng.attn_v_wrap_b[a].wrap(dev, as.v_slab_ptr, as.slab_nbytes);
-            const cp = [3]u32{ @intCast(as.old_kv_len - as.prefix_len), @intCast(as.kv_cap), @intCast(path_len_b) };
-            ec.setPso(enc, eng.p_attn_kv_compact);
-            ec.setBuf(enc, k_slab.buf, k_slab.offset, 0);
-            ec.setBuf(enc, v_slab.buf, v_slab.offset, 1);
-            ec.setBuf(enc, eng.buf_path_b, 0, 2);
-            ec.setBytes(enc, &cp, @sizeOf(@TypeOf(cp)), 3);
-            mtl.dmlx_mtl_enc_dispatch_threads(enc, 256, 4, 1, 64, 1, 1);
-            if (eng.kv_q8[1].shouldUse(as.old_kv_len, path_len_b)) {
-                eng.kv_q8[1].compactLayer(enc, &ec, a, as.old_kv_len, eng.buf_path_b, path_len_b);
-            }
-        }
-    } else if (path_len_b > 0 and eng.kv_q8[1].enabled) {
-        for (0..attn_cnt) |a| {
-            const as = &attn_states_b[a];
-            if (eng.kv_q8[1].shouldUse(as.old_kv_len, path_len_b)) {
-                eng.kv_q8[1].layers[a].synced_len = as.old_kv_len + path_len_b;
-            }
-        }
-    }
-
-    mtl.dmlx_mtl_enc_end(enc);
-    mtl.dmlx_mtl_release(enc);
-    mtl.dmlx_mtl_cmdbuf_commit(cb);
-    shim.release(&eng.pending_commit_cb);
-    eng.pending_commit_cb = cb;
-    return 0;
+    return commitTreeSlotsImpl(eng, .{
+        .{
+            .path = path_a_opt,
+            .path_len = path_len_a,
+            .row_off = 0,
+            .max_entry = L_a,
+            .gdn_states = gdn_states_a_opt,
+            .attn_states = attn_states_a_opt,
+        },
+        .{
+            .path = path_b_opt,
+            .path_len = path_len_b,
+            .row_off = L_a,
+            .max_entry = @as(i32, @intCast(MAX_L)) - L_a,
+            .gdn_states = gdn_states_b_opt,
+            .attn_states = attn_states_b_opt,
+        },
+    });
 }
 
 pub export fn qwen38_native_sample_logits_pair(

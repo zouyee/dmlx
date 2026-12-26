@@ -557,94 +557,8 @@ const Qwen4DSpine2EngineImpl = struct {
             self.gemm = null;
         }
 
-        for (&self.cache_qsa_k) |*c| c.deinit();
-        for (&self.cache_qsa_v) |*c| c.deinit();
-        for (&self.cache_qsa_pk) |*c| c.deinit();
-        for (&self.cache_qsa_pv) |*c| c.deinit();
-        for (&self.cache_gdn_ssm) |*c| c.deinit();
-
-        shim.release(&self.b_dummy);
-        shim.release(&self.b_anc_tok);
-        shim.release(&self.b_cur_tok);
-        shim.release(&self.b_out_toks);
-        shim.release(&self.b_rej_rows);
-        shim.release(&self.b_h_prev);
-        shim.release(&self.b_aux_prev);
-        shim.release(&self.b_gdn_bnd34);
-        shim.release(&self.b_gdn_bnd38);
-        for (&self.b_qsa_sel) |*b| shim.release(b);
-
-        shim.release(&self.b_raw_ea);
-        shim.release(&self.b_aux_cat);
-        shim.release(&self.b_aux_lat);
-        shim.release(&self.b_h_fused);
-        shim.release(&self.b_mtp_cat);
-        shim.release(&self.b_si_cat);
-        shim.release(&self.b_anc_rms);
-        shim.release(&self.b_mtp_delta);
-        shim.release(&self.b_si_lat);
-        shim.release(&self.b_tail_delta);
-        shim.release(&self.b_taps6);
-        shim.release(&self.b_base_ctx);
-        shim.release(&self.b_ctx5_norm);
-        shim.release(&self.b_ctx5_delta);
-
-        shim.release(&self.b_h[0]);
-        shim.release(&self.b_h[1]);
-        shim.release(&self.b_hn);
-        shim.release(&self.b_hn_conv);
-        shim.release(&self.b_conv_k);
-        shim.release(&self.b_qsa_qkv);
-        shim.release(&self.b_q_grp);
-        shim.release(&self.b_k_blk);
-        shim.release(&self.b_v_blk);
-        shim.release(&self.b_o_part);
-        shim.release(&self.b_lse_part);
-        shim.release(&self.b_ao_heads);
-        shim.release(&self.b_ao);
-        shim.release(&self.b_ao_adapt);
-        shim.release(&self.b_oadapt_mid);
-
-        shim.release(&self.b_gdn_qkvzab);
-        shim.release(&self.b_gdn_bnd_proj);
-        shim.release(&self.b_gdn_q);
-        shim.release(&self.b_gdn_k);
-        shim.release(&self.b_gdn_v);
-        shim.release(&self.b_gdn_g);
-        shim.release(&self.b_gdn_beta);
-        shim.release(&self.b_gdn_ogated);
-        shim.release(&self.b_go_scaled);
-
-        shim.release(&self.b_mlp_gate);
-        shim.release(&self.b_mlp_up);
-        shim.release(&self.b_mlp_mid);
-        shim.release(&self.b_mo);
-
-        shim.release(&self.b_qsp_hq_n);
-        shim.release(&self.b_qsp_q);
-        shim.release(&self.b_qsp_gate);
-        shim.release(&self.b_qsp_down);
-        shim.release(&self.b_qsp_vact);
-        shim.release(&self.b_qsp_hq);
-        shim.release(&self.b_qsp_logits);
-        shim.release(&self.b_qsp_topv);
-        shim.release(&self.b_qsp_topi);
-        shim.release(&self.b_qsp_en7);
-        shim.release(&self.b_qsp_kv);
-        shim.release(&self.b_qsp_u);
-        shim.release(&self.b_qsp_wproj);
-
-        shim.release(&self.b_tail_hn_pre);
-        shim.release(&self.b_p1_logits);
-        shim.release(&self.b_s1_vals);
-        shim.release(&self.b_s1_ids);
-        shim.release(&self.b_cand_ids);
-        shim.release(&self.b_tail_cat);
-        shim.release(&self.b_tail_gate);
-        shim.release(&self.b_tail_up);
-        shim.release(&self.b_tail_mid);
-        shim.release(&self.b_tail_delta1);
-        shim.release(&self.b_cand_scores);
+        vc.releasePrefixedFields(self, "cache_");
+        vc.releasePrefixedFields(self, "b_");
 
         self.embed_q4.deinit();
         self.lm_head_q4.deinit();
@@ -677,38 +591,7 @@ const Qwen4DSpine2EngineImpl = struct {
         self.tail_up.deinit();
         self.tail_down.deinit();
 
-        shim.release(&self.p_bf16_gemm);
-        shim.release(&self.p_q8_gemm);
-        shim.release(&self.p_q8_swiglu);
-        shim.release(&self.p_q8_gemv_m1);
-        shim.release(&self.p_q8_swiglu_m1);
-        shim.release(&self.p_q4_gemv_m1);
-        shim.release(&self.p_q4_swiglu_m1);
-        shim.release(&self.p_dequant_row);
-        shim.release(&self.p_aux5_rmsnorm);
-        shim.release(&self.p_entry_dual_eh);
-        shim.release(&self.p_pack_taps6);
-        shim.release(&self.p_ctx_fusion_norm);
-        shim.release(&self.p_slot_init_assemble);
-        shim.release(&self.p_conv2_prep);
-        shim.release(&self.p_conv2_finish);
-        shim.release(&self.p_qsa_qkv_prep);
-        shim.release(&self.p_qsa_sdpa_split);
-        shim.release(&self.p_qsa_combine);
-        shim.release(&self.p_gdn_conv4_prep);
-        shim.release(&self.p_gdn_state_wy7);
-        shim.release(&self.p_swiglu_bf16);
-        shim.release(&self.p_silu_inplace);
-        shim.release(&self.p_core8k_top16);
-        shim.release(&self.p_core8k_gather);
-        shim.release(&self.p_spine7_alibi);
-        shim.release(&self.p_spine_writeback);
-        shim.release(&self.p_vocab_s1);
-        shim.release(&self.p_vocab_lo);
-        shim.release(&self.p_vocab_merge);
-        shim.release(&self.p_tail_prep);
-        shim.release(&self.p_tail_dot_q4);
-        shim.release(&self.p_tail_select);
+        vc.releasePrefixedFields(self, "p_");
         shim.release(&self.lib);
     }
 };
@@ -1021,55 +904,44 @@ pub fn qwen4_dspine2_create(desc_opt: ?*const Qwen4Ds2ModelDesc) ?*Qwen4DSpine2E
     };
 
     const lib = e.lib.?;
-    e.p_bf16_gemm = shim.makePso(dev, lib, "ds2_bf16_gemm", "qwen4_dspine2");
-    e.p_q8_gemm = shim.makePso(dev, lib, "ds2_q8_gemm", "qwen4_dspine2");
-    e.p_q8_swiglu = shim.makePso(dev, lib, "ds2_q8_swiglu", "qwen4_dspine2");
-    e.p_q8_gemv_m1 = shim.makePso(dev, lib, "ds2_q8_gemv_m1", "qwen4_dspine2");
-    e.p_q8_swiglu_m1 = shim.makePso(dev, lib, "ds2_q8_swiglu_m1", "qwen4_dspine2");
-    e.p_q4_gemv_m1 = shim.makePso(dev, lib, "ds2_q4_gemv_m1", "qwen4_dspine2");
-    e.p_q4_swiglu_m1 = shim.makePso(dev, lib, "ds2_q4_swiglu_m1", "qwen4_dspine2");
-    e.p_dequant_row = shim.makePso(dev, lib, "ds2_dequant_q4_row_bf16", "qwen4_dspine2");
-    e.p_aux5_rmsnorm = shim.makePso(dev, lib, "ds2_aux5_rmsnorm", "qwen4_dspine2");
-    e.p_entry_dual_eh = shim.makePso(dev, lib, "ds2_entry_dual_eh_norm", "qwen4_dspine2");
-    e.p_pack_taps6 = shim.makePso(dev, lib, "ds2_pack_taps6", "qwen4_dspine2");
-    e.p_ctx_fusion_norm = shim.makePso(dev, lib, "ds2_ctx_fusion_norm", "qwen4_dspine2");
-    e.p_slot_init_assemble = shim.makePso(dev, lib, "ds2_slot_init_assemble", "qwen4_dspine2");
-    e.p_conv2_prep = shim.makePso(dev, lib, "ds2_conv2_prep", "qwen4_dspine2");
-    e.p_conv2_finish = shim.makePso(dev, lib, "ds2_conv2_finish_add_rmsnorm", "qwen4_dspine2");
-    e.p_qsa_qkv_prep = shim.makePso(dev, lib, "ds2_qsa_qkv_prep", "qwen4_dspine2");
-    e.p_qsa_sdpa_split = shim.makePso(dev, lib, "ds2_qsa_sdpa_split", "qwen4_dspine2");
-    e.p_qsa_combine = shim.makePso(dev, lib, "ds2_qsa_combine_blk7_sink_gate", "qwen4_dspine2");
-    e.p_gdn_conv4_prep = shim.makePso(dev, lib, "ds2_gdn_conv4_prep", "qwen4_dspine2");
-    e.p_gdn_state_wy7 = shim.makePso(dev, lib, "ds2_gdn_state_wy7_norm", "qwen4_dspine2");
-    e.p_swiglu_bf16 = shim.makePso(dev, lib, "ds2_swiglu_bf16", "qwen4_dspine2");
-    e.p_silu_inplace = shim.makePso(dev, lib, "ds2_silu_inplace_bf16", "qwen4_dspine2");
-    e.p_core8k_top16 = shim.makePso(dev, lib, "ds2_core8k_top16_tile", "qwen4_dspine2");
-    e.p_core8k_gather = shim.makePso(dev, lib, "ds2_core8k_gather_emb_norm", "qwen4_dspine2");
-    e.p_spine7_alibi = shim.makePso(dev, lib, "ds2_spine7_alibi", "qwen4_dspine2");
-    e.p_spine_writeback = shim.makePso(dev, lib, "ds2_spine_rms_writeback", "qwen4_dspine2");
-    e.p_vocab_s1 = shim.makePso(dev, lib, "ds2_vocab_top1024_s1", "qwen4_dspine2");
-    e.p_vocab_lo = shim.makePso(dev, lib, "ds2_vocab_top1024_lo", "qwen4_dspine2");
-    e.p_vocab_merge = shim.makePso(dev, lib, "ds2_vocab_top1024_merge", "qwen4_dspine2");
-    e.p_tail_prep = shim.makePso(dev, lib, "ds2_tail_prep", "qwen4_dspine2");
-    e.p_tail_dot_q4 = shim.makePso(dev, lib, "ds2_tail_gather_dot_q4", "qwen4_dspine2");
-    e.p_tail_select = shim.makePso(dev, lib, "ds2_tail_select_step", "qwen4_dspine2");
-
-    const required_psos = [_]?*anyopaque{
-        e.p_bf16_gemm,          e.p_q8_gemm,         e.p_q8_swiglu,      e.p_q8_gemv_m1,
-        e.p_q8_swiglu_m1,       e.p_q4_gemv_m1,      e.p_q4_swiglu_m1,   e.p_dequant_row,
-        e.p_aux5_rmsnorm,       e.p_entry_dual_eh,   e.p_pack_taps6,     e.p_ctx_fusion_norm,
-        e.p_slot_init_assemble, e.p_conv2_prep,      e.p_conv2_finish,   e.p_qsa_qkv_prep,
-        e.p_qsa_sdpa_split,     e.p_qsa_combine,     e.p_gdn_conv4_prep, e.p_gdn_state_wy7,
-        e.p_swiglu_bf16,        e.p_silu_inplace,    e.p_core8k_top16,   e.p_core8k_gather,
-        e.p_spine7_alibi,       e.p_spine_writeback, e.p_vocab_s1,       e.p_vocab_lo,
-        e.p_vocab_merge,        e.p_tail_prep,       e.p_tail_dot_q4,    e.p_tail_select,
+    const psos = [_]vc.PsoSpec{
+        .{ .field = "p_bf16_gemm", .kernel = "ds2_bf16_gemm" },
+        .{ .field = "p_q8_gemm", .kernel = "ds2_q8_gemm" },
+        .{ .field = "p_q8_swiglu", .kernel = "ds2_q8_swiglu" },
+        .{ .field = "p_q8_gemv_m1", .kernel = "ds2_q8_gemv_m1" },
+        .{ .field = "p_q8_swiglu_m1", .kernel = "ds2_q8_swiglu_m1" },
+        .{ .field = "p_q4_gemv_m1", .kernel = "ds2_q4_gemv_m1" },
+        .{ .field = "p_q4_swiglu_m1", .kernel = "ds2_q4_swiglu_m1" },
+        .{ .field = "p_dequant_row", .kernel = "ds2_dequant_q4_row_bf16" },
+        .{ .field = "p_aux5_rmsnorm", .kernel = "ds2_aux5_rmsnorm" },
+        .{ .field = "p_entry_dual_eh", .kernel = "ds2_entry_dual_eh_norm" },
+        .{ .field = "p_pack_taps6", .kernel = "ds2_pack_taps6" },
+        .{ .field = "p_ctx_fusion_norm", .kernel = "ds2_ctx_fusion_norm" },
+        .{ .field = "p_slot_init_assemble", .kernel = "ds2_slot_init_assemble" },
+        .{ .field = "p_conv2_prep", .kernel = "ds2_conv2_prep" },
+        .{ .field = "p_conv2_finish", .kernel = "ds2_conv2_finish_add_rmsnorm" },
+        .{ .field = "p_qsa_qkv_prep", .kernel = "ds2_qsa_qkv_prep" },
+        .{ .field = "p_qsa_sdpa_split", .kernel = "ds2_qsa_sdpa_split" },
+        .{ .field = "p_qsa_combine", .kernel = "ds2_qsa_combine_blk7_sink_gate" },
+        .{ .field = "p_gdn_conv4_prep", .kernel = "ds2_gdn_conv4_prep" },
+        .{ .field = "p_gdn_state_wy7", .kernel = "ds2_gdn_state_wy7_norm" },
+        .{ .field = "p_swiglu_bf16", .kernel = "ds2_swiglu_bf16" },
+        .{ .field = "p_silu_inplace", .kernel = "ds2_silu_inplace_bf16" },
+        .{ .field = "p_core8k_top16", .kernel = "ds2_core8k_top16_tile" },
+        .{ .field = "p_core8k_gather", .kernel = "ds2_core8k_gather_emb_norm" },
+        .{ .field = "p_spine7_alibi", .kernel = "ds2_spine7_alibi" },
+        .{ .field = "p_spine_writeback", .kernel = "ds2_spine_rms_writeback" },
+        .{ .field = "p_vocab_s1", .kernel = "ds2_vocab_top1024_s1" },
+        .{ .field = "p_vocab_lo", .kernel = "ds2_vocab_top1024_lo" },
+        .{ .field = "p_vocab_merge", .kernel = "ds2_vocab_top1024_merge" },
+        .{ .field = "p_tail_prep", .kernel = "ds2_tail_prep" },
+        .{ .field = "p_tail_dot_q4", .kernel = "ds2_tail_gather_dot_q4" },
+        .{ .field = "p_tail_select", .kernel = "ds2_tail_select_step" },
     };
-    for (required_psos) |pso| {
-        if (pso == null) {
-            e.deinit();
-            std.heap.c_allocator.destroy(e);
-            return null;
-        }
+    if (!vc.loadPsoTable(dev, lib, e, &psos, "qwen4_dspine2")) {
+        e.deinit();
+        std.heap.c_allocator.destroy(e);
+        return null;
     }
 
     var rl: vc.ResidencyList = .{};

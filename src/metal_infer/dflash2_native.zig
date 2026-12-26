@@ -386,94 +386,15 @@ const DFlash2Impl = struct {
             self.layers[l].deinit();
             self.ds_read_w[l].deinit();
             self.ds_write_w[l].deinit();
-            shim.release(&self.buf_obs_k[l]);
-            shim.release(&self.buf_obs_v[l]);
         }
         self.ds_codebook.deinit();
         self.ds_packed_w.deinit();
         self.ds_pg_pv_w.deinit();
         self.ds_gate_bias.deinit();
 
-        shim.release(&self.buf_h);
-        shim.release(&self.buf_xn);
-        shim.release(&self.buf_dyn);
-        shim.release(&self.buf_prep);
-        shim.release(&self.buf_q);
-        shim.release(&self.buf_pk);
-        shim.release(&self.buf_pv);
-        shim.release(&self.buf_attn_out);
-        shim.release(&self.buf_branch);
-        shim.release(&self.buf_mlp_mid);
-        shim.release(&self.buf_partial_o);
-        shim.release(&self.buf_partial_m);
-        shim.release(&self.buf_partial_l);
-        shim.release(&self.buf_logits);
-        shim.release(&self.buf_hp);
-        shim.release(&self.buf_cand_ids);
-        shim.release(&self.buf_unary);
-        shim.release(&self.buf_topk_part_ids);
-        shim.release(&self.buf_topk_part_vals);
-        shim.release(&self.buf_tap_gather);
-        shim.release(&self.buf_ctx_proj);
-        shim.release(&self.buf_ctx_norm);
-
-        shim.release(&self.ds_buf_raw);
-        shim.release(&self.ds_buf_norm);
-        shim.release(&self.ds_buf_rms);
-        shim.release(&self.ds_buf_proj);
-        shim.release(&self.ds_buf_codes);
-        shim.release(&self.ds_buf_packed);
-        shim.release(&self.ds_buf_msg);
-        shim.release(&self.ds_buf_delta);
-        shim.release(&self.ds_buf_t_e);
-        shim.release(&self.ds_buf_t_tsv);
-        shim.release(&self.ds_buf_t_msg);
-        shim.release(&self.ds_buf_t_delta);
-        shim.release(&self.ds_buf_t_xn);
-        shim.release(&self.ds_buf_table);
-
-        shim.release(&self.pso_rmsnorm);
-        shim.release(&self.pso_qmm_k5120);
-        shim.release(&self.pso_qmm_k5120_f32);
-        shim.release(&self.pso_qmm_lm_head);
-        shim.release(&self.pso_qmm_lm_head_nsplit);
-        shim.release(&self.pso_qmm_lm_head_m16);
-        shim.release(&self.pso_qmm_k17408);
-        shim.release(&self.pso_qmm_k25600);
-        shim.release(&self.pso_qmm_k4096);
-        shim.release(&self.pso_swiglu_k5120);
-        shim.release(&self.pso_qmm_k2048_m16);
-        shim.release(&self.pso_qmm_k5120_m16_f32);
-        shim.release(&self.pso_qkv_k2048);
-        shim.release(&self.pso_qkv_k2048_m16);
-        shim.release(&self.pso_qmm_o_m16);
-        shim.release(&self.pso_qmm_k6144_m16);
-        shim.release(&self.pso_swiglu_k2048_m16);
-        shim.release(&self.pso_conv_prepare);
-        shim.release(&self.pso_conv_finish_add);
-        shim.release(&self.pso_conv_finish_add_rmsnorm);
-        shim.release(&self.pso_observe_kv_write);
-        shim.release(&self.pso_qk_norm_rope_fused);
-        shim.release(&self.pso_qk_norm_rope);
-        shim.release(&self.pso_ring_sdpa_partial);
-        shim.release(&self.pso_ring_sdpa_reduce);
-        shim.release(&self.pso_topk);
-        shim.release(&self.pso_topk_shard);
-        shim.release(&self.pso_topk_merge);
-        shim.release(&self.pso_gather_tap_rows);
-        shim.release(&self.pso_gather_embed_bf16);
-        shim.release(&self.pso_gather_embed_q4);
-
-        shim.release(&self.pso_dspine_add_res);
-        shim.release(&self.pso_dspine_bf16_gemm);
-        shim.release(&self.pso_dspine_prep_read);
-        shim.release(&self.pso_dspine_norm_codes);
-        shim.release(&self.pso_dspine_feat_msg);
-        shim.release(&self.pso_dspine_feat_finish);
-        shim.release(&self.pso_dspine_gather_codes);
-        shim.release(&self.pso_dspine_table_gate);
-        shim.release(&self.pso_dspine_table_norm);
-        shim.release(&self.pso_dspine_table_score_q4);
+        vc.releasePrefixedFields(self, "buf_");
+        vc.releasePrefixedFields(self, "ds_buf_");
+        vc.releasePrefixedFields(self, "pso_");
 
         shim.release(&self.lib);
         shim.release(&self.queue);
@@ -1088,56 +1009,55 @@ pub export fn dflash2_native_create(desc_opt: ?*const DFlash2ModelDesc) callconv
         e.wk_sel = 8;
     }
 
-    e.pso_conv_prepare = shim.makePso(d, lib, "df2_conv_prepare", "dflash2_native");
-    e.pso_conv_finish_add = shim.makePso(d, lib, "df2_conv_finish_add", "dflash2_native");
-    e.pso_conv_finish_add_rmsnorm = shim.makePso(d, lib, "df2_conv_finish_add_rmsnorm", "dflash2_native");
-    if (desc.head_dim == 256) {
-        e.pso_observe_kv_write = shim.makePso(d, lib, "df2_observe_kv_write_hd256", "dflash2_native");
-        e.pso_qk_norm_rope = shim.makePso(d, lib, "df2_qk_norm_rope_hd256", "dflash2_native");
-        e.pso_qk_norm_rope_fused = shim.makePso(d, lib, "df2_qk_norm_rope_fused_hd256", "dflash2_native");
-        e.pso_ring_sdpa_partial = shim.makePso(d, lib, "df2_ring_sdpa_partial_hd256", "dflash2_native");
-        e.pso_ring_sdpa_reduce = shim.makePso(d, lib, "df2_ring_sdpa_reduce_hd256", "dflash2_native");
-    } else {
-        e.pso_observe_kv_write = shim.makePso(d, lib, "df2_observe_kv_write", "dflash2_native");
-        e.pso_qk_norm_rope = shim.makePso(d, lib, "df2_qk_norm_rope", "dflash2_native");
-        e.pso_qk_norm_rope_fused = shim.makePso(d, lib, "df2_qk_norm_rope_fused", "dflash2_native");
-        e.pso_ring_sdpa_partial = shim.makePso(d, lib, "df2_ring_sdpa_partial", "dflash2_native");
-        e.pso_ring_sdpa_reduce = shim.makePso(d, lib, "df2_ring_sdpa_reduce", "dflash2_native");
-    }
-    e.pso_topk = shim.makePso(d, lib, "df2_topk", "dflash2_native");
-    e.pso_topk_shard = shim.makePso(d, lib, "df2_topk_shard", "dflash2_native");
-    e.pso_topk_merge = shim.makePso(d, lib, "df2_topk_merge", "dflash2_native");
-    e.pso_gather_tap_rows = shim.makePso(d, lib, "df2_gather_tap_rows", "dflash2_native");
-    e.pso_gather_embed_bf16 = shim.makePso(d, lib, "df2_gather_embed_bf16", "dflash2_native");
-    e.pso_gather_embed_q4 = shim.makePso(d, lib, "df2_gather_embed_q4", "dflash2_native");
+    const common_psos = [_]vc.PsoSpec{
+        .{ .field = "pso_conv_prepare", .kernel = "df2_conv_prepare" },
+        .{ .field = "pso_conv_finish_add", .kernel = "df2_conv_finish_add" },
+        .{ .field = "pso_conv_finish_add_rmsnorm", .kernel = "df2_conv_finish_add_rmsnorm", .required = false },
+        .{ .field = "pso_topk", .kernel = "df2_topk" },
+        .{ .field = "pso_topk_shard", .kernel = "df2_topk_shard" },
+        .{ .field = "pso_topk_merge", .kernel = "df2_topk_merge" },
+        .{ .field = "pso_gather_tap_rows", .kernel = "df2_gather_tap_rows", .required = false },
+        .{ .field = "pso_gather_embed_bf16", .kernel = "df2_gather_embed_bf16", .required = false },
+        .{ .field = "pso_gather_embed_q4", .kernel = "df2_gather_embed_q4", .required = false },
+    };
+    const hd256_psos = [_]vc.PsoSpec{
+        .{ .field = "pso_observe_kv_write", .kernel = "df2_observe_kv_write_hd256" },
+        .{ .field = "pso_qk_norm_rope", .kernel = "df2_qk_norm_rope_hd256" },
+        .{ .field = "pso_qk_norm_rope_fused", .kernel = "df2_qk_norm_rope_fused_hd256" },
+        .{ .field = "pso_ring_sdpa_partial", .kernel = "df2_ring_sdpa_partial_hd256" },
+        .{ .field = "pso_ring_sdpa_reduce", .kernel = "df2_ring_sdpa_reduce_hd256" },
+    };
+    const hd128_psos = [_]vc.PsoSpec{
+        .{ .field = "pso_observe_kv_write", .kernel = "df2_observe_kv_write" },
+        .{ .field = "pso_qk_norm_rope", .kernel = "df2_qk_norm_rope" },
+        .{ .field = "pso_qk_norm_rope_fused", .kernel = "df2_qk_norm_rope_fused" },
+        .{ .field = "pso_ring_sdpa_partial", .kernel = "df2_ring_sdpa_partial" },
+        .{ .field = "pso_ring_sdpa_reduce", .kernel = "df2_ring_sdpa_reduce" },
+    };
+    const common_ok = vc.loadPsoTable(d, lib, e, &common_psos, "dflash2_native") and
+        (if (desc.head_dim == 256) vc.loadPsoTable(d, lib, e, &hd256_psos, "dflash2_native") else vc.loadPsoTable(d, lib, e, &hd128_psos, "dflash2_native"));
 
     if (desc.is_dspine != 0) {
-        e.pso_dspine_add_res = shim.makePso(d, lib, "dspine_add_residual", "dflash2_native");
-        e.pso_dspine_bf16_gemm = shim.makePso(d, lib, "dspine_bf16_gemm", "dflash2_native");
-        e.pso_dspine_prep_read = shim.makePso(d, lib, "dspine_prep_read", "dflash2_native");
-        e.pso_dspine_norm_codes = shim.makePso(d, lib, "dspine_norm_codes", "dflash2_native");
-        e.pso_dspine_feat_msg = shim.makePso(d, lib, "dspine_feat_msg", "dflash2_native");
-        e.pso_dspine_feat_finish = shim.makePso(d, lib, "dspine_feat_finish", "dflash2_native");
-        e.pso_dspine_gather_codes = shim.makePso(d, lib, "dspine_gather_codes", "dflash2_native");
-        e.pso_dspine_table_gate = shim.makePso(d, lib, "dspine_table_gate", "dflash2_native");
-        e.pso_dspine_table_norm = shim.makePso(d, lib, "dspine_table_norm", "dflash2_native");
-        e.pso_dspine_table_score_q4 = shim.makePso(d, lib, "dspine_table_score_q4", "dflash2_native");
-        if (e.pso_dspine_add_res == null or e.pso_dspine_bf16_gemm == null or e.pso_dspine_prep_read == null or
-            e.pso_dspine_norm_codes == null or e.pso_dspine_feat_msg == null or e.pso_dspine_feat_finish == null or
-            e.pso_dspine_gather_codes == null or e.pso_dspine_table_gate == null or e.pso_dspine_table_norm == null or
-            e.pso_dspine_table_score_q4 == null)
-        {
+        const dspine_psos = [_]vc.PsoSpec{
+            .{ .field = "pso_dspine_add_res", .kernel = "dspine_add_residual" },
+            .{ .field = "pso_dspine_bf16_gemm", .kernel = "dspine_bf16_gemm" },
+            .{ .field = "pso_dspine_prep_read", .kernel = "dspine_prep_read" },
+            .{ .field = "pso_dspine_norm_codes", .kernel = "dspine_norm_codes" },
+            .{ .field = "pso_dspine_feat_msg", .kernel = "dspine_feat_msg" },
+            .{ .field = "pso_dspine_feat_finish", .kernel = "dspine_feat_finish" },
+            .{ .field = "pso_dspine_gather_codes", .kernel = "dspine_gather_codes" },
+            .{ .field = "pso_dspine_table_gate", .kernel = "dspine_table_gate" },
+            .{ .field = "pso_dspine_table_norm", .kernel = "dspine_table_norm" },
+            .{ .field = "pso_dspine_table_score_q4", .kernel = "dspine_table_score_q4" },
+        };
+        if (!vc.loadPsoTable(d, lib, e, &dspine_psos, "dflash2_native")) {
             shared_lm.deinit();
             dflash2_native_destroy(@ptrCast(e));
             return null;
         }
     }
 
-    if (e.pso_rmsnorm == null or e.pso_conv_prepare == null or e.pso_conv_finish_add == null or
-        e.pso_observe_kv_write == null or e.pso_qk_norm_rope == null or e.pso_qk_norm_rope_fused == null or
-        e.pso_ring_sdpa_partial == null or e.pso_ring_sdpa_reduce == null or
-        e.pso_topk == null or e.pso_topk_shard == null or e.pso_topk_merge == null)
-    {
+    if (e.pso_rmsnorm == null or !common_ok) {
         shared_lm.deinit();
         dflash2_native_destroy(@ptrCast(e));
         return null;

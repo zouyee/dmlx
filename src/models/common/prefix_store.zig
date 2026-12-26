@@ -78,6 +78,40 @@ pub fn findSystemTurnBoundary(
     return null;
 }
 
+pub const ChatSystemBoundarySpec = struct {
+    optional_bos: ?u32 = null,
+    start_tok: u32,
+    end_tok: u32,
+    min_tokens: usize,
+    min_prefix: usize,
+    min_tail: usize,
+    min_turn_ends: usize = 1,
+    max_scan: usize = 8192,
+};
+
+/// Locate the shared system-turn checkpoint index for chat-templated prompts
+/// (`[BOS] <start_tok> ... <end_tok>`). Requiring `min_turn_ends >= 2` avoids
+/// splitting single-turn prompts when only multi-turn reuse is desired.
+pub fn findChatSystemBoundary(tokens: []const u32, spec: ChatSystemBoundarySpec) ?usize {
+    if (tokens.len < spec.min_tokens) return null;
+    const hdr: usize = if (spec.optional_bos) |bos| (if (tokens[0] == bos) 1 else 0) else 0;
+    if (hdr + 4 >= tokens.len or tokens[hdr] != spec.start_tok) return null;
+    const scan_end = @min(tokens.len, spec.max_scan);
+    var first_cp: ?usize = null;
+    var turn_ends: usize = 0;
+    for (hdr + 2..scan_end) |i| {
+        if (tokens[i] == spec.end_tok) {
+            turn_ends += 1;
+            if (first_cp == null) first_cp = i + 1;
+            if (turn_ends >= spec.min_turn_ends) break;
+        }
+    }
+    if (turn_ends < spec.min_turn_ends) return null;
+    const cp = first_cp orelse return null;
+    if (cp >= spec.min_prefix and cp + spec.min_tail <= tokens.len) return cp;
+    return null;
+}
+
 pub fn PrefixStore(comptime max_slots: usize) type {
     return struct {
         const Self = @This();
