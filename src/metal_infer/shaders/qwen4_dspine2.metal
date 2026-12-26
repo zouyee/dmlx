@@ -1800,7 +1800,7 @@ kernel void ds2_vocab_top1024_lo(
 {
     threadgroup uint sh_hi[256];
     threadgroup atomic_uint h_lo[256];
-    threadgroup uint tg_hi_bin;
+    threadgroup uint tg_hi_bin[1];
 
     const uint s = tgid.y;
     uint c = 0u;
@@ -1824,7 +1824,7 @@ kernel void ds2_vocab_top1024_lo(
             }
             acc += cnt;
         }
-        tg_hi_bin = hi_b;
+        tg_hi_bin[0] = hi_b;
         if (tgid.x == 0u) {
             part_lo[7u * 16u * 256u + 16u + s * 2u + 0u] = hi_b;
             part_lo[7u * 16u * 256u + 16u + s * 2u + 1u] = strict_hi;
@@ -1832,7 +1832,7 @@ kernel void ds2_vocab_top1024_lo(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint hi_bin = tg_hi_bin;
+    const uint hi_bin = tg_hi_bin[0];
     const device bfloat* row = logits + (size_t)s * p.v_cur;
     const uint start = tgid.x * p.chunk_sz;
     const uint end = min(start + p.chunk_sz, p.v_cur);
@@ -1858,8 +1858,8 @@ kernel void ds2_vocab_top1024_merge(
     uint2 tgid [[threadgroup_position_in_grid]])
 {
     threadgroup uint sh_lo[256];
-    threadgroup uint tg_thr_key;
-    threadgroup uint tg_strict_tot;
+    threadgroup uint tg_thr_key[1];
+    threadgroup uint tg_strict_tot[1];
 
     const uint s = tgid.y;
     uint c = 0u;
@@ -1885,13 +1885,13 @@ kernel void ds2_vocab_top1024_merge(
             }
             acc_lo += cnt;
         }
-        tg_thr_key = (hi_bin << 8u) | lo_b;
-        tg_strict_tot = strict_hi + strict_lo;
+        tg_thr_key[0] = (hi_bin << 8u) | lo_b;
+        tg_strict_tot[0] = strict_hi + strict_lo;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint thr_key = tg_thr_key;
-    const uint strict_tot = tg_strict_tot;
+    const uint thr_key = tg_thr_key[0];
+    const uint strict_tot = tg_strict_tot[0];
     device atomic_uint* ctr = (device atomic_uint*)(part_lo + 7u * 16u * 256u + s * 2u);
     device int* out_row = cand_ids + (size_t)s * 1024u;
     const device bfloat* row = logits + (size_t)s * p.v_cur;

@@ -2940,7 +2940,7 @@ static inline void ink2_nvfp4_tile(
         for (int r = 0; r < 4; ++r) acc[v][r] = 0.0f;
 
     for (int k0 = int(lane) * LW; k0 < K; k0 += 32 * LW) {
-        if constexpr (V == 1) {
+        if (V == 1) {
             const device vec<TA, 4>* xp = (const device vec<TA, 4>*)(x + ulong(src_rows[0]) * ulong(K) + k0);
             float4 xv[2 * NW];
             #pragma clang loop unroll(full)
@@ -3097,7 +3097,7 @@ static inline void ink2_nvfp4_tile_lut(
         for (int r = 0; r < 4; ++r) acc[v][r] = 0.0f;
 
     for (int k0 = int(lane) * LW; k0 < K; k0 += 32 * LW) {
-        float2 xv[V][4 * NW];
+        float2 xv[V][8];
         #pragma clang loop unroll(full)
         for (int v = 0; v < V; ++v) {
             const device vec<TA, 4>* xp = (const device vec<TA, 4>*)(x + ulong(src_rows[v]) * ulong(K) + k0);
@@ -3125,7 +3125,7 @@ static inline void ink2_nvfp4_tile_lut(
             const float2 w2 = float2(lut[(qx >> 16) & 0xFFu]);
             const float2 w3 = float2(lut[(qx >> 24) & 0xFFu]);
             const float s = scv[r];
-            if constexpr (NW == 2) {
+            if (NW == 2) {
                 const uint qy = qw[r].y;
                 const float2 w4 = float2(lut[qy & 0xFFu]);
                 const float2 w5 = float2(lut[(qy >> 8) & 0xFFu]);

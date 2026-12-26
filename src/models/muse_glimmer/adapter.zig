@@ -71,11 +71,8 @@ fn configureSpeculativeHook(raw_runner: *anyopaque, allocator: std.mem.Allocator
         return false;
     }
     runner.spec.setMaxNodes(@min(depth, 7));
-    const dir_opt = spec_common.resolvePreferredDrafterDir(
+    const dir_opt = spec_common.resolveDrafterDir(
         allocator,
-        "DMLX_MUSE_DSPINE_DIR",
-        "muse-glimmer-1.5-30b-dspine",
-        "Muse-Glimmer-1.5-30B-DSpine",
         "DMLX_MUSE_DFLASH2_DIR",
         "muse-glimmer-1.5-30b-dflash2",
         "Muse-Glimmer-1.5-30B-assistant",

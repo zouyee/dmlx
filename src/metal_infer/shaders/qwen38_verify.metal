@@ -1458,7 +1458,7 @@ kernel void q38_gdn_tree_conv_post(
     uint tid                        [[thread_index_in_threadgroup]], // 0..127 (4 work items/TG)
     uint2 tgid                      [[threadgroup_position_in_grid]]
 ) {
-    constexpr uint HV = 48, HK = 16, HK2 = 32, NTOT = 80, D = 128, QKV = 10240, K = 4, KM1 = 3, REP = 3;
+    constexpr uint HV = 48, HK = 16, HK2 = 32, NTOT = 80, D = 128, QKV = 10240, K = 4, KM1 = 3;
     const uint lane = tid & 31u;
     const uint work = tgid.y * 4u + (tid >> 5);
     const uint n = work / NTOT;
@@ -1526,7 +1526,7 @@ kernel void q38_gdn_tree_dfs_rec(
     uint tid                     [[thread_index_in_threadgroup]], // 0..127 (4 simdgroups = 4 dv rows)
     uint3 tgid                   [[threadgroup_position_in_grid]] // (1, dv_tile=0..31, hv=0..47)
 ) {
-    constexpr uint HV = 48, HK = 16, D = 128, HVD = 6144, HKD = 2048;
+    constexpr uint HV = 48, D = 128, HVD = 6144, HKD = 2048;
     const uint hv = tgid.z;
     const uint hk = hv / 3u;
     const uint dv = tgid.y * 4u + (tid >> 5);
@@ -1587,7 +1587,7 @@ kernel void q38_gdn_tree_dfs_rec_fused(
     uint tid                       [[thread_index_in_threadgroup]], // 0..127 (4 simdgroups = 4 dv rows)
     uint3 tgid                     [[threadgroup_position_in_grid]] // (1, dv_tile=0..31, hv=0..47)
 ) {
-    constexpr uint HV = 48, HK = 16, D = 128, HVD = 6144, HKD = 2048;
+    constexpr uint HV = 48, D = 128, HVD = 6144, HKD = 2048;
     const uint hv = tgid.z;
     const uint hk = hv / 3u;
     const uint dv = tgid.y * 4u + (tid >> 5);
@@ -1710,7 +1710,7 @@ kernel void q38_gdn_commit_ssm(
     uint tid                       [[thread_index_in_threadgroup]], // 0..127 (4 dv rows/TG)
     uint3 tgid                     [[threadgroup_position_in_grid]] // (1, dv_tile=0..31, hv=0..47)
 ) {
-    constexpr uint HV = 48, HK = 16, D = 128, HVD = 6144, HKD = 2048;
+    constexpr uint HV = 48, D = 128, HVD = 6144, HKD = 2048;
     const uint hv = tgid.z;
     const uint hk = hv / 3u;
     const uint dv = tgid.y * 4u + (tid >> 5);
@@ -2799,7 +2799,7 @@ kernel void q38_gdn_prefill_rec(
     uint tid                  [[thread_index_in_threadgroup]], // 0..127 (4 dv rows)
     uint3 tgid                [[threadgroup_position_in_grid]]) // (1, 32, 48)
 {
-    constexpr uint HV = 48, HK = 16, D = 128, HVD = 6144, HKD = 2048;
+    constexpr uint HV = 48, D = 128, HVD = 6144, HKD = 2048;
     const uint hv = tgid.z;
     const uint hk = hv / 3u;
     const uint dv = tgid.y * 4u + (tid >> 5);

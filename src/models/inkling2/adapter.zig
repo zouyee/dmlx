@@ -16,7 +16,6 @@ const gpu_lock = @import("../../gpu_lock.zig");
 const native_runner_mod = @import("native_runner.zig");
 
 const posix = @cImport(@cInclude("unistd.h"));
-const dspine_companion_dir = "Inkling-2-Mini-DSpine";
 const drafter_companion_dir = "Inkling-2-Mini-DFlash2";
 
 // Inkling-2 stop token: `<|return|>` (200006).
@@ -76,11 +75,8 @@ fn configureSpeculativeHook(
         runner.disableSpeculative();
         return false;
     }
-    const resolved = spec_common.resolvePreferredDrafterDir(
+    const resolved = spec_common.resolveDrafterDir(
         allocator,
-        "DMLX_INKLING2_DSPINE_DIR",
-        "inkling-2-mini-dspine",
-        dspine_companion_dir,
         "DMLX_INKLING2_DFLASH2_DIR",
         "inkling-2-mini-dflash2",
         drafter_companion_dir,
@@ -90,10 +86,6 @@ fn configureSpeculativeHook(
     const parent = std.fs.path.dirname(model_path) orelse ".";
     const local_candidates = [_][]const u8{
         std.fs.path.join(allocator, &.{ model_path, "drafter" }) catch {
-            runner.disableSpeculative();
-            return false;
-        },
-        std.fs.path.join(allocator, &.{ parent, dspine_companion_dir }) catch {
             runner.disableSpeculative();
             return false;
         },

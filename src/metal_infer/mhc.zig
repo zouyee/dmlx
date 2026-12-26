@@ -24,12 +24,6 @@ pub const MhcWeights = extern struct {
     scale: [*]const f32,
 };
 
-pub const MhcWeightsF16 = extern struct {
-    fn_w: [*]const u16,
-    base: [*]const f32,
-    scale: [*]const f32,
-};
-
 fn preNormFn(w: *const MhcWeights, residual: [*]const f32, mixes: *[MIX3]f32) void {
     var ss: f64 = 0.0;
     for (0..MHC_H) |i| {
@@ -44,24 +38,6 @@ fn preNormFn(w: *const MhcWeights, residual: [*]const f32, mixes: *[MIX3]f32) vo
             acc += @as(f64, fr[i]) * @as(f64, residual[i]);
         }
         mixes[r] = @as(f32, @floatCast(acc)) * norm;
-    }
-}
-
-fn preNormFnF16(w: *const MhcWeightsF16, residual: [*]const f32, mixes: *[MIX3]f32) void {
-    var ss: f64 = 0.0;
-    for (0..MHC_H) |i| {
-        const v: f64 = residual[i];
-        ss += v * v;
-    }
-    const norm: f32 = 1.0 / @sqrt(@as(f32, @floatCast(ss / @as(f64, MHC_H))) + HC_EPS);
-    for (0..MIX3) |r| {
-        const fr = w.fn_w + r * MHC_H;
-        var acc: f32 = 0.0;
-        for (0..MHC_H) |i| {
-            const wf: f32 = @as(f16, @bitCast(fr[i]));
-            acc += wf * residual[i];
-        }
-        mixes[r] = acc * norm;
     }
 }
 
@@ -155,23 +131,6 @@ pub export fn mhc_pre(
     const out_comb = out_comb_opt orelse return;
     var mixes: [MIX3]f32 = undefined;
     preNormFn(w, residual, &mixes);
-    applyPreMixes(&mixes, w.base, w.scale, residual, out_input, out_post, out_comb, null);
-}
-
-pub export fn mhc_pre_f16(
-    w_opt: ?*const MhcWeightsF16,
-    residual_opt: ?[*]const f32,
-    out_input_opt: ?[*]f32,
-    out_post_opt: ?[*]f32,
-    out_comb_opt: ?[*]f32,
-) callconv(.c) void {
-    const w = w_opt orelse return;
-    const residual = residual_opt orelse return;
-    const out_input = out_input_opt orelse return;
-    const out_post = out_post_opt orelse return;
-    const out_comb = out_comb_opt orelse return;
-    var mixes: [MIX3]f32 = undefined;
-    preNormFnF16(w, residual, &mixes);
     applyPreMixes(&mixes, w.base, w.scale, residual, out_input, out_post, out_comb, null);
 }
 

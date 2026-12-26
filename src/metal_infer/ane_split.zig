@@ -1063,25 +1063,6 @@ pub export fn ane_split_prepare(
     return 0;
 }
 
-pub export fn ane_split_pack(
-    s_opt: ?*AneSplit,
-    half_in: c_int,
-    x_ptr: ?*const anyopaque,
-    x_bytes: usize,
-    rows_in: c_int,
-    command_buffer: ?*anyopaque,
-) callconv(.c) c_int {
-    const s = fromHandle(s_opt) orelse return -1;
-    const cb = command_buffer orelse return -1;
-    if (half_in < 0 or half_in > 1 or rows_in <= 0 or @as(u32, @intCast(rows_in)) > s.max_rows) return -1;
-    if (x_bytes < @as(usize, @intCast(rows_in)) * @as(usize, s.hidden) * 2) return -1;
-    var xo: usize = 0;
-    const xb = mtl.dmlx_mtl_wrap_nocopy(s.dev, x_ptr, x_bytes, &xo) orelse return -1;
-    defer mtl.dmlx_mtl_release(xb);
-    s.barrier(cb);
-    return s.packMtlBuf(@intCast(half_in), xb, xo, @intCast(rows_in), cb, true, 0);
-}
-
 pub export fn ane_split_pack_buf(
     s_opt: ?*AneSplit,
     half_in: c_int,

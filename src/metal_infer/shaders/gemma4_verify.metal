@@ -685,7 +685,6 @@ kernel void g4_tree_sdpa_split_mma_hd256(
     uint lane                      [[thread_index_in_simdgroup]])
 {
     constexpr uint BK = 16u;
-    constexpr uint HD = 256u;
     constexpr uint DF = 32u;
     constexpr uint KT = 2u;
     constexpr uint LDK = 264u;
@@ -881,7 +880,6 @@ kernel void g4_tree_sdpa_split_mma_hd512(
     uint lane                      [[thread_index_in_simdgroup]])
 {
     constexpr uint BK = 16u;
-    constexpr uint HD = 512u;
     constexpr uint DF_HALF = 32u;
     constexpr uint KT = 2u;
     constexpr uint LDK = 520u;

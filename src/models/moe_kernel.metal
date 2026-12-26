@@ -2299,8 +2299,8 @@ kernel void mhc_pre_gpu(
     threadgroup float mixes[24];
     threadgroup float pre_mix[4];
     threadgroup float comb_mat[16];  // [4][4]
-    threadgroup float sum_sq;
-    threadgroup float rms_norm_factor;
+    threadgroup float sum_sq[1];
+    threadgroup float rms_norm_factor[1];
 
     // Step 1: compute sum(residual^2) / MHC_H
     float local_ss = 0.0f;
@@ -2313,11 +2313,11 @@ kernel void mhc_pre_gpu(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (lid == 0) {
-        sum_sq = ss_buf[0];
-        rms_norm_factor = rsqrt(sum_sq / float(MHC_H) + EPS);
+        sum_sq[0] = ss_buf[0];
+        rms_norm_factor[0] = rsqrt(sum_sq[0] / float(MHC_H) + EPS);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float norm = rms_norm_factor;
+    float norm = rms_norm_factor[0];
 
     // Step 2: compute mixes[r] = (fn[r,:] @ residual) * norm, for r in 0..23
     for (uint r = lid; r < MIX3; r += tg_size) {
@@ -2813,8 +2813,7 @@ kernel void mla_sdpa_decode_bfloat(
     // head_dim = 512, fixed. NW=32 threads, SLOTS=4 float4s per thread.
     // Thread tiisg owns float4 indices: {tiisg, tiisg+32, tiisg+64, tiisg+96}
     const uint NW    = 32;
-    const uint DK4   = 512 / 4;    // = 128 float4s per row
-    // const uint SLOTS = DK4 / NW;   // = 4
+    // SLOTS = (512 / 4) / NW = 4
 
     // Load Q row for this head as float4 array
     // Use explicit conversion from bfloat* via float4 cast
@@ -3392,8 +3391,8 @@ kernel void mhc_pre_gpu_f16(
     threadgroup float mixes[24];
     threadgroup float pre_mix[4];
     threadgroup float comb_mat[16];  // [4][4]
-    threadgroup float sum_sq;
-    threadgroup float rms_norm_factor;
+    threadgroup float sum_sq[1];
+    threadgroup float rms_norm_factor[1];
 
     // Step 1: compute sum(residual^2) / MHC_H
     float local_ss = 0.0f;
@@ -3406,11 +3405,11 @@ kernel void mhc_pre_gpu_f16(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (lid == 0) {
-        sum_sq = ss_buf[0];
-        rms_norm_factor = rsqrt(sum_sq / float(MHC_H) + EPS);
+        sum_sq[0] = ss_buf[0];
+        rms_norm_factor[0] = rsqrt(sum_sq[0] / float(MHC_H) + EPS);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float norm = rms_norm_factor;
+    float norm = rms_norm_factor[0];
 
     // Step 2: compute mixes[r] = (fn[r,:] @ residual) * norm, for r in 0..23
     for (uint r = lid; r < MIX3; r += tg_size) {

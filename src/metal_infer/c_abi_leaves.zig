@@ -5,23 +5,19 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 //! Root aggregation unit for pure-Zig C-ABI leaf modules (`mach_compat`,
-//! `cpu_sme`, `mhc`, `routing_trace`, `batch_oracle`).
-//! Imported once by Zig roots (and compiled as a shared object for legacy C
-//! self-tests) so all exported C symbols have a single authoritative definition.
+//! `cpu_sme`, `mhc`, `shaders`).
+//! Imported once by Zig roots so all exported C symbols have a single
+//! authoritative definition.
 
 pub const mach_compat = @import("mach_compat.zig");
 pub const cpu_sme = @import("cpu_sme.zig");
 pub const mhc = @import("mhc.zig");
-pub const routing_trace = @import("routing_trace.zig");
-pub const batch_oracle = @import("batch_oracle.zig");
 pub const shaders = @import("shaders.zig");
 
 comptime {
     _ = mach_compat;
     _ = cpu_sme;
     _ = mhc;
-    _ = routing_trace;
-    _ = batch_oracle;
     _ = shaders;
 }
 
@@ -29,7 +25,5 @@ test {
     _ = mach_compat;
     _ = cpu_sme;
     _ = mhc;
-    _ = routing_trace;
-    _ = batch_oracle;
     _ = shaders;
 }

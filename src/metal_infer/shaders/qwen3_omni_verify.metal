@@ -2314,7 +2314,6 @@ kernel void cp_q4_gemv(
     for (uint it = 0u; it < n_iters; ++it) {
         const uint hg = it * 32u + lane;
         const uint g = hg >> 1u;
-        const uint h = hg & 1u;
         const uint k0 = hg * 32u;
         const size_t woff = (size_t)hg * 4u;
 

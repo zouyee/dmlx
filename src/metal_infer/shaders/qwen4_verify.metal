@@ -3427,7 +3427,7 @@ kernel void q4_moe_gu_swiglu_sg8(
     const uint lane = tid & 31u;
     threadgroup uint tg_toks[8];
     threadgroup uint tg_oslots[8];
-    threadgroup uint tg_cnt;
+    threadgroup uint tg_cnt[1];
     if (tid == 0u) {
         uint m = u_masks[u];
         uint sl = u_slots[u];
@@ -3439,11 +3439,11 @@ kernel void q4_moe_gu_swiglu_sg8(
             tg_oslots[cnt] = t * 8u + ((sl >> (4u * t)) & 7u);
             cnt++;
         }
-        tg_cnt = cnt;
+        tg_cnt[0] = cnt;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint cnt = tg_cnt;
+    const uint cnt = tg_cnt[0];
     const uint qid = lane >> 2u;
     const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
     const uint fn_ = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
@@ -3545,7 +3545,7 @@ kernel void q4_moe_down_sg8(
     const uint sg = tid >> 5u;
     const uint lane = tid & 31u;
     threadgroup uint tg_oslots[8];
-    threadgroup uint tg_cnt;
+    threadgroup uint tg_cnt[1];
     if (tid == 0u) {
         uint m = u_masks[u];
         uint sl = u_slots[u];
@@ -3556,11 +3556,11 @@ kernel void q4_moe_down_sg8(
             tg_oslots[cnt] = t * 8u + ((sl >> (4u * t)) & 7u);
             cnt++;
         }
-        tg_cnt = cnt;
+        tg_cnt[0] = cnt;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint cnt = tg_cnt;
+    const uint cnt = tg_cnt[0];
     const uint qid = lane >> 2u;
     const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
     const uint fn_ = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
@@ -3644,7 +3644,7 @@ kernel void q4_moe_gu_swiglu_sg8_lowreg(
     const uint lane = tid & 31u;
     threadgroup uint tg_toks[8];
     threadgroup uint tg_oslots[8];
-    threadgroup uint tg_cnt;
+    threadgroup uint tg_cnt[1];
     if (tid == 0u) {
         uint m = u_masks[u];
         uint sl = u_slots[u];
@@ -3656,11 +3656,11 @@ kernel void q4_moe_gu_swiglu_sg8_lowreg(
             tg_oslots[cnt] = t * 8u + ((sl >> (4u * t)) & 7u);
             cnt++;
         }
-        tg_cnt = cnt;
+        tg_cnt[0] = cnt;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint cnt = tg_cnt;
+    const uint cnt = tg_cnt[0];
     if (cnt == 0u) return;
     const uint qid = lane >> 2u;
     const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
@@ -3742,7 +3742,7 @@ kernel void q4_moe_down_sg8_lowreg(
     const uint sg = tid >> 5u;
     const uint lane = tid & 31u;
     threadgroup uint tg_oslots[8];
-    threadgroup uint tg_cnt;
+    threadgroup uint tg_cnt[1];
     if (tid == 0u) {
         uint m = u_masks[u];
         uint sl = u_slots[u];
@@ -3753,11 +3753,11 @@ kernel void q4_moe_down_sg8_lowreg(
             tg_oslots[cnt] = t * 8u + ((sl >> (4u * t)) & 7u);
             cnt++;
         }
-        tg_cnt = cnt;
+        tg_cnt[0] = cnt;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint cnt = tg_cnt;
+    const uint cnt = tg_cnt[0];
     if (cnt == 0u) return;
     const uint qid = lane >> 2u;
     const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);

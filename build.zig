@@ -84,21 +84,6 @@ pub fn build(b: *std.Build) void {
     const native_loader_test_step = b.step("test-native-loader", "Test native safetensors loader");
     native_loader_test_step.dependOn(&run_native_loader_test.step);
 
-    // --- Pure-Zig scalar/batch numerical oracle self-test ---
-    const batch_oracle_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/metal_infer/batch_oracle.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_batch_oracle_test = b.addRunArtifact(batch_oracle_test);
-    const batch_oracle_test_step = b.step(
-        "test-batch-oracle",
-        "Test scalar/batch tensor comparison oracle",
-    );
-    batch_oracle_test_step.dependOn(&run_batch_oracle_test.step);
-
     // --- Pure-Zig phase-aware chunk planner table tests ---
     const native_chunk_planner_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -164,7 +149,6 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run all unit and Metal integration tests");
     test_step.dependOn(&run_lib_tests.step);
     test_step.dependOn(&run_native_chunk_planner_tests.step);
-    test_step.dependOn(&run_batch_oracle_test.step);
     test_step.dependOn(&run_cli_args_tests.step);
 
     // --- Main CLI (`dmlx`) ---

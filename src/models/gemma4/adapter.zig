@@ -68,11 +68,8 @@ fn configureSpeculativeHook(raw_runner: *anyopaque, allocator: std.mem.Allocator
     }
     runner.spec.setMaxNodes(@min(depth, 7));
     const is_26b_a4b = (runner.cfg.text.hidden_size == 2816);
-    const dir_opt = spec_common.resolvePreferredDrafterDir(
+    const dir_opt = spec_common.resolveDrafterDir(
         allocator,
-        "DMLX_GEMMA4_DSPINE_DIR",
-        if (is_26b_a4b) "gemma-4-26b-a4b-it-dspine" else "gemma-4-31b-it-dspine",
-        if (is_26b_a4b) "gemma-4-26B-A4B-it-DSpine" else "gemma-4-31B-it-DSpine",
         "DMLX_GEMMA4_DFLASH2_DIR",
         if (is_26b_a4b) "gemma-4-26b-a4b-it-dflash2" else "gemma-4-31b-it-dflash2",
         if (is_26b_a4b) "gemma-4-26B-A4B-it-DFlash2" else "gemma-4-31b-it-DFlash2",
