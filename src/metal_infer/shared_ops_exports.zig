@@ -10,6 +10,7 @@
 
 pub const metal_shim = @import("metal_shim.zig");
 pub const ane_shim = @import("ane_shim.zig");
+pub const verify_common = @import("verify_common.zig");
 pub const metal_runtime = @import("metal_runtime.zig");
 pub const metal_kv_cache = @import("metal_kv_cache.zig");
 pub const ane_split = @import("ane_split.zig");
@@ -21,10 +22,14 @@ pub const code2wav_native = @import("code2wav_native.zig");
 pub const metal_prefill_gemm = @import("metal_prefill_gemm.zig");
 pub const vit_ane = @import("vit_ane.zig");
 pub const qwen4_ane = @import("qwen4_ane.zig");
+pub const qwen3_omni_verify = @import("qwen3_omni_verify.zig");
+pub const gemma4_verify = @import("gemma4_verify.zig");
+pub const dflash2_native = @import("dflash2_native.zig");
 
 comptime {
     _ = metal_shim;
     _ = ane_shim;
+    _ = verify_common;
     _ = metal_runtime;
     _ = metal_kv_cache;
     _ = ane_split;
@@ -36,6 +41,9 @@ comptime {
     _ = metal_prefill_gemm;
     _ = vit_ane;
     _ = qwen4_ane;
+    _ = qwen3_omni_verify;
+    _ = gemma4_verify;
+    _ = dflash2_native;
 }
 
 test {

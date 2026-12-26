@@ -18,11 +18,8 @@ fn addNativeObjcLib(
     const objc_files = [_][]const u8{
         "src/metal_infer/qwen38_verify.m",
         "src/metal_infer/inkling2_verify.m",
-        "src/metal_infer/dflash2_native.m",
         "src/metal_infer/qwen4_verify.m",
-        "src/metal_infer/qwen3_omni_verify.m",
         "src/metal_infer/muse_glimmer_verify.m",
-        "src/metal_infer/gemma4_verify.m",
         "src/metal_infer/metal_shim.m",
         "src/metal_infer/ane_shim.m",
         "src/vision/imageio_decode.m",

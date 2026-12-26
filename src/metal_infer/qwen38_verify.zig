@@ -227,6 +227,18 @@ pub const Qwen38PrefillOutputs = extern struct {
     gpu_ms: f64,
 };
 
+pub extern "c" fn qwen38_native_get_shared_ctx(
+    eng: *Qwen38NativeEngine,
+    out_device: *?*anyopaque,
+    out_queue: *?*anyopaque,
+    out_lm_w: *?*anyopaque,
+    out_lm_w_off: *usize,
+    out_lm_s: *?*anyopaque,
+    out_lm_s_off: *usize,
+    out_lm_b: *?*anyopaque,
+    out_lm_b_off: *usize,
+) c_int;
+
 pub extern "c" fn qwen38_native_prefill_chunk(
     eng: *Qwen38NativeEngine,
     inp: *const Qwen38PrefillInputs,
