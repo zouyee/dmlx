@@ -12,7 +12,7 @@
 //! - Mode 1 (`M3` – `M5`): standard bucket size (`<= 1024` patches), user-initiated QoS.
 //! - Mode 2 (`M6+`): high-throughput bucket size (`<= 2048` patches), user-initiated QoS.
 //!
-//! Offloads heavy ViT MLP projections (`fc1` and `fc2`) to ANE via `vit_ane.m`
+//! Offloads heavy ViT MLP projections (`fc1` and `fc2`) to ANE via `vit_ane.zig`
 //! with transparent fallback to Metal GPU (`MmContext`) whenever ANE is disabled,
 //! unavailable, or the input patch count falls outside the compiled ANE bucket.
 

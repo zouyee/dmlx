@@ -27,8 +27,17 @@ test {
     _ = @import("models/gemma4/native_runner.zig");
     _ = @import("models/common/expert_residency.zig");
     _ = @import("models/common/lrfu_expert_cache.zig");
+    _ = @import("models/common/streaming_moe.zig");
+    _ = @import("models/common/prefix_store.zig");
+    _ = @import("models/common/native_weights.zig");
+    _ = @import("models/common/native_adapter.zig");
+    _ = @import("models/common/graph_engine.zig");
+    _ = @import("models/common/generic_runner.zig");
     _ = @import("models/common/native_calibration.zig");
     _ = @import("models/common/native_speculative.zig");
+    _ = @import("native_loader/safetensors.zig");
+    _ = @import("native_loader/gguf.zig");
+    _ = @import("native_loader/tensor_store.zig");
     _ = @import("vision/vit_ane.zig");
 }
 

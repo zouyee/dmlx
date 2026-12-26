@@ -1039,3 +1039,316 @@ kernel void dmlx_lmhead_q4_g64_topk_m16_bf16_wk6(
     threadgroup int tg_top_i[16 * 32];
     dmlx_lmhead_q4_g64_topk_m16_impl<bfloat16_t, 6>(x, w_q, scales, biases, out_vals, out_idxs, params, part, tg_tile_v, tg_top_v, tg_top_i, sgid, lane, shard);
 }
+
+// =========================================================================
+// Byte-Aligned 4+4 Bit-Plane Lossless Pruning for Q8_G64 LM-Head Argmax
+//
+// Each uint8 weight q = (q_hi << 4) | q_lo (group_size = 64) is split into
+// two 4-bit packed planes: w_hi[V, K/8] and w_lo[V, K/8].
+// Phase 1 reads ONLY w_hi (50% weight DRAM), computes exact per-token bounds
+// [min_logit, max_logit] from signed group sums of x, and finds global
+// threshold tau = max_v(min_logit[v]).
+// Phase 2 reads w_lo ONLY for surviving tokens with max_logit >= tau (typically
+// < 5% of vocab), yielding 100% exact greedy argmax with ~47% DRAM reduction.
+// =========================================================================
+
+template <typename InT>
+inline void dmlx_lmhead_q8_bp_phase1_impl(
+    const device InT* x,
+    const device uint* w_hi,
+    const device bfloat16_t* scales,
+    const device bfloat16_t* biases,
+    device float* out_hi_dot,
+    device float* out_max_bound,
+    device float* out_tau_parts,
+    constant uint* params, // [0]=L, [1]=K, [2]=V, [3]=n_tgs
+    threadgroup float* tg_x_pos,
+    threadgroup float* tg_x_neg,
+    threadgroup float* tg_x_sum,
+    threadgroup float* tg_tau,
+    uint sgid,
+    uint lane,
+    uint2 tgid
+) {
+    const uint K = params[1];
+    const uint V = params[2];
+    const uint n_tgs = params[3];
+    const uint row = tgid.y;
+    const uint n_groups = K >> 6;
+    const uint kw = K >> 3;
+    const uint tid = sgid * 32u + lane;
+
+    const device InT* xr = x + (ulong)row * (ulong)K;
+    for (uint g = tid; g < n_groups; g += 256u) {
+        float xp = 0.0f;
+        float xn = 0.0f;
+        const device InT* xg = xr + (ulong)(g << 6);
+        for (uint k = 0; k < 64u; ++k) {
+            float xv = float(xg[k]);
+            if (xv >= 0.0f) xp += xv;
+            else xn += xv;
+        }
+        tg_x_pos[g] = xp;
+        tg_x_neg[g] = xn;
+        tg_x_sum[g] = xp + xn;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 8 simdgroups * 4 vocab rows = 32 vocab rows per threadgroup.
+    const uint v_base = tgid.x * 32u + sgid * 4u;
+    float best_min = -INFINITY;
+
+    for (uint r = 0; r < 4u; ++r) {
+        const uint v = v_base + r;
+        if (v >= V) continue;
+
+        const device uint* wv = w_hi + (ulong)v * (ulong)kw;
+        const device bfloat16_t* sv = scales + (ulong)v * (ulong)n_groups;
+        const device bfloat16_t* bv = biases + (ulong)v * (ulong)n_groups;
+
+        float acc_hi = 0.0f;
+        float acc_lo_min = 0.0f;
+        float acc_lo_max = 0.0f;
+
+        // Each lane processes 2 elements per 64-element group (32 lanes * 2 = 64).
+        for (uint g = 0; g < n_groups; ++g) {
+            const float sc = float(sv[g]);
+            const float bs = float(bv[g]);
+            const uint k0 = (g << 6) + (lane << 1);
+            const uint word = wv[(g << 3) + (lane >> 2)];
+            const uint shift = (lane & 3u) * 8u;
+            const uint q0 = (word >> shift) & 0xFu;
+            const uint q1 = (word >> (shift + 4u)) & 0xFu;
+            const float x0 = float(xr[k0]);
+            const float x1 = float(xr[k0 + 1u]);
+            acc_hi += (x0 * float(q0) + x1 * float(q1)) * (16.0f * sc);
+            if (lane == 0u) {
+                acc_hi += bs * tg_x_sum[g];
+                const float xp = tg_x_pos[g];
+                const float xn = tg_x_neg[g];
+                if (sc >= 0.0f) {
+                    acc_lo_min += 15.0f * sc * xn;
+                    acc_lo_max += 15.0f * sc * xp;
+                } else {
+                    acc_lo_min += 15.0f * sc * xp;
+                    acc_lo_max += 15.0f * sc * xn;
+                }
+            }
+        }
+        acc_hi = simd_sum(acc_hi);
+        if (lane == 0u) {
+            const float eps = 1e-4f * (fabs(acc_hi) + fabs(acc_lo_max) + fabs(acc_lo_min) + 1.0f);
+            const float min_b = acc_hi + acc_lo_min - eps;
+            const float max_b = acc_hi + acc_lo_max + eps;
+            const ulong out_idx = (ulong)row * (ulong)V + (ulong)v;
+            out_hi_dot[out_idx] = acc_hi;
+            out_max_bound[out_idx] = max_b;
+            if (min_b > best_min) best_min = min_b;
+        }
+    }
+
+    if (lane == 0u) tg_tau[sgid] = best_min;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgid == 0u && lane == 0u) {
+        float m = tg_tau[0];
+        for (uint s = 1u; s < 8u; ++s) {
+            if (tg_tau[s] > m) m = tg_tau[s];
+        }
+        out_tau_parts[(ulong)row * (ulong)n_tgs + (ulong)tgid.x] = m;
+    }
+}
+
+kernel void dmlx_lmhead_q8_bp_phase1_f16(
+    const device half* x             [[buffer(0)]],
+    const device uint* w_hi          [[buffer(1)]],
+    const device bfloat16_t* scales  [[buffer(2)]],
+    const device bfloat16_t* biases  [[buffer(3)]],
+    device float* out_hi_dot         [[buffer(4)]],
+    device float* out_max_bound      [[buffer(5)]],
+    device float* out_tau_parts      [[buffer(6)]],
+    constant uint* params            [[buffer(7)]],
+    uint sgid                        [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint2 tgid                       [[threadgroup_position_in_grid]]
+) {
+    threadgroup float tg_x_pos[256];
+    threadgroup float tg_x_neg[256];
+    threadgroup float tg_x_sum[256];
+    threadgroup float tg_tau[8];
+    dmlx_lmhead_q8_bp_phase1_impl<half>(x, w_hi, scales, biases, out_hi_dot, out_max_bound, out_tau_parts, params, tg_x_pos, tg_x_neg, tg_x_sum, tg_tau, sgid, lane, tgid);
+}
+
+kernel void dmlx_lmhead_q8_bp_phase1_bf16(
+    const device bfloat16_t* x       [[buffer(0)]],
+    const device uint* w_hi          [[buffer(1)]],
+    const device bfloat16_t* scales  [[buffer(2)]],
+    const device bfloat16_t* biases  [[buffer(3)]],
+    device float* out_hi_dot         [[buffer(4)]],
+    device float* out_max_bound      [[buffer(5)]],
+    device float* out_tau_parts      [[buffer(6)]],
+    constant uint* params            [[buffer(7)]],
+    uint sgid                        [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint2 tgid                       [[threadgroup_position_in_grid]]
+) {
+    threadgroup float tg_x_pos[256];
+    threadgroup float tg_x_neg[256];
+    threadgroup float tg_x_sum[256];
+    threadgroup float tg_tau[8];
+    dmlx_lmhead_q8_bp_phase1_impl<bfloat16_t>(x, w_hi, scales, biases, out_hi_dot, out_max_bound, out_tau_parts, params, tg_x_pos, tg_x_neg, tg_x_sum, tg_tau, sgid, lane, tgid);
+}
+
+kernel void dmlx_lmhead_q8_bp_tau_reduce(
+    const device float* tau_parts    [[buffer(0)]],
+    device float* out_tau            [[buffer(1)]],
+    device atomic_uint* out_surv     [[buffer(2)]],
+    constant uint& n_tgs             [[buffer(3)]],
+    uint row                         [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]]
+) {
+    threadgroup float sv[256];
+    const device float* row_p = tau_parts + (ulong)row * (ulong)n_tgs;
+    float best = -INFINITY;
+    for (uint i = tid; i < n_tgs; i += 256u) {
+        float v = row_p[i];
+        if (v > best) best = v;
+    }
+    sv[tid] = best;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s && sv[tid + s] > sv[tid]) sv[tid] = sv[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        out_tau[row] = sv[0];
+        atomic_store_explicit(&out_surv[row], 0u, memory_order_relaxed);
+    }
+}
+
+template <typename InT>
+inline void dmlx_lmhead_q8_bp_phase2_impl(
+    const device InT* x,
+    const device uint* w_lo,
+    const device bfloat16_t* scales,
+    const device float* hi_dot,
+    const device float* max_bound,
+    const device float* tau_buf,
+    device float* out_pv,
+    device uint* out_pi,
+    device atomic_uint* out_surv,
+    constant uint* params, // [0]=L, [1]=K, [2]=V, [3]=n_tgs, [4]=round_bf16_cmp
+    threadgroup float* tg_v,
+    threadgroup uint* tg_i,
+    uint sgid,
+    uint lane,
+    uint2 tgid
+) {
+    const uint K = params[1];
+    const uint V = params[2];
+    const uint n_tgs = params[3];
+    const bool round_bf16 = (params[4] != 0u);
+    const uint row = tgid.y;
+    const uint n_groups = K >> 6;
+    const uint kw = K >> 3;
+    const float tau = tau_buf[row];
+
+    const device InT* xr = x + (ulong)row * (ulong)K;
+    const uint v_base = tgid.x * 32u + sgid * 4u;
+
+    float best_v = -INFINITY;
+    uint best_i = 0xFFFFFFFFu;
+    uint local_surv = 0u;
+
+    for (uint r = 0; r < 4u; ++r) {
+        const uint v = v_base + r;
+        if (v >= V) continue;
+        const ulong idx = (ulong)row * (ulong)V + (ulong)v;
+        if (max_bound[idx] < tau) continue;
+
+        if (lane == 0u) local_surv += 1u;
+
+        const device uint* wv = w_lo + (ulong)v * (ulong)kw;
+        const device bfloat16_t* sv = scales + (ulong)v * (ulong)n_groups;
+        float acc_lo = 0.0f;
+        for (uint g = 0; g < n_groups; ++g) {
+            const float sc = float(sv[g]);
+            const uint k0 = (g << 6) + (lane << 1);
+            const uint word = wv[(g << 3) + (lane >> 2)];
+            const uint shift = (lane & 3u) * 8u;
+            const uint q0 = (word >> shift) & 0xFu;
+            const uint q1 = (word >> (shift + 4u)) & 0xFu;
+            acc_lo += (float(xr[k0]) * float(q0) + float(xr[k0 + 1u]) * float(q1)) * sc;
+        }
+        acc_lo = simd_sum(acc_lo);
+        if (lane == 0u) {
+            float full_v = hi_dot[idx] + acc_lo;
+            if (round_bf16) full_v = float(bfloat16_t(full_v));
+            if (full_v > best_v || (full_v == best_v && v < best_i)) {
+                best_v = full_v;
+                best_i = v;
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        tg_v[sgid] = best_v;
+        tg_i[sgid] = best_i;
+        if (local_surv > 0u) {
+            atomic_fetch_add_explicit(&out_surv[row], local_surv, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgid == 0u && lane == 0u) {
+        float bv = tg_v[0];
+        uint bi = tg_i[0];
+        for (uint s = 1u; s < 8u; ++s) {
+            if (tg_v[s] > bv || (tg_v[s] == bv && tg_i[s] < bi)) {
+                bv = tg_v[s];
+                bi = tg_i[s];
+            }
+        }
+        const ulong out_slot = (ulong)row * (ulong)n_tgs + (ulong)tgid.x;
+        out_pv[out_slot] = bv;
+        out_pi[out_slot] = bi;
+    }
+}
+
+kernel void dmlx_lmhead_q8_bp_phase2_f16(
+    const device half* x             [[buffer(0)]],
+    const device uint* w_lo          [[buffer(1)]],
+    const device bfloat16_t* scales  [[buffer(2)]],
+    const device float* hi_dot       [[buffer(3)]],
+    const device float* max_bound    [[buffer(4)]],
+    const device float* tau_buf      [[buffer(5)]],
+    device float* out_pv             [[buffer(6)]],
+    device uint* out_pi              [[buffer(7)]],
+    device atomic_uint* out_surv     [[buffer(8)]],
+    constant uint* params            [[buffer(9)]],
+    uint sgid                        [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint2 tgid                       [[threadgroup_position_in_grid]]
+) {
+    threadgroup float tg_v[8];
+    threadgroup uint tg_i[8];
+    dmlx_lmhead_q8_bp_phase2_impl<half>(x, w_lo, scales, hi_dot, max_bound, tau_buf, out_pv, out_pi, out_surv, params, tg_v, tg_i, sgid, lane, tgid);
+}
+
+kernel void dmlx_lmhead_q8_bp_phase2_bf16(
+    const device bfloat16_t* x       [[buffer(0)]],
+    const device uint* w_lo          [[buffer(1)]],
+    const device bfloat16_t* scales  [[buffer(2)]],
+    const device float* hi_dot       [[buffer(3)]],
+    const device float* max_bound    [[buffer(4)]],
+    const device float* tau_buf      [[buffer(5)]],
+    device float* out_pv             [[buffer(6)]],
+    device uint* out_pi              [[buffer(7)]],
+    device atomic_uint* out_surv     [[buffer(8)]],
+    constant uint* params            [[buffer(9)]],
+    uint sgid                        [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint2 tgid                       [[threadgroup_position_in_grid]]
+) {
+    threadgroup float tg_v[8];
+    threadgroup uint tg_i[8];
+    dmlx_lmhead_q8_bp_phase2_impl<bfloat16_t>(x, w_lo, scales, hi_dot, max_bound, tau_buf, out_pv, out_pi, out_surv, params, tg_v, tg_i, sgid, lane, tgid);
+}

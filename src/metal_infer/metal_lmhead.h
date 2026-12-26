@@ -130,6 +130,59 @@ int dmlx_lmhead_run_sample_q4_g64_sync(
     int32_t V
 );
 
+// Packs Q8_G64 weights `[V, K]` (uint8_t) into byte-aligned 4+4 high/low nibble planes
+// (`w_hi[V, K/8]` and `w_lo[V, K/8]`) for lossless bit-plane pruned LM-head argmax.
+int dmlx_lmhead_pack_q8_bitplanes(
+    const uint8_t *w_q8,
+    uint32_t *out_w_hi,
+    uint32_t *out_w_lo,
+    int32_t V,
+    int32_t K
+);
+
+// Encodes lossless 2-phase 4+4 bit-plane pruned Q8_G64 LM-head argmax onto `mtl_compute_encoder`.
+int dmlx_lmhead_encode_argmax_q8_bitplane(
+    DmlxLmHead *lmh,
+    void *mtl_compute_encoder,
+    int32_t is_concurrent_enc,
+    void *x_buf,
+    size_t x_off,
+    int32_t input_is_bf16,
+    int32_t round_bf16_cmp,
+    void *w_hi_buf,
+    size_t w_hi_off,
+    void *w_lo_buf,
+    size_t w_lo_off,
+    void *s_buf,
+    size_t s_off,
+    void *b_buf,
+    size_t b_off,
+    void *out_argmax_buf,
+    size_t out_argmax_off,
+    int32_t L,
+    int32_t K,
+    int32_t V
+);
+
+// Synchronous test/utility entrypoint executing lossless Q8_G64 4+4 bit-plane pruned argmax.
+// Writes optional per-row survivor counts into `out_survivors[0..L)` when non-NULL.
+int dmlx_lmhead_run_argmax_q8_bitplane_sync(
+    DmlxLmHead *lmh,
+    void *mtl_queue,
+    const void *x_ptr,
+    int32_t input_is_bf16,
+    int32_t round_bf16_cmp,
+    const uint32_t *w_hi_ptr,
+    const uint32_t *w_lo_ptr,
+    const void *s_ptr,
+    const void *b_ptr,
+    int32_t *out_argmax,
+    uint32_t *out_survivors,
+    int32_t L,
+    int32_t K,
+    int32_t V
+);
+
 #ifdef __cplusplus
 }
 #endif

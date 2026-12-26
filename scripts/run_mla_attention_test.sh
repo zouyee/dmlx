@@ -21,5 +21,5 @@ clang -framework Metal -framework Foundation -framework Accelerate \
     -Wno-deprecated-declarations -I src/metal_infer -x objective-c \
     scripts/mla_attention_test.m src/metal_infer/mla_attention.m \
     src/metal_infer/engine.c src/metal_infer/dspark_engine.c \
-    src/metal_infer/dspark_attention.c -x none "${RT_OBJ}" "${LEAVES_OBJ}" -o "${BIN}"
+    -x none "${RT_OBJ}" "${LEAVES_OBJ}" -o "${BIN}"
 "${BIN}"

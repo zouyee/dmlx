@@ -16,6 +16,7 @@ pub const metal_lmhead = @import("metal_lmhead.zig");
 pub const multimodal_native = @import("multimodal_native.zig");
 pub const code2wav_native = @import("code2wav_native.zig");
 pub const metal_prefill_gemm = @import("metal_prefill_gemm.zig");
+pub const vit_ane = @import("vit_ane.zig");
 
 comptime {
     _ = metal_shim;
@@ -26,6 +27,7 @@ comptime {
     _ = multimodal_native;
     _ = code2wav_native;
     _ = metal_prefill_gemm;
+    _ = vit_ane;
 }
 
 test {

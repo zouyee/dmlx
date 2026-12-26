@@ -51,10 +51,22 @@ int dmlx_ane_shim_make_surface(
 );
 void dmlx_ane_shim_free_surface(DmlxAneSurfaceHandle *surf);
 
+void *dmlx_ane_shim_lock_surface(DmlxAneSurfaceHandle *surf, int32_t read_only);
+void dmlx_ane_shim_unlock_surface(DmlxAneSurfaceHandle *surf, int32_t read_only);
+
 int dmlx_ane_shim_eval_sync(
     DmlxAneModelHandle *handle,
     const DmlxAneSurfaceHandle *inputs, uint32_t n_inputs,
     const DmlxAneSurfaceHandle *outputs, uint32_t n_outputs,
+    uint32_t qos
+);
+
+int dmlx_ane_shim_eval_named_sync(
+    DmlxAneModelHandle *handle,
+    const char *proc_name,
+    const char *const *input_names,
+    const DmlxAneSurfaceHandle *inputs, uint32_t n_inputs,
+    const DmlxAneSurfaceHandle *output,
     uint32_t qos
 );
 

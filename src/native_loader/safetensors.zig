@@ -18,29 +18,41 @@ pub const DType = enum {
     BF16,
     U32,
     U8,
+    I8,
     I64,
+    U64,
     U16,
     I32,
     F16,
+    F8_E4M3,
+    F8_E5M2,
+    F4_E2M1,
+    BOOL,
 
     pub fn fromStr(s: []const u8) ?DType {
         if (std.mem.eql(u8, s, "F32")) return .F32;
         if (std.mem.eql(u8, s, "BF16")) return .BF16;
         if (std.mem.eql(u8, s, "U32")) return .U32;
         if (std.mem.eql(u8, s, "U8")) return .U8;
+        if (std.mem.eql(u8, s, "I8")) return .I8;
         if (std.mem.eql(u8, s, "I64")) return .I64;
+        if (std.mem.eql(u8, s, "U64")) return .U64;
         if (std.mem.eql(u8, s, "U16")) return .U16;
         if (std.mem.eql(u8, s, "I32")) return .I32;
         if (std.mem.eql(u8, s, "F16")) return .F16;
+        if (std.mem.eql(u8, s, "F8_E4M3")) return .F8_E4M3;
+        if (std.mem.eql(u8, s, "F8_E5M2")) return .F8_E5M2;
+        if (std.mem.eql(u8, s, "F4_E2M1")) return .F4_E2M1;
+        if (std.mem.eql(u8, s, "BOOL")) return .BOOL;
         return null;
     }
 
     pub fn byteSize(self: DType) u8 {
         return switch (self) {
-            .U8 => 1,
+            .U8, .I8, .F8_E4M3, .F8_E5M2, .F4_E2M1, .BOOL => 1,
             .F16, .BF16, .U16 => 2,
             .F32, .U32, .I32 => 4,
-            .I64 => 8,
+            .I64, .U64 => 8,
         };
     }
 };
@@ -189,6 +201,32 @@ pub const TensorIndex = struct {
                 }
                 return out;
             },
+            .F16 => {
+                const raw = try self.loadRaw(name, allocator);
+                defer allocator.free(raw);
+                if (raw.len != info.n_elems * 2) return error.UnexpectedTensorSize;
+                const out = try allocator.alloc(f32, info.n_elems);
+                for (out, 0..) |*d, i| {
+                    d.* = f16ToF32(std.mem.readInt(u16, raw[2 * i ..][0..2], .little));
+                }
+                return out;
+            },
+            .F8_E4M3 => {
+                const raw = try self.loadRaw(name, allocator);
+                defer allocator.free(raw);
+                if (raw.len != info.n_elems) return error.UnexpectedTensorSize;
+                const out = try allocator.alloc(f32, info.n_elems);
+                for (out, raw) |*d, b| d.* = fp8E4m3ToF32(b);
+                return out;
+            },
+            .F8_E5M2 => {
+                const raw = try self.loadRaw(name, allocator);
+                defer allocator.free(raw);
+                if (raw.len != info.n_elems) return error.UnexpectedTensorSize;
+                const out = try allocator.alloc(f32, info.n_elems);
+                for (out, raw) |*d, b| d.* = fp8E5m2ToF32(b);
+                return out;
+            },
             else => return error.UnsupportedDTypeForF32,
         }
     }
@@ -244,6 +282,28 @@ pub const TensorIndex = struct {
         }
     }
 
+    /// Read a byte sub-range `[rel_offset .. rel_offset + dst.len)` of tensor `name`
+    /// directly into `dst`, avoiding full-tensor allocations during streaming row loads.
+    pub fn preadRangeInto(
+        self: *const TensorIndex,
+        pool: ?*FdPool,
+        name: []const u8,
+        rel_offset: u64,
+        dst: []u8,
+    ) !void {
+        const info = self.entries.get(name) orelse return error.TensorNotFound;
+        if (rel_offset > info.data_len or dst.len > info.data_len - rel_offset) {
+            return error.UnexpectedTensorSize;
+        }
+        const abs_off = info.data_offset + rel_offset;
+        if (pool) |p| {
+            const fd = try p.get(info.shard_path);
+            try preadFullFd(fd, dst, abs_off);
+        } else {
+            try preadFull(info.shard_path, dst, abs_off);
+        }
+    }
+
     /// Concatenate multiple tensors along axis 0 directly into `dst` without intermediate copies.
     pub fn loadConcatAxis0Into(
         self: *const TensorIndex,
@@ -296,6 +356,24 @@ pub const TensorIndex = struct {
                 defer scratch_alloc.free(raw);
                 try self.preadInto(pool, name, std.mem.sliceAsBytes(raw));
                 bf16SliceToF32(raw, dst_f32);
+            },
+            .F16 => {
+                const raw = try scratch_alloc.alloc(u16, @intCast(info.n_elems));
+                defer scratch_alloc.free(raw);
+                try self.preadInto(pool, name, std.mem.sliceAsBytes(raw));
+                for (raw, dst_f32) |h, *d| d.* = f16ToF32(h);
+            },
+            .F8_E4M3 => {
+                const raw = try scratch_alloc.alloc(u8, @intCast(info.n_elems));
+                defer scratch_alloc.free(raw);
+                try self.preadInto(pool, name, raw);
+                for (raw, dst_f32) |b, *d| d.* = fp8E4m3ToF32(b);
+            },
+            .F8_E5M2 => {
+                const raw = try scratch_alloc.alloc(u8, @intCast(info.n_elems));
+                defer scratch_alloc.free(raw);
+                try self.preadInto(pool, name, raw);
+                for (raw, dst_f32) |b, *d| d.* = fp8E5m2ToF32(b);
             },
             else => return error.UnsupportedDTypeForF32,
         }
@@ -385,7 +463,7 @@ pub const FdPool = struct {
     }
 };
 
-fn preadFullFd(fd: std.c.fd_t, buf: []u8, offset: u64) !void {
+pub fn preadFullFd(fd: std.c.fd_t, buf: []u8, offset: u64) !void {
     var total_read: usize = 0;
     while (total_read < buf.len) {
         const n = std.c.pread(fd, buf.ptr + total_read, buf.len - total_read, @intCast(offset + total_read));
@@ -398,12 +476,101 @@ fn preadFullFd(fd: std.c.fd_t, buf: []u8, offset: u64) !void {
     }
 }
 
-/// BF16 (brain float, upper 16 bits of f32) → f32 conversion.
+/// BF16 (brain float, upper 16 bits of f32) -> f32 conversion.
 pub fn bf16SliceToF32(src: []const u16, dst: []f32) void {
     std.debug.assert(src.len == dst.len);
     for (src, dst) |h, *d| {
         const u: u32 = @as(u32, h) << 16;
         d.* = @bitCast(u);
+    }
+}
+
+pub inline fn bf16ToF32(bits: u16) f32 {
+    return @bitCast(@as(u32, bits) << 16);
+}
+
+pub inline fn f32ToBf16(val: f32) u16 {
+    const bits: u32 = @bitCast(val);
+    const lsb = (bits >> 16) & 1;
+    const rounded = bits +% 0x7fff +% lsb;
+    return @truncate(rounded >> 16);
+}
+
+pub inline fn f16ToF32(bits: u16) f32 {
+    const h: f16 = @bitCast(bits);
+    return @floatCast(h);
+}
+
+pub inline fn f32ToF16(val: f32) u16 {
+    const h: f16 = @floatCast(val);
+    return @bitCast(h);
+}
+
+/// OCP FP8 E4M3FN (1 sign, 4 exponent bias=7, 3 mantissa, no Inf, 0x7F/0xFF = NaN -> 0.0).
+pub inline fn fp8E4m3ToF32(bits: u8) f32 {
+    const sign: f32 = if ((bits & 0x80) != 0) -1.0 else 1.0;
+    const exp: u32 = (bits >> 3) & 0x0F;
+    const man: u32 = bits & 0x07;
+    if (exp == 0x0F and man == 0x07) return 0.0;
+    if (exp == 0) {
+        if (man == 0) return 0.0;
+        return sign * (@as(f32, @floatFromInt(man)) / 8.0) * std.math.ldexp(@as(f32, 1.0), -6);
+    }
+    const val = (1.0 + @as(f32, @floatFromInt(man)) / 8.0) * std.math.ldexp(@as(f32, 1.0), @as(i32, @intCast(exp)) - 7);
+    return sign * val;
+}
+
+/// IEEE/OCP FP8 E5M2 (1 sign, 5 exponent bias=15, 2 mantissa).
+pub inline fn fp8E5m2ToF32(bits: u8) f32 {
+    const sign: f32 = if ((bits & 0x80) != 0) -1.0 else 1.0;
+    const exp: u32 = (bits >> 2) & 0x1F;
+    const man: u32 = bits & 0x03;
+    if (exp == 0x1F) return 0.0;
+    if (exp == 0) {
+        if (man == 0) return 0.0;
+        return sign * (@as(f32, @floatFromInt(man)) / 4.0) * std.math.ldexp(@as(f32, 1.0), -14);
+    }
+    const val = (1.0 + @as(f32, @floatFromInt(man)) / 4.0) * std.math.ldexp(@as(f32, 1.0), @as(i32, @intCast(exp)) - 15);
+    return sign * val;
+}
+
+/// OCP MX E8M0 unsigned power-of-two scale (`2^(bits - 127)`, 0xFF = NaN -> 0.0).
+pub inline fn e8m0ToF32(bits: u8) f32 {
+    if (bits == 0xFF) return 0.0;
+    if (bits == 0) return std.math.ldexp(@as(f32, 1.0), -127);
+    const f32_bits: u32 = @as(u32, bits) << 23;
+    return @bitCast(f32_bits);
+}
+
+/// OCP FP4 E2M1 exact 16-entry lookup table.
+pub const fp4_e2m1_lut = [16]f32{
+    0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+};
+
+pub inline fn fp4E2m1ToF32(nibble: u4) f32 {
+    return fp4_e2m1_lut[nibble];
+}
+
+/// Dequantize one NVFP4 microblock (16 FP4 E2M1 elements packed into 8 bytes,
+/// scaled by one FP8 E4M3 block scale and optional global tensor scale).
+pub fn dequantNvfp4Block(packed8: *const [8]u8, block_scale_e4m3: u8, global_scale: f32, out16: *[16]f32) void {
+    const s = fp8E4m3ToF32(block_scale_e4m3) * global_scale;
+    for (0..8) |i| {
+        const b = packed8[i];
+        out16[2 * i] = fp4_e2m1_lut[b & 0x0F] * s;
+        out16[2 * i + 1] = fp4_e2m1_lut[(b >> 4) & 0x0F] * s;
+    }
+}
+
+/// Dequantize one OCP MXFP4 microblock (32 FP4 E2M1 elements packed into 16 bytes,
+/// scaled by one E8M0 power-of-two scale).
+pub fn dequantMxfp4Block(packed16: *const [16]u8, scale_e8m0: u8, out32: *[32]f32) void {
+    const s = e8m0ToF32(scale_e8m0);
+    for (0..16) |i| {
+        const b = packed16[i];
+        out32[2 * i] = fp4_e2m1_lut[b & 0x0F] * s;
+        out32[2 * i + 1] = fp4_e2m1_lut[(b >> 4) & 0x0F] * s;
     }
 }
 

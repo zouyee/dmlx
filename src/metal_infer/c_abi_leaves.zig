@@ -15,6 +15,7 @@ pub const mhc = @import("mhc.zig");
 pub const routing_trace = @import("routing_trace.zig");
 pub const batch_oracle = @import("batch_oracle.zig");
 pub const shaders = @import("shaders.zig");
+pub const dspark_attention = @import("dspark_attention.zig");
 
 comptime {
     _ = mach_compat;
@@ -23,6 +24,7 @@ comptime {
     _ = routing_trace;
     _ = batch_oracle;
     _ = shaders;
+    _ = dspark_attention;
 }
 
 test {
@@ -32,4 +34,5 @@ test {
     _ = routing_trace;
     _ = batch_oracle;
     _ = shaders;
+    _ = dspark_attention;
 }

@@ -105,6 +105,17 @@ void dmlx_ane_shim_free_surface(DmlxAneSurfaceHandle *surf) {
     }
 }
 
+void *dmlx_ane_shim_lock_surface(DmlxAneSurfaceHandle *surf, int32_t read_only) {
+    if (!surf || !surf->iosurface) return NULL;
+    IOSurfaceLock((IOSurfaceRef)surf->iosurface, read_only ? kIOSurfaceLockReadOnly : 0, NULL);
+    return IOSurfaceGetBaseAddress((IOSurfaceRef)surf->iosurface);
+}
+
+void dmlx_ane_shim_unlock_surface(DmlxAneSurfaceHandle *surf, int32_t read_only) {
+    if (!surf || !surf->iosurface) return;
+    IOSurfaceUnlock((IOSurfaceRef)surf->iosurface, read_only ? kIOSurfaceLockReadOnly : 0, NULL);
+}
+
 static id make_ane_request(
     const DmlxAneSurfaceHandle *inputs, uint32_t n_inputs,
     const DmlxAneSurfaceHandle *outputs, uint32_t n_outputs,
@@ -152,6 +163,73 @@ int dmlx_ane_shim_eval_sync(
         NSError *err = nil;
         BOOL ok = [box->client evaluateWithModel:box->model options:@{} request:req qos:qos error:&err];
         return ok ? 0 : -3;
+    }
+}
+
+int dmlx_ane_shim_eval_named_sync(
+    DmlxAneModelHandle *handle,
+    const char *proc_name,
+    const char *const *input_names,
+    const DmlxAneSurfaceHandle *inputs, uint32_t n_inputs,
+    const DmlxAneSurfaceHandle *output,
+    uint32_t qos
+) {
+    if (!handle || !proc_name || !input_names || !inputs || !output || !output->iosurface || n_inputs == 0) {
+        return -1;
+    }
+    @autoreleasepool {
+        DmlxAneModelBox *box = (__bridge DmlxAneModelBox *)handle;
+        NSDictionary *desc = [box->model modelAttributes][@"ANEFModelDescription"];
+        NSArray *procedures = desc[@"ANEFModelProcedures"];
+        NSArray *symbols = desc[@"kANEFModelInputSymbolsArrayKey"];
+        NSDictionary *ids = desc[@"kANEFModelProcedureNameToIDMapKey"];
+        NSString *pname = [NSString stringWithUTF8String:proc_name];
+        NSNumber *id_val = pname ? ids[pname] : nil;
+        if (!symbols || !procedures || !id_val || id_val.unsignedIntegerValue >= procedures.count) {
+            return -2;
+        }
+        NSDictionary *entry = procedures[id_val.unsignedIntegerValue];
+        NSNumber *proc_id = entry[@"ANEFModelProcedureID"];
+        NSArray *in_indices = entry[@"ANEFModelInputSymbolIndexArray"];
+        NSNumber *out_idx = [entry[@"ANEFModelOutputSymbolIndexArray"] firstObject];
+        if (!proc_id || in_indices.count != n_inputs || !out_idx) {
+            return -2;
+        }
+
+        Class surf_cls = NSClassFromString(@"_ANEIOSurfaceObject");
+        Class req_cls = NSClassFromString(@"_ANERequest");
+        if (!surf_cls || !req_cls) return -2;
+
+        NSMutableArray *in_arr = [NSMutableArray arrayWithCapacity:n_inputs];
+        for (NSNumber *idx in in_indices) {
+            NSUInteger sym_idx = idx.unsignedIntegerValue;
+            if (sym_idx >= symbols.count) return -2;
+            const char *sym = [symbols[sym_idx] UTF8String];
+            if (!sym) return -2;
+            IOSurfaceRef found = NULL;
+            for (uint32_t i = 0; i < n_inputs; ++i) {
+                if (input_names[i] && strcmp(sym, input_names[i]) == 0) {
+                    found = (IOSurfaceRef)inputs[i].iosurface;
+                    break;
+                }
+            }
+            if (!found) return -2;
+            [in_arr addObject:[surf_cls objectWithIOSurface:found]];
+        }
+        id out_obj = [surf_cls objectWithIOSurface:(IOSurfaceRef)output->iosurface];
+        id req = [req_cls requestWithInputs:in_arr
+                               inputIndices:in_indices
+                                    outputs:@[out_obj]
+                              outputIndices:@[out_idx]
+                              weightsBuffer:nil
+                                  perfStats:nil
+                             procedureIndex:proc_id
+                               sharedEvents:nil
+                          transactionHandle:@0];
+        if (!req) return -3;
+        NSError *err = nil;
+        BOOL ok = [box->client evaluateWithModel:box->model options:@{} request:req qos:qos error:&err];
+        return ok ? 0 : -4;
     }
 }
 
