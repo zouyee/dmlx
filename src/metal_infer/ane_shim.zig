@@ -10,6 +10,7 @@ const std = @import("std");
 
 pub const c_api = struct {
     pub const DmlxAneModelHandle = opaque {};
+    pub const DmlxAneProcHandle = opaque {};
 
     pub const DmlxAneSurfaceHandle = extern struct {
         iosurface: ?*anyopaque = null,
@@ -49,6 +50,33 @@ pub const c_api = struct {
         outputs: [*]const DmlxAneSurfaceHandle,
         n_outputs: u32,
         qos: u32,
+    ) c_int;
+    pub extern "c" fn dmlx_ane_shim_resolve_procedure(
+        handle: *DmlxAneModelHandle,
+        proc_name: [*:0]const u8,
+        input_names: [*]const [*:0]const u8,
+        n_inputs: u32,
+    ) ?*DmlxAneProcHandle;
+    pub extern "c" fn dmlx_ane_shim_free_procedure(proc: ?*DmlxAneProcHandle) void;
+    pub extern "c" fn dmlx_ane_shim_eval_proc_sync(
+        proc: *DmlxAneProcHandle,
+        inputs: [*]const DmlxAneSurfaceHandle,
+        n_inputs: u32,
+        output: *const DmlxAneSurfaceHandle,
+        qos: u32,
+    ) c_int;
+    pub extern "c" fn dmlx_ane_shim_eval_proc_async_events(
+        proc: *DmlxAneProcHandle,
+        inputs: [*]const DmlxAneSurfaceHandle,
+        n_inputs: u32,
+        output: *const DmlxAneSurfaceHandle,
+        mtl_shared_event: ?*anyopaque,
+        wait_value: u64,
+        signal_value: u64,
+        timeout_sec: u32,
+        qos: u32,
+        cb: ?DmlxAneCompletionFn,
+        cb_ctx: ?*anyopaque,
     ) c_int;
     pub extern "c" fn dmlx_ane_shim_eval_named_sync(
         handle: *DmlxAneModelHandle,

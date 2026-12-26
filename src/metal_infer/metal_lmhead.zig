@@ -401,7 +401,7 @@ pub export fn dmlx_lmhead_encode_sample_q4_g64(
 }
 
 pub export fn dmlx_lmhead_run_argmax_q4_g64_sync(
-    lmh: *DmlxLmHead,
+    lmh_opt: ?*DmlxLmHead,
     mtl_queue: ?*anyopaque,
     x_ptr: ?*const anyopaque,
     input_is_bf16: i32,
@@ -409,11 +409,13 @@ pub export fn dmlx_lmhead_run_argmax_q4_g64_sync(
     w_ptr: ?*const anyopaque,
     s_ptr: ?*const anyopaque,
     b_ptr: ?*const anyopaque,
-    out_argmax: [*]i32,
+    out_argmax_opt: ?[*]i32,
     L: i32,
     K: i32,
     V: i32,
 ) callconv(.c) c_int {
+    const lmh = lmh_opt orelse return -1;
+    const out_argmax = out_argmax_opt orelse return -1;
     const queue = mtl_queue orelse return -1;
     if (x_ptr == null or w_ptr == null or s_ptr == null or b_ptr == null) return -1;
     if (L <= 0 or K <= 0 or @rem(K, 128) != 0 or V <= 0) return -2;
@@ -470,7 +472,7 @@ pub export fn dmlx_lmhead_run_argmax_q4_g64_sync(
 }
 
 pub export fn dmlx_lmhead_run_sample_q4_g64_sync(
-    lmh: *DmlxLmHead,
+    lmh_opt: ?*DmlxLmHead,
     mtl_queue: ?*anyopaque,
     x_ptr: ?*const anyopaque,
     input_is_bf16: i32,
@@ -479,13 +481,16 @@ pub export fn dmlx_lmhead_run_sample_q4_g64_sync(
     w_ptr: ?*const anyopaque,
     s_ptr: ?*const anyopaque,
     b_ptr: ?*const anyopaque,
-    row_params: [*]const DmlxRowSampleParams,
+    row_params_opt: ?[*]const DmlxRowSampleParams,
     reject_rows: ?*const anyopaque,
-    out_tokens: [*]i32,
+    out_tokens_opt: ?[*]i32,
     L: i32,
     K: i32,
     V: i32,
 ) callconv(.c) c_int {
+    const lmh = lmh_opt orelse return -1;
+    const row_params = row_params_opt orelse return -1;
+    const out_tokens = out_tokens_opt orelse return -1;
     const queue = mtl_queue orelse return -1;
     if (x_ptr == null or w_ptr == null or s_ptr == null or b_ptr == null) return -1;
     if (L <= 0 or L > 16 or K <= 0 or @rem(K, 128) != 0 or V <= 0) return -2;

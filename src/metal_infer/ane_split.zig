@@ -144,6 +144,7 @@ const AneSplitImpl = struct {
     row_scales: ?*anyopaque = null,
     pack_inv: [2]?*anyopaque = .{ null, null },
     model: ?*ane_c.DmlxAneModelHandle = null,
+    procs: [ANE_FFN_MAX_FUNCS]?*ane_c.DmlxAneProcHandle = .{null} ** ANE_FFN_MAX_FUNCS,
 
     function_rows: [ANE_FFN_MAX_FUNCS]u32 = .{0} ** ANE_FFN_MAX_FUNCS,
     layers: usize = 0,
@@ -615,9 +616,17 @@ const AneSplitImpl = struct {
             std.debug.print("[ane_split] program has {d} functions, want {d}\n", .{ discovered, s.num_funcs });
             return false;
         }
+        var name_bufs: [ANE_FFN_MAX_NAMES][8]u8 = undefined;
+        var names: [ANE_FFN_MAX_NAMES][*:0]const u8 = undefined;
+        for (0..s.names_count) |i| {
+            names[i] = s.nameAt(@intCast(i), &name_bufs[i]);
+        }
         for (0..s.num_funcs) |f| {
             const expected: u32 = s.min_rows + @as(u32, @intCast(f)) * s.row_step;
             if (s.function_rows[f] != expected) return false;
+            var pbuf: [64]u8 = undefined;
+            const pname = std.fmt.bufPrintZ(&pbuf, "ffn{d}_{d}", .{ s.inter, s.function_rows[f] }) catch return false;
+            s.procs[f] = ane_c.dmlx_ane_shim_resolve_procedure(s.model.?, pname.ptr, &names, s.names_count) orelse return false;
         }
         return true;
     }
@@ -687,6 +696,12 @@ const AneSplitImpl = struct {
 
     fn destroy(s: *AneSplitImpl) void {
         s.gate.drain();
+        for (&s.procs) |*p| {
+            if (p.*) |ph| {
+                ane_c.dmlx_ane_shim_free_procedure(ph);
+                p.* = null;
+            }
+        }
         if (s.model) |m| ane_c.dmlx_ane_shim_destroy(m, QOS_USER_INTERACTIVE);
         for (0..2) |set| {
             for (0..ANE_FFN_MAX_H_SEGS) |k| {
@@ -742,9 +757,9 @@ fn failDestroy(s: *AneSplitImpl) ?*AneSplit {
 }
 
 pub export fn ane_split_create_dims_strided_act(
-    gate: [*]const DmlxAneQ4View,
-    up: [*]const DmlxAneQ4View,
-    down: [*]const DmlxAneQ4View,
+    gate_opt: ?[*]const DmlxAneQ4View,
+    up_opt: ?[*]const DmlxAneQ4View,
+    down_opt: ?[*]const DmlxAneQ4View,
     layers_in: c_int,
     hidden_dim: u32,
     inter_dim: u32,
@@ -756,6 +771,9 @@ pub export fn ane_split_create_dims_strided_act(
     mil: ?[*]const u8,
     mil_len: usize,
 ) callconv(.c) ?*AneSplit {
+    const gate = gate_opt orelse return null;
+    const up = up_opt orelse return null;
+    const down = down_opt orelse return null;
     if (layers_in <= 0) return null;
     if (hidden_dim < 256 or hidden_dim > ANE_FFN_SEG * ANE_FFN_MAX_H_SEGS or (hidden_dim % 256) != 0) return null;
     if (inter_dim < ANE_FFN_ROT or inter_dim > ANE_FFN_SEG * ANE_FFN_MAX_I_SEGS or (inter_dim % ANE_FFN_ROT) != 0) return null;
@@ -871,9 +889,9 @@ pub export fn ane_split_create_dims_strided_act(
 }
 
 pub export fn ane_split_create_dims_strided(
-    gate: [*]const DmlxAneQ4View,
-    up: [*]const DmlxAneQ4View,
-    down: [*]const DmlxAneQ4View,
+    gate: ?[*]const DmlxAneQ4View,
+    up: ?[*]const DmlxAneQ4View,
+    down: ?[*]const DmlxAneQ4View,
     layers: c_int,
     hidden_dim: u32,
     inter_dim: u32,
@@ -902,9 +920,9 @@ pub export fn ane_split_create_dims_strided(
 }
 
 pub export fn ane_split_create_dims(
-    gate: [*]const DmlxAneQ4View,
-    up: [*]const DmlxAneQ4View,
-    down: [*]const DmlxAneQ4View,
+    gate: ?[*]const DmlxAneQ4View,
+    up: ?[*]const DmlxAneQ4View,
+    down: ?[*]const DmlxAneQ4View,
     layers: c_int,
     hidden_dim: u32,
     inter_dim: u32,
@@ -931,13 +949,16 @@ pub export fn ane_split_create_dims(
 }
 
 pub export fn ane_split_create(
-    gate: [*]const q38_nv.Qwen38Q4View,
-    up: [*]const q38_nv.Qwen38Q4View,
-    down: [*]const q38_nv.Qwen38Q4View,
+    gate_opt: ?[*]const q38_nv.Qwen38Q4View,
+    up_opt: ?[*]const q38_nv.Qwen38Q4View,
+    down_opt: ?[*]const q38_nv.Qwen38Q4View,
     layers_in: c_int,
     mil: ?[*]const u8,
     mil_len: usize,
 ) callconv(.c) ?*AneSplit {
+    const gate = gate_opt orelse return null;
+    const up = up_opt orelse return null;
+    const down = down_opt orelse return null;
     if (layers_in <= 0) return null;
     const alloc = std.heap.c_allocator;
     const n: usize = @intCast(layers_in);
@@ -1104,25 +1125,18 @@ pub export fn ane_split_queue(s_opt: ?*AneSplit, half_in: c_int, set_in: c_int, 
     var f: usize = 0;
     while (f < s.num_funcs and s.function_rows[f] < rows) : (f += 1) {}
     if (f >= s.num_funcs) return -1;
+    const proc = s.procs[f] orelse return -1;
 
-    var pbuf: [64]u8 = undefined;
-    const pname = std.fmt.bufPrintZ(&pbuf, "ffn{d}_{d}", .{ s.inter, s.function_rows[f] }) catch return -1;
-
-    var name_bufs: [ANE_FFN_MAX_NAMES][8]u8 = undefined;
-    var names: [ANE_FFN_MAX_NAMES][*:0]const u8 = undefined;
     var inputs: [ANE_FFN_MAX_NAMES]ane_c.DmlxAneSurfaceHandle = undefined;
     for (0..s.names_count) |i| {
-        names[i] = s.nameAt(@intCast(i), &name_bufs[i]);
         inputs[i] = s.surfFor(half, set, @intCast(i));
     }
 
     const base = s.value[half];
     s.value[half] = base + 2;
     s.gate.acquire();
-    const rc = ane_c.dmlx_ane_shim_eval_named_async_events(
-        s.model.?,
-        pname.ptr,
-        &names,
+    const rc = ane_c.dmlx_ane_shim_eval_proc_async_events(
+        proc,
         &inputs,
         s.names_count,
         &s.y[half],

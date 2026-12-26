@@ -134,6 +134,10 @@ pub const Dsv4MoeExecutor = struct {
     pso_down: ?*anyopaque = null,
     pso_bucket_gate_up: ?*anyopaque = null,
     pso_bucket_down: ?*anyopaque = null,
+    pso_bucket6_gate_up: ?*anyopaque = null,
+    pso_bucket6_down: ?*anyopaque = null,
+    pso_gather6_gate_up: ?*anyopaque = null,
+    pso_gather6_down: ?*anyopaque = null,
     pso_affine_v2: ?*anyopaque = null,
     pso_limited_swiglu: ?*anyopaque = null,
     pso_moe_combine: ?*anyopaque = null,
@@ -206,6 +210,10 @@ pub const Dsv4MoeExecutor = struct {
         self.pso_down = metal_shim.makePso(dev, lib, "dequant_matvec_4bit", "dsv4_moe") orelse return error.PsoBuildFailed;
         self.pso_bucket_gate_up = metal_shim.makePso(dev, lib, "bucket_mxfp4_gate_up_swiglu", "dsv4_moe") orelse return error.PsoBuildFailed;
         self.pso_bucket_down = metal_shim.makePso(dev, lib, "bucket_mxfp4_down", "dsv4_moe") orelse return error.PsoBuildFailed;
+        self.pso_bucket6_gate_up = metal_shim.makePso(dev, lib, "bucket6_mxfp4_gate_up_swiglu", "dsv4_moe");
+        self.pso_bucket6_down = metal_shim.makePso(dev, lib, "bucket6_mxfp4_down", "dsv4_moe");
+        self.pso_gather6_gate_up = metal_shim.makePso(dev, lib, "gather6_gate_up_swiglu", "dsv4_moe");
+        self.pso_gather6_down = metal_shim.makePso(dev, lib, "gather6_down", "dsv4_moe");
         self.pso_affine_v2 = metal_shim.makePso(dev, lib, "dequant_matvec_affine_v2", "dsv4_moe") orelse return error.PsoBuildFailed;
         self.pso_limited_swiglu = metal_shim.makePso(dev, lib, "limited_swiglu", "dsv4_moe") orelse return error.PsoBuildFailed;
         self.pso_moe_combine = metal_shim.makePso(dev, lib, "moe_combine", "dsv4_moe") orelse return error.PsoBuildFailed;
@@ -219,9 +227,10 @@ pub const Dsv4MoeExecutor = struct {
         self.buf_exp_out = metal_shim.allocBuf(dev, cfg.top_k * cfg.dim * @sizeOf(f32), false) orelse return error.OutOfMemory;
         self.buf_weights = metal_shim.allocBuf(dev, cfg.top_k * @sizeOf(f32), false) orelse return error.OutOfMemory;
         self.buf_combined = metal_shim.allocBuf(dev, cfg.dim * @sizeOf(f32), false) orelse return error.OutOfMemory;
-        self.buf_bucket_in = metal_shim.allocBuf(dev, max_b * cfg.dim * @sizeOf(f32), false) orelse return error.OutOfMemory;
-        self.buf_bucket_mid = metal_shim.allocBuf(dev, max_b * cfg.intermediate * @sizeOf(f32), false) orelse return error.OutOfMemory;
-        self.buf_bucket_out = metal_shim.allocBuf(dev, max_b * cfg.dim * @sizeOf(f32), false) orelse return error.OutOfMemory;
+        const max_bucket_rows = max_b * cfg.top_k;
+        self.buf_bucket_in = metal_shim.allocBuf(dev, max_bucket_rows * cfg.dim * @sizeOf(f32), false) orelse return error.OutOfMemory;
+        self.buf_bucket_mid = metal_shim.allocBuf(dev, max_bucket_rows * cfg.intermediate * @sizeOf(f32), false) orelse return error.OutOfMemory;
+        self.buf_bucket_out = metal_shim.allocBuf(dev, max_bucket_rows * cfg.dim * @sizeOf(f32), false) orelse return error.OutOfMemory;
         self.buf_lm_in = metal_shim.allocBuf(dev, cfg.dim * @sizeOf(f32), false) orelse return error.OutOfMemory;
         self.buf_lm_out = metal_shim.allocBuf(dev, @max(cfg.vocab_size, 16) * @sizeOf(f32), false) orelse return error.OutOfMemory;
 
@@ -308,6 +317,10 @@ pub const Dsv4MoeExecutor = struct {
         metal_shim.release(&self.pso_down);
         metal_shim.release(&self.pso_bucket_gate_up);
         metal_shim.release(&self.pso_bucket_down);
+        metal_shim.release(&self.pso_bucket6_gate_up);
+        metal_shim.release(&self.pso_bucket6_down);
+        metal_shim.release(&self.pso_gather6_gate_up);
+        metal_shim.release(&self.pso_gather6_down);
         metal_shim.release(&self.pso_affine_v2);
         metal_shim.release(&self.pso_limited_swiglu);
         metal_shim.release(&self.pso_moe_combine);
@@ -446,13 +459,29 @@ pub const Dsv4MoeExecutor = struct {
             var wrapped: [MAX_TOP_K]metal_shim.WrappedSlice = .{metal_shim.WrappedSlice{}} ** MAX_TOP_K;
             defer for (&wrapped) |*ws| ws.deinit();
 
-            for (0..handle.plan.resident_count) |ri| {
-                const pos = handle.plan.resident_expert_pos[ri];
-                const slot = handle.plan.resident_slots[ri];
-                const blob_ptr = st.slotPtr(slot);
-                wrapped[ri] = metal_shim.wrapNoCopy(self.dev, blob_ptr, self.layout.total_bytes);
-                if (wrapped[ri].buf == null) return error.MetalNoCopyWrapFailed;
-                self.encSingleMxfp4Expert(enc, wrapped[ri].buf.?, wrapped[ri].offset, pos);
+            const use_gather6 = handle.plan.missing_count == 0 and active_k == 6 and
+                self.canUseFast6() and self.pso_gather6_gate_up != null and self.pso_gather6_down != null;
+            if (use_gather6) {
+                var slot_bufs: [6]*anyopaque = undefined;
+                var slot_offs: [6]usize = undefined;
+                for (0..6) |ri| {
+                    const pos = handle.plan.resident_expert_pos[ri];
+                    const slot = handle.plan.resident_slots[ri];
+                    wrapped[ri] = metal_shim.wrapNoCopy(self.dev, st.slotPtr(slot), self.layout.total_bytes);
+                    if (wrapped[ri].buf == null) return error.MetalNoCopyWrapFailed;
+                    slot_bufs[pos] = wrapped[ri].buf.?;
+                    slot_offs[pos] = wrapped[ri].offset;
+                }
+                self.encGather6Experts(enc, slot_bufs, slot_offs);
+            } else {
+                for (0..handle.plan.resident_count) |ri| {
+                    const pos = handle.plan.resident_expert_pos[ri];
+                    const slot = handle.plan.resident_slots[ri];
+                    const blob_ptr = st.slotPtr(slot);
+                    wrapped[ri] = metal_shim.wrapNoCopy(self.dev, blob_ptr, self.layout.total_bytes);
+                    if (wrapped[ri].buf == null) return error.MetalNoCopyWrapFailed;
+                    self.encSingleMxfp4Expert(enc, wrapped[ri].buf.?, wrapped[ri].offset, pos);
+                }
             }
 
             if (handle.plan.missing_count == 0) {
@@ -592,7 +621,8 @@ pub const Dsv4MoeExecutor = struct {
         @memset(pair_outs, 0.0);
 
         const st = &(self.streaming orelse return error.StreamingMoeNotInitialized);
-        const wave_cap = @min(MAX_TOP_K, st.cache.slots.len);
+        const use_bucket6 = self.canUseFast6() and self.pso_bucket6_gate_up != null and self.pso_bucket6_down != null;
+        const wave_cap = @min(if (use_bucket6) @as(usize, 6) else MAX_TOP_K, st.cache.slots.len);
         var u_off: usize = 0;
         while (u_off < n_unique) {
             const wave_n = @min(wave_cap, n_unique - u_off);
@@ -601,54 +631,110 @@ pub const Dsv4MoeExecutor = struct {
             defer st.endLayer(&handle);
             try st.waitMissing(&handle);
 
-            for (0..wave_n) |wi| {
-                const eid = wave_eids[wi];
-                // Gather all (token, rank) entries that routed to `eid`.
+            if (use_bucket6 and wave_n <= 6) {
+                var wrapped: [6]metal_shim.WrappedSlice = .{metal_shim.WrappedSlice{}} ** 6;
+                defer for (&wrapped) |*ws| ws.deinit();
+                var slot_bufs: [6]*anyopaque = undefined;
+                var slot_offs: [6]usize = undefined;
+                var group_counts = [_]u32{0} ** 6;
                 var match_toks: [max_pairs]usize = undefined;
                 var match_ranks: [max_pairs]usize = undefined;
-                var m_count: usize = 0;
-                for (0..batch_tokens) |t| {
-                    for (0..k) |r| {
-                        if (pair_eids[t * k + r] == eid) {
-                            match_toks[m_count] = t;
-                            match_ranks[m_count] = r;
-                            m_count += 1;
-                        }
-                    }
-                }
-                if (m_count == 0) continue;
-
-                const slot = handle.plan.slot_for_expert[wi];
-                var ws = metal_shim.wrapNoCopy(self.dev, st.slotPtr(slot), self.layout.total_bytes);
-                defer ws.deinit();
-                if (ws.buf == null) return error.MetalNoCopyWrapFailed;
+                var total_rows: usize = 0;
 
                 const bin_ptr: [*]f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_bucket_in).?));
-                var m_off: usize = 0;
-                while (m_off < m_count) {
-                    const chunk_m = @min(self.cfg.max_batch_tokens, m_count - m_off);
-                    for (0..chunk_m) |mi| {
-                        const t = match_toks[m_off + mi];
-                        @memcpy(bin_ptr[mi * dim ..][0..dim], x_normed_all[t * dim ..][0..dim]);
-                    }
+                for (0..wave_n) |wi| {
+                    const eid = wave_eids[wi];
+                    const slot = handle.plan.slot_for_expert[wi];
+                    wrapped[wi] = metal_shim.wrapNoCopy(self.dev, st.slotPtr(slot), self.layout.total_bytes);
+                    if (wrapped[wi].buf == null) return error.MetalNoCopyWrapFailed;
+                    slot_bufs[wi] = wrapped[wi].buf.?;
+                    slot_offs[wi] = wrapped[wi].offset;
 
+                    var cnt: u32 = 0;
+                    for (0..batch_tokens) |t| {
+                        for (0..k) |r| {
+                            if (pair_eids[t * k + r] == eid) {
+                                match_toks[total_rows] = t;
+                                match_ranks[total_rows] = r;
+                                @memcpy(bin_ptr[total_rows * dim ..][0..dim], x_normed_all[t * dim ..][0..dim]);
+                                total_rows += 1;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                    group_counts[wi] = cnt;
+                }
+                if (total_rows > 0) {
+                    for (wave_n..6) |pad_i| {
+                        slot_bufs[pad_i] = slot_bufs[0];
+                        slot_offs[pad_i] = slot_offs[0];
+                    }
                     const cb = c_mtl.dmlx_mtl_cmdbuf_create(self.queue, 1) orelse return error.MetalCmdBufFailed;
                     defer c_mtl.dmlx_mtl_release(cb);
                     const enc = c_mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncoderFailed;
                     defer c_mtl.dmlx_mtl_release(enc);
 
-                    self.encBucketMxfp4Expert(enc, ws.buf.?, ws.offset, @intCast(chunk_m));
+                    self.encBucket6Experts(enc, slot_bufs, slot_offs, group_counts, @intCast(total_rows));
                     c_mtl.dmlx_mtl_enc_end(enc);
-                    if (c_mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "dsv4_moe_bucket") != 0) {
+                    if (c_mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "dsv4_moe_bucket6") != 0) {
                         return error.MetalCommandFailed;
                     }
 
                     const bout_ptr: [*]const f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_bucket_out).?));
-                    for (0..chunk_m) |mi| {
-                        const dst = pair_outs[(match_toks[m_off + mi] * k + match_ranks[m_off + mi]) * dim ..][0..dim];
-                        @memcpy(dst, bout_ptr[mi * dim ..][0..dim]);
+                    for (0..total_rows) |ri| {
+                        const dst = pair_outs[(match_toks[ri] * k + match_ranks[ri]) * dim ..][0..dim];
+                        @memcpy(dst, bout_ptr[ri * dim ..][0..dim]);
                     }
-                    m_off += chunk_m;
+                }
+            } else {
+                for (0..wave_n) |wi| {
+                    const eid = wave_eids[wi];
+                    var match_toks: [max_pairs]usize = undefined;
+                    var match_ranks: [max_pairs]usize = undefined;
+                    var m_count: usize = 0;
+                    for (0..batch_tokens) |t| {
+                        for (0..k) |r| {
+                            if (pair_eids[t * k + r] == eid) {
+                                match_toks[m_count] = t;
+                                match_ranks[m_count] = r;
+                                m_count += 1;
+                            }
+                        }
+                    }
+                    if (m_count == 0) continue;
+
+                    const slot = handle.plan.slot_for_expert[wi];
+                    var ws = metal_shim.wrapNoCopy(self.dev, st.slotPtr(slot), self.layout.total_bytes);
+                    defer ws.deinit();
+                    if (ws.buf == null) return error.MetalNoCopyWrapFailed;
+
+                    const bin_ptr: [*]f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_bucket_in).?));
+                    var m_off: usize = 0;
+                    while (m_off < m_count) {
+                        const chunk_m = @min(self.cfg.max_batch_tokens, m_count - m_off);
+                        for (0..chunk_m) |mi| {
+                            const t = match_toks[m_off + mi];
+                            @memcpy(bin_ptr[mi * dim ..][0..dim], x_normed_all[t * dim ..][0..dim]);
+                        }
+
+                        const cb = c_mtl.dmlx_mtl_cmdbuf_create(self.queue, 1) orelse return error.MetalCmdBufFailed;
+                        defer c_mtl.dmlx_mtl_release(cb);
+                        const enc = c_mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalEncoderFailed;
+                        defer c_mtl.dmlx_mtl_release(enc);
+
+                        self.encBucketMxfp4Expert(enc, ws.buf.?, ws.offset, @intCast(chunk_m));
+                        c_mtl.dmlx_mtl_enc_end(enc);
+                        if (c_mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "dsv4_moe_bucket") != 0) {
+                            return error.MetalCommandFailed;
+                        }
+
+                        const bout_ptr: [*]const f32 = @ptrCast(@alignCast(c_mtl.dmlx_mtl_buf_contents(self.buf_bucket_out).?));
+                        for (0..chunk_m) |mi| {
+                            const dst = pair_outs[(match_toks[m_off + mi] * k + match_ranks[m_off + mi]) * dim ..][0..dim];
+                            @memcpy(dst, bout_ptr[mi * dim ..][0..dim]);
+                        }
+                        m_off += chunk_m;
+                    }
                 }
             }
             u_off += wave_n;
@@ -708,14 +794,31 @@ pub const Dsv4MoeExecutor = struct {
                 c_mtl.dmlx_mtl_release(enc);
             }
 
+            var all_non_null = (k == 6);
             for (0..k) |e| {
-                const ptr = expert_ptrs[b * k + e] orelse {
-                    w_dst[e] = 0.0;
-                    continue;
-                };
-                wrapped[e] = metal_shim.wrapNoCopy(self.dev, ptr, self.layout.total_bytes);
-                if (wrapped[e].buf == null) return error.MetalNoCopyWrapFailed;
-                self.encSingleMxfp4Expert(enc, wrapped[e].buf.?, wrapped[e].offset, e);
+                if (expert_ptrs[b * k + e] == null) all_non_null = false;
+            }
+            if (all_non_null and self.canUseFast6() and self.pso_gather6_gate_up != null and self.pso_gather6_down != null) {
+                var slot_bufs: [6]*anyopaque = undefined;
+                var slot_offs: [6]usize = undefined;
+                for (0..6) |e| {
+                    const ptr = expert_ptrs[b * k + e].?;
+                    wrapped[e] = metal_shim.wrapNoCopy(self.dev, ptr, self.layout.total_bytes);
+                    if (wrapped[e].buf == null) return error.MetalNoCopyWrapFailed;
+                    slot_bufs[e] = wrapped[e].buf.?;
+                    slot_offs[e] = wrapped[e].offset;
+                }
+                self.encGather6Experts(enc, slot_bufs, slot_offs);
+            } else {
+                for (0..k) |e| {
+                    const ptr = expert_ptrs[b * k + e] orelse {
+                        w_dst[e] = 0.0;
+                        continue;
+                    };
+                    wrapped[e] = metal_shim.wrapNoCopy(self.dev, ptr, self.layout.total_bytes);
+                    if (wrapped[e].buf == null) return error.MetalNoCopyWrapFailed;
+                    self.encSingleMxfp4Expert(enc, wrapped[e].buf.?, wrapped[e].offset, e);
+                }
             }
             self.encMoeCombine(enc, @intCast(k));
             c_mtl.dmlx_mtl_enc_end(enc);
@@ -947,6 +1050,55 @@ pub const Dsv4MoeExecutor = struct {
         c_mtl.dmlx_mtl_enc_dispatch_tg(enc, (od_dn + 7) / 8, bucket_count, 1, 256, 1, 1);
     }
 
+    fn canUseFast6(self: *const Dsv4MoeExecutor) bool {
+        return self.cfg.dim == 4096 and self.cfg.intermediate == 2048 and self.cfg.expert_group_size == 32;
+    }
+
+    fn encGather6Experts(
+        self: *const Dsv4MoeExecutor,
+        enc: *anyopaque,
+        slot_bufs: [6]*anyopaque,
+        slot_offs: [6]usize,
+    ) void {
+        c_mtl.dmlx_mtl_enc_set_pso(enc, self.pso_gather6_gate_up);
+        for (0..6) |s| c_mtl.dmlx_mtl_enc_set_buf(enc, slot_bufs[s], slot_offs[s], @intCast(s));
+        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_x, 0, 6);
+        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_exp_mid, 0, 7);
+        c_mtl.dmlx_mtl_enc_dispatch_tg(enc, 2048 / 8, 6, 1, 256, 1, 1);
+
+        c_mtl.dmlx_mtl_enc_set_pso(enc, self.pso_gather6_down);
+        for (0..6) |s| c_mtl.dmlx_mtl_enc_set_buf(enc, slot_bufs[s], slot_offs[s], @intCast(s));
+        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_exp_mid, 0, 6);
+        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_exp_out, 0, 7);
+        c_mtl.dmlx_mtl_enc_dispatch_tg(enc, 4096 / 8, 6, 1, 256, 1, 1);
+    }
+
+    fn encBucket6Experts(
+        self: *const Dsv4MoeExecutor,
+        enc: *anyopaque,
+        slot_bufs: [6]*anyopaque,
+        slot_offs: [6]usize,
+        group_counts: [6]u32,
+        total_rows: u32,
+    ) void {
+        const group_base: u32 = 0;
+        c_mtl.dmlx_mtl_enc_set_pso(enc, self.pso_bucket6_gate_up);
+        for (0..6) |s| c_mtl.dmlx_mtl_enc_set_buf(enc, slot_bufs[s], slot_offs[s], @intCast(s));
+        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_bucket_in, 0, 6);
+        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_bucket_mid, 0, 7);
+        c_mtl.dmlx_mtl_enc_set_bytes(enc, &group_base, @sizeOf(u32), 8);
+        c_mtl.dmlx_mtl_enc_set_bytes(enc, &group_counts, @sizeOf([6]u32), 9);
+        c_mtl.dmlx_mtl_enc_dispatch_tg(enc, 2048 / 8, total_rows, 1, 256, 1, 1);
+
+        c_mtl.dmlx_mtl_enc_set_pso(enc, self.pso_bucket6_down);
+        for (0..6) |s| c_mtl.dmlx_mtl_enc_set_buf(enc, slot_bufs[s], slot_offs[s], @intCast(s));
+        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_bucket_mid, 0, 6);
+        c_mtl.dmlx_mtl_enc_set_buf(enc, self.buf_bucket_out, 0, 7);
+        c_mtl.dmlx_mtl_enc_set_bytes(enc, &group_base, @sizeOf(u32), 8);
+        c_mtl.dmlx_mtl_enc_set_bytes(enc, &group_counts, @sizeOf([6]u32), 9);
+        c_mtl.dmlx_mtl_enc_dispatch_tg(enc, 4096 / 8, total_rows, 1, 256, 1, 1);
+    }
+
     fn encMoeCombine(self: *const Dsv4MoeExecutor, enc: *anyopaque, active_k: u32) void {
         const hd: u32 = @intCast(self.cfg.dim);
         c_mtl.dmlx_mtl_enc_set_pso(enc, self.pso_moe_combine);
@@ -1125,6 +1277,99 @@ test "Dsv4MoeExecutor: streaming MXFP4 decode overlap and batched bucketing matc
         // Elastic prefill->decode trim reclaims cold physical pages down to floor_slots.
         _ = exec.onPrefillToDecode();
         try std.testing.expect(exec.streaming.?.stats().occupied_slots <= cfg.floor_slots);
+    }
+    try std.testing.expectEqual(std.heap.Check.ok, dba.deinit());
+}
+
+test "Dsv4MoeExecutor: gather6 and bucket6 (4096x2048 top_k=6) match scalar/CPU parity" {
+    const dev = c_mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer c_mtl.dmlx_mtl_release(dev);
+    const queue = c_mtl.dmlx_mtl_create_queue(dev) orelse return error.MetalQueueFailed;
+    defer c_mtl.dmlx_mtl_release(queue);
+
+    var dba: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
+    const alloc = dba.allocator();
+    {
+        const cfg = MoeConfig{
+            .n_layers = 1,
+            .dim = 4096,
+            .intermediate = 2048,
+            .n_experts = 6,
+            .top_k = 6,
+            .vocab_size = 64,
+            .expert_group_size = 32,
+            .attn_group_size = 64,
+            .route_scale = 1.5,
+            .max_batch_tokens = 2,
+            .cache_slots = 6,
+            .floor_slots = 6,
+            .n_io_threads = 2,
+        };
+        const layout = ExpertLayout.init(cfg.dim, cfg.intermediate, cfg.expert_group_size);
+        const blob_path = "/tmp/dmlx_test_dsv4_moe_fast6.bin";
+        defer _ = std.c.unlink(blob_path);
+        const full_blob = try alloc.alloc(u8, cfg.n_experts * layout.total_bytes);
+        defer alloc.free(full_blob);
+        var prng = std.Random.DefaultPrng.init(0xD504_6666);
+        const rand = prng.random();
+        for (0..cfg.n_experts) |e| {
+            const exp_slice = full_blob[e * layout.total_bytes ..][0..layout.total_bytes];
+            for (exp_slice) |*b| b.* = rand.int(u8);
+            @memset(exp_slice[layout.gate_s_off..][0..layout.gate_s_bytes], 120);
+            @memset(exp_slice[layout.up_s_off..][0..layout.up_s_bytes], 120);
+            @memset(exp_slice[layout.down_s_off..][0..layout.down_s_bytes], 120);
+        }
+        {
+            const fd = std.c.open(blob_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+            try std.testing.expect(fd >= 0);
+            defer _ = std.c.close(fd);
+            try std.testing.expectEqual(@as(isize, @intCast(full_blob.len)), std.c.write(fd, full_blob.ptr, full_blob.len));
+        }
+
+        const specs = [_]streaming_mod.LayerBlobSpec{.{
+            .path = blob_path,
+            .base_offset = 0,
+            .expert_stride = layout.total_bytes,
+        }};
+        var exec = try Dsv4MoeExecutor.init(alloc, dev, queue, null, cfg, &specs);
+        defer exec.deinit();
+        try std.testing.expect(exec.pso_bucket6_gate_up != null and exec.pso_bucket6_down != null);
+        try std.testing.expect(exec.pso_gather6_gate_up != null and exec.pso_gather6_down != null);
+
+        const gate_proj = try alloc.alloc(f32, cfg.n_experts * cfg.dim);
+        defer alloc.free(gate_proj);
+        for (gate_proj) |*v| v.* = (rand.float(f32) - 0.5) * 0.05;
+        var ew = weights_mod.EngineWeights{
+            .embed = &.{},
+            .lm_head = &.{},
+            .final_norm = &.{},
+            .n_layers = 1,
+        };
+        ew.gate_projs[0] = gate_proj;
+        try exec.loadWeights(&ew);
+
+        const x_all = try alloc.alloc(f32, 2 * cfg.dim);
+        defer alloc.free(x_all);
+        for (x_all, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.02;
+
+        // First pass warms all 6 experts via missing-path; second pass exercises gather6 resident fast path.
+        const out_decode = try alloc.alloc(f32, 2 * cfg.dim);
+        defer alloc.free(out_decode);
+        try exec.forwardDecodeLayer(0, x_all[0..cfg.dim], null, out_decode[0..cfg.dim]);
+        try exec.forwardDecodeLayer(0, x_all[0..cfg.dim], null, out_decode[0..cfg.dim]);
+        try exec.forwardDecodeLayer(0, x_all[cfg.dim .. 2 * cfg.dim], null, out_decode[cfg.dim .. 2 * cfg.dim]);
+
+        // Batched pass exercises bucket6_mxfp4_gate_up_swiglu + bucket6_mxfp4_down.
+        const out_batch = try alloc.alloc(f32, 2 * cfg.dim);
+        defer alloc.free(out_batch);
+        try exec.forwardBatchLayer(0, x_all, null, 2, out_batch);
+
+        var max_diff: f32 = 0.0;
+        for (out_decode, out_batch) |a, b| {
+            const d = @abs(a - b);
+            if (d > max_diff) max_diff = d;
+        }
+        try std.testing.expect(max_diff < 1e-3);
     }
     try std.testing.expectEqual(std.heap.Check.ok, dba.deinit());
 }

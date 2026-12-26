@@ -26,18 +26,49 @@ const OMNI_MAX_BATCH: usize = 8;
 const OMNI_MAX_PREFILL: usize = @intCast(vc.MOE_PREFILL_MAX_CHUNK);
 const OMNI_PF_MAX_TILES: usize = 2048;
 const TALKER_MAX_LAYERS: usize = 32;
+const TALKER_MAX_PREFILL_CHUNK: u32 = 64;
 
 pub const Qwen3OmniTensorView = extern struct {
-    ptr: ?*const anyopaque,
-    nbytes: usize,
+    ptr: ?*const anyopaque = null,
+    nbytes: usize = 0,
 };
 
 pub const Qwen3OmniQ4View = extern struct {
-    w: Qwen3OmniTensorView,
-    scales: Qwen3OmniTensorView,
-    biases: Qwen3OmniTensorView,
-    k: i32,
-    n: i32,
+    w: Qwen3OmniTensorView = .{},
+    scales: Qwen3OmniTensorView = .{},
+    biases: Qwen3OmniTensorView = .{},
+    k: i32 = 0,
+    n: i32 = 0,
+};
+
+pub const Qwen3OmniResizeMlpDesc = extern struct {
+    fc1: Qwen3OmniQ4View = .{},
+    fc1_bias: Qwen3OmniTensorView = .{},
+    fc2: Qwen3OmniQ4View = .{},
+    fc2_bias: Qwen3OmniTensorView = .{},
+};
+
+pub const Qwen3OmniDeepstackSpan = extern struct {
+    local_start: u32,
+    len: u32,
+    embeds_bf16: [3]?[*]const u16,
+};
+
+pub const Qwen3OmniPrefillEmbedsDesc = extern struct {
+    S: i32,
+    in_embeds_bf16: [*]const u16,
+    start_pos: i32,
+    rope_pos_start: i32,
+    mrope_cos: ?[*]const f32 = null,
+    mrope_sin: ?[*]const f32 = null,
+    ds_spans: ?[*]const Qwen3OmniDeepstackSpan = null,
+    num_ds_spans: i32 = 0,
+    tap_layer: i32 = -1,
+    out_tapped_bf16: ?[*]u16 = null,
+    compute_last_logits: i32 = 0,
+    kv_views: [*]const Qwen3OmniKvView,
+    out_last_token_id: ?*u32 = null,
+    out_last_logits_bf16: ?*anyopaque = null,
 };
 
 pub const Qwen3OmniLayerDesc = extern struct {
@@ -70,6 +101,9 @@ pub const Qwen3OmniModelDesc = extern struct {
     final_norm: Qwen3OmniTensorView,
     lm_head: Qwen3OmniQ4View,
     layers: [*]const Qwen3OmniLayerDesc,
+    shared_dev: ?*anyopaque = null,
+    shared_queue: ?*anyopaque = null,
+    unpin_routed_experts: i32 = 0,
 };
 
 pub const Qwen3OmniKvView = extern struct {
@@ -113,6 +147,11 @@ pub const Qwen3OmniTalkerDesc = extern struct {
     final_norm: Qwen3OmniTensorView,
     codec_head: Qwen3OmniQ4View,
     layers: [*]const Qwen3OmniTalkerLayerDesc,
+    text_projection: Qwen3OmniResizeMlpDesc = .{},
+    hidden_projection: Qwen3OmniResizeMlpDesc = .{},
+    shared_dev: ?*anyopaque = null,
+    shared_queue: ?*anyopaque = null,
+    unpin_routed_experts: i32 = 0,
 };
 
 pub const Qwen3OmniTalkerNativeEngine = opaque {};
@@ -139,6 +178,8 @@ pub const Qwen3OmniCodePredDesc = extern struct {
     talker_codec_emb: Qwen3OmniQ4View,
     rope_theta: f32,
     rms_norm_eps: f32,
+    shared_dev: ?*anyopaque = null,
+    shared_queue: ?*anyopaque = null,
 };
 
 pub const Qwen3OmniCodePredNativeEngine = opaque {};
@@ -224,6 +265,8 @@ const ThinkerImpl = struct {
     p_moe_down_prefill: ?*anyopaque = null,
     p_moe_reduce_add_prefill: ?*anyopaque = null,
     p_add_bf16_inplace: ?*anyopaque = null,
+    p_copy_bf16: ?*anyopaque = null,
+    p_qk_norm_rope_kvwrite_mrope: ?*anyopaque = null,
     p_argmax_bf16: ?*anyopaque = null,
 
     num_layers: i32 = 0,
@@ -269,6 +312,12 @@ const ThinkerImpl = struct {
     pf_toks: ?*anyopaque = null,
     pf_pos: ?*anyopaque = null,
     pf_rope: ?*anyopaque = null,
+
+    pf_shared_cap: u32 = 0,
+    pf_io_shared: ?*anyopaque = null,
+    pf_ds_shared: [3]?*anyopaque = .{ null, null, null },
+    pf_mrope_cos: ?*anyopaque = null,
+    pf_mrope_sin: ?*anyopaque = null,
 
     kv_k_cache: [OMNI_MAX_LAYERS]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** OMNI_MAX_LAYERS,
     kv_v_cache: [OMNI_MAX_LAYERS]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** OMNI_MAX_LAYERS,
@@ -319,6 +368,14 @@ const ThinkerImpl = struct {
         shim.release(&self.pf_rope);
     }
 
+    fn releasePrefillSharedScratch(self: *ThinkerImpl) void {
+        self.pf_shared_cap = 0;
+        shim.release(&self.pf_io_shared);
+        for (0..3) |i| shim.release(&self.pf_ds_shared[i]);
+        shim.release(&self.pf_mrope_cos);
+        shim.release(&self.pf_mrope_sin);
+    }
+
     fn deinit(self: *ThinkerImpl) void {
         vc.drainQueue(self.queue);
         if (self.prefill_gemm) |g| {
@@ -341,6 +398,7 @@ const ThinkerImpl = struct {
         self.kv_q8.deinit();
         self.releaseBatchQ8();
         self.releasePrefillScratch();
+        self.releasePrefillSharedScratch();
 
         shim.release(&self.b_h);
         shim.release(&self.b_normed);
@@ -395,6 +453,8 @@ const ThinkerImpl = struct {
         shim.release(&self.p_moe_down_prefill);
         shim.release(&self.p_moe_reduce_add_prefill);
         shim.release(&self.p_add_bf16_inplace);
+        shim.release(&self.p_copy_bf16);
+        shim.release(&self.p_qk_norm_rope_kvwrite_mrope);
         shim.release(&self.p_argmax_bf16);
 
         shim.release(&self.lib);
@@ -417,8 +477,8 @@ pub export fn qwen3_omni_native_create(desc_opt: ?*const Qwen3OmniModelDesc) cal
         return null;
     }
 
-    const dev = mtl.dmlx_mtl_create_default_device() orelse return null;
-    const queue = mtl.dmlx_mtl_create_queue(dev) orelse {
+    const dev = (if (desc.shared_dev) |sd| shim.retain(sd) else mtl.dmlx_mtl_create_default_device()) orelse return null;
+    const queue = (if (desc.shared_queue) |sq| shim.retain(sq) else mtl.dmlx_mtl_create_queue(dev)) orelse {
         mtl.dmlx_mtl_release(dev);
         return null;
     };
@@ -472,6 +532,8 @@ pub export fn qwen3_omni_native_create(desc_opt: ?*const Qwen3OmniModelDesc) cal
     eng.p_moe_down_prefill = shim.makePso(dev, lib, "omni_moe_down_prefill", "qwen3_omni");
     eng.p_moe_reduce_add_prefill = shim.makePso(dev, lib, "omni_moe_reduce_add_prefill", "qwen3_omni");
     eng.p_add_bf16_inplace = shim.makePso(dev, lib, "omni_add_bf16_inplace", "qwen3_omni");
+    eng.p_copy_bf16 = shim.makePso(dev, lib, "omni_copy_bf16", "qwen3_omni");
+    eng.p_qk_norm_rope_kvwrite_mrope = shim.makePso(dev, lib, "omni_qk_norm_rope_kvwrite_mrope", "qwen3_omni");
     eng.p_argmax_bf16 = shim.makePso(dev, lib, "omni_argmax_bf16", "qwen3_omni");
 
     if (eng.p_embed_q4 == null or eng.p_rmsnorm == null or eng.p_q4_gemv == null or
@@ -495,6 +557,7 @@ pub export fn qwen3_omni_native_create(desc_opt: ?*const Qwen3OmniModelDesc) cal
     eng.final_norm = vc.wrapPtr(dev, desc.final_norm.ptr, desc.final_norm.nbytes, &res);
     eng.lm_head = wrapOmniQ4(dev, desc.lm_head, &res);
 
+    const exp_res: ?*vc.ResidencyList = if (desc.unpin_routed_experts != 0) null else &res;
     const nl: usize = @intCast(desc.num_layers);
     for (0..nl) |i| {
         const ld = &desc.layers[i];
@@ -506,8 +569,8 @@ pub export fn qwen3_omni_native_create(desc_opt: ?*const Qwen3OmniModelDesc) cal
         ml.qkv_proj = wrapOmniQ4(dev, ld.qkv_proj, &res);
         ml.o_proj = wrapOmniQ4(dev, ld.o_proj, &res);
         ml.router = wrapOmniQ4(dev, ld.router, &res);
-        ml.sw_gate_up = wrapOmniQ4(dev, ld.sw_gate_up, &res);
-        ml.sw_down = wrapOmniQ4(dev, ld.sw_down, &res);
+        ml.sw_gate_up = wrapOmniQ4(dev, ld.sw_gate_up, exp_res);
+        ml.sw_down = wrapOmniQ4(dev, ld.sw_down, exp_res);
     }
 
     const vocab_u: usize = @intCast(desc.vocab_size);
@@ -596,12 +659,13 @@ fn omniDecodeStepImpl(
     pos: i32,
     rope_pos: i32,
     sync_prefill_kv: i32,
+    bypass_q8: bool,
     kv_views: [*]const Qwen3OmniKvView,
     out_logits_bf16: ?*anyopaque,
     out_token_id: ?*u32,
 ) c_int {
     if ((out_logits_bf16 == null and out_token_id == null) or pos < 0) return -1;
-    if (eng.kv_q8.enabled and pos + 1 > eng.kv_q8.kv_cap) {
+    if (!bypass_q8 and eng.kv_q8.enabled and pos + 1 > eng.kv_q8.kv_cap) {
         _ = eng.kv_q8.ensureCapacity(eng.dev.?, pos + 1, eng.rset);
     }
 
@@ -653,7 +717,7 @@ fn omniDecodeStepImpl(
         ec.setBytes(enc, &add0, @sizeOf(u32), 7);
         mtl.dmlx_mtl_enc_dispatch_tg(enc, 640, 1, 1, 128, 1, 1);
 
-        if (eng.kv_q8.enabled and pos < eng.kv_q8.kv_cap) {
+        if (!bypass_q8 and eng.kv_q8.enabled and pos < eng.kv_q8.kv_cap) {
             const q8_cap: u32 = @intCast(eng.kv_q8.kv_cap);
             const q8l = &eng.kv_q8.layers[i];
             _ = eng.kv_q8.syncLayer(
@@ -871,29 +935,49 @@ fn omniDecodeStepImpl(
 }
 
 pub export fn qwen3_omni_native_decode_step(
-    eng: *Qwen3OmniNativeEngine,
+    eng: ?*Qwen3OmniNativeEngine,
     token_id: u32,
     pos: i32,
     rope_pos: i32,
     sync_prefill_kv: i32,
-    kv_views: [*]const Qwen3OmniKvView,
-    out_logits_bf16: *anyopaque,
+    kv_views_opt: ?[*]const Qwen3OmniKvView,
+    out_logits_bf16_opt: ?*anyopaque,
 ) callconv(.c) c_int {
     const impl = asThinker(eng) orelse return -1;
-    return omniDecodeStepImpl(impl, token_id, pos, rope_pos, sync_prefill_kv, kv_views, out_logits_bf16, null);
+    const kv_views = kv_views_opt orelse return -1;
+    const out_logits_bf16 = out_logits_bf16_opt orelse return -1;
+    return omniDecodeStepImpl(impl, token_id, pos, rope_pos, sync_prefill_kv, false, kv_views, out_logits_bf16, null);
 }
 
 pub export fn qwen3_omni_native_decode_step_argmax(
-    eng: *Qwen3OmniNativeEngine,
+    eng: ?*Qwen3OmniNativeEngine,
     token_id: u32,
     pos: i32,
     rope_pos: i32,
     sync_prefill_kv: i32,
-    kv_views: [*]const Qwen3OmniKvView,
-    out_token_id: *u32,
+    kv_views_opt: ?[*]const Qwen3OmniKvView,
+    out_token_id_opt: ?*u32,
 ) callconv(.c) c_int {
     const impl = asThinker(eng) orelse return -1;
-    return omniDecodeStepImpl(impl, token_id, pos, rope_pos, sync_prefill_kv, kv_views, null, out_token_id);
+    const kv_views = kv_views_opt orelse return -1;
+    const out_token_id = out_token_id_opt orelse return -1;
+    return omniDecodeStepImpl(impl, token_id, pos, rope_pos, sync_prefill_kv, false, kv_views, null, out_token_id);
+}
+
+/// BF16-KV single-token decode for isolated sessions (e.g. `/v1/realtime`).
+/// Reads and writes directly in `kv_views` BF16 slabs without touching HTTP `kv_q8`.
+pub export fn qwen3_omni_native_decode_step_bf16(
+    eng: ?*Qwen3OmniNativeEngine,
+    token_id: u32,
+    pos: i32,
+    rope_pos: i32,
+    kv_views_opt: ?[*]const Qwen3OmniKvView,
+    out_logits_bf16: ?*anyopaque,
+    out_token_id: ?*u32,
+) callconv(.c) c_int {
+    const impl = asThinker(eng) orelse return -1;
+    const kv_views = kv_views_opt orelse return -1;
+    return omniDecodeStepImpl(impl, token_id, pos, rope_pos, 0, true, kv_views, out_logits_bf16, out_token_id);
 }
 
 fn ensureOmniBatchQ8(eng: *ThinkerImpl, B: u32, needed_cap: u32) bool {
@@ -939,17 +1023,23 @@ fn ensureOmniBatchQ8(eng: *ThinkerImpl, B: u32, needed_cap: u32) bool {
 }
 
 pub export fn qwen3_omni_native_decode_batch(
-    eng_raw: *Qwen3OmniNativeEngine,
+    eng_raw: ?*Qwen3OmniNativeEngine,
     batch_size: i32,
-    token_ids: [*]const u32,
-    write_positions: [*]const i32,
-    kv_starts: [*]const i32,
-    rope_positions: [*]const i32,
+    token_ids_opt: ?[*]const u32,
+    write_positions_opt: ?[*]const i32,
+    kv_starts_opt: ?[*]const i32,
+    rope_positions_opt: ?[*]const i32,
     sync_prefill_kv: i32,
-    kv_views: [*]const Qwen3OmniKvView,
-    out_logits_bf16: *anyopaque,
+    kv_views_opt: ?[*]const Qwen3OmniKvView,
+    out_logits_bf16_opt: ?*anyopaque,
 ) callconv(.c) c_int {
     const eng = asThinker(eng_raw) orelse return -1;
+    const token_ids = token_ids_opt orelse return -1;
+    const write_positions = write_positions_opt orelse return -1;
+    const kv_starts = kv_starts_opt orelse return -1;
+    const rope_positions = rope_positions_opt orelse return -1;
+    const kv_views = kv_views_opt orelse return -1;
+    const out_logits_bf16 = out_logits_bf16_opt orelse return -1;
     if (batch_size < 1 or batch_size > @as(i32, OMNI_MAX_BATCH)) return -1;
     if (batch_size == 1 and kv_starts[0] == 0) {
         return qwen3_omni_native_decode_step(
@@ -1217,16 +1307,18 @@ fn ensureOmniPrefillScratch(eng: *ThinkerImpl, needed_S: u32) c_int {
 }
 
 pub export fn qwen3_omni_native_prefill_chunk(
-    eng_raw: *Qwen3OmniNativeEngine,
+    eng_raw: ?*Qwen3OmniNativeEngine,
     S: i32,
-    token_ids: [*]const u32,
+    token_ids_opt: ?[*]const u32,
     start_pos: i32,
     compute_last_logits: i32,
-    kv_views: [*]const Qwen3OmniKvView,
+    kv_views_opt: ?[*]const Qwen3OmniKvView,
     out_last_token_id: ?*u32,
     out_last_logits_bf16: ?*anyopaque,
 ) callconv(.c) c_int {
     const eng = asThinker(eng_raw) orelse return -1;
+    const token_ids = token_ids_opt orelse return -1;
+    const kv_views = kv_views_opt orelse return -1;
     if (start_pos < 0 or S < 1 or S > @as(i32, OMNI_MAX_PREFILL)) return -1;
     if (eng.num_layers > 0 and (kv_views[0].kv_cap <= 0 or start_pos + S > kv_views[0].kv_cap)) return -1;
     if (compute_last_logits == 2 and S > @as(i32, OMNI_MAX_BATCH)) return -1;
@@ -1540,6 +1632,398 @@ pub export fn qwen3_omni_native_prefill_chunk(
     return 0;
 }
 
+fn ensureOmniPrefillSharedScratch(eng: *ThinkerImpl, needed_S: u32) c_int {
+    if (eng.pf_shared_cap >= needed_S and eng.pf_io_shared != null) return 0;
+    if (eng.pf_shared_cap > 0) vc.drainQueue(eng.queue);
+    var cap: u32 = if (eng.pf_shared_cap > 0) eng.pf_shared_cap else 64;
+    while (cap < needed_S) cap *= 2;
+    if (cap > OMNI_MAX_PREFILL) cap = @intCast(OMNI_MAX_PREFILL);
+    eng.releasePrefillSharedScratch();
+
+    const dev = eng.dev orelse return -4;
+    const cu: usize = cap;
+    eng.pf_io_shared = shim.allocBuf(dev, cu * 2048 * 2, false);
+    for (0..3) |i| {
+        eng.pf_ds_shared[i] = shim.allocBuf(dev, cu * 2048 * 2, false);
+    }
+    eng.pf_mrope_cos = shim.allocBuf(dev, cu * 64 * @sizeOf(f32), false);
+    eng.pf_mrope_sin = shim.allocBuf(dev, cu * 64 * @sizeOf(f32), false);
+
+    if (eng.pf_io_shared == null or eng.pf_ds_shared[0] == null or eng.pf_ds_shared[1] == null or
+        eng.pf_ds_shared[2] == null or eng.pf_mrope_cos == null or eng.pf_mrope_sin == null)
+    {
+        eng.releasePrefillSharedScratch();
+        return -4;
+    }
+    eng.pf_shared_cap = cap;
+    return 0;
+}
+
+/// Multimodal prefill chunk accepting pre-spliced BF16 embeddings `[S, 2048]`,
+/// optional 3D MRoPE `[S, 64]` cos/sin tables, optional 3-layer DeepStack residual
+/// spans, and optional layer-N hidden-state tap (e.g. layer 24 for Talker).
+/// Writes directly into caller-owned BF16 `kv_views` without touching HTTP `kv_q8`.
+pub export fn qwen3_omni_native_prefill_embeds(
+    eng_raw: ?*Qwen3OmniNativeEngine,
+    desc_opt: ?*const Qwen3OmniPrefillEmbedsDesc,
+) callconv(.c) c_int {
+    const eng = asThinker(eng_raw) orelse return -1;
+    const desc = desc_opt orelse return -1;
+    const S = desc.S;
+    if (desc.start_pos < 0 or S < 1 or S > @as(i32, OMNI_MAX_PREFILL)) return -1;
+    if (eng.num_layers > 0 and (desc.kv_views[0].kv_cap <= 0 or desc.start_pos + S > desc.kv_views[0].kv_cap)) return -1;
+    if (desc.tap_layer >= eng.num_layers) return -1;
+    if (desc.tap_layer >= 0 and desc.out_tapped_bf16 == null) return -1;
+    if (eng.p_qk_norm_rope_kvwrite_causal == null or eng.p_gqa_causal_attn == null or
+        eng.p_copy_bf16 == null or eng.p_add_bf16_inplace == null)
+    {
+        return -2;
+    }
+    const use_mrope = (desc.mrope_cos != null and desc.mrope_sin != null);
+    if (use_mrope and eng.p_qk_norm_rope_kvwrite_mrope == null) return -2;
+
+    const B: u32 = @intCast(S);
+    const bu: usize = @intCast(S);
+    if (ensureOmniPrefillScratch(eng, B) != 0) return -4;
+    if (ensureOmniPrefillSharedScratch(eng, B) != 0) return -4;
+
+    vc.copyToBuf(eng.pf_io_shared, 0, std.mem.sliceAsBytes(desc.in_embeds_bf16[0 .. bu * 2048]));
+
+    const pos_dst = vc.bufPtr(i32, eng.pf_pos);
+    const rope_dst = vc.bufPtr(i32, eng.pf_rope);
+    for (0..bu) |bi| {
+        pos_dst[bi] = desc.start_pos + @as(i32, @intCast(bi));
+        rope_dst[bi] = desc.rope_pos_start + @as(i32, @intCast(bi));
+    }
+    if (use_mrope) {
+        vc.copyToBuf(eng.pf_mrope_cos, 0, std.mem.sliceAsBytes(desc.mrope_cos.?[0 .. bu * 64]));
+        vc.copyToBuf(eng.pf_mrope_sin, 0, std.mem.sliceAsBytes(desc.mrope_sin.?[0 .. bu * 64]));
+    }
+
+    const n_spans: usize = if (desc.ds_spans != null and desc.num_ds_spans > 0) @intCast(desc.num_ds_spans) else 0;
+    if (n_spans > 0) {
+        const spans = desc.ds_spans.?[0..n_spans];
+        for (spans) |sp| {
+            if (sp.len == 0 or sp.local_start + sp.len > B) return -1;
+            const byte_off: usize = @as(usize, sp.local_start) * 2048 * 2;
+            const n_elems: usize = @as(usize, sp.len) * 2048;
+            for (0..3) |di| {
+                if (sp.embeds_bf16[di]) |ptr| {
+                    vc.copyToBuf(eng.pf_ds_shared[di], byte_off, std.mem.sliceAsBytes(ptr[0..n_elems]));
+                }
+            }
+        }
+    }
+
+    const cb = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 0) orelse return -2;
+    defer mtl.dmlx_mtl_release(cb);
+    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -3;
+    defer mtl.dmlx_mtl_release(enc);
+
+    var ec = shim.EncoderCache{};
+
+    const copy_count4: u32 = B * 512;
+    ec.setPso(enc, eng.p_copy_bf16);
+    ec.setBuf(enc, eng.pf_io_shared, 0, 0);
+    ec.setBuf(enc, eng.pf_h, 0, 1);
+    ec.setBytes(enc, &copy_count4, @sizeOf(u32), 2);
+    mtl.dmlx_mtl_enc_dispatch_tg(enc, (copy_count4 + 255) / 256, 1, 1, 256, 1, 1);
+
+    const b_tiles: u32 = (B + 7) / 8;
+    const eps: f32 = eng.rms_norm_eps;
+    const rope_theta: f32 = eng.rope_theta;
+    const qkv_prm = [4]u32{ 2048, 5120, 0, B };
+    const o_prm = [4]u32{ 4096, 2048, 1, B };
+    const use_gemm64 = (B >= 16 and eng.prefill_gemm != null and rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0);
+    const use_attn_mma = (B >= 16 and eng.prefill_attn != null);
+    const use_moe_mma = (B >= 16 and eng.p_moe_pack_prefill != null and
+        eng.p_moe_gu_swiglu_prefill != null and eng.p_moe_down_prefill != null and
+        eng.p_moe_reduce_add_prefill != null);
+
+    const nl: usize = @intCast(eng.num_layers);
+    for (0..nl) |i| {
+        const ml = &eng.layers[i];
+        const kv = &desc.kv_views[i];
+        const k_sl = eng.kv_k_cache[i].wrap(eng.dev.?, kv.k_slab_ptr, kv.slab_nbytes);
+        const v_sl = eng.kv_v_cache[i].wrap(eng.dev.?, kv.v_slab_ptr, kv.slab_nbytes);
+        const kv_cap: u32 = @intCast(kv.kv_cap);
+
+        ec.setPso(enc, eng.p_rmsnorm_batch);
+        ec.setBuf(enc, eng.pf_h, 0, 0);
+        ec.setBuf(enc, ml.input_ln.buf, ml.input_ln.offset, 1);
+        ec.setBuf(enc, eng.pf_normed, 0, 2);
+        ec.setBytes(enc, &eps, @sizeOf(f32), 3);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, B, 1, 256, 1, 1);
+
+        if (use_gemm64) {
+            _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64(
+                eng.prefill_gemm,
+                enc,
+                eng.pf_normed,
+                0,
+                ml.qkv_proj.w.buf,
+                ml.qkv_proj.w.offset,
+                ml.qkv_proj.scales.buf,
+                ml.qkv_proj.scales.offset,
+                ml.qkv_proj.biases.buf,
+                ml.qkv_proj.biases.offset,
+                eng.pf_qkv,
+                0,
+                B,
+                5120,
+                2048,
+                0,
+            );
+            ec.reset();
+        } else {
+            ec.setPso(enc, eng.p_q4_gemv_batch);
+            ec.setBuf(enc, eng.pf_normed, 0, 0);
+            vc.ecSetQ4(enc, &ec, &ml.qkv_proj, 1);
+            ec.setBuf(enc, eng.pf_qkv, 0, 4);
+            ec.setBytes(enc, &qkv_prm, @sizeOf(@TypeOf(qkv_prm)), 5);
+            mtl.dmlx_mtl_enc_dispatch_tg(enc, 640, b_tiles, 1, 128, 1, 1);
+        }
+
+        if (use_mrope) {
+            ec.setPso(enc, eng.p_qk_norm_rope_kvwrite_mrope);
+            ec.setBuf(enc, eng.pf_qkv, 0, 0);
+            ec.setBuf(enc, ml.q_norm.buf, ml.q_norm.offset, 1);
+            ec.setBuf(enc, ml.k_norm.buf, ml.k_norm.offset, 2);
+            ec.setBuf(enc, eng.pf_q_rope, 0, 3);
+            ec.setBuf(enc, k_sl.buf, k_sl.offset, 4);
+            ec.setBuf(enc, v_sl.buf, v_sl.offset, 5);
+            ec.setBuf(enc, eng.pf_pos, 0, 6);
+            ec.setBuf(enc, eng.pf_mrope_cos, 0, 7);
+            ec.setBuf(enc, eng.pf_mrope_sin, 0, 8);
+            ec.setBytes(enc, &kv_cap, @sizeOf(u32), 9);
+            ec.setBytes(enc, &eps, @sizeOf(f32), 10);
+            mtl.dmlx_mtl_enc_dispatch_tg(enc, 36, B, 1, 128, 1, 1);
+        } else {
+            ec.setPso(enc, eng.p_qk_norm_rope_kvwrite_causal);
+            ec.setBuf(enc, eng.pf_qkv, 0, 0);
+            ec.setBuf(enc, ml.q_norm.buf, ml.q_norm.offset, 1);
+            ec.setBuf(enc, ml.k_norm.buf, ml.k_norm.offset, 2);
+            ec.setBuf(enc, eng.pf_q_rope, 0, 3);
+            ec.setBuf(enc, k_sl.buf, k_sl.offset, 4);
+            ec.setBuf(enc, v_sl.buf, v_sl.offset, 5);
+            ec.setBuf(enc, eng.pf_pos, 0, 6);
+            ec.setBuf(enc, eng.pf_rope, 0, 7);
+            ec.setBytes(enc, &kv_cap, @sizeOf(u32), 8);
+            ec.setBytes(enc, &rope_theta, @sizeOf(f32), 9);
+            ec.setBytes(enc, &eps, @sizeOf(f32), 10);
+            mtl.dmlx_mtl_enc_dispatch_tg(enc, 36, B, 1, 128, 1, 1);
+        }
+
+        if (desc.compute_last_logits == 0 and i + 1 == nl and desc.tap_layer != @as(i32, @intCast(i))) break;
+
+        if (use_attn_mma) {
+            const ad = prefill_attn_mod.c_api.DmlxPrefillAttnDesc{
+                .q_buf = eng.pf_q_rope,
+                .q_off = 0,
+                .k_slab = k_sl.buf,
+                .k_off = k_sl.offset,
+                .v_slab = v_sl.buf,
+                .v_off = v_sl.offset,
+                .out_buf = eng.pf_attn_out,
+                .out_off = 0,
+                .S = B,
+                .old_kv_len = @intCast(desc.start_pos),
+                .kv_cap = kv_cap,
+                .n_heads = 32,
+                .n_kv_heads = 4,
+                .head_dim = 128,
+            };
+            if (prefill_attn_mod.dmlx_prefill_attn_encode(eng.prefill_attn, enc, &ad) != 0) {
+                mtl.dmlx_mtl_enc_end(enc);
+                return -1;
+            }
+            ec.reset();
+        } else {
+            ec.setPso(enc, eng.p_gqa_causal_attn);
+            ec.setBuf(enc, eng.pf_q_rope, 0, 0);
+            ec.setBuf(enc, k_sl.buf, k_sl.offset, 1);
+            ec.setBuf(enc, v_sl.buf, v_sl.offset, 2);
+            ec.setBuf(enc, eng.pf_attn_out, 0, 3);
+            ec.setBuf(enc, eng.pf_pos, 0, 4);
+            ec.setBytes(enc, &kv_cap, @sizeOf(u32), 5);
+            mtl.dmlx_mtl_enc_dispatch_tg(enc, 32, B, 1, 128, 1, 1);
+        }
+
+        if (use_gemm64) {
+            _ = prefill_gemm_mod.dmlx_prefill_gemm_encode_q4_g64(
+                eng.prefill_gemm,
+                enc,
+                eng.pf_attn_out,
+                0,
+                ml.o_proj.w.buf,
+                ml.o_proj.w.offset,
+                ml.o_proj.scales.buf,
+                ml.o_proj.scales.offset,
+                ml.o_proj.biases.buf,
+                ml.o_proj.biases.offset,
+                eng.pf_normed,
+                0,
+                B,
+                2048,
+                4096,
+                0,
+            );
+            ec.reset();
+            const count4: u32 = B * 512;
+            ec.setPso(enc, eng.p_add_bf16_inplace);
+            ec.setBuf(enc, eng.pf_h, 0, 0);
+            ec.setBuf(enc, eng.pf_normed, 0, 1);
+            ec.setBytes(enc, &count4, @sizeOf(u32), 2);
+            mtl.dmlx_mtl_enc_dispatch_tg(enc, (count4 + 255) / 256, 1, 1, 256, 1, 1);
+        } else {
+            ec.setPso(enc, eng.p_q4_gemv_batch);
+            ec.setBuf(enc, eng.pf_attn_out, 0, 0);
+            vc.ecSetQ4(enc, &ec, &ml.o_proj, 1);
+            ec.setBuf(enc, eng.pf_h, 0, 4);
+            ec.setBytes(enc, &o_prm, @sizeOf(@TypeOf(o_prm)), 5);
+            mtl.dmlx_mtl_enc_dispatch_tg(enc, 256, b_tiles, 1, 128, 1, 1);
+        }
+
+        ec.setPso(enc, eng.p_rmsnorm_router_q4_topk8_batch);
+        ec.setBuf(enc, eng.pf_h, 0, 0);
+        ec.setBuf(enc, ml.post_ln.buf, ml.post_ln.offset, 1);
+        ec.setBuf(enc, eng.pf_normed, 0, 2);
+        vc.ecSetQ4(enc, &ec, &ml.router, 3);
+        ec.setBuf(enc, eng.pf_top_idx, 0, 6);
+        ec.setBuf(enc, eng.pf_top_w, 0, 7);
+        ec.setBytes(enc, &eps, @sizeOf(f32), 8);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, B, 1, 256, 1, 1);
+
+        if (use_moe_mma) {
+            ec.setPso(enc, eng.p_moe_pack_prefill);
+            ec.setBuf(enc, eng.pf_top_idx, 0, 0);
+            ec.setBuf(enc, eng.pf_work_exp, 0, 1);
+            ec.setBuf(enc, eng.pf_work_off, 0, 2);
+            ec.setBuf(enc, eng.pf_work_cnt, 0, 3);
+            ec.setBuf(enc, eng.pf_pairs, 0, 4);
+            ec.setBuf(enc, eng.pf_indirect, 0, 5);
+            ec.setBytes(enc, &B, @sizeOf(u32), 6);
+            mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 1, 1, 256, 1, 1);
+
+            ec.setPso(enc, eng.p_moe_gu_swiglu_prefill);
+            ec.setBuf(enc, eng.pf_normed, 0, 0);
+            ec.setBuf(enc, eng.pf_work_exp, 0, 1);
+            ec.setBuf(enc, eng.pf_work_off, 0, 2);
+            ec.setBuf(enc, eng.pf_work_cnt, 0, 3);
+            ec.setBuf(enc, eng.pf_pairs, 0, 4);
+            vc.ecSetQ4(enc, &ec, &ml.sw_gate_up, 5);
+            ec.setBuf(enc, eng.pf_moe_mid, 0, 8);
+            mtl.dmlx_mtl_enc_dispatch_indirect(enc, eng.pf_indirect, 0, 128, 1, 1);
+
+            ec.setPso(enc, eng.p_moe_down_prefill);
+            ec.setBuf(enc, eng.pf_moe_mid, 0, 0);
+            ec.setBuf(enc, eng.pf_work_exp, 0, 1);
+            ec.setBuf(enc, eng.pf_work_off, 0, 2);
+            ec.setBuf(enc, eng.pf_work_cnt, 0, 3);
+            ec.setBuf(enc, eng.pf_pairs, 0, 4);
+            vc.ecSetQ4(enc, &ec, &ml.sw_down, 5);
+            ec.setBuf(enc, eng.pf_moe_pair_out, 0, 8);
+            mtl.dmlx_mtl_enc_dispatch_indirect(enc, eng.pf_indirect, 3 * @sizeOf(u32), 128, 1, 1);
+
+            ec.setPso(enc, eng.p_moe_reduce_add_prefill);
+            ec.setBuf(enc, eng.pf_moe_pair_out, 0, 0);
+            ec.setBuf(enc, eng.pf_top_w, 0, 1);
+            ec.setBuf(enc, eng.pf_h, 0, 2);
+            mtl.dmlx_mtl_enc_dispatch_tg(enc, 2, B, 1, 256, 1, 1);
+        } else {
+            ec.setPso(enc, eng.p_moe_gu_swiglu_q4_batch);
+            ec.setBuf(enc, eng.pf_normed, 0, 0);
+            ec.setBuf(enc, eng.pf_top_idx, 0, 1);
+            vc.ecSetQ4(enc, &ec, &ml.sw_gate_up, 2);
+            ec.setBuf(enc, eng.pf_moe_mid, 0, 5);
+            mtl.dmlx_mtl_enc_dispatch_tg(enc, 96, 8, B, 128, 1, 1);
+
+            ec.setPso(enc, eng.p_moe_down_combine_q4_batch);
+            ec.setBuf(enc, eng.pf_moe_mid, 0, 0);
+            ec.setBuf(enc, eng.pf_top_idx, 0, 1);
+            ec.setBuf(enc, eng.pf_top_w, 0, 2);
+            vc.ecSetQ4(enc, &ec, &ml.sw_down, 3);
+            ec.setBuf(enc, eng.pf_h, 0, 6);
+            mtl.dmlx_mtl_enc_dispatch_tg(enc, 256, B, 1, 128, 1, 1);
+        }
+
+        // Inject DeepStack visual residuals after Thinker layers 0, 1, 2.
+        if (i < 3 and n_spans > 0) {
+            const spans = desc.ds_spans.?[0..n_spans];
+            for (spans) |sp| {
+                if (sp.embeds_bf16[i] == null or sp.len == 0) continue;
+                const byte_off: usize = @as(usize, sp.local_start) * 2048 * 2;
+                const ds_count4: u32 = sp.len * 512;
+                ec.setPso(enc, eng.p_add_bf16_inplace);
+                ec.setBuf(enc, eng.pf_h, byte_off, 0);
+                ec.setBuf(enc, eng.pf_ds_shared[i], byte_off, 1);
+                ec.setBytes(enc, &ds_count4, @sizeOf(u32), 2);
+                mtl.dmlx_mtl_enc_dispatch_tg(enc, (ds_count4 + 255) / 256, 1, 1, 256, 1, 1);
+            }
+        }
+
+        // Tap post-layer residual stream for Talker conditioning (e.g. layer 24).
+        if (desc.tap_layer == @as(i32, @intCast(i))) {
+            ec.setPso(enc, eng.p_copy_bf16);
+            ec.setBuf(enc, eng.pf_h, 0, 0);
+            ec.setBuf(enc, eng.pf_io_shared, 0, 1);
+            ec.setBytes(enc, &copy_count4, @sizeOf(u32), 2);
+            mtl.dmlx_mtl_enc_dispatch_tg(enc, (copy_count4 + 255) / 256, 1, 1, 256, 1, 1);
+        }
+    }
+
+    if (desc.compute_last_logits != 0) {
+        const last_h_off: usize = @as(usize, B - 1) * 2048 * 2;
+        ec.setPso(enc, eng.p_rmsnorm);
+        ec.setBuf(enc, eng.pf_h, last_h_off, 0);
+        ec.setBuf(enc, eng.final_norm.buf, eng.final_norm.offset, 1);
+        ec.setBuf(enc, eng.pf_normed, 0, 2);
+        ec.setBytes(enc, &eps, @sizeOf(f32), 3);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 1, 1, 256, 1, 1);
+
+        const k2048: u32 = 2048;
+        const n_vocab: u32 = @intCast(eng.vocab_size);
+        const add0: u32 = 0;
+        const vocab_tgs: u32 = (n_vocab + 7) / 8;
+        ec.setPso(enc, eng.p_q4_gemv);
+        ec.setBuf(enc, eng.pf_normed, 0, 0);
+        vc.ecSetQ4(enc, &ec, &eng.lm_head, 1);
+        ec.setBuf(enc, eng.b_logits, 0, 4);
+        ec.setBytes(enc, &k2048, @sizeOf(u32), 5);
+        ec.setBytes(enc, &n_vocab, @sizeOf(u32), 6);
+        ec.setBytes(enc, &add0, @sizeOf(u32), 7);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc, vocab_tgs, 1, 1, 128, 1, 1);
+
+        if (desc.out_last_token_id != null and eng.p_argmax_bf16 != null) {
+            ec.setPso(enc, eng.p_argmax_bf16);
+            ec.setBuf(enc, eng.b_logits, 0, 0);
+            ec.setBuf(enc, eng.b_argmax_tok, 0, 1);
+            ec.setBytes(enc, &n_vocab, @sizeOf(u32), 2);
+            mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 1, 1, 256, 1, 1);
+        }
+    }
+
+    mtl.dmlx_mtl_enc_end(enc);
+    const rc = mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "qwen3_omni_prefill_embeds");
+    if (rc != 0) return rc;
+
+    if (desc.tap_layer >= 0) {
+        if (desc.out_tapped_bf16) |dst_tap| {
+            vc.copyFromBuf(std.mem.sliceAsBytes(dst_tap[0 .. bu * 2048]), eng.pf_io_shared, 0);
+        }
+    }
+    if (desc.compute_last_logits != 0) {
+        if (desc.out_last_logits_bf16) |dst| {
+            const bytes: usize = @as(usize, @intCast(eng.vocab_size)) * 2;
+            vc.copyFromBuf(@as([*]u8, @ptrCast(dst))[0..bytes], eng.b_logits, 0);
+        }
+        if (desc.out_last_token_id) |dst_tok| {
+            dst_tok.* = vc.bufConstPtr(u32, eng.b_argmax_tok)[0];
+        }
+    }
+    return 0;
+}
+
 // ===========================================================================
 // Talker 20-layer Single-CB Native Metal Decode Engine
 // ===========================================================================
@@ -1574,6 +2058,22 @@ const TalkerLayerMetal = struct {
     }
 };
 
+const TalkerResizeMlpMetal = struct {
+    fc1: vc.Q4Buf = .{},
+    fc1_bias: vc.BufSlice = .{},
+    fc2: vc.Q4Buf = .{},
+    fc2_bias: vc.BufSlice = .{},
+    valid: bool = false,
+
+    fn deinit(self: *TalkerResizeMlpMetal) void {
+        self.fc1.deinit();
+        self.fc1_bias.deinit();
+        self.fc2.deinit();
+        self.fc2_bias.deinit();
+        self.valid = false;
+    }
+};
+
 const TalkerImpl = struct {
     dev: ?*anyopaque = null,
     queue: ?*anyopaque = null,
@@ -1582,12 +2082,21 @@ const TalkerImpl = struct {
 
     p_rmsnorm: ?*anyopaque = null,
     p_q4_gemv: ?*anyopaque = null,
+    p_q4_gemv_batch: ?*anyopaque = null,
+    p_bias_act_bf16: ?*anyopaque = null,
     p_qk_norm_rope_kvwrite: ?*anyopaque = null,
     p_gqa_decode_attn: ?*anyopaque = null,
     p_rmsnorm_router_topk6: ?*anyopaque = null,
     p_moe_gu_swiglu: ?*anyopaque = null,
     p_shared_gu_swiglu: ?*anyopaque = null,
     p_moe_shared_down: ?*anyopaque = null,
+    p_rmsnorm_batch: ?*anyopaque = null,
+    p_qk_norm_rope_kvwrite_causal: ?*anyopaque = null,
+    p_gqa_causal_attn: ?*anyopaque = null,
+    p_rmsnorm_router_topk6_batch: ?*anyopaque = null,
+    p_moe_gu_swiglu_batch: ?*anyopaque = null,
+    p_shared_gu_swiglu_batch: ?*anyopaque = null,
+    p_moe_shared_down_batch: ?*anyopaque = null,
 
     num_layers: i32 = 0,
     vocab_size: i32 = 0,
@@ -1596,6 +2105,8 @@ const TalkerImpl = struct {
 
     final_norm: vc.BufSlice = .{},
     codec_head: vc.Q4Buf = .{},
+    text_proj: TalkerResizeMlpMetal = .{},
+    hidden_proj: TalkerResizeMlpMetal = .{},
     layers: [TALKER_MAX_LAYERS]TalkerLayerMetal = .{TalkerLayerMetal{}} ** TALKER_MAX_LAYERS,
 
     b_h: ?*anyopaque = null,
@@ -1610,12 +2121,52 @@ const TalkerImpl = struct {
     b_sh_mid: ?*anyopaque = null,
     b_logits: ?*anyopaque = null,
 
+    pf_cap: u32 = 0,
+    pf_h: ?*anyopaque = null,
+    pf_normed: ?*anyopaque = null,
+    pf_qkv: ?*anyopaque = null,
+    pf_q_rope: ?*anyopaque = null,
+    pf_attn_out: ?*anyopaque = null,
+    pf_top_idx: ?*anyopaque = null,
+    pf_top_w: ?*anyopaque = null,
+    pf_sh_gate: ?*anyopaque = null,
+    pf_moe_mid: ?*anyopaque = null,
+    pf_sh_mid: ?*anyopaque = null,
+
+    mlp_cap: u32 = 0,
+    mlp_in: ?*anyopaque = null,
+    mlp_mid: ?*anyopaque = null,
+    mlp_out: ?*anyopaque = null,
+
     kv_k_cache: [TALKER_MAX_LAYERS]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** TALKER_MAX_LAYERS,
     kv_v_cache: [TALKER_MAX_LAYERS]vc.CachedBufSlice = .{vc.CachedBufSlice{}} ** TALKER_MAX_LAYERS,
+
+    fn releasePrefillScratch(self: *TalkerImpl) void {
+        self.pf_cap = 0;
+        shim.release(&self.pf_h);
+        shim.release(&self.pf_normed);
+        shim.release(&self.pf_qkv);
+        shim.release(&self.pf_q_rope);
+        shim.release(&self.pf_attn_out);
+        shim.release(&self.pf_top_idx);
+        shim.release(&self.pf_top_w);
+        shim.release(&self.pf_sh_gate);
+        shim.release(&self.pf_moe_mid);
+        shim.release(&self.pf_sh_mid);
+    }
+
+    fn releaseMlpScratch(self: *TalkerImpl) void {
+        self.mlp_cap = 0;
+        shim.release(&self.mlp_in);
+        shim.release(&self.mlp_mid);
+        shim.release(&self.mlp_out);
+    }
 
     fn deinit(self: *TalkerImpl) void {
         vc.drainQueue(self.queue);
         vc.destroyResidency(self.queue, &self.rset);
+        self.releasePrefillScratch();
+        self.releaseMlpScratch();
         shim.release(&self.b_h);
         shim.release(&self.b_normed);
         shim.release(&self.b_qkv);
@@ -1629,6 +2180,8 @@ const TalkerImpl = struct {
         shim.release(&self.b_logits);
         self.final_norm.deinit();
         self.codec_head.deinit();
+        self.text_proj.deinit();
+        self.hidden_proj.deinit();
         const nl: usize = @intCast(@max(self.num_layers, 0));
         for (0..nl) |i| {
             self.layers[i].deinit();
@@ -1637,12 +2190,21 @@ const TalkerImpl = struct {
         }
         shim.release(&self.p_rmsnorm);
         shim.release(&self.p_q4_gemv);
+        shim.release(&self.p_q4_gemv_batch);
+        shim.release(&self.p_bias_act_bf16);
         shim.release(&self.p_qk_norm_rope_kvwrite);
         shim.release(&self.p_gqa_decode_attn);
         shim.release(&self.p_rmsnorm_router_topk6);
         shim.release(&self.p_moe_gu_swiglu);
         shim.release(&self.p_shared_gu_swiglu);
         shim.release(&self.p_moe_shared_down);
+        shim.release(&self.p_rmsnorm_batch);
+        shim.release(&self.p_qk_norm_rope_kvwrite_causal);
+        shim.release(&self.p_gqa_causal_attn);
+        shim.release(&self.p_rmsnorm_router_topk6_batch);
+        shim.release(&self.p_moe_gu_swiglu_batch);
+        shim.release(&self.p_shared_gu_swiglu_batch);
+        shim.release(&self.p_moe_shared_down_batch);
         shim.release(&self.lib);
         shim.release(&self.queue);
         shim.release(&self.dev);
@@ -1663,8 +2225,8 @@ pub export fn qwen3_omni_talker_native_create(desc_opt: ?*const Qwen3OmniTalkerD
         return null;
     }
 
-    const dev = mtl.dmlx_mtl_create_default_device() orelse return null;
-    const queue = mtl.dmlx_mtl_create_queue(dev) orelse {
+    const dev = (if (desc.shared_dev) |sd| shim.retain(sd) else mtl.dmlx_mtl_create_default_device()) orelse return null;
+    const queue = (if (desc.shared_queue) |sq| shim.retain(sq) else mtl.dmlx_mtl_create_queue(dev)) orelse {
         mtl.dmlx_mtl_release(dev);
         return null;
     };
@@ -1692,12 +2254,21 @@ pub export fn qwen3_omni_talker_native_create(desc_opt: ?*const Qwen3OmniTalkerD
 
     eng.p_rmsnorm = shim.makePso(dev, lib, "talker_rmsnorm", "qwen3_omni_talker");
     eng.p_q4_gemv = shim.makePso(dev, lib, "omni_q4_gemv", "qwen3_omni_talker");
+    eng.p_q4_gemv_batch = shim.makePso(dev, lib, "omni_q4_gemv_batch", "qwen3_omni_talker");
+    eng.p_bias_act_bf16 = shim.makePso(dev, lib, "omni_bias_act_bf16", "qwen3_omni_talker");
     eng.p_qk_norm_rope_kvwrite = shim.makePso(dev, lib, "talker_qk_norm_rope_kvwrite", "qwen3_omni_talker");
     eng.p_gqa_decode_attn = shim.makePso(dev, lib, "omni_gqa_decode_attn", "qwen3_omni_talker");
     eng.p_rmsnorm_router_topk6 = shim.makePso(dev, lib, "talker_rmsnorm_router_q4_topk6", "qwen3_omni_talker");
     eng.p_moe_gu_swiglu = shim.makePso(dev, lib, "talker_moe_gu_swiglu_q4", "qwen3_omni_talker");
     eng.p_shared_gu_swiglu = shim.makePso(dev, lib, "talker_shared_gu_swiglu_q4", "qwen3_omni_talker");
     eng.p_moe_shared_down = shim.makePso(dev, lib, "talker_moe_shared_down_combine_q4", "qwen3_omni_talker");
+    eng.p_rmsnorm_batch = shim.makePso(dev, lib, "talker_rmsnorm_batch", "qwen3_omni_talker");
+    eng.p_qk_norm_rope_kvwrite_causal = shim.makePso(dev, lib, "talker_qk_norm_rope_kvwrite_causal", "qwen3_omni_talker");
+    eng.p_gqa_causal_attn = shim.makePso(dev, lib, "talker_gqa_causal_attn", "qwen3_omni_talker");
+    eng.p_rmsnorm_router_topk6_batch = shim.makePso(dev, lib, "talker_rmsnorm_router_q4_topk6_batch", "qwen3_omni_talker");
+    eng.p_moe_gu_swiglu_batch = shim.makePso(dev, lib, "talker_moe_gu_swiglu_q4_batch", "qwen3_omni_talker");
+    eng.p_shared_gu_swiglu_batch = shim.makePso(dev, lib, "talker_shared_gu_swiglu_q4_batch", "qwen3_omni_talker");
+    eng.p_moe_shared_down_batch = shim.makePso(dev, lib, "talker_moe_shared_down_combine_q4_batch", "qwen3_omni_talker");
 
     if (eng.p_rmsnorm == null or eng.p_q4_gemv == null or eng.p_qk_norm_rope_kvwrite == null or
         eng.p_gqa_decode_attn == null or eng.p_rmsnorm_router_topk6 == null or
@@ -1712,7 +2283,26 @@ pub export fn qwen3_omni_talker_native_create(desc_opt: ?*const Qwen3OmniTalkerD
 
     eng.final_norm = vc.wrapPtr(dev, desc.final_norm.ptr, desc.final_norm.nbytes, &res);
     eng.codec_head = wrapOmniQ4(dev, desc.codec_head, &res);
+    if (desc.text_projection.fc1.w.ptr != null and desc.text_projection.fc2.w.ptr != null) {
+        eng.text_proj = .{
+            .fc1 = wrapOmniQ4(dev, desc.text_projection.fc1, &res),
+            .fc1_bias = if (desc.text_projection.fc1_bias.ptr != null) vc.wrapPtr(dev, desc.text_projection.fc1_bias.ptr, desc.text_projection.fc1_bias.nbytes, &res) else .{},
+            .fc2 = wrapOmniQ4(dev, desc.text_projection.fc2, &res),
+            .fc2_bias = if (desc.text_projection.fc2_bias.ptr != null) vc.wrapPtr(dev, desc.text_projection.fc2_bias.ptr, desc.text_projection.fc2_bias.nbytes, &res) else .{},
+            .valid = true,
+        };
+    }
+    if (desc.hidden_projection.fc1.w.ptr != null and desc.hidden_projection.fc2.w.ptr != null) {
+        eng.hidden_proj = .{
+            .fc1 = wrapOmniQ4(dev, desc.hidden_projection.fc1, &res),
+            .fc1_bias = if (desc.hidden_projection.fc1_bias.ptr != null) vc.wrapPtr(dev, desc.hidden_projection.fc1_bias.ptr, desc.hidden_projection.fc1_bias.nbytes, &res) else .{},
+            .fc2 = wrapOmniQ4(dev, desc.hidden_projection.fc2, &res),
+            .fc2_bias = if (desc.hidden_projection.fc2_bias.ptr != null) vc.wrapPtr(dev, desc.hidden_projection.fc2_bias.ptr, desc.hidden_projection.fc2_bias.nbytes, &res) else .{},
+            .valid = true,
+        };
+    }
 
+    const exp_res: ?*vc.ResidencyList = if (desc.unpin_routed_experts != 0) null else &res;
     const nl: usize = @intCast(desc.num_layers);
     for (0..nl) |i| {
         const ld = &desc.layers[i];
@@ -1724,8 +2314,8 @@ pub export fn qwen3_omni_talker_native_create(desc_opt: ?*const Qwen3OmniTalkerD
         ml.qkv_proj = wrapOmniQ4(dev, ld.qkv_proj, &res);
         ml.o_proj = wrapOmniQ4(dev, ld.o_proj, &res);
         ml.router = wrapOmniQ4(dev, ld.router, &res);
-        ml.sw_gate_up = wrapOmniQ4(dev, ld.sw_gate_up, &res);
-        ml.sw_down = wrapOmniQ4(dev, ld.sw_down, &res);
+        ml.sw_gate_up = wrapOmniQ4(dev, ld.sw_gate_up, exp_res);
+        ml.sw_down = wrapOmniQ4(dev, ld.sw_down, exp_res);
         ml.sh_gate_up = wrapOmniQ4(dev, ld.sh_gate_up, &res);
         ml.sh_down = wrapOmniQ4(dev, ld.sh_down, &res);
         ml.sh_expert_gate = wrapOmniQ4(dev, ld.sh_expert_gate, &res);
@@ -1754,14 +2344,18 @@ pub export fn qwen3_omni_talker_native_destroy(eng_opt: ?*Qwen3OmniTalkerNativeE
 }
 
 pub export fn qwen3_omni_talker_native_decode_step(
-    eng_raw: *Qwen3OmniTalkerNativeEngine,
-    in_embed_bf16: *const anyopaque,
+    eng_raw: ?*Qwen3OmniTalkerNativeEngine,
+    in_embed_bf16_opt: ?*const anyopaque,
     pos: i32,
-    kv_views: [*]const Qwen3OmniKvView,
-    out_hidden_bf16: *anyopaque,
-    out_logits_bf16: *anyopaque,
+    kv_views_opt: ?[*]const Qwen3OmniKvView,
+    out_hidden_bf16_opt: ?*anyopaque,
+    out_logits_bf16_opt: ?*anyopaque,
 ) callconv(.c) c_int {
     const eng = asTalker(eng_raw) orelse return -1;
+    const in_embed_bf16 = in_embed_bf16_opt orelse return -1;
+    const kv_views = kv_views_opt orelse return -1;
+    const out_hidden_bf16 = out_hidden_bf16_opt orelse return -1;
+    const out_logits_bf16 = out_logits_bf16_opt orelse return -1;
     if (pos < 0) return -1;
 
     vc.copyToBuf(eng.b_h, 0, @as([*]const u8, @ptrCast(in_embed_bf16))[0 .. 1024 * 2]);
@@ -1901,6 +2495,318 @@ pub export fn qwen3_omni_talker_native_decode_step(
     vc.copyFromBuf(@as([*]u8, @ptrCast(out_hidden_bf16))[0 .. 1024 * 2], eng.b_normed, 0);
     const logit_bytes: usize = @as(usize, @intCast(eng.vocab_size)) * 2;
     vc.copyFromBuf(@as([*]u8, @ptrCast(out_logits_bf16))[0..logit_bytes], eng.b_logits, 0);
+    return 0;
+}
+
+fn ensureTalkerPrefillScratch(eng: *TalkerImpl, needed_S: u32) c_int {
+    if (eng.pf_cap >= needed_S and eng.pf_h != null) return 0;
+    if (eng.pf_cap > 0) vc.drainQueue(eng.queue);
+    var cap: u32 = if (eng.pf_cap > 0) eng.pf_cap else 16;
+    while (cap < needed_S) cap *= 2;
+    if (cap > TALKER_MAX_PREFILL_CHUNK) cap = TALKER_MAX_PREFILL_CHUNK;
+    eng.releasePrefillScratch();
+
+    const dev = eng.dev orelse return -4;
+    const cu: usize = cap;
+    eng.pf_h = shim.allocBuf(dev, cu * 1024 * 2, false);
+    eng.pf_normed = shim.allocBuf(dev, cu * 1024 * 2, true);
+    eng.pf_qkv = shim.allocBuf(dev, cu * 2560 * 2, true);
+    eng.pf_q_rope = shim.allocBuf(dev, cu * 2048 * 2, true);
+    eng.pf_attn_out = shim.allocBuf(dev, cu * 2048 * 2, true);
+    eng.pf_top_idx = shim.allocBuf(dev, cu * 6 * @sizeOf(u32), true);
+    eng.pf_top_w = shim.allocBuf(dev, cu * 6 * @sizeOf(f32), true);
+    eng.pf_sh_gate = shim.allocBuf(dev, cu * @sizeOf(f32), true);
+    eng.pf_moe_mid = shim.allocBuf(dev, cu * 6 * 384 * 2, true);
+    eng.pf_sh_mid = shim.allocBuf(dev, cu * 768 * 2, true);
+
+    if (eng.pf_h == null or eng.pf_normed == null or eng.pf_qkv == null or eng.pf_q_rope == null or
+        eng.pf_attn_out == null or eng.pf_top_idx == null or eng.pf_top_w == null or
+        eng.pf_sh_gate == null or eng.pf_moe_mid == null or eng.pf_sh_mid == null)
+    {
+        eng.releasePrefillScratch();
+        return -4;
+    }
+    eng.pf_cap = cap;
+    return 0;
+}
+
+fn ensureTalkerMlpScratch(eng: *TalkerImpl, needed_S: u32) c_int {
+    if (eng.mlp_cap >= needed_S and eng.mlp_in != null) return 0;
+    if (eng.mlp_cap > 0) vc.drainQueue(eng.queue);
+    var cap: u32 = if (eng.mlp_cap > 0) eng.mlp_cap else 16;
+    while (cap < needed_S) cap *= 2;
+    if (cap > TALKER_MAX_PREFILL_CHUNK) cap = TALKER_MAX_PREFILL_CHUNK;
+    eng.releaseMlpScratch();
+
+    const dev = eng.dev orelse return -4;
+    const cu: usize = cap;
+    eng.mlp_in = shim.allocBuf(dev, cu * 2048 * 2, false);
+    eng.mlp_mid = shim.allocBuf(dev, cu * 2048 * 2, true);
+    eng.mlp_out = shim.allocBuf(dev, cu * 1024 * 2, false);
+    if (eng.mlp_in == null or eng.mlp_mid == null or eng.mlp_out == null) {
+        eng.releaseMlpScratch();
+        return -4;
+    }
+    eng.mlp_cap = cap;
+    return 0;
+}
+
+/// GPU TalkerResizeMlp projection `[S, 2048] -> [S, 1024]` BF16.
+/// `which == 0`: `talker.text_projection`, `which == 1`: `talker.hidden_projection`.
+pub export fn qwen3_omni_talker_native_project(
+    eng_raw: ?*Qwen3OmniTalkerNativeEngine,
+    which: i32,
+    S: i32,
+    in_bf16_opt: ?[*]const u16,
+    out_bf16_opt: ?[*]u16,
+) callconv(.c) c_int {
+    const eng = asTalker(eng_raw) orelse return -1;
+    const in_bf16 = in_bf16_opt orelse return -1;
+    const out_bf16 = out_bf16_opt orelse return -1;
+    if (S < 1) return -1;
+    if (eng.p_q4_gemv_batch == null or eng.p_bias_act_bf16 == null) return -2;
+    const mlp = switch (which) {
+        0 => &eng.text_proj,
+        1 => &eng.hidden_proj,
+        else => return -1,
+    };
+    if (!mlp.valid) return -2;
+
+    const total: usize = @intCast(S);
+    var off: usize = 0;
+    while (off < total) {
+        const chunk_u: usize = @min(@as(usize, TALKER_MAX_PREFILL_CHUNK), total - off);
+        const B: u32 = @intCast(chunk_u);
+        if (ensureTalkerMlpScratch(eng, B) != 0) return -4;
+
+        vc.copyToBuf(eng.mlp_in, 0, std.mem.sliceAsBytes(in_bf16[off * 2048 .. (off + chunk_u) * 2048]));
+
+        const cb = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 0) orelse return -2;
+        defer mtl.dmlx_mtl_release(cb);
+        const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -3;
+        defer mtl.dmlx_mtl_release(enc);
+
+        var ec = shim.EncoderCache{};
+        const b_tiles: u32 = (B + 7) / 8;
+
+        const fc1_prm = [4]u32{ 2048, 2048, 0, B };
+        ec.setPso(enc, eng.p_q4_gemv_batch);
+        ec.setBuf(enc, eng.mlp_in, 0, 0);
+        vc.ecSetQ4(enc, &ec, &mlp.fc1, 1);
+        ec.setBuf(enc, eng.mlp_mid, 0, 4);
+        ec.setBytes(enc, &fc1_prm, @sizeOf(@TypeOf(fc1_prm)), 5);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc, 256, b_tiles, 1, 128, 1, 1);
+
+        const has_b1: u32 = if (mlp.fc1_bias.buf != null) 1 else 0;
+        const act1_prm = [4]u32{ 2048, B, has_b1, 1 };
+        ec.setPso(enc, eng.p_bias_act_bf16);
+        ec.setBuf(enc, eng.mlp_mid, 0, 0);
+        ec.setBuf(enc, if (has_b1 != 0) mlp.fc1_bias.buf else eng.mlp_mid, if (has_b1 != 0) mlp.fc1_bias.offset else 0, 1);
+        ec.setBytes(enc, &act1_prm, @sizeOf(@TypeOf(act1_prm)), 2);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc, 8, B, 1, 256, 1, 1);
+
+        const fc2_prm = [4]u32{ 2048, 1024, 0, B };
+        ec.setPso(enc, eng.p_q4_gemv_batch);
+        ec.setBuf(enc, eng.mlp_mid, 0, 0);
+        vc.ecSetQ4(enc, &ec, &mlp.fc2, 1);
+        ec.setBuf(enc, eng.mlp_out, 0, 4);
+        ec.setBytes(enc, &fc2_prm, @sizeOf(@TypeOf(fc2_prm)), 5);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc, 128, b_tiles, 1, 128, 1, 1);
+
+        if (mlp.fc2_bias.buf != null) {
+            const act2_prm = [4]u32{ 1024, B, 1, 0 };
+            ec.setPso(enc, eng.p_bias_act_bf16);
+            ec.setBuf(enc, eng.mlp_out, 0, 0);
+            ec.setBuf(enc, mlp.fc2_bias.buf, mlp.fc2_bias.offset, 1);
+            ec.setBytes(enc, &act2_prm, @sizeOf(@TypeOf(act2_prm)), 2);
+            mtl.dmlx_mtl_enc_dispatch_tg(enc, 4, B, 1, 256, 1, 1);
+        }
+
+        mtl.dmlx_mtl_enc_end(enc);
+        const rc = mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "qwen3_omni_talker_project");
+        if (rc != 0) return rc;
+
+        vc.copyFromBuf(std.mem.sliceAsBytes(out_bf16[off * 1024 .. (off + chunk_u) * 1024]), eng.mlp_out, 0);
+        off += chunk_u;
+    }
+    return 0;
+}
+
+/// Single-CB causal prefill chunk (`1..64` tokens) for Talker 20-layer MoE+Shared.
+pub export fn qwen3_omni_talker_native_prefill_chunk(
+    eng_raw: ?*Qwen3OmniTalkerNativeEngine,
+    S: i32,
+    in_embeds_bf16_opt: ?[*]const u16,
+    start_pos: i32,
+    compute_last: i32,
+    kv_views_opt: ?[*]const Qwen3OmniKvView,
+    out_hidden_bf16: ?*anyopaque,
+    out_logits_bf16: ?*anyopaque,
+) callconv(.c) c_int {
+    const eng = asTalker(eng_raw) orelse return -1;
+    const in_embeds_bf16 = in_embeds_bf16_opt orelse return -1;
+    const kv_views = kv_views_opt orelse return -1;
+    if (start_pos < 0 or S < 1 or S > @as(i32, TALKER_MAX_PREFILL_CHUNK)) return -1;
+    if (eng.num_layers > 0 and (kv_views[0].kv_cap <= 0 or start_pos + S > kv_views[0].kv_cap)) return -1;
+    if (compute_last != 0 and (out_hidden_bf16 == null or out_logits_bf16 == null)) return -1;
+    if (S == 1 and compute_last != 0) {
+        return qwen3_omni_talker_native_decode_step(
+            eng_raw,
+            in_embeds_bf16,
+            start_pos,
+            kv_views,
+            out_hidden_bf16.?,
+            out_logits_bf16.?,
+        );
+    }
+    if (eng.p_q4_gemv_batch == null or eng.p_rmsnorm_batch == null or
+        eng.p_qk_norm_rope_kvwrite_causal == null or eng.p_gqa_causal_attn == null or
+        eng.p_rmsnorm_router_topk6_batch == null or eng.p_moe_gu_swiglu_batch == null or
+        eng.p_shared_gu_swiglu_batch == null or eng.p_moe_shared_down_batch == null)
+    {
+        return -2;
+    }
+
+    const B: u32 = @intCast(S);
+    const bu: usize = @intCast(S);
+    if (ensureTalkerPrefillScratch(eng, B) != 0) return -4;
+    vc.copyToBuf(eng.pf_h, 0, std.mem.sliceAsBytes(in_embeds_bf16[0 .. bu * 1024]));
+
+    const cb = mtl.dmlx_mtl_cmdbuf_create(eng.queue, 0) orelse return -2;
+    defer mtl.dmlx_mtl_release(cb);
+    const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return -3;
+    defer mtl.dmlx_mtl_release(enc);
+
+    var ec = shim.EncoderCache{};
+    const b_tiles: u32 = (B + 7) / 8;
+    const u_start: u32 = @intCast(start_pos);
+    const eps: f32 = eng.rms_norm_eps;
+    const rope_theta: f32 = eng.rope_theta;
+    const qkv_prm = [4]u32{ 1024, 2560, 0, B };
+    const o_prm = [4]u32{ 2048, 1024, 1, B };
+
+    const nl: usize = @intCast(eng.num_layers);
+    for (0..nl) |i| {
+        const ml = &eng.layers[i];
+        const kv = &kv_views[i];
+        const k_sl = eng.kv_k_cache[i].wrap(eng.dev.?, kv.k_slab_ptr, kv.slab_nbytes);
+        const v_sl = eng.kv_v_cache[i].wrap(eng.dev.?, kv.v_slab_ptr, kv.slab_nbytes);
+        const kv_cap: u32 = @intCast(kv.kv_cap);
+
+        ec.setPso(enc, eng.p_rmsnorm_batch);
+        ec.setBuf(enc, eng.pf_h, 0, 0);
+        ec.setBuf(enc, ml.input_ln.buf, ml.input_ln.offset, 1);
+        ec.setBuf(enc, eng.pf_normed, 0, 2);
+        ec.setBytes(enc, &eps, @sizeOf(f32), 3);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, B, 1, 256, 1, 1);
+
+        ec.setPso(enc, eng.p_q4_gemv_batch);
+        ec.setBuf(enc, eng.pf_normed, 0, 0);
+        vc.ecSetQ4(enc, &ec, &ml.qkv_proj, 1);
+        ec.setBuf(enc, eng.pf_qkv, 0, 4);
+        ec.setBytes(enc, &qkv_prm, @sizeOf(@TypeOf(qkv_prm)), 5);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc, 320, b_tiles, 1, 128, 1, 1);
+
+        ec.setPso(enc, eng.p_qk_norm_rope_kvwrite_causal);
+        ec.setBuf(enc, eng.pf_qkv, 0, 0);
+        ec.setBuf(enc, ml.q_norm.buf, ml.q_norm.offset, 1);
+        ec.setBuf(enc, ml.k_norm.buf, ml.k_norm.offset, 2);
+        ec.setBuf(enc, eng.pf_q_rope, 0, 3);
+        ec.setBuf(enc, k_sl.buf, k_sl.offset, 4);
+        ec.setBuf(enc, v_sl.buf, v_sl.offset, 5);
+        ec.setBytes(enc, &u_start, @sizeOf(u32), 6);
+        ec.setBytes(enc, &kv_cap, @sizeOf(u32), 7);
+        ec.setBytes(enc, &rope_theta, @sizeOf(f32), 8);
+        ec.setBytes(enc, &eps, @sizeOf(f32), 9);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc, 18, B, 1, 128, 1, 1);
+
+        if (compute_last == 0 and i + 1 == nl) break;
+
+        ec.setPso(enc, eng.p_gqa_causal_attn);
+        ec.setBuf(enc, eng.pf_q_rope, 0, 0);
+        ec.setBuf(enc, k_sl.buf, k_sl.offset, 1);
+        ec.setBuf(enc, v_sl.buf, v_sl.offset, 2);
+        ec.setBuf(enc, eng.pf_attn_out, 0, 3);
+        ec.setBytes(enc, &u_start, @sizeOf(u32), 4);
+        ec.setBytes(enc, &kv_cap, @sizeOf(u32), 5);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc, 16, B, 1, 128, 1, 1);
+
+        ec.setPso(enc, eng.p_q4_gemv_batch);
+        ec.setBuf(enc, eng.pf_attn_out, 0, 0);
+        vc.ecSetQ4(enc, &ec, &ml.o_proj, 1);
+        ec.setBuf(enc, eng.pf_h, 0, 4);
+        ec.setBytes(enc, &o_prm, @sizeOf(@TypeOf(o_prm)), 5);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc, 128, b_tiles, 1, 128, 1, 1);
+
+        ec.setPso(enc, eng.p_rmsnorm_router_topk6_batch);
+        ec.setBuf(enc, eng.pf_h, 0, 0);
+        ec.setBuf(enc, ml.post_ln.buf, ml.post_ln.offset, 1);
+        ec.setBuf(enc, eng.pf_normed, 0, 2);
+        vc.ecSetQ4(enc, &ec, &ml.router, 3);
+        vc.ecSetQ4(enc, &ec, &ml.sh_expert_gate, 6);
+        ec.setBuf(enc, eng.pf_top_idx, 0, 9);
+        ec.setBuf(enc, eng.pf_top_w, 0, 10);
+        ec.setBuf(enc, eng.pf_sh_gate, 0, 11);
+        ec.setBytes(enc, &eps, @sizeOf(f32), 12);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, B, 1, 256, 1, 1);
+
+        ec.setPso(enc, eng.p_moe_gu_swiglu_batch);
+        ec.setBuf(enc, eng.pf_normed, 0, 0);
+        ec.setBuf(enc, eng.pf_top_idx, 0, 1);
+        vc.ecSetQ4(enc, &ec, &ml.sw_gate_up, 2);
+        ec.setBuf(enc, eng.pf_moe_mid, 0, 5);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc, 48, 6, B, 128, 1, 1);
+
+        ec.setPso(enc, eng.p_shared_gu_swiglu_batch);
+        ec.setBuf(enc, eng.pf_normed, 0, 0);
+        vc.ecSetQ4(enc, &ec, &ml.sh_gate_up, 1);
+        ec.setBuf(enc, eng.pf_sh_mid, 0, 4);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc, 96, B, 1, 128, 1, 1);
+
+        ec.setPso(enc, eng.p_moe_shared_down_batch);
+        ec.setBuf(enc, eng.pf_moe_mid, 0, 0);
+        ec.setBuf(enc, eng.pf_top_idx, 0, 1);
+        ec.setBuf(enc, eng.pf_top_w, 0, 2);
+        vc.ecSetQ4(enc, &ec, &ml.sw_down, 3);
+        ec.setBuf(enc, eng.pf_sh_mid, 0, 6);
+        ec.setBuf(enc, eng.pf_sh_gate, 0, 7);
+        vc.ecSetQ4(enc, &ec, &ml.sh_down, 8);
+        ec.setBuf(enc, eng.pf_h, 0, 11);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc, 128, B, 1, 128, 1, 1);
+    }
+
+    if (compute_last != 0) {
+        const last_off: usize = @as(usize, B - 1) * 1024 * 2;
+        ec.setPso(enc, eng.p_rmsnorm);
+        ec.setBuf(enc, eng.pf_h, last_off, 0);
+        ec.setBuf(enc, eng.final_norm.buf, eng.final_norm.offset, 1);
+        ec.setBuf(enc, eng.b_normed, 0, 2);
+        ec.setBytes(enc, &eps, @sizeOf(f32), 3);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc, 1, 1, 1, 256, 1, 1);
+
+        const k1024: u32 = 1024;
+        const n_vocab: u32 = @intCast(eng.vocab_size);
+        const add0: u32 = 0;
+        const vocab_tgs: u32 = (n_vocab + 7) / 8;
+        ec.setPso(enc, eng.p_q4_gemv);
+        ec.setBuf(enc, eng.b_normed, 0, 0);
+        vc.ecSetQ4(enc, &ec, &eng.codec_head, 1);
+        ec.setBuf(enc, eng.b_logits, 0, 4);
+        ec.setBytes(enc, &k1024, @sizeOf(u32), 5);
+        ec.setBytes(enc, &n_vocab, @sizeOf(u32), 6);
+        ec.setBytes(enc, &add0, @sizeOf(u32), 7);
+        mtl.dmlx_mtl_enc_dispatch_tg(enc, vocab_tgs, 1, 1, 128, 1, 1);
+    }
+
+    mtl.dmlx_mtl_enc_end(enc);
+    const rc = mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "qwen3_omni_talker_prefill");
+    if (rc != 0) return rc;
+
+    if (compute_last != 0) {
+        vc.copyFromBuf(@as([*]u8, @ptrCast(out_hidden_bf16.?))[0 .. 1024 * 2], eng.b_normed, 0);
+        const logit_bytes: usize = @as(usize, @intCast(eng.vocab_size)) * 2;
+        vc.copyFromBuf(@as([*]u8, @ptrCast(out_logits_bf16.?))[0..logit_bytes], eng.b_logits, 0);
+    }
     return 0;
 }
 
@@ -2094,8 +3000,8 @@ fn asCodePred(eng: ?*Qwen3OmniCodePredNativeEngine) ?*CodePredImpl {
 
 pub export fn qwen3_omni_codepred_native_create(desc_opt: ?*const Qwen3OmniCodePredDesc) callconv(.c) ?*Qwen3OmniCodePredNativeEngine {
     const desc = desc_opt orelse return null;
-    const dev = mtl.dmlx_mtl_create_default_device() orelse return null;
-    const queue = mtl.dmlx_mtl_create_queue(dev) orelse {
+    const dev = (if (desc.shared_dev) |sd| shim.retain(sd) else mtl.dmlx_mtl_create_default_device()) orelse return null;
+    const queue = (if (desc.shared_queue) |sq| shim.retain(sq) else mtl.dmlx_mtl_create_queue(dev)) orelse {
         mtl.dmlx_mtl_release(dev);
         return null;
     };
@@ -2369,24 +3275,16 @@ fn codepredFrameImpl(
     return 0;
 }
 
-pub export fn qwen3_omni_codepred_native_frame(
-    eng_raw: *Qwen3OmniCodePredNativeEngine,
-    past_hidden_bf16: *const anyopaque,
-    c0_embed_bf16: *const anyopaque,
-    out_codes: [*]u32,
-    out_sum_embed_bf16: *anyopaque,
-) callconv(.c) c_int {
-    const eng = asCodePred(eng_raw) orelse return -1;
-    return codepredFrameImpl(eng, past_hidden_bf16, c0_embed_bf16, 0, false, out_codes, out_sum_embed_bf16);
-}
-
 pub export fn qwen3_omni_codepred_native_frame_c0(
-    eng_raw: *Qwen3OmniCodePredNativeEngine,
-    past_hidden_bf16: *const anyopaque,
+    eng_raw: ?*Qwen3OmniCodePredNativeEngine,
+    past_hidden_bf16_opt: ?*const anyopaque,
     c0: u32,
-    out_codes: [*]u32,
-    out_sum_embed_bf16: *anyopaque,
+    out_codes_opt: ?[*]u32,
+    out_sum_embed_bf16_opt: ?*anyopaque,
 ) callconv(.c) c_int {
     const eng = asCodePred(eng_raw) orelse return -1;
+    const past_hidden_bf16 = past_hidden_bf16_opt orelse return -1;
+    const out_codes = out_codes_opt orelse return -1;
+    const out_sum_embed_bf16 = out_sum_embed_bf16_opt orelse return -1;
     return codepredFrameImpl(eng, past_hidden_bf16, null, c0, true, out_codes, out_sum_embed_bf16);
 }

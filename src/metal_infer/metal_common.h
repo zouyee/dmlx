@@ -31,54 +31,6 @@ typedef struct {
     NSUInteger offset;
 } DmlxBufSlice;
 
-typedef struct {
-    const void *ptr;
-    size_t nbytes;
-    uint64_t epoch;
-    DmlxBufSlice slice;
-} DmlxCachedBufSlice;
-
-typedef struct {
-    DmlxBufSlice w;
-    DmlxBufSlice scales;
-    DmlxBufSlice biases;
-    int32_t k;
-    int32_t n;
-} DmlxQ4Buf;
-
-// Per-verify-row recursive rejection sampling metadata (176 B; 16 rows = 2816 B <= 4 KB setBytes).
-typedef struct {
-    uint32_t cand_ids[16];
-    float    cand_q[16];
-    uint32_t child_idx[4];
-    float    child_u[4];
-    float    fallback_u;
-    uint32_t num_cands;
-    uint32_t active;
-    uint32_t _pad;
-} DmlxRejectRow;
-
-#ifndef DMLX_ROW_SAMPLE_PARAMS_DEFINED
-#define DMLX_ROW_SAMPLE_PARAMS_DEFINED
-// Per-row heterogeneous GPU sampling descriptor (32 B, shared across C / Zig / MSL).
-typedef struct {
-    float    temperature;    // <= 0.0f -> greedy argmax for this row
-    float    top_p;          // (0, 1]; <= 0 or >= 1 treated as 1.0f
-    uint32_t top_k;          // 1..32 (0 -> 32)
-    uint32_t reject_active;  // 0 = keyed Gumbel-Max, 1 = DmlxRejectRow rejection sampling
-    uint64_t seed;           // per-row RNG seed
-    uint64_t key_pos;        // per-row position key
-} DmlxRowSampleParams;
-#endif
-
-// Per-slot descriptor for `dmlx_tree_accept_batch_gpu`.
-typedef struct {
-    uint32_t row_off;
-    uint32_t L;
-    uint32_t cap_out;
-    uint32_t _pad;
-} DmlxTreeAcceptSlot;
-
 static inline double dmlx_now_ms(void) {
     static mach_timebase_info_data_t tb = {0, 0};
     if (tb.denom == 0) mach_timebase_info(&tb);
@@ -112,67 +64,6 @@ static inline DmlxBufSlice dmlx_wrap_ptr(
     }
     if (s.buf && res_list) [res_list addObject:s.buf];
     return s;
-}
-
-static inline DmlxBufSlice dmlx_wrap_cached_epoch(
-    id<MTLDevice> dev,
-    DmlxCachedBufSlice *c,
-    const void *ptr,
-    size_t nbytes,
-    uint64_t epoch
-) {
-    if (c->slice.buf && c->ptr == ptr && c->nbytes == nbytes && c->epoch == epoch) return c->slice;
-    c->slice = dmlx_wrap_ptr(dev, ptr, nbytes, nil);
-    c->ptr = ptr;
-    c->nbytes = nbytes;
-    c->epoch = epoch;
-    return c->slice;
-}
-
-static inline DmlxBufSlice dmlx_wrap_cached(
-    id<MTLDevice> dev,
-    DmlxCachedBufSlice *c,
-    const void *ptr,
-    size_t nbytes
-) {
-    return dmlx_wrap_cached_epoch(dev, c, ptr, nbytes, 0);
-}
-
-static inline DmlxQ4Buf dmlx_wrap_q4(
-    id<MTLDevice> dev,
-    const void *w_ptr, size_t w_nbytes,
-    const void *s_ptr, size_t s_nbytes,
-    const void *b_ptr, size_t b_nbytes,
-    int32_t k, int32_t n,
-    NSMutableArray *res_list
-) {
-    DmlxQ4Buf out;
-    out.w = dmlx_wrap_ptr(dev, w_ptr, w_nbytes, res_list);
-    out.scales = dmlx_wrap_ptr(dev, s_ptr, s_nbytes, res_list);
-    out.biases = dmlx_wrap_ptr(dev, b_ptr, b_nbytes, res_list);
-    out.k = k;
-    out.n = n;
-    return out;
-}
-
-static inline id<MTLBuffer> dmlx_alloc_shared_buf(
-    id<MTLDevice> dev,
-    size_t nbytes,
-    NSMutableArray *res_list
-) {
-    id<MTLBuffer> buf = [dev newBufferWithLength:nbytes options:MTLResourceStorageModeShared];
-    if (buf && res_list) [res_list addObject:buf];
-    return buf;
-}
-
-static inline void dmlx_set_q4_buffers(
-    id<MTLComputeCommandEncoder> enc,
-    DmlxQ4Buf q4,
-    NSUInteger base_idx
-) {
-    [enc setBuffer:q4.w.buf offset:q4.w.offset atIndex:base_idx];
-    [enc setBuffer:q4.scales.buf offset:q4.scales.offset atIndex:base_idx + 1];
-    [enc setBuffer:q4.biases.buf offset:q4.biases.offset atIndex:base_idx + 2];
 }
 
 // Zero-allocation per-encoder state deduplication cache.
@@ -531,18 +422,6 @@ static inline int dmlx_commit_and_wait(id<MTLCommandBuffer> cb, const char *tag)
         return -11;
     }
     return 0;
-}
-
-static inline int dmlx_kv_q8_env_enabled(int default_val) {
-    const char *env = getenv("DMLX_KV_QUANT");
-    if (env && env[0] != '\0') {
-        if (strcmp(env, "off") == 0 || strcmp(env, "bf16") == 0 || strcmp(env, "16") == 0 || strcmp(env, "0") == 0) return 0;
-        if (strcmp(env, "q8") == 0 || strcmp(env, "8") == 0) return 1;
-    }
-    env = getenv("DMLX_KV_Q8");
-    if (!env || env[0] == '\0') return default_val;
-    if (env[0] == '0' || env[0] == 'f' || env[0] == 'F' || env[0] == 'n' || env[0] == 'N') return 0;
-    return 1;
 }
 
 #endif // DMLX_METAL_COMMON_H

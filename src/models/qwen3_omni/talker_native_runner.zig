@@ -13,6 +13,7 @@ const std = @import("std");
 const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
 const omni_nv = @import("../../metal_infer/qwen3_omni_verify.zig");
+const expert_residency = @import("../common/expert_residency.zig");
 const config_mod = @import("config.zig");
 const c2w_runner = @import("code2wav_native_runner.zig");
 
@@ -25,6 +26,45 @@ const TALKER_LAYERS: usize = 20;
 const CODEPRED_LAYERS: usize = 5;
 const NUM_CODEBOOKS_REST: usize = 15;
 const INITIAL_KV_CAP: i32 = 1024;
+const TALKER_PREFILL_CHUNK: usize = 64;
+const CODEC_SPECIAL_START: usize = 2048;
+const CODEC_SPECIAL_END: usize = 3072;
+
+const NativeResizeMlp = struct {
+    fc1: NativeQ4 = .{},
+    fc1_bias: Buf = .{},
+    fc2: NativeQ4 = .{},
+    fc2_bias: Buf = .{},
+
+    fn deinit(self: *NativeResizeMlp, rt: *MetalRuntime) void {
+        self.fc1.deinit(rt);
+        rt.freeBuf(&self.fc1_bias);
+        self.fc2.deinit(rt);
+        rt.freeBuf(&self.fc2_bias);
+    }
+
+    fn load(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, prefix: []const u8) !NativeResizeMlp {
+        var b: [320]u8 = undefined;
+        var mlp: NativeResizeMlp = .{};
+        errdefer mlp.deinit(rt);
+        mlp.fc1 = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.linear_fc1", .{prefix}), 2048, 2048);
+        const b1_name = try std.fmt.bufPrint(&b, "{s}.linear_fc1.bias", .{prefix});
+        if (idx.get(b1_name) != null) mlp.fc1_bias = try loadRaw(rt, idx, pool, b1_name);
+        mlp.fc2 = try loadQ4(rt, idx, pool, try std.fmt.bufPrint(&b, "{s}.linear_fc2", .{prefix}), 2048, 1024);
+        const b2_name = try std.fmt.bufPrint(&b, "{s}.linear_fc2.bias", .{prefix});
+        if (idx.get(b2_name) != null) mlp.fc2_bias = try loadRaw(rt, idx, pool, b2_name);
+        return mlp;
+    }
+
+    fn toDesc(self: *const NativeResizeMlp) omni_nv.Qwen3OmniResizeMlpDesc {
+        return .{
+            .fc1 = self.fc1.toView(),
+            .fc1_bias = .{ .ptr = self.fc1_bias.constPtr(), .nbytes = self.fc1_bias.nbytes() },
+            .fc2 = self.fc2.toView(),
+            .fc2_bias = .{ .ptr = self.fc2_bias.constPtr(), .nbytes = self.fc2_bias.nbytes() },
+        };
+    }
+};
 
 const NativeQ4 = struct {
     w: Buf = .{},
@@ -168,6 +208,8 @@ pub const TalkerNativeRunner = struct {
     talker_codec_emb: NativeQ4,
     talker_final_norm: Buf,
     talker_codec_head: NativeQ4,
+    text_projection: NativeResizeMlp,
+    hidden_projection: NativeResizeMlp,
     talker_layers: [TALKER_LAYERS]NativeTalkerLayer,
     kv: [TALKER_LAYERS]NativeKvLayer,
 
@@ -213,6 +255,10 @@ pub const TalkerNativeRunner = struct {
         errdefer rt.freeBuf(&talker_final_norm);
         var talker_codec_head = try loadQ4(rt, idx, pool, "talker.codec_head", 1024, @intCast(cfg.vocab_size));
         errdefer talker_codec_head.deinit(rt);
+        var text_projection = try NativeResizeMlp.load(rt, idx, pool, "talker.text_projection");
+        errdefer text_projection.deinit(rt);
+        var hidden_projection = try NativeResizeMlp.load(rt, idx, pool, "talker.hidden_projection");
+        errdefer hidden_projection.deinit(rt);
 
         var talker_layers: [TALKER_LAYERS]NativeTalkerLayer = @splat(.{});
         errdefer for (&talker_layers) |*l| l.deinit(rt);
@@ -272,6 +318,7 @@ pub const TalkerNativeRunner = struct {
         for (&kv) |*k| try k.ensureCap(rt, INITIAL_KV_CAP, 0);
 
         var t_ldescs: [TALKER_LAYERS]omni_nv.Qwen3OmniTalkerLayerDesc = undefined;
+        var routed_bytes: u64 = 0;
         for (0..TALKER_LAYERS) |li| {
             const l = &talker_layers[li];
             t_ldescs[li] = .{
@@ -288,6 +335,16 @@ pub const TalkerNativeRunner = struct {
                 .sh_down = l.sh_down.toView(),
                 .sh_expert_gate = l.sh_expert_gate.toView(),
             };
+            routed_bytes += l.sw_gate_up.w.nbytes() + l.sw_gate_up.scales.nbytes() + l.sw_gate_up.biases.nbytes();
+            routed_bytes += l.sw_down.w.nbytes() + l.sw_down.scales.nbytes() + l.sw_down.biases.nbytes();
+        }
+        const res_plan = expert_residency.resolveForHost(rt.allocatedBytes(), routed_bytes, 0, 0);
+        if (!res_plan.pin_routed_experts) {
+            std.log.info("[qwen3_omni_talker] low-memory residency active (model={d}MB, routed={d}MB, ram={d}GB): Talker routed experts unpinned from MTLResidencySet", .{
+                res_plan.model_bytes / (1024 * 1024),
+                res_plan.routed_expert_bytes / (1024 * 1024),
+                res_plan.total_ram_bytes / (1024 * 1024 * 1024),
+            });
         }
         const t_desc: omni_nv.Qwen3OmniTalkerDesc = .{
             .num_layers = TALKER_LAYERS,
@@ -305,6 +362,11 @@ pub const TalkerNativeRunner = struct {
             .final_norm = .{ .ptr = talker_final_norm.constPtr(), .nbytes = talker_final_norm.nbytes() },
             .codec_head = talker_codec_head.toView(),
             .layers = &t_ldescs,
+            .text_projection = text_projection.toDesc(),
+            .hidden_projection = hidden_projection.toDesc(),
+            .shared_dev = rt.device(),
+            .shared_queue = rt.queue(),
+            .unpin_routed_experts = if (res_plan.pin_routed_experts) 0 else 1,
         };
         const talker_eng = omni_nv.qwen3_omni_talker_native_create(&t_desc) orelse return error.TalkerNativeCreateFailed;
         errdefer omni_nv.qwen3_omni_talker_native_destroy(talker_eng);
@@ -334,6 +396,8 @@ pub const TalkerNativeRunner = struct {
         cp_desc.talker_codec_emb = talker_codec_emb.toView();
         cp_desc.rope_theta = 1_000_000.0;
         cp_desc.rms_norm_eps = 1e-6;
+        cp_desc.shared_dev = rt.device();
+        cp_desc.shared_queue = rt.queue();
 
         const cp_eng = omni_nv.qwen3_omni_codepred_native_create(&cp_desc) orelse return error.CodePredNativeCreateFailed;
 
@@ -345,6 +409,8 @@ pub const TalkerNativeRunner = struct {
             .talker_codec_emb = talker_codec_emb,
             .talker_final_norm = talker_final_norm,
             .talker_codec_head = talker_codec_head,
+            .text_projection = text_projection,
+            .hidden_projection = hidden_projection,
             .talker_layers = talker_layers,
             .kv = kv,
             .cp_layers = cp_layers,
@@ -367,6 +433,8 @@ pub const TalkerNativeRunner = struct {
         self.rt.freeBuf(&self.cp_final_norm);
         for (&self.cp_layers) |*l| l.deinit(self.rt);
         for (&self.talker_layers) |*l| l.deinit(self.rt);
+        self.hidden_projection.deinit(self.rt);
+        self.text_projection.deinit(self.rt);
         self.talker_codec_head.deinit(self.rt);
         self.rt.freeBuf(&self.talker_final_norm);
         self.talker_codec_emb.deinit(self.rt);
@@ -379,6 +447,91 @@ pub const TalkerNativeRunner = struct {
 
     pub fn reset(self: *TalkerNativeRunner) void {
         self.pos = 0;
+    }
+
+    /// Dequantizes row `codec_id` of Talker's Q4 `codec_embedding` `[V, 1024]` (`gs=64`)
+    /// directly into `dst[0..1024]` BF16 (~0.25 us on CPU).
+    pub fn embedCodecBf16(self: *const TalkerNativeRunner, codec_id: u32, dst: *[1024]u16) void {
+        const vocab: u32 = @intCast(self.cfg.vocab_size);
+        const cid: usize = if (codec_id < vocab) codec_id else 0;
+        const w_ptr: [*]const u32 = @ptrCast(@alignCast(self.talker_codec_emb.w.constPtr().?));
+        const s_ptr: [*]const u16 = @ptrCast(@alignCast(self.talker_codec_emb.scales.constPtr().?));
+        const b_ptr: [*]const u16 = @ptrCast(@alignCast(self.talker_codec_emb.biases.constPtr().?));
+        const w_row = w_ptr + cid * 128;
+        const s_row = s_ptr + cid * 16;
+        const b_row = b_ptr + cid * 16;
+        for (0..16) |g| {
+            const sc: f32 = @bitCast(@as(u32, s_row[g]) << 16);
+            const bi: f32 = @bitCast(@as(u32, b_row[g]) << 16);
+            for (0..8) |wi| {
+                const word = w_row[g * 8 + wi];
+                const base = g * 64 + wi * 8;
+                inline for (0..8) |ni| {
+                    const q: f32 = @floatFromInt((word >> @intCast(ni * 4)) & 0xF);
+                    const v = q * sc + bi;
+                    const bits: u32 = @bitCast(v);
+                    const lsb = (bits >> 16) & 1;
+                    dst[base + ni] = @truncate((bits +% (0x7FFF +% lsb)) >> 16);
+                }
+            }
+        }
+    }
+
+    /// Projects `[S, 2048]` BF16 Thinker token embeddings through `talker.text_projection` -> `[S, 1024]` BF16.
+    pub fn projectText(self: *TalkerNativeRunner, in_bf16: []const u16, out_bf16: []u16) !void {
+        const rows = in_bf16.len / 2048;
+        if (rows == 0 or in_bf16.len != rows * 2048 or out_bf16.len < rows * 1024) {
+            return error.InvalidProjectionShape;
+        }
+        if (omni_nv.qwen3_omni_talker_native_project(self.talker_eng, 0, @intCast(rows), in_bf16.ptr, out_bf16.ptr) != 0) {
+            return error.TalkerNativeProjectionFailed;
+        }
+    }
+
+    /// Projects `[S, 2048]` BF16 Thinker layer-24 hidden states through `talker.hidden_projection` -> `[S, 1024]` BF16.
+    pub fn projectHidden(self: *TalkerNativeRunner, in_bf16: []const u16, out_bf16: []u16) !void {
+        const rows = in_bf16.len / 2048;
+        if (rows == 0 or in_bf16.len != rows * 2048 or out_bf16.len < rows * 1024) {
+            return error.InvalidProjectionShape;
+        }
+        if (omni_nv.qwen3_omni_talker_native_project(self.talker_eng, 1, @intCast(rows), in_bf16.ptr, out_bf16.ptr) != 0) {
+            return error.TalkerNativeProjectionFailed;
+        }
+    }
+
+    /// Causal chunked Talker prefill for `[S, 1024]` BF16 inputs. Returns final normalized hidden state and codec logits.
+    pub fn prefillTalker(
+        self: *TalkerNativeRunner,
+        in_embeds_bf16: []const u16,
+        out_hidden_bf16: *[1024]u16,
+        out_logits_bf16: []u16,
+    ) !void {
+        const total = in_embeds_bf16.len / 1024;
+        if (total == 0 or in_embeds_bf16.len != total * 1024) return error.InvalidPrefillShape;
+        if (out_logits_bf16.len < self.cfg.vocab_size) return error.OutputBufferTooSmall;
+
+        const needed = self.pos + @as(i32, @intCast(total)) + 2;
+        for (&self.kv) |*k| try k.ensureCap(self.rt, needed, self.pos);
+        var kv_views: [TALKER_LAYERS]omni_nv.Qwen3OmniKvView = undefined;
+        for (0..TALKER_LAYERS) |li| kv_views[li] = self.kv[li].toView();
+
+        var off: usize = 0;
+        while (off < total) {
+            const chunk = @min(TALKER_PREFILL_CHUNK, total - off);
+            const is_last = (off + chunk == total);
+            if (omni_nv.qwen3_omni_talker_native_prefill_chunk(
+                self.talker_eng,
+                @intCast(chunk),
+                in_embeds_bf16[off * 1024 ..].ptr,
+                self.pos,
+                if (is_last) 1 else 0,
+                &kv_views,
+                if (is_last) out_hidden_bf16 else null,
+                if (is_last) out_logits_bf16.ptr else null,
+            ) != 0) return error.TalkerNativeDecodeFailed;
+            self.pos += @intCast(chunk);
+            off += chunk;
+        }
     }
 
     pub fn stepTalker(
@@ -418,6 +571,77 @@ pub const TalkerNativeRunner = struct {
         ) != 0) return error.CodePredNativeFailed;
     }
 };
+
+/// Reference Talker codebook-0 sampler: applies repetition penalty 1.05, blocks
+/// codec special IDs `[2048..3072)` except `eos_id`, scales by temperature 0.9,
+/// and samples from top-50.
+pub fn sampleCodec0(
+    allocator: std.mem.Allocator,
+    logits_f32: []const f32,
+    history: []const u32,
+    eos_id: u32,
+    rng: std.Random,
+) !u32 {
+    const n = logits_f32.len;
+    if (n == 0) return eos_id;
+    const scores = try allocator.alloc(f32, n);
+    defer allocator.free(scores);
+    @memcpy(scores, logits_f32);
+
+    const rep_penalty: f32 = 1.05;
+    for (history) |tok| {
+        if (tok < n) {
+            if (scores[tok] > 0) {
+                scores[tok] /= rep_penalty;
+            } else {
+                scores[tok] *= rep_penalty;
+            }
+        }
+    }
+
+    const temp: f32 = 0.9;
+    const spec_end = @min(CODEC_SPECIAL_END, n);
+    if (CODEC_SPECIAL_START < spec_end) {
+        for (CODEC_SPECIAL_START..spec_end) |i| {
+            if (i != eos_id) scores[i] = -std.math.inf(f32);
+        }
+    }
+    for (scores) |*s| {
+        if (std.math.isFinite(s.*)) s.* /= temp;
+    }
+
+    const k: usize = @min(50, n);
+    var top_idx: [50]u32 = undefined;
+    var top_val: [50]f32 = .{-std.math.inf(f32)} ** 50;
+    for (scores, 0..) |val, idx| {
+        if (val <= top_val[k - 1]) continue;
+        var pos = k - 1;
+        while (pos > 0 and val > top_val[pos - 1]) : (pos -= 1) {
+            top_val[pos] = top_val[pos - 1];
+            top_idx[pos] = top_idx[pos - 1];
+        }
+        top_val[pos] = val;
+        top_idx[pos] = @intCast(idx);
+    }
+
+    const max_v = top_val[0];
+    if (!std.math.isFinite(max_v)) return eos_id;
+
+    var probs: [50]f64 = undefined;
+    var sum: f64 = 0;
+    for (0..k) |i| {
+        const p = if (std.math.isFinite(top_val[i])) @exp(@as(f64, top_val[i] - max_v)) else 0.0;
+        probs[i] = p;
+        sum += p;
+    }
+
+    var r = rng.float(f64) * sum;
+    for (0..k) |i| {
+        r -= probs[i];
+        if (r <= 0) return top_idx[i];
+    }
+    return top_idx[0];
+}
 
 fn loadRaw(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, name: []const u8) !Buf {
     const info = idx.get(name) orelse return error.MissingTensor;
@@ -572,4 +796,46 @@ test "TalkerNativeRunner + CodePred + Code2Wav zero-MLX end-to-end audio frame" 
         max_abs = @max(max_abs, @abs(s));
     }
     try std.testing.expect(max_abs > 1e-4);
+
+    // Verify TalkerResizeMlp (`text_projection` and `hidden_projection`) and batched
+    // `prefillTalker` match step-by-step `stepTalker` on a 4-token sequence.
+    var proj_in: [4 * 2048]u16 = undefined;
+    for (&proj_in, 0..) |*dst, i| {
+        const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(i % 19)) - 9)) * 0.05;
+        const bits: u32 = @bitCast(v);
+        dst.* = @truncate((bits +% 0x7FFF) >> 16);
+    }
+    var seq_embeds: [4 * 1024]u16 = undefined;
+    try talker.projectText(&proj_in, &seq_embeds);
+    var hidden_proj_out: [4 * 1024]u16 = undefined;
+    try talker.projectHidden(&proj_in, &hidden_proj_out);
+    var hp_max: f32 = 0;
+    for (hidden_proj_out) |b| {
+        const v: f32 = @bitCast(@as(u32, b) << 16);
+        try std.testing.expect(std.math.isFinite(v));
+        hp_max = @max(hp_max, @abs(v));
+    }
+    try std.testing.expect(hp_max > 1e-3);
+
+    talker.reset();
+    var step_hidden: [1024]u16 = undefined;
+    const step_logits = try alloc.alloc(u16, talker.cfg.vocab_size);
+    defer alloc.free(step_logits);
+    for (0..4) |t| {
+        try talker.stepTalker(seq_embeds[t * 1024 ..][0..1024], &step_hidden, step_logits);
+    }
+
+    talker.reset();
+    var pf_hidden: [1024]u16 = undefined;
+    const pf_logits = try alloc.alloc(u16, talker.cfg.vocab_size);
+    defer alloc.free(pf_logits);
+    try talker.prefillTalker(&seq_embeds, &pf_hidden, pf_logits);
+
+    var max_h_diff: f32 = 0;
+    for (0..1024) |i| {
+        const a: f32 = @bitCast(@as(u32, step_hidden[i]) << 16);
+        const b: f32 = @bitCast(@as(u32, pf_hidden[i]) << 16);
+        max_h_diff = @max(max_h_diff, @abs(a - b));
+    }
+    try std.testing.expect(max_h_diff < 0.08);
 }

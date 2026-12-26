@@ -35,27 +35,6 @@ pub const KvFormat = enum(i32) {
     }
 };
 
-pub fn kvQ8EnvEnabled(default_val: bool) bool {
-    if (std.c.getenv("DMLX_KV_QUANT")) |raw| {
-        const s = std.mem.span(raw);
-        if (s.len > 0) {
-            if (std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "bf16") or
-                std.mem.eql(u8, s, "16") or std.mem.eql(u8, s, "0"))
-            {
-                return false;
-            }
-            if (std.mem.eql(u8, s, "q8") or std.mem.eql(u8, s, "8")) return true;
-        }
-    }
-    if (std.c.getenv("DMLX_KV_Q8")) |raw| {
-        const s = std.mem.span(raw);
-        if (s.len > 0) {
-            return !(s[0] == '0' or s[0] == 'f' or s[0] == 'F' or s[0] == 'n' or s[0] == 'N');
-        }
-    }
-    return default_val;
-}
-
 pub const RowBytes = struct {
     data: usize,
     meta: usize,

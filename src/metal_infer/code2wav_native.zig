@@ -104,6 +104,8 @@ pub const ModelView = extern struct {
     dec_blocks: [4]DecoderBlockView,
     dec_snake: SnakeView,
     dec_out: ConvView,
+    shared_dev: ?*anyopaque = null,
+    shared_queue: ?*anyopaque = null,
 };
 
 pub const NativeEngine = opaque {};
@@ -484,8 +486,8 @@ pub export fn c2w_native_create(desc_opt: ?*const ModelView) callconv(.c) ?*Nati
             !validQ4(layer.down_proj)) return null;
     }
 
-    const dev = shim.c_api.dmlx_mtl_create_default_device() orelse return null;
-    const queue = shim.c_api.dmlx_mtl_create_queue(dev) orelse {
+    const dev = (if (desc.shared_dev) |sd| shim.retain(sd) else shim.c_api.dmlx_mtl_create_default_device()) orelse return null;
+    const queue = (if (desc.shared_queue) |sq| shim.retain(sq) else shim.c_api.dmlx_mtl_create_queue(dev)) orelse {
         shim.c_api.dmlx_mtl_release(dev);
         return null;
     };

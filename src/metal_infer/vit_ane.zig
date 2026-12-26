@@ -42,7 +42,7 @@ fn chipQos(chip_mode: c_int) u32 {
 const VitAneImpl = struct {
     dev: ?*anyopaque = null,
     model: ?*ane.c_api.DmlxAneModelHandle = null,
-    proc_name: [64]u8 = .{0} ** 64,
+    proc: ?*ane.c_api.DmlxAneProcHandle = null,
     in_dim: u32 = 0,
     out_dim: u32 = 0,
     bucket_rows: u32 = 0,
@@ -55,6 +55,10 @@ const VitAneImpl = struct {
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
 
     fn deinit(self: *VitAneImpl) void {
+        if (self.proc) |p| {
+            ane.c_api.dmlx_ane_shim_free_procedure(p);
+            self.proc = null;
+        }
         if (self.model) |m| {
             ane.c_api.dmlx_ane_shim_destroy(m, QOS_CLASS_USER_INITIATED);
             self.model = null;
@@ -70,7 +74,7 @@ const VitAneImpl = struct {
 const VitAneMlpImpl = struct {
     dev: ?*anyopaque = null,
     model: ?*ane.c_api.DmlxAneModelHandle = null,
-    proc_name: [64]u8 = .{0} ** 64,
+    proc: ?*ane.c_api.DmlxAneProcHandle = null,
     hidden_dim: u32 = 0,
     inter_dim: u32 = 0,
     bucket_rows: u32 = 0,
@@ -90,6 +94,10 @@ const VitAneMlpImpl = struct {
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
 
     fn deinit(self: *VitAneMlpImpl) void {
+        if (self.proc) |p| {
+            ane.c_api.dmlx_ane_shim_free_procedure(p);
+            self.proc = null;
+        }
         if (self.model) |m| {
             ane.c_api.dmlx_ane_shim_destroy(m, QOS_CLASS_USER_INITIATED);
             self.model = null;
@@ -211,15 +219,22 @@ pub export fn dmlx_vit_ane_create(in_dim: u32, out_dim: u32, bucket_rows: u32, c
         return null;
     };
 
-    const pname = std.fmt.bufPrintZ(&s.proc_name, "vit_mm_{d}", .{bucket_rows}) catch {
+    var pname_buf: [64]u8 = undefined;
+    const pname = std.fmt.bufPrintZ(&pname_buf, "vit_mm_{d}", .{bucket_rows}) catch {
         s.deinit();
         std.heap.c_allocator.destroy(s);
         return null;
     };
-    _ = pname;
 
     s.model = ane.c_api.dmlx_ane_shim_compile_load("dmlx-vit-ane", "vit_ane", mil.ptr, mil.len, null, 0, chipQos(chip_mode));
     if (s.model == null) {
+        s.deinit();
+        std.heap.c_allocator.destroy(s);
+        return null;
+    }
+    const lin_names = [_][*:0]const u8{ "x", "w" };
+    s.proc = ane.c_api.dmlx_ane_shim_resolve_procedure(s.model.?, pname.ptr, &lin_names, 2);
+    if (s.proc == null) {
         s.deinit();
         std.heap.c_allocator.destroy(s);
         return null;
@@ -275,12 +290,9 @@ pub export fn dmlx_vit_ane_linear_f32(
         s.cached_w_is_bf16 = w_is_bf16;
     }
 
-    const names = [_][*:0]const u8{ "x", "w" };
     const surfs = [_]ane.c_api.DmlxAneSurfaceHandle{ s.x_surf, s.w_surf };
-    const rc = ane.c_api.dmlx_ane_shim_eval_named_sync(
-        s.model.?,
-        @ptrCast(&s.proc_name),
-        &names,
+    const rc = ane.c_api.dmlx_ane_shim_eval_proc_sync(
+        s.proc.?,
         &surfs,
         2,
         &s.y_surf,
@@ -422,15 +434,22 @@ pub export fn dmlx_vit_ane_mlp_create(
     };
     const mil = mil_buf[0 .. part1.len + part2.len];
 
-    const pname = std.fmt.bufPrintZ(&s.proc_name, "vit_mlp_{d}", .{bucket_rows}) catch {
+    var pname_buf: [64]u8 = undefined;
+    const pname = std.fmt.bufPrintZ(&pname_buf, "vit_mlp_{d}", .{bucket_rows}) catch {
         s.deinit();
         std.heap.c_allocator.destroy(s);
         return null;
     };
-    _ = pname;
 
     s.model = ane.c_api.dmlx_ane_shim_compile_load("dmlx-vit-ane-mlp", "vit_ane_mlp", mil.ptr, mil.len, null, 0, chipQos(chip_mode));
     if (s.model == null) {
+        s.deinit();
+        std.heap.c_allocator.destroy(s);
+        return null;
+    }
+    const mlp_names = [_][*:0]const u8{ "x", "w1", "b1", "w2" };
+    s.proc = ane.c_api.dmlx_ane_shim_resolve_procedure(s.model.?, pname.ptr, &mlp_names, 4);
+    if (s.proc == null) {
         s.deinit();
         std.heap.c_allocator.destroy(s);
         return null;
@@ -517,12 +536,9 @@ pub export fn dmlx_vit_ane_mlp_f32(
         s.cached_w2_is_bf16 = w2_is_bf16;
     }
 
-    const names = [_][*:0]const u8{ "x", "w1", "b1", "w2" };
     const surfs = [_]ane.c_api.DmlxAneSurfaceHandle{ s.x_surf, s.w1_surf, s.b1_surf, s.w2_surf };
-    const rc = ane.c_api.dmlx_ane_shim_eval_named_sync(
-        s.model.?,
-        @ptrCast(&s.proc_name),
-        &names,
+    const rc = ane.c_api.dmlx_ane_shim_eval_proc_sync(
+        s.proc.?,
         &surfs,
         4,
         &s.y_surf,

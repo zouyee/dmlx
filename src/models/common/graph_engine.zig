@@ -81,12 +81,14 @@ pub const ModelRecipe = struct {
     custom_post_layer: ?CustomOpDesc = null,
 };
 
+pub const INITIAL_KV_CAP: usize = 256;
+
 pub const DmlxGraphPlan = struct {
     max_q_dim: usize,
     max_kv_dim: usize,
     max_inter_dim: usize,
     max_head_dim: usize,
-    kv_cap: usize,
+    max_kv_cap: usize,
 
     pub fn compile(recipe: *const ModelRecipe) !DmlxGraphPlan {
         if (recipe.layers.len == 0 or recipe.vocab_size == 0 or recipe.hidden_size == 0) {
@@ -112,7 +114,7 @@ pub const DmlxGraphPlan = struct {
             .max_kv_dim = max_kv,
             .max_inter_dim = max_inter,
             .max_head_dim = max_hd,
-            .kv_cap = @max(recipe.max_seq_len, @as(usize, 64)),
+            .max_kv_cap = @max(recipe.max_seq_len, @as(usize, 64)),
         };
     }
 };
@@ -235,6 +237,7 @@ pub const DmlxGraphEngine = struct {
     b_dummy_norm: DmlxBuf = .{},
 
     kv_len: usize = 0,
+    kv_cap: usize = 0,
 
     pub fn initFromStore(
         allocator: std.mem.Allocator,
@@ -434,13 +437,10 @@ pub const DmlxGraphEngine = struct {
             else
                 try std.fmt.bufPrint(&nbuf, "{s}.layers.{d}.mlp.down_proj", .{ recipe.weight_prefix, li });
             lw.down_proj = try nw.loadLinearFromStore(rt, store, pool, dn, recipe.prefer_q4_weights, true, allocator);
-
-            const kv_bytes = lr.n_kv_heads * plan.kv_cap * lr.head_dim * @sizeOf(u16);
-            lw.k_slab = try rt.allocBuf(kv_bytes, true);
-            lw.v_slab = try rt.allocBuf(kv_bytes, true);
         }
 
         self.b_dummy_norm = try rt.allocBuf(plan.max_head_dim * @sizeOf(f32), false);
+        try self.ensureKvCap(@min(plan.max_kv_cap, INITIAL_KV_CAP));
         try self.ensureScratch(32);
         rt.residencyCommit();
         return self;
@@ -600,6 +600,78 @@ pub const DmlxGraphEngine = struct {
     /// - Writes argmax token IDs for all `S` positions into `out_argmax_all` when non-null.
     /// - Writes last-token F32 logits into `out_last_logits_f32` when non-null.
     /// - Returns the greedy argmax token ID for the final position `S - 1`.
+    fn ensureKvCap(self: *DmlxGraphEngine, needed: usize) !void {
+        if (needed <= self.kv_cap) return;
+        if (needed > self.plan.max_kv_cap) return error.ContextLengthExceeded;
+
+        var new_cap: usize = if (self.kv_cap == 0)
+            @min(self.plan.max_kv_cap, INITIAL_KV_CAP)
+        else
+            self.kv_cap;
+        if (new_cap == 0) new_cap = 64;
+        while (new_cap < needed) {
+            new_cap = @min(new_cap * 2, self.plan.max_kv_cap);
+        }
+
+        if (self.kv_len > 0) self.rt.syncQueue();
+
+        const n_layers = self.layers.len;
+        const next_k = try self.allocator.alloc(DmlxBuf, n_layers);
+        defer self.allocator.free(next_k);
+        const next_v = try self.allocator.alloc(DmlxBuf, n_layers);
+        defer self.allocator.free(next_v);
+        @memset(next_k, .{});
+        @memset(next_v, .{});
+        var built: usize = 0;
+        errdefer {
+            for (0..built) |i| {
+                self.rt.freeBuf(&next_k[i]);
+                self.rt.freeBuf(&next_v[i]);
+            }
+        }
+
+        for (self.recipe.layers, 0..) |lr, li| {
+            const row_bytes = lr.head_dim * @sizeOf(u16);
+            const new_head_bytes = new_cap * row_bytes;
+            const total_bytes = lr.n_kv_heads * new_head_bytes;
+            var nk = try self.rt.allocBuf(total_bytes, true);
+            errdefer self.rt.freeBuf(&nk);
+            var nv = try self.rt.allocBuf(total_bytes, true);
+            errdefer self.rt.freeBuf(&nv);
+
+            if (self.kv_len > 0 and self.kv_cap > 0) {
+                const old_head_bytes = self.kv_cap * row_bytes;
+                const copy_bytes = self.kv_len * row_bytes;
+                const ks: [*]const u8 = @ptrCast(self.layers[li].k_slab.constPtr().?);
+                const vs: [*]const u8 = @ptrCast(self.layers[li].v_slab.constPtr().?);
+                const kd: [*]u8 = @ptrCast(nk.ptr().?);
+                const vd: [*]u8 = @ptrCast(nv.ptr().?);
+                for (0..lr.n_kv_heads) |hi| {
+                    @memcpy(
+                        kd[hi * new_head_bytes .. hi * new_head_bytes + copy_bytes],
+                        ks[hi * old_head_bytes .. hi * old_head_bytes + copy_bytes],
+                    );
+                    @memcpy(
+                        vd[hi * new_head_bytes .. hi * new_head_bytes + copy_bytes],
+                        vs[hi * old_head_bytes .. hi * old_head_bytes + copy_bytes],
+                    );
+                }
+            }
+            next_k[li] = nk;
+            next_v[li] = nv;
+            built += 1;
+        }
+
+        for (0..n_layers) |li| {
+            self.rt.freeBuf(&self.layers[li].k_slab);
+            self.rt.freeBuf(&self.layers[li].v_slab);
+            self.layers[li].k_slab = next_k[li];
+            self.layers[li].v_slab = next_v[li];
+        }
+        self.kv_cap = new_cap;
+        self.rt.residencyCommit();
+    }
+
     pub fn forwardStep(
         self: *DmlxGraphEngine,
         tokens: []const u32,
@@ -608,7 +680,7 @@ pub const DmlxGraphEngine = struct {
     ) !u32 {
         const S = tokens.len;
         if (S == 0) return error.EmptyTokenSlice;
-        if (self.kv_len + S > self.plan.kv_cap) return error.ContextLengthExceeded;
+        try self.ensureKvCap(self.kv_len + S);
         try self.ensureScratch(S);
 
         const H = self.recipe.hidden_size;
@@ -676,7 +748,7 @@ pub const DmlxGraphEngine = struct {
                     .n_kv_heads = @intCast(lr.n_kv_heads),
                     .head_dim = @intCast(lr.head_dim),
                     .rope_dim = @intCast(lr.rope_dim),
-                    .kv_cap = @intCast(self.plan.kv_cap),
+                    .kv_cap = @intCast(self.kv_cap),
                     .has_q_norm = if (lr.has_q_norm) 1 else 0,
                     .has_k_norm = if (lr.has_k_norm) 1 else 0,
                     .unit_offset = if (self.recipe.norm_unit_offset) 1 else 0,
@@ -711,7 +783,7 @@ pub const DmlxGraphEngine = struct {
                     .out_buf = self.b_attn_out.raw.mtl_buf,
                     .S = @intCast(S),
                     .old_kv_len = @intCast(self.kv_len),
-                    .kv_cap = @intCast(self.plan.kv_cap),
+                    .kv_cap = @intCast(self.kv_cap),
                     .n_heads = @intCast(lr.n_heads),
                     .n_kv_heads = @intCast(lr.n_kv_heads),
                     .head_dim = @intCast(lr.head_dim),
@@ -724,7 +796,7 @@ pub const DmlxGraphEngine = struct {
                 const ap = GraphAttnParams{
                     .S = @intCast(S),
                     .old_kv_len = @intCast(self.kv_len),
-                    .kv_cap = @intCast(self.plan.kv_cap),
+                    .kv_cap = @intCast(self.kv_cap),
                     .n_heads = @intCast(lr.n_heads),
                     .n_kv_heads = @intCast(lr.n_kv_heads),
                     .head_dim = @intCast(lr.head_dim),
@@ -1290,12 +1362,15 @@ test "DmlxGraphEngine loads real GGUF v3 Q8_0 model zero-conversion onto Metal G
         .arch_name = "llama_gguf_toy",
         .vocab_size = V,
         .hidden_size = H,
-        .max_seq_len = 64,
+        .max_seq_len = 512,
         .tie_word_embeddings = true,
         .prefer_q4_weights = true,
         .layers = &layer_recipes,
     }, &store, &pool);
     defer eng.deinit();
+
+    // Dynamic KV starts at INITIAL_KV_CAP (256) rather than upfront max_seq_len (512).
+    try std.testing.expectEqual(@as(usize, INITIAL_KV_CAP), eng.kv_cap);
 
     // Verify Q4_G64 Metal GEMM + shared FlashAttention (`hd=128`) + fused `DmlxLmHead` end-to-end:
     // Incremental prefill + decode must match single-pass prefill identically.
@@ -1307,4 +1382,20 @@ test "DmlxGraphEngine loads real GGUF v3 Q8_0 model zero-conversion onto Metal G
     const t_full = try eng.forwardStep(&seq, null, null);
     try std.testing.expectEqual(t_full, t_inc);
     try std.testing.expect(t_full < V);
+
+    // Grow KV dynamically past INITIAL_KV_CAP (256 -> 512) and verify exact parity against
+    // single-pass prefill of the exact same 272-token sequence.
+    var long_seq: [272]u32 = undefined;
+    for (&long_seq, 0..) |*tok, i| tok.* = @intCast((i * 7 + 3) % V);
+
+    eng.reset();
+    _ = try eng.forwardStep(long_seq[0..250], null, null);
+    try std.testing.expectEqual(@as(usize, INITIAL_KV_CAP), eng.kv_cap);
+    const t_grow = try eng.forwardStep(long_seq[250..272], null, null);
+    try std.testing.expectEqual(@as(usize, 512), eng.kv_cap);
+    try std.testing.expectEqual(@as(usize, 272), eng.kv_len);
+
+    eng.reset();
+    const t_ref_long = try eng.forwardStep(&long_seq, null, null);
+    try std.testing.expectEqual(t_ref_long, t_grow);
 }

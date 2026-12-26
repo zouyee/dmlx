@@ -23,12 +23,42 @@ const ModelVTable = generation.ModelVTable;
 pub const OwnedRecipe = struct {
     allocator: std.mem.Allocator,
     layers: []graph_mod.LayerRecipe,
+    stop_tokens: []u32 = &.{},
+    tool_protocol: generation.ToolCallProtocol = .standard_xml,
     recipe: graph_mod.ModelRecipe,
 
     pub fn deinit(self: *OwnedRecipe) void {
+        if (self.stop_tokens.len > 0) self.allocator.free(self.stop_tokens);
         self.allocator.free(self.layers);
     }
 };
+
+fn appendUniqueStop(allocator: std.mem.Allocator, list: *std.ArrayList(u32), tok: u32) !void {
+    for (list.items) |existing| {
+        if (existing == tok) return;
+    }
+    try list.append(allocator, tok);
+}
+
+fn collectJsonEos(allocator: std.mem.Allocator, obj: std.json.ObjectMap, out: *std.ArrayList(u32)) !void {
+    const val = obj.get("eos_token_id") orelse return;
+    switch (val) {
+        .integer => |i| if (i >= 0) try appendUniqueStop(allocator, out, @intCast(i)),
+        .array => |arr| {
+            for (arr.items) |item| {
+                if (item == .integer and item.integer >= 0) {
+                    try appendUniqueStop(allocator, out, @intCast(item.integer));
+                }
+            }
+        },
+        else => {},
+    }
+}
+
+fn inferToolProtocol(arch_or_type: []const u8) generation.ToolCallProtocol {
+    if (std.mem.indexOf(u8, arch_or_type, "gemma4") != null) return .gemma4_channel;
+    return .standard_xml;
+}
 
 fn defaultMaxSeq(raw_max: usize) usize {
     var cap: usize = 8192;
@@ -173,9 +203,18 @@ pub fn parseRecipeFromConfigJson(
     const prefer_q4 = store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.self_attn.q_proj.scales", .{weight_prefix})) or
         store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.self_attn.q_proj.weight_scale_inv", .{weight_prefix}));
 
+    var stops = std.ArrayList(u32).empty;
+    errdefer stops.deinit(allocator);
+    try collectJsonEos(allocator, obj, &stops);
+    try collectJsonEos(allocator, root_obj, &stops);
+    const stop_tokens = try stops.toOwnedSlice(allocator);
+    errdefer allocator.free(stop_tokens);
+
     return .{
         .allocator = allocator,
         .layers = layers,
+        .stop_tokens = stop_tokens,
+        .tool_protocol = inferToolProtocol(model_type),
         .recipe = .{
             .arch_name = if (is_gemma) "generic_gemma" else "generic_hf",
             .vocab_size = vocab_size,
@@ -255,9 +294,22 @@ pub fn parseRecipeFromGguf(
         };
     }
 
+    var stops = std.ArrayList(u32).empty;
+    errdefer stops.deinit(allocator);
+    if (g.getU64("tokenizer.ggml.eos_token_id")) |v| {
+        if (v < vocab_size) try appendUniqueStop(allocator, &stops, @intCast(v));
+    }
+    if (g.getU64("tokenizer.ggml.eot_token_id")) |v| {
+        if (v < vocab_size) try appendUniqueStop(allocator, &stops, @intCast(v));
+    }
+    const stop_tokens = try stops.toOwnedSlice(allocator);
+    errdefer allocator.free(stop_tokens);
+
     return .{
         .allocator = allocator,
         .layers = layers,
+        .stop_tokens = stop_tokens,
+        .tool_protocol = inferToolProtocol(arch),
         .recipe = .{
             .arch_name = "generic_gguf",
             .vocab_size = vocab_size,
@@ -292,14 +344,18 @@ pub fn load(
     const runner = try runner_mod.GenericNativeRunner.initFromOpenStore(allocator, &store, owned.recipe);
     errdefer runner.deinit();
 
-    std.log.info("[generic] DmlxGraphEngine loaded ({s}, layers={d}, hidden={d}, vocab={d}, format={s})", .{
+    std.log.info("[generic] DmlxGraphEngine loaded ({s}, layers={d}, hidden={d}, vocab={d}, stops={d}, format={s})", .{
         owned.recipe.arch_name,
         owned.recipe.layers.len,
         owned.recipe.hidden_size,
         owned.recipe.vocab_size,
+        owned.stop_tokens.len,
         if (store.isGguf()) "gguf" else "safetensors",
     });
-    return runner_mod.GenericNativeRunner.intoVTableWithRunner(allocator, model_path, runner, owned.recipe, &.{});
+    return runner_mod.GenericNativeRunner.intoVTableWithRunner(allocator, model_path, runner, owned.recipe, .{
+        .stop_tokens = owned.stop_tokens,
+        .tool_protocol = owned.tool_protocol,
+    });
 }
 
 test "generic adapter loads Qwen3ForCausalLM safetensors and GGUF v3 Q8_0 end-to-end" {
@@ -402,11 +458,13 @@ test "generic adapter loads Qwen3ForCausalLM safetensors and GGUF v3 Q8_0 end-to
     }
 
     const cfg_json =
-        \\{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","hidden_size":64,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":64,"intermediate_size":128,"vocab_size":32,"max_position_embeddings":128,"rms_norm_eps":1e-6,"rope_theta":1000000.0,"tie_word_embeddings":true}
+        \\{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","hidden_size":64,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":64,"intermediate_size":128,"vocab_size":32,"max_position_embeddings":128,"rms_norm_eps":1e-6,"rope_theta":1000000.0,"tie_word_embeddings":true,"eos_token_id":[30,31]}
     ;
 
     var vt_st = try load(alloc, cfg_json, st_path, std.testing.io);
     defer vt_st.deinit(vt_st.ptr, alloc);
+    try std.testing.expectEqualSlices(u32, &.{ 30, 31 }, vt_st.lifecycle.?.effectiveStopTokens());
+    try std.testing.expectEqual(generation.ToolCallProtocol.standard_xml, vt_st.lifecycle.?.protocol.tool_protocol);
     const nd = vt_st.native_decode.?;
     const t0 = try nd.forward(vt_st.ptr, &.{ 1, 2, 3, 4 }, null);
     try std.testing.expect(t0 < V);
@@ -471,7 +529,7 @@ test "generic adapter loads Qwen3ForCausalLM safetensors and GGUF v3 Q8_0 end-to
     try gbuf.appendSlice(alloc, "GGUF");
     try W.u32le(alloc, &gbuf, 3);
     try W.u64le(alloc, &gbuf, gitems.len);
-    try W.u64le(alloc, &gbuf, 7); // 7 KV entries
+    try W.u64le(alloc, &gbuf, 8); // 8 KV entries
     try W.kvStr(alloc, &gbuf, "general.architecture", "llama");
     try W.kvU32(alloc, &gbuf, "llama.block_count", 1);
     try W.kvU32(alloc, &gbuf, "llama.embedding_length", H);
@@ -479,6 +537,7 @@ test "generic adapter loads Qwen3ForCausalLM safetensors and GGUF v3 Q8_0 end-to
     try W.kvU32(alloc, &gbuf, "llama.attention.head_count_kv", NKV);
     try W.kvU32(alloc, &gbuf, "llama.feed_forward_length", I);
     try W.kvU32(alloc, &gbuf, "llama.context_length", 128);
+    try W.kvU32(alloc, &gbuf, "tokenizer.ggml.eos_token_id", 2);
 
     var gpayload = std.ArrayList(u8).empty;
     defer gpayload.deinit(alloc);
@@ -541,6 +600,7 @@ test "generic adapter loads Qwen3ForCausalLM safetensors and GGUF v3 Q8_0 end-to
     defer vt_g.deinit(vt_g.ptr, alloc);
     try std.testing.expectEqual(@as(usize, 1), vt_g.config.num_layers);
     try std.testing.expectEqual(@as(usize, V), vt_g.config.vocab_size);
+    try std.testing.expectEqualSlices(u32, &.{2}, vt_g.lifecycle.?.effectiveStopTokens());
     const gt0 = try vt_g.native_decode.?.forward(vt_g.ptr, &.{ 1, 2, 3, 4 }, null);
     try std.testing.expect(gt0 < V);
 }

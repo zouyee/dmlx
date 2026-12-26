@@ -3147,3 +3147,702 @@ kernel void omni_add_bf16_inplace(
         dst[gid] = bfloat4(float4(dst[gid]) + float4(src[gid]));
     }
 }
+
+// P7. 4-wide BF16 buffer copy: dst[i] = src[i].
+kernel void omni_copy_bf16(
+    const device bfloat4* src [[buffer(0)]],
+    device bfloat4* dst [[buffer(1)]],
+    constant uint& count4 [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid < count4) {
+        dst[gid] = src[gid];
+    }
+}
+
+// P8. Single-sequence causal prefill with explicit 3D MRoPE cos/sin [S, 64] table.
+// Grid: (36, B, 1), TG: (128, 1, 1).
+kernel void omni_qk_norm_rope_kvwrite_mrope(
+    const device bfloat* qkv [[buffer(0)]],
+    const device bfloat* q_norm [[buffer(1)]],
+    const device bfloat* k_norm [[buffer(2)]],
+    device bfloat* q_out [[buffer(3)]],
+    device bfloat* k_slab [[buffer(4)]],
+    device bfloat* v_slab [[buffer(5)]],
+    const device int* positions [[buffer(6)]],
+    const device float* mrope_cos [[buffer(7)]],
+    const device float* mrope_sin [[buffer(8)]],
+    constant uint& kv_cap [[buffer(9)]],
+    constant float& eps [[buffer(10)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x;
+    const uint b = tgid.y;
+    const bool is_q = (tgid.x < 32u);
+    const uint head = is_q ? tgid.x : (tgid.x - 32u);
+    const device bfloat* qkv_b = qkv + (size_t)b * 5120u;
+    const float raw = is_q ? float(qkv_b[head * 128u + tid]) : float(qkv_b[4096u + head * 128u + tid]);
+
+    float sq = simd_sum(raw * raw);
+    threadgroup float red[4];
+    if ((tid & 31u) == 0u) red[tid >> 5u] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = red[0] + red[1] + red[2] + red[3];
+    float inv_rms = rsqrt(tot / 128.0f + eps);
+    float nw = is_q ? float(q_norm[tid]) : float(k_norm[tid]);
+    float normed = float(bfloat(float(bfloat(raw * inv_rms)) * nw));
+
+    threadgroup float buf[128];
+    buf[tid] = normed;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint pair_idx = tid & 63u;
+    const float c = mrope_cos[(size_t)b * 64u + pair_idx];
+    const float s = mrope_sin[(size_t)b * 64u + pair_idx];
+    const float x0 = buf[pair_idx];
+    const float x1 = buf[pair_idx + 64u];
+    const float rot = (tid < 64u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+
+    if (is_q) {
+        q_out[(size_t)b * 4096u + head * 128u + tid] = bfloat(rot);
+    } else {
+        const uint pos = (uint)positions[b];
+        const size_t kv_off = ((size_t)head * (size_t)kv_cap + (size_t)pos) * 128u + (size_t)tid;
+        k_slab[kv_off] = bfloat(rot);
+        v_slab[kv_off] = qkv_b[4608u + head * 128u + tid];
+    }
+}
+
+// P9. In-place BF16 bias add + optional SiLU activation for TalkerResizeMlp.
+// Grid: ((N + 255) / 256, B, 1), TG: (256, 1, 1).
+kernel void omni_bias_act_bf16(
+    device bfloat* x [[buffer(0)]],
+    const device bfloat* bias [[buffer(1)]],
+    constant uint* params [[buffer(2)]], // [N, B, has_bias, apply_silu]
+    uint2 gid [[thread_position_in_grid]])
+{
+    const uint N = params[0];
+    const uint B = params[1];
+    const uint has_bias = params[2];
+    const uint apply_silu = params[3];
+    const uint col = gid.x;
+    const uint row = gid.y;
+    if (col >= N || row >= B) return;
+    const size_t off = (size_t)row * (size_t)N + (size_t)col;
+    float v = float(x[off]);
+    if (has_bias != 0u) {
+        v = float(bfloat(v + float(bias[col])));
+    }
+    if (apply_silu != 0u) {
+        v = v / (1.0f + metal::precise::exp(-v));
+    }
+    x[off] = bfloat(v);
+}
+
+// ---------------------------------------------------------------------------
+// Talker 20-layer Batched Causal Prefill Kernels (S >= 1, H=1024, 16Q/2KV)
+// ---------------------------------------------------------------------------
+
+// TP1. Batched Talker RMSNorm (H=1024): Grid (1, B, 1), TG (256, 1, 1).
+kernel void talker_rmsnorm_batch(
+    const device bfloat* x [[buffer(0)]],
+    const device bfloat* w [[buffer(1)]],
+    device bfloat* out [[buffer(2)]],
+    constant float& eps [[buffer(3)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x;
+    const uint b = tgid.y;
+    const device bfloat4* x4 = (const device bfloat4*)(x + (size_t)b * 1024u);
+    const device bfloat4* w4 = (const device bfloat4*)w;
+    device bfloat4* o4 = (device bfloat4*)(out + (size_t)b * 1024u);
+    const float4 f0 = float4(x4[tid]);
+    float sum_sq = simd_sum(dot(f0, f0));
+    threadgroup float shared[8];
+    if ((tid & 31u) == 0u) shared[tid >> 5u] = sum_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float v = (tid < 8u) ? shared[tid] : 0.0f;
+        v = simd_sum(v);
+        if (tid == 0u) shared[0] = rsqrt(v / 1024.0f + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_rms = shared[0];
+    o4[tid] = bfloat4(float4(bfloat4(f0 * inv_rms)) * float4(w4[tid]));
+}
+
+// TP2. Batched Talker QK-Norm + RoPE + Causal KV write (16 Q, 2 KV, head_dim=128).
+// Grid: (18, B, 1), TG: (128, 1, 1).
+kernel void talker_qk_norm_rope_kvwrite_causal(
+    const device bfloat* qkv [[buffer(0)]],
+    const device bfloat* q_norm [[buffer(1)]],
+    const device bfloat* k_norm [[buffer(2)]],
+    device bfloat* q_out [[buffer(3)]],
+    device bfloat* k_slab [[buffer(4)]],
+    device bfloat* v_slab [[buffer(5)]],
+    constant uint& start_pos [[buffer(6)]],
+    constant uint& kv_cap [[buffer(7)]],
+    constant float& rope_theta [[buffer(8)]],
+    constant float& eps [[buffer(9)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x;
+    const uint b = tgid.y;
+    const uint pos = start_pos + b;
+    const bool is_q = (tgid.x < 16u);
+    const uint head = is_q ? tgid.x : (tgid.x - 16u);
+    const device bfloat* qkv_b = qkv + (size_t)b * 2560u;
+    const float raw = is_q ? float(qkv_b[head * 128u + tid]) : float(qkv_b[2048u + head * 128u + tid]);
+
+    float sq = simd_sum(raw * raw);
+    threadgroup float red[4];
+    if ((tid & 31u) == 0u) red[tid >> 5u] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = red[0] + red[1] + red[2] + red[3];
+    float inv_rms = rsqrt(tot / 128.0f + eps);
+    float nw = is_q ? float(q_norm[tid]) : float(k_norm[tid]);
+    float normed = float(bfloat(float(bfloat(raw * inv_rms)) * nw));
+
+    threadgroup float buf[128];
+    buf[tid] = normed;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint pair_idx = tid & 63u;
+    const float inv_freq = metal::precise::pow(rope_theta, -2.0f * float(pair_idx) / 128.0f);
+    const float angle = float(pos) * inv_freq;
+    const float c = metal::precise::cos(angle);
+    const float s = metal::precise::sin(angle);
+    const float x0 = buf[pair_idx];
+    const float x1 = buf[pair_idx + 64u];
+    const float rot = (tid < 64u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+
+    if (is_q) {
+        q_out[(size_t)b * 2048u + head * 128u + tid] = bfloat(rot);
+    } else {
+        const size_t kv_off = ((size_t)head * (size_t)kv_cap + (size_t)pos) * 128u + (size_t)tid;
+        k_slab[kv_off] = bfloat(rot);
+        v_slab[kv_off] = qkv_b[2304u + head * 128u + tid];
+    }
+}
+
+// TP3. Batched Talker Causal GQA Attention (16 Q / 2 KV, group=8, head_dim=128).
+// Grid: (16, B, 1), TG: (128, 1, 1).
+kernel void talker_gqa_causal_attn(
+    const device bfloat* q_in [[buffer(0)]],
+    const device bfloat* k_slab [[buffer(1)]],
+    const device bfloat* v_slab [[buffer(2)]],
+    device bfloat* attn_out [[buffer(3)]],
+    constant uint& start_pos [[buffer(4)]],
+    constant uint& kv_cap [[buffer(5)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x;
+    const uint qh = tgid.x;
+    const uint b = tgid.y;
+    const uint kh = qh >> 3u;
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint kv_end = start_pos + b + 1u;
+    const float scale = 0.08838834764831845f;
+
+    const device bfloat4* q4_ptr = (const device bfloat4*)(q_in + (size_t)b * 2048u + qh * 128u);
+    const float4 qv = float4(q4_ptr[lane]);
+
+    const size_t head_base = (size_t)kh * (size_t)kv_cap * 128u;
+    const device bfloat4* k_head = (const device bfloat4*)(k_slab + head_base);
+    const device bfloat4* v_head = (const device bfloat4*)(v_slab + head_base);
+
+    float m = -1e38f;
+    float l = 0.0f;
+    float4 acc = float4(0.0f);
+
+    for (uint t = sg; t < kv_end; t += 4u) {
+        const size_t off = (size_t)t * 32u + lane;
+        const float4 kv = float4(k_head[off]);
+        const float score = simd_sum(dot(qv, kv)) * scale;
+        const float m_new = max(m, score);
+        const float alpha = metal::precise::exp(m - m_new);
+        const float p = metal::precise::exp(score - m_new);
+        l = l * alpha + p;
+        acc = acc * alpha + p * float4(v_head[off]);
+        m = m_new;
+    }
+
+    threadgroup float m_sg[4];
+    threadgroup float l_sg[4];
+    threadgroup float4 acc_sg[4][32];
+    if (lane == 0u) {
+        m_sg[sg] = m;
+        l_sg[sg] = l;
+    }
+    acc_sg[sg][lane] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        float gm = max(max(m_sg[0], m_sg[1]), max(m_sg[2], m_sg[3]));
+        float w0 = (l_sg[0] > 0.0f) ? metal::precise::exp(m_sg[0] - gm) : 0.0f;
+        float w1 = (l_sg[1] > 0.0f) ? metal::precise::exp(m_sg[1] - gm) : 0.0f;
+        float w2 = (l_sg[2] > 0.0f) ? metal::precise::exp(m_sg[2] - gm) : 0.0f;
+        float w3 = (l_sg[3] > 0.0f) ? metal::precise::exp(m_sg[3] - gm) : 0.0f;
+        float gl = l_sg[0] * w0 + l_sg[1] * w1 + l_sg[2] * w2 + l_sg[3] * w3;
+        float4 gacc = acc_sg[0][lane] * w0 + acc_sg[1][lane] * w1 + acc_sg[2][lane] * w2 + acc_sg[3][lane] * w3;
+        ((device bfloat4*)(attn_out + (size_t)b * 2048u + qh * 128u))[lane] = bfloat4(gacc / gl);
+    }
+}
+
+// TP4. Batched Talker post_attention_layernorm + Q4 Router Top-6 + Shared Gate.
+// Grid: (1, B, 1), TG: (256, 1, 1).
+kernel void talker_rmsnorm_router_q4_topk6_batch(
+    const device bfloat* h [[buffer(0)]],
+    const device bfloat* ln_w [[buffer(1)]],
+    device bfloat* normed_out [[buffer(2)]],
+    const device uchar* w [[buffer(3)]],
+    const device bfloat* scales [[buffer(4)]],
+    const device bfloat* biases [[buffer(5)]],
+    const device uchar* sh_g_w [[buffer(6)]],
+    const device bfloat* sh_g_sc [[buffer(7)]],
+    const device bfloat* sh_g_bi [[buffer(8)]],
+    device uint* top_idx [[buffer(9)]],
+    device float* top_w [[buffer(10)]],
+    device float* sh_gate_out [[buffer(11)]],
+    constant float& eps [[buffer(12)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x;
+    const uint b = tgid.y;
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+
+    const device bfloat4* h4 = (const device bfloat4*)(h + (size_t)b * 1024u);
+    const device bfloat4* w4 = (const device bfloat4*)ln_w;
+    device bfloat4* o4 = (device bfloat4*)(normed_out + (size_t)b * 1024u);
+    const float4 f0 = float4(h4[tid]);
+    float sum_sq = simd_sum(dot(f0, f0));
+    threadgroup float shared[8];
+    if (lane == 0u) shared[sg] = sum_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float v = (tid < 8u) ? shared[tid] : 0.0f;
+        v = simd_sum(v);
+        if (tid == 0u) shared[0] = rsqrt(v / 1024.0f + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_rms = shared[0];
+
+    threadgroup bfloat tg_x[1024];
+    const bfloat4 n0 = bfloat4(float4(bfloat4(f0 * inv_rms)) * float4(w4[tid]));
+    o4[tid] = n0;
+    ((threadgroup bfloat4*)tg_x)[tid] = n0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint gl = lane >> 2u;
+    const uint sub = lane & 3u;
+    bfloat4 xa0[2], xa1[2], xa2[2], xa3[2];
+    float xsum[2];
+    #pragma unroll
+    for (uint it = 0u; it < 2u; ++it) {
+        const uint k0 = (it * 8u + gl) * 64u + sub * 16u;
+        xa0[it] = *((const threadgroup bfloat4*)(tg_x + k0 + 0u));
+        xa1[it] = *((const threadgroup bfloat4*)(tg_x + k0 + 4u));
+        xa2[it] = *((const threadgroup bfloat4*)(tg_x + k0 + 8u));
+        xa3[it] = *((const threadgroup bfloat4*)(tg_x + k0 + 12u));
+        xsum[it] = (float(xa0[it][0]) + float(xa0[it][1]) + float(xa0[it][2]) + float(xa0[it][3]))
+                 + (float(xa1[it][0]) + float(xa1[it][1]) + float(xa1[it][2]) + float(xa1[it][3]))
+                 + (float(xa2[it][0]) + float(xa2[it][1]) + float(xa2[it][2]) + float(xa2[it][3]))
+                 + (float(xa3[it][0]) + float(xa3[it][1]) + float(xa3[it][2]) + float(xa3[it][3]));
+    }
+
+    if (sg == 0u) {
+        float sh_acc = 0.0f;
+        #pragma unroll
+        for (uint it = 0u; it < 2u; ++it) {
+            const uint g = it * 8u + gl;
+            const size_t woff = (size_t)g * 32u + (size_t)sub * 8u;
+            const uint2 wd = *((const device uint2*)(sh_g_w + woff));
+            const float sc = float(sh_g_sc[g]);
+            const float bi = float(sh_g_bi[g]);
+            float d = float((wd.x >> 0) & 0xFu) * float(xa0[it][0]) + float((wd.x >> 4) & 0xFu) * float(xa0[it][1])
+                    + float((wd.x >> 8) & 0xFu) * float(xa0[it][2]) + float((wd.x >> 12) & 0xFu) * float(xa0[it][3])
+                    + float((wd.x >> 16) & 0xFu) * float(xa1[it][0]) + float((wd.x >> 20) & 0xFu) * float(xa1[it][1])
+                    + float((wd.x >> 24) & 0xFu) * float(xa1[it][2]) + float((wd.x >> 28) & 0xFu) * float(xa1[it][3])
+                    + float((wd.y >> 0) & 0xFu) * float(xa2[it][0]) + float((wd.y >> 4) & 0xFu) * float(xa2[it][1])
+                    + float((wd.y >> 8) & 0xFu) * float(xa2[it][2]) + float((wd.y >> 12) & 0xFu) * float(xa2[it][3])
+                    + float((wd.y >> 16) & 0xFu) * float(xa3[it][0]) + float((wd.y >> 20) & 0xFu) * float(xa3[it][1])
+                    + float((wd.y >> 24) & 0xFu) * float(xa3[it][2]) + float((wd.y >> 28) & 0xFu) * float(xa3[it][3]);
+            sh_acc += d * sc + xsum[it] * bi;
+        }
+        const float sh_sum = simd_sum(sh_acc);
+        if (lane == 0u) {
+            const float gv = float(bfloat(sh_sum));
+            sh_gate_out[b] = float(bfloat(1.0f / (1.0f + metal::precise::exp(-gv))));
+        }
+    }
+
+    threadgroup float tg_logits[128];
+    for (uint r = sg; r < 128u; r += 8u) {
+        float acc = 0.0f;
+        #pragma unroll
+        for (uint it = 0u; it < 2u; ++it) {
+            const uint g = it * 8u + gl;
+            const size_t woff = (size_t)r * 512u + (size_t)g * 32u + (size_t)sub * 8u;
+            const uint2 wd = *((const device uint2*)(w + woff));
+            const float sc = float(scales[(size_t)r * 16u + g]);
+            const float bi = float(biases[(size_t)r * 16u + g]);
+            float d = float((wd.x >> 0) & 0xFu) * float(xa0[it][0]) + float((wd.x >> 4) & 0xFu) * float(xa0[it][1])
+                    + float((wd.x >> 8) & 0xFu) * float(xa0[it][2]) + float((wd.x >> 12) & 0xFu) * float(xa0[it][3])
+                    + float((wd.x >> 16) & 0xFu) * float(xa1[it][0]) + float((wd.x >> 20) & 0xFu) * float(xa1[it][1])
+                    + float((wd.x >> 24) & 0xFu) * float(xa1[it][2]) + float((wd.x >> 28) & 0xFu) * float(xa1[it][3])
+                    + float((wd.y >> 0) & 0xFu) * float(xa2[it][0]) + float((wd.y >> 4) & 0xFu) * float(xa2[it][1])
+                    + float((wd.y >> 8) & 0xFu) * float(xa2[it][2]) + float((wd.y >> 12) & 0xFu) * float(xa2[it][3])
+                    + float((wd.y >> 16) & 0xFu) * float(xa3[it][0]) + float((wd.y >> 20) & 0xFu) * float(xa3[it][1])
+                    + float((wd.y >> 24) & 0xFu) * float(xa3[it][2]) + float((wd.y >> 28) & 0xFu) * float(xa3[it][3]);
+            acc += d * sc + xsum[it] * bi;
+        }
+        const float sum_r = simd_sum(acc);
+        if (lane == 0u) tg_logits[r] = float(bfloat(sum_r));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float max_l = tg_logits[0];
+        for (uint e = 1u; e < 128u; ++e) max_l = max(max_l, tg_logits[e]);
+        float probs[128];
+        float sum_p = 0.0f;
+        for (uint e = 0u; e < 128u; ++e) {
+            probs[e] = metal::precise::exp(tg_logits[e] - max_l);
+            sum_p += probs[e];
+        }
+        const float inv_p = 1.0f / sum_p;
+        for (uint e = 0u; e < 128u; ++e) probs[e] *= inv_p;
+
+        float top_sum = 0.0f;
+        float vals[6];
+        uint idxs[6];
+        for (uint k = 0u; k < 6u; ++k) {
+            uint best_i = 0u;
+            float best_v = -1.0f;
+            for (uint e = 0u; e < 128u; ++e) {
+                if (probs[e] > best_v) {
+                    best_v = probs[e];
+                    best_i = e;
+                }
+            }
+            idxs[k] = best_i;
+            vals[k] = best_v;
+            top_sum += best_v;
+            probs[best_i] = -2.0f;
+        }
+        const float inv_top = 1.0f / top_sum;
+        for (uint k = 0u; k < 6u; ++k) {
+            top_idx[(size_t)b * 6u + k] = idxs[k];
+            top_w[(size_t)b * 6u + k] = vals[k] * inv_top;
+        }
+    }
+}
+
+// TP5. Batched Talker Routed MoE Gate+Up+SwiGLU: Grid (48, 6, B), TG (128, 1, 1).
+kernel void talker_moe_gu_swiglu_q4_batch(
+    const device bfloat* x [[buffer(0)]],
+    const device uint* top_idx [[buffer(1)]],
+    const device uchar* w_gu [[buffer(2)]],
+    const device bfloat* sc_gu [[buffer(3)]],
+    const device bfloat* bs_gu [[buffer(4)]],
+    device bfloat* mid [[buffer(5)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x;
+    const uint slot = tgid.y;
+    const uint b = tgid.z;
+    const uint e = top_idx[(size_t)b * 6u + slot];
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint col_base = tgid.x * 8u + sg * 2u;
+    const uint gl = lane >> 2u;
+    const uint sub = lane & 3u;
+    const device bfloat* xb = x + (size_t)b * 1024u;
+
+    float ag[2] = {0.0f, 0.0f};
+    float au[2] = {0.0f, 0.0f};
+    for (uint it = 0u; it < 2u; ++it) {
+        const uint g = it * 8u + gl;
+        const uint k0 = g * 64u + sub * 16u;
+        const bfloat4 a0 = *((const device bfloat4*)(xb + k0 + 0u));
+        const bfloat4 a1 = *((const device bfloat4*)(xb + k0 + 4u));
+        const bfloat4 a2 = *((const device bfloat4*)(xb + k0 + 8u));
+        const bfloat4 a3 = *((const device bfloat4*)(xb + k0 + 12u));
+        const float xs = (float(a0[0]) + float(a0[1]) + float(a0[2]) + float(a0[3]))
+                       + (float(a1[0]) + float(a1[1]) + float(a1[2]) + float(a1[3]))
+                       + (float(a2[0]) + float(a2[1]) + float(a2[2]) + float(a2[3]))
+                       + (float(a3[0]) + float(a3[1]) + float(a3[2]) + float(a3[3]));
+        const size_t woff = (size_t)g * 32u + (size_t)sub * 8u;
+        #pragma unroll
+        for (uint r = 0u; r < 2u; ++r) {
+            const size_t rg = (size_t)e * 768u + (size_t)(col_base + r);
+            const size_t ru = rg + 384u;
+            {
+                const uint2 wd = *((const device uint2*)(w_gu + rg * 512u + woff));
+                const float sc = float(sc_gu[rg * 16u + g]);
+                const float bi = float(bs_gu[rg * 16u + g]);
+                float d = float((wd.x >> 0) & 0xFu) * float(a0[0]) + float((wd.x >> 4) & 0xFu) * float(a0[1])
+                        + float((wd.x >> 8) & 0xFu) * float(a0[2]) + float((wd.x >> 12) & 0xFu) * float(a0[3])
+                        + float((wd.x >> 16) & 0xFu) * float(a1[0]) + float((wd.x >> 20) & 0xFu) * float(a1[1])
+                        + float((wd.x >> 24) & 0xFu) * float(a1[2]) + float((wd.x >> 28) & 0xFu) * float(a1[3])
+                        + float((wd.y >> 0) & 0xFu) * float(a2[0]) + float((wd.y >> 4) & 0xFu) * float(a2[1])
+                        + float((wd.y >> 8) & 0xFu) * float(a2[2]) + float((wd.y >> 12) & 0xFu) * float(a2[3])
+                        + float((wd.y >> 16) & 0xFu) * float(a3[0]) + float((wd.y >> 20) & 0xFu) * float(a3[1])
+                        + float((wd.y >> 24) & 0xFu) * float(a3[2]) + float((wd.y >> 28) & 0xFu) * float(a3[3]);
+                ag[r] += d * sc + xs * bi;
+            }
+            {
+                const uint2 wd = *((const device uint2*)(w_gu + ru * 512u + woff));
+                const float sc = float(sc_gu[ru * 16u + g]);
+                const float bi = float(bs_gu[ru * 16u + g]);
+                float d = float((wd.x >> 0) & 0xFu) * float(a0[0]) + float((wd.x >> 4) & 0xFu) * float(a0[1])
+                        + float((wd.x >> 8) & 0xFu) * float(a0[2]) + float((wd.x >> 12) & 0xFu) * float(a0[3])
+                        + float((wd.x >> 16) & 0xFu) * float(a1[0]) + float((wd.x >> 20) & 0xFu) * float(a1[1])
+                        + float((wd.x >> 24) & 0xFu) * float(a1[2]) + float((wd.x >> 28) & 0xFu) * float(a1[3])
+                        + float((wd.y >> 0) & 0xFu) * float(a2[0]) + float((wd.y >> 4) & 0xFu) * float(a2[1])
+                        + float((wd.y >> 8) & 0xFu) * float(a2[2]) + float((wd.y >> 12) & 0xFu) * float(a2[3])
+                        + float((wd.y >> 16) & 0xFu) * float(a3[0]) + float((wd.y >> 20) & 0xFu) * float(a3[1])
+                        + float((wd.y >> 24) & 0xFu) * float(a3[2]) + float((wd.y >> 28) & 0xFu) * float(a3[3]);
+                au[r] += d * sc + xs * bi;
+            }
+        }
+    }
+    #pragma unroll
+    for (uint r = 0u; r < 2u; ++r) {
+        const float sg_v = simd_sum(ag[r]);
+        const float su_v = simd_sum(au[r]);
+        if (lane == 0u) {
+            const bfloat ga = bfloat(sg_v / (1.0f + metal::precise::exp(-sg_v)));
+            mid[((size_t)b * 6u + (size_t)slot) * 384u + (size_t)(col_base + r)] = bfloat(float(ga) * float(bfloat(su_v)));
+        }
+    }
+}
+
+// TP6. Batched Talker Shared Expert Gate+Up+SwiGLU: Grid (96, B, 1), TG (128, 1, 1).
+kernel void talker_shared_gu_swiglu_q4_batch(
+    const device bfloat* x [[buffer(0)]],
+    const device uchar* w_gu [[buffer(1)]],
+    const device bfloat* sc_gu [[buffer(2)]],
+    const device bfloat* bs_gu [[buffer(3)]],
+    device bfloat* sh_mid [[buffer(4)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x;
+    const uint b = tgid.y;
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint col_base = tgid.x * 8u + sg * 2u;
+    const uint gl = lane >> 2u;
+    const uint sub = lane & 3u;
+    const device bfloat* xb = x + (size_t)b * 1024u;
+
+    float ag[2] = {0.0f, 0.0f};
+    float au[2] = {0.0f, 0.0f};
+    for (uint it = 0u; it < 2u; ++it) {
+        const uint g = it * 8u + gl;
+        const uint k0 = g * 64u + sub * 16u;
+        const bfloat4 a0 = *((const device bfloat4*)(xb + k0 + 0u));
+        const bfloat4 a1 = *((const device bfloat4*)(xb + k0 + 4u));
+        const bfloat4 a2 = *((const device bfloat4*)(xb + k0 + 8u));
+        const bfloat4 a3 = *((const device bfloat4*)(xb + k0 + 12u));
+        const float xs = (float(a0[0]) + float(a0[1]) + float(a0[2]) + float(a0[3]))
+                       + (float(a1[0]) + float(a1[1]) + float(a1[2]) + float(a1[3]))
+                       + (float(a2[0]) + float(a2[1]) + float(a2[2]) + float(a2[3]))
+                       + (float(a3[0]) + float(a3[1]) + float(a3[2]) + float(a3[3]));
+        const size_t woff = (size_t)g * 32u + (size_t)sub * 8u;
+        #pragma unroll
+        for (uint r = 0u; r < 2u; ++r) {
+            const size_t rg = (size_t)(col_base + r);
+            const size_t ru = rg + 768u;
+            {
+                const uint2 wd = *((const device uint2*)(w_gu + rg * 512u + woff));
+                const float sc = float(sc_gu[rg * 16u + g]);
+                const float bi = float(bs_gu[rg * 16u + g]);
+                float d = float((wd.x >> 0) & 0xFu) * float(a0[0]) + float((wd.x >> 4) & 0xFu) * float(a0[1])
+                        + float((wd.x >> 8) & 0xFu) * float(a0[2]) + float((wd.x >> 12) & 0xFu) * float(a0[3])
+                        + float((wd.x >> 16) & 0xFu) * float(a1[0]) + float((wd.x >> 20) & 0xFu) * float(a1[1])
+                        + float((wd.x >> 24) & 0xFu) * float(a1[2]) + float((wd.x >> 28) & 0xFu) * float(a1[3])
+                        + float((wd.y >> 0) & 0xFu) * float(a2[0]) + float((wd.y >> 4) & 0xFu) * float(a2[1])
+                        + float((wd.y >> 8) & 0xFu) * float(a2[2]) + float((wd.y >> 12) & 0xFu) * float(a2[3])
+                        + float((wd.y >> 16) & 0xFu) * float(a3[0]) + float((wd.y >> 20) & 0xFu) * float(a3[1])
+                        + float((wd.y >> 24) & 0xFu) * float(a3[2]) + float((wd.y >> 28) & 0xFu) * float(a3[3]);
+                ag[r] += d * sc + xs * bi;
+            }
+            {
+                const uint2 wd = *((const device uint2*)(w_gu + ru * 512u + woff));
+                const float sc = float(sc_gu[ru * 16u + g]);
+                const float bi = float(bs_gu[ru * 16u + g]);
+                float d = float((wd.x >> 0) & 0xFu) * float(a0[0]) + float((wd.x >> 4) & 0xFu) * float(a0[1])
+                        + float((wd.x >> 8) & 0xFu) * float(a0[2]) + float((wd.x >> 12) & 0xFu) * float(a0[3])
+                        + float((wd.x >> 16) & 0xFu) * float(a1[0]) + float((wd.x >> 20) & 0xFu) * float(a1[1])
+                        + float((wd.x >> 24) & 0xFu) * float(a1[2]) + float((wd.x >> 28) & 0xFu) * float(a1[3])
+                        + float((wd.y >> 0) & 0xFu) * float(a2[0]) + float((wd.y >> 4) & 0xFu) * float(a2[1])
+                        + float((wd.y >> 8) & 0xFu) * float(a2[2]) + float((wd.y >> 12) & 0xFu) * float(a2[3])
+                        + float((wd.y >> 16) & 0xFu) * float(a3[0]) + float((wd.y >> 20) & 0xFu) * float(a3[1])
+                        + float((wd.y >> 24) & 0xFu) * float(a3[2]) + float((wd.y >> 28) & 0xFu) * float(a3[3]);
+                au[r] += d * sc + xs * bi;
+            }
+        }
+    }
+    #pragma unroll
+    for (uint r = 0u; r < 2u; ++r) {
+        const float sg_v = simd_sum(ag[r]);
+        const float su_v = simd_sum(au[r]);
+        if (lane == 0u) {
+            const bfloat ga = bfloat(sg_v / (1.0f + metal::precise::exp(-sg_v)));
+            sh_mid[(size_t)b * 768u + (size_t)(col_base + r)] = bfloat(float(ga) * float(bfloat(su_v)));
+        }
+    }
+}
+
+// TP7. Batched Talker MoE Down + Shared Down + Residual Add into h_io [B, 1024].
+// Grid: (128, B, 1), TG: (128, 1, 1).
+kernel void talker_moe_shared_down_combine_q4_batch(
+    const device bfloat* mid [[buffer(0)]],
+    const device uint* top_idx [[buffer(1)]],
+    const device float* top_w [[buffer(2)]],
+    const device uchar* w_d [[buffer(3)]],
+    const device bfloat* sc_d [[buffer(4)]],
+    const device bfloat* bs_d [[buffer(5)]],
+    const device bfloat* sh_mid [[buffer(6)]],
+    const device float* sh_gate [[buffer(7)]],
+    const device uchar* sh_w_d [[buffer(8)]],
+    const device bfloat* sh_sc_d [[buffer(9)]],
+    const device bfloat* sh_bs_d [[buffer(10)]],
+    device bfloat* h_io [[buffer(11)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x;
+    const uint b = tgid.y;
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint col0 = tgid.x * 8u + sg * 2u;
+
+    const bool act_r = (lane < 12u);
+    const uint gr = lane >> 1u;
+    const uint hr = lane & 1u;
+    const uint k0r = gr * 64u + hr * 32u;
+    const size_t woff_r = (size_t)gr * 32u + (size_t)hr * 16u;
+
+    float total0 = 0.0f;
+    float total1 = 0.0f;
+    for (uint slot = 0u; slot < 6u; ++slot) {
+        const uint e = top_idx[(size_t)b * 6u + slot];
+        const float w_slot = top_w[(size_t)b * 6u + slot];
+        float p0 = 0.0f, p1 = 0.0f;
+        if (act_r) {
+            const device bfloat* xr = mid + ((size_t)b * 6u + (size_t)slot) * 384u + k0r;
+            const bfloat4 a0 = *((const device bfloat4*)(xr + 0u));
+            const bfloat4 a1 = *((const device bfloat4*)(xr + 4u));
+            const bfloat4 a2 = *((const device bfloat4*)(xr + 8u));
+            const bfloat4 a3 = *((const device bfloat4*)(xr + 12u));
+            const bfloat4 a4 = *((const device bfloat4*)(xr + 16u));
+            const bfloat4 a5 = *((const device bfloat4*)(xr + 20u));
+            const bfloat4 a6 = *((const device bfloat4*)(xr + 24u));
+            const bfloat4 a7 = *((const device bfloat4*)(xr + 28u));
+            const float xs = (float(a0[0]) + float(a0[1]) + float(a0[2]) + float(a0[3]))
+                           + (float(a1[0]) + float(a1[1]) + float(a1[2]) + float(a1[3]))
+                           + (float(a2[0]) + float(a2[1]) + float(a2[2]) + float(a2[3]))
+                           + (float(a3[0]) + float(a3[1]) + float(a3[2]) + float(a3[3]))
+                           + (float(a4[0]) + float(a4[1]) + float(a4[2]) + float(a4[3]))
+                           + (float(a5[0]) + float(a5[1]) + float(a5[2]) + float(a5[3]))
+                           + (float(a6[0]) + float(a6[1]) + float(a6[2]) + float(a6[3]))
+                           + (float(a7[0]) + float(a7[1]) + float(a7[2]) + float(a7[3]));
+            #pragma unroll
+            for (uint r = 0u; r < 2u; ++r) {
+                const size_t row = (size_t)e * 1024u + (size_t)(col0 + r);
+                const uint4 wd = *((const device uint4*)(w_d + row * 192u + woff_r));
+                const float sc = float(sc_d[row * 6u + gr]);
+                const float bi = float(bs_d[row * 6u + gr]);
+                float d = float((wd.x >> 0) & 0xFu) * float(a0[0]) + float((wd.x >> 4) & 0xFu) * float(a0[1])
+                        + float((wd.x >> 8) & 0xFu) * float(a0[2]) + float((wd.x >> 12) & 0xFu) * float(a0[3])
+                        + float((wd.x >> 16) & 0xFu) * float(a1[0]) + float((wd.x >> 20) & 0xFu) * float(a1[1])
+                        + float((wd.x >> 24) & 0xFu) * float(a1[2]) + float((wd.x >> 28) & 0xFu) * float(a1[3])
+                        + float((wd.y >> 0) & 0xFu) * float(a2[0]) + float((wd.y >> 4) & 0xFu) * float(a2[1])
+                        + float((wd.y >> 8) & 0xFu) * float(a2[2]) + float((wd.y >> 12) & 0xFu) * float(a2[3])
+                        + float((wd.y >> 16) & 0xFu) * float(a3[0]) + float((wd.y >> 20) & 0xFu) * float(a3[1])
+                        + float((wd.y >> 24) & 0xFu) * float(a3[2]) + float((wd.y >> 28) & 0xFu) * float(a3[3])
+                        + float((wd.z >> 0) & 0xFu) * float(a4[0]) + float((wd.z >> 4) & 0xFu) * float(a4[1])
+                        + float((wd.z >> 8) & 0xFu) * float(a4[2]) + float((wd.z >> 12) & 0xFu) * float(a4[3])
+                        + float((wd.z >> 16) & 0xFu) * float(a5[0]) + float((wd.z >> 20) & 0xFu) * float(a5[1])
+                        + float((wd.z >> 24) & 0xFu) * float(a5[2]) + float((wd.z >> 28) & 0xFu) * float(a5[3])
+                        + float((wd.w >> 0) & 0xFu) * float(a6[0]) + float((wd.w >> 4) & 0xFu) * float(a6[1])
+                        + float((wd.w >> 8) & 0xFu) * float(a6[2]) + float((wd.w >> 12) & 0xFu) * float(a6[3])
+                        + float((wd.w >> 16) & 0xFu) * float(a7[0]) + float((wd.w >> 20) & 0xFu) * float(a7[1])
+                        + float((wd.w >> 24) & 0xFu) * float(a7[2]) + float((wd.w >> 28) & 0xFu) * float(a7[3]);
+                if (r == 0u) p0 = d * sc + xs * bi;
+                else         p1 = d * sc + xs * bi;
+            }
+        }
+        total0 += float(bfloat(simd_sum(p0))) * w_slot;
+        total1 += float(bfloat(simd_sum(p1))) * w_slot;
+    }
+
+    const bool act_s = (lane < 24u);
+    const uint gs = lane >> 1u;
+    const uint hs = lane & 1u;
+    const uint k0s = gs * 64u + hs * 32u;
+    const size_t woff_s = (size_t)gs * 32u + (size_t)hs * 16u;
+    float sp0 = 0.0f, sp1 = 0.0f;
+    if (act_s) {
+        const device bfloat* xs_ptr = sh_mid + (size_t)b * 768u + k0s;
+        const bfloat4 a0 = *((const device bfloat4*)(xs_ptr + 0u));
+        const bfloat4 a1 = *((const device bfloat4*)(xs_ptr + 4u));
+        const bfloat4 a2 = *((const device bfloat4*)(xs_ptr + 8u));
+        const bfloat4 a3 = *((const device bfloat4*)(xs_ptr + 12u));
+        const bfloat4 a4 = *((const device bfloat4*)(xs_ptr + 16u));
+        const bfloat4 a5 = *((const device bfloat4*)(xs_ptr + 20u));
+        const bfloat4 a6 = *((const device bfloat4*)(xs_ptr + 24u));
+        const bfloat4 a7 = *((const device bfloat4*)(xs_ptr + 28u));
+        const float xs = (float(a0[0]) + float(a0[1]) + float(a0[2]) + float(a0[3]))
+                       + (float(a1[0]) + float(a1[1]) + float(a1[2]) + float(a1[3]))
+                       + (float(a2[0]) + float(a2[1]) + float(a2[2]) + float(a2[3]))
+                       + (float(a3[0]) + float(a3[1]) + float(a3[2]) + float(a3[3]))
+                       + (float(a4[0]) + float(a4[1]) + float(a4[2]) + float(a4[3]))
+                       + (float(a5[0]) + float(a5[1]) + float(a5[2]) + float(a5[3]))
+                       + (float(a6[0]) + float(a6[1]) + float(a6[2]) + float(a6[3]))
+                       + (float(a7[0]) + float(a7[1]) + float(a7[2]) + float(a7[3]));
+        #pragma unroll
+        for (uint r = 0u; r < 2u; ++r) {
+            const size_t row = (size_t)(col0 + r);
+            const uint4 wd = *((const device uint4*)(sh_w_d + row * 384u + woff_s));
+            const float sc = float(sh_sc_d[row * 12u + gs]);
+            const float bi = float(sh_bs_d[row * 12u + gs]);
+            float d = float((wd.x >> 0) & 0xFu) * float(a0[0]) + float((wd.x >> 4) & 0xFu) * float(a0[1])
+                    + float((wd.x >> 8) & 0xFu) * float(a0[2]) + float((wd.x >> 12) & 0xFu) * float(a0[3])
+                    + float((wd.x >> 16) & 0xFu) * float(a1[0]) + float((wd.x >> 20) & 0xFu) * float(a1[1])
+                    + float((wd.x >> 24) & 0xFu) * float(a1[2]) + float((wd.x >> 28) & 0xFu) * float(a1[3])
+                    + float((wd.y >> 0) & 0xFu) * float(a2[0]) + float((wd.y >> 4) & 0xFu) * float(a2[1])
+                    + float((wd.y >> 8) & 0xFu) * float(a2[2]) + float((wd.y >> 12) & 0xFu) * float(a2[3])
+                    + float((wd.y >> 16) & 0xFu) * float(a3[0]) + float((wd.y >> 20) & 0xFu) * float(a3[1])
+                    + float((wd.y >> 24) & 0xFu) * float(a3[2]) + float((wd.y >> 28) & 0xFu) * float(a3[3])
+                    + float((wd.z >> 0) & 0xFu) * float(a4[0]) + float((wd.z >> 4) & 0xFu) * float(a4[1])
+                    + float((wd.z >> 8) & 0xFu) * float(a4[2]) + float((wd.z >> 12) & 0xFu) * float(a4[3])
+                    + float((wd.z >> 16) & 0xFu) * float(a5[0]) + float((wd.z >> 20) & 0xFu) * float(a5[1])
+                    + float((wd.z >> 24) & 0xFu) * float(a5[2]) + float((wd.z >> 28) & 0xFu) * float(a5[3])
+                    + float((wd.w >> 0) & 0xFu) * float(a6[0]) + float((wd.w >> 4) & 0xFu) * float(a6[1])
+                    + float((wd.w >> 8) & 0xFu) * float(a6[2]) + float((wd.w >> 12) & 0xFu) * float(a6[3])
+                    + float((wd.w >> 16) & 0xFu) * float(a7[0]) + float((wd.w >> 20) & 0xFu) * float(a7[1])
+                    + float((wd.w >> 24) & 0xFu) * float(a7[2]) + float((wd.w >> 28) & 0xFu) * float(a7[3]);
+            if (r == 0u) sp0 = d * sc + xs * bi;
+            else         sp1 = d * sc + xs * bi;
+        }
+    }
+    const float sh_v0 = float(bfloat(simd_sum(sp0))) * sh_gate[b];
+    const float sh_v1 = float(bfloat(simd_sum(sp1))) * sh_gate[b];
+    if (lane == 0u) {
+        device bfloat* hb = h_io + (size_t)b * 1024u;
+        hb[col0]      = bfloat(float(hb[col0]) + float(bfloat(total0)) + float(bfloat(sh_v0)));
+        hb[col0 + 1u] = bfloat(float(hb[col0 + 1u]) + float(bfloat(total1)) + float(bfloat(sh_v1)));
+    }
+}

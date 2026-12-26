@@ -142,52 +142,54 @@ fn applyPreMixes(
 }
 
 pub export fn mhc_pre(
-    w: *const MhcWeights,
-    residual: [*]const f32,
-    out_input: [*]f32,
-    out_post: [*]f32,
-    out_comb: [*]f32,
+    w_opt: ?*const MhcWeights,
+    residual_opt: ?[*]const f32,
+    out_input_opt: ?[*]f32,
+    out_post_opt: ?[*]f32,
+    out_comb_opt: ?[*]f32,
 ) callconv(.c) void {
+    const w = w_opt orelse return;
+    const residual = residual_opt orelse return;
+    const out_input = out_input_opt orelse return;
+    const out_post = out_post_opt orelse return;
+    const out_comb = out_comb_opt orelse return;
     var mixes: [MIX3]f32 = undefined;
     preNormFn(w, residual, &mixes);
     applyPreMixes(&mixes, w.base, w.scale, residual, out_input, out_post, out_comb, null);
 }
 
 pub export fn mhc_pre_f16(
-    w: *const MhcWeightsF16,
-    residual: [*]const f32,
-    out_input: [*]f32,
-    out_post: [*]f32,
-    out_comb: [*]f32,
+    w_opt: ?*const MhcWeightsF16,
+    residual_opt: ?[*]const f32,
+    out_input_opt: ?[*]f32,
+    out_post_opt: ?[*]f32,
+    out_comb_opt: ?[*]f32,
 ) callconv(.c) void {
+    const w = w_opt orelse return;
+    const residual = residual_opt orelse return;
+    const out_input = out_input_opt orelse return;
+    const out_post = out_post_opt orelse return;
+    const out_comb = out_comb_opt orelse return;
     var mixes: [MIX3]f32 = undefined;
     preNormFnF16(w, residual, &mixes);
     applyPreMixes(&mixes, w.base, w.scale, residual, out_input, out_post, out_comb, null);
-}
-
-pub export fn mhc_pre_with_premix(
-    w: *const MhcWeights,
-    residual: [*]const f32,
-    out_input: [*]f32,
-    out_post: [*]f32,
-    out_comb: [*]f32,
-    out_premix: [*]f32,
-) callconv(.c) void {
-    var mixes: [MIX3]f32 = undefined;
-    preNormFn(w, residual, &mixes);
-    applyPreMixes(&mixes, w.base, w.scale, residual, out_input, out_post, out_comb, out_premix);
 }
 
 /// Thread-safe, aliasing-safe `mhc_post`: computes all 4 streams for each column
 /// `d` in registers before writing back, supporting `out_residual == residual`
 /// with zero shared static storage.
 pub export fn mhc_post(
-    x: [*]const f32,
-    residual: [*]const f32,
-    post: [*]const f32,
-    comb: [*]const f32,
-    out_residual: [*]f32,
+    x_opt: ?[*]const f32,
+    residual_opt: ?[*]const f32,
+    post_opt: ?[*]const f32,
+    comb_opt: ?[*]const f32,
+    out_residual_opt: ?[*]f32,
 ) callconv(.c) void {
+    const x = x_opt orelse return;
+    const residual = residual_opt orelse return;
+    const post = post_opt orelse return;
+    const comb = comb_opt orelse return;
+    const out_residual = out_residual_opt orelse return;
     for (0..DIM) |d| {
         const xd = x[d];
         const r0 = residual[0 * DIM + d];
@@ -208,32 +210,18 @@ pub export fn mhc_post(
     }
 }
 
-pub export fn mhc_head_compress(
-    w: *const MhcWeights,
-    residual: [*]const f32,
-    out: [*]f32,
-) callconv(.c) void {
-    var mixes: [MIX3]f32 = undefined;
-    preNormFn(w, residual, &mixes);
-    var mix: [HC]f32 = undefined;
-    for (0..HC) |m| {
-        const biased = mixes[m] * w.scale[0] + w.base[m];
-        mix[m] = 1.0 / (1.0 + @exp(-biased)) + HC_EPS;
-    }
-    for (0..DIM) |d| {
-        var acc: f32 = 0.0;
-        for (0..HC) |m| acc += mix[m] * residual[m * DIM + d];
-        out[d] = acc;
-    }
-}
-
 pub export fn hyper_head_compress(
-    fn_w: [*]const f32,
-    base: [*]const f32,
-    scale: [*]const f32,
-    residual: [*]const f32,
-    out: [*]f32,
+    fn_w_opt: ?[*]const f32,
+    base_opt: ?[*]const f32,
+    scale_opt: ?[*]const f32,
+    residual_opt: ?[*]const f32,
+    out_opt: ?[*]f32,
 ) callconv(.c) void {
+    const fn_w = fn_w_opt orelse return;
+    const base = base_opt orelse return;
+    const scale = scale_opt orelse return;
+    const residual = residual_opt orelse return;
+    const out = out_opt orelse return;
     var ss: f64 = 0.0;
     for (0..MHC_H) |i| {
         const v: f64 = residual[i];

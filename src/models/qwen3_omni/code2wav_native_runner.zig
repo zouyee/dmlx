@@ -375,6 +375,8 @@ pub const Code2WavNativeRunner = struct {
         for (0..4) |i| view.dec_blocks[i] = dec_blocks[i].toView();
         view.dec_snake = dec_snake.toView();
         view.dec_out = dec_out.toView();
+        view.shared_dev = rt.device();
+        view.shared_queue = rt.queue();
 
         const engine = c2w.c2w_native_create(&view) orelse return error.Code2WavNativeCreateFailed;
 
@@ -427,6 +429,53 @@ pub const Code2WavNativeRunner = struct {
         if (c2w.c2w_native_decode(self.engine, frames.ptr, @intCast(frame_count), out_pcm.ptr) != 0) {
             return error.Code2WavNativeDecodeFailed;
         }
+    }
+};
+
+/// Streaming chunked vocoder scheduler over `Code2WavNativeRunner`: emits frame 1
+/// immediately for low first-audio latency, then decodes 25-frame steady chunks
+/// (relying on the stateful incremental Metal Code2Wav engine), and flushes the tail.
+pub const NativeSpeechStream = struct {
+    allocator: std.mem.Allocator,
+    vocoder: *Code2WavNativeRunner,
+    first_chunk_frames: usize = 1,
+    steady_chunk_frames: usize = 25,
+    frames: std.ArrayListUnmanaged([16]u32) = .empty,
+    emitted_frames: usize = 0,
+
+    pub fn init(allocator: std.mem.Allocator, vocoder: *Code2WavNativeRunner) NativeSpeechStream {
+        vocoder.reset();
+        return .{
+            .allocator = allocator,
+            .vocoder = vocoder,
+        };
+    }
+
+    pub fn deinit(self: *NativeSpeechStream) void {
+        self.frames.deinit(self.allocator);
+    }
+
+    pub fn pushFrame(self: *NativeSpeechStream, frame: [16]u32) !?[]f32 {
+        try self.frames.append(self.allocator, frame);
+        const target = if (self.emitted_frames == 0) self.first_chunk_frames else self.steady_chunk_frames;
+        if (self.frames.items.len - self.emitted_frames < target) return null;
+        return try self.decodePending();
+    }
+
+    pub fn flush(self: *NativeSpeechStream) !?[]f32 {
+        if (self.emitted_frames >= self.frames.items.len) return null;
+        return try self.decodePending();
+    }
+
+    fn decodePending(self: *NativeSpeechStream) ![]f32 {
+        const pending = self.frames.items[self.emitted_frames..];
+        const count = pending.len;
+        const pcm = try self.allocator.alloc(f32, count * samples_per_frame);
+        errdefer self.allocator.free(pcm);
+        const flat_u32: [*]const u32 = @ptrCast(pending.ptr);
+        try self.vocoder.decodeFrames(flat_u32[0 .. count * 16], count, pcm);
+        self.emitted_frames = self.frames.items.len;
+        return pcm;
     }
 };
 

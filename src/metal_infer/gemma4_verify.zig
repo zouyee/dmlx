@@ -1805,21 +1805,6 @@ pub export fn gemma4_native_rollback_kv_slot(e_opt: ?*Gemma4NativeEngine, slot: 
     e.slot_valid_len[@intCast(slot)] = @max(new_pos, 0);
 }
 
-pub export fn gemma4_native_kv_capacity(e_opt: ?*const Gemma4NativeEngine) callconv(.c) i32 {
-    const e = asConstEngine(e_opt) orelse return 0;
-    return e.kv_cap;
-}
-
-pub export fn gemma4_native_get_shared_ctx(e_opt: ?*Gemma4NativeEngine, out_dev: *?*anyopaque, out_queue: *?*anyopaque) callconv(.c) void {
-    const e = asEngine(e_opt) orelse {
-        out_dev.* = null;
-        out_queue.* = null;
-        return;
-    };
-    out_dev.* = e.dev;
-    out_queue.* = e.queue;
-}
-
 pub export fn gemma4_native_select_slot(e_opt: ?*Gemma4NativeEngine, slot: i32) callconv(.c) c_int {
     const e = asEngine(e_opt) orelse return -1;
     if (slot < 0 or slot >= @as(i32, G4_MAX_SLOTS)) return -1;
@@ -1915,27 +1900,9 @@ pub export fn gemma4_native_taps_bf16(e_opt: ?*Gemma4NativeEngine) callconv(.c) 
     return mtl.dmlx_mtl_buf_contents(e.b_taps_bf16);
 }
 
-pub export fn gemma4_native_read_logits_row(
-    e_opt: ?*Gemma4NativeEngine,
-    row_idx: i32,
-    out_row_f32: [*]f32,
-) callconv(.c) c_int {
-    const e = asEngine(e_opt) orelse return -1;
-    if (row_idx < 0 or row_idx >= e.last_logits_rows) return -1;
-    const vu: usize = @intCast(e.vocab);
-    const src = vc.bufConstPtr(f32, e.b_logits) + @as(usize, @intCast(row_idx)) * vu;
-    if (e.final_logit_softcap > 0.0 and !e.last_logits_softcapped) {
-        const cap = e.final_logit_softcap;
-        for (0..vu) |i| out_row_f32[i] = cap * std.math.tanh(src[i] / cap);
-    } else {
-        @memcpy(out_row_f32[0..vu], src[0..vu]);
-    }
-    return 0;
-}
-
 pub export fn gemma4_native_forward_embeds(
-    e_raw: *Gemma4NativeEngine,
-    inputs_f32: [*]const f32,
+    e_raw: ?*Gemma4NativeEngine,
+    inputs_f32_opt: ?[*]const f32,
     bidir_group_ids: ?[*]const i32,
     n_tokens: i32,
     start_pos: i32,
@@ -1945,6 +1912,7 @@ pub export fn gemma4_native_forward_embeds(
     out_taps_f32: ?[*]f32,
 ) callconv(.c) c_int {
     const e = asEngine(e_raw) orelse return -1;
+    const inputs_f32 = inputs_f32_opt orelse return -1;
     return forwardCore(
         e,
         null,
@@ -1969,8 +1937,8 @@ pub export fn gemma4_native_forward_embeds(
 }
 
 pub export fn gemma4_native_forward_ids_ex(
-    e_raw: *Gemma4NativeEngine,
-    token_ids: [*]const u32,
+    e_raw: ?*Gemma4NativeEngine,
+    token_ids_opt: ?[*]const u32,
     n_tokens: i32,
     start_pos: i32,
     logits_last_only: i32,
@@ -1979,6 +1947,7 @@ pub export fn gemma4_native_forward_ids_ex(
     out_taps_f32: ?[*]f32,
 ) callconv(.c) c_int {
     const e = asEngine(e_raw) orelse return -1;
+    const token_ids = token_ids_opt orelse return -1;
     return forwardCore(
         e,
         token_ids,
@@ -2003,12 +1972,12 @@ pub export fn gemma4_native_forward_ids_ex(
 }
 
 pub export fn gemma4_native_verify_tree_reject(
-    e_raw: *Gemma4NativeEngine,
-    token_ids: [*]const u32,
-    parents: [*]const i32,
+    e_raw: ?*Gemma4NativeEngine,
+    token_ids_opt: ?[*]const u32,
+    parents_opt: ?[*]const i32,
     L: i32,
     start_pos: i32,
-    out_tokens: [*]i32,
+    out_tokens_opt: ?[*]i32,
     sample_temp: f32,
     sample_top_k: i32,
     sample_top_p: f32,
@@ -2016,6 +1985,9 @@ pub export fn gemma4_native_verify_tree_reject(
     reject_rows: ?*const anyopaque,
 ) callconv(.c) c_int {
     const e = asEngine(e_raw) orelse return -1;
+    const token_ids = token_ids_opt orelse return -1;
+    const parents = parents_opt orelse return -1;
+    const out_tokens = out_tokens_opt orelse return -1;
     if (L <= 0 or L > 16) return -1;
     return forwardCore(
         e,
@@ -2041,12 +2013,12 @@ pub export fn gemma4_native_verify_tree_reject(
 }
 
 pub export fn gemma4_native_verify_tree_chained(
-    e_raw: *Gemma4NativeEngine,
-    token_ids: [*]const u32,
-    parents: [*]const i32,
+    e_raw: ?*Gemma4NativeEngine,
+    token_ids_opt: ?[*]const u32,
+    parents_opt: ?[*]const i32,
     L: i32,
     start_pos: i32,
-    out_tokens: [*]i32,
+    out_tokens_opt: ?[*]i32,
     sample_temp: f32,
     sample_top_k: i32,
     sample_top_p: f32,
@@ -2057,6 +2029,9 @@ pub export fn gemma4_native_verify_tree_chained(
     out_acc_path: ?[*]i32,
 ) callconv(.c) c_int {
     const e = asEngine(e_raw) orelse return -1;
+    const token_ids = token_ids_opt orelse return -1;
+    const parents = parents_opt orelse return -1;
+    const out_tokens = out_tokens_opt orelse return -1;
     if (L <= 0 or L > 16) return -1;
     return forwardCore(
         e,
@@ -2082,12 +2057,12 @@ pub export fn gemma4_native_verify_tree_chained(
 }
 
 pub export fn gemma4_native_verify_tree(
-    e_raw: *Gemma4NativeEngine,
-    token_ids: [*]const u32,
-    parents: [*]const i32,
+    e_raw: ?*Gemma4NativeEngine,
+    token_ids: ?[*]const u32,
+    parents: ?[*]const i32,
     L: i32,
     start_pos: i32,
-    out_tokens: [*]i32,
+    out_tokens: ?[*]i32,
     sample_temp: f32,
     sample_top_k: i32,
     sample_top_p: f32,
@@ -2109,18 +2084,18 @@ pub export fn gemma4_native_verify_tree(
 }
 
 pub export fn gemma4_native_verify_pair_trees_ex(
-    e_raw: *Gemma4NativeEngine,
-    ids_a: [*]const u32,
-    parents_a: [*]const i32,
+    e_raw: ?*Gemma4NativeEngine,
+    ids_a_opt: ?[*]const u32,
+    parents_a_opt: ?[*]const i32,
     n_a: i32,
     pos_a: i32,
-    ids_b: [*]const u32,
-    parents_b: [*]const i32,
+    ids_b_opt: ?[*]const u32,
+    parents_b_opt: ?[*]const i32,
     n_b: i32,
     pos_b: i32,
     row_sample_params: ?[*]const DmlxRowSampleParams,
-    out_a: [*]i32,
-    out_b: [*]i32,
+    out_a_opt: ?[*]i32,
+    out_b_opt: ?[*]i32,
     cap_a: i32,
     cap_b: i32,
     out_acc_len_a: ?*i32,
@@ -2129,6 +2104,12 @@ pub export fn gemma4_native_verify_pair_trees_ex(
     out_acc_path_b: ?[*]i32,
 ) callconv(.c) c_int {
     const e = asEngine(e_raw) orelse return -1;
+    const ids_a = ids_a_opt orelse return -1;
+    const parents_a = parents_a_opt orelse return -1;
+    const ids_b = ids_b_opt orelse return -1;
+    const parents_b = parents_b_opt orelse return -1;
+    const out_a = out_a_opt orelse return -1;
+    const out_b = out_b_opt orelse return -1;
     if (n_a <= 0 or n_b <= 0 or n_a + n_b > 16) return -1;
     if (e.kv_slots[1] == null and !allocKvSlot(e, 1, null)) return -2;
     if (!ensureKvSlotCap(e, 0, pos_a + n_a) or !ensureKvSlotCap(e, 1, pos_b + n_b)) return -2;
@@ -2424,64 +2405,6 @@ pub export fn gemma4_native_verify_pair_trees_ex(
     return 0;
 }
 
-pub export fn gemma4_native_verify_pair_trees(
-    e_raw: *Gemma4NativeEngine,
-    ids_a: [*]const u32,
-    parents_a: [*]const i32,
-    n_a: i32,
-    pos_a: i32,
-    ids_b: [*]const u32,
-    parents_b: [*]const i32,
-    n_b: i32,
-    pos_b: i32,
-    out_a: [*]i32,
-    out_b: [*]i32,
-    sample_temp: f32,
-    sample_top_k: i32,
-    sample_top_p: f32,
-    seed_a: u64,
-    seed_b: u64,
-) callconv(.c) c_int {
-    var rp: [16]DmlxRowSampleParams = undefined;
-    var rp_ptr: ?[*]const DmlxRowSampleParams = null;
-    if (sample_temp > 0.0 and n_a > 0 and n_b > 0 and n_a + n_b <= 16) {
-        const eff_k: u32 = if (sample_top_k > 0 and sample_top_k <= 32) @intCast(sample_top_k) else 32;
-        const eff_p: f32 = if (sample_top_p > 0.0 and sample_top_p <= 1.0) sample_top_p else 1.0;
-        const tot: usize = @intCast(n_a + n_b);
-        for (0..tot) |i| {
-            rp[i] = .{
-                .temperature = sample_temp,
-                .top_p = eff_p,
-                .top_k = eff_k,
-                .reject_active = 0,
-                .seed = if (@as(i32, @intCast(i)) < n_a) seed_a else seed_b,
-                .key_pos = 0,
-            };
-        }
-        rp_ptr = &rp;
-    }
-    return gemma4_native_verify_pair_trees_ex(
-        e_raw,
-        ids_a,
-        parents_a,
-        n_a,
-        pos_a,
-        ids_b,
-        parents_b,
-        n_b,
-        pos_b,
-        rp_ptr,
-        out_a,
-        out_b,
-        0,
-        0,
-        null,
-        null,
-        null,
-        null,
-    );
-}
-
 fn encodeAneHalfAttnAndTail(
     e: *Gemma4EngineImpl,
     ane: *ane_split_mod.AneSplit,
@@ -2714,9 +2637,9 @@ fn encodeAneJoinHalf(
 }
 
 pub export fn gemma4_native_prefill_ane(
-    e_raw: *Gemma4NativeEngine,
-    ane_ffn_raw: *anyopaque,
-    token_ids: [*]const u32,
+    e_raw: ?*Gemma4NativeEngine,
+    ane_ffn_raw_opt: ?*anyopaque,
+    token_ids_opt: ?[*]const u32,
     n_tokens: i32,
     start_pos: i32,
     compute_logits: i32,
@@ -2724,6 +2647,8 @@ pub export fn gemma4_native_prefill_ane(
     out_argmax_ids: ?[*]i32,
 ) callconv(.c) c_int {
     const e = asEngine(e_raw) orelse return -1;
+    const ane_ffn_raw = ane_ffn_raw_opt orelse return -1;
+    const token_ids = token_ids_opt orelse return -1;
     if (start_pos < 0 or n_tokens < ane_split_mod.min_rows or n_tokens > @as(i32, G4_MAX_BATCH)) return -1;
     const ane: *ane_split_mod.AneSplit = @ptrCast(ane_ffn_raw);
     if (ane_split_mod.ane_split_failed(ane) != 0) return -1;
@@ -2988,13 +2913,14 @@ pub export fn gemma4_native_prefill_ane(
 }
 
 pub export fn gemma4_native_commit_tree_slot(
-    e_raw: *Gemma4NativeEngine,
+    e_raw: ?*Gemma4NativeEngine,
     slot: i32,
     start_pos: i32,
-    accepted_path: [*]const i32,
+    accepted_path_opt: ?[*]const i32,
     acc_len: i32,
 ) callconv(.c) c_int {
     const e = asEngine(e_raw) orelse return -1;
+    const accepted_path = accepted_path_opt orelse return -1;
     if (slot < 0 or slot >= @as(i32, G4_MAX_SLOTS)) return -1;
     const su: usize = @intCast(slot);
     const kv_arr = e.kv_slots[su] orelse return -1;
@@ -3060,7 +2986,7 @@ fn copyKvRowsFromHost(dst_buf: ?*anyopaque, src: []const u8, nkv: i32, cap: i32,
 }
 
 pub export fn gemma4_native_snapshot_kv(
-    e_raw: *Gemma4NativeEngine,
+    e_raw: ?*Gemma4NativeEngine,
     slot: i32,
     valid_len: i32,
 ) callconv(.c) ?*Gemma4KvSnapshot {
@@ -3127,9 +3053,9 @@ pub export fn gemma4_native_snapshot_kv(
 }
 
 pub export fn gemma4_native_restore_kv(
-    e_raw: *Gemma4NativeEngine,
+    e_raw: ?*Gemma4NativeEngine,
     slot: i32,
-    snap_raw: *const Gemma4KvSnapshot,
+    snap_raw: ?*const Gemma4KvSnapshot,
 ) callconv(.c) c_int {
     const e = asEngine(e_raw) orelse return -1;
     const snap = asConstSnap(snap_raw) orelse return -1;

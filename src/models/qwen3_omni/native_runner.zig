@@ -12,6 +12,7 @@ const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const st_mod = @import("../../native_loader/safetensors.zig");
 const omni_nv = @import("../../metal_infer/qwen3_omni_verify.zig");
 const native_spec = @import("../common/native_speculative.zig");
+const expert_residency = @import("../common/expert_residency.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
 const generation = @import("../../generation.zig");
 const runtime_config = @import("../../runtime_config.zig");
@@ -22,9 +23,15 @@ const Buf = rt_mod.Buf;
 const FdPool = st_mod.FdPool;
 const Qwen3OmniConfig = config_mod.Qwen3OmniConfig;
 
-const MAX_LAYERS: usize = 48;
+pub const MAX_LAYERS: usize = 48;
 const INITIAL_KV_CAP: i32 = 2048;
 const MAX_BATCH_SLOTS: usize = 4;
+
+pub const DeepstackSpan = struct {
+    start: usize,
+    len: usize,
+    embeds_bf16: [3][]const u16,
+};
 
 const NativeBatchKvLayer = struct {
     k_cache: Buf = .{}, // [MAX_BATCH_SLOTS, 4, cap, 128] bf16
@@ -144,19 +151,19 @@ const NativeLayerWeights = struct {
     }
 };
 
-const NativeKvLayer = struct {
+pub const NativeKvLayer = struct {
     k_cache: Buf = .{}, // [1, 4, cap, 128] bf16
     v_cache: Buf = .{},
     cap: i32 = 0,
     state_epoch: u64 = 1,
 
-    fn deinit(self: *NativeKvLayer, rt: *MetalRuntime) void {
+    pub fn deinit(self: *NativeKvLayer, rt: *MetalRuntime) void {
         rt.freeBuf(&self.k_cache);
         rt.freeBuf(&self.v_cache);
         self.cap = 0;
     }
 
-    fn ensureCap(self: *NativeKvLayer, rt: *MetalRuntime, needed: i32, used: i32) !void {
+    pub fn ensureCap(self: *NativeKvLayer, rt: *MetalRuntime, needed: i32, used: i32) !void {
         if (needed <= self.cap) return;
         var new_cap: i32 = if (self.cap == 0) INITIAL_KV_CAP else self.cap;
         while (new_cap < needed) new_cap *= 2;
@@ -347,6 +354,7 @@ pub const Qwen3OmniNativeRunner = struct {
         errdefer allocator.free(logits_bf16_scratch);
 
         var ldescs: [MAX_LAYERS]omni_nv.Qwen3OmniLayerDesc = undefined;
+        var routed_bytes: u64 = 0;
         for (0..MAX_LAYERS) |li| {
             const lw = &layers[li];
             ldescs[li] = .{
@@ -360,6 +368,16 @@ pub const Qwen3OmniNativeRunner = struct {
                 .sw_gate_up = lw.sw_gate_up.toView(),
                 .sw_down = lw.sw_down.toView(),
             };
+            routed_bytes += lw.sw_gate_up.w.nbytes() + lw.sw_gate_up.scales.nbytes() + lw.sw_gate_up.biases.nbytes();
+            routed_bytes += lw.sw_down.w.nbytes() + lw.sw_down.scales.nbytes() + lw.sw_down.biases.nbytes();
+        }
+        const res_plan = expert_residency.resolveForHost(rt.allocatedBytes(), routed_bytes, 0, 0);
+        if (!res_plan.pin_routed_experts) {
+            std.log.info("[qwen3_omni_native] low-memory residency active (model={d}MB, routed={d}MB, ram={d}GB): Thinker routed experts unpinned from MTLResidencySet", .{
+                res_plan.model_bytes / (1024 * 1024),
+                res_plan.routed_expert_bytes / (1024 * 1024),
+                res_plan.total_ram_bytes / (1024 * 1024 * 1024),
+            });
         }
 
         const kv_q8_flag: i32 = if (runtime_config.defaultKvQuantBits() == 8) 1 else 0;
@@ -383,6 +401,9 @@ pub const Qwen3OmniNativeRunner = struct {
             .final_norm = .{ .ptr = final_norm.constPtr(), .nbytes = final_norm.nbytes() },
             .lm_head = lm_head.toView(),
             .layers = &ldescs,
+            .shared_dev = rt.device(),
+            .shared_queue = rt.queue(),
+            .unpin_routed_experts = if (res_plan.pin_routed_experts) 0 else 1,
         };
         const eng = omni_nv.qwen3_omni_native_create(&desc) orelse return error.Qwen3OmniNativeEngineCreateFailed;
 
@@ -577,6 +598,144 @@ pub const Qwen3OmniNativeRunner = struct {
 
     pub fn disableSpeculative(self: *Qwen3OmniNativeRunner) void {
         self.spec.disable();
+    }
+
+    /// Dequantizes row `token_id` of Thinker's Q4 `embed_tokens` `[V, 2048]` (`gs=64`)
+    /// directly into `dst[0..2048]` BF16 in unified memory (~0.5 us on CPU).
+    pub fn embedTokenBf16(self: *const Qwen3OmniNativeRunner, token_id: u32, dst: *[2048]u16) void {
+        const vocab: u32 = @intCast(self.cfg.thinker.vocab_size);
+        const tid: usize = if (token_id < vocab) token_id else 0;
+        const w_ptr: [*]const u32 = @ptrCast(@alignCast(self.embed_tokens.w.constPtr().?));
+        const s_ptr: [*]const u16 = @ptrCast(@alignCast(self.embed_tokens.scales.constPtr().?));
+        const b_ptr: [*]const u16 = @ptrCast(@alignCast(self.embed_tokens.biases.constPtr().?));
+        const w_row = w_ptr + tid * 256;
+        const s_row = s_ptr + tid * 32;
+        const b_row = b_ptr + tid * 32;
+        for (0..32) |g| {
+            const sc: f32 = @bitCast(@as(u32, s_row[g]) << 16);
+            const bi: f32 = @bitCast(@as(u32, b_row[g]) << 16);
+            for (0..8) |wi| {
+                const word = w_row[g * 8 + wi];
+                const base = g * 64 + wi * 8;
+                inline for (0..8) |ni| {
+                    const q: f32 = @floatFromInt((word >> @intCast(ni * 4)) & 0xF);
+                    const v = q * sc + bi;
+                    const bits: u32 = @bitCast(v);
+                    const lsb = (bits >> 16) & 1;
+                    dst[base + ni] = @truncate((bits +% (0x7FFF +% lsb)) >> 16);
+                }
+            }
+        }
+    }
+
+    /// Isolated BF16-KV multimodal prefill for `/v1/realtime` sessions.
+    /// Does not modify HTTP `self.kv` or `eng.kv_q8`.
+    pub fn prefillRealtimeEmbeds(
+        self: *Qwen3OmniNativeRunner,
+        kv: *[MAX_LAYERS]NativeKvLayer,
+        pos: *i32,
+        rope_delta: i32,
+        embeds_bf16: []const u16,
+        mrope_cos: ?[]const f32,
+        mrope_sin: ?[]const f32,
+        deepstack_spans: []const DeepstackSpan,
+        tap_layer: ?usize,
+        out_tapped_bf16: ?[]u16,
+    ) !u32 {
+        const seq_len = embeds_bf16.len / 2048;
+        if (seq_len == 0 or embeds_bf16.len != seq_len * 2048) return error.InvalidEmbedShape;
+        if (tap_layer != null) {
+            const tap_dst = out_tapped_bf16 orelse return error.MissingTapBuffer;
+            if (tap_dst.len < seq_len * 2048) return error.OutputBufferTooSmall;
+        }
+        if (mrope_cos != null or mrope_sin != null) {
+            if (mrope_cos == null or mrope_sin == null) return error.InvalidMropeBuffer;
+            if (mrope_cos.?.len < seq_len * 64 or mrope_sin.?.len < seq_len * 64) return error.InvalidMropeBuffer;
+        }
+
+        const needed = pos.* + @as(i32, @intCast(seq_len)) + 2;
+        for (kv) |*k| try k.ensureCap(&self.rt, needed, pos.*);
+        var kv_views: [MAX_LAYERS]omni_nv.Qwen3OmniKvView = undefined;
+        for (0..MAX_LAYERS) |li| kv_views[li] = kv[li].toView();
+
+        const prefill_chunk = @min(MAX_PREFILL_CHUNK, runtime_config.prefillChunkSizeForMoe(128).chunk_tokens);
+        var off: usize = 0;
+        var last_id: u32 = 0;
+        while (off < seq_len) {
+            const chunk_len = @min(prefill_chunk, seq_len - off);
+            const is_last = (off + chunk_len == seq_len);
+
+            var chunk_spans: [8]omni_nv.Qwen3OmniDeepstackSpan = undefined;
+            var n_chunk_spans: usize = 0;
+            for (deepstack_spans) |sp| {
+                if (n_chunk_spans >= chunk_spans.len) break;
+                const sp_end = sp.start + sp.len;
+                const ov_start = @max(off, sp.start);
+                const ov_end = @min(off + chunk_len, sp_end);
+                if (ov_end <= ov_start) continue;
+                const src_off = (ov_start - sp.start) * 2048;
+                chunk_spans[n_chunk_spans] = .{
+                    .local_start = @intCast(ov_start - off),
+                    .len = @intCast(ov_end - ov_start),
+                    .embeds_bf16 = .{
+                        if (sp.embeds_bf16[0].len >= src_off + (ov_end - ov_start) * 2048) sp.embeds_bf16[0][src_off..].ptr else null,
+                        if (sp.embeds_bf16[1].len >= src_off + (ov_end - ov_start) * 2048) sp.embeds_bf16[1][src_off..].ptr else null,
+                        if (sp.embeds_bf16[2].len >= src_off + (ov_end - ov_start) * 2048) sp.embeds_bf16[2][src_off..].ptr else null,
+                    },
+                };
+                n_chunk_spans += 1;
+            }
+
+            var out_id: u32 = 0;
+            const desc = omni_nv.Qwen3OmniPrefillEmbedsDesc{
+                .S = @intCast(chunk_len),
+                .in_embeds_bf16 = embeds_bf16[off * 2048 ..].ptr,
+                .start_pos = pos.*,
+                .rope_pos_start = pos.* + rope_delta,
+                .mrope_cos = if (mrope_cos) |mc| mc[off * 64 ..].ptr else null,
+                .mrope_sin = if (mrope_sin) |ms| ms[off * 64 ..].ptr else null,
+                .ds_spans = if (n_chunk_spans > 0) &chunk_spans else null,
+                .num_ds_spans = @intCast(n_chunk_spans),
+                .tap_layer = if (tap_layer) |tl| @intCast(tl) else -1,
+                .out_tapped_bf16 = if (out_tapped_bf16) |td| td[off * 2048 ..].ptr else null,
+                .compute_last_logits = if (is_last) 1 else 0,
+                .kv_views = &kv_views,
+                .out_last_token_id = if (is_last) &out_id else null,
+                .out_last_logits_bf16 = null,
+            };
+            if (omni_nv.qwen3_omni_native_prefill_embeds(self.eng, &desc) != 0) {
+                return error.Qwen3OmniNativeDecodeFailed;
+            }
+            pos.* += @intCast(chunk_len);
+            off += chunk_len;
+            if (is_last) last_id = out_id;
+        }
+        return last_id;
+    }
+
+    /// Isolated BF16-KV single-token greedy decode for `/v1/realtime` sessions.
+    pub fn decodeRealtimeStepBf16(
+        self: *Qwen3OmniNativeRunner,
+        kv: *[MAX_LAYERS]NativeKvLayer,
+        pos: *i32,
+        rope_delta: i32,
+        token_id: u32,
+    ) !u32 {
+        for (kv) |*k| try k.ensureCap(&self.rt, pos.* + 2, pos.*);
+        var kv_views: [MAX_LAYERS]omni_nv.Qwen3OmniKvView = undefined;
+        for (0..MAX_LAYERS) |li| kv_views[li] = kv[li].toView();
+        var out_id: u32 = 0;
+        if (omni_nv.qwen3_omni_native_decode_step_bf16(
+            self.eng,
+            token_id,
+            pos.*,
+            pos.* + rope_delta,
+            &kv_views,
+            null,
+            &out_id,
+        ) != 0) return error.Qwen3OmniNativeDecodeFailed;
+        pos.* += 1;
+        return out_id;
     }
 
     /// Zero-MLX Dual-SAM chain speculative step for Qwen3-Omni (L=2..8).

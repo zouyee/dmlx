@@ -262,3 +262,44 @@ test "p2: LrfuExpertCache rejects external unready prefetch slot" {
     try std.testing.expectError(error.UnreadyPrefetchSlot, cache.partitionAndPin(0, &.{7}));
     cache.completePrefetch(&pf, false);
 }
+
+test "p0: qwen3_omni exposes full native RealtimeOps contract and Talker codec sampler blocks special IDs" {
+    const cfg = omni_adapter.config_mod.Qwen3OmniConfig{};
+    const rt_ops = omni_adapter.buildRealtimeOps(cfg);
+    try std.testing.expectEqualStrings("qwen3_omni", rt_ops.backend_name);
+    try std.testing.expect(rt_ops.supports_audio);
+    try std.testing.expect(rt_ops.supports_vision);
+    try std.testing.expect(rt_ops.preloadMultimodal != null);
+    try std.testing.expectEqual(@as(u32, 151652), rt_ops.vision_start_token_id);
+    try std.testing.expectEqual(@as(u32, 151655), rt_ops.image_token_id);
+    try std.testing.expectEqual(@as(u32, 151653), rt_ops.vision_end_token_id);
+    try std.testing.expectEqual(@as(u32, 151669), rt_ops.audio_start_token_id);
+    try std.testing.expectEqual(@as(u32, 151675), rt_ops.audio_token_id);
+    try std.testing.expectEqual(@as(u32, 151670), rt_ops.audio_end_token_id);
+
+    // Ensure sampleCodec0 blocks special IDs [2048..3072) except codec_eos_token_id (2150).
+    var logits = [_]f32{-100.0} ** 3072;
+    logits[2049] = 50.0; // blocked special ID
+    logits[2148] = 50.0; // blocked codec_pad_id
+    logits[42] = 10.0; // valid audio code
+    var prng = std.Random.DefaultPrng.init(12345);
+    const sampled = try omni_adapter.talker_native_runner_mod.sampleCodec0(
+        std.testing.allocator,
+        &logits,
+        &.{},
+        cfg.talker.codec_eos_token_id,
+        prng.random(),
+    );
+    try std.testing.expectEqual(@as(u32, 42), sampled);
+
+    // EOS (2150) remains selectable when dominant.
+    logits[cfg.talker.codec_eos_token_id] = 60.0;
+    const sampled_eos = try omni_adapter.talker_native_runner_mod.sampleCodec0(
+        std.testing.allocator,
+        &logits,
+        &.{},
+        cfg.talker.codec_eos_token_id,
+        prng.random(),
+    );
+    try std.testing.expectEqual(cfg.talker.codec_eos_token_id, sampled_eos);
+}

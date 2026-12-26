@@ -58,6 +58,9 @@ pub fn NativeModelAdapter(
         runner: *Runner,
         extra: ExtraState,
         vision_ops: ?generation.VisionOps = null,
+        realtime_ops: ?generation.RealtimeOps = null,
+        owned_stop_tokens: []u32 = &.{},
+        lifecycle_override: ?generation.LifecycleOps = null,
         model_path: []u8,
         allocator: std.mem.Allocator,
         mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
@@ -199,6 +202,7 @@ pub fn NativeModelAdapter(
             const self: *Self = @ptrCast(@alignCast(ptr));
             if (has_extra_deinit) self.extra.deinit();
             self.runner.deinit();
+            if (self.owned_stop_tokens.len > 0) allocator.free(self.owned_stop_tokens);
             allocator.free(self.model_path);
             _ = std.c.pthread_mutex_destroy(&self.mu);
             allocator.destroy(self);
@@ -238,21 +242,65 @@ pub fn NativeModelAdapter(
             vision_ops: ?generation.VisionOps,
             config: generation.ModelConfig,
         ) !generation.ModelVTable {
+            return createVTableFull(allocator, runner, model_path, extra, vision_ops, null, config);
+        }
+
+        pub fn createVTableFull(
+            allocator: std.mem.Allocator,
+            runner: *Runner,
+            model_path: []const u8,
+            extra: ExtraState,
+            vision_ops: ?generation.VisionOps,
+            realtime_ops: ?generation.RealtimeOps,
+            config: generation.ModelConfig,
+        ) !generation.ModelVTable {
+            return createVTableWithStopProtocol(allocator, runner, model_path, extra, vision_ops, realtime_ops, null, config);
+        }
+
+        pub fn createVTableWithStopProtocol(
+            allocator: std.mem.Allocator,
+            runner: *Runner,
+            model_path: []const u8,
+            extra: ExtraState,
+            vision_ops: ?generation.VisionOps,
+            realtime_ops: ?generation.RealtimeOps,
+            runtime_protocol: ?generation.StopProtocol,
+            config: generation.ModelConfig,
+        ) !generation.ModelVTable {
             const na = try allocator.create(Self);
             errdefer allocator.destroy(na);
             const owned_path = try allocator.dupe(u8, model_path);
             errdefer allocator.free(owned_path);
+            const owned_stops: []u32 = if (runtime_protocol) |rp|
+                if (rp.stop_tokens.len > 0) try allocator.dupe(u32, rp.stop_tokens) else &.{}
+            else
+                &.{};
+            errdefer if (owned_stops.len > 0) allocator.free(owned_stops);
+
+            const lc_override: ?generation.LifecycleOps = if (runtime_protocol) |rp| blk: {
+                var lc = lifecycle_ops;
+                var proto = rp;
+                proto.stop_tokens = owned_stops;
+                lc.stop_tokens = owned_stops;
+                lc.protocol = proto;
+                break :blk lc;
+            } else null;
+
             na.* = .{
                 .runner = runner,
                 .extra = extra,
                 .vision_ops = vision_ops,
+                .realtime_ops = realtime_ops,
+                .owned_stop_tokens = owned_stops,
+                .lifecycle_override = lc_override,
                 .model_path = owned_path,
                 .allocator = allocator,
             };
             return .{
                 .native_decode = &decode_ops,
                 .vision = if (na.vision_ops != null) &na.vision_ops.? else null,
-                .lifecycle = &lifecycle_ops,
+                .realtime = if (na.realtime_ops != null) &na.realtime_ops.? else null,
+                .lifecycle = if (na.lifecycle_override != null) &na.lifecycle_override.? else &lifecycle_ops,
                 .deinit = &deinitFn,
                 .config = config,
                 .ptr = na,

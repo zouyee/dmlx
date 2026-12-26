@@ -232,42 +232,6 @@ pub export fn dmlx_sme_q4_g64_gemm_cols_to_bf16_c(
     );
 }
 
-pub export fn dmlx_sme_f32_gemm_nt_to_bf16(
-    x_f32_opt: ?[*]const f32,
-    w_f32_opt: ?[*]const f32,
-    y_scratch_f32_opt: ?[*]f32,
-    y_bf16_opt: ?[*]u16,
-    M: i32,
-    N: i32,
-    K: i32,
-) callconv(.c) void {
-    const x_f32 = x_f32_opt orelse return;
-    const w_f32 = w_f32_opt orelse return;
-    const y_scratch_f32 = y_scratch_f32_opt orelse return;
-    const y_bf16 = y_bf16_opt orelse return;
-    if (M <= 0 or N <= 0 or K <= 0) return;
-    cblas_sgemm(
-        CBLAS_ROW_MAJOR,
-        CBLAS_NO_TRANS,
-        CBLAS_TRANS,
-        M,
-        N,
-        K,
-        1.0,
-        x_f32,
-        K,
-        w_f32,
-        K,
-        0.0,
-        y_scratch_f32,
-        N,
-    );
-    const total: usize = @as(usize, @intCast(M)) * @as(usize, @intCast(N));
-    for (0..total) |i| {
-        y_bf16[i] = f32ToBf16Rne(y_scratch_f32[i]);
-    }
-}
-
 test "cpu_sme bf16 conversion round-trip and NaN quietening" {
     const src = [_]u16{ 0x3F80, 0xC000, 0x0000, 0x3F00, 0xBF80, 0x4040, 0x4120, 0xC200, 0x3E80 };
     var f32_buf: [src.len]f32 = undefined;

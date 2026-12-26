@@ -191,11 +191,14 @@ pub const GenericNativeRunner = struct {
         allocator: std.mem.Allocator,
         model_path: []const u8,
         recipe: graph_mod.ModelRecipe,
-        comptime stop_tokens: []const u32,
+        stop_tokens: []const u32,
     ) !generation.ModelVTable {
         const runner = try GenericNativeRunner.init(allocator, model_path, recipe);
         errdefer runner.deinit();
-        return intoVTableWithRunner(allocator, model_path, runner, recipe, stop_tokens);
+        return intoVTableWithRunner(allocator, model_path, runner, recipe, .{
+            .stop_tokens = stop_tokens,
+            .tool_protocol = .standard_xml,
+        });
     }
 
     pub fn intoVTableWithRunner(
@@ -203,20 +206,21 @@ pub const GenericNativeRunner = struct {
         model_path: []const u8,
         runner: *GenericNativeRunner,
         recipe: graph_mod.ModelRecipe,
-        comptime stop_tokens: []const u32,
+        stop_protocol: generation.StopProtocol,
     ) !generation.ModelVTable {
         const Adapter = adapter_mod.NativeModelAdapter(GenericNativeRunner, void, .{
             .max_batch_slots = 1,
-            .stop_tokens = stop_tokens,
             .configure_speculative = &configureSpeculativeHook,
         });
         const l0 = recipe.layers[0];
-        return Adapter.createVTable(
+        return Adapter.createVTableWithStopProtocol(
             allocator,
             runner,
             model_path,
             {},
             null,
+            null,
+            stop_protocol,
             .{
                 .num_layers = recipe.layers.len,
                 .num_kv_heads = l0.n_kv_heads,

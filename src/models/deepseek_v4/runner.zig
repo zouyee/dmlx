@@ -20,6 +20,8 @@ const config_mod = @import("../../native_loader/config.zig");
 const chunk_planner = @import("../../native_chunk_planner.zig");
 const streaming_mod = @import("../common/streaming_moe.zig");
 const residency_mod = @import("../common/expert_residency.zig");
+const native_spec = @import("../common/native_speculative.zig");
+const metrics_mod = @import("../../server/metrics.zig");
 const runtime_config = @import("../../runtime_config.zig");
 const generation = @import("../../generation.zig");
 
@@ -42,6 +44,7 @@ pub const Dsv4NativeRunner = struct {
     mla: mla_mod.Dsv4Mla,
     moe: moe_mod.Dsv4MoeExecutor,
     dspark: ?dspark_mod.DSparkEngine = null,
+    spec: native_spec.NativeSpecPlanner,
 
     // Reusable per-chunk host scratch buffers (zero per-step allocations)
     residual_buf: []f32, // [MAX_CHUNK * MHC_MULT * dim]
@@ -239,6 +242,7 @@ pub const Dsv4NativeRunner = struct {
             .mla = mla,
             .moe = moe,
             .dspark = dspark_opt,
+            .spec = native_spec.NativeSpecPlanner.initWithCalibration(allocator, 5, model_path),
             .residual_buf = residual_buf,
             .sublayer_in = sublayer_in,
             .normed_buf = normed_buf,
@@ -326,6 +330,7 @@ pub const Dsv4NativeRunner = struct {
             .kv_cache = kv_cache,
             .mla = mla,
             .moe = moe,
+            .spec = native_spec.NativeSpecPlanner.init(allocator, 5),
             .residual_buf = residual_buf,
             .sublayer_in = sublayer_in,
             .normed_buf = normed_buf,
@@ -337,6 +342,7 @@ pub const Dsv4NativeRunner = struct {
     }
 
     pub fn deinit(self: *Dsv4NativeRunner) void {
+        self.spec.deinit();
         if (self.dspark) |*ds| ds.deinit();
         if (self.dspark_draft_logits.len > 0) self.allocator.free(self.dspark_draft_logits);
         if (self.dspark_hidden3_batch.len > 0) self.allocator.free(self.dspark_hidden3_batch);
@@ -360,7 +366,26 @@ pub const Dsv4NativeRunner = struct {
     pub fn reset(self: *Dsv4NativeRunner) !void {
         self.kv_cache.reset();
         if (self.dspark) |*ds| ds.reset();
+        self.spec.reset();
         self.pos = 0;
+    }
+
+    pub fn disableSpeculative(self: *Dsv4NativeRunner) void {
+        self.spec.disable();
+    }
+
+    pub fn configureSpeculative(self: *Dsv4NativeRunner, model_path: []const u8, speculative_mtp: ?usize) bool {
+        _ = model_path;
+        const depth = speculative_mtp orelse {
+            self.disableSpeculative();
+            return false;
+        };
+        if (depth == 0) {
+            self.disableSpeculative();
+            return false;
+        }
+        self.spec.setMaxNodes(@min(depth, MAX_CHUNK - 1));
+        return true;
     }
 
     /// Standard `NativeDecodeOps.forward`: runs chunked prefill or single-token
@@ -368,6 +393,7 @@ pub const Dsv4NativeRunner = struct {
     pub fn forwardTokens(self: *Dsv4NativeRunner, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
         if (tokens.len == 0) return error.EmptyTokenInput;
         const is_prefill = tokens.len > 1;
+        const start_pos = self.pos;
 
         var offset: usize = 0;
         while (offset < tokens.len) {
@@ -386,46 +412,86 @@ pub const Dsv4NativeRunner = struct {
             const n = @min(dst.len, self.logits_buf.len);
             @memcpy(dst[0..n], self.logits_buf[0..n]);
         }
-        return argmaxF32(self.logits_buf);
+        const next_tok = argmaxF32(self.logits_buf);
+        if (start_pos == 0 and tokens.len > 1) {
+            self.spec.recordPrompt(tokens, next_tok);
+        } else {
+            self.spec.recordTokens(tokens);
+            self.spec.recordTokens(&.{next_tok});
+        }
+        return next_tok;
     }
 
-    /// Optional DSpark speculative step (`NativeDecodeOps.stepSpeculative`):
-    /// drafts up to 5 tokens, verifies `[anchor, d0..dK-1]` in one batched
-    /// `KvTransaction`, commits accepted prefix + bonus/correction token.
+    /// Speculative step (`NativeDecodeOps.stepSpeculative`) unified under `NativeSpecPlanner`:
+    /// - Respects `--no-speculative` (`spec.max_nodes == 0`) with plain single-token decode.
+    /// - Supports both DSpark neural drafting and lossless Dual-SAM bypass fallback.
+    /// - Verifies `[anchor, d0..dK-1]` in one batched `KvTransaction`, commits accepted prefix
+    ///   + bonus/correction token, and records `/metrics` speculative telemetry.
     pub fn stepSpeculative(self: *Dsv4NativeRunner, anchor_tok: u32, out_tokens: []u32) !usize {
         if (out_tokens.len == 0) return 0;
-        const ds = &(self.dspark orelse {
-            out_tokens[0] = try self.forwardTokens(&.{anchor_tok}, null);
-            return 1;
-        });
-        if (!ds.hasFullBackbone() or out_tokens.len < 2 or
-            self.pos + dspark_mod.DSPARK_BLOCK_SIZE + 1 > self.kv_cache.max_seq)
-        {
+        if (self.spec.max_nodes == 0 or out_tokens.len < 2) {
             out_tokens[0] = try self.forwardTokens(&.{anchor_tok}, null);
             return 1;
         }
 
-        const n_draft = try ds.forwardDraft(&self.moe, self.weights.final_norm, anchor_tok, self.pos, self.dspark_draft_logits);
-        if (n_draft == 0) {
+        const has_dspark = if (self.dspark) |*ds| ds.hasFullBackbone() else false;
+        const remaining_kv = self.kv_cache.max_seq -| (self.pos + 1);
+        const cap_draft = @min(
+            @min(self.spec.max_nodes, MAX_CHUNK - 1),
+            @min(out_tokens.len - 1, remaining_kv),
+        );
+        if (cap_draft == 0) {
             out_tokens[0] = try self.forwardTokens(&.{anchor_tok}, null);
             return 1;
         }
 
-        const max_draft = @min(n_draft, @min(dspark_mod.DSPARK_BLOCK_SIZE, out_tokens.len - 1));
-        var draft_toks: [dspark_mod.DSPARK_BLOCK_SIZE]u32 = undefined;
-        _ = ds.markovSample(self.dspark_draft_logits, anchor_tok, draft_toks[0..max_draft]);
+        var draft_toks: [MAX_CHUNK - 1]u32 = undefined;
+        var max_draft: usize = 0;
+        var used_bypass = false;
 
-        var verify_toks: [dspark_mod.DSPARK_BLOCK_SIZE + 1]u32 = undefined;
+        if (has_dspark) {
+            const ds = &self.dspark.?;
+            const n_draft = try ds.forwardDraft(&self.moe, self.weights.final_norm, anchor_tok, self.pos, self.dspark_draft_logits);
+            max_draft = @min(n_draft, @min(dspark_mod.DSPARK_BLOCK_SIZE, cap_draft));
+            if (max_draft > 0) {
+                _ = ds.markovSample(self.dspark_draft_logits, anchor_tok, draft_toks[0..max_draft]);
+            }
+        }
+        if (max_draft == 0) {
+            var sam_toks: [15]u32 = undefined;
+            var sam_pars: [15]i32 = undefined;
+            const n_byp = self.spec.queryWideBypass(
+                &sam_toks,
+                &sam_pars,
+                cap_draft + 1,
+                cap_draft,
+                cap_draft,
+                native_spec.NativeSpecPlanner.WIDE_COPY_MIN_PROMOTE,
+            );
+            if (n_byp > 0) {
+                max_draft = @min(n_byp, cap_draft);
+                @memcpy(draft_toks[0..max_draft], sam_toks[0..max_draft]);
+                used_bypass = true;
+            }
+        }
+        if (max_draft == 0) {
+            out_tokens[0] = try self.forwardTokens(&.{anchor_tok}, null);
+            return 1;
+        }
+
+        var verify_toks: [MAX_CHUNK]u32 = undefined;
         verify_toks[0] = anchor_tok;
         @memcpy(verify_toks[1 .. 1 + max_draft], draft_toks[0..max_draft]);
         const n_verify = 1 + max_draft;
 
+        var t0: std.c.timespec = undefined;
+        _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t0);
+
         var tx = try kv_mod.KvTransaction.begin(&self.kv_cache, self.pos, n_verify, .verify);
         errdefer tx.abort();
 
-        try self.runLayersInTx(verify_toks[0..n_verify], self.pos, &tx, true);
+        try self.runLayersInTx(verify_toks[0..n_verify], self.pos, &tx, has_dspark);
 
-        // Compute target greedy tokens for each verified row (0..n_verify-1).
         var accepted: usize = 0;
         var emitted: usize = 0;
         const dim = self.config.hidden_size;
@@ -434,7 +500,7 @@ pub const Dsv4NativeRunner = struct {
 
         for (0..n_verify) |row| {
             const res_row = self.residual_buf[row * n_streams * dim ..][0 .. n_streams * dim];
-            self.projectRowLogits(res_row, row_hidden[0..dim], self.logits_buf) catch |err| return err;
+            try self.projectRowLogits(res_row, row_hidden[0..dim], self.logits_buf);
             const target_tok = argmaxF32(self.logits_buf);
             if (row < max_draft and target_tok == draft_toks[row]) {
                 out_tokens[emitted] = target_tok;
@@ -449,9 +515,24 @@ pub const Dsv4NativeRunner = struct {
         }
 
         // Atomic commit order: DSpark rolling KV window -> target KV cache.
-        try ds.commitAccepted(self.dspark_hidden3_batch, n_verify, accepted, self.pos);
+        if (has_dspark) {
+            try self.dspark.?.commitAccepted(self.dspark_hidden3_batch, n_verify, accepted, self.pos);
+        }
         try tx.commit(accepted + 1);
         self.pos += accepted + 1;
+
+        var t1: std.c.timespec = undefined;
+        _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t1);
+        const dt_ns: i128 = (@as(i128, t1.sec) - @as(i128, t0.sec)) * 1_000_000_000 +
+            (@as(i128, t1.nsec) - @as(i128, t0.nsec));
+        const round_ms: f64 = @as(f64, @floatFromInt(@max(dt_ns, 0))) / 1_000_000.0;
+
+        self.spec.recordTokens(out_tokens[0..emitted]);
+        if (has_dspark) {
+            self.spec.observeRoundWithCal(self.spec.calibrationPtr(), 1, used_bypass, max_draft, accepted, round_ms);
+        } else {
+            self.spec.observeBypassRoundWithCal(self.spec.calibrationPtr(), 1, max_draft, accepted, round_ms);
+        }
         return emitted;
     }
 
@@ -831,6 +912,48 @@ test "Dsv4NativeRunner: 2-layer synthetic Metal+SSD prefill matches scalar decod
         }
         try std.testing.expect(max_diff < 2e-2);
         try std.testing.expectEqual(tok_batch, tok_scalar);
+
+        // Verify NativeSpecPlanner Dual-SAM bypass + KvTransaction rollback + /metrics telemetry
+        // match plain decode token-for-token on a repetitive prompt.
+        try runner.reset();
+        const rep_prompt = [_]u32{ 3, 7, 11, 19, 23, 3, 7, 11, 19 };
+        var ref_seq: [5]u32 = undefined;
+        var cur = try runner.forwardTokens(&rep_prompt, null);
+        ref_seq[0] = cur;
+        for (1..ref_seq.len) |i| {
+            cur = try runner.forwardTokens(&.{cur}, null);
+            ref_seq[i] = cur;
+        }
+
+        try runner.reset();
+        try std.testing.expect(runner.configureSpeculative("", 4));
+        const drafts_before = metrics_mod.global.mtp_drafts_total.load(.monotonic);
+        var spec_seq: [5]u32 = undefined;
+        var anchor = try runner.forwardTokens(&rep_prompt, null);
+        spec_seq[0] = anchor;
+        var out_idx: usize = 1;
+        while (out_idx < spec_seq.len) {
+            var step_out: [8]u32 = undefined;
+            const n_emit = try runner.stepSpeculative(anchor, &step_out);
+            try std.testing.expect(n_emit >= 1);
+            for (0..n_emit) |j| {
+                if (out_idx >= spec_seq.len) break;
+                spec_seq[out_idx] = step_out[j];
+                out_idx += 1;
+            }
+            anchor = step_out[n_emit - 1];
+        }
+        try std.testing.expectEqualSlices(u32, &ref_seq, &spec_seq);
+        try std.testing.expect(metrics_mod.global.mtp_drafts_total.load(.monotonic) >= drafts_before);
+
+        // Disabling speculative mode must fall back to plain 1-token decode without emitting drafts.
+        try runner.reset();
+        try std.testing.expect(!runner.configureSpeculative("", null));
+        const drafts_off = metrics_mod.global.mtp_drafts_total.load(.monotonic);
+        var plain_out: [8]u32 = undefined;
+        const n_plain = try runner.stepSpeculative(3, &plain_out);
+        try std.testing.expectEqual(@as(usize, 1), n_plain);
+        try std.testing.expectEqual(drafts_off, metrics_mod.global.mtp_drafts_total.load(.monotonic));
     }
     try std.testing.expectEqual(std.heap.Check.ok, dba.deinit());
 }

@@ -5,6 +5,7 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
+const HostTensor = @import("../../host_tensor.zig").HostTensor;
 const generation = @import("../../generation.zig");
 const native_adapter = @import("../common/native_adapter.zig");
 pub const config_mod = @import("config.zig");
@@ -12,6 +13,7 @@ pub const native_runner_mod = @import("native_runner.zig");
 pub const code2wav_native_runner_mod = @import("code2wav_native_runner.zig");
 pub const talker_native_runner_mod = @import("talker_native_runner.zig");
 pub const audio_tower_native_mod = @import("audio_tower_native.zig");
+pub const realtime_session_mod = @import("realtime_session.zig");
 
 const ModelVTable = generation.ModelVTable;
 const ModelConfig = generation.ModelConfig;
@@ -45,7 +47,7 @@ fn configureKvQuantHook(raw_runner: *anyopaque, bits: u8, group_size: usize) voi
 
 const Qwen3OmniAdapter = native_adapter.NativeModelAdapter(
     native_runner_mod.Qwen3OmniNativeRunner,
-    void,
+    realtime_session_mod.MultimodalTowers,
     .{
         .max_batch_slots = 4,
         .stop_tokens = &omni_stop_tokens,
@@ -54,6 +56,149 @@ const Qwen3OmniAdapter = native_adapter.NativeModelAdapter(
         .configure_kv_quant = &configureKvQuantHook,
     },
 );
+
+fn adapterLockBridge(raw: *anyopaque) void {
+    const self: *Qwen3OmniAdapter = @ptrCast(@alignCast(raw));
+    self.lock();
+}
+
+fn adapterUnlockBridge(raw: *anyopaque) void {
+    const self: *Qwen3OmniAdapter = @ptrCast(@alignCast(raw));
+    self.unlock();
+}
+
+fn rtPreloadMultimodal(model_ptr: *anyopaque) void {
+    const self: *Qwen3OmniAdapter = @ptrCast(@alignCast(model_ptr));
+    self.lock();
+    defer self.unlock();
+    self.extra.preload(self.allocator, self.runner, self.model_path);
+}
+
+fn rtCreateSession(model_ptr: *anyopaque, allocator: std.mem.Allocator, seed: u64) anyerror!generation.RealtimeSessionHandle {
+    const self: *Qwen3OmniAdapter = @ptrCast(@alignCast(model_ptr));
+    const sess = try allocator.create(realtime_session_mod.Qwen3OmniRealtimeSession);
+    errdefer allocator.destroy(sess);
+    sess.* = try realtime_session_mod.Qwen3OmniRealtimeSession.init(allocator, .{
+        .ctx = model_ptr,
+        .runner = self.runner,
+        .towers = &self.extra,
+        .model_path = self.model_path,
+        .lockFn = &adapterLockBridge,
+        .unlockFn = &adapterUnlockBridge,
+    }, seed);
+    return @ptrCast(sess);
+}
+
+fn rtDestroySession(sess_handle: generation.RealtimeSessionHandle, allocator: std.mem.Allocator) void {
+    const sess: *realtime_session_mod.Qwen3OmniRealtimeSession = @ptrCast(@alignCast(sess_handle));
+    sess.deinit();
+    allocator.destroy(sess);
+}
+
+fn rtResetConversation(sess_handle: generation.RealtimeSessionHandle) void {
+    const sess: *realtime_session_mod.Qwen3OmniRealtimeSession = @ptrCast(@alignCast(sess_handle));
+    sess.resetConversation();
+}
+
+fn rtRequestCancel(sess_handle: generation.RealtimeSessionHandle) void {
+    const sess: *realtime_session_mod.Qwen3OmniRealtimeSession = @ptrCast(@alignCast(sess_handle));
+    sess.requestCancel();
+}
+
+fn rtKvLen(sess_handle: generation.RealtimeSessionHandle) usize {
+    const sess: *const realtime_session_mod.Qwen3OmniRealtimeSession = @ptrCast(@alignCast(sess_handle));
+    return sess.kvLen();
+}
+
+fn rtSetMaxReplyTokens(sess_handle: generation.RealtimeSessionHandle, max_tokens: usize) void {
+    const sess: *realtime_session_mod.Qwen3OmniRealtimeSession = @ptrCast(@alignCast(sess_handle));
+    sess.max_reply_tokens = max_tokens;
+}
+
+fn rtEncodeImageBytes(
+    sess_handle: generation.RealtimeSessionHandle,
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    max_pixels: i64,
+) anyerror!generation.RealtimeImageHandle {
+    const sess: *realtime_session_mod.Qwen3OmniRealtimeSession = @ptrCast(@alignCast(sess_handle));
+    const img = try allocator.create(realtime_session_mod.EncodedImageNative);
+    errdefer allocator.destroy(img);
+    img.* = try sess.encodeImageBytes(allocator, bytes, max_pixels);
+    return @ptrCast(img);
+}
+
+fn rtCloneImage(img_handle: generation.RealtimeImageHandle, allocator: std.mem.Allocator) anyerror!generation.RealtimeImageHandle {
+    const src: *const realtime_session_mod.EncodedImageNative = @ptrCast(@alignCast(img_handle));
+    const dst = try allocator.create(realtime_session_mod.EncodedImageNative);
+    errdefer allocator.destroy(dst);
+    dst.* = try src.clone(allocator);
+    return @ptrCast(dst);
+}
+
+fn rtImageNumTokens(img_handle: generation.RealtimeImageHandle) usize {
+    const img: *const realtime_session_mod.EncodedImageNative = @ptrCast(@alignCast(img_handle));
+    return img.n_image_pad;
+}
+
+fn rtFreeImage(img_handle: generation.RealtimeImageHandle, allocator: std.mem.Allocator) void {
+    const img: *realtime_session_mod.EncodedImageNative = @ptrCast(@alignCast(img_handle));
+    img.deinit(allocator);
+    allocator.destroy(img);
+}
+
+fn rtEncodeAudioPcm16(
+    sess_handle: generation.RealtimeSessionHandle,
+    pcm: []const u8,
+    sample_rate: u32,
+) anyerror!HostTensor {
+    const sess: *realtime_session_mod.Qwen3OmniRealtimeSession = @ptrCast(@alignCast(sess_handle));
+    return sess.encodeAudioPcm16(pcm, sample_rate);
+}
+
+fn rtRunTurn(
+    sess_handle: generation.RealtimeSessionHandle,
+    prompt_ids: []const u32,
+    audio_embeds: ?HostTensor,
+    encoded_images: []const generation.RealtimeImageHandle,
+    emit_audio: bool,
+    cbs: generation.RealtimeTurnCallbacks,
+) anyerror!generation.RealtimeTurnResult {
+    const sess: *realtime_session_mod.Qwen3OmniRealtimeSession = @ptrCast(@alignCast(sess_handle));
+    var img_buf: [4]*const realtime_session_mod.EncodedImageNative = undefined;
+    const n_imgs = @min(encoded_images.len, img_buf.len);
+    for (0..n_imgs) |i| {
+        img_buf[i] = @ptrCast(@alignCast(encoded_images[i]));
+    }
+    return sess.runTurn(prompt_ids, audio_embeds, img_buf[0..n_imgs], emit_audio, cbs);
+}
+
+pub fn buildRealtimeOps(cfg: config_mod.Qwen3OmniConfig) generation.RealtimeOps {
+    return .{
+        .backend_name = "qwen3_omni",
+        .supports_audio = true,
+        .supports_vision = true,
+        .vision_start_token_id = cfg.vision_start_token_id,
+        .image_token_id = cfg.image_token_id,
+        .vision_end_token_id = 151653,
+        .audio_start_token_id = cfg.audio_start_token_id,
+        .audio_token_id = cfg.audio_token_id,
+        .audio_end_token_id = cfg.audio_end_token_id,
+        .preloadMultimodal = &rtPreloadMultimodal,
+        .createSession = &rtCreateSession,
+        .destroySession = &rtDestroySession,
+        .resetConversation = &rtResetConversation,
+        .requestCancel = &rtRequestCancel,
+        .kvLen = &rtKvLen,
+        .setMaxReplyTokens = &rtSetMaxReplyTokens,
+        .encodeImageBytes = &rtEncodeImageBytes,
+        .cloneImage = &rtCloneImage,
+        .imageNumTokens = &rtImageNumTokens,
+        .freeImage = &rtFreeImage,
+        .encodeAudioPcm16 = &rtEncodeAudioPcm16,
+        .runTurn = &rtRunTurn,
+    };
+}
 
 pub fn load(
     allocator: std.mem.Allocator,
@@ -64,16 +209,17 @@ pub fn load(
     _ = io;
     const runner = try native_runner_mod.Qwen3OmniNativeRunner.init(allocator, config_json, model_path);
     errdefer runner.deinit();
-    std.log.info("[qwen3_omni] Native Metal mode loaded (allocated={d} MiB, budget={d} MiB)", .{
+    std.log.info("[qwen3_omni] Native Metal mode loaded (allocated={d} MiB, budget={d} MiB, realtime=native)", .{
         runner.rt.allocatedBytes() >> 20,
         runner.rt.budgetBytes() >> 20,
     });
-    return Qwen3OmniAdapter.createVTable(
+    return Qwen3OmniAdapter.createVTableFull(
         allocator,
         runner,
         model_path,
-        {},
+        .{},
         null,
+        buildRealtimeOps(runner.cfg),
         ModelConfig{
             .num_layers = runner.cfg.thinker.num_hidden_layers,
             .num_kv_heads = runner.cfg.thinker.num_key_value_heads,

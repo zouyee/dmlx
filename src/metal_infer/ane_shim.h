@@ -18,6 +18,7 @@ extern "C" {
 #endif
 
 typedef struct DmlxAneModelHandle DmlxAneModelHandle;
+typedef struct DmlxAneProcHandle DmlxAneProcHandle;
 
 typedef struct {
     void *iosurface;    // retained IOSurfaceRef
@@ -59,6 +60,34 @@ int dmlx_ane_shim_eval_sync(
     const DmlxAneSurfaceHandle *inputs, uint32_t n_inputs,
     const DmlxAneSurfaceHandle *outputs, uint32_t n_outputs,
     uint32_t qos
+);
+
+DmlxAneProcHandle *dmlx_ane_shim_resolve_procedure(
+    DmlxAneModelHandle *handle,
+    const char *proc_name,
+    const char *const *input_names,
+    uint32_t n_inputs
+);
+void dmlx_ane_shim_free_procedure(DmlxAneProcHandle *proc);
+
+int dmlx_ane_shim_eval_proc_sync(
+    DmlxAneProcHandle *proc,
+    const DmlxAneSurfaceHandle *inputs, uint32_t n_inputs,
+    const DmlxAneSurfaceHandle *output,
+    uint32_t qos
+);
+
+int dmlx_ane_shim_eval_proc_async_events(
+    DmlxAneProcHandle *proc,
+    const DmlxAneSurfaceHandle *inputs, uint32_t n_inputs,
+    const DmlxAneSurfaceHandle *output,
+    void *mtl_shared_event,
+    uint64_t wait_value,
+    uint64_t signal_value,
+    uint32_t timeout_sec,
+    uint32_t qos,
+    DmlxAneCompletionFn cb,
+    void *cb_ctx
 );
 
 int dmlx_ane_shim_eval_named_sync(

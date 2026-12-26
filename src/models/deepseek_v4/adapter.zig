@@ -22,9 +22,20 @@ pub const dsv4_stop_protocol = generation.StopProtocol{
     .tool_protocol = .standard_xml,
 };
 
+fn configureSpeculativeHook(
+    raw_runner: *anyopaque,
+    model_path: []const u8,
+    _: std.mem.Allocator,
+    speculative_mtp: ?usize,
+) bool {
+    const runner: *Dsv4NativeRunner = @ptrCast(@alignCast(raw_runner));
+    return runner.configureSpeculative(model_path, speculative_mtp);
+}
+
 const Adapter = native_adapter.NativeModelAdapter(Dsv4NativeRunner, void, .{
     .stop_tokens = &dsv4_stop_tokens,
     .stop_protocol = dsv4_stop_protocol,
+    .configure_speculative_with_path = &configureSpeculativeHook,
 });
 
 pub fn load(
