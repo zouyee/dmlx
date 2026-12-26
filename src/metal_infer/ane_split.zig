@@ -465,27 +465,35 @@ const AneSplitImpl = struct {
                 try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> wg{d}_d = dequantize(input = wg{d}_t, scale = fp16(0x1p-7));\n", .{ I, s.h_seg_w[i], i, i });
                 try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> gm{d} = matmul(transpose_x = bool(false), transpose_y = bool(false), x = wg{d}_d, y = x{d}_d);\n", .{ I, rows, i, i, i });
             }
-            var gm_buf: [16]u8 = undefined;
-            var gm_final: []const u8 = "gm0";
             for (1..hs) |i| {
-                const next_sum = std.fmt.bufPrint(&gm_buf, "gm_sum{d}", .{i}) catch unreachable;
-                try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> {s} = add(x = {s}, y = gm{d});\n", .{ I, rows, next_sum, gm_final, i });
-                gm_final = next_sum;
+                if (i == 1) {
+                    try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> gm_sum1 = add(x = gm0, y = gm1);\n", .{ I, rows });
+                } else {
+                    try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> gm_sum{d} = add(x = gm_sum{d}, y = gm{d});\n", .{ I, rows, i, i - 1, i });
+                }
             }
-            try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> gs = mul(x = {s}, y = sg_t);\n", .{ I, rows, gm_final });
+            if (hs == 1) {
+                try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> gs = mul(x = gm0, y = sg_t);\n", .{ I, rows });
+            } else {
+                try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> gs = mul(x = gm_sum{d}, y = sg_t);\n", .{ I, rows, hs - 1 });
+            }
 
             for (0..hs) |i| {
                 try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> wu{d}_d = dequantize(input = wu{d}_t, scale = fp16(0x1p-7));\n", .{ I, s.h_seg_w[i], i, i });
                 try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> um{d} = matmul(transpose_x = bool(false), transpose_y = bool(false), x = wu{d}_d, y = x{d}_d);\n", .{ I, rows, i, i, i });
             }
-            var um_buf: [16]u8 = undefined;
-            var um_final: []const u8 = "um0";
             for (1..hs) |i| {
-                const next_sum = std.fmt.bufPrint(&um_buf, "um_sum{d}", .{i}) catch unreachable;
-                try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> {s} = add(x = {s}, y = um{d});\n", .{ I, rows, next_sum, um_final, i });
-                um_final = next_sum;
+                if (i == 1) {
+                    try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> um_sum1 = add(x = um0, y = um1);\n", .{ I, rows });
+                } else {
+                    try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> um_sum{d} = add(x = um_sum{d}, y = um{d});\n", .{ I, rows, i, i - 1, i });
+                }
             }
-            try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> us = mul(x = {s}, y = su_t);\n", .{ I, rows, um_final });
+            if (hs == 1) {
+                try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> us = mul(x = um0, y = su_t);\n", .{ I, rows });
+            } else {
+                try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> us = mul(x = um_sum{d}, y = su_t);\n", .{ I, rows, hs - 1 });
+            }
 
             try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> gt = mul(x = gs, y = tx_t);\n", .{ I, rows });
             if (s.act_kind == @intFromEnum(ActKind.geglu)) {
@@ -533,14 +541,18 @@ const AneSplitImpl = struct {
                     try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> dm{d} = matmul(transpose_x = bool(false), transpose_y = bool(false), x = wd{d}_d, y = hd{d});\n", .{ H, rows, i, i, i });
                 }
             }
-            var dm_buf: [16]u8 = undefined;
-            var dm_final: []const u8 = "dm0";
             for (1..ds) |i| {
-                const next_sum = std.fmt.bufPrint(&dm_buf, "dm_sum{d}", .{i}) catch unreachable;
-                try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> {s} = add(x = {s}, y = dm{d});\n", .{ H, rows, next_sum, dm_final, i });
-                dm_final = next_sum;
+                if (i == 1) {
+                    try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> dm_sum1 = add(x = dm0, y = dm1);\n", .{ H, rows });
+                } else {
+                    try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> dm_sum{d} = add(x = dm_sum{d}, y = dm{d});\n", .{ H, rows, i, i - 1, i });
+                }
             }
-            try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> ds = mul(x = {s}, y = sd_t);\n", .{ H, rows, dm_final });
+            if (ds == 1) {
+                try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> ds = mul(x = dm0, y = sd_t);\n", .{ H, rows });
+            } else {
+                try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> ds = mul(x = dm_sum{d}, y = sd_t);\n", .{ H, rows, ds - 1 });
+            }
             try out.print(alloc, "        tensor<fp16, [1, 1, {d}, {d}]> yt = concat(axis = int32(2), interleave = bool(false), values = (ds, hscale));\n", .{ H + 1, rows });
             try out.print(alloc, "        tensor_buffer<fp16, shape=[1, 1, {d}, {d}], strides=[{d}, {d}, {d}, 1], interleave_factors=[1, 1, 1, 1]> y = tensor_to_tensor_buffer<ios17>(input = yt, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>([{d}, {d}, {d}, 1]));\n", .{ H + 1, rows, y_plane, y_plane, y_es, y_plane, y_plane, y_es });
             try out.appendSlice(alloc, "    } -> (y);\n");
@@ -1553,4 +1565,44 @@ test "DmlxAneFfn dynamic MIL GeGLU (H=768, I=512) matches CPU FP32 reference" {
     }
     const cos_sim = dot_ab / (@sqrt(norm_a) * @sqrt(norm_b));
     try std.testing.expect(cos_sim > 0.99);
+}
+
+test "AneSplit generateMil multi-segment accumulation chains without self-reference" {
+    const allocator = std.testing.allocator;
+    var s = AneSplitImpl{
+        .hidden = 5376,
+        .inter = 20480,
+        .full_inter = 21504,
+        .h_segs = 3,
+        .down_segs = 8,
+        .min_rows = 128,
+        .row_step = 128,
+        .num_funcs = 1,
+        .act_kind = @intFromEnum(ActKind.geglu),
+    };
+    s.h_seg_w = .{ 2560, 2560, 256, 0 };
+    s.i_seg_w = .{ 2560, 2560, 2560, 2560, 2560, 2560, 2560, 2560 };
+    for (0..3) |i| {
+        s.x[0][i].stride = 128;
+        s.wg[0][i].stride = s.h_seg_w[i];
+        s.wu[0][i].stride = s.h_seg_w[i];
+    }
+    for (0..8) |i| s.wd[0][i].stride = s.i_seg_w[i];
+    s.tx[0].stride = 256;
+    s.sg[0].stride = 64;
+    s.su[0].stride = 64;
+    s.sd[0].stride = 64;
+    s.y[0].stride = 256;
+
+    const mil = try AneSplitImpl.generateMil(allocator, &s);
+    defer allocator.free(mil);
+
+    try std.testing.expect(std.mem.indexOf(u8, mil, "gm_sum1 = add(x = gm0, y = gm1);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mil, "gm_sum2 = add(x = gm_sum1, y = gm2);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mil, "gs = mul(x = gm_sum2, y = sg_t);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mil, "um_sum2 = add(x = um_sum1, y = um2);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mil, "dm_sum7 = add(x = dm_sum6, y = dm7);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mil, "ds = mul(x = dm_sum7, y = sd_t);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mil, "gm_sum2 = add(x = gm_sum2") == null);
+    try std.testing.expect(std.mem.indexOf(u8, mil, "dm_sum2 = add(x = dm_sum2") == null);
 }
