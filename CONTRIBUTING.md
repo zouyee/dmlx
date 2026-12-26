@@ -1,82 +1,61 @@
-# Contributing to DMLX
+# Contributing to dmlx
 
-We want to make contributing to this project as easy and transparent as
-possible.
-
-## Pull Requests
-
-1. Fork the repo and create your branch from `main`.
-2. If you've added code that should be tested, add tests.
-3. If you've changed APIs, update the documentation.
-4. Ensure `zig build test` passes with no failures or leaks.
-5. Run `zig fmt src/` to ensure consistent formatting.
+Thank you for contributing to `dmlx` — a Zero-MLX native Apple Silicon LLM
+inference engine and server written in Zig (0.16+) with pure-Zig Metal/ANE
+orchestration, standalone `.metal` shaders, and 4 thin Objective-C
+Apple-framework leaf shims.
 
 ## Development Setup
+
+Requirements:
+- macOS on Apple Silicon (arm64)
+- Xcode Command Line Tools (`xcrun metal`, Metal / CoreML / Accelerate frameworks)
+- Zig 0.16.0+
 
 ```bash
 # Clone
 git clone https://github.com/zouyee/dmlx.git
 cd dmlx
 
-# Build
-zig build
+# Build (ReleaseFast)
+zig build -Doptimize=ReleaseFast
 
-# Test
+# Fast native unit test loop
+zig build test-native-only
+
+# Full test suite & shader checks
+zig fmt --check build.zig src/
+zig build check-shaders
 zig build test
-
-# Run example
-./zig-out/bin/example
-
-# Format
-zig fmt src/
+bash scripts/run_kernel_tests.sh
+bash scripts/run_mla_attention_test.sh
 ```
 
-## Code Style
+Never pass `-Dtest-filter` to `zig build test` (it strips exported C-ABI symbols
+referenced by link units).
 
-- Follow Zig standard library conventions.
-- Use `snake_case` for functions and variables, `PascalCase` for types.
-- Public API functions take an `EagerContext` or `Context` as the first parameter.
-- All allocations must be properly freed — `zig build test` uses
-  `std.testing.allocator` which detects leaks.
-- Prefer `comptime` dispatch over runtime branching for dtype-specific code.
+## Architecture & Code Style
 
-## Adding a New Operation
+Read these before opening a PR:
+- [`.agents/rules/design-philosophy.md`](.agents/rules/design-philosophy.md) — deep modules, information hiding, multi-model coverage, and the pure-Zig language boundary (`0` `.c` files, 4 thin leaf `.m` shims).
+- [`.agents/rules/zig-style.md`](.agents/rules/zig-style.md) — Zig stdlib naming (`PascalCase` types, `camelCase` functions, `snake_case` constants/enums), zero empty `catch {}`, `defer`/`errdefer` pairing for memory and `+1` Metal/ANE handles, Darwin `PTHREAD_*_INITIALIZER`, and macOS 27 multi-threaded test allocator discipline.
+- [`docs/MODEL_ADAPTATION_GUIDE.md`](docs/MODEL_ADAPTATION_GUIDE.md) — blueprint for bringing up new models, drafters, and multimodal towers.
 
-1. Add the implementation in the appropriate file under `src/ops/`.
-2. Export it through `src/root.zig` if it's a new module.
-3. Add tests in `src/tests.zig` or the relevant test file under `src/tests/`.
-4. Update `MIGRATION.md` if it fills a gap vs MLX C++.
+## Adding a New Model or Kernel
 
-## Testing
+1. **Standard GQA models (Safetensors or GGUF)**: Prefer the zero-kernel declarative path in `src/models/generic/adapter.zig` (`GenericNativeRunner` + `DmlxGraphEngine` + `TensorStore`).
+2. **Custom architectures**: Add a pure-Zig single-CB engine (`src/metal_infer/<arch>_verify.zig`) and standalone pure-ASCII shader (`src/metal_infer/shaders/<arch>_verify.metal`), register the shader in `src/metal_infer/shaders.zig` (`all_shaders`) and C-ABI exports in `src/metal_infer/shared_ops_exports.zig`, and register adapter invariants in `src/tests/p0_invariants_tests.zig`.
+3. **Tests**: Add deterministic unit tests using tiny synthetic safetensors/GGUF tensors, temporary directories, or socketpairs (never download weights in unit tests) and register them in `src/tests.zig` / `src/native_tests.zig`.
 
-Tests are organized as follows:
+## Pull Requests
 
-| File | Purpose |
-|------|---------|
-| `src/tests.zig` | Main test suite (167 tests) |
-| `src/tests/autograd_tests.zig` | Autograd VJP/JVP tests |
-| `src/tests/fft_tests.zig` | FFT tests |
-| `src/tests/linalg_tests.zig` | Linear algebra tests |
-| `src/tests/random_tests.zig` | Random distribution tests |
-| `src/tests/einsum_tests.zig` | Einsum equivalence tests |
-| `src/tests/scheduler_tests.zig` | Scheduler tests |
-| `src/tests/device_tests.zig` | Device/stream tests |
-| `src/tests/allocator_tests.zig` | Memory management tests |
-| `src/tests/io_tests.zig` | I/O format tests |
-| `src/tests/compile_tests.zig` | Compilation tests |
-| `src/tests/aligned_tests.zig` | Aligned property tests |
-| `src/tests/metal_test.zig` | Metal GPU tests |
-| `src/tests/property_*.zig` | Property-based tests |
+1. Keep changes scoped and commit-clean.
+2. Add deterministic tests for every new behavior or bug fix.
+3. Ensure `zig fmt --check build.zig src/`, `zig build check-shaders`, `zig build -Doptimize=ReleaseFast`, `zig build native-only -Doptimize=ReleaseFast`, and `zig build test` all pass.
+4. For performance claims, attach raw benchmark JSON artifacts and run same-session A/B comparisons.
 
-## Issues
+## License & Attribution
 
-Use GitHub issues to report bugs. Please include:
-- Zig version (`zig version`)
-- OS and architecture
-- Minimal reproduction code
-- Expected vs actual behavior
-
-## License
-
-By contributing to DMLX, you agree that your contributions will be licensed
-under the Apache License, Version 2.0 in the root directory of this source tree.
+By contributing to `dmlx`, you agree that your contributions will be licensed
+under the Apache License, Version 2.0 in the root directory of this source tree
+(see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).

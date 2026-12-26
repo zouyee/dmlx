@@ -31,11 +31,17 @@ Read this together with [docs/AGENT_E2E_OPTIMIZATION.md](AGENT_E2E_OPTIMIZATION.
 
 ---
 
-## 1. End-to-End Bring-Up Sequence (Zero-MLX Scheme A)
+## 1. End-to-End Bring-Up Sequence (Pure-Zig Zero-MLX)
 
-For standard GQA Transformers (`Llama`, `Mistral`, `Qwen2`, `Qwen3`, `Gemma2`, `Gemma3`, or community `.gguf` v2/v3 checkpoints), prefer the **zero-ObjC declarative path** first: describe a `ModelRecipe` + `[]LayerRecipe` (with optional `CustomOpDesc` hooks for non-standard layer modules) in `src/models/generic/adapter.zig` or a `<300`-line Zig adapter backed by `GenericNativeRunner` + `DmlxGraphEngine` + `TensorStore` + `NativeModelAdapter`. Reserve a dedicated pure-Zig `src/metal_infer/<arch>_verify.zig` + `shaders/<arch>_verify.metal` single-CB engine for flagship architectures with custom recurrence/hybrid/MoE layouts (e.g. GDN, MLA, or custom ANE-overlapped prefill).
+Choose the lightest integration tier that matches the target architecture (never write custom Metal kernels or `.m` files when an existing tier suffices):
 
-Bring up every flagship model in **4 incremental, verifiable stages** directly on `DmlxMetalRuntime`:
+| Tier | When to Use | Files Touched |
+| --- | --- | --- |
+| **Tier 1: Zero-Kernel Declarative (`DmlxGraphEngine`)** | Standard GQA/Dense Transformers (`Llama`, `Mistral`, `Qwen2`, `Qwen3`, `Gemma2`, `Gemma3`, or community `.gguf` v2/v3 checkpoints) | `src/models/generic/adapter.zig` (or `<300` lines of Zig describing `ModelRecipe` + `[]LayerRecipe` over `GenericNativeRunner` + `TensorStore` + `NativeModelAdapter`) |
+| **Tier 2: Declarative + `CustomOpDesc`** | Standard Transformer backbone with 1–2 custom layer ops (e.g., custom activation, norm, or gating) | `ModelRecipe` + custom `CustomOpDesc` hook + small pure-ASCII kernel in `shaders/graph_ops.metal` |
+| **Tier 3: Dedicated Pure-Zig Single-CB Engine** | Flagship architectures with custom recurrence/hybrid/MoE layouts (GDN, MLA, PLE, or custom 2-half ANE-overlapped prefill) | `src/metal_infer/<arch>_verify.zig` + `src/metal_infer/shaders/<arch>_verify.metal` + `src/models/<arch>/{config,native_runner,adapter}.zig` (`0` `.m`/`.c` files) |
+
+Bring up every Tier 3 flagship model in **4 incremental, verifiable stages** directly on `DmlxMetalRuntime`:
 
 ### Stage 1: Tokenizer, Protocols & Toy-Tensor Native Engine
 1. **Tokenizer & chat template verification first (before writing Metal)**:
@@ -51,7 +57,8 @@ Bring up every flagship model in **4 incremental, verifiable stages** directly o
    - For huge embedding/PLE tables (e.g., Qwen4 11.5 GB PLE), stream rows via `pread` to keep idle RSS low.
 3. **Single-CB Native Metal engine (`src/metal_infer/<arch>_verify.zig` + `src/metal_infer/shaders/<arch>_verify.metal`)**:
    - Accept the caller's `DmlxMetalRuntime` (`dmlx_rt_device` / `dmlx_rt_queue`); never call `dmlx_mtl_create_default_device()` when a shared runtime is supplied.
-   - Compile embedded MSL via `metal_shim.compileLibrary` (or `metal_kv_cache.compileLibrary`) with `stringWithUTF8String:` and pure ASCII `.metal` source — enforced by `p0_invariants_tests.zig` and `zig build check-shaders`.
+   - Register every new `.metal` shader in `src/metal_infer/shaders.zig` (`all_shaders` + export getter) so `zig build check-shaders` and `p0_invariants_tests.zig` automatically validate ASCII purity and offline `xcrun metal` syntax; register any C-ABI exports in `src/metal_infer/shared_ops_exports.zig`.
+   - Compile embedded MSL via `metal_shim.compileLibrary` (or `metal_kv_cache.compileLibrary`) with `stringWithUTF8String:` and pure ASCII `.metal` source.
    - Reuse `verify_common.zig`, `metal_prefill_gemm.zig`, `metal_prefill_attn.zig`, `metal_kv_cache.zig`, and `metal_lmhead.zig` instead of rewriting dense GEMM, prefill FlashAttention, KV quantization, or greedy argmax kernels.
    - Add a self-contained **toy-safetensors unit test** in `native_runner.zig` (registered in `src/tests.zig` and `src/native_tests.zig`) verifying deterministic forward + reset + KV growth with zero external weights.
 4. **Multimodal towers (`src/models/<arch>/vision_native.zig` or `src/vision/`)**:
@@ -129,35 +136,43 @@ Compute the chip's decode bandwidth floor (`active_weight_bytes / real_dram_bw`)
    ```
    This keeps full leak and use-after-free checking while eliminating the unwinder deadlock.
 3. **Cross-hardware bandwidth/RAM-tier test portability**: Never hardcode `48 GB Pro` defaults (`7`) when testing `NativeSpecPlanner.init(..., 7)` — assert against `planner.max_nodes` because base 16-32 GB Macs clamp `adaptiveSpecMaxDraftNodes` to `4`.
-4. **Never pass `-Dtest-filter` to `zig build test`**: Filtering strips exported C symbols referenced by C/ObjC link units; always run full `zig build test` (or `zig build test-native-only` during fast inner-loop checks).
+4. **Never pass `-Dtest-filter` to `zig build test`**: Filtering strips exported C symbols referenced by link units; always run full `zig build test` (or `zig build test-native-only` during fast inner-loop checks).
+5. **Pure-Zig Metal/ANE lifetime & formatting guardrails**:
+   - Never release or evict a wrapped/cached `MTLBuffer` while a `commandBufferWithUnretainedReferences` (`unretained = 1`) referencing it is still executing on the GPU; drain `pending_cb` / `pending_commit_cb` before overwriting shared input buffers or destroying the engine.
+   - Pair every `+1` `metal_shim` / `ane_shim` handle with `defer shim.release(&h)` (or `deinit`), and unregister from `DmlxMetalRuntime` / `MTLResidencySet` before releasing buffers.
+   - Never reuse a single stack format buffer across multi-segment MIL/code generation loops when earlier slices remain live (e.g., `ane_split.zig` `generateMil` uses explicit `i - 1` naming to avoid self-referential adds at `hs >= 3` / `ds >= 3`).
 
 ### Pre-Merge Verification Gate
-1. **Formatting & Full Unit Tests**: `zig fmt --check src/`, `zig build test-native-only`, and full `zig build test` (all pass, zero hangs).
+1. **Formatting & Full Unit Tests**: `zig fmt --check build.zig src/`, `zig build test-native-only`, and full `zig build test` (all pass, zero hangs).
 2. **Release Builds**: `zig build -Doptimize=ReleaseFast` and `zig build native-only -Doptimize=ReleaseFast`.
-3. **Shader & Kernel Tests** (whenever `.m` / `.metal` changed): `zig build check-shaders` and `bash scripts/run_kernel_tests.sh`.
+3. **Shader & Kernel Tests** (whenever `.m`, `.h`, `.metal`, `src/metal_infer/*.zig`, or `src/models/deepseek_v4/*.zig` changed): `zig build check-shaders`, `bash scripts/run_kernel_tests.sh`, and `bash scripts/run_mla_attention_test.sh`.
 4. **Exact Greedy Parity (New Model)**: Byte-for-byte match against `mlx_vlm` / `mlx_lm` on factual, code, thinking, and vision prompts with both `--speculative-mtp 0` and `--speculative-mtp 7`.
 5. **Release Natural-Stop Smoke Matrix**: `python3 scripts/verify_release_smoke.py` across all locally available flagship models (verifies clean startup, `finish_reason == "stop"`, `0 < completion_tokens < max_tokens // 2`, and non-zero `/metrics` MTP/DFlash2 telemetry).
-6. **Unified Zero-MLX Regression Gate**: `caffeinate -i python3 scripts/verify_native_matrix.py` sequentially across all local flagship models (strictly one `dmlx serve` process at a time on 48 GB UMA; enforces 3-round greedy `SELF=True`, 2K/8K prefill+decode, and `8K / short >= 0.45` retention).
+6. **Unified Zero-MLX Regression Gate & Same-Session A/B**: `caffeinate -i python3 scripts/verify_native_matrix.py` sequentially across all local flagship models (strictly one `dmlx serve` process at a time on 48 GB UMA; enforces 3-round greedy `SELF=True`, 2K/8K prefill+decode, and `8K / short >= 0.45` retention). When checking `<5%` perf deltas after refactors, run same-session back-to-back A/B comparisons to isolate OS/GPU background load.
 7. **Coding Agent E2E Matrix** (for agent-target models): `benchmarks/pi_agent_bench/run_pi_bench.py` on `--harness pi` and `--harness codex`.
 
 ---
 
-## 3. Cross-Model Capability Matrix (Flagship Zero-MLX Models)
+## 3. Cross-Model Capability Matrix (Flagship & Generic Zero-MLX Models)
 
 Track shared capabilities here so new models and optimization passes stay aligned:
 
-| Capability | Qwen4-35B-A3B | Qwen3.8-27B | Inkling-2-Mini | Muse-Glimmer-30B | Qwen3-Omni-30B | Gemma-4-31B-IT | Shared Source of Truth |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Exact Prefix Cache (multi-slot LRU) | Yes | Yes | Yes | Yes | Yes | Yes (with large-sliding eviction guard) | `src/models/common/prefix_slot_table.zig` |
-| Shared `DmlxPrefillGemm` (MPP + Q4_G64) | Yes | Yes | Partial (NVFP4/MXFP8 custom) | Yes | Yes | Yes (incl. fused GeGLU & k-strided tail) | `src/metal_infer/metal_prefill_gemm.zig` |
-| Shared `DmlxPrefillAttn` (`hd=128/256/512`) | Yes | Yes | Rel-bias custom | Yes | Yes | Yes (`hd=256/512`, Q8, `attn_scale=1`, `bidir`) | `src/metal_infer/metal_prefill_attn.zig` |
-| Resident ANE Prefill (`DmlxAneFfn` / `qwen4_ane`) | Yes | Yes (2-half SwiGLU) | Yes (loop-cached) | Yes | No | Yes (2-half GeGLU, `ANE_I=20480 + GPU_I=1024`) | `src/metal_infer/ane_split.zig`, `qwen4_ane.zig` |
-| Wide Copy Window (`W=16`, `DualSam >= 12`) | Yes (`332 tok/s` edit) | Yes (`MAX_L=16`) | Yes (`DualSam==15`) | Yes | Yes | Yes (`MAX_L=16`) | `NativeSpecPlanner.queryWideBypass` |
-| Speculative Drafter (DFlash2 / DSpine / MTP) | DFlash2 (Q8) | DSpine / MTP | DFlash2 (Q8) | DFlash2 (linear) | Dual-SAM | DFlash2 (`speculators`, Q4, `hd=256`, `tied_q4`) | `dflash2_native.zig`, `draft_tree.zig` |
-| Coupled Keyed Gumbel-Max Sampled Drafting | Yes | DSpine independent | Yes | 1-hot `verifySampledChain` | N/A | Yes | `draft_tree.zig` + `native_speculative.zig` |
-| Single-CB GPU-Chained Accept + Commit | Yes | Yes | Yes | Pending | N/A | Yes | Per-engine `*_tree_accept_gpu` |
-| Native Continuous Batching (`NativeBatchOps`) | Yes (`B<=4`) | Yes (`B<=2`) | Yes (`B<=4`) | Yes (`B<=2`, cal-gated) | Yes (`B<=2`) | Yes (`B<=2`) | `src/generation.zig`, `src/engine/engine_loop.zig` |
-| Multimodal Tower (`DmlxMmCtx`) | No | Vision (`QwenVitNative`) | No | Vision (`MuseGlimmerVision`) | Vision + Audio + Code2Wav | Vision (`Gemma4VisionNative`, 27L ViT, lazy) | `src/metal_infer/multimodal_native.zig` |
+| Capability | Qwen4-35B-A3B | Qwen3.8-27B | Inkling-2-Mini | Muse-Glimmer-30B | Qwen3-Omni-30B | Gemma-4-31B-IT | DeepSeek-V4-Flash | Generic / GGUF | Shared Source of Truth |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Pure-Zig Metal Orchestration | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes (`DmlxGraphEngine`) | `src/metal_infer/metal_shim.{h,m,zig}`, `verify_common.zig` |
+| Shared `DmlxMetalRuntime` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | `src/metal_infer/metal_runtime.zig` |
+| Exact Prefix Cache (multi-slot LRU) | Yes | Yes | Yes | Yes | Yes | Yes (large-sliding guard) | Yes (atomic KV tx) | Yes (`PrefixStore`) | `src/models/common/prefix_slot_table.zig`, `prefix_store.zig` |
+| Pluggable KV Quant (`BF16`/`Q8`/`Q4`) | Yes (`KvHadamardBank`) | Yes (`KvHadamardBank`) | Yes | Yes (`KvLayer`) | Yes | Yes (`KvLayer`) | MLA compressed KV | Yes (`KvLayer`) | `src/metal_infer/metal_kv_cache.zig` |
+| Shared `DmlxPrefillGemm` (MPP + Q4_G64) | Yes | Yes | Partial (NVFP4/MXFP8) | Yes | Yes | Yes (GeGLU + k-strided) | MLA/MoE custom | Yes | `src/metal_infer/metal_prefill_gemm.zig` |
+| Shared `DmlxPrefillAttn` (`hd=128/256/512`) | Yes | Yes | Rel-bias custom | Yes | Yes | Yes (`hd=256/512`, `bidir`) | MLA (`mla_attention.zig`) | Yes | `src/metal_infer/metal_prefill_attn.zig` |
+| Resident ANE Prefill (`DmlxAneFfn` / `qwen4_ane`) | Yes | Yes (2-half SwiGLU) | Yes (loop-cached) | Yes | No | Yes (2-half GeGLU) | No (SSD-streamed MoE) | No | `src/metal_infer/ane_split.zig`, `qwen4_ane.zig` |
+| Wide Copy Window (`W=16..32`, `DualSam`) | Yes (`W=32`) | Yes (`MAX_L=16`) | Yes (`DualSam==15`) | Yes | Yes | Yes (`MAX_L=16`) | No | Yes (`DualSam`) | `NativeSpecPlanner.queryWideBypass` |
+| Speculative Drafter + `/metrics` Telemetry | DFlash2 (Q8) | DSpine / DFlash2 | DFlash2 (Q8) | DFlash2 (linear) | Dual-SAM | DFlash2 (`speculators`, Q4) | DSpark | Dual-SAM | `dflash2_native.zig`, `draft_tree.zig` |
+| Coupled Keyed Gumbel-Max Sampled Drafting | Yes | DSpine / DFlash2 | Yes | 1-hot `verifySampledChain` | N/A | Yes | DSpark | N/A | `draft_tree.zig` + `native_speculative.zig` |
+| Single-CB GPU-Chained Accept + Commit | Yes | Yes | Yes | Pending | N/A | Yes | Atomic `KvTransaction` | N/A | Per-engine `*_tree_accept_gpu` |
+| Native Continuous Batching (`NativeBatchOps`) | Yes (`B<=16`) | Yes (`B<=2`) | Yes (`B<=4`) | Yes (`B<=2`, cal-gated) | Yes (`B<=2`) | Yes (`B<=2`) | Serial | Serial | `src/generation.zig`, `src/engine/engine_loop.zig` |
+| Declarative `StopProtocol` & Tool Splitting | Yes | Yes | Yes (`.inkling_channel`) | Yes (`.muse_channel`) | Yes | Yes (`.gemma4_channel`) | Yes | Yes | `src/generation.zig`, `src/server/structured_output.zig` |
+| Multimodal Tower (`DmlxMmCtx` + `VitAneBackend`) | No | Vision (`QwenVitNative`) | Vision (`Inkling2VitNative`) | Vision (`MuseGlimmerVision`) | Vision + Audio + Code2Wav | Vision (`Gemma4VisionNative`, lazy) | No | No | `src/metal_infer/multimodal_native.zig`, `src/vision/vit_ane.zig` |
 
 ---
 

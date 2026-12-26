@@ -33,9 +33,15 @@ DeepSeek V4 native path and its memory constraints.
 
 ## If the user wants to DEVELOP dmlx
 
+- Architecture boundary: pure-Zig orchestration (`0` `.c` files, exact 4 thin
+  Objective-C Apple-framework leaf shims: `metal_shim.m`, `ane_shim.m`,
+  `imageio_decode.m`, `macos_tts.m`) + 20 standalone pure-ASCII `.metal`
+  shaders under `src/metal_infer/shaders/` (+ `src/models/moe_kernel.metal`).
 - Build: `zig build -Doptimize=ReleaseFast` (Zig 0.16+, pure native Metal + ANE, zero external ML runtime). Binary: `zig-out/bin/dmlx`.
-- Test: `make test`. Metal kernel changes also need
-  `bash scripts/run_kernel_tests.sh` and `bash scripts/run_mla_attention_test.sh`.
+- Test: `make test` and `zig build check-shaders`. Metal/ANE or `deepseek_v4`
+  changes also need `bash scripts/run_kernel_tests.sh` and
+  `bash scripts/run_mla_attention_test.sh`. Never pass `-Dtest-filter` to
+  `zig build test` (use `zig build test-native-only` for fast inner-loop runs).
 - Benchmarks: `make benchmark` (requires local models). Attach raw artifacts
   when reporting numbers; see [README.md](README.md#benchmarks) for the
   measurement protocol.

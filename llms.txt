@@ -1,12 +1,14 @@
 # dmlx
 
-> dmlx — agent-grade local inference on Apple Silicon. A Zig inference
-> runtime serving local language models over OpenAI- and Anthropic-compatible
-> HTTP APIs, with two flagship paths: Qwen3.8-27B-4bit with MTP speculative
-> decoding, and DeepSeek V4 Flash (284B MoE) running under a 48GB
-> unified-memory budget via SSD expert streaming. Built to sit behind agent
-> harnesses (Claude Code, Codex, aider, Cline) with prefix-snapshot reuse for
-> multi-turn workloads.
+> dmlx — Zero-MLX native Apple Silicon LLM/VLM/Realtime inference runtime and
+> server in pure Zig + Metal + ANE + CPU SME. Serves flagship native models
+> (`Qwen4-35B-A3B`, `Qwen3.8-27B`, `Inkling-2-Mini`, `Muse-Glimmer-1.5-30B`,
+> `Gemma 4 31B-IT`, `Qwen3-Omni-30B-A3B` Realtime, `DeepSeek V4 Flash 284B` SSD
+> streaming) and standard Safetensors/GGUF models (`Llama`/`Mistral`/`Qwen2`/
+> `Qwen3`/`Gemma2`/`Gemma3`) over OpenAI, Responses, Anthropic Messages, and
+> OpenAI Realtime GA WebSocket APIs. Built to sit behind coding agent harnesses
+> (Claude Code, Codex, aider, Cline, pi/dsh) with speculative decoding
+> (DFlash2/DSpine/Dual-SAM) and prefix-snapshot reuse.
 
 Use this file when helping a user install, run, or integrate dmlx. Prefer the
 release install and the `dmlx` CLI; do not build from source unless the user
@@ -22,7 +24,7 @@ attribution to `https://github.com/zouyee/dmlx`.
 ## Install and run (agent quick path)
 
 ```bash
-# 1. Install (macOS arm64 only; no sudo, no dependencies)
+# 1. Install (macOS arm64 only; no sudo, no external ML runtime dependencies)
 curl -fsSL https://raw.githubusercontent.com/zouyee/dmlx/main/scripts/install.sh | bash
 
 # 2. Check the machine
@@ -33,16 +35,23 @@ dmlx pull qwen3.8-27b-4bit                 # target model (plain chat)
 dmlx pull qwen3.8-27b-super-adapter-4bit   # agent-tuned variant (codex/pi recommended)
 dmlx pull qwen3.8-27b-dspine               # DSpine drafter (or qwen3.8-27b-dflash2)
 
-# 4. Serve (OpenAI-compatible API on 127.0.0.1:8080)
+# 4. Serve (OpenAI / Responses / Anthropic / Realtime API on 127.0.0.1:8080)
 dmlx serve --model qwen3.8-27b-4bit --speculative-mtp 7 --port 8080
-#    agent workloads: swap in qwen3.8-27b-super-adapter-4bit
+# Other flagship local paths (companion DFlash2 drafters auto-discovered):
+# dmlx serve --model ~/models/Qwen4-35B-A3B-4bit --speculative-mtp 7 --port 8080
+# dmlx serve --model ~/models/Muse-Glimmer-1.5-30B-MLX-4bit --speculative-mtp 7 --port 8080
+# dmlx serve --model ~/models/Inkling-2-Mini-4bit --speculative-mtp 7 --port 8080
+# dmlx serve --model ~/models/gemma-4-31b-it-4bit --speculative-mtp 7 --port 8080
+# dmlx serve --model ~/models/Qwen3-Omni-30B-A3B-Instruct-4bit --port 8080
+# dmlx serve --model ~/models/model.gguf --port 8080
 ```
 
 ## Connect an agent harness (Claude Code, Codex, aider, Cline, DeepSeek Harness)
 
-The server speaks both the OpenAI Chat Completions API and the Anthropic
-Messages API (tools + streaming included). `dmlx connect` prints the exact
-config per harness; `--apply` writes it where supported:
+The server speaks OpenAI Chat Completions, OpenAI Responses, Anthropic Messages,
+and OpenAI Realtime GA WebSocket APIs (tools + streaming included).
+`dmlx connect` prints the exact config per harness; `--apply` writes it where
+supported:
 
 ```bash
 DMLX_CHAT_EMPTY_THINK=1 dmlx serve --model qwen3.8-27b-4bit --port 8080
@@ -51,8 +60,6 @@ dmlx connect claude-code --apply   # merges ANTHROPIC_* env into ~/.claude/setti
 dmlx connect codex --apply         # appends [model_providers.dmlx] to ~/.codex/config.toml
 dmlx connect aider             # prints OPENAI_API_BASE exports
 dmlx connect cline             # prints Cline provider fields
-# codex/dsh (pi) default to the super-adapter model for agent work; see
-# `dmlx connect codex` / `dmlx connect dsh` output.
 ```
 
 DeepSeek Harness (`dsh`) has no `dmlx connect` recipe yet; add this to the
@@ -75,10 +82,9 @@ profile's `cordis.patch.yml` and export any value for `DMLX_LOCAL_KEY`:
     model: qwen3.8-27b-super-adapter-4bit
 ```
 
-Notes: Codex uses `wire_api = "responses"` (newer Codex releases removed
-the "chat" wire API); /v1/responses supports function tools and ignores
-reasoning/encrypted-content fields.
-`DMLX_CHAT_EMPTY_THINK=1` keeps reasoning traces out of agent-facing output.
+Notes: Codex uses `wire_api = "responses"` (`/v1/responses` supports function
+tools and ignores reasoning/encrypted-content fields). `DMLX_CHAT_EMPTY_THINK=1`
+keeps reasoning traces out of agent-facing output.
 
 Verify with:
 
@@ -104,45 +110,32 @@ most one DeepSeek server instance.
 
 ## Key facts
 
-- Platform: macOS on Apple Silicon only. The serving process has no Python
-  runtime dependency.
-- API surface: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`,
-  `/v1/messages` (Anthropic-style), `/v1/embeddings`, `/v1/models`,
-  `/tokenize`, `/health`, `/metrics`.
-- MTP applies to streaming and non-streaming alike; benchmark measurements
-  should still use non-streaming requests (SSE delivery adds overhead).
-- Registered model aliases: `qwen3.8-27b-4bit`,
-  `qwen3.8-27b-super-adapter-4bit` (agent workloads: merged pi/OpenCode/Hermes
-  tool formats, ~1.5x faster agent wall clock in the 5-task codex suite),
-  `qwen3.8-27b-dspine`, `qwen3.8-27b-dflash2`, `deepseek-v4-flash-4bit`. Aliases work anywhere
-  `--model` takes a path.
-- `DMLX_MODEL_HOME` overrides the model cache directory.
-- Context length: the Qwen3.8 config declares 262,144 positions and dmlx
-  imposes no lower cap; validated end-to-end at 42k tokens (cold prefill
-  107 tok/s, prefix-snapshot turn-2 ~30x faster). At 40k+ prompts, reduce
-  `DMLX_QWEN38_PREFIX_SNAP` to 2 or 1 on 48GB machines (~11GB per 42k
-  snapshot as pooled GPU memory).
-- `DMLX_QWEN38_PREFIX_SNAP` (default 4, 0 disables) caps how many
-  longest-prefix KV snapshots the Qwen3.8 serving model keeps. Multi-turn
-  agent workloads reuse the longest matching prompt prefix instead of
-  re-prefilling from scratch (~44x faster on turn 2 in measurements).
-- `DMLX_QWEN38_SNAP_DIR` persists the newest prefix snapshot (≥2048 tokens)
-  to `<dir>/snap_latest.safetensors` on every store and reloads it lazily
-  after a restart, so the cold full prefill of a large static system prompt
-  happens once ever, not once per process (measured: 2908-token snapshot =
-  378MB, ~114ms to write; a restarted server's turn-2 request served in
-  2.5s instead of a 22.6s cold prefill). The server sets a default of
-  `~/.cache/dmlx/snaps` when the variable is absent; set it empty to
-  disable.
-- `DMLX_PROMPT_DUMP` (default `~/.cache/dmlx/last_chat.json`, empty
-  disables): the server keeps the highest-token chat request body on disk
-  (token count, not bytes — a base64 image inflates bytes but not tokens)
-  and replays it with `max_tokens=1` ~3s after startup as a warmup that
-  rebuilds the prefix snapshot before the first real turn.
+- Platform: macOS on Apple Silicon only. Zero external ML runtime dependencies
+  (no Python, no MLX, no llama.cpp required for serving).
+- API surface: `WS /v1/realtime` (full-duplex Audio+Vision+Voice+tools+barge-in),
+  `/v1/chat/completions`, `/v1/completions`, `/v1/responses`,
+  `/v1/messages` (+ `/count_tokens`), `/v1/audio/transcriptions`,
+  `/v1/audio/speech`, `/v1/embeddings`, `/v1/models`, `/v1/tokenize`,
+  `/v1/detokenize`, `/health`, `/api/status`, `/metrics`, `/shutdown`.
+- Speculative decoding: DFlash2 / DSpine / Dual-SAM work on both streaming and
+  non-streaming requests and both greedy (`T=0`) and sampled (`T>0`) decoding.
+  Telemetry is exposed on `/metrics` (`dmlx_mtp_*`).
+- Companion drafters in `~/.cache/dmlx/models/` or sibling directories are
+  discovered automatically (override with `DMLX_QWEN4_DFLASH2_DIR`,
+  `DMLX_QWEN38_DFLASH2_DIR`, `DMLX_MUSE_DFLASH2_DIR`, `DMLX_GEMMA4_DFLASH2_DIR`).
+- Runtime toggles: `DMLX_ANE=0` disables ANE prefill offload; `DMLX_KV_Q8=1`
+  or `--kv-quant q8|q4|bf16` selects KV quantization; `DMLX_MODEL_HOME`
+  overrides the model cache directory.
+- Prefix caching & zero-wait restarts: in-memory multi-slot LRU prefix cache
+  scales automatically with system RAM; disk-persisted snapshots live under
+  `~/.cache/dmlx/snaps` (`DMLX_QWEN38_SNAP_DIR`); startup warmup replays the
+  largest chat request body at `~/.cache/dmlx/last_chat.json` (`DMLX_PROMPT_DUMP`)
+  with `max_tokens=1` ~3s after startup.
 
 ## Links
 
-- [README](https://github.com/zouyee/dmlx/blob/main/README.md): paths, benchmarks, API boundaries
+- [README](https://github.com/zouyee/dmlx/blob/main/README.md): paths, benchmarks, API boundaries, repository map
 - [Releases](https://github.com/zouyee/dmlx/releases): prebuilt macOS arm64 tarballs
-- [Benchmark report](https://github.com/zouyee/dmlx/blob/main/docs/en/analysis/performance-benchmark.md): measured numbers and protocol
+- [Model Adaptation Guide](https://github.com/zouyee/dmlx/blob/main/docs/MODEL_ADAPTATION_GUIDE.md): pure-Zig model bring-up blueprint
+- [Benchmark report](https://github.com/zouyee/dmlx/blob/main/docs/en/analysis/performance-benchmark.md): DeepSeek V4 measured numbers and protocol
 - [Contributing](https://github.com/zouyee/dmlx/blob/main/CONTRIBUTING.md): development workflow
