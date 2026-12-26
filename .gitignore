@@ -72,3 +72,6 @@ dist/
 
 # Local benchmark outputs and raw logs (kept on disk, not versioned)
 artifacts/
+
+# Local Colab training scripts
+tools/*_colab/
