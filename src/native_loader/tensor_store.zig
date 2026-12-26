@@ -198,9 +198,11 @@ fn describeSafetensorsLinear(idx: *const sf.TensorIndex, base_or_weight: []const
         const scl_name = std.fmt.bufPrint(&s_buf, "{s}.scales", .{base}) catch return error.TensorNameTooLong;
         if (idx.get(blk_name)) |binfo| {
             if (idx.get(scl_name) != null and binfo.shape.len >= 2) {
+                var b_rows: usize = 1;
+                for (binfo.shape[0 .. binfo.shape.len - 1]) |d| b_rows *= @intCast(d);
                 var spec = LinearSpec{
-                    .rows = @intCast(binfo.shape[0]),
-                    .cols = @intCast(binfo.shape[1] * 2),
+                    .rows = b_rows,
+                    .cols = @as(usize, @intCast(binfo.shape[binfo.shape.len - 1])) * 2,
                     .scheme = .mxfp4_g32,
                     .group_size = 32,
                 };
@@ -214,15 +216,17 @@ fn describeSafetensorsLinear(idx: *const sf.TensorIndex, base_or_weight: []const
 
     const w_info = idx.get(w_name).?;
     if (w_info.shape.len < 2) return error.InvalidTensorShape;
-    const rows: usize = @intCast(w_info.shape[0]);
+    var rows: usize = 1;
+    for (w_info.shape[0 .. w_info.shape.len - 1]) |d| rows *= @intCast(d);
+    const last_dim: usize = @intCast(w_info.shape[w_info.shape.len - 1]);
 
     // 1. MLX quantized affine U32 (`{base}.scales` + `{base}.biases`)
     const mlx_s = std.fmt.bufPrint(&s_buf, "{s}.scales", .{base}) catch return error.TensorNameTooLong;
     const mlx_b = std.fmt.bufPrint(&a_buf, "{s}.biases", .{base}) catch return error.TensorNameTooLong;
     if (w_info.dtype == .U32 and idx.get(mlx_s) != null and idx.get(mlx_b) != null) {
         const s_info = idx.get(mlx_s).?;
-        const s_cols: usize = @intCast(s_info.shape[1]);
-        const w_words: usize = @intCast(w_info.shape[1]);
+        const s_cols: usize = @intCast(s_info.shape[s_info.shape.len - 1]);
+        const w_words: usize = last_dim;
         // Distinguish 4-bit (8 elems/u32) vs 8-bit (4 elems/u32).
         const cols_q4 = w_words * 8;
         const cols_q8 = w_words * 4;
@@ -255,14 +259,14 @@ fn describeSafetensorsLinear(idx: *const sf.TensorIndex, base_or_weight: []const
         return spec;
     }
 
-    // 2. HuggingFace NVFP4 (`weight`: U8/F4_E2M1 [rows, cols/2], `weight_scale`: F8_E4M3 [rows, cols/16], optional `weight_scale_2`: F32)
-    //    or OCP MXFP4 (`weight`: U8/F4_E2M1 [rows, cols/2], `weight_scale`: U8 E8M0 [rows, cols/32])
+    // 2. HuggingFace NVFP4 (`weight`: U8/F4_E2M1 [..., cols/2], `weight_scale`: F8_E4M3 [..., cols/16], optional `weight_scale_2`: F32)
+    //    or OCP MXFP4 (`weight`: U8/F4_E2M1 [..., cols/2], `weight_scale`: U8 E8M0 [..., cols/32])
     if (w_info.dtype == .U8 or w_info.dtype == .F4_E2M1) {
         const ws_name = std.fmt.bufPrint(&s_buf, "{s}.weight_scale", .{base}) catch return error.TensorNameTooLong;
         const ws2_name = std.fmt.bufPrint(&a_buf, "{s}.weight_scale_2", .{base}) catch return error.TensorNameTooLong;
         if (idx.get(ws_name)) |s_info| {
-            const cols = @as(usize, @intCast(w_info.shape[1])) * 2;
-            const s_cols: usize = if (s_info.shape.len >= 2) @intCast(s_info.shape[1]) else 1;
+            const cols = last_dim * 2;
+            const s_cols: usize = if (s_info.shape.len >= 2) @intCast(s_info.shape[s_info.shape.len - 1]) else 1;
             const gs = if (s_cols > 0) cols / s_cols else 16;
             const is_nvfp4 = (s_info.dtype == .F8_E4M3 or gs == 16);
             var spec = LinearSpec{
@@ -282,7 +286,7 @@ fn describeSafetensorsLinear(idx: *const sf.TensorIndex, base_or_weight: []const
 
     // 3. HuggingFace FP8 E4M3 / E5M2 (`weight_scale_inv` for 128x128 block or per-tensor scale)
     if (w_info.dtype == .F8_E4M3 or w_info.dtype == .F8_E5M2) {
-        const cols: usize = @intCast(w_info.shape[1]);
+        const cols: usize = last_dim;
         const inv_name = std.fmt.bufPrint(&s_buf, "{s}.weight_scale_inv", .{base}) catch return error.TensorNameTooLong;
         const scl_name = std.fmt.bufPrint(&a_buf, "{s}.weight_scale", .{base}) catch return error.TensorNameTooLong;
         const scale_opt = if (idx.get(inv_name) != null) inv_name else if (idx.get(scl_name) != null) scl_name else null;
@@ -307,7 +311,7 @@ fn describeSafetensorsLinear(idx: *const sf.TensorIndex, base_or_weight: []const
     }
 
     // 4. Dense F32 / BF16 / F16
-    const cols: usize = @intCast(w_info.shape[1]);
+    const cols: usize = last_dim;
     var spec = LinearSpec{
         .rows = rows,
         .cols = cols,

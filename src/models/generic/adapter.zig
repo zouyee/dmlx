@@ -131,7 +131,29 @@ pub fn parseRecipeFromConfigJson(
     const n_heads = jsonUsize(obj, "num_attention_heads") orelse return error.MissingNumHeads;
     const n_kv_heads = jsonUsize(obj, "num_key_value_heads") orelse n_heads;
     const head_dim = jsonUsize(obj, "head_dim") orelse @divExact(hidden_size, n_heads);
-    const intermediate_size = jsonUsize(obj, "intermediate_size") orelse return error.MissingIntermediateSize;
+    const num_experts = jsonUsize(obj, "num_experts") orelse
+        jsonUsize(obj, "num_local_experts") orelse
+        jsonUsize(obj, "n_routed_experts") orelse 0;
+    const top_k = jsonUsize(obj, "num_experts_per_tok") orelse
+        jsonUsize(obj, "top_k_experts") orelse
+        (if (num_experts > 0) @as(usize, 2) else 0);
+    const moe_inter_size = jsonUsize(obj, "moe_intermediate_size") orelse
+        jsonUsize(obj, "intermediate_size") orelse 0;
+    const intermediate_size = jsonUsize(obj, "intermediate_size") orelse
+        (if (num_experts > 0) moe_inter_size else return error.MissingIntermediateSize);
+    const shared_inter_size = jsonUsize(obj, "shared_expert_intermediate_size") orelse 0;
+    const decoder_sparse_step = jsonUsize(obj, "decoder_sparse_step") orelse 1;
+    const first_k_dense = jsonUsize(obj, "first_k_dense_replace") orelse 0;
+    const enable_moe_block = jsonBool(obj, "enable_moe_block") orelse false;
+    const norm_topk_prob = jsonBool(obj, "norm_topk_prob") orelse true;
+    const route_scale = jsonF32(obj, "routed_scaling_factor") orelse 1.0;
+    const scoring_func = jsonString(obj, "scoring_func") orelse "";
+    const router_kind: graph_mod.RouterNormKind = if (std.mem.eql(u8, scoring_func, "sigmoid"))
+        .sigmoid_bias
+    else if (enable_moe_block)
+        .topk_softmax
+    else
+        .softmax_all;
     const vocab_size = jsonUsize(obj, "vocab_size") orelse return error.MissingVocabSize;
     const max_pos = jsonUsize(obj, "max_position_embeddings") orelse 8192;
     const rms_eps = jsonF32(obj, "rms_norm_eps") orelse 1e-6;
@@ -164,6 +186,15 @@ pub fn parseRecipeFromConfigJson(
     const has_post_ffn_norm = store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.post_feedforward_layernorm.weight", .{weight_prefix}));
     const has_post_attn_norm = has_pre_ffn_norm and
         store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.post_attention_layernorm.weight", .{weight_prefix}));
+    const has_moe_bias = num_experts > 0 and
+        (store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.mlp.gate.e_score_correction_bias", .{weight_prefix})) or
+            store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.mlp.gate.bias", .{weight_prefix})) or
+            store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.block_sparse_moe.gate.bias", .{weight_prefix})));
+    const has_per_expert_scale = num_experts > 0 and
+        (store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.router.per_expert_scale", .{weight_prefix})) or
+            store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.mlp.router.per_expert_scale", .{weight_prefix})));
+    const has_shared_gate = num_experts > 0 and
+        store.hasTensor(try std.fmt.bufPrint(&probe_buf, "{s}.layers.0.mlp.shared_expert_gate.weight", .{weight_prefix}));
     const sliding_window = jsonUsize(obj, "sliding_window") orelse 0;
     const sliding_pattern = jsonUsize(obj, "sliding_window_pattern") orelse 0;
     const query_pre_attn_scalar = jsonF32(obj, "query_pre_attn_scalar") orelse 0.0;
@@ -181,6 +212,21 @@ pub fn parseRecipeFromConfigJson(
             sliding_window
         else
             0;
+        var is_mlp_only = false;
+        if (obj.get("mlp_only_layers")) |arr_v| {
+            if (arr_v == .array) {
+                for (arr_v.array.items) |it| {
+                    if (it == .integer and it.integer == @as(i64, @intCast(li))) {
+                        is_mlp_only = true;
+                        break;
+                    }
+                }
+            }
+        }
+        const is_moe_layer = (num_experts > 0 and moe_inter_size > 0) and
+            !is_mlp_only and
+            (li >= first_k_dense) and
+            (decoder_sparse_step <= 1 or ((li + 1) % decoder_sparse_step) == 0);
         lr.* = .{
             .n_heads = n_heads,
             .n_kv_heads = n_kv_heads,
@@ -196,6 +242,19 @@ pub fn parseRecipeFromConfigJson(
             .has_pre_ffn_norm = true,
             .has_post_ffn_norm = has_post_ffn_norm,
             .ffn_kind = ffn_kind,
+            .moe = if (is_moe_layer) .{
+                .num_experts = num_experts,
+                .top_k = top_k,
+                .moe_intermediate_size = moe_inter_size,
+                .router_kind = router_kind,
+                .norm_topk_prob = norm_topk_prob,
+                .route_scale = route_scale,
+                .has_router_bias = has_moe_bias,
+                .has_per_expert_scale = has_per_expert_scale,
+                .shared_intermediate_size = shared_inter_size,
+                .has_shared_gate = has_shared_gate,
+                .has_parallel_dense_mlp = enable_moe_block,
+            } else null,
         };
     }
 
@@ -216,7 +275,7 @@ pub fn parseRecipeFromConfigJson(
         .stop_tokens = stop_tokens,
         .tool_protocol = inferToolProtocol(model_type),
         .recipe = .{
-            .arch_name = if (is_gemma) "generic_gemma" else "generic_hf",
+            .arch_name = if (num_experts > 0) "generic_moe" else if (is_gemma) "generic_gemma" else "generic_hf",
             .vocab_size = vocab_size,
             .hidden_size = hidden_size,
             .max_seq_len = defaultMaxSeq(max_pos),
@@ -259,9 +318,33 @@ pub fn parseRecipeFromGguf(
     const n_heads = getU(g, arch, "attention.head_count", &kbuf) orelse return error.MissingHeadCount;
     const n_kv_heads = getU(g, arch, "attention.head_count_kv", &kbuf) orelse n_heads;
     const head_dim = getU(g, arch, "attention.key_length", &kbuf) orelse @divExact(hidden_size, n_heads);
+    const num_experts = getU(g, arch, "expert_count", &kbuf) orelse 0;
+    const top_k = getU(g, arch, "expert_used_count", &kbuf) orelse (if (num_experts > 0) @as(usize, 2) else 0);
+    const leading_dense = getU(g, arch, "leading_dense_block_count", &kbuf) orelse 0;
+    const moe_inter_size = getU(g, arch, "expert_feed_forward_length", &kbuf) orelse blk_mi: {
+        if (g.get("blk.0.ffn_up_exps.weight")) |ex| {
+            break :blk_mi if (ex.n_dims >= 2) @as(usize, @intCast(ex.ne[1])) else 0;
+        }
+        break :blk_mi 0;
+    };
+    const shared_inter_size = getU(g, arch, "expert_shared_feed_forward_length", &kbuf) orelse blk_si: {
+        if (g.get("blk.0.ffn_up_shexp.weight")) |sh| break :blk_si sh.rows();
+        break :blk_si 0;
+    };
     const intermediate_size = getU(g, arch, "feed_forward_length", &kbuf) orelse blk_i: {
-        const up = g.get("blk.0.ffn_up.weight") orelse return error.MissingIntermediateSize;
-        break :blk_i up.rows();
+        if (g.get("blk.0.ffn_up.weight")) |up| break :blk_i up.rows();
+        if (num_experts > 0 and moe_inter_size > 0) break :blk_i moe_inter_size;
+        return error.MissingIntermediateSize;
+    };
+    const gating_func = getU(g, arch, "expert_gating_func", &kbuf) orelse 1;
+    const router_kind: graph_mod.RouterNormKind = if (gating_func == 2) .sigmoid_bias else .softmax_all;
+    const route_scale = getF(g, arch, "expert_weights_scale", &kbuf) orelse 1.0;
+    const norm_topk_prob = blk_np: {
+        const k = std.fmt.bufPrint(&kbuf, "{s}.expert_weights_norm", .{arch}) catch break :blk_np true;
+        if (g.metadata.get(k)) |mv| {
+            if (mv == .bool_val) break :blk_np mv.bool_val;
+        }
+        break :blk_np true;
     };
     const ctx_len = getU(g, arch, "context_length", &kbuf) orelse 8192;
     const rms_eps = getF(g, arch, "attention.layer_norm_rms_epsilon", &kbuf) orelse 1e-6;
@@ -273,11 +356,14 @@ pub fn parseRecipeFromGguf(
     const has_k_norm = g.get("blk.0.attn_k_norm.weight") != null;
     const has_post_attn_norm = g.get("blk.0.post_attention_norm.weight") != null;
     const has_post_ffn_norm = g.get("blk.0.post_ffw_norm.weight") != null;
+    const has_moe_bias = num_experts > 0 and g.get("blk.0.ffn_gate_inp.bias") != null;
+    const has_shared_gate = num_experts > 0 and g.get("blk.0.ffn_gate_inp_shexp.weight") != null;
     const tie_emb = g.get("output.weight") == null;
 
     const layers = try allocator.alloc(graph_mod.LayerRecipe, num_layers);
     errdefer allocator.free(layers);
-    for (layers) |*lr| {
+    for (layers, 0..) |*lr, li| {
+        const is_moe_layer = (num_experts > 0 and moe_inter_size > 0 and li >= leading_dense);
         lr.* = .{
             .n_heads = n_heads,
             .n_kv_heads = n_kv_heads,
@@ -291,6 +377,17 @@ pub fn parseRecipeFromGguf(
             .has_pre_ffn_norm = true,
             .has_post_ffn_norm = has_post_ffn_norm,
             .ffn_kind = if (is_gemma) .dense_geglu else .dense_swiglu,
+            .moe = if (is_moe_layer) .{
+                .num_experts = num_experts,
+                .top_k = top_k,
+                .moe_intermediate_size = moe_inter_size,
+                .router_kind = router_kind,
+                .norm_topk_prob = norm_topk_prob,
+                .route_scale = route_scale,
+                .has_router_bias = has_moe_bias,
+                .shared_intermediate_size = shared_inter_size,
+                .has_shared_gate = has_shared_gate,
+            } else null,
         };
     }
 
@@ -603,4 +700,243 @@ test "generic adapter loads Qwen3ForCausalLM safetensors and GGUF v3 Q8_0 end-to
     try std.testing.expectEqualSlices(u32, &.{2}, vt_g.lifecycle.?.effectiveStopTokens());
     const gt0 = try vt_g.native_decode.?.forward(vt_g.ptr, &.{ 1, 2, 3, 4 }, null);
     try std.testing.expect(gt0 < V);
+}
+
+test "generic adapter loads Qwen3MoeForCausalLM safetensors (per-expert 2D) and GGUF v3 Q8_0 3D MoE end-to-end" {
+    const alloc = std.testing.allocator;
+    const H: usize = 64;
+    const I: usize = 64;
+    const E: usize = 4;
+    const TOPK: usize = 2;
+    const NH: usize = 2;
+    const NKV: usize = 1;
+    const HD: usize = 64;
+    const V: usize = 32;
+
+    var prng = std.Random.DefaultPrng.init(0x0E0E_7711);
+    const rng = prng.random();
+    const fill = struct {
+        fn run(a: std.mem.Allocator, r: std.Random, n: usize, s: f32) ![]f32 {
+            const b = try a.alloc(f32, n);
+            for (b) |*v| v.* = (r.float(f32) - 0.5) * s;
+            return b;
+        }
+    }.run;
+
+    const emb = try fill(alloc, rng, V * H, 0.4);
+    defer alloc.free(emb);
+    const ones_h = try alloc.alloc(f32, H);
+    defer alloc.free(ones_h);
+    @memset(ones_h, 1.0);
+    const wq = try fill(alloc, rng, NH * HD * H, 0.2);
+    defer alloc.free(wq);
+    const wk = try fill(alloc, rng, NKV * HD * H, 0.2);
+    defer alloc.free(wk);
+    const wv = try fill(alloc, rng, NKV * HD * H, 0.2);
+    defer alloc.free(wv);
+    const wo = try fill(alloc, rng, H * NH * HD, 0.2);
+    defer alloc.free(wo);
+    const wrouter = try fill(alloc, rng, E * H, 0.4);
+    defer alloc.free(wrouter);
+    const ex_g = try fill(alloc, rng, E * I * H, 0.2);
+    defer alloc.free(ex_g);
+    const ex_u = try fill(alloc, rng, E * I * H, 0.2);
+    defer alloc.free(ex_u);
+    const ex_d = try fill(alloc, rng, E * H * I, 0.2);
+    defer alloc.free(ex_d);
+
+    // 1. Qwen3MoeForCausalLM Safetensors (per-expert 2D `mlp.experts.{e}.{gate,up,down}_proj.weight`)
+    const st_path = "/tmp/dmlx_test_generic_qwen3_moe.safetensors";
+    defer _ = std.c.unlink(st_path);
+    {
+        var hdr = std.ArrayList(u8).empty;
+        defer hdr.deinit(alloc);
+        var body = std.ArrayList(u8).empty;
+        defer body.deinit(alloc);
+        try hdr.append(alloc, '{');
+        var count: usize = 0;
+
+        const addTensor = struct {
+            fn f(a: std.mem.Allocator, h: *std.ArrayList(u8), b: *std.ArrayList(u8), cnt: *usize, name: []const u8, is_bf16: bool, s0: usize, s1: usize, vals: []const f32) !void {
+                if (cnt.* > 0) try h.append(a, ',');
+                cnt.* += 1;
+                const o0 = b.items.len;
+                if (is_bf16) {
+                    for (vals) |v| {
+                        var raw: [2]u8 = undefined;
+                        std.mem.writeInt(u16, &raw, sf.f32ToBf16(v), .little);
+                        try b.appendSlice(a, &raw);
+                    }
+                } else {
+                    try b.appendSlice(a, std.mem.sliceAsBytes(vals));
+                }
+                const o1 = b.items.len;
+                const js = if (s1 == 0)
+                    try std.fmt.allocPrint(a, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ name, if (is_bf16) "BF16" else "F32", s0, o0, o1 })
+                else
+                    try std.fmt.allocPrint(a, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ name, if (is_bf16) "BF16" else "F32", s0, s1, o0, o1 });
+                defer a.free(js);
+                try h.appendSlice(a, js);
+            }
+        }.f;
+
+        try addTensor(alloc, &hdr, &body, &count, "model.embed_tokens.weight", true, V, H, emb);
+        try addTensor(alloc, &hdr, &body, &count, "model.norm.weight", false, H, 0, ones_h);
+        try addTensor(alloc, &hdr, &body, &count, "model.layers.0.input_layernorm.weight", false, H, 0, ones_h);
+        try addTensor(alloc, &hdr, &body, &count, "model.layers.0.post_attention_layernorm.weight", false, H, 0, ones_h);
+        try addTensor(alloc, &hdr, &body, &count, "model.layers.0.self_attn.q_proj.weight", true, NH * HD, H, wq);
+        try addTensor(alloc, &hdr, &body, &count, "model.layers.0.self_attn.k_proj.weight", true, NKV * HD, H, wk);
+        try addTensor(alloc, &hdr, &body, &count, "model.layers.0.self_attn.v_proj.weight", true, NKV * HD, H, wv);
+        try addTensor(alloc, &hdr, &body, &count, "model.layers.0.self_attn.o_proj.weight", true, H, NH * HD, wo);
+        try addTensor(alloc, &hdr, &body, &count, "model.layers.0.mlp.gate.weight", true, E, H, wrouter);
+
+        var nb: [128]u8 = undefined;
+        for (0..E) |e| {
+            try addTensor(alloc, &hdr, &body, &count, try std.fmt.bufPrint(&nb, "model.layers.0.mlp.experts.{d}.gate_proj.weight", .{e}), true, I, H, ex_g[e * I * H ..][0 .. I * H]);
+            try addTensor(alloc, &hdr, &body, &count, try std.fmt.bufPrint(&nb, "model.layers.0.mlp.experts.{d}.up_proj.weight", .{e}), true, I, H, ex_u[e * I * H ..][0 .. I * H]);
+            try addTensor(alloc, &hdr, &body, &count, try std.fmt.bufPrint(&nb, "model.layers.0.mlp.experts.{d}.down_proj.weight", .{e}), true, H, I, ex_d[e * H * I ..][0 .. H * I]);
+        }
+        try hdr.append(alloc, '}');
+
+        const fd = std.c.open(st_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        try std.testing.expect(fd >= 0);
+        defer _ = std.c.close(fd);
+        var lb: [8]u8 = undefined;
+        std.mem.writeInt(u64, &lb, hdr.items.len, .little);
+        _ = std.c.write(fd, &lb, 8);
+        _ = std.c.write(fd, hdr.items.ptr, hdr.items.len);
+        _ = std.c.write(fd, body.items.ptr, body.items.len);
+    }
+
+    const moe_cfg =
+        \\{"architectures":["Qwen3MoeForCausalLM"],"model_type":"qwen3_moe","hidden_size":64,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":64,"num_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":64,"norm_topk_prob":true,"vocab_size":32,"max_position_embeddings":128,"rms_norm_eps":1e-6,"rope_theta":1000000.0,"tie_word_embeddings":true,"eos_token_id":[31]}
+    ;
+    var vt_moe = try load(alloc, moe_cfg, st_path, std.testing.io);
+    defer vt_moe.deinit(vt_moe.ptr, alloc);
+    try std.testing.expectEqualSlices(u32, &.{31}, vt_moe.lifecycle.?.effectiveStopTokens());
+    const t_st = try vt_moe.native_decode.?.forward(vt_moe.ptr, &.{ 1, 2, 3, 4 }, null);
+    try std.testing.expect(t_st < V);
+
+    // 2. GGUF v3 Q8_0 3D MoE (`blk.0.ffn_gate_inp.weight` + `blk.0.ffn_{gate,up,down}_exps.weight`)
+    const gguf_path = "/tmp/dmlx_test_generic_moe.gguf";
+    defer _ = std.c.unlink(gguf_path);
+    const G3 = struct { n: []const u8, t: gguf.GgmlType, dims: []const u64, d: []const f32 };
+    const gitems = [_]G3{
+        .{ .n = "token_embd.weight", .t = .F16, .dims = &.{ H, V }, .d = emb },
+        .{ .n = "output_norm.weight", .t = .F32, .dims = &.{H}, .d = ones_h },
+        .{ .n = "blk.0.attn_norm.weight", .t = .F32, .dims = &.{H}, .d = ones_h },
+        .{ .n = "blk.0.ffn_norm.weight", .t = .F32, .dims = &.{H}, .d = ones_h },
+        .{ .n = "blk.0.attn_q.weight", .t = .Q8_0, .dims = &.{ H, NH * HD }, .d = wq },
+        .{ .n = "blk.0.attn_k.weight", .t = .Q8_0, .dims = &.{ H, NKV * HD }, .d = wk },
+        .{ .n = "blk.0.attn_v.weight", .t = .Q8_0, .dims = &.{ H, NKV * HD }, .d = wv },
+        .{ .n = "blk.0.attn_output.weight", .t = .Q8_0, .dims = &.{ NH * HD, H }, .d = wo },
+        .{ .n = "blk.0.ffn_gate_inp.weight", .t = .F32, .dims = &.{ H, E }, .d = wrouter },
+        .{ .n = "blk.0.ffn_gate_exps.weight", .t = .Q8_0, .dims = &.{ H, I, E }, .d = ex_g },
+        .{ .n = "blk.0.ffn_up_exps.weight", .t = .Q8_0, .dims = &.{ H, I, E }, .d = ex_u },
+        .{ .n = "blk.0.ffn_down_exps.weight", .t = .Q8_0, .dims = &.{ I, H, E }, .d = ex_d },
+    };
+
+    var gbuf = std.ArrayList(u8).empty;
+    defer gbuf.deinit(alloc);
+    const W = struct {
+        fn u32le(a: std.mem.Allocator, out: *std.ArrayList(u8), v: u32) !void {
+            var b: [4]u8 = undefined;
+            std.mem.writeInt(u32, &b, v, .little);
+            try out.appendSlice(a, &b);
+        }
+        fn u64le(a: std.mem.Allocator, out: *std.ArrayList(u8), v: u64) !void {
+            var b: [8]u8 = undefined;
+            std.mem.writeInt(u64, &b, v, .little);
+            try out.appendSlice(a, &b);
+        }
+        fn str(a: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+            try u64le(a, out, s.len);
+            try out.appendSlice(a, s);
+        }
+        fn kvStr(a: std.mem.Allocator, out: *std.ArrayList(u8), k: []const u8, v: []const u8) !void {
+            try str(a, out, k);
+            try u32le(a, out, @intFromEnum(gguf.MetaValueType.string));
+            try str(a, out, v);
+        }
+        fn kvU32(a: std.mem.Allocator, out: *std.ArrayList(u8), k: []const u8, v: u32) !void {
+            try str(a, out, k);
+            try u32le(a, out, @intFromEnum(gguf.MetaValueType.uint32));
+            try u32le(a, out, v);
+        }
+    };
+
+    try gbuf.appendSlice(alloc, "GGUF");
+    try W.u32le(alloc, &gbuf, 3);
+    try W.u64le(alloc, &gbuf, gitems.len);
+    try W.u64le(alloc, &gbuf, 10);
+    try W.kvStr(alloc, &gbuf, "general.architecture", "qwen3moe");
+    try W.kvU32(alloc, &gbuf, "qwen3moe.block_count", 1);
+    try W.kvU32(alloc, &gbuf, "qwen3moe.embedding_length", H);
+    try W.kvU32(alloc, &gbuf, "qwen3moe.attention.head_count", NH);
+    try W.kvU32(alloc, &gbuf, "qwen3moe.attention.head_count_kv", NKV);
+    try W.kvU32(alloc, &gbuf, "qwen3moe.expert_count", E);
+    try W.kvU32(alloc, &gbuf, "qwen3moe.expert_used_count", TOPK);
+    try W.kvU32(alloc, &gbuf, "qwen3moe.expert_feed_forward_length", I);
+    try W.kvU32(alloc, &gbuf, "qwen3moe.context_length", 128);
+    try W.kvU32(alloc, &gbuf, "tokenizer.ggml.eos_token_id", 31);
+
+    var gpayload = std.ArrayList(u8).empty;
+    defer gpayload.deinit(alloc);
+    for (gitems) |it| {
+        const off = gpayload.items.len;
+        try W.str(alloc, &gbuf, it.n);
+        try W.u32le(alloc, &gbuf, @intCast(it.dims.len));
+        for (it.dims) |dv| try W.u64le(alloc, &gbuf, dv);
+        try W.u32le(alloc, &gbuf, @intFromEnum(it.t));
+        try W.u64le(alloc, &gbuf, off);
+
+        const cols: usize = @intCast(it.dims[0]);
+        const rows: usize = it.d.len / cols;
+        switch (it.t) {
+            .F32 => try gpayload.appendSlice(alloc, std.mem.sliceAsBytes(it.d)),
+            .F16 => {
+                for (it.d) |v| {
+                    var b: [2]u8 = undefined;
+                    std.mem.writeInt(u16, &b, sf.f32ToF16(v), .little);
+                    try gpayload.appendSlice(alloc, &b);
+                }
+            },
+            .Q8_0 => {
+                for (0..rows) |r| {
+                    const row = it.d[r * cols .. (r + 1) * cols];
+                    var blk_i: usize = 0;
+                    while (blk_i < cols) : (blk_i += 32) {
+                        var amax: f32 = 0;
+                        for (row[blk_i .. blk_i + 32]) |v| amax = @max(amax, @abs(v));
+                        const d: f32 = if (amax > 0) amax / 127.0 else 1.0;
+                        const inv: f32 = if (amax > 0) 127.0 / amax else 0.0;
+                        var db: [2]u8 = undefined;
+                        std.mem.writeInt(u16, &db, sf.f32ToF16(d), .little);
+                        try gpayload.appendSlice(alloc, &db);
+                        for (row[blk_i .. blk_i + 32]) |v| {
+                            const q: i8 = @intFromFloat(std.math.clamp(@round(v * inv), -127.0, 127.0));
+                            try gpayload.append(alloc, @bitCast(q));
+                        }
+                    }
+                }
+            },
+            else => unreachable,
+        }
+        while ((gpayload.items.len & 31) != 0) try gpayload.append(alloc, 0);
+    }
+    while ((gbuf.items.len & 31) != 0) try gbuf.append(alloc, 0);
+    try gbuf.appendSlice(alloc, gpayload.items);
+    {
+        const fd = std.c.open(gguf_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        try std.testing.expect(fd >= 0);
+        defer _ = std.c.close(fd);
+        _ = std.c.write(fd, gbuf.items.ptr, gbuf.items.len);
+    }
+
+    var vt_gm = try load(alloc, "", gguf_path, std.testing.io);
+    defer vt_gm.deinit(vt_gm.ptr, alloc);
+    try std.testing.expectEqual(@as(usize, 1), vt_gm.config.num_layers);
+    try std.testing.expectEqualSlices(u32, &.{31}, vt_gm.lifecycle.?.effectiveStopTokens());
+    const t_gm = try vt_gm.native_decode.?.forward(vt_gm.ptr, &.{ 1, 2, 3, 4 }, null);
+    try std.testing.expect(t_gm < V);
 }

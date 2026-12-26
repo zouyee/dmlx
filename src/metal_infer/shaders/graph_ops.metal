@@ -444,3 +444,544 @@ kernel void graph_argmax_bf16(
     }
     if (tid == 0u) out_ids[row] = int(si[0]);
 }
+
+// ----------------------------------------------------------------------------
+// Declarative Generic MoE Kernels (Single-CB GPU Routing + Expert Bucketing)
+// ----------------------------------------------------------------------------
+
+struct GraphMoeRouteParams {
+    uint S;
+    uint E;
+    uint top_k;
+    uint router_kind;          // 0 = softmax_all, 1 = topk_softmax, 2 = sigmoid_bias
+    uint norm_topk_prob;
+    uint has_bias;
+    uint has_per_expert_scale;
+    float route_scale;
+};
+
+// Grid: (S, 1, 1), TG: (256, 1, 1). Supports E <= 512, top_k <= 16.
+kernel void graph_moe_route_topk_bf16(
+    const device bfloat16_t* logits         [[buffer(0)]], // [S, E]
+    const device float* router_bias         [[buffer(1)]], // [E] or dummy
+    const device float* per_expert_scale    [[buffer(2)]], // [E] or dummy
+    device uint* out_ids                    [[buffer(3)]], // [S, top_k]
+    device float* out_weights               [[buffer(4)]], // [S, top_k]
+    constant GraphMoeRouteParams& p         [[buffer(5)]],
+    uint row                                [[threadgroup_position_in_grid]],
+    uint tid                                [[thread_index_in_threadgroup]]
+) {
+    if (row >= p.S || p.E == 0u || p.E > 512u || p.top_k == 0u || p.top_k > 16u) return;
+
+    threadgroup float tg_raw[512];
+    threadgroup float tg_rank[512];
+    threadgroup uint tg_used[512];
+    threadgroup float tg_red[8];
+
+    const device bfloat16_t* lr = logits + (ulong)row * (ulong)p.E;
+    const uint sgid = tid >> 5;
+    const uint lane = tid & 31u;
+
+    for (uint e = tid; e < p.E; e += 256u) {
+        const float lv = float(lr[e]);
+        const float bv = (p.has_bias != 0u) ? router_bias[e] : 0.0f;
+        if (p.router_kind == 2u) {
+            const float sig = 1.0f / (1.0f + exp(-lv));
+            tg_raw[e] = sig;
+            tg_rank[e] = sig + bv;
+        } else {
+            tg_raw[e] = lv + bv;
+            tg_rank[e] = lv + bv;
+        }
+        tg_used[e] = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (p.router_kind == 0u) {
+        float lmax = -INFINITY;
+        for (uint e = tid; e < p.E; e += 256u) lmax = max(lmax, tg_raw[e]);
+        lmax = simd_max(lmax);
+        if (lane == 0u) tg_red[sgid] = lmax;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgid == 0u) {
+            float m = (lane < 8u) ? tg_red[lane] : -INFINITY;
+            m = simd_max(m);
+            if (lane == 0u) tg_red[0] = m;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float row_max = tg_red[0];
+
+        float lsum = 0.0f;
+        for (uint e = tid; e < p.E; e += 256u) {
+            float w = exp(tg_raw[e] - row_max);
+            tg_raw[e] = w;
+            lsum += w;
+        }
+        lsum = simd_sum(lsum);
+        if (lane == 0u) tg_red[sgid] = lsum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgid == 0u) {
+            float s = (lane < 8u) ? tg_red[lane] : 0.0f;
+            s = simd_sum(s);
+            if (lane == 0u) tg_red[0] = (s > 0.0f) ? (1.0f / s) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_sum = tg_red[0];
+        for (uint e = tid; e < p.E; e += 256u) {
+            float prob = tg_raw[e] * inv_sum;
+            tg_raw[e] = prob;
+            tg_rank[e] = prob;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u) {
+        uint sel_id[16];
+        float sel_w[16];
+        for (uint k = 0u; k < p.top_k; ++k) {
+            float best_r = -INFINITY;
+            uint best_e = 0u;
+            for (uint e = 0u; e < p.E; ++e) {
+                if (tg_used[e] != 0u) continue;
+                float r = tg_rank[e];
+                if (r > best_r) {
+                    best_r = r;
+                    best_e = e;
+                }
+            }
+            tg_used[best_e] = 1u;
+            sel_id[k] = best_e;
+            sel_w[k] = tg_raw[best_e];
+        }
+
+        if (p.router_kind == 1u) {
+            float m = -INFINITY;
+            for (uint k = 0u; k < p.top_k; ++k) m = max(m, sel_w[k]);
+            float s = 0.0f;
+            for (uint k = 0u; k < p.top_k; ++k) {
+                sel_w[k] = exp(sel_w[k] - m);
+                s += sel_w[k];
+            }
+            const float inv = (s > 0.0f) ? (1.0f / s) : 0.0f;
+            for (uint k = 0u; k < p.top_k; ++k) sel_w[k] *= inv;
+        } else if (p.norm_topk_prob != 0u) {
+            float s = 0.0f;
+            for (uint k = 0u; k < p.top_k; ++k) s += sel_w[k];
+            const float inv = 1.0f / (s + 1e-20f);
+            for (uint k = 0u; k < p.top_k; ++k) sel_w[k] *= inv;
+        }
+
+        const ulong base = (ulong)row * (ulong)p.top_k;
+        for (uint k = 0u; k < p.top_k; ++k) {
+            const uint eid = sel_id[k];
+            float w = sel_w[k] * p.route_scale;
+            if (p.has_per_expert_scale != 0u) w *= per_expert_scale[eid];
+            out_ids[base + (ulong)k] = eid;
+            out_weights[base + (ulong)k] = w;
+        }
+    }
+}
+
+struct GraphMoePackParams {
+    uint S;
+    uint E;
+    uint top_k;
+    uint inter_dim;
+    uint hidden_dim;
+    uint _pad0;
+};
+
+// Grid: (1, 1, 1), TG: (256, 1, 1). Packs S*top_k assignments into unique active
+// expert buckets and populates indirect dispatch descriptors for gate_up & down.
+kernel void graph_moe_bucket_pack(
+    const device uint* topk_ids     [[buffer(0)]], // [S * top_k]
+    device uint* work_experts       [[buffer(1)]], // [E]
+    device uint* work_offsets       [[buffer(2)]], // [E]
+    device uint* work_counts        [[buffer(3)]], // [E]
+    device uint* work_pairs         [[buffer(4)]], // [S * top_k], packed (tok << 8) | slot
+    device uint* indirect_gu        [[buffer(5)]], // [3] MTLDispatchThreadgroupsIndirectArguments
+    device uint* indirect_dn        [[buffer(6)]], // [3] MTLDispatchThreadgroupsIndirectArguments
+    constant GraphMoePackParams& p  [[buffer(7)]],
+    uint tid                        [[thread_index_in_threadgroup]]
+) {
+    if (p.E == 0u || p.E > 512u) return;
+    threadgroup atomic_uint tg_cnt[512];
+    threadgroup uint tg_off[512];
+    threadgroup atomic_uint tg_cur[512];
+
+    for (uint e = tid; e < p.E; e += 256u) {
+        atomic_store_explicit(&tg_cnt[e], 0u, memory_order_relaxed);
+        atomic_store_explicit(&tg_cur[e], 0u, memory_order_relaxed);
+        tg_off[e] = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint total = p.S * p.top_k;
+    for (uint i = tid; i < total; i += 256u) {
+        const uint eid = min(topk_ids[i], p.E - 1u);
+        atomic_fetch_add_explicit(&tg_cnt[eid], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint n_active = 0u;
+        uint running = 0u;
+        for (uint e = 0u; e < p.E; ++e) {
+            const uint c = atomic_load_explicit(&tg_cnt[e], memory_order_relaxed);
+            if (c > 0u) {
+                work_experts[n_active] = e;
+                work_offsets[n_active] = running;
+                work_counts[n_active] = c;
+                tg_off[e] = running;
+                running += c;
+                n_active += 1u;
+            }
+        }
+        indirect_gu[0] = (p.inter_dim + 7u) >> 3;
+        indirect_gu[1] = n_active;
+        indirect_gu[2] = 1u;
+        indirect_dn[0] = (p.hidden_dim + 7u) >> 3;
+        indirect_dn[1] = n_active;
+        indirect_dn[2] = 1u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < total; i += 256u) {
+        const uint eid = min(topk_ids[i], p.E - 1u);
+        const uint pos = tg_off[eid] + atomic_fetch_add_explicit(&tg_cur[eid], 1u, memory_order_relaxed);
+        const uint tok = i / p.top_k;
+        const uint slot = i - tok * p.top_k;
+        work_pairs[pos] = (tok << 8u) | slot;
+    }
+}
+
+struct GraphMoeGemmParams {
+    uint N;         // output rows per expert (I for gate_up, H for down)
+    uint K;         // input cols per expert (H for gate_up, I for down)
+    uint top_k;
+    uint flag;      // gate_up: is_geglu (0/1); down/bf16: w_is_f32 (0/1)
+    uint w_is_f32;  // used by gate_up_bf16
+    uint _pad;
+};
+
+static inline float graph_apply_act(float g, uint is_geglu) {
+    if (is_geglu != 0u) {
+        const float k0 = 0.7978845608f;
+        const float inner = k0 * (g + 0.044715f * g * g * g);
+        return 0.5f * g * (1.0f + tanh(inner));
+    }
+    return g / (1.0f + exp(-g));
+}
+
+// Indirect grid: (ceil(I/8), n_active, 1), TG: (256, 1, 1) (8 simdgroups = 8 rows).
+// Reads Q4_G64 gate+up weights once per 4-token tile within each active expert bucket.
+kernel void graph_moe_gate_up_act_q4_g64(
+    const device bfloat16_t* x          [[buffer(0)]],  // [S, K]
+    const device uint* gate_w           [[buffer(1)]],  // [E * N, K/8]
+    const device bfloat16_t* gate_s     [[buffer(2)]],  // [E * N, K/64]
+    const device bfloat16_t* gate_b     [[buffer(3)]],  // [E * N, K/64]
+    const device uint* up_w             [[buffer(4)]],  // [E * N, K/8]
+    const device bfloat16_t* up_s       [[buffer(5)]],  // [E * N, K/64]
+    const device bfloat16_t* up_b       [[buffer(6)]],  // [E * N, K/64]
+    const device uint* work_experts     [[buffer(7)]],
+    const device uint* work_offsets     [[buffer(8)]],
+    const device uint* work_counts      [[buffer(9)]],
+    const device uint* work_pairs       [[buffer(10)]],
+    device bfloat16_t* moe_mid          [[buffer(11)]], // [S * top_k, N]
+    constant GraphMoeGemmParams& p      [[buffer(12)]],
+    uint2 tgid                          [[threadgroup_position_in_grid]],
+    uint tid                            [[thread_index_in_threadgroup]]
+) {
+    const uint sgid = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint row = tgid.x * 8u + sgid;
+    if (row >= p.N) return;
+
+    const uint b = tgid.y;
+    const uint eid = work_experts[b];
+    const uint off = work_offsets[b];
+    const uint cnt = work_counts[b];
+
+    const uint kw = p.K >> 3;
+    const uint ng = p.K >> 6;
+    const ulong row_global = (ulong)eid * (ulong)p.N + (ulong)row;
+    const device uint* gw = gate_w + row_global * (ulong)kw;
+    const device bfloat16_t* gs = gate_s + row_global * (ulong)ng;
+    const device bfloat16_t* gb = gate_b + row_global * (ulong)ng;
+    const device uint* uw = up_w + row_global * (ulong)kw;
+    const device bfloat16_t* us = up_s + row_global * (ulong)ng;
+    const device bfloat16_t* ub = up_b + row_global * (ulong)ng;
+
+    for (uint p0 = 0u; p0 < cnt; p0 += 4u) {
+        const uint m_cnt = min(4u, cnt - p0);
+        uint toks[4];
+        float ag[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        float au[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        for (uint m = 0u; m < m_cnt; ++m) toks[m] = work_pairs[off + p0 + m] >> 8u;
+
+        for (uint wi = lane; wi < kw; wi += 32u) {
+            const uint g = wi >> 3;
+            const uint wg_word = gw[wi];
+            const float sc_g = float(gs[g]);
+            const float bs_g = float(gb[g]);
+            const uint wu_word = uw[wi];
+            const float sc_u = float(us[g]);
+            const float bs_u = float(ub[g]);
+
+            float gvals[8];
+            float uvals[8];
+            for (uint j = 0u; j < 8u; ++j) {
+                gvals[j] = float((wg_word >> (j * 4u)) & 0xFu) * sc_g + bs_g;
+                uvals[j] = float((wu_word >> (j * 4u)) & 0xFu) * sc_u + bs_u;
+            }
+            const ulong col_base = (ulong)(wi << 3);
+            for (uint m = 0u; m < m_cnt; ++m) {
+                const device bfloat16_t* xr = x + (ulong)toks[m] * (ulong)p.K + col_base;
+                float dg = 0.0f;
+                float du = 0.0f;
+                for (uint j = 0u; j < 8u; ++j) {
+                    const float xv = float(xr[j]);
+                    dg += xv * gvals[j];
+                    du += xv * uvals[j];
+                }
+                ag[m] += dg;
+                au[m] += du;
+            }
+        }
+        for (uint m = 0u; m < m_cnt; ++m) {
+            const float gv = simd_sum(ag[m]);
+            const float uv = simd_sum(au[m]);
+            if (lane == 0u) {
+                moe_mid[(ulong)(off + p0 + m) * (ulong)p.N + (ulong)row] = bfloat16_t(graph_apply_act(gv, p.flag) * uv);
+            }
+        }
+    }
+}
+
+// Indirect grid: (ceil(I/8), n_active, 1), TG: (256, 1, 1). Dense BF16/F32 expert gate+up+act.
+kernel void graph_moe_gate_up_act_bf16(
+    const device bfloat16_t* x      [[buffer(0)]],
+    const device uchar* gate_raw    [[buffer(1)]],
+    const device uchar* up_raw      [[buffer(2)]],
+    const device uint* work_experts [[buffer(3)]],
+    const device uint* work_offsets [[buffer(4)]],
+    const device uint* work_counts  [[buffer(5)]],
+    const device uint* work_pairs   [[buffer(6)]],
+    device bfloat16_t* moe_mid      [[buffer(7)]],
+    constant GraphMoeGemmParams& p  [[buffer(8)]],
+    uint2 tgid                      [[threadgroup_position_in_grid]],
+    uint tid                        [[thread_index_in_threadgroup]]
+) {
+    const uint sgid = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint row = tgid.x * 8u + sgid;
+    if (row >= p.N) return;
+
+    const uint b = tgid.y;
+    const uint eid = work_experts[b];
+    const uint off = work_offsets[b];
+    const uint cnt = work_counts[b];
+    const ulong row_global = (ulong)eid * (ulong)p.N + (ulong)row;
+
+    for (uint p0 = 0u; p0 < cnt; p0 += 4u) {
+        const uint m_cnt = min(4u, cnt - p0);
+        uint toks[4];
+        float ag[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        float au[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        for (uint m = 0u; m < m_cnt; ++m) toks[m] = work_pairs[off + p0 + m] >> 8u;
+
+        if (p.w_is_f32 != 0u) {
+            const device float* gw = reinterpret_cast<const device float*>(gate_raw) + row_global * (ulong)p.K;
+            const device float* uw = reinterpret_cast<const device float*>(up_raw) + row_global * (ulong)p.K;
+            for (uint k = lane; k < p.K; k += 32u) {
+                const float gval = gw[k];
+                const float uval = uw[k];
+                for (uint m = 0u; m < m_cnt; ++m) {
+                    const float xv = float(x[(ulong)toks[m] * (ulong)p.K + (ulong)k]);
+                    ag[m] += xv * gval;
+                    au[m] += xv * uval;
+                }
+            }
+        } else {
+            const device bfloat16_t* gw = reinterpret_cast<const device bfloat16_t*>(gate_raw) + row_global * (ulong)p.K;
+            const device bfloat16_t* uw = reinterpret_cast<const device bfloat16_t*>(up_raw) + row_global * (ulong)p.K;
+            for (uint k = lane; k < p.K; k += 32u) {
+                const float gval = float(gw[k]);
+                const float uval = float(uw[k]);
+                for (uint m = 0u; m < m_cnt; ++m) {
+                    const float xv = float(x[(ulong)toks[m] * (ulong)p.K + (ulong)k]);
+                    ag[m] += xv * gval;
+                    au[m] += xv * uval;
+                }
+            }
+        }
+        for (uint m = 0u; m < m_cnt; ++m) {
+            const float gv = simd_sum(ag[m]);
+            const float uv = simd_sum(au[m]);
+            if (lane == 0u) {
+                moe_mid[(ulong)(off + p0 + m) * (ulong)p.N + (ulong)row] = bfloat16_t(graph_apply_act(gv, p.flag) * uv);
+            }
+        }
+    }
+}
+
+// Indirect grid: (ceil(H/8), n_active, 1), TG: (256, 1, 1). Q4_G64 expert down projection.
+kernel void graph_moe_down_q4_g64(
+    const device bfloat16_t* moe_mid    [[buffer(0)]], // [S * top_k, K]
+    const device uint* down_w           [[buffer(1)]], // [E * N, K/8]
+    const device bfloat16_t* down_s     [[buffer(2)]], // [E * N, K/64]
+    const device bfloat16_t* down_b     [[buffer(3)]], // [E * N, K/64]
+    const device uint* work_experts     [[buffer(4)]],
+    const device uint* work_offsets     [[buffer(5)]],
+    const device uint* work_counts      [[buffer(6)]],
+    const device uint* work_pairs       [[buffer(7)]],
+    device bfloat16_t* moe_out          [[buffer(8)]], // [S * top_k, N] indexed by tok*top_k + slot
+    constant GraphMoeGemmParams& p      [[buffer(9)]],
+    uint2 tgid                          [[threadgroup_position_in_grid]],
+    uint tid                            [[thread_index_in_threadgroup]]
+) {
+    const uint sgid = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint row = tgid.x * 8u + sgid;
+    if (row >= p.N) return;
+
+    const uint b = tgid.y;
+    const uint eid = work_experts[b];
+    const uint off = work_offsets[b];
+    const uint cnt = work_counts[b];
+
+    const uint kw = p.K >> 3;
+    const uint ng = p.K >> 6;
+    const ulong row_global = (ulong)eid * (ulong)p.N + (ulong)row;
+    const device uint* dw = down_w + row_global * (ulong)kw;
+    const device bfloat16_t* ds = down_s + row_global * (ulong)ng;
+    const device bfloat16_t* db = down_b + row_global * (ulong)ng;
+
+    for (uint p0 = 0u; p0 < cnt; p0 += 4u) {
+        const uint m_cnt = min(4u, cnt - p0);
+        float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+        for (uint wi = lane; wi < kw; wi += 32u) {
+            const uint g = wi >> 3;
+            const uint w_word = dw[wi];
+            const float sc = float(ds[g]);
+            const float bs = float(db[g]);
+            float wvals[8];
+            for (uint j = 0u; j < 8u; ++j) {
+                wvals[j] = float((w_word >> (j * 4u)) & 0xFu) * sc + bs;
+            }
+            const ulong col_base = (ulong)(wi << 3);
+            for (uint m = 0u; m < m_cnt; ++m) {
+                const device bfloat16_t* xr = moe_mid + (ulong)(off + p0 + m) * (ulong)p.K + col_base;
+                float d = 0.0f;
+                for (uint j = 0u; j < 8u; ++j) d += float(xr[j]) * wvals[j];
+                acc[m] += d;
+            }
+        }
+        for (uint m = 0u; m < m_cnt; ++m) {
+            const float val = simd_sum(acc[m]);
+            if (lane == 0u) {
+                const uint pair = work_pairs[off + p0 + m];
+                const uint tok = pair >> 8u;
+                const uint slot = pair & 0xFFu;
+                moe_out[(ulong)(tok * p.top_k + slot) * (ulong)p.N + (ulong)row] = bfloat16_t(val);
+            }
+        }
+    }
+}
+
+// Indirect grid: (ceil(H/8), n_active, 1), TG: (256, 1, 1). Dense BF16/F32 expert down projection.
+kernel void graph_moe_down_bf16(
+    const device bfloat16_t* moe_mid    [[buffer(0)]],
+    const device uchar* down_raw        [[buffer(1)]],
+    const device uint* work_experts     [[buffer(2)]],
+    const device uint* work_offsets     [[buffer(3)]],
+    const device uint* work_counts      [[buffer(4)]],
+    const device uint* work_pairs       [[buffer(5)]],
+    device bfloat16_t* moe_out          [[buffer(6)]],
+    constant GraphMoeGemmParams& p      [[buffer(7)]],
+    uint2 tgid                          [[threadgroup_position_in_grid]],
+    uint tid                            [[thread_index_in_threadgroup]]
+) {
+    const uint sgid = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint row = tgid.x * 8u + sgid;
+    if (row >= p.N) return;
+
+    const uint b = tgid.y;
+    const uint eid = work_experts[b];
+    const uint off = work_offsets[b];
+    const uint cnt = work_counts[b];
+    const ulong row_global = (ulong)eid * (ulong)p.N + (ulong)row;
+
+    for (uint p0 = 0u; p0 < cnt; p0 += 4u) {
+        const uint m_cnt = min(4u, cnt - p0);
+        float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        if (p.flag != 0u) {
+            const device float* dw = reinterpret_cast<const device float*>(down_raw) + row_global * (ulong)p.K;
+            for (uint k = lane; k < p.K; k += 32u) {
+                const float wv = dw[k];
+                for (uint m = 0u; m < m_cnt; ++m) {
+                    acc[m] += float(moe_mid[(ulong)(off + p0 + m) * (ulong)p.K + (ulong)k]) * wv;
+                }
+            }
+        } else {
+            const device bfloat16_t* dw = reinterpret_cast<const device bfloat16_t*>(down_raw) + row_global * (ulong)p.K;
+            for (uint k = lane; k < p.K; k += 32u) {
+                const float wv = float(dw[k]);
+                for (uint m = 0u; m < m_cnt; ++m) {
+                    acc[m] += float(moe_mid[(ulong)(off + p0 + m) * (ulong)p.K + (ulong)k]) * wv;
+                }
+            }
+        }
+        for (uint m = 0u; m < m_cnt; ++m) {
+            const float val = simd_sum(acc[m]);
+            if (lane == 0u) {
+                const uint pair = work_pairs[off + p0 + m];
+                const uint tok = pair >> 8u;
+                const uint slot = pair & 0xFFu;
+                moe_out[(ulong)(tok * p.top_k + slot) * (ulong)p.N + (ulong)row] = bfloat16_t(val);
+            }
+        }
+    }
+}
+
+struct GraphMoeReduceParams {
+    uint S;
+    uint H;
+    uint top_k;
+    uint has_shared;
+    uint has_shared_gate;
+    uint _pad;
+};
+
+// Grid: (ceil(H/256), S, 1), TG: (256, 1, 1). Deterministic weighted reduce + optional shared expert.
+kernel void graph_moe_weighted_reduce_bf16(
+    const device bfloat16_t* moe_out        [[buffer(0)]], // [S * top_k, H]
+    const device float* topk_weights        [[buffer(1)]], // [S, top_k]
+    const device bfloat16_t* shared_out     [[buffer(2)]], // [S, H] or dummy
+    const device bfloat16_t* shared_gate    [[buffer(3)]], // [S, 1] or dummy
+    device bfloat16_t* out                  [[buffer(4)]], // [S, H]
+    constant GraphMoeReduceParams& p        [[buffer(5)]],
+    uint2 gid                               [[thread_position_in_grid]]
+) {
+    const uint d = gid.x;
+    const uint s = gid.y;
+    if (d >= p.H || s >= p.S) return;
+
+    float sum = 0.0f;
+    const ulong w_base = (ulong)s * (ulong)p.top_k;
+    for (uint k = 0u; k < p.top_k; ++k) {
+        const float w = topk_weights[w_base + (ulong)k];
+        sum += w * float(moe_out[(w_base + (ulong)k) * (ulong)p.H + (ulong)d]);
+    }
+    if (p.has_shared != 0u) {
+        float sg = 1.0f;
+        if (p.has_shared_gate != 0u) {
+            const float g = float(shared_gate[s]);
+            sg = 1.0f / (1.0f + exp(-g));
+        }
+        sum += sg * float(shared_out[(ulong)s * (ulong)p.H + (ulong)d]);
+    }
+    out[(ulong)s * (ulong)p.H + (ulong)d] = bfloat16_t(sum);
+}
