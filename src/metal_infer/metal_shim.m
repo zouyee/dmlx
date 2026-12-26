@@ -290,6 +290,11 @@ void dmlx_mtl_enc_set_bytes(void *enc, const void *data, size_t len, uint32_t in
     [(__bridge id<MTLComputeCommandEncoder>)enc setBytes:data length:(NSUInteger)len atIndex:(NSUInteger)index];
 }
 
+void dmlx_mtl_enc_set_tg_mem(void *enc, size_t len, uint32_t index) {
+    if (!enc || len == 0) return;
+    [(__bridge id<MTLComputeCommandEncoder>)enc setThreadgroupMemoryLength:(NSUInteger)len atIndex:(NSUInteger)index];
+}
+
 void dmlx_mtl_enc_dispatch_tg(
     void *enc,
     uint32_t gx, uint32_t gy, uint32_t gz,

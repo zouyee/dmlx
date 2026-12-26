@@ -92,6 +92,7 @@ void dmlx_mtl_enc_barrier(void *enc);
 void dmlx_mtl_enc_set_pso(void *enc, void *pso);
 void dmlx_mtl_enc_set_buf(void *enc, void *buf, size_t offset, uint32_t index);
 void dmlx_mtl_enc_set_bytes(void *enc, const void *data, size_t len, uint32_t index);
+void dmlx_mtl_enc_set_tg_mem(void *enc, size_t len, uint32_t index);
 void dmlx_mtl_enc_dispatch_tg(
     void *enc,
     uint32_t gx, uint32_t gy, uint32_t gz,

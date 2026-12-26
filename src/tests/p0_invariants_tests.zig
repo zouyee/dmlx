@@ -15,6 +15,7 @@ const inkling2_adapter = @import("../models/inkling2/adapter.zig");
 const muse_adapter = @import("../models/muse_glimmer/adapter.zig");
 const omni_adapter = @import("../models/qwen3_omni/adapter.zig");
 const gemma4_adapter = @import("../models/gemma4/adapter.zig");
+const dsv4_adapter = @import("../models/deepseek_v4/adapter.zig");
 const audio_backend = @import("../audio/backend.zig");
 const openai_mod = @import("../server/openai.zig");
 const rt_controls = @import("../server/realtime_controls.zig");
@@ -65,6 +66,7 @@ test "p0: standalone Metal shaders and headers contain ASCII only" {
     try checkAsciiOnly(alloc, "src/metal_infer/metal_common.h");
     try checkAsciiOnly(alloc, "src/metal_infer/metal_kv_cache.h");
     try checkAsciiOnly(alloc, "src/metal_infer/shaders.h");
+    try checkAsciiOnly(alloc, "src/models/moe_kernel.metal");
     try std.testing.expect(checked >= 17);
 }
 
@@ -106,6 +108,9 @@ test "p0: explicit adapter stop_tokens intersect model family EOS ids" {
     try expectStopTokensValid(&gemma4_adapter.gemma4_stop_tokens, &.{ 1, 106, 50 });
     try std.testing.expectEqual(generation.ToolCallProtocol.gemma4_channel, gemma4_adapter.gemma4_stop_protocol.tool_protocol);
     try std.testing.expectEqual(@as(?u32, 50), gemma4_adapter.gemma4_stop_protocol.tool_call_end_token);
+    // DeepSeek-V4: <|end_of_sentence|>=1
+    try expectStopTokensValid(&dsv4_adapter.dsv4_stop_tokens, &.{1});
+    try std.testing.expectEqual(generation.ToolCallProtocol.standard_xml, dsv4_adapter.dsv4_stop_protocol.tool_protocol);
 }
 
 test "p1: metrics render exposes MTP rounds, verify seconds, and acceptance gauges" {

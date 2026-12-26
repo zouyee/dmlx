@@ -327,7 +327,7 @@ src/
 ├── audio/                           native Mel spectrogram, Silero VAD v6, Whisper STT & Kokoro-82M TTS
 ├── native_loader/                   unified TensorStore (Safetensors BF16/Q4/FP8/NVFP4/MXFP4 + pure-Zig GGUF v2/v3)
 ├── metal_infer/
-│   ├── shaders/                     19 standalone pure-ASCII `.metal` shaders embedded via `shaders.zig`
+│   ├── shaders/                     19 standalone pure-ASCII `.metal` shaders embedded via `shaders.zig` (+ `models/moe_kernel.metal`)
 │   ├── metal_shim.{h,m,zig}         thin ARC Metal C-ABI shim (batch dispatch, shared events, ICB, residency)
 │   ├── ane_shim.{h,m,zig}           thin ARC AppleNeuralEngine C-ABI shim (IOSurface, async event eval)
 │   ├── metal_runtime.{m,zig}        Zero-MLX Metal device, buffer pool & command queue runtime
@@ -337,18 +337,17 @@ src/
 │   ├── metal_gqa_decode.zig         pure-Zig shared GQA decode & FlashDecoding orchestrator
 │   ├── metal_lmhead.zig             pure-Zig fused Q4_G64 M=1..16 / Q8 bit-plane LM-head & GPU sampler
 │   ├── vit_ane.zig + qwen4_ane.zig  pure-Zig ANE ViT MLP & Qwen4 resident ANE projection engines
-│   ├── dspark_{engine,attention}.zig pure-Zig DeepSeek V4 DSpark drafter & MLA attention
 │   ├── qwen4_verify.{m,zig}         Qwen4 40-layer single-CB Metal verify & prefill engine
 │   ├── muse_glimmer_verify.{m,zig}  Muse-Glimmer-1.5 single-CB Metal verify (`BN=16 BM=16`) & ANE prefill
 │   ├── inkling2_verify.{m,zig}      Inkling-2-Mini single-CB Metal verify & prefill engine
 │   ├── qwen38_verify.{m,zig}        Qwen3.8 single-CB Metal verify engine
 │   ├── gemma4_verify.{m,zig}        Gemma 4 31B-IT single-CB Metal verify (`WK=6`), Split-K SDPA & ANE GeGLU
 │   ├── qwen3_omni_verify.{m,zig}    Qwen3-Omni Thinker + Talker + CodePredictor + NLC Code2Wav
-│   ├── dflash2_native.{m,zig}       shared DFlash2 native Metal speculative drafter
-│   └── engine.c                     DeepSeek V4 native Metal engine
+│   └── dflash2_native.{m,zig}       shared DFlash2 native Metal speculative drafter
 ├── models/
 │   ├── common/                      DmlxGraphEngine, GenericNativeRunner, NativeModelAdapter, PrefixStore, StreamingMoeExecutor, Dual-SAM/Calibration
 │   ├── generic/                     zero-ObjC declarative adapter for Llama/Mistral/Qwen2/Qwen3/Gemma2/Gemma3/GGUF
+│   ├── deepseek_v4/                 pure-Zig DeepSeek-V4-Flash runner, MLA, Streaming MXFP4 MoE, atomic KV tx & DSpark drafter
 │   ├── qwen4/                       Qwen4-35B-A3B Zero-MLX runner, ANE, QSA, PLE & DFlash2
 │   ├── muse_glimmer/                Muse-Glimmer-1.5-30B Zero-MLX runner, vision & DFlash2
 │   ├── inkling2/                    Inkling-2-Mini Zero-MLX runner & ANE prefill

@@ -14,8 +14,8 @@ trap 'rm -rf "$TMPDIR"' EXIT
 python3 - "$DIR" <<'PY'
 import glob, sys, os
 root = sys.argv[1]
-files = sorted(glob.glob(os.path.join(root, "*.metal")))
-assert len(files) >= 17, f"expected >=17 .metal shaders, found {len(files)}"
+files = sorted(glob.glob(os.path.join(root, "*.metal"))) + ["src/models/moe_kernel.metal"]
+assert len(files) >= 18, f"expected >=18 .metal shaders, found {len(files)}"
 for path in files:
     raw = open(path, "rb").read()
     for i, b in enumerate(raw):
@@ -58,6 +58,8 @@ check_unit "metal_gqa_decode"       "metal3.1" metal_gqa_decode.metal
 check_unit "multimodal_native"      "metal3.2" multimodal_native.metal
 check_unit "graph_ops"              "metal3.2" graph_ops.metal
 check_unit "qwen4_ane"              "metal3.2" qwen4_ane.metal
+xcrun -sdk macosx metal -std=metal3.1 -Wno-unused-function -fsyntax-only src/models/moe_kernel.metal
+echo "  [OK] dsv4_moe_kernel (metal3.1)"
 
 # Units prepended with metal_common
 check_unit "metal_kv_kernels"       "metal3.2" metal_common.metal metal_kv_kernels.metal

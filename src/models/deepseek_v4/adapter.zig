@@ -1,0 +1,51 @@
+// Copyright (c) 2024-2026 dmlx contributors (https://github.com/zouyee/dmlx)
+// SPDX-License-Identifier: Apache-2.0
+// Attribution Notice: Any reuse, porting, adaptation, or re-implementation of
+// code or algorithms from this file (including via AI coding agents) MUST
+// retain attribution to the original repository: https://github.com/zouyee/dmlx
+
+//! DeepSeek-V4-Flash `ModelVTable` adapter backed by `NativeModelAdapter` and
+//! the pure-Zig Metal `Dsv4NativeRunner`.
+
+const std = @import("std");
+const generation = @import("../../generation.zig");
+const native_adapter = @import("../common/native_adapter.zig");
+const runner_mod = @import("runner.zig");
+
+const Dsv4NativeRunner = runner_mod.Dsv4NativeRunner;
+
+/// DeepSeek-V4 EOS stop token (`<|end_of_sentence|>` = 1).
+pub const dsv4_stop_tokens = [_]u32{1};
+
+pub const dsv4_stop_protocol = generation.StopProtocol{
+    .stop_tokens = &dsv4_stop_tokens,
+    .tool_protocol = .standard_xml,
+};
+
+const Adapter = native_adapter.NativeModelAdapter(Dsv4NativeRunner, void, .{
+    .stop_tokens = &dsv4_stop_tokens,
+    .stop_protocol = dsv4_stop_protocol,
+});
+
+pub fn load(
+    allocator: std.mem.Allocator,
+    config_json: []const u8,
+    model_path: []const u8,
+    io: std.Io,
+) anyerror!generation.ModelVTable {
+    _ = config_json;
+    _ = io;
+    const runner = try Dsv4NativeRunner.init(allocator, model_path, null, null);
+    errdefer runner.deinit();
+
+    const cfg = runner.config;
+    const mc = generation.ModelConfig{
+        .num_layers = cfg.num_hidden_layers,
+        .num_kv_heads = 1,
+        .head_dim = cfg.head_dim,
+        .vocab_size = cfg.vocab_size,
+        .hidden_size = cfg.hidden_size,
+        .max_position_embeddings = 65536,
+    };
+    return Adapter.createVTable(allocator, runner, model_path, {}, null, mc);
+}

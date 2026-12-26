@@ -5,16 +5,15 @@
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
 const std = @import("std");
-const metal = @import("../metal_infer/engine.zig");
 const sampling_mod = @import("../sampling.zig");
-const native_engine = @import("../native_engine.zig");
+const kv_tx = @import("../models/deepseek_v4/kv_transaction.zig");
 
-const NativeEngine = native_engine.NativeEngine;
-const DSparkVerifyRequestState = native_engine.DSparkVerifyRequestState;
-const DSparkVerifyRequestTransaction = native_engine.DSparkVerifyRequestTransaction;
-const DSparkPostCommitSampleKind = native_engine.DSparkPostCommitSampleKind;
-const runDSparkVerificationScope = native_engine.runDSparkVerificationScope;
-const finalizeDSparkVerification = native_engine.finalizeDSparkVerification;
+const TelemetryPhase = kv_tx.TelemetryPhase;
+const DSparkVerifyRequestState = kv_tx.DSparkVerifyRequestState;
+const DSparkVerifyRequestTransaction = kv_tx.DSparkVerifyRequestTransaction;
+const DSparkPostCommitSampleKind = kv_tx.DSparkPostCommitSampleKind;
+const runDSparkVerificationScope = kv_tx.runDSparkVerificationScope;
+const finalizeDSparkVerification = kv_tx.finalizeDSparkVerification;
 
 test "DSpark request transaction commits A=0,1,middle,B prefixes" {
     const staged_tokens = [_]u32{ 101, 102, 103, 104 };
@@ -196,21 +195,21 @@ test "DSpark request transaction rejects hidden aliases and failed commit is ato
 test "DSpark verification scope restores accumulation and phase after forward failure" {
     const MockVerificationContext = struct {
         accumulate: bool = true,
-        phase: metal.TelemetryPhase = .decode,
+        phase: TelemetryPhase = .decode,
         forward_calls: usize = 0,
 
         pub fn setAccumulate(self: *@This(), enabled: bool) void {
             self.accumulate = enabled;
         }
 
-        pub fn setPhase(self: *@This(), phase: metal.TelemetryPhase) void {
+        pub fn setPhase(self: *@This(), phase: TelemetryPhase) void {
             self.phase = phase;
         }
 
         pub fn forwardBatch(self: *@This()) !void {
             self.forward_calls += 1;
             try std.testing.expect(!self.accumulate);
-            try std.testing.expectEqual(metal.TelemetryPhase.verify, self.phase);
+            try std.testing.expectEqual(TelemetryPhase.verify, self.phase);
             return error.InjectedForwardFailure;
         }
     };
@@ -221,7 +220,7 @@ test "DSpark verification scope restores accumulation and phase after forward fa
         runDSparkVerificationScope(&context),
     );
     try std.testing.expect(context.accumulate);
-    try std.testing.expectEqual(metal.TelemetryPhase.decode, context.phase);
+    try std.testing.expectEqual(TelemetryPhase.decode, context.phase);
     try std.testing.expectEqual(@as(usize, 1), context.forward_calls);
 }
 
@@ -425,7 +424,7 @@ test "production DSpark finalizer covers rejection, full acceptance, bonus and p
                 context.sampled_random.?,
             );
 
-            NativeEngine.publishCommittedDSparkTokens(
+            kv_tx.publishCommittedDSparkTokens(
                 &context.token_buffer,
                 publish_start,
                 context.cursor,

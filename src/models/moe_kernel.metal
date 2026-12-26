@@ -4,7 +4,7 @@
 // code or algorithms from this file (including via AI coding agents) MUST
 // retain attribution to the original repository: https://github.com/zouyee/dmlx
 
-// DeepSeek V4 MoE Metal kernels — MXFP4 E2M1 format: group_size=32, uint8 E8M0 scales, no biases.
+// DeepSeek V4 MoE Metal kernels -- MXFP4 E2M1 format: group_size=32, uint8 E8M0 scales, no biases.
 // Verified against MLX fp4_e2m1 (../mlx/mlx/backend/metal/kernels/fp4.h):
 //   w = NIBBLE_TO_FLOAT[nibble] * exp2(scale - 127)
 // Note: MLX fp8_e8m0 uses bias=127 (not 128!). Our packed scales use the same convention.
@@ -13,7 +13,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// P2a: MLX-aligned fp8_e8m0 scale decode — single bit-shift, no FPU transcendental.
+// P2a: MLX-aligned fp8_e8m0 scale decode -- single bit-shift, no FPU transcendental.
 // Equivalent to exp2((float)s - 127.0f) but uses IEEE 754 bit manipulation:
 //   (uint)s << 23 places the 8-bit biased exponent directly into float exponent field.
 // ~5x faster than exp2() on Apple Silicon (avoids FPU transcendental pipeline).
@@ -32,7 +32,7 @@ inline float bf16_to_f32(device const uint16_t* p) {
     return float(*(device const bfloat*)p);
 }
 
-// fused_gate_up_swiglu — SIMD-optimized MXFP4 fused gate+up+SwiGLU.
+// fused_gate_up_swiglu -- SIMD-optimized MXFP4 fused gate+up+SwiGLU.
 //
 // Strategy (matches flash-moe dequant_matvec_4bit_fast pattern):
 //   - One threadgroup of 256 threads = 8 SIMD groups of 32.
@@ -41,11 +41,11 @@ inline float bf16_to_f32(device const uint16_t* p) {
 //   - Input vector x (4096 floats = 16KB) is cached in threadgroup shared memory.
 //   - simd_sum reduction: single instruction, no explicit barrier.
 //
-// Dispatch: MTLSizeMake(out_dim/8, 1, 1) threadgroups × 256 threads.
-// (For out_dim=2048: 256 threadgroups × 256 threads = 65536 threads)
+// Dispatch: MTLSizeMake(out_dim/8, 1, 1) threadgroups x 256 threads.
+// (For out_dim=2048: 256 threadgroups x 256 threads = 65536 threads)
 //
-// Memory savings vs naive: x read ONCE per threadgroup (16KB) vs 256× per row.
-// Speedup vs naive: ~20-40× from combined bandwidth + parallelism improvements.
+// Memory savings vs naive: x read ONCE per threadgroup (16KB) vs 256x per row.
+// Speedup vs naive: ~20-40x from combined bandwidth + parallelism improvements.
 kernel void fused_gate_up_swiglu(
     device const uint32_t* gate_W    [[buffer(0)]],
     device const uint8_t*  gate_s    [[buffer(1)]],
@@ -69,7 +69,7 @@ kernel void fused_gate_up_swiglu(
     uint num_groups  = in_dim / group_size;
 
     // Cache input x in threadgroup shared memory (4096 floats = 16KB).
-    // ALL 256 threads cooperate — mandatory before any early return.
+    // ALL 256 threads cooperate -- mandatory before any early return.
     threadgroup float x_shared[4096];
     for (uint i = lid; i < in_dim; i += 256) {
         x_shared[i] = x[i];
@@ -87,8 +87,8 @@ kernel void fused_gate_up_swiglu(
     uint packed_per_group = group_size / 8;
 
     // P2b: packs_per_thread=2 (MLX fp_qmv_fast alignment).
-    // Process 2 packed uint32_t words per inner step → 2 independent load chains,
-    // GPU scheduler can overlap both; halves inner-loop iterations for gs=32 (4→2).
+    // Process 2 packed uint32_t words per inner step -> 2 independent load chains,
+    // GPU scheduler can overlap both; halves inner-loop iterations for gs=32 (4->2).
     // Stripe across groups: lane k processes groups k, k+32, k+64, ...
     for (uint g = simd_lane; g < num_groups; g += 32) {
         float gsf = exp2((float)g_s[g] - 127.0f);
@@ -142,7 +142,7 @@ kernel void fused_gate_up_swiglu(
         }
     }
 
-    // SIMD reduction: sum 32 lanes → lane 0 holds the final value.
+    // SIMD reduction: sum 32 lanes -> lane 0 holds the final value.
     float gate_val = simd_sum(gate_acc);
     float up_val   = simd_sum(up_acc);
 
@@ -155,17 +155,17 @@ kernel void fused_gate_up_swiglu(
     }
 }
 
-// fused_gate_up_swiglu_v2 — ds4 no-x_shared coalesced pattern for MoE gate+up.
+// fused_gate_up_swiglu_v2 -- ds4 no-x_shared coalesced pattern for MoE gate+up.
 //
 // Design (ds4 Q8_0 pattern adapted for MXFP4, group_size=32):
-//   - NR0=2 rows per threadgroup, NSG=4 simdgroups, 32 threads each → 128 threads/TG
+//   - NR0=2 rows per threadgroup, NSG=4 simdgroups, 32 threads each -> 128 threads/TG
 //   - Shared memory: 32 * 2 * sizeof(float) = 256 bytes (reduction only)
-//   - NO x_shared — no 16KB occupancy penalty
+//   - NO x_shared -- no 16KB occupancy penalty
 //   - Coalesced access: 4 threads per group word, 8 groups per SIMD group
 //   - Each thread reads 8 consecutive x values, adjacent threads read adjacent blocks
 //
 // For gate/up [2048, 4096]: 2048/2 = 1024 threadgroups, 128 threads each = 131K threads.
-//   num_groups=128, packed_per_group=4. Each SIMD group: 32 threads → 8 groups per iteration,
+//   num_groups=128, packed_per_group=4. Each SIMD group: 32 threads -> 8 groups per iteration,
 //   4 iterations total.
 kernel void fused_gate_up_swiglu_v2(
     device const uint32_t* gate_W    [[buffer(0)]],
@@ -392,16 +392,16 @@ kernel void fused_gate_up_swiglu_v2_affine(
     }
 }
 
-// dequant_matvec_4bit_affine — ds4 no-x_shared affine 4-bit down_proj [4096, 2048] gs=64.
+// dequant_matvec_4bit_affine -- ds4 no-x_shared affine 4-bit down_proj [4096, 2048] gs=64.
 //
 // Same strategy as fused_gate_up_swiglu: 8 SIMD groups per threadgroup,
 // each SIMD group handles one output row with simd_sum reduction.
 // x (2048 floats = 8KB) cached in threadgroup shared memory.
 //
-// Dispatch: MTLSizeMake(out_dim/8, 1, 1) threadgroups × 256 threads.
-// (For out_dim=4096: 512 threadgroups × 256 threads)
+// Dispatch: MTLSizeMake(out_dim/8, 1, 1) threadgroups x 256 threads.
+// (For out_dim=4096: 512 threadgroups x 256 threads)
 
-// dequant_matvec_4bit_affine — ds4 no-x_shared affine 4-bit down_proj [4096, 2048] gs=64.
+// dequant_matvec_4bit_affine -- ds4 no-x_shared affine 4-bit down_proj [4096, 2048] gs=64.
 
 kernel void dequant_matvec_4bit_affine(
     device const uint32_t* W_packed [[buffer(0)]],
@@ -544,7 +544,7 @@ kernel void dequant_matvec_4bit(
 }
 
 // fused_gate_up_swiglu_bfloat_in: bfloat input, f32 output.
-// Used when the hidden state comes from MLX (bf16 → f32 → bfloat truncation).
+// Used when the hidden state comes from MLX (bf16 -> f32 -> bfloat truncation).
 // Matches MLX's limited SwiGLU with swiglu_limit=10.
 kernel void fused_gate_up_swiglu_bfloat_in(
     device const uint32_t* gate_W   [[buffer(0)]],
@@ -625,12 +625,12 @@ kernel void dequant_matvec_4bit_bfloat_in(
     out[tid] = acc;
 }
 
-// fused_6expert_gate_up_swiglu — processes 6 experts sharing one x_shared load.
+// fused_6expert_gate_up_swiglu -- processes 6 experts sharing one x_shared load.
 // Hardcoded for DSV4-Flash: out_dim=2048, in_dim=4096, group_size=32 (no constant params needed).
-// Saves 5 × 4MB redundant x reads vs 6 separate dispatches (x is identical for all experts).
+// Saves 5 x 4MB redundant x reads vs 6 separate dispatches (x is identical for all experts).
 // Buffers 0-5: gate_W[0..5], 6-11: up_W[0..5], 12-17: gate_s[0..5], 18-23: up_s[0..5]
 // Buffer 24: x, Buffers 25-30: out[0..5]
-// Dispatch: MTLSizeMake(256, 1, 1) × 256 threads (256 = INTERMEDIATE/8)
+// Dispatch: MTLSizeMake(256, 1, 1) x 256 threads (256 = INTERMEDIATE/8)
 kernel void fused_6expert_gate_up_swiglu(
     device const uint32_t* gW0 [[buffer(0)]], device const uint32_t* gW1 [[buffer(1)]],
     device const uint32_t* gW2 [[buffer(2)]], device const uint32_t* gW3 [[buffer(3)]],
@@ -662,7 +662,7 @@ kernel void fused_6expert_gate_up_swiglu(
 
     uint row = tgid * ROWS_PER_TG + simd_group;
 
-    // Load x ONCE — shared across all 6 experts in this threadgroup
+    // Load x ONCE -- shared across all 6 experts in this threadgroup
     threadgroup float x_shared[4096];
     for (uint i = lid; i < IN_DIM; i += 256) x_shared[i] = x[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -716,8 +716,8 @@ kernel void fused_6expert_gate_up_swiglu(
     }
 }
 
-// fused_6expert_down — 6 expert down_proj in one dispatch (hardcoded DSV4-Flash dims).
-// Each expert has its own intermediate input. Dispatch: MTLSizeMake(512*6, 1, 1) × 256 threads.
+// fused_6expert_down -- 6 expert down_proj in one dispatch (hardcoded DSV4-Flash dims).
+// Each expert has its own intermediate input. Dispatch: MTLSizeMake(512*6, 1, 1) x 256 threads.
 // Buffers 0-5: W[0..5], 6-11: s[0..5], 12-17: x_mid[0..5], 18-23: out[0..5]
 kernel void fused_6expert_down(
     device const uint32_t* W0 [[buffer(0)]], device const uint32_t* W1 [[buffer(1)]],
@@ -786,7 +786,7 @@ kernel void fused_6expert_down(
 
 
 // ============================================================================
-// Gather MoE kernels — gatherQmm equivalent for MXFP4 expert weights
+// Gather MoE kernels -- gatherQmm equivalent for MXFP4 expert weights
 // ============================================================================
 //
 // Instead of 6 separate per-expert dispatches (each reading a full 13.4MB expert blob),
@@ -799,9 +799,9 @@ kernel void fused_6expert_down(
 //   (same for up_W_all, up_s_all, down_W_all, down_s_all)
 //
 // The key insight: GPU only reads the K=6 selected experts' rows, not all 256.
-// With K=6: reads 6/256 ≈ 2.3% of each weight matrix per forward pass.
-// Per layer: gate_W + up_W = 2 × 6/256 × 1GB = ~47MB (vs 80MB for separate kernel)
-// But more importantly: down_W = 6/256 × 2GB = ~47MB.
+// With K=6: reads 6/256 ~= 2.3% of each weight matrix per forward pass.
+// Per layer: gate_W + up_W = 2 x 6/256 x 1GB = ~47MB (vs 80MB for separate kernel)
+// But more importantly: down_W = 6/256 x 2GB = ~47MB.
 // Total: ~94MB vs 228MB current (sparse access pattern benefits GPU cache).
 
 // gather_gate_up_swiglu: fused gate+up+SwiGLU for K experts selected from N_EXPERTS.
@@ -810,12 +810,12 @@ kernel void fused_6expert_down(
 //                                     [e1: ...] ... [e255: ...]
 // EXPERT_SIZE = 13369344 bytes, offsets: GATE_W=0, GATE_S=4194304, UP_W=4456448, UP_S=8650752
 //
-// Dispatch: MTLSizeMake(INTERMEDIATE/8, K, 1) threadgroups × 256 threads.
+// Dispatch: MTLSizeMake(INTERMEDIATE/8, K, 1) threadgroups x 256 threads.
 // K experts run in parallel via Y dimension, all sharing the same x input.
 kernel void gather_gate_up_swiglu(
     device const uint32_t* pool     [[buffer(0)]],   // entire layer pool (NoCopy from SMELT RAM)
     device const float*    x        [[buffer(1)]],   // [IN_DIM=4096] shared input
-    device float*          out      [[buffer(2)]],   // [K × INTERMEDIATE] output (after SwiGLU)
+    device float*          out      [[buffer(2)]],   // [K x INTERMEDIATE] output (after SwiGLU)
     constant uint*         eids     [[buffer(3)]],   // [K] selected expert indices
     constant uint&         K        [[buffer(4)]],
     uint3 tgid       [[threadgroup_position_in_grid]],
@@ -849,7 +849,7 @@ kernel void gather_gate_up_swiglu(
     const uint gs_byte_base = (uint)(eid * 13369344u) + GATE_S_BYTE + row * N_GROUPS;
     const uint us_byte_base = (uint)(eid * 13369344u) + UP_S_BYTE   + row * N_GROUPS;
 
-    // Cache x in shared memory — reused for all K experts via Y-dim parallelism
+    // Cache x in shared memory -- reused for all K experts via Y-dim parallelism
     // (each (tgid.x, tgid.y) threadgroup loads x independently, but same x data)
     threadgroup float x_shared[4096];
     for (uint i = lid; i < IN_DIM; i += 256) x_shared[i] = x[i];
@@ -896,11 +896,11 @@ kernel void gather_gate_up_swiglu(
 
 // gather_down: down projection for K experts from packed_experts pool.
 // DOWN_W offset = 8912896 bytes, DOWN_S = 13107200 bytes within each expert blob.
-// Dispatch: MTLSizeMake(DIM/8, K, 1) threadgroups × 256 threads.
+// Dispatch: MTLSizeMake(DIM/8, K, 1) threadgroups x 256 threads.
 kernel void gather_down(
     device const uint32_t* pool     [[buffer(0)]],   // entire layer pool
-    device const float*    x_mid    [[buffer(1)]],   // [K × INTERMEDIATE] gate*up results
-    device float*          out      [[buffer(2)]],   // [K × DIM]
+    device const float*    x_mid    [[buffer(1)]],   // [K x INTERMEDIATE] gate*up results
+    device float*          out      [[buffer(2)]],   // [K x DIM]
     constant uint*         eids     [[buffer(3)]],
     constant uint&         K        [[buffer(4)]],
     uint3 tgid       [[threadgroup_position_in_grid]],
@@ -926,7 +926,7 @@ kernel void gather_down(
     uint lid = lid3.x;
     device const uint32_t* w_row = pool + eid * EXPERT_SIZE_U32 + DOWN_W_U32 + row * PACKED_COLS;
     // Use uint8 view of pool for scales (byte-level access)
-    // Note: casting to uint8* — use separate buffer approach to avoid Metal restrictions
+    // Note: casting to uint8* -- use separate buffer approach to avoid Metal restrictions
     // Instead, read scale byte from pool using byte arithmetic on uint32 words
     // DOWN_S at byte: eid*13369344 + 13107200 + row*N_GROUPS + g
     // In uint32 words (poolword index) = (eid*13369344 + 13107200 + row*N_GROUPS + g) / 4
@@ -934,7 +934,7 @@ kernel void gather_down(
     // Precompute base byte offset for this row's scales
     const uint s_byte_base = (uint)(eid * 13369344u) + DOWN_S_BYTE + row * N_GROUPS;
 
-    // Load this expert's intermediate output (gate×up result) into shared memory
+    // Load this expert's intermediate output (gatexup result) into shared memory
     threadgroup float x_shared[2048];
     device const float* my_xmid = x_mid + k_idx * INTERMEDIATE;
     for (uint i = lid; i < INTERMEDIATE; i += 256) x_shared[i] = my_xmid[i];
@@ -968,7 +968,7 @@ kernel void gather_down(
 }
 
 // ============================================================================
-// Wave-4 bucket input gather — stable expert bucket rows -> contiguous [M,H]
+// Wave-4 bucket input gather -- stable expert bucket rows -> contiguous [M,H]
 // ============================================================================
 //
 // NativeActivationPairGPU deliberately mirrors NativeActivationPair's 16-byte
@@ -1162,7 +1162,7 @@ kernel void bucket_mxfp4_down(
 }
 
 // ============================================================================
-// Task 4.5 grouped bucket MXFP4 kernels — up to six unique experts/dispatch
+// Task 4.5 grouped bucket MXFP4 kernels -- up to six unique experts/dispatch
 // ============================================================================
 //
 // Consecutive stable expert buckets are encoded in groups of at most six.  The
@@ -1390,7 +1390,7 @@ kernel void bucket_combine_f32(
 }
 
 // ============================================================================
-// Gather6 MoE kernels — pointer-array variant for non-contiguous expert blobs
+// Gather6 MoE kernels -- pointer-array variant for non-contiguous expert blobs
 // ============================================================================
 //
 // Unlike gather_gate_up_swiglu/gather_down (which index into one contiguous
@@ -1401,7 +1401,7 @@ kernel void bucket_combine_f32(
 // buffers with no contiguous layout.
 // Replaces 12 per-expert dispatches + 6 blits with 2 dispatches total.
 //
-// Dispatch: MTLSizeMake(INTERMEDIATE/8, K=6, 1) threadgroups × 256 threads.
+// Dispatch: MTLSizeMake(INTERMEDIATE/8, K=6, 1) threadgroups x 256 threads.
 kernel void gather6_gate_up_swiglu(
     device const uint32_t* blob0    [[buffer(0)]],   // packed expert blob, slot 0
     device const uint32_t* blob1    [[buffer(1)]],   // slot 1
@@ -1410,7 +1410,7 @@ kernel void gather6_gate_up_swiglu(
     device const uint32_t* blob4    [[buffer(4)]],   // slot 4
     device const uint32_t* blob5    [[buffer(5)]],   // slot 5
     device const float*    x        [[buffer(6)]],   // [IN_DIM=4096] shared input
-    device float*          out      [[buffer(7)]],   // [6 × INTERMEDIATE] output (after SwiGLU)
+    device float*          out      [[buffer(7)]],   // [6 x INTERMEDIATE] output (after SwiGLU)
     uint3 tgid       [[threadgroup_position_in_grid]],
     uint3 lid3       [[thread_position_in_threadgroup]],
     uint simd_lane   [[thread_index_in_simdgroup]],
@@ -1448,7 +1448,7 @@ kernel void gather6_gate_up_swiglu(
     const uint gs_byte_base = GATE_S_BYTE + row * N_GROUPS;
     const uint us_byte_base = UP_S_BYTE   + row * N_GROUPS;
 
-    // Cache x in shared memory — reused for all K experts via Y-dim parallelism
+    // Cache x in shared memory -- reused for all K experts via Y-dim parallelism
     threadgroup float x_shared[4096];
     for (uint i = lid; i < IN_DIM; i += 256) x_shared[i] = x[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1493,7 +1493,7 @@ kernel void gather6_gate_up_swiglu(
 
 // gather6_down: down projection from 6 independent expert blobs.
 // DOWN_W offset = 8912896 bytes, DOWN_S = 13107200 bytes within each expert blob.
-// Dispatch: MTLSizeMake(DIM/8, K=6, 1) threadgroups × 256 threads.
+// Dispatch: MTLSizeMake(DIM/8, K=6, 1) threadgroups x 256 threads.
 kernel void gather6_down(
     device const uint32_t* blob0    [[buffer(0)]],   // packed expert blob, slot 0
     device const uint32_t* blob1    [[buffer(1)]],   // slot 1
@@ -1501,8 +1501,8 @@ kernel void gather6_down(
     device const uint32_t* blob3    [[buffer(3)]],   // slot 3
     device const uint32_t* blob4    [[buffer(4)]],   // slot 4
     device const uint32_t* blob5    [[buffer(5)]],   // slot 5
-    device const float*    x_mid    [[buffer(6)]],   // [6 × INTERMEDIATE] gate*up results
-    device float*          out      [[buffer(7)]],   // [6 × DIM]
+    device const float*    x_mid    [[buffer(6)]],   // [6 x INTERMEDIATE] gate*up results
+    device float*          out      [[buffer(7)]],   // [6 x DIM]
     uint3 tgid       [[threadgroup_position_in_grid]],
     uint3 lid3       [[thread_position_in_threadgroup]],
     uint simd_lane   [[thread_index_in_simdgroup]],
@@ -1535,7 +1535,7 @@ kernel void gather6_down(
     // Scale byte base for this row, relative to this slot's blob base
     const uint s_byte_base = DOWN_S_BYTE + row * N_GROUPS;
 
-    // Load this expert's intermediate output (gate×up result) into shared memory
+    // Load this expert's intermediate output (gatexup result) into shared memory
     threadgroup float x_shared[2048];
     device const float* my_xmid = x_mid + k_idx * INTERMEDIATE;
     for (uint i = lid; i < INTERMEDIATE; i += 256) x_shared[i] = my_xmid[i];
@@ -1588,16 +1588,16 @@ kernel void moe_combine(
 // dequant_matvec_affine_v2: coalesced affine 4-bit dequant matvec (ds4 Q8_0 pattern).
 //
 // Design (ds4 kernel_mul_mv_q8_0_f32 adapted for affine 4-bit, group_size=64):
-//   - NR0=2 rows per threadgroup, NSG=4 simdgroups, 32 threads each → 128 threads/TG
+//   - NR0=2 rows per threadgroup, NSG=4 simdgroups, 32 threads each -> 128 threads/TG
 //   - Shared memory: 32 * 2 * sizeof(float) = 256 bytes
-//   - NO x_shared — no occupancy risk
+//   - NO x_shared -- no occupancy risk
 //   - Coalesced access: 8 threads per group, each reads 1 uint32 word
 //     Adjacent threads read adjacent uint32 words from W and adjacent floats from x.
 //   - FMA optimization: pre-compute scale*x, bias*x per nibble
 //
 // For wo_b [4096, 8192]: 2048 threadgroups, 128 threads each = 262,144 threads.
 //   num_groups=128, packed_per_group=8.
-//   Each SIMD group: 32 threads → 4 groups per iteration, 32 iterations.
+//   Each SIMD group: 32 threads -> 4 groups per iteration, 32 iterations.
 kernel void dequant_matvec_affine_v2(
     device const uint32_t* W_packed   [[buffer(0)]],  // [out_dim, in_dim/8]
     device const float*    scales     [[buffer(1)]],  // [out_dim, num_groups]
@@ -1689,7 +1689,7 @@ kernel void dequant_matvec_affine_v2(
 // dequant_matvec_affine: out = W @ x, W affine-4bit quantized (gs=64, bf16 scales+biases).
 // Matches MLX affine dequant: w = scale_g * nibble + bias_g  (nibble in [0,15], no LUT).
 // W_packed: [out_dim, in_dim/8] uint32 (8 nibbles per uint32).
-// scales/biases: [out_dim, in_dim/group_size] — passed as float (caller converts bf16->f32).
+// scales/biases: [out_dim, in_dim/group_size] -- passed as float (caller converts bf16->f32).
 kernel void dequant_matvec_affine(
     device const uint32_t* W_packed [[buffer(0)]],
     device const float*    scales   [[buffer(1)]],
@@ -1863,7 +1863,7 @@ kernel void dequant_matvec_affine_bf16in_f32out(
 // dequant_matvec_affine_bf16in_f32out_grp8: grouped variant for wo_a.
 // The full weight is [8*out_g, in_dim]; row tid belongs to group
 // g = tid / out_g and reads x from x[g*in_dim ..]. Writes straight into the
-// concat layout (out[tid]) — replaces 8 per-group dispatches + 8 input blits
+// concat layout (out[tid]) -- replaces 8 per-group dispatches + 8 input blits
 // + concat blit with ONE dispatch. Per-row accumulation order is identical
 // to dequant_matvec_affine_bf16in_f32out (bit-exact).
 kernel void dequant_matvec_affine_bf16in_f32out_grp8(
@@ -1942,13 +1942,13 @@ kernel void dequant_matvec_affine_bf16in_bf16out(
 
 // dequant_matvec_affine_bf16in_bf16out_v2: SIMD-parallel affine 4-bit matmul, bfloat in/out.
 // Optimized for MLA attention weights (wq_a, wq_b, wkv, wo_b):
-//   - wq_b [32768, 1024] gs=64: 16MB weight — biggest attention bottleneck
+//   - wq_b [32768, 1024] gs=64: 16MB weight -- biggest attention bottleneck
 //   - Same coalesced pattern as dequant_matvec_affine_v2, adapted for bf16 I/O
 // Strategy: NR0=2 rows/TG, NSG=4 SIMD groups, 32 threads each (128 threads/TG).
-//   8 threads per group: 4 threads for TPG_x sub-groups × 8 packed_per_group reads.
+//   8 threads per group: 4 threads for TPG_x sub-groups x 8 packed_per_group reads.
 //   Adjacent threads read adjacent W words (coalesced) + adjacent x elements.
 //   simd_sum reduction via threadgroup memory (256B).
-// Dispatch: MTLSizeMake((out_dim+1)/2, 1, 1) TGs × MTLSizeMake(32,4,1) threads.
+// Dispatch: MTLSizeMake((out_dim+1)/2, 1, 1) TGs x MTLSizeMake(32,4,1) threads.
 kernel void dequant_matvec_affine_bf16in_bf16out_v2(
     device const uint32_t* W_packed   [[buffer(0)]],
     device const float*    scales     [[buffer(1)]],
@@ -2106,10 +2106,10 @@ kernel void rope_tail_interleaved_bf16(
 // Weight = d * qs[i] for element i in the block.
 //
 // Design (from ds4 dense.metal:108-176):
-//   - NR0=2 rows per threadgroup, NSG=4 simdgroups, 32 threads each → 128 threads/TG
+//   - NR0=2 rows per threadgroup, NSG=4 simdgroups, 32 threads each -> 128 threads/TG
 //   - Shared memory: 32 * 2 * sizeof(float) = 256 bytes (very small)
 //   - Coalesced access: thread (ix, il) loads NQ=8 elements from each block
-//   - Reduction: simd_sum per row → threadgroup scatter → final simd_sum
+//   - Reduction: simd_sum per row -> threadgroup scatter -> final simd_sum
 //
 // For wo_a [1024, 4096]: 1024/2 = 512 threadgroups, 128 threads each = 65,536 threads.
 // Per thread: 4096 / (4*8) = 128 blocks / (NSG*NQ) = 4 outer loop iterations.
@@ -2139,7 +2139,7 @@ kernel void matvec_q8_0_f32(
     const short il = tiisg % (NW / NQ);   // lane within block (0..3)
     const int ib0 = (int)sgitg * NQ + (int)ix;
 
-    // Input vector access pattern — bfloat→float conversion on load
+    // Input vector access pattern -- bfloat->float conversion on load
     const int offset_y = ib0 * QK + (int)il * NQ;
     device const bfloat *yb = x + offset_y;
 
@@ -2156,7 +2156,7 @@ kernel void matvec_q8_0_f32(
 
     // Main loop: iterate over blocks, each thread processes NQ elements per block
     for (int ib = ib0; ib < nb; ib += NSG * NQ) {
-        // Load NQ input values with bf16→f32 conversion
+        // Load NQ input values with bf16->f32 conversion
         for (short i = 0; i < NQ; i++) {
             yl[i] = float(yb[i]);
         }
@@ -2207,7 +2207,7 @@ kernel void matvec_q8_0_f32(
 }
 
 // matvec_f32_bf16in: dense f32 matmul with bfloat input. (naive, 1-thread-per-row)
-// Used for wo_a with small out_dim — kept for MLA attention path.
+// Used for wo_a with small out_dim -- kept for MLA attention path.
 kernel void matvec_f32_bf16in(
     device const float*  W   [[buffer(0)]],
     device const bfloat* x   [[buffer(1)]],
@@ -2223,11 +2223,11 @@ kernel void matvec_f32_bf16in(
 }
 
 // matvec_f32_bf16in_simd: SIMD-parallel routing gate matmul.
-// Optimized for routing gate [N_EXPERTS=256, DIM=4096] × [DIM] bfloat → [N_EXPERTS] f32.
+// Optimized for routing gate [N_EXPERTS=256, DIM=4096] x [DIM] bfloat -> [N_EXPERTS] f32.
 // Strategy: ROWS_PER_TG=8 rows per threadgroup (one SIMD group per row),
-//   x cached as f32 in threadgroup shared memory (eliminates redundant bf16→f32 converts),
-//   32-thread simd_sum reduction → 32× fewer serial FMAs vs naive, coalesced W access.
-// Dispatch: MTLSizeMake((out_dim+7)/8, 1, 1) threadgroups × 256 threads.
+//   x cached as f32 in threadgroup shared memory (eliminates redundant bf16->f32 converts),
+//   32-thread simd_sum reduction -> 32x fewer serial FMAs vs naive, coalesced W access.
+// Dispatch: MTLSizeMake((out_dim+7)/8, 1, 1) threadgroups x 256 threads.
 kernel void matvec_f32_bf16in_simd(
     device const float*  W       [[buffer(0)]],
     device const bfloat* x       [[buffer(1)]],
@@ -2242,7 +2242,7 @@ kernel void matvec_f32_bf16in_simd(
     const uint ROWS_PER_TG = 8;
     uint row = tgid * ROWS_PER_TG + simd_grp;
 
-    // Cache x as f32 in shared memory (4096 bf16 → f32, 16KB per TG).
+    // Cache x as f32 in shared memory (4096 bf16 -> f32, 16KB per TG).
     // All 256 threads cooperate before any early return.
     threadgroup float x_shared[4096];
     for (uint i = lid; i < in_dim; i += 256) {
@@ -2346,7 +2346,7 @@ kernel void mhc_pre_gpu(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Step 4: Sinkhorn normalization on comb_mat[4][4]
-    // (Single-threaded, tiny compute — 4x4 matrix, 20 iterations)
+    // (Single-threaded, tiny compute -- 4x4 matrix, 20 iterations)
     if (lid == 0) {
         // Initial softmax per row + eps
         for (uint i = 0; i < HC; i++) {
@@ -2474,7 +2474,7 @@ kernel void mhc_pre_bfloat(
 
 // mhc_post_bfloat: mhc_post with bfloat residual I/O and bfloat sublayer output.
 // out[m,d] = post[m] * float(x[d]) + sum_k comb[k,m] * float(residual[k,d])
-// Result stored as bfloat → matches MLX's .astype(x.dtype) = bfloat16
+// Result stored as bfloat -> matches MLX's .astype(x.dtype) = bfloat16
 // x: [DIM] bfloat (sublayer output: attn_out or ffn_out)
 // residual: [HC, DIM] bfloat
 // post: [HC] f32
@@ -2514,14 +2514,14 @@ kernel void mhc_post_bfloat(
 //
 // Replaces the 3-encoder mhc_post_ffn cb3 with a single pure-f32 dispatch.
 // Each thread handles one dimension, computing all 4 HC output streams.
-// ZERO shared memory — no occupancy risk.
+// ZERO shared memory -- no occupancy risk.
 //
 // Corresponds to ds4 dsv4_hc.metal:579-620 with HC=4, decode mode.
 //
 // block_out: ffn output [DIM] f32
 // residual:  current residual [4, DIM] f32
 // post:      per-HC gate coefficients [4] f32
-// comb:      HC×HC comb matrix [4, 4] f32 (row-major: comb[k*4+m] = comb[k][m])
+// comb:      HCxHC comb matrix [4, 4] f32 (row-major: comb[k*4+m] = comb[k][m])
 // dst:       new residual [4, DIM] f32 (in-place: dst can alias residual)
 kernel void mhc_post_ffn_expand4(
     device const float* block_out  [[buffer(0)]],  // [DIM]
@@ -2536,7 +2536,7 @@ kernel void mhc_post_ffn_expand4(
 
     // Read block_out and residual with bfloat truncation to match the old
     // 3-encoder cb3 precision path:
-    //   old: f32 → bf16 (encoder 1) → mhc_post_bfloat → bf16→f32 (encoder 3)
+    //   old: f32 -> bf16 (encoder 1) -> mhc_post_bfloat -> bf16->f32 (encoder 3)
     //   new: emulate the bf16 round-trip within the kernel
     float block_v = float(bfloat(block_out[gid]));
 
@@ -2570,14 +2570,14 @@ kernel void mhc_post_ffn_expand4(
 //
 // Replaces CB-A's 2 encoders (mhc_pre_gpu + rms_norm_rows_bf16out) with a single
 // dispatch that computes HC coefficients, collapses 4 residual streams, and applies
-// RMSNorm — all in one kernel.
+// RMSNorm -- all in one kernel.
 //
 // Corresponds to ds4 dsv4_hc.metal:395-536.
 //
-// fn_weight: [24, 16384] f32  (MIX3 × MHC_H)
+// fn_weight: [24, 16384] f32  (MIX3 x MHC_H)
 // base:      [24] f32
 // scale_v:   [3] f32  (pre, post, comb scales)
-// residual:  [4, DIM] f32  (4 HC streams × 4096)
+// residual:  [4, DIM] f32  (4 HC streams x 4096)
 // out_post:  [4] f32  (HC gate coefficients, for later mhc_post)
 // out_comb:  [16] f32  (Sinkhorn'd comb matrix, for later mhc_post)
 // attn_input:[DIM] f32  (collapsed row, for CPU diagnostics/compressor)
@@ -2616,7 +2616,7 @@ kernel void mhc_pre_split_weighted_sum_norm(
 
     // --- Phase A: mhc_pre (compute HC coefficients) ---
 
-    // Step 1: compute sum(residual^2) / MHC_H → norm factor
+    // Step 1: compute sum(residual^2) / MHC_H -> norm factor
     float local_ss = 0.0f;
     for (uint i = lid; i < MHC_H; i += tg_size) local_ss += residual[i] * residual[i];
     ss_buf[lid] = local_ss;
@@ -2659,7 +2659,7 @@ kernel void mhc_pre_split_weighted_sum_norm(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Step 4: Sinkhorn normalization on comb_mat (single-threaded, 4×4 matrix)
+    // Step 4: Sinkhorn normalization on comb_mat (single-threaded, 4x4 matrix)
     if (lid == 0) {
         for (uint i = 0; i < HC; i++) {
             float m_val = comb_mat[i * HC];
@@ -2690,14 +2690,14 @@ kernel void mhc_pre_split_weighted_sum_norm(
     // Compute collapsed row in shared memory, accumulate sum_sq on the fly,
     // then apply RMSNorm.
 
-    // Step 5: weighted sum → row_shmem (with bf16 truncation to match
+    // Step 5: weighted sum -> row_shmem (with bf16 truncation to match
     //   old mhc_pre_gpu's out_input[d] = float((bfloat)acc)), accumulate sum_sq
     threadgroup float row_shmem[4096];
     float row_ss = 0.0f;
     for (uint d = lid; d < DIM; d += tg_size) {
         float acc = 0.0f;
         for (uint m = 0; m < HC; m++) acc += pre_mix[m] * residual[m * DIM + d];
-        float v = float(bfloat(acc));  // bf16 truncation — matches old 2-encoder path
+        float v = float(bfloat(acc));  // bf16 truncation -- matches old 2-encoder path
         row_shmem[d] = v;
         row_ss += v * v;
     }
@@ -2710,7 +2710,7 @@ kernel void mhc_pre_split_weighted_sum_norm(
     }
     float norm_scale = rsqrt(ss_buf[0] / float(DIM) + NORM_EPS);
 
-    // Step 6: write attn_input + apply RMSNorm → normed
+    // Step 6: write attn_input + apply RMSNorm -> normed
     for (uint d = lid; d < DIM; d += tg_size) {
         float v = row_shmem[d];
         attn_input[d] = v;                               // f32 collapsed row (CPU diagnostics)
@@ -2718,9 +2718,9 @@ kernel void mhc_pre_split_weighted_sum_norm(
     }
 }
 
-// f32_to_bf16_vec: convert n f32 values → bfloat in-place (GPU-side f32→bf16 conversion).
+// f32_to_bf16_vec: convert n f32 values -> bfloat in-place (GPU-side f32->bf16 conversion).
 // Used in Path B to avoid CPU residual readback before mhc_post.
-// Dispatch: (n + 255) / 256 threadgroups × 256 threads.
+// Dispatch: (n + 255) / 256 threadgroups x 256 threads.
 kernel void f32_to_bf16_vec(
     device const float*   src [[buffer(0)]],
     device bfloat*        dst [[buffer(1)]],
@@ -2731,10 +2731,10 @@ kernel void f32_to_bf16_vec(
     dst[tid] = bfloat(src[tid]);
 }
 
-// f32_to_bf16_trunc_vec: convert n f32 values → bfloat by TRUNCATING the
+// f32_to_bf16_trunc_vec: convert n f32 values -> bfloat by TRUNCATING the
 // mantissa (bit-exact with the CPU `u >> 16` idiom), NOT round-to-nearest.
-// Used for attn_out → buf_mhc_attn_out_bf16, matching MLX's truncation.
-// Dispatch: (n + 255) / 256 threadgroups × 256 threads.
+// Used for attn_out -> buf_mhc_attn_out_bf16, matching MLX's truncation.
+// Dispatch: (n + 255) / 256 threadgroups x 256 threads.
 kernel void f32_to_bf16_trunc_vec(
     device const float*   src [[buffer(0)]],
     device ushort*        dst [[buffer(1)]],
@@ -2745,8 +2745,8 @@ kernel void f32_to_bf16_trunc_vec(
     dst[tid] = ushort(as_type<uint>(src[tid]) >> 16);
 }
 
-// bf16_to_f32_vec: convert n bfloat values → f32 (for residual writeback).
-// Dispatch: (n + 255) / 256 threadgroups × 256 threads.
+// bf16_to_f32_vec: convert n bfloat values -> f32 (for residual writeback).
+// Dispatch: (n + 255) / 256 threadgroups x 256 threads.
 kernel void bf16_to_f32_vec(
     device const bfloat*  src [[buffer(0)]],
     device float*         dst [[buffer(1)]],
@@ -2757,10 +2757,10 @@ kernel void bf16_to_f32_vec(
     dst[tid] = float(src[tid]);
 }
 
-// limited_swiglu: in-place GPU SwiGLU for shared expert — eliminates CPU round-trip.
+// limited_swiglu: in-place GPU SwiGLU for shared expert -- eliminates CPU round-trip.
 // gate[i] = gate[i] / (1 + exp(-gate[i])) * up[i], with clamping to avoid overflow.
 // Writes result into gate_buf (in-place); up_buf is read-only.
-// Dispatch: (n + 255) / 256 threadgroups × 256 threads.
+// Dispatch: (n + 255) / 256 threadgroups x 256 threads.
 kernel void limited_swiglu(
     device float*       gate_buf [[buffer(0)]],  // [n] gate (overwritten with SwiGLU output)
     device const float* up_buf   [[buffer(1)]],  // [n] up
@@ -2774,12 +2774,12 @@ kernel void limited_swiglu(
     gate_buf[tid] = (g / (1.0f + exp(-g))) * u;
 }
 
-// bf16_to_f16_row: convert KV_LORA_RANK bfloat values → half, writing into kv_cache row.
+// bf16_to_f16_row: convert KV_LORA_RANK bfloat values -> half, writing into kv_cache row.
 // Used within CB1 to eliminate CPU KV-cache round-trip (GPU blit of bf16 + convert in-place).
-// Dispatch: 1 threadgroup × KV_LORA_RANK threads.
+// Dispatch: 1 threadgroup x KV_LORA_RANK threads.
 kernel void bf16_to_f16_row(
-    device const bfloat* src      [[buffer(0)]],   // [KV_LORA_RANK] bfloat — bkv_n output
-    device half*         dst_cache[[buffer(1)]],   // [MAX_SEQ_LEN, KV_LORA_RANK] half — full kv_cache
+    device const bfloat* src      [[buffer(0)]],   // [KV_LORA_RANK] bfloat -- bkv_n output
+    device half*         dst_cache[[buffer(1)]],   // [MAX_SEQ_LEN, KV_LORA_RANK] half -- full kv_cache
     constant uint&       row_idx  [[buffer(2)]],   // which row to write (= cache_len - 1)
     constant uint&       rank     [[buffer(3)]],   // KV_LORA_RANK
     uint tid [[thread_position_in_grid]]
@@ -2788,11 +2788,11 @@ kernel void bf16_to_f16_row(
     dst_cache[row_idx * rank + tid] = half(float(src[tid]));
 }
 
-// mla_sdpa_decode_bfloat: ds4-style decode SDPA — float4 dot product, f16 KV cache.
+// mla_sdpa_decode_bfloat: ds4-style decode SDPA -- float4 dot product, f16 KV cache.
 //
 // Matches ds4 kernel_flash_attn_ext_vec_f16_dk512_dv512:
 //  - Q: bf16 input loaded via float4 (cast from bfloat)
-//  - KV: f16 (half) — same precision as ds4/MLX
+//  - KV: f16 (half) -- same precision as ds4/MLX
 //  - dot(float4, float4) FMA path
 //  - 32 threads (1 simdgroup), 1 head per threadgroup
 //  - SLOTS=4: each thread owns 4 float4 = 16 f32 dims; 32*16=512 total
@@ -2892,7 +2892,7 @@ kernel void mla_sdpa_decode_bfloat(
 
 // mla_sdpa_decode_f16: same as mla_sdpa_decode but KV cache is f16 (half).
 // Q remains f32, KV is stored as f16, output is f32.
-// This matches ds4's precision path: Q(f32) · KV(f16→f32) with f32 accumulation.
+// This matches ds4's precision path: Q(f32) * KV(f16->f32) with f32 accumulation.
 kernel void mla_sdpa_decode_f16(
     device const float* q        [[buffer(0)]],
     device const half*  kv       [[buffer(1)]],
@@ -3439,7 +3439,7 @@ kernel void mhc_pre_gpu_f16(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Step 4: Sinkhorn normalization on comb_mat[4][4]
-    // (Single-threaded, tiny compute — 4x4 matrix, 20 iterations)
+    // (Single-threaded, tiny compute -- 4x4 matrix, 20 iterations)
     if (lid == 0) {
         // Initial softmax per row + eps
         for (uint i = 0; i < HC; i++) {
@@ -3964,7 +3964,7 @@ kernel void mla_sdpa_prefill_bfloat(
     for (uint k = 0; k < max_kv; k++) {
         const device bfloat* kv_k = kv + (size_t)k * PREFILL_HD;
 
-        // --- Compute dot products Q[qi] · kv[k] for all causally-allowed qi ---
+        // --- Compute dot products Q[qi] * kv[k] for all causally-allowed qi ---
         for (uint qi = 0; qi < nq; qi++) {
             if (k > q_base + qi) {
                 // Causal masking: this kv position is beyond token qi's horizon
@@ -3980,7 +3980,7 @@ kernel void mla_sdpa_prefill_bfloat(
                 uint d = lid + s * 32;
                 partial += float(q_qi[d]) * float(kv_k[d]);
             }
-            // Reduce within simdgroup → every thread in simdgroup gets the full dot
+            // Reduce within simdgroup -> every thread in simdgroup gets the full dot
             float dot = simd_sum(partial);
 
             if (lid == 0) {
@@ -4255,10 +4255,10 @@ kernel void moe_route_gpu(
 // LUT-based affine 4-bit kernels (same formula as MXFP4, group_size=64)
 // These use the same NIBBLE_TO_FLOAT LUT and E8M0 scales as MXFP4, but with
 // group_size=64 instead of 32. Format: value = LUT[nibble] * exp2(scale - 127)
-// No biases — scale-only quantization with non-uniform LUT.
+// No biases -- scale-only quantization with non-uniform LUT.
 // ============================================================================
 
-// fused_gate_up_swiglu_v2_lut — LUT-based gate+up for affine 4-bit (gs=64)
+// fused_gate_up_swiglu_v2_lut -- LUT-based gate+up for affine 4-bit (gs=64)
 kernel void fused_gate_up_swiglu_v2_lut(
     device const uint32_t* gate_W    [[buffer(0)]],
     device const uint8_t*  gate_s    [[buffer(1)]],  // E8M0 scales
@@ -4369,7 +4369,7 @@ kernel void fused_gate_up_swiglu_v2_lut(
     }
 }
 
-// dequant_matvec_4bit_lut — LUT-based down_proj for affine 4-bit (gs=64)
+// dequant_matvec_4bit_lut -- LUT-based down_proj for affine 4-bit (gs=64)
 kernel void dequant_matvec_4bit_lut(
     device const uint32_t* W_packed [[buffer(0)]],
     device const uint8_t*  scales   [[buffer(1)]],  // E8M0 scales
@@ -4458,7 +4458,7 @@ kernel void dequant_matvec_4bit_lut(
 // Dequant: w_float = (float)int8_val * 2^(scale_byte - 127)
 //        = (float)int8_val * as_type<float>((uint)scale_byte << 23)
 //
-// Dispatch: threadgroups = out_dim / ROWS_PER_TG, threads per TG = 256 (8 simdgroups × 32).
+// Dispatch: threadgroups = out_dim / ROWS_PER_TG, threads per TG = 256 (8 simdgroups x 32).
 // Each simdgroup handles one output row. 32 threads cooperatively reduce in_dim.
 // x_shared: input vector cached in threadgroup memory (up to 4096 floats = 16KB).
 //
@@ -4594,23 +4594,23 @@ kernel void fused_gate_up_swiglu_int8_e8m0(
 }
 
 // ============================================================================
-// Gather6 MoE kernels — 2-bit (int2 gs=64, E8M0 scale + BF16 bias) variant
+// Gather6 MoE kernels -- 2-bit (int2 gs=64, E8M0 scale + BF16 bias) variant
 // ============================================================================
 //
 // Blob layout per expert (EXPERT_SIZE_2B = 7,471,104 bytes):
 //   gate_w @0        (2097152 B)  [2048,4096] int2, 16 values per uint32
-//   gate_s @2097152  (131072 B)   [2048×64] E8M0 bytes
-//   gate_b @2228224  (262144 B)   [2048×64] BF16
+//   gate_s @2097152  (131072 B)   [2048x64] E8M0 bytes
+//   gate_b @2228224  (262144 B)   [2048x64] BF16
 //   up_w   @2490368  (2097152 B)
 //   up_s   @4587520  (131072 B)
 //   up_b   @4718592  (262144 B)
 //   down_w @4980736  (2097152 B)  [4096,2048] int2
-//   down_s @7077888  (131072 B)   [4096×32] E8M0
-//   down_b @7208960  (262144 B)   [4096×32] BF16
+//   down_s @7077888  (131072 B)   [4096x32] E8M0
+//   down_b @7208960  (262144 B)   [4096x32] BF16
 // int2 packing: value i at bits [2i, 2i+2) of each uint32, row-major.
 // dequant: val = q * exp2(sbyte-127) + bf16(bias).
-// Structure mirrors gather6_gate_up_swiglu / gather6_down (gs=32 → gs=64,
-// nibble LUT → 2-bit + affine bias).
+// Structure mirrors gather6_gate_up_swiglu / gather6_down (gs=32 -> gs=64,
+// nibble LUT -> 2-bit + affine bias).
 
 kernel void gather6_gate_up_swiglu_2b(
     device const uint32_t* blob0    [[buffer(0)]],   // packed expert blob, slot 0
@@ -4620,7 +4620,7 @@ kernel void gather6_gate_up_swiglu_2b(
     device const uint32_t* blob4    [[buffer(4)]],   // slot 4
     device const uint32_t* blob5    [[buffer(5)]],   // slot 5
     device const float*    x        [[buffer(6)]],   // [IN_DIM=4096] shared input
-    device float*          out      [[buffer(7)]],   // [6 × INTERMEDIATE] output (after SwiGLU)
+    device float*          out      [[buffer(7)]],   // [6 x INTERMEDIATE] output (after SwiGLU)
     uint3 tgid       [[threadgroup_position_in_grid]],
     uint3 lid3       [[thread_position_in_threadgroup]],
     uint simd_lane   [[thread_index_in_simdgroup]],
@@ -4662,7 +4662,7 @@ kernel void gather6_gate_up_swiglu_2b(
     const uint us_byte_base = UP_S_BYTE   + row * N_GROUPS;
     const uint ub_byte_base = UP_B_BYTE   + row * N_GROUPS * 2;
 
-    // Cache x in shared memory — reused for all K experts via Y-dim parallelism
+    // Cache x in shared memory -- reused for all K experts via Y-dim parallelism
     threadgroup float x_shared[4096];
     for (uint i = lid; i < IN_DIM; i += 256) x_shared[i] = x[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4699,7 +4699,7 @@ kernel void gather6_gate_up_swiglu_2b(
 
 // gather6_down_2b: down projection from 6 independent 2-bit expert blobs.
 // DOWN_W @4980736 B, DOWN_S @7077888 B, DOWN_B @7208960 B within each blob.
-// Dispatch: MTLSizeMake(DIM/8, K=6, 1) threadgroups × 256 threads.
+// Dispatch: MTLSizeMake(DIM/8, K=6, 1) threadgroups x 256 threads.
 kernel void gather6_down_2b(
     device const uint32_t* blob0    [[buffer(0)]],   // packed expert blob, slot 0
     device const uint32_t* blob1    [[buffer(1)]],   // slot 1
@@ -4707,8 +4707,8 @@ kernel void gather6_down_2b(
     device const uint32_t* blob3    [[buffer(3)]],   // slot 3
     device const uint32_t* blob4    [[buffer(4)]],   // slot 4
     device const uint32_t* blob5    [[buffer(5)]],   // slot 5
-    device const float*    x_mid    [[buffer(6)]],   // [6 × INTERMEDIATE] gate*up results
-    device float*          out      [[buffer(7)]],   // [6 × DIM]
+    device const float*    x_mid    [[buffer(6)]],   // [6 x INTERMEDIATE] gate*up results
+    device float*          out      [[buffer(7)]],   // [6 x DIM]
     uint3 tgid       [[threadgroup_position_in_grid]],
     uint3 lid3       [[thread_position_in_threadgroup]],
     uint simd_lane   [[thread_index_in_simdgroup]],
@@ -4742,7 +4742,7 @@ kernel void gather6_down_2b(
     const uint s_byte_base = DOWN_S_BYTE + row * N_GROUPS;
     const uint b_byte_base = DOWN_B_BYTE + row * N_GROUPS * 2;
 
-    // Load this expert's intermediate output (gate×up result) into shared memory
+    // Load this expert's intermediate output (gatexup result) into shared memory
     threadgroup float x_shared[2048];
     device const float* my_xmid = x_mid + k_idx * INTERMEDIATE;
     for (uint i = lid; i < INTERMEDIATE; i += 256) x_shared[i] = my_xmid[i];

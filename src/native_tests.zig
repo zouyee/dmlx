@@ -25,6 +25,11 @@ test {
     _ = @import("models/gemma4/config.zig");
     _ = @import("models/gemma4/vision_native.zig");
     _ = @import("models/gemma4/native_runner.zig");
+    _ = @import("models/deepseek_v4/kv_transaction.zig");
+    _ = @import("models/deepseek_v4/mla_attention.zig");
+    _ = @import("models/deepseek_v4/moe_executor.zig");
+    _ = @import("models/deepseek_v4/dspark.zig");
+    _ = @import("models/deepseek_v4/runner.zig");
     _ = @import("models/common/expert_residency.zig");
     _ = @import("models/common/lrfu_expert_cache.zig");
     _ = @import("models/common/streaming_moe.zig");

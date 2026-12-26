@@ -163,6 +163,9 @@ pub fn runChat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand) !void
     const config_content = try std.Io.Dir.cwd().readFileAlloc(io, config_path, allocator, .limited(1024 * 1024));
     defer allocator.free(config_content);
 
+    if (cmd.expert_packed_dir) |d| root.runtime_config.setDsv4PackedDirOverride(d);
+    if (cmd.dspark_dir) |d| root.runtime_config.setDsv4DsparkDirOverride(d);
+
     const model_type = detectModelType(config_content);
 
     if (std.mem.eql(u8, model_type, "qwen3_5")) {
@@ -177,6 +180,8 @@ pub fn runChat(allocator: std.mem.Allocator, io: std.Io, cmd: ChatCommand) !void
         try runVTableChat(allocator, io, cmd, config_content, "Gemma4ForConditionalGeneration", 106);
     } else if (std.mem.eql(u8, model_type, "inkling2_loop")) {
         try runVTableChat(allocator, io, cmd, config_content, "Inkling2LoopForConditionalGeneration", 200006);
+    } else if (std.mem.eql(u8, model_type, "deepseek_v4")) {
+        try runVTableChat(allocator, io, cmd, config_content, "DeepseekV4ForCausalLM", 1);
     } else {
         std.log.err("Unsupported model_type: {s}", .{model_type});
         return error.UnsupportedArchitecture;
@@ -211,6 +216,11 @@ pub fn detectModelType(config_json: []const u8) []const u8 {
         std.mem.indexOf(u8, config_json, "\"gemma4_text\"") != null)
     {
         return "gemma4";
+    }
+    if (std.mem.indexOf(u8, config_json, "\"DeepseekV4ForCausalLM\"") != null or
+        std.mem.indexOf(u8, config_json, "\"deepseek_v4\"") != null)
+    {
+        return "deepseek_v4";
     }
     const model_type_key = "\"model_type\":";
     if (std.mem.indexOf(u8, config_json, model_type_key)) |idx| {

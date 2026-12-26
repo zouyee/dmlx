@@ -41,6 +41,10 @@ pub const StreamingMoeConfig = struct {
     expert_size: usize,
     n_io_threads: usize = 4,
     layers: []const LayerBlobSpec,
+    /// Decayed-frequency LRFU half-life (oMLX default 64 updates).
+    half_life_steps: f64 = lrfu_mod.DEFAULT_HALF_LIFE_STEPS,
+    /// Minimum resident slot floor retained on elastic `trimToFloor()` (Splash pattern).
+    floor_slots: usize = 0,
 };
 
 const IoGroupKind = enum { active, prefetch };
@@ -251,6 +255,63 @@ pub fn predictTopKExperts(
     return k;
 }
 
+/// Exact unmodified DeepSeek-V4 MoE routing:
+///   score_e = sqrt(softplus(logit_e + bias_e))
+///   select top-K with deterministic lower-ID tie breaking
+///   weight_j = (score_j / (sum(score) + 1e-20)) * route_scale
+/// Applies zero cache-driven routing bias (matching oMLX exact-routing policy).
+pub fn routeSqrtSoftplusBiasTopK(
+    logits: []const f32,
+    bias: ?[]const f32,
+    top_k: usize,
+    route_scale: f32,
+    out_ids: []u32,
+    out_weights: []f32,
+) usize {
+    const n_experts = logits.len;
+    const k = @min(@min(top_k, n_experts), @min(@min(out_ids.len, out_weights.len), MAX_ACTIVE_EXPERTS));
+    if (k == 0) return 0;
+
+    var best_vals: [MAX_ACTIVE_EXPERTS]f32 = .{-std.math.inf(f32)} ** MAX_ACTIVE_EXPERTS;
+    var best_ids: [MAX_ACTIVE_EXPERTS]u32 = .{0} ** MAX_ACTIVE_EXPERTS;
+
+    for (0..n_experts) |e| {
+        const b: f32 = if (bias) |bs| (if (e < bs.len) bs[e] else 0.0) else 0.0;
+        const lv = logits[e] + b;
+        const sp: f32 = if (lv > 0.0)
+            lv + std.math.log1p(@exp(-lv))
+        else
+            std.math.log1p(@exp(lv));
+        const sc: f32 = @sqrt(@max(sp, 0.0));
+
+        var pos: usize = k;
+        for (0..k) |j| {
+            if (sc > best_vals[j]) {
+                pos = j;
+                break;
+            }
+        }
+        if (pos < k) {
+            var shift = k - 1;
+            while (shift > pos) : (shift -= 1) {
+                best_vals[shift] = best_vals[shift - 1];
+                best_ids[shift] = best_ids[shift - 1];
+            }
+            best_vals[pos] = sc;
+            best_ids[pos] = @intCast(e);
+        }
+    }
+
+    var wsum: f32 = 0.0;
+    for (0..k) |j| wsum += best_vals[j];
+    const inv = route_scale / (wsum + 1e-20);
+    for (0..k) |j| {
+        out_ids[j] = best_ids[j];
+        out_weights[j] = best_vals[j] * inv;
+    }
+    return k;
+}
+
 const OpenedLayer = struct {
     fd: std.c.fd_t,
     base_offset: u64,
@@ -274,7 +335,12 @@ pub const StreamingMoeExecutor = struct {
 
     pub fn init(allocator: std.mem.Allocator, cfg: StreamingMoeConfig) !StreamingMoeExecutor {
         if (cfg.layers.len == 0) return error.EmptyLayerSpecs;
-        var cache = try LrfuExpertCache.init(allocator, cfg.n_slots, cfg.expert_size);
+        var cache = try LrfuExpertCache.initWithConfig(allocator, .{
+            .n_slots = cfg.n_slots,
+            .expert_size = cfg.expert_size,
+            .half_life_steps = cfg.half_life_steps,
+            .floor_slots = cfg.floor_slots,
+        });
         errdefer cache.deinit();
 
         const io_pool = try ExpertIoPool.init(allocator, cfg.n_io_threads);
@@ -395,6 +461,16 @@ pub const StreamingMoeExecutor = struct {
 
     pub fn expertSlice(self: *const StreamingMoeExecutor, handle: *const ActiveLayerHandle, active_pos: usize) []const u8 {
         return self.cache.slotSlice(handle.plan.slot_for_expert[active_pos]);
+    }
+
+    pub fn slotPtr(self: *const StreamingMoeExecutor, slot_idx: usize) [*]const u8 {
+        return self.cache.slotPtr(slot_idx);
+    }
+
+    /// Reclaim physical pages down to the configured elastic `floor_slots` budget.
+    pub fn trimToFloor(self: *StreamingMoeExecutor) usize {
+        self.drainPrefetch();
+        return self.cache.trimToFloor();
     }
 
     /// Non-blocking draft-guided prefetch for `target_layer` (typically `L+1` or `L+2`)
@@ -561,4 +637,18 @@ test "StreamingMoeExecutor: F_NOCACHE pread overlap, draft-guided 100% prefetch 
         try std.testing.expectEqual(@as(usize, 2), exec.stats().occupied_slots);
     }
     try std.testing.expectEqual(std.heap.Check.ok, dba.deinit());
+}
+
+test "routeSqrtSoftplusBiasTopK: deterministic tie break and L1 route_scale normalization" {
+    const logits = [_]f32{ 1.0, 2.0, 2.0, 0.5, 4.0, -1.0 };
+    const bias = [_]f32{ 0.0, 0.0, 0.0, 2.0, 0.0, 0.0 };
+    var ids: [3]u32 = undefined;
+    var weights: [3]f32 = undefined;
+    const k = routeSqrtSoftplusBiasTopK(&logits, &bias, 3, 1.5, &ids, &weights);
+    try std.testing.expectEqual(@as(usize, 3), k);
+    // Expert 4 (4.0) > Expert 3 (0.5+2.0=2.5) > Expert 1 (2.0, beats tied Expert 2 by lower ID).
+    try std.testing.expectEqualSlices(u32, &.{ 4, 3, 1 }, &ids);
+    var sum: f32 = 0.0;
+    for (weights) |w| sum += w;
+    try std.testing.expectApproxEqAbs(@as(f32, 1.5), sum, 1e-5);
 }

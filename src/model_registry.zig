@@ -23,6 +23,7 @@ const qwen38_adapter = @import("models/qwen38/adapter.zig");
 const qwen3_omni_adapter = @import("models/qwen3_omni/adapter.zig");
 const muse_glimmer_adapter = @import("models/muse_glimmer/adapter.zig");
 const gemma4_adapter = @import("models/gemma4/adapter.zig");
+const deepseek_v4_adapter = @import("models/deepseek_v4/adapter.zig");
 const generic_adapter = @import("models/generic/adapter.zig");
 
 pub const ModelVTable = generation.ModelVTable;
@@ -86,6 +87,15 @@ fn gemma4Loader(
     return gemma4_adapter.load(allocator, config_json, model_path, io);
 }
 
+fn deepseekV4Loader(
+    allocator: std.mem.Allocator,
+    config_json: []const u8,
+    model_path: []const u8,
+    io: std.Io,
+) anyerror!ModelVTable {
+    return deepseek_v4_adapter.load(allocator, config_json, model_path, io);
+}
+
 fn genericGraphLoader(
     allocator: std.mem.Allocator,
     config_json: []const u8,
@@ -108,6 +118,7 @@ pub const model_registry = std.StaticStringMap(ModelLoader).initComptime(.{
     .{ "MuseGlimmerForCausalLM", museGlimmerLoader },
     .{ "Gemma4ForConditionalGeneration", gemma4Loader },
     .{ "Gemma4ForCausalLM", gemma4Loader },
+    .{ "DeepseekV4ForCausalLM", deepseekV4Loader },
     .{ "LlamaForCausalLM", genericGraphLoader },
     .{ "MistralForCausalLM", genericGraphLoader },
     .{ "Qwen2ForCausalLM", genericGraphLoader },
@@ -128,6 +139,7 @@ pub const supported_architectures = [_][]const u8{
     "MuseGlimmerForCausalLM",
     "Gemma4ForConditionalGeneration",
     "Gemma4ForCausalLM",
+    "DeepseekV4ForCausalLM",
     "LlamaForCausalLM",
     "MistralForCausalLM",
     "Qwen2ForCausalLM",
@@ -226,6 +238,8 @@ test "getLoader returns loader for registered architectures" {
     try std.testing.expect(@intFromPtr(g4) != 0);
     const g4_clm = try getLoader("Gemma4ForCausalLM");
     try std.testing.expectEqual(g4, g4_clm);
+    const dsv4 = try getLoader("DeepseekV4ForCausalLM");
+    try std.testing.expect(@intFromPtr(dsv4) != 0);
 }
 
 test "MuseGlimmer CausalLM and ConditionalGeneration share loader" {

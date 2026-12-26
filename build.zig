@@ -1,51 +1,5 @@
 const std = @import("std");
 
-fn addDsv4SupportLib(
-    b: *std.Build,
-    name: []const u8,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-) *std.Build.Step.Compile {
-    const lib = b.addLibrary(.{
-        .linkage = .static,
-        .name = name,
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/metal_infer/dspark_engine.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    lib.root_module.addIncludePath(b.path("src/metal_infer"));
-    lib.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_runtime.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    lib.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mla_attention.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    return lib;
-}
-
-fn addEngineLib(
-    b: *std.Build,
-    name: []const u8,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    flags: []const []const u8,
-) *std.Build.Step.Compile {
-    const lib = b.addLibrary(.{
-        .linkage = .static,
-        .name = name,
-        .root_module = b.createModule(.{
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    lib.root_module.addCSourceFile(.{
-        .file = b.path("src/metal_infer/engine.c"),
-        .flags = flags,
-        .language = .objective_c,
-    });
-    return lib;
-}
-
 fn addNativeObjcLib(
     b: *std.Build,
     name: []const u8,
@@ -62,6 +16,7 @@ fn addNativeObjcLib(
         }),
     });
     const objc_files = [_][]const u8{
+        "src/metal_infer/metal_runtime.m",
         "src/metal_infer/qwen38_verify.m",
         "src/metal_infer/inkling2_verify.m",
         "src/metal_infer/dflash2_native.m",
@@ -87,26 +42,6 @@ fn addNativeObjcLib(
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    // Production defaults to compiled-in/runtime-disabled telemetry. The explicit
-    // define prevents command-line and non-Zig builds from silently disagreeing.
-    const gpu_timestamp_probe = b.option(
-        bool,
-        "gpu_timestamp_probe",
-        "Compile the production GPU timestamp probe (default: true)",
-    ) orelse true;
-    const production_gpu_timestamp_probe_flag = if (gpu_timestamp_probe)
-        "-DDMLX_GPU_TIMESTAMP_PROBE=1"
-    else
-        "-DDMLX_GPU_TIMESTAMP_PROBE=0";
-    const decode_timeline_probe = b.option(
-        bool,
-        "decode_timeline_probe",
-        "Compile the bounded decode timeline probe (default: false)",
-    ) orelse false;
-    const decode_timeline_probe_flag = if (decode_timeline_probe)
-        "-DDMLX_DECODE_TIMELINE_PROBE=1"
-    else
-        "-DDMLX_DECODE_TIMELINE_PROBE=0";
 
     // Version embedded into the binary: -Dversion override, else
     // `git describe` (v0.0.8, v0.0.8-3-gabcdef, ...), else a dev fallback.
@@ -131,33 +66,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    // --- Shared compiled static libraries (compile each C/ObjC unit ONCE) ---
-    const dsv4_support_lib = addDsv4SupportLib(b, "dmlx-dsv4-support", target, optimize);
-    const dsv4_support_fast_lib = addDsv4SupportLib(b, "dmlx-dsv4-support-fast", target, .ReleaseFast);
+    // Single shared Objective-C static library (compiled ONCE across CLI & test suites).
     const native_objc_lib = addNativeObjcLib(b, "dmlx-native-objc", target, optimize);
-    const metal_runtime_only_lib = b.addLibrary(.{
-        .linkage = .static,
-        .name = "dmlx-metal-runtime",
-        .root_module = b.createModule(.{
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    metal_runtime_only_lib.root_module.addCSourceFile(.{
-        .file = b.path("src/metal_infer/metal_runtime.m"),
-        .flags = &.{"-fobjc-arc"},
-        .language = .objective_c,
-    });
-
-    // Shared `engine.c` variants deduplicated across test targets with identical flags.
-    const engine_default_lib = addEngineLib(b, "dmlx-engine-default", target, optimize, &.{"-Wno-deprecated-declarations"});
-    const engine_io_lib = addEngineLib(b, "dmlx-engine-io", target, optimize, &.{ "-Wno-deprecated-declarations", "-DDMLX_EXACT_Q4_IO_TESTING", "-DDMLX_EXACT_Q4_PRODUCER_TESTING" });
-    const engine_stages_lib = addEngineLib(b, "dmlx-engine-stages", target, optimize, &.{ "-Wno-deprecated-declarations", "-DDMLX_EXACT_Q4_PRODUCER_TESTING" });
-    const engine_producer_fast_lib = addEngineLib(b, "dmlx-engine-producer-fast", target, .ReleaseFast, &.{ "-Wno-deprecated-declarations", "-DDMLX_EXACT_Q4_PRODUCER_TESTING", "-DDMLX_GPU_TIMESTAMP_PROBE=1" });
-    const engine_gpu_ts_off_lib = addEngineLib(b, "dmlx-engine-gpu-ts-off", target, optimize, &.{ "-Wno-deprecated-declarations", "-DDMLX_GPU_TIMESTAMP_PROBE=0" });
-    const engine_timeline_on_lib = addEngineLib(b, "dmlx-engine-timeline-on", target, optimize, &.{ "-Wno-deprecated-declarations", "-DDMLX_DECODE_TIMELINE_PROBE=1" });
-    const engine_timeline_off_lib = addEngineLib(b, "dmlx-engine-timeline-off", target, optimize, &.{ "-Wno-deprecated-declarations", "-DDMLX_DECODE_TIMELINE_PROBE=0" });
 
     // --- native_loader load bench (run standalone) ---
     const load_bench = b.addExecutable(.{
@@ -183,27 +93,7 @@ pub fn build(b: *std.Build) void {
     const native_loader_test_step = b.step("test-native-loader", "Test native safetensors loader");
     native_loader_test_step.dependOn(&run_native_loader_test.step);
 
-    // --- Pure-Zig C-ABI leaf object (shared by legacy C self-tests) ---
-    const c_abi_leaves_obj = b.addObject(.{
-        .name = "dmlx-c-abi-leaves",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/metal_infer/c_abi_leaves.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    const c_abi_leaves_fast_obj = b.addObject(.{
-        .name = "dmlx-c-abi-leaves-fast",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/metal_infer/c_abi_leaves.zig"),
-            .target = target,
-            .optimize = .ReleaseFast,
-            .link_libc = true,
-        }),
-    });
-
-    // --- Scalar/batch numerical oracle self-test (pure Zig, no model or Metal) ---
+    // --- Pure-Zig scalar/batch numerical oracle self-test ---
     const batch_oracle_test = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/metal_infer/batch_oracle.zig"),
@@ -212,248 +102,13 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_batch_oracle_test = b.addRunArtifact(batch_oracle_test);
-
-    const batch_capture_test = b.addExecutable(.{
-        .name = "test-batch-capture",
-        .root_module = b.createModule(.{
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    batch_capture_test.root_module.addObject(c_abi_leaves_obj);
-    batch_capture_test.root_module.addCSourceFile(.{
-        .file = b.path("src/metal_infer/test_batch_oracle.c"),
-        .flags = &.{ "-std=c11", "-DDMLX_BATCH_CAPTURE_SELF_TEST" },
-        .language = .c,
-    });
-    batch_capture_test.root_module.linkLibrary(engine_default_lib);
-    batch_capture_test.root_module.linkLibrary(dsv4_support_lib);
-    batch_capture_test.root_module.linkFramework("Metal", .{});
-    batch_capture_test.root_module.linkFramework("Foundation", .{});
-    batch_capture_test.root_module.linkFramework("Accelerate", .{});
-    const run_batch_capture_test = b.addRunArtifact(batch_capture_test);
-
-    // --- Privacy-safe routing trace writer self-test (no model or Metal) ---
-    const routing_trace_test = b.addExecutable(.{
-        .name = "test-routing-trace",
-        .root_module = b.createModule(.{
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    routing_trace_test.root_module.addObject(c_abi_leaves_obj);
-    routing_trace_test.root_module.addCSourceFile(.{
-        .file = b.path("src/metal_infer/test_routing_trace.c"),
-        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
-        .language = .c,
-    });
-    routing_trace_test.root_module.linkFramework("Accelerate", .{});
-    const run_routing_trace_test = b.addRunArtifact(routing_trace_test);
-    const routing_trace_test_step = b.step(
-        "test-routing-trace",
-        "Test bounded privacy-safe routing trace schema, ordering, and drops",
-    );
-    routing_trace_test_step.dependOn(&run_routing_trace_test.step);
-
-    // --- Wave-2 bounded workspace and KV transaction self-test ---
-    const mla_transaction_test = b.addExecutable(.{
-        .name = "test-mla-transaction",
-        .root_module = b.createModule(.{
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    mla_transaction_test.root_module.addObject(c_abi_leaves_obj);
-    mla_transaction_test.root_module.addCSourceFile(.{
-        .file = b.path("src/metal_infer/test_mla_transaction.c"),
-        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
-        .language = .c,
-    });
-    mla_transaction_test.root_module.linkLibrary(engine_default_lib);
-    mla_transaction_test.root_module.linkLibrary(dsv4_support_lib);
-    mla_transaction_test.root_module.linkFramework("Metal", .{});
-    mla_transaction_test.root_module.linkFramework("Foundation", .{});
-    mla_transaction_test.root_module.linkFramework("Accelerate", .{});
-    const run_mla_transaction_test = b.addRunArtifact(mla_transaction_test);
-    const mla_transaction_test_step = b.step(
-        "test-mla",
-        "Test explicit batch config, bounded workspace, and KV transaction metadata",
-    );
-    mla_transaction_test_step.dependOn(&run_mla_transaction_test.step);
-
-    // --- Q2 Layer I/O / GPU dependency partition tests (Task 2.1) ---
-    const q2_partition_test = b.addExecutable(.{
-        .name = "test-q2-layer-partition",
-        .root_module = b.createModule(.{
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    q2_partition_test.root_module.addObject(c_abi_leaves_obj);
-    q2_partition_test.root_module.addCSourceFile(.{
-        .file = b.path("src/metal_infer/test_q2_layer_partition.c"),
-        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DDMLX_EXACT_Q4_IO_TESTING", "-DDMLX_EXACT_Q4_PRODUCER_TESTING" },
-        .language = .c,
-    });
-    q2_partition_test.root_module.linkLibrary(engine_io_lib);
-    q2_partition_test.root_module.linkLibrary(dsv4_support_lib);
-    q2_partition_test.root_module.linkFramework("Metal", .{});
-    q2_partition_test.root_module.linkFramework("Foundation", .{});
-    q2_partition_test.root_module.linkFramework("Accelerate", .{});
-    const run_q2_partition_test = b.addRunArtifact(q2_partition_test);
-    const q2_partition_test_step = b.step(
-        "test-q2-layer-partition",
-        "Test Q2 layer I/O/GPU dependency partition model and ordering invariants",
-    );
-    q2_partition_test_step.dependOn(&run_q2_partition_test.step);
-
-    // --- Topology-preserving attention stage timestamp self-test ---
-    const attention_stage_timestamp_test = b.addExecutable(.{
-        .name = "test-attention-stage-timestamp",
-        .root_module = b.createModule(.{
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    attention_stage_timestamp_test.root_module.addObject(c_abi_leaves_obj);
-    attention_stage_timestamp_test.root_module.addCSourceFile(.{
-        .file = b.path("src/metal_infer/test_attention_stage_timestamp.c"),
-        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DDMLX_EXACT_Q4_PRODUCER_TESTING" },
-        .language = .c,
-    });
-    attention_stage_timestamp_test.root_module.linkLibrary(engine_stages_lib);
-    attention_stage_timestamp_test.root_module.linkLibrary(dsv4_support_lib);
-    attention_stage_timestamp_test.root_module.linkFramework("Metal", .{});
-    attention_stage_timestamp_test.root_module.linkFramework("Foundation", .{});
-    attention_stage_timestamp_test.root_module.linkFramework("Accelerate", .{});
-    const run_attention_stage_timestamp_test = b.addRunArtifact(attention_stage_timestamp_test);
-    const attention_stage_timestamp_test_step = b.step(
-        "test-attention-stage-timestamp",
-        "Test attention stage timestamp mapping, validation, reset, and overflow",
-    );
-    attention_stage_timestamp_test_step.dependOn(&run_attention_stage_timestamp_test.step);
-
-    // --- Exact-Q4 bounded producer storage/publication self-test ---
-    const exact_q4_producer_test = b.addExecutable(.{
-        .name = "test-exact-q4-producer",
-        .root_module = b.createModule(.{
-            .target = target,
-            .optimize = .ReleaseFast,
-            .link_libc = true,
-        }),
-    });
-    exact_q4_producer_test.root_module.addObject(c_abi_leaves_fast_obj);
-    exact_q4_producer_test.root_module.addCSourceFile(.{
-        .file = b.path("src/metal_infer/test_exact_q4_producer.c"),
-        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DDMLX_EXACT_Q4_PRODUCER_TESTING", "-DDMLX_GPU_TIMESTAMP_PROBE=1" },
-        .language = .c,
-    });
-    exact_q4_producer_test.root_module.linkLibrary(engine_producer_fast_lib);
-    exact_q4_producer_test.root_module.linkLibrary(dsv4_support_fast_lib);
-    exact_q4_producer_test.root_module.linkFramework("Metal", .{});
-    exact_q4_producer_test.root_module.linkFramework("Foundation", .{});
-    exact_q4_producer_test.root_module.linkFramework("Accelerate", .{});
-    const run_exact_q4_producer_test = b.addRunArtifact(exact_q4_producer_test);
-    const exact_q4_producer_test_step = b.step(
-        "test-exact-q4-producer",
-        "Test bounded exact-Q4 producer lifecycle and publication",
-    );
-    exact_q4_producer_test_step.dependOn(&run_exact_q4_producer_test.step);
-
-    // --- GPU timestamp probe compiled-out ABI/lifecycle self-test ---
-    const gpu_timestamp_probe_disabled_test = b.addExecutable(.{
-        .name = "test-gpu-timestamp-probe-disabled",
-        .root_module = b.createModule(.{
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    gpu_timestamp_probe_disabled_test.root_module.addObject(c_abi_leaves_obj);
-    gpu_timestamp_probe_disabled_test.root_module.addCSourceFile(.{
-        .file = b.path("src/metal_infer/test_gpu_timestamp_probe_disabled.c"),
-        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DDMLX_GPU_TIMESTAMP_PROBE=0" },
-        .language = .c,
-    });
-    gpu_timestamp_probe_disabled_test.root_module.linkLibrary(engine_gpu_ts_off_lib);
-    gpu_timestamp_probe_disabled_test.root_module.linkLibrary(dsv4_support_lib);
-    gpu_timestamp_probe_disabled_test.root_module.linkFramework("Metal", .{});
-    gpu_timestamp_probe_disabled_test.root_module.linkFramework("Foundation", .{});
-    gpu_timestamp_probe_disabled_test.root_module.linkFramework("Accelerate", .{});
-    const run_gpu_timestamp_probe_disabled_test = b.addRunArtifact(gpu_timestamp_probe_disabled_test);
-    const gpu_timestamp_probe_disabled_test_step = b.step(
-        "test-gpu-timestamp-probe-disabled",
-        "Test compiled-out GPU timestamp public API stubs",
-    );
-    gpu_timestamp_probe_disabled_test_step.dependOn(&run_gpu_timestamp_probe_disabled_test.step);
-
-    // --- Exact-Q4 scalar expert-source / per-read I/O self-test ---
-    const exact_q4_io_test = b.addExecutable(.{
-        .name = "test-exact-q4-io",
-        .root_module = b.createModule(.{
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    exact_q4_io_test.root_module.addObject(c_abi_leaves_obj);
-    exact_q4_io_test.root_module.addCSourceFile(.{
-        .file = b.path("src/metal_infer/test_exact_q4_io.c"),
-        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DDMLX_EXACT_Q4_IO_TESTING", "-DDMLX_EXACT_Q4_PRODUCER_TESTING" },
-        .language = .c,
-    });
-    exact_q4_io_test.root_module.linkLibrary(engine_io_lib);
-    exact_q4_io_test.root_module.linkLibrary(dsv4_support_lib);
-    exact_q4_io_test.root_module.linkFramework("Metal", .{});
-    exact_q4_io_test.root_module.linkFramework("Foundation", .{});
-    exact_q4_io_test.root_module.linkFramework("Accelerate", .{});
-    const run_exact_q4_io_test = b.addRunArtifact(exact_q4_io_test);
-    const exact_q4_io_test_step = b.step(
-        "test-exact-q4-io",
-        "Test scalar exact-Q4 expert-source and per-read I/O lifecycle",
-    );
-    exact_q4_io_test_step.dependOn(&run_exact_q4_io_test.step);
-
-    // --- Exact-Q4 transactional scalar stage and MLA sidecar self-test ---
-    const exact_q4_stages_test = b.addExecutable(.{
-        .name = "test-exact-q4-stages",
-        .root_module = b.createModule(.{
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    exact_q4_stages_test.root_module.addObject(c_abi_leaves_obj);
-    exact_q4_stages_test.root_module.addCSourceFile(.{
-        .file = b.path("src/metal_infer/test_exact_q4_stages.c"),
-        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DDMLX_EXACT_Q4_PRODUCER_TESTING" },
-        .language = .c,
-    });
-    exact_q4_stages_test.root_module.linkLibrary(engine_stages_lib);
-    exact_q4_stages_test.root_module.linkLibrary(dsv4_support_lib);
-    exact_q4_stages_test.root_module.linkFramework("Metal", .{});
-    exact_q4_stages_test.root_module.linkFramework("Foundation", .{});
-    exact_q4_stages_test.root_module.linkFramework("Accelerate", .{});
-    const run_exact_q4_stages_test = b.addRunArtifact(exact_q4_stages_test);
-    const exact_q4_stages_test_step = b.step(
-        "test-exact-q4-stages",
-        "Test transactional scalar stages and MLA path sidecar",
-    );
-    exact_q4_stages_test_step.dependOn(&run_exact_q4_stages_test.step);
-
     const batch_oracle_test_step = b.step(
         "test-batch-oracle",
-        "Test scalar/batch tensor comparison and capture ordering",
+        "Test scalar/batch tensor comparison oracle",
     );
     batch_oracle_test_step.dependOn(&run_batch_oracle_test.step);
-    batch_oracle_test_step.dependOn(&run_batch_capture_test.step);
 
-    // --- Wave-5 bounded phase-aware chunk planner table tests (pure Zig) ---
+    // --- Pure-Zig phase-aware chunk planner table tests ---
     const native_chunk_planner_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/native_chunk_planner.zig"),
@@ -468,51 +123,31 @@ pub fn build(b: *std.Build) void {
     );
     native_chunk_planner_test_step.dependOn(&run_native_chunk_planner_tests.step);
 
-    // --- Bounded decode timeline producer focused tests (Task 1.1) ---
-    const decode_timeline_test = b.addExecutable(.{
-        .name = "test-decode-timeline-producer",
-        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+    // --- CLI argument parser focused tests ---
+    const cli_args_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cli_flags.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
     });
-    decode_timeline_test.root_module.addObject(c_abi_leaves_obj);
-    decode_timeline_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/test_decode_timeline_producer.c"), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DDMLX_DECODE_TIMELINE_PROBE=1" }, .language = .c });
-    decode_timeline_test.root_module.linkLibrary(engine_timeline_on_lib);
-    decode_timeline_test.root_module.linkLibrary(dsv4_support_lib);
-    decode_timeline_test.root_module.linkFramework("Metal", .{});
-    decode_timeline_test.root_module.linkFramework("Foundation", .{});
-    decode_timeline_test.root_module.linkFramework("Accelerate", .{});
-    const run_decode_timeline_test = b.addRunArtifact(decode_timeline_test);
-    const decode_timeline_test_step = b.step("test-decode-timeline", "Test bounded decode timeline producer and schema");
-    decode_timeline_test_step.dependOn(&run_decode_timeline_test.step);
+    const run_cli_args_tests = b.addRunArtifact(cli_args_tests);
+    const cli_args_test_step = b.step("test-cli-args", "Run focused CLI argument parser tests");
+    cli_args_test_step.dependOn(&run_cli_args_tests.step);
 
-    const decode_timeline_disabled_test = b.addExecutable(.{
-        .name = "test-decode-timeline-probe-disabled",
-        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
-    });
-    decode_timeline_disabled_test.root_module.addObject(c_abi_leaves_obj);
-    decode_timeline_disabled_test.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/test_decode_timeline_probe_disabled.c"), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DDMLX_DECODE_TIMELINE_PROBE=0" }, .language = .c });
-    decode_timeline_disabled_test.root_module.linkLibrary(engine_timeline_off_lib);
-    decode_timeline_disabled_test.root_module.linkLibrary(dsv4_support_lib);
-    decode_timeline_disabled_test.root_module.linkFramework("Metal", .{});
-    decode_timeline_disabled_test.root_module.linkFramework("Foundation", .{});
-    decode_timeline_disabled_test.root_module.linkFramework("Accelerate", .{});
-    const run_decode_timeline_disabled_test = b.addRunArtifact(decode_timeline_disabled_test);
-    const decode_timeline_disabled_test_step = b.step("test-decode-timeline-disabled", "Test compiled-out decode timeline stubs");
-    decode_timeline_disabled_test_step.dependOn(&run_decode_timeline_disabled_test.step);
-
-    // --- Tests ---
+    // --- Main Library Unit Tests (`zig build test` / `zig build test-lib`) ---
     const test_filter = b.option([]const u8, "test-filter", "Filter library unit tests by name substring");
     const lib_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/tests.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
         }),
         .filters = if (test_filter) |f| &.{f} else &.{},
     });
     lib_tests.root_module.addImport("build_options", build_options.createModule());
     lib_tests.root_module.addImport("regex", zig_regex.module("regex"));
-    lib_tests.root_module.linkLibrary(engine_default_lib);
-    lib_tests.root_module.linkLibrary(dsv4_support_lib);
     lib_tests.root_module.linkLibrary(native_objc_lib);
     lib_tests.root_module.addCSourceFile(.{
         .file = b.path("src/audio/macos_tts.m"),
@@ -527,29 +162,21 @@ pub fn build(b: *std.Build) void {
     lib_tests.root_module.linkFramework("Accelerate", .{});
     lib_tests.root_module.linkFramework("ApplicationServices", .{});
     lib_tests.root_module.linkFramework("AudioToolbox", .{});
+
     const run_lib_tests = b.addRunArtifact(lib_tests);
     if (b.args) |args| {
         run_lib_tests.addArgs(args);
     }
     const test_lib_step = b.step("test-lib", "Run library unit tests only (supports -- --test-filter ...)");
     test_lib_step.dependOn(&run_lib_tests.step);
-    const test_step = b.step("test", "Run library tests");
+
+    const test_step = b.step("test", "Run all unit and Metal integration tests");
     test_step.dependOn(&run_lib_tests.step);
     test_step.dependOn(&run_native_chunk_planner_tests.step);
-    test_step.dependOn(&run_exact_q4_producer_test.step);
-    test_step.dependOn(&run_exact_q4_io_test.step);
-    test_step.dependOn(&run_exact_q4_stages_test.step);
-    test_step.dependOn(&run_decode_timeline_test.step);
-    test_step.dependOn(&run_decode_timeline_disabled_test.step);
-    // Keep paired GPU timing gate out of concurrent suite load.
-    run_exact_q4_producer_test.step.dependOn(&run_lib_tests.step);
-    run_exact_q4_producer_test.step.dependOn(&run_native_chunk_planner_tests.step);
-    run_exact_q4_producer_test.step.dependOn(&run_exact_q4_io_test.step);
-    run_exact_q4_producer_test.step.dependOn(&run_exact_q4_stages_test.step);
-    run_exact_q4_producer_test.step.dependOn(&run_decode_timeline_test.step);
-    run_exact_q4_producer_test.step.dependOn(&run_decode_timeline_disabled_test.step);
+    test_step.dependOn(&run_batch_oracle_test.step);
+    test_step.dependOn(&run_cli_args_tests.step);
 
-    // --- CLI ---
+    // --- Main CLI (`dmlx`) ---
     const cli = b.addExecutable(.{
         .name = "dmlx",
         .root_module = b.createModule(.{
@@ -561,22 +188,24 @@ pub fn build(b: *std.Build) void {
     });
     cli.root_module.addImport("regex", zig_regex.module("regex"));
     cli.root_module.addImport("build_options", build_options.createModule());
+    cli.root_module.linkLibrary(native_objc_lib);
+    cli.root_module.addCSourceFile(.{
+        .file = b.path("src/audio/macos_tts.m"),
+        .flags = &.{ "-fobjc-arc", "-Wno-deprecated-declarations" },
+        .language = .objective_c,
+    });
+    cli.root_module.linkFramework("IOSurface", .{});
+    cli.root_module.linkFramework("Metal", .{});
+    cli.root_module.linkFramework("Foundation", .{});
+    cli.root_module.linkFramework("ImageIO", .{});
+    cli.root_module.linkFramework("CoreGraphics", .{});
+    cli.root_module.linkFramework("Accelerate", .{});
+    cli.root_module.linkFramework("ApplicationServices", .{});
+    cli.root_module.linkFramework("AudioToolbox", .{});
     cli.headerpad_max_install_names = true;
     b.installArtifact(cli);
 
-    const cli_args_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/cli_flags.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_cli_args_tests = b.addRunArtifact(cli_args_tests);
-    const cli_args_test_step = b.step("test-cli-args", "Run focused CLI argument parser tests");
-    cli_args_test_step.dependOn(&run_cli_args_tests.step);
-    test_step.dependOn(&run_cli_args_tests.step);
-
-    // --- Zero-MLX Pure Native CLI (`zig build native-only` or `-Denable_mlx=false`) ---
+    // --- Zero-MLX Pure Native CLI (`zig build native-only`) & Focused Tests ---
     const native_cli = b.addExecutable(.{
         .name = "dmlx-native",
         .root_module = b.createModule(.{
@@ -603,7 +232,6 @@ pub fn build(b: *std.Build) void {
 
     inline for (.{ native_cli, native_tests }) |nt| {
         nt.root_module.linkLibrary(native_objc_lib);
-        nt.root_module.linkLibrary(metal_runtime_only_lib);
         nt.root_module.linkFramework("Metal", .{});
         nt.root_module.linkFramework("Foundation", .{});
         nt.root_module.linkFramework("Accelerate", .{});
@@ -612,41 +240,14 @@ pub fn build(b: *std.Build) void {
         nt.root_module.linkFramework("CoreGraphics", .{});
     }
     const install_native_cli = b.addInstallArtifact(native_cli, .{});
-    const native_only_step = b.step("native-only", "Build pure Zero-MLX dmlx-native binary (no libmlx/libmlxc)");
+    const native_only_step = b.step("native-only", "Build pure Zero-MLX dmlx-native binary");
     native_only_step.dependOn(&install_native_cli.step);
 
     const run_native_tests = b.addRunArtifact(native_tests);
-    const native_test_step = b.step("test-native-only", "Run Zero-MLX native unit tests (no libmlx/libmlxc)");
+    const native_test_step = b.step("test-native-only", "Run focused native Metal/ANE unit tests");
     native_test_step.dependOn(&run_native_tests.step);
 
     const check_shaders_cmd = b.addSystemCommand(&.{ "bash", "scripts/check_shaders.sh" });
     const check_shaders_step = b.step("check-shaders", "Validate pure-ASCII and xcrun metal syntax across all .metal shaders");
     check_shaders_step.dependOn(&check_shaders_cmd.step);
-
-    // Main CLI links shared native ObjC + DSV4 support + production-flag engine.c
-    {
-        const cli_engine_lib = addEngineLib(
-            b,
-            "dmlx-engine-cli",
-            target,
-            optimize,
-            &.{ "-Wno-deprecated-declarations", production_gpu_timestamp_probe_flag, decode_timeline_probe_flag },
-        );
-        cli.root_module.linkLibrary(cli_engine_lib);
-        cli.root_module.linkLibrary(dsv4_support_lib);
-        cli.root_module.linkLibrary(native_objc_lib);
-        cli.root_module.addCSourceFile(.{
-            .file = b.path("src/audio/macos_tts.m"),
-            .flags = &.{ "-fobjc-arc", "-Wno-deprecated-declarations" },
-            .language = .objective_c,
-        });
-        cli.root_module.linkFramework("IOSurface", .{});
-        cli.root_module.linkFramework("Metal", .{});
-        cli.root_module.linkFramework("Foundation", .{});
-        cli.root_module.linkFramework("ImageIO", .{});
-        cli.root_module.linkFramework("CoreGraphics", .{});
-        cli.root_module.linkFramework("Accelerate", .{});
-        cli.root_module.linkFramework("ApplicationServices", .{});
-        cli.root_module.linkFramework("AudioToolbox", .{});
-    }
 }

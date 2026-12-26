@@ -325,6 +325,43 @@ pub fn qsaTopkTokens(model_default: usize) usize {
     return std.math.clamp(fallback, 256, 2048) & ~@as(usize, 3);
 }
 
+var dsv4_packed_dir_buf: [1024]u8 = undefined;
+var dsv4_packed_dir_len = std.atomic.Value(usize).init(0);
+var dsv4_dspark_dir_buf: [1024]u8 = undefined;
+var dsv4_dspark_dir_len = std.atomic.Value(usize).init(0);
+
+pub fn setDsv4PackedDirOverride(path: ?[]const u8) void {
+    const p = path orelse {
+        dsv4_packed_dir_len.store(0, .release);
+        return;
+    };
+    const n = @min(p.len, dsv4_packed_dir_buf.len);
+    @memcpy(dsv4_packed_dir_buf[0..n], p[0..n]);
+    dsv4_packed_dir_len.store(n, .release);
+}
+
+pub fn dsv4PackedDir() ?[]const u8 {
+    const n = dsv4_packed_dir_len.load(.acquire);
+    if (n > 0) return dsv4_packed_dir_buf[0..n];
+    return envStr("DMLX_EXPERT_PACKED_DIR");
+}
+
+pub fn setDsv4DsparkDirOverride(path: ?[]const u8) void {
+    const p = path orelse {
+        dsv4_dspark_dir_len.store(0, .release);
+        return;
+    };
+    const n = @min(p.len, dsv4_dspark_dir_buf.len);
+    @memcpy(dsv4_dspark_dir_buf[0..n], p[0..n]);
+    dsv4_dspark_dir_len.store(n, .release);
+}
+
+pub fn dsv4DsparkDir() ?[]const u8 {
+    const n = dsv4_dspark_dir_len.load(.acquire);
+    if (n > 0) return dsv4_dspark_dir_buf[0..n];
+    return envStr("DMLX_DSPARK_DIR");
+}
+
 // ------------------------------------------------------------------
 // Audio & Realtime policies
 // ------------------------------------------------------------------

@@ -13,7 +13,8 @@ const generation_mod = @import("../generation.zig");
 const model_pool_mod = @import("../model_pool.zig");
 const scheduler_mod = @import("../scheduler.zig");
 const engine = @import("../engine/root.zig");
-const native_engine_mod = @import("../native_engine.zig");
+const dsv4_kv = @import("../models/deepseek_v4/kv_transaction.zig");
+const runtime_config = @import("../runtime_config.zig");
 const gguf_mod = @import("../native_loader/gguf.zig");
 const config_mod = @import("config.zig");
 const utils_mod = @import("utils.zig");
@@ -99,8 +100,6 @@ pub const ServerState = struct {
     speculative_active: bool = false,
     spec_max_batch: ?usize,
     running: bool,
-    native_engine: ?*native_engine_mod.NativeEngine = null,
-    is_native: bool = false,
     /// Model EOS stop tokens (e.g. Qwen3.5 multi-EOS list). Owned.
     stop_tokens: []const u32 = &.{},
     /// Server start time (unix seconds), reported as `created` by /v1/models.
@@ -187,14 +186,7 @@ pub const ServerState = struct {
         if (self.scheduler) |*sched| {
             sched.deinit();
         }
-        if (self.native_engine) |ne| {
-            ne.deinit();
-            self.allocator.destroy(ne);
-            self.allocator.destroy(@as(*u8, @ptrCast(self.vtable.ptr)));
-        }
-        if (!self.is_native) {
-            self.vtable.deinit(self.vtable.ptr, self.allocator);
-        }
+        self.vtable.deinit(self.vtable.ptr, self.allocator);
         self.tokenizer_backend.deinit();
         self.allocator.destroy(self.tokenizer_backend);
         self.allocator.free(self.model_name);
@@ -237,10 +229,13 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
     // 2. Detect architecture
     const arch_name = if (is_direct_gguf) "GenericGguf" else detectArchitecture(config_content);
     std.log.info("Detected architecture: {s}", .{arch_name});
-    if (config.native and std.mem.eql(u8, arch_name, "DeepseekV4ForCausalLM")) {
+    if (std.mem.eql(u8, arch_name, "DeepseekV4ForCausalLM")) {
+        runtime_config.setDsv4PackedDirOverride(config.expert_packed_dir);
+        runtime_config.setDsv4DsparkDirOverride(config.dspark_dir);
         const packed_dir = config.expert_packed_dir orelse
+            runtime_config.dsv4PackedDir() orelse
             return error.MissingExpertPackedDir;
-        try native_engine_mod.validatePackedExpertDir(allocator, packed_dir);
+        try dsv4_kv.validatePackedExpertDir(allocator, packed_dir);
         std.log.info("Native packed experts validated before tokenizer/model load: {s}", .{packed_dir});
     }
     const model_name = try allocator.dupe(u8, arch_name);
@@ -275,57 +270,6 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         {
             chat_template.reasoning_effort = v;
         }
-    }
-
-    // ------------------------------------------------------------------
-    // Native path (MLX-free) — default. Non-DSV4 architectures degrade to
-    // the legacy MLX path with a warning instead of failing.
-    // ------------------------------------------------------------------
-    if (config.native and std.mem.eql(u8, arch_name, "DeepseekV4ForCausalLM")) {
-        const packed_dir = config.expert_packed_dir orelse return error.MissingExpertPackedDir;
-        if (config.metal_moe) {
-            std.log.warn("Native mode: --metal-moe is ignored (native uses engine.c internal MoE)", .{});
-        }
-
-        std.log.info("Native mode: initializing MLX-free engine...", .{});
-        const ne = try allocator.create(native_engine_mod.NativeEngine);
-        errdefer allocator.destroy(ne);
-        ne.* = try native_engine_mod.NativeEngine.initWithDSpark(allocator, config.model_path, packed_dir, config.dspark_dir);
-
-        const vtable = ne.toModelVTable();
-
-        var server_state = ServerState{
-            .allocator = allocator,
-            .io = io,
-            .vtable = vtable,
-            .tokenizer_strategy = undefined,
-            .tokenizer_backend = tokenizer_backend,
-            .model_name = model_name,
-            .start_time_unix = start_time_unix,
-            .max_model_len = parseMaxPositionEmbeddings(config_content),
-            .chat_template = chat_template,
-            .model_pool = null,
-            .block_manager = scheduler_mod.BlockManager.init(0),
-            .scheduler = null,
-            .speculative_ngram = config.speculative_ngram,
-            .speculative_mtp = config.speculative_mtp,
-            .spec_max_batch = config.spec_max_batch,
-            .native_engine = ne,
-            .is_native = true,
-            .response_store = response_store_mod.ResponseStore.init(allocator),
-            .running = true,
-            .request_queue = undefined,
-            .embed_queue = undefined,
-            .engine_loop = null,
-            .engine_running = std.atomic.Value(bool).init(false),
-            .active_requests = std.atomic.Value(u32).init(0),
-            .next_request_id = std.atomic.Value(u64).init(0),
-            .system_pressure = std.atomic.Value(u8).init(0),
-        };
-        server_state.tokenizer_strategy = server_state.tokenizer_backend.asStrategy();
-        std.log.info("Native mode: engine ready (vocab={d}, layers={d})", .{ ne.config.vocab_size, ne.config.num_hidden_layers });
-        server_state.warmupNativeDecode();
-        return server_state;
     }
 
     const loader = model_registry_mod.getLoader(arch_name) catch {

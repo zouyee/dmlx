@@ -21,7 +21,19 @@
 const std = @import("std");
 
 const ALIGN_2MB: usize = 2 * 1024 * 1024;
-const LRFU_DECAY: f64 = 0.995;
+/// Default decayed-frequency LRFU half-life (64 updates, adapted from oMLX
+/// `EVICTION_HALF_LIFE = 64`), ensuring broad prefill routing bursts decay
+/// rapidly without evicting the steady-state decode working set.
+pub const DEFAULT_HALF_LIFE_STEPS: f64 = 64.0;
+
+pub const LrfuConfig = struct {
+    n_slots: usize,
+    expert_size: usize,
+    /// Number of updates for an untouched expert's score to halve (<= 0 disables decay).
+    half_life_steps: f64 = DEFAULT_HALF_LIFE_STEPS,
+    /// Minimum resident slot floor preserved by `trimToFloor()` (Splash elastic budget).
+    floor_slots: usize = 0,
+};
 
 extern "c" fn madvise(addr: *anyopaque, len: usize, advice: c_int) c_int;
 const MADV_DONTNEED_DARWIN: c_int = 4;
@@ -95,6 +107,8 @@ pub const LrfuExpertCache = struct {
     map: std.AutoHashMap(ExpertKey, usize),
     expert_size: usize,
     aligned_len: usize,
+    decay_factor: f64,
+    floor_slots: usize,
     step_counter: u64 = 0,
     hits: u64 = 0,
     misses: u64 = 0,
@@ -103,6 +117,15 @@ pub const LrfuExpertCache = struct {
     prefetches: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, n_slots: usize, expert_size: usize) !LrfuExpertCache {
+        return initWithConfig(allocator, .{
+            .n_slots = n_slots,
+            .expert_size = expert_size,
+        });
+    }
+
+    pub fn initWithConfig(allocator: std.mem.Allocator, cfg: LrfuConfig) !LrfuExpertCache {
+        const n_slots = cfg.n_slots;
+        const expert_size = cfg.expert_size;
         if (n_slots == 0 or expert_size == 0) return error.InvalidCacheConfig;
         const page_size: usize = 16384;
         const align_bytes: usize = if (expert_size >= ALIGN_2MB) ALIGN_2MB else page_size;
@@ -131,12 +154,19 @@ pub const LrfuExpertCache = struct {
         errdefer map.deinit();
         try map.ensureTotalCapacity(@intCast(n_slots));
 
+        const decay_factor: f64 = if (cfg.half_life_steps > 0.0 and std.math.isFinite(cfg.half_life_steps))
+            std.math.pow(f64, 0.5, 1.0 / cfg.half_life_steps)
+        else
+            1.0;
+
         return .{
             .allocator = allocator,
             .slots = slots,
             .map = map,
             .expert_size = expert_size,
             .aligned_len = aligned_len,
+            .decay_factor = decay_factor,
+            .floor_slots = @min(cfg.floor_slots, n_slots),
         };
     }
 
@@ -177,7 +207,7 @@ pub const LrfuExpertCache = struct {
                 if (slot.ready) {
                     is_hit[i] = true;
                     slot.pinned = true;
-                    slot.score = decayedScore(slot.score, step - slot.last_step) + 1.0;
+                    slot.score = decayedScore(slot.score, step - slot.last_step, self.decay_factor) + 1.0;
                     slot.last_step = step;
 
                     plan.slot_for_expert[i] = slot_idx;
@@ -284,7 +314,7 @@ pub const LrfuExpertCache = struct {
         var n_cand: usize = 0;
         for (self.slots, 0..) |slot, idx| {
             if (slot.pinned or !slot.resident_pages) continue;
-            const s = if (slot.key != null) decayedScore(slot.score, step - slot.last_step) else 0.0;
+            const s = if (slot.key != null) decayedScore(slot.score, step - slot.last_step, self.decay_factor) else 0.0;
             candidates[n_cand] = .{ .idx = idx, .score = s };
             n_cand += 1;
         }
@@ -313,6 +343,12 @@ pub const LrfuExpertCache = struct {
         }
         self.trimmed_bytes += reclaimed;
         return reclaimed;
+    }
+
+    /// Reclaim cold physical pages down to the configured elastic `floor_slots`
+    /// budget (Splash `ExpertStore` floor pattern) via `MADV_DONTNEED`.
+    pub fn trimToFloor(self: *LrfuExpertCache) usize {
+        return self.trimPhasePages(self.floor_slots);
     }
 
     /// Non-disruptive draft-guided prefetch planning: reserves unpinned cold/empty
@@ -406,7 +442,7 @@ pub const LrfuExpertCache = struct {
         var best_score: f64 = std.math.inf(f64);
         for (self.slots, 0..) |slot, idx| {
             if (slot.pinned) continue;
-            const s = decayedScore(slot.score, step - slot.last_step);
+            const s = decayedScore(slot.score, step - slot.last_step, self.decay_factor);
             if (s < best_score) {
                 best_score = s;
                 best_idx = idx;
@@ -416,9 +452,9 @@ pub const LrfuExpertCache = struct {
     }
 };
 
-inline fn decayedScore(score: f64, delta_steps: u64) f64 {
-    if (delta_steps == 0 or score == 0.0) return score;
-    return score * std.math.pow(f64, LRFU_DECAY, @floatFromInt(delta_steps));
+inline fn decayedScore(score: f64, delta_steps: u64, decay_factor: f64) f64 {
+    if (delta_steps == 0 or score == 0.0 or decay_factor == 1.0) return score;
+    return score * std.math.pow(f64, decay_factor, @floatFromInt(delta_steps));
 }
 
 // ── Integration Tests ──
@@ -492,4 +528,33 @@ test "LrfuExpertCache rolls back unready map entries on partitionAndPin error" {
     try std.testing.expectEqual(@as(usize, 1), plan_retry.missing_count);
     cache.completeMissing(&plan_retry, true);
     cache.unpinPlan(&plan_retry);
+}
+
+test "LrfuExpertCache half-life=64 decay and elastic trimToFloor protect hot decode set" {
+    const alloc = std.testing.allocator;
+    var cache = try LrfuExpertCache.initWithConfig(alloc, .{
+        .n_slots = 4,
+        .expert_size = 16384,
+        .half_life_steps = 64.0,
+        .floor_slots = 1,
+    });
+    defer cache.deinit();
+
+    // Verify 64-step half-life math: decay^64 ~= 0.5.
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), std.math.pow(f64, cache.decay_factor, 64.0), 1e-6);
+
+    // Warm expert 10 repeatedly (decode hot set), touch 11/12/13 once (prefill burst).
+    for (0..4) |_| {
+        var p = try cache.partitionAndPin(0, &.{10});
+        cache.completeMissing(&p, true);
+        cache.unpinPlan(&p);
+    }
+    var pb = try cache.partitionAndPin(0, &.{ 11, 12, 13 });
+    cache.completeMissing(&pb, true);
+    cache.unpinPlan(&pb);
+
+    const reclaimed = cache.trimToFloor();
+    try std.testing.expectEqual(@as(usize, 3 * 16384), reclaimed);
+    try std.testing.expectEqual(@as(usize, 1), cache.stats().occupied_slots);
+    try std.testing.expect(cache.map.get(.{ .layer_idx = 0, .expert_id = 10 }) != null);
 }
