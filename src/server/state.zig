@@ -12,9 +12,9 @@ const model_registry_mod = @import("../model_registry.zig");
 const generation_mod = @import("../generation.zig");
 const model_pool_mod = @import("../model_pool.zig");
 const scheduler_mod = @import("../scheduler.zig");
-const smelt_config = @import("../models/common/smelt_config.zig");
 const engine = @import("../engine/root.zig");
 const native_engine_mod = @import("../native_engine.zig");
+const gguf_mod = @import("../native_loader/gguf.zig");
 const config_mod = @import("config.zig");
 const utils_mod = @import("utils.zig");
 const response_store_mod = @import("response_store.zig");
@@ -209,15 +209,33 @@ pub const ServerState = struct {
 
 pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig) !ServerState {
     const start_time_unix = std.Io.Timestamp.now(io, .real).toSeconds();
-    // 1. Read config.json
-    const config_path = try std.fs.path.join(allocator, &[_][]const u8{ config.model_path, "config.json" });
-    defer allocator.free(config_path);
+    const is_direct_gguf = std.mem.endsWith(u8, config.model_path, ".gguf");
 
-    const config_content = try std.Io.Dir.cwd().readFileAlloc(io, config_path, allocator, .limited(1024 * 1024));
+    // 1. Read config.json (or synthesize minimal metadata for direct `.gguf` checkpoints)
+    var gguf_eos_id: ?u32 = null;
+    var gguf_max_pos: usize = 0;
+    const config_content: []u8 = if (is_direct_gguf) blk_g: {
+        var gs = gguf_mod.GgufStore.init(allocator);
+        defer gs.deinit();
+        try gs.addShard(config.model_path);
+        const g_arch = gs.getString("general.architecture") orelse "llama";
+        var kbuf: [128]u8 = undefined;
+        if (std.fmt.bufPrint(&kbuf, "{s}.context_length", .{g_arch})) |ck| {
+            if (gs.getU64(ck)) |v| gguf_max_pos = @intCast(v);
+        } else |err| {
+            std.log.warn("GGUF context_length key overflow for arch '{s}': {}", .{ g_arch, err });
+        }
+        gguf_eos_id = gs.getU32("tokenizer.ggml.eos_token_id");
+        break :blk_g try allocator.dupe(u8, "{\"architectures\":[\"GenericGguf\"]}");
+    } else blk_hf: {
+        const config_path = try std.fs.path.join(allocator, &[_][]const u8{ config.model_path, "config.json" });
+        defer allocator.free(config_path);
+        break :blk_hf try std.Io.Dir.cwd().readFileAlloc(io, config_path, allocator, .limited(1024 * 1024));
+    };
     defer allocator.free(config_content);
 
     // 2. Detect architecture
-    const arch_name = detectArchitecture(config_content);
+    const arch_name = if (is_direct_gguf) "GenericGguf" else detectArchitecture(config_content);
     std.log.info("Detected architecture: {s}", .{arch_name});
     if (config.native and std.mem.eql(u8, arch_name, "DeepseekV4ForCausalLM")) {
         const packed_dir = config.expert_packed_dir orelse
@@ -228,8 +246,9 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
     const model_name = try allocator.dupe(u8, arch_name);
     errdefer allocator.free(model_name);
 
-    // 3. Load tokenizer (shared between native and MLX paths)
-    const tokenizer_path = try std.fs.path.join(allocator, &[_][]const u8{ config.model_path, "tokenizer.json" });
+    // 3. Load tokenizer (for direct `.gguf`, look for sibling `tokenizer.json`)
+    const tok_dir = if (is_direct_gguf) (std.fs.path.dirname(config.model_path) orelse ".") else config.model_path;
+    const tokenizer_path = try std.fs.path.join(allocator, &[_][]const u8{ tok_dir, "tokenizer.json" });
     defer allocator.free(tokenizer_path);
 
     const tokenizer_backend = try allocator.create(root.tokenizer.BpeTokenizer);
@@ -314,21 +333,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         return error.UnsupportedArchitecture;
     };
 
-    const smelt_load_mode: smelt_config.SmeltConfig.LoadMode =
-        if (std.mem.eql(u8, config.smelt_strategy, "stream"))
-            .stream
-        else
-            .preload;
-
-    const vtable = loader(allocator, config_content, config.model_path, io, .{
-        .enabled = config.smelt,
-        .load_fraction = config.smelt_experts,
-        .load_mode = smelt_load_mode,
-        .cache_budget_mb = config.smelt_cache_mb,
-        .mlock_backbone = config.mlock_backbone,
-        .packed_dir = config.expert_packed_dir,
-        .max_parallel = config.expert_parallel,
-    }) catch |err| {
+    const vtable = loader(allocator, config_content, config.model_path, io) catch |err| {
         std.log.err("Cannot load {s} weights from {s}: {}", .{ arch_name, config.model_path, err });
         return err;
     };
@@ -372,7 +377,9 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         }
     }
     if (stop_tokens.len == 0) {
-        if (std.mem.eql(u8, arch_name, "Qwen3_5ForConditionalGeneration")) {
+        if (gguf_eos_id) |eos| {
+            stop_tokens = try allocator.dupe(u32, &.{eos});
+        } else if (std.mem.eql(u8, arch_name, "Qwen3_5ForConditionalGeneration")) {
             var qwen_cfg = try model_registry_mod.Qwen38ConfigFromJson(allocator, config_content);
             defer qwen_cfg.deinit();
             if (qwen_cfg.eos_token_ids.len > 0) {
@@ -391,7 +398,7 @@ pub fn loadModel(allocator: std.mem.Allocator, io: std.Io, config: ServerConfig)
         .tokenizer_backend = tokenizer_backend,
         .model_name = model_name,
         .start_time_unix = start_time_unix,
-        .max_model_len = if (context_limit > 0) context_limit else parseMaxPositionEmbeddings(config_content),
+        .max_model_len = if (context_limit > 0) context_limit else if (gguf_max_pos > 0) gguf_max_pos else parseMaxPositionEmbeddings(config_content),
         .context_limit = context_limit,
         .chat_template = chat_template,
         .model_pool = model_pool,

@@ -15,7 +15,6 @@
 const std = @import("std");
 const generation = @import("generation.zig");
 
-const smelt_config = @import("models/common/smelt_config.zig");
 const qwen38_loader = @import("models/qwen38/loader.zig");
 const spec_common = @import("models/common/speculative_common.zig");
 const inkling2_adapter = @import("models/inkling2/adapter.zig");
@@ -24,6 +23,7 @@ const qwen38_adapter = @import("models/qwen38/adapter.zig");
 const qwen3_omni_adapter = @import("models/qwen3_omni/adapter.zig");
 const muse_glimmer_adapter = @import("models/muse_glimmer/adapter.zig");
 const gemma4_adapter = @import("models/gemma4/adapter.zig");
+const generic_adapter = @import("models/generic/adapter.zig");
 
 pub const ModelVTable = generation.ModelVTable;
 pub const ModelConfig = generation.ModelConfig;
@@ -33,7 +33,6 @@ pub const ModelLoader = *const fn (
     config_json: []const u8,
     model_path: []const u8,
     io: std.Io,
-    smelt: smelt_config.SmeltConfig,
 ) anyerror!ModelVTable;
 
 fn inkling2Loader(
@@ -41,10 +40,8 @@ fn inkling2Loader(
     config_json: []const u8,
     model_path: []const u8,
     io: std.Io,
-    smelt: smelt_config.SmeltConfig,
 ) anyerror!ModelVTable {
     _ = config_json;
-    _ = smelt;
     return inkling2_adapter.load(allocator, model_path, io);
 }
 
@@ -58,9 +55,8 @@ fn qwen4Loader(
     config_json: []const u8,
     model_path: []const u8,
     io: std.Io,
-    smelt: smelt_config.SmeltConfig,
 ) anyerror!ModelVTable {
-    return qwen4_adapter.load(allocator, config_json, model_path, io, smelt);
+    return qwen4_adapter.load(allocator, config_json, model_path, io);
 }
 
 fn qwen3OmniLoader(
@@ -68,9 +64,7 @@ fn qwen3OmniLoader(
     config_json: []const u8,
     model_path: []const u8,
     io: std.Io,
-    smelt: smelt_config.SmeltConfig,
 ) anyerror!ModelVTable {
-    _ = smelt;
     return qwen3_omni_adapter.load(allocator, config_json, model_path, io);
 }
 
@@ -79,9 +73,7 @@ fn museGlimmerLoader(
     config_json: []const u8,
     model_path: []const u8,
     io: std.Io,
-    smelt: smelt_config.SmeltConfig,
 ) anyerror!ModelVTable {
-    _ = smelt;
     return muse_glimmer_adapter.load(allocator, config_json, model_path, io);
 }
 
@@ -90,10 +82,17 @@ fn gemma4Loader(
     config_json: []const u8,
     model_path: []const u8,
     io: std.Io,
-    smelt: smelt_config.SmeltConfig,
 ) anyerror!ModelVTable {
-    _ = smelt;
     return gemma4_adapter.load(allocator, config_json, model_path, io);
+}
+
+fn genericGraphLoader(
+    allocator: std.mem.Allocator,
+    config_json: []const u8,
+    model_path: []const u8,
+    io: std.Io,
+) anyerror!ModelVTable {
+    return generic_adapter.load(allocator, config_json, model_path, io);
 }
 
 // ============================================================
@@ -109,6 +108,14 @@ pub const model_registry = std.StaticStringMap(ModelLoader).initComptime(.{
     .{ "MuseGlimmerForCausalLM", museGlimmerLoader },
     .{ "Gemma4ForConditionalGeneration", gemma4Loader },
     .{ "Gemma4ForCausalLM", gemma4Loader },
+    .{ "LlamaForCausalLM", genericGraphLoader },
+    .{ "MistralForCausalLM", genericGraphLoader },
+    .{ "Qwen2ForCausalLM", genericGraphLoader },
+    .{ "Qwen3ForCausalLM", genericGraphLoader },
+    .{ "Gemma2ForCausalLM", genericGraphLoader },
+    .{ "Gemma3ForCausalLM", genericGraphLoader },
+    .{ "Gemma3ForConditionalGeneration", genericGraphLoader },
+    .{ "GenericGguf", genericGraphLoader },
 });
 
 /// All architecture names known to the registry.
@@ -121,6 +128,14 @@ pub const supported_architectures = [_][]const u8{
     "MuseGlimmerForCausalLM",
     "Gemma4ForConditionalGeneration",
     "Gemma4ForCausalLM",
+    "LlamaForCausalLM",
+    "MistralForCausalLM",
+    "Qwen2ForCausalLM",
+    "Qwen3ForCausalLM",
+    "Gemma2ForCausalLM",
+    "Gemma3ForCausalLM",
+    "Gemma3ForConditionalGeneration",
+    "GenericGguf",
 };
 
 // ============================================================
@@ -161,9 +176,8 @@ fn qwen38Loader(
     config_json: []const u8,
     model_path: []const u8,
     io: std.Io,
-    smelt: smelt_config.SmeltConfig,
 ) anyerror!ModelVTable {
-    return qwen38_adapter.load(allocator, config_json, model_path, io, smelt);
+    return qwen38_adapter.load(allocator, config_json, model_path, io);
 }
 
 // ============================================================

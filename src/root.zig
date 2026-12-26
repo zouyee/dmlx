@@ -7,7 +7,6 @@
 /// DMLX: Run Frontier LLMs on Your Mac (pure native Metal + ANE).
 pub const host_tensor = @import("host_tensor.zig");
 pub const sampling = @import("sampling.zig");
-pub const smelt_config = @import("models/common/smelt_config.zig");
 pub const tokenizer = @import("tokenizer.zig");
 pub const generation = @import("generation.zig");
 pub const model_registry = @import("model_registry.zig");

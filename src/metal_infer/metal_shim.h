@@ -79,6 +79,12 @@ void dmlx_mtl_cmdbuf_commit(void *cb);
 void dmlx_mtl_cmdbuf_wait(void *cb);
 int dmlx_mtl_cmdbuf_commit_and_wait(void *cb, const char *tag);
 int dmlx_mtl_cmdbuf_has_error(void *cb);
+void dmlx_mtl_cmdbuf_keep_alive(void *cb, void *obj);
+
+// Shared Events (GPU <-> ANE / cross-queue ordering).
+void *dmlx_mtl_shared_event_create(void *dev);
+void dmlx_mtl_cmdbuf_signal_event(void *cb, void *event, uint64_t value);
+void dmlx_mtl_cmdbuf_wait_event(void *cb, void *event, uint64_t value);
 
 void *dmlx_mtl_enc_compute(void *cb, int32_t concurrent);
 void dmlx_mtl_enc_end(void *enc);

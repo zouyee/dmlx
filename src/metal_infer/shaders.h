@@ -31,6 +31,7 @@ const char *dmlx_shader_muse_glimmer_verify(void);
 const char *dmlx_shader_gemma4_verify(void);
 const char *dmlx_shader_qwen3_omni_verify(void);
 const char *dmlx_shader_graph_ops(void);
+const char *dmlx_shader_qwen4_ane(void);
 
 #ifdef __cplusplus
 }

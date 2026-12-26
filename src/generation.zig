@@ -161,6 +161,8 @@ pub const NativeDecodeOps = struct {
 pub const ToolCallProtocol = enum {
     /// Standard XML/JSON tool_call blocks (`<tool_call>...</tool_call>`).
     standard_xml,
+    /// Inkling-2 multi-channel protocol (`<|channel|>...<|message|>...`).
+    inkling_channel,
     /// Muse-Glimmer channel protocol (`<|start|>assistant to=...<|message|>...<|eom|>`).
     muse_channel,
     /// Gemma 4 channel + tool-call protocol (`<|channel>thought\n...<channel|><|tool_call>...<tool_call|>`).

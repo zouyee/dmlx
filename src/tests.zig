@@ -56,6 +56,7 @@ pub const native_weights_common_tests = @import("models/common/native_weights.zi
 pub const native_adapter_tests = @import("models/common/native_adapter.zig");
 pub const graph_engine_tests = @import("models/common/graph_engine.zig");
 pub const generic_runner_tests = @import("models/common/generic_runner.zig");
+pub const generic_adapter_tests = @import("models/generic/adapter.zig");
 pub const unified_drafter_tests = @import("models/common/unified_drafter.zig");
 pub const inkling2_vit_native_tests = @import("vision/inkling2_vit_native.zig");
 pub const muse_vision_native_tests = @import("models/muse_glimmer/vision_native.zig");
@@ -145,6 +146,7 @@ test {
     _ = native_adapter_tests;
     _ = graph_engine_tests;
     _ = generic_runner_tests;
+    _ = generic_adapter_tests;
     _ = unified_drafter_tests;
     _ = inkling2_vit_native_tests;
     _ = muse_vision_native_tests;

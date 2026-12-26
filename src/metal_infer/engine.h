@@ -1845,7 +1845,24 @@ int moe_infer_init_gather_mode(MoEInferEngine *engine);
 // Cleanup
 void moe_infer_deinit(MoEInferEngine *engine);
 
-// DSpark INT8 MoE GPU forward (called from dspark_engine.c)
+// Read-only ABI view of target engine resources consumed by `dspark_engine.zig`.
+typedef struct {
+    void *device;
+    void *queue;
+    int vocab_size;
+    uint8_t *expert_buf[6];
+    const float *embed;
+    const uint32_t *embed_q_packed;
+    const float *embed_q_scales;
+    const float *embed_q_biases;
+    int embed_q_in_dim;
+    int embed_q_group_size;
+    bool has_lm_head;
+} DSparkTargetView;
+
+void dspark_target_get_view(const MoEInferEngine *eng, DSparkTargetView *out);
+
+// DSpark INT8 MoE GPU forward (called from dspark_engine.zig)
 void dspark_moe_forward_gpu(
     MoEInferEngine *eng,
     const float *normed_input,

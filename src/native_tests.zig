@@ -33,6 +33,7 @@ test {
     _ = @import("models/common/native_adapter.zig");
     _ = @import("models/common/graph_engine.zig");
     _ = @import("models/common/generic_runner.zig");
+    _ = @import("models/generic/adapter.zig");
     _ = @import("models/common/native_calibration.zig");
     _ = @import("models/common/native_speculative.zig");
     _ = @import("native_loader/safetensors.zig");

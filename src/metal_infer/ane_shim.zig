@@ -72,6 +72,28 @@ pub const c_api = struct {
         cb: ?DmlxAneCompletionFn,
         cb_ctx: ?*anyopaque,
     ) c_int;
+    pub extern "c" fn dmlx_ane_shim_discover_procedures(
+        handle: *DmlxAneModelHandle,
+        proc_prefix: [*:0]const u8,
+        max_funcs: u32,
+        out_rows: [*]u32,
+        out_count: *u32,
+    ) c_int;
+    pub extern "c" fn dmlx_ane_shim_eval_named_async_events(
+        handle: *DmlxAneModelHandle,
+        proc_name: [*:0]const u8,
+        input_names: [*]const [*:0]const u8,
+        inputs: [*]const DmlxAneSurfaceHandle,
+        n_inputs: u32,
+        output: *const DmlxAneSurfaceHandle,
+        mtl_shared_event: ?*anyopaque,
+        wait_value: u64,
+        signal_value: u64,
+        timeout_sec: u32,
+        qos: u32,
+        cb: ?DmlxAneCompletionFn,
+        cb_ctx: ?*anyopaque,
+    ) c_int;
 };
 
 pub fn available() bool {

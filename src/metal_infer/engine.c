@@ -11681,8 +11681,23 @@ void moe_infer_deinit(MoEInferEngine *eng) {
     free(eng);
 }
 
-// ============================================================================
-// DSpark INT8 MoE GPU dispatch (called from dspark_engine.c via C linkage)
+// DSpark INT8 MoE GPU dispatch (called from dspark_engine.zig via C linkage)
+void dspark_target_get_view(const MoEInferEngine *eng, DSparkTargetView *out) {
+    memset(out, 0, sizeof(*out));
+    if (!eng) return;
+    out->device = eng->device;
+    out->queue = eng->queue;
+    out->vocab_size = eng->vocab_size;
+    for (int k = 0; k < 6; ++k) out->expert_buf[k] = eng->expert_buf[k];
+    out->embed = eng->embed;
+    out->embed_q_packed = eng->embed_q.packed;
+    out->embed_q_scales = eng->embed_q.scales;
+    out->embed_q_biases = eng->embed_q.biases;
+    out->embed_q_in_dim = eng->embed_q.in_dim;
+    out->embed_q_group_size = eng->embed_q.group_size;
+    out->has_lm_head = (eng->lm_head != NULL) || (eng->lm_head_q.packed != NULL);
+}
+
 // ============================================================================
 // Performs: gate_up_swiglu + down_proj for K=6 MXFP4 experts on GPU.
 // Input: normed[DIM] in buf_normed, expert data pointers, expert weights.

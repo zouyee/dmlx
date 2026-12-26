@@ -15,6 +15,8 @@
 
 const std = @import("std");
 const generation = @import("../../generation.zig");
+const HostTensor = @import("../../host_tensor.zig").HostTensor;
+const sampling = @import("../../sampling.zig");
 const rt_mod = @import("../../metal_infer/metal_runtime.zig");
 const sf = @import("../../native_loader/safetensors.zig");
 const ts_mod = @import("../../native_loader/tensor_store.zig");
@@ -36,11 +38,19 @@ pub const GenericNativeRunner = struct {
         model_path: []const u8,
         recipe: graph_mod.ModelRecipe,
     ) !*GenericNativeRunner {
+        var store = try ts_mod.TensorStore.open(allocator, model_path);
+        defer store.deinit();
+        return initFromOpenStore(allocator, &store, recipe);
+    }
+
+    pub fn initFromOpenStore(
+        allocator: std.mem.Allocator,
+        store: *const ts_mod.TensorStore,
+        recipe: graph_mod.ModelRecipe,
+    ) !*GenericNativeRunner {
         var rt = try rt_mod.MetalRuntime.init(0.70);
         errdefer rt.deinit();
 
-        var store = try ts_mod.TensorStore.open(allocator, model_path);
-        defer store.deinit();
         var pool = sf.FdPool.init(allocator);
         defer pool.deinit();
 
@@ -58,7 +68,7 @@ pub const GenericNativeRunner = struct {
             self.prefix.deinit(allocator);
             self.spec.deinit();
         }
-        self.engine = try graph_mod.DmlxGraphEngine.initFromStore(allocator, &self.rt, recipe, &store, &pool);
+        self.engine = try graph_mod.DmlxGraphEngine.initFromStore(allocator, &self.rt, recipe, store, &pool);
         return self;
     }
 
@@ -140,18 +150,66 @@ pub const GenericNativeRunner = struct {
         return acc_len;
     }
 
+    /// Sampled step (`temperature > 0`) backed by exact FP32 logits from `DmlxGraphEngine`.
+    pub fn stepSpeculativeSampled(
+        self: *GenericNativeRunner,
+        anchor_tok: u32,
+        params: generation.NativeSampleParams,
+        out_tokens: []u32,
+    ) !usize {
+        if (out_tokens.len == 0) return 0;
+        if (params.temperature <= 0.0) {
+            return self.stepSpeculative(anchor_tok, out_tokens);
+        }
+        const logits = try self.allocator.alloc(f32, self.vocab_size);
+        defer self.allocator.free(logits);
+        _ = try self.engine.forwardStep(&.{anchor_tok}, null, logits);
+        var ht = try HostTensor.fromData(self.allocator, f32, logits, &.{@intCast(self.vocab_size)});
+        defer ht.deinit();
+        const k = if (params.top_k == 0) self.vocab_size else params.top_k;
+        const tok = try sampling.topKTopPSampler(ht, self.allocator, params.temperature, k, params.top_p, params.rand);
+        out_tokens[0] = tok;
+        self.spec.recordTokens(&.{tok});
+        return 1;
+    }
+
+    fn configureSpeculativeHook(raw_runner: *anyopaque, _: std.mem.Allocator, speculative_mtp: ?usize) bool {
+        const runner: *GenericNativeRunner = @ptrCast(@alignCast(raw_runner));
+        const depth = speculative_mtp orelse {
+            runner.disableSpeculative();
+            return false;
+        };
+        if (depth == 0) {
+            runner.disableSpeculative();
+            return false;
+        }
+        runner.spec.setMaxNodes(@min(depth, 15));
+        return true;
+    }
+
     pub fn intoVTable(
         allocator: std.mem.Allocator,
         model_path: []const u8,
         recipe: graph_mod.ModelRecipe,
         comptime stop_tokens: []const u32,
     ) !generation.ModelVTable {
+        const runner = try GenericNativeRunner.init(allocator, model_path, recipe);
+        errdefer runner.deinit();
+        return intoVTableWithRunner(allocator, model_path, runner, recipe, stop_tokens);
+    }
+
+    pub fn intoVTableWithRunner(
+        allocator: std.mem.Allocator,
+        model_path: []const u8,
+        runner: *GenericNativeRunner,
+        recipe: graph_mod.ModelRecipe,
+        comptime stop_tokens: []const u32,
+    ) !generation.ModelVTable {
         const Adapter = adapter_mod.NativeModelAdapter(GenericNativeRunner, void, .{
             .max_batch_slots = 1,
             .stop_tokens = stop_tokens,
+            .configure_speculative = &configureSpeculativeHook,
         });
-        const runner = try GenericNativeRunner.init(allocator, model_path, recipe);
-        errdefer runner.deinit();
         const l0 = recipe.layers[0];
         return Adapter.createVTable(
             allocator,

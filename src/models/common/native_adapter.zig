@@ -13,11 +13,18 @@ const generation = @import("../../generation.zig");
 
 pub const AdapterHooks = struct {
     max_batch_slots: usize = 2,
-    stop_tokens: []const u32,
+    stop_tokens: []const u32 = &.{},
     stop_protocol: ?generation.StopProtocol = null,
     /// Optional model-specific `configureSpeculative(runner, allocator, speculative_mtp)` hook.
     configure_speculative: ?*const fn (
         runner_ptr: *anyopaque,
+        allocator: std.mem.Allocator,
+        speculative_mtp: ?usize,
+    ) bool = null,
+    /// Optional model-specific `configureSpeculative(runner, model_path, allocator, speculative_mtp)` hook.
+    configure_speculative_with_path: ?*const fn (
+        runner_ptr: *anyopaque,
+        model_path: []const u8,
         allocator: std.mem.Allocator,
         speculative_mtp: ?usize,
     ) bool = null,
@@ -36,6 +43,7 @@ pub fn NativeModelAdapter(
     const has_step_spec_sampled = @hasDecl(Runner, "stepSpeculativeSampled");
     const has_prefill_slot = @hasDecl(Runner, "prefillSlot");
     const has_prefill_slot_chunk = @hasDecl(Runner, "prefillSlotChunk");
+    const has_prefill_batch = @hasDecl(Runner, "prefillBatch");
     const has_step_batch = @hasDecl(Runner, "stepBatchSpeculative");
     const has_step_batch_sampled = @hasDecl(Runner, "stepBatchSpeculativeSampled");
     const has_release_slot = @hasDecl(Runner, "releaseSlot");
@@ -117,6 +125,18 @@ pub fn NativeModelAdapter(
             return self.runner.prefillSlotChunk(slot, full_prompt, offset, max_chunk_tokens, out_consumed, out_first_token);
         }
 
+        fn prefillBatch(
+            ptr: *anyopaque,
+            slots: []const usize,
+            prompts: []const []const u32,
+            out_tokens: []u32,
+        ) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            self.lock();
+            defer self.unlock();
+            return self.runner.prefillBatch(slots, prompts, out_tokens);
+        }
+
         fn stepBatchSpeculative(
             ptr: *anyopaque,
             active_slots: []const usize,
@@ -157,6 +177,9 @@ pub fn NativeModelAdapter(
             const self: *Self = @ptrCast(@alignCast(ptr));
             self.lock();
             defer self.unlock();
+            if (hooks.configure_speculative_with_path) |cb| {
+                return cb(@ptrCast(self.runner), self.model_path, self.allocator, speculative_mtp);
+            }
             if (hooks.configure_speculative) |cb| {
                 return cb(@ptrCast(self.runner), self.allocator, speculative_mtp);
             }
@@ -185,6 +208,7 @@ pub fn NativeModelAdapter(
             .max_slots = hooks.max_batch_slots,
             .prefillSlot = if (has_prefill_slot) &prefillSlot else unreachable,
             .prefillSlotChunk = if (has_prefill_slot_chunk) &prefillSlotChunk else null,
+            .prefillBatch = if (has_prefill_batch) &prefillBatch else null,
             .stepBatchSpeculative = if (has_step_batch) &stepBatchSpeculative else unreachable,
             .stepBatchSpeculativeSampled = if (has_step_batch_sampled) &stepBatchSpeculativeSampled else null,
             .releaseSlot = if (has_release_slot) &releaseSlot else unreachable,
@@ -201,7 +225,7 @@ pub fn NativeModelAdapter(
         pub const lifecycle_ops = generation.LifecycleOps{
             .internal_cache = true,
             .configureKvQuant = if (hooks.configure_kv_quant != null) &configureKvQuantFn else null,
-            .configureSpeculative = if (hooks.configure_speculative != null) &configureSpeculativeFn else null,
+            .configureSpeculative = if (hooks.configure_speculative != null or hooks.configure_speculative_with_path != null) &configureSpeculativeFn else null,
             .stop_tokens = hooks.stop_tokens,
             .protocol = hooks.stop_protocol orelse .{ .stop_tokens = hooks.stop_tokens },
         };

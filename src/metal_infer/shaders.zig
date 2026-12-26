@@ -29,6 +29,7 @@ pub const muse_glimmer_verify: [:0]const u8 = @embedFile("shaders/muse_glimmer_v
 pub const gemma4_verify: [:0]const u8 = @embedFile("shaders/gemma4_verify.metal");
 pub const qwen3_omni_verify: [:0]const u8 = @embedFile("shaders/qwen3_omni_verify.metal");
 pub const graph_ops: [:0]const u8 = @embedFile("shaders/graph_ops.metal");
+pub const qwen4_ane: [:0]const u8 = @embedFile("shaders/qwen4_ane.metal");
 
 pub export fn dmlx_shader_metal_common() callconv(.c) [*:0]const u8 {
     return metal_common.ptr;
@@ -84,6 +85,9 @@ pub export fn dmlx_shader_qwen3_omni_verify() callconv(.c) [*:0]const u8 {
 pub export fn dmlx_shader_graph_ops() callconv(.c) [*:0]const u8 {
     return graph_ops.ptr;
 }
+pub export fn dmlx_shader_qwen4_ane() callconv(.c) [*:0]const u8 {
+    return qwen4_ane.ptr;
+}
 
 pub const all_shaders = [_]struct { name: []const u8, src: [:0]const u8 }{
     .{ .name = "metal_common.metal", .src = metal_common },
@@ -104,6 +108,7 @@ pub const all_shaders = [_]struct { name: []const u8, src: [:0]const u8 }{
     .{ .name = "gemma4_verify.metal", .src = gemma4_verify },
     .{ .name = "qwen3_omni_verify.metal", .src = qwen3_omni_verify },
     .{ .name = "graph_ops.metal", .src = graph_ops },
+    .{ .name = "qwen4_ane.metal", .src = qwen4_ane },
 };
 
 test "all embedded .metal shaders are non-empty and pure ASCII" {

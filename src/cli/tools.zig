@@ -95,7 +95,7 @@ pub fn runBenchmark(allocator: std.mem.Allocator, io: std.Io, cmd: BenchmarkComm
     };
 
     const loader = try root.model_registry.getLoader(arch_name);
-    var model_vtable = try loader(allocator, config_content, cmd.model_path, io, .{});
+    var model_vtable = try loader(allocator, config_content, cmd.model_path, io);
     defer model_vtable.deinit(model_vtable.ptr, allocator);
 
     const nd = model_vtable.native_decode orelse return error.NativeDecodeUnavailable;

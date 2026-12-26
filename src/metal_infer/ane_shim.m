@@ -6,6 +6,7 @@
 
 #import "ane_common.h"
 #include "ane_shim.h"
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -274,5 +275,185 @@ int dmlx_ane_shim_eval_async_events(
         NSError *err = nil;
         BOOL ok = [box->client evaluateWithModel:box->model options:@{} request:req qos:qos error:&err];
         return ok ? 0 : -3;
+    }
+}
+
+int dmlx_ane_shim_discover_procedures(
+    DmlxAneModelHandle *handle,
+    const char *proc_prefix,
+    uint32_t max_funcs,
+    uint32_t *out_rows,
+    uint32_t *out_count
+) {
+    if (!handle || !proc_prefix || !out_rows || !out_count || max_funcs == 0) return -1;
+    *out_count = 0;
+    @autoreleasepool {
+        DmlxAneModelBox *box = (__bridge DmlxAneModelBox *)handle;
+        NSDictionary *desc = [box->model modelAttributes][@"ANEFModelDescription"];
+        NSArray *procedures = desc[@"ANEFModelProcedures"];
+        NSArray *symbols = desc[@"kANEFModelInputSymbolsArrayKey"];
+        NSDictionary *ids = desc[@"kANEFModelProcedureNameToIDMapKey"];
+        if (!symbols || !procedures || !ids || procedures.count == 0 || procedures.count > max_funcs) {
+            return -2;
+        }
+        NSString *prefix_base = [NSString stringWithUTF8String:proc_prefix];
+        if (!prefix_base) return -2;
+        NSString *prefix_str = [NSString stringWithFormat:@"%@_", prefix_base];
+        uint32_t nf = 0;
+        for (NSString *key in ids) {
+            if (![key hasPrefix:prefix_str]) continue;
+            int r = [[key substringFromIndex:prefix_str.length] intValue];
+            if (r <= 0 || nf >= max_funcs) return -3;
+            out_rows[nf++] = (uint32_t)r;
+        }
+        if (nf != (uint32_t)procedures.count) return -4;
+        for (uint32_t i = 0; i < nf; ++i) {
+            for (uint32_t j = i + 1; j < nf; ++j) {
+                if (out_rows[j] < out_rows[i]) {
+                    uint32_t tmp = out_rows[i];
+                    out_rows[i] = out_rows[j];
+                    out_rows[j] = tmp;
+                }
+            }
+        }
+        *out_count = nf;
+        return 0;
+    }
+}
+
+int dmlx_ane_shim_eval_named_async_events(
+    DmlxAneModelHandle *handle,
+    const char *proc_name,
+    const char *const *input_names,
+    const DmlxAneSurfaceHandle *inputs, uint32_t n_inputs,
+    const DmlxAneSurfaceHandle *output,
+    void *mtl_shared_event,
+    uint64_t wait_value,
+    uint64_t signal_value,
+    uint32_t timeout_sec,
+    uint32_t qos,
+    DmlxAneCompletionFn cb,
+    void *cb_ctx
+) {
+    if (!handle || !proc_name || !input_names || !inputs || !output || !output->iosurface || n_inputs == 0) {
+        if (cb) cb(cb_ctx, 0);
+        return -1;
+    }
+    @autoreleasepool {
+        DmlxAneModelBox *box = (__bridge DmlxAneModelBox *)handle;
+        NSDictionary *desc = [box->model modelAttributes][@"ANEFModelDescription"];
+        NSArray *procedures = desc[@"ANEFModelProcedures"];
+        NSArray *symbols = desc[@"kANEFModelInputSymbolsArrayKey"];
+        NSDictionary *ids = desc[@"kANEFModelProcedureNameToIDMapKey"];
+        NSString *pname = [NSString stringWithUTF8String:proc_name];
+        NSNumber *id_val = pname ? ids[pname] : nil;
+        if (!symbols || !procedures || !id_val || id_val.unsignedIntegerValue >= procedures.count) {
+            if (cb) cb(cb_ctx, 0);
+            return -2;
+        }
+        NSDictionary *entry = procedures[id_val.unsignedIntegerValue];
+        NSNumber *proc_id = entry[@"ANEFModelProcedureID"];
+        NSArray *in_indices = entry[@"ANEFModelInputSymbolIndexArray"];
+        NSNumber *out_idx = [entry[@"ANEFModelOutputSymbolIndexArray"] firstObject];
+        if (!proc_id || in_indices.count != n_inputs || !out_idx) {
+            if (cb) cb(cb_ctx, 0);
+            return -2;
+        }
+
+        Class surf_cls = NSClassFromString(@"_ANEIOSurfaceObject");
+        Class req_cls = NSClassFromString(@"_ANERequest");
+        if (!surf_cls || !req_cls) {
+            if (cb) cb(cb_ctx, 0);
+            return -2;
+        }
+
+        NSMutableArray *in_arr = [NSMutableArray arrayWithCapacity:n_inputs];
+        for (NSNumber *idx in in_indices) {
+            NSUInteger sym_idx = idx.unsignedIntegerValue;
+            if (sym_idx >= symbols.count) {
+                if (cb) cb(cb_ctx, 0);
+                return -2;
+            }
+            const char *sym = [symbols[sym_idx] UTF8String];
+            if (!sym) {
+                if (cb) cb(cb_ctx, 0);
+                return -2;
+            }
+            IOSurfaceRef found = NULL;
+            for (uint32_t i = 0; i < n_inputs; ++i) {
+                if (input_names[i] && strcmp(sym, input_names[i]) == 0) {
+                    found = (IOSurfaceRef)inputs[i].iosurface;
+                    break;
+                }
+            }
+            if (!found) {
+                if (cb) cb(cb_ctx, 0);
+                return -2;
+            }
+            [in_arr addObject:[surf_cls objectWithIOSurface:found]];
+        }
+
+        id<MTLSharedEvent> sev = mtl_shared_event ? (__bridge id<MTLSharedEvent>)mtl_shared_event : nil;
+        id ev_obj = nil;
+        if (sev && (wait_value > 0 || signal_value > 0)) {
+            Class evs_cls = NSClassFromString(@"_ANESharedEvents");
+            Class sig_cls = NSClassFromString(@"_ANESharedSignalEvent");
+            Class wait_cls = NSClassFromString(@"_ANESharedWaitEvent");
+            NSMutableArray *sigs = [NSMutableArray array];
+            NSMutableArray *waits = [NSMutableArray array];
+            if (signal_value > 0) {
+                [sigs addObject:[sig_cls signalEventWithValue:signal_value symbolIndex:0 eventType:0 sharedEvent:sev]];
+            }
+            if (wait_value > 0) {
+                [waits addObject:[wait_cls waitEventWithValue:wait_value sharedEvent:sev eventType:0]];
+            }
+            ev_obj = [evs_cls sharedEventsWithSignalEvents:sigs waitEvents:waits];
+        }
+
+        id out_obj = [surf_cls objectWithIOSurface:(IOSurfaceRef)output->iosurface];
+        id req = [req_cls requestWithInputs:in_arr
+                               inputIndices:in_indices
+                                    outputs:@[out_obj]
+                              outputIndices:@[out_idx]
+                              weightsBuffer:nil
+                                  perfStats:nil
+                             procedureIndex:proc_id
+                               sharedEvents:ev_obj
+                          transactionHandle:nil];
+        if (!req) {
+            if (cb) cb(cb_ctx, 0);
+            return -3;
+        }
+
+        __block _Atomic int finished = 0;
+        void (^finish)(BOOL) = ^(BOOL success) {
+            if (atomic_exchange(&finished, 1)) return;
+            if (!success && sev && signal_value > 0) {
+                if (sev.signaledValue < signal_value) sev.signaledValue = signal_value;
+            }
+            if (cb) cb(cb_ctx, success ? 1 : 0);
+        };
+        [req setCompletionHandler:^(BOOL success, NSError *error) {
+            (void)error;
+            finish(success);
+        }];
+        if (timeout_sec > 0 && sev && signal_value > 0) {
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_sec * (int64_t)NSEC_PER_SEC),
+                dispatch_get_global_queue(qos, 0),
+                ^{
+                    if (sev.signaledValue < signal_value) finish(NO);
+                }
+            );
+        }
+
+        NSError *err = nil;
+        if (![box->client evaluateWithModel:box->model options:@{} request:req qos:qos error:&err]) {
+            fprintf(stderr, "[ane_shim] named async evaluate failed (%s): %s\n",
+                    proc_name, err.description.UTF8String);
+            finish(NO);
+            return -4;
+        }
+        return 0;
     }
 }

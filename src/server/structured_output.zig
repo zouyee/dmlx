@@ -29,6 +29,7 @@ pub const StructuredSplitter = union(enum) {
         fallback_family: tool_calling_mod.ModelFamily,
     ) ?StructuredSplitter {
         return switch (protocol.tool_protocol) {
+            .inkling_channel => .{ .inkling = inkling_output.Splitter.init(allocator) },
             .muse_channel => .{ .muse_glimmer = muse_output.Splitter.init(allocator) },
             .gemma4_channel => .{ .gemma4 = gemma4_output.Splitter.init(allocator) },
             .standard_xml => initForFamily(allocator, fallback_family),

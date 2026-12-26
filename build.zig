@@ -10,14 +10,15 @@ fn addDsv4SupportLib(
         .linkage = .static,
         .name = name,
         .root_module = b.createModule(.{
+            .root_source_file = b.path("src/metal_infer/dspark_engine.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
         }),
     });
+    lib.root_module.addIncludePath(b.path("src/metal_infer"));
     lib.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/metal_runtime.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
     lib.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/mla_attention.m"), .flags = &.{"-fobjc-arc"}, .language = .objective_c });
-    lib.root_module.addCSourceFile(.{ .file = b.path("src/metal_infer/dspark_engine.c"), .flags = &.{"-Wno-deprecated-declarations"}, .language = .c });
     return lib;
 }
 
@@ -65,7 +66,6 @@ fn addNativeObjcLib(
         "src/metal_infer/inkling2_verify.m",
         "src/metal_infer/dflash2_native.m",
         "src/metal_infer/ane_split.m",
-        "src/metal_infer/qwen4_ane.m",
         "src/metal_infer/qwen4_verify.m",
         "src/metal_infer/qwen3_omni_verify.m",
         "src/metal_infer/muse_glimmer_verify.m",

@@ -57,6 +57,7 @@ check_unit "metal_prefill_attn"     "metal3.1" metal_prefill_attn.metal
 check_unit "metal_gqa_decode"       "metal3.1" metal_gqa_decode.metal
 check_unit "multimodal_native"      "metal3.2" multimodal_native.metal
 check_unit "graph_ops"              "metal3.2" graph_ops.metal
+check_unit "qwen4_ane"              "metal3.2" qwen4_ane.metal
 
 # Units prepended with metal_common
 check_unit "metal_kv_kernels"       "metal3.2" metal_common.metal metal_kv_kernels.metal

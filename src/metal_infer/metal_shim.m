@@ -469,3 +469,32 @@ void dmlx_mtl_enc_execute_icb(
     }
     [e executeCommandsInBuffer:(__bridge id<MTLIndirectCommandBuffer>)icb withRange:NSMakeRange(start, count)];
 }
+
+void dmlx_mtl_cmdbuf_keep_alive(void *cb, void *obj) {
+    if (!cb || !obj) return;
+    @autoreleasepool {
+        id kept = (__bridge id)obj;
+        [(__bridge id<MTLCommandBuffer>)cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            (void)done;
+            (void)kept;
+        }];
+    }
+}
+
+void *dmlx_mtl_shared_event_create(void *dev) {
+    if (!dev) return NULL;
+    @autoreleasepool {
+        id<MTLSharedEvent> ev = [(__bridge id<MTLDevice>)dev newSharedEvent];
+        return ev ? (void *)CFBridgingRetain(ev) : NULL;
+    }
+}
+
+void dmlx_mtl_cmdbuf_signal_event(void *cb, void *event, uint64_t value) {
+    if (!cb || !event) return;
+    [(__bridge id<MTLCommandBuffer>)cb encodeSignalEvent:(__bridge id<MTLEvent>)event value:value];
+}
+
+void dmlx_mtl_cmdbuf_wait_event(void *cb, void *event, uint64_t value) {
+    if (!cb || !event) return;
+    [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:(__bridge id<MTLEvent>)event value:value];
+}

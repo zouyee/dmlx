@@ -9,6 +9,9 @@ const generation = @import("../generation.zig");
 const metrics_mod = @import("../server/metrics.zig");
 const native_cal = @import("../models/common/native_calibration.zig");
 const lrfu_mod = @import("../models/common/lrfu_expert_cache.zig");
+const qwen4_adapter = @import("../models/qwen4/adapter.zig");
+const qwen38_adapter = @import("../models/qwen38/adapter.zig");
+const inkling2_adapter = @import("../models/inkling2/adapter.zig");
 const muse_adapter = @import("../models/muse_glimmer/adapter.zig");
 const omni_adapter = @import("../models/qwen3_omni/adapter.zig");
 const gemma4_adapter = @import("../models/gemma4/adapter.zig");
@@ -83,6 +86,15 @@ fn expectStopTokensValid(stops: []const u32, expected_eos: []const u32) !void {
 }
 
 test "p0: explicit adapter stop_tokens intersect model family EOS ids" {
+    // Qwen4: <|im_end|>=248046, <|endoftext|>=248044
+    try expectStopTokensValid(&qwen4_adapter.qwen4_stop_tokens, &.{ 248046, 248044 });
+    try std.testing.expectEqual(generation.ToolCallProtocol.standard_xml, qwen4_adapter.qwen4_stop_protocol.tool_protocol);
+    // Qwen3.8: <|im_end|>=248046, <|endoftext|>=248044
+    try expectStopTokensValid(&qwen38_adapter.qwen38_stop_tokens, &.{ 248046, 248044 });
+    try std.testing.expectEqual(generation.ToolCallProtocol.standard_xml, qwen38_adapter.qwen38_stop_protocol.tool_protocol);
+    // Inkling-2-Mini: <|return|>=200006
+    try expectStopTokensValid(&inkling2_adapter.inkling2_stop_tokens, &.{200006});
+    try std.testing.expectEqual(generation.ToolCallProtocol.inkling_channel, inkling2_adapter.inkling2_stop_protocol.tool_protocol);
     // Muse-Glimmer-1.5: <|end_of_text|>=200001, <|eot|>=200008
     try expectStopTokensValid(&muse_adapter.muse_stop_tokens, &.{ 200001, 200008 });
     try std.testing.expectEqual(generation.ToolCallProtocol.muse_channel, muse_adapter.muse_stop_protocol.tool_protocol);

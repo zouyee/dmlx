@@ -368,7 +368,7 @@ fn runVTableChat(
     const tokenizer = tokenizer_backend.asStrategy();
 
     const loader = try root.model_registry.getLoader(arch_name);
-    var vtable = try loader(allocator, config_content, cmd.model_path, io, .{});
+    var vtable = try loader(allocator, config_content, cmd.model_path, io);
     defer vtable.deinit(vtable.ptr, allocator);
     configureVTableLifecycle(&vtable, io);
 

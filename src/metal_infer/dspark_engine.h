@@ -32,9 +32,9 @@
 //   5. Target batch-verify → accept first k correct + 1 bonus
 //
 // Module boundaries:
-//   dspark_engine.h    — this file: types, config, API
-//   dspark_engine.c    — forward orchestration + Markov/Confidence heads
-//   dspark_attention.c — DSparkAttention (differs from target Attention)
+//   dspark_engine.h      -- this file: types, config, API
+//   dspark_engine.zig    -- forward orchestration + Markov/Confidence heads
+//   dspark_attention.zig -- DSparkAttention (differs from target Attention)
 //
 // Integration with target engine (MoEInferEngine):
 //   - Shares Metal device/queue (no duplicate GPU context)
@@ -293,7 +293,7 @@ int dspark_markov_sample(
     uint32_t *draft_tokens
 );
 
-// Public YaRN RoPE helper (dspark_attention.c) for main_kv window entries.
+// Public YaRN RoPE helper (dspark_attention.zig) for main_kv window entries.
 void dspark_rope_yarn(float *vec, int pos, int inverse);
 
 // --- KV Cache management ---

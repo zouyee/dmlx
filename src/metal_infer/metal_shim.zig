@@ -98,6 +98,10 @@ pub const c_api = struct {
     pub extern "c" fn dmlx_mtl_cmdbuf_wait(cb: ?*anyopaque) void;
     pub extern "c" fn dmlx_mtl_cmdbuf_commit_and_wait(cb: ?*anyopaque, tag: [*:0]const u8) c_int;
     pub extern "c" fn dmlx_mtl_cmdbuf_has_error(cb: ?*anyopaque) c_int;
+    pub extern "c" fn dmlx_mtl_cmdbuf_keep_alive(cb: ?*anyopaque, obj: ?*anyopaque) void;
+    pub extern "c" fn dmlx_mtl_shared_event_create(dev: ?*anyopaque) ?*anyopaque;
+    pub extern "c" fn dmlx_mtl_cmdbuf_signal_event(cb: ?*anyopaque, event: ?*anyopaque, value: u64) void;
+    pub extern "c" fn dmlx_mtl_cmdbuf_wait_event(cb: ?*anyopaque, event: ?*anyopaque, value: u64) void;
 
     pub extern "c" fn dmlx_mtl_enc_compute(cb: ?*anyopaque, concurrent: i32) ?*anyopaque;
     pub extern "c" fn dmlx_mtl_enc_end(enc: ?*anyopaque) void;
